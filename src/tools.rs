@@ -699,7 +699,7 @@ impl Tool for Read {
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "一次调用做多个精确替换：每个 oldText 必须**唯一**且互不重叠，且都按**同一份原文**匹配（不是逐条叠加）。\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- 任何一条报错，**整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。"
+    description = "一次调用做多个精确替换：每个 oldText 必须**唯一**且互不重叠，且都按**同一份原文**匹配（不是逐条叠加）。\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- 任何一条报错，**整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）—— 照 `+` 侧原样重抄，别猜。"
 )]
 pub struct Edit {
     /// Path to the file to edit (relative or absolute)
@@ -717,6 +717,181 @@ pub struct EditOp {
     pub oldText: String,
     /// Replacement text for this targeted edit.
     pub newText: String,
+}
+
+/// 诊断 diff 的**格子上限**（`oldText 行数 × 实际比较的原文行数`）：过了就只在锚点附近开窗口。
+///
+/// 诊断只在「oldText 找不到」这条错误路径上跑 —— 一次几 MB 可以接受，但不能因为一份 5 万行的
+/// 文件把内存吃穿（LCS 表是 `u32`，200 万格 = 8 MB）。
+const DIFF_MAX_CELLS: usize = 2_000_000;
+
+/// 开窗口时在 oldText **前面**留多少行上下文（窗口尾部不再外扩：多出来的行只会变成一堆
+/// 「原文多出来的 `+`」噪声）。
+const DIFF_CONTEXT: usize = 3;
+
+/// 行级 LCS → **unified diff**（与 `git diff` 同形：`@@` 头 + ` `/`-`/`+` 三类行）。
+///
+/// `old` = 模型抄的那段（`-` 侧，行号从 1 起）；`window` = 原文的一段（`+` 侧）；`offset` =
+/// `window` 在原文里的 0 基行偏移 —— 所以 `@@` 的 `+` 侧报的是**原文真实行号**，模型能直接拿它去
+/// `read` 回来。
+///
+/// **不按位置配对**：以前是 `old[k]` ↔ `window[k]` 逐行硬比，oldText 漏抄 / 多抄一行时，后面所有
+/// 本来相同的行都会被报成一对 `-`/`+`，看起来像「整段都变了」。这里先算行的 LCS 再回溯
+/// （git 的 Myers 只是同一目标的更快实现，输出形状一致）。
+fn unified_diff(old: &[&str], window: &[&str], offset: usize) -> String {
+    const MAX_LINES: usize = 60;
+
+    /// 一条 diff 行：`tag` 是 ` `/`-`/`+`，`a`/`b` 是它在两侧的行号（1 起）。
+    struct Op<'a> {
+        tag: u8,
+        text: &'a str,
+        a: usize,
+        b: usize,
+    }
+
+    let (n, m) = (old.len(), window.len());
+    if n == 0 || m == 0 {
+        return String::new();
+    }
+    // `lcs[i][j]` = old[i..] 与 window[j..] 的 LCS 长度（oldText 通常几十行，window 由
+    // `DIFF_MAX_CELLS` 卡过 → 这张表有上界）
+    let stride = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * stride + j] = if old[i] == window[j] {
+                lcs[(i + 1) * stride + j + 1] + 1
+            } else {
+                lcs[(i + 1) * stride + j].max(lcs[i * stride + j + 1])
+            };
+        }
+    }
+
+    // 回溯：相同就保留；两边都不同时先删后增（与 git 的 `-` 在 `+` 前一致）
+    let mut ops: Vec<Op> = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut a, mut b) = (1usize, offset + 1);
+    while i < n && j < m {
+        if old[i] == window[j] {
+            ops.push(Op {
+                tag: b' ',
+                text: old[i],
+                a,
+                b,
+            });
+            (i, j, a, b) = (i + 1, j + 1, a + 1, b + 1);
+        } else if lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1] {
+            ops.push(Op {
+                tag: b'-',
+                text: old[i],
+                a,
+                b,
+            });
+            (i, a) = (i + 1, a + 1);
+        } else {
+            ops.push(Op {
+                tag: b'+',
+                text: window[j],
+                a,
+                b,
+            });
+            (j, b) = (j + 1, b + 1);
+        }
+    }
+    for text in &old[i..] {
+        ops.push(Op {
+            tag: b'-',
+            text,
+            a,
+            b,
+        });
+        a += 1;
+    }
+    for text in &window[j..] {
+        ops.push(Op {
+            tag: b'+',
+            text,
+            a,
+            b,
+        });
+        b += 1;
+    }
+
+    // 改动位置 → 各自扩 `CONTEXT` 行上下文 → 挨着 / 重叠的合成一个 hunk
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for (k, op) in ops.iter().enumerate() {
+        if op.tag == b' ' {
+            continue;
+        }
+        let (from, to) = (
+            k.saturating_sub(DIFF_CONTEXT),
+            (k + DIFF_CONTEXT).min(ops.len() - 1),
+        );
+        match hunks.last_mut() {
+            Some(last) if from <= last.1 + 1 => last.1 = last.1.max(to),
+            _ => hunks.push((from, to)),
+        }
+    }
+    if hunks.is_empty() {
+        return String::new(); // 逐行一致（只可能差在行尾换行之类）→ 不硬凑一个空 diff
+    }
+
+    let mut out = vec![
+        "--- 你的 oldText".to_string(),
+        "+++ 原文实际内容".to_string(),
+    ];
+    // 行数预算：先切出要显示的段。**第一处就超预算时截它自己**（总比只给两行文件头强），
+    // 后面的 hunk 直接不要 —— 模型要的是「改哪了」，不是整份文件。
+    let mut shown: Vec<(usize, usize)> = Vec::new();
+    let mut truncated = false;
+    let mut budget = MAX_LINES;
+    for (from, to) in &hunks {
+        let len = to - from + 1;
+        if len > budget {
+            truncated = true;
+            if shown.is_empty() {
+                shown.push((*from, *from + budget.max(1) - 1));
+            }
+            break;
+        }
+        budget -= len;
+        shown.push((*from, *to));
+    }
+
+    for (from, to) in shown {
+        let hunk = &ops[from..=to];
+        // `@@` 头：两侧各自的起点与行数。纯插入 / 纯删除时那一侧是 0 行，起点取「前一行」
+        // （git 的 `-0,0` / `+4,0` 就是这个规矩）。
+        let a_start = hunk
+            .iter()
+            .find(|o| o.tag != b'+')
+            .map_or(hunk[0].a - 1, |o| o.a);
+        let b_start = hunk
+            .iter()
+            .find(|o| o.tag != b'-')
+            .map_or(hunk[0].b - 1, |o| o.b);
+        let a_len = hunk.iter().filter(|o| o.tag != b'+').count();
+        let b_len = hunk.iter().filter(|o| o.tag != b'-').count();
+        out.push(format!(
+            "@@ -{} +{} @@",
+            diff_span(a_start, a_len),
+            diff_span(b_start, b_len)
+        ));
+        out.extend(hunk.iter().map(|o| format!("{}{}", o.tag as char, o.text)));
+    }
+    if truncated {
+        out.push(format!("…（diff 已截断，共 {} 处改动）", hunks.len()));
+    }
+    out.join("\n")
+}
+
+/// `@@` 里的一段：`起点,行数`；行数为 1 时省略逗号（与 git 的写法一致）。
+fn diff_span(start: usize, len: usize) -> String {
+    if len == 1 {
+        start.to_string()
+    } else {
+        format!("{start},{len}")
+    }
 }
 
 impl Tool for Edit {
@@ -744,11 +919,10 @@ impl Tool for Edit {
             }
         };
 
-        // —— 诊断：oldText 找不到时，给出「原文里最接近的位置 + 简版 diff」——
-        // 拿 oldText 里最长的一行当锚（最可能是唯一标识），在原文里找字符级最相似的一行，
-        // 再以它为基准取**同长窗口**逐行对齐输出。锚行相似度 < 50% 就不给（宁可不给，不给误导）。
-        // 简版之处：用 LCS 近似 `difflib.ratio()` 的相似度，且窗口与 oldText 等长（不处理行
-        // 插入/删除引起的位移，那种情况会多出几条 -/+ 而已）。
+        // —— 诊断：oldText 找不到时，给出「原文里最接近的位置 + unified diff」——
+        // 拿 oldText 里最长的一行当锚（最可能是唯一标识），在原文里找字符级最相似的一行
+        // （用 LCS 近似 `difflib.ratio()`）；锚行相似度 < 50% 就不给（宁可不给，不给误导）。
+        // 定位到锚之后，把 oldText 与原文**逐行做 LCS** 再出 diff —— 不是按位置配对，见 `unified_diff`。
         let lcs_len = |a: &[char], b: &[char]| -> usize {
             let mut prev = vec![0usize; b.len() + 1];
             let mut cur = vec![0usize; b.len() + 1];
@@ -797,34 +971,29 @@ impl Tool for Edit {
                 return String::new();
             }
             let start = best_i.saturating_sub(anchor_idx);
-            let mut diff: Vec<String> = vec![
-                "--- 你的 oldText".to_string(),
-                format!("+++ 原文实际内容（第 {} 行起）", start + 1),
-            ];
-            for (k, old_line) in old_lines.iter().enumerate() {
-                match c_lines.get(start + k) {
-                    Some(new_line) if new_line == old_line => diff.push(format!(" {old_line}")),
-                    Some(new_line) => {
-                        diff.push(format!("-{old_line}"));
-                        diff.push(format!("+{new_line}"));
-                    }
-                    None => diff.push(format!("-{old_line}")),
-                }
-            }
-            const MAX_DIFF_LINES: usize = 16;
-            let body = diff
-                .iter()
-                .take(MAX_DIFF_LINES)
-                .map(|l| format!("    {l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let more = if diff.len() > MAX_DIFF_LINES {
-                format!("\n    …（diff 已截断，共 {} 行）", diff.len())
+            // 整份文件比一遍最准（即使锚点估偏了，LCS 也能对齐）；文件大到表装不下就只在锚点
+            // 附近开窗口 —— 窗口 = oldText 行长 + **前端** `DIFF_CONTEXT` 行上下文，再受
+            // [`DIFF_MAX_CELLS`] 约束（窗口尾部不外扩：那只会多出一堆「原文多出来的 `+`」）。
+            let window = (old_lines.len() + DIFF_CONTEXT)
+                .min((DIFF_MAX_CELLS / old_lines.len().max(1)).max(8));
+            let (from, to) = if c_lines.len() <= window {
+                (0, c_lines.len())
             } else {
-                String::new()
+                let from = start.saturating_sub(window.saturating_sub(old_lines.len()));
+                (from, (from + window).min(c_lines.len()))
+            };
+            let diff = unified_diff(&old_lines, &c_lines[from..to], from);
+            let body = if diff.is_empty() {
+                "    （逐行比对没有差异：多半只差在行尾空白 / 换行）".to_string()
+            } else {
+                diff.lines()
+                    .map(|l| format!("    {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             format!(
-                "原文里最接近的位置在第 {} 行（锚行相似度 {:.0}%）：\n{body}{more}",
+                "原文里最接近的位置在第 {} 行（锚行相似度 {:.0}%）—— 与你的 oldText 的 diff\
+                 （`-` 是你写的、`+` 是原文实际的样子；`@@` 后的第二个行号是原文行号）：\n{body}",
                 start + 1,
                 best_r * 100.0
             )
@@ -912,7 +1081,7 @@ impl Tool for Edit {
                             .to_string(),
                     );
                 }
-                // 诊断 3：原文里最接近的位置 + 简版 diff（一眼看出差在哪，不必再 read 一遍）
+                // 诊断 3：原文里最接近的位置 + unified diff（一眼看出差在哪、该抄哪一行，不必再 read 一遍）
                 let hint = nearest_fragment(&content, old);
                 if !hint.is_empty() {
                     msg.push(format!("    {hint}"));
@@ -2216,7 +2385,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// 找不到时给「最接近的位置 + 简版 diff」（缩进少两个空格的典型场景）。
+    /// 找不到时给「最接近的位置 + unified diff」（缩进少两个空格的典型场景）。
     #[tokio::test]
     async fn edit_hints_nearest_fragment_with_diff() {
         let p = tmp("nearest.txt");
@@ -2242,6 +2411,118 @@ mod tests {
         assert!(e.0.contains("锚行相似度 100%"), "{e}");
         assert!(e.0.contains("--- 你的 oldText"), "{e}");
         assert!(e.0.contains("+    let a = 1;"), "{e}"); // 原文实际（四个空格）
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 诊断 diff 要与 `git diff` 同形：`@@` 头 + ` `/`-`/`+` 三类行；**不按位置配对** ——
+    /// 漏抄 / 多抄一行时，后面本来就相同的行不该跟着变成 `-`/`+`。
+    #[test]
+    fn unified_diff_is_a_real_diff_not_positional_pairing() {
+        // 漏抄了 `c`：只有 `+c`，`d` 仍是上下文（老实现会把 `d` 也报成 -/+/+）
+        assert_eq!(
+            unified_diff(&["a", "b", "d"], &["a", "b", "c", "d"], 0),
+            "--- 你的 oldText\n+++ 原文实际内容\n@@ -1,3 +1,4 @@\n a\n b\n+c\n d"
+        );
+        // 多抄了 `b`：只有 `-b`
+        assert_eq!(
+            unified_diff(&["a", "b", "c"], &["a", "c"], 0),
+            "--- 你的 oldText\n+++ 原文实际内容\n@@ -1,3 +1,2 @@\n a\n-b\n c"
+        );
+        // 大文件里的单行改动：只给 ±3 行上下文；`+` 侧报**原文真实行号**（`offset` 也算进去）
+        let old: Vec<String> = (1..=20).map(|i| format!("line{i}")).collect();
+        let mut content = old.clone();
+        content[9] = "CHANGED".into();
+        let (o, c): (Vec<&str>, Vec<&str>) = (
+            old.iter().map(String::as_str).collect(),
+            content.iter().map(String::as_str).collect(),
+        );
+        assert_eq!(
+            unified_diff(&o, &c, 0),
+            "--- 你的 oldText\n+++ 原文实际内容\n@@ -7,7 +7,7 @@\n line7\n line8\n line9\n-line10\n+CHANGED\n line11\n line12\n line13"
+        );
+        assert!(unified_diff(&o, &c, 100).contains("@@ -7,7 +107,7 @@"));
+
+        // 改动比总预算（60 行）还大：也要给开头，不能只剩两行文件头
+        let old: Vec<String> = (0..200).map(|i| format!("old{i}")).collect();
+        let new: Vec<String> = (0..200).map(|i| format!("new{i}")).collect();
+        let (o, n): (Vec<&str>, Vec<&str>) = (
+            old.iter().map(String::as_str).collect(),
+            new.iter().map(String::as_str).collect(),
+        );
+        let d = unified_diff(&o, &n, 0);
+        assert!(d.contains("diff 已截断"), "{d}");
+        assert_eq!(
+            d.lines().count(),
+            2 + 1 + 60 + 1,
+            "头 + @@ + 60 行 + 截断提示：{d}"
+        );
+        assert!(d.contains("\n@@ -1,60 +0,0 @@\n"), "{d}");
+    }
+
+    /// 漏抄一行时要出**真正的 diff**：只有那一行是 `+`，后面的行仍是上下文。
+    /// （老实现按位置配对，会把「少了一行」放大成后面全变了。）
+    #[tokio::test]
+    async fn edit_diff_aligns_lines_instead_of_pairing_by_position() {
+        let p = tmp("align-diff.txt");
+        std::fs::write(
+            &p,
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    println!(\"{a} {b}\");\n}\n",
+        )
+        .unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{
+                    "oldText": "fn main() {\n    let a = 1;\n    println!(\"{a} {b}\");\n}",
+                    "newText": "x"
+                }]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("@@ -1,4 +1,5 @@"), "{e}");
+        assert_eq!(
+            e.0.matches("+    let b = 2;").count(),
+            1,
+            "只有漏抄的行是 +：{e}"
+        );
+        assert!(
+            e.0.contains("     println!(\"{a} {b}\");"),
+            "后面的 println 应是上下文：{e}"
+        );
+        assert!(
+            !e.0.contains("-    println!") && !e.0.contains("+    println!"),
+            "println 不该进 `-`/`+`：{e}"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 文件大到 LCS 表装不下时只在锚点附近开窗口：`@@` 的 `+` 侧仍是**原文真实行号**
+    /// （模型拿它去 `read` 才对得上）。
+    #[tokio::test]
+    async fn edit_diff_on_a_huge_file_still_reports_absolute_lines() {
+        let p = tmp("huge-diff.txt");
+        let lines: Vec<String> = (1..=5000).map(|i| format!("line{i}")).collect();
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        // 500 行 × 5000 行 = 250 万格 > `DIFF_MAX_CELLS` → 走窗口分支
+        let mut old: Vec<String> = lines[2999..3499].to_vec();
+        old[100] = "CHANGED".into();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{
+                    "oldText": old.join("\n"),
+                    "newText": "x"
+                }]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        // 改动在原文第 3100 行：hunk 头是 `+3097,7`（±3 行上下文），不是相对窗口的行号
+        assert!(e.0.contains("@@ -98,7 +3097,7 @@"), "{e}");
+        assert!(e.0.contains("-CHANGED") && e.0.contains("+line3100"), "{e}");
         let _ = std::fs::remove_file(&p);
     }
 
