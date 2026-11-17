@@ -13,10 +13,15 @@
 //! 回合中要读会话（`/status` 之类）用 `try_lock`，拿不到就提示「回合进行中」。
 //!
 //! `terminal.draw` 每帧只写**变化的单元格**（ratatui 的双缓冲 diff），所以「不断追加增量」不会让
-//! **终端**整屏重绘。但 ⚠ `render` 里 `pane::layout` 是**每帧全量重排**（走完全部 cells，再把全部
-//! 行克隆给 `Paragraph`）——事件越密越贵（每个 delta / 每 66ms tick 都一帧），长会话是已知瓶颈，
-//! 治法与实测数据见 `docs/CHANGELOG.md` 2026-09-28 那条「每帧全量重排」。
+//! **终端**整屏重绘。`pane::layout` 也是增量的（逐 cell 指纹 + 排版缓存，流式只重折尾部那一条）；
+//! 剩下的单帧成本只有两处，且都已收到 O(屏高)：`render` 只**克隆可见窗口**的显示行，`Paragraph`
+//! 不再二次折行（`pane` 已按正文宽度折好）。
+//!
+//! 两条与性能相关的常量：`TICK`（刷新节拍）到点时只推进动画机，**只有 `needs_draw` 为真才画帧**；
+//! `ticker` 设成 `MissedTickBehavior::Skip` —— 否则一帧超过 66ms 就会积压 tick，之后每轮都能立刻
+//! 拿到 tick、循环再也不睡眠（忙等，实测把主线程钉在 ~87% CPU）。
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,14 +30,12 @@ use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
-};
+use ratatui::widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -175,7 +178,15 @@ pub struct App {
     /// 系统剪贴板写入句柄（**长活**：见 `clipboard::Copier`——写完就 drop 会把屏幕砸花）
     copier: clipboard::Copier,
     frame: u64,
+    /// 需要重画（事件改了状态 / 动画在跑）；`false` 时主循环只等事件，不画帧
+    needs_draw: bool,
     busy: bool,
+    /// 「空输入按 ⏎ 能接着跑」的状态（决定 placeholder 文案，也决定回车是发送还是继续）。
+    ///
+    /// 两处置位：回合失败（`TurnDone(Err)`）→ [`status::Pending::Retry`]；`-r` 载入时历史末尾
+    /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`Session::has_pending_turn`]）。
+    /// 一开新回合（不管有没有文字）就清掉；`/clear`、`/reset` 也清。
+    pending: status::Pending,
     should_quit: bool,
     /// 简洁模式（`[tui] lean`）：成功的工具结果只留一行，失败/取消才带正文
     lean: bool,
@@ -217,6 +228,12 @@ pub struct App {
     /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Session::aturn`）
     max_steps: Option<usize>,
     stream: Option<bool>,
+    /// 待执行的**前台作业**（`!!cmd`）：`run_shell` 不能 await、也换不掉 `terminal`，
+    /// 所以只摆一个待办，由 [`App::run`] 在下一轮开头执行（让出终端 → 等子进程 → 收回）。
+    pending_foreground: Option<String>,
+    /// 上一条 `!cmd` 的命令文本：结果回来时判断「是不是要终端」的那条提示要用它（
+    /// `UiEvent::ShellDone` 只带状态与正文）。
+    last_bang: Option<String>,
 }
 
 /// `/` 与 `@` 补全的结果：候选 `(显示文本, 接受后插入的文本)` + **只替换输入框的哪一小段**
@@ -257,6 +274,9 @@ impl App {
         let cells = Cell::from_messages(&history);
         let images = session.state.repl().images();
         let repl = Repl::from_messages(&history, &images).with_picker(picker);
+        // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
+        // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
+        let pending_turn = session.has_pending_turn();
         // 主题：`Config.theme`（族名 / 具体 flavor 都认，见 `Palette::from_name`）。认不出来就用
         // 默认并留一句告警——`run()` 里装好出口后再说（此刻 raw mode + 交替屏，写 stderr 会砸花）。
         let (palette, theme_warning) = Palette::resolve(&session.config.theme);
@@ -285,6 +305,14 @@ impl App {
             toast: None,
             copier: clipboard::Copier::default(),
             frame: 0,
+            needs_draw: true,
+            // 载入的会话如果末尾悬着一轮没跑完（没得到回答的 user），空输入回车就是「继续」；
+            // ⚠ 这里**只置状态，不发请求**：`-r` 是在“把现场摆回来”，花不花钱由用户按回车决定。
+            pending: if pending_turn {
+                status::Pending::Continue
+            } else {
+                status::Pending::None
+            },
             busy: false,
             should_quit: false,
             lean,
@@ -305,6 +333,8 @@ impl App {
             repl,
             max_steps,
             stream,
+            pending_foreground: None,
+            last_bang: None,
         };
         (app, rx)
     }
@@ -336,6 +366,9 @@ impl App {
         };
         let mut events = EventStream::new();
         let mut ticker = tokio::time::interval(TICK);
+        // ⚠ 默认是 `Burst`：帧耗时超过 `TICK` 会积压 tick，之后每轮 `tick()` 立刻就绪 → 循环
+        // 再也不睡眠（忙等）。机器一卡就进自增强：慢 → 积 tick → 忙等 → 更慢。必须 `Skip`。
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 出口装好后才敢提（`Config.theme` 认不出来时的退路告警）
         if let Some(text) = self.theme_warning.take() {
             crate::log::warn(text);
@@ -345,23 +378,56 @@ impl App {
         self.spawn_fetch_models();
         self.spawn_fetch_balance(false);
         while !self.should_quit {
+            // 待办的**前台作业**（`!!cmd`）：让出终端 → 子进程跑完 → 收回终端 + 全量重画。
+            //
+            // 为什么必须在这里做（而不是在 `run_shell` 里 spawn 个任务）：它的整个前提是
+            // 「**没人在读 stdin、没人往屏幕上画**」，而这两件事都由本循环持有——
+            // 所以要（一次性）停掉读键、交出终端，再原地阻塞地等它。
+            if let Some(cmd) = self.pending_foreground.take() {
+                // ① 停读键：crossterm 的 `EventStream` 在 poll 期间持着内部 reader 读 fd 0，
+                //    drop 会唤醒并结束它的读线程（`EventStream::drop`）；给线程一点时间退出，
+                //    否则它可能再吃掉孩子的一两个按键。
+                drop(events);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // ② 让出终端（关三个 mode + 恢复 raw/备用屏）
+                crate::tui::suspend_terminal();
+                // ③ 等它跑完（输出直接上屏幕，不捕获；termios / 前台组由它自己存回）
+                let outcome = run_foreground(&cmd).await;
+                // ④ 收回终端。**不调 `Terminal::clear()`**：它内部要发一次 DSR（`ESC[6n`）
+                //    问光标位置并等回应——慢终端 / 不该答的终端上会超时变成一个错误。
+                //    而 `resume_terminal()` 给的是**全新的** `Terminal`（back buffer 空的），
+                //    下一帧本来就是全量重画，屏幕早被 `EnterAlternateScreen` 清过了。
+                *terminal = crate::tui::resume_terminal()?;
+                self.needs_draw = true;
+                // ⑤ 重新开始读键
+                events = EventStream::new();
+                self.after_foreground(&cmd, outcome);
+                continue;
+            }
             // `@` 补全的索引：需要时才后台建（**不能放 render 里**，见 `ensure_index`）
             self.ensure_index();
-            terminal.draw(|frame| self.render(frame))?;
-            // **把（隐藏的）终端光标摆到插入符上**。TUI 的光标块是自己画的（ratatui 每帧还发
-            // `Hide`），终端光标的位置看似没人关心——但**输入法**关心：IME 的候选框不跟着我们
-            // 画的那一格，而是跟着**终端光标单元格**（VS Code 的 xterm 把隐藏的 textarea 摆在
-            // 终端光标处，Windows 就把候选框画在那个 textarea 的插入符位置；输入法起手
-            // `compositionstart` 时它还会再同步一次）。不显式摆位置，终端光标就停在**上一帧 diff
-            // 最后写入的那一格**上：点一下消息流（只为选中高亮重画被点的那一格）就能把候选框
-            // 带到点击处。放在 `draw` **之后**：diff 的写入才是真正挪光标的人，我们负责收尾。
-            if let Some((x, y)) = self.caret {
-                terminal.set_cursor_position((x, y))?;
+            if self.needs_draw {
+                terminal.draw(|frame| self.render(frame))?;
+                // **把（隐藏的）终端光标摆到插入符上**。TUI 的光标块是自己画的（ratatui 每帧还发
+                // `Hide`），终端光标的位置看似没人关心——但**输入法**关心：IME 的候选框不跟着我们
+                // 画的那一格，而是跟着**终端光标单元格**（VS Code 的 xterm 把隐藏的 textarea 摆在
+                // 终端光标处，Windows 就把候选框画在那个 textarea 的插入符位置；输入法起手
+                // `compositionstart` 时它还会再同步一次）。不显式摆位置，终端光标就停在**上一帧 diff
+                // 最后写入的那一格**上：点一下消息流（只为选中高亮重画被点的那一格）就能把候选框
+                // 带到点击处。放在 `draw` **之后**：diff 的写入才是真正挪光标的人，我们负责收尾。
+                if let Some((x, y)) = self.caret {
+                    terminal.set_cursor_position((x, y))?;
+                }
+                self.needs_draw = false;
             }
             tokio::select! {
                 maybe = events.next() => {
                     if let Some(Ok(event)) = maybe {
                         self.on_terminal_event(event);
+                        // 把**已经积压**的终端事件一并吃掉（鼠标移动/滚轮风暴时一帧只画一次）
+                        while let Some(Some(Ok(next))) = events.next().now_or_never() {
+                            self.on_terminal_event(next);
+                        }
                     }
                 }
                 // 处理一个之后把**已经积压**的一并吃掉（一轮只画一帧，但状态要追到队尾）
@@ -371,6 +437,10 @@ impl App {
                 }
                 _ = ticker.tick() => {
                     self.frame = self.frame.wrapping_add(1);
+                    // 只有「有东西在动」才值得重画（流式 / 思考计时 / 重试倒计时）
+                    if self.busy || self.toast.is_some() {
+                        self.needs_draw = true;
+                    }
                 }
             }
         }
@@ -382,6 +452,7 @@ impl App {
     // ---------------------------------------------------------------- 事件
 
     fn on_terminal_event(&mut self, event: Event) {
+        self.needs_draw = true; // 任何终端事件都可能改状态（键 / 鼠标 / 焦点）
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.on_key(key)
@@ -712,6 +783,7 @@ impl App {
     }
 
     fn on_turn_event(&mut self, event: UiEvent) {
+        self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
         match event {
             UiEvent::Models(models) => self.models = models,
             UiEvent::FilesIndex(result) => {
@@ -807,6 +879,17 @@ impl App {
                 self.activity = Activity::Idle;
                 // 手打的命令可能刚建/删了文件
                 self.index_stale = true;
+                let cmd = self.last_bang.take();
+                // 管道下跑不了「等人输入」的命令（无 tty）：直接告诉他改用 `!!`，别让他猜为什么没反应。
+                // 不自动重跑（同一条命令执行两遍，副作用不可控）。
+                if status != Status::Ok
+                    && let Some(cmd) = cmd
+                    && looks_like_needs_tty(&body)
+                {
+                    self.push_notice(&format!(
+                        "这条命令需要终端 → 换成 `!!{cmd}` 重跑（会交给终端，Esc 不再生效）"
+                    ));
+                }
                 Cell::finish_tool(&mut self.cells, "bash", status, &body);
             }
             UiEvent::TurnDone(result, snapshot) => {
@@ -833,7 +916,14 @@ impl App {
                             Cell::push_assistant_text(&mut self.cells, &text);
                         }
                     }
-                    Err(e) => self.cells.push(Cell::Error(format!("{e}"))),
+                    Err(e) => {
+                        self.cells.push(Cell::Error(format!("{e}")));
+                        // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
+                        // 常驻提示靠输入框的 placeholder（失败后它变成「⏎ 重试」），这里再提一句
+                        // 是因为在忙碌或长会话里 placeholder 很容易没被看到。
+                        self.pending = status::Pending::Retry;
+                        self.push_notice("已失败 · 回车即重试（不新增提问；写点补充再回车也行）");
+                    }
                 }
                 // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
                 if let Some(Cell::Assistant { text, .. }) = self.cells.last()
@@ -841,6 +931,9 @@ impl App {
                 {
                     self.cells.pop();
                 }
+                // 回合收尾：留一枚**居中**的本地时刻（失败 / 取消也留：那同样是一轮的结束）。
+                // 放在末尾是为了让它排在这次回合的所有产出（正文 / 思考行 / 错误 / 提示）之后。
+                self.cells.push(Cell::Clock(clock_now()));
                 self.snapshot = snapshot;
                 self.snapshot.busy = false;
                 self.input.move_cursor_end();
@@ -875,6 +968,12 @@ impl App {
         self.path_session = None;
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            // 空输入 + 上一回合失败 → 回车 = **重试那一回合**（不新增提问）。
+            // 输了字就另当别论：那是新的一问（"/继续" 那种手动招数就该退场了）。
+            // 两个视图都认（REPL 画布里 ⏎ 也是发送）。
+            if self.pending.is_some() && !self.busy {
+                self.start_turn(None);
+            }
             return;
         }
         if self.busy {
@@ -894,12 +993,17 @@ impl App {
                 return;
             }
         }
+        // `!!cmd` 先判：让出终端跑（交互式命令的唯一出路）。`!cmd` 仍是捕获输出那把。
+        if let Some(cmd) = trimmed.strip_prefix("!!") {
+            self.run_foreground(cmd.trim());
+            return;
+        }
         if let Some(cmd) = trimmed.strip_prefix('!') {
             self.run_shell(cmd.trim());
             return;
         }
         self.cells.push(Cell::User(text.clone()));
-        self.start_turn(text);
+        self.start_turn(Some(text));
     }
 
     fn command(&mut self, cmd: &str) {
@@ -927,7 +1031,9 @@ impl App {
                     self.with_session("思考深度", |s| s.config.reasoning_effort.clone());
                 } else {
                     let level = arg.to_string();
-                    self.with_session_mut("切换思考深度", move |s| s.set_reasoning_effort(&level));
+                    self.with_session_mut("切换思考深度", move |s| {
+                        s.set_reasoning_effort(&level)
+                    });
                 }
             }
             "compact" => {
@@ -942,24 +1048,32 @@ impl App {
                         "已压缩（工具级 {} 条 / 轮次级 {} 轮）{}",
                         stats.tools,
                         stats.turns,
-                        stats.skipped.map(|s| format!("（{s}）")).unwrap_or_default()
+                        stats
+                            .skipped
+                            .map(|s| format!("（{s}）"))
+                            .unwrap_or_default()
                     )
                 });
             }
             "cd" => self.change_dir(arg),
             "repl" => self.tab = Tab::Repl,
-            "clear" => self.with_session_mut("切换窗口", |s| match s.clear_window() {
-                Ok(n) => {
-                    let _ = s.save();
-                    // 消息流**不动**（刚归档的东西还能往上翻着看）
-                    format!("已切换新窗口（现有 {n} 个历史窗口块，文件在 ~/.pie/windows/，可经指针回查）")
-                }
-                Err(e) => format!("切换窗口失败：{e}"),
-            }),
+            "clear" => {
+                // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
+                self.pending = status::Pending::None;
+                self.with_session_mut("切换窗口", |s| match s.clear_window() {
+                    Ok(n) => {
+                        let _ = s.save();
+                        // 消息流**不动**（刚归档的东西还能往上翻着看）
+                        format!("已切换新窗口（现有 {n} 个历史窗口块，文件在 ~/.pie/windows/，可经指针回查）")
+                    }
+                    Err(e) => format!("切换窗口失败：{e}"),
+                })
+            }
             "reset" => {
                 self.cells.clear();
                 self.repl.clear();
                 self.scroll_from_bottom = 0;
+                self.pending = status::Pending::None; // 历史都清了，没东西可接
                 self.with_session_mut("清空历史", |s| {
                     s.reset();
                     let _ = s.save();
@@ -1055,9 +1169,14 @@ impl App {
     }
 
     /// 起一个回合（后台 task；事件经 channel 回来）。
-    fn start_turn(&mut self, input: String) {
+    ///
+    /// `input` = `Some(用户输入)` 是新的一问；`None` = **重试上一回合**（上一轮以失败收场时，
+    /// 输入框空着回车走这条路：不新增 user 消息，只把 `[请求失败] …` 清掉重发）。
+    fn start_turn(&mut self, input: Option<String>) {
         self.busy = true;
         self.snapshot.busy = true;
+        // 不管走哪条路，这一回合都已经起手了：「继续 / 重试」提示该收掉
+        self.pending = status::Pending::None;
         self.thought_started = None;
         self.activity = Activity::Waiting {
             since: Instant::now(),
@@ -1069,16 +1188,13 @@ impl App {
         let (max_steps, stream) = (self.max_steps, self.stream);
         tokio::spawn(async move {
             let mut guard = session.lock().await;
-            let result = guard
-                // `parallel_tools: None` = 跟随 `config.parallel_tools`（TUI 没有覆盖它的入口）；
-                // `request_options`：思考深度跟客户端、`response_format` = text，**流式开关在这里**
-                .aturn(
-                    &input,
-                    max_steps,
-                    None,
-                    crate::llm::RequestOptions::default().with_stream(stream),
-                )
-                .await;
+            // `parallel_tools: None` = 跟随 `config.parallel_tools`（TUI 没有覆盖它的入口）；
+            // `request_options`：思考深度跟客户端、`response_format` = text，**流式开关在这里**
+            let options = crate::llm::RequestOptions::default().with_stream(stream);
+            let result = match input {
+                Some(text) => guard.aturn(&text, max_steps, None, options).await,
+                None => guard.retry(max_steps, None, options).await,
+            };
             let snapshot = Snapshot::capture(&guard);
             let _ = tx.send(UiEvent::TurnDone(result, snapshot));
         });
@@ -1112,11 +1228,72 @@ impl App {
         self.cancel.reset();
         let cancel = self.cancel.clone();
         let cmd = cmd.to_string();
+        self.last_bang = Some(cmd.clone());
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let (status, body) = exec_shell(&cmd, &cancel).await;
             let _ = tx.send(UiEvent::ShellDone(status, body));
         });
+    }
+
+    /// `!!cmd`：把终端**交还**给它（`vim` / `git commit` / `ssh` 密码这类只能真人输入的）。
+    ///
+    /// 这里只摆一个待办（[`App::pending_foreground`]）：真正的“停读键 → 让出终端 → 等子进程 →
+    /// 收回终端”必须由 [`App::run`] 做，它同时持有 `terminal` 与事件流。
+    ///
+    /// 跟 `!cmd` 的区别是**刻意**的：输出**不捕获、不落盘**（看完就走），也不能 `Esc` 停
+    /// （键盘整个交给子进程，要停就 Ctrl-C）。
+    fn run_foreground(&mut self, cmd: &str) {
+        if cmd.is_empty() {
+            self.push_notice("`!!` 后面要跟命令，比如 `!! git commit`");
+            return;
+        }
+        // 没有可交还的终端（输出被管道接走 / CI）：退回到管道模式，别让人以为“没反应”
+        if !std::io::stdin().is_terminal() {
+            self.push_notice("没有可交还的终端（不是真 tty）→ 按普通 `!cmd` 跑");
+            self.run_shell(cmd);
+            return;
+        }
+        self.cells.push(Cell::Tool {
+            name: "bash".into(),
+            summary: format!("!! {cmd}"),
+            status: Status::Running,
+            body: None,
+            manual: true,
+        });
+        self.busy = true;
+        self.snapshot.busy = true;
+        self.activity = Activity::Tool {
+            since: Instant::now(),
+        };
+        self.scroll_from_bottom = 0;
+        self.pending_foreground = Some(cmd.to_string());
+        self.needs_draw = true;
+    }
+
+    /// 前台作业回来之后：结算那条工具行（**只留退出码**，不留输出）+ 清索引缓存。
+    fn after_foreground(&mut self, cmd: &str, outcome: Result<i32, String>) {
+        let _ = cmd;
+        self.busy = false;
+        self.snapshot.busy = false;
+        self.activity = Activity::Idle;
+        // 手跑的命令可能刚改过工作区
+        self.index_stale = true;
+        // 输出不捕获 → **不留正文**，退出码只并进标题行：`✗ bash(!! sleep 30 · exit=130)`。
+        // （起不来 / 等不了 这类才留一行正文——那是错因，不是输出。）
+        match outcome {
+            Ok(code) => {
+                let status = if code == 0 { Status::Ok } else { Status::Fail };
+                Cell::finish_tool_with_meta(
+                    &mut self.cells,
+                    "bash",
+                    status,
+                    &format!("exit={code}"),
+                );
+            }
+            Err(e) => Cell::finish_tool(&mut self.cells, "bash", Status::Fail, &e),
+        }
+        self.needs_draw = true;
     }
 
     fn on_escape(&mut self) {
@@ -1523,13 +1700,18 @@ impl App {
             self.scroll_top = offset.min(u16::MAX as usize) as u16;
             self.body = body;
             self.bar = bar;
-            let lines: Vec<Line<'static>> = self.pane.iter().map(|r| r.line.clone()).collect();
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((self.scroll_top, 0)),
-                body,
-            );
+            // 只克隆**可见窗口**里的显示行：`pane` 已按 `body.width` 折好行，这里既不用再折
+            // （所以不交给 `Paragraph::wrap`），也不用 `Paragraph::scroll` 跳过前 `offset` 行。
+            // 以前是「全部行 clone 一遍 + `wrap` + `scroll`」——会话越长单帧越贵，还会把帧推过
+            // `TICK` 从而触发忙等。
+            let lines: Vec<Line<'static>> = self
+                .pane
+                .iter()
+                .skip(offset)
+                .take(body.height as usize)
+                .map(|r| r.line.clone())
+                .collect();
+            frame.render_widget(Paragraph::new(lines), body);
             self.paint_selection(frame, body);
             self.render_scrollbar(frame, bar, total, self.scroll_top as usize, body.height);
         }
@@ -1538,7 +1720,7 @@ impl App {
             frame.render_widget(Paragraph::new(panel), palette_area);
         }
         self.input.set_placeholder(
-            status::hint_text(self.busy, self.tab),
+            status::hint_text(self.busy, self.tab, self.pending),
             self.palette.style_faint(),
         );
         self.input.render(frame, input, &self.palette, self.focused);
@@ -1624,7 +1806,7 @@ impl App {
 /// 候选 shell、独立进程组、stderr 归并（`2>&1`）、超时/取消杀组全在那儿。
 /// 正文就是命令输出（取消时在后面补一行 `[用户手动终止]`），**不再带 `[exit=…]` 文本**。
 async fn exec_shell(cmd: &str, cancel: &Cancel) -> (Status, String) {
-    let child = match crate::tools::spawn_shell(cmd) {
+    let child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Piped) {
         Ok(child) => child,
         Err(e) => return (Status::Fail, format!("启动失败: {e}")),
     };
@@ -1656,10 +1838,122 @@ fn expand_tilde(arg: &str) -> PathBuf {
     }
 }
 
+/// 管道下的 `!cmd` 失败时，靠这几句认出「它其实需要终端」→ 提示改用 `!!`。
+///
+/// 只收**明确指认终端**的话（不猜语义）：`vim` 的 "Input is not from a terminal"、
+/// git 没 `-m` 时那句 "Aborting commit due to empty commit message"、`tty` 类报错、
+/// `sudo`/`ssh` 的 "no tty present"。宁可漏判（用户自己能看出），别误判。
+fn looks_like_needs_tty(text: &str) -> bool {
+    const NEEDLES: [&str; 8] = [
+        "not a terminal",
+        "not from a terminal",
+        "no tty present",
+        "inappropriate ioctl for device",
+        "aborting commit due to empty commit message",
+        "must be run from a terminal",
+        "terminal required",
+        "/dev/tty",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES
+        .iter()
+        .any(|needle| lower.contains(&needle.to_ascii_lowercase()))
+}
+
+/// 跑一条**前台**作业（`!!cmd`）：子进程继承真终端，跑完把终端还回来。
+///
+/// 调用方（[`App::run`]）已经停掉读键并交还了终端；这里只管子进程与它周边的终端状态：
+///   - 存/回 termios：孩子可能把终端改成 `-echo` / 遗落 raw（崩溃的编辑器、被 `kill -9` 的 vim），
+///     不恢复的话 TUI 回来会「能画但收不到键」；
+///   - 前台进程组：把子进程提成前台组，`Ctrl-C` / `Ctrl-\` / `SIGWINCH` 才落在它身上（否则会杀到 pie）；
+///     跑完再换回来（自己对 `tcsetpgrp` 的 `SIGTTOU` 先忽略，否则一调用就把自己停了）。
+///
+/// 输出**不捕获**（孩子直接写屏幕）；返回退出码，被信号杀掉按 `128+N` 报（同 shell 口径）。
+async fn run_foreground(cmd: &str) -> Result<i32, String> {
+    #[cfg(unix)]
+    let tty = std::os::unix::io::AsRawFd::as_raw_fd(&std::io::stdin());
+
+    // 存 termios（恢复时机：孩子退出后、重现 TUI 前）
+    #[cfg(unix)]
+    let saved_termios = {
+        let mut t = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(tty, t.as_mut_ptr()) } == 0 {
+            Some(unsafe { t.assume_init() })
+        } else {
+            None
+        }
+    };
+
+    let mut child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Foreground) {
+        Ok(child) => child,
+        Err(e) => return Err(format!("启动失败: {e}")),
+    };
+
+    // 把子进程提成前台组。`setpgid` 父子两边都设是标准做法（谁先跑都不会错）：
+    // 子进程在 `pre_exec` 里已经 `setpgid(0, 0)`，父这边再补一次只为了避开
+    // 「tcsetpgrp 时它还不在那个组里」的竞态。
+    #[cfg(unix)]
+    let our_pgrp = unsafe { libc::getpgrp() };
+    #[cfg(unix)]
+    let pid = child.id().unwrap_or(0) as libc::pid_t;
+    #[cfg(unix)]
+    {
+        // 这两句期间不能让 SIGTTOU / SIGTTIN 默认动作把我们停住：
+        //   - `tcsetpgrp` 从**后台**组调用会发 SIGTTOU（默认 = 停住）；
+        //   - pie 变成后台组之后若有线程读 tty 会吃 SIGTTIN。
+        let old_ttou = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+        let old_ttin = unsafe { libc::signal(libc::SIGTTIN, libc::SIG_IGN) };
+        let _ = unsafe { libc::setpgid(pid, pid) };
+        // 子进程可能还没跑到 `setpgid`：`tcsetpgrp` 失败就短暂重试（几毫秒内必然就位）
+        let mut ok = false;
+        for _ in 0..50 {
+            if unsafe { libc::tcsetpgrp(tty, pid) } == 0 {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let waited = child.wait().await;
+        // 换回来（这时 pie 在后台组：`tcsetpgrp` 会发 SIGTTOU，上边已忽略）
+        let _ = unsafe { libc::tcsetpgrp(tty, our_pgrp) };
+        unsafe {
+            libc::signal(libc::SIGTTOU, old_ttou);
+            libc::signal(libc::SIGTTIN, old_ttin);
+        }
+        if let Some(t) = saved_termios {
+            let _ = unsafe { libc::tcsetattr(tty, libc::TCSANOW, &t) };
+        }
+        // 交不出前台组（stdin 不是控制终端 / 没有 tty）：命令**照样跑完了**、输出也在屏幕上，
+        // 只是 Ctrl-C / 窗口变化不会派发到它 —— 提醒一句，别把它错报成“命令失败”。
+        if !ok {
+            crate::log::warn("终端没能交给子进程（tcsetpgrp 失败）：Ctrl-C / 窗口变化不会送到它");
+        }
+        match waited {
+            Ok(status) => Ok(crate::tools::exit_code(&status)),
+            Err(e) => Err(format!("等待子进程失败: {e}")),
+        }
+    }
+
+    // 非 unix：没有进程组/termios 这一套，继承终端跑完即可（Windows 的控制台语义天然如此）
+    #[cfg(not(unix))]
+    match child.wait().await {
+        Ok(status) => Ok(crate::tools::exit_code(&status)),
+        Err(e) => Err(format!("等待子进程失败: {e}")),
+    }
+}
+
 fn cwd_text() -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default()
+}
+
+/// 此刻的本地时刻 `YYYY-MM-DD HH:MM`（回合收尾那枚居中时间戳，见 `pane::Cell::Clock`）。
+///
+/// 复用 [`crate::config::fmt_local`]：换算与格式那边已有用例钉住，不另起一套。
+/// 每次现取（不缓存）：它标的是「这一轮答完是几点」，缓存下来就成了启动时间。
+fn clock_now() -> String {
+    crate::config::fmt_local(crate::config::now().as_secs() as i64)
 }
 
 /// 从会话当前状态抓一份状态栏快照（`App::new` / 回合收尾 / 命令改配置后共用）。
@@ -1840,10 +2134,9 @@ mod tests {
 
     /// 建 App + 事件接收端（需要等后台任务（回合 / `!cmd`）回传事件时用）。
     ///
-    /// ⚠ 会**写配置**的命令（`/model` / `/thinking`）会把配置文件写回：`Config::default()` 的
-    /// `config_file` 是 `None` → 落到 `~/.pie/config.toml`（**用户真实的配置**）。
-    /// 用到这类命令的用例请自己建 `Config { config_file: Some(临时路径), .. }`（别改 `PIE_HOME`
-    /// 环境变量：那是进程级的，会跟并行跑的用例抢），见 `thinking_change_shows_up_in_the_status_bar`。
+    /// ⚠ 现在**没有**会写配置文件的命令了（`/model` / `/thinking` 是会话级的，见
+    /// `Session::set_model`）。要验"命令没碰配置文件"的用例自己建
+    /// `Config { config_file: Some(临时路径), .. }`，见 `thinking_change_shows_up_in_the_status_bar`。
     fn app_with_rx() -> (App, UnboundedReceiver<UiEvent>) {
         let config = Config {
             model: "deepseek-flash".into(),
@@ -2551,6 +2844,60 @@ mod tests {
         assert!(!flat.contains('⟳'), "回合结束不留临时进度：{screen}");
     }
 
+    /// 每轮结束都留一枚**居中**的本地时刻（带日期）：正常收尾 / 失败收尾都有，且排在
+    /// 这次回合的所有产出之后。
+    #[test]
+    fn turn_end_appends_a_centered_clock() {
+        let mut app = test_app();
+        app.cells.push(Cell::assistant("答完了"));
+        let snapshot = app.snapshot.clone();
+        app.on_turn_event(UiEvent::TurnDone(Ok(String::new()), snapshot.clone()));
+
+        let stamp = match app.cells.last() {
+            Some(Cell::Clock(t)) => t.clone(),
+            _ => panic!("回合收尾要留一枚 Cell::Clock"),
+        };
+        // `YYYY-MM-DD HH:MM`：四位年 + 月日 + 空格 + 时刻
+        assert_eq!(stamp.len(), 16, "`YYYY-MM-DD HH:MM`：{stamp}");
+        let wanted = [(4, '-'), (7, '-'), (10, ' '), (13, ':')];
+        assert!(
+            stamp
+                .chars()
+                .enumerate()
+                .all(|(i, c)| match wanted.iter().find(|(k, _)| *k == i) {
+                    Some((_, want)) => c == *want,
+                    None => c.is_ascii_digit(),
+                }),
+            "`YYYY-MM-DD HH:MM`：{stamp}"
+        );
+        assert!(
+            matches!(app.cells[app.cells.len() - 2], Cell::Assistant { .. }),
+            "时刻排在正文后面"
+        );
+
+        // 居中：消息流宽 79（右边留 1 列滚动条）→ (79 - 16) / 2 = 31 格补白
+        let screen = app.render_to_string(80, 24);
+        let row = screen
+            .lines()
+            .find(|l| l.trim() == stamp)
+            .expect("时刻要上屏");
+        let start = row.chars().count() - row.trim_start().chars().count();
+        assert!(
+            (25..40).contains(&start),
+            "居中（左边补白 {start} 格）：{row:?}"
+        );
+
+        // 失败收尾同样留一枚（那也是一轮的结束）
+        app.on_turn_event(UiEvent::TurnDone(
+            Err(LlmError::Protocol("boom".into())),
+            snapshot,
+        ));
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Clock(_))),
+            "失败收尾也要留时刻"
+        );
+    }
+
     #[test]
     fn input_mouse_drag_selects_text_and_copies_on_release() {
         let mut app = test_app();
@@ -2996,9 +3343,8 @@ mod tests {
 
     /// `/thinking` 改了深度 → 状态栏（快照）跟着变；补全面板的「← 当前」也读同一份。
     ///
-    /// ⚠ 会话的 `Config` 要显式指定 `config_file`：`/thinking` 会把配置**写回文件**，而
-    /// `Config::default()` 的 `config_file` 是 `None` → 会落到**用户真实的** `~/.pie/config.toml`。
-    /// （别用环境变量改 `PIE_HOME` 代替：那是进程级的，会跟并行跑的其他用例抢。）
+    /// ⚠ 会话的 `Config` 仍显式指定 `config_file`（临时路径）：现在 `/thinking` **不写**配置文件，
+    /// 这个用例正是靠它钉住那件事（断言文件**没被创建**）。
     #[test]
     fn thinking_change_shows_up_in_the_status_bar() {
         let dir = std::env::temp_dir().join(format!("pie-tui-thinking-{}", std::process::id()));
@@ -3037,7 +3383,13 @@ mod tests {
             status.starts_with(" cr deepseek-flash"),
             "模型名紧跟视图指示（不再有 `pie` 前缀）：{status:?}"
         );
-        assert!(dir.join("config.toml").exists(), "配置写回了指定的那个文件");
+        // `/thinking` 是**会话级**的：状态栏变了，但配置文件**不该被写**（否则整个项目的
+        // 默认思考深度就被一次会话内的尝试改了）
+        assert!(
+            !dir.join("config.toml").exists(),
+            "`/thinking` 不该写配置文件：{}",
+            dir.join("config.toml").display()
+        );
 
         // 补全面板的「← 当前」读的是同一份快照
         app.input.set_text("/thinking ");
@@ -3291,6 +3643,161 @@ mod tests {
         app.submit();
         assert!(app.cells.is_empty(), "空命令不产生行");
         assert!(!app.busy);
+    }
+
+    /// 上一回合失败（重试用完 / 网络 / 服务端错）后：**空输入回车 = 重试**，
+    /// 不用再手打一句「继续」。重试**不新增提问**，历史里那条报错也会先被清掉。
+    #[tokio::test]
+    async fn enter_on_an_empty_input_retries_the_failed_turn() {
+        // 故意给个 reqwest 解析不了的地址：回合立刻失败、不联网、不重试
+        let config = crate::config::Config {
+            base_url: "不是地址".into(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let (mut app, mut rx) = app_with_rx_for(config);
+
+        // 先真发一句：它必定失败
+        app.input.set_text("看一下这个 bug");
+        app.submit();
+        assert!(app.busy, "发送后进回合");
+        pump_until_turn_done(&mut app, &mut rx).await;
+        assert_eq!(
+            app.pending,
+            status::Pending::Retry,
+            "失败后该进入「回车即重试」状态"
+        );
+        assert!(
+            squash(&app.render_to_string(80, 24)).contains("⏎重试"),
+            "输入框提示该说回车重试：{}",
+            squash(&app.render_to_string(80, 24))
+        );
+
+        // **空输入**按回车：重试（不新增用户消息）
+        app.input.set_text("");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.busy, "空输入回车也要起一回合（重试）");
+        assert_eq!(app.pending, status::Pending::None, "起手后提示该收掉");
+        assert_eq!(
+            app.cells
+                .iter()
+                .filter(|c| matches!(c, Cell::User(_)))
+                .count(),
+            1,
+            "重试不该再画一条用户消息"
+        );
+
+        pump_until_turn_done(&mut app, &mut rx).await;
+        // 重试也失败了：但历史里提问仍只有一条、报错也仍只一条（旧的先被清掉）
+        {
+            let guard = app.session.try_lock().expect("回合已结束");
+            let roles: Vec<&str> = guard.messages.iter().map(|m| m.role.as_str()).collect();
+            assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
+            assert_eq!(guard.turn_count, 1, "重试不是新的一问");
+        }
+        assert_eq!(
+            app.pending,
+            status::Pending::Retry,
+            "又失败了 → 还能接着按回车重试"
+        );
+    }
+
+    /// `-r` 载入的会话末尾悬着一轮没跑完（最后一条是没人回答的 user）：
+    /// **不该自动发请求**，但空输入按 ⏎ 就是「继续」（不新增提问）。
+    #[tokio::test]
+    async fn enter_on_an_empty_input_continues_a_resumed_turn() {
+        let config = crate::config::Config {
+            base_url: "不是地址".into(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        let mut session = Session::ephemeral(
+            &config,
+            llm,
+            crate::tools::Registry::new(Default::default()),
+        );
+        // 模拟 `-r`：历史末尾是一句没人回答的提问
+        session.push_user("接着上次那个 channel 配置的事");
+        let (mut app, mut rx) = App::new(session, None, None, Picker::halfblocks());
+        // 载入即进「可继续」状态，但**没有**起回合（不花钱）
+        assert_eq!(
+            app.pending,
+            status::Pending::Continue,
+            "末尾悬着一轮 → 回车该能继续"
+        );
+        assert!(!app.busy, "`-r` 不该自动发请求");
+        assert!(
+            squash(&app.render_to_string(80, 24)).contains("⏎继续"),
+            "输入框提示该说继续：{}",
+            squash(&app.render_to_string(80, 24))
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.busy, "空输入回车要起回合（继续那一轮）");
+        assert_eq!(app.pending, status::Pending::None);
+        // 界面上不该多出一条用户消息（历史里那句提问还在）
+        assert_eq!(
+            app.cells
+                .iter()
+                .filter(|c| matches!(c, Cell::User(_)))
+                .count(),
+            1,
+            "继续不该再画一条用户消息"
+        );
+        pump_until_turn_done(&mut app, &mut rx).await;
+        {
+            let guard = app.session.try_lock().expect("回合已结束");
+            let users = guard.messages.iter().filter(|m| m.role == "user").count();
+            assert_eq!(users, 1, "仍然只有原来那一句提问（失败收尾也不算提问）");
+        }
+    }
+
+    /// 等到一次 `TurnDone` 并落到界面上（顺带吃掉沿途的模型列表 / 余额事件）。
+    async fn pump_until_turn_done(app: &mut App, rx: &mut UnboundedReceiver<UiEvent>) {
+        while let Some(event) = rx.recv().await {
+            let done = matches!(event, UiEvent::TurnDone(..));
+            app.on_turn_event(event);
+            if done {
+                return;
+            }
+        }
+        panic!("没等到 TurnDone");
+    }
+
+    /// `!!` 是「让出终端」的入口：空命令给一句提示（这条路径**不碰 tty 判定**，用例里也能跑）。
+    #[test]
+    fn bang_bang_asks_for_a_command() {
+        let mut app = test_app();
+        app.input.insert("!!");
+        app.submit();
+        assert!(
+            last_notice(&app).contains("`!!` 后面要跟命令"),
+            "{}",
+            last_notice(&app)
+        );
+        assert!(!app.busy, "空 `!!` 不该占住 busy");
+        assert!(app.pending_foreground.is_none());
+    }
+
+    /// 管道下跑不了「等人输入」的命令：要从失败正文里认出来并提示改用 `!!`（不自动重跑）。
+    #[test]
+    fn tty_hints_are_recognised() {
+        assert!(looks_like_needs_tty(
+            "Vim: Warning: Input is not from a terminal"
+        ));
+        assert!(looks_like_needs_tty(
+            "Aborting commit due to empty commit message."
+        ));
+        assert!(looks_like_needs_tty(
+            "sudo: no tty present and no askpass program specified"
+        ));
+        assert!(looks_like_needs_tty(
+            "bash: /dev/tty: No such device or address"
+        ));
+        // 误伤检查：普通失败不该提「需要终端」
+        assert!(!looks_like_needs_tty("error[E0308]: mismatched types"));
+        assert!(!looks_like_needs_tty("test result: FAILED. 3 passed"));
     }
 
     /// `!cmd` 是**手动 shell**：直接执行、不进会话上下文，且结果不吃简洁模式。

@@ -53,24 +53,12 @@ pub async fn run(
     // 先按环境变量定好终端图像协议（**不读 stdin**，见 [`pick_terminal_protocol`]）。
     let picker = pick_terminal_protocol();
     let mut terminal = init_terminal()?;
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::EnableMouseCapture,
-        crossterm::event::EnableBracketedPaste,
-        // 窗口焦点（`Event::FocusGained/FocusLost`）：目前只用来让输入框光标在失焦时变暗
-        crossterm::event::EnableFocusChange
-    );
+    enable_modes();
 
     let (app, rx) = app::App::new(session, max_steps, stream, picker);
     let outcome = app.run(&mut terminal, rx).await;
 
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::DisableMouseCapture,
-        crossterm::event::DisableBracketedPaste,
-        crossterm::event::DisableFocusChange
-    );
-    restore_terminal();
+    suspend_terminal();
     // 退出时的提示（保存失败…）留到终端恢复后再写
     match outcome {
         Ok(warning) => {
@@ -81,6 +69,45 @@ pub async fn run(
         }
         Err(e) => Err(e),
     }
+}
+
+/// 开我们自己的三个终端 mode：鼠标捕获、bracketed paste、窗口焦点上报。
+///
+/// ⚠ bracketed paste 不能省：不开的话终端不会用 `\x1b[200~` 包住粘贴内容，多行粘贴会被拆成
+/// 一个个按键（换行 = 回车）→ 粘一段多行文本会在第一行就发出去。
+fn enable_modes() {
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableMouseCapture,
+        crossterm::event::EnableBracketedPaste,
+        // 窗口焦点（`Event::FocusGained/FocusLost`）：目前只用来让输入框光标在失焦时变暗
+        crossterm::event::EnableFocusChange
+    );
+}
+
+/// 把终端**交还**给前台子进程（`!!cmd`）：先关掉我们自己开的三个 mode，再恢复 raw / 备用屏。
+///
+/// 顺序不能反：`execute!` 是往 stdout 写转义序列，必须在离开备用屏之前写完。
+/// 调用方必须同时保证**没有人在读 stdin**（`app` 会在调它之前 drop 掉
+/// [`crossterm::event::EventStream`]——crossterm 的读线程会在 poll 期间把按键吃走）。
+pub(crate) fn suspend_terminal() {
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableFocusChange
+    );
+    restore_terminal();
+}
+
+/// 收回终端：重新开 raw + 备用屏 + 三个 mode。
+///
+/// 返回**新的** `DefaultTerminal`：旧那个的内部屏幕缓冲已经和现在的终端对不上了，
+/// 调用方拿它替换掉（并 `clear()` 一次，强制全量重画）。
+pub(crate) fn resume_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
+    let terminal = init_terminal()?;
+    enable_modes();
+    Ok(terminal)
 }
 
 /// 初始化终端：raw 模式 + 备用屏 + [`ratatui::DefaultTerminal`]。

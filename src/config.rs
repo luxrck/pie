@@ -927,7 +927,7 @@ pub struct Config {
     /// 默认开（由模型名白名单猜改为显式开关：中转站上的多模态模型猜不到）。投递路线：
     /// `files_api = true` → Files API 上传，历史里只存 `file_id`；没有 Files API / 上传失败 →
     /// 回退内联 base64（有 `INLINE_MAX_BYTES` 上限）；`vision = false` 则完全不传图，
-    /// 正文那行 `[图片已读取: …]` 仍在。
+    /// 正文那句「已读取图片…」与头区的 `image` / `mime` / … 仍在。
     pub vision: bool,
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
@@ -1101,9 +1101,10 @@ impl Config {
         out
     }
 
-    /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）——`/model`、`/thinking` 用。
+    /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）。
     ///
-    /// ⚠ 入口目前只有交互层（与 `Session::set_model` 一起）；一次性 CLI 不写配置。
+    /// ⚠ 入口只有「首次落盘一份默认配置」（`ensure_config_file`）与测试。**`/model` / `/thinking`
+    /// 不走这里**：那两个是会话级的（见 `Session::set_model`）——会话里的尝试不该改全局默认值。
     /// 两个 TOML 没有的东西要转写（与 `Deserialize` 侧对称）：
     ///   - `reserved_tokens = None` 写成 `"auto"`（TOML 没有 null）；
     ///   - `compaction = None` 写成 `false`，某一级关掉写成 `tool = false`；

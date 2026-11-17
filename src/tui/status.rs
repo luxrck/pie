@@ -257,11 +257,47 @@ fn currency_symbol(currency: &str) -> String {
     }
 }
 
+/// 「空输入按 ⏎」能做的那件事（决定提示文案）。
+///
+/// 三种情形的动作是**同一个**（`Session::retry`：拿现有历史再跑一轮、不新增提问），
+/// 只是用户看到的“为什么该按回车”不一样。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pending {
+    /// 没有可接的东西（上一轮已正常结束）——同车就是普通发送
+    #[default]
+    None,
+    /// 上一回合以失败收场（重试用完 / 网络 / 服务端错）
+    Retry,
+    /// 历史末尾悬着一轮没跑完（`-r` 载入时最后一条是没人回答的 user）
+    Continue,
+}
+
+impl Pending {
+    pub fn is_some(self) -> bool {
+        !matches!(self, Pending::None)
+    }
+}
+
 /// 键位提示文案（**唯一事实来源**）。
 ///
 /// 它不是单独占一行渲染的底栏，而是被 `App::render` 当成**输入框的 placeholder** 嗂进去
 /// （空输入时才显示）——省下一整行给消息流；代价是输入框里有字时它就看不见了。
-pub fn hint_text(busy: bool, tab: Tab) -> &'static str {
+///
+/// `pending` 非 `None` 时，最重要的键是 ⏎（接着跑），所以整条提示换掉——常规键位提示先让位。
+pub fn hint_text(busy: bool, tab: Tab, pending: Pending) -> &'static str {
+    if !busy {
+        match (pending, tab) {
+            // 「重试 / 继续」在 REPL 画布里也认得（那个视图的 ⏎ 也是发送），
+            // 但别把「Esc 返回对话」挤掉
+            (Pending::Retry, Tab::Repl) => return "上一回合失败 · ⏎ 重试 · Esc 返回对话",
+            (Pending::Retry, Tab::Chat) => return "上一回合失败 · ⏎ 重试 · 写点补充再 ⏎ = 照常发送",
+            (Pending::Continue, Tab::Repl) => return "上一轮没答完 · ⏎ 继续 · Esc 返回对话",
+            (Pending::Continue, Tab::Chat) => {
+                return "上一轮没答完 · ⏎ 继续 · 写点补充再 ⏎ = 照常发送";
+            }
+            (Pending::None, _) => {}
+        }
+    }
     match (tab, busy) {
         // REPL 画布：输入框照旧在（还能发消息），只是提示换成视图相关的键
         (Tab::Repl, false) => "← / → 切视图 · Esc 返回对话 · ⏎ 发送",
@@ -746,5 +782,36 @@ mod tests {
         // 没有用量 / 余额块 → 一个分隔符都不剩（视图指示 `cr` 里也没有）
         assert_eq!(text.matches('│').count(), 0, "{text}");
         assert!(!text.contains("calls"), "{text}");
+    }
+
+    /// 失败后（`retry`）的提示把常规键位换掉：那种时刻该按的是 ⏎；
+    /// REPL 画布额外保留「Esc 返回对话」，回合进行中则不抢提示。
+    #[test]
+    fn hint_text_swaps_in_retry_only_when_idle() {
+        assert!(hint_text(false, Tab::Chat, Pending::Retry).contains("重试"));
+        assert!(hint_text(false, Tab::Repl, Pending::Retry).contains("重试"));
+        assert!(
+            hint_text(false, Tab::Repl, Pending::Retry).contains("Esc"),
+            "画布上的 Esc 语义不能丢"
+        );
+        assert!(
+            !hint_text(true, Tab::Chat, Pending::Retry).contains("重试"),
+            "回合进行中先显示停止 / 滚动"
+        );
+        assert!(!hint_text(false, Tab::Chat, Pending::None).contains("重试"));
+    }
+
+    /// `-r` 之后「上一轮没答完」的提示：说的是**继续**（不是重试），但也是按 ⏎。
+    #[test]
+    fn hint_text_says_continue_for_a_pending_turn() {
+        let text = hint_text(false, Tab::Chat, Pending::Continue);
+        assert!(text.contains("继续") && text.contains("⏎"), "{text}");
+        assert!(!text.contains("失败") && !text.contains("重试"), "{text}");
+        assert!(
+            hint_text(false, Tab::Repl, Pending::Continue).contains("Esc"),
+            "画布上的 Esc 语义不能丢"
+        );
+        assert_eq!(Pending::default(), Pending::None);
+        assert!(!Pending::None.is_some() && Pending::Retry.is_some());
     }
 }

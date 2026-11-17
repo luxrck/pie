@@ -219,7 +219,7 @@ pub fn compact_session(
     // 摘要直接拿手上的 dicts 算，不再读一遍盘
     let digest = summarize_turns(&dicts, config.head, config.tail);
     let mut summary = Message::system(window_summary_text(&path, &digest));
-    summary.compaction = Some(Compaction::session(&path));
+    summary.compaction = Some(Compaction::session(&path, Some(dicts.len())));
 
     // 重开窗口：system 不动，旧摘要留着（不入档），后面接新摘要
     let mut rebuilt: Vec<Message> = Vec::with_capacity(2 + old_summaries.len());
@@ -227,7 +227,7 @@ pub fn compact_session(
     rebuilt.extend(old_summaries);
     rebuilt.push(summary);
     *messages = rebuilt;
-    let event = CompactEvent::session(&path, &digest);
+    let event = CompactEvent::session(&path, &digest, dicts.len());
     Ok(Some((path, event)))
 }
 
@@ -405,8 +405,10 @@ fn compact_turn_span(
         final_text
     });
     let body = lines.join("\n");
+    // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对，`/context info` 拿它报账
+    let folded = span.len();
     if let Some(path) = &path {
-        cb(CompactEvent::turn(path, &body));
+        cb(CompactEvent::turn(path, &body, folded));
     }
     // 落盘失败（极端情况）：只放摘要，不写假指针
     let content = match &path {
@@ -417,7 +419,7 @@ fn compact_turn_span(
         None => body,
     };
     let mut msg = Message::assistant(content);
-    msg.compaction = Some(Compaction::turn(path.as_deref()));
+    msg.compaction = Some(Compaction::turn(path.as_deref(), Some(folded)));
     msg
 }
 

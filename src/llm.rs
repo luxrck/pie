@@ -106,9 +106,22 @@ pub enum Compaction {
     /// 工具级：这条 tool 消息的输出已落盘。
     Tool { path: String },
     /// 轮次级：整轮原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
-    Turn { path: Option<String> },
+    Turn {
+        path: Option<String>,
+        /// 这条摘要**折叠了原先多少条消息**（`None` = 旧会话没记）。
+        ///
+        /// 有了它，「回滚 / 换摘要提示词重压」才核对得起来：落盘件里的原文条数必须与它相等；
+        /// 也才回答得了「这条摘要代表多少历史」（`/context info` 就是这么统计的）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folded: Option<usize>,
+    },
     /// 会话级：整窗口已归档。
-    Session { path: String },
+    Session {
+        path: String,
+        /// 同 `Compaction::Turn` 的 `folded`（窗口块里归档了几条）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folded: Option<usize>,
+    },
 }
 
 impl Compaction {
@@ -118,23 +131,35 @@ impl Compaction {
         }
     }
 
-    pub fn turn(path: Option<&Path>) -> Self {
+    /// 轮次级：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
+    pub fn turn(path: Option<&Path>, folded: Option<usize>) -> Self {
         Self::Turn {
             path: path.map(|p| p.display().to_string()),
+            folded,
         }
     }
 
-    pub fn session(path: &Path) -> Self {
+    /// 会话级：`folded` 见 [`Compaction::turn`]。
+    pub fn session(path: &Path, folded: Option<usize>) -> Self {
         Self::Session {
             path: path.display().to_string(),
+            folded,
         }
     }
 
     /// 落盘原文（只有轮次级落盘失败时是 `None`）。
     pub fn path(&self) -> Option<&str> {
         match self {
-            Self::Tool { path } | Self::Session { path } => Some(path),
-            Self::Turn { path } => path.as_deref(),
+            Self::Tool { path } | Self::Session { path, .. } => Some(path),
+            Self::Turn { path, .. } => path.as_deref(),
+        }
+    }
+
+    /// 这条压缩折叠了多少条原始消息（`None` = 旧会话 / 不知道）。
+    pub fn folded(&self) -> Option<usize> {
+        match self {
+            Self::Tool { .. } => None,
+            Self::Turn { folded, .. } | Self::Session { folded, .. } => *folded,
         }
     }
 }
@@ -181,9 +206,30 @@ pub struct Message {
     /// 回来这行就没了（`reasoning_content` 只说明"思考过"，没说明多久）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thought_ms: Option<u64>,
+    /// 产生这条回复的**模型**：**只进会话文件、不进 API**。
+    ///
+    /// `/model` 是会话级的（见 [`crate::session::Session::set_model`]），配置里只有"当前值"——
+    /// 不在消息上留痕，复盘时就回答不了"这条回答是哪个模型跑的"，成本 / 延迟也没法按模型归因。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 产生这条回复的**思考深度**：同上，只进会话文件。`None` = 这次请求没开思考。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl Message {
+    /// 「半条回复」：assistant 既没正文也没 `tool_calls`（只有思考内容不算答案）。
+    ///
+    /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`LlmError::Incomplete`]）。
+    /// **这种消息绝不能进历史** —— 回放时服务端判 `content or tool_calls must be set`（400），
+    /// 于是之后每一轮都失败，整个会话报废。写入口（`aturn`）拦一次，读入口（`Session::load`）
+    /// 和每次发请求前再清一次（老会话 / 手改过的文件也救得回来）。
+    pub fn is_empty_assistant(&self) -> bool {
+        self.role == "assistant"
+            && self.tool_calls.as_ref().is_none_or(|c| c.is_empty())
+            && self.content_text().trim().is_empty()
+    }
+
     /// 有效的结局：新字段优先；旧会话只有布尔 `failed`；都没有 → `None`
     /// （由回放层退回文本嗅探，见 `tui::pane::tool_status`）。
     pub fn effective_status(&self) -> Option<Status> {
@@ -325,7 +371,7 @@ impl Message {
                 "tool_call_id": self.tool_call_id.clone().unwrap_or_default(),
                 // ⚠ 多模态 parts 必须原样透传：`Session::settle_output` 把读到图的 tool 消息
                 // 构造成 `[{type:text}, {type:file, file_id}]`，只取 `Text` 会把它整条吞成空串 ——
-                // 图（连同那行 `[图片已读取: …]`）就再也到不了模型。
+                // 图（连同那句「已读取图片…」正文）就再也到不了模型。
                 "content": match &self.content {
                     Some(Content::Text(t)) => json!(t),
                     Some(Content::Parts(parts)) => json!(parts),
@@ -445,6 +491,15 @@ pub enum LlmError {
     },
     /// 我们自己解析不了（协议错），重试也没用。
     Protocol(String),
+    /// 回复**不完整**：流在结束标记之前就断了（对端关连接），或者流里带了错误块。
+    ///
+    /// 单独一支的理由：这种事**必须当失败**。旧行为把 EOF 当"流正常结束"，于是半个回复
+    /// （有时只有一句 thinking）被写进历史——而 assistant 既无 `content` 也无 `tool_calls` 时，
+    /// 服务端会拒 `content or tool_calls must be set`（400），**之后每一轮都失败**，整个会话报废。
+    ///
+    /// `retryable()` 为真：一个增量都没吐时重发是安全的（`stream_once` 的判定闭包会在
+    /// "已经吐过增量"时直接 `Retry::Give`，不会重复内容）。
+    Incomplete { what: String },
 }
 
 impl std::fmt::Display for LlmError {
@@ -460,6 +515,7 @@ impl std::fmt::Display for LlmError {
                 write!(f, "HTTP {status}: {body}")
             }
             LlmError::Protocol(m) => write!(f, "协议错误: {m}"),
+            LlmError::Incomplete { what } => write!(f, "回复不完整: {what}"),
         }
     }
 }
@@ -490,7 +546,8 @@ impl LlmError {
     /// 值不值得重试：408/409/429/5xx 与传输层异常；其余 4xx 立刻抛。
     pub fn retryable(&self) -> bool {
         match self {
-            LlmError::Transport(_) | LlmError::Timeout { .. } => true,
+            // `Incomplete` 也在这里：只要还没吐过增量，重发就是安全的（见该变体的注释）
+            LlmError::Transport(_) | LlmError::Timeout { .. } | LlmError::Incomplete { .. } => true,
             LlmError::Api { status, .. } => {
                 *status == 408 || *status == 409 || *status == 429 || *status >= 500
             }
@@ -727,7 +784,8 @@ impl LlmClient {
         })
     }
 
-    /// 切换思考深度（`/thinking`）：同步客户端实例（配置写回由会话层负责）。
+    /// 切换思考深度（`/thinking`）：只同步客户端实例（**不写配置文件** —— 会话级动作，
+    /// 见 `Session::set_reasoning_effort`）。
     /// `None` / `none` / 空串 = 关闭思考（不发 `reasoning_effort`，改发 `thinking: disabled`）。
     pub fn set_reasoning_effort(&mut self, level: Option<&str>) {
         self.reasoning_effort = level
@@ -988,27 +1046,31 @@ impl LlmClient {
                                 line.pop();
                             }
                             let line = String::from_utf8_lossy(&line);
-                            let line = line.trim();
-                            if line.is_empty() || line.starts_with(':') {
-                                continue; // 空行 / keepalive 注释
-                            }
-                            let Some(payload) = line.strip_prefix("data:") else {
-                                continue;
-                            };
-                            let payload = payload.trim();
-                            if payload == "[DONE]" {
+                            let mut on_chunk = on_chunk.lock().unwrap();
+                            if feed_sse_line(&line, &mut state, &mut *on_chunk, emitted)? {
                                 // 直接 return 是安全的：reqwest 的 body 被 drop 即关连接，
                                 // 不存在挂起的异步生成器收尾问题。
                                 return Ok(state.finish());
                             }
-                            let chunk: StreamChunkWire =
-                                serde_json::from_str(payload).map_err(|e| {
-                                    LlmError::Protocol(format!("流式块解析失败: {e} — {payload}"))
-                                })?;
-                            state.absorb(chunk, &mut *on_chunk.lock().unwrap(), emitted);
                         }
                     }
-                    Ok(state.finish())
+                    // 走到这儿 = 对端把连接关了。**先吃掉末尾没有换行的那一行**（有的网关不发结尾\n）。
+                    if !buf.is_empty() {
+                        let line = String::from_utf8_lossy(&buf);
+                        let mut on_chunk = on_chunk.lock().unwrap();
+                        if feed_sse_line(&line, &mut state, &mut *on_chunk, emitted)? {
+                            return Ok(state.finish());
+                        }
+                    }
+                    // **EOF 不是「回复说完了」**：没 `[DONE]`、也没 `finish_reason` → 就是被截断了。
+                    // 旧行为在这里把半个回复当成功返回，于是"只有一句 thinking"的 assistant 被写进
+                    // 历史，之后每一轮请求都被服务端 400 拒（`content or tool_calls must be set`）。
+                    // 注意不能用 `emitted` 代替：只收了几块思考也算吐过增量，但那不是答复。
+                    if state.finished {
+                        return Ok(state.finish());
+                    }
+                    Err(state
+                        .broken("连接在结束标记之前就关了（没有 [DONE]、也没有 finish_reason）"))
                 }
             },
             |attempt, e| {
@@ -1269,19 +1331,38 @@ struct StreamState {
     usage: Usage,
     /// 按 index 归并 tool_call 增量（BTreeMap 保证顺序 = index 顺序）。
     tool_calls: BTreeMap<usize, ToolCall>,
+    /// 见过 `finish_reason`（或者调用方直接把 `[DONE]` 当终态）——**只用来判定**
+    /// 「EOF 算不算正常结束」，见 [`StreamState::broken`]。
+    finished: bool,
 }
 
 impl StreamState {
-    fn absorb<F>(&mut self, chunk: StreamChunkWire, on_chunk: &mut F, emitted: &AtomicBool)
+    /// 吞一个流式块。
+    ///
+    /// 返回 `Err` 只有一种情形：**流里带了 `{"error": …}` 块**。这种块没有 `choices`，
+    /// 不特地认出来就会被"choices 为空 → 忽略"吞掉，最后只剩前面那点增量。
+    fn absorb<F>(
+        &mut self,
+        chunk: StreamChunkWire,
+        on_chunk: &mut F,
+        emitted: &AtomicBool,
+    ) -> Result<(), LlmError>
     where
-        F: FnMut(ChunkEvent),
+        F: FnMut(ChunkEvent) + ?Sized,
     {
+        if let Some(err) = chunk.error {
+            return Err(self.broken(&format!("服务端在流里报错: {}", error_text(&err))));
+        }
         if let Some(u) = chunk.usage {
             self.usage = u;
         }
         let Some(choice) = chunk.choices.into_iter().next() else {
-            return;
+            return Ok(());
         };
+        // 终态只置标志、**不提前返回**：usage 块常在 `finish_reason` 之后
+        if choice.finish_reason.is_some_and(|r| !r.is_empty()) {
+            self.finished = true;
+        }
         let delta = choice.delta;
         if let Some(r) = delta.reasoning_content.filter(|s| !s.is_empty()) {
             self.reasoning.push_str(&r);
@@ -1315,6 +1396,19 @@ impl StreamState {
                 arguments,
             });
         }
+        Ok(())
+    }
+
+    /// 「流没走完」的错：把已经收到的量写进文案，方便分辨是对端断流还是我们自己超时。
+    fn broken(&self, what: &str) -> LlmError {
+        LlmError::Incomplete {
+            what: format!(
+                "{what}（已收到正文 {} 字 / 思考 {} 字 / 工具调用 {} 个）",
+                self.content.chars().count(),
+                self.reasoning.chars().count(),
+                self.tool_calls.len()
+            ),
+        }
     }
 
     fn finish(mut self) -> LlmResult {
@@ -1330,6 +1424,45 @@ impl StreamState {
             usage: self.usage,
         }
     }
+}
+
+/// 处理一条 SSE 文本：返回 `true` = 收到 `[DONE]`（该收工了）。
+///
+/// 空行 / `: keepalive` 注释 / 非 `data:` 行都无操作（与 SSE 规范一致）。
+/// 见 `finish_reason` **不**在这里收工（它只能证明"说完了"，见 [`StreamState::absorb`]）。
+fn feed_sse_line<F>(
+    line: &str,
+    state: &mut StreamState,
+    on_chunk: &mut F,
+    emitted: &AtomicBool,
+) -> Result<bool, LlmError>
+where
+    F: FnMut(ChunkEvent) + ?Sized,
+{
+    let line = line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(false);
+    }
+    let Some(payload) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return Ok(true);
+    }
+    let chunk: StreamChunkWire = serde_json::from_str(payload)
+        .map_err(|e| LlmError::Protocol(format!("流式块解析失败: {e} — {payload}")))?;
+    state.absorb(chunk, on_chunk, emitted)?;
+    Ok(false)
+}
+
+/// 从流里的 `{"error": …}` 块里挑一句人话（OpenAI 兼容端大多是 `{message,type,code}`）。
+fn error_text(v: &Value) -> String {
+    let pick = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let text = pick("message")
+        .or_else(|| pick("type"))
+        .unwrap_or_else(|| v.to_string().chars().take(200).collect());
+    one_line(&text)
 }
 
 // ---------------------------------------------------------------- 线上结构
@@ -1361,12 +1494,19 @@ struct StreamChunkWire {
     choices: Vec<StreamChoice>,
     #[serde(default)]
     usage: Option<Usage>,
+    /// 有的网关断开前不关连接，而是发一个 `data: {"error":{…}}`（OpenAI 兼容端的约定不统一）。
+    /// 不接这个字段就会被当成"choices 为空的块"静默丢掉。
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct StreamChoice {
     #[serde(default)]
     delta: StreamDelta,
+    /// `stop` / `length` / `tool_calls` / `content_filter`：**只有它（或 `[DONE]`）能证明回复说完了**。
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1438,6 +1578,158 @@ mod tests {
     // 单线程的测试里用 `Cell` 计数就行（`Send` 约束只对 spawn 出去的 future 有意义）
     use std::cell::Cell;
 
+    /// 本地假装一个 OpenAI 兼容端：回一段**固定**的 SSE 响应就关连接（不返回 `[DONE]`
+    /// 就是"被截断的流"）。返回 `base_url`。
+    fn fake_sse_endpoint(body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            // 只服务一次：用例里 `max_retries = 0`，一次请求一条连接
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // 先把**整个请求**（头 + `Content-Length` 字节的 body）读干净：留着未读的入站数据
+            // 就 close，内核会回 RST，客户端看到的是"连接被重置"而不是**干净的 EOF**。
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let len: usize = head
+                .split("content-length:")
+                .nth(1)
+                .and_then(|s| s.split("\r\n").next())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body_buf = vec![0u8; len];
+            let _ = stream.read_exact(&mut body_buf);
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            // 写完就半关：客户端读到 EOF，但不会收到 RST
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        });
+        format!("http://{addr}")
+    }
+
+    fn sse_client(base_url: &str) -> LlmClient {
+        let config = Config {
+            model: "m".into(),
+            base_url: base_url.into(),
+            api_key: "k".into(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        LlmClient::new(&config).expect("client")
+    }
+
+    /// **本文件里最重要的一条回归**：流在结束标记之前断掉，绝不能当成功。
+    ///
+    /// 旧行为把 EOF 当"流正常结束"，于是只收到一句 thinking 的半个回复被写进历史；
+    /// 那条 assistant 既无 `content` 也无 `tool_calls`，服务端回 `Invalid assistant message:
+    /// content or tool_calls must be set`（400）—— 之后每一轮都失败，整个会话报废
+    /// （2026-11-03 的 `chat-20261101-214609_271716` 就是这么没的）。
+    #[tokio::test]
+    async fn a_stream_cut_before_the_terminator_is_an_error() {
+        let url = fake_sse_endpoint(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"}}]}\n\n",
+        ));
+        let err = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect_err("没有 [DONE] / finish_reason 的流不能当成功");
+        assert!(matches!(err, LlmError::Incomplete { .. }), "{err}");
+        assert!(err.to_string().contains("思考 3 字"), "{err}");
+    }
+
+    /// 对照：有 `[DONE]` 的流照旧是成功，内容一点不少。
+    #[tokio::test]
+    async fn a_stream_with_done_is_accepted() {
+        let url = fake_sse_endpoint(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        let out = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect("带 [DONE] 的流该成功");
+        assert_eq!(out.content.as_deref(), Some("你好"));
+    }
+
+    /// `finish_reason` 也算终态（有端不发 `[DONE]`）：EOF 到这里就算正常结束。
+    #[tokio::test]
+    async fn a_stream_ending_at_finish_reason_is_accepted() {
+        let url = fake_sse_endpoint(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        ));
+        let out = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect("见了 finish_reason 就算说完");
+        assert_eq!(out.content.as_deref(), Some("好了"));
+    }
+
+    /// `model` / `effort`：**只进会话文件**，绝不进请求体（服务端不认这两个键）。
+    #[test]
+    fn model_and_effort_are_recorded_but_never_sent() {
+        let mut m = Message::assistant("答");
+        m.model = Some("deepseek-v4-pro".into());
+        m.effort = Some("high".into());
+        let api = m.to_api();
+        assert!(api.get("model").is_none(), "{api}");
+        assert!(api.get("effort").is_none(), "{api}");
+        // 落盘形状：读回来一样（复盘时靠它回答"这条是哪个模型跑的"）
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(
+            json.contains("deepseek-v4-pro") && json.contains("\"effort\":\"high\""),
+            "{json}"
+        );
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(back.effort.as_deref(), Some("high"));
+        // 老会话没有这两个键也读得回来
+        let old: Message = serde_json::from_str(r#"{"role":"assistant","content":"答"}"#).unwrap();
+        assert!(old.model.is_none() && old.effort.is_none());
+    }
+
+    /// 「半条回复」的判定：只要没有正文也没有 `tool_calls` 就算（思考内容不算答案）。
+    #[test]
+    fn empty_assistant_detection_covers_the_degenerate_shapes() {
+        let only_thinking = Message {
+            role: "assistant".into(),
+            reasoning_content: Some("The".into()),
+            ..Default::default()
+        };
+        assert!(only_thinking.is_empty_assistant());
+        let blank = Message::assistant("  \n ");
+        assert!(blank.is_empty_assistant());
+        let empty_calls = Message {
+            role: "assistant".into(),
+            tool_calls: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(empty_calls.is_empty_assistant());
+        // 有正文 / 有工具调用 / 不是 assistant 的，一律不算
+        assert!(!Message::assistant("答").is_empty_assistant());
+        let with_calls = Message {
+            role: "assistant".into(),
+            tool_calls: Some(vec![ToolCall::default()]),
+            ..Default::default()
+        };
+        assert!(!with_calls.is_empty_assistant());
+        assert!(!Message::user("").is_empty_assistant());
+    }
+
     /// 压缩元数据与「落盘」绑死：**工具级一定带原文**（只有轮次级会「已压过但没落盘」）。
     ///
     /// 这是 2026-10-02 那个 bug 的护栏：会话层曾无条件调旧的 `mark_compressed(1, spill)`
@@ -1458,19 +1750,27 @@ mod tests {
         assert_eq!(path_of(&tool).as_deref(), Some("/tmp/raw-ab12"));
 
         let mut turn = Message::assistant("摘要");
-        turn.compaction = Some(Compaction::turn(Some(raw)));
+        turn.compaction = Some(Compaction::turn(Some(raw), Some(12)));
         assert_eq!(path_of(&turn).as_deref(), Some("/tmp/raw-ab12"));
+        assert_eq!(
+            turn.compaction.as_ref().and_then(Compaction::folded),
+            Some(12)
+        );
         // 落盘失败：还是轮次级（已压过），只是没有可回查的指针 —— 光看路径区分不出这两件事
         let mut failed = Message::assistant("摘要");
-        failed.compaction = Some(Compaction::turn(None));
+        failed.compaction = Some(Compaction::turn(None, Some(3)));
         assert!(matches!(
             &failed.compaction,
-            Some(Compaction::Turn { path: None })
+            Some(Compaction::Turn { path: None, .. })
         ));
 
         let mut window = Message::system("窗口摘要");
-        window.compaction = Some(Compaction::session(raw));
+        window.compaction = Some(Compaction::session(raw, Some(40)));
         assert_eq!(path_of(&window).as_deref(), Some("/tmp/raw-ab12"));
+        assert_eq!(
+            window.compaction.as_ref().and_then(Compaction::folded),
+            Some(40)
+        );
 
         // 没落盘的原始消息：没有元数据（工具级压缩据此才认得出它还没压过）
         let fresh = Message::tool_result("c2", "read", "x");
@@ -1491,8 +1791,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             bare.compaction,
-            Some(Compaction::Turn { path: None })
+            Some(Compaction::Turn {
+                path: None,
+                folded: None
+            })
         ));
+        // 老会话没有 `folded` 也能读（= 不知道，而不是 0）
+        let old: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":"摘要","compaction":{"kind":"turn","path":"/tmp/raw-ab12"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.compaction.as_ref().and_then(Compaction::folded), None);
     }
 
     /// `thought_ms` 是纯本地元数据：**绝不进 API 请求体**（回放才用它）。
@@ -1519,13 +1828,13 @@ mod tests {
     /// `read` 读到图时 `Session::settle_output` 先备好附件、再用
     /// [`Message::tool_result_with_attachments`] 一次构造出 `[{type:text}, {type:file, file_id}]`
     /// （或 `image_url` 内联）；`to_api` 的 tool 分支只取 `Text` 会把它整条吞成空串 ——
-    /// 图连那行 `[图片已读取: …]` 一起到不了模型（模型只能瞎猜着描述）。
+    /// 图连那句「已读取图片…」正文一起到不了模型（模型只能瞎猜着描述）。
     #[test]
     fn tool_message_passes_content_parts_through_to_the_api() {
         let m = Message::tool_result_with_attachments(
             "call_1",
             "read",
-            "[图片已读取: path=/tmp/a.png]",
+            "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）",
             &[Delivered::File {
                 file_id: "file-abc".into(),
             }],
@@ -1848,22 +2157,39 @@ mod tests {
         assert_eq!(u.reasoning_tokens(), Some(7));
     }
 
+    /// 扫一块流：`(state, chunk_json, 收到的增量, emitted)`。
+    fn absorb_json(
+        state: &mut StreamState,
+        v: Value,
+        seen: &mut Vec<ChunkEvent>,
+        emitted: &AtomicBool,
+    ) -> Result<(), LlmError> {
+        let chunk: StreamChunkWire = serde_json::from_value(v).unwrap();
+        state.absorb(chunk, &mut |c| seen.push(c), emitted)
+    }
+
     #[test]
     fn stream_state_merges_tool_call_deltas_by_index() {
         let mut state = StreamState::default();
         let emitted = AtomicBool::new(false);
         let mut seen = Vec::new();
-        let mut feed = |v: Value| {
-            let chunk: StreamChunkWire = serde_json::from_value(v).unwrap();
-            state.absorb(chunk, &mut |c| seen.push(c), &emitted);
-        };
+        let mut feed = |v: Value| absorb_json(&mut state, v, &mut seen, &emitted);
         feed(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"pa"}}]}}]}),
-        );
+        )
+        .expect("正常块不该报错");
         feed(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]}}]}),
+        )
+        .expect("正常块不该报错");
+        // usage 块常在 `finish_reason` **之后**：见到终态不能提前收工，否则 token 上报丢掉
+        feed(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})).expect("正常块");
+        feed(json!({"choices":[{"delta":{"content":"done"}}],"usage":{"prompt_tokens":1}}))
+            .expect("正常块不该报错");
+        assert!(
+            state.finished,
+            "`finish_reason` 该把终态标志置上（只置标志、不提前收工）"
         );
-        feed(json!({"choices":[{"delta":{"content":"done"}}],"usage":{"prompt_tokens":1}}));
         let result = state.finish();
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].function.name, "read");
@@ -1873,5 +2199,50 @@ mod tests {
         assert_eq!(result.usage.prompt_tokens, Some(1));
         assert!(emitted.load(Ordering::Relaxed));
         assert_eq!(seen.len(), 3);
+    }
+
+    /// 流里带 `{"error":…}` 块：**必须报错**。不认它就会被"choices 为空 → 忽略"吞掉，
+    /// 只剩前面那点增量 → 半个回复当成功（2026-11-03 那次会话报废就是这么来的）。
+    #[test]
+    fn stream_state_reports_an_inline_error_chunk() {
+        let mut state = StreamState::default();
+        let emitted = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        absorb_json(
+            &mut state,
+            json!({"choices":[{"delta":{"reasoning_content":"The"}}]}),
+            &mut seen,
+            &emitted,
+        )
+        .expect("增量块本身没问题");
+        assert!(!state.finished);
+        let err = absorb_json(
+            &mut state,
+            json!({"error":{"message":"upstream closed","type":"server_error"}}),
+            &mut seen,
+            &emitted,
+        )
+        .expect_err("流里的 error 块该变成错误");
+        let text = err.to_string();
+        assert!(text.contains("回复不完整"), "{text}");
+        assert!(text.contains("upstream closed"), "{text}");
+        // 已经收到的量要写进文案（判是断流还是我们的问题）
+        assert!(text.contains("思考 3 字"), "{text}");
+    }
+
+    /// `feed_sse_line` 的三种"不值得处理"的行 + `[DONE]` 的判定。
+    #[test]
+    fn sse_lines_ignore_keepalives_and_stop_at_done() {
+        let mut state = StreamState::default();
+        let emitted = AtomicBool::new(false);
+        let mut chunks = Vec::new();
+        for line in ["", ": keepalive", "event: finish", "data: {\"choices\":[]}"] {
+            assert!(
+                !feed_sse_line(line, &mut state, &mut |c| chunks.push(c), &emitted).unwrap(),
+                "{line:?} 不该收工"
+            );
+        }
+        assert!(chunks.is_empty());
+        assert!(feed_sse_line("data: [DONE]", &mut state, &mut |_| {}, &emitted).unwrap());
     }
 }

@@ -459,8 +459,8 @@ session.on("tool_call", no_rm)
                     plugins: vec![self.dir.to_string_lossy().into_owned()],
                 },
                 storage: crate::config::Storage::at(self.dir.join("storage")),
-                // 插件能让会话写配置（`S.set_model(…)` → `persist_config`）——
-                // 指到临时目录，别碰用户真实的 `~/.pie/config.toml`
+                // 插件能改会话的模型 / 思考深度（`S.set_model(…)`）；`config_file` 仍指到临时目录——
+                // 万一以后又有写配置的路径，别碰用户真实的 `~/.pie/config.toml`
                 config_file: Some(self.dir.join("config.toml")),
                 ..Default::default()
             }

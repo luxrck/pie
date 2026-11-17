@@ -134,6 +134,10 @@ pub enum CompactEvent {
         hash: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         summary: String,
+        /// 折叠了原先多少条消息（`None` = 旧会话没记）。与 `Message.compaction` 的 `folded`
+        /// 同口径：回滚 / 重压时拿它跟落盘件里的条数核对。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folded: Option<usize>,
     },
     /// 会话级（level 3）：整段历史落盘成窗口块。
     Session {
@@ -144,6 +148,9 @@ pub enum CompactEvent {
         hash: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         summary: String,
+        /// 同 `CompactEvent::Turn` 的 `folded`（窗口块里归档了几条）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folded: Option<usize>,
     },
 }
 
@@ -158,23 +165,33 @@ impl CompactEvent {
         }
     }
 
-    /// 轮次级事件（level 2）。摘要只留前 200 字。
-    pub fn turn(path: &Path, summary: &str) -> Self {
+    /// 轮次级事件（level 2）。摘要只留前 200 字；`folded` = 这次折掉的原文消息条数。
+    pub fn turn(path: &Path, summary: &str, folded: usize) -> Self {
         Self::Turn {
             ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
             hash: crate::config::hash_of(path),
             summary: summary.chars().take(200).collect(),
+            folded: Some(folded),
         }
     }
 
-    /// 会话级事件（level 3）。摘要只留前 200 字。
-    pub fn session(path: &Path, summary: &str) -> Self {
+    /// 会话级事件（level 3）。摘要只留前 200 字；`folded` 见 [`CompactEvent::turn`]。
+    pub fn session(path: &Path, summary: &str, folded: usize) -> Self {
         Self::Session {
             ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
             hash: crate::config::hash_of(path),
             summary: summary.chars().take(200).collect(),
+            folded: Some(folded),
+        }
+    }
+
+    /// 这次压缩折掉了多少条原始消息（`None` = 旧会话没记）。
+    pub fn folded(&self) -> Option<usize> {
+        match self {
+            Self::Tool { .. } => None,
+            Self::Turn { folded, .. } | Self::Session { folded, .. } => *folded,
         }
     }
 
@@ -268,6 +285,11 @@ impl SessionEvent {
 /// `#[serde(untagged)]`：序列化时**摊平**成内层（`{"type":"tool_call",…}`）—— 与绑定那套 dict、
 /// 与宿主协议同形（不会多一层 `{"type":"turn",…}`）。
 /// 订阅时按 [`Event::name`] 过滤。
+///
+/// `large_enum_variant` 允许：最大变体是 `TurnEvent::Message`（带整条 `Message`，随字段增多超过
+/// 200 字节差值）。这层是**一次性的信封**（构造即发送、不长期存取），把 `Message` 装箱只是把
+/// 一次 memcpy 换成一次堆分配 + 间接寻址，反而多一道开销 —— 真正该拆的时刻是它开始长驻集合。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Event {

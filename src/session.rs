@@ -47,6 +47,34 @@ use crate::event::{Event, EventBus, SessionEvent, Subscription};
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
 pub(crate) const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 
+/// 这条消息是「请求失败」的收尾消息（[`Session::push_error_turn`] 写的）吗？
+///
+/// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
+/// 不然模型把上一句回答当成一段报错文本。
+fn is_error_turn(m: &Message) -> bool {
+    matches!(&m.content, Some(Content::Text(t)) if t.starts_with(ERROR_TURN_PREFIX))
+}
+
+/// 一次回合的输入：新的一问，还是重试上一回合。
+///
+/// [`TurnInput::Retry`] **不写 user 消息**（历史里那条提问还在），只把失败留下的收尾消息
+/// 清掉重发——否则重试会把同一句话再说一遍，模型看到的是“用户又催了一次”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnInput<'a> {
+    User(&'a str),
+    Retry,
+}
+
+impl TurnInput<'_> {
+    /// `turn_start` 事件里的 `input`（重试没有新的用户输入 → 空串，不编一个假的提问）。
+    fn event_input(&self) -> String {
+        match self {
+            Self::User(text) => text.to_string(),
+            Self::Retry => String::new(),
+        }
+    }
+}
+
 /// 内联 base64 的字节上限：内联的图会留在历史里、每轮请求重发，太大直接打爆上下文
 /// （超过就只留正文那行文本描述）。
 const INLINE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -216,8 +244,14 @@ impl Session {
         Ok(models)
     }
 
-    /// 切模型（`/model <id>`）：改配置 + 同步客户端实例，并把配置写回文件。
-    /// 返回一句提示（写不进去就说明“仅本次生效”）。
+    /// 切模型（`/model <id>`）：**只改本会话**（内存 + 客户端实例），**不写配置文件**。
+    ///
+    /// 为什么不写回：`/model` 是**会话级**动作（"这次想用另一个模型试试"），一旦顺手改了
+    /// `config.toml`，之后每一个新会话（包括别的项目里的）默认模型都跟着变了 —— 当场看不出来，
+    /// 事后极难查。改默认值请用 `pie setup` / 手改配置。
+    ///
+    /// 切换本身会落到历史的每条 assistant 消息上（`Message.model`）——复盘时才分得清
+    /// "这条是哪个模型跑的"；只靠配置里的"当前值"是答不了的。
     ///
     /// ⚠ 暂时只有单测在读它：入口是交互层的 `/model` 命令。
     #[allow(dead_code)]
@@ -232,23 +266,21 @@ impl Session {
                 }),
                 None,
             );
+            format!("已切到 {name}（仅本会话；默认模型见配置文件）")
+        } else {
+            format!("模型已是 {name}")
         }
-        self.persist_config()
     }
 
-    /// 切思考深度（`/thinking <none|low|high|max>`）：同上。
+    /// 切思考深度（`/thinking <none|low|high|max>`）：同上，**只影响本会话**、不写配置文件。
     #[allow(dead_code)] // 入口是交互层的 `/thinking`
     pub fn set_reasoning_effort(&mut self, level: &str) -> String {
         self.config.reasoning_effort = level.to_string();
         self.llm
             .set_reasoning_effort(self.config.normalized_reasoning_effort());
-        self.persist_config()
-    }
-
-    fn persist_config(&self) -> String {
-        match self.config.save() {
-            Ok(_) => "已写入配置".to_string(),
-            Err(e) => format!("配置写入失败: {e}（仅本次会话生效）"),
+        match self.config.normalized_reasoning_effort() {
+            Some(level) => format!("思考深度 = {level}（仅本会话；默认值见配置文件）"),
+            None => "思考已关闭（仅本会话；默认值见配置文件）".to_string(),
         }
     }
 
@@ -336,29 +368,66 @@ impl Session {
         session.state.tool_states().load(&state);
 
         let messages_path = dir.join(MESSAGES_FILE);
-        let text = fs::read_to_string(&messages_path)
+        // **按字节读、逐行容错**：一行坏就整份会话打不开（`-r` 直接报错）比丢那一行差得多。
+        // 两种坏法都得忍：写了一半的残行（对端断死之前 / 手改过的文件），以及被砍在
+        // 多字节字符中间的 UTF-8（`from_utf8_lossy` 会变成 U+FFFD → 那行 JSON 解析失败 → 跳过）。
+        let bytes = fs::read(&messages_path)
             .map_err(|e| format!("读取会话消息失败 {}: {e}", messages_path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
         let mut restored: Vec<Message> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
         for (n, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(line)
-                .map_err(|e| format!("会话消息第 {} 行不是合法 JSON: {e}", n + 1))?;
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                skipped.push(format!("第 {} 行不是合法 JSON", n + 1));
+                continue;
+            };
             // 旧 system（提示词 / 窗口摘要）丢掉：按当前提示词重建
             if value.get("role").and_then(Value::as_str) == Some("system") {
                 continue;
             }
-            let msg: Message = serde_json::from_value(value)
-                .map_err(|e| format!("会话消息第 {} 行不是合法消息: {e}", n + 1))?;
-            restored.push(msg);
+            match serde_json::from_value::<Message>(value) {
+                Ok(msg) => restored.push(msg),
+                Err(e) => skipped.push(format!("第 {} 行不是合法消息: {e}", n + 1)),
+            }
         }
-        // 防御：带 tool_calls 却没有 reasoning_content 的 assistant 消息补空串
+        if !skipped.is_empty() {
+            // 不静默：丢了什么、丢了几行说清楚（下一次 `save` 就会把这行去掉）
+            crate::log::warn(format!(
+                "[warn] 会话消息有 {} 行读不出来，已跳过：{}",
+                skipped.len(),
+                skipped.join(" / ")
+            ));
+        }
+        // 防御一：带 tool_calls 却没有 reasoning_content 的 assistant 消息补空串
         // （thinking 模式回放这种历史会被 DeepSeek 判 400）
         for m in &mut restored {
             if m.tool_calls.is_some() && m.reasoning_content.is_none() {
                 m.reasoning_content = Some(String::new());
             }
+        }
+        // 防御二：**从第一条坏消息起，把后面整段丢掉**（不逐条挑拣）。
+        //
+        // 坏消息 = 空 assistant（断流只剩半条回复）或 `[请求失败] …`（`push_error_turn` 的本地记账）。
+        // 一条会话里出现这种消息，就意味着“从那一刻起这轮没正常结束”，而之后的 `继续` / 又一条
+        // `[请求失败]` 全是那件事的残渣。逐条删会把它们拼成一条**用户没写过的**拼接消息（
+        // “提问\n\n你好\n\n继续”），而回放 / 模型看到的应当只是真实发生过的东西：
+        // 直接截断，尾巴停在「最后一条没得到回答的提问」——接着问就行。
+        //
+        // 为什么不会误伤“失败之后又聊了很多轮”的会话：`sanitize_history` 每轮发请求前都会清掉
+        // 尾部的这类消息，所以新会话里的坏消息**只会出现在尾巴上**（这次载入就是修它）。
+        if let Some(i) = restored
+            .iter()
+            .position(|m| m.is_empty_assistant() || is_error_turn(m))
+        {
+            let dropped = restored.len() - i;
+            restored.truncate(i);
+            crate::log::warn(format!(
+                "[warn] 历史第 {} 条起是断流 / 请求失败的残留痕迹，已连同其后 {dropped} 条一并丢弃（尾巴停在最后一条没得到回答的提问）",
+                i + 1
+            ));
         }
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次
         session.turn_count = restored
@@ -404,7 +473,8 @@ impl Session {
                 session_config.head,
                 session_config.tail,
             ));
-            msg.compaction = Some(Compaction::session(block.as_path()));
+            // 重建窗口摘要时条数已不可知（块里的归档件才是真相）→ `folded: None`
+            msg.compaction = Some(Compaction::session(block.as_path(), None));
             out.push(msg);
         }
         out
@@ -463,6 +533,40 @@ impl Session {
     /// 只是历史里这对 user/assistant 始终成对。
     fn push_error_turn(&mut self, err: &LlmError) {
         self.push_message(Message::assistant(format!("{ERROR_TURN_PREFIX}{err}")));
+    }
+
+    /// 清掉历史**尾部**的失败收尾消息（[`Session::push_error_turn`] 写的 `[请求失败] …`）。
+    ///
+    /// 重试前必须清（见 [`TurnInput::Retry`]）：那条消息是**本地记账**，不是模型说过的话。
+    /// 连续失败几次就有几条，一起清。返回清掉的条数。
+    fn drop_error_turns(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.messages.last().is_some_and(is_error_turn) {
+            self.messages.pop();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// 发请求前的历史自洽检查：丢掉「半条回复」（见 [`Message::is_empty_assistant`]）。
+    ///
+    /// 这种消息只可能来自断流 / 服务端空回复。它留在历史里 → 之后**每一轮**请求都被判
+    /// 400（`content or tool_calls must be set`），而 `push_error_turn` 只会往后追加、
+    /// 永远不会清掉它 —— 会话就废了。每轮开头（含首轮）都清一次：已经被污染的老会话，
+    /// 下一次提问就自己好了。返回丢掉的条数。
+    fn sanitize_history(&mut self) -> usize {
+        let before = self.messages.len();
+        self.messages.retain(|m| !m.is_empty_assistant());
+        let mut dropped = before - self.messages.len();
+        // 尾部的「请求失败」收尾消息也清掉（与 `load` 同口径）：它只是本地记账，
+        // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
+        dropped += self.drop_error_turns();
+        if dropped > 0 {
+            crate::log::warn(format!(
+                "[warn] 历史里有 {dropped} 条本地记账消息（断流残留 / 请求失败），发请求前已丢弃"
+            ));
+        }
+        dropped
     }
 
     /// 把一条消息写进历史，并广播 [`TurnEvent::Message`]（**这条消息组装完了**）。
@@ -573,8 +677,42 @@ impl Session {
         parallel_tools: Option<bool>,
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
-        // 回合的入口 / 出口在这里统一发（**覆盖所有退出路径**：正常结束、取消、请求失败）——
-        // 主体挪进 `aturn_inner`，否则那几处 `return Err(..)` 会漏掉 `TurnDone`。
+        self.run_turn(
+            TurnInput::User(input),
+            max_steps,
+            parallel_tools,
+            request_options,
+        )
+        .await
+    }
+
+    /// **重试上一回合**（上一轮以 [`LlmError`] 收场时用）：把失败留下的收尾消息清掉，
+    /// 拿同一份历史再问一次——**不新增 user 消息**（历史里那条提问还在）。
+    ///
+    /// 为什么不是「再发一句『继续』」：那会让模型看到“用户又催了一次”，
+    /// 而且重试几次就攒几句废话；真正的意图只是“再试一次刚才那次失败”。
+    ///
+    /// 历史里没有用户输入（比如 `/reset` 之后）→ 什么也不做，返回 `Ok("")`。
+    pub async fn retry(
+        &mut self,
+        max_steps: Option<usize>,
+        parallel_tools: Option<bool>,
+        request_options: RequestOptions<'_>,
+    ) -> Result<String, LlmError> {
+        self.run_turn(TurnInput::Retry, max_steps, parallel_tools, request_options)
+            .await
+    }
+
+    /// [`Session::aturn`] / [`Session::retry`] 的公共壳：回合的 `TurnStart` / `TurnDone` 在这里
+    /// 统一发（**覆盖所有退出路径**：正常结束、取消、请求失败）——主体在 `aturn_inner`，
+    /// 否则那几处 `return Err(..)` 会漏掉 `TurnDone`。
+    async fn run_turn(
+        &mut self,
+        input: TurnInput<'_>,
+        max_steps: Option<usize>,
+        parallel_tools: Option<bool>,
+        request_options: RequestOptions<'_>,
+    ) -> Result<String, LlmError> {
         let started = std::time::Instant::now();
         // 取消信号是**会话级**的（不是形参）：新回合从「未取消」开始。
         self.cancel.reset();
@@ -582,7 +720,7 @@ impl Session {
         let bus = self.bus.clone();
         bus.send(
             Event::Session(SessionEvent::TurnStart {
-                input: input.to_string(),
+                input: input.event_input(),
             }),
             None,
         );
@@ -604,11 +742,11 @@ impl Session {
         result
     }
 
-    /// 回合主体（原 `aturn`）：`TurnStart` / `TurnDone` 已由 [`Session::aturn`] 统一包住。
+    /// 回合主体（原 `aturn`）：`TurnStart` / `TurnDone` 已由 [`Session::run_turn`] 统一包住。
     #[allow(clippy::too_many_arguments)]
     async fn aturn_inner(
         &mut self,
-        input: &str,
+        input: TurnInput<'_>,
         max_steps: Option<usize>,
         parallel_tools: Option<bool>,
         request_options: RequestOptions<'_>,
@@ -636,7 +774,22 @@ impl Session {
         // 再校准 system prompt 末尾那节（cwd 可能被 `/cd` 改过）——都必须先于任何请求
         self.collect_repl_blocks();
         self.refresh_runtime_state();
-        self.push_user(input);
+        // 上一个回合可能留下「半条回复」（断流 / 空回复）：**绝不能发给服务端**，见 `sanitize_history`。
+        // 出错的那条已经由 `push_error_turn` 补上了，所以这里只是把残留清掉。
+        self.sanitize_history();
+        match input {
+            TurnInput::User(text) => self.push_user(text),
+            TurnInput::Retry => {
+                // 重试：**不新增提问**。失败留下的 `[请求失败] …` 已经由上面的
+                // `sanitize_history` 清掉了（它每轮都清尾部的本地记账消息）。
+                // 剩下的唯一要考虑的事：历史里根本没提问（比如 `/reset` 之后）
+                // → 不发一轮只有 system 的空请求。
+                if !self.messages.iter().any(|m| m.role == "user") {
+                    crate::log::warn("[warn] 重试：历史里没有用户输入，什么也没做");
+                    return Ok(String::new());
+                }
+            }
+        }
         // 转录快照（解释器的 `history()` 读它）——每轮重写，于是会话进行中也能查到历史
         self.write_transcript();
         // 压缩事件先攒在本地（`self.messages` 这会儿正被借出去跑回合）→ 回合末并进字段
@@ -648,6 +801,19 @@ impl Session {
         let use_stream = request_options.stream();
         // `parallel_tools: None` = 跟随配置
         let use_parallel = parallel_tools.unwrap_or(self.config.parallel_tools);
+        // 本回合的思考深度：**只用于给 assistant 消息留痕**（真正决定请求体的是 `request_options`
+        // + 客户端自身）。按次覆盖优先，其次配置；`None` = 这次没开思考。
+        let effort: Option<String> = match &request_options {
+            RequestOptions::ChatCompletions {
+                reasoning_effort, ..
+            } => match reasoning_effort {
+                Some(level) => crate::config::normalize_reasoning_effort(level).map(str::to_string),
+                None => self
+                    .config
+                    .normalized_reasoning_effort()
+                    .map(str::to_string),
+            },
+        };
         let mut steps = 0usize;
         let mut answer: Option<String> = None;
         let mut done = false;
@@ -760,6 +926,29 @@ impl Session {
 
             let tool_calls = result.tool_calls.clone();
             self.usage.record(&result.usage);
+            // **空回复不许进历史**：既没正文也没 tool_calls 的 assistant 回放时会被判
+            // `content or tool_calls must be set`（400），一写进去就会让之后每一轮都失败。
+            // 流式路径下这种情况已经被 `LlmError::Incomplete` 拦掉了（没有 `[DONE]` / `finish_reason`
+            // 就该报错）；这里是第二道闸，管「非流式返回空」与各种服务器怪行为。
+            if result
+                .content
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+                && tool_calls.is_empty()
+            {
+                let e = LlmError::Incomplete {
+                    what: format!(
+                        "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
+                        result
+                            .reasoning_content
+                            .as_deref()
+                            .map(|r| r.chars().count())
+                            .unwrap_or(0)
+                    ),
+                };
+                self.push_error_turn(&e); // 留一条合法 assistant，user 不悬空
+                return Err(e);
+            }
             // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
             let (stats, mut events) = context::maybe_compact(
                 &mut self.messages,
@@ -779,6 +968,10 @@ impl Session {
                 tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
                 reasoning_content: result.reasoning_content.clone(),
                 thought_ms: clock.take_ms(), // 本次「思考」时长（None = 这轮模型没给 reasoning）
+                // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。`/model`
+                // 与 `/thinking` 是会话级的，不记的话复盘就分不清哪条是哪个模型跑的。
+                model: Some(self.llm.model.clone()),
+                effort: effort.clone(),
                 ..Default::default()
             });
 
@@ -921,7 +1114,7 @@ impl Session {
     ///
     /// 图的两条投递路，取决于配置：
     ///
-    /// - `vision = false` → **不传图**（正文那行 `[图片已读取: …]` 仍在）；
+    /// - `vision = false` → **不传图**（正文那句「已读取图片…」与头区 `image` / `mime` 仍在）；
     /// - `vision && files_api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
     /// - `vision && !files_api`（或上传失败）→ **回退内联 base64**（`image_url` data URI）——
     ///   图会留在历史里每轮重发，所以有 `INLINE_MAX_BYTES` 上限，超了只告警不内联。
@@ -1123,7 +1316,7 @@ impl Session {
                 }
                 *part = json!({
                     "type": "text",
-                    "text": "[图片已失效（file_id 不再可用），需要时重新 read 该文件]",
+                    "text": "图片已失效（file_id 不再可用），需要时重新 read 该文件",
                 });
                 changed = true;
             }
@@ -1303,6 +1496,21 @@ impl Session {
     /// 恢复 / 新建后的概览（CLI 提示用）。
     pub fn summary(&self) -> String {
         format!("{} 轮历史，{} 次请求", self.turn_count, self.usage.calls)
+    }
+
+    /// 历史末尾是不是「一轮还没跑完」——`-r` 之后据此决定空输入回车能不能接着跑。
+    ///
+    /// 只看**最后一条**：`user`（问了没答，例如上一轮请求失败 / 进程被杀）算；
+    /// 以 `assistant` 收尾（含取消的终止消息）不算——那一轮已经结束了。
+    ///
+    /// 为什么**不**把 `tool` 收尾也算进来：那可能是「一批工具只跑了一半」的残局，
+    /// 直接续跑会被 API 判 `tool_calls` 配对不上（那是另一类伤，不该被回车一把送出去）。
+    ///
+    /// 也**不该在 `-r` 时自动发请求**：载入会话是“把现场摆回来”，花不花钱由用户按回车决定。
+    pub fn has_pending_turn(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|m| m.role == "user" && !m.synthetic)
     }
 
     /// 手动压缩（`/compact`）：不看水位，按 `mode` 压；轮次级一路压到不能再压。
@@ -1641,6 +1849,7 @@ impl Session {
 
         let mut counts = [0i64; 3];
         let mut evicted: i64 = 0;
+        let mut folded: i64 = 0;
         for e in &self.compaction_events {
             match e.level() {
                 1 => counts[0] += 1,
@@ -1651,14 +1860,17 @@ impl Session {
             if let Ok(meta) = std::fs::metadata(e.raw_path()) {
                 evicted += meta.len() as i64;
             }
+            // 轮次 / 会话级才折叠消息（工具级只换正文）。老会话没记 → 不计入，也不编一个 0
+            folded += e.folded().unwrap_or(0) as i64;
         }
         parts.push(format!(
             "上下文压缩：{} / {} / {} (工具级 / 轮次级 / 会话级)",
             counts[0], counts[1], counts[2]
         ));
         parts.push(format!(
-            "本会话已压缩 {} 次 (当前为压缩视图)，落盘原文 {} 字节 (可经指针恢复)",
+            "本会话已压缩 {} 次 (当前为压缩视图)，折叠原文 {} 条，落盘原文 {} 字节 (可经指针恢复)",
             self.compaction_events.len(),
+            config::thousands(folded),
             config::thousands(evicted)
         ));
         parts.push(format!(
@@ -2595,7 +2807,7 @@ mod tests {
                 size: 8,
                 dim: Some((13, 7)),
             }],
-            ..ToolOutput::text("[图片已读取: path=…, mime=image/png, size=8]")
+            ..ToolOutput::text("已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）")
         };
         let call = ToolCall {
             id: "call_1".into(),
@@ -2629,7 +2841,7 @@ mod tests {
             ..Default::default() // vision = true
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
-        let text = "[图片已读取: path=…, mime=image/png, size=8]";
+        let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
         let out = ToolOutput {
             attachments: vec![Attachment::Model {
                 path: png.clone(),
@@ -2780,7 +2992,7 @@ mod tests {
         let turn = raw(&blob, "turn");
         let mut summary =
             Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
-        summary.compaction = Some(Compaction::turn(Some(&turn)));
+        summary.compaction = Some(Compaction::turn(Some(&turn), Some(3)));
         s.messages.push(summary);
 
         let full = s.full_history();
@@ -2817,7 +3029,7 @@ mod tests {
         let turn = raw("[]", "turn");
         let mut summary =
             Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
-        summary.compaction = Some(Compaction::turn(Some(&turn)));
+        summary.compaction = Some(Compaction::turn(Some(&turn), Some(3)));
         s.messages.push(summary);
         std::fs::remove_file(&turn).unwrap();
 
@@ -3226,9 +3438,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&moved);
     }
 
-    /// `/model`、`/thinking`：改配置 + 同步客户端实例 + 写回文件。
+    /// `/model`、`/thinking`：**只改本会话**（内存 + 客户端实例），**不写配置文件** ——
+    /// 会话级动作不该把"这次想换个模型"变成"以后所有会话的默认值"。
     #[test]
-    fn set_model_and_thinking_persist_config() {
+    fn set_model_and_thinking_are_session_scoped() {
         let _g = env_lock();
         let dir = pie_dir_tmp("setmodel");
         let path = dir.join("config.toml");
@@ -3242,14 +3455,21 @@ mod tests {
             llm(),
             registry(),
         );
-        assert_eq!(s.set_model("deepseek-v4-pro"), "已写入配置");
+        let model_before = s.config.model.clone();
+        let msg = s.set_model("deepseek-v4-pro");
+        assert!(msg.contains("仅本会话"), "{msg}");
         assert_eq!(s.config.model, "deepseek-v4-pro");
         assert_eq!(s.llm.model, "deepseek-v4-pro", "客户端实例要同步");
-        assert_eq!(s.set_reasoning_effort("none"), "已写入配置");
-        // 落盘可见：重新读一遍配置文件
-        let back = Config::load(Some(&path)).expect("load");
-        assert_eq!(back.model, "deepseek-v4-pro");
-        assert_eq!(back.reasoning_effort, "none");
+        let msg = s.set_reasoning_effort("none");
+        assert!(msg.contains("仅本会话"), "{msg}");
+        assert_eq!(s.config.reasoning_effort, "none");
+        // **配置文件没被动过**：重的会话不该污染全项目 / 以后所有新会话的默认值
+        assert!(
+            !path.exists(),
+            "`/model` / `/thinking` 不该写配置文件：{}",
+            path.display()
+        );
+        assert_ne!(model_before, s.config.model);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3432,6 +3652,97 @@ mod tests {
         });
     }
 
+    /// 重试：**不新增 user 消息**，且把上一次的 `[请求失败] …` 清掉再发 ——
+    /// 否则"继续/重试"会在历史里攒下一堆重复提问 + 一堆报错文本。
+    #[test]
+    fn retry_reuses_the_same_user_message_and_drops_the_error_turn() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let config = Config {
+                base_url: "不是地址".into(),
+                max_retries: 0,
+                ..Config::default()
+            };
+            let mut s = Session::ephemeral(
+                &config,
+                LlmClient::new(&config).expect("client"),
+                registry(),
+            );
+            let options = || RequestOptions::default().with_stream(Some(false));
+            s.aturn("看一下这个 bug", None, None, options())
+                .await
+                .expect_err("请求必定失败");
+            let after_turn: Vec<String> = s
+                .messages
+                .iter()
+                .map(|m| m.content_text().chars().take(8).collect())
+                .collect();
+
+            // 连续重试两次（都失败）：提问只该有一条、报错只该有一条（旧的先被清掉）
+            for _ in 0..2 {
+                s.retry(None, None, options())
+                    .await
+                    .expect_err("重试也会失败（地址是坏的）");
+                let roles: Vec<&str> = s.messages.iter().map(|m| m.role.as_str()).collect();
+                assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
+                assert!(
+                    s.messages[1].content_text().contains("看一下这个 bug"),
+                    "重试后留下的还是原来那句提问"
+                );
+            }
+            // 历史长度没有因为重试而增长（除了那条错误收尾始终只有一条）
+            assert_eq!(
+                after_turn.len(),
+                s.messages.len(),
+                "重试不该往历史里添消息：{after_turn:?}"
+            );
+            // 轮数也不该被重试抬高（它不是新的一问）
+            assert_eq!(s.turn_count, 1);
+            // 出错的那条还在末尾（界面会把它画成 ✗），且它就是最近一次的错误
+            assert!(is_error_turn(s.messages.last().expect("有消息")));
+        });
+    }
+
+    /// 历史里没有用户输入（比如 `/reset` 之后）→ 重试什么都不做，
+    /// 不能发一轮只有 system 的空请求。
+    #[test]
+    fn retry_without_history_is_a_no_op() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let config = Config::default();
+            let mut s = Session::ephemeral(&config, llm(), registry());
+            let before = s.messages.len();
+            let answer = s
+                .retry(None, None, RequestOptions::default())
+                .await
+                .expect("空历史重试不算错");
+            assert!(answer.is_empty());
+            assert_eq!(s.messages.len(), before, "什么消息都不该多出来");
+        });
+    }
+
+    /// `has_pending_turn`：载入的会话末尾悬着一轮没跑完（`-r` 之后空输入回车就是「继续」）。
+    ///
+    /// 只看最后一条：`user`（问了没答）算；`assistant` 收尾（含取消的终止消息）不算；
+    /// `tool` 收尾**不算**（可能是“一批工具只跑了一半”，续跑会被 API 判配对错）。
+    #[test]
+    fn has_pending_turn_tracks_a_dangling_question() {
+        let config = Config::default();
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        assert!(!s.has_pending_turn(), "新会话（只有 system）没有可接的");
+        s.push_user("在看吗？");
+        assert!(s.has_pending_turn(), "问了没人答 → 可以接");
+        s.push_message(Message::assistant("在"));
+        assert!(!s.has_pending_turn(), "答过了就不该再“继续”");
+        // 工具结果收尾不当作可继续（可能是半批，续跑会 400）
+        s.push_message(Message::tool_result("call_1", "bash", "out"));
+        assert!(!s.has_pending_turn(), "tool 收尾不算可继续");
+        // 取消的终止消息也不等
+        s.push_user("再来");
+        s.push_message(Message::assistant(crate::cancel::CANCEL_TEXT));
+        assert!(!s.has_pending_turn());
+    }
+
     /// `aturn` 的入口 / 出口各推一条会话生命周期事件：`TurnStart`（带原始输入）+ `TurnDone`
     /// （带答复 / 错误 / 耗时）——**请求失败也要发**，否则订阅方永远等不到「回合结束」。
     #[test]
@@ -3608,6 +3919,180 @@ mod tests {
         );
         // 带 tool_calls 但缺 reasoning_content → 补空串（否则 thinking 模式回放报 400）
         assert_eq!(s.messages[2].reasoning_content.as_deref(), Some(""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 断流留下的「半条回复」（只有 `reasoning_content`、没正文也没 `tool_calls`）：
+    /// 回放时服务端会判 400，**整个会话从此每一轮都失败** —— 载入时就丢掉。
+    ///
+    /// 这份夹具就是 2026-11-03 那个废掉的会话（`chat-20261101-214609_271716`）的形状：
+    /// 断流吞了一条 `reasoning_content:"The"`，之后的每一条 user 都被 400 退回。
+    ///
+    /// 修法是**从那一条起整段丢掉**（不是删掉这一条再把后面接起来）：后面全是那件事的残渣，
+    /// 拼出来的东西用户根本没有写过。尾巴停在“断流之前那条正常答复”上。
+    #[test]
+    fn load_truncates_from_the_first_damaged_message() {
+        let config = Config::default();
+        let dir = tmp("empty-assistant");
+        let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": "/tmp"});
+        let messages: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"role":"user","content":"你好"},
+            {"role":"assistant","reasoning_content":"The"},
+            {"role":"user","content":"继续"},
+            {"role":"assistant","content":"好"}
+            ]"#,
+        )
+        .unwrap();
+        write_session(&dir, meta, &messages);
+
+        let s = Session::load(&dir, &config, llm(), registry()).expect("load");
+        assert!(
+            !s.messages.iter().any(|m| m.is_empty_assistant()),
+            "空 assistant 不该被读回历史：{:?}",
+            s.messages
+        );
+        // 坏消息之后的东西（`继续` / `好`）也一起丢：它们属于那次没正常结束的回合
+        assert_eq!(s.messages.len(), 2, "system + user：{:?}", s.messages);
+        assert_eq!(
+            s.messages.last().map(|m| m.content_text()),
+            Some("你好".into())
+        );
+        assert_eq!(s.turn_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 老会话尾巴上「`继续` → `[请求失败]` → `继续` → `[请求失败]`」的痕迹（`chat-20261101-214609`
+    /// 那份就是）：从第一条 `[请求失败]` 起整段丢掉 —— 尾巴停在用户**真正问的那句**上，
+    /// 而不是一堆「继续」。也**不合并**相邻的 user（那会拼出一条用户没写过的消息）。
+    #[test]
+    fn load_truncates_at_the_first_error_turn() {
+        let config = Config::default();
+        let dir = tmp("error-tail");
+        let meta = json!({"usage": {"calls": 3}, "windows": [], "cwd": "/tmp"});
+        let messages: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"role":"user","content":"前一轮的提问"},
+            {"role":"assistant","content":"前一轮的答复"},
+            {"role":"user","content":"回到本项目，channel 能写进配置吗？"},
+            {"role":"user","content":"你好"},
+            {"role":"assistant","content":"[请求失败] HTTP 400: boom"},
+            {"role":"user","content":"继续"},
+            {"role":"assistant","content":"[请求失败] HTTP 400: boom"}
+            ]"#,
+        )
+        .unwrap();
+        write_session(&dir, meta, &messages);
+
+        let s = Session::load(&dir, &config, llm(), registry()).expect("load");
+        assert!(
+            !s.messages.iter().any(is_error_turn),
+            "失败收尾不是模型说的话，不该留下：{:?}",
+            s.messages
+        );
+        let roles: Vec<&str> = s.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec!["system", "user", "assistant", "user", "user"],
+            "截断点在第一条 [请求失败] 之前：{roles:?}"
+        );
+        // 相邻的 user 保持原样（不合并、不改写用户说过的话）
+        assert_eq!(
+            s.messages[3].content_text(),
+            "回到本项目，channel 能写进配置吗？"
+        );
+        assert_eq!(s.messages[4].content_text(), "你好");
+        assert!(
+            !s.messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .any(|m| m.content_text().contains("继续")),
+            "截断之后的东西一条都不留：{:?}",
+            s.messages
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 截断点之后哪怕有“看起来正常”的答复也一起丢：那是断掉那一轮的残渣，
+    /// 不是这轮真正说过的话（宁可少读，不可把两段不相干的东西接起来）。
+    #[test]
+    fn truncation_does_not_keep_anything_after_the_damage() {
+        let config = Config::default();
+        let dir = tmp("truncate-tail");
+        let meta = json!({"windows": []});
+        let messages: Vec<Value> = serde_json::from_str(
+            r#"[
+            {"role":"user","content":"问题一"},
+            {"role":"assistant","content":"答复一"},
+            {"role":"assistant","content":"[请求失败] 500: boom"},
+            {"role":"user","content":"问题二"},
+            {"role":"assistant","content":"答复二"}
+            ]"#,
+        )
+        .unwrap();
+        write_session(&dir, meta, &messages);
+
+        let s = Session::load(&dir, &config, llm(), registry()).expect("load");
+        let texts: Vec<String> = s.messages.iter().map(|m| m.content_text()).collect();
+        assert_eq!(s.messages.len(), 3, "system + 问题一 + 答复一：{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("问题二") || t.contains("答复二")),
+            "{texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 发请求前的自洽检查：运行中（或手改过以后）历史里就是有这种消息，每轮开头清一次。
+    #[test]
+    fn sanitize_history_drops_empty_assistant_before_a_request() {
+        let config = Config::default();
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        s.push_user("你好");
+        s.push_message(crate::llm::Message {
+            role: "assistant".into(),
+            reasoning_content: Some("The".into()),
+            ..Default::default()
+        });
+        assert_eq!(s.sanitize_history(), 1);
+        assert!(s.messages.iter().all(|m| !m.is_empty_assistant()));
+        // 幂等：干净的历再清就是 0
+        assert_eq!(s.sanitize_history(), 0);
+        // 有正文或有 tool_calls 的 assistant 一律不动
+        s.push_message(crate::llm::Message::assistant("好"));
+        assert_eq!(s.sanitize_history(), 0);
+        assert_eq!(
+            s.messages.last().map(|m| m.content_text()),
+            Some("好".into())
+        );
+    }
+
+    /// 一行坏就整份会话打不开（`-r` 报错）比丢那一行差得多：残行 / 非法 UTF-8 都要忍。
+    #[test]
+    fn load_skips_unreadable_lines_instead_of_failing() {
+        let config = Config::default();
+        let dir = tmp("half-written");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), json!({"windows": []}).to_string()).unwrap();
+        // 1) 正常行  2) 写了一半的残行  3) 被砍在多字节字符中间的 UTF-8  4) 正常行
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(b"{\"role\":\"user\",\"content\":\"hi\"}\n");
+        body.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"\xe5\xa5\n");
+        body.extend_from_slice(b"{\"role\":\"user\",\"content\":\"\xe4\xbd");
+        body.push(b'\n');
+        body.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"ok\"}\n");
+        std::fs::write(dir.join("messages.jsonl"), body).unwrap();
+
+        let s =
+            Session::load(&dir, &config, llm(), registry()).expect("残行不该让整份会话读不出来");
+        let kept: Vec<String> = s
+            .messages
+            .iter()
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(|m| m.content_text())
+            .collect();
+        assert_eq!(kept, ["hi", "ok"], "好的行要留下：{kept:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

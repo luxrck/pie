@@ -40,6 +40,11 @@ pub enum Cell {
     },
     /// 思考耗时（一轮结束留痕：`• Thought for 3.4s`）
     Thought(Duration),
+    /// 回合结束的时刻（`2026-11-11 17:54`，**居中**）：轮与轮之间的分界，由 TUI 在 `TurnDone` 时现取。
+    ///
+    /// 自描述：会话文件里没有「每轮什么时候结束」这个字段，所以 `-r` 回放（[`Cell::from_messages`]）
+    /// **不产**这一格——它只活在实时视图里。
+    Clock(String),
     /// 工具活动：一行摘要 + 可选正文
     Tool {
         name: String,
@@ -87,6 +92,31 @@ impl Cell {
             {
                 *status = outcome;
                 *b = Some(crate::header::strip_headers(body).trim().to_string());
+                return;
+            }
+        }
+    }
+
+    /// 结算一个还在跑的单元格，把**元信息并进标题行**（摘要），**不留正文**。
+    ///
+    /// `!!cmd` 用：输出已经在终端上、这里只该留一行「跑了什么 · exit=N」。
+    /// 工具名不匹配 / 没有运行中的行就静默不动（与 [`Cell::finish_tool`] 同口径）。
+    pub fn finish_tool_with_meta(cells: &mut [Cell], name: &str, outcome: Status, meta: &str) {
+        for cell in cells.iter_mut().rev() {
+            if let Cell::Tool {
+                name: n,
+                summary,
+                status,
+                body,
+                ..
+            } = cell
+                && n == name
+                && *status == Status::Running
+            {
+                *status = outcome;
+                summary.push_str(" · ");
+                summary.push_str(meta);
+                *body = None;
                 return;
             }
         }
@@ -370,6 +400,25 @@ impl CellBlock {
                 width,
                 None,
             ),
+            Cell::Clock(text) => {
+                // 居中：左边补空白当**行首装饰**（`indent`）——选区 / 复制按 `Row::indent` 跳过它，
+                // 所以复制出来只有时刻本身。不用 `Line::alignment`：那样 `Row` 里的列号与实际
+                // 屏幕列对不上，框选与 `slice_text` 会错位。宽度变了 `rebuild` 会重算这一格。
+                //
+                // “字更小”：终端字号是字体自己的事，程序改不了 —— 能做的只有“更不抢眼”，
+                // 所以在 `style_faint`（灰 + 斜体）上再加 `DIM`（支持它的终端会再降一档亮度）。
+                let w: usize = text.chars().map(char_width).sum();
+                let pad = width.saturating_sub(w) / 2;
+                self.push_line(
+                    Line::from(Span::styled(
+                        text.clone(),
+                        palette.style_faint().add_modifier(Modifier::DIM),
+                    )),
+                    pad as u16,
+                    width,
+                    Some(Span::raw(" ".repeat(pad))),
+                );
+            }
             Cell::Tool {
                 name,
                 summary,
@@ -646,7 +695,7 @@ fn cell_key(cell: &Cell) -> u64 {
     }
     let mut h = DefaultHasher::new();
     match cell {
-        Cell::User(t) | Cell::Notice(t) | Cell::Error(t) => text_sig(t, &mut h),
+        Cell::User(t) | Cell::Notice(t) | Cell::Error(t) | Cell::Clock(t) => text_sig(t, &mut h),
         Cell::Retry { text, .. } => text_sig(text, &mut h),
         Cell::Assistant { text } => text_sig(text, &mut h),
         Cell::Thought(d) => d.hash(&mut h),
@@ -1099,6 +1148,7 @@ mod tests {
             Cell::Notice(_) => "notice",
             Cell::Retry { .. } => "retry",
             Cell::Error(_) => "error",
+            Cell::Clock(_) => "clock",
         }
     }
 
@@ -1178,6 +1228,29 @@ mod tests {
         assert!(text.contains("⏹"), "取消哨兵 → ⏹：{text}");
     }
 
+    /// 回合收尾那枚时刻：**居中**、且左侧补白算行首装饰（复制出来只有时刻本身）。
+    #[test]
+    fn clock_is_centered_and_copies_without_the_padding() {
+        let stamp = "2026-11-11 17:54";
+        let pane = laid_out(&[Cell::Clock(stamp.into())], 40);
+        let row = pane.iter().next().expect("一行");
+        assert_eq!(row.indent, 12, "(40 - 16) / 2 = 12 格补白");
+        assert_eq!(row_text(row), format!("{}{stamp}", " ".repeat(12)));
+        assert_eq!(
+            pane.slice_text(0, 0, 0, row_text(row).len()),
+            stamp,
+            "选区 / 复制要跳过补白"
+        );
+        // “更不抢眼”：faint（灰 + 斜体）+ DIM（终端字号改不了，能做的只有这个）
+        let style = row.line.spans.last().expect("时刻 span").style;
+        assert!(style.add_modifier.contains(Modifier::DIM), "{style:?}");
+        assert!(style.add_modifier.contains(Modifier::ITALIC), "{style:?}");
+
+        // 窗口窄到比时刻本身还窄：不能 panic，也不能丢字符（折开也要在）
+        let narrow = laid_out(&[Cell::Clock(stamp.into())], 6);
+        assert_eq!(plain(narrow.iter()).replace('\n', ""), stamp);
+    }
+
     #[test]
     fn renders_user_assistant_tool_and_thought() {
         let palette = Palette::mocha();
@@ -1244,6 +1317,43 @@ mod tests {
             text.contains("✓ bash($ pwd)") && text.contains("  [exit=0]"),
             "手动 !cmd 不吃简洁模式：{text}"
         );
+    }
+
+    /// `!!cmd` 的收尾：退出码并进**标题行**，不留正文（输出在终端上，会话里只留一行）。
+    #[test]
+    fn foreground_finish_puts_the_exit_code_in_the_header_only() {
+        let mut cells = vec![Cell::Tool {
+            name: "bash".into(),
+            summary: "!! git commit".into(),
+            status: Status::Running,
+            body: None,
+            manual: true,
+        }];
+        Cell::finish_tool_with_meta(&mut cells, "bash", Status::Fail, "exit=1");
+        match &cells[0] {
+            Cell::Tool {
+                status,
+                summary,
+                body,
+                ..
+            } => {
+                assert_eq!(*status, Status::Fail);
+                assert_eq!(summary, "!! git commit · exit=1");
+                assert!(body.is_none(), "不留正文：{body:?}");
+            }
+            _ => panic!("还是 Tool"),
+        }
+        // 已结算的不再被改（与 finish_tool 同口径）
+        Cell::finish_tool_with_meta(&mut cells, "bash", Status::Ok, "exit=0");
+        match &cells[0] {
+            Cell::Tool {
+                status, summary, ..
+            } => {
+                assert_eq!(*status, Status::Fail);
+                assert_eq!(summary, "!! git commit · exit=1");
+            }
+            _ => panic!("还是 Tool"),
+        }
     }
 
     #[test]

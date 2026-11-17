@@ -502,7 +502,7 @@ fn head_prefix(out: &str, max_lines: Option<i64>, max_bytes: Option<i64>) -> Opt
 // `#[schemars(description = …)]` 显式给（它盖掉 doc，见下面的 `Edit`）。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "读取文件内容（UTF-8）：默认整份读回；超限只给开头 + `[已截断：可用 offset=N 继续读]`（内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）；其他二进制只报大小。"
+    description = "读取文件内容（UTF-8）：默认整份读回；超限只给开头，并在头区给 `lines` / `total` / `next`（`next` 就是继续读的 offset；内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）；其他二进制只报大小。"
 )]
 pub struct Read {
     /// Path to the file to read (relative or absolute)
@@ -583,16 +583,22 @@ impl Tool for Read {
                     "图片过大（{size} 字节 > {max} 上限），无法内联发送给模型；请先压缩/裁剪该图片再读取"
                 ));
             }
-            let dim_txt = dim
-                .map(|(w, h)| format!(", dim={w}x{h}"))
-                .unwrap_or_default();
-            // 正文那行说明与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）
+            // 头区只放元数据（`docs/header-protocol.md` §3：`image` / `mime` / `size` / `dim`），
+            // 正文留一句人话：`vision = false`、内联超限、上传失败时**图根本不在请求里**，
+            // 模型只能靠这句话知道“有一张图被读过，但这次看不到”。
+            let mut headers = Header::new();
+            headers.push(("image".into(), json!(path)));
+            headers.push(("mime".into(), json!(mime)));
+            headers.push(("size".into(), json!(size)));
+            if let Some((w, h)) = dim {
+                headers.push(("dim".into(), json!(format!("{w}x{h}"))));
+            }
+            // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）
             return Ok(ToolOutput {
-                headers: Vec::new(),
+                headers,
                 body: ToolBody {
-                    content: format!(
-                        "[图片已读取: path={path}, mime={mime}, size={size}{dim_txt}]"
-                    ),
+                    content: "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）"
+                        .to_string(),
                     spill: None,
                 },
                 attachments: vec![Attachment::Model {
@@ -609,9 +615,15 @@ impl Tool for Read {
             Ok(c) => c,
             Err(_) => {
                 let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-                return Ok(ToolOutput::text(format!(
-                    "[二进制文件，大小 {size} 字节，无法按文本读取]"
-                )));
+                return Ok(ToolOutput {
+                    headers: vec![("bytes".into(), json!(size))],
+                    body: ToolBody {
+                        content: "二进制文件，无法按文本读取".to_string(),
+                        spill: None,
+                    },
+                    attachments: Vec::new(),
+                    status: Status::Success,
+                });
             }
         };
         let lines: Vec<&str> = content.lines().collect();
@@ -1215,18 +1227,24 @@ impl Tool for Writ {
     }
 }
 
-/// 执行 shell 命令，返回 stdout/stderr 与退出码（YOLO，无权限确认）。
+/// 执行 shell 命令，返回 stdout / stderr（**无 tty**：stdin 为空、无控制终端）。
+///
+/// 交互式命令在这里跑不了（编辑器 / 密码 / 确认提示）：请改用非交互参数
+/// （`git commit -m` / `-y` / `--no-pager` / `ssh -o BatchMode=yes`），或把这一步交给用户。
 #[derive(Deserialize, JsonSchema)]
 pub struct Bash {
     /// Shell command to execute
     pub command: String,
-    /// Timeout in seconds (optional, no default timeout)
+    /// Timeout in seconds（缺省 [`Bash::DEFAULT_TIMEOUT_SECS`]；`0` = 不限时）
     pub timeout: Option<i64>,
     /// 私有参数：由配置注入，不进 schema
     #[schemars(skip)]
     pub _max_lines: Option<i64>,
     #[schemars(skip)]
     pub _max_bytes: Option<i64>,
+    /// 私有参数：缺省超时（`[tools.bash] _timeout`）；`0` = 不限时
+    #[schemars(skip)]
+    pub _timeout: Option<i64>,
     /// 私有参数：受限模式（`--tools` 给了子命令白名单）时注入，command 首词必须命中
     #[schemars(skip)]
     pub _allow_cmds: Option<Vec<String>>,
@@ -1252,6 +1270,45 @@ impl Bash {
     const SHELL_FLAG: &'static str = "-c";
     #[cfg(not(unix))]
     const SHELL_FLAG: &'static str = "/C";
+
+    /// 缺省超时（秒）：没传 `timeout` 也没配 `[tools.bash] _timeout` 时用它。
+    ///
+    /// 为什么不再「不限时」：无 tty 的命令一旦卡在人身上（等输入、等密码），整个回合就永远挂着，
+    /// 模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
+    const DEFAULT_TIMEOUT_SECS: i64 = 120;
+
+    /// 实际生效的超时：调用参数 > `[tools.bash] _timeout` > [`Self::DEFAULT_TIMEOUT_SECS`]；
+    /// **显式 `0` / 负数 = 不限时**（只有真需要长跑的调用方会这么写）。
+    fn effective_timeout(
+        timeout: Option<i64>,
+        default: Option<i64>,
+    ) -> Option<std::time::Duration> {
+        match timeout.or(default) {
+            Some(t) if t > 0 => Some(std::time::Duration::from_secs(t as u64)),
+            Some(_) => None,
+            None => Some(std::time::Duration::from_secs(
+                Self::DEFAULT_TIMEOUT_SECS as u64,
+            )),
+        }
+    }
+}
+
+/// 起子进程时给它的**终端形态**。
+///
+/// 两种路径在「stdio / 进程组 / 要不要 tty」上是相反的，参数化一遍就好过在两个地方各写一套：
+///
+/// | | `Piped`（模型跑的 `bash`） | `Foreground`（人的 `!!cmd`） |
+/// |---|---|---|
+/// | stdin | 空（`/dev/null`，读到就说 EOF） | 继承真终端 |
+/// | stdout/stderr | 管道 | 继承真终端 |
+/// | 会话 / 控制终端 | `setsid`：新会话、**无控制终端**（`/dev/tty` 打不开） | 留在原地（必须有控制终端，`vim` 才能用） |
+/// | 进程组 | 新会话自带（`pgid = pid`），`kill_group` 照样能杀 | 新进程组，但需调用方把它提成前台组（`tcsetpgrp`） |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    /// 管道 + 无 tty：给模型的数据通道（输出能收、能落盘）。
+    Piped,
+    /// 继承真终端：给用户的前台作业（`vim` / `git commit` / `ssh` 密码）。
+    Foreground,
 }
 
 /// 起一个跑 `command` 的 shell 进程。
@@ -1266,13 +1323,29 @@ impl Bash {
 ///
 /// 独立进程组与「stderr 进 stdout」也在这儿：**只杀 shell 本体**会让它起的子孙变孤儿、
 /// 一直抱着管道写端，取消/超时就会卡到子孙自然退出（`cancel::kill_group` 靠的就是这个进程组）。
-pub fn spawn_shell(command: &str) -> std::io::Result<tokio::process::Child> {
+///
+/// `mode` 定 stdio 与「有没有控制终端」的形态（见 [`ShellMode`]）；`Piped` 还会把 stdin 接成
+/// `/dev/null` —— 否则 TUI 下子进程会**继承 raw mode 的终端**，`vim` / `git commit` 能直接抢键盘，
+/// 把界面搞死。
+pub fn spawn_shell(command: &str, mode: ShellMode) -> std::io::Result<tokio::process::Child> {
     let mut last: Option<(&'static str, std::io::Error)> = None;
     for shell in Bash::SHELLS {
         let mut cmd = tokio::process::Command::new(shell);
         cmd.arg(Bash::SHELL_FLAG).arg(command);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        grouped(cmd.as_std_mut());
+        match mode {
+            ShellMode::Piped => {
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                grouped(cmd.as_std_mut());
+            }
+            ShellMode::Foreground => {
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                foreground(cmd.as_std_mut());
+            }
+        }
         match cmd.spawn() {
             Ok(child) => return Ok(child),
             Err(e)
@@ -1335,20 +1408,49 @@ impl Ended {
     }
 }
 
-/// 起进程的公共 configure：独立进程组 + **stderr 并进 stdout**（Unix 用 `dup2(1, 2)`）。
+/// 起进程的公共 configure（`Piped` 路径）：**脱开控制终端** + 独立会话 + **stderr 并进 stdout**。
 ///
-/// 独立进程组是取消/超时（`kill_group`）的前提；stderr 合并是为了「一根流、顺序稳定」
-/// （Windows 没有 `pre_exec`，由调用方在命令层做 `2>&1` 或读两根管道后拼接）。
+/// 三件事：
+///   - `setsid()`：子进程成为新会话 / 新进程组的首领（`pgid = pid`）→ `kill_group` 照样能杀；
+///     同时**失去控制终端**，`/dev/tty` 打不开 → `vim` / `ssh` 密码提示这类会**直接失败**，
+///     而不是在 raw mode 的终端上抢键盘；
+///   - stdin 由调用方接 `/dev/null`（见 [`spawn_shell`]）；
+///   - `dup2(1, 2)`：stderr 并进 stdout，一根流、顺序稳定（Windows 没有 `pre_exec`，由调用方拼）。
+///
+/// ⚠ 不能与 `process_group(0)` 叠：先把自己变成进程组首领的话 `setsid()` 会 `EPERM`。
 pub fn grouped(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::dup2(1, 2) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// 起进程的公共 configure（`Foreground` 路径）：只开一个**新进程组**，**不**碰会话 / 控制终端。
+///
+/// 为什么只到进程组：交还终端时子进程必须有自己的进程组，调用方才能用 `tcsetpgrp` 把它提成
+/// 前台组（Ctrl-C / Ctrl-Z / `SIGWINCH` 都按前台组派发）；但**绝不能** `setsid`——那会丢掉
+/// 控制终端，`vim` 一起来就 `inappropriate ioctl`。
+pub fn foreground(cmd: &mut std::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
         unsafe {
             cmd.pre_exec(|| {
-                if libc::dup2(1, 2) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
+                // 这里**没有作业控制**：Ctrl-Z 把子进程停住就再没人把它拉回来（`wait()` 会挂死），
+                // 所以让它在 exec 前就把 SIGTSTP 设成忽略 —— 忽略的处置会跨 exec 继承。
+                libc::signal(libc::SIGTSTP, libc::SIG_IGN);
                 Ok(())
             });
         }
@@ -1475,6 +1577,7 @@ impl Tool for Bash {
             timeout,
             _max_lines,
             _max_bytes,
+            _timeout,
             _allow_cmds,
         } = self;
         // 受限模式（`--tools` 给了子命令白名单）：首词不在白名单里就直接回错，不启动进程
@@ -1486,23 +1589,24 @@ impl Tool for Bash {
                 } else {
                     first
                 };
+                // 正文不带头区前缀（旧式的 `[bash] `）：失败语义由 `status` 承载（`session` 这边
+                // 会把 `ToolError` 包成 `[工具错误] …`，那是**它**的事，不是工具自己的）
                 return err(format!(
-                    "[bash] 本次仅允许以这些命令开头: {}（收到: {got}）",
+                    "本次仅允许以这些命令开头: {}（收到: {got}）",
                     allow.join(", ")
                 ));
             }
         }
         // 命令交给 shell（`bash -c`，没有 bash 就 `sh -c`；Windows 是 `cmd /C`）——候选、选项、
         // 进程组与管道只在 [`spawn_shell`] 一处。
-        let child = match spawn_shell(&command) {
+        let child = match spawn_shell(&command, ShellMode::Piped) {
             Ok(child) => child,
             Err(e) => return err(format!("启动失败: {e}")),
         };
         // 收输出 + 超时 + 取消：三态都保留已读输出（超时/取消时它往往是唯一的线索）。
+        // 超时的来源：调用参数 > `[tools.bash] _timeout` > 默认值；**显式 0 = 不限时**。
         // `kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`] 一处。
-        let limit = timeout
-            .filter(|t| *t > 0)
-            .map(|t| std::time::Duration::from_secs(t as u64));
+        let limit = Bash::effective_timeout(timeout, _timeout);
         let ended = match collect(child, limit, ctx.cancel.clone()).await {
             Ok(ended) => ended,
             Err(e) => return err(format!("等待子进程失败: {e}")),
@@ -1517,7 +1621,16 @@ impl Tool for Bash {
                 (output, status)
             }
             Ended::TimedOut { output, secs } => {
-                let mut text = format!("[bash] 命令超过 {secs}s 超时，可能仍在后台运行：{command}");
+                // 秒数与终态由 `Status::Timeout { secs }` 承载（`to_text` 注入
+                // `status: "timeout"` + `timeout_secs`），正文里不再重复。
+                // 超时的头号原因就是「命令在等人」：这里的提示要直接给出改法，
+                // 否则模型只会重试同一条命令。
+                let mut text = format!(
+                    "命令超时，可能仍在后台运行：{command}\n\
+                     若它在等输入（编辑器 / 密码 / 确认），这里没法输入：请改用非交互参数\
+                     （`git commit -m` / `-y` / `--no-pager` / `ssh -o BatchMode=yes`），\
+                     或把这一步交给用户执行。"
+                );
                 let tail = tail_lines(&output, 20);
                 if !tail.trim().is_empty() {
                     text.push_str("\n\n");
@@ -2090,20 +2203,25 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // 头区是契约那套键（`docs/header-protocol.md` §3）：image / mime / size / dim
+            let text = out.to_text();
+            assert!(text.starts_with("header! {"), "{format:?}: {text}");
             assert!(
-                out.to_text().starts_with("[图片已读取: path="),
-                "{format:?}: {out}"
+                text.contains(&format!("\"image\": {:?}", p.to_str().unwrap())),
+                "{format:?}: {text}"
             );
             assert!(
-                out.to_text().contains(&format!("mime={mime}")),
-                "{format:?}: {out}"
+                text.contains(&format!("\"mime\": \"{mime}\"")),
+                "{format:?}: {text}"
             );
             assert!(
-                out.to_text().contains(&format!("size={}", bytes.len())),
-                "{format:?}: {out}"
+                text.contains(&format!("\"size\": {}", bytes.len())),
+                "{format:?}: {text}"
             );
-            assert!(out.to_text().contains("dim=13x7"), "{format:?}: {out}");
-            // 结构化附件（给模型那条）：与正文那行说明**同一份数据**（不用事后嗅探文本）
+            assert!(text.contains("\"dim\": \"13x7\""), "{format:?}: {text}");
+            // 正文留一句人话（`vision = false` / 没投递成功时，模型只靠它知道“图被读过”）
+            assert!(text.contains("已读取图片"), "{format:?}: {text}");
+            // 结构化附件（给模型那条）：与头区**同一份数据**（不用事后嗅探文本）
             let [
                 Attachment::Model {
                     path: ap,
@@ -2147,7 +2265,12 @@ mod tests {
             ("tiff", b"II*\0\x08\0\0\0".to_vec(), "header! {"),
             ("ico", b"\x00\x00\x01\x00\x01\x00".to_vec(), "header! {"),
             ("wav", wav, "header! {"),
-            ("binary", vec![0xff, 0xfe, 0x00, 0x01], "[二进制文件"),
+            // 解不出 UTF-8 → 走二进制分支：头区 `bytes` + 正文说原因（不再用方括号包整条）
+            (
+                "binary",
+                vec![0xff, 0xfe, 0x00, 0x01],
+                "header! { \"bytes\":",
+            ),
         ] {
             let p = tmp(&format!("plain-{name}"));
             std::fs::write(&p, &bytes).unwrap();
@@ -2159,7 +2282,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(!out.to_text().contains("图片已读取"), "{name}: {out}");
+            assert!(!out.to_text().contains("\"image\""), "{name}: {out}");
             assert!(out.to_text().starts_with(marker), "{name}: {out}");
             let _ = std::fs::remove_file(&p);
         }
@@ -2536,7 +2659,7 @@ mod tests {
     }
 
     /// `read` 的独有能力（图片走多模态）只写在它自己的 description 里
-    /// （`prompts/system.md` 不再复述工具清单 → 这里丢了模型就不知道能读图）。
+    /// （`prompts/system.md` 只给工具轮廓，细节以 description 为准 → 这里丢了模型就不知道能读图）。
     #[test]
     fn read_description_mentions_images() {
         let specs = builtin().tool_specs();
@@ -2546,7 +2669,7 @@ mod tests {
             .expect("read 未注册");
         let desc = read["function"]["description"].as_str().unwrap_or_default();
         assert!(desc.contains("多模态图像"), "{desc}");
-        assert!(desc.contains("已截断"), "{desc}");
+        assert!(desc.contains("next"), "{desc}");
     }
 
     // 自测工具（非内置）：验证 `.with_tool` 这条公开路径。
@@ -2803,6 +2926,59 @@ mod tests {
             "零输出失败：只给自动注入的 status 头"
         );
         assert_eq!(out.status, Status::Failed);
+    }
+
+    /// `bash` 跑命令时**没有终端**：stdin 是空的（读到 EOF 就走）、`/dev/tty` 打不开。
+    ///
+    /// 这是「交互式命令不能抢键盘 / 不会卡死」的根：TUI 的 fd 0 是 raw mode 终端，
+    /// 不隔绝的话 `vim` / `git commit` 会把按键吃走。
+    #[tokio::test]
+    async fn shell_has_no_tty_and_a_closed_stdin() {
+        let reg = builtin();
+        let out = reg
+            .dispatch(
+                "bash",
+                &json!({"command": "if [ -t 0 ]; then echo tty; else echo notty; fi; read x; echo got:$x"}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("notty"), "{}", out.to_text());
+        assert!(
+            out.to_text().contains("got:"),
+            "stdin 是空的 → read 立刻 EOF：{}",
+            out.to_text()
+        );
+
+        // 无控制终端：`/dev/tty` 打不开（ENXIO），不是阻塞等输入
+        let tty = reg
+            .dispatch(
+                "bash",
+                &json!({"command": "echo hi > /dev/tty"}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tty.status, Status::Failed, "{}", tty.to_text());
+    }
+
+    /// 超时优先级：调用参数 > 配置默认 > 内置缺省；**显式 0 = 不限时**。
+    #[test]
+    fn shell_timeout_falls_back_to_a_default() {
+        let d = |secs: u64| Some(std::time::Duration::from_secs(secs));
+        // 都没给 → 内置缺省（不再“不限时”，否则卡在人身上就永远挂着）
+        assert_eq!(
+            Bash::effective_timeout(None, None),
+            d(Bash::DEFAULT_TIMEOUT_SECS as u64)
+        );
+        // 调用参数优先于配置默认
+        assert_eq!(Bash::effective_timeout(Some(5), Some(30)), d(5));
+        // 只有配置默认
+        assert_eq!(Bash::effective_timeout(None, Some(30)), d(30));
+        // 显式 0 / 负数 = 不限时（调用参数与配置同义）
+        assert_eq!(Bash::effective_timeout(Some(0), Some(30)), None);
+        assert_eq!(Bash::effective_timeout(None, Some(0)), None);
+        assert_eq!(Bash::effective_timeout(Some(-1), None), None);
     }
 
     /// **只有「失败且没输出」才补 `status` 头**（有输出时原因已在正文里）。
