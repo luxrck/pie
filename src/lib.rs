@@ -32,10 +32,12 @@ pub mod cancel;
 pub mod cli;
 pub mod config;
 pub mod context;
+pub mod dedup;
 pub mod event;
 pub mod header;
 pub mod llm;
 pub mod log;
+pub mod pie;
 pub mod pyhost;
 pub mod pyplugin;
 pub mod repl;
@@ -43,6 +45,15 @@ pub mod session;
 pub mod shplugin;
 pub mod state;
 pub mod tools;
+
+// SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Llm` / `pie::LlmOptions` / `pie::Error`，
+// 以及批处理那套：`pie::Batch` / `pie::Item` / `pie::Json` / `pie::ok` …
+pub use dedup::{Deduper, ExactDeduper, Key, MinhashDeduper, SimhashDeduper, Tokenizer};
+pub use pie::{
+    Agent, BadLine, Batch, Cache, ChatRequest, Collected, Completion, Ctx, Error, ErrorPolicy,
+    Failure, FromBatch, Handle, Hits, Item, ItemStream, Iter, Json, Llm, LlmOptions, LoadOptions,
+    Meta, Pie, Progress, ProgressBar, ProgressState, Prompt, Source, Stats, Step, iter, ok,
+};
 
 /// TUI（ratatui + crossterm）。**不进绑定**：`default-features = false` 时整个模块不参与编译，
 /// 相关的可选依赖（ratatui / crossterm / ratatui-textarea / tui-markdown / arboard / unicode-width）

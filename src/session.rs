@@ -94,6 +94,11 @@ pub struct Session {
     pub llm: LlmClient,
     /// 工具集（`--tools` 裁剪过的注册表就从这里进来）。
     pub registry: Registry,
+    /// 模型调用的**中间层**（`None` = 直连）：SDK 用它做 tape 回放 / 本地缓存。
+    ///
+    /// 放这儿而不是塞进 `LlmClient`：它不在 `crate::llm` 的职责里（那边只管一次真请求），
+    /// 而「读回一份结果」需要 SDK 那套指纹与存储约定。
+    intercept: Option<std::sync::Arc<dyn crate::llm::ChatIntercept>>,
     /// 会话级工具状态（同一 Session 的所有工具调用共享；`repl` 的 IPython 子进程就挂这儿）。
     ///
     /// 类型住 `tools`（不搬过来）：它是 [`ToolCtx`] 的一部分（工具调用的第三个参数里就带着它），
@@ -617,6 +622,17 @@ impl Session {
     /// // …另一个任务里 session.aturn(..) 正在跑…
     /// cancel.cancel();                        // 想停就停
     /// ```
+    /// 装一个模型调用中间层（tape 回放 / 本地缓存）：命中就不发请求。
+    ///
+    /// 由 SDK 的 `Pie` 在派生 `Session` / `Agent` 时注入；核心不关心它是什么。
+    pub fn intercept_with(
+        mut self,
+        intercept: std::sync::Arc<dyn crate::llm::ChatIntercept>,
+    ) -> Self {
+        self.intercept = Some(intercept);
+        self
+    }
+
     pub fn cancel_handle(&self) -> Cancel {
         self.cancel.clone()
     }
@@ -1073,6 +1089,43 @@ impl Session {
             return Ok(None);
         }
         let bus = self.bus.clone();
+        // **中间层**（tape 回放 / 本地缓存）：命中就直接当这次模型回复——不联网、也不推增量
+        // （界面表现同非流式：`aturn` 会照常把正文落进历史并推 `answer` 事件）。
+        let tuned = self.intercept.as_ref().map(|i| {
+            let call = crate::llm::ModelCall {
+                model: &self.llm.model,
+                effort: match request_options {
+                    RequestOptions::ChatCompletions {
+                        reasoning_effort, ..
+                    } => reasoning_effort
+                        .and_then(crate::config::normalize_reasoning_effort)
+                        .or_else(|| self.llm.reasoning_effort()),
+                },
+                max_tokens: match request_options {
+                    RequestOptions::ChatCompletions { max_tokens, .. } => {
+                        max_tokens.or(self.llm.max_tokens())
+                    }
+                },
+                temperature: match request_options {
+                    RequestOptions::ChatCompletions { temperature, .. } => temperature,
+                },
+                json: matches!(
+                    request_options,
+                    RequestOptions::ChatCompletions {
+                        response_format: crate::llm::ResponseFormat::JsonObject,
+                        ..
+                    }
+                ),
+                messages: &self.messages,
+            };
+            (i, call)
+        });
+        if let Some((intercept, call)) = &tuned
+            && let Some(hit) = intercept.lookup(call)
+        {
+            return Ok(Some(hit));
+        }
+
         // 流式与否交给 `complete` 自己定（它看 `request_options`）——这里只管把增量翻成事件；
         // 非流式时这个闭包压根不会被调用。
         let call = self.llm.complete(
@@ -1094,10 +1147,15 @@ impl Session {
                 ChunkEvent::ToolCallDelta { .. } => {}
             },
         );
-        tokio::select! {
-            result = call => result.map(Some),
-            _ = cancel.cancelled() => Ok(None),
+        let outcome = tokio::select! {
+            result = call => result,
+            _ = cancel.cancelled() => return Ok(None),
+        };
+        // 真请求成功 → 给中间层一次「写下来」的机会（缓存/录制）
+        if let (Some((intercept, meta)), Ok(result)) = (&tuned, &outcome) {
+            intercept.record(meta, result);
         }
+        outcome.map(Some)
     }
 
     /// 一批工具产出物的**会话侧收尾**：要送给模型的图先上传（拿 `file_id`），`repl` 的画布图
@@ -1888,6 +1946,7 @@ impl Session {
             config: config.clone(),
             llm,
             registry,
+            intercept: None,
             state: std::sync::Arc::new(SessionState::default()),
             compaction_events: Vec::new(),
             messages: vec![Message::system(config::build_system_prompt(

@@ -467,6 +467,30 @@ pub struct LlmResult {
 /// 流式增量（定义已搬去 [`crate::event`]；这里再导出，`crate::llm::ChunkEvent` 路径不变）。
 pub use crate::event::ChunkEvent;
 
+/// 一次模型调用的**中间层**：`Session` 在真正发请求前先问它一次，拿到 `Some` 就直接当回复。
+///
+/// 谁用它：SDK 的 tape（回放）与 cache（本地缓存）——这样 `Agent` / `session` 的模型调用也能被
+/// 录制/缓存，而不只是 SDK 的 `Llm` 那条路。`None` = 没命中，照常发请求。
+pub trait ChatIntercept: Send + Sync + std::fmt::Debug {
+    /// 能不能直接给回复（读 tape / 读缓存）。同步：就是一次哈希 + 一次文件读。
+    fn lookup(&self, call: &ModelCall<'_>) -> Option<LlmResult>;
+    /// 真请求成功后调一次（写缓存 / 追加录制）。默认什么都不做。
+    fn record(&self, _call: &ModelCall<'_>, _result: &LlmResult) {}
+}
+
+/// 中间层看到的「这次调用是什么」：**算指纹就靠这些字段**（与 SDK 那边同一套输入，
+/// 所以 `Llm` 录下来的东西，`Agent` 也能回放到）。
+pub struct ModelCall<'a> {
+    pub model: &'a str,
+    /// 生效的思考深度（按次覆盖 > 客户端配置）。
+    pub effort: Option<&'a str>,
+    pub max_tokens: Option<i64>,
+    pub temperature: Option<f32>,
+    /// `response_format = json_object` 吗。
+    pub json: bool,
+    pub messages: &'a [Message],
+}
+
 // ---------------------------------------------------------------- 错误
 
 #[derive(Debug)]
@@ -667,7 +691,9 @@ impl ResponseFormat {
 /// 做成 enum 而不是 struct：请求形状是**按协议**分的 —— 现在只有 chat completions 一种；
 /// 将来支持 Responses API（`/v1/responses`，请求体与响应解析都不一样）就是**加一个变体**，
 /// 调用点那串参数不用再动。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// ⚠ 没 derive `Eq`：`temperature` 是 `f32`（`PartialEq` 就够，`assert_eq!` 也能用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RequestOptions<'a> {
     /// `POST /chat/completions`。
     ChatCompletions {
@@ -678,6 +704,12 @@ pub enum RequestOptions<'a> {
         /// 是否流式。`None` = 客户端默认（**流式**——所有后端都实现了）。
         /// 只有 [`LlmClient::complete`] 看它：流式则把增量交给它那个 `on_chunk`。
         stream: Option<bool>,
+        /// 按次覆盖模型 id（`None` = 客户端自身的，即配置里的）。给了就不发客户端的那个。
+        model: Option<&'a str>,
+        /// 按次覆盖 `max_tokens`（`None` = 客户端自身的）。
+        max_tokens: Option<i64>,
+        /// 按次覆盖采样温度（`None` = **不发**这个字段，后端用它的默认）。
+        temperature: Option<f32>,
     },
 }
 
@@ -695,23 +727,75 @@ impl RequestOptions<'_> {
             RequestOptions::ChatCompletions {
                 reasoning_effort,
                 response_format,
+                model,
+                max_tokens,
+                temperature,
                 ..
             } => RequestOptions::ChatCompletions {
                 reasoning_effort,
                 response_format,
                 stream,
+                model,
+                max_tokens,
+                temperature,
             },
         }
     }
 }
 
+impl<'a> RequestOptions<'a> {
+    /// 按次改**模型**：`RequestOptions::default().model("deepseek-chat")`。
+    ///
+    /// setter 都写成「改完返回自身」，调用点就不用把六个字段列一遍。
+    pub fn model(mut self, id: &'a str) -> Self {
+        let RequestOptions::ChatCompletions { model, .. } = &mut self;
+        *model = Some(id);
+        self
+    }
+
+    /// 按次改 `max_tokens`。
+    pub fn max_tokens(mut self, n: i64) -> Self {
+        let RequestOptions::ChatCompletions { max_tokens, .. } = &mut self;
+        *max_tokens = Some(n);
+        self
+    }
+
+    /// 按次改采样温度（`None` = 不发这个字段）。
+    pub fn temperature(mut self, t: f32) -> Self {
+        let RequestOptions::ChatCompletions { temperature, .. } = &mut self;
+        *temperature = Some(t);
+        self
+    }
+
+    /// 按次改思考深度。
+    pub fn effort(mut self, level: &'a str) -> Self {
+        let RequestOptions::ChatCompletions {
+            reasoning_effort, ..
+        } = &mut self;
+        *reasoning_effort = Some(level);
+        self
+    }
+
+    /// 要求合法 JSON（`response_format = json_object`）。
+    pub fn json(mut self) -> Self {
+        let RequestOptions::ChatCompletions {
+            response_format, ..
+        } = &mut self;
+        *response_format = ResponseFormat::JsonObject;
+        self
+    }
+}
+
 impl Default for RequestOptions<'_> {
-    /// 默认 = chat completions + 三项都走默认（`None` / `Text` / 流式）—— 调用点写 `RequestOptions::default()`。
+    /// 默认 = chat completions + 所有覆盖项都走默认（`None` / `Text` / 流式）。
     fn default() -> Self {
         RequestOptions::ChatCompletions {
             reasoning_effort: None,
             response_format: ResponseFormat::Text,
             stream: None,
+            model: None,
+            max_tokens: None,
+            temperature: None,
         }
     }
 }
@@ -787,6 +871,26 @@ impl LlmClient {
     /// 切换思考深度（`/thinking`）：只同步客户端实例（**不写配置文件** —— 会话级动作，
     /// 见 `Session::set_reasoning_effort`）。
     /// `None` / `none` / 空串 = 关闭思考（不发 `reasoning_effort`，改发 `thinking: disabled`）。
+    /// 换模型 id（SDK 的 `Pie::model()` 用；只改这个客户端实例）。
+    pub fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+    }
+
+    /// 换 `max_tokens`（SDK 的 `Pie::reasoning_effort`/`reserved_tokens` 同步用）。
+    pub fn set_max_tokens(&mut self, n: Option<i64>) {
+        self.max_tokens = n;
+    }
+
+    /// 客户端默认的思考深度（配置值，**已归一**：`None` = 关掉）。
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort.as_deref()
+    }
+
+    /// 客户端默认的 `max_tokens`（配置值）。
+    pub fn max_tokens(&self) -> Option<i64> {
+        self.max_tokens
+    }
+
     pub fn set_reasoning_effort(&mut self, level: Option<&str>) {
         self.reasoning_effort = level
             .and_then(crate::config::normalize_reasoning_effort)
@@ -850,9 +954,13 @@ impl LlmClient {
             response_format,
             // `stream` 只决定「走不走 SSE」，请求体形状与它无关（`with_usage` 才是体上的那个开关）
             stream: _,
+            // 按次覆盖的模型 / 长度 / 温度（`None` = 用客户端自身的 / 不发）
+            model,
+            max_tokens,
+            temperature,
         } = request_options;
         let mut body = json!({
-            "model": self.model,
+            "model": model.unwrap_or(&self.model),
             // 只发协议字段：压缩元数据（`compaction`）不能进请求体
             "messages": messages.iter().map(Message::to_api).collect::<Vec<_>>(),
         });
@@ -876,8 +984,12 @@ impl LlmClient {
         if let Some(kind) = response_format.api_value() {
             map.insert("response_format".into(), json!({"type": kind}));
         }
-        if let Some(mt) = self.max_tokens {
+        if let Some(mt) = max_tokens.or(self.max_tokens) {
             map.insert("max_tokens".into(), json!(mt));
+        }
+        // 温度：只在按次给了才发（配置里没有这一项，不猜）
+        if let Some(t) = temperature {
+            map.insert("temperature".into(), json!(t));
         }
         if stream {
             map.insert("stream".into(), json!(true));
@@ -2088,6 +2200,45 @@ mod tests {
         assert_eq!(b["stream_options"]["include_usage"], true);
     }
 
+    /// 按次覆盖的**模型 / 长度 / 温度**（SDK 的 `LlmOptions` 就落在这三个字段上）。
+    #[test]
+    fn request_body_per_call_model_and_sampling() {
+        let config = Config {
+            model: "base-model".into(),
+            ..Config::default()
+        };
+        let c = LlmClient::new(&config).unwrap();
+        let body = |ro| c.request_body(&[Message::user("hi")], &[], false, false, ro);
+
+        // 都不给 → 用客户端的
+        let b = body(RequestOptions::default());
+        assert_eq!(b["model"], "base-model");
+        assert!(
+            b.get("temperature").is_none(),
+            "没给温度就不发这个字段：{b}"
+        );
+
+        // 给了 → 覆盖
+        let ro = RequestOptions::default()
+            .model("other-model")
+            .max_tokens(64)
+            .temperature(0.3);
+        let b = body(ro);
+        assert_eq!(b["model"], "other-model");
+        assert_eq!(b["max_tokens"], 64);
+        // f32 → JSON 会带浮点尾巴（0.30000001192092896）→ 只断言量级
+        let t = b["temperature"].as_f64().expect("temperature");
+        assert!((t - 0.3).abs() < 1e-6, "{t}");
+
+        // `with_stream` 要保留其余覆盖项（改流式开关不该丢模型）
+        let ro = RequestOptions::default()
+            .model("m2")
+            .with_stream(Some(true));
+        let b = c.request_body(&[Message::user("hi")], &[], true, false, ro);
+        assert_eq!(b["model"], "m2");
+        assert_eq!(b["stream"], true);
+    }
+
     #[test]
     fn request_body_per_call_overrides() {
         // 客户端自身是 `high`，按次覆盖压过它；`JsonObject` 才会发 `response_format`
@@ -2105,6 +2256,9 @@ mod tests {
                 reasoning_effort: Some("low"),
                 response_format: ResponseFormat::JsonObject,
                 stream: None,
+                model: None,
+                max_tokens: None,
+                temperature: None,
             },
         );
         assert_eq!(b["reasoning_effort"], "low");
@@ -2122,6 +2276,9 @@ mod tests {
                     reasoning_effort: Some(level),
                     response_format: ResponseFormat::Text,
                     stream: None,
+                    model: None,
+                    max_tokens: None,
+                    temperature: None,
                 },
             );
             assert!(b.get("reasoning_effort").is_none(), "{level}");

@@ -42,7 +42,7 @@ tui = [
 ]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "fs", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "time", "signal", "sync"] }
 # TLS 用 rustls（provider = ring），不用 native-tls/OpenSSL：
 #   - 不依赖系统的 libssl-dev / pkg-config，跨平台行为一致；
 #   - 0.13 起 `rustls-tls` 改名 `rustls`，而 `rustls` 默认带 aws-lc-rs（一大坨 C 构建，跨平台要 cmake/NASM）
