@@ -1111,25 +1111,14 @@ impl App {
             return;
         }
         let cwd = std::env::current_dir().unwrap_or(target);
-        let storage = crate::config::Storage::from_env();
         let mut text = format!("已切换工作目录：{}", cwd.display());
-        if storage.root != self.storage.root {
-            // 数据目录也跟着走了 → 说清楚落盘换到哪儿了
-            text.push_str(&format!("（数据目录：{}）", storage.root.display()));
-        }
-        self.storage = storage.clone();
-        // 数据目录得写进会话（落盘用）；拿不到锁就等下一轮——cwd 那节反正每轮会自己校准，
-        // 所以这里不算“模型不知道 cwd 了”，只是这一轮新产生的落盘还会去旧目录。
-        // （锁内只取快照，出来再赋给 `self`：`guard` 借的是 `self.session`。）
-        let snapshot = self.session.try_lock().ok().map(|mut guard| {
-            guard.config.storage = storage;
-            Snapshot::capture(&guard)
-        });
-        match snapshot {
-            Some(snapshot) => self.snapshot = snapshot,
-            // 回合进行中：cwd 已经切了（下一轮开头会反映进 system prompt），数据目录下次再切
-            None => self
-                .push_notice("会话正忙：目录已切；数据目录的切换请等这个回合结束后再 `/cd` 一次"),
+        // 数据根**不动**（启动时定死）。但新目录若带 `.pie/`，用户很可能以为切过去了 → 说明白。
+        let local = cwd.join(".pie");
+        if local.is_dir() && local != self.storage.root {
+            text.push_str(&format!(
+                "（数据目录不变，仍用 {}；这个目录有 .pie/，重启 `pie` 才会用它）",
+                self.storage.root.display()
+            ));
         }
         self.cells.push(Cell::Notice(text));
         // `@` 补全的索引与补全会话都是按旧 cwd 建的 → 作废，下次用会在新目录重建
@@ -2011,13 +2000,17 @@ mod tests {
         app.submit();
 
         assert_eq!(std::env::current_dir().unwrap(), target, "cwd 切过去了");
-        assert_eq!(
+        // 数据根**只由启动决定**：`/cd` 不动它（新目录就算有 `.pie/` 也不切）
+        assert_ne!(
             app.storage.root, shown,
-            "数据目录跟着走（新 cwd 下有 .pie）"
+            "数据目录不跟着走：`/cd` 只切工作目录"
         );
         {
             let session = app.session.try_lock().unwrap();
-            assert_eq!(session.config.storage.root, shown, "会话那份也刷新了");
+            assert_ne!(
+                session.config.storage.root, shown,
+                "会话那份的数据根同样不动"
+            );
             assert_eq!(
                 session.messages.len(),
                 1,
@@ -2030,6 +2023,10 @@ mod tests {
             matches!(app.cells.last(), Some(Cell::Notice(t)) if t.contains(&text)),
             "消息流里应有一条带新路径的 Notice"
         );
+        // 新目录有 `.pie/` → 必须说明「本次会话仍用旧根，重启才切」
+        let notice = last_notice(&app);
+        assert!(notice.contains("数据目录不变"), "{notice}");
+        assert!(notice.contains("重启"), "{notice}");
 
         std::env::set_current_dir(&saved_cwd).unwrap();
         match saved_pie {

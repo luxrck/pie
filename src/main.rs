@@ -30,7 +30,9 @@ enum Mode {
 #[derive(Parser, Debug)]
 #[command(name = "pie", version, about = "pie 的 Rust 重构")]
 struct Cli {
-    /// 指定配置文件（默认 ~/.pie/config.toml）
+    /// 指定配置文件**或数据目录**：
+    /// 给目录 → 读 `<dir>/config.toml`（缺了就报错），且会话/缓存/图片都落在该目录；
+    /// 给文件 → 只换配置文件，数据目录仍按 PIE_HOME → <cwd>/.pie → ~/.pie
     #[arg(short = 'c', long = "config")]
     config: Option<std::path::PathBuf>,
 

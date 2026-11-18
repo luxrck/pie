@@ -981,15 +981,54 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 从配置文件加载。文件不存在 → 全默认值（要不要补齐默认件由 CLI 层负责）。
+    /// 从配置文件加载。`explicit` 收**目录**或**文件**：
+    ///
+    ///   - **目录** → 读 `<dir>/config.toml`（**缺了就报错**），且**数据根 = `dir`**；
+    ///   - **文件** → 读它（**缺了就报错**），数据根仍按 `PIE_HOME` → `<cwd>/.pie` → `~/.pie`；
+    ///   - `None` → `PIE_CONFIG_FILE` → `<数据根>/config.toml` → 都没有就用默认值
+    ///     （CLI 的日常路径：装机即用；要“补齐默认件”走 `ensure_config_file`）。
+    ///
+    /// **显式给了路径就不静默退化**：路径敲错 / 目录里没 `config.toml` 一律
+    /// [`ConfigError::Missing`]——否则“打错字”会伪装成“跑得好好的”。
+    ///
+    /// ⚠ **数据根只在这里定一次**：之后 TUI 的 `/cd` 只切工作目录，不会再动它
+    /// （要换根就重启：`pie -c <dir>` 或 `PIE_HOME`）。
     ///
     /// **配置文件优先，环境变量只兜底**：`api_key` / `base_url` 在配置文件里显式给了
     /// 非空值时用文件里的；没给（缺键 / 空串 / 全空白）才用 `OPENAI_API_KEY` /
     /// `OPENAI_BASE_URL`。只改内存、不写回配置文件（`save()` 照旧落盘当前值）。
     pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
-        // 数据根与配置路径用**同一个** `Storage` 算（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`）
-        let storage = Storage::from_env();
-        let path = storage.resolve_config_file(explicit);
+        // ① 先定「读哪个文件」与「数据根」：显式路径分目录/文件两种，其余走环境解析
+        let (path, storage) = match explicit.filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => match std::fs::metadata(p) {
+                // 目录 → 配置在 `<dir>/config.toml`，数据根也钉在这个目录
+                Ok(meta) if meta.is_dir() => {
+                    let file = p.join("config.toml");
+                    if !file.is_file() {
+                        return Err(ConfigError::Missing(file));
+                    }
+                    (file, Storage::at(p))
+                }
+                // 文件 → 只换配置文件，数据根照旧由环境决定
+                Ok(meta) if meta.is_file() => (p.to_path_buf(), Storage::from_env()),
+                // 存在但不是普通文件/目录（管道、设备…）→ 不猜
+                Ok(_) => {
+                    return Err(ConfigError::Io(
+                        p.to_path_buf(),
+                        "既不是目录也不是普通文件".to_string(),
+                    ));
+                }
+                // 路径不存在 → “找不到配置”，不是 I/O 故障（文案要能直接指认是路径写错了）
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ConfigError::Missing(p.to_path_buf()));
+                }
+                Err(e) => return Err(ConfigError::Io(p.to_path_buf(), e.to_string())),
+            },
+            None => {
+                let storage = Storage::from_env();
+                (storage.resolve_config_file(None), storage)
+            }
+        };
         let (mut config, provided) = if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
@@ -1226,6 +1265,10 @@ impl Config {
 pub enum ConfigError {
     Io(PathBuf, String),
     Parse(PathBuf, String),
+    /// 显式指定的配置**不存在**（目录下没 `config.toml` / 文件本身不在）。
+    ///
+    /// 显式给了路径就**不能静默退化成默认值**（那会把 “把路径敲错” 伪装成 “跑得好好的”）。
+    Missing(PathBuf),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -1233,6 +1276,7 @@ impl std::fmt::Display for ConfigError {
         match self {
             ConfigError::Io(p, e) => write!(f, "读取配置失败 {}: {e}", p.display()),
             ConfigError::Parse(p, e) => write!(f, "解析配置失败 {}: {e}", p.display()),
+            ConfigError::Missing(p) => write!(f, "找不到配置文件 {}", p.display()),
         }
     }
 }
@@ -1904,6 +1948,62 @@ lean = true
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Config::load(Some(p))` 的两种形态：**目录**（数据根 = 那个目录）与**文件**
+    /// （数据根照环境算）；以及「显式给了却不存在」必须报错，不许静默退化成默认值。
+    #[test]
+    fn load_accepts_dir_or_file_and_never_silently_defaults() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_pie = std::env::var_os("PIE_HOME");
+        let root = std::env::temp_dir().join(format!("pie-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // ① 目录模式：`<dir>/config.toml` 有 → 数据根 = dir
+        std::fs::write(proj.join("config.toml"), "model = \"from-dir\"\n").unwrap();
+        let config = Config::load(Some(&proj)).expect("目录模式");
+        assert_eq!(config.model, "from-dir");
+        assert_eq!(config.storage.root, proj, "数据根 = 那个目录");
+        assert_eq!(
+            config.config_file.as_deref(),
+            Some(proj.join("config.toml").as_path())
+        );
+
+        // ② 目录下没 config.toml → Missing（不静默用默认值）
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        match Config::load(Some(&empty)) {
+            Err(ConfigError::Missing(p)) => assert_eq!(p, empty.join("config.toml")),
+            other => panic!("应当 Missing，实际：{other:?}"),
+        }
+
+        // ③ 文件模式：数据根仍由环境决定（这里用 `PIE_HOME` 明确钉住）
+        let file = root.join("custom.toml");
+        std::fs::write(&file, "model = \"from-file\"\n").unwrap();
+        set_env("PIE_HOME", root.join("home"));
+        let config = Config::load(Some(&file)).expect("文件模式");
+        assert_eq!(config.model, "from-file");
+        assert_eq!(config.storage.root, root.join("home"), "文件模式不动数据根");
+
+        // ④ 文件不存在 → Missing（“路径敲错”必须说出来）
+        match Config::load(Some(&root.join("nope.toml"))) {
+            Err(ConfigError::Missing(p)) => assert!(p.ends_with("nope.toml")),
+            other => panic!("应当 Missing，实际：{other:?}"),
+        }
+
+        // ⑤ 路径连都不存在 → 也是 Missing（同一条“路径写错了”的路）
+        assert!(matches!(
+            Config::load(Some(&root.join("ghost"))),
+            Err(ConfigError::Missing(_))
+        ));
+
+        match saved_pie {
+            Some(v) => set_env("PIE_HOME", v),
+            None => unset_env("PIE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// **配置文件优先，环境变量只兜底**：文件里显式给了非空值 → 用文件里的；
