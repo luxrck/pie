@@ -11,6 +11,7 @@
 //!   3. **借用冲突报错而不阻塞**：`PySession` 内部是 `tokio::sync::Mutex`，忙时 `try_lock` 失败
 //!      → 抛 `RuntimeError("session 正忙")`，避免回调里回头调同一个 session 造成死锁。
 
+mod batch;
 mod config;
 mod llm;
 mod session;
@@ -299,6 +300,9 @@ fn arun(
     let mut session = pie::session::Session::ephemeral(&core_config, client, registry);
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {
+            model: None,
+            max_tokens: None,
+            temperature: None,
             reasoning_effort: reasoning_effort.as_deref(),
             response_format,
             stream,
@@ -373,6 +377,8 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySession>()?;
     m.add_class::<PyCancel>()?;
     m.add_class::<PySubscription>()?;
+
+    batch::register(m)?;
 
     m.add("PieError", py.get_type::<PieError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;

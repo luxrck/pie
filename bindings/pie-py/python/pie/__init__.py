@@ -74,6 +74,18 @@ from ._pie_rs import (
     version,
 )
 
+from ._batch import Batch, Ctx, Item, ProgressBar, ProgressState, Stats, agent, batch
+from ._pie_rs import (
+    Agent,
+    ExactDeduper,
+    Llm,
+    MinhashDeduper,
+    Pie,
+    SimhashDeduper,
+    read_ids,
+    read_jsonl,
+    simhash,
+)
 from ._tool import SessionProxy, Tool, tool
 
 __all__ = [
@@ -88,6 +100,23 @@ __all__ = [
     "ToolError",
     "Registry",
     "Tool",
+    "Agent",
+    "Batch",
+    "Ctx",
+    "ExactDeduper",
+    "Item",
+    "Llm",
+    "MinhashDeduper",
+    "Pie",
+    "ProgressBar",
+    "ProgressState",
+    "SimhashDeduper",
+    "Stats",
+    "agent",
+    "batch",
+    "read_ids",
+    "read_jsonl",
+    "simhash",
     "allm",
     "arun",
     "list_sessions",

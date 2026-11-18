@@ -21,6 +21,15 @@ __all__ = [
     "Session",
     "ToolError",
     "Registry",
+    "Agent",
+    "ExactDeduper",
+    "Llm",
+    "MinhashDeduper",
+    "Pie",
+    "SimhashDeduper",
+    "read_ids",
+    "read_jsonl",
+    "simhash",
     "arun",
     "list_sessions",
     "session_dir",
@@ -521,3 +530,94 @@ def allm(
     """`llm` 的**异步**版：跑在进程级 runtime 上（不占线程）；⚠ 要求运行中的 asyncio loop。"""
 
 def version() -> str: ...
+
+# ---------------------------------------------------------------- Batch SDK
+
+class Pie:
+    """一套配置 + 共享资源的根（`llm()` / 取消 / 记账都从它派生）。"""
+
+    def __init__(self, config: Config | None = ...) -> None: ...
+    @staticmethod
+    def load(path: str) -> Pie: ...
+    def model(self, id: str) -> Pie: ...
+    def reasoning_effort(self, level: str) -> Pie: ...
+    def cache(self, kind: Literal["off", "storage"] | str) -> Pie: ...
+    def tape(self, path: str) -> Pie: ...
+    def recording(self, path: str) -> Pie: ...
+    def llm(self) -> Llm: ...
+    def agent(
+        self,
+        persist: str | None = ...,
+        max_steps: int | None = ...,
+        parallel_tools: bool | None = ...,
+        tools: Registry | None = ...,
+    ) -> Agent: ...
+    def cancel(self) -> None: ...
+    def reset_cancel(self) -> None: ...
+    def usage(self) -> dict[str, Any]: ...
+    def hits(self) -> dict[str, int]: ...
+
+class Agent:
+    """一条任务的 agent（= 一条会话，带工具循环）。可多次 `run`（历史累积）。"""
+
+    def persist(self, id: str) -> Agent:
+        """落盘到 `<数据根>/sessions/<id>/`（返回 self，方便链式）。"""
+    def max_steps(self, n: int) -> Agent: ...
+    def parallel_tools(self, on: bool) -> Agent: ...
+    def tools(self, registry: Registry) -> Agent: ...
+    def run(self, task: str) -> Coroutine[Any, Any, str]:
+        """跑一个回合，返回最终正文。同一 agent 可连着跑（上下文累积）。"""
+    def steps(self) -> int: ...
+    def session_id(self) -> str: ...
+    def session_path(self) -> str: ...
+    def persist_dir(self) -> str | None:
+        """落盘目录；没 `persist` 过 → `None`。"""
+    def usage(self) -> dict[str, Any]: ...
+
+class Llm:
+    """一次模型调用句柄；方法都返回**可 await** 的对象。"""
+
+    def text(self, prompt: str) -> Coroutine[Any, Any, str]: ...
+    def chat(self, messages: Sequence[Mapping[str, Any]]) -> Coroutine[Any, Any, str]: ...
+    def json(self, prompt: str) -> Coroutine[Any, Any, Any]: ...
+    def yes(self, question: str, context: str) -> Coroutine[Any, Any, bool]: ...
+    def choose(self, prompt: str, options: Sequence[str]) -> Coroutine[Any, Any, int]: ...
+
+class ExactDeduper:
+    """严格相等去重（key 默认取 JSON 的 `text` 字段）。"""
+
+    def __init__(self, *, key: str | None = ..., whole: bool = ...) -> None: ...
+    def add(self, value: Any) -> bool:
+        """`True` = 第一次见到（并已记下）。"""
+
+class SimhashDeduper:
+    """Simhash 近似去重（64 bit，汉明距离 ≤ `hamming` 算重复）。"""
+
+    def __init__(
+        self, hamming: int = ..., *, key: str | None = ..., whole: bool = ...
+    ) -> None: ...
+    def hash(self, text: str) -> int: ...
+    def add(self, value: Any) -> bool: ...
+
+class MinhashDeduper:
+    """Minhash 近似去重（Jaccard ≥ `jaccard` 算重复）。"""
+
+    def __init__(
+        self,
+        jaccard: float = ...,
+        shingle: int = ...,
+        k: int = ...,
+        *,
+        key: str | None = ...,
+        whole: bool = ...,
+    ) -> None: ...
+    def add(self, value: Any) -> bool: ...
+
+def simhash(text: str) -> int:
+    """一段文本的 64 bit simhash（调试/测试用）。"""
+
+def read_jsonl(path: str, bad_line: Literal["skip", "fail"] = ...) -> list[Any]:
+    """读 jsonl（坏行默认跳过）。大文件请用 `pie.batch(path)`（流式）。"""
+
+def read_ids(path: str) -> list[str]:
+    """读 jsonl 里已有的 `id`（`resume` 用）；文件不存在 → 空列表。"""

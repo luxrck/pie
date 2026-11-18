@@ -73,6 +73,9 @@ impl PyLlmClient {
         let inner = &self.inner;
         // 按次覆盖的两个值拼成 [`RequestOptions`]（解析放在 `detach` 之前：PyErr 要 GIL）
         let request_options = pie::llm::RequestOptions::ChatCompletions {
+            model: None,
+            max_tokens: None,
+            temperature: None,
             reasoning_effort,
             response_format: crate::parse_response_format(response_format)?,
             // 绑定侧的一次性调用**不走流式**（要增量就用 `Session.aturn` 的事件流）
@@ -194,6 +197,9 @@ pub(crate) fn llm(
         max_tokens,
     )?;
     let request_options = pie::llm::RequestOptions::ChatCompletions {
+            model: None,
+            max_tokens: None,
+            temperature: None,
         reasoning_effort: reasoning_effort.as_deref(),
         response_format: crate::parse_response_format(response_format.as_deref())?,
         stream: Some(false),
@@ -235,6 +241,9 @@ pub(crate) fn allm(
     let response_format = crate::parse_response_format(response_format.as_deref())?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {
+            model: None,
+            max_tokens: None,
+            temperature: None,
             reasoning_effort: reasoning_effort.as_deref(),
             response_format,
             stream: Some(false),

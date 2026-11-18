@@ -668,7 +668,7 @@ def test_config_to_dict_and_update_round_trip(tmp_path, monkeypatch):
 
 
 def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch):
-    """`clear_window()` 归档；`set_model` / `set_reasoning_effort` 改配置并写回。"""
+    """`clear_window()` 归档；`set_model` / `set_reasoning_effort` **只改本会话**（不写回配置文件）。"""
     cfg, llm, tools, _ = env
     cfg.config_file = str(tmp_path / "cfg.toml")  # 别写到用户真实的配置
     session = pie.Session.ephemeral(cfg, llm, tools)
@@ -681,9 +681,10 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
     assert roles[:3] == ["system", "user", "assistant"], roles
 
     note = session.set_model("deepseek-v4-pro")
-    assert "已写入配置" in note, note                     # 与「写回配置文件」的提示语一致
+    assert "仅本会话" in note, note
     assert session.config.model == "deepseek-v4-pro", "会话内配置跟着改"
-    assert "deepseek-v4-pro" in Path(cfg.config_file).read_text(), "写回了指定的配置文件"
+    # 2026-11 起 `/model` / `set_model` **不写回配置文件**（只影响本会话）→ 文件不该被创建/改写
+    assert not Path(cfg.config_file).exists(), "不该写回配置文件"
     assert cfg.model == "test-model", "传给 Session 的那个 cfg 是副本，不会跟着变"
     session.set_reasoning_effort("low")
     assert session.config.reasoning_effort == "low"
@@ -802,8 +803,21 @@ def test_stub_covers_every_exported_name():
     import ast
 
     declared = {n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
-    # `tool` / `Tool` 由绑定自带的纯 Python 层（`pie/_tool.py`）提供，不在扩展模块的存根里
-    python_layer = {"tool", "Tool"}
+    # 这些由绑定自带的纯 Python 层提供，不在扩展模块（`_pie_rs`）的存根里：
+    #   - `tool` / `Tool`：`pie/_tool.py`
+    #   - Batch SDK 的编排层：`pie/_batch.py`（Rust 只出 `Pie` / `Llm` / 去重器这些原语）
+    python_layer = {
+        "tool",
+        "Tool",
+        "Batch",
+        "Ctx",
+        "Item",
+        "ProgressBar",
+        "ProgressState",
+        "Stats",
+        "agent",
+        "batch",
+    }
     assert set(pie.__all__) - python_layer <= declared, set(pie.__all__) - python_layer - declared
 
 
@@ -818,8 +832,8 @@ def test_stub_declares_every_public_attribute():
         cls = getattr(pie, name, None)
         if not isinstance(cls, type) or issubclass(cls, BaseException):
             continue  # 异常类只查「存根里有这个名字」（继承来的 args 之类不用写）
-        if name == "Tool":
-            continue  # 绑定自带纯 Python 层（`pie/_tool.py`）的 dataclass，存根不管它
+        if name in {"Tool", "Batch", "Ctx", "Item", "ProgressBar", "ProgressState", "Stats"}:
+            continue  # 绑定自带纯 Python 层（`pie/_tool.py` / `pie/_batch.py`），存根不管它们
         node = classes[name]
         declared = set()
         for item in node.body:
@@ -1189,3 +1203,55 @@ def test_register_rejects_tools_that_want_a_session_proxy(env):
     with pytest.raises(ValueError) as err:
         reg.register(needs_s)
     assert "SessionProxy" in str(err.value)
+
+
+# ---------------------------------------------------------------- Batch SDK：agent
+
+
+def test_agent_talks_to_the_fake_server_and_keeps_history(env):
+    """`pie.Agent.run`：真跑一个回合（走假端点），同一 agent 连着跑两次历史累积。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "第一答复"
+    agent = pie.Pie(config=cfg).agent(persist="runs/agent-1", max_steps=4, tools=tools)
+
+    async def run() -> tuple[str, str]:
+        first = await agent.run("第一问")
+        server.answer = "第二答复"
+        second = await agent.run("第二问")
+        return first, second
+
+    assert asyncio.run(run()) == ("第一答复", "第二答复")
+    assert agent.steps() >= 2, "两次 run，步数累加"
+    assert agent.session_id() == "agent-1"
+    assert agent.persist_dir().endswith("runs/agent-1"), agent.persist_dir()
+    assert agent.usage()["calls"] >= 2
+
+
+def test_batch_agents_run_a_real_turn_each(env, tmp_path):
+    """`Batch.agents(工厂)` + `cx.agent().run(...)`：每条一条会话，`meta["session"]` 指向它。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg)
+    src = tmp_path / "in.jsonl"
+    src.write_text(
+        '{"id": "a", "text": "A"}\n{"id": "b", "text": "B"}\n', encoding="utf-8"
+    )
+
+    async def run():
+        return await (
+            pie.batch(str(src), pie=p, id="id")
+            .concurrency(2)
+            .agents(lambda it: p.agent(persist=f"runs/{it.id}", tools=tools))
+            .map(lambda cx, it: cx.agent().run("打个招呼"))
+            .collect()
+        )
+
+    rows = asyncio.run(run())
+    assert [r.data for r in rows] == ["ok", "ok"]
+    assert rows[0].id == "a" and rows[1].id == "b"
+    dirs = [r.meta.get("session") for r in rows]
+    assert dirs[0].endswith("runs/a") and dirs[1].endswith("runs/b"), dirs
