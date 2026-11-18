@@ -632,6 +632,11 @@ def batch(
     - `id="字段名"`：用 JSON 字段当 `Item.id`（默认 = 该行原文的短哈希）。
     - `bad_line="fail"`：坏行直接报错（默认跳过）。
     """
+    if isinstance(source, str) and not os.path.exists(source):
+        raise ValueError(
+            f"字符串源被当成**路径**了，但 {source!r} 不存在："
+            "jsonl 就传存在的文件；要跑内存里的值请传 list（一条字符串是 list 里的元素）"
+        )
     b = Batch(pie if pie is not None else default_pie(), source)
     b._id_field = id
     b._bad_line = bad_line
