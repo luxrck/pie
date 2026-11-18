@@ -711,7 +711,7 @@ impl Tool for Read {
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "一次调用做多个精确替换：每个 oldText 必须**唯一**且互不重叠，且都按**同一份原文**匹配（不是逐条叠加）。\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- 任何一条报错，**整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）—— 照 `+` 侧原样重抄，别猜。"
+    description = "一次调用做多个精确替换：每个 oldText 默认必须**唯一**、互不重叠，且都按**同一份原文**匹配（不是逐条叠加）。\n**全量替换**（改名/统一格式这类「同一段出现多次」）：给那条 edit 加 `\"all\": true` —— 每一处都换，返回的 `replaced` 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 `writ`）。\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- 任何一条报错，**整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）—— 照 `+` 侧原样重抄，别猜。"
 )]
 pub struct Edit {
     /// Path to the file to edit (relative or absolute)
@@ -725,11 +725,19 @@ pub struct Edit {
 #[derive(Deserialize, JsonSchema)]
 #[allow(non_snake_case)]
 pub struct EditOp {
-    /// Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.
+    /// Exact text for one targeted replacement. By default it must be **unique** in the original file; set `all: true` to replace **every** occurrence (still at least one). Must not overlap any other edits[].oldText in the same call.
     pub oldText: String,
     /// Replacement text for this targeted edit.
     pub newText: String,
+    /// 把 `oldText` 的**每一处**都替换掉（默认要求唯一；`all` 时至少命中一次，返回的 `replaced` 是**实际替换处数**）。
+    /// 仅在确实要「全量改名」时用；命中过多（> 500 处）会被拒绝，改用 `writ` 或更长的锚点。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
 }
+
+/// 一次 `all: true` 最多替换多少处：再多几乎肯定是锚点太宽（`}` / 空格 / 常见词），
+/// 与其把文件改烂，不如让模型换更长的锚点或 `writ`。
+const MAX_ALL_REPLACEMENTS: usize = 500;
 
 /// 诊断 diff 的**格子上限**（`oldText 行数 × 实际比较的原文行数`）：过了就只在锚点附近开窗口。
 ///
@@ -1134,23 +1142,44 @@ impl Tool for Edit {
                 problems.push(msg.join("\n"));
                 continue;
             }
-            if matched > 1 {
+            if matched > 1 && !e.all {
                 let mut msg = vec![format!(
                     "edits[{i}].oldText 在 {path} 中出现 {matched} 次，必须唯一：{:?}",
                     clip(old)
                 )];
                 msg.push(occurrences(&content, old));
                 msg.push(
-                    "    提示：把 oldText 加长到能唯一确定位置（多带几行上下文），或与相邻改动合并成一个 edit。"
+                    "    提示：把 oldText 加长到能唯一确定位置（多带几行上下文），与相邻改动合并成一个 edit，\
+                     或者——**确实要全量替换**时——给这条加 `\"all\": true`。"
                         .to_string(),
                 );
                 problems.push(msg.join("\n"));
                 continue;
             }
-            let start = content.find(old).expect("matched>0");
-            replacements.push((start, start + old.len(), new.to_string()));
-            labels.push(format!("edits[{i}]"));
+            // `all` 的护栏：一次改掉几百处几乎肯定是锚点选错了（`}` / 空格 / 常见词）
+            if matched > MAX_ALL_REPLACEMENTS {
+                problems.push(format!(
+                    "edits[{i}].oldText 命中 {matched} 处，超过 `all` 的上限 {MAX_ALL_REPLACEMENTS}：\
+                     这条锚点太宽（像 `}}` / 空格 / 常见词）。请用更长的锚点、分段替换，或改用 `writ` 重写整个文件。"
+                ));
+                continue;
+            }
+            // 注意：`content.matches` 是**非重叠**的，所以 `all` 替换的是逐处不重叠的命中
+            for (nth, (start, piece)) in content.match_indices(old).enumerate() {
+                if nth >= matched {
+                    break;
+                }
+                replacements.push((start, start + piece.len(), new.to_string()));
+                labels.push(if e.all {
+                    format!("edits[{i}] #{nth}", nth = nth + 1)
+                } else {
+                    format!("edits[{i}]")
+                });
+            }
         }
+
+        // 真的替换了几处（`all` 之后 ≠ `edits.len()`）——返回给模型对账用
+        let replaced_total = replacements.len();
 
         let mut order: Vec<usize> = (0..replacements.len()).collect();
         order.sort_by_key(|&k| replacements[k].0);
@@ -1189,7 +1218,7 @@ impl Tool for Edit {
             return err(format!("写入失败 {path}: {e}"));
         }
         Ok(ToolOutput {
-            headers: vec![("replaced".into(), json!(edits.len()))],
+            headers: vec![("replaced".into(), json!(replaced_total))],
             ..ToolOutput::text("")
         })
     }
@@ -2420,6 +2449,106 @@ mod tests {
             .unwrap_err();
         assert!(e.0.contains("不能为空"), "{e}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn all_replaces_every_occurrence_and_reports_the_count() {
+        let p = tmp("all.txt");
+        std::fs::write(&p, "a.model(1)\nb.model(2)\nc.model(3)\nd\n").unwrap();
+        let reg = builtin();
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": ".model(", "newText": ".with_model(", "all": true}]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        // `replaced` 报的是**实际处数**（不是 edits 条数：这里 1 条 edits、3 处替换）
+        assert_eq!(headers_of(&out)["replaced"], json!(3));
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "a.with_model(1)\nb.with_model(2)\nc.with_model(3)\nd\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_with_no_match_still_fails_and_writes_nothing() {
+        let p = tmp("all_none.txt");
+        std::fs::write(&p, "hello\n").unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "nothing-here", "newText": "x", "all": true}]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("找不到"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello\n");
+    }
+
+    #[tokio::test]
+    async fn all_mixed_with_a_plain_edit_in_one_call() {
+        let p = tmp("all_mix.txt");
+        std::fs::write(&p, "x = 1\nx = 2\ny = 3\n").unwrap();
+        let reg = builtin();
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "x = ", "newText": "X = ", "all": true},
+                    {"oldText": "y = 3", "newText": "Y = 3"}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(3));
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "X = 1\nX = 2\nY = 3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_overlapping_another_edit_rejects_the_whole_call() {
+        let p = tmp("all_overlap.txt");
+        std::fs::write(&p, "abc abc\n").unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "abc", "newText": "x", "all": true},
+                    {"oldText": "abc abc", "newText": "y"}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("重叠"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "abc abc\n");
+    }
+
+    #[tokio::test]
+    async fn all_is_capped_so_a_wide_anchor_cannot_mangle_a_file() {
+        let p = tmp("all_cap.txt");
+        // 用两个字母造 501 处不重叠命中（"ab" × 501）
+        let body = "ab".repeat(MAX_ALL_REPLACEMENTS + 1);
+        std::fs::write(&p, &body).unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "ab", "newText": "AB", "all": true}]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("上限"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
     }
 
     #[tokio::test]
