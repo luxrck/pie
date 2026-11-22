@@ -149,7 +149,8 @@ pub async fn load(registry: Registry, config: &crate::config::Config) -> Registr
             spec.parameters
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             call,
-        );
+        )
+        .with_owner(&spec.name, spec.owner.as_deref().unwrap_or(&spec.name));
     }
     registry
 }
@@ -311,6 +312,9 @@ struct ToolSpec {
     description: String,
     #[serde(default)]
     parameters: Option<Value>,
+    /// 归属（插件/脚本名）：同一脚本注册的工具共用一份状态。缺省 = 工具自己的名字。
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 /// 宿主首行清单（`pyplugin_host.py` 给的形状）。
@@ -349,8 +353,8 @@ struct Reply {
     text: Option<String>,
     #[serde(default)]
     error: Option<String>,
-    /// 工具交回来的 `state`（**只有声明了 `S` 的工具才会带**）：整份写进
-    /// `meta["state"][<工具名>]`。形状由工具自己定，这里不解释。
+    /// 工具交回来的 `state`（**只有声明了 `S` 的工具才会带**）：整份写进该工具的
+    /// 状态格（`ToolStates` 的 `tools.<工具名>`）。形状由工具自己定，这里不解释。
     #[serde(default)]
     state: Option<Value>,
     /// 结构化的头区（工具返回 `dict` 时给）：由 Rust 侧渲染成 `header! { … }` 文本 ——
@@ -537,7 +541,7 @@ def loud() -> str:
 
         // ② 会话建好 → 订阅挂上 → `ask`（= 工具执行前那一下）拿到插件的否决理由
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let session = Session::new(&config, Some("veto.jsonl"), llm, registry);
+        let session = Session::new(&config, Some(std::path::Path::new("veto.jsonl")), llm, registry);
         let call = |command: &str| {
             crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
                 name: "bash".into(),
@@ -556,6 +560,118 @@ def loud() -> str:
         assert!(
             session.bus_handle().ask(&call("echo hi")).is_empty(),
             "没否决就该是空集"
+        );
+    }
+
+    /// **纯钩子插件也有状态通道**（B4+B5）：它没有工具，`S.state` 的进出本无处可挂，
+    /// 现在与工具**同一个写法**——改 `S.state`，handler 返回时宿主整份交回（引擎盖下就是
+    /// 一次立即档动作帧 `set_hook_state`）→ 会话状态的**插件格**；下一次事件里 `S.state` 读到的
+    /// 是上次交回的那份；落盘成 `custom{tool:<插件名>}` 的 `data.hooks`。
+    ///
+    /// 插件名由模块级 `PLUGIN_NAME` 给（不写就是**文件主干**）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_only_plugin_keeps_state_across_events() {
+        const HOOK: &str = r#"
+PLUGIN_NAME = "tagbot"
+
+def remember(S, ev):
+    S.state["calls"] = S.state.get("calls", 0) + 1   # handler 返回时整份交回
+    return None
+
+def also_see(S, ev):                 # 同一事件里后注册的 handler 看得到前一个改的
+    S.state["last_tool"] = ev["name"]
+    return None
+
+session.on("tool_call", remember)
+session.on("tool_call", also_see)
+"#;
+        let Some(python) = host_python() else { return };
+        let fixture = Fixture::new("hookstate", HOOK);
+        let config = fixture.config(python);
+        let registry = load(Registry::empty(HashMap::new()), &config).await;
+        assert!(registry.names().is_empty(), "这个插件没有工具");
+        assert_eq!(registry.extensions().len(), 1, "只订阅、不注册工具");
+
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        // 会话目录得用**绝对路径**（插件测试的 cwd）——相对路径会在仓库根下建个 `hookstate.jsonl/`
+        let mut session = Session::new(
+            &config,
+            Some(&fixture.dir.join("hookstate")),
+            llm.clone(),
+            registry,
+        );
+        let call = || {
+            crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
+                name: "bash".into(),
+                arguments: json!({"command": "echo hi"}).to_string(),
+            })
+        };
+        assert!(session.bus_handle().ask(&call()).is_empty(), "插件没否决");
+        assert_eq!(
+            session.state.tool_states().hook("tagbot"),
+            Some(json!({"calls": 1, "last_tool": "bash"})),
+            "首次事件的处理一结束就落进了会话状态（两个 handler 逐次生效）"
+        );
+        assert!(session.bus_handle().ask(&call()).is_empty());
+        assert_eq!(
+            session.state.tool_states().hook("tagbot"),
+            Some(json!({"calls": 2, "last_tool": "bash"})),
+            "上次交回的那份，下一次事件里读得到（ctx.hooks 按归属下发）"
+        );
+
+        // 落盘：与工具状态同一条 entry（这里是纯钩子，所以只有 `hooks`）
+        session.save().expect("save");
+        let text = std::fs::read_to_string(session.path.join(crate::entry::FILE)).unwrap();
+        assert!(text.contains("\"custom_type\":\"tool:tagbot\""), "{text}");
+        assert!(text.contains("\"hooks\":{\"calls\":2"), "{text}");
+
+        let back = Session::load(&session.path, &config, llm, Registry::empty(HashMap::new()))
+            .expect("load");
+        assert_eq!(
+            back.state.tool_states().hook("tagbot"),
+            Some(json!({"calls": 2, "last_tool": "bash"})),
+            "载入后还在"
+        );
+    }
+
+    /// 插件名缺省 = **文件主干**（`tools.py` → `tools`）：它同时是工具的归属（写日志时同插件
+    /// 共用一条 `tool:tools`）和事件里 `S.state` 是哪一份。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_identity_defaults_to_the_file_stem() {
+        const BOTH: &str = r#"
+from pie import SessionProxy, tool
+
+@tool
+def ping(S: SessionProxy) -> str:
+    return "pong"
+
+def mark(S, ev):
+    S.state["seen"] = ev["name"]         # 没显式指定归属：缺省就是这个插件
+    return None
+
+session.on("tool_call", mark)
+"#;
+        let Some(python) = host_python() else { return };
+        let fixture = Fixture::new("hookstem", BOTH);
+        let config = fixture.config(python);
+        let registry = load(Registry::empty(HashMap::new()), &config).await;
+        assert_eq!(
+            registry.owners().get("ping").map(String::as_str),
+            Some("tools"),
+            "没写 PLUGIN_NAME → 用文件主干当归属"
+        );
+
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        let session = Session::new(&config, Some(std::path::Path::new("hookstem.jsonl")), llm, registry);
+        let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
+            name: "bash".into(),
+            arguments: json!({"command": "echo hi"}).to_string(),
+        });
+        assert!(session.bus_handle().ask(&call).is_empty());
+        assert_eq!(
+            session.state.tool_states().hook("tools"),
+            Some(json!({"seen": "bash"})),
+            "交回时写进插件名那格"
         );
     }
 
@@ -578,7 +694,7 @@ session.on("tool_call", stop)
         let config = fixture.config(python);
         let registry = load(Registry::empty(HashMap::new()), &config).await;
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let session = Session::new(&config, Some("act.jsonl"), llm, registry);
+        let session = Session::new(&config, Some(std::path::Path::new("act.jsonl")), llm, registry);
 
         let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
             name: "bash".into(),
@@ -615,7 +731,7 @@ session.on("tool_call", switch)
         let config = fixture.config(python);
         let registry = load(Registry::empty(HashMap::new()), &config).await;
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let mut session = Session::new(&config, Some("queue.jsonl"), llm, registry);
+        let mut session = Session::new(&config, Some(std::path::Path::new("queue.jsonl")), llm, registry);
         let before = session.config.model.clone();
 
         let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
@@ -1070,7 +1186,7 @@ def fine() -> str:
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// **`S` 是第一个位置参数**：读得到上次交回去的 `state`，这次写进去的调用结束就落进会话槽
-    /// （`meta["state"][<工具名>]`），下一次调用再递回来。
+    /// （`ToolStates` 的 `tools.<工具名>`），下一次调用再递回来。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_python_tool_reads_and_writes_its_state() {
         const TOOL: &str = r#"

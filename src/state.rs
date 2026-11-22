@@ -1,32 +1,34 @@
-//! 会话级状态：**一会话一份**的东西放这儿（工具的长活对象 + 会话自己的派生数据）。
+//! 会话级状态：**一会话一份**的东西放这儿（工具/插件的状态 + 会话自己的派生数据）。
 //!
 //! 为什么合成一个容器：这些东西的共同点是「只在一次会话里有效、跨回合活着」，而读者很分散
-//! —— 工具经 `ToolCtx.state` 拿（`repl` 的宿主进程、`read`/`edit` 的读快照），会话自己也要
-//! （`repl_blocks` 拼 system prompt 那节）。按类型分区的槽表让「再加一样」不必动 `Session`
-//! 的字段列表，也不必碰别的持有者。
+//! —— 工具经 `ToolCtx.state` 拿（`repl` 的宿主进程、`read`/`edit` 的读快照）。
 //!
-//! ⚠ **落盘的键仍写在 `Session::save` / `load` 里**（`meta["state"]["repl"]`）：会话文件是对外
-//! 契约，不该随「表里有什么」漂移。目前只有 `repl` 与插件的裸 JSON 两种条目，所以**没有**
-//! 注册表 / `Persisted` trait 那一套 —— 等第二个内置条目出现再抽。
+//! 两种东西，两种存法（**别混**）：
 //!
-//! 槽的语义是「**没有就懒建一个**」（`get_or_init`），所以每个使用者只管自己那一格；
+//! | 什么 | 怎么存 | 为什么 |
+//! |---|---|---|
+//! | 工具 / 插件的裸 JSON（[`ToolStates`]） | **内联成字段** | 热路径：每次工具调用都要取一次，槽表要多查一次 `TypeId` + 克隆一层 `Arc` |
+//! | 少数**类型化缓存 / 长活句柄**（`read` 的读快照、`repl` 的宿主句柄） | 按 `TypeId` 懒建的槽表 | 偶尔才用 / 每会话一个；加一样不必动 `Session` 的字段列表 |
+//!
+//! **工具状态只有一格**（`ToolStates`）：插件的裸 JSON、`repl` 的画布图索引都在这儿 —— 落盘成
+//! `custom{custom_type:"tool:<名字>"}`。框架**不认识任何具体工具名**：画布图由 `settle_output` 用
+//! `call.function.name` 并进去，读它的是 TUI（自己解析）。
+//!
 //! 容器身份就是那个 `Arc<SessionState>`（共享就 clone 它，没有 `Clone` 实现）。
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-/// `repl_blocks` 最多留这么多个（超出丢最老的）——同时限住 `meta["state"]["repl"]` 与那节 system prompt。
-pub const REPL_BLOCKS_MAX: usize = 24;
-/// 单个 cell 存进日志/显示的字符上限（超了截断 + 提示看原文）。
-pub const REPL_BLOCK_MAX_CHARS: usize = 2000;
-
-/// 会话级状态的槽表：按类型分区、懒建。
+/// 会话级状态：**工具/插件状态**（内联，热路径）+ 类型化槽（懒建：读快照 / `repl` 宿主）。
 #[derive(Default)]
 pub struct SessionState {
+    /// 工具 / 插件的裸 JSON（键 = 工具名 / 插件名）；每次工具调用都要取，所以不做成槽。
+    tools: ToolStates,
+    /// 按类型懒建的槽：现在两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`
+    /// （`repl` 的长活宿主句柄 + 串行锁，`repl.rs`）。
     slots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
@@ -42,14 +44,9 @@ impl SessionState {
             .clone()
     }
 
-    /// `repl` 的会话状态（代码块 + 画布图索引）：`repl` 攒、system prompt 那节与画布读。
-    pub fn repl(&self) -> Arc<ReplState> {
-        self.get_or_init(ReplState::default)
-    }
-
-    /// 插件工具的裸 JSON（`meta["state"][<工具名>]`）：形状由工具自己定，Rust 只存取。
-    pub fn tool_states(&self) -> Arc<ToolStates> {
-        self.get_or_init(ToolStates::default)
+    /// 工具 / 插件的裸 JSON：形状由工具自己定，Rust 只存取（借用，不再经 `Arc`）。
+    pub fn tool_states(&self) -> &ToolStates {
+        &self.tools
     }
 }
 
@@ -59,210 +56,183 @@ impl std::fmt::Debug for SessionState {
     }
 }
 
-/// 解释器跑过的单个代码块（`meta["state"]["repl"].blocks` 的一条）。
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ReplBlock {
-    /// 工具调用的 id（判「它还在不在当前对话里」就靠它）。
-    pub id: String,
-    /// 那次 `repl` 的 `code` 参数（逐字；过长的按字符截断并标一句）。
-    pub code: String,
-}
-
-/// `repl` 的会话状态：**代码块日志** + **画布图索引**，一起落在 `meta["state"]["repl"]`：
+/// 工具 / 插件写进来的**裸 JSON**：两个互不干扰的命名空间。
 ///
-/// ```jsonc
-/// "repl": { "blocks": [ {"id": "call_1", "code": "…"} ],
-///           "images": { "call_7": ["/…/files/img-3f9a….png"] } }
-/// ```
+/// 形状由写的一方自己定（`S.state` 是个 dict）——Rust 侧只负责**存与取**，不解释、不校验。
 ///
-/// 代码块为什么得单独存一份：压缩会把 `tool_calls` 从消息里删掉（轮次级把整段 span 换成摘要、
-/// 会话级把整窗口归档），等要把代码摆进 system prompt 那节时消息里已经查不到了。所以它比
-/// 消息活得久（每轮开头扫一遍消息里**还没记过**的 `repl` 调用、按 call id 去重）。
-/// 而 system prompt 那节的内容由它派生：**只列 id 已不在 `messages` 里的那些** —— 两次压缩
-/// 之间逐字不变（前缀缓存照旧命中），只有真被压走东西的那一刻才变。
+/// | 命名空间 | 键 | 谁写 | 落盘 |
+/// |---|---|---|---|
+/// | **工具状态** | 工具名 | 工具调用结束时交回的 `state`（`repl` 的画布图索引也在这） | `tool:<owner>` 的 `data.tools` |
+/// | **插件状态** | 插件名 | 钩子的 `S.state`（handler 返回时交回；工具也能写自己插件那份） | `tool:<owner>` 的 `data.hooks` |
 ///
-/// 画布图（`Attachment::Canvas`）只给界面看、**不上传**，所以它不属于 `Session.files`
-/// （那是"要送给模型"的上传缓存）；画布回放靠这里 `call_id → 本地路径`。
+/// 为什么分两格：工具状态是「这次调用交回来的整份」，插件状态是「跨事件的一本小账」；
+/// 同名（工具叫 `gh`、插件也叫 `gh`）时也不会互相踩。
 #[derive(Default)]
-pub struct ReplState {
-    blocks: Mutex<Vec<ReplBlock>>,
-    images: Mutex<BTreeMap<String, Vec<String>>>,
+pub struct ToolStates {
+    inner: Mutex<States>,
 }
 
-impl ReplState {
-    /// 追加一批代码块（按 `id` 去重；超 [`REPL_BLOCKS_MAX`] 丢最老的）。
-    pub fn record(&self, fresh: Vec<ReplBlock>) {
-        let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        for block in fresh {
-            if !blocks.iter().any(|b| b.id == block.id) {
-                blocks.push(block);
-            }
-        }
-        if blocks.len() > REPL_BLOCKS_MAX {
-            let cut = blocks.len() - REPL_BLOCKS_MAX;
-            blocks.drain(..cut); // 丢最老的
-        }
-    }
-
-    /// 代码块快照（落盘、拼 system prompt 都读它）。
-    pub fn snapshot(&self) -> Vec<ReplBlock> {
-        self.blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// 记一次调用产出的画布图（**按 call 去重追加**：同一次调用可能出多张）。
-    pub fn record_images(&self, call_id: &str, paths: &[std::path::PathBuf]) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = images.entry(call_id.to_string()).or_default();
-        for path in paths {
-            let text = path.display().to_string();
-            if !entry.contains(&text) {
-                entry.push(text);
-            }
-        }
-    }
-
-    /// 画布索引快照（`-r` 回放用：`call_id → 本地路径`）。
-    pub fn images(&self) -> BTreeMap<String, Vec<String>> {
-        self.images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// 从 `meta["state"]["repl"]` 装回（`-r` 读的那份）。
-    pub fn load(&self, blocks: Vec<ReplBlock>, images: BTreeMap<String, Vec<String>>) {
-        *self.blocks.lock().unwrap_or_else(|e| e.into_inner()) = blocks;
-        *self.images.lock().unwrap_or_else(|e| e.into_inner()) = images;
-    }
-
-    /// 清空（`reset`：历史没了，这些引用也就成了噪声）。
-    pub fn clear(&self) {
-        self.blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.images
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-}
-
-/// 插件工具写进来的**裸 JSON**：`meta["state"][<工具名>]`。
-///
-/// 形状由工具自己定（`S.state` 是个 dict）——Rust 侧只负责**存与取**，不解释、不校验：
-/// 键就是工具名，值是那次调用返回时交回来的整个对象。
-///
-/// 为什么不需要 `Persisted` / 注册表：它不是 Rust 类型，是宿主帧送来的 JSON；而"哪些内置条目
-/// 要落盘"目前只有 `repl` 一个，直接写在 `Session::save` / `load` 里更直白。
 #[derive(Default)]
-pub struct ToolStates(Mutex<BTreeMap<String, Value>>);
-
-/// 内置条目的键 —— 工具条目的键不能撞它们（工具名本来就唯一，这里只防"工具叫 repl"）。
-pub const RESERVED_STATE_KEYS: [&str; 1] = ["repl"];
+struct States {
+    /// 工具名 → 该工具的状态（每次调用结束**整份覆盖**）。
+    tools: BTreeMap<String, Value>,
+    /// 插件名 → 插件级状态（`set_hook_state` / 钩子的 `S.state` 交回来的；与工具状态分开存）。
+    hooks: BTreeMap<String, Value>,
+}
 
 impl ToolStates {
     /// 一次调用结束时的提交（宿主帧带回来的 `state`）：**整条覆盖** —— 形状是工具自己的，
     /// 合并语义只能它自己定。
     pub fn commit(&self, tool: &str, value: Value) {
-        if RESERVED_STATE_KEYS.contains(&tool) {
-            crate::log::warn(format!(
-                "[state] 工具名 {tool} 撞了内置状态键，这次写入被丢弃"
-            ));
-            return;
-        }
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tool.to_string(), value);
+        self.lock().tools.insert(tool.to_string(), value);
     }
 
     /// 取某个工具的当前值（下发调用帧时用）。
     pub fn get(&self, tool: &str) -> Option<Value> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tool)
-            .cloned()
+        self.lock().tools.get(tool).cloned()
     }
 
     /// 快照（落盘用）：`(工具名, 值)`。
     pub fn snapshot(&self) -> Vec<(String, Value)> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        clone_pairs(&self.lock().tools)
+    }
+
+    /// 写一份**插件级**状态（[`crate::session::Session::set_hook_state`]，插件侧是改 `S.state`）：
+    /// **整条覆盖**，与工具状态同款语义（合并由插件自己定）。
+    pub fn commit_hook(&self, owner: &str, data: Value) {
+        self.lock().hooks.insert(owner.to_string(), data);
+    }
+
+    /// 取某个插件的插件级状态（事件帧里按归属下发用）。
+    pub fn hook(&self, owner: &str) -> Option<Value> {
+        self.lock().hooks.get(owner).cloned()
+    }
+
+    /// 插件级状态的快照（落盘用）：`(插件名, 值)`。
+    pub fn hooks_snapshot(&self) -> Vec<(String, Value)> {
+        clone_pairs(&self.lock().hooks)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, States> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 记一次工具调用产出的**画布图**（`Attachment::Canvas`）：并进该工具状态里的
+    /// `images[call_id]`（按 call 去重追加）。
+    ///
+    /// 框架不认识任何具体工具名 —— 工具名从 `call.function.name` 来（`repl` 只是目前唯一
+    /// 产出画布图的工具）。图**不上传、不进消息**，所以必须单独存一份给 `-r` 回放用。
+    pub fn record_canvas(&self, tool: &str, call_id: &str, path: &std::path::Path) {
+        let text = path.display().to_string();
+        let mut states = self.lock();
+        let entry = states.tools.entry(tool.to_string()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({}); // 形状不对（手改过）→ 重建
+        }
+        let images = entry
+            .as_object_mut()
+            .expect("上面刚保证是对象")
+            .entry("images")
+            .or_insert_with(|| json!({}));
+        if !images.is_object() {
+            *images = json!({});
+        }
+        let list = images
+            .as_object_mut()
+            .expect("上面刚保证是对象")
+            .entry(call_id)
+            .or_insert_with(|| json!([]));
+        if let Some(arr) = list.as_array_mut()
+            && !arr.iter().any(|v| v.as_str() == Some(text.as_str()))
+        {
+            arr.push(json!(text));
+        }
+    }
+
+    /// 画布图索引（`call_id → 路径[]`）：TUI 回放用；工具没有就返回空表。
+    pub fn canvas_images(&self, tool: &str) -> BTreeMap<String, Vec<String>> {
+        let states = self.lock();
+        let Some(images) = states
+            .tools
+            .get(tool)
+            .and_then(|v| v.get("images"))
+            .and_then(|v| v.as_object())
+        else {
+            return BTreeMap::new();
+        };
+        images
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(call, paths)| {
+                let paths = paths
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (call.clone(), paths)
+            })
             .collect()
     }
 
-    /// 从 `meta["state"]` 装回：**除内置键**之外的都是工具条目（坏形状当空）。
-    pub fn load(&self, state: &Value) {
-        let Some(map) = state.as_object() else {
-            return;
-        };
-        let mut out = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        out.clear();
-        for (key, value) in map {
-            if RESERVED_STATE_KEYS.contains(&key.as_str()) {
-                continue;
-            }
-            out.insert(key.clone(), value.clone());
-        }
-    }
-
-    /// 清空（`reset`）。
+    /// 清空两格（`reset`）。
     pub fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut states = self.lock();
+        states.tools.clear();
+        states.hooks.clear();
     }
 }
 
+fn clone_pairs(map: &BTreeMap<String, Value>) -> Vec<(String, Value)> {
+    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 #[cfg(test)]
+
 mod tests {
     use super::*;
 
-    fn block(id: &str) -> ReplBlock {
-        ReplBlock {
-            id: id.to_string(),
-            code: format!("code-{id}"),
-        }
-    }
-
-    /// 去重 + 上限：重复的 id 不再进，超 24 个丢最老的。
+    /// 工具状态：覆盖语义 + 画布图按 call 追加去重。
     #[test]
-    fn record_dedupes_by_id_and_caps_the_log() {
-        let log = ReplState::default();
-        log.record(vec![block("a"), block("b")]);
-        log.record(vec![block("b"), block("c")]); // b 重复
-        let got: Vec<String> = log.snapshot().into_iter().map(|b| b.id).collect();
-        assert_eq!(got, ["a", "b", "c"]);
-
-        for i in 0..40 {
-            log.record(vec![block(&format!("x{i}"))]);
-        }
-        let blocks = log.snapshot();
-        assert_eq!(blocks.len(), REPL_BLOCKS_MAX);
-        assert_eq!(blocks.last().unwrap().id, "x39", "留最新的");
-    }
-
-    /// 槽表按类型分区：两种类型互不干扰，`get_or_init` 只建一次。
-    #[test]
-    fn slots_are_partitioned_by_type() {
+    fn tool_states_commit_and_canvas() {
         let state = SessionState::default();
-        let a = state.get_or_init(|| 1u32);
-        let b = state.get_or_init(|| "x".to_string());
-        assert_eq!(*a, 1);
-        assert_eq!(*b, "x");
-        assert!(
-            Arc::ptr_eq(&a, &state.get_or_init(|| 2u32)),
-            "第二次拿到同一个"
+        let tools = state.tool_states();
+        tools.commit("a", json!({"n": 1}));
+        tools.commit("a", json!({"n": 2}));
+        assert_eq!(tools.get("a"), Some(json!({"n": 2})), "覆盖语义");
+
+        let p = std::path::Path::new("/tmp/x.png");
+        tools.record_canvas("repl", "call_1", p);
+        tools.record_canvas("repl", "call_1", p); // 同一路径去重
+        tools.record_canvas("repl", "call_2", p);
+        let images = tools.canvas_images("repl");
+        assert_eq!(images.get("call_1").map(|v| v.len()), Some(1));
+        assert_eq!(images.get("call_2").map(|v| v.len()), Some(1));
+        // 画布图并进了同一格状态里（不再单开条目）
+        assert!(tools.get("repl").is_some(), "画布图属于该工具的状态");
+        // 别的工具没有画布图
+        assert!(tools.canvas_images("other").is_empty());
+    }
+
+    /// 工具状态与插件状态是**两格**：同名不互踩，清空两格一起清。
+    #[test]
+    fn hook_state_is_a_separate_namespace() {
+        let state = SessionState::default();
+        let tools = state.tool_states();
+        tools.commit("gh", json!({"tools": 1}));
+        tools.commit_hook("gh", json!({"hooks": 1}));
+        assert_eq!(tools.get("gh"), Some(json!({"tools": 1})), "同名不互踩");
+        assert_eq!(tools.hook("gh"), Some(json!({"hooks": 1})));
+        assert_eq!(tools.snapshot(), vec![("gh".to_string(), json!({"tools": 1}))]);
+        assert_eq!(
+            tools.hooks_snapshot(),
+            vec![("gh".to_string(), json!({"hooks": 1}))]
         );
-        assert!(Arc::ptr_eq(&state.repl(), &state.repl()));
+        tools.commit_hook("gh", json!({"hooks": 2}));
+        assert_eq!(tools.hook("gh"), Some(json!({"hooks": 2})), "覆盖语义");
+        tools.clear();
+        assert!(tools.get("gh").is_none() && tools.hook("gh").is_none());
     }
 }

@@ -2,7 +2,8 @@
 # （`rust` 侧见 `pyplugin.rs`）。
 #
 # 协议：一行一个 JSON，一问一答；**应答可乱序**（并发跑在线程池里），靠 `id` 配对。
-#   stdout 第一行  ← {"tools":[…], "extensions":{"subscribe":["tool_call",…]}, "warnings":[…]}
+#   stdout 第一行  ← {"tools":[{"name":…,"owner":…},…],
+#                    "extensions":{"subscribe":["tool_call",…]}, "warnings":[…]}
 #   stdin  每行    → 工具调用：{"id":N,"tool":"名字","arguments":{…}}
 #                   事件    ：{"event":{…},"ctx":{…}}          （只发一行：观察，不等回话）
 #                             {"id":N,"event":{…},"ctx":{…}}   （要回话：可否决的 kind，如 tool_call）
@@ -14,14 +15,31 @@
 #   stdout 之后    ← 动作回执：{"call_reply":N,"result":{"ok":true,"effective":"now"|"next_step"}}
 #
 # 插件（一个文件可以只写 @tool、只写 session.on(…)，或者都写）：
+#   PLUGIN_NAME = "tagbot"        # 可选：插件名（不写 = 文件名主干）。工具的归属 / 状态 / 缺省 owner 都看它
+#
 #   def no_rm(ev, S):            # ev = 事件 dict（形状与 Python 绑定那套完全一致）
 #       if ev["tool"] == "bash" and "rm " in ev["arguments"]["command"]:
 #           return "策略拒绝：检测到 rm"     # 返回一句理由 = **否决**（只有 tool_call 有这档语义）
 #       return None                       # None = 通过
 #   session.on("tool_call", no_rm)
+#
+#   def remember(ev, S):          # 纯钩子插件也能记住东西：改 `S.state` 就行
+#       S.state["turns"] = S.state.get("turns", 0) + 1   # handler 返回时整份交回
+#   session.on("turn_done", remember)
 # `S` 是「当前会话」的代理：属性 = 事实（`session_id` / `path` / `model` / `cwd`），
 # 方法 = 动作（`S.set_model(…)` / `S.cancel()` …）—— 一次远程调用，回执里的 `effective` 说清是
 # 当场生效（`cancel`）还是排到下一个 apply point（其余）。
+#
+# **插件身份**：一个文件 = 一个插件，名字 = 模块级 `PLUGIN_NAME`（不写就是**文件主干**）。
+# 它决定三件事：工具状态的归属（写日志时同插件共一条 `tool:<插件名>`）、事件里 `S.state` 是哪一份、
+# 以及交回时写进哪个 `data.hooks`。
+#
+# **状态（`state` 的进出）分两格，但写法是同一个**：就是 dict，`S.state["k"] = v` 算数。
+#   - 工具状态：工具上次交回来的那份 → 调用**结束**时整份交回；
+#   - 插件状态（纯钩子插件那本小账）：事件的**快照** → handler **返回时**（变了才）整份交回，
+#     落盘进同一个 `custom{tool:<插件名>}` 的 `data.hooks`。
+# 没有第二个写入口 —— 所以也没有 `S.state_put(…)` 这种名字给插件看（交回时发的动作叫
+# `set_hook_state`，与 `Session::set_hook_state` 同名，白名单里的名字就是会话的方法名）。
 #
 # **用真绑定，不嵌副本**：`tool` / `Tool` 直接 `from pie import …`，所以**那个解释器里得装着
 # Python 绑定 `pie`**（工具文件里的 `@tool` 就是它提供的）；装不上整个宿主起不来（这里打印原因，
@@ -83,15 +101,32 @@ class _Proxy:
     动作 = 一次远程调用（Rust 侧执行）。立即档（`cancel`）当场生效；其余排到回合的下一个
     apply point —— 回执里的 `effective` 说清是哪档，插件别拿 `"next_step"` 当「已生效」。
     方法白名单就是会话自己那批公开操作（不另造 API）。
+
+    **`state` 就是个 dict，怎么改都会被记住**（送达时机由场合定，作者不用管）：
+
+    - **工具里**：这个工具上次交回来的那份 → 调用**结束**时整份交回（`data.tools.<工具名>`）；
+    - **事件里**：本**插件**那本账的**快照** → handler **返回时**（若变了）整份交回
+      （`data.hooks.<插件名>`）。
+
+    所以没有第二个写入口（就没有 `S.state_put(…)` 那种别扭的名字）：
+    不管在哪种场合，写状态就是 `S.state["k"] = v`。
+
+    `tool_state` 则是**被调用工具**的状态（事件帧里的 `ctx["state"]`，只读）：
+    `tool_call` 里是那个被调的，其余低频事件里是全量。
     """
 
-    def __init__(self, ctx, state=None, readonly=False):
+    def __init__(self, ctx, state=None, owner=""):
         self.__dict__.update(ctx or {})
         self.__dict__["_session"] = (ctx or {}).get("session_id", "")
-        # `state` 是**本会话 + 本工具**的 dict（形状由工具自己定）；事件里给只读视图。
-        self.__dict__["state"] = (
-            types.MappingProxyType(state or {}) if readonly else dict(state or {})
+        # `state` 是**本会话 + 本工具/本插件**的 dict（形状自己定；事件里是调用方给的快照）——
+        # 故意**不拷贝**：交回时靠的就是同一个对象（工具看 `proxy.state`，事件拿前后比对）。
+        self.__dict__["state"] = state if state is not None else {}
+        # 事件帧里的 `ctx["state"]`（`tool_call` = 被调工具那份）：别人的账，只读
+        self.__dict__["tool_state"] = types.MappingProxyType(
+            dict((ctx or {}).get("state") or {})
         )
+        # 归属于哪个插件（交回时用；也是告警里好认的名字）
+        self.__dict__["_owner"] = owner or ""
 
     def _act(self, method, **args):
         return _call(self._session, method, args)
@@ -122,17 +157,18 @@ class _Proxy:
 
 
 class _Session:
-    """插件注册事件订阅的地方（`session.on(kind, fn)`）。
+    """插件注册事件订阅的地方（`session.on(kind, fn)`）——**每个插件文件一个**（带自己的 `owner`）。
 
-    装载期就被注进每个插件文件的 globals（和 `tool` / `Tool` 一样），
-    所以插件文件里直接写 `session.on(...)` 就行。
+    装载期被注进每个插件文件的 globals（和 `tool` / `Tool` 一样），所以插件文件里直接写
+    `session.on(...)` 就行。`handlers` 是**全进程共一份**的（清单汇总靠它），归属按插件分别记。
     """
 
-    def __init__(self):
-        self.handlers = {}  # kind → [fn]
+    def __init__(self, handlers=None, owner=""):
+        self.handlers = {} if handlers is None else handlers  # kind → [(fn, 本插件对象)]
+        self.owner = owner
 
     def on(self, kind, fn):
-        self.handlers.setdefault(kind, []).append(fn)
+        self.handlers.setdefault(kind, []).append((fn, self))
         return fn
 
 
@@ -176,16 +212,23 @@ def _load(path, index):
 
     执行前把 `tool` / `Tool` / `session` 注进这个模块的 globals → 工具文件不写
     `from pie import tool` 也能用 `@tool()`；写了的走真绑定，是同一个类。
+
+    返回 `(module, plugin)`：`plugin` 是这个文件专属的 `_Session`（它订的钩子都带上归属）。
+    插件名 = 模块级 `PLUGIN_NAME`（在 import 完才能读到，所以这里回填），不写就是**文件主干**。
     """
     name = "_pie_user_tools_%d" % index
+    plugin = _Session(SESSION.handlers, os.path.splitext(os.path.basename(path))[0])
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     module.__dict__["tool"] = tool
-    module.__dict__["session"] = SESSION
+    module.__dict__["session"] = plugin
     module.__dict__["Tool"] = Tool
     sys.modules[name] = module
     spec.loader.exec_module(module)
-    return module
+    declared = module.__dict__.get("PLUGIN_NAME")
+    if isinstance(declared, str) and declared.strip():
+        plugin.owner = declared.strip()
+    return module, plugin
 
 
 _RESULT_KEYS = {"body", "header", "state"}
@@ -224,14 +267,14 @@ def _normalize_result(out):
     return body, header, state
 
 
-def _run(tool_obj, rid, kwargs, lock, session, state):
+def _run(tool_obj, owner, rid, kwargs, lock, session, state):
     """一次工具调用（跑在线程池里；async handler 丢给后台 loop 跑完再交回来）。
 
     `state` 是**本会话 + 本工具**的那份 dict（上次调用结束时交回去的）：声明了
     `S: SessionProxy` 的工具拿到它、改它，**这次调用返回时整份交回**（Rust 侧写进
-    `meta["state"][<工具名>]`）。没声明 `S` 的老工具一点都感觉不到。
+    工具状态）。没声明 `S` 的老工具一点都感觉不到。`owner` 是这个工具所属插件。
     """
-    proxy = _Proxy({"session_id": session}, state) if tool_obj.wants_s else None
+    proxy = _Proxy({"session_id": session}, state, owner=owner) if tool_obj.wants_s else None
     try:
         out = (
             tool_obj.handler(proxy, **kwargs)
@@ -259,21 +302,52 @@ def _run(tool_obj, rid, kwargs, lock, session, state):
     _emit(reply, lock)
 
 
+def _commit_state(ctx, owner, data):
+    """把插件状态整份写回会话（动作帧 `set_hook_state`，立即档）。
+
+    插件作者看不到这个动作名：他只是改了 `S.state`，这里负责「交回」。失败只告警 ——
+    插件自己写的账没落盘不该把正在跑的回合弄崩（fail-open，与事件投递一致）。
+    """
+    result = _call(
+        (ctx or {}).get("session_id", ""),
+        "set_hook_state",
+        {"owner": owner, "data": data},
+    )
+    if isinstance(result, dict) and result.get("ok") is False:
+        print(
+            "插件 %s 的状态没写进会话: %s" % (owner, result.get("error", result)),
+            file=sys.stderr,
+        )
+
+
 def _run_event(event, ctx, rid, lock):
     """处理一个事件：跑订了这一类的插件函数；有一个返回非空字符串就是**否决理由**（取第一个）。
 
     `rid` 不是 None = 对方在等回话（可否决的 kind），那就必须回一行；否则只跑不答。
+
+    每个插件只看到**自己**那份状态（`ctx["hooks"][<插件名>]`），互不泄露；被调工具那份仍在
+    `S.tool_state` 里（`tool_call` 事件）。
+
+    **改了就交回**：handler 拿到的是一份快照，跑完跟快照比一下，变了就整份写回会话 ——
+    与工具调用「结束整份交回」同一个语义（因此 `S.state["k"] = v` 在两边都算数）。
+    同一事件里同一插件多个 handler 逐次生效（后一个能看到前一个改的）。
     """
     reason = None
     kind = event.get("type") if isinstance(event, dict) else None
-    state = (ctx or {}).get("state") or {}
-    for fn in SESSION.handlers.get(kind, []):
+    hooks = dict((ctx or {}).get("hooks") or {})
+    for fn, plugin in SESSION.handlers.get(kind, []):
+        owner = getattr(plugin, "owner", "") or ""
+        before = hooks.get(owner) or {}
+        view = dict(before)
         try:
-            # ⚠ 签名是 `fn(S, event)`：`S` 永远在第一位（与工具一致）；事件里 `S.state` 只读。
-            out = fn(_Proxy(ctx, state, readonly=True), event)
+            # ⚠ 签名是 `fn(S, event)`：`S` 永远在第一位（与工具一致）。
+            out = fn(_Proxy(ctx, view, owner=owner), event)
         except BaseException as e:  # 插件自己出错：告警 + 当通过（fail-open）
             print("插件处理 %s 时抛异常: %s: %s" % (kind, type(e).__name__, e), file=sys.stderr)
             continue
+        if view != before:
+            hooks[owner] = view
+            _commit_state(ctx, owner, view)
         if isinstance(out, str) and out and reason is None:
             reason = out
     if rid is not None:
@@ -288,7 +362,7 @@ def _main():
         if directory not in sys.path:
             sys.path.insert(0, directory)  # 工具文件同目录的兄弟模块能 import
         try:
-            module = _load(path, index)
+            module, plugin = _load(path, index)
         except BaseException as e:
             warnings.append("%s 导入失败: %s: %s" % (path, type(e).__name__, e))
             continue
@@ -298,12 +372,19 @@ def _main():
             if value.name in found:
                 warnings.append("工具重名，跳过: %s（%s）" % (value.name, path))
                 continue
-            found[value.name] = value
+            found[value.name] = (value, plugin.owner)
     _emit(
         {
             "tools": [
-                {"name": t.name, "description": t.description, "parameters": t.parameters}
-                for t in found.values()
+                {
+                    "name": t.name,
+                    # 归属 = 插件名（没写 `PLUGIN_NAME` 就是文件主干）：同一个文件的工具共用
+                    # 一条 `custom{tool:<插件名>}`，也决定了事件里的 `S.state` 是哪一份。
+                    "owner": owner,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+                for t, owner in found.values()
             ],
             "extensions": {"subscribe": sorted(SESSION.handlers)},
             "warnings": warnings,
@@ -340,7 +421,7 @@ def _main():
                 )
                 continue
             rid = request["id"]
-            tool_obj = found[request["tool"]]
+            tool_obj, owner = found[request["tool"]]
             kwargs = request.get("arguments") or {}
             if not isinstance(kwargs, dict):
                 raise TypeError("arguments 必须是 JSON 对象")
@@ -357,6 +438,7 @@ def _main():
         pool.submit(
             _run,
             tool_obj,
+            owner,
             rid,
             kwargs,
             lock,

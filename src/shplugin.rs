@@ -96,7 +96,10 @@ pub fn load(registry: Registry, config: &Config) -> Registry {
             let script = Arc::clone(&script);
             Box::pin(async move { run(&script, args, ctx).await })
         });
-        registry = registry.with_dynamic(&spec.name, &spec.description, spec.parameters, call);
+        let owner = spec.owner.clone();
+        registry = registry
+            .with_dynamic(&spec.name, &spec.description, spec.parameters, call)
+            .with_owner(&spec.name, &owner);
     }
     registry
 }
@@ -119,6 +122,8 @@ struct Script {
 struct Spec {
     path: PathBuf,
     name: String,
+    /// 归属（同一脚本可注册多个工具未实现 → 现在只有"自己"一个；给未来留位）。
+    owner: String,
     description: String,
     parameters: Value,
     timeout: i64,
@@ -168,8 +173,10 @@ fn read_spec(path: &Path) -> Result<Spec, String> {
             .to_string_lossy()
             .into_owned()
     });
+    let owner = decl.owner.unwrap_or_else(|| name.clone());
     Ok(Spec {
         path: path.to_path_buf(),
+        owner,
         name,
         description: decl
             .description
@@ -253,6 +260,9 @@ struct Decl {
     /// 工具名（缺省 = 文件名主干，`computer_use.sh` → `computer_use`）。
     #[serde(default)]
     name: Option<String>,
+    /// 归属（同一脚本可注册多个工具 → 共用一份状态）；缺省 = 工具名。
+    #[serde(default)]
+    owner: Option<String>,
     #[serde(default)]
     description: Option<DeclText>,
     /// 发给模型的 JSON Schema（缺省 = 无参数对象）。
