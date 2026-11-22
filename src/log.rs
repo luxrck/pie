@@ -13,7 +13,8 @@
 //! TUI 侧把那个块撤掉。`key` 由发进度的一方给（重试就用「哪个请求」），这样并行的两条
 //! 流程（回合请求 / 启动时拉模型列表）各占一块，不会互相覆盖。
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// 告警的类别（决定 TUI 侧怎么摆）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,22 @@ pub fn warn(msg: impl Into<String>) {
     })
 }
 
+/// 打印一整行（不进 TUI 的块、也不占 chat 那行）。
+///
+/// 用在“一轮之外”的会话流水（`[chat] ✓ 3 轮 · 26 steps`）。
+/// **扇出期间（`suspend_progress`）静默**：孩子的流水不该刷屏，而它不是告警，
+/// 所以不能像 `warn` 那样穿透挂起。
+pub(crate) fn line(text: impl Into<String>) {
+    if suspended().load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        return;
+    }
+    emit(Notice {
+        kind: Kind::Warn,
+        key: String::new(),
+        text: text.into(),
+    })
+}
+
 /// 一行**进度**（详见 [`Kind::Progress`]）：TUI 侧会把同一 `key` 的进度写进同一个块。
 pub fn progress(key: &str, msg: impl Into<String>) {
     emit(Notice {
@@ -81,12 +98,249 @@ pub fn progress(key: &str, msg: impl Into<String>) {
 }
 
 /// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
-pub fn progress_done(key: &str) {
+///
+/// `text` 非空 = 收尾那一行打完再换行（非 TUI 时就地刷新出最终形态，如 `✓ 3 轮 · 8 steps`）。
+pub fn progress_done(key: &str, text: impl Into<String>) {
     emit(Notice {
         kind: Kind::ProgressDone,
         key: key.to_string(),
-        text: String::new(),
+        text: text.into(),
     })
+}
+
+/// stderr 是不是 tty —— 决定非 TUI 路径能不能“就地刷新一行”。
+fn stderr_is_tty() -> bool {
+    use std::io::IsTerminal;
+    static TTY: OnceLock<bool> = OnceLock::new();
+    *TTY.get_or_init(|| std::io::stderr().is_terminal())
+}
+
+/// 有没有活跃的进度条（`indicatif` 自己在画 stderr）。
+///
+/// 有进度条时**挂起** chat 类的就地刷新：两者都往 stderr 的同一行写，会互相踩。
+/// 条上已经有 `kept/failed/ETA` 这些聚合信息，那几行 chat 细节本来也是噪音。
+fn suspended() -> &'static std::sync::atomic::AtomicUsize {
+    static N: OnceLock<std::sync::atomic::AtomicUsize> = OnceLock::new();
+    N.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
+}
+
+/// 挂起就地刷新的凭据（drop 即恢复）。
+pub struct Suspend;
+
+/// 有进度条在画（`Spawn` / `Batch` 的 `ProgressBar`）时调用：期间 `progress` 不进 stderr。
+pub fn suspend_progress() -> Suspend {
+    suspended().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Suspend
+}
+
+impl Drop for Suspend {
+    fn drop(&mut self) {
+        suspended().fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 一行「活的」进度（`Chat` 那条）：spinner 会转、行尾有计时，正文由调用方随时换。
+///
+/// 建条要三个条件（任一不满足就退化成 [`progress`]：`\r` 就地刷新、没有动画）：
+/// 编了 `progress` feature、stderr 是 tty、当前没别的条在画（`spawn` 的进度条优先）。
+///
+/// 内部是 `Arc`：回合事件的回调跑在**模型那条线程**上，靠 [`Live::set`] 把
+/// 「⚙ bash · ls」这类状态换上去 —— 所以它得能跨线程便宜地克隆。
+#[derive(Clone)]
+pub(crate) struct Live {
+    inner: Arc<LiveInner>,
+}
+
+struct LiveInner {
+    key: String,
+    /// 当前正文（`Drop` 兜底收尾用）。
+    text: Mutex<String>,
+    done: AtomicBool,
+    /// 没有界面可画（非 tty 且没装 sink）：只输出**收尾那一行**。
+    ///
+    /// 重定向到文件时不要把 `Thinking…` / `⚙ read` 这些都写进去 —— 那是给盯着屏的人看的，
+    /// 进日志就是噪声（一个回合能多出四五行）。
+    quiet: bool,
+    #[cfg(feature = "progress")]
+    pb: Option<indicatif::ProgressBar>,
+}
+
+/// 活的那一行：`⠹ 把种子扩充成场景…: Thought for 3.4s`。
+///
+/// **不带任何“跑了多久”**：要看的是「在干什么」（思考多久 / 哪个工具在跑），
+/// 而不是时钟 —— 条尾的 `{elapsed}` / `剩 {eta}` 都不在模板里。
+#[cfg(feature = "progress")]
+const LIVE_TPL: &str = "{spinner:.cyan} {msg}";
+/// 收尾那一行：只留正文（`✓ 把种子…: 70.8s · 11 step(s)`）。
+#[cfg(feature = "progress")]
+const LIVE_DONE_TPL: &str = "{msg}";
+#[cfg(feature = "progress")]
+const LIVE_TICKS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ";
+
+/// 正在画的那条（`None` = 没条在画）。
+///
+/// 两个用途：告警写 stderr 时先 `suspend` 让它让位；以及保证**同一时刻只有一条**。
+#[cfg(feature = "progress")]
+fn live_slot() -> &'static Mutex<Option<indicatif::ProgressBar>> {
+    static SLOT: OnceLock<Mutex<Option<indicatif::ProgressBar>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+impl Live {
+    /// 开一行（`text` 是第一帧）。
+    pub(crate) fn start(key: &str, text: String) -> Self {
+        // 有界面（TUI 装了 sink）→ 走进度块，绝不能自己往 stderr 画（raw mode 下会砸屏）
+        let ui = slot_lock().is_some();
+        #[cfg(feature = "progress")]
+        if !ui && stderr_is_tty() && suspended().load(Ordering::Relaxed) == 0 {
+            if live_slot().lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                if let Ok(style) = indicatif::ProgressStyle::with_template(LIVE_TPL) {
+                    let pb = indicatif::ProgressBar::with_draw_target(
+                        None,
+                        indicatif::ProgressDrawTarget::stderr(),
+                    );
+                    pb.set_style(style.tick_chars(LIVE_TICKS));
+                    pb.set_message(text.clone());
+                    pb.enable_steady_tick(std::time::Duration::from_millis(120));
+                    *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(pb.clone());
+                    return Self {
+                        inner: Arc::new(LiveInner {
+                            key: key.to_string(),
+                            text: Mutex::new(text),
+                            done: AtomicBool::new(false),
+                            quiet: false,
+                            pb: Some(pb),
+                        }),
+                    };
+                }
+            }
+        }
+        let quiet = !ui && !stderr_is_tty();
+        if !quiet {
+            progress(key, text.clone());
+        }
+        Self {
+            inner: Arc::new(LiveInner {
+                key: key.to_string(),
+                text: Mutex::new(text),
+                done: AtomicBool::new(false),
+                quiet,
+                #[cfg(feature = "progress")]
+                pb: None,
+            }),
+        }
+    }
+
+    /// 换掉正文（同一个 key 就地刷新）。内容没变就不写：思考计时每 150ms 刷一次，
+    /// 小数位常常没变 —— 每次全量重画一遍 stderr 没必要。
+    pub(crate) fn set(&self, text: String) {
+        // 已经收尾（成功定格 / 出错清掉）就不再写：刷屏任务可能比 `drop` 晚一拍，
+        // 那一帧会把已经消失的条又画回来。
+        if self.inner.done.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut cur = self.inner.text.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur == text {
+                return;
+            }
+            *cur = text.clone();
+        }
+        #[cfg(feature = "progress")]
+        if let Some(pb) = &self.inner.pb {
+            pb.set_message(text);
+            return;
+        }
+        if !self.inner.quiet {
+            progress(&self.inner.key, text);
+        }
+    }
+
+    /// 收尾：定格成 `text`（`✓ ...` / `⚠ ...` / `✗ ...`）。
+    pub(crate) fn finish(&self, text: String) {
+        self.close(text);
+    }
+
+    /// 放弃这一行（出错 / 取消）：**当场抹掉**，不等 `Arc` 全部 drop。
+    ///
+    /// 这个“当场”很重要：条自带的刷屏线程每 120ms 画一帧，而 `Drop` 要等刷屏任务自己
+    /// 被 runtime 回收才会跑 —— 中间那一帧会出现在错误信息的**下面**，看着像没收尾。
+    pub(crate) fn abandon(&self) {
+        self.inner.abandon();
+    }
+
+    fn close(&self, text: String) {
+        if self.inner.done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        *self.inner.text.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
+        #[cfg(feature = "progress")]
+        if let Some(pb) = &self.inner.pb {
+            if let Ok(style) = indicatif::ProgressStyle::with_template(LIVE_DONE_TPL) {
+                pb.set_style(style);
+            }
+            pb.finish_with_message(text);
+            // indicatif 把光标留在行尾（指望下一次写入自己换行）→ 自己补一下
+            eprintln!();
+            *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        progress_done(&self.inner.key, text);
+    }
+}
+
+impl LiveInner {
+    /// 抹掉这一行（幂等：`done` 是门阀）。
+    fn abandon(&self) {
+        if self.done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(feature = "progress")]
+        if let Some(pb) = &self.pb {
+            pb.finish_and_clear();
+            *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        if !self.quiet {
+            progress_done(&self.key, "");
+        }
+    }
+}
+
+impl Drop for LiveInner {
+    fn drop(&mut self) {
+        // 没显式收尾（`?` 提前 return / 取消）：把这条从屏幕上撤掉，别留半截图
+        self.abandon();
+    }
+}
+
+/// 当前“占着那一行”的进度 `key`（非 TUI 就地刷新用）。
+fn open_line() -> &'static Mutex<Option<String>> {
+    static OPEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(None))
+}
+
+/// 给 tty 上的那一行上色：把 `✓ ✗ ⚠ ↻` 标上色。
+///
+/// 只在 tty 路径上调（重定向到文件时不会塞进 ANSI 转义符）；TUI 走 sink，颜色由它自己管。
+fn styled(text: &str) -> String {
+    if !text
+        .chars()
+        .any(|c| matches!(c, '✓' | '✗' | '⚠' | '↻'))
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    for c in text.chars() {
+        match c {
+            '✓' => out.push_str("\x1b[32m✓\x1b[0m"),
+            '✗' => out.push_str("\x1b[31m✗\x1b[0m"),
+            '⚠' => out.push_str("\x1b[33m⚠\x1b[0m"),
+            '↻' => out.push_str("\x1b[33m↻\x1b[0m"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn emit(notice: Notice) {
@@ -94,10 +348,70 @@ fn emit(notice: Notice) {
         .as_ref()
         .map(|sink| sink(notice.clone()))
         .unwrap_or(false);
-    // 结束标记没有文字可打，没人接就静默丢掉（它只是个「撤块」指令）
-    if !handled && notice.kind != Kind::ProgressDone {
-        eprintln!("{}", notice.text);
+    if handled {
+        return;
     }
+    // 扇出期间（`suspend_progress`）进度类一律静默 —— 不分 tty / 重定向：
+    //   - tty 上是为了不跟进度条抢同一行；
+    //   - 非 tty（重定向）上是“孩子的 chat 流水不该进日志”，那 8 行没有任何用。
+    // 告警（`Kind::Warn`）照旧穿透：真出事了就得看得见。
+    if notice.kind != Kind::Warn && suspended().load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        return;
+    }
+    // 没人接（非 TUI）：直接写 stderr。tty 上同一个 key 的进度**就地刷新一行**，
+    // 重定向到文件时退回“一行一条”，不要往日志里塞 `\r`。
+    if !stderr_is_tty() {
+        if !notice.text.is_empty() {
+            eprintln!("{}", notice.text);
+        }
+        return;
+    }
+    let text = styled(&notice.text);
+    // 有一条「活的」进度（chat 那行）在画：普通日志从它**上面**滚过去
+    // （暂停条 → 写一行 → 条下一帧重画）。不能走下面那套 `\r`：那会把条擦掉。
+    #[cfg(feature = "progress")]
+    if let Some(pb) = live_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if !text.is_empty() {
+            pb.suspend(|| {
+                use std::io::Write;
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{text}");
+                let _ = err.flush();
+            });
+        }
+        return;
+    }
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let mut open = open_line().lock().unwrap_or_else(|e| e.into_inner());
+    match notice.kind {
+        Kind::Progress => {
+            let _ = write!(err, "\r\x1b[K{text}");
+            *open = Some(notice.key);
+        }
+        // 告警要占一行：先把还没收尾的进度行擦掉，别让它俩叠在同一行
+        Kind::Warn => {
+            if open.take().is_some() {
+                let _ = write!(err, "\r\x1b[K");
+            }
+            let _ = writeln!(err, "{text}");
+        }
+        Kind::ProgressDone => {
+            if open.as_deref() == Some(notice.key.as_str()) {
+                if notice.text.is_empty() {
+                    let _ = writeln!(err);
+                } else {
+                    let _ = writeln!(err, "\r\x1b[K{text}");
+                }
+                *open = None;
+            }
+        }
+    }
+    let _ = err.flush();
 }
 
 #[cfg(test)]
@@ -130,7 +444,7 @@ mod tests {
         });
         warn(format!("[retry] 第 {} 次", 2));
         progress("流式请求", "[retry] 第 3 次");
-        progress_done("流式请求");
+        progress_done("流式请求", "");
         assert_eq!(
             ours(&seen.lock().unwrap()),
             [
