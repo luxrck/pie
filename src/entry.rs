@@ -1,0 +1,1035 @@
+//! 会话文件（`format: 3`）：**append-only 的 entry 流 + 树**。
+//!
+//! 一个会话 = `<会话目录>/session.jsonl`：**第 1 行是 header，之后每行一条 entry**，
+//! 每条都带 `id` / `parent_id` / `timestamp` —— 于是历史是一棵（今天仍是单链的）树，
+//! 而"当前视图"是**投影**出来的：从 leaf 回溯取 path，再按压缩记录算出进上下文的那一串消息。
+//!
+//! 为什么是这个形状（以及和 pi 的差别）：
+//!
+//!   - **只追加**：一条 entry 写下去就不再改。压缩不是改原消息，而是**追加一条覆盖记录**
+//!     （`kind: tool` 换一条的正文、`kind: turn|session` 把一段换成一条摘要）；
+//!     原消息永远在文件里 → 可审计、可重放、fork 点可稳定引用。
+//!   - **区间而不是保留点**：pi 用 `firstKeptEntryId`（"更早的全折进摘要"，只留最新一条）。
+//!     我们的三级压缩是**规则式、逐轮、就地替换、多条摘要并存**（见 `context.rs`），
+//!     天然是**区间**语义 → `range: [from, to]`。允许嵌套（`/clear` 必然跨过轮次摘要，
+//!     以最新者为准、连同被嵌套的 compaction entry 一起吞掉），**部分交叉报错**
+//!     （一定意味着写错了，静态忽略会让上下文静默错位）。
+//!   - **`model`/`effort` 不在每条 entry 上重复记**：每条 assistant 消息自带 `model` /
+//!     `effort` / `usage`；`llm_change` 只记"用户的选择变了"（一次会话 0~几次），
+//!     用来恢复"上一次选的模型"，也顺手补上"切了还没发请求就退出"那个窗口。
+//!
+//! entry 一共 7 种（含 header）：`session` / `message` / `llm_change` / `cwd_change` /
+//! `title` / `compaction` / `custom`。
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::llm::Message;
+
+/// 当前文件格式版本。
+pub const FORMAT: u32 = 3;
+
+/// 文件名（与旧的 `messages.jsonl` 分开：旧 reader 不可能误读新格式）。
+pub const FILE: &str = "session.jsonl";
+
+// ---------------------------------------------------------------- header
+
+/// 第 1 行：这个会话是谁、从哪儿开始、从哪儿派生。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Header {
+    /// 固定 `"session"`（与 entry 的 `type` 同一个判别位）。
+    #[serde(rename = "type", default = "session_tag")]
+    pub kind: String,
+    pub format: u32,
+    pub id: String,
+    pub timestamp: String,
+    /// 初始工作目录（之后的 `/cd` 走 `cwd_change`）。
+    pub cwd: String,
+    /// 父会话（子会话才有）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Parent>,
+    /// `Inherit::Forked` 的父引用点（跨文件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<Fork>,
+    /// `Inherit::Brief` 的经验包快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<BriefRef>,
+}
+
+fn session_tag() -> String {
+    "session".to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Parent {
+    pub session: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fork {
+    /// 父会话 id（给人看）。
+    pub session: String,
+    /// 从**子会话目录**到父会话目录的相对路径（`../..`）：与 id 是目录名还是路径无关。
+    pub path: String,
+    /// 父会话里的哪条 entry（含端点：`..=entry` 那段是继承来的前缀）。
+    pub entry: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BriefRef {
+    /// 内容的短哈希（`brief/<sha>.md` 的文件名）。
+    pub sha: String,
+    pub path: PathBuf,
+}
+
+impl Header {
+    pub fn new(id: impl Into<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            kind: session_tag(),
+            format: FORMAT,
+            id: id.into(),
+            timestamp: now(),
+            cwd: cwd.into(),
+            parent: None,
+            fork: None,
+            brief: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- entry
+
+/// 所有 entry 共有的信封字段。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Base {
+    pub id: String,
+    /// `None` 只有第一条（system 消息）——今天一个会话文件是一条单链。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub timestamp: String,
+}
+
+impl Base {
+    pub fn new(id: impl Into<String>, parent_id: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            parent_id,
+            timestamp: now(),
+        }
+    }
+}
+
+/// 一行 entry。`type` 是判别位，其余字段平铺。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entry {
+    /// 一条消息（**唯一进上下文的内容**）。
+    Message {
+        #[serde(flatten)]
+        base: Base,
+        message: Message,
+    },
+    /// 用户换了模型 / 思考深度（值真的变了才写；两个字段都带**当前值**）。
+    LlmChange {
+        #[serde(flatten)]
+        base: Base,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// `/cd`。
+    CwdChange {
+        #[serde(flatten)]
+        base: Base,
+        cwd: String,
+    },
+    /// 会话展示名（自动生成 / 人工改名）。
+    Title {
+        #[serde(flatten)]
+        base: Base,
+        title: String,
+        /// `true` = 从首条用户消息摘的（不是人改的）。
+        #[serde(default)]
+        auto: bool,
+    },
+    /// 压缩：工具级（点改写）/ 轮次·会话级（区间替换）/ 预留的剔除。
+    Compaction {
+        #[serde(flatten)]
+        base: Base,
+        #[serde(flatten)]
+        compaction: Compaction,
+    },
+    /// 工具 / 扩展的状态槽（`custom_type` 维度的 last-wins，不进上下文）。
+    Custom {
+        #[serde(flatten)]
+        base: Base,
+        custom_type: String,
+        data: Value,
+    },
+}
+
+impl Entry {
+    pub fn base(&self) -> &Base {
+        match self {
+            Self::Message { base, .. }
+            | Self::LlmChange { base, .. }
+            | Self::CwdChange { base, .. }
+            | Self::Title { base, .. }
+            | Self::Compaction { base, .. }
+            | Self::Custom { base, .. } => base,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.base().id
+    }
+
+    /// 这条 entry 进不进模型上下文（只有 `message` 进；压缩/状态都是"视图标注"）。
+    pub fn is_context_message(&self) -> bool {
+        matches!(self, Self::Message { .. })
+    }
+
+    /// 自检（写盘前 / 载入后都能跑）：`compaction` 的形态必须和 `kind` 对得上。
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Compaction { compaction, .. } = self {
+            compaction.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// 压缩的四种形态。
+///
+/// - `tool`：**点**改写（`target` + `text`）——原文的头尾 + 指针，替换那条消息的正文；
+/// - `turn` / `session`：**区间**替换（`range` + `text`）——整段换成一条摘要，摘要插在区间起点；
+/// - `drop`：**点**剔除（`target`）——预留，让某条不进上下文。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Compaction {
+    pub kind: CompactionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 被压掉的原文在哪儿（`context/` 或 `windows/`），给程序和 `full_history` 用；
+    /// `text` 里那份指针是给**模型**看的，两者职责不同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Detail>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    Tool,
+    Turn,
+    Session,
+    Drop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Detail {
+    pub path: PathBuf,
+}
+
+impl Compaction {
+    pub fn validate(&self) -> Result<(), String> {
+        let has = |b: bool, what: &str| -> Result<(), String> {
+            if b {
+                Ok(())
+            } else {
+                Err(format!("compaction({:?}) 缺少 {what}", self.kind))
+            }
+        };
+        match self.kind {
+            CompactionKind::Tool => {
+                has(self.target.is_some(), "target")?;
+                has(self.text.is_some(), "text")?;
+                has(self.range.is_none(), "不该有的 range（工具级是点改写）")?;
+            }
+            CompactionKind::Drop => {
+                has(self.target.is_some(), "target")?;
+                has(self.text.is_none(), "不该有的 text（剔除不需要新正文）")?;
+            }
+            CompactionKind::Turn | CompactionKind::Session => {
+                has(self.range.is_some(), "range")?;
+                has(self.text.is_some(), "text")?;
+                has(
+                    self.target.is_none(),
+                    "不该有的 target（轮次/会话级是区间）",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 点形态的 target（`tool` / `drop`）。
+    pub fn point(&self) -> Option<&str> {
+        match self.kind {
+            CompactionKind::Tool | CompactionKind::Drop => self.target.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 日志（读 / 写）
+
+/// 一整个会话文件：header + 按写入顺序的 entries。
+#[derive(Clone, Debug)]
+pub struct Log {
+    pub header: Header,
+    pub entries: Vec<Entry>,
+}
+
+impl Log {
+    /// 当前叶子：最后一条 entry（将来的分支/rewind 由参数覆盖）。
+    pub fn leaf(&self) -> Option<&str> {
+        self.entries.last().map(|e| e.id())
+    }
+
+    /// 下一条 entry 的 id（`e1`、`e2`… 单调递增；单写者 + 文件锁保证唯一）。
+    pub fn next_id(&self) -> String {
+        format!("e{}", self.entries.len() + 1)
+    }
+
+    /// 追加一条：`parent_id` / `id` 自动补齐（只按"最后一条"续链）。
+    pub fn push(&mut self, mut entry: Entry) -> Result<(), String> {
+        entry.validate()?;
+        let base = match &mut entry {
+            Entry::Message { base, .. }
+            | Entry::LlmChange { base, .. }
+            | Entry::CwdChange { base, .. }
+            | Entry::Title { base, .. }
+            | Entry::Compaction { base, .. }
+            | Entry::Custom { base, .. } => base,
+        };
+        base.id = self.next_id();
+        base.parent_id = self.leaf().map(str::to_string);
+        base.timestamp = now();
+        self.entries.push(entry);
+        Ok(())
+    }
+}
+
+/// 只读 header（`-r` 选会话 / 判父子不需要整份日志）。
+///
+/// 任何异常（文件不在 / 第一行不是 header / 旧格式没有第一行 header）一律 `None` ——
+/// 调用方都是"能读到就用，读不到就算了"的场景。
+pub fn read_header(path: &Path) -> Option<Header> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    let header: Header = serde_json::from_str(line.trim()).ok()?;
+    (header.kind == "session").then_some(header)
+}
+
+/// 读一个会话文件。**半截行容错**：最后一行可能因为崩溃是残的 → 丢掉它。
+pub fn read(path: &Path) -> Result<Log, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {}: {e}", path.display()))?;
+    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 解析文本（`read` 的内核，测试直接用它）。
+pub fn parse(text: &str) -> Result<Log, String> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let head = lines
+        .next()
+        .ok_or_else(|| "空文件（缺 header）".to_string())?;
+    let header: Header = serde_json::from_str(head).map_err(|e| format!("header 解析失败: {e}"))?;
+    if header.kind != "session" {
+        return Err(format!("第 1 行不是 header（type={}）", header.kind));
+    }
+    let mut entries = Vec::new();
+    for (n, line) in lines.enumerate() {
+        match serde_json::from_str::<Entry>(line) {
+            Ok(entry) => {
+                entry.validate()?;
+                entries.push(entry)
+            }
+            // 半截行（崩溃时最后一行没写完）：丢掉；中间的坏行也丢，但报出来
+            Err(e) => {
+                let last = n + 2 == text.lines().filter(|l| !l.trim().is_empty()).count();
+                if last && !line.trim_end().ends_with('}') {
+                    break;
+                }
+                return Err(format!("第 {} 行解析失败: {e}", n + 2));
+            }
+        }
+    }
+    Ok(Log { header, entries })
+}
+
+/// 追加一条并落盘（`sync_data`；崩溃最多丢最后半行，读侧会忽略）。
+pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
+    let line = escape_line_breaks(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("打开 {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_data())
+        .map_err(|e| format!("写 {}: {e}", path.display()))
+}
+
+/// 新建文件：先写 header（**只此一次**，之后一切追加）。
+pub fn create(path: &Path, header: &Header) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目录: {e}"))?;
+    }
+    let line = escape_line_breaks(&serde_json::to_string(header).map_err(|e| e.to_string())?);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("创建 {}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_data())
+        .map_err(|e| format!("写 {}: {e}", path.display()))
+}
+
+/// 把会**断行**的字符转成 `\uXXXX`（`splitlines` / `lines()` 类读者切不开）。
+///
+/// 与 `session::json_line` 同一口径：JSON 允许这些字符**裸着**出现，但它们会让"一行一条"
+/// 的文件被劈开（U+0085 NEL、U+2028/2029 行/段分隔符，以及 C1 控制符）。
+fn escape_line_breaks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 整份重写（**只在"发生过就地改动"时用**：压缩 / `/clear` / `/reset` 会就地改视图）。
+///
+/// 先写同目录临时件再 `rename` —— 和 `Storage::write_file` 同一套原子性保证。
+pub fn rewrite(path: &Path, log: &Log) -> Result<(), String> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("建目录: {e}"))?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session")
+    ));
+    let mut out = String::new();
+    out.push_str(&escape_line_breaks(
+        &serde_json::to_string(&log.header).map_err(|e| e.to_string())?,
+    ));
+    out.push('\n');
+    for e in &log.entries {
+        out.push_str(&escape_line_breaks(
+            &serde_json::to_string(e).map_err(|e| e.to_string())?,
+        ));
+        out.push('\n');
+    }
+    std::fs::write(&tmp, out.as_bytes()).map_err(|e| format!("写 {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename → {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------- 投影
+
+/// 从 entry 流算出来的"当前会话状态"。
+#[derive(Clone, Debug, Default)]
+pub struct Projection {
+    /// 进上下文的消息（**就地**应用过压缩：区间换成摘要、点改写换正文）。
+    pub messages: Vec<Message>,
+    /// 与 `messages` **一一对应**的 entry id（`None` = 压缩摘要条，没有自己的 entry）。
+    ///
+    /// 压缩要写成 `compaction{range:[from,to]}` 就得知道"这段视图对应日志里的哪两条"——
+    /// 这个平行数组就是那个映射。
+    pub ids: Vec<Option<String>>,
+    /// 当前模型 / 思考深度（`llm_change` > 最后一条 assistant > header/配置默认）。
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// 当前工作目录（最后一条 `cwd_change` > header.cwd）。
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    /// 工具/扩展状态（`custom` 的 last-wins）。
+    pub state: HashMap<String, Value>,
+}
+
+/// 投影一遍。`leaf = None` → 用最后一条 entry。
+pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
+    let path = walk(log, leaf)?;
+    let idx: HashMap<&str, usize> = path.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
+
+    // ① 收集生效的压缩：端点必须都在 path 上（否则整条忽略 —— 那是别的分支的）
+    let mut spans: Vec<(usize, usize, usize, &Compaction)> = Vec::new(); // (from, to, seq, 记录)
+    let mut points: HashMap<usize, (usize, &Compaction)> = HashMap::new(); // (seq, 记录)
+    for (seq, entry) in path.iter().enumerate() {
+        let Entry::Compaction { base, compaction } = entry else {
+            continue;
+        };
+        if let Some(target) = compaction.point() {
+            let Some(&at) = idx.get(target) else { continue };
+            // 同一个 target 多条 → 最新那条说了算
+            if points.get(&at).is_none_or(|(prev, _)| *prev < seq) {
+                points.insert(at, (seq, compaction));
+            }
+            continue;
+        }
+        let Some((from, to)) = &compaction.range else {
+            continue;
+        };
+        let (Some(&a), Some(&b)) = (idx.get(from.as_str()), idx.get(to.as_str())) else {
+            // 端点在 path 外（rewind / 别的分支）→ 整条忽略，不能"部分生效"
+            crate::log::warn(format!(
+                "[warn] compaction {} 的 range {from}..{to} 不在当前链上，已忽略",
+                base.id
+            ));
+            continue;
+        };
+        if a > b {
+            return Err(format!(
+                "compaction {} 的 range 反了（{from}..{to}）",
+                base.id
+            ));
+        }
+        spans.push((a, b, seq, compaction));
+    }
+    // 部分交叉 = 写错了（嵌套是正常：/clear 必然跨过轮次摘要）
+    for (i, (a1, b1, _, _)) in spans.iter().enumerate() {
+        for (a2, b2, _, _) in spans.iter().skip(i + 1) {
+            let overlap = a1.max(a2) <= b1.min(b2);
+            let nested = (a1 <= a2 && b2 <= b1) || (a2 <= a1 && b1 <= b2);
+            if overlap && !nested {
+                return Err(format!(
+                    "compaction 区间部分交叉（{a1}..{b1} 与 {a2}..{b2}）：只允许嵌套"
+                ));
+            }
+        }
+    }
+
+    // ② 投影
+    let mut out = Projection::default();
+    for (i, entry) in path.iter().enumerate() {
+        // 区间：取覆盖 i 的、seq 最大的那条
+        if let Some((a, _, _, comp)) = spans
+            .iter()
+            .filter(|(a, b, _, _)| *a <= i && i <= *b)
+            .max_by_key(|(_, _, seq, _)| *seq)
+        {
+            if i == *a {
+                // 摘要插在区间起点（`text` 是**给模型的正文**）
+                let mut msg = Message::assistant(comp.text.clone().unwrap_or_default());
+                msg.synthetic = true; // 不构成轮次边界、不计轮数
+                out.messages.push(msg);
+                out.ids.push(None); // 摘要条没有自己的 entry（它就是那条 compaction）
+            }
+            continue; // 区间里的其它 entry（含旧的 compaction 记录）一律不进上下文
+        }
+        match entry {
+            Entry::Message { message, .. } => {
+                let mut message = message.clone();
+                // 点改写（tool：换正文；drop：不进上下文）
+                if let Some((_, comp)) = points.get(&i) {
+                    match comp.kind {
+                        CompactionKind::Tool => {
+                            message.content = comp
+                                .text
+                                .clone()
+                                .map(crate::llm::Content::Text)
+                                .or(message.content);
+                        }
+                        CompactionKind::Drop => continue,
+                        _ => {}
+                    }
+                }
+                if let Some(m) = &message.model {
+                    out.model = Some(m.clone());
+                }
+                if message.effort.is_some() {
+                    out.effort = message.effort.clone();
+                }
+                let id = entry.id().to_string();
+                out.messages.push(message);
+                out.ids.push(Some(id));
+            }
+            Entry::LlmChange { model, effort, .. } => {
+                out.model = Some(model.clone());
+                out.effort = effort.clone();
+            }
+            Entry::CwdChange { cwd, .. } => out.cwd = Some(cwd.clone()),
+            Entry::Title { title, .. } => out.title = Some(title.clone()),
+            Entry::Custom {
+                custom_type, data, ..
+            } => {
+                out.state.insert(custom_type.clone(), data.clone());
+            }
+            Entry::Compaction { .. } => {} // 已被上面的区间/点逻辑消费；它自己不产消息
+        }
+    }
+    if out.cwd.is_none() {
+        out.cwd = Some(log.header.cwd.clone());
+    }
+    Ok(out)
+}
+
+/// 从 leaf 回溯出时间正序的 path。
+fn walk<'a>(log: &'a Log, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
+    let by_id: HashMap<&str, &Entry> = log.entries.iter().map(|e| (e.id(), e)).collect();
+    let leaf = match leaf {
+        Some(id) => id,
+        None => match log.entries.last() {
+            Some(e) => e.id(),
+            None => return Ok(Vec::new()),
+        },
+    };
+    if !by_id.contains_key(leaf) {
+        return Err(format!("leaf {leaf} 不在日志里"));
+    }
+    let mut out = Vec::new();
+    let mut cur = Some(leaf.to_string());
+    while let Some(id) = cur {
+        let entry = by_id
+            .get(id.as_str())
+            .ok_or_else(|| format!("parent_id 指向不存在的 entry: {id}"))?;
+        out.push(*entry);
+        cur = entry.base().parent_id.clone();
+    }
+    out.reverse();
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- 时间戳
+
+/// `YYYY-MM-DDTHH:MM:SS.mmm`（本地时间，可字典序排、可读）。
+pub fn now() -> String {
+    let d = crate::config::now();
+    let stamp = crate::config::fmt_local_stamp(d.as_secs() as i64); // 20261120-115006
+    let (date, time) = stamp.split_at(8);
+    format!(
+        "{}-{}-{}T{}:{}:{}.{:03}",
+        &date[0..4],
+        &date[4..6],
+        &date[6..8],
+        &time[1..3],
+        &time[3..5],
+        &time[5..7],
+        d.subsec_millis()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> Header {
+        Header::new("s1", "/tmp")
+    }
+
+    fn msg(role: &str, text: &str) -> Entry {
+        Entry::Message {
+            base: Base::new("", None),
+            message: if role == "user" {
+                Message::user(text)
+            } else {
+                Message::assistant(text)
+            },
+        }
+    }
+
+    fn log_with(entries: Vec<Entry>) -> Log {
+        let mut log = Log {
+            header: header(),
+            entries: Vec::new(),
+        };
+        for e in entries {
+            log.push(e).expect("push");
+        }
+        log
+    }
+
+    fn texts(p: &Projection) -> Vec<String> {
+        p.messages.iter().map(|m| m.content_text()).collect()
+    }
+
+    /// 7 种 entry 都能序列化 → 解析回来（信封印在顶层、`type` 是判别位）。
+    #[test]
+    fn entry_round_trip() {
+        let mut log = Log {
+            header: header(),
+            entries: Vec::new(),
+        };
+        log.push(msg("user", "你好")).unwrap();
+        log.push(Entry::LlmChange {
+            base: Base::new("", None),
+            model: "deepseek-flash".into(),
+            effort: Some("high".into()),
+        })
+        .unwrap();
+        log.push(Entry::CwdChange {
+            base: Base::new("", None),
+            cwd: "/tmp/x".into(),
+        })
+        .unwrap();
+        log.push(Entry::Title {
+            base: Base::new("", None),
+            title: "修代理".into(),
+            auto: true,
+        })
+        .unwrap();
+        log.push(Entry::Custom {
+            base: Base::new("", None),
+            custom_type: "repl".into(),
+            data: serde_json::json!({"cells": 1}),
+        })
+        .unwrap();
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Tool,
+                target: Some("e1".into()),
+                range: None,
+                text: Some("头…尾".into()),
+                details: Some(Detail {
+                    path: "context/x.json".into(),
+                }),
+            },
+        })
+        .unwrap();
+
+        let mut text = serde_json::to_string(&log.header).unwrap();
+        text.push('\n');
+        for e in &log.entries {
+            text.push_str(&serde_json::to_string(e).unwrap());
+            text.push('\n');
+        }
+        let back = parse(&text).expect("parse");
+        assert_eq!(back.entries.len(), 6);
+        assert_eq!(back.header.id, "s1");
+        // 信封平铺：第一行 entry 的 JSON 里有 parent_id/type
+        let first = serde_json::to_value(&back.entries[1]).unwrap();
+        assert_eq!(first["type"], "llm_change");
+        assert_eq!(first["parent_id"], "e1");
+        assert_eq!(first["model"], "deepseek-flash");
+    }
+
+    /// 工具级：点改写（原文还在，只换正文）。
+    #[test]
+    fn projection_rewrites_one_message() {
+        let mut log = log_with(vec![
+            msg("user", "跑一下"),
+            msg("assistant", "好"),
+            msg("assistant", "很长"),
+        ]);
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Tool,
+                target: Some("e3".into()),
+                range: None,
+                text: Some("头…尾".into()),
+                details: None,
+            },
+        })
+        .unwrap();
+        let p = project(&log, None).unwrap();
+        assert_eq!(texts(&p), vec!["跑一下", "好", "头…尾"]);
+    }
+
+    /// 轮次级：区间换一条摘要，插在**区间起点**（不是挪到最前）。
+    #[test]
+    fn projection_folds_a_range_in_place() {
+        let mut log = log_with(vec![
+            msg("user", "t1"),
+            msg("assistant", "a1"),
+            msg("user", "t2"),
+            msg("assistant", "a2"),
+        ]);
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Turn,
+                target: None,
+                // 只折 a1（e2）；user 保留在区间外 —— 与 `compact_turns` 的形态一致
+                range: Some(("e2".into(), "e2".into())),
+                text: Some("(a1 的摘要)".into()),
+                details: None,
+            },
+        })
+        .unwrap();
+        let p = project(&log, None).unwrap();
+        assert_eq!(texts(&p), vec!["t1", "(a1 的摘要)", "t2", "a2"]);
+    }
+
+    /// 嵌套：会话级吞掉轮次级（连它的 compaction entry 一起）。
+    #[test]
+    fn projection_lets_a_nested_session_fold_swallow_turn_folds() {
+        let mut log = log_with(vec![
+            msg("user", "t1"),
+            msg("assistant", "a1"),
+            msg("user", "t2"),
+            msg("assistant", "a2"),
+            msg("user", "t3"),
+            msg("assistant", "a3"),
+        ]);
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Turn,
+                target: None,
+                range: Some(("e2".into(), "e3".into())),
+                text: Some("(a1)".into()),
+                details: None,
+            },
+        })
+        .unwrap();
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Session,
+                target: None,
+                range: Some(("e1".into(), "e5".into())),
+                text: Some("[窗口]".into()),
+                details: None,
+            },
+        })
+        .unwrap();
+        let p = project(&log, None).unwrap();
+        assert_eq!(
+            texts(&p),
+            vec!["[窗口]", "a3"],
+            "旧轮次摘要应当被窗口摘要吞掉"
+        );
+    }
+
+    /// 部分交叉 → 报错（嵌套才允许）。
+    #[test]
+    fn partial_overlap_is_an_error() {
+        let mut log = log_with(vec![
+            msg("user", "1"),
+            msg("assistant", "2"),
+            msg("user", "3"),
+            msg("assistant", "4"),
+        ]);
+        for (from, to) in [("e1", "e3"), ("e2", "e4")] {
+            log.push(Entry::Compaction {
+                base: Base::new("", None),
+                compaction: Compaction {
+                    kind: CompactionKind::Turn,
+                    target: None,
+                    range: Some((from.into(), to.into())),
+                    text: Some("x".into()),
+                    details: None,
+                },
+            })
+            .unwrap();
+        }
+        assert!(project(&log, None).unwrap_err().contains("部分交叉"));
+    }
+
+    /// 半截行（崩溃残留）→ 丢掉最后一行，前面照读。
+    #[test]
+    fn truncated_last_line_is_ignored() {
+        let mut log = log_with(vec![msg("user", "hi")]);
+        log.push(msg("assistant", "ok")).unwrap();
+        let mut text = serde_json::to_string(&log.header).unwrap();
+        text.push('\n');
+        for e in &log.entries {
+            text.push_str(&serde_json::to_string(e).unwrap());
+            text.push('\n');
+        }
+        text.push_str("{\"type\":\"message\",\"id\":\"e9\",\"paren"); // 半截
+        let back = parse(&text).expect("半截行应当被忽略");
+        assert_eq!(back.entries.len(), 2);
+    }
+
+    /// last-wins：`llm_change` / `cwd_change` / `title` / `custom`。
+    #[test]
+    fn later_entries_win_for_state_entries() {
+        let mut log = log_with(vec![msg("user", "hi")]);
+        for (model, effort) in [("m1", Some("low")), ("m2", Some("high"))] {
+            log.push(Entry::LlmChange {
+                base: Base::new("", None),
+                model: model.into(),
+                effort: effort.map(str::to_string),
+            })
+            .unwrap();
+        }
+        log.push(Entry::CwdChange {
+            base: Base::new("", None),
+            cwd: "/a".into(),
+        })
+        .unwrap();
+        log.push(Entry::CwdChange {
+            base: Base::new("", None),
+            cwd: "/b".into(),
+        })
+        .unwrap();
+        for (t, auto) in [("自动名", true), ("改过的名", false)] {
+            log.push(Entry::Title {
+                base: Base::new("", None),
+                title: t.into(),
+                auto,
+            })
+            .unwrap();
+        }
+        log.push(Entry::Custom {
+            base: Base::new("", None),
+            custom_type: "repl".into(),
+            data: serde_json::json!({"v": 1}),
+        })
+        .unwrap();
+        log.push(Entry::Custom {
+            base: Base::new("", None),
+            custom_type: "repl".into(),
+            data: serde_json::json!({"v": 2}),
+        })
+        .unwrap();
+
+        let p = project(&log, None).unwrap();
+        assert_eq!(p.model.as_deref(), Some("m2"));
+        assert_eq!(p.effort.as_deref(), Some("high"));
+        assert_eq!(p.cwd.as_deref(), Some("/b"));
+        assert_eq!(p.title.as_deref(), Some("改过的名"));
+        assert_eq!(p.state["repl"]["v"], 2);
+    }
+
+    /// 端点在 path 外（rewind / 别的分支）→ 整条忽略，不报错、不部分生效。
+    #[test]
+    fn range_outside_the_chain_is_ignored() {
+        let mut log = log_with(vec![msg("user", "a"), msg("assistant", "b")]);
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Turn,
+                target: None,
+                range: Some(("e1".into(), "e99".into())),
+                text: Some("x".into()),
+                details: None,
+            },
+        })
+        .unwrap();
+        let p = project(&log, None).unwrap();
+        assert_eq!(texts(&p), vec!["a", "b"], "两条消息都在");
+    }
+
+    /// `validate()`：形态和 kind 对不上就报错。
+    #[test]
+    fn compaction_shape_is_validated() {
+        let bad = Compaction {
+            kind: CompactionKind::Turn,
+            target: Some("e1".into()), // 轮次不该有 target
+            range: Some(("e1".into(), "e2".into())),
+            text: Some("x".into()),
+            details: None,
+        };
+        assert!(bad.validate().is_err());
+        let ok = Compaction {
+            kind: CompactionKind::Tool,
+            target: Some("e1".into()),
+            range: None,
+            text: Some("x".into()),
+            details: None,
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    /// 投影返回的 `ids` 与 `messages` 一一对应（摘要条是 `None`）—— 压缩要写成
+    /// `compaction{range:[from,to]}` 时，靠它把"视图里的第几条"翻译成"日志里的哪条 entry"。
+    #[test]
+    fn projection_ids_line_up_with_messages() {
+        let mut log = Log {
+            header: header(),
+            entries: Vec::new(),
+        };
+        for (role, text) in [
+            ("system", "sys"),
+            ("user", "问"),
+            ("assistant", "答"),
+            ("user", "再问"),
+        ] {
+            log.push(Entry::Message {
+                base: Base::new("", None),
+                message: Message {
+                    role: role.to_string(),
+                    content: Some(crate::llm::Content::Text(text.to_string())),
+                    ..Message::user(text)
+                },
+            })
+            .unwrap();
+        }
+        let u1 = log.entries[1].id().to_string();
+        let a1 = log.entries[2].id().to_string();
+        // 把「问 + 答」折成一条摘要（区间 = e2..e3）
+        log.push(Entry::Compaction {
+            base: Base::new("", None),
+            compaction: Compaction {
+                kind: CompactionKind::Turn,
+                target: None,
+                range: Some((u1.clone(), a1.clone())),
+                text: Some("（摘要）".to_string()),
+                details: None,
+            },
+        })
+        .unwrap();
+
+        let proj = project(&log, None).expect("投影");
+        assert_eq!(proj.messages.len(), 3, "{:?}", proj.messages);
+        assert_eq!(proj.ids.len(), proj.messages.len());
+        assert!(proj.ids[0].is_some(), "system 有 entry");
+        assert_eq!(proj.ids[1], None, "摘要条没有自己的 entry");
+        assert!(proj.ids[2].is_some(), "最后那条 user 有 entry");
+        assert!(
+            proj.messages[1].content_text().contains("摘要"),
+            "{:?}",
+            proj.messages[1]
+        );
+    }
+
+    /// 落盘 → 读回（含 header 只写一次、append 追加）。
+    #[test]
+    fn create_append_read_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pie-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(FILE);
+        create(&path, &header()).expect("create");
+        let e = Entry::Message {
+            base: Base::new("e1", None),
+            message: Message::user("hi"),
+        };
+        append(&path, &e).expect("append");
+        append(
+            &path,
+            &Entry::Title {
+                base: Base::new("e2", Some("e1".into())),
+                title: "t".into(),
+                auto: true,
+            },
+        )
+        .expect("append2");
+        let back = read(&path).expect("read");
+        assert_eq!(back.entries.len(), 2);
+        assert_eq!(back.leaf(), Some("e2"));
+        assert_eq!(back.next_id(), "e3");
+        let p = project(&back, None).unwrap();
+        assert_eq!(texts(&p), vec!["hi"]);
+        assert_eq!(p.title.as_deref(), Some("t"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 时间戳形如 `YYYY-MM-DDTHH:MM:SS.mmm` 且可字典序排。
+    #[test]
+    fn now_is_sortable_iso_like() {
+        let a = now();
+        assert_eq!(a.len(), 23, "{a}");
+        assert_eq!(&a[4..5], "-");
+        assert_eq!(&a[10..11], "T");
+        assert_eq!(&a[19..20], ".");
+        assert!(a <= now());
+    }
+}

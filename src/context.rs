@@ -191,6 +191,17 @@ pub fn compact_session(
     storage: &Storage,
     session: &Path,
 ) -> std::io::Result<Option<(PathBuf, CompactEvent)>> {
+    compact_session_tracked(messages, &mut None, config, storage, session)
+}
+
+/// 会话级压缩（**带记账**）：把"窗口里被归档的那段"写成一条 `compaction{kind:session}`。
+pub fn compact_session_tracked(
+    messages: &mut Vec<Message>,
+    tracked: &mut Option<&mut Tracked<'_>>,
+    config: &crate::config::SessionCompaction,
+    storage: &Storage,
+    session: &Path,
+) -> std::io::Result<Option<(PathBuf, CompactEvent)>> {
     // 先算成 owned（下面要整体改写 messages，不能再借它）
     let (dicts, old_summaries): (Vec<Value>, Vec<Message>) = {
         let span = &messages[1..];
@@ -222,11 +233,32 @@ pub fn compact_session(
     summary.compaction = Some(Compaction::session(&path, Some(dicts.len())));
 
     // 重开窗口：system 不动，旧摘要留着（不入档），后面接新摘要
+    // 记账：被归档的是 `[1, len-1]` 这一段（两端都要是真消息）
+    let range = tracked
+        .as_mut()
+        .and_then(|t| t.span(1, messages.len().saturating_sub(1)));
+    let text = summary.content.as_ref().map(|c| c.text());
     let mut rebuilt: Vec<Message> = Vec::with_capacity(2 + old_summaries.len());
     rebuilt.push(messages[0].clone());
     rebuilt.extend(old_summaries);
     rebuilt.push(summary);
+    let rebuilt_len = rebuilt.len();
     *messages = rebuilt;
+    if let Some(t) = tracked.as_mut() {
+        // 视图：system + 旧摘要们 + 新摘要 —— 与 rebuilt 对齐
+        let mut ids: Vec<Option<String>> = vec![t.ids.first().cloned().flatten()];
+        ids.extend(std::iter::repeat_n(None, rebuilt_len - 1));
+        *t.ids = ids;
+        if let Some(range) = range {
+            t.ops.push(crate::entry::Compaction {
+                kind: crate::entry::CompactionKind::Session,
+                target: None,
+                range: Some(range),
+                text,
+                details: Some(crate::entry::Detail { path: path.clone() }),
+            });
+        }
+    }
     let event = CompactEvent::session(&path, &digest, dicts.len());
     Ok(Some((path, event)))
 }
@@ -265,6 +297,24 @@ fn protected_step_tool_indices(flat: &[Message], keep: usize) -> HashSet<usize> 
     protected
 }
 
+/// 压缩时**顺带记账**的那层：视图（messages）+ 与它平行的 entry id + 产出的压缩条目。
+///
+/// 为什么需要它：压缩要写成 `compaction{range:[from,to]}` / `{target}` 落进 `session.jsonl`，
+/// 而压缩器只知道"视图里的第几条" —— `ids` 就是那个翻译表（摘要条是 `None`）。
+pub struct Tracked<'a> {
+    pub ids: &'a mut Vec<Option<String>>,
+    pub ops: Vec<crate::entry::Compaction>,
+}
+
+impl Tracked<'_> {
+    /// 视图区间 `[from, to]`（含端点）对应的 entry id：两端必须都是真消息（不是摘要条）。
+    fn span(&self, from: usize, to: usize) -> Option<(String, String)> {
+        let a = self.ids.get(from)?.clone()?;
+        let b = self.ids.get(to)?.clone()?;
+        Some((a, b))
+    }
+}
+
 /// 工具级压缩：保护窗口之外、还没压过的 tool 消息（从最老开始）落盘成指针 + head/tail 预览。
 /// 返回**真正落盘压缩了几条**（短输出不值得压 → 不计）。
 fn compact_tools(
@@ -273,6 +323,7 @@ fn compact_tools(
     storage: &Storage,
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
+    tracked: &mut Option<&mut Tracked<'_>>,
 ) -> usize {
     let protected = protected_step_tool_indices(messages, config.keep_last_steps);
     let mut count = 0usize;
@@ -313,6 +364,17 @@ fn compact_tools(
         )));
         m.compaction = Some(Compaction::tool(&path));
         let tool = m.tool_name.clone().unwrap_or_default();
+        if let Some(t) = tracked.as_mut()
+            && let Some(target) = t.ids.get(i).cloned().flatten()
+        {
+            t.ops.push(crate::entry::Compaction {
+                kind: crate::entry::CompactionKind::Tool,
+                target: Some(target),
+                range: None,
+                text: m.content.as_ref().map(|c| c.text()),
+                details: Some(crate::entry::Detail { path: path.clone() }),
+            });
+        }
         cb(CompactEvent::tool(&tool, &path));
         count += 1;
     }
@@ -326,6 +388,7 @@ fn compact_turns(
     storage: &Storage,
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
+    tracked: &mut Option<&mut Tracked<'_>>,
 ) -> usize {
     let completed = messages
         .iter()
@@ -358,8 +421,31 @@ fn compact_turns(
         }
         let Some((u, end)) = victim else { break };
         let span: Vec<Message> = messages[u + 1..end].to_vec();
+        // 记账要在 splice **之前**取 id（之后位置就变了）
+        let ids = tracked
+            .as_mut()
+            .and_then(|t| t.span(u + 1, end.saturating_sub(1)));
         let new_msg = compact_turn_span(&span, storage, session, cb);
+        let text = new_msg.content.as_ref().map(|c| c.text());
+        let details = match &new_msg.compaction {
+            Some(Compaction::Turn { path, .. }) => path.as_ref().map(|p| crate::entry::Detail {
+                path: std::path::PathBuf::from(p),
+            }),
+            _ => None,
+        };
         messages.splice(u + 1..end, std::iter::once(new_msg));
+        if let Some(t) = tracked.as_mut() {
+            t.ids.splice(u + 1..end, std::iter::once(None));
+            if let Some(range) = ids {
+                t.ops.push(crate::entry::Compaction {
+                    kind: crate::entry::CompactionKind::Turn,
+                    target: None,
+                    range: Some(range),
+                    text,
+                    details,
+                });
+            }
+        }
         count += 1;
     }
     count
@@ -440,7 +526,7 @@ pub struct CompactStats {
 /// **第三级（会话级）不在这里**：那一级只由用户手动 `/clear` 触发（见 [`compact_session`]）——
 /// 自动压缩只做工具级 / 轮次级（换表示：原文落盘 + 指针/摘要，窗口不动）。
 ///
-/// 产出的事件**随返回值交给调用方**：会话层拿去登记 `windows` / 落进 `meta.json` 的 `compaction_events`。
+/// 产出的事件**随返回值交给调用方**：会话层拿去登记 `windows` / 写成 `custom{compaction_event}` 条目。
 /// 不走 `on_event` —— 事件是内部记账，不是展示流。
 pub fn maybe_compact(
     messages: &mut Vec<Message>,
@@ -448,26 +534,54 @@ pub fn maybe_compact(
     session: &Path,
     reported: Option<i64>,
 ) -> (CompactStats, Vec<CompactEvent>) {
+    let (stats, events, _) = maybe_compact_tracked(messages, &mut None, config, session, reported);
+    (stats, events)
+}
+
+/// 带记账的自动压缩（见 [`maybe_compact`]）。
+pub fn maybe_compact_tracked(
+    messages: &mut Vec<Message>,
+    tracked: &mut Option<&mut Tracked<'_>>,
+    config: &Config,
+    session: &Path,
+    reported: Option<i64>,
+) -> (
+    CompactStats,
+    Vec<CompactEvent>,
+    Vec<crate::entry::Compaction>,
+) {
     let mut stats = CompactStats::default();
     let mut events: Vec<CompactEvent> = Vec::new();
     let Some(compaction) = &config.compaction else {
-        return (stats, events);
+        return (stats, events, Vec::new());
     };
+    // 自动压缩开关关掉 → 水位再高也不动（手动 `/compact` 走 `compact_tracked`，不受它影响）
+    if !compaction.auto {
+        stats.skipped = Some("auto compaction disabled ([compaction] auto = false)".to_string());
+        return (stats, events, Vec::new());
+    }
     if config.context_window == 0 {
-        return (stats, events);
+        return (stats, events, Vec::new());
     }
     let Some(tokens) = reported else {
-        return (stats, events); // 还没有任何 API 上报（本次会话第一次请求前）→ 不压
+        return (stats, events, Vec::new()); // 还没有任何 API 上报（本次会话第一次请求前）→ 不压
     };
     if tokens < config.soft_limit() as i64 {
-        return (stats, events);
+        return (stats, events, Vec::new());
     }
     let mut push = |e| events.push(e);
     if let Some(tool_config) = &compaction.tool {
-        stats.tools = compact_tools(messages, tool_config, &config.storage, session, &mut push);
+        stats.tools = compact_tools(
+            messages,
+            tool_config,
+            &config.storage,
+            session,
+            &mut push,
+            tracked,
+        );
     }
     if compaction.turn {
-        stats.turns = compact_turns(messages, &config.storage, session, &mut push);
+        stats.turns = compact_turns(messages, &config.storage, session, &mut push, tracked);
     }
     if stats.tools > 0 || stats.turns > 0 {
         crate::log::warn(format!(
@@ -478,8 +592,13 @@ pub fn maybe_compact(
             stats.turns
         ));
     }
-    (stats, events)
+    let ops = tracked
+        .as_mut()
+        .map(|t| std::mem::take(&mut t.ops))
+        .unwrap_or_default();
+    (stats, events, ops)
 }
+
 
 /// 手动压缩模式（`/compact`）：`Auto` = 工具级 + 轮次级；`Tools` / `Turns` 只做对应那一级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,22 +617,49 @@ pub fn compact(
     session: &Path,
     mode: CompactMode,
 ) -> (CompactStats, Vec<CompactEvent>) {
+    let (stats, events, _) = compact_tracked(messages, &mut None, config, session, mode);
+    (stats, events)
+}
+
+/// 带记账的压缩：除统计与事件外，还产出**该写进日志的压缩条目**（`ids` 由调用方维护）。
+pub fn compact_tracked(
+    messages: &mut Vec<Message>,
+    tracked: &mut Option<&mut Tracked<'_>>,
+    config: &Config,
+    session: &Path,
+    mode: CompactMode,
+) -> (
+    CompactStats,
+    Vec<CompactEvent>,
+    Vec<crate::entry::Compaction>,
+) {
     let mut stats = CompactStats::default();
     let mut events: Vec<CompactEvent> = Vec::new();
     let Some(compaction) = &config.compaction else {
         stats.skipped = Some("compaction disabled (未配置 [compaction])".to_string());
-        return (stats, events);
+        return (stats, events, Vec::new());
     };
     let mut push = |e| events.push(e);
     if matches!(mode, CompactMode::Auto | CompactMode::Tools)
         && let Some(tool_config) = &compaction.tool
     {
-        stats.tools = compact_tools(messages, tool_config, &config.storage, session, &mut push);
+        stats.tools = compact_tools(
+            messages,
+            tool_config,
+            &config.storage,
+            session,
+            &mut push,
+            tracked,
+        );
     }
     if matches!(mode, CompactMode::Auto | CompactMode::Turns) && compaction.turn {
-        stats.turns = compact_turns(messages, &config.storage, session, &mut push);
+        stats.turns = compact_turns(messages, &config.storage, session, &mut push, tracked);
     }
-    (stats, events)
+    let ops = tracked
+        .as_mut()
+        .map(|t| std::mem::take(&mut t.ops))
+        .unwrap_or_default();
+    (stats, events, ops)
 }
 
 #[cfg(test)]
@@ -606,6 +752,7 @@ mod tests {
             &storage(),
             &storage().session_dir("s"),
             &mut |e| events.push(e),
+            &mut None,
         );
         assert_eq!(n, 1, "只压保护窗口（最近 1 个 step 批次）之外的那条");
         assert_eq!(msgs[4].compaction, None, "最近一批受保护");
@@ -645,7 +792,8 @@ mod tests {
                 &ToolCompaction::default(),
                 &storage(),
                 &storage().session_dir("s"),
-                &mut |_| {}
+                &mut |_| {},
+                &mut None
             ),
             0
         );
@@ -672,6 +820,7 @@ mod tests {
             &storage(),
             &storage().session_dir("s"),
             &mut |e| events.push(e),
+            &mut None,
         );
         assert_eq!(n, 1);
         assert_eq!(msgs.len(), 5, "3 条叶子 → 1 条摘要");
@@ -696,7 +845,8 @@ mod tests {
                 &mut msgs,
                 &storage(),
                 &storage().session_dir("s"),
-                &mut |_| {}
+                &mut |_| {},
+                &mut None
             ),
             0
         );
@@ -935,4 +1085,33 @@ mod tests {
         assert!(summarize_turns(&dicts, 10, 10).contains("问3"));
         assert_eq!(summarize_turns(&[], 1, 1), "");
     }
+/// `auto = false`：**自动**压缩不触发，但**手动** `/compact` 仍按各级配置工作。
+#[test]
+fn auto_off_still_allows_manual_compaction() {
+    let _g = env_lock();
+    let dir = pie_dir_tmp("auto-off");
+    let mut config = Config::default();
+    if let Some(k) = &mut config.compaction {
+        k.auto = false;
+    }
+    // 轮次级压的是「已完成的一轮」→ 至少要两个 user
+    let mut msgs = vec![
+        Message::system("s"),
+        Message::user("问1"),
+        Message::assistant("答1"),
+        Message::user("问2"),
+        Message::assistant("答2"),
+    ];
+    // 自动：水位再高也不动
+    let (stats, events) = maybe_compact(&mut msgs, &config, &dir, Some(9_999_999));
+    assert_eq!((stats.tools, stats.turns), (0, 0), "{stats:?}");
+    assert!(stats.skipped.is_some_and(|m| m.contains("auto")), "要说明原因");
+    assert!(events.is_empty());
+
+    // 手动：照压（轮次级）
+    let (stats, _, _) = compact_tracked(&mut msgs, &mut None, &config, &dir, CompactMode::Turns);
+    assert!(stats.turns >= 1, "手动应当照压：{stats:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 }
