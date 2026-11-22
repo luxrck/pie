@@ -204,7 +204,7 @@ session.on("tool_call", no_rm)
   （历史里仍是一对配好的消息）；返回 `None` = 通过。别的 kind 返回字符串只当写错（忽略），
   回调抛异常一律**当通过**（fail-open）。
 - **`S` 能改当前会话**：属性 `S.session_id` / `S.session_path` / `S.cwd` / `S.model` 是事实；
-  方法 `S.cancel()`（**当场生效**，回合立刻收尾）、`S.set_model(…)` / `S.set_reasoning_effort(…)` /
+  方法 `S.cancel()`（**当场生效**，回合立刻收尾）、`S.model(…)` / `S.reasoning_effort(…)` /
   `S.compact(mode)` / `S.clear_window()` / `S.reset()`（排到**下一步**生效 —— 回执里的 `effective`
   说清是哪档）。方法白名单就是会话自己那批公开操作，拼错名字会当场 `AttributeError`。
 - 加载方式与工具完全一样：同一个目录、同一个宿主进程；也同一个前提（那个解释器里装着 Python 绑定 `pie`）。
@@ -250,6 +250,46 @@ keep_last_steps = 7          # 保护窗口：最近 7 个 step 批次不碰（�
 head = 3
 tail = 5
 ```
+
+## SDK（Rust）：`Pie` 一个对象搞定
+
+公开面只有 `Pie`（配置 + 运行时 + 当前会话）。三个惰性 builder 分工：**`chat` 是一条对话、
+`spawn` 派生任务、`batch` 变换数据**；细节见 `docs/sdk-design.md`。
+
+```rust
+let p = pie::Pie::new()?.open(Path::new("runs/scenes-v3"))?;  // workspace = 该目录（会话落 `<ws>/.pie_session/`）
+// `open` = 有就接上、没就开；断言状态用 `load`（必须已有）/ `at`（必须没有）
+
+// ① 一条主线，跑到收敛
+p.chat("先读 seeds.jsonl 和 notes.md")
+ .repeat_until("再扩充 3~5 个场景；重复的先合并；最后更新 notes.md")
+ .until(|last| last.contains("已无新增"))
+ .max_turns(6)
+ .await?;
+
+// ② 冻经验（可落盘给人审 —— 经验是资产，不是每次现生成的 Blackbox）
+let brief = p.brief(3000).await?;
+
+// ③ 扇出：每个子任务一条独立会话，继承经验但不复制历史
+let rows = p
+    .spawn(scenes)
+    .inherit(pie::Inherit::Brief(&brief))
+    .prompt("为场景 {id} 合成 3 条 task")
+    .concurrency(8)
+    .budget(pie::Budget::default().steps_per_child(20))
+    .await?;
+
+// ④ 收口交给确定性代码
+for row in &rows { println!("{} → {}", row.key, row.session_dir.map(|d| d.display().to_string()).unwrap_or_default()); }
+```
+
+- **工具集**三处：`p.tools(..)`（这个 `Pie` 之后都用）、`p.clone().tools(..)`（同一条对话整链换）、
+  `p.chat(..).tools(..)`（**从这一步起**换，不消耗回合）、`spawn(..).tools(..)`（只这一批子任务）。
+  输入两种：`"read,ls"`（按 `--tools` 说明裁内置 + shell 白名单）或一张 `Registry`（唯一能带自定义/插件工具的入口）。
+- `&p` / `p.clone()` = 同一条对话；`p.fork(..)` / `p.spawn(..)` = 独立对话。
+- 取消只有一个入口 `p.cancel()`：停这一支（在飞打断 + 本链后续回合不跑 + 派生子任务一起停），
+  **不粘滞**（下一次 `chat` 照常），**往下传不往上**；要提前拿句柄用 `p.cancel_handle()`。
+- 一条会话同一时刻只跑一条对话流：撞上会拿到 `Error::Busy`（不排队），没有会话时 `Error::NoConv`。
 
 ## Python 绑定
 

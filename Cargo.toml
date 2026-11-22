@@ -1,6 +1,6 @@
 [package]
 name = "pie"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 description = "pi 的 Rust 实现：极简 agent harness（YOLO——无权限确认、无沙箱；内置 read/edit/writ/bash）"
 license = "MIT"
@@ -24,9 +24,11 @@ path = "src/main.rs"
 required-features = ["cli", "tui"]
 
 [features]
-default = ["cli", "tui"]
+default = ["cli", "tui", "progress"]
 # CLI 参数解析（只有 bin 用；绑定不需要 → 不进依赖图）
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
+# 进度条后端（`indicatif`）：非 tty 时自动退化成 hidden，不用调用方操心。
+progress = ["dep:indicatif"]
 # TUI 及其一切实现依赖（绑定**绝不**开这个 feature）
 tui = [
     "dep:ratatui",
@@ -42,6 +44,8 @@ tui = [
 ]
 
 [dependencies]
+# `edit` 的 `regex: true` 走 fancy-regex（环视/反向引用；不需要回溯时它自己委托给 `regex`，线性）
+fancy-regex = "0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "time", "signal", "sync"] }
 # TLS 用 rustls（provider = ring），不用 native-tls/OpenSSL：
 #   - 不依赖系统的 libssl-dev / pkg-config，跨平台行为一致；
@@ -61,6 +65,12 @@ reqwest = { version = "0.13", default-features = false, features = [
 # 只为把 crypto provider 钉成 ring（reqwest 0.13 默认 aws-lc-rs）；装它的那一行在 `llm.rs::LlmClient::new`。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
+# 结构化日志：**必带**（没有 subscriber 时事件是空操作，代价≈0；库只发事件，装 subscriber 是应用的事）
+tracing = "0.1"
+# 进度条（`Spawn` / `Batch` 的 `ProgressBar`）；不想要这个依赖就 --no-default-features --features cli,tui
+indicatif = { version = "0.18", optional = true }
+# 只给 bin 用：`PIE_LOG=pie::spawn=debug pie …` 时把 tracing 事件打到 stderr（库不装 subscriber）
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 serde_json = "1"
 # 工具的参数 schema 由结构体 + doc 注释自动派生（替代之前那个手写 JSON / 自己写 derive 的方案）。
 # 1.x：`SchemaSettings` 搬进了 `schemars::generate`，且不再有 `option_add_null_type` 开关
@@ -121,3 +131,7 @@ catppuccin = { version = "2.8", features = ["ratatui"], optional = true }
 # png/jpeg/gif/webp/bmp），`crossterm` 同理。走哪一档在 `tui::pick_terminal_protocol` 里按
 # **环境变量**定——故意不用 `from_query_stdio`，原因见那儿的注释。
 ratatui-image = { version = "11", default-features = false, features = ["crossterm"], optional = true }
+
+[dev-dependencies]
+# 只给 `chat_emits_tracing_events` 用：把事件抓进内存里断言（库本身不装 subscriber）
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
