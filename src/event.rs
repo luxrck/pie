@@ -5,7 +5,7 @@
 //! 词汇表 —— 从 `session` / `llm` / `context` 三处搬来的三类事件：
 //!   - [`TurnEvent`]    语义：回合 → 消费者（TUI / CLI / 绑定）
 //!   - [`ChunkEvent`]  传输增量：模型层内部（`stream()` 的增量，被翻成 `TurnEvent`）
-//!   - [`CompactEvent`] 压缩记账：随会话落盘（`meta.json` 的 `compaction_events`）
+//!   - [`CompactEvent`] 压缩记账：随会话落盘（`compaction` 条目 + `custom{compaction_event}`）
 //!
 //! **故意不在这里的东西**：
 //!   - `tui::UiEvent` —— 它引用 `LlmError` / `Balance` / `Snapshot` / `Status` / `files::Index`，
@@ -428,21 +428,51 @@ impl std::fmt::Debug for EventBus {
 }
 
 /// 一次订阅的凭据：**drop 掉即退订**。
+///
+/// `owns = false` 的是[`Subscription::keep_alive`] 造出来的“非拥有句柄”：drop 它不退订
+/// （真正拥有者活在别处，比如 `Pie::on` 把 owning 那份存在内部）。
 pub struct Subscription {
     bus: Weak<BusInner>,
     id: u64,
+    owns: bool,
 }
 
 impl std::fmt::Debug for Subscription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Subscription")
             .field("id", &self.id)
+            .field("owns", &self.owns)
             .finish()
+    }
+}
+
+impl Subscription {
+    /// 再要一个**不会在 drop 时退订**的句柄（用于“调用方可能把凭据丢了”的场景）。
+    ///
+    /// 真实的解绑靠 owning 那份 drop，或显式 [`Subscription::close`]。
+    pub fn keep_alive(&self) -> Self {
+        Self {
+            bus: self.bus.clone(),
+            id: self.id,
+            owns: false,
+        }
+    }
+
+    /// 显式退订（与 owning 句柄 drop 等价；可重复调用）。
+    pub fn close(&self) {
+        let Some(bus) = self.bus.upgrade() else {
+            return;
+        };
+        let mut listeners = bus.listeners.write().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|(id, _, _)| *id != self.id);
     }
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        if !self.owns {
+            return; // 非拥有句柄：退订由 owning 那份负责
+        }
         let Some(bus) = self.bus.upgrade() else {
             return; // 总线已经没人持有了，本来就该一起没
         };
@@ -487,6 +517,7 @@ impl EventBus {
         Subscription {
             bus: Arc::downgrade(&self.inner),
             id,
+            owns: true,
         }
     }
 
@@ -726,6 +757,37 @@ mod tests {
             None,
         );
         assert_eq!(got.lock().unwrap().as_slice(), ["tool_call"]);
+    }
+
+    /// `keep_alive()` 给的是**非拥有**句柄：丢掉它不会退订；退订只发生在**拥有者** drop
+    /// 或显式 `close()`。`Pie::on` 靠这条把监听者存在自己内部（调用方丢凭据也不静默失聪）。
+    #[test]
+    fn keep_alive_handle_does_not_unsubscribe_on_drop() {
+        let bus = EventBus::new();
+        let hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let owning = bus.on("*", {
+            let hits = Arc::clone(&hits);
+            move |_e: &Event| {
+                *hits.lock().unwrap() += 1;
+                Ok(())
+            }
+        });
+        let handle = owning.keep_alive();
+        drop(handle); // 非拥有句柄丢了 → 不该退订
+        bus.send(
+            Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
+            None,
+        );
+        assert_eq!(*hits.lock().unwrap(), 1, "非拥有句柄 drop 不该退订");
+
+        // handle 已经丢了，这里再造一个来显式退订
+        let closer = owning.keep_alive();
+        closer.close();
+        bus.send(
+            Event::Turn(TurnEvent::ContentDelta { text: "y".into() }),
+            None,
+        );
+        assert_eq!(*hits.lock().unwrap(), 1, "close() 之后不再收到");
     }
 
     /// 契约：[`Event::name`] 必须与 serde 出来的 `type` **逐字一致**，且恰好覆盖 [`Event::NAMES`]。
