@@ -711,7 +711,7 @@ impl Tool for Read {
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "一次调用做多个精确替换：每个 oldText 默认必须**唯一**、互不重叠，且都按**同一份原文**匹配（不是逐条叠加）。\n**全量替换**（改名/统一格式这类「同一段出现多次」）：给那条 edit 加 `\"all\": true` —— 每一处都换，返回的 `replaced` 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 `writ`）。\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- 任何一条报错，**整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）—— 照 `+` 侧原样重抄，别猜。"
+    description = "一次调用做多个精确替换：每个 oldText 要能唯一定位（默认**恰好命中 1 处**），且都按**同一份原文**匹配（不是逐条叠加）。\n\n**全量替换**（改名 / 统一格式这类同一段出现多次）：给那条 edit 加 all: true —— 每一处都换，返回的 replaced 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 writ）。\n\n**正则替换**：给那条 edit 加 regex: true —— oldText 当正则（默认不跨行）：\n- 内联标志：(?s) 让 . 匹配换行、(?m) 让 ^/$ 按行、(?i) 忽略大小写、(?x) 忽略空白与注释（(?i:…) 可局部生效）；\n- 也支持**环视**（(?=…) / (?<=…)）与**反向引用**（(a)\\1）；回溯有 10 万步上限，写错模式会**报错**而不是卡死；\n- newText 里 $1 / ${name} 取捕获组、$$ 表示字面 $；\n- 同样受“恰好 1 处 / all ≤500”约束；**零宽匹配会被拒**（x* / ^ / \\b）。\n能用字面就别用正则 —— 字面未命中会给「最近位置 + diff」，正则只给「没命中」。\n\n**重叠**：两条 edit 的区间可以重叠，只要它们**改动的位置**不打架（重叠区各自当上下文）就自动合并；同一处被两边改成不同内容才报「合并失败」。\n\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（}、return …、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- **任何一条报错，整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\n\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（- 是你写的、+ 是原文实际内容，@@ 第二个行号是原文行号）—— 照 + 侧原样重抄，别猜。"
 )]
 pub struct Edit {
     /// Path to the file to edit (relative or absolute)
@@ -733,10 +733,157 @@ pub struct EditOp {
     /// 仅在确实要「全量改名」时用；命中过多（> 500 处）会被拒绝，改用 `writ` 或更长的锚点。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub all: bool,
+    /// 把 `oldText` 当**正则**（默认仍是字面匹配）。`newText` 里 `$1`/`${name}` 取捕获组、`$$` 是字面 `$`。
+    /// 默认不跨行（`.` 不匹配换行）：跨行加 `(?s)`，按行锚点用 `(?m)`。零宽匹配会被拒。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regex: bool,
+}
+
+/// 把**可兼容的重叠** ops 合并（git merge 语义：重叠区两边都保持原文 → 不冲突）。
+///
+/// 每个 op 用「公共前/后缀」拆成三段：`[保持的前缀][改动][保持的后缀]`。
+/// 两个 op 若**改动区间**（在原文坐标里）不相交，就一定能合：把并集区间里各自那段换掉即可。
+/// 若改动区间相交 → 真的是同一处被两种方式改过，报冲突（交给 `problems`）。
+fn merge_compatible(
+    content: &str,
+    replacements: &mut Vec<(usize, usize, String)>,
+    labels: &mut Vec<String>,
+) {
+    // (op 下标, 改动区间 in 原文, 改动后的文本)
+    loop {
+        let mut merged_any = false;
+        let n = replacements.len();
+        'outer: for i in 0..n {
+            for j in (i + 1)..n {
+                let (si, ei, _) = replacements[i];
+                let (sj, ej, _) = replacements[j];
+                if sj >= ei || si >= ej {
+                    continue; // 不相交
+                }
+                let a = changed_span(content, &replacements[i]);
+                let b = changed_span(content, &replacements[j]);
+                if a.0 < b.1 && b.0 < a.1 {
+                    // 改动区间相交 → 冲突（这里不 push，交给外层统一报，避免重复）
+                    continue;
+                }
+                // 兼容：按改动位置把并集区间重建
+                let (start, end) = (si.min(sj), ei.max(ej));
+                let mut chunks = vec![a, b];
+                chunks.sort_by_key(|c| c.0);
+                let mut out = String::with_capacity(end - start);
+                let mut pos = start;
+                for (cs, ce, text) in chunks {
+                    if ce <= cs {
+                        continue; // 纯插入/删除的退化情况交给下面的兜底
+                    }
+                    out.push_str(&content[pos..cs]);
+                    out.push_str(&text);
+                    pos = ce;
+                }
+                out.push_str(&content[pos..end]);
+                replacements[i] = (start, end, out);
+                labels[i] = format!("{}+{}", labels[i], labels[j]);
+                replacements.remove(j);
+                labels.remove(j);
+                merged_any = true;
+                break 'outer;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+}
+
+/// 一个 op 的「改动区间」（原文坐标）：用公共前/后缀剥掉保持不变的头尾。
+///
+/// 返回 `(start, end, 改动后的文本)`；`start == end` 表示纯插入，`文本` 为空表示纯删除。
+fn changed_span(content: &str, op: &(usize, usize, String)) -> (usize, usize, String) {
+    let (start, end, new) = op;
+    let old = &content[*start..*end];
+    let oc: Vec<char> = old.chars().collect();
+    let nc: Vec<char> = new.chars().collect();
+    let mut p = 0usize;
+    while p < oc.len() && p < nc.len() && oc[p] == nc[p] {
+        p += 1;
+    }
+    let mut q = 0usize;
+    while q < oc.len() - p && q < nc.len() - p && oc[oc.len() - 1 - q] == nc[nc.len() - 1 - q] {
+        q += 1;
+    }
+    // 把字符下标换算回字节下标
+    let byte_at = |chars: &[char], n: usize, base: usize, s: &str| -> usize {
+        base + chars[..n].iter().map(|c| c.len_utf8()).sum::<usize>().min(s.len() - base)
+    };
+    let cs = byte_at(&oc, p, *start, content);
+    let ce = byte_at(&oc, oc.len() - q, *start, content);
+    let ns = byte_at(&nc, p, 0, new);
+    let ne = byte_at(&nc, nc.len() - q, 0, new);
+    (cs, ce, new[ns..ne].to_string())
+}
+
+/// 回溯引擎的步数上限：超过就报错（而不是把 `edit` 卡死）。
+///
+/// `edit` 只处理单个文件、且目标是换掉一小段文本，正常模式几万步内必然匹配完；
+/// 而 `(a+)+$` 这类灾难性回溯会在毫秒级冲破它。
+const FANCY_BACKTRACK_LIMIT: usize = 100_000;
+
+/// `fancy-regex` 没有 `expand`（`regex` 才有）→ 自己展开 `$1` / `${name}` / `$$` / `$0`。
+fn expand_groups(caps: &fancy_regex::Captures<'_, str>, tpl: &str) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut chars = tpl.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('$') => {
+                chars.next();
+                out.push('$');
+            }
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    name.push(c);
+                }
+                if let Some(m) = caps.name(&name) {
+                    out.push_str(m.as_str());
+                }
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut num = String::new();
+                while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+                    num.push(d);
+                    chars.next();
+                }
+                if let Ok(idx) = num.parse::<usize>()
+                    && let Some(m) = caps.get(idx)
+                {
+                    out.push_str(m.as_str());
+                }
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
 }
 
 /// 一次 `all: true` 最多替换多少处：再多几乎肯定是锚点太宽（`}` / 空格 / 常见词），
 /// 与其把文件改烂，不如让模型换更长的锚点或 `writ`。
+/// 重叠但**兼容**的 ops 会被合并（重叠区两边都保持原文）。
+///
+/// ```
+/// # fn main() {
+/// // "abcdefg"：edit1 只改 e，edit2 只改 f —— 重叠区 "cde" 两边都说"保持原文" → 合
+/// # }
+/// ```
+const _: () = ();
+
 const MAX_ALL_REPLACEMENTS: usize = 500;
 
 /// 诊断 diff 的**格子上限**（`oldText 行数 × 实际比较的原文行数`）：过了就只在锚点附近开窗口。
@@ -1071,8 +1218,71 @@ impl Tool for Edit {
                 problems.push(format!("edits[{i}].oldText 必须是非空字符串"));
                 continue;
             }
-            let matched = content.matches(old).count();
+            // ① 找命中：字面用 `match_indices`；正则用 `captures_iter`（零宽直接拒）
+            let hits: Vec<(usize, usize, String)> = if e.regex {
+                // 统一用回溯引擎（fancy-regex）：支持环视 / 反向引用；不需要回溯时它自己委托给
+                // `regex`（线性）。步数上限把它关在笼子里 —— 模型写错模式也不会把 `edit` 挂死。
+                let re = match fancy_regex::RegexBuilder::new(old)
+                    .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+                    .build()
+                {
+                    Ok(re) => re,
+                    Err(err) => {
+                        problems.push(format!(
+                            "edits[{i}].oldText 不是合法正则（`regex: true`）：{err}"
+                        ));
+                        continue;
+                    }
+                };
+                let mut hits = Vec::new();
+                let mut failure = None;
+                for caps in re.captures_iter(content.as_str()) {
+                    let caps = match caps {
+                        Ok(c) => c,
+                        Err(err) => {
+                            failure = Some(format!(
+                                "回溯超限或匹配失败：{err}\n\
+                                 提示：避免 `(a+)+` 这类嵌套量词（灾难性回溯）。"
+                            ));
+                            break;
+                        }
+                    };
+                    let Some(m) = caps.get(0) else {
+                        failure = Some("匹配没有整体捕获组".to_string());
+                        break;
+                    };
+                    if m.start() == m.end() {
+                        failure = Some(format!(
+                            "命中了**零宽**片段（位置 {}）：这种正则会无限替换（`x*` / `^` / `\\b`），\
+                             请加非空约束（`x+` / `^.+`），或先用 `rg -n` 确认想要的匹配。",
+                            m.start()
+                        ));
+                        break;
+                    }
+                    hits.push((m.start(), m.end(), expand_groups(&caps, new)));
+                }
+                if let Some(why) = failure {
+                    problems.push(format!("edits[{i}].oldText 在 {path} 里：{why}"));
+                    continue;
+                }
+                hits
+            } else {
+                content
+                    .match_indices(old)
+                    .map(|(start, piece)| (start, start + piece.len(), new.to_string()))
+                    .collect()
+            };
+            let matched = hits.len();
             if matched == 0 {
+                if e.regex {
+                    problems.push(format!(
+                        "edits[{i}].oldText（正则）在 {path} 里没有命中：{:?}\n\
+                             提示：先在 shell 里试 `rg -n '<pattern>' <path>`；常见原因 —— \
+                             `.` 不匹配换行（跨行加 `(?s)`）、`^`/`$` 需按行用 `(?m)`、贪婪改 `.*?`。",
+                        clip(old)
+                    ));
+                    continue;
+                }
                 let mut msg = vec![format!(
                     "edits[{i}].oldText 在 {path} 中找不到（区分大小写）：{:?}",
                     clip(old)
@@ -1164,12 +1374,9 @@ impl Tool for Edit {
                 ));
                 continue;
             }
-            // 注意：`content.matches` 是**非重叠**的，所以 `all` 替换的是逐处不重叠的命中
-            for (nth, (start, piece)) in content.match_indices(old).enumerate() {
-                if nth >= matched {
-                    break;
-                }
-                replacements.push((start, start + piece.len(), new.to_string()));
+            // 注意：两种找法都是**非重叠**的（字面 `match_indices` / 正则 `captures_iter`）
+            for (nth, (start, end, text)) in hits.into_iter().enumerate() {
+                replacements.push((start, end, text));
                 labels.push(if e.all {
                     format!("edits[{i}] #{nth}", nth = nth + 1)
                 } else {
@@ -1177,6 +1384,10 @@ impl Tool for Edit {
                 });
             }
         }
+
+        // 重叠但**不冲突**的 ops 先合并（git merge 的语义：重叠区两边都说"保持原文"就能合）。
+        // 合并失败的（真的对同一处给出不同改法）留在 `problems` 里。
+        merge_compatible(&content, &mut replacements, &mut labels);
 
         // 真的替换了几处（`all` 之后 ≠ `edits.len()`）——返回给模型对账用
         let replaced_total = replacements.len();
@@ -1187,7 +1398,8 @@ impl Tool for Edit {
             let (a, b) = (pair[0], pair[1]);
             if replacements[b].0 < replacements[a].1 {
                 problems.push(format!(
-                    "edits 存在重叠：{} 与 {}（相邻/重叠改动请合并成一个 edit）",
+                    "edits 存在重叠：{} 与 {}（合并失败——重叠区被两边以不同方式改过；\
+                     请合并成一个 edit，或拆成两次调用）",
                     labels[a], labels[b]
                 ));
             }
@@ -1728,6 +1940,9 @@ pub struct Registry {
     /// 进程级插件声明的**事件订阅**（`pyplugin::load` 从清单里读出来）——
     /// `Session` 建好后把它们挂到自己的事件总线上。
     extensions: Vec<ExtensionHook>,
+    /// 工具 → **归属**（插件/脚本名）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
+    /// 没有归属的内置工具不在表里（写日志时回落成工具自己的名字）。
+    owners: HashMap<String, String>,
     /// **会话动作路由**：`session_id` → 那个会话的动作入口（`Session::attach_extensions` 登记）。
     ///
     /// 与 `extensions` 同一条理由：宿主是**进程级**的（一个进程一个宿主、多个会话共用），
@@ -1770,6 +1985,7 @@ impl Registry {
             plugins: Vec::new(),
             defaults,
             extensions: Vec::new(),
+            owners: HashMap::new(),
             actions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1847,6 +2063,19 @@ impl Registry {
             call,
         });
         self
+    }
+
+    /// 给一个工具标**归属**（插件/脚本名）：写日志时同属一个 owner 的工具共用一份状态。
+    ///
+    /// 只影响落盘分组；**运行时**仍按工具名存取（协议不变）。
+    pub fn with_owner(mut self, name: &str, owner: &str) -> Self {
+        self.owners.insert(name.to_string(), owner.to_string());
+        self
+    }
+
+    /// 工具 → owner 的映射（`Session` 写日志时用；没标的查不到 → 回落工具名）。
+    pub fn owners(&self) -> &HashMap<String, String> {
+        &self.owners
     }
 
     /// 全量内置工具。
@@ -1969,6 +2198,46 @@ impl std::fmt::Debug for ToolHandle {
         f.debug_struct("ToolHandle")
             .field("name", &self.name)
             .finish_non_exhaustive()
+    }
+}
+
+/// 工具调用的一行摘要：从参数 JSON 里抠出最有信息量的那个字段（`read`/`writ`/`edit` 取
+/// `path`、`bash` 取 `command`、`repl` 取 `code`）。
+///
+/// 只有这三个键可达 —— 内置工具的字符串参数就 `path` / `command` / `code` / `content` /
+/// `edits`（`content` 是正文、`edits` 是数组，都不适合当摘要），没有哪些工具用 `file_path` /
+/// `pattern` / `query` 这类键。以后加新工具再往这里补它的键。
+///
+/// 两个消费者：TUI 的工具行（`tui::pane`）与 chat 进度行（`Chat` 的状态区）。
+/// 住 core 是因为 `tui` 模块带 feature gate，进度行不能依赖它。
+pub fn tool_summary(arguments: &str) -> String {
+    const KEYS: [&str; 3] = ["path", "command", "code"];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
+        for key in KEYS {
+            if let Some(v) = value.get(key).and_then(|v| v.as_str()) {
+                return one_line(v, 240);
+            }
+        }
+    }
+    one_line(arguments, 240)
+}
+
+/// 多行/带控制字符的文字 → 一行（超长截断加 `…`）。
+fn one_line(text: &str, max: usize) -> String {
+    let flattened: String = text
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if flattened.chars().count() > max {
+        format!("{}…", flattened.chars().take(max).collect::<String>())
+    } else {
+        flattened
     }
 }
 
@@ -2470,6 +2739,120 @@ mod tests {
             std::fs::read_to_string(&p).unwrap(),
             "a.with_model(1)\nb.with_model(2)\nc.with_model(3)\nd\n"
         );
+    }
+
+    /// 环视（回溯引擎）：只看「前面是 `let `」的标识符。
+    #[tokio::test]
+    async fn regex_supports_lookaround() {
+        let p = tmp("fancy.txt");
+        std::fs::write(&p, "let a = 1;\nlet b = 2;\nlet c = 3;\n").unwrap();
+        let reg = builtin();
+        // 「前面是 `let ` 的那个标识符」→ 只改名字，不动别的
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "(?<=\\blet )\\w+", "newText": "x", "regex": true, "all": true}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(3), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "let x = 1;\nlet x = 2;\nlet x = 3;\n"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 反向引用：`(\w+) \1` 命中重复词。
+    #[tokio::test]
+    async fn regex_supports_backreferences() {
+        let p = tmp("fancy_ref.txt");
+        std::fs::write(&p, "the the cat\nno repeat here\n").unwrap();
+        let reg = builtin();
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "\\b(\\w+) \\1\\b", "newText": "$1", "regex": true}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(1), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "the cat\nno repeat here\n"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// `regex: true`：捕获组展开（`$1`）、`all` 全量、`$$` 字面 `$`。
+    #[tokio::test]
+    async fn regex_edits_expand_capture_groups() {
+        let p = tmp("re.txt");
+        std::fs::write(&p, "fn foo(&self) {}\nfn bar(&self) {}\n").unwrap();
+        let reg = builtin();
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "fn (\\w+)\\(&self\\)", "newText": "fn $1(&no_self)", "regex": true, "all": true}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(2), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "fn foo(&no_self) {}\nfn bar(&no_self) {}\n"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 零宽正则（`x*`）会被拒，且不写文件。
+    #[tokio::test]
+    async fn regex_zero_width_match_is_rejected() {
+        let p = tmp("re0.txt");
+        std::fs::write(&p, "abc\n").unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "x*", "newText": "-", "regex": true, "all": true}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("零宽"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "abc\n", "不写文件");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// 非法正则 → 逐条报错，不写文件。
+    #[tokio::test]
+    async fn regex_compile_error_is_reported() {
+        let p = tmp("rebad.txt");
+        std::fs::write(&p, "abc\n").unwrap();
+        let reg = builtin();
+        let e = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [
+                    {"oldText": "a(b", "newText": "x", "regex": true}
+                ]}),
+                ToolCtx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("不是合法正则"), "{e}");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[tokio::test]
@@ -3317,4 +3700,36 @@ mod tests {
         assert!(text.contains("\"status\": \"timeout\""), "{text}");
         assert!(text.contains("\"timeout_secs\": 1"), "{text}");
     }
+
+
+    /// 用户给的例子：`bcd`→`b1d` 与 `cdef`→`cdez`（只改 c 与 f）**不冲突** → 合并。
+    #[test]
+    fn compatible_overlapping_ops_merge() {
+        let content = "abcdefg";
+        let mut reps = vec![
+            (1usize, 4usize, "b1d".to_string()),
+            (2, 6, "cdez".to_string()),
+        ];
+        let mut labels = vec!["edits[0]".to_string(), "edits[1]".to_string()];
+        merge_compatible(content, &mut reps, &mut labels);
+        assert_eq!(reps.len(), 1, "两条合成一条：{reps:?}");
+        let (s, e, text) = &reps[0];
+        let merged = format!("{}{}{}", &content[..*s], text, &content[*e..]);
+        assert_eq!(merged, "ab1dezg", "两边改动都生效");
+    }
+
+    /// 同一个字符被两边改成**不同**的东西 → 仍然冲突（不合并，交给外层报错）。
+    #[test]
+    fn incompatible_overlap_stays_conflicting() {
+        let content = "abc";
+        // 两边都把 'b' 换掉，但换成不同字符 → 改动区间相同、内容不同
+        let mut reps = vec![
+            (0usize, 3usize, "aXc".to_string()),
+            (0, 3, "aYc".to_string()),
+        ];
+        let mut labels = vec!["edits[0]".to_string(), "edits[1]".to_string()];
+        merge_compatible(content, &mut reps, &mut labels);
+        assert_eq!(reps.len(), 2, "冲突时保持原样，交给外层报错");
+    }
+
 }

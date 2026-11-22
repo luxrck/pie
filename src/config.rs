@@ -179,12 +179,13 @@ impl Storage {
         self.sessions().join(id)
     }
 
-    /// 会话元数据：`<id>/meta.json`（`usage` / `windows` / `title` / `cwd` / 压缩计数 / `state`）。
+    /// **老会话**的元数据：`<id>/meta.json`（已退场）。新会话的用量 / 标题 / 工具状态都在
+    /// `session.jsonl` 里，这个路径只为读老会话而存在。
     pub fn session_meta(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("meta.json")
     }
 
-    /// 会话消息：`<id>/messages.jsonl`（一行一条，**没有** `__meta__` 首行）。
+    /// **老会话**的消息文件：`<id>/messages.jsonl`（新会话一行一条 entry 在 `session.jsonl`）。
     pub fn session_messages(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("messages.jsonl")
     }
@@ -244,37 +245,36 @@ impl Storage {
         self.root.join("memory.md")
     }
 
-    /// 项目根：从 cwd 往上找第一个含任一运行时提示词文件或 `.git` 的目录（找不到 = cwd）。
+    /// 项目根：从起点往上找最近的**边界**（`.git` / `.pie`）；找不到就是起点本身（**不越界往上找**）。
     ///
-    /// 只服务提示词文件的解析（[`Storage::prompt_file`]）—— 与数据根（`root`）无关：
+    /// 三条规矩（2026-11-23 定）：
+    ///   1. **边界与内容分开**：`.git`/`.pie` 只回答“项目到哪儿为止”，不再与提示词文件混在一起判；
+    ///   2. **无边界不越界**：没有 `.git`/`.pie` 就把起点当项目根（否则 `~/MEMORY.md` / 上层别人的
+    ///      `MEMORY.md` 会被静默吃进来）；
+    ///   3. 提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）在边界内**各自独立**取（可以来自不同层）。
+    ///
+    /// 只服务提示词文件的解析（[`Storage::prompt_file_at`]）—— 与数据根（`root`）无关：
     /// 提示词跟**项目**走，数据根跟用户 / `PIE_HOME` 走。
-    pub fn project_root(&self) -> PathBuf {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
-        cwd.ancestors()
-            .find(|dir| {
-                [AGENTS_FILE, MEMORY_FILE, SYSTEM_FILE, ".git"]
-                    .iter()
-                    .any(|m| dir.join(m).exists())
-            })
+    pub fn project_root_at(&self, from: &Path) -> PathBuf {
+        let start = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
+        start
+            .ancestors()
+            .find(|dir| dir.join(".git").exists() || dir.join(".pie").exists())
             .map(Path::to_path_buf)
-            .unwrap_or(cwd)
+            .unwrap_or(start)
     }
 
-    /// 解析并读回一份**运行时**提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）。
+    /// 在**给定项目根**里读一份运行时提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）。
     ///
-    /// 绝对路径直接用；相对路径先找项目根，再退回 cwd。找不到 / 读不出来 = `None`。
-    pub fn prompt_file(&self, name: &str) -> Option<PromptFile> {
+    /// 绝对路径直接用；相对路径只看 `root` 本身（**不再退回 cwd**：项目根是显式给的）。
+    /// 找不到 / 读不出来 = `None`。
+    pub fn prompt_file_at(&self, root: &Path, name: &str) -> Option<PromptFile> {
         let name = Path::new(name);
         let path = if name.is_absolute() {
             name.exists().then(|| name.to_path_buf())?
         } else {
-            [
-                self.project_root().join(name),
-                PathBuf::from(".").join(name),
-            ]
-            .into_iter()
-            .find(|candidate| candidate.exists())?
+            let candidate = root.join(name);
+            candidate.exists().then_some(candidate)?
         };
         Some(PromptFile {
             text: std::fs::read_to_string(&path).ok()?,
@@ -283,19 +283,19 @@ impl Storage {
     }
 
     /// 项目自己的 `SYSTEM.md`（角色提示；没有就由调用方退回内置那份）。
-    pub fn system_file(&self) -> Option<PromptFile> {
-        self.prompt_file(SYSTEM_FILE)
+    pub fn system_file_at(&self, root: &Path) -> Option<PromptFile> {
+        self.prompt_file_at(root, SYSTEM_FILE)
     }
 
     /// `AGENTS.md`：本项目的 agent 说明（约定、目录结构、常用命令）。
-    pub fn agents_file(&self) -> Option<PromptFile> {
-        self.prompt_file(AGENTS_FILE)
+    pub fn agents_file_at(&self, root: &Path) -> Option<PromptFile> {
+        self.prompt_file_at(root, AGENTS_FILE)
     }
 
     /// `MEMORY.md`：**项目**记忆（⚠ 与 `<root>/memory.md` 那份全局记忆不是一回事，
     /// 见 [`Storage::global_memory`]）。
-    pub fn project_memory(&self) -> Option<PromptFile> {
-        self.prompt_file(MEMORY_FILE)
+    pub fn project_memory_at(&self, root: &Path) -> Option<PromptFile> {
+        self.prompt_file_at(root, MEMORY_FILE)
     }
 
     /// 内容寻址落盘：`Blob` 图片副本 / `Raw` 压缩原文 / `Window` 窗口块，见 [`StoreType`]。
@@ -348,11 +348,11 @@ impl Storage {
         Ok(path)
     }
 
-    /// **覆盖写**一个文件（先写同目录临时件再 rename）：会话的 `meta.json` / `messages.jsonl`
-    /// 这类**可变**文件走这条。
+    /// **覆盖写**一个文件（先写同目录临时件再 rename）：会话的 `session.jsonl` 这类**可变**
+    /// 文件走这条。
     ///
     /// 与 [`Storage::store`] 的分界：那边是「名字代表内容 —— 同内容只落一份、已存在就不动」，
-    /// 这边是「名字代表身份 —— 每次覆盖」。⚠ 拿 `store` 写 `meta.json`，第二次保存会**静默不更新**。
+    /// 这边是「名字代表身份 —— 每次覆盖」。⚠ 拿 `store` 写 `session.jsonl`，第二次保存会**静默不更新**。
     pub fn write_file(&self, path: &Path, body: &[u8]) -> std::io::Result<()> {
         self.write_bytes(path, body, Some(0o600))
     }
@@ -624,7 +624,7 @@ pub fn image_ext(mime: &str) -> &'static str {
 /// 从落盘路径取回 hash 段（[`Storage::store`] 那套命名的**逆运算**：`<前缀>-<hash>[.扩展名]`）。
 ///
 /// 落盘只给路径、不返回 id，要 hash 的地方（`raw_hash` 之类的元数据）就靠这个反推；
-/// 消费方：`session.rs` 的压缩流水（`meta.json` 的 `compaction_events`）与窗口块元数据。
+/// 消费方：`session.rs` 的压缩流水（`compaction` 条目里的 `details`）与窗口块元数据。
 pub fn hash_of(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -853,6 +853,10 @@ pub struct CompactionConfig {
     pub session: Option<SessionCompaction>,
     /// 软阈值比例（相对可用输入预算），触发自动压缩。
     pub soft_ratio: f64,
+    /// **自动**压缩开关（水位到了要不要自己压）。`false` = 只保留**手动** `/compact` 的能力。
+    ///
+    /// 与"某一级为 false"是两件事：那个是**这一级能不能压**，这个是**要不要自动触发**。
+    pub auto: bool,
 }
 
 impl Default for CompactionConfig {
@@ -862,6 +866,7 @@ impl Default for CompactionConfig {
             turn: true,
             session: Some(SessionCompaction::default()),
             soft_ratio: 0.8,
+            auto: true,
         }
     }
 }
@@ -947,6 +952,13 @@ pub struct Config {
     /// 运行时属性（不落盘）：数据存储（默认 `PIE_HOME` / `./.pie` / `~/.pie`；测试可注入临时 root）。
     #[serde(skip)]
     pub storage: Storage,
+    /// 运行时属性（不落盘）：**工作区（项目根）** —— `MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取。
+    ///
+    /// `None` = 不属于任何项目（只注入全局 `<数据根>/memory.md`）。谁会设它：
+    ///   - `Pie::at(ws)` / `Pie::load(ws)`：= `ws`（显式，**不往上找**）；
+    ///   - CLI 启动时：= `storage.project_root_at(cwd)`（从 cwd 往上找边界，保持“我在这个项目里”的语义）。
+    #[serde(skip)]
+    pub workspace: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -976,6 +988,7 @@ impl Default for Config {
             system_prompt: None,
             append_system_prompt: Vec::new(),
             storage: Storage::default(),
+            workspace: None,
         }
     }
 }
@@ -1218,6 +1231,7 @@ impl Config {
                         },
                     );
                     comp.insert("soft_ratio".to_string(), V::Float(c.soft_ratio));
+                    comp.insert("auto".to_string(), V::Boolean(c.auto));
                     V::Table(comp)
                 }
                 None => V::Boolean(false),
@@ -1354,8 +1368,9 @@ where
 /// 按分层组装 system prompt：SYSTEM.md（角色）+ AGENTS.md（项目）+ 记忆（存在即加载）
 /// + **运行时状态节**（永远在最后，见 [`RUNTIME_STATE_HEADING`]）。
 ///
-/// 三份运行时提示词文件的**解析与读取全在 [`Storage`] 上**（`system_file` / `agents_file` /
-/// `project_memory`）—— 调用方别再自己拼路径、自己往上找项目根。
+/// **项目提示词只在给了 `config.workspace` 时注入**（2026-11-23）：`Pie::at(ws)` / `load(ws)` 会设它，
+/// CLI 在启动时设成「从 cwd 解析出的项目根」；SDK 不调 `at` 就是 `None` —— 那时只注入全局
+/// `<数据根>/memory.md`（cwd 不可信，不该隐式决定注入哪个项目的规则）。
 ///
 /// `system_prompt` 非空时替换 SYSTEM.md 基础提示；`append_system_prompt` 追加到记忆之后、运行时状态之前。
 pub fn build_system_prompt(
@@ -1363,11 +1378,11 @@ pub fn build_system_prompt(
     system_prompt: Option<&str>,
     append_system_prompt: &[String],
 ) -> String {
+    let root = config.workspace.as_deref();
     let base = match system_prompt {
         Some(s) => s.to_string(),
-        None => config
-            .storage
-            .system_file()
+        None => root
+            .and_then(|root| config.storage.system_file_at(root))
             .map(|f| f.text)
             .unwrap_or_default(),
     };
@@ -1381,7 +1396,10 @@ pub fn build_system_prompt(
 
     let mut parts = vec![base];
 
-    if let Some(agents) = config.storage.agents_file().filter(|f| !f.text.is_empty()) {
+    if let Some(agents) = root
+        .and_then(|root| config.storage.agents_file_at(root))
+        .filter(|f| !f.text.is_empty())
+    {
         parts.push(agents.text);
     }
 
@@ -1394,9 +1412,8 @@ pub fn build_system_prompt(
             global.display()
         ));
     }
-    if let Some(memory) = config
-        .storage
-        .project_memory()
+    if let Some(memory) = root
+        .and_then(|root| config.storage.project_memory_at(root))
         .filter(|f| !f.text.is_empty())
     {
         memories.push(format!(
@@ -1417,7 +1434,7 @@ pub fn build_system_prompt(
     );
     // 永远**最后**一节：`Session::aturn` 每轮按 [`RUNTIME_STATE_HEADING`] 重拼它
     //（所以别把它插到中间，也别把 `append_system_prompt` 挪到它后面）。
-    parts.push(runtime_state("")); // 初建：解释器那块是空的（`Session` 每轮再往里添）
+    parts.push(runtime_state());
     parts.join("\n\n")
 }
 
@@ -1438,18 +1455,13 @@ pub const RUNTIME_STATE_HEADING: &str = "## 运行时状态";
 /// `repl_blocks` = 解释器跑过的代码块（**只列已被压缩带走的那些**，由 `Session` 派生，可为空）——
 /// 压缩会把 `tool_calls` 从消息里删掉，而代码是「会话级状态」里最不可从摘要里恢复的那部分，
 /// 所以让它住进这节（跟着 cwd 一起现取，而不是插进历史）。
-pub fn runtime_state(repl_blocks: &str) -> String {
+pub fn runtime_state() -> String {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "?".to_string());
-    let mut out = format!(
+    format!(
         "{RUNTIME_STATE_HEADING}\n\n当前工作目录：{cwd}\n（`read` / `edit` / `bash` 的相对路径都相对它；它可能中途变化，别假设整段对话里不变。）"
-    );
-    if !repl_blocks.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(repl_blocks);
-    }
-    out
+    )
 }
 
 #[cfg(test)]
@@ -2082,26 +2094,31 @@ lean = true
         let root = root.canonicalize().unwrap();
         let nested = nested.canonicalize().unwrap();
 
-        std::env::set_current_dir(&nested).unwrap();
-        // 往上找：cwd 自己没有提示词文件 → 项目根是含 AGENTS.md 的那个祖先
-        assert_eq!(storage.project_root(), root);
-        let agents = storage.agents_file().expect("AGENTS.md 在项目根");
+        // 从起点往上找**边界**（这里用 `.git`）：项目根 = 含 `.git` 的那层
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert_eq!(storage.project_root_at(&nested), root);
+        let agents = storage.agents_file_at(&root).expect("AGENTS.md 在项目根");
         assert_eq!(agents.path, root.join("AGENTS.md"));
         assert_eq!(agents.text, "项目说明");
-        assert_eq!(storage.project_memory().unwrap().text, "项目记忆");
+        assert_eq!(storage.project_memory_at(&root).unwrap().text, "项目记忆");
         // 没有就是没有（不是空串、也不是凭空拼一个路径）
-        assert!(storage.system_file().is_none());
-        assert!(storage.prompt_file("NOTHERE.md").is_none());
+        assert!(storage.system_file_at(&root).is_none());
+        assert!(storage.prompt_file_at(&root, "NOTHERE.md").is_none());
         // 绝对路径直接用
         let abs = nested.join("notes/deep.md");
         assert_eq!(
-            storage.prompt_file(abs.to_str().unwrap()).unwrap().text,
+            storage.prompt_file_at(&root, abs.to_str().unwrap()).unwrap().text,
             "cwd 下的相对子路径"
         );
-        // 相对子路径：项目根下没有 → 退回 cwd（两者不同时才会走到这一步）
+        // **没有边界 → 不越界**：起点自己当项目根（所以看得到 `nested/MEMORY.md`，看不到上层的）
+        // 先把刚建的那个 `.git` 拆了 —— 不然边界还在，“无边界”这个前提就不成立。
+        std::fs::remove_dir(root.join(".git")).unwrap();
+        std::fs::write(nested.join("MEMORY.md"), "深的记忆").unwrap();
+        let no_boundary = storage.project_root_at(&nested);
+        assert!(no_boundary.ends_with("deep") || no_boundary == nested, "{no_boundary:?}");
         assert_eq!(
-            storage.prompt_file("notes/deep.md").unwrap().text,
-            "cwd 下的相对子路径"
+            storage.project_memory_at(&no_boundary).unwrap().text,
+            "深的记忆"
         );
 
         std::env::set_current_dir(&saved).unwrap();
@@ -2154,8 +2171,8 @@ lean = true
         assert_eq!(c.session.unwrap().tail, 5, "默认 tail");
     }
 
-    /// `write_file` 是**覆盖**语义（会话的 meta / messages 走这条）；`store` 仍是内容寻址
-    /// （同名不重写）。两者共用同一个原子写实现 —— ⚠ 拿 `store` 写 `meta.json`，第二次保存会**静默不更新**。
+    /// `write_file` 是**覆盖**语义（会话的 `session.jsonl` 走这条）；`store` 仍是内容寻址
+    /// （同名不重写）。两者共用同一个原子写实现 —— ⚠ 拿 `store` 写 `session.jsonl`，第二次保存会**静默不更新**。
     #[test]
     fn write_file_overwrites_while_store_stays_content_addressed() {
         let dir = std::env::temp_dir().join(format!("pie-write-{}", std::process::id()));

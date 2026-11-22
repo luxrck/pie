@@ -430,7 +430,7 @@ impl Usage {
 /// 会话级用量：token 字段是**最近一次** API 上报的值（**不累计求和**——
 /// 上下文是累积的，最近一次的 `prompt_tokens` 就是当前上下文大小），只有 `calls` 累加。
 ///
-/// 字段名即 `meta.json` 里 `usage` 的形状。
+/// 字段名即 `custom{usage}` 条目（以及老会话 `meta.json` 的 `usage`）的形状。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageTracker {
@@ -715,6 +715,9 @@ pub enum RequestOptions<'a> {
 
 impl RequestOptions<'_> {
     /// 是否流式（`None` = 默认流式）。调用点用它决定「有没有增量事件」那套分支。
+    ///
+    /// 注：`Pie` 这条路**没有**按次覆盖（`Inner::turn` 自己组 `RequestOptions`，
+    /// 用 `Pie::stream` 的值），所以不需要“调用方到底设过没”这个区分。
     pub fn stream(&self) -> bool {
         match self {
             RequestOptions::ChatCompletions { stream, .. } => stream.unwrap_or(true),
@@ -921,21 +924,32 @@ impl LlmClient {
         }
     }
 
-    /// 非流式的一次完整往返：发请求 → 读完整 JSON。**整体**受 `timeout` 限制
-    ///（非流式本来就该在一次时限内完成，没有「长流」这回事）。
+    /// 非流式的一次完整往返：发请求 → 读完整 JSON。
+    ///
+    /// 超时口径与流式**一致**：`timeout` 是「**等不到数据**」的上限（建连 / 等响应头 / 任意两次
+    /// 数据块之间），**不是**整条请求的总时长。以前这里是一个 timeout 包住整次往返，于是
+    /// “服务端还在往里发字节、但总时长过了 60s” 会被误杀（慢链路 / 大 body / 边算边发的后端）。
+    /// 现在进一块就重置一次：只要还在进数据，就不超时。
+    ///
+    /// ⚠ 它治不了“服务端算完才发”（真非流式后端在中途一个字节都没有）—— 那里要开流式，
+    /// 让 reasoning/正文的增量把静默期打散。
     async fn send_json<T>(&self, req: reqwest::RequestBuilder) -> Result<T, LlmError>
     where
         T: serde::de::DeserializeOwned,
     {
-        let fut = async {
-            let resp = req.send().await.map_err(LlmError::Transport)?;
-            let resp = check_status(resp).await?;
-            resp.json::<T>().await.map_err(LlmError::Transport)
-        };
-        match tokio::time::timeout(self.timeout, fut).await {
-            Ok(r) => r,
-            Err(_) => Err(self.timeout_error("响应")),
+        let resp = self.send(req).await?; // 等响应头（含状态码）：一段静默
+        let mut body = Vec::new();
+        let mut chunks = resp.bytes_stream();
+        loop {
+            match tokio::time::timeout(self.timeout, chunks.next()).await {
+                Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+                Ok(Some(Err(e))) => return Err(LlmError::Transport(e)),
+                Ok(None) => break, // body 正常结束
+                Err(_) => return Err(self.timeout_error("响应")),
+            }
         }
+        serde_json::from_slice(&body)
+            .map_err(|e| LlmError::Protocol(format!("响应不是合法 JSON：{e}")))
     }
 
     /// 请求体。`request_options` 是**按次**覆盖（见 [`RequestOptions`]）：
@@ -1031,7 +1045,7 @@ impl LlmClient {
             }
         };
         // 这串重试结束了（成功或放弃）：让界面把那个进度块撤掉（没重试过就是空操作）
-        crate::log::progress_done(what);
+        crate::log::progress_done(what, "");
         result
     }
 
@@ -1327,16 +1341,15 @@ impl LlmClient {
                             .text("expires_after[anchor]", "created_at")
                             .text("expires_after[seconds]", seconds.to_string());
                     }
-                    let resp = self
-                        .http
-                        .post(self.url("files"))
-                        .bearer_auth(&self.api_key)
-                        .multipart(form)
-                        .send()
-                        .await
-                        .map_err(LlmError::Transport)?;
-                    let resp = check_status(resp).await?;
-                    resp.json::<FileObject>().await.map_err(LlmError::Transport)
+                    // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
+                    //（以前是裸 `send()`：连接死了就永远挂着）
+                    self.send_json(
+                        self.http
+                            .post(self.url("files"))
+                            .bearer_auth(&self.api_key)
+                            .multipart(form),
+                    )
+                    .await
                 }
             },
             |attempt, e| default_retry(self.max_retries, attempt, e),
@@ -1353,16 +1366,14 @@ impl LlmClient {
             if let Some(after) = &after {
                 query.push(("after", after.clone()));
             }
-            let resp = self
-                .http
-                .get(self.url("files"))
-                .bearer_auth(&self.api_key)
-                .query(&query)
-                .send()
-                .await
-                .map_err(LlmError::Transport)?;
-            let resp = check_status(resp).await?;
-            let page: FileListPage = resp.json().await.map_err(LlmError::Transport)?;
+            let page: FileListPage = self
+                .send_json(
+                    self.http
+                        .get(self.url("files"))
+                        .bearer_auth(&self.api_key)
+                        .query(&query),
+                )
+                .await?;
             let last = page.data.last().map(|f| f.id.clone());
             out.extend(page.data);
             match (page.has_more, last) {
@@ -1374,14 +1385,13 @@ impl LlmClient {
 
     /// 删除一个上传件（`DELETE /files/{id}`）。
     pub async fn delete_file(&self, id: &str) -> Result<(), LlmError> {
-        let resp = self
-            .http
-            .delete(self.url(&format!("files/{id}")))
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .map_err(LlmError::Transport)?;
-        let _ = check_status(resp).await?;
+        // 只关心状态码（body 不要）：`send` 已经包了“等响应头 + 读错误体”那段的超时
+        self.send(
+            self.http
+                .delete(self.url(&format!("files/{id}")))
+                .bearer_auth(&self.api_key),
+        )
+        .await?;
         Ok(())
     }
 }
