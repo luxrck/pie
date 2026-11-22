@@ -171,9 +171,46 @@ fn main() {
     // 链接期就把 tokio 那句调用接过去了（见该模块注释），没有初始化步骤、也没有顺序要求。
 
     let cli = Cli::parse();
+    init_tracing(&cli);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = rt.block_on(run(cli));
     std::process::exit(code);
+}
+
+/// `PIE_LOG=pie::spawn=debug pie …`：把库里的 `tracing` 事件打到 stderr。
+///
+/// 三条约定：
+///   1. **不设 `PIE_LOG` 就什么都不装**（默认零输出、零开销）；
+///   2. **TUI 形态下不装**：那是 raw mode + alternate screen，往 stderr 写字节会砸坏屏幕
+///      （要调试 TUI 就用 `--no-tui` 的一次性形态跑同一条任务）；
+///   3. 库只发事件，装 subscriber 是应用的事（`pie` 作为库被别的程序用时同理）。
+fn init_tracing(cli: &Cli) {
+    let Ok(spec) = std::env::var("PIE_LOG") else {
+        return;
+    };
+    if spec.trim().is_empty() {
+        return;
+    }
+    // 交互式 TUI 会把 stderr 当画布用 → 不装。判据与 `run()` 里进 TUI 的那条一致
+    // （没有任务 + 没有维护类子命令 + stdin 是 tty）。
+    let tui = cli.task.is_empty()
+        && cli.command.is_none()
+        && !cli.models
+        && std::io::stdin().is_terminal();
+    if tui {
+        eprintln!("[pie] TUI 形态下不装 PIE_LOG 的 subscriber（要调试就用 --task/-p）");
+        return;
+    }
+    let filter = tracing_subscriber::EnvFilter::try_new(spec.trim())
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        // 重定向到文件时别塞 ANSI（默认是“总是带上”）
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_target(true)
+        .compact()
+        .try_init();
 }
 
 async fn run(cli: Cli) -> i32 {
@@ -203,6 +240,11 @@ async fn run(cli: Cli) -> i32 {
     // 首次运行写入全局记忆的种子文件（已存在则跳过）：它会被拼进 system prompt，
     // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`config.storage`）。
     config.storage.ensure_global_memory();
+
+    // **工作区（项目根）**：CLI 的语义就是“我在这个目录里干活” → 从 cwd 往上找边界（`.git`/`.pie`）。
+    // SDK 不走这条：`Pie::new()` 的 workspace 是 `None`（只全局记忆），`Pie::at(ws)` 才显式给。
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    config.workspace = Some(config.storage.project_root_at(&cwd));
 
     // 一次性覆盖（`-m` / `-t` / `--reserved-tokens` …）——只改内存里的 config，不写回文件
     if let Err(e) = apply_overrides(&mut config, &cli) {
@@ -244,7 +286,7 @@ async fn run(cli: Cli) -> i32 {
     // 两个**按次**的执行旋钮（不在配置里）：
     // `--max-steps` / `--no-stream` 直接传给每个回合（含 TUI 里的回合）。
     let max_steps = cli.max_steps;
-    let stream = cli.no_stream.then_some(false);
+    let stream = Some(!cli.no_stream); // CLI / TUI 默认流式（要看增量；SDK 默认不流式）
 
     // 客户端与工具集（TUI / 会话 / 一次性三种模式共用；`--tools` 裁出来的工具集就从这里进）
     let client = match LlmClient::new(&config) {
@@ -585,7 +627,7 @@ fn result_text(
             .to_string(),
         ),
         Mode::Transcript => {
-            let value = serde_json::to_value(session.full_history()).unwrap_or(Value::Null);
+            let value = serde_json::to_value(session.history()).unwrap_or(Value::Null);
             Some(context::pretty_indent1(&value))
         }
     }
@@ -923,50 +965,59 @@ fn files_client(config: &config::Config) -> Result<LlmClient, String> {
     LlmClient::new(config).map_err(|e| e.to_string())
 }
 
-/// 打开会话：`--resume` 恢复最近的；`--session <id|路径>` 已存在则载入、否则新建。
+/// 打开会话：`--resume` 恢复最近的；`--session <名字|路径>` 已存在则载入、否则新建。
 fn open_session(
     config: &config::Config,
     resume: bool,
-    id: Option<&str>,
+    raw: Option<&str>,
     llm: LlmClient,
     registry: Registry,
 ) -> Result<Session, String> {
+    // `-r`（无参）：挑当前目录最近的会话（子会话不参与）—— 这条策略在 `cli`，`Session` 只负责 `load`
     if resume {
-        let s = Session::resume(config, llm, registry)?;
-        return Ok(s);
+        let cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.display().to_string());
+        let path = cli::latest_session(&config.storage.sessions(), cwd.as_deref()).ok_or_else(|| {
+            format!("{} 中没有历史会话", config.storage.sessions().display())
+        })?;
+        return Session::load(&path, config, llm, registry);
     }
-    // `-s <会话目录>/messages.jsonl` → 取父目录（方便从目录里点文件）
-    let id = id.map(|raw| {
+    // `-s` 的解析（CLI 的规则，文档见 `docs/session-storage.md`）：
+    //   `<……>/messages.jsonl` → 取父目录（方便从目录里点文件）
+    //   已存在的路径 / 绝对路径 / 带分隔符 → 原样
+    //   其他（纯名字） → `<数据根>/sessions/<名字>`
+    let dir = raw.map(|raw| {
         let p = std::path::Path::new(raw);
         if p.file_name().is_some_and(|n| n == "messages.jsonl") {
-            p.parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_else(|| raw.to_string())
-        } else {
-            raw.to_string()
+            return p.parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| p.to_path_buf());
         }
+        if p.exists() || p.is_absolute() || p.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
+            return p.to_path_buf();
+        }
+        config.storage.session_dir(raw)
     });
-    // 已存在 → 载入它。路径先算出来，同一个 `llm` / `registry` 直接交给 `load`
-    //（`Session` 带 `Drop`，不能再建个壳再把字段拆出来复用）。
-    let path = Session::path_for(config, id.as_deref());
-    if path.exists() {
-        // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
-        // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
-        if path.is_file() {
-            return Err(format!(
-                "{} 是旧格式的会话文件，本版本不再支持（会话现在是一个目录；升级前备份或清空 sessions/）",
-                path.display()
-            ));
-        }
-        let mut session = Session::load(&path, config, llm, registry)?;
-        // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
-        // 这条永远进不了 `-r`（`latest_in` 跳过有 `parent` 的）。
-        if session.parent.take().is_some() {
-            pie::log::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
-        }
-        return Ok(session);
+    let Some(path) = &dir else {
+        return Ok(Session::new(config, None, llm, registry));
+    };
+    // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
+    // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
+    if path.is_file() {
+        return Err(format!(
+            "{} 是旧格式的会话文件，本版本不再支持（会话现在是一个目录；升级前备份或清空 sessions/）",
+            path.display()
+        ));
     }
-    Ok(Session::new(config, id.as_deref(), llm, registry))
+    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Session::open` 里（它会先查撞车）。
+    let mut session = Session::open(path, config, llm, registry)?;
+    // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
+    // 这条永远进不了 `-r`（`latest_session` 跳过有 `parent` 的）。
+    if session.parent.take().is_some() {
+        pie::log::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
+    }
+    Ok(session)
 }
 
 async fn list_models(config: &config::Config) -> i32 {

@@ -270,9 +270,9 @@ impl App {
         // resume 的历史：把已有对话回放进消息流**与 REPL 画布**（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // （画布的图靠 `state.repl.images` 认回来，见 `Repl::from_messages`。）
-        let history = session.full_history();
+        let history = session.history();
         let cells = Cell::from_messages(&history);
-        let images = session.state.repl().images();
+        let images = session.state.tool_states().canvas_images("repl");
         let repl = Repl::from_messages(&history, &images).with_picker(picker);
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
@@ -1023,7 +1023,10 @@ impl App {
                     self.with_session("当前模型", |s| s.config.model.clone());
                 } else {
                     let name = arg.to_string();
-                    self.with_session_mut("切换模型", move |s| s.set_model(&name));
+                    self.with_session_mut("切换模型", move |s| {
+                        s.model(&name);
+                        format!("已切到 {}（仅本会话；默认模型见配置文件）", s.config.model)
+                    });
                 }
             }
             "thinking" => {
@@ -1032,7 +1035,11 @@ impl App {
                 } else {
                     let level = arg.to_string();
                     self.with_session_mut("切换思考深度", move |s| {
-                        s.set_reasoning_effort(&level)
+                        s.reasoning_effort(&level);
+                        match s.config.normalized_reasoning_effort() {
+                            Some(l) => format!("思考深度 = {l}（仅本会话；默认值见配置文件）"),
+                            None => "思考已关闭（仅本会话；默认值见配置文件）".to_string(),
+                        }
                     });
                 }
             }
@@ -1091,8 +1098,8 @@ impl App {
 
     /// `/cd <路径>`：切工作目录（进程级 `set_current_dir`）。
     ///
-    /// 数据目录跟着重解析（`PIE_HOME` 优先 → 新 cwd 下的 `.pie` → `~/.pie`）——切到带 `.pie` 的
-    /// 项目目录后，压缩落盘 / 图片副本 / 会话列表都落在那儿（与 CLI 的 `--cwd` 同一个口径）。
+    /// 数据目录**不动**（启动时定死）。项目提示词（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md`）也不跟着切：
+    /// 工作区是**启动时**解析出来的（`config.workspace`），要换就重启 `pie`。
     ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
     /// 由 `Session::aturn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
@@ -1111,7 +1118,11 @@ impl App {
             return;
         }
         let cwd = std::env::current_dir().unwrap_or(target);
-        let mut text = format!("已切换工作目录：{}", cwd.display());
+        let mut text = format!(
+            "已切换工作目录：{}（项目提示词 / MEMORY.md 仍按启动时的工作区 {}；重启 `pie` 才会换）",
+            cwd.display(),
+            self.storage.project_root_at(&cwd).display()
+        );
         // 数据根**不动**（启动时定死）。但新目录若带 `.pie/`，用户很可能以为切过去了 → 说明白。
         let local = cwd.join(".pie");
         if local.is_dir() && local != self.storage.root {
@@ -1473,7 +1484,7 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let mut guard = session.lock().await;
-            if let Ok(models) = guard.fetch_models().await {
+            if let Ok(models) = guard.models().await {
                 let _ = tx.send(UiEvent::Models(models));
             }
         });
@@ -1752,7 +1763,7 @@ impl App {
             self.cancel.cancel();
         }
         let locked = tokio::time::timeout(Duration::from_secs(5), self.session.lock()).await;
-        let Ok(guard) = locked else {
+        let Ok(mut guard) = locked else {
             return Some("[session] 回合仍在进行，跳过保存".to_string());
         };
         if let Err(e) = guard.save() {

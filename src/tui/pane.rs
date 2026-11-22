@@ -236,23 +236,9 @@ pub fn fmt_duration(d: Duration) -> String {
     }
 }
 
-/// 工具调用的一行摘要：从参数 JSON 里抠出最有信息量的那个字段（`read`/`writ`/`edit` 取
-/// `path`、`bash` 取 `command`、`repl` 取 `code`）。
-///
-/// 只有这三个键可达 —— 内置工具的字符串参数就 `path` / `command` / `code` / `content` /
-/// `edits`（`content` 是正文、`edits` 是数组，都不适合当摘要），没有哪些工具用 `file_path` /
-/// `pattern` / `query` 这类键。以后加新工具再往这里补它的键。
-pub fn tool_summary(arguments: &str) -> String {
-    const KEYS: [&str; 3] = ["path", "command", "code"];
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
-        for key in KEYS {
-            if let Some(v) = value.get(key).and_then(|v| v.as_str()) {
-                return one_line(v, 240);
-            }
-        }
-    }
-    one_line(arguments, 240)
-}
+/// 工具调用的一行摘要 —— 实现在 [`crate::tools::tool_summary`]（chat 进度行也要用，`tui` 带 feature gate，
+/// 所以那个函数住 core）。这里再导出一篇，TUI 内部照旧 `tool_summary(..)` 直接叫。
+pub use crate::tools::tool_summary;
 
 /// 实时事件的工具状态：直接用事件里的结构化 `status`（不再嗅文本）。
 pub fn tool_status_flagged(status: crate::tools::Status) -> Status {
@@ -277,24 +263,6 @@ pub fn tool_status(content: &str) -> Status {
         }
         line if line.starts_with("[工具错误]") => Status::Fail,
         _ => Status::Ok,
-    }
-}
-
-fn one_line(text: &str, max: usize) -> String {
-    let flattened: String = text
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if flattened.chars().count() > max {
-        format!("{}…", flattened.chars().take(max).collect::<String>())
-    } else {
-        flattened
     }
 }
 
