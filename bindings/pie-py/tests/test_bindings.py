@@ -167,6 +167,12 @@ class _Handler(BaseHTTPRequestHandler):
                     {"usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}},
                 )
 
+        # `server.reasoning = "…"` → 先推一段 reasoning 增量（deepseek 思考时会这样），再讲正文
+        if getattr(self.server, "reasoning", None):
+            chunks = (
+                {"choices": [{"delta": {"reasoning_content": self.server.reasoning}}]},  # type: ignore[attr-defined]
+            ) + tuple(chunks)
+
         # 非流式（`turn(stream=False)`）→ 一次性 JSON；与上面的 SSE 路线同一份内容
         if not request.get("stream"):
             body = json.dumps(
@@ -187,19 +193,30 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                 }
             ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._respond(body, "application/json")
             return
 
-        payload = _sse(*chunks)
+        self._respond(_sse(*chunks), "text/event-stream")
+
+    def _respond(self, body: bytes, content_type: str) -> None:
+        """把 body 发回去。`server.body_chunk_delay > 0` 时**分 5 块慢写**——给「非流式的 timeout
+        该是静默期、不是总时长」那条用例用。"""
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(payload)
+        delay = getattr(self.server, "body_chunk_delay", 0.0)  # type: ignore[attr-defined]
+        if not delay:
+            self.wfile.write(body)
+            return
+        step = max(1, len(body) // 5)
+        for i in range(0, len(body), step):
+            try:
+                self.wfile.write(body[i : i + step])
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return  # 客户端已经超时走人（就是那条反例）
+            time.sleep(delay)
 
 
 @pytest.fixture()
@@ -207,6 +224,8 @@ def fake_llm():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.requests = []  # type: ignore[attr-defined]
     server.delay = 0.0  # type: ignore[attr-defined]
+    server.body_chunk_delay = 0.0  # type: ignore[attr-defined]  # >0 = 分 5 块慢写 body
+    server.reasoning = None  # type: ignore[attr-defined]  # 置上就在正文前先推一段 reasoning 增量
     server.answer = None  # type: ignore[attr-defined]  # 置上就不看历史、直接回这一句
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -270,6 +289,51 @@ def test_fetch_balance_returns_the_documented_shape(env):
     server.balance_ok = False
     with pytest.raises(pie.LlmError):
         llm.fetch_balance()
+
+
+def test_nonstream_timeout_is_a_silence_window_not_a_total_budget(env):
+    """非流式的 `timeout_seconds` 是「**等不到数据**」的上限，不是整条请求的总时长。
+
+    回退过：`send_json` 用一个 `timeout` 包住整次往返，于是 body 还在往里进（每块间隔
+    远小于 timeout）也会因为**总时长**过了就被砍。
+    """
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    cfg.timeout_seconds = 1.0  # 比整次往返短
+    cfg.max_retries = 0
+    # ⚠ 客户端是在 fixture 里按**当时**的 cfg 建的 → 改完 cfg 要重新建一个才吃到新 timeout
+    llm = pie.LlmClient(cfg)
+    # ⚠ SDK 默认已经改成流式了 → 要测非流式这条路，得显式 `stream=False`
+    session = pie.Session.ephemeral(cfg, llm, tools)
+
+    # 5 块 × 0.3s ≈ 1.2s > timeout，但每块之间只静默 0.3s → 应当成功
+    server.body_chunk_delay = 0.3
+    assert session.turn("hi", stream=False) == "ok"
+
+    # 真的卡住（一块与下一块之间静默 > timeout）→ 还是要报超时
+    server.body_chunk_delay = 2.0
+    with pytest.raises(pie.LlmError) as err:
+        session.turn("hi", stream=False)
+    assert "超时" in str(err.value), err.value
+
+
+def test_stream_timeout_resets_on_every_delta(env):
+    """流式：服务端**分批**推 reasoning / 正文 → 每来一块就重置静默计时，总时长超过 timeout 也不算超时。
+
+    （用户的原话：真在服务端闷头思考超时了没得说；但“分批回 reasoning 片段却没重置”就是我们的错。）
+    """
+    import time
+
+    cfg, _, _, server = env
+    server.answer = "ok"
+    server.reasoning = "先想一想…"  # 正文之前先来一段 reasoning 增量
+    cfg.timeout_seconds = 1.0  # 比整条流的总时长短
+    cfg.max_retries = 0
+    server.body_chunk_delay = 0.3  # SSE body 分 5 块慢写：总 ~1.5s > timeout，但块间只 0.3s
+
+    started = time.time()
+    assert pie.run("hi", config=cfg) == "ok"  # 模块级 `run` 走流式
+    assert time.time() - started > cfg.timeout_seconds, "这个用例要真的比 timeout 慢才有意义"
 
 
 def test_turn_runs_tool_and_streams_events(env):
@@ -377,7 +441,7 @@ def test_ephemeral_session_never_touches_disk(env, tmp_path):
     assert not sessions_dir.exists() or not any(sessions_dir.iterdir())
 
     # 落盘会话则真的写文件，且能被 load 回来
-    saved = pie.Session.new(cfg, llm, tools, id="bindings-test")
+    saved = pie.Session.new(cfg, llm, tools, dir=pie.session_dir("bindings-test"))
     saved.turn("打个招呼")
     saved.save()
     assert Path(saved.path).exists()
@@ -517,7 +581,7 @@ def test_stop_from_another_thread_aborts_the_turn(env):
 
 
 def test_on_subscribes_across_turns(env, tmp_path):
-    """`session.on(kind, cb)` 是**跨回合**订阅：`set_model` / `clear_window` 这些回合**之外**的动作也收得到。
+    """`session.on(kind, cb)` 是**跨回合**订阅：`model` / `clear_window` 这些回合**之外**的动作也收得到。
 
     对比 `turn(on_event=…)`：那个只在这一次回合有效（监听者随回合结束一起注销）。
     """
@@ -530,7 +594,7 @@ def test_on_subscribes_across_turns(env, tmp_path):
     assert sub.closed is False
 
     # ① 回合**之外**的动作 —— `on_event=` 收不到，`on` 收得到
-    session.set_model("deepseek-v4-pro")
+    session.model("deepseek-v4-pro")
     assert [e["type"] for e in seen] == ["model_changed"], seen
     assert seen[0]["previous"] == "test-model"
     assert seen[0]["current"] == "deepseek-v4-pro"
@@ -554,15 +618,15 @@ def test_on_subscribes_across_turns(env, tmp_path):
     before = len(seen)
     sub.close()
     assert sub.closed is True
-    session.set_model("m2")
+    session.model("m2")
     assert len(seen) == before, "close() 之后不该再有事件"
 
     # ④ **丢掉引用**也等于退订（CPython 引用计数即时回收 → Rust 侧 Subscription drop）
     keep = session.on("*", seen.append)
-    session.set_model("m3")
+    session.model("m3")
     assert len(seen) == before + 1
     del keep
-    session.set_model("m4")
+    session.model("m4")
     assert len(seen) == before + 1, "丢掉 Subscription 之后不该再有事件"
 
 
@@ -627,7 +691,7 @@ def test_list_sessions_returns_cli_shaped_dicts(env):
     before = pie.list_sessions()
     assert isinstance(before, list)
 
-    saved = pie.Session.new(cfg, llm, tools, id="list-me")
+    saved = pie.Session.new(cfg, llm, tools, dir=pie.session_dir("list-me"))
     saved.turn("记一笔")
     saved.save()
 
@@ -668,7 +732,7 @@ def test_config_to_dict_and_update_round_trip(tmp_path, monkeypatch):
 
 
 def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch):
-    """`clear_window()` 归档；`set_model` / `set_reasoning_effort` **只改本会话**（不写回配置文件）。"""
+    """`clear_window()` 归档；`model` / `reasoning_effort` **只改本会话**（不写回配置文件）。"""
     cfg, llm, tools, _ = env
     cfg.config_file = str(tmp_path / "cfg.toml")  # 别写到用户真实的配置
     session = pie.Session.ephemeral(cfg, llm, tools)
@@ -676,17 +740,16 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
 
     assert session.clear_window() == 1, "首个窗口块"
     assert len(session.messages) == 2, "system + 窗口摘要"
-    # 归档不丢信息：full_history 能展开回原文
-    roles = [m["role"] for m in session.full_history]
+    # 归档不丢信息：history 能展开回原文
+    roles = [m["role"] for m in session.history]
     assert roles[:3] == ["system", "user", "assistant"], roles
 
-    note = session.set_model("deepseek-v4-pro")
-    assert "仅本会话" in note, note
+    session.model("deepseek-v4-pro")
     assert session.config.model == "deepseek-v4-pro", "会话内配置跟着改"
-    # 2026-11 起 `/model` / `set_model` **不写回配置文件**（只影响本会话）→ 文件不该被创建/改写
+    # 2026-11 起 `/model` / `model()` **不写回配置文件**（只影响本会话）→ 文件不该被创建/改写
     assert not Path(cfg.config_file).exists(), "不该写回配置文件"
     assert cfg.model == "test-model", "传给 Session 的那个 cfg 是副本，不会跟着变"
-    session.set_reasoning_effort("low")
+    session.reasoning_effort("low")
     assert session.config.reasoning_effort == "low"
 
 
@@ -815,7 +878,6 @@ def test_stub_covers_every_exported_name():
         "ProgressBar",
         "ProgressState",
         "Stats",
-        "agent",
         "batch",
     }
     assert set(pie.__all__) - python_layer <= declared, set(pie.__all__) - python_layer - declared
@@ -832,8 +894,16 @@ def test_stub_declares_every_public_attribute():
         cls = getattr(pie, name, None)
         if not isinstance(cls, type) or issubclass(cls, BaseException):
             continue  # 异常类只查「存根里有这个名字」（继承来的 args 之类不用写）
-        if name in {"Tool", "Batch", "Ctx", "Item", "ProgressBar", "ProgressState", "Stats"}:
-            continue  # 绑定自带纯 Python 层（`pie/_tool.py` / `pie/_batch.py`），存根不管它们
+        if name in {
+            "Tool",
+            "Batch",
+            "Ctx",
+            "Item",
+            "ProgressBar",
+            "ProgressState",
+            "Stats",
+        }:
+            continue  # 绑定自带纯 Python 层（`_tool.py` / `_batch.py`），存根不管它们
         node = classes[name]
         declared = set()
         for item in node.body:
@@ -1205,53 +1275,33 @@ def test_register_rejects_tools_that_want_a_session_proxy(env):
     assert "SessionProxy" in str(err.value)
 
 
-# ---------------------------------------------------------------- Batch SDK：agent
+# ---------------------------------------------------------------- 扇出（= Rust `Pie::spawn`）
 
 
-def test_agent_talks_to_the_fake_server_and_keeps_history(env):
-    """`pie.Agent.run`：真跑一个回合（走假端点），同一 agent 连着跑两次历史累积。"""
-    import asyncio
-
-    cfg, _, tools, server = env
-    server.answer = "第一答复"
-    agent = pie.Pie(config=cfg).agent(persist="runs/agent-1", max_steps=4, tools=tools)
-
-    async def run() -> tuple[str, str]:
-        first = await agent.run("第一问")
-        server.answer = "第二答复"
-        second = await agent.run("第二问")
-        return first, second
-
-    assert asyncio.run(run()) == ("第一答复", "第二答复")
-    assert agent.steps() >= 2, "两次 run，步数累加"
-    assert agent.session_id() == "agent-1"
-    assert agent.persist_dir().endswith("runs/agent-1"), agent.persist_dir()
-    assert agent.usage()["calls"] >= 2
-
-
-def test_batch_agents_run_a_real_turn_each(env, tmp_path):
-    """`Batch.agents(工厂)` + `cx.agent().run(...)`：每条一条会话，`meta["session"]` 指向它。"""
+def test_spawn_runs_a_real_turn_each(env, tmp_path):
+    """`p.spawn(..)` 直接转发核心库：每条一个会话、各自真跑一回合。"""
     import asyncio
 
     cfg, _, tools, server = env
     server.answer = "ok"
-    p = pie.Pie(config=cfg)
-    src = tmp_path / "in.jsonl"
-    src.write_text(
-        '{"id": "a", "text": "A"}\n{"id": "b", "text": "B"}\n', encoding="utf-8"
-    )
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main"))
+    scenes = [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]
+
+    async def one(child, it):
+        return (await child.chat(f"打个招呼：{it['data']['text']}"))["text"]
 
     async def run():
-        return await (
-            pie.batch(str(src), pie=p, id="id")
-            .concurrency(2)
-            .agents(lambda it: p.agent(persist=f"runs/{it.id}", tools=tools))
-            .map(lambda cx, it: cx.agent().run("打个招呼"))
-            .collect()
-        )
+        return await p.spawn(scenes, id="id").each(one).concurrency(2).tools(tools).collect()
 
     rows = asyncio.run(run())
-    assert [r.data for r in rows] == ["ok", "ok"]
-    assert rows[0].id == "a" and rows[1].id == "b"
-    dirs = [r.meta.get("session") for r in rows]
-    assert dirs[0].endswith("runs/a") and dirs[1].endswith("runs/b"), dirs
+    assert [r.text for r in rows] == ["ok", "ok"]
+    assert [r.key for r in rows] == ["a", "b"]
+    assert len({r.session_dir for r in rows}) == 2, "每条一个落盘子会话"
+
+
+def test_cancelled_reflects_cancel() -> None:
+    """`p.cancelled()` 跟着 `p.cancel()` 走（Python 侧循环判停用）。"""
+    p = pie.Pie()
+    assert p.cancelled() is False
+    p.cancel()
+    assert p.cancelled() is True

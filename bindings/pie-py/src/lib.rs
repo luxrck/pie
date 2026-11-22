@@ -12,7 +12,9 @@
 //!      → 抛 `RuntimeError("session 正忙")`，避免回调里回头调同一个 session 造成死锁。
 
 mod batch;
+mod chat;
 mod config;
+mod flow;
 mod llm;
 mod session;
 mod tools;
@@ -379,6 +381,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySubscription>()?;
 
     batch::register(m)?;
+    flow::register(m)?;
 
     m.add("PieError", py.get_type::<PieError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;

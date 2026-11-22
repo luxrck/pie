@@ -145,21 +145,22 @@ impl PySession {
 
 #[pymethods]
 impl PySession {
-    /// 新建会话：`id` 给纯名字 → `~/.pie/sessions/<id>/`（带目录 / 绝对路径则原样）。
+    /// 新建会话：`dir` 给了就落在那儿（**原样**）；`None` → `<数据根>/sessions/chat-<时间戳>`。
+    /// 想要 `<数据根>/sessions/<名字>` 就传 `pie.session_dir("名字")`。
     ///
-    /// `parent` 给父会话 id → 写进 `meta.parent`：`sessions -l` 与 `-r` 会跳过它
+    /// `parent` 给父会话 id → 写进 `header.parent`：`sessions -l` 与 `-r` 会跳过它
     /// （工具开的**子会话**与主会话平级，但不该抢 `-r`、也不该出现在列表里）。
     #[staticmethod]
-    #[pyo3(signature = (config, llm, tools, id=None, parent=None))]
+    #[pyo3(signature = (config, llm, tools, dir=None, parent=None))]
     fn new(
         config: &PyConfig,
         llm: &PyLlmClient,
         tools: &PyRegistry,
-        id: Option<&str>,
+        dir: Option<std::path::PathBuf>,
         parent: Option<&str>,
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let mut session = CoreSession::new(&core_config, id, llm, tools);
+        let mut session = CoreSession::new(&core_config, dir.as_deref(), llm, tools);
         session.parent = parent.map(str::to_string);
         Self::wrap(session)
     }
@@ -185,11 +186,16 @@ impl PySession {
             .map_err(pie_error)
     }
 
-    /// 恢复最近的会话（同工作目录优先）——与 CLI 的 `-r` 同款。
+    /// **打开一个会话目录**（= Rust `Session::open`）：已有会话就载入，没有就新建。
     #[staticmethod]
-    fn resume(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> PyResult<Self> {
+    fn open(
+        path: &str,
+        config: &PyConfig,
+        llm: &PyLlmClient,
+        tools: &PyRegistry,
+    ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        CoreSession::resume(&core_config, llm, tools)
+        CoreSession::open(Path::new(path), &core_config, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -210,9 +216,9 @@ impl PySession {
 
     /// 完整转录：把压缩指针（工具级落盘全文、轮次级/会话级摘要）展开成原始消息。
     #[getter]
-    fn full_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.full_history())
+        crate::to_py(py, &guard.history())
     }
 
     /// 用量（`prompt_tokens` / `completion_tokens` / `calls` …；token 是最近一次上报值，`calls` 累加）。
@@ -243,7 +249,7 @@ impl PySession {
     }
 
     /// `/clear`：把当前窗口归档成**窗口块**（`~/.pie/windows/`）后开新窗口，
-    /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`full_history` 能展开）。
+    /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`history` 能展开）。
     fn clear_window(&self) -> PyResult<usize> {
         Ok(self.lock()?.clear_window()?)
     }
@@ -251,7 +257,7 @@ impl PySession {
     /// 当前配置的**快照**（`pie.Config`）。
     ///
     /// ⚠ 是副本：改它**不影响**会话（会话持有自己那份）。要改会话的配置用
-    /// `set_model()` / `set_reasoning_effort()`，或建会话时把配置传进去。
+    /// `model()` / `reasoning_effort()`，或建会话时把配置传进去。
     #[getter]
     fn config(&self) -> PyResult<crate::config::PyConfig> {
         Ok(crate::config::PyConfig {
@@ -259,17 +265,16 @@ impl PySession {
         })
     }
 
-    /// 切模型：改配置 + 同步客户端实例 + **写回配置文件**；返回一句提示。
-    ///
-    /// ⚠ 会写盘（写到 `Config.config_file`，没设就落 `~/.pie/config.toml`）。
-    fn set_model(&self, name: &str) -> PyResult<String> {
-        Ok(self.lock()?.set_model(name))
+    /// 切模型：改这份会话的配置 + 同步客户端实例（**不写配置文件**）。
+    fn model(&self, name: &str) -> PyResult<()> {
+        self.lock()?.model(name);
+        Ok(())
     }
 
-    /// 切思考深度（`level` 与 `Config.reasoning_effort` 同口径：`none`/`low`/`high`/`max`…）；
-    /// 同样会写回配置文件。返回一句提示。
-    fn set_reasoning_effort(&self, level: &str) -> PyResult<String> {
-        Ok(self.lock()?.set_reasoning_effort(level))
+    /// 切思考深度（`level` 与 `Config.reasoning_effort` 同口径：`none`/`low`/`high`/`max`…；**不写配置文件**）。
+    fn reasoning_effort(&self, level: &str) -> PyResult<()> {
+        self.lock()?.reasoning_effort(level);
+        Ok(())
     }
 
     /// 追加一条 **assistant** 消息（纯文本、无工具调用）——给嵌入方补历史用。
@@ -354,7 +359,7 @@ impl PySession {
     /// `[策略拒绝] <理由>`）。回调抛异常 / 返回别的东西 = 当通过（打 traceback）。
     ///
     /// 与 `turn(on_event=…)` 的区别：那个只在**这一次回合**有效；`on` 一直有效，直到你把返回的
-    /// [`Subscription`] 丢掉（或 `.close()`）—— 所以 `set_model(..)` / `clear_window()` 这些
+    /// [`Subscription`] 丢掉（或 `.close()`）—— 所以 `model(..)` / `clear_window()` 这些
     /// **回合之外**的动作也能收到。
     ///
     /// ⚠ **必须留着返回值**：`session.on(cb)` 的返回值被回收 = 自动退订（`session.on(cb);` 这种

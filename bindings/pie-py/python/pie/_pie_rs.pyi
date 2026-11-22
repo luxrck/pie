@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 
 from ._tool import Tool
+from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 __all__ = [
@@ -21,15 +22,15 @@ __all__ = [
     "Session",
     "ToolError",
     "Registry",
-    "Agent",
+    "Chat",
+    "ChildOutcome",
+    "Spawn",
+    "Ledger",
     "ExactDeduper",
     "Llm",
     "MinhashDeduper",
     "Pie",
     "SimhashDeduper",
-    "read_ids",
-    "read_jsonl",
-    "simhash",
     "arun",
     "list_sessions",
     "session_dir",
@@ -257,7 +258,7 @@ class LlmClient:
     def __init__(self, config: Config) -> None: ...
 
     model: str
-    """当前模型 id（`Session.set_model()` 会同步它）。"""
+    """当前模型 id（`Session.model()` 会同步它）。"""
 
     @staticmethod
     def model_supports_files(model: str) -> bool:
@@ -348,12 +349,15 @@ class Session:
         config: Config,
         llm: LlmClient,
         tools: Registry,
-        id: str | None = ...,
+        dir: Path | str | None = ...,
         parent: str | None = ...,
     ) -> Session:
         """新建会话（落盘，`save()` 时写文件）。
 
-        `parent` 给父会话 id → 写进 `meta.parent`：`sessions -l` 与 `-r` 会跳过它
+        `dir` 给了就**原样**用那个目录；`None` → `<数据根>/sessions/chat-<时间戳>`。
+        要 `<数据根>/sessions/<名字>` 就传 `pie.session_dir("名字")`。
+
+        `parent` 给父会话 id → 写进 `header.parent`：`sessions -l` 与 `-r` 会跳过它
         （工具开的**子会话**与主会话平级，但不抢 `-r`、不进列表）。
         """
 
@@ -366,12 +370,13 @@ class Session:
         """从会话**目录**恢复（`<数据根>/sessions/<id>/`）。"""
 
     @staticmethod
-    def resume(config: Config, llm: LlmClient, tools: Registry) -> Session: ...
+    def open(path: str, config: Config, llm: LlmClient, tools: Registry) -> Session:
+        """打开一个会话目录（= Rust `Session::open`）：已有会话就载入，没有就新建。"""
 
     path: str
     """会话**目录**（`<数据根>/sessions/<id>/`）；首次 `save()` 之前不一定存在。"""
     messages: list[Message]
-    full_history: list[Message]
+    history: list[Message]
     """把压缩指针展开成完整转录（调试视图）。"""
     api_messages: list[Message]
     """**API 形状**的消息（去掉压缩元数据）——存档 / 喂给别的模型用。"""
@@ -399,11 +404,11 @@ class Session:
         """把当前窗口归档成窗口块后开新窗口；返回手上的窗口块总数。"""
 
     def compact(self, mode: str) -> CompactStats: ...
-    def set_model(self, name: str) -> str:
-        """改模型 + 同步客户端 + 写回配置文件（返回提示）。"""
+    def model(self, name: str) -> None:
+        """改这份会话的模型 + 同步客户端（**不写配置文件**）。"""
 
-    def set_reasoning_effort(self, level: str) -> str:
-        """改思考深度 + 写回配置文件（返回提示）。"""
+    def reasoning_effort(self, level: str) -> None:
+        """改这份会话的思考深度（**不写配置文件**）。"""
 
     def stop(self) -> bool:
         """停住正在跑的回合；返回是否确实发过信号。"""
@@ -412,7 +417,7 @@ class Session:
         """**跨回合订阅**本会话的事件：`callback(event: dict)`，形状与 `turn(on_event=…)` 同一套。
 
         与 `turn(on_event=…)` 的区别：那个只管**这一次**回合；`on` 一直有效，直到丢掉返回的
-        `Subscription`（或 `.close()`）—— 所以 `set_model()` / `clear_window()` 这些**回合之外**
+        `Subscription`（或 `.close()`）—— 所以 `model()` / `clear_window()` 这些**回合之外**
         的动作也能收到。
 
         ⚠ 回调跑在**发事件那条线程**上（回合期间是 Rust 侧的 worker 线程）：回调里别阻塞、
@@ -531,48 +536,178 @@ def allm(
 
 def version() -> str: ...
 
+# ---------------------------------------------------------------- Chat（对话流）
+
+class Chat:
+    """一条对话流：惰性，`await`（或 `.run()`）才真跑。
+
+    ```python
+    out = await p.chat("a").chat("b")                      # 两个回合
+    out = await p.chat("扩场景").until(lambda t: "已无新增" in t).max_turns(6)   # until = 重复最后一步
+    ```
+    """
+
+    def chat(self, text: str) -> Chat: ...
+    def then(self, f: Callable[[str], str]) -> Chat: ...
+    def until(self, cond: str | Callable[[str], bool]) -> Chat:
+        """重复最后一步，直到命中。`str` = **子串匹配**本轮答复；`callable(last) -> bool` = 自定义。
+
+        必须配 `.max_turns(n)`（否则一定死循环）。判据跑在 Rust 的循环里，但执行的是 Python 代码
+        ——所以照样能读盘（jsonl / 计数）。
+        """
+    def max_turns(self, n: int) -> Chat: ...
+    def on_turn(self, f: Callable[[int, str], Any]) -> Chat: ...
+    def run(self) -> Coroutine[Any, Any, dict[str, Any]]: ...
+    def __await__(self) -> Any: ...
+
 # ---------------------------------------------------------------- Batch SDK
 
 class Pie:
     """一套配置 + 共享资源的根（`llm()` / 取消 / 记账都从它派生）。"""
 
     def __init__(self, config: Config | None = ...) -> None: ...
-    @staticmethod
-    def load(path: str) -> Pie: ...
     def model(self, id: str) -> Pie: ...
     def reasoning_effort(self, level: str) -> Pie: ...
     def cache(self, kind: Literal["off", "storage"] | str) -> Pie: ...
+    def tools(self, tools: str | Registry) -> Pie: ...
+    def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
+    def steps(self) -> int: ...
+    def brief(self, max_chars: int) -> Coroutine[Any, Any, str]: ...
+    def chat(self, text: str) -> "Chat": ...
+    def spawn(self, items: Sequence[Any], id: str | None = ...) -> "Spawn":
+        """扇出一批子任务（= Rust `Pie::spawn`）：`await p.spawn(items, id="id").prompt("…").collect()`。
+
+        `items` 是 `list`（每条一个 JSON 值）；`id` 指定哪个字段当 `Item.id`（不给 = 序号 `#i`）。
+        """
+    def history(self) -> list[dict[str, Any]]: ...
+    def session_id(self) -> str | None: ...
+    def session_dir(self) -> str | None: ...
+    def at(self, ws: Path | str) -> Pie:
+        """在 workspace `ws` 里开一条新会话（= Rust `Pie::at`）。
+
+        - workspace = `ws`：`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取（不往上找）；
+        - 会话落 `ws/.pie_session/`；那里已经有一条 → 报错（要接着跑用 `load(ws)`）。
+        """
+    def load(self, ws: Path | str) -> Pie:
+        """接上 `ws` 里那条会话（= Rust `Pie::load`）：从 `ws/.pie_session/` 恢复，workspace = `ws`。"""
+    def open(self, ws: Path | str) -> Pie:
+        """打开 `ws` 的会话（= Rust `Pie::open`）：**有就接上、没有就开一条**。
+
+        日常入口（不关心是不是第一次）；要断言状态用 `load`（必须已有）/ `at`（必须没有）。
+        """
+    def save(self) -> None:
+        """把当前会话写盘（`chat()` **不会**自动落盘：`at(ws)` 只给了目录）。"""
+    def stream(self, on: bool) -> Pie:
+        """成话回合默认是否流式（**SDK 默认 `true`**）。
+
+        流式下 `timeout_seconds` 按“等不到数据”计（每来一块就重置），非流式后端是“算完才发”，
+        高思考 + 长输出很容易撞满。要一次性拿全就 `p.stream(False)`。
+        """
     def tape(self, path: str) -> Pie: ...
     def recording(self, path: str) -> Pie: ...
     def llm(self) -> Llm: ...
-    def agent(
-        self,
-        persist: str | None = ...,
-        max_steps: int | None = ...,
-        parallel_tools: bool | None = ...,
-        tools: Registry | None = ...,
-    ) -> Agent: ...
     def cancel(self) -> None: ...
-    def reset_cancel(self) -> None: ...
+
+    def cancelled(self) -> bool:
+        """这一支是否已被取消（自己或上游的）——`while not p.cancelled():` 用。"""
+
     def usage(self) -> dict[str, Any]: ...
     def hits(self) -> dict[str, int]: ...
 
-class Agent:
-    """一条任务的 agent（= 一条会话，带工具循环）。可多次 `run`（历史累积）。"""
+class ChildOutcome:
+    """一条子任务跑完的产物（= Rust `ChildOutcome`，字段一一对应）。"""
 
-    def persist(self, id: str) -> Agent:
-        """落盘到 `<数据根>/sessions/<id>/`（返回 self，方便链式）。"""
-    def max_steps(self, n: int) -> Agent: ...
-    def parallel_tools(self, on: bool) -> Agent: ...
-    def tools(self, registry: Registry) -> Agent: ...
-    def run(self, task: str) -> Coroutine[Any, Any, str]:
-        """跑一个回合，返回最终正文。同一 agent 可连着跑（上下文累积）。"""
-    def steps(self) -> int: ...
-    def session_id(self) -> str: ...
-    def session_path(self) -> str: ...
-    def persist_dir(self) -> str | None:
-        """落盘目录；没 `persist` 过 → `None`。"""
-    def usage(self) -> dict[str, Any]: ...
+    key: str
+    """源里那条 item 的 id（`Spawn(id="…")` 决定的）。"""
+    text: str
+    """子任务最后那句正文。"""
+    session_dir: str | None
+    """子会话落在哪儿（父会话有 id 时是 `<主会话>/children/<key>/`）。"""
+    steps: int
+    """子任务一共问了几次模型。"""
+    brief: str | None
+    """用的是哪版经验包（`inherit("brief")` 才有，= `brief/<sha8>.md` 的文件名）。"""
+
+    def usage(self) -> dict[str, Any]:
+        """这条子任务的用量（只装数字）。"""
+    def as_dict(self) -> dict[str, Any]: ...
+
+class Spawn:
+    """扇出一批子任务 —— **与 Rust `pie::Spawn` 一一对应**（方法名 / 默认值 / 语义都一样）。
+
+    绑定层只多两处：`items` 是 Python 的 `list`、`each` 收 Python 协程。
+
+    ```python
+    rows = await (
+        p.spawn(scenes, id="id")
+         .prompt("为场景 {id} 合成 3 条 task")
+         .inherit("brief", brief)
+         .concurrency(8)
+         .collect()
+    )
+    ```
+    """
+
+    def prompt(self, template: str) -> Spawn:
+        """每条发同一句话（模板里只支持 `{id}`）。"""
+    def each(self, f: Callable[[Pie, dict[str, Any]], Coroutine[Any, Any, str]]) -> Spawn:
+        """每条跑一段任意代码：`async def f(child, item) -> str`。"""
+    def inherit(self, mode: str | None = ..., brief: str | None = ...) -> Spawn:
+        """`None`/`"none"` / `"brief"`（配 `brief=…`）/ `"forked"`。"""
+    def concurrency(self, n: int) -> Spawn: ...
+    def on_error(self, policy: str) -> Spawn:
+        """`"keep"`（默认）/ `"fail_fast"`（与核心库 `ErrorPolicy` 一致，没有 `"skip"`）。"""
+    def tools(self, tools: str | Registry) -> Spawn: ...
+    def budget(self, children: int | None = ..., steps_per_child: int | None = ...) -> Spawn: ...
+    def progress(self, on: bool) -> Spawn:
+        """进度条（= Rust `Spawn::progress` + 内建 `ProgressBar::basic`）。
+
+        `True` = stderr 上一行刷新（非 tty 自动关），`False` = 不画。
+        """
+    def collect(self) -> Coroutine[Any, Any, list[ChildOutcome]]:
+        """真跑（= Rust `Spawn::collect`）。"""
+    def __await__(self) -> Any: ...
+
+class Ledger:
+    """append-only 的 jsonl 数据集（= Rust `pie::ledger::Ledger`）。
+
+    `db = pie.Ledger("scenes.jsonl", key="id")`；`upsert(row, prov={...})` 同主键 = 更新；
+    `flush()` 才落盘；载入时“后者胜出”，重跑幂等。
+    """
+
+    def __init__(self, path: str | Path, key: str = ...) -> None: ...
+    def upsert(self, row: Mapping[str, Any], prov: Mapping[str, Any] | None = ...) -> bool:
+        """写一条；同主键 = 更新。返回 `True`（新插入）/ `False`（更新了已有行）。"""
+    def get(self, key: str) -> dict[str, Any] | None: ...
+    def all(self) -> list[dict[str, Any]]: ...
+    def flush(self) -> None: ...
+    def key(self) -> str: ...
+    def path(self) -> str: ...
+    def __len__(self) -> int: ...
+    def __contains__(self, key: str) -> bool: ...
+    def __iter__(self) -> Iterator[dict[str, Any]]: ...
+
+class Judgement:
+    """一次判分的结果（`await llm.judge(...)` / `llm.judge_sync(...)` 的返回值）。"""
+
+    score: float
+    """`Σ(weight × score) / Σweight`（0~1）。"""
+    threshold: float
+    error: str
+    """非空 = 没判成（上游报错 / JSON 不合法）。**≠ 判了不过**。"""
+    cached: bool
+    """这次是否命中了 `Pie` 的 prompt 缓存 / tape。"""
+    unjudged: list[str]
+    """rubric 里有、模型没判的 id（非空时 `passed()` 一律 False）。"""
+    extra: list[str]
+    """模型多给的 id（已忽略，只为排查留痕）。"""
+    criteria: list[dict[str, Any]]
+    """逐条结果：`[{"id","weight","type","met","value","score","quote"}]`。"""
+
+    def passed(self) -> bool:
+        """判成 + 每条都判了 + 分数达标。"""
+
+    def to_dict(self) -> dict[str, Any]: ...
 
 class Llm:
     """一次模型调用句柄；方法都返回**可 await** 的对象。"""
@@ -582,6 +717,35 @@ class Llm:
     def json(self, prompt: str) -> Coroutine[Any, Any, Any]: ...
     def yes(self, question: str, context: str) -> Coroutine[Any, Any, bool]: ...
     def choose(self, prompt: str, options: Sequence[str]) -> Coroutine[Any, Any, int]: ...
+    def judge(
+        self,
+        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        evidence: str | Mapping[str, Any],
+        *,
+        threshold: float = 0.5,
+        samples: int = 1,
+        max_evidence_chars: int = 12_000,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> Coroutine[Any, Any, Judgement]:
+        """按评分表给证据打分（异步）。
+
+        `spec` 吃三种：评分项 `dict`/`list`、文件路径（`.json`，或 Harbor 的 `judge.toml`）。
+        `evidence` 吃 `str`（= 回答）或 `{"task","answer","artifacts","excerpts","trace"}`。
+        判分失败不抛异常，结果里 `error` 非空。
+        """
+    def judge_sync(
+        self,
+        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        evidence: str | Mapping[str, Any],
+        *,
+        threshold: float = 0.5,
+        samples: int = 1,
+        max_evidence_chars: int = 12_000,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> Judgement:
+        """`judge` 的同步版（给 rewardkit criterion / 普通脚本）：内部 block_on，期间释放 GIL。"""
 
 class ExactDeduper:
     """严格相等去重（key 默认取 JSON 的 `text` 字段）。"""
@@ -613,11 +777,3 @@ class MinhashDeduper:
     ) -> None: ...
     def add(self, value: Any) -> bool: ...
 
-def simhash(text: str) -> int:
-    """一段文本的 64 bit simhash（调试/测试用）。"""
-
-def read_jsonl(path: str, bad_line: Literal["skip", "fail"] = ...) -> list[Any]:
-    """读 jsonl（坏行默认跳过）。大文件请用 `pie.batch(path)`（流式）。"""
-
-def read_ids(path: str) -> list[str]:
-    """读 jsonl 里已有的 `id`（`resume` 用）；文件不存在 → 空列表。"""

@@ -31,7 +31,7 @@ from typing import Any, AsyncIterator, Callable, Iterable
 
 from . import _pie_rs as _rs
 
-__all__ = ["Batch", "Ctx", "Item", "ProgressBar", "ProgressState", "Stats", "agent", "batch"]
+__all__ = ["Batch", "Ctx", "Item", "ProgressBar", "ProgressState", "Stats", "batch"]
 
 DEFAULT_CONCURRENCY = 4
 """默认并发度（`:concurrency(n)` 可改）。"""
@@ -98,36 +98,18 @@ class Stats:
 class Ctx:
     """**一条样本**的上下文（每条一个，不跨条复用）。
 
-    - `cx.llm`：这条 batch 的模型句柄（`await llm.text(..)`）；
-    - `cx.agent()`：这条样本的 agent（一条会话），由 `Batch.agents(工厂)` 造；**一条只能取一次**；
+    - `cx.llm`：这条 batch 的模型句柄（`await llm.text(..)`）——判分 / 抽取 / 分类用它；
     - **其余属性转发给 `llm`**：所以 `lambda llm, item: llm.text(..)` 也能直接写（省一层）。
+
+    要“每条样本一条会话（带工具、多轮）”用 `p.spawn(..)` ——
+    **别塞进 batch**：batch 负责纯数据变换（确定、可复现、便宜）。
     """
 
-    __slots__ = ("llm", "item", "_make_agent", "_agent", "_taken")
+    __slots__ = ("llm", "item")
 
-    def __init__(self, llm: Any, item: "Item", make_agent: Callable[["Item"], Any] | None = None):
+    def __init__(self, llm: Any, item: "Item"):
         self.llm = llm
         self.item = item
-        self._make_agent = make_agent
-        self._agent = None
-        self._taken = False
-
-    def agent(self) -> Any:
-        """这条样本的 agent（= 一条会话）。第二次调用会抛错（会话不能共享）。"""
-        if self._taken:
-            raise RuntimeError("一条 item 只能取一个 agent：在闭包开头取一次，后面复用同一个变量")
-        if self._make_agent is None:
-            raise RuntimeError("这条 batch 没配 agent 工厂：先调 .agents(lambda item: …)")
-        self._taken = True
-        self._agent = self._make_agent(self.item)
-        return self._agent
-
-    def session_dir(self) -> str | None:
-        """内部用：把 agent 的落盘目录写进 `item.meta["session"]`。"""
-        if self._agent is None:
-            return None
-        getter = getattr(self._agent, "persist_dir", None)
-        return getter() if callable(getter) else None
 
     def __getattr__(self, name: str) -> Any:
         # 只转发 `llm` 上没有 `Ctx` 自己的名字（`__slots__` 里的不会走到这里）
@@ -226,6 +208,24 @@ def _line_id(line: str, doc: Any, id_field: str | None) -> str:
     return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
 
 
+def _ids_of(path: str) -> list[str]:
+    """读 jsonl 里已有的 `id`（`resume` 用；文件不在 → 空，坏行跳过）。"""
+    ids: list[str] = []
+    try:
+        handle = open(path, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return ids
+    with handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                ids.append(row["id"])
+    return ids
+
+
 async def _items_from_path(path: str, id_field: str | None, bad_line: str) -> AsyncIterator[Item]:
     """逐行读 jsonl（IO 丢到线程里做，别阻塞事件循环）。"""
     handle = await asyncio.to_thread(open, path, "r", encoding="utf-8", errors="replace")
@@ -261,16 +261,12 @@ async def _items_from_iterable(source: Iterable[Any]) -> AsyncIterator[Item]:
 async def _call(fn: Callable, make_ctx: Callable[[Item], Ctx], item: Item) -> Any:
     """调用户回调：返回 awaitable 就 await（`def` / `async def` 都支持）。
 
-    每条样本一个 `Ctx`（`cx.agent()` 才能对应到「这一条」）；回调结束后如果它取过 agent，
-    就把那条会话的落盘目录写进 `item.meta["session"]`（跑完能 `pie -r` 进去）。
+    每条样本一个 `Ctx`（只带这条样本的 `llm` 与 `item`）；要“每条一条会话”用 `p.spawn(..)`。
     """
     ctx = make_ctx(item)
     got = fn(ctx, item)
     if inspect.isawaitable(got):
         got = await got
-    session = ctx.session_dir()
-    if session:
-        item.meta["session"] = session
     return got
 
 
@@ -283,33 +279,77 @@ async def _bounded(
 ) -> AsyncIterator[tuple[Item, Any, BaseException | None]]:
     """有界并发地跑 `fn(ctx, item)`，产出 `(item, 结果, 异常)`。
 
-    按窗口（n 条一批）跑：`gather` 保序，`as_completed` 完成序。
-    """
-    window: list[asyncio.Task] = []
+    **滚动池**：一有槽位就拉下一条，不等同批的其它任务（旧版是“凑满 n 条
+    再一起等”，一条慢任务会把整个窗口卡住 —— 尾部只剩几条时表现为“被饿死”）。
 
-    async def one(item: Item):
+    `ordered=True` 保输入顺序（用一个小重排缓冲）：**拉取与启动是滚动的，
+    只是产出按序**；宁可多缓几条也不把并发量降到 1。
+    """
+    done: asyncio.Queue = asyncio.Queue()
+    pending: dict[int, asyncio.Task] = {}
+    buffer: dict[int, tuple[Item, Any, BaseException | None]] = {}
+    next_out = 0          # 下一条应该产出的序号
+    next_in = 0           # 下一条要拉进来的序号
+    exhausted = False
+
+    def start(item: Item) -> None:
+        nonlocal next_in
+        task = asyncio.create_task(_one(item))
+        pending[next_in] = task
+        task.add_done_callback(lambda t, key=next_in: done.put_nowait((key, t)))  # noqa: B023
+        next_in += 1
+
+    async def _one(item: Item):
         try:
             return item, await _call(fn, make_ctx, item), None
         except BaseException as e:  # noqa: BLE001 - 交给上层按 on_error 处理
             return item, None, e
 
-    async def drain(tasks: list[asyncio.Task]):
-        if ordered:
-            for outcome in await asyncio.gather(*tasks):
-                yield outcome
-        else:
-            for task in asyncio.as_completed(tasks):
-                yield await task
+    # 先把池灌满
+    while not exhausted and len(pending) < max(1, n):
+        item = await _next(items)
+        if item is None:
+            exhausted = True
+            break
+        start(item)
 
-    async for item in items:
-        window.append(asyncio.create_task(one(item)))
-        if len(window) >= n:
-            async for outcome in drain(window):
-                yield outcome
-            window = []
-    if window:
-        async for outcome in drain(window):
-            yield outcome
+    while pending or buffer:
+        if not pending and not buffer:
+            break
+        if not pending:
+            # 只剩缓存的乱序结果（不应发生，保险）
+            key = min(buffer)
+            yield buffer.pop(key)
+            continue
+        key, task = await done.get()
+        pending.pop(key, None)
+        buffer[key] = task.result()
+        # 补位：腾出一个槽位就拉下一条（不等其它任务）
+        if not exhausted:
+            item = await _next(items)
+            if item is None:
+                exhausted = True
+            else:
+                start(item)
+        if ordered:
+            while next_out in buffer:
+                yield buffer.pop(next_out)
+                next_out += 1
+        else:
+            # 完成序：谁到谁出
+            while buffer:
+                yield buffer.pop(next(iter(buffer)))
+    if ordered:
+        while next_out in buffer:
+            yield buffer.pop(next_out)
+            next_out += 1
+
+
+async def _next(items: AsyncIterator[Item]) -> Item | None:
+    try:
+        return await items.__anext__()
+    except StopAsyncIteration:
+        return None
 
 
 # ---------------------------------------------------------------- Batch
@@ -334,7 +374,6 @@ class Batch:
         self._resume_path: str | None = None
         self._resume_ids: set[str] = set()
         self._progress: Any = None
-        self._agent_factory: Callable[[Item], Any] | None = None
         self._consumed = False
 
     # ---- 旋钮 ----
@@ -368,9 +407,9 @@ class Batch:
         return self
 
     def resume(self, path: str) -> "Batch":
-        """断点续跑：跳过 `path` 里已有的 `id`；`write_jsonl(同路径)` 时是**追加**。"""
+        """断点续跑：跳过 `path` 里已有的 `id`；`write_jsonl`(同路径) 时是**追加**。"""
         self._resume_path = path
-        self._resume_ids = set(_rs.read_ids(path))
+        self._resume_ids = set(_ids_of(path))
         return self
 
     # ---- 阶段（都返回 self，链式）----
@@ -390,14 +429,6 @@ class Batch:
         self._stages.append(("flat_map", fn))
         return self
 
-    def agents(self, factory: Callable[[Item], Any]) -> "Batch":
-        """每条样本一个 agent（会话）：`factory(item)` → `pie.Agent`。
-
-        闭包里用 `cx.agent()` 取（一条 item 只能取一次）；纯 LLM 的批用不到它。
-        """
-        self._agent_factory = factory
-        return self
-
     def dedup(self, deduper: Any) -> "Batch":
         """按 deduper 去重：`ExactDeduper(...)` / `SimhashDeduper(...)` / `MinhashDeduper(...)`。"""
         self._stages.append(("dedup", deduper))
@@ -406,7 +437,7 @@ class Batch:
     # ---- 执行 ----
 
     def _make_ctx(self, item: Item) -> Ctx:
-        return Ctx(self._pie.llm(), item, self._agent_factory)
+        return Ctx(self._pie.llm(), item)
 
     def _total(self) -> int | None:
         if isinstance(self._source, (str, os.PathLike)):
@@ -578,6 +609,7 @@ class Batch:
         with open(path, "a" if append else "w", encoding="utf-8") as fh:
             async for item in self._iterate(stats):
                 fh.write(json.dumps({"id": item.id, "data": item.data}, ensure_ascii=False) + "\n")
+                fh.flush()  # 逐行落盘：Ctrl-C / 被杀也不丢已完成的那几条（resume 靠它）
         return stats
 
     def __repr__(self) -> str:  # pragma: no cover
@@ -593,29 +625,6 @@ def default_pie():
     if _DEFAULT_PIE is None:
         _DEFAULT_PIE = _rs.Pie()
     return _DEFAULT_PIE
-
-
-def agent(
-    *,
-    persist: str | None = None,
-    max_steps: int | None = None,
-    parallel_tools: bool | None = None,
-    tools: Any = None,
-    pie: Any = None,
-) -> Any:
-    """一条任务的 agent（= 一条会话）：`await pie.agent().run("…")`。
-
-    与批一起用时通常写在 `Batch.agents(工厂)` 里：
-
-        .agents(lambda it: pie.agent(persist=f"runs/{it.id}", max_steps=8))
-    """
-    p = pie if pie is not None else default_pie()
-    return p.agent(
-        persist=persist,
-        max_steps=max_steps,
-        parallel_tools=parallel_tools,
-        tools=tools,
-    )
 
 
 def batch(

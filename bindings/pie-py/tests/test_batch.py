@@ -166,58 +166,10 @@ def test_a_batch_runs_only_once() -> None:
         asyncio.run(run())
 
 
-def test_read_jsonl_helper(tmp_path) -> None:
-    p = tmp_path / "x.jsonl"
-    p.write_text('{"a":1}\n\n{"a":2}\n', encoding="utf-8")
-    assert pie.read_jsonl(str(p)) == [{"a": 1}, {"a": 2}]
-    assert pie.read_ids(str(p)) == [], "没有 id 字段"
+# ---------------------------------------------------------------- agent 已退场
 
-
-# ---------------------------------------------------------------- agent（每条一条会话）
-
-def test_agents_factory_builds_one_agent_per_item_with_session_dir(tmp_path) -> None:
-    """不跑模型也能验：`cx.agent()` 拿到的 agent 已按工厂配置落盘，`meta["session"]` 指向那个目录。"""
-
-    async def run():
-        p = pie.Pie()
-        return await (
-            pie.batch([{"text": "a"}, {"text": "b"}], pie=p)
-            .agents(lambda it: p.agent(persist=f"runs/{it.id}"))
-            .map(lambda cx, it: cx.agent().persist_dir())
-            .collect()
-        )
-
-    rows = asyncio.run(run())
-    assert len(rows) == 2
-    assert all(r.data and "runs/" in r.data for r in rows), rows
-    assert rows[0].meta["session"] == rows[0].data, "meta['session'] = agent 的落盘目录"
-
-
-def test_ctx_agent_without_factory_fails_per_item() -> None:
-    async def run():
-        return await pie.batch([1]).map(lambda cx, it: cx.agent()).run()
-
-    stats = asyncio.run(run())
-    assert stats.failed == 1
-    assert "agents" in str(stats.failures[0][1])
-
-
-def test_ctx_agent_twice_is_an_error() -> None:
-    async def boom(cx, it):
-        p = pie.Pie()
-        cx.agent()
-        cx.agent()
-        return it.data
-
-    async def run():
-        p = pie.Pie()
-        return await (
-            pie.batch([1], pie=p)
-            .agents(lambda it: p.agent())
-            .on_error("fail_fast")
-            .map(boom)
-            .collect()
-        )
-
-    with pytest.raises(RuntimeError, match="只能取一个 agent"):
-        asyncio.run(run())
+def test_ctx_has_no_agent_anymore() -> None:
+    """`cx.agent()` / `Batch.agents(..)` 已删除：要“每条一条会话”用 `pie.spawn`。"""
+    p = pie.Pie()
+    assert not hasattr(pie.Ctx, "agent")
+    assert not hasattr(pie.Batch, "agents")

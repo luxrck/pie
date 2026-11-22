@@ -12,14 +12,15 @@
 //! 去重器接收的是**任意 Python 对象**（转成 JSON 再走核心的 `Key`），所以 `key=` 的默认值
 //! （JSON 的 `text` 字段）与 Rust 侧完全一致。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::{Cache, Error as PieErrorCore, Llm, Pie};
+use pie::{Cache, Error as PieErrorCore, Evidence, JudgeOptions, Llm, Pie, Rubric};
 
+use crate::chat::PyChat;
 use crate::pie_error;
 
 // ---------------------------------------------------------------- Pie
@@ -29,7 +30,7 @@ use crate::pie_error;
 /// ```python
 /// import pie
 /// p = pie.Pie()                       # 读 ~/.pie/config.toml
-/// p = pie.Pie.load("/proj")           # 目录 → <dir>/config.toml，数据也落在那儿
+/// p = pie.Pie(config=pie.Config.load("/proj"))   # 用某个目录的 config.toml
 /// p = pie.Pie().model("deepseek-chat").cache("storage")
 /// ```
 #[pyclass(name = "Pie", module = "pie", skip_from_py_object)]
@@ -58,12 +59,6 @@ impl PyPie {
         Ok(Self { inner })
     }
 
-    /// 从**目录或文件**加载（口径同 CLI `-c`）。
-    #[staticmethod]
-    fn load(path: &str) -> PyResult<Self> {
-        Pie::load(path).map(Self::wrap).map_err(pie_error)
-    }
-
     /// 换默认模型（返回**新** `Pie`；原来那个不变）。
     fn model(&self, id: &str) -> Self {
         Self::wrap(self.inner.clone().model(id))
@@ -88,7 +83,11 @@ impl PyPie {
 
     /// 回放录制（之后模型调用**只回放、不联网**）。
     fn tape(&self, path: &str) -> PyResult<Self> {
-        self.inner.clone().tape(path).map(Self::wrap).map_err(pie_error)
+        self.inner
+            .clone()
+            .tape(path)
+            .map(Self::wrap)
+            .map_err(pie_error)
     }
 
     /// 真跑 + 把结果追加到 jsonl。
@@ -100,19 +99,134 @@ impl PyPie {
             .map_err(pie_error)
     }
 
-    /// 一条任务的 agent（= 一条会话，带工具循环）：`await p.agent().run("…")`。
+    /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
     ///
-    /// 参数与 `pie.agent(..)` 同：`persist`（落盘目录/id）、`max_steps`、`parallel_tools`、`tools`。
-    #[pyo3(signature = (persist=None, max_steps=None, parallel_tools=None, tools=None))]
-    fn agent(
-        &self,
-        persist: Option<String>,
-        max_steps: Option<usize>,
-        parallel_tools: Option<bool>,
-        tools: Option<&crate::PyRegistry>,
-    ) -> PyAgent {
-        let agent = self.inner.agent();
-        PyAgent::wrap(build_agent(agent, persist, max_steps, parallel_tools, tools))
+    /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积），`p.clone()` 是同一段对话的另一个入口。
+    /// 想串成一条链：`await p.chat("a").chat("b")`；要收敛/循环用
+    /// `await p.chat("…").until(lambda t: …).max_turns(6)`（`until` = 重复最后一步到成立）。
+    fn chat(&self, text: String) -> PyChat {
+        PyChat::new(self.inner.clone()).chain_chat(text)
+    }
+
+    /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
+    fn steps(&self) -> usize {
+        self.inner.steps()
+    }
+
+    /// 会话历史（dict 列表，字段与 JSONL 一致）；还没会话 → 空列表。
+    fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.inner.history())
+    }
+
+    /// 会话 id（还没会话 → `None`）。
+    fn session_id(&self) -> Option<String> {
+        self.inner.session_id()
+    }
+
+    /// 会话目录（还没会话 → `None`）。
+    fn session_dir(&self) -> Option<String> {
+        self.inner.session_dir().map(|p| p.display().to_string())
+    }
+
+    /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::at`）：
+    /// workspace = `ws`（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取），
+    /// 会话落 `ws/.pie_session/`。`ws` 里已经有一条会话 → 报错（要接着跑用 `load(ws)`）。
+    ///
+    /// 返回**新的** `Pie`。
+    fn at(&self, ws: std::path::PathBuf) -> PyResult<Self> {
+        self.inner
+            .clone()
+            .at(ws.as_path())
+            .map(Self::wrap)
+            .map_err(pie_error)
+    }
+
+    /// **接上 `ws` 里那条会话**（= Rust `Pie::load`）：从 `ws/.pie_session/` 恢复，workspace = `ws`。
+    fn load(&self, ws: std::path::PathBuf) -> PyResult<Self> {
+        self.inner
+            .clone()
+            .load(ws.as_path())
+            .map(Self::wrap)
+            .map_err(pie_error)
+    }
+
+    /// **打开 `ws` 的会话**（= Rust `Pie::open`）：有就接上、没有就开一条。
+    ///
+    /// “不关心是不是第一次”的日常入口；要**断言**状态用 `load`（必须已有）/ `at`（必须没有）。
+    fn open(&self, ws: std::path::PathBuf) -> PyResult<Self> {
+        self.inner
+            .clone()
+            .open(ws.as_path())
+            .map(Self::wrap)
+            .map_err(pie_error)
+    }
+
+    /// 派生**一条独立对话**（子任务用）：`mode="none"`（默认，空上下文）/ `"forked"`（带父历史）/
+    /// `"brief"`（把 `brief=` 的经验包拼进 system prompt）。`"isolated"` 是 `"none"` 的旧名。
+    #[pyo3(signature = (mode=None, brief=None))]
+    fn fork(&self, mode: Option<&str>, brief: Option<String>) -> PyResult<Self> {
+        let how = match mode.unwrap_or("none") {
+            "none" | "isolated" => pie::Inherit::None,
+            "forked" => pie::Inherit::Forked,
+            "brief" => {
+                let text = brief.ok_or_else(|| {
+                    pie_error("mode=\"brief\" 需要 brief=…（经验包正文）")
+                })?;
+                // 生命周期：Brief 得活到 fork 调用结束，所以先落到局部
+                let b = pie::Brief::new(text);
+                return self.inner.fork(pie::Inherit::Brief(&b)).map(Self::wrap).map_err(pie_error);
+            }
+            other => {
+                return Err(pie_error(format!(
+                    "未知的 inherit 模式 {other:?}（isolated / forked / brief）"
+                )));
+            }
+        };
+        self.inner.fork(how).map(Self::wrap).map_err(pie_error)
+    }
+
+    /// 从当前对话**蒸馏经验包**（`await p.brief(3000)` → `str`）。空对话 → 抛错。
+    fn brief(&self, py: Python<'_>, max_chars: usize) -> PyResult<Py<PyAny>> {
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let b = pie.brief(max_chars).await.map_err(|e| Python::attach(|_| pie_error(e)))?;
+            Ok::<String, pyo3::PyErr>(b.text().to_string())
+        })
+        .map(|obj| obj.unbind())
+    }
+
+    /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` / `agent` 都用它）：
+    /// `p.tools("read,ls")`（按 `--tools` 说明裁内置）或 `p.tools(registry)`（整张表，可含自定义工具）。
+    fn tools(&self, tools: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let inner = if let Ok(spec) = tools.extract::<String>() {
+            self.inner.clone().tools(spec)
+        } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
+            self.inner.clone().tools(reg.borrow().inner.clone())
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "tools() 收字符串（--tools 说明）或 pie.Registry",
+            ));
+        };
+        Ok(Self::wrap(inner))
+    }
+
+    /// 扇出**一批子任务**（= 核心库 `Pie::spawn`）：链上 `prompt`/`each`/`inherit`/… 然后 `await .collect()`。
+    ///
+    /// 参数只有两个绑定层的东西：`items`（Python 的 `list`）和 `id`（用哪个字段当 `Item.id`，
+    /// 不给就是序号 `#0` / `#1`…，与核心库的 `Vec` 源一致）。其余全部转发。
+    #[pyo3(signature = (items, id=None))]
+    fn spawn(&self, items: &Bound<'_, PyAny>, id: Option<String>) -> PyResult<crate::flow::PySpawn> {
+        let rows: Vec<Value> = crate::py_to_json(items)?
+            .as_array()
+            .ok_or_else(|| {
+                pyo3::exceptions::PyTypeError::new_err("spawn(items)：要一个 list（每条一个 JSON 值）")
+            })?
+            .clone();
+        Ok(crate::flow::PySpawn::new(
+            self.inner.clone(),
+            rows,
+            id,
+        ))
     }
 
     /// 一次调用句柄：`await p.llm().text("…")`。
@@ -122,14 +236,30 @@ impl PyPie {
         }
     }
 
-    /// 取消这个 `Pie` 下面的一切在飞调用（粘滞：之后的新调用立刻 `CancelledError`）。
-    fn cancel(&self) {
-        self.inner.cancel().cancel();
+    /// 成话回合默认是否**流式**（核心库 `Pie::stream`；**SDK 默认 `true`**）。
+    ///
+    /// 流式下 `timeout_seconds` 按“等不到数据”计（每来一块就重置），非流式后端是“算完才发”，
+    /// 高思考 + 长输出很容易撞满。要一次性拿全就 `p.stream(false)`。
+    fn stream(&self, on: bool) -> Self {
+        Self::wrap(self.inner.clone().stream(on))
     }
 
-    /// 取消之后复位（否则一直处于取消态）。
-    fn reset_cancel(&self) {
-        self.inner.cancel().reset();
+    /// 把当前会话写盘（没有会话 → 报 `NoConv`）。
+    ///
+    /// 为什么要手动调：`chat()` **不会**自动落盘（核心库只给 `Session::save`，
+    /// 子任务那边是 `run_child` 自己调一次）。`persist(id)` 只给了目录，不写文件。
+    fn save(&self) -> PyResult<()> {
+        self.inner.save().map_err(pie_error)
+    }
+
+    /// 取消这个 `Pie` 下面的一切在飞调用（粘滞：之后的新调用立刻 `CancelledError`）。
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    /// 这一支是否已被取消（自己或上游）——`while not p.cancelled():` 用。
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
     }
 
     /// 累计用量：`{calls, prompt_tokens, completion_tokens, ...}`。
@@ -231,12 +361,7 @@ impl PyLlm {
     }
 
     /// 多选一：返回**下标**（解析不出来就报错）。
-    fn choose(
-        &self,
-        py: Python<'_>,
-        prompt: String,
-        options: Vec<String>,
-    ) -> PyResult<Py<PyAny>> {
+    fn choose(&self, py: Python<'_>, prompt: String, options: Vec<String>) -> PyResult<Py<PyAny>> {
         let llm = self.inner.clone();
         Self::spawn(
             py,
@@ -248,160 +373,203 @@ impl PyLlm {
         )
     }
 
+    /// 按评分表给证据打分（返回可 await 的 [`pie.Judgement`]）。
+    ///
+    /// `spec` 吃三种：`dict` / `list`（评分项）、文件路径（`.json`，或 Harbor 的 `judge.toml`）。
+    /// `evidence` 吃 `str`（= 回答）或 `{"task","answer","artifacts","excerpts","trace"}`。
+    ///
+    /// 判分失败（上游报错 / JSON 两次都不合法）**不抛异常**，结果里 `error` 非空 ——
+    /// 因为判分侧的调用方（如 rewardkit criterion）只能返回 0..1，抛异常会让整份判分崩掉。
+    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
+    fn judge(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyAny>,
+        threshold: f64,
+        samples: usize,
+        max_evidence_chars: usize,
+        temperature: f32,
+        model: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed = rubric_from_py(spec);
+        let ev = evidence_from_py(evidence)?;
+        let opts = JudgeOptions {
+            threshold,
+            samples,
+            max_evidence_chars,
+            temperature,
+            model,
+        };
+        let llm = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // 评分表不合法也要经过同一条「返回 Judgement」的路（异步接口必须是 awaitable）
+            let judged = match parsed {
+                Err(reason) => pie::Judgement::failed(reason, opts.threshold),
+                Ok(rubric) => llm.judge(&rubric, &ev, opts).await,
+            };
+            Python::attach(|py| {
+                let obj = Py::new(py, PyJudgement { inner: judged })?;
+                Ok(obj.into_any())
+            })
+        })
+        .map(|obj| obj.unbind())
+    }
+
+    /// `judge` 的**同步**版（给 rewardkit criterion / 脚本）：内部 block_on，期间释放 GIL。
+    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
+    fn judge_sync(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyAny>,
+        threshold: f64,
+        samples: usize,
+        max_evidence_chars: usize,
+        temperature: f32,
+        model: Option<String>,
+    ) -> PyResult<PyJudgement> {
+        let rubric = match rubric_from_py(spec) {
+            Ok(rubric) => rubric,
+            Err(reason) => {
+                return Ok(PyJudgement {
+                    inner: pie::Judgement::failed(reason, threshold),
+                });
+            }
+        };
+        let ev = evidence_from_py(evidence)?;
+        let opts = JudgeOptions {
+            threshold,
+            samples,
+            max_evidence_chars,
+            temperature,
+            model,
+        };
+        let llm = self.inner.clone();
+        let judged = py.detach(|| crate::runtime().block_on(llm.judge(&rubric, &ev, opts)));
+        Ok(PyJudgement { inner: judged })
+    }
+
     fn __repr__(&self) -> String {
         format!("<pie.Llm model={}>", self.inner.model_id())
     }
 }
 
-// ---------------------------------------------------------------- Agent
+// ---------------------------------------------------------------- Judgement
 
-fn build_agent(
-    mut agent: pie::Agent,
-    persist: Option<String>,
-    max_steps: Option<usize>,
-    parallel_tools: Option<bool>,
-    tools: Option<&crate::PyRegistry>,
-) -> pie::Agent {
-    if let Some(dir) = persist {
-        agent = agent.persist(Some(&dir));
-    }
-    if let Some(n) = max_steps {
-        agent = agent.max_steps(n);
-    }
-    if let Some(on) = parallel_tools {
-        agent = agent.parallel_tools(on);
-    }
-    if let Some(reg) = tools {
-        agent = agent.tools(reg.inner.clone());
-    }
-    agent
-}
-
-/// 一条任务的 agent：`await agent.run("任务")`，可多次 `run`（历史累积）。
+/// 一次判分的结果（`await llm.judge(...)` 的返回值）。
 ///
 /// ```python
-/// a = pie.agent(persist="runs/x", max_steps=8)
-/// await a.run("看看当前目录")
-/// await a.run("把上面那个文件补个测试")     # 接着同一个会话
-/// a.session_path(), a.steps(), a.usage()
+/// j = await pie.Pie().llm().judge(rubric, evidence)
+/// j.score, j.passed(), j.error, j.unjudged, j.criteria[0]["quote"]
+/// j.to_dict()          # 直接 json.dump / 落 reward-details.json
 /// ```
-#[pyclass(name = "Agent", module = "pie", skip_from_py_object)]
+#[pyclass(name = "Judgement", module = "pie", skip_from_py_object)]
 #[derive(Clone)]
-pub struct PyAgent {
-    /// `Agent::run(&mut self)` → 跑之前把它 take 出来，跑完放回去（期间这个句柄「忙」）。
-    inner: Arc<Mutex<Option<pie::Agent>>>,
-}
-
-impl PyAgent {
-    fn wrap(agent: pie::Agent) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Some(agent))),
-        }
-    }
-
-    /// 取出 → 应用 → 放回（`persist` / `max_steps` 这些是消费型建造者）。
-    fn with<F>(&self, f: F) -> Self
-    where
-        F: FnOnce(pie::Agent) -> pie::Agent,
-    {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(agent) = guard.take() {
-            *guard = Some(f(agent));
-        }
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-
-    fn peek<T>(&self, f: impl FnOnce(&pie::Agent) -> T) -> PyResult<T> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .map(f)
-            .ok_or_else(|| pie_error("agent 正忙（上一次 run 还没结束）"))
-    }
+pub struct PyJudgement {
+    pub inner: pie::Judgement,
 }
 
 #[pymethods]
-impl PyAgent {
-    /// 落盘：之后历史写进 `<数据根>/sessions/<id>/`。
-    fn persist(&self, id: &str) -> Self {
-        self.with(|a| a.persist(Some(id)))
+impl PyJudgement {
+    /// `Σ(weight × score) / Σweight`（0..1）
+    #[getter]
+    fn score(&self) -> f64 {
+        self.inner.score
     }
 
-    /// 单回合最多几步。
-    fn max_steps(&self, n: usize) -> Self {
-        self.with(|a| a.max_steps(n))
+    #[getter]
+    fn threshold(&self) -> f64 {
+        self.inner.threshold
     }
 
-    /// 同一批 `tool_call` 是否并发。
-    fn parallel_tools(&self, on: bool) -> Self {
-        self.with(|a| a.parallel_tools(on))
+    /// 非空 = 没判成（基础设施问题，≠ 判了不过）
+    #[getter]
+    fn error(&self) -> &str {
+        &self.inner.error
     }
 
-    /// 换工具集（默认内置五件）。
-    fn tools(&self, registry: &crate::PyRegistry) -> Self {
-        let reg = registry.inner.clone();
-        self.with(|a| a.tools(reg))
+    /// 这次是否命中了 `Pie` 的 prompt 缓存 / tape
+    #[getter]
+    fn cached(&self) -> bool {
+        self.inner.cached
     }
 
-    /// 跑一次任务：`await agent.run("…")` → 最终正文。
-    fn run(&self, py: Python<'_>, task: String) -> PyResult<Py<PyAny>> {
-        let slot = Arc::clone(&self.inner);
-        let agent = {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .take()
-                .ok_or_else(|| pie_error("agent 正忙（上一次 run 还没结束）"))?
-        };
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut agent = agent;
-            let got = agent.run(&task).await;
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent);
-            got.map_err(|e| Python::attach(|_py| pie_error(e)))
-        })
-        .map(|obj| obj.unbind())
+    /// rubric 里有、模型没判的 id（非空时 `passed()` 一律 False）
+    #[getter]
+    fn unjudged(&self) -> Vec<String> {
+        self.inner.unjudged.clone()
     }
 
-    /// 一共问了几次模型。
-    fn steps(&self) -> PyResult<usize> {
-        self.peek(|a| a.steps())
+    /// 模型多给的 id（已忽略，只为排查留痕）
+    #[getter]
+    fn extra(&self) -> Vec<String> {
+        self.inner.extra.clone()
     }
 
-    fn session_id(&self) -> PyResult<String> {
-        self.peek(|a| a.session_id())
+    /// 逐条结果：`[{"id","weight","type","met","value","score","quote"}]`
+    #[getter]
+    fn criteria(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.inner.criteria)
     }
 
-    fn session_path(&self) -> PyResult<String> {
-        self.peek(|a| a.session_path().display().to_string())
+    /// 判成 + 每条都判了 + 分数达标。
+    fn passed(&self) -> bool {
+        self.inner.passed()
     }
 
-    /// **落盘**目录（没 `persist` 过 → `None`）。
-    fn persist_dir(&self) -> PyResult<Option<String>> {
-        self.peek(|a| a.persist_dir().map(|p| p.display().to_string()))
-    }
-
-    fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let u = self.peek(|a| a.usage())?;
-        let d = PyDict::new(py);
-        d.set_item("calls", u.calls)?;
-        d.set_item("prompt_tokens", u.prompt_tokens)?;
-        d.set_item("completion_tokens", u.completion_tokens)?;
-        Ok(d.into_any().unbind())
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.inner)
     }
 
     fn __repr__(&self) -> String {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(a) => format!(
-                "<pie.Agent id={} steps={}>",
-                a.session_id(),
-                a.steps()
-            ),
-            None => "<pie.Agent busy>".to_string(),
-        }
+        format!(
+            "<pie.Judgement score={:.2} threshold={:.2} criteria={} error={:?}>",
+            self.inner.score,
+            self.inner.threshold,
+            self.inner.criteria.len(),
+            self.inner.error
+        )
     }
 }
+
+// ---------------------------------------------------------------- 参数转换
+
+/// `spec`：字符串 / `os.PathLike` → 当文件路径读（`.json` / `.toml`）；其余 → 当 JSON 值。
+///
+/// 返回 `Err(String)` 而不是 `PyErr`：“评分表不合法”是**调用方的输入问题**，按契约要进
+/// `Judgement.error`（不抛异常），否则 rewardkit criterion 会因一条错 rubric 整份崩掉。
+fn rubric_from_py(spec: &Bound<'_, PyAny>) -> std::result::Result<Rubric, String> {
+    if let Some(path) = spec_path(spec) {
+        return Rubric::load(std::path::Path::new(&path)).map_err(|e| e.to_string());
+    }
+    let json = crate::py_to_json(spec).map_err(|e| e.to_string())?;
+    Rubric::from_json(&json).map_err(|e| e.to_string())
+}
+
+/// 取 `str` / `pathlib.Path` 里的路径（判分侧经常直接传 `Path`）。
+fn spec_path(spec: &Bound<'_, PyAny>) -> Option<String> {
+    if let Ok(text) = spec.extract::<String>() {
+        return Some(text);
+    }
+    if spec.hasattr("__fspath__").unwrap_or(false) {
+        if let Ok(value) = spec.call_method0("__fspath__") {
+            if let Ok(text) = value.extract::<String>() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// `evidence`：字符串 → 回答正文；对象 → 按字段解析。
+fn evidence_from_py(evidence: &Bound<'_, PyAny>) -> PyResult<Evidence> {
+    let json = crate::py_to_json(evidence)?;
+    Ok(Evidence::from_value(&json))
+}
+
+// ---------------------------------------------------------------- Chat 的产物
+// （`Outcome` → dict 在 `chat.rs` 里，那边是唯一的消费方）
 
 // ---------------------------------------------------------------- 去重器
 
@@ -512,7 +680,10 @@ impl PyMinhashDeduper {
     #[new]
     #[pyo3(signature = (jaccard=0.85, shingle=5, k=64, *, key=None, whole=false))]
     fn new(jaccard: f32, shingle: usize, k: usize, key: Option<&str>, whole: bool) -> Self {
-        let mut d = pie::MinhashDeduper::new().jaccard(jaccard).shingle(shingle).k(k);
+        let mut d = pie::MinhashDeduper::new()
+            .jaccard(jaccard)
+            .shingle(shingle)
+            .k(k);
         if whole {
             d = d.whole();
         } else if let Some(k) = key {
@@ -530,87 +701,15 @@ impl PyMinhashDeduper {
     }
 }
 
-/// 一次性算某段文本的 simhash（省得为一个值建对象）。
-#[pyfunction]
-fn simhash(text: &str) -> u64 {
-    pie::SimhashDeduper::new().hash(text)
-}
-
-// ---------------------------------------------------------------- jsonl 小工具
-
-/// 读 jsonl：一行一个 JSON 值，返回 `list`（坏行默认跳过）。
-///
-/// 大文件请用 `pie.batch(path)`（它是流式的）；这个只是给「先看一眼」用。
-#[pyfunction]
-#[pyo3(signature = (path, bad_line="skip"))]
-fn read_jsonl(py: Python<'_>, path: &str, bad_line: &str) -> PyResult<Py<PyAny>> {
-    let text = std::fs::read_to_string(path).map_err(|e| pie_error(format!("{path}: {e}")))?;
-    let list = PyList::empty(py);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(line) {
-            Ok(v) => list.append(crate::to_py(py, &v)?)?,
-            Err(e) => {
-                if bad_line.eq_ignore_ascii_case("fail") {
-                    return Err(pie_error(format!("{path}: 坏行 {e}")));
-                }
-            }
-        }
-    }
-    Ok(list.into_any().unbind())
-}
-
-/// 写 jsonl：每条 `{"id": …, "data": …}`（与 Rust 侧 `write_jsonl` 同格式，便于续跑）。
-#[pyfunction]
-#[pyo3(signature = (path, items))]
-fn write_jsonl(path: &str, items: &Bound<'_, PyAny>) -> PyResult<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| pie_error(format!("{path}: {e}")))?;
-    for item in items.try_iter()? {
-        let item = item?;
-        let line = crate::py_to_json(&item)?;
-        writeln!(file, "{line}").map_err(|e| pie_error(format!("{path}: {e}")))?;
-    }
-    Ok(())
-}
-
-/// 读已有 id（续跑用）。
-#[pyfunction]
-fn read_ids(path: &str) -> PyResult<Vec<String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let mut ids = Vec::new();
-    for line in text.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line.trim())
-            && let Some(id) = v.get("id").and_then(Value::as_str)
-        {
-            ids.push(id.to_string());
-        }
-    }
-    Ok(ids)
-}
+// ---------------------------------------------------------------- 注册
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = m.py();
     m.add_class::<PyPie>()?;
+    m.add_class::<crate::chat::PyChat>()?;
     m.add_class::<PyLlm>()?;
-    m.add_class::<PyAgent>()?;
+    m.add_class::<PyJudgement>()?;
     m.add_class::<PyExactDeduper>()?;
     m.add_class::<PySimhashDeduper>()?;
     m.add_class::<PyMinhashDeduper>()?;
-    m.add_function(wrap_pyfunction!(simhash, m)?)?;
-    m.add_function(wrap_pyfunction!(read_jsonl, m)?)?;
-    m.add_function(wrap_pyfunction!(write_jsonl, m)?)?;
-    m.add_function(wrap_pyfunction!(read_ids, m)?)?;
-    let _ = py;
     Ok(())
 }
