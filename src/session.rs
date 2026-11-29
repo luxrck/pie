@@ -169,9 +169,9 @@ pub struct Session {
     /// 压缩不改历史，而是落一条 `compaction` 条目（下次投影时生效）→ "视图第几条" 对
     /// "日志哪条 entry" 的翻译表见 [`Session::ids`]。
     pub messages: Vec<Message>,
-    /// **system prompt 基础层的覆盖**：`chat(messages)` 里带 `system` 消息时设（见
-    /// [`Session::push_messages`]）。`Some` = 这几行顶替 `SYSTEM.md` / 内置提示词（**只是第 1 层**，
-    /// `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态照旧拼）。
+    /// **整份 system prompt 的覆盖**：`chat(messages)` 开头带 `system` 消息时设（见
+    /// [`Session::push_messages`]）。`Some` = 它**就是**发出去的那条 system（照抄）：
+    /// 不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态。
     ///
     /// 落成 `custom{system}`（last-wins）：`-r` 载入、`/clear`、压缩压实都认它 —— 否则用户注入的
     /// 角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
@@ -769,10 +769,10 @@ impl Session {
 
     /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会动标题与轮数（`synthetic` 不算）。
     ///
-    /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 的基础层**
+    /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 本身**
     /// （见 [`Session::set_system_override`]）—— 它就是「改提示词」的唯一入口：
-    /// `p.chat(Prompt::system_user("你是评审", "看这段"))`。
-    /// 多条就按 `\n\n` 合成一份；中段（非开头）的 `system` 仍按普通消息入历史。
+    /// `p.chat(Prompt::system_user("你是评审", "看这段"))` 发出去就是那两条消息。
+    /// 多条按 `\n\n` 合成一条 system；中段（非开头）的 `system` 仍按普通消息入历史。
     fn push_messages(&mut self, messages: Vec<Message>) {
         let mut rest = messages.into_iter().peekable();
         let mut system: Vec<String> = Vec::new();
@@ -794,10 +794,7 @@ impl Session {
         }
     }
 
-    /// 换掉 system prompt 的**基础层**（`SYSTEM.md` / 内置提示词那一层）。
-    ///
-    /// 只换第 1 层：`AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态照旧拼 —— 因为那些
-    /// 不是「人设」，是 agent 能干活的前提（cwd、项目规则、压缩恢复说明）。
+    /// 换掉**整份** system prompt：照抄，给什么就是什么（不拼任何层）。
     ///
     /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
@@ -2462,6 +2459,10 @@ impl Session {
     ///
     /// 为什么住 `messages[0]` 而不是历史里的一条 system：见 [`config::runtime_state`]。
     fn refresh_runtime_state(&mut self) {
+        // 提示词被 `chat(messages)` 显式指定过 → **一个字都不加**（含这一节）
+        if self.system_override.is_some() {
+            return;
+        }
         let state = config::runtime_state();
         let Some(prompt) = self.messages.first_mut() else {
             return;
@@ -3017,11 +3018,16 @@ impl FileEntry {
 
 /// 当前配置拼出来的 system prompt（载入时用它替换历史里那份旧 prompt）。
 fn system_message(config: &Config, system_override: Option<&str>) -> Message {
-    Message::system(config::build_system_prompt(
-        config,
-        system_override.or(config.system_prompt.as_deref()),
-        &config.append_system_prompt,
-    ))
+    // `chat(messages)` 显式给了 system → **整份就是它**（照抄）：不拼 `SYSTEM.md` / `AGENTS.md` /
+    // 记忆 / `append_system_prompt` / 运行时状态，一个字都不加。
+    match system_override {
+        Some(text) => Message::system(text),
+        None => Message::system(config::build_system_prompt(
+            config,
+            config.system_prompt.as_deref(),
+            &config.append_system_prompt,
+        )),
+    }
 }
 
 /// 会话 id 的兜底来源：目录名（`chat-20261120-…` 或用户给的 id）。
@@ -3201,7 +3207,7 @@ mod tests {
     /// `chat(messages)` 开头的 `system` = **换掉基础层**（不是又一条历史消息）：
     /// 多条按 `\n\n` 合；`AGENTS.md` / 记忆 / 运行时状态那些层照旧拼。
     #[test]
-    fn leading_system_messages_replace_the_base_prompt_layer() {
+    fn leading_system_messages_replace_the_prompt_verbatim() {
         let mut s = session();
         assert!(
             s.messages[0].content_text().contains("你是 pie"),
@@ -3214,19 +3220,21 @@ mod tests {
             Message::user("看这段"),
         ]);
 
-        let text = s.messages[0].content_text();
-        assert!(
-            text.starts_with("你是严格的代码评审\n\n只输出 JSON"),
-            "多条 system 按 \\n\\n 合成基础层：{text}"
-        );
-        assert!(!text.contains("你是 pie"), "基础层被换掉了：{text}");
-        assert!(
-            text.contains(config::RUNTIME_STATE_HEADING),
-            "其余层照旧拼（运行时状态永远在最后）：{text}"
+        // **照抄**：给什么就是什么，一个字都不加（记忆 / AGENTS.md / 运行时状态都不拼）
+        assert_eq!(
+            s.messages[0].content_text(),
+            "你是严格的代码评审\n\n只输出 JSON"
         );
         assert_eq!(s.messages.len(), 2, "system 不额外入历史：system + user");
         assert_eq!(s.messages[1].role, "user");
         assert_eq!(s.title.as_deref(), Some("看这段"), "标题照旧从 user 取");
+
+        // 之后每轮开头也不会往它尾巴上补「运行时状态」（否则第一轮干净、第二轮又冒出来）
+        s.refresh_runtime_state();
+        assert_eq!(
+            s.messages[0].content_text(),
+            "你是严格的代码评审\n\n只输出 JSON"
+        );
     }
 
     /// 中段（非开头）的 `system` 仍是普通消息，不换提示词。

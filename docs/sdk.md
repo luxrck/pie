@@ -71,19 +71,18 @@ pub async fn run(self) -> Result<ChatOutcome>;
 
 `Chat` **持有**一份 `Pie`（克隆共享会话槽），所以 `p.chat(..)` 之后 `p` 立刻可用。
 
-**改 system prompt 只有这一个入口**：`chat(..)` 开头的 `system` 消息换掉**基础层**
-（= `SYSTEM.md` / 内置 `prompts/system.md` 那一层），`AGENTS.md` / 记忆 /
-`append_system_prompt` / 运行时状态**照旧拼** —— 那些不是人设，是 agent 能干活的前提
-（cwd、项目规则、压缩恢复说明）。多条按 `\n\n` 合；**中段**（非开头）的 `system` 仍是普通消息。
+**改 system prompt 只有这一个入口**：`chat(..)` 开头的 `system` 消息**就是**那条 system
+（照抄，一个字都不加）。不给 `system` 时照旧按层拼（`SYSTEM.md` / `AGENTS.md` / 记忆 /
+`append_system_prompt` / 运行时状态）。
 
 ```rust
 p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).await?;
-// → system: [你的两行] + AGENTS.md + 记忆 + append + 运行时状态
+// 发出去就是 [system:"你是严格的代码评审", user:"看这段 diff"]
 ```
 
+多条 `system` 按 `\n\n` 合成一条；**中段**（非开头）的 `system` 仍是普通消息。
 覆盖落成 `custom{system}`（last-wins，`session.jsonl` 里看得见）→ `-r` / `/clear` / 压缩压实后都还在；
-值没变就不重写（不搅前缀缓存）。`Pie::llm(..)` 那条无会话的路**不发** system prompt
-（你给什么就是什么）。
+值没变就不重写（不搅前缀缓存）。`Pie::llm(..)` 那条无会话的路本来也是照抄。
 
 ### 3. `Batch<T>`（23 个方法 + `Stream`）
 

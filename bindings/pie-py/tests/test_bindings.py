@@ -1404,9 +1404,9 @@ def test_chat_tools_switches_for_the_following_steps_only(env, tmp_path):
     assert names(bodies[1]) == {"read"}, f"从 tools('read') 起只给 read：{names(bodies[1])}"
 
 
-def test_chat_with_a_system_message_replaces_the_base_prompt(env, tmp_path):
-    """`p.chat([{"role": "system", …}, …])`：开头的 system **换掉基础层**（不是又挂一条），
-    其余层（运行时状态…）照旧拼。用假端点记下的请求体验证。"""
+def test_chat_with_a_system_message_replaces_the_prompt_verbatim(env, tmp_path):
+    """`p.chat([{"role": "system", …}, …])`：开头的 system **就是**发出去那条（照抄，
+    不拼记忆 / 运行时状态），且不额外入历史。用假端点记下的请求体验证。"""
     import asyncio
 
     cfg, _, tools, server = env
@@ -1424,10 +1424,8 @@ def test_chat_with_a_system_message_replaces_the_base_prompt(env, tmp_path):
     out = asyncio.run(run())
     assert out["text"] == "ok"
     messages = server.requests[-1]["messages"]
-    assert messages[0]["role"] == "system"
-    assert messages[0]["content"].startswith("你是严格的代码评审")
-    assert "你是 pie" not in messages[0]["content"], "基础层被换掉了"
-    assert "## 运行时状态" in messages[0]["content"], "其余层照旧拼"
+    # **照抄**：发出去的 system 就是给的那条，一个字都不加
+    assert messages[0] == {"role": "system", "content": "你是严格的代码评审"}
     assert [m["role"] for m in messages[1:]] == ["user"], "system 不额外入历史"
 
 

@@ -36,8 +36,9 @@
 - **附件不挂 tool 消息**（实测 tool 消息里的 `file` 块只当图片、文档 400）→ 图与文档统一走紧随
   tool 消息的一条 `synthetic` user 消息；**每请求最多 20 个文档块**（重复引用也计数，图片不计），
   超出时本地把最老的降级成占位文本。
-- **改 system prompt 的唯一入口是 `chat(messages)` 开头的 `system`**（只换基础层，其余层照旧拼；
-  覆盖落 `custom{system}`，`-r`/`/clear`/压实都认）。别再想加 `Pie::system_prompt()` 之类的 setter。
+- **改 system prompt 的唯一入口是 `chat(messages)` 开头的 `system`**：**照抄**（给什么发什么，
+  不拼记忆/AGENTS/运行时状态）；覆盖落 `custom{system}`，`-r`/`/clear`/压实都认。
+  别再想加 `Pie::system_prompt()` 之类的 setter。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。

@@ -7,19 +7,20 @@
 用户拍板：“我需要可以修改 system_prompt，但没必要加两个接口（`.system_prompt` / `.append_system_prompt`），
 `Pie::chat(messages)` 就很合适。”落地：
 
-- **`chat(messages)` 开头的 `system` 换掉 system prompt 的「基础层」**（= `SYSTEM.md` / 内置
-  `prompts/system.md` 那一层）。`AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态**照旧拼** ——
-  那些不是人设，是 agent 能干活的前提（cwd、项目规则、压缩恢复说明）。多条按 `\n\n` 合；
-  **中段**（非开头）的 `system` 仍是普通消息，不换提示词。
+- **`chat(messages)` 开头的 `system` 就是发出去的那条 system —— 照抄，一个字都不加。**
+  `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态**全不拼**，
+  `refresh_runtime_state` 也跳过（否则第一轮干净、第二轮又冒出一节）。多条 `system` 按 `\n\n`
+  合成一条；**中段**（非开头）的 `system` 仍是普通消息。
+  （最初实现成“只换基础层、其余层照旧拼”——用户否掉了：`chat([sys, user])` 要的就是 `[sys, user]`。）
 - **覆盖落成 `custom{system}`（last-wins）**：`-r` 载入、`/clear`、`rebuild_log`（压实）都认它。
-  不落这一条的话，用户注入的角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
+  不落这一条的话，用户注入的提示词会在恢复会话时**静默消失**（比一开始就不支持更坏）。
   值没变就不重写 → 不搅服务端前缀缓存。
-- 优先级：会话覆盖 > `Config.system_prompt`（进程级默认） > 内置 `prompts/system.md`。
-  `Config.system_prompt` / `append_system_prompt` 仍是 `#[serde(skip)]` 的运行时字段（写不进 `config.toml`）。
+- 不传 `system` 时照旧按层拼；`Config.system_prompt`（进程级默认，`#[serde(skip)]`）只在这条路上生效。
 - 绑定：`Pie.chat` / `Chat.chat` 都收 `str | [{role, content}, …]`（以前只收 `str`）。
 
-验证：`cargo test` 530 lib + 5 bin + 13 doc（新增 3 条：基础层被替换 / 中段 system 不换 / 覆盖跨
-`save`+`load` 存活）；绑定 `pytest` 84 例（新增一条按请求体断言 system 被换、其余层仍在）。
+验证：`cargo test` 530 lib + 5 bin + 13 doc（新增 3 条：system 被照抄 / 中段 system 不换 / 覆盖跨
+`save`+`load` 存活）；绑定 `pytest` 84 例（新增一条按请求体断言 `messages[0] == {"role":"system","content":…}`）；
+真端点冒烟：`chat([{system:"只会说收到"},{user:"你好"}])` → 请求里就是这两条，回「收到」。
 
 ## 2026-11-29（二）（SDK 收敛：删 `Llm` / tape / cache，`Chat::then` 收 async 闭包）
 

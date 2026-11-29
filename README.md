@@ -294,8 +294,7 @@ for row in &rows { println!("{} → {}", row.id, row.session_dir.as_ref().map(|d
   `p.chat(..).tools(..)`（**从这一步起**换，不消耗回合）、`spawn(..).tools(..)`（只这一批子任务）。
   输入两种：`"read,ls"`（按 `--tools` 说明裁内置 + shell 白名单）或一张 `Registry`（唯一能带自定义/插件工具的入口）。
 - **改 system prompt 只有一个入口**：`p.chat(Prompt::system_user("你是评审", "看这段"))` —— 开头的
-  `system` 换掉**基础层**（`SYSTEM.md` / 内置那份），`AGENTS.md` / 记忆 / 运行时状态照旧拼；
-  会话里落一条 `custom{system}`，`-r` / `/clear` 之后都在。
+  `system` 就是发出去那条（照抄，不拼任何层）；会话里落一条 `custom{system}`，`-r` / `/clear` 之后都在。
 - `&p` / `p.clone()` = 同一条对话；`p.fork(..)` / `p.spawn(..)` = 独立对话。
 - 取消只有一个入口 `p.cancel()`：停这一支（在飞打断 + 本链后续回合不跑 + 派生子任务一起停），
   **不粘滞**（下一次 `chat` 照常），**往下传不往上**；要提前拿句柄用 `p.cancel_handle()`。

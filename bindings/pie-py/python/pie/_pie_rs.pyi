@@ -563,8 +563,8 @@ class Chat:
     def chat(self, text: str | Sequence[Mapping[str, Any]]) -> Chat:
         """再说一句（`str`）或一批消息（`[{role, content}, …]`）。
 
-        列表**开头**的 `system` 消息换掉 system prompt 的**基础层**（= 改提示词的唯一入口）；
-        `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态那些层照旧拼。
+        列表**开头**的 `system` 消息**就是**发出去那条 system（照抄，不拼记忆 / 运行时状态）——
+        改提示词就靠它；不给就是默认那套分层拼装。
         """
     def then(self, f: Callable[[int, int, str, list[dict[str, Any]]], str | None]) -> Chat:
         """入队**一段策略**：`f(index, stage_index, answer, messages)` 返回一句 `str` 就注入成下一条
