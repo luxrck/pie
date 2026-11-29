@@ -15,8 +15,16 @@
 //! | [`crate::cancel::Cancel`] | **立即** | 停止 / Esc |
 //! | `Inbox` | **回合边界**（[`Session::drain_inbox`](crate::session::Session::drain_inbox)） | 递话 / steer / 追加任务 |
 //!
-//! 消息**不落盘**：一旦被 drain 就变成 `session.jsonl` 里的一条 user 消息（带
+//! 消息**不落盘**：一旦被 drain 就变成 `session.jsonl` 里的消息（带
 //! [`Message::source`](crate::llm::Message)）；没 drain 就崩 = 丢（它还没生效，丢了是对的）。
+//!
+//! **一条消息 = 一批 `Message`**（`0..n` 条 `system` + `1..n` 条 `user`，**最后一条必须是 user**）。
+//! 为什么允许 `system`：那是"父给子追加一条规则"的正当需求；为什么不允许多的 `system` 收尾：
+//! 那样这一批不构成"一次提问"，下一轮模型没有要回应的问题。**`assistant` / `tool` 一律不收**——
+//! 那是伪造对方说过的话 / 远程触发工具，两件事都不能由外部来做。
+//!
+//! 进程内路由表：[`route`] / [`lookup`] / [`unroute`]，键是**会话目录的绝对路径**（不是 session id
+//! —— 不同的树里都可能有 `children/agent-1`，id 会撞）。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +36,12 @@ use serde::{Deserialize, Serialize};
 /// 默认队列上限：满了 `push` 明确报错（**不静默丢**，也不无限涨）。
 pub const DEFAULT_INBOX_MAX: usize = 64;
 
-/// 单条消息的字节上限（16 KiB）：够一次纠偏，又不至于让外部客户端把整份日志塞进来。
-pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// **一批**消息的正文总字节上限（32 KiB）：够一次纠偏 + 几条规则，又不至于让外部客户端
+/// 把整份日志塞进来。
+pub const MAX_BATCH_BYTES: usize = 32 * 1024;
+
+/// 一批最多几条（`system` + `user` 合计）。
+pub const MAX_BATCH_ITEMS: usize = 8;
 
 /// 这话是**谁**说的（落进 `Message.source`，只进会话文件、不进 API）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,20 +73,36 @@ pub struct InboxMsg {
     /// 单调递增 id（投递方拿它做回执 / 去重）。
     pub id: u64,
     pub from: Sender,
-    pub text: String,
+    /// `0..n` 条 `system` + `1..n` 条 `user`（最后一条必须是 `user`）。
+    pub messages: Vec<crate::llm::Message>,
     /// 投递时刻（`config::now()`，仓里唯一的时钟出口）。
     pub at: Duration,
 }
 
+impl InboxMsg {
+    /// 正文（给日志 / 测试用；真实投递走 `messages`）。
+    pub fn text(&self) -> String {
+        self.messages
+            .iter()
+            .map(|m| m.content_text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// `push` 的失败语义（都是**明确错误**，不静默丢）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxError {
     /// 队列满了（投递方该重试或放弃，而不是以为送达了）。
     Full { max: usize },
-    /// 文本为空（只有空白）。
+    /// 一条也没有（或全是空白）。
     Empty,
-    /// 文本过长（超过 [`MAX_TEXT_BYTES`]）。
+    /// 正文太长（超过 [`MAX_BATCH_BYTES`]）。
     TooLong { limit: usize },
+    /// 条数太多（超过 [`MAX_BATCH_ITEMS`]）。
+    TooMany { limit: usize },
+    /// 角色不对：只收 `system` / `user`（且最后一条必须是 `user`）。
+    BadRole { index: usize, detail: String },
 }
 
 impl std::fmt::Display for InboxError {
@@ -82,7 +110,11 @@ impl std::fmt::Display for InboxError {
         match self {
             InboxError::Full { max } => write!(f, "收件箱已满（{max} 条）"),
             InboxError::Empty => write!(f, "消息是空的"),
-            InboxError::TooLong { limit } => write!(f, "消息超过 {limit} 字节"),
+            InboxError::TooLong { limit } => write!(f, "正文超过 {limit} 字节"),
+            InboxError::TooMany { limit } => write!(f, "一次最多 {limit} 条"),
+            InboxError::BadRole { index, detail } => {
+                write!(f, "第 {} 条不合规：{detail}", index + 1)
+            }
         }
     }
 }
@@ -118,6 +150,107 @@ impl Default for Inbox {
     }
 }
 
+/// 结构校验（**策略**不在这里）：非空、条数、角色、最后一条是 `user`、总字节。
+///
+/// "谁能发 `system`" 放在调用方（[`crate::pie::Pie::send`]）——它才知道发送方是 agent 还是人。
+pub fn validate(messages: &[crate::llm::Message]) -> Result<(), InboxError> {
+    if messages.is_empty() {
+        return Err(InboxError::Empty);
+    }
+    if messages.iter().all(|m| m.content_text().trim().is_empty()) {
+        return Err(InboxError::Empty);
+    }
+    if messages.len() > MAX_BATCH_ITEMS {
+        return Err(InboxError::TooMany {
+            limit: MAX_BATCH_ITEMS,
+        });
+    }
+    let mut total = 0usize;
+    for (i, m) in messages.iter().enumerate() {
+        match m.role.as_str() {
+            "user" | "system" => {}
+            other => {
+                return Err(InboxError::BadRole {
+                    index: i,
+                    detail: format!("只收 system / user，收到 {other}"),
+                });
+            }
+        }
+        let text = m.content_text();
+        if text.trim().is_empty() {
+            return Err(InboxError::BadRole {
+                index: i,
+                detail: "正文是空的".to_string(),
+            });
+        }
+        total += text.len();
+    }
+    if total > MAX_BATCH_BYTES {
+        return Err(InboxError::TooLong {
+            limit: MAX_BATCH_BYTES,
+        });
+    }
+    if messages.last().map(|m| m.role.as_str()) != Some("user") {
+        return Err(InboxError::BadRole {
+            index: messages.len() - 1,
+            detail: "最后一条必须是 user（否则这一轮没有要回应的问题）".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// **进程内路由表**：会话目录（绝对路径）→ 它的收件箱。
+///
+/// 键用**路径**而不是 session id：不同的树里都可能有 `children/agent-1`，id 会撞。
+static ROUTES: std::sync::LazyLock<Mutex<std::collections::HashMap<std::path::PathBuf, Inbox>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, Inbox>>
+{
+    ROUTES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 登记一条会话（`Session::at` 调；进程内可见）。
+pub fn route(dir: &std::path::Path, inbox: Inbox) {
+    routes().insert(normalize(dir), inbox);
+}
+
+/// 注销（`Session::drop` 调）。
+pub fn unroute(dir: &std::path::Path) {
+    routes().remove(&normalize(dir));
+}
+
+/// 按会话目录取收件箱（`None` = 这个进程里没有这条会话，或者它已经结束）。
+pub fn lookup(dir: &std::path::Path) -> Option<Inbox> {
+    routes().get(&normalize(dir)).cloned()
+}
+
+/// 路径归一：**纯词法**，绝不碰文件系统。
+///
+/// 为什么不用 `canonicalize`：① 会话目录在 `save` 之前根本不存在（那时 canonicalize 必失败 →
+/// 存的是原样路径，等目录建出来再查就永远对不上）；② macOS 上 `/var` 与 `/private/var` 是
+/// 同一个地方的两个名字，canonicalize 会中途改口。所以只做"相对 → 绝对"和 `.`/`..` 化简。
+pub(crate) fn normalize(dir: &std::path::Path) -> std::path::PathBuf {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    let mut out = std::path::PathBuf::new();
+    for part in abs.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 impl Inbox {
     pub fn new(max: usize) -> Self {
         Self {
@@ -137,16 +270,12 @@ impl Inbox {
     /// 投递一条：返回 id（给投递方做回执）。
     ///
     /// 满了 / 空 / 过长 → **明确报错**，绝不静默丢（"以为送达了"是最坏的一种失败）。
-    pub fn push(&self, from: Sender, text: impl Into<String>) -> Result<u64, InboxError> {
-        let text = text.into();
-        if text.trim().is_empty() {
-            return Err(InboxError::Empty);
-        }
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(InboxError::TooLong {
-                limit: MAX_TEXT_BYTES,
-            });
-        }
+    pub fn push(
+        &self,
+        from: Sender,
+        messages: Vec<crate::llm::Message>,
+    ) -> Result<u64, InboxError> {
+        validate(&messages)?;
         let id = {
             let mut queue = self.lock();
             if queue.len() >= self.inner.max {
@@ -158,7 +287,7 @@ impl Inbox {
             queue.push_back(InboxMsg {
                 id,
                 from,
-                text,
+                messages,
                 at: crate::config::now(),
             });
             id
@@ -223,19 +352,24 @@ mod tests {
         Inbox::new(4)
     }
 
+    /// 一条 user 消息（测试里最常用的形状）。
+    fn say(text: &str) -> Vec<crate::llm::Message> {
+        vec![crate::llm::Message::user(text)]
+    }
+
     /// FIFO + id 单调 + `drain` 取空。
     #[test]
     fn push_is_fifo_and_drain_empties() {
         let b = inbox();
         assert!(b.is_empty());
-        assert_eq!(b.push(Sender::Human, "第一句").unwrap(), 1);
+        assert_eq!(b.push(Sender::Human, say("第一句")).unwrap(), 1);
         assert_eq!(
             b.push(
                 Sender::Agent {
                     session: "s1".into(),
-                    name: None
+                    name: None,
                 },
-                "第二句"
+                say("第二句"),
             )
             .unwrap(),
             2
@@ -243,8 +377,8 @@ mod tests {
         assert_eq!(b.len(), 2);
         let got = b.drain();
         assert_eq!(
-            got.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
-            ["第一句", "第二句"]
+            got.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            ["第一句".to_string(), "第二句".to_string()]
         );
         assert!(matches!(got[1].from, Sender::Agent { .. }));
         assert!(b.is_empty());
@@ -254,23 +388,26 @@ mod tests {
     #[test]
     fn full_queue_rejects_loudly() {
         let b = Inbox::new(2);
-        b.push(Sender::Human, "a").unwrap();
-        b.push(Sender::Human, "b").unwrap();
-        assert_eq!(b.push(Sender::Human, "c"), Err(InboxError::Full { max: 2 }));
+        b.push(Sender::Human, say("a")).unwrap();
+        b.push(Sender::Human, say("b")).unwrap();
+        assert_eq!(
+            b.push(Sender::Human, say("c")),
+            Err(InboxError::Full { max: 2 })
+        );
         b.drain();
-        assert!(b.push(Sender::Human, "c").is_ok(), "取空之后又能收");
+        assert!(b.push(Sender::Human, say("c")).is_ok(), "取空之后又能收");
     }
 
     /// 空 / 过长也明确报错。
     #[test]
     fn empty_and_too_long_are_errors() {
         let b = inbox();
-        assert_eq!(b.push(Sender::Human, "   "), Err(InboxError::Empty));
-        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert_eq!(b.push(Sender::Human, say("   ")), Err(InboxError::Empty));
+        let long = "x".repeat(MAX_BATCH_BYTES + 1);
         assert_eq!(
-            b.push(Sender::Human, long),
+            b.push(Sender::Human, say(&long)),
             Err(InboxError::TooLong {
-                limit: MAX_TEXT_BYTES
+                limit: MAX_BATCH_BYTES
             })
         );
         assert!(b.is_empty(), "报错的那些一条都不该进队列");
@@ -299,10 +436,10 @@ mod tests {
         let b2 = b.clone();
         let producer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            b2.push(Sender::Human, "来了").unwrap();
+            b2.push(Sender::Human, say("来了")).unwrap();
         });
         let got = b.wait(Duration::from_secs(2)).await.expect("应当等到");
-        assert_eq!(got.text, "来了");
+        assert_eq!(got.text(), "来了");
         assert_eq!(b.len(), 1, "`wait` 只看不动 —— 消费仍走 drain");
         producer.await.unwrap();
     }

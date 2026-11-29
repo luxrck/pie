@@ -249,6 +249,7 @@ impl Drop for Session {
     ///
     /// ⚠ 发事件的是 drop 的那条线程（TUI 主线程 / 绑定回收对象那条）—— 监听者里同样别阻塞。
     fn drop(&mut self) {
+        crate::inbox::unroute(&self.path);
         self.bus.send(
             Event::Session(SessionEvent::Close {
                 id: config::name_of(&self.path),
@@ -2906,6 +2907,8 @@ impl Session {
     fn attach_extensions(&mut self) {
         // 会话身份：宿主帧（事件与动作）都带它 —— 宿主是进程级共享的，得让它知道这是哪个会话。
         let session_id = config::name_of(&self.path);
+        // 进程内收件箱路由：父/子/兄弟 agent 靠它按**会话目录**找到我（见 `crate::inbox`）
+        crate::inbox::route(&self.path, self.inbox.clone());
         // 动作入口登记进进程级路由：宿主发来的方法调用靠 `session_id` 找到本会话。
         // （即便没有插件订阅也要登记：动作与订阅是两条通道。）
         self.registry
@@ -2952,14 +2955,18 @@ impl Session {
     ///   （`-r` 的列表、压缩水位都读它）；标题也只从人说的一句里取。
     fn drain_inbox(&mut self) {
         for msg in self.inbox.drain() {
-            let counts = msg.from.counts_as_turn();
-            let text = msg.text.clone();
-            if counts {
-                self.take_title(&text);
-            }
-            self.push_message(Message::user_from(msg));
-            if counts {
-                self.turn_count += 1;
+            for mut m in msg.messages {
+                // 逐条标来源：`-r` 复盘才看得出"这句是 agent-1 说的"
+                m.source = Some(msg.from.clone());
+                let counts = msg.from.counts_as_turn() && m.role == "user";
+                if counts {
+                    let text = m.content_text();
+                    self.take_title(&text);
+                }
+                self.push_message(m);
+                if counts {
+                    self.turn_count += 1;
+                }
             }
         }
     }
@@ -3247,7 +3254,7 @@ mod tests {
                     session: "parent".into(),
                     name: Some("agent-1".into()),
                 },
-                "把那三个测试也补上",
+                vec![Message::user("把那三个测试也补上")],
             )
             .expect("投递");
         assert_eq!(s.inbox.len(), 1);
@@ -3274,7 +3281,10 @@ mod tests {
     fn human_inbox_messages_count_as_turns() {
         let mut s = session();
         s.inbox
-            .push(crate::inbox::Sender::Human, "换成 dotnet 的那套")
+            .push(
+                crate::inbox::Sender::Human,
+                vec![Message::user("换成 dotnet 的那套")],
+            )
             .expect("投递");
         s.drain_inbox();
         assert_eq!(s.turn_count, 1);
@@ -3291,7 +3301,7 @@ mod tests {
                 crate::inbox::Sender::External {
                     client: "watch".into(),
                 },
-                "跑偏了",
+                vec![Message::user("跑偏了")],
             )
             .expect("锁外投递");
         assert_eq!(s.inbox.len(), 1, "句柄与字段是同一个队列");
@@ -3305,14 +3315,10 @@ mod tests {
     /// `source` **不进 API**（模型看不出来源），但**进会话文件**（`-r` 复盘要看）。
     #[test]
     fn source_is_local_only() {
-        let msg = Message::user_from(crate::inbox::InboxMsg {
-            id: 1,
-            from: crate::inbox::Sender::Agent {
-                session: "s".into(),
-                name: None,
-            },
-            text: "hi".into(),
-            at: std::time::Duration::ZERO,
+        let mut msg = Message::user("hi");
+        msg.source = Some(crate::inbox::Sender::Agent {
+            session: "s".into(),
+            name: None,
         });
         let api = msg.to_api();
         assert!(api.get("source").is_none(), "请求体里不该有 source：{api}");

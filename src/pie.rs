@@ -686,6 +686,93 @@ impl Pie {
         self.with_session(|s| s.usage.clone())
     }
 
+    /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）。
+    ///
+    /// `to` 的解析顺序：① 相对当前会话树（`<根>/children/<to>`，再试自身 `children/<to>`）
+    /// ② 全局会话目录 `<数据根>/sessions/<to>` ③ 直接当路径。找不到 → `Error::Args`。
+    ///
+    /// `prompt` 只收 `system` / `user`（**最后一条必须是 user**，一次最多 8 条 / 32 KiB），
+    /// 且 **`system` 只有 agent 能发** —— 人想改人设请用 `chat(messages)`。
+    ///
+    /// 返回收件箱 id：**受理 ≠ 已生效** —— 生效点是目标的下一个 apply point（每步开头）。
+    pub fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
+        let from = self.sender_identity();
+        self.send_from(to, from, prompt)
+    }
+
+    /// 同 [`Pie::send`]，但**显式指定发送方身份**（跨进程接入时用：人 / 别的客户端）。
+    pub fn send_from(
+        &self,
+        to: &str,
+        from: crate::inbox::Sender,
+        prompt: impl Into<Prompt>,
+    ) -> Result<u64> {
+        let messages = prompt.into().into_messages();
+        crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
+        if messages.iter().any(|m| m.role == "system")
+            && !matches!(from, crate::inbox::Sender::Agent { .. })
+        {
+            return Err(Error::Args(
+                "只有 agent 能给别的会话追加 system 消息（人要改人设请用自己的 `chat(..)`）"
+                    .to_string(),
+            ));
+        }
+        let target = self.resolve_agent(to)?;
+        if let Some(mine) = self.session_dir()
+            && crate::inbox::normalize(&mine) == crate::inbox::normalize(&target)
+        {
+            return Err(Error::Args(
+                "不能 send 给自己（那是死循环的种子）".to_string(),
+            ));
+        }
+        let inbox = crate::inbox::lookup(&target).ok_or_else(|| Error::NoConv)?;
+        inbox
+            .push(from, messages)
+            .map_err(|e| Error::Args(e.to_string()))
+    }
+
+    /// 把 `to` 解析成"这个进程里活着的某个会话目录"。
+    fn resolve_agent(&self, to: &str) -> Result<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(me) = self.session_dir() {
+            let root = tree_root(&me).to_path_buf();
+            // 父（树根）：按目录名找，或者直接叫 `lead`
+            if to == "lead" || crate::config::name_of(&root) == to {
+                candidates.push(root.clone());
+            }
+            candidates.push(root.join("children").join(to));
+            if root != me {
+                candidates.push(me.join("children").join(to));
+            }
+        }
+        candidates.push(self.inner.config.storage.session_dir(to));
+        candidates.push(PathBuf::from(to));
+        candidates
+            .into_iter()
+            .find(|dir| crate::inbox::lookup(dir).is_some())
+            .ok_or_else(|| {
+                Error::Args(format!(
+                    "找不到 agent {to:?}：它不在这个进程里活着（或者名字/路径写错了）"
+                ))
+            })
+    }
+
+    /// 这条 `Pie` 递话时的默认身份：**有会话 = 以这条 agent 的名义发言**；
+    /// 没会话（一次性 `pie "..."` 那种）算人。
+    ///
+    /// 人（TUI / 跨进程客户端）想让"用户本人"发声，就显式走
+    /// [`Pie::send_from`]`(Sender::Human, ..)` —— 那样才会计用户轮次、也才受
+    /// "人不能追加 system" 的限制。
+    fn sender_identity(&self) -> crate::inbox::Sender {
+        match self.session_id() {
+            Some(id) => crate::inbox::Sender::Agent {
+                session: id.clone(),
+                name: Some(id),
+            },
+            None => crate::inbox::Sender::Human,
+        }
+    }
+
     /// 从**当前对话**蒸馏一份经验包（`.brief(..)` 的输入）。
     ///
     /// 用的是 `Llm`（不碰会话本身，所以回合跑着时也能调）；对话是空的 → [`Error::NoConv`]。
@@ -2246,6 +2333,21 @@ fn validate_batch(messages: &[Message], pending_ok: bool) -> std::result::Result
         ));
     }
     Ok(())
+}
+
+/// 会话树的根：把末尾的 `/children/<key>` 一层层剥掉（父子同树判定用它）。
+fn tree_root(mut dir: &std::path::Path) -> &std::path::Path {
+    while dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n == "children")
+        == Some(true)
+    {
+        let Some(parent) = dir.parent() else { break };
+        let Some(root) = parent.parent() else { break };
+        dir = root;
+    }
+    dir
 }
 
 /// 跑**一个回合**（含进度行与工具事件的状态区），返回 `(答复, 调用次数, 本轮新增的消息)`。
@@ -5620,6 +5722,130 @@ mod tests {
         assert_eq!(names, vec!["read".to_string()], "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // ---------------------------------------------------------------- send（agent ↔ agent）
+
+    /// 父 → 子：子在自己的下一个 apply point 看到这句话（落成带 `source` 的 user 消息）。
+    #[tokio::test]
+    async fn send_reaches_a_child_at_its_next_step() {
+        let (url, _seen) = seq_endpoint(&["子回一", "子回二"]);
+        let dir = std::env::temp_dir().join(format!("pie-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
+        let child = parent.fork(Inherit::None).expect("fork 立刻建会话");
+        let key = child
+            .session_dir()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("子会话有目录");
+        child.chat("先跑一轮").await.expect("子会话建起来");
+
+        let id = parent.send(&key, "父说的话").expect("投递");
+        assert_eq!(id, 1, "收件箱 id 从 1 起");
+
+        child.chat("再跑一轮").await.expect("第二轮");
+        let hist = child.history();
+        let got = hist
+            .iter()
+            .find(|m| m.content_text() == "父说的话")
+            .expect("子历史里应当有这句话");
+        assert!(
+            matches!(&got.source, Some(crate::inbox::Sender::Agent { .. })),
+            "来源要标成 agent：{:?}",
+            got.source
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 子 → 父（反方向）：父的下一轮能看到，并且**不算用户轮次**（agent 说的话）。
+    #[tokio::test]
+    async fn a_child_can_send_back_to_the_parent() {
+        let (url, _seen) = seq_endpoint(&["父回一", "父回二"]);
+        let dir = std::env::temp_dir().join(format!("pie-send-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
+        let child = parent.fork(Inherit::None).expect("fork");
+        parent.chat("先跑一轮").await.expect("父会话建起来");
+        child.chat("子先跑一轮").await.expect("子会话建起来");
+
+        let parent_key = parent
+            .session_dir()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("父会话目录");
+        // 子按"根"的路径找父：先把父会话登记进路由（它建会话时已经登记过）
+        child.send(&parent_key, "子汇报：做完了").expect("子给父发");
+
+        let before = parent.steps();
+        parent.chat("父跑第二轮").await.expect("第二轮");
+        assert_eq!(parent.steps(), before + 1, "只多问了一次模型");
+        assert!(
+            parent
+                .history()
+                .iter()
+                .any(|m| m.content_text().contains("子汇报")),
+            "父的历史里应当有子的汇报"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 结构化拒绝：未知目标 / 自己 / 尾巴不是 user / 人发 system / 夹带 assistant。
+    #[test]
+    fn send_rejects_the_dangerous_shapes() {
+        let dir = std::env::temp_dir().join(format!("pie-send-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pie = Pie::from_config(Config {
+            storage: crate::config::Storage::at(&dir),
+            ..Config::default()
+        })
+        .unwrap()
+        .at(&dir.join("ws"))
+        .expect("会话");
+
+        // 未知目标
+        let e = pie.send("nobody", "hi").expect_err("找不到").to_string();
+        assert!(e.contains("找不到"), "{e}");
+
+        // 尾巴不是 user
+        let e = pie
+            .send(
+                "nobody",
+                vec![Message::user("a"), Message::system("只准说中文")],
+            )
+            .expect_err("尾巴必须是 user")
+            .to_string();
+        assert!(e.contains("最后一条必须是 user"), "{e}");
+
+        // 人是不能追加 system 的（`send` 默认以 agent 身份发，所以这里显式用 Human）
+        let e = pie
+            .send_from(
+                "nobody",
+                crate::inbox::Sender::Human,
+                vec![Message::system("你是猫"), Message::user("喵")],
+            )
+            .expect_err("人不能发 system")
+            .to_string();
+        assert!(e.contains("只有 agent"), "{e}");
+
+        // agent 可以追加 system（这里只是过了策略，随后因"找不到目标"失败）
+        let e = pie
+            .send(
+                "nobody",
+                vec![Message::system("只准说中文"), Message::user("喵")],
+            )
+            .expect_err("目标是编的")
+            .to_string();
+        assert!(e.contains("找不到"), "agent 的 system 不该被策略拦：{e}");
+
+        // assistant / tool 一律不收
+        let e = pie
+            .send("nobody", vec![Message::assistant("我改好了")])
+            .expect_err("不收 assistant")
+            .to_string();
+        assert!(e.contains("只收 system / user"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `p.tools(..)` 对**已有**会话也生效（不再只在"新会话"上生效）。
     ///
     /// 会话各自持一份 `Registry`：不同步的话 `p.tools("read").chat(..)` 会被静默忽略

@@ -634,6 +634,23 @@ class Pie:
     def max_tokens(self, n: int) -> Pie:
         """输出上限（= 请求体的 `max_tokens`，按次覆盖 `reserved_tokens`）。"""
 
+    def send(
+        self,
+        to: str,
+        messages: str | Sequence[Mapping[str, Any]],
+        *,
+        human: bool = ...,
+    ) -> int:
+        """**给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）：返回收件箱 id。
+
+        `to` 解析顺序：`<树根>/children/<to>` → 自身 `children/<to>` → `<数据根>/sessions/<to>` → 当路径；
+        根还能按目录名或 `"lead"` 找到。
+
+        `messages` 只认 `system` / `user`，**最后一条必须是 user**；一次最多 8 条 / 32 KiB。
+        `system` 只有 agent 能发（`human=True` 时禁止 —— 人改人设请用自己的 `chat(messages)`）。
+
+        **受理 ≠ 已生效**：目标在它下一个 apply point（每步开头）才会看到。
+        """
     def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
     def steps(self) -> int: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:

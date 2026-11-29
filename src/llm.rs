@@ -271,19 +271,6 @@ impl Message {
         }
     }
 
-    /// 一条**从收件箱进来**的 user 消息：正文 + 来源（另一个 agent / 跨进程客户端）。
-    ///
-    /// 与 [`Message::user`] 的唯一区别就是 `source` —— 它让 `-r` 复盘能分清"谁说的"，
-    /// 也让 `turn_count` 不必把 agent 之间互发的话算成用户轮次。
-    pub fn user_from(msg: crate::inbox::InboxMsg) -> Self {
-        Self {
-            role: "user".into(),
-            content: Some(Content::Text(msg.text)),
-            source: Some(msg.from),
-            ..Default::default()
-        }
-    }
-
     /// 纯文本 assistant（无 `tool_calls` / `reasoning_content`）。
     ///
     /// 带工具调用或思考内容的那条得自己设字段（它们在 `aturn` 里由模型返回值填）。

@@ -1520,6 +1520,45 @@ def test_llm_options_rejects_unknown_response_format(env):
         pie.LlmOptions(response_format="xml")
 
 
+def test_send_delivers_to_a_child_agent(env, tmp_path):
+    """`p.send(child, "…")`：父 → 子递话，子在下一轮看到（带 source），且**不算用户轮次**。
+
+    返回的是收件箱 id（受理 ≠ 已生效）。找不到目标 / 尾巴不是 user / 人发 system 都要明确报错。
+    """
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    parent = pie.Pie(config=cfg).at(str(tmp_path / "ws")).tools(tools)
+    child = parent.fork("none")
+    child.chat("先跑一轮")  # 先把子会话建出来（fork 会立刻建，这里只是让它有历史）
+
+    key = child.session_dir().rstrip("/").split("/")[-1]
+    msg_id = parent.send(key, "父说的话")
+    assert msg_id == 1, "收件箱 id 从 1 起"
+
+    async def run():
+        return await child.chat("再跑一轮")
+
+    asyncio.run(run())
+    said = [
+        m for m in child.history()
+        if isinstance(m.get("content"), str) and m["content"] == "父说的话"
+    ]
+    assert said, "子历史里应当有父说的话"
+    assert said[0].get("source", {}).get("kind") == "agent", said[0].get("source")
+
+    # 明确报错：未知目标 / 尾巴不是 user / 人不能发 system
+    with pytest.raises(pie.PieError, match="找不到"):
+        parent.send("nobody", "hi")
+    with pytest.raises(pie.PieError, match="最后一条必须是 user"):
+        parent.send("nobody", [{"role": "user", "content": "a"},
+                               {"role": "system", "content": "只准说中文"}])
+    with pytest.raises(pie.PieError, match="只有 agent"):
+        parent.send("nobody", [{"role": "system", "content": "你是猫"},
+                               {"role": "user", "content": "喵"}], human=True)
+
+
 def test_chat_then_accepts_an_async_callback(env, tmp_path):
     """`Chat.then` 的回调可以是 `async def`：协程会被 await 完再取返回值（goal/round-driver 的写法）。
 

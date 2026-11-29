@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（八）（`Pie::send`：agent ↔ agent 递话；`Inbox` 一批消息；进程内路由）
+
+接上一条的 `Inbox`：现在**发得出去**了（进程内，仍然没有 socket / 文件 / daemon）。
+
+- **`Inbox` 从"一段文本"变成"一批 `Message`"**：`0..n 条 system + 1..n 条 user`，**最后一条必须是
+  user**（否则这一批不构成"一次提问"）。`assistant` / `tool` 一律拒：那是伪造对方说过的话 /
+  远程触发工具，两件都不能由外部来做。上限：8 条 / 32 KiB。
+- **`system` 只有 agent 能发**：人想改人设请用自己的 `chat(messages)`；agent 之间追加规则是正当需求。
+  · 注意 system 会被**轮次级压缩**带走（span = 相邻两个 user 之间的一切）→ 想长期生效要重复注入。
+- **`Pie::send(to, prompt)` / `send_from(to, Sender, prompt)`**：`to` 解析顺序
+  `<树根>/children/<to>` → 自身 `children/<to>` → `<数据根>/sessions/<to>` → 当路径；
+  根的目录名或 `"lead"` 也算。找不到 / 自己 / 形状不对 → `Error::Args`。
+- **进程内路由表**（`inbox::route/lookup/unroute`）：键是**会话目录的绝对路径**（不是 session id ——
+  不同的树里都有 `children/agent-1`，id 会撞）。`Session::at` 登记、`Drop` 注销。
+  ⚠ 归一化**纯词法**（相对→绝对 + `.`/`..` 化简），绝不 `canonicalize`：会话目录在 `save` 前不存在、
+  且 macOS 上 `/var` 与 `/private/var` 是同一个地方的两个名字。
+- `send` 的默认身份：**有会话 = 以这条 agent 的名义**；没会话（一次性 `pie "..."`）算人。
+  人（TUI / 外部客户端）显式走 `send_from(Sender::Human, ..)` —— 那才计用户轮次、也才受 system 限制。
+- 绑定：`p.send(to, messages, *, human=False) -> int`。
+
+验证：`cargo test` **545 lib**（+3：父→子在下一轮看到 / 子→父 / 五种危险形状被拒）+ 5 bin + 13 doc；
+绑定 `pytest` **92** 例（+1：send 端到端 + 三种报错）。
+
 ## 2026-11-29（七）（`Chat.then` 收 async 回调；`Round` 口径对齐；goal/round-driver 示例）
 
 用户问"能不能用 `chat.then` + 异步函数模拟 user_agent 做 goal + round-driver"。查出来三处挡路：
