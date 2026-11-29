@@ -1408,7 +1408,7 @@ impl Config {
     /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）。
     ///
     /// ⚠ 入口只有「首次落盘一份默认配置」（`ensure_config_file`）与测试。**`/model` / `/thinking`
-    /// 不走这里**：那两个是会话级的（见 `Session::set_model`）——会话里的尝试不该改全局默认值。
+    /// 不走这里**：那两个是会话级的（见 `Session::model`）——会话里的尝试不该改全局默认值。
     /// 两个 TOML 没有的东西要转写（与 `Deserialize` 侧对称）：
     ///   - `reserved_tokens = None` 写成 `"auto"`（TOML 没有 null）；
     ///   - `compaction = None` 写成 `false`，某一级关掉写成 `tool = false`；

@@ -727,7 +727,7 @@ session.on("tool_call", stop)
     }
 
     /// **排队档也走通了真宿主**：插件 `S.set_model(…)` → 帧 → Rust 受理 → 入队；再由 apply point
-    /// （`drain_actions`）真的落到 `Session::set_model` 上。
+    /// （`drain_actions`）真的落到 `Session::model` 上。
     ///
     /// 立即档（`cancel`）在 `a_plugin_can_act_on_the_session` 里已经端到端过了；排队档与它的差别
     /// 只在 `Actions::submit` 走哪个分支，所以这里一路验到「配置真的变了」。

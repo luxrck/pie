@@ -228,7 +228,7 @@ impl CompactEvent {
 /// 与绑定那套（`content_delta` / `tool_call` …）同形。
 ///
 /// ⚠ 生产点现状：`aturn` 里发 `TurnStart` / `TurnDone` / `Compacted`；`Session::clear_window` 发
-/// `Cleared`；`Session::set_model` 发 `ModelChanged`。**还没接的**：`CwdChanged`（`/cd` 改的是进程
+/// `Cleared`；`Session::model` 发 `ModelChanged`。**还没接的**：`CwdChanged`（`/cd` 改的是进程
 /// 工作目录，触发点在 TUI 那层）、`Start`（发生在 `Session::new` / `Session::load` 的构造期 ——
 /// 那时监听者还没注册上，发了也没人收，所以要发得由调用方在订阅之后补）。
 #[derive(Debug, Clone, Serialize)]

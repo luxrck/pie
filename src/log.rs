@@ -141,7 +141,7 @@ pub(crate) fn progress_suspended() -> bool {
 /// 挂起就地刷新的凭据（drop 即恢复）。
 pub struct Suspend;
 
-/// 有进度条在画（`Spawn` / `Batch` 的 `ProgressBar`）时调用：期间 `progress` 不进 stderr。
+/// 有进度条在画（`Batch` 的 `ProgressBar`）时调用：期间 `progress` 不进 stderr。
 pub fn suspend_progress() -> Suspend {
     suspended().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Suspend

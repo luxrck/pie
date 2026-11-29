@@ -9,7 +9,7 @@
 //!     （user 保留），原文落盘成 `[轮次原文已保存: <path>]`，摘要只留模型最终输出；
 //!   - **会话级**（level 3）：当前轮之前的整段历史落盘成**窗口块**
 //!     （`~/.pie/context/session-<hash>`；被会话 meta 的 `compaction_events` 引用，GC 不碰。`/clear` 归档的窗口块
-//!     另在 `~/.pie/windows/`，见 [`crate::config::Storage::windows`]），
+//!     另在会话目录的 `windows/`，见 `Storage::session_windows`），
 //!     插一条 `[历史窗口: <path>]` 摘要 system 消息，旧窗口摘要继续留在上下文里；
 //!   - 压缩级别**只升不降**；落盘按内容 hash 寻址（同内容只存一份）。
 //!

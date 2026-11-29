@@ -1947,7 +1947,7 @@ fn parse_choice(text: &str, len: usize) -> Option<usize> {
 
 /// 管线里流过的一条样本 **或** 一次扇出的产物 —— 同一个类型（两个方向共用的“行”）。
 ///
-/// 为什么叫 `Sample` 而不是 `Outcome`：`Batch`/`Spawn` 的文档与 `Stats` 一直用「一条样本」这个词
+/// 为什么叫 `Sample` 而不是 `Outcome`：`Batch` 的文档与 `Stats` 一直用「一条样本」这个词
 /// （“一批样本流过若干阶段”），这里是把它变成类型名；而「跑完的产物」那是
 /// [`ChatOutcome`]（一段对话）的事，两者字段完全不同、也不互相流经。
 ///
@@ -1964,12 +1964,12 @@ pub struct Sample<T> {
     pub id: String,
     pub data: T,
     pub meta: Meta,
-    /// 子会话落在哪儿（仅 [`Spawn`]；父会话有 id 时是 `<主会话>/children/<id>/`）——
+    /// 子会话落在哪儿（仅 `sessions()` 批；父会话有 id 时是 `<主会话>/children/<id>/`）——
     /// 要细节就去 `read` 它，正文不回传给父上下文。
     pub session_dir: Option<PathBuf>,
-    /// 这条子任务一共问了几次模型（仅 [`Spawn`]）。
+    /// 这条子任务一共问了几次模型（仅 `sessions()` 批）。
     pub steps: usize,
-    /// 这条子任务花了多少（仅 [`Spawn`]）。
+    /// 这条子任务花了多少（仅 `sessions()` 批）。
     pub usage: UsageTracker,
     /// 用的是哪版经验包（`Inherit::Brief` 才有，= `brief/<sha8>.md` 的文件名）。
     pub brief: Option<String>,
@@ -2565,7 +2565,7 @@ impl ProgressBar {
         let _ = text;
     }
 
-    /// 画一条**横向条**（就地刷新；`Spawn`/`Batch` 的默认形态）。
+    /// 画一条**横向条**（就地刷新；`Batch` 的默认形态）。
     #[cfg(feature = "progress")]
     fn paint(&self, state: &ProgressState) {
         use std::sync::atomic::Ordering;

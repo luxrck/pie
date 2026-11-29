@@ -214,7 +214,7 @@ pub struct Message {
     pub thought_ms: Option<u64>,
     /// 产生这条回复的**模型**：**只进会话文件、不进 API**。
     ///
-    /// `/model` 是会话级的（见 [`crate::session::Session::set_model`]），配置里只有"当前值"——
+    /// `/model` 是会话级的（见 `Session::model`），配置里只有"当前值"——
     /// 不在消息上留痕，复盘时就回答不了"这条回答是哪个模型跑的"，成本 / 延迟也没法按模型归因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -492,7 +492,7 @@ pub struct ModelCall<'a> {
     pub messages: &'a [Message],
     /// 这次调用属于哪条**落盘会话**（纯 `Llm` 调用、临时会话 = `None`）。
     ///
-    /// 只给 [`Cache::Session`](crate::pie::Cache::Session) 用（把缓存放进会话目录），
+    /// 只给会话落盘用（把落盘件放进会话目录；`Cache` 已在 2026-11-29 删掉），
     /// 不进指纹 —— 同一个问题在 A 会话和 B 会话是**同一条缓存**，除非策略把落点分开了。
     pub session: Option<&'a std::path::Path>,
 }
