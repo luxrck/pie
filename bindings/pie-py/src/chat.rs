@@ -93,19 +93,62 @@ impl PyChat {
                 Step::Tools(reg) => chat.tools(reg),
                 // 回调 `(index, stage_index, answer, messages) -> str | None`；
                 // 返回 None = 这一段结束（Rust 的 `then` 语义）
+                // 回调可以是**同步函数，也可以是 `async def`**：是协程就在 asyncio loop 上 await
+                // 完再取返回值。这样策略里能 await 模型/判分/外部命令，而不只是拼字符串。
                 Step::Then(cb) => chat.then(move |_pie: pie::Pie, r: pie::Round| {
                     let cb = Python::attach(|py| cb.clone_ref(py));
                     async move {
-                        Python::attach(|py| {
-                            let msgs = crate::to_py(py, &r.messages).ok();
-                            let got = cb
-                                .call1(py, (r.index, r.stage_index, r.answer.clone(), msgs))
-                                .ok()?;
-                            if got.is_none(py) {
-                                return None;
-                            }
-                            got.extract::<String>(py).ok()
+                        // 在 tokio 任务里：先从 task-local 拿 loop，拿不到再问当前线程
+                        let locals = Python::attach(|py| {
+                            pyo3_async_runtimes::tokio::get_current_locals(py)
                         })
+                        .ok()?;
+                        pyo3_async_runtimes::tokio::scope(locals, async move {
+                            let got = Python::attach(|py| -> Option<Py<PyAny>> {
+                                let msgs = match crate::to_py(py, &r.messages) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        e.print(py); // 参数转不过去也不该静默结束
+                                        return None;
+                                    }
+                                };
+                                match cb.call1(py, (r.index, r.stage_index, r.answer.clone(), msgs))
+                                {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        // 策略抛异常 = 这一段结束。**打 traceback**：静默停链最难查
+                                        e.print(py);
+                                        None
+                                    }
+                                }
+                            })?;
+                            let (is_none, is_awaitable) = Python::attach(|py| {
+                                (
+                                    got.is_none(py),
+                                    got.bind(py).hasattr("__await__").unwrap_or(false),
+                                )
+                            });
+                            if is_none {
+                                return None; // None = 这一段结束（与同步回调同义）
+                            }
+                            let value = if is_awaitable {
+                                let fut = Python::attach(|py| {
+                                    pyo3_async_runtimes::tokio::into_future(got.into_bound(py))
+                                })
+                                .ok()?;
+                                match fut.await {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        Python::attach(|py| e.print(py)); // 同上：别静默
+                                        return None;
+                                    }
+                                }
+                            } else {
+                                got
+                            };
+                            Python::attach(|py| value.extract::<String>(py).ok())
+                        })
+                        .await
                     }
                 }),
                 // `on_turn(index, stage_index, answer)`

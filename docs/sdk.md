@@ -60,10 +60,13 @@ pub fn on_turn(mut self, f: impl FnMut(&Round) + Send + 'a) -> Self;
 pub async fn run(self) -> Result<ChatOutcome>;
 ```
 
-`Round { index, stage_index, answer, messages }`（两个 index 都 **0 起**，`messages` = **本轮新增**的
-消息，想看全量历史用跑完之后的 `p.history()`）：
+`Round { index, stage_index, answer, messages }`（两个 index 都 **0 起**；`index` = **刚跑完那一轮**的
+编号，与 `on_turn` 同口径；`messages` = **上一轮新增**的消息 —— `then` 被调用时这一轮还没跑；
+想看全量历史用跑完之后的 `p.history()`）：
 
 - `then` 的闭包拿到 `(Pie, Round)`，**能跑工具/模型**（观测、判分、扮演用户都写在这一个闭包里）；
+  Python 侧的回调还可以是 `async def`（协程会被 await 完再取返回值）—— 这就是"user_agent + 自动续跑"
+  的写法（见 `examples/goal_driver.py`）；
   返回 `Some(下一句)` → 注入一条 user 消息再跑一个回合 → **再问这个闭包**；返回 `None` → 这一段结束，
   走队列里的下一步；
 - 想“这段只跑一次”：`if r.stage_index > 0 { None } else { Some(..) }`；

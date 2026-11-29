@@ -2,6 +2,26 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（七）（`Chat.then` 收 async 回调；`Round` 口径对齐；goal/round-driver 示例）
+
+用户问"能不能用 `chat.then` + 异步函数模拟 user_agent 做 goal + round-driver"。查出来三处挡路：
+
+- **Python 的 `then` 回调原本只能同步**（`cb.call1` 之后直接 `extract::<String>`）→ `async def` 返回的
+  协程被当成"没返回" → **链静默结束**。现在：检测 `__await__`，用
+  `tokio::get_current_locals` + `into_future` 在 asyncio loop 上 await 完再取返回值。
+  回调抛异常也不再静默：打 traceback + 这一段结束。
+- **`Round.index` 两个口径**：`then` 传的是"已跑完的回合数"（第一个调用拿到 1），`on_turn` 传的是
+  "刚跑完那一轮的编号"（0 起）。现在统一成后者（第一个 `then` 拿到 0）。
+- **`then` 的 `messages` 恒为空**（注释写"本轮新增"，实际是 `Vec::new()`）→ user_agent 看不到
+  "模型刚才干了什么"。现在传**上一轮**的增量（`on_turn` 仍传当轮）。
+
+顺带：`examples/goal_driver.py` —— goal 状态落 `goal.json`、外部判据跑 `--check` 命令、
+`user_agent` 是 async（观察 → 判判据/预算 → 用 `p.llm` 合成"用户下一句"），
+`--resume` 接着上次轮次跑。对应 dsh 的 `goal` + `goal-round-driver`。
+
+验证：`cargo test` 532 lib + 5 bin + 13 doc；绑定 `pytest` **91** 例（+2：async 回调真的被 await、
+回调抛异常打 traceback 且链结束）。
+
 ## 2026-11-29（六）（删 `S.tool_state`：钩子不读别人的账）
 
 `S.tool_state`（事件帧里的 `ctx["state"]`，只读）是 `717219a` 把状态按归属拆开时"改名保命"的

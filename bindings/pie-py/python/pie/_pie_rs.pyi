@@ -583,11 +583,24 @@ class Chat:
         列表**开头**的 `system` 消息**就是**发出去那条 system（照抄，不拼记忆 / 运行时状态）——
         改提示词就靠它；不给就是默认那套分层拼装。
         """
-    def then(self, f: Callable[[int, int, str, list[dict[str, Any]]], str | None]) -> Chat:
+    def then(
+        self,
+        f: Callable[
+            [int, int, str, list[dict[str, Any]]],
+            str | None | Awaitable[str | None],
+        ],
+    ) -> Chat:
         """入队**一段策略**：`f(index, stage_index, answer, messages)` 返回一句 `str` 就注入成下一条
         user 消息继续跑，返回 `None` = 这一段结束。
 
-        这一段是**循环体** → 必须配 `max_turns(n)`。
+        `f` 可以是**同步函数，也可以是 `async def`**（协程会在 asyncio loop 上 await 完再取返回值）：
+        所以策略里能 `await p.judge(..)` / `await p.llm(..)` / 跑外部命令 —— 这也是
+        「user_agent」那种自动续跑的写法。
+
+        ⚠ 这一段是**循环体** → 必须配 `max_turns(n)`。
+        ⚠ 回调抛异常 = 打 traceback + 这一段结束（链不回滚，已跑过的回合都在历史里）。
+        `index` = **刚跑完那一轮**的编号（0 起，与 `on_turn` 同口径；第一个 `then` 调用拿到 0）；
+        `stage_index` = 本段第几轮（0 起）；`messages` = **上一轮新增**的消息（这一轮还没跑）。
         """
     def max_steps(self, n: int) -> Chat:
         """每步的步数上限（= Rust `Chat::max_steps`）。"""

@@ -1520,6 +1520,55 @@ def test_llm_options_rejects_unknown_response_format(env):
         pie.LlmOptions(response_format="xml")
 
 
+def test_chat_then_accepts_an_async_callback(env, tmp_path):
+    """`Chat.then` 的回调可以是 `async def`：协程会被 await 完再取返回值（goal/round-driver 的写法）。
+
+    这里用一个**真异步**的策略：跑 `asyncio.sleep(0)` + 调用一次无状态 `p.llm`，再决定继续还是收工。
+    """
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
+    seen: list[tuple[int, int]] = []
+
+    async def user_agent(index: int, stage_index: int, answer: str, messages):
+        await asyncio.sleep(0)                       # 真的是异步
+        seen.append((index, stage_index, len(messages)))
+        if index >= 1:                               # 第 2 轮就收工
+            return None
+        aside = await p.llm("打个招呼")               # 策略里可以再调模型
+        assert aside.content == "ok"
+        return "继续"
+
+    async def run():
+        return await p.chat("开始").then(user_agent).max_turns(4)
+
+    out = asyncio.run(run())
+    assert out["texts"] == ["ok", "ok"]
+    # index 与 `on_turn` 同口径（刚跑完那一轮，0 起）；`messages` 是**上一轮**的增量
+    assert [x[:2] for x in seen] == [(0, 0), (1, 1)], seen
+    assert all(x[2] > 0 for x in seen), f"每轮都能看到上一轮新增的消息：{seen}" 
+
+
+def test_chat_then_async_callback_exception_ends_the_chain(env, tmp_path, capsys):
+    """策略抛异常 → 打 traceback + 这一段结束（不静默、也不炸掉已经跑过的历史）。"""
+    import asyncio
+
+    cfg, _, tools, _ = env
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
+
+    async def boom(index, stage_index, answer, messages):
+        raise RuntimeError("策略自己坏了")
+
+    async def run():
+        return await p.chat("开始").then(boom).max_turns(3)
+
+    out = asyncio.run(run())
+    assert len(out["texts"]) == 1, "第一轮跑完，策略抛异常后链就结束"
+    assert "策略自己坏了" in capsys.readouterr().err
+
+
 def test_chat_tools_accepts_a_registry(env):
     """`Chat.tools(..)` 也收 `pie.Registry`（和 `Pie.tools` 同口径）。"""
     cfg, _, tools, server = env

@@ -1115,14 +1115,17 @@ pub struct Chat<'a> {
 /// 字段都是**拥有**的：策略返回的 future 要能跑出 `run` 的局部，借用会逼着整条链都不能装箱。
 #[derive(Clone, Debug, Default)]
 pub struct Round {
-    /// 全局第几轮（**0 起**，= 已经跑完的回合数）。
+    /// 刚跑完那一轮的编号（**0 起**，与 `on_turn` 同一个口径）。
+    ///
+    /// `then` 的回调拿到的是"上一轮"的编号；第一个 `then` 调用拿到 `0`（前面那条 `chat` 是第 0 轮）。
     pub index: usize,
     /// **本段**第几轮（**0 起**）—— 想"这一段只跑一次"就 `if r.stage_index > 0 { None }`。
     pub stage_index: usize,
     /// 本轮的答复正文。
     pub answer: String,
-    /// **本轮新增**的消息：assistant 的 `tool_calls` + 各 tool 结果 + 最终 assistant。
+    /// **这一轮新增**的消息：assistant 的 `tool_calls` + 各 tool 结果 + 最终 assistant。
     /// 想看"模型刚才干了什么"就看它（全量历史在跑完之后用 `p.history()`）。
+    /// `then` 的回调拿到的是**上一轮**的增量（这一轮的还没开始跑）。
     pub messages: Vec<Message>,
 }
 
@@ -1280,6 +1283,8 @@ impl<'a> Chat<'a> {
         let before = lease.session().usage.clone();
         let mut texts: Vec<String> = Vec::new();
         let mut last = String::new();
+        // 上一轮**新增**的消息：`then` 的回调要能看到"模型刚才干了什么"（`on_turn` 用的是当轮那份）
+        let mut last_delta: Vec<Message> = Vec::new();
         let mut steps = 0usize;
         let max_turns = self.max_turns;
         let max_steps = self.max_steps.or(inner.max_steps);
@@ -1312,6 +1317,7 @@ impl<'a> Chat<'a> {
                     steps += used;
                     last = text.clone();
                     texts.push(text);
+                    last_delta = delta.clone();
                     let round = Round {
                         index: texts.len() - 1,
                         stage_index: 0,
@@ -1332,10 +1338,12 @@ impl<'a> Chat<'a> {
                             break 'stages;
                         }
                         let round = Round {
-                            index: texts.len(),
+                            // 与 `on_turn` **同一个口径**：刚跑完那一轮的编号（0 起）。
+                            // 第一个 `then` 调用因此拿到 0（前面那条 `chat` 是第 0 轮）。
+                            index: texts.len().saturating_sub(1),
                             stage_index,
                             answer: last.clone(),
-                            messages: Vec::new(),
+                            messages: last_delta.clone(),
                         };
                         let Some(input) = f(pie.clone(), round).await else {
                             break; // 这一段跑完了 → 下一步
@@ -1354,6 +1362,7 @@ impl<'a> Chat<'a> {
                         steps += used;
                         last = text.clone();
                         texts.push(text);
+                        last_delta = delta.clone();
                         let round = Round {
                             index: texts.len() - 1,
                             stage_index,
