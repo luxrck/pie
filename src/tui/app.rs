@@ -280,6 +280,7 @@ impl App {
         // 主题：`Config.theme`（族名 / 具体 flavor 都认，见 `Palette::from_name`）。认不出来就用
         // 默认并留一句告警——`run()` 里装好出口后再说（此刻 raw mode + 交替屏，写 stderr 会砸花）。
         let (palette, theme_warning) = Palette::resolve(&session.config.theme);
+        let clipboard_mode = clipboard::Mode::parse(&session.config.tui.clipboard);
         let app = Self {
             session: Arc::new(Mutex::new(session)),
             _session_events: session_events,
@@ -303,7 +304,7 @@ impl App {
             selection: None,
             drag: None,
             toast: None,
-            copier: clipboard::Copier::default(),
+            copier: clipboard::Copier::with_mode(clipboard_mode),
             frame: 0,
             needs_draw: true,
             // 载入的会话如果末尾悬着一轮没跑完（没得到回答的 user），空输入回车就是「继续」；
@@ -2166,6 +2167,23 @@ mod tests {
         )
     }
 
+    /// 同上，但会话是**落盘**的（`/clear` / 压缩这类要目录的命令用；临时会话会直接报错）。
+    fn durable_app() -> App {
+        let config = Config {
+            model: "deepseek-flash".into(),
+            ..Default::default()
+        };
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        let tools = crate::tools::Registry::new(Default::default());
+        App::new(
+            Session::new(&config, None, llm, tools),
+            None,
+            None,
+            Picker::halfblocks(),
+        )
+        .0
+    }
+
     /// 断言用：把空白全去掉再比（`TestBackend` buffer 里宽字符占了两格，拼出来带空格）。
     fn squash(text: &str) -> String {
         text.chars().filter(|c| !c.is_whitespace()).collect()
@@ -3609,7 +3627,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         crate::config::set_env("PIE_HOME", &dir);
 
-        let mut app = test_app();
+        let mut app = durable_app();
         app.cells.push(Cell::User("旧消息".into()));
         app.session.try_lock().expect("空闲").push_user("旧问题");
 

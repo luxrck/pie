@@ -541,7 +541,14 @@ def loud() -> str:
 
         // ② 会话建好 → 订阅挂上 → `ask`（= 工具执行前那一下）拿到插件的否决理由
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let session = Session::new(&config, Some(std::path::Path::new("veto.jsonl")), llm, registry);
+        let session = Session::new(
+            &config,
+            // 会话目录必须在 `Fixture` 的临时目录里：用相对路径会在**进程 cwd**（跑测试时是仓库根）
+            // 建出 `veto.jsonl/session.jsonl`，以前就是这么被误提交进 git 的。
+            Some(fixture.dir.join("session").as_path()),
+            llm,
+            registry,
+        );
         let call = |command: &str| {
             crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
                 name: "bash".into(),
@@ -662,7 +669,12 @@ session.on("tool_call", mark)
         );
 
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let session = Session::new(&config, Some(std::path::Path::new("hookstem.jsonl")), llm, registry);
+        let session = Session::new(
+            &config,
+            Some(fixture.dir.join("session").as_path()),
+            llm,
+            registry,
+        );
         let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
             name: "bash".into(),
             arguments: json!({"command": "echo hi"}).to_string(),
@@ -694,7 +706,12 @@ session.on("tool_call", stop)
         let config = fixture.config(python);
         let registry = load(Registry::empty(HashMap::new()), &config).await;
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let session = Session::new(&config, Some(std::path::Path::new("act.jsonl")), llm, registry);
+        let session = Session::new(
+            &config,
+            Some(fixture.dir.join("session").as_path()),
+            llm,
+            registry,
+        );
 
         let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {
             name: "bash".into(),
@@ -731,7 +748,12 @@ session.on("tool_call", switch)
         let config = fixture.config(python);
         let registry = load(Registry::empty(HashMap::new()), &config).await;
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let mut session = Session::new(&config, Some(std::path::Path::new("queue.jsonl")), llm, registry);
+        let mut session = Session::new(
+            &config,
+            Some(fixture.dir.join("session").as_path()),
+            llm,
+            registry,
+        );
         let before = session.config.model.clone();
 
         let call = crate::event::Event::Turn(crate::session::TurnEvent::ToolCall {

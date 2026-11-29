@@ -610,9 +610,21 @@ while True:
         let first_pid = pid(&first);
 
         host.kill_group(crate::cancel::SIGKILL);
-        tokio::time::sleep(Duration::from_millis(200)).await; // 让读线程看到 EOF
-
-        let second = host.request(json!({}), None, None, Interrupt::Kill).await;
+        // 读线程要看到 EOF 才会把"宿主已死"标上；并行跑测试时 200ms 不一定够（以前这里
+        // 固定 sleep 200ms → 偶发“宿主没有应答”）。改成：反复试，直到它自己重启（带上限）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let second: Result<Outcome, String> = loop {
+            match host.request(json!({}), None, None, Interrupt::Kill).await {
+                Ok(outcome) => break Ok(outcome),
+                Err(e) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "一直没能重新拿到应答：{e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
         assert_ne!(pid(&second), first_pid, "该是重启出来的新进程");
     }
 

@@ -65,10 +65,17 @@ impl ToolBody {
                 crate::config::StoreType::Raw { prefix, body: full },
             )
             .ok();
-        ToolBody {
-            content: head,
-            spill,
+        // 截断了却没落盘 → 必须说出来（否则模型看到的是一段没有下文的输出，还以为跑完了）。
+        // 两种情况：临时会话（根本没给目录）/ 落盘失败（磁盘满…）。
+        let mut content = head;
+        if spill.is_none() {
+            content.push_str(if ctx.session_dir.is_none() {
+                "\n…（输出超过上限，已截断；临时会话不落盘，全文不保存）"
+            } else {
+                "\n…（输出超过上限，已截断；全文落盘失败，内容不可恢复）"
+            });
         }
+        ToolBody { content, spill }
     }
 }
 
@@ -79,8 +86,8 @@ impl ToolBody {
 /// 用 struct 会逼前者填一堆占位值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attachment {
-    /// **送给模型**：`Session` 走 Files API 上传 → 作为 `file` part 挂进那条 tool 消息。
-    Model {
+    /// **送给模型**的一张图：`Session` 走 Files API 上传（或回退内联 base64）→ 挂进那条 tool 消息。
+    Image {
         /// 本地文件（`read` 给的是**用户读的源文件**路径，`Session` 再转存内容寻址副本）
         path: PathBuf,
         mime: String,
@@ -89,9 +96,22 @@ pub enum Attachment {
         /// 像素尺寸（写进给模型的说明文字；读不出来就是 `None`）
         dim: Option<(u64, u64)>,
     },
+    /// **送给模型**的一份文档（PDF / Word / PowerPoint / 表格 / 电子书）。
+    ///
+    /// 与 `Image` 分开而不是共用一个结构体：文档没有 `dim`，却要把 `purpose`（服务端怎么解析）
+    /// 带给 `Session` —— 两档要的字段本来就不同。
+    ///
+    /// ⚠ 文档**没有内联退路**：只能靠 `file_id` 引用（协议不认内联的文档），上传失败就这次不送。
+    File {
+        path: PathBuf,
+        mime: String,
+        size: u64,
+        /// `text_recognition` / `rich_layout_recognition` / `user_data`（由工具结合配置算出来）
+        purpose: crate::llm::Purpose,
+    },
     /// **只给界面**（TUI 的 REPL 画布）——模型看不到。
     Canvas {
-        /// 工具侧已经转存好的内容寻址副本（`files/img-<hash>.png`）
+        /// 工具侧已经转存好的内容寻址副本（`files/file-<hash>.png`）
         path: PathBuf,
     },
 }
@@ -172,7 +192,7 @@ impl ToolOutput {
             .iter()
             .filter_map(|a| match a {
                 Attachment::Canvas { path } => Some(path.clone()),
-                Attachment::Model { .. } => None,
+                Attachment::Image { .. } | Attachment::File { .. } => None,
             })
             .collect()
     }
@@ -318,7 +338,7 @@ pub struct ToolCtx {
     pub cancel: Option<crate::cancel::Cancel>,
     /// 数据目录（bash 全文落盘要用；默认从 `PIE_HOME` 解析）。
     pub storage: crate::config::Storage,
-    /// 本会话**转录快照**的路径（`Session::write_transcript` 每轮重写；没有会话语境时 `None`）。
+    /// 本会话的**会话文件**路径（活的 `session.jsonl`，每事件落盘）；临时会话 / 还没写过消息 → `None`。
     /// `repl` 把它交给解释器（`PIE_TRANSCRIPT`），于是 `history()` 能把历史当数据查。
     pub transcript: Option<PathBuf>,
     /// 会话级工具状态槽（有状态的工具用它存长活对象；调用方每轮把它 clone 进 ctx）。
@@ -369,6 +389,12 @@ impl ToolCtx {
         self
     }
 
+    /// 同上，但目录可能是 `None`（**临时会话**）：那时工具输出超限只能截断，不落盘。
+    pub fn in_session_opt(mut self, dir: Option<&Path>) -> Self {
+        self.session_dir = dir.map(Path::to_path_buf);
+        self
+    }
+
     /// 带上工具名（注册名）——`Session` 分发时调，[`ToolBody::fit`] 拿它当落盘前缀。
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.to_string();
@@ -376,8 +402,9 @@ impl ToolCtx {
     }
 
     /// 带上转录快照路径（`repl` 的 `history()` 读它）。
-    pub fn with_transcript(mut self, path: PathBuf) -> Self {
-        self.transcript = Some(path);
+    /// 本会话的**会话文件**（= 转录；`repl` 把它当 `PIE_TRANSCRIPT`）。`None` = 没有（临时会话）。
+    pub fn with_transcript(mut self, path: Option<PathBuf>) -> Self {
+        self.transcript = path;
         self
     }
 }
@@ -502,7 +529,7 @@ fn head_prefix(out: &str, max_lines: Option<i64>, max_bytes: Option<i64>) -> Opt
 // `#[schemars(description = …)]` 显式给（它盖掉 doc，见下面的 `Edit`）。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "读取文件内容（UTF-8）：默认整份读回；超限只给开头，并在头区给 `lines` / `total` / `next`（`next` 就是继续读的 offset；内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）；其他二进制只报大小。"
+    description = "读取文件内容（UTF-8）：默认整份读回；超限只给开头，并在头区给 `lines` / `total` / `next`（`next` 就是继续读的 offset；内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）。\n读取文档（PDF / Word / PowerPoint / Excel / EPUB / MOBI）时内容会先解析或转成 Markdown 再随对话发送给模型（offset / limit 无效；没开文档投递时只报大小）。\n其他二进制只报大小。"
 )]
 pub struct Read {
     /// Path to the file to read (relative or absolute)
@@ -518,6 +545,21 @@ pub struct Read {
     pub _max_bytes: Option<usize>,
     #[schemars(skip)]
     pub _max_image_bytes: Option<usize>,
+    /// 图会不会随请求发给模型（`vision = false` 时不会）——只影响给模型看的那行说明。
+    #[schemars(skip)]
+    pub _vision: Option<bool>,
+    /// 能不能真的把附件送到服务端（配置开了 Files API **且**当前模型吃 `file` 块）。
+    #[schemars(skip)]
+    pub _files_api: Option<bool>,
+    /// 文档投不投 / 怎么解析：`off` / `text_recognition` / `rich_layout_recognition`。
+    #[schemars(skip)]
+    pub _document_purpose: Option<String>,
+    /// 要解析的文档（PDF / Office）单文件上限（服务端 100 MiB）。
+    #[schemars(skip)]
+    pub _max_document_bytes: Option<usize>,
+    /// 纯文本以外的数据文档（表格 / 电子书）单文件上限（服务端 32 MiB）。
+    #[schemars(skip)]
+    pub _max_data_bytes: Option<usize>,
 }
 
 impl Tool for Read {
@@ -532,6 +574,11 @@ impl Tool for Read {
             _max_lines,
             _max_bytes,
             _max_image_bytes,
+            _vision,
+            _files_api,
+            _document_purpose,
+            _max_document_bytes,
+            _max_data_bytes,
         } = self;
         let p = Path::new(&path);
         if !p.exists() {
@@ -594,18 +641,98 @@ impl Tool for Read {
                 headers.push(("dim".into(), json!(format!("{w}x{h}"))));
             }
             // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）
+            // `vision = false` → 图根本不进请求，别写“会一起发送”去骗模型
+            let note = if _vision == Some(false) {
+                "已读取图片（`vision = false`：图不会发给模型，只能看头区的尺寸/大小）"
+            } else {
+                "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）"
+            };
             return Ok(ToolOutput {
                 headers,
                 body: ToolBody {
-                    content: "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）"
-                        .to_string(),
+                    content: note.to_string(),
                     spill: None,
                 },
-                attachments: vec![Attachment::Model {
+                attachments: vec![Attachment::Image {
                     path: PathBuf::from(&path),
                     mime: mime.to_string(),
                     size,
                     dim,
+                }],
+                status: Status::Success,
+            });
+        }
+
+        // —— 文档（PDF / Office / 表格 / 电子书）：交给 Files API 解析或转 Markdown ——
+        //
+        // 为什么放在图片之后：`%PDF-` 不会被图片魔数认成图，但反过来（一个叫 `.pdf` 的 png）
+        // 让图片优先更安全。判定只靠扩展名（pdf 另有魔数兜底），zip 家族不去解包。
+        // 文档与图片同档：**不注册 ReadSnapshots**（那是 `edit` 的前提，而文档改不了）。
+        let ext = p
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let doc = match crate::config::doc_kind(&ext) {
+            Some(kind) => Some(kind),
+            // 扩展名被改过的 pdf：魔数还认得
+            None if head.starts_with(b"%PDF-") => Some(crate::config::DocKind::Parsed),
+            None => None,
+        };
+        if let Some(kind) = doc {
+            let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+            let mime = crate::config::mime_of_ext(&ext).unwrap_or("application/octet-stream");
+            let mut headers = Header::new();
+            headers.push(("file".into(), json!(path)));
+            headers.push(("mime".into(), json!(mime)));
+            headers.push(("size".into(), json!(size)));
+            // 服务端硬限制：要解析的 100 MiB，表格/电子书 32 MiB（文档页 1000 页 / 解析 120s 客户端预判不了，靠服务端报错）
+            let cap = match kind {
+                crate::config::DocKind::Parsed => _max_document_bytes,
+                crate::config::DocKind::Data => _max_data_bytes,
+            };
+            if let Some(max) = cap
+                && max > 0
+                && size > max as u64
+            {
+                return err(format!("文档过大（{size} 字节 > {max} 上限），服务端不会接"));
+            }
+            // 投不投：能上报件（api + 模型吃 `file` 块）且文档开关不是 `off`
+            let configured = _document_purpose.as_deref().unwrap_or("off");
+            let purpose = if _files_api == Some(false) || configured == "off" {
+                None
+            } else if kind == crate::config::DocKind::Data {
+                Some(crate::llm::Purpose::UserData)
+            } else if configured == "rich_layout_recognition" {
+                Some(crate::llm::Purpose::RichLayoutRecognition)
+            } else {
+                Some(crate::llm::Purpose::TextRecognition)
+            };
+            let Some(purpose) = purpose else {
+                headers.push(("purpose".into(), json!("off")));
+                return Ok(ToolOutput {
+                    headers,
+                    body: ToolBody {
+                        content: "已读取文档（文档投递关着：`[files] purpose = off` 或当前模型不吃 `file` 块，内容不会发给模型）"
+                            .to_string(),
+                        spill: None,
+                    },
+                    attachments: Vec::new(),
+                    status: Status::Success,
+                });
+            };
+            headers.push(("purpose".into(), json!(purpose.as_str())));
+            return Ok(ToolOutput {
+                headers,
+                body: ToolBody {
+                    content: "已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）"
+                        .to_string(),
+                    spill: None,
+                },
+                attachments: vec![Attachment::File {
+                    path: PathBuf::from(&path),
+                    mime: mime.to_string(),
+                    size,
+                    purpose,
                 }],
                 status: Status::Success,
             });
@@ -711,7 +838,26 @@ impl Tool for Read {
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "一次调用做多个精确替换：每个 oldText 要能唯一定位（默认**恰好命中 1 处**），且都按**同一份原文**匹配（不是逐条叠加）。\n\n**全量替换**（改名 / 统一格式这类同一段出现多次）：给那条 edit 加 all: true —— 每一处都换，返回的 replaced 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 writ）。\n\n**正则替换**：给那条 edit 加 regex: true —— oldText 当正则（默认不跨行）：\n- 内联标志：(?s) 让 . 匹配换行、(?m) 让 ^/$ 按行、(?i) 忽略大小写、(?x) 忽略空白与注释（(?i:…) 可局部生效）；\n- 也支持**环视**（(?=…) / (?<=…)）与**反向引用**（(a)\\1）；回溯有 10 万步上限，写错模式会**报错**而不是卡死；\n- newText 里 $1 / ${name} 取捕获组、$$ 表示字面 $；\n- 同样受“恰好 1 处 / all ≤500”约束；**零宽匹配会被拒**（x* / ^ / \\b）。\n能用字面就别用正则 —— 字面未命中会给「最近位置 + diff」，正则只给「没命中」。\n\n**重叠**：两条 edit 的区间可以重叠，只要它们**改动的位置**不打架（重叠区各自当上下文）就自动合并；同一处被两边改成不同内容才报「合并失败」。\n\n编辑纪律（不做很容易白花一次往返）：\n- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（}、return …、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n- **任何一条报错，整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\n\noldText 找不到时，报错里给「原文里最接近的位置 + unified diff」（- 是你写的、+ 是原文实际内容，@@ 第二个行号是原文行号）—— 照 + 侧原样重抄，别猜。"
+    description = "一次调用做多个精确替换。\n\n\
+**匹配规则**：每个 `oldText` 默认要求**在原文中恰好命中 1 处**；所有 edits 都基于**同一份原文**匹配，不是逐条叠加。\n\n\
+**全量替换**（改名 / 统一格式这类同一段出现多次）：给那条 edit 加 `all: true` —— 每一处都换，返回的 `replaced` 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 writ）。\n\n\
+**正则替换**：给那条 edit 加 `regex: true` —— `oldText` 当正则（默认不跨行）：\n\
+- 内联标志：`(?s)` 让 `.` 匹配换行、`(?m)` 让 `^`/`$` 按行、`(?i)` 忽略大小写、`(?x)` 忽略空白与注释（`(?i:…)` 可局部生效）；\n\
+- 也支持**环视**（`(?=…)` / `(?<=…)`）与**反向引用**（`(a)\\1`）；回溯有 10 万步上限，写错模式会**报错**而不是卡死；\n\
+- `newText` 里 `$1` / `${name}` 取捕获组、`$$` 表示字面 `$`；\n\
+- 同样受「恰好 1 处 / all ≤ 500」约束；**零宽匹配会被拒**（`x*` / `^` / `\\b`）。\n\
+- 能用字面就别用正则 —— 字面未命中会给「最近位置 + diff」，正则只给「没命中」。\n\n\
+**重叠**：两条 edit 的区间可以重叠，只要它们**改动的位置**不打架（重叠区各自当上下文）就自动合并；同一处被两边改成不同内容才报「合并失败」。\n\n\
+**编辑纪律**（不做很容易白花一次往返）：\n\
+- **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n\
+- oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n\
+- 同一次调用的多条 edits **互不依赖**：不能引用另一条 edit 的新文本（要级联就分两次调用）；\n\
+- **任何一条不成立，整次调用什么都不写入**（原子）→ 重新 read 再改，不要接着用旧内容；\n\
+- 改动较大或相邻，就用**一条** edit 覆盖整块，不要拆成多条挨着的 edits。\n\n\
+oldText 找不到 / 命中多处 **不算工具故障**（头区是 `replaced: 0` + `applied: false`，不是 `status: failed`）：\n\
+正文先说“没有写入任何内容”，再给「原文里最接近的位置 + unified diff」\n\
+（`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）和下一步提示 ——\n\
+照 `+` 侧原样重抄（或加长锢点 / 加 `\"all\": true` / 拆成两次调用）再试一次就行。"
 )]
 pub struct Edit {
     /// Path to the file to edit (relative or absolute)
@@ -1207,7 +1353,11 @@ impl Tool for Edit {
 
         let mut replacements: Vec<(usize, usize, String)> = Vec::new(); // (start, end, new)
         let mut labels: Vec<String> = Vec::new();
+        // 两类结局分开收：
+        // - `problems`：**这次没改成**（找不到 / 命中多处 / 重叠 / `all` 太宽）→ 回 `applied: false`；
+        // - `hard`：**参数真不合法**（空 oldText / 非法正则 / 零宽 / 回溯超限）→ 回 `status: failed`。
         let mut problems: Vec<String> = Vec::new();
+        let mut hard: Vec<String> = Vec::new();
         // 当前文件内容的 hash（**惰性算**：只有真要为某条 oldText 出诊断时才需要）
         let mut current_hash: Option<String> = None;
 
@@ -1215,7 +1365,7 @@ impl Tool for Edit {
             let old = e.oldText.as_str();
             let new = e.newText.as_str();
             if old.is_empty() {
-                problems.push(format!("edits[{i}].oldText 必须是非空字符串"));
+                hard.push(format!("edits[{i}].oldText 必须是非空字符串"));
                 continue;
             }
             // ① 找命中：字面用 `match_indices`；正则用 `captures_iter`（零宽直接拒）
@@ -1228,7 +1378,7 @@ impl Tool for Edit {
                 {
                     Ok(re) => re,
                     Err(err) => {
-                        problems.push(format!(
+                        hard.push(format!(
                             "edits[{i}].oldText 不是合法正则（`regex: true`）：{err}"
                         ));
                         continue;
@@ -1262,7 +1412,7 @@ impl Tool for Edit {
                     hits.push((m.start(), m.end(), expand_groups(&caps, new)));
                 }
                 if let Some(why) = failure {
-                    problems.push(format!("edits[{i}].oldText 在 {path} 里：{why}"));
+                    hard.push(format!("edits[{i}].oldText 在 {path} 里：{why}"));
                     continue;
                 }
                 hits
@@ -1405,16 +1555,39 @@ impl Tool for Edit {
             }
         }
 
-        if !problems.is_empty() {
+        if !hard.is_empty() {
+            // 这些是**参数本身不合法**（不是“没改成”）：保持 `status: failed`，
+            // 让模型看到“你给我的东西不能用”，而不是“文件里没这段”。
             return err(format!(
-                "edits 有 {} 处问题，**未写入任何内容**（本工具的 edits 对原文一次性应用）：\n{}",
-                problems.len(),
-                problems
-                    .iter()
+                "edit 参数不合法（**未写入任何内容**）：\n{}",
+                hard.iter()
                     .map(|m| format!("- {m}"))
                     .collect::<Vec<_>>()
                     .join("\n")
             ));
+        }
+
+        if !problems.is_empty() {
+            // **没匹配上不是工具故障**：工具跑完了，只是这次一条也没应用。
+            // 所以不走 `err(..)`（那会让会话层加 `[工具错误]` + `status: failed`，
+            // 读起来像“工具崩了”，会诱导模型去绕 —— 实测踩过）。
+            // 改成 `replaced: 0` + `applied: false`：内容仍原样回给模型，
+            // 但语义是“这次没改，原因在下面，下一步很明确”。
+            let mut body = format!(
+                "没有写入任何内容：{} 条 edits 未能应用（所有 edits 对**同一份原文**一次性应用）。",
+                problems.len()
+            );
+            for problem in &problems {
+                body.push_str("\n\n");
+                body.push_str(problem);
+            }
+            return Ok(ToolOutput {
+                headers: vec![
+                    ("replaced".into(), json!(0)),
+                    ("applied".into(), json!(false)),
+                ],
+                ..ToolOutput::text(body)
+            });
         }
 
         let mut out = String::with_capacity(content.len());
@@ -2474,6 +2647,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// 临时会话（`ctx.session_dir == None`）：超限只能**截断**，不落盘，但必须把“全文没保存”说出来。
+    #[test]
+    fn fit_truncates_without_a_session_dir_and_says_so() {
+        let ctx = ToolCtx {
+            storage: crate::config::Storage::at(std::env::temp_dir()),
+            session_dir: None,
+            ..ToolCtx::default()
+        }
+        .named("bash");
+        // 临时会话的路：`Session` 分发时 `in_session_opt(None)` 就是这个状态
+        assert!(ctx.session_dir.is_none());
+        let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+        let cut = ToolBody::fit(
+            &ctx,
+            &full,
+            Limits {
+                lines: Some(3),
+                bytes: None,
+            },
+        );
+        assert!(cut.spill.is_none(), "没目录就不落盘");
+        assert!(!cut.content.contains("line50"), "只留开头");
+        assert!(
+            cut.content.contains("临时会话不落盘"),
+            "截断了就要告诉模型全文不可恢复：{}",
+            cut.content
+        );
+    }
+
     /// 图片识别走 **read 的公开路径**（原 `probe_image` 已并进 `Read::call`，没有可单测的内部函数了）。
     #[tokio::test]
     async fn read_recognizes_real_image_formats() {
@@ -2521,7 +2723,7 @@ mod tests {
             assert!(text.contains("已读取图片"), "{format:?}: {text}");
             // 结构化附件（给模型那条）：与头区**同一份数据**（不用事后嗅探文本）
             let [
-                Attachment::Model {
+                Attachment::Image {
                     path: ap,
                     mime: am,
                     size: asize,
@@ -2530,7 +2732,7 @@ mod tests {
             ] = &out.attachments[..]
             else {
                 panic!(
-                    "{format:?}：read 的图该是 `Attachment::Model`：{:?}",
+                    "{format:?}：read 的图该是 `Attachment::Image`：{:?}",
                     out.attachments
                 )
             };
@@ -2582,6 +2784,117 @@ mod tests {
                 .unwrap();
             assert!(!out.to_text().contains("\"image\""), "{name}: {out}");
             assert!(out.to_text().starts_with(marker), "{name}: {out}");
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// `read` 认文档：PDF / Office 走解析那两档（由 `[files] purpose` 定），表格 / 电子书走
+    /// `user_data`；`off` 或模型不吃 `file` 块 → 不投递。
+    ///
+    /// 全是**离线**的：`read` 只产出 `Attachment::File`，上传在 `Session::settle_output` 里 ——
+    /// 那里才碰网络，这里不碰。
+    #[tokio::test]
+    async fn read_recognizes_documents_and_picks_purpose() {
+        use crate::llm::Purpose;
+
+        let pdf = tmp("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\nhello").unwrap();
+        let read = |purpose: &str, files_api: bool| Read {
+            path: pdf.to_str().unwrap().into(),
+            offset: None,
+            limit: None,
+            _max_lines: None,
+            _max_bytes: None,
+            _max_image_bytes: None,
+            _vision: None,
+            _files_api: Some(files_api),
+            _document_purpose: Some(purpose.into()),
+            _max_document_bytes: None,
+            _max_data_bytes: None,
+        };
+
+        let out = read("text_recognition", true)
+            .call(ToolCtx::default())
+            .await
+            .unwrap();
+        let text = out.to_text();
+        // 头区是文档那套键（`docs/header-protocol.md` §3）：file / mime / size / purpose
+        assert!(text.contains(&format!("\"file\": {:?}", pdf.to_str().unwrap())), "{text}");
+        assert!(text.contains("\"mime\": \"application/pdf\""), "{text}");
+        assert!(text.contains("\"purpose\": \"text_recognition\""), "{text}");
+        assert!(text.contains("已读取文档"), "{text}");
+        let [Attachment::File {
+            mime,
+            purpose,
+            size,
+            ..
+        }] = &out.attachments[..]
+        else {
+            panic!("pdf 该是 `Attachment::File`：{:?}", out.attachments);
+        };
+        assert_eq!(mime, "application/pdf");
+        assert_eq!(*purpose, Purpose::TextRecognition);
+        assert_eq!(*size, 14);
+
+        // rich 是用户配置说的，工具照做
+        let out = read("rich_layout_recognition", true)
+            .call(ToolCtx::default())
+            .await
+            .unwrap();
+        let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
+            panic!("{:?}", out.attachments);
+        };
+        assert_eq!(*purpose, Purpose::RichLayoutRecognition);
+
+        // `off` / 模型不吃 `file` 块 → 不投递（正文说明），但文件信息仍在头区
+        for (purpose, api) in [("off", true), ("text_recognition", false)] {
+            let out = read(purpose, api)
+                .call(ToolCtx::default())
+                .await
+                .unwrap();
+            let text = out.to_text();
+            assert!(out.attachments.is_empty(), "{purpose}/{api}: {text}");
+            assert!(text.contains("\"purpose\": \"off\""), "{text}");
+            assert!(text.contains("已读取文档"), "{text}");
+        }
+
+        // 超限（服务端 100 MiB）直接报错，不投递
+        let mut too_big = read("text_recognition", true);
+        too_big._max_document_bytes = Some(1);
+        assert!(
+            too_big.call(ToolCtx::default()).await.is_err(),
+            "超限该报错"
+        );
+
+        // 表格（xlsx）不是"要解析"那档：走 `user_data`（服务端转 md，且上传不计费）
+        let xlsx = tmp("doc.xlsx");
+        std::fs::write(&xlsx, b"PK\x03\x04fake").unwrap();
+        let out = Read {
+            path: xlsx.to_str().unwrap().into(),
+            ..read("text_recognition", true)
+        }
+        .call(ToolCtx::default())
+        .await
+        .unwrap();
+        let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
+            panic!("xlsx 该是 `Attachment::File`：{:?}", out.attachments);
+        };
+        assert_eq!(*purpose, Purpose::UserData);
+
+        // 纯文本不归文档那一档：照旧读全文（能 offset / limit / 被 edit）
+        let md = tmp("doc.md");
+        std::fs::write(&md, b"# hello\n").unwrap();
+        let out = Read {
+            path: md.to_str().unwrap().into(),
+            ..read("text_recognition", true)
+        }
+        .call(ToolCtx::default())
+        .await
+        .unwrap();
+        assert!(out.attachments.is_empty(), "md 不走文档投递");
+        assert!(out.to_text().contains("# hello"), "{}", out.to_text());
+
+        for p in [pdf, xlsx, md] {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -2663,7 +2976,7 @@ mod tests {
         let path = p.to_str().unwrap();
 
         // 第二条 oldText 找不到 → 整次不写入
-        let e = reg
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": path, "edits": [
@@ -2673,8 +2986,12 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("未写入任何内容"), "{e}");
+            .expect("找不到 oldText 不是工具故障：应该回 Ok(applied=false)");
+        // 不是 `status: failed`，而是“这次没改”：头区两个字段说清楚，正文首行也直说
+        assert_eq!(headers_of(&out)["replaced"], json!(0), "{out}");
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.to_text().contains("没有写入任何内容"), "{out}");
+        assert!(out.to_text().contains("找不到"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "alpha\nbeta\n");
 
         // 正常替换（多条、按原文一次性应用）
@@ -2692,8 +3009,8 @@ mod tests {
         assert_eq!(headers_of(&out)["replaced"], json!(2), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "ALPHA\nBETA\n");
 
-        // 重叠 → 报错且不写入
-        let e = reg
+        // 重叠 → **不写入**，回 `applied: false`（不是工具故障）
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": path, "edits": [
@@ -2703,8 +3020,9 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("重叠"), "{e}");
+            .expect("重叠冲突也是“这次没改”，不是工具故障");
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.to_text().contains("重叠"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "ALPHA\nBETA\n");
 
         // 空 edits
@@ -2856,19 +3174,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_with_no_match_still_fails_and_writes_nothing() {
+    async fn all_with_no_match_reports_zero_and_writes_nothing() {
         let p = tmp("all_none.txt");
         std::fs::write(&p, "hello\n").unwrap();
         let reg = builtin();
-        let e = reg
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "nothing-here", "newText": "x", "all": true}]}),
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("找不到"), "{e}");
+            .expect("`all` 没命中也是“这次没改”");
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.to_text().contains("找不到"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello\n");
     }
 
@@ -2900,7 +3219,7 @@ mod tests {
         let p = tmp("all_overlap.txt");
         std::fs::write(&p, "abc abc\n").unwrap();
         let reg = builtin();
-        let e = reg
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [
@@ -2910,8 +3229,9 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("重叠"), "{e}");
+            .expect("重叠冲突 = 这次没改，不是工具故障");
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.to_text().contains("重叠"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "abc abc\n");
     }
 
@@ -2922,37 +3242,41 @@ mod tests {
         let body = "ab".repeat(MAX_ALL_REPLACEMENTS + 1);
         std::fs::write(&p, &body).unwrap();
         let reg = builtin();
-        let e = reg
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "ab", "newText": "AB", "all": true}]}),
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("上限"), "{e}");
+            .expect("`all` 命中太多 = 锢点太宽，这次没改");
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.to_text().contains("上限"), "{out}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
     }
 
     #[tokio::test]
-    async fn edit_rejects_non_unique_old_text() {
+    async fn edit_reports_non_unique_old_text_and_writes_nothing() {
         let p = tmp("dup.txt");
         std::fs::write(&p, "x\nx\n").unwrap();
         let reg = builtin();
-        let e = reg
+        let out = reg
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "x", "newText": "y"}]}),
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("出现 2 次"), "{e}");
+            .expect("命中多处 = 需要更长锢点，这次没改");
+        let text = out.to_text();
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(text.contains("出现 2 次"), "{text}");
         // 每一处都给行号 + 上下文（不必再 read 一遍就能判断该给哪一处加长）
-        assert!(e.0.contains("出现在 2 处"), "{e}");
-        assert!(e.0.contains("#1 第 1-1 行"), "{e}");
-        assert!(e.0.contains("#2 第 2-2 行"), "{e}");
-        assert!(e.0.contains("▸    1| x"), "{e}");
+        assert!(text.contains("出现在 2 处"), "{text}");
+        assert!(text.contains("#1 第 1-1 行"), "{text}");
+        assert!(text.contains("#2 第 2-2 行"), "{text}");
+        assert!(text.contains("▸    1| x"), "{text}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "x\nx\n", "不写文件");
         let _ = std::fs::remove_file(&p);
     }
 
@@ -2968,23 +3292,29 @@ mod tests {
         let miss = json!({"path": path, "edits": [{"oldText": "nope", "newText": "x"}]});
 
         // ① 本会话没（用 `read`）读过这个文件
-        let e = reg.dispatch("edit", &miss, ctx.clone()).await.unwrap_err();
-        assert!(e.0.contains("还没（用 `read`）读过"), "{e}");
+        let e = reg
+            .dispatch("edit", &miss, ctx.clone())
+            .await
+            .expect("没命中 = applied:false")
+            .to_text();
+        assert!(e.contains("还没（用 `read`）读过"), "{e}");
 
         // ② read 过、且文件没变 → 只能是自己凭记忆写的；提示里要带上「你读过的是哪几行」
         reg.dispatch("read", &json!({"path": path}), ctx.clone())
             .await
             .unwrap();
-        let e = reg.dispatch("edit", &miss, ctx.clone()).await.unwrap_err();
-        assert!(e.0.contains("完全一致"), "{e}");
-        assert!(e.0.contains("那次读到的是第 1-2 行"), "{e}");
-        assert!(e.0.contains("凭记忆"), "{e}");
+        let out = reg.dispatch("edit", &miss, ctx.clone()).await.expect("没命中 = applied:false");
+        let text = out.to_text();
+        assert!(text.contains("完全一致"), "{text}");
+        assert!(text.contains("那次读到的是第 1-2 行"), "{text}");
+        assert!(text.contains("凭记忆"), "{text}");
 
         // ③ read 之后文件被改过 → 手上那段是旧副本
         std::fs::write(&p, "alpha\nbeta\ngamma\n").unwrap();
-        let e = reg.dispatch("edit", &miss, ctx.clone()).await.unwrap_err();
-        assert!(e.0.contains("已被改动"), "{e}");
-        assert!(e.0.contains("旧副本"), "{e}");
+        let out = reg.dispatch("edit", &miss, ctx.clone()).await.expect("applied:false");
+        let text = out.to_text();
+        assert!(text.contains("已被改动"), "{text}");
+        assert!(text.contains("旧副本"), "{text}");
 
         // ④ 只读过一部分（`limit`）：点出「你读到的是第 1 行」—— 这比单说「凭记忆」有用得多
         let ctx3 = ToolCtx::default();
@@ -2992,16 +3322,17 @@ mod tests {
         reg.dispatch("read", &json!({"path": path, "limit": 1}), ctx3.clone())
             .await
             .unwrap();
-        let e = reg.dispatch("edit", &miss, ctx3.clone()).await.unwrap_err();
-        assert!(e.0.contains("那次读到的是第 1 行"), "{e}");
-        assert!(e.0.contains("从没读过它"), "{e}");
+        let out = reg.dispatch("edit", &miss, ctx3.clone()).await.expect("applied:false");
+        let text = out.to_text();
+        assert!(text.contains("那次读到的是第 1 行"), "{text}");
+        assert!(text.contains("从没读过它"), "{text}");
 
         // 多次局部 read 会把行段拼起来（读 3-4 行后，前面读过的 1-2 行不能丢）
         reg.dispatch("read", &json!({"path": path, "offset": 3}), ctx3.clone())
             .await
             .unwrap();
-        let e = reg.dispatch("edit", &miss, ctx3).await.unwrap_err();
-        assert!(e.0.contains("第 1 行、第 3 行"), "{e}");
+        let out = reg.dispatch("edit", &miss, ctx3).await.expect("applied:false");
+        assert!(out.to_text().contains("第 1 行、第 3 行"), "{out}");
 
         // 另一种写法（相对/绝对混用）也要对得上同一个文件：这里用 canonicalize 后的路径读
         let ctx2 = ToolCtx::default();
@@ -3014,8 +3345,8 @@ mod tests {
         .await
         .unwrap();
         std::fs::write(&p, "changed\n").unwrap();
-        let e = reg.dispatch("edit", &miss, ctx2).await.unwrap_err();
-        assert!(e.0.contains("已被改动"), "{e}");
+        let out = reg.dispatch("edit", &miss, ctx2).await.expect("applied:false");
+        assert!(out.to_text().contains("已被改动"), "{out}");
 
         let _ = std::fs::remove_file(&p);
     }
@@ -3039,13 +3370,14 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("找不到"), "{e}");
+            .expect("没命中 = applied:false")
+            .to_text();
+        assert!(e.contains("找不到"), "{e}");
         // 锚行 = oldText 里最长的那行（println 那行）→ 定位到原文第 3 行，窗口从第 2 行起
-        assert!(e.0.contains("原文里最接近的位置在第 2 行"), "{e}");
-        assert!(e.0.contains("锚行相似度 100%"), "{e}");
-        assert!(e.0.contains("--- 你的 oldText"), "{e}");
-        assert!(e.0.contains("+    let a = 1;"), "{e}"); // 原文实际（四个空格）
+        assert!(e.contains("原文里最接近的位置在第 2 行"), "{e}");
+        assert!(e.contains("相似度 100%"), "{e}");
+        assert!(e.contains("--- 你的 oldText"), "{e}");
+        assert!(e.contains("+    let a = 1;"), "{e}"); // 原文实际（四个空格）
         let _ = std::fs::remove_file(&p);
     }
 
@@ -3115,19 +3447,20 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
-        assert!(e.0.contains("@@ -1,4 +1,5 @@"), "{e}");
+            .expect("没命中 = applied:false")
+            .to_text();
+        assert!(e.contains("@@ -1,4 +1,5 @@"), "{e}");
         assert_eq!(
-            e.0.matches("+    let b = 2;").count(),
+            e.matches("+    let b = 2;").count(),
             1,
             "只有漏抄的行是 +：{e}"
         );
         assert!(
-            e.0.contains("     println!(\"{a} {b}\");"),
+            e.contains("     println!(\"{a} {b}\");"),
             "后面的 println 应是上下文：{e}"
         );
         assert!(
-            !e.0.contains("-    println!") && !e.0.contains("+    println!"),
+            !e.contains("-    println!") && !e.contains("+    println!"),
             "println 不该进 `-`/`+`：{e}"
         );
         let _ = std::fs::remove_file(&p);
@@ -3154,10 +3487,11 @@ mod tests {
                 ToolCtx::default(),
             )
             .await
-            .unwrap_err();
+            .expect("没命中 = applied:false")
+            .to_text();
         // 改动在原文第 3100 行：hunk 头是 `+3097,7`（±3 行上下文），不是相对窗口的行号
-        assert!(e.0.contains("@@ -98,7 +3097,7 @@"), "{e}");
-        assert!(e.0.contains("-CHANGED") && e.0.contains("+line3100"), "{e}");
+        assert!(e.contains("@@ -98,7 +3097,7 @@"), "{e}");
+        assert!(e.contains("-CHANGED") && e.contains("+line3100"), "{e}");
         let _ = std::fs::remove_file(&p);
     }
 
@@ -3182,6 +3516,9 @@ mod tests {
         let desc = read["function"]["description"].as_str().unwrap_or_default();
         assert!(desc.contains("多模态图像"), "{desc}");
         assert!(desc.contains("next"), "{desc}");
+        // 文档那条也得说清楚（模型得知道 `read` 一个 pdf 是能拿到内容的）
+        assert!(desc.contains("PDF"), "{desc}");
+        assert!(desc.contains("Markdown"), "{desc}");
     }
 
     // 自测工具（非内置）：验证 `.with_tool` 这条公开路径。

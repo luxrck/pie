@@ -132,14 +132,22 @@ def _namespace():
 
 # ---------------------------------------------------------------- 历史即数据
 #
-# `history()`：把**本会话的转录**变成解释器里的一份数据。快照由 Rust 侧每轮开头重写
-# （路径走 `PIE_TRANSCRIPT`）—— 会话文件只在退出 / `/save` 时落盘，会话进行中它根本还不存在。
+# `history()`：把**本会话的转录**变成解释器里的一份数据。路径走 `PIE_TRANSCRIPT`，
+# 指向**活的 `session.jsonl`**（2026-11-24 起每事件落盘）—— 临时会话没有它，那就读不到（空列表）。
 # 压缩指针默认展开：那正是它存在的理由（压缩之后模型的历史里已经没有那些代码块了）。
 _TRANSCRIPT = os.environ.get("PIE_TRANSCRIPT") or ""
 
 
 def _read_records(path):
-    """读一份消息落盘件。两种形状都认：JSONL（一行一个对象）与 pretty JSON 数组。"""
+    """读一份会话文件/快照 → `list[dict]`（每条消息）。
+
+    三种形状都认：
+    - **会话日志**（`session.jsonl`，v3）：一行一条 entry，`{"type": "message", "message": {...}}`
+      —— 取里面的 `message`（`compaction` / `custom` / header 那些行跳过）。2026-11-24 起它就是
+      活的（每事件落盘），所以 `repl` 直接读它，不再需要 `/tmp` 里的快照；
+    - **快照**（fork 子会话 / 临时会话才写）：一行一条裸消息；
+    - pretty JSON 数组（更老的形状）。
+    """
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
     if text.lstrip().startswith("["):
@@ -150,8 +158,15 @@ def _read_records(path):
         if not line:
             continue
         obj = json.loads(line)
-        if isinstance(obj, dict) and obj.get("__meta__"):
-            continue  # 旧版会话文件的首行元信息（现在的快照没有这一行，留着兼容老快照）
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("__meta__"):
+            continue  # 旧版会话文件的首行元信息
+        kind = obj.get("type")
+        if kind is not None:  # 会话日志的 entry 行
+            if kind == "message" and isinstance(obj.get("message"), dict):
+                out.append(obj["message"])
+            continue
         out.append(obj)
     return out
 

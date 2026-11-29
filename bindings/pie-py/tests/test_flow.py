@@ -1,6 +1,6 @@
 """`p.spawn(..)`：**薄封装 Rust `Pie::spawn`** 的 Python 侧测试（**不联网**）。
 
-子任务的“模型”不参与：一律走 `.each(..)` 自己写回调。
+子任务的“模型”不参与：一律走 `.map(..)` 自己写回调。
 
 跑法：`cd pie/bindings/pie-py && python -m pytest tests/test_flow.py -q`
 """
@@ -12,53 +12,54 @@ import asyncio
 import pie
 
 
-def test_each_gets_its_own_session_and_unique_dir(tmp_path) -> None:
-    """每条子任务一条**独立**会话；目录 key 来自 `Item.id`（不是时间戳）。"""
+def test_map_gets_its_own_planned_session_per_item(tmp_path) -> None:
+    """每条子任务一条**独立**会话；会话是**懒建**的（没 chat 就还不存在，也不落盘）。"""
 
-    async def each(child, item):
-        return f"{item['id']}:{child.session_id()}"
+    async def run_one(child, sample):
+        return f"{sample.id}:{child.session_id()}"
 
     async def run():
         p = pie.Pie().at(str(tmp_path / "main"))
-        return await p.spawn([{"id": "a"}, {"id": "b"}, {"id": "c"}], id="id").each(each).concurrency(3).collect()
+        return await p.spawn([{"id": "a"}, {"id": "b"}, {"id": "c"}], id="id").map(run_one).concurrency(3).collect()
 
     rows = asyncio.run(run())
-    assert [r.key for r in rows] == ["a", "b", "c"], "返回按输入顺序"
-    assert len({r.text.split(":")[1] for r in rows}) == 3, "每条一个会话"
-    dirs = [r.session_dir for r in rows]
-    assert all(dirs), dirs
-    assert len(set(dirs)) == 3, f"子会话目录必须唯一（曾经用毫秒 key → 撞目录）：{dirs}"
-    assert dirs[0].endswith("/children/a"), dirs[0]
+    assert [r.id for r in rows] == ["a", "b", "c"], "返回按输入顺序"
+    ids = {r.data.split(":")[1] for r in rows}
+    assert ids == {"a", "b", "c"}, f"每条一个（计划里的）会话 id：{ids}"
+    # 懒建：一条都没 chat 过 → 没有会话、也不该在盘上留目录
+    assert all(r.session_dir is None for r in rows), [r.session_dir for r in rows]
+    assert all(r.steps == 0 for r in rows)
+    assert not (tmp_path / "main" / ".pie_session" / "children").exists()
 
 
-def test_item_id_defaults_to_index_and_can_come_from_a_field(tmp_path) -> None:
-    async def each(_child, item):
-        return item["id"]
+def test_sample_id_defaults_to_index_and_can_come_from_a_field(tmp_path) -> None:
+    async def run_one(_child, sample):
+        return sample.id
 
     async def run():
         p = pie.Pie().at(str(tmp_path / "main"))
-        by_index = await p.spawn(["x", "y"]).each(each).collect()
-        by_field = await p.spawn([{"k": "s1"}, {"k": "s2"}], id="k").each(each).collect()
+        by_index = await p.spawn(["x", "y"]).map(run_one).collect()
+        by_field = await p.spawn([{"k": "s1"}, {"k": "s2"}], id="k").map(run_one).collect()
         return by_index, by_field
 
     by_index, by_field = asyncio.run(run())
-    assert [r.key for r in by_index] == ["#0", "#1"], "不给 id= 就是序号（与 Rust 的 Vec 源一致）"
-    assert [r.key for r in by_field] == ["s1", "s2"]
+    assert [r.id for r in by_index] == ["#0", "#1"], "不给 id= 就是序号（与 Rust 的 Vec 源一致）"
+    assert [r.id for r in by_field] == ["s1", "s2"]
 
 
 def test_inherit_brief_reaches_children_and_reports_its_sha(tmp_path) -> None:
     brief = "## 规则\n每条 task 必须有失败模式"
 
-    async def each(child, _item):
+    async def run_one(child, _sample):
         return child.history()[0]["content"]
 
     async def run():
         p = pie.Pie().at(str(tmp_path / "main"))
-        return await p.spawn([{"id": "a"}], id="id").each(each).inherit("brief", brief).collect()
+        return await p.spawn([{"id": "a"}], id="id").map(run_one).brief(brief).collect()
 
     rows = asyncio.run(run())
-    assert "失败模式" in rows[0].text, "brief 进 system prompt"
-    assert rows[0].brief, "ChildOutcome.brief 报出经验包版本（Rust 侧字段，以前 Python 那套没有）"
+    assert "失败模式" in rows[0].data, "brief 进 system prompt"
+    assert rows[0].brief, "Sample.brief 报出经验包版本（Rust 侧字段，以前 Python 那套没有）"
     assert len(rows[0].brief) == 8, rows[0].brief
 
 
@@ -68,52 +69,54 @@ def test_on_error_keep_swallows_failures_and_unknown_policy_is_rejected(tmp_path
 
     async def run():
         p = pie.Pie().at(str(tmp_path / "main"))
-        return await p.spawn([{"id": "a"}, {"id": "b"}], id="id").each(boom).on_error("keep").collect()
+        return await p.spawn([{"id": "a"}, {"id": "b"}], id="id").map(boom).on_error("keep").collect()
 
     assert asyncio.run(run()) == [], "keep：失败的那条不进结果"
 
     with_error = pie.Pie().spawn([{"id": "a"}], id="id")
     try:
-        with_error.on_error("skip")
-    except pie.PieError as e:  # `skip` 不是核心库的档位（没有近义名）
+        with_error.on_error("nope")
+    except pie.PieError as e:
         assert "keep" in str(e) and "fail_fast" in str(e)
     else:  # pragma: no cover
-        raise AssertionError("on_error('skip') 应当报错")
+        raise AssertionError("on_error('nope') 应当报错")
+    # 旧名（曾经叫 `bad_line=`）的两档仍认：`skip` = keep、`fail` = fail_fast
+    assert with_error.on_error("skip").on_error("fail_fast") is not None
 
 
-def test_budget_and_missing_spec_are_checked_before_running() -> None:
-    """预算 / “没说每条跑什么”都在**开跑前**报错（一条模型调用都不花）。"""
-    p = pie.Pie()
+def test_spawn_returns_a_plain_batch_with_sessions_on() -> None:
+    """`p.spawn(items, id=…)` 就是 `p.batch(...).sessions().concurrency(8)` —— 同一个类。"""
+    import pie as _pie
 
-    async def too_many():
-        await p.spawn([{"id": "a"}, {"id": "b"}], id="id").each(lambda _c, _i: None).budget(children=1).collect()
-
-    async def no_spec():
-        await p.spawn([{"id": "a"}], id="id").collect()
-
-    try:
-        asyncio.run(too_many())
-    except pie.PieError as e:
-        assert "预算" in str(e), e
-    else:  # pragma: no cover
-        raise AssertionError("超出 budget(children=1) 应当报错")
-
-    try:
-        asyncio.run(no_spec())
-    except pie.PieError as e:
-        assert "prompt" in str(e) and "each" in str(e), e
-    else:  # pragma: no cover
-        raise AssertionError("没有 spec 应当报错")
+    batch = _pie.Pie().spawn([{"id": "a"}, {"id": "b"}], id="id")
+    assert isinstance(batch, _pie.Batch), "返回的必须是 `Batch`（Python 侧不再有第二个 builder）"
+    assert not hasattr(_pie, "Spawn"), "`pie.Spawn` 这个类已经删掉"
 
 
-def test_child_outcome_as_dict_has_the_rust_fields() -> None:
-    async def each(_child, _item):
+def test_sample_as_dict_has_every_field() -> None:
+    async def run_one(_child, _sample):
         return "ok"
 
     async def run():
-        return await pie.Pie().spawn([{"id": "a"}], id="id").each(each).collect()
+        return await pie.Pie().spawn([{"id": "a"}], id="id").map(run_one).collect()
 
     rows = asyncio.run(run())
     d = rows[0].as_dict()
-    assert set(d) == {"key", "text", "session_dir", "steps", "brief", "usage"}, d
-    assert d["key"] == "a" and d["text"] == "ok"
+    assert set(d) == {
+        "id", "data", "meta", "session_dir", "steps", "brief", "usage"
+    }, d
+    assert d["id"] == "a" and d["data"] == "ok"
+
+
+def test_map_accepts_a_plain_sync_callback(tmp_path) -> None:
+    """回调可以是**同步**函数 / `lambda`（返回的不是 awaitable 就直接当结果）。
+
+    （曾经这里只认协程：同步回调会以 `an awaitable is required` 挂住整批。）
+    """
+
+    async def run():
+        p = pie.Pie().at(str(tmp_path / "main"))
+        return await p.spawn([{"id": "a", "n": 2}], id="id").map(lambda _c, s: s.data["n"] * 10).collect()
+
+    rows = asyncio.run(run())
+    assert [r.data for r in rows] == [20]

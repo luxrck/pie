@@ -735,7 +735,8 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
     """`clear_window()` 归档；`model` / `reasoning_effort` **只改本会话**（不写回配置文件）。"""
     cfg, llm, tools, _ = env
     cfg.config_file = str(tmp_path / "cfg.toml")  # 别写到用户真实的配置
-    session = pie.Session.ephemeral(cfg, llm, tools)
+    # `/clear` 要归档到会话目录 → 必须用**落盘**会话（临时会话只能拒绝，见下一条用例）
+    session = pie.Session.new(cfg, llm, tools)
     session.turn("第一问")
 
     assert session.clear_window() == 1, "首个窗口块"
@@ -1287,15 +1288,15 @@ def test_spawn_runs_a_real_turn_each(env, tmp_path):
     p = pie.Pie(config=cfg).at(str(tmp_path / "main"))
     scenes = [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]
 
-    async def one(child, it):
-        return (await child.chat(f"打个招呼：{it['data']['text']}"))["text"]
+    async def one(child, sample):
+        return (await child.chat(f"打个招呼：{sample.data['text']}"))["text"]
 
     async def run():
-        return await p.spawn(scenes, id="id").each(one).concurrency(2).tools(tools).collect()
+        return await p.spawn(scenes, id="id").map(one).concurrency(2).tools(tools).collect()
 
     rows = asyncio.run(run())
-    assert [r.text for r in rows] == ["ok", "ok"]
-    assert [r.key for r in rows] == ["a", "b"]
+    assert [r.data for r in rows] == ["ok", "ok"]
+    assert [r.id for r in rows] == ["a", "b"]
     assert len({r.session_dir for r in rows}) == 2, "每条一个落盘子会话"
 
 
@@ -1305,3 +1306,126 @@ def test_cancelled_reflects_cancel() -> None:
     assert p.cancelled() is False
     p.cancel()
     assert p.cancelled() is True
+
+
+# ---------------------------------------------------------------- Llm.complete / Pie.run / Chat.json
+
+
+def test_pie_run_returns_text(env, tmp_path):
+    """`await p.run(task)`（= Rust `Pie::run`）：一句任务 → 正文。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "跑完了"
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
+
+    async def run():
+        return await p.run("说点什么")   # ⚠ 要在事件循环里创建（同 `p.brief(..)`）
+
+    assert asyncio.run(run()) == "跑完了"
+
+
+def test_llm_complete_returns_completion(env):
+    """`llm.complete(msgs)` 回 `pie.Completion`：正文 / 用量都在，**不带** `response_format`。
+
+    （在 `Llm` 上“要 JSON”就等于“要一个 `T`” —— 那是 `llm.json(..)`，不是旋钮。）
+    """
+    import asyncio
+
+    cfg, _, _, server = env
+    server.answer = "一段正文"
+
+    async def run():
+        return await pie.Pie(config=cfg).llm().max_tokens(32).complete(
+            [{"role": "user", "content": "写点东西"}]
+        )
+
+    got = asyncio.run(run())
+    assert isinstance(got, pie.Completion)
+    assert got.content == "一段正文"
+    # 假端点的**非流式**分支把 usage 写死成 11/3/14（流式那支才是 5/2/7）
+    assert got.usage["calls"] == 1 and got.usage["prompt_tokens"] == 11
+    assert isinstance(got.tool_calls, list)
+    body = server.requests[-1]
+    assert "response_format" not in body, "默认 text：不带 response_format"
+    assert body["max_tokens"] == 32, body
+
+    # 显式要 JSON 格式（只要格式、不解析）→ 请求带 response_format
+    async def as_json():
+        return await pie.Pie(config=cfg).llm().complete(
+            [{"role": "user", "content": "再来一次"}], response_format="json"
+        )
+
+    asyncio.run(as_json())
+    assert server.requests[-1]["response_format"] == {"type": "json_object"}, server.requests[-1]
+
+    # 未知取值要说人话
+    with pytest.raises(pie.PieError) as err:
+        asyncio.run(
+            pie.Pie(config=cfg).llm().complete(
+                [{"role": "user", "content": "x"}], response_format="yaml"
+            )
+        )
+    assert "response_format" in str(err.value)
+
+
+def test_chat_json_sets_response_format_on_every_turn(env, tmp_path):
+    """`p.chat(..).json(True)`：链上每一回合的请求都带 `response_format=json_object`。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = '{"ok": true}'
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
+
+    async def run():
+        return await p.chat("给我 JSON").chat("再来一段").json(True)
+
+    out = asyncio.run(run())
+    assert out["text"] == '{"ok": true}'
+    bodies = [b for b in server.requests if b.get("messages")]
+    assert len(bodies) >= 2, "两句 = 两回合"
+    assert all(b.get("response_format") == {"type": "json_object"} for b in bodies), bodies
+
+
+def test_llm_options_bag_still_applies(env):
+    """`pie.LlmOptions` 现在是绑定侧的参数袋：`options(..)` 逐个落到句柄上。"""
+    cfg, _, _, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg)
+    llm = p.llm().options(pie.LlmOptions().model("m2").max_tokens(8)).temperature(0.5)
+    assert llm.model_id() == "m2"
+
+
+def test_chat_tools_switches_for_the_following_steps_only(env, tmp_path):
+    """`p.chat(a).tools("read").chat(b)`：**从这一步起**换工具集（= Rust `Chat::tools`）。
+
+    `a` 用 `Pie` 的默认（含 bash），`b` 只给 `read` —— 用假端点记下的请求体验证。
+    """
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
+
+    async def run():
+        return await p.chat("第一次").tools("read").chat("第二次")
+
+    out = asyncio.run(run())
+    assert out["text"] == "ok"
+    bodies = [b for b in server.requests if b.get("messages")]
+    assert len(bodies) == 2, bodies
+
+    def names(body):
+        return {t.get("function", {}).get("name") for t in (body.get("tools") or [])}
+
+    assert "bash" in names(bodies[0]), "第一步用 Pie 的默认工具集"
+    assert names(bodies[1]) == {"read"}, f"从 tools('read') 起只给 read：{names(bodies[1])}"
+
+
+def test_chat_tools_accepts_a_registry(env):
+    """`Chat.tools(..)` 也收 `pie.Registry`（和 `Pie.tools` 同口径）。"""
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg)
+    chat = p.chat("x").tools(tools)
+    assert isinstance(chat, pie.Chat)

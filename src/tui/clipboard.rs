@@ -54,15 +54,120 @@ pub fn paste_image(storage: &crate::config::Storage) -> Option<String> {
 ///   2. 剪贴板管理器可能来不及取走内容，复制其实没生效。
 ///
 /// 所以持有一个进程级的长活句柄，每次写复用它。
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// 有 SSH / tmux / 没图形环境 就用 OSC 52，否则走系统剪贴板（默认）
+    #[default]
+    Auto,
+    /// 只用 OSC 52（`ESC ] 52 ; c ; <base64> BEL`）：走**终端自己的**剪贴板，
+    /// 所以 SSH / 容器 / 无 X11 也能复制 —— 前提是终端支持（iTerm2 / WezTerm / kitty /
+    /// Windows Terminal / Alacritty … 大多数现代终端都支持，可在设置里关掉）。
+    Osc52,
+    /// 只用系统剪贴板（`arboard`：X11 / Wayland / macOS / Windows 的原生接口）
+    System,
+    /// 不复制（框选只高亮，`Ctrl+C` 也不写剪贴板）
+    Off,
+}
+
+impl Mode {
+    /// 从配置里的字符串解析（`auto` / `osc52` / `system` / `off`）。
+    pub fn parse(s: &str) -> Mode {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "osc52" | "osc-52" | "terminal" => Mode::Osc52,
+            "system" | "native" | "arboard" => Mode::System,
+            "off" | "none" | "false" => Mode::Off,
+            _ => Mode::Auto,
+        }
+    }
+}
+
+/// 要不要用 OSC 52：SSH / tmux / 没有图形会话时优先（那时 `arboard` 多半拿不到剪贴板）。
+fn auto_prefers_osc52() -> bool {
+    let env = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    if env("TMUX") || env("STY") || env("SSH_TTY") || env("SSH_CONNECTION") {
+        return true;
+    }
+    !env("DISPLAY") && !env("WAYLAND_DISPLAY") && !cfg!(target_os = "macos") && !cfg!(windows)
+}
+
+/// OSC 52 那段字节（**纯函数**，方便单测）：`ESC ] 52 ; c ; <base64> BEL`。
+///
+/// `tmux` 里要再包一层 passthrough（`ESC P tmux ; ESC ESC ] 52 ; … BEL ESC \\`），
+/// 否则 tmux 会把序列吃掉。
+pub fn osc52_sequence(text: &str, tmux: bool) -> String {
+    let b64 = base64(text.as_bytes());
+    if tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
+}
+
+/// 把文本写进**终端**的剪贴板（OSC 52）。返回是否写成功（写 stderr，flush）。
+fn write_osc52(text: &str) -> bool {
+    use std::io::Write;
+    if text.is_empty() {
+        return false;
+    }
+    let tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let seq = osc52_sequence(text, tmux);
+    // 写 stderr：TUI 的帧是 stdout，OSC 走另一条流不会被打断；且终端只看字节流。
+    let mut err = std::io::stderr().lock();
+    err.write_all(seq.as_bytes()).is_ok() && err.flush().is_ok()
+}
+
+/// 标准 base64（`A-Za-z0-9+/`，带 `=` 填充）—— 只为我们自己用，别引入新依赖。
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 pub struct Copier {
     slot: Option<Clipboard>,
+    mode: Mode,
+    /// `Auto` 在构造时定下来到底走哪条（避免每次复制都看环境变量）
+    use_osc52: bool,
+}
+
+impl Default for Copier {
+    fn default() -> Self {
+        Self::with_mode(Mode::Auto)
+    }
 }
 
 impl Copier {
-    /// 把文本写进系统剪贴板（消息流框选 / 输入框拖选共用）。
-    /// `arboard` 不可用（无 X11 / Termux）时返回 `false`。
+    pub fn with_mode(mode: Mode) -> Self {
+        let use_osc52 = match mode {
+            Mode::Osc52 => true,
+            Mode::System | Mode::Off => false,
+            Mode::Auto => auto_prefers_osc52(),
+        };
+        Self { slot: None, mode, use_osc52 }
+    }
+
+    /// 把文本写进剪贴板（消息流框选 / 输入框拖选共用）。
+    ///
+    /// 顺序：**OSC 52**（终端自己的剪贴板，SSH/容器里也能用）→ 失败再退 `arboard`。
+    /// 两种都不可用时返回 `false`（界面会提示「复制失败」）。
     pub fn copy(&mut self, text: &str) -> bool {
+        if self.mode == Mode::Off {
+            return false;
+        }
+        if self.use_osc52 && write_osc52(text) {
+            return true;
+        }
+        if self.mode == Mode::Osc52 {
+            return false;                      // 明确只走 OSC 52：失败就是失败，别偷偷换剪贴板
+        }
         if self.slot.is_none() {
             self.slot = Clipboard::new().ok();
         }
@@ -110,7 +215,7 @@ fn store_image(storage: &crate::config::Storage, image: &arboard::ImageData<'_>)
             None,
             crate::config::StoreType::Blob {
                 data: &png.into_inner(),
-                mime: "image/png",
+                ext: ".png",
             },
         )
         .ok()?;
@@ -139,12 +244,44 @@ mod tests {
             bytes: std::borrow::Cow::Owned(bytes),
         };
         let path = store_image(&crate::config::Storage::default(), &data).expect("编码 + 落盘");
-        assert!(path.contains("img-"), "{path}");
+        assert!(path.contains("file-"), "{path}");
         assert!(std::path::Path::new(&path).exists());
         // 同内容再来一次 → 同一份副本（内容寻址）
         let again = store_image(&crate::config::Storage::default(), &data).expect("再来一次");
         assert_eq!(path, again);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// OSC 52 的字节形状：`ESC ] 52 ; c ; <base64> BEL`；tmux 里再包一层 passthrough。
+    #[test]
+    fn osc52_sequence_is_esc_52_c_base64_bel() {
+        assert_eq!(osc52_sequence("hello", false), "\x1b]52;c;aGVsbG8=\x07");
+        // tmux：ESC P tmux ; ESC ESC ] 52 ; … BEL ESC \
+        assert_eq!(
+            osc52_sequence("hi", true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+        );
+    }
+
+    /// base64 的边界：空 / 1 字节 / 2 字节 / 3 字节（含填充）。
+    #[test]
+    fn base64_pads_like_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"hello"), "aGVsbG8=");
+        assert_eq!(base64("中文".as_bytes()), "5Lit5paH");
+    }
+
+    /// 模式解析：`auto` 是默认，认错别字也退回 auto。
+    #[test]
+    fn mode_parses_aliases() {
+        assert_eq!(Mode::parse("osc52"), Mode::Osc52);
+        assert_eq!(Mode::parse("OSC-52"), Mode::Osc52);
+        assert_eq!(Mode::parse("system"), Mode::System);
+        assert_eq!(Mode::parse("off"), Mode::Off);
+        assert_eq!(Mode::parse("whatever"), Mode::Auto);
     }
 
     /// 文件列表：跳过「非图片」与「不存在」的项，取第一个真图片；扩展名大小写不敏感。

@@ -3,7 +3,8 @@
 ## 工具结果
 
 工具结果是 `header! { … }` 块（可选）+ 空行 + 正文：头区是本次调用的元数据（分页 `lines/total/next`、
-写入 `replaced/wrote`、落盘 `saved`、图片 `image`、结局 `status` / `timeout_secs`），正文是工具真正的输出
+写入 `replaced/wrote`、落盘 `saved`、图片 `image`、文档 `file` / `purpose`、结局 `status` /
+`timeout_secs`），正文是工具真正的输出
 （**stderr 已并进正文**）。成败看 `status` 键：没有它 = 成功；有的时侯取 `failed` / `timeout` / `cancelled`。
 
 ## 上下文压缩

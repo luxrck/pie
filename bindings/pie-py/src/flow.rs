@@ -1,17 +1,8 @@
-//! 扇出：**薄封装核心库的 [`pie::Spawn`]**，一行编排逻辑都不在这里写。
+//! `pie.Sample` / `pie.Ledger` 的薄封装 —— **零编排逻辑**（编排全在核心库的 `Batch`）。
 //!
-//! 为什么不自己在 Python 里写一套 `asyncio` 编排（2026-11-22 定）：那会立刻长出**第二套语义**
-//! ——子会话的目录 key、`ChildOutcome` 的字段、失败策略、上下文继承、预算，两边各一份，改一处忘一处
-//! （实测踩过：Python 那套用 `p.fork()` 的毫秒 key → 同毫秒派生的兄弟撞同一个 `children/` 目录；
-//! Rust 的 `fork_owned(inherit, &item.id)` 天然唯一）。
-//!
-//! 于是这里只做三件事：
-//!   1. Python 的 `list` → 一个 [`Source<Value>`]（`Item.id` 取 `id=` 指定的字段，否则 `#i`）；
-//!   2. `Spawn` builder 的每个方法一对一转发（`prompt` / `each` / `inherit` / `concurrency` /
-//!      `on_error` / `tools` / `budget`），`collect()` 交回 `Vec<ChildOutcome>`；
-//!   3. `each` 的 Python 回调 ← 核心库的 `Fn(Pie, Item) -> Future<Result<String>>`：
-//!      用 `into_future` 把 Python 协程变成 Rust future（**要带 `TaskLocals`**，否则 tokio 线程上
-//!      `get_running_loop()` 会失败——见 `pyo3_async_runtimes` 文档「在 Rust runtime 上调用 Python」）。
+//! 2026-11-24 之前这里还有一个 `PySpawn`（Python 侧的第二个 builder，只覆盖 `Batch` 23 个方法里
+//! 的 11 个）—— 已删：`Pie.spawn(items, id=…)` 现在就是
+//! `p.batch(items, id=…).sessions().concurrency(SPAWN_CONCURRENCY)`，返回的类是**同一个** `Batch`。
 
 use std::sync::Mutex;
 
@@ -19,101 +10,88 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::{
-    Budget, ChildOutcome, ErrorPolicy, Inherit, Item, ItemStream, Meta, Pie, Progress, ProgressBar,
-    Source, Spawn, Step,
-};
-use pie::tools::Registry;
+use pie::{Meta, Sample};
 
-use crate::batch::PyPie;
 use crate::{json_to_py, pie_error, py_to_json};
 
-// ---------------------------------------------------------------- Item 源
+// ---------------------------------------------------------------- Sample
 
-/// Python 传进来的 `list`（每条是一个 JSON 值）：转成核心库的源。
+/// 管线里的一行 **或** 一次扇出的产物（核心库 [`pie::Sample`]）。
 ///
-/// `Item.id` 的口径与核心库一致：给了 `id="字段"` 就取那个字段，否则用序号 `#0` / `#1`…
-struct PyItems {
-    rows: Vec<Value>,
-    id_field: Option<String>,
-}
-
-impl Source<Value> for PyItems {
-    fn into_stream(self) -> ItemStream<Value> {
-        let PyItems { rows, id_field } = self;
-        let items: Vec<Step<Value>> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(n, data)| {
-                let id = id_field
-                    .as_deref()
-                    .and_then(|field| data.get(field))
-                    .and_then(|v| match v {
-                        Value::Null => None,
-                        Value::String(s) => Some(s.clone()),
-                        other => Some(other.to_string()),
-                    })
-                    .unwrap_or_else(|| format!("#{n}"));
-                Ok(Item {
-                    id,
-                    data,
-                    meta: Meta::default(),
-                })
-            })
-            .collect();
-        Box::pin(futures_util::stream::iter(items))
-    }
-
-    fn total(&self) -> Option<u64> {
-        Some(self.rows.len() as u64)
-    }
-}
-
-// ---------------------------------------------------------------- ChildOutcome
-
-/// 一条子任务跑完的产物（核心库 [`pie::ChildOutcome`] 的只读视图）。
+/// 两边共用一个类 —— 这正是 `p.batch(...).collect()` 和 `p.spawn(...).collect()`
+/// 返回同一个类型的原因：用户侧只需要记 `id` / `data` / `meta` 三样。
 ///
-/// 字段与 Rust **一一对应**（`usage` / `brief` 以前在 Python 那套里没有 —— 那是自己算的，
-/// 所以 `_prov` 里的经验包版本只能拿 FNV 手搓；现在直接用核心库给的）。
-#[pyclass(name = "ChildOutcome", module = "pie", skip_from_py_object)]
-#[derive(Clone)]
-pub struct PyChildOutcome {
-    #[pyo3(get)]
-    key: String,
-    #[pyo3(get)]
-    text: String,
-    /// 子会话目录（父会话没 id 时是 `None`）。
-    #[pyo3(get)]
-    session_dir: Option<String>,
-    #[pyo3(get)]
-    steps: usize,
-    /// 经验包版本（`Inherit::Brief` 才有，= `brief/<sha8>.md` 的文件名）。
-    #[pyo3(get)]
-    brief: Option<String>,
-    inner: ChildOutcome,
+/// - 管线行（`p.batch`）：`Sample(id, data, meta=…)`；
+/// - 扇出产物（`p.spawn` / `.sessions()`）：另有 `session_dir` / `steps` / `usage()` / `brief`
+///   四个**回执**字段（子会话落在哪、问了几次模型、用哪版经验包）。
+///
+/// **失败的行不进结果**（`Stats.failures` / `Stats.failed` 才是它的去处，与 Rust 同口径）。
+#[pyclass(name = "Sample", module = "pie")]
+pub struct PySample {
+    #[pyo3(get, set)]
+    pub(crate) id: String,
+    #[pyo3(get, set)]
+    pub(crate) data: Py<PyAny>,
+    /// 来源（`{"source", "line", "extra"}`）。
+    #[pyo3(get, set)]
+    pub(crate) meta: Py<PyAny>,
+    /// 子会话目录（会话型批才有；父会话没 id 时是 `None`）。
+    #[pyo3(get, set)]
+    pub(crate) session_dir: Option<String>,
+    /// 这条子任务问了几次模型（会话型批才有）。
+    #[pyo3(get, set)]
+    pub(crate) steps: usize,
+    /// 经验包版本（会话型批 + `brief`）。
+    #[pyo3(get, set)]
+    pub(crate) brief: Option<String>,
+    /// 用量（仅 `spawn`；管线行没有）。
+    usage: Option<pie::llm::UsageTracker>,
 }
 
-impl PyChildOutcome {
-    fn wrap(out: ChildOutcome) -> Self {
-        Self {
-            key: out.key.clone(),
-            text: out.text.clone(),
-            session_dir: out
-                .session_dir
-                .as_ref()
-                .map(|d| d.display().to_string()),
-            steps: out.steps,
-            brief: out.brief.clone(),
-            inner: out,
-        }
+impl PySample {
+    /// 从核心库的行转过来（`pie.batch` 用）：`data` 已是 Python 对象。
+    pub(crate) fn from_sample(py: Python<'_>, sample: &Sample<crate::pybatch::PyVal>) -> PyResult<Self> {
+        Ok(Self {
+            id: sample.id.clone(),
+            data: sample.data.0.clone_ref(py),
+            meta: meta_to_py(py, &sample.meta)?,
+            session_dir: sample.session_dir.as_ref().map(|d| d.display().to_string()),
+            steps: sample.steps,
+            brief: sample.brief.clone(),
+            usage: Some(sample.usage.clone()),
+        })
     }
 }
 
 #[pymethods]
-impl PyChildOutcome {
-    /// 这条子任务的用量（`{calls, prompt_tokens, completion_tokens, total_tokens}`）。
+impl PySample {
+    #[new]
+    #[pyo3(signature = (id, data, meta=None))]
+    fn new(
+        py: Python<'_>,
+        id: String,
+        data: Py<PyAny>,
+        meta: Option<Py<PyAny>>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            id,
+            data,
+            meta: match meta {
+                Some(m) => m,
+                None => PyDict::new(py).into_any().unbind(),
+            },
+            session_dir: None,
+            steps: 0,
+            brief: None,
+            usage: None,
+        })
+    }
+
+    /// 这条子任务的用量（管线行 → `None`）。
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let u = &self.inner.usage;
+        let Some(u) = &self.usage else {
+            return Ok(py.None());
+        };
         let d = PyDict::new(py);
         d.set_item("calls", u.calls)?;
         d.set_item("prompt_tokens", u.prompt_tokens)?;
@@ -124,8 +102,9 @@ impl PyChildOutcome {
 
     fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let d = PyDict::new(py);
-        d.set_item("key", self.key.clone())?;
-        d.set_item("text", self.text.clone())?;
+        d.set_item("id", self.id.clone())?;
+        d.set_item("data", self.data.clone_ref(py))?;
+        d.set_item("meta", self.meta.clone_ref(py))?;
         d.set_item("session_dir", self.session_dir.clone())?;
         d.set_item("steps", self.steps)?;
         d.set_item("brief", self.brief.clone())?;
@@ -133,337 +112,23 @@ impl PyChildOutcome {
         Ok(d.into_any().unbind())
     }
 
-    fn __repr__(&self) -> String {
+    fn __repr__(&self, py: Python<'_>) -> String {
         format!(
-            "<pie.ChildOutcome {} steps={} dir={:?}>",
-            self.key, self.steps, self.session_dir
+            "<pie.Sample id={} data={:?} steps={} dir={:?}>",
+            self.id,
+            self.data.bind(py).repr().map(|r| r.to_string()).unwrap_or_default(),
+            self.steps,
+            self.session_dir
         )
     }
 }
 
-// ---------------------------------------------------------------- Spawn
-
-/// 每条子任务干什么（= 核心库的 `Spec`）。
-enum Spec {
-    Template(String),
-    Each(Py<PyAny>),
-}
-
-impl Spec {
-    fn dup(&self, py: Python<'_>) -> Self {
-        match self {
-            Spec::Template(t) => Spec::Template(t.clone()),
-            Spec::Each(f) => Spec::Each(f.clone_ref(py)),
-        }
-    }
-}
-
-/// 上下文策略（= 核心库的 `Inherit`，但把 `Brief` 的正文存成 `String` 以便跨 await）。
-enum Kind {
-    None,
-    Brief(String),
-    Forked,
-}
-
-/// 扇出一批子任务：`p.spawn(items)` → 链 → `await .collect()`。
-///
-/// 与 Rust 的 [`pie::Spawn`] **一一对应**（方法名、默认值、语义都一样），
-/// 只多两处绑定层的东西：`items` 是 Python 的 `list`、`each` 收 Python 协程。
-///
-/// ```python
-/// rows = await (
-///     p.spawn(scenes, id="id")
-///      .prompt("为场景 {id} 合成 3 条 task")
-///      .inherit("brief", brief)
-///      .concurrency(8)
-///      .collect()
-/// )
-/// ```
-#[pyclass(name = "Spawn", module = "pie", skip_from_py_object)]
-pub struct PySpawn {
-    pie: Pie,
-    rows: Vec<Value>,
-    id_field: Option<String>,
-    spec: Option<Spec>,
-    inherit: Kind,
-    concurrency: usize,
-    on_error: ErrorPolicy,
-    tools: Option<Registry>,
-    budget: Budget,
-    progress: Option<std::sync::Arc<dyn Progress>>,
-}
-
-impl PySpawn {
-    pub(crate) fn new(pie: Pie, rows: Vec<Value>, id_field: Option<String>) -> Self {
-        Self {
-            pie,
-            rows,
-            id_field,
-            spec: None,
-            inherit: Kind::None,
-            concurrency: 8, // 核心库 `DEFAULT_CONCURRENCY`
-            on_error: ErrorPolicy::Keep,
-            tools: None,
-            budget: Budget::default(),
-            progress: None,
-        }
-    }
-
-    /// 复制一份（`Spawn` 的建造者在 Rust 里是消费型；Python 侧按 `Pie` 的老规矩返回新对象）。
-    fn copy(&self, py: Python<'_>) -> Self {
-        Self {
-            pie: self.pie.clone(),
-            rows: self.rows.clone(),
-            id_field: self.id_field.clone(),
-            spec: self.spec.as_ref().map(|s| s.dup(py)),
-            inherit: match &self.inherit {
-                Kind::None => Kind::None,
-                Kind::Forked => Kind::Forked,
-                Kind::Brief(t) => Kind::Brief(t.clone()),
-            },
-            concurrency: self.concurrency,
-            on_error: self.on_error,
-            tools: self.tools.clone(),
-            budget: Budget {
-                children: self.budget.children,
-                steps_per_child: self.budget.steps_per_child,
-            },
-            progress: self.progress.clone(),
-        }
-    }
-}
-
-#[pymethods]
-impl PySpawn {
-    /// 每条子任务发同一句话（模板里只支持 `{id}`；要按数据拼就换 `each(..)`）。
-    fn prompt(slf: PyRef<'_, Self>, template: String) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.spec = Some(Spec::Template(template));
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 每条子任务跑一段**任意代码**：`async def f(child, item) -> str`。
-    ///
-    /// `child` 是一条**独立会话**的 `pie.Pie`；`item` 是 `{"id", "data", "meta"}`。
-    /// 返回的字符串进 `ChildOutcome.text`，子会话落在 `children/<key>/`。
-    fn each(slf: PyRef<'_, Self>, f: Py<PyAny>) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.spec = Some(Spec::Each(f));
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 上下文策略：`mode=None|"none"` / `"brief"`（配 `brief=…`）/ `"forked"`。
-    #[pyo3(signature = (mode=None, brief=None))]
-    fn inherit(slf: PyRef<'_, Self>, mode: Option<&str>, brief: Option<String>) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.inherit = match mode.unwrap_or("none") {
-            "none" => Kind::None,
-            "forked" => Kind::Forked,
-            "brief" => Kind::Brief(brief.ok_or_else(|| {
-                pie_error("inherit(\"brief\") 需要 brief=…（`await p.brief(..)` 的产物）")
-            })?),
-            other => {
-                return Err(pie_error(format!(
-                    "未知的继承模式 {other:?}（none / brief / forked）"
-                )));
-            }
-        };
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 同时跑几条（核心库默认 8）。
-    fn concurrency(slf: PyRef<'_, Self>, n: usize) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.concurrency = n.max(1);
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 单条失败怎么办：`"keep"`（默认，记进统计继续）/ `"fail_fast"`（第一条失败就抛）。
-    ///
-    /// 只有这两档 —— 与核心库 `ErrorPolicy` 一致（**没有** `"skip"` 这个近义名）。
-    fn on_error(slf: PyRef<'_, Self>, policy: &str) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.on_error = match policy {
-            "keep" => ErrorPolicy::Keep,
-            "fail_fast" => ErrorPolicy::FailFast,
-            other => {
-                return Err(pie_error(format!(
-                    "未知的失败策略 {other:?}（keep / fail_fast）"
-                )));
-            }
-        };
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 子任务的工具集（只影响这一批）：`"read,ls"` 或一张 `Registry`。
-    fn tools(slf: PyRef<'_, Self>, tools: &Bound<'_, PyAny>) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        let root = &next.pie;
-        next.tools = Some(if let Ok(spec) = tools.extract::<String>() {
-            pie::IntoTools::into_tools(
-                spec,
-                root.config().tool_defaults(),
-            )
-        } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
-            reg.borrow().inner.clone()
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "tools() 收字符串（--tools 说明）或 pie.Registry",
-            ));
-        });
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 硬上限：子任务数 / 每条几步（= 核心库 `Budget`）。
-    #[pyo3(signature = (children=None, steps_per_child=None))]
-    fn budget(
-        slf: PyRef<'_, Self>,
-        children: Option<usize>,
-        steps_per_child: Option<usize>,
-    ) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.budget = Budget {
-            children,
-            steps_per_child,
-        };
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 进度条（= Rust 的 `Spawn::progress` + 内建 `ProgressBar::basic`）：
-    /// `True` = stderr 上一行刷新（非 tty 自动关），`False` = 不画。
-    fn progress(slf: PyRef<'_, Self>, on: bool) -> PyResult<Py<PySpawn>> {
-        let py = slf.py();
-        let mut next = slf.copy(py);
-        next.progress = if on {
-            Some(std::sync::Arc::new(ProgressBar::basic()))
-        } else {
-            None
-        };
-        Ok(Py::new(py, next)?)
-    }
-
-    /// 真跑（= Rust 的 `Spawn::collect`）。
-    fn collect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let owned = self.copy(py);
-        // `each` 的 Python 协程要靠这个 loop 才能被驱动（tokio 线程上 `get_running_loop()` 会失败）
-        let locals = pyo3_async_runtimes::TaskLocals::with_running_loop(py)?.copy_context(py)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let PySpawn {
-                pie,
-                rows,
-                id_field,
-                spec,
-                inherit,
-                concurrency,
-                on_error,
-                tools,
-                budget,
-                progress,
-            } = owned;
-            let src = PyItems { rows, id_field };
-            let mut spawn: Spawn<'_, Value, PyItems> = pie
-                .spawn::<Value, PyItems>(src)
-                .concurrency(concurrency)
-                .on_error(on_error)
-                .budget(budget);
-            if let Some(reg) = tools {
-                spawn = spawn.tools(reg);
-            }
-            if let Some(sink) = progress {
-                spawn = spawn.progress(sink);
-            }
-            let spec = spec.ok_or_else(|| {
-                Python::attach(|_| pie_error("spawn: 没说每条跑什么（先 .prompt(..) 或 .each(..)）"))
-            })?;
-            match spec {
-                Spec::Template(template) => spawn = spawn.prompt(template),
-                Spec::Each(f) => {
-                    spawn = spawn.each(move |child: Pie, item: Item<Value>| {
-                        // 每次调用一份新的 `Py` 句柄（闭包是 `Fn`，会被反复调）
-                        let f = Python::attach(|py| f.clone_ref(py));
-                        let locals = locals.clone();
-                        async move {
-                            // Python 协程 → Rust future（带 TaskLocals，才拿得到 asyncio loop）
-                            let got = pyo3_async_runtimes::tokio::scope(locals, async move {
-                                let awaitable = Python::attach(|py| -> PyResult<Py<PyAny>> {
-                                    let child = Py::new(py, PyPie::wrap(child))?;
-                                    let item = item_as_py(py, &item)?;
-                                    f.call1(py, (child, item))
-                                })?;
-                                let out = Python::attach(|py| {
-                                    pyo3_async_runtimes::tokio::into_future(awaitable.into_bound(py))
-                                })?
-                                .await?;
-                                Python::attach(|py| out.bind(py).extract::<String>())
-                            })
-                            .await;
-                            got.map_err(|e| {
-                                pie::Error::Args(format!(
-                                    "Python 子任务回调失败：{}",
-                                    Python::attach(|_| e.to_string())
-                                ))
-                            })
-                        }
-                    });
-                }
-            }
-            // `Inherit::Brief` 借一个局部 `Brief`（它要活到 `.collect()` 结束）
-            let rows = match &inherit {
-                Kind::Brief(text) => {
-                    let brief = pie::Brief::new(text.clone());
-                    spawn.inherit(Inherit::Brief(&brief)).collect().await
-                }
-                Kind::Forked => spawn.inherit(Inherit::Forked).collect().await,
-                Kind::None => spawn.inherit(Inherit::None).collect().await,
-            }
-            .map_err(|e| Python::attach(|_| pie_error(e)))?;
-            Python::attach(|py| -> PyResult<Py<PyAny>> {
-                let list = pyo3::types::PyList::empty(py);
-                for out in rows {
-                    list.append(Py::new(py, PyChildOutcome::wrap(out))?)?;
-                }
-                Ok(list.into_any().unbind())
-            })
-        })
-        .map(|obj| obj.unbind())
-    }
-
-    fn __await__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let coro = slf.collect(py)?;
-        Ok(coro.bind(py).call_method0("__await__")?.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "<pie.Spawn items={} spec={} concurrency={}>",
-            self.rows.len(),
-            match self.spec {
-                Some(Spec::Template(_)) => "prompt",
-                Some(Spec::Each(_)) => "each",
-                None => "none",
-            },
-            self.concurrency
-        )
-    }
-}
-
-/// `Item<Value>` → `{"id", "data", "meta"}`（与 Rust 的字段一一对应）。
-fn item_as_py(py: Python<'_>, item: &Item<Value>) -> PyResult<Py<PyAny>> {
-    let meta = PyDict::new(py);
-    meta.set_item("source", item.meta.source.clone())?;
-    meta.set_item("line", item.meta.line)?;
-    meta.set_item("extra", json_to_py(py, &Value::Object(item.meta.extra.clone()))?)?;
+/// `Meta` → dict（`{"source", "line", "extra"}`）。`Sample` 的回执/来源都靠它。
+fn meta_to_py(py: Python<'_>, meta: &Meta) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
-    d.set_item("id", item.id.clone())?;
-    d.set_item("data", json_to_py(py, &item.data)?)?;
-    d.set_item("meta", meta)?;
+    d.set_item("source", meta.source.clone())?;
+    d.set_item("line", meta.line)?;
+    d.set_item("extra", json_to_py(py, &Value::Object(meta.extra.clone()))?)?;
     Ok(d.into_any().unbind())
 }
 
@@ -569,8 +234,7 @@ impl PyLedger {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySpawn>()?;
-    m.add_class::<PyChildOutcome>()?;
+    m.add_class::<PySample>()?;
     m.add_class::<PyLedger>()?;
     Ok(())
 }

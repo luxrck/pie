@@ -197,7 +197,7 @@ fn format_reply(
     max_bytes: Option<i64>,
 ) -> ToolOutput {
     // 图像附件：driver 出的是**临时** PNG（一小时后它自己会清），这里转存进内容寻址的本地副本
-    // 目录（`files/img-<hash>.png`）——副本落在那儿才能被 `-r` 的画布、`pie files list` 认出来
+    // 目录（`files/file-<hash>.png`）——副本落在那儿才能被 `-r` 的画布、`pie files list` 认出来
     // （见 `Session::settle_output`：它把 `call_id → 路径` 记进 `tool:repl` 的 `data.tools.repl.images`）。
     // 读不到字节的（已被删掉的临时图）直接跳过。
     // 去向是 `Canvas`：**只给界面**（TUI 画布），模型看不到——模型自己知道它画了什么。
@@ -210,7 +210,7 @@ fn format_reply(
                 None,
                 crate::config::StoreType::Blob {
                     data: &data,
-                    mime: "image/png",
+                    ext: ".png",
                 },
             ) {
                 Ok(path) => Some(Attachment::Canvas { path }),
@@ -506,7 +506,7 @@ while True:
 
     /// `history()`：解释器里能拿到**本会话的完整转录**，压缩指针默认展开。
     #[tokio::test]
-    async fn history_reads_the_transcript_and_expands_compaction() {
+    async fn history_reads_the_session_file_and_expands_compaction() {
         let Some(py) = python_with_ipython() else {
             return;
         };
@@ -524,7 +524,7 @@ while True:
             .unwrap(),
         )
         .unwrap();
-        // 快照（真跑时由 `Session::write_transcript` 每轮重写；这里是手造的）
+        // 会话文件（真跑时 `ctx.transcript` 就是活的 `session.jsonl`；这里是手造的一份）
         let snapshot = tmp.join("transcript.jsonl");
         std::fs::write(
             &snapshot,
@@ -652,7 +652,7 @@ while True:
         assert!(out.to_text().contains("超过 1s"), "{out:?}");
     }
 
-    /// driver 出的图是**临时** PNG → 工具层转存成 `files/img-<hash>.png`（会话才留得住它）。
+    /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`（会话才留得住它）。
     #[tokio::test]
     async fn driver_images_land_in_the_local_store() {
         let Some(py) = python3() else { return };

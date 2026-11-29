@@ -9,13 +9,17 @@ use pyo3::types::PyDict;
 
 use pie::Pie;
 
-/// 一步（`chat` / `then` / `until` / `max_turns` / `on_turn`）。
+/// 一步（`chat` / `then` / `until` / `max_turns` / `tools` / `on_turn`）。
 enum Step {
     Text(String),
     Then(Py<PyAny>),
     Until(Py<PyAny>),
     MaxTurns(usize),
     OnTurn(Py<PyAny>),
+    MaxSteps(usize),
+    ParallelTools(bool),
+    Json(bool),
+    Tools(pie::tools::Registry),
 }
 
 impl Step {
@@ -24,10 +28,30 @@ impl Step {
         match self {
             Step::Text(t) => Step::Text(t.clone()),
             Step::MaxTurns(n) => Step::MaxTurns(*n),
+            Step::MaxSteps(n) => Step::MaxSteps(*n),
+            Step::ParallelTools(on) => Step::ParallelTools(*on),
+            Step::Json(on) => Step::Json(*on),
+            Step::Tools(reg) => Step::Tools(reg.clone()),
             Step::Then(cb) => Step::Then(cb.clone_ref(py)),
             Step::Until(cb) => Step::Until(cb.clone_ref(py)),
             Step::OnTurn(cb) => Step::OnTurn(cb.clone_ref(py)),
         }
+    }
+}
+
+/// `tools()` 的入参：`"read,ls"`（按 `--tools` 说明裁内置）或一张 `pie.Registry`。
+fn registry_of(pie: &Pie, tools: &Bound<'_, PyAny>) -> PyResult<pie::tools::Registry> {
+    if let Ok(spec) = tools.extract::<String>() {
+        Ok(pie::IntoTools::into_tools(
+            spec.as_str(),
+            pie.config().tool_defaults(),
+        ))
+    } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
+        Ok(reg.borrow().inner.clone())
+    } else {
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "tools() 收字符串（--tools 说明）或 pie.Registry",
+        ))
     }
 }
 
@@ -77,6 +101,10 @@ impl PyChat {
             chat = match step {
                 Step::Text(t) => chat.chat(t),
                 Step::MaxTurns(n) => chat.max_turns(n),
+                Step::MaxSteps(n) => chat.max_steps(n),
+                Step::ParallelTools(on) => chat.parallel_tools(on),
+                Step::Json(on) => chat.json(on),
+                Step::Tools(reg) => chat.tools(reg),
                 Step::Then(cb) => chat.then(move |prev: &str| {
                     Python::attach(|py| {
                         cb.call1(py, (prev,))
@@ -145,6 +173,40 @@ impl PyChat {
     /// 最多跑几个回合。
     fn max_turns(mut slf: PyRefMut<'_, Self>, n: usize) -> PyRefMut<'_, Self> {
         slf.steps.push(Step::MaxTurns(n));
+        slf
+    }
+
+    /// 每步的步数上限（= Rust `Chat::max_steps`）。
+    fn max_steps(mut slf: PyRefMut<'_, Self>, n: usize) -> PyRefMut<'_, Self> {
+        slf.steps.push(Step::MaxSteps(n));
+        slf
+    }
+
+    /// **从这一步起**换工具集（= Rust `Chat::tools`）：`str`（`--tools` 说明）或 `pie.Registry`。
+    ///
+    /// 不消耗回合：`p.chat(a).tools("read").chat(b)` —— `a` 用 `Pie` 的默认，`b` 用 `read`。
+    /// 想整条链都换就直接 `p.tools(..).chat(..)`（不用这一步）。
+    fn tools<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        tools: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let reg = registry_of(&slf.pie, tools)?;
+        slf.steps.push(Step::Tools(reg));
+        Ok(slf)
+    }
+
+    /// 工具并行（= Rust `Chat::parallel_tools`）。
+    fn parallel_tools(mut slf: PyRefMut<'_, Self>, on: bool) -> PyRefMut<'_, Self> {
+        slf.steps.push(Step::ParallelTools(on));
+        slf
+    }
+
+    /// 这条链**每一回合**都要合法 JSON（`response_format: json_object`）。
+    ///
+    /// 只**要求**不**解析**：答复仍是 `str`（要 `T` 用 `llm.json(..)` 或自己 `json.loads`）。
+    #[pyo3(signature = (on=true))]
+    fn json(mut slf: PyRefMut<'_, Self>, on: bool) -> PyRefMut<'_, Self> {
+        slf.steps.push(Step::Json(on));
         slf
     }
 

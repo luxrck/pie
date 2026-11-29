@@ -40,6 +40,32 @@ pub struct PyPie {
 }
 
 impl PyPie {
+    /// crate 内构造（`PyBatch` 用）：不给 config 时读默认配置。
+    pub(crate) fn new_public(config: Option<&crate::PyConfig>) -> PyResult<Self> {
+        let inner = match config {
+            Some(c) => Pie::from_config(c.inner.clone()),
+            None => Pie::new(),
+        }
+        .map_err(pie_error)?;
+        Ok(Self { inner })
+    }
+
+    /// `tools("read,ls")` / `tools(pie.Registry(...))` → 一张 `Registry`（`PyPie.tools` 与 `child` 共用）。
+    fn tools_of(&self, tools: &Bound<'_, PyAny>) -> PyResult<pie::tools::Registry> {
+        if let Ok(spec) = tools.extract::<String>() {
+            Ok(pie::IntoTools::into_tools(
+                spec.as_str(),
+                self.inner.config().tool_defaults(),
+            ))
+        } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
+            Ok(reg.borrow().inner.clone())
+        } else {
+            Err(pyo3::exceptions::PyTypeError::new_err(
+                "tools() 收字符串（--tools 说明）或 pie.Registry",
+            ))
+        }
+    }
+
     pub(crate) fn wrap(inner: Pie) -> Self {
         Self { inner }
     }
@@ -69,16 +95,11 @@ impl PyPie {
         Self::wrap(self.inner.clone().reasoning_effort(level))
     }
 
-    /// 缓存策略：`"off"`（默认）/ `"storage"` / 目录路径。
+    /// 缓存策略：`"off"`（默认）/ `"storage"`（`<数据根>/cache/llm`，跨会话共享）/
+    /// `"session"`（`<会话目录>/cache/llm`，删会话即清理；纯 `llm()` 调用与临时会话不缓存）/
+    /// 其余按**目录路径**。
     fn cache(&self, kind: &str) -> Self {
-        let cache = if kind.eq_ignore_ascii_case("off") {
-            Cache::Off
-        } else if kind.eq_ignore_ascii_case("storage") {
-            Cache::Storage
-        } else {
-            Cache::Dir(kind.into())
-        };
-        Self::wrap(self.inner.clone().cache(cache))
+        Self::wrap(self.inner.clone().cache(cache_of(kind)))
     }
 
     /// 回放录制（之后模型调用**只回放、不联网**）。
@@ -123,9 +144,149 @@ impl PyPie {
         self.inner.session_id()
     }
 
-    /// 会话目录（还没会话 → `None`）。
+    /// 会话目录（还没会话 / 临时会话 → `None`）。
     fn session_dir(&self) -> Option<String> {
         self.inner.session_dir().map(|p| p.display().to_string())
+    }
+
+    /// `p.batch(src, id=…)`（= Rust `Pie::batch`）：一个批，阶段/终端与 Rust 同名。
+    ///
+    /// `src` 是 `list` 或 jsonl 路径；`id=` 指定哪个字段当 `Sample.id`（不给 = `#i` / 行哈希）；
+    /// `on_error=` 与 `Batch.on_error(..)` 同一个语义：源里读不出来的记录 / 阶段里失败的样本
+    /// 怎么办 — `"keep"`（默认，跳过继续）/ `"fail_fast"`（第一条就停）。
+    #[pyo3(signature = (source, id=None, on_error=None, bad_line=None))]
+    fn batch(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        id: Option<&str>,
+        on_error: Option<&str>,
+        bad_line: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        // 直接调 `pie.Batch(src, pie=self, …)` 这个 pyclass 构造器 —— **不再**转一手
+        // `pie._batch.batch`（那会变成 Rust → Python → Rust 的往返，且模块里已经没有那个函数了）。
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("pie", Py::new(py, Self::wrap(self.inner.clone()))?)?;
+        if let Some(id) = id {
+            kwargs.set_item("id", id)?;
+        }
+        // `bad_line=` 是旧名（语义相同），两个都给以 `on_error=` 为准
+        if let Some(p) = on_error.or(bad_line) {
+            kwargs.set_item("on_error", p)?;
+        }
+        py.import("pie")?
+            .getattr("Batch")?
+            .call((source,), Some(&kwargs))
+            .map(|obj| obj.unbind())
+    }
+
+    /// 手动压缩（= Rust `Pie::compact`）：`mode` = `"auto"` / `"tools"` / `"turns"`，不看水位。
+    #[pyo3(signature = (mode=None))]
+    fn compact(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<Py<PyAny>> {
+        let got = self.inner.compact(match mode.unwrap_or("auto") {
+            "auto" => pie::context::CompactMode::Auto,
+            "tools" => pie::context::CompactMode::Tools,
+            "turns" => pie::context::CompactMode::Turns,
+            other => {
+                return Err(crate::pie_error(format!(
+                    "未知的压缩模式 {other:?}（auto / tools / turns）"
+                )));
+            }
+        }).map_err(pie_error)?;
+        let d = PyDict::new(py);
+        d.set_item("tools", got.tools)?;
+        d.set_item("turns", got.turns)?;
+        d.set_item("skipped", got.skipped.clone())?;
+        Ok(d.into_any().unbind())
+    }
+
+    /// `/clear`（= Rust `Pie::clear`）：整窗口归档，开新窗口。返回归档掉的消息条数。
+    fn clear(&self) -> PyResult<usize> {
+        self.inner.clear().map_err(pie_error)
+    }
+
+    /// 每条 item 的步数上限（= Rust `Pie::max_steps`）：对派生句柄上的每次 `chat` 都成立。
+    fn max_steps(&self, n: usize) -> Self {
+        Self::wrap(self.inner.clone().max_steps(n))
+    }
+
+    /// 工具并行（= Rust `Pie::parallel_tools`）。
+    fn parallel_tools(&self, on: bool) -> Self {
+        Self::wrap(self.inner.clone().parallel_tools(on))
+    }
+
+    /// 本会话的用量（= Rust `Pie::session_usage`）；还没会话 → `None`。
+    fn session_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.inner.session_usage() {
+            Some(u) => crate::to_py(py, &u),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// 严格版历史（= Rust `Pie::try_history`）：没会话 → 抛错；正忙 → 抛错。
+    fn try_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let got = self.inner.try_history().map_err(pie_error)?;
+        crate::to_py(py, &got)
+    }
+
+    /// 订阅事件（= Rust `Pie::on`）：`kind` = `"*"` 或具体事件名（`message` / `tool_call` / `turn_done`…）。
+    ///
+    /// 回调收一个 dict；返回 `None` = 通过，返回 `str` = 否决（只对 `tool_call` 这类“动作前”的事件有含义）。
+    fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+        let sub = self.inner.on(kind, move |event: &pie::event::Event| {
+            let outcome = Python::attach(|py| -> PyResult<Option<String>> {
+                let dict = crate::session::event_to_py(py, event)?;
+                let reply = callback.call1(py, (dict,))?;
+                if reply.is_none(py) {
+                    return Ok(None);
+                }
+                match reply.extract::<String>(py) {
+                    Ok(reason) => Ok(Some(reason)),
+                    Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
+                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）",
+                    )),
+                }
+            });
+            match outcome {
+                Ok(None) => Ok(()),
+                Ok(Some(reason)) => Err(reason),
+                Err(e) => {
+                    Python::attach(|py| {
+                        let _ = py
+                            .import("traceback")
+                            .and_then(|tb| tb.call_method1("print_exception", (e,)));
+                    });
+                    Ok(())
+                }
+            }
+        });
+        let sub = sub.map_err(pie_error).ok();
+        Ok(crate::session::PySubscription {
+            inner: std::sync::Mutex::new(sub),
+        })
+    }
+
+    /// 配置快照（= Rust `Pie::config`）。
+    fn config(&self) -> crate::config::PyConfig {
+        crate::config::PyConfig {
+            inner: self.inner.config().clone(),
+        }
+    }
+
+    /// 一套内置工具集（按当前配置派生；= Rust `Pie::builtin_tools`）。
+    fn builtin_tools(&self) -> crate::PyRegistry {
+        crate::PyRegistry {
+            inner: self.inner.builtin_tools(),
+        }
+    }
+
+    /// 一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
+    ///
+    /// 在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执、
+    /// 不进 `children/`。`pie.batch(..)` 的每条 item 拿到的就是它。
+    /// 要可复盘的子会话用 `p.spawn(..)`。
+    fn ephemeral(&self) -> PyPie {
+        PyPie::wrap(self.inner.ephemeral())
     }
 
     /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::at`）：
@@ -198,35 +359,53 @@ impl PyPie {
     /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` / `agent` 都用它）：
     /// `p.tools("read,ls")`（按 `--tools` 说明裁内置）或 `p.tools(registry)`（整张表，可含自定义工具）。
     fn tools(&self, tools: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let inner = if let Ok(spec) = tools.extract::<String>() {
-            self.inner.clone().tools(spec)
-        } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
-            self.inner.clone().tools(reg.borrow().inner.clone())
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "tools() 收字符串（--tools 说明）或 pie.Registry",
-            ));
-        };
-        Ok(Self::wrap(inner))
+        let reg = self.tools_of(tools)?;
+        Ok(Self::wrap(self.inner.clone().tools(reg)))
     }
 
-    /// 扇出**一批子任务**（= 核心库 `Pie::spawn`）：链上 `prompt`/`each`/`inherit`/… 然后 `await .collect()`。
+    /// **扇出一批子任务**（= 核心库 `Pie::spawn`）：每条一条**受管子会话**，返回的就是 `Batch`。
     ///
-    /// 参数只有两个绑定层的东西：`items`（Python 的 `list`）和 `id`（用哪个字段当 `Item.id`，
-    /// 不给就是序号 `#0` / `#1`…，与核心库的 `Vec` 源一致）。其余全部转发。
+    /// 等价于 `p.batch(items, id=…).sessions().concurrency(8)` —— 阶段/旋钮/终端与 `Batch`
+    /// 完全一致（`filter` / `flat_map` / `write_jsonl` / `resume` / `async for` … 都能用）。
+    ///
+    /// 参数只有两个绑定层的东西：`items`（Python 的 `list`）和 `id`（用哪个字段当 `Sample.id`，
+    /// 不给就是序号 `#0` / `#1`…，与核心库的 `Vec` 源一致）。
     #[pyo3(signature = (items, id=None))]
-    fn spawn(&self, items: &Bound<'_, PyAny>, id: Option<String>) -> PyResult<crate::flow::PySpawn> {
-        let rows: Vec<Value> = crate::py_to_json(items)?
-            .as_array()
-            .ok_or_else(|| {
-                pyo3::exceptions::PyTypeError::new_err("spawn(items)：要一个 list（每条一个 JSON 值）")
-            })?
-            .clone();
-        Ok(crate::flow::PySpawn::new(
-            self.inner.clone(),
-            rows,
-            id,
-        ))
+    fn spawn(
+        &self,
+        py: Python<'_>,
+        items: &Bound<'_, PyAny>,
+        id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        // 走 `pie.Batch(src, pie=…)` 这条路（与 `p.batch` 同一份构造），再就地改成会话型。
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("pie", Py::new(py, Self::wrap(self.inner.clone()))?)?;
+        if let Some(id) = id {
+            kwargs.set_item("id", id)?;
+        }
+        let built = py.import("pie")?.getattr("Batch")?.call((items,), Some(&kwargs))?;
+        let batch: Py<crate::pybatch::PyBatch> = built.extract()?;
+        Python::attach(|py| {
+            let borrowed = batch.borrow(py);
+            crate::pybatch::PyBatch::into_spawn_ref(&borrowed)
+        })?;
+        Ok(batch.into_any())
+    }
+
+    /// 一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
+    ///
+    /// 它就是 `p.chat(task)` 拿 `.text`；模块级 `pie.run(..)` 是「建一个默认 `Pie` 再调它」的糖。
+    /// 要 `texts` / `steps` 就用 `await p.chat(..)`。
+    fn run(&self, py: Python<'_>, task: String) -> PyResult<Py<PyAny>> {
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let out = pie
+                .run(&task)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))?;
+            Ok::<String, pyo3::PyErr>(out)
+        })
+        .map(|obj| obj.unbind())
     }
 
     /// 一次调用句柄：`await p.llm().text("…")`。
@@ -298,6 +477,160 @@ impl PyPie {
 /// await llm.yes("这条与编程有关吗？", "…")  # → bool
 /// await llm.choose("属于哪类？", ["代码", "散文"])  # → int（下标）
 /// ```
+/// 一次调用的参数**袋**（`llm.options(pie.LlmOptions().temperature(0.2))`）。
+///
+/// Rust 侧没有对应类型 —— `Llm` 的旋钮就是它自己的字段；这个类只是给 Python 一个
+/// “攒一袋再一起套上去”的写法（`PyLlm::options` 逐个落到 `Llm` 的 setter 上）。
+#[pyclass(name = "LlmOptions", module = "pie", skip_from_py_object)]
+#[derive(Clone, Default)]
+pub struct PyLlmOptions {
+    model: Option<String>,
+    temperature: Option<f32>,
+    max_tokens: Option<i64>,
+    reasoning_effort: Option<String>,
+    cache: Option<Cache>,
+}
+
+#[pymethods]
+impl PyLlmOptions {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 用哪个模型（默认 = 配置里的 `model`）。
+    fn model(&self, id: &str) -> Self {
+        let mut next = self.clone();
+        next.model = Some(id.to_string());
+        next
+    }
+
+    /// 采样温度（不给 = 不发这个字段，后端用自己的默认）。
+    fn temperature(&self, value: f32) -> Self {
+        let mut next = self.clone();
+        next.temperature = Some(value);
+        next
+    }
+
+    /// 输出上限。
+    fn max_tokens(&self, n: i64) -> Self {
+        let mut next = self.clone();
+        next.max_tokens = Some(n);
+        next
+    }
+
+    /// 思考深度（`"none"` / `"off"` / 空串 = 关掉；可用档位见配置）。
+    fn reasoning_effort(&self, level: &str) -> Self {
+        let mut next = self.clone();
+        next.reasoning_effort = Some(level.to_string());
+        next
+    }
+
+    /// 按次覆盖缓存策略：`"off"` / `"storage"` / `"session"` / 目录。
+    fn cache(&self, kind: &str) -> Self {
+        let mut next = self.clone();
+        next.cache = Some(cache_of(kind));
+        next
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<LlmOptions model={:?}>", self.model)
+    }
+}
+
+impl PyLlmOptions {
+    /// 逐个落到 `Llm` 的 setter 上（只覆盖设过的字段）。
+    fn apply(&self, mut llm: pie::Llm) -> pie::Llm {
+        if let Some(m) = &self.model {
+            llm = llm.model(m.clone());
+        }
+        if let Some(t) = self.temperature {
+            llm = llm.temperature(t);
+        }
+        if let Some(n) = self.max_tokens {
+            llm = llm.max_tokens(n);
+        }
+        if let Some(l) = &self.reasoning_effort {
+            llm = llm.reasoning_effort(l.clone());
+        }
+        if let Some(c) = &self.cache {
+            llm = llm.cache(c.clone());
+        }
+        llm
+    }
+}
+
+/// `"off" | "storage" | "session" | <目录>` → `Cache`（`Pie.cache` 与 `LlmOptions.cache` 共用）。
+fn cache_of(kind: &str) -> Cache {
+    if kind.eq_ignore_ascii_case("off") {
+        Cache::Off
+    } else if kind.eq_ignore_ascii_case("storage") {
+        Cache::Storage
+    } else if kind.eq_ignore_ascii_case("session") {
+        Cache::Session
+    } else {
+        Cache::Dir(kind.into())
+    }
+}
+
+/// 一次调用的**原始结果**（= Rust `pie::Completion`；`Llm.complete(..)` 回它）。
+///
+/// 与 `text` / `json` 那些便捷方法的区别：这里能看到 `reasoning`（思考原文）、
+/// `tool_calls`（模型请求的工具调用，**未执行**）和 `usage`（这次到底花了多少）。
+#[pyclass(name = "Completion", module = "pie")]
+pub struct PyCompletion {
+    /// 正文（可能为空字符串：例如只回了工具调用时）。
+    #[pyo3(get)]
+    content: String,
+    /// 思考过程原文（模型/端点不返回就是 `None`）。
+    #[pyo3(get)]
+    reasoning: Option<String>,
+    /// 模型请求的工具调用（OpenAI 形状；`Llm` **不**执行它们 —— 那是 `Pie::chat`）。
+    #[pyo3(get)]
+    tool_calls: Py<PyAny>,
+    /// 这次的用量：`{calls, prompt_tokens, completion_tokens, total_tokens}`。
+    #[pyo3(get)]
+    usage: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyCompletion {
+    fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = PyDict::new(py);
+        d.set_item("content", self.content.clone())?;
+        d.set_item("reasoning", self.reasoning.clone())?;
+        d.set_item("tool_calls", self.tool_calls.clone_ref(py))?;
+        d.set_item("usage", self.usage.clone_ref(py))?;
+        Ok(d.into_any().unbind())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<pie.Completion content={} chars, reasoning={}, tool_calls=? >",
+            self.content.chars().count(),
+            self.reasoning.as_ref().map(|r| r.chars().count()).unwrap_or(0)
+        )
+    }
+}
+
+impl PyCompletion {
+    fn wrap(py: Python<'_>, got: pie::Completion) -> PyResult<Self> {
+        let calls = crate::to_py(py, &serde_json::to_value(&got.tool_calls).unwrap_or_default())?;
+        let u = got.usage;
+        let usage = PyDict::new(py);
+        usage.set_item("calls", 1)?;
+        usage.set_item("prompt_tokens", u.prompt_tokens)?;
+        usage.set_item("completion_tokens", u.completion_tokens)?;
+        usage.set_item("total_tokens", u.total_tokens)?;
+        Ok(Self {
+            content: got.content,
+            reasoning: got.reasoning,
+            tool_calls: calls,
+            usage: usage.into_any().unbind(),
+        })
+    }
+}
+
 #[pyclass(name = "Llm", module = "pie", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyLlm {
@@ -322,6 +655,53 @@ impl PyLlm {
 
 #[pymethods]
 impl PyLlm {
+    /// 这一句柄生效的模型 id（= Rust `Llm::model_id`）。
+    fn model_id(&self) -> String {
+        self.inner.model_id()
+    }
+
+    /// 盖一层按次参数（= Rust `Llm::options`）：`p.llm().options(pie.LlmOptions().temperature(0.2))`。
+    fn options(&self, opts: &PyLlmOptions) -> Self {
+        Self {
+            inner: opts.apply(self.inner.clone()),
+        }
+    }
+
+    /// 按次改模型（= Rust `Llm::model`）。
+    fn model(&self, id: &str) -> Self {
+        Self {
+            inner: self.inner.clone().model(id),
+        }
+    }
+
+    /// 按次改思考深度（= Rust `Llm::reasoning_effort`）。
+    fn reasoning_effort(&self, level: &str) -> Self {
+        Self {
+            inner: self.inner.clone().reasoning_effort(level),
+        }
+    }
+
+    /// 采样温度（= Rust `Llm::temperature`）：`llm.temperature(0.0).text(..)`。
+    fn temperature(&self, value: f32) -> Self {
+        Self {
+            inner: self.inner.clone().temperature(value),
+        }
+    }
+
+    /// 输出上限（= Rust `Llm::max_tokens`）。
+    fn max_tokens(&self, n: i64) -> Self {
+        Self {
+            inner: self.inner.clone().max_tokens(n),
+        }
+    }
+
+    /// 这一次的缓存策略（= Rust `Llm::cache`：`"off"` / `"storage"` / `"session"` / 目录）。
+    fn cache(&self, kind: &str) -> Self {
+        Self {
+            inner: self.inner.clone().cache(cache_of(kind)),
+        }
+    }
+
     /// 「一句话进、一句话出」：返回可 await 的正文。
     fn text(&self, py: Python<'_>, prompt: String) -> PyResult<Py<PyAny>> {
         let llm = self.inner.clone();
@@ -338,6 +718,41 @@ impl PyLlm {
         Self::spawn(py, async move { llm.chat(&msgs).await }, |py, s| {
             Ok(s.into_pyobject(py)?.into_any().unbind())
         })
+    }
+
+    /// **完整控制**的一次调用（= Rust `Llm::complete`）：给 messages 和 OpenAI 形状的 tools，
+    /// 回 `pie.Completion`（正文 / 思考原文 / 工具调用 / 用量）。
+    ///
+    /// 旋钮都在句柄上：`await p.llm().temperature(0.0).max_tokens(64).complete(msgs)`。
+    /// **不跑工具循环**（拿到 `tool_calls` 后要不要执行由你决定）；要工具循环用 `p.chat(..)`。
+    #[pyo3(signature = (messages, tools=None, response_format="text"))]
+    fn complete(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        tools: Option<&Bound<'_, PyAny>>,
+        response_format: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let format = pie::llm::ResponseFormat::from_name(response_format).ok_or_else(|| {
+            pie_error(format!(
+                "未知的 response_format {response_format:?}（text / json_object；`json` 也认）"
+            ))
+        })?;
+        let msgs: Vec<pie::llm::Message> = serde_json::from_value(crate::py_to_json(messages)?)
+            .map_err(|e| pie_error(format!("messages 解析失败（要 API 形状的 dict 列表）: {e}")))?;
+        let tools: Vec<Value> = match tools {
+            Some(t) if !t.is_none() => crate::py_to_json(t)?
+                .as_array()
+                .cloned()
+                .ok_or_else(|| pie_error("tools 要一个 list（OpenAI 形状的工具定义）"))?,
+            _ => Vec::new(),
+        };
+        let llm = self.inner.clone();
+        Self::spawn(
+            py,
+            async move { llm.complete_with(&msgs, &tools, format).await },
+            |py, got| Ok(Py::new(py, PyCompletion::wrap(py, got)?)?.into_any()),
+        )
     }
 
     /// 结构化输出：解析成 Python 值（`dict` / `list` / `str` / …），带一次「按报错修复」重试。
@@ -573,14 +988,10 @@ fn evidence_from_py(evidence: &Bound<'_, PyAny>) -> PyResult<Evidence> {
 
 // ---------------------------------------------------------------- 去重器
 
-/// 把 Python 对象包成 `Item<Value>`（`id` 用 JSON 的短哈希，`meta` 空）。
-fn as_item(value: &Bound<'_, PyAny>) -> PyResult<pie::Item<Value>> {
+/// 把 Python 对象包成 `Sample<Value>`（`id` 用 JSON 的短哈希，`meta` 空）。
+fn as_item(value: &Bound<'_, PyAny>) -> PyResult<pie::Sample<Value>> {
     let data = crate::py_to_json(value)?;
-    Ok(pie::Item {
-        id: String::new(),
-        data,
-        meta: pie::Meta::default(),
-    })
+    Ok(pie::Sample::with_meta(String::new(), data, pie::Meta::default()))
 }
 
 fn dedup_err(e: PieErrorCore) -> PyErr {
@@ -707,6 +1118,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPie>()?;
     m.add_class::<crate::chat::PyChat>()?;
     m.add_class::<PyLlm>()?;
+    m.add_class::<PyLlmOptions>()?;
+    m.add_class::<PyCompletion>()?;
     m.add_class::<PyJudgement>()?;
     m.add_class::<PyExactDeduper>()?;
     m.add_class::<PySimhashDeduper>()?;

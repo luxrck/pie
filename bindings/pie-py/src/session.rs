@@ -71,7 +71,7 @@ impl PyCancel {
 /// ⚠ **要留着它**：一被回收（或 `.close()`）就自动退订，之后就再也收不到事件了。
 #[pyclass(name = "Subscription", module = "pie")]
 pub struct PySubscription {
-    inner: StdMutex<Option<Subscription>>,
+    pub(crate) inner: StdMutex<Option<Subscription>>,
 }
 
 #[pymethods]
@@ -281,6 +281,35 @@ impl PySession {
     ///
     /// 例：模型这一轮什么都没改，就在历史里补一条 assistant 再跑一个 `aturn`（user 提醒），
     /// 让对话读起来是一次真实往来。
+    /// 补一条 **user** 消息（= Rust `Session::push_user`）：嵌入方拼历史用，不触发请求。
+    fn push_user(&self, text: &str) -> PyResult<()> {
+        let mut guard = self.lock()?;
+        guard.push_user(text);
+        Ok(())
+    }
+
+    /// 上一回合是不是「问了还没答」（= Rust `Session::has_pending_turn`）。
+    fn has_pending_turn(&self) -> PyResult<bool> {
+        Ok(self.lock()?.has_pending_turn())
+    }
+
+    /// 这条会话落不落盘（= Rust `Session::is_durable`）。
+    fn is_durable(&self) -> PyResult<bool> {
+        Ok(self.lock()?.is_durable())
+    }
+
+    /// 换工具集（= Rust `Session::tools`）：之后的回合用这套。
+    fn tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
+        let mut guard = self.lock()?;
+        guard.tools(tools.inner.clone());
+        Ok(())
+    }
+
+    /// 旧名（= `tools(..)`）。
+    fn set_tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
+        self.tools(tools)
+    }
+
     fn push_assistant(&self, text: &str) -> PyResult<()> {
         self.lock()?.push_assistant(text);
         Ok(())
@@ -296,7 +325,7 @@ impl PySession {
     }
 
     /// 压缩历史（`meta.json` 里 `compaction_events` 的每条事件，dict 列表）。
-    fn compression_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
         crate::to_py(py, &guard.compaction_events)
     }
@@ -337,14 +366,19 @@ impl PySession {
         Ok(dict.into_any().unbind())
     }
 
-    /// 请求停止当前回合（别的线程调也行）。返回是否真的发出了取消。
-    fn stop(&self) -> bool {
-        // 空闲时（拿得到锁）别乱按 —— 语义同以前：没回合在跑就返回 false
+    /// 请求取消当前回合（= Rust `Session::cancel`；别的线程调也行）。返回是否真的发出了取消。
+    fn cancel(&self) -> bool {
+        // 空闲时（拿得到锁）别乱按 —— 没回合在跑就返回 false（Rust 的 `cancel()` 不看这个）
         if self.inner.try_lock().is_ok() {
             return false;
         }
         self.cancel.cancel();
         true
+    }
+
+    /// 旧名（= `cancel()`）。
+    fn stop(&self) -> bool {
+        self.cancel()
     }
 
     /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 dict（形状与 `turn(on_event=…)` 同一套）。
@@ -681,7 +715,7 @@ fn busy_error_or(msg: &str) -> PyErr {
 /// 会话事件直接走 serde（`SessionEvent` 自带 `#[serde(tag = "type")]`，同一套扁平词表）。
 /// 事件 → Python dict：**线上形状由核心给**（[`pie::event::to_wire`] 是唯一出口——
 /// 规范形状 + `arguments` 解析成 dict + `arguments_raw`），这里只做 Value → PyObject。
-fn event_to_py(py: Python<'_>, event: &Event) -> PyResult<Py<PyAny>> {
+pub(crate) fn event_to_py(py: Python<'_>, event: &Event) -> PyResult<Py<PyAny>> {
     let value = pie::event::to_wire(event)
         .map_err(|e| PyValueError::new_err(format!("事件序列化失败: {e}")))?;
     crate::json_to_py(py, &value)

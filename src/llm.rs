@@ -35,13 +35,17 @@ pub enum Content {
 
 /// 要挂进 tool 消息的附件（`Session::settle_output` 的产出）。
 ///
-/// 两条投递路：
-///   - [`Delivered::File`]：Files API 上传件的 `file_id`（历史里只存 id，图只传一次）；
-///   - [`Delivered::Inline`]：内联 base64（`image_url` data URI）——**只给没有 Files API 的端点**用，
-///     图会留在历史里、每轮请求重发。
+/// 它是「工具产出了什么」（[`crate::tools::Attachment`]）与「这次请求实际怎么送」之间的那一层，
+/// 两个变体正好是一对：**引用云端的件** vs **内联本地字节**。
+///   - [`Delivered::Uploaded`]：Files API 上传件的 `file_id`（历史里只存 id，图/文档只传一次）；
+///   - [`Delivered::Inline`]：内联 base64（`image_url` data URI）——没有 Files API / 上传失败时的退路，
+///     字节会留在历史里、每轮请求重发。
+///
+/// 名字用 `Uploaded` 而不是 `File`：加上文档支持后，"file" 同时指「本地文件」（`Attachment::File`）、
+/// 「云端件」（这个）与「协议块类型 `{"type":"file"}`」三层 —— 读代码必错。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivered {
-    File { file_id: String },
+    Uploaded { file_id: String },
     Inline { mime: String, data: Vec<u8> },
 }
 
@@ -59,8 +63,10 @@ impl Content {
         }
     }
 
-    /// 归一为可读文本：纯文本原样；多模态 parts 拼 text 片段、图片用 `[图片]` 占位
+    /// 归一为可读文本：纯文本原样；多模态 parts 拼 text 片段、附件用占位符
     /// （data URI 不进人读文本）。摘要 / 标题 / TUI 展示都走这里。
+    ///
+    /// `file` 块一律写作 `[附件]`：协议上图片与文档共用 `{"type":"file"}`，part 里没有区分标记。
     pub fn text(&self) -> String {
         match self {
             Content::Text(t) => t.clone(),
@@ -68,7 +74,7 @@ impl Content {
                 .iter()
                 .filter_map(|p| match p.get("type").and_then(Value::as_str) {
                     Some("text") => p.get("text").and_then(Value::as_str).map(str::to_string),
-                    Some("image_url") | Some("file") => Some("[图片]".to_string()),
+                    Some("image_url") | Some("file") => Some("[附件]".to_string()),
                     _ => None,
                 })
                 .filter(|s| !s.is_empty())
@@ -340,7 +346,7 @@ impl Message {
         }
         for attachment in attachments {
             match attachment {
-                Delivered::File { file_id } => {
+                Delivered::Uploaded { file_id } => {
                     parts.push(json!({"type": "file", "file_id": file_id}));
                 }
                 Delivered::Inline { mime, data } => parts.push(json!({
@@ -469,7 +475,7 @@ pub use crate::event::ChunkEvent;
 
 /// 一次模型调用的**中间层**：`Session` 在真正发请求前先问它一次，拿到 `Some` 就直接当回复。
 ///
-/// 谁用它：SDK 的 tape（回放）与 cache（本地缓存）——这样 `Agent` / `session` 的模型调用也能被
+/// 谁用它：SDK 的 tape（回放）与 cache（本地缓存）——这样 `Pie` / `Session` 的模型调用也能被
 /// 录制/缓存，而不只是 SDK 的 `Llm` 那条路。`None` = 没命中，照常发请求。
 pub trait ChatIntercept: Send + Sync + std::fmt::Debug {
     /// 能不能直接给回复（读 tape / 读缓存）。同步：就是一次哈希 + 一次文件读。
@@ -479,7 +485,7 @@ pub trait ChatIntercept: Send + Sync + std::fmt::Debug {
 }
 
 /// 中间层看到的「这次调用是什么」：**算指纹就靠这些字段**（与 SDK 那边同一套输入，
-/// 所以 `Llm` 录下来的东西，`Agent` 也能回放到）。
+/// 所以 `Llm` 录下来的东西，`Session` 也能回放到）。
 pub struct ModelCall<'a> {
     pub model: &'a str,
     /// 生效的思考深度（按次覆盖 > 客户端配置）。
@@ -489,6 +495,11 @@ pub struct ModelCall<'a> {
     /// `response_format = json_object` 吗。
     pub json: bool,
     pub messages: &'a [Message],
+    /// 这次调用属于哪条**落盘会话**（纯 `Llm` 调用、临时会话 = `None`）。
+    ///
+    /// 只给 [`Cache::Session`](crate::pie::Cache::Session) 用（把缓存放进会话目录），
+    /// 不进指纹 —— 同一个问题在 A 会话和 B 会话是**同一条缓存**，除非策略把落点分开了。
+    pub session: Option<&'a std::path::Path>,
 }
 
 // ---------------------------------------------------------------- 错误
@@ -668,11 +679,11 @@ pub enum ResponseFormat {
 }
 
 impl ResponseFormat {
-    /// 解析字符串（`""` / `text` / `json_object`）——配置与 Python 绑定都用它。
+    /// 解析字符串（`""` / `text` / `json` / `json_object`）——配置与 Python 绑定都用它。
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim() {
             "" | "text" => Some(Self::Text),
-            "json_object" => Some(Self::JsonObject),
+            "json" | "json_object" => Some(Self::JsonObject),
             _ => None,
         }
     }
@@ -840,6 +851,32 @@ fn default_retry(max_retries: u32, attempt: u32, e: &LlmError) -> Retry {
     } else {
         Retry::Give
     }
+}
+
+/// 上传的重试策略：**文档的超时 / 504 不重试**。
+///
+/// `default_retry` 把 `Timeout` 当可重试 —— 对文档那是灾难：5 次 × 300s ≈ 半小时，而且重传会让
+/// 按页计费的解析再走一遍。`504` 是"解析超过时限"，重试几乎必然再超。
+fn upload_retry(max_retries: u32, attempt: u32, e: &LlmError) -> Retry {
+    if matches!(e, LlmError::Timeout { .. }) || matches!(e, LlmError::Api { status: 504, .. }) {
+        return Retry::Give;
+    }
+    default_retry(max_retries, attempt, e)
+}
+
+/// 上传表单的**文本字段**及其顺序：`purpose` 必须在 `file` 那个 part 之前（服务端要求，写反了
+/// 返回 400）；`expires_after` 是 DeepSeek 扩展字段（`ttl_days = 0` 就不发，服务端当永久件）。
+///
+/// 单独抽出来是为了**能测顺序**：`reqwest::multipart::Form` 不暴露已经加进去的 parts，
+/// 只能把"字段序列"这一层做成纯函数。
+fn upload_fields(purpose: Purpose, ttl_days: i64) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("purpose", purpose.as_str().to_string())];
+    let seconds = ttl_days.clamp(0, TTL_MAX_DAYS) * 86_400;
+    if seconds > 0 {
+        fields.push(("expires_after[anchor]", "created_at".to_string()));
+        fields.push(("expires_after[seconds]", seconds.to_string()));
+    }
+    fields
 }
 
 impl LlmClient {
@@ -1267,13 +1304,15 @@ impl LlmClient {
     }
 }
 
-// ---------------------------------------------------------------- Files API（图片上传件）
+// ---------------------------------------------------------------- Files API（上传件：图片 + 文档）
 //
-// 上传文件名（`img-<hash><ext>`，服务端靠它反解回本地 id）、`expires_after` 语义都收敛在这里
-// （不单独开一个 files.rs）。本地上传缓存（`Session.files`）不落盘：首次用图时 `GET /files` 对一次账。
+// 上传文件名（`file-<hash><ext>`，服务端靠它反解回本地 id）、`purpose` 的三档语义、`expires_after`
+// 都收敛在这里（不单独开一个 files.rs）。本地上传缓存（`Session.files`）不落盘：首次用附件时
+// `GET /files` 对一次账。
 //
-// **优先 Files API**（历史里只存 `file_id`）；上传失败 / `files_api = false` 时由
-// `Session::settle_output` 回退内联 base64（`image_url` data URI，有 `INLINE_MAX_BYTES` 上限）。
+// **优先 Files API**（历史里只存 `file_id`）；上传失败 / `files.api = false` 时由
+// `Session::settle_output` 决定要不要回退内联 base64（`image_url` data URI，有 `INLINE_MAX_BYTES`
+// 上限）——**只有图片有这条路**：文档只能靠 `file_id` 引用，协议不认内联的文档。
 
 /// 服务端上传件（`GET /files` 的条目）：字段缺失给 None，别让展示层崩。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1281,17 +1320,63 @@ impl LlmClient {
 pub struct FileObject {
     pub id: String,
     pub filename: Option<String>,
+    /// `user_data` / `text_recognition` / `rich_layout_recognition`。按字符串收着而不是枚举：
+    /// 服务端多出一个没见过的用途，不该把整个列表搞挂。
+    pub purpose: Option<String>,
     pub bytes: Option<i64>,
     pub created_at: Option<i64>,
     pub expires_at: Option<i64>,
 }
 
+/// 上传件的用途（`POST /files` 的 `purpose` 字段）。
+///
+/// 服务端只认这三个。"不投递文档"是本地的档（[`crate::config::DocPurpose::Off`]），它**不映射**
+/// 到这里（[`Purpose::from_doc`] → `None`）：给服务端发 `off` 在类型上就构造不出来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// 原样收下：图片 / 纯文本（txt、md、csv、json、代码）/ 表格（XLSX、XLS → md）/ 电子书（EPUB、MOBI → md）。
+    UserData,
+    /// 只解析文字：PDF / Word / PowerPoint（文档里的图表、照片会被丢掉）。
+    TextRecognition,
+    /// 图文混排：文档里的图裁出来按原位置一起交给模型（占每个请求的图片配额）。
+    RichLayoutRecognition,
+}
+
+impl Purpose {
+    /// 服务端字段值（上传表单的 `purpose` 与 `GET /files?purpose=` 都用它）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserData => "user_data",
+            Self::TextRecognition => "text_recognition",
+            Self::RichLayoutRecognition => "rich_layout_recognition",
+        }
+    }
+
+    /// 是不是"上传时就解析"的那类（PDF / Office）：决定超时口径与"不能当图用"。
+    pub fn is_parsed(self) -> bool {
+        !matches!(self, Self::UserData)
+    }
+
+    /// 配置层 → 协议层：`off` 给 `None`（不投递），其余一一对应。
+    pub fn from_doc(doc: crate::config::DocPurpose) -> Option<Self> {
+        match doc {
+            crate::config::DocPurpose::Off => None,
+            crate::config::DocPurpose::Text => Some(Self::TextRecognition),
+            crate::config::DocPurpose::Rich => Some(Self::RichLayoutRecognition),
+        }
+    }
+}
+
 /// 支持 `file` 内容块的模型白名单（**仅给外部 / 绑定判断**——pie 自己的传图决策看
-/// `Config::vision`，不再按模型名猜）。
+/// `Config::vision` / `FilesConfig`，不按模型名猜）。
 pub const FILES_API_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-flash-vision-exp"];
 
 /// 服务端允许的上传有效期上限（天）。
 pub const TTL_MAX_DAYS: i64 = 30;
+
+/// 文档上传的总时长上限（秒）：服务端预算是**上传 120s + 解析 120s**，且解析期间一个字节都不发 ——
+/// 所以这段不能用 `timeout_seconds` 的静默期口径（默认 60s 会把正常解析砍掉）。
+pub const DOC_UPLOAD_TIMEOUT_SECS: f64 = 300.0;
 
 /// 这个模型名是否在 `file` 块白名单里（**不用于 `Session` 的传图决策**，那是 `Config::vision`）。
 pub fn model_supports_files(model: &str) -> bool {
@@ -1305,24 +1390,32 @@ pub fn key_fingerprint(api_key: &str) -> String {
     hex::encode(hasher.finalize())[..8].to_string()
 }
 impl LlmClient {
-    /// 上传一张图（multipart），返回服务端 `FileObject`。
+    /// 上传一个文件（multipart），返回服务端 `FileObject`。
     ///
-    /// `expires_after` 是 DeepSeek 扩展字段，用**方括号展开**的两个表单字段发：
-    /// `expires_after[anchor]=created_at`、`expires_after[seconds]=N`——
-    /// 这是 OpenAI SDK 内部 `_serialize_multipartform`（`stringify_items(array_format="brackets")`）
-    /// 干的事，也是**服务端唯一认的编码**：实测把 JSON 串（无论 part 是不是 application/json）
-    /// 当单个字段发，响应里 `expires_at` 都是 `null`（= 服务端当永久件收下了）。
+    /// - `purpose` 决定服务端怎么收：`user_data` 原样收下；两个 `*_recognition` 是**上传时就解析**
+    ///   （解析成功才返回，这类件只能通过 `file_id` 引用、不能当图用）。
+    /// - **`purpose` 必须排在 `file` 之前**（服务端硬要求，写反了 400）。reqwest 的 multipart 按加入
+    ///   顺序序列化 —— 所以先 `.text("purpose", …)` 再 `.part("file", …)`。
+    /// - 文档那两档走**总时长**（[`DOC_UPLOAD_TIMEOUT_SECS`]）；其余仍按静默期（`send_json`：
+    ///   等响应头 + 逐块读 body，两段都受 `timeout_seconds` 限）。
+    /// - `expires_after` 是 DeepSeek 扩展字段，用**方括号展开**的两个表单字段发：
+    ///   `expires_after[anchor]=created_at`、`expires_after[seconds]=N` ——
+    ///   这是 OpenAI SDK 内部 `_serialize_multipartform`（`stringify_items(array_format="brackets")`）
+    ///   干的事，也是**服务端唯一认的编码**：实测把 JSON 串（无论 part 是不是 application/json）
+    ///   当单个字段发，响应里 `expires_at` 都是 `null`（= 服务端当永久件收下了）。
     pub async fn upload_file(
         &self,
         data: Vec<u8>,
         filename: &str,
         mime: &str,
+        purpose: Purpose,
         ttl_days: i64,
     ) -> Result<FileObject, LlmError> {
         let filename = filename.to_string();
         let mime = mime.to_string();
+        let parsed = purpose.is_parsed();
         self.with_retry(
-            "图片上传",
+            if parsed { "文档上传" } else { "文件上传" },
             || {
                 let data = data.clone();
                 let filename = filename.clone();
@@ -1331,38 +1424,57 @@ impl LlmClient {
                     let part = reqwest::multipart::Part::bytes(data)
                         .file_name(filename)
                         .mime_str(&mime)
-                        .map_err(|e| LlmError::Protocol(format!("图片 mime 非法: {e}")))?;
-                    let mut form = reqwest::multipart::Form::new()
-                        .part("file", part)
-                        .text("purpose", "user_data");
-                    let seconds = ttl_days.clamp(0, TTL_MAX_DAYS) * 86_400;
-                    if seconds > 0 {
-                        form = form
-                            .text("expires_after[anchor]", "created_at")
-                            .text("expires_after[seconds]", seconds.to_string());
+                        .map_err(|e| LlmError::Protocol(format!("上传件 mime 非法: {e}")))?;
+                    // ⚠ `purpose` 在 `file` 之前（服务端要求；见 `upload_fields`）
+                    let mut form = reqwest::multipart::Form::new();
+                    for (name, value) in upload_fields(purpose, ttl_days) {
+                        form = form.text(name, value);
                     }
-                    // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
-                    //（以前是裸 `send()`：连接死了就永远挂着）
-                    self.send_json(
-                        self.http
-                            .post(self.url("files"))
-                            .bearer_auth(&self.api_key)
-                            .multipart(form),
+                    let request = self
+                        .http
+                        .post(self.url("files"))
+                        .bearer_auth(&self.api_key)
+                        .multipart(form.part("file", part));
+                    if !parsed {
+                        // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
+                        //（以前是裸 `send()`：连接死了就永远挂着）
+                        return self.send_json(request).await;
+                    }
+                    // 文档：服务端**解析完才回响应、中途零字节** → 整体包一层总时长
+                    match tokio::time::timeout(
+                        Duration::from_secs_f64(DOC_UPLOAD_TIMEOUT_SECS),
+                        self.send_json(request),
                     )
                     .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(LlmError::Timeout {
+                            what: "文档解析",
+                            secs: DOC_UPLOAD_TIMEOUT_SECS,
+                        }),
+                    }
                 }
             },
-            |attempt, e| default_retry(self.max_retries, attempt, e),
+            |attempt, e| {
+                if parsed {
+                    upload_retry(self.max_retries, attempt, e)
+                } else {
+                    default_retry(self.max_retries, attempt, e)
+                }
+            },
         )
         .await
     }
 
-    /// 列出**本账号**的全部上传件（`GET /files`，自动翻页）。
-    pub async fn list_files(&self) -> Result<Vec<FileObject>, LlmError> {
+    /// 列出**本账号**的上传件（`GET /files`，自动翻页）；`purpose` 给了就按用途过滤（服务端支持）。
+    pub async fn list_files(&self, purpose: Option<Purpose>) -> Result<Vec<FileObject>, LlmError> {
         let mut out: Vec<FileObject> = Vec::new();
         let mut after: Option<String> = None;
         loop {
             let mut query: Vec<(&str, String)> = vec![("limit", "100".to_string())];
+            if let Some(purpose) = purpose {
+                query.push(("purpose", purpose.as_str().to_string()));
+            }
             if let Some(after) = &after {
                 query.push(("after", after.clone()));
             }
@@ -1947,6 +2059,58 @@ mod tests {
 
     /// 带图的 tool 消息（`Content::Parts`）必须**原样**进请求体。
     ///
+    /// 上传表单的字段顺序：`purpose` 必须在 `file` 之前（服务端硬要求，写反 400）。
+    #[test]
+    fn upload_fields_put_purpose_before_the_file_part() {
+        let fields = upload_fields(Purpose::TextRecognition, 30);
+        assert_eq!(fields[0].0, "purpose", "{fields:?}");
+        assert_eq!(fields[0].1, "text_recognition");
+        assert_eq!(fields[1].0, "expires_after[anchor]");
+        assert_eq!(fields[2].0, "expires_after[seconds]");
+        assert_eq!(fields[2].1, (30 * 86_400).to_string());
+        // ttl = 0 → 不发 `expires_after`（服务端当永久件）
+        let forever = upload_fields(Purpose::UserData, 0);
+        assert_eq!(forever.len(), 1, "{forever:?}");
+        assert_eq!(forever[0].1, "user_data");
+        // 超过服务端上限的天数被夹回 30
+        let capped = upload_fields(Purpose::UserData, 99);
+        assert_eq!(capped[2].1, (30 * 86_400).to_string());
+    }
+
+    /// 文档上传的重试策略：超时 / 504 不重试（否则 5×300s，还会让按页计费的解析重跑）。
+    #[test]
+    fn upload_retry_gives_up_on_timeout_and_504() {
+        let timeout = LlmError::Timeout {
+            what: "文档解析",
+            secs: 300.0,
+        };
+        assert_eq!(upload_retry(5, 0, &timeout), Retry::Give);
+        let api = |status: u16| LlmError::Api {
+            status,
+            body: String::new(),
+            retry_after: None,
+        };
+        assert_eq!(upload_retry(5, 0, &api(504)), Retry::Give, "解析超时限");
+        assert_eq!(upload_retry(5, 0, &api(503)), Retry::Backoff, "服务忙可重试");
+        assert_eq!(upload_retry(0, 0, &api(503)), Retry::Give, "额度用尽");
+    }
+
+    /// 配置层 → 协议层：`off` 不映射（"给服务端发 off" 构造不出来）。
+    #[test]
+    fn doc_purpose_maps_to_protocol_purpose() {
+        assert_eq!(Purpose::from_doc(crate::config::DocPurpose::Off), None);
+        assert_eq!(
+            Purpose::from_doc(crate::config::DocPurpose::Text),
+            Some(Purpose::TextRecognition)
+        );
+        assert_eq!(
+            Purpose::from_doc(crate::config::DocPurpose::Rich),
+            Some(Purpose::RichLayoutRecognition)
+        );
+        assert!(Purpose::TextRecognition.is_parsed());
+        assert!(!Purpose::UserData.is_parsed());
+    }
+
     /// `read` 读到图时 `Session::settle_output` 先备好附件、再用
     /// [`Message::tool_result_with_attachments`] 一次构造出 `[{type:text}, {type:file, file_id}]`
     /// （或 `image_url` 内联）；`to_api` 的 tool 分支只取 `Text` 会把它整条吞成空串 ——
@@ -1957,7 +2121,7 @@ mod tests {
             "call_1",
             "read",
             "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）",
-            &[Delivered::File {
+            &[Delivered::Uploaded {
                 file_id: "file-abc".into(),
             }],
         );
@@ -2210,7 +2374,7 @@ mod tests {
         assert_eq!(b["stream_options"]["include_usage"], true);
     }
 
-    /// 按次覆盖的**模型 / 长度 / 温度**（SDK 的 `LlmOptions` 就落在这三个字段上）。
+    /// 按次覆盖的**模型 / 长度 / 温度**（SDK 的 `Llm` 句柄就落在这几个字段上）。
     #[test]
     fn request_body_per_call_model_and_sampling() {
         let config = Config {

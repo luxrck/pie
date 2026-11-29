@@ -74,18 +74,20 @@ from ._pie_rs import (
     version,
 )
 
-from ._batch import Batch, Ctx, Item, ProgressBar, ProgressState, Stats, batch
+from ._batch import Batch, Stats
+from ._pie_rs import ProgressBar, ProgressState
 from ._pie_rs import (
-    ChildOutcome,
     Chat,
+    Completion,
     ExactDeduper,
     Judgement,
     Ledger,
     Llm,
+    LlmOptions,
     MinhashDeduper,
     Pie,
+    Sample,
     SimhashDeduper,
-    Spawn,
 )
 from ._tool import SessionProxy, Tool, tool
 
@@ -94,6 +96,7 @@ __all__ = [
     "Config",
     "ConfigError",
     "LlmClient",
+    "LlmOptions",
     "LlmError",
     "PieError",
     "Session",
@@ -101,13 +104,11 @@ __all__ = [
     "ToolError",
     "Registry",
     "Tool",
-    "ChildOutcome",
+    "Sample",
     "Chat",
-    "Spawn",
+    "Completion",
     "Batch",
-    "Ctx",
     "ExactDeduper",
-    "Item",
     "Judgement",
     "Ledger",
     "Llm",
@@ -117,7 +118,6 @@ __all__ = [
     "ProgressState",
     "SimhashDeduper",
     "Stats",
-    "batch",
     "allm",
     "arun",
     "list_sessions",

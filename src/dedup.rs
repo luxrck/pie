@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::pie::{Error, Item, Result};
+use crate::pie::{Error, Sample, Result};
 
 // ---------------------------------------------------------------- 取哪段文本
 
@@ -39,13 +39,13 @@ pub enum Key {
     Text,
     /// 指定字段（必须是字符串）。
     Field(&'static str),
-    /// 整条 `Item.data` 的 JSON（精确去重整条记录时最稳）。
+    /// 整条 `Sample.data` 的 JSON（精确去重整条记录时最稳）。
     Whole,
 }
 
 impl Key {
     /// 取指纹文本。
-    pub fn of<T: Serialize>(&self, item: &Item<T>) -> Result<String> {
+    pub fn of<T: Serialize>(&self, item: &Sample<T>) -> Result<String> {
         let v = serde_json::to_value(&item.data)?;
         match self {
             Self::Whole => Ok(v.to_string()),
@@ -85,7 +85,7 @@ pub trait Deduper<T>: Send {
     /// 没见过的返回 `true` 并记下；重复的返回 `false`。
     ///
     /// `Err` = 这条样本取不到指纹（按失败处理，流继续）。
-    fn accept(&mut self, item: &Item<T>) -> Result<bool>;
+    fn accept(&mut self, item: &Sample<T>) -> Result<bool>;
 }
 
 // ---------------------------------------------------------------- 精确
@@ -116,7 +116,7 @@ impl ExactDeduper {
 }
 
 impl<T: Serialize> Deduper<T> for ExactDeduper {
-    fn accept(&mut self, item: &Item<T>) -> Result<bool> {
+    fn accept(&mut self, item: &Sample<T>) -> Result<bool> {
         let k = self.key.of(item)?;
         Ok(self.seen.insert(k))
     }
@@ -256,7 +256,7 @@ impl SimhashDeduper {
 }
 
 impl<T: Serialize> Deduper<T> for SimhashDeduper {
-    fn accept(&mut self, item: &Item<T>) -> Result<bool> {
+    fn accept(&mut self, item: &Sample<T>) -> Result<bool> {
         let text = self.key.of(item)?;
         let hash = simhash(self.tokenizer, &text);
         let buckets = self.threshold as usize + 1;
@@ -393,7 +393,7 @@ impl MinhashDeduper {
 }
 
 impl<T: Serialize> Deduper<T> for MinhashDeduper {
-    fn accept(&mut self, item: &Item<T>) -> Result<bool> {
+    fn accept(&mut self, item: &Sample<T>) -> Result<bool> {
         let text = self.key.of(item)?;
         let sig = self.signature(&text);
         let (bands, rows) = layout(self.k, self.threshold);
@@ -493,12 +493,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn item(text: &str) -> Item<Value> {
-        Item {
-            id: text.to_string(),
-            data: json!({ "text": text }),
-            meta: Default::default(),
-        }
+    fn item(text: &str) -> Sample<Value> {
+        Sample::with_meta(text.to_string(), json!({ "text": text }), Default::default())
     }
 
     #[test]
@@ -512,11 +508,8 @@ mod tests {
     #[test]
     fn exact_dedup_reports_missing_key() {
         let mut d = ExactDeduper::new();
-        let it: Item<Value> = Item {
-            id: "x".into(),
-            data: json!({ "body": "没有 text" }),
-            meta: Default::default(),
-        };
+        let it: Sample<Value> =
+            Sample::with_meta("x".to_string(), json!({ "body": "没有 text" }), Default::default());
         let e = d.accept(&it).unwrap_err();
         assert!(e.to_string().contains("text"), "{e}");
     }
@@ -525,16 +518,10 @@ mod tests {
     fn exact_dedup_whole_is_stricter_than_text() {
         let mut by_text = ExactDeduper::new();
         let mut by_whole = ExactDeduper::new().whole();
-        let a: Item<Value> = Item {
-            id: "1".into(),
-            data: json!({ "text": "x", "n": 1 }),
-            meta: Default::default(),
-        };
-        let b: Item<Value> = Item {
-            id: "2".into(),
-            data: json!({ "text": "x", "n": 2 }),
-            meta: Default::default(),
-        };
+        let a: Sample<Value> =
+            Sample::with_meta("1".to_string(), json!({ "text": "x", "n": 1 }), Default::default());
+        let b: Sample<Value> =
+            Sample::with_meta("2".to_string(), json!({ "text": "x", "n": 2 }), Default::default());
         assert!(by_text.accept(&a).unwrap());
         assert!(!by_text.accept(&b).unwrap(), "text 相同 → 算重");
         assert!(by_whole.accept(&a).unwrap());

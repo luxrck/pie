@@ -441,7 +441,7 @@ async fn run(script: &Script, args: Value, ctx: ToolCtx) -> ToolResult {
                         }
                     };
                     match std::fs::metadata(path) {
-                        Ok(meta) if meta.is_file() => attachments.push(Attachment::Model {
+                        Ok(meta) if meta.is_file() => attachments.push(Attachment::Image {
                             path: path.to_path_buf(),
                             mime: mime.to_string(),
                             size: meta.len(),
@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(quiet.status, Status::Failed);
     }
 
-    /// 首行头区的 `image=<路径>` → `Attachment::Model`（与 `read` 读到图同一条投递路：
+    /// 首行头区的 `image=<路径>` → `Attachment::Image`（与 `read` 读到图同一条投递路：
     /// `Session::settle_output` 上传后把 `file_id` 挂进 tool 消息，模型不必再 `read` 一遍）。
     /// 不是图片扩展名 / 文件不在的只告警跳过；声明行本身仍留在正文里（模型看得到路径）。
     #[tokio::test]
@@ -835,7 +835,7 @@ mod tests {
             out.attachments
         );
         match &out.attachments[0] {
-            Attachment::Model {
+            Attachment::Image {
                 path,
                 mime,
                 size,

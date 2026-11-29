@@ -23,8 +23,8 @@ __all__ = [
     "ToolError",
     "Registry",
     "Chat",
-    "ChildOutcome",
-    "Spawn",
+    "Completion",
+    "Sample",
     "Ledger",
     "ExactDeduper",
     "Llm",
@@ -390,12 +390,26 @@ class Session:
     def usage_report(self) -> str:
         """`/stat` 那份报告文本。"""
 
-    def compression_history(self) -> list[dict[str, Any]]:
-        """本会话的压缩事件流水（`__meta__.compaction_events`）。"""
+    def compaction_events(self) -> list[dict[str, Any]]:
+        """本会话的压缩事件流水（= Rust `Session::compaction_events`）。"""
         ...
     def save(self) -> None: ...
     def reset(self) -> None:
         """清历史（保留 system prompt 与记忆）。"""
+
+    def push_user(self, text: str) -> None:
+        """补一条 user 消息（= Rust `Session::push_user`），不触发请求。"""
+
+    def has_pending_turn(self) -> bool:
+        """上一回合是不是「问了还没答」（= Rust `Session::has_pending_turn`）。"""
+
+    def is_durable(self) -> bool:
+        """这条会话落不落盘（= Rust `Session::is_durable`）。"""
+
+    def tools(self, tools: Registry) -> None:
+        """换工具集（= Rust `Session::tools`）：之后的回合用这套。"""
+    def set_tools(self, tools: Registry) -> None:
+        """旧名（= `tools(..)`）。"""
 
     def push_assistant(self, text: str) -> None:
         """补一条 assistant 消息（纯文本、无工具调用）——嵌入方补历史用。"""
@@ -410,8 +424,10 @@ class Session:
     def reasoning_effort(self, level: str) -> None:
         """改这份会话的思考深度（**不写配置文件**）。"""
 
+    def cancel(self) -> bool:
+        """取消正在跑的回合（= Rust `Session::cancel`）；返回是否确实发过信号。"""
     def stop(self) -> bool:
-        """停住正在跑的回合；返回是否确实发过信号。"""
+        """旧名（= `cancel()`）。"""
 
     def on(self, kind: str, callback: Callable[[dict[str, Any]], str | None]) -> Subscription:
         """**跨回合订阅**本会话的事件：`callback(event: dict)`，形状与 `turn(on_event=…)` 同一套。
@@ -549,6 +565,20 @@ class Chat:
 
     def chat(self, text: str) -> Chat: ...
     def then(self, f: Callable[[str], str]) -> Chat: ...
+    def max_steps(self, n: int) -> Chat:
+        """每步的步数上限（= Rust `Chat::max_steps`）。"""
+    def tools(self, tools: str | Registry) -> Chat:
+        """**从这一步起**换工具集（= Rust `Chat::tools`）：`"read,ls"` 或一张 `pie.Registry`。
+
+        不消耗回合：`p.chat(a).tools("read").chat(b)` —— `a` 用 `Pie` 的默认，`b` 用 `read`。
+        """
+    def parallel_tools(self, on: bool) -> Chat:
+        """工具并行（= Rust `Chat::parallel_tools`）。"""
+    def json(self, on: bool = ...) -> Chat:
+        """这条链**每一回合**都要合法 JSON（`response_format: json_object`）。
+
+        只**要求**不**解析**：答复仍是 `str`（要 `T` 用 `llm.json(..)` 或自己 `json.loads`）。
+        """
     def until(self, cond: str | Callable[[str], bool]) -> Chat:
         """重复最后一步，直到命中。`str` = **子串匹配**本轮答复；`callable(last) -> bool` = 自定义。
 
@@ -568,20 +598,88 @@ class Pie:
     def __init__(self, config: Config | None = ...) -> None: ...
     def model(self, id: str) -> Pie: ...
     def reasoning_effort(self, level: str) -> Pie: ...
-    def cache(self, kind: Literal["off", "storage"] | str) -> Pie: ...
+    def cache(self, kind: Literal["off", "storage", "session"] | str) -> Pie:
+        """本地缓存（同一请求第二次起直接读盘，不发请求）。
+
+        - `"off"`（默认）：不读不写；
+        - `"storage"`：`<数据根>/cache/llm/`，**跨会话共享**（重跑同一批最省钱）；
+        - `"session"`：`<会话目录>/cache/llm/`，**会话自包含**（删会话即清理）；没有会话的
+          `llm()` 调用与临时会话**不缓存**（它们没有可写的目录）；
+        - 其它字符串 = 目录路径（按批次隔离、或放内存盘）。
+        """
+
     def tools(self, tools: str | Registry) -> Pie: ...
     def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
     def steps(self) -> int: ...
+    def run(self, task: str) -> Coroutine[Any, Any, str]:
+        """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
+
+        = `p.chat(task)` 取 `.text`；要 `texts` / `steps` 就用 `await p.chat(..)`。
+        ⚠ 要在事件循环里创建（`asyncio.run(p.run(..))` 会在**创建时**报 no running event loop
+        —— 同 `p.brief(..)`；同步场景用模块级 `pie.run(..)`）。
+        """
     def brief(self, max_chars: int) -> Coroutine[Any, Any, str]: ...
     def chat(self, text: str) -> "Chat": ...
-    def spawn(self, items: Sequence[Any], id: str | None = ...) -> "Spawn":
-        """扇出一批子任务（= Rust `Pie::spawn`）：`await p.spawn(items, id="id").prompt("…").collect()`。
+    def spawn(self, items: Sequence[Any], id: str | None = ...) -> "Batch":
+        """扇出一批子任务（= Rust `Pie::spawn`）：每条一条**受管子会话**，返回的**就是 `Batch`**。
 
-        `items` 是 `list`（每条一个 JSON 值）；`id` 指定哪个字段当 `Item.id`（不给 = 序号 `#i`）。
+        等价于 `p.batch(items, id=…).sessions().concurrency(8)` —— 阶段/旋钮/终端与 `Batch` 完全一致
+        （`filter` / `flat_map` / `write_jsonl` / `resume` / `sessions()` … 都能用）。
+
+        `items` 是 `list`（每条一个 JSON 值）；`id` 指定哪个字段当 `Sample.id`（不给 = 序号 `#i`）。
         """
     def history(self) -> list[dict[str, Any]]: ...
     def session_id(self) -> str | None: ...
-    def session_dir(self) -> str | None: ...
+    def session_dir(self) -> str | None:
+        """会话**目录**；**没有落点 → `None`**（还没会话，或者是临时会话）。"""
+
+    def batch(
+        self,
+        source: Sequence[Any] | str,
+        *,
+        id: str | None = ...,
+        on_error: Literal["keep", "fail_fast"] | None = ...,
+        bad_line: Literal["skip", "fail"] | None = ...,
+    ) -> Any:
+        """`p.batch(src)`（= Rust `Pie::batch`）：阶段/终端与 Rust 同名。
+
+        `on_error=` 与 `Batch.on_error(..)` 同一语义（源里读不出来的记录 / 阶段里失败的样本）；
+        `bad_line=` 是旧名，仍认。
+        """
+
+    def compact(self, mode: str | None = ...) -> dict[str, Any]:
+        """手动压缩（= Rust `Pie::compact`）：`"auto"` / `"tools"` / `"turns"`，不看水位。"""
+
+    def clear(self) -> int:
+        """`/clear`（= Rust `Pie::clear`）：整窗口归档，开新窗口；返回归档的消息条数。"""
+
+    def max_steps(self, n: int) -> Pie:
+        """派生句柄的步数上限（= Rust `Pie::max_steps`）。"""
+
+    def parallel_tools(self, on: bool) -> Pie:
+        """工具并行（= Rust `Pie::parallel_tools`）。"""
+
+    def on(self, kind: str, callback: Callable[[dict[str, Any]], str | None]) -> Subscription:
+        """订阅事件（= Rust `Pie::on`）：回调返回 `None` 通过 / `str` 否决（只对 `tool_call` 有含义）。"""
+
+    def config(self) -> Config:
+        """配置快照（= Rust `Pie::config`）。"""
+
+    def builtin_tools(self) -> Registry:
+        """按当前配置派生一套内置工具（= Rust `Pie::builtin_tools`）。"""
+
+    def session_usage(self) -> dict[str, Any] | None:
+        """本会话用量（= Rust `Pie::session_usage`）；还没会话 → `None`。"""
+
+    def try_history(self) -> list[dict[str, Any]]:
+        """严格版历史（= Rust `Pie::try_history`）：没会话 / 正忙 → 抛错。"""
+
+    def ephemeral(self) -> Pie:
+        """一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
+
+        在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执。
+        `p.batch(..)` 的每条 item 拿到的就是它；要可复盘的子会话用 `p.spawn(..)`。
+        """
     def at(self, ws: Path | str) -> Pie:
         """在 workspace `ws` 里开一条新会话（= Rust `Pie::at`）。
 
@@ -614,59 +712,164 @@ class Pie:
     def usage(self) -> dict[str, Any]: ...
     def hits(self) -> dict[str, int]: ...
 
-class ChildOutcome:
-    """一条子任务跑完的产物（= Rust `ChildOutcome`，字段一一对应）。"""
+class Sample:
+    """管线/扇出里的一行（= Rust `pie::Sample`，两边**同一个类型**）。
 
-    key: str
-    """源里那条 item 的 id（`Spawn(id="…")` 决定的）。"""
-    text: str
-    """子任务最后那句正文。"""
+    - `p.batch(...).collect()` / `p.spawn(...).collect()` 都回它；
+    - 前四样两边都有；`session_dir` / `steps` / `usage()` / `brief` 只有 `spawn` 那侧才有值。
+    """
+
+    def __init__(
+        self,
+        id: str,
+        data: Any,
+        meta: Mapping[str, Any] | None = ...,
+    ) -> None:
+        """造一行（`data` 任意类型；`spawn` 那侧的行由库自己造）。"""
+
+    id: str
+    """稳定标识（去重/断点续跑的锚；`p.batch(.., id=…)` 决定的那个字段）。"""
+    data: Any
+    """这一行装的东西：管线里是上一个阶段的返回值；`spawn` 里是子任务交回的正文。"""
+    meta: dict[str, Any]
+    """来源（`{"source", "line", "extra"}`）。"""
     session_dir: str | None
-    """子会话落在哪儿（父会话有 id 时是 `<主会话>/children/<key>/`）。"""
+    """子会话落在哪儿（仅 `spawn`；父会话有 id 时是 `<主会话>/children/<id>/`）。"""
     steps: int
-    """子任务一共问了几次模型。"""
+    """子任务一共问了几次模型（仅 `spawn`）。"""
     brief: str | None
-    """用的是哪版经验包（`inherit("brief")` 才有，= `brief/<sha8>.md` 的文件名）。"""
+    """用的是哪版经验包（仅 `spawn` + `inherit("brief")`）。"""
 
-    def usage(self) -> dict[str, Any]:
-        """这条子任务的用量（只装数字）。"""
+    def usage(self) -> dict[str, Any] | None:
+        """这条子任务的用量（仅 `spawn`；管线行回 `None`）。"""
     def as_dict(self) -> dict[str, Any]: ...
 
-class Spawn:
-    """扇出一批子任务 —— **与 Rust `pie::Spawn` 一一对应**（方法名 / 默认值 / 语义都一样）。
+class ProgressState:
+    """进度快照（= Rust `pie::ProgressState`，字段一一对应）。
 
-    绑定层只多两处：`items` 是 Python 的 `list`、`each` 收 Python 协程。
+    - `done` = **处理完的输入条数**（含失败与被 `filter`/`dedup` 丢掉的）；
+    - `total` = 源里的条数（`list` 源有；jsonl 流式源 / `flat_map` 之后是 `None`）；
+    - `elapsed` 是**秒**。
+    """
+
+    def __init__(
+        self,
+        done: int = ...,
+        kept: int = ...,
+        dropped: int = ...,
+        failed: int = ...,
+        total: int | None = ...,
+        elapsed: float = ...,
+    ) -> None: ...
+    done: int
+    kept: int
+    dropped: int
+    failed: int
+    total: int | None
+    elapsed: float
+    def line(self) -> str:
+        """一行文本形态（有 `total` 画条，没有只报计数）。"""
+    def fraction(self) -> float | None:
+        """完成比例（`total` 未知 → `None`）。"""
+
+class ProgressBar:
+    """内建进度条（= Rust `pie::ProgressBar`，`indicatif` 画；**不是** Python 自己渲染）。
+
+    只写 stderr、**stderr 不是 tty 时自动关**、没有 `total` 时只报计数不画假条 —— 三条都由核心库守。
+    """
+
+    @staticmethod
+    def basic() -> "ProgressBar":
+        """stderr 上一行刷新（非 tty / CI 里自动什么都不画）。"""
+    @staticmethod
+    def off() -> "ProgressBar": ...
+    def note(self, text: str) -> None:
+        """进度条**上面那行**的状态文字（就地刷新，不打日志）。"""
+    def is_on(self) -> bool:
+        """进度条开着吗（非 tty / `off()` → False；不开时该退回打日志）。"""
+    def update(self, state: ProgressState) -> None: ...
+    def finish(self, state: ProgressState) -> None: ...
+
+class Stats:
+    """一批跑完的汇总（= Rust `pie::Stats`，字段一一对应）。"""
+
+    items: int
+    kept: int
+    dropped: int
+    failed: int
+    calls: int
+    tokens_prompt: int
+    tokens_completion: int
+    cache_hits: int
+    tape_hits: int
+    elapsed: float
+    failures: list[tuple[str, str]]
+    """失败清单 `[(id, 说明)]`（最多 20 条，与核心库同口径）。"""
+    def as_dict(self) -> dict[str, Any]: ...
+
+class Batch:
+    """一条批（= Rust `pie::Batch`）：阶段 / 旋钮 / 终端一一对应。
 
     ```python
     rows = await (
-        p.spawn(scenes, id="id")
-         .prompt("为场景 {id} 合成 3 条 task")
-         .inherit("brief", brief)
-         .concurrency(8)
-         .collect()
+        pie.Pie().batch("units.jsonl", id="id").concurrency(8)
+         .map(lambda p, s: p.llm().json(prompt(s)))
+         .write_jsonl("tasks.jsonl")
     )
+    async for sample in p.batch("units.jsonl", id="id").map(fn):
+        ...
     ```
+
+    链式方法**就地改自己并返回同一个对象**；阶段只登记，终端才开跑，且**只能跑一次**。
     """
 
-    def prompt(self, template: str) -> Spawn:
-        """每条发同一句话（模板里只支持 `{id}`）。"""
-    def each(self, f: Callable[[Pie, dict[str, Any]], Coroutine[Any, Any, str]]) -> Spawn:
-        """每条跑一段任意代码：`async def f(child, item) -> str`。"""
-    def inherit(self, mode: str | None = ..., brief: str | None = ...) -> Spawn:
-        """`None`/`"none"` / `"brief"`（配 `brief=…`）/ `"forked"`。"""
-    def concurrency(self, n: int) -> Spawn: ...
-    def on_error(self, policy: str) -> Spawn:
-        """`"keep"`（默认）/ `"fail_fast"`（与核心库 `ErrorPolicy` 一致，没有 `"skip"`）。"""
-    def tools(self, tools: str | Registry) -> Spawn: ...
-    def budget(self, children: int | None = ..., steps_per_child: int | None = ...) -> Spawn: ...
-    def progress(self, on: bool) -> Spawn:
-        """进度条（= Rust `Spawn::progress` + 内建 `ProgressBar::basic`）。
+    def __init__(
+        self,
+        source: Sequence[Any] | str,
+        *,
+        pie: Pie | None = ...,
+        id: str | None = ...,
+        on_error: Literal["keep", "fail_fast"] = ...,
+        bad_line: Literal["skip", "fail"] | None = ...,
+    ) -> None: ...
 
-        `True` = stderr 上一行刷新（非 tty 自动关），`False` = 不画。
-        """
-    def collect(self) -> Coroutine[Any, Any, list[ChildOutcome]]:
-        """真跑（= Rust `Spawn::collect`）。"""
-    def __await__(self) -> Any: ...
+    # ---- 旋钮 ----
+    def concurrency(self, n: int) -> Batch: ...
+    def on_error(self, policy: Literal["keep", "fail_fast"]) -> Batch: ...
+    def progress(self, sink: ProgressBar | Callable[[ProgressState], None]) -> Batch: ...
+    def take(self, n: int) -> Batch: ...
+    def skip(self, n: int) -> Batch: ...
+    def resume(self, path: str) -> Batch:
+        """跳过这份 jsonl 里写过的 id（与 `write_jsonl(同一个 path)` 搭配 = 追加）。"""
+    def sessions(self) -> Batch:
+        """每条一条受管子会话（落 `<父>/children/<id>/`；懒建）。"""
+    def inherit(self) -> Batch: ...
+    def brief(self, text: str) -> Batch: ...
+    def tools(self, tools: str | Registry) -> Batch: ...
+    def max_steps(self, n: int) -> Batch: ...
+
+    # ---- 阶段 ----
+    def map(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
+    def sequential(self, f: Callable[[Pie, Sample], Any]) -> Batch:
+        """这个阶段串行（= Rust `Batch::sequential`）。"""
+    def concurrent(self, n: int, f: Callable[[Pie, Sample], Any]) -> Batch:
+        """这个阶段用 n 并发（= Rust `Batch::concurrent`）。"""
+    def unordered(self, f: Callable[[Pie, Sample], Any]) -> Batch:
+        """这个阶段不保序（= Rust `Batch::unordered`）。"""
+    def filter(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
+    def flat_map(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
+    def dedup(self, deduper: ExactDeduper | SimhashDeduper | MinhashDeduper) -> Batch: ...
+
+    # ---- 终端 ----
+    def collect(self) -> Coroutine[Any, Any, list[Sample]]: ...
+    def collect_samples(self) -> Coroutine[Any, Any, list[Sample]]: ...
+    def run(self) -> Coroutine[Any, Any, Stats]: ...
+    def for_each(self, f: Callable[[Sample], Any]) -> Coroutine[Any, Any, Stats]: ...
+    def write_jsonl(self, path: str) -> Coroutine[Any, Any, Stats]: ...
+    def next(self) -> Coroutine[Any, Any, Sample | None]:
+        """逐条取（`async for` 的底座）：取完 → `None`。"""
+    def __aiter__(self) -> Batch: ...
+    def __anext__(self) -> Coroutine[Any, Any, Sample]: ...
 
 class Ledger:
     """append-only 的 jsonl 数据集（= Rust `pie::ledger::Ledger`）。
@@ -709,9 +912,65 @@ class Judgement:
 
     def to_dict(self) -> dict[str, Any]: ...
 
+class LlmOptions:
+    """一次调用的参数**袋**（给 `llm.options(..)` 用；链式 setter 返回新对象）。
+
+    Rust 侧没有对应类型 —— `Llm` 的旋钮就是它自己的字段；这个类只是把“攒一袋再一起套上去”
+    写得短一点，最终逐个落到 `Llm` 的 setter 上。
+    """
+
+    def __init__(self) -> None: ...
+    def model(self, id: str) -> "LlmOptions": ...
+    def temperature(self, value: float) -> "LlmOptions": ...
+    def max_tokens(self, n: int) -> "LlmOptions": ...
+    def reasoning_effort(self, level: str) -> "LlmOptions": ...
+    def cache(self, kind: Literal["off", "storage", "session"] | str) -> "LlmOptions": ...
+
+class Completion:
+    """一次调用的**原始结果**（= Rust `pie::Completion`；`Llm.complete(..)` 回它）。
+
+    - `content`：正文（只回了工具调用时可能是空串）；
+    - `reasoning`：思考原文（端点不返回就是 `None`）；
+    - `tool_calls`：模型请求的工具调用（OpenAI 形状，**未执行**）；
+    - `usage`：`{calls, prompt_tokens, completion_tokens, total_tokens}`。
+    """
+
+    content: str
+    reasoning: str | None
+    tool_calls: list[dict[str, Any]]
+    usage: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]: ...
+
 class Llm:
     """一次模型调用句柄；方法都返回**可 await** 的对象。"""
 
+    def model_id(self) -> str:
+        """这一句柄生效的模型 id（= Rust `Llm::model_id`）。"""
+    def options(self, opts: LlmOptions) -> Llm:
+        """把一袋参数套到句柄上（只覆盖 `LlmOptions` 里设过的字段）。"""
+    def model(self, id: str) -> Llm:
+        """换模型（= Rust `Llm::model`）：派生新句柄，可继续链。"""
+    def temperature(self, value: float) -> Llm:
+        """采样温度（= Rust `Llm::temperature`）。"""
+    def max_tokens(self, n: int) -> Llm:
+        """输出上限（= Rust `Llm::max_tokens`）。"""
+    def cache(self, kind: str) -> Llm:
+        """这一次的缓存策略（= Rust `Llm::cache`：`"off"` / `"storage"` / `"session"` / 目录）。"""
+    def reasoning_effort(self, level: str) -> Llm:
+        """改思考深度（= Rust `Llm::reasoning_effort`）。"""
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None = ...,
+        response_format: Literal["text", "json_object"] = ...,
+    ) -> Coroutine[Any, Any, Completion]:
+        """完整控制的一次调用（= Rust `Llm::complete` / `complete_with`）：messages + OpenAI 形状的 tools。
+
+        旋钮（模型/温度/上限/缓存）都在句柄上：`await p.llm().temperature(0.0).max_tokens(64).complete(msgs)`；
+        `response_format="json_object"`（或 `"json"`）要 JSON **格式**但不解析 —— 要解析成 `T` 用 `llm.json(..)`。
+        **不跑工具循环**（拿到 `tool_calls` 后执行与否由你决定）；要工具循环用 `p.chat(..)`。
+        """
     def text(self, prompt: str) -> Coroutine[Any, Any, str]: ...
     def chat(self, messages: Sequence[Mapping[str, Any]]) -> Coroutine[Any, Any, str]: ...
     def json(self, prompt: str) -> Coroutine[Any, Any, Any]: ...

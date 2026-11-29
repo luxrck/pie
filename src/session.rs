@@ -34,7 +34,7 @@ use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, Config};
 use crate::context;
 use crate::llm::{
-    ChunkEvent, Compaction, Content, Delivered, LlmClient, LlmError, LlmResult, Message,
+    ChunkEvent, Compaction, Content, Delivered, LlmClient, LlmError, LlmResult, Message, Purpose,
     RequestOptions, ToolCall, UsageTracker,
 };
 use crate::state::SessionState;
@@ -52,8 +52,31 @@ pub(crate) const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
+/// 临时会话的压缩结果：什么都没做，并说明原因（`skipped` 就是 `/compact` 的回显）。
+fn ephemeral_skip() -> context::CompactStats {
+    context::CompactStats {
+        turns: 0,
+        tools: 0,
+        skipped: Some("临时会话（ephemeral）不压缩".to_string()),
+    }
+}
+
 fn is_error_turn(m: &Message) -> bool {
     matches!(&m.content, Some(Content::Text(t)) if t.starts_with(ERROR_TURN_PREFIX))
+}
+
+/// 断流残留（`content` 空、也没有 `tool_calls` 的 assistant）就地换成这句。
+///
+/// 为什么是「换」不是「删」：删掉会让后面的消息直接接到前面那条 user 上（拼成“用户连问两句”
+/// —— 一条用户没写过的消息），也会让 `ids` 与 `messages` 错位（压缩记账要用）。留着占位既保住
+/// 上下文、又不会撞 400（`content or tool_calls must be set`）。
+pub(crate) const INTERRUPTED_REPLY: &str = "[上一次回复不完整：内容缺失]";
+
+/// 上面那句的 assistant 形态（`synthetic`：不是模型真说过的话 → 不计轮次、不当轮次边界）。
+fn placeholder_assistant() -> Message {
+    let mut m = Message::assistant(INTERRUPTED_REPLY);
+    m.synthetic = true;
+    m
 }
 
 /// 一次回合的输入：新的一问，还是重试上一回合。
@@ -88,7 +111,15 @@ const MESSAGES_FILE: &str = "messages.jsonl";
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
     /// 也是 `save` 的默认目标（**首次 save 才真正建出来**）。
+    ///
+    /// ⚠ 临时会话（[`Session::ephemeral`]）也有一个路径（拿来回显/当会话名），
+    /// 但 `durable == false` ⇒ **四道门禁全部拒绝写盘**：`save` / 压缩 / `/clear` / 工具输出落盘。
     pub path: PathBuf,
+    /// 这条会话能不能写盘（`false` = 临时会话，只读）。
+    ///
+    /// 为什么不是 `path: Option<PathBuf>`：`path` 还当会话名/回显用（要一直有值）；
+    /// 而“能不能写”是另一件事。写盘点很少（`save` / 压缩 / `clear_window` / 工具 spill），四道门禁就够。
+    durable: bool,
     /// 配置快照（压缩水位 / 压缩参数（含保护窗口）/ 数据目录都从它取）。
     pub config: Config,
     /// 模型后端（会话自己持有）。
@@ -147,9 +178,10 @@ pub struct Session {
     /// 历史窗口块（会话级压缩产出）：由 `custom{compaction_event}` 里的 `Session` 变体重建，
     /// 不单独落盘。
     pub windows: Vec<PathBuf>,
-    /// 图片上传缓存：`hash_id`（`img-<hash>`）→ 上传件。**运行时数据、不落盘** ——
-    /// 能从 `GET /files` 重建（见 [`Session::sync_files`]），丢了只是重传一次。
-    pub files: HashMap<String, ImageEntry>,
+    /// 附件上传缓存：`<本地副本主干>#<purpose>`（`file-<hash>#user_data`）→ 上传件。
+    /// **运行时数据、不落盘** —— 能从 `GET /files` 重建（见 [`Session::sync_files`]），
+    /// 丢了只是重传一次。
+    pub files: HashMap<String, FileEntry>,
     /// `files` 是否已跟服务端同步过（一次会话一次；失败也置位，别每条消息都试）。
     files_synced: bool,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
@@ -176,18 +208,13 @@ pub struct Session {
 }
 
 impl Drop for Session {
-    /// 会话结束（与 [`SessionEvent::Start`] 对应）：广播 [`SessionEvent::Close`]，
-    /// 并把**转录快照**（[`Session::transcript_path`]）带走。
+    /// 会话结束（与 [`SessionEvent::Start`] 对应）：广播 [`SessionEvent::Close`]。
     ///
-    /// 快照只在本会话活着时有意义（解释器的 `history()` 读它）：留在那儿就是纯垃圾，
-    /// 而临时目录不一定会被清（OHOS 的 `TMPDIR` 是 `/data/local/tmp`，永远不会自动清），
-    /// 一个会话一份 → 跑几趟就一堆 `pie-transcript-*`。崩掉/被杀那几份清不掉，忍着。
+    /// （以前还要删 `/tmp/pie-transcript-*` 的转录快照 —— 那套影子文件已经删了，
+    ///  `repl` 直接读活的 `session.jsonl`。）
     ///
     /// ⚠ 发事件的是 drop 的那条线程（TUI 主线程 / 绑定回收对象那条）—— 监听者里同样别阻塞。
     fn drop(&mut self) {
-        let transcript = self.transcript_path();
-        let _ = std::fs::remove_file(&transcript);
-        let _ = std::fs::remove_file(transcript.with_extension("tmp")); // 上次写到一半失败留下的
         self.bus.send(
             Event::Session(SessionEvent::Close {
                 id: config::name_of(&self.path),
@@ -244,12 +271,12 @@ impl Session {
         Self::at(dir, config, llm, registry)
     }
 
-    /// 临时会话（`pie "任务"` 用）：不落盘（别调 `save`，压缩事件也就不会落盘），其余完全一样。
+    /// 临时会话（`pie "任务"` 用）：**只读** —— 不落盘、不压缩、不可 `/clear`、工具输出超限只截断。
     ///
     /// 既然回合循环已经并在 `Session` 上，
     /// 就用“不记账的 Session”表达同一件事。
     pub fn ephemeral(config: &Config, llm: LlmClient, registry: Registry) -> Self {
-        Self::at(
+        Self::with_durability(
             config
                 .storage
                 .sessions()
@@ -257,7 +284,13 @@ impl Session {
             config,
             llm,
             registry,
+            false,
         )
+    }
+
+    /// 这条会话能不能写盘（`false` = 临时会话）。
+    pub fn is_durable(&self) -> bool {
+        self.durable
     }
 
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
@@ -481,25 +514,47 @@ impl Session {
                 m.reasoning_content = Some(String::new());
             }
         }
-        // 防御二：**从第一条坏消息起，把后面整段丢掉**（不逐条挑拣）。
+        // 防御二：**只剪尾巴**；中间的坏消息就地修，绝不连坐。
         //
-        // 坏消息 = 空 assistant（断流只剩半条回复）或 `[请求失败] …`（`push_error_turn` 的本地记账）。
-        // 一条会话里出现这种消息，就意味着“从那一刻起这轮没正常结束”，而之后的 `继续` / 又一条
-        // `[请求失败]` 全是那件事的残渣。逐条删会把它们拼成一条**用户没写过的**拼接消息（
-        // “提问\n\n你好\n\n继续”），而回放 / 模型看到的应当只是真实发生过的东西：
-        // 直接截断，尾巴停在「最后一条没得到回答的提问」——接着问就行。
+        // 坏消息两种：空 assistant（断流只剩半条回复）与 `[请求失败] …`（`push_error_turn` 的本地记账）。
         //
-        // 为什么不会误伤“失败之后又聊了很多轮”的会话：`sanitize_history` 每轮发请求前都会清掉
-        // 尾部的这类消息，所以新会话里的坏消息**只会出现在尾巴上**（这次载入就是修它）。
-        if let Some(i) = restored
-            .iter()
-            .position(|m| m.is_empty_assistant() || is_error_turn(m))
-        {
-            let dropped = restored.len() - i;
-            restored.truncate(i);
+        // 尾巴上的：它们就是「这一轮没跑完」的残渣，剪掉（与 `drop_error_turns` 同口径）。
+        while restored.last().is_some_and(|m| m.is_empty_assistant() || is_error_turn(m)) {
+            restored.pop();
+            restored_ids.pop();
+        }
+        // 中间的：**不能截断**。老版本这里是「从第一条坏消息起截断到尾巴」，依据是
+        // “坏消息只会出现在尾巴上” —— 而那条不变式只对**内存里的视图**成立：`sanitize_history`
+        // 会摘掉尾部的记账消息，可真相层是 append-only 的，那条 entry 永远在文件里，下次载入
+        // 又被投影回来。于是**一次断流/一次失败，就把之后真实聊过的几十条全丢了**
+        // （2026-11-23 实测：第 718 条一个 `[请求失败]`，其后的对话被一起抹掉）。
+        // 现在：空 assistant 换成占位（否则每轮都撞 400），`[请求失败]` 原样留着（有正文，合法）。
+        let mut patched = 0usize;
+        let mut first_patched = 0usize;
+        let mut failed_kept = 0usize;
+        for (i, m) in restored.iter_mut().enumerate() {
+            if m.is_empty_assistant() {
+                if patched == 0 {
+                    first_patched = i;
+                }
+                patched += 1;
+                *m = placeholder_assistant();
+            } else if is_error_turn(m) {
+                // 本地记账：标成 synthetic（不计轮次），内容照旧 —— 它记录了那次为什么失败
+                m.synthetic = true;
+                failed_kept += 1;
+            }
+        }
+        if patched > 0 {
             crate::log::warn(format!(
-                "[warn] 历史第 {} 条起是断流 / 请求失败的残留痕迹，已连同其后 {dropped} 条一并丢弃（尾巴停在最后一条没得到回答的提问）",
-                i + 1
+                "[warn] 历史第 {} 条是断流残留（空回复），已就地换成占位说明；后面的 {} 条对话保留",
+                first_patched + 1,
+                restored.len() - first_patched - 1
+            ));
+        }
+        if failed_kept > 0 {
+            crate::log::warn(format!(
+                "[warn] 历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
@@ -660,10 +715,25 @@ impl Session {
     ///
     /// 重试前必须清（见 [`TurnInput::Retry`]）：那条消息是**本地记账**，不是模型说过的话。
     /// 连续失败几次就有几条，一起清。返回清掉的条数。
+    ///
+    /// **摘掉的同时往真相层记一条 `drop`**（`CompactionKind::Drop` = 这条不进上下文）：日志是
+    /// append-only 的，不记这一笔的话，下次载入会把这条记账又投影回历史里 —— 这正是
+    /// 「一次断流就吞掉之后几十条对话」那个 bug 的源头（`load` 以前见到它就截断到尾巴）。
+    /// `ids` 一起 pop：压缩记账是按 `messages` 下标对 `ids` 的，错位就会压错消息。
     fn drop_error_turns(&mut self) -> usize {
         let mut dropped = 0;
         while self.messages.last().is_some_and(is_error_turn) {
             self.messages.pop();
+            let id = self.ids.pop().flatten();
+            if let Some(id) = id {
+                self.push_compaction_ops(vec![crate::entry::Compaction {
+                    kind: crate::entry::CompactionKind::Drop,
+                    target: Some(id),
+                    range: None,
+                    text: None,
+                    details: None,
+                }]);
+            }
             dropped += 1;
         }
         dropped
@@ -676,18 +746,25 @@ impl Session {
     /// 永远不会清掉它 —— 会话就废了。每轮开头（含首轮）都清一次：已经被污染的老会话，
     /// 下一次提问就自己好了。返回丢掉的条数。
     fn sanitize_history(&mut self) -> usize {
-        let before = self.messages.len();
-        self.messages.retain(|m| !m.is_empty_assistant());
-        let mut dropped = before - self.messages.len();
-        // 尾部的「请求失败」收尾消息也清掉（与 `load` 同口径）：它只是本地记账，
+        // 空 assistant：**换成占位**而不是删（删了 `ids` 就错位，而且后面那条消息会直接接到
+        // 前面那条 user 上 —— 拼出一条用户没写过的消息）。占位有正文，不会再撞 400。
+        let mut patched = 0;
+        for m in &mut self.messages {
+            if m.is_empty_assistant() {
+                *m = placeholder_assistant();
+                patched += 1;
+            }
+        }
+        // 尾部的「请求失败」收尾消息清掉（与 `load` 同口径）：它只是本地记账，
         // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
-        dropped += self.drop_error_turns();
-        if dropped > 0 {
+        let dropped = self.drop_error_turns();
+        if patched + dropped > 0 {
             crate::log::warn(format!(
-                "[warn] 历史里有 {dropped} 条本地记账消息（断流残留 / 请求失败），发请求前已丢弃"
+                "[warn] 历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
+                patched + dropped
             ));
         }
-        dropped
+        patched + dropped
     }
 
     /// 把一条消息写进历史，并广播 [`TurnEvent::Message`]（**这条消息组装完了**）。
@@ -742,6 +819,17 @@ impl Session {
         self.registry = tools;
     }
 
+    /// 装一个模型调用中间层（tape 回放 / 本地缓存）：命中就不发请求。
+    ///
+    /// 由 SDK 的 `Pie` 在派生 `Session` / `Pie` 时注入；核心不关心它是什么。
+    pub fn intercept_with(
+        mut self,
+        intercept: std::sync::Arc<dyn crate::llm::ChatIntercept>,
+    ) -> Self {
+        self.intercept = Some(intercept);
+        self
+    }
+
     /// 拿一个**取消句柄**（`Cancel` 的克隆，内部共享同一个信号）——**在回合开始之前**取。
     ///
     /// 为什么需要这个接口：回合跑着时 `Session` 正被 `&mut` 借走，外部拿不到 `&Session` 去调
@@ -752,17 +840,6 @@ impl Session {
     /// // …另一个任务里 session.aturn(..) 正在跑…
     /// cancel.cancel();                        // 想停就停
     /// ```
-    /// 装一个模型调用中间层（tape 回放 / 本地缓存）：命中就不发请求。
-    ///
-    /// 由 SDK 的 `Pie` 在派生 `Session` / `Agent` 时注入；核心不关心它是什么。
-    pub fn intercept_with(
-        mut self,
-        intercept: std::sync::Arc<dyn crate::llm::ChatIntercept>,
-    ) -> Self {
-        self.intercept = Some(intercept);
-        self
-    }
-
     pub fn cancel_handle(&self) -> Cancel {
         self.cancel.clone()
     }
@@ -789,8 +866,8 @@ impl Session {
             self.config.storage.clone(),
             self.state.clone(),
         )
-        .with_transcript(self.transcript_path())
-        .in_session(&self.path);
+        .with_transcript(self.transcript_for_tools())
+        .in_session_opt(self.durable.then_some(self.path.as_path()));
         self.registry.handle(name, ctx)
     }
 
@@ -924,8 +1001,6 @@ impl Session {
                 }
             }
         }
-        // 转录快照（解释器的 `history()` 读它）——每轮重写，于是会话进行中也能查到历史
-        self.write_transcript();
         // 压缩事件先攒在本地（`self.messages` 这会儿正被借出去跑回合）→ 回合末并进字段
         let mut compacted: Vec<context::CompactEvent> = Vec::new();
 
@@ -1217,6 +1292,8 @@ impl Session {
                     }
                 ),
                 messages: &self.messages,
+                // 临时会话不落盘 → 没有目录可给（`Cache::Session` 在那种情况下退化成不缓存）
+                session: self.durable.then_some(self.path.as_path()),
             };
             (i, call)
         });
@@ -1273,8 +1350,9 @@ impl Session {
     /// 图的两条投递路，取决于配置：
     ///
     /// - `vision = false` → **不传图**（正文那句「已读取图片…」与头区 `image` / `mime` 仍在）；
-    /// - `vision && files_api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
-    /// - `vision && !files_api`（或上传失败）→ **回退内联 base64**（`image_url` data URI）——
+    /// - `vision && files.api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
+    /// - `vision && !files.api`（或上传失败）→ **只有 `image_fallback` 开着才回退内联 base64**
+    ///   （`image_url` data URI）——
     ///   图会留在历史里每轮重发，所以有 `INLINE_MAX_BYTES` 上限，超了只告警不内联。
     ///
     /// 源文件被换过（大小对不上）就不送；`Canvas`（只给界面）只登记、不投递。
@@ -1283,7 +1361,7 @@ impl Session {
         let name = call.function.name.as_str();
         for att in &out.attachments {
             match att {
-                Attachment::Model {
+                Attachment::Image {
                     path, mime, size, ..
                 } => {
                     // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
@@ -1297,13 +1375,18 @@ impl Session {
                     if !self.config.vision {
                         continue;
                     }
-                    if self.config.files_api
+                    if self.config.files.api
                         && let Some(file_id) = self.ensure_image_file(&data, mime).await
                     {
-                        delivered.push(Delivered::File { file_id });
+                        delivered.push(Delivered::Uploaded { file_id });
                         continue;
                     }
-                    // 没有 Files API（关掉或上传失败）→ 内联 base64
+                    // 上传这条路走不通（没配 / 关了 / 传失败）：**只有 `image_fallback` 开着才回退内联**。
+                    // 默认不回退 —— base64 会永久留在历史里每轮重发，这正是 `image_fallback = false`
+                    // 想避的事；read 正文那句「看不到说明这次没能投递」把语义兜住。
+                    if !self.config.files.image_fallback {
+                        continue;
+                    }
                     if data.len() <= INLINE_MAX_BYTES {
                         delivered.push(Delivered::Inline {
                             mime: mime.clone(),
@@ -1315,6 +1398,29 @@ impl Session {
                             path.display(),
                             data.len()
                         ));
+                    }
+                }
+                // 文档（PDF / Office / 表格 / 电子书）：**只有上传这一条路** —— 协议不认内联的文档，
+                // 所以拿不到 `file_id` 就这次不送（`read` 正文那句「看不到说明这次没能投递」兜住）。
+                Attachment::File {
+                    path,
+                    mime,
+                    size,
+                    purpose,
+                } => {
+                    // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
+                    let Ok(data) = std::fs::read(path) else {
+                        continue;
+                    };
+                    if *size > 0 && data.len() as u64 != *size {
+                        continue;
+                    }
+                    let ext = path
+                        .extension()
+                        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    if let Some(file_id) = self.ensure_file(&data, mime, &ext, *purpose).await {
+                        delivered.push(Delivered::Uploaded { file_id });
                     }
                 }
                 // 画布图（只给界面看，模型看不到）→ 该**工具**状态的 `images[call_id]`：
@@ -1412,8 +1518,8 @@ impl Session {
                                 self.config.storage.clone(),
                                 self.state.clone(),
                             )
-                            .with_transcript(self.transcript_path())
-                            .in_session(&self.path)
+                            .with_transcript(self.transcript_for_tools())
+                            .in_session_opt(self.durable.then_some(self.path.as_path()))
                             // 工具名 → `ToolBody::fit` 的落盘前缀（`ctx.name`）
                             .named(&call.function.name);
                             let out = match registry.dispatch(&call.function.name, &args, ctx).await
@@ -1456,10 +1562,10 @@ impl Session {
         outcomes
     }
 
-    /// 把历史里的 `file` 块就地换成文本占位，并把对应记录标失效（下次同图重传）。
+    /// 把历史里的 `file` 块就地换成文本占位，并把对应记录标失效（下次同内容重传）。
     ///
-    /// ⚠ 降级时不内联（`settle_output` 对「上传失败」会回退内联 base64，`file_id` 失效这条
-    /// 则只换成文本占位：本地副本丢了，没法内联）。
+    /// ⚠ 降级时**不内联**：`file_id` 失效这条只换成文本占位 —— 本地副本可能也丢了，内联不了；
+    /// 文档更是没有内联这条路（它丢了是**整份内容没了**，图还能重读源文件）。
     fn downgrade_file_blocks(&mut self) -> bool {
         let mut changed = false;
         let mut stale_ids: Vec<String> = Vec::new();
@@ -1476,7 +1582,7 @@ impl Session {
                 }
                 *part = json!({
                     "type": "text",
-                    "text": "图片已失效（file_id 不再可用），需要时重新 read 该文件",
+                    "text": "附件已失效（file_id 不再可用），需要时重新 read 该文件",
                 });
                 changed = true;
             }
@@ -1489,57 +1595,71 @@ impl Session {
         changed
     }
 
-    /// 保证这张图有一个可用的 `file_id`：先落本地副本 → 命中可用缓存就复用，否则上传。
+    /// 保证这份附件（图 / 文档）有一个可用的 `file_id`：先落本地副本 → 命中可用缓存就复用，否则上传。
     ///
-    /// 未开启（`files_api = false` / `vision = false`）或上传失败 → `None`，由调用方决定是否
-    /// 回退内联 base64。缓存**不落盘**（[`Session::files`] 是运行时数据），第一次用到图时先跟
-    /// 服务端对一次账（[`Session::sync_files`]）。
-    async fn ensure_image_file(&mut self, data: &[u8], mime: &str) -> Option<String> {
-        if !(self.config.files_api && self.config.vision) {
+    /// 缓存键 = `<本地副本主干>#<purpose>`：同一份 pdf 用 `text_recognition` 传过、`[files] purpose`
+    /// 改成 rich 之后**不能**复用旧 id —— 那份解析结果里没有图。
+    ///
+    /// 不可用（`files.api = false`）或上传失败 → `None`，由调用方决定要不要回退
+    /// （**只有图片有内联退路**）。缓存**不落盘**（[`Session::files`] 是运行时数据），
+    /// 第一次用到附件时先跟服务端对一次账（[`Session::sync_files`]）。
+    async fn ensure_file(
+        &mut self,
+        data: &[u8],
+        mime: &str,
+        ext: &str,
+        purpose: Purpose,
+    ) -> Option<String> {
+        if !self.config.files.api {
             return None;
         }
-        // 本地副本（内容寻址：同图只落一份；扩展名由 mime 归一，见 `config::image_ext`）
+        // 本地副本（内容寻址：同内容只落一份；扩展名由调用方给，见 `config::safe_ext`）
         let local = match self
             .config
             .storage
-            .store(None, config::StoreType::Blob { data, mime })
+            .store(None, config::StoreType::Blob { data, ext })
         {
             Ok(path) => path,
             Err(e) => {
-                crate::log::warn(format!("[warn] 图片本地副本写入失败: {e}"));
+                crate::log::warn(format!("[warn] 附件本地副本写入失败: {e}"));
                 return None;
             }
         };
-        let image_hash = config::name_of(&local); // `img-<hash>`
+        let name = config::name_of(&local); // `file-<hash>`
+        let key = format!("{name}#{}", purpose.as_str());
         self.sync_files().await;
-        if let Some(entry) = self.files.get(&image_hash)
+        if let Some(entry) = self.files.get(&key)
             && entry.usable()
         {
             return Some(entry.file_id.clone());
         }
-        // 上传名 = `img-<hash><ext>`：服务端能按名字**反解回本地 id** —— `sync_files` 靠这个
-        // 把上过传的图重新认回来（服务端不去重，但至少不会因为缓存丢了就重复上传）。
-        let filename = format!("{image_hash}{}", config::image_ext(mime));
+        // 上传名就用本地副本的文件名（**不带** purpose）：`sync_files` 靠服务端回的 `purpose`
+        // 把缓存键那一截补回来（服务端不去重，但至少不会因为缓存丢了就重复上传）。
+        let filename = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{name}.bin"));
+        // 有效期跟文件类走：图片重传不花钱（`image_ttl_days`），文档重传要重新按页计费（`ttl_days`）
+        let ttl = if config::is_image_ext(ext) {
+            self.config.files.image_ttl()
+        } else {
+            self.config.files.ttl_days
+        };
         let uploaded = match self
             .llm
-            .upload_file(
-                data.to_vec(),
-                &filename,
-                mime,
-                self.config.files_ttl_days as i64,
-            )
+            .upload_file(data.to_vec(), &filename, mime, purpose, ttl as i64)
             .await
         {
             Ok(v) => v,
             Err(e) => {
-                // 上传失败由调用方决定是否回退内联（`settle_output`），这里只记一笔
-                crate::log::warn(format!("[warn] 图片上传失败，将回退内联 base64: {e}"));
+                // 上传失败由调用方决定要不要回退内联（`settle_output`），这里只记一笔
+                crate::log::warn(format!("[warn] 附件上传失败: {e}"));
                 return None;
             }
         };
         self.files.insert(
-            image_hash,
-            ImageEntry {
+            key,
+            FileEntry {
                 file_id: uploaded.id.clone(),
                 expires_at: uploaded.expires_at,
                 local,
@@ -1548,42 +1668,89 @@ impl Session {
         Some(uploaded.id)
     }
 
-    /// 跟服务端对一次账（**一次会话一次**，失败也置位）：`GET /files` 里叫 `img-<hash>.<ext>`
-    /// 的条目就是我们的上传件 → 重建 [`Session::files`]。
+    /// 图片那条：`vision` 是它的总开关，内部就是 `ensure_file(.., Purpose::UserData)`。
+    async fn ensure_image_file(&mut self, data: &[u8], mime: &str) -> Option<String> {
+        if !self.config.vision {
+            return None;
+        }
+        let ext = config::image_ext(mime);
+        self.ensure_file(data, mime, ext, Purpose::UserData).await
+    }
+
+    /// 跟服务端对一次账（**一次会话一次**，失败也置位）：`GET /files` 里名字是 `file-<hash>…`
+    /// （老件 `img-<hash>…`）的条目就是我们的上传件 → 重建 [`Session::files`]。
     ///
     /// 这张表**不落盘**，所以它是"丢了能重建"的缓存：换机器 / 缓存被清 → 靠这次同步认回来，
-    /// 不用重传。列表是账号级的（会带别的会话传的图），无害 —— 它只是一个 `hash → id` 的表。
+    /// 不用重传。列表是账号级的（会带别的会话 / 别的工具传的件），无害 —— 它只是一个
+    /// `本地 id → file_id` 的表。
+    ///
+    /// ⚠ 两个前缀都要认，而且是**永久**的：服务端老件的名字是 `img-…`，改不了。（本地副本那份
+    /// 能改，见 [`Session::migrate_image_copies`]。）
     async fn sync_files(&mut self) {
         if self.files_synced {
             return;
         }
         self.files_synced = true;
+        self.migrate_image_copies();
         let files_dir = self.config.storage.files();
-        let items = match self.llm.list_files().await {
+        let items = match self.llm.list_files(None).await {
             Ok(items) => items,
             Err(e) => {
-                crate::log::warn(format!("[warn] 图片缓存同步失败（用本地缓存继续）: {e}"));
+                crate::log::warn(format!("[warn] 附件缓存同步失败（用本地缓存继续）: {e}"));
                 return;
             }
         };
         for item in items {
-            let Some(name) = item.filename.as_deref() else {
+            let Some(name) = item.filename.as_deref().map(str::to_owned) else {
                 continue;
             };
             let Some((stem, _ext)) = name.split_once('.') else {
                 continue;
             };
-            if !stem.starts_with("img-") {
-                continue; // 不是我们传的（`pie files upload` 之类）
-            }
+            // 缓存键归一成 `file-<hash>`（老件是 `img-<hash>`；服务端改名不了，所以两个前缀长期都认）
+            let id = match stem.strip_prefix("img-") {
+                Some(rest) => format!("file-{rest}"),
+                None => match stem.strip_prefix("file-") {
+                    Some(rest) => format!("file-{rest}"),
+                    None => continue, // 不是我们传的（`pie files upload` 之类）
+                },
+            };
+            // 缓存键带 purpose（与 `ensure_file` 一致）。缺字段的老件/图片当 `user_data`。
+            let purpose = item.purpose.as_deref().unwrap_or("user_data");
             self.files.insert(
-                stem.to_string(),
-                ImageEntry {
+                format!("{id}#{purpose}"),
+                FileEntry {
                     file_id: item.id,
                     expires_at: item.expires_at,
-                    local: files_dir.join(name),
+                    local: files_dir.join(&name),
                 },
             );
+        }
+    }
+
+    /// 老副本改名（一次性、幂等）：`files/img-<hash>.<ext>` → `files/file-<hash>.<ext>`。
+    ///
+    /// 只动本地；服务端那份的名字改不了，所以 [`Session::sync_files`] **永久**认双前缀。
+    fn migrate_image_copies(&self) {
+        let dir = self.config.storage.files();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("img-") else {
+                continue;
+            };
+            let target = dir.join(format!("file-{rest}"));
+            if target.exists() {
+                continue;
+            }
+            if let Err(e) = std::fs::rename(&path, &target) {
+                crate::log::warn(format!("[warn] 老附件副本改名失败 {}: {e}", path.display()));
+            }
         }
     }
 
@@ -1599,7 +1766,11 @@ impl Session {
     /// 把会话写回目录：**只追加** `session.jsonl`（脏了才压实重写）。
     ///
     /// 首次 `save` 才把会话目录建出来（`Session::new` 不建：避免在 `sessions/` 里堆空目录）。
+    /// 临时会话（`ephemeral`）调它直接报错：那是调用方该知道的事，不是静默丢。
     pub fn save(&mut self) -> Result<(), String> {
+        if !self.durable {
+            return Err("临时会话（ephemeral）不落盘".to_string());
+        }
         let dir = self.path.clone();
         fs::create_dir_all(&dir).map_err(|e| format!("创建会话目录失败 {}: {e}", dir.display()))?;
         // **meta.json 已退场**：会话的全部真相（消息 / 标题 / 模型选择 / cwd / 压缩流水 /
@@ -1678,13 +1849,65 @@ impl Session {
 
     /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
     fn log_append(&mut self, entry: crate::entry::Entry) -> Option<String> {
-        match self.log.push(entry) {
+        // 只有**消息**才触发“立即落盘”：用户输入 / 模型回复 / 工具结果。
+        // 记账类 entry（`usage` / `custom` 状态 / `llm_change` / `cwd_change` / 压缩记录）
+        // 走原来的时机（`save`）—— 它们不是“事件”，让每次载入/记账都去碰文件只是噪声。
+        // **system prompt 不算“事件”**：它是 header 的一部分，构造时就会推一条。
+        // 让它触发落盘的话，文件会在 `fork_delta` 写 `header.parent/fork` **之前**就建出来
+        // （header 缺 parent），`load` 也会因为看见 v3 文件而绕开老会话的 `messages.jsonl`。
+        // 第一条真正的消息会把 header + system 一起写下去（`flush_append` 从 `saved` 追加）。
+        let is_message = entry.is_context_message()
+            && !matches!(&entry, crate::entry::Entry::Message { message, .. } if message.role == "system");
+        let id = match self.log.push(entry) {
             Ok(()) => self.log.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
                 crate::log::warn(format!("[warn] entry 未写入（{e}）"));
-                None
+                return None;
+            }
+        };
+        // **每有一条消息（用户输入 / 模型回复 / 工具结果）就把它落到 `session.jsonl`。**
+        // 以前只在退出 / `/save` 时写：会话进行中文件根本不存在（`-r` 读不到、崩了全丢），
+        // 所以才有了「转录快照」那套影子文件。现在文件本身是**活的**。
+        if is_message {
+            self.flush_append();
+        }
+        id
+    }
+
+    /// 把还没落盘的 entry 追加进 `session.jsonl`（`durable` 才写；失败只警告，不炸回合）。
+    ///
+    /// - 第一次写：先建目录 + 写 header（`entry::create`），之后一律追加；
+    /// - `dirty`（压缩 / `/clear` / `/reset` 就地改过视图）→ 交给 [`Session::save`] 整份压实，
+    ///   这里不动手（否则会追加到一份即将被重写的文件上）。
+    fn flush_append(&mut self) {
+        if !self.durable || self.dirty {
+            return;
+        }
+        let saved = self.saved.load(std::sync::atomic::Ordering::Relaxed);
+        if saved >= self.log.entries.len() {
+            return;
+        }
+        let path = self.path.join(crate::entry::FILE);
+        if !path.exists() {
+            if let Err(e) = std::fs::create_dir_all(&self.path) {
+                crate::log::warn(format!("[warn] 会话目录建不出来 {}: {e}", self.path.display()));
+                return;
+            }
+            if let Err(e) = crate::entry::create(&path, &self.log.header) {
+                crate::log::warn(format!("[warn] 会话文件建不出来 {}: {e}", path.display()));
+                return;
             }
         }
+        for entry in self.log.entries.iter().skip(saved) {
+            if let Err(e) = crate::entry::append(&path, entry) {
+                crate::log::warn(format!("[warn] 会话落盘失败 {}: {e}", path.display()));
+                return; // 记着 `saved` 没动，下次事件再试
+            }
+            self.saved
+                .store(saved + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.saved
+            .store(self.log.entries.len(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 记一条 `llm_change`（模型 + 思考深度的**当前值**）。
@@ -1801,6 +2024,9 @@ impl Session {
     /// 压缩=entry 之后，**不再需要整份重写**：日志里多一条"这段被摘要替代"的记录即可，
     /// 而原文（`context/` / `windows/`）与历史 entry 都还在 —— 于是 fork 点也不会因为压缩而失效。
     fn maybe_compact_tracked(&mut self) -> (context::CompactStats, Vec<context::CompactEvent>) {
+        if !self.durable {
+            return (ephemeral_skip(), Vec::new());
+        }
         let mut tracked = context::Tracked {
             ids: &mut self.ids,
             ops: Vec::new(),
@@ -1851,6 +2077,9 @@ impl Session {
     /// 手动压缩（`/compact`）：不看水位，按 `mode` 压；轮次级一路压到不能再压。
     /// **不含会话级**（整窗口归档是 `/clear` 的事）。
     pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
+        if !self.durable {
+            return ephemeral_skip();
+        }
         let (stats, events) = self.compact_inner(mode);
         for e in &events {
             self.bus.send(
@@ -2113,35 +2342,18 @@ impl Session {
     /// 转录快照的路径：**临时目录** + 会话路径的 hash。
     ///
     /// 放临时目录是为了不占数据目录（一次性子 agent 也会写它，不该在 `sessions/` 里留垃圾）；
-    /// 带 hash 是为了并行会话互不打架（父 agent 的界面与它派生的子 agent 各读各的）。
-    fn transcript_path(&self) -> PathBuf {
-        let id = config::hash_id(self.path.to_string_lossy().as_bytes());
-        std::env::temp_dir().join(format!("pie-transcript-{id}.jsonl"))
-    }
-
-    /// 把当前（**压缩态**）转录写一份快照给解释器 —— `repl` 的 `history()` 读它。
+    /// 交给工具（`repl` 的 `PIE_TRANSCRIPT`）的路径 = **活的会话文件**。
     ///
-    /// 为什么不让解释器直接读会话文件：那个文件**只在退出 / `/save` 时**落盘，会话进行中
-    /// 它根本还不存在（一次性会话更是永远不落盘）。每轮开头重写一次的代价只是一次内存
-    /// 序列化，换来「解释器里随时拿得到完整转录」。写盘走「临时文件 + 改名」，
-    /// 读到的一定是完整的一份（不撞上半截 JSON）。
-    fn write_transcript(&self) {
-        let path = self.transcript_path();
-        let mut body = String::new();
-        for m in &self.messages {
-            match json_line(m) {
-                Ok(line) => {
-                    body.push_str(&line);
-                    body.push('\n');
-                }
-                Err(e) => crate::log::warn(format!("[转录快照] 序列化失败: {e}")),
-            }
-        }
-        let tmp = path.with_extension("tmp");
-        let done = std::fs::write(&tmp, body.as_bytes()).and_then(|_| std::fs::rename(&tmp, &path));
-        if let Err(e) = done {
-            crate::log::warn(format!("[转录快照] 写入失败 {}: {e}", path.display()));
-        }
+    /// 2026-11-24 起 `session.jsonl` 每事件落盘，它本身就是"当前转录"：一份文件、一个真相。
+    /// 原来那套 `/tmp/pie-transcript-<hash>.jsonl` 影子文件（每轮全量重写、`Drop` 时删）
+    /// 已经删掉 —— 它存在只是因为当年会话文件要退出才写。
+    ///
+    /// 两种会话没有它：**临时会话**（压根不落盘）与**还没写过消息的会话**（文件还没建），
+    /// 那时解释器里的 `history()` 读到空列表。**fork 子会话**给的是它自己的增量文件
+    /// （父前缀在父文件里、`header.fork` 指过去，`history()` 不会替你拼回去）。
+    fn transcript_for_tools(&self) -> Option<PathBuf> {
+        let live = self.path.join(crate::entry::FILE);
+        (self.durable && live.exists()).then_some(live)
     }
 
     /// 写一份**插件级**状态（键 = 插件名；落盘成 `custom{tool:<插件名>}` 的 `data.hooks`）。
@@ -2177,6 +2389,11 @@ impl Session {
     /// 返回归档后手上的窗口块**总数**（调用方拿去提示）；落盘失败则原样返回、**不动窗口**
     ///（宁可不清，也不能把历史弄丢）。
     pub fn clear_window(&mut self) -> std::io::Result<usize> {
+        if !self.durable {
+            return Err(std::io::Error::other(
+                "临时会话（ephemeral）没有归档目录，/clear 不可用",
+            ));
+        }
         // `[compaction.session]` 没配就用默认值（head/tail 只影响摘要保留几轮）
         let session_config = self
             .config
@@ -2304,6 +2521,18 @@ impl Session {
     }
 
     fn at(path: PathBuf, config: &Config, llm: LlmClient, registry: Registry) -> Self {
+        Self::with_durability(path, config, llm, registry, true)
+    }
+
+    /// 构造本体：`durable` 一开局就定死 —— 临时会话必须在**第一次 `log_append` 之前**就是
+    /// `false`，否则那个「每事件落盘」会把 `ephemeral-…` 目录建出来（构造期也会推 entry）。
+    fn with_durability(
+        path: PathBuf,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+        durable: bool,
+    ) -> Self {
         // 取消信号与动作入口共享同一个 `Cancel`（立即档的 `cancel()` 与 TUI 的 Esc 一个语义）
         let cancel = Cancel::new();
         // 会话状态与动作入口共享同一个 `Arc`（`set_hook_state` 是立即档，要能当场写）
@@ -2311,6 +2540,7 @@ impl Session {
         let name_hint = path_name_hint(&path);
         let mut session = Self {
             path,
+            durable,
             config: config.clone(),
             llm,
             registry,
@@ -2466,56 +2696,25 @@ fn send_compacted(bus: &EventBus, events: &[context::CompactEvent]) {
     }
 }
 
-/// 一条 JSONL 行（落盘共用）：`serde_json` 序列化 + **转义行分隔类控制符**（见下）。
-fn json_line<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    Ok(escape_control_chars(json))
-}
-
-/// 把 JSON 文本里**裸的** C1 控制符（U+0080–U+009F）与 U+2028/U+2029 换成 `\uXXXX`。
-///
-/// `serde_json` 只转义 C0（U+0000–U+001F），C1 与两个 Unicode 行分隔符在 JSON 里合法、会原样落盘；
-/// 但按「Unicode 行边界」切行的读者（`splitlines()` 那一类、部分编辑器与
-/// 日志工具）会把 **U+0085 当换行** → 一条消息被劈成两半、整份 JSONL 读不出来（工具输出里出现这些
-/// 字节一点不稀奇：转义序列 dump、二进制预览）。落盘前转义掉，读回来还是同一个字符。
-///
-/// 替换在整个 JSON 文本上做是安全的：结构部分是纯 ASCII，这些字符只可能出现在字符串字面量里。
-fn escape_control_chars(json: String) -> String {
-    fn needs_escape(c: char) -> bool {
-        matches!(c, '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
-    }
-    if !json.chars().any(needs_escape) {
-        return json; // 绝大多数消息没有 → 不重写
-    }
-    let mut out = String::with_capacity(json.len() + 8);
-    for c in json.chars() {
-        if needs_escape(c) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------- 图片文件管理
 //
 // 本地那一侧的事都在这里（`llm.rs` 只放 Files API 协议）：内容寻址副本 + `Session.files`
 // 上传缓存（**运行时**，能从 `GET /files` 重建）。目录本身住 `config::Storage`
 // （`sessions()` / `files()`）——磁盘布局一处可见。
 
-/// 一张图的上传缓存（**运行时**，不落盘）：能从 `GET /files` 重建，所以丢了只重传。
+/// 一份附件（图 / 文档）的上传缓存（**运行时**，不落盘）：能从 `GET /files` 重建，
+/// 所以丢了只重传。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageEntry {
+pub struct FileEntry {
     /// 服务端上传件 id（历史消息里的 `file` 块引用的就是它）。
     pub file_id: String,
     /// 过期时间（unix 秒）；`None` = 服务端永久件。`Some(0)` = 已被标失效 → 下次重传。
     pub expires_at: Option<i64>,
-    /// 本地副本（`files/img-<hash>.<ext>`）——`files list` 展示用；副本被手工删了也照记。
+    /// 本地副本（`files/file-<hash>.<ext>`）——`files list` 展示用；副本被手工删了也照记。
     pub local: PathBuf,
 }
 
-impl ImageEntry {
+impl FileEntry {
     /// 还能不能直接用：未标失效、未过期（留 1 分钟余量，别卡在过期边缘）。
     fn usable(&self) -> bool {
         match self.expires_at {
@@ -2608,9 +2807,9 @@ mod tests {
     }
 
     /// 落一张图片副本 → 路径（`StoreType::Blob` 的薄包装，只为测试读起来短）。
-    fn blob(data: &[u8], mime: &str) -> PathBuf {
+    fn blob(data: &[u8], ext: &str) -> PathBuf {
         storage()
-            .store(None, config::StoreType::Blob { data, mime })
+            .store(None, config::StoreType::Blob { data, ext })
             .unwrap()
     }
 
@@ -2676,6 +2875,30 @@ mod tests {
     /// 跑一批工具的会话（不落盘、不碰 `~/.pie`）：`tool_call` 只需要一个 `&Session`。
     fn session() -> Session {
         Session::ephemeral(&Config::default(), llm(), registry())
+    }
+
+    /// 临时会话是**只读**的：`save` / `compact` / `/clear` 全拒（且都没副作用）。
+    #[test]
+    fn ephemeral_session_refuses_every_kind_of_write() {
+        use crate::context::CompactMode;
+
+        let mut s = session();
+        assert!(!s.is_durable(), "ephemeral 就是非落盘");
+
+        let err = s.save().expect_err("临时会话不能存盘");
+        assert!(err.contains("ephemeral"), "{err}");
+
+        let stats = s.compact(CompactMode::Tools);
+        assert_eq!(stats.tools + stats.turns, 0, "什么都没压");
+        assert!(
+            stats.skipped.as_deref().unwrap_or_default().contains("临时会话"),
+            "{stats:?}"
+        );
+
+        let err = s.clear_window().expect_err("临时会话不能 /clear");
+        assert!(err.to_string().contains("ephemeral"), "{err}");
+
+        assert!(!s.path.exists(), "一圈下来不该在盘上留下任何东西");
     }
 
     // ---------------------------------------------------------------- 一批工具的并发/串行
@@ -3045,8 +3268,8 @@ mod tests {
             ..Default::default()
         });
         s.files.insert(
-            "img-1".into(),
-            ImageEntry {
+            "file-1#user_data".into(),
+            FileEntry {
                 file_id: "file-abc".into(),
                 expires_at: Some(9_999_999_999),
                 local: PathBuf::new(),
@@ -3064,8 +3287,8 @@ mod tests {
                 "file 块应已换成占位"
             );
         }
-        // 记录被标失效 → 下次同图重传
-        assert_eq!(s.files["img-1"].expires_at, Some(0));
+        // 记录被标失效 → 下次同图 / 同文档重传
+        assert_eq!(s.files["file-1#user_data"].expires_at, Some(0));
         // 再调一次：已经没 file 块了 → 没改动
         assert!(!s.downgrade_file_blocks());
         let _ = std::fs::remove_file(&path);
@@ -3075,17 +3298,17 @@ mod tests {
     fn blob_is_content_addressed_and_0600() {
         let _g = env_lock();
         let dir = pie_dir_tmp("blob");
-        let p1 = blob(b"same-bytes", "image/png");
-        let p2 = blob(b"same-bytes", "image/png");
+        let p1 = blob(b"same-bytes", ".png");
+        let p2 = blob(b"same-bytes", ".png");
         assert_eq!(p1, p2, "内容寻址：同内容落到同一份副本");
-        // 文件名主干就是 id：`img-<sha256[:16]>`（图片那一档留扩展名，是给用户双击用的）
+        // 文件名主干就是 id：`file-<sha256[:16]>`（附件那一档留扩展名，是给用户双击用的）
         let stem = p1.file_stem().unwrap().to_string_lossy().into_owned();
-        assert!(stem.starts_with("img-") && stem.len() == 20, "{stem}");
+        assert!(stem.starts_with("file-") && stem.len() == 21, "{stem}");
         assert!(p1.to_string_lossy().ends_with(".png"), "{p1:?}");
         assert_eq!(std::fs::read(&p1).unwrap(), b"same-bytes");
         assert_ne!(
             stem,
-            blob(b"other", "image/png")
+            blob(b"other", ".png")
                 .file_stem()
                 .unwrap()
                 .to_string_lossy(),
@@ -3106,7 +3329,7 @@ mod tests {
     /// `GET /files` 对一次账，换了端点/key 的旧 id 自然查不到 → 掉出缓存 → 重传。
     #[test]
     fn image_entry_usability_depends_on_expiry_only() {
-        let entry = |expires_at: Option<i64>| ImageEntry {
+        let entry = |expires_at: Option<i64>| FileEntry {
             file_id: "f1".into(),
             expires_at,
             local: PathBuf::new(),
@@ -3164,7 +3387,7 @@ mod tests {
                 None,
                 config::StoreType::Blob {
                     data: b"png-bytes",
-                    mime: "image/png",
+                    ext: ".png",
                 },
             )
             .unwrap();
@@ -3217,13 +3440,13 @@ mod tests {
         std::fs::write(&png, b"fake-png").unwrap();
 
         let config = Config {
-            files_api: true,
+            files: config::FilesConfig::default(), // api = true
             vision: false,
             ..Default::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
         let out = ToolOutput {
-            attachments: vec![Attachment::Model {
+            attachments: vec![Attachment::Image {
                 path: png.clone(),
                 mime: "image/png".into(),
                 size: 8,
@@ -3246,12 +3469,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `files_api = false`（端点没有 Files API）+ `vision = true`（默认）→ **回退内联 base64**：
-    /// `settle_output` 产出 `Delivered::Inline`，消息 content 是 `image_url` part。
+    /// 文档**没有内联退路**：`files.api = false` 时一份都不投递（不像图片能回退 base64）。
+    ///
+    /// 离线：`api = false` 压根走不到上传。
+    #[test]
+    fn settle_output_never_inlines_documents() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("doc-settle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("a.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+        let config = Config {
+            files: config::FilesConfig {
+                api: false,
+                image_fallback: true, // 即使开了内联，文档也没有这条路
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        let out = ToolOutput {
+            attachments: vec![Attachment::File {
+                path: pdf.clone(),
+                mime: "application/pdf".into(),
+                size: 9,
+                purpose: Purpose::TextRecognition,
+            }],
+            ..ToolOutput::text("已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）")
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let delivered = rt.block_on(s.settle_output(&call, &out));
+        assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 老副本改名：`img-<hash>.<ext>` → `file-<hash>.<ext>`（服务端那份的名字改不了，见 `sync_files`）。
+    #[test]
+    fn migrate_image_copies_renames_old_blobs() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("migrate");
+        let config = Config {
+            storage: config::Storage::at(&dir),
+            ..Default::default()
+        };
+        let files = config.storage.files();
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("img-abc.png"), b"x").unwrap();
+        std::fs::write(files.join("other.txt"), b"y").unwrap();
+        let s = Session::new(&config, Some(dir.join("s").as_path()), llm(), registry());
+        s.migrate_image_copies();
+        assert!(files.join("file-abc.png").exists(), "老名应该改过来");
+        assert!(!files.join("img-abc.png").exists());
+        assert!(files.join("other.txt").exists(), "不是我们的就不动");
+        // 幂等：又冒出一份老名、而目标已在 → 不覆盖
+        std::fs::write(files.join("img-abc.png"), b"x").unwrap();
+        s.migrate_image_copies();
+        assert!(files.join("file-abc.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `files.api = false`（端点没有 Files API）+ `vision = true`（默认）+ `image_fallback = true`
+    /// → **回退内联 base64**：`settle_output` 产出 `Delivered::Inline`，消息 content 是 `image_url` part。
+    ///
+    /// ⚠ `image_fallback` 默认是 `false`（宁可这次不送，也不让 base64 永久留在历史里），
+    /// 所以这条退路现在要显式打开。
     ///
     /// 用 `block_on` 而不是 `#[tokio::test]`：与旁边那个用例同款写法（不过这里没持环境锁）。
     #[test]
-    fn settle_output_falls_back_to_inline_without_files_api() {
+    fn settle_output_falls_back_to_inline_only_when_enabled() {
         let _g = env_lock();
         let dir = std::env::temp_dir().join(format!("pie-settle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3259,13 +3552,17 @@ mod tests {
         std::fs::write(&png, b"fake-png").unwrap();
 
         let config = Config {
-            files_api: false,
+            files: config::FilesConfig {
+                api: false,
+                image_fallback: true,
+                ..Default::default()
+            },
             ..Default::default() // vision = true
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
         let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
         let out = ToolOutput {
-            attachments: vec![Attachment::Model {
+            attachments: vec![Attachment::Image {
                 path: png.clone(),
                 mime: "image/png".into(),
                 size: 8,
@@ -3300,7 +3597,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 没开 `files_api`（或模型不支持）时不注入、也不落副本（更不碰网络）。
+    /// 没开 `files.api`（或模型不支持）时不注入、也不落副本（更不碰网络）。
     ///
     /// 用 `block_on` 而不是 `#[tokio::test]`：环境锁的 guard 不能跨 await 持有。
     #[test]
@@ -3308,7 +3605,10 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("disabled");
         let config = Config {
-            files_api: false,
+            files: config::FilesConfig {
+                api: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut s = Session::new(
@@ -3466,52 +3766,31 @@ mod tests {
 
     /// 转录快照：每轮**重写**（不是追加），解释器的 `history()` 读它。
     ///
-    /// 为什么不能让它读会话文件：那个文件只在退出 / `/save` 时落盘，会话进行中根本不存在。
+    /// `repl` 的 `PIE_TRANSCRIPT` 就是**活的会话文件**（快照那套已删）。
+    ///
+    /// - 普通（durable）会话：`Some(<会话目录>/session.jsonl)`，而且每事件落盘 → 随时能读到；
+    /// - 临时会话 / 还没写过消息的会话：`None`（解释器里 `history()` 空）。
     #[test]
-    fn transcript_snapshot_is_rewritten_for_each_turn() {
-        let dir = std::env::temp_dir().join(format!("pie-rs-transcript2-{}", std::process::id()));
+    fn repl_transcript_is_the_live_session_file() {
+        let dir = std::env::temp_dir().join(format!("pie-live-transcript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let config = Config {
             storage: crate::config::Storage::at(&dir),
             ..Config::default()
         };
-        let mut s = Session::new(&config, Some(&dir.join("s.jsonl")), llm(), registry());
+        let mut s = Session::at(dir.join("s1"), &config, llm(), registry());
+        assert_eq!(s.transcript_for_tools(), None, "还没写过消息 → 文件都没有");
+
         s.push_user("第一问");
-        s.write_transcript();
-        let snap = s.transcript_path();
-        let body = std::fs::read_to_string(&snap).unwrap();
+        let got = s.transcript_for_tools().expect("该有会话文件");
+        assert_eq!(got, dir.join("s1").join(crate::entry::FILE));
+        let body = std::fs::read_to_string(&got).unwrap();
         assert!(body.contains("第一问"), "{body:?}");
-        assert_eq!(body.lines().count(), 2, "system + user 各一行：{body:?}");
 
-        s.messages.push(Message::assistant("第一答"));
-        s.push_user("第二问");
-        s.write_transcript();
-        let body2 = std::fs::read_to_string(&snap).unwrap();
-        assert_eq!(body2.lines().count(), 4, "重写而不是追加：{body2:?}");
-        assert!(
-            body2.contains("第二问") && body2.contains("第一答"),
-            "{body2:?}"
-        );
-        let _ = std::fs::remove_file(&snap); // 落在临时目录，测完就收
-    }
-
-    /// 会话结束时把快照带走：临时目录里不该攒 `pie-transcript-*`
-    /// （OHOS 的 `TMPDIR` 是 `/data/local/tmp`，永远不会自动清）。
-    #[test]
-    fn transcript_snapshot_is_removed_when_the_session_ends() {
-        let dir = std::env::temp_dir().join(format!("pie-rs-transcript-{}", std::process::id()));
-        let config = Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        };
-        let mut s = Session::new(&config, Some(&dir.join("s.jsonl")), llm(), registry());
-        s.push_user("问一句");
-        s.write_transcript();
-        let snap = s.transcript_path();
-        assert!(snap.exists(), "{} 没写出来", snap.display());
-
-        drop(s);
-
-        assert!(!snap.exists(), "{} 没被删掉", snap.display());
+        // 临时会话：不落盘 → 没有转录文件
+        let mut e = Session::ephemeral(&config, llm(), registry());
+        e.push_user("hi");
+        assert_eq!(e.transcript_for_tools(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4105,11 +4384,9 @@ mod tests {
         let mut s = Session::new(&config, Some(path.as_path()), llm(), registry());
         assert_eq!(s.path, path);
         s.push_user("第一轮：读一下 Cargo.toml");
-        s.messages.push(Message {
-            role: "assistant".into(),
-            content: Some(Content::Text("好的".into())),
-            ..Default::default()
-        });
+        // 走 `push_assistant`（= `push_message`）：真代码只这么加消息 —— 直接往 `messages`
+        // 里塞会和 entry 流分叉，而「每事件落盘」之后 `save` 不再无条件从视图重建。
+        s.push_assistant("好的");
         s.usage.record(&usage(10));
         s.save().expect("save");
 
@@ -4519,16 +4796,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 断流留下的「半条回复」（只有 `reasoning_content`、没正文也没 `tool_calls`）：
-    /// 回放时服务端会判 400，**整个会话从此每一轮都失败** —— 载入时就丢掉。
+    /// 断流留下的「半条回复」（只有 `reasoning_content`、没正文也没 `tool_calls`）：回放时服务端
+    /// 会判 400，**整个会话从此每一轮都失败** —— 载入时就地换成占位，而不是把后面一起丢掉。
     ///
-    /// 这份夹具就是 2026-11-03 那个废掉的会话（`chat-20261101-214609_271716`）的形状：
-    /// 断流吞了一条 `reasoning_content:"The"`，之后的每一条 user 都被 400 退回。
-    ///
-    /// 修法是**从那一条起整段丢掉**（不是删掉这一条再把后面接起来）：后面全是那件事的残渣，
-    /// 拼出来的东西用户根本没有写过。尾巴停在“断流之前那条正常答复”上。
+    /// （2026-11-23 的回归：以前是「从第一条坏消息起截断到尾巴」，于是一次断流就把之后真实聊过的
+    /// 几十条一起抹掉。数据是 append-only 的，坏消息**会**出现在历史中间，不能连坐。）
     #[test]
-    fn load_truncates_from_the_first_damaged_message() {
+    fn load_patches_a_damaged_message_instead_of_truncating() {
         let config = Config::default();
         let dir = tmp("empty-assistant");
         let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": "/tmp"});
@@ -4546,24 +4820,26 @@ mod tests {
         let s = Session::load(&dir, &config, llm(), registry()).expect("load");
         assert!(
             !s.messages.iter().any(|m| m.is_empty_assistant()),
-            "空 assistant 不该被读回历史：{:?}",
+            "空 assistant 不该留在历史里：{:?}",
             s.messages
         );
-        // 坏消息之后的东西（`继续` / `好`）也一起丢：它们属于那次没正常结束的回合
-        assert_eq!(s.messages.len(), 2, "system + user：{:?}", s.messages);
-        assert_eq!(
-            s.messages.last().map(|m| m.content_text()),
-            Some("你好".into())
-        );
-        assert_eq!(s.turn_count, 1);
+        // 坏消息**就地换成占位**，后面的对话全部保留
+        assert_eq!(s.messages.len(), 5, "system + 4 条：{:?}", s.messages);
+        assert_eq!(s.messages[2].content_text(), INTERRUPTED_REPLY);
+        assert!(s.messages[2].synthetic, "占位不是模型说的话 → 不计轮次");
+        assert_eq!(s.messages[3].content_text(), "继续");
+        assert_eq!(s.messages[4].content_text(), "好");
+        assert_eq!(s.turn_count, 2, "「你好」「继续」两问都还在");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 老会话尾巴上「`继续` → `[请求失败]` → `继续` → `[请求失败]`」的痕迹（`chat-20261101-214609`
-    /// 那份就是）：从第一条 `[请求失败]` 起整段丢掉 —— 尾巴停在用户**真正问的那句**上，
-    /// 而不是一堆「继续」。也**不合并**相邻的 user（那会拼出一条用户没写过的消息）。
+    /// **只在尾巴上**剪「请求失败」记账；中间的保留（标注成 synthetic），后面的对话一条不丢。
+    ///
+    /// 尾巴那几条（`继续` → `[请求失败]` → …）是那件事的残渣，剪掉；但历史中间那条
+    /// `[请求失败]` 之后**用户真的又聊过**，不能连坐（2026-11-23 那个 bug 就是连坐了 68 条）。
+    /// 相邻的 user 也**不合并**（那会拼出一条用户没写过的消息）。
     #[test]
-    fn load_truncates_at_the_first_error_turn() {
+    fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
         let config = Config::default();
         let dir = tmp("error-tail");
         let meta = json!({"usage": {"calls": 3}, "windows": [], "cwd": "/tmp"});
@@ -4582,68 +4858,38 @@ mod tests {
         write_session(&dir, meta, &messages);
 
         let s = Session::load(&dir, &config, llm(), registry()).expect("load");
+        // 尾巴上那条 `[请求失败]` 剪掉（这一轮确实没跑完）
         assert!(
-            !s.messages.iter().any(is_error_turn),
-            "失败收尾不是模型说的话，不该留下：{:?}",
+            !s.messages.last().is_some_and(is_error_turn),
+            "尾巴上的失败记账要剪掉：{:?}",
             s.messages
         );
         let roles: Vec<&str> = s.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(
             roles,
-            vec!["system", "user", "assistant", "user", "user"],
-            "截断点在第一条 [请求失败] 之前：{roles:?}"
+            vec!["system", "user", "assistant", "user", "user", "assistant", "user"],
+            "中间的记账与之后的对话都留着：{roles:?}"
         );
-        // 相邻的 user 保持原样（不合并、不改写用户说过的话）
+        // 中间那条：内容是「为什么失败」，但它是本地记账 → synthetic（不计轮次）
+        assert!(is_error_turn(&s.messages[5]));
+        assert!(s.messages[5].synthetic);
+        // 用户真问过的句子一句不少、不合并
         assert_eq!(
             s.messages[3].content_text(),
             "回到本项目，channel 能写进配置吗？"
         );
         assert_eq!(s.messages[4].content_text(), "你好");
-        assert!(
-            !s.messages
-                .iter()
-                .filter(|m| m.role != "system")
-                .any(|m| m.content_text().contains("继续")),
-            "截断之后的东西一条都不留：{:?}",
-            s.messages
-        );
+        assert_eq!(s.messages[6].content_text(), "继续");
+        assert_eq!(s.turn_count, 4, "四问都还在（前一轮 / 回到本项目 / 你好 / 继续）");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 截断点之后哪怕有“看起来正常”的答复也一起丢：那是断掉那一轮的残渣，
-    /// 不是这轮真正说过的话（宁可少读，不可把两段不相干的东西接起来）。
+    /// 发请求前的自洽检查：运行中（或手改过以后）历史里就是有这种消息，每轮开头修一次。
+    ///
+    /// 现在是**就地换成占位**（不再 `retain` 掉）：删掉会让 `ids` 与 `messages` 错位，
+    /// 也会让后面那条消息接到前面那条 user 上（拼出一条用户没写过的消息）。
     #[test]
-    fn truncation_does_not_keep_anything_after_the_damage() {
-        let config = Config::default();
-        let dir = tmp("truncate-tail");
-        let meta = json!({"windows": []});
-        let messages: Vec<Value> = serde_json::from_str(
-            r#"[
-            {"role":"user","content":"问题一"},
-            {"role":"assistant","content":"答复一"},
-            {"role":"assistant","content":"[请求失败] 500: boom"},
-            {"role":"user","content":"问题二"},
-            {"role":"assistant","content":"答复二"}
-            ]"#,
-        )
-        .unwrap();
-        write_session(&dir, meta, &messages);
-
-        let s = Session::load(&dir, &config, llm(), registry()).expect("load");
-        let texts: Vec<String> = s.messages.iter().map(|m| m.content_text()).collect();
-        assert_eq!(s.messages.len(), 3, "system + 问题一 + 答复一：{texts:?}");
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.contains("问题二") || t.contains("答复二")),
-            "{texts:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 发请求前的自洽检查：运行中（或手改过以后）历史里就是有这种消息，每轮开头清一次。
-    #[test]
-    fn sanitize_history_drops_empty_assistant_before_a_request() {
+    fn sanitize_history_patches_empty_assistant_before_a_request() {
         let config = Config::default();
         let mut s = Session::ephemeral(&config, llm(), registry());
         s.push_user("你好");
@@ -4654,6 +4900,8 @@ mod tests {
         });
         assert_eq!(s.sanitize_history(), 1);
         assert!(s.messages.iter().all(|m| !m.is_empty_assistant()));
+        assert_eq!(s.messages.last().map(|m| m.content_text()), Some(INTERRUPTED_REPLY.into()));
+        assert_eq!(s.ids.len(), s.messages.len(), "ids 与 messages 不能错位");
         // 幂等：干净的历再清就是 0
         assert_eq!(s.sanitize_history(), 0);
         // 有正文或有 tool_calls 的 assistant 一律不动
@@ -4663,6 +4911,44 @@ mod tests {
             s.messages.last().map(|m| m.content_text()),
             Some("好".into())
         );
+    }
+
+    /// 尾巴上的「请求失败」被摘掉时，真相层要记一条 `drop` —— 否则下次载入又把它投影回来，
+    /// 而载入侧当年正是见到它就截断到尾巴（一次断流吞掉之后几十条对话）。
+    #[test]
+    fn dropping_an_error_turn_records_a_drop_entry() {
+        let config = Config::default();
+        let dir = tmp("drop-entry");
+        let mut s = Session::at(dir.clone(), &config, llm(), registry());
+        s.push_user("你好");
+        s.push_error_turn(&crate::llm::LlmError::Api {
+            status: 400,
+            body: "boom".into(),
+            retry_after: None,
+        });
+        assert!(s.messages.last().is_some_and(is_error_turn));
+        assert_eq!(s.sanitize_history(), 1, "尾巴上的记账摘掉了");
+        s.save().expect("save");
+
+        // 重新载入：那条记账不该再出现在历史里（`drop` 记录生效）
+        let back = Session::load(&dir, &config, llm(), registry()).expect("load");
+        assert!(
+            !back.messages.iter().any(is_error_turn),
+            "drop 记录没生效：{:?}",
+            back.messages
+        );
+        assert_eq!(back.messages.last().map(|m| m.content_text()), Some("你好".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// 临时会话：**push 消息也不落盘**（每事件落盘只对 durable 会话生效）。
+    #[test]
+    fn an_ephemeral_session_never_writes_even_after_messages() {
+        let mut s = session();
+        assert!(!s.is_durable());
+        s.push_user("你好");
+        assert!(!s.path.exists(), "临时会话不该建目录：{}", s.path.display());
     }
 
     /// 一行坏就整份会话打不开（`-r` 报错）比丢那一行差得多：残行 / 非法 UTF-8 都要忍。

@@ -130,9 +130,12 @@ impl Default for Storage {
 /// 起改成内容寻址——同名 ⇒ 同内容，重复归档同一段内容不会多出文件（"什么时候清的"由会话流水的
 /// `ts` 记着）。
 pub enum StoreType<'a> {
-    /// 图片副本 → `files/`：`img-<hash><ext>`（0o600、原子写）。
+    /// 附件副本（图 / 文档）→ `files/`：`file-<hash><ext>`（0o600、原子写）。
+    ///
+    /// `ext` **由调用方给**（带点：`".png"` / `".pdf"`；不在 [`safe_ext`] 白名单里就落 `.bin`）：
+    /// `store()` 只管把字节内容寻址地存一份 —— 文本与二进制在它眼里没有分叉，唯一的分叉就是扩展名。
     /// **只有它留扩展名**：那是用户数据（可能被双击 / 拖出去打开），扩展名是"格式"的唯一载体。
-    Blob { data: &'a [u8], mime: &'a str },
+    Blob { data: &'a [u8], ext: &'a str },
     /// 压缩落盘文本 → `context/`：`<prefix>-<hash>`（`prefix` = 工具名 / `turn` / `session`）。
     Raw { prefix: &'a str, body: &'a str },
     /// `/clear` 归档的窗口块 → `windows/`：`window-<hash>`。
@@ -200,7 +203,8 @@ impl Storage {
         self.session_dir(id).join("windows")
     }
 
-    /// 本地图片副本目录：`<root>/files/`（`files list|gc` 的地盘；与 `context/` 分开：那边是文本）。
+    /// 本地附件副本目录：`<root>/files/`（**图片与文档**的副本，`file-<hash>.<ext>`；
+    /// `files list|rm` 的地盘。与 `context/` 分开：那边是文本）。
     pub fn files(&self) -> PathBuf {
         self.root.join("files")
     }
@@ -300,7 +304,7 @@ impl Storage {
 
     /// 内容寻址落盘：`Blob` 图片副本 / `Raw` 压缩原文 / `Window` 窗口块，见 [`StoreType`]。
     ///
-    /// 返回**落盘路径**——文件名主干就是 id（`img-<hash>` / `<prefix>-<hash>` / `window-<hash>`，
+    /// 返回**落盘路径**——文件名主干就是 id（`file-<hash>` / `<prefix>-<hash>` / `window-<hash>`，
     /// 全是内容寻址的：同内容只落一份，已存在则不动），要 hash 段用 [`hash_of`]。
     /// 作用域由 `session` 定：`Blob` 进**全局** `files/`（必须不给），`Raw` / `Window` 进**会话目录**
     /// 下的 `context/` / `windows/`（必须给）。给错方向直接 `Err` —— 别让它静默写到全局。
@@ -309,13 +313,13 @@ impl Storage {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string())
         }
         let (dir, name, body, mode): (PathBuf, String, &[u8], Option<u32>) = match what {
-            StoreType::Blob { data, mime } => {
+            StoreType::Blob { data, ext } => {
                 if session.is_some() {
                     return Err(scope_err("Blob 落全局池 files/，不要给会话目录"));
                 }
                 (
                     self.files(),
-                    format!("img-{}{}", hash_id(data), image_ext(mime)),
+                    format!("file-{}{}", hash_id(data), safe_ext(ext)),
                     data,
                     Some(0o600),
                 )
@@ -586,7 +590,7 @@ pub struct SetupReport {
 ///
 /// 这一处三个一队（[`Storage::store`] 的命名约定：`<前缀>-<hash>[.扩展名]`）：
 ///   - [`hash_id`]：**内容 → hash**（起名用）；
-///   - [`name_of`]：**路径 → 文件名主干**（= id，如 `img-<hash>` / `chat-20261031-103045_123456`）；
+///   - [`name_of`]：**路径 → 文件名主干**（= id，如 `file-<hash>` / `chat-20261031-103045_123456`）；
 ///   - [`hash_of`]：**路径 → hash 段**（主干里最后一段，metadata 只想要 hash 时用）。
 pub fn hash_id(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -595,9 +599,9 @@ pub fn hash_id(data: &[u8]) -> String {
 }
 
 /// 从落盘路径取回**文件名主干**（= id，[`Storage::store`] 命名的正解）：
-/// `img-<hash>` / `<前缀>-<hash>` / `chat-<YYYYMMDD-HHMMSS>_<微秒>`（扩展名不算）。
+/// `file-<hash>` / `<前缀>-<hash>` / `chat-<YYYYMMDD-HHMMSS>_<微秒>`（扩展名不算）。
 ///
-/// ⚠ 别拿它当 [`hash_of`] 用：主干是整个 id（带 `img-` 那截前缀），`hash_of` 才只取 hash 段。
+/// ⚠ 别拿它当 [`hash_of`] 用：主干是整个 id（带 `file-` 那截前缀），`hash_of` 才只取 hash 段。
 /// 消费方：图片副本的 id（`session.rs`，与 `Session.files` / `state.repl.images` 的键同形）、
 /// 会话列表的 id（`cli.rs`）。
 pub fn name_of(path: &Path) -> String {
@@ -606,10 +610,29 @@ pub fn name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 图片的规范扩展名（**由 mime 定**，不看源文件名）：副本命名与上传文件名都用它。
+/// `files/` 副本允许的扩展名（白名单）；认不出的落 `.bin`。
 ///
-/// 这条是「`hash → 路径` 唯一」的前提：同一份内容永远是同一个 hash + 同一个后缀
-/// （`jpeg` 一律归成 `.jpg`），不会出现同 hash 两份副本。白名单之外给空串。
+/// 为什么需要白名单：扩展名会拼进文件名（那是用户数据），而它来自源文件名 / 模型的 `read` 路径 ——
+/// 不能让任意字符串（`../x`、超长、非 ASCII）落到 `files/` 下。
+///
+/// 「同内容同后缀」这条前提因此**放松**成「同一类源文件同后缀」：`a.md` 与 `b.txt` 内容相同会落两份
+/// （`file-<hash>.md` / `file-<hash>.txt`）—— 无害，它们本来就该按各自的格式打开。
+pub fn safe_ext(ext: &str) -> &'static str {
+    const KNOWN: [&str; 19] = [
+        ".png", ".jpg", ".gif", ".webp", ".bmp", ".pdf", ".doc", ".docx", ".ppt", ".pptx",
+        ".xls", ".xlsx", ".epub", ".mobi", ".txt", ".md", ".csv", ".json", ".bin",
+    ];
+    KNOWN
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(ext))
+        .copied()
+        .unwrap_or(".bin")
+}
+
+/// 图片的规范扩展名（**由 mime 定**，不看源文件名）：生产者落副本 / 拼上传名时用它。
+///
+/// 它与 [`safe_ext`] 的分工：这里只回答"这个 mime 是哪种图"；`files/` 下能落哪些后缀、
+/// 文件名怎么拼，都是 `safe_ext` 的事。白名单之外给空串。
 pub fn image_ext(mime: &str) -> &'static str {
     match mime {
         "image/jpeg" => ".jpg",
@@ -621,10 +644,73 @@ pub fn image_ext(mime: &str) -> &'static str {
     }
 }
 
+/// 这个扩展名（带点）是不是图片：决定 TTL 用 `image_ttl_days` 还是 `ttl_days`、能不能内联。
+pub fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".bmp")
+}
+
+/// 能被 Files API 当**文档**收下的文件，按哪一档处理（`None` = 不是可投递的文档）。
+///
+/// - [`DocKind::Parsed`]：PDF / Word / PowerPoint —— 服务端**上传时解析**
+///   （`text_recognition` / `rich_layout_recognition`），只能靠 `file_id` 引用，**不能当图用**；
+/// - [`DocKind::Data`]：表格（XLSX/XLS）与电子书（EPUB/MOBI）—— 走 `user_data`，服务端转成
+///   Markdown，这类**上传不计费**。
+///
+/// 纯文本（txt/md/csv/json/代码）**不在这里**：`read` 直接读全文更好（行号分页 + 快照 + 可 edit）。
+/// 判定只靠扩展名：PDF 另有 `%PDF-` 魔数兜底（见 `read`）；zip 家族（docx/xlsx/pptx/epub）
+/// **不去解包** —— 为了认它引一个 zip crate 不值得。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocKind {
+    Parsed,
+    Data,
+}
+
+/// 扩展名（带点、小写）→ 文档档位，见 [`DocKind`]。
+pub fn doc_kind(ext: &str) -> Option<DocKind> {
+    Some(match ext {
+        ".pdf" | ".doc" | ".docx" | ".ppt" | ".pptx" => DocKind::Parsed,
+        ".xls" | ".xlsx" | ".epub" | ".mobi" => DocKind::Data,
+        _ => return None,
+    })
+}
+
+/// 扩展名（带点、小写）→ MIME：上传时填 multipart 的 `Content-Type`。
+///
+/// 服务端**按内容判格式**（不以 MIME 为准），所以这张表只为让请求体像个正常请求；
+/// 猜不出给 `None`（调用方该让人用 `--mime` 指定）。
+pub fn mime_of_ext(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".gif" => "image/gif",
+        ".webp" => "image/webp",
+        ".bmp" => "image/bmp",
+        ".pdf" => "application/pdf",
+        ".doc" => "application/msword",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".pptx" => {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        }
+        ".xls" => "application/vnd.ms-excel",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".epub" => "application/epub+zip",
+        ".mobi" => "application/x-mobipocket-ebook",
+        ".txt" => "text/plain",
+        ".md" => "text/markdown",
+        ".csv" => "text/csv",
+        ".json" => "application/json",
+        _ => return None,
+    })
+}
+
 /// 从落盘路径取回 hash 段（[`Storage::store`] 那套命名的**逆运算**：`<前缀>-<hash>[.扩展名]`）。
 ///
 /// 落盘只给路径、不返回 id，要 hash 的地方（`raw_hash` 之类的元数据）就靠这个反推；
 /// 消费方：`session.rs` 的压缩流水（`compaction` 条目里的 `details`）与窗口块元数据。
+///
+/// ⚠ 别拿它处理**附件副本**：`file-<hash>.<ext>` 的 id 是整段主干（用 [`name_of`]），
+/// 这里只认压缩流水那种 `<前缀>-<hash>`。
 pub fn hash_of(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -891,11 +977,127 @@ pub struct PythonConfig {
 #[serde(default)]
 pub struct TuiConfig {
     pub lean: bool,
+    /// 框选/拖选复制写哪里：`auto`（默认，SSH/tmux/无图形会话走 OSC 52）/ `osc52` /
+    /// `system`（arboard 原生剪贴板）/ `off`（只高亮，不复制）。
+    ///
+    /// OSC 52 是**终端自己**的剪贴板（`ESC ] 52 ; c ; <base64> BEL`），所以 SSH、容器、
+    /// 没有 X11/Wayland 的环境也能复制；前提是终端支持并在设置里允许。
+    #[serde(default)]
+    pub clipboard: String,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        Self { lean: true }
+        Self { lean: true, clipboard: "auto".to_string() }
+    }
+}
+
+/// 文档解析方式（`[files] purpose`）。
+///
+/// 协议层只有三个值（`user_data` / `text_recognition` / `rich_layout_recognition`，见
+/// [`crate::llm::Purpose`]）；`off` 是本地的"不投递"档 —— 所以**两级枚举**：这里含 `Off`，
+/// 协议层不含。`off` 永远走不到上传，"给服务端发 off" 在类型上就构造不出来。
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DocPurpose {
+    /// 不把文档送给模型（`read` 对 PDF / Office 只报「无法按文本读取」）。
+    #[serde(rename = "off")]
+    Off,
+    /// 只解析文字：文档里的图表、照片会被丢掉（省 token）。
+    #[default]
+    #[serde(rename = "text_recognition")]
+    Text,
+    /// 图文混排：文档里的图裁出来按原位置一起交给模型（占图片配额）。
+    #[serde(rename = "rich_layout_recognition")]
+    Rich,
+}
+
+impl DocPurpose {
+    /// TOML / 工具私有参数里用的字符串（`to_toml()` 与 `tool_defaults()` 共用一份）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Text => "text_recognition",
+            Self::Rich => "rich_layout_recognition",
+        }
+    }
+}
+
+/// `[files]` 段：Files API（图片 + 文档上传）的全部配置。
+///
+/// 2026-11-24 由顶层 `files_api` / `files_ttl_days` 聚合而来：老键在 [`Config::load`]
+/// 里搬家（`migrate_legacy_files`），`save()` 一次就只剩新形状。
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct FilesConfig {
+    /// 端点有没有 Files API。关掉 → 图只能内联（还要 `image_fallback`）、文档一律不送。
+    pub api: bool,
+    /// 文档（PDF / Word / PowerPoint / 表格 / 电子书）投不投递、怎么解析。
+    pub purpose: DocPurpose,
+    /// 上传件有效期（天）；`0` = 永久（不传 `expires_after`）。
+    pub ttl_days: usize,
+    /// **图片单独**的有效期（天）；`None` = 跟 `ttl_days`。
+    ///
+    /// 为什么要分开：文档上传时按页一次性计费，过期重传 = 再付一次；图片重传不花钱。
+    pub image_ttl_days: Option<usize>,
+    /// 没有 Files API / 上传失败时，图是否回退内联 base64（`INLINE_MAX_BYTES` 上限）。
+    ///
+    /// 默认 `false`：宁可这次不送图，也不要让几 MB 的 base64 永久留在历史里每轮重发。
+    pub image_fallback: bool,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            api: true,
+            purpose: DocPurpose::Text,
+            ttl_days: 30,
+            image_ttl_days: None,
+            image_fallback: false,
+        }
+    }
+}
+
+impl FilesConfig {
+    /// 图片上传用的有效期（天）：`image_ttl_days` 缺省就跟 `ttl_days`。
+    pub fn image_ttl(&self) -> usize {
+        self.image_ttl_days.unwrap_or(self.ttl_days)
+    }
+}
+
+/// 内联 base64 的单图上限（只看大小；真内联再受 `session::INLINE_MAX_BYTES` 那 8 MiB 捏）。
+const INLINE_IMAGE_MAX: i64 = 32 * 1024 * 1024;
+/// Files API 单图上限。
+const FILES_API_IMAGE_MAX: i64 = 64 * 1024 * 1024;
+/// 要解析的文档（PDF / Word / PowerPoint）单文件上限。
+const DOC_PARSE_MAX: i64 = 100 * 1024 * 1024;
+/// 不解析的文档（纯文本 / 表格 / 电子书）单文件上限。
+const DOC_DATA_MAX: i64 = 32 * 1024 * 1024;
+
+/// 老配置搬家：顶层的 `files_api` / `files_ttl_days` → `[files]` 的 `api` / `ttl_days`。
+///
+/// 在**反序列化之前**改 raw TOML：serde 会静默忽略未知的顶层键，不搬就等于把用户配的值丢掉。
+/// 新键优先（`[files]` 里显式写了就听新的）。
+fn migrate_legacy_files(raw: &mut toml::Table) {
+    let api = raw.remove("files_api");
+    let ttl = raw.remove("files_ttl_days");
+    if api.is_none() && ttl.is_none() {
+        return;
+    }
+    let files = raw
+        .entry("files".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(files) = files.as_table_mut() else {
+        return; // `[files]` 写成了非表（比如 `files = 1`）→ 交给反序列化去报错
+    };
+    if let Some(value) = api
+        && !files.contains_key("api")
+    {
+        files.insert("api".to_string(), value);
+    }
+    if let Some(value) = ttl
+        && !files.contains_key("ttl_days")
+    {
+        files.insert("ttl_days".to_string(), value);
     }
 }
 
@@ -925,14 +1127,15 @@ pub struct Config {
     /// `[python]`：解释器 + 用 Python 写的工具（见 `crate::pyplugin`）。
     pub python: PythonConfig,
     pub tui: TuiConfig,
-    pub files_api: bool,
-    pub files_ttl_days: usize,
+    /// `[files]`：Files API（图片 + 文档上传）的全部配置。
+    pub files: FilesConfig,
     /// 模型是否支持**多模态输入**（把 read 到的图 / 插件截图直接送给模型）。
     ///
-    /// 默认开（由模型名白名单猜改为显式开关：中转站上的多模态模型猜不到）。投递路线：
-    /// `files_api = true` → Files API 上传，历史里只存 `file_id`；没有 Files API / 上传失败 →
-    /// 回退内联 base64（有 `INLINE_MAX_BYTES` 上限）；`vision = false` 则完全不传图，
-    /// 正文那句「已读取图片…」与头区的 `image` / `mime` / … 仍在。
+    /// 默认开（由模型名白名单猜改为显式开关：中转站上的多模态模型猜不到）。图片的投递路线：
+    /// `files.api` 上传 → 失败时看 `files.image_fallback`（回退内联 base64，有 `INLINE_MAX_BYTES` 上限）；
+    /// 没有 `files.api` 就只能内联（同样要 `image_fallback`）；都不满足 / `vision = false` → 完全不传图
+    /// （正文那句「已读取图片…」与头区的 `image` / `mime` / … 仍在）。
+    /// **文档不看它**：`vision` 是"吃不吃图"，文档的开关是 `files.purpose`。
     pub vision: bool,
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
@@ -979,8 +1182,7 @@ impl Default for Config {
             tools: HashMap::new(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
-            files_api: true,
-            files_ttl_days: 30,
+            files: FilesConfig::default(),
             vision: true,
             parallel_tools: true,
             config_file: None,
@@ -1045,16 +1247,22 @@ impl Config {
         let (mut config, provided) = if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
-            let config = toml::from_str::<Config>(&text)
+            let mut raw: toml::Table = toml::from_str(&text)
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
+            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），再反序列化：
+            // serde 会静默忽略未知顶层键，不搬就等于把用户配的值丢掉。
+            migrate_legacy_files(&mut raw);
             // 「配置文件里显式给了」的判据：键存在且值不是空串/全空白（空串 = 没设）
-            let raw: toml::Table = toml::from_str(&text).unwrap_or_default();
-            let provided = |key: &str| {
+            fn nonblank(raw: &toml::Table, key: &str) -> bool {
                 raw.get(key)
                     .and_then(toml::Value::as_str)
                     .is_some_and(|value| !value.trim().is_empty())
-            };
-            (config, (provided("api_key"), provided("base_url")))
+            }
+            let provided = (nonblank(&raw, "api_key"), nonblank(&raw, "base_url"));
+            let config: Config = toml::Value::Table(raw)
+                .try_into()
+                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
+            (config, provided)
         } else {
             (Config::default(), (false, false))
         };
@@ -1103,16 +1311,34 @@ impl Config {
             .iter()
             .filter_map(|(k, v)| v.as_table().cloned().map(|t| (k.clone(), t)))
             .collect();
-        // 图片字节上限：内联受单图 32 MiB 限制；开了 Files API 放宽到 64 MiB
-        let image_cap = if self.files_api {
-            64 * 1024 * 1024
+        // 图片字节上限：能上报件就是单图 64 MiB；否则只能内联（32 MiB）
+        let image_cap = if self.files.api {
+            FILES_API_IMAGE_MAX
         } else {
-            32 * 1024 * 1024
+            INLINE_IMAGE_MAX
         };
-        out.entry("read".to_string())
-            .or_default()
-            .entry("_max_image_bytes".to_string())
+        // `read` 的私有参数：用户在 `[tools.read]` 里显式写了就听用户的 → 一律 `or_insert`
+        let read = out.entry("read".to_string()).or_default();
+        read.entry("_max_image_bytes".to_string())
             .or_insert(toml::Value::Integer(image_cap));
+        // `vision = false` → `read` 读到图时**实话实说**（图不会随请求发出去）
+        read.entry("_vision".to_string())
+            .or_insert(toml::Value::Boolean(self.vision));
+        // 能不能真的上报件：配置开了 + 当前模型认 `file` 块（两者缺一，上传也白传）
+        read.entry("_files_api".to_string())
+            .or_insert(toml::Value::Boolean(
+                self.files.api && crate::llm::model_supports_files(&self.model),
+            ));
+        // 文档投不投、怎么解析（`off` = 不投）
+        read.entry("_document_purpose".to_string())
+            .or_insert(toml::Value::String(
+                self.files.purpose.as_str().to_string(),
+            ));
+        // 服务端硬限制：要解析的文档 100 MiB，纯文本/表格/电子书 32 MiB
+        read.entry("_max_document_bytes".to_string())
+            .or_insert(toml::Value::Integer(DOC_PARSE_MAX));
+        read.entry("_max_data_bytes".to_string())
+            .or_insert(toml::Value::Integer(DOC_DATA_MAX));
         // `[python] interpreter`（没显式写就用 `envs/base`）→ `repl` 的 `_python` 默认值：
         // 一处配置，两处消费（repl 与 pyplugin 宿主）。用户在 `[tools.repl] _python` 里显式写了就听用户的。
         if let Some(interpreter) = self.python_interpreter() {
@@ -1266,9 +1492,23 @@ impl Config {
         put("python", V::Table(python));
         let mut tui = toml::map::Map::new();
         tui.insert("lean".to_string(), V::Boolean(self.tui.lean));
+        tui.insert("clipboard".to_string(), V::String(self.tui.clipboard.clone()));
         put("tui", V::Table(tui));
-        put("files_api", V::Boolean(self.files_api));
-        put("files_ttl_days", V::Integer(self.files_ttl_days as i64));
+        let mut files = toml::map::Map::new();
+        files.insert("api".to_string(), V::Boolean(self.files.api));
+        files.insert(
+            "purpose".to_string(),
+            V::String(self.files.purpose.as_str().to_string()),
+        );
+        files.insert("ttl_days".to_string(), V::Integer(self.files.ttl_days as i64));
+        if let Some(days) = self.files.image_ttl_days {
+            files.insert("image_ttl_days".to_string(), V::Integer(days as i64));
+        }
+        files.insert(
+            "image_fallback".to_string(),
+            V::Boolean(self.files.image_fallback),
+        );
+        put("files", V::Table(files));
         put("vision", V::Boolean(self.vision));
         put("parallel_tools", V::Boolean(self.parallel_tools));
         V::Table(t)
@@ -1726,6 +1966,110 @@ lean = true
         assert_eq!(comp.session.unwrap().tail, 5);
         assert!(comp.turn);
         assert!(config.tui.lean);
+    }
+
+    /// `[files]` 段：三档 purpose 的字符串形状，以及没写的键取什么默认值。
+    #[test]
+    fn files_section_parses_purposes_and_defaults() {
+        let c: Config = toml::from_str("[files]\npurpose = \"rich_layout_recognition\"\n").unwrap();
+        assert_eq!(c.files.purpose, DocPurpose::Rich);
+        assert_eq!(c.files.purpose.as_str(), "rich_layout_recognition");
+        assert!(c.files.api, "没写的键取默认");
+        assert_eq!(c.files.ttl_days, 30);
+        assert_eq!(c.files.image_ttl(), 30, "image_ttl_days 缺省跟 ttl_days");
+        assert!(!c.files.image_fallback, "默认不回退内联");
+
+        let off: Config =
+            toml::from_str("[files]\npurpose = \"off\"\nimage_ttl_days = 7\n").unwrap();
+        assert_eq!(off.files.purpose, DocPurpose::Off);
+        assert_eq!(off.files.image_ttl(), 7, "图片单独的有效期");
+        assert_eq!(off.files.ttl_days, 30, "文档那边不受影响");
+    }
+
+    /// 老配置（顶层 `files_api` / `files_ttl_days`）搬家到 `[files]`；`[files]` 里显式写了就听新的。
+    #[test]
+    fn legacy_files_keys_migrate_into_the_files_section() {
+        let mut raw: toml::Table = toml::from_str("files_api = false\nfiles_ttl_days = 7\n").unwrap();
+        migrate_legacy_files(&mut raw);
+        let c: Config = toml::Value::Table(raw).try_into().unwrap();
+        assert!(!c.files.api);
+        assert_eq!(c.files.ttl_days, 7);
+
+        let mut raw: toml::Table =
+            toml::from_str("files_api = false\n[files]\napi = true\n").unwrap();
+        migrate_legacy_files(&mut raw);
+        let c: Config = toml::Value::Table(raw).try_into().unwrap();
+        assert!(c.files.api, "新键优先");
+
+        // 一个老键都没写 → 什么都不动
+        let mut raw: toml::Table = toml::from_str("model = \"x\"\n").unwrap();
+        migrate_legacy_files(&mut raw);
+        assert!(!raw.contains_key("files"), "{raw:?}");
+    }
+
+    /// `files/` 副本的扩展名白名单：认不出的落 `.bin`。    ///
+    /// 扩展名会拼进文件名（用户数据），而它来自源文件名 / 模型的 `read` 路径 —— 不能让它把
+    /// 任意字符串写进 `files/` 下。
+    #[test]
+    fn safe_ext_whitelists_and_falls_back() {
+        assert_eq!(safe_ext(".pdf"), ".pdf");
+        assert_eq!(safe_ext(".PDF"), ".pdf", "大小写归一");
+        assert_eq!(safe_ext(""), ".bin");
+        assert_eq!(safe_ext("../x"), ".bin");
+        assert_eq!(safe_ext(".bin"), ".bin");
+        assert_eq!(safe_ext(".png"), ".png");
+    }
+
+    /// 文档档位与 MIME 只看扩展名（`read` 与 `pie files upload` 共用这两张表）。
+    #[test]
+    fn doc_kind_and_mime_come_from_the_extension() {
+        for ext in [".pdf", ".doc", ".docx", ".ppt", ".pptx"] {
+            assert_eq!(doc_kind(ext), Some(DocKind::Parsed), "{ext}");
+        }
+        for ext in [".xls", ".xlsx", ".epub", ".mobi"] {
+            assert_eq!(doc_kind(ext), Some(DocKind::Data), "{ext}");
+        }
+        // 纯文本不走这条（`read` 直接读全文更好）+ 图片不是文档
+        for ext in [".txt", ".md", ".csv", ".json", ".png", ""] {
+            assert_eq!(doc_kind(ext), None, "{ext}");
+        }
+        assert_eq!(mime_of_ext(".pdf"), Some("application/pdf"));
+        assert_eq!(mime_of_ext(".epub"), Some("application/epub+zip"));
+        assert_eq!(mime_of_ext(".png"), Some("image/png"));
+        assert_eq!(mime_of_ext(".bin"), None, "猜不出就让调用方要 --mime");
+        assert!(is_image_ext(".jpg") && !is_image_ext(".pdf"));
+    }
+
+    /// `read` 的私有参数：`_files_api` 看「配置开关 × 模型白名单」，文档那三样跟着 `[files]` 走。
+    #[test]
+    fn tool_defaults_carry_files_switches_for_read() {
+        let mut c = Config::default();
+        assert_eq!(c.model, "deepseek-flash", "默认模型认 file 块");
+        let read = c.tool_defaults().remove("read").unwrap();
+        assert_eq!(read["_files_api"].as_bool(), Some(true));
+        assert_eq!(
+            read["_document_purpose"].as_str(),
+            Some("text_recognition")
+        );
+        assert_eq!(
+            read["_max_document_bytes"].as_integer(),
+            Some(100 * 1024 * 1024)
+        );
+        assert_eq!(read["_max_data_bytes"].as_integer(), Some(32 * 1024 * 1024));
+
+        // `purpose = off` → `read` 据此不投递文档
+        c.files.purpose = DocPurpose::Off;
+        let read = c.tool_defaults().remove("read").unwrap();
+        assert_eq!(read["_document_purpose"].as_str(), Some("off"));
+
+        // 关掉 api → 图也不能上报件，上限掉回内联那一档
+        c.files.api = false;
+        let read = c.tool_defaults().remove("read").unwrap();
+        assert_eq!(read["_files_api"].as_bool(), Some(false));
+        assert_eq!(
+            read["_max_image_bytes"].as_integer(),
+            Some(32 * 1024 * 1024)
+        );
     }
 
     /// 解释器解析：显式 `[python] interpreter` > `envs/base`（**存在才算**）> `None`。
@@ -2188,7 +2532,7 @@ lean = true
                 None,
                 StoreType::Blob {
                     data: b"same",
-                    mime: "image/png",
+                    ext: ".png",
                 },
             )
             .unwrap();
@@ -2197,7 +2541,7 @@ lean = true
                 None,
                 StoreType::Blob {
                     data: b"same",
-                    mime: "image/png",
+                    ext: ".png",
                 },
             )
             .unwrap();

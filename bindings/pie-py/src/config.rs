@@ -214,8 +214,10 @@ impl PyConfig {
 
     /// 是否把图送给模型（`read` 读到的、插件截图）。
     ///
-    /// 关掉 → 只留正文那行 `[图片已读取: …]`，模型看不到图；开着且 `files_api` 就上传，
-    /// 否则回退内联 base64（有 8MB 上限）。默认开。
+    /// 关掉 → 只留正文那行说明，模型看不到图；开着且 `[files] api = true` 就上传，上传失败时
+    /// 只有 `[files] image_fallback = true` 才回退内联 base64（默认 `false`）。默认开。
+    ///
+    /// ⚠ **文档不看这个开关**：文档的开关是 `[files] purpose`（`off` = 不投递）。
     #[getter]
     fn vision(&self) -> bool {
         self.inner.vision
@@ -265,7 +267,17 @@ impl PyConfig {
             }
         }
         for (key, value) in patch {
-            base.insert(key, value);
+            // 嵌套表（如 `files`）**浅合并**：只给一个子键时，其余保持原值。
+            // 整块替换会让 `update({"files": {"purpose": "off"}})` 把 `api` / `ttl_days` 一起洗回默认值。
+            let (Some(Value::Object(target)), Value::Object(patch_map)) =
+                (base.get_mut(&key), &value)
+            else {
+                base.insert(key, value);
+                continue;
+            };
+            for (sub_key, sub_value) in patch_map.clone() {
+                target.insert(sub_key, sub_value);
+            }
         }
         // 运行时字段原样保留（它们不在 to_toml() 里，重新 deserialize 会丢）
         let config_file = self.inner.config_file.clone();

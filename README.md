@@ -26,8 +26,8 @@ pie [OPTIONS] [TASK]... [COMMAND]
 | --- | --- |
 | `pie setup` | 补齐**数据根**（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`；`PIE_HOME` 指定的目录不存在就建出来）下缺的默认件：配置 + 全局记忆 + **默认 Python 环境**（`uv` 建 `<数据根>/envs/base`，并装上默认依赖 `ipython` / `httpx2` / `matplotlib`）；已存在不动、缺哪个装哪个，没装 uv 只告警 |
 | `pie sessions [-l N] [--all] [--json]` | 列出历史会话（默认 20 个） |
-| `pie files list [--all]` / `rm <id> [--all]` | 列出本地副本（`--all` 列云端上传件）/ 删一张图（`--all` 连云端那份一起删） |
-| `pie files upload <路径> [--mime <类型>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录，`read` 读图那条路上传时自动完成） |
+| `pie files list [--all]` / `rm <id> [--all]` | 列出本地附件副本（图 / 文档；`--all` 列云端上传件）/ 删一份附件（`--all` 连云端那份一起删） |
+| `pie files upload <路径> [--mime <类型>] [--purpose <用途>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录；`read` 读图 / 读文档那条路上传时自动完成）。`--purpose` 取 `user_data` / `text_recognition` / `rich_layout_recognition`，缺省时 PDF / Word / PowerPoint 听配置 `[files] purpose`、其余一律 `user_data` |
 
 **选项**（都只作用于本次运行，不写回配置）：
 
@@ -272,15 +272,16 @@ let brief = p.brief(3000).await?;
 
 // ③ 扇出：每个子任务一条独立会话，继承经验但不复制历史
 let rows = p
-    .spawn(scenes)
-    .inherit(pie::Inherit::Brief(&brief))
-    .prompt("为场景 {id} 合成 3 条 task")
+    .spawn(scenes)                  // 每条一条受管子会话（= `p.batch(scenes).sessions()`）
+    .brief(brief.text())            // 经验包：system prompt 前缀，所有子任务逐字节相同 → 缓存命中
+    .max_steps(20)                  // 每条 item 的 token 上界
+    .map(|child, s| async move { child.chat(format!("为场景 {} 合成 3 条 task", s.id)).await })
     .concurrency(8)
-    .budget(pie::Budget::default().steps_per_child(20))
+    .collect_samples()
     .await?;
 
 // ④ 收口交给确定性代码
-for row in &rows { println!("{} → {}", row.key, row.session_dir.map(|d| d.display().to_string()).unwrap_or_default()); }
+for row in &rows { println!("{} → {}", row.id, row.session_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()); }
 ```
 
 - **工具集**三处：`p.tools(..)`（这个 `Pie` 之后都用）、`p.clone().tools(..)`（同一条对话整链换）、

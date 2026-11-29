@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 
 use pie::event::Event;
-use pie::llm::{LlmClient, RequestOptions};
+use pie::llm::{LlmClient, Purpose, RequestOptions};
 use pie::session::{Session, TurnEvent};
 use pie::tools::{Registry, tools_from_spec};
 use pie::{cli, config, context, tui};
@@ -142,7 +142,7 @@ enum Cmd {
 
 #[derive(Subcommand, Debug)]
 enum FilesAction {
-    /// 列出本地图片副本（加 --all 改列云端上传件）
+    /// 列出本地附件副本（图 / 文档；加 --all 改列云端上传件）
     List {
         /// 调 Files API 列出服务端本账号的全部上传件
         #[arg(long)]
@@ -150,7 +150,7 @@ enum FilesAction {
     },
     /// 删掉一张图的本地副本（加 --all 连云端那份一起删）
     Rm {
-        /// 图片 id（`files list` 第一列，形如 `img-3f9a…`）
+        /// 附件 id（`files list` 第一列，形如 `file-3f9a…`）
         id: String,
         /// 连服务端那份一起删（之后那条历史里的图会降级成占位文本）
         #[arg(long)]
@@ -160,9 +160,13 @@ enum FilesAction {
     Upload {
         /// 要上传的文件
         path: std::path::PathBuf,
-        /// MIME 类型（缺省按扩展名推断：png / jpg / jpeg / gif / webp）
+        /// MIME 类型（缺省按扩展名推断）
         #[arg(long)]
         mime: Option<String>,
+        /// 用途：`user_data` / `text_recognition` / `rich_layout_recognition`
+        /// （缺省：PDF / Word / PowerPoint 听 `[files] purpose`，其余一律 `user_data`）
+        #[arg(long, value_name = "PURPOSE")]
+        purpose: Option<String>,
     },
 }
 
@@ -704,7 +708,7 @@ fn read_text_or_path(value: &str) -> String {
     }
 }
 
-/// `pie files list|gc`：图片上传件维护。
+/// `pie files list|gc`：附件上传件维护。
 async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
     match action {
         FilesAction::List { all } => {
@@ -721,7 +725,7 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
                 .filter(|p| p.is_file())
                 .filter(|p| {
                     p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with("img-"))
+                        .map(|n| n.to_string_lossy().starts_with("file-"))
                         .unwrap_or(false)
                 })
                 .map(|p| {
@@ -737,7 +741,7 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
                 .collect();
             rows.sort();
             if rows.is_empty() {
-                println!("本地没有图片副本（{}）", dir.display());
+                println!("本地没有附件副本（{}）", dir.display());
                 return 0;
             }
             for (name, size) in rows {
@@ -750,16 +754,28 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
             0
         }
         FilesAction::Rm { id, all } => files_rm(config, id, *all).await,
-        FilesAction::Upload { path, mime } => files_upload(config, path, mime.as_deref()).await,
+        FilesAction::Upload {
+            path,
+            mime,
+            purpose,
+        } => files_upload(config, path, mime.as_deref(), purpose.as_deref()).await,
     }
 }
 
 /// `pie files upload <path>`：把本地文件传到 Files API，打印 `file_id`。
 ///
-/// **运维命令**：`file_id` 只能给人自己拼请求 / 排障用——它进不了会话（`read` 读图那条路是
-/// 工具产出 `Attachment::Model`、由 `Session::settle_output` 在消息构造前上传）。
+/// **运维命令**：`file_id` 只能给人自己拼请求 / 排障用——它进不了会话（`read` 那条路是
+/// 工具产出 `Attachment`、由 `Session::settle_output` 在消息构造前上传）。
 /// 所以这里既不写会话记录（`files list` 看不到它），也不落本地副本（`files rm` 不认它）。
-async fn files_upload(config: &config::Config, path: &std::path::Path, mime: Option<&str>) -> i32 {
+///
+/// 三类文件的 `purpose` 不同：图片 / 纯文本 / 表格 / 电子书 → `user_data`（原样收下）；
+/// PDF / Word / PowerPoint → 要解析那两档（缺省听 `[files] purpose`）。
+async fn files_upload(
+    config: &config::Config,
+    path: &std::path::Path,
+    mime: Option<&str>,
+    purpose: Option<&str>,
+) -> i32 {
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(e) => {
@@ -772,21 +788,38 @@ async fn files_upload(config: &config::Config, path: &std::path::Path, mime: Opt
         return 1;
     }
     // 不读文件头（魔数嗅探是 `read` 那条路的事）：这儿只按扩展名猜，猜不出就让人给 `--mime`
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
     let mime = match mime {
         Some(m) => m.to_string(),
-        None => match path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("png") => "image/png".to_string(),
-            Some("jpg" | "jpeg") => "image/jpeg".to_string(),
-            Some("gif") => "image/gif".to_string(),
-            Some("webp") => "image/webp".to_string(),
-            // Files API 只收 png / jpeg / gif / webp（bmp 之类服务端会 400）——猜不出就让人给 `--mime`
-            _ => {
+        None => match config::mime_of_ext(&ext) {
+            Some(m) => m.to_string(),
+            None => {
                 eprintln!(
-                    "猜不出 {} 的 MIME 类型（Files API 收 png / jpeg / gif / webp），请用 --mime 指定",
+                    "猜不出 {} 的类型（认得：png/jpg/gif/webp、pdf/doc/docx/ppt/pptx、xls/xlsx/epub/mobi、txt/md/csv/json），请用 --mime 指定",
+                    path.display()
+                );
+                return 1;
+            }
+        },
+    };
+    let purpose = match purpose {
+        Some(raw) => match upload_purpose(raw) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "未知 purpose: {raw}（可选 user_data / text_recognition / rich_layout_recognition）"
+                );
+                return 1;
+            }
+        },
+        None => match default_purpose(config, &ext) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "{} 是要解析的文档，而 `[files] purpose` 是 off：请用 --purpose text_recognition（或 rich_layout_recognition）",
                     path.display()
                 );
                 return 1;
@@ -805,8 +838,15 @@ async fn files_upload(config: &config::Config, path: &std::path::Path, mime: Opt
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "upload".to_string());
     let bytes = data.len();
+    // 有效期跟文件类走：图片看 `image_ttl_days`（重传不花钱），其余看 `ttl_days`（文档重传要重新计费）
+    let ttl = if config::is_image_ext(&ext) {
+        config.files.image_ttl()
+    } else {
+        config.files.ttl_days
+    };
+    let started = std::time::Instant::now();
     let uploaded = match client
-        .upload_file(data, &filename, &mime, config.files_ttl_days as i64)
+        .upload_file(data, &filename, &mime, purpose, ttl as i64)
         .await
     {
         Ok(f) => f,
@@ -819,11 +859,40 @@ async fn files_upload(config: &config::Config, path: &std::path::Path, mime: Opt
         .expires_at
         .map(config::fmt_local)
         .unwrap_or_else(|| "永久".to_string());
-    println!("{}  {}  {bytes} B  过期={expires}", uploaded.id, mime);
+    // 文档那档的耗时包含服务端解析（它解析完才回响应），不是纯网络时间
+    println!(
+        "{}  {}  {bytes} B  purpose={}  过期={expires}  耗时={:.1}s",
+        uploaded.id,
+        mime,
+        purpose.as_str(),
+        started.elapsed().as_secs_f64()
+    );
     println!(
         "（只调了 Files API：不写会话记录，`files list` 不会列出它；`files rm <id> --all` 删的是它那种云端件）"
     );
     0
+}
+
+/// 扩展名 → MIME（只列上传认的类型；猜不出就让人 `--mime`）。
+/// `--purpose` 的解析（几个常见简写也认；其余一律拒）。
+fn upload_purpose(raw: &str) -> Option<Purpose> {
+    match raw.trim() {
+        "user_data" => Some(Purpose::UserData),
+        "text_recognition" | "text" => Some(Purpose::TextRecognition),
+        "rich_layout_recognition" | "rich" | "layout" => Some(Purpose::RichLayoutRecognition),
+        _ => None,
+    }
+}
+
+/// 缺省 purpose：要解析的文档听 `[files] purpose`（`off` → `None`，让调用方报错），
+/// 其余（图 / 纯文本 / 表格 / 电子书）一律 `user_data`。
+///
+/// 扩展名→档位那张表在 `config::doc_kind`（与 `read` 共用一份，不在这里再抄一遍）。
+fn default_purpose(config: &config::Config, ext: &str) -> Option<Purpose> {
+    if config::doc_kind(ext) != Some(config::DocKind::Parsed) {
+        return Some(Purpose::UserData);
+    }
+    Purpose::from_doc(config.files.purpose)
 }
 
 /// `pie files list --all`：列出服务端本账号的全部上传件（顺带标出哪个会话记着它）。
@@ -835,7 +904,7 @@ async fn files_remote_list(config: &config::Config) -> i32 {
             return 1;
         }
     };
-    let files = match client.list_files().await {
+    let files = match client.list_files(None).await {
         Ok(f) => f,
         Err(e) => {
             eprintln!("调用 Files API 失败: {e}");
@@ -870,7 +939,7 @@ async fn files_remote_list(config: &config::Config) -> i32 {
     0
 }
 
-/// `pie files rm <id> [--all]`：删一张图的本地副本（`--all` 连云端那份一起删）。
+/// `pie files rm <id> [--all]`：删一份附件的本地副本（`--all` 连云端那份一起删）。
 ///
 /// - **默认只删本地**：无害 —— 历史里那条 tool 消息的 `file` 块带的是 `file_id`，服务端那份还在；
 ///   下次同图 `read` 会从源文件重新落一份副本（内容寻址，幂等）。唯一的损失是源文件没了时的那份备份。
@@ -906,7 +975,7 @@ async fn files_rm(config: &config::Config, id: &str, all: bool) -> i32 {
         }
         return 0;
     }
-    // 云端：按文件名反查（我们上传的名字就是 `img-<hash><ext>`）
+    // 云端：按文件名反查（我们上传的名字就是 `file-<hash>.<ext>`）
     let client = match files_client(config) {
         Ok(c) => c,
         Err(e) => {
@@ -914,7 +983,7 @@ async fn files_rm(config: &config::Config, id: &str, all: bool) -> i32 {
             return 1;
         }
     };
-    let files = match client.list_files().await {
+    let files = match client.list_files(None).await {
         Ok(f) => f,
         Err(e) => {
             eprintln!("调用 Files API 失败: {e}");

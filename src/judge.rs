@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::Message;
-use crate::pie::{ChatRequest, Llm};
+use crate::pie::{Llm, Prompt};
 use crate::{Error, pie::Result};
 
 // ---------------------------------------------------------------- 评分项
@@ -590,34 +590,10 @@ impl Llm {
 }
 
 async fn ask_once(llm: &Llm, messages: &[Message], temperature: f32) -> Result<Reply> {
-    let first = llm
-        .complete(ChatRequest {
-            messages: messages.to_vec(),
-            temperature: Some(temperature),
-            json: true,
-            ..Default::default()
-        })
-        .await?;
-    match crate::pie::parse_json::<Reply>(&first.content) {
-        Ok(reply) => Ok(reply),
-        Err(e) => {
-            // 只修一次：把首答 + 错因塞回去（口径同 `Llm::json`，别再叠）
-            let mut retry = messages.to_vec();
-            retry.push(Message::assistant(first.content.clone()));
-            retry.push(Message::user(format!(
-                "上面这段不是合法的评分 JSON（{e}）。只输出修正后的 JSON，不要解释、不要代码块围栏。"
-            )));
-            let second = llm
-                .complete(ChatRequest {
-                    messages: retry,
-                    temperature: Some(temperature),
-                    json: true,
-                    ..Default::default()
-                })
-                .await?;
-            crate::pie::parse_json::<Reply>(&second.content)
-        }
-    }
+    // `Llm::json::<T>` 自己就带“解析失败 → 把错因带回去重问一次”，这里不用再手搓一遍
+    llm.temperature(temperature)
+        .json::<Reply>(Prompt::Messages(messages.to_vec()))
+        .await
 }
 
 fn rebuild_messages(rubric: &Rubric, evidence: &Evidence, max_chars: usize) -> Vec<Message> {

@@ -124,6 +124,20 @@ fn suspended() -> &'static std::sync::atomic::AtomicUsize {
     N.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
 }
 
+/// 静默档的收尾要不要打那一行：**扇出期间（批的进度条在画）一律不打**。
+///
+/// 打了会把批的那一行顶歪 —— 下一帧重画到新行上，屏幕上就多一条“残条”。
+/// （`Live::start` 抢不到 stderr 那行时也是静默档，但那时没有别人的条在画，要留结论。）
+fn quiet_close_writes() -> bool {
+    !progress_suspended()
+}
+
+/// 现在是不是“扇出/批在跑”的挂起态（测试用得着）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn progress_suspended() -> bool {
+    suspended().load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 /// 挂起就地刷新的凭据（drop 即恢复）。
 pub struct Suspend;
 
@@ -156,10 +170,12 @@ struct LiveInner {
     /// 当前正文（`Drop` 兜底收尾用）。
     text: Mutex<String>,
     done: AtomicBool,
-    /// 没有界面可画（非 tty 且没装 sink）：只输出**收尾那一行**。
+    /// **不逐帧刷**：只输出**收尾那一行**。三种情况会进这一档 ——
+    /// 没有界面可画（非 TUI 且 stderr 不是 tty）、stderr 那条活行已被别的 chat 占着
+    /// （并发第 2 条起）、或者正在扇出（`suspend_progress`，批的进度条说了算）。
     ///
-    /// 重定向到文件时不要把 `Thinking…` / `⚙ read` 这些都写进去 —— 那是给盯着屏的人看的，
-    /// 进日志就是噪声（一个回合能多出四五行）。
+    /// 理由：`Thinking…` / `⚙ read` 这类逐帧状态只对“盯着一个会话看”的人有用；
+    /// 并发时它们会互相踩同一行，进日志（重定向）更是纯噪声。
     quiet: bool,
     #[cfg(feature = "progress")]
     pb: Option<indicatif::ProgressBar>,
@@ -215,8 +231,13 @@ impl Live {
                 }
             }
         }
-        let quiet = !ui && !stderr_is_tty();
+        // 走到这儿有三种情况：**没有界面**（非 TUI）而 stderr 上那条活行已经被别的 chat
+        // 占着（并发第 2 条起）、stderr 不是 tty、或者正在扇出（`suspend_progress`）。
+        // 三种都**不逐帧刷**：同一行只有一个槽，逐帧刷只会把别人的行踩掉、把日志刷成瀑布
+        // （实测 80 条并发 chat × 150ms = 每秒几百行）。收尾那一行照旧打（见 `close`）。
+        let quiet = !ui;
         if !quiet {
+            // 有界面（TUI）→ 先把这一块建出来，之后 `set` 就地刷新它
             progress(key, text.clone());
         }
         Self {
@@ -285,7 +306,20 @@ impl Live {
             *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
-        progress_done(&self.inner.key, text);
+        if self.inner.quiet {
+            // 静默的那些（并发里的第 2 条起 / 非 tty / 扇出中）没有“那一行”可收，
+            // 但「✓ 3 轮 · 8 steps」这种结论还是要留下 —— 打一行普通日志。
+            //
+            // ⚠ **扇出期间（`suspend_progress`）一个字都不写**：批的进度条正占着 stderr 的
+            // 那一行，我们这一行会把它顶歪 —— 下一帧重新画到**新的一行**上，屏幕上就多出
+            // 一条“残条”（2026-11-24 现场：造夹具时两三条进度条并排，跑一夜攒成一排）。
+            // 那一刻的结论已经在批进度条的 `✓ n/m` 与 `Stats` 里了，孩子的流水一律不写。
+            if quiet_close_writes() {
+                line(text);
+            }
+        } else {
+            progress_done(&self.inner.key, text);
+        }
     }
 }
 
@@ -417,6 +451,45 @@ fn emit(notice: Notice) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 并发时**只有一条**能抢到 stderr 的活行；其余的必须静默（不逐帧刷），
+    /// 收尾仍然打一行（`✓ 3 轮 · 8 steps` 这种结论不该丢）。
+    #[test]
+    fn at_most_one_concurrent_live_draws_per_frame_and_the_rest_still_report_the_end() {
+        // 不变式（与环境无关：tty / `suspend_progress` 都可能让它整体静默）：
+        // **同时存活的 Live 里最多一条在逐帧刷**，其余的安静但收尾照打一行。
+        let first = Live::start("chat-1", "第一个".to_string());
+        let second = Live::start("chat-2", "第二个".to_string());
+        let drawing = [&first, &second].iter().filter(|l| !l.inner.quiet).count();
+        assert!(drawing <= 1, "{drawing} 条同时在刷 stderr —— 它们会互相踩同一行");
+        for live in [&first, &second] {
+            live.set("Thought for 1.0s".to_string());
+            live.finish("✓ 3 轮 · 8 steps".to_string());
+            assert!(live.inner.done.load(Ordering::Relaxed));
+        }
+    }
+
+    /// 扇出期间（有批的进度条在画）孩子的收尾行**一个字都不写** ——
+    /// 写了就会把条顶歪，屏幕上多出一条残条（2026-11-24 那个“一排进度条”）。
+    #[test]
+    fn quiet_close_stays_silent_while_a_batch_bar_is_drawing() {
+        // 挂起计数是**进程级**的（并行用例也会抬它）→ 只断言相对关系
+        let base = quiet_close_writes();
+        {
+            let _s = suspend_progress();
+            assert!(!quiet_close_writes(), "批在跑时一个字都不该写");
+        }
+        assert_eq!(quiet_close_writes(), base, "批跑完要恢复");
+    }
+
+    /// `suspend_progress()` 期间进度类**一律静默**（告警照旧穿透）。
+    #[test]
+    fn suspend_progress_silences_only_progress_not_warnings() {
+        let _s = suspend_progress();
+        // 静默的是“进 stderr 的那条路”；这里只断言计数确实抬起来了（行为由 emit 早退保证）
+        assert!(suspended().load(Ordering::Relaxed) >= 1);
+    }
+
     use std::sync::Arc;
 
     /// ⚠ 全局只有一个槽位、测试并行跑，所以「装 sink」只在这一个用例里做。
