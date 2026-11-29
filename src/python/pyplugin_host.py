@@ -66,7 +66,6 @@ import json
 import os
 import sys
 import threading
-import types
 
 # 协议输出：dup 一份**原始** stdout（后面就把 sys.stdout 换成 stderr）
 _PROTOCOL = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
@@ -111,8 +110,9 @@ class _Proxy:
     所以没有第二个写入口（就没有 `S.state_put(…)` 那种别扭的名字）：
     不管在哪种场合，写状态就是 `S.state["k"] = v`。
 
-    `tool_state` 则是**被调用工具**的状态（事件帧里的 `ctx["state"]`，只读）：
-    `tool_call` 里是那个被调的，其余低频事件里是全量。
+    **不提供**读别的工具状态的入口（曾有 `S.tool_state`，2026-11-29 删）：工具自己的记账
+    该由它自己的 handler 通过 `S.state` 读写；钩子去读别人的账既没有真实消费者，也是在
+    读一份可能过期的快照。要跨工具共享信息就走**同一个插件的** `S.state`。
     """
 
     def __init__(self, ctx, state=None, owner=""):
@@ -121,10 +121,6 @@ class _Proxy:
         # `state` 是**本会话 + 本工具/本插件**的 dict（形状自己定；事件里是调用方给的快照）——
         # 故意**不拷贝**：交回时靠的就是同一个对象（工具看 `proxy.state`，事件拿前后比对）。
         self.__dict__["state"] = state if state is not None else {}
-        # 事件帧里的 `ctx["state"]`（`tool_call` = 被调工具那份）：别人的账，只读
-        self.__dict__["tool_state"] = types.MappingProxyType(
-            dict((ctx or {}).get("state") or {})
-        )
         # 归属于哪个插件（交回时用；也是告警里好认的名字）
         self.__dict__["_owner"] = owner or ""
 
@@ -325,8 +321,8 @@ def _run_event(event, ctx, rid, lock):
 
     `rid` 不是 None = 对方在等回话（可否决的 kind），那就必须回一行；否则只跑不答。
 
-    每个插件只看到**自己**那份状态（`ctx["hooks"][<插件名>]`），互不泄露；被调工具那份仍在
-    `S.tool_state` 里（`tool_call` 事件）。
+    每个插件只看到**自己**那份状态（`ctx["hooks"][<插件名>]`），互不泄露；别的工具的记账
+    **不下发**（工具自己的 handler 才读写它）。
 
     **改了就交回**：handler 拿到的是一份快照，跑完跟快照比一下，变了就整份写回会话 ——
     与工具调用「结束整份交回」同一个语义（因此 `S.state["k"] = v` 在两边都算数）。

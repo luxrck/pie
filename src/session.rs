@@ -3057,14 +3057,6 @@ pub(crate) fn timestamp() -> String {
 }
 
 /// 当前工具/扩展状态的 object（**事件帧用**；落盘不再用它 —— 日志里有 `custom` 条目）。
-fn state_object(state: &SessionState) -> Value {
-    let mut out = serde_json::Map::new();
-    for (tool, value) in state.tool_states().snapshot() {
-        out.insert(tool, value);
-    }
-    Value::Object(out)
-}
-
 /// 插件级状态的全量（`plugins.own → 状态`）：事件帧的 `ctx["hooks"]`，宿主按归属分给各插件。
 fn hooks_object(state: &SessionState) -> Value {
     let mut out = serde_json::Map::new();
@@ -3074,27 +3066,22 @@ fn hooks_object(state: &SessionState) -> Value {
     Value::Object(out)
 }
 
-/// 事件帧里的 `ctx`：在静态事实之上按事件**分级**带 `state`（工具状态）与 `hooks`（插件状态）。
+/// 事件帧里的 `ctx`：静态事实 + `hooks`（**插件级**状态，按归属分给各插件）。
 ///
-/// - `tool_call` → `state` 只带**这次要调的那个工具**那份（插件最常见的用法：调用前查一眼自己记的东西）；
-/// - `content_delta` / `reasoning_delta` → 两市都不带（一轮上千帧，每帧塞一份是纯浪费）；
-/// - 其余低频事件（`turn_start` / `turn_done` / `message` / `compacted` / …）→ `state` 带全量。
+/// **不下发工具状态**（2026-11-29 删）：钩子读别人的账既没有消费者也是越界
+/// （工具自己的记账该由它自己的 handler 通过 `S.state` 读写）；而且那条路在工具调用里
+/// 本来就是空的（`_Proxy` 只收到 `{session_id}`），留着只会误导读代码的人。
 ///
 /// `hooks`：纯钩子插件没有工具，它的 `S.state` 就是从这里按**自己的名字**取的那一份
-///（宿主侧做这件事，见 `pyplugin_host.py::_run_event`）。它很小（一本游标账），低频事件都带。
+///（宿主侧做这件事，见 `pyplugin_host.py::_run_event`）。它很小（一本游标账），低频事件都带；
+/// 逐帧的 `content_delta` / `reasoning_delta` 不带（一轮上千帧，每帧塞一份是纯浪费）。
 fn extension_ctx(base: &Value, event: &Event, state: &SessionState) -> Value {
     let mut ctx = base.clone();
-    match event {
-        Event::Turn(TurnEvent::ToolCall { name, .. }) => {
-            ctx["state"] = state.tool_states().get(name).unwrap_or_else(|| json!({}));
-            ctx["hooks"] = hooks_object(state);
-        }
-        Event::Turn(TurnEvent::ContentDelta { .. })
-        | Event::Turn(TurnEvent::ReasoningDelta { .. }) => {}
-        _ => {
-            ctx["state"] = state_object(state);
-            ctx["hooks"] = hooks_object(state);
-        }
+    if !matches!(
+        event,
+        Event::Turn(TurnEvent::ContentDelta { .. }) | Event::Turn(TurnEvent::ReasoningDelta { .. })
+    ) {
+        ctx["hooks"] = hooks_object(state);
     }
     ctx
 }
@@ -4687,7 +4674,7 @@ mod tests {
             .commit_hook("tagbot", json!({"turns": 2}));
         let base = json!({"session_id": "s"});
 
-        // tool_call：`state` 只带那个工具，`hooks` 带全量（插件按名字自己取）
+        // 工具状态**不再下发**（钩子读别人的账没有消费者，且工具调用里本来就是空的）
         let ctx = extension_ctx(
             &base,
             &Event::Turn(TurnEvent::ToolCall {
@@ -4696,19 +4683,16 @@ mod tests {
             }),
             &state,
         );
-        assert_eq!(ctx["state"], json!({"n": 1}));
+        assert!(ctx.get("state").is_none(), "不下发工具状态：{ctx}");
         assert_eq!(ctx["hooks"], json!({"tagbot": {"turns": 2}}));
 
-        // 没这个工具 → 空对象（插件拿到 `{}` 而不是 null）
+        // 逐帧的增量不带 `hooks`（一轮上千帧，每帧塞一份是纯浪费）
         let ctx = extension_ctx(
             &base,
-            &Event::Turn(TurnEvent::ToolCall {
-                name: "nope".into(),
-                arguments: "{}".into(),
-            }),
+            &Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
             &state,
         );
-        assert_eq!(ctx["state"], json!({}));
+        assert!(ctx.get("hooks").is_none(), "增量不带 hooks：{ctx}");
     }
 
     /// 事件没在 `Session::NAMES` 里？—— 无关键；这里钉的是：观察者返回 `Ok(())` 不影响任何东西，

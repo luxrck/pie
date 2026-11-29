@@ -140,7 +140,9 @@ Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` 就是它�
 
 `S`：**属性**=事实（`S.session_id` / `S.session_path` / `S.cwd` / `S.model`），**方法**=动作
 （`S.cancel()` / `S.set_model(…)` / `S.set_reasoning_effort(…)` / `S.compact(mode)` / `S.clear_window()` / `S.reset()`），
-外加 **`S.state`**：本会话 + 本工具的 dict（工具里可读写、调用返回时提交；**事件里是只读视图**）。
+外加 **`S.state`**：本会话 + 本工具（或本插件）的 dict —— **工具里和事件里都可写**，返回时整份交回
+（工具交回 `data.tools.<工具名>`，事件交回 `data.hooks.<插件名>`）。
+⚠ **没有**读"别的工具状态"的入口（曾有 `S.tool_state`，2026-11-29 删）。
 每个方法返回**回执 dict**（`{"ok":true,"effective":"now"|"next_step"}`）。
 
 ⚠ Python 侧只实现白名单里那几个方法（拼错名字 → **本地 `AttributeError`**，比远程往返更早报错）。

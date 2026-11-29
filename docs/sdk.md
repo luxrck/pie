@@ -257,7 +257,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
     `S.state_put` 并存很别扭；状态就是 dict，改了就记住）。
   - **不改 `EventHookFn` 返回类型**（曾以为必须改）：状态归插件自己写/自己读，不需要事件回调带回来。
   - py 插件身份 = 模块级 `PLUGIN_NAME`（缺省**文件主干**）→ 清单 `tools[].owner` + 事件里 `S.state` 是哪一份；
-    事件帧新增 `ctx["hooks"]`（`S.tool_state` 保住原来的 `ctx["state"]` 视角）。
+    事件帧带 `ctx["hooks"]`（**只有**插件级状态；工具状态不再下发 —— 曾在 `S.tool_state` 里
+    保留旧的 `ctx["state"]` 视角，2026-11-29 删：没有消费者、且工具调用里本来就是空的）。
   - 落盘：`custom{tool:<owner>}` 的 `data = {"tools": …, "hooks": …}`（两键可只有其一，`hooks` 是保留键）。
 
 ## 4. Files API：文档支持（2026-11-24 已落地）

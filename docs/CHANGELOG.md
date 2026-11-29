@@ -2,6 +2,21 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（六）（删 `S.tool_state`：钩子不读别人的账）
+
+`S.tool_state`（事件帧里的 `ctx["state"]`，只读）是 `717219a` 把状态按归属拆开时"改名保命"的
+遗留视角。查了一圈：**没有任何消费者**（docs/examples/tests 里只有"我们保留了它"的说明），
+而且它在工具 handler 里**恒为空**（工具那侧的 `_Proxy` 只收 `{session_id}`），只会误导读代码的人。
+
+- 删 `S.tool_state`；事件帧**不再下发工具状态**（只留 `hooks`，按归属分给各插件）。
+- `extension_ctx` 里那个"按事件分级带 state"的逻辑一并简化；`state_object()` 失去唯一消费者 → 删。
+- 文档：`docs/extension.md` 的 `S` 说明改成"`S.state` 工具/事件都可写、返回时整份交回；
+  **没有**读别的工具状态的入口"；`docs/sdk.md` 那条历史说明同步。
+
+验证：`cargo test` 532 lib（`extension_ctx` 用例改为断言"没有 `state` 键"+"增量不带 hooks"）
++ 5 bin + 13 doc；`pyplugin` 21 条全绿；绑定 `pytest` 89 例；宿主冒烟：`S.state` 在事件里可写、
+`hasattr(S, "tool_state")` 为假。
+
 ## 2026-11-29（五）（Python 绑定对齐 Rust；`tools` 的空/不给分开）
 
 审了一遍绑定与 Rust 的公开面（`Pie` / `Chat` / `Batch` / `Session`），并按用户的两个口径改：
