@@ -559,7 +559,12 @@ class Chat:
     """
 
     def chat(self, text: str) -> Chat: ...
-    def then(self, f: Callable[[str], str]) -> Chat: ...
+    def then(self, f: Callable[[int, int, str, list[dict[str, Any]]], str | None]) -> Chat:
+        """入队**一段策略**：`f(index, stage_index, answer, messages)` 返回一句 `str` 就注入成下一条
+        user 消息继续跑，返回 `None` = 这一段结束。
+
+        这一段是**循环体** → 必须配 `max_turns(n)`。
+        """
     def max_steps(self, n: int) -> Chat:
         """每步的步数上限（= Rust `Chat::max_steps`）。"""
     def tools(self, tools: str | Registry) -> Chat:
@@ -569,19 +574,10 @@ class Chat:
         """
     def parallel_tools(self, on: bool) -> Chat:
         """工具并行（= Rust `Chat::parallel_tools`）。"""
-    def json(self, on: bool = ...) -> Chat:
-        """这条链**每一回合**都要合法 JSON（`response_format: json_object`）。
-
-        只**要求**不**解析**：答复仍是 `str`（要 `T` 用 `llm.json(..)` 或自己 `json.loads`）。
-        """
-    def until(self, cond: str | Callable[[str], bool]) -> Chat:
-        """重复最后一步，直到命中。`str` = **子串匹配**本轮答复；`callable(last) -> bool` = 自定义。
-
-        必须配 `.max_turns(n)`（否则一定死循环）。判据跑在 Rust 的循环里，但执行的是 Python 代码
-        ——所以照样能读盘（jsonl / 计数）。
-        """
-    def max_turns(self, n: int) -> Chat: ...
-    def on_turn(self, f: Callable[[int, str], Any]) -> Chat: ...
+    def max_turns(self, n: int) -> Chat:
+        """最多跑几个回合（全局上限；含 `then` 的链**必须**配它）。"""
+    def on_turn(self, f: Callable[[int, int, str], Any]) -> Chat:
+        """每轮钩子：`f(index, stage_index, answer)`（两个 index 都 0 起）。"""
     def run(self) -> Coroutine[Any, Any, dict[str, Any]]: ...
     def __await__(self) -> Any: ...
 
@@ -593,16 +589,6 @@ class Pie:
     def __init__(self, config: Config | None = ...) -> None: ...
     def model(self, id: str) -> Pie: ...
     def reasoning_effort(self, level: str) -> Pie: ...
-    def cache(self, kind: Literal["off", "storage", "session"] | str) -> Pie:
-        """本地缓存（同一请求第二次起直接读盘，不发请求）。
-
-        - `"off"`（默认）：不读不写；
-        - `"storage"`：`<数据根>/cache/llm/`，**跨会话共享**（重跑同一批最省钱）；
-        - `"session"`：`<会话目录>/cache/llm/`，**会话自包含**（删会话即清理）；没有会话的
-          `llm()` 调用与临时会话**不缓存**（它们没有可写的目录）；
-        - 其它字符串 = 目录路径（按批次隔离、或放内存盘）。
-        """
-
     def tools(self, tools: str | Registry) -> Pie: ...
     def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
     def steps(self) -> int: ...
@@ -696,16 +682,63 @@ class Pie:
         流式下 `timeout_seconds` 按“等不到数据”计（每来一块就重置），非流式后端是“算完才发”，
         高思考 + 长输出很容易撞满。要一次性拿全就 `p.stream(False)`。
         """
-    def tape(self, path: str) -> Pie: ...
-    def recording(self, path: str) -> Pie: ...
-    def llm(self) -> Llm: ...
+    def llm(
+        self,
+        messages: str | Sequence[Mapping[str, Any]],
+        options: LlmOptions | None = ...,
+    ) -> Coroutine[Any, Any, Completion]:
+        """**一次调用**（无会话、不发 system prompt、不跑工具循环）。
+
+        `messages` 吃 `str`（一条 user 消息）或 `[{role, content}, …]`；
+        `options` 是 `pie.LlmOptions`（按次覆盖）。返回 `pie.Completion`。
+        """
+
+    def json(
+        self,
+        messages: str | Sequence[Mapping[str, Any]],
+        options: LlmOptions | None = ...,
+    ) -> Coroutine[Any, Any, Any]:
+        """结构化输出：要 `json_object`，解析失败**重问一次**。"""
+
+    def choose(
+        self,
+        messages: str | Sequence[Mapping[str, Any]],
+        choices: Sequence[str],
+        options: LlmOptions | None = ...,
+    ) -> Coroutine[Any, Any, int]:
+        """多选一：返回选中项的下标（0 起）。"""
+
+    def judge(
+        self,
+        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        evidence: str | Mapping[str, Any],
+        *,
+        threshold: float = 0.5,
+        samples: int = 1,
+        max_evidence_chars: int = 12_000,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> Coroutine[Any, Any, Judgement]:
+        """按评分表给证据打分（异步）。判分失败不抛异常，结果里 `error` 非空。"""
+
+    def judge_sync(
+        self,
+        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+        evidence: str | Mapping[str, Any],
+        *,
+        threshold: float = 0.5,
+        samples: int = 1,
+        max_evidence_chars: int = 12_000,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> Judgement:
+        """`judge` 的同步版（内部 block_on）。"""
     def cancel(self) -> None: ...
 
     def cancelled(self) -> bool:
         """这一支是否已被取消（自己或上游的）——`while not p.cancelled():` 用。"""
 
     def usage(self) -> dict[str, Any]: ...
-    def hits(self) -> dict[str, int]: ...
 
 class Sample:
     """管线/扇出里的一行（= Rust `pie::Sample`，两边**同一个类型**）。
@@ -908,18 +941,16 @@ class Judgement:
     def to_dict(self) -> dict[str, Any]: ...
 
 class LlmOptions:
-    """一次调用的参数**袋**（给 `llm.options(..)` 用；链式 setter 返回新对象）。
-
-    Rust 侧没有对应类型 —— `Llm` 的旋钮就是它自己的字段；这个类只是把“攒一袋再一起套上去”
-    写得短一点，最终逐个落到 `Llm` 的 setter 上。
-    """
+    """一次调用的按次参数（= Rust `pie::LlmOptions`）；`None` = 跟随 `Pie` 的默认。"""
 
     def __init__(self) -> None: ...
     def model(self, id: str) -> "LlmOptions": ...
     def temperature(self, value: float) -> "LlmOptions": ...
     def max_tokens(self, n: int) -> "LlmOptions": ...
     def reasoning_effort(self, level: str) -> "LlmOptions": ...
-    def cache(self, kind: Literal["off", "storage", "session"] | str) -> "LlmOptions": ...
+    def response_format(self, kind: str) -> "LlmOptions":
+        """`"json"` / `"json_object"` = 要 JSON 格式；`"text"` = 默认。"""
+
 
 class Completion:
     """一次调用的**原始结果**（= Rust `pie::Completion`；`Llm.complete(..)` 回它）。
@@ -936,70 +967,6 @@ class Completion:
     usage: dict[str, Any]
 
     def as_dict(self) -> dict[str, Any]: ...
-
-class Llm:
-    """一次模型调用句柄；方法都返回**可 await** 的对象。"""
-
-    def model_id(self) -> str:
-        """这一句柄生效的模型 id（= Rust `Llm::model_id`）。"""
-    def options(self, opts: LlmOptions) -> Llm:
-        """把一袋参数套到句柄上（只覆盖 `LlmOptions` 里设过的字段）。"""
-    def model(self, id: str) -> Llm:
-        """换模型（= Rust `Llm::model`）：派生新句柄，可继续链。"""
-    def temperature(self, value: float) -> Llm:
-        """采样温度（= Rust `Llm::temperature`）。"""
-    def max_tokens(self, n: int) -> Llm:
-        """输出上限（= Rust `Llm::max_tokens`）。"""
-    def cache(self, kind: str) -> Llm:
-        """这一次的缓存策略（= Rust `Llm::cache`：`"off"` / `"storage"` / `"session"` / 目录）。"""
-    def reasoning_effort(self, level: str) -> Llm:
-        """改思考深度（= Rust `Llm::reasoning_effort`）。"""
-    def complete(
-        self,
-        messages: Sequence[Mapping[str, Any]],
-        tools: Sequence[Mapping[str, Any]] | None = ...,
-        response_format: Literal["text", "json_object"] = ...,
-    ) -> Coroutine[Any, Any, Completion]:
-        """完整控制的一次调用（= Rust `Llm::complete` / `complete_with`）：messages + OpenAI 形状的 tools。
-
-        旋钮（模型/温度/上限/缓存）都在句柄上：`await p.llm().temperature(0.0).max_tokens(64).complete(msgs)`；
-        `response_format="json_object"`（或 `"json"`）要 JSON **格式**但不解析 —— 要解析成 `T` 用 `llm.json(..)`。
-        **不跑工具循环**（拿到 `tool_calls` 后执行与否由你决定）；要工具循环用 `p.chat(..)`。
-        """
-    def text(self, prompt: str) -> Coroutine[Any, Any, str]: ...
-    def chat(self, messages: Sequence[Mapping[str, Any]]) -> Coroutine[Any, Any, str]: ...
-    def json(self, prompt: str) -> Coroutine[Any, Any, Any]: ...
-    def yes(self, question: str, context: str) -> Coroutine[Any, Any, bool]: ...
-    def choose(self, prompt: str, options: Sequence[str]) -> Coroutine[Any, Any, int]: ...
-    def judge(
-        self,
-        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
-        evidence: str | Mapping[str, Any],
-        *,
-        threshold: float = 0.5,
-        samples: int = 1,
-        max_evidence_chars: int = 12_000,
-        temperature: float = 0.0,
-        model: str | None = None,
-    ) -> Coroutine[Any, Any, Judgement]:
-        """按评分表给证据打分（异步）。
-
-        `spec` 吃三种：评分项 `dict`/`list`、文件路径（`.json`，或 Harbor 的 `judge.toml`）。
-        `evidence` 吃 `str`（= 回答）或 `{"task","answer","artifacts","excerpts","trace"}`。
-        判分失败不抛异常，结果里 `error` 非空。
-        """
-    def judge_sync(
-        self,
-        spec: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
-        evidence: str | Mapping[str, Any],
-        *,
-        threshold: float = 0.5,
-        samples: int = 1,
-        max_evidence_chars: int = 12_000,
-        temperature: float = 0.0,
-        model: str | None = None,
-    ) -> Judgement:
-        """`judge` 的同步版（给 rewardkit criterion / 普通脚本）：内部 block_on，期间释放 GIL。"""
 
 class ExactDeduper:
     """严格相等去重（key 默认取 JSON 的 `text` 字段）。"""

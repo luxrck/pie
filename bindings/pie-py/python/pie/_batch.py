@@ -14,7 +14,7 @@
     rows = await (
         pie.Pie().batch("prompts.jsonl", id="id")
            .concurrency(8)
-           .map(lambda p, s: p.llm().text(f"用一句话概括：{s.data['text']}"))
+           .map(lambda p, s: p.llm(f"用一句话概括：{s.data['text']}"))
            .dedup(pie.SimhashDeduper(hamming=10))
            .progress(pie.ProgressBar.basic())
            .collect()

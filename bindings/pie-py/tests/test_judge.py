@@ -19,14 +19,14 @@ import pytest
 
 @pytest.fixture()
 def llm(monkeypatch, tmp_path):
-    """一个不会联网的 `Llm`：评分表非法时 judge 在发请求前就返回。"""
+    """一个不会联网的 `Pie`：评分表非法时 judge 在发请求前就返回。"""
     monkeypatch.setenv("PIE_HOME", str(tmp_path / "pie"))
-    return pie.Pie().llm()
+    return pie.Pie()
 
 
-def test_judge_is_attached_to_llm() -> None:
-    assert hasattr(pie.Llm, "judge")
-    assert hasattr(pie.Llm, "judge_sync")
+def test_judge_is_attached_to_pie() -> None:
+    assert hasattr(pie.Pie, "judge")
+    assert hasattr(pie.Pie, "judge_sync")
     assert hasattr(pie, "Judgement")
 
 
@@ -89,7 +89,7 @@ def test_duplicate_ids_are_rejected(llm) -> None:
 def test_to_dict_shape(llm) -> None:
     judged = llm.judge_sync([], "answer")
     data = judged.to_dict()
-    assert set(data) >= {"score", "threshold", "criteria", "unjudged", "extra", "error", "cached"}
+    assert set(data) >= {"score", "threshold", "criteria", "unjudged", "extra", "error"}
     assert data["unjudged"] == []
     assert data["extra"] == []
 

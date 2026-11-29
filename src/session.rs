@@ -83,9 +83,13 @@ fn placeholder_assistant() -> Message {
 ///
 /// [`TurnInput::Retry`] **不写 user 消息**（历史里那条提问还在），只把失败留下的收尾消息
 /// 清掉重发——否则重试会把同一句话再说一遍，模型看到的是“用户又催了一次”。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum TurnInput<'a> {
     User(&'a str),
+    /// **原样追加**一批消息（`Chat::chat(Prompt::Messages([..]))` 与"注入历史"用）。
+    /// 只校验过"内部自洽"（见 `pie::validate_batch`）：尾部挂着未回应的 `tool_calls` 是合法的，
+    /// agent loop 会先把那批工具跑完再继续。
+    Messages(Vec<Message>),
     Retry,
 }
 
@@ -94,6 +98,12 @@ impl TurnInput<'_> {
     fn event_input(&self) -> String {
         match self {
             Self::User(text) => text.to_string(),
+            Self::Messages(msgs) => msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(Message::content_text)
+                .unwrap_or_default(),
             Self::Retry => String::new(),
         }
     }
@@ -138,7 +148,6 @@ pub struct Session {
     ///
     /// 放这儿而不是塞进 `LlmClient`：它不在 `crate::llm` 的职责里（那边只管一次真请求），
     /// 而「读回一份结果」需要 SDK 那套指纹与存储约定。
-    intercept: Option<std::sync::Arc<dyn crate::llm::ChatIntercept>>,
     /// 会话级工具状态（同一 Session 的所有工具调用共享；`repl` 的 IPython 子进程就挂这儿）。
     ///
     /// 类型住 `tools`（不搬过来）：它是 [`ToolCtx`] 的一部分（工具调用的第三个参数里就带着它），
@@ -740,19 +749,35 @@ impl Session {
 
     /// 追加一条用户消息（不含模型调用）。
     pub fn push_user(&mut self, text: &str) {
-        if self.title.is_none() {
-            self.title = first_line(text);
-            if let Some(t) = self.title.clone() {
-                // 自动命名也留痕（`auto: true`），这样 `-r` 的列表里名字不会随载入方式变化
-                self.log_append(crate::entry::Entry::Title {
-                    base: crate::entry::Base::new("", None),
-                    title: t,
-                    auto: true,
-                });
-            }
-        }
+        self.take_title(text);
         self.push_message(Message::user(text));
         self.turn_count += 1;
+    }
+
+    /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会动标题与轮数（`synthetic` 不算）。
+    fn push_messages(&mut self, messages: Vec<Message>) {
+        for m in messages {
+            if m.role == "user" && !m.synthetic {
+                self.take_title(&m.content_text());
+                self.turn_count += 1;
+            }
+            self.push_message(m);
+        }
+    }
+
+    /// 还没有标题时，用这句话的第一行命名（自动命名也留痕，`-r` 的列表里名字才不会漂）。
+    fn take_title(&mut self, text: &str) {
+        if self.title.is_some() {
+            return;
+        }
+        self.title = first_line(text);
+        if let Some(t) = self.title.clone() {
+            self.log_append(crate::entry::Entry::Title {
+                base: crate::entry::Base::new("", None),
+                title: t,
+                auto: true,
+            });
+        }
     }
 
     /// 把父的**前缀**装进来（`Pie::fork` 的内部实现，**不对外**）。
@@ -933,17 +958,6 @@ impl Session {
         self.registry = tools;
     }
 
-    /// 装一个模型调用中间层（tape 回放 / 本地缓存）：命中就不发请求。
-    ///
-    /// 由 SDK 的 `Pie` 在派生 `Session` / `Pie` 时注入；核心不关心它是什么。
-    pub fn intercept_with(
-        mut self,
-        intercept: std::sync::Arc<dyn crate::llm::ChatIntercept>,
-    ) -> Self {
-        self.intercept = Some(intercept);
-        self
-    }
-
     /// 拿一个**取消句柄**（`Cancel` 的克隆，内部共享同一个信号）——**在回合开始之前**取。
     ///
     /// 为什么需要这个接口：回合跑着时 `Session` 正被 `&mut` 借走，外部拿不到 `&Session` 去调
@@ -1016,6 +1030,25 @@ impl Session {
     ) -> Result<String, LlmError> {
         self.run_turn(
             TurnInput::User(input),
+            max_steps,
+            parallel_tools,
+            request_options,
+        )
+        .await
+    }
+
+    /// 追加一批消息后跑一个回合（SDK 的 `Chat` 用它投递策略步算出来的输入）。
+    ///
+    /// 与 [`Session::aturn`] 的区别只有"输入从哪来"：那边是一条 user 文本，这边是一批现成消息。
+    pub async fn aturn_messages(
+        &mut self,
+        messages: Vec<Message>,
+        max_steps: Option<usize>,
+        parallel_tools: Option<bool>,
+        request_options: RequestOptions<'_>,
+    ) -> Result<String, LlmError> {
+        self.run_turn(
+            TurnInput::Messages(messages),
             max_steps,
             parallel_tools,
             request_options,
@@ -1107,6 +1140,7 @@ impl Session {
         self.sanitize_history();
         match input {
             TurnInput::User(text) => self.push_user(text),
+            TurnInput::Messages(msgs) => self.push_messages(msgs),
             TurnInput::Retry => {
                 // 重试：**不新增提问**。失败留下的 `[请求失败] …` 已经由上面的
                 // `sanitize_history` 清掉了（它每轮都清尾部的本地记账消息）。
@@ -1183,6 +1217,25 @@ impl Session {
             let (_stats, mut events) = self.maybe_compact_tracked();
             send_compacted(&bus, &events);
             compacted.append(&mut events);
+
+            // 历史尾巴挂着**悬空的 tool_calls**（`-r` 断在工具执行中途 / 调用方注入的历史）
+            // → 先把这批工具跑完再问模型。不补的话下一个请求必 400（实测：
+            // `insufficient tool messages following…`）。
+            // ⚠ 这**真的会执行工具**（`bash` 会真跑），所以先打一条 warn 说明来历。
+            if let Some(calls) = self.pending_tool_calls() {
+                crate::log::warn(format!(
+                    "[warn] 历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
+                    calls.len()
+                ));
+                if self
+                    .run_tool_batch(&calls, use_parallel, &mut compacted)
+                    .await
+                {
+                    cancelled = true;
+                    break;
+                }
+                continue; // 回到顶部重新判水位 / 步数
+            }
 
             let specs = self.registry.tool_specs();
             let called = match self.model_call(&specs, &mut clock, request_options).await {
@@ -1312,50 +1365,10 @@ impl Session {
             }
 
             // —— 一批工具调用：并发（默认）或按模型返回顺序串行
-            let outcomes = self.tool_call(&tool_calls, use_parallel).await;
-            // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
-            // compaction 的 step 批次 / keep_last_steps 认定不受影响）
-            let mut interrupted = false;
-            // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
-            // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
-            let mut delivered: Vec<Delivered> = Vec::new();
-            for (call, outcome) in tool_calls.iter().zip(outcomes) {
-                let out = match outcome {
-                    Some(out) => out,
-                    // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
-                    // API 会拒）；结果事件已在 `tool_call` 里推过
-                    None => {
-                        interrupted = true;
-                        ToolOutput::text(CANCEL_TEXT).cancelled()
-                    }
-                };
-                let name = call.function.name.as_str();
-                // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
-                // （`file_id`）或内联 base64，`repl` 的画布图记进会话状态的 `repl.images`（落成 `custom` 条目）。
-                // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
-                let attachments = self.settle_output(call, &out).await;
-                delivered.extend(attachments);
-                // 工具自带落盘（bash / repl / pyplugin 超限）→ 消息**进历史前**就带上原文指针（工具级），
-                // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
-                // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
-                // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
-                let mut msg = Message::tool_result(&call.id, name, out.to_text());
-                // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
-                msg.status = Some(out.status);
-                if let Some(path) = &out.body.spill {
-                    compacted.push(context::CompactEvent::tool(name, path));
-                    msg.compaction = Some(Compaction::tool(path));
-                }
-                self.push_message(msg);
-            }
-            if !delivered.is_empty() {
-                // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
-                // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
-                self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
-                // 服务端每个请求最多 20 个文档块（重复引用同一 id 也算）→ 就地降级最老的，保持可发。
-                self.enforce_document_budget(false);
-            }
-            if interrupted {
+            if self
+                .run_tool_batch(&tool_calls, use_parallel, &mut compacted)
+                .await
+            {
                 cancelled = true;
                 break;
             }
@@ -1400,45 +1413,6 @@ impl Session {
             return Ok(None);
         }
         let bus = self.bus.clone();
-        // **中间层**（tape 回放 / 本地缓存）：命中就直接当这次模型回复——不联网、也不推增量
-        // （界面表现同非流式：`aturn` 会照常把正文落进历史并推 `answer` 事件）。
-        let tuned = self.intercept.as_ref().map(|i| {
-            let call = crate::llm::ModelCall {
-                model: &self.llm.model,
-                effort: match request_options {
-                    RequestOptions::ChatCompletions {
-                        reasoning_effort, ..
-                    } => reasoning_effort
-                        .and_then(crate::config::normalize_reasoning_effort)
-                        .or_else(|| self.llm.reasoning_effort()),
-                },
-                max_tokens: match request_options {
-                    RequestOptions::ChatCompletions { max_tokens, .. } => {
-                        max_tokens.or(self.llm.max_tokens())
-                    }
-                },
-                temperature: match request_options {
-                    RequestOptions::ChatCompletions { temperature, .. } => temperature,
-                },
-                json: matches!(
-                    request_options,
-                    RequestOptions::ChatCompletions {
-                        response_format: crate::llm::ResponseFormat::JsonObject,
-                        ..
-                    }
-                ),
-                messages: &self.messages,
-                // 临时会话不落盘 → 没有目录可给（`Cache::Session` 在那种情况下退化成不缓存）
-                session: self.durable.then_some(self.path.as_path()),
-            };
-            (i, call)
-        });
-        if let Some((intercept, call)) = &tuned
-            && let Some(hit) = intercept.lookup(call)
-        {
-            return Ok(Some(hit));
-        }
-
         // 流式与否交给 `complete` 自己定（它看 `request_options`）——这里只管把增量翻成事件；
         // 非流式时这个闭包压根不会被调用。
         let call = self.llm.complete(
@@ -1464,11 +1438,78 @@ impl Session {
             result = call => result,
             _ = cancel.cancelled() => return Ok(None),
         };
-        // 真请求成功 → 给中间层一次「写下来」的机会（缓存/录制）
-        if let (Some((intercept, meta)), Ok(result)) = (&tuned, &outcome) {
-            intercept.record(meta, result);
-        }
         outcome.map(Some)
+    }
+
+    /// 执行**一批** `tool_calls` 并把结果回填进历史（模型要的、或历史里悬空的，都走这条）。
+    ///
+    /// 返回 `true` = 这批里有被取消的调用（调用方据此收尾）。
+    ///
+    /// 抽出来的理由：除了"模型刚返回的那批"，`aturn` 开头还要处理**历史里悬空的**那批
+    /// （`-r` 断在工具执行中途 / `Chat::chat(Prompt::Messages([.. assistant(tool_calls)]))` 注入的）——
+    /// 不补执行的话，下一个请求必 400（实测：`insufficient tool messages following…`）。
+    async fn run_tool_batch(
+        &mut self,
+        tool_calls: &[ToolCall],
+        use_parallel: bool,
+        compacted: &mut Vec<context::CompactEvent>,
+    ) -> bool {
+        let outcomes = self.tool_call(tool_calls, use_parallel).await;
+        // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
+        // compaction 的 step 批次 / keep_last_steps 认定不受影响）
+        let mut interrupted = false;
+        // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
+        // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
+        let mut delivered: Vec<Delivered> = Vec::new();
+        for (call, outcome) in tool_calls.iter().zip(outcomes) {
+            let out = match outcome {
+                Some(out) => out,
+                // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
+                // API 会拒）；结果事件已在 `tool_call` 里推过
+                None => {
+                    interrupted = true;
+                    ToolOutput::text(CANCEL_TEXT).cancelled()
+                }
+            };
+            let name = call.function.name.as_str();
+            // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
+            // （`file_id`）或内联 base64，`repl` 的画布图记进会话状态的 `repl.images`（落成 `custom` 条目）。
+            // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
+            let attachments = self.settle_output(call, &out).await;
+            delivered.extend(attachments);
+            // 工具自带落盘（bash / repl / pyplugin 超限）→ 消息**进历史前**就带上原文指针（工具级），
+            // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
+            // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
+            // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
+            let mut msg = Message::tool_result(&call.id, name, out.to_text());
+            // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
+            msg.status = Some(out.status);
+            if let Some(path) = &out.body.spill {
+                compacted.push(context::CompactEvent::tool(name, path));
+                msg.compaction = Some(Compaction::tool(path));
+            }
+            self.push_message(msg);
+        }
+        if !delivered.is_empty() {
+            // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
+            // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
+            self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
+            // 服务端每个请求最多 20 个文档块（重复引用同一 id 也算）→ 就地降级最老的，保持可发。
+            self.enforce_document_budget(false);
+        }
+        interrupted
+    }
+
+    /// 历史尾巴上挂着的、还没被回应的那批 `tool_calls`（`None` = 没有）。
+    ///
+    /// 来源：`-r` 断在"模型要了工具、工具还没跑完"的中间态；或调用方注入的一段历史。
+    fn pending_tool_calls(&self) -> Option<Vec<ToolCall>> {
+        let last = self.messages.last()?;
+        if last.role != "assistant" {
+            return None;
+        }
+        let calls = last.tool_calls.as_ref()?;
+        (!calls.is_empty()).then(|| calls.clone())
     }
 
     /// 一批工具产出物的**会话侧收尾**：要送给模型的图 / 文档先上传（拿 `file_id`），`repl` 的画布图
@@ -2724,7 +2765,6 @@ impl Session {
             config: config.clone(),
             llm,
             registry,
-            intercept: None,
             state: state.clone(),
             compaction_events: Vec::new(),
             messages: vec![system_message(config)],

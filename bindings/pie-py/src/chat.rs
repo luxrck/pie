@@ -13,12 +13,10 @@ use pie::Pie;
 enum Step {
     Text(String),
     Then(Py<PyAny>),
-    Until(Py<PyAny>),
     MaxTurns(usize),
     OnTurn(Py<PyAny>),
     MaxSteps(usize),
     ParallelTools(bool),
-    Json(bool),
     Tools(pie::tools::Registry),
 }
 
@@ -30,10 +28,8 @@ impl Step {
             Step::MaxTurns(n) => Step::MaxTurns(*n),
             Step::MaxSteps(n) => Step::MaxSteps(*n),
             Step::ParallelTools(on) => Step::ParallelTools(*on),
-            Step::Json(on) => Step::Json(*on),
             Step::Tools(reg) => Step::Tools(reg.clone()),
             Step::Then(cb) => Step::Then(cb.clone_ref(py)),
-            Step::Until(cb) => Step::Until(cb.clone_ref(py)),
             Step::OnTurn(cb) => Step::OnTurn(cb.clone_ref(py)),
         }
     }
@@ -103,35 +99,28 @@ impl PyChat {
                 Step::MaxTurns(n) => chat.max_turns(n),
                 Step::MaxSteps(n) => chat.max_steps(n),
                 Step::ParallelTools(on) => chat.parallel_tools(on),
-                Step::Json(on) => chat.json(on),
                 Step::Tools(reg) => chat.tools(reg),
-                Step::Then(cb) => chat.then(move |prev: &str| {
-                    Python::attach(|py| {
-                        cb.call1(py, (prev,))
-                            .ok()
-                            .and_then(|v| v.extract::<String>(py).ok())
-                            .unwrap_or_default()
-                    })
-                }),
-                // Python 侧仍只给“本轮答复”（`Round` 是 Rust 的视图，不透到 Python）。
-                // `until("子串")` 也支持：传 `str` 就是子串匹配，传 callable 就调用。
-                Step::Until(cb) => {
-                    let needle = Python::attach(|py| cb.extract::<String>(py).ok());
-                    match needle {
-                        Some(needle) => chat.until(needle),
-                        None => chat.until(move |r: pie::Round| {
-                            Python::attach(|py| {
-                                cb.call1(py, (r.last,))
-                                    .ok()
-                                    .and_then(|v| v.extract::<bool>(py).ok())
-                                    .unwrap_or(false)
-                            })
-                        }),
+                // 回调 `(index, stage_index, answer, messages) -> str | None`；
+                // 返回 None = 这一段结束（Rust 的 `then` 语义）
+                Step::Then(cb) => chat.then(move |_pie: pie::Pie, r: pie::Round| {
+                    let cb = Python::attach(|py| cb.clone_ref(py));
+                    async move {
+                        Python::attach(|py| {
+                            let msgs = crate::to_py(py, &r.messages).ok();
+                            let got = cb
+                                .call1(py, (r.index, r.stage_index, r.answer.clone(), msgs))
+                                .ok()?;
+                            if got.is_none(py) {
+                                return None;
+                            }
+                            got.extract::<String>(py).ok()
+                        })
                     }
-                }
+                }),
+                // `on_turn(index, stage_index, answer)`
                 Step::OnTurn(cb) => chat.on_turn(move |r: &pie::Round| {
                     Python::attach(|py| {
-                        let _ = cb.call1(py, (r.round, r.last.clone()));
+                        let _ = cb.call1(py, (r.index, r.stage_index, r.answer.clone()));
                     });
                 }),
             };
@@ -158,15 +147,12 @@ impl PyChat {
         slf
     }
 
-    /// 下一句由上一轮答复算出来（`lambda prev: str`）。
+    /// 入队**一段策略**（= Rust `Chat::then`）：回调 `(index, stage_index, answer, messages)`，
+    /// 返回一句 `str` 就注入成下一条 user 消息继续跑，返回 `None` = 这一段结束。
+    ///
+    /// 这一段是**循环体** → 必须配 `max_turns(n)`（否则报 `Args`）。
     fn then(mut slf: PyRefMut<'_, Self>, f: Py<PyAny>) -> PyRefMut<'_, Self> {
         slf.steps.push(Step::Then(f));
-        slf
-    }
-
-    /// 每轮后判定：真 → 提前结束整条链。
-    fn until(mut slf: PyRefMut<'_, Self>, f: Py<PyAny>) -> PyRefMut<'_, Self> {
-        slf.steps.push(Step::Until(f));
         slf
     }
 
@@ -201,16 +187,7 @@ impl PyChat {
         slf
     }
 
-    /// 这条链**每一回合**都要合法 JSON（`response_format: json_object`）。
-    ///
-    /// 只**要求**不**解析**：答复仍是 `str`（要 `T` 用 `llm.json(..)` 或自己 `json.loads`）。
-    #[pyo3(signature = (on=true))]
-    fn json(mut slf: PyRefMut<'_, Self>, on: bool) -> PyRefMut<'_, Self> {
-        slf.steps.push(Step::Json(on));
-        slf
-    }
-
-    /// 每轮钩子（`lambda i, text: None`），副作用用。
+    /// 每轮钩子：`lambda index, stage_index, answer: None`（副作用用）。
     fn on_turn(mut slf: PyRefMut<'_, Self>, f: Py<PyAny>) -> PyRefMut<'_, Self> {
         slf.steps.push(Step::OnTurn(f));
         slf

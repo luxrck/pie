@@ -1,8 +1,8 @@
 //! 按 rubric（评分表）给「回答 + 证据」打分。
 //!
-//! 位置放在核心库（不是绑定侧）：判分要用的东西——请求、重试、**prompt 级缓存 / tape**、
-//! 取消、usage 记账、`json_object` 与「容错解析」——全在 [`Llm`] 里；写 Python 只会在
-//! Rust→Python→Rust 之间来回绕，还把缓存和记账丢掉。
+//! 位置放在核心库（不是绑定侧）：判分要用的东西——请求、重试、取消、usage 记账、
+//! `json_object` 与「容错解析」——全在 [`Pie`] 里（入口是 [`Pie::judge`]）；写 Python 只会在
+//! Rust→Python→Rust 之间来回绕，还把记账丢掉。
 //!
 //! 三件事分开：
 //!
@@ -19,12 +19,12 @@
 //!      「判了不过」和「没判成」（后者不该记成模型失败）。
 //!
 //! ```no_run
-//! # async fn demo(llm: &pie::Llm) -> pie::Judgement {
+//! # async fn demo(pie: &pie::Pie) -> pie::Judgement {
 //! use pie::judge::{Evidence, JudgeOptions, Rubric};
 //!
 //! let rubric = Rubric::load("tests/quality/rubric.json".as_ref()).unwrap();
 //! let ev = Evidence { answer: "已生成 PDF，桌面上有一份".into(), ..Default::default() };
-//! llm.judge(&rubric, &ev, JudgeOptions::default()).await
+//! pie.judge(&rubric, &ev, JudgeOptions::default()).await
 //! # }
 //! ```
 
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::Message;
-use crate::pie::{Llm, Prompt};
+use crate::pie::{LlmOptions, Pie, Prompt};
 use crate::{Error, pie::Result};
 
 // ---------------------------------------------------------------- 评分项
@@ -484,8 +484,6 @@ pub struct Judgement {
     pub extra: Vec<String>,
     /// 非空 = 没判成（基础设施问题，**不等于判了不过**）
     pub error: String,
-    /// 这次是否命中了 `Pie` 的 prompt 缓存/tape
-    pub cached: bool,
 }
 
 impl Judgement {
@@ -505,7 +503,6 @@ impl Judgement {
             unjudged: Vec::new(),
             extra: Vec::new(),
             error: reason.into(),
-            cached: false,
         }
     }
 }
@@ -539,7 +536,7 @@ impl Default for JudgeOptions {
 
 // ---------------------------------------------------------------- 入口
 
-impl Llm {
+impl Pie {
     /// 按评分表给证据打分。
     ///
     /// 失败不返回 `Err`（[`Judgement::error`] 非空），因为判分侧的调用者（例如 rewardkit
@@ -553,20 +550,20 @@ impl Llm {
         if let Err(e) = rubric.validate() {
             return Judgement::failed(format!("评分表不合法：{e}"), opts.threshold);
         }
-        let llm = match &opts.model {
-            Some(model) => self.model(model.clone()),
-            None => self.clone(),
+        let options = LlmOptions {
+            model: opts.model.clone(),
+            temperature: Some(opts.temperature),
+            ..Default::default()
         };
         let messages = build_messages(rubric, evidence, opts.max_evidence_chars);
         let samples = opts.samples.max(1);
-        let cache_before = llm.cache_hits();
 
         let mut replies: Vec<Reply> = Vec::with_capacity(samples);
         let mut last_error = String::new();
         let mut pending: Vec<Message> = messages;
 
         for _ in 0..samples {
-            match ask_once(&llm, &pending, opts.temperature).await {
+            match ask_once(self, &pending, &options).await {
                 Ok(reply) => replies.push(reply),
                 Err(e) => last_error = e.to_string(),
             }
@@ -576,7 +573,6 @@ impl Llm {
 
         if replies.is_empty() {
             return Judgement {
-                cached: false,
                 error: if last_error.is_empty() {
                     "所有采样都失败".to_string()
                 } else {
@@ -586,16 +582,13 @@ impl Llm {
             };
         }
 
-        let mut judgement = merge(rubric, &replies, opts.threshold);
-        judgement.cached = llm.cache_hits() > cache_before;
-        judgement
+        merge(rubric, &replies, opts.threshold)
     }
 }
 
-async fn ask_once(llm: &Llm, messages: &[Message], temperature: f32) -> Result<Reply> {
-    // `Llm::json::<T>` 自己就带“解析失败 → 把错因带回去重问一次”，这里不用再手搓一遍
-    llm.temperature(temperature)
-        .json::<Reply>(Prompt::Messages(messages.to_vec()))
+async fn ask_once(pie: &Pie, messages: &[Message], options: &LlmOptions) -> Result<Reply> {
+    // `Pie::json::<T>` 自己就带“解析失败 → 把错因带回去重问一次”，这里不用再手搓一遍
+    pie.json::<Reply>(Prompt::Messages(messages.to_vec()), options.clone())
         .await
 }
 
@@ -732,7 +725,6 @@ fn merge(rubric: &Rubric, replies: &[Reply], threshold: f64) -> Judgement {
         unjudged,
         extra,
         error: String::new(),
-        cached: false,
     }
 }
 

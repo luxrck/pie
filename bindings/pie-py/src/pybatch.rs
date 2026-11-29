@@ -183,16 +183,6 @@ impl PyStats {
     fn tokens_completion(&self) -> i64 {
         self.inner.tokens_completion
     }
-    /// 期间命中的缓存条数（`calls` 的子集）。
-    #[getter]
-    fn cache_hits(&self) -> u64 {
-        self.inner.cache_hits
-    }
-    /// 期间回放的 tape 条数（`calls` 的子集）。
-    #[getter]
-    fn tape_hits(&self) -> u64 {
-        self.inner.tape_hits
-    }
     #[getter]
     fn elapsed(&self) -> f64 {
         self.inner.elapsed.as_secs_f64()
@@ -217,8 +207,6 @@ impl PyStats {
         d.set_item("calls", self.inner.calls)?;
         d.set_item("tokens_prompt", self.inner.tokens_prompt)?;
         d.set_item("tokens_completion", self.inner.tokens_completion)?;
-        d.set_item("cache_hits", self.inner.cache_hits)?;
-        d.set_item("tape_hits", self.inner.tape_hits)?;
         d.set_item("elapsed", self.inner.elapsed.as_secs_f64())?;
         d.set_item("failures", self.failures(py)?)?;
         Ok(d.into_any().unbind())

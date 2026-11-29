@@ -217,19 +217,6 @@ def test_callback_gets_an_ephemeral_pie() -> None:
     assert len(seen) == 2
 
 
-def test_cache_session_lands_under_the_session_dir(tmp_path) -> None:
-    """`p.cache("session")`：缓存落在 `<会话目录>/cache/llm`，数据根下什么都不多。"""
-    import pie as _pie
-
-    root = tmp_path / "data"
-    p = _pie.Pie().at(tmp_path / "ws").cache("session")
-    assert p.session_dir(), "有落点"
-    # 没有会话的纯调用、临时会话：都没有可写的目录（看一眼不报错即可，真实落点由 Rust 单测钉住）
-    assert p.ephemeral().session_dir() is None
-    assert p.cache("storage").cache("off") is not None
-    assert not (root / "cache").exists()
-
-
 def test_progress_gets_a_total_and_paints_a_first_frame(tmp_path) -> None:
     """jsonl 源也给分母（路径源数一遍行数），而且**开跑就画一帧**（`0/N 0%`）。
 

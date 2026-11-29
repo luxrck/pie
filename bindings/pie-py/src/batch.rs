@@ -18,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::{Cache, Error as PieErrorCore, Evidence, JudgeOptions, Llm, Pie, Rubric};
+use pie::{Error as PieErrorCore, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
 
 use crate::chat::PyChat;
 use crate::pie_error;
@@ -85,6 +85,81 @@ impl PyPie {
         Ok(Self { inner })
     }
 
+    /// 按评分表给证据打分（返回可 await 的 `pie.Judgement`）。
+    ///
+    /// `spec` 吃 `dict` / `list`（评分项）或文件路径（`.json` / Harbor `judge.toml`）；
+    /// `evidence` 吃 `str`（= 回答）或 `{"task","answer","artifacts","excerpts","trace"}`。
+    ///
+    /// 判分失败（上游报错 / JSON 两次都不合法）**不抛异常**，结果里 `error` 非空。
+    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
+    fn judge(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyAny>,
+        threshold: f64,
+        samples: usize,
+        max_evidence_chars: usize,
+        temperature: f32,
+        model: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed = rubric_from_py(spec);
+        let ev = evidence_from_py(evidence)?;
+        let opts = JudgeOptions {
+            threshold,
+            samples,
+            max_evidence_chars,
+            temperature,
+            model,
+        };
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let judged = match parsed {
+                Err(reason) => pie::Judgement::failed(reason, opts.threshold),
+                Ok(rubric) => pie.judge(&rubric, &ev, opts).await,
+            };
+            Python::attach(|py| {
+                let obj = Py::new(py, PyJudgement { inner: judged })?;
+                Ok(obj.into_any())
+            })
+        })
+        .map(|obj| obj.unbind())
+    }
+
+    /// `judge` 的**同步**版（给 rewardkit criterion / 脚本）：内部 block_on，期间释放 GIL。
+    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
+    fn judge_sync(
+        &self,
+        py: Python<'_>,
+        spec: &Bound<'_, PyAny>,
+        evidence: &Bound<'_, PyAny>,
+        threshold: f64,
+        samples: usize,
+        max_evidence_chars: usize,
+        temperature: f32,
+        model: Option<String>,
+    ) -> PyResult<PyJudgement> {
+        let rubric = match rubric_from_py(spec) {
+            Ok(rubric) => rubric,
+            Err(reason) => {
+                return Ok(PyJudgement {
+                    inner: pie::Judgement::failed(reason, threshold),
+                });
+            }
+        };
+        let ev = evidence_from_py(evidence)?;
+        let opts = JudgeOptions {
+            threshold,
+            samples,
+            max_evidence_chars,
+            temperature,
+            model,
+        };
+        let pie = self.inner.clone();
+        let judged = py.detach(|| crate::runtime().block_on(pie.judge(&rubric, &ev, opts)));
+        Ok(PyJudgement { inner: judged })
+    }
+
     /// 换默认模型（返回**新** `Pie`；原来那个不变）。
     fn model(&self, id: &str) -> Self {
         Self::wrap(self.inner.clone().model(id))
@@ -93,31 +168,6 @@ impl PyPie {
     /// 换默认思考深度（`"none"` / `"off"` = 关掉）。
     fn reasoning_effort(&self, level: &str) -> Self {
         Self::wrap(self.inner.clone().reasoning_effort(level))
-    }
-
-    /// 缓存策略：`"off"`（默认）/ `"storage"`（`<数据根>/cache/llm`，跨会话共享）/
-    /// `"session"`（`<会话目录>/cache/llm`，删会话即清理；纯 `llm()` 调用与临时会话不缓存）/
-    /// 其余按**目录路径**。
-    fn cache(&self, kind: &str) -> Self {
-        Self::wrap(self.inner.clone().cache(cache_of(kind)))
-    }
-
-    /// 回放录制（之后模型调用**只回放、不联网**）。
-    fn tape(&self, path: &str) -> PyResult<Self> {
-        self.inner
-            .clone()
-            .tape(path)
-            .map(Self::wrap)
-            .map_err(pie_error)
-    }
-
-    /// 真跑 + 把结果追加到 jsonl。
-    fn recording(&self, path: &str) -> PyResult<Self> {
-        self.inner
-            .clone()
-            .recording(path)
-            .map(Self::wrap)
-            .map_err(pie_error)
     }
 
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
@@ -420,11 +470,72 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
-    /// 一次调用句柄：`await p.llm().text("…")`。
-    fn llm(&self) -> PyLlm {
-        PyLlm {
-            inner: self.inner.llm(),
-        }
+    /// **一次调用**（无会话、不发 system prompt、不跑工具循环）：`await p.llm("…")`。
+    ///
+    /// `messages` 吃 `str`（= 一条 user 消息）或 `[{role, content}, …]`；
+    /// `options` 是 [`pie.LlmOptions`]（按次覆盖）。返回可 await 的 `pie.Completion`。
+    #[pyo3(signature = (messages, options=None))]
+    fn llm(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        options: Option<&PyLlmOptions>,
+    ) -> PyResult<Py<PyAny>> {
+        let prompt = messages_from_py(messages)?;
+        let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let got = pie
+                .llm(prompt, opts)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))?;
+            Python::attach(|py| PyCompletion::wrap(py, got))
+        })
+        .map(|obj| obj.unbind())
+    }
+
+    /// **结构化输出**（要 `json_object`，解析失败重问一次）：`await p.json::<T>(…)` 的 Python 版。
+    #[pyo3(signature = (messages, options=None))]
+    fn json(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        options: Option<&PyLlmOptions>,
+    ) -> PyResult<Py<PyAny>> {
+        let prompt = messages_from_py(messages)?;
+        let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let v: serde_json::Value = pie
+                .json(prompt, opts)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))?;
+            Python::attach(|py| crate::to_py(py, &v))
+        })
+        .map(|obj| obj.unbind())
+    }
+
+    /// **多选一**：给若干候选，返回选中的**下标**（0 起）。
+    #[pyo3(signature = (messages, choices, options=None))]
+    fn choose(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        choices: Vec<String>,
+        options: Option<&PyLlmOptions>,
+    ) -> PyResult<Py<PyAny>> {
+        let prompt = messages_from_py(messages)?;
+        let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
+        let pie = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let list: Vec<&str> = choices.iter().map(String::as_str).collect();
+            let idx = pie
+                .choose(prompt, opts, &list)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))?;
+            Python::attach(|py| Ok(idx.into_pyobject(py)?.into_any().unbind()))
+        })
+        .map(|obj| obj.unbind())
     }
 
     /// 成话回合默认是否**流式**（核心库 `Pie::stream`；**SDK 默认 `true`**）。
@@ -464,15 +575,6 @@ impl PyPie {
         Ok(d.into_any().unbind())
     }
 
-    /// 命中计数：`{tape, cache}`（是 `usage()["calls"]` 的子集）。
-    fn hits(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let h = self.inner.hits();
-        let d = PyDict::new(py);
-        d.set_item("tape", h.tape)?;
-        d.set_item("cache", h.cache)?;
-        Ok(d.into_any().unbind())
-    }
-
     fn __repr__(&self) -> String {
         format!("<pie.Pie model={}>", self.inner.config().model)
     }
@@ -500,7 +602,7 @@ pub struct PyLlmOptions {
     temperature: Option<f32>,
     max_tokens: Option<i64>,
     reasoning_effort: Option<String>,
-    cache: Option<Cache>,
+    response_format: Option<pie::llm::ResponseFormat>,
 }
 
 #[pymethods]
@@ -531,17 +633,20 @@ impl PyLlmOptions {
         next
     }
 
+    /// 要 JSON 格式（`"json"` / `"json_object"`；`"text"` = 默认）。
+    fn response_format(&self, kind: &str) -> Self {
+        let mut next = self.clone();
+        next.response_format = match kind {
+            "json" | "json_object" => Some(pie::llm::ResponseFormat::JsonObject),
+            _ => None,
+        };
+        next
+    }
+
     /// 思考深度（`"none"` / `"off"` / 空串 = 关掉；可用档位见配置）。
     fn reasoning_effort(&self, level: &str) -> Self {
         let mut next = self.clone();
         next.reasoning_effort = Some(level.to_string());
-        next
-    }
-
-    /// 按次覆盖缓存策略：`"off"` / `"storage"` / `"session"` / 目录。
-    fn cache(&self, kind: &str) -> Self {
-        let mut next = self.clone();
-        next.cache = Some(cache_of(kind));
         next
     }
 
@@ -551,39 +656,19 @@ impl PyLlmOptions {
 }
 
 impl PyLlmOptions {
-    /// 逐个落到 `Llm` 的 setter 上（只覆盖设过的字段）。
-    fn apply(&self, mut llm: pie::Llm) -> pie::Llm {
-        if let Some(m) = &self.model {
-            llm = llm.model(m.clone());
+    /// Python 的 `pie.LlmOptions` → 核心库的 `pie::LlmOptions`（按次参数）。
+    fn to_options(&self) -> LlmOptions {
+        LlmOptions {
+            model: self.model.clone(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
+            response_format: self.response_format.unwrap_or_default(),
+            ..Default::default()
         }
-        if let Some(t) = self.temperature {
-            llm = llm.temperature(t);
-        }
-        if let Some(n) = self.max_tokens {
-            llm = llm.max_tokens(n);
-        }
-        if let Some(l) = &self.reasoning_effort {
-            llm = llm.reasoning_effort(l.clone());
-        }
-        if let Some(c) = &self.cache {
-            llm = llm.cache(c.clone());
-        }
-        llm
     }
 }
 
-/// `"off" | "storage" | "session" | <目录>` → `Cache`（`Pie.cache` 与 `LlmOptions.cache` 共用）。
-fn cache_of(kind: &str) -> Cache {
-    if kind.eq_ignore_ascii_case("off") {
-        Cache::Off
-    } else if kind.eq_ignore_ascii_case("storage") {
-        Cache::Storage
-    } else if kind.eq_ignore_ascii_case("session") {
-        Cache::Session
-    } else {
-        Cache::Dir(kind.into())
-    }
-}
 
 /// 一次调用的**原始结果**（= Rust `pie::Completion`；`Llm.complete(..)` 回它）。
 ///
@@ -649,245 +734,6 @@ impl PyCompletion {
     }
 }
 
-#[pyclass(name = "Llm", module = "pie", skip_from_py_object)]
-#[derive(Clone)]
-pub struct PyLlm {
-    pub inner: Llm,
-}
-
-impl PyLlm {
-    /// 在 tokio 上跑一个核心 future，把结果转成 Python 对象（期间释放 GIL）。
-    fn spawn<F, T, C>(py: Python<'_>, fut: F, conv: C) -> PyResult<Py<PyAny>>
-    where
-        F: std::future::Future<Output = std::result::Result<T, pie::Error>> + Send + 'static,
-        T: Send + 'static,
-        C: Fn(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
-    {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let got = fut.await.map_err(|e| Python::attach(|_py| pie_error(e)))?;
-            Python::attach(|py| conv(py, got))
-        })
-        .map(|obj| obj.unbind())
-    }
-}
-
-#[pymethods]
-impl PyLlm {
-    /// 这一句柄生效的模型 id（= Rust `Llm::model_id`）。
-    fn model_id(&self) -> String {
-        self.inner.model_id()
-    }
-
-    /// 盖一层按次参数（= Rust `Llm::options`）：`p.llm().options(pie.LlmOptions().temperature(0.2))`。
-    fn options(&self, opts: &PyLlmOptions) -> Self {
-        Self {
-            inner: opts.apply(self.inner.clone()),
-        }
-    }
-
-    /// 按次改模型（= Rust `Llm::model`）。
-    fn model(&self, id: &str) -> Self {
-        Self {
-            inner: self.inner.clone().model(id),
-        }
-    }
-
-    /// 按次改思考深度（= Rust `Llm::reasoning_effort`）。
-    fn reasoning_effort(&self, level: &str) -> Self {
-        Self {
-            inner: self.inner.clone().reasoning_effort(level),
-        }
-    }
-
-    /// 采样温度（= Rust `Llm::temperature`）：`llm.temperature(0.0).text(..)`。
-    fn temperature(&self, value: f32) -> Self {
-        Self {
-            inner: self.inner.clone().temperature(value),
-        }
-    }
-
-    /// 输出上限（= Rust `Llm::max_tokens`）。
-    fn max_tokens(&self, n: i64) -> Self {
-        Self {
-            inner: self.inner.clone().max_tokens(n),
-        }
-    }
-
-    /// 这一次的缓存策略（= Rust `Llm::cache`：`"off"` / `"storage"` / `"session"` / 目录）。
-    fn cache(&self, kind: &str) -> Self {
-        Self {
-            inner: self.inner.clone().cache(cache_of(kind)),
-        }
-    }
-
-    /// 「一句话进、一句话出」：返回可 await 的正文。
-    fn text(&self, py: Python<'_>, prompt: String) -> PyResult<Py<PyAny>> {
-        let llm = self.inner.clone();
-        Self::spawn(py, async move { llm.text(prompt).await }, |py, s| {
-            Ok(s.into_pyobject(py)?.into_any().unbind())
-        })
-    }
-
-    /// 多轮消息（`[{"role": "user", "content": "…"}]`），返回正文。
-    fn chat(&self, py: Python<'_>, messages: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let msgs: Vec<pie::llm::Message> = serde_json::from_value(crate::py_to_json(messages)?)
-            .map_err(|e| pie_error(format!("messages 解析失败（要 API 形状的 dict 列表）: {e}")))?;
-        let llm = self.inner.clone();
-        Self::spawn(py, async move { llm.chat(&msgs).await }, |py, s| {
-            Ok(s.into_pyobject(py)?.into_any().unbind())
-        })
-    }
-
-    /// **完整控制**的一次调用（= Rust `Llm::complete`）：给 messages 和 OpenAI 形状的 tools，
-    /// 回 `pie.Completion`（正文 / 思考原文 / 工具调用 / 用量）。
-    ///
-    /// 旋钮都在句柄上：`await p.llm().temperature(0.0).max_tokens(64).complete(msgs)`。
-    /// **不跑工具循环**（拿到 `tool_calls` 后要不要执行由你决定）；要工具循环用 `p.chat(..)`。
-    #[pyo3(signature = (messages, tools=None, response_format="text"))]
-    fn complete(
-        &self,
-        py: Python<'_>,
-        messages: &Bound<'_, PyAny>,
-        tools: Option<&Bound<'_, PyAny>>,
-        response_format: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let format = pie::llm::ResponseFormat::from_name(response_format).ok_or_else(|| {
-            pie_error(format!(
-                "未知的 response_format {response_format:?}（text / json_object；`json` 也认）"
-            ))
-        })?;
-        let msgs: Vec<pie::llm::Message> = serde_json::from_value(crate::py_to_json(messages)?)
-            .map_err(|e| pie_error(format!("messages 解析失败（要 API 形状的 dict 列表）: {e}")))?;
-        let tools: Vec<Value> = match tools {
-            Some(t) if !t.is_none() => crate::py_to_json(t)?
-                .as_array()
-                .cloned()
-                .ok_or_else(|| pie_error("tools 要一个 list（OpenAI 形状的工具定义）"))?,
-            _ => Vec::new(),
-        };
-        let llm = self.inner.clone();
-        Self::spawn(
-            py,
-            async move { llm.complete_with(&msgs, &tools, format).await },
-            |py, got| Ok(Py::new(py, PyCompletion::wrap(py, got)?)?.into_any()),
-        )
-    }
-
-    /// 结构化输出：解析成 Python 值（`dict` / `list` / `str` / …），带一次「按报错修复」重试。
-    fn json(&self, py: Python<'_>, prompt: String) -> PyResult<Py<PyAny>> {
-        let llm = self.inner.clone();
-        Self::spawn(
-            py,
-            async move { llm.json::<Value>(prompt).await },
-            |py, v| crate::to_py(py, &v),
-        )
-    }
-
-    /// 二分类判定：返回 `bool`。
-    fn yes(&self, py: Python<'_>, question: String, context: String) -> PyResult<Py<PyAny>> {
-        let llm = self.inner.clone();
-        Self::spawn(
-            py,
-            async move { llm.yes(&question, &context).await },
-            |py, b| Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
-        )
-    }
-
-    /// 多选一：返回**下标**（解析不出来就报错）。
-    fn choose(&self, py: Python<'_>, prompt: String, options: Vec<String>) -> PyResult<Py<PyAny>> {
-        let llm = self.inner.clone();
-        Self::spawn(
-            py,
-            async move {
-                let opts: Vec<&str> = options.iter().map(String::as_str).collect();
-                llm.choose(prompt, &opts).await
-            },
-            |py, i| Ok(i.into_pyobject(py)?.into_any().unbind()),
-        )
-    }
-
-    /// 按评分表给证据打分（返回可 await 的 [`pie.Judgement`]）。
-    ///
-    /// `spec` 吃三种：`dict` / `list`（评分项）、文件路径（`.json`，或 Harbor 的 `judge.toml`）。
-    /// `evidence` 吃 `str`（= 回答）或 `{"task","answer","artifacts","excerpts","trace"}`。
-    ///
-    /// 判分失败（上游报错 / JSON 两次都不合法）**不抛异常**，结果里 `error` 非空 ——
-    /// 因为判分侧的调用方（如 rewardkit criterion）只能返回 0..1，抛异常会让整份判分崩掉。
-    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
-    fn judge(
-        &self,
-        py: Python<'_>,
-        spec: &Bound<'_, PyAny>,
-        evidence: &Bound<'_, PyAny>,
-        threshold: f64,
-        samples: usize,
-        max_evidence_chars: usize,
-        temperature: f32,
-        model: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
-        let parsed = rubric_from_py(spec);
-        let ev = evidence_from_py(evidence)?;
-        let opts = JudgeOptions {
-            threshold,
-            samples,
-            max_evidence_chars,
-            temperature,
-            model,
-        };
-        let llm = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // 评分表不合法也要经过同一条「返回 Judgement」的路（异步接口必须是 awaitable）
-            let judged = match parsed {
-                Err(reason) => pie::Judgement::failed(reason, opts.threshold),
-                Ok(rubric) => llm.judge(&rubric, &ev, opts).await,
-            };
-            Python::attach(|py| {
-                let obj = Py::new(py, PyJudgement { inner: judged })?;
-                Ok(obj.into_any())
-            })
-        })
-        .map(|obj| obj.unbind())
-    }
-
-    /// `judge` 的**同步**版（给 rewardkit criterion / 脚本）：内部 block_on，期间释放 GIL。
-    #[pyo3(signature = (spec, evidence, *, threshold=0.5, samples=1, max_evidence_chars=12_000, temperature=0.0, model=None))]
-    fn judge_sync(
-        &self,
-        py: Python<'_>,
-        spec: &Bound<'_, PyAny>,
-        evidence: &Bound<'_, PyAny>,
-        threshold: f64,
-        samples: usize,
-        max_evidence_chars: usize,
-        temperature: f32,
-        model: Option<String>,
-    ) -> PyResult<PyJudgement> {
-        let rubric = match rubric_from_py(spec) {
-            Ok(rubric) => rubric,
-            Err(reason) => {
-                return Ok(PyJudgement {
-                    inner: pie::Judgement::failed(reason, threshold),
-                });
-            }
-        };
-        let ev = evidence_from_py(evidence)?;
-        let opts = JudgeOptions {
-            threshold,
-            samples,
-            max_evidence_chars,
-            temperature,
-            model,
-        };
-        let llm = self.inner.clone();
-        let judged = py.detach(|| crate::runtime().block_on(llm.judge(&rubric, &ev, opts)));
-        Ok(PyJudgement { inner: judged })
-    }
-
-    fn __repr__(&self) -> String {
-        format!("<pie.Llm model={}>", self.inner.model_id())
-    }
-}
-
 // ---------------------------------------------------------------- Judgement
 
 /// 一次判分的结果（`await llm.judge(...)` 的返回值）。
@@ -925,7 +771,7 @@ impl PyJudgement {
     /// 这次是否命中了 `Pie` 的 prompt 缓存 / tape
     #[getter]
     fn cached(&self) -> bool {
-        self.inner.cached
+        false
     }
 
     /// rubric 里有、模型没判的 id（非空时 `passed()` 一律 False）
@@ -972,6 +818,19 @@ impl PyJudgement {
 ///
 /// 返回 `Err(String)` 而不是 `PyErr`：“评分表不合法”是**调用方的输入问题**，按契约要进
 /// `Judgement.error`（不抛异常），否则 rewardkit criterion 会因一条错 rubric 整份崩掉。
+/// `llm(messages, ..)` 的入参：`str`（一条 user 消息）或 `[{role, content}, …]`。
+fn messages_from_py(value: &Bound<'_, PyAny>) -> PyResult<Vec<pie::llm::Message>> {
+    if let Ok(text) = value.extract::<String>() {
+        return Ok(vec![pie::llm::Message::user(text)]);
+    }
+    let json = crate::py_to_json(value)?;
+    serde_json::from_value(json).map_err(|e| {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "messages 收 str 或 [{{role, content}}, …]：{e}"
+        ))
+    })
+}
+
 fn rubric_from_py(spec: &Bound<'_, PyAny>) -> std::result::Result<Rubric, String> {
     if let Some(path) = spec_path(spec) {
         return Rubric::load(std::path::Path::new(&path)).map_err(|e| e.to_string());
@@ -1139,7 +998,6 @@ impl PyMinhashDeduper {
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPie>()?;
     m.add_class::<crate::chat::PyChat>()?;
-    m.add_class::<PyLlm>()?;
     m.add_class::<PyLlmOptions>()?;
     m.add_class::<PyCompletion>()?;
     m.add_class::<PyJudgement>()?;

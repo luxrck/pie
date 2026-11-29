@@ -1328,8 +1328,9 @@ def test_llm_complete_returns_completion(env):
     server.answer = "一段正文"
 
     async def run():
-        return await pie.Pie(config=cfg).llm().max_tokens(32).complete(
-            [{"role": "user", "content": "写点东西"}]
+        return await pie.Pie(config=cfg).llm(
+            [{"role": "user", "content": "写点东西"}],
+            pie.LlmOptions().max_tokens(32),
         )
 
     got = asyncio.run(run())
@@ -1344,48 +1345,37 @@ def test_llm_complete_returns_completion(env):
 
     # 显式要 JSON 格式（只要格式、不解析）→ 请求带 response_format
     async def as_json():
-        return await pie.Pie(config=cfg).llm().complete(
-            [{"role": "user", "content": "再来一次"}], response_format="json"
+        return await pie.Pie(config=cfg).llm(
+            [{"role": "user", "content": "再来一次"}],
+            pie.LlmOptions().response_format("json"),
         )
 
     asyncio.run(as_json())
     assert server.requests[-1]["response_format"] == {"type": "json_object"}, server.requests[-1]
 
-    # 未知取值要说人话
-    with pytest.raises(pie.PieError) as err:
-        asyncio.run(
-            pie.Pie(config=cfg).llm().complete(
-                [{"role": "user", "content": "x"}], response_format="yaml"
-            )
-        )
-    assert "response_format" in str(err.value)
+    # messages 形状不对要说人话
+    with pytest.raises(TypeError):
+        asyncio.run(pie.Pie(config=cfg).llm(123))
 
 
-def test_chat_json_sets_response_format_on_every_turn(env, tmp_path):
-    """`p.chat(..).json(True)`：链上每一回合的请求都带 `response_format=json_object`。"""
-    import asyncio
-
-    cfg, _, tools, server = env
-    server.answer = '{"ok": true}'
-    p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
-
-    async def run():
-        return await p.chat("给我 JSON").chat("再来一段").json(True)
-
-    out = asyncio.run(run())
-    assert out["text"] == '{"ok": true}'
-    bodies = [b for b in server.requests if b.get("messages")]
-    assert len(bodies) >= 2, "两句 = 两回合"
-    assert all(b.get("response_format") == {"type": "json_object"} for b in bodies), bodies
-
-
-def test_llm_options_bag_still_applies(env):
-    """`pie.LlmOptions` 现在是绑定侧的参数袋：`options(..)` 逐个落到句柄上。"""
+def test_llm_options_are_per_call(env):
+    """`pie.LlmOptions` 是按次参数（= Rust `pie::LlmOptions`）：给了就盖过 `Pie` 的默认。"""
     cfg, _, _, server = env
     server.answer = "ok"
     p = pie.Pie(config=cfg)
-    llm = p.llm().options(pie.LlmOptions().model("m2").max_tokens(8)).temperature(0.5)
-    assert llm.model_id() == "m2"
+
+    import asyncio
+
+    async def run():
+        return await p.llm(
+            "hi", pie.LlmOptions().model("m2").max_tokens(8).temperature(0.5)
+        )
+
+    asyncio.run(run())
+    body = server.requests[-1]
+    assert body["model"] == "m2", body
+    assert body["max_tokens"] == 8, body
+    assert body["temperature"] == 0.5, body
 
 
 def test_chat_tools_switches_for_the_following_steps_only(env, tmp_path):
