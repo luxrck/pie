@@ -676,6 +676,41 @@ impl Pie {
         self.fork_owned(&how.owned(), &key)
     }
 
+    /// 派生**一条有名字的**子会话（`children/<name>`）：团队里按名字寻址（`send("writer", ..)`）。
+    ///
+    /// `name` 只允许 `[A-Za-z0-9._-]`、1–64 字符；`children/<name>` 已经有会话 → `Error::Args`
+    /// （名字是身份，不能悄悄覆盖；要接着聊就自己去 `load` 那个目录）。
+    pub fn fork_named(&self, how: Inherit<'_>, name: &str) -> Result<Self> {
+        let key = crate::pie::sanitize_key(name);
+        if key.is_empty() || key.len() > 64 || key != name {
+            return Err(Error::Args(format!(
+                "子会话名字 {name:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
+            )));
+        }
+        if let Some(dir) = self.session_dir() {
+            let child = dir.join("children").join(&key);
+            // 两种"已被占用"：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork 的
+            // 还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
+            if child.join(crate::entry::FILE).exists() || crate::inbox::lookup(&child).is_some() {
+                return Err(Error::Args(format!(
+                    "children/{key} 已经有会话了；换个名字，或自己去 load 那个目录"
+                )));
+            }
+        }
+        self.fork_owned(&how.owned(), &key)
+    }
+
+    /// 等收件箱里来一条消息（或超时），**取走并返回**它。
+    ///
+    /// 给常驻成员用：`while let Some(m) = p.wait_input(120).await { p.chat(文本).await?; }`。
+    /// 取走之后这条消息**不在你的历史里** —— 要留痕就把它交给 [`Pie::chat`]（那就是这一轮的提问）。
+    /// 会话内部那条路不同：`aturn` 开头的 `drain_inbox` 会**自动**把收件箱转成 user 消息。
+    pub async fn wait_input(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
+        let inbox = self.with_session(|s| s.inbox_handle())?;
+        inbox.wait(timeout).await?;
+        inbox.take()
+    }
+
     /// 这条 `Pie` **有没有真建出会话**（懒建但没 chat 过 → `false`）。
     pub(crate) fn has_session(&self) -> bool {
         self.with_session(|_| ()).is_some()
@@ -5724,6 +5759,56 @@ mod tests {
             matches!(&got.source, Some(crate::inbox::Source { .. })),
             "来源要标成 agent：{:?}",
             got.source
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `fork_named` + `wait_input`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
+    #[tokio::test]
+    async fn fork_named_and_wait_input() {
+        let (url, _seen) = seq_endpoint(&["ok"]);
+        let dir = std::env::temp_dir().join(format!("pie-team-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lead = pie_at(&url, &dir).at(&dir.join("ws")).expect("lead");
+        let writer = lead
+            .fork_named(Inherit::None, "writer")
+            .expect("fork_named");
+        let name = writer
+            .session_dir()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .expect("子会话目录");
+        assert_eq!(name, "writer", "名字就是目录名（团队里按名字寻址）");
+
+        // 名字是身份：再 fork 同一个名字 → 明确报错，不悄悄覆盖
+        let e = match lead.fork_named(Inherit::None, "writer") {
+            Ok(_) => panic!("重名要被拒"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("已经有会话"), "{e}");
+
+        // 成员等活：没消息 → 超时返回 None
+        assert!(
+            writer
+                .wait_input(std::time::Duration::from_millis(50))
+                .await
+                .is_none(),
+            "空收件箱要超时"
+        );
+        // 派活 → 成员取走（**消费**），并带回来源
+        lead.send("writer", "写开头").expect("投递");
+        let got = writer
+            .wait_input(std::time::Duration::from_secs(2))
+            .await
+            .expect("收到");
+        assert_eq!(got.messages[0].content_text(), "写开头");
+        assert_eq!(got.from.session, "ws", "来源是父会话");
+        assert!(
+            writer
+                .wait_input(std::time::Duration::from_millis(50))
+                .await
+                .is_none(),
+            "取走之后收件箱空了"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

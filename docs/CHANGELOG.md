@@ -24,6 +24,24 @@
 验证：`cargo test` **543 lib**（+3：父→子在下一轮看到 / 子→父 / 危险形状被拒）+ 5 bin + 13 doc；
 绑定 `pytest` **92** 例（+1：send 端到端 + 三种报错）。
 
+## 2026-11-29（八）（`fork_named` / `wait_input` / `examples/team.py`）
+
+用户："写个 team.py 例子吧"。为了让例子真的能跑（成员自己等活，而不是父同步拽），补了两处：
+
+- **`Pie::fork_named(Inherit, name)`**（绑定 `p.fork(name=…)`）：子会话落在 `children/<name>`，
+  团队里按名字寻址（`send("writer", …)`）。名字只允许 `[A-Za-z0-9._-]`、1–64 字符；
+  **重名 → `Error::Args`**（名字是身份，不悄悄覆盖）。判"已占用"看两处：盘上有 `session.jsonl`
+  （上次跑过的）**或**进程内路由表里已经有（刚 fork 的还没落盘）。
+- **`Pie::wait_input(timeout)`**（绑定 `await p.wait_input(..)`）：等收件箱一条、**取走**并返回。
+  和会话内部那条路的分工：`aturn` 开头 `drain_inbox` 是**自动**把收件箱变成历史里的 user 消息；
+  `wait_input` 给常驻成员自己取（取走的不在历史里，交给 `chat` 才入历史）。
+- `examples/team.py`：lead + 常驻成员（`writer` / `reviewer` / `runner`），成员循环
+  `wait_input → chat → send("lead", …)`；lead 派活、等汇报、最后 `__quit__` 散会。
+  真端点跑通（两次：1 个任务 / 2 个任务，成员各自回话、汇报回到 lead）。
+
+验证：`cargo test` **544 lib**（+1：`fork_named` 重名被拒 / 空收件箱超时 / 取走后为空）++
+5 bin + 13 doc；绑定 `pytest` **93**（+1 同上，走真 asyncio）。
+
 ## 2026-11-29（七）（`Chat.then` 收 async 回调；`Round` 口径对齐；goal/round-driver 示例）
 
 用户问"能不能用 `chat.then` + 异步函数模拟 user_agent 做 goal + round-driver"。查出来三处挡路：

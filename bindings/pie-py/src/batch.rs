@@ -394,8 +394,14 @@ impl PyPie {
 
     /// 派生**一条独立对话**（子任务用）：`mode="none"`（默认，空上下文）/ `"forked"`（带父历史）/
     /// `"brief"`（把 `brief=` 的经验包拼进 system prompt）。`"isolated"` 是 `"none"` 的旧名。
-    #[pyo3(signature = (mode=None, brief=None))]
-    fn fork(&self, mode: Option<&str>, brief: Option<String>) -> PyResult<Self> {
+    /// `name=` 给子会话起名字（`children/<name>`），团队里按名字寻址（`send("writer", ..)`）。
+    #[pyo3(signature = (mode=None, brief=None, name=None))]
+    fn fork(
+        &self,
+        mode: Option<&str>,
+        brief: Option<String>,
+        name: Option<&str>,
+    ) -> PyResult<Self> {
         let how = match mode.unwrap_or("none") {
             "none" | "isolated" => pie::Inherit::None,
             "forked" => pie::Inherit::Forked,
@@ -404,9 +410,7 @@ impl PyPie {
                     brief.ok_or_else(|| pie_error("mode=\"brief\" 需要 brief=…（经验包正文）"))?;
                 // 生命周期：Brief 得活到 fork 调用结束，所以先落到局部
                 let b = pie::Brief::new(text);
-                return self
-                    .inner
-                    .fork(pie::Inherit::Brief(&b))
+                return fork_with(&self.inner, name, pie::Inherit::Brief(&b))
                     .map(Self::wrap)
                     .map_err(pie_error);
             }
@@ -416,7 +420,39 @@ impl PyPie {
                 )));
             }
         };
-        self.inner.fork(how).map(Self::wrap).map_err(pie_error)
+        fork_with(&self.inner, name, how)
+            .map(Self::wrap)
+            .map_err(pie_error)
+    }
+
+    /// 等收件箱来一条（或超时），返回 `{id, from: {session, name}, messages: [...]}`；超时 → `None`。
+    ///
+    /// **取走后不在历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
+    /// ⚠ 必须 `await`（返回 future；和 `aturn` 一样要求处于运行中的 asyncio loop）。
+    #[cfg(feature = "asyncio")]
+    #[pyo3(signature = (timeout=120.0))]
+    fn wait_input(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
+        let inner = self.inner.clone();
+        let secs = timeout.max(0.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let got = inner
+                .wait_input(std::time::Duration::from_secs_f64(secs))
+                .await;
+            Python::attach(|py| match got {
+                None => Ok(py.None()),
+                Some(msg) => {
+                    let dict = pyo3::types::PyDict::new(py);
+                    dict.set_item("id", msg.id)?;
+                    let from = pyo3::types::PyDict::new(py);
+                    from.set_item("session", msg.from.session.clone())?;
+                    from.set_item("name", msg.from.name.clone())?;
+                    dict.set_item("from", from)?;
+                    dict.set_item("messages", crate::to_py(py, &msg.messages)?)?;
+                    Ok(dict.into())
+                }
+            })
+        })
+        .map(|obj| obj.unbind())
     }
 
     /// 从当前对话**蒸馏经验包**（`await p.brief(3000)` → `str`）。空对话 → 抛错。
@@ -1052,4 +1088,16 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySimhashDeduper>()?;
     m.add_class::<PyMinhashDeduper>()?;
     Ok(())
+}
+
+/// `fork` 的共用实现：`name` 给了就走 `fork_named`（有名子会话，团队里按名字寻址）。
+fn fork_with(
+    pie: &pie::Pie,
+    name: Option<&str>,
+    how: pie::Inherit<'_>,
+) -> Result<pie::Pie, pie::Error> {
+    match name {
+        Some(n) => pie.fork_named(how, n),
+        None => pie.fork(how),
+    }
 }

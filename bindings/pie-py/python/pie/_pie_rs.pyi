@@ -644,7 +644,24 @@ class Pie:
 
         **受理 ≠ 已生效**：目标在它下一个 apply point（每步开头）才会看到。
         """
-    def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
+    def fork(
+        self,
+        mode: str | None = ...,
+        brief: str | None = ...,
+        name: str | None = ...,
+    ) -> Pie:
+        """派生一条独立对话。
+
+        `mode`：`"none"`（默认，空上下文）/ `"forked"`（带父历史）/ `"brief"`（拼 `brief=` 经验包）。
+        `name`：给子会话起名字（`children/<name>`），团队里按名字寻址（`send("writer", ..)`）。
+        """
+
+    def wait_input(self, timeout: float = 120.0) -> Awaitable[dict[str, Any] | None]:
+        """等收件箱里来一条（或超时），返回 `{"id", "from": {"session", "name"}, "messages"}`。
+
+        **取走后不在你的历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
+        `None` = 超时（没人给你发东西）。
+        """
     def steps(self) -> int: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
         """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。

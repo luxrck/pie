@@ -1558,6 +1558,32 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
         parent.send("nobody", [{"role": "assistant", "content": "我改好了"}])
 
 
+def test_fork_named_and_wait_input(env, tmp_path):
+    """`fork(name=…)` + `await wait_input(..)`：成员自己等活，拿到后当作这一轮的提问。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "收到"
+    lead = pie.Pie(config=cfg).at(str(tmp_path / "ws")).tools(tools)
+    writer = lead.fork(name="writer")
+    assert writer.session_dir().rstrip("/").split("/")[-1] == "writer"
+
+    # 名字是身份：重名明确报错（不悄悄覆盖）
+    with pytest.raises(pie.PieError, match="已经有会话"):
+        lead.fork(name="writer")
+
+    async def flow():
+        assert await writer.wait_input(timeout=0.1) is None   # 空收件箱 → 超时
+        lead.send("writer", "写开头")
+        got = await writer.wait_input(timeout=2.0)
+        assert got is not None and got["messages"][0]["content"] == "写开头"
+        assert got["from"]["session"] == "ws", got["from"]
+        assert await writer.wait_input(timeout=0.1) is None   # 取走了
+        return await writer.chat("写开头")
+
+    assert asyncio.run(flow())["text"]
+
+
 def test_chat_then_accepts_an_async_callback(env, tmp_path):
     """`Chat.then` 的回调可以是 `async def`：协程会被 await 完再取返回值（goal/round-driver 的写法）。
 
