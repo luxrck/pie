@@ -688,35 +688,16 @@ impl Pie {
 
     /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）。
     ///
-    /// `to` 的解析顺序：① 相对当前会话树（`<根>/children/<to>`，再试自身 `children/<to>`）
-    /// ② 全局会话目录 `<数据根>/sessions/<to>` ③ 直接当路径。找不到 → `Error::Args`。
+    /// `to` 的解析顺序：① 相对当前会话树（`<根>/children/<to>`、自身 `children/<to>`、
+    /// 根的目录名或 `"lead"`）② 全局会话目录 `<数据根>/sessions/<to>` ③ 直接当路径。
     ///
-    /// `prompt` 只收 `system` / `user`（**最后一条必须是 user**，一次最多 8 条 / 32 KiB），
-    /// 且 **`system` 只有 agent 能发** —— 人想改人设请用 `chat(messages)`。
+    /// `prompt` 只收 `system` / `user`（**最后一条必须是 user**，一次最多 8 条 / 32 KiB）——
+    /// `assistant` / `tool` 一律拒（那是伪造对方说过的话 / 远程触发工具）。
     ///
     /// 返回收件箱 id：**受理 ≠ 已生效** —— 生效点是目标的下一个 apply point（每步开头）。
     pub fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
-        let from = self.sender_identity();
-        self.send_from(to, from, prompt)
-    }
-
-    /// 同 [`Pie::send`]，但**显式指定发送方身份**（跨进程接入时用：人 / 别的客户端）。
-    pub fn send_from(
-        &self,
-        to: &str,
-        from: crate::inbox::Sender,
-        prompt: impl Into<Prompt>,
-    ) -> Result<u64> {
         let messages = prompt.into().into_messages();
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
-        if messages.iter().any(|m| m.role == "system")
-            && !matches!(from, crate::inbox::Sender::Agent { .. })
-        {
-            return Err(Error::Args(
-                "只有 agent 能给别的会话追加 system 消息（人要改人设请用自己的 `chat(..)`）"
-                    .to_string(),
-            ));
-        }
         let target = self.resolve_agent(to)?;
         if let Some(mine) = self.session_dir()
             && crate::inbox::normalize(&mine) == crate::inbox::normalize(&target)
@@ -725,9 +706,16 @@ impl Pie {
                 "不能 send 给自己（那是死循环的种子）".to_string(),
             ));
         }
-        let inbox = crate::inbox::lookup(&target).ok_or_else(|| Error::NoConv)?;
+        let id = self.session_id().ok_or(Error::NoConv)?;
+        let inbox = crate::inbox::lookup(&target).ok_or(Error::NoConv)?;
         inbox
-            .push(from, messages)
+            .push(
+                crate::inbox::Source {
+                    session: id.clone(),
+                    name: Some(id),
+                },
+                messages,
+            )
             .map_err(|e| Error::Args(e.to_string()))
     }
 
@@ -755,22 +743,6 @@ impl Pie {
                     "找不到 agent {to:?}：它不在这个进程里活着（或者名字/路径写错了）"
                 ))
             })
-    }
-
-    /// 这条 `Pie` 递话时的默认身份：**有会话 = 以这条 agent 的名义发言**；
-    /// 没会话（一次性 `pie "..."` 那种）算人。
-    ///
-    /// 人（TUI / 跨进程客户端）想让"用户本人"发声，就显式走
-    /// [`Pie::send_from`]`(Sender::Human, ..)` —— 那样才会计用户轮次、也才受
-    /// "人不能追加 system" 的限制。
-    fn sender_identity(&self) -> crate::inbox::Sender {
-        match self.session_id() {
-            Some(id) => crate::inbox::Sender::Agent {
-                session: id.clone(),
-                name: Some(id),
-            },
-            None => crate::inbox::Sender::Human,
-        }
     }
 
     /// 从**当前对话**蒸馏一份经验包（`.brief(..)` 的输入）。
@@ -5749,7 +5721,7 @@ mod tests {
             .find(|m| m.content_text() == "父说的话")
             .expect("子历史里应当有这句话");
         assert!(
-            matches!(&got.source, Some(crate::inbox::Sender::Agent { .. })),
+            matches!(&got.source, Some(crate::inbox::Source { .. })),
             "来源要标成 agent：{:?}",
             got.source
         );
@@ -5816,18 +5788,7 @@ mod tests {
             .to_string();
         assert!(e.contains("最后一条必须是 user"), "{e}");
 
-        // 人是不能追加 system 的（`send` 默认以 agent 身份发，所以这里显式用 Human）
-        let e = pie
-            .send_from(
-                "nobody",
-                crate::inbox::Sender::Human,
-                vec![Message::system("你是猫"), Message::user("喵")],
-            )
-            .expect_err("人不能发 system")
-            .to_string();
-        assert!(e.contains("只有 agent"), "{e}");
-
-        // agent 可以追加 system（这里只是过了策略，随后因"找不到目标"失败）
+        // `system` + `user` 是合法形状（过了校验，随后因"找不到目标"失败）
         let e = pie
             .send(
                 "nobody",
@@ -5835,7 +5796,7 @@ mod tests {
             )
             .expect_err("目标是编的")
             .to_string();
-        assert!(e.contains("找不到"), "agent 的 system 不该被策略拦：{e}");
+        assert!(e.contains("找不到"), "{e}");
 
         // assistant / tool 一律不收
         let e = pie

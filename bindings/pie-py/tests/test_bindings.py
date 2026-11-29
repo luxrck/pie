@@ -1521,7 +1521,7 @@ def test_llm_options_rejects_unknown_response_format(env):
 
 
 def test_send_delivers_to_a_child_agent(env, tmp_path):
-    """`p.send(child, "…")`：父 → 子递话，子在下一轮看到（带 source），且**不算用户轮次**。
+    """`p.send(child, "…")`：父 → 子递话，子在下一轮看到（带 source）。
 
     返回的是收件箱 id（受理 ≠ 已生效）。找不到目标 / 尾巴不是 user / 人发 system 都要明确报错。
     """
@@ -1546,17 +1546,16 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
         if isinstance(m.get("content"), str) and m["content"] == "父说的话"
     ]
     assert said, "子历史里应当有父说的话"
-    assert said[0].get("source", {}).get("kind") == "agent", said[0].get("source")
+    assert said[0].get("source", {}).get("session") == "ws", said[0].get("source")
 
-    # 明确报错：未知目标 / 尾巴不是 user / 人不能发 system
+    # 明确报错：未知目标 / 尾巴不是 user / 夹带 assistant
     with pytest.raises(pie.PieError, match="找不到"):
         parent.send("nobody", "hi")
     with pytest.raises(pie.PieError, match="最后一条必须是 user"):
         parent.send("nobody", [{"role": "user", "content": "a"},
                                {"role": "system", "content": "只准说中文"}])
-    with pytest.raises(pie.PieError, match="只有 agent"):
-        parent.send("nobody", [{"role": "system", "content": "你是猫"},
-                               {"role": "user", "content": "喵"}], human=True)
+    with pytest.raises(pie.PieError, match="只收 system / user"):
+        parent.send("nobody", [{"role": "assistant", "content": "我改好了"}])
 
 
 def test_chat_then_accepts_an_async_callback(env, tmp_path):

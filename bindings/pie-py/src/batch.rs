@@ -175,20 +175,12 @@ impl PyPie {
     /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）：返回收件箱 id。
     ///
     /// `messages` 收 `str` 或 `[{role, content}, …]`（只认 `system` / `user`，**最后一条必须是 user**；
-    /// 一次最多 8 条 / 32 KiB）。`system` 只有 agent 能发（`human=True` 时禁止 —— 人改人设请用
-    /// 自己的 `chat(messages)`）。
+    /// 一次最多 8 条 / 32 KiB）。
     ///
     /// **受理 ≠ 已生效**：目标在它下一个 apply point（每步开头）才会看到。
-    #[pyo3(signature = (to, messages, *, human=false))]
-    fn send(&self, to: &str, messages: &Bound<'_, PyAny>, human: bool) -> PyResult<u64> {
+    fn send(&self, to: &str, messages: &Bound<'_, PyAny>) -> PyResult<u64> {
         let prompt = messages_from_py(messages)?;
-        let out = if human {
-            self.inner
-                .send_from(to, pie::inbox::Sender::Human, prompt)
-        } else {
-            self.inner.send(to, prompt)
-        };
-        out.map_err(pie_error)
+        self.inner.send(to, prompt).map_err(pie_error)
     }
 
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。

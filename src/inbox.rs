@@ -19,7 +19,7 @@
 //! [`Message::source`](crate::llm::Message)）；没 drain 就崩 = 丢（它还没生效，丢了是对的）。
 //!
 //! **一条消息 = 一批 `Message`**（`0..n` 条 `system` + `1..n` 条 `user`，**最后一条必须是 user**）。
-//! 为什么允许 `system`：那是"父给子追加一条规则"的正当需求；为什么不允许多的 `system` 收尾：
+//! 为什么允许 `system`：那是"父给子追加一条规则"的正当需求；为什么不允许 `system` 收尾：
 //! 那样这一批不构成"一次提问"，下一轮模型没有要回应的问题。**`assistant` / `tool` 一律不收**——
 //! 那是伪造对方说过的话 / 远程触发工具，两件事都不能由外部来做。
 //!
@@ -43,28 +43,17 @@ pub const MAX_BATCH_BYTES: usize = 32 * 1024;
 /// 一批最多几条（`system` + `user` 合计）。
 pub const MAX_BATCH_ITEMS: usize = 8;
 
-/// 这话是**谁**说的（落进 `Message.source`，只进会话文件、不进 API）。
+/// 这话是**哪个 agent** 说的（落进 `Message.source`，只进会话文件、不进 API）。
+///
+/// 只有一种发送方：**另一个 agent**。人想对会话说话就走会话自己的入口（TUI / `chat`），
+/// 不需要一条"以用户身份旁路投递"的通道 —— 那既有身份伪装的风险，也让 `turns` 口径变复杂。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Sender {
-    /// 用户本人（TUI / CLI / 跨进程的 `pie watch`）。
-    Human,
-    /// 另一个 agent（父 / 子 / 兄弟）。`name` 是它在 `children/` 里的名字（`agent-1` 之类）。
-    Agent {
-        session: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-    /// 外部客户端（跨进程接入的、暂时还分不清是人是 agent 的那种）。
-    External { client: String },
-}
-
-impl Sender {
-    /// 计不计"一轮"：只有**人**说的话算用户轮次；agent 之间互发不该把 `turns` 刷成天文数字
-    /// （`-r` 的列表、压缩水位都读它）。
-    pub fn counts_as_turn(&self) -> bool {
-        matches!(self, Sender::Human)
-    }
+pub struct Source {
+    /// 发送方的会话 id（目录名）。
+    pub session: String,
+    /// 它在 `children/` 里的名字（`agent-1` 之类）；没有就 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// 收件箱里的一条消息。
@@ -72,7 +61,7 @@ impl Sender {
 pub struct InboxMsg {
     /// 单调递增 id（投递方拿它做回执 / 去重）。
     pub id: u64,
-    pub from: Sender,
+    pub from: Source,
     /// `0..n` 条 `system` + `1..n` 条 `user`（最后一条必须是 `user`）。
     pub messages: Vec<crate::llm::Message>,
     /// 投递时刻（`config::now()`，仓里唯一的时钟出口）。
@@ -272,7 +261,7 @@ impl Inbox {
     /// 满了 / 空 / 过长 → **明确报错**，绝不静默丢（"以为送达了"是最坏的一种失败）。
     pub fn push(
         &self,
-        from: Sender,
+        from: Source,
         messages: Vec<crate::llm::Message>,
     ) -> Result<u64, InboxError> {
         validate(&messages)?;
@@ -352,6 +341,14 @@ mod tests {
         Inbox::new(4)
     }
 
+    /// 一个发送方（agent）。
+    fn src() -> Source {
+        Source {
+            session: "s1".into(),
+            name: Some("agent-1".into()),
+        }
+    }
+
     /// 一条 user 消息（测试里最常用的形状）。
     fn say(text: &str) -> Vec<crate::llm::Message> {
         vec![crate::llm::Message::user(text)]
@@ -362,10 +359,10 @@ mod tests {
     fn push_is_fifo_and_drain_empties() {
         let b = inbox();
         assert!(b.is_empty());
-        assert_eq!(b.push(Sender::Human, say("第一句")).unwrap(), 1);
+        assert_eq!(b.push(src(), say("第一句")).unwrap(), 1);
         assert_eq!(
             b.push(
-                Sender::Agent {
+                Source {
                     session: "s1".into(),
                     name: None,
                 },
@@ -380,7 +377,7 @@ mod tests {
             got.iter().map(|m| m.text()).collect::<Vec<_>>(),
             ["第一句".to_string(), "第二句".to_string()]
         );
-        assert!(matches!(got[1].from, Sender::Agent { .. }));
+        assert_eq!(got[1].from.session, "s1");
         assert!(b.is_empty());
     }
 
@@ -388,43 +385,26 @@ mod tests {
     #[test]
     fn full_queue_rejects_loudly() {
         let b = Inbox::new(2);
-        b.push(Sender::Human, say("a")).unwrap();
-        b.push(Sender::Human, say("b")).unwrap();
-        assert_eq!(
-            b.push(Sender::Human, say("c")),
-            Err(InboxError::Full { max: 2 })
-        );
+        b.push(src(), say("a")).unwrap();
+        b.push(src(), say("b")).unwrap();
+        assert_eq!(b.push(src(), say("c")), Err(InboxError::Full { max: 2 }));
         b.drain();
-        assert!(b.push(Sender::Human, say("c")).is_ok(), "取空之后又能收");
+        assert!(b.push(src(), say("c")).is_ok(), "取空之后又能收");
     }
 
     /// 空 / 过长也明确报错。
     #[test]
     fn empty_and_too_long_are_errors() {
         let b = inbox();
-        assert_eq!(b.push(Sender::Human, say("   ")), Err(InboxError::Empty));
+        assert_eq!(b.push(src(), say("   ")), Err(InboxError::Empty));
         let long = "x".repeat(MAX_BATCH_BYTES + 1);
         assert_eq!(
-            b.push(Sender::Human, say(&long)),
+            b.push(src(), say(&long)),
             Err(InboxError::TooLong {
                 limit: MAX_BATCH_BYTES
             })
         );
         assert!(b.is_empty(), "报错的那些一条都不该进队列");
-    }
-
-    /// 只有**人**说的话算用户轮次（agent 互发不该刷 `turns`）。
-    #[test]
-    fn only_human_messages_count_as_turns() {
-        assert!(Sender::Human.counts_as_turn());
-        assert!(
-            !Sender::Agent {
-                session: "s".into(),
-                name: Some("agent-1".into())
-            }
-            .counts_as_turn()
-        );
-        assert!(!Sender::External { client: "w".into() }.counts_as_turn());
     }
 
     /// `wait` 会在有货时立刻返回、超时返回 `None`，并且**不消费**。
@@ -436,7 +416,7 @@ mod tests {
         let b2 = b.clone();
         let producer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            b2.push(Sender::Human, say("来了")).unwrap();
+            b2.push(src(), say("来了")).unwrap();
         });
         let got = b.wait(Duration::from_secs(2)).await.expect("应当等到");
         assert_eq!(got.text(), "来了");

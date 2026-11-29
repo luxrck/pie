@@ -2951,22 +2951,14 @@ impl Session {
     /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
     ///
     /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
-    /// - **只有 [`Sender::Human`] 计入轮数**：agent 之间互发不该把 `turns` 刷成天文数字
-    ///   （`-r` 的列表、压缩水位都读它）；标题也只从人说的一句里取。
+    /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
+    ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
     fn drain_inbox(&mut self) {
         for msg in self.inbox.drain() {
             for mut m in msg.messages {
                 // 逐条标来源：`-r` 复盘才看得出"这句是 agent-1 说的"
                 m.source = Some(msg.from.clone());
-                let counts = msg.from.counts_as_turn() && m.role == "user";
-                if counts {
-                    let text = m.content_text();
-                    self.take_title(&text);
-                }
                 self.push_message(m);
-                if counts {
-                    self.turn_count += 1;
-                }
             }
         }
     }
@@ -3250,7 +3242,7 @@ mod tests {
         let before = s.messages.len();
         s.inbox
             .push(
-                crate::inbox::Sender::Agent {
+                crate::inbox::Source {
                     session: "parent".into(),
                     name: Some("agent-1".into()),
                 },
@@ -3267,28 +3259,13 @@ mod tests {
         assert_eq!(last.role, "user");
         assert_eq!(last.content_text(), "把那三个测试也补上");
         assert!(
-            matches!(&last.source, Some(crate::inbox::Sender::Agent { name, .. }) if name.as_deref() == Some("agent-1")),
+            matches!(&last.source, Some(crate::inbox::Source { name, .. }) if name.as_deref() == Some("agent-1")),
             "来源落进消息：{:?}",
             last.source
         );
         // agent 之间的话**不算用户轮次**（否则 turns 会被刷成天文数字）
         assert_eq!(s.turn_count, 0, "agent 消息不计轮次");
         assert!(s.title.is_none(), "标题也不该从 agent 的话里取");
-    }
-
-    /// 人说的一句**算**用户轮次，而且能当标题。
-    #[test]
-    fn human_inbox_messages_count_as_turns() {
-        let mut s = session();
-        s.inbox
-            .push(
-                crate::inbox::Sender::Human,
-                vec![Message::user("换成 dotnet 的那套")],
-            )
-            .expect("投递");
-        s.drain_inbox();
-        assert_eq!(s.turn_count, 1);
-        assert_eq!(s.title.as_deref(), Some("换成 dotnet 的那套"));
     }
 
     /// 投递方只需要一份句柄（`Arc` 克隆），不需要 `&mut Session`。
@@ -3298,8 +3275,9 @@ mod tests {
         let inbox = s.inbox_handle();
         inbox
             .push(
-                crate::inbox::Sender::External {
-                    client: "watch".into(),
+                crate::inbox::Source {
+                    session: "watch".into(),
+                    name: None,
                 },
                 vec![Message::user("跑偏了")],
             )
@@ -3316,7 +3294,7 @@ mod tests {
     #[test]
     fn source_is_local_only() {
         let mut msg = Message::user("hi");
-        msg.source = Some(crate::inbox::Sender::Agent {
+        msg.source = Some(crate::inbox::Source {
             session: "s".into(),
             name: None,
         });

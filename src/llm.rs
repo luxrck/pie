@@ -225,9 +225,9 @@ pub struct Message {
     /// `Some(..)` = 从**收件箱**进来的（另一个 agent / 跨进程客户端）。
     ///
     /// **只进会话文件、不进 API**（`to_api` 只挑它认识的字段），所以模型看不出来源 ——
-    /// 但 `-r` 复盘时能回答"这句到底是谁说的"，`turn_count` 也只数 [`Sender::Human`]。
+    /// 但 `-r` 复盘时能回答"这句是哪个 agent 说的"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<crate::inbox::Sender>,
+    pub source: Option<crate::inbox::Source>,
 }
 
 impl Message {
