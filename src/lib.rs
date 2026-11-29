@@ -36,6 +36,7 @@ pub mod dedup;
 pub mod entry;
 pub mod event;
 pub mod header;
+pub mod inbox;
 pub mod judge;
 pub mod ledger;
 pub mod llm;

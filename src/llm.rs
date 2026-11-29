@@ -221,6 +221,13 @@ pub struct Message {
     /// 产生这条回复的**思考深度**：同上，只进会话文件。`None` = 这次请求没开思考。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// 这条 **user** 消息是谁说的：`None` = 本地输入（用户亲手打的）；
+    /// `Some(..)` = 从**收件箱**进来的（另一个 agent / 跨进程客户端）。
+    ///
+    /// **只进会话文件、不进 API**（`to_api` 只挑它认识的字段），所以模型看不出来源 ——
+    /// 但 `-r` 复盘时能回答"这句到底是谁说的"，`turn_count` 也只数 [`Sender::Human`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::inbox::Sender>,
 }
 
 impl Message {
@@ -260,6 +267,19 @@ impl Message {
         Self {
             role: "user".into(),
             content: Some(Content::Text(text.into())),
+            ..Default::default()
+        }
+    }
+
+    /// 一条**从收件箱进来**的 user 消息：正文 + 来源（另一个 agent / 跨进程客户端）。
+    ///
+    /// 与 [`Message::user`] 的唯一区别就是 `source` —— 它让 `-r` 复盘能分清"谁说的"，
+    /// 也让 `turn_count` 不必把 agent 之间互发的话算成用户轮次。
+    pub fn user_from(msg: crate::inbox::InboxMsg) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(Content::Text(msg.text)),
+            source: Some(msg.from),
             ..Default::default()
         }
     }

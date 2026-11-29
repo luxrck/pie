@@ -150,6 +150,12 @@ pub struct Session {
     /// 而工具不该认识 `Session` —— 反过来依赖会把分层倒过来。会话只是**持有**它，
     /// 就像 `Config` / `Cancel` / `EventBus` 也都住在各自的模块里。
     pub state: std::sync::Arc<SessionState>,
+    /// **收件箱**：别的 agent / 跨进程客户端给这个会话递的话（见 [`crate::inbox`]）。
+    ///
+    /// 住在 `Arc` 里 → 锁外也能投递（`push` 不需要 `&mut Session`）；每步开头由
+    /// [`Session::drain_inbox`] 取走、变成带 `source` 的 user 消息。
+    /// **和 `Cancel` 分工**：`stop` / Esc 走 `Cancel`（立即），递话走这里（回合边界）。
+    pub inbox: crate::inbox::Inbox,
     /// 压缩事件流水（每条落盘成 `{kind, ts, path, hash, summary?}`，`kind` 就是类型标签；
     /// 旧会话里的键是 `raw_path` / `raw_hash`，靠 `CompactEvent` 的 serde alias 读回）。
     ///
@@ -1241,6 +1247,9 @@ impl Session {
             // 选在「每步开头」：上一批工具已回填完，历史里没有悬挂的 `tool_call`，
             // 此刻改配置 / 压缩都不会把发给 API 的序列弄乱。
             self.drain_actions();
+            // **递话**（另一个 agent / 外部客户端）：与 `drain_actions` 同一个 apply point ——
+            // 上一批工具已回填完，此刻插一条 user 不会把 tool_calls / tool 的配对弄乱。
+            self.drain_inbox();
             if let Some(max) = max_steps
                 && steps >= max
             {
@@ -2845,6 +2854,7 @@ impl Session {
             llm,
             registry,
             state: state.clone(),
+            inbox: crate::inbox::Inbox::default(),
             compaction_events: Vec::new(),
             messages: vec![system_message(config, None)],
             system_override: None,
@@ -2935,6 +2945,30 @@ impl Session {
     ///
     /// `pub(crate)`：`pyplugin` 的集成测试靠它把「真插件排的队」推到 apply point（那一端不许走
     /// `aturn` —— 测试里不能真发模型请求）。
+    /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
+    ///
+    /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
+    /// - **只有 [`Sender::Human`] 计入轮数**：agent 之间互发不该把 `turns` 刷成天文数字
+    ///   （`-r` 的列表、压缩水位都读它）；标题也只从人说的一句里取。
+    fn drain_inbox(&mut self) {
+        for msg in self.inbox.drain() {
+            let counts = msg.from.counts_as_turn();
+            let text = msg.text.clone();
+            if counts {
+                self.take_title(&text);
+            }
+            self.push_message(Message::user_from(msg));
+            if counts {
+                self.turn_count += 1;
+            }
+        }
+    }
+
+    /// 拿一份收件箱句柄（`Arc` 的克隆）：**投递方**用它，不需要 `&mut Session`。
+    pub fn inbox_handle(&self) -> crate::inbox::Inbox {
+        self.inbox.clone()
+    }
+
     pub(crate) fn drain_actions(&mut self) {
         for MethodCall { method, args } in self.actions.take() {
             match method.as_str() {
@@ -3198,6 +3232,94 @@ mod tests {
         assert!(err.to_string().contains("ephemeral"), "{err}");
 
         assert!(!s.path.exists(), "一圈下来不该在盘上留下任何东西");
+    }
+
+    // ---------------------------------------------------------------- 收件箱
+
+    /// 收件箱的消息在 apply point 变成历史里的 user 消息，并带上**来源**。
+    #[test]
+    fn inbox_messages_land_as_user_messages_with_source() {
+        let mut s = session();
+        let before = s.messages.len();
+        s.inbox
+            .push(
+                crate::inbox::Sender::Agent {
+                    session: "parent".into(),
+                    name: Some("agent-1".into()),
+                },
+                "把那三个测试也补上",
+            )
+            .expect("投递");
+        assert_eq!(s.inbox.len(), 1);
+
+        s.drain_inbox();
+
+        assert_eq!(s.inbox.len(), 0, "取走后收件箱空了");
+        assert_eq!(s.messages.len(), before + 1);
+        let last = s.messages.last().expect("有一条");
+        assert_eq!(last.role, "user");
+        assert_eq!(last.content_text(), "把那三个测试也补上");
+        assert!(
+            matches!(&last.source, Some(crate::inbox::Sender::Agent { name, .. }) if name.as_deref() == Some("agent-1")),
+            "来源落进消息：{:?}",
+            last.source
+        );
+        // agent 之间的话**不算用户轮次**（否则 turns 会被刷成天文数字）
+        assert_eq!(s.turn_count, 0, "agent 消息不计轮次");
+        assert!(s.title.is_none(), "标题也不该从 agent 的话里取");
+    }
+
+    /// 人说的一句**算**用户轮次，而且能当标题。
+    #[test]
+    fn human_inbox_messages_count_as_turns() {
+        let mut s = session();
+        s.inbox
+            .push(crate::inbox::Sender::Human, "换成 dotnet 的那套")
+            .expect("投递");
+        s.drain_inbox();
+        assert_eq!(s.turn_count, 1);
+        assert_eq!(s.title.as_deref(), Some("换成 dotnet 的那套"));
+    }
+
+    /// 投递方只需要一份句柄（`Arc` 克隆），不需要 `&mut Session`。
+    #[test]
+    fn inbox_handle_lets_outsiders_push_without_the_session() {
+        let mut s = session();
+        let inbox = s.inbox_handle();
+        inbox
+            .push(
+                crate::inbox::Sender::External {
+                    client: "watch".into(),
+                },
+                "跑偏了",
+            )
+            .expect("锁外投递");
+        assert_eq!(s.inbox.len(), 1, "句柄与字段是同一个队列");
+        s.drain_inbox();
+        assert_eq!(
+            s.messages.last().map(|m| m.content_text()),
+            Some("跑偏了".to_string())
+        );
+    }
+
+    /// `source` **不进 API**（模型看不出来源），但**进会话文件**（`-r` 复盘要看）。
+    #[test]
+    fn source_is_local_only() {
+        let msg = Message::user_from(crate::inbox::InboxMsg {
+            id: 1,
+            from: crate::inbox::Sender::Agent {
+                session: "s".into(),
+                name: None,
+            },
+            text: "hi".into(),
+            at: std::time::Duration::ZERO,
+        });
+        let api = msg.to_api();
+        assert!(api.get("source").is_none(), "请求体里不该有 source：{api}");
+        let line = serde_json::to_string(&msg).expect("序列化");
+        assert!(line.contains("\"source\""), "会话文件里要有 source：{line}");
+        let back: Message = serde_json::from_str(&line).expect("反序列化");
+        assert!(back.source.is_some(), "读回来还在");
     }
 
     // ---------------------------------------------------------------- system prompt 的改法

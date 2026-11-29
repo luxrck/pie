@@ -1,0 +1,309 @@
+//! 会话的**收件箱**：别的 agent / 人 / 外部客户端给这个会话递的话。
+//!
+//! 为什么单独一个类型（而不是 `Session` 上的一个 `Vec`）：
+//!
+//! - **投递发生在锁外**。会话跑回合时被 `&mut` 借走，同进程的父 agent、将来的跨进程
+//!   listener 都拿不到它 —— 所以队列要住在 `Arc` 里，`push` 不需要 `&mut Session`；
+//! - **要能唤醒**：常驻的 member 得能"等有货"（[`Inbox::wait`]），那需要一个 `Notify`；
+//! - **和 [`crate::action::Actions`] 对称**：那是"宿主改实例"的投递通道，这是"给模型递话"
+//!   的投递通道，两者都是"锁外排队、回合边界取走"。
+//!
+//! 时序（与 Esc 明确分开）：
+//!
+//! | 通道 | 何时生效 | 用途 |
+//! | --- | --- | --- |
+//! | [`crate::cancel::Cancel`] | **立即** | 停止 / Esc |
+//! | `Inbox` | **回合边界**（[`Session::drain_inbox`](crate::session::Session::drain_inbox)） | 递话 / steer / 追加任务 |
+//!
+//! 消息**不落盘**：一旦被 drain 就变成 `session.jsonl` 里的一条 user 消息（带
+//! [`Message::source`](crate::llm::Message)）；没 drain 就崩 = 丢（它还没生效，丢了是对的）。
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// 默认队列上限：满了 `push` 明确报错（**不静默丢**，也不无限涨）。
+pub const DEFAULT_INBOX_MAX: usize = 64;
+
+/// 单条消息的字节上限（16 KiB）：够一次纠偏，又不至于让外部客户端把整份日志塞进来。
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// 这话是**谁**说的（落进 `Message.source`，只进会话文件、不进 API）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sender {
+    /// 用户本人（TUI / CLI / 跨进程的 `pie watch`）。
+    Human,
+    /// 另一个 agent（父 / 子 / 兄弟）。`name` 是它在 `children/` 里的名字（`agent-1` 之类）。
+    Agent {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// 外部客户端（跨进程接入的、暂时还分不清是人是 agent 的那种）。
+    External { client: String },
+}
+
+impl Sender {
+    /// 计不计"一轮"：只有**人**说的话算用户轮次；agent 之间互发不该把 `turns` 刷成天文数字
+    /// （`-r` 的列表、压缩水位都读它）。
+    pub fn counts_as_turn(&self) -> bool {
+        matches!(self, Sender::Human)
+    }
+}
+
+/// 收件箱里的一条消息。
+#[derive(Clone, Debug)]
+pub struct InboxMsg {
+    /// 单调递增 id（投递方拿它做回执 / 去重）。
+    pub id: u64,
+    pub from: Sender,
+    pub text: String,
+    /// 投递时刻（`config::now()`，仓里唯一的时钟出口）。
+    pub at: Duration,
+}
+
+/// `push` 的失败语义（都是**明确错误**，不静默丢）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxError {
+    /// 队列满了（投递方该重试或放弃，而不是以为送达了）。
+    Full { max: usize },
+    /// 文本为空（只有空白）。
+    Empty,
+    /// 文本过长（超过 [`MAX_TEXT_BYTES`]）。
+    TooLong { limit: usize },
+}
+
+impl std::fmt::Display for InboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InboxError::Full { max } => write!(f, "收件箱已满（{max} 条）"),
+            InboxError::Empty => write!(f, "消息是空的"),
+            InboxError::TooLong { limit } => write!(f, "消息超过 {limit} 字节"),
+        }
+    }
+}
+
+impl std::error::Error for InboxError {}
+
+struct Inner {
+    queue: Mutex<VecDeque<InboxMsg>>,
+    /// 有货就 `notify_waiters`：常驻 member 的 `wait` 靠它。
+    notify: tokio::sync::Notify,
+    seq: AtomicU64,
+    max: usize,
+}
+
+/// 会话的收件箱（`Clone` 是**共享**语义：内部是 `Arc`）。
+#[derive(Clone)]
+pub struct Inbox {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox")
+            .field("len", &self.len())
+            .field("max", &self.inner.max)
+            .finish()
+    }
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Self::new(DEFAULT_INBOX_MAX)
+    }
+}
+
+impl Inbox {
+    pub fn new(max: usize) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                queue: Mutex::new(VecDeque::new()),
+                notify: tokio::sync::Notify::new(),
+                seq: AtomicU64::new(1),
+                max: max.max(1),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<InboxMsg>> {
+        self.inner.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 投递一条：返回 id（给投递方做回执）。
+    ///
+    /// 满了 / 空 / 过长 → **明确报错**，绝不静默丢（"以为送达了"是最坏的一种失败）。
+    pub fn push(&self, from: Sender, text: impl Into<String>) -> Result<u64, InboxError> {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return Err(InboxError::Empty);
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(InboxError::TooLong {
+                limit: MAX_TEXT_BYTES,
+            });
+        }
+        let id = {
+            let mut queue = self.lock();
+            if queue.len() >= self.inner.max {
+                return Err(InboxError::Full {
+                    max: self.inner.max,
+                });
+            }
+            let id = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+            queue.push_back(InboxMsg {
+                id,
+                from,
+                text,
+                at: crate::config::now(),
+            });
+            id
+        };
+        // 锁外唤醒：`notify_waiters` 只叫醒"此刻已在等"的人，正是我们要的语义
+        //（没人等就什么都不做；等的人醒来会自己再查一次队列）。
+        self.inner.notify.notify_waiters();
+        Ok(id)
+    }
+
+    /// 回合边界一次性取走（FIFO 顺序）。
+    pub fn drain(&self) -> Vec<InboxMsg> {
+        let mut queue = self.lock();
+        queue.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner.max
+    }
+
+    /// 等"有货"（或超时）。**只看不动**：消费仍走 [`Inbox::drain`]。
+    ///
+    /// 给常驻的 member 用（`while let Some(m) = inbox.wait(..) { … }`）。刻意不在这里消费：
+    /// 消费必须在**持有会话锁**的那一侧发生（转成历史消息），否则会出现"取走了但没入历史"。
+    pub async fn wait(&self, timeout: Duration) -> Option<InboxMsg> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(first) = self.lock().front() {
+                return Some(first.clone());
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            // 先注册再查一次：`notify_waiters` 不会留permits，所以"注册后复查"是必须的
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_empty() {
+                continue;
+            }
+            if tokio::time::timeout(left, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inbox() -> Inbox {
+        Inbox::new(4)
+    }
+
+    /// FIFO + id 单调 + `drain` 取空。
+    #[test]
+    fn push_is_fifo_and_drain_empties() {
+        let b = inbox();
+        assert!(b.is_empty());
+        assert_eq!(b.push(Sender::Human, "第一句").unwrap(), 1);
+        assert_eq!(
+            b.push(
+                Sender::Agent {
+                    session: "s1".into(),
+                    name: None
+                },
+                "第二句"
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(b.len(), 2);
+        let got = b.drain();
+        assert_eq!(
+            got.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["第一句", "第二句"]
+        );
+        assert!(matches!(got[1].from, Sender::Agent { .. }));
+        assert!(b.is_empty());
+    }
+
+    /// 满了明确报错（不静默丢）。
+    #[test]
+    fn full_queue_rejects_loudly() {
+        let b = Inbox::new(2);
+        b.push(Sender::Human, "a").unwrap();
+        b.push(Sender::Human, "b").unwrap();
+        assert_eq!(b.push(Sender::Human, "c"), Err(InboxError::Full { max: 2 }));
+        b.drain();
+        assert!(b.push(Sender::Human, "c").is_ok(), "取空之后又能收");
+    }
+
+    /// 空 / 过长也明确报错。
+    #[test]
+    fn empty_and_too_long_are_errors() {
+        let b = inbox();
+        assert_eq!(b.push(Sender::Human, "   "), Err(InboxError::Empty));
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert_eq!(
+            b.push(Sender::Human, long),
+            Err(InboxError::TooLong {
+                limit: MAX_TEXT_BYTES
+            })
+        );
+        assert!(b.is_empty(), "报错的那些一条都不该进队列");
+    }
+
+    /// 只有**人**说的话算用户轮次（agent 互发不该刷 `turns`）。
+    #[test]
+    fn only_human_messages_count_as_turns() {
+        assert!(Sender::Human.counts_as_turn());
+        assert!(
+            !Sender::Agent {
+                session: "s".into(),
+                name: Some("agent-1".into())
+            }
+            .counts_as_turn()
+        );
+        assert!(!Sender::External { client: "w".into() }.counts_as_turn());
+    }
+
+    /// `wait` 会在有货时立刻返回、超时返回 `None`，并且**不消费**。
+    #[tokio::test]
+    async fn wait_wakes_on_push_without_consuming() {
+        let b = inbox();
+        assert!(b.wait(Duration::from_millis(10)).await.is_none());
+
+        let b2 = b.clone();
+        let producer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            b2.push(Sender::Human, "来了").unwrap();
+        });
+        let got = b.wait(Duration::from_secs(2)).await.expect("应当等到");
+        assert_eq!(got.text, "来了");
+        assert_eq!(b.len(), 1, "`wait` 只看不动 —— 消费仍走 drain");
+        producer.await.unwrap();
+    }
+}
