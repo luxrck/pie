@@ -19,8 +19,12 @@
 `user_agent` 是 async（观察 → 判判据/预算 → 用 `p.llm` 合成"用户下一句"），
 `--resume` 接着上次轮次跑。对应 dsh 的 `goal` + `goal-round-driver`。
 
-验证：`cargo test` 532 lib + 5 bin + 13 doc；绑定 `pytest` **91** 例（+2：async 回调真的被 await、
-回调抛异常打 traceback 且链结束）。
+顺带钉死一条不变量：**链的第一步必须是 `chat(..)`**。`then` 的回调拿的是"刚跑完那一轮"的编号与
+答复，链首就 `then` 的话那条 round 是假的（index 0、answer 空）——现在一开始就 `Error::Args`
+（Python 绑定早就这么校验，Rust 侧补上）。
+
+验证：`cargo test` 533 lib（+1：链首不能是 then）+ 5 bin + 13 doc；绑定 `pytest` **91** 例
+（+2：async 回调真的被 await、回调抛异常打 traceback 且链结束）。
 
 ## 2026-11-29（六）（删 `S.tool_state`：钩子不读别人的账）
 

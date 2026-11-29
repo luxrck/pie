@@ -1255,7 +1255,14 @@ impl<'a> Chat<'a> {
         }
         if self.steps.is_empty() {
             return Err(Error::Args(
-                "chat：队列是空的（先 `.chat(..)` / `.then(..)`）".to_string(),
+                "chat：队列是空的（先 `.chat(..)`）".to_string(),
+            ));
+        }
+        // 第一步必须是 `chat(..)`：`then` 的回调拿的是"**刚跑完**那一轮"的编号与答复，
+        // 链首就 `then` 的话那条 round 是假的（index 0、answer 空）—— 一开始就报错，别让它跑起来。
+        if !matches!(self.steps.first(), Some(ChatStep::Send(_))) {
+            return Err(Error::Args(
+                "chat：第一步必须是 `.chat(..)`（`then` 只能接在已经跑过的回合后面）".to_string(),
             ));
         }
         // 链尾的 `.tools(..)`（后面没有回合步骤了）→ **当作整条链的工具集**。
@@ -5165,6 +5172,30 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 链首不能是 `then`：它拿的是"刚跑完那一轮"的编号与答复，没有过回合时那条是假的。
+    #[tokio::test]
+    async fn a_chain_must_start_with_chat() {
+        let (url, _seen) = seq_endpoint(&["A"]);
+        let dir = std::env::temp_dir().join(format!("pie-chat-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pie = pie_at(&url, &dir);
+
+        let ok = pie.chat("a").chat("b").max_turns(2).await.expect("正常链");
+        assert_eq!(ok.texts.len(), 2, "{:?}", ok.texts);
+        // 真·链首是 then
+        let err = Chat::new(pie.clone())
+            .then(|_, _r| async move { Some("x".to_string()) })
+            .max_turns(2)
+            .await
+            .expect_err("链首不能是 then");
+        assert!(
+            matches!(err, Error::Args(ref m) if m.contains("第一步必须是")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `then` 重复同一句（`Some` 里给常量）：每轮都追加一条 user，历史继续累积。
     #[tokio::test]
     async fn then_repeats_until_none() {
