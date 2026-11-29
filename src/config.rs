@@ -1079,6 +1079,12 @@ const DOC_DATA_MAX: i64 = 32 * 1024 * 1024;
 /// 在**反序列化之前**改 raw TOML：serde 会静默忽略未知的顶层键，不搬就等于把用户配的值丢掉。
 /// 新键优先（`[files]` 里显式写了就听新的）。
 fn migrate_legacy_files(raw: &mut toml::Table) {
+    // `vision` 已移除（2026-11）：图片送不送由 `[files] api` / `image_fallback` 决定
+    if raw.remove("vision").is_some() {
+        crate::log::warn(
+            "[warn] 配置里的 `vision` 已移除：图片投递改看 `[files] api` / `image_fallback`",
+        );
+    }
     let api = raw.remove("files_api");
     let ttl = raw.remove("files_ttl_days");
     if api.is_none() && ttl.is_none() {
@@ -1130,14 +1136,6 @@ pub struct Config {
     pub tui: TuiConfig,
     /// `[files]`：Files API（图片 + 文档上传）的全部配置。
     pub files: FilesConfig,
-    /// 模型是否支持**多模态输入**（把 read 到的图 / 插件截图直接送给模型）。
-    ///
-    /// 默认开（由模型名白名单猜改为显式开关：中转站上的多模态模型猜不到）。图片的投递路线：
-    /// `files.api` 上传 → 失败时看 `files.image_fallback`（回退内联 base64，有 `INLINE_MAX_BYTES` 上限）；
-    /// 没有 `files.api` 就只能内联（同样要 `image_fallback`）；都不满足 / `vision = false` → 完全不传图
-    /// （正文那句「已读取图片…」与头区的 `image` / `mime` / … 仍在）。
-    /// **文档不看它**：`vision` 是"吃不吃图"，文档的开关是 `files.purpose`。
-    pub vision: bool,
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
 
@@ -1176,7 +1174,7 @@ impl Default for Config {
             reserved_tokens: Some(128_000),
             context_window: 1024 * 1024,
             compaction: Some(CompactionConfig::default()),
-            timeout_seconds: 60.0,
+            timeout_seconds: 120.0,
             max_retries: 5,
             max_retry_delay_seconds: 3.0,
             theme: "catppuccin".to_string(),
@@ -1184,7 +1182,6 @@ impl Default for Config {
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
-            vision: true,
             parallel_tools: true,
             config_file: None,
             auto_compact_threshold: None,
@@ -1322,14 +1319,9 @@ impl Config {
         let read = out.entry("read".to_string()).or_default();
         read.entry("_max_image_bytes".to_string())
             .or_insert(toml::Value::Integer(image_cap));
-        // `vision = false` → `read` 读到图时**实话实说**（图不会随请求发出去）
-        read.entry("_vision".to_string())
-            .or_insert(toml::Value::Boolean(self.vision));
-        // 能不能真的上报件：配置开了 + 当前模型认 `file` 块（两者缺一，上传也白传）
+        // 能不能真的上报件：只看 `[files] api`（**不再按模型名猜**）
         read.entry("_files_api".to_string())
-            .or_insert(toml::Value::Boolean(
-                self.files.api && crate::llm::model_supports_files(&self.model),
-            ));
+            .or_insert(toml::Value::Boolean(self.files.api));
         // 文档投不投、怎么解析（`off` = 不投）
         read.entry("_document_purpose".to_string())
             .or_insert(toml::Value::String(self.files.purpose.as_str().to_string()));
@@ -1514,7 +1506,6 @@ impl Config {
             V::Boolean(self.files.image_fallback),
         );
         put("files", V::Table(files));
-        put("vision", V::Boolean(self.vision));
         put("parallel_tools", V::Boolean(self.parallel_tools));
         V::Table(t)
     }

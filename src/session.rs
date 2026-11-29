@@ -103,6 +103,14 @@ impl TurnInput<'_> {
 /// （超过就只留正文那行文本描述）。
 const INLINE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// 附件消息（`synthetic` user）的说明文字：`read` 的正文已经说过读到了什么，这里只交代来历。
+const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）";
+
+/// 服务端硬限制：**每个请求最多 20 个文档块**（2026-11-29 实测：21 个返回
+/// `Too many documents: max 20 file parts per request`，且**重复引用同一个 `file_id` 也计数**；
+/// 图片不计数）。历史只增不减 → 超过了每轮都 400，所以要在本地把最老的降级掉。
+const MAX_DOCUMENT_PARTS: usize = 20;
+
 /// 老会话的两个固定文件名（只用于 **fallback 读**；新会话的真相是 `entry::FILE`）。
 const META_FILE: &str = "meta.json";
 const MESSAGES_FILE: &str = "messages.jsonl";
@@ -182,6 +190,10 @@ pub struct Session {
     /// **运行时数据、不落盘** —— 能从 `GET /files` 重建（见 [`Session::sync_files`]），
     /// 丢了只是重传一次。
     pub files: HashMap<String, FileEntry>,
+    /// 哪些 `file_id` 是**文档**（PDF / Office / 表格 / 电子书）：服务端每请求最多收 20 个文档块，
+    /// 超出前要把最老的降级掉（[`Session::enforce_document_budget`]）。**运行时数据、不落盘**：
+    /// 上传时登记，`-r` 之后由 [`Session::sync_files`] 按文件名扩展名重新认回来。
+    doc_files: std::collections::HashSet<String>,
     /// `files` 是否已跟服务端同步过（一次会话一次；失败也置位，别每条消息都试）。
     files_synced: bool,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
@@ -1090,6 +1102,19 @@ impl Session {
                                 return Err(e);
                             }
                         }
+                    } else if e.is_file_limit_error() && self.enforce_document_budget(true) {
+                        // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
+                        // 降级最老的几个再试一次。总比整轮 400 强。
+                        crate::log::warn(format!(
+                            "[warn] 请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
+                        ));
+                        match self.model_call(&specs, &mut clock, request_options).await {
+                            Ok(option) => option,
+                            Err(e) => {
+                                self.push_error_turn(&e);
+                                return Err(e);
+                            }
+                        }
                     } else if e.is_context_overflow() {
                         // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
                         // **无视水位**强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
@@ -1192,6 +1217,9 @@ impl Session {
             // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
             // compaction 的 step 批次 / keep_last_steps 认定不受影响）
             let mut interrupted = false;
+            // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
+            // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
+            let mut delivered: Vec<Delivered> = Vec::new();
             for (call, outcome) in tool_calls.iter().zip(outcomes) {
                 let out = match outcome {
                     Some(out) => out,
@@ -1203,20 +1231,16 @@ impl Session {
                     }
                 };
                 let name = call.function.name.as_str();
-                // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图按配置走 Files API
+                // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
                 // （`file_id`）或内联 base64，`repl` 的画布图记进会话状态的 `repl.images`（落成 `custom` 条目）。
-                // 什么都没投递（`vision` 关 / 超限 / 文件没了）→ 消息保持纯文本（天然降级）。
+                // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
                 let attachments = self.settle_output(call, &out).await;
+                delivered.extend(attachments);
                 // 工具自带落盘（bash / repl / pyplugin 超限）→ 消息**进历史前**就带上原文指针（工具级），
                 // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
                 // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
                 // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
-                let mut msg = Message::tool_result_with_attachments(
-                    &call.id,
-                    name,
-                    out.to_text(),
-                    &attachments,
-                );
+                let mut msg = Message::tool_result(&call.id, name, out.to_text());
                 // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
                 msg.status = Some(out.status);
                 if let Some(path) = &out.body.spill {
@@ -1224,6 +1248,13 @@ impl Session {
                     msg.compaction = Some(Compaction::tool(path));
                 }
                 self.push_message(msg);
+            }
+            if !delivered.is_empty() {
+                // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
+                // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
+                self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
+                // 服务端每个请求最多 20 个文档块（重复引用同一 id 也算）→ 就地降级最老的，保持可发。
+                self.enforce_document_budget(false);
             }
             if interrupted {
                 cancelled = true;
@@ -1341,27 +1372,26 @@ impl Session {
         outcome.map(Some)
     }
 
-    /// 一批工具产出物的**会话侧收尾**：要送给模型的图先上传（拿 `file_id`），`repl` 的画布图
-    /// 记进会话状态的 `repl.images`（落盘为 `custom` 条目）。返回该结果要挂进 tool 消息的 `file_id` 列表（空 = 纯文本）。
+    /// 一批工具产出物的**会话侧收尾**：要送给模型的图 / 文档先上传（拿 `file_id`），`repl` 的画布图
+    /// 记进会话状态的 `repl.images`（落盘为 `custom` 条目）。返回该批要投递的附件
+    /// （空 = 这一批没有附件消息）。
     ///
-    /// **在消息进历史之前调**：图是 tool 消息 content 的一部分（`[{type:text}, {type:file}]`），
-    /// 构造消息时就该备齐 —— 旧版是先 push 纯文本、回头按下标 `get_mut` 改 content，那份
-    /// 「消息下标 + 二次借改 + clone 正文防丢」的簿记在这里全没有了。
+    /// **在消息进历史之前调**：附件由 `Message::user_with_attachments` 一次成型。
     ///
-    /// 为什么挂在 tool 消息而不是另推一条 user 消息：官方文档里 tool 消息的 content 就是
-    /// `string | content parts`（text / image_url / file 三档，2026-10-08 逐档实测过——见
-    /// docs/CHANGELOG.md 那条探测），图本来就是**工具产出**的，挂在工具结果上语义更正，
-    /// 还省掉一条消息（而且 `synthetic` 那条特殊路径再也不用走）。
+    /// ⚠ 附件不挂 tool 消息：2026-11-29 实测，tool 消息里的 `file` 块服务端**一律当图片** ——
+    /// 文档会被回「uploaded for OCR and cannot be used as images」/「unsupported image」。
+    /// 所以图文与文档**同一条路**：紧随 tool 消息的一条 `synthetic` user 消息（`synthetic` → 不计轮次、
+    /// 不是压缩的轮次边界、TUI 不画成用户输入）。
     ///
     /// 图的两条投递路，取决于配置：
     ///
-    /// - `vision = false` → **不传图**（正文那句「已读取图片…」与头区 `image` / `mime` 仍在）；
-    /// - `vision && files.api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
-    /// - `vision && !files.api`（或上传失败）→ **只有 `image_fallback` 开着才回退内联 base64**
-    ///   （`image_url` data URI）——
-    ///   图会留在历史里每轮重发，所以有 `INLINE_MAX_BYTES` 上限，超了只告警不内联。
+    /// - `files.api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
+    /// - 否则（或上传失败）→ **只有 `image_fallback` 开着才回退内联 base64**（`image_url` data URI）——
+    ///   图会留在历史里每轮重发，所以有 `INLINE_MAX_BYTES` 上限，超了只告警不内联；
+    /// - 两条都走不通 → 这次不送图（正文那句「已读取图片…」与头区 `image` / `mime` 仍在）。
     ///
-    /// 源文件被换过（大小对不上）就不送；`Canvas`（只给界面）只登记、不投递。
+    /// 文档只有上传一条路（协议不认内联文档）。源文件被换过（大小对不上）就不送；
+    /// `Canvas`（只给界面）只登记、不投递。
     async fn settle_output(&mut self, call: &ToolCall, out: &ToolOutput) -> Vec<Delivered> {
         let mut delivered = Vec::new();
         let name = call.function.name.as_str();
@@ -1375,10 +1405,6 @@ impl Session {
                         continue; // 文件没了 → 正文那行说明仍在，不硬塞
                     };
                     if *size > 0 && data.len() as u64 != *size {
-                        continue;
-                    }
-                    // `vision` 是总开关：关着就只留正文那行文本
-                    if !self.config.vision {
                         continue;
                     }
                     if self.config.files.api
@@ -1426,6 +1452,7 @@ impl Session {
                         .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
                         .unwrap_or_default();
                     if let Some(file_id) = self.ensure_file(&data, mime, &ext, *purpose).await {
+                        self.doc_files.insert(file_id.clone());
                         delivered.push(Delivered::Uploaded { file_id });
                     }
                 }
@@ -1599,6 +1626,55 @@ impl Session {
         changed
     }
 
+    /// 每个请求最多 [`MAX_DOCUMENT_PARTS`] 个文档块（服务端硬限制）→ 把**最老**的降级成占位文本。
+    ///
+    /// 为什么在本地做：历史只增不减，超过 20 之后**每一轮**都会被 400 顶回来；而工具级压缩明确
+    /// 跳过 `Content::Parts`（那是有意的），所以没人替它减负。降到占位文本 = 优雅降级（模型知道
+    /// 那个附件被省略了，需要时重新 `read`），返回 `true` 表示真改了（调用方据此决定要不要重试）。
+    ///
+    /// `all_parts = true` 是**服务端已经报过 400** 的兜底：认不出哪些 `file_id` 是文档时，
+    /// 把所有 `file` 块都当文档算（宁可多降级几个图，也别整轮失败）。
+    fn enforce_document_budget(&mut self, all_parts: bool) -> bool {
+        let docs = self.doc_files.clone();
+        let mut slots: Vec<(usize, usize)> = Vec::new();
+        for (mi, msg) in self.messages.iter().enumerate() {
+            let Some(Content::Parts(parts)) = &msg.content else {
+                continue;
+            };
+            for (pi, part) in parts.iter().enumerate() {
+                if part.get("type").and_then(Value::as_str) != Some("file") {
+                    continue;
+                }
+                let Some(id) = part.get("file_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if all_parts || docs.contains(id) {
+                    slots.push((mi, pi));
+                }
+            }
+        }
+        let excess = slots.len().saturating_sub(MAX_DOCUMENT_PARTS);
+        if excess == 0 {
+            return false;
+        }
+        let mut changed = 0usize;
+        for (mi, pi) in slots.into_iter().take(excess) {
+            if let Some(Content::Parts(parts)) = &mut self.messages[mi].content {
+                parts[pi] = json!({
+                    "type": "text",
+                    "text": format!("（较早的附件已省略：每个请求最多带 {MAX_DOCUMENT_PARTS} 个文档，需要时重新 read）"),
+                });
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            crate::log::warn(format!(
+                "[warn] 文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
+            ));
+        }
+        changed > 0
+    }
+
     /// 保证这份附件（图 / 文档）有一个可用的 `file_id`：先落本地副本 → 命中可用缓存就复用，否则上传。
     ///
     /// 缓存键 = `<本地副本主干>#<purpose>`：同一份 pdf 用 `text_recognition` 传过、`[files] purpose`
@@ -1672,11 +1748,8 @@ impl Session {
         Some(uploaded.id)
     }
 
-    /// 图片那条：`vision` 是它的总开关，内部就是 `ensure_file(.., Purpose::UserData)`。
+    /// 图片那条：内部就是 `ensure_file(.., Purpose::UserData)`。
     async fn ensure_image_file(&mut self, data: &[u8], mime: &str) -> Option<String> {
-        if !self.config.vision {
-            return None;
-        }
         let ext = config::image_ext(mime);
         self.ensure_file(data, mime, ext, Purpose::UserData).await
     }
@@ -1719,6 +1792,10 @@ impl Session {
                     None => continue, // 不是我们传的（`pie files upload` 之类）
                 },
             };
+            // 文档（PDF / Office / 表格 / 电子书）→ 记进 `doc_files`（预算计算要用）
+            if crate::config::doc_kind(&format!(".{}", _ext.to_ascii_lowercase())).is_some() {
+                self.doc_files.insert(item.id.clone());
+            }
             // 缓存键带 purpose（与 `ensure_file` 一致）。缺字段的老件/图片当 `user_data`。
             let purpose = item.purpose.as_deref().unwrap_or("user_data");
             self.files.insert(
@@ -2568,6 +2645,7 @@ impl Session {
             usage: UsageTracker::default(),
             windows: Vec::new(),
             files: HashMap::new(),
+            doc_files: std::collections::HashSet::new(),
             files_synced: false,
             title: None,
             parent: None,
@@ -3438,17 +3516,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 图送不送只看两条投递路（`vision` 已移除，2026-11-29）：
+    /// `files.api = false` **且** `image_fallback = false` → 一张都不投，也不留上传记录。
     #[test]
-    fn settle_output_skips_images_when_vision_is_off() {
+    fn settle_output_skips_images_when_no_transport_is_available() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("pie-vision-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pie-noimg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("x.png");
         std::fs::write(&png, b"fake-png").unwrap();
 
         let config = Config {
-            files: config::FilesConfig::default(), // api = true
-            vision: false,
+            files: config::FilesConfig {
+                api: false,
+                image_fallback: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
@@ -3471,9 +3554,64 @@ mod tests {
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let files = rt.block_on(s.settle_output(&call, &out));
-        assert!(files.is_empty(), "vision 关着就不该传图");
+        assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
         assert!(s.files.is_empty(), "也不该留上传记录");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 每个请求最多 20 个文档块（服务端硬限制，2026-11-29 实测）：超过就把**最老的**降级成
+    /// 占位文本；图片块不动；`all_parts = true`（服务端已报 400 的兜底）时连认不出的 id 也算。
+    #[test]
+    fn document_budget_downgrades_the_oldest_parts() {
+        let _g = env_lock();
+        let config = Config::default();
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        let push = |s: &mut Session, id: &str| {
+            s.messages.push(Message::user_with_attachments(
+                "",
+                &[Delivered::Uploaded {
+                    file_id: id.to_string(),
+                }],
+            ));
+        };
+        for i in 0..21 {
+            let id = format!("file-doc{i}");
+            s.doc_files.insert(id.clone());
+            push(&mut s, &id);
+        }
+        // 一张图（不在 doc_files 里）不该被降级
+        push(&mut s, "file-img");
+        assert!(s.enforce_document_budget(false), "21 个文档 → 该降级最老的");
+        let file_parts: Vec<String> = s
+            .messages
+            .iter()
+            .filter_map(|m| match &m.content {
+                Some(Content::Parts(parts)) => Some(
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("file_id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(file_parts.len(), 21, "降级一个、剩 20 个文档 + 1 张图");
+        assert!(
+            !file_parts.contains(&"file-doc0".to_string()),
+            "最老的被换掉"
+        );
+        assert!(file_parts.contains(&"file-img".to_string()), "图不动");
+        // 再压一次就没得压了
+        assert!(!s.enforce_document_budget(false), "已经不超了");
+
+        // 兜底：认不出哪些是文档（`doc_files` 空）也要能压
+        let mut blind = Session::ephemeral(&config, llm(), registry());
+        for i in 0..22 {
+            push(&mut blind, &format!("file-x{i}"));
+        }
+        assert!(blind.enforce_document_budget(true), "all_parts 兜底该降级");
     }
 
     /// 文档**没有内联退路**：`files.api = false` 时一份都不投递（不像图片能回退 base64）。
@@ -3564,7 +3702,7 @@ mod tests {
                 image_fallback: true,
                 ..Default::default()
             },
-            ..Default::default() // vision = true
+            ..Default::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
         let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
@@ -3594,8 +3732,7 @@ mod tests {
             "{delivered:?}"
         );
         assert!(s.files.is_empty(), "内联不上传，不该有记录");
-        let msg =
-            Message::tool_result_with_attachments(&call.id, "read", out.to_text(), &delivered);
+        let msg = Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered);
         let Some(Content::Parts(parts)) = &msg.content else {
             panic!("内联后该是 parts：{:?}", msg.content);
         };

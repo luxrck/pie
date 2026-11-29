@@ -212,21 +212,6 @@ impl PyConfig {
         self.inner.system_prompt = value;
     }
 
-    /// 是否把图送给模型（`read` 读到的、插件截图）。
-    ///
-    /// 关掉 → 只留正文那行说明，模型看不到图；开着且 `[files] api = true` 就上传，上传失败时
-    /// 只有 `[files] image_fallback = true` 才回退内联 base64（默认 `false`）。默认开。
-    ///
-    /// ⚠ **文档不看这个开关**：文档的开关是 `[files] purpose`（`off` = 不投递）。
-    #[getter]
-    fn vision(&self) -> bool {
-        self.inner.vision
-    }
-    #[setter]
-    fn set_vision(&mut self, value: bool) {
-        self.inner.vision = value;
-    }
-
     /// 同一批 `tool_calls` 是否并发执行（工具共享可变状态时必须设 False）。
     #[getter]
     fn parallel_tools(&self) -> bool {

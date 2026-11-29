@@ -32,7 +32,10 @@
 
 - 会话级状态只放 `state::SessionState`（`ToolCtx.state` 下发）；⚠ 别放 `Registry`（多 session 复用会串台）。
 - 本地专有字段（`compaction` / `synthetic` / `thought_ms`）绝不进请求体 → 一律走 `Message::to_api()`；
-  它的 `tool` 分支必须**原样透传 `Content::Parts`**（图挂在 tool 消息上）。
+  `user` / `tool` 两个分支都要**原样透传 `Content::Parts`**。
+- **附件不挂 tool 消息**（实测 tool 消息里的 `file` 块只当图片、文档 400）→ 图与文档统一走紧随
+  tool 消息的一条 `synthetic` user 消息；**每请求最多 20 个文档块**（重复引用也计数，图片不计），
+  超出时本地把最老的降级成占位文本。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。

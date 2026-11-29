@@ -288,31 +288,38 @@ impl Message {
         tool_name: impl Into<String>,
         text: impl Into<String>,
     ) -> Self {
-        Self::tool_result_with_attachments(tool_call_id, tool_name, text, &[])
+        Self {
+            role: "tool".into(),
+            content: Some(Content::Text(text.into())),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_name: Some(tool_name.into()),
+            ..Default::default()
+        }
     }
 
-    /// tool 消息：正文 + 要送给模型的图（`file` / `image_url` part）。
+    /// **附件消息**：紧跟在 tool 消息之后的 `synthetic` user 消息（图片与文档同一条路）。
     ///
-    /// 附件必须**先备好**再构造消息：`Session::settle_output` 在回填 tool 消息之前就把
-    /// `read` 读到的图处理掉，然后把 [`Delivered`] 一股脑交到这里，content 一次成型。
-    /// **不是**先写纯文本再回头改。附件为空时与 [`Message::tool_result`] 完全相同（纯文本）。
-    pub fn tool_result_with_attachments(
-        tool_call_id: impl Into<String>,
-        tool_name: impl Into<String>,
-        text: impl Into<String>,
-        attachments: &[Delivered],
-    ) -> Self {
+    /// 为什么要 user 而不是 tool：tool 消息里的 `file` 块服务端只当图片（实测文档 400）；
+    /// 而 user 消息两种都收（文档还能被解析）。`synthetic = true` 保证它**不计轮次**、
+    /// 不当压缩的轮次边界、TUI 也不把它画成用户输入。
+    pub fn user_with_attachments(text: impl Into<String>, attachments: &[Delivered]) -> Self {
         let text = text.into();
-        if attachments.is_empty() {
-            return Self {
-                role: "tool".into(),
-                content: Some(Content::Text(text)),
-                tool_call_id: Some(tool_call_id.into()),
-                tool_name: Some(tool_name.into()),
-                ..Default::default()
-            };
+        let mut parts = Vec::with_capacity(attachments.len() + 1);
+        if !text.is_empty() {
+            parts.push(json!({"type": "text", "text": text}));
         }
-        // 标准 base64（RFC 4648）：内联图用。没有另一个消费者，所以是嵌套 fn。
+        parts.extend(Self::attachment_parts(attachments));
+        Self {
+            role: "user".into(),
+            content: Some(Content::Parts(parts)),
+            synthetic: true,
+            ..Default::default()
+        }
+    }
+
+    /// 附件 → 协议 content parts（`file` / `image_url`）。**唯一**的构造处。
+    fn attachment_parts(attachments: &[Delivered]) -> Vec<Value> {
+        // 标准 base64（RFC 4648）：内联图用。没有第二个消费者，所以是嵌套 fn。
         fn b64(data: &[u8]) -> String {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -340,28 +347,16 @@ impl Message {
             out
         }
 
-        let mut parts = Vec::with_capacity(attachments.len() + 1);
-        if !text.is_empty() {
-            parts.push(json!({"type": "text", "text": text}));
-        }
-        for attachment in attachments {
-            match attachment {
-                Delivered::Uploaded { file_id } => {
-                    parts.push(json!({"type": "file", "file_id": file_id}));
-                }
-                Delivered::Inline { mime, data } => parts.push(json!({
+        attachments
+            .iter()
+            .map(|attachment| match attachment {
+                Delivered::Uploaded { file_id } => json!({"type": "file", "file_id": file_id}),
+                Delivered::Inline { mime, data } => json!({
                     "type": "image_url",
                     "image_url": { "url": format!("data:{mime};base64,{}", b64(data)) },
-                })),
-            }
-        }
-        Self {
-            role: "tool".into(),
-            content: Some(Content::Parts(parts)),
-            tool_call_id: Some(tool_call_id.into()),
-            tool_name: Some(tool_name.into()),
-            ..Default::default()
-        }
+                }),
+            })
+            .collect()
     }
 
     /// 转成发给模型的消息（**剥掉压缩元数据**）：
@@ -558,7 +553,17 @@ impl std::fmt::Display for LlmError {
 impl std::error::Error for LlmError {}
 
 /// `file_id` 失效/不属于本账号的报错——触发「降级成内联 + 重传」自愈。
-const STALE_FILE_HINTS: [&str; 2] = ["do not exist or are not created", "file_ids do not exist"];
+const STALE_FILE_HINTS: [&str; 4] = [
+    "do not exist or are not created",
+    "file_ids do not exist",
+    // 附件挂错地方（tool 消息只当图片）：文档会被回这两句之一。历史上踩过，留着自愈。
+    "cannot be used as images",
+    "uploaded an unsupported image",
+];
+
+/// 「文档太多」（400）：**每个请求最多 20 个文档块**（重复引用同一 `file_id` 也计数）。
+/// 文案来自 2026-11-29 实测：`Too many documents: max 20 file parts per request, got 21`。
+const FILE_LIMIT_HINTS: [&str; 2] = ["too many documents", "max 20 file parts"];
 
 /// 上下文超限（服务端按「输入 + max_tokens ≤ 窗口」预检）——触发「强制压一次 + 重发」。
 ///
@@ -595,6 +600,21 @@ impl LlmError {
             LlmError::Api {
                 status: 400, body, ..
             } => STALE_FILE_HINTS.iter().any(|h| body.contains(h)),
+            _ => false,
+        }
+    }
+
+    /// 请求里的文档块超过服务端上限（400，每请求最多 20 个）。
+    ///
+    /// 处置是本地降级最老的文档块再重发（[`crate::session::Session`] 那边做），不依赖用户 `/clear`。
+    pub fn is_file_limit_error(&self) -> bool {
+        match self {
+            LlmError::Api {
+                status: 400, body, ..
+            } => {
+                let body = body.to_lowercase();
+                FILE_LIMIT_HINTS.iter().any(|h| body.contains(h))
+            }
             _ => false,
         }
     }
@@ -1367,21 +1387,8 @@ impl Purpose {
     }
 }
 
-/// 支持 `file` 内容块的模型白名单（**仅给外部 / 绑定判断**——pie 自己的传图决策看
-/// `Config::vision` / `FilesConfig`，不按模型名猜）。
-pub const FILES_API_MODELS: [&str; 2] = ["deepseek-flash", "deepseek-v4-flash-vision-exp"];
-
 /// 服务端允许的上传有效期上限（天）。
 pub const TTL_MAX_DAYS: i64 = 30;
-
-/// 文档上传的总时长上限（秒）：服务端预算是**上传 120s + 解析 120s**，且解析期间一个字节都不发 ——
-/// 所以这段不能用 `timeout_seconds` 的静默期口径（默认 60s 会把正常解析砍掉）。
-pub const DOC_UPLOAD_TIMEOUT_SECS: f64 = 300.0;
-
-/// 这个模型名是否在 `file` 块白名单里（**不用于 `Session` 的传图决策**，那是 `Config::vision`）。
-pub fn model_supports_files(model: &str) -> bool {
-    !model.is_empty() && FILES_API_MODELS.iter().any(|name| model.contains(name))
-}
 
 /// API key 指纹（sha256 前 8 位）：判断缓存的 `file_id` 是否还属于当前 key。
 pub fn key_fingerprint(api_key: &str) -> String {
@@ -1396,8 +1403,9 @@ impl LlmClient {
     ///   （解析成功才返回，这类件只能通过 `file_id` 引用、不能当图用）。
     /// - **`purpose` 必须排在 `file` 之前**（服务端硬要求，写反了 400）。reqwest 的 multipart 按加入
     ///   顺序序列化 —— 所以先 `.text("purpose", …)` 再 `.part("file", …)`。
-    /// - 文档那两档走**总时长**（[`DOC_UPLOAD_TIMEOUT_SECS`]）；其余仍按静默期（`send_json`：
-    ///   等响应头 + 逐块读 body，两段都受 `timeout_seconds` 限）。
+    /// - 超时**统一用 `timeout_seconds`**（静默期口径）：建连 / 发完 body 等响应头 / 逐块读 body，
+    ///   三段各自受它限。文档解析期间服务端一个字节都不发，所以「等服务端」那一段的预算就是它 ——
+    ///   调大它（默认 120s）同时放宽了慢网大文件的上传（`req.send()` 覆盖整个 body 上传）。
     /// - `expires_after` 是 DeepSeek 扩展字段，用**方括号展开**的两个表单字段发：
     ///   `expires_after[anchor]=created_at`、`expires_after[seconds]=N` ——
     ///   这是 OpenAI SDK 内部 `_serialize_multipartform`（`stringify_items(array_format="brackets")`）
@@ -1439,24 +1447,10 @@ impl LlmClient {
                         .post(self.url("files"))
                         .bearer_auth(&self.api_key)
                         .multipart(form.part("file", part));
-                    if !parsed {
-                        // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
-                        //（以前是裸 `send()`：连接死了就永远挂着）
-                        return self.send_json(request).await;
-                    }
-                    // 文档：服务端**解析完才回响应、中途零字节** → 整体包一层总时长
-                    match tokio::time::timeout(
-                        Duration::from_secs_f64(DOC_UPLOAD_TIMEOUT_SECS),
-                        self.send_json(request),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(LlmError::Timeout {
-                            what: "文档解析",
-                            secs: DOC_UPLOAD_TIMEOUT_SECS,
-                        }),
-                    }
+                    // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
+                    //（以前是裸 `send()`：连接死了就永远挂着）。文档与其它文件**同一条路**
+                    // —— 不再为「服务端解析」另加一层总时长（调大 `timeout_seconds` 就够）。
+                    self.send_json(request).await
                 }
             },
             |attempt, e| {
@@ -2119,44 +2113,40 @@ mod tests {
         assert!(!Purpose::UserData.is_parsed());
     }
 
-    /// `read` 读到图时 `Session::settle_output` 先备好附件、再用
-    /// [`Message::tool_result_with_attachments`] 一次构造出 `[{type:text}, {type:file, file_id}]`
-    /// （或 `image_url` 内联）；`to_api` 的 tool 分支只取 `Text` 会把它整条吞成空串 ——
-    /// 图连那句「已读取图片…」正文一起到不了模型（模型只能瞎猜着描述）。
+    /// 附件**不挂 tool 消息**（2026-11-29 实测：tool 消息里的 `file` 块服务端只当图片，
+    /// 文档会被 400）。图文与文档统一走紧随其后的一条 `synthetic` user 消息；
+    /// `to_api` 对它原样透传 parts（只取 `Text` 会把它吞成空串）。
     #[test]
-    fn tool_message_passes_content_parts_through_to_the_api() {
-        let m = Message::tool_result_with_attachments(
-            "call_1",
-            "read",
-            "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）",
-            &[Delivered::Uploaded {
-                file_id: "file-abc".into(),
-            }],
-        );
-        let api = m.to_api();
+    fn attachments_ride_a_synthetic_user_message_not_the_tool_message() {
+        let tool = Message::tool_result("call_1", "read", "已读取文档（内容会随本次请求发送）");
+        let api = tool.to_api();
         assert_eq!(api["role"], "tool");
         assert_eq!(api["tool_call_id"], "call_1");
+        assert_eq!(api["content"], "已读取文档（内容会随本次请求发送）");
+
+        let user = Message::user_with_attachments(
+            "（以下是上一条工具结果里的附件）",
+            &[
+                Delivered::Uploaded {
+                    file_id: "file-abc".into(),
+                },
+                Delivered::Inline {
+                    mime: "image/png".into(),
+                    data: b"hi".to_vec(),
+                },
+            ],
+        );
+        assert!(user.synthetic, "附件消息不是用户输入（不计轮次）");
+        assert_eq!(user.role, "user");
+        let api = user.to_api();
         let parts = api["content"].as_array().expect("parts 要原样透传");
-        assert_eq!(parts.len(), 2, "{api}");
+        assert_eq!(parts.len(), 3, "{api}");
         assert_eq!(parts[0]["type"], "text");
         assert_eq!(parts[1]["type"], "file");
         assert_eq!(parts[1]["file_id"], "file-abc");
-
-        // 内联 base64：`image_url` part（没有 Files API 的端点走这条）
-        let inline = Message::tool_result_with_attachments(
-            "call_2",
-            "read",
-            "",
-            &[Delivered::Inline {
-                mime: "image/png".into(),
-                data: b"hi".to_vec(),
-            }],
-        );
-        let parts = inline.to_api()["content"].as_array().cloned().unwrap();
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "image_url");
         assert_eq!(
-            parts[0]["image_url"]["url"], "data:image/png;base64,aGk=",
+            parts[2]["image_url"]["url"], "data:image/png;base64,aGk=",
             "标准 base64（`hi` → aGk=）"
         );
 

@@ -277,13 +277,16 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 重试收敛成唯一驱动器 `LlmClient::with_retry(what, op, decide)` + `Retry::{Backoff, Now, Give}`；
   流式只在**还没吐过增量**时重试；400 拒 `stream_options` → 摘参数立刻重来（不占重试额度）。
   `Retry-After` 优先，夹在 `[1.0, 60.0]`。
-- 图片投递在**构造消息之前**定：`read` / shell 插件的 `image` → `Attachment::Model { path, mime, size, dim }`
-  → `Session::settle_output` 备齐附件、`Message::tool_result_with_attachments` 一次成型
-  （`[{type:text}, {type:file, file_id}]` 或 `[{type:text}, {type:image_url, …}]`；官方文档里 tool 消息的
-  content 就是 `string | content parts`，2026-10-08 逐档实测过）。三条路：`vision = false` 不传图；
-  `vision && files_api` 上传拿 `file_id`（历史里只存 id）；否则 / 上传失败 → **内联 base64**
-  （`image_url` data URI，`INLINE_MAX_BYTES` = 8MB，超了只告警不内联）。`file_id` 中途失效 →
-  `downgrade_file_blocks` 换成文本占位 + 重试一次（这条不内联：本地副本没了）。
+- 附件投递在**构造消息之前**定：`read` / shell 插件的 `image` → `Attachment::{Image,File}` →
+  `Session::settle_output` 备齐附件、`Message::user_with_attachments` 一次成型
+  （`[{type:text}, {type:file, file_id}]` 或 `[{type:text}, {type:image_url, …}]`）。
+  ⚠ **附件不挂 tool 消息**（2026-11-29 实测：tool 消息里的 `file` 块服务端只当图片，文档会被
+  `uploaded for OCR and cannot be used as images` / `unsupported image` 顶回来）→ 图与文档
+  **同一条路**：紧随 tool 消息的一条 `synthetic` user 消息（不计轮次、不是压缩边界、TUI 不画）。
+  图的两条路：`files.api` 上传拿 `file_id`（历史里只存 id）；否则 / 上传失败且 `image_fallback` →
+  **内联 base64**（`INLINE_MAX_BYTES` = 8MB，超了只告警不内联）；都不行就不送。
+  文档只有上传一条路。`file_id` 中途失效 → `downgrade_file_blocks` 换成文本占位 + 重试一次
+  （带 `cannot be used as images` 的老会话也走它自愈）。
   `expires_after[anchor]=created_at` + `expires_after[seconds]=N`（发 JSON 串会被当永久件收下）。
   ⚠ `compact_tools` 目前只压 `Content::Text` → 带图的 tool 消息（正文只有一行标记）会整条跳过，
   这是有意的（本来就短）；将来出现「长正文 + 图」再在那儿支持。
@@ -493,7 +496,16 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **插件 state 三条通道**：Rust `ToolCtx.state`；Python `S: SessionProxy` 作第一个位置参数 + `S.state`（返回时提交）；Shell stdin `{"args","state"}` 进 / `header! { "state": … }` 出。事件签名 `fn(S, event)`。
 - **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`ToolCtx.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 保留：`context info` 会打印给人看）。
 - **数据根搜索顺序**（`config::pie_dir`）：`PIE_HOME` → 当前目录下的 `.pie`（**存在**才算，不凭空造）→ `~/.pie`；顺序住纯函数 `pick_root(env, cwd, home)`（测试不必改进程 cwd）。`Storage::default()` / `Config::default()` 只解析一次，之后一路显式传。
-- **图片投递在构造消息之前定**（2026-10-27 重构）：`read` / shell 插件的 `image` → `Attachment::Model { path, mime, size, dim }` → `Session::settle_output` 备齐附件、`Message::tool_result_with_attachments` 一次成型（`[{type:text},{type:file,file_id}]` 或 `[{type:text},{type:image_url,…}]`）。三条路：`vision = false` 不传图；`vision && files_api` 上传拿 `file_id`（历史里只存 id）；否则 / 上传失败 → **内联 base64**（`image_url` data URI，`INLINE_MAX_BYTES` = 8MB）。`file_id` 失效 → `downgrade_file_blocks` 换成文本占位 + 重试一次（这条不内联）。删掉了旧的 `attach_read_images` / `record_repl_images`（先 push 纯文本再按下标改 content 那套簿记）——画布图的 `__meta__.files` 登记也收进 `settle_output`。⚠ `expires_after` **只能用方括号展开的表单字段**发（`expires_after[anchor]=created_at` + `expires_after[seconds]=N`，发 JSON 串会被当永久件收下）。`files gc` 的判据：`files/` 下**未被任何会话 `__meta__.files[*].local` 引用**、且 mtime 过 `GC_PROTECT_HOURS`（24h）的常规文件才回收——**与 `expires_at` / `file_id` 无关**（只认 `local` + 磁盘 mtime）。⚠ `Message::to_api` 的 `tool` 分支必须**原样透传 `Content::Parts`**（图就挂在 tool 消息上）——只取 `Text` 会把它吞成空串（2026-10-27 修过一次）。传图决策看 `Config.vision`（默认开），不再按模型名白名单猜（`llm::model_supports_files` 只剩给外部/绑定判断）。
+- **附件投递在构造消息之前定**（2026-10-27 定形，2026-11-29 改投递位置）：`read` / shell 插件的
+  附件 → `Session::settle_output` 备齐、`Message::user_with_attachments` 成型。⚠ **不挂 tool 消息**：
+  tool 消息里的 `file` 块服务端只当图片，文档会被 400（实测文案见 `docs/sdk.md` §4）→ 图与文档
+  统一走紧随其后的一条 `synthetic` user 消息。三条路：`files.api` 上传（历史只存 `file_id`）→
+  否则 `image_fallback` 回退内联 base64（`INLINE_MAX_BYTES` = 8MB）→ 都不行就不送。
+  ⚠ `Message::to_api` 的 **`user` / `tool` 两个分支都要原样透传 `Content::Parts`**（附件就挂在那儿）——
+  只取 `Text` 会把它吞成空串。传图决策**不看模型名**（`model_supports_files` 白名单已删，2026-11-29）。
+- **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
+  per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
+  （`Session::enforce_document_budget`，`doc_files` 集合认哪些 id 是文档；认不出时按 400 兜底全算上）。
 - 事件形状（**词汇表一处定义**：`event.rs` 的 serde `tag = "type"` + `rename_all = "snake_case"`，
   `Event::name()` 与之一致、有契约测试钉住）：`TurnEvent::{ContentDelta{text}, ReasoningDelta{text},
   ToolCall{name, arguments}, ToolResult{name, text, arguments, images}, Message{message}, Answer{text}}`
@@ -542,7 +554,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### 配置 / 提示词 / 记忆
 
-- 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**配置文件优先，环境变量只兜底**——文件里显式给了非空值（原始 TOML 里这一项存在且非空白）就用文件里的，缺键/空串/全空白才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（2026-10-27 改；以前是无条件覆盖）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠 `OPENAI_API_KEY` 兜底或手填。`Config.vision`（默认开）= 是否把图送给模型。`Config.tools`（`[tools.read]` 这种）按下划线私有参数注入，只注入下划线且不覆盖显式传参。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
+- 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**配置文件优先，环境变量只兜底**——文件里显式给了非空值（原始 TOML 里这一项存在且非空白）就用文件里的，缺键/空串/全空白才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（2026-10-27 改；以前是无条件覆盖）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠 `OPENAI_API_KEY` 兜底或手填。`Config.tools`（`[tools.read]` 这种）按下划线私有参数注入，只注入下划线且不覆盖显式传参。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
 - 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：解析与读取只在 `Storage::prompt_file` 一处（绝对 → 项目根 → cwd；项目根 = 含任一提示词文件或 `.git` 的最近祖先），返回 `PromptFile { path, text }`；项目记忆拼进 prompt 时带**完整路径**（2026-10-27）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
 - **时间只有一个时钟出口**（`config.rs`）：`config::now() -> Duration` 是唯一碰 `SystemTime` 的地方，其余是**纯函数**——`fmt_local`（展示，本地偏移走 `localtime_r`）、`civil`（Hinnant 的 civil_from_days，私有）。**落盘统一 unix 秒数字**（压缩事件的 `ts` / `uploaded_at`），显示层才格式化；旧会话里的 ISO `ts` 只被原样打印，不解析。
 

@@ -229,8 +229,6 @@ class Config:
     append_system_prompt: list[str]
     system_prompt: str | None
     """替换基础 system prompt（运行时属性、不落盘）；`None` = 用内置/仓库那份。"""
-    vision: bool
-    """是否把图送给模型（`read` 读到的、插件截图）；关掉只留正文那行文本描述。默认开。"""
     parallel_tools: bool
     """同一批 tool_calls 是否并发（工具共享可变状态时必须 False）。"""
 
@@ -259,10 +257,6 @@ class LlmClient:
 
     model: str
     """当前模型 id（`Session.model()` 会同步它）。"""
-
-    @staticmethod
-    def model_supports_files(model: str) -> bool:
-        """这个模型支不支持 Files API（图片走 `file` 块）。"""
 
     def list_models(self) -> list[str]:
         """端点可用模型 id（已排序）。"""

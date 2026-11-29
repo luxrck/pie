@@ -243,15 +243,26 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
 - **`[files]` 聚合**（原顶层 `files_api` / `files_ttl_days` 迁进来）：`api` / `purpose` / `ttl_days` /
   `image_ttl_days`（`Option`，缺省跟 `ttl_days`）/ `image_fallback`。**没有 `documents` 布尔** —— 关就用
   `purpose = "off"`（两层枚举：配置层 `DocPurpose` 含 `Off`，协议层 `llm::Purpose` 不含，单向 `from_doc`
-  → "给服务端发 off" 构造不出来）。`vision` **留在顶层**（那是「模型吃不吃图」，不是 files 的属性）。
+  → "给服务端发 off" 构造不出来）。**`vision` 已移除**（2026-11-29）：图送不送只看
+  `files.api` / `image_fallback`（两者都 false = 完全不送图）。
   老键靠 `migrate_legacy_files` 在**反序列化前改 raw TOML** 搬进去（serde 会静默忽略未知顶层键，
   不搬就等于丢掉用户配的值），`save()` 一次就只剩新形状。
   **`image_fallback` 默认 `false` 是行为变化**：以前"没 API 就内联 base64"，现在默认宁可不送图
   （base64 会永久留在历史里每轮重发）。
 - **文档落本地副本**（与图统一：`files rm` / `sync` / `files list` 一套逻辑）；**TTL 默认 30**，
   `ttl_days = 0` 才是永久（文档重传要**重新按页计费**，所以能设 0 但不默认 0）。
-- 文档上传：整体限时固定 **300s**（`DOC_UPLOAD_TIMEOUT_SECS`，上传 120 + 解析 120 + 余量；**不是**
-  `max(timeout_seconds, 300)`）；`Timeout` / `504` **不重试**（只有 `408/429/503` 重试，见 `upload_retry`）。
+- 文档上传：**没有单独的超时**（2026-11-29 统一）：`timeout_seconds`（默认 120s）就是静默期口径，
+  建连 / 发完 body 等响应头 / 逐块读 body 各自用它。`Timeout` / `504` **不重试**（只有
+  `408/429/503` 重试，见 `upload_retry`）。
+- **实测（2026-11-29，真端点）**：
+  - 文档放 **tool** 消息 → 400：`the following file_ids were uploaded for OCR and cannot be used as images`
+    （`user_data` 文本文件则是 `You have uploaded an unsupported image…`）→ **文档只能放 user 消息**；
+    已验证可行：tool 消息只放文本 + 紧随其后一条 user 消息带 `[{text},{file,file_id}]`；
+  - **每请求最多 20 个文档块**（`Too many documents: max 20 file parts per request, got 21`，
+    重复引用同一 `file_id` 也计数；**图片不计**：21 张图 tool / user 消息都 200）；
+  - `expires_after` 确实生效（`pie files upload` 回来 `expires_at` = 上传时间 + 30 天）；
+  - `GET /models` 现在还带 `input_modalities` / `context_window` / `max_output_tokens` /
+    `effort.supported_levels`；text-only 模型（`deepseek-v4-pro`）收到图**不报错**，只是 +5 token 占位。
 - `read` 嗅探顺序写死：图片魔数 → 文档（`%PDF-` 魔数 + 扩展名；zip 家族 docx/xlsx/pptx/epub **只认扩展名**，
   不为它引 zip crate）→ UTF-8 文本 → 二进制兜底；文档与图片同档：**不注册 `ReadSnapshots`**（那是 `edit` 的前提）。
 - **只做现在读不了的**：pdf/doc/docx/ppt/pptx → `text_recognition`|`rich_layout_recognition`；

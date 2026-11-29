@@ -545,10 +545,7 @@ pub struct Read {
     pub _max_bytes: Option<usize>,
     #[schemars(skip)]
     pub _max_image_bytes: Option<usize>,
-    /// 图会不会随请求发给模型（`vision = false` 时不会）——只影响给模型看的那行说明。
-    #[schemars(skip)]
-    pub _vision: Option<bool>,
-    /// 能不能真的把附件送到服务端（配置开了 Files API **且**当前模型吃 `file` 块）。
+    /// 能不能真的把附件送到服务端（看 `[files] api`）。
     #[schemars(skip)]
     pub _files_api: Option<bool>,
     /// 文档投不投 / 怎么解析：`off` / `text_recognition` / `rich_layout_recognition`。
@@ -574,7 +571,6 @@ impl Tool for Read {
             _max_lines,
             _max_bytes,
             _max_image_bytes,
-            _vision,
             _files_api,
             _document_purpose,
             _max_document_bytes,
@@ -631,7 +627,7 @@ impl Tool for Read {
                 ));
             }
             // 头区只放元数据（`docs/header-protocol.md` §3：`image` / `mime` / `size` / `dim`），
-            // 正文留一句人话：`vision = false`、内联超限、上传失败时**图根本不在请求里**，
+            // 正文留一句人话：内联超限、上传失败时**图根本不在请求里**，
             // 模型只能靠这句话知道“有一张图被读过，但这次看不到”。
             let mut headers = Header::new();
             headers.push(("image".into(), json!(path)));
@@ -640,13 +636,10 @@ impl Tool for Read {
             if let Some((w, h)) = dim {
                 headers.push(("dim".into(), json!(format!("{w}x{h}"))));
             }
-            // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）
-            // `vision = false` → 图根本不进请求，别写“会一起发送”去骗模型
-            let note = if _vision == Some(false) {
-                "已读取图片（`vision = false`：图不会发给模型，只能看头区的尺寸/大小）"
-            } else {
-                "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）"
-            };
+            // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）。
+            // 投不投是 `Session::settle_output` 的事（`[files] api` / `image_fallback`）——
+            // 这里只说实话：看不到内容，说明那次没能投递。
+            let note = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
             return Ok(ToolOutput {
                 headers,
                 body: ToolBody {
@@ -2723,7 +2716,7 @@ mod tests {
                 "{format:?}: {text}"
             );
             assert!(text.contains("\"dim\": \"13x7\""), "{format:?}: {text}");
-            // 正文留一句人话（`vision = false` / 没投递成功时，模型只靠它知道“图被读过”）
+            // 正文留一句人话（没投递成功时，模型只靠它知道“图被读过”）
             assert!(text.contains("已读取图片"), "{format:?}: {text}");
             // 结构化附件（给模型那条）：与头区**同一份数据**（不用事后嗅探文本）
             let [
@@ -2810,7 +2803,6 @@ mod tests {
             _max_lines: None,
             _max_bytes: None,
             _max_image_bytes: None,
-            _vision: None,
             _files_api: Some(files_api),
             _document_purpose: Some(purpose.into()),
             _max_document_bytes: None,

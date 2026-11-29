@@ -30,12 +30,6 @@ impl PyLlmClient {
         &self.inner.model
     }
 
-    /// 这个模型支不支持 Files API（图片走 `file` 块而不是内联 base64）。
-    #[staticmethod]
-    fn model_supports_files(model: &str) -> bool {
-        pie::llm::model_supports_files(model)
-    }
-
     /// 列出端点可用模型 id。
     fn list_models(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let inner = &self.inner;

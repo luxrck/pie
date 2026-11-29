@@ -2,6 +2,36 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（文档投递实测修正 + 去掉 vision / 模型白名单 + 20 文档预算 + 全仓 fmt）
+
+真端点实测（1 页 PDF + 若干 8–64 token 探针）暴露了文档通路的三个事实，代码按实测改：
+
+- **附件不再挂 tool 消息**：tool 消息里的 `file` 块服务端**只当图片** —— 文档（`text_recognition`）
+  回 `the following file_ids were uploaded for OCR and cannot be used as images`，`user_data`
+  文本文件回 `You have uploaded an unsupported image…`。也就是说 `read` 一个 PDF 之后下一轮 request
+  必 400（且文案不在 `STALE_FILE_HINTS` 里，不会自愈）。改成：tool 消息只放正文，紧随其后一条
+  `synthetic` user 消息带 `[{type:text},{type:file,file_id}]` —— 图与文档**同一条路**
+  （`Message::user_with_attachments`，`tool_result_with_attachments` 已删）。
+- **每请求最多 20 个文档块**：21 个返回 `Too many documents: max 20 file parts per request, got 21
+  (repeated references to the same file_id count separately)` —— **重复引用也计数**，**图片不计数**
+  （21 张图 tool / user 消息都 200）。历史只增不减 → 超过后每轮都 400，于是新增
+  `Session::enforce_document_budget`（上传/同步时把 `file_id` 记进 `doc_files`，超限就把最老的
+  降级成占位文本；另加 `LlmError::is_file_limit_error` 兜底：认不出哪些是文档时按 400 再压一次）。
+- **删掉 `model_supports_files` 白名单**（`FILES_API_MODELS` / 绑定侧同名函数一起删）：能力判断本来
+  写死两个模型名，`deepseek-v4-flash` 之类会被判成「不吃 `file` 块」而静默不投递文档。现在只看
+  `[files] api`。顺带记录：`GET /models` 其实已返回 `input_modalities` / `context_window` /
+  `max_output_tokens` / `effort.supported_levels`（text-only 的 `deepseek-v4-pro` 收图不报错，只 +5 token）。
+- **删掉 `vision`**（`Config.vision` + `tools.read._vision` + 绑定 getter/setter）：图送不送由
+  `[files] api` / `image_fallback` 决定（两者都 false = 完全不送图）；老配置里的 `vision` 键在
+  `migrate_legacy_files` 里移除并告警一次。
+- **超时统一到 `timeout_seconds`，默认 60 → 120**：`DOC_UPLOAD_TIMEOUT_SECS`（300s 外层包 `send_json`）
+  已删 —— 它本来就没生效（内层 `send()` 的 60s 早就把「上传 + 等响应头」卡死了），大文件慢网必超时。
+  现在文档与非文档一条路。
+- 顺带：全仓 `cargo fmt --all`（`6ce1bb1`，纯格式）+ MEMORY/docs 整理入库（`1a0f83e`）。
+
+验证：`cargo test` 534 lib + 5 bin + 14 集成全绿；真端点跑通两条路（PDF 读出正文、PNG 答"红色"），
+会话文件里 tool 消息是纯文本、附件在紧随的 `synthetic` user 消息里。
+
 ## 2026-10-31（会话变成目录 + `meta.state` + 插件 state 通道 + subagent 平级）
 
 按 `docs/session-state.md` 的定稿落地（设计意图见那份文档，这里只记「实际做了什么 / 改掉了什么」）：
