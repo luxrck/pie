@@ -20,6 +20,11 @@ use sha2::{Digest, Sha256};
 //（CLI 的 `-t off` 归一）、以及提示词文件名（`Storage::prompt_file` / `build_system_prompt`
 // 两处共用）。
 
+/// 内置的上下文窗口兜底（本部署 deepseek-flash 实测 1,048,576）。
+///
+/// 只在「`context_window` 是 auto 且问不到服务端」与 `Default` 里用；正常走 `GET /models`。
+pub const DEFAULT_CONTEXT_WINDOW: usize = 1_048_576;
+
 /// 思考深度的**全部合法写法**（`-t/--thinking` 收这些）—— **唯一事实来源**：
 /// TUI 的 `/thinking` 候选也从它派生（见 [`reasoning_levels`]）。
 ///
@@ -1119,7 +1124,10 @@ pub struct Config {
     pub reasoning_effort: String,
     #[serde(deserialize_with = "de_reserved_tokens")]
     pub reserved_tokens: Option<usize>,
-    pub context_window: usize,
+    /// 上下文窗口（**输入 + 输出一起算**）。`None` = **auto**：问服务端（`GET /models` 的
+    /// `context_window`），拿不到就用 [`DEFAULT_CONTEXT_WINDOW`]。
+    #[serde(deserialize_with = "de_context_window")]
+    pub context_window: Option<usize>,
     /// `None` = 不做任何上下文压缩。
     #[serde(deserialize_with = "de_compaction")]
     pub compaction: Option<CompactionConfig>,
@@ -1139,6 +1147,12 @@ pub struct Config {
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
 
+    /// 运行时属性（不落盘）：服务端解析到的窗口（`GET /models` 的 `context_window`）。
+    #[serde(skip)]
+    pub resolved_context_window: Option<usize>,
+    /// 运行时属性（不落盘）：服务端解析到的单次输出上限（`max_tokens` 的天花板）。
+    #[serde(skip)]
+    pub resolved_max_output: Option<usize>,
     /// 运行时属性（不落盘）：配置来源路径。
     #[serde(skip)]
     pub config_file: Option<PathBuf>,
@@ -1172,7 +1186,7 @@ impl Default for Config {
             api_key: String::new(),
             reasoning_effort: "high".to_string(),
             reserved_tokens: Some(128_000),
-            context_window: 1024 * 1024,
+            context_window: Some(DEFAULT_CONTEXT_WINDOW),
             compaction: Some(CompactionConfig::default()),
             timeout_seconds: 120.0,
             max_retries: 5,
@@ -1183,6 +1197,8 @@ impl Default for Config {
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
             parallel_tools: true,
+            resolved_context_window: None,
+            resolved_max_output: None,
             config_file: None,
             auto_compact_threshold: None,
             system_prompt: None,
@@ -1282,9 +1298,28 @@ impl Config {
     /// 可用输入预算：服务端按「输入 tokens + max_tokens ≤ 窗口」判超限。
     pub fn context_budget(&self) -> usize {
         // 预留比窗口还大时（配置写错）按 1 算，别让减法下溢
-        self.context_window
-            .saturating_sub(self.reserved_tokens.unwrap_or(0))
+        self.effective_context_window()
+            .saturating_sub(self.effective_reserved_tokens().unwrap_or(0))
             .max(1)
+    }
+
+    /// 生效的上下文窗口：服务端解析到的 > 配置里的 > 内置默认。
+    ///
+    /// `context_window` 写 `"auto"`（或省掉）＝「问服务端」；拉不到 / 老端点没这个字段就退回
+    /// [`DEFAULT_CONTEXT_WINDOW`]（那一步只告警一次，不失败）。
+    pub fn effective_context_window(&self) -> usize {
+        self.resolved_context_window
+            .or(self.context_window)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    }
+
+    /// 生效的 `reserved_tokens`：**它就是发给 API 的 `max_tokens`**（也是这里减掉的那份预留）。
+    /// 解析到服务端上限就夹住 —— 写超了（比如 500000 > 393216）会让**每个**请求 400。
+    pub fn effective_reserved_tokens(&self) -> Option<usize> {
+        match (self.reserved_tokens, self.resolved_max_output) {
+            (Some(reserved), Some(limit)) => Some(reserved.min(limit)),
+            (reserved, _) => reserved,
+        }
     }
 
     /// 软阈值比例（未配置 `[compaction]` 时给**默认那套**的值）——触发自动压缩的水位，`/stat` 也展示它。
@@ -1416,7 +1451,13 @@ impl Config {
                 None => V::String("auto".to_string()),
             },
         );
-        put("context_window", V::Integer(self.context_window as i64));
+        put(
+            "context_window",
+            match self.context_window {
+                Some(n) => V::Integer(n as i64),
+                None => V::String("auto".to_string()),
+            },
+        );
         put(
             "compaction",
             match &self.compaction {
@@ -1554,6 +1595,31 @@ where
     Ok(match ReservedRaw::deserialize(d)? {
         ReservedRaw::Int(n) => (n >= 1).then_some(n as usize),
         ReservedRaw::Str(s) => parse_reserved_tokens(&s).ok().flatten(),
+    })
+}
+
+/// `context_window` 容错：整数，或 `"auto"` / `"default"`（= 问服务端）与 `1m` / `512k` 简写。
+///
+/// 0 按 auto 处理（别因为手滑写个 0 就变成"窗口无穷大"）。
+fn de_context_window<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match ReservedRaw::deserialize(d)? {
+        // 0 = auto（手滑写个 0 别变成"窗口无穷大"）；**负数要报错**（那是打错字，不是意图）
+        ReservedRaw::Int(0) => None,
+        ReservedRaw::Int(n) if n < 0 => {
+            return Err(serde::de::Error::custom("context_window 不能为负"));
+        }
+        ReservedRaw::Int(n) => Some(n as usize),
+        ReservedRaw::Str(s) => parse_context_window(&s).map_err(serde::de::Error::custom)?,
+    })
+}
+
+/// 解析 `context_window` 输入：auto/default/""/0 → `None`（问服务端）；支持 `512k` / `1m`。
+pub fn parse_context_window(raw: &str) -> Result<Option<usize>, String> {
+    parse_reserved_tokens(raw).map_err(|_| {
+        format!("无法识别的 context_window: {raw:?}（例：1048576 / 1m / 512k / auto）")
     })
 }
 
@@ -1915,10 +1981,55 @@ mod tests {
         }
     }
 
+    /// `context_window` 认 `auto` / 简写；生效值按「服务端 > 配置 > 默认」；
+    /// `reserved_tokens` 被服务端 `max_output_tokens` 夹住（夹了才不会每请求 400）。
+    #[test]
+    fn context_window_auto_and_reserved_clamp() {
+        // 缺键 → 沿用默认（不是 auto）：老配置行为不变
+        let c: Config = toml::from_str("model = \"m\"\n").unwrap();
+        assert_eq!(c.context_window, Some(DEFAULT_CONTEXT_WINDOW));
+        assert_eq!(c.effective_context_window(), DEFAULT_CONTEXT_WINDOW);
+
+        // `"auto"` / `0` → 问服务端；问不到用内置默认
+        for raw in ["context_window = \"auto\"", "context_window = 0"] {
+            let c: Config = toml::from_str(raw).unwrap();
+            assert_eq!(c.context_window, None, "{raw}");
+            assert_eq!(c.effective_context_window(), DEFAULT_CONTEXT_WINDOW);
+        }
+        // 简写
+        let c: Config = toml::from_str("context_window = \"512k\"").unwrap();
+        assert_eq!(c.context_window, Some(512_000));
+        // 服务端解析到就优先（哪怕配置写了数字）
+        let mut c: Config = toml::from_str("context_window = \"512k\"").unwrap();
+        c.resolved_context_window = Some(2_000_000);
+        assert_eq!(c.effective_context_window(), 2_000_000);
+
+        // reserved_tokens 被服务端上限夹住（它就是要发的 max_tokens）
+        let mut c = Config::default(); // 128_000
+        c.resolved_max_output = Some(64_000);
+        assert_eq!(c.effective_reserved_tokens(), Some(64_000));
+        assert_eq!(c.context_budget(), DEFAULT_CONTEXT_WINDOW - 64_000);
+        // 没超就不动
+        c.resolved_max_output = Some(393_216);
+        assert_eq!(c.effective_reserved_tokens(), Some(128_000));
+
+        // 落盘：`None` 写成 `"auto"`（与 reserved_tokens 同一条约定）
+        let auto: Config = toml::from_str("context_window = \"auto\"").unwrap();
+        assert_eq!(auto.to_toml()["context_window"].as_str(), Some("auto"));
+        let num: Config = Config::default();
+        assert_eq!(
+            num.to_toml()["context_window"].as_integer(),
+            Some(1_048_576)
+        );
+    }
+
     #[test]
     fn budget_and_limits() {
         let config = Config::default();
-        assert_eq!(config.context_budget(), config.context_window - 128_000);
+        assert_eq!(
+            config.context_budget(),
+            config.effective_context_window() - 128_000
+        );
         assert_eq!(
             config.soft_limit(),
             (config.context_budget() as f64 * 0.8) as usize
@@ -2169,7 +2280,7 @@ lean = true
         let config = Config {
             model: "deepseek-v4-pro".into(),
             reserved_tokens: None, // → "auto"
-            context_window: 12_345,
+            context_window: Some(12_345),
             compaction: Some(CompactionConfig {
                 tool: None, // → tool = false
                 ..Default::default()
@@ -2182,7 +2293,7 @@ lean = true
         let back = Config::load(Some(&path)).expect("load");
         assert_eq!(back.model, "deepseek-v4-pro");
         assert_eq!(back.reserved_tokens, None, "\"auto\" 要读回 None");
-        assert_eq!(back.context_window, 12_345);
+        assert_eq!(back.context_window, Some(12_345));
         let comp = back.compaction.as_ref().expect("compaction");
         assert!(comp.tool.is_none(), "tool = false 读回 None（该级关闭）");
         assert!(comp.session.is_some(), "session 没关就还是表");

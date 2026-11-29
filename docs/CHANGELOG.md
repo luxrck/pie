@@ -28,6 +28,13 @@
   已删 —— 它本来就没生效（内层 `send()` 的 60s 早就把「上传 + 等响应头」卡死了），大文件慢网必超时。
   现在文档与非文档一条路。
 - 顺带：全仓 `cargo fmt --all`（`6ce1bb1`，纯格式）+ MEMORY/docs 整理入库（`1a0f83e`）。
+- **能力信息改从服务端拿**（同日晚些）：`GET /models` 其实返回 `context_window` / `max_output_tokens` /
+  `input_modalities` / `effort.supported_levels`（之前只解析了 `id`）。于是：
+  `llm::ModelInfo` 解析这些字段；`context_window = "auto"`（`0` 也算）= 问服务端、拿不到回退
+  1,048,576；`reserved_tokens` 按服务端 `max_output_tokens` **夹住**（实测 `400000 → 400
+  the valid range of max_tokens is [1, 393216]`，以前一个写错的配置会让每个请求都 400）；
+  `/thinking` 的候选改成 `none` + `supported_levels`（拉不到回退本地四档，**不拿它拦 `-t`** ——
+  `xhigh`/`minimal` 实测服务端照收）。显式写了 `context_window` 不发这次请求（省一次往返）。
 
 验证：`cargo test` 534 lib + 5 bin + 14 集成全绿；真端点跑通两条路（PDF 读出正文、PNG 答"红色"），
 会话文件里 tool 消息是纯文本、附件在紧随的 `synthetic` user 消息里。

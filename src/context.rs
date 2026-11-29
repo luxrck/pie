@@ -560,7 +560,7 @@ pub fn maybe_compact_tracked(
         stats.skipped = Some("auto compaction disabled ([compaction] auto = false)".to_string());
         return (stats, events, Vec::new());
     }
-    if config.context_window == 0 {
+    if config.effective_context_window() == 0 {
         return (stats, events, Vec::new());
     }
     let Some(tokens) = reported else {
@@ -904,7 +904,7 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("maybe");
         let config = Config {
-            context_window: 400,
+            context_window: Some(400),
             reserved_tokens: None,
             compaction: Some(CompactionConfig {
                 tool: Some(ToolCompaction {
@@ -950,7 +950,7 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("auto-no-session");
         let config = Config {
-            context_window: 400,
+            context_window: Some(400),
             reserved_tokens: None,
             compaction: Some(CompactionConfig::default()),
             ..Default::default()

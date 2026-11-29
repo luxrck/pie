@@ -207,6 +207,10 @@ pub struct Session {
     pub turn_count: usize,
     /// 启动时拉取的可用模型 id（`/model` 的候选；**不持久化**）。
     pub available_models: Option<Vec<String>>,
+    /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
+    model_infos: Option<Vec<crate::llm::ModelInfo>>,
+    /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
+    model_info_resolved: bool,
     /// 事件出口（订阅 / 广播）。**私有**：对外只经 [`Session::on`] 订阅（内部 `aturn` 自己 emit）。
     bus: EventBus,
     /// 当前回合的取消信号。**私有**：对外只经 [`Session::cancel`]（就地取消）与
@@ -313,9 +317,96 @@ impl Session {
     /// ⚠ 暂时只有单测在读它：入口是交互层（`/model`），一次性 CLI 用 `--models`。
     #[allow(dead_code)]
     pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
-        let models = self.llm.list_models().await?;
-        self.available_models = Some(models.clone());
-        Ok(models)
+        let infos = self.llm.fetch_models().await?;
+        let ids: Vec<String> = infos.iter().map(|m| m.id.clone()).collect();
+        self.model_infos = Some(infos); // 顺手把能力信息留下（窗口 / 输出上限 / 思考档位）
+        self.available_models = Some(ids.clone());
+        self.apply_model_info();
+        Ok(ids)
+    }
+
+    /// 解析**当前模型**的能力信息：窗口、单次输出上限、思考档位。
+    ///
+    /// 一次会话只试一次（失败也置位，别每轮都白打一次 `/models`）；`/model` 换模型时清掉重来。
+    /// 拿不到就**保持配置值 / 内置默认**，只告警一次 —— 老端点、中转站、离线都不能因此失败。
+    async fn resolve_model_info(&mut self) {
+        if self.model_info_resolved {
+            return;
+        }
+        self.model_info_resolved = true;
+        // **显式配了 `context_window` 就不为它多发一次请求**（省一次往返，也让测试里的
+        // 假端点不用多伺候一个连接）。`auto` 才问服务端；其能力信息一旦到手（比如 TUI
+        // 启动时 `/model ` 候选已经拉过）就顺手用上。
+        if self.config.context_window.is_none() && self.model_infos.is_none() {
+            match self.llm.fetch_models().await {
+                Ok(infos) => self.model_infos = Some(infos),
+                Err(e) => {
+                    crate::log::warn(format!(
+                        "[warn] 拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
+                    ));
+                    return;
+                }
+            }
+        }
+        self.apply_model_info();
+    }
+
+    /// 把已拉到的 `GET /models` 条目应用到当前模型（窗口 / 输出上限 / 告警）。
+    ///
+    /// 幂等：没有当前模型那条就什么都不做。`models()` 拉到之后也会调它（TUI 启动那条路）。
+    fn apply_model_info(&mut self) {
+        let model = self.llm.model.clone();
+        let Some(info) = self
+            .model_infos
+            .as_ref()
+            .and_then(|infos| infos.iter().find(|m| m.id == model))
+            .cloned()
+        else {
+            crate::log::warn(format!(
+                "[warn] 端点没列出模型 {model}：窗口 / max_tokens 上限用配置里的"
+            ));
+            return;
+        };
+        self.config.resolved_context_window = info.context_window;
+        self.config.resolved_max_output = info.max_output_tokens;
+        // 上限交给客户端去**夹**（配置值本身不动：那是用户写的东西，只在告警里说清楚）
+        self.llm
+            .set_max_output_limit(info.max_output_tokens.map(|n| n as u64));
+        if let (Some(reserved), Some(limit)) = (self.config.reserved_tokens, info.max_output_tokens)
+            && reserved > limit
+        {
+            crate::log::warn(format!(
+                "[warn] reserved_tokens {reserved} 超过服务端上限 {limit}：按 {limit} 用\
+                 （它同时是每请求的 max_tokens 与输入预算的预留）"
+            ));
+        }
+    }
+
+    /// 当前模型支持的思考档位（`/thinking` 的候选）：`none` + 服务端 `supported_levels`。
+    ///
+    /// 没解析到（老端点 / 离线 / 还没跑过回合）→ 退回本地的四档
+    /// （[`crate::config::reasoning_levels`]）。`none` 永远在里面：那是**关闭思考**（发
+    /// `thinking: {type: disabled}`），不属于服务端的 effort 档位。
+    pub fn thinking_levels(&self) -> Vec<String> {
+        let supported = self
+            .model_infos
+            .as_ref()
+            .and_then(|infos| infos.iter().find(|m| m.id == self.llm.model))
+            .and_then(|m| m.effort.as_ref())
+            .map(|e| e.supported_levels.clone())
+            .unwrap_or_default();
+        if supported.is_empty() {
+            return crate::config::reasoning_levels()
+                .map(str::to_string)
+                .collect();
+        }
+        let mut out = vec![crate::config::REASONING_NONE.to_string()];
+        for level in supported {
+            if !out.iter().any(|seen| *seen == level) {
+                out.push(level);
+            }
+        }
+        out
     }
 
     /// 切模型（`/model <id>`）：**只改本会话**（内存 + 客户端实例），**不写配置文件**。
@@ -332,6 +423,11 @@ impl Session {
     pub fn model(&mut self, name: &str) {
         let previous = std::mem::replace(&mut self.config.model, name.to_string());
         self.llm.model = name.to_string();
+        // 换模型 → 窗口 / 输出上限 / 思考档位都可能不同，能力信息重新解析
+        self.model_info_resolved = false;
+        self.config.resolved_context_window = None;
+        self.config.resolved_max_output = None;
+        self.llm.set_max_output_limit(None);
         if previous != name {
             self.log_llm_change();
             self.bus.send(
@@ -955,6 +1051,9 @@ impl Session {
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
         let started = std::time::Instant::now();
+        // 当前模型的能力信息（窗口 / 输出上限 / 思考档位）：一次会话解析一次，
+        // 放在 TurnStart 之前 —— 压缩水位与 `max_tokens` 都要用它。
+        self.resolve_model_info().await;
         // 取消信号是**会话级**的（不是形参）：新回合从「未取消」开始。
         self.cancel.reset();
         // 先把出口 clone 出来（`EventBus` 内部是 `Arc`）：之后就不必再借 `self`。
@@ -2521,7 +2620,8 @@ impl Session {
     /// 上下文占用（API 上报）/ 水位 / 输入预算 / 各角色条数 / 压缩事件 / API 用量。
     pub fn usage_report(&self) -> String {
         let limit = self.config.context_budget();
-        let reserved = match self.config.reserved_tokens {
+        // 显示**生效值**（被服务端上限夹过的那个）：与 `context_budget()` 同一口径
+        let reserved = match self.config.effective_reserved_tokens() {
             Some(n) => config::thousands(n as i64),
             None => "服务端默认".to_string(),
         };
@@ -2563,7 +2663,7 @@ impl Session {
         parts.push(format!(
             "输入预算 {} = 上下文窗口 {} − 输出预留 {reserved}",
             config::thousands(limit as i64),
-            config::thousands(self.config.context_window as i64)
+            config::thousands(self.config.effective_context_window() as i64)
         ));
         parts.push(format!("各角色条数：{roles_txt}"));
 
@@ -2651,6 +2751,8 @@ impl Session {
             parent: None,
             turn_count: 0,
             available_models: None,
+            model_infos: None,
+            model_info_resolved: false,
             bus: EventBus::new(),
             actions: Actions::new(cancel.clone(), &state),
             cancel,
@@ -3557,6 +3659,34 @@ mod tests {
         assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
         assert!(s.files.is_empty(), "也不该留上传记录");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/thinking` 的候选：`none` + 当前模型 `effort.supported_levels`；没有能力信息就本地四档。
+    #[test]
+    fn thinking_levels_follow_the_model_entry() {
+        let _g = env_lock();
+        let config = Config::default();
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        assert_eq!(
+            s.thinking_levels(),
+            ["none", "low", "high", "max"],
+            "回退四档"
+        );
+
+        s.llm.model = "m1".into();
+        s.model_infos = Some(vec![crate::llm::ModelInfo {
+            id: "m1".into(),
+            effort: Some(crate::llm::ModelEffort {
+                supported_levels: vec!["low".into(), "max".into()],
+                default_level: Some("low".into()),
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(s.thinking_levels(), ["none", "low", "max"], "服务端说了算");
+
+        // 别的模型 / 没有 effort 字段 → 回退
+        s.llm.model = "m2".into();
+        assert_eq!(s.thinking_levels(), ["none", "low", "high", "max"]);
     }
 
     /// 每个请求最多 20 个文档块（服务端硬限制，2026-11-29 实测）：超过就把**最老的**降级成
@@ -4508,7 +4638,7 @@ mod tests {
         let dir = pie_dir_tmp("stat");
         let path = dir.join("s.jsonl");
         let config = Config {
-            context_window: 100_000,
+            context_window: Some(100_000),
             reserved_tokens: Some(4_000),
             ..Default::default()
         };

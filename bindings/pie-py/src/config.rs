@@ -86,11 +86,11 @@ impl PyConfig {
     }
 
     #[getter]
-    fn context_window(&self) -> usize {
+    fn context_window(&self) -> Option<usize> {
         self.inner.context_window
     }
     #[setter]
-    fn set_context_window(&mut self, value: usize) {
+    fn set_context_window(&mut self, value: Option<usize>) {
         self.inner.context_window = value;
     }
 
@@ -297,7 +297,10 @@ impl PyConfig {
             self.inner.model,
             self.inner.base_url,
             masked,
-            self.inner.context_window,
+            match self.inner.context_window {
+                Some(n) => n.to_string(),
+                None => "auto".to_string(),
+            },
             self.inner.context_budget()
         )
     }

@@ -848,6 +848,9 @@ pub struct LlmClient {
     timeout: Duration,
     /// 同一个数的秒值（只用于报错文案）。
     timeout_secs: f64,
+    /// 服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）。`Some` 就夹住，
+    /// 免得配置写超了每个请求都 400（实测：`400000 → 400 the valid range of max_tokens is [1, 393216]`）。
+    max_output_limit: Option<i64>,
 }
 
 /// 重试等待的上限：再长也不把一个回合卡死。
@@ -925,6 +928,7 @@ impl LlmClient {
             max_retry_delay: config.max_retry_delay_seconds,
             timeout: Duration::from_secs_f64(timeout_secs),
             timeout_secs,
+            max_output_limit: None,
         })
     }
 
@@ -939,6 +943,11 @@ impl LlmClient {
     /// 换 `max_tokens`（SDK 的 `Pie::reasoning_effort`/`reserved_tokens` 同步用）。
     pub fn set_max_tokens(&mut self, n: Option<i64>) {
         self.max_tokens = n;
+    }
+
+    /// 记下服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）→ 发请求时夹住。
+    pub fn set_max_output_limit(&mut self, limit: Option<u64>) {
+        self.max_output_limit = limit.and_then(|n| i64::try_from(n).ok());
     }
 
     /// 客户端默认的思考深度（配置值，**已归一**：`None` = 关掉）。
@@ -1056,6 +1065,12 @@ impl LlmClient {
             map.insert("response_format".into(), json!({"type": kind}));
         }
         if let Some(mt) = max_tokens.or(self.max_tokens) {
+            // 服务端只认 `[1, max_output_tokens]`（实测 400000 → 400）：超了就夹住，别让
+            // 一个写错的配置把每个请求都打成 400（调用方解析到上限时会告警一次）。
+            let mt = match self.max_output_limit {
+                Some(limit) => mt.min(limit),
+                None => mt,
+            };
             map.insert("max_tokens".into(), json!(mt));
         }
         // 温度：只在按次给了才发（配置里没有这一项，不猜）
@@ -1272,15 +1287,27 @@ impl LlmClient {
 
     /// 拉取端点可用模型 id（`GET /models`），已排序。
     pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+        let mut ids: Vec<String> = self
+            .fetch_models()
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// `GET /models` 全量（含能力字段）。`list_models` 就是它取 id。
+    ///
+    /// 一次会话里调用方自己决定要不要缓存（`Session` 缓存一份给窗口 / 思考档位用）。
+    pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         self.with_retry(
             "模型列表请求",
             || async move {
                 let parsed: ModelsResponse = self
                     .send_json(self.http.get(self.url("models")).bearer_auth(&self.api_key))
                     .await?;
-                let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
-                ids.sort();
-                Ok(ids)
+                Ok(parsed.data)
             },
             |attempt, e| default_retry(self.max_retries, attempt, e),
         )
@@ -1767,7 +1794,7 @@ struct StreamFunction {
 #[derive(Deserialize)]
 struct ModelsResponse {
     #[serde(default)]
-    data: Vec<ModelEntry>,
+    data: Vec<ModelInfo>,
 }
 
 /// 账号余额（`GET /user/balance` 的原样响应）。
@@ -1798,10 +1825,34 @@ pub struct BalanceInfo {
     pub topped_up_balance: String,
 }
 
-#[derive(Deserialize)]
-struct ModelEntry {
-    #[serde(default)]
-    id: String,
+/// `GET /models` 的一条：`id` 一直都有，其余是服务端后加的**能力信息**（缺了就是 `None`）。
+///
+/// 为什么要它：窗口 / 输出上限 / 输入模态 / 思考档位以前只能写死在代码里（那份模型名白名单
+/// 就是这么来的，2026-11-29 删了）。服务端现在给，就照它来 —— 但**永远当"可选信息"**：
+/// 老端点、中转站、离线都不能因此失败（`#[serde(default)]` + 调用点回退）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelInfo {
+    pub id: String,
+    /// 展示名（`DeepSeek-V4.1-Flash`），只给人看
+    pub name: Option<String>,
+    /// 上下文窗口（**输入 + 输出一起算**）
+    pub context_window: Option<usize>,
+    /// 单次输出上限（= `max_tokens` 的合法上限）
+    pub max_output_tokens: Option<usize>,
+    /// 输入模态：`["text"]` / `["text","image"]`
+    pub input_modalities: Vec<String>,
+    /// 思考档位：`supported_levels` / `default_level`
+    pub effort: Option<ModelEffort>,
+}
+
+/// 模型支持的思考档位（`effort.supported_levels`）。**只当提示**：别名（`xhigh` / `minimal`）
+/// 服务端照收（2026-11-29 实测 200），所以别拿它拦截 `-t`。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelEffort {
+    pub supported_levels: Vec<String>,
+    pub default_level: Option<String>,
 }
 
 #[cfg(test)]
@@ -2157,6 +2208,51 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(empty.to_api()["content"], "");
+    }
+
+    /// `GET /models` 的能力字段：解析出来、缺字段不炸；`max_tokens` 被服务端上限夹住。
+    #[test]
+    fn models_carry_capabilities_and_clamp_max_tokens() {
+        let json = r#"{"object":"list","data":[
+            {"id":"m1","name":"M-O1","context_window":1000,"max_output_tokens":200,
+             "input_modalities":["text","image"],
+             "effort":{"supported_levels":["low","high"],"default_level":"high"}},
+            {"id":"m2"}]}"#;
+        // 假端点要求把 HTTP 响应的头部一起写进去（带 body 长度，客户端才读得完）
+        let body: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            )
+            .into_boxed_str(),
+        );
+        let base = fake_sse_endpoint(body);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = sse_client(&base);
+        let models = rt.block_on(client.fetch_models()).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "m1");
+        assert_eq!(models[0].context_window, Some(1000));
+        assert_eq!(models[0].max_output_tokens, Some(200));
+        assert_eq!(models[0].input_modalities, ["text", "image"]);
+        let effort = models[0].effort.as_ref().expect("effort");
+        assert_eq!(effort.supported_levels, ["low", "high"]);
+        assert_eq!(effort.default_level.as_deref(), Some("high"));
+        // 老端点只给 id：其余全是 None / 空，不炸
+        assert_eq!(models[1].context_window, None);
+        assert!(models[1].effort.is_none());
+
+        // 夹：配置要 500，服务端上限 200 → 发出去的 `max_tokens` 是 200
+        let base = fake_sse_endpoint(body);
+        let mut client = sse_client(&base);
+        client.set_max_tokens(Some(500));
+        client.set_max_output_limit(Some(200));
+        let b = client.request_body(&[], &[], false, false, RequestOptions::default());
+        assert_eq!(b["max_tokens"], 200, "{b}");
+        // 没设上限就照发（老端点 / 还没解析到）
+        client.set_max_output_limit(None);
+        let b = client.request_body(&[], &[], false, false, RequestOptions::default());
+        assert_eq!(b["max_tokens"], 500, "{b}");
     }
 
     /// 超时错误要**说清楚在等什么、等了多久**。

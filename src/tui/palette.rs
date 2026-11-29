@@ -88,7 +88,13 @@ pub fn removed_hint(text: &str) -> Option<&'static str> {
 }
 
 /// 输入值对应的补全候选（空 `Vec` = 不显示面板）。
-pub fn matches(value: &str, models: &[String], model: &str, effort: &str) -> Vec<(String, String)> {
+pub fn matches(
+    value: &str,
+    models: &[String],
+    model: &str,
+    effort: &str,
+    levels: &[String],
+) -> Vec<(String, String)> {
     if !value.starts_with('/') {
         return Vec::new();
     }
@@ -109,7 +115,11 @@ pub fn matches(value: &str, models: &[String], model: &str, effort: &str) -> Vec
     }
     // `/thinking <prefix>`：列思考级别
     if let Some(prefix) = value.strip_prefix("/thinking ") {
-        return crate::config::reasoning_levels()
+        // 候选来自**当前模型**支持的档位（服务端 `effort.supported_levels`）；
+        // 还没拉到就用本地四档（见 `App::thinking_levels` 的初值）。
+        return levels
+            .iter()
+            .map(String::as_str)
             .filter(|lv| lv.starts_with(prefix))
             .map(|lv| {
                 let desc = if lv == effort {
@@ -198,46 +208,68 @@ mod tests {
         vec!["deepseek-chat".into(), "deepseek-flash".into()]
     }
 
+    /// `/thinking` 的候选（本地四档）—— 线上来自服务端 `effort.supported_levels`。
+    fn levels() -> Vec<String> {
+        crate::config::reasoning_levels()
+            .map(str::to_string)
+            .collect()
+    }
+
     #[test]
     fn matches_commands_by_prefix() {
-        let found = matches("/co", &models(), "deepseek-flash", "high");
+        let found = matches("/co", &models(), "deepseek-flash", "high", &levels());
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, vec!["/compact", "/compact tools", "/compact turns"]);
 
         // 完整命令也留着（面板不闪断）
-        let found = matches("/help", &models(), "deepseek-flash", "high");
+        let found = matches("/help", &models(), "deepseek-flash", "high", &levels());
         assert_eq!(found.len(), 1);
 
         // 非 `/` 开头：不显示
-        assert!(matches("你好", &models(), "deepseek-flash", "high").is_empty());
+        assert!(matches("你好", &models(), "deepseek-flash", "high", &levels()).is_empty());
         // `/balance` 也在表里（前缀命中）
-        let found = matches("/bal", &models(), "deepseek-flash", "high");
+        let found = matches("/bal", &models(), "deepseek-flash", "high", &levels());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/balance");
         assert!(is_known_command("/balance"));
         // 不是已知命令的绝对路径也别乱弹（`/home/x.png` 不命中任何候选）
-        assert!(matches("/home/luxrck/x.png", &models(), "deepseek-flash", "high").is_empty());
+        assert!(
+            matches(
+                "/home/luxrck/x.png",
+                &models(),
+                "deepseek-flash",
+                "high",
+                &levels()
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn matches_model_and_thinking_prefixes() {
-        let found = matches("/model deepseek-f", &models(), "deepseek-flash", "high");
+        let found = matches(
+            "/model deepseek-f",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/model deepseek-flash");
         assert_eq!(found[0].1, "← 当前");
 
-        let found = matches("/model ", &models(), "deepseek-chat", "high");
+        let found = matches("/model ", &models(), "deepseek-chat", "high", &levels());
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].1, "← 当前");
 
-        let found = matches("/thinking ", &models(), "x", "high");
+        let found = matches("/thinking ", &models(), "x", "high", &levels());
         assert_eq!(found.len(), 4);
         assert!(
             found
                 .iter()
                 .any(|(c, d)| c == "/thinking high" && d == "← 当前")
         );
-        let found = matches("/thinking l", &models(), "x", "high");
+        let found = matches("/thinking l", &models(), "x", "high", &levels());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/thinking low");
     }

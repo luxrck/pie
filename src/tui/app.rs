@@ -65,6 +65,8 @@ pub enum UiEvent {
     ShellDone(Status, String),
     /// 后台拉到的可用模型列表（`/model ` 的补全候选）
     Models(Vec<String>),
+    /// 当前模型支持的思考档位（`/thinking ` 的候选；`none` + 服务端 `supported_levels`）
+    ThinkingLevels(Vec<String>),
     /// 后台建好的 `@` 文件补全索引（`None` = 建失败，当作没有）
     FilesIndex(Option<Arc<files::Index>>),
     /// 余额查询结果（启动时 / 每回合结束后 / `/balance`）
@@ -192,6 +194,8 @@ pub struct App {
     lean: bool,
     /// 端点可用模型（`/model ` 的补全候选；启动时后台拉，失败了就空着）
     models: Vec<String>,
+    /// `/thinking ` 的候选：`none` + 当前模型 `effort.supported_levels`；拉到之前用本地四档
+    thinking_levels: Vec<String>,
     /// `@` 文件补全的索引（cwd 的文件树，尊重 `.gitignore`）；`None` = 还没建好
     file_index: Option<Arc<files::Index>>,
     /// 「目录已补全」留下的锚点：`@` 已经被吃掉了，靠它接着往下钻（见 [`files::PathSession`]）
@@ -318,6 +322,9 @@ impl App {
             should_quit: false,
             lean,
             models: Vec::new(),
+            thinking_levels: crate::config::reasoning_levels()
+                .map(str::to_string)
+                .collect(),
             file_index: None,
             path_session: None,
             index_building: false,
@@ -787,6 +794,11 @@ impl App {
         self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
         match event {
             UiEvent::Models(models) => self.models = models,
+            UiEvent::ThinkingLevels(levels) => {
+                if !levels.is_empty() {
+                    self.thinking_levels = levels;
+                }
+            }
             UiEvent::FilesIndex(result) => {
                 self.index_building = false;
                 self.index_stale = false;
@@ -1369,6 +1381,7 @@ impl App {
                 &self.models,
                 &self.snapshot.model,
                 &self.snapshot.reasoning_effort,
+                &self.thinking_levels,
             ),
             None,
         )
@@ -1487,6 +1500,8 @@ impl App {
             let mut guard = session.lock().await;
             if let Ok(models) = guard.models().await {
                 let _ = tx.send(UiEvent::Models(models));
+                // 顺手取当前模型的思考档位（服务端 `effort.supported_levels`）
+                let _ = tx.send(UiEvent::ThinkingLevels(guard.thinking_levels()));
             }
         });
     }

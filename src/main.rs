@@ -351,7 +351,7 @@ async fn run(cli: Cli) -> i32 {
         );
         eprintln!(
             "上下文窗口 {} tokens，可用输入预算 {}（为输出预留 {}）",
-            config.context_window,
+            config.effective_context_window(),
             config.context_budget(),
             config.reserved_tokens.unwrap_or(0)
         );

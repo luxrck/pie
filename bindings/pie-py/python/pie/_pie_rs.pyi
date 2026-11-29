@@ -217,7 +217,8 @@ class Config:
     base_url: str
     api_key: str
     reasoning_effort: str
-    context_window: int
+    context_window: int | None
+    """上下文窗口（输入 + 输出一起算）。`None` = auto：问服务端（`GET /models`），拿不到用内置默认。"""
     reserved_tokens: int | None
     """`None` = 不发 `max_tokens`（配置文件里写 `"auto"`）。"""
     max_retries: int

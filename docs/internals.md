@@ -524,7 +524,17 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **请求体只有一处出口** `request_body`（`complete` / `stream` 共用）：`model` + `messages`，可选 `tools` / `reasoning_effort` 或关闭思考的 `thinking:{type:disabled}` / `max_tokens` / `stream`+`stream_options`。**按次覆盖**走 `llm::RequestOptions`（enum、按协议分：现在只有 `ChatCompletions { reasoning_effort: Option<&str>, response_format: ResponseFormat }`，将来 Responses API = 加一个变体；`Default` 手写）—— 从 `LlmClient::complete`/`stream` 一路透到 `Session::aturn` 与绑定的 `turn`/`aturn`/`turn_future`/`run`/`arun`（CLI/TUI 不暴露、传 `RequestOptions::default()`）；`reasoning_effort` 的 `None` = 客户端自身的，空串/`none` = 关闭思考，`response_format` 的 `Text` 默认 = **不发**该字段。归一逻辑住 `config::normalize_reasoning_effort`（`Config` 那个方法也调它）。对照文档**没补**的：`temperature`/`top_p`/`stop`/`tool_choice`/`logprobs`/`user_id`（两个 `*_penalty` 已 deprecated、不发是对的）。
 - 重试收敛成**唯一驱动器** `LlmClient::with_retry(what, op, decide)` + 枚举 `Retry::{Backoff, Now, Give}`：`complete`/`list_models` 用 `default_retry`（额度 = `1 + max_retries`，只认 408/409/429/5xx 与传输层异常），`stream` 的两条特例写在它自己的 `decide` 里（**已吐过增量 → Give**；400 拒 `stream_options` → 改写开关 + `Now`，不占额度）。`Retry-After` 优先并夹在 `[1.0, 60.0]`。重试进度走 `log::progress(key, …)` 分组，TUI 侧**就地更新同一块**。
 - **超时按「等不到数据」算，不按总时长**（2026-10-17）：client 只设 `connect_timeout`；非流式 `send_json` 整体限时；流式 `send` 限响应头、`stream_once` 对每个 `stream.next()` 按**静默期**限时（`timeout_seconds`）。reqwest 的 client 级 `.timeout()` 覆盖整个 body（长回答必被砍），且 body 阶段错误被包成 `Kind::Decode` → 误报 `error decoding response body`。新增 `LlmError::Timeout { what, secs }`；`Transport` 的 Display 带 `source()` 链（`chain`，四层 / 300 字）。
-- 上下文两笔账：`context_window`（输入+输出一起算）与 `reserved_tokens`（= 发给 API 的 `max_tokens`，`None`/`auto` = 不发）。服务端按「输入 + max_tokens ≤ 窗口」**预检**，超了直接 400 → 水位必须相对 `context_budget` 算。窗口大小服务端只在超限报错里告诉你（`GET /models` 只给 id）；本部署 deepseek-flash 实测窗口 1,048,576、`max_tokens` 合法区间 `[1, 393216]`。
+- **上下文两笔账，别搞混**（2026-11-29 实测确认）：
+
+  | 名字 | 含义 | 实测 |
+  | --- | --- | --- |
+  | `context_window` | **输入 + 输出合计**的窗口 | `/models` 报 1,048,576 |
+  | `max_tokens`（= 我们的 `reserved_tokens`） | **本次输出**的上限 | 同一段 `prompt_tokens=2037` 的输入，`max_tokens=1` 照样 200、`completion_tokens=1`（所以它**不是**"输入+输出"） |
+  | `total_tokens` | 服务端回报的实际用量（`prompt + completion`），不是限制 | — |
+
+  所以 `context_budget = context_window − reserved_tokens` 的含义是"窗口减去留给输出的额度 = 输入还能塞多少"；服务端按「输入 + max_tokens ≤ 窗口」**预检**，超了直接 400（这条是 2026-09-30 那轮测的，之后没变）。
+- **`reserved_tokens` 就是请求体里发的 `max_tokens`**（`LlmClient::new` 拿它初始化，`request_body` 每次发出去）—— 所以它同时是「回复长度上限」和「窗口预留」。**服务端只认 `[1, max_output_tokens]`**（实测 `400000 → 400 Invalid max_tokens value, the valid range of max_tokens is [1, 393216]`）→ 从 `/models` 解析到上限后**夹住**（`effective_reserved_tokens`，只告警一次，不改用户配置）。
+- **窗口 / 输出上限 / 思考档位都从 `GET /models` 来**（2026-11-29 起）：`llm::ModelInfo { context_window, max_output_tokens, input_modalities, effort{supported_levels, default_level} }`。`context_window = "auto"`（`0` 也算）＝问服务端，拿不到回退 `DEFAULT_CONTEXT_WINDOW`（1,048,576）+ 告警一次；显式写了数字就不发这次请求（省一次往返，TUI 顺手拉到也一样应用）。`/thinking` 的候选 = `none` + 当前模型 `effort.supported_levels`（拉不到回退本地四档；`supported_levels` **只当提示**，`xhigh`/`minimal` 实测服务端照收，所以不拿它拦 `-t`）。
 
 ### CLI（main.rs）
 
@@ -554,7 +564,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### 配置 / 提示词 / 记忆
 
-- 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**配置文件优先，环境变量只兜底**——文件里显式给了非空值（原始 TOML 里这一项存在且非空白）就用文件里的，缺键/空串/全空白才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（2026-10-27 改；以前是无条件覆盖）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠 `OPENAI_API_KEY` 兜底或手填。`Config.tools`（`[tools.read]` 这种）按下划线私有参数注入，只注入下划线且不覆盖显式传参。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
+- 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**配置文件优先，环境变量只兜底**——文件里显式给了非空值（原始 TOML 里这一项存在且非空白）就用文件里的，缺键/空串/全空白才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（2026-10-27 改；以前是无条件覆盖）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠 `OPENAI_API_KEY` 兜底或手填。`context_window` 可写数字或 `"auto"`（`None` = 问服务端）；`Config.tools`（`[tools.read]` 这种）按下划线私有参数注入，只注入下划线且不覆盖显式传参。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
 - 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：解析与读取只在 `Storage::prompt_file` 一处（绝对 → 项目根 → cwd；项目根 = 含任一提示词文件或 `.git` 的最近祖先），返回 `PromptFile { path, text }`；项目记忆拼进 prompt 时带**完整路径**（2026-10-27）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
 - **时间只有一个时钟出口**（`config.rs`）：`config::now() -> Duration` 是唯一碰 `SystemTime` 的地方，其余是**纯函数**——`fmt_local`（展示，本地偏移走 `localtime_r`）、`civil`（Hinnant 的 civil_from_days，私有）。**落盘统一 unix 秒数字**（压缩事件的 `ts` / `uploaded_at`），显示层才格式化；旧会话里的 ISO `ts` 只被原样打印，不解析。
 
