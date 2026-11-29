@@ -17,7 +17,8 @@ python examples/scenes_workflow.py
 三步为什么这么切：
 1. 扩充只有**一条对话** —— 经验靠同一段历史 + 一个可写文件长出来，一并行就没了因果链；
 2. 收敛看**数据**（`scenes.jsonl` 的行数增量），不看模型自述；
-3. 扇出用 `brief` 而不是 `forked` —— 经验是结论级的，子任务共享同一段前缀，缓存能命中。
+3. 扇出默认**不带**父历史（`Inherit::None`）；要共享经验包就先跑 ②（`p.brief(..)`），再 `.brief(brief)`
+   —— 经验是结论级的，所有子任务前缀逐字节相同 → 缓存能命中。用 `forked` 则是"复制父的原话"，贵 N 倍。
 
 子任务**不给工具、也不开长思考**（`tools(pie.Registry())` + `reasoning_effort("none")`）：
 它们只是「照着经验包写 3 条 JSON」。给了工具它们会真的去 `ls` / `read` 整个仓库（实测一条子任务能跑
@@ -26,7 +27,7 @@ python examples/scenes_workflow.py
 进度：主链每轮一行（`⠹ 把种子扩充成场景… · Thought for 3.4s` →
 `⠹ 把种子扩充成场景… · • read(seeds.jsonl)` → 完了定格成
 `✓ 把种子扩充成场景… · 70.8s · 11 step(s) · 未命中（判据 0.01s）`），
-扇出是一条进度条（`.progress(True)`；只报进度与计数，不报时间）。
+扇出是一条进度条（`.progress(pie.ProgressBar.basic())`；只报进度与计数，不报时间）。
 """
 
 import asyncio
@@ -97,7 +98,8 @@ async def main() -> None:
     # (ROOT / "brief.md").write_text(brief, encoding="utf-8")
     # print(f"经验包 {len(brief)} 字 → {ROOT / 'brief.md'}")
 
-    # ③ 扇出：每个场景一条子任务，各自一条独立会话；`inherit("brief")` 让它俩共享经验包前缀
+    # ③ 扇出：每个场景一条子任务，各自一条独立会话（`Inherit::None` = 只带自己的 prompt）。
+    #    要把经验包当共享前缀就打开 ②，改成 `.brief(brief)`（所有子任务前缀逐字节相同 → 缓存命中）。
     async def synth(child: pie.Pie, item: dict) -> str:
         key, scene = item["id"], item["data"]
         out = await child.chat(SYNTH.format(id=key, title=scene.get("title", "")))
@@ -108,18 +110,18 @@ async def main() -> None:
     rows = await (
         p.reasoning_effort("none")  # 只是写 JSON，用不着长思考（high 的思考会把静默超时撞满）
         .spawn(pending, id="id")
-        .each(synth)  # 每条跑一段任意代码（Python 协程）
+        .map(synth)  # 每条跑一段任意代码（同步函数或协程都行）
         .tools(pie.Registry())  # 空表 = 不给工具（否则它会去 ls/read 整个仓库，慢十几倍）
-        .inherit(None)  # 只带经验包（共享前缀 → 缓存能命中），不复制父的原话
         .concurrency(CONCURRENCY)
-        .progress(True)  # stderr 上一条进度条（kept/failed/ETA；非 tty 自动关）
+        .progress(pie.ProgressBar.basic())  # stderr 上一条进度条（非 tty 自动关）
         .collect()
     )
 
     # ④ 收口交给纯代码：一条子任务的产物落一行（`_prov` 记哪版经验、哪条子会话）
     for row in rows:
+        # `map` 的返回值就是新的 `Sample.data`（这里是一条 task 的正文）
         tasks.upsert(
-            {"key": row.key, "text": row.text},
+            {"key": row.id, "text": row.data},
             prov={"brief": row.brief, "child": row.session_dir},
         )
     tasks.flush()

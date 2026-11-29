@@ -47,9 +47,10 @@ def _child_session(S: SessionProxy, instance: str) -> pie.Session:
 
     child_id = f"{S.session_id}-{instance}"
     path = pie.session_dir(child_id)
-    if Path(path, "messages.jsonl").exists():
+    # 会话目录里现在是 `session.jsonl`（entry 流，`format: 3`）；老的 `messages.jsonl` 只在读旧会话时兜底
+    if Path(path, "session.jsonl").exists():
         return pie.Session.load(path, config, llm, tools)
-    return pie.Session.new(config, llm, tools, id=child_id, parent=S.session_id)
+    return pie.Session.new(config, llm, tools, dir=path, parent=S.session_id)
 
 
 @tool(
