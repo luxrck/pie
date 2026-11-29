@@ -1,0 +1,395 @@
+# SDK（`Pie` / `Chat` / `Batch` / `Llm`）—— API 面与决策
+
+> 2026-11-29 合并：原 `docs/sdk-design.md`（2026-11-24 的 API 面设计，已删）+ 另一台设备上的项目记忆
+> `mem.md`（2026-11-19 ~ 11-24 的架构决策与踩坑，已删）。**红线与当前状态**见 `MEMORY.md`；
+> 历史见 `docs/CHANGELOG.md`；Python 侧见 `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
+
+## 0. 一句话与全景
+
+**`Pie` 是「一条任务的执行体（配置 + 会话槽）」，`Batch` 是「一批样本流过若干阶段」，
+`Chat` 是「一条对话链」，`Llm` 是「一次无状态调用」。** 四者都由同一个 `Pie` 派生，
+共享它的配置、取消树、缓存、记账。
+
+```
+Pie ──┬─ chat(text)          → Chat        一条对话链（多步 / until / 工具循环）
+      ├─ batch(src)          → Batch       一批样本（每条一个运行时视图）
+      ├─ spawn(src)          → Batch       同上，但每条一条**受管子会话**（落盘 + 回执）
+      ├─ llm()               → Llm         一次无状态调用（不建会话、不进历史）
+      ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）
+      └─ brief(n)            → Brief       从当前对话蒸馏经验包
+```
+
+## 1. API 面
+
+### 1. `Pie`（41 个 `pub fn`）
+
+
+**配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` / `cache` /
+`tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` / `tape` / `recording` / `builtin_tools`
+
+**会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
+`fork(Inherit)` / `ephemeral()`（临时会话，只读）/ `save` / `session_id` / `session_dir` /
+`history` / `try_history` / `summary` / `session_usage` / `steps` / `usage` / `hits`
+
+**干活**：`chat` / `run`（一句 → 正文）/ `batch` / `spawn` / `brief` / `llm`
+
+**控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
+
+**远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
+
+**「会话槽」的三态**：`Empty`（还没对话）→ `Live`（有会话，`ephemeral` 或落盘）→ 落盘与否由
+`session_dir()` 表达（`None` = 临时会话：不 save、不压缩、不可 `/clear`、工具超限只截断）。
+
+### 2. `Chat`（10 个方法，`IntoFuture`）
+
+
+| 方法 | 作用 |
+|---|---|
+| `chat(text)` / `then(f)` | 入队一句 / 用上一轮答复算下一句 |
+| `tools(..)` | **从这一步起**换工具集（不消耗回合） |
+| `until(子串 \| 谓词)` | 重复**最后一步**直到成立（必须配 `max_turns`） |
+| `max_turns(n)` / `max_steps(n)` / `parallel_tools(on)` | 停机与限额 |
+| `json(on)` | 每一回合都要 `response_format: json_object`（只要求、不解析） |
+| `on_turn(f)` | 每轮后的副作用（收 `Round` 快照） |
+| `run()` / `.await` | → `ChatOutcome { texts, text, steps }` |
+
+`Chat` **持有**一份 `Pie`（克隆共享会话槽），所以 `p.chat(..)` 之后 `p` 立刻可用。
+
+### 3. `Batch<T>`（23 个方法 + `Stream`）
+
+
+**源**：`Vec` / `Json::file(path).on_error(..).id_field(..).skip_lines(..).array()` / `iter(..)`，
+统一由 `Source` trait 抽象（`total()` 给进度条分母）。
+
+**旋钮**：`concurrency(n)` / `on_error(Keep|FailFast)` / `progress(sink)` / `take` / `skip` /
+`resume(path)`（跳过已完成的 id）/ `sessions` / `inherit` / `brief(text)` / `tools(..)` / `max_steps(n)`
+
+**阶段**（惰性登记，只跑一次）：`map` / `sequential` / `concurrent(n, f)` / `unordered` /
+`filter` / `flat_map` / `dedup`
+
+**终端**：`collect::<Vec<_> | Collected<_> | Result<..>>()` / `collect_samples()` /
+`for_each(f)` / `run()` / `write_jsonl(path)`，**外加 `impl Stream`**（`while let Some(step) = b.next().await`）。
+
+**闭包拿到什么**：`Fn(Pie, Sample<T>) -> Result<U>`。那个 `Pie` 是**这条样本的句柄**：
+
+| 入口 | 每条 item 拿到 | 落盘 / 回执 |
+|---|---|---|
+| `p.batch(src)` | 运行时视图（`chat` 随用随建，聊完即弃） | ✗ |
+| `p.spawn(src)` = `batch(src).sessions().concurrency(8)` | 懒建子会话（第一次 `chat` 才建） | ✓（`<父>/children/<id>/`） |
+
+`filter` / `flat_map` 的闭包**永远拿视图**（它们是“决定”，不是“干活”）。
+
+**回执**：`Sample { id, data, meta, session_dir, steps, usage, brief }` —— 前四个字段永远有，
+后四个只在会话型批里填（`Policy::close`）。
+
+### 4. `Llm`（13 个方法）—— 旋钮就在句柄上
+
+
+```rust
+pub struct Llm { pie, model, temperature, max_tokens, reasoning_effort, json, cache }  // 后六个 Option
+```
+
+- 派生：`model(id)` / `temperature(t)` / `max_tokens(n)` / `cache(c)` /
+  `reasoning_effort(level)` —— 都返回**新句柄**（`#[must_use]`），链式天然合并；
+- 消费：`text(prompt)` / `chat(&[Message])` / `json::<T>(prompt)`（解析失败自动重问一次）/
+  `choose(prompt, &[&str])` / `yes(q, ctx)` /
+  `complete(&[Message], &[Value])`（= `complete_with(.., ResponseFormat::Text)`）/
+  `complete_with(.., ResponseFormat::JsonObject)` -> `Completion`；
+  **在 `Llm` 上“要 JSON”就等于“要一个 `T`”** —— 所以没有 `json_mode` 这种旋钮：`json::<T>` 是
+  与 `text`/`chat` 平级的入口，它自己发 `response_format`；`complete` 默认 `Text`，要 JSON **格式**
+  就 `complete_with(.., JsonObject)`（Python 是 `complete(..., response_format="json")`）。
+- **不跑工具循环**（`complete` 只把 `tool_calls` 交回）；工具循环是 `Pie::chat`。
+
+### 5. 策略与值类型
+
+
+```rust
+pub enum ErrorPolicy { Keep, FailFast }   // 一条轴：源里读不出来的记录 + 阶段里失败的样本
+pub enum Cache { Off, Storage, Session, Dir(PathBuf) }   // 响应缓存（按请求指纹）
+pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的上下文策略
+```
+
+⚠ `Inherit` 只服务 `Pie::fork(..)`（要**立即**建会话的场合）；**批**上的写法是 `.inherit()`
+（无参 = 复制父历史）+ `.brief(text)`（两者可组合，见 §1.3）。`Budget { children, steps_per_child }`
+已从核心库删除（`steps_per_child` → `.max_steps(n)`，`children` 预检归调用方）。
+
+- `Stats { items, kept, dropped, failed, calls, tokens_prompt, tokens_completion, cache_hits,
+  tape_hits, elapsed, failures }`：`Tally` 在跑流时累加，**只有终端能给出**（裸流不背）；
+- `Collected<T> { items, stats }`：`collect::<Collected<_>>()` 一次拿两样；
+- 去重：`ExactDeduper` / `SimhashDeduper` / `MinhashDeduper`（`Deduper::accept(&Sample<T>)`）；
+- 数据集：`Ledger(path, key)`（append-only + `_prov`，`upsert/upsert_with/flush/all/get`）；
+- 判分：`Rubric` / `Evidence` / `Judgement` / `JudgeOptions`，入口是 `Llm::judge(..)`（失败不抛，
+  进 `Judgement::error`）。
+
+### 6. `Session`（低层，CLI/TUI 与绑定用）
+
+
+`Pie` 的每次 `chat` 都落到一条 `Session` 上：`aturn(input, max_steps, parallel_tools, RequestOptions)`、
+`on(kind, cb)`、`compact`、`clear_window`、`save`、`history`、`usage_report`、`cancel`、`cancel_handle`、
+`bus_handle`、`retry`、`tool(name) -> ToolHandle`、`intercept_with(..)`（tape/cache 注入点）。
+
+`RequestOptions<'a>` 是**传输层**的按次覆盖（`ChatCompletions { reasoning_effort, response_format,
+stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个字段最终就落在这里。
+
+## 2. 三条设计原则（踩过坑之后定的）
+
+
+1. **一份实现**：编排/语义只在 Rust 里写一次，Python 绑定只做 adapter。为此 `pie.batch` 直接绑
+   `Batch`、`ProgressBar` 直接绑 `indicatif`、`Sample`/`Stats` 就是 Rust 的类型。
+2. **不要两个 builder**：`Spawn` / `Ctx` / `Inherit` / `ChatRequest` / `LlmOptions` 都是
+   “同一件事的第二种写法”，各自漂移过一次 → 全部删掉，用类型参数或入口区分意图
+   （`p.batch` vs `p.spawn`；`Pie::chat` vs `Pie::llm`）。
+3. **回执只给会话型**：`Sample` 后四个字段的意义是“这条子任务落在哪、花了多少”；管线行没有会话，
+   就不该有回执 —— 于是 `batch` 的闭包给视图、`spawn` 的给懒建子会话，差别只有一处（`Policy::open`）。
+
+## 3. 架构决策（2026-11-19 ~ 11-24）
+
+
+- **`Agent` 已并入 `Pie`**（2026-11-19 落地）：只有 `pub type Agent = Pie`；`Pie::agent()` 已删（= `fork(Inherit::None)`）。
+  搬到 `Pie` 上的是 `run/steps/max_steps/parallel_tools/persist_dir`；`persist` 撞已有 id → 建的时候就 `Args`。
+  没有 `Agent::session() -> &Session` 的对应物（用 `history()`）。
+- **SDK 公开面收敛为一个类型 `Pie`**（2026-11-19 定稿）：删掉 **`Pie::session(..)`** 这个入口
+  （用户原话：不需要这个**方法**，不是要把类型藏起来）、`Agent` 只留 `pub type Agent = Pie` 一版别名；
+  对外只有 `Pie` + 三个惰性 builder（`Chat` / `Spawn` / `Batch`）+ 值类型（`Inherit` / `Prompt` / `Sample` / `ChatOutcome`）。
+  **`Session` 类型保持 `pub`**（TUI / Python 绑定 / 测试都直接用 `pie::session::Session`），不要私有化 —— 曾误判成"把 `Session` 转 pub(crate) + feature gate"，那个方案已否决。
+- `Pie` 内部持有当前对话：字段名 **`session: Arc<Mutex<Slot>>`**，`Slot = Empty | Busy | Live(Box<Session>)`（叫过 `convo`，已改名）。`Empty` 与 `Busy` 必须分开：前者 `chat` 现建一条 ephemeral，后者报 `Error::Busy`。租借用 `Leased` 的 `Drop` 归还（future 被 drop / panic 也不会卡死在 Busy）。
+- **`Session` 公开面 34 → 26**（2026-11-23 用户逐条点名；**只删/改名，不加名字**）：
+  `new(config, Option<&Path>, llm, registry)`（`new_at`/`path_for`/`resolve_dir` 删；目录原样、`None`→时间戳）；
+  `load(dir)` 是唯一载入入口（`Session::resume`/`resume_in` 删，“最近会话”搬到 `cli::latest_session`）；
+  `fork_point`/`set_fork`/`seed_history` 三合一成 `pub(crate) fork_delta`；`rehome` → `pub(crate)`；
+  `full_history`→`history`、`set_model`→`model`、`set_reasoning_effort`→`reasoning_effort`、`set_tools`→`tools`、
+  `fetch_models`→`models`（后三者的提示文案移到调用方，返回 `()`）。
+  **插件动作名仍叫 `set_model`/`set_reasoning_effort`**（协议稳定，这是唯一一处与“动作名 = 公开方法名”脱钩）。
+- **`persist`/`resume` 只认目录**（2026-11-23）：`persist(None)`→`<数据根>/sessions/chat-<ts>`；
+  `persist(Some(dir))`→**原样**（相对就相对，不拼 `sessions/`）；`resume(dir)`→`load(dir)`。
+  `id → 目录` 只由 `Storage::session_dir(id)` / `pie.session_dir(id)` 提供。
+- **`Pie` 的身份面 = `at` / `load` / `open`**（2026-11-23 用户拍板 A）：
+  `at(ws)` = workspace + 新会话（会话落 `ws/.pie_session/`；那边已有会话/槽非空 → 报错；
+  `at` 已**兼任 workspace**）；`load(ws)` = 从 `ws/.pie_session/` 接上；`open(ws)` = 有就 load、没就 at。
+  `Session` 对称：`new(dir)` / `load(dir)` / `open(dir)`。`persist` / `resume` / `Session::rehome` /
+  配置版 `Pie::load` 全删。
+- **workspace 是项目根（≠ cwd）**：`Config.workspace: Option<PathBuf>`（不落盘）；`at/load` 设成 `ws`，
+  CLI 启动时 `= storage.project_root_at(cwd)`；`None` = 无项目（只全局 `<数据根>/memory.md`）。
+  `project_root_at(from)` = 往上找**边界**（`.git` / `.pie`），无边界就停在起点（`.git`/内容不再混判）；
+  提示词文件在边界内各自取。**工具相对路径仍按进程 cwd**（这一步还没做）。
+  `.pie_session/` 不能换成 `.pie/`：后者是数据根标记（`pie_dir()` 会把数据根钉在那儿）。
+- **派生只有一个入口 `Pie::fork(&self, Inherit) -> Result<Self>`**（2026-11-21）：`Inherit::{None, Brief, Forked}` 是**纯枚举**，
+  只回答"带什么上下文"；**身份**（目录/落盘）交给 `.persist(Some(id))`。`new_session()` / `Pie::agent()` 已删
+  （`fork(Inherit::None)` 就是它）；`batch` 每条样本用 `pub(crate) detached()`（**不建 children/**，否则 batch(1000) 堆 1000 个空目录）。
+  `fork` 借 `&self`（派生）、`persist`/`resume` 吃 `self`（改身份）；只有 `Forked` 会失败（父 `Busy`）。
+- 共享/派生规则：`&p` = 同一对话（借用）；`p.clone()` = 同一对话（与 Python 传对象同义）；`p.fork(..)` = 派生独立对话。
+- `Inherit` 只管"子任务上下文前缀"：`None`（默认）/ `Brief(&b)`（生产数据默认，共享前缀可命中缓存）/ `Forked`（保真，`N×父历史`）。不做 flags 矩阵。
+- 工具集：`Pie::tools(impl IntoTools) -> Self`（**设定**，`&str` 按 `--tools` 说明裁内置 / `Registry` 直接给表）；
+  存 `Inner.tools`，`chat`/`fork`/`persist` 建会话时读 `resolved_tools()`。
+  三处覆盖：`p.clone().tools(..)`（整链）、`Chat::tools(..)`（**从这一步起**，不消耗回合，落 `Session::set_tools`）、
+  `Spawn::tools(..)`（只这批子任务）。**没有** `with_tools`。
+- `Chat<'a>` **持有** `Pie`（不是借用）：`p.chat(..)` 之后 `p` 立刻可用；`'a` 只约束链上的闭包。
+- 分工一句话：**`batch` 变换数据，`spawn` 派生任务**（`Batch::spawn` 是另一件事：那是把一批扔后台）。
+- **`Batch` 没有后台跑**（`Batch::spawn` / `Handle` 2026-11-19 已删）：它的净增量只有"能拿 `Stats`"，
+  而后台/停止用 `tokio::spawn(batch.collect())` + `JoinHandle::abort()` 就够。要统计就别后台，直接 await。
+- `Chat` 同时支持两种写法：`p.chat("a").chat("b").await`（惰性队列）与 `p.chat("a").await?; p.chat("b").await?`（借用型 builder，跑完释放）。
+- 记账**只有一个口径**（2026-11-19 定）：`UsageTracker` 的 token = 最近一次上报（= 当前上下文，与 TUI 同口径），只有 `calls` 累加；`Pie::usage()` 按这条并会话用量（calls 累加、token 覆盖）；`Outcome` 不报 token（只 `steps`）；`Budget` 不按 token 限流。
+- 取消**只有一个方法**（2026-11-19 定）：`p.cancel()`（`.stop()` 已删并入它）—— 停这一支（在飞打断 + 本链后续回合不跑 + 子任务跟着停），**不粘滞**（`Chat::run` 开头复位，下一次 chat 照常），**往下传不往上**。实现：`Inner.halt: Cancel` + `upstream: Option<Cancel>`（派生时新建 + 记父只读），`Inner::halted()` 统一判断，上游取消时在收尾时落到自己身上逐级下传。**没有 `reset_cancel`**。
+- **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` 已删、`_batch.py` 待处理）：
+  - 扇出只有一个接口：`p.spawn(items, id=None)` → `pie.Spawn`（与 `pie::Spawn` 同名同默认值：
+    `prompt`/`each`/`inherit`/`concurrency`/`on_error`/`tools`/`budget` → `collect()`）。
+    **`spawn_iter` / `on_done` / `_render` / Python 版 `ChildOutcome` 全删**：as-completed 想要就在
+    asyncio 里自己写（Rust 侧压根没有这个语义）。
+  - `pie.Ledger` = `pie::ledger::Ledger`（`extend` 删了：核心库没有）；`pie.Chat` 已导出。
+  - **绑定不提供“核心库没有的小工具”**（2026-11-22 再删一批）：`pie.read_jsonl` / `read_ids` /
+    `write_jsonl` / `simhash` 都没了 —— 它们就是“整份读 + 逐行 serde_json + 转 Python”，读一个 jsonl 用
+    `json.loads` 三行就行；核心库那边是 `Json`（流式源）/ `Batch::write_jsonl` / `Ledger` / `SimhashDeduper::hash`。
+    判据：**绑定可以少绑定，不能自己长新函数**（除了 `@tool` 这种 Python 侧才存在的东西）。
+  - 把 Python 回调桥进 Rust 异步流水线的唯一写法：`TaskLocals::with_running_loop(py)` 在
+    `collect()`（调用时）拷一份，再 `tokio::scope(locals, into_future(coro))` —— **不能只 `into_future`**，
+    否则 tokio 线程上 `get_running_loop()` 直接失败。
+  - 副作用：`Spawn::collect()` 必须在**运行中的 loop 里**调（与 `chat().run()` 同口径）。
+- **插件状态两条腿**（2026-11-22 落地）：
+  - `SessionState { tools: ToolStates, slots }` —— 工具状态**内联成字段**（热路径，`tool_states()` 返回 `&ToolStates`），
+    槽表留着：两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`（`repl` 的长活宿主句柄 + 串行锁）。
+  - `ToolStates` 内部分 `tools`（工具名）/ `hooks`（插件名）两个命名空间，同名不互踩；Rust 侧入口 `Session::set_hook_state(owner, data)`。
+  - 动作名跟着白名单原则走：**就是 `Session` 的公开方法名**，所以叫 `set_hook_state`（曾叫 `state_put`）：
+    **立即档**，`Actions` 持 `Weak<SessionState>`（路由表是进程级的，强引用会钉住结束了的会话）；
+    插件作者看不到这个名。
+  - 插件侧**只有一个写法**：`S.state["k"] = v` —— 工具那边调用结束整份交回，事件那边 handler 返回时宿主
+    比对快照、变了就发一次 `set_hook_state` 动作。**`S.state_put(…)` 已删**（用户：`S.state.get` 与
+    `S.state_put` 并存很别扭；状态就是 dict，改了就记住）。
+  - **不改 `EventHookFn` 返回类型**（曾以为必须改）：状态归插件自己写/自己读，不需要事件回调带回来。
+  - py 插件身份 = 模块级 `PLUGIN_NAME`（缺省**文件主干**）→ 清单 `tools[].owner` + 事件里 `S.state` 是哪一份；
+    事件帧新增 `ctx["hooks"]`（`S.tool_state` 保住原来的 `ctx["state"]` 视角）。
+  - 落盘：`custom{tool:<owner>}` 的 `data = {"tools": …, "hooks": …}`（两键可只有其一，`hooks` 是保留键）。
+
+## 4. Files API：文档支持（2026-11-24 已落地）
+
+
+背景：DeepSeek Files API 现在收非图片——`text_recognition` / `rich_layout_recognition` 解析 pdf/doc/ppt；
+`user_data` 收纯文本与 xlsx/xls/epub/mobi（服务端转 md）。下面形状已实施（当时 527 lib 测试全绿，现在 533）。
+
+- **上传件前缀统一 `file-`**（原 `img-`）：本地副本与上传名一起改；`sync_files` **永久**同时认 `img-`
+  （服务端老件的名字改不了），本地老副本在打开会话时就地改名。
+- **不加 `StoreType::Text`**：一个 `Blob { data, ext }` 够 —— `store()` 只看字节，文本与二进制没有分叉，
+  唯一区别是扩展名。ext **由调用方给**（+白名单，其余 `.bin`），`image_ext(mime)` 退回图片生产者内部用；
+  「同内容同后缀」这条前提放松成「同一类源文件同后缀」。
+- **`Attachment::{Image, File, Canvas}`**（拆掉 `Model`）：`dim` 只归 `Image`；`File` 自带 `purpose`
+  （工具算：扩展名 + 注入的 `[files] purpose`）。`Attachment` 不序列化/不落盘/不进事件 → 拆变体零迁移；
+  pyplugin **不能**产附件（只有 shplugin 的 `image=` 头，且它只出图）。
+- **`Delivered::File` → `Delivered::Uploaded`**（`Inline` 不动）：两者是一对（引用云端件 / 内联字节）；
+  改完后 "file" 不再同时指「本地文件」「云端件」「协议块类型」三层。
+- **缓存键 = `<本地副本主干>#<purpose>`**（`Session.files`）：同一份 pdf 换了 `[files] purpose`
+  **不能**复用旧 `file_id`（那份解析结果里没有图）；`sync_files` 从服务端回的 `purpose` 把那一截补回来
+  （缺字段的老件 / 图片当 `user_data`）。上传名本身**不带** purpose。
+- 三张表只有一份：`config::{doc_kind, mime_of_ext, is_image_ext}` —— `read` 与 `pie files upload` 共用；
+  表单字段顺序靠 `llm::upload_fields` 这个纯函数保证（`reqwest` 的 `Form` 不暴露 parts，测不了顺序）。
+- **`[files]` 聚合**（原顶层 `files_api` / `files_ttl_days` 迁进来）：`api` / `purpose` / `ttl_days` /
+  `image_ttl_days`（`Option`，缺省跟 `ttl_days`）/ `image_fallback`。**没有 `documents` 布尔** —— 关就用
+  `purpose = "off"`（两层枚举：配置层 `DocPurpose` 含 `Off`，协议层 `llm::Purpose` 不含，单向 `from_doc`
+  → "给服务端发 off" 构造不出来）。`vision` **留在顶层**（那是「模型吃不吃图」，不是 files 的属性）。
+  老键靠 `migrate_legacy_files` 在**反序列化前改 raw TOML** 搬进去（serde 会静默忽略未知顶层键，
+  不搬就等于丢掉用户配的值），`save()` 一次就只剩新形状。
+  **`image_fallback` 默认 `false` 是行为变化**：以前"没 API 就内联 base64"，现在默认宁可不送图
+  （base64 会永久留在历史里每轮重发）。
+- **文档落本地副本**（与图统一：`files rm` / `sync` / `files list` 一套逻辑）；**TTL 默认 30**，
+  `ttl_days = 0` 才是永久（文档重传要**重新按页计费**，所以能设 0 但不默认 0）。
+- 文档上传：整体限时固定 **300s**（`DOC_UPLOAD_TIMEOUT_SECS`，上传 120 + 解析 120 + 余量；**不是**
+  `max(timeout_seconds, 300)`）；`Timeout` / `504` **不重试**（只有 `408/429/503` 重试，见 `upload_retry`）。
+- `read` 嗅探顺序写死：图片魔数 → 文档（`%PDF-` 魔数 + 扩展名；zip 家族 docx/xlsx/pptx/epub **只认扩展名**，
+  不为它引 zip crate）→ UTF-8 文本 → 二进制兜底；文档与图片同档：**不注册 `ReadSnapshots`**（那是 `edit` 的前提）。
+- **只做现在读不了的**：pdf/doc/docx/ppt/pptx → `text_recognition`|`rich_layout_recognition`；
+  xlsx/xls/epub/mobi → `user_data`（服务端转 md）。**不做** txt/md/csv/json/代码（`read` 直读全文 + 行号分页
+  + 快照更值，走 Files API 纯亏）。
+- **20 文档/请求暂时不挡**：它是**每次请求**的限制，而请求体带全部历史 → 历史里第 21 个块起每轮 400；
+  轮次级/会话级压缩能把块折掉（工具级压缩跳过 `Content::Parts`）。用户拍板"暂时不做"，**连识别 400
+  文案的提示也没加**（没见过真实错误文案）。
+- 头区（文档）：`file` / `mime` / `size` / `purpose`；`Content::text()` 的 `[图片]` 改 `[附件]`；
+  `downgrade_file_blocks` 的占位文案改「附件已失效」、`ImageEntry` 改名 `FileEntry`（它现在也装文档）。
+
+**未实测（上线前留意）**：① tool 消息能否挂**文档** `file` 块 —— 文档只给了 user 消息的例子，现在按
+与图片同一条路（tool 消息的 content parts）实现，撞了一行就退到另推 user 消息；② 服务端的 400 文案
+（20 文档 / purpose 顺序）没见过原文，所以除 `is_stale_file_error` 外没加识别，也没做「数历史里的块」
+那道预检。
+
+## 5. 删掉的与原因
+
+
+| 删 | 原因 |
+|---|---|
+| `Spawn` / `Ctx` | 与 `Batch` / `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
+| `Batch::inherit(Inherit)` | 批上只留无参 `.inherit()`（= `Forked`）+ `.brief(text)`；
+  `Inherit` 仍保留给 `Pie::fork(..)`（那个语义就是要立刻建会话） |
+| `ChatRequest` | 与 `LlmOptions` 有 4 个字段重复；payload 归 `complete(..)` 参数、旋钮归句柄 |
+| `LlmOptions` | 旋钮直接是 `Llm` 的字段（`Self { x: Some(v), ..self.clone() }` 天然合并） |
+| `BadLine` | 与 `ErrorPolicy` 是同一条轴（“遇到坏的怎么办”），合并 |
+| `pie.batch`（全局函数） | 纯别名 + 一次 Rust→Python→Rust 往返；主入口是 `p.batch(src)` |
+| `Budget`（核心消费） | 只被绑定用来做两个预检/转发，核心库不再读它 |
+| `Agent`（类型别名） | 1.5.0 已把 `Agent` 并进 `Pie`，别名是历史残留 |
+| `pie::Item` / `ChildOutcome` | 合并成 `Sample`（管线元素与扇出产物是同一个“行”） |
+
+## 6. 待办 / 验收 / 候选 / 开发环境 / 铁律
+
+
+### 验收（脚手架已就位）
+
+1. **真实 `seeds.jsonl` 端到端**：`examples/scenes_workflow.py`（阶段1 `p.chat(..).until(..)` 收敛 →
+   `p.brief()` → `p.spawn(pending, id="id").map(..).inherit("brief", ..).collect()`，`map` 里边跑边
+   `Ledger.upsert` → 纯代码收口）。
+   2026-11-22：例子已改到最新接口、种子已备（`examples/seeds.jsonl` 15 条，agent 任务场景）
+   ——**等用户真跑一次**（只需 key；会真花钱：扩充 6 轮 + 每个场景一条子任务）。
+   例子刻意写成**一条直线**（无 argparse / 无辅助函数，只有个 `scene_count()`），读者应从上看下去就能
+   看出整体逻辑 —— 用户 2026-11-22 明确要求："不需要那么复杂"。
+
+2. **`python/pie/_batch.py`（657 行）＝ Rust `Batch` 的 Python 重写**，与“不搞两套”冲突。
+   收掉它只有两条路：① 删（Python 侧只留 `Spawn` + `Ledger` + asyncio，批处理自己写 `asyncio.gather`）；
+   ② 绑 Rust `Batch`（`Batch::map` 的闭包经 `into_future` + `TaskLocals` 桥回 Rust）—— 但那样用户回调
+   **不能用 asyncio 原语**（`gather` / `sleep` / 队列都要 running loop，而回调跑在 tokio 线程驱动下）。
+   **待用户拍板**。
+
+### 候选（用户点过名，未排期）
+
+2. **`Reply::Ask`：插件可以向用户提问**（不只否决）
+   - 现状：`EventHookFn = Fn(&Event, &Value) -> Result<(), String>` 只能 `Err(理由)` 否决；
+     TUI **没有** confirm/modal 设施（要新建弹窗）——这是它贵在的地方。
+   - 要定的：另一档返回（`Ask { prompt, options }`）→ `EventBus::ask` 的返回值从 `Vec<String>`
+     变成带决策的结果；TUI block 等用户选；**非 TUI（CLI / 绑定）的默认策略**（fail-open / fail-closed）。
+   - 规模：中（事件回调签名 + TUI 弹窗 + 回话通道）。
+
+### 开发环境（踩过一次）
+
+- `bindings/pie-py/.venv` 会消失（本机现在就是重建的），重建设：
+  `python3 -m venv .venv && .venv/bin/pip install maturin pytest pytest-xdist && .venv/bin/maturin develop -j 16 --release`
+  （`maturin develop` 顺带把 `python/pie/_pie_rs.abi3.so` 刷新；pyplugin 的 `host_python()` 优先用它）。
+- 打 wheel（产物在 `bindings/pie-py/target/wheels/`）：
+  `maturin build -j 16 --release --out target/wheels` +
+  `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
+  （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。
+- `docs/` 与 `MEMORY.md` 在 `.gitignore` 里（**不跟着提交**）。
+- **测试里别拿相对路径当会话目录**：`Session::new(.., Some(Path::new("x.jsonl")))` 会在**跑测试的 cwd**
+  （仓库根）建出 `x.jsonl/session.jsonl` —— `act` / `hookstem` / `queue` / `veto.jsonl` 那四个垃圾目录
+  就是这么被误提交进 git 的（2026-11-24 已 `git rm -r --cached` 清掉；4 处改成 `fixture.dir.join("session")`，
+  跑完全量测试确认不再生成）。任何要落盘的路径都走 `Fixture` / `tmp` 的临时目录。
+
+### 铁律
+
+- **绝对不许 push**（2026-11-22 用户强调）：本仓 `origin` = github.com/luxrck/pie，本地提交/tag 都不外发；
+  只有用户当次明确说「push」才推他指定的那一个引用。远端只能 `ls-remote` / `remote -v`。
+- **不许跑会真上传 / 真花钱的测试**（2026-11-24 用户强调：「可以写这种测试，但绝对不准跑」）：
+  Files API 上传（尤其文档，上传即按页计费）只能写不能执行 —— 测试一律离线（在 `read` 侧断言
+  `Attachment`，或 `files.api = false` 走不到上传），**没有任何用例碰网络**。
+
+### 明确 hold / 不做
+
+- `note` 工具（结构化经验板）：hold；"跨 agent 广播经验"一并 hold。
+- Python 侧 `Pie.on(..)` 事件订阅、`Pie.stream(on)`、`Pie.save/compact/clear/summary`：暂不做。
+- SDK 侧插件加载（`web_search` 只有 CLI 装得上）：不做。
+- `Session` 私有化：不做（保持 pub）。
+
+### 行为约定（别当 bug 报）
+
+- **SDK 的 `chat()` 不自动落盘**（2026-11-22 定位）：要显式 `p.save()`（核心库 `Pie::save`，绑定已补）；
+  `persist(id)` 只给目录不写文件；子任务那边 `run_child` 自己调 `probe.save()`，所以子会话有文件。
+- **子任务默认带全套工具**（`Spawn` 不设 `.tools(..)` 就跟随父 `Pie`）：拿它写数据/合成文本时要
+  `.tools(pie.Registry())`（空表 = 零工具），否则模型会去 `ls`/`read` 整个仓库（实测一条 35 次 bash）。
+- **`timeout_seconds` 只有一个口径：静默期**（2026-11-22 统一）。流式 = 两个数据块之间（`stream.next()`
+  一块一计时）；非流式 = `send_json` 用 `bytes_stream()` 逐块读 body、每块重置。**判据：只要还在进
+  字节就不算超时**（分批推的 reasoning / 正文增量都算重置点）。**排队（spawn 等并发槽）、工具执行、重试退避、别的回合都不算**；
+  计时器在请求**第一次被 poll**（= 真发出去）时才创建。重试是**每次尝试各自计时**（`max_retries=5`
+  最坏 ≈ 6 分钟）。**例外（未实施）**：文档上传服务端「解析完才回响应、中途零字节」→ 要 `max(它, 300)`
+  且 `Timeout`/`504` 不重试，见 §4「Files API：文档支持」。
+- **SDK 默认 `stream = true`**（2026-11-22 用户定；`Inner.stream`）。`Pie::chat` / `Spawn` 子任务走流式
+  → `timeout_seconds` 按“等不到数据”计，每块重置；要回非流式 `p.stream(false)`（Python 已绑 `p.stream(False)`）。
+  **`Llm` 那条路（`llm().text/json/…`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
+- **非流式救不了“服务端算完才发”**：真非流式后端中途没有字节，高思考/长输出照样撞满；这就是默认开流式
+  的原因。撞了又被 `on_error="keep"` 静默丢掉 → “看起来没结果”。
+- **Files API（`upload_file` / `list_files` / `delete_file`）也走 `send`/`send_json`**（2026-11-22 补）：
+  以前是裸 `send()`，连接死了永远挂着。全文件只剩 `send()` 里一处 `req.send()`。
+- `Pie.chat`/`Pie.spawn` 的报错一律是 `PieError`（`LlmError` 的类型与 `.status` 在绑定层被抹掉了）；
+  只有 `LlmClient.complete` / `llm()` 那条路拿得到 `LlmError`。
+
+## 7. 观测（日志 / 进度 / tracing）
+
+
+- **进度走 `log::{progress, progress_done}`**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
+  重定向时一行一条）。`Chat::run` 每轮一行（`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个。
+  `.until(..)` 要单独照顾：真的重跑才标 `↻`（第一轮不标）、带上 `max_turns` 上限、判据**单独计时**并写进同一行、
+  收尾区分 `Stop::{Until, MaxTurns, Drained}`（`until` 命中 vs 撞上限都是 `Ok`，只报 ✓ 会误导）。
+- **`Spawn`/`Batch` 的进度条** = `ProgressBar::basic()`（内部 `indicatif`，feature `progress`，非 tty 自动关）。
+  有进度条在画时 `log` 的就地刷新会挂起（`log::suspend_progress()`）——**别让两拨人抢 stderr 同一行**。
+  Python 侧：`p.spawn(...).progress(True)`。
+- **`tracing` 是库的日志出口**（targets：`pie::chat` / `pie::spawn` / `pie::llm`），库**不装 subscriber**；
+  CLI 用 `PIE_LOG=pie::spawn=debug pie "…"`（TUI 形态不装）。写事件测试要用 `set_global_default`：
+  thread-local 的 `set_default` 会被“callsite interest 已被别的用例缓存成 never”坑掉。
+
+## 8. 已知 bug（未修）
+
+
+- **`Pie::fork` 的子会话 key 只有毫秒精度**（`fork-<unix_ms>`）：同一毫秒里派生的兄弟会**撞同一个
+  `children/` 目录**（实测 concurrency=8 时 8 条只落到 6 个目录），两条会话往同一个 `session.jsonl` 里追加。
+  **2026-11-22 起 Python 扇出已不踩它**：`p.spawn(..)` 走核心库 `fork_owned(inherit, &item.id)`，
+  目录即 item id；受影响的只剩直接 `p.fork()` 连调（和 Rust 侧 `Pie::fork`）。根修：`src/pie.rs::fork`
+  加一个进程级 `AtomicU64` 序号（改了要 `maturin develop --release` 重编绑定）。
+
+## 9. 已知取舍（别再当 bug 报）
+
+
+- 压缩过的会话 `-r` 后 repl tab **只剩图片、没有代码格**（代码文本随 `tool_calls` 被压掉）。
+- 异步 `until` 判据要写 `Box::pin`（`Verdict` 对 `bool` 与 `Pin<Box<F>>` 各一个 impl，blanket `F: Future` 与 `bool` 撞）。
+- `[compaction] auto = false` 时上下文只增不减：到输入预算（≈774k）会撞服务端上限，只能手动 `/compact` 或开新会话。
