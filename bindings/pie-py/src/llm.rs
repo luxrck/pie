@@ -197,9 +197,9 @@ pub(crate) fn llm(
         max_tokens,
     )?;
     let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
+        model: None,
+        max_tokens: None,
+        temperature: None,
         reasoning_effort: reasoning_effort.as_deref(),
         response_format: crate::parse_response_format(response_format.as_deref())?,
         stream: Some(false),

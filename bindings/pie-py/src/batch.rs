@@ -183,16 +183,19 @@ impl PyPie {
     /// 手动压缩（= Rust `Pie::compact`）：`mode` = `"auto"` / `"tools"` / `"turns"`，不看水位。
     #[pyo3(signature = (mode=None))]
     fn compact(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<Py<PyAny>> {
-        let got = self.inner.compact(match mode.unwrap_or("auto") {
-            "auto" => pie::context::CompactMode::Auto,
-            "tools" => pie::context::CompactMode::Tools,
-            "turns" => pie::context::CompactMode::Turns,
-            other => {
-                return Err(crate::pie_error(format!(
-                    "未知的压缩模式 {other:?}（auto / tools / turns）"
-                )));
-            }
-        }).map_err(pie_error)?;
+        let got = self
+            .inner
+            .compact(match mode.unwrap_or("auto") {
+                "auto" => pie::context::CompactMode::Auto,
+                "tools" => pie::context::CompactMode::Tools,
+                "turns" => pie::context::CompactMode::Turns,
+                other => {
+                    return Err(crate::pie_error(format!(
+                        "未知的压缩模式 {other:?}（auto / tools / turns）"
+                    )));
+                }
+            })
+            .map_err(pie_error)?;
         let d = PyDict::new(py);
         d.set_item("tools", got.tools)?;
         d.set_item("turns", got.turns)?;
@@ -330,12 +333,15 @@ impl PyPie {
             "none" | "isolated" => pie::Inherit::None,
             "forked" => pie::Inherit::Forked,
             "brief" => {
-                let text = brief.ok_or_else(|| {
-                    pie_error("mode=\"brief\" 需要 brief=…（经验包正文）")
-                })?;
+                let text =
+                    brief.ok_or_else(|| pie_error("mode=\"brief\" 需要 brief=…（经验包正文）"))?;
                 // 生命周期：Brief 得活到 fork 调用结束，所以先落到局部
                 let b = pie::Brief::new(text);
-                return self.inner.fork(pie::Inherit::Brief(&b)).map(Self::wrap).map_err(pie_error);
+                return self
+                    .inner
+                    .fork(pie::Inherit::Brief(&b))
+                    .map(Self::wrap)
+                    .map_err(pie_error);
             }
             other => {
                 return Err(pie_error(format!(
@@ -350,7 +356,10 @@ impl PyPie {
     fn brief(&self, py: Python<'_>, max_chars: usize) -> PyResult<Py<PyAny>> {
         let pie = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let b = pie.brief(max_chars).await.map_err(|e| Python::attach(|_| pie_error(e)))?;
+            let b = pie
+                .brief(max_chars)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))?;
             Ok::<String, pyo3::PyErr>(b.text().to_string())
         })
         .map(|obj| obj.unbind())
@@ -383,7 +392,10 @@ impl PyPie {
         if let Some(id) = id {
             kwargs.set_item("id", id)?;
         }
-        let built = py.import("pie")?.getattr("Batch")?.call((items,), Some(&kwargs))?;
+        let built = py
+            .import("pie")?
+            .getattr("Batch")?
+            .call((items,), Some(&kwargs))?;
         let batch: Py<crate::pybatch::PyBatch> = built.extract()?;
         Python::attach(|py| {
             let borrowed = batch.borrow(py);
@@ -608,14 +620,20 @@ impl PyCompletion {
         format!(
             "<pie.Completion content={} chars, reasoning={}, tool_calls=? >",
             self.content.chars().count(),
-            self.reasoning.as_ref().map(|r| r.chars().count()).unwrap_or(0)
+            self.reasoning
+                .as_ref()
+                .map(|r| r.chars().count())
+                .unwrap_or(0)
         )
     }
 }
 
 impl PyCompletion {
     fn wrap(py: Python<'_>, got: pie::Completion) -> PyResult<Self> {
-        let calls = crate::to_py(py, &serde_json::to_value(&got.tool_calls).unwrap_or_default())?;
+        let calls = crate::to_py(
+            py,
+            &serde_json::to_value(&got.tool_calls).unwrap_or_default(),
+        )?;
         let u = got.usage;
         let usage = PyDict::new(py);
         usage.set_item("calls", 1)?;
@@ -991,7 +1009,11 @@ fn evidence_from_py(evidence: &Bound<'_, PyAny>) -> PyResult<Evidence> {
 /// 把 Python 对象包成 `Sample<Value>`（`id` 用 JSON 的短哈希，`meta` 空）。
 fn as_item(value: &Bound<'_, PyAny>) -> PyResult<pie::Sample<Value>> {
     let data = crate::py_to_json(value)?;
-    Ok(pie::Sample::with_meta(String::new(), data, pie::Meta::default()))
+    Ok(pie::Sample::with_meta(
+        String::new(),
+        data,
+        pie::Meta::default(),
+    ))
 }
 
 fn dedup_err(e: PieErrorCore) -> PyErr {

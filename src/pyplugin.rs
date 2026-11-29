@@ -142,15 +142,16 @@ pub async fn load(registry: Registry, config: &crate::config::Config) -> Registr
                 Box::pin(async move { call(&host, &name, args, ctx).await })
             })
         };
-        registry = registry.with_dynamic(
-            &spec.name,
-            &spec.description,
-            // 没给 schema 就按「无参数对象」发（模型至少知道有这么个工具）
-            spec.parameters
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-            call,
-        )
-        .with_owner(&spec.name, spec.owner.as_deref().unwrap_or(&spec.name));
+        registry = registry
+            .with_dynamic(
+                &spec.name,
+                &spec.description,
+                // 没给 schema 就按「无参数对象」发（模型至少知道有这么个工具）
+                spec.parameters
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                call,
+            )
+            .with_owner(&spec.name, spec.owner.as_deref().unwrap_or(&spec.name));
     }
     registry
 }

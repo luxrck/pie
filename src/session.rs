@@ -266,7 +266,10 @@ impl Session {
     pub fn new(config: &Config, dir: Option<&Path>, llm: LlmClient, registry: Registry) -> Self {
         let dir = match dir {
             Some(p) => p.to_path_buf(),
-            None => config.storage.sessions().join(format!("chat-{}", timestamp())),
+            None => config
+                .storage
+                .sessions()
+                .join(format!("chat-{}", timestamp())),
         };
         Self::at(dir, config, llm, registry)
     }
@@ -519,7 +522,10 @@ impl Session {
         // 坏消息两种：空 assistant（断流只剩半条回复）与 `[请求失败] …`（`push_error_turn` 的本地记账）。
         //
         // 尾巴上的：它们就是「这一轮没跑完」的残渣，剪掉（与 `drop_error_turns` 同口径）。
-        while restored.last().is_some_and(|m| m.is_empty_assistant() || is_error_turn(m)) {
+        while restored
+            .last()
+            .is_some_and(|m| m.is_empty_assistant() || is_error_turn(m))
+        {
             restored.pop();
             restored_ids.pop();
         }
@@ -1431,9 +1437,7 @@ impl Session {
                     if !path.is_file() {
                         continue;
                     }
-                    self.state
-                        .tool_states()
-                        .record_canvas(name, &call.id, path);
+                    self.state.tool_states().record_canvas(name, &call.id, path);
                 }
             }
         }
@@ -1890,7 +1894,10 @@ impl Session {
         let path = self.path.join(crate::entry::FILE);
         if !path.exists() {
             if let Err(e) = std::fs::create_dir_all(&self.path) {
-                crate::log::warn(format!("[warn] 会话目录建不出来 {}: {e}", self.path.display()));
+                crate::log::warn(format!(
+                    "[warn] 会话目录建不出来 {}: {e}",
+                    self.path.display()
+                ));
                 return;
             }
             if let Err(e) = crate::entry::create(&path, &self.log.header) {
@@ -2218,7 +2225,8 @@ impl Session {
             } else if custom_type == "usage" {
                 self.usage = serde_json::from_value(data.clone()).unwrap_or_default();
             } else if custom_type == "compaction_event" {
-                if let Ok(event) = serde_json::from_value::<crate::event::CompactEvent>(data.clone())
+                if let Ok(event) =
+                    serde_json::from_value::<crate::event::CompactEvent>(data.clone())
                 {
                     if matches!(event, crate::event::CompactEvent::Session { .. }) {
                         let path = event.raw_path().to_path_buf();
@@ -2245,10 +2253,7 @@ impl Session {
             std::collections::BTreeMap::new();
         for (tool, value) in self.state.tool_states().snapshot() {
             let owner = owners.get(&tool).cloned().unwrap_or_else(|| tool.clone());
-            grouped
-                .entry(owner)
-                .or_default()
-                .insert(tool, value);
+            grouped.entry(owner).or_default().insert(tool, value);
         }
         // 插件级状态（`set_hook_state` 写的）：同一个归属就跟它的工具共用一条 entry
         for (owner, data) in self.state.tool_states().hooks_snapshot() {
@@ -2336,8 +2341,6 @@ impl Session {
             json!(self.compaction_events.len()),
         );
     }
-
-
 
     /// 转录快照的路径：**临时目录** + 会话路径的 hash。
     ///
@@ -2891,7 +2894,11 @@ mod tests {
         let stats = s.compact(CompactMode::Tools);
         assert_eq!(stats.tools + stats.turns, 0, "什么都没压");
         assert!(
-            stats.skipped.as_deref().unwrap_or_default().contains("临时会话"),
+            stats
+                .skipped
+                .as_deref()
+                .unwrap_or_default()
+                .contains("临时会话"),
             "{stats:?}"
         );
 
@@ -3150,7 +3157,7 @@ mod tests {
         assert_eq!(&path, &block);
 
         // save → load：流水跟着日志里的 `custom` 条目往返（与消息里的指针同一趟车）
-        s.save().expect("save");        // 落盘形状：类型看 `kind` 标签，不再写冗余的 `level`
+        s.save().expect("save"); // 落盘形状：类型看 `kind` 标签，不再写冗余的 `level`
         let saved = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         let log = saved.as_str();
         assert!(log.contains("\"kind\":\"session\""), "{log}");
@@ -3611,12 +3618,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut s = Session::new(
-            &config,
-            Some(dir.join("s").as_path()),
-            llm(),
-            registry(),
-        );
+        let mut s = Session::new(&config, Some(dir.join("s").as_path()), llm(), registry());
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(
             rt.block_on(s.ensure_image_file(b"bytes", "image/png"))
@@ -3794,7 +3796,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     /// 默认会话目录名：`chat-<本地时间 YYYYMMDD-HHMMSS>_<微秒 6 位>`（可读 + 可字典序排 + 不撞名）。
     #[test]
     fn new_session_dir_is_named_with_a_local_timestamp() {
@@ -3803,7 +3804,10 @@ mod tests {
             ..Config::default()
         };
         let dir = Session::new(&config, None, llm(), registry()).path.clone();
-        assert_eq!(dir.parent(), Some(std::path::Path::new("/tmp/pie-sessions/sessions")));
+        assert_eq!(
+            dir.parent(),
+            Some(std::path::Path::new("/tmp/pie-sessions/sessions"))
+        );
         let name = dir.file_name().unwrap().to_str().unwrap();
         let stamp = name.strip_prefix("chat-").expect("前缀 chat-");
         let (time, micros) = stamp.split_once('_').expect("下划线分开时间与微秒");
@@ -4114,9 +4118,13 @@ mod tests {
             storage: crate::config::Storage::at(&dir),
             ..Config::default()
         };
-        let reg = registry().with_owner("gh_issue", "gh").with_owner("gh_pr", "gh");
+        let reg = registry()
+            .with_owner("gh_issue", "gh")
+            .with_owner("gh_pr", "gh");
         let mut s = Session::new(&config, Some(&dir.join("own.jsonl")), llm(), reg);
-        s.state.tool_states().commit("gh_issue", json!({"repo": "o/r"}));
+        s.state
+            .tool_states()
+            .commit("gh_issue", json!({"repo": "o/r"}));
         s.state.tool_states().commit("gh_pr", json!({"n": 3}));
         s.save().expect("save");
 
@@ -4148,7 +4156,9 @@ mod tests {
         let mut s = Session::new(&config, Some(&dir.join("hook.jsonl")), llm(), reg);
         s.set_hook_state("gh", json!({"cursor": "e42"}));
         s.set_hook_state("tagbot", json!({"turns": 2}));
-        s.state.tool_states().commit("gh_issue", json!({"repo": "o/r"}));
+        s.state
+            .tool_states()
+            .commit("gh_issue", json!({"repo": "o/r"}));
         s.save().expect("save");
 
         let text = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
@@ -4198,7 +4208,9 @@ mod tests {
         use crate::event::{Event, TurnEvent};
         let state = SessionState::default();
         state.tool_states().commit("bash", json!({"n": 1}));
-        state.tool_states().commit_hook("tagbot", json!({"turns": 2}));
+        state
+            .tool_states()
+            .commit_hook("tagbot", json!({"turns": 2}));
         let base = json!({"session_id": "s"});
 
         // tool_call：`state` 只带那个工具，`hooks` 带全量（插件按名字自己取）
@@ -4867,7 +4879,15 @@ mod tests {
         let roles: Vec<&str> = s.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(
             roles,
-            vec!["system", "user", "assistant", "user", "user", "assistant", "user"],
+            vec![
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "user",
+                "assistant",
+                "user"
+            ],
             "中间的记账与之后的对话都留着：{roles:?}"
         );
         // 中间那条：内容是「为什么失败」，但它是本地记账 → synthetic（不计轮次）
@@ -4880,7 +4900,10 @@ mod tests {
         );
         assert_eq!(s.messages[4].content_text(), "你好");
         assert_eq!(s.messages[6].content_text(), "继续");
-        assert_eq!(s.turn_count, 4, "四问都还在（前一轮 / 回到本项目 / 你好 / 继续）");
+        assert_eq!(
+            s.turn_count, 4,
+            "四问都还在（前一轮 / 回到本项目 / 你好 / 继续）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4900,7 +4923,10 @@ mod tests {
         });
         assert_eq!(s.sanitize_history(), 1);
         assert!(s.messages.iter().all(|m| !m.is_empty_assistant()));
-        assert_eq!(s.messages.last().map(|m| m.content_text()), Some(INTERRUPTED_REPLY.into()));
+        assert_eq!(
+            s.messages.last().map(|m| m.content_text()),
+            Some(INTERRUPTED_REPLY.into())
+        );
         assert_eq!(s.ids.len(), s.messages.len(), "ids 与 messages 不能错位");
         // 幂等：干净的历再清就是 0
         assert_eq!(s.sanitize_history(), 0);
@@ -4937,10 +4963,12 @@ mod tests {
             "drop 记录没生效：{:?}",
             back.messages
         );
-        assert_eq!(back.messages.last().map(|m| m.content_text()), Some("你好".into()));
+        assert_eq!(
+            back.messages.last().map(|m| m.content_text()),
+            Some("你好".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     /// 临时会话：**push 消息也不落盘**（每事件落盘只对 durable 会话生效）。
     #[test]

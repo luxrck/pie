@@ -694,7 +694,9 @@ impl Tool for Read {
                 && max > 0
                 && size > max as u64
             {
-                return err(format!("文档过大（{size} 字节 > {max} 上限），服务端不会接"));
+                return err(format!(
+                    "文档过大（{size} 字节 > {max} 上限），服务端不会接"
+                ));
             }
             // 投不投：能上报件（api + 模型吃 `file` 块）且文档开关不是 `off`
             let configured = _document_purpose.as_deref().unwrap_or("off");
@@ -837,8 +839,7 @@ impl Tool for Read {
 // 合并成空格（`merge_description_lines`），而这里要多行 —— 用下面的
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
-#[schemars(
-    description = "一次调用做多个精确替换。\n\n\
+#[schemars(description = "一次调用做多个精确替换。\n\n\
 **匹配规则**：每个 `oldText` 默认要求**在原文中恰好命中 1 处**；所有 edits 都基于**同一份原文**匹配，不是逐条叠加。\n\n\
 **全量替换**（改名 / 统一格式这类同一段出现多次）：给那条 edit 加 `all: true` —— 每一处都换，返回的 `replaced` 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 writ）。\n\n\
 **正则替换**：给那条 edit 加 `regex: true` —— `oldText` 当正则（默认不跨行）：\n\
@@ -857,8 +858,7 @@ impl Tool for Read {
 oldText 找不到 / 命中多处 **不算工具故障**（头区是 `replaced: 0` + `applied: false`，不是 `status: failed`）：\n\
 正文先说“没有写入任何内容”，再给「原文里最接近的位置 + unified diff」\n\
 （`-` 是你写的、`+` 是原文实际内容，`@@` 第二个行号是原文行号）和下一步提示 ——\n\
-照 `+` 侧原样重抄（或加长锢点 / 加 `\"all\": true` / 拆成两次调用）再试一次就行。"
-)]
+照 `+` 侧原样重抄（或加长锢点 / 加 `\"all\": true` / 拆成两次调用）再试一次就行。")]
 pub struct Edit {
     /// Path to the file to edit (relative or absolute)
     pub path: String,
@@ -959,7 +959,11 @@ fn changed_span(content: &str, op: &(usize, usize, String)) -> (usize, usize, St
     }
     // 把字符下标换算回字节下标
     let byte_at = |chars: &[char], n: usize, base: usize, s: &str| -> usize {
-        base + chars[..n].iter().map(|c| c.len_utf8()).sum::<usize>().min(s.len() - base)
+        base + chars[..n]
+            .iter()
+            .map(|c| c.len_utf8())
+            .sum::<usize>()
+            .min(s.len() - base)
     };
     let cs = byte_at(&oc, p, *start, content);
     let ce = byte_at(&oc, oc.len() - q, *start, content);
@@ -2819,16 +2823,21 @@ mod tests {
             .unwrap();
         let text = out.to_text();
         // 头区是文档那套键（`docs/header-protocol.md` §3）：file / mime / size / purpose
-        assert!(text.contains(&format!("\"file\": {:?}", pdf.to_str().unwrap())), "{text}");
+        assert!(
+            text.contains(&format!("\"file\": {:?}", pdf.to_str().unwrap())),
+            "{text}"
+        );
         assert!(text.contains("\"mime\": \"application/pdf\""), "{text}");
         assert!(text.contains("\"purpose\": \"text_recognition\""), "{text}");
         assert!(text.contains("已读取文档"), "{text}");
-        let [Attachment::File {
-            mime,
-            purpose,
-            size,
-            ..
-        }] = &out.attachments[..]
+        let [
+            Attachment::File {
+                mime,
+                purpose,
+                size,
+                ..
+            },
+        ] = &out.attachments[..]
         else {
             panic!("pdf 该是 `Attachment::File`：{:?}", out.attachments);
         };
@@ -2848,10 +2857,7 @@ mod tests {
 
         // `off` / 模型不吃 `file` 块 → 不投递（正文说明），但文件信息仍在头区
         for (purpose, api) in [("off", true), ("text_recognition", false)] {
-            let out = read(purpose, api)
-                .call(ToolCtx::default())
-                .await
-                .unwrap();
+            let out = read(purpose, api).call(ToolCtx::default()).await.unwrap();
             let text = out.to_text();
             assert!(out.attachments.is_empty(), "{purpose}/{api}: {text}");
             assert!(text.contains("\"purpose\": \"off\""), "{text}");
@@ -3303,7 +3309,10 @@ mod tests {
         reg.dispatch("read", &json!({"path": path}), ctx.clone())
             .await
             .unwrap();
-        let out = reg.dispatch("edit", &miss, ctx.clone()).await.expect("没命中 = applied:false");
+        let out = reg
+            .dispatch("edit", &miss, ctx.clone())
+            .await
+            .expect("没命中 = applied:false");
         let text = out.to_text();
         assert!(text.contains("完全一致"), "{text}");
         assert!(text.contains("那次读到的是第 1-2 行"), "{text}");
@@ -3311,7 +3320,10 @@ mod tests {
 
         // ③ read 之后文件被改过 → 手上那段是旧副本
         std::fs::write(&p, "alpha\nbeta\ngamma\n").unwrap();
-        let out = reg.dispatch("edit", &miss, ctx.clone()).await.expect("applied:false");
+        let out = reg
+            .dispatch("edit", &miss, ctx.clone())
+            .await
+            .expect("applied:false");
         let text = out.to_text();
         assert!(text.contains("已被改动"), "{text}");
         assert!(text.contains("旧副本"), "{text}");
@@ -3322,7 +3334,10 @@ mod tests {
         reg.dispatch("read", &json!({"path": path, "limit": 1}), ctx3.clone())
             .await
             .unwrap();
-        let out = reg.dispatch("edit", &miss, ctx3.clone()).await.expect("applied:false");
+        let out = reg
+            .dispatch("edit", &miss, ctx3.clone())
+            .await
+            .expect("applied:false");
         let text = out.to_text();
         assert!(text.contains("那次读到的是第 1 行"), "{text}");
         assert!(text.contains("从没读过它"), "{text}");
@@ -3331,7 +3346,10 @@ mod tests {
         reg.dispatch("read", &json!({"path": path, "offset": 3}), ctx3.clone())
             .await
             .unwrap();
-        let out = reg.dispatch("edit", &miss, ctx3).await.expect("applied:false");
+        let out = reg
+            .dispatch("edit", &miss, ctx3)
+            .await
+            .expect("applied:false");
         assert!(out.to_text().contains("第 1 行、第 3 行"), "{out}");
 
         // 另一种写法（相对/绝对混用）也要对得上同一个文件：这里用 canonicalize 后的路径读
@@ -3345,7 +3363,10 @@ mod tests {
         .await
         .unwrap();
         std::fs::write(&p, "changed\n").unwrap();
-        let out = reg.dispatch("edit", &miss, ctx2).await.expect("applied:false");
+        let out = reg
+            .dispatch("edit", &miss, ctx2)
+            .await
+            .expect("applied:false");
         assert!(out.to_text().contains("已被改动"), "{out}");
 
         let _ = std::fs::remove_file(&p);
@@ -4038,7 +4059,6 @@ mod tests {
         assert!(text.contains("\"timeout_secs\": 1"), "{text}");
     }
 
-
     /// 用户给的例子：`bcd`→`b1d` 与 `cdef`→`cdez`（只改 c 与 f）**不冲突** → 合并。
     #[test]
     fn compatible_overlapping_ops_merge() {
@@ -4068,5 +4088,4 @@ mod tests {
         merge_compatible(content, &mut reps, &mut labels);
         assert_eq!(reps.len(), 2, "冲突时保持原样，交给外层报错");
     }
-
 }

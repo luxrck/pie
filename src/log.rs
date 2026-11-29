@@ -209,7 +209,11 @@ impl Live {
         let ui = slot_lock().is_some();
         #[cfg(feature = "progress")]
         if !ui && stderr_is_tty() && suspended().load(Ordering::Relaxed) == 0 {
-            if live_slot().lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            if live_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
                 if let Ok(style) = indicatif::ProgressStyle::with_template(LIVE_TPL) {
                     let pb = indicatif::ProgressBar::with_draw_target(
                         None,
@@ -358,10 +362,7 @@ fn open_line() -> &'static Mutex<Option<String>> {
 ///
 /// 只在 tty 路径上调（重定向到文件时不会塞进 ANSI 转义符）；TUI 走 sink，颜色由它自己管。
 fn styled(text: &str) -> String {
-    if !text
-        .chars()
-        .any(|c| matches!(c, '✓' | '✗' | '⚠' | '↻'))
-    {
+    if !text.chars().any(|c| matches!(c, '✓' | '✗' | '⚠' | '↻')) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len() + 32);
@@ -461,7 +462,10 @@ mod tests {
         let first = Live::start("chat-1", "第一个".to_string());
         let second = Live::start("chat-2", "第二个".to_string());
         let drawing = [&first, &second].iter().filter(|l| !l.inner.quiet).count();
-        assert!(drawing <= 1, "{drawing} 条同时在刷 stderr —— 它们会互相踩同一行");
+        assert!(
+            drawing <= 1,
+            "{drawing} 条同时在刷 stderr —— 它们会互相踩同一行"
+        );
         for live in [&first, &second] {
             live.set("Thought for 1.0s".to_string());
             live.finish("✓ 3 轮 · 8 steps".to_string());

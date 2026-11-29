@@ -1415,7 +1415,11 @@ impl LlmClient {
         let mime = mime.to_string();
         let parsed = purpose.is_parsed();
         self.with_retry(
-            if parsed { "文档上传" } else { "文件上传" },
+            if parsed {
+                "文档上传"
+            } else {
+                "文件上传"
+            },
             || {
                 let data = data.clone();
                 let filename = filename.clone();
@@ -2091,7 +2095,11 @@ mod tests {
             retry_after: None,
         };
         assert_eq!(upload_retry(5, 0, &api(504)), Retry::Give, "解析超时限");
-        assert_eq!(upload_retry(5, 0, &api(503)), Retry::Backoff, "服务忙可重试");
+        assert_eq!(
+            upload_retry(5, 0, &api(503)),
+            Retry::Backoff,
+            "服务忙可重试"
+        );
         assert_eq!(upload_retry(0, 0, &api(503)), Retry::Give, "额度用尽");
     }
 

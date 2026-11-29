@@ -52,15 +52,15 @@ pub mod tools;
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Llm` / `pie::Completion` / `pie::Error`，
 // 以及批处理那套：`pie::Batch` / `pie::Sample` / `pie::Json` / `pie::ok` …
 pub use dedup::{Deduper, ExactDeduper, Key, MinhashDeduper, SimhashDeduper, Tokenizer};
-pub use llm::ResponseFormat;
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };
+pub use llm::ResponseFormat;
 pub use pie::{
-    Batch, Brief, Cache, Chat, ChatOutcome, Collected,
-    Completion, Error, ErrorPolicy, Failure, FromBatch, Hits, Inherit, IntoTools, Iter, Json,
-    Llm, LoadOptions, Meta, Pie, Progress, ProgressBar, ProgressState, Prompt, Round,
-    Policy, Sample, SampleStream, Source, Stats, Step, SPAWN_CONCURRENCY, iter, ok,
+    Batch, Brief, Cache, Chat, ChatOutcome, Collected, Completion, Error, ErrorPolicy, Failure,
+    FromBatch, Hits, Inherit, IntoTools, Iter, Json, Llm, LoadOptions, Meta, Pie, Policy, Progress,
+    ProgressBar, ProgressState, Prompt, Round, SPAWN_CONCURRENCY, Sample, SampleStream, Source,
+    Stats, Step, iter, ok,
 };
 
 /// TUI（ratatui + crossterm）。**不进绑定**：`default-features = false` 时整个模块不参与编译，

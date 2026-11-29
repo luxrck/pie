@@ -50,7 +50,10 @@ pub struct PySample {
 
 impl PySample {
     /// 从核心库的行转过来（`pie.batch` 用）：`data` 已是 Python 对象。
-    pub(crate) fn from_sample(py: Python<'_>, sample: &Sample<crate::pybatch::PyVal>) -> PyResult<Self> {
+    pub(crate) fn from_sample(
+        py: Python<'_>,
+        sample: &Sample<crate::pybatch::PyVal>,
+    ) -> PyResult<Self> {
         Ok(Self {
             id: sample.id.clone(),
             data: sample.data.0.clone_ref(py),
@@ -67,12 +70,7 @@ impl PySample {
 impl PySample {
     #[new]
     #[pyo3(signature = (id, data, meta=None))]
-    fn new(
-        py: Python<'_>,
-        id: String,
-        data: Py<PyAny>,
-        meta: Option<Py<PyAny>>,
-    ) -> PyResult<Self> {
+    fn new(py: Python<'_>, id: String, data: Py<PyAny>, meta: Option<Py<PyAny>>) -> PyResult<Self> {
         Ok(Self {
             id,
             data,
@@ -116,7 +114,11 @@ impl PySample {
         format!(
             "<pie.Sample id={} data={:?} steps={} dir={:?}>",
             self.id,
-            self.data.bind(py).repr().map(|r| r.to_string()).unwrap_or_default(),
+            self.data
+                .bind(py)
+                .repr()
+                .map(|r| r.to_string())
+                .unwrap_or_default(),
             self.steps,
             self.session_dir
         )

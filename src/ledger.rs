@@ -266,7 +266,11 @@ mod tests {
 
         let mut back = Ledger::open(&path, "id").unwrap();
         back.flush().unwrap(); // 什么都没写：不能落任何行
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "重开 + flush 不能把旧行重写一遍");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "重开 + flush 不能把旧行重写一遍"
+        );
 
         back.upsert(json!({"id": "c"})).unwrap();
         back.flush().unwrap();

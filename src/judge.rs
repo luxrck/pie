@@ -108,7 +108,9 @@ impl Criterion {
     fn score_of(&self, reply: &CriterionReply) -> Option<f64> {
         let raw = match self.kind {
             CriterionKind::Binary => reply.met.map(|m| if m { 1.0 } else { 0.0 }).or(reply.value),
-            CriterionKind::Likert => reply.value.or(reply.met.map(|m| if m { self.scale } else { 1.0 })),
+            CriterionKind::Likert => reply
+                .value
+                .or(reply.met.map(|m| if m { self.scale } else { 1.0 })),
             CriterionKind::Numeric => reply.value.or(reply.met.map(|m| if m { 1.0 } else { 0.0 })),
         }?;
         let norm = match self.kind {
@@ -155,10 +157,7 @@ impl Rubric {
                     Some(other) => vec![other.clone()],
                     None => vec![value.clone()],
                 };
-                let model = map
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(strip_provider);
+                let model = map.get("model").and_then(Value::as_str).map(strip_provider);
                 let threshold = map.get("threshold").and_then(Value::as_f64);
                 (items, model, threshold)
             }
@@ -190,8 +189,8 @@ impl Rubric {
 
     /// 从 Harbor 的 `judge.toml`（或我们自己的 `rubric.toml`）构造。
     pub fn from_toml(text: &str) -> Result<Self> {
-        let table: toml::Value = toml::from_str(text)
-            .map_err(|e| Error::Args(format!("rubric TOML 解析失败：{e}")))?;
+        let table: toml::Value =
+            toml::from_str(text).map_err(|e| Error::Args(format!("rubric TOML 解析失败：{e}")))?;
         let root = table
             .as_table()
             .ok_or_else(|| Error::Args("rubric TOML 顶层要是 table".into()))?;
@@ -392,7 +391,11 @@ impl Evidence {
         }
         out.push_str("## 待评的回答\n");
         let answer = self.answer.trim();
-        out.push_str(if answer.is_empty() { "（空）" } else { answer });
+        out.push_str(if answer.is_empty() {
+            "（空）"
+        } else {
+            answer
+        });
         out.push_str("\n\n");
 
         if !self.artifacts.is_empty() {
@@ -679,7 +682,10 @@ fn merge(rubric: &Rubric, replies: &[Reply], threshold: f64) -> Judgement {
             .iter()
             .filter(|(_, r)| !r.quote.trim().is_empty())
             .min_by(|(a, _), (b, _)| {
-                (*a - mean).abs().partial_cmp(&(*b - mean).abs()).unwrap_or(std::cmp::Ordering::Equal)
+                (*a - mean)
+                    .abs()
+                    .partial_cmp(&(*b - mean).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(_, r)| r.quote.trim().to_string())
             .unwrap_or_default();
@@ -786,7 +792,12 @@ type = "likert"
     #[test]
     fn scores_by_kind() {
         let binary = Criterion::binary("a", "x");
-        let reply = CriterionReply { id: "a".into(), met: Some(true), value: None, quote: "q".into() };
+        let reply = CriterionReply {
+            id: "a".into(),
+            met: Some(true),
+            value: None,
+            quote: "q".into(),
+        };
         assert_eq!(binary.score_of(&reply), Some(1.0));
 
         let likert = Criterion {
@@ -798,9 +809,19 @@ type = "likert"
             scale: 5.0,
             range: None,
         };
-        let r3 = CriterionReply { id: "b".into(), met: None, value: Some(3.0), quote: "q".into() };
+        let r3 = CriterionReply {
+            id: "b".into(),
+            met: None,
+            value: Some(3.0),
+            quote: "q".into(),
+        };
         assert!((likert.score_of(&r3).unwrap() - 0.5).abs() < 1e-9);
-        let r9 = CriterionReply { id: "b".into(), met: None, value: Some(9.0), quote: "q".into() };
+        let r9 = CriterionReply {
+            id: "b".into(),
+            met: None,
+            value: Some(9.0),
+            quote: "q".into(),
+        };
         assert_eq!(likert.score_of(&r9), Some(1.0)); // 夹到 1
 
         let numeric = Criterion {
@@ -812,7 +833,12 @@ type = "likert"
             scale: 5.0,
             range: Some((0.0, 200.0)),
         };
-        let r100 = CriterionReply { id: "c".into(), met: None, value: Some(100.0), quote: "q".into() };
+        let r100 = CriterionReply {
+            id: "c".into(),
+            met: None,
+            value: Some(100.0),
+            quote: "q".into(),
+        };
         assert!((numeric.score_of(&r100).unwrap() - 0.5).abs() < 1e-9);
     }
 
@@ -821,8 +847,18 @@ type = "likert"
         let r = rubric(r#"[{"id":"a","criterion":"做到了"},{"id":"b","criterion":"也说清了"}]"#);
         let reply = Reply {
             criteria: vec![
-                CriterionReply { id: "a".into(), met: Some(true), value: None, quote: "  ".into() },
-                CriterionReply { id: "b".into(), met: Some(true), value: None, quote: "原话".into() },
+                CriterionReply {
+                    id: "a".into(),
+                    met: Some(true),
+                    value: None,
+                    quote: "  ".into(),
+                },
+                CriterionReply {
+                    id: "b".into(),
+                    met: Some(true),
+                    value: None,
+                    quote: "原话".into(),
+                },
             ],
         };
         let j = merge(&r, &[reply], 0.5);
@@ -837,8 +873,18 @@ type = "likert"
         let r = rubric(r#"[{"id":"a","criterion":"x"},{"id":"b","criterion":"y"}]"#);
         let reply = Reply {
             criteria: vec![
-                CriterionReply { id: "a".into(), met: Some(true), value: None, quote: "q".into() },
-                CriterionReply { id: "zzz".into(), met: Some(true), value: None, quote: "q".into() },
+                CriterionReply {
+                    id: "a".into(),
+                    met: Some(true),
+                    value: None,
+                    quote: "q".into(),
+                },
+                CriterionReply {
+                    id: "zzz".into(),
+                    met: Some(true),
+                    value: None,
+                    quote: "q".into(),
+                },
             ],
         };
         let j = merge(&r, &[reply], 0.5);
@@ -852,10 +898,20 @@ type = "likert"
     fn averages_multiple_samples() {
         let r = rubric(r#"[{"id":"a","criterion":"x"}]"#);
         let yes = Reply {
-            criteria: vec![CriterionReply { id: "a".into(), met: Some(true), value: None, quote: "q".into() }],
+            criteria: vec![CriterionReply {
+                id: "a".into(),
+                met: Some(true),
+                value: None,
+                quote: "q".into(),
+            }],
         };
         let no = Reply {
-            criteria: vec![CriterionReply { id: "a".into(), met: Some(false), value: None, quote: "q".into() }],
+            criteria: vec![CriterionReply {
+                id: "a".into(),
+                met: Some(false),
+                value: None,
+                quote: "q".into(),
+            }],
         };
         let j = merge(&r, &[yes.clone(), yes.clone(), no], 0.5);
         assert!((j.score - 2.0 / 3.0).abs() < 1e-9);
@@ -868,8 +924,18 @@ type = "likert"
         );
         let reply = Reply {
             criteria: vec![
-                CriterionReply { id: "a".into(), met: Some(true), value: None, quote: "q".into() },
-                CriterionReply { id: "b".into(), met: Some(false), value: None, quote: "q".into() },
+                CriterionReply {
+                    id: "a".into(),
+                    met: Some(true),
+                    value: None,
+                    quote: "q".into(),
+                },
+                CriterionReply {
+                    id: "b".into(),
+                    met: Some(false),
+                    value: None,
+                    quote: "q".into(),
+                },
             ],
         };
         let j = merge(&r, &[reply], 0.5);
@@ -906,8 +972,12 @@ type = "likert"
 
     #[test]
     fn prompt_has_system_and_lists_every_criterion() {
-        let r = rubric(r#"[{"id":"a","criterion":"甲"},{"id":"b","criterion":"乙","type":"likert"}]"#);
-        let ev = Evidence { answer: "好的".into(), ..Default::default() };
+        let r =
+            rubric(r#"[{"id":"a","criterion":"甲"},{"id":"b","criterion":"乙","type":"likert"}]"#);
+        let ev = Evidence {
+            answer: "好的".into(),
+            ..Default::default()
+        };
         let msgs = build_messages(&r, &ev, 1000);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "system");

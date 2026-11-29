@@ -494,9 +494,9 @@ impl PySession {
             let mut session = guard;
             // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
             let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
+                model: None,
+                max_tokens: None,
+                temperature: None,
                 reasoning_effort: reasoning_effort.as_deref(),
                 response_format,
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
@@ -600,9 +600,9 @@ impl PySession {
             let mut session = guard;
             // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
             let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
+                model: None,
+                max_tokens: None,
+                temperature: None,
                 reasoning_effort: reasoning_effort.as_deref(),
                 response_format,
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）

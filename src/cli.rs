@@ -84,7 +84,10 @@ fn session_cwd(dir: &std::path::Path) -> Option<String> {
     }
     let text = std::fs::read_to_string(dir.join("meta.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("cwd").and_then(serde_json::Value::as_str).map(str::to_string)
+    value
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 /// 列出历史会话（按真相文件 `session.jsonl` 的 mtime 降序；老会话回退 `messages.jsonl`）。

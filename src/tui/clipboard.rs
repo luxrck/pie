@@ -121,12 +121,24 @@ pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -151,7 +163,11 @@ impl Copier {
             Mode::System | Mode::Off => false,
             Mode::Auto => auto_prefers_osc52(),
         };
-        Self { slot: None, mode, use_osc52 }
+        Self {
+            slot: None,
+            mode,
+            use_osc52,
+        }
     }
 
     /// 把文本写进剪贴板（消息流框选 / 输入框拖选共用）。
@@ -166,7 +182,7 @@ impl Copier {
             return true;
         }
         if self.mode == Mode::Osc52 {
-            return false;                      // 明确只走 OSC 52：失败就是失败，别偷偷换剪贴板
+            return false; // 明确只走 OSC 52：失败就是失败，别偷偷换剪贴板
         }
         if self.slot.is_none() {
             self.slot = Clipboard::new().ok();

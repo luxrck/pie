@@ -125,7 +125,10 @@ impl ToolStates {
     pub fn record_canvas(&self, tool: &str, call_id: &str, path: &std::path::Path) {
         let text = path.display().to_string();
         let mut states = self.lock();
-        let entry = states.tools.entry(tool.to_string()).or_insert_with(|| json!({}));
+        let entry = states
+            .tools
+            .entry(tool.to_string())
+            .or_insert_with(|| json!({}));
         if !entry.is_object() {
             *entry = json!({}); // 形状不对（手改过）→ 重建
         }
@@ -225,7 +228,10 @@ mod tests {
         tools.commit_hook("gh", json!({"hooks": 1}));
         assert_eq!(tools.get("gh"), Some(json!({"tools": 1})), "同名不互踩");
         assert_eq!(tools.hook("gh"), Some(json!({"hooks": 1})));
-        assert_eq!(tools.snapshot(), vec![("gh".to_string(), json!({"tools": 1}))]);
+        assert_eq!(
+            tools.snapshot(),
+            vec![("gh".to_string(), json!({"tools": 1}))]
+        );
         assert_eq!(
             tools.hooks_snapshot(),
             vec![("gh".to_string(), json!({"hooks": 1}))]

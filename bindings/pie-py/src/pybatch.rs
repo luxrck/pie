@@ -413,10 +413,13 @@ fn map_adapter(
     py: Python<'_>,
     f: Py<PyAny>,
     locals: pyo3_async_runtimes::TaskLocals,
-) -> impl Fn(Pie, Sample<PyVal>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PyVal, pie::Error>> + Send>>
-       + Send
-       + Sync
-       + 'static {
+) -> impl Fn(
+    Pie,
+    Sample<PyVal>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PyVal, pie::Error>> + Send>>
++ Send
++ Sync
++ 'static {
     let f = f.clone_ref(py);
     move |pie: Pie, sample: Sample<PyVal>| {
         let f = Python::attach(|py| f.clone_ref(py));
@@ -518,9 +521,7 @@ impl PyBatch {
                         .ok()
                         .and_then(|v| v.extract::<String>().ok())
                         .ok_or_else(|| {
-                            pie_error(format!(
-                                "这条没有字符串字段 {field:?}（`id=` 指定用它的）"
-                            ))
+                            pie_error(format!("这条没有字符串字段 {field:?}（`id=` 指定用它的）"))
                         })?,
                     None => format!("#{n}"),
                 };
@@ -675,38 +676,50 @@ impl PyBatch {
 
     /// 一条进一条出：`fn(p, sample)`（同步函数或协程）。
     fn map(slf: PyRef<'_, Self>, f: Py<PyAny>) -> PyResult<Py<Self>> {
-        stage(slf, Stage::Map {
-            f,
-            n: None,
-            ordered: true,
-        })
+        stage(
+            slf,
+            Stage::Map {
+                f,
+                n: None,
+                ordered: true,
+            },
+        )
     }
 
     /// 这个阶段**串行**（= Rust `Batch::sequential`）。
     fn sequential(slf: PyRef<'_, Self>, f: Py<PyAny>) -> PyResult<Py<Self>> {
-        stage(slf, Stage::Map {
-            f,
-            n: Some(1),
-            ordered: true,
-        })
+        stage(
+            slf,
+            Stage::Map {
+                f,
+                n: Some(1),
+                ordered: true,
+            },
+        )
     }
 
     /// 这个阶段用 n 并发（= Rust `Batch::concurrent`）。
     fn concurrent(slf: PyRef<'_, Self>, n: usize, f: Py<PyAny>) -> PyResult<Py<Self>> {
-        stage(slf, Stage::Map {
-            f,
-            n: Some(n.max(1)),
-            ordered: true,
-        })
+        stage(
+            slf,
+            Stage::Map {
+                f,
+                n: Some(n.max(1)),
+                ordered: true,
+            },
+        )
     }
 
     /// 这个阶段**不保序**（= Rust `Batch::unordered`）：完成即产出。
     fn unordered(slf: PyRef<'_, Self>, f: Py<PyAny>) -> PyResult<Py<Self>> {
-        stage(slf, Stage::Map {
-            f,
-            n: None,
-            ordered: false,
-        })
+        stage(
+            slf,
+            Stage::Map {
+                f,
+                n: None,
+                ordered: false,
+            },
+        )
     }
 
     /// 留符合条件的（回调返真值）。
@@ -755,8 +768,18 @@ impl PyBatch {
     /// 逐条写 jsonl（`{"id": …, "data": …}`，每行 flush）。
     fn write_jsonl(slf: PyRef<'_, Self>, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
         match locals_of(py) {
-            Ok(_) => call_inner_method(slf, py, "_write_jsonl", &pyo3::types::PyTuple::new(py, [path.to_string()])?),
-            Err(_) => defer(slf, py, "write_jsonl", Some(path.into_pyobject(py)?.into_any().unbind())),
+            Ok(_) => call_inner_method(
+                slf,
+                py,
+                "_write_jsonl",
+                &pyo3::types::PyTuple::new(py, [path.to_string()])?,
+            ),
+            Err(_) => defer(
+                slf,
+                py,
+                "write_jsonl",
+                Some(path.into_pyobject(py)?.into_any().unbind()),
+            ),
         }
     }
 
@@ -767,7 +790,6 @@ impl PyBatch {
             Err(_) => defer(slf, py, "next", None),
         }
     }
-
 
     /// 收走整批（失败的样本不进来；条数/用量看 `run()` 的 `Stats`）。
     fn _collect(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -957,10 +979,7 @@ impl PyBatch {
         let helper = match HELPER.get() {
             Some(h) => h.clone_ref(py),
             None => {
-                let h = py
-                    .import("pie._batch")?
-                    .getattr("_anext_helper")?
-                    .unbind();
+                let h = py.import("pie._batch")?.getattr("_anext_helper")?.unbind();
                 let _ = HELPER.set(h.clone_ref(py));
                 h
             }
@@ -982,7 +1001,12 @@ impl PyBatch {
 /// 在 loop 里就直接调 `_<name>`，否则交给 `pie._batch._defer`（进 loop 之后再调）。
 fn dispatch(slf: PyRef<'_, PyBatch>, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
     match locals_of(py) {
-        Ok(_) => call_inner_method(slf, py, &format!("_{name}"), &pyo3::types::PyTuple::empty(py)),
+        Ok(_) => call_inner_method(
+            slf,
+            py,
+            &format!("_{name}"),
+            &pyo3::types::PyTuple::empty(py),
+        ),
         Err(_) => defer(slf, py, name, None),
     }
 }
@@ -1009,7 +1033,9 @@ fn defer(
 ) -> PyResult<Py<PyAny>> {
     let helper = py.import("pie._batch")?.getattr("_defer")?;
     let this: Py<PyBatch> = slf.into();
-    helper.call1((this, name.to_string(), extra)).map(|obj| obj.unbind())
+    helper
+        .call1((this, name.to_string(), extra))
+        .map(|obj| obj.unbind())
 }
 
 fn stage(slf: PyRef<'_, PyBatch>, st: Stage) -> PyResult<Py<PyBatch>> {

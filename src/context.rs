@@ -599,7 +599,6 @@ pub fn maybe_compact_tracked(
     (stats, events, ops)
 }
 
-
 /// 手动压缩模式（`/compact`）：`Auto` = 工具级 + 轮次级；`Tools` / `Turns` 只做对应那一级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactMode {
@@ -1085,33 +1084,36 @@ mod tests {
         assert!(summarize_turns(&dicts, 10, 10).contains("问3"));
         assert_eq!(summarize_turns(&[], 1, 1), "");
     }
-/// `auto = false`：**自动**压缩不触发，但**手动** `/compact` 仍按各级配置工作。
-#[test]
-fn auto_off_still_allows_manual_compaction() {
-    let _g = env_lock();
-    let dir = pie_dir_tmp("auto-off");
-    let mut config = Config::default();
-    if let Some(k) = &mut config.compaction {
-        k.auto = false;
+    /// `auto = false`：**自动**压缩不触发，但**手动** `/compact` 仍按各级配置工作。
+    #[test]
+    fn auto_off_still_allows_manual_compaction() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("auto-off");
+        let mut config = Config::default();
+        if let Some(k) = &mut config.compaction {
+            k.auto = false;
+        }
+        // 轮次级压的是「已完成的一轮」→ 至少要两个 user
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user("问1"),
+            Message::assistant("答1"),
+            Message::user("问2"),
+            Message::assistant("答2"),
+        ];
+        // 自动：水位再高也不动
+        let (stats, events) = maybe_compact(&mut msgs, &config, &dir, Some(9_999_999));
+        assert_eq!((stats.tools, stats.turns), (0, 0), "{stats:?}");
+        assert!(
+            stats.skipped.is_some_and(|m| m.contains("auto")),
+            "要说明原因"
+        );
+        assert!(events.is_empty());
+
+        // 手动：照压（轮次级）
+        let (stats, _, _) =
+            compact_tracked(&mut msgs, &mut None, &config, &dir, CompactMode::Turns);
+        assert!(stats.turns >= 1, "手动应当照压：{stats:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    // 轮次级压的是「已完成的一轮」→ 至少要两个 user
-    let mut msgs = vec![
-        Message::system("s"),
-        Message::user("问1"),
-        Message::assistant("答1"),
-        Message::user("问2"),
-        Message::assistant("答2"),
-    ];
-    // 自动：水位再高也不动
-    let (stats, events) = maybe_compact(&mut msgs, &config, &dir, Some(9_999_999));
-    assert_eq!((stats.tools, stats.turns), (0, 0), "{stats:?}");
-    assert!(stats.skipped.is_some_and(|m| m.contains("auto")), "要说明原因");
-    assert!(events.is_empty());
-
-    // 手动：照压（轮次级）
-    let (stats, _, _) = compact_tracked(&mut msgs, &mut None, &config, &dir, CompactMode::Turns);
-    assert!(stats.turns >= 1, "手动应当照压：{stats:?}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 }

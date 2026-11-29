@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::pie::{Error, Sample, Result};
+use crate::pie::{Error, Result, Sample};
 
 // ---------------------------------------------------------------- 取哪段文本
 
@@ -494,7 +494,11 @@ mod tests {
     use serde_json::json;
 
     fn item(text: &str) -> Sample<Value> {
-        Sample::with_meta(text.to_string(), json!({ "text": text }), Default::default())
+        Sample::with_meta(
+            text.to_string(),
+            json!({ "text": text }),
+            Default::default(),
+        )
     }
 
     #[test]
@@ -508,8 +512,11 @@ mod tests {
     #[test]
     fn exact_dedup_reports_missing_key() {
         let mut d = ExactDeduper::new();
-        let it: Sample<Value> =
-            Sample::with_meta("x".to_string(), json!({ "body": "没有 text" }), Default::default());
+        let it: Sample<Value> = Sample::with_meta(
+            "x".to_string(),
+            json!({ "body": "没有 text" }),
+            Default::default(),
+        );
         let e = d.accept(&it).unwrap_err();
         assert!(e.to_string().contains("text"), "{e}");
     }
@@ -518,10 +525,16 @@ mod tests {
     fn exact_dedup_whole_is_stricter_than_text() {
         let mut by_text = ExactDeduper::new();
         let mut by_whole = ExactDeduper::new().whole();
-        let a: Sample<Value> =
-            Sample::with_meta("1".to_string(), json!({ "text": "x", "n": 1 }), Default::default());
-        let b: Sample<Value> =
-            Sample::with_meta("2".to_string(), json!({ "text": "x", "n": 2 }), Default::default());
+        let a: Sample<Value> = Sample::with_meta(
+            "1".to_string(),
+            json!({ "text": "x", "n": 1 }),
+            Default::default(),
+        );
+        let b: Sample<Value> = Sample::with_meta(
+            "2".to_string(),
+            json!({ "text": "x", "n": 2 }),
+            Default::default(),
+        );
         assert!(by_text.accept(&a).unwrap());
         assert!(!by_text.accept(&b).unwrap(), "text 相同 → 算重");
         assert!(by_whole.accept(&a).unwrap());

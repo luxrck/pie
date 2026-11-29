@@ -175,8 +175,10 @@ mod tests {
     #[test]
     fn set_hook_state_writes_plugin_state_on_the_spot() {
         let (actions, state) = setup();
-        let receipt =
-            actions.submit("set_hook_state", json!({"owner": "tagbot", "data": {"n": 1}}));
+        let receipt = actions.submit(
+            "set_hook_state",
+            json!({"owner": "tagbot", "data": {"n": 1}}),
+        );
         assert_eq!(receipt["ok"], true);
         assert_eq!(receipt["effective"], "now");
         assert_eq!(
@@ -186,7 +188,10 @@ mod tests {
         );
         assert!(actions.take().is_empty(), "立即档不排队");
         // 覆盖语义
-        actions.submit("set_hook_state", json!({"owner": "tagbot", "data": {"n": 2}}));
+        actions.submit(
+            "set_hook_state",
+            json!({"owner": "tagbot", "data": {"n": 2}}),
+        );
         assert_eq!(state.tool_states().hook("tagbot"), Some(json!({"n": 2})));
 
         let bad = actions.submit("set_hook_state", json!({"data": {}}));
@@ -203,10 +208,7 @@ mod tests {
         let state = Arc::new(SessionState::default());
         let actions = Actions::new(Cancel::new(), &state);
         drop(state);
-        let receipt = actions.submit(
-            "set_hook_state",
-            json!({"owner": "tagbot", "data": {}}),
-        );
+        let receipt = actions.submit("set_hook_state", json!({"owner": "tagbot", "data": {}}));
         assert_eq!(receipt["ok"], false);
         assert!(receipt["error"].as_str().unwrap().contains("会话已结束"));
     }

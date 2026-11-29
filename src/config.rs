@@ -619,8 +619,8 @@ pub fn name_of(path: &Path) -> String {
 /// （`file-<hash>.md` / `file-<hash>.txt`）—— 无害，它们本来就该按各自的格式打开。
 pub fn safe_ext(ext: &str) -> &'static str {
     const KNOWN: [&str; 19] = [
-        ".png", ".jpg", ".gif", ".webp", ".bmp", ".pdf", ".doc", ".docx", ".ppt", ".pptx",
-        ".xls", ".xlsx", ".epub", ".mobi", ".txt", ".md", ".csv", ".json", ".bin",
+        ".png", ".jpg", ".gif", ".webp", ".bmp", ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls",
+        ".xlsx", ".epub", ".mobi", ".txt", ".md", ".csv", ".json", ".bin",
     ];
     KNOWN
         .iter()
@@ -689,9 +689,7 @@ pub fn mime_of_ext(ext: &str) -> Option<&'static str> {
         ".doc" => "application/msword",
         ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".ppt" => "application/vnd.ms-powerpoint",
-        ".pptx" => {
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-        }
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         ".xls" => "application/vnd.ms-excel",
         ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".epub" => "application/epub+zip",
@@ -988,7 +986,10 @@ pub struct TuiConfig {
 
 impl Default for TuiConfig {
     fn default() -> Self {
-        Self { lean: true, clipboard: "auto".to_string() }
+        Self {
+            lean: true,
+            clipboard: "auto".to_string(),
+        }
     }
 }
 
@@ -1331,9 +1332,7 @@ impl Config {
             ));
         // 文档投不投、怎么解析（`off` = 不投）
         read.entry("_document_purpose".to_string())
-            .or_insert(toml::Value::String(
-                self.files.purpose.as_str().to_string(),
-            ));
+            .or_insert(toml::Value::String(self.files.purpose.as_str().to_string()));
         // 服务端硬限制：要解析的文档 100 MiB，纯文本/表格/电子书 32 MiB
         read.entry("_max_document_bytes".to_string())
             .or_insert(toml::Value::Integer(DOC_PARSE_MAX));
@@ -1492,7 +1491,10 @@ impl Config {
         put("python", V::Table(python));
         let mut tui = toml::map::Map::new();
         tui.insert("lean".to_string(), V::Boolean(self.tui.lean));
-        tui.insert("clipboard".to_string(), V::String(self.tui.clipboard.clone()));
+        tui.insert(
+            "clipboard".to_string(),
+            V::String(self.tui.clipboard.clone()),
+        );
         put("tui", V::Table(tui));
         let mut files = toml::map::Map::new();
         files.insert("api".to_string(), V::Boolean(self.files.api));
@@ -1500,7 +1502,10 @@ impl Config {
             "purpose".to_string(),
             V::String(self.files.purpose.as_str().to_string()),
         );
-        files.insert("ttl_days".to_string(), V::Integer(self.files.ttl_days as i64));
+        files.insert(
+            "ttl_days".to_string(),
+            V::Integer(self.files.ttl_days as i64),
+        );
         if let Some(days) = self.files.image_ttl_days {
             files.insert("image_ttl_days".to_string(), V::Integer(days as i64));
         }
@@ -1989,7 +1994,8 @@ lean = true
     /// 老配置（顶层 `files_api` / `files_ttl_days`）搬家到 `[files]`；`[files]` 里显式写了就听新的。
     #[test]
     fn legacy_files_keys_migrate_into_the_files_section() {
-        let mut raw: toml::Table = toml::from_str("files_api = false\nfiles_ttl_days = 7\n").unwrap();
+        let mut raw: toml::Table =
+            toml::from_str("files_api = false\nfiles_ttl_days = 7\n").unwrap();
         migrate_legacy_files(&mut raw);
         let c: Config = toml::Value::Table(raw).try_into().unwrap();
         assert!(!c.files.api);
@@ -2047,10 +2053,7 @@ lean = true
         assert_eq!(c.model, "deepseek-flash", "默认模型认 file 块");
         let read = c.tool_defaults().remove("read").unwrap();
         assert_eq!(read["_files_api"].as_bool(), Some(true));
-        assert_eq!(
-            read["_document_purpose"].as_str(),
-            Some("text_recognition")
-        );
+        assert_eq!(read["_document_purpose"].as_str(), Some("text_recognition"));
         assert_eq!(
             read["_max_document_bytes"].as_integer(),
             Some(100 * 1024 * 1024)
@@ -2451,7 +2454,10 @@ lean = true
         // 绝对路径直接用
         let abs = nested.join("notes/deep.md");
         assert_eq!(
-            storage.prompt_file_at(&root, abs.to_str().unwrap()).unwrap().text,
+            storage
+                .prompt_file_at(&root, abs.to_str().unwrap())
+                .unwrap()
+                .text,
             "cwd 下的相对子路径"
         );
         // **没有边界 → 不越界**：起点自己当项目根（所以看得到 `nested/MEMORY.md`，看不到上层的）
@@ -2459,7 +2465,10 @@ lean = true
         std::fs::remove_dir(root.join(".git")).unwrap();
         std::fs::write(nested.join("MEMORY.md"), "深的记忆").unwrap();
         let no_boundary = storage.project_root_at(&nested);
-        assert!(no_boundary.ends_with("deep") || no_boundary == nested, "{no_boundary:?}");
+        assert!(
+            no_boundary.ends_with("deep") || no_boundary == nested,
+            "{no_boundary:?}"
+        );
         assert_eq!(
             storage.project_memory_at(&no_boundary).unwrap().text,
             "深的记忆"

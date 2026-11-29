@@ -675,9 +675,7 @@ impl Pie {
             Slot::Empty => {
                 // 懒建：有计则按计建（`p.spawn` 的每条），否则现建一条 ephemeral（视图）
                 let session = match self.inner.pending.clone() {
-                    Some(plan) => {
-                        Self::build_child(&self.inner, &plan, self.inner.interceptor())
-                    }
+                    Some(plan) => Self::build_child(&self.inner, &plan, self.inner.interceptor()),
                     None => self.build_ephemeral(),
                 };
                 *slot = Slot::Live(Box::new(session));
@@ -1624,10 +1622,7 @@ impl<'a> Chat<'a> {
                             st.settle();
                             st.tail = format!(
                                 "• {name}({})",
-                                preview(
-                                    &crate::tools::tool_summary(arguments),
-                                    STATUS_PREVIEW
-                                )
+                                preview(&crate::tools::tool_summary(arguments), STATUS_PREVIEW)
                             );
                             st.render(&lbl)
                         };
@@ -1657,10 +1652,7 @@ impl<'a> Chat<'a> {
                                     crate::tools::Status::Timeout { .. } => "⏱",
                                     crate::tools::Status::Failed => "✗",
                                 },
-                                preview(
-                                    &crate::tools::tool_summary(arguments),
-                                    STATUS_PREVIEW
-                                )
+                                preview(&crate::tools::tool_summary(arguments), STATUS_PREVIEW)
                             );
                             // 工具跑完了 = 模型又要开始想下一轮
                             st.think();
@@ -1983,7 +1975,12 @@ impl Inner {
     ///
     /// 命中时顺手记 `hits` 与 usage —— 调用方只管用返回值。
     /// 查一次结果：**tape > cache**；缓存策略按调用给（`Llm::cache` 的按次覆盖）。
-    fn lookup_with(&self, key: &str, cache: &Cache, session_dir: Option<&Path>) -> Option<TapeReply> {
+    fn lookup_with(
+        &self,
+        key: &str,
+        cache: &Cache,
+        session_dir: Option<&Path>,
+    ) -> Option<TapeReply> {
         if let Some(tape) = &self.tape {
             let hit = tape.get(key)?.clone();
             self.hits.tape.fetch_add(1, Ordering::Relaxed);
@@ -2208,15 +2205,14 @@ impl Llm {
     /// ⚠ 必须与 `Session` 那边（`model_call` 里的 `ModelCall`）**同一个口径**，
     /// 否则同一句话经 `Llm` 与经 `Session` 会算出不同指纹，录了也回放不了。
     fn effective_effort(&self) -> Option<String> {
-        self.reasoning_effort.clone()
+        self.reasoning_effort
+            .clone()
             .or_else(|| self.pie.client.reasoning_effort().map(str::to_string))
     }
 
     /// 这一句柄生效的缓存策略：按次覆盖 > `Pie::cache`。
     fn cache_of(&self) -> Cache {
-        self.cache
-            .clone()
-            .unwrap_or_else(|| self.pie.cache.clone())
+        self.cache.clone().unwrap_or_else(|| self.pie.cache.clone())
     }
 
     /// 这次用的模型 id（句柄上的 `model` 优先，否则 `Pie` 的默认）。
@@ -2355,7 +2351,8 @@ impl Llm {
     /// 旋钮（模型 / 温度 / 上限 / JSON / 缓存 / 思考深度）都在**句柄**上：
     /// `p.llm().temperature(0.0).max_tokens(4).complete(&msgs, &tags)`。
     pub async fn complete(&self, messages: &[Message], tools: &[Value]) -> Result<Completion> {
-        self.complete_with(messages, tools, ResponseFormat::Text).await
+        self.complete_with(messages, tools, ResponseFormat::Text)
+            .await
     }
 
     /// 同上，但显式指定 `response_format`（Rust 没有默认参数，所以这里多一个名字；
@@ -3020,9 +3017,8 @@ impl ProgressBar {
             if !std::io::stderr().is_terminal() {
                 return Self::off();
             }
-            let mp = indicatif::MultiProgress::with_draw_target(
-                indicatif::ProgressDrawTarget::stderr(),
-            );
+            let mp =
+                indicatif::MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::stderr());
             // 上面那行：只有文字，没有条（`{msg}` 由 `note()` 刷新）
             let status = indicatif::ProgressBar::with_draw_target(
                 Some(0),
@@ -3039,7 +3035,13 @@ impl ProgressBar {
             main.set_style(template(true));
             main.set_draw_target(indicatif::ProgressDrawTarget::hidden());
             let main = mp.add(main);
-            Self { inner: Some(Widget { status, main, started: std::sync::atomic::AtomicBool::new(false) }) }
+            Self {
+                inner: Some(Widget {
+                    status,
+                    main,
+                    started: std::sync::atomic::AtomicBool::new(false),
+                }),
+            }
         }
     }
 
@@ -3079,7 +3081,11 @@ impl ProgressBar {
         let first = !w.started.swap(true, Ordering::Relaxed);
         // 总数未知（流式源）→ 用不带长度的模板，别画假进度
         let with_total = matches!(state.total, Some(t) if t > 0);
-        let len = if with_total { state.total.unwrap_or(0) } else { 0 };
+        let len = if with_total {
+            state.total.unwrap_or(0)
+        } else {
+            0
+        };
         if first || pb.length() != Some(len) {
             pb.set_length(len);
             pb.set_style(template(with_total));
@@ -3170,7 +3176,10 @@ mod progress_tpl_tests {
         // `{wide_bar}`（撑满宽度）+ 默认色（不写 `:.cyan` / `:.green` 这类着色指令）
         for tpl in [super::tpl(true), super::done_tpl(true)] {
             assert!(tpl.contains("{wide_bar}"), "要撑满宽度：{tpl}");
-            assert!(!tpl.contains(":.cyan") && !tpl.contains(":.green"), "别指定颜色：{tpl}");
+            assert!(
+                !tpl.contains(":.cyan") && !tpl.contains(":.green"),
+                "别指定颜色：{tpl}"
+            );
         }
         // 「粗细」靠字形：细线（填充 `━` / 空 `─`），不是实心块
         assert_eq!(super::PROGRESS_CHARS, "━━─");
@@ -3220,7 +3229,8 @@ impl Progress for ProgressBar {
             let Some(w) = &self.inner else { return };
             self.paint(state);
             // 换收尾样式（`✓` + 同样的细线）再定格，并把上面那行状态清掉（只留结论）
-            w.main.set_style(done_style(state.total.is_some_and(|t| t > 0)));
+            w.main
+                .set_style(done_style(state.total.is_some_and(|t| t > 0)));
             w.main.finish();
             w.status.finish_and_clear();
             // indicatif 收尾时把光标留在行尾（指望下一次写入自己换行）→ 自己补一个，
@@ -3463,7 +3473,9 @@ pub trait Source<T> {
 }
 
 /// 内存里的集合（id 用序号 `#0` / `#1`…）。
-fn memory_stream<T: Send + 'static>(it: impl Iterator<Item = T> + Send + 'static) -> SampleStream<T> {
+fn memory_stream<T: Send + 'static>(
+    it: impl Iterator<Item = T> + Send + 'static,
+) -> SampleStream<T> {
     Box::pin(stream::iter(
         it.enumerate()
             .map(|(n, v)| Ok(Sample::new(format!("#{n}"), v))),
@@ -4565,7 +4577,10 @@ where
 impl<T> Stream for Batch<T> {
     type Item = Step<T>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
         self.get_mut().inner.as_mut().poll_next(cx)
     }
 }
@@ -4579,7 +4594,10 @@ struct StopOnFirstError<T> {
 impl<T> Stream for StopOnFirstError<T> {
     type Item = Step<T>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
         let me = self.get_mut();
         if me.stopped {
             return std::task::Poll::Ready(None);
@@ -4713,9 +4731,7 @@ impl Pie {
                     .to_string(),
             );
         }
-        self.batch(src)
-            .concurrency(SPAWN_CONCURRENCY)
-            .sessions()
+        self.batch(src).concurrency(SPAWN_CONCURRENCY).sessions()
     }
 }
 
@@ -5240,13 +5256,16 @@ mod tests {
         ));
     }
 
-
     /// 链式 setter **合并**（以前 `options()` 是整份替换，`model(..).reasoning_effort(..)`
     /// 会把前面的模型冲掉——实测回过 `deepseek-flash`）。
     #[tokio::test]
     async fn llm_setters_merge_instead_of_replacing() {
         let pie = pie();
-        let llm = pie.llm().model("m1").reasoning_effort("high").temperature(0.3);
+        let llm = pie
+            .llm()
+            .model("m1")
+            .reasoning_effort("high")
+            .temperature(0.3);
         assert_eq!(llm.model_id(), "m1", "后设的旋钮不能把先设的模型冲掉");
         assert_eq!(llm.temperature, Some(0.3));
         assert_eq!(llm.reasoning_effort.as_deref(), Some("high"));
@@ -5337,7 +5356,10 @@ mod tests {
             "没有会话就没有落点（别撒进数据根）"
         );
         // `Dir` 原样用，`Off` 永远不碰盘
-        assert_eq!(Cache::Dir("/tmp/c".into()).dir(&root, Some(sess)), Some("/tmp/c".into()));
+        assert_eq!(
+            Cache::Dir("/tmp/c".into()).dir(&root, Some(sess)),
+            Some("/tmp/c".into())
+        );
         assert_eq!(Cache::Off.dir(&root, Some(sess)), None);
     }
 
@@ -5393,7 +5415,10 @@ mod tests {
         let pie = pie();
 
         // 落盘会话：id 给什么都行，历史里先只有 system prompt
-        let session = pie.build_session(&pie.inner.config, Some(&pie.inner.config.storage.session_dir("sdk-demo")));
+        let session = pie.build_session(
+            &pie.inner.config,
+            Some(&pie.inner.config.storage.session_dir("sdk-demo")),
+        );
         assert!(session.path.ends_with("sdk-demo"), "{:?}", session.path);
         assert_eq!(session.messages.len(), 1);
         assert_eq!(session.messages[0].role, "system");
@@ -5530,9 +5555,7 @@ mod tests {
         )
         .unwrap();
 
-        let llm = pie
-            .llm()
-            .cache(Cache::Dir(cache_dir));
+        let llm = pie.llm().cache(Cache::Dir(cache_dir));
         assert_eq!(llm.text("hi").await.unwrap(), "按次开的缓存");
         assert_eq!(pie.hits().cache, 1);
 
@@ -5703,7 +5726,10 @@ mod tests {
         );
         // 设过之后，新建的会话用的就是它（这里用可观测的副作用：`build_session` 里的工具集）
         let one = pie.clone().tools("read");
-        assert_eq!(one.build_session(&one.inner.config, None).registry.names(), vec!["read"]);
+        assert_eq!(
+            one.build_session(&one.inner.config, None).registry.names(),
+            vec!["read"]
+        );
         // 原来的 `Pie` 不受影响（builder 返回新 Pie）
         assert_eq!(pie.resolved_tools().names().len(), 5);
     }
@@ -6181,7 +6207,11 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let done = seen.lock().unwrap().clone();
         assert!(!done.is_empty(), "进度至少要喂一次");
-        assert_eq!(done.first().copied(), Some(0u64), "开跑先画一帧 0：{done:?}");
+        assert_eq!(
+            done.first().copied(),
+            Some(0u64),
+            "开跑先画一帧 0：{done:?}"
+        );
         assert_eq!(done.last().copied(), Some(2u64), "最后一条数到 2：{done:?}");
         assert!(
             finished.load(std::sync::atomic::Ordering::SeqCst),
@@ -6220,7 +6250,10 @@ mod tests {
         struct Probe(Arc<Mutex<Vec<bool>>>);
         impl Progress for Probe {
             fn update(&self, _state: &ProgressState) {
-                self.0.lock().unwrap().push(crate::log::progress_suspended());
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(crate::log::progress_suspended());
             }
         }
 
@@ -6291,7 +6324,12 @@ mod tests {
         let rows = pie
             .spawn(vec!["a", "b"])
             .concurrency(2)
-            .map(|child, s| async move { child.chat(format!("为 {} 做 task", s.id)).await.map(|o| o.text) })
+            .map(|child, s| async move {
+                child
+                    .chat(format!("为 {} 做 task", s.id))
+                    .await
+                    .map(|o| o.text)
+            })
             .collect_samples()
             .await
             .expect("两条都跑完");
@@ -6412,7 +6450,10 @@ mod tests {
 
         let kept: std::result::Result<Vec<Sample<String>>, Error> =
             pie.spawn(vec!["a", "b"]).map(boom).collect_samples().await;
-        assert!(kept.expect("Keep 时整批不报错").is_empty(), "失败的那条不进结果");
+        assert!(
+            kept.expect("Keep 时整批不报错").is_empty(),
+            "失败的那条不进结果"
+        );
 
         let got: std::result::Result<Vec<Sample<String>>, Error> = pie
             .clone()
@@ -6451,7 +6492,12 @@ mod tests {
 
         let rows = pie
             .spawn(vec!["a"])
-            .map(|child, s| async move { child.chat(format!("为 {} 做 task", s.id)).await.map(|o| o.text) })
+            .map(|child, s| async move {
+                child
+                    .chat(format!("为 {} 做 task", s.id))
+                    .await
+                    .map(|o| o.text)
+            })
             .collect_samples()
             .await
             .expect("一条子任务");
@@ -6474,8 +6520,7 @@ mod tests {
         );
 
         // 父会话标在 header 里（`meta.json` 已退场，header.parent 是唯一的父引用）
-        let header =
-            crate::entry::read(&child_dir.join(crate::entry::FILE)).expect("读子会话");
+        let header = crate::entry::read(&child_dir.join(crate::entry::FILE)).expect("读子会话");
         assert_eq!(
             header.header.parent.as_ref().map(|p| p.session.as_str()),
             Some("ws-parent"),
@@ -6617,7 +6662,6 @@ mod tests {
 
     // ------------------------------------------------------------ 在飞中断 / 并发 / 取消传播 / 前缀一致
 
-
     /// 本地“**记录请求体**”的端点：读完整请求，回一条固定的非流式 OpenAI 响应。
     ///
     /// 用它断言“客户端到底发了什么”（`response_format` / `tools` / `temperature`），不联网。
@@ -6738,7 +6782,11 @@ mod tests {
             "json::<T> 要带 response_format：{}",
             bodies.last().unwrap()
         );
-        assert!(bodies[0].contains("\"ls\""), "tools 要发出去：{}", bodies[0]);
+        assert!(
+            bodies[0].contains("\"ls\""),
+            "tools 要发出去：{}",
+            bodies[0]
+        );
         assert!(bodies[0].contains("\"max_tokens\":16"), "{}", bodies[0]);
     }
 
@@ -6885,7 +6933,10 @@ mod tests {
                 p.spawn(vec!["a", "b", "c"])
                     .concurrency(3)
                     .map(|child, s| async move {
-                        child.chat(format!("为 {} 干活", s.id)).await.map(|o| o.text)
+                        child
+                            .chat(format!("为 {} 干活", s.id))
+                            .await
+                            .map(|o| o.text)
                     })
                     .collect_samples()
                     .await
@@ -7002,7 +7053,12 @@ mod tests {
         let rows = pie
             .spawn(vec!["a"])
             .brief(brief.text())
-            .map(|child, s| async move { child.chat(format!("为 {} 做 task", s.id)).await.map(|o| o.text) })
+            .map(|child, s| async move {
+                child
+                    .chat(format!("为 {} 做 task", s.id))
+                    .await
+                    .map(|o| o.text)
+            })
             .collect_samples()
             .await
             .expect("一条子任务");
@@ -7035,11 +7091,7 @@ mod tests {
         })
         .unwrap();
         let tape_path = dir.join("tape.jsonl");
-        chat_tape(
-            &base,
-            &tape_path,
-            &[("扩", "多 2 个"), ("扩", "已无新增")],
-        );
+        chat_tape(&base, &tape_path, &[("扩", "多 2 个"), ("扩", "已无新增")]);
         // 异步闭包：判据里可以 `await`（判分模型 / 查远程都是这个形状）
         let pie = base.tape(&tape_path).unwrap();
         let out = pie

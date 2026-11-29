@@ -1047,9 +1047,8 @@ fn open_session(
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string());
-        let path = cli::latest_session(&config.storage.sessions(), cwd.as_deref()).ok_or_else(|| {
-            format!("{} 中没有历史会话", config.storage.sessions().display())
-        })?;
+        let path = cli::latest_session(&config.storage.sessions(), cwd.as_deref())
+            .ok_or_else(|| format!("{} 中没有历史会话", config.storage.sessions().display()))?;
         return Session::load(&path, config, llm, registry);
     }
     // `-s` 的解析（CLI 的规则，文档见 `docs/session-storage.md`）：
@@ -1059,7 +1058,8 @@ fn open_session(
     let dir = raw.map(|raw| {
         let p = std::path::Path::new(raw);
         if p.file_name().is_some_and(|n| n == "messages.jsonl") {
-            return p.parent()
+            return p
+                .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| p.to_path_buf());
         }
