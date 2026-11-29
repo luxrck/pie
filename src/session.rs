@@ -357,7 +357,11 @@ impl Session {
                 }
             }
         }
-        self.apply_model_info();
+        // 有信息才应用：显式配了 `context_window` 且从没拉过 → 什么也不做（也不再告警，
+        // 否则每次启动都会说“端点没列出模型”，而它是我们根本没问）
+        if self.model_infos.is_some() {
+            self.apply_model_info();
+        }
     }
 
     /// 把已拉到的 `GET /models` 条目应用到当前模型（窗口 / 输出上限 / 告警）。

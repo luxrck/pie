@@ -32,9 +32,9 @@ pie/
 │   ├── entry.rs      # 会话文件（format 3）：append-only 的 entry 流（第 1 行 header，其余带 id / parent_id）
 │   ├── event.rs      # 事件词汇表（TurnEvent / CompactEvent / SessionEvent…）+ 观察信封 Event + 事件总线
 │   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
-│   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源）/ Llm / Chat / Spawn / Batch …（绑定与脚本用）
+│   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat / Batch；无状态调用是 `Pie::llm`
 │   ├── dedup.rs      # 去重器（Exact / Simhash / Minhash），喂给 Batch::dedup
-│   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（复用 Llm 的缓存 / 重试 / 记账）
+│   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
 │   ├── cli.rs        # 磁盘维护：会话 / 图片 / 压缩原文的列表与 GC（`pie sessions` / `files list|gc` /
 │   │                 #   `sessions -l` 的数据源；只读磁盘，不改会话状态。TUI 与绑定同样用它）

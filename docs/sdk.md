@@ -1,20 +1,22 @@
-# SDK（`Pie` / `Chat` / `Batch` / `Llm`）—— API 面与决策
+# SDK（`Pie` / `Chat` / `Batch`）—— API 面与决策
 
 > 2026-11-29 合并：原 `docs/sdk-design.md`（2026-11-24 的 API 面设计，已删）+ 另一台设备上的项目记忆
-> `mem.md`（2026-11-19 ~ 11-24 的架构决策与踩坑，已删）。**红线与当前状态**见 `MEMORY.md`；
-> 历史见 `docs/CHANGELOG.md`；Python 侧见 `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
+> `mem.md`（2026-11-19 ~ 11-24 的架构决策与踩坑，已删）。
+> **同日删掉 `Llm` 句柄与 tape/cache**（见 §5）：无状态调用现在是 `Pie::llm(prompt, LlmOptions)`。
+> **红线与当前状态**见 `MEMORY.md`；历史见 `docs/CHANGELOG.md`；Python 侧见
+> `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
 
 ## 0. 一句话与全景
 
-**`Pie` 是「一条任务的执行体（配置 + 会话槽）」，`Batch` 是「一批样本流过若干阶段」，
-`Chat` 是「一条对话链」，`Llm` 是「一次无状态调用」。** 四者都由同一个 `Pie` 派生，
-共享它的配置、取消树、缓存、记账。
+**`Pie` 是「一条任务的执行体（配置 + 会话槽 + 默认参数）」，`Batch` 是「一批样本流过若干阶段」，
+`Chat` 是「一条对话链」。** 三者都由同一个 `Pie` 派生，共享它的配置、取消树、记账。
 
 ```
-Pie ──┬─ chat(text)          → Chat        一条对话链（多步 / until / 工具循环）
+Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循环 / 工具循环）
+      ├─ llm(prompt, options) → Completion  一次无状态调用（不建会话、不进历史）
+      ├─ json::<T>(..) / choose(..) / judge(..)   上面那条的三个特化
       ├─ batch(src)          → Batch       一批样本（每条一个运行时视图）
       ├─ spawn(src)          → Batch       同上，但每条一条**受管子会话**（落盘 + 回执）
-      ├─ llm()               → Llm         一次无状态调用（不建会话、不进历史）
       ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）
       └─ brief(n)            → Brief       从当前对话蒸馏经验包
 ```
@@ -24,14 +26,16 @@ Pie ──┬─ chat(text)          → Chat        一条对话链（多步 / 
 ### 1. `Pie`（41 个 `pub fn`）
 
 
-**配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` / `cache` /
-`tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` / `tape` / `recording` / `builtin_tools`
+**配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
+`temperature(t)` / `max_tokens(n)` / `tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` /
+`builtin_tools`
 
 **会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
 `fork(Inherit)` / `ephemeral()`（临时会话，只读）/ `save` / `session_id` / `session_dir` /
-`history` / `try_history` / `summary` / `session_usage` / `steps` / `usage` / `hits`
+`history` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
 
-**干活**：`chat` / `run`（一句 → 正文）/ `batch` / `spawn` / `brief` / `llm`
+**干活**：`chat(prompt)` / `run`（一句 → 正文）/ `batch` / `spawn` / `brief` /
+**一次调用**（无会话）：`llm(prompt, LlmOptions)` / `json::<T>` / `choose(.., choices)` / `judge(rubric, ev, opts)`
 
 **控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
 
@@ -40,18 +44,30 @@ Pie ──┬─ chat(text)          → Chat        一条对话链（多步 / 
 **「会话槽」的三态**：`Empty`（还没对话）→ `Live`（有会话，`ephemeral` 或落盘）→ 落盘与否由
 `session_dir()` 表达（`None` = 临时会话：不 save、不压缩、不可 `/clear`、工具超限只截断）。
 
-### 2. `Chat`（10 个方法，`IntoFuture`）
+### 2. `Chat`（8 个方法，`IntoFuture`）
 
+```rust
+pub fn chat(mut self, prompt: impl Into<Prompt>) -> Self;   // 一步：一批现成消息（入队即校验）
+pub fn then<F, Fut>(mut self, f: F) -> Self                 // 一段策略：返回 Some 继续 / None 结束这一段
+where
+    F: Fn(Pie, Round) -> Fut + Send + 'a,
+    Fut: Future<Output = Option<String>> + Send + 'a;
+pub fn tools(mut self, tools: impl IntoTools) -> Self;      // 从这一步起（不消耗回合）
+pub fn max_turns(mut self, n: usize) -> Self;               // 全局回合上限；含 then 的链必须配
+pub fn max_steps(mut self, n: usize) -> Self;               // 单回合内（模型↔工具）步数上限
+pub fn parallel_tools(mut self, on: bool) -> Self;
+pub fn on_turn(mut self, f: impl FnMut(&Round) + Send + 'a) -> Self;
+pub async fn run(self) -> Result<ChatOutcome>;
+```
 
-| 方法 | 作用 |
-|---|---|
-| `chat(text)` / `then(f)` | 入队一句 / 用上一轮答复算下一句 |
-| `tools(..)` | **从这一步起**换工具集（不消耗回合） |
-| `until(子串 \| 谓词)` | 重复**最后一步**直到成立（必须配 `max_turns`） |
-| `max_turns(n)` / `max_steps(n)` / `parallel_tools(on)` | 停机与限额 |
-| `json(on)` | 每一回合都要 `response_format: json_object`（只要求、不解析） |
-| `on_turn(f)` | 每轮后的副作用（收 `Round` 快照） |
-| `run()` / `.await` | → `ChatOutcome { texts, text, steps }` |
+`Round { index, stage_index, answer, messages }`（两个 index 都 **0 起**，`messages` = **本轮新增**的
+消息，想看全量历史用跑完之后的 `p.history()`）：
+
+- `then` 的闭包拿到 `(Pie, Round)`，**能跑工具/模型**（观测、判分、扮演用户都写在这一个闭包里）；
+  返回 `Some(下一句)` → 注入一条 user 消息再跑一个回合 → **再问这个闭包**；返回 `None` → 这一段结束，
+  走队列里的下一步；
+- 想“这段只跑一次”：`if r.stage_index > 0 { None } else { Some(..) }`；
+- `Fn(Pie, Round) -> Fut` 是泛型两参：`Box::pin` 藏在库里，调用点写 `|pie, r| async move { … }` 即可。
 
 `Chat` **持有**一份 `Pie`（克隆共享会话槽），所以 `p.chat(..)` 之后 `p` 立刻可用。
 
@@ -82,30 +98,38 @@ Pie ──┬─ chat(text)          → Chat        一条对话链（多步 / 
 **回执**：`Sample { id, data, meta, session_dir, steps, usage, brief }` —— 前四个字段永远有，
 后四个只在会话型批里填（`Policy::close`）。
 
-### 4. `Llm`（13 个方法）—— 旋钮就在句柄上
-
+### 4. 一次调用（无会话）：`Pie::llm` / `json` / `choose` / `judge`
 
 ```rust
-pub struct Llm { pie, model, temperature, max_tokens, reasoning_effort, json, cache }  // 后六个 Option
+pub async fn llm(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<Completion>;
+pub async fn json<T: DeserializeOwned>(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<T>;
+pub async fn choose(&self, prompt: impl Into<Prompt>, options: LlmOptions, choices: &[&str]) -> Result<usize>;
+pub async fn judge(&self, rubric: &Rubric, evidence: &Evidence, opts: JudgeOptions) -> Judgement;
+
+#[derive(Clone, Default)]
+pub struct LlmOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。**不给链式 setter**
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<i64>,
+    pub reasoning_effort: Option<String>,
+    pub response_format: ResponseFormat,   // 默认 Text
+}
 ```
 
-- 派生：`model(id)` / `temperature(t)` / `max_tokens(n)` / `cache(c)` /
-  `reasoning_effort(level)` —— 都返回**新句柄**（`#[must_use]`），链式天然合并；
-- 消费：`text(prompt)` / `chat(&[Message])` / `json::<T>(prompt)`（解析失败自动重问一次）/
-  `choose(prompt, &[&str])` / `yes(q, ctx)` /
-  `complete(&[Message], &[Value])`（= `complete_with(.., ResponseFormat::Text)`）/
-  `complete_with(.., ResponseFormat::JsonObject)` -> `Completion`；
-  **在 `Llm` 上“要 JSON”就等于“要一个 `T`”** —— 所以没有 `json_mode` 这种旋钮：`json::<T>` 是
-  与 `text`/`chat` 平级的入口，它自己发 `response_format`；`complete` 默认 `Text`，要 JSON **格式**
-  就 `complete_with(.., JsonObject)`（Python 是 `complete(..., response_format="json")`）。
-- **不跑工具循环**（`complete` 只把 `tool_calls` 交回）；工具循环是 `Pie::chat`。
+- **不建会话、不进历史、不发 system prompt、不跑工具循环**。`prompt` 吃 `&str` / `Message` /
+  `Vec<Message>` / `&[Message]`（`Prompt`）；返回 `Completion { content, reasoning, tool_calls, usage }`。
+- 发送前做一次**消息列表校验**（`validate_batch(.., pending_ok = false)`）：非空、`tool` 必须回应
+  紧邻的一组 `tool_calls`、一个 id 只回应一次；**结尾挂着未回应的 `tool_calls` 直接报错**
+  （无会话调用没人替它跑工具——agent loop（`Chat`）才会接）。
+- 要 **`tool_calls` 但不执行**：用底层 `pie::llm::LlmClient::complete(msgs, tools, opts, |_| {})`
+  （绑定里是 `pie.LlmClient`）—— SDK 层不重复提供半截 agent。
+- 默认值优先级：`LlmOptions` > `Pie`（`model` / `temperature` / `max_tokens` / `reasoning_effort`）> 客户端/配置。
 
 ### 5. 策略与值类型
 
 
 ```rust
 pub enum ErrorPolicy { Keep, FailFast }   // 一条轴：源里读不出来的记录 + 阶段里失败的样本
-pub enum Cache { Off, Storage, Session, Dir(PathBuf) }   // 响应缓存（按请求指纹）
 pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的上下文策略
 ```
 
@@ -113,23 +137,25 @@ pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的�
 （无参 = 复制父历史）+ `.brief(text)`（两者可组合，见 §1.3）。`Budget { children, steps_per_child }`
 已从核心库删除（`steps_per_child` → `.max_steps(n)`，`children` 预检归调用方）。
 
-- `Stats { items, kept, dropped, failed, calls, tokens_prompt, tokens_completion, cache_hits,
-  tape_hits, elapsed, failures }`：`Tally` 在跑流时累加，**只有终端能给出**（裸流不背）；
+- `Stats { items, kept, dropped, failed, calls, tokens_prompt, tokens_completion, elapsed, failures }`：
+  `Tally` 在跑流时累加，**只有终端能给出**（裸流不背）；
 - `Collected<T> { items, stats }`：`collect::<Collected<_>>()` 一次拿两样；
 - 去重：`ExactDeduper` / `SimhashDeduper` / `MinhashDeduper`（`Deduper::accept(&Sample<T>)`）；
 - 数据集：`Ledger(path, key)`（append-only + `_prov`，`upsert/upsert_with/flush/all/get`）；
-- 判分：`Rubric` / `Evidence` / `Judgement` / `JudgeOptions`，入口是 `Llm::judge(..)`（失败不抛，
+- 判分：`Rubric` / `Evidence` / `Judgement` / `JudgeOptions`，入口是 `Pie::judge(..)`（失败不抛，
   进 `Judgement::error`）。
 
 ### 6. `Session`（低层，CLI/TUI 与绑定用）
 
 
 `Pie` 的每次 `chat` 都落到一条 `Session` 上：`aturn(input, max_steps, parallel_tools, RequestOptions)`、
+`aturn_messages(msgs, ..)`（一批消息跑一个回合；`Chat` 的策略步与注入历史走这条）、
 `on(kind, cb)`、`compact`、`clear_window`、`save`、`history`、`usage_report`、`cancel`、`cancel_handle`、
-`bus_handle`、`retry`、`tool(name) -> ToolHandle`、`intercept_with(..)`（tape/cache 注入点）。
+`bus_handle`、`retry`、`tool(name) -> ToolHandle`。
 
 `RequestOptions<'a>` 是**传输层**的按次覆盖（`ChatCompletions { reasoning_effort, response_format,
-stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个字段最终就落在这里。
+stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `temperature` / `max_tokens` /
+`reasoning_effort` / `stream`）在 `Inner::turn` 里落到它上面。
 
 ## 2. 三条设计原则（踩过坑之后定的）
 
@@ -287,8 +313,10 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
 | `Spawn` / `Ctx` | 与 `Batch` / `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
 | `Batch::inherit(Inherit)` | 批上只留无参 `.inherit()`（= `Forked`）+ `.brief(text)`；
   `Inherit` 仍保留给 `Pie::fork(..)`（那个语义就是要立刻建会话） |
-| `ChatRequest` | 与 `LlmOptions` 有 4 个字段重复；payload 归 `complete(..)` 参数、旋钮归句柄 |
-| `LlmOptions` | 旋钮直接是 `Llm` 的字段（`Self { x: Some(v), ..self.clone() }` 天然合并） |
+| `ChatRequest` | 与“句柄旋钮”有 4 个字段重复；payload 归参数、旋钮归值类型 |
+| `Llm` 句柄（与 `LlmOptions`） | 2026-11-29 用户拍板：“无状态调用就是一个方法”。现在就是 `Pie::llm(prompt, LlmOptions)`；`Llm::text/chat/complete` 收成 `llm` 的返回值、`json`/`choose`/`judge` 成 `Pie` 的方法；`yes` 直接删（零消费者） |
+| `tape` / `recording` / `Cache` / `Hits` | 同一个拍板：回放/缓存两套设施与请求路径上的中间层（`ChatIntercept` / `ModelCall`）一并删 —— 指纹（`tape_key`）随之消失。代价：测试不再能“录一次回放”，改用按顺序回话的假端点（`seq_endpoint`，只在 `src/pie.rs` 的测试里） |
+| `Chat::{until, json}` / `Verdict` / `IntoUntil` | `then` 自己就能判停（`None` = 本段结束），不需要第二套判据词表；“每回合要 JSON”的需求极窄，删掉后要用就传 `RequestOptions`（低层） |
 | `BadLine` | 与 `ErrorPolicy` 是同一条轴（“遇到坏的怎么办”），合并 |
 | `pie.batch`（全局函数） | 纯别名 + 一次 Rust→Python→Rust 往返；主入口是 `p.batch(src)` |
 | `Budget`（核心消费） | 只被绑定用来做两个预检/转发，核心库不再读它 |
@@ -300,7 +328,7 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
 
 ### 验收（脚手架已就位）
 
-1. **真实 `seeds.jsonl` 端到端**：`examples/scenes_workflow.py`（阶段1 `p.chat(..).until(..)` 收敛 →
+1. **真实 `seeds.jsonl` 端到端**：`examples/scenes_workflow.py`（阶段1 `p.chat(..).then(..)` 收敛 →
    `p.brief()` → `p.spawn(pending, id="id").map(..).inherit("brief", ..).collect()`，`map` 里边跑边
    `Ledger.upsert` → 纯代码收口）。
    2026-11-22：例子已改到最新接口、种子已备（`examples/seeds.jsonl` 15 条，agent 任务场景）
@@ -367,7 +395,7 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
   且 `Timeout`/`504` 不重试，见 §4「Files API：文档支持」。
 - **SDK 默认 `stream = true`**（2026-11-22 用户定；`Inner.stream`）。`Pie::chat` / `Spawn` 子任务走流式
   → `timeout_seconds` 按“等不到数据”计，每块重置；要回非流式 `p.stream(false)`（Python 已绑 `p.stream(False)`）。
-  **`Llm` 那条路（`llm().text/json/…`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
+  **`Pie::llm` 那条路（`llm/json/choose`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
 - **非流式救不了“服务端算完才发”**：真非流式后端中途没有字节，高思考/长输出照样撞满；这就是默认开流式
   的原因。撞了又被 `on_error="keep"` 静默丢掉 → “看起来没结果”。
 - **Files API（`upload_file` / `list_files` / `delete_file`）也走 `send`/`send_json`**（2026-11-22 补）：
@@ -380,8 +408,7 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
 
 - **进度走 `log::{progress, progress_done}`**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
   重定向时一行一条）。`Chat::run` 每轮一行（`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个。
-  `.until(..)` 要单独照顾：真的重跑才标 `↻`（第一轮不标）、带上 `max_turns` 上限、判据**单独计时**并写进同一行、
-  收尾区分 `Stop::{Until, MaxTurns, Drained}`（`until` 命中 vs 撞上限都是 `Ok`，只报 ✓ 会误导）。
+  策略步（`then` 循环）也会逐轮打同一行的 `✓ … · N step(s)`；卡在策略里时看不到行（那一轮还没开始）。
 - **`Spawn`/`Batch` 的进度条** = `ProgressBar::basic()`（内部 `indicatif`，feature `progress`，非 tty 自动关）。
   有进度条在画时 `log` 的就地刷新会挂起（`log::suspend_progress()`）——**别让两拨人抢 stderr 同一行**。
   Python 侧：`p.spawn(...).progress(True)`。
@@ -402,5 +429,4 @@ stream, model, max_tokens, temperature }`）；SDK 层的 `Llm` 自己那六个�
 
 
 - 压缩过的会话 `-r` 后 repl tab **只剩图片、没有代码格**（代码文本随 `tool_calls` 被压掉）。
-- 异步 `until` 判据要写 `Box::pin`（`Verdict` 对 `bool` 与 `Pin<Box<F>>` 各一个 impl，blanket `F: Future` 与 `bool` 撞）。
 - `[compaction] auto = false` 时上下文只增不减：到输入预算（≈774k）会撞服务端上限，只能手动 `/compact` 或开新会话。

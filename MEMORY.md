@@ -58,8 +58,16 @@
 
 > 完整决策与踩坑（Files API 文档支持、观测、fork bug、hold 清单）见 `docs/sdk.md`。
 
-- 对外**只有一个类型 `Pie`** + 三个惰性 builder（`Chat` / `Spawn` / `Batch`）+ 值类型；
+- 对外**只有一个类型 `Pie`** + 惰性 builder（`Chat` / `Spawn` / `Batch`）+ 值类型（`LlmOptions` 等）；
   `Agent` 只是 `pub type Agent = Pie`（`Pie::agent()` / `new_session()` 已删）。**`Session` 保持 `pub`**（别提私有化）。
+- **`Llm` 句柄已删**（2026-11-29）：无状态调用是 `Pie::llm(prompt, LlmOptions) -> Completion`，
+  外加 `Pie::json::<T>` / `choose(.., choices)` / `judge(..)`；`LlmOptions` 是值类型（**无链式 setter**）。
+  要 `tool_calls` 但不执行 → 用底层 `llm::LlmClient::complete(msgs, tools, ..)`。
+- **`Chat::then` 收 async 闭包**：`Fn(Pie, Round) -> impl Future<Output = Option<String>>`，
+  `Some` = 注入一条 user 继续、`None` = 这一段结束；每段循环到 `None`，**含 `then` 的链必须配 `max_turns`**。
+  `Round { index, stage_index, answer, messages }`（两个 index 0 起；`messages` = 本轮增量）。
+  `until` / `json` / `Verdict` / `IntoUntil` 已删。
+- **tape / cache 已删**（同一个拍板）：不再有请求中间层与指纹；测试用按顺序回话的假端点。
 - 身份面 = `at` / `load` / `open`（会话落 `ws/.pie_session/`，不能换成 `.pie/`）；`persist` / `resume` **只认目录**；
   `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit)`（`Inherit` = 只回答带什么上下文）。
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。

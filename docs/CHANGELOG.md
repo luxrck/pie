@@ -2,6 +2,35 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（二）（SDK 收敛：删 `Llm` / tape / cache，`Chat::then` 收 async 闭包）
+
+用户拍板：“tape/cache 全删”、“`Pie::llm()` 删了，方法并入 `Pie::chat(..)`”、
+“不保留 `until`”。落地结果（`aba295c`）：
+
+- **删 `Llm` 类型与 tape/cache**：`Tape` / `recording` / `Cache`（四档）/ `Hits` / `ChatIntercept` /
+  `ModelCall` / `tape_key` 全没 → 请求路径上不再有中间层；`Stats.cache_hits|tape_hits`、
+  `Judgement.cached`、`Session::intercept_with`、绑定侧 `Pie.cache|tape|recording` 一起删。
+  代价：测试不能再“录一次回放”，改成按顺序回话的假端点（`seq_endpoint`）。
+- **无状态调用 = `Pie::llm(prompt, LlmOptions) -> Completion`**（另加 `json::<T>` / `choose(.., choices)` /
+  `judge(..)`；`yes` 零消费者直接删）。发送前跑 `validate_batch(.., pending_ok = false)`。
+  `LlmOptions` 是值类型，**不给链式 setter**（那就是“第二个 builder”）。
+- **`Chat` 重写（8 个方法）**：`chat(impl Into<Prompt>)`（入队即校验）、`then` 收 async 闭包
+  （`Fn(Pie, Round) -> impl Future<Output = Option<String>>`，装箱藏在库里）、`tools` / `max_turns` /
+  `max_steps` / `parallel_tools` / `on_turn` / `run`。`Round` 瘦成 `{ index, stage_index, answer, messages }`
+  （两个 index 0 起，`messages` = 本轮增量）。
+- **`then` 的语义**：一段策略，`Some(s)` = 注入一条 user 再跑一个回合并**再问这个闭包**，
+  `None` = 这一段结束、走队列里的下一步；含 `then` 的链必须配 `max_turns(n)`（在租会话**之前**校验）。
+  这样“扮演用户 / 评审 / 观测”就是一个闭包，**不需要额外的 driver 类型**（`drive` 只是 `Chat` 的循环）。
+- **`Session`**：`aturn_messages(msgs, ..)` + `TurnInput::Messages`（一批消息跑一个回合）。
+- **历史尾巴悬空的 `tool_calls` 自动续跑**：把“执行一批工具 + 回填历史”抽成 `run_tool_batch`，
+  `aturn` 每步开头发现尾巴挂着未回应的 `tool_calls` 就先补跑那批（打一条 warn）。
+  修掉一个真坑：`-r` 一个工具跑一半崩掉的会话以前是**永久 400**（`insufficient tool messages`），
+  只能 `/clear`；现在自动接上。
+- 绑定同步：删 `py.Llm`；`Pie.llm(messages, options)` / `.json` / `.choose` / `.judge`；
+  `py.Chat.then(cb)` 回调返回 `str | None`（`cb(index, stage_index, answer, messages)`）。
+
+验证：`cargo test` 527 lib + 5 bin + 13 doc；`cargo fmt` 干净；绑定 `pytest` 83 例全绿。
+
 ## 2026-11-29（文档投递实测修正 + 去掉 vision / 模型白名单 + 20 文档预算 + 全仓 fmt）
 
 真端点实测（1 页 PDF + 若干 8–64 token 探针）暴露了文档通路的三个事实，代码按实测改：
