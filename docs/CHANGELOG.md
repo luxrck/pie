@@ -2,6 +2,22 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（四）（entry 扁平化：`system` / `usage` / `compaction_event` 升成一等类型）
+
+用户拍板：“缩减层级：`custom(system)` → `system`、`custom(usage)` → `usage`。”落地：
+
+- `Entry` 从 6 种变 9 种：`message` / `llm_change` / `cwd_change` / `title` / `compaction` /
+  **`system{text}`** / **`usage{…}`**（带类型，不再走 `Value`）/ **`compaction_event{event}`** / `custom`。
+- **`custom` 只剩 `tool:<owner>`**（owner 是插件/工具名，动态，静态变体覆盖不了）。
+- **老会话读时归一**（`entry::parse` → `upgrade_legacy_custom`）：`custom{custom_type:"system|usage|compaction_event"}`
+  就地变成新变体，**文件不动、不重写**（append-only 不变，`format` 仍 3）。
+- 顺带删掉 `Projection.state`（`HashMap<String, Value>` 的 grab-bag，唯一消费者是个测试）；
+  `cli.rs` 的 `sessions -l` 直接读 `Entry::Usage`；`SYSTEM_CUSTOM` 字符串常量与 `data.get("text")` 探测消失。
+- 附带把语义差别写明了：`system` / `usage` / `custom(per owner)` 是 **last-wins**，`compaction_event` 是**累积**。
+
+验证：`cargo test` 531 lib（新增 2 条：所有变体的 round-trip、老 `custom` 三种的归一）+ 5 bin + 13 doc；
+`cargo fmt` 干净；绑定 `pytest` 84 例（API 未变）。
+
 ## 2026-11-29（三）（改 system prompt 的唯一入口 = `chat(messages)` 开头的 `system`）
 
 用户拍板：“我需要可以修改 system_prompt，但没必要加两个接口（`.system_prompt` / `.append_system_prompt`），

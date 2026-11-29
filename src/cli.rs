@@ -153,18 +153,13 @@ pub fn list_sessions(
                     }
                 }
             }
-            // 用量在 `custom{usage}` 里（最后一条胜出）
+            // 用量在 `usage` 条目里（最后一条胜出）
             if let Ok(text) = std::fs::read_to_string(&log_path)
                 && let Ok(log) = crate::entry::parse(&text)
             {
                 for entry in &log.entries {
-                    if let crate::entry::Entry::Custom {
-                        custom_type, data, ..
-                    } = entry
-                        && custom_type == "usage"
-                        && let Some(calls) = data.get("calls").and_then(Value::as_i64)
-                    {
-                        api_calls = calls;
+                    if let crate::entry::Entry::Usage { usage, .. } = entry {
+                        api_calls = usage.calls;
                     }
                 }
             }

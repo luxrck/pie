@@ -125,9 +125,6 @@ const MAX_DOCUMENT_PARTS: usize = 20;
 const META_FILE: &str = "meta.json";
 const MESSAGES_FILE: &str = "messages.jsonl";
 
-/// `custom` 条目的类型：system prompt 基础层覆盖（`{"text": …}`，last-wins）。
-const SYSTEM_CUSTOM: &str = "system";
-
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
@@ -804,10 +801,9 @@ impl Session {
         }
         self.system_override = Some(text.clone());
         self.refresh_system_prompt();
-        self.log_append(crate::entry::Entry::Custom {
+        self.log_append(crate::entry::Entry::System {
             base: crate::entry::Base::new("", None),
-            custom_type: SYSTEM_CUSTOM.to_string(),
-            data: serde_json::json!({ "text": text }),
+            text,
         });
     }
 
@@ -2260,27 +2256,20 @@ impl Session {
         // 累计用量与压缩流水（也是日志里的 `custom` 条目）—— 压实后必须一起重建，
         // 否则 `usage` 回到 0、`/clear` 的窗口块从列表里消失。
         if let Some(text) = &self.system_override {
-            let _ = log.push(crate::entry::Entry::Custom {
+            let _ = log.push(crate::entry::Entry::System {
                 base: crate::entry::Base::new("", None),
-                custom_type: SYSTEM_CUSTOM.to_string(),
-                data: serde_json::json!({ "text": text }),
+                text: text.clone(),
             });
         }
-        if let Ok(usage) = serde_json::to_value(&self.usage) {
-            let _ = log.push(crate::entry::Entry::Custom {
-                base: crate::entry::Base::new("", None),
-                custom_type: "usage".to_string(),
-                data: usage,
-            });
-        }
+        let _ = log.push(crate::entry::Entry::Usage {
+            base: crate::entry::Base::new("", None),
+            usage: self.usage.clone(),
+        });
         for event in self.compaction_events.iter() {
-            if let Ok(data) = serde_json::to_value(event) {
-                let _ = log.push(crate::entry::Entry::Custom {
-                    base: crate::entry::Base::new("", None),
-                    custom_type: "compaction_event".to_string(),
-                    data,
-                });
-            }
+            let _ = log.push(crate::entry::Entry::CompactionEvent {
+                base: crate::entry::Base::new("", None),
+                event: event.clone(),
+            });
         }
         log
     }
@@ -2475,60 +2464,71 @@ impl Session {
         *prompt = Message::system(format!("{base}{state}"));
     }
 
-    /// 从 `custom` 条目重放工具状态（`load` 用）。
+    /// 从日志里重放「视图之外的状态」（`load` 用）：`system` / `usage` / `compaction_event`
+    /// （各自 last-wins 或累积）与 `custom{tool:<owner>}`（工具 / 插件状态）。
     ///
-    /// 只有一种：`tool:<名字>` → **覆盖**（后来者胜）。插件/工具的形状自己定；`repl` 的画布图
-    /// 就在它自己的 `{"images": {call: [路径]}}` 里，读它的是 TUI（框架不解释）。
+    /// 先扫一遍把要的东西取出来、再应用：`entries` 是借来的，边扫边改 `self` 借不过。
     fn replay_custom(&mut self) {
+        let mut system: Option<String> = None;
+        let mut usage: Option<UsageTracker> = None;
+        let mut events: Vec<crate::event::CompactEvent> = Vec::new();
+        let mut tools: Vec<(String, Value)> = Vec::new();
         for entry in &self.log.entries {
-            let crate::entry::Entry::Custom {
-                custom_type, data, ..
-            } = entry
-            else {
-                continue;
-            };
-            if let Some(owner) = custom_type.strip_prefix("tool:") {
-                // 新形状：`{"tools": {<工具名>: state}, "hooks": <插件状态>}`（两个键可以只有其一）；
-                // 老数据（`data` 直接就是工具状态）→ 整份当 owner 的
-                let tools = data.get("tools").and_then(Value::as_object);
-                let hooks = data.get("hooks");
-                if tools.is_none() && hooks.is_none() {
-                    self.state.tool_states().commit(owner, data.clone());
-                }
-                if let Some(tools) = tools {
-                    for (tool, value) in tools {
-                        self.state.tool_states().commit(tool, value.clone());
-                    }
-                }
-                if let Some(hooks) = hooks {
-                    self.set_hook_state(owner, hooks.clone());
-                }
-                self.custom_written
-                    .insert(format!("tool:{owner}"), data.clone());
-            } else if custom_type == "usage" {
-                self.usage = serde_json::from_value(data.clone()).unwrap_or_default();
-            } else if custom_type == SYSTEM_CUSTOM {
-                self.system_override = data
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| data.as_str())
-                    .map(str::to_string);
-            } else if custom_type == "compaction_event" {
-                if let Ok(event) =
-                    serde_json::from_value::<crate::event::CompactEvent>(data.clone())
-                {
-                    if matches!(event, crate::event::CompactEvent::Session { .. }) {
-                        let path = event.raw_path().to_path_buf();
-                        if !self.windows.contains(&path) {
-                            self.windows.push(path);
-                        }
-                    }
-                    if !self.compaction_events.contains(&event) {
-                        self.compaction_events.push(event);
-                    }
-                }
+            match entry {
+                crate::entry::Entry::System { text, .. } => system = Some(text.clone()),
+                crate::entry::Entry::Usage { usage: u, .. } => usage = Some(u.clone()),
+                crate::entry::Entry::CompactionEvent { event, .. } => events.push(event.clone()),
+                crate::entry::Entry::Custom {
+                    custom_type, data, ..
+                } => tools.push((custom_type.clone(), data.clone())),
+                _ => {}
             }
         }
+        if let Some(text) = system {
+            self.system_override = Some(text);
+        }
+        if let Some(usage) = usage {
+            self.usage = usage;
+        }
+        for event in events {
+            if matches!(event, crate::event::CompactEvent::Session { .. }) {
+                let path = event.raw_path().to_path_buf();
+                if !self.windows.contains(&path) {
+                    self.windows.push(path);
+                }
+            }
+            if !self.compaction_events.contains(&event) {
+                self.compaction_events.push(event);
+            }
+        }
+        for (custom_type, data) in tools {
+            self.replay_tool_state(&custom_type, &data);
+        }
+    }
+
+    /// 一个 `custom{tool:<owner>}`：**覆盖**（后来者胜）。插件/工具的形状自己定；`repl` 的画布图
+    /// 就在它自己的 `{"images": {call: [路径]}}` 里，读它的是 TUI（框架不解释）。
+    fn replay_tool_state(&mut self, custom_type: &str, data: &Value) {
+        let Some(owner) = custom_type.strip_prefix("tool:") else {
+            return;
+        };
+        // 新形状：`{"tools": {<工具名>: state}, "hooks": <插件状态>}`（两个键可以只有其一）；
+        // 老数据（`data` 直接就是工具状态）→ 整份当 owner 的
+        let tools = data.get("tools").and_then(Value::as_object);
+        let hooks = data.get("hooks");
+        if tools.is_none() && hooks.is_none() {
+            self.state.tool_states().commit(owner, data.clone());
+        }
+        if let Some(tools) = tools {
+            for (tool, value) in tools {
+                self.state.tool_states().commit(tool, value.clone());
+            }
+        }
+        if let Some(hooks) = hooks {
+            self.set_hook_state(owner, hooks.clone());
+        }
+        self.custom_written
+            .insert(format!("tool:{owner}"), data.clone());
     }
 
     /// 把工具 / 插件状态按**归属**分组：一个插件脚本注册多个工具时共用一份 entry。
@@ -2576,53 +2576,64 @@ impl Session {
         });
     }
 
-    /// 把**新增**的工具状态写进日志（`tool:<名字>`，覆盖语义）。
+    /// 把**新增**的状态写进日志：工具状态（`custom{tool:<名字>}`）/ 用量 / 压缩流水。
     ///
     /// 判"新增"用内存快照 `custom_written`：工具每次 commit 都是整份覆盖，所以只有**值变了**
     /// 才写一条 —— 否则每轮都写，日志随调用次数线性膨胀而信息量为零。
     fn flush_custom_state(&mut self) {
-        let mut pending: Vec<(&'static str, String, serde_json::Value)> = Vec::new();
+        // ① 工具状态（`tool:<owner>`，覆盖语义）
+        let mut tools: Vec<(String, serde_json::Value)> = Vec::new();
         for (owner, data) in self.grouped_tool_states() {
             let key = format!("tool:{owner}");
             if self.custom_written.get(&key) != Some(&data) {
-                pending.push(("tool", key, data));
+                tools.push((key, data));
             }
         }
-        // ④ 累计用量（**覆盖**语义：token = 最近一次上报、calls 累加）→ 变了才写一条
-        if let Ok(usage) = serde_json::to_value(&self.usage) {
+        // ② 累计用量（**覆盖**语义：token = 最近一次上报、calls 累加）→ 变了才写一条
+        let usage = serde_json::to_value(&self.usage).ok().filter(|usage| {
             let empty = serde_json::Map::new();
-            let changed = self
-                .custom_written
+            self.custom_written
                 .get("usage")
                 .and_then(Value::as_object)
                 .unwrap_or(&empty)
-                != usage.as_object().unwrap_or(&empty);
-            if changed {
-                pending.push(("usage", "usage".to_string(), usage));
-            }
-        }
-        // ⑤ 压缩流水：追加**新的**那些（与 `windows` 同源，载入时按事件重建）
+                != usage.as_object().unwrap_or(&empty)
+        });
+        // ③ 压缩流水：追加**新的**那些（与 `windows` 同源，载入时按事件重建）
         let written = self
             .custom_written
             .get("compaction_events")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
-        for (i, event) in self.compaction_events.iter().enumerate().skip(written) {
-            if let Ok(data) = serde_json::to_value(event) {
-                let key = format!("compaction_event:{i}");
-                pending.push(("compaction_event", key, data));
-            }
-        }
-        for (custom_type, key, data) in pending {
-            let kind = if custom_type == "tool" {
-                // `tool:<名字>` —— 名字在键里，`custom_type` 带上它才便于按前缀重放
-                let name = key.trim_start_matches("tool:").to_string();
-                format!("tool:{name}")
-            } else {
-                custom_type.to_string()
-            };
-            self.push_custom(&kind, data.clone());
+        let events: Vec<(usize, crate::event::CompactEvent)> = self
+            .compaction_events
+            .iter()
+            .enumerate()
+            .skip(written)
+            .map(|(i, e)| (i, e.clone()))
+            .collect();
+
+        // 应用（先收集再写：`grouped_tool_states` 借过 `self`）
+        for (key, data) in tools {
+            let owner = key.trim_start_matches("tool:").to_string();
+            self.push_custom(&format!("tool:{owner}"), data.clone());
             self.custom_written.insert(key, data);
+        }
+        if let Some(usage) = usage {
+            self.log_append(crate::entry::Entry::Usage {
+                base: crate::entry::Base::new("", None),
+                usage: self.usage.clone(),
+            });
+            self.custom_written.insert("usage".to_string(), usage);
+        }
+        for (i, event) in events {
+            if let Ok(data) = serde_json::to_value(&event) {
+                self.log_append(crate::entry::Entry::CompactionEvent {
+                    base: crate::entry::Base::new("", None),
+                    event,
+                });
+                self.custom_written
+                    .insert(format!("compaction_event:{i}"), data);
+            }
         }
         // 游标：已经写到第几条压缩事件（下轮只补新的）
         self.custom_written.insert(

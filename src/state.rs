@@ -11,7 +11,8 @@
 //! | 少数**类型化缓存 / 长活句柄**（`read` 的读快照、`repl` 的宿主句柄） | 按 `TypeId` 懒建的槽表 | 偶尔才用 / 每会话一个；加一样不必动 `Session` 的字段列表 |
 //!
 //! **工具状态只有一格**（`ToolStates`）：插件的裸 JSON、`repl` 的画布图索引都在这儿 —— 落盘成
-//! `custom{custom_type:"tool:<名字>"}`。框架**不认识任何具体工具名**：画布图由 `settle_output` 用
+//! `custom{custom_type:"tool:<名字>"}`（`custom` 现在只剩这类动态状态；
+//! `system` / `usage` / `compaction_event` 已是一等 entry 类型）。框架**不认识任何具体工具名**：画布图由 `settle_output` 用
 //! `call.function.name` 并进去，读它的是 TUI（自己解析）。
 //!
 //! 容器身份就是那个 `Arc<SessionState>`（共享就 clone 它，没有 `Clone` 实现）。

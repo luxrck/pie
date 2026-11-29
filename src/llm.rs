@@ -431,7 +431,7 @@ impl Usage {
 /// 会话级用量：token 字段是**最近一次** API 上报的值（**不累计求和**——
 /// 上下文是累积的，最近一次的 `prompt_tokens` 就是当前上下文大小），只有 `calls` 累加。
 ///
-/// 字段名即 `custom{usage}` 条目（以及老会话 `meta.json` 的 `usage`）的形状。
+/// 字段名即 `usage` 条目（以及老会话 `meta.json` 的 `usage` / 早期 `custom{usage}`）的形状。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageTracker {

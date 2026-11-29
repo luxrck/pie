@@ -163,7 +163,30 @@ pub enum Entry {
         #[serde(flatten)]
         compaction: Compaction,
     },
+    /// **system prompt 的覆盖**（`chat(messages)` 里给的 `system`）：**照抄**，last-wins。
+    ///
+    /// 老会话里是 `custom{custom_type:"system", data:{"text":…}}`（`entry::parse` 读时归一化）。
+    System {
+        #[serde(flatten)]
+        base: Base,
+        text: String,
+    },
+    /// 会话级用量：token 是**最近一次**上报值、`calls` 累计（last-wins；老会话是 `custom{usage}`）。
+    Usage {
+        #[serde(flatten)]
+        base: Base,
+        #[serde(flatten)]
+        usage: crate::llm::UsageTracker,
+    },
+    /// 压缩流水里的一条（**累积**，不是 last-wins；老会话是 `custom{compaction_event}`）。
+    CompactionEvent {
+        #[serde(flatten)]
+        base: Base,
+        event: crate::event::CompactEvent,
+    },
     /// 工具 / 扩展的状态槽（`custom_type` 维度的 last-wins，不进上下文）。
+    ///
+    /// 今天只剩 `tool:<owner>`：owner 是**动态**的（插件 / 工具名），所以这条通道留着。
     Custom {
         #[serde(flatten)]
         base: Base,
@@ -180,6 +203,9 @@ impl Entry {
             | Self::CwdChange { base, .. }
             | Self::Title { base, .. }
             | Self::Compaction { base, .. }
+            | Self::System { base, .. }
+            | Self::Usage { base, .. }
+            | Self::CompactionEvent { base, .. }
             | Self::Custom { base, .. } => base,
         }
     }
@@ -305,6 +331,9 @@ impl Log {
             | Entry::CwdChange { base, .. }
             | Entry::Title { base, .. }
             | Entry::Compaction { base, .. }
+            | Entry::System { base, .. }
+            | Entry::Usage { base, .. }
+            | Entry::CompactionEvent { base, .. }
             | Entry::Custom { base, .. } => base,
         };
         base.id = self.next_id();
@@ -349,7 +378,7 @@ pub fn parse(text: &str) -> Result<Log, String> {
         match serde_json::from_str::<Entry>(line) {
             Ok(entry) => {
                 entry.validate()?;
-                entries.push(entry)
+                entries.push(upgrade_legacy_custom(entry))
             }
             // 半截行（崩溃时最后一行没写完）：丢掉；中间的坏行也丢，但报出来
             Err(e) => {
@@ -364,7 +393,45 @@ pub fn parse(text: &str) -> Result<Log, String> {
     Ok(Log { header, entries })
 }
 
-/// 追加一条并落盘（`sync_data`；崩溃最多丢最后半行，读侧会忽略）。
+/// 老会话（`format: 3` 早期）把 system / usage / compaction_event 也塞在 `custom` 里：
+/// 读的时候**就地归一**（文件不动、不重写，append-only）→ 下游只有一套处理。
+fn upgrade_legacy_custom(entry: Entry) -> Entry {
+    let upgraded = match &entry {
+        Entry::Custom {
+            base,
+            custom_type,
+            data,
+        } => match custom_type.as_str() {
+            "system" => Some(Entry::System {
+                base: base.clone(),
+                text: data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            }),
+            "usage" => serde_json::from_value::<crate::llm::UsageTracker>(data.clone())
+                .ok()
+                .map(|usage| Entry::Usage {
+                    base: base.clone(),
+                    usage,
+                }),
+            "compaction_event" => {
+                serde_json::from_value::<crate::event::CompactEvent>(data.clone())
+                    .ok()
+                    .map(|event| Entry::CompactionEvent {
+                        base: base.clone(),
+                        event,
+                    })
+            }
+            _ => None, // `tool:<owner>` 等扩展状态原样留着（owner 是动态的）
+        },
+        _ => None,
+    };
+    upgraded.unwrap_or(entry)
+}
+
+/// 追写一条并落盘（`sync_data`；崩溃最多丢最后半行，读侧会忽略）。
 pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     let line = escape_line_breaks(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
     let mut file = std::fs::OpenOptions::new()
@@ -457,8 +524,6 @@ pub struct Projection {
     /// 当前工作目录（最后一条 `cwd_change` > header.cwd）。
     pub cwd: Option<String>,
     pub title: Option<String>,
-    /// 工具/扩展状态（`custom` 的 last-wins）。
-    pub state: HashMap<String, Value>,
 }
 
 /// 投影一遍。`leaf = None` → 用最后一条 entry。
@@ -564,11 +629,12 @@ pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
             }
             Entry::CwdChange { cwd, .. } => out.cwd = Some(cwd.clone()),
             Entry::Title { title, .. } => out.title = Some(title.clone()),
-            Entry::Custom {
-                custom_type, data, ..
-            } => {
-                out.state.insert(custom_type.clone(), data.clone());
-            }
+            // `custom`（工具/扩展状态）与 `system` / `usage` / `compaction_event` 都**不进上下文**：
+            // 它们是状态，由各自的消费者（`Session::replay_custom` / `cli`）直接读 entry 重放。
+            Entry::Custom { .. }
+            | Entry::System { .. }
+            | Entry::Usage { .. }
+            | Entry::CompactionEvent { .. } => {}
             Entry::Compaction { .. } => {} // 已被上面的区间/点逻辑消费；它自己不产消息
         }
     }
@@ -657,7 +723,7 @@ mod tests {
         p.messages.iter().map(|m| m.content_text()).collect()
     }
 
-    /// 7 种 entry 都能序列化 → 解析回来（信封印在顶层、`type` 是判别位）。
+    /// 所有 entry 都能序列化 → 解析回来（信封印在顶层、`type` 是判别位）。
     #[test]
     fn entry_round_trip() {
         let mut log = Log {
@@ -684,8 +750,32 @@ mod tests {
         .unwrap();
         log.push(Entry::Custom {
             base: Base::new("", None),
-            custom_type: "repl".into(),
+            custom_type: "tool:repl".into(),
             data: serde_json::json!({"cells": 1}),
+        })
+        .unwrap();
+        log.push(Entry::System {
+            base: Base::new("", None),
+            text: "你是评审".into(),
+        })
+        .unwrap();
+        log.push(Entry::Usage {
+            base: Base::new("", None),
+            usage: crate::llm::UsageTracker {
+                calls: 3,
+                prompt_tokens: Some(10),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        log.push(Entry::CompactionEvent {
+            base: Base::new("", None),
+            event: crate::event::CompactEvent::Tool {
+                ts: 1,
+                tool: "bash".into(),
+                path: "context/a.txt".into(),
+                hash: "abc".into(),
+            },
         })
         .unwrap();
         log.push(Entry::Compaction {
@@ -709,13 +799,48 @@ mod tests {
             text.push('\n');
         }
         let back = parse(&text).expect("parse");
-        assert_eq!(back.entries.len(), 6);
+        assert_eq!(back.entries.len(), 9);
         assert_eq!(back.header.id, "s1");
         // 信封平铺：第一行 entry 的 JSON 里有 parent_id/type
         let first = serde_json::to_value(&back.entries[1]).unwrap();
         assert_eq!(first["type"], "llm_change");
         assert_eq!(first["parent_id"], "e1");
         assert_eq!(first["model"], "deepseek-flash");
+        // 新变体的形状：字段平铺在顶层（`usage` 不带 `usage` 这个键）
+        let usage = serde_json::to_value(&back.entries[6]).unwrap();
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["calls"], 3);
+        assert_eq!(usage["prompt_tokens"], 10);
+        let event = serde_json::to_value(&back.entries[7]).unwrap();
+        assert_eq!(event["type"], "compaction_event");
+        assert_eq!(event["event"]["kind"], "tool");
+    }
+
+    /// 老会话把 system / usage / compaction_event 塞在 `custom` 里：**读时归一**成新变体
+    /// （文件不动、不重写；`tool:<owner>` 保持原样）。
+    #[test]
+    fn legacy_custom_entries_are_upgraded_on_read() {
+        let mut text = serde_json::to_string(&header()).unwrap();
+        text.push('\n');
+        for line in [
+            r#"{"type":"custom","id":"e1","timestamp":"t","custom_type":"system","data":{"text":"你是评审"}}"#,
+            r#"{"type":"custom","id":"e2","parent_id":"e1","timestamp":"t","custom_type":"usage","data":{"calls":5,"prompt_tokens":9}}"#,
+            r#"{"type":"custom","id":"e3","parent_id":"e2","timestamp":"t","custom_type":"compaction_event","data":{"kind":"tool","ts":1,"tool":"bash","path":"context/a.txt","hash":"h"}}"#,
+            r#"{"type":"custom","id":"e4","parent_id":"e3","timestamp":"t","custom_type":"tool:repl","data":{"cells":2}}"#,
+        ] {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let log = parse(&text).expect("parse");
+        assert!(matches!(&log.entries[0], Entry::System { text, .. } if text == "你是评审"));
+        assert!(
+            matches!(&log.entries[1], Entry::Usage { usage, .. } if usage.calls == 5 && usage.prompt_tokens == Some(9))
+        );
+        assert!(matches!(&log.entries[2], Entry::CompactionEvent { .. }));
+        assert!(
+            matches!(&log.entries[3], Entry::Custom { custom_type, .. } if custom_type == "tool:repl"),
+            "扩展状态原样留着"
+        );
     }
 
     /// 工具级：点改写（原文还在，只换正文）。
@@ -878,16 +1003,25 @@ mod tests {
             })
             .unwrap();
         }
-        log.push(Entry::Custom {
+        // 状态条目（`system` / `usage` / `compaction_event` / `custom`）都**不进上下文**：
+        // 消息条数只由 `message` 决定
+        log.push(Entry::System {
             base: Base::new("", None),
-            custom_type: "repl".into(),
-            data: serde_json::json!({"v": 1}),
+            text: "你是评审".into(),
+        })
+        .unwrap();
+        log.push(Entry::Usage {
+            base: Base::new("", None),
+            usage: crate::llm::UsageTracker {
+                calls: 7,
+                ..Default::default()
+            },
         })
         .unwrap();
         log.push(Entry::Custom {
             base: Base::new("", None),
-            custom_type: "repl".into(),
-            data: serde_json::json!({"v": 2}),
+            custom_type: "tool:repl".into(),
+            data: serde_json::json!({"tools": {"repl": {"v": 2}}}),
         })
         .unwrap();
 
@@ -896,7 +1030,8 @@ mod tests {
         assert_eq!(p.effort.as_deref(), Some("high"));
         assert_eq!(p.cwd.as_deref(), Some("/b"));
         assert_eq!(p.title.as_deref(), Some("改过的名"));
-        assert_eq!(p.state["repl"]["v"], 2);
+        assert_eq!(p.messages.len(), 1, "只有那条 user 消息进上下文");
+        assert_eq!(p.messages[0].content_text(), "hi");
     }
 
     /// 端点在 path 外（rewind / 别的分支）→ 整条忽略，不报错、不部分生效。

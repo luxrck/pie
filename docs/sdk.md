@@ -81,7 +81,7 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 ```
 
 多条 `system` 按 `\n\n` 合成一条；**中段**（非开头）的 `system` 仍是普通消息。
-覆盖落成 `custom{system}`（last-wins，`session.jsonl` 里看得见）→ `-r` / `/clear` / 压缩压实后都还在；
+覆盖落成 `{"type":"system","text":…}` 条目（last-wins，`session.jsonl` 里看得见）→ `-r` / `/clear` / 压缩压实后都还在；
 值没变就不重写（不搅前缀缓存）。`Pie::llm(..)` 那条无会话的路本来也是照抄。
 
 ### 3. `Batch<T>`（23 个方法 + `Stream`）
