@@ -1034,7 +1034,7 @@ fn files_client(config: &config::Config) -> Result<LlmClient, String> {
     LlmClient::new(config).map_err(|e| e.to_string())
 }
 
-/// 打开会话：`--resume` 恢复最近的；`--session <名字|路径>` 已存在则载入、否则新建。
+/// 打开会话：`--resume` 恢复最近的（没有历史就新开一个）；`--session <名字|路径>` 已存在则载入、否则新建。
 fn open_session(
     config: &config::Config,
     resume: bool,
@@ -1047,9 +1047,16 @@ fn open_session(
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string());
-        let path = cli::latest_session(&config.storage.sessions(), cwd.as_deref())
-            .ok_or_else(|| format!("{} 中没有历史会话", config.storage.sessions().display()))?;
-        return Session::load(&path, config, llm, registry);
+        let sessions = config.storage.sessions();
+        match cli::latest_session(&sessions, cwd.as_deref()) {
+            Some(path) => return Session::load(&path, config, llm, registry),
+            // 没有历史 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
+            // 不该把这次运行变成失败——首跑 / 刚换数据根时它必然落空）
+            None => pie::log::warn(format!(
+                "{} 中没有历史会话：开一个新会话",
+                sessions.display()
+            )),
+        }
     }
     // `-s` 的解析（CLI 的规则，文档见 `docs/session-storage.md`）：
     //   `<……>/messages.jsonl` → 取父目录（方便从目录里点文件）
@@ -1183,6 +1190,33 @@ mod tests {
             transcript.starts_with("[\n "),
             "缩进 1 的 JSON 数组：{transcript}"
         );
+    }
+
+    /// `-r` 没有历史会话时**不该失败**：与裸 `pie` 等价，开一个新会话（首跑 / 刚换数据根必然落空）。
+    #[test]
+    fn resume_without_history_starts_a_new_session() {
+        let root = std::env::temp_dir().join(format!("pie-resume-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        let config = config::Config {
+            storage: config::Storage::at(&root),
+            ..config::Config::default()
+        };
+        let llm = pie::llm::LlmClient::new(&config).expect("client");
+        let tools = pie::tools::Registry::new(Default::default());
+
+        let session = open_session(&config, true, None, llm, tools).expect("`-r` 没有历史不算失败");
+        assert_eq!(
+            session.messages.len(),
+            1,
+            "新会话只有那条 system，没有任何对话"
+        );
+        assert!(
+            session.path.starts_with(config.storage.sessions()),
+            "新会话落在 sessions/ 下：{}",
+            session.path.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `--reserved-tokens` 认 `N` / `128k` / `auto`；坏值直接报错（不静默改配置）。

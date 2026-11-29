@@ -18,7 +18,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 - `pie "任务"` —— **一次性**（子 agent）：答案走 stdout，不落盘、不写会话。
 - `echo "任务" | pie` —— 非终端下从 stdin 读任务（同一次性）。
 - `pie -s <id|路径> "任务"` —— 在指定会话上跑一轮（不存在则新建），跑完落盘。
-- `pie -r "任务"` —— 同上，会话取**最近**那个（同工作目录优先）。
+- `pie -r "任务"` —— 同上，会话取**最近**那个（同工作目录优先；没有历史就照常新开一个）。
 
 **子命令**：
 
@@ -254,7 +254,7 @@ tail = 5
 ## SDK（Rust）：`Pie` 一个对象搞定
 
 公开面只有 `Pie`（配置 + 运行时 + 当前会话）。三个惰性 builder 分工：**`chat` 是一条对话、
-`spawn` 派生任务、`batch` 变换数据**；细节见 `docs/sdk-design.md`。
+`spawn` 派生任务、`batch` 变换数据**；细节见 `docs/sdk.md`。
 
 ```rust
 let p = pie::Pie::new()?.open(Path::new("runs/scenes-v3"))?;  // workspace = 该目录（会话落 `<ws>/.pie_session/`）
@@ -367,6 +367,7 @@ VIRTUAL_ENV=~/.pie/envs/base .venv/bin/maturin develop
 
 ## 更多
 
-- `AGENTS.md` —— 工作约定 / 目录结构 / 常用命令（运行时被拼进 system prompt）
-- `MEMORY.md` —— 项目持久记忆（同上；含本机构建细节）
+- `MEMORY.md` —— 项目持久记忆（会话开始时拼进 system prompt：当前状态 / 用户偏好 / 红线 / 待办）
+- `docs/internals.md` —— 内部结构、代码约定、已知限制（**改代码前读**）
+- `docs/build.md` —— 构建、工具链、代理与 rustls、OHOS 交叉编译与 TUI、踩坑记录
 - `docs/CHANGELOG.md` —— 历史决策与变更
