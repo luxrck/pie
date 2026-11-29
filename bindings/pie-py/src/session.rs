@@ -36,6 +36,22 @@ use crate::llm::PyLlmClient;
 use crate::tools::PyRegistry;
 use crate::{busy_error, llm_error, pie_error};
 
+/// 一个回合的输入：一句话，或一批现成消息（`str | [{role, content}, …]`）。
+///
+/// 对应核心的两个入口：`Session::aturn(text)` / `Session::aturn_messages(msgs)`
+/// （后者才吃开头的 `system` → 换 system prompt）。
+pub(crate) enum TurnIn {
+    Text(String),
+    Messages(Vec<pie::llm::Message>),
+}
+
+fn turn_in_from_py(value: &Bound<'_, PyAny>) -> PyResult<TurnIn> {
+    if let Ok(text) = value.extract::<String>() {
+        return Ok(TurnIn::Text(text));
+    }
+    Ok(TurnIn::Messages(crate::batch::messages_from_py(value)?))
+}
+
 // ---------------------------------------------------------------- Cancel
 
 /// 取消信号（独立的东西，不绑定任何会话）：可从别的线程发信号。
@@ -462,7 +478,7 @@ impl PySession {
     pub(crate) fn turn(
         &self,
         py: Python<'_>,
-        input: String,
+        input: &Bound<'_, PyAny>,
         on_event: Option<Py<PyAny>>,
         max_steps: Option<usize>,
         stream: Option<bool>,
@@ -470,80 +486,44 @@ impl PySession {
         reasoning_effort: Option<String>,
         response_format: Option<String>,
     ) -> PyResult<String> {
-        // ① 独占会话：拿不到锁立刻报错（别排队等）
+        let input = turn_in_from_py(input)?;
+        self.turn_in(
+            py,
+            input,
+            on_event,
+            max_steps,
+            stream,
+            parallel_tools,
+            reasoning_effort,
+            response_format,
+        )
+    }
+
+    /// 重试**上一回合**（上一轮以错误收场时用）：不新增提问，拿同一份历史再问一次。
+    ///
+    /// 与 `turn` 一样是阻塞的；历史里没有用户输入 → 返回空串（什么也没做）。
+    fn retry(&self) -> PyResult<String> {
         let guard = self
             .inner
             .clone()
             .try_lock_owned()
             .map_err(|_| busy_error())?;
-
-        // ③ `response_format` 先在这里解析：PyErr 只能在持 GIL 的这层抛
-        //（回合块里返回的是 `LlmError`，`?` 二者不通用）
-        let response_format = crate::parse_response_format(response_format.as_deref())?;
-
-        // ④ 回合扔到 runtime 上跑，事件只进 channel（tokio 线程里不碰 Python）
-        let (tx, rx) = mpsc::channel::<Event>();
-        // 订阅本会话的事件：监听者只往 std channel 一丢（`std::sync::mpsc::Sender::send` 是同步的，
-        // 不会阻塞回合）。⚠ 凭据交给下面那个任务持有 —— 回合一结束它就 drop → `tx` 随之 drop →
-        // 调用线程那侧的 `rx.recv()` 才会断开（否则这里会一直挂着等事件）。
-        let subscription = guard.on("*", move |event: &Event| {
-            let _ = tx.send(event.clone());
-            Ok(()) // `turn(on_event=…)` 这一路只观察，不参与否决
+        let mut session = guard;
+        let out = crate::runtime().block_on(async move {
+            session
+                .retry(None, None, pie::llm::RequestOptions::default())
+                .await
         });
-        let handle = crate::runtime().spawn(async move {
-            let mut session = guard;
-            // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
-            let request_options = pie::llm::RequestOptions::ChatCompletions {
-                model: None,
-                max_tokens: None,
-                temperature: None,
-                reasoning_effort: reasoning_effort.as_deref(),
-                response_format,
-                // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
-                stream,
-            };
-            let result = session
-                .aturn(&input, max_steps, parallel_tools, request_options)
-                .await;
-            drop(subscription);
-            result
-        });
+        Python::attach(|py| match out {
+            Ok(text) => Ok(text),
+            Err(e) => Err(llm_error(py, e)),
+        })
+    }
 
-        // ⑤ 调用线程 pump：等事件时释放 GIL，拿到事件回 GIL 调回调
-        //
-        // ⚠ `rx` 只能**按值**进闭包再带出来：`py.detach` 的闭包要 `Send`，而
-        // `mpsc::Receiver` 是 `Send + !Sync` —— 按引用捕获就需要 `Sync`，编译不过。
-        let mut rx = rx;
-        let mut callback_error: Option<PyErr> = None;
-        loop {
-            let (next_rx, event) = py.detach(move || {
-                let event = rx.recv();
-                (rx, event)
-            });
-            rx = next_rx;
-            let Ok(event) = event else {
-                break; // 所有 sender 已 drop = 回合结束
-            };
-            let Some(callback) = &on_event else { continue };
-            match event_to_py(py, &event).and_then(|obj| callback.call1(py, (obj,))) {
-                Ok(_) => {}
-                Err(e) => {
-                    // 回调自己抛了：记账后继续把回合收完（半路丢掉会写坏历史），最后再抛
-                    callback_error = Some(e);
-                    break;
-                }
-            }
-        }
-        let outcome = py.detach(|| crate::runtime().block_on(handle));
-
-        if let Some(e) = callback_error {
-            return Err(e);
-        }
-        match outcome {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(e)) => Err(llm_error(py, e)),
-            Err(join) => Err(pie_error(format!("回合任务异常退出: {join}"))),
-        }
+    /// `/thinking` 的候选档位：服务端给了 `effort.supported_levels` 就用它，
+    /// 否则回退本地四档（`none` / `low` / `high` / `max`）。**只是候选**，不做校验。
+    fn thinking_levels(&self) -> PyResult<Vec<String>> {
+        Ok(self.lock()?.thinking_levels())
     }
 
     // ------------------------------------------------------------ asyncio（M5）
@@ -568,7 +548,7 @@ impl PySession {
     fn turn_future(
         &self,
         py: Python<'_>,
-        input: String,
+        input: &Bound<'_, PyAny>,
         sink: Py<PyAny>,
         max_steps: Option<usize>,
         stream: Option<bool>,
@@ -584,6 +564,7 @@ impl PySession {
             .map_err(|_| busy_error())?;
         // `response_format` 先解析：PyErr 只能在持 GIL 的这层抛（回合块返回的是 `LlmError`）
         let response_format = crate::parse_response_format(response_format.as_deref())?;
+        let input = turn_in_from_py(input)?;
         let sink_for_events = sink.clone_ref(py);
         let sink_end = sink;
         // 订阅本会话的事件（凭据随回合一起 drop）
@@ -608,9 +589,18 @@ impl PySession {
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
                 stream,
             };
-            let result = session
-                .aturn(&input, max_steps, parallel_tools, request_options)
-                .await;
+            let result = match input {
+                TurnIn::Text(text) => {
+                    session
+                        .aturn(&text, max_steps, parallel_tools, request_options)
+                        .await
+                }
+                TurnIn::Messages(msgs) => {
+                    session
+                        .aturn_messages(msgs, max_steps, parallel_tools, request_options)
+                        .await
+                }
+            };
             drop(subscription);
             // 收尾：告诉 Python 侧「事件到头了」——`events()` 的迭代器据此 StopAsyncIteration
             let _ = Python::attach(|py| -> PyResult<()> {
@@ -656,7 +646,7 @@ impl PySession {
     fn aturn(
         slf: PyRef<'_, Self>,
         py: Python<'_>,
-        input: String,
+        input: &Bound<'_, PyAny>,
         max_steps: Option<usize>,
         stream: Option<bool>,
         parallel_tools: Option<bool>,
@@ -686,6 +676,107 @@ impl PySession {
             self.path,
             self.inner.try_lock().is_err()
         )
+    }
+}
+
+
+/// `turn` 的内核（**不是** Python 方法）：Rust 侧（`pie.run`）也走这条，不必伪造一个 Python 字符串。
+impl PySession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn turn_in(
+        &self,
+        py: Python<'_>,
+        input: TurnIn,
+        on_event: Option<Py<PyAny>>,
+        max_steps: Option<usize>,
+        stream: Option<bool>,
+        parallel_tools: Option<bool>,
+        reasoning_effort: Option<String>,
+        response_format: Option<String>,
+    ) -> PyResult<String> {
+        // ① 独占会话：拿不到锁立刻报错（别排队等）
+        let guard = self
+            .inner
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| busy_error())?;
+
+        // ③ `response_format` 先在这里解析：PyErr 只能在持 GIL 的这层抛
+        //（回合块里返回的是 `LlmError`，`?` 二者不通用）
+        let response_format = crate::parse_response_format(response_format.as_deref())?;
+
+        // ④ 回合扔到 runtime 上跑，事件只进 channel（tokio 线程里不碰 Python）
+        let (tx, rx) = mpsc::channel::<Event>();
+        // 订阅本会话的事件：监听者只往 std channel 一丢（`std::sync::mpsc::Sender::send` 是同步的，
+        // 不会阻塞回合）。⚠ 凭据交给下面那个任务持有 —— 回合一结束它就 drop → `tx` 随之 drop →
+        // 调用线程那侧的 `rx.recv()` 才会断开（否则这里会一直挂着等事件）。
+        let subscription = guard.on("*", move |event: &Event| {
+            let _ = tx.send(event.clone());
+            Ok(()) // `turn(on_event=…)` 这一路只观察，不参与否决
+        });
+        let handle = crate::runtime().spawn(async move {
+            let mut session = guard;
+            // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
+            let request_options = pie::llm::RequestOptions::ChatCompletions {
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                reasoning_effort: reasoning_effort.as_deref(),
+                response_format,
+                // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
+                stream,
+            };
+            let result = match input {
+                TurnIn::Text(text) => {
+                    session
+                        .aturn(&text, max_steps, parallel_tools, request_options)
+                        .await
+                }
+                TurnIn::Messages(msgs) => {
+                    session
+                        .aturn_messages(msgs, max_steps, parallel_tools, request_options)
+                        .await
+                }
+            };
+            drop(subscription);
+            result
+        });
+
+        // ⑤ 调用线程 pump：等事件时释放 GIL，拿到事件回 GIL 调回调
+        //
+        // ⚠ `rx` 只能**按值**进闭包再带出来：`py.detach` 的闭包要 `Send`，而
+        // `mpsc::Receiver` 是 `Send + !Sync` —— 按引用捕获就需要 `Sync`，编译不过。
+        let mut rx = rx;
+        let mut callback_error: Option<PyErr> = None;
+        loop {
+            let (next_rx, event) = py.detach(move || {
+                let event = rx.recv();
+                (rx, event)
+            });
+            rx = next_rx;
+            let Ok(event) = event else {
+                break; // 所有 sender 已 drop = 回合结束
+            };
+            let Some(callback) = &on_event else { continue };
+            match event_to_py(py, &event).and_then(|obj| callback.call1(py, (obj,))) {
+                Ok(_) => {}
+                Err(e) => {
+                    // 回调自己抛了：记账后继续把回合收完（半路丢掉会写坏历史），最后再抛
+                    callback_error = Some(e);
+                    break;
+                }
+            }
+        }
+        let outcome = py.detach(|| crate::runtime().block_on(handle));
+
+        if let Some(e) = callback_error {
+            return Err(e);
+        }
+        match outcome {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(e)) => Err(llm_error(py, e)),
+            Err(join) => Err(pie_error(format!("回合任务异常退出: {join}"))),
+        }
     }
 }
 

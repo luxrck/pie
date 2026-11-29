@@ -75,6 +75,7 @@
   `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit)`（`Inherit` = 只回答带什么上下文）。
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
 - 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）/ `Spawn::tools`（只这批）；**没有** `with_tools`。
+  **空与不给分开**：`""` = 无工具、`"builtin"` = 全量；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
 - SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时）。
 - SDK 的 `chat()` **不自动落盘**，要显式 `p.save()`；子任务默认带全套工具（写数据时给空 `Registry`，否则模型会去 `ls`/`read` 整仓）。
 - 插件状态只有一个写法 `S.state["k"] = v`（`S.state_put` 已删）；动作名 = `Session` 公开方法名（`set_hook_state`）。

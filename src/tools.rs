@@ -2435,10 +2435,26 @@ pub fn valid_tool_name(name: &str) -> bool {
 /// `"read,ls,grep"` → read + 只允许 ls/grep 的受限 bash（当 `ls`/`grep` 不是已注册的
 /// 插件工具时）；`"ls,grep"` → 仅受限 bash。
 ///
+/// **空与不给是两回事**（2026-11-29 改，之前 `""` 也走全量，反直觉）：
+///
+/// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
+/// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
+/// - `Some("builtin")` → 显式全量（内置 + 已加载的插件工具）—— 简称，避免把五个名字抄一遍。
+///
 /// 传进来的 `registry` 是**全量**（内置 + 插件工具，见 `pyplugin::load` / `shplugin::load`）：
 /// 「一个非内置名字是插件工具还是 shell 子命令」得先知道插件工具都叫什么。
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
+
+    let Some(spec) = spec.map(str::trim) else {
+        return registry;
+    };
+    if spec.is_empty() {
+        return Registry::empty(registry.defaults.clone());
+    }
+    if spec == "builtin" {
+        return registry;
+    }
 
     let plugins: Vec<&str> = registry
         .names()
@@ -2448,7 +2464,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let mut enabled: Vec<&'static str> = Vec::new();
     let mut enabled_plugins: Vec<String> = Vec::new();
     let mut allow_cmds: Vec<String> = Vec::new();
-    for token in spec.unwrap_or("").split(',').map(str::trim) {
+    for token in spec.split(',').map(str::trim) {
         if token.is_empty() {
             continue;
         }
@@ -2465,10 +2481,8 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         }
     }
 
-    // 无 spec、或「五个内置全列且没有插件工具 / 白名单」→ 默认全量
-    if (enabled.is_empty() && enabled_plugins.is_empty() && allow_cmds.is_empty())
-        || (allow_cmds.is_empty() && enabled_plugins.is_empty() && enabled.len() == BUILTINS.len())
-    {
+    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `builtin`）
+    if allow_cmds.is_empty() && enabled_plugins.is_empty() && enabled.len() == BUILTINS.len() {
         return registry;
     }
 
@@ -3616,6 +3630,18 @@ mod tests {
         // 无 spec → 全量
         let all = tools_from_spec(None, builtin());
         let mut names = all.names();
+        names.sort();
+        assert_eq!(names, vec!["bash", "edit", "read", "repl", "writ"]);
+
+        // 显式空串 → **一个工具都没有**（与「不给」区分开）
+        let none = tools_from_spec(Some(""), builtin());
+        assert!(none.names().is_empty(), "{:?}", none.names());
+        let none = tools_from_spec(Some("   "), builtin());
+        assert!(none.names().is_empty(), "空白也算空");
+
+        // `builtin` → 全量（简称，省得抄五个名字）
+        let builtin_only = tools_from_spec(Some("builtin"), builtin());
+        let mut names = builtin_only.names();
         names.sort();
         assert_eq!(names, vec!["bash", "edit", "read", "repl", "writ"]);
 

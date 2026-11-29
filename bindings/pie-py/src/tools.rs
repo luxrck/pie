@@ -113,6 +113,29 @@ fn result_of(
     })
 }
 
+/// `tools(..)` 的入参 → 一张 `Registry`（`Pie.tools` / `Chat.tools` / `Batch.tools` 共用）。
+///
+/// - `None`（不给）→ **一个工具都没有**（`Registry()` 的语义）；
+/// - `str` → 按 `--tools` 那套说明裁：`""` = 无工具、`"builtin"` = 全量、其余按名字；
+/// - `pie.Registry` → 原样。
+pub(crate) fn registry_from_py(
+    config: &pie::config::Config,
+    value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Registry> {
+    let Some(value) = value else {
+        return Ok(Registry::empty(config.tool_defaults()));
+    };
+    if let Ok(spec) = value.extract::<String>() {
+        return Ok(pie::IntoTools::into_tools(spec.as_str(), config.tool_defaults()));
+    }
+    if let Ok(reg) = value.cast::<PyRegistry>() {
+        return Ok(reg.borrow().inner.clone());
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "tools 收 None（无工具）/ 字符串（--tools 说明：\"\"=无、\"builtin\"=全量）/ pie.Registry",
+    ))
+}
+
 #[pyclass(name = "Registry", module = "pie")]
 pub struct PyRegistry {
     pub inner: Registry,

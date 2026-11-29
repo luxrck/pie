@@ -1267,12 +1267,14 @@ impl<'a> Chat<'a> {
                 "chat: `.then(..)` 是循环体，必须配 `.max_turns(n)`（否则一定跑不完）".to_string(),
             ));
         }
-        let inner = &self.pie.inner;
+        // 可变持有：`.tools(..)` 那一步要换掉 `Pie` 的默认（`Inner::turn` 每回合会把它同步进会话）
+        let mut pie = self.pie.clone();
         // 不粘滞：每次新的 `chat` 都从“未停”开始
-        inner.halt.reset();
-        if inner.cancelled() {
+        pie.inner.halt.reset();
+        if pie.inner.cancelled() {
             return Err(Error::Cancelled);
         }
+        let inner = &self.pie.inner; // 只用来读步数/并发这些**不随步骤变**的默认
 
         let mut lease = self.pie.lease()?;
         let before = lease.session().usage.clone();
@@ -1282,19 +1284,23 @@ impl<'a> Chat<'a> {
         let max_turns = self.max_turns;
         let max_steps = self.max_steps.or(inner.max_steps);
         let parallel = self.parallel_tools.or(inner.parallel_tools);
-        let pie = self.pie.clone();
         let steps_queue = std::mem::take(&mut self.steps);
 
         'stages: for step in steps_queue {
             match step {
-                ChatStep::Tools(reg) => lease.session().tools(reg),
+                ChatStep::Tools(reg) => {
+                    // 会话与 `Pie` 两处都换：`Inner::turn` 每回合会把 `Pie` 的默认同步进会话，
+                    // 只改会话的话「从这一步起」的语义活不过一回合
+                    lease.session().tools(reg.clone());
+                    pie = pie.clone().tools(reg);
+                }
                 ChatStep::Send(messages) => {
                     if max_turns.is_some_and(|m| texts.len() >= m) {
                         break 'stages;
                     }
                     let label = preview(&messages_label(&messages), PROGRESS_PREVIEW);
                     let (text, used, delta) = run_one(
-                        inner,
+                        &pie.inner,
                         lease.session(),
                         messages,
                         max_steps,
@@ -1319,7 +1325,7 @@ impl<'a> Chat<'a> {
                 ChatStep::Next(f) => {
                     let mut stage_index = 0usize;
                     loop {
-                        if inner.cancelled() {
+                        if pie.inner.cancelled() {
                             return Err(Error::Cancelled);
                         }
                         if max_turns.is_some_and(|m| texts.len() >= m) {
@@ -1452,6 +1458,11 @@ impl Inner {
         // 并重置能力解析，模型没变时是空操作。
         if sess.config.model != model {
             sess.model(&model);
+        }
+        // **把默认工具集同步进会话**：`p.tools(..)` 换的是 `Pie` 的默认，而会话各自持一份
+        // `Registry`。不同步的话「`p.tools(...)` 之后再 `chat`」会被静默忽略（只在**新**会话上生效）。
+        if let Some(reg) = &self.tools {
+            sess.tools(reg.clone());
         }
         let mut ro = RequestOptions::default()
             .model(&model)
@@ -5569,6 +5580,56 @@ mod tests {
         assert_eq!(names, vec!["read".to_string()], "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// `p.tools(..)` 对**已有**会话也生效（不再只在"新会话"上生效）。
+    ///
+    /// 会话各自持一份 `Registry`：不同步的话 `p.tools("read").chat(..)` 会被静默忽略
+    /// （请求里还是旧的那套），这是 2026-11-29 修掉的坑。
+    #[tokio::test]
+    async fn pie_tools_apply_to_an_existing_session() {
+        let dir = std::env::temp_dir().join(format!("pie-pie-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (url, seen) = recording_endpoint();
+        let pie = pie_at(&url, &dir);
+
+        // 第一回合：默认五件套（请求里有 bash）
+        pie.clone()
+            .stream(false)
+            .chat("一")
+            .await
+            .expect("第一回合");
+        // 第二次：`p.tools("read")` 之后同样一条会话
+        pie.clone()
+            .stream(false)
+            .tools("read")
+            .chat("二")
+            .await
+            .expect("第二回合");
+        // 第三次：`p.tools("")` = 无工具
+        pie.clone()
+            .stream(false)
+            .tools("")
+            .chat("三")
+            .await
+            .expect("第三回合");
+
+        let bodies = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert!(bodies[0].contains("\"name\":\"bash\""), "{}", bodies[0]);
+        let second = &bodies[1];
+        assert!(second.contains("\"name\":\"read\""), "{second}");
+        assert!(
+            !second.contains("\"name\":\"bash\""),
+            "从 tools(\"read\") 起只剩 read：{second}"
+        );
+        let third = &bodies[2];
+        assert!(
+            !third.contains("\"name\":\"read\""),
+            "tools(\"\") = 一个工具都没有：{third}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `Batch::tools(..)`：这一批的子任务用指定工具集（父 `Pie` 的工具集不受影响）。
     #[tokio::test]
     async fn spawn_tools_apply_to_children_only() {

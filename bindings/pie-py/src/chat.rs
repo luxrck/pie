@@ -36,20 +36,10 @@ impl Step {
     }
 }
 
-/// `tools()` 的入参：`"read,ls"`（按 `--tools` 说明裁内置）或一张 `pie.Registry`。
-fn registry_of(pie: &Pie, tools: &Bound<'_, PyAny>) -> PyResult<pie::tools::Registry> {
-    if let Ok(spec) = tools.extract::<String>() {
-        Ok(pie::IntoTools::into_tools(
-            spec.as_str(),
-            pie.config().tool_defaults(),
-        ))
-    } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
-        Ok(reg.borrow().inner.clone())
-    } else {
-        Err(pyo3::exceptions::PyTypeError::new_err(
-            "tools() 收字符串（--tools 说明）或 pie.Registry",
-        ))
-    }
+/// `tools()` 的入参：`None` / `""`（无工具）、`"builtin"`（全量）、`"read,ls"`（说明）、
+/// 或一张 `pie.Registry` —— 与 `Pie.tools` / `Batch.tools` 同一个口子。
+fn registry_of(pie: &Pie, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
+    crate::tools::registry_from_py(pie.config(), tools)
 }
 
 /// 一条对话流：惰性，`await`（或 `.run()`）才真跑。
@@ -181,9 +171,10 @@ impl PyChat {
     ///
     /// 不消耗回合：`p.chat(a).tools("read").chat(b)` —— `a` 用 `Pie` 的默认，`b` 用 `read`。
     /// 想整条链都换就直接 `p.tools(..).chat(..)`（不用这一步）。
+    #[pyo3(signature = (tools=None))]
     fn tools<'py>(
         mut slf: PyRefMut<'py, Self>,
-        tools: &Bound<'_, PyAny>,
+        tools: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let reg = registry_of(&slf.pie, tools)?;
         slf.steps.push(Step::Tools(reg));

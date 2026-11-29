@@ -1330,7 +1330,7 @@ def test_llm_complete_returns_completion(env):
     async def run():
         return await pie.Pie(config=cfg).llm(
             [{"role": "user", "content": "写点东西"}],
-            pie.LlmOptions().max_tokens(32),
+            pie.LlmOptions(max_tokens=32),
         )
 
     got = asyncio.run(run())
@@ -1347,7 +1347,7 @@ def test_llm_complete_returns_completion(env):
     async def as_json():
         return await pie.Pie(config=cfg).llm(
             [{"role": "user", "content": "再来一次"}],
-            pie.LlmOptions().response_format("json"),
+            pie.LlmOptions(response_format="json"),
         )
 
     asyncio.run(as_json())
@@ -1368,7 +1368,7 @@ def test_llm_options_are_per_call(env):
 
     async def run():
         return await p.llm(
-            "hi", pie.LlmOptions().model("m2").max_tokens(8).temperature(0.5)
+            "hi", pie.LlmOptions(model="m2", max_tokens=8, temperature=0.5)
         )
 
     asyncio.run(run())
@@ -1427,6 +1427,97 @@ def test_chat_with_a_system_message_replaces_the_prompt_verbatim(env, tmp_path):
     # **照抄**：发出去的 system 就是给的那条，一个字都不加
     assert messages[0] == {"role": "system", "content": "你是严格的代码评审"}
     assert [m["role"] for m in messages[1:]] == ["user"], "system 不额外入历史"
+
+
+def test_tools_none_and_empty_mean_no_tools(env, tmp_path):
+    """`p.tools()` / `p.tools("")` = **一个工具都没有**；`"builtin"` = 内置全量；
+    `pie.Registry()` 也是无工具（不是 builtin）。"""
+    import asyncio
+
+    cfg, _, _, server = env
+    server.answer = "ok"
+
+    def names(body):
+        return {t.get("function", {}).get("name") for t in (body.get("tools") or [])}
+
+    async def ask(p):
+        return await p.chat("x")
+
+    # 不给参数 → 无工具
+    p = pie.Pie(config=cfg)
+    asyncio.run(ask(p.tools()))
+    assert names(server.requests[-1]) == set(), server.requests[-1].get("tools")
+
+    # 显式空串 → 无工具
+    asyncio.run(ask(p.tools("")))
+    assert names(server.requests[-1]) == set()
+
+    # `builtin` → 五件套（+ 已加载的插件工具）
+    asyncio.run(ask(p.tools("builtin")))
+    assert names(server.requests[-1]) >= {"read", "edit", "writ", "bash", "repl"}
+
+    # `pie.Registry()` = 空表（无工具），`builtins(cfg)` 才是内置全量
+    assert pie.Registry().names() == []
+    assert "read" in pie.Registry.builtins(cfg).names()
+    asyncio.run(ask(p.tools(pie.Registry())))
+    assert names(server.requests[-1]) == set()
+
+    # `Registry.from_spec("")` 与 `from_spec("builtin")` 同口径
+    assert pie.Registry.from_spec("").names() == []
+    assert "read" in pie.Registry.from_spec("builtin").names()
+
+
+def test_pie_temperature_and_max_tokens_reach_the_request(env):
+    """`p.temperature(..)` / `p.max_tokens(..)`：这个 `Pie` 之后的每次请求都用（会话与 `llm` 两条路）。"""
+    import asyncio
+
+    cfg, _, _, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg).temperature(0.25).max_tokens(77)
+
+    async def go():
+        await p.chat("hi")
+        await p.llm("hi")
+
+    asyncio.run(go())
+    bodies = [b for b in server.requests if b.get("messages")]
+    assert len(bodies) == 2, bodies
+    for body in bodies:
+        assert body["temperature"] == 0.25, body
+        assert body["max_tokens"] == 77, body
+
+
+def test_session_turn_accepts_a_message_list(env):
+    """`s.turn([{role: system}, {role: user}])`：开头的 system **就是**发出去那条（照抄）。"""
+    import asyncio
+
+    cfg, llm, tools, server = env
+    server.answer = "ok"
+    s = pie.Session.ephemeral(cfg, llm, tools)
+    asyncio.run(
+        s.aturn(
+            [
+                {"role": "system", "content": "你是严格的评审"},
+                {"role": "user", "content": "看这段"},
+            ]
+        )
+    )
+    messages = server.requests[-1]["messages"]
+    assert messages[0] == {"role": "system", "content": "你是严格的评审"}
+    assert [m["role"] for m in messages[1:]] == ["user"]
+
+
+def test_session_thinking_levels_fall_back_to_four(env):
+    """没拉到 `/models` 能力信息 → `thinking_levels()` 回退本地四档（只是候选，不拦值）。"""
+    cfg, llm, tools, _ = env
+    s = pie.Session.ephemeral(cfg, llm, tools)
+    assert s.thinking_levels() == ["none", "low", "high", "max"]
+
+
+def test_llm_options_rejects_unknown_response_format(env):
+    """`LlmOptions(response_format=…)` 只收 `text` / `json_object`，别的当场报错。"""
+    with pytest.raises(ValueError, match="response_format"):
+        pie.LlmOptions(response_format="xml")
 
 
 def test_chat_tools_accepts_a_registry(env):

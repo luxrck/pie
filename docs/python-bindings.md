@@ -540,3 +540,36 @@ answer = await task
     同时**别放进 `__all__`**（那会让运行时的 `import *` 炸，这些名字只在 `.pyi` 里存在）。
 - 验收：`mypy --strict` 干净（含判别联合的 `reveal_type` 窄化），pytest 20 例全绿。
 
+
+### 与 Rust 面的对齐（2026-11-29 审过一遍）
+
+按方法逐个对过：`Chat` 8/8、`Batch` 23/23 完全对齐；`Pie` / `Session` 的差异如下，**都是有意的**。
+
+**形状对齐（改了）**
+
+- **`pie.LlmOptions`** 现在是**值类型**，与 Rust 同形：构造时一次给全（Rust 是结构体字面量，
+  这里是关键字实参），之后只读 —— 不再有链式 setter（那等于再造一个 builder）。
+  ```python
+  opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")
+  ```
+- `p.tools(..)` / `p.chat(..).tools(..)` / `batch.tools(..)` 的入参统一：`None` / `""` = **无工具**，
+  `"builtin"` = 内置全量，`"read,ls"` = `--tools` 说明，`Registry` = 整张表。
+  `pie.Registry()` 一直是**空表**（无工具），`Registry.builtins(cfg)` 才是全量。
+- `Session.turn(..)` / `aturn(..)` / `turn_future(..)` 的 `input` 也吃一批消息
+  （`[{role, content}, …]`，开头的 `system` 换掉 system prompt —— 与 Rust `aturn_messages` 同一件事）。
+- 补上：`Pie.temperature(..)` / `Pie.max_tokens(..)`（按次旋钮）、`Session.retry()`、
+  `Session.thinking_levels()`。
+
+**故意不绑（Python 自己拼得出来 / 属于 CLI）**
+
+| Rust | 为什么不在 Python |
+| --- | --- |
+| `Pie::summary()` | 一句中文 CLI 文案（`"3 轮历史，5 次请求"`）；`steps()` + `history()` 可拼 |
+| `Pie::models()` / `Pie::balance()` | CLI/TUI 用；要模型的用 `LlmClient.list_models` / `fetch_balance` |
+
+**命名漂移（保留旧名，别按 Rust 名字找）**
+
+| Python | Rust | 说明 |
+| --- | --- | --- |
+| `Session.stop()` | `Session::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
+| `Session.set_tools(reg)` | `Session::tools(reg)` | 旧名，保留兼容 |

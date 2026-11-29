@@ -263,9 +263,9 @@ fn run(
         client,
         registry,
     ));
-    session.turn(
+    session.turn_in(
         py,
-        task,
+        crate::session::TurnIn::Text(task),
         None,
         max_steps,
         stream,

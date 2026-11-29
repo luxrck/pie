@@ -219,8 +219,10 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - 共享/派生规则：`&p` = 同一对话（借用）；`p.clone()` = 同一对话（与 Python 传对象同义）；`p.fork(..)` = 派生独立对话。
 - `Inherit` 只管"子任务上下文前缀"：`None`（默认）/ `Brief(&b)`（生产数据默认，共享前缀可命中缓存）/ `Forked`（保真，`N×父历史`）。不做 flags 矩阵。
 - 工具集：`Pie::tools(impl IntoTools) -> Self`（**设定**，`&str` 按 `--tools` 说明裁内置 / `Registry` 直接给表）；
-  存 `Inner.tools`，`chat`/`fork`/`persist` 建会话时读 `resolved_tools()`。
-  三处覆盖：`p.clone().tools(..)`（整链）、`Chat::tools(..)`（**从这一步起**，不消耗回合，落 `Session::set_tools`）、
+  存 `Inner.tools`，**每回合**同步进会话（2026-11-29 修：之前只在建会话时读 `resolved_tools()`，
+  对已有会话 `p.tools(..)` 会被静默忽略）。
+  **空与不给是两回事**：`""` = 一个工具都没有；`"builtin"` = 内置全量；不给就是默认全量。
+  三处覆盖：`p.clone().tools(..)`（整链 + 之后的回合）、`Chat::tools(..)`（**从这一步起**，不消耗回合）、
   `Spawn::tools(..)`（只这批子任务）。**没有** `with_tools`。
 - `Chat<'a>` **持有** `Pie`（不是借用）：`p.chat(..)` 之后 `p` 立刻可用；`'a` 只约束链上的闭包。
 - 分工一句话：**`batch` 变换数据，`spawn` 派生任务**（`Batch::spawn` 是另一件事：那是把一批扔后台）。

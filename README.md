@@ -42,7 +42,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 | `--auto-compact-threshold <N>` | 服务端上报的上下文超过该值即自动压缩 |
 | `--timeout-seconds` / `--max-retries` / `--max-retry-delay-seconds` | 「等不到数据」的秒数上限（建连 / 响应头 / 流式数据块间隔，**不是**总时长） / 重试次数 / 重试等待上限 |
 | `--cwd <目录>` | 工具的工作目录（默认当前目录）——数据根与配置路径也跟着它算（`setup` 落点同样） |
-| `--tools <名单>` | 限制可用工具，如 `read,ls,grep`（内置名 `read/edit/writ/bash/repl` 启用对应工具；其余名字先跟用 Python 写的工具对，对不上当 shell 子命令白名单） |
+| `--tools <名单>` | 限制可用工具，如 `read,ls,grep`（内置名 `read/edit/writ/bash/repl` 启用对应工具；其余名字先跟用 Python 写的工具对，对不上当 shell 子命令白名单）。**空串 = 一个工具都没有**；`builtin` = 内置全量；不给 = 全量 |
 | `--system-prompt <文本或路径>` / `--append-system-prompt <…>` | 替换基础提示 / 追加到 system prompt（可重复） |
 | `--mode <text\|json\|transcript>` | 一次性模式的输出格式（默认 `text`） |
 | `--stat` | 跑完把 `/stat` 报告（上下文占用 / 压缩事件 / API 用量）打到 stderr |
@@ -292,7 +292,8 @@ for row in &rows { println!("{} → {}", row.id, row.session_dir.as_ref().map(|d
 
 - **工具集**三处：`p.tools(..)`（这个 `Pie` 之后都用）、`p.clone().tools(..)`（同一条对话整链换）、
   `p.chat(..).tools(..)`（**从这一步起**换，不消耗回合）、`spawn(..).tools(..)`（只这一批子任务）。
-  输入两种：`"read,ls"`（按 `--tools` 说明裁内置 + shell 白名单）或一张 `Registry`（唯一能带自定义/插件工具的入口）。
+  输入两种：`"read,ls"`（按 `--tools` 说明裁内置 + shell 白名单；**`""` = 无工具、`"builtin"` = 全量**）
+  或一张 `Registry`（唯一能带自定义/插件工具的入口）。`p.tools(..)` 对**已有**会话也生效（每回合同步进去）。
 - **改 system prompt 只有一个入口**：`p.chat(Prompt::system_user("你是评审", "看这段"))` —— 开头的
   `system` 就是发出去那条（照抄，不拼任何层）；会话里落一条 `custom{system}`，`-r` / `/clear` 之后都在。
 - `&p` / `p.clone()` = 同一条对话；`p.fork(..)` / `p.spawn(..)` = 独立对话。

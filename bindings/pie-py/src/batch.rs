@@ -50,20 +50,9 @@ impl PyPie {
         Ok(Self { inner })
     }
 
-    /// `tools("read,ls")` / `tools(pie.Registry(...))` → 一张 `Registry`（`PyPie.tools` 与 `child` 共用）。
-    fn tools_of(&self, tools: &Bound<'_, PyAny>) -> PyResult<pie::tools::Registry> {
-        if let Ok(spec) = tools.extract::<String>() {
-            Ok(pie::IntoTools::into_tools(
-                spec.as_str(),
-                self.inner.config().tool_defaults(),
-            ))
-        } else if let Ok(reg) = tools.cast::<crate::PyRegistry>() {
-            Ok(reg.borrow().inner.clone())
-        } else {
-            Err(pyo3::exceptions::PyTypeError::new_err(
-                "tools() 收字符串（--tools 说明）或 pie.Registry",
-            ))
-        }
+    /// `tools(None | "read,ls" | pie.Registry)` → 一张 `Registry`（`PyPie.tools` 与 `child` 共用）。
+    fn tools_of(&self, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
+        crate::tools::registry_from_py(self.inner.config(), tools)
     }
 
     pub(crate) fn wrap(inner: Pie) -> Self {
@@ -170,14 +159,27 @@ impl PyPie {
         Self::wrap(self.inner.clone().reasoning_effort(level))
     }
 
+    /// 采样温度（`p.temperature(0.2)`；**按次**发给服务端，`None` = 用后端默认）。
+    ///
+    /// ⚠ 与 `max_tokens` 一样是**这个 `Pie` 之后的每次请求**都用（会话与 `llm()` 两条路都吃）；
+    /// 输入预算仍按 `reserved_tokens` 算，所以 `max_tokens` 调小只是更保守，不会放宽预算。
+    fn temperature(&self, value: f32) -> Self {
+        Self::wrap(self.inner.clone().temperature(value))
+    }
+
+    /// 输出上限（= 请求体的 `max_tokens`；按次覆盖配置里的 `reserved_tokens`）。
+    fn max_tokens(&self, n: i64) -> Self {
+        Self::wrap(self.inner.clone().max_tokens(n))
+    }
+
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
     ///
     /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积），`p.clone()` 是同一段对话的另一个入口。
     /// 想串成一条链：`await p.chat("a").chat("b")`；要循环用
     /// `await p.chat("…").then(lambda …).max_turns(6)`（`then` 返回 `None` = 收工）。
     ///
-    /// `messages` 也收一批消息：**开头的 `system` 换掉 system prompt 的基础层**
-    /// （= 改提示词的唯一入口），其余层（`AGENTS.md` / 记忆 / 运行时状态）照旧拼。
+    /// `messages` 也收一批消息：**开头的 `system` 就是发出去那条**（照抄，不拼记忆 / 运行时状态）
+    /// —— 改提示词就靠它；不给就是默认那套分层拼装。
     fn chat(&self, messages: &Bound<'_, PyAny>) -> PyResult<PyChat> {
         let msgs = messages_from_py(messages)?;
         Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
@@ -419,9 +421,14 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
-    /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` / `agent` 都用它）：
-    /// `p.tools("read,ls")`（按 `--tools` 说明裁内置）或 `p.tools(registry)`（整张表，可含自定义工具）。
-    fn tools(&self, tools: &Bound<'_, PyAny>) -> PyResult<Self> {
+    /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` 都用它）。
+    ///
+    /// - `p.tools()` / `p.tools(None)` / `p.tools("")` → **一个工具都没有**；
+    /// - `p.tools("builtin")` → 内置全量（`read/edit/writ/bash/repl` + 已加载的插件工具）；
+    /// - `p.tools("read,ls,grep")` → 按 `--tools` 说明裁（`ls`/`grep` 当 shell 白名单）；
+    /// - `p.tools(registry)` → 整张表（唯一能带自定义 Python 工具的入口）。
+    #[pyo3(signature = (tools=None))]
+    fn tools(&self, tools: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let reg = self.tools_of(tools)?;
         Ok(Self::wrap(self.inner.clone().tools(reg)))
     }
@@ -595,10 +602,15 @@ impl PyPie {
 /// await llm.yes("这条与编程有关吗？", "…")  # → bool
 /// await llm.choose("属于哪类？", ["代码", "散文"])  # → int（下标）
 /// ```
-/// 一次调用的参数**袋**（`llm.options(pie.LlmOptions().temperature(0.2))`）。
+/// 一次调用的按次参数（= 核心库的 `pie::LlmOptions`，**值类型**）。
 ///
-/// Rust 侧没有对应类型 —— `Llm` 的旋钮就是它自己的字段；这个类只是给 Python 一个
-/// “攒一袋再一起套上去”的写法（`PyLlm::options` 逐个落到 `Llm` 的 setter 上）。
+/// 形状与 Rust 一致：**构造时一次给全**（Rust 是结构体字面量，Python 是关键字实参），
+/// 之后只读 —— 不做链式 setter（那等于再造一个 builder）。
+///
+/// ```python
+/// opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")
+/// out = await p.llm("给这段打标", opts)
+/// ```
 #[pyclass(name = "LlmOptions", module = "pie", skip_from_py_object)]
 #[derive(Clone, Default)]
 pub struct PyLlmOptions {
@@ -611,51 +623,71 @@ pub struct PyLlmOptions {
 
 #[pymethods]
 impl PyLlmOptions {
+    /// 全给或不给：`pie.LlmOptions(model=…, temperature=…, max_tokens=…,
+    /// reasoning_effort=…, response_format="text"|"json_object")`。
     #[new]
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// 用哪个模型（默认 = 配置里的 `model`）。
-    fn model(&self, id: &str) -> Self {
-        let mut next = self.clone();
-        next.model = Some(id.to_string());
-        next
-    }
-
-    /// 采样温度（不给 = 不发这个字段，后端用自己的默认）。
-    fn temperature(&self, value: f32) -> Self {
-        let mut next = self.clone();
-        next.temperature = Some(value);
-        next
-    }
-
-    /// 输出上限。
-    fn max_tokens(&self, n: i64) -> Self {
-        let mut next = self.clone();
-        next.max_tokens = Some(n);
-        next
-    }
-
-    /// 要 JSON 格式（`"json"` / `"json_object"`；`"text"` = 默认）。
-    fn response_format(&self, kind: &str) -> Self {
-        let mut next = self.clone();
-        next.response_format = match kind {
-            "json" | "json_object" => Some(pie::llm::ResponseFormat::JsonObject),
-            _ => None,
+    #[pyo3(signature = (*, model=None, temperature=None, max_tokens=None, reasoning_effort=None, response_format=None))]
+    fn new(
+        model: Option<String>,
+        temperature: Option<f32>,
+        max_tokens: Option<i64>,
+        reasoning_effort: Option<String>,
+        response_format: Option<String>,
+    ) -> PyResult<Self> {
+        let response_format = match response_format.as_deref() {
+            None | Some("text") => None,
+            Some("json") | Some("json_object") => Some(pie::llm::ResponseFormat::JsonObject),
+            Some(other) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "response_format 只收 \"text\" / \"json_object\"，收到 {other:?}"
+                )));
+            }
         };
-        next
+        Ok(Self {
+            model,
+            temperature,
+            max_tokens,
+            reasoning_effort,
+            response_format,
+        })
     }
 
-    /// 思考深度（`"none"` / `"off"` / 空串 = 关掉；可用档位见配置）。
-    fn reasoning_effort(&self, level: &str) -> Self {
-        let mut next = self.clone();
-        next.reasoning_effort = Some(level.to_string());
-        next
+    /// 用哪个模型（`None` = 跟随 `Pie` / 配置）。
+    #[getter]
+    fn model(&self) -> Option<String> {
+        self.model.clone()
+    }
+
+    #[getter]
+    fn temperature(&self) -> Option<f32> {
+        self.temperature
+    }
+
+    #[getter]
+    fn max_tokens(&self) -> Option<i64> {
+        self.max_tokens
+    }
+
+    #[getter]
+    fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort.clone()
+    }
+
+    /// `"text"` / `"json_object"`（没给 → `None` = 默认 `text`）。
+    #[getter]
+    fn response_format(&self) -> Option<&'static str> {
+        self.response_format
+            .map(|f| match f {
+                pie::llm::ResponseFormat::JsonObject => "json_object",
+                pie::llm::ResponseFormat::Text => "text",
+            })
     }
 
     fn __repr__(&self) -> String {
-        format!("<LlmOptions model={:?}>", self.model)
+        format!(
+            "<pie.LlmOptions model={:?} temperature={:?} max_tokens={:?} effort={:?} format={:?}>",
+            self.model, self.temperature, self.max_tokens, self.reasoning_effort, self.response_format
+        )
     }
 }
 

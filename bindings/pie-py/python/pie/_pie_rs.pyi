@@ -295,7 +295,10 @@ class Registry:
 
     @staticmethod
     def from_spec(spec: str, config: Config | None = ...) -> Registry:
-        """按 `--tools` 那套 spec 裁剪（非内置名 → 受限 bash 的子命令白名单）。"""
+        """按 `--tools` 那套 spec 裁剪（非内置名 → 受限 bash 的子命令白名单）。
+
+        **空串 = 一个工具都没有**；`"builtin"` = 内置全量（`read/edit/writ/bash/repl`）。
+        """
 
     def names(self) -> list[str]: ...
     def tool_specs(self) -> list[dict[str, Any]]:
@@ -402,7 +405,7 @@ class Session:
         """这条会话落不落盘（= Rust `Session::is_durable`）。"""
 
     def tools(self, tools: Registry) -> None:
-        """换工具集（= Rust `Session::tools`）：之后的回合用这套。"""
+        """换工具集（= Rust `Session::tools`）：之后的回合用这套（`pie.Registry()` = 无工具）。"""
     def set_tools(self, tools: Registry) -> None:
         """旧名（= `tools(..)`）。"""
 
@@ -437,7 +440,7 @@ class Session:
 
     def turn(
         self,
-        input: str,
+        input: str | Sequence[Mapping[str, Any]],
         on_event: Callable[[TurnEvent | SessionEvent], None] | None = ...,
         max_steps: int | None = ...,
         stream: bool | None = ...,
@@ -450,11 +453,14 @@ class Session:
         要 await 用 `aturn`。后五个都是**按次**的执行旋钮（不写回配置）：`reasoning_effort`
         = 本回合的思考深度（`None` = 用配置里的；`"none"` = 关闭思考），`response_format` =
         `None` / `"text"`（不发该字段）或 `"json_object"`（要求合法 JSON 输出——⚠ 还得自己在
-        prompt 里交代）。"""
+        prompt 里交代）。
+
+        `input` 也收一批消息（`[{role, content}, …]`）：**开头的 `system` 就是发出去那条**
+        （照抄，不拼记忆 / 运行时状态）= 改提示词。"""
 
     def aturn(
         self,
-        input: str,
+        input: str | Sequence[Mapping[str, Any]],
         max_steps: int | None = ...,
         stream: bool | None = ...,
         parallel_tools: bool | None = ...,
@@ -467,12 +473,23 @@ class Session:
         `task.cancel()` / `session.stop()` 都能真停住（前者靠 Python 侧 glue 桥到 `stop()`）。
         """
 
+    def retry(self) -> str:
+        """重试**上一回合**（上一轮以错误收场时用）：不新增提问，拿同一份历史再问一次。
+
+        历史里没有用户输入 → 返回空串（什么也没做）。**阻塞**（同 `turn`）。
+        """
+
+    def thinking_levels(self) -> list[str]:
+        """`/thinking` 的候选档位：服务端给了 `effort.supported_levels` 用它，
+        否则回退本地四档（`none` / `low` / `high` / `max`）。**只是候选**，不做校验。
+        """
+
     def events(self) -> AsyncIterator[TurnEvent | SessionEvent]:
         """本回合的事件流（按回合：先 `aturn` 再 `async for`）。"""
 
     def turn_future(
         self,
-        input: str,
+        input: str | Sequence[Mapping[str, Any]],
         sink: Callable[[dict[str, Any] | None], None],
         max_steps: int | None = ...,
         stream: bool | None = ...,
@@ -574,7 +591,9 @@ class Chat:
         """
     def max_steps(self, n: int) -> Chat:
         """每步的步数上限（= Rust `Chat::max_steps`）。"""
-    def tools(self, tools: str | Registry) -> Chat:
+    def tools(self, tools: str | Registry | None = ...) -> Chat:
+        """**从这一步起**换工具集。`None` / `""` = 无工具；`"builtin"` = 内置全量；
+        `"read,ls"` = 按 `--tools` 说明；`pie.Registry` = 整张表。"""
         """**从这一步起**换工具集（= Rust `Chat::tools`）：`"read,ls"` 或一张 `pie.Registry`。
 
         不消耗回合：`p.chat(a).tools("read").chat(b)` —— `a` 用 `Pie` 的默认，`b` 用 `read`。
@@ -596,7 +615,12 @@ class Pie:
     def __init__(self, config: Config | None = ...) -> None: ...
     def model(self, id: str) -> Pie: ...
     def reasoning_effort(self, level: str) -> Pie: ...
-    def tools(self, tools: str | Registry) -> Pie: ...
+    def tools(self, tools: str | Registry | None = ...) -> Pie: ...
+    def temperature(self, value: float) -> Pie:
+        """采样温度（这个 `Pie` 之后的每次请求都用；`None` = 后端默认）。"""
+    def max_tokens(self, n: int) -> Pie:
+        """输出上限（= 请求体的 `max_tokens`，按次覆盖 `reserved_tokens`）。"""
+
     def fork(self, mode: str | None = ..., brief: str | None = ...) -> Pie: ...
     def steps(self) -> int: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
@@ -879,7 +903,7 @@ class Batch:
         """每条一条受管子会话（落 `<父>/children/<id>/`；懒建）。"""
     def inherit(self) -> Batch: ...
     def brief(self, text: str) -> Batch: ...
-    def tools(self, tools: str | Registry) -> Batch: ...
+    def tools(self, tools: str | Registry | None = ...) -> Batch: ...
     def max_steps(self, n: int) -> Batch: ...
 
     # ---- 阶段 ----
@@ -947,15 +971,36 @@ class Judgement:
     def to_dict(self) -> dict[str, Any]: ...
 
 class LlmOptions:
-    """一次调用的按次参数（= Rust `pie::LlmOptions`）；`None` = 跟随 `Pie` 的默认。"""
+    """一次调用的按次参数（= Rust `pie::LlmOptions`，**值类型**）。
 
-    def __init__(self) -> None: ...
-    def model(self, id: str) -> "LlmOptions": ...
-    def temperature(self, value: float) -> "LlmOptions": ...
-    def max_tokens(self, n: int) -> "LlmOptions": ...
-    def reasoning_effort(self, level: str) -> "LlmOptions": ...
-    def response_format(self, kind: str) -> "LlmOptions":
-        """`"json"` / `"json_object"` = 要 JSON 格式；`"text"` = 默认。"""
+    **构造时一次给全**（Rust 那边是结构体字面量，这里是关键字实参），之后只读 ——
+    不做链式 setter（那等于再造一个 builder）。`None` = 跟随 `Pie` / 配置。
+
+    ```python
+    opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")
+    out = await p.llm("给这段打标", opts)
+    ```
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str | None = ...,
+        temperature: float | None = ...,
+        max_tokens: int | None = ...,
+        reasoning_effort: str | None = ...,
+        response_format: Literal["text", "json_object"] | None = ...,
+    ) -> None: ...
+    @property
+    def model(self) -> str | None: ...
+    @property
+    def temperature(self) -> float | None: ...
+    @property
+    def max_tokens(self) -> int | None: ...
+    @property
+    def reasoning_effort(self) -> str | None: ...
+    @property
+    def response_format(self) -> Literal["text", "json_object"] | None: ...
 
 
 class Completion:

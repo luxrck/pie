@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（五）（Python 绑定对齐 Rust；`tools` 的空/不给分开）
+
+审了一遍绑定与 Rust 的公开面（`Pie` / `Chat` / `Batch` / `Session`），并按用户的两个口径改：
+
+- **`tools()` 的语义**：`None` / `""` = **一个工具都没有**；`"builtin"` = 内置全量；不给 = 全量。
+  之前 `tools_from_spec(Some(""))` 与 `None` 一样走全量，反直觉。`pie.Registry()` 一直是空表（无工具）。
+  Python 侧 `Pie.tools` / `Chat.tools` / `Batch.tools` 统一收 `None | "" | "builtin" | spec | Registry`。
+- **修一个真坑**：`p.tools(..)` 之前只在**建会话时**读 `resolved_tools()` → 对**已有**会话静默无效
+  （`p.clone().tools("read").chat(..)` 请求里还是旧的那套）。现在 `Inner::turn` 每回合把默认工具集同步进
+  会话（与模型同步同一个理由），`Chat::tools` 那一步同时改会话与 `Pie` 默认（否则「从这一步起」活不过一回合）。
+- **绑定补齐**：`Pie.temperature` / `Pie.max_tokens` / `Session.retry` / `Session.thinking_levels`；
+  `Session.turn` / `aturn` / `turn_future` 的 `input` 也吃消息列表（= Rust `aturn_messages`）。
+- **`pie.LlmOptions` 改成值类型**：关键字实参构造 + 只读属性，删掉 5 个链式 setter
+  （Rust 那边明确「不给链式 setter，那就是第二个 builder」）。
+- 文档：`docs/python-bindings.md` 加一节「与 Rust 面的对齐」，写清**故意不绑**的三项
+  （`Pie.summary` / `models` / `balance`）与两处**命名漂移**（`stop` = `cancel`、`set_tools` = `tools`）。
+
+验证：`cargo test` 532 lib（新增 `pie_tools_apply_to_an_existing_session`）+ 5 bin + 13 doc；fmt 干净；
+绑定 `pytest` 89 例（新增 5：tools 的 None/""/builtin/Registry、`Pie.temperature/max_tokens` 真进请求体、
+`Session.aturn` 吃消息列表、`thinking_levels` 回退四档、`LlmOptions` 拒未知 `response_format`）。
+
 ## 2026-11-29（四）（entry 扁平化：`system` / `usage` / `compaction_event` 升成一等类型）
 
 用户拍板：“缩减层级：`custom(system)` → `system`、`custom(usage)` → `usage`。”落地：
