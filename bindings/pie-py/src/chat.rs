@@ -11,7 +11,8 @@ use pie::Pie;
 
 /// 一步（`chat` / `then` / `until` / `max_turns` / `tools` / `on_turn`）。
 enum Step {
-    Text(String),
+    /// 一条或多条消息（`chat("…")` 或 `chat([{role, content}, …])`）。
+    Messages(Vec<pie::llm::Message>),
     Then(Py<PyAny>),
     MaxTurns(usize),
     OnTurn(Py<PyAny>),
@@ -24,7 +25,7 @@ impl Step {
     /// 复制一步（`Py<PyAny>` 要显式 `clone_ref`，所以得拿着 GIL）。
     fn dup(&self, py: Python<'_>) -> Self {
         match self {
-            Step::Text(t) => Step::Text(t.clone()),
+            Step::Messages(msgs) => Step::Messages(msgs.clone()),
             Step::MaxTurns(n) => Step::MaxTurns(*n),
             Step::MaxSteps(n) => Step::MaxSteps(*n),
             Step::ParallelTools(on) => Step::ParallelTools(*on),
@@ -72,8 +73,8 @@ impl PyChat {
     }
 
     /// 追加一句（给 `PyPie.chat(..)` 用：那里拿不到 `PyRefMut`）。
-    pub fn chain_chat(mut self, text: String) -> Self {
-        self.steps.push(Step::Text(text));
+    pub fn chain_messages(mut self, messages: Vec<pie::llm::Message>) -> Self {
+        self.steps.push(Step::Messages(messages));
         self
     }
 
@@ -86,7 +87,7 @@ impl PyChat {
             ));
         };
         let mut chat = match first {
-            Step::Text(t) => self.pie.chat(t),
+            Step::Messages(msgs) => self.pie.chat(msgs),
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "第一步必须是 chat(..)",
@@ -95,7 +96,7 @@ impl PyChat {
         };
         for step in steps {
             chat = match step {
-                Step::Text(t) => chat.chat(t),
+                Step::Messages(msgs) => chat.chat(msgs),
                 Step::MaxTurns(n) => chat.max_turns(n),
                 Step::MaxSteps(n) => chat.max_steps(n),
                 Step::ParallelTools(on) => chat.parallel_tools(on),
@@ -141,10 +142,18 @@ impl PyChat {
 
 #[pymethods]
 impl PyChat {
-    /// 再说一句（静态文本）。返回自身 → 可链。
-    fn chat(mut slf: PyRefMut<'_, Self>, text: String) -> PyRefMut<'_, Self> {
-        slf.steps.push(Step::Text(text));
-        slf
+    /// 再说一句（或一批消息）。返回自身 → 可链。
+    ///
+    /// `chat("…")`、`chat([{"role": "user", "content": "…"}, …])`；
+    /// **开头的 `system` 消息换掉 system prompt 的基础层**（= 改提示词的唯一入口），
+    /// 其余层（AGENTS.md / 记忆 / 运行时状态）照旧拼。
+    fn chat<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let msgs = crate::batch::messages_from_py(value)?;
+        slf.steps.push(Step::Messages(msgs));
+        Ok(slf)
     }
 
     /// 入队**一段策略**（= Rust `Chat::then`）：回调 `(index, stage_index, answer, messages)`，

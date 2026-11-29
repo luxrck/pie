@@ -6011,11 +6011,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-brief-sha-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let base = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap();
         let brief = Brief::new("规则：场景必须含失败模式");
         let (url, _seen) = seq_endpoint(&["R0"]);
         let pie = pie_at(&url, &dir)

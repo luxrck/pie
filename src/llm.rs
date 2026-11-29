@@ -2228,7 +2228,7 @@ mod tests {
         );
         let base = fake_sse_endpoint(body);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut client = sse_client(&base);
+        let client = sse_client(&base);
         let models = rt.block_on(client.fetch_models()).unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "m1");

@@ -173,10 +173,14 @@ impl PyPie {
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
     ///
     /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积），`p.clone()` 是同一段对话的另一个入口。
-    /// 想串成一条链：`await p.chat("a").chat("b")`；要收敛/循环用
-    /// `await p.chat("…").until(lambda t: …).max_turns(6)`（`until` = 重复最后一步到成立）。
-    fn chat(&self, text: String) -> PyChat {
-        PyChat::new(self.inner.clone()).chain_chat(text)
+    /// 想串成一条链：`await p.chat("a").chat("b")`；要循环用
+    /// `await p.chat("…").then(lambda …).max_turns(6)`（`then` 返回 `None` = 收工）。
+    ///
+    /// `messages` 也收一批消息：**开头的 `system` 换掉 system prompt 的基础层**
+    /// （= 改提示词的唯一入口），其余层（`AGENTS.md` / 记忆 / 运行时状态）照旧拼。
+    fn chat(&self, messages: &Bound<'_, PyAny>) -> PyResult<PyChat> {
+        let msgs = messages_from_py(messages)?;
+        Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
     }
 
     /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
@@ -818,8 +822,8 @@ impl PyJudgement {
 ///
 /// 返回 `Err(String)` 而不是 `PyErr`：“评分表不合法”是**调用方的输入问题**，按契约要进
 /// `Judgement.error`（不抛异常），否则 rewardkit criterion 会因一条错 rubric 整份崩掉。
-/// `llm(messages, ..)` 的入参：`str`（一条 user 消息）或 `[{role, content}, …]`。
-fn messages_from_py(value: &Bound<'_, PyAny>) -> PyResult<Vec<pie::llm::Message>> {
+/// `llm(messages, ..)` / `chat(..)` 的入参：`str`（一条 user 消息）或 `[{role, content}, …]`。
+pub(crate) fn messages_from_py(value: &Bound<'_, PyAny>) -> PyResult<Vec<pie::llm::Message>> {
     if let Ok(text) = value.extract::<String>() {
         return Ok(vec![pie::llm::Message::user(text)]);
     }

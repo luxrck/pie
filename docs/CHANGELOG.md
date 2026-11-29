@@ -2,6 +2,25 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-11-29（三）（改 system prompt 的唯一入口 = `chat(messages)` 开头的 `system`）
+
+用户拍板：“我需要可以修改 system_prompt，但没必要加两个接口（`.system_prompt` / `.append_system_prompt`），
+`Pie::chat(messages)` 就很合适。”落地：
+
+- **`chat(messages)` 开头的 `system` 换掉 system prompt 的「基础层」**（= `SYSTEM.md` / 内置
+  `prompts/system.md` 那一层）。`AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态**照旧拼** ——
+  那些不是人设，是 agent 能干活的前提（cwd、项目规则、压缩恢复说明）。多条按 `\n\n` 合；
+  **中段**（非开头）的 `system` 仍是普通消息，不换提示词。
+- **覆盖落成 `custom{system}`（last-wins）**：`-r` 载入、`/clear`、`rebuild_log`（压实）都认它。
+  不落这一条的话，用户注入的角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
+  值没变就不重写 → 不搅服务端前缀缓存。
+- 优先级：会话覆盖 > `Config.system_prompt`（进程级默认） > 内置 `prompts/system.md`。
+  `Config.system_prompt` / `append_system_prompt` 仍是 `#[serde(skip)]` 的运行时字段（写不进 `config.toml`）。
+- 绑定：`Pie.chat` / `Chat.chat` 都收 `str | [{role, content}, …]`（以前只收 `str`）。
+
+验证：`cargo test` 530 lib + 5 bin + 13 doc（新增 3 条：基础层被替换 / 中段 system 不换 / 覆盖跨
+`save`+`load` 存活）；绑定 `pytest` 84 例（新增一条按请求体断言 system 被换、其余层仍在）。
+
 ## 2026-11-29（二）（SDK 收敛：删 `Llm` / tape / cache，`Chat::then` 收 async 闭包）
 
 用户拍板：“tape/cache 全删”、“`Pie::llm()` 删了，方法并入 `Pie::chat(..)`”、

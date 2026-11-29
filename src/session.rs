@@ -125,6 +125,9 @@ const MAX_DOCUMENT_PARTS: usize = 20;
 const META_FILE: &str = "meta.json";
 const MESSAGES_FILE: &str = "messages.jsonl";
 
+/// `custom` 条目的类型：system prompt 基础层覆盖（`{"text": …}`，last-wins）。
+const SYSTEM_CUSTOM: &str = "system";
+
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
@@ -144,10 +147,6 @@ pub struct Session {
     pub llm: LlmClient,
     /// 工具集（`--tools` 裁剪过的注册表就从这里进来）。
     pub registry: Registry,
-    /// 模型调用的**中间层**（`None` = 直连）：SDK 用它做 tape 回放 / 本地缓存。
-    ///
-    /// 放这儿而不是塞进 `LlmClient`：它不在 `crate::llm` 的职责里（那边只管一次真请求），
-    /// 而「读回一份结果」需要 SDK 那套指纹与存储约定。
     /// 会话级工具状态（同一 Session 的所有工具调用共享；`repl` 的 IPython 子进程就挂这儿）。
     ///
     /// 类型住 `tools`（不搬过来）：它是 [`ToolCtx`] 的一部分（工具调用的第三个参数里就带着它），
@@ -170,6 +169,13 @@ pub struct Session {
     /// 压缩不改历史，而是落一条 `compaction` 条目（下次投影时生效）→ "视图第几条" 对
     /// "日志哪条 entry" 的翻译表见 [`Session::ids`]。
     pub messages: Vec<Message>,
+    /// **system prompt 基础层的覆盖**：`chat(messages)` 里带 `system` 消息时设（见
+    /// [`Session::push_messages`]）。`Some` = 这几行顶替 `SYSTEM.md` / 内置提示词（**只是第 1 层**，
+    /// `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态照旧拼）。
+    ///
+    /// 落成 `custom{system}`（last-wins）：`-r` 载入、`/clear`、压缩压实都认它 —— 否则用户注入的
+    /// 角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
+    system_override: Option<String>,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
     pub log: crate::entry::Log,
     /// 已经落盘的 entry 条数（只追加的游标）。
@@ -721,6 +727,9 @@ impl Session {
         session.ids = ids;
         // 工具 / 扩展状态：从 `custom` 条目重放（repl 追加聚合、`tool:*` 覆盖）
         session.replay_custom();
+        // system prompt 的基础层覆盖也是 `custom` 条目（`system`）：`messages[0]` 是 `Session::at`
+        // 按配置拼的，这里重放完再按覆盖值重建一次（否则注入过的角色提示就丢了）。
+        session.refresh_system_prompt();
         Ok(session)
     }
 
@@ -759,13 +768,58 @@ impl Session {
     }
 
     /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会动标题与轮数（`synthetic` 不算）。
+    ///
+    /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 的基础层**
+    /// （见 [`Session::set_system_override`]）—— 它就是「改提示词」的唯一入口：
+    /// `p.chat(Prompt::system_user("你是评审", "看这段"))`。
+    /// 多条就按 `\n\n` 合成一份；中段（非开头）的 `system` 仍按普通消息入历史。
     fn push_messages(&mut self, messages: Vec<Message>) {
-        for m in messages {
+        let mut rest = messages.into_iter().peekable();
+        let mut system: Vec<String> = Vec::new();
+        while rest.peek().is_some_and(|m| m.role == "system") {
+            let text = rest.next().map(|m| m.content_text()).unwrap_or_default();
+            if !text.trim().is_empty() {
+                system.push(text);
+            }
+        }
+        if !system.is_empty() {
+            self.set_system_override(system.join("\n\n"));
+        }
+        for m in rest {
             if m.role == "user" && !m.synthetic {
                 self.take_title(&m.content_text());
                 self.turn_count += 1;
             }
             self.push_message(m);
+        }
+    }
+
+    /// 换掉 system prompt 的**基础层**（`SYSTEM.md` / 内置提示词那一层）。
+    ///
+    /// 只换第 1 层：`AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态照旧拼 —— 因为那些
+    /// 不是「人设」，是 agent 能干活的前提（cwd、项目规则、压缩恢复说明）。
+    ///
+    /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
+    /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
+    fn set_system_override(&mut self, text: String) {
+        if self.system_override.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.system_override = Some(text.clone());
+        self.refresh_system_prompt();
+        self.log_append(crate::entry::Entry::Custom {
+            base: crate::entry::Base::new("", None),
+            custom_type: SYSTEM_CUSTOM.to_string(),
+            data: serde_json::json!({ "text": text }),
+        });
+    }
+
+    /// 按当前配置 + `system_override` 重拼 `messages[0]`（建会话 / `-r` / `/clear` / 换提示词都用它）。
+    fn refresh_system_prompt(&mut self) {
+        let message = system_message(&self.config, self.system_override.as_deref());
+        match self.messages.first_mut() {
+            Some(first) => *first = message,
+            None => self.messages.push(message),
         }
     }
 
@@ -2208,6 +2262,13 @@ impl Session {
         }
         // 累计用量与压缩流水（也是日志里的 `custom` 条目）—— 压实后必须一起重建，
         // 否则 `usage` 回到 0、`/clear` 的窗口块从列表里消失。
+        if let Some(text) = &self.system_override {
+            let _ = log.push(crate::entry::Entry::Custom {
+                base: crate::entry::Base::new("", None),
+                custom_type: SYSTEM_CUSTOM.to_string(),
+                data: serde_json::json!({ "text": text }),
+            });
+        }
         if let Ok(usage) = serde_json::to_value(&self.usage) {
             let _ = log.push(crate::entry::Entry::Custom {
                 base: crate::entry::Base::new("", None),
@@ -2445,6 +2506,12 @@ impl Session {
                     .insert(format!("tool:{owner}"), data.clone());
             } else if custom_type == "usage" {
                 self.usage = serde_json::from_value(data.clone()).unwrap_or_default();
+            } else if custom_type == SYSTEM_CUSTOM {
+                self.system_override = data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| data.as_str())
+                    .map(str::to_string);
             } else if custom_type == "compaction_event" {
                 if let Ok(event) =
                     serde_json::from_value::<crate::event::CompactEvent>(data.clone())
@@ -2653,11 +2720,7 @@ impl Session {
         self.push_compaction_ops(ops);
         // `/clear` 的特性（兜底没有）：system prompt 顺便重建一次（记忆变化要反映进来；
         // cwd 那节每轮也会被 `refresh_runtime_state` 重拼）
-        self.messages[0] = Message::system(config::build_system_prompt(
-            &self.config,
-            self.config.system_prompt.as_deref(),
-            &self.config.append_system_prompt,
-        ));
+        self.refresh_system_prompt();
         Ok(self.windows.len())
     }
 
@@ -2771,7 +2834,8 @@ impl Session {
             registry,
             state: state.clone(),
             compaction_events: Vec::new(),
-            messages: vec![system_message(config)],
+            messages: vec![system_message(config, None)],
+            system_override: None,
             log: crate::entry::Log {
                 header: crate::entry::Header::new(
                     name_hint,
@@ -2952,10 +3016,10 @@ impl FileEntry {
 }
 
 /// 当前配置拼出来的 system prompt（载入时用它替换历史里那份旧 prompt）。
-fn system_message(config: &Config) -> Message {
+fn system_message(config: &Config, system_override: Option<&str>) -> Message {
     Message::system(config::build_system_prompt(
         config,
-        config.system_prompt.as_deref(),
+        system_override.or(config.system_prompt.as_deref()),
         &config.append_system_prompt,
     ))
 }
@@ -3130,6 +3194,86 @@ mod tests {
         assert!(err.to_string().contains("ephemeral"), "{err}");
 
         assert!(!s.path.exists(), "一圈下来不该在盘上留下任何东西");
+    }
+
+    // ---------------------------------------------------------------- system prompt 的改法
+
+    /// `chat(messages)` 开头的 `system` = **换掉基础层**（不是又一条历史消息）：
+    /// 多条按 `\n\n` 合；`AGENTS.md` / 记忆 / 运行时状态那些层照旧拼。
+    #[test]
+    fn leading_system_messages_replace_the_base_prompt_layer() {
+        let mut s = session();
+        assert!(
+            s.messages[0].content_text().contains("你是 pie"),
+            "默认用内置基础提示"
+        );
+
+        s.push_messages(vec![
+            Message::system("你是严格的代码评审"),
+            Message::system("只输出 JSON"),
+            Message::user("看这段"),
+        ]);
+
+        let text = s.messages[0].content_text();
+        assert!(
+            text.starts_with("你是严格的代码评审\n\n只输出 JSON"),
+            "多条 system 按 \\n\\n 合成基础层：{text}"
+        );
+        assert!(!text.contains("你是 pie"), "基础层被换掉了：{text}");
+        assert!(
+            text.contains(config::RUNTIME_STATE_HEADING),
+            "其余层照旧拼（运行时状态永远在最后）：{text}"
+        );
+        assert_eq!(s.messages.len(), 2, "system 不额外入历史：system + user");
+        assert_eq!(s.messages[1].role, "user");
+        assert_eq!(s.title.as_deref(), Some("看这段"), "标题照旧从 user 取");
+    }
+
+    /// 中段（非开头）的 `system` 仍是普通消息，不换提示词。
+    #[test]
+    fn a_system_message_in_the_middle_stays_an_ordinary_message() {
+        let mut s = session();
+        s.push_messages(vec![
+            Message::user("a"),
+            Message::system("补充一句"),
+            Message::user("b"),
+        ]);
+        assert!(
+            s.messages[0].content_text().contains("你是 pie"),
+            "基础层没动"
+        );
+        assert_eq!(s.messages.len(), 4, "system + 三条历史");
+        assert_eq!(s.messages[2].role, "system");
+        assert_eq!(s.messages[2].content_text(), "补充一句");
+    }
+
+    /// 覆盖要落盘（`custom{system}`，last-wins）：`-r` 之后还在 —— 否则注入的角色提示
+    /// 会在恢复会话时静默消失。
+    #[test]
+    fn system_override_survives_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("pie-sys-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config {
+            storage: crate::config::Storage::at(&dir),
+            ..Config::default()
+        };
+        let path = dir.join("s");
+        let mut s = Session::at(path.clone(), &config, llm(), registry());
+        s.push_messages(vec![
+            Message::system("你是严格的代码评审"),
+            Message::user("hi"),
+        ]);
+        s.save().expect("save");
+
+        let loaded = Session::load(&path, &config, llm(), registry()).expect("load");
+        let text = loaded.messages[0].content_text();
+        assert!(
+            text.starts_with("你是严格的代码评审"),
+            "载入后还是它：{text}"
+        );
+        assert!(!text.contains("你是 pie"), "没被配置重建冲掉：{text}");
+        assert_eq!(loaded.messages.len(), 2, "历史里不会多出第二条 system");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---------------------------------------------------------------- 一批工具的并发/串行

@@ -560,7 +560,12 @@ class Chat:
     ```
     """
 
-    def chat(self, text: str) -> Chat: ...
+    def chat(self, text: str | Sequence[Mapping[str, Any]]) -> Chat:
+        """再说一句（`str`）或一批消息（`[{role, content}, …]`）。
+
+        列表**开头**的 `system` 消息换掉 system prompt 的**基础层**（= 改提示词的唯一入口）；
+        `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态那些层照旧拼。
+        """
     def then(self, f: Callable[[int, int, str, list[dict[str, Any]]], str | None]) -> Chat:
         """入队**一段策略**：`f(index, stage_index, answer, messages)` 返回一句 `str` 就注入成下一条
         user 消息继续跑，返回 `None` = 这一段结束。
@@ -602,7 +607,8 @@ class Pie:
         —— 同 `p.brief(..)`；同步场景用模块级 `pie.run(..)`）。
         """
     def brief(self, max_chars: int) -> Coroutine[Any, Any, str]: ...
-    def chat(self, text: str) -> "Chat": ...
+    def chat(self, text: str | Sequence[Mapping[str, Any]]) -> "Chat":
+        """开一条对话（`str` 或一批消息，见 `Chat.chat`；开头的 `system` 换基础提示）。"""
     def spawn(self, items: Sequence[Any], id: str | None = ...) -> "Batch":
         """扇出一批子任务（= Rust `Pie::spawn`）：每条一条**受管子会话**，返回的**就是 `Batch`**。
 
