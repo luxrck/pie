@@ -80,13 +80,15 @@ async def main() -> None:
     # 链式设定：工具集先定下来（主链要 read/edit/writ 写 scenes.jsonl；扇出那边会用空表盖掉）。
     p = pie.Pie().tools("read,edit,writ,bash").open(ROOT)
 
-    # ① 一条对话把「种子 → 场景」推到收敛：`.until()` 会重复最后一步，所以必须给 max_turns
+    # ① 一条对话把「种子 → 场景」推到收敛：`then` 是一段策略（返回 str 就再跑一轮，None = 收工）
     base = len(read_scenes())
 
-    def converged(last: str) -> bool:
-        return len(read_scenes()) - base < 3 and "已无新增" in last
+    async def next_round(index: int, stage_index: int, answer: str, messages):
+        if len(read_scenes()) - base >= 3 or "已无新增" in answer:
+            return None
+        return EXPAND.format(root=ROOT)
 
-    out = await p.chat(EXPAND.format(root=ROOT)).until(converged).max_turns(ROUNDS)
+    out = await p.chat(EXPAND.format(root=ROOT)).then(next_round).max_turns(ROUNDS)
     p.save()  # `chat()` 不自动落盘：存一份才能回看（`pie -s runs/scenes-v3/.pie_session`）
     print(f"场景 {len(read_scenes())} 个（扩充 {len(out['texts'])} 轮）")
 

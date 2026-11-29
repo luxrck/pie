@@ -235,7 +235,7 @@ struct Inner {
     session: Arc<Mutex<Slot>>,
     /// **懒建计划**：`Some` = 这条子句柄还没建会话，第一次 `lease()`（= 第一次 `chat`）时按它建。
     ///
-    /// 为什么懒：`p.spawn(..)` 给每条 item 一个子句柄，但很多 item 只调 `p.llm()`
+    /// 为什么懒：`p.spawn(..)` 给每条 item 一个子句柄，但很多 item 只调 `p.llm(..)`
     /// （一次模型调用，不需要会话）—— 提前 fork 会给它们白造 1000 条空会话（还落盘）。
     pending: Option<ForkPlan>,
     /// **停这一支**的信号（`Pie::cancel()`）：`p.cancel()` 之后
@@ -4203,7 +4203,7 @@ impl Pie {
 
     /// **扇出**：每条 item 一条**受管子会话**（= `batch` + `policy.fork`），默认并发 8。
     ///
-    /// 会话是**懒建**的：只调 `p.llm()` 的 item 根本不会建会话（不装 system prompt、不落盘）；
+    /// 会话是**懒建**的：只调 `p.llm(..)` 的 item 根本不会建会话（不装 system prompt、不落盘）；
     /// 一旦 `chat`，会话落在 `<父会话>/children/<id>/`（父有落点才算），跑完把
     /// `session_dir/steps/usage/brief` 写回 [`Sample`]。
     pub fn spawn<T: Send + 'static>(&self, src: impl Source<T>) -> Batch<T> {

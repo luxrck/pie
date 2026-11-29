@@ -554,7 +554,9 @@ class Chat:
 
     ```python
     out = await p.chat("a").chat("b")                      # 两个回合
-    out = await p.chat("扩场景").until(lambda t: "已无新增" in t).max_turns(6)   # until = 重复最后一步
+    out = await p.chat("扩场景").then(                     # then = 一段策略（返回 str 继续 / None 收工）
+        lambda i, si, answer, msgs: None if "已无新增" in answer else "再扩一轮"
+    ).max_turns(6)
     ```
     """
 
@@ -828,8 +830,6 @@ class Stats:
     calls: int
     tokens_prompt: int
     tokens_completion: int
-    cache_hits: int
-    tape_hits: int
     elapsed: float
     failures: list[tuple[str, str]]
     """失败清单 `[(id, 说明)]`（最多 20 条，与核心库同口径）。"""
@@ -841,7 +841,7 @@ class Batch:
     ```python
     rows = await (
         pie.Pie().batch("units.jsonl", id="id").concurrency(8)
-         .map(lambda p, s: p.llm().json(prompt(s)))
+         .map(lambda p, s: p.llm(prompt(s)))
          .write_jsonl("tasks.jsonl")
     )
     async for sample in p.batch("units.jsonl", id="id").map(fn):

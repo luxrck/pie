@@ -260,10 +260,16 @@ tail = 5
 let p = pie::Pie::new()?.open(Path::new("runs/scenes-v3"))?;  // workspace = 该目录（会话落 `<ws>/.pie_session/`）
 // `open` = 有就接上、没就开；断言状态用 `load`（必须已有）/ `at`（必须没有）
 
-// ① 一条主线，跑到收敛
+// ① 一条主线，跑到收敛（`then` = 一段策略：返回 Some 就再跑一轮，返回 None 就收工）
 p.chat("先读 seeds.jsonl 和 notes.md")
- .repeat_until("再扩充 3~5 个场景；重复的先合并；最后更新 notes.md")
- .until(|last| last.contains("已无新增"))
+ .chat("再扩充 3~5 个场景；重复的先合并；最后更新 notes.md")
+ .then(|_, r| async move {
+     if r.answer.contains("已无新增") {
+         None
+     } else {
+         Some("再扩充 3~5 个场景；没有新增就回答「已无新增」".to_string())
+     }
+ })
  .max_turns(6)
  .await?;
 
