@@ -146,14 +146,17 @@ impl SystemPrompt {
     }
 
     /// 换一节：有就替换，没有就追加（`verbatim` 时**什么都不做**，整份照抄的语义不能被改写）。
-    pub fn set(&mut self, name: &'static str, text: impl Into<String>) {
+    ///
+    /// `name` 收 `Into<String>`：回放日志里的 **section patch** 时名子是 `String`（见 `Entry::System`）。
+    pub fn set(&mut self, name: impl Into<String>, text: impl Into<String>) {
         let Self::Built(sections) = self else {
             return;
         };
+        let name = name.into();
         let text = text.into();
-        match sections.iter_mut().find(|(n, _)| n == name) {
+        match sections.iter_mut().find(|(n, _)| n == &name) {
             Some(slot) => slot.1 = text,
-            None => sections.push((name.to_string(), text)),
+            None => sections.push((name, text)),
         }
     }
 

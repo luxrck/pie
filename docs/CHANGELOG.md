@@ -137,6 +137,8 @@
   （与 `source` / `compaction` / `thought_ms` 同一类），所以请求体逐字没变。
   形状是**数组** `[{"name","text"}…]` 而不是 pi 那种 JSON object：顺序是语义（`preamble` 必须
   最前），数组把顺序写进类型，不依赖 serde 的 `preserve_order` 特性。
+- **`Entry::System` 是增量 patch**（对齐 pi 的 `diffSystemPromptSections`）：只在提示词真变了时写，
+  且**只写变了的节**（`/cd` → 只写 `runtime`）。回放按 `name` 折叠到配置基线之上；压实写全量当新基线。
 - **`Entry::System` 改形状**：`{ verbatim: bool, sections: Vec<Section> }`（原来是 `{ text }`）。
   `verbatim: true` = `chat(messages)` 给的整份照抄（只带一个 `preamble` 节）；
   `verbatim: false` = 分层拼出来的快照（`/cd`、`/clear`、`-r` 按配置重建时写，**只在真变了时写**）。
