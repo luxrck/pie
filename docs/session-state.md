@@ -13,7 +13,7 @@
 | `files` 表落 `meta` | **运行时缓存、不落盘**；首次用图时 `GET /files` 对一次账。上传名必须是 `img-<hash><ext>`（服务端要靠名字反解回 hash） |
 | `context/` / `windows/` 的会话内修剪 | **不做**（用户：别管磁盘） |
 | 删父会话时级联删子 | **不做**（父删了子留成孤儿；`sessions --all` 能看到） |
-| `files gc` | **删掉**（引用索引已无人维护，留着会误删）→ `files rm <id> [--all]` |
+| `files gc` | **删掉**（引用索引已无人维护，留着会误删）→ `files rm <id>`（只看云端） |
 | subagent 嵌在 `agents/<tool>/` 下 | **平级**（`meta.parent`）+ `-l`/`-r` 过滤 + `-s` 显式打开即接管 |
 | 工具 state 的三条通道 | Rust：`ToolCtx.state` 的类型；Python：`S` 作**第一个位置参数** + `S.state`（调用返回时提交）；Shell：stdin `{"args","state"}` 进 / `header! { "state": … }` 出 |
 
@@ -56,7 +56,8 @@
 | `sessions/<id>/context/` | 会话 | 删会话目录即回收（**不再有引用扫描**） |
 | `sessions/<id>/windows/` | 会话 | 同上（今天它**根本没人回收**，是永久泄漏） |
 | `sessions/<id>/state/` | 会话 | 同上 |
-| `files/` | 全局 | `pie files rm <id>`（人工，见 §6） |
+| `sessions/<id>/files/` | 会话 | 同上（附件副本，跟会话一起被删） |
+| `files/` | 全局 | 只剩「没有会话语境的兜底」（ephemeral / 单测），没人回收 |
 | `state/<tool>/` | 进程 / 工具 | 人工（可丢弃的缓存） |
 
 ### 1.1 为什么 `files/` 留全局、`context/`+`windows/` 进会话
@@ -96,7 +97,7 @@
 | `windows` | **留** | `load` 要据此重建窗口摘要 —— 会话自举所需 |
 | `usage` | **留** | `/stat`、压缩水位提示 |
 | `title` | **留** | TUI / `sessions -l` |
-| `cwd` | **留** | `resume` 的「同 cwd 优先」 |
+| `cwd` | **留** | `resume` 的第一级匹配依据（同 cwd → 同 workspace 之内 → 新建） |
 | 压缩计数（新，替代 `compaction_events`） | **留** | 三个 `usize`，见 §5 |
 | `repl_blocks` | **搬** → `state/repl_blocks.json` | 生产者是 `repl` 工具、消费者是 prompt 构造；它本来就在 `SessionState` 槽里，落盘只是特例 |
 | `files` | **搬** → `state/images.json` | 见 §4.2 |
@@ -171,8 +172,7 @@ pub trait Persisted {
 | `file_id` + `base_url` + `key_fp` + `expires_at` | `entry_is_usable` → `ensure_image_file` | 上传缓存（服务端**不**去重，同一张图传两次得两个 id） |
 | `file_id` | `invalidate_file`（`downgrade_file_blocks` 调） | 400 之后标失效，同图重传 |
 | `calls` + `local` | **`tui::repl::Repl::from_messages`** | `-r` 后把 repl 出的图配回那次调用（画布回放的唯一线索） |
-| `local` | `files list` | 展示 |
-| `file_id` | `file_id_index` → `files list --all` | 标注「哪个会话记的」 |
+| `file_id` | `file_id_index` → `files list` | 标注「哪个会话记的」 |
 | `size`/`mime`/`src`/`expires_at` | `files list` | 展示 |
 
 **只写不读的死字段（搬的时候删掉）**：`hash_id`（与 map key 重复）、`filename`、`uploaded_at`。

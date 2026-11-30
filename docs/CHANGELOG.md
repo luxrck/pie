@@ -2,6 +2,132 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-01（插件交附件只剩头区一个键：`attachments`，在投递现场解析）
+
+拍板：**不再有 header → `Attachment` 的转换函数**。`Attachment::images_from_headers` 整个删掉 ——
+插件（`*.sh` / `*.py`）根本不该认识 `tools::Attachment` 这个类型，它们只会输出文本。
+头区里那个键由**投递它的人**读：`Session::settle_output`。
+
+- 头区键从 `image` 改成 **`attachments`**（路径 / 路径数组 / `{"path": …, "purpose": …}`），
+  与 `state` 同款：**宿主消费的键** —— `header::take` 读出来就摘掉，模型看不到那行 JSON
+  （以前 `image` 会留在正文里）。
+- 解析住 `settle_output`（`session.rs`，只内联约一周），直接复用已有的两张表：
+  `config::mime_of_ext`（删掉了手写的 png/jpg 那六个分支）+ `config::doc_kind`（Parsed / Data）。
+  于是**文档也通了**：插件能在头区交出 pdf / docx / xlsx / epub —— 而 `purpose` 不用工具选：
+  `off`（**花钱开关**）挡住，表格 / 电子书固定 `user_data`，其余听 `[files] purpose`，
+  与 `read` 同一套判断（以前要为此给 `ToolCtx` 加 `FilesConfig`，现在不用）。
+- 两个后端因此**各退一步**：`shplugin` / `pyplugin` 删除 `Attachment` 的 import 与那三行调用，
+  `ToolOutput.attachments` 只有内置工具（`read` / `repl`）造。`shplugin` 里手写的 `state` 提取
+  （filter + retain）也缩成了 `header::take(&mut headers, "state").pop()`。
+- `settle_output` 签名变 `&mut ToolOutput`（要在 `to_text()` 之前摘键），测试里那六处跟着改。
+- `examples/computer_use.py` 的截图改走 `attachments`；`docs/extension.md`（插件契约）、
+  `docs/sh-plugins.md`、`docs/internals.md` 三处同步。
+
+以前想做而没做的两件事，现在也顺手解了：插件交文档（上面）与「两套处理逻辑」里 `state` 那半块。
+
+## 2026-11-30（工作区模型照 Codex 重做：`-w` 显式 / markers 可配 / 提示词分层）
+
+拍板：cwd 是「我站在哪」（= 进程 cwd，**不再有 `--cwd`**），项目根是「项目在哪」（`-w` 或自动找），
+提示词按**层**取。参考 Codex 的 `project_root_markers` + 「root → cwd 逐层」模型：
+
+- **`-w/--workspace DIR`**：显式项目根（相对路径按 cwd 解析，不存在的目录直接报错），进 `apply_overrides`；
+  设了 `Config.workspace_explicit = true`（`/cd` 就不再重找）。
+- **`--cwd` 移除**：cwd 永远是 `$PWD`。留一个 hidden `--cwd` 只为报一句人话
+  （「工具目录 = $PWD；项目根用 -w，数据根用 PIE_HOME / -c」），退出码 2。
+  连带影响：数据根不再跟着 `--cwd` 走（要搬家用 `PIE_HOME=<dir>`）。
+- **`project_root_markers`（配置项，默认 `[".git"]`）**：从 cwd 往上找最近的含任一标记的目录；
+  空数组 = 关掉自动查找。**`.pie` 从此不再是边界**（它是数据根标记 —— 让它兼任，`~/.pie` 存在时
+  home 下任何项目都会把 `~/MEMORY.md` / `~/AGENTS.md` 当项目文件注入）。要老行为就写回 `[".git", ".pie"]`。
+- **提示词分层**（`config::prompt_layers`）：层 = `workspace → … → cwd`（含两端、按路径去重；
+  workspace 不是 cwd 祖先时就是两层）。`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），
+  `AGENTS.md` **逐层叠加**（根在前，多层时每层加 `## 项目说明（路径）`）。全局记忆永远注入。
+- **cwd 层只给 CLI**（`Config.prompt_cwd`，`#[serde(skip)]`）：SDK 不设 —— `Pie::at(ws)` 不该被调用方的
+  进程 cwd 影响；`Pie::at/load` 顺手置 `workspace_explicit = true`。
+- **`/cd` 重算并重拼**（`Session::resync_after_cd`）：cwd 层换新目录，项目根没被显式指定就按新 cwd 重找，
+  然后 `refresh_system_prompt()`（`system_override` 存在时不动）；Notice 里直接列出新的项目根与提示词层。
+- `Storage::project_root_at` / `project_boundary_at` 退场 → `config::project_root_at(from, markers)`
+  （纯函数）+ `default_project_root_markers()`；`judge.rs` 的 `judge.md` 改成「先 cwd 再项目根」。
+- `-r` 的第二级直接用 `config.workspace`（`None` = 只按 cwd 精确匹配），`open_session` 少一个 `boundary` 参数。
+- 行为变化（对用户可感）：① 没 `.git` 的目录里项目提示词只从 cwd 取，不再继承 `~/MEMORY.md`；
+  ② `-r` 在没 `.git` 的目录里只认 cwd 完全相同的会话；③ `pie --cwd X` 直接报错。
+
+## 2026-11-30（`-r` 的阶梯：同 cwd → 同 workspace → 新建，不再回退「全局最新」）
+
+拍板：`pie -r` 的语义是「接着**上次**聊」，范围**不出项目**。三级阶梯：
+
+1. `cwd` **完全相等**的会话里取 mtime 最新；
+2. 没有 → **同一个 workspace（项目根）之内**的（cwd 落在它之下，含子目录）里取最新；
+3. 还没有 → **没找到**，新建会话（不再拿全局 mtime 最新那个凑数 —— 那是别的项目的对话）。
+
+第二级的「之内」按**路径分量**比较（`Path::starts_with`：`/w/proj3` 不算 `/w/proj` 的子目录）；
+子会话（header 有 `parent`）三级都不参与。
+
+- `cli::latest_session(sessions, cwd, workspace)`：新增 `workspace` 参数；收集时顺手读一次 `session_cwd` 供两级复用。
+- ⚠ 第二级只在**找到 `.git` / `.pie` 边界**时生效：`config.workspace` 没边界时等于 cwd（提示词要个能取文件的根），
+  拿它当“项目之内”会退化成「整棵目录树下最新」。所以 `main` 另算一份 `storage.project_boundary_at(cwd)`
+  传给 `open_session`，`None` = 跳过第二级。
+- `open_session` 的 warn 换文案：`<sessions>/ 里没有 <cwd>（或项目根 <ws> 之内）的历史会话…`。
+- 测试改为 `session::tests::resume_ladder_cwd_then_workspace_then_none`：覆盖三级 + 分量边界 + 同 cwd 取最新。
+- `cwd` 取不到（`current_dir()` 失败）时只剩二级；`workspace` 也没有 → 直接新建。
+
+## 2026-11-30（Python 工具能交图了：头区 `image` 一条路走到底）
+
+之前只有 `*.sh` 插件能靠头区 `image=` 交图，Python 工具交不出附件（`into_result` 里 `attachments`
+写死空）。现在这条解析抽成一处、三方共用。
+
+- `Attachment::images_from_headers(headers, owner)`（`tools.rs`）：头区 `image`（字符串或数组）→
+  `Attachment::Image`，认不出扩展名 / 文件不在 → 只告警跳过。`shplugin` 的内联那段改调它；
+  `pyplugin::Reply::into_result` 也调（`owner` = 工具名）。
+- 于是 Python 工具返回 `{"header": {"image": "/tmp/x.jpg"}}` 就把图交给了 pie：
+  副本落 `<会话>/files/`（与上传解耦）、上传 / 内联按 `[files] api` / `image_fallback`。与 sh 插件同款，
+  **不新增 DSL 键**。
+- `examples/computer_use.py`：`SCREENSHOT` 不再自己拼数据根 / 算 hash / chmod —— 截图写临时文件，
+  路径进头区 `image`（多张给数组）；`_pie_root` / `_files_dir` / `_stash_shot` 的落盘逻辑全删，
+  工具也不再需要 `S`（没有会话身份要传了）。
+
+## 2026-11-30（附件副本与上传解绑：没开 Files API 也落 `<会话>/files/`）
+
+拍板：**副本 ≠ 上传**。`files.api` / `image_fallback` 只管「模型能不能看到」，会话里的原件不该因此消失。
+
+- `Session::store_copy(data, ext)`：附件副本的**唯一落盘入口**（内容寻址、会话目录；ephemeral 会话
+  回落全局池 `files/`，与 `repl` 图副本 / TUI 剪贴板同一条兜底）。
+- `ensure_file` 从「先看 `files.api`，关就直接 `None`」改成「**先落副本**，关了再 `None`」；
+  `settle_output` 的图片分支去掉 `files.api &&` 短路（不再因为没开 API 就跳过 `ensure_file`）。
+  于是：`files.api = false` 时图 / 文档**不再上传，但会话里有原件**；上传失败时副本同样在。
+- 行为变化：以前关掉这两个开关时磁盘上一份副本都没有（`read` 读的仍是源文件，工具自造的临时文件
+  就没有任何持久副本）；现在 `durable` 会话总有 `<会话>/files/file-<hash><ext>`。
+- 测试改：`ensure_image_file_is_none_when_disabled` 从「不落副本」改成「不传、但会话副本照落、
+  全局池不写」。
+
+## 2026-11-30（删 `Tool.wants_s`：判据回到注解本身）
+
+拍板：`+@tool` 产出的 `Tool` 不应该带「这个 handler 要不要 `S`」这个开关字段 —— 它只是一个从注解
+推出来的缓存，还让作者能手写（`examples/computer_use.py` 就这样绕过注解、自己 `Tool(..., wants_s=True)`）。
+
+- `pie.Tool` 回到四个字段（`name` / `description` / `parameters` / `handler`）。
+- 判据只剩一条：**第一个位置参数标注成 `SessionProxy`**（`pie._tool._wants_proxy`，`get_type_hints`
+  解掉字符串注解；不缓存 —— 算一次约 13µs，而一次工具调用是毫秒级，不值得为它多一层状态）。
+  `@tool` 靠它把参数挡在 schema 外，宿主靠它决定调用约定（`handler(S, **kwargs)`），
+  绑定的 `Registry.register` 靠它拒收。
+- **写法不变**：插件仍写 `def f(S: SessionProxy, a, b)`， `S` 仍住第一位（放错位置 / 忘标注
+  仍在 `import` 期报 `TypeError`）；没有新增参数、没有改名。
+
+## 2026-11-30（`pie files` 只看云端；本地副本归会话所有）
+
+拍板：**`pie files` 只从云端（Files API）找，不看本地**。理由：本地副本从上一版起长在会话目录里
+（`<会话>/files/`），归会话所有（删会话即回收），再给一条「按 id 删全局副本」的路只会把两种所有制搞混。
+
+- `pie files list`：直接 `GET /files`（`files_remote_list`），**`--all` flag 删掉**。离线 / 没配 key
+  时列不出任何东西；本地到底有没有副本要看会话目录。
+- `pie files rm <id>`：只删云端（按文件名反查 `file-<hash>.<ext>`），**`--all` flag 删掉** ——
+  原来那个「默认只删本地」的无害模式没了。⚠ 删云端会让引用它的历史图在下一次 400 后降级成占位文本（不变）。
+- 连坐删掉四样死代码：`collect_files`（`main.rs`，list/rm 的本地扫描，两个消费者都没了）、
+  `FileEntry.local`（构造了就没人读，docstring 写的 `files list` 消费者早已不存在）、
+  `Session::migrate_image_copies`（存在唯一目的是让本地副本名与服务端老件 `img-…` 对上，`local` 一删即失去意义）
+  及其测试。`Storage::store` 的 `Blob` 分支改用 `Storage::session_files`（`files/` 这层目录名只留一处定义）。
+- 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
+- `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
+
 ## 2026-11-29（八）（`Pie::send`：agent ↔ agent 递话；`Inbox` 一批消息；进程内路由）
 
 接上一条的 `Inbox`：现在**发得出去**了（进程内，仍然没有 socket / 文件 / daemon）。

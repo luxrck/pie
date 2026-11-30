@@ -18,7 +18,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 - `pie "任务"` —— **一次性**（子 agent）：答案走 stdout，不落盘、不写会话。
 - `echo "任务" | pie` —— 非终端下从 stdin 读任务（同一次性）。
 - `pie -s <id|路径> "任务"` —— 在指定会话上跑一轮（不存在则新建），跑完落盘。
-- `pie -r "任务"` —— 同上，会话取**最近**那个（同工作目录优先；没有历史就照常新开一个）。
+- `pie -r "任务"` —— 同上，会话取**上次**那条：先找 cwd 完全相同的，再找同一个项目根（workspace）之内的，都没有就新开一个（跨处接旧会话用 `-s`）。
 
 **子命令**：
 
@@ -26,7 +26,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 | --- | --- |
 | `pie setup` | 补齐**数据根**（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`；`PIE_HOME` 指定的目录不存在就建出来）下缺的默认件：配置 + 全局记忆 + **默认 Python 环境**（`uv` 建 `<数据根>/envs/base`，并装上默认依赖 `ipython` / `httpx2` / `matplotlib`）；已存在不动、缺哪个装哪个，没装 uv 只告警 |
 | `pie sessions [-l N] [--all] [--json]` | 列出历史会话（默认 20 个） |
-| `pie files list [--all]` / `rm <id> [--all]` | 列出本地附件副本（图 / 文档；`--all` 列云端上传件）/ 删一份附件（`--all` 连云端那份一起删） |
+| `pie files list` / `rm <id>` | **只看云端**：列出 / 删掉本账号的 Files API 上传件（`rm` 之后引用它的历史图会降级成占位文本）。本地副本跟会话目录走（`<会话>/files/`），这个子命令既列不到也不删它 |
 | `pie files upload <路径> [--mime <类型>] [--purpose <用途>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录；`read` 读图 / 读文档那条路上传时自动完成）。`--purpose` 取 `user_data` / `text_recognition` / `rich_layout_recognition`，缺省时 PDF / Word / PowerPoint 听配置 `[files] purpose`、其余一律 `user_data` |
 
 **选项**（都只作用于本次运行，不写回配置）：
@@ -41,7 +41,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 | `--no-stream` | 强制非流式（一次性 `complete`） |
 | `--auto-compact-threshold <N>` | 服务端上报的上下文超过该值即自动压缩 |
 | `--timeout-seconds` / `--max-retries` / `--max-retry-delay-seconds` | 「等不到数据」的秒数上限（建连 / 响应头 / 流式数据块间隔，**不是**总时长） / 重试次数 / 重试等待上限 |
-| `--cwd <目录>` | 工具的工作目录（默认当前目录）——数据根与配置路径也跟着它算（`setup` 落点同样） |
+| `-w, --workspace <目录>` | 指定**项目根**（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 从这儿取，`-r` 的「同项目」也按它）。不给就自动从 cwd 往上找 `project_root_markers`（默认 `[".git"]`）。**不**影响数据根 |
 | `--tools <名单>` | 限制可用工具，如 `read,ls,grep`（内置名 `read/edit/writ/bash/repl` 启用对应工具；其余名字先跟用 Python 写的工具对，对不上当 shell 子命令白名单）。**空串 = 一个工具都没有**；`builtin` = 内置全量；不给 = 全量 |
 | `--system-prompt <文本或路径>` / `--append-system-prompt <…>` | 替换基础提示 / 追加到 system prompt（可重复） |
 | `--mode <text\|json\|transcript>` | 一次性模式的输出格式（默认 `text`） |
@@ -373,6 +373,17 @@ VIRTUAL_ENV=~/.pie/envs/base .venv/bin/maturin develop
 - abi3 下 `-i` / `--interpreter` 已经**不必给**（它只用来定 ABI 校验用的解释器，产物名不变）。
 - 输出的 wheel 装法：`uv pip install --python ~/.pie/envs/base/bin/python dist/pie-*.whl`。
 - `cargo build` 直接编 cdylib 会报一堆 Python 符号 undefined —— 一律走 `maturin`。
+
+## 提示词从哪儿取
+
+`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 按**层**取，层 = `项目根 → … → cwd`（含两端，按路径去重）：
+
+- **项目根**：`-w/--workspace` 显式给；不给就从 cwd 往上找最近的含 `project_root_markers`
+  （默认 `[".git"]`，可配成 `[".git", "Cargo.toml"]` 之类；空数组 = 不自动找）的目录。**没有就是没有**，
+  不会拿 cwd 兜底，也不认 `.pie`（那是数据根标记）。
+- **cwd 层**：就是进程 cwd（`$PWD`），只有 CLI 有（SDK 的库语义不受调用方 cwd 影响）。
+- 取法：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖）；`AGENTS.md` **逐层叠加**（根在前）；
+  全局记忆 `<数据根>/memory.md` 永远注入。`/cd` 之后按新 cwd 重算并重拼（项目根没显式给就一起重找）。
 
 ## 更多
 

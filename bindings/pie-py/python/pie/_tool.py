@@ -5,6 +5,10 @@
 下划线开头的参数（注入项）不进 schema；描述取 `description` → docstring 首行 → 函数名。
 三种写法都行：`@tool`（裸用）/ `@tool()` / `@tool(name="…", description="…")`。
 
+注入项都**不**进 schema：下划线开头的普通参数（`_hdc` / `_instance` …，由宿主或
+`[tools.<名字>]` 配置塞进来），以及标注成 [`SessionProxy`] 的**第一个位置参数** `S`（会话代理）。
+标注本身就是判据 —— 没有另外的开关字段（曾有 `Tool.wants_s`，2026-11-30 删）。
+
 `async def` 也**能**装饰：`pyplugin` 宿主有后台 loop，会跑协程（同步 handler 仍走线程池）。
 **绑定**跑不了协程，所以它那边的 `Registry.register(...)` 会在注册那一步拦。
 """
@@ -33,11 +37,37 @@ class SessionProxy:
         return "ok"
     ```
 
-    ⚠ 它只用来**标注**：真正传进来的是宿主那边的代理对象（带 `state` / `cancel()` 等方法），
-    这个类本身不会被实例化。
+    ⚠ 它只用来**标注**（同时让这个参数不进 schema）：真正传进来的是宿主那边的代理对象
+    （带 `state` / `cancel()` 等方法），这个类本身不会被实例化。
 
     ⚠ `import` 期（模块加载时）拿不到会话 —— 只有一次工具调用的**期间** `S` 才有内容。
     """
+
+
+def _wants_proxy(fn) -> bool:
+    """第一个位置参数标注成 `SessionProxy` 吗（宿主 / 绑定据此决定要不要递 `S`）。
+
+    判据只有注解这一条：`@tool` 靠它把参数挡在 schema 外，宿主靠它决定调用约定 ——
+    `Tool` 上没有开关字段（曾有 `wants_s`，2026-11-30 删）。
+
+    不缓存：单次算下来约 13µs，而一次工具调用本身就是毫秒级（多一层缓存不如少一层状态）。
+    """
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):  # 拿不到签名（C 实现 / 内建）→ 就当不要
+        return False
+    if not params or params[0].kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return False
+    first = params[0]
+    try:
+        anno = get_type_hints(fn).get(first.name, first.annotation)
+    except Exception:  # 解不开（环形引用 / 怪注解）→ 用原始注解
+        anno = first.annotation
+    # 字符串也算：`from __future__ import annotations` 下没解开的形态
+    return anno is SessionProxy or anno == "SessionProxy"
 
 
 
@@ -52,9 +82,6 @@ class Tool:
     #: 返回 `str`（原样当工具输出）或 `dict`（`{"body", "header", "state"}` —— 结构化结果，
     #: 头区由宿主渲染）。见 `docs/extension.md`「工具返回值」。
     handler: Callable[..., str | dict[str, Any]]
-    #: 这个工具要会话代理（`S`）作第一个位置参数 —— 宿主据此决定调用 `handler(S, **kw)` 还是
-    #: `handler(**kw)`。老插件不声明就照旧（**零改动**）。
-    wants_s: bool = False
 
     def definition(self) -> dict[str, Any]:
         """OpenAI 线上形状的工具定义（与 `Registry.tool_specs()` 里那条同形）。"""
@@ -131,30 +158,26 @@ def tool(
             hints = {}
         props: dict[str, Any] = {}
         required: list[str] = []
-        wants_s = False
-        first_positional: str | None = None
-        for pname, param in sig.parameters.items():
-            if param.kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            ) and first_positional is None:
-                first_positional = pname
-            anno_of = hints.get(pname, param.annotation)
-            if anno_of is SessionProxy:
-                # 会话代理：**必须是第一个位置参数**（宿主按位置递），且不进 schema
-                if pname != first_positional:
+        for index, (pname, param) in enumerate(sig.parameters.items(), 1):
+            if hints.get(pname, param.annotation) is SessionProxy:
+                # 宿主是**按位置**递代理的（`handler(proxy, **kwargs)`，与事件回调 `fn(S, event)` 同形）
+                # → 它必须就是签名的第一个参数。写错位置在这里就报，别拖到第一次调用。
+                positional = param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+                if index != 1 or not positional:
                     raise TypeError(
-                        f"{fn.__name__}: 会话代理必须是第一个位置参数（现在它在第 "
-                        f"{list(sig.parameters).index(pname) + 1} 位）"
+                        f"{fn.__name__}: 会话代理（`S: SessionProxy`）必须是第一个位置参数"
+                        f"（现在它在第 {index} 位）"
                     )
-                wants_s = True
-                continue
+                continue  # 不进 schema：它由宿主注入，不是模型给的
+            if pname in ("self", "cls") or pname.startswith("_"):
+                continue  # 下划线开头的参数是注入项，不进 schema
             if pname == "S":
                 raise TypeError(
                     f"{fn.__name__}: 参数 S 要标注成 `S: SessionProxy`（它由宿主注入，不是模型给的）"
                 )
-            if pname in ("self", "cls") or pname.startswith("_"):
-                continue  # 下划线开头的参数是注入项，不进 schema
             if parameters and pname in parameters:
                 schema = parameters[pname]
             else:
@@ -173,7 +196,6 @@ def tool(
             description=desc,
             parameters={"type": "object", "properties": props, "required": required},
             handler=fn,
-            wants_s=wants_s,
         )
 
     return decorate(direct) if direct is not None else decorate

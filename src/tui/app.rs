@@ -1111,8 +1111,8 @@ impl App {
 
     /// `/cd <路径>`：切工作目录（进程级 `set_current_dir`）。
     ///
-    /// 数据目录**不动**（启动时定死）。项目提示词（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md`）也不跟着切：
-    /// 工作区是**启动时**解析出来的（`config.workspace`），要换就重启 `pie`。
+    /// 数据目录**不动**（启动时定死）。提示词层**跟着切**：cwd 层 = 新目录；项目根在
+    /// 没被 `-w` / `Pie::at` 显式指定时，也按新 cwd 往上重找（`project_root_markers`，默认 `.git`）。
     ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
     /// 由 `Session::aturn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
@@ -1131,20 +1131,34 @@ impl App {
             return;
         }
         let cwd = std::env::current_dir().unwrap_or(target);
-        let mut text = format!(
-            "已切换工作目录：{}（项目提示词 / MEMORY.md 仍按启动时的工作区 {}；重启 `pie` 才会换）",
-            cwd.display(),
-            self.storage.project_root_at(&cwd).display()
-        );
         // 数据根**不动**（启动时定死）。但新目录若带 `.pie/`，用户很可能以为切过去了 → 说明白。
+        let mut tail = String::new();
         let local = cwd.join(".pie");
         if local.is_dir() && local != self.storage.root {
-            text.push_str(&format!(
-                "（数据目录不变，仍用 {}；这个目录有 .pie/，重启 `pie` 才会用它）",
+            tail.push_str(&format!(
+                "；数据目录不变，仍用 {}（这个目录有 .pie/，重启 `pie` 才会用它）",
                 self.storage.root.display()
             ));
         }
-        self.cells.push(Cell::Notice(text));
+        // 提示词层按新 cwd 重算（项目根没显式指定时一起重找），并把结果说给用户看
+        self.with_session_mut("切工作目录", |s| {
+            s.resync_after_cd();
+            let ws = s
+                .config
+                .workspace
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "（无项目根，只按 cwd）".to_string());
+            let layers: Vec<String> = crate::config::prompt_layers(&s.config)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            format!(
+                "已切换工作目录：{}；项目根：{ws}；提示词层：{}{tail}",
+                cwd.display(),
+                layers.join(" → ")
+            )
+        });
         // `@` 补全的索引与补全会话都是按旧 cwd 建的 → 作废，下次用会在新目录重建
         self.file_index = None;
         self.path_session = None;
@@ -1536,7 +1550,9 @@ impl App {
     /// 纯文本不走这里 —— 终端自己的粘贴键（`⌘V` / `Ctrl+Shift+V`）经 bracketed paste
     /// 直接进输入框，见 `on_terminal_event` 的 `Event::Paste`。
     fn paste_clipboard(&mut self) {
-        match clipboard::paste_image(&self.storage) {
+        // 副本跟会话走：拿当前会话目录（锁被占就回落到全局池，不值得为粘贴阻塞）
+        let session_dir = self.session.try_lock().ok().map(|s| s.path.clone());
+        match clipboard::paste_image(&self.storage, session_dir.as_deref()) {
             Some(path) => {
                 self.input.insert(&path);
                 self.push_notice("已插入图片路径（回车即 read 它）");

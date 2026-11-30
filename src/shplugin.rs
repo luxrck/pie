@@ -53,8 +53,8 @@ use serde_json::{Value, json};
 use crate::cancel::CANCEL_TEXT;
 use crate::config::Config;
 use crate::tools::{
-    Attachment, CallFn, Ended, Limits, Registry, Status, ToolBody, ToolCtx, ToolError, ToolOutput,
-    ToolResult, valid_tool_name,
+    CallFn, Ended, Limits, Registry, Status, ToolBody, ToolCtx, ToolError, ToolOutput, ToolResult,
+    valid_tool_name,
 };
 
 /// 默认超时（秒）：`# schema!` 里没写 `timeout_seconds` 就用它。
@@ -395,75 +395,23 @@ async fn run(script: &Script, args: Value, ctx: ToolCtx) -> ToolResult {
     match ended {
         // stderr 已由 `collect` 并进 output（Unix `dup2`；Windows 两根读完拼接）。
         Ended::Done { output, code } => {
-            // 头区里的 `image`（字符串或数组）→ 送给模型的图：与 `read` 读到图同一条投递路
-            // （`Session::settle_output` 上传 → `file_id` 挂进这条 tool 消息）。脚本因此不需要
-            // 知道 Files API 存在，模型也不必再 `read` 一遍截图。
-            let (headers, body) = crate::header::split_header_body(&output);
-            // `state` 是**宿主消费的键**：取出来存进会话，再从正文里摘掉 —— 它不是给模型看的
-            // （工具的内部记账），留在头区模型每轮都会读到一遍。
-            let mut headers = headers;
-            let state_values: Vec<Value> = headers
-                .iter()
-                .filter(|(key, _)| key == "state")
-                .map(|(_, value)| value.clone())
-                .collect();
-            headers.retain(|(key, _)| key != "state");
-            if let Some(last) = state_values.last() {
-                ctx.state.tool_states().commit(&script.name, last.clone());
+            let (mut headers, body) = crate::header::split_header_body(&output);
+            // `state` 是**宿主消费的键**：取出来存进会话，同时从头区摘掉 —— 它不是给模型看的
+            // （工具的内部记账），留在头区模型每轮都会读到一遍。多个就给最后一个（后写的赢）。
+            if let Some(state) = crate::header::take(&mut headers, "state").pop() {
+                ctx.state.tool_states().commit(&script.name, state);
             }
-            let mut attachments = Vec::new();
-            for (_, value) in headers.iter().filter(|(key, _)| key == "image") {
-                let paths: Vec<&str> = match value {
-                    Value::String(path) => vec![path.as_str()],
-                    Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-                    _ => Vec::new(),
-                };
-                for path in paths {
-                    let path = Path::new(path);
-                    let mime = match path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("png") => "image/png",
-                        Some("jpg" | "jpeg") => "image/jpeg",
-                        Some("gif") => "image/gif",
-                        Some("webp") => "image/webp",
-                        Some("bmp") => "image/bmp",
-                        _ => {
-                            crate::log::warn(format!(
-                                "[shplugin] {}: image={} 不是认识的图片扩展名，不附",
-                                script.name,
-                                path.display()
-                            ));
-                            continue;
-                        }
-                    };
-                    match std::fs::metadata(path) {
-                        Ok(meta) if meta.is_file() => attachments.push(Attachment::Image {
-                            path: path.to_path_buf(),
-                            mime: mime.to_string(),
-                            size: meta.len(),
-                            dim: None,
-                        }),
-                        _ => crate::log::warn(format!(
-                            "[shplugin] {}: image={} 文件不在，不附",
-                            script.name,
-                            path.display()
-                        )),
-                    }
-                }
-            }
+            // 头区里的 `attachments` 这里**不用管**：脚本只负责把路径交出来，
+            // `Session::settle_output` 投递前自己摘、自己解析成附件（与 `read` 同一条投递路）。
             Ok(ToolOutput {
                 headers,
                 body: ToolBody::fit(&ctx, body, limits),
-                attachments,
                 status: if code == 0 {
                     Status::Success
                 } else {
                     Status::Failed
                 },
+                ..ToolOutput::text("")
             })
         }
         Ended::TimedOut { output, secs } => {
@@ -803,23 +751,21 @@ mod tests {
         assert_eq!(quiet.status, Status::Failed);
     }
 
-    /// 首行头区的 `image=<路径>` → `Attachment::Image`（与 `read` 读到图同一条投递路：
-    /// `Session::settle_output` 上传后把 `file_id` 挂进 tool 消息，模型不必再 `read` 一遍）。
-    /// 不是图片扩展名 / 文件不在的只告警跳过；声明行本身仍留在正文里（模型看得到路径）。
+    /// 头区里的 `attachments`（这一段只管到 dispatch）：脚本交出来的路径**原样留在头区**，
+    /// 由 `Session::settle_output` 投递前摘走、解析成附件（与 `read` 同一条投递路）——
+    /// 所以这里既不该造附件，也不该把键摘掉。路径 / 路径数组 / 对象三种写法在 `settle_output` 的用例里。
     #[tokio::test]
-    async fn image_in_the_header_becomes_an_attachment() {
-        let fixture = Fixture::new("image");
+    async fn attachments_in_the_header_pass_through_to_the_session() {
+        let fixture = Fixture::new("attachments");
         let png = fixture.dir.join("shot.png");
         std::fs::write(&png, b"fake-png").unwrap();
-        let missing = fixture.dir.join("missing.png");
-        // 头区是 `header! { … }` 块（纯 JSON），`image` 可以是字符串或数组。
+        // 头区是 `header! { … }` 块（纯 JSON）：`attachments` 给路径数组。
         fixture.script(
             "shot.sh",
             &format!(
-                "#!/bin/sh\n# schema! {{\n#   \"description\": \"截图\"\n# }}\nprintf 'header! {{ \"shot\": \"%s\", \"image\": [\"%s\", \"%s\"] }}\\n\\n正文\\n' '{}' '{}' '{}'\n",
+                "#!/bin/sh\n# schema! {{\n#   \"description\": \"截图\"\n# }}\nprintf 'header! {{ \"shot\": \"%s\", \"attachments\": [\"%s\"] }}\\n\\n正文\\n' '{}' '{}'\n",
                 png.display(),
-                png.display(),
-                missing.display()
+                png.display()
             ),
         );
         let out = fixture
@@ -828,33 +774,17 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            out.attachments.len(),
-            1,
-            "不存在的图不附：{:?}",
+        assert!(
+            out.attachments.is_empty(),
+            "附件不在这层造：{:?}",
             out.attachments
         );
-        match &out.attachments[0] {
-            Attachment::Image {
-                path,
-                mime,
-                size,
-                dim,
-            } => {
-                assert_eq!(path, &png);
-                assert_eq!(mime, "image/png");
-                assert_eq!(*size, 8);
-                assert_eq!(*dim, None, "shplugin 不做魔数嗅探：没有尺寸可给");
-            }
-            other => panic!("该是 Model：{other:?}"),
-        }
-        // 头区原样保留（`shot` 与 `image` 都在），正文只剩「正文」
         let text = out.to_text();
-        assert!(text.contains("\"shot\""), "{text}");
-        assert!(text.contains("\"image\""), "{text}");
-        assert!(text.ends_with("正文\n"), "{text}");
         let (headers, body) = crate::header::split_header_body(&text);
-        assert!(headers.iter().any(|(k, _)| k == "image"), "{text}");
+        assert!(
+            headers.iter().any(|(k, _)| k == "attachments"),
+            "路径要原样留在头区：{headers:?}"
+        );
         assert_eq!(body, "正文\n");
     }
 

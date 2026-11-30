@@ -43,38 +43,71 @@ fn session_parent(dir: &std::path::Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 目录里**最新**的会话（`-r` 无参用）：`cwd` 匹配的优先。
+/// 目录里**该给 `-r` 的那条**会话：先看 cwd，再看 workspace。
+///
+/// 阶梯（每级都只看**主会话**，即 header 里没 `parent` 的）：
+///   1. `cwd` **完全相等**的里面，取 mtime 最新的一个；
+///   2. 一个都没有 → **同一个 workspace（项目根）里**的（`cwd` 落在它之内，含子目录），取最新的；
+///      调用方**只在找到 `.git` / `.pie` 边界时**才给这个参数：没边界时 workspace 只是 cwd 的兜底，
+///      拿它当“项目之内”就等于在 `/tmp`、`~` 里接上整棵目录树下最新的会话；
+///   3. 还是没 → **没找到**（返回 `None`，调用方新建）。
+///
+/// 为什么第二级是「之**内**」而不是「完全相等」：在项目里换个子目录干活是常态，
+/// 那些会话都是同一个项目的上下文；而**项目之外**的旧对话不是「上次」，不拿来凑数
+/// （要跨项目接旧会话用 `-s`）。跨项目以前靠「全局最新」兜底，那会把别人的对话接进来。
 ///
 /// **按 `session.jsonl` 的 mtime 排**（老会话回退 `messages.jsonl`），不能按目录 mtime：
 /// 目录只在增删条目时变，改文件内容不动它 —— 那样「最近的会话」会选错。
 /// 子会话（header 里有 `parent`）不参与：它一跑就会抢走 `-r`。
 ///
 /// 这是**调用方的策略**（以前在 `Session::resume` 里），`Session` 只负责 `load(目录)`。
-pub fn latest_session(sessions: &std::path::Path, cwd: Option<&str>) -> Option<PathBuf> {
-    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(sessions)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .filter(|p| session_parent(p).is_none())
-        .filter_map(|session| {
-            let file = [crate::entry::FILE, "messages.jsonl"]
-                .iter()
-                .map(|name| session.join(name))
-                .find(|p| p.exists())?;
-            let mtime = file.metadata().ok()?.modified().ok()?;
-            Some((mtime, session))
-        })
-        .collect();
+pub fn latest_session(
+    sessions: &std::path::Path,
+    cwd: Option<&str>,
+    workspace: Option<&str>,
+) -> Option<PathBuf> {
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf, Option<String>)> =
+        std::fs::read_dir(sessions)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter(|p| session_parent(p).is_none())
+            .filter_map(|session| {
+                let file = [crate::entry::FILE, "messages.jsonl"]
+                    .iter()
+                    .map(|name| session.join(name))
+                    .find(|p| p.exists())?;
+                let mtime = file.metadata().ok()?.modified().ok()?;
+                // cwd 顺手读好（下面两级都要用，别每次重读 header）
+                let cwd = session_cwd(&session);
+                Some((mtime, session, cwd))
+            })
+            .collect();
     dirs.sort_by_key(|f| std::cmp::Reverse(f.0)); // mtime 降序
+    let newest_where = |want: &dyn Fn(&str) -> bool| {
+        dirs.iter()
+            .find(|(_, _, c)| c.as_deref().is_some_and(want))
+            .map(|(_, p, _)| p.clone())
+    };
+    // 一级：同一个 cwd
     if let Some(cwd) = cwd
-        && let Some((_, path)) = dirs
-            .iter()
-            .find(|(_, p)| session_cwd(p).as_deref() == Some(cwd))
+        && let Some(path) = newest_where(&|c| c == cwd)
     {
-        return Some(path.clone());
+        return Some(path);
     }
-    dirs.first().map(|(_, p)| p.clone())
+    // 二级：同一个项目根（cwd 在它之内，**按路径分量**算：`/a/bc` 不算 `/a/b` 的子目录）
+    if let Some(ws) = workspace
+        && let Some(path) = newest_where(&|c| under(c, ws))
+    {
+        return Some(path);
+    }
+    None
+}
+
+/// `cwd` 是否落在 `workspace` 里（分量级：`/a/bc` **不**算 `/a/b` 的子目录）。
+fn under(cwd: &str, workspace: &str) -> bool {
+    std::path::Path::new(cwd).starts_with(workspace)
 }
 
 /// 会话的工作目录：**先看 header**（新格式），老会话回退 `meta.json`。

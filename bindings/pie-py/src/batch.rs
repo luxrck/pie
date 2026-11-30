@@ -471,7 +471,8 @@ impl PyPie {
     /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` 都用它）。
     ///
     /// - `p.tools()` / `p.tools(None)` / `p.tools("")` → **一个工具都没有**；
-    /// - `p.tools("builtin")` → 内置全量（`read/edit/writ/bash/repl` + 已加载的插件工具）；
+    /// - `p.tools("builtin")` → 内置全量（`read/edit/writ/bash` + 已加载的插件工具；**不含 `repl`**）；
+    ///   要 `repl` 就写全：`p.tools("read,edit,writ,bash,repl")`；
     /// - `p.tools("read,ls,grep")` → 按 `--tools` 说明裁（`ls`/`grep` 当 shell 白名单）；
     /// - `p.tools(registry)` → 整张表（唯一能带自定义 Python 工具的入口）。
     #[pyo3(signature = (tools=None))]

@@ -207,7 +207,7 @@ fn format_reply(
         .filter_map(|s| std::fs::read(s).ok())
         .filter_map(|data| {
             match ctx.storage.store(
-                None,
+                ctx.session_dir.as_deref(),
                 crate::config::StoreType::Blob {
                     data: &data,
                     ext: ".png",
@@ -673,8 +673,8 @@ while True:
         };
         assert_eq!(
             stored.parent().unwrap(),
-            tmp.join("files"),
-            "转存进 files/：{stored:?}"
+            tmp.join("session").join("files"),
+            "转存进会话的 files/：{stored:?}"
         );
         assert!(stored.to_string_lossy().ends_with(".png"), "{stored:?}");
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-png-bytes");

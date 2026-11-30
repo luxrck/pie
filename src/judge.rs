@@ -620,11 +620,15 @@ fn system_prompt() -> String {
         }
     }
     let storage = crate::config::Storage::from_env();
-    // 判分器的提示跟“被测 agent 的工作区”无关：它自己按 cwd 找（边界 = 最近的 `.git`/`.pie`）
+    // 判分器的提示跟“被测 agent 的 workspace”无关：它自己按 cwd 找（最近的 `.git` 标记）
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let root = storage.project_root_at(&cwd);
-    if let Some(file) = storage.prompt_file_at(&root, "judge.md") {
-        if !file.text.trim().is_empty() {
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let root = crate::config::project_root_at(&cwd, &crate::config::default_project_root_markers());
+    // cwd 最具体 → 先看它；再看项目根
+    for dir in [Some(cwd.as_path()), root.as_deref()].into_iter().flatten() {
+        if let Some(file) = storage.prompt_file_at(dir, "judge.md")
+            && !file.text.trim().is_empty()
+        {
             return file.text;
         }
     }

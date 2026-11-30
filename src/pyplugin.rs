@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 use crate::cancel::CANCEL_TEXT;
 use crate::pyhost::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::tools::{
-    CallFn, ExtensionHook, Limits, Registry, Status, ToolBody, ToolCtx, ToolError, ToolOutput,
-    ToolResult, valid_tool_name,
+    CallFn, ExtensionHook, Limits, Registry, ToolBody, ToolCtx, ToolError, ToolOutput, ToolResult,
+    valid_tool_name,
 };
 
 /// 宿主脚本正文（编译期嵌入；见该文件的协议说明）。
@@ -386,6 +386,9 @@ impl Reply {
         }
         // 与 `bash` / `repl` 同款：单元格输出一旦被消费就没了（不可再生）→ 超限把**全文**落盘、
         // 正文只留头段预览（截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；前缀取 `ctx.name`）。
+        //
+        // 头区里的 `attachments` 这里**不用管**：工具只负责把路径交出来，`Session::settle_output`
+        // 投递前自己摘出来解析（与 `*.sh` 插件、`read` 读到图同一条投递路）。
         Ok(ToolOutput {
             headers,
             body: ToolBody::fit(
@@ -396,8 +399,7 @@ impl Reply {
                     bytes: max_bytes,
                 },
             ),
-            attachments: Vec::new(),
-            status: Status::Success,
+            ..ToolOutput::text("")
         })
     }
 }
@@ -1294,6 +1296,43 @@ def structured(S: SessionProxy) -> dict:
             Some(json!({"n": 2})),
             "返回值里的 state 优先于 S.state"
         );
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    /// 头区 `attachments` → **原样透传**：工具只交路径，`Session::settle_output` 投递前才摘、
+    /// 才解析成附件（与 `*.sh` 插件、`read` 同一条投递路，不是自己往 `<会话>/files/` 写）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_python_tool_hands_paths_over_via_the_header() {
+        const TOOL: &str = r#"
+from pie import tool
+
+@tool(description="截图")
+def shot(path: str) -> dict:
+    return {"body": "截好了", "header": {"attachments": path, "actions": 1}}
+"#;
+        let Some(python) = host_python() else { return };
+        let fixture = Fixture::new("attachments", TOOL);
+        let png = fixture.dir.join("shot.png");
+        std::fs::write(&png, b"fake-png").unwrap();
+        let registry = load(Registry::empty(HashMap::new()), &fixture.config(python)).await;
+        let ctx = fixture.ctx(crate::cancel::Cancel::new());
+
+        let out = registry
+            .dispatch("shot", &json!({"path": png.display().to_string()}), ctx)
+            .await
+            .expect("shot");
+        assert!(
+            out.attachments.is_empty(),
+            "附件不在这层造：{:?}",
+            out.attachments
+        );
+        let text = out.to_text();
+        let (headers, body) = crate::header::split_header_body(&text);
+        assert!(
+            headers.iter().any(|(k, _)| k == "attachments"),
+            "路径要原样留在头区：{headers:?}"
+        );
+        assert_eq!(body, "截好了");
         let _ = std::fs::remove_dir_all(&fixture.dir);
     }
 

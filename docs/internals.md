@@ -38,7 +38,7 @@ pie/
 │   ├── dedup.rs      # 去重器（Exact / Simhash / Minhash），喂给 Batch::dedup
 │   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
-│   ├── cli.rs        # 磁盘维护：会话 / 图片 / 压缩原文的列表与 GC（`pie sessions` / `files list|gc` /
+│   ├── cli.rs        # 磁盘维护：会话 / 压缩原文的列表与 GC（`pie sessions` /
 │   │                 #   `sessions -l` 的数据源；只读磁盘，不改会话状态。TUI 与绑定同样用它）
 │   ├── context.rs    # 三级压缩 + 落盘指针 + gc + 窗口归档目录
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
@@ -154,7 +154,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **输出协议**：`header! { … }` 块（可选）+ 空行 + 正文。头区的语法与解析只有一处定义
   `src/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
   `strip_headers`）—— 它是**给模型与程序的元数据**（`lines/total/next` / `replaced` / `wrote` /
-  `saved` / `image` / `repl` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。
+  `saved` / `repl` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
+  （`state` / `attachments`）用 `header::take` 在读的那一头就摘掉 —— 它们不是给模型看的。
   **结局是结构化的**：`ToolOutput.status: Status`（`Success` / `Failed` / `Cancelled` /
   `Timeout { secs }`）→ `TurnEvent::ToolResult.status`（界面画 ✓/✗/⏹/⏱）→ tool 消息的
   `Message.status`（`-r` 回放用）。取消与超时**不再**靠「正文 == `CANCEL_TEXT`」或 `128+信号号`
@@ -210,10 +211,11 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     存在即建 —— 跨调用状态**唯一**的去处）/ `PIE_PLUGIN_DIR` / `PIE_ARG_*`。
   - **stdout = 正文**；stderr **并进正文**（`grouped` 的 `dup2`，与 bash 一致）；`status` 走结构化
     字段；超限落盘走 `ToolBody::fit`（同一份截断 / 落盘 / `saved` 规矩）。
-  - 头区的 `image`（字符串或数组）= 要送给模型的图（脚本截图**不必**让模型再 `read` 一遍）：
-    `shplugin` 把它变成 `Attachment::Model`，与 `read` 读到图走同一条投递路。
-  - **一次调用一个进程**：临时件走 `mktemp -d` / `$TMPDIR`，产物才进 `$PIE_HOME/files/`（内容寻址，
-    `files rm` 认得）；会话级的那几行走 stdin / `header! { "state": … }`，工具级缓存写 `$PIE_STATE_DIR`。
+  - 头区的 `attachments`（路径 / 路径数组 / `{"path","purpose"}`）= 要交给模型的图与文档
+    （脚本截图**不必**让模型再 `read` 一遍）：宿主消费的键，`Session::settle_output` 投递前摘走、
+    按扩展名解析成 `Attachment::{Image,File}`，与 `read` 同一条投递路。
+  - **一次调用一个进程**：临时件走 `mktemp -d` / `$TMPDIR`，产物才进**会话目录**的 `files/`（内容寻址，
+    会话删了副本跟着走）；会话级的那几行走 stdin / `header! { "state": … }`，工具级缓存写 `$PIE_STATE_DIR`。
 - **工具的会话级状态 = `meta["state"]`（扁平键）**：内置 `repl`（`{blocks, images}`）+ 插件工具
   （键 = 工具名，值是**裸 JSON**，形状由工具自己定）。三条通道：Rust 拿 `ToolCtx.state` 的类型；
   Python 工具声明 `S: SessionProxy` 作**第一个位置参数**、读写 `S.state`（调用返回时整份提交）；
@@ -240,7 +242,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （`session::ThoughtClock` 量：首个 reasoning 增量起算、首个正文增量停下）；**回放靠它还原**
   `• Thought for 3.4s` 那行——不落盘的话退出再 `-r` 就没了（非流式没有增量事件 → None）。
 - 目录分工别混：压缩原文与 `/clear` 窗口块都在**会话目录**里（`context/` / `windows/`，删会话即回收）；
-  本地图片副本在全局 `~/.pie/files/`（内容寻址，手工 `pie files rm` 删）。
+  附件副本（图 / 文档）也在会话里（`files/`，内容寻址，跟会话一起被删）；全局 `~/.pie/files/` 只剩
+  「没有会话语境的兜底」（ephemeral 会话 / 单测）。
 - **压缩水位只认服务端上报，不做 token 估算**：`maybe_compact(messages, config, reported)` 只看上一次
   `usage.prompt_tokens`（`reported` ≥ `soft_limit()` 就压，工具级 → 轮次级，各级压到不能再压）；
   `reported` 为 `None`（本次会话还没发过请求）就**不压**。**整窗口归档（`/clear`）不在自动路径里**：
@@ -279,8 +282,9 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 重试收敛成唯一驱动器 `LlmClient::with_retry(what, op, decide)` + `Retry::{Backoff, Now, Give}`；
   流式只在**还没吐过增量**时重试；400 拒 `stream_options` → 摘参数立刻重来（不占重试额度）。
   `Retry-After` 优先，夹在 `[1.0, 60.0]`。
-- 附件投递在**构造消息之前**定：`read` / shell 插件的 `image` → `Attachment::{Image,File}` →
-  `Session::settle_output` 备齐附件、`Message::user_with_attachments` 一次成型
+- 附件投递在**构造消息之前**定：`read` 直接造、插件（`*.sh` / `*.py`）从头区的 `attachments` 交 →
+  `Attachment::{Image,File}` → `Session::settle_output` 备齐附件（顺手摘掉那个键）、
+  `Message::user_with_attachments` 一次成型
   （`[{type:text}, {type:file, file_id}]` 或 `[{type:text}, {type:image_url, …}]`）。
   ⚠ **附件不挂 tool 消息**（2026-11-29 实测：tool 消息里的 `file` 块服务端只当图片，文档会被
   `uploaded for OCR and cannot be used as images` / `unsupported image` 顶回来）→ 图与文档
@@ -374,7 +378,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   每个终端事件 / 每个流式 delta / 每 66ms tick 都跑一帧，**没有 dirty 标记**（ratatui 的 diff 只省终端写入）；长会话是已知瓶颈
   （实测与三条治法、以及「改用终端 scrollback」的取舍见 `docs/CHANGELOG.md` 2026-09-28）→ 别往 `render` 里再加 O(历史) 的活。
 - lean 模式（`[tui] lean`，默认 true）只压工具活动那一行；`/help` 文案由 `palette::COMMANDS` 生成。
-- **`/cd <路径>`**（切换工作目录）：`set_current_dir` + 重解析 `config.storage`（与 CLI `--cwd` 同口径：
+- **`/cd <路径>`**（切换工作目录）：`set_current_dir` + 重算提示词层（数据根**不动**，启动时定死：
   `PIE_HOME` 优先 → 新 cwd 下的 `.pie` → `~/.pie`）+ 消息流一条 Notice + 作废 `@` 补全索引；`~` 会展开。
   ⚠ **不往会话历史里插消息**：模型看到的 cwd 来自 system prompt 末尾那节「运行时状态」
   （`config::runtime_state`，由 `Session::aturn` 每轮按 `RUNTIME_STATE_HEADING` 重拼）——
@@ -458,7 +462,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - lib（`pie`）＝ 核心层：`config` / `llm` / `tools` / `session` / `context` / `cancel` / `log`；`tui` 在 `tui` feature 后面，clap 在 `cli` feature 后面（绑定 `default-features = false` → TUI 依赖不进依赖图）。`src/lib.rs` 是唯一声明模块的地方；原独立 `loop.rs` 已并入 `Session::aturn`。
 - 内置 5 个工具：`read` / `edit` / `writ` / `bash` / `repl`。**一个工具 = 一个结构体**（字段即参数、doc 首行即 description、非 `Option` 即必填、`#[schemars(skip)]` = 私有参数），实现直接写在 `impl Tool` 的 `call` 里，模块级只留共用的 `head_prefix` / `tail_lines`（头区渲染/解析在 `header.rs`）。
-- **`repl`（2026-10-01，路线 B）**：一个**会话内持久**的 IPython——变量/import/定义跨调用保留。实现：`src/repl.rs` + 驱动 `src/repl_driver.py`（`include_str!` 嵌入，用 `InteractiveShell.run_cell`；关掉 displayhook 的 `Out[n]:` 前缀与自带 traceback，输出 = stdout/stderr + 纯文本 traceback）。**传输与进程生命周期全在 `src/pyhost.rs`**（一行一条 JSON、`id` 配对、**首行必是清单**、应答可乱序、读线程 + oneshot、懒重启、按进程组杀）——**`repl` 与 `pyplugin` 都用它**（各自的传输实现已删），将来的扩展宿主也走这条。**状态放 `Session` 上的 `state::SessionState`（`TypeId → Arc<T>` 槽，`ToolCtx.state` 下发；它同时装 `read`/`edit` 的读快照与唯一落盘条目 `ReplBlocks`）**——同一会话共享、不同会话各一份，**别放 `Registry`（会被多 session 复用 → 串台）**。取消/超时给进程组发 `SIGINT`（保状态）、宽限 3s 停不住再 `SIGKILL`；`kill_on_drop(true)` 防孤儿。空代码不启动解释器；缺 IPython 时把子进程 stderr 文本化回给模型（不崩）；超限输出走 `head_prefix` + 落盘（与 bash 同款）。`--tools` 里是内置名（默认全量含 repl；列老四件则不含）。`_python` 支持开头 `~` → $HOME。**输出头区总报解释器状态**（2026-10-03）：driver 每帧回 `state`（`{names, total, defined}`，`_namespace()` = `user_ns` 里非 `_` 开头、且不在 `user_ns_hidden` 的；`defined` = 与执行前那份的差集），`repl.rs::headers` 拼成头区的 `repl`（变量数）/ `defined`（名字）/ `new`（本次新增）三个键。两个理由：**压缩会把 repl 的代码块一并卷走** → 状态得由每次执行自己带回（让模型另发一次询问 = 白搭一次往返）；**必须放头区**（`head_prefix` 保留开头，超限截断/落盘时它得跟着走）。`state: None`（假驱动/老 driver）就不加那些键 —— 与「上报了、是空的」（`repl: 0`）是两回事。 **解释器里还有 `history()`**（2026-10-03，「历史即数据」）：读的是 `Session::write_transcript` 每轮开头重写的**转录快照**（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 给 driver）—— **不能直接读会话文件**（那个只在退出 / `/save` 时落盘，会话进行中根本不存在）；**快照在 `Session` drop 时删掉**（否则一个会话一份、临时目录又不一定被清：OHOS 的 `TMPDIR` = `/data/local/tmp` 永不自动清，2026-10-22 修）；压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 JSONL 与 JSON 数组两种形状），`tool` 落盘只给 `full_output_path`（全文仍在盘上，不塞回上下文）。 **跑过的代码还住进 system prompt 末尾那节**（`__meta__.repl_blocks`，2026-10-03）：`Session` 每轮开头把新增的 repl cell 收进日志（**独立于压缩**；压缩会把 `tool_calls` 删掉、事后就查不到了），而那节**只列 id 已不在 `messages` 里的**（= 被压缩带走的）→ 两次压缩之间逐字不变（缓存）、压走那一刻才变（那会儿缓存本来就废了）；`aturn` 开头 + 每次 `maybe_compact` 之后重拼（`stats` 全 0 不动）；cap：24 个 cell / 每个 2000 字符 + 窗口成比例的字符预算；`-r` 之后从 `__meta__` 读回重建。
+- **`repl`（2026-10-01，路线 B）**：一个**会话内持久**的 IPython——变量/import/定义跨调用保留。实现：`src/repl.rs` + 驱动 `src/repl_driver.py`（`include_str!` 嵌入，用 `InteractiveShell.run_cell`；关掉 displayhook 的 `Out[n]:` 前缀与自带 traceback，输出 = stdout/stderr + 纯文本 traceback）。**传输与进程生命周期全在 `src/pyhost.rs`**（一行一条 JSON、`id` 配对、**首行必是清单**、应答可乱序、读线程 + oneshot、懒重启、按进程组杀）——**`repl` 与 `pyplugin` 都用它**（各自的传输实现已删），将来的扩展宿主也走这条。**状态放 `Session` 上的 `state::SessionState`（`TypeId → Arc<T>` 槽，`ToolCtx.state` 下发；它同时装 `read`/`edit` 的读快照与唯一落盘条目 `ReplBlocks`）**——同一会话共享、不同会话各一份，**别放 `Registry`（会被多 session 复用 → 串台）**。取消/超时给进程组发 `SIGINT`（保状态）、宽限 3s 停不住再 `SIGKILL`；`kill_on_drop(true)` 防孤儿。空代码不启动解释器；缺 IPython 时把子进程 stderr 文本化回给模型（不崩）；超限输出走 `head_prefix` + 落盘（与 bash 同款）。`--tools` 里是内置名（**默认集是四件，`repl` 不在里头**——要它得在名单里点名，如 `read,edit,writ,bash,repl`）。`_python` 支持开头 `~` → $HOME。**输出头区总报解释器状态**（2026-10-03）：driver 每帧回 `state`（`{names, total, defined}`，`_namespace()` = `user_ns` 里非 `_` 开头、且不在 `user_ns_hidden` 的；`defined` = 与执行前那份的差集），`repl.rs::headers` 拼成头区的 `repl`（变量数）/ `defined`（名字）/ `new`（本次新增）三个键。两个理由：**压缩会把 repl 的代码块一并卷走** → 状态得由每次执行自己带回（让模型另发一次询问 = 白搭一次往返）；**必须放头区**（`head_prefix` 保留开头，超限截断/落盘时它得跟着走）。`state: None`（假驱动/老 driver）就不加那些键 —— 与「上报了、是空的」（`repl: 0`）是两回事。 **解释器里还有 `history()`**（2026-10-03，「历史即数据」）：读的是 `Session::write_transcript` 每轮开头重写的**转录快照**（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 给 driver）—— **不能直接读会话文件**（那个只在退出 / `/save` 时落盘，会话进行中根本不存在）；**快照在 `Session` drop 时删掉**（否则一个会话一份、临时目录又不一定被清：OHOS 的 `TMPDIR` = `/data/local/tmp` 永不自动清，2026-10-22 修）；压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 JSONL 与 JSON 数组两种形状），`tool` 落盘只给 `full_output_path`（全文仍在盘上，不塞回上下文）。 **跑过的代码还住进 system prompt 末尾那节**（`__meta__.repl_blocks`，2026-10-03）：`Session` 每轮开头把新增的 repl cell 收进日志（**独立于压缩**；压缩会把 `tool_calls` 删掉、事后就查不到了），而那节**只列 id 已不在 `messages` 里的**（= 被压缩带走的）→ 两次压缩之间逐字不变（缓存）、压走那一刻才变（那会儿缓存本来就废了）；`aturn` 开头 + 每次 `maybe_compact` 之后重拼（`stats` 全 0 不动）；cap：24 个 cell / 每个 2000 字符 + 窗口成比例的字符预算；`-r` 之后从 `__meta__` 读回重建。
 - 输出统一 `header! { … }` 块（可选）+ 空行 + 正文（2026-10-27；语法与解析住 `src/header.rs`：严格 JSON object、0 键不输出、1 键单行、多键多行，`render` / `split_header_body` / `strip_headers`）。头区是**给模型与程序的元数据**：`lines/total/next`（read 分页）、`replaced`、`wrote/lines`、`saved`（+`bytes`，落盘指针）、`image`（shell 插件截图）、`repl/defined/new`、`status`；展示层（TUI 消息流 / 画布 / 旧会话回放）`strip_headers` 剥掉它给人看。**结局是结构化的四态**：`ToolOutput.status`（`Success` / `Failed` / `Cancelled` / `Timeout{secs}`）→ `TurnEvent::ToolResult.status`（TUI 画 ✓/✗/⏹/⏱）→ tool 消息的 `Message.status`（`-r` 回放用）；旧会话的布尔 `failed` 靠 `Message.legacy_failed` 兼容读。**取消/超时不再靠文本猜**（不比 `CANCEL_TEXT`、不再用 `128+信号号` 当退出码）；唯一自动补的头是**零输出失败** → `status: "failed"`（否则模型只拿到空串）。
 - **落盘判据：不可再生才落盘**。bash 的 stdout → 全文落盘 + 头区 `saved` 指针（超限只留**开头**）；read 可再生 → 头区给 `next`（下一段 offset），不落盘。**落盘路径是结构化的**（2026-09-30；2026-10-08 改成 `ToolOutput { headers, body }`：正文与落盘指针都住 `ToolBody`，`saved`/`bytes` 由 `to_text()` 唯一生成）：`Tool::call` 返回的 `body.spill` 给出路径，消息层用 `Compaction` 设元数据 —— `msg.compaction = Some(Compaction::tool(&path))`，**只有真落盘才设**（`Compaction::Tool` 的定义就是「输出已落盘」，而 `compact_tools` 靠 `compaction.is_some()` 跳过已压过的消息；没落盘乱设会让工具级压缩永远压不动，2026-10-03 修）。**没数字级别了**（2026-10-03）：`compress_level: u8` + `raw_path` 两个字段合成 `compaction: Option<Compaction>`（`Tool{path}` / `Turn{path: Option<String>}` / `Session{path}`，serde `tag="kind"`）——变体即级别（要数字用 `level()` 同口径），与 `CompactEvent` 同形；**非法状态（「1 却没有指针」）构造不出来**；`extract_spill_path` / `mark_tool_spill` 已删（文本嗅探 + 工具名 gate + `exists()` 双保险一起没了）。
 - bash：`process_group(0)` + 取消/超时 `killpg(SIGKILL)`（只杀 `bash` 会被孙进程持有的管道卡住）；
@@ -479,7 +483,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   环境变量（老脚本兼容）。私有参数 `_` 开头照样 `--_file=…` 送（另给 `PIE_ARG__file`）。环境其余只有
   `PIE_HOME` / `PIE_TOOL` / `PIE_STATE_DIR`（`$PIE_HOME/state/<工具名>`，存在即建 —— 跨调用状态唯一去处）/
   `PIE_PLUGIN_DIR`。**stdout = 正文、stderr 并进正文**（`grouped` 的 `dup2`，与 bash 一致）；超限落盘走
-  `ToolBody::fit`；**头区 `image` = 要送给模型的图**（`Attachment::Model` → 与 `read` 同一条投递路）；
+  `ToolBody::fit`；**头区 `attachments` = 要交给模型的图 / 文档**（宿主消费的键 → `Session::settle_output`
+  解析成 `Attachment::{Image,File}`，与 `read` 同一条投递路）；
   进程管线只用 `tools::{grouped, collect}`（exec 认 shebang / 退 `sh` 住本模块）。契约：`docs/sh-plugins.md`；
   示例：`examples/ohos_vision.sh`。
   `Storage::python_plugins()` 为此改名 `plugins()`（同一个约定目录装两种插件）。
@@ -503,6 +508,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   tool 消息里的 `file` 块服务端只当图片，文档会被 400（实测文案见 `docs/sdk.md` §4）→ 图与文档
   统一走紧随其后的一条 `synthetic` user 消息。三条路：`files.api` 上传（历史只存 `file_id`）→
   否则 `image_fallback` 回退内联 base64（`INLINE_MAX_BYTES` = 8MB）→ 都不行就不送。
+  ⚠ **副本与投递是两件事**（`Session::store_copy`）：图 / 文档先落一份会话副本（`<会话>/files/`，
+  ephemeral 回落全局池），**跟传不传无关**；上面三条决定的是「模型能不能看到」。
   ⚠ `Message::to_api` 的 **`user` / `tool` 两个分支都要原样透传 `Content::Parts`**（附件就挂在那儿）——
   只取 `Text` 会把它吞成空串。传图决策**不看模型名**（`model_supports_files` 白名单已删，2026-11-29）。
 - **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
@@ -542,10 +549,10 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - 模式判定：**真 TTY 且无任务 → TUI**；有任务 → 一次性（子 agent，不落盘，stdout 只有答案、工具活动不打印；**带 `-r`/`-s` 就是会话模式**：载入 → 跑一回合 → 存回同一文件）；非 TTY 且无任务 → 提示 + 退出码 2；无任务时从 stdin 读。会话模式**失败也落盘**：`Err` 时先 `let _ = session.save()` 再 `return 1`（`aturn` 已补一条 `[请求失败] <错误>`）；成功路径照旧 `save()` 后返回 0。
 - 覆盖项集中在 `apply_overrides`（只改内存 cfg、不写回文件）：`-m/-t/--reserved-tokens(--max-tokens)/--auto-compact-threshold/--timeout-seconds/--max-retries/--max-retry-delay-seconds/--system-prompt/--append-system-prompt/--stat/--mode {text,json,transcript}`；`-t` 校验七档 + `none`（`off` 归一到 `none`）。
-- `--cwd` **不在** `apply_overrides`（它在 `run()` 里、子命令分派之前）：`set_current_dir` 之后**重解析 `config.storage`**（`Storage::from_env()`）——数据目录跟着工作目录走（`PIE_HOME` 仍优先；新 cwd 下有 `.pie` 才换）。TUI 里同一个口径的命令是 `/cd`。
+- **`--cwd` 已移除**（2026-11-30）：cwd 永远是进程 cwd（`$PWD`），数据根/配置文件在 `Config::load` 之前就按它定型；「在别处干活」拆成两件事 —— 项目根 `-w/--workspace`（进 `apply_overrides`），数据根 `PIE_HOME` / `-c <目录>`。留一个 hidden `--cwd` 只为给一句人话报错。
 - `setup`（`config::ensure_config_file` 写 `Config::default()`，`config::ensure_global_memory_file` 写 `prompts/memory.md` 种子）在 `run()` 里**早于** `Config::load` 与启动时那发记忆种子（配置缺失/坏掉正是它要修的情形）；两助手都幂等、已存在一律不覆盖。
 - ⚠ `--max-steps` / `--no-stream` **不进 Config**：按次旋钮，直接传给每个 `Session::aturn`（TUI 经 `tui::run(session, max_steps, stream)` 带下来）。
-- 子命令：`setup`、`sessions [-l/--all/--json]`、`context info|verify|gc [--delete]`、`files list [--all]` / `files gc [--delete] [--all]`，另有 `--models`、`--stat`、`-r/--resume`、`-s/--session <id|路径>`（存在则载入否则新建）。
+- 子命令：`setup`、`sessions [-l/--all/--json]`、`context info|verify|gc [--delete]`、`files list` / `files rm <id>` / `files upload`（前两个只看云端），另有 `--models`、`--stat`、`-r/--resume`、`-s/--session <id|路径>`（存在则载入否则新建）。
 
 ### TUI（src/tui/）
 
@@ -556,7 +563,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 输入框：`ENTER` 发送、`Shift+Enter`/`Ctrl+J` 换行、`Ctrl+A` 全选、`Ctrl+C`/`Ctrl+D`（空输入）退出、`Ctrl+G` **只认图片**；高度 = 文本行数 + 1 且 `MIN_H = 3`、上边框与光标**都跟随窗口焦点**（规则住在色板 `Palette::style_emphasis` / `style_caret`）：聚焦 = accent，失焦 = muted（**状态栏也一起变灰**）。边框交控件渲染（`set_block`），内容区（`inner_rect()`）就是渲染时从同一个块里取的那块（记在 `Input::inner`）；插入符位置问控件 `screen_cursor()`；滚轮悬在输入框上且它能滚时滚输入框，REPL 画布下悬在图上则缩放图，否则滚当前视图。
 - **宽字符后半格的 diff 盲区**：`BufferDiff` 不重画宽字形后面那格（模型里它就是普通空格，与真空格全等）→ 被删汉字右半边 / placeholder 里 `⏎`·`⇧` 的碎片会**永久残留**。`input.rs` 的 `StaleTail` 每帧把「已写区间右边、上一帧写过的那段」标 `AlwaysUpdate` 强制重画（只在行变短那帧；静止帧零开销）；⚠ **只标已写区间之外**——写正文里那格会把汉字擦掉半个。光标压在宽字符上 = 2 格 accent **有意保留**。
 - **终端光标每帧都摆到插入符上**（`App::run`：`draw` 之后 `terminal.set_cursor_position(Input::caret_position())`，光标本身仍隐藏）：IME 候选框的锚点是**终端光标单元格**，不摆就停在「上一帧 diff 最后写入的格子」——点一下消息流就会把候选框带到点击处。
-- `/` 命令候选表 `palette::COMMANDS` 是唯一事实来源（`/help` 由它生成）；已移除的旧命令在 `palette::REMOVED`。`/cd <路径>` = **切工作目录**：`set_current_dir` + 重解析 `storage`（跟 `--cwd` 同口径）+ 消息流一条 `Notice` + 作废 `@` 索引（`file_index = None`）；`~` 会展开。⚠ **不往会话历史里插消息**（2026-10-03 改）：模型看到的 cwd 来自 system prompt **末尾那节「运行时状态」** —— `config::runtime_state()` 拼那节（现在只有 cwd），`Session::refresh_runtime_state` 在**每个 `aturn` 开头**按 `RUNTIME_STATE_HEADING` 重拼（取最后一次出现 → 幂等：内容没变就逐字相同，服务端前缀缓存不失效）。为什么不住历史里：往历史插一条 system 会被轮次级压缩卷进 `[轮次原文已保存]` 摘要（span = 相邻两个 user 之间的**一切**，不按 role 过滤）→ 模型再也看不见；`messages[0]` 则压缩免疫（轮次级只在 user 之间动手、会话级明确「system 不动」）。`@` 路径补全用 `ignore`（`require_git(false)` + `git_global(false)` + `hidden(true)`）建 cwd 索引（`MAX_ENTRIES=20000`、`spawn_blocking`、回合结束后标 stale + 60s TTL）；接受目录时留「路径补全会话」可逐层钻。索引之外的目录也能列：`@..`/`@/`/`@~/` 走实时 `read_dir`（只列一层、不依赖索引；`~` 插入时展开成绝对路径，因为 `read` 不认 `~`）。
+- `/` 命令候选表 `palette::COMMANDS` 是唯一事实来源（`/help` 由它生成）；已移除的旧命令在 `palette::REMOVED`。`/cd <路径>` = **切工作目录**：`set_current_dir` + `Session::resync_after_cd()`（cwd 层换到新目录；项目根**没被 `-w`/`Pie::at` 显式指定**时按新 cwd 重找）+ 消息流一条 `Notice`（含新的项目根与提示词层）+ 作废 `@` 索引（`file_index = None`）；`~` 会展开；数据根不动。⚠ **不往会话历史里插消息**（2026-10-03 改）：模型看到的 cwd 来自 system prompt **末尾那节「运行时状态」** —— `config::runtime_state()` 拼那节（现在只有 cwd），`Session::refresh_runtime_state` 在**每个 `aturn` 开头**按 `RUNTIME_STATE_HEADING` 重拼（取最后一次出现 → 幂等：内容没变就逐字相同，服务端前缀缓存不失效）。为什么不住历史里：往历史插一条 system 会被轮次级压缩卷进 `[轮次原文已保存]` 摘要（span = 相邻两个 user 之间的**一切**，不按 role 过滤）→ 模型再也看不见；`messages[0]` 则压缩免疫（轮次级只在 user 之间动手、会话级明确「system 不动」）。`@` 路径补全用 `ignore`（`require_git(false)` + `git_global(false)` + `hidden(true)`）建 cwd 索引（`MAX_ENTRIES=20000`、`spawn_blocking`、回合结束后标 stale + 60s TTL）；接受目录时留「路径补全会话」可逐层钻。索引之外的目录也能列：`@..`/`@/`/`@~/` 走实时 `read_dir`（只列一层、不依赖索引；`~` 插入时展开成绝对路径，因为 `read` 不认 `~`）。
 - 消息流**自己折行**（`Pane::layout`，每条消息一个 `Cell`，`CellBlock::rebuild(&Cell, palette, width, lean)` 重建自己的显示行（`CellBlock::render` 里那个 match 就是"这条消息长什么样"）；**增量**：宽度/简洁/配色没变且某条 cell 的指纹没变 → 那条整块复用，只有变了的才重折）：滚动偏移按折行后的显示行数、复制按源文本切（`Pane::slice_text`：软换行不产生换行、宽字符不劈开、行首装饰按 `Row::indent` 跳过）。**消息流的折行与行首宽度都只住 `pane.rs` 一处**：`CellBlock::push_line` 是唯一折行出口（折行宽度 = `width - indent`），`WrapMode`（两档：**生产走 `WordOrGlyph`** = 词级断 + 超长词退回逐字断，规则对齐 `ratatui-textarea`；`Glyph` = 纯逐字硬断。没有 `WRAP_MODE` 常量，档位就是 `CellBlock::push_line` 里那个字面量）、`wrap_segments`、`PREFIX_CELLS`（用户消息 `› ` 悬挂缩进宽度）、`char_width` 都在那儿；`Row` 自描述（`indent` + `continues`）；`Cell` 是**纯数据**（`&[Cell]` 即可排版），`App.pane: pane::Pane` 只持 `frame_key` + **`blocks: Vec<CellBlock>`**（与 `cells` 下标一一对应）；每块 = 那条 cell 的显示行 + 指纹 + **它自己的 markdown 缓存**（三样捆一起，不可能错位），`is_stale` / `rebuild` / `render` / `push_line` / `end_cell` / `markdown_lines` 都是它的方法——**拿到 `&mut CellBlock` 就物理上只能写这一条**。`Pane::total()` = 行总数、`Pane::iter()` = 按序迭代（`App` 只用这三个接口）。**输入框是普通编辑器**：软换行固定 `WrapMode::Glyph`（**不跟消息流对齐**：它复刻控件的字素级逐字折行）、不带 `› `；**几何不共用**（它的 `screen_rows` 只复刻控件那份，供命中 / 框高 / 残影 / 视口滚动用）。鼠标捕获为滚轮常开 → 框选/拖选自算；写完剪贴板用长活 `Copier`（drop 就砸屏 + 复制不生效）；复制后右下角 Toast（`TOAST_TTL=3s`）。`Esc` 先收选区/面板再当停止键。消息流与 REPL 画布**各有自己**的滚动条（当前视图右缘**固定**留 1 列；只有溢出才画 thumb；点/拖只滚当前视图，输入框/状态栏不受影响）——固定留是因为折行宽度与 md 缓存键都吃 `width`。画法只有一份 `App::render_scrollbar`，它给 `ScrollbarState::new(...)` 传的是「可滚位置数」`total - height + 1`（**不是总行数**：ratatui 的 `position` 满量程 = `content_length - 1`，传总行数会让滚到底也贴不到轨道底；2026-10-01 修）。
 - ⚠ **主循环一轮 = 一帧 × 一整队回合事件**：`run` 的 `select!` 收到一个 `UiEvent::Turn` 后立刻 `drain_turn_events` 把积压的整队吃掉（**别退化成一帧一个事件**：长思考一次几百上千个增量，会被帧率钉死成每秒几十个 → 界面落后现实几十秒；实测 debug 构建、19k 行时一帧 ≈ 13ms）。事件的状态更新很便宜（`push_str` / 压 cell），贵的是**渲染**（那一帧），所以「消化整队 + 一帧只画一次」还顺带省掉中间的 markdown 重解析。
 - ⚠ **渲染是每帧全量重排**（`Pane::layout` 走完全部 cells + 全量克隆行给 `Paragraph`；唯一缓存是 markdown 渲染，住 `App.pane.md`）：每个终端事件 / 流式 delta / 66ms tick 都一帧，无 dirty 标记（ratatui diff 只省终端写入）。实测与治法（① 复用上一帧排版——`rows` 与缓存在 `Pane` 里同住，最容易做 ② 只重排尾部 cell ③ 只克隆可见行）见 `docs/CHANGELOG.md` 2026-09-28。
@@ -567,7 +574,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 ### 配置 / 提示词 / 记忆
 
 - 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**配置文件优先，环境变量只兜底**——文件里显式给了非空值（原始 TOML 里这一项存在且非空白）就用文件里的，缺键/空串/全空白才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（2026-10-27 改；以前是无条件覆盖）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠 `OPENAI_API_KEY` 兜底或手填。`context_window` 可写数字或 `"auto"`（`None` = 问服务端）；`Config.tools`（`[tools.read]` 这种）按下划线私有参数注入，只注入下划线且不覆盖显式传参。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
-- 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：解析与读取只在 `Storage::prompt_file` 一处（绝对 → 项目根 → cwd；项目根 = 含任一提示词文件或 `.git` 的最近祖先），返回 `PromptFile { path, text }`；项目记忆拼进 prompt 时带**完整路径**（2026-10-27）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
+- 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：按**层**取（`config::prompt_layers` = `workspace` → … → `cwd`，含两端；CLI 的 cwd 层 = `$PWD`，SDK 不设），每层用 `Storage::prompt_file_at` 读 → `PromptFile { path, text }`；**取法不同**：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），`AGENTS.md` **逐层叠加**（根在前）。项目根 = 从 cwd 往上最近的含 `project_root_markers`（默认 `[".git"]`）的目录，**没有就没有**（不再拿 cwd 兜底、`.pie` 也不再是边界）；项目记忆拼进 prompt 时带**完整路径**（2026-10-27）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
   **改提示词的唯一入口是 `chat(messages)` 开头的 `system`**（2026-11-29）：`Session::push_messages` 见到开头的 `system` 就 `set_system_override` —— 它**就是**发出去的那条 system（**照抄**：不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态，一个字都不加，`refresh_runtime_state` 也跳过；照抄的语义可预测，要那些层的人别传 `system` 就行）。多条按 `\n\n` 合成一条；中段 `system` 仍是普通消息。覆盖落成 `system` 条目（last-wins）→ `-r` 载入、`/clear`、`rebuild_log`（压实）都认它，**不落这一条的话注入的提示词会在恢复会话时静默消失**。`Config.system_prompt` 仍是「进程级默认」，只在不传 `system` 时生效。
 - **时间只有一个时钟出口**（`config.rs`）：`config::now() -> Duration` 是唯一碰 `SystemTime` 的地方，其余是**纯函数**——`fmt_local`（展示，本地偏移走 `localtime_r`）、`civil`（Hinnant 的 civil_from_days，私有）。**落盘统一 unix 秒数字**（压缩事件的 `ts` / `uploaded_at`），显示层才格式化；旧会话里的 ISO `ts` 只被原样打印，不解析。
 

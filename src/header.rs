@@ -62,6 +62,24 @@ pub fn strip_headers(text: &str) -> &str {
     split_header_body(text).1
 }
 
+/// 摘掉某个键的全部值（**宿主消费的键**：`state` / `attachments`）。
+///
+/// 读出来的同时从头区删除 —— 于是渲染给模型的那段 `header!` 里不会留下它：那是工具与宿主
+/// 之间的话，不是给模型看的（`state` = 内部记账、`attachments` = 投递指令）。
+/// 同一个键出现多次时全部摘走、顺序保留（`state` 那种「后写的赢」由调用方取 `.pop()`）。
+pub fn take(headers: &mut Headers, key: &str) -> Vec<Value> {
+    let mut taken = Vec::new();
+    headers.retain(|(name, value)| {
+        if name == key {
+            taken.push(value.clone());
+            false
+        } else {
+            true
+        }
+    });
+    taken
+}
+
 fn parse_block(text: &str) -> Option<(Headers, &str)> {
     let after = text.strip_prefix("header!")?;
     let after = after.trim_start_matches([' ', '\t']);
@@ -228,5 +246,19 @@ mod tests {
             strip_headers("header! { \"lines\": \"1-10\" }\n\nline1\nline2"),
             "line1\nline2"
         );
+    }
+
+    /// 宿主消费的键：读出来就**摘掉**（模型看不到），别的键一个不动；同一个键多次 → 全拿到。
+    #[test]
+    fn take_strips_the_key_and_keeps_the_rest() {
+        let mut h = headers(&[("state", json!({"n": 1})), ("lines", json!("1-1"))]);
+        h.push(("state".into(), json!({"n": 2})));
+
+        let taken = take(&mut h, "state");
+        assert_eq!(taken, vec![json!({"n": 1}), json!({"n": 2})], "顺序保留");
+        assert_eq!(h, headers(&[("lines", json!("1-1"))]), "只掉了那一个键");
+
+        assert!(take(&mut h, "state").is_empty(), "没了就是没了");
+        assert_eq!(h.len(), 1, "摘不存在的键不该动到别的");
     }
 }

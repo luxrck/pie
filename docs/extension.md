@@ -132,11 +132,17 @@ def f(...) -> dict:                 # ② 结构化（三个键都可选；头�
 ```
 
 - `header` 的值**不限形状**（数组 / 嵌套对象照原样渲染）；不认识的键 → 工具错误（不猜）。
+- **`header` 的 `attachments` 键 = 交给模型的图 / 文档**（路径、路径数组，或
+  `{"path": …, "purpose": …}`）：与 `state` 一样是**宿主消费的键** —— 读出来就从头区摘掉
+  （模型看不到），解析成 `Attachment::{Image,File}` 后与 `read` 走**同一条投递路**
+  （`Session::settle_output`）。种类只看扩展名（`image/*` → 图，docx/pdf/… → 文档）；
+  认不出的扩展名 / 文件不在 / 文档碰上 `[files] purpose = off` → 只告警跳过（不是工具错误）。
 - `state` 是这次调用结束时的最终值，**优先于同一次调用里 `S.state` 的写入**；不给就用 `S.state`
   （`S` 那个 dict 的当前内容）。没声明 `S` 也能靠返回值给 `state`。
 - 成败仍是结构化的：**抛异常 = 失败**（没有 `status` 键让你手写）。
 
-Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` 就是它的同一份契约。
+Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` / `header! { "attachments": … }`
+就是它的同一份契约（两个键都由宿主消费，模型看不到）。
 
 `S`：**属性**=事实（`S.session_id` / `S.session_path` / `S.cwd` / `S.model`），**方法**=动作
 （`S.cancel()` / `S.set_model(…)` / `S.set_reasoning_effort(…)` / `S.compact(mode)` / `S.clear_window()` / `S.reset()`），

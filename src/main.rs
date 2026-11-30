@@ -72,8 +72,13 @@ struct Cli {
     #[arg(long)]
     max_retry_delay_seconds: Option<f64>,
 
-    /// 内置工具的工作目录（默认当前目录）
-    #[arg(long)]
+    /// 指定项目根（提示词 `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 的 workspace）。
+    /// 不给就自动从 cwd 往上找（`project_root_markers`，默认 `[".git"]`）
+    #[arg(short = 'w', long = "workspace", value_name = "DIR")]
+    workspace: Option<std::path::PathBuf>,
+
+    /// （已移除）工具目录永远是进程 cwd —— 保留这个参数只为给一句人话报错
+    #[arg(long, hide = true)]
     cwd: Option<std::path::PathBuf>,
 
     /// 替换默认基础提示（SYSTEM.md）：字面文本或 UTF-8 文件路径
@@ -93,7 +98,8 @@ struct Cli {
     #[arg(long)]
     tools: Option<String>,
 
-    /// 恢复最近的会话继续（同工作目录优先）；不写这个就跑一次性模式（不落盘）
+    /// 恢复**上次**的会话继续（先同 cwd，再同项目根 workspace；都没有就新开，跨处接旧会话用 `-s`）；
+    /// 不写这个就跑一次性模式（不落盘）
     #[arg(short = 'r', long = "resume")]
     resume: bool,
 
@@ -142,19 +148,12 @@ enum Cmd {
 
 #[derive(Subcommand, Debug)]
 enum FilesAction {
-    /// 列出本地附件副本（图 / 文档；加 --all 改列云端上传件）
-    List {
-        /// 调 Files API 列出服务端本账号的全部上传件
-        #[arg(long)]
-        all: bool,
-    },
-    /// 删掉一张图的本地副本（加 --all 连云端那份一起删）
+    /// 列出云端上传件（调 Files API `GET /files`；本地副本跟会话目录走，不由这个子命令管）
+    List,
+    /// 删掉一份云端上传件（之后那条历史里的图会降级成占位文本）
     Rm {
         /// 附件 id（`files list` 第一列，形如 `file-3f9a…`）
         id: String,
-        /// 连服务端那份一起删（之后那条历史里的图会降级成占位文本）
-        #[arg(long)]
-        all: bool,
     },
     /// 把一个本地文件传到 Files API（打印 `file_id`；不写会话记录）
     Upload {
@@ -218,13 +217,16 @@ fn init_tracing(cli: &Cli) {
 }
 
 async fn run(cli: Cli) -> i32 {
-    // `--cwd`：工具的工作目录（默认当前目录）。**放在一切之前**：数据根（[`config::pie_dir`]：
-    // `PIE_HOME` → **这里**的 `<cwd>/.pie` → `~/.pie`）与配置路径都按当前目录算，`pie setup` 也得落在同一个根上。
-    if let Some(cwd) = &cli.cwd
-        && let Err(e) = std::env::set_current_dir(cwd)
-    {
-        eprintln!("切到工作目录失败 {}: {e}", cwd.display());
-        return 1;
+    // `--cwd` 已移除（2026-11-30）：cwd 就是进程 cwd（`$PWD`），由 shell 的 `cd` 决定；
+    // 「在别的目录干活」拆成两件事 —— 项目根用 `-w`，数据根用 `PIE_HOME` / `-c`。
+    // 留着这个参数只为给一句人话，而不是 clap 的 "unexpected argument"。
+    if let Some(cwd) = &cli.cwd {
+        eprintln!(
+            "--cwd 已移除（{}）：工具目录始终是进程 cwd（$PWD）。要指定项目根用 -w/--workspace，\
+             要换数据根用 PIE_HOME=<目录> 或 -c <目录>",
+            cwd.display()
+        );
+        return 2;
     }
 
     // `pie setup`：只补缺的默认件，**不读也不改**已有配置（配置缺失/坏掉正是它要处理的情形），
@@ -245,15 +247,21 @@ async fn run(cli: Cli) -> i32 {
     // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`config.storage`）。
     config.storage.ensure_global_memory();
 
-    // **工作区（项目根）**：CLI 的语义就是“我在这个目录里干活” → 从 cwd 往上找边界（`.git`/`.pie`）。
-    // SDK 不走这条：`Pie::new()` 的 workspace 是 `None`（只全局记忆），`Pie::at(ws)` 才显式给。
+    // **cwd 层**：就是进程 cwd（`$PWD`）。它只进提示词（`[prompt_cwd, workspace]` 的最深一层），
+    // 不参与数据根 / 配置的定位（那是 `pie_dir()` 的事，启动时就定了）。
+    // SDK 不设它：`Pie::at(ws)` 的库语义不该被调用方的进程 cwd 影响。
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    config.workspace = Some(config.storage.project_root_at(&cwd));
+    config.prompt_cwd = Some(cwd.clone());
 
-    // 一次性覆盖（`-m` / `-t` / `--reserved-tokens` …）——只改内存里的 config，不写回文件
+    // 一次性覆盖（`-m` / `-t` / `--reserved-tokens` / `-w` …）——只改内存里的 config，不写回文件
     if let Err(e) = apply_overrides(&mut config, &cli) {
         eprintln!("{e}");
         return 2;
+    }
+    // **workspace（项目根）**：`-w` 显式给 > 自动从 cwd 往上找（`project_root_markers`，默认 `.git`）。
+    // 找不到就是 `None`：此时只靠 cwd 层 + 全局记忆，不再有“别的目录冒充项目”这回事。
+    if config.workspace.is_none() {
+        config.workspace = config::project_root_at(&cwd, &config.project_root_markers);
     }
 
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
@@ -652,6 +660,17 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
     if let Some(m) = &cli.model {
         config.model = m.clone();
     }
+    // `-w`：显式项目根（相对路径按进程 cwd 解析）。给不存在的目录直接报错，别静默退化成自动查找。
+    if let Some(ws) = &cli.workspace {
+        let dir = ws
+            .canonicalize()
+            .map_err(|e| format!("--workspace {} 不可用：{e}", ws.display()))?;
+        if !dir.is_dir() {
+            return Err(format!("--workspace {} 不是目录", dir.display()));
+        }
+        config.workspace = Some(dir);
+        config.workspace_explicit = true;
+    }
     if let Some(t) = &cli.thinking {
         // `-t off` 是给人看的写法 → 归一到配置口径 `none`
         // （API 只认 none，直接发字面 `off` 服务端不认）
@@ -708,52 +727,12 @@ fn read_text_or_path(value: &str) -> String {
     }
 }
 
-/// `pie files list|gc`：附件上传件维护。
+/// `pie files`：附件上传件维护。**只看云端**（Files API）——本地副本跟会话目录走，
+/// 归会话所有（`<会话>/files/`，会话删了副本跟着走），这个子命令既列不到也不删它。
 async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
     match action {
-        FilesAction::List { all } => {
-            if *all {
-                return files_remote_list(config).await;
-            }
-            // **以磁盘为准**：`files/` 下有什么就列什么（会话里不再存图片账本）
-            let dir = config.storage.files();
-            let mut rows: Vec<(String, u64)> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .filter(|p| {
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with("file-"))
-                        .unwrap_or(false)
-                })
-                .map(|p| {
-                    let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-                    (
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        size,
-                    )
-                })
-                .collect();
-            rows.sort();
-            if rows.is_empty() {
-                println!("本地没有附件副本（{}）", dir.display());
-                return 0;
-            }
-            for (name, size) in rows {
-                println!(
-                    "{}  {:>10} B",
-                    name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s),
-                    size
-                );
-            }
-            0
-        }
-        FilesAction::Rm { id, all } => files_rm(config, id, *all).await,
+        FilesAction::List => files_remote_list(config).await,
+        FilesAction::Rm { id } => files_rm(config, id).await,
         FilesAction::Upload {
             path,
             mime,
@@ -766,7 +745,7 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
 ///
 /// **运维命令**：`file_id` 只能给人自己拼请求 / 排障用——它进不了会话（`read` 那条路是
 /// 工具产出 `Attachment`、由 `Session::settle_output` 在消息构造前上传）。
-/// 所以这里既不写会话记录（`files list` 看不到它），也不落本地副本（`files rm` 不认它）。
+/// 所以这里既不写会话记录（`files list` 看不到它），也不落本地副本。
 ///
 /// 三类文件的 `purpose` 不同：图片 / 纯文本 / 表格 / 电子书 → `user_data`（原样收下）；
 /// PDF / Word / PowerPoint → 要解析那两档（缺省听 `[files] purpose`）。
@@ -895,7 +874,7 @@ fn default_purpose(config: &config::Config, ext: &str) -> Option<Purpose> {
     Purpose::from_doc(config.files.purpose)
 }
 
-/// `pie files list --all`：列出服务端本账号的全部上传件（顺带标出哪个会话记着它）。
+/// `pie files list`：列出服务端本账号的全部上传件（云端唯一口径）。
 async fn files_remote_list(config: &config::Config) -> i32 {
     let client = match files_client(config) {
         Ok(c) => c,
@@ -915,10 +894,7 @@ async fn files_remote_list(config: &config::Config) -> i32 {
         println!("服务端没有上传件（云端为空）");
         return 0;
     }
-    println!(
-        "服务端上传件 {} 个（云端那份；本地副本见不带 --all 的 `pie files list`）:",
-        files.len()
-    );
+    println!("服务端上传件 {} 个:", files.len());
     for f in files {
         println!(
             "{}  {:>10} B  {}",
@@ -939,42 +915,14 @@ async fn files_remote_list(config: &config::Config) -> i32 {
     0
 }
 
-/// `pie files rm <id> [--all]`：删一份附件的本地副本（`--all` 连云端那份一起删）。
+/// `pie files rm <id>`：删一份**云端**上传件（按文件名反查我们的 `file-<hash>.<ext>`）。
 ///
-/// - **默认只删本地**：无害 —— 历史里那条 tool 消息的 `file` 块带的是 `file_id`，服务端那份还在；
-///   下次同图 `read` 会从源文件重新落一份副本（内容寻址，幂等）。唯一的损失是源文件没了时的那份备份。
-/// - **`--all` 连云端一起删**：`file_id` 失效 → 下一条请求 400 → `downgrade_file_blocks` 把历史里的
-///   图就地降级成占位文本（回合继续，自愈，但模型从此看不到那张图）。**这会改变历史效果**。
-async fn files_rm(config: &config::Config, id: &str, all: bool) -> i32 {
-    // 本地：`files/<id>.<ext>`（扩展名由内容定，同 id 只有一个）
-    let dir = config.storage.files();
-    let mut removed = 0usize;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if stem != id {
-                continue;
-            }
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    removed += 1;
-                    println!("已删除本地副本 {}", path.display());
-                }
-                Err(e) => eprintln!("删除失败 {}: {e}", path.display()),
-            }
-        }
-    }
-    if !all {
-        if removed == 0 {
-            eprintln!("{id} 没有本地副本（`pie files list` 看现有的）");
-            return 1;
-        }
-        return 0;
-    }
+/// 本地副本不归这里管：它长在会话目录里（`<会话>/files/`），要看就 `ls` 那个目录、要删就删那一条
+/// （或者删整个会话目录）。
+///
+/// ⚠ 删云端会**改变历史效果**：`file_id` 失效 → 下一条请求 400 → `downgrade_file_blocks` 把历史里的
+/// 图就地降级成占位文本（回合继续，自愈，但模型从此看不到那张图）。
+async fn files_rm(config: &config::Config, id: &str) -> i32 {
     // 云端：按文件名反查（我们上传的名字就是 `file-<hash>.<ext>`）
     let client = match files_client(config) {
         Ok(c) => c,
@@ -1034,7 +982,8 @@ fn files_client(config: &config::Config) -> Result<LlmClient, String> {
     LlmClient::new(config).map_err(|e| e.to_string())
 }
 
-/// 打开会话：`--resume` 恢复最近的（没有历史就新开一个）；`--session <名字|路径>` 已存在则载入、否则新建。
+/// 打开会话：`--resume` 恢复「上次」那条（同 cwd → 同项目根 → 没有就新开一个）；
+/// `--session <名字|路径>` 已存在则载入、否则新建。
 fn open_session(
     config: &config::Config,
     resume: bool,
@@ -1042,20 +991,30 @@ fn open_session(
     llm: LlmClient,
     registry: Registry,
 ) -> Result<Session, String> {
-    // `-r`（无参）：挑当前目录最近的会话（子会话不参与）—— 这条策略在 `cli`，`Session` 只负责 `load`
+    // `-r`（无参）：挑「上次」那条 —— 先看同一个 cwd，再看同一个 workspace（项目根），
+    // 都没有 = 没找到 → 新建。策略在 `cli::latest_session`，`Session` 只负责 `load`
     if resume {
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.display().to_string());
+        let workspace = config.workspace.as_ref().map(|p| p.display().to_string());
         let sessions = config.storage.sessions();
-        match cli::latest_session(&sessions, cwd.as_deref()) {
+        match cli::latest_session(&sessions, cwd.as_deref(), workspace.as_deref()) {
             Some(path) => return Session::load(&path, config, llm, registry),
-            // 没有历史 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
-            // 不该把这次运行变成失败——首跑 / 刚换数据根时它必然落空）
-            None => pie::log::warn(format!(
-                "{} 中没有历史会话：开一个新会话",
-                sessions.display()
-            )),
+            // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
+            // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
+            // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
+            None => pie::log::warn(match (&cwd, &workspace) {
+                (Some(c), Some(w)) => format!(
+                    "{} 里没有 {c}（或项目根 {w} 之内）的历史会话：开一个新会话（要接别处的旧会话用 `-s`）",
+                    sessions.display()
+                ),
+                (Some(c), None) => format!(
+                    "{} 里没有 {c} 的历史会话：开一个新会话（要接别处的旧会话用 `-s`）",
+                    sessions.display()
+                ),
+                _ => format!("{} 中没有历史会话：开一个新会话", sessions.display()),
+            }),
         }
     }
     // `-s` 的解析（CLI 的规则，文档见 `docs/session-storage.md`）：
@@ -1148,6 +1107,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("minimal"), "报错要列出合法值：{err}");
+    }
+
+    /// `-w` 给的是**目录**（相对路径按 cwd 解析），不存在的直接报错；`--cwd` 已移除但报错要有人话。
+    #[test]
+    fn workspace_flag_sets_project_root_and_cwd_is_rejected() {
+        let mut config = config::Config::default();
+        apply_overrides(&mut config, &cli(&["-w", "."])).expect("`.` 是存在的目录");
+        assert!(config.workspace.is_some());
+        assert!(config.workspace_explicit, "显式给的要标记，`/cd` 才不重找");
+
+        let mut config = config::Config::default();
+        let err = apply_overrides(&mut config, &cli(&["-w", "/definitely/not/here"]))
+            .expect_err("不存在的目录要报错");
+        assert!(err.contains("--workspace"), "{err}");
+
+        // `--cwd` 还在参数表里（hidden），但 `run()` 会拒绝 —— 解析得通、语义早退
+        assert_eq!(
+            Cli::try_parse_from(["pie", "--cwd", "/tmp"]).unwrap().cwd,
+            Some(std::path::PathBuf::from("/tmp"))
+        );
     }
 
     /// `--mode` 的三种取值：`text` 补收尾换行、`json` 给一行结构化、`transcript` 给完整历史。

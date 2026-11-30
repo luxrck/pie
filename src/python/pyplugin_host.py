@@ -17,15 +17,21 @@
 # 插件（一个文件可以只写 @tool、只写 session.on(…)，或者都写）：
 #   PLUGIN_NAME = "tagbot"        # 可选：插件名（不写 = 文件名主干）。工具的归属 / 状态 / 缺省 owner 都看它
 #
-#   def no_rm(ev, S):            # ev = 事件 dict（形状与 Python 绑定那套完全一致）
+#   def no_rm(S, ev):            # `S` 在第一位；ev = 事件 dict（形状与 Python 绑定那套完全一致）
 #       if ev["tool"] == "bash" and "rm " in ev["arguments"]["command"]:
 #           return "策略拒绝：检测到 rm"     # 返回一句理由 = **否决**（只有 tool_call 有这档语义）
 #       return None                       # None = 通过
 #   session.on("tool_call", no_rm)
 #
-#   def remember(ev, S):          # 纯钩子插件也能记住东西：改 `S.state` 就行
+#   def remember(S, ev):          # 纯钩子插件也能记住东西：改 `S.state` 就行
 #       S.state["turns"] = S.state.get("turns", 0) + 1   # handler 返回时整份交回
 #   session.on("turn_done", remember)
+#
+# 工具里的会话代理：第一个位置参数标注成 `SessionProxy`（与事件回调同一个形状）：
+#   @tool(description="…")
+#   def remember(S: SessionProxy, text: str) -> str:
+#       S.state.setdefault("items", []).append(text)
+#       return "ok"
 # `S` 是「当前会话」的代理：属性 = 事实（`session_id` / `path` / `model` / `cwd`），
 # 方法 = 动作（`S.set_model(…)` / `S.cancel()` …）—— 一次远程调用，回执里的 `effective` 说清是
 # 当场生效（`cancel`）还是排到下一个 apply point（其余）。
@@ -74,6 +80,7 @@ sys.stdout = sys.stderr
 # 真绑定（见文件头）：装不上就整个宿主起不来 —— 把原因写清楚（会进 pie 的告警）。
 try:
     from pie import Tool, tool
+    from pie._tool import _wants_proxy
 except ImportError:
     print(
         "pyplugin 需要 Python 绑定 `pie`（工具里的 @tool 就是它提供的）：请把它装进 %s"
@@ -268,9 +275,13 @@ def _run(tool_obj, owner, rid, kwargs, lock, session, state):
 
     `state` 是**本会话 + 本工具**的那份 dict（上次调用结束时交回去的）：声明了
     `S: SessionProxy` 的工具拿到它、改它，**这次调用返回时整份交回**（Rust 侧写进
-    工具状态）。没声明 `S` 的老工具一点都感觉不到。`owner` 是这个工具所属插件。
+    工具状态）。没声明 `S` 的工具一点都感觉不到。`owner` 是这个工具所属插件。
     """
-    proxy = _Proxy({"session_id": session}, state, owner=owner) if tool_obj.wants_s else None
+    proxy = (
+        _Proxy({"session_id": session}, state, owner=owner)
+        if _wants_proxy(tool_obj.handler)
+        else None
+    )
     try:
         out = (
             tool_obj.handler(proxy, **kwargs)

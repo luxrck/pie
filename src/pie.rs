@@ -581,9 +581,10 @@ impl Pie {
                 dir.display()
             )));
         }
-        let mut inner = self
-            .inner
-            .with_config_edit(|c| c.workspace = Some(ws.to_path_buf()));
+        let mut inner = self.inner.with_config_edit(|c| {
+            c.workspace = Some(ws.to_path_buf());
+            c.workspace_explicit = true; // 显式给的：`/cd` 不再按新 cwd 重找项目根
+        });
         // 槽非空 → `at` 不是“换身份”（那是删掉的 `persist` 的旧行为）：要新的一条就 fork 一个新的 Pie
         {
             let slot = inner.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -622,9 +623,10 @@ impl Pie {
     /// system prompt 按 `ws` 重建（历史里那份会过时）。
     pub fn load(self, ws: &Path) -> Result<Self> {
         let dir = ws.join(SESSION_DIR);
-        let mut inner = self
-            .inner
-            .with_config_edit(|c| c.workspace = Some(ws.to_path_buf()));
+        let mut inner = self.inner.with_config_edit(|c| {
+            c.workspace = Some(ws.to_path_buf());
+            c.workspace_explicit = true;
+        });
         let tools = Registry::new(inner.config.tool_defaults());
         let session = Session::load(&dir, &inner.config, (*inner.client).clone(), tools)
             .map_err(|e| Error::Args(format!("恢复会话失败（{}）：{e}", dir.display())))?;
@@ -5072,7 +5074,8 @@ mod tests {
         let pie = pie();
         assert_eq!(
             pie.builtin_tools().names(),
-            vec!["read", "edit", "writ", "bash", "repl"]
+            vec!["read", "edit", "writ", "bash"],
+            "默认内置集不含 repl（要它得在名单里点名）"
         );
         // ① 说明式：只留 read（`ls` 这种名字是 shell 白名单，不是工具）
         assert_eq!(
@@ -5091,8 +5094,8 @@ mod tests {
             one.build_session(&one.inner.config, None).registry.names(),
             vec!["read"]
         );
-        // 原来的 `Pie` 不受影响（builder 返回新 Pie）
-        assert_eq!(pie.resolved_tools().names().len(), 5);
+        // 原来的 `Pie` 不受影响（builder 返回新 Pie）：仍是默认内置四件
+        assert_eq!(pie.resolved_tools().names().len(), 4);
     }
 
     // ------------------------------------------------------------ 会话槽 + Chat
@@ -5983,8 +5986,8 @@ mod tests {
         assert_eq!(out[0].data, "read", "子任务工具集来自 Batch::tools");
         assert_eq!(kept.lock().unwrap().len(), 2, "两条都只看到 read");
 
-        // 父 Pie 不受影响：自己新建的会话仍是内置五件
-        assert_eq!(pie.resolved_tools().names().len(), 5);
+        // 父 Pie 不受影响：自己新建的会话仍是默认内置四件
+        assert_eq!(pie.resolved_tools().names().len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

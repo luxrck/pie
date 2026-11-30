@@ -151,7 +151,9 @@ impl PyRegistry {
         }
     }
 
-    /// 内置工具集（read / edit / writ / bash / repl），私有参数从配置的 `[tools.<名字>]` 段注入。
+    /// 内置工具集（**默认四件**：read / edit / writ / bash），私有参数从配置的 `[tools.<名字>]` 段注入。
+    ///
+    /// `repl` 不在默认集里：要它用 `from_spec("read,edit,writ,bash,repl")`（或自己 `with_tool`）。
     #[staticmethod]
     fn builtins(config: &PyConfig) -> Self {
         Self {
@@ -208,12 +210,16 @@ impl PyRegistry {
         // ① 解析出四个零件（两种用法都收敛到这儿）
         let (name, description, parameters, handler) = match tool {
             Some(t) => {
-                // 声明了会话代理的工具只能由 pyplugin 宿主调：绑定是**同步直调 handler** 的，
+                // 注入参数 `S: SessionProxy`（会话代理）只能由 pyplugin 宿主给：绑定是**同步直调 handler** 的，
                 // 没有 `S` 可给 —— 到这里就报清楚，别等到调用时一个缺参数的 TypeError。
-                if t.getattr("wants_s")
-                    .and_then(|v| v.extract::<bool>())
-                    .unwrap_or(false)
-                {
+                let handler = t.getattr("handler")?;
+                let takes_s: bool = py
+                    .import("pie._tool")?
+                    .getattr("_wants_proxy")?
+                    .call1((&handler,))?
+                    .extract()
+                    .unwrap_or(false);
+                if takes_s {
                     let name: String = t.getattr("name")?.extract()?;
                     return Err(PyValueError::new_err(format!(
                         "工具 {name:?} 声明了会话代理 `S: SessionProxy`：它只能交给 `pie` 的 \
@@ -225,7 +231,7 @@ impl PyRegistry {
                     t.getattr("name")?.extract::<String>()?,
                     t.getattr("description")?.extract::<String>()?,
                     t.getattr("parameters")?,
-                    t.getattr("handler")?.unbind(),
+                    handler.unbind(),
                 )
             }
             None => {

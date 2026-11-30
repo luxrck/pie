@@ -381,7 +381,7 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 | 超时 | 同款，`timeout` 为 `Option<i64>` 秒（与 `bash` 对齐，默认不设）。 |
 | 并行 | 状态槽内的 REPL 用 `tokio::sync::Mutex` 串行化；同批 `parallel_tools` 里有多个 `repl` 调用会**排队**（顺序不保证）→ 文档写明「状态型工具建议一次一个」。 |
 | 日志 | 起/杀子进程、降级告警一律 `log::warn`（TUI 期间不能写 stderr）。 |
-| 工作目录 | 子进程 `current_dir = std::env::current_dir()`（`/cd`、`--cwd` 已改过进程 cwd）→ 与 `bash` 语义一致。 |
+| 工作目录 | 子进程 `current_dir = std::env::current_dir()`（`/cd` 改过进程 cwd）→ 与 `bash` 语义一致。 |
 | 隐私/API 边界 | 与其它工具一样：输出进历史、可被压缩。无本地专有字段问题。 |
 
 ---

@@ -208,8 +208,14 @@ impl Storage {
         self.session_dir(id).join("windows")
     }
 
-    /// 本地附件副本目录：`<root>/files/`（**图片与文档**的副本，`file-<hash>.<ext>`；
-    /// `files list|rm` 的地盘。与 `context/` 分开：那边是文本）。
+    /// 会话内的附件副本目录：`<会话>/files/`（新副本都落这儿，会话删了跟着走）。
+    pub fn session_files(&self, session: &Path) -> PathBuf {
+        session.join("files")
+    }
+
+    /// **全局**附件池：`<root>/files/`。
+    /// 只剩一个用途：**没有会话语境的落盘兜底**（ephemeral 会话 / 单测）。正常副本都在
+    /// 会话目录里（[`Storage::session_files`]），`pie files` 也不看这里。
     pub fn files(&self) -> PathBuf {
         self.root.join("files")
     }
@@ -254,25 +260,6 @@ impl Storage {
         self.root.join("memory.md")
     }
 
-    /// 项目根：从起点往上找最近的**边界**（`.git` / `.pie`）；找不到就是起点本身（**不越界往上找**）。
-    ///
-    /// 三条规矩（2026-11-23 定）：
-    ///   1. **边界与内容分开**：`.git`/`.pie` 只回答“项目到哪儿为止”，不再与提示词文件混在一起判；
-    ///   2. **无边界不越界**：没有 `.git`/`.pie` 就把起点当项目根（否则 `~/MEMORY.md` / 上层别人的
-    ///      `MEMORY.md` 会被静默吃进来）；
-    ///   3. 提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）在边界内**各自独立**取（可以来自不同层）。
-    ///
-    /// 只服务提示词文件的解析（[`Storage::prompt_file_at`]）—— 与数据根（`root`）无关：
-    /// 提示词跟**项目**走，数据根跟用户 / `PIE_HOME` 走。
-    pub fn project_root_at(&self, from: &Path) -> PathBuf {
-        let start = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
-        start
-            .ancestors()
-            .find(|dir| dir.join(".git").exists() || dir.join(".pie").exists())
-            .map(Path::to_path_buf)
-            .unwrap_or(start)
-    }
-
     /// 在**给定项目根**里读一份运行时提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）。
     ///
     /// 绝对路径直接用；相对路径只看 `root` 本身（**不再退回 cwd**：项目根是显式给的）。
@@ -311,19 +298,21 @@ impl Storage {
     ///
     /// 返回**落盘路径**——文件名主干就是 id（`file-<hash>` / `<prefix>-<hash>` / `window-<hash>`，
     /// 全是内容寻址的：同内容只落一份，已存在则不动），要 hash 段用 [`hash_of`]。
-    /// 作用域由 `session` 定：`Blob` 进**全局** `files/`（必须不给），`Raw` / `Window` 进**会话目录**
-    /// 下的 `context/` / `windows/`（必须给）。给错方向直接 `Err` —— 别让它静默写到全局。
+    /// 作用域由 `session` 定：`Blob` 进**会话目录**下的 `files/`（没有会话才落全局池），
+    /// `Raw` / `Window` 进会话目录下的 `context/` / `windows/`（必须给）。
     pub fn store(&self, session: Option<&Path>, what: StoreType<'_>) -> std::io::Result<PathBuf> {
         fn scope_err(msg: &str) -> std::io::Error {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string())
         }
         let (dir, name, body, mode): (PathBuf, String, &[u8], Option<u32>) = match what {
             StoreType::Blob { data, ext } => {
-                if session.is_some() {
-                    return Err(scope_err("Blob 落全局池 files/，不要给会话目录"));
-                }
+                // 附件副本跟会话走（会话删了副本跟着走）；没有会话语境才落全局池
+                let dir = match session {
+                    Some(session) => self.session_files(session),
+                    None => self.files(),
+                };
                 (
-                    self.files(),
+                    dir,
                     format!("file-{}{}", hash_id(data), safe_ext(ext)),
                     data,
                     Some(0o600),
@@ -1113,6 +1102,35 @@ fn migrate_legacy_files(raw: &mut toml::Table) {
     }
 }
 
+// ---------------------------------------------------------------- 项目根
+
+/// 默认的项目根标记（与 Codex 的 `project_root_markers` 默认值一致）：只看 `.git`。
+///
+/// 为什么默认**不含** `.pie`：`.pie` 是**数据根标记**（[`pie_dir`] 见到 `<cwd>/.pie` 就把数据根
+/// 钉进项目）。让它兼任项目边界，等于让「数据根目录」冒充成项目 —— 默认的 `~/.pie` 一旦存在，
+/// home 下任何没有 git 的项目都会把 `~/MEMORY.md` / `~/AGENTS.md` 当项目文件注入进来。
+/// 要老行为就在配置里加回来：`project_root_markers = [".git", ".pie"]`。
+pub fn default_project_root_markers() -> Vec<String> {
+    vec![".git".to_string()]
+}
+
+/// 项目根：从 `from` 往**上**找最近一个含 `markers` 里任一名字的目录；一路到 `/` 都没有 → `None`。
+///
+/// 语义照 Codex 的 `project_root_markers`：
+///   - 只认**最近**的，不越过去找更上层（`from` 自己带标记就是它）；
+///   - `markers` 为空 = 关闭自动查找（只有 `-w` / `Pie::at(ws)` 能给出 workspace）；
+///   - 判定用 `exists()`：`git worktree` / submodule 的 `.git` 是**文件**，也算标记。
+pub fn project_root_at(from: &Path, markers: &[String]) -> Option<PathBuf> {
+    if markers.is_empty() {
+        return None;
+    }
+    let start = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
+    start
+        .ancestors()
+        .find(|dir| markers.iter().any(|m| dir.join(m).exists()))
+        .map(Path::to_path_buf)
+}
+
 // ---------------------------------------------------------------- Config
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1168,13 +1186,33 @@ pub struct Config {
     /// 运行时属性（不落盘）：数据存储（默认 `PIE_HOME` / `./.pie` / `~/.pie`；测试可注入临时 root）。
     #[serde(skip)]
     pub storage: Storage,
+    /// **项目根标记**：从 cwd 往上找最近一个含这些名字的目录当项目根（默认 `[".git"]`）。
+    ///
+    /// 配置里可改：`project_root_markers = [".git", "Cargo.toml"]`；空数组 = 不自动找。
+    pub project_root_markers: Vec<String>,
+
     /// 运行时属性（不落盘）：**工作区（项目根）** —— `MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取。
     ///
-    /// `None` = 不属于任何项目（只注入全局 `<数据根>/memory.md`）。谁会设它：
+    /// `None` = 不属于任何项目。谁会设它：
     ///   - `Pie::at(ws)` / `Pie::load(ws)`：= `ws`（显式，**不往上找**）；
-    ///   - CLI 启动时：= `storage.project_root_at(cwd)`（从 cwd 往上找边界，保持“我在这个项目里”的语义）。
+    ///   - CLI：`-w/--workspace` 显式给 > 启动时自动往上找（[`project_root_at`] + `project_root_markers`）。
     #[serde(skip)]
     pub workspace: Option<PathBuf>,
+
+    /// 运行时属性（不落盘）：**cwd 层** —— CLI 设成进程 cwd（`$PWD`）。
+    ///
+    /// 为什么单独一个字段而不是让 `workspace` 兜底成 cwd：cwd 是「我此刻站在哪」，
+    /// workspace 是「项目在哪」，两者可以不同（`-w` 指向别的目录时）。更要紧的是提示词层的
+    /// 优先级要说得清：**cwd 层最具体，最后拼**（与 Codex「root → cwd 逐层」一致）。
+    ///
+    /// ⚠ SDK **不设**它：`Pie::at(ws)` 的库语义不该被调用方的进程 cwd 影响。
+    #[serde(skip)]
+    pub prompt_cwd: Option<PathBuf>,
+
+    /// 运行时属性（不落盘）：`workspace` 是**显式给的**（`-w` / `Pie::at`）。
+    /// `true` 时 `/cd` 不重找项目根（用户说了算）。
+    #[serde(skip)]
+    pub workspace_explicit: bool,
 }
 
 impl Default for Config {
@@ -1204,7 +1242,10 @@ impl Default for Config {
             system_prompt: None,
             append_system_prompt: Vec::new(),
             storage: Storage::default(),
+            project_root_markers: default_project_root_markers(),
             workspace: None,
+            prompt_cwd: None,
+            workspace_explicit: false,
         }
     }
 }
@@ -1667,12 +1708,51 @@ where
 
 // ---------------------------------------------------------------- system prompt
 
+/// 提示词分层取文件：**workspace（项目根）→ cwd**，含两端、按路径去重。
+///
+/// - `workspace` 是 cwd 的祖先 → 中间的每一层都算（与 Codex「root → cwd 逐层」一致），
+///   这样才能出现「根 / 子目录各自有 AGENTS.md」；
+/// - `workspace` 与 cwd 无关（`-w /other`）→ 就两层：`[workspace, cwd]`，workspace 在前；
+/// - 只有一个 → 一层；都没有 → 空（只剩全局记忆）。
+///
+/// 顺序即优先级：**越靠后越具体**。SYSTEM.md / MEMORY.md 取**最后一份存在的**（覆盖），
+/// AGENTS.md **逐层叠加**（说明性文件，多层的都要看）。
+pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
+    let ws = config.workspace.as_deref();
+    let cwd = config.prompt_cwd.as_deref();
+    match (ws, cwd) {
+        (Some(ws), Some(cwd)) if cwd.starts_with(ws) => {
+            let mut chain: Vec<PathBuf> = cwd
+                .ancestors()
+                .take_while(|dir| dir.starts_with(ws))
+                .map(Path::to_path_buf)
+                .collect();
+            chain.reverse(); // ws → … → cwd
+            chain
+        }
+        (Some(ws), Some(cwd)) => {
+            let mut out = Vec::new();
+            if ws != cwd {
+                out.push(ws.to_path_buf());
+            }
+            out.push(cwd.to_path_buf());
+            out
+        }
+        (Some(ws), None) => vec![ws.to_path_buf()],
+        (None, Some(cwd)) => vec![cwd.to_path_buf()],
+        (None, None) => Vec::new(),
+    }
+}
+
 /// 按分层组装 system prompt：SYSTEM.md（角色）+ AGENTS.md（项目）+ 记忆（存在即加载）
 /// + **运行时状态节**（永远在最后，见 [`RUNTIME_STATE_HEADING`]）。
 ///
-/// **项目提示词只在给了 `config.workspace` 时注入**（2026-11-23）：`Pie::at(ws)` / `load(ws)` 会设它，
-/// CLI 在启动时设成「从 cwd 解析出的项目根」；SDK 不调 `at` 就是 `None` —— 那时只注入全局
-/// `<数据根>/memory.md`（cwd 不可信，不该隐式决定注入哪个项目的规则）。
+/// 层级见 [`prompt_layers`]：`workspace`（项目根，`-w` 或自动找）→ cwd（CLI 独有）。
+/// 每类文件的取法**故意不一样**：
+///   - `SYSTEM.md`（角色）：取**最深**一份，整份替换基础提示（多份无法叠加，且换人设是大事）；
+///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（借 Codex 的做法：多层的约定都要满足）；
+///   - `MEMORY.md`（记忆）：取**最深**一份（事实清单叠几份会互相矛盾，且越深越具体）；
+///   - 全局 `<数据根>/memory.md` 永远注入，排在最前。
 ///
 /// `system_prompt` 非空时替换 SYSTEM.md 基础提示；`append_system_prompt` 追加到记忆之后、运行时状态之前。
 pub fn build_system_prompt(
@@ -1680,11 +1760,13 @@ pub fn build_system_prompt(
     system_prompt: Option<&str>,
     append_system_prompt: &[String],
 ) -> String {
-    let root = config.workspace.as_deref();
+    let layers = prompt_layers(config);
     let base = match system_prompt {
         Some(s) => s.to_string(),
-        None => root
-            .and_then(|root| config.storage.system_file_at(root))
+        None => layers
+            .iter()
+            .rev()
+            .find_map(|dir| config.storage.system_file_at(dir))
             .map(|f| f.text)
             .unwrap_or_default(),
     };
@@ -1698,31 +1780,38 @@ pub fn build_system_prompt(
 
     let mut parts = vec![base];
 
-    if let Some(agents) = root
-        .and_then(|root| config.storage.agents_file_at(root))
+    // AGENTS.md：逐层叠加（根 → cwd）。只有一层时保持原样（不加标题，提示词逐字不变）；
+    // 多层才加「## 项目说明（路径）」把来源说清。
+    let agents: Vec<PromptFile> = layers
+        .iter()
+        .filter_map(|dir| config.storage.agents_file_at(dir))
         .filter(|f| !f.text.is_empty())
-    {
-        parts.push(agents.text);
+        .collect();
+    if agents.len() == 1 {
+        parts.push(agents[0].text.clone());
+    } else if agents.len() > 1 {
+        parts.push(
+            agents
+                .iter()
+                .map(|f| format!("# {}\n{}", f.path.display(), f.text))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
     }
 
     let mut memories: Vec<String> = Vec::new();
     let global = config.storage.global_memory();
     let global_memory = std::fs::read_to_string(&global).unwrap_or_default();
     if !global_memory.is_empty() {
-        memories.push(format!(
-            "## 全局记忆（{}）\n```markdown\n{global_memory}\n```",
-            global.display()
-        ));
+        memories.push(format!("# {}\n{global_memory}", global.display()));
     }
-    if let Some(memory) = root
-        .and_then(|root| config.storage.project_memory_at(root))
+    if let Some(memory) = layers
+        .iter()
+        .rev()
+        .find_map(|dir| config.storage.project_memory_at(dir))
         .filter(|f| !f.text.is_empty())
     {
-        memories.push(format!(
-            "## 项目记忆（{}）\n```markdown\n{}\n```",
-            memory.path.display(),
-            memory.text
-        ));
+        memories.push(format!("# {}\n{}", memory.path.display(), memory.text));
     }
     if !memories.is_empty() {
         parts.push(memories.join("\n\n"));
@@ -2525,8 +2614,8 @@ lean = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 三份运行时提示词文件的解析只有一条路：`Storage::prompt_file`（绝对 → 项目根 → cwd）。
-    /// 项目根 = 从 cwd 往上第一个含提示词文件或 `.git` 的目录。
+    /// 三份运行时提示词文件的解析只有一条路：`Storage::prompt_file_at(dir, name)`；
+    /// 项目根 = 从 cwd 往上第一个含 `project_root_markers`（默认 `.git`）的目录，**不越过去**。
     #[test]
     fn prompt_files_resolve_from_project_root_then_cwd() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2543,9 +2632,10 @@ lean = true
         let root = root.canonicalize().unwrap();
         let nested = nested.canonicalize().unwrap();
 
-        // 从起点往上找**边界**（这里用 `.git`）：项目根 = 含 `.git` 的那层
+        // 从起点往上找**标记**（默认 `.git`）：项目根 = 含 `.git` 的那层
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        assert_eq!(storage.project_root_at(&nested), root);
+        let markers = default_project_root_markers();
+        assert_eq!(project_root_at(&nested, &markers), Some(root.clone()));
         let agents = storage.agents_file_at(&root).expect("AGENTS.md 在项目根");
         assert_eq!(agents.path, root.join("AGENTS.md"));
         assert_eq!(agents.text, "项目说明");
@@ -2562,21 +2652,89 @@ lean = true
                 .text,
             "cwd 下的相对子路径"
         );
-        // **没有边界 → 不越界**：起点自己当项目根（所以看得到 `nested/MEMORY.md`，看不到上层的）
-        // 先把刚建的那个 `.git` 拆了 —— 不然边界还在，“无边界”这个前提就不成立。
+        // **没有标记 → 没有项目根**（不是“越界往上找”）：上层 `MEMORY.md` 一概不看
+        // 先把刚建的那个 `.git` 拆了 —— 不然标记还在，“无标记”这个前提就不成立。
         std::fs::remove_dir(root.join(".git")).unwrap();
         std::fs::write(nested.join("MEMORY.md"), "深的记忆").unwrap();
-        let no_boundary = storage.project_root_at(&nested);
-        assert!(
-            no_boundary.ends_with("deep") || no_boundary == nested,
-            "{no_boundary:?}"
-        );
         assert_eq!(
-            storage.project_memory_at(&no_boundary).unwrap().text,
-            "深的记忆"
+            project_root_at(&nested, &markers),
+            None,
+            "没有标记 = 没有项目根"
         );
+        // 自定义标记：`Cargo.toml` 也算
+        std::fs::write(nested.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        let custom = vec!["Cargo.toml".to_string()];
+        assert_eq!(project_root_at(&nested, &custom), Some(nested.clone()));
+        // 空数组 = 关掉自动查找
+        assert_eq!(project_root_at(&nested, &[]), None);
 
         std::env::set_current_dir(&saved).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 提示词分层：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），`AGENTS.md` **逐层叠加**。
+    #[test]
+    fn prompt_layers_cover_roles_and_stack_agents() {
+        let base = std::env::temp_dir().join(format!("pie-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("proj");
+        let sub = root.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("SYSTEM.md"), "根人设").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "根约定").unwrap();
+        std::fs::write(root.join("MEMORY.md"), "根记忆").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "子约定").unwrap();
+        std::fs::write(sub.join("MEMORY.md"), "子记忆").unwrap();
+        std::fs::write(sub.join("SYSTEM.md"), "子人设").unwrap();
+
+        let config = Config {
+            storage: Storage::at(base.join("data")),
+            workspace: Some(root.clone()),
+            prompt_cwd: Some(sub.clone()),
+            ..Config::default()
+        };
+        assert_eq!(
+            prompt_layers(&config),
+            vec![root.clone(), root.join("a"), sub.clone()],
+            "层 = 项目根 → … → cwd（含两端）"
+        );
+        let text = build_system_prompt(&config, None, &[]);
+        assert!(text.starts_with("子人设"), "SYSTEM.md 取最深一份：{text}");
+        assert!(!text.contains("根人设"), "浅的那份不叠加");
+        assert!(
+            text.contains("根约定") && text.contains("子约定"),
+            "AGENTS.md 逐层叠加"
+        );
+        assert!(
+            text.contains("子记忆") && !text.contains("根记忆"),
+            "MEMORY.md 覆盖"
+        );
+
+        // 只有 cwd 一层（没有项目根）→ 只按 cwd 取，**不往上看**
+        std::fs::write(base.join("MEMORY.md"), "上层记忆").unwrap();
+        let config = Config {
+            storage: Storage::at(base.join("data")),
+            workspace: None,
+            prompt_cwd: Some(root.clone()),
+            ..Config::default()
+        };
+        assert_eq!(prompt_layers(&config), vec![root.clone()]);
+        let text = build_system_prompt(&config, None, &[]);
+        assert!(
+            !text.contains("上层记忆"),
+            "没有项目根就不再越界往上取：{text}"
+        );
+
+        // workspace 与 cwd 无关（`-w /other`）→ 两层，workspace 在前
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let config = Config {
+            storage: Storage::at(base.join("data")),
+            workspace: Some(other.clone()),
+            prompt_cwd: Some(sub.clone()),
+            ..Config::default()
+        };
+        assert_eq!(prompt_layers(&config), vec![other, sub]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2590,9 +2748,10 @@ lean = true
             storage: storage.clone(),
             ..Config::default()
         };
-        // 按**路径**判有无：项目记忆里可能碰巧引用了「## 全局记忆（…）」这个形状
+        // 按**路径**判有无：项目记忆里可能碰巧引用了「全局记忆」这几个字
         // （本仓 MEMORY.md 就写过）——拿那串当断言会自打脸。
-        let marker = format!("## 全局记忆（{}）", storage.global_memory().display());
+        // 提示词里记忆块的头现在是 `# <路径>`（2026-11-30 起，原来是 `## 全局记忆（…）` + code fence）。
+        let marker = format!("# {}", storage.global_memory().display());
         let before = build_system_prompt(&config, None, &[]);
         assert!(!before.contains(&marker), "没文件就不拼这块");
 

@@ -1,5 +1,3 @@
-# MEMORY.md — 项目持久记忆
-
 > 会话开始时自动拼进 system prompt。只记**跨会话仍然有效**的东西：当前状态、用户偏好、红线、待办。
 > 长文都在文档里：`docs/internals.md`（架构 + 代码约定，**改代码前读**）、`docs/build.md`（构建 / 环境 / 踩坑）、
 > `docs/CHANGELOG.md`（历史与来龙去脉）。与代码冲突时**以代码为准**，过时条目就地改或删。
@@ -23,9 +21,14 @@
 
 - 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：bin `pie` + lib `pie` + `bindings/pie-py`（独立 workspace）；
   两个 `Cargo.toml` 都是 edition 2024。本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
-- 内置 5 个工具（read / edit / writ / bash / repl）+ 两种插件：`<数据根>/plugins/*.py`（长活 Python 宿主）、
+- 内置 5 个工具（read / edit / writ / bash / repl；**默认集只有前 4 个**——`repl` 要显式点名，
+  `--tools read,edit,writ,bash,repl` / `p.tools("repl")`）+ 两种插件：`<数据根>/plugins/*.py`（长活 Python 宿主）、
   `*.sh`（一个脚本 = 一个工具，零解释器依赖）。
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
+- **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
+  项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
+  数据根 = `PIE_HOME` → `<cwd>/.pie` → `~/.pie`（`-c` 可换）。提示词按层取：`workspace → … → cwd`，
+  `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加；cwd 层只有 CLI 有（`Config.prompt_cwd`，SDK 不设）。
 - 模块清单、数据流、各层约定、已知限制 → `docs/internals.md`（改代码前扫一遍）。
 
 ## 红线（踩过的坑，改代码前对照）

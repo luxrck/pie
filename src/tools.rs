@@ -106,7 +106,8 @@ pub enum Attachment {
         path: PathBuf,
         mime: String,
         size: u64,
-        /// `text_recognition` / `rich_layout_recognition` / `user_data`（由工具结合配置算出来）
+        /// `text_recognition` / `rich_layout_recognition` / `user_data`
+        /// （`read` 结合配置自己算；插件在头区交的文档由 [`crate::session::Session::settle_output`] 算）
         purpose: crate::llm::Purpose,
     },
     /// **只给界面**（TUI 的 REPL 画布）——模型看不到。
@@ -145,6 +146,10 @@ pub struct ToolOutput {
     pub headers: Header,
     pub body: ToolBody,
     /// 产出的图（见 [`Attachment`]）—— `Model` 那条会进请求体，`Canvas` 只给界面
+    ///
+    /// 只有**内置工具**造它（`read` / `repl` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
+    /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
+    /// [`crate::session::Session::settle_output`] 在投递现场摘出来解析。
     pub attachments: Vec<Attachment>,
     /// 这次调用**怎么结束的**（成功 / 失败 / 取消 / 超时）。
     ///
@@ -2248,14 +2253,17 @@ impl Registry {
         &self.owners
     }
 
-    /// 全量内置工具。
+    /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
+    ///
+    /// `repl` **不在这儿**（默认集尽量小：它是个长活解释器，不用的人不该在 schema 里付这份预算）。
+    /// 要它得**显式点名**：`--tools read,edit,writ,bash,repl` / `p.tools("repl")`，
+    /// 或自己 `Registry::empty(..).with_tool::<repl::Repl>("repl")`。
     pub fn new(defaults: HashMap<String, toml::Table>) -> Self {
         Self::empty(defaults)
             .with_tool::<Read>("read")
             .with_tool::<Edit>("edit")
             .with_tool::<Writ>("writ")
             .with_tool::<Bash>("bash")
-            .with_tool::<crate::repl::Repl>("repl")
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -2439,7 +2447,9 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
-/// - `Some("builtin")` → 显式全量（内置 + 已加载的插件工具）—— 简称，避免把五个名字抄一遍。
+/// - `Some("builtin")` → 显式全量（内置 + 已加载的插件工具）—— 简称，避免把四个名字抄一遍。
+///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `repl`**）
+///   + 插件工具；想要 `repl` 得在名单里点名，如 `"builtin"` 换成 `"read,edit,writ,bash,repl"`。
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 插件工具，见 `pyplugin::load` / `shplugin::load`）：
 /// 「一个非内置名字是插件工具还是 shell 子命令」得先知道插件工具都叫什么。
@@ -2481,8 +2491,13 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         }
     }
 
-    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `builtin`）
-    if allow_cmds.is_empty() && enabled_plugins.is_empty() && enabled.len() == BUILTINS.len() {
+    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `builtin`）。
+    // ⚠ 但全量（`registry`）默认**不含 `repl`**：列了 repl 就不能短路，得走下面重建把它装回去。
+    if allow_cmds.is_empty()
+        && enabled_plugins.is_empty()
+        && enabled.len() == BUILTINS.len()
+        && !enabled.contains(&"repl")
+    {
         return registry;
     }
 
@@ -3522,13 +3537,12 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
-    /// 内置工具的注册名与顺序（`writ` / `bash` 是用户点名改的名，别再改回去）。
+    /// 默认内置工具的注册名与顺序（`writ` / `bash` 是用户点名改的名，别再改回去）。
+    ///
+    /// `repl` **不在默认集里**（默认只装四件）：要它得在 `--tools` 名单里点名。
     #[test]
     fn builtin_tool_names() {
-        assert_eq!(
-            builtin().names(),
-            vec!["read", "edit", "writ", "bash", "repl"]
-        );
+        assert_eq!(builtin().names(), vec!["read", "edit", "writ", "bash"]);
     }
 
     /// `read` 的独有能力（图片走多模态）只写在它自己的 description 里
@@ -3627,11 +3641,11 @@ mod tests {
 
     #[test]
     fn tools_from_spec_selects_and_restricts() {
-        // 无 spec → 全量
+        // 无 spec → 默认全量（四件；`repl` 不在默认集里）
         let all = tools_from_spec(None, builtin());
         let mut names = all.names();
         names.sort();
-        assert_eq!(names, vec!["bash", "edit", "read", "repl", "writ"]);
+        assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
 
         // 显式空串 → **一个工具都没有**（与「不给」区分开）
         let none = tools_from_spec(Some(""), builtin());
@@ -3639,15 +3653,19 @@ mod tests {
         let none = tools_from_spec(Some("   "), builtin());
         assert!(none.names().is_empty(), "空白也算空");
 
-        // `builtin` → 全量（简称，省得抄五个名字）
+        // `builtin` → 全量（简称，省得抄四个名字）
         let builtin_only = tools_from_spec(Some("builtin"), builtin());
         let mut names = builtin_only.names();
         names.sort();
-        assert_eq!(names, vec!["bash", "edit", "read", "repl", "writ"]);
+        assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
 
-        // 内置全列且无白名单 → 也走全量
+        // 五个全列（含 repl）→ **不能短路回全量**（全量没有 repl），得走重建把它装回去
         let reg = tools_from_spec(Some("read,edit,writ,bash,repl"), builtin());
         assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "repl"]);
+
+        // 只点名 repl → 也能装上（默认集里没有它）
+        let reg = tools_from_spec(Some("repl"), builtin());
+        assert_eq!(reg.names(), vec!["repl"]);
 
         // 只列老四件 → 不给 repl（没列就不给）
         let reg = tools_from_spec(Some("read,edit,writ,bash"), builtin());

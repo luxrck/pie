@@ -304,7 +304,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   「同内容同后缀」这条前提放松成「同一类源文件同后缀」。
 - **`Attachment::{Image, File, Canvas}`**（拆掉 `Model`）：`dim` 只归 `Image`；`File` 自带 `purpose`
   （工具算：扩展名 + 注入的 `[files] purpose`）。`Attachment` 不序列化/不落盘/不进事件 → 拆变体零迁移；
-  pyplugin **不能**产附件（只有 shplugin 的 `image=` 头，且它只出图）。
+  **三种工具都能交图**：内置工具直接造 `Attachment`，`*.sh` 插件与 Python 工具走头区 `image`
+  （`Attachment::images_from_headers` 一处解析）。文档（PDF 等）目前只有内置 `read` 能交。
 - **`Delivered::File` → `Delivered::Uploaded`**（`Inline` 不动）：两者是一对（引用云端件 / 内联字节）；
   改完后 "file" 不再同时指「本地文件」「云端件」「协议块类型」三层。
 - **缓存键 = `<本地副本主干>#<purpose>`**（`Session.files`）：同一份 pdf 换了 `[files] purpose`
@@ -317,11 +318,14 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   `purpose = "off"`（两层枚举：配置层 `DocPurpose` 含 `Off`，协议层 `llm::Purpose` 不含，单向 `from_doc`
   → "给服务端发 off" 构造不出来）。**`vision` 已移除**（2026-11-29）：图送不送只看
   `files.api` / `image_fallback`（两者都 false = 完全不送图）。
+  ⚠ 这两个开关只管**投递**，不管副本：图 / 文档每次都会先落一份会话副本（`<会话>/files/`），
+  关掉它们只是「不让模型看到」，会话里的原件仍在（删会话才回收）。
   老键靠 `migrate_legacy_files` 在**反序列化前改 raw TOML** 搬进去（serde 会静默忽略未知顶层键，
   不搬就等于丢掉用户配的值），`save()` 一次就只剩新形状。
   **`image_fallback` 默认 `false` 是行为变化**：以前"没 API 就内联 base64"，现在默认宁可不送图
   （base64 会永久留在历史里每轮重发）。
-- **文档落本地副本**（与图统一：`files rm` / `sync` / `files list` 一套逻辑）；**TTL 默认 30**，
+- **文档落本地副本**（与图统一：副本进**会话目录**的 `files/`，与图同一套 `store` / `sync` 逻辑；
+  `pie files` 那套只管云端）；**TTL 默认 30**，
   `ttl_days = 0` 才是永久（文档重传要**重新按页计费**，所以能设 0 但不默认 0）。
 - 文档上传：**没有单独的超时**（2026-11-29 统一）：`timeout_seconds`（默认 120s）就是静默期口径，
   建连 / 发完 body 等响应头 / 逐块读 body 各自用它。`Timeout` / `504` **不重试**（只有

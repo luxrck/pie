@@ -13,7 +13,8 @@
 //!     「无法用 entry 表达」的改动才压实重写；
 //!   - 恢复时**丢弃文件里的 system 消息**，按当前 SYSTEM.md / AGENTS.md / MEMORY.md 重建
 //!     （提示词会变，历史里那份旧 system 没有意义）；
-//!   - resume 按 `session.jsonl` 的 mtime 选最新、「同 cwd 优先」（header 的 `cwd` + `cwd_change`）；
+//!   - resume 的阶梯：**同 cwd → 同 workspace（项目根，含子目录）→ 没找到（新建）**，
+//!     每级都按 `session.jsonl` 的 mtime 取最新；不拿别的项目 / 别的目录的会话凑数（跨处用 `-s`）；
 //!     子会话（`parent` 非空）不参与；未知字段 serde 直接忽略；
 //!   - **老会话**（`meta.json` + `messages.jsonl`）只当 **fallback** 读（不在新会话里再写）。
 //!
@@ -814,6 +815,27 @@ impl Session {
         });
     }
 
+    /// 工作目录变了（TUI 的 `/cd`）：按新 cwd 重算提示词层，并重拼 `messages[0]`。
+    ///
+    /// - `prompt_cwd` 换到新 cwd（**cwd 层是最深的那层**，最具体）；
+    /// - `workspace` **没被显式指定**（没有 `-w`、不是 `Pie::at`）→ 按新 cwd 重找项目根；
+    ///   显式给了就不动（用户说了算）；
+    /// - 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
+    ///
+    /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
+    pub fn resync_after_cd(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        self.config.prompt_cwd = Some(cwd.clone());
+        if !self.config.workspace_explicit {
+            self.config.workspace =
+                crate::config::project_root_at(&cwd, &self.config.project_root_markers);
+        }
+        if self.system_override.is_none() {
+            self.refresh_system_prompt();
+        }
+    }
+
     /// 按当前配置 + `system_override` 重拼 `messages[0]`（建会话 / `-r` / `/clear` / 换提示词都用它）。
     fn refresh_system_prompt(&mut self) {
         let message = system_message(&self.config, self.system_override.as_deref());
@@ -1523,10 +1545,10 @@ impl Session {
         // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
         let mut delivered: Vec<Delivered> = Vec::new();
         for (call, outcome) in tool_calls.iter().zip(outcomes) {
-            let out = match outcome {
+            let mut out = match outcome {
                 Some(out) => out,
                 // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
-                // API 会拒）；结果事件已在 `tool_call` 里推过
+                // API 会拒；结果事件已在 `tool_call` 里推过
                 None => {
                     interrupted = true;
                     ToolOutput::text(CANCEL_TEXT).cancelled()
@@ -1536,7 +1558,8 @@ impl Session {
             // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
             // （`file_id`）或内联 base64，`repl` 的画布图记进会话状态的 `repl.images`（落成 `custom` 条目）。
             // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
-            let attachments = self.settle_output(call, &out).await;
+            // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
+            let attachments = self.settle_output(call, &mut out).await;
             delivered.extend(attachments);
             // 工具自带落盘（bash / repl / pyplugin 超限）→ 消息**进历史前**就带上原文指针（工具级），
             // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
@@ -1584,7 +1607,10 @@ impl Session {
     /// 所以图文与文档**同一条路**：紧随 tool 消息的一条 `synthetic` user 消息（`synthetic` → 不计轮次、
     /// 不是压缩的轮次边界、TUI 不画成用户输入）。
     ///
-    /// 图的两条投递路，取决于配置：
+    /// **副本与投递是两件事**（[`Session::store_copy`]）：图 / 文档每次都先在会话里落一份
+    /// （`<会话>/files/`，删会话即回收；ephemeral 回落全局池），**跟传不传无关**。
+    ///
+    /// 投递（能不能让模型看到）取决于配置：
     ///
     /// - `files.api` → 先走 Files API 上传：拿到 `file_id` 就只挂 id（历史里不存图）；
     /// - 否则（或上传失败）→ **只有 `image_fallback` 开着才回退内联 base64**（`image_url` data URI）——
@@ -1593,10 +1619,121 @@ impl Session {
     ///
     /// 文档只有上传一条路（协议不认内联文档）。源文件被换过（大小对不上）就不送；
     /// `Canvas`（只给界面）只登记、不投递。
-    async fn settle_output(&mut self, call: &ToolCall, out: &ToolOutput) -> Vec<Delivered> {
+    ///
+    /// **头区的 `attachments` 也在这里解析**（插件交附件的唯一通道）：`*.sh` / `*.py` 只会输出
+    /// 文本，拿不到 [`Attachment`] 这个类型 —— 所以它们在头区里写路径（路径 / 路径数组 /
+    /// `{"path", "purpose"}`），由这里摘出来变成与内置工具同样的附件，走同一条投递路。
+    /// 它是**宿主消费的键**：读出来就从头区删掉，模型看不到（与 `state` 同款）。
+    async fn settle_output(&mut self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Delivered> {
         let mut delivered = Vec::new();
         let name = call.function.name.as_str();
-        for att in &out.attachments {
+        // 头区声明的路径 → 附件（与 `read` / `repl` 直接造的那些汇成一批，下面同一个循环处理）。
+        // 认不出的扩展名 / 文件不在 / `[files] purpose = off` 的文档 → **只告警跳过**，不是工具错误。
+        let mut declared: Vec<Attachment> = Vec::new();
+        for value in crate::header::take(&mut out.headers, "attachments") {
+            let items: Vec<&Value> = match &value {
+                Value::Array(items) => items.iter().collect(),
+                single => vec![single],
+            };
+            for item in items {
+                // 字符串 = 路径（种类按扩展名定）；对象 = `{"path": …, "purpose": …}`（purpose 只给文档用）
+                let (raw, purpose) = match item {
+                    Value::String(path) => (path.as_str(), None),
+                    Value::Object(map) => match map.get("path").and_then(Value::as_str) {
+                        Some(path) => (path, map.get("purpose").and_then(Value::as_str)),
+                        None => {
+                            crate::log::warn(format!(
+                                "[warn] {name}: attachments 条目没有 path，跳过"
+                            ));
+                            continue;
+                        }
+                    },
+                    _ => {
+                        crate::log::warn(format!(
+                            "[warn] {name}: attachments 条目既不是路径也不是对象，跳过"
+                        ));
+                        continue;
+                    }
+                };
+                let path = Path::new(raw);
+                let ext = path
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+                    .unwrap_or_default();
+                let Ok(meta) = std::fs::metadata(path) else {
+                    crate::log::warn(format!(
+                        "[warn] {name}: attachments 里的 {} 不在了，跳过",
+                        path.display()
+                    ));
+                    continue;
+                };
+                if !meta.is_file() {
+                    crate::log::warn(format!(
+                        "[warn] {name}: attachments 里的 {} 不是文件，跳过",
+                        path.display()
+                    ));
+                    continue;
+                }
+                let Some(mime) = config::mime_of_ext(&ext) else {
+                    crate::log::warn(format!(
+                        "[warn] {name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
+                        path.display()
+                    ));
+                    continue;
+                };
+                if let Some(kind) = config::doc_kind(&ext) {
+                    // 文档：解析档听 `[files] purpose`（`off` 是**花钱开关**，插件不能绕过去）；
+                    // 表格 / 电子书固定 `user_data`（与 `read` 同一套判断）。
+                    let configured = match purpose {
+                        None => self.config.files.purpose,
+                        Some("off") => config::DocPurpose::Off,
+                        Some("text_recognition") => config::DocPurpose::Text,
+                        Some("rich_layout_recognition") => config::DocPurpose::Rich,
+                        Some(other) => {
+                            crate::log::warn(format!(
+                                "[warn] {name}: attachments 里的 purpose={other} 不认识\
+                                 （认 off / text_recognition / rich_layout_recognition），跳过"
+                            ));
+                            continue;
+                        }
+                    };
+                    let purpose = if configured == config::DocPurpose::Off {
+                        None
+                    } else if kind == config::DocKind::Data {
+                        Some(Purpose::UserData)
+                    } else {
+                        Purpose::from_doc(configured)
+                    };
+                    let Some(purpose) = purpose else {
+                        crate::log::warn(format!(
+                            "[warn] {name}: `[files] purpose = off`，{} 不投递",
+                            path.display()
+                        ));
+                        continue;
+                    };
+                    declared.push(Attachment::File {
+                        path: path.to_path_buf(),
+                        mime: mime.to_string(),
+                        size: meta.len(),
+                        purpose,
+                    });
+                } else if mime.starts_with("image/") {
+                    // 尺寸不嗅探（插件没必要为一张图再算一遭）：`dim` 只用于给模型的说明文字
+                    declared.push(Attachment::Image {
+                        path: path.to_path_buf(),
+                        mime: mime.to_string(),
+                        size: meta.len(),
+                        dim: None,
+                    });
+                } else {
+                    crate::log::warn(format!(
+                        "[warn] {name}: attachments 里的 {} 不是图片也不是文档，跳过",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        for att in out.attachments.iter().chain(&declared) {
             match att {
                 Attachment::Image {
                     path, mime, size, ..
@@ -1608,9 +1745,8 @@ impl Session {
                     if *size > 0 && data.len() as u64 != *size {
                         continue;
                     }
-                    if self.config.files.api
-                        && let Some(file_id) = self.ensure_image_file(&data, mime).await
-                    {
+                    // 副本一定会落（`ensure_file` 里先 store 再判断要不要传）；拿不到 id = 没传
+                    if let Some(file_id) = self.ensure_image_file(&data, mime).await {
                         delivered.push(Delivered::Uploaded { file_id });
                         continue;
                     }
@@ -1876,14 +2012,34 @@ impl Session {
         changed > 0
     }
 
+    /// 落一份附件副本（内容寻址）→ 落盘路径；写不进去只告警、返回 `None`。
+    ///
+    /// **与上传无关**：`files.api` 管的是「传不传给服务端」，副本是会话里的原件，两者不绑定。
+    /// 作用域跟会话走（`<会话>/files/`，删会话即回收）；**ephemeral 会话**（不落盘）没地方放，
+    /// 回落到全局池 `files/`（与 `repl` 图副本 / TUI 剪贴板同一条兜底）。
+    fn store_copy(&self, data: &[u8], ext: &str) -> Option<PathBuf> {
+        let scope = self.durable.then_some(self.path.as_path());
+        match self
+            .config
+            .storage
+            .store(scope, config::StoreType::Blob { data, ext })
+        {
+            Ok(path) => Some(path),
+            Err(e) => {
+                crate::log::warn(format!("[warn] 附件本地副本写入失败: {e}"));
+                None
+            }
+        }
+    }
+
     /// 保证这份附件（图 / 文档）有一个可用的 `file_id`：先落本地副本 → 命中可用缓存就复用，否则上传。
     ///
     /// 缓存键 = `<本地副本主干>#<purpose>`：同一份 pdf 用 `text_recognition` 传过、`[files] purpose`
     /// 改成 rich 之后**不能**复用旧 id —— 那份解析结果里没有图。
     ///
-    /// 不可用（`files.api = false`）或上传失败 → `None`，由调用方决定要不要回退
-    /// （**只有图片有内联退路**）。缓存**不落盘**（[`Session::files`] 是运行时数据），
-    /// 第一次用到附件时先跟服务端对一次账（[`Session::sync_files`]）。
+    /// **副本与上传是两件事**：副本（[`Session::store_copy`]）无论如何都落（那是会话里的原件）；
+    /// `files.api = false` 只是不上传 —— 副本已落，返回 `None` 由调用方决定要不要回退内联。
+    /// 缓存**不落盘**（[`Session::files`] 是运行时数据），第一次用到附件时先跟服务端对一次账。
     async fn ensure_file(
         &mut self,
         data: &[u8],
@@ -1891,21 +2047,11 @@ impl Session {
         ext: &str,
         purpose: Purpose,
     ) -> Option<String> {
-        if !self.config.files.api {
-            return None;
-        }
         // 本地副本（内容寻址：同内容只落一份；扩展名由调用方给，见 `config::safe_ext`）
-        let local = match self
-            .config
-            .storage
-            .store(None, config::StoreType::Blob { data, ext })
-        {
-            Ok(path) => path,
-            Err(e) => {
-                crate::log::warn(format!("[warn] 附件本地副本写入失败: {e}"));
-                return None;
-            }
-        };
+        let local = self.store_copy(data, ext)?;
+        if !self.config.files.api {
+            return None; // 副本已经在会话里了，只是不传
+        }
         let name = config::name_of(&local); // `file-<hash>`
         let key = format!("{name}#{}", purpose.as_str());
         self.sync_files().await;
@@ -1943,7 +2089,6 @@ impl Session {
             FileEntry {
                 file_id: uploaded.id.clone(),
                 expires_at: uploaded.expires_at,
-                local,
             },
         );
         Some(uploaded.id)
@@ -1962,15 +2107,12 @@ impl Session {
     /// 不用重传。列表是账号级的（会带别的会话 / 别的工具传的件），无害 —— 它只是一个
     /// `本地 id → file_id` 的表。
     ///
-    /// ⚠ 两个前缀都要认，而且是**永久**的：服务端老件的名字是 `img-…`，改不了。（本地副本那份
-    /// 能改，见 [`Session::migrate_image_copies`]。）
+    /// ⚠ 两个前缀都要认，而且是**永久**的：服务端老件的名字是 `img-…`，改不了。
     async fn sync_files(&mut self) {
         if self.files_synced {
             return;
         }
         self.files_synced = true;
-        self.migrate_image_copies();
-        let files_dir = self.config.storage.files();
         let items = match self.llm.list_files(None).await {
             Ok(items) => items,
             Err(e) => {
@@ -2004,35 +2146,8 @@ impl Session {
                 FileEntry {
                     file_id: item.id,
                     expires_at: item.expires_at,
-                    local: files_dir.join(&name),
                 },
             );
-        }
-    }
-
-    /// 老副本改名（一次性、幂等）：`files/img-<hash>.<ext>` → `files/file-<hash>.<ext>`。
-    ///
-    /// 只动本地；服务端那份的名字改不了，所以 [`Session::sync_files`] **永久**认双前缀。
-    fn migrate_image_copies(&self) {
-        let dir = self.config.storage.files();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some(rest) = name.strip_prefix("img-") else {
-                continue;
-            };
-            let target = dir.join(format!("file-{rest}"));
-            if target.exists() {
-                continue;
-            }
-            if let Err(e) = std::fs::rename(&path, &target) {
-                crate::log::warn(format!("[warn] 老附件副本改名失败 {}: {e}", path.display()));
-            }
         }
     }
 
@@ -3046,8 +3161,6 @@ pub struct FileEntry {
     pub file_id: String,
     /// 过期时间（unix 秒）；`None` = 服务端永久件。`Some(0)` = 已被标失效 → 下次重传。
     pub expires_at: Option<i64>,
-    /// 本地副本（`files/file-<hash>.<ext>`）——`files list` 展示用；副本被手工删了也照记。
-    pub local: PathBuf,
 }
 
 impl FileEntry {
@@ -3759,7 +3872,6 @@ mod tests {
             FileEntry {
                 file_id: "file-abc".into(),
                 expires_at: Some(9_999_999_999),
-                local: PathBuf::new(),
             },
         );
 
@@ -3819,7 +3931,6 @@ mod tests {
         let entry = |expires_at: Option<i64>| FileEntry {
             file_id: "f1".into(),
             expires_at,
-            local: PathBuf::new(),
         };
         assert!(entry(None).usable(), "未记有效期 = 永久件");
         assert!(entry(Some(config::now().as_secs() as i64 + 3600)).usable());
@@ -3894,7 +4005,7 @@ mod tests {
             o
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(s.settle_output(&call("c1"), &out()));
+        rt.block_on(s.settle_output(&call("c1"), &mut out()));
 
         let images = s.state.tool_states().canvas_images("repl");
         assert_eq!(
@@ -3905,8 +4016,8 @@ mod tests {
         assert!(s.files.is_empty(), "画布图不上传，不进上传缓存");
 
         // 同一次调用重复产出 → 不重复记；另一次调用再产出 → 各自的桶
-        rt.block_on(s.settle_output(&call("c1"), &out()));
-        rt.block_on(s.settle_output(&call("c2"), &out()));
+        rt.block_on(s.settle_output(&call("c1"), &mut out()));
+        rt.block_on(s.settle_output(&call("c2"), &mut out()));
         let images = s.state.tool_states().canvas_images("repl");
         assert_eq!(images["c1"], vec![image.display().to_string()], "不重复");
         assert_eq!(images["c2"], vec![image.display().to_string()]);
@@ -3937,7 +4048,7 @@ mod tests {
             ..Default::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
-        let out = ToolOutput {
+        let mut out = ToolOutput {
             attachments: vec![Attachment::Image {
                 path: png.clone(),
                 mime: "image/png".into(),
@@ -3955,7 +4066,7 @@ mod tests {
             },
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let files = rt.block_on(s.settle_output(&call, &out));
+        let files = rt.block_on(s.settle_output(&call, &mut out));
         assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
         assert!(s.files.is_empty(), "也不该留上传记录");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4063,7 +4174,7 @@ mod tests {
             ..Default::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
-        let out = ToolOutput {
+        let mut out = ToolOutput {
             attachments: vec![Attachment::File {
                 path: pdf.clone(),
                 mime: "application/pdf".into(),
@@ -4081,33 +4192,70 @@ mod tests {
                 arguments: "{}".into(),
             },
         };
-        let delivered = rt.block_on(s.settle_output(&call, &out));
+        let delivered = rt.block_on(s.settle_output(&call, &mut out));
         assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 老副本改名：`img-<hash>.<ext>` → `file-<hash>.<ext>`（服务端那份的名字改不了，见 `sync_files`）。
+    /// 头区的 `attachments`（插件交附件的唯一通道）：路径 → 与 `read` 同一条投递路，
+    /// 且**读出来就从头区摘掉**（宿主消费的键，模型看不到）；
+    /// 不存在的文件 / 不是图片也不是文档的扩展名 / 认不出的 `purpose` → 只告警跳过，不拖死同批其它条目。
     #[test]
-    fn migrate_image_copies_renames_old_blobs() {
+    fn header_attachments_are_resolved_and_stripped_at_delivery() {
         let _g = env_lock();
-        let dir = pie_dir_tmp("migrate");
+        let dir = pie_dir_tmp("header-attachments");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("x.png");
+        std::fs::write(&png, b"fake-png").unwrap();
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"hi").unwrap();
+        let pdf = dir.join("a.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+
         let config = Config {
-            storage: config::Storage::at(&dir),
+            files: config::FilesConfig {
+                api: false,
+                // 内联那条路开着：能拿到 `Inline` 就证明这张图**真被解析成附件**了
+                image_fallback: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let files = config.storage.files();
-        std::fs::create_dir_all(&files).unwrap();
-        std::fs::write(files.join("img-abc.png"), b"x").unwrap();
-        std::fs::write(files.join("other.txt"), b"y").unwrap();
-        let s = Session::new(&config, Some(dir.join("s").as_path()), llm(), registry());
-        s.migrate_image_copies();
-        assert!(files.join("file-abc.png").exists(), "老名应该改过来");
-        assert!(!files.join("img-abc.png").exists());
-        assert!(files.join("other.txt").exists(), "不是我们的就不动");
-        // 幂等：又冒出一份老名、而目标已在 → 不覆盖
-        std::fs::write(files.join("img-abc.png"), b"x").unwrap();
-        s.migrate_image_copies();
-        assert!(files.join("file-abc.png").exists());
+        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut out = ToolOutput::text("ok");
+        out.headers.push(("lines".into(), json!("1-1")));
+        out.headers.push((
+            "attachments".into(),
+            json!([
+                png.display().to_string(),
+                dir.join("missing.png").display().to_string(),
+                txt.display().to_string(),
+                {"path": pdf.display().to_string(), "purpose": "不是一档"},
+            ]),
+        ));
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "shot".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let delivered = rt.block_on(s.settle_output(&call, &mut out));
+
+        assert!(
+            matches!(&delivered[..], [Delivered::Inline { .. }]),
+            "只该投递那张图（其余三条跳过）：{delivered:?}"
+        );
+        // 宿主消费的键摘掉了，别的键原样留着 —— 模型看到的文本里不能再有这一条
+        assert!(
+            !out.headers.iter().any(|(k, _)| k == "attachments"),
+            "{out:?}"
+        );
+        assert!(out.headers.iter().any(|(k, _)| k == "lines"), "{out:?}");
+        let text = out.to_text();
+        assert!(!text.contains("attachments"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4136,7 +4284,7 @@ mod tests {
         };
         let mut s = Session::ephemeral(&config, llm(), registry());
         let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
-        let out = ToolOutput {
+        let mut out = ToolOutput {
             attachments: vec![Attachment::Image {
                 path: png.clone(),
                 mime: "image/png".into(),
@@ -4154,7 +4302,7 @@ mod tests {
             },
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let delivered = rt.block_on(s.settle_output(&call, &out));
+        let delivered = rt.block_on(s.settle_output(&call, &mut out));
 
         assert_eq!(delivered.len(), 1, "没有 Files API 就该内联");
         assert!(
@@ -4171,7 +4319,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 没开 `files.api`（或模型不支持）时不注入、也不落副本（更不碰网络）。
+    /// 副本与上传解绑：`store_copy` 不管 `files.api` 都把字节落进**会话目录**（内容寻址、同内容只一份）。
+    #[test]
+    fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("copy");
+        let config = Config {
+            files: config::FilesConfig {
+                api: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let s = Session::new(&config, Some(dir.join("s").as_path()), llm(), registry());
+        let path = s.store_copy(b"bytes", ".png").expect("副本该落盘");
+        assert!(
+            path.starts_with(dir.join("s").join("files")),
+            "落到会话目录：{}",
+            path.display()
+        );
+        assert!(path.exists());
+        assert_eq!(
+            s.store_copy(b"bytes", ".png").expect("再来一次"),
+            path,
+            "内容寻址：同内容就同一份"
+        );
+        assert!(!storage().files().exists(), "durable 会话不写全局池");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ephemeral 会话没地方放副本（不建 `ephemeral-*` 目录）→ 回落全局池。
+    #[test]
+    fn store_copy_falls_back_to_the_global_pool_for_ephemeral() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("copy-eph");
+        let s = Session::ephemeral(&Config::default(), llm(), registry());
+        let path = s.store_copy(b"bytes", ".jpg").expect("兜底落盘");
+        assert!(
+            path.starts_with(config::Storage::default().files()),
+            "全局池：{}",
+            path.display()
+        );
+        assert!(!s.path.exists(), "ephemeral 目录不该被建出来");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没开 `files.api`（或模型不支持）时不上传，但**会话里的副本照落**（那就是原件）；
+    /// 全局池 `files/` 不该因此多出一份。
     ///
     /// 用 `block_on` 而不是 `#[tokio::test]`：环境锁的 guard 不能跨 await 持有。
     #[test]
@@ -4193,8 +4387,15 @@ mod tests {
         );
         assert!(s.files.is_empty());
         assert!(
+            std::fs::read_dir(dir.join("s").join("files"))
+                .map(|d| d.count())
+                .unwrap_or(0)
+                == 1,
+            "不开上传也要留一份会话里的副本"
+        );
+        assert!(
             !storage().files().exists(),
-            "不开这个功能就没必要多存一份副本"
+            "全局池是 ephemeral 的兜底，durable 会话不该往这儿写"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5571,55 +5772,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// resume：同 cwd 优先；都不匹配时取 mtime 最新的。
+    /// resume 的阶梯：**同 cwd → 同 workspace（项目根，含子目录）→ 没找到（新建）**。
     #[test]
-    fn resume_prefers_same_cwd_then_latest() {
+    fn resume_ladder_cwd_then_workspace_then_none() {
         let config = Config::default();
         let dir = std::env::temp_dir().join(format!("pie-sessdir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let write = |name: &str, cwd: &str, title: &str| {
+        let write = |name: &str, cwd: &str| {
             let session = dir.join(name);
-            let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": cwd, "title": title});
+            let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": cwd, "title": name});
             write_session(&session, meta, &[json!({"role": "user", "content": "hi"})]);
             session
         };
-        let same_cwd = write("a", "/work/dir", "same-cwd");
-        std::thread::sleep(std::time::Duration::from_millis(20)); // 拉开 mtime
-        let other_cwd = write("b", "/elsewhere", "other-cwd");
-
-        // cwd 匹配优先（哪怕它更旧）
-        let picked = crate::cli::latest_session(&dir, Some("/work/dir")).unwrap();
-        let s = Session::load(&picked, &config, llm(), registry()).unwrap();
-        assert_eq!(s.title.as_deref(), Some("same-cwd"));
-        assert_eq!(s.path, same_cwd);
-        // 都不匹配 → 取 mtime 最新
-        let picked = crate::cli::latest_session(&dir, Some("/nope")).unwrap();
-        let s = Session::load(&picked, &config, llm(), registry()).unwrap();
-        assert_eq!(s.title.as_deref(), Some("other-cwd"));
-
-        // 更新的**子会话**（有 `parent`）不参与 `-r`：否则工具每跑一次就把用户上次的对话挤掉
+        let a = write("a", "/w/proj/src"); // 同 cwd（旧）
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let child = dir.join("child");
+        write("b", "/elsewhere"); // 别的目录
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write("c", "/w/proj/docs"); // 同项目、别的子目录
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let d = write("d", "/w/proj"); // 项目根本身（最新）
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write("f", "/w/proj3"); // ⚠ 名字像，但**不是** `/w/proj` 的子目录
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // 更新的**子会话**（有 `parent`）不参与 `-r`：否则工具每跑一次就把用户上次的对话挤掉
         write_session(
-            &child,
-            json!({"usage": {"calls": 1}, "windows": [], "cwd": "/nope", "parent": "b"}),
+            &dir.join("child"),
+            json!({"usage": {"calls": 1}, "windows": [], "cwd": "/w/proj/src", "parent": "a"}),
             &[json!({"role": "user", "content": "子任务"})],
         );
-        let picked = crate::cli::latest_session(&dir, Some("/nope")).unwrap();
+
+        // 一级：cwd 完全相等（哪怕它更旧、哪怕同项目里有更新的）
+        let picked =
+            crate::cli::latest_session(&dir, Some("/w/proj/src"), Some("/w/proj")).unwrap();
+        assert_eq!(picked, a, "同 cwd 优先，子会话也不算");
         let s = Session::load(&picked, &config, llm(), registry()).unwrap();
+        assert_eq!(s.title.as_deref(), Some("a"));
+
+        // 二级：cwd 没有 → 同一个 workspace 里最新的（跨子目录，`/w/proj3` 与 `elsewhere` 不算）
         assert_eq!(
-            s.title.as_deref(),
-            Some("other-cwd"),
-            "子会话不该抢走 resume"
+            crate::cli::latest_session(&dir, Some("/w/proj/src/deep"), Some("/w/proj")).unwrap(),
+            d,
+            "项目里别的子目录聊过 → 接项目里最新那条"
         );
-        assert_eq!(s.path, other_cwd);
-        // 空目录 → 报错不 panic
+        // 边界按**路径分量**算：`/w/proj3` 不是 `/w/proj` 的子目录（换个只有它的数据根来看）
+        let other = std::env::temp_dir().join(format!("pie-sessdir2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&other).unwrap();
+        write_session(
+            &other.join("x"),
+            json!({"usage": {"calls": 1}, "windows": [], "cwd": "/w/proj3"}),
+            &[json!({"role": "user", "content": "hi"})],
+        );
+        assert!(
+            crate::cli::latest_session(&other, Some("/w/proj/src"), Some("/w/proj")).is_none(),
+            "`/w/proj3` 不该被当 `/w/proj` 的子目录"
+        );
+        let _ = std::fs::remove_dir_all(&other);
+        // 三级：都不匹配 → None（调用方新建），不再拿「全局最新」凑数
+        assert!(
+            crate::cli::latest_session(&dir, Some("/nope"), Some("/nope")).is_none(),
+            "项目外 + 目录外的旧会话不是「上次」"
+        );
+        // 没有 workspace（cwd 解析不出来那种）→ 只剩一级
+        assert!(crate::cli::latest_session(&dir, None, None).is_none());
+
+        // 同 cwd 有多个 → 取 mtime 最新的那个
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newer = write("g", "/w/proj/src");
+        assert_eq!(
+            crate::cli::latest_session(&dir, Some("/w/proj/src"), Some("/w/proj")).unwrap(),
+            newer,
+            "同 cwd 取最新"
+        );
+
+        // 空目录 → 没有历史会话
         let empty = std::env::temp_dir().join(format!("pie-sessempty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
         std::fs::create_dir_all(&empty).unwrap();
         assert!(
-            crate::cli::latest_session(&empty, None).is_none(),
+            crate::cli::latest_session(&empty, Some("/w/proj"), Some("/w/proj")).is_none(),
             "空目录 → 没有历史会话（调用方报错）"
         );
         let _ = std::fs::remove_dir_all(&dir);

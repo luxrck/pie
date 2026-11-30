@@ -29,10 +29,10 @@ const IMAGE_SUFFIXES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "t
 /// —— 文本不在这里兜底（那两个入口只负责图片）。
 ///
 /// 返回的路径插进输入框，回车即普通 `read`：位图是新落盘的副本，文件列表是磁盘上原文件。
-pub fn paste_image(storage: &crate::config::Storage) -> Option<String> {
+pub fn paste_image(storage: &crate::config::Storage, session_dir: Option<&Path>) -> Option<String> {
     let mut clipboard = Clipboard::new().ok()?;
     if let Ok(image) = clipboard.get_image()
-        && let Some(path) = store_image(storage, &image)
+        && let Some(path) = store_image(storage, session_dir, &image)
     {
         return Some(path);
     }
@@ -218,7 +218,11 @@ fn is_image_file(path: &Path) -> bool {
 }
 
 /// arboard 的 RGBA 位图 → PNG 字节 → 内容寻址落盘。
-fn store_image(storage: &crate::config::Storage, image: &arboard::ImageData<'_>) -> Option<String> {
+fn store_image(
+    storage: &crate::config::Storage,
+    session_dir: Option<&Path>,
+    image: &arboard::ImageData<'_>,
+) -> Option<String> {
     let rgba = image::RgbaImage::from_raw(
         u32::try_from(image.width).ok()?,
         u32::try_from(image.height).ok()?,
@@ -228,7 +232,7 @@ fn store_image(storage: &crate::config::Storage, image: &arboard::ImageData<'_>)
     rgba.write_to(&mut png, image::ImageFormat::Png).ok()?;
     let path = storage
         .store(
-            None,
+            session_dir,
             crate::config::StoreType::Blob {
                 data: &png.into_inner(),
                 ext: ".png",
@@ -259,11 +263,12 @@ mod tests {
             height: 2,
             bytes: std::borrow::Cow::Owned(bytes),
         };
-        let path = store_image(&crate::config::Storage::default(), &data).expect("编码 + 落盘");
+        let path =
+            store_image(&crate::config::Storage::default(), None, &data).expect("编码 + 落盘");
         assert!(path.contains("file-"), "{path}");
         assert!(std::path::Path::new(&path).exists());
         // 同内容再来一次 → 同一份副本（内容寻址）
-        let again = store_image(&crate::config::Storage::default(), &data).expect("再来一次");
+        let again = store_image(&crate::config::Storage::default(), None, &data).expect("再来一次");
         assert_eq!(path, again);
         let _ = std::fs::remove_dir_all(&dir);
     }

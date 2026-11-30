@@ -644,7 +644,12 @@ def test_llm_error_carries_status(env):
 def test_tool_registry_specs_and_tool_defaults():
     cfg = pie.Config()
     names = pie.Registry.builtins(cfg).names()
-    assert names == ["read", "edit", "writ", "bash", "repl"]
+    assert names == ["read", "edit", "writ", "bash"]  # `repl` 要显式点名，不在默认集
+    assert "repl" not in names
+    assert pie.Registry.from_spec("repl", cfg).names() == ["repl"]
+    assert pie.Registry.from_spec("read,edit,writ,bash,repl", cfg).names() == [
+        "read", "edit", "writ", "bash", "repl"
+    ]
     limited = pie.Registry.from_spec("read,ls", cfg)
     assert limited.names() == ["read", "bash"]  # 非内置名 → 受限 bash
 
@@ -1268,6 +1273,34 @@ def test_register_rejects_tools_that_want_a_session_proxy(env):
     assert "SessionProxy" in str(err.value)
 
 
+def test_session_proxy_stays_out_of_the_schema():
+    """`S: SessionProxy` 只占位、不进 schema（宿主按位置递，模型填不到）。"""
+
+    @pie.tool(description="带会话代理")
+    def counts(S: pie.SessionProxy, text: str, n: int = 1) -> str:
+        return text * n
+
+    assert list(counts.parameters["properties"]) == ["text", "n"]
+    assert counts.parameters["required"] == ["text"]
+
+
+def test_session_proxy_must_be_the_first_parameter():
+    """宿主按位置递代理 → `S` 必须在第一位；写错在 `@tool` 那一步（import 期）就报。"""
+    with pytest.raises(TypeError) as err:
+
+        @pie.tool(description="位置错了")
+        def wrong(text: str, S: pie.SessionProxy) -> str:
+            return text
+
+    assert "第一个位置参数" in str(err.value)
+
+    with pytest.raises(TypeError):
+
+        @pie.tool(description="关键字参数拿不到")
+        def kwonly(text: str, *, S: pie.SessionProxy) -> str:
+            return text
+
+
 # ---------------------------------------------------------------- 扇出（= Rust `Pie::spawn`）
 
 
@@ -1452,9 +1485,10 @@ def test_tools_none_and_empty_mean_no_tools(env, tmp_path):
     asyncio.run(ask(p.tools("")))
     assert names(server.requests[-1]) == set()
 
-    # `builtin` → 五件套（+ 已加载的插件工具）
+    # `builtin` → 内置全量（四件 + 已加载的插件工具；`repl` 不在默认集里）
     asyncio.run(ask(p.tools("builtin")))
-    assert names(server.requests[-1]) >= {"read", "edit", "writ", "bash", "repl"}
+    assert names(server.requests[-1]) >= {"read", "edit", "writ", "bash"}
+    assert "repl" not in names(server.requests[-1])
 
     # `pie.Registry()` = 空表（无工具），`builtins(cfg)` 才是内置全量
     assert pie.Registry().names() == []
