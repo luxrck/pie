@@ -201,25 +201,16 @@ ACTIONS: dict[str, Any] = {
 
 
 DESCRIPTION = (
-    "在鸿蒙设备（PC / 模拟器，经 hdc + onscreen）上执行 GUI 动作序列（结构同 HM_CUA_Harness 的\n"
-    "`actions` 数组；字段名沿用 pyautogui 习惯，动作名大写）。\n"
-    "传 `actions` 数组，每项用 `action_type` 区分，**只给自己用得到的参数**。\n"
+    "在鸿蒙设备（PC / 模拟器，经 hdc + onscreen）上操作 GUI：点、拖、滚、按键、打字、截图、导控件树。\n"
+    "传 `actions` 数组，每项用 `action_type` 区分，只给用得到的参数。\n"
     "\n"
-    "动作：MOVE_TO(x,y) / MOVE_REL(dx,dy) / CLICK(x,y,button,num_clicks) / DOUBLE_CLICK(x,y) /\n"
-    "RIGHT_CLICK(x,y) / MOUSE_DOWN(button) / MOUSE_UP(button) / DRAG_TO(x,y,duration) /\n"
-    "DRAG_REL(dx,dy,duration) / SCROLL(dy) / TYPING(text) / PRESS(key,num_presses) /\n"
-    "KEY_DOWN(key) / KEY_UP(key) / HOTKEY(keys[]) / WAIT(seconds)\n"
+    "动作：MOVE_TO / MOVE_REL / CLICK / DOUBLE_CLICK / RIGHT_CLICK / MOUSE_DOWN / MOUSE_UP /\n"
+    "DRAG_TO / DRAG_REL / SCROLL / TYPING / PRESS / KEY_DOWN / KEY_UP / HOTKEY / WAIT\n"
+    "观察：SCREENSHOT / DUMP / WINDOWS / POSITION（截图作为附件交回；能不能直接看到看 `[files]` 配置）\n"
     "\n"
-    "观察：SCREENSHOT(window?) / DUMP(window?) / WINDOWS / POSITION\n"
-    "SCREENSHOT 截完的图会作为附件交给 pie（头区 `attachments`）：会话里落一份副本，能不能直接看到取决于\n"
-    "`[files] api` / `image_fallback`。DUMP 的控件树**不进正文**：全文写临时文件，只回路径 + 行数，用 `read` 看。\n"
-    "\n"
-    "**观察原则：控件树优先，截图只当兜底。** 定位元素一律先 DUMP，按节点 bounds 算中心坐标；\n"
-    "只有控件树里找不到目标节点（自绘 / canvas / webview，树里没有 text/id/desc 能对上）才回退 SCREENSHOT，\n"
-    "且截图只用于判断大致几何位置，别拿它目测精细坐标（3120x2080 缩过的小字读不准，实测偏 1000+px）。\n"
-    "节奏：DUMP → CLICK/MOVE_TO → DUMP 确认变化。DUMP 的树写在临时文件，用 read 看（自带分页）。\n"
-    "输入文字一律用 TYPING（字母键会被中文输入法吃掉）。\n"
-    "熄屏时 SCREENSHOT 会失败，先 bash 跑 `hdc shell power-shell wakeup`。"
+    "先看控件树再动手：DUMP 找到目标的 bounds，按中心坐标点；树里对不上（自绘 / webview）才截图兜底，\n"
+    "而且截图只看大致位置，别拿它量精细坐标。DUMP 全文写临时文件、只回路径，用 `read` 看。\n"
+    "打字一律用 TYPING（字母键会被中文输入法吃掉）。熄屏时截图会失败，先跑 `hdc shell power-shell wakeup`。"
 )
 
 
