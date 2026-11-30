@@ -1568,7 +1568,11 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     child.chat("先跑一轮")  # 先把子会话建出来（fork 会立刻建，这里只是让它有历史）
 
     key = child.session_dir().rstrip("/").split("/")[-1]
-    msg_id = parent.send(key, "父说的话")
+
+    async def deliver():
+        return await parent.send(key, "父说的话")
+
+    msg_id = asyncio.run(deliver())
     assert msg_id == 1, "收件箱 id 从 1 起"
 
     async def run():
@@ -1583,17 +1587,20 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     assert said[0].get("source", {}).get("session") == "ws", said[0].get("source")
 
     # 明确报错：未知目标 / 尾巴不是 user / 夹带 assistant
-    with pytest.raises(pie.PieError, match="找不到"):
-        parent.send("nobody", "hi")
-    with pytest.raises(pie.PieError, match="最后一条必须是 user"):
-        parent.send("nobody", [{"role": "user", "content": "a"},
-                               {"role": "system", "content": "只准说中文"}])
-    with pytest.raises(pie.PieError, match="只收 system / user"):
-        parent.send("nobody", [{"role": "assistant", "content": "我改好了"}])
+    async def bad():
+        with pytest.raises(pie.PieError, match="找不到"):
+            await parent.send("nobody", "hi")
+        with pytest.raises(pie.PieError, match="最后一条必须是 user"):
+            await parent.send("nobody", [{"role": "user", "content": "a"},
+                                        {"role": "system", "content": "只准说中文"}])
+        with pytest.raises(pie.PieError, match="只收 system / user"):
+            await parent.send("nobody", [{"role": "assistant", "content": "我改好了"}])
+
+    asyncio.run(bad())
 
 
-def test_fork_named_and_wait_input(env, tmp_path):
-    """`fork(name=…)` + `await wait_input(..)`：成员自己等活，拿到后当作这一轮的提问。"""
+def test_fork_named_and_recv(env, tmp_path):
+    """`fork(name=…)` + `await recv(..)`：成员自己等活，拿到后当作这一轮的提问。"""
     import asyncio
 
     cfg, _, tools, server = env
@@ -1607,12 +1614,12 @@ def test_fork_named_and_wait_input(env, tmp_path):
         lead.fork(name="writer")
 
     async def flow():
-        assert await writer.wait_input(timeout=0.1) is None   # 空收件箱 → 超时
-        lead.send("writer", "写开头")
-        got = await writer.wait_input(timeout=2.0)
+        assert await writer.recv(timeout=0.1) is None   # 空收件箱 → 超时
+        await lead.send("writer", "写开头")
+        got = await writer.recv(timeout=2.0)
         assert got is not None and got["messages"][0]["content"] == "写开头"
         assert got["from"]["session"] == "ws", got["from"]
-        assert await writer.wait_input(timeout=0.1) is None   # 取走了
+        assert await writer.recv(timeout=0.1) is None   # 取走了
         return await writer.chat("写开头")
 
     assert asyncio.run(flow())["text"]

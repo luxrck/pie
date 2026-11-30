@@ -4,12 +4,12 @@
 
     python examples/team.py --ws runs/team --tasks "写 README 的开头" "审一遍错别字"
 
-它演示的是 `Pie::send` / `Pie::wait_input` 这一对：
+它演示的是 `Pie::send` / `Pie::recv` 这一对：
 
-    lead.send("writer", "…")        # 父 → 子：话进收件箱
-    await writer.wait_input(120)    # 子自己等活（取走一条）
-    writer.send("lead", "…")        # 子 → 父：汇报
-    await lead.wait_input(120)
+    await lead.send("writer", "…")  # 父 → 子：话进收件箱
+    await writer.recv(120)          # 子自己等活（取走一条）
+    await writer.send("lead", "…")  # 子 → 父：汇报
+    await lead.recv(120)
 
 要点（也是这套机制的全部边界）：
 
@@ -53,9 +53,9 @@ def text_of(msg: dict) -> str:
 
 
 async def serve_member(me: pie.Pie, name: str, reports: list[tuple[str, str]], idle_timeout: float) -> None:
-    """成员的主循环：等活 → 干 → 汇报。`wait_input` 超时 = 没人再派活，退出。"""
+    """成员的主循环：等活 → 干 → 汇报。`recv` 超时 = 没人再派活，退出。"""
     while True:
-        got = await me.wait_input(timeout=idle_timeout)
+        got = await me.recv(timeout=idle_timeout)
         if got is None:
             return  # 空闲超时：散会
         task = text_of(got)
@@ -69,7 +69,7 @@ async def serve_member(me: pie.Pie, name: str, reports: list[tuple[str, str]], i
         me.save()
         reports.append((name, out["text"]))
         # 汇报给 lead：`send` 是同步的（只入队），不需要 to_thread
-        me.send(LEAD, [say(f"[{name}] 完成：\n{out['text']}")])
+        await me.send(LEAD, [say(f"[{name}] 完成：\n{out['text']}")])
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -104,13 +104,13 @@ async def run(args: argparse.Namespace) -> int:
     # 派活：一次性把任务分给成员（父对子只 send、不等）
     for i, task in enumerate(args.tasks):
         who = names[i % len(names)]
-        lead.send(who, [say(task)])
+        await lead.send(who, [say(task)])
         print(f"→ {who}: {task}")
 
     # lead 自己的收件箱：等汇报（成员可能中途 `send` 过来）
     pending = len(args.tasks)
     while pending > 0:
-        got = await lead.wait_input(timeout=args.idle)
+        got = await lead.recv(timeout=args.idle)
         if got is None:
             print("（没人再汇报了，散会）")
             break
@@ -120,7 +120,7 @@ async def run(args: argparse.Namespace) -> int:
 
     # 收工：让成员自己退出（`QUIT` 是一条普通消息，走同一条路）
     for name in names:
-        lead.send(name, [say(QUIT)])
+        await lead.send(name, [say(QUIT)])
     await asyncio.gather(*member_jobs, return_exceptions=True)
     lead.save()
 

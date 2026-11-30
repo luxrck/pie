@@ -201,16 +201,14 @@ ACTIONS: dict[str, Any] = {
 
 
 DESCRIPTION = (
-    "在鸿蒙设备（PC / 模拟器，经 hdc + onscreen）上操作 GUI：点、拖、滚、按键、打字、截图、导控件树。\n"
-    "传 `actions` 数组，每项用 `action_type` 区分，只给用得到的参数。\n"
+    "鸿蒙设备的 Computer-Use 工具。传入 `actions` 数组，每项用 `action_type` 区分，只给用得到的参数。\n"
     "\n"
     "动作：MOVE_TO / MOVE_REL / CLICK / DOUBLE_CLICK / RIGHT_CLICK / MOUSE_DOWN / MOUSE_UP /\n"
     "DRAG_TO / DRAG_REL / SCROLL / TYPING / PRESS / KEY_DOWN / KEY_UP / HOTKEY / WAIT\n"
-    "观察：SCREENSHOT / DUMP / WINDOWS / POSITION（截图作为附件交回；能不能直接看到看 `[files]` 配置）\n"
+    "观察：SCREENSHOT / DUMP / WINDOWS / POSITION\n"
     "\n"
     "先看控件树再动手：DUMP 找到目标的 bounds，按中心坐标点；树里对不上（自绘 / webview）才截图兜底，\n"
     "而且截图只看大致位置，别拿它量精细坐标。DUMP 全文写临时文件、只回路径，用 `read` 看。\n"
-    "打字一律用 TYPING（字母键会被中文输入法吃掉）。熄屏时截图会失败，先跑 `hdc shell power-shell wakeup`。"
 )
 
 

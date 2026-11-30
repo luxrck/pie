@@ -128,6 +128,18 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-11-30（`send` 改成 async；`wait_input` → `recv`）
+
+用户："`Pie::send` 能变成 async fn 嘛？`Pie::wait_input` -> `Pie::recv`"。
+
+- `Pie::send(..)` → `async fn`：现在**没有 IO**（往内存里的收件箱 push，`await` 立刻返回），
+  改 async 是为了与 `recv` 成对、并为跨进程那层留形状（将来写 socket / 等回执不用再改调用点）。
+  绑定跟着变成 `await p.send(...)`。
+- `Pie::wait_input(..)` → **`Pie::recv(..)`**（绑定 `await p.recv(..)`）：语义不变 —— 收一条发给
+  本会话的消息，没有就等到超时；取走的不在历史里，交给 `chat` 才入历史。
+
+验证：`cargo test` 549 lib + 6 bin + 13 doc；绑定 pytest 95；`examples/team.py` 真端点跑通。
+
 ## 2026-11-29（八）（`Pie::send`：agent ↔ agent 递话；`Inbox` 一批消息；进程内路由）
 
 接上一条的 `Inbox`：现在**发得出去**了（进程内，仍然没有 socket / 文件 / daemon）。

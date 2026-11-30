@@ -178,9 +178,18 @@ impl PyPie {
     /// 一次最多 8 条 / 32 KiB）。
     ///
     /// **受理 ≠ 已生效**：目标在它下一个 apply point（每步开头）才会看到。
-    fn send(&self, to: &str, messages: &Bound<'_, PyAny>) -> PyResult<u64> {
+    /// 现在 `await` 立刻返回（纯内存投递）；留成 async 是为了跨进程那层接上来时调用形状不变。
+    #[cfg(feature = "asyncio")]
+    fn send(&self, py: Python<'_>, to: String, messages: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
-        self.inner.send(to, prompt).map_err(pie_error)
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            inner
+                .send(&to, prompt)
+                .await
+                .map_err(|e| Python::attach(|_| pie_error(e)))
+        })
+        .map(|obj| obj.unbind())
     }
 
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
@@ -425,19 +434,18 @@ impl PyPie {
             .map_err(pie_error)
     }
 
-    /// 等收件箱来一条（或超时），返回 `{id, from: {session, name}, messages: [...]}`；超时 → `None`。
+    /// 收一条发给本会话的消息（没有就等到 `timeout`），返回 `{id, from: {session, name}, messages}`；
+    /// 超时 → `None`。
     ///
     /// **取走后不在历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
     /// ⚠ 必须 `await`（返回 future；和 `aturn` 一样要求处于运行中的 asyncio loop）。
     #[cfg(feature = "asyncio")]
     #[pyo3(signature = (timeout=120.0))]
-    fn wait_input(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
+    fn recv(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
         let inner = self.inner.clone();
         let secs = timeout.max(0.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let got = inner
-                .wait_input(std::time::Duration::from_secs_f64(secs))
-                .await;
+            let got = inner.recv(std::time::Duration::from_secs_f64(secs)).await;
             Python::attach(|py| match got {
                 None => Ok(py.None()),
                 Some(msg) => {

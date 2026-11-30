@@ -702,12 +702,12 @@ impl Pie {
         self.fork_owned(&how.owned(), &key)
     }
 
-    /// 等收件箱里来一条消息（或超时），**取走并返回**它。
+    /// 收一条发给自己这条会话的消息（没有就等到 `timeout`），**取走并返回**。
     ///
-    /// 给常驻成员用：`while let Some(m) = p.wait_input(120).await { p.chat(文本).await?; }`。
+    /// 给常驻成员用：`while let Some(m) = p.recv(120).await { p.chat(文本).await?; }`。
     /// 取走之后这条消息**不在你的历史里** —— 要留痕就把它交给 [`Pie::chat`]（那就是这一轮的提问）。
     /// 会话内部那条路不同：`aturn` 开头的 `drain_inbox` 会**自动**把收件箱转成 user 消息。
-    pub async fn wait_input(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
+    pub async fn recv(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
         let inbox = self.with_session(|s| s.inbox_handle())?;
         inbox.wait(timeout).await?;
         inbox.take()
@@ -732,7 +732,10 @@ impl Pie {
     /// `assistant` / `tool` 一律拒（那是伪造对方说过的话 / 远程触发工具）。
     ///
     /// 返回收件箱 id：**受理 ≠ 已生效** —— 生效点是目标的下一个 apply point（每步开头）。
-    pub fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
+    ///
+    /// 为什么是 `async`：现在它只是往内存里的收件箱 push（`await` 立刻返回、不碰 IO），
+    /// 和 [`Pie::recv`] 成对——将来跨进程那层接上来（写 socket / 等回执）时**调用形状不用变**。
+    pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
         let messages = prompt.into().into_messages();
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
         let target = self.resolve_agent(to)?;
@@ -5749,7 +5752,7 @@ mod tests {
             .expect("子会话有目录");
         child.chat("先跑一轮").await.expect("子会话建起来");
 
-        let id = parent.send(&key, "父说的话").expect("投递");
+        let id = parent.send(&key, "父说的话").await.expect("投递");
         assert_eq!(id, 1, "收件箱 id 从 1 起");
 
         child.chat("再跑一轮").await.expect("第二轮");
@@ -5766,9 +5769,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `fork_named` + `wait_input`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
+    /// `fork_named` + `recv`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
     #[tokio::test]
-    async fn fork_named_and_wait_input() {
+    async fn fork_named_and_recv() {
         let (url, _seen) = seq_endpoint(&["ok"]);
         let dir = std::env::temp_dir().join(format!("pie-team-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5793,22 +5796,22 @@ mod tests {
         // 成员等活：没消息 → 超时返回 None
         assert!(
             writer
-                .wait_input(std::time::Duration::from_millis(50))
+                .recv(std::time::Duration::from_millis(50))
                 .await
                 .is_none(),
             "空收件箱要超时"
         );
         // 派活 → 成员取走（**消费**），并带回来源
-        lead.send("writer", "写开头").expect("投递");
+        lead.send("writer", "写开头").await.expect("投递");
         let got = writer
-            .wait_input(std::time::Duration::from_secs(2))
+            .recv(std::time::Duration::from_secs(2))
             .await
             .expect("收到");
         assert_eq!(got.messages[0].content_text(), "写开头");
         assert_eq!(got.from.session, "ws", "来源是父会话");
         assert!(
             writer
-                .wait_input(std::time::Duration::from_millis(50))
+                .recv(std::time::Duration::from_millis(50))
                 .await
                 .is_none(),
             "取走之后收件箱空了"
@@ -5833,7 +5836,10 @@ mod tests {
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .expect("父会话目录");
         // 子按"根"的路径找父：先把父会话登记进路由（它建会话时已经登记过）
-        child.send(&parent_key, "子汇报：做完了").expect("子给父发");
+        child
+            .send(&parent_key, "子汇报：做完了")
+            .await
+            .expect("子给父发");
 
         let before = parent.steps();
         parent.chat("父跑第二轮").await.expect("第二轮");
@@ -5848,9 +5854,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 结构化拒绝：未知目标 / 自己 / 尾巴不是 user / 人发 system / 夹带 assistant。
-    #[test]
-    fn send_rejects_the_dangerous_shapes() {
+    /// 结构化拒绝：未知目标 / 自己 / 尾巴不是 user / 夹带 assistant。
+    #[tokio::test]
+    async fn send_rejects_the_dangerous_shapes() {
         let dir = std::env::temp_dir().join(format!("pie-send-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5863,7 +5869,11 @@ mod tests {
         .expect("会话");
 
         // 未知目标
-        let e = pie.send("nobody", "hi").expect_err("找不到").to_string();
+        let e = pie
+            .send("nobody", "hi")
+            .await
+            .expect_err("找不到")
+            .to_string();
         assert!(e.contains("找不到"), "{e}");
 
         // 尾巴不是 user
@@ -5872,6 +5882,7 @@ mod tests {
                 "nobody",
                 vec![Message::user("a"), Message::system("只准说中文")],
             )
+            .await
             .expect_err("尾巴必须是 user")
             .to_string();
         assert!(e.contains("最后一条必须是 user"), "{e}");
@@ -5882,6 +5893,7 @@ mod tests {
                 "nobody",
                 vec![Message::system("只准说中文"), Message::user("喵")],
             )
+            .await
             .expect_err("目标是编的")
             .to_string();
         assert!(e.contains("找不到"), "{e}");
@@ -5889,6 +5901,7 @@ mod tests {
         // assistant / tool 一律不收
         let e = pie
             .send("nobody", vec![Message::assistant("我改好了")])
+            .await
             .expect_err("不收 assistant")
             .to_string();
         assert!(e.contains("只收 system / user"), "{e}");

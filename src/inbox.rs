@@ -295,7 +295,7 @@ impl Inbox {
 
     /// 取走一条（FIFO，**消费**）。
     ///
-    /// 给"成员自己等活、拿到后当作这一轮的提问"的常驻循环用（[`Pie::wait_input`]）；
+    /// 给"成员自己等活、拿到后当作这一轮的提问"的常驻循环用（[`Pie::recv`]）；
     /// 会话内部那条路走 [`Inbox::drain`]（一次性取空、转成历史消息）。
     pub fn take(&self) -> Option<InboxMsg> {
         self.lock().pop_front()

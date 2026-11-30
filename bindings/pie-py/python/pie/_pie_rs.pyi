@@ -634,7 +634,9 @@ class Pie:
     def max_tokens(self, n: int) -> Pie:
         """输出上限（= 请求体的 `max_tokens`，按次覆盖 `reserved_tokens`）。"""
 
-    def send(self, to: str, messages: str | Sequence[Mapping[str, Any]]) -> int:
+    def send(
+        self, to: str, messages: str | Sequence[Mapping[str, Any]]
+    ) -> Awaitable[int]:
         """**给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）：返回收件箱 id。
 
         `to` 解析顺序：`<树根>/children/<to>` → 自身 `children/<to>` → 根的目录名或 `"lead"` →
@@ -656,8 +658,8 @@ class Pie:
         `name`：给子会话起名字（`children/<name>`），团队里按名字寻址（`send("writer", ..)`）。
         """
 
-    def wait_input(self, timeout: float = 120.0) -> Awaitable[dict[str, Any] | None]:
-        """等收件箱里来一条（或超时），返回 `{"id", "from": {"session", "name"}, "messages"}`。
+    def recv(self, timeout: float = 120.0) -> Awaitable[dict[str, Any] | None]:
+        """收一条发给本会话的消息（没有就等到 `timeout`），返回 `{"id", "from": {"session", "name"}, "messages"}`。
 
         **取走后不在你的历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
         `None` = 超时（没人给你发东西）。

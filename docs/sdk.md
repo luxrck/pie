@@ -35,7 +35,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 `ephemeral()`（临时会话，只读）/ `save` / `session_id` / `session_dir` /
 `history` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
 
-**agent 之间递话**（见 §1.7）：`send(to, prompt)`（话进对方收件箱）/ `wait_input(timeout)`（成员自己等活）
+**agent 之间递话**（见 §1.7）：`send(to, prompt).await`（话进对方收件箱）/ `recv(timeout).await`（成员自己等活）
 
 **干活**：`chat(prompt)` / `run`（一句 → 正文）/ `batch` / `spawn` / `brief` /
 **一次调用**（无会话）：`llm(prompt, LlmOptions)` / `json::<T>` / `choose(.., choices)` / `judge(rubric, ev, opts)`
@@ -164,12 +164,12 @@ pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的�
 - 判分：`Rubric` / `Evidence` / `Judgement` / `JudgeOptions`，入口是 `Pie::judge(..)`（失败不抛，
   进 `Judgement::error`）。
 
-### 7. agent 之间递话（`send` / `wait_input`）：进程内，无 socket
+### 7. agent 之间递话（`send` / `recv`）：进程内，无 socket
 
 ```rust
-lead.send("writer", "把那三个测试补上")?;        // → 收件箱 id（受理 ≠ 已生效）
-lead.send("writer", vec![Message::system("只准改 src/"), Message::user("接着干")])?;
-while let Some(m) = writer.wait_input(Duration::from_secs(120)).await {
+lead.send("writer", "把那三个测试补上").await?;   // → 收件箱 id（受理 ≠ 已生效）
+lead.send("writer", vec![Message::system("只准改 src/"), Message::user("接着干")]).await?;
+while let Some(m) = writer.recv(Duration::from_secs(120)).await {
     writer.chat(m.messages[0].content_text()).await?;   // 拿到的就是这一轮的提问
 }
 ```
@@ -181,7 +181,7 @@ while let Some(m) = writer.wait_input(Duration::from_secs(120)).await {
 - **生效点 = 对方的下一个 apply point**（每步开头 `drain_inbox`）→ 天然是 steer，
   绝不会插在 `tool_calls` 与 tool 结果之间（那样服务端会 400）。
 - 两条路：会话内部自动 drain（消息变成历史里的 user 消息，带 `source`）；**常驻成员**用
-  `wait_input` 自己取走（取走的不在历史里，交给 `chat` 才入历史）。
+  `recv` 自己取走（取走的不在历史里，交给 `chat` 才入历史）。
 - 进程内路由表（`inbox::route/lookup`，键 = 会话目录的**绝对路径**）；**没有 socket / 文件信箱 / daemon**
   —— 跨进程（另一个 `pie` 进程、TUI 插话）还没做。
 - ⚠ 死锁规则：父对子只 `send` 不等；成员等自己的收件箱。别写“父等子、子等父”。
