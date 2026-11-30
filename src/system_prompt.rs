@@ -11,6 +11,7 @@
 //! - `chat(messages)` 开头的 system 是 [`SystemPrompt::verbatim`]：**整份照抄**，不加任何 tag。
 
 use crate::config::{Config, PromptFile};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// 角色基提示：`SYSTEM.md`（最深一份）/ `Config::system_prompt` / 内置 `prompts/system.md`。
@@ -24,10 +25,20 @@ pub const ADDENDUM: &str = "addendum";
 /// 运行时状态（现在只有 cwd）：每个回合开头按 [`runtime_state`] 重拼。
 pub const RUNTIME: &str = "runtime";
 
+/// 一节 prompt（落盘用；`name` 就是上面的常量）。
+///
+/// 为什么是"数组"而不是 pi 那种 JSON object：对象要靠 `preserve_order` 才能保证渲染顺序，
+/// 而顺序是**语义**（`preamble` 必须在最前）。数组把顺序写进类型，不依赖 serde 特性。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub name: String,
+    pub text: String,
+}
+
 /// 一份 system prompt：要么是按配置分层拼出来的分节，要么是调用方给的整份文本。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemPrompt {
-    Built(Vec<(&'static str, String)>),
+    Built(Vec<(String, String)>),
     /// `chat(messages)` 开头的 system：**整份照抄**（无 tag、无 runtime 节，一个字都不加）。
     Verbatim(String),
 }
@@ -59,7 +70,7 @@ impl SystemPrompt {
             base
         };
 
-        let mut sections: Vec<(&'static str, String)> = vec![(PREAMBLE, base)];
+        let mut sections: Vec<(String, String)> = vec![(PREAMBLE.to_string(), base)];
 
         // AGENTS.md：逐层叠加（根 → cwd），**每份都带 path** —— 模型才能说清"这条出自哪个文件"。
         let agents: Vec<PromptFile> = layers
@@ -69,7 +80,7 @@ impl SystemPrompt {
             .collect();
         if !agents.is_empty() {
             sections.push((
-                PROJECT_CONTEXT,
+                PROJECT_CONTEXT.to_string(),
                 agents
                     .iter()
                     .map(|f| tagged_file("project_instructions", &f.path, &f.text))
@@ -95,7 +106,7 @@ impl SystemPrompt {
             memories.push(tagged_file("memory_file", &memory.path, &memory.text));
         }
         if !memories.is_empty() {
-            sections.push((MEMORY, memories.join("\n\n")));
+            sections.push((MEMORY.to_string(), memories.join("\n\n")));
         }
 
         let addendum = config
@@ -106,10 +117,10 @@ impl SystemPrompt {
             .collect::<Vec<_>>()
             .join("\n\n");
         if !addendum.is_empty() {
-            sections.push((ADDENDUM, addendum));
+            sections.push((ADDENDUM.to_string(), addendum));
         }
 
-        sections.push((RUNTIME, runtime_state()));
+        sections.push((RUNTIME.to_string(), runtime_state()));
         Self::Built(sections)
     }
 
@@ -129,7 +140,7 @@ impl SystemPrompt {
             Self::Verbatim(text) => (name == PREAMBLE).then_some(text.as_str()),
             Self::Built(sections) => sections
                 .iter()
-                .find(|(n, _)| *n == name)
+                .find(|(n, _)| n == name)
                 .map(|(_, text)| text.as_str()),
         }
     }
@@ -140,10 +151,39 @@ impl SystemPrompt {
             return;
         };
         let text = text.into();
-        match sections.iter_mut().find(|(n, _)| *n == name) {
+        match sections.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = text,
-            None => sections.push((name, text)),
+            None => sections.push((name.to_string(), text)),
         }
+    }
+
+    /// 分节快照（落盘 / 诊断用）。
+    ///
+    /// `Verbatim` → `None`：整份照抄没有"节"的概念（与 pi 的 `forceSystemPrompt` 一致 ——
+    /// 它住在 `content` 里，`sections` 为空）。
+    pub fn sections(&self) -> Option<Vec<Section>> {
+        match self {
+            Self::Verbatim(_) => None,
+            Self::Built(sections) => Some(
+                sections
+                    .iter()
+                    .map(|(name, text)| Section {
+                        name: name.clone(),
+                        text: text.clone(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// 从落盘的分节还原（`Entry::System` 的重放走这条）。
+    pub fn from_sections(sections: Vec<Section>) -> Self {
+        Self::Built(
+            sections
+                .into_iter()
+                .map(|s| (s.name, s.text))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// 渲染成写进 `messages[0]` 的那个字符串。
@@ -154,7 +194,7 @@ impl SystemPrompt {
                 .iter()
                 .filter(|(_, text)| !text.trim().is_empty())
                 .map(|(name, text)| {
-                    if *name == PREAMBLE {
+                    if name == PREAMBLE {
                         text.trim_end().to_string()
                     } else {
                         format!("<{name}>\n{}\n</{name}>", text.trim_end())

@@ -163,13 +163,26 @@ pub enum Entry {
         #[serde(flatten)]
         compaction: Compaction,
     },
-    /// **system prompt 的覆盖**（`chat(messages)` 里给的 `system`）：**照抄**，last-wins。
+    /// **system prompt 的快照**：分节（`sections`）或整份照抄（`verbatim`），last-wins。
     ///
-    /// 老会话里是 `custom{custom_type:"system", data:{"text":…}}`（`entry::parse` 读时归一化）。
+    /// 两条来源：`chat(messages)` 里给的 `system`（`verbatim: true`，节只有一个 `preamble`），
+    /// 以及提示词变了之后的自动快照（`/cd`、`/clear`、`-r` 按配置重建时；`verbatim: false`）。
+    /// 每次只记**变了的那次**，重放时按 `name` 合并（与 pi 的 section patch 同义）。
+    ///
+    /// 老会话里是 `custom{custom_type:"system", data:{"text":…}}` 或 `{"type":"system","text":…}`
+    /// —— `entry::parse` 读时归一成 `verbatim: true` + 一个 `preamble` 节。
     System {
         #[serde(flatten)]
         base: Base,
-        text: String,
+        /// `true` = 整份照抄（`chat(messages)` 给的 system），别再往上叠任何节。
+        #[serde(default)]
+        verbatim: bool,
+        /// 分节快照（顺序即渲染顺序）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<crate::system_prompt::Section>,
+        /// 老格式（2026-11-30 之前）只有一个 `text` —— 只读兼容，不再写。
+        #[serde(default, skip_serializing)]
+        text: Option<String>,
     },
     /// 会话级用量：token 是**最近一次**上报值、`calls` 累计（last-wins；老会话是 `custom{usage}`）。
     Usage {
@@ -402,14 +415,18 @@ fn upgrade_legacy_custom(entry: Entry) -> Entry {
             custom_type,
             data,
         } => match custom_type.as_str() {
-            "system" => Some(Entry::System {
-                base: base.clone(),
-                text: data
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
+            "system" => {
+                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+                Some(Entry::System {
+                    base: base.clone(),
+                    verbatim: true,
+                    sections: vec![crate::system_prompt::Section {
+                        name: crate::system_prompt::PREAMBLE.to_string(),
+                        text: text.to_string(),
+                    }],
+                    text: None,
+                })
+            }
             "usage" => serde_json::from_value::<crate::llm::UsageTracker>(data.clone())
                 .ok()
                 .map(|usage| Entry::Usage {
@@ -756,7 +773,12 @@ mod tests {
         .unwrap();
         log.push(Entry::System {
             base: Base::new("", None),
-            text: "你是评审".into(),
+            verbatim: true,
+            sections: vec![crate::system_prompt::Section {
+                name: crate::system_prompt::PREAMBLE.to_string(),
+                text: "你是评审".into(),
+            }],
+            text: None,
         })
         .unwrap();
         log.push(Entry::Usage {
@@ -832,7 +854,12 @@ mod tests {
             text.push('\n');
         }
         let log = parse(&text).expect("parse");
-        assert!(matches!(&log.entries[0], Entry::System { text, .. } if text == "你是评审"));
+        // 老格式（只有 `text`）读进来归一成 `verbatim: true` + 一个 preamble 节
+        assert!(matches!(
+            &log.entries[0],
+            Entry::System { verbatim: true, sections, .. }
+                if sections.len() == 1 && sections[0].name == "preamble" && sections[0].text == "你是评审"
+        ));
         assert!(
             matches!(&log.entries[1], Entry::Usage { usage, .. } if usage.calls == 5 && usage.prompt_tokens == Some(9))
         );
@@ -1007,7 +1034,12 @@ mod tests {
         // 消息条数只由 `message` 决定
         log.push(Entry::System {
             base: Base::new("", None),
-            text: "你是评审".into(),
+            verbatim: true,
+            sections: vec![crate::system_prompt::Section {
+                name: crate::system_prompt::PREAMBLE.to_string(),
+                text: "你是评审".into(),
+            }],
+            text: None,
         })
         .unwrap();
         log.push(Entry::Usage {

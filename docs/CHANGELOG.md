@@ -128,6 +128,28 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-11-30（二）（system prompt 落盘也分节：`session.jsonl` 对齐 pi）
+
+接上一条。用户："session.jsonl 这块也对齐（仅限 system prompt 这块）"。
+
+- **`Message::sections`**（`Option<Vec<Section>>`，新增）：那条 system 消息自己带分节，
+  `content` 仍是渲染后的文本（发出去的就是它）。它是**本地字段**：`to_api()` 不带
+  （与 `source` / `compaction` / `thought_ms` 同一类），所以请求体逐字没变。
+  形状是**数组** `[{"name","text"}…]` 而不是 pi 那种 JSON object：顺序是语义（`preamble` 必须
+  最前），数组把顺序写进类型，不依赖 serde 的 `preserve_order` 特性。
+- **`Entry::System` 改形状**：`{ verbatim: bool, sections: Vec<Section> }`（原来是 `{ text }`）。
+  `verbatim: true` = `chat(messages)` 给的整份照抄（只带一个 `preamble` 节）；
+  `verbatim: false` = 分层拼出来的快照（`/cd`、`/clear`、`-r` 按配置重建时写，**只在真变了时写**）。
+  老文件（`{"type":"system","text":…}` 与更老的 `custom{custom_type:"system"}`）读时归一成
+  `verbatim: true` + 一个 `preamble` 节 —— 不重写文件、不动 `format`。
+- **重放**：`-r` 时最后一条 `system` 快照决定 `SystemPrompt`（verbatim 或 from_sections）；
+  随后按配置重建并比对 —— 配置仍是最终权威（`-r` 之后改了 `AGENTS.md` 依旧生效），
+  差别在于"变过的那次"现在留在日志里了（可复盘、可审查）。
+- 压实（`rebuild_log`）时把当前 system 快照一并重建，否则压实后 `-r` 就看不到它。
+
+验证：`cargo test` 556 lib（+1：文件里 system 消息带 `sections`、覆盖后 `verbatim:true`、
+`to_api()` 不含 `sections`）+ 6 bin + 13 doc；绑定 pytest 96；真会话冒烟 `-r` 回来分节一致。
+
 ## 2026-11-30（system prompt 分节化，对齐 pi）
 
 用户："systemprompt 这块全部对齐 pi"。落地的是 pi 的**具名分节 + 渲染**这一半（日志那一半没搬，

@@ -807,12 +807,9 @@ impl Session {
         if self.system.get(crate::system_prompt::PREAMBLE) == Some(text.as_str()) {
             return;
         }
-        self.system = crate::system_prompt::SystemPrompt::verbatim(text.clone());
+        self.system = crate::system_prompt::SystemPrompt::verbatim(text);
         self.refresh_system_prompt();
-        self.log_append(crate::entry::Entry::System {
-            base: crate::entry::Base::new("", None),
-            text,
-        });
+        self.note_system();
     }
 
     /// 工作目录变了（TUI 的 `/cd`）：按新 cwd 重算提示词层，并重拼 `messages[0]`。
@@ -836,6 +833,51 @@ impl Session {
         }
     }
 
+    /// 当前 system prompt 的落盘快照（`Entry::System`）：整份照抄 = `verbatim: true` + 一个
+    /// `preamble` 节；分层拼出来的 = `verbatim: false` + 全部分节。
+    ///
+    /// 为什么照抄也带一个节：重放时只有一种形状要处理（`sections`），不必再分两条路。
+    fn system_entry(&self) -> Option<crate::entry::Entry> {
+        let sections = match self.system.sections() {
+            Some(sections) => sections,
+            None => vec![crate::system_prompt::Section {
+                name: crate::system_prompt::PREAMBLE.to_string(),
+                text: self.system.get(crate::system_prompt::PREAMBLE)?.to_string(),
+            }],
+        };
+        Some(crate::entry::Entry::System {
+            base: crate::entry::Base::new("", None),
+            verbatim: self.system.is_verbatim(),
+            sections,
+            text: None,
+        })
+    }
+
+    /// 提示词**变了**就记一条快照（append-only；没变不写 —— 否则每回合都长一行）。
+    fn note_system(&mut self) {
+        let Some(entry) = self.system_entry() else {
+            return;
+        };
+        let same = matches!(
+            (self.log.entries.last(), &entry),
+            (
+                Some(crate::entry::Entry::System {
+                    verbatim: a,
+                    sections: sa,
+                    ..
+                }),
+                crate::entry::Entry::System {
+                    verbatim: b,
+                    sections: sb,
+                    ..
+                }
+            ) if a == b && sa == sb
+        );
+        if !same {
+            self.log_append(entry);
+        }
+    }
+
     /// 按当前配置重拼 `messages[0]`（`-r` / `/clear` / `/cd` / 换提示词都用它）。
     ///
     /// 整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
@@ -843,7 +885,14 @@ impl Session {
         if !self.system.is_verbatim() {
             self.system = crate::system_prompt::SystemPrompt::build(&self.config);
         }
-        let message = Message::system(self.system.render());
+        self.apply_system();
+        self.note_system();
+    }
+
+    /// 把当前 system prompt 写进 `messages[0]`：`content` = 渲染后的文本（发出去的就是它），
+    /// `sections` = 分节（只进会话文件，对齐 pi 的 `SystemMessage.sections`）。
+    fn apply_system(&mut self) {
+        let message = Message::system_with_sections(self.system.render(), self.system.sections());
         match self.messages.first_mut() {
             Some(first) => *first = message,
             None => self.messages.push(message),
@@ -2385,13 +2434,9 @@ impl Session {
         }
         // 累计用量与压缩流水（也是日志里的 `custom` 条目）—— 压实后必须一起重建，
         // 否则 `usage` 回到 0、`/clear` 的窗口块从列表里消失。
-        if self.system.is_verbatim()
-            && let Some(text) = self.system.get(crate::system_prompt::PREAMBLE)
-        {
-            let _ = log.push(crate::entry::Entry::System {
-                base: crate::entry::Base::new("", None),
-                text: text.to_string(),
-            });
+        // system prompt 的快照跟着压实一起重建（否则压实后 `-r` 就看不到它了）
+        if let Some(entry) = self.system_entry() {
+            let _ = log.push(entry);
         }
         let _ = log.push(crate::entry::Entry::Usage {
             base: crate::entry::Base::new("", None),
@@ -2614,18 +2659,17 @@ impl Session {
             return;
         }
         // 换那一节，不碰别的（以前是 `rfind("## 运行时状态")` 截断重拼 —— 靠字符串约定的写法）
+        let before = self.system.render();
         self.system.set(
             crate::system_prompt::RUNTIME,
             crate::system_prompt::runtime_state(),
         );
-        let text = self.system.render();
-        let Some(prompt) = self.messages.first_mut() else {
+        // 内容没变就别动：改了会打掉服务端的前缀缓存，也会让日志每回合长一行
+        if self.system.render() == before {
             return;
-        };
-        // 内容没变就别动：改了会打掉服务端的前缀缓存
-        if prompt.content_text() != text {
-            *prompt = Message::system(text);
         }
+        self.apply_system();
+        self.note_system();
     }
 
     /// 从日志里重放「视图之外的状态」（`load` 用）：`system` / `usage` / `compaction_event`
@@ -2633,13 +2677,32 @@ impl Session {
     ///
     /// 先扫一遍把要的东西取出来、再应用：`entries` 是借来的，边扫边改 `self` 借不过。
     fn replay_custom(&mut self) {
-        let mut system: Option<String> = None;
+        let mut system: Option<crate::system_prompt::SystemPrompt> = None;
         let mut usage: Option<UsageTracker> = None;
         let mut events: Vec<crate::event::CompactEvent> = Vec::new();
         let mut tools: Vec<(String, Value)> = Vec::new();
         for entry in &self.log.entries {
             match entry {
-                crate::entry::Entry::System { text, .. } => system = Some(text.clone()),
+                crate::entry::Entry::System {
+                    verbatim,
+                    sections,
+                    text,
+                    ..
+                } => {
+                    // 老格式（只有 `text`）当整份照抄
+                    system = Some(if *verbatim || sections.is_empty() {
+                        let one = text.clone().unwrap_or_else(|| {
+                            sections
+                                .iter()
+                                .find(|s| s.name == crate::system_prompt::PREAMBLE)
+                                .map(|s| s.text.clone())
+                                .unwrap_or_default()
+                        });
+                        crate::system_prompt::SystemPrompt::verbatim(one)
+                    } else {
+                        crate::system_prompt::SystemPrompt::from_sections(sections.clone())
+                    });
+                }
                 crate::entry::Entry::Usage { usage: u, .. } => usage = Some(u.clone()),
                 crate::entry::Entry::CompactionEvent { event, .. } => events.push(event.clone()),
                 crate::entry::Entry::Custom {
@@ -2648,8 +2711,8 @@ impl Session {
                 _ => {}
             }
         }
-        if let Some(text) = system {
-            self.system = crate::system_prompt::SystemPrompt::verbatim(text);
+        if let Some(prompt) = system {
+            self.system = prompt;
         }
         if let Some(usage) = usage {
             self.usage = usage;
@@ -3012,7 +3075,10 @@ impl Session {
             state: state.clone(),
             inbox: crate::inbox::Inbox::default(),
             compaction_events: Vec::new(),
-            messages: vec![Message::system(system.render())],
+            messages: vec![Message::system_with_sections(
+                system.render(),
+                system.sections(),
+            )],
             system,
             log: crate::entry::Log {
                 header: crate::entry::Header::new(
@@ -3525,6 +3591,57 @@ mod tests {
         );
         assert!(!text.contains("你是 pie"), "没被配置重建冲掉：{text}");
         assert_eq!(loaded.messages.len(), 2, "历史里不会多出第二条 system");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// system prompt 在会话文件里是**分节**的（`sections`），不是一大段字符串：
+    /// 那条 message 带 `sections`，另有一条 `type:"system"` 的快照条目；`to_api` 不带 `sections`。
+    #[test]
+    fn system_prompt_is_logged_as_sections() {
+        let dir = std::env::temp_dir().join(format!("pie-sys-sections-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
+        let config = Config {
+            storage: crate::config::Storage::at(&dir.join("data")),
+            workspace: Some(dir.join("ws")),
+            prompt_cwd: Some(dir.join("ws")),
+            ..Config::default()
+        };
+        let mut s = Session::at(dir.join("s"), &config, llm(), registry());
+        s.push_user("hi");
+        s.save().expect("save");
+
+        // 会话文件：system 那条 message 带分节；还有一条 `system` 快照条目（同内容）
+        let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
+        let log = crate::entry::parse(&text).expect("parse");
+        let crate::entry::Entry::Message { message, .. } = &log.entries[0] else {
+            panic!("第一条应当是 system 消息")
+        };
+        let names: Vec<&str> = message
+            .sections
+            .as_ref()
+            .expect("system 消息要带分节")
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["preamble", "project_context", "runtime"]);
+        assert!(
+            text.contains("\"sections\":[{\"name\":\"preamble\""),
+            "分节就写在 system 那条 message 上（对齐 pi 的 SystemMessage.sections）：{text}"
+        );
+
+        // 覆盖（`chat(messages)` 的 system）→ verbatim 快照 + 只有一个 preamble 节
+        s.push_messages(vec![Message::system("你是评审"), Message::user("再看一次")]);
+        s.save().expect("save");
+        let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
+        assert!(text.contains("\"verbatim\":true"), "{text}");
+        assert_eq!(s.messages[0].content_text(), "你是评审");
+
+        // 发出去的请求体里**没有** `sections`（只是本地字段）
+        let api = s.messages[0].to_api();
+        assert!(api.get("sections").is_none(), "{api}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
