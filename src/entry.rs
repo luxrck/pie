@@ -197,6 +197,22 @@ pub enum Entry {
         base: Base,
         event: crate::event::CompactEvent,
     },
+    /// **扩展往上下文里注入的一条消息**（对齐 pi 的 `custom_message`）：投影成一条 **user** 消息，
+    /// 但 `synthetic = true`（不计轮数、不当标题），`source` 标成 `custom:<type>`（复盘看得出不是人说的）。
+    ///
+    /// 与 [`Entry::Custom`] 的区别：`custom` 是**状态**（不进上下文），这条**进上下文**。
+    /// `display = false` 表示"给模型看、但界面不画"（pi 同名字段）。
+    CustomMessage {
+        #[serde(flatten)]
+        base: Base,
+        /// 谁的（扩展 / 工具名）；投影后进 `Message.source`。
+        custom_type: String,
+        /// 正文（纯文本；多模态走 `custom` 状态或工具的附件通道）。
+        content: String,
+        /// 界面要不要画出来。
+        #[serde(default)]
+        display: bool,
+    },
     /// 工具 / 扩展的状态槽（`custom_type` 维度的 last-wins，不进上下文）。
     ///
     /// 今天只剩 `tool:<owner>`：owner 是**动态**的（插件 / 工具名），所以这条通道留着。
@@ -219,7 +235,8 @@ impl Entry {
             | Self::System { base, .. }
             | Self::Usage { base, .. }
             | Self::CompactionEvent { base, .. }
-            | Self::Custom { base, .. } => base,
+            | Self::Custom { base, .. }
+            | Self::CustomMessage { base, .. } => base,
         }
     }
 
@@ -229,7 +246,7 @@ impl Entry {
 
     /// 这条 entry 进不进模型上下文（只有 `message` 进；压缩/状态都是"视图标注"）。
     pub fn is_context_message(&self) -> bool {
-        matches!(self, Self::Message { .. })
+        matches!(self, Self::Message { .. } | Self::CustomMessage { .. })
     }
 
     /// 自检（写盘前 / 载入后都能跑）：`compaction` 的形态必须和 `kind` 对得上。
@@ -347,7 +364,8 @@ impl Log {
             | Entry::System { base, .. }
             | Entry::Usage { base, .. }
             | Entry::CompactionEvent { base, .. }
-            | Entry::Custom { base, .. } => base,
+            | Entry::Custom { base, .. }
+            | Entry::CustomMessage { base, .. } => base,
         };
         base.id = self.next_id();
         base.parent_id = self.leaf().map(str::to_string);
@@ -643,6 +661,25 @@ pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
             Entry::LlmChange { model, effort, .. } => {
                 out.model = Some(model.clone());
                 out.effort = effort.clone();
+            }
+            Entry::CustomMessage {
+                custom_type,
+                content,
+                display,
+                ..
+            } => {
+                // 进上下文的一条 user 消息：`synthetic`（不计轮数、不当标题）+ `source` 标明出处；
+                // `display = false` → 界面不画（`hidden`），但模型照样看得到。
+                let mut msg = Message::user(content.clone());
+                msg.synthetic = true;
+                msg.hidden = !*display;
+                msg.source = Some(crate::inbox::Source {
+                    session: format!("custom:{custom_type}"),
+                    name: None,
+                });
+                let id = entry.id().to_string();
+                out.messages.push(msg);
+                out.ids.push(Some(id));
             }
             Entry::CwdChange { cwd, .. } => out.cwd = Some(cwd.clone()),
             Entry::Title { title, .. } => out.title = Some(title.clone()),

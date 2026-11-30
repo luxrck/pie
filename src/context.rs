@@ -191,7 +191,7 @@ pub fn compact_session(
     storage: &Storage,
     session: &Path,
 ) -> std::io::Result<Option<(PathBuf, CompactEvent)>> {
-    compact_session_tracked(messages, &mut None, config, storage, session)
+    compact_session_tracked(messages, &mut None, config, storage, session, None)
 }
 
 /// 会话级压缩（**带记账**）：把"窗口里被归档的那段"写成一条 `compaction{kind:session}`。
@@ -201,6 +201,7 @@ pub fn compact_session_tracked(
     config: &crate::config::SessionCompaction,
     storage: &Storage,
     session: &Path,
+    tokens_before: Option<usize>,
 ) -> std::io::Result<Option<(PathBuf, CompactEvent)>> {
     // 先算成 owned（下面要整体改写 messages，不能再借它）
     let (dicts, old_summaries): (Vec<Value>, Vec<Message>) = {
@@ -230,7 +231,11 @@ pub fn compact_session_tracked(
     // 摘要直接拿手上的 dicts 算，不再读一遍盘
     let digest = summarize_turns(&dicts, config.head, config.tail);
     let mut summary = Message::system(window_summary_text(&path, &digest));
-    summary.compaction = Some(Compaction::session(&path, Some(dicts.len())));
+    summary.compaction = Some(Compaction::session_at(
+        &path,
+        Some(dicts.len()),
+        tokens_before,
+    ));
 
     // 重开窗口：system 不动，旧摘要留着（不入档），后面接新摘要
     // 记账：被归档的是 `[1, len-1]` 这一段（两端都要是真消息）
@@ -389,6 +394,7 @@ fn compact_turns(
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
     tracked: &mut Option<&mut Tracked<'_>>,
+    tokens_before: Option<usize>,
 ) -> usize {
     let completed = messages
         .iter()
@@ -425,7 +431,7 @@ fn compact_turns(
         let ids = tracked
             .as_mut()
             .and_then(|t| t.span(u + 1, end.saturating_sub(1)));
-        let new_msg = compact_turn_span(&span, storage, session, cb);
+        let new_msg = compact_turn_span(&span, storage, session, cb, tokens_before);
         let text = new_msg.content.as_ref().map(|c| c.text());
         let details = match &new_msg.compaction {
             Some(Compaction::Turn { path, .. }) => path.as_ref().map(|p| crate::entry::Detail {
@@ -457,6 +463,7 @@ fn compact_turn_span(
     storage: &Storage,
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
+    tokens_before: Option<usize>,
 ) -> Message {
     let raw = pretty_indent1(&Value::Array(
         span.iter()
@@ -494,7 +501,7 @@ fn compact_turn_span(
     // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对，`/context info` 拿它报账
     let folded = span.len();
     if let Some(path) = &path {
-        cb(CompactEvent::turn(path, &body, folded));
+        cb(CompactEvent::turn_at(path, &body, folded, tokens_before));
     }
     // 落盘失败（极端情况）：只放摘要，不写假指针
     let content = match &path {
@@ -505,7 +512,11 @@ fn compact_turn_span(
         None => body,
     };
     let mut msg = Message::assistant(content);
-    msg.compaction = Some(Compaction::turn(path.as_deref(), Some(folded)));
+    msg.compaction = Some(Compaction::turn_at(
+        path.as_deref(),
+        Some(folded),
+        tokens_before,
+    ));
     msg
 }
 
@@ -570,6 +581,7 @@ pub fn maybe_compact_tracked(
         return (stats, events, Vec::new());
     }
     let mut push = |e| events.push(e);
+    let tokens_before = Some(tokens as usize);
     if let Some(tool_config) = &compaction.tool {
         stats.tools = compact_tools(
             messages,
@@ -581,7 +593,14 @@ pub fn maybe_compact_tracked(
         );
     }
     if compaction.turn {
-        stats.turns = compact_turns(messages, &config.storage, session, &mut push, tracked);
+        stats.turns = compact_turns(
+            messages,
+            &config.storage,
+            session,
+            &mut push,
+            tracked,
+            tokens_before,
+        );
     }
     if stats.tools > 0 || stats.turns > 0 {
         crate::log::warn(format!(
@@ -616,7 +635,7 @@ pub fn compact(
     session: &Path,
     mode: CompactMode,
 ) -> (CompactStats, Vec<CompactEvent>) {
-    let (stats, events, _) = compact_tracked(messages, &mut None, config, session, mode);
+    let (stats, events, _) = compact_tracked(messages, &mut None, config, session, mode, None);
     (stats, events)
 }
 
@@ -627,6 +646,7 @@ pub fn compact_tracked(
     config: &Config,
     session: &Path,
     mode: CompactMode,
+    tokens_before: Option<usize>,
 ) -> (
     CompactStats,
     Vec<CompactEvent>,
@@ -652,7 +672,14 @@ pub fn compact_tracked(
         );
     }
     if matches!(mode, CompactMode::Auto | CompactMode::Turns) && compaction.turn {
-        stats.turns = compact_turns(messages, &config.storage, session, &mut push, tracked);
+        stats.turns = compact_turns(
+            messages,
+            &config.storage,
+            session,
+            &mut push,
+            tracked,
+            tokens_before,
+        );
     }
     let ops = tracked
         .as_mut()
@@ -820,6 +847,7 @@ mod tests {
             &storage().session_dir("s"),
             &mut |e| events.push(e),
             &mut None,
+            Some(12_345),
         );
         assert_eq!(n, 1);
         assert_eq!(msgs.len(), 5, "3 条叶子 → 1 条摘要");
@@ -832,6 +860,12 @@ mod tests {
         assert!(PathBuf::from(msgs[2].compaction.as_ref().unwrap().path().unwrap()).exists());
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].level(), 2);
+        // 压之前的水位（对齐 pi 的 `tokensBefore`）：消息与事件都带着
+        assert_eq!(
+            msgs[2].compaction.as_ref().unwrap().tokens_before(),
+            Some(12_345)
+        );
+        assert_eq!(events[0].tokens_before(), Some(12_345));
         match &events[0] {
             CompactEvent::Turn { summary, .. } => {
                 assert!(summary.contains("第一轮答复"), "{summary}")
@@ -845,7 +879,8 @@ mod tests {
                 &storage(),
                 &storage().session_dir("s"),
                 &mut |_| {},
-                &mut None
+                &mut None,
+                None
             ),
             0
         );
@@ -1111,8 +1146,14 @@ mod tests {
         assert!(events.is_empty());
 
         // 手动：照压（轮次级）
-        let (stats, _, _) =
-            compact_tracked(&mut msgs, &mut None, &config, &dir, CompactMode::Turns);
+        let (stats, _, _) = compact_tracked(
+            &mut msgs,
+            &mut None,
+            &config,
+            &dir,
+            CompactMode::Turns,
+            None,
+        );
         assert!(stats.turns >= 1, "手动应当照压：{stats:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

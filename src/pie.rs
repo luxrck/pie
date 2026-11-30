@@ -1091,6 +1091,14 @@ impl Pie {
         self.with_session(|s| s.summary()).unwrap_or_default()
     }
 
+    /// **注入一条上下文**（对齐 pi 的 `custom_message`）：见 [`Session::inject_context`]。
+    ///
+    /// 只在**回合边界**用（别在工具执行中间插）。还没会话 → 报错。
+    pub fn inject_context(&self, custom_type: &str, text: &str, display: bool) -> Result<()> {
+        self.with_session_mut(|s| s.inject_context(custom_type, text, display))
+            .ok_or(Error::NoConv)
+    }
+
     /// 当前会话的 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
     ///
     /// 对齐 pi 的 `session.systemPrompt`：确认"模型到底看到了什么"看它就行。
@@ -5864,6 +5872,33 @@ mod tests {
                 .any(|m| m.content_text().contains("子汇报")),
             "父的历史里应当有子的汇报"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 每次调用的用量落在**那条 assistant 消息**上（对齐 pi 的 `AssistantMessage.usage`）：
+    /// 会话级 `UsageTracker` 是"token 只留最近一次"的聚合，答不了"这一轮花了多少"。
+    #[tokio::test]
+    async fn each_reply_carries_its_own_usage() {
+        let (url, _seen) = seq_endpoint(&["答一", "答二"]);
+        let dir = std::env::temp_dir().join(format!("pie-msg-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pie = pie_at(&url, &dir).at(&dir.join("ws")).expect("会话");
+        pie.chat("问一").await.expect("第一轮");
+        pie.chat("问二").await.expect("第二轮");
+
+        let hist = pie.history();
+        let replies: Vec<_> = hist.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(replies.len(), 2, "{hist:?}");
+        for r in &replies {
+            let usage = r
+                .usage
+                .as_ref()
+                .unwrap_or_else(|| panic!("每条回复都带自己的用量"));
+            assert!(usage.prompt_tokens.is_some(), "{usage:?}");
+        }
+        // 只进会话文件：请求体里没有
+        assert!(replies[0].to_api().get("usage").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

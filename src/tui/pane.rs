@@ -154,7 +154,17 @@ impl Cell {
             match m.role.as_str() {
                 "system" => {}
                 "user" => {
-                    if m.synthetic {
+                    // `hidden`（`custom_message` 的 `display = false`）：给模型看、但界面不画
+                    if m.hidden {
+                        continue;
+                    }
+                    // `synthetic` 的注入消息默认跳过（图片 / 附件说明不是用户输入）；
+                    // 但**扩展注入的上下文**（`source = custom:*`）是给人看的，要画出来
+                    let injected = m
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.session.starts_with("custom:"));
+                    if m.synthetic && !injected {
                         continue;
                     }
                     let text = m.content_text();
@@ -1029,6 +1039,34 @@ mod tests {
         assert_eq!(l.slice_text(0, 3, 0, 6), "文测");
         // 末尾列给大也只会取到行尾（`› ` 装饰不进内容）
         assert_eq!(l.slice_text(0, 0, 0, 999), "中文测试");
+    }
+
+    /// 扩展注入的上下文（`custom_message`）：`display=true` 画成用户行，`display=false` 不画。
+    #[test]
+    fn injected_context_is_drawn_only_when_display_is_on() {
+        let mut shown = Message::user("cargo test: 3 passed");
+        shown.synthetic = true;
+        shown.source = Some(crate::inbox::Source {
+            session: "custom:checks".into(),
+            name: None,
+        });
+        let mut hidden = shown.clone();
+        hidden.hidden = true;
+
+        let cells = Cell::from_messages(&[shown]);
+        assert!(
+            cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(t) if t.contains("3 passed"))),
+            "display=true 要画（{} 个 cell）",
+            cells.len()
+        );
+        let cells = Cell::from_messages(&[hidden]);
+        assert!(
+            cells.is_empty(),
+            "display=false 不画（{} 个 cell）",
+            cells.len()
+        );
     }
 
     #[test]

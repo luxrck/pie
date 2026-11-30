@@ -1599,6 +1599,26 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     asyncio.run(bad())
 
 
+def test_inject_context_lands_in_context(env, tmp_path):
+    """`p.inject_context(..)`（pi 的 `custom_message`）：模型看得到、不算轮次、`display=False` 不画。"""
+    import asyncio
+
+    cfg, _, tools, server = env
+    server.answer = "ok"
+    p = pie.Pie(config=cfg).at(str(tmp_path / "ws")).tools(tools)
+
+    async def first():
+        return await p.chat("只回答：ok")
+
+    asyncio.run(first())
+    p.inject_context("checks", "cargo test: 3 passed", display=False)
+    last = p.history()[-1]
+    assert last["role"] == "user"
+    assert last["content"] == "cargo test: 3 passed"
+    assert last.get("source", {}).get("session") == "custom:checks"
+    assert last.get("hidden") is True, "display=False → 界面不画"
+
+
 def test_system_prompt_is_sectioned(env, tmp_path):
     """`p.system_prompt()` / `p.system_sections()`：分节 + 每份文件带 path。"""
     cfg, _, tools, _ = env

@@ -128,6 +128,30 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-12-01（`session.jsonl` 对齐 pi 的三条：逐条用量 / `custom_message` / `tokensBefore`）
+
+用户让对比 `session.jsonl` 的其余部分并"做一下这 3 条"。
+
+- **每条 assistant 回复自带用量**（`Message.usage`，本地字段、`to_api` 不带）：对齐 pi 的
+  `AssistantMessage.usage`。会话级 `UsageTracker` 仍是"token 只留最近一次 + calls 累加"的聚合，
+  回答不了"这一轮花了多少 / 哪个模型花的"；逐条记上才归得了因。
+- **`custom_message`（扩展注入上下文）**：`Entry::CustomMessage{custom_type, content, display}` +
+  `Session::inject_context(type, text, display)`（绑定 `p.inject_context(..)`）。投影成一条
+  **`synthetic` user 消息**（不计轮数、不当标题），`source = custom:<type>` 标明出处；
+  `display=false` → `Message.hidden`，界面不画（TUI 的 `Cell::from_messages` 认它），但请求里照样带着。
+  这是"插件把外部事实塞给模型"的通道（之前记的 `S.add_context` 缺口）。
+- **`tokensBefore`**：`Compaction::{Turn,Session}` 与 `CompactEvent::{Turn,Session}` 多一个
+  `tokens_before`（压之前的 `prompt_tokens`），`/context info` 才能回答"这次压掉了多少 token"，
+  而不是只靠 `folded` 条数估。归零的旧会话读时是 `None`（不猜）。
+
+**没搬**：pi 的 `context_edit`（通用改写通道；pie 的 `compaction{tool,drop}` 已覆盖两种用途）、
+`label`（书签）、pi 的"单刀压缩"模型（pie 的三级压缩是核心设计）。
+pi 的 `usage` 条目是"特殊类别用量"（`kind: "cache_warm"`），pie 的 `usage` 是会话级聚合 —— 语义不同，
+没有对齐的必要。
+
+验证：`cargo test` 560 lib（+3：每条回复自带 usage / `inject_context` 投影与 `-r` 存活 /
+TUI 按 `display` 画或不画）+ 6 bin + 13 doc；绑定 pytest 97（+1）。
+
 ## 2026-11-30（二）（system prompt 落盘也分节：`session.jsonl` 对齐 pi）
 
 接上一条。用户："session.jsonl 这块也对齐（仅限 system prompt 这块）"。

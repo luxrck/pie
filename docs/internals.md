@@ -31,8 +31,9 @@ pie/
 │   ├── shplugin.rs   # shell 插件：一个 `*.sh` = 一个工具（schema 住 shebang 后的注释；标量走 argv、数组/对象走 stdin JSON；零解释器依赖）
 │   ├── session.rs    # 会话 JSONL + resume + 回合循环（Session::aturn）+ 附件投递（Files API / 内联 base64）
 │   ├── entry.rs      # 会话文件（format 3）：append-only 的 entry 树（第 1 行 header，其余带 id / parent_id）；
-│   │                 #   8 种 entry：message / llm_change / cwd_change / title / compaction / system / usage / compaction_event / custom
-│   │                 #   （`custom` 只剩动态的 `tool:<owner>`；老文件里的 system/usage/compaction_event 读时归一）
+│   │                 #   9 种 entry：message / llm_change / cwd_change / title / compaction / system / usage / compaction_event / custom / custom_message
+│   │                 #   （`custom` 只剩动态的 `tool:<owner>`；`custom_message` 是扩展注入的上下文；老文件读时归一）
+│   │                 #   消息上的本地字段（只进文件、不进 API）：usage / model / effort / thought_ms / source / sections / hidden / synthetic / compaction
 │   ├── event.rs      # 事件词汇表（TurnEvent / CompactEvent / SessionEvent…）+ 观察信封 Event + 事件总线
 │   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
 │   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat / Batch；无状态调用是 `Pie::llm`

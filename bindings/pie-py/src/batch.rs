@@ -205,6 +205,20 @@ impl PyPie {
         Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
     }
 
+    /// **注入一条上下文**（= Rust `Session::inject_context`，对齐 pi 的 `custom_message`）。
+    ///
+    /// 模型看得到、用户没说过：投影成一条 `synthetic` user 消息（**不计轮数、不当标题**），
+    /// `-r` 之后还在。`display=False` → 界面不画（请求里照样带着）。
+    ///
+    /// ⚠ 只在**回合边界**用（别在工具执行中间插，会打断 `tool_calls` 的配对）。
+    #[pyo3(signature = (custom_type, text, display=true))]
+    fn inject_context(&self, custom_type: &str, text: &str, display: bool) -> PyResult<()> {
+        self.inner
+            .inject_context(custom_type, text, display)
+            .map_err(pie_error)?;
+        Ok(())
+    }
+
     /// 当前 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
     ///
     /// 确认"模型到底看到了什么"就看它（`p.system_prompt()`），不用翻历史。

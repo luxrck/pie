@@ -981,6 +981,35 @@ impl Session {
         }
     }
 
+    /// **注入一条上下文消息**（对齐 pi 的 `custom_message`）：模型看得到，用户没说过。
+    ///
+    /// - 投影成一条 **user** 消息，但 `synthetic = true`：**不计轮数、不当标题**；
+    /// - `source = custom:<custom_type>`：`-r` 复盘能看出"这不是人说的"；
+    /// - `display = false` → 界面不画（`Message::hidden`），但请求里照样带着。
+    ///
+    /// 谁用：插件 / 嵌入方要把"外部事实"（测试结果、外部事件、别的 agent 的结论）塞给模型。
+    /// ⚠ 只能落在**回合边界**（不要在工具执行中间插——那会打断 `tool_calls` 的配对）。
+    pub fn inject_context(&mut self, custom_type: &str, text: &str, display: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.log_append(crate::entry::Entry::CustomMessage {
+            base: crate::entry::Base::new("", None),
+            custom_type: custom_type.to_string(),
+            content: text.to_string(),
+            display,
+        });
+        let mut msg = Message::user(text);
+        msg.synthetic = true;
+        msg.hidden = !display;
+        msg.source = Some(crate::inbox::Source {
+            session: format!("custom:{custom_type}"),
+            name: None,
+        });
+        self.push_message(msg);
+    }
+
     /// 追加一条 **assistant** 消息（纯文本、无 `tool_calls`）——给嵌入方补历史用。
     ///
     /// 典型场景（synthetic 那套）：模型这一轮什么也没改，就在历史里补一条 assistant 再补一条
@@ -1499,6 +1528,8 @@ impl Session {
                 // 与 `/thinking` 是会话级的，不记的话复盘就分不清哪条是哪个模型跑的。
                 model: Some(self.llm.model.clone()),
                 effort: effort.clone(),
+                // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
+                usage: Some(result.usage.clone()),
                 ..Default::default()
             });
 
@@ -2556,6 +2587,7 @@ impl Session {
             &self.config,
             &self.path,
             mode,
+            self.usage.prompt_tokens.map(|t| t.max(0) as usize),
         );
         self.compaction_events.extend(events.clone());
         self.push_compaction_ops(ops);
@@ -2969,6 +3001,7 @@ impl Session {
             &session_config,
             &self.config.storage,
             &self.path,
+            self.usage.prompt_tokens.map(|t| t.max(0) as usize),
         )?;
         let ops = std::mem::take(&mut tracked.ops);
         if let Some((path, event)) = archived {
@@ -3768,6 +3801,46 @@ mod tests {
         );
 
         std::env::set_current_dir(&saved).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `inject_context`（对齐 pi 的 `custom_message`）：模型看得到、用户没说过、`-r` 还在；
+    /// `display=false` 只是界面不画。注入的消息**不计轮数、不当标题**。
+    #[test]
+    fn inject_context_lands_in_context_without_being_a_turn() {
+        let dir = std::env::temp_dir().join(format!("pie-custom-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config {
+            storage: crate::config::Storage::at(&dir),
+            ..Config::default()
+        };
+        let mut s = Session::at(dir.join("s"), &config, llm(), registry());
+        s.inject_context("checks", "cargo test: 3 passed", false);
+        assert_eq!(s.turn_count, 0, "注入的不算用户轮次");
+        assert!(s.title.is_none(), "也不该当标题");
+        let last = s.history().last().cloned().expect("有消息");
+        assert_eq!(last.role, "user");
+        assert!(last.synthetic, "synthetic：不构成轮次边界");
+        assert!(last.hidden, "display=false → 界面不画");
+        assert_eq!(
+            last.source.as_ref().map(|x| x.session.as_str()),
+            Some("custom:checks"),
+            "-r 复盘能看出出处"
+        );
+        // 发出去的请求里照样带着（`hidden` 只影响渲染）
+        assert_eq!(last.to_api()["role"], "user");
+        assert!(last.to_api().get("hidden").is_none());
+
+        // `-r` 回来还在（entry 流重放）
+        s.save().expect("save");
+        let loaded = Session::load(&dir.join("s"), &config, llm(), registry()).expect("load");
+        assert!(
+            loaded
+                .history()
+                .iter()
+                .any(|m| m.content_text().contains("cargo test: 3 passed")),
+            "重放要保住它"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

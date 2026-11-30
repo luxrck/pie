@@ -114,6 +114,10 @@ pub enum Compaction {
     /// 轮次级：整轮原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
     Turn {
         path: Option<String>,
+        /// 压之前的水位（`prompt_tokens`，`None` = 不知道）。对齐 pi 的 `tokensBefore`：
+        /// `/context info` 才能回答"这次压掉了多少 token"，而不是只靠条数估。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<usize>,
         /// 这条摘要**折叠了原先多少条消息**（`None` = 旧会话没记）。
         ///
         /// 有了它，「回滚 / 换摘要提示词重压」才核对得起来：落盘件里的原文条数必须与它相等；
@@ -124,6 +128,9 @@ pub enum Compaction {
     /// 会话级：整窗口已归档。
     Session {
         path: String,
+        /// 同 [`Compaction::Turn`] 的 `tokens_before`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<usize>,
         /// 同 `Compaction::Turn` 的 `folded`（窗口块里归档了几条）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
@@ -139,17 +146,43 @@ impl Compaction {
 
     /// 轮次级：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
     pub fn turn(path: Option<&Path>, folded: Option<usize>) -> Self {
+        Self::turn_at(path, folded, None)
+    }
+
+    /// 同上，带"压之前的水位"（`prompt_tokens`）。
+    pub fn turn_at(
+        path: Option<&Path>,
+        folded: Option<usize>,
+        tokens_before: Option<usize>,
+    ) -> Self {
         Self::Turn {
             path: path.map(|p| p.display().to_string()),
+            tokens_before,
             folded,
         }
     }
 
     /// 会话级：`folded` 见 [`Compaction::turn`]。
     pub fn session(path: &Path, folded: Option<usize>) -> Self {
+        Self::session_at(path, folded, None)
+    }
+
+    /// 同上，带"压之前的水位"。
+    pub fn session_at(path: &Path, folded: Option<usize>, tokens_before: Option<usize>) -> Self {
         Self::Session {
             path: path.display().to_string(),
+            tokens_before,
             folded,
+        }
+    }
+
+    /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
+    pub fn tokens_before(&self) -> Option<usize> {
+        match self {
+            Self::Turn { tokens_before, .. } | Self::Session { tokens_before, .. } => {
+                *tokens_before
+            }
+            Self::Tool { .. } => None,
         }
     }
 
@@ -221,6 +254,17 @@ pub struct Message {
     /// 产生这条回复的**思考深度**：同上，只进会话文件。`None` = 这次请求没开思考。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// 界面要不要画这条消息（`custom_message` 的 `display = false`）：**只影响渲染**，
+    /// 模型照样看得到（`to_api` 不看它）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// 这条 assistant 回复**自己那一次调用**的用量（对齐 pi 的 `AssistantMessage.usage`）：
+    /// **只进会话文件、不进 API**。
+    ///
+    /// `UsageTracker`（会话级）是"token 只留最近一次 + calls 累加"的聚合，回答不了
+    /// "这一轮花了多少" / "哪个模型花的"；逐条记在这里，才能按轮 / 按模型归因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
     /// **system prompt 的分节**（只有那条 system 消息有）：**只进会话文件、不进 API**。
     ///
     /// 对齐 pi 的 `SystemMessage.sections`：转录里记的是"具名分节"，`content` 是渲染后的文本
@@ -2105,6 +2149,7 @@ mod tests {
             bare.compaction,
             Some(Compaction::Turn {
                 path: None,
+                tokens_before: None,
                 folded: None
             })
         ));

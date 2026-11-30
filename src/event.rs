@@ -138,6 +138,9 @@ pub enum CompactEvent {
         /// 同口径：回滚 / 重压时拿它跟落盘件里的条数核对。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
+        /// 压之前的水位（`prompt_tokens`）。对齐 pi 的 `tokensBefore`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<usize>,
     },
     /// 会话级（level 3）：整段历史落盘成窗口块。
     Session {
@@ -151,6 +154,9 @@ pub enum CompactEvent {
         /// 同 `CompactEvent::Turn` 的 `folded`（窗口块里归档了几条）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
+        /// 同 `CompactEvent::Turn` 的 `tokens_before`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<usize>,
     },
 }
 
@@ -167,23 +173,55 @@ impl CompactEvent {
 
     /// 轮次级事件（level 2）。摘要只留前 200 字；`folded` = 这次折掉的原文消息条数。
     pub fn turn(path: &Path, summary: &str, folded: usize) -> Self {
+        Self::turn_at(path, summary, folded, None)
+    }
+
+    /// 同上，带"压之前的水位"（`prompt_tokens`）。
+    pub fn turn_at(
+        path: &Path,
+        summary: &str,
+        folded: usize,
+        tokens_before: Option<usize>,
+    ) -> Self {
         Self::Turn {
             ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
             hash: crate::config::hash_of(path),
             summary: summary.chars().take(200).collect(),
             folded: Some(folded),
+            tokens_before,
+        }
+    }
+
+    /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
+    pub fn tokens_before(&self) -> Option<usize> {
+        match self {
+            Self::Turn { tokens_before, .. } | Self::Session { tokens_before, .. } => {
+                *tokens_before
+            }
+            Self::Tool { .. } => None,
         }
     }
 
     /// 会话级事件（level 3）。摘要只留前 200 字；`folded` 见 [`CompactEvent::turn`]。
     pub fn session(path: &Path, summary: &str, folded: usize) -> Self {
+        Self::session_at(path, summary, folded, None)
+    }
+
+    /// 同上，带"压之前的水位"。
+    pub fn session_at(
+        path: &Path,
+        summary: &str,
+        folded: usize,
+        tokens_before: Option<usize>,
+    ) -> Self {
         Self::Session {
             ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
             hash: crate::config::hash_of(path),
             summary: summary.chars().take(200).collect(),
             folded: Some(folded),
+            tokens_before,
         }
     }
 

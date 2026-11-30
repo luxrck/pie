@@ -42,6 +42,9 @@
 - **改 system prompt 的唯一入口是 `chat(messages)` 开头的 `system`**：**照抄**（给什么发什么，
   不拼记忆/AGENTS/运行时状态）；覆盖落 `system` 条目，`-r`/`/clear`/压实都认。
   `Pie::system_prompt()` 是**只读**的（看模型到底看到什么），别加 setter / `append` 那一套。
+- 消息上的**本地字段**只进会话文件、不进 API（`to_api` 不挑它们）：`usage`（这条回复自己那次调用）/
+  `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `compaction`。
+  新加字段一律照这个来，别混进请求体。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
