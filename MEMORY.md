@@ -41,12 +41,15 @@
   超出时本地把最老的降级成占位文本。
 - **改 system prompt 的唯一入口是 `chat(messages)` 开头的 `system`**：**照抄**（给什么发什么，
   不拼记忆/AGENTS/运行时状态）；覆盖落 `system` 条目，`-r`/`/clear`/压实都认。
-  别再想加 `Pie::system_prompt()` 之类的 setter。
+  `Pie::system_prompt()` 是**只读**的（看模型到底看到什么），别加 setter / `append` 那一套。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
+- **system prompt 只有一处组装**：`src/system_prompt.rs`（分节：preamble / project_context / memory /
+  addendum / runtime）；别在 `config.rs` / `session.rs` 里另拼一份。`runtime` 那节靠 `set(RUNTIME, ..)`，
+  **没有**字符串锚点（旧的 `RUNTIME_STATE_HEADING` 已删）。`chat(messages)` 的 system 仍是整份照抄。
 - 消息流的折行与行首宽度只住 `tui/pane.rs`（`CellBlock::push_line` 是唯一出口）；滚动条换算只有 `App::scrollbar_jump`。
 - 按字节切字符串前先退到字符边界（`floor_char_boundary`），否则中文 panic 崩整屏、会话都落不了盘。
 - 测试改进程级 env 一律走 `config::set_env` / `config::unset_env`（2024 edition 起直接调是 `unsafe`，编译不过）；

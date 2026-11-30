@@ -1599,6 +1599,22 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     asyncio.run(bad())
 
 
+def test_system_prompt_is_sectioned(env, tmp_path):
+    """`p.system_prompt()` / `p.system_sections()`：分节 + 每份文件带 path。"""
+    cfg, _, tools, _ = env
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "AGENTS.md").write_text("项目约定")
+
+    p = pie.Pie(config=cfg).at(str(ws)).tools(tools)
+    names = [s["name"] for s in p.system_sections()]
+    assert names == ["preamble", "project_context", "runtime"], names
+    text = p.system_prompt()
+    assert text.startswith("你是 pie")
+    assert f'<project_instructions path="{ws}/AGENTS.md">' in text, text
+    assert "<runtime>" in text and text.rstrip().endswith("</runtime>"), text
+
+
 def test_fork_named_and_recv(env, tmp_path):
     """`fork(name=…)` + `await recv(..)`：成员自己等活，拿到后当作这一轮的提问。"""
     import asyncio

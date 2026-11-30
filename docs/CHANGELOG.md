@@ -128,6 +128,37 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-11-30（system prompt 分节化，对齐 pi）
+
+用户："systemprompt 这块全部对齐 pi"。落地的是 pi 的**具名分节 + 渲染**这一半（日志那一半没搬，
+见下），新增 `src/system_prompt.rs`：
+
+- **分节**：`preamble`（裸文本）/ `project_context` / `memory` / `addendum` / `runtime`；
+  渲染成 `<name>\n…\n</name>`，空节整节省略，顺序即渲染顺序。
+- **`preamble`** = `Config::system_prompt` > 分层里最深一份 `SYSTEM.md` > 内置 `prompts/system.md`
+  （与旧行为一致，只是从"字符串拼接的第一段"变成"第一节"）。
+- **`project_context`** = `AGENTS.md` 逐层叠加，**每份都带 `<project_instructions path="…">`**
+  （以前只有多层时才加 `# path`，单层时模型拿不到出处）。
+- **`memory`** = 全局 `<数据根>/memory.md` + 项目 `MEMORY.md`（最深一份），各带 `<memory_file path="…">`。
+- **`runtime`** = `system_prompt::runtime_state()`（只有 cwd）；`Session::refresh_runtime_state`
+  从"`rfind("## 运行时状态")` 截断重拼"改成 `set(RUNTIME, ..)` + 重渲染 → **那个字符串锚点常量
+  `RUNTIME_STATE_HEADING` 删掉**，设计上不再要求"某一节必须待在末尾"。
+- **`AGENTS.md` 候选名照 pi**：`AGENTS.override.md` > `AGENTS.md` > `AGENTS.MD` > `CLAUDE.md` >
+  `CLAUDE.MD`（一个目录只取命中第一份）。`override` 用来"本机加规则但不动仓库那份"。
+- **新增 `Pie::system_prompt()` / `Pie::system_sections()`**（对齐 pi 的 `session.systemPrompt`）：
+  确认"模型到底看到了什么"不用翻历史；绑定同步（`p.system_prompt()` / `p.system_sections()`）。
+- `chat(messages)` 开头的 system 仍是 **verbatim**（整份照抄、不加 tag、不落 runtime 节）——
+  这条语义没变，只是内部表示从 `SystemPrompt::Verbatim(text)` 出来。
+
+**没搬的三件**（都是 pi 的"日志那一半"，理由记在这里免得以后重复讨论）：
+① 分节**落进会话日志**并追加差异补丁 —— pie 的压缩 span 是"相邻两个 user 之间的一切"，
+   补丁会被折进摘要；且 pie 的 `-r` 是"按当前配置重建 system"，落盘分节只会变成第二份真相。
+② 多 system 消息 + `getCurrentSystemMessage` 回放 —— pie 坚持 `messages[0]` 单条（压缩免疫、前缀缓存稳）。
+③ `forceSystemPrompt` 请求期投影、`tools`/`rules`/`docs`/`skills` 节 —— 前者与"覆盖落盘"冲突，
+   后者是 pi 的仓库布局与 20+ 工具规模，pie 5 个内置工具用不上。
+
+验证：`cargo test` 555 lib + 6 bin + 13 doc；`cargo fmt --all --check` 干净；绑定 pytest 96。
+
 ## 2026-11-30（`send` 改成 async；`wait_input` → `recv`）
 
 用户："`Pie::send` 能变成 async fn 嘛？`Pie::wait_input` -> `Pie::recv`"。

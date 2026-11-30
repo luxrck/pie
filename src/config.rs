@@ -66,6 +66,14 @@ pub fn normalize_reasoning_effort(effort: &str) -> Option<&str> {
 /// 提示词文件名（位置不再可配）。
 pub const SYSTEM_FILE: &str = "SYSTEM.md";
 pub const AGENTS_FILE: &str = "AGENTS.md";
+/// `AGENTS.md` 的候选名（顺序即优先级，照 pi）：一个目录只取命中第一份。
+pub const AGENTS_CANDIDATES: [&str; 5] = [
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+];
 pub const MEMORY_FILE: &str = "MEMORY.md";
 
 // ---------------------------------------------------------------- 路径
@@ -284,8 +292,17 @@ impl Storage {
     }
 
     /// `AGENTS.md`：本项目的 agent 说明（约定、目录结构、常用命令）。
+    ///
+    /// 候选名与顺序照 pi：`AGENTS.override.md` > `AGENTS.md` > `AGENTS.MD` > `CLAUDE.md` >
+    /// `CLAUDE.MD`（**一个目录只取一份**）。`override` 的用处是"本机加几条规则但不动仓库里那份"；
+    /// `CLAUDE.md` 是顺手吃 Claude Code 项目的现成配置。
     pub fn agents_file_at(&self, root: &Path) -> Option<PromptFile> {
-        self.prompt_file_at(root, AGENTS_FILE)
+        for name in AGENTS_CANDIDATES {
+            if let Some(file) = self.prompt_file_at(root, name) {
+                return Some(file);
+            }
+        }
+        None
     }
 
     /// `MEMORY.md`：**项目**记忆（⚠ 与 `<root>/memory.md` 那份全局记忆不是一回事，
@@ -1744,116 +1761,21 @@ pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
     }
 }
 
-/// 按分层组装 system prompt：SYSTEM.md（角色）+ AGENTS.md（项目）+ 记忆（存在即加载）
-/// + **运行时状态节**（永远在最后，见 [`RUNTIME_STATE_HEADING`]）。
+/// 组装 system prompt（**分节**在 [`crate::system_prompt`]）：这里只保留"渲染成字符串"这个
+/// 兼容入口（测试与旧调用点用），真正的分层与分节逻辑住 `system_prompt.rs`。
 ///
 /// 层级见 [`prompt_layers`]：`workspace`（项目根，`-w` 或自动找）→ cwd（CLI 独有）。
-/// 每类文件的取法**故意不一样**：
+/// 每类文件的取法**故意不一样**（在 `system_prompt::SystemPrompt::build` 里实现）：
 ///   - `SYSTEM.md`（角色）：取**最深**一份，整份替换基础提示（多份无法叠加，且换人设是大事）；
-///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（借 Codex 的做法：多层的约定都要满足）；
+///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（多层的约定都要满足）；
 ///   - `MEMORY.md`（记忆）：取**最深**一份（事实清单叠几份会互相矛盾，且越深越具体）；
 ///   - 全局 `<数据根>/memory.md` 永远注入，排在最前。
-///
-/// `system_prompt` 非空时替换 SYSTEM.md 基础提示；`append_system_prompt` 追加到记忆之后、运行时状态之前。
-pub fn build_system_prompt(
-    config: &Config,
-    system_prompt: Option<&str>,
-    append_system_prompt: &[String],
-) -> String {
-    let layers = prompt_layers(config);
-    let base = match system_prompt {
-        Some(s) => s.to_string(),
-        None => layers
-            .iter()
-            .rev()
-            .find_map(|dir| config.storage.system_file_at(dir))
-            .map(|f| f.text)
-            .unwrap_or_default(),
-    };
-    let base = if base.is_empty() {
-        // 内置兜底 prompt（`prompts/system.md`）：编译期嵌入 → 仓库根没有 `SYSTEM.md` 时也能单文件跑
-        // （本仓根就没有那个文件）
-        include_str!("../prompts/system.md").to_string()
-    } else {
-        base
-    };
-
-    let mut parts = vec![base];
-
-    // AGENTS.md：逐层叠加（根 → cwd）。只有一层时保持原样（不加标题，提示词逐字不变）；
-    // 多层才加「## 项目说明（路径）」把来源说清。
-    let agents: Vec<PromptFile> = layers
-        .iter()
-        .filter_map(|dir| config.storage.agents_file_at(dir))
-        .filter(|f| !f.text.is_empty())
-        .collect();
-    if agents.len() == 1 {
-        parts.push(agents[0].text.clone());
-    } else if agents.len() > 1 {
-        parts.push(
-            agents
-                .iter()
-                .map(|f| format!("# {}\n{}", f.path.display(), f.text))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        );
-    }
-
-    let mut memories: Vec<String> = Vec::new();
-    let global = config.storage.global_memory();
-    let global_memory = std::fs::read_to_string(&global).unwrap_or_default();
-    if !global_memory.is_empty() {
-        memories.push(format!("# {}\n{global_memory}", global.display()));
-    }
-    if let Some(memory) = layers
-        .iter()
-        .rev()
-        .find_map(|dir| config.storage.project_memory_at(dir))
-        .filter(|f| !f.text.is_empty())
-    {
-        memories.push(format!("# {}\n{}", memory.path.display(), memory.text));
-    }
-    if !memories.is_empty() {
-        parts.push(memories.join("\n\n"));
-    }
-
-    parts.extend(
-        append_system_prompt
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned(),
-    );
-    // 永远**最后**一节：`Session::aturn` 每轮按 [`RUNTIME_STATE_HEADING`] 重拼它
-    //（所以别把它插到中间，也别把 `append_system_prompt` 挪到它后面）。
-    parts.push(runtime_state());
-    parts.join("\n\n")
+pub fn build_system_prompt(config: &Config) -> String {
+    crate::system_prompt::SystemPrompt::build(config).render()
 }
 
-/// 运行时状态节的小标题：**每轮重拼时按它定位**（取最后一次出现，见 `Session::refresh_runtime_state`）。
-pub const RUNTIME_STATE_HEADING: &str = "## 运行时状态";
-
-/// 运行时状态：进程级、会变、且**必须每轮现取**的东西（现在只有 cwd）。
-///
-/// 为什么不学「状态一变就往历史里插一条 system 消息」（`/cd` 当年就是这么干的）：
-/// 那是 `messages` 里的一条，而轮次级压缩的 span 就是「相邻两个 user 之间的**一切**」
-/// （`context::compact_turns` 不按 role 过滤）→ 它迟早被卷进 `[轮次原文已保存]` 的摘要里，
-/// 模型再也看不见（原文只在盘上，模型没有回查途径 —— 它甚至不知道有这回事）。
-///
-/// `messages[0]` 则是**压缩免疫**的：轮次级只在两个 user 之间动手（`messages[0]` 在第一个 user
-/// 之前），会话级明确「system 不动」。代价是它住在提示词前缀里 → **内容没变就别动**，
-/// 否则每次请求都打掉服务端的前缀缓存。
-///
-/// `repl_blocks` = 解释器跑过的代码块（**只列已被压缩带走的那些**，由 `Session` 派生，可为空）——
-/// 压缩会把 `tool_calls` 从消息里删掉，而代码是「会话级状态」里最不可从摘要里恢复的那部分，
-/// 所以让它住进这节（跟着 cwd 一起现取，而不是插进历史）。
-pub fn runtime_state() -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "?".to_string());
-    format!(
-        "{RUNTIME_STATE_HEADING}\n\n当前工作目录：{cwd}\n（`read` / `edit` / `bash` 的相对路径都相对它；它可能中途变化，别假设整段对话里不变。）"
-    )
-}
+// 运行时状态已经搬到 `crate::system_prompt::runtime_state`（它属于"提示词的一节"），
+// 那个 `## 运行时状态` 标题也随之删除：节名由 `<runtime>` 标签承担，不再靠字符串锚点定位。
 
 #[cfg(test)]
 mod tests {
@@ -2698,7 +2620,7 @@ lean = true
             vec![root.clone(), root.join("a"), sub.clone()],
             "层 = 项目根 → … → cwd（含两端）"
         );
-        let text = build_system_prompt(&config, None, &[]);
+        let text = build_system_prompt(&config);
         assert!(text.starts_with("子人设"), "SYSTEM.md 取最深一份：{text}");
         assert!(!text.contains("根人设"), "浅的那份不叠加");
         assert!(
@@ -2719,7 +2641,7 @@ lean = true
             ..Config::default()
         };
         assert_eq!(prompt_layers(&config), vec![root.clone()]);
-        let text = build_system_prompt(&config, None, &[]);
+        let text = build_system_prompt(&config);
         assert!(
             !text.contains("上层记忆"),
             "没有项目根就不再越界往上取：{text}"
@@ -2750,13 +2672,16 @@ lean = true
         };
         // 按**路径**判有无：项目记忆里可能碰巧引用了「全局记忆」这几个字
         // （本仓 MEMORY.md 就写过）——拿那串当断言会自打脸。
-        // 提示词里记忆块的头现在是 `# <路径>`（2026-11-30 起，原来是 `## 全局记忆（…）` + code fence）。
-        let marker = format!("# {}", storage.global_memory().display());
-        let before = build_system_prompt(&config, None, &[]);
+        // 记忆块的头是 `<memory_file path="…">`（2026-11-30 分节化，最早是 `## 全局记忆（…）` + fence）。
+        let marker = format!(
+            "<memory_file path=\"{}\">",
+            storage.global_memory().display()
+        );
+        let before = build_system_prompt(&config);
         assert!(!before.contains(&marker), "没文件就不拼这块");
 
         storage.ensure_global_memory();
-        let after = build_system_prompt(&config, None, &[]);
+        let after = build_system_prompt(&config);
         assert!(
             after.contains(&marker),
             "种子文件要进 system prompt：{after}"

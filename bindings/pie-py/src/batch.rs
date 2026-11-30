@@ -205,6 +205,24 @@ impl PyPie {
         Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
     }
 
+    /// 当前 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
+    ///
+    /// 确认"模型到底看到了什么"就看它（`p.system_prompt()`），不用翻历史。
+    fn system_prompt(&self) -> String {
+        self.inner.system_prompt()
+    }
+
+    /// 当前 system prompt 的**分节**（`[{name, text}, …]`，顺序即渲染顺序）。
+    fn system_sections(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let rows: Vec<serde_json::Value> = self
+            .inner
+            .system_sections()
+            .into_iter()
+            .map(|(name, text)| serde_json::json!({"name": name, "text": text}))
+            .collect();
+        crate::to_py(py, &rows)
+    }
+
     /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
     fn steps(&self) -> usize {
         self.inner.steps()

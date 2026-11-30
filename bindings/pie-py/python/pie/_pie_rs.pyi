@@ -664,6 +664,16 @@ class Pie:
         **取走后不在你的历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
         `None` = 超时（没人给你发东西）。
         """
+    def system_prompt(self) -> str:
+        """当前 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。"""
+
+    def system_sections(self) -> list[dict[str, str]]:
+        """当前 system prompt 的分节（`[{"name", "text"}, …]`，顺序即渲染顺序）。
+
+        正常路径是 `preamble` / (`project_context` / `memory` / `addendum`) / `runtime`；
+        `chat([{role: "system"}, …])` 给过覆盖之后就只剩 `preamble`（整份照抄）。
+        """
+
     def steps(self) -> int: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
         """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。

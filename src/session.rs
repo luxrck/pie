@@ -179,7 +179,7 @@ pub struct Session {
     ///
     /// 落成 `custom{system}`（last-wins）：`-r` 载入、`/clear`、压缩压实都认它 —— 否则用户注入的
     /// 角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
-    system_override: Option<String>,
+    system: crate::system_prompt::SystemPrompt,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
     pub log: crate::entry::Log,
     /// 已经落盘的 entry 条数（只追加的游标）。
@@ -804,10 +804,10 @@ impl Session {
     /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn set_system_override(&mut self, text: String) {
-        if self.system_override.as_deref() == Some(text.as_str()) {
+        if self.system.get(crate::system_prompt::PREAMBLE) == Some(text.as_str()) {
             return;
         }
-        self.system_override = Some(text.clone());
+        self.system = crate::system_prompt::SystemPrompt::verbatim(text.clone());
         self.refresh_system_prompt();
         self.log_append(crate::entry::Entry::System {
             base: crate::entry::Base::new("", None),
@@ -831,14 +831,19 @@ impl Session {
             self.config.workspace =
                 crate::config::project_root_at(&cwd, &self.config.project_root_markers);
         }
-        if self.system_override.is_none() {
+        if !self.system.is_verbatim() {
             self.refresh_system_prompt();
         }
     }
 
-    /// 按当前配置 + `system_override` 重拼 `messages[0]`（建会话 / `-r` / `/clear` / 换提示词都用它）。
+    /// 按当前配置重拼 `messages[0]`（`-r` / `/clear` / `/cd` / 换提示词都用它）。
+    ///
+    /// 整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
     fn refresh_system_prompt(&mut self) {
-        let message = system_message(&self.config, self.system_override.as_deref());
+        if !self.system.is_verbatim() {
+            self.system = crate::system_prompt::SystemPrompt::build(&self.config);
+        }
+        let message = Message::system(self.system.render());
         match self.messages.first_mut() {
             Some(first) => *first = message,
             None => self.messages.push(message),
@@ -2380,10 +2385,12 @@ impl Session {
         }
         // 累计用量与压缩流水（也是日志里的 `custom` 条目）—— 压实后必须一起重建，
         // 否则 `usage` 回到 0、`/clear` 的窗口块从列表里消失。
-        if let Some(text) = &self.system_override {
+        if self.system.is_verbatim()
+            && let Some(text) = self.system.get(crate::system_prompt::PREAMBLE)
+        {
             let _ = log.push(crate::entry::Entry::System {
                 base: crate::entry::Base::new("", None),
-                text: text.clone(),
+                text: text.to_string(),
             });
         }
         let _ = log.push(crate::entry::Entry::Usage {
@@ -2402,6 +2409,35 @@ impl Session {
     /// 恢复 / 新建后的概览（CLI 提示用）。
     pub fn summary(&self) -> String {
         format!("{} 轮历史，{} 次请求", self.turn_count, self.usage.calls)
+    }
+
+    /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
+    ///
+    /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
+    pub fn system_prompt(&self) -> String {
+        self.system.render()
+    }
+
+    /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
+    ///
+    /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
+    pub fn system_sections(&self) -> Vec<(String, String)> {
+        let names = [
+            crate::system_prompt::PREAMBLE,
+            crate::system_prompt::PROJECT_CONTEXT,
+            crate::system_prompt::MEMORY,
+            crate::system_prompt::ADDENDUM,
+            crate::system_prompt::RUNTIME,
+        ];
+        names
+            .iter()
+            .filter_map(|name| {
+                self.system
+                    .get(name)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| (name.to_string(), text.to_string()))
+            })
+            .collect()
     }
 
     /// 历史末尾是不是「一轮还没跑完」——`-r` 之后据此决定空输入回车能不能接着跑。
@@ -2573,20 +2609,23 @@ impl Session {
     ///
     /// 为什么住 `messages[0]` 而不是历史里的一条 system：见 [`config::runtime_state`]。
     fn refresh_runtime_state(&mut self) {
-        // 提示词被 `chat(messages)` 显式指定过 → **一个字都不加**（含这一节）
-        if self.system_override.is_some() {
+        // 提示词被 `chat(messages)` 显式指定过 → **一个字都不加**（含 runtime 节）
+        if self.system.is_verbatim() {
             return;
         }
-        let state = config::runtime_state();
+        // 换那一节，不碰别的（以前是 `rfind("## 运行时状态")` 截断重拼 —— 靠字符串约定的写法）
+        self.system.set(
+            crate::system_prompt::RUNTIME,
+            crate::system_prompt::runtime_state(),
+        );
+        let text = self.system.render();
         let Some(prompt) = self.messages.first_mut() else {
             return;
         };
-        let text = prompt.content_text();
-        let base = match text.rfind(config::RUNTIME_STATE_HEADING) {
-            Some(at) => &text[..at], // 含标题前面那两个空行（原来怎么拼就怎么留）
-            None => text.as_str(),   // 旧会话 / 手改过（没节）→ 直接接在末尾
-        };
-        *prompt = Message::system(format!("{base}{state}"));
+        // 内容没变就别动：改了会打掉服务端的前缀缓存
+        if prompt.content_text() != text {
+            *prompt = Message::system(text);
+        }
     }
 
     /// 从日志里重放「视图之外的状态」（`load` 用）：`system` / `usage` / `compaction_event`
@@ -2610,7 +2649,7 @@ impl Session {
             }
         }
         if let Some(text) = system {
-            self.system_override = Some(text);
+            self.system = crate::system_prompt::SystemPrompt::verbatim(text);
         }
         if let Some(usage) = usage {
             self.usage = usage;
@@ -2963,6 +3002,7 @@ impl Session {
         // 会话状态与动作入口共享同一个 `Arc`（`set_hook_state` 是立即档，要能当场写）
         let state = std::sync::Arc::new(SessionState::default());
         let name_hint = path_name_hint(&path);
+        let system = crate::system_prompt::SystemPrompt::build(config);
         let mut session = Self {
             path,
             durable,
@@ -2972,8 +3012,8 @@ impl Session {
             state: state.clone(),
             inbox: crate::inbox::Inbox::default(),
             compaction_events: Vec::new(),
-            messages: vec![system_message(config, None)],
-            system_override: None,
+            messages: vec![Message::system(system.render())],
+            system,
             log: crate::entry::Log {
                 header: crate::entry::Header::new(
                     name_hint,
@@ -3174,19 +3214,6 @@ impl FileEntry {
 }
 
 /// 当前配置拼出来的 system prompt（载入时用它替换历史里那份旧 prompt）。
-fn system_message(config: &Config, system_override: Option<&str>) -> Message {
-    // `chat(messages)` 显式给了 system → **整份就是它**（照抄）：不拼 `SYSTEM.md` / `AGENTS.md` /
-    // 记忆 / `append_system_prompt` / 运行时状态，一个字都不加。
-    match system_override {
-        Some(text) => Message::system(text),
-        None => Message::system(config::build_system_prompt(
-            config,
-            config.system_prompt.as_deref(),
-            &config.append_system_prompt,
-        )),
-    }
-}
-
 /// 会话 id 的兜底来源：目录名（`chat-20261120-…` 或用户给的 id）。
 fn path_name_hint(path: &Path) -> String {
     path.file_name()
@@ -5042,15 +5069,18 @@ mod tests {
         let mut s = Session::ephemeral(&config, llm(), registry());
 
         let before = s.messages[0].content_text();
-        let heading = config::RUNTIME_STATE_HEADING;
-        // ⚠ 别数绝对次数：提示词正文里就可能提到这个标题（`prompts/system.md` 就写了）——
-        // 判据是「那一节在**末尾**」，而且重拼不会凭空多出几节。
+        let heading = format!("<{}>", crate::system_prompt::RUNTIME);
+        // 判据是「那节在**末尾**」，而且重拼不会凭空多出几节（别数绝对次数：正文里可能提到）。
         assert!(
-            before.ends_with(&config::runtime_state()),
+            before.ends_with(&format!(
+                "{heading}\n{}\n</{}>",
+                crate::system_prompt::runtime_state(),
+                crate::system_prompt::RUNTIME
+            )),
             "建会话时那节就该在末尾：{before}"
         );
-        let sections = before.matches(heading).count();
-        let base = before[..before.rfind(heading).unwrap()].to_string();
+        let sections = before.matches(&heading).count();
+        let base = before[..before.rfind(&heading).unwrap()].to_string();
 
         // 幂等：故意连搅两次，逐字相同（不堆出第二节）
         s.refresh_runtime_state();
@@ -5067,7 +5097,7 @@ mod tests {
         let after = s.messages[0].content_text();
         assert!(after.starts_with(&base), "标题前面的那段不该变：{after}");
         assert_eq!(
-            after.matches(heading).count(),
+            after.matches(&heading).count(),
             sections,
             "重拼不该多出几节：{after}"
         );

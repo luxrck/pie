@@ -1091,6 +1091,19 @@ impl Pie {
         self.with_session(|s| s.summary()).unwrap_or_default()
     }
 
+    /// 当前会话的 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
+    ///
+    /// 对齐 pi 的 `session.systemPrompt`：确认"模型到底看到了什么"看它就行。
+    pub fn system_prompt(&self) -> String {
+        self.with_session(|s| s.system_prompt()).unwrap_or_default()
+    }
+
+    /// 当前 system prompt 的分节（名字 → 正文）；还没会话 → 空。
+    pub fn system_sections(&self) -> Vec<(String, String)> {
+        self.with_session(|s| s.system_sections())
+            .unwrap_or_default()
+    }
+
     /// 手动压缩当前会话（`/compact` 的落点）。
     pub fn compact(
         &self,
@@ -5854,6 +5867,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// system prompt 是**分节**的：`chat(messages)` 的整份覆盖只有 `preamble` 一节，
+    /// 正常路径则是 `preamble` / (`project_context` / `memory` / `addendum`) / `runtime`。
+    #[tokio::test]
+    async fn system_prompt_is_sectioned() {
+        let (url, _seen) = seq_endpoint(&["ok"]);
+        let dir = std::env::temp_dir().join(format!("pie-prompt-sections-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
+
+        let pie = pie_at(&url, &dir).at(&dir.join("ws")).expect("会话");
+        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names,
+            vec!["preamble", "project_context", "runtime"],
+            "{names:?}"
+        );
+        let text = pie.system_prompt();
+        assert!(text.starts_with("你是 pie"), "{text}");
+        assert!(text.contains("<project_instructions path="), "{text}");
+        assert!(text.contains("<runtime>"), "{text}");
+
+        // `chat(messages)` 的 system → 整份照抄：只有 preamble，且渲染里没有 tag
+        pie.chat(vec![Message::system("你是评审"), Message::user("看这段")])
+            .await
+            .expect("跑一轮");
+        assert_eq!(pie.system_prompt(), "你是评审");
+        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["preamble"], "{names:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 结构化拒绝：未知目标 / 自己 / 尾巴不是 user / 夹带 assistant。
     #[tokio::test]
     async fn send_rejects_the_dangerous_shapes() {
@@ -6379,11 +6425,21 @@ mod tests {
         let brief = Brief::new("## 规则\n每条 task 必须有失败模式。");
         let a = pie.fork(Inherit::Brief(&brief)).expect("a");
         let b = pie.fork(Inherit::Brief(&brief)).expect("b");
+        // 比 **addendum 那一节**（brief 就落在那儿），不比整份：整份里还有 `runtime`（cwd），
+        // 而别的用例会改进程 cwd —— 那样这条断言会在并行跑时偶发失败。
+        let addendum = |p: &Pie| {
+            p.system_sections()
+                .into_iter()
+                .find(|(name, _)| name == crate::system_prompt::ADDENDUM)
+                .map(|(_, text)| text)
+                .unwrap_or_default()
+        };
         assert_eq!(
-            a.history()[0].content_text(),
-            b.history()[0].content_text(),
-            "同一份 brief → 同一个 system prompt"
+            addendum(&a),
+            addendum(&b),
+            "同一份 brief → 同一段 addendum（同前缀 → 缓存命中）"
         );
+        assert!(addendum(&a).contains("每条 task 必须有失败模式"));
         // 与没有 brief 的会话确实不同（brief 真的进去了），且父会话不受影响
         let plain = pie.build_session(&pie.inner.config, None);
         assert_ne!(
