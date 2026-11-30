@@ -128,6 +128,25 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-12-01（二）（插件够得到当前会话：`S.inject_context` / `S.send`）
+
+用户问"插件目前应该访问不了 `Pie` 对吧" —— 对，插件只拿得到 `S`（跨进程）。按讨论补了两条动作，
+顺带修掉一个真 bug：
+
+- **`S.inject_context(text, type=…, display=…)`**：把外部事实塞给当前会话的模型（`custom_message`）。
+- **`S.send(to, text)`**：替当前 agent 给同一棵树里的另一条会话递话（`children/<名字>` / 树根 / 路径）。
+  发给自己会被拒（死循环的种子）。
+- 两条都是**排队档**；`aturn` 收尾**再 drain 一次** —— 否则"最后一批工具里注入"会因模型这一轮
+  就答完而丢（实测就是这个症状）。
+- **修 bug**：`tools_from_spec`（`--tools <spec>`）用 `Registry::empty` 重建工具集，把
+  **动作路由表与插件订阅一起换掉了** → 只要带了 `--tools`，插件里所有动作都报「没有这个会话」、
+  事件订阅也收不到。新增 `Registry::rebuild_with(defaults)`（保留 `actions` / `extensions` / `owners`）
+  并在那里改用它。
+
+验证：`cargo test` 561 lib（+1：父→子 send / 自己拒 / inject 落地）+ 6 bin + 13 doc；
+真插件冒烟（`--tools read,probe2`）：`set_model` 与 `inject_context` 回执 `ok`，
+`session.jsonl` 里出现 `custom_message`（`display=false`）。
+
 ## 2026-12-01（`session.jsonl` 对齐 pi 的三条：逐条用量 / `custom_message` / `tokensBefore`）
 
 用户让对比 `session.jsonl` 的其余部分并"做一下这 3 条"。

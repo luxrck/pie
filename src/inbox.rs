@@ -214,6 +214,26 @@ pub fn lookup(dir: &std::path::Path) -> Option<Inbox> {
     routes().get(&normalize(dir)).cloned()
 }
 
+/// 把 `to` 解析成"这个进程里活着的某个会话目录"（**给插件动作通道用**：它只有当前会话目录，
+/// 没有 `Pie` 的配置与路线解析）。
+///
+/// 顺序与 `Pie::send` 一致：`<树根>/children/<to>` → 自身 `children/<to>` → 树根（目录名或
+/// `lead`）→ 直接当路径。找不到 → `None`。
+pub fn resolve_peer(me: &std::path::Path, to: &str) -> Option<std::path::PathBuf> {
+    let me = normalize(me);
+    let root = crate::pie::tree_root(&me).to_path_buf();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if to == "lead" || crate::config::name_of(&root) == to {
+        candidates.push(root.clone());
+    }
+    candidates.push(root.join("children").join(to));
+    if root != me {
+        candidates.push(me.join("children").join(to));
+    }
+    candidates.push(std::path::PathBuf::from(to));
+    candidates.into_iter().find(|dir| lookup(dir).is_some())
+}
+
 /// 路径归一：**纯词法**，绝不碰文件系统。
 ///
 /// 为什么不用 `canonicalize`：① 会话目录在 `save` 之前根本不存在（那时 canonicalize 必失败 →
@@ -299,6 +319,11 @@ impl Inbox {
     /// 会话内部那条路走 [`Inbox::drain`]（一次性取空、转成历史消息）。
     pub fn take(&self) -> Option<InboxMsg> {
         self.lock().pop_front()
+    }
+
+    /// 是不是同一个收件箱（`send` 给自己要拒）。
+    pub fn same_as(&self, other: &Inbox) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn len(&self) -> usize {

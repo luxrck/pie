@@ -158,6 +158,22 @@ class _Proxy:
         """清空历史（只留 system prompt）。"""
         return self._act("reset")
 
+    def inject_context(self, text, type="plugin", display=True):
+        """**把一条外部事实塞给当前会话的模型**（下一步生效）。
+
+        投影成一条 `synthetic` 的 user 消息：**不计轮次、不当标题**，`-r` 之后还在；
+        `source = custom:<type>` 标明出处。`display=False` → 界面不画（请求里照样带着）。
+        """
+        return self._act("inject_context", text=text, type=type, display=display)
+
+    def send(self, to, text):
+        """**替当前 agent 给同一棵树里的另一条会话递话**（下一步生效）。
+
+        `to` 的解析与 `Pie::send` 一致：`children/<名字>` / 树根（目录名或 `lead`）/ 路径。
+        受理 ≠ 已生效：对方在它下一个 apply point（每步开头）才看到。
+        """
+        return self._act("send", to=to, text=text)
+
 
 class _Session:
     """插件注册事件订阅的地方（`session.on(kind, fn)`）——**每个插件文件一个**（带自己的 `owner`）。

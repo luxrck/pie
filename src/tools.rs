@@ -2165,6 +2165,19 @@ impl Registry {
         }
     }
 
+    /// 换一套工具、但**保留进程级路由与插件订阅**。
+    ///
+    /// `--tools <spec>` 会重建工具集（`tools_from_spec`）—— 那边必须走这个方法，不能用
+    /// `Registry::empty`：动作路由表与插件订阅住在 `Registry` 里，**换表就等于把插件与它自己的
+    /// 会话断开**（症状：插件里 `S.set_model(..)` 报「没有这个会话」、事件订阅也收不到）。
+    pub fn rebuild_with(&self, defaults: HashMap<String, toml::Table>) -> Registry {
+        let mut reg = Registry::empty(defaults);
+        reg.actions = Arc::clone(&self.actions);
+        reg.extensions = self.extensions.clone();
+        reg.owners = self.owners.clone();
+        reg
+    }
+
     /// 带上插件的**事件订阅**（`pyplugin::load` 装完工具后调）。
     pub fn with_extensions(mut self, extensions: Vec<ExtensionHook>) -> Self {
         self.extensions = extensions;
@@ -2519,7 +2532,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         defaults.insert("bash".to_string(), table);
     }
 
-    let mut reg = Registry::empty(defaults);
+    let mut reg = registry.rebuild_with(defaults);
     for name in BUILTINS {
         if !(enabled.contains(&name) || (name == "bash" && restricted)) {
             continue;

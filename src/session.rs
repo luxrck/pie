@@ -1580,6 +1580,11 @@ impl Session {
             return Ok(CANCEL_TEXT.to_string());
         }
         debug_assert!(done, "回合既没正常结束也没取消");
+        // **回合收尾再 drain 一次**：插件常在"最后一批工具"里 `inject_context` / `send`，
+        // 而那两个是**排队档**（下一步生效）。不在收尾 drain 的话，模型恰好这一轮就答完 → 意图
+        // 攒着没落地，随会话丢弃。放在这里仍然安全：此刻没有在飞的 `tool_calls`，插一条 user
+        // 不会破坏配对（与循环顶部那个 apply point 同一个判据）。
+        self.drain_actions();
         Ok(answer.unwrap_or_default())
     }
 
@@ -3293,6 +3298,55 @@ impl Session {
                     self.reset();
                     crate::log::warn("[扩展] 已清空历史（只留 system prompt）");
                 }
+                // 插件把外部事实塞给模型：投影成 `synthetic` user 消息（不计轮次、不当标题）
+                "inject_context" => {
+                    let custom_type = args.get("type").and_then(Value::as_str).unwrap_or("plugin");
+                    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+                    if text.trim().is_empty() {
+                        crate::log::warn("[扩展] inject_context 缺 text 参数");
+                    } else {
+                        let display = args.get("display").and_then(Value::as_bool).unwrap_or(true);
+                        self.inject_context(custom_type, text, display);
+                        crate::log::warn(format!(
+                            "[扩展] 已注入一条上下文（{custom_type}，{} 字符）",
+                            text.chars().count()
+                        ));
+                    }
+                }
+                // 插件替当前 agent 给同一棵树里的另一条会话递话（`Pie::send` 的会话级落点）
+                "send" => match (
+                    args.get("to").and_then(Value::as_str),
+                    args.get("text").and_then(Value::as_str),
+                ) {
+                    (Some(to), Some(text)) if !text.trim().is_empty() => {
+                        match crate::inbox::resolve_peer(&self.path, to)
+                            .and_then(|dir| crate::inbox::lookup(&dir))
+                        {
+                            // 发给自己 = 死循环的种子（与 `Pie::send` 同一个判据）
+                            Some(inbox) if inbox.same_as(&self.inbox) => {
+                                crate::log::warn("[扩展] send 不能发给自己");
+                            }
+                            Some(inbox) => {
+                                let me = config::name_of(&self.path);
+                                match inbox.push(
+                                    crate::inbox::Source {
+                                        session: me.clone(),
+                                        name: Some(me),
+                                    },
+                                    vec![Message::user(text)],
+                                ) {
+                                    Ok(_) => crate::log::warn(format!(
+                                        "[扩展] 已给 {to} 递话（{} 字符）",
+                                        text.chars().count()
+                                    )),
+                                    Err(e) => crate::log::warn(format!("[扩展] 递话失败: {e}")),
+                                }
+                            }
+                            None => crate::log::warn(format!("[扩展] send 找不到目标 {to:?}")),
+                        }
+                    }
+                    _ => crate::log::warn("[扩展] send 需要 to + text"),
+                },
                 other => crate::log::warn(format!("[扩展] 未知动作: {other}")),
             }
         }
@@ -3801,6 +3855,60 @@ mod tests {
         );
 
         std::env::set_current_dir(&saved).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 插件动作 `inject_context` / `send` 走的是**同一个** `drain_actions`（排队档）：
+    /// 这里只测「插件发来的意图确实落到会话上」。
+    #[tokio::test]
+    async fn plugin_actions_inject_and_send() {
+        let dir = std::env::temp_dir().join(format!("pie-act-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config {
+            storage: crate::config::Storage::at(&dir),
+            ..Config::default()
+        };
+        let parent = Session::at(dir.join("p"), &config, llm(), registry());
+        let mut child = Session::at(
+            dir.join("p").join("children").join("writer"),
+            &config,
+            llm(),
+            registry(),
+        );
+        let handle = child.actions.clone();
+
+        handle.submit(
+            "inject_context",
+            serde_json::json!({"type": "checks", "text": "cargo test: 3 passed", "display": false}),
+        );
+        child.drain_actions();
+        let last = child.history().last().cloned().expect("有消息");
+        assert_eq!(last.content_text(), "cargo test: 3 passed");
+        assert!(last.synthetic && last.hidden, "注入的：synthetic + hidden");
+        assert_eq!(
+            last.source.as_ref().map(|s| s.session.as_str()),
+            Some("custom:checks")
+        );
+
+        // 父 → 子 递话：按 `children/<名字>` 解析，落进子的收件箱
+        let mut parent = parent;
+        let handle = parent.actions.clone();
+        handle.submit(
+            "send",
+            serde_json::json!({"to": "writer", "text": "做完了"}),
+        );
+        parent.drain_actions();
+        assert_eq!(child.inbox.len(), 1, "子应当收到一条");
+
+        // 发给自己 → 拒（死循环的种子）
+        let parent_name = crate::config::name_of(&parent.path);
+        handle.submit(
+            "send",
+            serde_json::json!({"to": parent_name, "text": "自己"}),
+        );
+        parent.drain_actions();
+        assert!(parent.inbox.is_empty(), "send 不能发给自己");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

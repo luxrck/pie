@@ -42,6 +42,9 @@ pub const QUEUED: &[&str] = &[
     "compact",
     "clear_window",
     "reset",
+    // 插件往**当前会话**里说话（这两条以前做不到：插件只拿得到 `S`，拿不到 `Pie`）
+    "inject_context",
+    "send",
 ];
 
 /// 会话的动作入口：立即档当场办；排队档攒着，等回合循环取走。

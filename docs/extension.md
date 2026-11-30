@@ -145,9 +145,18 @@ Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` / `header! 
 就是它的同一份契约（两个键都由宿主消费，模型看不到）。
 
 `S`：**属性**=事实（`S.session_id` / `S.session_path` / `S.cwd` / `S.model`），**方法**=动作
-（`S.cancel()` / `S.set_model(…)` / `S.set_reasoning_effort(…)` / `S.compact(mode)` / `S.clear_window()` / `S.reset()`），
+（`S.cancel()` / `S.set_model(…)` / `S.set_reasoning_effort(…)` / `S.compact(mode)` / `S.clear_window()` /
+`S.reset()` / **`S.inject_context(text, type=…, display=…)`** / **`S.send(to, text)`**），
 外加 **`S.state`**：本会话 + 本工具（或本插件）的 dict —— **工具里和事件里都可写**，返回时整份交回
 （工具交回 `data.tools.<工具名>`，事件交回 `data.hooks.<插件名>`）。
+`S.inject_context(text, type="…", display=True)` = **把一条外部事实塞给当前会话的模型**
+（π 的 `custom_message`）：投影成一条 `synthetic` user 消息（**不计轮次、不当标题**），
+`source = custom:<type>` 标明出处，`display=False` → 界面不画（请求里照样带着）。
+`S.send(to, text)` = **替当前 agent 给同一棵树里的另一条会话递话**：`to` 可以是
+`children/<名字>` / 树根（目录名或 `"lead"`）/ 路径；受理 ≠ 已生效（对方下一个 apply point 才看到）。
+两条都是**排队档**（`effective: "next_step"`），并且 `aturn` **收尾时也会再 drain 一次** ——
+所以"最后一批工具里注入"不会因为模型这一轮就答完而丢掉。
+
 ⚠ **没有**读"别的工具状态"的入口（曾有 `S.tool_state`，2026-11-29 删）。
 每个方法返回**回执 dict**（`{"ok":true,"effective":"now"|"next_step"}`）。
 

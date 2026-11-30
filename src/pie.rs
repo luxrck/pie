@@ -2369,7 +2369,7 @@ fn validate_batch(messages: &[Message], pending_ok: bool) -> std::result::Result
 }
 
 /// 会话树的根：把末尾的 `/children/<key>` 一层层剥掉（父子同树判定用它）。
-fn tree_root(mut dir: &std::path::Path) -> &std::path::Path {
+pub(crate) fn tree_root(mut dir: &std::path::Path) -> &std::path::Path {
     while dir
         .parent()
         .and_then(|p| p.file_name())
