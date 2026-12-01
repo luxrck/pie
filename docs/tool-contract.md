@@ -1,6 +1,6 @@
 # pie：工具契约（bin tool / wasm tool）—— 设计稿
 
-> **状态**：设计已定（**未实现**）。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
+> **状态**：L1（`--schema`）**已实现**（`src/bintool.rs`）；L3（从 `--help` 推导）**未实现**。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
 > ✅ `shplugin` / `pyplugin` 已于 2026-12 删除（`docs/sh-plugins.md` 一并删），本稿是它们的替代品之一
 > （另一半是 `docs/wasm-extension.md`）。
 > 相关：`docs/internals.md`（代码约定）、`docs/extension.md`（事件 / `S` 代理，仍有效）、`MEMORY.md`。

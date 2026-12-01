@@ -1,7 +1,7 @@
 //! `<数据根>/extensions/` 的**加载入口**：一个目录，按 artifact 自己声明的能力分派。
 //!
 //! 为什么不按目录分（`tools/` vs `extensions/`）：能被加载成什么，artifact 自己就说得很清楚 ——
-//! `.wasm` 导出 `manifest` 就是工具（名字/描述/参数都由它自己报，见 `wit/tool-v1.wit`）、导出
+//! `.wasm` 导出 `manifest` 就是工具（名字/描述/参数都由它自己报，见 `wit/pie-v1.wit`）、导出
 //! `pie:ext/events` 就是扩展（`wasm::facets`），native bin 靠 `--help` / `--schema` 自报 manifest
 //! （`docs/tool-contract.md §2`）。按目录分派唯一的好处是扫描时省一次判断，代价是「用户放错目录
 //! → 静默不生效」—— 而 artifact 明明能自己说明。

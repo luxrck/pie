@@ -236,7 +236,7 @@ session key 手工隔离 —— 每加一个状态就得记得加一层 key。�
 
 ### 5.0 落地分两档：**先 tool facet 的 JSON 边界，再类型化面**
 
-✅ **已落地（2026-12，step 4 的一半）**：`src/wasm.rs` + `wit/tool-v1.wit`。
+✅ **已落地（2026-12，step 4 的一半）**：`src/wasm.rs` + `wit/pie-v1.wit`。
 
 ```wit
 world tool { export manifest: func() -> string; export run: func(input: string) -> string; }
@@ -253,7 +253,7 @@ world tool { export manifest: func() -> string; export run: func(input: string) 
 - 真需要类型化的是**扩展**那一档（下表：`session` / `ui` / 事件回调），它们走 host imports +
   `resource`，那部分再用 `bindgen!` —— 等下面这张表真的开始接的时候。
 
-✅ **4b-1 也落地了（2026-12）**：`wit/tool-v1.wit` 现在带 **4 个 sync host import**：
+✅ **4b-1 也落地了（2026-12）**：`wit/pie-v1.wit` 现在带 **4 个 sync host import**：
 
 ```wit
 interface host {
@@ -702,7 +702,7 @@ host.call_tool("bash", ...)  ← 嵌套调内置工具（拒绝重入 / 深度 4
 rustup target add wasm32-wasip2
 cd examples/wasm-safe-bash && cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/wasm_safe_bash.wasm ~/.pie/extensions/safe_bash.wasm
-cp safe_bash.json                                    ~/.pie/extensions/safe_bash.json
+# 没有 sidecar：manifest 由组件自己 `export manifest` 报（2026-12 改，见 §4）
 ```
 
 测试：`wasm::tests::safe_bash_asks_before_rm_and_honours_the_answer`（内联在 `src/wasm.rs` 末尾）

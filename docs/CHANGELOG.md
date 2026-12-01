@@ -35,6 +35,21 @@ status_bar_instead_of_the_stream` / `another_flows_retry_done_leaves_the_bar_alo
 `config::tests::prompt::memory_can_be_switched_off_entirely`、`pie::tests::memory_switch_knocks_
 the_section_out_of_the_prompt`、绑定 `test_memory_switch_drops_the_section`。
 
+### 顺手：`wit/tool-v1.wit` → `wit/pie-v1.wit`，README 按现状重写（同日）
+
+- **改名**：文件里不只工具 —— 两个 world（`tool` 工具面 / `extension` 扩展面）共用一套 `host` 接口，
+  叫 `tool-v1` 名不副实。改叫 **`pie-v1.wit`**（用户提的）。**只是文件名**：`package pie:ext@0.1.0` 与两个
+  world 名一个字没动，所以 guest 完全不用改（`wit-bindgen` 引用的是目录 + world 名）；宿主侧 
+  两处 `bindgen!` 的 `path` 跟着改，其余引用（注释 / 文档 / MEMORY）一并同步。
+- **README**：「用 Python 写工具与扩展」「shell 工具」两节（旧的插件系统，已退役）整段换成
+  「扩展：wasm 组件与 bin 工具」——一个目录按 artifact 自报的 facet 分派、WIT 两个 world、host 能力面、
+  `events` 面（否决 / 按键）、沙箱与 epoch、bin 工具的 `--schema` / stdin / 出参 JSON / env；
+  另补：`repl` 与 `wasm` 是 cargo feature（默认不编）、`Config::memory`、`Session::cancel_handle`
+  （README 原写的 `p.cancel_handle()` 不存在）、会话目录真相是 `session.jsonl`（`meta.json` +
+  `messages.jsonl` 那套已退场）、`windows/` 在会话目录下。
+- **两处过时说法**：`docs/tool-contract.md` 头部「设计已定（未实现）」→ L1 已实现（`src/bintool.rs`）、
+  L3 仍缺；`docs/wasm-extension.md §10.1` 的安装命令删掉 `cp safe_bash.json …`（sidecar 已取消）。
+
 ## 2026-12-02（bin 工具的出参改成 JSON：工具只交数据，渲染只有宿主一份）
 
 拍板：**动态工具（bin / wasm）的 stdout 是一份 JSON**，不再是工具自己拼的 `header!` 帧。
@@ -62,7 +77,7 @@ the_section_out_of_the_prompt`、绑定 `test_memory_switch_drops_the_section`�
 - `tools::Ended::Done` 改成 `{ stdout, stderr, code }`：`collect` 不再把 stderr 并进同一根流
   （bash / `!cmd` 在各自的调用点拼回原样；bin 工具把 stderr 拼进 `body` 后再算落盘）。
 - `examples/computer_use.py`：删掉 `render_header`，`run()` 直接回出参 dict，元数据进 `meta`。
-- 文档：`docs/tool-contract.md §8` 重写（含“为什么不是 `header!` 帧”）、`wit/tool-v1.wit` 的 `run`
+- 文档：`docs/tool-contract.md §8` 重写（含“为什么不是 `header!` 帧”）、`wit/pie-v1.wit` 的 `run`
   出参、`src/bintool.rs` 模块头、`docs/internals.md` 的输出协议那一条。
 - 测试：`bintool` 单测从 4 条涨到 9 条（正文含 `header!` 不被吃 / `limits: 0` 全落盘 / `spill` 优先 /
   非法 JSON=failed / `meta` 保留键被丢），`computer_use` 对拍那条不动即通过。

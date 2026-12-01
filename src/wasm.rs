@@ -1,6 +1,6 @@
 //! `.wasm` 扩展的**执行器**（tool facet + events facet；UI 面见 `ui`）。
 //!
-//! 接口住 `wit/tool-v1.wit`，两个世界。工具那一档：
+//! 接口住 `wit/pie-v1.wit`，两个世界。工具那一档：
 //!
 //! ```wit
 //! world tool {
@@ -71,7 +71,7 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 /// 生成的绑定：`Tool`（世界）+ `host::Host`（要实现的 trait）。
 mod bindings {
     wasmtime::component::bindgen!({
-        path: "wit/tool-v1.wit",
+        path: "wit/pie-v1.wit",
         world: "tool",
     });
 }
@@ -79,7 +79,7 @@ mod bindings {
 /// 同一个 wit 文件的**另一个世界**：扩展（常驻实例 + 事件回调）。
 mod bindings_ext {
     wasmtime::component::bindgen!({
-        path: "wit/tool-v1.wit",
+        path: "wit/pie-v1.wit",
         world: "extension",
     });
 }
@@ -885,7 +885,7 @@ impl WasmExtensions {
 /// 扫一个目录里的 `*.wasm`（按文件名排序；目录不存在 = 空）。
 /// 一个 `.wasm` 导出了哪些 facet（看组件类型，**不实例化**）。
 ///
-/// 判据是导出名（`wit/tool-v1.wit` 的两个 world）：
+/// 判据是导出名（`wit/pie-v1.wit` 的两个 world）：
 /// - `manifest` → **工具**（world `tool`：靠它自报名字/描述/参数，等价 bin 工具的 `--schema`）；
 /// - `pie:ext/events…` → **扩展**（world `extension`）。
 ///
@@ -1017,7 +1017,7 @@ impl WasmTool {
         if !names.iter().any(|n| n == "manifest") {
             return Err(
                 "缺 `manifest` 导出：wasm 工具要自报名字/描述/参数（`export manifest: func() -> string`，\
-                 见 wit/tool-v1.wit）——旧格式的组件（只有 `run`）请用新版 WIT 重编一次"
+                 见 wit/pie-v1.wit）——旧格式的组件（只有 `run`）请用新版 WIT 重编一次"
                     .to_string(),
             );
         }
@@ -1081,7 +1081,7 @@ impl WasmTool {
 /// #                   fn run(input: String) -> String { … }
 /// #               }
 /// #               bindings::export!(Component with_types_in bindings);
-/// cp /path/to/pie/wit/tool-v1.wit wit/
+/// cp /path/to/pie/wit/pie-v1.wit wit/
 /// cargo build --release --target wasm32-wasip2
 ///
 /// # 二、events facet 的扩展（world 换 `extension`，实现 exports::pie::ext::events::Guest）
