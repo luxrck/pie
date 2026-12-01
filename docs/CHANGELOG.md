@@ -2,6 +2,39 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-02（三）（退避重试改挂状态栏 / 失败提示只留 placeholder / `Config::memory`）
+
+三条按用户点名的修改：
+
+- **重试信息搬到状态栏右下角**（转圈那块）：`⠹ Retry 1/5 after 2.1s`，带倒计时。判据是
+  「它是这个回合的状态，不是一条消息」——以前 `log::progress` 在消息流里占一块，靠就地
+  更新算克制，但仍是一条会被刷走的行。落到代码上：`Activity::Retry { since, attempt,
+  total, delay }` + `activity_line` 里倒计时到 0 退回 `Waiting…`（退避结束，新请求已经在路上，
+  剩下的时间不是我们能算的）。结构化信息由 `log::retry(key, Retry{..}, text)` 带出来
+  （`Notice.retry: Option<Retry>`）—— 从拼好的 `[retry] …` 文本里抠数字太脆。
+  非 TUI（没装 sink）时行为不变：还是把那一行就地刷在 stderr 上。
+  `UiEvent::Retry` 多一个 `retry: Option<…>`：**有值 → 状态栏，没值 → 消息流**（扩展的
+  `ui.progress` 仍走后者）；`RetryDone` 只撤自己那个 `key` 的（并行的「拉模型列表」不该关掉
+  回合的重试格），退避结束/回合收尾时那一格退回 `Waiting`。
+- **失败提示不再往消息流贴一句话**：错下面那句「已失败 · 回车即重试（…）」删掉。
+  同样的意思已经在输入框的 placeholder 里（`status::hint_text(Pending::Retry)`：「上一回合失败 ·
+  ⏎ 重试 · 写点补充再 ⏎ = 照常发送」），错已经看得见，再挂一句只是啰嗦。
+- **`Config::memory: bool`**（默认 `true`）：`SystemPrompt::build` 里 `memory` 那一节（全局
+  `<数据根>/memory.md` + 项目 `MEMORY.md`）**整节跳过**，连文件都不读；`AGENTS.md` / `SYSTEM.md`
+  不受影响。SDK 侧给 `Pie::memory(on)`，Python 绑定的 `Config.memory` 属性与 `Pie.memory(on)`
+  同步。写进 `to_toml()`（`pie setup` 生成的配置文件就有这个键）。
+  ⚠ 与其它提示词配置同口径：**建会话 / 重建提示词时才生效** —— 已经建好的会话不会跑到一半
+  换掉提示词（所以 `Pie::memory(false)` 要放在 `.at(..)` 之前）。
+
+顺手把 `view_tabs` 的宽度算对：用户去掉了行首那格空格（状态栏贴左缘），但 `width` 还是从 1
+起算 → 右侧活动指标会比实际宽度少算一格（贴不到右缘），测试期望里的 `" cr "` 也跟着改。
+
+测试：`status::tests::activity_line_counts_down_a_retry`、`app::tests::llm_retry_shows_in_the_
+status_bar_instead_of_the_stream` / `another_flows_retry_done_leaves_the_bar_alone` /
+`a_failed_turn_does_not_add_a_retry_hint_below_the_error`、
+`config::tests::prompt::memory_can_be_switched_off_entirely`、`pie::tests::memory_switch_knocks_
+the_section_out_of_the_prompt`、绑定 `test_memory_switch_drops_the_section`。
+
 ## 2026-12-02（bin 工具的出参改成 JSON：工具只交数据，渲染只有宿主一份）
 
 拍板：**动态工具（bin / wasm）的 stdout 是一份 JSON**，不再是工具自己拼的 `header!` 帧。

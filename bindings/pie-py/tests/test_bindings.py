@@ -1637,6 +1637,37 @@ def test_system_prompt_is_sectioned(env, tmp_path):
     assert "<runtime>" in text and text.rstrip().endswith("</runtime>"), text
 
 
+def test_memory_switch_drops_the_section(env, tmp_path):
+    """`Config.memory = False` / `Pie.memory(False)`：记忆那一节整跳，`AGENTS.md` 照旧。"""
+    cfg, _, tools, _ = env
+    assert cfg.memory is True, "默认开着"
+
+    # 配置字段：与其它字段同一套（只改内存、不写盘）
+    cfg.memory = False
+    assert cfg.to_dict()["memory"] is False
+    cfg.memory = True
+
+    def workspace(name: str) -> Path:
+        ws = tmp_path / name
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "AGENTS.md").write_text("项目约定")
+        (ws / "MEMORY.md").write_text("项目记忆")
+        return ws
+
+    # ⚠ 得在**建会话之前**调：`.at(ws)` 那一刻提示词就拼好了
+    off = pie.Pie(config=cfg).memory(False).at(str(workspace("ws-off"))).tools(tools)
+    names = [s["name"] for s in off.system_sections()]
+    assert "memory" not in names, names
+    text = off.system_prompt()
+    assert "项目记忆" not in text and "memory_file" not in text, text
+    assert "项目约定" in text, "AGENTS.md 不受影响：" + text
+
+    # 不调 .memory(False) 就照旧有
+    on = pie.Pie(config=cfg).at(str(workspace("ws-on"))).tools(tools)
+    assert "memory" in [s["name"] for s in on.system_sections()]
+    assert "项目记忆" in on.system_prompt()
+
+
 def test_fork_named_and_recv(env, tmp_path):
     """`fork(name=…)` + `await recv(..)`：成员自己等活，拿到后当作这一轮的提问。"""
     import asyncio

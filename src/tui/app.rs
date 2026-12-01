@@ -113,12 +113,16 @@ pub enum UiEvent {
     /// 扩展的 UI 消息（`ui.*`，见 `crate::ui`）：tab / 状态段 / 对话框。
     Ui(crate::ui::UiMsg),
     /// 状态栏的具名段已并入 `UiEvent::Ui(crate::ui::UiMsg::Status)` —— 它们走同一条出口。
-    /// 进度（重试次数…）：进消息流，同 `key` 的**就地更新同一个块**（不再一行一条）
+    /// 进度：同 `key` 的**就地更新同一个块**（不再一行一条）。
+    ///
+    /// `retry` 非空 = 这是个**退避重试**（见 `crate::log::retry`）：不进消息流，
+    /// 改用状态栏右下角那块画 `Retry 1/5 after 2.1s`（带倒计时）。
     Retry {
         key: String,
         text: String,
+        retry: Option<crate::log::Retry>,
     },
-    /// 这串进度（`key`）结束了：把那个块撤掉
+    /// 这串进度（`key`）结束了：把那个块 / 状态栏那格撤掉
     RetryDone {
         key: String,
     },
@@ -215,6 +219,9 @@ pub struct App {
     theme_warning: Option<String>,
     snapshot: Snapshot,
     activity: Activity,
+    /// 当前在状态栏右下角的那次重试属于**哪个流程**（`log::retry` 的 `key`）：
+    /// 两条流程并行时，别人的 `RetryDone` 不该把这一格撤掉。
+    retry_key: Option<String>,
     /// 思考起点（首个 reasoning 增量时记）
     thought_started: Option<Instant>,
     /// 距底部的滚动偏移（0 = 贴底跟随）
@@ -385,6 +392,7 @@ impl App {
             focused: true,
             snapshot,
             activity: Activity::Idle,
+            retry_key: None,
             thought_started: None,
             scroll_from_bottom: 0,
             body: Rect::default(),
@@ -459,6 +467,7 @@ impl App {
                     crate::log::Kind::Progress => UiEvent::Retry {
                         key: notice.key,
                         text: notice.text,
+                        retry: notice.retry,
                     },
                     crate::log::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
                     crate::log::Kind::Warn => UiEvent::Notice(notice.text),
@@ -977,7 +986,12 @@ impl App {
             },
             UiEvent::Notice(text) => self.push_notice(&text),
             UiEvent::Ui(msg) => self.on_ui(msg),
-            UiEvent::Retry { key, text } => self.push_retry(&key, &text),
+            // 退避重试 + **回合在跑** → 状态栏右下角；其余（扩展的 `ui.progress` / 一轮之外的
+            // 后台重试，如余额查询）仍然进消息流，同 `key` 就地更新一个块。
+            UiEvent::Retry { key, text, retry } => match retry {
+                Some(info) if self.busy => self.show_retry(&key, info),
+                _ => self.push_retry(&key, &text),
+            },
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
             UiEvent::Session(_) => {}
@@ -1089,10 +1103,9 @@ impl App {
                     Err(e) => {
                         self.cells.push(Cell::Error(format!("{e}")));
                         // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
-                        // 常驻提示靠输入框的 placeholder（失败后它变成「⏎ 重试」），这里再提一句
-                        // 是因为在忙碌或长会话里 placeholder 很容易没被看到。
+                        // 这句提示不再单独占一行：输入框的 placeholder 此时已经变成「⏎ 重试」
+                        // （见 `status::hint_text`），错下面再挂一句话只是噪音。
                         self.pending = status::Pending::Retry;
-                        self.push_notice("已失败 · 回车即重试（不新增提问；写点补充再回车也行）");
                     }
                 }
                 // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
@@ -2071,10 +2084,10 @@ impl App {
         self.cells.push(Cell::Notice(text.to_string()));
     }
 
-    /// 重试进度：**就地更新**同一 `key` 的那个块（没有就新建）——「只显示 1 个块」。
+    /// 一般进度：**就地更新**同一 `key` 的那个块（没有就新建）——「只显示 1 个块」。
     ///
-    /// 按 `key`（哪个请求）分组：并行的两条流程（回合请求 / 启动时拉模型列表）各占一块，
-    /// 不会互相把内容改掉。
+    /// 按 `key`（哪个请求 / 哪个扩展）分组：并行的两条流程各占一块，不会互相把内容改掉。
+    /// 退避重试不走这里（它去状态栏，见 [`App::show_retry`]）。
     fn push_retry(&mut self, key: &str, text: &str) {
         for cell in self.cells.iter_mut().rev() {
             if let Cell::Retry { key: k, text: t } = cell
@@ -2090,19 +2103,50 @@ impl App {
         });
     }
 
-    /// 这串进度结束了（`with_retry` 出口）：撤掉那个块。
+    /// 退避重试：画在**状态栏右下角**（转圈那块），不进消息流。
+    ///
+    /// 调用方保证 `busy`（状态栏那格的意思是「这个回合在等」）；一轮之外的后台重试（余额查询）
+    /// 还是走消息流。
+    ///
+    /// 倒计时靠 `Activity::Retry` 里的 `since` + `delay` 算（`activity_line` 每帧重算），
+    /// 所以这里只记一笔，不必每帧送来。
+    fn show_retry(&mut self, key: &str, info: crate::log::Retry) {
+        self.activity = Activity::Retry {
+            since: Instant::now(),
+            attempt: info.attempt,
+            total: info.total,
+            delay: info.delay,
+        };
+        self.retry_key = Some(key.to_string());
+    }
+
+    /// 这串进度结束了（`with_retry` 出口）：撤掉那个块 / 状态栏那格。
     fn clear_retry(&mut self, key: &str) {
         self.cells.retain(|cell| match cell {
             Cell::Retry { key: k, .. } => k != key,
             _ => true,
         });
+        // 别人的 `RetryDone`（并行的另一条流程）不该把这一格撤掉
+        if self.retry_key.as_deref() == Some(key) {
+            self.retry_key = None;
+            self.settle_retry_bar();
+        }
     }
 
     /// 模型恢复响应了（或回合收尾）：重试块是**临时进度**，一并撤掉（含启动时拉模型列表
-    /// 留下的那块——它已经过时了）。
+    /// 留下的那块——它已经过时了）；状态栏那一格也退回普通「等响应」。
     fn settle_retry(&mut self) {
         self.cells
             .retain(|cell| !matches!(cell, Cell::Retry { .. }));
+        self.retry_key = None;
+        self.settle_retry_bar();
+    }
+
+    /// 状态栏右侧那格从 `Retry` 退回 `Waiting`（`since` 沿用 — 等的时间从那一次提交起算）。
+    fn settle_retry_bar(&mut self) {
+        if let Activity::Retry { since, .. } = self.activity {
+            self.activity = Activity::Waiting { since };
+        }
     }
 
     // ---------------------------------------------------------------- 渲染
@@ -2684,7 +2728,7 @@ mod tests {
         assert!(screen.contains("42"), "{screen}");
         let status = screen.lines().last().expect("状态栏在最后一行");
         assert!(
-            status.starts_with(" cr "),
+            status.starts_with("cr "),
             "状态栏左端是视图指示（两档都在；当前那一档靠颜色分）：{status:?}"
         );
 
@@ -3061,7 +3105,8 @@ mod tests {
                 .find(|&y| buf[(0, y)].symbol() == "─")
                 .map(|y| buf[(0, y)].fg)
                 .expect("输入框上边框");
-            let status = buf[(1, 23)].fg; // 状态栏开头是 ` <模型>`
+            // 状态栏开头是 `<视图指示><模型>`（视图指示本身占几列见 `status::tab_prefix`）
+            let status = buf[(status::tab_prefix().len() as u16, 23)].fg;
             (carets, border, status)
         };
 
@@ -3602,9 +3647,11 @@ mod tests {
     #[test]
     fn retry_progress_is_one_block_per_flow_and_clears_at_the_end() {
         let mut app = test_app();
+        // 无结构信息的进度（扩展的 `ui.progress`）：进消息流，同 key 一个块
         let retry = |key: &str, n: u32| UiEvent::Retry {
             key: key.into(),
             text: format!("[retry] {key}失败（boom），1.0s 后第 {n}/3 次重试"),
+            retry: None,
         };
         app.on_turn_event(retry("流式请求", 1));
         let screen = app.render_to_string(80, 24);
@@ -3659,12 +3706,128 @@ mod tests {
         assert!(flat.contains("好了"), "正文照常：{flat}");
     }
 
+    /// 退避重试（带结构信息）**不进消息流**：它去状态栏右下角（`Retry 1/5 after 2.1s`，
+    /// 带倒计时）；`RetryDone` 后那一格退回 `Waiting`，消息流从头到尾不多一行。
+    #[test]
+    fn llm_retry_shows_in_the_status_bar_instead_of_the_stream() {
+        let mut app = test_app();
+        let since = Instant::now();
+        app.busy = true;
+        app.activity = Activity::Waiting { since };
+        let retry = |attempt: u32, n: usize| UiEvent::Retry {
+            key: "流式请求".into(),
+            text: format!("[retry] 流式请求失败（boom），2.1s 后第 {attempt}/{n} 次重试"),
+            retry: Some(crate::log::Retry {
+                attempt,
+                total: n as u32,
+                delay: 2.1,
+            }),
+        };
+
+        app.on_turn_event(retry(1, 5));
+        let screen = app.render_to_string(80, 24);
+        let status = screen.lines().last().expect("状态栏在最后一行");
+        assert!(status.contains("Retry 1/5"), "状态栏要有重试：{status:?}");
+        assert!(status.contains("after "), "带倒计时：{status:?}");
+        assert!(!screen.contains('⟳'), "不进消息流：\n{screen}");
+        assert!(
+            !squash(&screen).contains("[retry]"),
+            "不进消息流：\n{screen}"
+        );
+
+        // 再重试一次：同一格就地改写（不会多出一行）
+        app.on_turn_event(retry(2, 5));
+        let screen = app.render_to_string(80, 24);
+        let status = screen.lines().last().unwrap();
+        assert!(status.contains("Retry 2/5"), "{status:?}");
+        assert!(!status.contains("Retry 1/5"), "旧内容被改写：{status:?}");
+
+        // 这串重试结束（成功）→ 那一格退回「等响应」
+        app.on_turn_event(UiEvent::RetryDone {
+            key: "流式请求".into(),
+        });
+        let screen = app.render_to_string(80, 24);
+        let status = screen.lines().last().unwrap();
+        assert!(
+            status.contains("Waiting"),
+            "退避结束后退回 Waiting：{status:?}"
+        );
+        assert!(!status.contains("Retry"), "{status:?}");
+        assert!(app.retry_key.is_none());
+    }
+
+    /// 两条流程并行时（回合请求 + 启动时拉模型列表）：**别人的 `RetryDone` 不该撤掉这一格**。
+    #[test]
+    fn another_flows_retry_done_leaves_the_bar_alone() {
+        let mut app = test_app();
+        app.busy = true;
+        app.activity = Activity::Waiting {
+            since: Instant::now(),
+        };
+        app.on_turn_event(UiEvent::Retry {
+            key: "流式请求".into(),
+            text: "[retry] …".into(),
+            retry: Some(crate::log::Retry {
+                attempt: 1,
+                total: 5,
+                delay: 2.1,
+            }),
+        });
+        app.on_turn_event(UiEvent::RetryDone {
+            key: "模型列表请求".into(),
+        });
+        let status = app.render_to_string(80, 24);
+        assert!(
+            status.lines().last().unwrap().contains("Retry 1/5"),
+            "别人的收尾不该把这一格撤掉",
+        );
+    }
+
+    /// 退避重试只在**回合在跑**时上状态栏；一轮之外的后台重试（余额查询）仍进消息流。
+    #[test]
+    fn a_background_retry_stays_in_the_stream() {
+        let mut app = test_app();
+        assert!(!app.busy, "没回合在跑");
+        app.on_turn_event(UiEvent::Retry {
+            key: "余额查询".into(),
+            text: "[retry] 余额查询失败（boom），1.0s 后第 1/5 次重试".into(),
+            retry: Some(crate::log::Retry {
+                attempt: 1,
+                total: 5,
+                delay: 1.0,
+            }),
+        });
+        let screen = app.render_to_string(80, 24);
+        assert_eq!(screen.matches('⟳').count(), 1, "进消息流：\n{screen}");
+        assert_eq!(app.activity, Activity::Idle, "不占状态栏那格");
+    }
+
+    /// 回合失败：错下面**不再**贴一句「回车即重试」（那句话已经改成输入框的 placeholder）。
+    #[test]
+    fn a_failed_turn_does_not_add_a_retry_hint_below_the_error() {
+        let mut app = test_app();
+        let snapshot = app.snapshot.clone();
+        app.on_turn_event(UiEvent::TurnDone(
+            Err(LlmError::Protocol("boom".into())),
+            snapshot,
+        ));
+        let flat = squash(&app.render_to_string(80, 24));
+        assert!(flat.contains("boom"), "错误要看得见：{flat}");
+        assert!(!flat.contains("回车即重试"), "那行提示已经去掉：{flat}");
+        // 换成输入框的 placeholder（空输入时才显示）
+        assert!(
+            flat.contains("上一回合失败·⏎重试"),
+            "placeholder 里说：{flat}"
+        );
+    }
+
     #[test]
     fn retry_block_is_replaced_by_the_error_when_the_turn_gives_up() {
         let mut app = test_app();
         app.on_turn_event(UiEvent::Retry {
             key: "流式请求".into(),
             text: "[retry] 请求失败（boom），1.0s 后第 3/3 次重试".into(),
+            retry: None,
         });
         let snapshot = app.snapshot.clone();
         app.on_turn_event(UiEvent::TurnDone(

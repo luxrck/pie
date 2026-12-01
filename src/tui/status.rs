@@ -15,7 +15,9 @@ use super::theme::{Palette, spinner};
 
 pub use super::app::Tab;
 /// 当前活动（决定状态栏显示什么，也带着计时起点）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// 没有 `Eq`：`Retry` 带了退避秒数（`f64`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activity {
     Idle,
     /// 已提交、还没收到任何增量（等首个响应）
@@ -37,6 +39,16 @@ pub enum Activity {
     /// 已请求取消，等回合收尾（`Esc` 之后）
     Stopping {
         since: Instant,
+    },
+    /// 正在**退避重试**（`since` = 这一长退避的开始，`delay` = 要等多久）。
+    ///
+    /// 右下角画成 `⠹ Retry 1/5 after 2.1s`（倒计时）—— 重试是「这个回合在等」，
+    /// 一眼就该在状态栏看到，不必在消息流里占一行。
+    Retry {
+        since: Instant,
+        attempt: u32,
+        total: u32,
+        delay: f64,
     },
 }
 
@@ -65,15 +77,43 @@ pub fn activity_line(
     now: Instant,
     focused: bool,
 ) -> Option<Line<'static>> {
+    let accent = palette.style_emphasis(focused);
+    // 退避重试：倒计时到 0 就退回普通「等响应」（退避结束了，新一次请求已经在路上，
+    // 剩下的时间不是我们能算的）。
+    if let Activity::Retry {
+        since,
+        attempt,
+        total,
+        delay,
+    } = activity
+    {
+        let left = delay - now.saturating_duration_since(since).as_secs_f64();
+        if left > 0.0 {
+            return Some(Line::from(vec![
+                Span::styled(format!("{} ", spinner(frame)), accent),
+                Span::styled(format!("Retry {attempt}/{total}"), palette.style_muted()),
+                Span::styled(format!(" after {left:.1}s"), accent),
+            ]));
+        }
+        return Some(Line::from(vec![
+            Span::styled(format!("{} ", spinner(frame)), accent),
+            Span::styled("Waiting".to_string(), palette.style_muted()),
+            Span::styled(
+                format!("… {}", fmt_duration(now.saturating_duration_since(since))),
+                accent,
+            ),
+        ]));
+    }
     let (label, since) = match activity {
         Activity::Idle => return None,
+        // 上面已经处理过（它有自己的形状）
+        Activity::Retry { .. } => unreachable!(),
         Activity::Waiting { since } => ("Waiting", since),
         Activity::Thinking { since } => ("Thinking", since),
         Activity::Tool { since } => ("Running tool", since),
         Activity::Stopping { since } => ("Stopping", since),
         Activity::Streaming { since } => ("Responding", since),
     };
-    let accent = palette.style_emphasis(focused);
     let elapsed = now.saturating_duration_since(since);
     Some(Line::from(vec![
         Span::styled(format!("{} ", spinner(frame)), accent),
@@ -192,8 +232,8 @@ pub fn status_line(
 ///
 /// 返回 `(spans, 显示宽度)` —— 宽度要参与 `status_line` 后面的填空计算（名字截尾、右侧活动指示）。
 fn view_tabs(palette: &Palette, tab: Tab, focused: bool) -> (Vec<Span<'static>>, usize) {
-    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    let mut width = 1;
+    let mut spans: Vec<Span<'static>> = vec![];
+    let mut width = 0;
     for t in Tab::ALL.iter().copied() {
         let current = t == tab;
         let mut style = if current {
@@ -218,11 +258,11 @@ fn view_tabs(palette: &Palette, tab: Tab, focused: bool) -> (Vec<Span<'static>>,
 pub fn tab_prefix() -> &'static str {
     #[cfg(feature = "repl")]
     {
-        " cr "
+        "cr "
     }
     #[cfg(not(feature = "repl"))]
     {
-        " c "
+        "c "
     }
 }
 
@@ -408,6 +448,36 @@ mod tests {
         assert!(text.contains("Thinking"), "{text}");
         assert!(text.contains("3.4s"), "{text}");
         assert!(activity_line(&palette, Activity::Idle, 0, now, true).is_none());
+    }
+
+    /// 退避重试：右下角那块画 `Retry 1/5 after 2.1s`，**倒计时**（不是固定写「2.1s」）；
+    /// 退避结束（新一次请求已经在路上）就退回普通「等响应」，不留下一个 0.0s 的假倒计时。
+    #[test]
+    fn activity_line_counts_down_a_retry() {
+        let palette = Palette::mocha();
+        let now = Instant::now();
+        let retry = |since: Instant| Activity::Retry {
+            since,
+            attempt: 1,
+            total: 5,
+            delay: 2.1,
+        };
+        // 刚进退避：`Retry 1/5 after 2.1s`
+        let text = line_text(&activity_line(&palette, retry(now), 0, now, true).unwrap());
+        assert!(text.contains("Retry 1/5"), "{text}");
+        assert!(text.contains("after 2.1s"), "{text}");
+        // 过了 1 秒：倒计时跟着走
+        let later = now + Duration::from_millis(1000);
+        let text = line_text(&activity_line(&palette, retry(now), 0, later, true).unwrap());
+        assert!(text.contains("after 1.1s"), "倒计时要走：{text}");
+        // 退避结束：`Retry` 那半不再有意义，退回 `Waiting…`（等首个响应）
+        let done = now + Duration::from_millis(2200);
+        let text = line_text(&activity_line(&palette, retry(now), 0, done, true).unwrap());
+        assert!(
+            text.starts_with("Waiting") || text.contains(" Waiting"),
+            "{text}"
+        );
+        assert!(!text.contains("Retry"), "退避结束不该还挂着 Retry：{text}");
     }
 
     #[test]
@@ -664,10 +734,10 @@ mod tests {
             let (spans, width) = view_tabs(&palette, Tab::Repl, true);
             assert_eq!(
                 line_text(&Line::from(spans.clone())),
-                " cr ",
+                "cr ",
                 "两档挨着，没有分隔符"
             );
-            assert_eq!(width, 4, "宽度参与后面的填空计算");
+            assert_eq!(width, 3, "宽度参与后面的填空计算");
             assert_eq!(
                 span_of(&spans, "r").style.fg,
                 Some(palette.accent),
@@ -700,8 +770,8 @@ mod tests {
         #[cfg(not(feature = "repl"))]
         {
             let (spans, width) = view_tabs(&palette, Tab::Chat, true);
-            assert_eq!(line_text(&Line::from(spans)), " c ");
-            assert_eq!(width, 3);
+            assert_eq!(line_text(&Line::from(spans)), "c ");
+            assert_eq!(width, 2);
         }
     }
 

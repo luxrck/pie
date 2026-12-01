@@ -366,6 +366,21 @@ impl Pie {
         }
     }
 
+    /// 是否把**记忆**（全局 `<数据根>/memory.md` + 项目 `MEMORY.md`）拼进 system prompt；
+    /// 默认跟随配置（`true`）。
+    ///
+    /// `p.memory(false)` = 这节整跳：给「不要跨会话记忆」的嵌入方（评测 / 子任务：别人的事实
+    /// 清单只会干扰）。`AGENTS.md` / `SYSTEM.md` 不受影响。
+    ///
+    /// ⚠ 与其它提示词配置一个口径：**提示词在变** —— 已经建好的会话不会跑到一半换掉；
+    /// 想看效果就放在建会话之前（`p.memory(false).chat(..)`），或之后 `/clear` 重建。
+    pub fn memory(self, on: bool) -> Self {
+        let inner = self.inner.with_config_edit(|config| config.memory = on);
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
     /// 成话回合默认是否**流式**（**SDK 默认 `true`**，2026-11-22 改）。
     ///
     /// 为什么默认开：`timeout_seconds` 的口径是“**等不到数据**”。流式下服务端每推一块
@@ -5931,6 +5946,42 @@ mod tests {
         assert_eq!(pie.system_prompt(), "你是评审");
         let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["preamble"], "{names:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Pie::memory(false)`：记忆那一节整体不进提示词（`AGENTS.md` / `SYSTEM.md` 照旧）。
+    #[test]
+    fn memory_switch_knocks_the_section_out_of_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("pie-memory-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "项目约定").unwrap();
+        std::fs::write(ws.join("MEMORY.md"), "项目记忆").unwrap();
+        let storage = crate::config::Storage::at(dir.join("data"));
+        storage.ensure_global_memory();
+
+        let build = |on: bool| {
+            let pie = Pie::from_config(Config {
+                storage: storage.clone(),
+                api_key: "test".to_string(),
+                ..Config::default()
+            })
+            .expect("建 Pie")
+            .memory(on)
+            .at(&ws)
+            .expect("会话");
+            pie.system_prompt()
+        };
+        let on = build(true);
+        assert!(on.contains("项目记忆"), "默认带记忆：{on}");
+        assert!(on.contains("memory_file"), "{on}");
+
+        let off = build(false);
+        assert!(!off.contains("项目记忆"), "记忆那节要整块不见：{off}");
+        assert!(!off.contains("memory_file"), "全局记忆也不读：{off}");
+        assert!(off.contains("项目约定"), "AGENTS.md 不受影响：{off}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

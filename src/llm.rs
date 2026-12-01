@@ -1410,10 +1410,15 @@ impl LlmClient {
 
     async fn sleep_before_retry(&self, attempt: u32, what: &str, e: &LlmError) {
         let delay = retry_delay(self.max_retry_delay, e.retry_after());
-        // 进度（不是告警）：TUI 侧按 `what` 就地刷新同一个块（每次重试一行太吵）；
-        // 按 `what` 分组，并行的两条流程（回合请求 / 拉模型列表）各占一块
-        crate::log::progress(
+        // 退避重试：**结构化**交出去（第几次 / 共几次 / 等多久），TUI 侧把它显示在状态栏
+        // 右下角（`Retry 1/5 after 2.1s`，带倒计时），不进消息流。
+        crate::log::retry(
             what,
+            crate::log::Retry {
+                attempt,
+                total: self.max_retries,
+                delay,
+            },
             format!(
                 "[retry] {what}失败（{}），{delay:.1}s 后第 {attempt}/{} 次重试",
                 e.brief(),

@@ -23,12 +23,12 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 ## 1. API 面
 
-### 1. `Pie`（41 个 `pub fn`）
+### 1. `Pie`（42 个 `pub fn`）
 
 
 **配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
 `temperature(t)` / `max_tokens(n)` / `tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` /
-`builtin_tools`
+`memory(on)`（记忆那一节进不进提示词；**建会话前**调）/ `builtin_tools`
 
 **会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
 `fork(Inherit)` / `fork_named(Inherit, name)`（`children/<name>`，团队里按名字寻址）/

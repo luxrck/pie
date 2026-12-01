@@ -1228,6 +1228,15 @@ pub struct Config {
     pub files: FilesConfig,
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
+    /// 是否把**记忆**拼进 system prompt（默认 `true`）。
+    ///
+    /// 关掉就整节跳过：全局 `<数据根>/memory.md` 与项目 `MEMORY.md` 都不读（`AGENTS.md` /
+    /// `SYSTEM.md` 不受影响）。给「不要跨会话记忆」的嵌入方用（评测 / 子任务：多一份别人的
+    /// 事实清单只会干扰）。
+    ///
+    /// SDK 侧：[`crate::pie::Pie::memory`]。⚠ 与其它提示词配置一样，在建会话 / 重建提示词
+    /// （`-r` / `/clear` / `/cd`）时才生效 —— 已经建好的会话不会跑到一半换掉提示词。
+    pub memory: bool,
 
     /// 运行时属性（不落盘）：服务端解析到的窗口（`GET /models` 的 `context_window`）。
     #[serde(skip)]
@@ -1299,6 +1308,7 @@ impl Default for Config {
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
             parallel_tools: true,
+            memory: true,
             resolved_context_window: None,
             resolved_max_output: None,
             config_file: None,
@@ -1647,6 +1657,7 @@ impl Config {
         );
         put("files", V::Table(files));
         put("parallel_tools", V::Boolean(self.parallel_tools));
+        put("memory", V::Boolean(self.memory));
         V::Table(t)
     }
 }
@@ -1812,7 +1823,7 @@ pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
 ///   - `SYSTEM.md`（角色）：取**最深**一份，整份替换基础提示（多份无法叠加，且换人设是大事）；
 ///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（多层的约定都要满足）；
 ///   - `MEMORY.md`（记忆）：取**最深**一份（事实清单叠几份会互相矛盾，且越深越具体）；
-///   - 全局 `<数据根>/memory.md` 永远注入，排在最前。
+///   - 全局 `<数据根>/memory.md` 永远注入，排在最前（`Config::memory = false` 时整节都不要）。
 pub fn build_system_prompt(config: &Config) -> String {
     SystemPrompt::build(config).render()
 }
@@ -1824,6 +1835,7 @@ pub const PREAMBLE: &str = "preamble";
 /// 项目规则：`AGENTS.md` 逐层叠加，每份带 `path`（`AGENTS.override.md` 优先）。
 pub const PROJECT_CONTEXT: &str = "project_context";
 /// 记忆：全局 `<数据根>/memory.md` + 项目 `MEMORY.md`（最深一份），每份带 `path`。
+/// `Config::memory = false` 时**这一节不存在**（连这两个文件都不读）。
 pub const MEMORY: &str = "memory";
 /// `Config::append_system_prompt`（用户配置追加的那几段）。
 pub const ADDENDUM: &str = "addendum";
@@ -1895,20 +1907,23 @@ impl SystemPrompt {
         }
 
         // 记忆：全局那份永远在前，项目 `MEMORY.md` 取最深一份（叠几份会互相矛盾）。
+        // `Config::memory = false` → 整节跳过（连读都不读：文件可能很大，而且这就是“不要记忆”的意思）。
         let mut memories: Vec<String> = Vec::new();
-        let global = config.storage.global_memory();
-        if let Ok(text) = std::fs::read_to_string(&global)
-            && !text.trim().is_empty()
-        {
-            memories.push(tagged_file("memory_file", &global, &text));
-        }
-        if let Some(memory) = layers
-            .iter()
-            .rev()
-            .find_map(|dir| config.storage.project_memory_at(dir))
-            .filter(|f| !f.text.trim().is_empty())
-        {
-            memories.push(tagged_file("memory_file", &memory.path, &memory.text));
+        if config.memory {
+            let global = config.storage.global_memory();
+            if let Ok(text) = std::fs::read_to_string(&global)
+                && !text.trim().is_empty()
+            {
+                memories.push(tagged_file("memory_file", &global, &text));
+            }
+            if let Some(memory) = layers
+                .iter()
+                .rev()
+                .find_map(|dir| config.storage.project_memory_at(dir))
+                .filter(|f| !f.text.trim().is_empty())
+            {
+                memories.push(tagged_file("memory_file", &memory.path, &memory.text));
+            }
         }
         if !memories.is_empty() {
             sections.push((MEMORY.to_string(), memories.join("\n\n")));
@@ -3161,6 +3176,56 @@ lean = true
                 text.contains("子记忆") && !text.contains("根记忆"),
                 "{text}"
             );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `Config::memory = false` → **整节没有**（全局与项目两份都不读），其余节照旧。
+        #[test]
+        fn memory_can_be_switched_off_entirely() {
+            let dir = std::env::temp_dir().join(format!("pie-prompt-nomem-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SYSTEM.md"), "角色").unwrap();
+            std::fs::write(dir.join("AGENTS.md"), "根约定").unwrap();
+            std::fs::write(dir.join("MEMORY.md"), "项目记忆").unwrap();
+
+            let storage = Storage::at(dir.join("data"));
+            storage.ensure_global_memory();
+            let base = Config {
+                storage: storage.clone(),
+                workspace: Some(dir.clone()),
+                ..Config::default()
+            };
+            let on = SystemPrompt::build(&base)
+                .sections()
+                .expect("按配置拼出来的");
+            assert!(
+                on.iter().any(|s| s.name == MEMORY),
+                "默认就有记忆那一节：{:?}",
+                on.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+            );
+
+            let off = SystemPrompt::build(&Config {
+                memory: false,
+                ..base.clone()
+            });
+            let names: Vec<String> = off
+                .sections()
+                .expect("按配置拼出来的")
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(
+                !names.iter().any(|n| n == MEMORY),
+                "关掉就没有那一节：{names:?}"
+            );
+            let text = off.render();
+            assert!(!text.contains("项目记忆"), "项目记忆不读：{text}");
+            assert!(!text.contains("memory_file"), "全局记忆也不读：{text}");
+            // 别的节照旧（这是个**只动记忆**的开关）
+            assert!(text.contains("根约定"), "AGENTS.md 不受影响：{text}");
+            assert!(text.starts_with("角色"), "SYSTEM.md 不受影响：{text}");
 
             let _ = std::fs::remove_dir_all(&dir);
         }

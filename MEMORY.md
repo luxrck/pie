@@ -60,6 +60,12 @@
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
+- **退避重试只画在状态栏右下角**（`Activity::Retry`，`Retry 1/5 after 2.1s` 带倒计时），**不进消息流**：
+  `log::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `log::progress`，
+  仍在消息流里就地更新的一个块。回合失败后也**不再**往消息流贴「回车即重试」——那句话只在输入框的
+  placeholder（`status::hint_text`）。
+- **`Config::memory`（默认 `true`）关掉 = system prompt 的 `memory` 节整跳**（连文件都不读；`AGENTS.md` /
+  `SYSTEM.md` 不受影响）。SDK 是 `Pie::memory(false)`，⚠ **建会话前**调（提示词只在建会话 / 重建时拼）。
 - **system prompt 只有一处组装**：`config::SystemPrompt`（`src/config.rs` 里的分节：
   preamble / project_context / memory / addendum / runtime）；别在 `session.rs` 里另拼一份。`runtime` 那节靠 `set(RUNTIME, ..)`，
   **没有**字符串锚点（旧的 `RUNTIME_STATE_HEADING` 已删）。`chat(messages)` 的 system 仍是整份照抄。

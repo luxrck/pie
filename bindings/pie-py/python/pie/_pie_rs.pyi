@@ -232,6 +232,8 @@ class Config:
     """替换基础 system prompt（运行时属性、不落盘）；`None` = 用内置/仓库那份。"""
     parallel_tools: bool
     """同一批 tool_calls 是否并发（工具共享可变状态时必须 False）。"""
+    memory: bool
+    """是否把全局 `memory.md` + 项目 `MEMORY.md` 拼进 system prompt（默认 True；False = 那节整跳）。"""
 
     def context_budget(self) -> int:
         """可用输入预算 = `context_window - reserved_tokens`。"""
@@ -730,6 +732,10 @@ class Pie:
 
     def parallel_tools(self, on: bool) -> Pie:
         """工具并行（= Rust `Pie::parallel_tools`）。"""
+
+    def memory(self, on: bool) -> Pie:
+        """是否把记忆拼进 system prompt（= Rust `Pie::memory`）：False = `memory.md` / `MEMORY.md`
+        那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。提示词在建会话 / 重建时才重拼。"""
 
     def on(self, kind: str, callback: Callable[[dict[str, Any]], str | None]) -> Subscription:
         """订阅事件（= Rust `Pie::on`）：回调返回 `None` 通过 / `str` 否决（只对 `tool_call` 有含义）。"""

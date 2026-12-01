@@ -326,6 +326,14 @@ impl PyPie {
         Self::wrap(self.inner.clone().parallel_tools(on))
     }
 
+    /// 是否把记忆拼进 system prompt（= Rust `Pie::memory`）：`False` = 全局 `memory.md`
+    /// 与项目 `MEMORY.md` 那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。
+    ///
+    /// ⚠ 提示词在建会话 / 重建时才重拼：已有会话不会跑到一半换掉提示词。
+    fn memory(&self, on: bool) -> Self {
+        Self::wrap(self.inner.clone().memory(on))
+    }
+
     /// 本会话的用量（= Rust `Pie::session_usage`）；还没会话 → `None`。
     fn session_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self.inner.session_usage() {

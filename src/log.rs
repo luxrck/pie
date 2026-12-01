@@ -8,10 +8,13 @@
 //! 非 TUI（一次性 / `--stat` 等）没人装 sink，行为与以前一致：直接 `eprintln!`。
 //!
 //! 两类含义不同：`warn` 是**一条独立告警**（进消息流就是一条新提示）；`progress` 是**进度**
-//! （同一个东西在往前走，比如「第 N/M 次重试」）——TUI 侧把同 `key` 的进度**就地更新**成
-//! 单个块，不然每重试一次就多一行；`progress_done` 宣布这串进度结束（成功或放弃），
-//! TUI 侧把那个块撤掉。`key` 由发进度的一方给（重试就用「哪个请求」），这样并行的两条
-//! 流程（回合请求 / 启动时拉模型列表）各占一块，不会互相覆盖。
+//! （同一个东西在往前走）——TUI 侧把同 `key` 的进度**就地更新**成单个块；`progress_done`
+//! 宣布这串进度结束（成功或放弃），TUI 侧把那个块撤掉。`key` 由发进度的一方给，这样并行的
+//! 两条流程（回合请求 / 启动时拉模型列表）各占一块，不会互相覆盖。
+//!
+//! **退避重试是特例**（[`retry`]）：它带结构化信息（第几次 / 共几次 / 退避多久），TUI 侧
+//! 不放进消息流，而是显示在状态栏右下角那块（`Retry 1/5 after 2.1s`，带倒计时）——
+//! 重试是“这个回合在等”，一眼就该在状态栏看到，不必占消息流一行。
 //!
 //! **不在这里的东西**：状态栏具名段、tab 面板、对话框 —— 它们是**结构化 UI**，判据是
 //! 「没有 TUI 时还有没有意义」（它们没有 stderr 形态），所以住在 [`crate::ui`]。
@@ -31,11 +34,25 @@ pub enum Kind {
 }
 
 /// 一条日志：`key` 只在 `Progress*` 上有意义。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
     pub kind: Kind,
     pub key: String,
     pub text: String,
+    /// `Kind::Progress` 且是**退避重试**时带上（见 [`retry`]）：TUI 侧不把它放进消息流，
+    /// 而是显示在状态栏右下角（带倒计时）；从 `text` 里抠数字太脆，所以要结构化。
+    pub retry: Option<Retry>,
+}
+
+/// 一次退避重试的结构化信息（TUI 拼成 `Retry 1/5 after 2.1s`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Retry {
+    /// 这是第几次重试（1 起）
+    pub attempt: u32,
+    /// 最多重试几次（`Config::max_retries`）
+    pub total: u32,
+    /// 这次退避要等多久（秒）—— 界面拿它当倒计时的起点
+    pub delay: f64,
 }
 
 /// sink 返回 `false` = 没接住（界面已经退出）→ 退回 stderr。
@@ -72,6 +89,7 @@ pub fn warn(msg: impl Into<String>) {
         kind: Kind::Warn,
         key: String::new(),
         text: msg.into(),
+        retry: None,
     })
 }
 
@@ -88,6 +106,7 @@ pub(crate) fn line(text: impl Into<String>) {
         kind: Kind::Warn,
         key: String::new(),
         text: text.into(),
+        retry: None,
     })
 }
 
@@ -97,6 +116,21 @@ pub fn progress(key: &str, msg: impl Into<String>) {
         kind: Kind::Progress,
         key: key.to_string(),
         text: msg.into(),
+        retry: None,
+    })
+}
+
+/// 一次**退避重试**的进度：与 [`progress`] 同一个出口，但带上了结构化信息（[`Retry`]）。
+///
+/// TUI 侧据此把它摆到状态栏右下角（转圈那块：`Retry 1/5 after 2.1s`），**不再进消息流**
+/// —— 一行一行的 `[retry] …` 既刷屏又把消息流挤开。非 TUI（没装 sink）时与 [`progress`]
+/// 一模一样：就地把这行刷在 stderr 上。
+pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
+    emit(Notice {
+        kind: Kind::Progress,
+        key: key.to_string(),
+        text: msg.into(),
+        retry: Some(info),
     })
 }
 
@@ -112,6 +146,7 @@ pub fn progress_done(key: &str, text: impl Into<String>) {
         kind: Kind::ProgressDone,
         key: key.to_string(),
         text: text.into(),
+        retry: None,
     })
 }
 

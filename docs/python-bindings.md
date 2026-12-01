@@ -127,7 +127,7 @@ tools.register(fetch)                 # 或 tools.register(name="x", schema={...
 | `Message` | **dict**（`serde_json` → Python；可选 `pythonize` crate 零样板） | 字段多、含压缩元数据，逐字段 pyclass 维护成本高 |
 | `TurnEvent` | dict（`{"type": "tool_call", "name": …, "arguments": …}`） | 与旧 Python 版 `on_event` 的 dict 形状**一致**，两边代码可移植 |
 | `Usage` / `CompactStats` | dict | 同上 |
-| `Config` 的字段 | `to_dict()` / `update(dict)` + 少量 `#[getter]`/`#[setter]`（model / base_url / reasoning_effort / context_window / reserved_tokens / compaction / tools / tui） | 全字段属性太脆（Rust 结构体会变）；常用项给属性，其余走 dict |
+| `Config` 的字段 | `to_dict()` / `update(dict)` + 少量 `#[getter]`/`#[setter]`（model / base_url / reasoning_effort / context_window / reserved_tokens / compaction / tools / tui / parallel_tools / memory） | 全字段属性太脆（Rust 结构体会变）；常用项给属性，其余走 dict |
 | 每回合的执行旋钮 | `turn(input, on_event=None, cancel=None, max_steps=None, stream=None, parallel_tools=None, reasoning_effort=None, response_format=None)`（**形参**，不在 Config 里）；异步版 `aturn` 同参（少 `on_event`，事件走 `events()`） | 同旧纯 Python 版 `loop.aturn`；`max_steps=None` = 不限，`stream=None` = 默认流式，`parallel_tools=None` = 跟随 `Config.parallel_tools`，`reasoning_effort=None` = 用配置里的思考深度，`response_format=None` = `text` |
 
 配套 `py.typed` + `pie/_pie_rs.pyi` 类型存根，把 dict 写成 `TypedDict`。
