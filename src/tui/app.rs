@@ -33,7 +33,7 @@ use crossterm::event::{
 use futures_util::{FutureExt, StreamExt};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use tokio::sync::Mutex;
@@ -46,14 +46,51 @@ use crate::session::{Session, TurnEvent};
 
 use super::clipboard;
 use super::files;
-use ratatui_image::picker::Picker;
 
 use super::input::Input;
 use super::palette;
 use super::pane::{self, Cell, Pane};
-use super::repl::{Repl, Tab};
+#[cfg(feature = "repl")]
+use super::repl::Repl;
 use super::status::{self, Activity, Snapshot};
 use super::theme::{Palette, Status};
+
+/// 当前顶层视图（tab）。
+///
+/// `repl` feature 关着时“画布”这一档**不存在**（工具都不在，视图也就没有）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// 对话：消息流 + 输入框。
+    Chat,
+    /// REPL 画布：`repl` 工具的 code / 输出。
+    #[cfg(feature = "repl")]
+    Repl,
+}
+
+impl Tab {
+    /// 视图环（`← / →` 与状态栏都按这个顺序走）。
+    pub const ALL: &'static [Tab] = {
+        #[cfg(feature = "repl")]
+        {
+            &[Tab::Chat, Tab::Repl]
+        }
+        #[cfg(not(feature = "repl"))]
+        {
+            &[Tab::Chat]
+        }
+    };
+
+    /// 状态栏上显示的名字：**一个字符**（`c` = 对话、`r` = REPL 画布）。
+    ///
+    /// 两档邻着显示成 `cr`，靠强调色 + 粗体区分当前那一档——一个字符就够认，省出状态栏宽度。
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Chat => "c",
+            #[cfg(feature = "repl")]
+            Tab::Repl => "r",
+        }
+    }
+}
 
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
@@ -73,6 +110,9 @@ pub enum UiEvent {
     Balance(Result<crate::llm::Balance, LlmError>),
     /// 进程级告警（压缩 / 图片…，见 `crate::log`）：**不能写 stderr**，进消息流
     Notice(String),
+    /// 扩展的 UI 消息（`ui.*`，见 `crate::ui`）：tab / 状态段 / 对话框。
+    Ui(crate::ui::UiMsg),
+    /// 状态栏的具名段已并入 `UiEvent::Ui(crate::ui::UiMsg::Status)` —— 它们走同一条出口。
     /// 进度（重试次数…）：进消息流，同 `key` 的**就地更新同一个块**（不再一行一条）
     Retry {
         key: String,
@@ -95,6 +135,27 @@ const TOAST_TTL: Duration = Duration::from_secs(3);
 /// 真正的失效信号是「回合 / `!cmd` 结束」（那时可能刚写过文件），这个是兑底：外部
 /// （编辑器、别的进程）改了文件也能自己好。
 const FILE_INDEX_TTL: Duration = Duration::from_secs(60);
+
+/// 一个扩展 tab（`ui.tab-*` 推来的）：只存**宿主缓存的行**，排版归 App。
+struct ExtTab {
+    /// 状态栏上的短标记（扩展给的，≤2 字符）。
+    label: String,
+    /// 全量行（**整份替换**，不是增量）。
+    lines: Vec<crate::ui::TabLine>,
+}
+
+/// 一个**等用户回答**的问题（`ui.select` / `confirm` / `input`）。
+///
+/// `reply` 是 guest 那一侧的阻塞通道：答了（或者取消 / App 退出）就给它一条结果；
+/// **丢了它** = guest 拿到 `Err("界面没了")` —— 所以任何“从队列里移走”的路径都要发一条。
+struct Asking {
+    ask: crate::ui::Ask,
+    reply: std::sync::mpsc::Sender<crate::ui::AskAnswer>,
+    /// `select` / `confirm` 的高亮下标（`options` 为空时无意义）。
+    index: usize,
+    /// 文本输入的缓冲（`input` 用；单行，不走主编辑框的 `TextArea`）。
+    buffer: String,
+}
 
 /// 右下角浮出来的临时提示：
 /// 不占消息流、到点自消，用来报「刚发生了件小事」（复制了几字符…）。
@@ -211,6 +272,20 @@ pub struct App {
     /// 索引以哪个目录为根（= 进程 cwd，与 `read` 解析相对路径的口径一致）
     index_root: PathBuf,
     /// 补全面板的高亮下标
+    /// 状态栏的**具名段**（`ui.status` 推进来的；键带扩展名做命名空间）。
+    status_extra: std::collections::BTreeMap<String, String>,
+    /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
+    ext_tabs: std::collections::BTreeMap<String, ExtTab>,
+    /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
+    asks: std::collections::VecDeque<Asking>,
+    /// 当前显示的扩展 tab（`Some` 时压过 `tab` 的 body 渲染）。
+    active_ext: Option<String>,
+    /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
+    ///
+    /// 从 `SessionState` 那个槽里取（`Session::attach_routes` 已经装好），所以**不需要
+    /// 会话锁**：回合跑着的时候按键也能进 guest。
+    #[cfg(feature = "wasm")]
+    wasm_ext: Option<std::sync::Arc<crate::wasm::WasmExtensions>>,
     palette_index: usize,
     /// 面板被 `Esc` 临时收起（输入一变自动恢复）
     palette_hidden: bool,
@@ -228,6 +303,7 @@ pub struct App {
     /// 当前顶层视图（`←` / `→` 切，`/repl` 进、`Esc` 回）。
     tab: Tab,
     /// REPL 画布：`repl` 工具的 code / 输出（与消息流**并行**维护一份）。
+    #[cfg(feature = "repl")]
     repl: Repl,
     /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Session::aturn`）
     max_steps: Option<usize>,
@@ -250,8 +326,14 @@ impl App {
         session: Session,
         max_steps: Option<usize>,
         stream: Option<bool>,
-        picker: Picker,
     ) -> (Self, UnboundedReceiver<UiEvent>) {
+        // 扩展的按键拦截要在**输入路径**上用它，所以先抓住实例句柄（它住 `SessionState` 的槽里，
+        // 不需要会话锁）。
+        #[cfg(feature = "wasm")]
+        let wasm_ext: Option<std::sync::Arc<crate::wasm::WasmExtensions>> = session
+            .state
+            .get_or_init(crate::wasm::WasmExtensions::default)
+            .into();
         let (tx, rx) = unbounded_channel();
         // 把会话事件接进 UI 主循环：监听者只往 channel 一丢（不阻塞回合）。
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
@@ -276,8 +358,13 @@ impl App {
         // （画布的图靠 `state.repl.images` 认回来，见 `Repl::from_messages`。）
         let history = session.history();
         let cells = Cell::from_messages(&history);
-        let images = session.state.tool_states().canvas_images("repl");
-        let repl = Repl::from_messages(&history, &images).with_picker(picker);
+        // 画布只在开了 `repl` feature 的构建里存在（工具都没有，视图也就没有）。
+        // 终端图像能力也是它的：探针在这里顺手做了（不读 stdin，见 `pick_terminal_protocol`）。
+        #[cfg(feature = "repl")]
+        let repl = {
+            let images = session.state.tool_states().canvas_images("repl");
+            Repl::from_messages(&history, &images).with_picker(super::pick_terminal_protocol())
+        };
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
         let pending_turn = session.has_pending_turn();
@@ -332,12 +419,19 @@ impl App {
             index_built: None,
             index_trunc_warned: false,
             index_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            status_extra: std::collections::BTreeMap::new(),
+            ext_tabs: std::collections::BTreeMap::new(),
+            asks: std::collections::VecDeque::new(),
+            active_ext: None,
+            #[cfg(feature = "wasm")]
+            wasm_ext: wasm_ext.clone(),
             palette_index: 0,
             palette_hidden: false,
             last_input: String::new(),
             balance: None,
             balance_supported: false,
             tab: Tab::Chat,
+            #[cfg(feature = "repl")]
             repl,
             max_steps,
             stream,
@@ -372,6 +466,9 @@ impl App {
                 tx.send(event).is_ok()
             })
         };
+        // 扩展的 UI（tab / 状态段 / 对话框）：第二条出口（结构化消息，见 `crate::ui`）。
+        let ui_tx = self.tx.clone();
+        let _ui_guard = crate::ui::install(move |msg| ui_tx.send(UiEvent::Ui(msg)).is_ok());
         let mut events = EventStream::new();
         let mut ticker = tokio::time::interval(TICK);
         // ⚠ 默认是 `Burst`：帧耗时超过 `TICK` 会积压 tick，之后每轮 `tick()` 立刻就绪 → 循环
@@ -570,6 +667,7 @@ impl App {
     /// 不按 thumb 尺寸做精确抓取（拖动时会“跳”到线性位置）——第一版够用，也不会因为
     /// thumb 长度变化而抖。
     fn scrollbar_jump(&mut self, row: u16) {
+        #[cfg(feature = "repl")]
         if self.tab == Tab::Repl {
             // 画布那份：`Repl` 自己按上一帧的行数/高度换算（画布视图下 `self.body` 是空的）
             self.repl
@@ -675,6 +773,45 @@ impl App {
         (!text.is_empty()).then_some(text)
     }
 
+    /// 画 REPL 画布：返回 `true` = 这一帧正文区归它。
+    ///
+    /// 没开 `repl` feature 时这个构建里根本没有画布 —— 返回 `false`，正文区自然落到消息流。
+    #[cfg(feature = "repl")]
+    fn draw_repl_canvas(&mut self, frame: &mut Frame, body: Rect) -> bool {
+        if self.tab != Tab::Repl {
+            return false;
+        }
+        // 画布：正文区整块归它（消息流这一帧不排版）；右缘照样**固定**留 1 列给它自己的
+        // 滚动条（画布也折行、也吃 `width`，同样不能「有溢出才留」）。
+        self.body = Rect::default();
+        self.scroll_top = 0;
+        let bar_w = u16::from(body.width > 2);
+        self.bar = Rect {
+            x: body.right() - bar_w,
+            width: bar_w,
+            ..body
+        };
+        let body = Rect {
+            width: body.width - bar_w,
+            ..body
+        };
+        self.repl.render(frame, body, &self.palette);
+        // 画布自己那份滚动条（行数/偏移都是它上一帧排版的记账）
+        self.render_scrollbar(
+            frame,
+            self.bar,
+            self.repl.total(),
+            self.repl.top(),
+            body.height,
+        );
+        true
+    }
+
+    #[cfg(not(feature = "repl"))]
+    fn draw_repl_canvas(&mut self, _frame: &mut Frame, _body: Rect) -> bool {
+        false
+    }
+
     /// 画当前视图的滚动条：**只有真的溢出才画**（否则 thumb 会铺满整条轨道，像块实心的）。
     ///
     /// 轨道那一列宽度是**固定**留出来的（见 `render`），画不画都不影响排版 —— 消息流与 REPL 画布
@@ -744,6 +881,22 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        // 有对话框在等回答：**键盘全部归它**（模态）。放在最前面：连扩展的按键拦截也轮不到
+        // （用户正在回答问题，不该被 `on-key` 抢）。
+        if !self.asks.is_empty() {
+            self.on_ask_key(key);
+            return;
+        }
+        // 扩展先看（"扩展优先于内置"），但**停止/退出通道永不经过 guest**（见 `ext_consumes_key`）。
+        if self.ext_consumes_key(&key) {
+            return;
+        }
+        // REPL 画布自己的键（`Alt+↑↓` / `PgUp`/`PgDn` 滚的是画布）。语义住在 `Repl::on_key`，
+        // 这里只转发：少一个“这个键在两个视图里意思不同”的分叉点。
+        #[cfg(feature = "repl")]
+        if self.tab == Tab::Repl && self.repl.on_key(&key) {
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -761,16 +914,12 @@ impl App {
             (KeyCode::Enter, _, true) | (KeyCode::Char('j'), true, _) => self.input.newline(),
             (KeyCode::Enter, _, false) => self.submit(),
             // Alt+↑/↓：不依赖鼠标的滚动（终端不上报鼠标事件时用：OHOS 模拟器 / 某些
-            // Windows 控制台）。步长与滚轮一致（3 行）；REPL 画布里滚画布。
+            // Windows 控制台）。步长与滚轮一致（3 行）。
             // 正 = 往历史更早处（同 [`Self::scroll`] 的口径）：↑ 看更早、↓ 回底部。
-            (KeyCode::Up, ..) if alt && self.tab == Tab::Repl => self.repl.scroll(3),
-            (KeyCode::Down, ..) if alt && self.tab == Tab::Repl => self.repl.scroll(-3),
             (KeyCode::Up, ..) if alt => self.scroll(3),
             (KeyCode::Down, ..) if alt => self.scroll(-3),
-            // PgUp/PgDn：在 REPL 画布里滚画布，其余滚消息流。**PgUp = 看更早**（正），
-            // 与滚轮 / Alt+↑ 同向；以前这里写成 `-8`，按 PgUp 反而往底部跑（已修）。
-            (KeyCode::PageUp, ..) if self.tab == Tab::Repl => self.repl.scroll(8),
-            (KeyCode::PageDown, ..) if self.tab == Tab::Repl => self.repl.scroll(-8),
+            // PgUp/PgDn：滚消息流。**PgUp = 看更早**（正），与滚轮 / Alt+↑ 同向；
+            // 以前这里写成 `-8`，按 PgUp 反而往底部跑（已修）。
             (KeyCode::PageUp, ..) => self.scroll(8),
             (KeyCode::PageDown, ..) => self.scroll(-8),
             // 补全面板开着时：Tab 接受候选、↑/↓ 切候选
@@ -827,6 +976,7 @@ impl App {
                 Err(_) => self.balance_supported = false,
             },
             UiEvent::Notice(text) => self.push_notice(&text),
+            UiEvent::Ui(msg) => self.on_ui(msg),
             UiEvent::Retry { key, text } => self.push_retry(&key, &text),
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
@@ -859,6 +1009,7 @@ impl App {
                     since: Instant::now(),
                 };
                 // REPL 画布并行记一份（消息流里仍留一行摘要）
+                #[cfg(feature = "repl")]
                 self.repl.on_tool_call(&name, &arguments);
                 self.cells.push(Cell::Tool {
                     name,
@@ -871,12 +1022,15 @@ impl App {
             UiEvent::Turn(TurnEvent::ToolResult {
                 name,
                 text,
+                // 只有 REPL 画布要图（它自己选哪张显示；消息流不看）
+                #[cfg(feature = "repl")]
                 images,
                 status,
                 ..
             }) => {
                 // 结局是结构化的（`Status`）→ 直接映射成界面状态（不嗅文本）
                 let status = pane::tool_status_flagged(status);
+                #[cfg(feature = "repl")]
                 self.repl.on_tool_result(&name, &text, status, &images);
                 Cell::finish_tool(&mut self.cells, &name, status, &text);
                 self.activity = Activity::Tool {
@@ -908,6 +1062,9 @@ impl App {
             UiEvent::TurnDone(result, snapshot) => {
                 self.settle_retry();
                 self.settle_thought();
+                // 回合结束 = 不再有工具在跑 → 还挂着的对话框不会有人来收了，全部回 `Err`
+                // （否则那个 guest 会一直阻塞在 `ask` 里，等到 100ms 那一片才发现取消）。
+                self.cancel_asks(crate::ui::CANCELLED);
                 self.busy = false;
                 self.activity = Activity::Idle;
                 // 回合里可能刚写过 / 删过文件（`writ` / `edit` / `bash`）→ 下次用到 `@` 时重建
@@ -1076,7 +1233,9 @@ impl App {
                 });
             }
             "cd" => self.change_dir(arg),
+            #[cfg(feature = "repl")]
             "repl" => self.tab = Tab::Repl,
+            "tab" => self.switch_ext_tab(arg.trim()),
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
                 self.pending = status::Pending::None;
@@ -1091,6 +1250,7 @@ impl App {
             }
             "reset" => {
                 self.cells.clear();
+                #[cfg(feature = "repl")]
                 self.repl.clear();
                 self.scroll_from_bottom = 0;
                 self.pending = status::Pending::None; // 历史都清了，没东西可接
@@ -1323,8 +1483,98 @@ impl App {
         self.needs_draw = true;
     }
 
+    // ---------------------------------------------------------------- 对话框（ui.select / confirm / input）
+
+    /// 有对话框时的键盘处理（**模态**：其余按键一律不理）。
+    ///
+    /// `Ctrl+C` 的语义按讨论过的那一条：**先撤掉所有问题 + 停回合，不退出进程**
+    /// （连按两次才退 —— 问题撤完之后下一下就落到 `on_key` 的退出分支了）。
+    fn on_ask_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match (key.code, ctrl) {
+            (KeyCode::Char('c'), true) => {
+                self.cancel_asks(crate::ui::CANCELLED);
+                if self.busy {
+                    self.request_stop();
+                }
+            }
+            // 只取消**当前**那一个，接着弹下一个（想全推掉就继续按）。
+            (KeyCode::Esc, _) => self.finish_ask(crate::ui::AskAnswer::Cancelled(
+                crate::ui::CANCELLED.to_string(),
+            )),
+            (KeyCode::Enter, _) => {
+                let Some(a) = self.asks.front() else { return };
+                let answer = if a.ask.options.is_empty() {
+                    // 空串也照发：要不要允许空串是 guest 的事（它可以自己再问一遍）。
+                    a.buffer.clone()
+                } else {
+                    let index = a.index.min(a.ask.options.len() - 1);
+                    a.ask.options[index].value.clone()
+                };
+                self.finish_ask(crate::ui::AskAnswer::Value(answer));
+            }
+            (KeyCode::Up, _) => self.ask_move(-1),
+            (KeyCode::Down, _) => self.ask_move(1),
+            // 文本输入（单行）：不重用主编辑框那个 `TextArea`（那样得存取草稿，边界一堆）。
+            (KeyCode::Char(c), false) => {
+                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.options.is_empty()) {
+                    a.buffer.push(c);
+                    self.needs_draw = true;
+                }
+            }
+            (KeyCode::Backspace, _) => {
+                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.options.is_empty()) {
+                    a.buffer.pop();
+                    self.needs_draw = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `↑`/`↓`：在选项里移动高亮（文本输入时无意义）。
+    fn ask_move(&mut self, delta: i32) {
+        let Some(a) = self.asks.front_mut() else {
+            return;
+        };
+        let len = a.ask.options.len();
+        if len == 0 {
+            return;
+        }
+        a.index = (a.index as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.needs_draw = true;
+    }
+
+    /// 回答**队首**那一个，然后把下一个（如果有）顶上来。
+    ///
+    /// `reply` 被 `pop` 出来的是唯一的所有者：发了就发了；如果 `send` 失败（guest 已经因
+    /// 取消 / 超时溜走）也不报错 —— 它那边已经拿到 `Err` 了。
+    fn finish_ask(&mut self, answer: crate::ui::AskAnswer) {
+        if let Some(a) = self.asks.pop_front() {
+            let _ = a.reply.send(answer);
+            self.needs_draw = true;
+        }
+    }
+
+    /// 把所有在等的问题一次性撤掉（`Ctrl+C` / 回合结束 / 退出）。
+    fn cancel_asks(&mut self, reason: &str) {
+        while let Some(a) = self.asks.pop_front() {
+            let _ = a
+                .reply
+                .send(crate::ui::AskAnswer::Cancelled(reason.to_string()));
+        }
+        self.needs_draw = true;
+    }
+
+    /// `Esc`（对话视图）：按优先级依次收选区 / 面板 / 停回合 / 清输入。
     fn on_escape(&mut self) {
+        // 在扩展 tab 里：`Esc` 先退出那个 tab（与 REPL 画布同一口径）
+        if self.active_ext.is_some() {
+            self.show_chat();
+            return;
+        }
         // 在 REPL 画布里：`Esc` 就是「返回对话」（其余 Esc 语义留给对话视图）
+        #[cfg(feature = "repl")]
         if self.tab == Tab::Repl {
             self.tab = Tab::Chat;
             return;
@@ -1359,12 +1609,226 @@ impl App {
         self.push_notice("已请求停止…");
     }
 
-    /// 切视图：`delta` 负 = 往左、正 = 往右（只有两个 tab，两端夹住）。
+    /// 切视图：`delta` 负 = 往左、正 = 往右（两端夹住）。
+    ///
+    /// 环的内容是 [`Tab::ALL`]（没开 `repl` 时里面只有对话）。
     fn switch_tab(&mut self, delta: i32) {
-        const TABS: [Tab; 2] = [Tab::Chat, Tab::Repl];
-        let current = TABS.iter().position(|t| *t == self.tab).unwrap_or(0) as i32;
-        let next = (current + delta).clamp(0, TABS.len() as i32 - 1) as usize;
-        self.tab = TABS[next];
+        let tabs = Tab::ALL;
+        let current = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, tabs.len() as i32 - 1) as usize;
+        self.tab = tabs[next];
+    }
+
+    // ---------------------------------------------------------------- 扩展按键
+
+    /// 这个键要不要被扩展吞掉？**护栏 + 只喂快捷键**。
+    ///
+    /// 护栏（永不进 guest）：`ctrl+c`（退出）、`ctrl+d`（退出）、`esc`（收面板 / 停回合）——
+    /// 它们是用户唯一的停止通道，扩展吞掉就等于 TUI 死锁。
+    ///
+    /// 只喂「可能是快捷键」的：带 `ctrl` / `alt` 的组合、`F1..F12`。普通打字、方向键、
+    /// 退格都不喂 —— 打字路径一帧都别多走。
+    #[cfg(feature = "wasm")]
+    fn ext_consumes_key(&self, key: &KeyEvent) -> bool {
+        let Some(input) = hotkey_input(key) else {
+            return false;
+        };
+        match &self.wasm_ext {
+            Some(ext) => ext.on_key(&input),
+            None => false,
+        }
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    fn ext_consumes_key(&self, _key: &KeyEvent) -> bool {
+        false
+    }
+
+    // ---------------------------------------------------------------- 扩展 tab（ui.tab-*）
+
+    /// 扩展推来的一条 UI 消息（`crate::ui`）。
+    ///
+    /// **只改缓存**：真正排版在 `render` 里做（App 每帧从自己这份缓存画，永不回调 guest）。
+    /// 唯一的例外是 `Ask`：它要等用户回答，所以进**模态队列**（一次只显示一个）。
+    fn on_ui(&mut self, msg: crate::ui::UiMsg) {
+        use crate::ui::UiMsg;
+        match msg {
+            UiMsg::TabOpen { key, label } => {
+                self.ext_tabs
+                    .entry(key)
+                    .or_insert_with(|| ExtTab {
+                        label: label.clone(),
+                        lines: Vec::new(),
+                    })
+                    .label = label.clone();
+            }
+            UiMsg::TabPush { key, lines } => {
+                // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
+                let label = key
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or("?")
+                    .chars()
+                    .take(2)
+                    .collect();
+                self.ext_tabs
+                    .entry(key)
+                    .or_insert_with(|| ExtTab {
+                        label,
+                        lines: Vec::new(),
+                    })
+                    .lines = lines;
+            }
+            UiMsg::TabFocus { key } => self.show_ext_tab(&key),
+            UiMsg::TabClose { key } => {
+                self.ext_tabs.remove(&key);
+                if self.active_ext.as_deref() == Some(key.as_str()) {
+                    self.show_chat();
+                }
+            }
+            UiMsg::Status { key, text } => {
+                if text.is_empty() {
+                    self.status_extra.remove(&key);
+                } else {
+                    self.status_extra.insert(key, text);
+                }
+            }
+            // 模态队列：**不拒绝**后到的（并行批次里两个工具都问是合法的）——
+            // 一次只显示队首，答完自然弹下一个。队列长度天然有界：guest 在 `ask` 里是阻塞的，
+            // 一个 guest 同一时刻最多贡献一个问题，而跨回合不会叠（下一轮要等整批结果）。
+            UiMsg::Ask { ask, reply } => self.asks.push_back(Asking {
+                ask,
+                reply,
+                index: 0,
+                buffer: String::new(),
+            }),
+        }
+    }
+
+    /// `/tab`：无参 = 列出所有扩展 tab；`off` = 回对话；否则按 key 或 label 切过去。
+    fn switch_ext_tab(&mut self, arg: &str) {
+        if arg == "off" {
+            self.show_chat();
+            return;
+        }
+        if arg.is_empty() {
+            if self.ext_tabs.is_empty() {
+                crate::log::warn("/tab：现在没有扩展 tab");
+                return;
+            }
+            let list: Vec<String> = self
+                .ext_tabs
+                .iter()
+                .map(|(k, t)| format!("{}（{}）", k, t.label))
+                .collect();
+            crate::log::warn(format!("/tab：{}", list.join(" · ")));
+            return;
+        }
+        // 先按完整 key，再按 label（后者对用户更友好）
+        let hit = self
+            .ext_tabs
+            .keys()
+            .find(|k| k.as_str() == arg || k.ends_with(&format!(":{arg}")))
+            .cloned()
+            .or_else(|| {
+                self.ext_tabs
+                    .iter()
+                    .find(|(_, t)| t.label == arg)
+                    .map(|(k, _)| k.clone())
+            });
+        match hit {
+            Some(key) => self.show_ext_tab(&key),
+            None => crate::log::warn(format!("/tab：没有 `{arg}` 这个 tab")),
+        }
+    }
+
+    fn show_ext_tab(&mut self, key: &str) {
+        if !self.ext_tabs.contains_key(key) {
+            crate::log::warn(format!("/tab：没有 `{key}` 这个 tab"));
+            return;
+        }
+        self.active_ext = Some(key.to_string());
+        // 状态栏上给一眼：`[label]` 拼在名字后面（与扩展自己用的具名段同一机制）
+        let label = self.ext_tabs[key].label.clone();
+        self.status_extra
+            .insert("ui:tab".to_string(), format!("[{label}]"));
+    }
+
+    fn show_chat(&mut self) {
+        self.active_ext = None;
+        self.tab = Tab::Chat;
+        self.status_extra.remove("ui:tab");
+    }
+
+    // ---------------------------------------------------------------- 对话框渲染
+
+    /// 对话框的面板（占的就是 palette 那一格：输入框上方）。
+    ///
+    /// 形状（与 `palette::panel_lines` 同一套视觉）：
+    ///
+    /// ```text
+    ///   computer_use 问：允许执行这条命令？
+    ///   只会删构建产物
+    ///
+    /// ▸  允许             只这一次
+    ///    拒绝
+    ///
+    /// ↑↓ 选择 · Enter 确认 · Esc 取消
+    /// ```
+    fn ask_panel_lines(&self) -> Vec<Line<'static>> {
+        let Some(a) = self.asks.front() else {
+            return Vec::new();
+        };
+        let accent = Style::default()
+            .fg(self.palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let mut out: Vec<Line<'static>> = Vec::new();
+        // 标题带序号：让用户知道后面还有几个（模态队列）。
+        let seq = match self.asks.len() {
+            0 | 1 => String::new(),
+            n => format!(" (1/{n})"),
+        };
+        out.push(Line::from(vec![
+            Span::styled("  ".to_string(), accent),
+            Span::styled(format!("{} 问：", a.ask.owner), accent),
+            Span::styled(format!("{}{seq}", a.ask.prompt), Style::default()),
+        ]));
+        if let Some(detail) = &a.ask.detail {
+            out.push(Line::from(Span::styled(
+                format!("  {detail}"),
+                self.palette.style_muted(),
+            )));
+        }
+        if a.ask.options.is_empty() {
+            // 文本输入：`secret` 只改**显示**（值照常交给 guest）。
+            let shown = if a.ask.secret {
+                "*".repeat(a.buffer.chars().count())
+            } else {
+                a.buffer.clone()
+            };
+            out.push(Line::from(vec![
+                Span::styled("  ".to_string(), Style::default()),
+                Span::styled(shown, Style::default()),
+                Span::styled("▏", accent),
+            ]));
+            out.push(Line::from(Span::styled(
+                "  Enter 确认 · Esc 取消".to_string(),
+                self.palette.style_faint(),
+            )));
+        } else {
+            let items: Vec<(String, String)> = a
+                .ask
+                .options
+                .iter()
+                .map(|o| (o.label.clone(), o.description.clone().unwrap_or_default()))
+                .collect();
+            out.extend(palette::panel_lines(&items, a.index, &self.palette));
+            out.push(Line::from(Span::styled(
+                "  ↑↓ 选择 · Enter 确认 · Esc 取消".to_string(),
+                self.palette.style_faint(),
+            )));
+        }
+        out
     }
 
     // ---------------------------------------------------------------- 补全
@@ -1567,21 +2031,20 @@ impl App {
     /// 写「没什么可滚的就给消息流」是因为光标很容易停在输入框上：那时滚轮应该照旧翻对话，
     /// 否则输入框会变成一块“死区”。
     fn wheel(&mut self, mouse: MouseEvent, delta: i32) {
-        // 滚轮悬在画布的**图上** → 缩放那张图（不是滚画布）。图浮层是压在文本上的浮层，
-        // 命中靠 `Repl` 上一帧记下的矩形（零矩形 = 没图 → 不会误命中）；其余地方照旧滚。
-        if self.tab == Tab::Repl && inside(self.repl.image_area(), mouse.column, mouse.row) {
-            self.repl.zoom(-delta); // `ScrollUp`（-3）= 放大
-            return;
-        }
+        // 悬在**输入框**上：滚输入框（两个视图一致）—— 否则输入框会变成一块“死区”。
         if self.surface_at(mouse.column, mouse.row) == Some(Surface::Input)
             && self.input.overflows()
         {
             self.input.wheel(mouse);
-        } else if self.tab == Tab::Repl {
-            self.repl.scroll(delta);
-        } else {
-            self.scroll(delta);
+            return;
         }
+        // 正文区：画布 / 消息流各自滚。画布上悬着图浮层时滚轮 = 缩放（它自己的事）。
+        #[cfg(feature = "repl")]
+        if self.tab == Tab::Repl {
+            self.repl.wheel(mouse.column, mouse.row, delta);
+            return;
+        }
+        self.scroll(delta);
     }
 
     /// 滚历史：`delta` 加到 `scroll_from_bottom`（离底行数）上——**正 = 往更早处滚、负 = 往底滚**。
@@ -1659,7 +2122,9 @@ impl App {
         } else {
             self.palette_index.min(matches.len() - 1)
         };
-        let panel = if self.palette_hidden {
+        let panel = if !self.asks.is_empty() {
+            self.ask_panel_lines()
+        } else if self.palette_hidden {
             Vec::new()
         } else {
             palette::panel_lines(&matches, self.palette_index, &self.palette)
@@ -1679,30 +2144,32 @@ impl App {
         .areas(area);
 
         let now = Instant::now();
-        if self.tab == Tab::Repl {
-            // REPL 画布：正文区整块归它（消息流这一帧不排版）；右缘照样**固定**留 1 列给它自己的
-            // 滚动条（画布也折行、也吃 `width`，同样不能「有溢出才留」）。
+        if let Some(key) = self.active_ext.clone() {
+            // 扩展 tab：正文区整块归它。**只用宿主缓存的行**（推模型），按可见高度取尾部，
+            // 折行/滚动留给 v2（`pane` 的折行是消息流的红线，v1 不另起一套，长行直接截断）。
             self.body = Rect::default();
             self.scroll_top = 0;
-            let bar_w = u16::from(body.width > 2);
-            self.bar = Rect {
-                x: body.right() - bar_w,
-                width: bar_w,
-                ..body
-            };
-            let body = Rect {
-                width: body.width - bar_w,
-                ..body
-            };
-            self.repl.render(frame, body, &self.palette);
-            // 画布自己那份滚动条（行数/偏移都是它上一帧排版的记账）
-            self.render_scrollbar(
-                frame,
-                self.bar,
-                self.repl.total(),
-                self.repl.top(),
-                body.height,
-            );
+            self.bar = Rect::default();
+            if let Some(tab) = self.ext_tabs.get(&key) {
+                let height = body.height as usize;
+                let start = tab.lines.len().saturating_sub(height);
+                let lines: Vec<Line<'static>> = tab.lines[start..]
+                    .iter()
+                    .map(|l| {
+                        let style = match l.style {
+                            1 => self.palette.style_muted(),
+                            2 => self.palette.style_emphasis(self.focused),
+                            3 => self.palette.style_error(),
+                            4 => self.palette.style_error(),
+                            _ => Style::default(),
+                        };
+                        Line::from(Span::styled(l.text.clone(), style))
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(lines), body);
+            }
+        } else if self.draw_repl_canvas(frame, body) {
+            // 画布那一帧已经画完了（`false` = 这个视图不归画布，落到下面的消息流）
         } else {
             // 消息流右缘留 1 列给滚动条（**固定**留：折行宽度与 markdown 缓存键都吃 `width`，
             // 若「有溢出才留」，跨过阈值那一下会换宽度 → 整段重排 + 缓存全失效）。
@@ -1751,14 +2218,23 @@ impl App {
         if !panel.is_empty() {
             frame.render_widget(Paragraph::new(panel), palette_area);
         }
+        let asking = !self.asks.is_empty();
         self.input.set_placeholder(
-            status::hint_text(self.busy, self.tab, self.pending),
+            if asking {
+                "先回答上面的问题（Esc 取消）"
+            } else {
+                status::hint_text(self.busy, self.tab, self.pending)
+            },
             self.palette.style_faint(),
         );
-        self.input.render(frame, input, &self.palette, self.focused);
-        // 插入符的屏幕位置（上面 `render` 里刚更新过 `rect` / `scroll_top`）：`run` 每帧拿它去
-        // 摆终端光标，好让输入法的候选框跟在输入框的光标上（见 [`App::run`]）。
-        self.caret = self.input.caret_position();
+        self.input
+            .render(frame, input, &self.palette, self.focused && !asking);
+        // 插入符只在主输入框有焦点时摆：对话框开着时光标不该在输入框里闪。
+        self.caret = if asking {
+            None
+        } else {
+            self.input.caret_position()
+        };
         // 状态栏：整个界面唯一一处常驻 chrome，放最下方（避开消息流的第一眼位置）
         frame.render_widget(
             Paragraph::new(status::status_line(
@@ -1771,6 +2247,7 @@ impl App {
                 self.balance.as_deref(),
                 self.focused,
                 self.tab,
+                &self.status_extra,
             )),
             status_row,
         );
@@ -1843,9 +2320,16 @@ async fn exec_shell(cmd: &str, cancel: &Cancel) -> (Status, String) {
         Err(e) => return (Status::Fail, format!("启动失败: {e}")),
     };
     match crate::tools::collect(child, None, Some(cancel.clone())).await {
-        Ok(crate::tools::Ended::Done { output, code }) => {
+        Ok(crate::tools::Ended::Done {
+            stdout,
+            stderr,
+            code,
+        }) => {
             let status = if code == 0 { Status::Ok } else { Status::Fail };
-            (status, output.trim_end_matches('\n').to_string())
+            // shell 的 stderr 已经 `dup2` 进 stdout（这份通常空），真有时也拼在尾巴上
+            let mut out = stdout;
+            out.push_str(&stderr);
+            (status, out.trim_end_matches('\n').to_string())
         }
         // `!cmd` 不设超时（用户手跑的命令可能很久），这一支只做保底
         Ok(crate::tools::Ended::TimedOut { output, secs }) => {
@@ -2006,6 +2490,56 @@ impl Snapshot {
     }
 }
 
+/// crossterm 的按键 → 给扩展的中立形状。**返回 `None` 就表示「不喂给扩展」**：
+///
+/// - 护栏三类（`ctrl+c` / `ctrl+d` / `esc`）—— 用户的停止/退出通道；
+/// - 普通打字（无修饰的字符）、方向键 / 退格 / 删除等编辑键 —— 它们是输入框的地盘。
+///
+/// 只放行「可能是快捷键」的：带 ctrl/alt 的组合、`F1..F12`。
+#[cfg(feature = "wasm")]
+fn hotkey_input(key: &KeyEvent) -> Option<crate::wasm::KeyInput> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // 护栏：这三类永不进 guest。
+    if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
+        return None;
+    }
+    if matches!(key.code, KeyCode::Esc) {
+        return None;
+    }
+
+    let code = match key.code {
+        KeyCode::Char(c) => format!("char:{c}"),
+        KeyCode::F(n) => format!("f{n}"),
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => "back-tab".to_string(),
+        KeyCode::Backspace => "backspace".to_string(),
+        KeyCode::Delete => "delete".to_string(),
+        KeyCode::Insert => "insert".to_string(),
+        KeyCode::Home => "home".to_string(),
+        KeyCode::End => "end".to_string(),
+        KeyCode::PageUp => "page-up".to_string(),
+        KeyCode::PageDown => "page-down".to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        _ => return None,
+    };
+
+    // 只喂「像快捷键」的：带修饰键，或 F 键。
+    let hotkey_ish = ctrl || alt || matches!(key.code, KeyCode::F(_));
+    hotkey_ish.then_some(crate::wasm::KeyInput {
+        code,
+        ctrl,
+        alt,
+        shift,
+    })
+}
+
 /// 粘贴文本里的换行统一成 `\n`（bracketed paste 里可能是 CRLF；孤立 `\r` 当换行）。
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
@@ -2023,6 +2557,7 @@ mod tests {
     /// 这里只钉「历史没被污染」；那节本身的重拼在 `session::tests` 里钉。
     #[test]
     fn cd_switches_working_dir_and_announces_it() {
+        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
         // cwd 与 `PIE_HOME` 都是进程级的 → 与其它环境类用例共用锁，收尾原样恢复
         let _g = crate::config::ENV_LOCK
             .lock()
@@ -2091,9 +2626,11 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
         assert_eq!(app.tab, Tab::Chat, "输入非空时不切视图");
 
-        // 输入为空：→ 去画布、← 回对话
+        // 输入为空：→ 去画布、← 回对话（没开 `repl` 时环里只有对话一档 → 不动）
         app.input.set_text("");
         app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.tab, Tab::ALL[Tab::ALL.len() - 1]);
+        #[cfg(feature = "repl")]
         assert_eq!(app.tab, Tab::Repl);
         app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert_eq!(app.tab, Tab::Chat);
@@ -2105,6 +2642,7 @@ mod tests {
 
     /// `/repl` 进画布、`Esc` 回对话（`Esc` 在画布里优先于其它 Esc 语义）。
     #[test]
+    #[cfg(feature = "repl")]
     fn slash_repl_opens_the_canvas_and_esc_returns() {
         let mut app = test_app();
         app.input.set_text("/repl");
@@ -2117,6 +2655,7 @@ mod tests {
 
     /// 只有 `repl` 的调用/结果进画布；消息流里那行摘要照旧保留。
     #[test]
+    #[cfg(feature = "repl")]
     fn repl_calls_land_in_the_canvas_and_other_tools_do_not() {
         let mut app = test_app();
         let call = |name: &str, args: &str| {
@@ -2159,6 +2698,7 @@ mod tests {
     ///
     /// 宽字符在 buffer 里占两格、第二格是空白 → 拼出来会多空格，所以用 `squash` 比。
     #[test]
+    #[cfg(feature = "repl")]
     fn empty_canvas_shows_a_hint() {
         let mut app = test_app();
         app.tab = Tab::Repl;
@@ -2189,13 +2729,7 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        // 用例里不探终端：`halfblocks` 那一档永远可用（也不会去读写 stdin）
-        App::new(
-            Session::ephemeral(&config, llm, tools),
-            None,
-            None,
-            Picker::halfblocks(),
-        )
+        App::new(Session::ephemeral(&config, llm, tools), None, None)
     }
 
     /// 同上，但会话是**落盘**的（`/clear` / 压缩这类要目录的命令用；临时会话会直接报错）。
@@ -2206,16 +2740,258 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        App::new(
-            Session::new(&config, None, llm, tools),
-            None,
-            None,
-            Picker::halfblocks(),
-        )
-        .0
+        App::new(Session::new(&config, None, llm, tools), None, None).0
     }
 
     /// 断言用：把空白全去掉再比（`TestBackend` buffer 里宽字符占了两格，拼出来带空格）。
+    /// 护栏 + 过滤：哪些键根本不喂给扩展。**这是「用户永远能停下」的唯一保障**。
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn hotkey_guard_blocks_stop_keys_and_plain_typing() {
+        use crossterm::event::KeyEvent;
+
+        let k = |code, m| KeyEvent::new(code, m);
+
+        // 护栏：ctrl+c / ctrl+d / esc 一律不喂（哪怕带别的修饰键）
+        assert!(hotkey_input(&k(KeyCode::Char('c'), KeyModifiers::CONTROL)).is_none());
+        assert!(hotkey_input(&k(KeyCode::Char('d'), KeyModifiers::CONTROL)).is_none());
+        assert!(hotkey_input(&k(KeyCode::Esc, KeyModifiers::NONE)).is_none());
+
+        // 普通打字 / 编辑键不喂（打字路径一帧都别多走）
+        assert!(hotkey_input(&k(KeyCode::Char('a'), KeyModifiers::NONE)).is_none());
+        assert!(hotkey_input(&k(KeyCode::Enter, KeyModifiers::NONE)).is_none());
+        assert!(hotkey_input(&k(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
+        assert!(hotkey_input(&k(KeyCode::Up, KeyModifiers::NONE)).is_none());
+
+        // 快捷键才喂：带 ctrl/alt 的组合、F 键
+        let t = hotkey_input(&k(KeyCode::Char('t'), KeyModifiers::CONTROL)).expect("ctrl+t 该喂");
+        assert_eq!(t.code, "char:t");
+        assert!(t.ctrl && !t.alt);
+        assert!(hotkey_input(&k(KeyCode::F(5), KeyModifiers::NONE)).is_some());
+    }
+
+    /// 扩展 tab（`ui.tab-*`）：推内容 → `/tab` 切过去 → 渲染出来 → `Esc` 回对话。
+    ///
+    /// sink 那条路（`ui::send` → `UiEvent::Ui`）另有 `ui` 的单测；
+    /// 这里直接喂 `on_ui`，钉的是 App 侧的缓存 / 切换 / 渲染 / Esc 语义。
+    #[test]
+    fn ext_tab_push_switch_render_and_escape() {
+        use crate::ui::{TabLine, UiMsg};
+
+        let mut app = test_app();
+        app.on_ui(UiMsg::TabOpen {
+            key: "ext:board".to_string(),
+            label: "B".to_string(),
+        });
+        app.on_ui(UiMsg::TabPush {
+            key: "ext:board".to_string(),
+            lines: vec![
+                TabLine {
+                    text: "扩展面板第一行".to_string(),
+                    style: 2,
+                },
+                TabLine {
+                    text: "第二行".to_string(),
+                    style: 0,
+                },
+            ],
+        });
+
+        // `/tab` 按 id 后缀切（用户不用记住 `ext:` 前缀）
+        app.switch_ext_tab("board");
+        assert_eq!(app.active_ext.as_deref(), Some("ext:board"));
+        let screen = app.render_to_string(80, 24);
+        assert!(squash(&screen).contains("扩展面板第一行"), "{screen}");
+
+        // 状态栏上该出现那个标记
+        assert_eq!(
+            app.status_extra.get("ui:tab").map(String::as_str),
+            Some("[B]")
+        );
+
+        // Esc 回对话，标记也摘掉
+        app.on_escape();
+        assert!(app.active_ext.is_none(), "Esc 应退出扩展 tab");
+        assert_eq!(app.tab, Tab::Chat);
+        assert!(!app.status_extra.contains_key("ui:tab"));
+    }
+
+    /// `TabClose` 关掉的正好是当前那个 → 也回对话（别停在一个不存在的 tab 上）。
+    #[test]
+    fn closing_the_active_ext_tab_falls_back_to_chat() {
+        use crate::ui::UiMsg;
+
+        let mut app = test_app();
+        app.on_ui(UiMsg::TabOpen {
+            key: "ext:x".to_string(),
+            label: "X".to_string(),
+        });
+        app.switch_ext_tab("x");
+        assert!(app.active_ext.is_some());
+        app.on_ui(UiMsg::TabClose {
+            key: "ext:x".to_string(),
+        });
+        assert!(app.active_ext.is_none());
+        assert!(app.ext_tabs.is_empty());
+    }
+
+    /// 造一个问题并往 App 里塞（返回回执的接收端，用来断言「guest 拿到了什么」）。
+    fn push_ask(
+        app: &mut App,
+        prompt: &str,
+        options: &[(&str, &str)],
+        secret: bool,
+    ) -> std::sync::mpsc::Receiver<crate::ui::AskAnswer> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.on_ui(crate::ui::UiMsg::Ask {
+            ask: crate::ui::Ask {
+                owner: "ext".to_string(),
+                prompt: prompt.to_string(),
+                detail: None,
+                options: options
+                    .iter()
+                    .map(|(value, label)| crate::ui::AskOption {
+                        value: (*value).to_string(),
+                        label: (*label).to_string(),
+                        description: None,
+                    })
+                    .collect(),
+                secret,
+            },
+            reply: tx,
+        });
+        rx
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// `ui.select`：面板画得出来、`↑↓` 改高亮、`Enter` 把 **value** 回给 guest。
+    #[test]
+    fn ask_select_renders_and_answers_with_the_value() {
+        let mut app = test_app();
+        let rx = push_ask(
+            &mut app,
+            "允许执行这条命令？",
+            &[("once", "允许"), ("no", "拒绝")],
+            false,
+        );
+
+        let screen = app.render_to_string(80, 24);
+        let flat = squash(&screen);
+        assert!(flat.contains("ext问：允许执行这条命令？"), "{screen}");
+        assert!(flat.contains("允许"), "{screen}");
+
+        // ↑↓ 移高亮（下移到第二项），Enter 回它的 `value`
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::AskAnswer::Value("no".to_string())
+        );
+        assert!(app.asks.is_empty(), "答完就该出队");
+    }
+
+    /// 两个工具同时问（`parallel_tools` 默认开）：**排队**，答完一个弹下一个 ——
+    /// 第二个不是失败，这正是「并行批次里两个都 ask」的语义。
+    #[test]
+    fn two_asks_queue_and_pop_one_at_a_time() {
+        let mut app = test_app();
+        let first = push_ask(&mut app, "第一个", &[("a", "甲")], false);
+        let second = push_ask(&mut app, "第二个", &[("b", "乙")], false);
+        assert_eq!(app.asks.len(), 2, "两个都该在队列里，不能被拒");
+
+        // 队首是第一个；标题带 `(1/2)` 让用户知道后面还有
+        let flat = squash(&app.render_to_string(80, 24));
+        assert!(flat.contains("第一个") && flat.contains("(1/2)"), "{flat}");
+
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            first
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::AskAnswer::Value("a".to_string())
+        );
+        assert_eq!(app.asks.len(), 1, "答完第一个，第二个顶上来");
+        assert!(squash(&app.render_to_string(80, 24)).contains("第二个"));
+
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            second
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::AskAnswer::Value("b".to_string())
+        );
+        assert!(app.asks.is_empty());
+    }
+
+    /// `Esc` **只取消当前那一个**，不是全部（想全推掉就继续按）。
+    #[test]
+    fn escape_cancels_only_the_current_question() {
+        let mut app = test_app();
+        let first = push_ask(&mut app, "一", &[("a", "甲")], false);
+        let second = push_ask(&mut app, "二", &[("b", "乙")], false);
+
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(
+            first
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::AskAnswer::Cancelled(crate::ui::CANCELLED.to_string())
+        );
+        assert_eq!(app.asks.len(), 1, "第二个还在等");
+        // 第二个没被连带取消（`try_recv` 该是空的）
+        assert!(second.try_recv().is_err());
+    }
+
+    /// `Ctrl+C`：撤掉**所有**问题，**不退出进程**（用户再按一下才退，那一下落到 `on_key` 的退出分支）。
+    #[test]
+    fn ctrl_c_clears_every_question_without_quitting() {
+        let mut app = test_app();
+        let first = push_ask(&mut app, "一", &[("a", "甲")], false);
+        let second = push_ask(&mut app, "二", &[("b", "乙")], false);
+
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.asks.is_empty(), "全部撤掉");
+        assert!(!app.should_quit, "第一下 Ctrl+C 不退出（还有问题挂着时）");
+        for rx in [first, second] {
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_millis(50))
+                    .unwrap(),
+                crate::ui::AskAnswer::Cancelled(crate::ui::CANCELLED.to_string())
+            );
+        }
+
+        // 没有了问题之后，Ctrl+C 恢复成退出
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+    }
+
+    /// `input`：单行缓冲 + `secret` 只改**显示**（值照常交给 guest）。
+    #[test]
+    fn ask_input_buffers_text_and_masks_only_the_display() {
+        let mut app = test_app();
+        let rx = push_ask(&mut app, "输入 key", &[], true);
+        for c in "sk-1".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        // 屏上是 `****`（掩码），不是明文
+        let flat = squash(&app.render_to_string(80, 24));
+        assert!(flat.contains("****"), "secret 该回显成 *：{flat}");
+        assert!(!flat.contains("sk-1"), "不该把明文画出来：{flat}");
+
+        app.on_key(key(KeyCode::Backspace));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::AskAnswer::Value("sk-".to_string()),
+            "交给 guest 的必须是原始值"
+        );
+    }
+
     fn squash(text: &str) -> String {
         text.chars().filter(|c| !c.is_whitespace()).collect()
     }
@@ -2682,7 +3458,7 @@ mod tests {
             content: Some(crate::llm::Content::Text("上次的回答".into())),
             ..Default::default()
         });
-        let mut app = App::new(session, None, None, Picker::halfblocks()).0;
+        let mut app = App::new(session, None, None).0;
         assert!(
             app.cells.iter().any(|c| matches!(c, Cell::User(_))),
             "历史消息要回放成单元格"
@@ -3362,7 +4138,7 @@ mod tests {
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().expect("状态栏在最后一行");
         assert!(
-            status.starts_with(" cr deepseek-flash high ·"),
+            status.starts_with(&format!("{}deepseek-flash high ·", status::tab_prefix())),
             "{status:?}"
         );
         assert!(
@@ -3378,7 +4154,7 @@ mod tests {
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().unwrap();
         assert!(
-            status.starts_with(" cr deepseek-flash high ·"),
+            status.starts_with(&format!("{}deepseek-flash high ·", status::tab_prefix())),
             "{status:?}"
         );
         assert!(status.ends_with("Waiting… 0.0s"), "{status:?}");
@@ -3413,13 +4189,7 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let mut app = App::new(
-            Session::ephemeral(&config, llm, tools),
-            None,
-            None,
-            Picker::halfblocks(),
-        )
-        .0;
+        let mut app = App::new(Session::ephemeral(&config, llm, tools), None, None).0;
 
         let before = app.render_to_string(90, 16);
         assert!(
@@ -3437,7 +4207,7 @@ mod tests {
         assert!(!after.contains(" high "), "旧深度要消失：{after}");
         let status = after.lines().last().expect("状态栏在最后一行");
         assert!(
-            status.starts_with(" cr deepseek-flash"),
+            status.starts_with(&format!("{}deepseek-flash", status::tab_prefix())),
             "模型名紧跟视图指示（不再有 `pie` 前缀）：{status:?}"
         );
         // `/thinking` 是**会话级**的：状态栏变了，但配置文件**不该被写**（否则整个项目的
@@ -3776,7 +4546,7 @@ mod tests {
         );
         // 模拟 `-r`：历史末尾是一句没人回答的提问
         session.push_user("接着上次那个 channel 配置的事");
-        let (mut app, mut rx) = App::new(session, None, None, Picker::halfblocks());
+        let (mut app, mut rx) = App::new(session, None, None);
         // 载入即进「可继续」状态，但**没有**起回合（不花钱）
         assert_eq!(
             app.pending,
@@ -4099,6 +4869,7 @@ mod tests {
 
     /// 滚轮悬在画布右下角那张图上 = **缩放**它（不滚画布）；离开图区照旧滚画布。
     #[test]
+    #[cfg(feature = "repl")]
     fn wheel_over_the_canvas_image_zooms_it_instead_of_scrolling() {
         let mut app = test_app();
         app.tab = Tab::Repl;
@@ -4143,6 +4914,7 @@ mod tests {
 
     /// REPL 画布也有自己的滚动条：在画布右缘、点它只滚画布（消息流那份偏移一个数不动）。
     #[test]
+    #[cfg(feature = "repl")]
     fn the_repl_canvas_has_its_own_scrollbar() {
         let mut app = test_app();
         app.tab = Tab::Repl;

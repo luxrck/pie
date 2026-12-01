@@ -13,8 +13,8 @@
 //!   - 解析失败 → **整段当正文**（头区是元数据，坏了不该让工具失败）。
 //!
 //! 消费者：`ToolOutput::to_text`（渲染）、TUI/CLI（[`strip_headers`] 展示时剥掉）、
-//! 压缩/回放（[`split_header_body`] 切分）。算法与 `shplugin::schema_block` 同源
-//! （配平扫描 + `serde_json`），但输入形态不同（注释流 vs 原文），不强行共用。
+//! 压缩/回放（[`split_header_body`] 切分）。配平扫描用的是自带实现（跳过字符串与转义），
+//! 与以前的 shell 插件那块同源，但输入形态不同（注释流 vs 原文）。
 
 use serde_json::{Map, Value};
 

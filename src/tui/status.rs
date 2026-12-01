@@ -11,8 +11,9 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use super::pane::fmt_duration;
-use super::repl::Tab;
 use super::theme::{Palette, spinner};
+
+pub use super::app::Tab;
 /// 当前活动（决定状态栏显示什么，也带着计时起点）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
@@ -102,14 +103,21 @@ pub fn status_line(
     balance: Option<&str>,
     focused: bool,
     tab: Tab,
+    // 状态栏的**具名段**（`ui.status` 推进来的）：按 key 排序、拼在 cwd 后面。
+    // 放最后是因为它最不重要 —— 状态栏挤的时候 `trim_to` 会先从尾部截掉它，而模型/cwd 保住。
+    extra: &std::collections::BTreeMap<String, String>,
 ) -> Line<'static> {
     // 思考深度为空就不占位（不然会多一个空段落：`deepseek-flash  · /tmp`）
     let effort = snap.reasoning_effort.trim();
-    let name = if effort.is_empty() {
+    let mut name = if effort.is_empty() {
         format!("{} · {}", snap.model, snap.cwd)
     } else {
         format!("{} {} · {}", snap.model, effort, snap.cwd)
     };
+    for text in extra.values() {
+        name.push_str(" · ");
+        name.push_str(text);
+    }
     // 形如 `53,134/920,576 (5.8%)`：绝对值给千分位，百分比一眼看得出水位。
     // provider 还没上报（新会话）就**按 0 算** —— 显示 `0/920,576 (0.0%)`，
     // 位置固定，不会一会儿是 `N calls` 一会儿是百分比。
@@ -184,10 +192,9 @@ pub fn status_line(
 ///
 /// 返回 `(spans, 显示宽度)` —— 宽度要参与 `status_line` 后面的填空计算（名字截尾、右侧活动指示）。
 fn view_tabs(palette: &Palette, tab: Tab, focused: bool) -> (Vec<Span<'static>>, usize) {
-    const TABS: [Tab; 2] = [Tab::Chat, Tab::Repl];
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
     let mut width = 1;
-    for t in TABS {
+    for t in Tab::ALL.iter().copied() {
         let current = t == tab;
         let mut style = if current {
             palette.style_emphasis(focused)
@@ -202,6 +209,21 @@ fn view_tabs(palette: &Palette, tab: Tab, focused: bool) -> (Vec<Span<'static>>,
     }
     spans.push(Span::raw(" "));
     (spans, width + 1)
+}
+
+/// 状态栏左端的**视图指示**（`c` 对话、`r` REPL 画布；没开 `repl` feature 时只有前者）。
+///
+/// 只在测试里用来拼"整行该长什么样"的期望值 —— 渲染本身走 [`view_tabs`]。
+#[cfg(test)]
+pub fn tab_prefix() -> &'static str {
+    #[cfg(feature = "repl")]
+    {
+        " cr "
+    }
+    #[cfg(not(feature = "repl"))]
+    {
+        " c "
+    }
 }
 
 /// 余额 → 状态栏右下角那一小段文本（`¥110.00`；多币种用 `·` 连）。
@@ -289,8 +311,10 @@ pub fn hint_text(busy: bool, tab: Tab, pending: Pending) -> &'static str {
         match (pending, tab) {
             // 「重试 / 继续」在 REPL 画布里也认得（那个视图的 ⏎ 也是发送），
             // 但别把「Esc 返回对话」挤掉
+            #[cfg(feature = "repl")]
             (Pending::Retry, Tab::Repl) => return "上一回合失败 · ⏎ 重试 · Esc 返回对话",
             (Pending::Retry, Tab::Chat) => return "上一回合失败 · ⏎ 重试 · 写点补充再 ⏎ = 照常发送",
+            #[cfg(feature = "repl")]
             (Pending::Continue, Tab::Repl) => return "上一轮没答完 · ⏎ 继续 · Esc 返回对话",
             (Pending::Continue, Tab::Chat) => {
                 return "上一轮没答完 · ⏎ 继续 · 写点补充再 ⏎ = 照常发送";
@@ -300,7 +324,9 @@ pub fn hint_text(busy: bool, tab: Tab, pending: Pending) -> &'static str {
     }
     match (tab, busy) {
         // REPL 画布：输入框照旧在（还能发消息），只是提示换成视图相关的键
+        #[cfg(feature = "repl")]
         (Tab::Repl, false) => "← / → 切视图 · Esc 返回对话 · ⏎ 发送",
+        #[cfg(feature = "repl")]
         (Tab::Repl, true) => "Esc 停止 · ← / → 切视图",
         (Tab::Chat, true) => "Esc 停止 · PgUp/PgDn 滚动 · Ctrl+C 退出",
         (Tab::Chat, false) => {
@@ -364,8 +390,13 @@ mod tests {
             balance,
             focused,
             super::Tab::Chat,
+            &EMPTY_EXTRA,
         )
     }
+
+    /// 测试里的「没有扩展状态段」。
+    static EMPTY_EXTRA: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
 
     #[test]
     fn activity_line_counts_elapsed_time() {
@@ -408,7 +439,10 @@ mod tests {
         );
         // 不带 `pie` 前缀（用户点名去掉）——模型名紧跟视图指示（别拿 `contains` 判：cwd 里
         // 完全可能正好叫 pie）
-        assert!(text.starts_with(" cr deepseek-flash"), "{text}");
+        assert!(
+            text.starts_with(&format!("{}deepseek-flash", tab_prefix())),
+            "{text}"
+        );
         // 深度为空 → 不占位（`{模型} · {目录}`，不会多一个空段落）
         let no_effort = Snapshot {
             reasoning_effort: String::new(),
@@ -485,7 +519,11 @@ mod tests {
         };
         let text = balance_text(&balance).expect("有明细就有文本");
         assert_eq!(text, "¥110.00");
-        let left = " cr deepseek-flash high · ~/Projects/pie │ 24,048/920,576 (2.6%) │ ¥110.00";
+        let left = format!(
+            "{}deepseek-flash high · ~/Projects/pie │ 24,048/920,576 (2.6%) │ ¥110.00",
+            tab_prefix()
+        );
+        let left = left.as_str();
 
         // 空闲：左边一串常驻信息，右边什么都没有（剩下的都是填空）
         let idle = line_text(&status_line(
@@ -610,27 +648,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("没有 {c} 那一档：{spans:?}"))
         }
 
-        let (spans, width) = view_tabs(&palette, Tab::Repl, true);
-        assert_eq!(
-            line_text(&Line::from(spans.clone())),
-            " cr ",
-            "两档挨着，没有分隔符"
-        );
-        assert_eq!(width, 4, "宽度参与后面的填空计算");
-        assert_eq!(
-            span_of(&spans, "r").style.fg,
-            Some(palette.accent),
-            "当前档：r"
-        );
-        assert!(
-            span_of(&spans, "r")
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-        assert_eq!(span_of(&spans, "c").style.fg, Some(palette.muted));
-
-        // 对话视图：反过来说
+        // 对话视图
         let (spans, _) = view_tabs(&palette, Tab::Chat, true);
         assert_eq!(span_of(&spans, "c").style.fg, Some(palette.accent));
         assert!(
@@ -639,17 +657,52 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
 
-        // 失焦：当前档也降成 muted（不留在 accent 上）
-        let (spans, _) = view_tabs(&palette, Tab::Repl, false);
-        assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
-        assert!(
-            !span_of(&spans, "r")
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
+        // 画布那一档只在开了 `repl` feature 的构建里存在
+        #[cfg(feature = "repl")]
+        {
+            let (spans, width) = view_tabs(&palette, Tab::Repl, true);
+            assert_eq!(
+                line_text(&Line::from(spans.clone())),
+                " cr ",
+                "两档挨着，没有分隔符"
+            );
+            assert_eq!(width, 4, "宽度参与后面的填空计算");
+            assert_eq!(
+                span_of(&spans, "r").style.fg,
+                Some(palette.accent),
+                "当前档：r"
+            );
+            assert!(
+                span_of(&spans, "r")
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD)
+            );
+            assert_eq!(span_of(&spans, "c").style.fg, Some(palette.muted));
+
+            // 对话视图：反过来说
+            let (spans, _) = view_tabs(&palette, Tab::Chat, true);
+            assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
+
+            // 失焦：当前档也降成 muted（不留在 accent 上）
+            let (spans, _) = view_tabs(&palette, Tab::Repl, false);
+            assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
+            assert!(
+                !span_of(&spans, "r")
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD)
+            );
+        }
+
+        // 没开 `repl`：只有对话一档
+        #[cfg(not(feature = "repl"))]
+        {
+            let (spans, width) = view_tabs(&palette, Tab::Chat, true);
+            assert_eq!(line_text(&Line::from(spans)), " c ");
+            assert_eq!(width, 3);
+        }
     }
 
     /// 光标同一口径；用量 / 余额本来就用 muted，不动。**只是颜色变，文本一个字不变**。
@@ -789,11 +842,14 @@ mod tests {
     #[test]
     fn hint_text_swaps_in_retry_only_when_idle() {
         assert!(hint_text(false, Tab::Chat, Pending::Retry).contains("重试"));
-        assert!(hint_text(false, Tab::Repl, Pending::Retry).contains("重试"));
-        assert!(
-            hint_text(false, Tab::Repl, Pending::Retry).contains("Esc"),
-            "画布上的 Esc 语义不能丢"
-        );
+        #[cfg(feature = "repl")]
+        {
+            assert!(hint_text(false, Tab::Repl, Pending::Retry).contains("重试"));
+            assert!(
+                hint_text(false, Tab::Repl, Pending::Retry).contains("Esc"),
+                "画布上的 Esc 语义不能丢"
+            );
+        }
         assert!(
             !hint_text(true, Tab::Chat, Pending::Retry).contains("重试"),
             "回合进行中先显示停止 / 滚动"
@@ -807,6 +863,7 @@ mod tests {
         let text = hint_text(false, Tab::Chat, Pending::Continue);
         assert!(text.contains("继续") && text.contains("⏎"), "{text}");
         assert!(!text.contains("失败") && !text.contains("重试"), "{text}");
+        #[cfg(feature = "repl")]
         assert!(
             hint_text(false, Tab::Repl, Pending::Continue).contains("Esc"),
             "画布上的 Esc 语义不能丢"

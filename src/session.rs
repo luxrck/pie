@@ -39,7 +39,7 @@ use crate::llm::{
     RequestOptions, ToolCall, UsageTracker,
 };
 use crate::state::SessionState;
-use crate::tools::{self, Attachment, Registry, Status, ToolCtx, ToolHandle, ToolOutput};
+use crate::tools::{self, Attachment, Ctx, Registry, Status, ToolHandle, ToolOutput};
 
 /// 回合事件（定义已搬去 [`crate::event`]；这里再导出，`pie::session::TurnEvent` 路径不变）。
 pub use crate::event::TurnEvent;
@@ -147,7 +147,7 @@ pub struct Session {
     pub registry: Registry,
     /// 会话级工具状态（同一 Session 的所有工具调用共享；`repl` 的 IPython 子进程就挂这儿）。
     ///
-    /// 类型住 `tools`（不搬过来）：它是 [`ToolCtx`] 的一部分（工具调用的第三个参数里就带着它），
+    /// 类型住 `tools`（不搬过来）：它是 [`Ctx`] 的一部分（工具调用的第三个参数里就带着它），
     /// 而工具不该认识 `Session` —— 反过来依赖会把分层倒过来。会话只是**持有**它，
     /// 就像 `Config` / `Cancel` / `EventBus` 也都住在各自的模块里。
     pub state: std::sync::Arc<SessionState>,
@@ -164,9 +164,6 @@ pub struct Session {
     /// `save()` 时逐条落成 `custom{compaction_event}`（追写）——于是它跟消息里的 `compaction` 指针
     /// **同一趟车**，不会出现「账记了、指针没记」（`ephemeral` 会话不 `save`，自然也就不落盘）。
     pub compaction_events: Vec<context::CompactEvent>,
-    /// 插件的**事件订阅**凭据（`Registry` 带进来的）——留着它们只是**保活**：
-    /// `Subscription` 一 drop 就退订，随会话一起走正好。
-    extensions: Vec<Subscription>,
     /// 完整历史（`messages[0]` 是当前 system prompt）——**当前视图**（投影后的）。
     ///
     /// 真相是 [`Session::log`]（append-only 的 entry 流）；`messages` 是它投影出来的视图。
@@ -1168,13 +1165,18 @@ impl Session {
     /// 「session 正忙」就是它）。所以扩展要「调回原工具」只有两条路：回合开始前就把句柄取好留着，
     /// 或者走决策点的回话（`ReplaceCall`）让循环自己调。名字不在注册表里 → `None`。
     pub fn tool(&self, name: &str) -> Option<ToolHandle> {
-        let ctx = ToolCtx::with_cancel(
+        let ctx = Ctx::with_cancel(
             self.cancel.clone(),
             self.config.storage.clone(),
             self.state.clone(),
         )
         .with_transcript(self.transcript_for_tools())
-        .in_session_opt(self.durable.then_some(self.path.as_path()));
+        .in_session_opt(self.durable.then_some(self.path.as_path()))
+        .with_session(self.view())
+        .with_actions(self.actions.clone())
+        .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
+            self.registry.clone(),
+        )));
         self.registry.handle(name, ctx)
     }
 
@@ -1667,7 +1669,13 @@ impl Session {
             // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
             let attachments = self.settle_output(call, &mut out).await;
             delivered.extend(attachments);
-            // 工具自带落盘（bash / repl / pyplugin 超限）→ 消息**进历史前**就带上原文指针（工具级），
+            // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
+            // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
+            // 以前只有 wasm 工具会写这个键，而没有任何人取 → 「state 往返」其实从没生效过。
+            for value in crate::header::take(&mut out.headers, "state") {
+                self.state.tool_states().commit(name, value);
+            }
+            // 工具自带落盘（bash / repl 超限）→ 消息**进历史前**就带上原文指针（工具级），
             // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
             // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
             // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
@@ -1958,11 +1966,19 @@ impl Session {
         // 闭包参数的生命周期会变成 HRTB，撞上 rustc 的已知限制（#100013，报在调用方
         // `tokio::spawn` 上一头雾水）。`for` 循环里的绑定没有这层问题。
         let registry = &self.registry;
+        // 会话投影与动作入口：**一回合算一次**（`view()` 会调一次 `current_dir()`，且回合内不会变）。
+        let view = self.view();
+        let actions = self.actions.clone();
+        // 「调别的工具」的句柄：每回合建一次（克隆工具表），各处 clone 只是 `Arc` 克隆。
+        let tools = std::sync::Arc::new(crate::tools::ToolInvoker::new(self.registry.clone()));
         let mut futures = Vec::with_capacity(calls.len());
         for (index, call) in calls.iter().enumerate() {
             // 每个 future 各拿一份（`Cancel` 内部是 `Arc`，克隆即共享）
             let cancel = cancel.clone();
             let denial = denied[index].clone();
+            let view = view.clone();
+            let actions = actions.clone();
+            let tools = tools.clone();
             futures.push(async move {
                 let outcome = if let Some(reason) = denial {
                     // 策略否决（`docs/extension.md`：只有「动作前」的事件有这档）
@@ -1987,13 +2003,16 @@ impl Session {
                             // 取消信号与数据目录随 ctx 进工具层（shell 会在等待时 race 它、
                             // 也可能要把 stdout 落盘）；**单个工具失败不拖累其他工具**——
                             // 任何异常都文本化后回传模型，让它自己修。
-                            let ctx = tools::ToolCtx::with_cancel(
+                            let ctx = tools::Ctx::with_cancel(
                                 cancel.clone(),
                                 self.config.storage.clone(),
                                 self.state.clone(),
                             )
                             .with_transcript(self.transcript_for_tools())
                             .in_session_opt(self.durable.then_some(self.path.as_path()))
+                            .with_session(view)
+                            .with_actions(actions)
+                            .with_tools(tools)
                             // 工具名 → `ToolBody::fit` 的落盘前缀（`ctx.name`）
                             .named(&call.function.name);
                             let out = match registry.dispatch(&call.function.name, &args, ctx).await
@@ -2947,6 +2966,22 @@ impl Session {
         (self.durable && live.exists()).then_some(live)
     }
 
+    /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
+    ///
+    /// 不返回 `&Session`：跨 wasm 边界传不了引用，in-tree 里回合中也借不出去
+    /// （见 `docs/wasm-extension.md §3.3`）。cwd 取**进程 cwd**（pie 没有 `--cwd`）。
+    fn view(&self) -> crate::tools::SessionView {
+        crate::tools::SessionView {
+            id: config::name_of(&self.path),
+            path: self.path.clone(),
+            cwd: std::env::current_dir().unwrap_or_default(),
+            model: self.config.model.clone(),
+            effort: self.config.reasoning_effort.clone(),
+            turn_count: self.turn_count,
+            title: self.title.clone().unwrap_or_default(),
+        }
+    }
+
     /// 写一份**插件级**状态（键 = 插件名；落盘成 `custom{tool:<插件名>}` 的 `data.hooks`）。
     ///
     /// 插件侧走的是动作通道（`actions.submit("set_hook_state", {"owner":…, "data":…})`，
@@ -3171,7 +3206,6 @@ impl Session {
             bus: EventBus::new(),
             actions: Actions::new(cancel.clone(), &state),
             cancel,
-            extensions: Vec::new(),
         };
         // 视图第 0 条（system prompt）也要有对应的 entry，否则 `save` 的"只追加"判断永远不成立
         let first = session.messages[0].clone();
@@ -3180,58 +3214,91 @@ impl Session {
             message: first,
         });
         session.ids.push(id);
-        session.attach_extensions();
+        session.attach_routes();
         session
     }
 
-    /// 把 `Registry` 里带的插件订阅挂到本会话的事件总线上（`pyplugin::load` 装进来的）。
+    /// 挂上会话级的**进程内路由**：目前只有收件箱（父/子/兄弟 agent 靠会话目录找到我）。
     ///
-    /// 为什么不在 `Registry` 里就把回调挂上：宿主是**进程级**的（多个会话复用），订阅是
-    /// **会话级**的 —— 只有会话建好了才知道「现在是谁」。凭据存进 [`Session::extensions`] 保活。
-    fn attach_extensions(&mut self) {
-        // 会话身份：宿主帧（事件与动作）都带它 —— 宿主是进程级共享的，得让它知道这是哪个会话。
-        let session_id = config::name_of(&self.path);
-        // 进程内收件箱路由：父/子/兄弟 agent 靠它按**会话目录**找到我（见 `crate::inbox`）
+    /// 以前的「插件事件订阅」那半边（`pyplugin::load` → `Registry::extensions` → `Session.extensions`）
+    /// 随着 pyplugin 退役一并删了；wasm 扩展的订阅会走新链路（`docs/wasm-extension.md §4`）。
+    fn attach_routes(&mut self) {
         crate::inbox::route(&self.path, self.inbox.clone());
-        // 动作入口登记进进程级路由：宿主发来的方法调用靠 `session_id` 找到本会话。
-        // （即便没有插件订阅也要登记：动作与订阅是两条通道。）
-        self.registry
-            .route_actions(&session_id, self.actions.clone());
-        if self.registry.extensions().is_empty() {
-            return;
-        }
-        let base = json!({
-            "session_id": session_id,
-            "session_path": self.path.display().to_string(),
-            "cwd": std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            "model": self.config.model,
-        });
-        let state = self.state.clone();
-        for hook in self.registry.extensions().to_vec() {
-            for kind in &hook.subscribe {
-                let hook = hook.clone();
-                let base = base.clone();
-                let state = state.clone();
-                // `state` 按事件分级带：`tool_call` 带**该工具**那份、delta 不带（一轮上千帧）、
-                // 其余低频事件带全量 —— 见 `extension_ctx`。
-                self.extensions.push(self.bus.on(kind, move |event| {
-                    let ctx = extension_ctx(&base, event, &state);
-                    (hook.on_event)(event, &ctx)
-                }));
+        self.attach_wasm_extensions();
+    }
+
+    /// 装载 `<root>/extensions/*.wasm`：**每个会话一份常驻实例**，并把 `tool_call` 挂上总线。
+    ///
+    /// 为什么按会话实例化（而不是进程级共享）：状态天然隔离、`Ctx` 里就有本会话的
+    /// `actions` / `state`，不需要 `session_id` 路由表（`docs/wasm-extension.md §4.3`）。
+    /// 实例与订阅凭据一起存在 `SessionState` 的槽里 —— 它们必须和会话同生共死。
+    fn attach_wasm_extensions(&self) {
+        #[cfg(feature = "wasm")]
+        {
+            let dir = self.config.storage.extensions();
+            // 目录是**混装**的（工具 / 扩展 / 干脆不是 artifact）：只看导出了 `events` 的
+            // 那几个 —— 导出 `run` 的是工具，归 `main` 装进注册表（`crate::extensions`）。
+            let files: Vec<std::path::PathBuf> = crate::extensions::scan(&dir)
+                .into_iter()
+                .filter(|a| a.events)
+                .map(|a| a.path)
+                .collect();
+            if files.is_empty() {
+                return;
             }
+            let bus = &self.bus;
+            let base = Ctx::with_cancel(
+                self.cancel.clone(),
+                self.config.storage.clone(),
+                self.state.clone(),
+            )
+            .with_session(self.view())
+            .with_actions(self.actions.clone())
+            .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
+                self.registry.clone(),
+            )));
+            let view = self.view();
+
+            let _ = self.state.get_or_init(|| {
+                let mut instances = Vec::new();
+                let mut subs = Vec::new();
+                for file in &files {
+                    let loaded = match crate::wasm::LoadedExtension::load(file, base.clone()) {
+                        Ok(loaded) => std::sync::Arc::new(loaded),
+                        Err(e) => {
+                            // 坏了就跳过**这一个**扩展（不拖累会话）
+                            crate::log::warn(format!("[wasm] 扩展被跳过：{e}"));
+                            continue;
+                        }
+                    };
+                    let for_cb = std::sync::Arc::clone(&loaded);
+                    let view = view.clone();
+                    // 同步回调：返回 `Err(理由)` = 否决（`aturn` 会把它写成 `[策略拒绝] …`）。
+                    subs.push(bus.on("tool_call", move |event| {
+                        let Event::Turn(TurnEvent::ToolCall { name, arguments }) = event else {
+                            return Ok(());
+                        };
+                        // 事件里没有调用 id（v1），用 `name` 兜底 —— 扩展只需要「哪次调用」。
+                        match for_cb.on_tool_call(&view, "", name, arguments) {
+                            Some(reason) => Err(reason),
+                            None => Ok(()),
+                        }
+                    }));
+                    instances.push(loaded);
+                }
+                crate::wasm::WasmExtensions { instances, subs }
+            });
         }
     }
 
-    /// **apply point**：把扩展排下的动作执行掉（宿主发来的方法调用，见 [`crate::action`]）。
+    /// **apply point**：把扩展排下的动作执行掉（见 [`crate::action`]）。
     ///
     /// 只有拿到 `&mut self` 的地方能调 —— 现在就 `aturn` 的「每步开头」一处（那里上一批工具已回填完，
     /// 改配置 / 压缩都不会把序列弄乱）。立即档（`cancel`）走不到这儿：它在 [`crate::action::Actions`]
     /// 里当场就办了。
     ///
-    /// `pub(crate)`：`pyplugin` 的集成测试靠它把「真插件排的队」推到 apply point（那一端不许走
-    /// `aturn` —— 测试里不能真发模型请求）。
+    /// `pub(crate)`：集成测试需要把排队的动作推到 apply point（那一端不许走 `aturn`
+    /// —— 测试里不能真发模型请求）。
     /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
     ///
     /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
@@ -3431,36 +3498,6 @@ pub(crate) fn timestamp() -> String {
     // `fmt_local_stamp` 吃 `i64`（unix 秒，1970 前为负）；`now()` 给的 `u64` 在 5840 亿年后才溢出。
     let stamp = config::fmt_local_stamp(now.as_secs() as i64);
     format!("{stamp}_{:06}", now.subsec_micros())
-}
-
-/// 当前工具/扩展状态的 object（**事件帧用**；落盘不再用它 —— 日志里有 `custom` 条目）。
-/// 插件级状态的全量（`plugins.own → 状态`）：事件帧的 `ctx["hooks"]`，宿主按归属分给各插件。
-fn hooks_object(state: &SessionState) -> Value {
-    let mut out = serde_json::Map::new();
-    for (owner, value) in state.tool_states().hooks_snapshot() {
-        out.insert(owner, value);
-    }
-    Value::Object(out)
-}
-
-/// 事件帧里的 `ctx`：静态事实 + `hooks`（**插件级**状态，按归属分给各插件）。
-///
-/// **不下发工具状态**（2026-11-29 删）：钩子读别人的账既没有消费者也是越界
-/// （工具自己的记账该由它自己的 handler 通过 `S.state` 读写）；而且那条路在工具调用里
-/// 本来就是空的（`_Proxy` 只收到 `{session_id}`），留着只会误导读代码的人。
-///
-/// `hooks`：纯钩子插件没有工具，它的 `S.state` 就是从这里按**自己的名字**取的那一份
-///（宿主侧做这件事，见 `pyplugin_host.py::_run_event`）。它很小（一本游标账），低频事件都带；
-/// 逐帧的 `content_delta` / `reasoning_delta` 不带（一轮上千帧，每帧塞一份是纯浪费）。
-fn extension_ctx(base: &Value, event: &Event, state: &SessionState) -> Value {
-    let mut ctx = base.clone();
-    if !matches!(
-        event,
-        Event::Turn(TurnEvent::ContentDelta { .. }) | Event::Turn(TurnEvent::ReasoningDelta { .. })
-    ) {
-        ctx["hooks"] = hooks_object(state);
-    }
-    ctx
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -3787,6 +3824,7 @@ mod tests {
     /// 回放时按 `name` 折叠，而不是"最后一条整份替换"。
     #[test]
     fn system_patches_are_incremental_and_fold_by_name() {
+        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
         let _g = env_lock();
         let saved = std::env::current_dir().unwrap();
         let dir = std::env::temp_dir().join(format!("pie-sys-patch-{}", std::process::id()));
@@ -5420,36 +5458,6 @@ mod tests {
     }
 
     /// 事件帧里的 `ctx["state"]` / `ctx["hooks"]` 按事件分级带。
-    #[test]
-    fn extension_ctx_carries_hooks_for_low_frequency_events() {
-        use crate::event::{Event, TurnEvent};
-        let state = SessionState::default();
-        state.tool_states().commit("bash", json!({"n": 1}));
-        state
-            .tool_states()
-            .commit_hook("tagbot", json!({"turns": 2}));
-        let base = json!({"session_id": "s"});
-
-        // 工具状态**不再下发**（钩子读别人的账没有消费者，且工具调用里本来就是空的）
-        let ctx = extension_ctx(
-            &base,
-            &Event::Turn(TurnEvent::ToolCall {
-                name: "bash".into(),
-                arguments: "{}".into(),
-            }),
-            &state,
-        );
-        assert!(ctx.get("state").is_none(), "不下发工具状态：{ctx}");
-        assert_eq!(ctx["hooks"], json!({"tagbot": {"turns": 2}}));
-
-        // 逐帧的增量不带 `hooks`（一轮上千帧，每帧塞一份是纯浪费）
-        let ctx = extension_ctx(
-            &base,
-            &Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
-            &state,
-        );
-        assert!(ctx.get("hooks").is_none(), "增量不带 hooks：{ctx}");
-    }
 
     /// 事件没在 `Session::NAMES` 里？—— 无关键；这里钉的是：观察者返回 `Ok(())` 不影响任何东西，
     /// 而 `ask` 在任何事件上都能收理由（只有 `tool_call` 拿它去做事）。
@@ -5479,6 +5487,7 @@ mod tests {
     /// 的老病（span 就是「两个 user 之间的一切」）的解药。
     #[test]
     fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
+        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
         let _g = env_lock(); // cwd 是进程级的 → 与其它环境类用例串行
         let saved = std::env::current_dir().unwrap();
         let dir = std::env::temp_dir().join(format!("pie-rs-{}", std::process::id()));

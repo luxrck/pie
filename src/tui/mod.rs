@@ -11,6 +11,7 @@
 //!   - `pane`：消息流面板（用户 / 助手 / 思考耗时 / 工具 / 提示各一条 `Cell`）+ **折行与复制切片**
 //!     （`Pane::layout` 增量重排，每块显示行 `Row` 自带 `indent` / `continues`；`Pane::slice_text` 按源文本切选区）
 //!   - `repl`：REPL 画布（tab 切过去看 `repl` 工具的 code / 输出；折行复用 `pane::wrap_segments`）
+//!     —— **只在开了 `repl` feature 时编译**（工具不在，视图也就不在）
 //!   - `markdown`：markdown → `Text`（按单元格缓存，只重解析变化的那条）
 //!   - `status`：状态栏（模型、上下文占用、**思考计时**/spinner）与键位提示文案
 //!   - `palette`：`/` 命令补全候选表 + 匹配 + 面板渲染
@@ -27,6 +28,7 @@ pub mod input;
 pub mod markdown;
 pub mod palette;
 pub mod pane;
+#[cfg(feature = "repl")]
 pub mod repl;
 pub mod status;
 pub mod theme;
@@ -50,12 +52,10 @@ pub async fn run(
     max_steps: Option<usize>,
     stream: Option<bool>,
 ) -> std::io::Result<()> {
-    // 先按环境变量定好终端图像协议（**不读 stdin**，见 [`pick_terminal_protocol`]）。
-    let picker = pick_terminal_protocol();
     let mut terminal = init_terminal()?;
     enable_modes();
 
-    let (app, rx) = app::App::new(session, max_steps, stream, picker);
+    let (app, rx) = app::App::new(session, max_steps, stream);
     let outcome = app.run(&mut terminal, rx).await;
 
     suspend_terminal();
@@ -135,6 +135,8 @@ fn restore_terminal() {
 
 /// 定终端图像协议（看环境变量）与**字符格的像素尺寸**（问终端）。
 ///
+/// 只有 REPL 画布（`repl` feature）要用它，所以跟着那个 feature 走。
+///
 /// ⚠ **故意不用 `Picker::from_query_stdio()`**：它把「写查询序列 + 读终端回应」丢到一个
 /// **独立线程**里做，超时（终端不回应时很正常）之后那个线程**杀不掉**，会留下来跟
 /// crossterm 抢 stdin —— 多字节转义序列（如 `←`/`→`）会被它吃掉，方向键直接失效
@@ -142,6 +144,7 @@ fn restore_terminal() {
 ///
 /// 代价是协议只能看环境变量（认不出就退 `halfblocks`）——不值得为它冒险弄坏键盘；
 /// 字符格像素则问终端（`window_size()`，同样是纯 `ioctl`）。
+#[cfg(feature = "repl")]
 fn pick_terminal_protocol() -> ratatui_image::picker::Picker {
     use ratatui_image::FontSize;
     use ratatui_image::picker::{Picker, ProtocolType};

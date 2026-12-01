@@ -56,8 +56,9 @@ pub struct Actions {
     cancel: Cancel,
     /// `set_hook_state` 落到这里（会话级状态，内部加锁 → 立即档）。
     ///
-    /// 用 `Weak`：路由表（`Registry.actions_handle`）是**进程级**的，强引用会把已经结束的会话
-    /// 连它的工具状态（插件写的 JSON、画布图路径）一起钉住。会话没了 → 报错回去。
+    /// 用 `Weak`：以前那张路由表（`Registry` 里的 `session_id → Actions`）是**进程级**的，强引用会把
+    /// 已经结束的会话连它的工具状态（插件写的 JSON、画布图路径）一起钉住。会话没了 → 报错回去。
+    /// （那张表已随 pyplugin 退役删掉，`Weak` 保留：`Actions` 仍可能比 `Session` 活得久。）
     state: Weak<SessionState>,
     queue: Arc<Mutex<Vec<MethodCall>>>,
 }

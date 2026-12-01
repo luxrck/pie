@@ -45,7 +45,7 @@ fn check_tool_name(name: &str) -> PyResult<()> {
 fn result_of(
     raw: &Bound<'_, PyAny>,
     tool: &str,
-    ctx: &tools::ToolCtx,
+    ctx: &tools::Ctx,
 ) -> PyResult<tools::ToolOutput> {
     if let Ok(text) = raw.extract::<String>() {
         return Ok(tools::ToolOutput::text(text));
@@ -271,7 +271,7 @@ impl PyRegistry {
         // ③ 调用体：tokio 线程上 attach 回 GIL 调 Python（handler 按**关键字**传参）
         let handler_for_call = handler.clone_ref(py);
         let tool_name = name.clone();
-        let call: CallFn = Arc::new(move |args: Value, ctx: tools::ToolCtx| {
+        let call: CallFn = Arc::new(move |args: Value, ctx: tools::Ctx| {
             let handler = Python::attach(|py| handler_for_call.clone_ref(py));
             let tool_name = tool_name.clone();
             Box::pin(async move {

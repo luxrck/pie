@@ -72,8 +72,9 @@ impl PyCancel {
         self.0.cancel();
     }
 
+    /// 取消信号是否已触发（**查询**；`cancelled` 在 Rust 侧专指「等到取消为止」）。
     #[getter]
-    fn cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
 

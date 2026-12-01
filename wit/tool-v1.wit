@@ -1,0 +1,222 @@
+// pie 扩展的接口（v1）。一个 `.wasm` 组件 = 一个**加载单元**：它可以贡献工具（`run`），
+// 也可以只做扩展（`events`）。
+//
+//     cargo build --release --target wasm32-wasip2
+//
+// 入参/回值都是 JSON 文本（为什么不是类型化 record：见 `src/wasm.rs` 的模块头）。
+//
+// ⚠ 现在只有 **sync** 的 host imports：`cancelled()`（await 式取消）与 `call-tool`（嵌套调用）
+// 要 async ABI，排在下一档（`docs/wasm-extension.md §5.1` 的 async 那几行）。
+// 所以 guest 拿到的是「查取消」而不是「等取消」—— 长循环自己 `is-cancelled()` 轮询即可。
+package pie:ext@0.1.0;
+
+/// 宿主提供给 guest 的能力。**没有权限分层**：凡这里有的，所有扩展都能用。
+interface host {
+    /// 会话的只读投影（每次调用都重新取：会话可能在两次调用之间变了）。
+    record session-view {
+        /// 会话 id = 会话目录名。
+        id: string,
+        /// 会话目录（`<root>/sessions/<id>/`）。
+        path: string,
+        /// 进程 cwd。
+        cwd: string,
+        /// 当前模型 id。
+        model: string,
+        /// 当前思考档位（`off` / `low` / …）。
+        effort: string,
+        /// 用户消息条数。
+        turn-count: u64,
+        /// 标题（首个用户输入的首行；还没有就是空串）。
+        title: string,
+    }
+
+    /// 会话投影。
+    session: func() -> session-view;
+
+    /// 会话是否已被取消（`Esc` / `p.cancel()`）。**廉价**，可以放内循环里轮询。
+    is-cancelled: func() -> bool;
+
+    /// 睡一会儿；**取消时提前返回错误**（`err("cancelled")`）。
+    ///
+    /// 「等某个条件」的标准写法因此是**有界轮询**：
+    ///
+    /// ```text
+    /// loop {
+    ///     if host.is-cancelled() { return ... }
+    ///     if 条件满足 { break }
+    ///     host.sleep(200)?;        // ← 取消时以 err 提前返回
+    /// }
+    /// ```
+    ///
+    /// ⚠ 故意**不给**「一直阻塞到取消」的那种 `cancelled()`：每次等待都有界，wasm 才能回到宿主
+    /// 去检查 epoch deadline（硬超时）。无界阻塞会让「死等」的 guest 永远打不死。
+    ///
+    /// 形状是 sync（不是 `async func`）：宿主这条线程本来就是阻塞线程（见 `src/wasm.rs`），
+    /// 等价的语义不需要付 async ABI 的账（`HostWithStore` / `Accessor` / 调用侧全变 async）。
+    sleep: func(ms: u64) -> result<_, string>;
+
+    /// 本会话里**这个工具**上一次交回的状态（JSON 文本，没有就是 `{}`）。
+    ///
+    /// 与 `run` 返回的 `state` 是同一份东西：那是唯一能跨调用活下来的地方（guest 的实例
+    /// 一次调用就丢）。要跨调用攒东西就写它。
+    state: func() -> string;
+
+    /// **调另一个工具**（等价 pi 的 `executeTool`）：`args` 是那个工具的 JSON 参数，
+    /// 返回它的输出原文（头区 + 正文，与模型看到的一致）。失败也回 `ok`（文本里带
+    /// `[工具错误] …`）—— 要不要当失败处理由你定。
+    ///
+    /// 防线：不许直接调自己、嵌套深度上限 4 层（`MAX_TOOL_DEPTH`）。每次都是**新实例**，
+    /// 所以不存在「重入同一个 store」的问题。
+    call-tool: func(name: string, args: string) -> result<string, string>;
+
+    /// tab 面板的一行。`style`：0 plain / 1 dim / 2 accent / 3 warn / 4 error。
+    record tab-line {
+        text: string,
+        style: u8,
+    }
+
+    /// 打开（或更新 label）一个 **tab 面板**：`id` 只在本扩展内唯一（宿主加扩展名前缀）。
+    /// `label` 是状态栏上的短标记（≤2 字符）。
+    ///
+    /// ⚠ 推模型：宿主只缓存你给的行，**永不回来问你**；要刷新就再 `tab-push`。
+    tab-open: func(id: string, label: string) -> result<_, string>;
+    /// 整份替换那个 tab 的内容（不是增量）。
+    tab-push: func(id: string, lines: list<tab-line>) -> result<_, string>;
+    /// 把那个 tab 切到前台。
+    tab-focus: func(id: string);
+    /// 关掉那个 tab。
+    tab-close: func(id: string);
+
+    /// 状态栏的**具名段**：同 `key` 覆盖，`none` = 摘掉那一段。
+    /// `key` 只在**本扩展内**唯一 —— 宿主自动加扩展名前缀，两个扩展撞不到。
+    status: func(key: string, text: option<string>);
+
+    /// 一行**进度**（TUI 里同 `key` 就地刷新同一个块）：`none` = 这串进度结束。
+    progress: func(key: string, text: option<string>);
+
+    /// 给用户一条**通知**（进消息流 / TUI 的 Notice；模型看不到）。
+    ///
+    /// 与 `log` 的区别只是语义：`log` 是诊断，`notify` 是「想让人看到的一句话」。
+    /// 两者都走宿主日志通道，都不写 stderr。
+    notify: func(level: u8, message: string);
+
+    /// **问用户**：一个可选项。`value` 是回给你的标识（宿主原样回传），`label` 给人看，
+    /// `description` 是那行灰色说明。
+    record ask-option {
+        value: string,
+        label: string,
+        description: option<string>,
+    }
+
+    /// 让用户在若干项里选一个，返回选中项的 **`value`**。
+    ///
+    /// `err` 的三种情况对所有调用方都是「没问成」：`"这个前端没有 UI"`（`-p` / 没有 TUI）、
+    /// `"cancelled"`（用户 `esc` 或回合被取消）、`"界面没了"`（前端退出）。
+    ///
+    /// ⚠ 这是**模态**的：等你回答的那个工具调用的线程一直阻塞（同批其他工具照常跑，
+    /// `parallel_tools` 默认开）。等价于早期口头说的 `ask_user`（见
+    /// `docs/wasm-extension.md` §6.5）。
+    select: func(prompt: string, options: list<ask-option>) -> result<string, string>;
+
+    /// 确认：`ok(true)` = 确定，`ok(false)` = 取消，`err` 同 `select`。
+    confirm: func(prompt: string, message: option<string>) -> result<bool, string>;
+
+    /// 要一段文本（**单行**）。`secret = true` 时回显成 `*`（**只影响显示**，值照常给你）。
+    /// `ok("")` = 用户提交了空串（要不要允许由你定）。
+    input: func(prompt: string, placeholder: option<string>, secret: bool) -> result<string, string>;
+
+    /// 写一条日志（走宿主的日志通道，**不直接写 stderr** —— TUI 期间写 stderr 会砸屏）。
+    ///
+    /// `level`：0 = debug / 1 = info / 2 = warn（目前都归到宿主的 warn 通道）。
+    log: func(level: u8, message: string);
+}
+
+/// **扩展**（常驻实例）能收到的事件。
+interface events {
+    /// 一次工具调用的**征求**：返回 `none` = 通过，`some(理由)` = 否决（那次调用不执行）。
+    ///
+    /// 只有 `tool_call` 有这一档（动作前、可否决）；其余事件是纯观察。
+    record tool-call {
+        /// 调用 id（宿主给的，同一回合内唯一）。
+        id: string,
+        /// 工具名。
+        name: string,
+        /// 参数的 JSON 文本（模型给的原文）。
+        args: string,
+    }
+
+    /// 一次按键（只给「可能是快捷键」的：带 ctrl/alt 的组合、F 键；普通打字不喂）。
+    record key {
+        /// crossterm 风格的名字：`char:a` / `enter` / `esc` / `f5` / `up` …
+        code: string,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    }
+
+    /// 可否决的工具调用。
+    on-tool-call: func(call: tool-call) -> option<string>;
+
+    /// 拦截一个按键。返回 `true` = **消费掉**（输入框看不到它）。
+    ///
+    /// ⚠ 宿主**永远不把这几类键交给你**（用户的停止/退出通道）：`ctrl+c`、`ctrl+d`、`esc`。
+    /// 除此之外：你的 handler 报错 / 超时（50ms）都按「没消费」处理（fail-open）。
+    on-key: func(key: key) -> bool;
+}
+
+world tool {
+    import host;
+
+    /// 组件自报的 **manifest**（JSON 文本）—— 等价 bin 工具的 `<exec> --schema`。
+    ///
+    /// 多一层信封，因为一个组件可以贡献**多个**工具：
+    ///
+    /// ```json
+    /// { "contract": 1,
+    ///   "tools": [
+    ///     { "name": "safe_bash", "description": "……", "parameters": { … }, "timeout_seconds": 300 },
+    ///     { "name": "other",     "description": "……", "parameters": {} }
+    ///   ] }
+    /// ```
+    ///
+    /// - `tools` 几条就注册几个工具（`contract` 只认 1，`parameters` 必须显式写、不接受参数就 `{}`）；
+    /// - `name` 缺省 = 文件名主干 —— **多工具的组件必须写**，否则会撞名；
+    /// - `timeout_seconds` 是**单次调用**的硬超时（缺省 120s）。
+    ///
+    /// 宿主在**启动时**调一次（2 秒上限，死循环会被 epoch 打死）。拿不到 / 不是合法 JSON /
+    /// `tools` 为空 = 整个组件跳过 + 一条告警。
+    export manifest: func() -> string;
+
+    /// 跑一次工具调用。
+    ///
+    /// 入：`{"args": {…}, "state": {…}, "tool": "名字"}`
+    ///   - `args`   = 模型给的参数（schema 见 `manifest` 里那一条的 `parameters`）
+    ///   - `state`  = 本会话里该工具上一次交回的状态（没有就是 `{}`；与 `host.state()` 同源，
+    ///                **按工具名分开**，所以一个组件注册多个工具不会串）
+    ///   - `tool`   = 注册名（一个组件注册多个工具时，**就靠它分派**）
+    ///
+    /// 出：一份 JSON（形状与 bin 工具**同一份**，`tools::Reply`；见 `docs/tool-contract.md §8`）：
+    ///
+    /// ```text
+    /// { "body": "…" | {"content": "预览", "spill": "/路径"},
+    ///   "limits": {"lines": 0},                                  // 可选：落盘预算（0 = 全落、正文空）
+    ///   "state": {…},                                            // 可选：整份覆盖，下次原样递回
+    ///   "attachments": ["路径" | {"path":…, "purpose":…}],       // 可选：图/文档的路径（绝不传字节）
+    ///   "meta": {"…": …} }                                       // 可选：自定义头区键（宿主渲染）
+    /// ```
+    ///
+    ///   - `body`         = 工具正文（模型看到的主体，宿主负责截断/落盘）
+    ///   - `body.spill`   = 我自己落的全文（正文只给预览；宿主不再截断/落第二份）
+    ///   - `state`        = 宿主消费（模型看不到）
+    ///   - `attachments`  = 宿主消费（模型看不到）
+    ///   - `meta`         = 给模型看的自定义键（撞宿主保留键会丢那一键 + 告警）
+    ///
+    /// 抛错（trap / 返回非法 JSON）= 这次调用失败；没有手写的 `status` 字段。
+    export run: func(input: string) -> string;
+}
+
+/// **扩展** = 常驻实例：建会话时实例化一次，之后收事件回调（而不是被模型调用）。
+world extension {
+    import host;
+    export events;
+}

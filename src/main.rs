@@ -308,14 +308,19 @@ async fn run(cli: Cli) -> i32 {
             return 1;
         }
     };
-    // 工具集：先装出**全量**（内置 + 用 Python 写的工具 + 用 shell 写的工具），再按 `--tools` 裁剪。
-    // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟插件工具对（对上 = 放行该工具，
-    // 对不上 = shell 子命令白名单），所以插件工具得先装、名字先知道。
-    // Python 插件（工具 / 扩展）走一个长活宿主子进程（`[python] plugins`）；没配就是零开销，
-    // 起不来 / 报错只告警。解释器 / 工具文件 / 给宿主的 `PIE_*` 快照都从 `config` 取。
-    // shell 插件（`<root>/plugins/*.sh`）不起进程 —— 只读一遍文件头，一次调用才 spawn 一个脚本。
-    let registry = pie::pyplugin::load(Registry::new(config.tool_defaults()), &config).await;
-    let registry = pie::shplugin::load(registry, &config);
+    // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
+    //
+    // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
+    //
+    // 插件系统（Python 长活宿主 / shell 脚本）已于 2026-12 退役，换 bin tool 与 wasm 扩展
+    // （`docs/tool-contract.md` / `docs/wasm-extension.md`）。目录是**混装**的：一个 artifact
+    // 是工具还是扩展由它自己导出的 facet 决定（`crate::extensions`）。bin 工具的执行器还没接，
+    // 扫描时会明确告警「可执行但没接」而不是静默忽略。
+    //
+    // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
+    // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
+    let registry = Registry::new(config.tool_defaults());
+    let registry = pie::extensions::install_tools(registry, &config.storage.extensions());
     let registry = tools_from_spec(cli.tools.as_deref(), registry);
 
     // TTY 且没有任务 → 进 TUI（`-r` / `-s` 就接着那个会话聊）；非 TTY 保持原来的行为
@@ -500,57 +505,34 @@ async fn run(cli: Cli) -> i32 {
 /// `pie setup`：把数据根（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`）下缺的默认件补齐 ——
 /// 默认配置文件 + 全局记忆种子 + `envs/base`（Python 环境）。
 ///
-/// 落点与成败全交给 [`config::Storage::setup`]（路径跟 `pie_dir` 走，不在这儿拼），
-/// 这里只负责打印。**非交互**（只写默认值，之后自己改），已存在的文件**一律不覆盖**
-/// （里面可能有用户自己的 key 与记忆）→ 重复跑安全、幂等。
+/// 落点与成败全交给 [`config::Storage::setup`]（路径跟 `pie_dir` 走，不在这儿拼）。**非交互**
+/// （只写默认值，之后自己改），已存在的文件**一律不覆盖**（里面可能有用户自己的 key 与记忆）
+/// → 重复跑安全、幂等。**成功时一个字节都不打**（要的就是安静）；只有真出错才走 stderr。
 fn setup_main(cli: &Cli) -> i32 {
     let storage = config::Storage::from_env();
     let report = storage.setup(cli.config.as_deref());
     let mut code = 0;
 
-    match &report.config_file {
-        Ok((path, created)) => {
-            let label = if *created { "已创建" } else { "已存在" };
-            println!("配置文件  {label}  {}", path.display());
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            code = 1;
-        }
+    if let Err(e) = &report.config_file {
+        eprintln!("{e}");
+        code = 1;
     }
-    match &report.memory {
-        Ok((path, created)) => {
-            let label = if *created { "已创建" } else { "已存在" };
-            println!("全局记忆  {label}  {}", path.display());
-        }
-        Err(e) => {
-            eprintln!(
-                "写入全局记忆失败（{}）: {e}",
-                storage.global_memory().display()
-            );
-            code = 1;
-        }
-    }
-    // 默认 Python 环境（`repl` 与 Python 工具共用）：`uv` 建的 `envs/base`。
-    // 建不成**不算 setup 失败**——只是 `repl` / Python 工具没得用，说清楚就行（`Err` 只打告警）。
-    match &report.python_env {
-        Ok(msg) => println!("Python 环境  {msg}"),
-        Err(msg) => eprintln!("Python 环境  跳过  {msg}"),
-    }
-
-    if code != 0 {
-        return code;
-    }
-    if let Ok((_, true)) = report.config_file {
-        println!("接着：按需改上面的 model / base_url / api_key，再跑 `pie \"任务\"`。");
-        println!(
-            "Python 依赖装进这一处就行（`repl` 与用 Python 写的工具共用同一个环境）：\n  uv pip install --python {} <包>",
-            storage.base_env_python().display()
+    if let Err(e) = &report.memory {
+        eprintln!(
+            "写入全局记忆失败（{}）: {e}",
+            storage.global_memory().display()
         );
-    } else {
-        println!("三样都在，未改动。");
+        code = 1;
     }
-    0
+    // 默认 Python 环境（`repl` 与 Python 工具共用）：`uv` 建的 `envs/base`。建不成**不算 setup
+    // 失败**——只是 `repl` / Python 工具没得用，告警一句就行。⚠ 没开 `repl` 的构建里这个 `Err`
+    // 是正常情形（压根不需要 Python）→ 不吭声，否则每次都冒一句「跳过」。
+    if cfg!(feature = "repl") {
+        if let Err(msg) = &report.python_env {
+            eprintln!("Python 环境  {msg}");
+        }
+    }
+    code
 }
 
 /// `pie sessions`：列出历史会话。

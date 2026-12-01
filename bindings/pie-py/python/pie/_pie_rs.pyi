@@ -326,7 +326,7 @@ class Cancel:
     def __init__(self) -> None: ...
     def cancel(self) -> None: ...
     @property
-    def cancelled(self) -> bool: ...
+    def is_cancelled(self) -> bool: ...
 
 class Subscription:
     """`Session.on(..)` 的返回值：退订凭据。
@@ -826,8 +826,8 @@ class Pie:
         """`judge` 的同步版（内部 block_on）。"""
     def cancel(self) -> None: ...
 
-    def cancelled(self) -> bool:
-        """这一支是否已被取消（自己或上游的）——`while not p.cancelled():` 用。"""
+    def is_cancelled(self) -> bool:
+        """这一支是否已被取消（自己或上游的）——`while not p.is_cancelled():` 用。"""
 
     def usage(self) -> dict[str, Any]: ...
 

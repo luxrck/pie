@@ -21,6 +21,8 @@ use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 use super::pane::{self, WrapMode};
 use super::theme::{Palette, Status};
 use crate::llm::Message;
@@ -42,27 +44,6 @@ const IMAGE_RATIO_MIN: u16 = 20;
 const IMAGE_RATIO_MAX: u16 = 100;
 /// 滚轮一格（`delta` = ±3）换算出的缩放步长（百分比）。
 const ZOOM_STEP: i32 = 5;
-
-/// 顶层视图（tab）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    /// 对话：消息流 + 输入框。
-    Chat,
-    /// REPL 画布：`repl` 工具的 code / 输出。
-    Repl,
-}
-
-impl Tab {
-    /// 状态栏上显示的名字：**一个字符**（`c` = 对话、`r` = REPL 画布）。
-    ///
-    /// 两档挨着显示成 `cr`，靠强调色 + 粗体区分当前那一档——一个字符就够认，省出状态栏宽度。
-    pub fn label(self) -> &'static str {
-        match self {
-            Tab::Chat => "c",
-            Tab::Repl => "r",
-        }
-    }
-}
 
 /// 一次 `repl` 调用 → 一条记录。
 struct Entry {
@@ -302,6 +283,39 @@ impl Repl {
     /// 上限在渲染时按实际行数夹（那时才知道总行数）。
     pub fn scroll(&mut self, delta: i32) {
         self.scroll_from_bottom = (self.scroll_from_bottom as i32 + delta).max(0) as u16;
+    }
+
+    /// 画布自己的键：`Alt+↑↓`（不依赖鼠标的滚动）与 `PgUp`/`PgDn` 在这里滚的是**画布**。
+    ///
+    /// 返回 `true` = 已消费。这几个键的语义只有画布知道，所以判断留在这儿 —— `App` 那边只剩
+    /// 一句转发，不再在每个键上分叉。
+    pub fn on_key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll(3),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.scroll(-3),
+            KeyCode::PageUp => self.scroll(8),
+            KeyCode::PageDown => self.scroll(-8),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 滚轮落在画布上：悬在**图浮层**上 = 缩放那张图，其余地方滚画布。
+    ///
+    /// 命中靠上一帧记下的矩形（零矩形 = 没图 → 不会误命中）。
+    pub fn wheel(&mut self, column: u16, row: u16, delta: i32) {
+        let area = self.image_area;
+        let over_image = area.width > 0
+            && area.height > 0
+            && column >= area.x
+            && column < area.right()
+            && row >= area.y
+            && row < area.bottom();
+        if over_image {
+            self.zoom(-delta); // `ScrollUp`（-3）= 放大
+        } else {
+            self.scroll(delta);
+        }
     }
 
     /// 缩放图浮层：`delta` **正 = 放大**（一次滚轮 = ±3 → ±15%）。

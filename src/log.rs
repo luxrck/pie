@@ -12,6 +12,9 @@
 //! 单个块，不然每重试一次就多一行；`progress_done` 宣布这串进度结束（成功或放弃），
 //! TUI 侧把那个块撤掉。`key` 由发进度的一方给（重试就用「哪个请求」），这样并行的两条
 //! 流程（回合请求 / 启动时拉模型列表）各占一块，不会互相覆盖。
+//!
+//! **不在这里的东西**：状态栏具名段、tab 面板、对话框 —— 它们是**结构化 UI**，判据是
+//! 「没有 TUI 时还有没有意义」（它们没有 stderr 形态），所以住在 [`crate::ui`]。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -97,6 +100,10 @@ pub fn progress(key: &str, msg: impl Into<String>) {
     })
 }
 
+/// [`crate::ui::status`] 原来住在这里（`Kind::Status`），搬走的判据是「非 TUI 模式下它有没有
+/// 意义」：一次性模式没有状态栏，它是那儿一个永远静默的分支。
+///
+/// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
 /// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
 ///
 /// `text` 非空 = 收尾那一行打完再换行（非 TUI 时就地刷新出最终形态，如 `✓ 3 轮 · 8 steps`）。
@@ -435,6 +442,7 @@ fn emit(notice: Notice) {
             }
             let _ = writeln!(err, "{text}");
         }
+        // 状态栏在 stderr 上没有对应物 —— 那一档已搬到 `crate::ui`，这里不再有分支。
         Kind::ProgressDone => {
             if open.as_deref() == Some(notice.key.as_str()) {
                 if notice.text.is_empty() {
@@ -500,7 +508,7 @@ mod tests {
     ///
     /// 槽位是**进程级**的 → 别的用例同时 `warn` 出来的东西也会进这个 sink。所以断言只比较
     /// **本用例自己那几条**（靠 `[retry]` / `流式请求` 识别），否则并行跑时随机红
-    /// （`shplugin` / `pyplugin` 那些「坏脚本跳过」的告警就是噪音源）。
+    /// （以前插件装盘的告警就是噪音源，插件退役后少了一大块）。
     #[test]
     fn installed_sink_takes_over_until_dropped() {
         fn ours(seen: &[String]) -> Vec<&str> {

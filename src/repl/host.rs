@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -81,13 +81,14 @@ impl Spec {
     }
 }
 
-/// 取消 / 超时怎么打断这次请求。
+/// 取消 / 超时怎么打断这次请求：给进程组发 `sig`（**尽量保住状态**），
+/// 再等 `grace` 里驱动自己回帧；及时回就算成功，否则按组 `SIGKILL`（丢状态，下次懒重启）。
+///
+/// （以前还有个「直接 kill、不商量」的变体，只服务 pyplugin 的取消；repl 只用协商式，删了。）
 #[derive(Clone, Copy, Debug)]
-pub enum Interrupt {
-    /// 给进程组发 `sig`（**尽量保住状态**）：超时路径再等 `grace` 里驱动自己回帧，及时回就算成功。
-    Signal { sig: i32, grace: Duration },
-    /// 直接按进程组 SIGKILL（丢状态，下次调用懒重启）。
-    Kill,
+pub struct Interrupt {
+    pub sig: i32,
+    pub grace: Duration,
 }
 
 /// 一次请求的结局。
@@ -101,25 +102,27 @@ pub enum Outcome {
 /// `id` →（**进程代**，应答通道）。见模块头「应答路由带进程代」。
 type Pending = Arc<Mutex<HashMap<u64, (u64, oneshot::Sender<Value>)>>>;
 
-/// 宿主**主动发起**的方法调用（`{"call":M,"method":…}`）的处理器：给回执那个值。
+/// 驱动正文超过这么多字节就**落临时文件**，不用 `-c` 传。
 ///
-/// 为什么需要它：扩展要能「改当前实例」（`S.set_model(…)` 之类），而那些方法调用是 **host → rust**
-/// 方向 —— 与工具调用（rust → host）反向。两个方向的 `id` 各用各的键（`call` / `id`），不撞车。
-pub type CallHandler = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
+/// Windows 的 `CreateProcess` 命令行上限是 **32767 字符**，而 `repl` 的驱动正文 12 KB ——
+/// 现在还没撞上限，但留这条阈值免得驱动一长大就在 Windows 上悄悄起不来。
+/// 阈值取 8 KB：当前驱动就走文件那条路（`python <文件>`），行为与 `-c` 一致。
+const MAX_INLINE_DRIVER: usize = 8 * 1024;
+
+/// 临时驱动文件名的序号（同一进程可以有好几个宿主：每个会话一个 `repl`）。
+static DRIVER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 一个长活 Python 宿主：有进程就写、没有就起、死了下次调用懒重启。
 pub struct PyHost {
     spec: Spec,
+    /// 驱动正文太长时落的临时文件（`None` = 直接走 `-c`）。见 [`MAX_INLINE_DRIVER`]。
+    /// 生命周期跟这个 `PyHost` 走：最后一个 `Arc` 掉了就删（懒重启复用同一份文件）。
+    driver_file: Option<PathBuf>,
     /// 写通道（`None` = 还没起 / 已死）。
     ///
     /// `Arc` 是为了让**读线程**也能写 —— 宿主发来的 `call` 帧由读线程接、回执也得由它写
     /// （那两个方向共用这根管道）。
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    /// 宿主主动发起的调用交给它（`pyplugin` 在 `load` 时挂；`repl` 没有 → 回一条错误）。
-    ///
-    /// `OnceLock` 而不是 `Option`：挂的时候 `start` 已经跑过了（首行清单读完才知道要不要挂），
-    /// 读线程拿的是 `Arc` clone → 后挂也生效。
-    on_call: Arc<OnceLock<CallHandler>>,
     /// 当前进程的 pid（0 = 没有）——信号路径**只读它，不碰锁**（取消要能立刻发出去）。
     pid: AtomicU32,
     /// 当前进程还活着吗（读线程 EOF / 被杀时置 false）→ 下次请求懒重启。
@@ -134,10 +137,31 @@ pub struct PyHost {
 impl PyHost {
     /// 起一个宿主：spawn + 读首行清单（原样返回，由调用方解释）。
     pub async fn start(spec: &Spec) -> Result<(Arc<Self>, Value), String> {
+        // 正文太长就不走 `-c`（Windows 命令行的 32767 字符上限，见 [`MAX_INLINE_DRIVER`]）。
+        let driver_file = if spec.driver.len() > MAX_INLINE_DRIVER {
+            let seq = DRIVER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("pie-driver-{}-{seq}.py", std::process::id()));
+            // ⚠ 必须补一行 **coding cookie**，否则 macOS 自带的 Python 3.9 会在
+            // 「一行里多字节字符超过几百字节」时误报
+            // `SyntaxError: Non-UTF-8 code starting with '\xe5'` —— 那是 CPython 老版本
+            // tokenizer 的读缓冲区边界 bug（多字节序列被切在块边界上），**`-c` 那条路不会踩**
+            // （源码是已解码的 str）。实测：同一份中文文本，400 字节一行必挂、加 cookie 就好。
+            // 驱动里中文注释/文档串很多，不补这行 `repl` 在系统 Python 上直接起不来。
+            let mut body = String::with_capacity(spec.driver.len() + 24);
+            body.push_str("# -*- coding: utf-8 -*-\n");
+            body.push_str(&spec.driver);
+            std::fs::write(&path, &body).map_err(|e| {
+                format!("[{}] 写驱动文件失败（{}）: {e}", spec.label, path.display())
+            })?;
+            Some(path)
+        } else {
+            None
+        };
         let host = Arc::new(Self {
             spec: spec.clone(),
+            driver_file,
             stdin: Arc::new(AsyncMutex::new(None)),
-            on_call: Arc::new(OnceLock::new()),
             pid: AtomicU32::new(0),
             alive: Arc::new(AtomicBool::new(false)),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -150,27 +174,22 @@ impl PyHost {
         Ok((host, manifest))
     }
 
-    /// 标签（错误消息里那个名字）。
-    pub fn label(&self) -> &str {
-        &self.spec.label
-    }
-
-    /// 挂上「宿主主动发起的调用」的处理器（`pyplugin` 用；不挂 → 那种帧回一条错误）。
-    pub fn set_call_handler(&self, handler: CallHandler) {
-        let _ = self.on_call.set(handler);
-    }
-
     /// 起子进程 + 读首行清单，把剩下的 stdout 交给读线程；返回 `stdin` 让调用方自己存
     /// （不能由这儿去锁 `self.stdin`：`ensure` 正持着它）。
     async fn spawn(&self) -> Result<(Value, ChildStdin), String> {
         let spec = &self.spec;
         let mut cmd = tokio::process::Command::new(&spec.python);
         // `-X utf8`：中文经 stdin/stdout 进出不靠 locale；`-u`：别让 stdout 缓冲住一行应答
-        cmd.arg("-X")
-            .arg("utf8")
-            .arg("-u")
-            .arg("-c")
-            .arg(&spec.driver);
+        cmd.arg("-X").arg("utf8").arg("-u");
+        // 长正文走临时文件（`python <文件> <插件…>`）；短的就还 `-c`（`sys.argv[1:]` 两种一样）
+        match &self.driver_file {
+            Some(path) => {
+                cmd.arg(path);
+            }
+            None => {
+                cmd.arg("-c").arg(&spec.driver);
+            }
+        }
         cmd.args(&spec.files);
         for (key, value) in &spec.env {
             cmd.env(key, value);
@@ -239,7 +258,6 @@ impl PyHost {
             Arc::clone(&self.stdin),
             Arc::clone(&self.pending),
             Arc::clone(&self.alive),
-            Arc::clone(&self.on_call),
             generation,
             spec.label.clone(),
         ));
@@ -257,37 +275,6 @@ impl PyHost {
         Ok(())
     }
 
-    /// 写一行就走（**不等应答**）：给「观察类」的事件用 —— 没人要回话，宿主那边卡住也不影响回合。
-    ///
-    /// 不带 `id`：宿主按「没有 `id`」判定这次不用回。
-    pub async fn notify(&self, payload: Value) -> Result<(), String> {
-        self.ensure().await?;
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| format!("[{}] 请求序列化失败: {e}", self.spec.label))?;
-        line.push('\n');
-        let mut guard = self.stdin.lock().await;
-        let Some(stdin) = guard.as_mut() else {
-            return Err(format!("[{}] 宿主没起来", self.spec.label));
-        };
-        let written = async {
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await
-        }
-        .await;
-        if let Err(e) = written {
-            self.alive.store(false, Ordering::SeqCst);
-            return Err(format!(
-                "[{}] 写事件失败: {e}{}",
-                self.spec.label,
-                self.stderr_suffix()
-            ));
-        }
-        Ok(())
-    }
-
-    /// 发一次请求 + 等这一 `id` 的应答（race 取消 / 超时）。
-    ///
-    /// `payload` 必须是 JSON 对象：本模块会往里加 `id`。
     pub async fn request(
         &self,
         payload: Value,
@@ -363,21 +350,14 @@ impl PyHost {
                 )),
             },
             _ = &mut cancel_wait => {
-                match interrupt {
-                    Interrupt::Kill => self.kill_and_mark(),
-                    Interrupt::Signal { sig, .. } => self.kill_group(sig),
-                }
+                self.kill_group(interrupt.sig);
                 Ok(Outcome::Cancelled)
             }
             _ = &mut timeout_wait => {
-                match interrupt {
-                    Interrupt::Kill => {
-                        self.kill_and_mark();
-                        Ok(Outcome::TimedOut)
-                    }
-                    Interrupt::Signal { sig, grace } => {
-                        self.kill_group(sig); // 先商量（尽量保住状态）
-                        match tokio::time::timeout(grace, &mut rx).await {
+                {
+                    {
+                        self.kill_group(interrupt.sig); // 先商量（尽量保住状态）
+                        match tokio::time::timeout(interrupt.grace, &mut rx).await {
                             Ok(Ok(value)) => Ok(Outcome::Reply(value)),
                             _ => {
                                 self.kill_and_mark();
@@ -428,7 +408,7 @@ impl PyHost {
     }
 }
 
-/// 读线程：按 `id` 把应答交还对应的调用；`call` 帧（**宿主主动发起**）交给 `on_call` 并写回执；
+/// 读线程：按 `id` 把应答交还对应的调用；`call` 帧（**宿主主动发起**）回一条错误回执；
 /// EOF（进程死了 / 被杀了）→ 丢掉**本代**在飞的调用。
 ///
 /// ⚠ 两个方向的 `id` 各用各的键：rust → host 是 `id`，host → rust 是 `call`；回执用 `call_reply`
@@ -440,7 +420,6 @@ async fn reader_loop(
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     pending: Pending,
     alive: Arc<AtomicBool>,
-    on_call: Arc<OnceLock<CallHandler>>,
     generation: u64,
     label: String,
 ) {
@@ -453,12 +432,10 @@ async fn reader_loop(
                 continue;
             }
         };
-        // 宿主主动发起的调用：当场算回执，再写回去（不等下一轮）
+        // 宿主主动发起的调用（host → rust）：**repl 的驱动不会发这种帧**；
+        // 万一收到就回一条错误回执 —— 让对端有个明确的结局，而不是干等。
         if let Some(call_id) = value.get("call").and_then(Value::as_u64) {
-            let result = match on_call.get() {
-                Some(handler) => handler(&value),
-                None => json!({"ok": false, "error": "这个宿主没有配动作处理器"}),
-            };
+            let result = json!({"ok": false, "error": "这个宿主没有动作处理器"});
             let reply = json!({"call_reply": call_id, "result": result}).to_string() + "\n";
             let mut guard = stdin.lock().await;
             let Some(child_stdin) = guard.as_mut() else {
@@ -517,12 +494,28 @@ async fn stderr_loop(stderr: ChildStderr, tail: Arc<Mutex<Vec<String>>>, prefix:
     }
 }
 
+impl Drop for PyHost {
+    fn drop(&mut self) {
+        if let Some(path) = self.driver_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     /// 有 python3 才跑（本模块的测试都要真解释器；没有就跳过，与 `repl` 的测试同款）。
+    /// 测试里的「别打断」：这些用例不取消也不超时，signal/grace 都不会走到。
+    fn no_interrupt() -> Interrupt {
+        Interrupt {
+            sig: 0,
+            grace: Duration::ZERO,
+        }
+    }
+
     fn python3() -> Option<&'static str> {
         std::process::Command::new("python3")
             .args(["-c", "pass"])
@@ -571,6 +564,38 @@ while True:
         assert!(err.contains("no IPython"), "stderr 要带上：{err}");
     }
 
+    /// 驱动正文超过 `MAX_INLINE_DRIVER` → 落临时文件、用 `python <文件>` 跑（而不是 `-c`）：
+    /// Windows 命令行上限 32767 字符，而 pyplugin 的正文已经 35 KB。行为必须与 `-c` 完全一样
+    /// （`sys.argv[1:]` 还是那批插件文件）。
+    #[tokio::test]
+    async fn a_long_driver_goes_through_a_temp_file() {
+        let Some(_py) = python3() else { return };
+        // 正文里必须有一段**长中文行**：那正是 CPython 3.9 tokenizer 会炸的形状
+        // （加 coding cookie 之前这条测试会挂，见 `PyHost::start` 里的注释）。
+        let driver = format!(
+            "{}\nPIE_LONG_CJK = {:?}\n{ECHO}",
+            "#".repeat(MAX_INLINE_DRIVER),
+            "中文".repeat(400)
+        );
+        let spec = Spec::new("test", "python3", &driver);
+        let (host, manifest) = PyHost::start(&spec).await.expect("长正文也能起");
+        assert_eq!(manifest["ready"], true);
+        assert!(host.driver_file.is_some(), "该走临时文件那条路");
+        let path = host.driver_file.clone().expect("有路径");
+        assert!(path.exists(), "跑着的时候文件得在");
+        let out = host
+            .request(json!({ "echo": "long" }), None, None, no_interrupt())
+            .await
+            .expect("回帧");
+        let value = match out {
+            Outcome::Reply(value) => value,
+            other => panic!("要有应答：{other:?}"),
+        };
+        assert_eq!(value["echo"], "long");
+        drop(host); // 最后一个 `Arc` → 临时文件该被删
+        assert!(!path.exists(), "宿主掉了就把临时驱动文件删掉");
+    }
+
     /// 乱序应答按 `id` 路由：慢的先发、快的先回，两条各自拿到自己的结果。
     #[tokio::test]
     async fn replies_route_by_id_even_when_they_come_back_out_of_order() {
@@ -580,13 +605,13 @@ while True:
             json!({"delay": 300, "echo": "slow"}),
             None,
             None,
-            Interrupt::Kill,
+            no_interrupt(),
         );
         let fast = host.request(
             json!({"delay": 10, "echo": "fast"}),
             None,
             None,
-            Interrupt::Kill,
+            no_interrupt(),
         );
         let (slow, fast) = tokio::join!(slow, fast);
         let echo = |outcome: Result<Outcome, String>| match outcome.expect("该有应答") {
@@ -602,7 +627,7 @@ while True:
     async fn a_dead_host_restarts_lazily() {
         let Some(_py) = python3() else { return };
         let host = start(ECHO).await;
-        let first = host.request(json!({}), None, None, Interrupt::Kill).await;
+        let first = host.request(json!({}), None, None, no_interrupt()).await;
         let pid = |outcome: &Result<Outcome, String>| match outcome {
             Ok(Outcome::Reply(value)) => value["pid"].as_u64().unwrap(),
             other => panic!("要有应答：{other:?}"),
@@ -614,7 +639,7 @@ while True:
         // 固定 sleep 200ms → 偶发“宿主没有应答”）。改成：反复试，直到它自己重启（带上限）。
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let second: Result<Outcome, String> = loop {
-            match host.request(json!({}), None, None, Interrupt::Kill).await {
+            match host.request(json!({}), None, None, no_interrupt()).await {
                 Ok(outcome) => break Ok(outcome),
                 Err(e) => {
                     assert!(
@@ -634,7 +659,7 @@ while True:
         let Some(_py) = python3() else { return };
         let host = start(ECHO).await;
         let err = host
-            .request(json!("裸字符串"), None, None, Interrupt::Kill)
+            .request(json!("裸字符串"), None, None, no_interrupt())
             .await
             .unwrap_err();
         assert!(err.contains("必须是 JSON 对象"), "{err}");

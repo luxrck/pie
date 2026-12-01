@@ -658,9 +658,12 @@ impl PyPie {
         self.inner.cancel();
     }
 
-    /// 这一支是否已被取消（自己或上游）——`while not p.cancelled():` 用。
-    fn cancelled(&self) -> bool {
-        self.inner.cancelled()
+    /// 这一支是否已被取消（自己或上游）——`while not p.is_cancelled():` 用。
+    ///
+    /// ⚠ 名字是 `is_cancelled`（不是 `cancelled`）：`cancelled()` 在 Rust 侧专指「等到取消为止」
+    /// （`Cancel::cancelled().await`），一个名字只能有一个意思。
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
     }
 
     /// 累计用量：`{calls, prompt_tokens, completion_tokens, ...}`。

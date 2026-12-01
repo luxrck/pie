@@ -66,8 +66,15 @@ def _wants_proxy(fn) -> bool:
         anno = get_type_hints(fn).get(first.name, first.annotation)
     except Exception:  # 解不开（环形引用 / 怪注解）→ 用原始注解
         anno = first.annotation
-    # 字符串也算：`from __future__ import annotations` 下没解开的形态
-    return anno is SessionProxy or anno == "SessionProxy"
+    # 三种都算：同一个类 / `from __future__ import annotations` 下没解开的字符串 /
+    # **另一份实现**的 `SessionProxy`（插件 `from pie import SessionProxy` 拿到的是绑定包里那个
+    # 类，而宿主可能用的是内嵌那份 —— 两个类不是同一个对象）。按名字认就够了：它本来就是个
+    # 空标记类，没有行为可区分。
+    return (
+        anno is SessionProxy
+        or anno == "SessionProxy"
+        or getattr(anno, "__name__", None) == "SessionProxy"
+    )
 
 
 

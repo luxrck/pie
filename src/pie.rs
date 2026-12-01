@@ -428,8 +428,8 @@ impl Pie {
     }
 
     /// 这一支当前是否已被取消（自己的信号 **或** 上游的）——`Batch`/宿主循环判“还要不要继续派活”用。
-    pub fn cancelled(&self) -> bool {
-        self.inner.cancelled()
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
     }
 
     /// 累计用量（调用次数 / token / 命中缓存的 token）。
@@ -1401,7 +1401,7 @@ impl<'a> Chat<'a> {
         let mut pie = self.pie.clone();
         // 不粘滞：每次新的 `chat` 都从“未停”开始
         pie.inner.halt.reset();
-        if pie.inner.cancelled() {
+        if pie.inner.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let inner = &self.pie.inner; // 只用来读步数/并发这些**不随步骤变**的默认
@@ -1458,7 +1458,7 @@ impl<'a> Chat<'a> {
                 ChatStep::Next(f) => {
                     let mut stage_index = 0usize;
                     loop {
-                        if pie.inner.cancelled() {
+                        if pie.inner.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
                         if max_turns.is_some_and(|m| texts.len() >= m) {
@@ -1557,7 +1557,7 @@ impl Inner {
 
 impl Inner {
     /// 这一支是否已被要求停（自己的信号 **或** 上游的）。
-    fn cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.halt.is_cancelled() || self.upstream.as_ref().is_some_and(|u| u.is_cancelled())
     }
 
@@ -1581,7 +1581,7 @@ impl Inner {
         parallel_tools: Option<bool>,
         extra_stop: Option<&Cancel>,
     ) -> Result<(String, usize)> {
-        if self.cancelled() || extra_stop.is_some_and(Cancel::is_cancelled) {
+        if self.is_cancelled() || extra_stop.is_some_and(Cancel::is_cancelled) {
             return Err(Error::Cancelled);
         }
         let calls_before = sess.usage.calls;
@@ -1961,7 +1961,7 @@ impl Pie {
     ) -> Result<Completion> {
         // 无状态调用没人替它跑工具 → 尾部悬空 `tool_calls` 直接报错，别等 400
         validate_batch(messages, false).map_err(Error::Args)?;
-        if self.inner.cancelled() {
+        if self.inner.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let stop = self.inner.halt.clone();
@@ -4988,7 +4988,7 @@ mod tests {
         assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
 
         // ② 已经取消：直接 Cancelled（不发请求）
-        assert!(pie.cancelled());
+        assert!(pie.is_cancelled());
         assert!(matches!(
             pie.llm("hi", LlmOptions::default()).await,
             Err(Error::Cancelled)
@@ -5205,18 +5205,18 @@ mod tests {
 
         // ① 先取消一次 → 下一次 chat 照常（`Chat` 开头会复位）
         pie.cancel();
-        assert!(pie.cancelled());
+        assert!(pie.is_cancelled());
         assert_eq!(
             pie.chat("hi").await.expect("不粘滞：下一次照常").text,
             "hello"
         );
-        assert!(!pie.cancelled(), "链条跑完就回到未停状态");
+        assert!(!pie.is_cancelled(), "链条跑完就回到未停状态");
 
         // ② 往上不传：子停 → 父不动
         let child = pie.fork(Inherit::None).expect("派生");
         child.cancel();
-        assert!(child.cancelled());
-        assert!(!pie.cancelled(), "子停不能把父也停了");
+        assert!(child.is_cancelled());
+        assert!(!pie.is_cancelled(), "子停不能把父也停了");
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// 带父历史的 fork 能继续跑（历史真的在），且 `at` 之后不能再换落点。
@@ -6375,7 +6375,7 @@ mod tests {
         // 会话被归还（RAII），而且下一回合能继续用（`stop` 不是粘滞的）
         assert!(p.try_history().is_ok(), "stop 之后会话要还回来");
         assert!(
-            p.cancelled(),
+            p.is_cancelled(),
             "stop 之后处于“停”的状态（下一次 chat 会把它复位）"
         );
 

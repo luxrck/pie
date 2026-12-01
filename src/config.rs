@@ -238,11 +238,20 @@ impl Storage {
         self.envs().join("base")
     }
 
-    /// **插件目录**：`<root>/plugins/`（工具与扩展的代码都往这儿丢）。
+    /// **扩展目录**：`<root>/extensions/`（`docs/wasm-extension.md` / `docs/tool-contract.md`）。
     ///
-    /// **约定目录、存在即用**（与 `envs/base` 同一条风格）：往这儿丢 `*.py`（Python 工具 /
-    /// 扩展）或 `*.sh`（shell 工具）就生效，不用写 `[python] plugins`（两者可共存；见
-    /// `Config::python_plugin_entries` 与 `crate::shplugin`）。
+    /// **混装**：bin 工具（可执行文件）、wasm 工具（导出 `run`）、wasm 扩展（导出 `pie:ext/events`）
+    /// 都放这里 —— 按 artifact 自己声明的能力分派（`crate::extensions::scan`），不按目录分。
+    pub fn extensions(&self) -> PathBuf {
+        self.root.join("extensions")
+    }
+
+    /// **旧的插件目录**：`<root>/plugins/`。
+    ///
+    /// ⚠ 2026-12 起**没有任何消费者**（pyplugin / shplugin 已退役），而且**不会再回来了**：
+    /// 新的加载入口是 `<root>/extensions/`（[`Storage::extensions`]）—— bin 工具与 wasm 扩展
+    /// **混装在一个目录**，按 artifact 自己声明的 facet 分派（`crate::extensions`）。
+    /// 这个访问器留着只因它是公开 API（外部可能引用）—— 不要往这里加消费者。
     pub fn plugins(&self) -> PathBuf {
         self.root.join("plugins")
     }
@@ -478,13 +487,17 @@ impl Storage {
     /// 确保默认 Python 环境 `envs/base` 可用（`pie setup` 调）：没有 uv 或建不成就**回一句告警文案**
     /// （`Err`），setup 不该因此失败。
     ///
+    /// ⚠ **只有 `repl` feature 才需要它**（2026-12 起）：Python 工具那条路已随 `pyplugin` 退役，
+    /// bin / wasm 工具都是自带运行时的可执行文件或组件 —— 默认构建里 Python 唯一消费者就是 `repl`。
+    /// 所以没开 feature 时这一项直接跳过，一个 venv 都不建（别为一个没编进来的功能装 3 个包）。
+    ///
     /// 幂等：venv 已在就不建；默认那三样（`IPython` / `httpx2` / `matplotlib`）都在就不装
-    /// （用户自己的依赖自己 `uv pip install --python <环境>/bin/python …` 装进这个环境 ——
-    /// `repl` 与 Python 工具都能 import）。
+    /// （用户自己的依赖自己 `uv pip install --python <环境>/bin/python …` 装进这个环境）。
+    #[cfg(feature = "repl")]
     pub fn ensure_base_env(&self) -> Result<String, String> {
-        // 默认依赖只这三样，缺哪样装哪样（理由分别是 `repl` 的本体、Python 工具的 HTTP 客户端、`repl` 的画图回传）：
+        // 默认依赖只这三样，缺哪样装哪样（**都是 `repl` 用的**：Python 工具那条路已随 pyplugin 退役）：
         //   IPython    —— `repl` 跑的就是它（系统 python3 通常没有）；
-        //   httpx2     —— Python 写的工具发 HTTP 就用它（httpx 已停维护，`examples/web_search.py` 用它）；
+        //   httpx2     —— repl 里 import 就用得上（httpx 已停维护，那是它在新环境里的包名）；
         //   matplotlib —— `repl` 里画的 figure 能随结果回传、界面直接显示。
         const PACKAGES: [(&str, &str); 3] = [
             ("IPython", "ipython"),
@@ -573,20 +586,59 @@ impl Storage {
         ))
     }
 
+    /// 没开 `repl`：Python 环境这一项**整个跳过**（见上面那条注释）。
+    #[cfg(not(feature = "repl"))]
+    pub fn ensure_base_env(&self) -> Result<String, String> {
+        Err("这个构建没开 `repl` feature，不需要 Python 环境（要就 `cargo install --features repl`）"
+            .to_string())
+    }
+
     /// `pie setup`：把数据根（[`pie_dir`] 的搜索结果）下缺的默认件补齐 —— 默认配置文件、
     /// 全局记忆种子、`envs/base`。**非交互**（只写默认值）、已存在一律不覆盖 → 幂等；
     /// 成败逐项交给调用方打印（见 [`SetupReport`]）。
     pub fn setup(&self, explicit_config: Option<&Path>) -> SetupReport {
         SetupReport {
+            dirs: self.ensure_dirs(),
             config_file: self.ensure_config_file(explicit_config),
             memory: self.ensure_global_memory_file(),
             python_env: self.ensure_base_env(),
         }
     }
+
+    /// 把数据根下**该有的目录**建出来（幂等）。
+    ///
+    /// 建这些是为了「一眼看得见该往哪放东西」，不是为了运行时（各处用的时候本来就会 `create_dir_all`）：
+    /// 尤其 `extensions/` —— 用户得先知道有这么个目录，才会往里丢工具。
+    ///
+    /// 返回 `(路径, 是否这次新建)`。`envs/` 只在这个构建真需要 Python 时才算（见 [`Self::ensure_base_env`]）。
+    pub fn ensure_dirs(&self) -> Vec<(PathBuf, bool)> {
+        let mut want = vec![
+            self.root.clone(),
+            self.sessions(),
+            self.files(),
+            self.extensions(),
+        ];
+        // 用 `cfg!` 而不是 `#[cfg]`：没有 `repl` 的构建里那句 `push` 仍存在，所以 `mut` 不算多余。
+        if cfg!(feature = "repl") {
+            want.push(self.envs());
+        }
+        want.into_iter()
+            .map(|path| {
+                let created = !path.exists();
+                match std::fs::create_dir_all(&path) {
+                    // 已经存在 → `created` 是 false；建成功 → 看是不是刚建的
+                    Ok(()) => (path, created),
+                    Err(_) => (path, false),
+                }
+            })
+            .collect()
+    }
 }
 
-/// `pie setup` 的结果：三样各自成 / 败（落点与成败都在这儿定，打印归 CLI）。
+/// `pie setup` 的结果：四样各自成 / 败（落点与成败都在这儿定，打印归 CLI）。
 pub struct SetupReport {
+    /// 数据根下建出来的目录：`(路径, 是否这次新建)`
+    pub dirs: Vec<(PathBuf, bool)>,
     /// 默认配置文件 `(路径, 是否新建)`；`-c` / `PIE_CONFIG_FILE` 能把它指到别处。
     pub config_file: Result<(PathBuf, bool), ConfigError>,
     /// 全局记忆种子 `(路径, 是否新建)`。
@@ -966,19 +1018,14 @@ impl Default for CompactionConfig {
     }
 }
 
-/// `[python]` 段：Python 相关的东西放一处 —— `interpreter` 给 `repl`（`_python` 的默认值）
-/// 与 Python 工具宿主（`pyplugin`）**共用**：指向同一个 venv，工具里装了的包 repl 里也就有。
+/// `[python]` 段：Python 相关的东西放一处 —— `interpreter` 给 `repl`（`_python` 的默认值）。
+/// 以前 Python 工具宿主也共用它，插件退役后只剩 `repl` 一个消费者。
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct PythonConfig {
     /// 解释器路径/命令（缺省：各消费者自己的默认 —— `python3`，Windows `python`）。
+    /// 现在只有 `repl` 用它（插件宿主已随 pyplugin 退役）。
     pub interpreter: Option<String>,
-    /// **插件文件**（或目录；目录取其下 `*.py`，不递归）；`~` 会展开。
-    ///
-    /// 一个文件 = 一个插件：可以只写 `@tool`（给模型一个工具）、只写 `session.on(…)`（挂一个扩展）、
-    /// 或者两者都写。旧配置里的 `tools` 键靠 alias 照读（那时只有工具，没有扩展）。
-    #[serde(alias = "tools")]
-    pub plugins: Vec<String>,
 }
 
 /// `[tui]` 段（TUI 还没移植，先把配置形状收着，保证老配置文件能读进来）。
@@ -1174,7 +1221,7 @@ pub struct Config {
     pub theme: String,
     /// 按工具名设默认私有参数（下划线开头，不进 schema）。
     pub tools: HashMap<String, toml::Value>,
-    /// `[python]`：解释器 + 用 Python 写的工具（见 `crate::pyplugin`）。
+    /// `[python]`：解释器（现在只有 `repl` 用它）。
     pub python: PythonConfig,
     pub tui: TuiConfig,
     /// `[files]`：Files API（图片 + 文档上传）的全部配置。
@@ -1265,6 +1312,18 @@ impl Default for Config {
             workspace_explicit: false,
         }
     }
+}
+
+/// 测试用：串行化「**改进程 cwd**」的用例。
+///
+/// 为什么必须有：`/cd` 类用例会 `set_current_dir(tmp)`，而 **cwd 是进程级**的 —— 两个这样的
+/// 用例并行跑时，各自保存的「原 cwd」可能是对方临时目录；先结束的那个把它删掉，后走的那个
+/// 就停在「已删除的目录」里，于是**任何并行的起子进程用例**都会看到
+/// `shell-init: error retrieving current directory ...`（本仓踩过，`killed_shell_is_a_failure` 偶发红）。
+#[cfg(test)]
+pub(crate) fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Config {
@@ -1423,8 +1482,8 @@ impl Config {
             .or_insert(toml::Value::Integer(DOC_PARSE_MAX));
         read.entry("_max_data_bytes".to_string())
             .or_insert(toml::Value::Integer(DOC_DATA_MAX));
-        // `[python] interpreter`（没显式写就用 `envs/base`）→ `repl` 的 `_python` 默认值：
-        // 一处配置，两处消费（repl 与 pyplugin 宿主）。用户在 `[tools.repl] _python` 里显式写了就听用户的。
+        // `[python] interpreter`（没显式写就用 `envs/base`）→ `repl` 的 `_python` 默认值。
+        // 用户在 `[tools.repl] _python` 里显式写了就听用户的。
         if let Some(interpreter) = self.python_interpreter() {
             out.entry("repl".to_string())
                 .or_default()
@@ -1442,25 +1501,13 @@ impl Config {
     /// 解释器解析顺序：显式 `[python] interpreter` → `envs/base`（**存在才算**，`pie setup` 建的）
     /// → `None`（= 各消费者自己的默认：`python3` / Windows `python`）。
     ///
-    /// `repl` 的 `_python` 与 Python 工具宿主都取它（见 [`Self::tool_defaults`] 与 `crate::pyplugin`）
-    /// —— 一处配置、两处消费，也是「工具里 import 得到的包 repl 里也 import 得到」的实现。
+    /// `repl` 的 `_python` 取它（见 [`Self::tool_defaults`]）。
     pub fn python_interpreter(&self) -> Option<String> {
         if let Some(explicit) = &self.python.interpreter {
             return Some(explicit.clone());
         }
         let base = self.storage.base_env_python();
         base.exists().then(|| base.to_string_lossy().into_owned())
-    }
-
-    /// 插件文件：`[python] plugins` 里写的，加上约定目录 `<root>/plugins/`（**存在才算**、
-    /// 排在后头）—— 于是「往 `~/.pie/plugins/` 丢个 `.py`」就生效，不必写配置。
-    pub fn python_plugin_entries(&self) -> Vec<String> {
-        let mut out = self.python.plugins.clone();
-        let dir = self.storage.plugins();
-        if dir.is_dir() {
-            out.push(dir.to_string_lossy().into_owned());
-        }
-        out
     }
 
     /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）。
@@ -1572,12 +1619,6 @@ impl Config {
         let mut python = toml::map::Map::new();
         if let Some(interpreter) = &self.python.interpreter {
             python.insert("interpreter".to_string(), V::String(interpreter.clone()));
-        }
-        if !self.python.plugins.is_empty() {
-            python.insert(
-                "plugins".to_string(),
-                V::Array(self.python.plugins.iter().cloned().map(V::String).collect()),
-            );
         }
         put("python", V::Table(python));
         let mut tui = toml::map::Map::new();
@@ -2407,43 +2448,15 @@ lean = true
     }
 
     /// 解释器解析：显式 `[python] interpreter` > `envs/base`（**存在才算**）> `None`。
-    /// 后者是「`pie setup` 建了环境，`repl` 与 Python 工具自动就用它」的那条线。
+    /// 后者是「`pie setup` 建了环境，`repl` 自动就用它」的那条线。
     #[test]
-    fn python_plugin_entries_accepts_the_old_tools_key() {
-        // 旧配置写的是 `[python] tools`（那时只有工具，没有扩展）——**照样读得进来**
-        let old: Config = toml::from_str("[python]\ntools = [\"a.py\", \"/b\"]").unwrap();
-        assert_eq!(old.python.plugins, ["a.py", "/b"]);
+    fn python_interpreter_resolution_prefers_explicit_then_base_env() {
+        let config: Config = toml::from_str("[python]\ninterpreter = \"/x/python3\"").unwrap();
+        assert_eq!(config.python.interpreter.as_deref(), Some("/x/python3"));
 
-        // 新名字；两边一起写时以新名为准（与 serde 的 alias 语义一致）
-        let new: Config = toml::from_str("[python]\nplugins = [\"p.py\"]").unwrap();
-        assert_eq!(new.python.plugins, ["p.py"]);
-
-        // 约定目录是 `<root>/plugins/`（**存在才算**），排在显式列表后头
-        let dir = std::env::temp_dir().join(format!("pie-plugins-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let storage = Storage::at(&dir);
-        let config = Config {
-            storage: storage.clone(),
-            python: PythonConfig {
-                interpreter: None,
-                plugins: vec!["x.py".to_string()],
-            },
-            ..Config::default()
-        };
-        assert_eq!(config.python_plugin_entries(), ["x.py"], "目录不存在就不列");
-        std::fs::create_dir_all(storage.plugins()).unwrap();
-        assert_eq!(
-            config.python_plugin_entries().len(),
-            2,
-            "约定目录存在就算一份：{:?}",
-            config.python_plugin_entries()
-        );
-        assert!(
-            config.python_plugin_entries()[1].ends_with("plugins"),
-            "{:?}",
-            config.python_plugin_entries()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        // 旧配置里的插件键（`[python] tools` / `[python] plugins`）已退役：**不报错**，ignored 掉
+        let legacy: Config = toml::from_str("[python]\ntools = [\"a.py\"]").unwrap();
+        assert_eq!(legacy.python.interpreter, None, "未知键不该把配置搞崩");
     }
 
     #[test]
@@ -2573,6 +2586,53 @@ lean = true
         assert!(!created, "已存在就不算新建");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "我的记忆");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `pie setup` 建目录 + **默认构建不碰 Python**（`repl` 关掉时连 uv 都不该找）。
+    #[test]
+    fn setup_creates_dirs_and_skips_python_without_repl() {
+        let dir = std::env::temp_dir().join(format!("pie-setup-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = Storage::at(&dir);
+
+        let report = storage.setup(None);
+        for path in [
+            storage.root.clone(),
+            storage.sessions(),
+            storage.files(),
+            storage.extensions(),
+        ] {
+            assert!(path.is_dir(), "该建出来：{}", path.display());
+        }
+        assert!(
+            report.dirs.iter().any(|(p, _)| p == &storage.sessions()),
+            "报告里该列出会话目录：{:?}",
+            report.dirs
+        );
+
+        // 幂等：再跑一次，一个都不该报「新建」
+        let again = storage.setup(None);
+        assert!(
+            again.dirs.iter().all(|(_, created)| !created),
+            "第二次不该再建：{:?}",
+            again.dirs
+        );
+
+        // Python 环境：跟着 feature 走
+        #[cfg(not(feature = "repl"))]
+        {
+            assert!(
+                report.python_env.is_err(),
+                "没开 `repl` 就不该建 venv：{:?}",
+                report.python_env
+            );
+            assert!(
+                !storage.envs().exists(),
+                "连 `envs/` 都不该出现：{}",
+                storage.envs().display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2758,6 +2818,7 @@ lean = true
     /// 项目根 = 从 cwd 往上第一个含 `project_root_markers`（默认 `.git`）的目录，**不越过去**。
     #[test]
     fn prompt_files_resolve_from_project_root_then_cwd() {
+        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::env::current_dir().unwrap();
         let base = std::env::temp_dir().join(format!("pie-prompts-{}", std::process::id()));

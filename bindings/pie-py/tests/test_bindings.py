@@ -646,9 +646,11 @@ def test_tool_registry_specs_and_tool_defaults():
     names = pie.Registry.builtins(cfg).names()
     assert names == ["read", "edit", "writ", "bash"]  # `repl` 要显式点名，不在默认集
     assert "repl" not in names
-    assert pie.Registry.from_spec("repl", cfg).names() == ["repl"]
+    # 绑定这一侧**永远**没有 `repl`：它要真 Python/IPython 环境，是核心的 cargo feature
+    # （默认不编），绑定的 Cargo.toml 只开 `progress`。点名它 = 宿主告警一句、工具集不变。
+    assert pie.Registry.from_spec("repl", cfg).names() == []
     assert pie.Registry.from_spec("read,edit,writ,bash,repl", cfg).names() == [
-        "read", "edit", "writ", "bash", "repl"
+        "read", "edit", "writ", "bash"
     ]
     limited = pie.Registry.from_spec("read,ls", cfg)
     assert limited.names() == ["read", "bash"]  # 非内置名 → 受限 bash
@@ -1325,12 +1327,12 @@ def test_spawn_runs_a_real_turn_each(env, tmp_path):
     assert len({r.session_dir for r in rows}) == 2, "每条一个落盘子会话"
 
 
-def test_cancelled_reflects_cancel() -> None:
-    """`p.cancelled()` 跟着 `p.cancel()` 走（Python 侧循环判停用）。"""
+def test_is_cancelled_reflects_cancel() -> None:
+    """`p.is_cancelled()` 跟着 `p.cancel()` 走（Python 侧循环判停用）。"""
     p = pie.Pie()
-    assert p.cancelled() is False
+    assert p.is_cancelled() is False
     p.cancel()
-    assert p.cancelled() is True
+    assert p.is_cancelled() is True
 
 
 # ---------------------------------------------------------------- Llm.complete / Pie.run / Chat.json

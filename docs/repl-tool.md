@@ -1,13 +1,17 @@
 # `repl` 工具：调研与设计报告
 
+> ⚠ **默认不编**（2026-12）：`repl` 现在是一个 cargo feature，`cargo install --path .` 不会带它 ——
+> 要就 `--features repl`。理由：它要真的 Python/IPython 环境，而插件系统退役后宿主传输只剩它一个用户
+> （见 `docs/wasm-extension.md §8.1`）。
+>
 > ⚠ **部分内容已过时**（本文保留作为决策脉络，不再逐句维护）。现在的事实以代码为准：
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
-> - **传输层已并入 `src/pyhost.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
->   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `pyhost` 模块头）；
+ > - **传输层在 `src/repl/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
+>   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
 > - 会话级状态槽现在住 **`src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
 
 > 状态：**路线 B 已实现**（2026-10-01）。落地记录见 `docs/CHANGELOG.md`；本文档转为「设计依据」保留。
-> 实现即本档的 §4（B）：`src/repl.rs` + `src/repl_driver.py`；§4A（路线 A）作为未选方案/将来逃生舱保留。
+> 实现即本档的 §4（B）：`src/repl/mod.rs` + `src/repl/driver.py`；§4A（路线 A）作为未选方案/将来逃生舱保留。
 > （文中「未实现/待拍板」的措辞是调研时的原文，保留作为决策脉络。）
 >
 > 一句话需求：给 agent 一个工具 `repl`，调用它 = 往一个 IPython 里敲代码；

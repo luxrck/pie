@@ -6,6 +6,10 @@
 
 - 信奉 YOLO：不要权限确认、不要沙箱，工具直接执行。
 - 极简、可扩展；能不引依赖就不引（自写 SSE / `Cancel` / 折行；除 TUI 高亮那条外零 C 依赖）。
+- **有成熟生态就先看它，不要什么都自己造**（2026-12 强调）：先问「有没有接受度高、维护良好的现成实现」→ 有就用；
+  只有「生态真没有」或「引它比自己写还贵」才手写。**先例**：手写 `LlmClient` 是因为 **Rust 没有成熟的类
+  Python `openai` 库**，不是「不想引依赖」。这条与上一条不冲突 —— 后者是成本偏好，前者是先问一句「轮子存在吗」。
+  协议层同理：要接 MCP 就用 `rmcp`（官方 SDK），不要自造 JSON-RPC 客户端。
 - **功能尽量内联**：不给单一消费者写私有辅助函数；**也别为了方便测试而拆功能**（判据只有「有没有第二个消费者」）。
 - 工具名 `writ` / `bash`（不是笔误，别「修」回去）。
 - 要 pie 更多用 `repl`（多段 Python / 贵的准备 / 画图 / 反复试），别用 `bash` 反复 `python3 -c`。
@@ -21,9 +25,15 @@
 
 - 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：bin `pie` + lib `pie` + `bindings/pie-py`（独立 workspace）；
   两个 `Cargo.toml` 都是 edition 2024。本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
-- 内置 5 个工具（read / edit / writ / bash / repl；**默认集只有前 4 个**——`repl` 要显式点名，
-  `--tools read,edit,writ,bash,repl` / `p.tools("repl")`）+ 两种插件：`<数据根>/plugins/*.py`（长活 Python 宿主）、
-  `*.sh`（一个脚本 = 一个工具，零解释器依赖）。
+- 内置 5 个工具（read / edit / writ / bash / repl；**默认集只有前 4 个**）。⚠ **`repl` 现在是 cargo
+  feature，默认不编**（`--features repl`）：它要真 Python/IPython，而插件退役后 `pyhost` 只剩它一个用户。
+  **TUI 那一半也跟着走**（2026-12-02）：`Tab::Repl` 变体 / `src/tui/repl.rs`（画布）/ `/repl` /
+  `pick_terminal_protocol` / `ratatui-image` 依赖全在 `repl` 里 —— 没开这个 feature 时 `Tab::ALL`
+  只有对话一档（状态栏就一个 `c`），画布的键/滚轮/滚动条分支也一起消失。
+- **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
+  全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
+  **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
+  宿主传输保留、只服务 `repl`，已搬进 **`src/repl/host.rs`**（与驱动 `driver.py` 一起，同一 feature 门控）。
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
@@ -57,8 +67,10 @@
 - 按字节切字符串前先退到字符边界（`floor_char_boundary`），否则中文 panic 崩整屏、会话都落不了盘。
 - 测试改进程级 env 一律走 `config::set_env` / `config::unset_env`（2024 edition 起直接调是 `unsafe`，编译不过）；
   目录隔离用 `Config { storage: Storage::at(临时目录), .. }`，别用 `PIE_HOME` 抢进程级状态。
-- 修测试时警惕两类**假失败**：并行 spawn 偶发 `[exit=137]`（单跑必过）、`log` 的进程级 sink 被别的用例污染
-  （断言要按自己的标记过滤）。
+- 修测试时警惕两类**假失败**：并行 spawn 偶发 `[exit=137]` / `killed_shell_is_a_failure` 报
+  `getcwd: cannot access parent directories`（根因：有 4 处测试 `std::env::set_current_dir` 改进程级
+  cwd，并行的 spawn 用例会继承到已被删的目录 → 单跑必过、重跑多半绿）、`log` 的进程级 sink 被
+  别的用例污染（断言要按自己的标记过滤）。
 - 测试里**别拿相对路径当会话目录**（`Session::new(.., Some(Path::new("x")))` 会在跑测试的 cwd 建出目录）——
   一律用 `Fixture` / tmp 的临时目录。
 - fmt：跑 `cargo fmt --all` 前先 `--check` 看规模（换工具链会漂，别混进逻辑提交）。
@@ -96,6 +108,8 @@
 - 工具 panic 未文本化（只捕 `Err(ToolError)`，panic 会带崩整个回合）。
 - 工具执行进度未做（TUI 看不到 bash 跑到一半的输出）；`Tool::call` 已有 `ToolCtx`，加就挂那儿。
 - 无 CI（fmt / clippy / test 都没闸门）、无 `rust-toolchain.toml`、`pie setup` 没有交互式向导。
+  `pie setup` 现在只建目录（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆；**Python 环境跟着
+  `repl` feature 走**（默认构建连 `uv` 都不找、`envs/` 都不建）。
 - 工具 schema 没有逐字对拍契约测试（只有 `builtin_tool_names` 钉注册名与顺序）。
 - 扩展想「拦下 + 暂停回合」只能用 `S.cancel()`（答复会变成 `CANCEL_TEXT`，看着像用户按了 Esc）；
   语义更准的做法要改核心层（当初显式砍掉的地方），**先问**。
@@ -104,6 +118,102 @@
 - **SDK 侧**（细见 `docs/sdk.md`）：`python/pie/_batch.py`（Rust `Batch` 的 Python 重写）与「不搞两套」冲突，删还是绑 Rust 版待拍板；
   `examples/scenes_workflow.py` 端到端等用户真跑一次（会花钱）；`Reply::Ask`（插件向用户提问）是候选；
   `Pie::fork` 的毫秒 key 待加序号根修。
+- **MCP 支持**（2026-12 记）：用 `rmcp`（MCP 的 Rust 官方 SDK）——**排在 plugin 重构之后**再评估。
+  前提是插件协议的工具面对齐 MCP（`tools/list` / `tools/call`），届时就只剩一层薄适配。
+- **plugin 重构**（设计已定、**在落地中**）：`docs/tool-contract.md`（bin tool）+ `docs/wasm-extension.md`
+  （wasm 扩展）。✅ 已完成：① `ToolCtx → Ctx`（110 处）+ `SessionView` / `actions` 字段；
+  ② `Pie::cancelled()` → `is_cancelled()`（含 Python 绑定）；③ `Plugin` → `ToolDef`、`Registry.tools`；
+  ④ `src/wasm.rs` + `wit/tool-v1.wit`（tool facet，JSON 串边界，`wasm` feature 默认不开）；
+  ⑤ **删掉 `pyplugin` / `shplugin`**、`repl` 变 feature（默认不编）、Registry 的 `extensions` /
+  `actions` 路由表一起删；
+  ⑥ **wasm 端到端跑通**：`wasmtime-wasi` 挂上（`wasm32-wasip2` 的 guest 必须有）、`bindgen!` +
+  4 个 sync host import（`host.session` / `is-cancelled` / `state` / `log`）、`Store` 数据就是
+  `Ctx`（无 `ctx_id` 路由表）、沙箱默认（stdout/stderr 丢弃、无 env、无网、cwd 只读预开）。
+  验收：`wasm::tests` 2 条全绿（内联在 `src/wasm.rs` 末尾）（真 guest 读到会话投影；死循环 guest 被 epoch 打死）。
+  ⑦ `sleep` 接上（**sync、有界**，取消提前返回）；⚠ async ABI **故意不用**：带 async 函数的接口会
+  把 host trait 换成 `HostWithStore` + `&Accessor`（还要 host 实现类型自己 `HasData`），导出调用
+  也全变 async；而且「无界等取消」会让 epoch 打不死。理由见 `docs/wasm-extension.md §5.1.1`。
+  ⑧ **`repl` 相关的三块都搬进 `src/repl/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
+  顺手删掉 pyplugin 时代的死代码：`Interrupt::Kill`、`CallHandler`/`on_call`、`PyHost::notify`/`label`）；
+  `repl` 的驱动落文件 bug 修了（macOS 系统 Python 3.9 的 tokenizer 边界 bug → 补 coding cookie）。
+  ⑨ `call-tool` 接上（`Ctx.tools: Option<Arc<ToolInvoker>>` + `Ctx.depth` + `MAX_TOOL_DEPTH=4`）；
+  ⑩ `ui.status` / `ui.progress`：**复用 log sink**（`Kind::Status` + 既有 `Progress` → `UiEvent::Retry`），
+  key 由宿主加 `<扩展名>:` 前缀；TUI 状态栏按 key 拼在 cwd 后面（挤的时候先被截掉）。
+  ⑪ **`events` facet**：`world extension`（`on-tool-call -> option<string>` 可否决）+ `ui.notify`，
+  每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
+  实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。
+  ⚠ 坑：`Store::new` 后 deadline=0 → 实例化当场 trap「interrupt」；每次进 guest 前都要 `arm()`。
+  ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui.rs`（结构化 UI 通道，
+  与 `log::install` 同形；`Notice` 只带字符串，装不下带样式的行）。App 侧 `ext_tabs` + `active_ext`，
+  `/tab` 切换、Esc 退出；**v1 不折行不滚动**（取尾部若干行），滚动留 v2。
+  ⑫b **对话框 `select` / `confirm` / `input`**（= 早期口头说的 `ask_user`）：对外三个函数、对内一套
+  `Ask`；`App.asks` 是**模态队列**（`parallel_tools` 默认开 → 同批两个都问是合法的，拒绝后到的
+  等于随机让一个工具失败）。`Esc` 只取消当前那个、`Ctrl+C` 撤全部 + 停回合（不退出）。
+  `input` 用自己的单行缓冲（不碰主编辑框），`secret` 只改显示。
+  ⚠ **等用户不算超时**：epoch 心跳不管 wasm 在不在跑都在加 → 用户想三分钟，一答完就 trap。
+  `Ctx.epoch`（`EpochControl`）记三样：`rearm`（刚等完 → 给整份新预算）/ `awaiting`（续命一格）/
+  `budget`；光靠 `awaiting` 救不了 —— 等待期间 wasm 没跑，回调压根不会被调用。有回归测试盯着。
+  通道分工（`src/ui.rs` 模块头那张表）：`log` = 一行文本、有 stderr 形态（warn / progress）；
+  `ui` = 结构化 + 要回执（status / tab / ask，没有 TUI 就静默或 `Err`）。
+  ⑬ **`on-key` 收尾**（含 **护栏**）：`events.on-key(key) -> bool`；宿主在 `hotkey_input()`
+  挡掉 `ctrl+c/ctrl+d/esc`（用户唯一的停止通道，pi 那边扩展**能**吞掉它们是靠它的 RPC 第二通道），
+  且只喂「像快捷键」的（ctrl/alt 组合 + F1..F12），50ms 上限、fail-open、每实例只告警一次。
+  进度：**v1 的 UI 面全齐**（notify / status / progress / tab / on-key）。
+  ⑬b **加载入口：一个目录**（`src/extensions.rs`）—— `<数据根>/extensions/` 里 bin 工具与 wasm
+  扩展**混装**，按 artifact 自己声明的 facet 分派（`.wasm` 看导出：`manifest` = 工具、`pie:ext/events` =
+  扩展、两个都有就都注册；其它文件有执行位 = bin 工具；其余忽略）。**不再有 `tools/` 目录**。
+  ⚠ wasm 工具的 manifest **不再是旁边的 `<stem>.json`**（2026-12 删）：组件自己 `export manifest`，
+  返回 `{"contract":1,"tools":[…]}` —— 信封是**列表**（一个组件可报多个工具，`run` 按入参 `tool`
+  分派），单条形状与 `--schema` 共用 `bintool::Schema`。启动时探一次（2s + epoch）。
+  ⑬c **bin 工具（L1）落地**（`src/bintool.rs`）：`<exec> --schema` 自报 manifest；**入参只走 stdin**
+  （`{"args","config","state","tool"}`，所以「JSON → argv」那整层转译规则不存在）；出参 = stdout 一份 **JSON**
+  （`{"body","limits","state","attachments","meta"}`，`tools::Reply` —— **与 wasm 同一份**；
+  `header!` 块与 `saved` 指针只由宿主渲染，`limits.lines: 0` = 全文落盘 + 正文空）+ **exit code 定成败**；
+  超时/取消/杀进程组复用 `tools::collect`（`stdout`/`stderr` 分开给），正文落盘复用 `ToolBody::fit`
+  （动态工具兜底 = 2000 行 / 128 KB，`tools::DYNAMIC_LIMITS`）。
+  **L2（`@schema`）已废弃**：自己写的工具一律 L1，只有外部现成 CLI 走 `--help` 推导（L3，未接）。
+  `[tools.<name>]` 原样进 `config`（私有参数**不再需要 `_` 前缀**），宿主另外自己读 `_timeout_seconds`。
+  顺手修了 **`state` 头区从没被消费**（wasm 的 state 往返其实一直没生效）：现在 `settle_output` 里收进会话槽。
+  **`examples/computer_use.py` 已迁**成 L1（`--schema` 一行 JSON、stdin 载荷、stdout 一份 JSON 出参、
+  `attachments` / `meta` 各归各位；配置键从 `_hdc` 变成 `hdc`，老写法仍认）。`examples/computer_use_ohos.py` 还是
+  插件形态（`@tool`）—— **跑不起来了**，等你要时再迁或删。
+  ⚠ 保留键 `actions` 已取消（它把 `computer_use` 自己的元数据静默吞了）；工具自定义键现在有固定的家
+  （`meta`），撞上宿主保留的 6 个键只丢那一键 + 告警。
+  **`examples/wasm-safe-bash/`**（wasm 工具示例，已端到端验证）：跑命令，命中 `rm` 先
+  `host.confirm` 问用户；**问不到就不执行**（没有 UI / Esc / 取消都算「不问就跑」的反面）；
+  转发 bash 输出时摘掉它自己的 `header!`、只把 `saved` 指针附在末尾。
+  同时演示 `confirm` + `call_tool` 两样 host 能力（`docs/wasm-extension.md §10.1`）。
+  ⏭ 下一步：**RPC 讨论已落盘 `docs/rpc.md`（未实现）**。结论：RPC = 前端通道，不是第二种扩展机制；
+  信封用 JSON-RPC 2.0（别抄 pi 的 `type` 判别）、方法集自造、传输无关（stdio/unix/WS）；
+  架构先做 A′（broker 在 TUI 进程里，~150 行）验证 web/手机，再决定升 A（TUI 改 ~10%，
+  TUI 外 ~900–1250 行）。三条红线见那篇 §2.3。之后才是 bin tool（`--help` / `@schema` / `--schema`）。
+  ⚠ 工具链事实：wasmtime v51 的 `component-model-async` 是**默认 feature**（guest 可 async/await、
+  有 `future`/`stream`），wit-bindgen v0.63 有 `Task` 句柄；`stackful` 明确「very incomplete」，别碰。
+  OHOS：听说 wasmtime 只能用**解释器模式**（Pulley），未实测；没验之前 `.wasm` 在 `target_env = "ohos"` 上视为不可用。
+  ✅ **wasip3 + async 已实测**（2026-12，结论与坑见 `docs/wasm-extension.md §11`）：p3 target 有、guest 能写
+  `async func`；宿主侧异步 import 走 `HostWithStore` + `&Accessor`，调 async 导出必须 `Store::run_concurrent`；
+  p3 guest 要 `wasmtime_wasi::p3::add_to_linker`；**epoch 在 run_concurrent 上照常生效**（但漏了
+  `Config::epoch_interruption(true)` 就变空操作）；**async guest 里的同步 spin 会阻塞整条线程**（外层
+  `tokio::time::timeout` 都不触发）→ 硬超时只能靠 epoch + 调用必须跑在阻塞线程上。
+  ✅ 已确认不做：permission 分层（全开放）、常驻工具档（`repl` 是内置领域）、widget/组件树。
+
+## 外部参考：pi（TS 版）的扩展设计（2026-12 调研）
+
+> 源码 `/home/cc/src/pi`（`packages/coding-agent/src/core/extensions/`）。**同进程**（jiti 加载 TS 模块），
+> 所以它能做的事 pie 只能「投影 + 动作通道」地做。详见当时的会话；只记结论：
+
+- **上下文分三档**（能力递增）：`ExtensionContext`（事件）/ `ExtensionToolContext`（工具，+`executeTool`）/ `ExtensionCommandContext`（用户命令，+`newSession`/`fork`/`switchSession`/`reload`）。
+  工具拿不到换会话那一档 —— pie 现在所有调用者共享一个 `QUEUED` 白名单，这是值得抄的第一样。
+- **读用只读视图、写用方法**：`sessionManager: ReadonlySessionManager` + `abort()` / `compact()`（没有 `setModel`）。
+  pie 学不了真引用（插件是子进程），只能 `ToolCtx { actions, …投影 }`。
+- **工具只有一条注册路径**：`ToolDefinition` → `wrapToolDefinition(def, ctxFactory)` → `AgentTool`；
+  内置（`createBashTool()`）与扩展注册同形，差别只在有没有 ctxFactory。
+- **值得抄**：`namespace`（MCP 重名的解，不用拼名字）、`executionMode`（**按工具**声明并发）、
+  `defaultActive` + `setActiveTools()`（运行期换工具集）、`promptSnippet`/`promptGuidelines`（工具影响系统提示词）。
+- **别抄**：`renderCall`/`renderResult`（同进程 React 式 UI 组件，pie 的 TUI 是折行+高亮的纯文本流）；
+  `ReadonlySessionManager` 真引用（跨进程传不过去）。
+- 事件表 30+ 且每个 `before_*` 都带 Result（可改写请求/上下文/压缩）—— pie 只有 `tool_call` 可否决，
+  差距真实存在，但跟不跟是另一个决定（`docs/extension.md §3` 当初显式砍掉的方向）。
 
 ## 文档地图
 
@@ -113,7 +223,9 @@
 | 构建、cargo 与 target、代理与 rustls、OHOS 交叉编译与 TUI、踩坑 | `docs/build.md` |
 | 为什么这么设计（历史与来龙去脉） | `docs/CHANGELOG.md` |
 | 扩展（`S` 代理 / 事件订阅 / 动作通道） | `docs/extension.md` |
-| shell 插件契约（`*.sh`） | `docs/sh-plugins.md` |
+| 工具契约（bin / wasm tool） | `docs/tool-contract.md` |
+| wasm 扩展（`Ctx` / WIT / UI / 取消） | `docs/wasm-extension.md` |
+| 对外协议 / 多前端（RPC，未实现） | `docs/rpc.md` |
 | `repl` 工具（长活 IPython / history / 画布图） | `docs/repl-tool.md` |
 | 会话级状态（`meta["state"]` / `SessionState`） | `docs/session-state.md` |
 | SDK（`Pie` / `Chat` / `Batch` / `Llm`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |

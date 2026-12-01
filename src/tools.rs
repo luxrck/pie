@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,13 +19,27 @@ use crate::state::SessionState;
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
-/// 包一层是因为 `bash` / `repl` / `pyplugin` 都成对持有它，而 `fit(full, a, b)` 里两个
+/// 包一层是因为 `bash` / `repl` 都成对持有它，而 `fit(full, a, b)` 里两个
 /// `Option<i64>` 传反了编译器不会报错。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Limits {
+    #[serde(default)]
     pub lines: Option<i64>,
+    #[serde(default)]
     pub bytes: Option<i64>,
 }
+
+/// 动态工具（bin / wasm）正文的**兜底上限**：超了就落盘、正文只留头段。
+///
+/// 为什么要兜底：动态工具不会被注入 `_max_lines`（那是内置 `bash` 的私有参数），
+/// 没这个默认它们就永远不落盘 —— 一个打印 10 MB 的工具会把上下文直接冲爆。
+/// 工具想自己决定就在出参里写 `limits`（`{"lines": 0}` = 全文落盘、正文空）。
+///
+/// 数值取「比一次正常工具输出大得多、但小于预算量级」：2000 行 / 128 KB。
+pub(crate) const DYNAMIC_LIMITS: Limits = Limits {
+    lines: Some(2000),
+    bytes: Some(128 * 1024),
+};
 
 /// 工具的正文：一段文本 + 「全文太长已落盘」时的指针。
 ///
@@ -45,7 +59,7 @@ impl ToolBody {
     /// 判据是**不可再生才落盘**，所以只能由工具自己调 —— 只有它知道这次输出可不可再生
     /// （`bash` 的 stdout 进程一结束就没了；`read` 的内容原文件还在，所以它自己截断、不走这里）。
     /// 落盘失败 → 保留全文、`spill: None`（**不写假指针**去骗模型说「有文件可读」）。
-    pub fn fit(ctx: &ToolCtx, full: &str, limits: Limits) -> ToolBody {
+    pub fn fit(ctx: &Ctx, full: &str, limits: Limits) -> ToolBody {
         let Some(head) = head_prefix(full, limits.lines, limits.bytes) else {
             return ToolBody {
                 content: full.to_string(),
@@ -250,6 +264,127 @@ impl std::fmt::Display for ToolOutput {
     }
 }
 
+// ---------------------------------------------------------------- 动态工具的出参
+
+/// **动态工具（bin / wasm）交回来的出参**（`docs/tool-contract.md §8`）。
+///
+/// 两个执行器共用这一份形状（以前 bin 是 `header!` 帧、wasm 是 JSON —— 工具得复刻宿主的帧
+/// 渲染，正文还可能被误当头区）：
+///
+/// ```json
+/// { "body": "正文",                                        // 或 {"content": …, "spill": "/路径"}
+///   "limits": { "lines": 0 },                              // 可选：让宿主替你落盘（同 bash 的 _max_lines）
+///   "state": { … }, "attachments": [ … ],                  // 宿主消费（读走即删，模型看不到）
+///   "meta": { "device": "…", "actions": 2 } }              // 自定义头区键（宿主渲染给模型看）
+/// ```
+///
+/// 三个钱的缺口都给一次性补齐：
+///   - `spill` = 工具**自己**落的全文（正文只给预览）；它优先于 `limits` —— 不要两处都落。
+///   - `limits` = “按这个预算替我落”（缺省 [`DYNAMIC_LIMITS`]）；`{"lines": 0}` = 全落、正文空。
+///   - `meta` = 工具自己的元数据键，宿主负责渲染；撞上宿主保留键就**只丢那一键 + 告警**
+///     （以前保留键会静默吞掉工具元数据，如 `actions`）。
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reply {
+    #[serde(default)]
+    body: Body,
+    #[serde(default)]
+    limits: Option<Limits>,
+    #[serde(default)]
+    state: Option<Value>,
+    /// 附件：路径字符串、路径数组，或 `{"path":…, "purpose":…}` 对象 —— 三种都认，
+    /// 归一（按扩展名定种类）在 `settle_output` 那一步。
+    #[serde(default)]
+    attachments: Option<Value>,
+    #[serde(default)]
+    meta: serde_json::Map<String, Value>,
+}
+
+/// 正文：一个字符串（大多数情况），或者带 `spill` 的对象。
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum Body {
+    Text(String),
+    Parts {
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        spill: Option<PathBuf>,
+    },
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Body::Text(String::new())
+    }
+}
+
+/// 这些头区键是**宿主的**：工具写进 `meta` 也不让（否则与 `to_text` 注入的重复 / 与宿主消费键抢）。
+const RESERVED_META: [&str; 6] = [
+    "state",
+    "attachments",
+    "saved",
+    "bytes",
+    "status",
+    "timeout_secs",
+];
+
+impl Reply {
+    /// 编成 [`ToolOutput`]：落盘、头区渲染全走既有那套（`ToolBody::fit` / `header::render`）。
+    ///
+    /// `extra` = 进程的 stderr（与 `bash` 同口径：**先拼进正文再算落盘**；wasm 传空串）。
+    /// `status` 由调用方定（bin = exit code、wasm = 成功）。
+    pub(crate) fn into_output(self, ctx: &Ctx, status: Status, extra: &str) -> ToolOutput {
+        let (mut content, spill) = match self.body {
+            Body::Text(text) => (text, None),
+            Body::Parts { content, spill } => (content, spill),
+        };
+        content.push_str(extra);
+        let body = match spill {
+            // 工具自己落的：认它的（不再截断、不再落第二份）
+            Some(path) => ToolBody {
+                content,
+                spill: Some(path),
+            },
+            None => ToolBody::fit(ctx, &content, self.limits.unwrap_or(DYNAMIC_LIMITS)),
+        };
+
+        let mut headers = Header::new();
+        for (key, value) in self.meta {
+            if RESERVED_META.contains(&key.as_str()) {
+                crate::log::warn(format!(
+                    "[warn] {}: meta 里的 `{key}` 是宿主保留键，已忽略",
+                    if ctx.name.is_empty() {
+                        "tool"
+                    } else {
+                        &ctx.name
+                    }
+                ));
+                continue;
+            }
+            headers.push((key, value));
+        }
+        // `state` / `attachments` 依旧摆进头区：消费它们的两处（`aturn` / `settle_output`）
+        // 走 `header::take`，于是一条路都不改（而且模型看不到它们）。
+        if let Some(state) = self.state {
+            headers.push(("state".to_string(), state));
+        }
+        match self.attachments {
+            // 空数组等于没给（免得留一个空键）
+            Some(Value::Array(items)) if items.is_empty() => {}
+            Some(attachments) => headers.push(("attachments".to_string(), attachments)),
+            None => {}
+        }
+
+        ToolOutput {
+            headers,
+            body,
+            attachments: Vec::new(),
+            status,
+        }
+    }
+}
+
 pub type ToolResult = Result<ToolOutput, ToolError>;
 
 /// 工具失败：回给模型看的一句话（不是 panic）。
@@ -335,11 +470,18 @@ fn snapshot_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 工具执行上下文：装**取消信号**、**数据目录**与**会话级状态槽**（将来放实时进度回调也走这条链）。
+/// 工具 / 扩展的执行上下文。
+///
+/// 一个类型同时服务**内置工具**与**扩展**（`docs/wasm-extension.md §3`）：不再拆成
+/// `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` 三层 —— wasm 边界
+/// 本来就是运行时校验，编译期分层对 guest 没有约束力，反而污染所有签名。
+///
+/// 能力用 `Option` 表达，**不是权限**：比如将来的 `ui` 字段为 `None` 只因为 `-p` 一次性模式没有 TUI。
+/// 缺能力时门面方法返回 `Unavailable` 错误，别 panic（panic 会带崩 guest 调用）。
 ///
 /// 按值传（内部都是 `Arc`，`Clone` 便宜）：这样工具 future 仍是 `'static`，注册表里的函数指针不用改生命周期。
 #[derive(Clone)]
-pub struct ToolCtx {
+pub struct Ctx {
     pub cancel: Option<crate::cancel::Cancel>,
     /// 数据目录（bash 全文落盘要用；默认从 `PIE_HOME` 解析）。
     pub storage: crate::config::Storage,
@@ -349,17 +491,126 @@ pub struct ToolCtx {
     /// 会话级工具状态槽（有状态的工具用它存长活对象；调用方每轮把它 clone 进 ctx）。
     pub state: Arc<SessionState>,
     /// **这次调用的工具名**（注册名）——落盘文件名前缀（`context/<名字>-<hash>`）取它。
-    /// 分发时由 `Session` 填（[`ToolCtx::named`]）；空串兜底成 `"tool"`。
+    /// 分发时由 `Session` 填（[`Ctx::named`]）；空串兜底成 `"tool"`。
     pub name: String,
     /// **会话目录**（`<root>/sessions/<id>/`）：工具输出落盘进它下面的 `context/`。
-    /// 分发时由 `Session` 填（[`ToolCtx::in_session`]）。
+    /// 分发时由 `Session` 填（[`Ctx::in_session`]）。
     ///
-    /// `None` = 没有会话语境（单测里 `ToolCtx::default()`），[`ToolBody::fit`] 就落临时目录
+    /// `None` = 没有会话语境（单测里 `Ctx::default()`），[`ToolBody::fit`] 就落临时目录
     /// —— 不落盘等于把不可再生的输出**丢掉**，比落到一个没人清理的临时目录更糟。
     pub session_dir: Option<PathBuf>,
+    /// 会话的**只读投影**：工具 / 扩展读事实，**不持有 `Session`**。
+    ///
+    /// 为什么不直接给 `&Session`：跨 wasm 边界只能传值或 `resource` 句柄；in-tree 里 `Session`
+    /// 在 `aturn` 期间被 `&mut` 独占借走，也借不出去（见 `docs/wasm-extension.md §3.3`）。
+    /// 分发时由 `Session` 填（[`Ctx::with_session`]）；单测里是空的。
+    pub session: SessionView,
+    /// 扩展「改会话」的动作入口（立即档 / 排队档，见 [`crate::action`]）。
+    ///
+    /// 内置工具不填（`None`）；扩展调用与会话分发时填（[`Ctx::with_actions`]）。
+    pub actions: Option<crate::action::Actions>,
+    /// 「调别的工具」的句柄（wasm 扩展的 `host.call-tool` 走它）。
+    ///
+    /// 每个回合建一份（`Arc`），因为 `Registry` 的克隆要复制工具表；单次调用里各处 clone
+    /// 只是 `Arc` 克隆。`None` = 这次调用没有嵌套能力（单测 / 没有会话注册表）。
+    pub tools: Option<Arc<ToolInvoker>>,
+    /// **嵌套深度**：0 = 模型直接发起的那次调用，`call-tool` 每嵌一层 +1。
+    ///
+    /// 用来拒绝「工具调自己」的无限递归（`MAX_TOOL_DEPTH`）—— 这是唯一的重入防线：
+    /// guest 之间不会共享实例（每次调用一个新 `Store`），所以不存在「重入同一个 store」的问题。
+    pub depth: u8,
+    /// wasm 的 **epoch 记账**（内置工具用不到，`docs/wasm-extension.md §5.1.2`）。
+    pub epoch: Arc<EpochControl>,
 }
 
-impl Default for ToolCtx {
+/// 「这段等待不算超时」的记账（唯一读者是 wasm 的 epoch deadline 回调）。
+///
+/// 为什么需要它：epoch 心跳（10ms 一格）**不管 wasm 在不在跑都在加**，而 `ask` 会让 guest
+/// 停在 host 调用里等用户 —— 用户想几分钟是正常的事。不豁免的话，他一答完 wasm 恢复执行，
+/// 第一个 epoch 检查就撞上已经过期的 deadline，那次工作白做。
+///
+/// 三个字段合起来解决「等完之后怎么续上」这个坑：
+/// - 等待期间 wasm 没在跑 → 回调**不会**被调用 → 光靠 `awaiting` 救不了已过期的 deadline；
+/// - 所以等完还要把 `rearm` 立起来，让**下一次**检查给一整份新预算（而不是立刻 trap）。
+#[derive(Default)]
+pub struct EpochControl {
+    /// guest 现在正卡在 `ask` 里等用户。
+    pub awaiting: std::sync::atomic::AtomicBool,
+    /// 刚等完：下一次 deadline 检查该给一份**完整**预算。
+    pub rearm: std::sync::atomic::AtomicBool,
+    /// 这份预算是多少格（`arm()` 写，回调读）。
+    pub budget: std::sync::atomic::AtomicU64,
+}
+
+/// 会话的**只读投影**（[`Ctx::session`]）。
+///
+/// 字段名与 `Session` 的公开投影一致 —— 扩展作者看到的应该就是「在 Session 上做事」的形状，
+/// 只是它能跨 wasm 边界（值，不是引用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionView {
+    /// 会话 id = 会话目录名（`config::name_of`）。
+    pub id: String,
+    /// 会话目录（临时会话也有）。
+    pub path: PathBuf,
+    /// 进程 cwd（`$PWD`；pie 没有 `--cwd`）。
+    pub cwd: PathBuf,
+    /// 当前模型 id。
+    pub model: String,
+    /// 当前思考档位（`off` / `low` / …）。
+    pub effort: String,
+    /// 用户消息条数。
+    pub turn_count: usize,
+    /// 标题 = 首个用户输入的首行；还没有就是空串。
+    pub title: String,
+}
+
+/// **嵌套调用**的句柄（`Ctx.tools`）：给 wasm 扩展的 `host.call-tool` 用。
+///
+/// 它只持有**一份 `Registry` 克隆**（每回合建一次、包在 `Arc` 里），真正的重入防线在
+/// [`Ctx::depth`]：`call-tool` 每嵌一层 +1，到 [`MAX_TOOL_DEPTH`] 就拒。
+///
+/// 为什么需要它：没有这道防线，一个 `@tool` 里写 `call-tool("自己", …)` 就是无限递归
+/// （每次都是新实例，宿主这边看不出「重入」，只看得到越来越深的调用）。
+#[derive(Clone)]
+pub struct ToolInvoker {
+    registry: Registry,
+}
+
+impl ToolInvoker {
+    pub fn new(registry: Registry) -> Self {
+        Self { registry }
+    }
+
+    /// 调一个工具（工具名 / 参数 / 当前的 `Ctx`）。
+    ///
+    /// 返回**工具输出原文**（`to_text()`）—— 嵌套调用的结果就是给 guest 看的一段文本，
+    /// 与模型看到的那份一致（头区 + 正文）。失败一律 `Err(文本)`，不 panic。
+    pub async fn call(&self, name: &str, args: Value, ctx: &Ctx) -> Result<String, String> {
+        if ctx.depth >= MAX_TOOL_DEPTH {
+            return Err(format!(
+                "嵌套调用太深（{} 层）：`call-tool` 拒绝继续 —— 是不是有工具在递归调自己？",
+                MAX_TOOL_DEPTH
+            ));
+        }
+        if name == ctx.name {
+            return Err(format!(
+                "`{name}` 就是当前工具自己：`call-tool` 不许直接自调用（会无限递归）"
+            ));
+        }
+        let child = ctx.clone().nested();
+        // `Err` 也文本化：嵌套调用的失败对 guest 来说就是「一段文本」，
+        // 它自己能决定是把这个错误塞进 body 还是直接抛。
+        Ok(match self.registry.dispatch(name, &args, child).await {
+            Ok(out) => out.to_text(),
+            Err(e) => format!("[工具错误] {e}"),
+        })
+    }
+}
+
+/// `call-tool` 的最大嵌套深度（含第一层）。
+pub const MAX_TOOL_DEPTH: u8 = 4;
+
+impl Default for Ctx {
     fn default() -> Self {
         Self {
             cancel: None,
@@ -368,11 +619,16 @@ impl Default for ToolCtx {
             state: Arc::new(SessionState::default()),
             name: String::new(),
             session_dir: Some(std::env::temp_dir().join("pie-toolctx")),
+            session: SessionView::default(),
+            actions: None,
+            tools: None,
+            depth: 0,
+            epoch: Arc::new(EpochControl::default()),
         }
     }
 }
 
-impl ToolCtx {
+impl Ctx {
     pub fn with_cancel(
         cancel: crate::cancel::Cancel,
         storage: crate::config::Storage,
@@ -385,7 +641,36 @@ impl ToolCtx {
             state,
             name: String::new(),
             session_dir: None,
+            session: SessionView::default(),
+            actions: None,
+            tools: None,
+            depth: 0,
+            epoch: Arc::new(EpochControl::default()),
         }
+    }
+
+    /// 带上会话投影（`Session` 分发时调）。
+    pub fn with_session(mut self, view: SessionView) -> Self {
+        self.session = view;
+        self
+    }
+
+    /// 带上动作入口（扩展 / 分发时调）。
+    pub fn with_actions(mut self, actions: crate::action::Actions) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    /// 带上「调别的工具」的句柄（`Session` 每回合建一份）。
+    pub fn with_tools(mut self, tools: Arc<ToolInvoker>) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// 嵌套一层（`call-tool` 用）：深度 +1，其它照旧。
+    pub fn nested(mut self) -> Self {
+        self.depth = self.depth.saturating_add(1);
+        self
     }
 
     /// 带上会话目录（`Session` 分发时调）：`Raw` 落盘进 `<dir>/context/`。
@@ -421,11 +706,11 @@ impl ToolCtx {
 /// 而注册表要把工具 future 装箱成 `dyn Future + Send`（TUI 要 spawn 整个回合）。
 /// **impl 里仍然可以写 `async fn`**，`Send` 只在 trait 里声明一次。
 pub trait Tool: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static {
-    fn call(self, ctx: ToolCtx) -> impl std::future::Future<Output = ToolResult> + Send;
+    fn call(self, ctx: Ctx) -> impl std::future::Future<Output = ToolResult> + Send;
 }
 
 /// 泛型适配函数：每个工具实例化一份，取函数指针即完成类型擦除（**不经过 `dyn Tool`**）。
-fn erased<T: Tool>(args: Value, ctx: ToolCtx) -> BoxFuture<ToolResult> {
+fn erased<T: Tool>(args: Value, ctx: Ctx) -> BoxFuture<ToolResult> {
     Box::pin(async move {
         let args: T =
             serde_json::from_value(args).map_err(|e| ToolError(format!("参数解析失败: {e}")))?;
@@ -565,7 +850,7 @@ pub struct Read {
 }
 
 impl Tool for Read {
-    async fn call(self, ctx: ToolCtx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> ToolResult {
         // 嗅探只需文件开头这一小段（魔数 + 文件头里的尺寸，不解码全图）
         const READ_HEAD_BYTES: usize = 65_536;
 
@@ -833,20 +1118,47 @@ impl Tool for Read {
     }
 }
 
+/// 按**真实路径**串行化「读-改-写」。
+///
+/// 一批 tool_calls 是并发跑的（`parallel_tools` 默认开）：两条改同一文件的调用会各自读到
+/// **同一份原文**，后写的把先写的安静地覆盖掉 —— 两边还都报成功。不同文件照样并行。
+///
+/// key 取 `canonicalize`（`a.txt` / `./a.txt` / 软链是同一个文件）；文件还不存在时取
+/// 「父目录的真实路径 + 文件名」，所以 `writ`（先建文件）与 `edit`（后改它）用的是同一把锁。
+fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(lock_key(path))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+/// [`file_lock`] 的 key：能 `canonicalize` 就用它，否则「真实的父目录 + 文件名」。
+fn lock_key(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match (std::fs::canonicalize(parent), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 // ⚠ 工具描述（`function.description`）**不能**只靠 doc 注释：schemars 会把 doc 里的单换行
 // 合并成空格（`merge_description_lines`），而这里要多行 —— 用下面的
 // `#[schemars(description = ...)]` 显式给。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(description = "一次调用做多个精确替换。\n\n\
 **匹配规则**：每个 `oldText` 默认要求**在原文中恰好命中 1 处**；所有 edits 都基于**同一份原文**匹配，不是逐条叠加。\n\n\
-**全量替换**（改名 / 统一格式这类同一段出现多次）：给那条 edit 加 `all: true` —— 每一处都换，返回的 `replaced` 是**实际处数**；命中超过 500 处会被拒绝（锚点太宽，改用更长的锚点或 writ）。\n\n\
-**正则替换**：给那条 edit 加 `regex: true` —— `oldText` 当正则（默认不跨行）：\n\
-- 内联标志：`(?s)` 让 `.` 匹配换行、`(?m)` 让 `^`/`$` 按行、`(?i)` 忽略大小写、`(?x)` 忽略空白与注释（`(?i:…)` 可局部生效）；\n\
-- 也支持**环视**（`(?=…)` / `(?<=…)`）与**反向引用**（`(a)\\1`）；回溯有 10 万步上限，写错模式会**报错**而不是卡死；\n\
-- `newText` 里 `$1` / `${name}` 取捕获组、`$$` 表示字面 `$`；\n\
-- 同样受「恰好 1 处 / all ≤ 500」约束；**零宽匹配会被拒**（`x*` / `^` / `\\b`）。\n\
-- 能用字面就别用正则 —— 字面未命中会给「最近位置 + diff」，正则只给「没命中」。\n\n\
-**重叠**：两条 edit 的区间可以重叠，只要它们**改动的位置**不打架（重叠区各自当上下文）就自动合并；同一处被两边改成不同内容才报「合并失败」。\n\n\
+要**全量替换**（改名 / 统一格式）给那条加 `all: true`；要**正则**加 `regex: true`（支持环视 / 反向引用）—— 两者的细节、上限与陷阱见字段说明。\n\n\
 **编辑纪律**（不做很容易白花一次往返）：\n\
 - **改前先 read 你要改的那一段**：oldText 从**最近一次** read 的输出里整段复制（含缩进与空行），别凭记忆写；\n\
 - oldText 多带几行上下文（**至少 3 行**），别用单行或高重复片段（`}`、`return …`、表格行）—— 命中多次时会把每一处的行号与上下文列出来；\n\
@@ -861,6 +1173,7 @@ pub struct Edit {
     /// Path to the file to edit (relative or absolute)
     pub path: String,
     /// One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.
+    #[serde(deserialize_with = "deserialize_edits")]
     pub edits: Vec<EditOp>,
 }
 
@@ -881,6 +1194,39 @@ pub struct EditOp {
     /// 默认不跨行（`.` 不匹配换行）：跨行加 `(?s)`，按行锚点用 `(?m)`。零宽匹配会被拒。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub regex: bool,
+}
+
+/// `edits` 的反序列化：**接受模型常发错的两种形状**。
+///
+/// 实测（pi 的 `prepareEditArguments` 里点名过 Opus 4.6 / GLM-5.1）：有的模型把整个 `edits`
+/// 发成一个 JSON **字符串**，有的直接发**单个对象**而不是单元素数组。两种都修掉 ——
+/// 报「参数解析失败」白花一次往返，而意图是明确的。
+fn deserialize_edits<'de, D>(deserializer: D) -> Result<Vec<EditOp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let raw = Value::deserialize(deserializer)?;
+    let raw = match raw {
+        Value::String(text) => serde_json::from_str(&text).map_err(D::Error::custom)?,
+        other => other,
+    };
+    let array = match raw {
+        Value::Array(_) => raw,
+        Value::Object(_) => Value::Array(vec![raw]),
+        other => {
+            return Err(D::Error::custom(format!(
+                "edits 必须是数组（收到 {}）",
+                match other {
+                    Value::Null => "null",
+                    Value::Bool(_) => "布尔",
+                    Value::Number(_) => "数字",
+                    _ => "未知",
+                }
+            )));
+        }
+    };
+    serde_json::from_value(array).map_err(D::Error::custom)
 }
 
 /// 把**可兼容的重叠** ops 合并（git merge 语义：重叠区两边都保持原文 → 不冲突）。
@@ -1210,9 +1556,12 @@ fn diff_span(start: usize, len: usize) -> String {
 }
 
 impl Tool for Edit {
-    async fn call(self, ctx: ToolCtx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> ToolResult {
         let Self { path, edits } = self;
         let p = Path::new(&path);
+        // 读-改-写整段持锁：同一文件的另一条 edit 会在这儿等（`parallel_tools` 下并发是常态，
+        // 不加锁会各读一份原文、后写的覆盖先写的）。不同文件照样并行。
+        let _lock = file_lock(p).lock_owned().await;
         if !p.exists() {
             return err(format!("文件不存在: {path}"));
         }
@@ -1621,9 +1970,11 @@ pub struct Writ {
 }
 
 impl Tool for Writ {
-    async fn call(self, _ctx: ToolCtx) -> ToolResult {
+    async fn call(self, _ctx: Ctx) -> ToolResult {
         let Self { path, content } = self;
         let p = Path::new(&path);
+        // 与 `edit` 共用同一把按路径的锁：一批工具并发时，「写完再改」不能交错。
+        let _lock = file_lock(p).lock_owned().await;
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
             && let Err(e) = std::fs::create_dir_all(parent)
@@ -1803,23 +2154,35 @@ pub async fn drain_lines<R: tokio::io::AsyncRead + Unpin>(reader: R, sink: &mut 
 fn with_shell(e: std::io::Error, shell: &str) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("{shell}: {e}"))
 }
-// ---------------------------------------------------------------- 子进程（bash / shplugin / !cmd 共用）
+// ---------------------------------------------------------------- 子进程（bash / !cmd 共用）
 
 /// 一个子进程的**结局**。三态都带着**已读输出**——超时/取消时它往往是唯一的线索。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
-    Done { output: String, code: i32 },
-    TimedOut { output: String, secs: i64 },
-    Cancelled { output: String },
+    /// 自己退出了：`stdout` / `stderr` **分开给**（谁拼谁定）。
+    ///
+    /// 为什分开：bash 那边 stderr 早就在 `dup2` 里并进了 stdout（这里 `stderr` 恒空，拼一下等价），
+    /// 而 **bin 工具的出参是 JSON**（`docs/tool-contract.md §8`）——stderr 并进去就把信封揺了。
+    Done {
+        stdout: String,
+        stderr: String,
+        code: i32,
+    },
+    TimedOut {
+        output: String,
+        secs: i64,
+    },
+    Cancelled {
+        output: String,
+    },
 }
 
 impl Ended {
-    /// 已读到的输出（三态都有）。
+    /// 已读到的输出（三态都有；`Done` 是**拼好的** stdout+stderr，只给诊断用）。
     pub fn output(&self) -> &str {
         match self {
-            Self::Done { output, .. }
-            | Self::TimedOut { output, .. }
-            | Self::Cancelled { output } => output,
+            Self::Done { stdout, .. } => stdout,
+            Self::TimedOut { output, .. } | Self::Cancelled { output } => output,
         }
     }
 }
@@ -1945,10 +2308,10 @@ pub async fn collect(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
     }
 
-    let mut output = String::from_utf8_lossy(&out).into_owned();
-    if !err.is_empty() {
-        output.push_str(&String::from_utf8_lossy(&err));
-    }
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    let mut output = stdout.clone();
+    output.push_str(&stderr);
     if cancelled {
         return Ok(Ended::Cancelled { output });
     }
@@ -1958,7 +2321,8 @@ pub async fn collect(
     }
     let status = waited.expect("未取消/未超时必然等到结果")?;
     Ok(Ended::Done {
-        output,
+        stdout,
+        stderr,
         code: exit_code(&status),
     })
 }
@@ -1987,7 +2351,7 @@ pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
 }
 
 impl Tool for Bash {
-    async fn call(self, ctx: ToolCtx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             command,
             timeout,
@@ -2028,13 +2392,21 @@ impl Tool for Bash {
             Err(e) => return err(format!("等待子进程失败: {e}")),
         };
         let (out, status) = match ended {
-            Ended::Done { output, code } => {
+            Ended::Done {
+                stdout,
+                stderr,
+                code,
+            } => {
                 let status = if code == 0 {
                     Status::Success
                 } else {
                     Status::Failed
                 };
-                (output, status)
+                // 与以前一脉相承：shell 的 stderr 已经 `dup2` 进 stdout（这里 `stderr` 通常空），
+                // 真有时也拼在尾巴上——`bash` 的正文是给人/模型读的一整段，不分开。
+                let mut out = stdout;
+                out.push_str(&stderr);
+                (out, status)
             }
             Ended::TimedOut { output, secs } => {
                 // 秒数与终态由 `Status::Timeout { secs }` 承载（`to_text` 注入
@@ -2082,14 +2454,14 @@ impl Tool for Bash {
 
 /// 动态注册的调用体：内置工具包的是 `erased::<T>`（fn 指针），**插件工具**（Python / shell）包的是
 /// 一段回调（绑定侧往 Python 里再叫一次）。两条路共用同一条分发链。
-pub type CallFn = std::sync::Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<ToolResult> + Send + Sync>;
+pub type CallFn = std::sync::Arc<dyn Fn(Value, Ctx) -> BoxFuture<ToolResult> + Send + Sync>;
 
 /// 注册表里的一条：名字 + 描述 + schema + 「JSON → 调用」的调用体（类型擦除的产物）。
 ///
 /// `Clone` 是给嵌入方用的（Python 绑定要能拿一份副本建会话，见 `bindings/pie-py`）；
 /// `Debug` 手写（`Box<dyn Fn>` 不是 `Debug`，打印成 `<call>` 就够）。
 #[derive(Clone)]
-pub struct Plugin {
+pub struct ToolDef {
     /// 工具名（`String`：插件工具的名字是运行时给的，不是 `&'static str`）。
     pub name: String,
     pub description: String,
@@ -2097,9 +2469,9 @@ pub struct Plugin {
     pub call: CallFn,
 }
 
-impl std::fmt::Debug for Plugin {
+impl std::fmt::Debug for ToolDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Plugin")
+        f.debug_struct("ToolDef")
             .field("name", &self.name)
             .field("description", &self.description)
             .field("parameters", &self.parameters)
@@ -2110,105 +2482,40 @@ impl std::fmt::Debug for Plugin {
 
 #[derive(Debug, Clone)]
 pub struct Registry {
-    plugins: Vec<Plugin>,
+    /// 注册表里的工具（内置 + 动态注册 + 扩展贡献）。
+    ///
+    /// 名字叫 `tools` 而不是 `plugins`：这里的每一条都是**一个工具**，不再意味着一个插件。
+    /// 「归属」（哪个插件/脚本注册的）仍住 `owners`，那层留着 —— 它还有「只声明归属、工具没注册」
+    /// 的用法（`hooks` 无工具插件、`Session` 的落盘分组），折进 `ToolDef` 要等扩展实例模型。
+    tools: Vec<ToolDef>,
     defaults: HashMap<String, toml::Table>,
-    /// 进程级插件声明的**事件订阅**（`pyplugin::load` 从清单里读出来）——
-    /// `Session` 建好后把它们挂到自己的事件总线上。
-    extensions: Vec<ExtensionHook>,
-    /// 工具 → **归属**（插件/脚本名）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
+    /// 工具 → **归属**（哪个插件/脚本注册的）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
     /// 没有归属的内置工具不在表里（写日志时回落成工具自己的名字）。
+    ///
+    /// ⚠ 它**不是** `ToolDef` 的字段：合理用法包括「只声明归属、工具根本没注册」（纯钩子插件的
+    /// `hooks` 状态、`Session` 的落盘分组）。wasm 扩展的归属会挂到实例上，那时这张表才会消失。
     owners: HashMap<String, String>,
-    /// **会话动作路由**：`session_id` → 那个会话的动作入口（`Session::attach_extensions` 登记）。
-    ///
-    /// 与 `extensions` 同一条理由：宿主是**进程级**的（一个进程一个宿主、多个会话共用），
-    /// 而动作是**会话级**的 —— 宿主帧里带 `session_id`，靠这张表找到该改哪个会话。
-    actions: Arc<Mutex<HashMap<String, crate::action::Actions>>>,
-}
-
-/// 一个插件对会话事件的订阅（宿主声明，`Session` 挂载）。
-///
-/// 为什么要绕 `Registry` 一手：宿主是**进程级**的（挂在这儿、被多个会话复用），而订阅是
-/// **会话级**的（挂 `EventBus`）—— `Session` 建好后照这张表把自己挂上去。
-#[derive(Clone)]
-pub struct ExtensionHook {
-    /// 要订的事件名（[`crate::event::Event::name`] 的取值）。要几类就写几类；
-    /// 可否决的只有 `tool_call`（`docs/extension.md`）。
-    pub subscribe: Vec<String>,
-    /// 事件 → 表态：`Ok(())` 通过 / `Err(理由)` 否决。`ctx` 是会话身份（帧里那个 `ctx`）。
-    ///
-    /// ⚠ 它是**同步**回调（跑在发事件的那条线程上）：要等远端回话就自己 `block_in_place`，
-    /// 别把它做成阻塞很久的事 —— 那是把回合拖住。
-    pub on_event: EventHookFn,
-}
-
-/// 插件的事件回调（类型别名只是为了不撞 clippy 的 `type_complexity`）。
-pub type EventHookFn =
-    Arc<dyn Fn(&crate::event::Event, &Value) -> Result<(), String> + Send + Sync>;
-
-impl std::fmt::Debug for ExtensionHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExtensionHook")
-            .field("subscribe", &self.subscribe)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Registry {
     /// 空注册表，用 `.with_tool::<T>("名字")` 往里加。
     pub fn empty(defaults: HashMap<String, toml::Table>) -> Self {
         Self {
-            plugins: Vec::new(),
+            tools: Vec::new(),
             defaults,
-            extensions: Vec::new(),
             owners: HashMap::new(),
-            actions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// 换一套工具、但**保留进程级路由与插件订阅**。
+    /// 换一套工具、但**保留归属表**。
     ///
     /// `--tools <spec>` 会重建工具集（`tools_from_spec`）—— 那边必须走这个方法，不能用
-    /// `Registry::empty`：动作路由表与插件订阅住在 `Registry` 里，**换表就等于把插件与它自己的
-    /// 会话断开**（症状：插件里 `S.set_model(..)` 报「没有这个会话」、事件订阅也收不到）。
+    /// `Registry::empty`：归属表（工具 → 写日志时的分组）得跟着走，否则 `--tools` 之后
+    /// 同属一个 owner 的工具状态会被拆成几份。
     pub fn rebuild_with(&self, defaults: HashMap<String, toml::Table>) -> Registry {
         let mut reg = Registry::empty(defaults);
-        reg.actions = Arc::clone(&self.actions);
-        reg.extensions = self.extensions.clone();
         reg.owners = self.owners.clone();
         reg
-    }
-
-    /// 带上插件的**事件订阅**（`pyplugin::load` 装完工具后调）。
-    pub fn with_extensions(mut self, extensions: Vec<ExtensionHook>) -> Self {
-        self.extensions = extensions;
-        self
-    }
-
-    /// 本注册表带的插件订阅（`Session` 建构造时读它，见 `Session::attach_extensions`）。
-    pub fn extensions(&self) -> &[ExtensionHook] {
-        &self.extensions
-    }
-
-    /// 登记一个会话的**动作入口**（`Session` 建好后调；宿主帧按 `session_id` 找到它）。
-    pub fn route_actions(&self, session_id: &str, actions: crate::action::Actions) {
-        self.actions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string(), actions);
-    }
-
-    /// 按会话 id 取动作入口（`None` = 没有这个会话）。
-    pub fn actions_of(&self, session_id: &str) -> Option<crate::action::Actions> {
-        self.actions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned()
-    }
-
-    /// 路由表的**共享句柄**（宿主桥捕获它，按帧里的 `session_id` 路由）。
-    pub fn actions_handle(&self) -> Arc<Mutex<HashMap<String, crate::action::Actions>>> {
-        Arc::clone(&self.actions)
     }
 
     /// **注册一个工具**：`.with_tool::<Read>("read")`。
@@ -2217,11 +2524,11 @@ impl Registry {
     /// 一个值表达式（`Read` 这三个字写不出来）。名字得手动给。
     pub fn with_tool<T: Tool>(mut self, name: &str) -> Self {
         assert!(
-            !self.plugins.iter().any(|p| p.name == name),
+            !self.tools.iter().any(|p| p.name == name),
             "工具已存在: {name}"
         );
         let (description, parameters) = schema_of::<T>();
-        self.plugins.push(Plugin {
+        self.tools.push(ToolDef {
             name: name.to_string(),
             description,
             parameters,
@@ -2241,10 +2548,10 @@ impl Registry {
         call: CallFn,
     ) -> Self {
         assert!(
-            !self.plugins.iter().any(|p| p.name == name),
+            !self.tools.iter().any(|p| p.name == name),
             "工具已存在: {name}"
         );
-        self.plugins.push(Plugin {
+        self.tools.push(ToolDef {
             name: name.to_string(),
             description: description.to_string(),
             parameters,
@@ -2280,7 +2587,7 @@ impl Registry {
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.plugins.iter().map(|p| p.name.as_str()).collect()
+        self.tools.iter().map(|p| p.name.as_str()).collect()
     }
 
     /// 发给模型的 `tools` 数组（OpenAI 线上形状：`{"type": "function", "function": …}`）。
@@ -2288,7 +2595,7 @@ impl Registry {
     /// 形状知识就放在这儿（工具层自己出 `definition`），
     /// llm 层只管把整个数组塞进请求体的 `tools` 键。
     pub fn tool_specs(&self) -> Vec<Value> {
-        self.plugins
+        self.tools
             .iter()
             .map(|e| {
                 json!({
@@ -2303,6 +2610,15 @@ impl Registry {
             .collect()
     }
 
+    /// 某个工具的 `[tools.<name>]` 配置表（没有就是空表）。
+    ///
+    /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
+    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `_timeout_seconds`
+    /// 这类旋钮。
+    pub fn tool_config(&self, name: &str) -> toml::Table {
+        self.defaults.get(name).cloned().unwrap_or_default()
+    }
+
     /// 注入私有参数：配置里 `_` 开头的键塞进 args，由 serde 自己挑对应字段——
     /// 结构体里没有的键会被忽略，所以不需要再维护一张「私有参数名单」。
     pub fn inject_defaults(&self, name: &str, args: &mut Value) {
@@ -2313,7 +2629,7 @@ impl Registry {
 
     /// 造一个**可调用的句柄**（[`ToolHandle`]，`Session::tool` 给扩展的入口）：
     /// 定义与私有参数默认值都从这一条注册项里填，调用方只管给 `ctx`。
-    pub fn handle(&self, name: &str, ctx: ToolCtx) -> Option<ToolHandle> {
+    pub fn handle(&self, name: &str, ctx: Ctx) -> Option<ToolHandle> {
         let plugin = self.get(name)?;
         Some(ToolHandle {
             name: plugin.name.clone(),
@@ -2326,14 +2642,14 @@ impl Registry {
     }
 
     /// 按注册名取一条（`None` = 没这个工具）。
-    pub fn get(&self, name: &str) -> Option<&Plugin> {
-        self.plugins.iter().find(|plugin| plugin.name == name)
+    pub fn get(&self, name: &str) -> Option<&ToolDef> {
+        self.tools.iter().find(|plugin| plugin.name == name)
     }
 
     /// 按名字分发（解析 + 调用都在工具自己那边，注册表只管找）。
-    pub async fn dispatch(&self, name: &str, args: &Value, ctx: ToolCtx) -> ToolResult {
-        let Some(plugin) = self.plugins.iter().find(|p| p.name.as_str() == name) else {
-            let names: Vec<&str> = self.plugins.iter().map(|p| p.name.as_str()).collect();
+    pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> ToolResult {
+        let Some(plugin) = self.tools.iter().find(|p| p.name.as_str() == name) else {
+            let names: Vec<&str> = self.tools.iter().map(|p| p.name.as_str()).collect();
             return err(format!("未知工具: {name}（可用: {}）", names.join(", ")));
         };
         let mut args = args.clone();
@@ -2360,7 +2676,7 @@ fn inject_private_defaults(defaults: &toml::Table, args: &mut Value) {
 /// 一个**已注册工具的句柄**（[`Session::tool`] 给的）：拿到它就能再把原来的工具调一次
 /// —— 扩展里「包装 / 增强某个工具」用的就是这条路。
 ///
-/// 句柄自带一份 [`ToolCtx`]（取消信号 / 数据目录 / 会话级状态 / 转录快照都从会话取）与它那条
+/// 句柄自带一份 [`Ctx`]（取消信号 / 数据目录 / 会话级状态 / 转录快照都从会话取）与它那条
 /// 注册项的私有参数默认值，所以 [`ToolHandle::call`] 除了参数不要别的上下文。
 /// `Clone` 便宜（内部是 `Arc` 与一张小表）。
 #[derive(Clone)]
@@ -2371,7 +2687,7 @@ pub struct ToolHandle {
     call: CallFn,
     /// 该工具的私有参数默认值（`[tools.<名字>]` 里 `_` 开头的键）。
     defaults: toml::Table,
-    ctx: ToolCtx,
+    ctx: Ctx,
 }
 
 impl ToolHandle {
@@ -2434,8 +2750,8 @@ fn one_line(text: &str, max: usize) -> String {
 
 /// 工具名得是 `[A-Za-z0-9_-]{1,64}`（OpenAI 兼容端点对 `function.name` 的硬要求）。
 ///
-/// 住这儿是因为它有**两个**消费者（`pyplugin` / `shplugin`）—— 而「工具名能长什么样」本来就是
-/// 注册表的规矩。外部来的名字必须自己先过这一道：`with_dynamic` 撞重名是 panic（Rust 侧的编程错误）。
+/// 住这儿是因为它属于**注册表的规矩**（所有外部来的名字都得先过这一道）。
+/// `with_dynamic` 撞重名是 panic（Rust 侧的编程错误）。
 pub fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -2446,26 +2762,26 @@ pub fn valid_tool_name(name: &str) -> bool {
 
 /// 按 `--tools` 说明裁剪**已注册的工具集**（无 spec / 空串 → 原样全量）。
 ///
-/// 解析优先级：内置工具名 > 插件工具名（Python / shell）> shell 子命令。
+/// 解析优先级：内置工具名 > 动态工具名（bin tool / wasm 扩展贡献的）> shell 子命令。
 ///   - 名字 ∈ 内置（read/edit/writ/bash/repl）→ 启用该工具；
-///   - 名字 ∈ `registry` 里动态注册的插件工具（`pyplugin` / `shplugin` 装进来的）→ 启用它；
+///   - 名字 ∈ `registry` 里动态注册的工具 → 启用它；
 ///   - 其他名字 → 收集成 shell 允许的子命令白名单，并隐式启用**受限 shell**；
 ///   - 未显式列 shell 且没有任何非内置名 → shell 工具禁用。
 ///
 /// 示例：`"read"` → 仅 read；`"read,bash"` → read + 不限子命令的 bash；
 /// `"read,ls,grep"` → read + 只允许 ls/grep 的受限 bash（当 `ls`/`grep` 不是已注册的
-/// 插件工具时）；`"ls,grep"` → 仅受限 bash。
+/// 动态工具时）；`"ls,grep"` → 仅受限 bash。
 ///
 /// **空与不给是两回事**（2026-11-29 改，之前 `""` 也走全量，反直觉）：
 ///
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
-/// - `Some("builtin")` → 显式全量（内置 + 已加载的插件工具）—— 简称，避免把四个名字抄一遍。
+/// - `Some("builtin")` → 显式全量（内置 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
 ///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `repl`**）
-///   + 插件工具；想要 `repl` 得在名单里点名，如 `"builtin"` 换成 `"read,edit,writ,bash,repl"`。
+///   + 动态工具；想要 `repl` 得在名单里点名，如 `"builtin"` 换成 `"read,edit,writ,bash,repl"`。
 ///
-/// 传进来的 `registry` 是**全量**（内置 + 插件工具，见 `pyplugin::load` / `shplugin::load`）：
-/// 「一个非内置名字是插件工具还是 shell 子命令」得先知道插件工具都叫什么。
+/// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
+/// 得先知道工具都叫什么。
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
 
@@ -2541,22 +2857,31 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
             "read" => reg.with_tool::<Read>("read"),
             "edit" => reg.with_tool::<Edit>("edit"),
             "writ" => reg.with_tool::<Writ>("writ"),
+            #[cfg(feature = "repl")]
             "repl" => reg.with_tool::<crate::repl::Repl>("repl"),
+            // 没编 `repl` 的构建：**明确告警**而不是静默少一个工具 ——
+            // `--tools repl` 看着像生效了才是最坏的结果。
+            #[cfg(not(feature = "repl"))]
+            "repl" => {
+                crate::log::warn(
+                    "[tools] 这个构建没开 `repl` feature（`--features repl`），已忽略 `repl`",
+                );
+                reg
+            }
             _ => reg.with_tool::<Bash>("bash"),
         };
     }
-    // 插件工具：从全量表里按名字搬过来（定义与调用体一起，别重造）
-    for plugin in &registry.plugins {
-        if enabled_plugins.iter().any(|n| n == &plugin.name) {
-            reg.plugins.push(plugin.clone());
+    // 动态注册的工具（插件 / 扩展贡献的）：从全量表里按名字搬过来（定义与调用体一起，别重造）
+    for tool in &registry.tools {
+        if enabled_plugins.iter().any(|n| n == &tool.name) {
+            reg.tools.push(tool.clone());
         }
     }
     if restricted {
         // description 追加白名单，让模型事先知道边界、少试错
         let allow_txt = allow_cmds.join(", ");
-        if let Some(plugin) = reg.plugins.iter_mut().find(|p| p.name == "bash") {
-            plugin
-                .description
+        if let Some(tool) = reg.tools.iter_mut().find(|p| p.name == "bash") {
+            tool.description
                 .push_str(&format!("\n本次运行仅允许以这些命令开头: {allow_txt}"));
         }
     }
@@ -2583,6 +2908,44 @@ mod tests {
         let p = std::env::temp_dir().join(format!("pie-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    /// `call-tool` 的两条防线：**不许自调用**、**嵌套深度上限**；不存在的工具文本化（不是 `Err`）。
+    #[tokio::test]
+    async fn tool_invoker_refuses_self_call_and_deep_nesting() {
+        let invoker = ToolInvoker::new(builtin());
+
+        let me = Ctx {
+            name: "read".to_string(),
+            ..Ctx::default()
+        };
+        let err = invoker
+            .call("read", json!({"path": "/x"}), &me)
+            .await
+            .expect_err("自调用要被拒");
+        assert!(err.contains("不许直接自调用"), "{err}");
+
+        let deep = Ctx {
+            name: "other".to_string(),
+            depth: MAX_TOOL_DEPTH,
+            ..Ctx::default()
+        };
+        let err = invoker
+            .call("read", json!({"path": "/x"}), &deep)
+            .await
+            .expect_err("到顶了要拒");
+        assert!(err.contains("嵌套调用太深"), "{err}");
+
+        // 不存在的工具：**不是** `Err` —— 对 guest 来说它只是「一段带 [工具错误] 的文本」。
+        let shallow = Ctx {
+            name: "other".to_string(),
+            ..Ctx::default()
+        };
+        let out = invoker
+            .call("no_such_tool", json!({}), &shallow)
+            .await
+            .expect("不存在的工具也走 Ok");
+        assert!(out.contains("[工具错误]"), "{out}");
     }
 
     fn builtin() -> Registry {
@@ -2645,9 +3008,9 @@ mod tests {
     #[test]
     fn fit_spills_full_text_under_tool_name_prefix() {
         let tmp = tmp("fit");
-        let ctx = ToolCtx {
+        let ctx = Ctx {
             storage: crate::config::Storage::at(tmp.join("storage")),
-            ..ToolCtx::default()
+            ..Ctx::default()
         }
         .named("bash");
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
@@ -2689,10 +3052,10 @@ mod tests {
     /// 临时会话（`ctx.session_dir == None`）：超限只能**截断**，不落盘，但必须把“全文没保存”说出来。
     #[test]
     fn fit_truncates_without_a_session_dir_and_says_so() {
-        let ctx = ToolCtx {
+        let ctx = Ctx {
             storage: crate::config::Storage::at(std::env::temp_dir()),
             session_dir: None,
-            ..ToolCtx::default()
+            ..Ctx::default()
         }
         .named("bash");
         // 临时会话的路：`Session` 分发时 `in_session_opt(None)` 就是这个状态
@@ -2738,7 +3101,7 @@ mod tests {
                 .dispatch(
                     "read",
                     &json!({"path": p.to_str().unwrap()}),
-                    ToolCtx::default(),
+                    Ctx::default(),
                 )
                 .await
                 .unwrap();
@@ -2817,7 +3180,7 @@ mod tests {
                 .dispatch(
                     "read",
                     &json!({"path": p.to_str().unwrap()}),
-                    ToolCtx::default(),
+                    Ctx::default(),
                 )
                 .await
                 .unwrap();
@@ -2852,7 +3215,7 @@ mod tests {
         };
 
         let out = read("text_recognition", true)
-            .call(ToolCtx::default())
+            .call(Ctx::default())
             .await
             .unwrap();
         let text = out.to_text();
@@ -2881,7 +3244,7 @@ mod tests {
 
         // rich 是用户配置说的，工具照做
         let out = read("rich_layout_recognition", true)
-            .call(ToolCtx::default())
+            .call(Ctx::default())
             .await
             .unwrap();
         let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
@@ -2891,7 +3254,7 @@ mod tests {
 
         // `off` / 模型不吃 `file` 块 → 不投递（正文说明），但文件信息仍在头区
         for (purpose, api) in [("off", true), ("text_recognition", false)] {
-            let out = read(purpose, api).call(ToolCtx::default()).await.unwrap();
+            let out = read(purpose, api).call(Ctx::default()).await.unwrap();
             let text = out.to_text();
             assert!(out.attachments.is_empty(), "{purpose}/{api}: {text}");
             assert!(text.contains("\"purpose\": \"off\""), "{text}");
@@ -2901,10 +3264,7 @@ mod tests {
         // 超限（服务端 100 MiB）直接报错，不投递
         let mut too_big = read("text_recognition", true);
         too_big._max_document_bytes = Some(1);
-        assert!(
-            too_big.call(ToolCtx::default()).await.is_err(),
-            "超限该报错"
-        );
+        assert!(too_big.call(Ctx::default()).await.is_err(), "超限该报错");
 
         // 表格（xlsx）不是"要解析"那档：走 `user_data`（服务端转 md，且上传不计费）
         let xlsx = tmp("doc.xlsx");
@@ -2913,7 +3273,7 @@ mod tests {
             path: xlsx.to_str().unwrap().into(),
             ..read("text_recognition", true)
         }
-        .call(ToolCtx::default())
+        .call(Ctx::default())
         .await
         .unwrap();
         let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
@@ -2928,7 +3288,7 @@ mod tests {
             path: md.to_str().unwrap().into(),
             ..read("text_recognition", true)
         }
-        .call(ToolCtx::default())
+        .call(Ctx::default())
         .await
         .unwrap();
         assert!(out.attachments.is_empty(), "md 不走文档投递");
@@ -2950,11 +3310,7 @@ mod tests {
         let path = p.to_str().unwrap();
 
         let out = reg
-            .dispatch(
-                "read",
-                &json!({"path": path, "limit": 2}),
-                ToolCtx::default(),
-            )
+            .dispatch("read", &json!({"path": path, "limit": 2}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(headers_of(&out)["lines"], json!("1-2"), "{out}");
@@ -2966,7 +3322,7 @@ mod tests {
             .dispatch(
                 "read",
                 &json!({"path": path, "_max_lines": 2}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -2977,7 +3333,7 @@ mod tests {
             .dispatch(
                 "read",
                 &json!({"path": path, "_max_bytes": 5}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -2993,7 +3349,7 @@ mod tests {
             .dispatch(
                 "read",
                 &json!({"path": "/definitely/not/here"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap_err();
@@ -3001,7 +3357,7 @@ mod tests {
 
         // 缺必填参数：serde 的话直接回给模型
         let e = reg
-            .dispatch("read", &json!({}), ToolCtx::default())
+            .dispatch("read", &json!({}), Ctx::default())
             .await
             .unwrap_err();
         assert!(e.0.contains("参数解析失败"), "{}", e.0);
@@ -3023,7 +3379,7 @@ mod tests {
                     {"oldText": "alpha", "newText": "ALPHA"},
                     {"oldText": "nope", "newText": "x"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("找不到 oldText 不是工具故障：应该回 Ok(applied=false)");
@@ -3042,7 +3398,7 @@ mod tests {
                     {"oldText": "alpha", "newText": "ALPHA"},
                     {"oldText": "beta", "newText": "BETA"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3057,7 +3413,7 @@ mod tests {
                     {"oldText": "ALPHA\nBETA", "newText": "x"},
                     {"oldText": "ALPHA", "newText": "y"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("重叠冲突也是“这次没改”，不是工具故障");
@@ -3067,11 +3423,7 @@ mod tests {
 
         // 空 edits
         let e = reg
-            .dispatch(
-                "edit",
-                &json!({"path": path, "edits": []}),
-                ToolCtx::default(),
-            )
+            .dispatch("edit", &json!({"path": path, "edits": []}), Ctx::default())
             .await
             .unwrap_err();
         assert!(e.0.contains("不能为空"), "{e}");
@@ -3087,7 +3439,7 @@ mod tests {
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": ".model(", "newText": ".with_model(", "all": true}]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3112,7 +3464,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "(?<=\\blet )\\w+", "newText": "x", "regex": true, "all": true}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3136,7 +3488,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "\\b(\\w+) \\1\\b", "newText": "$1", "regex": true}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3160,7 +3512,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "fn (\\w+)\\(&self\\)", "newText": "fn $1(&no_self)", "regex": true, "all": true}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3184,7 +3536,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "x*", "newText": "-", "regex": true, "all": true}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap_err();
@@ -3205,7 +3557,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "a(b", "newText": "x", "regex": true}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap_err();
@@ -3222,7 +3574,7 @@ mod tests {
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "nothing-here", "newText": "x", "all": true}]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("`all` 没命中也是“这次没改”");
@@ -3243,7 +3595,7 @@ mod tests {
                     {"oldText": "x = ", "newText": "X = ", "all": true},
                     {"oldText": "y = 3", "newText": "Y = 3"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3266,7 +3618,7 @@ mod tests {
                     {"oldText": "abc", "newText": "x", "all": true},
                     {"oldText": "abc abc", "newText": "y"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("重叠冲突 = 这次没改，不是工具故障");
@@ -3286,7 +3638,7 @@ mod tests {
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "ab", "newText": "AB", "all": true}]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("`all` 命中太多 = 锢点太宽，这次没改");
@@ -3304,7 +3656,7 @@ mod tests {
             .dispatch(
                 "edit",
                 &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "x", "newText": "y"}]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("命中多处 = 需要更长锢点，这次没改");
@@ -3327,7 +3679,7 @@ mod tests {
         let p = tmp("stale.txt");
         std::fs::write(&p, "alpha\nbeta\n").unwrap();
         let reg = builtin();
-        let ctx = ToolCtx::default(); // 同一个 ctx = 同一个会话状态（read 记、edit 查）
+        let ctx = Ctx::default(); // 同一个 ctx = 同一个会话状态（read 记、edit 查）
         let path = p.to_str().unwrap();
         let miss = json!({"path": path, "edits": [{"oldText": "nope", "newText": "x"}]});
 
@@ -3363,7 +3715,7 @@ mod tests {
         assert!(text.contains("旧副本"), "{text}");
 
         // ④ 只读过一部分（`limit`）：点出「你读到的是第 1 行」—— 这比单说「凭记忆」有用得多
-        let ctx3 = ToolCtx::default();
+        let ctx3 = Ctx::default();
         std::fs::write(&p, "one\ntwo\nthree\n").unwrap();
         reg.dispatch("read", &json!({"path": path, "limit": 1}), ctx3.clone())
             .await
@@ -3387,7 +3739,7 @@ mod tests {
         assert!(out.to_text().contains("第 1 行、第 3 行"), "{out}");
 
         // 另一种写法（相对/绝对混用）也要对得上同一个文件：这里用 canonicalize 后的路径读
-        let ctx2 = ToolCtx::default();
+        let ctx2 = Ctx::default();
         let canon = std::fs::canonicalize(&p).unwrap();
         reg.dispatch(
             "read",
@@ -3422,7 +3774,7 @@ mod tests {
                 &json!({"path": p.to_str().unwrap(), "edits": [
                     {"oldText": "  let a = 1;\n  println!(\"{a}\");", "newText": "x"}
                 ]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("没命中 = applied:false")
@@ -3499,7 +3851,7 @@ mod tests {
                     "oldText": "fn main() {\n    let a = 1;\n    println!(\"{a} {b}\");\n}",
                     "newText": "x"
                 }]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("没命中 = applied:false")
@@ -3539,7 +3891,7 @@ mod tests {
                     "oldText": old.join("\n"),
                     "newText": "x"
                 }]}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .expect("没命中 = applied:false")
@@ -3589,7 +3941,7 @@ mod tests {
     }
 
     impl Tool for Demo {
-        async fn call(self, _ctx: ToolCtx) -> ToolResult {
+        async fn call(self, _ctx: Ctx) -> ToolResult {
             Ok(ToolOutput::text(format!(
                 "{}:{}:{}",
                 self.text,
@@ -3626,7 +3978,7 @@ mod tests {
             .dispatch(
                 "demo",
                 &json!({"text": "hi", "count": 2, "hidden": 1}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3634,7 +3986,7 @@ mod tests {
 
         // 未知工具：带上可用列表（对模型有用）
         let e = reg
-            .dispatch("nope", &json!({}), ToolCtx::default())
+            .dispatch("nope", &json!({}), Ctx::default())
             .await
             .unwrap_err();
         assert!(e.0.contains("未知工具"), "{}", e.0);
@@ -3672,13 +4024,27 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
 
-        // 五个全列（含 repl）→ **不能短路回全量**（全量没有 repl），得走重建把它装回去
-        let reg = tools_from_spec(Some("read,edit,writ,bash,repl"), builtin());
-        assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "repl"]);
+        // 五个全列（含 repl）→ **不能短路回全量**（全量没有 repl），得走重建把它装回去。
+        // ⚠ 只在编了 `repl` feature 的构建里断言：没编时 `--tools repl` 是「告警 + 忽略」。
+        #[cfg(feature = "repl")]
+        {
+            let reg = tools_from_spec(Some("read,edit,writ,bash,repl"), builtin());
+            assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "repl"]);
 
-        // 只点名 repl → 也能装上（默认集里没有它）
-        let reg = tools_from_spec(Some("repl"), builtin());
-        assert_eq!(reg.names(), vec!["repl"]);
+            // 只点名 repl → 也能装上（默认集里没有它）
+            let reg = tools_from_spec(Some("repl"), builtin());
+            assert_eq!(reg.names(), vec!["repl"]);
+        }
+        // 没编 repl：点名它 = 告警 + 忽略（不静默变成受限 bash 白名单）
+        #[cfg(not(feature = "repl"))]
+        {
+            let reg = tools_from_spec(Some("repl"), builtin());
+            assert!(
+                reg.names().is_empty(),
+                "没编 repl 就该一个工具也不给: {:?}",
+                reg.names()
+            );
+        }
 
         // 只列老四件 → 不给 repl（没列就不给）
         let reg = tools_from_spec(Some("read,edit,writ,bash"), builtin());
@@ -3736,7 +4102,7 @@ mod tests {
         assert_eq!(reg.names(), vec!["bash"]);
         // 白名单内 → 正常执行
         let out = reg
-            .dispatch("bash", &json!({"command": "echo hi"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "echo hi"}), Ctx::default())
             .await
             .unwrap();
         assert!(out.to_text().contains("hi"), "{out}");
@@ -3745,14 +4111,14 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "rm -rf /tmp/nope"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap_err();
         assert!(e.0.contains("本次仅允许以这些命令开头: echo"), "{e}");
         assert!(e.0.contains("收到: rm"), "{e}");
         let e = reg
-            .dispatch("bash", &json!({"command": "  "}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "  "}), Ctx::default())
             .await
             .unwrap_err();
         assert!(e.0.contains("收到: (空命令)"), "{e}");
@@ -3787,13 +4153,13 @@ mod tests {
         defaults.insert("read".into(), table);
         let reg = Registry::new(defaults);
 
-        let handle = reg.handle("read", ToolCtx::default()).expect("read 已注册");
+        let handle = reg.handle("read", Ctx::default()).expect("read 已注册");
         assert_eq!(handle.name, "read");
         assert_eq!(
             handle.defaults.get("_max_lines"),
             Some(&toml::Value::Integer(7))
         );
-        assert!(reg.handle("没这个工具", ToolCtx::default()).is_none());
+        assert!(reg.handle("没这个工具", Ctx::default()).is_none());
     }
 
     // ---------------------------------------------------------------- shell
@@ -3804,7 +4170,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "echo out; echo err 1>&2"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3820,7 +4186,7 @@ mod tests {
     #[tokio::test]
     async fn shell_nonzero_exit_with_no_output_gets_the_status_header() {
         let out = builtin()
-            .dispatch("bash", &json!({"command": "exit 3"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "exit 3"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(out.to_text(), SILENT_FAIL, "{out}");
@@ -3832,11 +4198,7 @@ mod tests {
     #[tokio::test]
     async fn signal_killed_command_is_a_failure() {
         let out = builtin()
-            .dispatch(
-                "bash",
-                &json!({"command": "kill -9 $$"}),
-                ToolCtx::default(),
-            )
+            .dispatch("bash", &json!({"command": "kill -9 $$"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(
@@ -3858,7 +4220,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "if [ -t 0 ]; then echo tty; else echo notty; fi; read x; echo got:$x"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3874,7 +4236,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "echo hi > /dev/tty"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3905,13 +4267,13 @@ mod tests {
     async fn shell_status_header_only_when_failure_is_silent() {
         let reg = builtin();
         let ok = reg
-            .dispatch("bash", &json!({"command": "echo hi"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "echo hi"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(ok.to_text(), "hi\n", "成功：只有正文");
 
         let silent = reg
-            .dispatch("bash", &json!({"command": "true"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "true"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(
@@ -3922,7 +4284,7 @@ mod tests {
 
         let want = SILENT_FAIL;
         let bad = reg
-            .dispatch("bash", &json!({"command": "exit 3"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "exit 3"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(bad.to_text(), want, "失败且没输出：只给 status 头");
@@ -3932,7 +4294,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "echo boom; exit 3"}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -3950,7 +4312,7 @@ mod tests {
     #[tokio::test]
     async fn silent_failure_gets_the_status_header() {
         let out = builtin()
-            .dispatch("bash", &json!({"command": "false"}), ToolCtx::default())
+            .dispatch("bash", &json!({"command": "false"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(out.to_text(), SILENT_FAIL);
@@ -3962,12 +4324,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn killed_shell_is_a_failure() {
+        // 子 shell 会**继承进程 cwd**：别的用例把 cwd 改到一个随后被删掉的目录时，
+        // `/bin/sh` 一起就报 `getcwd: cannot access parent directories`（假红，见过多次）。
+        let _cwd = crate::config::cwd_guard();
         let out = builtin()
-            .dispatch(
-                "bash",
-                &json!({"command": "kill -TERM $$"}),
-                ToolCtx::default(),
-            )
+            .dispatch("bash", &json!({"command": "kill -TERM $$"}), Ctx::default())
             .await
             .unwrap();
         assert_eq!(out.to_text(), SILENT_FAIL, "{out}");
@@ -3980,7 +4341,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 200", "_max_lines": 5}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4010,7 +4371,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 5", "_max_lines": 100}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4025,7 +4386,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 100", "_max_bytes": 6}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4053,7 +4414,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({ "command": command, "timeout": 20 }),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4076,7 +4437,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "sleep 30 & wait", "timeout": 1}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4096,7 +4457,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "echo BEFORE; echo EBEFORE 1>&2; sleep 30", "timeout": 1}),
-                ToolCtx::default(),
+                Ctx::default(),
             )
             .await
             .unwrap();
@@ -4136,5 +4497,87 @@ mod tests {
         let mut labels = vec!["edits[0]".to_string(), "edits[1]".to_string()];
         merge_compatible(content, &mut reps, &mut labels);
         assert_eq!(reps.len(), 2, "冲突时保持原样，交给外层报错");
+    }
+
+    /// `edits` 的两种常见误发：整个字段是 JSON 字符串 / 直接一个对象（不是数组）。
+    /// 都该被接受 —— 否则意图明确却白花一次往返。
+    #[test]
+    fn edits_accepts_a_json_string_or_a_single_object() {
+        let one: Edit = serde_json::from_value(json!({
+            "path": "a.txt",
+            "edits": {"oldText": "x", "newText": "y"}
+        }))
+        .expect("单个对象该被包成单元素数组");
+        assert_eq!(one.edits.len(), 1);
+        assert_eq!(one.edits[0].oldText, "x");
+
+        let text: Edit = serde_json::from_value(json!({
+            "path": "a.txt",
+            "edits": "[{\"oldText\":\"x\",\"newText\":\"y\"}]"
+        }))
+        .expect("JSON 字符串该被解析");
+        assert_eq!(text.edits.len(), 1);
+
+        let bad = match serde_json::from_value::<Edit>(json!({"path": "a.txt", "edits": 7})) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("数字不该被接受"),
+        };
+        assert!(
+            bad.contains("edits 必须是数组"),
+            "乱发的形状要给一句人话：{bad}"
+        );
+    }
+
+    /// 同一文件的两条 edit 必须串行（否则各读一份原文、后写的覆盖先写的），不同文件互不影响。
+    /// 测机制本身：真并发能不能撞上看调度，拿它当断言不稳定。
+    #[tokio::test]
+    async fn the_file_lock_serializes_one_path_only() {
+        let dir = std::env::temp_dir().join(format!("pie-test-{}-lock", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "y").unwrap();
+
+        let held = file_lock(&a).lock_owned().await;
+        assert!(file_lock(&a).try_lock().is_err(), "同一路径该互斥");
+        // `dir/./a.txt` 是同一个文件 —— key 走 canonicalize
+        let dotted = dir.join(".").join("a.txt");
+        assert!(
+            file_lock(&dotted).try_lock().is_err(),
+            "同一文件的两种写法该是同一把锁"
+        );
+        assert!(file_lock(&b).try_lock().is_ok(), "不同文件该并行");
+        drop(held);
+        assert!(file_lock(&a).try_lock().is_ok(), "放锁之后能拿到");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发改同一个文件：两个改动都要落地。回归网（没锁时不一定每次都撞上）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_edits_to_one_file_both_land() {
+        let p = tmp("concurrent.txt");
+        std::fs::write(&p, "alpha\nbeta\ngamma\n").unwrap();
+        let path = p.to_str().unwrap().to_string();
+        let reg = Arc::new(builtin());
+
+        let make = |old: &'static str, new: &'static str| {
+            let reg = Arc::clone(&reg);
+            let path = path.clone();
+            tokio::spawn(async move {
+                let args = json!({"path": path, "edits": [{"oldText": old, "newText": new}]});
+                reg.dispatch("edit", &args, Ctx::default()).await
+            })
+        };
+        let (a, b) = tokio::join!(make("alpha", "ALPHA"), make("gamma", "GAMMA"));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("ALPHA") && text.contains("GAMMA"),
+            "两个改动都该在：{text:?}"
+        );
+        let _ = std::fs::remove_file(&p);
     }
 }

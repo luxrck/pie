@@ -1,8 +1,8 @@
 [package]
 name = "pie"
-version = "1.5.0"
+version = "2.0.0"
 edition = "2024"
-description = "pi 的 Rust 实现：极简 agent harness（YOLO——无权限确认、无沙箱；内置 read/edit/writ/bash）"
+description = "Pi in Rust, with a Python bindings SDK and a WebAssembly-based extension system."
 license = "MIT"
 
 [workspace]
@@ -29,6 +29,20 @@ default = ["cli", "tui", "progress"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
 # 进度条后端（`indicatif`）：非 tty 时自动退化成 hidden，不用调用方操心。
 progress = ["dep:indicatif"]
+# wasm 扩展执行器（`docs/wasm-extension.md`）。**暂不进 default**：执行器还在落地中，等 step 4/5
+# 验完再翻成默认开（否则每次 `cargo check` 都要编 cranelift）。
+# ⚠ 打开它 = 编译时间与 bin 体积明显上涨（wasmtime + cranelift，上百个 crate）。
+# OHOS：听说 wasmtime 那边能跑，但只能用**解释器模式**（Pulley，无 JIT 可执行内存）—— 待实测，
+# 没验之前 `.wasm` 在 `target_env = "ohos"` 上视为不可用（见 `docs/wasm-extension.md §11`）。
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+# `repl` 工具（会话内持久的 IPython）**连同它的宿主传输与驱动**（`src/repl/`）。
+# **默认不编**：它要一个真 Python/IPython 环境，
+# 而插件系统退役后，宿主传输（`src/repl/host.rs`）只剩它一个用户（`docs/wasm-extension.md §8.1`）。
+# 要就 `cargo install --path . --features repl`（或 `--features repl,wasm`）。
+# ⚠ 不开这个 feature 时 `--tools repl` 会**告警并忽略**（不会静默变少一个工具），
+# TUI 也没有 REPL 画布那一档（`Tab::Repl` / `src/tui/repl.rs` / `/repl` 一起消失）。
+# `ratatui-image` 是画布画图用的（`image` 另有人用：`tools.rs` 嗅探附件格式，不算在这里）。
+repl = ["dep:ratatui-image"]
 # TUI 及其一切实现依赖（绑定**绝不**开这个 feature）
 tui = [
     "dep:ratatui",
@@ -40,7 +54,6 @@ tui = [
     "dep:unicode-segmentation",
     "dep:ignore",
     "dep:catppuccin",
-    "dep:ratatui-image",
 ]
 
 [dependencies]
@@ -131,6 +144,13 @@ catppuccin = { version = "2.8", features = ["ratatui"], optional = true }
 # png/jpeg/gif/webp/bmp），`crossterm` 同理。走哪一档在 `tui::pick_terminal_protocol` 里按
 # **环境变量**定——故意不用 `from_query_stdio`，原因见那儿的注释。
 ratatui-image = { version = "11", default-features = false, features = ["crossterm"], optional = true }
+# wasm 扩展：官方 SDK。默认特性已含 `async` / `component-model` / `component-model-async`
+# （v51 起）→ guest 可以 `async`/`await`、有 `future<T>`/`stream<T>`。它是**纯 Rust**（没有 C 依赖，
+# 不破「零 C 依赖」那条），代价是编译时间与体积。
+wasmtime = { version = "51", optional = true }
+# guest 侧是 `wasm32-wasip2`（带 std）→ 任何真 guest 都要 WASI 的 import（`wasi:io/poll`、`wasi:cli`…）。
+# 没有它，组件连实例化都过不去。特性面（preopen / 网络 / env）由我们给，见 `src/wasm.rs`。
+wasmtime-wasi = { version = "51", optional = true }
 
 [dev-dependencies]
 # 只给 `chat_emits_tracing_events` 用：把事件抓进内存里断言（库本身不装 subscriber）

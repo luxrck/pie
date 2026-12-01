@@ -26,7 +26,7 @@
 配置（`<数据根>/config.toml`，全部可选）：
 
     [python]
-    interpreter = "/home/cc/.pie/envs/base/bin/python"   # 这个解释器里要装着 pie
+    interpreter = "/home/cc/.pie/envs/base/bin/python"   # 任意 python3 都行：`@tool` 由宿主注入，**不用装 pie**
 
     [tools.computer_use]
     _connect = "auto"        # 先 hdc tconn；"auto" = WSL 默认网关 + _relay_port
@@ -44,7 +44,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from pie import tool
+from pie import tool  # 可选：宿主会把 `tool` / `Tool` 注进 globals，这行只为编辑器与读者
 
 DEFAULT_MAX_ITEMS = 60
 DEFAULT_LAYOUT = "/data/local/tmp/pie-cu-layout.json"

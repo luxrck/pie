@@ -101,7 +101,7 @@ def make_user_agent(p: pie.Pie, goal: dict, path: Path, check: str | None, timeo
             print(f"[goal] 预算用尽（{goal['max_rounds']} 轮），标记 blocked")
             return None
 
-        if p.cancelled():  # 用户按了 Esc / 调了 p.cancel()
+        if p.is_cancelled():  # 用户按了 Esc / 调了 p.cancel()
             goal.update(phase="paused", reason="cancelled")
             save_goal(path, goal)
             return None

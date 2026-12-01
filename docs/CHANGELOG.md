@@ -2,6 +2,61 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-02（bin 工具的出参改成 JSON：工具只交数据，渲染只有宿主一份）
+
+拍板：**动态工具（bin / wasm）的 stdout 是一份 JSON**，不再是工具自己拼的 `header!` 帧。
+沿用 `--schema` 的形状，`contract: 1` 的出参从「帧 + 正文 + exit code」变成：
+
+```json
+{ "body": "…" | {"content": "预览", "spill": "/路径"},
+  "limits": {"lines": 0}, "state": {…}, "attachments": […], "meta": {…} }
+```
+
+- **为什么换**（三条，都是踩过的）：① 工具得复刻宿主的渲染器（`computer_use.py` 手写 30 行
+  `render_header()`，注释还写着“与 `src/header.rs::render` 逐字同一形状”）；② 正文恰好以
+  `header! {` 开头就被当成协议剥掉；③ 同一份元数据被渲染两遍（工具一次、宿主再一次）。
+- **`tools::Reply` 是唯一形状**：`bintool::into_output` 与 `wasm::run_blocking` 共用一个解析 +
+  一个 `ToolBody::fit` 调用点（wasm 顺带白捡 `spill` / `limits` / `meta`）。`state` / `attachments`
+  仍旧摆进 `Header`，所以 `aturn` / `settle_output` 的 `header::take` **一行没改**。
+- **落盘的三个洞一次补齐**：`body.spill` = 工具自己落的全文（宿主认它、不再截断/不再落第二份）；
+  `limits` = 预算（`{"lines": 0}` = 全文落盘 + 正文空，等价内置 `bash` 的 `_max_lines = 0`）；
+  都没给 = 宿主兜底 `DYNAMIC_LIMITS`（2000 行 / 128 KB）—— 以前是 `Limits::default()`
+  （两个 `None`），`head_prefix` 当场 `return None`，**动态工具永远不落盘**。
+- **`meta` = 工具自定义头区键的家**：撞上宿主保留的 6 个键（`state` / `attachments` / `saved` /
+  `bytes` / `status` / `timeout_secs`）只丢那一键 + 告警（`actions` 那次“保留键静默吞元数据”的教训）。
+- **`serde(deny_unknown_fields)`**：键名打错直接报错，不当没写。
+- **不是合法 JSON = Failed**（不再“头区坏了当正文”）：正文给原文前 2000 字 + 一句怎么改。
+- `tools::Ended::Done` 改成 `{ stdout, stderr, code }`：`collect` 不再把 stderr 并进同一根流
+  （bash / `!cmd` 在各自的调用点拼回原样；bin 工具把 stderr 拼进 `body` 后再算落盘）。
+- `examples/computer_use.py`：删掉 `render_header`，`run()` 直接回出参 dict，元数据进 `meta`。
+- 文档：`docs/tool-contract.md §8` 重写（含“为什么不是 `header!` 帧”）、`wit/tool-v1.wit` 的 `run`
+  出参、`src/bintool.rs` 模块头、`docs/internals.md` 的输出协议那一条。
+- 测试：`bintool` 单测从 4 条涨到 9 条（正文含 `header!` 不被吃 / `limits: 0` 全落盘 / `spill` 优先 /
+  非法 JSON=failed / `meta` 保留键被丢），`computer_use` 对拍那条不动即通过。
+
+## 2026-12-02（`repl` 画布跟着 feature 走；画布交互收进 `Repl`）
+
+拍板：**工具的视图跟着工具**。`repl` 是 cargo feature（默认不编）之后，TUI 里那张画布还在：
+状态栏恒显示 `cr`、`←/→` 能切到一个永远空的 `r`、`/repl` 照进 —— 纯死 UI，还拖着
+`ratatui-image` 这个重依赖。所以：
+
+- `#[cfg(feature = "repl")]` 掉**整条画布**：`Tab::Repl` 变体、`src/tui/repl.rs`（1075 行）、
+  `/repl` 命令（面板里那条也一起）、`pick_terminal_protocol`、`App::draw_repl_canvas` 的真身，
+  以及 `ratatui-image` 依赖（`repl = ["dep:ratatui-image"]`；`image` 还在，`tools.rs` 嗅探附件格式用）。
+- **`Tab` 从 `tui/repl.rs` 搬到 `tui/app.rs`**（它得在没有画布时也存在），环的内容改成
+  `Tab::ALL`（`const`，两种 feature 各一份）—— `App::switch_tab` 与 `status::view_tabs` 都读它，
+  于是"环里有几档"只有一处事实。
+- 顺手把**画布自己的交互收进 `Repl`**：`Repl::on_key`（`Alt+↑↓` / `PgUp/PgDn`）、
+  `Repl::wheel`（悬在图上 = 缩放，否则滚画布）。以前这些判断散在 `App::on_key` / `App::wheel` 里，
+  `Tab::Repl` 二十多处引用大半是"同一个键在两个视图里意思不同"的分叉；现在 `App` 那边只剩转发
+  （`if self.tab == Tab::Repl && self.repl.on_key(&key)`），门控也只剩十来个点。
+- `App::new` 不再收 `Picker`（终端图像探针搬进 App 内部，只在 `repl` 构建里做 —— 反正它只服务画布）。
+- 测试：三条画布用例（`/repl` 切视图、画布记账、空画布提示）与两条鼠标用例（图上缩放、画布滚动条）
+  整条按 feature 门控；状态栏那几条断言改用 `status::tab_prefix()`（`cr` / `c`），不再写死。
+- 代价（已知、可接受）：**旧会话里的画布再也看不见了**（那些调用在消息流里本来也有，只是没有
+  整理过的样子）；`--no-default-features --features cli,repl` 这种配置会多一条 cargo 的
+  "unused dependency `ratatui-image`"（那条配置连 bin 都不建，`clap` 也一样报，属同一档噪音）。
+
 ## 2026-12-01（插件交附件只剩头区一个键：`attachments`，在投递现场解析）
 
 拍板：**不再有 header → `Attachment` 的转换函数**。`Attachment::images_from_headers` 整个删掉 ——

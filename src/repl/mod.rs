@@ -5,13 +5,15 @@
 //! `state::SessionState` 槽里，本模块只管「取槽 → 懒启动 → 通信」。
 //!
 //! 进程 / 并发模型：
-//!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`crate::pyhost`]
+//!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`host`]（`repl/host.rs`）
 //!     （一行一条 JSON、`id` 配对、读线程不受取消影响）；
 //!   - 同一会话内的 `repl` 调用用 `tokio::sync::Mutex` 串行化（状态共享，不能并发跑）；
 //!   - 取消 / 超时：给**子进程组**发 `SIGINT`（保状态），超时路径再等 [`INTERRUPT_GRACE`]
 //!     看它能不能自己停下来，停不住才 `SIGKILL`（丢状态，下次调用重启）。
 //!
-//! 协议见 `repl_driver.py`（一行一条 JSON，**首行是清单** `{}`；见 `pyhost` 的模块头）。
+//! 协议见 `driver.py`（一行一条 JSON，**首行是清单** `{}`；见 [`host`] 的模块头）。
+
+mod host;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,14 +23,14 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
+use self::host::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::cancel::{CANCEL_TEXT, SIGINT};
-use crate::pyhost::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::tools::{
-    Attachment, Header, Limits, Status, Tool, ToolBody, ToolCtx, ToolError, ToolOutput, ToolResult,
+    Attachment, Ctx, Header, Limits, Status, Tool, ToolBody, ToolError, ToolOutput, ToolResult,
 };
 
 /// 驱动脚本正文（编译期嵌入；它自己用 IPython 的 `InteractiveShell`）。
-const DRIVER: &str = include_str!("python/repl_driver.py");
+const DRIVER: &str = include_str!("driver.py");
 
 /// 中断后等驱动回帧的宽限（超时路径用：及时停了就保住状态，停不住才杀）。
 const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
@@ -63,7 +65,7 @@ pub struct Repl {
 
 /// 本会话的 REPL 状态（挂在 `SessionState` 槽里，一会话一份）。
 ///
-/// 传输/进程生命周期全交给 [`crate::pyhost`]；这里只留「本会话那个宿主句柄」
+/// 传输/进程生命周期全交给 [`host`]；这里只留「本会话那个宿主句柄」
 /// + 一把串行锁（解释器状态共享，同一会话的 `repl` 调用不能并发跑）。
 #[derive(Default)]
 struct ReplSession {
@@ -103,7 +105,7 @@ struct Namespace {
 }
 
 impl Tool for Repl {
-    async fn call(self, ctx: ToolCtx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             code,
             timeout,
@@ -135,7 +137,7 @@ impl Tool for Repl {
             .filter(|t| *t > 0)
             .map(|t| Duration::from_secs(t as u64));
         // 取消/超时都先 `SIGINT`：解释器能把 `KeyboardInterrupt` 变成一帧回执，状态保住。
-        let interrupt = Interrupt::Signal {
+        let interrupt = Interrupt {
             sig: SIGINT,
             grace: INTERRUPT_GRACE,
         };
@@ -192,7 +194,7 @@ impl Tool for Repl {
 /// 把一帧回执拼成工具输出：stdout / stderr / traceback 依次接上；超限则头部截断 + 落盘。
 fn format_reply(
     reply: Reply,
-    ctx: &ToolCtx,
+    ctx: &Ctx,
     max_lines: Option<i64>,
     max_bytes: Option<i64>,
 ) -> ToolOutput {
@@ -372,18 +374,23 @@ while True:
         Registry::empty(HashMap::new()).with_tool::<Repl>("repl")
     }
 
-    fn ctx_at(tmp: &Path) -> ToolCtx {
-        ToolCtx {
+    fn ctx_at(tmp: &Path) -> Ctx {
+        Ctx {
             cancel: None,
             storage: Storage::at(tmp.to_path_buf()),
             transcript: None,
             state: Arc::new(crate::state::SessionState::default()),
             name: "repl".to_string(),
             session_dir: Some(tmp.join("session")),
+            session: crate::tools::SessionView::default(),
+            actions: None,
+            tools: None,
+            depth: 0,
+            epoch: Arc::new(crate::tools::EpochControl::default()),
         }
     }
 
-    async fn run_code(reg: &Registry, ctx: &ToolCtx, py: &str, code: &str) -> ToolOutput {
+    async fn run_code(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
         let args = json!({"code": code, "_python": py, "_driver": FAKE});
         reg.dispatch("repl", &args, ctx.clone()).await.unwrap()
     }
@@ -499,7 +506,7 @@ while True:
     }
 
     /// 跑**真驱动**（不传 `_driver`）——`history()` 那条路只有真解释器才有。
-    async fn run_code_real(reg: &Registry, ctx: &ToolCtx, py: &str, code: &str) -> ToolOutput {
+    async fn run_code_real(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
         let args = json!({"code": code, "_python": py});
         reg.dispatch("repl", &args, ctx.clone()).await.unwrap()
     }
@@ -544,7 +551,7 @@ while True:
         .unwrap();
 
         let reg = registry();
-        let ctx = ToolCtx {
+        let ctx = Ctx {
             transcript: Some(snapshot),
             ..ctx_at(&tmp)
         };

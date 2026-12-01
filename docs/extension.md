@@ -2,6 +2,10 @@
 
 > **状态**：设计已收敛（**未实现**）。初稿里那套「决策点 / `Reply` / `Ctx{facts,caps}` / hooks 清单」
 > **已废弃**（理由见 §3，别再复活）。
+>
+> ⚠ **本文的工具/插件形态已被取代**：工具契约见 `docs/tool-contract.md`（bin tool），
+> 扩展 = wasm 组件 + `Ctx` 见 `docs/wasm-extension.md`。`pyplugin` / `pyhost` / `shplugin` 退役后，
+> 本文只剩「事件词表 / 动作通道 / apply point」这些仍然有效的设计，`S` 与 json 行协议别再往里加东西。
 > 相关：`docs/internals.md`（代码约定）、`MEMORY.md`（当前状态）、`docs/python-bindings.md`（宿主复用它的 `pie` 包）。
 
 ---
@@ -111,6 +115,13 @@ Rust 侧按 `session → Actions` 路由（`Registry.actions_handle()`）。
 ```
 ~/.pie/plugins/no_rm.py        # 文件 = 插件；也可以写 @tool（工具），或者两者都写
 ```
+
+**插件不需要装任何包**（包括 pie 绑定）。宿主启动时先试真绑定，装了就用它；没装就把编译期
+嵌进来的 `_tool.py`（12 KB 纯 Python，与 `bindings/pie-py` 里那份**同一个源文件**）`exec` 成
+`sys.modules['pie']` 垫片 —— 于是插件里 `from pie import tool` 照常能写，那个解释器里却一个包
+都没有。垫片只提供糖（`tool` / `Tool` / `SessionProxy`）；想用 `pie.llm()` / `pie.Session` 的
+插件才自己把完整绑定装进它的解释器（那时 `@tool` 就是绑定里那个类，宿主按**形状**认它，
+不是 `isinstance`）。
 
 ```python
 def no_rm(S, event):                     # `S` 在**第一位**（与工具一致）；event = 事件 dict

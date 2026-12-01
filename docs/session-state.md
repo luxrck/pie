@@ -46,9 +46,9 @@
 │               ├── meta.json
 │               └── messages.jsonl
 ├── files/                              # 图片副本（**全局**，内容寻址 img-<hash><ext>）
+├── extensions/                         # 工具 / 扩展（混装，按 artifact 分派；pie setup 建）
 ├── state/<tool>/                       # 进程级 / 工具级缓存（shplugin 的 PIE_STATE_DIR，不变）
-├── plugins/                            # 自动加载的插件（.py / .sh）
-└── envs/base/                          # pie setup 建的 Python 环境
+└── envs/base/                          # 只有 `--features repl` 的构建才有（pie setup 用 uv 建）
 ```
 
 | 目录 | 作用域 | 谁回收 |
@@ -378,7 +378,7 @@ sessions/<parent>/agents/<tool-name>/{meta.json, messages.jsonl, context/, state
 | 方案 | 结论 | 原因 |
 |---|---|---|
 | 把「上传图片」做进 `Storage`（于是 `config → llm`） | 否 | `LlmClient::new(&Config)` 吃 `&Config`、而 `Storage` 是 `Config` 的字段 → **构造顺序成环**；且 `Storage` 今天零异步零网络，27 处调用点全是同步；真正绑在一起的那一半（`entry_is_usable` 的缓存判定、`__meta__` 记账）搬不过去 |
-| `ToolCtx` 加 `llm` 字段 | 否 | 消费者为空：内置 4 个不需要，`repl`/`pyplugin`/`shplugin` 都在子进程里拿不到 ctx；`pyplugin` 已有真绑定且配置来源不同（会分叉）。真需求（扩展要调模型）用 `Session::llm_handle()` 那种句柄即可 |
+| `ToolCtx` 加 `llm` 字段 | 否 | 消费者为空：内置 4 个不需要，`repl`/`pyplugin`/`shplugin` 都在子进程里拿不到 ctx；`pyplugin` 的糖也不再依赖绑定（宿主注入 `_tool.py`，要 `pie.llm()` 的插件自己装包）。真需求（扩展要调模型）用 `Session::llm_handle()` 那种句柄即可 |
 | `read` 读到图时 tool 消息只留 `file` 块、去掉 text part | 否 | 那行 text **不是新增的**，它就是这条 tool 消息的正文；`dim=` 是唯一来源，`path=` 在降级/压缩后是唯一线索，且它是上传失败路径的正文 |
 | `context/`、`windows/` 留全局 | 否 | 全局池必须靠引用索引 + 文件名形状判据 + 保护窗；会话目录让「删会话 = 删数据」 |
 | `files/` 进会话 | 否 | 失去跨会话去重（图片是最大的一类），而且「目录没了就删图」对共享副本不成立 |
