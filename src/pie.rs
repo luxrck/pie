@@ -6465,7 +6465,7 @@ mod tests {
         let addendum = |p: &Pie| {
             p.system_sections()
                 .into_iter()
-                .find(|(name, _)| name == crate::system_prompt::ADDENDUM)
+                .find(|(name, _)| name == crate::config::ADDENDUM)
                 .map(|(_, text)| text)
                 .unwrap_or_default()
         };

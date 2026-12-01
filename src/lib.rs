@@ -48,7 +48,6 @@ pub mod repl;
 pub mod session;
 pub mod shplugin;
 pub mod state;
-pub mod system_prompt;
 pub mod tools;
 
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Llm` / `pie::Completion` / `pie::Error`，

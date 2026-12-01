@@ -271,7 +271,7 @@ pub struct Message {
     /// （发出去的就是那段）。这样 `-r` 复盘 / 审计能回答"模型当时看到的是哪几节、各是什么"，
     /// 而不是只留一大段拼好的字符串。`None` = 整份照抄（`chat(messages)` 给的 system）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sections: Option<Vec<crate::system_prompt::Section>>,
+    pub sections: Option<Vec<crate::config::Section>>,
     /// 这条 **user** 消息是谁说的：`None` = 本地输入（用户亲手打的）；
     /// `Some(..)` = 从**收件箱**进来的（另一个 agent / 跨进程客户端）。
     ///
@@ -319,7 +319,7 @@ impl Message {
     /// `sections` 只进会话文件（对齐 pi 的 `SystemMessage`）。
     pub fn system_with_sections(
         text: impl Into<String>,
-        sections: Option<Vec<crate::system_prompt::Section>>,
+        sections: Option<Vec<crate::config::Section>>,
     ) -> Self {
         Self {
             role: "system".into(),

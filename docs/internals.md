@@ -19,8 +19,9 @@ pie/
 ├── src/
 │   ├── lib.rs        # 核心库入口（模块边界在这里声明）
 │   ├── main.rs       # CLI：一次性（子 agent）/ TUI 入口 + sessions/context/files 子命令
-│   ├── config.rs     # ~/.pie/config.toml + 数据存储（Storage：目录 + 落盘）+ 全局记忆种子 + 项目根/时间工具
-│   ├── system_prompt.rs # **system prompt 的分节组装**（preamble / project_context / memory / addendum / runtime）
+│   ├── config.rs     # ~/.pie/config.toml + 数据存储（Storage：目录 + 落盘）+ **system prompt 的分节组装**
+│   │                 #   （`SystemPrompt`：preamble / project_context / memory / addendum / runtime）
+│   │                 #   + 全局记忆种子 + 项目根/时间工具
 │   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
 │   ├── tools.rs      # 工具层：Tool trait + Registry + read/edit/writ/bash + 子进程管线（grouped / collect）

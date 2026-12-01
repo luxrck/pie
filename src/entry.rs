@@ -179,7 +179,7 @@ pub enum Entry {
         verbatim: bool,
         /// 分节快照（顺序即渲染顺序）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        sections: Vec<crate::system_prompt::Section>,
+        sections: Vec<crate::config::Section>,
         /// 老格式（2026-11-30 之前）只有一个 `text` —— 只读兼容，不再写。
         #[serde(default, skip_serializing)]
         text: Option<String>,
@@ -438,8 +438,8 @@ fn upgrade_legacy_custom(entry: Entry) -> Entry {
                 Some(Entry::System {
                     base: base.clone(),
                     verbatim: true,
-                    sections: vec![crate::system_prompt::Section {
-                        name: crate::system_prompt::PREAMBLE.to_string(),
+                    sections: vec![crate::config::Section {
+                        name: crate::config::PREAMBLE.to_string(),
                         text: text.to_string(),
                     }],
                     text: None,
@@ -811,8 +811,8 @@ mod tests {
         log.push(Entry::System {
             base: Base::new("", None),
             verbatim: true,
-            sections: vec![crate::system_prompt::Section {
-                name: crate::system_prompt::PREAMBLE.to_string(),
+            sections: vec![crate::config::Section {
+                name: crate::config::PREAMBLE.to_string(),
                 text: "你是评审".into(),
             }],
             text: None,
@@ -1072,8 +1072,8 @@ mod tests {
         log.push(Entry::System {
             base: Base::new("", None),
             verbatim: true,
-            sections: vec![crate::system_prompt::Section {
-                name: crate::system_prompt::PREAMBLE.to_string(),
+            sections: vec![crate::config::Section {
+                name: crate::config::PREAMBLE.to_string(),
                 text: "你是评审".into(),
             }],
             text: None,

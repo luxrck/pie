@@ -128,6 +128,21 @@
 - 仍然保留：`sync_files` 比对服务端列表时**永久认双前缀**（`img-` / `file-`）—— 那是服务端名字，改不了。
 - `Storage::files()`（全局池）只剩一个用途：**没有会话语境的兜底**（ephemeral 会话 / 单测）。
 
+## 2026-12-01（三）（`system_prompt.rs` 并回 `config.rs`）
+
+用户："`system_prompt.rs` 整体移入 `config.rs` 吧。我本来以为这会有不少代码，现在看就几百行。"
+
+- `SystemPrompt` / `Section` / 五个节常量 / `runtime_state()` / `tagged_file()` 全部搬进 `src/config.rs`
+  （新的一节 `// ---- system prompt 的分节`，紧在 `build_system_prompt` 之后）；`src/system_prompt.rs` 删除。
+- 全仓 `crate::system_prompt::X` → `crate::config::X`（`session.rs` 26 处、`entry.rs` 7 处、
+  `llm.rs` 2 处、`pie.rs` 1 处）；`lib.rs` 少一个模块。
+- 分节自己的 5 条测试搬成 `config::tests::prompt` 嵌套模块（断言逐字没改）。
+
+为什么可以并：它 377 行里 130 行是测试，真正的组装逻辑只依赖 `Config` / `Storage` / `prompt_layers`
+—— 与 `config.rs` 本来就同源（`build_system_prompt` 曾是这里的函数）。
+
+验证：`cargo test` 561 lib + 6 bin + 13 doc；`cargo fmt --all --check` 干净；绑定编译通过。
+
 ## 2026-12-01（二）（插件够得到当前会话：`S.inject_context` / `S.send`）
 
 用户问"插件目前应该访问不了 `Pie` 对吧" —— 对，插件只拿得到 `S`（跨进程）。按讨论补了两条动作，
@@ -198,7 +213,7 @@ TUI 按 `display` 画或不画）+ 6 bin + 13 doc；绑定 pytest 97（+1）。
 ## 2026-11-30（system prompt 分节化，对齐 pi）
 
 用户："systemprompt 这块全部对齐 pi"。落地的是 pi 的**具名分节 + 渲染**这一半（日志那一半没搬，
-见下），新增 `src/system_prompt.rs`：
+见下），新增独立的 `src/system_prompt.rs`（2026-12-01 又并回了 `config.rs`）：
 
 - **分节**：`preamble`（裸文本）/ `project_context` / `memory` / `addendum` / `runtime`；
   渲染成 `<name>\n…\n</name>`，空节整节省略，顺序即渲染顺序。

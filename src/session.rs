@@ -179,7 +179,7 @@ pub struct Session {
     ///
     /// 落成 `custom{system}`（last-wins）：`-r` 载入、`/clear`、压缩压实都认它 —— 否则用户注入的
     /// 角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
-    system: crate::system_prompt::SystemPrompt,
+    system: crate::config::SystemPrompt,
     /// 「日志里那份」提示词：`(verbatim, 折叠后的分节)` —— 增量 patch 的基线。
     system_logged: Option<(bool, Vec<(String, String)>)>,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
@@ -808,10 +808,10 @@ impl Session {
     /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn set_system_override(&mut self, text: String) {
-        if self.system.get(crate::system_prompt::PREAMBLE) == Some(text.as_str()) {
+        if self.system.get(crate::config::PREAMBLE) == Some(text.as_str()) {
             return;
         }
-        self.system = crate::system_prompt::SystemPrompt::verbatim(text);
+        self.system = crate::config::SystemPrompt::verbatim(text);
         self.refresh_system_prompt();
         self.note_system();
     }
@@ -846,7 +846,7 @@ impl Session {
             verbatim,
             sections: sections
                 .into_iter()
-                .map(|(name, text)| crate::system_prompt::Section { name, text })
+                .map(|(name, text)| crate::config::Section { name, text })
                 .collect(),
             text: None,
         })
@@ -863,12 +863,12 @@ impl Session {
             return;
         }
         let (verbatim, sections) = &current;
-        let delta: Vec<crate::system_prompt::Section> = match &self.system_logged {
+        let delta: Vec<crate::config::Section> = match &self.system_logged {
             Some((logged_verbatim, logged)) if *logged_verbatim == *verbatim && !*verbatim => {
                 sections
                     .iter()
                     .filter(|(name, text)| !logged.iter().any(|(n, t)| n == name && t == text))
-                    .map(|(name, text)| crate::system_prompt::Section {
+                    .map(|(name, text)| crate::config::Section {
                         name: name.clone(),
                         text: text.clone(),
                     })
@@ -876,7 +876,7 @@ impl Session {
             }
             _ => sections
                 .iter()
-                .map(|(name, text)| crate::system_prompt::Section {
+                .map(|(name, text)| crate::config::Section {
                     name: name.clone(),
                     text: text.clone(),
                 })
@@ -899,7 +899,7 @@ impl Session {
     /// 整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
     fn refresh_system_prompt(&mut self) {
         if !self.system.is_verbatim() {
-            self.system = crate::system_prompt::SystemPrompt::build(&self.config);
+            self.system = crate::config::SystemPrompt::build(&self.config);
         }
         self.apply_system();
         self.note_system();
@@ -2521,11 +2521,11 @@ impl Session {
     /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
     pub fn system_sections(&self) -> Vec<(String, String)> {
         let names = [
-            crate::system_prompt::PREAMBLE,
-            crate::system_prompt::PROJECT_CONTEXT,
-            crate::system_prompt::MEMORY,
-            crate::system_prompt::ADDENDUM,
-            crate::system_prompt::RUNTIME,
+            crate::config::PREAMBLE,
+            crate::config::PROJECT_CONTEXT,
+            crate::config::MEMORY,
+            crate::config::ADDENDUM,
+            crate::config::RUNTIME,
         ];
         names
             .iter()
@@ -2714,10 +2714,8 @@ impl Session {
         }
         // 换那一节，不碰别的（以前是 `rfind("## 运行时状态")` 截断重拼 —— 靠字符串约定的写法）
         let before = self.system.render();
-        self.system.set(
-            crate::system_prompt::RUNTIME,
-            crate::system_prompt::runtime_state(),
-        );
+        self.system
+            .set(crate::config::RUNTIME, crate::config::runtime_state());
         // 内容没变就别动：改了会打掉服务端的前缀缓存，也会让日志每回合长一行
         if self.system.render() == before {
             return;
@@ -2731,7 +2729,7 @@ impl Session {
     ///
     /// 先扫一遍把要的东西取出来、再应用：`entries` 是借来的，边扫边改 `self` 借不过。
     fn replay_custom(&mut self) {
-        let mut system: Option<crate::system_prompt::SystemPrompt> = None;
+        let mut system: Option<crate::config::SystemPrompt> = None;
         let mut usage: Option<UsageTracker> = None;
         let mut events: Vec<crate::event::CompactEvent> = Vec::new();
         let mut tools: Vec<(String, Value)> = Vec::new();
@@ -2748,17 +2746,17 @@ impl Session {
                         let one = text.clone().unwrap_or_else(|| {
                             sections
                                 .iter()
-                                .find(|s| s.name == crate::system_prompt::PREAMBLE)
+                                .find(|s| s.name == crate::config::PREAMBLE)
                                 .map(|s| s.text.clone())
                                 .unwrap_or_default()
                         });
-                        system = Some(crate::system_prompt::SystemPrompt::verbatim(one));
+                        system = Some(crate::config::SystemPrompt::verbatim(one));
                     } else {
                         // 分节 patch：**按 name 折叠**到"配置基线"那份上（对齐 pi 的重放语义）。
                         // 之前的整份照抄会被后续 patch 顶掉（此时回到了配置基线）。
                         let mut base = match system.take() {
                             Some(prompt) if !prompt.is_verbatim() => prompt,
-                            _ => crate::system_prompt::SystemPrompt::build(&self.config),
+                            _ => crate::config::SystemPrompt::build(&self.config),
                         };
                         for sec in sections {
                             base.set(sec.name.clone(), sec.text.clone());
@@ -3129,7 +3127,7 @@ impl Session {
         // 会话状态与动作入口共享同一个 `Arc`（`set_hook_state` 是立即档，要能当场写）
         let state = std::sync::Arc::new(SessionState::default());
         let name_hint = path_name_hint(&path);
-        let system = crate::system_prompt::SystemPrompt::build(config);
+        let system = crate::config::SystemPrompt::build(config);
         let mut session = Self {
             path,
             durable,
@@ -3398,7 +3396,7 @@ impl FileEntry {
 ///
 /// 整份照抄（`chat(messages)` 给的 system）也归一成"一个 `preamble` 节 + verbatim 标记"，
 /// 这样重放只有一条路。
-fn system_state(prompt: &crate::system_prompt::SystemPrompt) -> (bool, Vec<(String, String)>) {
+fn system_state(prompt: &crate::config::SystemPrompt) -> (bool, Vec<(String, String)>) {
     match prompt.sections() {
         Some(sections) => (
             false,
@@ -3410,9 +3408,9 @@ fn system_state(prompt: &crate::system_prompt::SystemPrompt) -> (bool, Vec<(Stri
         None => (
             true,
             vec![(
-                crate::system_prompt::PREAMBLE.to_string(),
+                crate::config::PREAMBLE.to_string(),
                 prompt
-                    .get(crate::system_prompt::PREAMBLE)
+                    .get(crate::config::PREAMBLE)
                     .unwrap_or_default()
                     .to_string(),
             )],
@@ -5493,13 +5491,13 @@ mod tests {
         let mut s = Session::ephemeral(&config, llm(), registry());
 
         let before = s.messages[0].content_text();
-        let heading = format!("<{}>", crate::system_prompt::RUNTIME);
+        let heading = format!("<{}>", crate::config::RUNTIME);
         // 判据是「那节在**末尾**」，而且重拼不会凭空多出几节（别数绝对次数：正文里可能提到）。
         assert!(
             before.ends_with(&format!(
                 "{heading}\n{}\n</{}>",
-                crate::system_prompt::runtime_state(),
-                crate::system_prompt::RUNTIME
+                crate::config::runtime_state(),
+                crate::config::RUNTIME
             )),
             "建会话时那节就该在末尾：{before}"
         );

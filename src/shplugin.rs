@@ -589,6 +589,7 @@ mod tests {
     /// 注册：文件名主干是工具名，描述 / 参数 / 超时都来自 schema 块。
     #[test]
     fn registers_a_script_as_a_tool() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("register");
         fixture.script(
             "hello.sh",
@@ -633,6 +634,7 @@ mod tests {
     /// 数组 / 对象只在 stdin 那一行 JSON 里；`PIE_ARG_*` 仍导出（兼容）。
     #[tokio::test]
     async fn args_go_to_argv_and_stdin() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("args");
         fixture.script(
             "echo.sh",
@@ -705,6 +707,7 @@ mod tests {
     /// 成败与两条流：stdout 是正文、stderr 并进正文（`2>&1`）、静默失败自动补 `status: failed`。
     #[tokio::test]
     async fn stdout_is_the_body_and_stderr_only_hurts_on_failure() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("streams");
         fixture.script(
             "ok.sh",
@@ -756,6 +759,7 @@ mod tests {
     /// 所以这里既不该造附件，也不该把键摘掉。路径 / 路径数组 / 对象三种写法在 `settle_output` 的用例里。
     #[tokio::test]
     async fn attachments_in_the_header_pass_through_to_the_session() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("attachments");
         let png = fixture.dir.join("shot.png");
         std::fs::write(&png, b"fake-png").unwrap();
@@ -791,6 +795,7 @@ mod tests {
     /// 超时（`_timeout_seconds` 覆盖 schema）与取消都杀掉整个进程组。
     #[tokio::test]
     async fn timeout_and_cancel_kill_the_script() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("timeout");
         fixture.script(
             "slow.sh",
@@ -832,6 +837,7 @@ mod tests {
     /// 超限走与 bash 同一条路：留头段 + 全文落盘。
     #[tokio::test]
     async fn long_output_is_truncated_and_spilled() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("spill");
         fixture.script(
             "big.sh",
@@ -859,11 +865,21 @@ mod tests {
         assert!(std::fs::read_to_string(&spill).unwrap().contains("100"));
     }
 
+    /// 进程级 cwd 会漂（别的测试会 `chdir` 到临时目录再删掉）—— spawn 出去的 shell 继承它，
+    /// 于是 `$0` 前面多出一行 `shell-init: error retrieving current directory`。
+    /// 与改 cwd / 改 env 的用例共用同一把锁，串行化这一小段。
+    fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 可执行的脚本**直接 exec**（认 shebang 与 x 位），不可执行的走 `sh <文件>`。
     #[cfg(unix)]
     #[tokio::test]
     async fn executable_scripts_honour_their_shebang() {
         use std::os::unix::fs::PermissionsExt;
+        let _g = cwd_lock();
         let fixture = Fixture::new("shebang");
         let path = fixture.script(
             "direct.sh",
@@ -885,6 +901,7 @@ mod tests {
     /// 坏文件 / 非法名字 / 重名 → 只跳过那一条，注册表原样。
     #[test]
     fn broken_scripts_are_skipped() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("broken");
         // 没有 schema 块
         fixture.script("no_schema.sh", "#!/bin/sh\necho hi\n");
@@ -964,6 +981,7 @@ mod tests {
     /// 模型看不到（那是工具的内部记账），第二次调用读得到上次写的那份。
     #[tokio::test]
     async fn state_round_trips_through_stdin_and_the_header() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("state");
         fixture.script(
             "counter.sh",
@@ -1016,6 +1034,7 @@ mod tests {
     /// ⚠ 目录**存在即建** —— 首次 `save` 之前它本来不存在。
     #[tokio::test]
     async fn session_identity_is_exported_and_the_dir_exists() {
+        let _g = cwd_lock();
         let fixture = Fixture::new("session-env");
         fixture.script(
             "who.sh",
