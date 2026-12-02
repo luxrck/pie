@@ -726,7 +726,7 @@ echo '我很喜欢纯文本'
     /// **`examples/computer_use.py` 与契约对拍**：这就是那份「真实工具」的回归测试。
     ///
     /// 钉四件事：① `--schema` 能被 `BinTool::load` 收下（20 个 `oneOf` 变体）；② stdin 载荷能驱动它；
-    /// ③ `header!` 帧被宿主的 `header.rs` 解析（不是「看着像」）；④ exit code 与 `attachments` 都对。
+    /// ③ 正文逐动作成行；④ exit code、`attachments`、失败理由都对。
     ///
     /// 需要 `python3` 和 `/bin/sh`；没有就跳过（与 wasm 那几条同一条风格）。
     #[cfg(unix)]
@@ -752,9 +752,13 @@ shift
 case "$*" in
   *"input query"*) echo '{"x":1200,"y":900}' ;;
   *"dump"*) printf '{\n  "source": "onscreen",\n  "node_count": 0\n}\n' ;;
-  *"shot --stdout"*)
-    printf '\211PNG\r\n\032\n'
-    i=0; while [ $i -lt 2000 ]; do printf 'x'; i=$((i+1)); done ;;
+  *"base64 -w0"*)
+    # 截图取回（真工具：设备侧落文件后 `base64 -w0`）：回一张够大的假 PNG
+    # （魔数 + 2000 个 x + IEND —— 工具的完整性判据就认这个）
+    { printf '\211PNG\r\n\032\n'; i=0; while [ $i -lt 2000 ]; do printf 'x'; i=$((i+1)); done; printf 'IEND'; } | base64 -w0 ;;
+  *"shot"*)
+    # 截图落设备文件那一步：只打一行“已写入”，字节走上一支的 base64
+    echo 'onscreen: 已写入 /data/local/tmp/pie-cu-shot-x.jpeg (2008 bytes)' >&2 ;;
   *) echo "ok: $*" ;;
 esac
 "#,
@@ -800,17 +804,9 @@ esac
         assert_eq!(out.status, Status::Success, "{out}");
         let text = out.to_text();
         assert!(text.contains("[position]"), "正文该有逐动作结果：{text}");
-        assert!(
-            out.headers
-                .iter()
-                .any(|(k, v)| k == "actions" && v == &json!(2)),
-            "头区 `actions` 该是 2：{:?}",
-            out.headers
-        );
-        assert!(
-            out.to_text().starts_with("header! {"),
-            "帧该被宿主解析成头区（不是当正文）：{text}"
-        );
+        assert!(text.contains("[wait]"), "两个动作各一行：{text}");
+        // 工具自己不塞头区（没有任何 `meta`）→ 没有 `header!` 帧，正文就是正文
+        assert!(!text.starts_with("header! {"), "别自造头区：{text}");
 
         // ② 失败：SCROLL 的 dx 明确报错 → exit 1 → Failed，理由在正文里
         let failed = registry

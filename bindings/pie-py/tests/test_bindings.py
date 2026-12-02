@@ -255,11 +255,11 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_llm):
 def test_config_defaults_and_repr_masks_key():
     cfg = pie.Config()
     assert cfg.model and cfg.base_url and cfg.context_window > 0
-    # ⚠ 核心 `Config::default()` 里压缩是**开着**的（`Some(CompactionConfig::default())`）：
-    # 不写 `[compaction]` 就按默认三级压（写了才按子表覆盖）。
-    assert cfg.compaction is True
-    cfg.compaction = False
+    # ⚠ 核心 `Config::default()` 里压缩是**关着**的（`None`）：
+    # 配置文件里没写 `[compaction]` 就完全不压，要压得显式打开。
     assert cfg.compaction is False
+    cfg.compaction = True
+    assert cfg.compaction is True
     # api_key 不许整串漏进 repr（默认是**空串** → 空串当然“包含于”任何字符串，得先有 key 才谈泄漏）
     assert cfg.api_key == "", "默认不内置 key"
     cfg.api_key = "sk-1234567890abcdef"

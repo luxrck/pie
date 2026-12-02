@@ -1124,10 +1124,13 @@ mod tests {
     fn auto_off_still_allows_manual_compaction() {
         let _g = env_lock();
         let dir = pie_dir_tmp("auto-off");
-        let mut config = Config::default();
-        if let Some(k) = &mut config.compaction {
-            k.auto = false;
-        }
+        let config = Config {
+            compaction: Some(CompactionConfig {
+                auto: false,
+                ..CompactionConfig::default()
+            }),
+            ..Config::default()
+        };
         // 轮次级压的是「已完成的一轮」→ 至少要两个 user
         let mut msgs = vec![
             Message::system("s"),

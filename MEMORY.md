@@ -59,6 +59,8 @@
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
+- **压缩默认关**（2026-12 改）：`Config::default().compaction = None`，配置文件里**不写 `[compaction]`
+  就完全不压**（手动 `/compact` 也只回“未配置”）。要压显式写 `[compaction]`（或 `compaction = true`）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
 - **退避重试只画在状态栏右下角**（`Activity::Retry`，`Retry 1/5 after 2.1s` 带倒计时），**不进消息流**：
   `log::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `log::progress`，
@@ -83,6 +85,9 @@
   仓库现在 fmt 干净（`6ce1bb1`），但**没有** CI 闸门、也**没有** `rust-toolchain.toml`。
 - 本机 `pie` 命令是 `cargo install --path .` 装进 `~/.cargo/bin` 的拷贝：改完代码不重装，跑的仍是旧版
   （先 `lsof -p <pid> | grep txt` 确认在跑哪个）。
+- ⛔ **别在这个仓里用 `find .` 全树扫**（WSL，`/mnt/d` 是 drvfs，每次 stat ≈1.2 ms；`target/` 6 万多
+  个文件 → 一条 `find . -name x` 能跑 70 秒）。`-not -path "./target/*"` 不是剪枝。找文件用
+  `rg --files -g '<glob>'`（几十毫秒），非要 `find` 就用 `-path ./target -prune -o … -print`。
 
 ## SDK 面（`Pie`）：现状与红线
 

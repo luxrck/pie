@@ -479,4 +479,5 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 
 - 压缩过的会话 `-r` 后 repl tab **只剩图片、没有代码格**（代码文本随 `tool_calls` 被压掉）。
-- `[compaction] auto = false` 时上下文只增不减：到输入预算（≈774k）会撞服务端上限，只能手动 `/compact` 或开新会话。
+- 压缩**默认关**（不写 `[compaction]` 就完全不压；`[compaction] auto = false` 则是有配置但不自动触发，
+  上下文只增不减）：不压时到输入预算（≈774k）会撞服务端上限，只能手动 `/compact` 或开新会话。

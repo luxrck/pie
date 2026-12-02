@@ -2,6 +2,119 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-03（四）（压缩默认关：`Config::default().compaction = None`）
+
+用户点名：「默认 compaction 为 false」。
+
+- 只改一个值：`Config::default()` 的 `compaction: Some(..)` → `None`。于是**配置文件里不写 `[compaction]`
+  就完全不压**（连手动 `/compact` 都回 “compaction disabled (未配置 [compaction])”）。
+  要压显式写 `[compaction]`（各级默认参数）或 `compaction = true`；`pie setup` 生成的默认配置现在是一行
+  `compaction = false`。
+- 没动的东西：`compaction = false` / `true` / 子表三种写法、`de_compaction`、三级逻辑、`soft_limit`（默认 0.8
+  仍是 `/stat` 的展示值）。overflow 兜底那条（服务端 400 上下文超限 → **无视水位**强压一次）也照旧
+  ——它走的是 `compact_tracked`，不看 `auto`，但 `compaction: None` 时同样压不了（会直接报错让你 `/clear`）。
+- 跟着改的地方：`Config` 字段注释 / `de_compaction` 文档 / `render()` 测试（默认落盘的断言从
+  “两个子级行内表”改成“一行 `compaction = false`”，行内表那组改用显式 `Some` 的 config 钉）/ 绑定的
+  `cfg.compaction` 文档与 `test_config_defaults_and_repr_masks_key`（默认断言反成 `False`）/ README 压缩那节
+  / `docs/build.md`、`docs/python-bindings.md`、`docs/sdk.md`。
+- 5 条用例原本靠「默认开着」才压得动 → 改成显式 `compaction: Some(CompactionConfig::default())`：
+  `config::tests::default_config_file_is_compact_and_round_trips`、`context::tests::auto_off_still_allows_manual_compaction`、
+  `session::tests::load_rebuilds_window_summaries` / `compaction_is_an_entry_not_a_rewrite` /
+  `runtime_state_is_refreshed_in_place_on_the_system_prompt`。
+- 测试：`cargo test` 全绿（lib 518 + 集成 19）；`tui::app::tests::renders_header_history_and_hint` 并行跑偶发红，
+  单跑必过（已知的 cwd/进程级竞态假失败）。
+
+## 2026-12-03（三）（默认档：不上传、图片走内联）
+
+用户点名：`pie setup` 生成的默认配置要 **`[files] api = false` + `image_fallback = true`**。
+
+- 只改 `FilesConfig::default()` 两个值（+ 字段注释），没动任何投递逻辑。
+- 影响面（务必知道）：**图片照常送给模型**（内联 base64 → `image_url` data URI），
+  **但 PDF / Office / 表格 / 电子书没有任何通路**（协议不认内联文档）→ `read` 对这些只回
+  “无法按文本读取”那一档。要文档能力就显式 `[files] api = true`。
+- 副作用：`read` 的 `_files_api` 默认变 `false`、`_max_image_bytes` 从 64 MiB 降回 32 MiB（内联那档）；
+  会话副本（`<会话>/files/`）照旧无条件落 —— 副本 ≠ 上传，这条没变。
+- 测试：`files_section_parses_purposes_and_defaults` / `tool_defaults_carries_files_switches_for_read`
+  的默认值断言跟着改（后者改成“打开 api → 64 MiB”的正向分支）。
+
+## 2026-12-03（二）（`examples/computer_use.py`：去掉没信息量的 `meta` / DUMP 自己 spill）
+
+- **删 `meta`（`device` / `actions` / `took_ms`）**：`device` 单设备时恒为 `default`；`actions` 与正文里
+  `1. … 2. …` 的行重复；`took_ms` 对模型没用（它又改不了参数）。头区只留给**宿主自己会加**的键
+  （`status` / `saved` / `bytes` / `attachments`，见 `docs/tool-contract.md §8.2`）。
+- **DUMP 的控件树由工具自己落盘（不用 `body.spill`）**：全文写
+  `<PIE_SESSION_DIR>/cu/dump-<sha256 前16位>.json`，正文只回一行 `[dump] 812 行，338 KB → 路径`。
+  - 为什么不用 `body.spill`：那个是宿主的 `context/`（不可再生原文的地盘，会记压缩流水 +
+    渲染 `saved` 头区）。控件树是**可再生的**（再 DUMP 一次就有），不该占那套记账；
+    而且 `spill` 只能装**一个**路径 —— 一次调用多次 DUMP 就得合并，模型面对一份混合文件。
+    自落盘后每次 DUMP 一个文件（内容寻址去重），**天然不混**。
+  - 一次性模式（没 `PIE_SESSION_DIR`）→ 退到 `$TMPDIR/pie-cu/`；落盘与读盘都原子写（临时件 + rename）。
+  - 跟会话目录共存亡（删会话 = 删全文；旧的 `pie context gc` 已拆，目录边界替代引用追踪）。
+- **截图仍走 `attachments`**（宿主消费键，图会被投递、落会话副本），但正文行改成带**序号**：
+  `[screenshot] 第 2 张 · 整屏（429000 字节）→ <临时路径>`。编号数的是“本次调用里的第几张图”，
+  与附件出现顺序一一对应（附件拼成**一条** synthetic user 消息：`[附件说明] + N 个 image 块`，
+  顺序 = 动作顺序）。为何不学 DUMP 那样改成“落盘 + 模型自己 read”：那样每次看图都多一轮往返
+  （CUA 每步都要看，延迟/token 翻倍），而且 `read` 送图走的是同一条 `Attachment::Image` 通道，
+  一分钱不省；顺序对应只需一个编号就能表达。
+  **但截图本身也落进 `cu/shot-<hash>.<ext>`**（随会话、内容寻址、与 DUMP 同一个目录）：
+  正文里那个路径就是它，模型想“重看 / 精看”同一张图时 `read` 它即可（不用重截，也不会因
+  `$TMPDIR` 被清而殁）。代价是会话里多一份图（宿主的 `files/file-<hash>` 副本仍会存在，两份）。
+  ⚠ 四处会默默少一张（文件没了 / 大小不符 / 上传失败且未开 `image_fallback` / 内联超 8 MB）→
+  提示词里写明了“图数应与编号数一致，少一张就是没送达”。
+- 提示词重写成**两段“优先走 CLI”**：
+  - **定位**：`DUMP` 拿 `bounds` 算中心坐标；树里对不上（自绘 / canvas / webview / 游戏）才截图；
+  - **验证**（新加的那段，用户点名）：动作后先在命令行侧核对完再决定要不要看图 ——
+    `DUMP` 的 `text` / `enabled` / `focused` / `selected` / `bounds`、`WINDOWS` 的
+    `bundleName` / `app` / `label` / `showing`、`POSITION` 的光标坐标；再 DUMP 一次比变化就知道
+    页面跳没跳。**只有“控件树说不出来”的（颜色 / 进度条 / 动画 / 自绘）才 `SCREENSHOT`**。
+  - 观察类动作的顺序也改成 `DUMP / WINDOWS / POSITION / SCREENSHOT`（兜底的排最后）；
+    `SCREENSHOT` 自己的 schema 描述同步成“兜底手段（定位与验证都是）”。
+  验证：`_stash_tree` / `_stash_shot` / `run()` 用探针脚本跑过（多次 DUMP → 各自文件、同内容同路径；
+  截图同内容去重、临时件无残留、无会话目录退到 `$TMPDIR`）；`--schema` 文案已同步；无设备，未跑 `--selftest`。
+
+## 2026-12-03（默认配置文件的排版：`toml_edit` / 行内表 / 空 `api_key` 不落地）
+
+用户两条：`api_key = ""` 写在生成的文件里很奇怪（外面有 `OPENAI_API_KEY`）；`compaction`
+占了太多版面。两条都只是**落盘正文的排版**，值一处没变：
+
+- **`Config::save()` 不再 `toml::to_string(&self.to_toml())`**，改成 `Config::render()`：值仍只来自
+  `to_toml()`（字段列表只有那一份），排版交给 `toml_edit`。
+- **`compaction.tool` / `compaction.session` 写成行内表**：`tool = { head = 30, tail = 50 }`。
+  为什么非得换 crate：行内表在 `toml_edit` 里是一等值类型（`Value::InlineTable`），`toml::Value`
+  没有这个变体（它内部的 `Map::set_inline` 是 `pub(crate)`，而且 `Value` 往返之后标志就丢了 ——
+  实测：解析进来的行内表再序列化照样散成 `[compaction.tool]`）。**读**那边本来就认行内表
+  （`de_level` 走 untagged），所以这次只动写。
+- **空 `api_key` 不写**（不写成 `api_key = ""`）：语义本来就是「没配 → 用 `OPENAI_API_KEY`」，
+  文件开头那两行注释把这件事讲明。⚠ 只在这一层跳过 —— `to_toml()` **必须**留着这个键：
+  Python 绑定的 `Config.update(dict)` 拿它当键白名单。
+- 顺手三件排版活：键序按 `CONFIG_KEY_ORDER`（`toml::Value` 那张表是 BTreeMap，原来 `api_key`
+  排在 `model` 前面）；空表（`[tools]` / `[python]`）不落地；表里标量在前、子表在后。
+- **补上两个漏写的持久字段**（用户点名）：`to_toml()` 以前不写 `[compaction.tool] keep_last_steps`
+  与顶层 `project_root_markers` → 写了也白写，一次 `save()` 就洗回默认值（尤其 `[]` 这个
+  「不自动找项目根」的意思会被默默改成 `[".git"]`）。现在两项都在，默认文件里多了
+  `project_root_markers = [".git"]`、`tool = { head = 30, keep_last_steps = 7, tail = 50 }`。
+
+生成的默认配置从 ~40 行降到 28 行，`[compaction]` 从 11 行降到 7 行。
+测试：`config::tests::default_config_file_is_compact_and_round_trips`（形状 + **读回来与
+`Config::default().to_toml()` 逐字段对拍**，漂移就红）、`save_keeps_tool_window_and_project_root_markers`
+（非默认值与空数组都要活过 `save → load`）、`ensure_config_file_*` 跟上了。
+验证：真跑 `PIE_HOME=/tmp/… pie setup` 看了落盘的那份；`cargo test --lib` 518 绿。
+
+## 2026-12-02（环境变量优先于配置文件）
+
+用户点名：「加载配置时，环境变量的优先级要设置为高于配置文件。」
+
+- 只动 `Config::load` 的一件事：`api_key` / `base_url` 的取值顺序反成 **`OPENAI_API_KEY` /
+  `OPENAI_BASE_URL` → 配置文件 → 默认值**（一设就盖掉文件里的值；空串 / 全空白仍算没设）。
+  换 key / 换端点（脚本、CI、容器）不该非去改 `config.toml`。
+- 顺带删掉 `load` 里那个只为「文件优先」而生的 `nonblank` 判据与 `provided` 二元组。
+- 跟着改：`env_api_key` / `env_base_url` 的文档、`Config::load` 的文档、`CONFIG_HEADER` 第 3 行
+  （原话「想写死也可以自己加一行 api_key」在环境变量优先之后会误导）、`docs/internals.md` 的
+  「配置文件优先，环境变量只兜底」那句。本来就这么写的是 `docs/python-bindings.md`（「覆盖配置文件里的」）。
+- 用例：`config_file_wins_over_env` → `env_wins_over_config_file`（断言反成环境变量赢、空/全空白时
+  用文件里的、两处都没有才落默认值）；`ensure_config_file_writes_defaults_once_and_keeps_existing`
+  里的 `base_url` 断言改成 `env_base_url().unwrap_or(默认)`。
+
 ## 2026-12-02（三）（退避重试改挂状态栏 / 失败提示只留 placeholder / `Config::memory`）
 
 三条按用户点名的修改：

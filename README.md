@@ -163,7 +163,8 @@ echo '{"args":{"dir":"/tmp"},"config":{},"state":{},"tool":"disk_usage"}' | ./di
 - 环境：`PIE_HOME` / `PIE_TOOL_NAME` / `PIE_STATE_DIR`（`<数据根>/state/<工具名>/`）/ `PIE_SESSION_DIR`，
   `cwd` 跟着 pie 走。**`[tools.<名字>]` 整张表原样进 `config`**（站点级配置：路径 / 设备号 / 上限…），
   宿主另外自己读 `_timeout_seconds` / `_max_lines` 这类旋钮。
-- 示例：`examples/computer_use.py`（鸿蒙设备操作：截图 / 点按 / 输入，附件走 `attachments`）。
+- 示例：`examples/computer_use.py`（鸿蒙设备操作：控件树 / 截图 / 点按 / 输入，附件走 `attachments`）；
+  一键部署包（工具 + 设备侧 onscreen + `setup.sh`）在 `pie-cu/`。
 
 ### 写扩展要知道的三件事
 
@@ -176,7 +177,8 @@ echo '{"args":{"dir":"/tmp"},"config":{},"state":{},"tool":"disk_usage"}' | ./di
 ## 上下文压缩
 
 长会话不靠「丢老消息」续命：pie 自己做**三级压缩**，把旧内容换成**指针 + 落盘原文**——模型看到的是摘要/预览，原文都在盘上，
-**可逆**（`-r` 恢复会话时会把指针展开成完整转录）。
+**可逆**（`-r` 恢复会话时会把指针展开成完整转录）。**默认不开**：要压得在配置里写 `[compaction]`
+（没写 `[compaction]` 等于 `compaction = false`，手动 `/compact` 也会回一句“未配置”）。
 
 | 级别 | 压的是什么 | 压成什么 |
 | --- | --- | --- |
@@ -198,7 +200,7 @@ echo '{"args":{"dir":"/tmp"},"config":{},"state":{},"tool":"disk_usage"}' | ./di
   `<数据根>/files/` 是**没有会话语境**时的全局池。删会话目录即回收。
 
 ```toml
-[compaction]                 # 写了即开启；整段 `compaction = false` = 完全不压，某级 `false` = 只关那一级
+[compaction]                 # **默认不压**（不写这一段 = `compaction = false`）；写了即开启，某级 `false` = 只关那一级
 turn         = true          # 轮次级（level 2）：已完成的回合 → 一条摘要（只留 user + 最终输出）；没参数，只能开关
 soft_ratio   = 0.8           # 上报的占用超过可用输入预算的这个比例就自动压（各级压到不能再压）
 

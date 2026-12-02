@@ -4749,7 +4749,7 @@ mod tests {
     /// `files.api = false`（端点没有 Files API）+ `vision = true`（默认）+ `image_fallback = true`
     /// → **回退内联 base64**：`settle_output` 产出 `Delivered::Inline`，消息 content 是 `image_url` part。
     ///
-    /// ⚠ `image_fallback` 默认是 `false`（宁可这次不送，也不让 base64 永久留在历史里），
+    /// ⚠ `image_fallback` 默认是 `true`（`[files] api` 默认也关着 → 图默认靠内联给模型），
     /// 所以这条退路现在要显式打开。
     ///
     /// 用 `block_on` 而不是 `#[tokio::test]`：与旁边那个用例同款写法（不过这里没持环境锁）。
@@ -4914,7 +4914,11 @@ mod tests {
             &[json!({"role": "user", "content": "当前问题"})],
         );
 
-        let s = Session::load(&path, &Config::default(), llm(), registry()).expect("load");
+        let config = Config {
+            compaction: Some(config::CompactionConfig::default()),
+            ..Config::default()
+        };
+        let s = Session::load(&path, &config, llm(), registry()).expect("load");
         assert_eq!(s.messages.len(), 3, "system prompt + 窗口摘要 + 真实消息");
         assert_eq!(s.messages[0].role, "system");
         assert!(s.messages[0].compaction.is_none(), "第一条是当前提示词");
@@ -5230,6 +5234,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let config = Config {
             storage: crate::config::Storage::at(&root),
+            // 压缩默认是关的，这条用例要真压 → 显式打开
+            compaction: Some(config::CompactionConfig::default()),
             ..Config::default()
         };
         let mut s = Session::new(&config, Some(&root.join("cmp")), llm(), registry());
@@ -5495,6 +5501,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = Config {
             storage: crate::config::Storage::at(&dir),
+            // 这条用例要真压一次（默认是关的）→ 显式打开
+            compaction: Some(config::CompactionConfig::default()),
             ..Config::default()
         };
         let mut s = Session::ephemeral(&config, llm(), registry());

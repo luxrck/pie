@@ -420,9 +420,8 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 ### 与旧 Python 版不一致的地方（照实暴露，不偷偷改）
 
-- 核心 **`Config::default()` 里 compaction 是开着的**（`Some(CompactionConfig::default())`）
-  → 绑定的 `cfg.compaction` 布尔属性默认 **True**；旧 Python 版是「不写 `[compaction]` 就不压」。
-  绑定照实反映默认值（要一致就让核心默认改 `None`，但那是另一件事）。
+- 核心 **`Config::default()` 里 compaction 是关着的**（`None`，与旧 Python 版一致：不写 `[compaction]` 就不压）
+  → 绑定的 `cfg.compaction` 布尔属性默认 **False**，设 `True` = 三级全开（要细调就改配置文件）。
 - `CompactStats` **没有实现 Serialize**（核心只在内部用）→ 绑定里手工拼 dict；**加字段要两处都改**。
 - `Config` **没实现 Serialize** → `to_dict()` 要等给核心加上（或手写每个字段），所以 M1 只给了常用属性。
 

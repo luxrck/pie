@@ -225,7 +225,7 @@ class Config:
     auto_compact_threshold: int | None
     timeout_seconds: float
     compaction: bool
-    """`False` = 不做任何压缩；`True` = 三级全开（要细调就改配置文件）。"""
+    """`True` = 三级全开；`False` = 不做任何压缩（**默认**，配置文件里没写 `[compaction]` 就是它）。"""
     config_file: str | None
     append_system_prompt: list[str]
     system_prompt: str | None

@@ -911,12 +911,14 @@ pub fn thousands(n: i64) -> String {
     if n < 0 { format!("-{out}") } else { out }
 }
 
-/// 环境变量兜底：`OPENAI_API_KEY` → `api_key`（**只在配置文件没给时**用）。空串视为没设。
+/// 环境变量覆盖：`OPENAI_API_KEY` → `api_key`，**优先于配置文件**（设了就盖掉文件里的值）。
+/// 空串 / 全空白视为没设。
 pub fn env_api_key() -> Option<String> {
     non_empty_var("OPENAI_API_KEY")
 }
 
-/// 环境变量兜底：`OPENAI_BASE_URL` → `base_url`（**只在配置文件没给时**用）。空串视为没设。
+/// 环境变量覆盖：`OPENAI_BASE_URL` → `base_url`，**优先于配置文件**（设了就盖掉文件里的值）。
+/// 空串 / 全空白视为没设。
 pub fn env_base_url() -> Option<String> {
     non_empty_var("OPENAI_BASE_URL")
 }
@@ -987,7 +989,7 @@ where
     })
 }
 
-/// 三级压缩的总配置。写了 `[compaction]` 即开启；某一级为 `false` 表示关闭该级；
+/// 三级压缩的总配置。写了 `[compaction]` 即开启（**不写 = 关**）；某一级为 `false` 表示关闭该级；
 /// 整个 compaction 为 `false` 表示不做任何压缩。
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -1088,7 +1090,10 @@ impl DocPurpose {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct FilesConfig {
-    /// 端点有没有 Files API。关掉 → 图只能内联（还要 `image_fallback`）、文档一律不送。
+    /// 端点有没有 Files API。**默认关**（`false`）→ 图走内联、文档一律不送。
+    ///
+    /// 关掉的影响面：图片仍能送给模型（靠 [`Self::image_fallback`] 内联 base64），
+    /// 但 **PDF / Office / 表格 / 电子书没有任何通路**（协议不认内联文档）。
     pub api: bool,
     /// 文档（PDF / Word / PowerPoint / 表格 / 电子书）投不投递、怎么解析。
     pub purpose: DocPurpose,
@@ -1100,18 +1105,22 @@ pub struct FilesConfig {
     pub image_ttl_days: Option<usize>,
     /// 没有 Files API / 上传失败时，图是否回退内联 base64（`INLINE_MAX_BYTES` 上限）。
     ///
-    /// 默认 `false`：宁可这次不送图，也不要让几 MB 的 base64 永久留在历史里每轮重发。
+    /// **默认开**（`true`）：配得上「`api = false`」那个默认 —— 关了上传还能让模型看见图。
+    /// 代价是 base64 永久留在历史里、每轮重发（要省 token 就改成 `api = true`）。
     pub image_fallback: bool,
 }
 
 impl Default for FilesConfig {
+    /// 默认**不开 Files API、图片内联**（2026-12-03 拍板）：端点有没有 `/files` 是运气，
+    /// 而「图看不到」是硬故障 —— 宁可多花点 token 也要让模型看得见。要上传（省 token、
+    /// 历史里只存 `file_id`）就显式 `[files] api = true`。
     fn default() -> Self {
         Self {
-            api: true,
+            api: false,
             purpose: DocPurpose::Text,
             ttl_days: 30,
             image_ttl_days: None,
-            image_fallback: false,
+            image_fallback: true,
         }
     }
 }
@@ -1210,7 +1219,7 @@ pub struct Config {
     /// `context_window`），拿不到就用 [`DEFAULT_CONTEXT_WINDOW`]。
     #[serde(deserialize_with = "de_context_window")]
     pub context_window: Option<usize>,
-    /// `None` = 不做任何上下文压缩。
+    /// `None` = 不做任何上下文压缩（**默认**：配置文件里没写 `[compaction]` 就是它）。
     #[serde(deserialize_with = "de_compaction")]
     pub compaction: Option<CompactionConfig>,
     /// 「等不到数据」的上限（秒）：建连 / 等响应头 / 流式两个数据块之间。**不是**整个请求的总时长：
@@ -1298,10 +1307,11 @@ impl Default for Config {
             reasoning_effort: "high".to_string(),
             reserved_tokens: Some(128_000),
             context_window: Some(DEFAULT_CONTEXT_WINDOW),
-            compaction: Some(CompactionConfig::default()),
+            // 默认**不压**：压缩会改写模型看到的历史，要的人自己写 `[compaction]`。
+            compaction: None,
             timeout_seconds: 120.0,
             max_retries: 5,
-            max_retry_delay_seconds: 3.0,
+            max_retry_delay_seconds: 10.0,
             theme: "catppuccin".to_string(),
             tools: HashMap::new(),
             python: PythonConfig::default(),
@@ -1350,9 +1360,9 @@ impl Config {
     /// ⚠ **数据根只在这里定一次**：之后 TUI 的 `/cd` 只切工作目录，不会再动它
     /// （要换根就重启：`pie -c <dir>` 或 `PIE_HOME`）。
     ///
-    /// **配置文件优先，环境变量只兜底**：`api_key` / `base_url` 在配置文件里显式给了
-    /// 非空值时用文件里的；没给（缺键 / 空串 / 全空白）才用 `OPENAI_API_KEY` /
-    /// `OPENAI_BASE_URL`。只改内存、不写回配置文件（`save()` 照旧落盘当前值）。
+    /// **环境变量优先**：`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了就盖掉配置文件里的
+    /// `api_key` / `base_url`（脚本 / CI / 容器里换 key、换端点不用改文件）；环境变量没设
+    /// （缺变量 / 空串 / 全空白）才用文件里的。只改内存、不写回配置文件（`save()` 照旧落盘当前值）。
     pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         // ① 先定「读哪个文件」与「数据根」：显式路径分目录/文件两种，其余走环境解析
         let (path, storage) = match explicit.filter(|p| !p.as_os_str().is_empty()) {
@@ -1385,7 +1395,7 @@ impl Config {
                 (storage.resolve_config_file(None), storage)
             }
         };
-        let (mut config, provided) = if path.exists() {
+        let mut config = if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
             let mut raw: toml::Table = toml::from_str(&text)
@@ -1393,30 +1403,16 @@ impl Config {
             // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），再反序列化：
             // serde 会静默忽略未知顶层键，不搬就等于把用户配的值丢掉。
             migrate_legacy_files(&mut raw);
-            // 「配置文件里显式给了」的判据：键存在且值不是空串/全空白（空串 = 没设）
-            fn nonblank(raw: &toml::Table, key: &str) -> bool {
-                raw.get(key)
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|value| !value.trim().is_empty())
-            }
-            let provided = (nonblank(&raw, "api_key"), nonblank(&raw, "base_url"));
-            let config: Config = toml::Value::Table(raw)
+            toml::Value::Table(raw)
                 .try_into()
-                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
-            (config, provided)
+                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?
         } else {
-            (Config::default(), (false, false))
+            Config::default()
         };
-        if !provided.0
-            && let Some(key) = env_api_key()
-        {
-            config.api_key = key;
-        }
-        if !provided.1
-            && let Some(url) = env_base_url()
-        {
-            config.base_url = url;
-        }
+        // **环境变量优先**：`OPENAI_*` 一设就盖掉配置文件里的值（换 key / 换端点
+        // 不该非去改文件）；空串 / 全空白仍然算没设（见 `non_empty_var`）。
+        config.api_key = env_api_key().unwrap_or(config.api_key);
+        config.base_url = env_base_url().unwrap_or(config.base_url);
         config.storage = storage;
         config.config_file = Some(path);
         Ok(config)
@@ -1526,9 +1522,11 @@ impl Config {
     /// 不走这里**：那两个是会话级的（见 `Session::model`）——会话里的尝试不该改全局默认值。
     /// 两个 TOML 没有的东西要转写（与 `Deserialize` 侧对称）：
     ///   - `reserved_tokens = None` 写成 `"auto"`（TOML 没有 null）；
-    ///   - `compaction = None` 写成 `false`，某一级关掉写成 `tool = false`；
+    ///   - `compaction = None` 写成 `false`（**默认就是它**），某一级关掉写成 `tool = false`；
     ///
-    /// 运行时字段（`config_file`）不写进去。    #[allow(dead_code)]
+    /// 运行时字段（`config_file`）不写进去。**排版**另说（键序 / 行内表 / 注释）——见
+    /// [`Self::render`]，落盘的正文就是它。
+    #[allow(dead_code)]
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         // 没指定路径就按「`-c` > `PIE_CONFIG_FILE` > `<root>/config.toml`」现算（与 load 同一条）。
         let path = self
@@ -1539,10 +1537,49 @@ impl Config {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ConfigError::Io(parent.to_path_buf(), e.to_string()))?;
         }
-        let text = toml::to_string(&self.to_toml())
-            .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
-        std::fs::write(&path, text).map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
+        std::fs::write(&path, self.render())
+            .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
         Ok(path)
+    }
+
+    /// 配置文件正文（`save()` 落盘的就是它）。
+    ///
+    /// 值仍然只来自 [`Self::to_toml`]（字段列表只有那一份），这里只管**排版** —— 直接
+    /// `toml::to_string()` 出来的默认配置又长又难改：
+    ///
+    ///   - 键按字典序（`toml::Value` 那张表是 BTreeMap）：`api_key` 排到 `model` 前面；
+    ///   - 子表一律摊成分节，`[compaction.tool]` / `[compaction.session]` 各占 4 行，
+    ///     而 `tool = { head = 30, tail = 50 }` 一行就够（**读**那边本来就认行内表）；
+    ///   - 空 `api_key` 写成 `api_key = ""`，看着像「配了个空 key」，实际语义是「用环境变量」。
+    ///
+    /// 为什么是 `toml_edit` 不是 `toml` 的序列化器：行内表在它那儿是**一等值类型**
+    /// （`Value::InlineTable`），`toml::Value` 没有这个变体（它内部那个 `Map::set_inline` 是
+    /// `pub(crate)`，`Value` 往返之后也丢）。
+    fn render(&self) -> String {
+        let toml::Value::Table(top) = self.to_toml() else {
+            unreachable!("to_toml() 永远是一张表")
+        };
+        let mut doc = toml_edit::DocumentMut::new();
+        // 先按固定顺序，再补 `to_toml()` 里多出来的键（将来加字段不会静默丢掉）
+        let rest = top
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !CONFIG_KEY_ORDER.contains(key));
+        for key in CONFIG_KEY_ORDER.iter().copied().chain(rest) {
+            let Some(value) = top.get(key) else { continue };
+            // 空 `api_key` = 没配（`OPENAI_API_KEY` 兜底）：文件里那句说明在 [`CONFIG_HEADER`]
+            if key == "api_key" && value.as_str() == Some("") {
+                continue;
+            }
+            if let Some(item) = config_item(value) {
+                doc.as_table_mut().insert(key, item);
+            }
+        }
+        // 三级压缩那几个键光看名字猜不出含义，表头挂一句
+        if let Some(toml_edit::Item::Table(table)) = doc.as_table_mut().get_mut("compaction") {
+            table.decor_mut().set_prefix(CONFIG_COMPACTION_NOTE);
+        }
+        format!("{CONFIG_HEADER}{doc}")
     }
 
     /// `Config` → TOML 值（形状与配置文件一致）。
@@ -1585,6 +1622,11 @@ impl Config {
                                 let mut m = toml::map::Map::new();
                                 m.insert("head".to_string(), V::Integer(tool.head as i64));
                                 m.insert("tail".to_string(), V::Integer(tool.tail as i64));
+                                // 以前漏了这一项：`save()` 一次就把用户的保护窗口洗回默认值
+                                m.insert(
+                                    "keep_last_steps".to_string(),
+                                    V::Integer(tool.keep_last_steps as i64),
+                                );
                                 V::Table(m)
                             }
                             None => V::Boolean(false),
@@ -1658,8 +1700,120 @@ impl Config {
         put("files", V::Table(files));
         put("parallel_tools", V::Boolean(self.parallel_tools));
         put("memory", V::Boolean(self.memory));
+        // 以前漏了这一项：`save()` 一次就把「`[]` = 不自动找项目根」这类配置洗回默认值
+        put(
+            "project_root_markers",
+            V::Array(
+                self.project_root_markers
+                    .iter()
+                    .map(|marker| V::String(marker.clone()))
+                    .collect(),
+            ),
+        );
         V::Table(t)
     }
+}
+
+// ---------------------------------------------------------------- 配置文件排版
+//
+// [`Config::render`] 用：值来自 `to_toml()`，这里只有「写成人能读的样子」这一层。
+
+/// 配置文件里的键序（和 `to_toml()` 的字典序无关）：先连接身份，再行为，然后三张表。
+const CONFIG_KEY_ORDER: &[&str] = &[
+    "model",
+    "base_url",
+    "api_key",
+    "reasoning_effort",
+    "context_window",
+    "reserved_tokens",
+    "timeout_seconds",
+    "max_retries",
+    "max_retry_delay_seconds",
+    "theme",
+    "parallel_tools",
+    "memory",
+    // 项目根的判定（空数组 = 不自动找，全靠 `-w` / `Pie::at`），跟身份那几行连着
+    "project_root_markers",
+    "compaction",
+    "files",
+    "tui",
+    "python",
+    "tools",
+];
+
+/// 文件开头：`api_key` 不落地，就得在文件里说清楚它去哪儿了。
+const CONFIG_HEADER: &str = "\
+# pie 的配置文件（`pie setup` 写的就是这一份；不写某个键 = 用它内置的默认值）
+# api_key 默认不写：用环境变量 OPENAI_API_KEY（环境变量优先：设了就盖掉这里写的值）
+
+";
+
+/// `[compaction]` 表头那行说明（`turn` / `tool` / `session` 光看名字猜不出含义）。
+/// 前面带一个空行：`toml_edit` 只在本就分节的表之间自动空行，挂 prefix 不会。
+const CONFIG_COMPACTION_NOTE: &str = "\n# 三级压缩：turn = 轮次级、tool = 工具输出级、session = 会话级（head / tail = 保留头尾几行、几条）\n";
+
+/// `toml::Value` → `toml_edit` 的项。
+///
+/// 表走**分节**（`[files]`），但 `compaction` 的两个子级（`tool` / `session`）折成**行内表**
+/// （`tool = { head = 30, tail = 50 }`）—— 分节写法要占 8 行。空表返回 `None`：
+/// `[tools]` / `[python]` 默认就是空的，写出来只是占版面。
+fn config_item(value: &toml::Value) -> Option<toml_edit::Item> {
+    let toml::Value::Table(table) = value else {
+        return config_value(value).map(toml_edit::Item::Value);
+    };
+    if table.is_empty() {
+        return None;
+    }
+    let mut out = toml_edit::Table::new();
+    // 排版：标量在前、子表（含折成行内表的）在后 —— 分节表本来就只能排在标量后面，
+    // 行内表跟着一起走，读起来才是「先几个开关，再两张小表」。
+    let mut entries: Vec<(&String, &toml::Value)> = table.iter().collect();
+    entries.sort_by_key(|(key, value)| (matches!(value, toml::Value::Table(_)), key.as_str()));
+    for (key, value) in entries {
+        let inline = matches!(key.as_str(), "tool" | "session");
+        let item = if inline {
+            config_inline_table(value)?
+        } else {
+            config_item(value)?
+        };
+        out.insert(key, item);
+    }
+    Some(toml_edit::Item::Table(out))
+}
+
+/// 一张表 → 行内表（`{ head = 30, tail = 50 }`）。只服务 `tool` / `session` 这种扁平小表，
+/// 里面再套表就放弃（配置里没有，TOML 的行内表也不该这么写）。
+fn config_inline_table(value: &toml::Value) -> Option<toml_edit::Item> {
+    let toml::Value::Table(table) = value else {
+        // 该级关掉时是布尔（`tool = false`），照旧当标量写
+        return config_value(value).map(toml_edit::Item::Value);
+    };
+    let mut out = toml_edit::InlineTable::new();
+    for (key, value) in table {
+        out.insert(key, config_value(value)?);
+    }
+    Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(out)))
+}
+
+/// 标量 / 数组 → `toml_edit` 的值（表不在这儿：它要先决定分节还是行内，见 [`config_item`]）。
+fn config_value(value: &toml::Value) -> Option<toml_edit::Value> {
+    use toml_edit::Value as V;
+    Some(match value {
+        toml::Value::String(s) => V::from(s.clone()),
+        toml::Value::Integer(i) => V::from(*i),
+        toml::Value::Float(f) => V::from(*f),
+        toml::Value::Boolean(b) => V::from(*b),
+        // 配置里没有 datetime（`project_root_markers` 是字符串数组）；真出现就按字符串写，不丢值
+        toml::Value::Datetime(d) => V::from(d.to_string()),
+        toml::Value::Array(items) => {
+            let mut out = toml_edit::Array::new();
+            for item in items {
+                out.push(config_value(item)?);
+            }
+            V::Array(out)
+        }
+        toml::Value::Table(_) => return None,
+    })
 }
 
 #[derive(Debug)]
@@ -1763,7 +1917,8 @@ enum CompactionRaw {
     Table(CompactionConfig),
 }
 
-/// `[compaction]` 可以为 `false`（整体关闭）或一张表；不写 = 默认三级全开。
+/// `[compaction]` 可以为 `false`（整体关闭）或一张表；**不写 = `false`（默认不压）**，
+/// 写 `compaction = true` = 三级全开（各级用默认参数）。
 fn de_compaction<'de, D>(d: D) -> Result<Option<CompactionConfig>, D::Error>
 where
     D: Deserializer<'de>,
@@ -2366,10 +2521,10 @@ lean = true
         let c: Config = toml::from_str("[files]\npurpose = \"rich_layout_recognition\"\n").unwrap();
         assert_eq!(c.files.purpose, DocPurpose::Rich);
         assert_eq!(c.files.purpose.as_str(), "rich_layout_recognition");
-        assert!(c.files.api, "没写的键取默认");
+        assert!(!c.files.api, "默认不开 Files API");
         assert_eq!(c.files.ttl_days, 30);
         assert_eq!(c.files.image_ttl(), 30, "image_ttl_days 缺省跟 ttl_days");
-        assert!(!c.files.image_fallback, "默认不回退内联");
+        assert!(c.files.image_fallback, "关着上传时图片照样内联给模型");
 
         let off: Config =
             toml::from_str("[files]\npurpose = \"off\"\nimage_ttl_days = 7\n").unwrap();
@@ -2439,7 +2594,7 @@ lean = true
         let mut c = Config::default();
         assert_eq!(c.model, "deepseek-flash", "默认模型认 file 块");
         let read = c.tool_defaults().remove("read").unwrap();
-        assert_eq!(read["_files_api"].as_bool(), Some(true));
+        assert_eq!(read["_files_api"].as_bool(), Some(false), "默认不上传");
         assert_eq!(read["_document_purpose"].as_str(), Some("text_recognition"));
         assert_eq!(
             read["_max_document_bytes"].as_integer(),
@@ -2452,13 +2607,13 @@ lean = true
         let read = c.tool_defaults().remove("read").unwrap();
         assert_eq!(read["_document_purpose"].as_str(), Some("off"));
 
-        // 关掉 api → 图也不能上报件，上限掉回内联那一档
-        c.files.api = false;
+        // 打开 api → 图能上报件，上限抬到 64 MiB
+        c.files.api = true;
         let read = c.tool_defaults().remove("read").unwrap();
-        assert_eq!(read["_files_api"].as_bool(), Some(false));
+        assert_eq!(read["_files_api"].as_bool(), Some(true));
         assert_eq!(
             read["_max_image_bytes"].as_integer(),
-            Some(32 * 1024 * 1024)
+            Some(64 * 1024 * 1024)
         );
     }
 
@@ -2558,6 +2713,58 @@ lean = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 以前 `to_toml()` 漏了两项（`[compaction.tool] keep_last_steps` / `project_root_markers`）：
+    /// 配置文件里写了也白写 —— 一次 `save()` 就洗回默认值。这条把它们钉住。
+    #[test]
+    fn save_keeps_tool_window_and_project_root_markers() {
+        let dir = std::env::temp_dir().join(format!("pie-config-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let config = Config {
+            compaction: Some(CompactionConfig {
+                tool: Some(ToolCompaction {
+                    head: 10,
+                    tail: 20,
+                    keep_last_steps: 3,
+                }),
+                ..Default::default()
+            }),
+            project_root_markers: vec![".git".into(), "Cargo.toml".into()],
+            config_file: Some(path.clone()),
+            ..Default::default()
+        };
+        config.save().expect("save");
+
+        let back = Config::load(Some(&path)).expect("load");
+        let tool = back
+            .compaction
+            .clone()
+            .expect("compaction")
+            .tool
+            .expect("tool");
+        assert_eq!(
+            (tool.head, tool.tail, tool.keep_last_steps),
+            (10, 20, 3),
+            "保护窗口得活过落盘"
+        );
+        assert_eq!(back.project_root_markers, [".git", "Cargo.toml"]);
+
+        // 空数组是个**有意义的**值（= 不自动找项目根），不能被当成「没写」盖回默认
+        let mut config = back;
+        config.project_root_markers.clear();
+        config.save().expect("save");
+        assert!(
+            Config::load(Some(&path))
+                .expect("load")
+                .project_root_markers
+                .is_empty(),
+            "`[]` 得活过落盘"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ensure_global_memory_seeds_once_and_never_overwrites() {
         let dir = std::env::temp_dir().join(format!("pie-memory-{}", std::process::id()));
@@ -2651,6 +2858,54 @@ lean = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 默认配置落盘的**形状**：值是默认值（与 `to_toml()` 对拍，漂移靠这一条守），
+    /// 排版是给人看的（键序 / 行内表 / 空的不落地）。
+    #[test]
+    fn default_config_file_is_compact_and_round_trips() {
+        let config = Config::default();
+        let text = config.render();
+
+        // ① 空 `api_key` 不落地，但文件里得说清楚它去哪儿了（开头注释里那个反例不算）
+        assert!(
+            !text.lines().any(|line| line.starts_with("api_key =")),
+            "空 key 不该写进去：\n{text}"
+        );
+        assert!(text.contains("OPENAI_API_KEY"), "得讲明兜底：\n{text}");
+        // ② 压缩**默认关** → 就一行 `compaction = false`；打开后两个子级折成行内表
+        // （分节写法要 8 行）。`keep_last_steps` 与 `project_root_markers` 以前根本写不下来，一并钉住
+        assert!(text.contains("\ncompaction = false"), "\n{text}");
+        assert!(!text.contains("[compaction"), "\n{text}");
+        let opened = Config {
+            compaction: Some(CompactionConfig::default()),
+            ..Config::default()
+        };
+        let on = opened.render();
+        assert!(
+            on.contains("tool = { head = 30, keep_last_steps = 7, tail = 50 }"),
+            "\n{on}"
+        );
+        assert!(on.contains("session = { head = 3, tail = 5 }"), "\n{on}");
+        assert!(!on.contains("[compaction.tool]"), "\n{on}");
+        assert!(
+            text.contains("project_root_markers = [\".git\"]"),
+            "\n{text}"
+        );
+        // ③ 空表不占版面；键序是「身份 → 行为 → 三张表」，不是字典序
+        assert!(!text.contains("[python]"), "\n{text}");
+        assert!(!text.contains("[tools]"), "\n{text}");
+        let at = |key: &str| text.find(&format!("\n{key} =")).unwrap_or(usize::MAX);
+        assert!(at("model") < at("base_url"), "\n{text}");
+        assert!(at("base_url") < at("reasoning_effort"), "\n{text}");
+
+        // ④ 读回来必须还是默认值：排版不能改语义
+        let back: Config = toml::from_str(&text).expect("默认配置要能读回");
+        assert_eq!(
+            back.to_toml(),
+            config.to_toml(),
+            "文件里的值必须与 `Config::default()` 逐字段一致：\n{text}"
+        );
+    }
+
     #[test]
     fn ensure_config_file_writes_defaults_once_and_keeps_existing() {
         // 断言里要比 `env_api_key()` / `env_base_url()`：这两项会被其它用例改，得拿住锁
@@ -2689,14 +2944,20 @@ lean = true
         let back = Config::load(Some(&path)).expect("读回默认配置");
         let dflt = Config::default();
         assert_eq!(back.model, dflt.model);
-        // 配置文件优先：写出来的默认值会压过 `OPENAI_*` 环境变量
-        assert_eq!(back.base_url, dflt.base_url);
+        // 环境变量优先：`OPENAI_BASE_URL` 设了就用它，没设才用文件里的默认值
+        assert_eq!(
+            back.base_url,
+            env_base_url().unwrap_or_else(|| dflt.base_url.clone())
+        );
         // 例外：默认 key 就是空串（不内置），而「空串 = 没设」→ `OPENAI_API_KEY` 兜底
+        // （这一行**不写进文件**：写出来像「配了个空 key」，排版见 `render()`）
         assert!(dflt.api_key.is_empty());
+        let written_text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("api_key = \"\"")
+            !written_text
+                .lines()
+                .any(|line| line.starts_with("api_key =")),
+            "空 key 不落地：\n{written_text}"
         );
         assert_eq!(back.api_key, env_api_key().unwrap_or_default());
         assert_eq!(back.reserved_tokens, dflt.reserved_tokens);
@@ -2771,10 +3032,10 @@ lean = true
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// **配置文件优先，环境变量只兜底**：文件里显式给了非空值 → 用文件里的；
-    /// 没给（缺键 / 空串 / 全空白）→ 才用 `OPENAI_API_KEY` / `OPENAI_BASE_URL`。
+    /// **环境变量优先**：`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了就用它（盖掉配置文件里的值）；
+    /// 没设（空串 / 全空白 = 没设）才用文件里的。
     #[test]
-    fn config_file_wins_over_env() {
+    fn env_wins_over_config_file() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pie-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2789,33 +3050,31 @@ lean = true
         let prev_key = std::env::var("OPENAI_API_KEY").ok();
         let prev_url = std::env::var("OPENAI_BASE_URL").ok();
 
-        // 环境变量设了也**不覆盖**配置文件里的值（文件优先）
+        // 环境变量设了就**盖掉**配置文件里的值
         set_env("OPENAI_API_KEY", "sk-env");
         set_env("OPENAI_BASE_URL", "https://env.example/v1");
         let config = Config::load(Some(&path)).expect("load");
-        assert_eq!(config.api_key, "sk-file", "配置文件优先");
-        assert_eq!(config.base_url, "https://file.example/", "配置文件优先");
+        assert_eq!(config.api_key, "sk-env", "环境变量优先");
+        assert_eq!(config.base_url, "https://env.example/v1", "环境变量优先");
         assert_eq!(config.config_file.as_deref(), Some(path.as_path()));
 
-        // 配置文件缺这两项 → 环境变量兜底
-        let bare = dir.join("bare.toml");
-        std::fs::write(&bare, "model = \"m\"\n").unwrap();
-        let config = Config::load(Some(&bare)).expect("load");
-        assert_eq!(config.api_key, "sk-env", "缺键时环境变量兜底");
-        assert_eq!(config.base_url, "https://env.example/v1");
-
-        // 配置文件里写空串 / 全空白 = 没设 → 也兜底
-        std::fs::write(&path, "api_key = \"\"\nbase_url = \"   \"\n").unwrap();
-        let config = Config::load(Some(&path)).expect("load");
-        assert_eq!(config.api_key, "sk-env", "空串视为没设");
-        assert_eq!(config.base_url, "https://env.example/v1");
-
-        // 环境变量是空串 / 全空白 = 没设 → 保留配置文件里的值（这里是默认值）
-        std::fs::write(&path, "api_key = \"sk-file\"\n").unwrap();
+        // 环境变量是空串 / 全空白 = 没设 → 用配置文件里的值
+        std::fs::write(
+            &path,
+            "api_key = \"sk-file\"\nbase_url = \"https://file.example/\"\n",
+        )
+        .unwrap();
         set_env("OPENAI_API_KEY", "   ");
         set_env("OPENAI_BASE_URL", "");
         let config = Config::load(Some(&path)).expect("load");
-        assert_eq!(config.api_key, "sk-file");
+        assert_eq!(config.api_key, "sk-file", "环境变量没设时用文件里的");
+        assert_eq!(config.base_url, "https://file.example/");
+
+        // 两处都没给 → 默认值
+        let bare = dir.join("bare.toml");
+        std::fs::write(&bare, "model = \"m\"\n").unwrap();
+        let config = Config::load(Some(&bare)).expect("load");
+        assert_eq!(config.api_key, "", "没 key 就是空串");
         assert_eq!(config.base_url, Config::default().base_url);
 
         match prev_key {

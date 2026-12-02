@@ -658,7 +658,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 
 | 用例 | 验什么 facet |
 | --- | --- |
-| `examples/computer_use.py` | **tool**：复杂 schema（`@schema`）、结构化参数、附件 |
+| `examples/computer_use.py` | **tool**：复杂 schema、结构化参数、附件 |
 | 一个策略拦截扩展（`tool_call` 里 `deny`） | **events**：可否决 + `Ctx` 动作通道 |
 | repl 的画布（把内容源抽象出来，不改 repl） | **ui / tab_panel**：推内容 + App 渲染 |
 

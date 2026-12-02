@@ -27,14 +27,33 @@
 
 ## 观察原则（硬性）：控件树优先，截图只当兜底
 
-定位任何元素都**先 `DUMP` 控件树**，按节点 `bounds` 算中心坐标（`x+w/2, y+h/2`）；
+**定位**：任何元素都**先 `DUMP` 控件树**，按节点 `bounds` 算中心坐标（`x+w/2, y+h/2`）；
 **只有**在控件树里确实找不到目标节点时，才回退 `SCREENSHOT`（自绘 / canvas / webview / 游戏）。
 截图只用来判断大致几何位置与可视状态，**别拿它目测精细坐标**（3120x2080 缩过的小字读不准，
 实测偏 1000+px）。一次看不全就再 `DUMP`（用 `filter=` 剪枝），不要为了「看得清楚」直接截屏。
 
-## 装（这一整个文件就是工具）
+**验证**：动作之后先在命令行这一侧核对完，截图**永远不是默认的下一步**：
 
-    ln -s "$PWD/examples/computer_use.py" ~/.pie/extensions/computer_use
+| 要确认的 | 看哪里 |
+| --- | --- |
+| 控件在不在 / 文本对不对 / 能不能点 / 焦点在哪个 | `DUMP` 的 `text` / `enabled` / `focused` / `selected` / `bounds` |
+| 前台应用 / 窗口切了没 | `WINDOWS` 的 `bundleName` / `app` / `label` / `showing` |
+| 光标落点对不对（相对动作） | `POSITION` |
+| 页面跳没跳 / 列表滚没滚 | 再 `DUMP` 一次比 `bounds` / 文本变化 |
+| 颜色 / 进度条 / 动画 / 自绘内容（树里说不出来） | 这一档才 `SCREENSHOT` |
+
+每张图都要过一遍视觉编码、按图计费、占上下文 → **一次调用尽量只截一张**。
+
+## 装
+
+同目录的 `setup.sh` 一把梭（`pie setup` + 设备侧 onscreen + 把这个文件装成工具）：
+
+    ./setup.sh                      # 默认：数据根自动找（PIE_HOME / ./.pie / ~/.pie）
+    ./setup.sh --help               # 所有开关（--serial / --abi / --skip-device / --dry-run …）
+
+手工装就一条（**拷贝**，不用软链）：
+
+    cp "$PWD/computer_use.py" ~/.pie/extensions/computer_use && chmod +x ~/.pie/extensions/computer_use
 
 （`<数据根>/extensions/` 是按 artifact 自己声明的能力分派的：可执行文件 → bin 工具，
 `.wasm` → wasm 工具 / 扩展；见 `src/extensions.rs`。）
@@ -63,8 +82,20 @@
 
     # 老配置里的 `_hdc` / `_target` / `_onscreen` / `_timeout` 也认（`_` 前缀是 argv 时代的写法）
 
-截图不自己存：写 `$TMPDIR/pie-cu-shot-*`，路径放进头区的 `attachments` 交给 pie ——
-会话副本（`<会话>/files/file-<hash>.<ext>`）、上传 / 内联都归它。
+**hdc 在哪找**（优先级从高到低）：
+
+1. 配置里的 `[tools.computer_use] hdc`（推荐：不用改这个文件，重装 / 换机也不丢）；
+2. 本文件顶部的 [`DEFAULT_HDC`]（默认 `"hdc.exe"`；改那一行 = 换默认值，比如全路径
+   `"D:/tools/hdc/hdc.exe"`——适合没把 hdc 放进 PATH 的机器）；
+3. 都没有才用本文件顶部的 `DEFAULT_HDC`（**默认 `hdc.exe`**，不带全路径 —— 在 PATH 里就行）。
+
+⚠ 两个 hdc 各有各的 server，设备只挂在其中一个上。**WSL 里经常是 Linux 版 `hdc` 才看得到设备**
+（`hdc list targets` 有东西、`hdc.exe list targets` 是 `[Empty]`）—— 那种情况在配置里写
+`hdc = "hdc"`。纯 Linux 机器同理（没有 `hdc.exe` 这个名字）。
+
+截图先在设备侧落临时件、base64 取回，再搬进会话的 `cu/shot-<hash>.<ext>`（**正文不回这个路径**）；
+同时把路径放进头区的 `attachments` 交给 pie —— 会话副本（`<会话>/files/file-<hash>.<ext>`）、
+上传 / 内联都归它（两份是内容寻址的，不重复存）。
 
 ## 已知限制（设备侧踩出来的，别当 bug）
 
@@ -74,8 +105,31 @@
   所以不在工具里开放；`SCROLL` 给了非零 `dx` 会明确报错（不静默忽略）。
 - **输入法会吃字符键**：焦点在文本框且中文输入法活跃时，`PRESS` / `KEY_DOWN` 的字母键会被 IME
   拿去做拼音。输入文字请一律用 `TYPING`（走 uitest 的提交通道，绕过 IME）。
-- **`DUMP` 的树不进正文**：onscreen 的原始 JSON 全文写 `$TMPDIR/pie-cu-dump-*.json`，正文只给
-  路径 + 行数；要看就 `read` 它（自带分页）。树是可再生的，所以不存会话存档。
+- **`DUMP` 的树自己落盘**：全文不预处理（onscreen 原始的 pretty JSON），写进
+  `$PIE_SESSION_DIR/cu/dump-<sha256 前 16 位>.json`（内容寻址 → 多次 DUMP 各自一个文件、同内容不重复落；
+  一次性模式没有会话目录时退到 `$TMPDIR/pie-cu/`）。正文只留一行摘要（路径 + 行数/字节），
+  模型拿 `read` 分页看。**不走宿主 spill**：树是可再生的，不必占会话 `context/` 的原文记账
+  （那条路只适合不可再生的输出）；也不靠 `DYNAMIC_LIMITS`（那只是 2000 行 / 128 KB 的兜底）。
+  落盘文件跟会话目录共存亡（删会话 = 删全文）。
+- **截图走 `attachments`，正文只给前置那一段**：宿主把这一批图拼成**一条** synthetic user
+  消息（`[附件说明] + N 个 image 块`，`src/llm.rs::user_with_attachments`），顺序 = 动作顺序，
+  所以位置就是对应关系（`file_id` 只是协议层引用，模型看不到也不需要）。
+  正文那行是 `[screenshot] 第 k 张 · 整屏/窗口 N（M 字节）`，**不带本地路径**（路径对模型没用，
+  只会每次白占一行上下文）。图片本身仍落在 `cu/shot-<hash>.<ext>`（随会话、内容寻址），
+  想重看就重截一次。
+  ⚠ 四处会**静默少一张**：文件没了 / 大小对不上（`size` 与文件不符）/ 上传失败且没开
+  `image_fallback` / 内联超 8 MB —— 那时正文里编号的个数会多于实际图数
+  （提示词里已写明“个数应当一致；少一张就是没送达”）。
+  图片不占 20 个文档块的配额；同内容在本会话内按 `file-<hash>#purpose` 缓存，只传一次。
+- **截图不能走 `onscreen shot --stdout`**（2026-12 实测）：`hdc shell` 的 stdout 是按**文本**处理的
+  通道，原始二进制会被砸 —— 同一个画面 767 KB 的 JPEG 只回来 279~1243 字节乱码（0x00 直接截断、
+  非 UTF-8 字节丢/重编码、`\n` 变 `\r\n`），而且**看着有 1000+ 字节就像图**，光看大小拦不住
+  （曾经就这么把一张 1243 字节的乱码当截图发出去，服务端 400）。所以改成：设备侧落文件 →
+  `base64 -w0`（ASCII，实测逐字节无损）→ 本地解码，再按魔数 + 结尾标记（JPEG `ffd9` / PNG `IEND`）
+  验一遍才交给宿主。
+  另一条路 `hdc file recv` **也能拿到正确字节**，但它要本地路径 → WSL + `hdc.exe` 下得先
+  `wslpath -w`（绝对 `/tmp/x.jpg` 会被拼到 WSL 的 UNC 前缀后面 → 打不开；只有**相对路径**走得通），
+  所以工具里不用它（`computer_use.py` 从不把本地路径交给 hdc）。
 - 熄屏时 `SCREENSHOT` 会失败 → 先 `bash` 跑 `hdc shell power-shell wakeup`。
 - **相对动作（`MOVE_REL` / `DRAG_REL`）的起点要先读光标**：设备侧没有相对移动命令，
   `input move-rel` 内部用 `hidumper -s MultimodalInput -a -c` 读 `lastPhysicalX/Y` 再算绝对落点。
@@ -85,6 +139,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shlex
@@ -95,8 +151,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+#: 默认的 hdc 可执行文件（`[tools.computer_use] hdc` 不给时用它）：**`hdc.exe`**。
+#: 不给全路径（在 PATH 里就行）；不在 PATH 里就写全路径，如 `D:/tools/hdc/hdc.exe`。
+#: ⚠ 想用 Linux 版（纯 Linux 机器，或 WSL 里设备挂在 Linux 的 hdc server 上）：
+#:   配置里写 `[tools.computer_use] hdc = "hdc"`（优先，见下面的优先级），或改这一行。
+DEFAULT_HDC = "hdc.exe"
 DEFAULT_ONSCREEN = "/data/local/tmp/onscreen"
 DEFAULT_TIMEOUT = 60
+#: 控件树的落盘目录（会话目录下）：`<会话>/cu/dump-<hash>.json`
+TREE_DIRNAME = "cu"
 #: 鼠标键（onscreen `--button` 认的那几个）
 BUTTONS = ("left", "right", "middle", "side", "extra", "forward", "back", "task")
 
@@ -167,13 +230,18 @@ def _actions_schema() -> list[dict[str, Any]]:
         _simple("WAIT", "等待若干秒。",
                 {"seconds": {"type": "number", "description": "等待时长（秒），默认 1。"}}),
         # ---- 观察（HM / OSWorld 那套里没有，但 GUI 任务需要）
-        _simple("SCREENSHOT", "截整屏或指定窗口；图作为附件交给 pie（头区 `attachments`），"
-                             "会话里会落一份副本。",
+        _simple("SCREENSHOT", "截图——**兜底手段（定位与验证都是）**：先用 `DUMP` / `WINDOWS` / `POSITION` "
+                             "拿准确值；只有控件树确实说不出结论（自绘 / canvas / webview / 游戏，或只看"
+                             "颜色 / 进度 / 动画这类视觉状态）才看一眼。图会作为附件随结果送到你眼前"
+                             "（正文里那行写的是「第 k 张」，与图片出现顺序一一对应）；"
+                             "**一次调用尽量只截一张**（每张图都要过一遍视觉编码，按图计费、还占上下文）。",
                 {"window": {"type": "integer", "description": "窗口 id；省略 = 整屏。"}}),
         _simple("DUMP", "控件树——**onscreen 的原始 JSON**（`{source, window_id, bundle, node_count, root}`；"
                         "每个节点 `{index, type, text, id, description, bounds{x,y,w,h}, clickable, "
                         "scrollable, enabled, focused, selected, window_id, bundle, ability, children}`）。"
-                        "**全文写临时文件**，这里只回路径与行数，用 read 看（可分页）。",
+                        "**树大，先用 `filter=` 剪枝**（只看一个区域就别拉整棵）。**整棵**树落盘"
+                        "（`<会话>/cu/dump-<sha256 前 16 位>.json`；一次性模式退到 `$TMPDIR/pie-cu/`），"
+                        "正文回一行 `[dump] N 行，M 字节 → 绝对路径`，用 `read` 看（可按 offset/limit 分页）。",
                 {"window": {"type": "integer", "description": "窗口 id；省略 = 当前窗口。"},
                  "filter": {"type": "string",
                             "description": "服务端剪枝：保留**所有**命中的节点（各自整棵）以及通往它们的祖先链，"
@@ -201,10 +269,20 @@ DESCRIPTION = (
     "\n"
     "动作：MOVE_TO / MOVE_REL / CLICK / DOUBLE_CLICK / RIGHT_CLICK / MOUSE_DOWN / MOUSE_UP /\n"
     "DRAG_TO / DRAG_REL / SCROLL / TYPING / PRESS / KEY_DOWN / KEY_UP / HOTKEY / WAIT\n"
-    "观察：SCREENSHOT / DUMP / WINDOWS / POSITION\n"
+    "观察：DUMP / WINDOWS / POSITION / SCREENSHOT\n"
     "\n"
-    "先看控件树再动手：DUMP 找到目标的 bounds，按中心坐标点；树里对不上（自绘 / webview）才截图兜底，\n"
-    "而且截图只看大致位置，别拿它量精细坐标。DUMP 全文写临时文件、只回路径，用 `read` 看。\n"
+    "观察一律优先走控件树 / 系统状态（就是上面那几个观察动作），**截图只当兜底**：\n"
+    "\n"
+    "定位：`DUMP` 拿节点 `bounds`，按中心坐标点（`x+w/2, y+h/2`）。树里对不上（自绘 / canvas /\n"
+    "webview / 游戏）才截图看位置，而且别拿截图量精细坐标（缩过的小字读不准，实测偏 1000+px）。\n"
+    "一次看不全就 `DUMP` 加 `filter=` 剪枝，不要为了“看得清楚”直接截屏。\n"
+    "\n"
+    "验证：动作之后先在命令行这一侧核对——`DUMP` 的 `text` / `enabled` / `focused` / `selected` /\n"
+    "`bounds` 看控件在不在、能不能点、焦点在哪；`WINDOWS` 的 `bundleName` / `app` / `label` /\n"
+    "`showing` 看前台窗口切没切；`POSITION` 看光标坐标（相对动作的落点对不对）；再 `DUMP` 一次比\n"
+    "`bounds` / 文本变化就知道页面跳没跳、列表滚没滚。这些是准确值，不需要花一张图。\n"
+    "**实在验证不了**（自绘 / canvas / webview / 游戏，或只看颜色、进度条、动画这类视觉状态）才\n"
+    "`SCREENSHOT` 兜底看一眼。\n"
 )
 
 #: `--schema` 的输出（一次性算好，保证**确定性**：两次调用逐字相同）。
@@ -226,48 +304,67 @@ MANIFEST: dict[str, Any] = {
 # ---------------------------------------------------------------- 设备侧
 
 
-def _stash_dump(body: str, suffix: str = ".json") -> str:
-    """控件树全文写临时文件，只把路径 + 行数/字节数交回去。
+def _stash_tree(text: str) -> str:
+    """控件树全文落盘，返回路径（正文只给一行摘要）。
 
-    树动辄几百上千行（338KB 的 JSON 树）：直接放进正文 = 每一次 DUMP 都把全文灌进上下文。
-    落成临时文件后模型用 `read` 按需看（`read` 自己分页）。**内容原样保留**，不二次加工。
-    放**临时目录**而不是会话目录：这份树是可再生的，不该进会话存档。
+    落点：`$PIE_SESSION_DIR/cu/dump-<sha256 前 16 位>.json`（有会话时）—— 跟会话目录共存亡、
+    内容寻址（同内容只落一份、多次 DUMP 各自一个文件不混）。一次性模式（没
+    `PIE_SESSION_DIR`）退回 `$TMPDIR/pie-cu/`。原子写（临时件 + rename），
+    `parallel_tools` 并行时不会读到写了一半的文件。
+
+    **不报 `body.spill`**（那是宿主的 `context/` 下、带压缩流水记账）：控件树是可再生的，
+    没必要占压缩记账与 `saved` 头区；也不进正文（几千行一棵树，灌进去等于一次吃掉上下文）。
     """
-    text = body.rstrip("\n") + "\n"
-    fd, path = tempfile.mkstemp(prefix="pie-cu-dump-", suffix=suffix)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(text)
-    except BaseException:
-        Path(path).unlink(missing_ok=True)
-        raise
-    return "[dump] %s（%d 行，%d 字节）→ 用 read 看（可按 offset/limit 分页）" % (
-        path, text.count("\n"), len(text.encode("utf-8")))
+    data = text.encode("utf-8")
+    name = "dump-%s.json" % hashlib.sha256(data).hexdigest()[:16]
+    base = os.environ.get("PIE_SESSION_DIR")
+    path = (Path(base) / TREE_DIRNAME if base else Path(tempfile.gettempdir()) / "pie-cu") / name
+    tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    return str(path)
 
 
 def _stash_shot(device: "_Device", window: int | None) -> tuple[str, int, str]:
-    """截图写临时文件 → `(路径, 字节数, mime)`。
+    """截图 → `(稳定路径, 字节数, mime)`。
 
-    **只负责「拿到那一把字节」**：落会话副本、内容寻址命名、去重、上传 / 内联都由 pie 做
+    先落临时件（字节由 `device.shot` 写进去），认完魔数再搬进**会话的 `cu/shot-<hash>.<ext>`**（有会话时）——
+    路径只用来交给宿主的 `attachments`（正文不回它；`$TMPDIR` 会被系统清，会话目录不会），
+    内容寻址，静止画面连拍只会存一份。没有会话目录（一次性模式）就留在临时目录。
+
+    **只负责「拿到那一把字节」**：会话副本（`<会话>/files/file-<hash>`）、上传 / 内联都由 pie 做
     （把路径放进头区的 `attachments` 键，`Session::settle_output` 接住）。
     """
-    fd, path = tempfile.mkstemp(prefix="pie-cu-shot-", suffix=".jpg")
+    fd, tmp = tempfile.mkstemp(prefix="pie-cu-shot-", suffix=".jpg")
     os.close(fd)
     try:
-        size = device.shot(Path(path), window)
-        head = Path(path).read_bytes()[:8]
+        size = device.shot(Path(tmp), window)
+        head = Path(tmp).read_bytes()[:8]
     except BaseException:
-        # ⚠ `missing_ok`：`device.shot` 在「文件太小 = 不是图片」那一支**自己已经删了**
-        # （原版这里会再删一次 → `FileNotFoundError` 把真正的错误盖掉）。
-        Path(path).unlink(missing_ok=True)
+        # `device.shot` 失败时**不往 `local_path` 写东西**（校验不过就不落盘）——
+        # 这里只是把 `mkstemp` 建出来的空文件删掉（`missing_ok`：别让删除失败盖掉真正的错误）。
+        Path(tmp).unlink(missing_ok=True)
         raise
     # onscreen 默认 JPEG（PNG 编码要 ~2s 且阻塞主线程）；按魔数认一下，别把 png 当 jpg
     mime = "image/png" if head.startswith(b"\x89PNG") else "image/jpeg"
-    if mime == "image/png":
-        final = path[:-4] + ".png"
-        os.replace(path, final)
-        path = final
-    return path, size, mime
+    ext = ".png" if mime == "image/png" else ".jpg"
+    base = os.environ.get("PIE_SESSION_DIR")
+    if not base:
+        final = Path(tmp).with_suffix(ext)
+        os.replace(tmp, final)
+        return str(final), size, mime
+    data = Path(tmp).read_bytes()
+    path = Path(base) / TREE_DIRNAME / (
+        "shot-%s%s" % (hashlib.sha256(data).hexdigest()[:16], ext))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(tmp, path)  # 同内容同名 → 字节一模一样，直接替换无害
+    except OSError:
+        # 跨文件系统（`$TMPDIR` 常在别的盘）：换成写 + 删临时件
+        path.write_bytes(data)
+        Path(tmp).unlink(missing_ok=True)
+    return str(path), size, mime
 
 
 class _Device:
@@ -275,12 +372,12 @@ class _Device:
 
     def __init__(
         self,
-        hdc: str = "hdc",
+        hdc: str = DEFAULT_HDC,
         target: str = "",
         onscreen: str = DEFAULT_ONSCREEN,
         timeout: int = DEFAULT_TIMEOUT,
     ) -> None:
-        self.bin = hdc or "hdc"
+        self.bin = hdc or DEFAULT_HDC
         self.target = target or ""
         self.binary = onscreen or DEFAULT_ONSCREEN  # 别叫 self.onscreen，会遮掉方法
         self.timeout = max(1, int(timeout))
@@ -312,29 +409,50 @@ class _Device:
         return self.shell(command)
 
     def shot(self, local_path: Path, window: int | None) -> int:
-        args = [self.binary, "shot", "--stdout"] + (["-w", str(window)] if window else [])
-        command = " ".join(shlex.quote(a) for a in args)
-        local_path.parent.mkdir(parents=True, exist_ok=True)
+        """截图 → 一份字节写进 `local_path`，返回字节数。
+
+        ⚠ **不走 `onscreen shot --stdout`**：`hdc shell` 的 stdout 是按文本处理的通道，原始二进制
+        会被砸（实测 767 KB 的 JPEG 只回来几百字节乱码）。改走「设备侧落文件 → `base64 -w0` →
+        本地解码」：base64 是 ASCII，这条路逐字节无损，而且**不把本地路径交给 hdc**
+        （WSL + `hdc.exe` 下 `file recv` 的本地路径要 `wslpath` 转换）。
+        """
+        remote = "/data/local/tmp/pie-cu-shot-%d-%s.jpeg" % (os.getpid(), os.urandom(4).hex())
+        # `--format jpeg` 显式给：不给时 onscreen 按 `-o` 后缀推断（默认 png，编码要 ~2s 且阻塞主线程）
+        args = [self.binary, "shot", "--format", "jpeg", "-o", remote]
+        command = " ".join(shlex.quote(a) for a in args + (["-w", str(window)] if window else []))
         try:
-            with open(local_path, "wb") as out:
-                done = subprocess.run(
-                    self._argv(["shell", command]),
-                    stdout=out,
-                    stderr=subprocess.PIPE,
-                    timeout=self.timeout,
-                    stdin=subprocess.DEVNULL,
-                )
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError("截图超过 %ds 没返回" % self.timeout) from error
-        if done.returncode != 0:
-            detail = (done.stderr or b"").decode("utf-8", "replace").strip()
-            raise RuntimeError("截图失败: %s" % (detail or "退出码 %d" % done.returncode))
-        size = local_path.stat().st_size
-        if size < 1024:  # 拿到的多半是错误文本而不是图片
-            detail = local_path.read_bytes().decode("utf-8", "replace").strip()
-            local_path.unlink(missing_ok=True)
-            raise RuntimeError("截图没拿到图片: %s" % (detail or "%d 字节" % size))
-        return size
+            # ① 截到设备上的临时件（onscreen 把结果 / 失败理由写在输出里：成功是
+            #    `已写入 …（N 字节）`，失败（如 `window not found`）也是 exit 0 —— 别信 exit code）
+            shot_text = self.shell(command).strip()
+            # ② 取回 + 删设备件：一条命令里跑完，base64 落在 stdout
+            text = self.shell(
+                "base64 -w0 %s; rm -f %s" % (shlex.quote(remote), shlex.quote(remote)))
+        except BaseException:
+            # 设备命令失败也别留垃圾（删不掉不影响真正的错误）
+            try:
+                self.shell("rm -f " + shlex.quote(remote))
+            except RuntimeError:
+                pass
+            raise
+        try:
+            data = base64.b64decode(text.strip(), validate=True)
+        except Exception:
+            # 拿回来的不是 base64：多半是设备上没这个文件（截图失败）——把**两段输出**都带上，
+            # 真正的原因（`window not found` / 熄屏 …）在截图那一段里。
+            raise RuntimeError(
+                "截图没取回字节：截图命令说「%s」，取回的是「%s」"
+                % (shot_text[:120], text.strip()[:120])
+            ) from None
+        # 完整性的唯一判据（当初只看 `size < 1024`，才把 1243 字节的乱码放了过去）：
+        # 头是魔数、尾是结尾标记。PNG 留一条退路，虽然现在只截 jpeg。
+        if not ((data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"))
+                or (data.startswith(b"\x89PNG") and b"IEND" in data[-16:])):
+            raise RuntimeError(
+                "截图不是一张完整的图片（%d 字节，头 %s，尾 %s）"
+                % (len(data), data[:4].hex(), data[-2:].hex()))
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(data)
+        return len(data)
 
 
 # ---------------------------------------------------------------- 动作执行
@@ -390,13 +508,19 @@ def _one(device: _Device, item: dict[str, Any], shots: list[str]) -> str:
         raw = device.onscreen(*args)
         # onscreen 把提示写 stderr（"onscreen: 控件树来源=…"），hdc 把两股流合并了 → 剔掉
         body = "\n".join(line for line in raw.splitlines() if not line.startswith("onscreen: "))
-        return _stash_dump(body, ".json")
+        body = body.strip() + "\n"
+        path = _stash_tree(body)
+        return "[dump] %d 行，%d 字节 → %s（用 read 看，可按 offset/limit 分页）" % (
+            body.count("\n"), len(body.encode("utf-8")), path)
     if action == "SCREENSHOT":
         window = int(item["window"]) if item.get("window") is not None else None
         path, size, _mime = _stash_shot(device, window)
         shots.append(path)
         kind = "窗口 %d" % window if window is not None else "整屏"
-        return "[screenshot] %s（%d 字节，%s）" % (path, size, kind)
+        # 编号数的是「本次调用里的第几张图」，不是动作序号：附件是按出现顺序排的，
+        # 模型靠这个号把图与正文行对上。**只给前面这一段**（张号 + 范围 + 字节数）：
+        # 本地路径不进正文（路径对模型没用，只会每次白占一行上下文；图已经作为附件送到了）。
+        return "[screenshot] 第 %d 张 · %s（%d 字节）" % (len(shots), kind, size)
 
     def point() -> tuple[int, int]:
         if item.get("x") is None or item.get("y") is None:
@@ -503,15 +627,13 @@ def run(args: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     if not actions:
         raise RuntimeError("actions 是空的")
     device = _Device(
-        _cfg(config, "hdc", "hdc"),
+        _cfg(config, "hdc", DEFAULT_HDC),
         _cfg(config, "target", ""),
         _cfg(config, "onscreen", DEFAULT_ONSCREEN),
         _cfg(config, "timeout", DEFAULT_TIMEOUT),
     )
-    started = time.perf_counter()
     lines: list[str] = []
     shots: list[str] = []  # 截图的临时文件（最后进头区的 `attachments`）
-    done = 0  # 实际执行了几个
     for index, item in enumerate(actions, 1):
         if not isinstance(item, dict):
             raise RuntimeError("第 %d 个动作不是对象: %r" % (index, item))
@@ -523,16 +645,9 @@ def run(args: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
                 "第 %d 个动作失败：%s\n已执行：\n%s" % (index, error, "\n".join(lines) or "（无）")
             ) from error
         lines.append("%d. %s" % (index, line))
-        done = index
-    reply: dict[str, Any] = {
-        "body": "\n".join(lines),
-        # 自定义元数据 → 宿主渲染进头区（`device` / `actions` / `took_ms` 模型读得到）
-        "meta": {
-            "device": _cfg(config, "target", "default"),
-            "actions": done,
-            "took_ms": int((time.perf_counter() - started) * 1000),
-        },
-    }
+    # 不塞自定义头区：正文里已经有一行一个动作的结果（`saved` / `status` / `attachments`
+    # 这些**宿主自己会加**的键才算信息，见 `docs/tool-contract.md §8.2`）。
+    reply: dict[str, Any] = {"body": "\n".join(lines)}
     if shots:
         # `attachments` 是宿主消费的键：单张给字符串，多张给数组
         reply["attachments"] = shots[0] if len(shots) == 1 else shots

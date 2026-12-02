@@ -100,6 +100,11 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
 ] }
 toml = "0.9"
+# 只用于**写**配置文件（`config::Config::render`）：行内表（`tool = { head = 30, tail = 50 }`）在
+# toml_edit 那儿是一等值类型，`toml::Value` 没有这个变体（它内部的 `Map::set_inline` 是
+# `pub(crate)`，往返也丢）→ 默认配置落盘会摊成 `[compaction.tool]` 那种占 8 行的分节。
+# Cargo 自己编辑 Cargo.toml 用的就是它（格式保真，只改要改的那行）。
+toml_edit = "0.25.21"
 clap = { version = "4", features = ["derive"], optional = true }
 futures-util = "0.3"
 # shell 工具要 dup2 合并 stderr + killpg 杀进程组（std 不暴露这两个）

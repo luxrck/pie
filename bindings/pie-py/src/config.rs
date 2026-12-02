@@ -133,8 +133,8 @@ impl PyConfig {
 
     /// 是否开启上下文压缩（`True` → 三级全开，与配置里写了 `[compaction]` 等价）。
     ///
-    /// ⚠ **核心默认就是开着的**（`Config::default()` 给的是 `Some(CompactionConfig::default())`，
-    /// 所以配置里没写 `[compaction]` 也是三级压）。嵌入方不想让历史被改写就设 `False`。
+    /// ⚠ **核心默认是关的**（`Config::default()` 给的是 `None`）：配置文件里没写 `[compaction]`
+    /// 就完全不压，要压得显式打开（或写子表细调）。
     #[getter]
     fn compaction(&self) -> bool {
         self.inner.compaction.is_some()
