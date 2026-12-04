@@ -2,6 +2,30 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（bash 输出兜底：默认 1000 行 / 128 KiB，字节预算管到单行）
+
+`[tools.bash]` 不配 `_max_lines` / `_max_bytes` 时，一条工具结果**不设上限** → 一次几十 MB 的 `print` / dump
+就进了**一条** tool 消息，之后每个请求重发整段历史 → 网关（openresty 的 `client_max_body_size`）直接 413，
+而且压不动（水位只认 API 上报的 `prompt_tokens`，413 没有 usage）。实测被 78 MB 的字体 dump 坑过一次。
+
+- **兜底**：`Bash::DEFAULT_MAX_LINES = 1000` / `DEFAULT_MAX_BYTES = 128 KiB`，只在配置**没配那一项**时生效
+  （`Some(_max_lines.unwrap_or(DEFAULT))`）；显式 `0` 仍是「正文空、全文落盘」，语义没变。行数取
+  `DYNAMIC_LIMITS`（2000 行 / 128 KB）的一半：bash 的命令重跑一次就有，动态工具未必便宜。
+- **顺手修掉兜底自己的漏子**：`head_prefix` 的字节预算原来「至少留一行」，于是**单行超长**（一次性 dump /
+  base64 / `tr -d '\n'`）两个上限都不生效（实测 400 KB 单行：`spill=None`、正文 400001 字节、没有指针），
+  而多行时又会把半行接在完整行后面。现在一行装不下就在**行内**切到预算处（退到字符边界，中文 / emoji
+  不会被切成非法 UTF-8），且只在「一行都还没放进去」时才切半行。
+  ⚠ 改的是 `ToolBody::fit` 的公共逻辑 → `bash` / `repl` / bin / wasm 工具一起生效；`read` 走自己的行级
+  逻辑（`_max_*` 默认仍是 `None`），不受影响。
+- 测试：`bash_has_a_default_output_budget`（1001 行 / 3×60 KB / 单行 320 KB / 未超限 / 显式 `0`）、
+  `head_prefix_cuts_inside_an_oversized_first_line`（切点、字符边界、行数预算仍是主口径）；
+  `stderr_is_drained_even_when_it_is_a_separate_pipe` 的预算调到远大于它的输出（它瞄的是「stderr 有没有被
+  读干净」，不该被上限干扰）。验证：`cargo test --lib` **523 全绿**；`rustfmt --check` / `clippy` 在
+  `tools.rs` 上没有新告警。
+- 仍未做：`read` / `repl` 没有兜底（超大文本文件、pandas dump 是同一类风险）；`collect` 仍然先把全部输出
+  读进内存再截断（10 GB 级 dump 会先吃内存）。根修是在 `collect` 里做**流式上限**（超了直接 `killpg`，
+  与超时共用一条路）。
+
 ## 2026-12-04（五）（TUI 启动回填输入历史：`PgUp`/`PgDn` 也能翻）
 
 用户点名：「pie 启动 tui 之后也根据 messages 重建一下输入框的历史吧，这样我按下 pgup/pgdown 可以选择历史」。

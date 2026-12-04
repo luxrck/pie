@@ -782,30 +782,41 @@ fn strip_schema_noise(value: &mut Value) {
 ///
 /// 取头部而不是尾部：`cat 大文件` / 一大段 `print`，开头才是你要看的那部分；被截掉的尾巴由
 /// 头区的 `saved` 键给出。只由 [`ToolBody::fit`] 调（不可再生的输出才走那条）。
+///
+/// 两个预算各自独立、都从开头算；`0` 一律是「正文空」（与「全文落盘、正文不给」同义）。
+/// 字节预算**对第一行也生效**：一行都装不下时就在这一行里切（退到字符边界）—— 单行超长
+/// （一次性 dump / base64 / `tr -d '\n'`）不能因为「至少留一行」就整行放过去，否则几百 KB 的
+/// 一条长行照样塞进**一条** tool 消息，之后每个请求重发它 → 网关 413，兜底等于没兜。
 fn head_prefix(out: &str, max_lines: Option<i64>, max_bytes: Option<i64>) -> Option<String> {
     if max_lines.is_none() && max_bytes.is_none() {
         return None;
     }
-    let lines: Vec<&str> = out.split_inclusive('\n').collect();
-    let mut cap = lines.len();
-    if let Some(m) = max_lines {
-        cap = cap.min(m.max(0) as usize);
-    }
-    if let Some(m) = max_bytes {
-        // 字节预算：这些行**已含** `\n`，按实际字节累计即可（`read` 那边行不含换行，所以是 len+1）
-        let mut sz: i64 = 0;
-        let mut n = 0usize;
-        for line in &lines {
-            let b = line.len() as i64;
-            if sz + b > m && n > 0 {
-                break;
-            }
-            sz += b;
-            n += 1;
+    let max_lines = max_lines.map_or(usize::MAX, |m| m.max(0) as usize);
+    let max_bytes = max_bytes.map_or(usize::MAX, |m| m.max(0) as usize);
+    let mut head = String::new();
+    let mut lines = 0usize; // 已进 head 的行数（行内切开的也算一行）
+    for line in out.split_inclusive('\n') {
+        if lines >= max_lines {
+            break;
         }
-        cap = cap.min(n);
+        // 字节按实际长度算：这些行**已含** `\n`（`read` 那边行不含换行，所以它自己算 len+1）
+        if head.len() + line.len() <= max_bytes {
+            head.push_str(line);
+            lines += 1;
+            continue;
+        }
+        // 这一行装不下：只有**一行都还没放进去**时才在行内切（第一行就比预算长的那种），
+        // 否则宁可少留一行 —— 把半行接在完整行后面，模型会当成一段完整输出读。
+        if lines == 0 {
+            let mut end = max_bytes.min(line.len());
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1; // 退到字符边界：中文 / emoji 按字节切出来的是非法 UTF-8
+            }
+            head.push_str(&line[..end]);
+        }
+        break;
     }
-    (cap < lines.len()).then(|| lines[..cap].concat())
+    (head.len() < out.len()).then_some(head)
 }
 
 // ---------------------------------------------------------------- 工具实现
@@ -2044,6 +2055,25 @@ impl Bash {
     /// 模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
     const DEFAULT_TIMEOUT_SECS: i64 = 120;
 
+    /// 输出行数的**兜底上限**：`[tools.bash] _max_lines` 没配时用它。
+    ///
+    /// 行数取 [`DYNAMIC_LIMITS`] 的一半（2000 → 1000）：动态工具重跑一次未必便宜，bash 的命令
+    /// 重跑一次就有，所以同一份字节预算下行数可以更紧。
+    ///
+    /// 为什么要有兜底（原本 `_max_lines`/`_max_bytes` 默认都是 `None` = 不设上限）：不设上限时
+    /// 一次 `print` 就能把几十 MB 塞进**一条** tool 消息，之后每个请求都把整段历史重发一遍 →
+    /// 网关（openresty 的 `client_max_body_size`）直接回 413，而且压不动（水位只认 API 上报的
+    /// `prompt_tokens`，413 没有 usage）。实测被 78 MB 的字体 dump 坑过一次。
+    ///
+    /// 语义不变：`_max_lines` 显式写 `0` 仍是「正文空、全文落盘」，只有 **None** 才取兜底。
+    const DEFAULT_MAX_LINES: i64 = 1000;
+
+    /// 输出字节数的**兜底上限**（128 KiB，与 [`DYNAMIC_LIMITS`] 同量级）：理由同上。
+    ///
+    /// 单行超长也受限（[`head_prefix`] 会从行内切到预算处，退到字符边界），所以一条几百 KB 的
+    /// 长行不会整行塞进 tool 消息 —— 兜底对「一次性 dump 成一行」和「几万行」一样有效。
+    const DEFAULT_MAX_BYTES: i64 = 128 * 1024;
+
     /// 实际生效的超时：调用参数 > `[tools.bash] _timeout` > [`Self::DEFAULT_TIMEOUT_SECS`]；
     /// **显式 `0` / 负数 = 不限时**（只有真需要长跑的调用方会这么写）。
     fn effective_timeout(
@@ -2437,8 +2467,8 @@ impl Tool for Bash {
             &ctx,
             &out,
             Limits {
-                lines: _max_lines,
-                bytes: _max_bytes,
+                lines: Some(_max_lines.unwrap_or(Self::DEFAULT_MAX_LINES)),
+                bytes: Some(_max_bytes.unwrap_or(Self::DEFAULT_MAX_BYTES)),
             },
         );
         Ok(ToolOutput {
@@ -4398,6 +4428,112 @@ mod tests {
         );
     }
 
+    /// `[tools.bash]` **没配**时也要有兜底（否则一条几十 MB 的工具结果会把请求体撑到网关 413）。
+    /// 默认 1000 行 / 128 KiB，两个旋钮各自生效；显式 `0` 仍是「正文空、全文落盘」。
+    #[tokio::test]
+    async fn bash_has_a_default_output_budget() {
+        let reg = builtin();
+
+        // 行数：1001 行超了 1000 行的兜底 → 只留前 1000 行 + 落盘
+        let out = reg
+            .dispatch("bash", &json!({"command": "seq 1 1001"}), Ctx::default())
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("\"saved\""), "{out}");
+        let text = out.to_text();
+        let body = text.split("\n\n").nth(1).expect("有 body");
+        assert!(body.starts_with("1\n"), "{body}");
+        assert!(body.contains("999\n") && !body.contains("1001\n"), "{body}");
+        let spill = out.body.spill.clone().expect("超兜底要落盘");
+        let full = std::fs::read_to_string(&spill).expect("落盘件可读");
+        assert!(full.contains("1001\n"), "落盘的是全文");
+
+        // 字节：3 行 x 60 KB = 180 KB > 128 KiB → 只留得下 2 行
+        let out = reg
+            .dispatch(
+                "bash",
+                &json!({"command": r#"for n in 1 2 3; do head -c 60000 /dev/zero | tr '\0' "$n"; echo; done"#}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("\"saved\""), "{out}");
+        let text = out.to_text();
+        let body = text.split("\n\n").nth(1).expect("有 body");
+        assert_eq!(body.lines().count(), 2, "128 KiB 装得下两行");
+        assert!(body.starts_with("111"), "{body}");
+
+        // 未超兜底 → 原文照回，没有落盘指针
+        let out = reg
+            .dispatch("bash", &json!({"command": "seq 1 5"}), Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(out.to_text(), "1\n2\n3\n4\n5\n", "{out}");
+
+        // 显式 0 = 「正文空、全文落盘」（不要拿它表示「不限」）
+        let out = reg
+            .dispatch(
+                "bash",
+                &json!({"command": "seq 1 5", "_max_lines": 0}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("\"saved\""), "{out}");
+        assert_eq!(out.to_text().split("\n\n").nth(1).unwrap_or(""), "");
+
+        // **单行超长**也得受限：320 KB 的一条长行（没有换行）以前整行放过去，等于没兜底
+        let out = reg
+            .dispatch(
+                "bash",
+                &json!({"command": r#"head -c 320000 /dev/zero | tr '\0' x"#}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("\"saved\""), "{out}");
+        assert!(
+            !out.body.content.is_empty() && out.body.content.len() <= 128 * 1024,
+            "单行不能整行放过去：正文 {} 字节",
+            out.body.content.len()
+        );
+        let spill = out.body.spill.clone().expect("超兜底要落盘");
+        assert_eq!(
+            std::fs::read(&spill).expect("落盘件可读").len(),
+            320_000,
+            "落盘的是全文（一个字都不少）"
+        );
+    }
+
+    /// 字节预算**对第一行也生效**：一行都装不下时在行内切，且切点落在字符边界。
+    ///
+    /// 以前「至少保留一行」意味着一条几百 KB 的长行整行过去 —— 一次 `tr -d '\n'` / base64 就能
+    /// 把请求体撑到网关 413（实测 400 KB 单行：`spill=None`、正文 400001 字节，两个上限都没生效）。
+    #[test]
+    fn head_prefix_cuts_inside_an_oversized_first_line() {
+        // 单行 320 KB、没有换行 → 正好切到预算，且是原文前缀
+        let line = "x".repeat(320 * 1024);
+        let head = head_prefix(&line, None, Some(8 * 1024)).expect("超限要切");
+        assert_eq!(head.len(), 8 * 1024, "正好切到预算");
+        assert!(line.starts_with(&head), "必须是原文前缀");
+
+        // 中文单行：预算落在某个字的中间 → 退到字符边界（不退就是 `&line[..end]` 直接 panic）
+        let cjk = "中".repeat(10_000); // 30 KB
+        let head = head_prefix(&cjk, None, Some(4096)).expect("超限要切");
+        assert!(head.len() <= 4096, "预算内：{}", head.len());
+        assert_eq!(head, "中".repeat(head.len() / 3), "切在整字上");
+
+        // 第一行放不下时仍由字节预算说话（行数预算管不着行内）
+        assert_eq!(
+            head_prefix("pppppppppp\n2\n", Some(5), Some(4)).as_deref(),
+            Some("pppp")
+        );
+
+        // 行数预算仍是主口径：够行就到此为止；未超限 → `None`（原文照回）
+        assert_eq!(head_prefix("a\nb\nc\n", Some(2), None).unwrap(), "a\nb\n");
+        assert_eq!(head_prefix("a\nb\n", Some(2), Some(100)), None);
+    }
+
     /// **stderr 必须被读掉**：unix 上它被 dup2 并进了 stdout，Windows 上它是**另一根**管道 ——
     /// 后者不读就会在命令写满管道缓冲（约 64KB）时把自己卡死，而且那些字一个都看不到。
     ///
@@ -4413,7 +4549,13 @@ mod tests {
         let out = builtin()
             .dispatch(
                 "bash",
-                &json!({ "command": command, "timeout": 20 }),
+                // 这条瞄的是「stderr 有没有被读干净」，不该被输出上限干扰 → 把预算调到远大于这次输出
+                &json!({
+                    "command": command,
+                    "timeout": 20,
+                    "_max_lines": 100_000,
+                    "_max_bytes": 8 * 1024 * 1024
+                }),
                 Ctx::default(),
             )
             .await
