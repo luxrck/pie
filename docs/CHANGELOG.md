@@ -2,6 +2,31 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（工具超时统一：配置键就叫 `_timeout`，四档一个算法、`0` 一个含义）
+
+用户点名：「我其实想把工具的 `_timeout_seconds` 统一成 `_timeout`」—— 从此**超时只有一个配置键**。
+
+- **来源四档，顺序固定**（`tools::effective_timeout(param, configured, manifest)`，一处解析）：调用参数
+  `timeout`（内置工具的公开参数）> `[tools.<name>] _timeout` > 工具自报的 `timeout_seconds`
+  （bin 的 `--schema` / wasm 的 `manifest`）> `DEFAULT_TIMEOUT_SECS` = **120s**。
+- **`0` / 负数在每一档都是「不限时」**：以前 manifest 写 `timeout_seconds: 0` 会变成「立刻超时」
+  （`Duration::from_secs(0)` 直接传进 `collect` / `arm`），语义与另三档相反。
+- **旧键 `_timeout_seconds` 仍认**（`configured_timeout` 里先 `_timeout` 再它，命中一次 `log::warn`
+  提醒改名）；下个大版本删。
+- **wasm 补上了配置覆盖**：以前只能听 manifest 的，`install` 里现在读 `registry.tool_config`。
+  ⚠ wasm 没有「真·不限时」：`0` 落到 `NO_LIMIT` = 24h（epoch 是唯一能把一口气死循环的 guest
+  打死的手段，真不限时 = 永久占一个阻塞线程）；bin 工具的 `0` 是真不限（`collect(None)`，与 bash 同）。
+- **repl 补上 `_timeout`，缺省也从「不限时」改为 120s**（与 bash 同一个理由：无 tty 的解释器一旦卡在
+  `input()` / 死循环，整个回合就挂着）。要长跑就写 `timeout` 或 `_timeout`。
+- 删掉的东西：`Bash::DEFAULT_TIMEOUT_SECS` / `Bash::effective_timeout`（上升成模块级）、
+  `bintool::DEFAULT_TIMEOUT`（manifest 的超时改成 `Option<u64>` 原样带着，归一统一在 `effective_timeout`）。
+  文档同步：`docs/tool-contract.md` §2 / §7.4（顺手修了「宿主读 `_max_lines`」那句假的）、
+  `docs/repl-tool.md` §8、`README.md`、`MEMORY.md`。
+- 测试：`shell_timeout_falls_back_to_a_default`（四档 + 0/负数）、`timeout_config_key_accepts_the_legacy_name`
+  （别名与优先级）、`bintool::tests::config_timeout_overrides_the_manifest_and_keeps_the_old_key`
+  （真脚本：1s 预算盖掉 manifest 的 600s，两个键都验）。`cargo test --lib` **526 绿**、
+  `--features wasm` **536 绿**、`--features repl` **570 绿**。
+
 ## 2026-12-04（五）（`read` 也有兜底了：默认 2000 行 / 128 KiB）
 
 上一条给 `bash` 加了输出兜底，`read` 是同一类风险的另一半：读一个几十 MB 的日志 / 单行 dump，整份内容

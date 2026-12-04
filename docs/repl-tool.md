@@ -417,12 +417,14 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 
 - **工具白名单**：`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；`ToolRegistry::new` 加
   `.with_tool::<Repl>("repl")`。同步更新 `builtin_tool_names` 等固化名字的用例（§11）。
-- **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout`（秒，缺省不设；与 `bash` 一致）；
-  其余是私有参数（`[tools.repl]` 下划线注入，与 `[tools.bash]` 同款）：
+- **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout`（秒，`0` = 不限时；缺省与
+  `bash` 同一个数 = 120s，要长跑就写 `timeout` 或配 `_timeout`），其余是私有参数
+  （`[tools.repl]` 下划线注入，与 `[tools.bash]` 同款）：
 
   ```toml
   [tools.repl]
   _python = "python3"     # 解释器；开头 `~` 会展开成 $HOME（可指向 venv 里的 python）
+  _timeout = 600         # 缺省超时（秒，0 = 不限时）；不写就用 120s
   _max_lines = 200       # 输出行上限（超限只留开头 + 落盘全文）
   _max_bytes = 65536
   ```

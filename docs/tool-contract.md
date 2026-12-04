@@ -105,7 +105,7 @@
   "name": "disk_usage",            // 缺省 = 文件名主干；必须匹配 [A-Za-z0-9_-]{1,64}
   "description": "数一下目录里有多少个文件。",
   "parameters": { "type": "object", "properties": { … }, "required": [ … ] },  // 必须有（不接参数写 {}）
-  "timeout_seconds": 120           // 可选；`[tools.<name>] _timeout_seconds` 仍能覆盖（0 = 不限时）
+  "timeout_seconds": 120           // 可选；`[tools.<name>] _timeout` 仍能覆盖（0 = 不限时）
 }
 ```
 
@@ -276,7 +276,8 @@ L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）�
 `[tools.<name>]` 整张表原样进 `config`。原来那个 `_` 前缀是**argv 时代的产物**（argv 是扁平命名空间，
 模型参数与站点配置会撞）—— stdin 的 JSON 有天然命名空间，所以这层命名魔法不需要了。
 
-- 宿主自己从这张表读 `_timeout_seconds` / `_max_lines` 这类旋钮（不传进 `args`）；
+- 宿主自己从这张表读 `_timeout` 这类旋钮（不传进 `args`）；`_max_lines` / `_max_bytes` 是**内置工具**的
+  旋钮，动态工具的对应物是出参里的 `limits`（见 §8.2）；
 - `args` 里残留的 `_` 键会被宿主摘掉（内置工具还在用那条注入路，L1 工具别依赖它）。
 
 ### 7.5 环境

@@ -47,8 +47,11 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 pub struct Repl {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
     pub code: String,
-    /// 超时秒数（可选，无默认）
+    /// 超时秒数（可选；缺省 [`crate::tools::DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）
     pub timeout: Option<i64>,
+    /// 私有参数：缺省超时（`[tools.repl] _timeout`）；`0` = 不限时
+    #[schemars(skip)]
+    pub _timeout: Option<i64>,
     /// 私有参数：解释器（缺省 `[python] interpreter`，没配则 `python3` / Windows `python`；
     /// IPython 装在别的 venv 就指过去；开头的 `~` 会展开成 $HOME）
     #[schemars(skip)]
@@ -109,6 +112,7 @@ impl Tool for Repl {
         let Self {
             code,
             timeout,
+            _timeout,
             _python,
             _max_lines,
             _max_bytes,
@@ -132,10 +136,8 @@ impl Tool for Repl {
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
         let payload = json!({"code": code});
-        // 超时按秒给；`0` / 负数 = 不限时（与旧行为一致）
-        let deadline = timeout
-            .filter(|t| *t > 0)
-            .map(|t| Duration::from_secs(t as u64));
+        // 超时与 bash 同一套口径：调用参数 > `[tools.repl] _timeout` > 缺省；`0` / 负数 = 不限时。
+        let deadline = crate::tools::effective_timeout(timeout, _timeout, None);
         // 取消/超时都先 `SIGINT`：解释器能把 `KeyboardInterrupt` 变成一帧回执，状态保住。
         let interrupt = Interrupt {
             sig: SIGINT,
@@ -701,7 +703,7 @@ while True:
         let params = &spec["function"]["parameters"];
         assert_eq!(params["required"], json!(["code"]));
         assert!(params["properties"].get("timeout").is_some());
-        for hidden in ["_python", "_max_lines", "_max_bytes", "_driver"] {
+        for hidden in ["_python", "_timeout", "_max_lines", "_max_bytes", "_driver"] {
             assert!(
                 params["properties"].get(hidden).is_none(),
                 "私有参数不该进 schema: {hidden}"

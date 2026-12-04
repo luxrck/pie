@@ -41,6 +41,53 @@ pub(crate) const DYNAMIC_LIMITS: Limits = Limits {
     bytes: Some(128 * 1024),
 };
 
+/// 一次工具调用的**缺省超时**（秒）：调用方没给 `timeout`、配置也没写 `_timeout` 时用它。
+///
+/// 四个执行器（`bash` / `repl` / bin / wasm）**共用这一个数**，别再各写一份。
+///
+/// 为什么不再「不限时」：无 tty 的命令 / 解释器一旦卡在人身上（等输入、等密码），整个回合就永远
+/// 挂着，模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
+/// 要长跑就显式给：调用参数 `timeout` 或 `[tools.<name>] _timeout`（**`0` = 不限时**）。
+pub(crate) const DEFAULT_TIMEOUT_SECS: i64 = 120;
+
+/// 一次工具调用真正生效的超时（`None` = 不限时）。
+///
+/// 四档按优先级：调用参数（模型给的 `timeout`）> `[tools.<name>] _timeout` > 工具自报的
+/// `timeout_seconds`（bin 的 `--schema` / wasm 的 `manifest`）> [`DEFAULT_TIMEOUT_SECS`]。
+/// `0` / 负数在**每一档**都是「不限时」—— 同一个值在四处只有一个含义。
+pub(crate) fn effective_timeout(
+    param: Option<i64>,
+    configured: Option<i64>,
+    manifest: Option<u64>,
+) -> Option<std::time::Duration> {
+    // 前两档是人手写的秒数（负数历史上当「不限时」用）
+    if let Some(secs) = param.or(configured) {
+        return (secs > 0).then(|| std::time::Duration::from_secs(secs as u64));
+    }
+    match manifest {
+        Some(secs) => (secs > 0).then(|| std::time::Duration::from_secs(secs)),
+        None => Some(std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS as u64)),
+    }
+}
+
+/// 从 `[tools.<name>]` 里取超时（秒）：正式键是 `_timeout`，bin 工具用过的旧键
+/// `_timeout_seconds` 仍然认（命中时告警一次，下个大版本删）。
+pub(crate) fn configured_timeout(name: &str, config: &toml::Table) -> Option<i64> {
+    let read = |key: &str| config.get(key).and_then(toml::Value::as_integer);
+    if let Some(secs) = read("_timeout") {
+        return Some(secs);
+    }
+    let secs = read("_timeout_seconds")?;
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        crate::log::warn(format!(
+            "[warn] {name}: `[tools.{name}] _timeout_seconds` 已统一成 `_timeout`\
+             （旧键仍认，下个大版本删）"
+        ));
+    }
+    Some(secs)
+}
+
 /// 工具的正文：一段文本 + 「全文太长已落盘」时的指针。
 ///
 /// `content` 永远是**正文本身**（没落盘 = 全文；落盘 = 头段预览）。
@@ -2056,7 +2103,7 @@ impl Tool for Writ {
 pub struct Bash {
     /// Shell command to execute
     pub command: String,
-    /// Timeout in seconds（缺省 [`Bash::DEFAULT_TIMEOUT_SECS`]；`0` = 不限时）
+    /// Timeout in seconds（缺省 [`DEFAULT_TIMEOUT_SECS`]；`0` = 不限时）
     pub timeout: Option<i64>,
     /// 私有参数：由配置注入，不进 schema
     #[schemars(skip)]
@@ -2092,12 +2139,6 @@ impl Bash {
     #[cfg(not(unix))]
     const SHELL_FLAG: &'static str = "/C";
 
-    /// 缺省超时（秒）：没传 `timeout` 也没配 `[tools.bash] _timeout` 时用它。
-    ///
-    /// 为什么不再「不限时」：无 tty 的命令一旦卡在人身上（等输入、等密码），整个回合就永远挂着，
-    /// 模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
-    const DEFAULT_TIMEOUT_SECS: i64 = 120;
-
     /// 输出行数的**兜底上限**：`[tools.bash] _max_lines` 没配时用它。
     ///
     /// 行数取 [`DYNAMIC_LIMITS`] 的一半（2000 → 1000）：动态工具重跑一次未必便宜，bash 的命令
@@ -2116,21 +2157,6 @@ impl Bash {
     /// 单行超长也受限（[`head_prefix`] 会从行内切到预算处，退到字符边界），所以一条几百 KB 的
     /// 长行不会整行塞进 tool 消息 —— 兜底对「一次性 dump 成一行」和「几万行」一样有效。
     const DEFAULT_MAX_BYTES: i64 = 128 * 1024;
-
-    /// 实际生效的超时：调用参数 > `[tools.bash] _timeout` > [`Self::DEFAULT_TIMEOUT_SECS`]；
-    /// **显式 `0` / 负数 = 不限时**（只有真需要长跑的调用方会这么写）。
-    fn effective_timeout(
-        timeout: Option<i64>,
-        default: Option<i64>,
-    ) -> Option<std::time::Duration> {
-        match timeout.or(default) {
-            Some(t) if t > 0 => Some(std::time::Duration::from_secs(t as u64)),
-            Some(_) => None,
-            None => Some(std::time::Duration::from_secs(
-                Self::DEFAULT_TIMEOUT_SECS as u64,
-            )),
-        }
-    }
 }
 
 /// 起子进程时给它的**终端形态**。
@@ -2459,7 +2485,7 @@ impl Tool for Bash {
         // 收输出 + 超时 + 取消：三态都保留已读输出（超时/取消时它往往是唯一的线索）。
         // 超时的来源：调用参数 > `[tools.bash] _timeout` > 默认值；**显式 0 = 不限时**。
         // `kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`] 一处。
-        let limit = Bash::effective_timeout(timeout, _timeout);
+        let limit = effective_timeout(timeout, _timeout, None);
         let ended = match collect(child, limit, ctx.cancel.clone()).await {
             Ok(ended) => ended,
             Err(e) => return err(format!("等待子进程失败: {e}")),
@@ -2686,8 +2712,8 @@ impl Registry {
     /// 某个工具的 `[tools.<name>]` 配置表（没有就是空表）。
     ///
     /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
-    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `_timeout_seconds`
-    /// 这类旋钮。
+    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `_timeout`
+    /// （旧名 `_timeout_seconds` 仍认，见 [`configured_timeout`]）这类旋钮。
     pub fn tool_config(&self, name: &str) -> toml::Table {
         self.defaults.get(name).cloned().unwrap_or_default()
     }
@@ -4406,23 +4432,52 @@ mod tests {
         assert_eq!(tty.status, Status::Failed, "{}", tty.to_text());
     }
 
-    /// 超时优先级：调用参数 > 配置默认 > 内置缺省；**显式 0 = 不限时**。
+    /// 超时优先级（四个执行器共用一份）：调用参数 > `[tools.<name>] _timeout` > manifest 的
+    /// `timeout_seconds` > 缺省；**显式 0 / 负数 = 不限时**（每一档都同义）。
     #[test]
     fn shell_timeout_falls_back_to_a_default() {
         let d = |secs: u64| Some(std::time::Duration::from_secs(secs));
         // 都没给 → 内置缺省（不再“不限时”，否则卡在人身上就永远挂着）
         assert_eq!(
-            Bash::effective_timeout(None, None),
-            d(Bash::DEFAULT_TIMEOUT_SECS as u64)
+            effective_timeout(None, None, None),
+            d(DEFAULT_TIMEOUT_SECS as u64)
         );
         // 调用参数优先于配置默认
-        assert_eq!(Bash::effective_timeout(Some(5), Some(30)), d(5));
+        assert_eq!(effective_timeout(Some(5), Some(30), None), d(5));
         // 只有配置默认
-        assert_eq!(Bash::effective_timeout(None, Some(30)), d(30));
-        // 显式 0 / 负数 = 不限时（调用参数与配置同义）
-        assert_eq!(Bash::effective_timeout(Some(0), Some(30)), None);
-        assert_eq!(Bash::effective_timeout(None, Some(0)), None);
-        assert_eq!(Bash::effective_timeout(Some(-1), None), None);
+        assert_eq!(effective_timeout(None, Some(30), None), d(30));
+        // bin / wasm：配置优先于工具自报的 `timeout_seconds`；都没有才落到缺省
+        assert_eq!(effective_timeout(None, None, Some(7)), d(7));
+        assert_eq!(effective_timeout(None, Some(30), Some(7)), d(30));
+        // 显式 0 / 负数 = 不限时（四档同义：参数、配置、manifest 都是）
+        assert_eq!(effective_timeout(Some(0), Some(30), None), None);
+        assert_eq!(effective_timeout(None, Some(0), None), None);
+        assert_eq!(effective_timeout(Some(-1), None, None), None);
+        assert_eq!(effective_timeout(None, None, Some(0)), None);
+    }
+
+    /// 配置键统一成 `_timeout`：旧名 `_timeout_seconds`（bin 工具用过）仍认，两个都写时新的赢。
+    #[test]
+    fn timeout_config_key_accepts_the_legacy_name() {
+        let table = |pairs: &[(&str, i64)]| -> toml::Table {
+            let mut t = toml::Table::new();
+            for (k, v) in pairs {
+                t.insert((*k).to_string(), toml::Value::Integer(*v));
+            }
+            t
+        };
+        assert_eq!(configured_timeout("x", &toml::Table::new()), None);
+        assert_eq!(configured_timeout("x", &table(&[("_timeout", 5)])), Some(5));
+        assert_eq!(
+            configured_timeout("x", &table(&[("_timeout_seconds", 7)])),
+            Some(7),
+            "旧键仍认"
+        );
+        assert_eq!(
+            configured_timeout("x", &table(&[("_timeout", 5), ("_timeout_seconds", 7)])),
+            Some(5),
+            "两个都写时正式键赢"
+        );
     }
 
     /// **只有「失败且没输出」才补 `status` 头**（有输出时原因已在正文里）。
@@ -4565,6 +4620,9 @@ mod tests {
     /// 默认 1000 行 / 128 KiB，两个旋钮各自生效；显式 `0` 仍是「正文空、全文落盘」。
     #[tokio::test]
     async fn bash_has_a_default_output_budget() {
+        // 子 shell 会**继承进程 cwd**，而 `/cd` 类用例会把进程 cwd 改到随后被删的目录
+        // （并发的 spawn 用例就报 `getcwd: cannot access parent directories`，见 `cwd_guard`）
+        let _cwd = crate::config::cwd_guard();
         let reg = builtin();
 
         // 行数：1001 行超了 1000 行的兜底 → 只留前 1000 行 + 落盘

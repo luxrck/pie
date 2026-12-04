@@ -941,7 +941,9 @@ pub struct WasmTool {
     pub description: String,
     pub parameters: Value,
     pub path: PathBuf,
-    pub timeout: Duration,
+    /// 自报的 `timeout_seconds`（`0` = 不限时）；真正生效的由
+    /// [`crate::tools::effective_timeout`] 算（`[tools.<name>] _timeout` 会盖掉它）。
+    pub timeout_seconds: Option<u64>,
 }
 
 /// `manifest` 的**信封**（单条工具的形状见 [`crate::bintool::Schema`]，两边共用）。
@@ -963,6 +965,10 @@ struct Envelope {
 /// `manifest` 探针的上限：**跑在启动路径上**，一个卡住的组件不能把 pie 拖死
 /// （与 bin 工具的 `--schema` 探测同一档，只是 wasm 实例化比起进程便宜，所以更短）。
 const MANIFEST_LIMIT: Duration = Duration::from_secs(2);
+
+/// `_timeout = 0`（不限时）在 wasm 上落到的预算：epoch 是唯一能把一口气死循环的 guest 打死的
+/// 手段（真不限时 = 永久占住一个阻塞线程），所以给一个「等价于不限时」的有限值。
+const NO_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// 把 `manifest` 的文本编成若干条工具定义（包在 [`WasmTool::load_all`] 里的纯函数：
 /// 探针要一个真组件，而“信封怎么解”值得单独测试）。
@@ -1000,7 +1006,7 @@ fn parse_manifest(path: &Path, text: &str) -> Result<Vec<WasmTool>, String> {
             description: spec.description,
             parameters: spec.parameters,
             path: path.to_path_buf(),
-            timeout: spec.timeout,
+            timeout_seconds: spec.timeout_seconds,
         });
     }
     Ok(out)
@@ -1030,9 +1036,8 @@ impl WasmTool {
     }
 
     /// 装载成一个 `CallFn`（每次调用：新 `Store` → 调 `run` → 丢）。
-    fn call_fn(&self) -> CallFn {
+    fn call_fn(&self, limit: Duration) -> CallFn {
         let path = self.path.clone();
-        let limit = self.timeout;
         std::sync::Arc::new(move |args: Value, ctx: Ctx| {
             let path = path.clone();
             Box::pin(async move {
@@ -1054,11 +1059,21 @@ impl WasmTool {
         if registry.names().contains(&self.name.as_str()) {
             return Err(format!("工具已存在: {}（wasm 扩展被跳过）", self.name));
         }
+        // 超时：`[tools.<name>] _timeout`（旧名 `_timeout_seconds` 仍认）> 自报的
+        // `timeout_seconds` > 缺省（与 bin 工具同一套解析）。
+        let limit = crate::tools::effective_timeout(
+            None,
+            crate::tools::configured_timeout(&self.name, &registry.tool_config(&self.name)),
+            self.timeout_seconds,
+        );
+        // wasm 没有「真·不限时」：epoch 是唯一能把一口气死循环的 guest 打死的手段（把它放跑 =
+        // 占死一个阻塞线程），所以 `0` 落到一个很长的有限预算。
+        let limit = limit.unwrap_or(NO_LIMIT);
         Ok(registry.with_dynamic(
             &self.name,
             &self.description,
             self.parameters.clone(),
-            self.call_fn(),
+            self.call_fn(limit),
         ))
     }
 }
@@ -1124,12 +1139,11 @@ mod tests {
         let tools = parse_manifest(path, ok).expect("两条该都解出来");
         assert_eq!(tools.len(), 2, "tools 几条就几条：{tools:?}");
         assert_eq!(tools[0].name, "a");
-        assert_eq!(tools[0].timeout, std::time::Duration::from_secs(7));
+        assert_eq!(tools[0].timeout_seconds, Some(7));
         assert_eq!(tools[1].name, "two_tools", "没写 name → 文件名主干");
         assert_eq!(
-            tools[1].timeout,
-            crate::bintool::DEFAULT_TIMEOUT,
-            "没写 timeout_seconds → 默认"
+            tools[1].timeout_seconds, None,
+            "没写 timeout_seconds → 走缺省"
         );
 
         // ② 缺 `parameters`：不降级成 `{}`（那会让模型看不见参数），整份拒掉
