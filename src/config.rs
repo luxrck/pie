@@ -656,8 +656,24 @@ pub struct SetupReport {
 ///   - [`name_of`]：**路径 → 文件名主干**（= id，如 `file-<hash>` / `chat-20261031-103045_123456`）；
 ///   - [`hash_of`]：**路径 → hash 段**（主干里最后一段，metadata 只想要 hash 时用）。
 pub fn hash_id(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = content_hasher();
     hasher.update(data);
+    finish_hash(hasher)
+}
+
+/// 流式哈希的句柄（[`content_hasher`] 产出，[`finish_hash`] 收）。
+pub type Hasher = Sha256;
+
+/// 流式版的 [`hash_id`] 第一半：边读边 `update`，最后交给 [`finish_hash`]。
+///
+/// 给「一次调用不能把文件整份读进内存」的地方用（`read` 扫大文件时要把整份字节喂进同一个
+/// hash，但只留窗口里的行）。
+pub fn content_hasher() -> Hasher {
+    Sha256::new()
+}
+
+/// 流式版的 [`hash_id`] 第二半：**截断规则只在这里一处**（`hash_id` 自己也走它）。
+pub fn finish_hash(hasher: Hasher) -> String {
     hex::encode(hasher.finalize())[..16].to_string()
 }
 

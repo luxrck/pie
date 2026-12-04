@@ -2,6 +2,31 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（`read` 改流式（内存 O(窗口)）；`edit` 修 CRLF / BOM）
+
+用户点了 review 出来的三件事里的两件（第三件——原子写——只记录不做，见文末）。参照实现是 `../pi`。
+
+- **`read` 不再把整份文件读进内存**（`TextScan`，`src/tools.rs`）：逐块读 64 KiB，**只留窗口里的行**、
+  边扫边数行数（`total` 仍精确）、顺手把整份字节喂进 sha256（`edit` 的快照用它判断"文件变没变"）。
+  - 内存 = O(窗口)；任何一行都不整行驻留（窗口外的行只计字节/行数；超预算的行切出前 `max_bytes`
+    字节后跳过）；UTF-8 增量校验（跨块被劈开的多字节字符留到下一块），口径与 `read_to_string` 一致。
+  - `total` 保持精确 = 扫到 EOF，这是刻意取舍（与 pi 的 `selectLinesFromStream` 一样）。
+  - 对拍：`read_streaming_matches_the_whole_file_algorithm`（14 种内容形状 × 5 组 offset/limit/预算，
+    与"整份进内存"的旧算法比 `total` / 行区间 / 行内切 / 整份 hash）+ `read_survives_a_multibyte_char_split_across_chunks`。
+- **`edit` 修 CRLF 与 BOM**（真 bug）：
+  - 现象：`read` 用 `lines()` 显示，CRLF 在模型眼里就是 LF，模型照抄的 `oldText` 里只有 `\n` ——
+    而 `edit` 拿它去匹配**带 `\r\n` 的原文** → **跨行锚点在 CRLF 文件上 100% 找不到**，报错里贴的 diff
+    还两行看起来一模一样。而我们自己的工具描述正在教模型「多带几行上下文」。
+  - 现在：匹配一律在**LF 归一化文本**上做；写回时 `splice_text` 把偏移映回原文、`new` 里的 `\n` 换成
+    **匹配处那一行自己的**行尾 —— 没动到的行保持原样，混行尾文件不会被洗成全 LF。
+  - BOM：匹配前剥掉（模型看不见它，也就抄不出来）、写回时原样加回 —— 第一行终于能改。
+  - 什么都没匹配上时，CRLF 文件会多一句「按 LF 写 `oldText` 就行，写回会保留行尾」。
+  - 测试：`edit_matches_lf_anchors_in_a_crlf_file_and_keeps_crlf`、`edit_keeps_the_bom_and_can_touch_the_first_line`。
+- **没做（记录）**：`edit` / `writ` 仍是 `std::fs::write`（就地截断重写，写到一半崩就留半截文件）。
+  方案已定：同目录临时件 + `sync_all` + `rename`；跨进程并行写只有"rename 前重读比对"（CAS）能兜住，
+  `flock`/原子写都不解决丢更新。记在 `MEMORY.md` 的待办里。
+- `cargo test --lib` **533 绿** / `--features wasm` **543** / `--features repl` **577**；fmt 干净、clippy 无新增。
+
 ## 2026-12-04（五）（`[tui] histsize`：输入历史上限可配，默认 65536）
 
 用户点名：「给 `[tui]` 加一个 histsize，默认值为 65536」。

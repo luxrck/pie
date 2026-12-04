@@ -116,6 +116,14 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 实现**直接写在 `impl Tool` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
   只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
   模块级只留 `head_prefix` / `tail_lines` / `format_*` 这类被多个工具共用的小事（头区的渲染/解析住 `header.rs`，不在这里）。
+- **`read` 是流式扫的**（`TextScan`，2026-12-04）：逐块读 64 KiB，只留窗口里的行、边扫边数行数
+  （`total` 精确）并顺手算整文件 hash（快照用）—— **内存 O(窗口)**，不随文件大小涨。任何一行都不
+  整行驻留：窗口外的行只计数，超预算的行切出前 `max_bytes` 字节就跳过。UTF-8 增量校验，口径与
+  `read_to_string` 一致（任何一处非法 → 「二进制文件」）。⚠ 别改回 `read_to_string` + `lines()`。
+- **`edit` 在 LF 归一化文本上匹配、写回时还原行尾**（2026-12-04）：`read` 用 `lines()` 显示，
+  CRLF 在模型眼里就是 LF，它照抄的 `oldText` 只有 `\n` → 不归一化的话「跨行 oldText」在 CRLF 文件上
+  必然找不到。BOM 也先剥掉（模型看不见它）、写回时原样加回。`splice_text` 里 `new` 的 `\n` 换成
+  **匹配处那一行自己的**行尾，没动到的行保持原样（混行尾文件不会被洗成全 LF）。
 - **`Registry` 里的一条 = 一个工具**（`ToolDef`：名字 / 描述 / schema / 调用体），**不再叫 `Plugin`**
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
   **没有折进 `ToolDef`**：`with_owner` 有「只声明归属、工具根本没注册」的合法用法

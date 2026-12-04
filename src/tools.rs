@@ -509,9 +509,9 @@ struct ReadMark {
 struct ReadSnapshots(std::sync::Mutex<HashMap<PathBuf, ReadMark>>);
 
 impl ReadSnapshots {
-    /// 记一笔：`content` 是**整文件**内容，`lines` 是这次实际读到的行区间。
-    fn record(&self, path: &Path, content: &str, lines: (usize, usize)) {
-        let hash = crate::config::hash_id(content.as_bytes());
+    /// 记一笔：`hash` 是**整文件**内容的 id（流式算的，见 [`TextScan`]），`lines` 是这次实际
+    /// 读到的行区间。
+    fn record(&self, path: &Path, hash: String, lines: (usize, usize)) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mark = map.entry(snapshot_key(path)).or_insert_with(|| ReadMark {
             hash: hash.clone(),
@@ -962,6 +962,226 @@ impl Read {
     const DEFAULT_MAX_BYTES: usize = 128 * 1024;
 }
 
+/// 一次流式扫的结果。
+struct Scan {
+    total: usize,
+    /// 窗口里的行（已剥掉行尾 `\r` / `\n`）
+    lines: Vec<String>,
+    /// 首行超预算时：`(正文留了几个字节, 这一行本身多少字节)`
+    cut: Option<(usize, usize)>,
+    /// 整文件内容的 id（流式算的，与 `config::hash_id(全文)` 逐字相同）
+    hash: String,
+}
+
+/// 流式按行扫一个文件：**内存 O(窗口)**，不是 O(文件)。
+///
+/// `read` 只要三样东西：从第 `start` 行起的若干行正文、`total` 行数、整文件内容的 hash
+/// （`edit` 靠它判断「文件在我读完之后变没变」）。`read_to_string` + `lines()` 会为了这三样把
+/// 整份文件拉进内存（一个 500 MB 的日志也一样，还要再叠一份行索引），所以这里逐块读 64 KiB
+/// 缓冲区，边扫边分三件事：
+///
+/// - **窗口外**的行只数字节/行数，一个字节都不留；
+/// - **窗口内**整行装得下就整行留；第一行就超预算时按字符边界切出前 `max_bytes` 字节（与
+///   `read` 的「行内切」语义一致），之后不再留行 —— 但**仍然扫到 EOF**（`total` 要精确、
+///   hash 要覆盖整份）；
+/// - 任何一行都**不会整行驻留**：超长行最多存 `max_bytes + 4` 字节（切点一定在预算内）。
+///
+/// UTF-8 也在这里增量校验（与 `read_to_string` 同口径：任何一处非法 → 整份当二进制）。
+/// `total` 保持**精确**是刻意的：多扫一遍顺序 I/O 换掉「整份驻留」，也是 `../pi`
+/// （`selectLinesFromStream`）的同一个取舍。
+struct TextScan {
+    file: std::fs::File,
+    start: usize,
+    max_lines: usize,
+    max_bytes: usize,
+    /// 下一行的 0 起下标
+    index: usize,
+    lines: Vec<String>,
+    /// 已留行的字节数（每行算 `len + 1`，与旧口径一致）
+    kept: usize,
+    /// 窗口已满：后面只数行 / 算 hash
+    full: bool,
+    cut: Option<(usize, usize)>,
+    /// 当前行（只在可能进窗口时装；最多 `max_bytes + 4` 字节）
+    line: Vec<u8>,
+    /// 当前行累计字节数（含 `\r`，不含 `\n`）
+    line_bytes: usize,
+    /// 当前行最后一个字节（判行尾 `\r` 用；不装的时候也得知道）
+    last: Option<u8>,
+    /// 这一行要不要装
+    store: bool,
+    /// 增量 UTF-8 校验的尾巴：上一块尾部被切断的多字节字符
+    tail: Vec<u8>,
+    hasher: crate::config::Hasher,
+}
+
+impl TextScan {
+    /// 打开并扫完。`Ok(None)` = 不是合法 UTF-8（调用方按「二进制文件」回）。
+    fn open(
+        path: &Path,
+        start: usize,
+        max_lines: usize,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<Scan>> {
+        let mut scan = Self {
+            file: std::fs::File::open(path)?,
+            start,
+            max_lines,
+            max_bytes,
+            index: 0,
+            lines: Vec::new(),
+            kept: 0,
+            full: max_lines == 0,
+            cut: None,
+            line: Vec::new(),
+            line_bytes: 0,
+            last: None,
+            store: false,
+            tail: Vec::new(),
+            hasher: crate::config::content_hasher(),
+        };
+        scan.store = scan.want_line();
+        scan.run()
+    }
+
+    /// 当前这一行要不要装进缓冲（窗口内、窗口还没满）。
+    fn want_line(&self) -> bool {
+        !self.full
+            && self.cut.is_none()
+            && self.index >= self.start
+            && self.lines.len() < self.max_lines
+    }
+
+    fn run(mut self) -> std::io::Result<Option<Scan>> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut self.file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            if !self.check_utf8(chunk) {
+                return Ok(None);
+            }
+            sha2::Digest::update(&mut self.hasher, chunk);
+            self.feed(chunk);
+        }
+        // 尾部还挂着半截多字节字符 = 非法 UTF-8（`read_to_string` 同样会失败）
+        if !self.tail.is_empty() {
+            return Ok(None);
+        }
+        // 最后一行没有 `\n` 收尾：还没结算
+        if self.line_bytes > 0 {
+            self.finish_line(false);
+        }
+        Ok(Some(Scan {
+            total: self.index,
+            lines: self.lines,
+            cut: self.cut,
+            hash: crate::config::finish_hash(self.hasher),
+        }))
+    }
+
+    /// 增量 UTF-8 校验：上一块尾部被切断的多字节字符留到下一块一起验。
+    fn check_utf8(&mut self, chunk: &[u8]) -> bool {
+        let joined;
+        let bytes: &[u8] = if self.tail.is_empty() {
+            chunk
+        } else {
+            joined = [self.tail.as_slice(), chunk].concat();
+            &joined
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(_) => {
+                self.tail.clear();
+                true
+            }
+            // `error_len() == None` = 只是尾部不完整（多字节字符被块边界切开）→ 留到下一块
+            Err(e) if e.error_len().is_none() => {
+                self.tail.clear();
+                self.tail.extend_from_slice(&bytes[e.valid_up_to()..]);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 一块字节 → 一行行（末段可能没结束，留给下一块）。
+    fn feed(&mut self, chunk: &[u8]) {
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            match chunk[pos..].iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    let at = pos + i;
+                    self.seg(&chunk[pos..at], true);
+                    pos = at + 1;
+                }
+                None => {
+                    self.seg(&chunk[pos..], false);
+                    pos = chunk.len();
+                }
+            }
+        }
+    }
+
+    /// 喂一段（同一行内的连续字节）；`terminated` = 这一段的末字节是 `\n`。
+    fn seg(&mut self, seg: &[u8], terminated: bool) {
+        self.line_bytes += seg.len();
+        if let Some(&b) = seg.last() {
+            self.last = Some(b);
+        }
+        if self.store && !seg.is_empty() {
+            // 只装到 `max_bytes + 4`：切点一定落在预算以内，再多也用不上
+            let cap = self.max_bytes.saturating_add(4);
+            if self.line.len() < cap {
+                let room = cap - self.line.len();
+                let take = room.min(seg.len());
+                self.line.extend_from_slice(&seg[..take]);
+            }
+        }
+        if terminated {
+            self.finish_line(true);
+        }
+    }
+
+    /// 一行结束：决定留不留、留多少，然后清掉行状态。
+    fn finish_line(&mut self, terminated: bool) {
+        // 行尾 `\r`：与 `str::lines()` 一致 —— **只有被 `\n` 终止的**才剥（EOF 的最后一行不剥）
+        let strip_cr = terminated && self.line_bytes > 0 && self.last == Some(b'\r');
+        let len = self.line_bytes - usize::from(strip_cr);
+        if self.store && self.kept + len < self.max_bytes {
+            let text = self.decode(len);
+            self.lines.push(text);
+            self.kept += len + 1;
+        } else if self.store && self.lines.is_empty() {
+            // 第一行本身就超预算 → 行内切到预算处（退到字符边界）
+            let text = self.decode(self.max_bytes.min(len));
+            self.cut = Some((text.len(), len));
+            self.lines.push(text);
+            self.full = true;
+        } else if self.store {
+            self.full = true; // 装不下且已经有行了：到此为止（后面只数行 / 算 hash）
+        }
+        if self.lines.len() >= self.max_lines {
+            self.full = true;
+        }
+        self.index += 1;
+        self.line.clear();
+        self.line_bytes = 0;
+        self.last = None;
+        self.store = self.want_line();
+    }
+
+    /// 取当前行的前 `upto` 字节（整份已验过 UTF-8，这里只需退回字符边界）。
+    fn decode(&self, upto: usize) -> String {
+        let bytes = &self.line[..upto.min(self.line.len())];
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+        }
+    }
+}
+
 impl Tool for Read {
     async fn call(self, ctx: Ctx) -> ToolResult {
         // 嗅探只需文件开头这一小段（魔数 + 文件头里的尺寸，不解码全图）
@@ -1136,28 +1356,7 @@ impl Tool for Read {
             });
         }
 
-        let content = match std::fs::read_to_string(p) {
-            Ok(c) => c,
-            Err(_) => {
-                let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-                return Ok(ToolOutput {
-                    headers: vec![("bytes".into(), json!(size))],
-                    body: ToolBody {
-                        content: "二进制文件，无法按文本读取".to_string(),
-                        spill: None,
-                    },
-                    attachments: Vec::new(),
-                    status: Status::Success,
-                });
-            }
-        };
-        let lines: Vec<&str> = content.lines().collect();
-        let total = lines.len();
-        if let Some(o) = offset
-            && (o == 0 || o > total)
-        {
-            return err(format!("offset 无效: {o}（文件共 {total} 行）"));
-        }
+        // 参数校验（与 `total` 无关的那几条先做，别为一个必错的调用把整份文件扫一遍）
         if let Some(l) = limit
             && l == 0
         {
@@ -1171,63 +1370,62 @@ impl Tool for Read {
             }
         }
         // 兜底：配置没配就取默认（`0` 已被上面拒掉，所以这里只会是 `None`）
-        let _max_lines = Some(_max_lines.unwrap_or(Self::DEFAULT_MAX_LINES));
-        let _max_bytes = Some(_max_bytes.unwrap_or(Self::DEFAULT_MAX_BYTES));
+        let _max_lines = _max_lines.unwrap_or(Self::DEFAULT_MAX_LINES);
+        let _max_bytes = _max_bytes.unwrap_or(Self::DEFAULT_MAX_BYTES);
         let start = offset.unwrap_or(1).saturating_sub(1);
+
+        // 文本：**流式按行扫**（见 [`TextScan`]）——内存只跟窗口走，不跟文件大小走。
+        // 非 UTF-8 / 打不开一律按「二进制文件」回（与以前 `read_to_string` 的口径一致）。
+        let scanned = match TextScan::open(
+            p,
+            start,
+            _max_lines.min(limit.unwrap_or(usize::MAX)),
+            _max_bytes,
+        ) {
+            Ok(Some(scan)) => scan,
+            Ok(None) => {
+                let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+                return Ok(ToolOutput {
+                    headers: vec![("bytes".into(), json!(size))],
+                    body: ToolBody {
+                        content: "二进制文件，无法按文本读取".to_string(),
+                        spill: None,
+                    },
+                    attachments: Vec::new(),
+                    status: Status::Success,
+                });
+            }
+            Err(e) => return err(format!("无法读取 {path}: {e}")),
+        };
+        let total = scanned.total;
+        if let Some(o) = offset
+            && (o == 0 || o > total)
+        {
+            return err(format!("offset 无效: {o}（文件共 {total} 行）"));
+        }
         let mut want = total - start;
         if let Some(l) = limit {
             want = want.min(l);
         }
-        // 字节预算：先按**整行**装（`lines()` 已经把换行去掉，磁盘上每行还多占 1 字节，所以是 len+1）；
-        // 一行都装不下（单行超长：minified js/json、一整段 base64）就退成**行内切**—— 不能因为
-        // 「至少留一行」就把几百 KB 的一条长行整行给出去（它会跟着每个请求重发，网关卡在请求体大小上）。
-        // 切点退到字符边界：按字节切中文 / emoji 会得到非法 UTF-8。
-        let mut cap = want;
-        let mut cut: Option<usize> = None; // `Some(end)` = 只给这一行的前 `end` 字节
-        if let Some(m) = _max_lines {
-            cap = cap.min(m);
-        }
-        if let Some(m) = _max_bytes {
-            let mut whole = 0usize;
-            let mut sz = 0usize;
-            for line in lines.iter().skip(start) {
-                if sz + line.len() + 1 > m {
-                    break;
-                }
-                sz += line.len() + 1;
-                whole += 1;
-            }
-            if whole == 0 && start < total {
-                let line = lines[start];
-                let mut end = m.min(line.len());
-                while end > 0 && !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                cut = Some(end);
-                whole = 1;
-            }
-            cap = cap.min(whole);
-        }
-        let picked = &lines[start..(start + cap).min(lines.len())];
-        // 记一笔快照（**整文件**内容 + 这次读到的行区间）：`edit` 靠它区分「抄错了 / 手里那份是旧的 /
-        // 压根没读过这一段」
+        let picked = scanned.lines;
+        // 记一笔快照（**整文件** hash + 这次读到的行区间）：`edit` 靠它区分「抄错了 / 手里那份
+        // 是旧的 / 压根没读过这一段」。hash 是扫的时候顺手算的，不额外过一遍文件。
         ctx.state.get_or_init(ReadSnapshots::default).record(
             p,
-            &content,
+            scanned.hash,
             (start + 1, start + picked.len()),
         );
         let omitted = want - picked.len();
 
         let mut body = picked.join("\n");
-        if let Some(end) = cut {
+        if let Some((end, full_line)) = scanned.cut {
             // 半行**必须说出来**：不说模型会当这一行就这么长（还会照抄进 `edit` 的 oldText）。
             // 行区间已经算作读过，`next` 跳过这一行的剩下部分。
-            body.truncate(end);
             body.push_str(&format!(
                 "\n…（第 {} 行共 {} 字节，超过单次读取的字节上限，只显示前 {end} 字节；\
                  整行请用 bash 的 `head -c` / `cut -c` 取）",
                 start + 1,
-                lines[start].len(),
+                full_line,
             ));
         }
         let mut headers = Header::new();
@@ -1249,6 +1447,105 @@ impl Tool for Read {
             attachments: Vec::new(),
             status: Status::Success,
         })
+    }
+}
+
+/// 剥 UTF-8 BOM：返回 `(BOM, 剩下的正文)`。
+///
+/// 模型看不见 BOM，照抄下来的 `oldText` 也不会带它 —— 所以 `edit` 匹配前必须剥掉，写回时原样加回
+/// （否则整个文件的第一行永远改不动）。
+fn split_bom(s: &str) -> (&str, &str) {
+    match s.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", s),
+    }
+}
+
+/// CRLF → LF（只折 `\r\n`；孤立 `\r` 是另一种历史行尾，原样留着）。
+///
+/// 为什么要折：`read` 用 `lines()` 显示，`\r\n` 在模型眼里就是 `\n`，它照抄的 `oldText` 里只有
+/// `\n` —— 不折的话「跨行的 oldText」在 CRLF 文件上**必然找不到**。写回时靠 [`splice_text`] 还
+/// 原每一行自己的行尾。
+fn normalize_to_lf(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains("\r\n") {
+        std::borrow::Cow::Owned(s.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// 把替换（**LF 坐标**）拼回原文。
+///
+/// 没有 `\r` 的文件走逐字节直拼（与以前逐字一致）；含 `\r` 的（CRLF / 混行尾）先把偏移映回原文、
+/// 再把 `new` 里的 `\n` 换成**匹配处那一行自己的**行尾 —— 没动到的行保持原样，不会把整个文件的
+/// CRLF 悄悄洗成 LF。
+fn splice_text(original: &str, replacements: &[(usize, usize, String)], order: &[usize]) -> String {
+    if !original.contains('\r') {
+        let mut out = String::with_capacity(original.len());
+        let mut pos = 0usize;
+        for &k in order {
+            let (start, end, new) = &replacements[k];
+            out.push_str(&original[pos..*start]);
+            out.push_str(new);
+            pos = *end;
+        }
+        out.push_str(&original[pos..]);
+        return out;
+    }
+    // 归一化坐标 p → 原文坐标：它前面的每个 CRLF 在归一化里都少 1 字节
+    let crlf: Vec<usize> = original.match_indices("\r\n").map(|(i, _)| i).collect();
+    let to_original = |p: usize| -> usize {
+        let before = crlf
+            .iter()
+            .enumerate()
+            .take_while(|&(k, off)| off - k < p)
+            .count();
+        p + before
+    };
+    let mut out = String::with_capacity(original.len());
+    let mut pos = 0usize;
+    let mut ends_with_cr = false;
+    let push = |out: &mut String, part: &str, ends_with_cr: &mut bool| {
+        if part.is_empty() {
+            return;
+        }
+        // 接缝：上段以孤立的 `\r` 结尾、下段以 `\n` 开头时插一个 `\n`，否则两者并成 CRLF
+        // （等于把一个 CR 行尾悄悄改成了 CRLF）。
+        if *ends_with_cr && part.starts_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(part);
+        *ends_with_cr = part.ends_with('\r');
+    };
+    for &k in order {
+        let (start, end, new) = &replacements[k];
+        let start = to_original(*start);
+        let end = to_original(*end);
+        push(&mut out, &original[pos..start], &mut ends_with_cr);
+        let text = match line_ending_at(original, start) {
+            "\n" => new.clone(),
+            ending => new.replace('\n', ending),
+        };
+        push(&mut out, &text, &mut ends_with_cr);
+        pos = end;
+    }
+    push(&mut out, &original[pos..], &mut ends_with_cr);
+    out
+}
+
+/// `offset` 所在那一行的行尾（`\r\n` / `\n`）；最后一行没终止就跟上一行的行尾。
+fn line_ending_at(s: &str, offset: usize) -> &'static str {
+    match s[offset..].find('\n') {
+        Some(i) => {
+            let bytes = s.as_bytes();
+            if i > 0 && bytes[offset + i - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+        None if s[..offset].contains("\r\n") => "\r\n",
+        None => "\n",
     }
 }
 
@@ -1699,10 +1996,16 @@ impl Tool for Edit {
         if !p.exists() {
             return err(format!("文件不存在: {path}"));
         }
-        let content = match std::fs::read_to_string(p) {
+        let raw = match std::fs::read_to_string(p) {
             Ok(c) => c,
             Err(e) => return err(format!("无法读取 {path}: {e}")),
         };
+        // BOM：模型看不见它（`read` 输出里也不会带上一个能照抄的字符）→ 匹配前剥掉、写回时原样加回。
+        let (bom, raw_body) = split_bom(&raw);
+        // CRLF：`read` 用 `lines()` 显示，`\r\n` 在模型眼里就是 `\n`（它照抄的 `oldText` 只有 `\n`）。
+        // 所以**匹配一律在 LF 文本上做**，写回时按「每一行自己的行尾」还原（见 [`splice_text`]）。
+        let normalized = normalize_to_lf(raw_body);
+        let content: &str = &normalized;
         if edits.is_empty() {
             return err("edits 不能为空");
         }
@@ -1871,7 +2174,7 @@ impl Tool for Edit {
                 };
                 let mut hits = Vec::new();
                 let mut failure = None;
-                for caps in re.captures_iter(content.as_str()) {
+                for caps in re.captures_iter(content) {
                     let caps = match caps {
                         Ok(c) => c,
                         Err(err) => {
@@ -1939,7 +2242,7 @@ impl Tool for Edit {
                 // 诊断 2：只差空白 / 缩进 / 换行（两边都去掉所有空白再比）
                 let norm =
                     |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
-                let (old_norm, content_norm) = (norm(old), norm(&content));
+                let (old_norm, content_norm) = (norm(old), norm(content));
                 if !old_norm.is_empty() && content_norm.contains(&old_norm) {
                     msg.push(
                         "    提示：忽略空白/换行后能匹配上 → 多半是缩进或空行与原文不完全一致（请从刚读到的内容里整段复制）。"
@@ -1947,7 +2250,7 @@ impl Tool for Edit {
                     );
                 }
                 // 诊断 3：原文里最接近的位置 + unified diff（一眼看出差在哪、该抄哪一行，不必再 read 一遍）
-                let hint = nearest_fragment(&content, old);
+                let hint = nearest_fragment(content, old);
                 if !hint.is_empty() {
                     msg.push(format!("    {hint}"));
                 }
@@ -1992,7 +2295,7 @@ impl Tool for Edit {
                     "edits[{i}].oldText 在 {path} 中出现 {matched} 次，必须唯一：{:?}",
                     clip(old)
                 )];
-                msg.push(occurrences(&content, old));
+                msg.push(occurrences(content, old));
                 msg.push(
                     "    提示：把 oldText 加长到能唯一确定位置（多带几行上下文），与相邻改动合并成一个 edit，\
                      或者——**确实要全量替换**时——给这条加 `\"all\": true`。"
@@ -2022,7 +2325,7 @@ impl Tool for Edit {
 
         // 重叠但**不冲突**的 ops 先合并（git merge 的语义：重叠区两边都说"保持原文"就能合）。
         // 合并失败的（真的对同一处给出不同改法）留在 `problems` 里。
-        merge_compatible(&content, &mut replacements, &mut labels);
+        merge_compatible(content, &mut replacements, &mut labels);
 
         // 真的替换了几处（`all` 之后 ≠ `edits.len()`）——返回给模型对账用
         let replaced_total = replacements.len();
@@ -2062,6 +2365,14 @@ impl Tool for Edit {
                 "没有写入任何内容：{} 条 edits 未能应用（所有 edits 对**同一份原文**一次性应用）。",
                 problems.len()
             );
+            if raw_body != content {
+                // 匹配是在 LF 文本上做的，模型手上的 `oldText` 也该是 LF（`read` 就是这么显示的）。
+                // 这条只在它硬塞了 `\r` 之类的时候才有用。
+                body.push_str(
+                    "\n\n（这个文件是 CRLF 行尾；`read` 显示的是 LF，按 LF 写 `oldText` 就行 \
+                     —— 写回时会保留原来的行尾）",
+                );
+            }
             for problem in &problems {
                 body.push_str("\n\n");
                 body.push_str(problem);
@@ -2075,15 +2386,7 @@ impl Tool for Edit {
             });
         }
 
-        let mut out = String::with_capacity(content.len());
-        let mut pos = 0usize;
-        for k in order {
-            let (start, end, new) = &replacements[k];
-            out.push_str(&content[pos..*start]);
-            out.push_str(new);
-            pos = *end;
-        }
-        out.push_str(&content[pos..]);
+        let out = format!("{bom}{}", splice_text(raw_body, &replacements, &order));
         if let Err(e) = std::fs::write(p, out) {
             return err(format!("写入失败 {path}: {e}"));
         }
@@ -3496,6 +3799,240 @@ mod tests {
         assert_eq!(headers_of(&out)["lines"], json!("1-2"), "{out}");
         assert_eq!(headers_of(&out)["next"], json!(3), "{out}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// **CRLF 文件也能跨行 edit**：`read` 显示的是 LF（`lines()` 吃掉了 `\r`），模型照抄的
+    /// `oldText` 里只有 `\n` —— 所以匹配在 LF 文本上做，写回时按**每一行自己的**行尾还原。
+    #[tokio::test]
+    async fn edit_matches_lf_anchors_in_a_crlf_file_and_keeps_crlf() {
+        let reg = builtin();
+        let p = tmp("crlf-edit.txt");
+        std::fs::write(&p, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+
+        // 跨行锚点（模型从 `read` 里抄到的就是 LF）
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "alpha\nbeta", "newText": "X"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(1), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "X\r\ngamma\r\n",
+            "换行母版必须还是 CRLF"
+        );
+
+        // 多行 `newText`：插进去的换行用**匹配处那一行**的行尾
+        std::fs::write(&p, "a\r\nb\nc\r\n").unwrap();
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "a\nb", "newText": "A\nB"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(1), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "A\r\nB\nc\r\n",
+            "第一行是 CRLF（插进去的也是 CRLF），没动到的第三行保持 CRLF、第二行剩余保持 LF"
+        );
+
+        // 硬塞 `\r` 的 oldText 找不到，但要说清楚「这是 CRLF 文件」
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "A\r\nB", "newText": "x"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
+        assert!(out.body.content.contains("CRLF"), "{out}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// **BOM 不能挡住第一行**：匹配前剥掉、写回时原样加回。
+    #[tokio::test]
+    async fn edit_keeps_the_bom_and_can_touch_the_first_line() {
+        let reg = builtin();
+        let p = tmp("bom-edit.txt");
+        std::fs::write(&p, "\u{feff}alpha\nbeta\n").unwrap();
+
+        let out = reg
+            .dispatch(
+                "edit",
+                &json!({"path": p.to_str().unwrap(), "edits": [{"oldText": "alpha\nbeta", "newText": "ALPHA\nBETA"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["replaced"], json!(1), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "\u{feff}ALPHA\nBETA\n",
+            "BOM 要原样保留（否则文件从 UTF-8 变成另一种编码语义）"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// **流式读必须与「整份进内存」的旧算法逐字等价**：`total`、窗口正文、行内切、`\r` 处理、
+    /// 空文件 / 没有收尾换行 / 单行超预算 —— 全都与基准对拍（基准就是旧实现的逻辑）。
+    #[tokio::test]
+    async fn read_streaming_matches_the_whole_file_algorithm() {
+        /// 旧算法（`read_to_string` + `lines()` + 字节预算 + 行内切）算出来的
+        /// `(total, 留下几行, 正文前半段)`。
+        fn reference(
+            content: &str,
+            offset: Option<usize>,
+            limit: Option<usize>,
+            max_lines: usize,
+            max_bytes: usize,
+        ) -> (usize, usize, String) {
+            let lines: Vec<&str> = content.lines().collect();
+            let total = lines.len();
+            let start = offset.unwrap_or(1) - 1;
+            let mut want = total - start;
+            if let Some(l) = limit {
+                want = want.min(l);
+            }
+            let mut cap = want.min(max_lines);
+            let mut cut = None;
+            let mut sz = 0usize;
+            let mut whole = 0usize;
+            for line in lines.iter().skip(start) {
+                if sz + line.len() + 1 > max_bytes {
+                    break;
+                }
+                sz += line.len() + 1;
+                whole += 1;
+            }
+            if whole == 0 && start < total {
+                let line = lines[start];
+                let mut end = max_bytes.min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                cut = Some(end);
+                whole = 1;
+            }
+            cap = cap.min(whole);
+            let picked = &lines[start..(start + cap).min(lines.len())];
+            let head = match cut {
+                Some(end) => picked[0][..end].to_string(),
+                None => picked.join("\n"),
+            };
+            (total, picked.len(), head)
+        }
+
+        let cases: Vec<String> = vec![
+            String::new(),
+            "a".into(),
+            "a\n".into(),
+            "\n".into(),
+            "a\n\n".into(),
+            "a\n\nb".into(),
+            "a\r\nb\r\n".into(),
+            "a\r\nb".into(),
+            "a\rb\n".into(), // 孤立 `\r`（经典 Mac 行尾）：`lines()` 不切
+            "a\r".into(),    // EOF 前孤立 `\r`：`lines()` **不剥**
+            "中文\n第二行\n".into(),
+            "😀x\n".into(),
+            "\n\n\n".into(),
+            "x".repeat(300 * 1024), // 单行远超字节预算
+        ];
+        let reg = builtin();
+        for content in cases {
+            let p = tmp(&format!("stream-{}.txt", content.len()));
+            std::fs::write(&p, &content).unwrap();
+            let path = p.to_str().unwrap();
+            let total_lines = content.lines().count();
+            for (offset, limit, max_lines, max_bytes) in [
+                (None, None, 2000usize, 128 * 1024usize),
+                (Some(1usize), Some(1usize), 2000, 128 * 1024),
+                (Some(2usize), None, 2000, 128 * 1024),
+                (None, None, 3, 4), // 极小预算：逼出行内切 / 空窗口
+                (None, Some(2usize), 1, 128 * 1024),
+            ] {
+                if let Some(o) = offset
+                    && o > total_lines
+                {
+                    continue; // 越界的几条由工具报 `offset 无效`，不在这里对拍
+                }
+                let (total, picked, head) =
+                    reference(&content, offset, limit, max_lines, max_bytes);
+                let mut args = json!({
+                    "path": path,
+                    "_max_lines": max_lines,
+                    "_max_bytes": max_bytes,
+                });
+                if let Some(o) = offset {
+                    args["offset"] = json!(o);
+                }
+                if let Some(l) = limit {
+                    args["limit"] = json!(l);
+                }
+                let out = reg.dispatch("read", &args, Ctx::default()).await.unwrap();
+                let headers = headers_of(&out);
+                assert_eq!(
+                    headers["total"],
+                    json!(total),
+                    "total {content:?} offset={offset:?}"
+                );
+                assert_eq!(
+                    headers["lines"],
+                    json!(format!(
+                        "{}-{}",
+                        offset.unwrap_or(1),
+                        offset.unwrap_or(1) + picked - 1
+                    )),
+                    "lines {content:?} offset={offset:?} limit={limit:?} lines={max_lines} bytes={max_bytes}"
+                );
+                assert!(
+                    out.body.content.starts_with(&head),
+                    "正文前半段该与旧算法一致：{content:?} offset={offset:?} lines={max_lines} bytes={max_bytes}\n got={:?}\n want={:?}",
+                    out.body.content,
+                    head
+                );
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// 跨块边界的多字节字符（64 KiB 缓冲把它劈成两半）不能把文件误判成二进制。
+    #[tokio::test]
+    async fn read_survives_a_multibyte_char_split_across_chunks() {
+        let p = tmp("split-utf8.txt");
+        let content = format!("{}\n中文\n", "a".repeat(64 * 1024 - 1));
+        std::fs::write(&p, &content).unwrap();
+        let out = builtin()
+            .dispatch(
+                "read",
+                &json!({"path": p.to_str().unwrap()}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.body.content, content.trim_end_matches('\n'), "{out}");
+        let _ = std::fs::remove_file(&p);
+
+        // 真的是二进制（非法 UTF-8）→ 与以前一样回「二进制文件」
+        let bin = tmp("bin.txt");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        let out = builtin()
+            .dispatch(
+                "read",
+                &json!({"path": bin.to_str().unwrap()}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.body.content.contains("二进制文件"), "{out}");
+        let _ = std::fs::remove_file(&bin);
     }
 
     /// `[tools.read]` **没配**时也要有兜底（与 bash 同一类风险：一条 tool 消息把请求体撑到 413）。

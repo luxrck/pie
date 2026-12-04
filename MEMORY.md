@@ -136,6 +136,11 @@
 - 工具 schema 没有逐字对拍契约测试（只有 `builtin_tool_names` 钉注册名与顺序）。
 - 扩展想「拦下 + 暂停回合」只能用 `S.cancel()`（答复会变成 `CANCEL_TEXT`，看着像用户按了 Esc）；
   语义更准的做法要改核心层（当初显式砍掉的地方），**先问**。
+- ⛔ **`edit` / `writ` 不是原子写**（2026-12-04 记，未做）：`std::fs::write` 就地截断重写 → 写到一半崩 /
+  被 OOM 杀 / 盘满就留下一个**半截的源文件**（真丢数据）。要做的是：同目录临时件 + `sync_all` +
+  `rename`（Unix 复制原 mode；Windows 对 `ERROR_ACCESS_DENIED`/`SHARING_VIOLATION` 重试、ACL 只能继承
+  目录）。`config.rs::write_bytes` 已经这么写了（但没 fsync）——抽出来给两边共用。
+  多进程并行写只有 **CAS**（rename 前重读比对）能兜住，**原子写/`flock` 都不解决丢更新**。
 - **落盘原文没有回收路径**：`context/` / `windows/` 只涨不减（`context gc` / `files gc` 从来没实现，
   引用追踪那一层已退场，见 `docs/session-state.md §6`；`src/cli.rs` 的旧 doc 已改准）。
   要清理只能手工删目录；`-s <外部路径>` 的会话更是连自动清理都没有。
