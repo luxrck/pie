@@ -1426,12 +1426,12 @@ mod tests {
     #[test]
     fn summaries_and_exit_codes() {
         assert_eq!(
-            tool_summary(r#"{"command":"seq 1 3","timeout":null}"#),
+            tool_summary(r#"{"command":"seq 1 3","timeout_seconds":null}"#),
             "seq 1 3"
         );
         assert_eq!(tool_summary(r#"{"path":"/tmp/a b.png"}"#), "/tmp/a b.png");
         assert_eq!(
-            tool_summary(r#"{"code":"print(1)","timeout":null}"#),
+            tool_summary(r#"{"code":"print(1)","timeout_seconds":null}"#),
             "print(1)"
         );
         assert_eq!(tool_summary("不是 JSON"), "不是 JSON");

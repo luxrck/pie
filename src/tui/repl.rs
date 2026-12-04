@@ -681,7 +681,7 @@ mod tests {
         let mut view = Repl::new();
         view.on_tool_call(
             "repl",
-            r#"{"code":"import math\nprint(math.pi)","timeout":null}"#,
+            r#"{"code":"import math\nprint(math.pi)","timeout_seconds":null}"#,
         );
         let text = plain(&view, 40);
         assert!(text.starts_with("❯ import math"), "{text}");

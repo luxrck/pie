@@ -47,11 +47,9 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 pub struct Repl {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
     pub code: String,
-    /// 超时秒数（可选；缺省 [`crate::tools::DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）
-    pub timeout: Option<i64>,
-    /// 私有参数：缺省超时（`[tools.repl] _timeout`）；`0` = 不限时
-    #[schemars(skip)]
-    pub _timeout: Option<i64>,
+    /// 超时秒数（可选；缺省 [`crate::tools::DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）。
+    /// `[tools.repl] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
+    pub timeout_seconds: Option<i64>,
     /// 私有参数：解释器（缺省 `[python] interpreter`，没配则 `python3` / Windows `python`；
     /// IPython 装在别的 venv 就指过去；开头的 `~` 会展开成 $HOME）
     #[schemars(skip)]
@@ -111,8 +109,7 @@ impl Tool for Repl {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             code,
-            timeout,
-            _timeout,
+            timeout_seconds,
             _python,
             _max_lines,
             _max_bytes,
@@ -136,8 +133,9 @@ impl Tool for Repl {
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
         let payload = json!({"code": code});
-        // 超时与 bash 同一套口径：调用参数 > `[tools.repl] _timeout` > 缺省；`0` / 负数 = 不限时。
-        let deadline = crate::tools::effective_timeout(timeout, _timeout, None);
+        // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
+        // `0` / 负数 = 不限时。
+        let deadline = crate::tools::effective_timeout(timeout_seconds, None);
         // 取消/超时都先 `SIGINT`：解释器能把 `KeyboardInterrupt` 变成一帧回执，状态保住。
         let interrupt = Interrupt {
             sig: SIGINT,
@@ -180,7 +178,8 @@ impl Tool for Repl {
                     // 宽限期内没停住 → 已杀进程组；下次调用会重启（状态丢失）。
                     return Ok(ToolOutput::text(format!(
                         "[repl] 执行超过 {}s 仍未停下，解释器已重启（之前的变量丢失）",
-                        timeout.unwrap_or(0)
+                        crate::tools::effective_timeout(timeout_seconds, None)
+                            .map_or(0, |d| d.as_secs())
                     )));
                 }
                 Err(e) => last = Some(e),
@@ -656,7 +655,7 @@ while True:
         let Some(py) = python3() else { return };
         let reg = registry();
         let ctx = ctx_at(&tempdir("timeout"));
-        let args = json!({"code": "stall", "_python": py, "_driver": FAKE, "timeout": 1});
+        let args = json!({"code": "stall", "_python": py, "_driver": FAKE, "timeout_seconds": 1});
         let out = reg.dispatch("repl", &args, ctx).await.unwrap();
         assert!(out.to_text().contains("超过 1s"), "{out:?}");
     }
@@ -689,7 +688,7 @@ while True:
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-png-bytes");
     }
 
-    /// 对模型暴露的 schema：只有 `code`（必填）+ `timeout`，私有参数不进。
+    /// 对模型暴露的 schema：只有 `code`（必填）+ `timeout_seconds`，私有参数不进。
     #[test]
     fn schema_exposes_code_and_hides_private_params() {
         let spec = registry().tool_specs().remove(0);
@@ -702,8 +701,12 @@ while True:
         );
         let params = &spec["function"]["parameters"];
         assert_eq!(params["required"], json!(["code"]));
-        assert!(params["properties"].get("timeout").is_some());
-        for hidden in ["_python", "_timeout", "_max_lines", "_max_bytes", "_driver"] {
+        assert!(params["properties"].get("timeout_seconds").is_some());
+        assert!(
+            params["properties"].get("timeout").is_none(),
+            "旧名 `timeout` 已改成 `timeout_seconds`：{params}"
+        );
+        for hidden in ["_python", "_max_lines", "_max_bytes", "_driver"] {
             assert!(
                 params["properties"].get(hidden).is_none(),
                 "私有参数不该进 schema: {hidden}"

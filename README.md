@@ -161,8 +161,8 @@ echo '{"args":{"dir":"/tmp"},"config":{},"state":{},"tool":"disk_usage"}' | ./di
   `meta`（自定义头区键，宿主渲染）。键全部可选，`{}` 也是合法回执。
 - **stderr 并进正文**（与 `bash` 一致）；失败也要给 JSON（`{"body": "为什么失败"}` + 非 0 最常用）。
 - 环境：`PIE_HOME` / `PIE_TOOL_NAME` / `PIE_STATE_DIR`（`<数据根>/state/<工具名>/`）/ `PIE_SESSION_DIR`，
-  `cwd` 跟着 pie 走。**`[tools.<名字>]` 整张表原样进 `config`**（站点级配置：路径 / 设备号 / 上限…），
-  宿主另外自己读 `_timeout` 这类旋钮。
+  `cwd` 跟着 pie 走。**`[tools.<名字>]` 整张表原样进 `config`**（站点级配置：路径 / 设备号 …）；
+  参数默认值也走它（键名 = 参数名，比如 `timeout_seconds`，宿主注入 `args`，模型显式给的优先）。
 - 示例：`examples/computer_use.py`（鸿蒙设备操作：控件树 / 截图 / 点按 / 输入，附件走 `attachments`）；
   一键部署包（工具 + 设备侧 onscreen + `setup.sh`）在 `pie-cu/`。
 

@@ -41,27 +41,27 @@ pub(crate) const DYNAMIC_LIMITS: Limits = Limits {
     bytes: Some(128 * 1024),
 };
 
-/// 一次工具调用的**缺省超时**（秒）：调用方没给 `timeout`、配置也没写 `_timeout` 时用它。
+/// 一次工具调用的**缺省超时**（秒）：参数 `timeout_seconds` 没人给（模型没说、配置也没配）、
+/// 工具自己也没自报时用它。
 ///
 /// 四个执行器（`bash` / `repl` / bin / wasm）**共用这一个数**，别再各写一份。
 ///
 /// 为什么不再「不限时」：无 tty 的命令 / 解释器一旦卡在人身上（等输入、等密码），整个回合就永远
 /// 挂着，模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
-/// 要长跑就显式给：调用参数 `timeout` 或 `[tools.<name>] _timeout`（**`0` = 不限时**）。
+/// 要长跑就显式给：参数 `timeout_seconds`（模型或 `[tools.<name>] timeout_seconds`），
+/// **`0` = 不限时**。
 pub(crate) const DEFAULT_TIMEOUT_SECS: i64 = 120;
 
 /// 一次工具调用真正生效的超时（`None` = 不限时）。
 ///
-/// 四档按优先级：调用参数（模型给的 `timeout`）> `[tools.<name>] _timeout` > 工具自报的
-/// `timeout_seconds`（bin 的 `--schema` / wasm 的 `manifest`）> [`DEFAULT_TIMEOUT_SECS`]。
-/// `0` / 负数在**每一档**都是「不限时」—— 同一个值在四处只有一个含义。
+/// 只有两档：`param` = 参数 `timeout_seconds`（模型给的，**或 `[tools.<name>]` 注入的默认值** ——
+/// 两者在注入那一步就合流了）、`manifest` = 工具自报的 `timeout_seconds`（bin 的 `--schema` /
+/// wasm 的 `manifest`）。`0` / 负数在**两档**都是「不限时」；都没有 → [`DEFAULT_TIMEOUT_SECS`]。
 pub(crate) fn effective_timeout(
     param: Option<i64>,
-    configured: Option<i64>,
     manifest: Option<u64>,
 ) -> Option<std::time::Duration> {
-    // 前两档是人手写的秒数（负数历史上当「不限时」用）
-    if let Some(secs) = param.or(configured) {
+    if let Some(secs) = param {
         return (secs > 0).then(|| std::time::Duration::from_secs(secs as u64));
     }
     match manifest {
@@ -70,22 +70,36 @@ pub(crate) fn effective_timeout(
     }
 }
 
-/// 从 `[tools.<name>]` 里取超时（秒）：正式键是 `_timeout`，bin 工具用过的旧键
-/// `_timeout_seconds` 仍然认（命中时告警一次，下个大版本删）。
-pub(crate) fn configured_timeout(name: &str, config: &toml::Table) -> Option<i64> {
-    let read = |key: &str| config.get(key).and_then(toml::Value::as_integer);
-    if let Some(secs) = read("_timeout") {
-        return Some(secs);
-    }
-    let secs = read("_timeout_seconds")?;
-    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if WARNED.set(()).is_ok() {
-        crate::log::warn(format!(
-            "[warn] {name}: `[tools.{name}] _timeout_seconds` 已统一成 `_timeout`\
-             （旧键仍认，下个大版本删）"
-        ));
-    }
-    Some(secs)
+/// 给动态工具（bin / wasm）的**模型可见 schema** 加上宿主的 `timeout_seconds` 参数。
+///
+/// 为什么由宿主加：超时是 executor 的事，不是工具的事 —— 工具只想收到自己的 `args`。所以它
+/// 出现在 `parameters` 里（模型可以看到、也可以显式指定），**调用前由宿主从 `args` 里摘掉**
+/// （[`take_timeout_param`]），不进工具。`timeout_seconds` 因此是动态工具的**保留参数名**：
+/// 工具自己声明同名的会被这层盖掉。
+pub(crate) fn with_timeout_param(parameters: &Value) -> Value {
+    let mut schema = parameters.clone();
+    let Some(map) = schema.as_object_mut() else {
+        return schema;
+    };
+    map.entry("type").or_insert(json!("object"));
+    let Some(props) = map.entry("properties").or_insert(json!({})).as_object_mut() else {
+        return schema;
+    };
+    props.insert(
+        "timeout_seconds".into(),
+        json!({
+            "type": "integer",
+            "description": format!(
+                "超时秒数（可选；缺省 {DEFAULT_TIMEOUT_SECS}，0 = 不限时）"
+            ),
+        }),
+    );
+    schema
+}
+
+/// 把宿主自己的参数 `timeout_seconds` 从 `args` 里摘下来（工具看不到它）。
+pub(crate) fn take_timeout_param(args: &mut Value) -> Option<i64> {
+    args.as_object_mut()?.remove("timeout_seconds")?.as_i64()
 }
 
 /// 工具的正文：一段文本 + 「全文太长已落盘」时的指针。
@@ -2103,16 +2117,14 @@ impl Tool for Writ {
 pub struct Bash {
     /// Shell command to execute
     pub command: String,
-    /// Timeout in seconds（缺省 [`DEFAULT_TIMEOUT_SECS`]；`0` = 不限时）
-    pub timeout: Option<i64>,
+    /// 超时秒数（可选；缺省 [`DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）。
+    /// `[tools.bash] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
+    pub timeout_seconds: Option<i64>,
     /// 私有参数：由配置注入，不进 schema
     #[schemars(skip)]
     pub _max_lines: Option<i64>,
     #[schemars(skip)]
     pub _max_bytes: Option<i64>,
-    /// 私有参数：缺省超时（`[tools.bash] _timeout`）；`0` = 不限时
-    #[schemars(skip)]
-    pub _timeout: Option<i64>,
     /// 私有参数：受限模式（`--tools` 给了子命令白名单）时注入，command 首词必须命中
     #[schemars(skip)]
     pub _allow_cmds: Option<Vec<String>>,
@@ -2453,10 +2465,9 @@ impl Tool for Bash {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             command,
-            timeout,
+            timeout_seconds,
             _max_lines,
             _max_bytes,
-            _timeout,
             _allow_cmds,
         } = self;
         // 受限模式（`--tools` 给了子命令白名单）：首词不在白名单里就直接回错，不启动进程
@@ -2483,9 +2494,9 @@ impl Tool for Bash {
             Err(e) => return err(format!("启动失败: {e}")),
         };
         // 收输出 + 超时 + 取消：三态都保留已读输出（超时/取消时它往往是唯一的线索）。
-        // 超时的来源：调用参数 > `[tools.bash] _timeout` > 默认值；**显式 0 = 不限时**。
-        // `kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`] 一处。
-        let limit = effective_timeout(timeout, _timeout, None);
+        // 超时：参数 `timeout_seconds`（模型给的 / `[tools.bash]` 注入的默认值）> 缺省；
+        // **显式 0 = 不限时**。`kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`]。
+        let limit = effective_timeout(timeout_seconds, None);
         let ended = match collect(child, limit, ctx.cancel.clone()).await {
             Ok(ended) => ended,
             Err(e) => return err(format!("等待子进程失败: {e}")),
@@ -2712,17 +2723,17 @@ impl Registry {
     /// 某个工具的 `[tools.<name>]` 配置表（没有就是空表）。
     ///
     /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
-    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `_timeout`
-    /// （旧名 `_timeout_seconds` 仍认，见 [`configured_timeout`]）这类旋钮。
+    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `timeout_seconds`
+    /// （以前叫 `_timeout`），那是它唯一自己消费的键。
     pub fn tool_config(&self, name: &str) -> toml::Table {
         self.defaults.get(name).cloned().unwrap_or_default()
     }
 
-    /// 注入私有参数：配置里 `_` 开头的键塞进 args，由 serde 自己挑对应字段——
-    /// 结构体里没有的键会被忽略，所以不需要再维护一张「私有参数名单」。
+    /// 注入**参数默认值**：配置里 `[tools.<name>]` 的键塞进 args（[`inject_arg_defaults`]：
+    /// `_` 开头的私有参数一律注入、其余需在 schema 里有这个参数），显式传的参数优先。
     pub fn inject_defaults(&self, name: &str, args: &mut Value) {
-        if let Some(values) = self.defaults.get(name) {
-            inject_private_defaults(values, args);
+        if let (Some(values), Some(def)) = (self.defaults.get(name), self.get(name)) {
+            inject_arg_defaults(name, values, &def.parameters, args);
         }
     }
 
@@ -2752,22 +2763,49 @@ impl Registry {
             return err(format!("未知工具: {name}（可用: {}）", names.join(", ")));
         };
         let mut args = args.clone();
-        self.inject_defaults(name, &mut args);
+        if let Some(values) = self.defaults.get(name) {
+            inject_arg_defaults(name, values, &plugin.parameters, &mut args);
+        }
         (plugin.call)(args, ctx).await
     }
 }
 
-/// 注入私有参数：`_` 开头的键塞进 args（已经有了的不动）。
+/// 注入**参数默认值**：`[tools.<name>]` 里的键 → 模型的 `args`（已经有了的不动）。
 ///
-/// 两个消费者：[`Registry::dispatch`]（模型发起的调用）与 [`ToolHandle::call`]（扩展里再调一次）
-/// —— 走同一条注入路，保证「同样的 args 得到同样的行为」。
-fn inject_private_defaults(defaults: &toml::Table, args: &mut Value) {
+/// 两档（它们是同一个机制，差别只在要不要进 schema）：
+///   - `_` 开头 = **私有参数**：不进 `parameters`（模型看不见），但永远注入 —— 工具用一个
+///     `#[schemars(skip)] pub _xxx` 字段接住就完事（`_max_lines` / `_allow_cmds` 都走这条）；
+///   - 其余键：**只有 schema 里真有这个参数时才注入** —— 配置里写错键名不该悄悄变成模型参数。
+///     动态工具看不到的键仍会随整张表进调用载荷的 `config`（那是另一条路，见 `tool_config`）。
+///
+/// 两个消费者：[`Registry::dispatch`]（模型发起的调用）与 [`ToolHandle::call`]（扩展里再调一次）——
+/// 走同一条注入路，保证「同样的 args 得到同样的行为」。
+fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args: &mut Value) {
     let Some(map) = args.as_object_mut() else {
         return;
     };
+    let props = schema.get("properties").and_then(Value::as_object);
     for (key, value) in defaults {
-        if key.starts_with('_') && !map.contains_key(key) {
+        let wanted = key.starts_with('_') || props.is_some_and(|p| p.contains_key(key));
+        if wanted && !map.contains_key(key) {
             map.insert(key.clone(), toml_to_json(value));
+        }
+    }
+    // 旧键告警：`_timeout` / `_timeout_seconds` 现在是**公开参数** `timeout_seconds`（`_` 开头
+    // 的私有参数）。不静默吞掉：写错了会安静地退回 120s，很难看出来。
+    if props.is_some_and(|p| p.contains_key("timeout_seconds"))
+        && !defaults.contains_key("timeout_seconds")
+        && !map.contains_key("timeout_seconds")
+        && ["_timeout", "_timeout_seconds"]
+            .iter()
+            .any(|k| defaults.contains_key(*k))
+    {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            crate::log::warn(format!(
+                "[warn] {name}: `[tools.{name}] _timeout` / `_timeout_seconds` 不再生效 ——\
+                 超时现在是公开参数，写 `timeout_seconds = N`"
+            ));
         }
     }
 }
@@ -2790,11 +2828,11 @@ pub struct ToolHandle {
 }
 
 impl ToolHandle {
-    /// 调一次这个工具（与 [`Registry::dispatch`] 同一条路：私有默认值先注入，
+    /// 调一次这个工具（与 [`Registry::dispatch`] 同一条路：参数默认值先注入，
     /// 结果照旧带截断 / 落盘 / 头区）。
     pub async fn call(&self, args: Value) -> ToolResult {
         let mut args = args;
-        inject_private_defaults(&self.defaults, &mut args);
+        inject_arg_defaults(&self.name, &self.defaults, &self.parameters, &mut args);
         (self.call)(args, self.ctx.clone()).await
     }
 }
@@ -4313,23 +4351,55 @@ mod tests {
         assert!(e.0.contains("收到: (空命令)"), "{e}");
     }
 
-    #[test]
-    fn inject_defaults_only_touches_underscore_keys() {
+    /// 注入 = **给参数一个默认值**：`[tools.bash] timeout_seconds = 1` 就是给 bash 的公开参数
+    /// 一个默认值（端到端：真跑一个 2s 的命令，1s 就被杀）。
+    #[tokio::test]
+    async fn bash_timeout_seconds_can_come_from_config() {
+        let _cwd = crate::config::cwd_guard(); // 子 shell 继承进程 cwd，见 `cwd_guard`
         let mut defaults: HashMap<String, toml::Table> = HashMap::new();
         let mut table = toml::Table::new();
-        table.insert("_max_lines".into(), toml::Value::Integer(7));
-        table.insert("path".into(), toml::Value::Integer(99)); // 非 `_` 开头：不该注入
+        table.insert("timeout_seconds".into(), toml::Value::Integer(1));
+        defaults.insert("bash".into(), table);
+
+        let out = Registry::new(defaults)
+            .dispatch("bash", &json!({"command": "sleep 2"}), Ctx::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out.status, Status::Timeout { secs: 1 }),
+            "配置注入的 1s 该生效：{:?} {out}",
+            out.status
+        );
+    }
+
+    /// 注入 = **给参数一个默认值**：`_` 开头的私有参数永远注入（不进 schema），其余只在 schema
+    /// 真声明了这个参数时注入；模型显式给的永远优先。
+    #[test]
+    fn inject_defaults_treats_schema_params_and_private_keys_alike() {
+        let mut defaults: HashMap<String, toml::Table> = HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert("_max_lines".into(), toml::Value::Integer(7)); // 私有参数：不在 schema 里
+        table.insert("limit".into(), toml::Value::Integer(99)); // 公开参数：schema 里有
+        table.insert("nope".into(), toml::Value::Integer(1)); // 谁都不认识 → 不注入
         defaults.insert("read".into(), table);
         let reg = Registry::new(defaults);
 
         let mut args = json!({"path": "x"});
         reg.inject_defaults("read", &mut args);
-        assert_eq!(args["_max_lines"], 7);
-        assert_eq!(args["path"], "x"); // 显式传参不被覆盖，且非私有键不注入
+        assert_eq!(args["_max_lines"], 7, "私有参数照样注入");
+        assert_eq!(args["limit"], 99, "schema 里的参数也能给默认值");
+        assert!(args.get("nope").is_none(), "schema 里没有的键不注入");
 
-        let mut args = json!({"path": "x", "_max_lines": 3});
+        // 模型显式给的优先（两种参数都一样）
+        let mut args = json!({"path": "x", "limit": 3, "_max_lines": 5});
         reg.inject_defaults("read", &mut args);
-        assert_eq!(args["_max_lines"], 3); // 显式传参优先
+        assert_eq!(args["limit"], 3);
+        assert_eq!(args["_max_lines"], 5);
+
+        // 没有配置项的工具：什么都不注入
+        let mut args = json!({"path": "x"});
+        reg.inject_defaults("bash", &mut args);
+        assert_eq!(args, json!({"path": "x"}));
     }
 
     /// 句柄（`Registry::handle`）把该注册项的私有默认值一起带上、名字错了给 `None`——
@@ -4432,52 +4502,24 @@ mod tests {
         assert_eq!(tty.status, Status::Failed, "{}", tty.to_text());
     }
 
-    /// 超时优先级（四个执行器共用一份）：调用参数 > `[tools.<name>] _timeout` > manifest 的
-    /// `timeout_seconds` > 缺省；**显式 0 / 负数 = 不限时**（每一档都同义）。
+    /// 超时（四个执行器共用一份）：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）>
+    /// 工具自报的 `timeout_seconds` > 缺省；**显式 0 / 负数 = 不限时**（两档同义）。
     #[test]
     fn shell_timeout_falls_back_to_a_default() {
         let d = |secs: u64| Some(std::time::Duration::from_secs(secs));
         // 都没给 → 内置缺省（不再“不限时”，否则卡在人身上就永远挂着）
         assert_eq!(
-            effective_timeout(None, None, None),
+            effective_timeout(None, None),
             d(DEFAULT_TIMEOUT_SECS as u64)
         );
-        // 调用参数优先于配置默认
-        assert_eq!(effective_timeout(Some(5), Some(30), None), d(5));
-        // 只有配置默认
-        assert_eq!(effective_timeout(None, Some(30), None), d(30));
-        // bin / wasm：配置优先于工具自报的 `timeout_seconds`；都没有才落到缺省
-        assert_eq!(effective_timeout(None, None, Some(7)), d(7));
-        assert_eq!(effective_timeout(None, Some(30), Some(7)), d(30));
-        // 显式 0 / 负数 = 不限时（四档同义：参数、配置、manifest 都是）
-        assert_eq!(effective_timeout(Some(0), Some(30), None), None);
-        assert_eq!(effective_timeout(None, Some(0), None), None);
-        assert_eq!(effective_timeout(Some(-1), None, None), None);
-        assert_eq!(effective_timeout(None, None, Some(0)), None);
-    }
-
-    /// 配置键统一成 `_timeout`：旧名 `_timeout_seconds`（bin 工具用过）仍认，两个都写时新的赢。
-    #[test]
-    fn timeout_config_key_accepts_the_legacy_name() {
-        let table = |pairs: &[(&str, i64)]| -> toml::Table {
-            let mut t = toml::Table::new();
-            for (k, v) in pairs {
-                t.insert((*k).to_string(), toml::Value::Integer(*v));
-            }
-            t
-        };
-        assert_eq!(configured_timeout("x", &toml::Table::new()), None);
-        assert_eq!(configured_timeout("x", &table(&[("_timeout", 5)])), Some(5));
-        assert_eq!(
-            configured_timeout("x", &table(&[("_timeout_seconds", 7)])),
-            Some(7),
-            "旧键仍认"
-        );
-        assert_eq!(
-            configured_timeout("x", &table(&[("_timeout", 5), ("_timeout_seconds", 7)])),
-            Some(5),
-            "两个都写时正式键赢"
-        );
+        // 参数优先于工具自报的 `timeout_seconds`（bin / wasm）
+        assert_eq!(effective_timeout(Some(5), Some(7)), d(5));
+        // 只有工具自报的
+        assert_eq!(effective_timeout(None, Some(7)), d(7));
+        // 显式 0 / 负数 = 不限时（两档同义）
+        assert_eq!(effective_timeout(Some(0), Some(7)), None);
+        assert_eq!(effective_timeout(Some(-1), None), None);
+        assert_eq!(effective_timeout(None, Some(0)), None);
     }
 
     /// **只有「失败且没输出」才补 `status` 头**（有输出时原因已在正文里）。
@@ -4743,7 +4785,7 @@ mod tests {
                 // 这条瞄的是「stderr 有没有被读干净」，不该被输出上限干扰 → 把预算调到远大于这次输出
                 &json!({
                     "command": command,
-                    "timeout": 20,
+                    "timeout_seconds": 20,
                     "_max_lines": 100_000,
                     "_max_bytes": 8 * 1024 * 1024
                 }),
@@ -4769,7 +4811,7 @@ mod tests {
         let out = builtin()
             .dispatch(
                 "bash",
-                &json!({"command": "sleep 30 & wait", "timeout": 1}),
+                &json!({"command": "sleep 30 & wait", "timeout_seconds": 1}),
                 Ctx::default(),
             )
             .await
@@ -4789,7 +4831,7 @@ mod tests {
         let out = builtin()
             .dispatch(
                 "bash",
-                &json!({"command": "echo BEFORE; echo EBEFORE 1>&2; sleep 30", "timeout": 1}),
+                &json!({"command": "echo BEFORE; echo EBEFORE 1>&2; sleep 30", "timeout_seconds": 1}),
                 Ctx::default(),
             )
             .await

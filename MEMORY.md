@@ -56,10 +56,14 @@
   `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `compaction`。
   新加字段一律照这个来，别混进请求体。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
-- **工具超时只有一个口径**（2026-12-04）：`tools::effective_timeout(param, configured, manifest)`
-  一处解析 —— 调用参数 `timeout` > `[tools.<name>] _timeout`（旧名 `_timeout_seconds` 仍认）> manifest 的
-  `timeout_seconds` > 120s；`0` / 负数在**每一档**都是「不限时」。四个执行器（bash / repl / bin / wasm）
-  都走它，别再各写一份。⚠ wasm 的「不限时」落到 24h：epoch 是唯一能打死死循环 guest 的手段。
+- **超时 = 公开参数 `timeout_seconds`**（2026-12-04）：四个执行器（bash / repl / bin / wasm）都有，
+  `tools::effective_timeout(param, manifest)` 一处解析 —— 参数（模型给的 / `[tools.<name>] timeout_seconds`
+  注入的默认值）> 工具自报的 manifest `timeout_seconds` > 120s；`0` / 负数 = 不限时。动态工具的
+  `timeout_seconds` 由宿主加进 schema、**不进工具**（`take_timeout_param` 摘掉）。私有 `_timeout` 已删。
+  ⚠ wasm 的「不限时」落到 24h：epoch 是唯一能打死死循环 guest 的手段。
+- **配置注入 = 参数默认值**（2026-12-04）：`[tools.<name>]` 的键按**参数名**注入 `args`（模型显式给的优先），
+  但只注入 schema 里真有的参数；`_` 开头是私有参数（不进 schema、一律注入，内置工具用私有字段接）。
+  动态工具的 `_` 键注入后又被摘掉（等于没写），站点配置走载荷里的 `config`。
 - **工具正文有天花板**（2026-12-04）：`bash` 1000 行 / `read` 2000 行（= `DYNAMIC_LIMITS`）/ bin·wasm 工具 2000 行，
   字节一律 128 KiB（不设上限 → 一条 tool 消息就能把请求体撑到网关 413，而且没 usage 可压）。兜底写在工具里
   （`Bash::DEFAULT_MAX_*` / `Read::DEFAULT_MAX_*`），只补配置里**没配的那一项**；单行超长也是行内切（退到字符边界）。
@@ -191,8 +195,8 @@
   超时/取消/杀进程组复用 `tools::collect`（`stdout`/`stderr` 分开给），正文落盘复用 `ToolBody::fit`
   （动态工具兜底 = 2000 行 / 128 KB，`tools::DYNAMIC_LIMITS`）。
   **L2（`@schema`）已废弃**：自己写的工具一律 L1，只有外部现成 CLI 走 `--help` 推导（L3，未接）。
-  `[tools.<name>]` 原样进 `config`（私有参数**不再需要 `_` 前缀**），宿主另外自己读 `_timeout`
-  （旧名 `_timeout_seconds` 仍认）。
+  `[tools.<name>]` 原样进 `config`（私有参数**不再需要 `_` 前缀**）；宿主自己只消费 `timeout_seconds`
+  （它同时是公开参数，见上面的红线）。
   顺手修了 **`state` 头区从没被消费**（wasm 的 state 往返其实一直没生效）：现在 `settle_output` 里收进会话槽。
   **`examples/computer_use.py` 已迁**成 L1（`--schema` 一行 JSON、stdin 载荷、stdout 一份 JSON 出参、
   `attachments` / `meta` 各归各位；配置键从 `_hdc` 变成 `hdc`，老写法仍认）。`examples/computer_use_ohos.py` 还是

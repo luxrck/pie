@@ -191,7 +191,7 @@ Rust 侧用 `AsyncReadExt::read_exact` 读定长帧。
 - 取消：拿到 `child.id()`（存成 `u32`，跨平台）→ `SIGINT` 到**子进程组**（起进程时 `process_group(0)`，
   与 `bash` 同款）→ 驱动把 `KeyboardInterrupt` 变成一次 `error` 回复 → 我们带宽限期继续等这一帧
   （保住状态，不丢帧）。宽限期内没回 → `killpg(SIGKILL)` + 把 REPL 标记为 dead（下次调用重建）。
-- 超时 `timeout`：同款——先 `SIGINT`，宽限期后 `SIGKILL`，返回 `[repl] 超时…`。
+- 超时 `timeout_seconds`：同款——先 `SIGINT`，宽限期后 `SIGKILL`，返回 `[repl] 超时…`。
 
 ### 4.5 状态保持怎么落地（三选一，推荐 R1）
 
@@ -382,7 +382,7 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 | **判成败只看第一行** | **普通异常不算失败**（否则 TUI 会把每次 traceback 标红，而 REPL 里 traceback 是常态）→ 不打 `[exit=…]`。只有**基础设施失败**（起不了解释器 / 缺 IPython / 协议错 / 被杀）才 `err(...)` → 上层 `[工具错误] {e}`。 |
 | 不可再生 → 落盘 | 单元格输出一旦被消费就没了 → 超 `_max_lines`/`_max_bytes` 时**头部截断 + 全文落盘**（`StoreType::Raw { prefix: "repl" }`），指针走 `ToolOutput.spill`——与 `bash` **逐字同款**。 |
 | 取消 | `ctx.cancel`：`SIGINT`（保状态）→ 宽限 → `SIGKILL`；返回 `CANCEL_TEXT` 让上层收尾。 |
-| 超时 | 同款，`timeout` 为 `Option<i64>` 秒（与 `bash` 对齐，默认不设）。 |
+| 超时 | 同款，`timeout_seconds` 为 `Option<i64>` 秒（与 `bash` / bin / wasm 同一个参数名与缺省 120s）。 |
 | 并行 | 状态槽内的 REPL 用 `tokio::sync::Mutex` 串行化；同批 `parallel_tools` 里有多个 `repl` 调用会**排队**（顺序不保证）→ 文档写明「状态型工具建议一次一个」。 |
 | 日志 | 起/杀子进程、降级告警一律 `log::warn`（TUI 期间不能写 stderr）。 |
 | 工作目录 | 子进程 `current_dir = std::env::current_dir()`（`/cd` 改过进程 cwd）→ 与 `bash` 语义一致。 |
@@ -417,14 +417,13 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 
 - **工具白名单**：`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；`ToolRegistry::new` 加
   `.with_tool::<Repl>("repl")`。同步更新 `builtin_tool_names` 等固化名字的用例（§11）。
-- **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout`（秒，`0` = 不限时；缺省与
-  `bash` 同一个数 = 120s，要长跑就写 `timeout` 或配 `_timeout`），其余是私有参数
-  （`[tools.repl]` 下划线注入，与 `[tools.bash]` 同款）：
+- **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout_seconds`（秒，`0` = 不限时；
+  缺省与 `bash` 同一个数 = 120s），其余是私有参数（`[tools.repl]` 注入，与 `[tools.bash]` 同款）：
 
   ```toml
   [tools.repl]
   _python = "python3"     # 解释器；开头 `~` 会展开成 $HOME（可指向 venv 里的 python）
-  _timeout = 600         # 缺省超时（秒，0 = 不限时）；不写就用 120s
+  timeout_seconds = 600  # 缺省超时（秒，0 = 不限时）；不写就用 120s（这是**公开参数**的默认值）
   _max_lines = 200       # 输出行上限（超限只留开头 + 落盘全文）
   _max_bytes = 65536
   ```

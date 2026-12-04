@@ -2,6 +2,31 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（超时成了公开参数 `timeout_seconds`；注入统一成「参数默认值」）
+
+用户拍板两条：① bash / repl 的 `timeout` 参数改名 `timeout_seconds`，bin / wasm 也加同一个参数
+（默认 120s），**私有 `_timeout` 移除**；② `[tools.<name>]` 的注入统一 —— 所有工具（内置 / bin / wasm）
+都能用配置给参数一个默认值。
+
+- **一个参数名，四个执行器**：`timeout_seconds`（秒，`0` = 不限时）。优先级只剩两档：参数（模型给的 /
+  配置注入的默认值）> 工具自报的 manifest `timeout_seconds` > 120s。
+- **动态工具的 `timeout_seconds` 由宿主加进 schema**（`with_timeout_param`）：模型能看见、能显式给；
+  调用前宿主从 `args` 里**摘掉**（`take_timeout_param`），工具收不到 —— 超时是 executor 的事。
+  因此它是动态工具的**保留参数名**（工具自己声明同名的会被这层盖掉）。
+- **注入 = 参数默认值**（`inject_arg_defaults`）：`[tools.<name>]` 的键按参数名注入 `args`，模型显式
+  给的优先；**只注入 schema 里真有的参数**（写错键名不会悄悄变成参数）。`_` 开头的私有参数照旧：
+  不进 schema、但一律注入（内置工具用私有字段接：`_max_lines` / `_allow_cmds` / `_python` …）。
+  动态工具的 `_` 键注入后会被摘掉（等于没写）—— 它们的站点配置走载荷里的 `config`。
+- 于是 `[tools.read] limit = 500` 这种**以前写了等于没写**的配置现在生效了（`limit` 是 read 的公开参数）。
+- 旧键 `_timeout` / `_timeout_seconds` **不再生效**（不静默：命中一次 `log::warn` 提示改成 `timeout_seconds`）。
+- 连带：`examples/wasm-safe-bash` 删掉自己的 `timeout` 参数（宿主统一管）；`docs/tool-contract.md`
+  §2.4 / §7.4 重写（超时优先级 + 注入的两条路）；`README` / `MEMORY` / `docs/repl-tool.md` 同步。
+- 测试：`inject_defaults_treats_schema_params_and_private_keys_alike`、
+  `bash_timeout_seconds_can_come_from_config`（真跑 2s 命令被 1s 配置杀掉）、
+  `bintool::tests::timeout_seconds_is_a_host_param_that_never_reaches_the_tool`（schema 里有、
+  args 里被摘掉、配置盖 manifest、旧键只告警）。`cargo test --lib` **526** / `--features wasm` **536** /
+  `--features repl` **570** 全绿。
+
 ## 2026-12-04（五）（工具超时统一：配置键就叫 `_timeout`，四档一个算法、`0` 一个含义）
 
 用户点名：「我其实想把工具的 `_timeout_seconds` 统一成 `_timeout`」—— 从此**超时只有一个配置键**。
@@ -69,6 +94,8 @@
   `stderr_is_drained_even_when_it_is_a_separate_pipe` 的预算调到远大于它的输出（它瞄的是「stderr 有没有被
   读干净」，不该被上限干扰）。验证：`cargo test --lib` **523 全绿**；`rustfmt --check` / `clippy` 在
   `tools.rs` 上没有新告警。
+- ⚠ 同日推翻（见上一条）：配置键 `_timeout` 不再存在 —— 超时成了**公开参数** `timeout_seconds`，
+  `bin` / `wasm` 也加了这个参数；注入也从「只注入 `_` 键」放宽成「schema 里有的参数都能注入」。
 - 仍未做：`repl` 没有兜底（pandas dump 是同一类风险；`read` 已在上一条补上）；`collect` 仍然先把全部输出
   读进内存再截断（10 GB 级 dump 会先吃内存）。根修是在 `collect` 里做**流式上限**（超了直接 `killpg`，
   与超时共用一条路）。

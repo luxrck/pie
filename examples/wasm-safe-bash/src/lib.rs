@@ -37,7 +37,6 @@ mod bindings {
 
 use bindings::pie::ext::host;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 struct Component;
 
@@ -52,9 +51,6 @@ struct Input {
 struct Args {
     #[serde(default)]
     command: String,
-    /// 转发给 `bash` 的超时（秒）
-    #[serde(default)]
-    timeout: Option<i64>,
 }
 
 /// 回执：正文 + 可选状态。`state` 这次不用（工具无状态），但留着说明形状。
@@ -114,9 +110,10 @@ impl bindings::Guest for Component {
                                 其它命令与 `bash` 等价。",
                 "parameters": {
                     "type": "object",
+                    // 超时不用自己声明：宿主给每个动态工具的 schema 加一个 `timeout_seconds`
+                    // （它管整次调用，包括这里嵌套的 `bash`），见 `docs/tool-contract.md §7.4`。
                     "properties": {
-                        "command": { "type": "string", "description": "要执行的 shell 命令" },
-                        "timeout": { "type": "integer", "description": "超时秒数（可选；不给就用 bash 的默认）" }
+                        "command": { "type": "string", "description": "要执行的 shell 命令" }
                     },
                     "required": ["command"],
                     "additionalProperties": false
@@ -160,10 +157,8 @@ impl bindings::Guest for Component {
         }
 
         // ② 转给内置 `bash`（嵌套调用：新实例，不存在重入问题）。
-        let mut args = serde_json::json!({ "command": command });
-        if let Some(timeout) = input.args.timeout {
-            args["timeout"] = Value::from(timeout);
-        }
+        // 超时归宿主管（`timeout_seconds` 到不了 guest），这里只管命令。
+        let args = serde_json::json!({ "command": command });
         let text = match host::call_tool("bash", &args.to_string()) {
             Ok(text) => text,
             // 失败也回正文（`call-tool` 的 `Err` 才是「没调成」，工具自己的失败在文本里）

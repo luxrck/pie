@@ -36,7 +36,7 @@ pub struct BinTool {
     pub parameters: Value,
     pub path: PathBuf,
     /// 工具自报的 `timeout_seconds`（`0` = 不限时）；真正生效的由
-    /// [`crate::tools::effective_timeout`] 算（`[tools.<name>] _timeout` 会盖掉它）。
+    /// [`crate::tools::effective_timeout`] 算（参数 `timeout_seconds` 会盖掉它）。
     pub timeout_seconds: Option<u64>,
 }
 
@@ -149,24 +149,19 @@ impl BinTool {
         // `[tools.<name>]` **原样**进 payload 的 `config`：私有参数不再需要 `_` 前缀
         // （stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。
         let config = registry.tool_config(&self.name);
-        // 超时在这里定好：`[tools.<name>] _timeout`（旧名 `_timeout_seconds` 仍认）> 自己的
-        // `timeout_seconds` > 缺省；`0` = 不限时。
-        let limit = crate::tools::effective_timeout(
-            None,
-            crate::tools::configured_timeout(&self.name, &config),
-            self.timeout_seconds,
-        );
+        // 给模型看的 schema 多一个宿主的 `timeout_seconds`（`args` 里会再摘掉，工具看不到它）。
         Ok(registry.with_dynamic(
             &self.name,
             &self.description,
-            self.parameters.clone(),
-            self.call_fn(config, limit),
+            crate::tools::with_timeout_param(&self.parameters),
+            self.call_fn(config),
         ))
     }
 
-    fn call_fn(&self, config: toml::Table, limit: Option<Duration>) -> CallFn {
+    fn call_fn(&self, config: toml::Table) -> CallFn {
         let path = self.path.clone();
         let name = self.name.clone();
+        let manifest = self.timeout_seconds;
         std::sync::Arc::new(move |args: Value, ctx: Ctx| {
             let path = path.clone();
             let name = name.clone();
@@ -174,7 +169,7 @@ impl BinTool {
             Box::pin(async move {
                 // 名字用**注册名**（`ctx.name` 在生产里就是这个，但 `Ctx::default()` 里是空的；
                 // 它同时也是 `state` 槽与 `PIE_STATE_DIR` 的键，所以以注册名为准）。
-                invoke(&path, &ctx, &name, args, &config, limit)
+                invoke(&path, &ctx, &name, args, &config, manifest)
                     .await
                     .map_err(ToolError)
             })
@@ -189,7 +184,7 @@ async fn invoke(
     name: &str,
     args: Value,
     config: &toml::Table,
-    limit: Option<Duration>,
+    manifest_timeout: Option<u64>,
 ) -> Result<ToolOutput, String> {
     let config = toml_to_json(config);
     // `state` 与 wasm 工具同源：会话槽里「本工具上一次交回的那份」。
@@ -201,6 +196,12 @@ async fn invoke(
     // `args` 里 `_` 开头的键是**旧机制的私有参数**（内置工具还在用）：L1 工具从 `config` 读，
     // 所以这里摘掉，别让两个来源同时出现在一个 payload 里。
     let mut args = args;
+    // `timeout_seconds` 是**宿主的**参数（模型能看到、也能显式给）：算完超时就摘掉，别让工具收到
+    // 一个它没法处理的键。工具自报的 `timeout_seconds` 是另一层（manifest，作者的默认值）。
+    let limit = crate::tools::effective_timeout(
+        crate::tools::take_timeout_param(&mut args),
+        manifest_timeout,
+    );
     if let Some(map) = args.as_object_mut() {
         map.retain(|key, _| !key.starts_with('_'));
     }
@@ -211,9 +212,6 @@ async fn invoke(
         "tool": name,
     })
     .to_string();
-
-    // 超时已经在 `install` 里算好了（`effective_timeout`：`_timeout` > `timeout_seconds` > 缺省，
-    // `0` = 不限时）。
 
     let mut cmd = tokio::process::Command::new(path);
     cmd.stdin(Stdio::piped())
@@ -654,12 +652,11 @@ printf '{"body":"第一行\\n第二行\\n","limits":{"lines":0}}'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **超时的配置键统一成 `_timeout`**（与内置工具同名）：`[tools.<name>] _timeout` 盖掉工具自报的
-    /// `timeout_seconds`；bin 工具用过的旧键 `_timeout_seconds` 仍然认（带一次告警）。
-    ///
-    /// 用「睡 2s 的工具 + 1s 预算」验：被杀了 = 预算真的生效了，没杀 = 还在用旧路径。
+    /// **超时是公开参数 `timeout_seconds`**：模型能给（`args` 里）、配置也能给默认值
+    /// （`[tools.<name>] timeout_seconds`，走注入）；工具自报的 manifest 值排在它俩后面。
+    /// 而且它**不进工具**：`args` 里被宿主摘掉。
     #[tokio::test]
-    async fn config_timeout_overrides_the_manifest_and_keeps_the_old_key() {
+    async fn timeout_seconds_is_a_host_param_that_never_reaches_the_tool() {
         let dir = tmpdir("ctimeout");
         let path = script(
             &dir,
@@ -669,33 +666,78 @@ if [ "$1" = "--schema" ]; then
   echo '{"contract":1,"name":"sleeper","parameters":{"type":"object","properties":{}},"timeout_seconds":600}'
   exit 0
 fi
-cat >/dev/null
-sleep 2
-printf '{"body":"醒了"}'
+in=$(cat)
+# `"fast":true` 的调用不睡（只有验超时的那次需要真的慢）
+case "$in" in
+  *'"fast":true'*) ;;
+  *) sleep 2 ;;
+esac
+printf '{"body":"醒了","state":%s}' "$in"
 "#,
         );
         let tool = BinTool::load(&path).expect("--schema 该能被解析");
         assert_eq!(tool.timeout_seconds, Some(600), "manifest 的超时要留着");
 
-        let with = |key: &str| {
-            let mut defaults = std::collections::HashMap::new();
-            let mut table = toml::Table::new();
-            table.insert(key.to_string(), toml::Value::Integer(1));
-            defaults.insert("sleeper".to_string(), table);
-            tool.install(Registry::empty(defaults))
-                .expect("装得进注册表")
-        };
-        for key in ["_timeout", "_timeout_seconds"] {
-            let out = with(key)
-                .dispatch("sleeper", &json!({}), Ctx::default())
-                .await
-                .unwrap();
-            assert!(
-                matches!(out.status, Status::Timeout { secs: 1 }),
-                "`{key} = 1` 该盖掉 manifest 的 600s：{:?} {out}",
-                out.status
-            );
-        }
+        // ① 模型给的 `timeout_seconds` 不进工具（state 里回显的 args 该没有它）
+        let registry = tool.install(Registry::empty(Default::default())).unwrap();
+        let spec = registry.tool_specs().remove(0);
+        assert!(
+            spec["function"]["parameters"]["properties"]
+                .get("timeout_seconds")
+                .is_some(),
+            "宿主该把 `timeout_seconds` 加进模型可见的 schema：{spec}"
+        );
+        let out = registry
+            .dispatch(
+                "sleeper",
+                &json!({"q": 1, "fast": true, "timeout_seconds": 30}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        let state = out
+            .headers
+            .iter()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.clone())
+            .expect("`state` 该进头区");
+        assert_eq!(state["args"]["q"], 1, "{state}");
+        assert!(
+            state["args"].get("timeout_seconds").is_none(),
+            "`timeout_seconds` 是宿主的参数，不该出现在工具收到的 args 里：{state}"
+        );
+
+        // ② 配置给的默认值：1s 盖掉 manifest 的 600s（真睡 2s → 被杀）
+        let mut defaults = std::collections::HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert("timeout_seconds".to_string(), toml::Value::Integer(1));
+        defaults.insert("sleeper".to_string(), table);
+        let registry = tool.install(Registry::empty(defaults)).unwrap();
+        let out = registry
+            .dispatch("sleeper", &json!({}), Ctx::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out.status, Status::Timeout { secs: 1 }),
+            "配置的 1s 该盖掉 manifest 的 600s：{:?} {out}",
+            out.status
+        );
+
+        // ③ 旧键 `_timeout` 不再生效（只告警）→ 不注入，工具照常跑完
+        let mut defaults = std::collections::HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert("_timeout".to_string(), toml::Value::Integer(1));
+        defaults.insert("sleeper".to_string(), table);
+        let registry = tool.install(Registry::empty(defaults)).unwrap();
+        let out = registry
+            .dispatch("sleeper", &json!({"fast": true}), Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status,
+            Status::Success,
+            "旧键不生效（要告警，不静默生效）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
