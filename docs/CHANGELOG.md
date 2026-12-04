@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（review 修的两处：`brief()` 中文 panic、过期文档里的 `context gc`）
+
+用户让「review 一下 src/」。除了这份记录，查出来的东西按严重度排过（P1 真崩 / P2 文档与代码不一致 /
+P3 小问题），这一条只落**当场修掉**的部分：
+
+- **P1 真 panic**：`LlmError::brief()` 里 `s.truncate(240)` 是**按字节**切 —— `one_line` 只保证
+  ≤240 **字符**（中文可到 720 字节），所以重试日志碰上一段中文报错正文就可能正好切在字中间
+  （`assertion failed: self.is_char_boundary`）。而 `brief()` 就在 `with_retry` 的日志里 →
+  一次失败请求 + 一条中文错误就能把这一轮带崩。修法：删掉那行（长度上限 `one_line` 里已经按
+  chars 收过）。回归测试 `llm::tests::error_brief_survives_non_ascii_text`（纯中文 / 混合 / 纯 ASCII）。
+- **P2 动态工具的 `timeout_seconds` 取参太窄**：只认 JSON 整数，模型把 `30` 发成 `30.0`（或写成
+  `"30"`）会被**静默忽略**、退回 120s —— 内置工具那边 serde 会直接报「参数解析失败」（模型看得见），
+  两边反应不一致。现在 `take_timeout_param` 认「值为整数的浮点」和纯数字字符串，其余告警
+  （`log::warn`）后按缺省。测试 `tools::tests::timeout_param_accepts_float_and_string_forms`。
+- **P2 过期文档**：`src/cli.rs` 的模块头、`src/context.rs` 的模块头/注释、`src/session.rs` 两处注释、
+  `docs/internals.md` 的子命令清单等仍在说 `pie context info|verify|gc` / `pie files gc` —— 这些子命令
+  **早就退场了**（`docs/session-state.md §6`：引用追踪被目录边界替代）。连同「落盘件被 gc 收走」这类
+  错误的失败原因一起改准，并明确写出**现状**：`context/` / `windows/` 的原文只涨不减、没有回收路径
+  （要清只能手工删目录）。`MEMORY.md` 那条「`-s <外部路径>` 不进 gc 统计」的待办也换成了这条现状。
+- 没动的 P3（留给以后）：`read` / `edit` 仍整份 `read_to_string`（大文件 OOM，根修是流式上限）；
+  TUI 滚动偏移是 `u16`（>65535 显示行的会话滚不到最顶）；`ohos::net` 的 `getsockopt` shim 写
+  `*optval` 前没校验 `*optlen >= 4`。
+
 ## 2026-12-04（五）（超时成了公开参数 `timeout_seconds`；注入统一成「参数默认值」）
 
 用户拍板两条：① bash / repl 的 `timeout` 参数改名 `timeout_seconds`，bin / wasm 也加同一个参数

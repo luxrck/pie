@@ -98,8 +98,27 @@ pub(crate) fn with_timeout_param(parameters: &Value) -> Value {
 }
 
 /// 把宿主自己的参数 `timeout_seconds` 从 `args` 里摘下来（工具看不到它）。
+///
+/// 认整数、认「值是整数的浮点」（模型常把 `30` 发成 `30.0`）、认纯数字字符串；其余一律当没给
+/// —— **但会告警**：内置工具的 serde 遇到这种值直接回「参数解析失败」（模型看得见），动态工具
+/// 这里没有 serde 兜底，静默退回 120s 比报错更难查。
 pub(crate) fn take_timeout_param(args: &mut Value) -> Option<i64> {
-    args.as_object_mut()?.remove("timeout_seconds")?.as_i64()
+    let value = args.as_object_mut()?.remove("timeout_seconds")?;
+    let secs = match &value {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            let f = n.as_f64()?;
+            // 浮点 → 整数的 `as` 是饱和转换，所以先夹范围（`-3` = 不限时，保留负号）
+            (f.fract() == 0.0 && f.abs() < i64::MAX as f64).then_some(f as i64)
+        }),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    };
+    if secs.is_none() {
+        crate::log::warn(format!(
+            "[warn] `timeout_seconds` 不是整数秒（{value}），按缺省处理"
+        ));
+    }
+    secs
 }
 
 /// 工具的正文：一段文本 + 「全文太长已落盘」时的指针。
@@ -127,7 +146,7 @@ impl ToolBody {
                 spill: None,
             };
         };
-        // 前缀 = 工具名（`context/<名字>-<hash>`，看目录 / `pie context info` 时认得出是哪个工具）
+        // 前缀 = 工具名（`context/<名字>-<hash>`：直接翻目录时认得出是哪个工具落的）
         let prefix = if ctx.name.is_empty() {
             "tool"
         } else {
@@ -4349,6 +4368,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.0.contains("收到: (空命令)"), "{e}");
+    }
+
+    /// 动态工具的 `timeout_seconds` 取参：整数 / `30.0` / `"30"` 都认，别的当没给（但要告警）；
+    /// 无论认得认不得，都得从工具的 `args` 里摘干净。
+    #[test]
+    fn timeout_param_accepts_float_and_string_forms() {
+        let take = |v: Value| {
+            let mut args = json!({ "timeout_seconds": v, "keep": 1 });
+            let got = take_timeout_param(&mut args);
+            (got, args)
+        };
+        assert_eq!(take(json!(5)).0, Some(5));
+        assert_eq!(take(json!(5.0)).0, Some(5), "模型常把 30 发成 30.0");
+        assert_eq!(take(json!("5")).0, Some(5));
+        assert_eq!(take(json!(-3)).0, Some(-3), "负数 = 不限时，原样交给调用方");
+        assert_eq!(take(json!(5.5)).0, None, "半秒不猜");
+        let (got, rest) = take(json!("soon"));
+        assert_eq!(got, None);
+        assert_eq!(rest, json!({"keep": 1}), "摘掉了，工具看不到它");
     }
 
     /// 注入 = **给参数一个默认值**：`[tools.bash] timeout_seconds = 1` 就是给 bash 的公开参数

@@ -136,7 +136,9 @@
 - 工具 schema 没有逐字对拍契约测试（只有 `builtin_tool_names` 钉注册名与顺序）。
 - 扩展想「拦下 + 暂停回合」只能用 `S.cancel()`（答复会变成 `CANCEL_TEXT`，看着像用户按了 Esc）；
   语义更准的做法要改核心层（当初显式砍掉的地方），**先问**。
-- `-s <外部路径>` 的会话不在 `context gc` / `verify` 统计里 → 其引用原文会被回收（用户拍板：先记 TODO）。
+- **落盘原文没有回收路径**：`context/` / `windows/` 只涨不减（`context gc` / `files gc` 从来没实现，
+  引用追踪那一层已退场，见 `docs/session-state.md §6`；`src/cli.rs` 的旧 doc 已改准）。
+  要清理只能手工删目录；`-s <外部路径>` 的会话更是连自动清理都没有。
 - TUI：`Config.theme` 已接线，仍缺明暗自适应（无 OSC 11 探测）与 `/theme` 运行中热切。
 - **SDK 侧**（细见 `docs/sdk.md`）：`python/pie/_batch.py`（Rust `Batch` 的 Python 重写）与「不搞两套」冲突，删还是绑 Rust 版待拍板；
   `examples/scenes_workflow.py` 端到端等用户真跑一次（会花钱）；`Reply::Ask`（插件向用户提问）是候选；

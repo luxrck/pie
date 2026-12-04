@@ -1,5 +1,7 @@
 //! 上下文管理层：三级压缩（工具级 / 轮次级 / 会话级）+ 原文落盘指针。
-//! （`context/` 的维护——引用扫描与垃圾判定——在 [`crate::cli`]，与图片副本那份同类。）
+//!
+//! ⚠ 落盘原文（`context/` / `windows/`）**没有回收路径**：引用扫描 + `context gc` 那一层已退场
+//! （`docs/session-state.md §6`：目录边界替代了引用追踪），所以这里只管写、不管删。
 //!
 //! 消息是扁平 `Vec<Message>`（没有类层级），靠 `role` + `compaction` + `synthetic` 判定，
 //! 三种压缩都以「就地改写消息列表」实现：
@@ -498,7 +500,7 @@ fn compact_turn_span(
         final_text
     });
     let body = lines.join("\n");
-    // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对，`/context info` 拿它报账
+    // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对
     let folded = span.len();
     if let Some(path) = &path {
         cb(CompactEvent::turn_at(path, &body, folded, tokens_before));
@@ -1058,9 +1060,9 @@ mod tests {
     }
 
     /// 工具自带落盘（`ToolOutput.spill`）→ 消息**构造时**就带上 `compaction` 元数据，
-    /// 并由会话层记一条压缩流水；两者都引用那份文件 → `context gc` 不能把它当垃圾删。
+    /// 并由会话层记一条压缩流水；回放（`full_history`）靠它把全文展开回去。
     #[test]
-    fn shell_spill_is_set_on_the_message_and_gc_keeps_it() {
+    fn shell_spill_is_set_on_the_message_for_replay() {
         let _g = env_lock();
         let dir = pie_dir_tmp("spill");
         let full = raw(&long_body(200), "bash");

@@ -1,5 +1,7 @@
-//! 会话 / 图片文件的**列表与维护**：`pie sessions`、`pie files list|gc`、`pie context info|verify|gc`
-//! 这些子命令的数据源。
+//! 会话 / 图片文件**列表**这些子命令的数据源：`pie sessions`、`pie files list|rm|upload`。
+//!
+//! ⚠ **没有 `context gc` / `files gc`**：引用追踪那一层已退场（`docs/session-state.md §6`），
+//! `context/` 与 `windows/` 里的落盘原文目前**不过期、不回收**。
 //!
 //! 为什么单独一处：`session.rs` 那边是**会话本身**（加载 / 落盘 / 回合循环 / 图片上传），
 //! 这里则是「扫 `sessions/`、`files/`，按 id 找文件，算谁可以被回收」这类**只读磁盘的批量逻辑**——

@@ -82,10 +82,10 @@ pie 最初是一套**纯 Python 实现**；2026-09-23 用户把整套代码重�
   `raw_path` / `raw_hash` / `raw_len` / `raw_tokens` / `synthetic`），但**绝不能进 API 请求体**
   （发模型前统一过 `Message::to_api()`）。
 - **落盘时间统一 unix 秒数字**：manifest 的 `ts`、`__meta__.files[].uploaded_at` 从 ISO 串改成
-  数字；旧 manifest 里的 ISO 串**不解析**，`pie context info` 原样打印。落盘原文用 `indent=1`
-  的 JSON（对齐旧版 `json.dumps(..., indent=1)`）。
-- **目录分工**：压缩落盘在 `~/.pie/context/`（`context gc` 的地盘），`/clear` 主动归档的窗口块在
-  `~/.pie/windows/`（gc 不碰）——与旧版同一分工。
+  数字；旧 manifest 里的 ISO 串**不解析**。落盘原文用 `indent=1` 的 JSON（对齐旧版
+  `json.dumps(..., indent=1)`）。
+- **目录分工**：压缩落盘在 `~/.pie/context/`，`/clear` 主动归档的窗口块在 `~/.pie/windows/`
+  ——与旧版同一分工（两边都没有 gc，见 `docs/session-state.md §6`）。
 
 ### 模型层
 

@@ -115,13 +115,13 @@ pub enum Compaction {
     Turn {
         path: Option<String>,
         /// 压之前的水位（`prompt_tokens`，`None` = 不知道）。对齐 pi 的 `tokensBefore`：
-        /// `/context info` 才能回答"这次压掉了多少 token"，而不是只靠条数估。
+        /// 记下来才回答得了「这次压掉了多少 token」（审计子命令已退场，值仍在会话文件里）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_before: Option<usize>,
         /// 这条摘要**折叠了原先多少条消息**（`None` = 旧会话没记）。
         ///
         /// 有了它，「回滚 / 换摘要提示词重压」才核对得起来：落盘件里的原文条数必须与它相等；
-        /// 也才回答得了「这条摘要代表多少历史」（`/context info` 就是这么统计的）。
+        /// 也才回答得了「这条摘要代表多少历史」。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
     },
@@ -709,14 +709,14 @@ impl LlmError {
     }
 
     /// 日志里的一行摘要（`[retry] …（异常摘要）`）。
+    ///
+    /// ⚠ 别再对结果做 `String::truncate(n)`：那是**按字节**切，中文错误正文（服务端报错、
+    /// 含中文的路径）会让 n 落在字符中间 → `is_char_boundary` 断言 panic。长度上限已经在
+    /// [`one_line`] 里按 **chars** 收过了。
     fn brief(&self) -> String {
         match self {
             LlmError::Transport(e) => format!("{}: {}", type_prefix(e), chain(e)),
-            other => {
-                let mut s = one_line(&other.to_string());
-                s.truncate(240);
-                s
-            }
+            other => one_line(&other.to_string()),
         }
     }
 }
@@ -2748,5 +2748,19 @@ mod tests {
         }
         assert!(chunks.is_empty());
         assert!(feed_sse_line("data: [DONE]", &mut state, &mut |_| {}, &emitted).unwrap());
+    }
+
+    /// `brief()` 是**重试日志**用的：中文报错正文以前会踩 `String::truncate(240)`（按字节切，
+    /// 240 落在字符中间就 panic）。现在长度只在 `one_line` 里按 chars 收，纯中文也必须安全。
+    #[test]
+    fn error_brief_survives_non_ascii_text() {
+        for body in ["中文".repeat(200), "a".repeat(300), "中文abc".repeat(80)] {
+            let brief = LlmError::Protocol(body.clone()).brief();
+            assert!(!brief.is_empty(), "{body:.10}");
+            assert!(brief.chars().count() <= 240, "{}", brief.chars().count());
+        }
+        // 混合内容也不行：首字节是 ASCII、后面全是 CJK 时 240 不再是字符边界
+        let brief = LlmError::Protocol(format!("x{}", "中文".repeat(200))).brief();
+        assert!(brief.chars().count() <= 240);
     }
 }
