@@ -178,7 +178,7 @@ fn window_summary_text(path: &Path, body: &str) -> String {
 }
 
 /// **会话级压缩（第三级，level 3）**：把当前窗口的历史（`messages[1..]`，旧窗口摘要除外）
-/// 写进 `~/.pie/windows/` 成一块窗口块，并按「system + 各窗口摘要」重开窗口。
+/// 写进会话目录的 `windows/` 成一块窗口块，并按「system + 各窗口摘要」重开窗口。
 /// 返回（新块路径, 流水事件）；没有可归档的内容 → `Ok(None)`；落盘失败 → `Err`（调用方**不动窗口**）。
 ///
 /// ⚠ **只有用户手动触发**（`Session::clear_window` ← `/clear`）：换窗口会让当前轮的工作记忆

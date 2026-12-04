@@ -265,7 +265,7 @@ impl PySession {
         Ok(self.lock()?.usage_report())
     }
 
-    /// `/clear`：把当前窗口归档成**窗口块**（`~/.pie/windows/`）后开新窗口，
+    /// `/clear`：把当前窗口归档成**窗口块**（会话目录的 `windows/`）后开新窗口，
     /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`history` 能展开）。
     fn clear_window(&self) -> PyResult<usize> {
         Ok(self.lock()?.clear_window()?)

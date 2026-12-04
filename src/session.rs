@@ -2997,10 +2997,10 @@ impl Session {
         self.state.tool_states().clear();
     }
 
-    /// `/clear`：把当前窗口（system 与**既有窗口摘要**除外）整块写进 `~/.pie/windows/` 落盘，开新窗口。
+    /// `/clear`：把当前窗口（system 与**既有窗口摘要**除外）整块写进会话目录的 `windows/`，开新窗口。
     ///
     /// 新窗口 = 重建的 system prompt + **所有**窗口块的「摘要 + 指针」（旧摘要原地留着，
-    /// 末尾接上刚归档那一块的新摘要）：可见上下文立刻瘦下来，原文仍在 `~/.pie/windows/`
+    /// 末尾接上刚归档那一块的新摘要）：可见上下文立刻瘦下来，原文仍在 `<会话目录>/windows/`
     /// 可经指针回查（`history` / resume 都能展开）。
     ///
     /// 这就是**第三级（会话级）压缩**，只是**只由用户手动触发**（自动压缩只做工具级 / 轮次级）：
@@ -4158,7 +4158,7 @@ mod tests {
         });
     }
 
-    /// `/clear`：把当前窗口写进 `~/.pie/windows/`、只留「system + 各窗口块的摘要/指针」，
+    /// `/clear`：把当前窗口写进会话目录的 `windows/`、只留「system + 各窗口块的摘要/指针」，
     /// 而且这段历史**能经 `full_history` 原样展开回来**（归档不能丢信息）。
     #[test]
     fn clear_window_archives_and_expands_back() {

@@ -121,7 +121,7 @@ mod tests {
     /// 一张三列表：自然宽度远超窄窗口。
     const TABLE: &str = r#"| 命令 | Python | Rust |
 |---|---|---|
-| `/clear` | `session.clear_window()`，归档窗口到 `~/.pie/windows/` | 与 `/reset` 同实现，仅 `reset()`，提示「窗口归档未接」 |
+| `/clear` | `session.clear_window()`，归档窗口到会话目录的 `windows/` | 与 `/reset` 同实现，仅 `reset()`，提示「窗口归档未接」 |
 | `/reset` | 清历史 | 清历史（cells 也清） |
 "#;
 

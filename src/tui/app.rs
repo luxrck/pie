@@ -1281,7 +1281,11 @@ impl App {
                     Ok(n) => {
                         let _ = s.save();
                         // 消息流**不动**（刚归档的东西还能往上翻着看）
-                        format!("已切换新窗口（现有 {n} 个历史窗口块，文件在 ~/.pie/windows/，可经指针回查）")
+                        // 窗口块跟着会话走（`<会话目录>/windows/`），别写死全局路径
+                        format!(
+                            "已切换新窗口（现有 {n} 个历史窗口块，原文在 {}，可经指针回查）",
+                            s.path.join("windows").display()
+                        )
                     }
                     Err(e) => format!("切换窗口失败：{e}"),
                 })
@@ -4759,7 +4763,7 @@ mod tests {
     /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻），
     /// `/reset` 只清历史（消息流也清）。
     ///
-    /// ⚠ 走 `PIE_HOME` 临时目录：窗口块落在 `$PIE_HOME/windows/`、会话与配置也写在那下面，
+    /// ⚠ 走 `PIE_HOME` 临时目录：会话（含它下面的 `windows/`）与配置都写在那下面，
     /// 不重定向就落到用户真实的 `~/.pie/`。
     #[test]
     fn clear_archives_window_and_reset_wipes_history() {
@@ -4780,6 +4784,11 @@ mod tests {
         assert!(
             dir.join("sessions").exists(),
             "窗口块落在会话目录下的 windows/"
+        );
+        assert!(
+            notice.contains(&*dir.join("sessions").display().to_string())
+                && !notice.contains(".pie/windows"),
+            "提示要给真实目录（会话目录下的 windows/）：{notice}"
         );
         assert!(
             app.cells.iter().any(|c| matches!(c, Cell::User(_))),
