@@ -56,6 +56,9 @@
   `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `compaction`。
   新加字段一律照这个来，别混进请求体。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
+- **工具正文有天花板**（2026-12-04）：`bash` 1000 行 / `read` 2000 行（= `DYNAMIC_LIMITS`）/ bin·wasm 工具 2000 行，
+  字节一律 128 KiB（不设上限 → 一条 tool 消息就能把请求体撑到网关 413，而且没 usage 可压）。兜底写在工具里
+  （`Bash::DEFAULT_MAX_*` / `Read::DEFAULT_MAX_*`），只补配置里**没配的那一项**；单行超长也是行内切（退到字符边界）。
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。

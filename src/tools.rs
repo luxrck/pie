@@ -830,7 +830,7 @@ fn head_prefix(out: &str, max_lines: Option<i64>, max_bytes: Option<i64>) -> Opt
 // `#[schemars(description = …)]` 显式给（它盖掉 doc，见下面的 `Edit`）。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "读取文件内容（UTF-8）：默认整份读回；超限只给开头，并在头区给 `lines` / `total` / `next`（`next` 就是继续读的 offset；内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）。\n读取文档（PDF / Word / PowerPoint / Excel / EPUB / MOBI）时内容会先解析或转成 Markdown 再随对话发送给模型（offset / limit 无效；没开文档投递时只报大小）。\n其他二进制只报大小。"
+    description = "读取文件内容（UTF-8）：默认整份读回（大文件有兜底上限：2000 行 / 128 KiB）；超限只给开头，并在头区给 `lines` / `total` / `next`（`next` 就是继续读的 offset；内容可再生，不落盘）。\n读取图片（PNG / JPEG / GIF / WebP / BMP）时返回图像引用，图片内容会作为多模态图像消息随对话发送给模型（offset / limit 对图片无效）。\n读取文档（PDF / Word / PowerPoint / Excel / EPUB / MOBI）时内容会先解析或转成 Markdown 再随对话发送给模型（offset / limit 无效；没开文档投递时只报大小）。\n其他二进制只报大小。"
 )]
 pub struct Read {
     /// Path to the file to read (relative or absolute)
@@ -858,6 +858,28 @@ pub struct Read {
     /// 纯文本以外的数据文档（表格 / 电子书）单文件上限（服务端 32 MiB）。
     #[schemars(skip)]
     pub _max_data_bytes: Option<usize>,
+}
+
+impl Read {
+    /// 文本正文的**行数兜底上限**：`[tools.read] _max_lines` 没配时用它。
+    ///
+    /// 为什么要有兜底（原本默认是 `None` = 不设上限）：不设上限时读一个几十 MB 的日志 /
+    /// 单行 dump，整份内容就进了**一条** tool 消息，之后每个请求都重发它 → 网关（openresty 的
+    /// `client_max_body_size`）直接 413，而且压不动（水位只认 API 上报的 `prompt_tokens`，
+    /// 413 没有 usage）。
+    ///
+    /// 取 [`DYNAMIC_LIMITS`] 那一档（2000 行 / 128 KiB）：整个工具层就一个天花板，只有 `bash`
+    /// 更紧（1000 行 —— 它的命令重跑一次就有）。read 撞上限**零损失**：内容可再生、不落盘，
+    /// 头区的 `next` 直接就是续读的 offset。
+    ///
+    /// 兜底写在**工具里**而不是 [`crate::config::Config::tool_defaults`]：它是「一条 tool
+    /// 消息不许比这更大」的硬天花板，`Registry`（SDK / wasm 的 `call-tool` / 单测）不经过配置
+    /// 也得守着；配置只能在这里**覆盖**它（`0` 在参数校验里就被拒了，所以「关掉」得写个大数）。
+    const DEFAULT_MAX_LINES: usize = 2000;
+
+    /// 文本正文的**字节**兜底上限（128 KiB，同 [`DYNAMIC_LIMITS`]）：理由同上。
+    /// 单行超长（minified js/json / 一整段 base64）也受限 —— 一行都装不下时行内切到预算处。
+    const DEFAULT_MAX_BYTES: usize = 128 * 1024;
 }
 
 impl Tool for Read {
@@ -1068,33 +1090,43 @@ impl Tool for Read {
                 return err(format!("{label} 无效: {v}（必须为正整数或 None）"));
             }
         }
+        // 兜底：配置没配就取默认（`0` 已被上面拒掉，所以这里只会是 `None`）
+        let _max_lines = Some(_max_lines.unwrap_or(Self::DEFAULT_MAX_LINES));
+        let _max_bytes = Some(_max_bytes.unwrap_or(Self::DEFAULT_MAX_BYTES));
         let start = offset.unwrap_or(1).saturating_sub(1);
         let mut want = total - start;
         if let Some(l) = limit {
             want = want.min(l);
         }
-        // 字节预算：从 start 起累计「行 + 1（换行）」字节不超过 `_max_bytes` 的行数（至少 1 行，
-        // 保证单行超长也读得到）。这些行**不含**换行（`lines()` 已经去掉了），所以每行要 +1 才对得上
-        // 磁盘上的实际大小——与 bash 那侧不同（它的行含 `\n`，见 `Bash::call`）。
-        let lines_by_bytes = |start: usize, max_bytes: usize| -> usize {
-            let mut n = 0usize;
-            let mut sz = 0usize;
-            for line in lines.iter().skip(start) {
-                let b = line.len() + 1;
-                if sz + b > max_bytes && n > 0 {
-                    break;
-                }
-                sz += b;
-                n += 1;
-            }
-            n
-        };
+        // 字节预算：先按**整行**装（`lines()` 已经把换行去掉，磁盘上每行还多占 1 字节，所以是 len+1）；
+        // 一行都装不下（单行超长：minified js/json、一整段 base64）就退成**行内切**—— 不能因为
+        // 「至少留一行」就把几百 KB 的一条长行整行给出去（它会跟着每个请求重发，网关卡在请求体大小上）。
+        // 切点退到字符边界：按字节切中文 / emoji 会得到非法 UTF-8。
         let mut cap = want;
+        let mut cut: Option<usize> = None; // `Some(end)` = 只给这一行的前 `end` 字节
         if let Some(m) = _max_lines {
             cap = cap.min(m);
         }
         if let Some(m) = _max_bytes {
-            cap = cap.min(lines_by_bytes(start, m));
+            let mut whole = 0usize;
+            let mut sz = 0usize;
+            for line in lines.iter().skip(start) {
+                if sz + line.len() + 1 > m {
+                    break;
+                }
+                sz += line.len() + 1;
+                whole += 1;
+            }
+            if whole == 0 && start < total {
+                let line = lines[start];
+                let mut end = m.min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                cut = Some(end);
+                whole = 1;
+            }
+            cap = cap.min(whole);
         }
         let picked = &lines[start..(start + cap).min(lines.len())];
         // 记一笔快照（**整文件**内容 + 这次读到的行区间）：`edit` 靠它区分「抄错了 / 手里那份是旧的 /
@@ -1106,7 +1138,18 @@ impl Tool for Read {
         );
         let omitted = want - picked.len();
 
-        let body = picked.join("\n");
+        let mut body = picked.join("\n");
+        if let Some(end) = cut {
+            // 半行**必须说出来**：不说模型会当这一行就这么长（还会照抄进 `edit` 的 oldText）。
+            // 行区间已经算作读过，`next` 跳过这一行的剩下部分。
+            body.truncate(end);
+            body.push_str(&format!(
+                "\n…（第 {} 行共 {} 字节，超过单次读取的字节上限，只显示前 {end} 字节；\
+                 整行请用 bash 的 `head -c` / `cut -c` 取）",
+                start + 1,
+                lines[start].len(),
+            ));
+        }
         let mut headers = Header::new();
         headers.push((
             "lines".into(),
@@ -3369,6 +3412,96 @@ mod tests {
             .unwrap();
         assert_eq!(headers_of(&out)["lines"], json!("1-2"), "{out}");
         assert_eq!(headers_of(&out)["next"], json!(3), "{out}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// `[tools.read]` **没配**时也要有兜底（与 bash 同一类风险：一条 tool 消息把请求体撑到 413）。
+    /// 默认 2000 行 / 128 KiB；撞上限零损失 —— 不落盘（内容可再生），`next` 就是续读的 offset。
+    #[tokio::test]
+    async fn read_has_a_default_output_budget() {
+        let reg = builtin();
+        let p = tmp("read-budget.txt");
+        let lines: Vec<String> = (1..=2100).map(|i| format!("line{i}")).collect();
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let path = p.to_str().unwrap();
+
+        // 行数：2100 行超了 2000 行的兜底 → 只给前 2000 行 + `next` 指向 2001
+        let out = reg
+            .dispatch("read", &json!({"path": path}), Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["lines"], json!("1-2000"), "{out}");
+        assert_eq!(headers_of(&out)["total"], json!(2100), "{out}");
+        assert_eq!(headers_of(&out)["next"], json!(2001), "{out}");
+        assert!(out.body.content.ends_with("line2000"), "只给开头");
+        assert!(!out.body.content.contains("line2001"), "{out}");
+        assert!(out.body.spill.is_none(), "read 可再生 → 不落盘");
+
+        // 配置里显式写的小值仍然优先（兜底只补 `None`）
+        let out = reg
+            .dispatch(
+                "read",
+                &json!({"path": path, "_max_lines": 5}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["lines"], json!("1-5"), "{out}");
+        assert_eq!(headers_of(&out)["next"], json!(6), "{out}");
+
+        // 小文件照旧整份读回 —— 没截断就不该给 `next`（那会让人以为还有下文）
+        let small = tmp("read-budget-small.txt");
+        std::fs::write(&small, "a\nb\nc\n").unwrap();
+        let out = reg
+            .dispatch(
+                "read",
+                &json!({"path": small.to_str().unwrap()}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.body.content, "a\nb\nc", "{out}");
+        assert!(!headers_of(&out).contains_key("next"), "{out}");
+        let _ = std::fs::remove_file(&small);
+
+        // **单行超长**：400 KB 的一行（minified js/json 那种）以前整行给出去，等于没兜底
+        let long = tmp("read-budget-long.txt");
+        std::fs::write(&long, "x".repeat(400 * 1024) + "\n").unwrap();
+        let out = reg
+            .dispatch(
+                "read",
+                &json!({"path": long.to_str().unwrap()}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["lines"], json!("1-1"), "{out}");
+        assert_eq!(headers_of(&out)["total"], json!(1), "{out}");
+        let body = &out.body.content;
+        let head = body.split('\n').next().unwrap();
+        assert_eq!(head.len(), 128 * 1024, "切到字节上限");
+        assert!(
+            body.contains("第 1 行共 409600 字节"),
+            "半行要说出来：{body}"
+        );
+        assert!(body.contains("head -c"), "要给取法：{body}");
+        let _ = std::fs::remove_file(&long);
+
+        // 多字节字符：切点必须退到字符边界（不退就是非法 UTF-8 / 也害 `edit` 抄不对）
+        let cjk = tmp("read-budget-cjk.txt");
+        std::fs::write(&cjk, "中".repeat(50_000) + "\n").unwrap(); // 单行 150 KB
+        let out = reg
+            .dispatch(
+                "read",
+                &json!({"path": cjk.to_str().unwrap()}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        let head = out.body.content.split('\n').next().unwrap();
+        assert!(head.len() <= 128 * 1024, "预算内：{}", head.len());
+        assert_eq!(head, "中".repeat(head.len() / 3), "切在整字上");
+        let _ = std::fs::remove_file(&cjk);
         let _ = std::fs::remove_file(&p);
     }
 

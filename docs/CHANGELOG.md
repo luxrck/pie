@@ -2,6 +2,28 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（`read` 也有兜底了：默认 2000 行 / 128 KiB）
+
+上一条给 `bash` 加了输出兜底，`read` 是同一类风险的另一半：读一个几十 MB 的日志 / 单行 dump，整份内容
+进**一条** tool 消息 → 413。现在 `Read::DEFAULT_MAX_LINES = 2000` / `DEFAULT_MAX_BYTES = 128 KiB`
+（`[tools.read]` 里没配那一项才生效；`0` 本来就被参数校验拒掉，所以「关掉」得写个大数）。
+
+- **为什么是 2000 / 128 KiB**：就是 `DYNAMIC_LIMITS` 那一档 —— 整个工具层只养一个天花板，只有 `bash`
+  更紧（1000 行，它的命令重跑一次就有）。2000 行盖住绝大多数源码文件（≈ 25k tokens 一次），再大的
+  文件本来也该分页读；字节 128 KiB 与 bash / 动态工具同一个数。
+- **撞上限零损失**：`read` 的内容可再生 → 不落盘，头区的 `lines` / `total` / `next` 就是分页凭据
+  （`next` 直接是续读的 `offset`）。小文件行为不变（**没有** `next`）。
+- **单行超长也受限**：一行都装不下（minified js/json、一整段 base64）时**行内切**到预算处，切点退到字符
+  边界；正文末尾补一句「第 N 行共 X 字节，只显示前 Y 字节；整行用 bash 的 `head -c` / `cut -c` 取」——
+  半行必须说出来，否则模型会当这一行就这么长（还会照抄进 `edit` 的 oldText）。`next` 跳过这一行的剩下部分。
+  ⚠ 这改了 `read` 的旧行为：以前「至少留一行」会把整条长行全给出去。
+- 兜底写在 `Read::call` 而不是 `Config::tool_defaults`：它是「一条 tool 消息不许更大」的硬天花板，裸
+  `Registry`（SDK / wasm `call-tool` / 单测）不经过配置也得守着。`read` 的 description 也写明了这个上限
+  （「默认整份读回」以前是字面意思）。
+- 测试：`read_has_a_default_output_budget`（2100 行 / 显式小值优先 / 小文件无 `next` / 400 KB 单行 /
+  中文单行切在整字上）。验证：`cargo test --lib` **524 全绿**、`cargo fmt --all --check` 干净、clippy 在
+  `tools.rs` 无新告警、`cargo check --features repl` 过。
+
 ## 2026-12-04（五）（bash 输出兜底：默认 1000 行 / 128 KiB，字节预算管到单行）
 
 `[tools.bash]` 不配 `_max_lines` / `_max_bytes` 时，一条工具结果**不设上限** → 一次几十 MB 的 `print` / dump
@@ -16,13 +38,13 @@
   而多行时又会把半行接在完整行后面。现在一行装不下就在**行内**切到预算处（退到字符边界，中文 / emoji
   不会被切成非法 UTF-8），且只在「一行都还没放进去」时才切半行。
   ⚠ 改的是 `ToolBody::fit` 的公共逻辑 → `bash` / `repl` / bin / wasm 工具一起生效；`read` 走自己的行级
-  逻辑（`_max_*` 默认仍是 `None`），不受影响。
+  逻辑，不受影响（它有自己的兜底，见上一条）。
 - 测试：`bash_has_a_default_output_budget`（1001 行 / 3×60 KB / 单行 320 KB / 未超限 / 显式 `0`）、
   `head_prefix_cuts_inside_an_oversized_first_line`（切点、字符边界、行数预算仍是主口径）；
   `stderr_is_drained_even_when_it_is_a_separate_pipe` 的预算调到远大于它的输出（它瞄的是「stderr 有没有被
   读干净」，不该被上限干扰）。验证：`cargo test --lib` **523 全绿**；`rustfmt --check` / `clippy` 在
   `tools.rs` 上没有新告警。
-- 仍未做：`read` / `repl` 没有兜底（超大文本文件、pandas dump 是同一类风险）；`collect` 仍然先把全部输出
+- 仍未做：`repl` 没有兜底（pandas dump 是同一类风险；`read` 已在上一条补上）；`collect` 仍然先把全部输出
   读进内存再截断（10 GB 级 dump 会先吃内存）。根修是在 `collect` 里做**流式上限**（超了直接 `killpg`，
   与超时共用一条路）。
 
