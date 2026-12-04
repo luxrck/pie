@@ -1171,9 +1171,7 @@ const DOC_DATA_MAX: i64 = 32 * 1024 * 1024;
 fn migrate_legacy_files(raw: &mut toml::Table) {
     // `vision` 已移除（2026-11）：图片送不送由 `[files] api` / `image_fallback` 决定
     if raw.remove("vision").is_some() {
-        crate::log::warn(
-            "[warn] 配置里的 `vision` 已移除：图片投递改看 `[files] api` / `image_fallback`",
-        );
+        crate::log::warn("配置里的 `vision` 已移除：图片投递改看 `[files] api` / `image_fallback`");
     }
     let api = raw.remove("files_api");
     let ttl = raw.remove("files_ttl_days");

@@ -31,6 +31,9 @@ pub enum Kind {
     Progress,
     /// 这串进度结束了（成功或放弃）：把那个块撤掉
     ProgressDone,
+    /// **诊断级**（工具附件契约、历史修复记账…）：TUI 里**永远不画**；要看得开 `PIE_DEBUG`
+    /// 并用非 TUI 形态跑（那才是 stderr 自由的时候）。
+    Debug,
 }
 
 /// 一条日志：`key` 只在 `Progress*` 上有意义。
@@ -106,6 +109,19 @@ pub(crate) fn line(text: impl Into<String>) {
         kind: Kind::Warn,
         key: String::new(),
         text: text.into(),
+        retry: None,
+    })
+}
+
+/// 一行**诊断**（详见 [`Kind::Debug`]）：TUI 里不画，`PIE_DEBUG` 且非 TUI 时才打 stderr。
+///
+/// 判据是「用户能不能据此做点什么」：工具交的附件扩展名不对、历史里修了几条记账 —— 这些只有
+/// 写工具/改核心的人要看；真影响用户的（上传失败、上下文超限）仍走 [`warn`]。
+pub fn debug(msg: impl Into<String>) {
+    emit(Notice {
+        kind: Kind::Debug,
+        key: String::new(),
+        text: msg.into(),
         retry: None,
     })
 }
@@ -421,6 +437,17 @@ fn styled(text: &str) -> String {
 }
 
 fn emit(notice: Notice) {
+    // 诊断级：装了出口（= TUI）就**一律不画**（消息流只放用户要看的），否则只在显式
+    // 要（`PIE_DEBUG`）时落 stderr —— TUI 里 stderr 会砸屏，所以那一档只有 `-p` 才有意义。
+    if notice.kind == Kind::Debug {
+        if slot_lock().is_none()
+            && std::env::var_os("PIE_DEBUG").is_some()
+            && !notice.text.is_empty()
+        {
+            eprintln!("{}", notice.text);
+        }
+        return;
+    }
     let handled = slot_lock()
         .as_ref()
         .map(|sink| sink(notice.clone()))
@@ -478,6 +505,10 @@ fn emit(notice: Notice) {
             let _ = writeln!(err, "{text}");
         }
         // 状态栏在 stderr 上没有对应物 —— 那一档已搬到 `crate::ui`，这里不再有分支。
+        // `emit` 里已经拦掉了（走到这里只可能是真开了 `PIE_DEBUG` 的 stderr 形态，见上）
+        Kind::Debug => {
+            let _ = writeln!(err, "{text}");
+        }
         Kind::ProgressDone => {
             if open.as_deref() == Some(notice.key.as_str()) {
                 if notice.text.is_empty() {
@@ -572,6 +603,14 @@ mod tests {
                 "Progress/流式请求:[retry] 第 3 次",
                 "ProgressDone/流式请求:",
             ]
+        );
+
+        // 诊断级（`debug`）**不进 sink**（= TUI 里不画）：装了出口就一律丢弃
+        debug("诊断：附件扩展名不认识");
+        assert_eq!(
+            ours(&seen.lock().unwrap()).len(),
+            3,
+            "诊断级不该进 TUI 的消息流"
         );
 
         // 卸载后退回 stderr（这里只确认不再进 sink；那条会出现在测试捕获的 stderr 里）

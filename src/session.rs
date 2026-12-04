@@ -361,7 +361,7 @@ impl Session {
                 Ok(infos) => self.model_infos = Some(infos),
                 Err(e) => {
                     crate::log::warn(format!(
-                        "[warn] 拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
+                        "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
                     ));
                     return;
                 }
@@ -386,7 +386,7 @@ impl Session {
             .cloned()
         else {
             crate::log::warn(format!(
-                "[warn] 端点没列出模型 {model}：窗口 / max_tokens 上限用配置里的"
+                "端点没列出模型 {model}：窗口 / max_tokens 上限用配置里的"
             ));
             return;
         };
@@ -399,7 +399,7 @@ impl Session {
             && reserved > limit
         {
             crate::log::warn(format!(
-                "[warn] reserved_tokens {reserved} 超过服务端上限 {limit}：按 {limit} 用\
+                "reserved_tokens {reserved} 超过服务端上限 {limit}：按 {limit} 用\
                  （它同时是每请求的 max_tokens 与输入预算的预留）"
             ));
         }
@@ -636,7 +636,7 @@ impl Session {
         if !skipped.is_empty() {
             // 不静默：丢了什么、丢了几行说清楚（下一次 `save` 就会把这行去掉）
             crate::log::warn(format!(
-                "[warn] 会话消息有 {} 行读不出来，已跳过：{}",
+                "会话消息有 {} 行读不出来，已跳过：{}",
                 skipped.len(),
                 skipped.join(" / ")
             ));
@@ -684,14 +684,14 @@ impl Session {
         }
         if patched > 0 {
             crate::log::warn(format!(
-                "[warn] 历史第 {} 条是断流残留（空回复），已就地换成占位说明；后面的 {} 条对话保留",
+                "历史第 {} 条是断流残留（空回复），已就地换成占位说明；后面的 {} 条对话保留",
                 first_patched + 1,
                 restored.len() - first_patched - 1
             ));
         }
         if failed_kept > 0 {
             crate::log::warn(format!(
-                "[warn] 历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
+                "历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
@@ -1074,8 +1074,8 @@ impl Session {
         // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
         let dropped = self.drop_error_turns();
         if patched + dropped > 0 {
-            crate::log::warn(format!(
-                "[warn] 历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
+            crate::log::debug(format!(
+                "历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
                 patched + dropped
             ));
         }
@@ -1328,7 +1328,7 @@ impl Session {
                 // 剩下的唯一要考虑的事：历史里根本没提问（比如 `/reset` 之后）
                 // → 不发一轮只有 system 的空请求。
                 if !self.messages.iter().any(|m| m.role == "user") {
-                    crate::log::warn("[warn] 重试：历史里没有用户输入，什么也没做");
+                    crate::log::debug("重试：历史里没有用户输入，什么也没做");
                     return Ok(String::new());
                 }
             }
@@ -1408,7 +1408,7 @@ impl Session {
             // ⚠ 这**真的会执行工具**（`bash` 会真跑），所以先打一条 warn 说明来历。
             if let Some(calls) = self.pending_tool_calls() {
                 crate::log::warn(format!(
-                    "[warn] 历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
+                    "历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
                     calls.len()
                 ));
                 if self
@@ -1429,7 +1429,7 @@ impl Session {
                     // 记录标失效（下次同图重传），再试一次——不然整个回合 400 报废。
                     if e.is_stale_file_error() && self.downgrade_file_blocks() {
                         crate::log::warn(format!(
-                            "[warn] file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
+                            "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
                         ));
                         match self.model_call(&specs, &mut clock, request_options).await {
                             Ok(option) => option,
@@ -1442,7 +1442,7 @@ impl Session {
                         // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
                         // 降级最老的几个再试一次。总比整轮 400 强。
                         crate::log::warn(format!(
-                            "[warn] 请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
+                            "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
                         ));
                         match self.model_call(&specs, &mut clock, request_options).await {
                             Ok(option) => option,
@@ -1460,13 +1460,13 @@ impl Session {
                             // 工具级 / 轮次级都压不动了 → **不自动归档**：换窗口是用户的动作，
                             // 自动做会让模型在回合中途莫名「失忆」（当前轮的工作记忆只剩摘要）
                             crate::log::warn(
-                                "[warn] 上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
+                                "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
                             );
                             self.push_error_turn(&e);
                             return Err(e);
                         }
                         crate::log::warn(format!(
-                            "[warn] 上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
+                            "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
                             stats.tools, stats.turns
                         ));
                         match self.model_call(&specs, &mut clock, request_options).await {
@@ -1756,15 +1756,13 @@ impl Session {
                     Value::Object(map) => match map.get("path").and_then(Value::as_str) {
                         Some(path) => (path, map.get("purpose").and_then(Value::as_str)),
                         None => {
-                            crate::log::warn(format!(
-                                "[warn] {name}: attachments 条目没有 path，跳过"
-                            ));
+                            crate::log::debug(format!("{name}: attachments 条目没有 path，跳过"));
                             continue;
                         }
                     },
                     _ => {
-                        crate::log::warn(format!(
-                            "[warn] {name}: attachments 条目既不是路径也不是对象，跳过"
+                        crate::log::debug(format!(
+                            "{name}: attachments 条目既不是路径也不是对象，跳过"
                         ));
                         continue;
                     }
@@ -1775,22 +1773,22 @@ impl Session {
                     .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
                     .unwrap_or_default();
                 let Ok(meta) = std::fs::metadata(path) else {
-                    crate::log::warn(format!(
-                        "[warn] {name}: attachments 里的 {} 不在了，跳过",
+                    crate::log::debug(format!(
+                        "{name}: attachments 里的 {} 不在了，跳过",
                         path.display()
                     ));
                     continue;
                 };
                 if !meta.is_file() {
-                    crate::log::warn(format!(
-                        "[warn] {name}: attachments 里的 {} 不是文件，跳过",
+                    crate::log::debug(format!(
+                        "{name}: attachments 里的 {} 不是文件，跳过",
                         path.display()
                     ));
                     continue;
                 }
                 let Some(mime) = config::mime_of_ext(&ext) else {
-                    crate::log::warn(format!(
-                        "[warn] {name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
+                    crate::log::debug(format!(
+                        "{name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
                         path.display()
                     ));
                     continue;
@@ -1804,8 +1802,8 @@ impl Session {
                         Some("text_recognition") => config::DocPurpose::Text,
                         Some("rich_layout_recognition") => config::DocPurpose::Rich,
                         Some(other) => {
-                            crate::log::warn(format!(
-                                "[warn] {name}: attachments 里的 purpose={other} 不认识\
+                            crate::log::debug(format!(
+                                "{name}: attachments 里的 purpose={other} 不认识\
                                  （认 off / text_recognition / rich_layout_recognition），跳过"
                             ));
                             continue;
@@ -1820,7 +1818,7 @@ impl Session {
                     };
                     let Some(purpose) = purpose else {
                         crate::log::warn(format!(
-                            "[warn] {name}: `[files] purpose = off`，{} 不投递",
+                            "{name}: `[files] purpose = off`，{} 不投递",
                             path.display()
                         ));
                         continue;
@@ -1840,8 +1838,8 @@ impl Session {
                         dim: None,
                     });
                 } else {
-                    crate::log::warn(format!(
-                        "[warn] {name}: attachments 里的 {} 不是图片也不是文档，跳过",
+                    crate::log::debug(format!(
+                        "{name}: attachments 里的 {} 不是图片也不是文档，跳过",
                         path.display()
                     ));
                 }
@@ -1877,7 +1875,7 @@ impl Session {
                         });
                     } else {
                         crate::log::warn(format!(
-                            "[warn] 图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
+                            "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
                             path.display(),
                             data.len()
                         ));
@@ -2131,7 +2129,7 @@ impl Session {
         }
         if changed > 0 {
             crate::log::warn(format!(
-                "[warn] 文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
+                "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
             ));
         }
         changed > 0
@@ -2151,7 +2149,7 @@ impl Session {
         {
             Ok(path) => Some(path),
             Err(e) => {
-                crate::log::warn(format!("[warn] 附件本地副本写入失败: {e}"));
+                crate::log::warn(format!("附件本地副本写入失败: {e}"));
                 None
             }
         }
@@ -2205,7 +2203,7 @@ impl Session {
             Ok(v) => v,
             Err(e) => {
                 // 上传失败由调用方决定要不要回退内联（`settle_output`），这里只记一笔
-                crate::log::warn(format!("[warn] 附件上传失败: {e}"));
+                crate::log::warn(format!("附件上传失败: {e}"));
                 return None;
             }
         };
@@ -2241,7 +2239,7 @@ impl Session {
         let items = match self.llm.list_files(None).await {
             Ok(items) => items,
             Err(e) => {
-                crate::log::warn(format!("[warn] 附件缓存同步失败（用本地缓存继续）: {e}"));
+                crate::log::warn(format!("附件缓存同步失败（用本地缓存继续）: {e}"));
                 return;
             }
         };
@@ -2383,7 +2381,7 @@ impl Session {
         let id = match self.log.push(entry) {
             Ok(()) => self.log.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
-                crate::log::warn(format!("[warn] entry 未写入（{e}）"));
+                crate::log::warn(format!("entry 未写入（{e}）"));
                 return None;
             }
         };
@@ -2412,20 +2410,17 @@ impl Session {
         let path = self.path.join(crate::entry::FILE);
         if !path.exists() {
             if let Err(e) = std::fs::create_dir_all(&self.path) {
-                crate::log::warn(format!(
-                    "[warn] 会话目录建不出来 {}: {e}",
-                    self.path.display()
-                ));
+                crate::log::warn(format!("会话目录建不出来 {}: {e}", self.path.display()));
                 return;
             }
             if let Err(e) = crate::entry::create(&path, &self.log.header) {
-                crate::log::warn(format!("[warn] 会话文件建不出来 {}: {e}", path.display()));
+                crate::log::warn(format!("会话文件建不出来 {}: {e}", path.display()));
                 return;
             }
         }
         for entry in self.log.entries.iter().skip(saved) {
             if let Err(e) = crate::entry::append(&path, entry) {
-                crate::log::warn(format!("[warn] 会话落盘失败 {}: {e}", path.display()));
+                crate::log::warn(format!("会话落盘失败 {}: {e}", path.display()));
                 return; // 记着 `saved` 没动，下次事件再试
             }
             self.saved

@@ -73,6 +73,12 @@
 - **压缩默认关**（2026-12 改）：`Config::default().compaction = None`，配置文件里**不写 `[compaction]`
   就完全不压**（手动 `/compact` 也只回“未配置”）。要压显式写 `[compaction]`（或 `compaction = true`）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
+- **提示消息分四档，别往消息流里塞**（2026-12-04 整理）：消息流只放「**发生过的事**」——
+  模型/工具/会话的真实结果 + 用户该知道且能行动的告警（附件上传失败、上下文超限、会话落盘失败）。
+  其余四档各有去处：① 一次按键/命令没生效（`回合进行中`…）→ 右下角 **toast**；
+  ② `@` 补全降级、`/help` → **面板**；③ 工具附件契约、历史修复记账这类**诊断** → `log::debug`
+  （TUI 永不画；`PIE_DEBUG=1` + 非 TUI 才落 stderr）；④ 会话内长活的进度 → `log::progress` 的就地块。
+  `log::warn` 的正文**不再带 `[warn] ` 前缀**（那是 stderr 时代的残留），来源标记（`[扩展]` / `[wasm]`）保留。
 - **退避重试只画在状态栏右下角**（`Activity::Retry`，`Retry 1/5 after 2.1s` 带倒计时），**不进消息流**：
   `log::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `log::progress`，
   仍在消息流里就地更新的一个块。回合失败后也**不再**往消息流贴「回车即重试」——那句话只在输入框的

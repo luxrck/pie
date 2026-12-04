@@ -2,6 +2,30 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（TUI 提示消息瘦身：消息流只放「发生过的事」）
+
+用户问「有哪些提示消息其实没必要」，逐条过了一遍清单后清掉/挪走这些：
+
+- **删**：`已请求停止…`（状态栏已经是 `Activity::Stopping` 带计时，收尾还有一条「已停止」——
+  同一件事说三遍）；`已停止本回合（历史里留了一条终止记录）` 削成 `已停止`（括号里是内部实现）。
+- **挪到 toast**（右下角浮 3s）：`回合进行中…` 这一族（回车被挡 + `with_session*` 的
+  `回合进行中，{what} 稍后再试`）。同时 palette 在 `busy` 时**不再列出**会撞会话锁的命令
+  （`/status` `/model` `/thinking` `/compact` `/clear` `/cd` `/save` `/reset`），省得选了又被拒。
+- **挪到面板**：`/help` 不再把一大段帮助正文塞进消息流 —— 改成把输入框变成 `/`（面板自然列出
+  全部命令 + 说明，↑/↓ 翻、Tab 补全、Esc 收），底部一行脚注留给非 `/` 的入口
+  （`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）。`@` 补全的降级（目录太大 / 索引失败 / 正在扫）
+  也从启动时的两条消息挪成 `@` 面板底部一行。
+- **降级成诊断**（新 `log::Kind::Debug` + `log::debug`）：工具附件契约类 7 条（`attachments 里的 X
+  不是文件 / 扩展名不认识 / 条目没有 path / purpose 不认识 / purpose=off 不投递 …`）、历史修复记账
+  两条（`本地记账消息…已处理`、`重试：历史里没有用户输入`）。判据：用户不能据此做任何事，读者
+  只有写工具/改核心的人。**TUI 里永不画**；要看得 `PIE_DEBUG=1` 且用非 TUI 形态跑。
+- **统一前缀**：所有 `log::warn` 正文里的 `[warn] ` 去掉（stderr 时代的残留，消息流里那一行本身
+  就是告警）；来源标记（`[扩展]` / `[wasm]` / `[文件补全]`）保留。
+- 剪贴板那条「已插入图片路径（回车即 read 它）」只提示一次（路径本来就在输入框里）。
+- 测试：`log::tests::…`（`debug` 不进 sink）、`palette::tests::matches_hides_lock_needing_commands_while_busy`、
+  `app::tests::help_opens_the_panel_instead_of_writing_a_message`、`app::tests::stopping_does_not_write_a_stream_line`、
+  `files_index_event_installs_the_index`（改成看面板脚注）。`cargo test --lib` **536 绿** / `--features wasm` **546** / `--features repl` **580**。
+
 ## 2026-12-04（五）（`read` 改流式（内存 O(窗口)）；`edit` 修 CRLF / BOM）
 
 用户点了 review 出来的三件事里的两件（第三件——原子写——只记录不做，见文末）。参照实现是 `../pi`。

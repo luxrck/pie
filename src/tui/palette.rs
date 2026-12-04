@@ -60,27 +60,10 @@ pub const REMOVED: &[(&str, &str)] = &[
 /// 面板一次最多显示几项（**滚动窗口**：窗跟高亮走，见 [`panel_lines`]）。
 pub const MAX_SHOWN: usize = 12;
 
-/// `/help` 文案：由候选表生成（唯一事实来源）。
+/// `/help` 的**底部一行**：不住在候选表里的那几个入口（它们不是 `/` 命令，面板列不出来）。
 ///
-/// 第二行是**不住在候选表里**的几个键（`!cmd` / `Esc` / `Ctrl+G`）—— 它们不是 `/` 命令，
-/// 但常用，而且 `/stop` `/paste` 移除后这两件事只剩按键入口了（2026-09-23）。
-pub fn help_text() -> String {
-    let rows = COMMANDS
-        .iter()
-        .filter(|(cmd, _)| !cmd.contains(' '))
-        .map(|(cmd, desc)| format!("{cmd} {desc}"))
-        .collect::<Vec<_>>()
-        .join(" | ");
-    format!(
-        "{rows}\n\
-         @path 文件路径补全（Tab 接受；默认以当前目录为根，按 .gitignore 排除；\
-         `@..` 列上级目录、`@/` 列根目录、`@~/` 列主目录——这三档实时列目录，不必等扫盘）；\
-         !cmd 直接执行 shell（不经过 LLM，不进会话上下文；输出留在消息流里）；\
-         !!cmd 把终端交给它跑（vim / git commit / ssh 密码这类交互命令；输出只在屏幕上，会话里只留退出码，Esc 不生效）；\
-         Esc 停止当前回合；Ctrl+G 把剪贴板里的图片路径插进输入框；\
-         上一回合失败、或 `-r` 载入时上一轮还没答完 —— 空输入按 ⏎ 就是接着跑（不新增提问）"
-    )
-}
+/// 面板本身由 [`COMMANDS`] 直接生成（唯一事实来源，不再维护一份拼好的帮助正文）。
+pub const HELP_FOOTER: &str = "@path 文件路径补全 · !cmd 直接跑 shell（不进上下文）· !!cmd 交还终端 · Esc 停止回合 · Ctrl+G 粘贴图片";
 
 /// 是不是已移除的旧命令？是就给一句「改用什么」。
 pub fn removed_hint(text: &str) -> Option<&'static str> {
@@ -99,12 +82,15 @@ pub fn matches(
     model: &str,
     effort: &str,
     levels: &[String],
+    busy: bool,
 ) -> Vec<(String, String)> {
     if !value.starts_with('/') {
         return Vec::new();
     }
     // `/model <prefix>`：列可用模型（当前那个标 ←）
-    if let Some(prefix) = value.strip_prefix("/model ") {
+    if let Some(prefix) = value.strip_prefix("/model ")
+        && allowed("/model", busy)
+    {
         return models
             .iter()
             .filter(|m| m.starts_with(prefix))
@@ -119,7 +105,9 @@ pub fn matches(
             .collect();
     }
     // `/thinking <prefix>`：列思考级别
-    if let Some(prefix) = value.strip_prefix("/thinking ") {
+    if let Some(prefix) = value.strip_prefix("/thinking ")
+        && allowed("/thinking", busy)
+    {
         // 候选来自**当前模型**支持的档位（服务端 `effort.supported_levels`）；
         // 还没拉到就用本地四档（见 `App::thinking_levels` 的初值）。
         return levels
@@ -138,9 +126,32 @@ pub fn matches(
     }
     COMMANDS
         .iter()
-        .filter(|(cmd, _)| cmd.starts_with(value))
+        .filter(|(cmd, _)| cmd.starts_with(value) && allowed(cmd, busy))
         .map(|(cmd, desc)| ((*cmd).to_string(), (*desc).to_string()))
         .collect()
+}
+
+/// **回合进行中**（会话锁被那一轮占着）用不了的命令。
+///
+/// 它们都会走 `with_session*`，那时候只会回一句「此刻不可用」—— 面板干脆不列，省得用户选了
+/// 又被拒。（`/help` `/balance` `/tab` `/repl` `/exit` 不需要锁，照常可用。）
+const BUSY_BLOCKED: &[&str] = &[
+    "/status",
+    "/thinking",
+    "/model",
+    "/compact",
+    "/clear",
+    "/cd",
+    "/save",
+    "/reset",
+];
+
+/// 这条命令此刻能不能用（`busy` = 有回合在跑）。
+fn allowed(cmd: &str, busy: bool) -> bool {
+    !busy
+        || !BUSY_BLOCKED
+            .iter()
+            .any(|blocked| cmd == *blocked || cmd.starts_with(&format!("{blocked} ")))
 }
 
 /// 输入值是否已经是完整命令（此时回车直接提交，不再替换成候选）。
@@ -222,18 +233,42 @@ mod tests {
 
     #[test]
     fn matches_commands_by_prefix() {
-        let found = matches("/co", &models(), "deepseek-flash", "high", &levels());
+        let found = matches("/co", &models(), "deepseek-flash", "high", &levels(), false);
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, vec!["/compact", "/compact tools", "/compact turns"]);
 
         // 完整命令也留着（面板不闪断）
-        let found = matches("/help", &models(), "deepseek-flash", "high", &levels());
+        let found = matches(
+            "/help",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+            false,
+        );
         assert_eq!(found.len(), 1);
 
         // 非 `/` 开头：不显示
-        assert!(matches("你好", &models(), "deepseek-flash", "high", &levels()).is_empty());
+        assert!(
+            matches(
+                "你好",
+                &models(),
+                "deepseek-flash",
+                "high",
+                &levels(),
+                false
+            )
+            .is_empty()
+        );
         // `/balance` 也在表里（前缀命中）
-        let found = matches("/bal", &models(), "deepseek-flash", "high", &levels());
+        let found = matches(
+            "/bal",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+            false,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/balance");
         assert!(is_known_command("/balance"));
@@ -244,9 +279,44 @@ mod tests {
                 &models(),
                 "deepseek-flash",
                 "high",
-                &levels()
+                &levels(),
+                false
             )
             .is_empty()
+        );
+    }
+
+    /// 回合进行中：会撞会话锁的命令不进面板（省得选了又被拒），不需要锁的照常留着。
+    #[test]
+    fn matches_hides_lock_needing_commands_while_busy() {
+        let cmds = |busy: bool| -> Vec<String> {
+            matches("/", &models(), "m", "high", &levels(), busy)
+                .into_iter()
+                .map(|(cmd, _)| cmd)
+                .collect()
+        };
+        let (idle, busy) = (cmds(false), cmds(true));
+        for gone in [
+            "/status",
+            "/model",
+            "/thinking",
+            "/compact",
+            "/clear",
+            "/cd",
+            "/save",
+            "/reset",
+        ] {
+            assert!(idle.iter().any(|c| c == gone), "{gone} 空闲时该在");
+            assert!(!busy.iter().any(|c| c == gone), "{gone} 回合中不该出现");
+        }
+        for kept in ["/help", "/balance", "/exit"] {
+            assert!(busy.iter().any(|c| c == kept), "{kept} 不要会话锁，该留着");
+        }
+        // 多词命令跟着它的基名一起藏
+        assert!(
+            !matches("/compact ", &models(), "m", "high", &levels(), true)
+                .iter()
+                .any(|(c, _)| c.starts_with("/compact"))
         );
     }
 
@@ -258,50 +328,54 @@ mod tests {
             "deepseek-flash",
             "high",
             &levels(),
+            false,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/model deepseek-flash");
         assert_eq!(found[0].1, "← 当前");
 
-        let found = matches("/model ", &models(), "deepseek-chat", "high", &levels());
+        let found = matches(
+            "/model ",
+            &models(),
+            "deepseek-chat",
+            "high",
+            &levels(),
+            false,
+        );
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].1, "← 当前");
 
-        let found = matches("/thinking ", &models(), "x", "high", &levels());
+        let found = matches("/thinking ", &models(), "x", "high", &levels(), false);
         assert_eq!(found.len(), 4);
         assert!(
             found
                 .iter()
                 .any(|(c, d)| c == "/thinking high" && d == "← 当前")
         );
-        let found = matches("/thinking l", &models(), "x", "high", &levels());
+        let found = matches("/thinking l", &models(), "x", "high", &levels(), false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/thinking low");
     }
 
     #[test]
-    fn complete_command_and_help_text() {
+    fn complete_command_and_help_footer() {
         assert!(is_complete_command("/help"));
         assert!(is_complete_command("/compact tools"));
         assert!(!is_complete_command("/he"));
-        let help = help_text();
-        assert!(help.contains("/help 显示帮助"), "{help}");
+        // 面板直接由 `COMMANDS` 生成；`/help` 只剩一行「非 `/` 入口」的脚注
         assert!(
-            help.contains("!cmd 直接执行 shell"),
-            "！模式要进帮助：{help}"
+            COMMANDS
+                .iter()
+                .any(|(cmd, desc)| *cmd == "/help" && desc.contains("帮助")),
+            "候选表里要有 /help"
         );
-        assert!(
-            help.contains("@path 文件路径补全"),
-            "`@` 补全要进帮助：{help}"
-        );
-        assert!(
-            !help.contains("/compact tools"),
-            "多词命令不进 /help：{help}"
-        );
+        assert!(HELP_FOOTER.contains("!cmd 直接跑 shell"), "{HELP_FOOTER}");
+        assert!(HELP_FOOTER.contains("@path 文件路径补全"), "{HELP_FOOTER}");
+        assert!(HELP_FOOTER.contains("Ctrl+G"), "{HELP_FOOTER}");
     }
 
-    /// `/stop` `/paste` `/quit` 已移除（2026-09-23，都是别名）：既不进候选表，也不进 `/help`；
-    /// `/help` 的第二行必须把真正剩下的按键入口（Esc / Ctrl+G）说清楚。
+    /// `/stop` `/paste` `/quit` 已移除（2026-09-23，都是别名）：既不进候选表（面板就是它），
+    /// 也不进 `/help` 的脚注；Esc / Ctrl+G 这两个替代入口要说清楚。
     #[test]
     fn removed_aliases_are_gone_from_the_table_and_help() {
         for gone in ["/stop", "/paste", "/quit"] {
@@ -309,13 +383,12 @@ mod tests {
                 !COMMANDS.iter().any(|(cmd, _)| *cmd == gone),
                 "{gone} 不该还在候选表里"
             );
-            assert!(!help_text().contains(gone), "{gone} 不该还在 /help 里");
+            assert!(!HELP_FOOTER.contains(gone), "{gone} 不该还在 /help 里");
         }
-        // 只剩 `/exit` 一个退出入口，且 Esc / Ctrl+G 这两个别名宿主在帮助里
+        // 只剩 `/exit` 一个退出入口，且 Esc / Ctrl+G 这两个别名宿主在脚注里
         assert!(is_complete_command("/exit"));
-        let help = help_text();
-        assert!(help.contains("Esc 停止当前回合"), "{help}");
-        assert!(help.contains("Ctrl+G"), "{help}");
+        assert!(HELP_FOOTER.contains("Esc 停止回合"), "{HELP_FOOTER}");
+        assert!(HELP_FOOTER.contains("Ctrl+G"), "{HELP_FOOTER}");
 
         // 敲旧名字要给一句「改用什么」（不要当普通消息发给模型）
         assert!(removed_hint("/stop").unwrap().contains("Esc"));

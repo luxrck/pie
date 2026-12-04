@@ -115,7 +115,7 @@ pub(crate) fn take_timeout_param(args: &mut Value) -> Option<i64> {
     };
     if secs.is_none() {
         crate::log::warn(format!(
-            "[warn] `timeout_seconds` 不是整数秒（{value}），按缺省处理"
+            "`timeout_seconds` 不是整数秒（{value}），按缺省处理"
         ));
     }
     secs
@@ -433,7 +433,7 @@ impl Reply {
         for (key, value) in self.meta {
             if RESERVED_META.contains(&key.as_str()) {
                 crate::log::warn(format!(
-                    "[warn] {}: meta 里的 `{key}` 是宿主保留键，已忽略",
+                    "{}: meta 里的 `{key}` 是宿主保留键，已忽略",
                     if ctx.name.is_empty() {
                         "tool"
                     } else {
@@ -3125,7 +3125,7 @@ fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args:
         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if WARNED.set(()).is_ok() {
             crate::log::warn(format!(
-                "[warn] {name}: `[tools.{name}] _timeout` / `_timeout_seconds` 不再生效 ——\
+                "{name}: `[tools.{name}] _timeout` / `_timeout_seconds` 不再生效 ——\
                  超时现在是公开参数，写 `timeout_seconds = N`"
             ));
         }

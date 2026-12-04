@@ -218,7 +218,7 @@ fn format_reply(
             ) {
                 Ok(path) => Some(Attachment::Canvas { path }),
                 Err(e) => {
-                    crate::log::warn(format!("[warn] repl 图副本写入失败: {e}"));
+                    crate::log::warn(format!("repl 图副本写入失败: {e}"));
                     None
                 }
             }

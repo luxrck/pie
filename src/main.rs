@@ -697,10 +697,7 @@ fn read_text_or_path(value: &str) -> String {
         match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) => {
-                eprintln!(
-                    "[warn] 读取提示词文件失败 {}: {e}（当作字面文本）",
-                    path.display()
-                );
+                eprintln!("读取提示词文件失败 {}: {e}（当作字面文本）", path.display());
                 value.to_string()
             }
         }

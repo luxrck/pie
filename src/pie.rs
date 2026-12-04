@@ -925,10 +925,7 @@ impl Pie {
             if let Err(e) = std::fs::create_dir_all(&brief_dir)
                 .and_then(|()| std::fs::write(&path, text.as_bytes()))
             {
-                crate::log::warn(format!(
-                    "[warn] brief 快照没写下去（{}）：{e}",
-                    path.display()
-                ));
+                crate::log::warn(format!("brief 快照没写下去（{}）：{e}", path.display()));
             } else {
                 session.log.header.brief = Some(crate::entry::BriefRef {
                     sha,
@@ -948,7 +945,7 @@ impl Pie {
                 .is_some_and(|child_sys| &child_sys != parent_sys)
         {
             crate::log::warn(
-                "[warn] Forked 子会话的 system prompt 与父不一致（前缀缓存会失效）；\
+                "Forked 子会话的 system prompt 与父不一致（前缀缓存会失效）；\
                  检查 fork 前后有没有改过配置（model/effort/tools/append_system_prompt）"
                     .to_string(),
             );
@@ -4385,7 +4382,7 @@ impl Pie {
     pub fn spawn<T: Send + 'static>(&self, src: impl Source<T>) -> Batch<T> {
         if self.session_dir().is_none() {
             crate::log::warn(
-                "[warn] spawn：根 Pie 还没有落点（用 `.open(ws)` / `.at(ws)` 给一条会话），                 子会话将是临时的 → `Sample.session_dir/steps/usage` 里只有 steps/usage，没有目录"
+                "spawn：根 Pie 还没有落点（用 `.open(ws)` / `.at(ws)` 给一条会话），                 子会话将是临时的 → `Sample.session_dir/steps/usage` 里只有 steps/usage，没有目录"
                     .to_string(),
             );
         }

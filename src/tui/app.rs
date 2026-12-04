@@ -10,7 +10,7 @@
 //!
 //! 回合在**独立 task** 里跑（`Session` 用 `Arc<Mutex<_>>` 包着，回合期间被任务独占）；
 //! 回合事件经 channel 回来 —— 所以界面不阻塞：**思考计时照走、能滚动、能看流式增量**。
-//! 回合中要读会话（`/status` 之类）用 `try_lock`，拿不到就提示「回合进行中」。
+//! 回合中要读会话（`/status` 之类）用 `try_lock`，拿不到就**右下角浮一条**（不进消息流）。
 //!
 //! `terminal.draw` 每帧只写**变化的单元格**（ratatui 的双缓冲 diff），所以「不断追加增量」不会让
 //! **终端**整屏重绘。`pane::layout` 也是增量的（逐 cell 指纹 + 排版缓存，流式只重折尾部那一条）；
@@ -275,7 +275,10 @@ pub struct App {
     /// 上次建好的时刻（配合 [`FILE_INDEX_TTL`]）
     index_built: Option<Instant>,
     /// 截断提示只提一次（回合结束就会重建，每次重建都提就把消息流刷屏了）
-    index_trunc_warned: bool,
+    /// `/help` 打开的面板：底部多一行「非 `/` 入口」的脚注
+    help_panel: bool,
+    /// 「已插入图片路径」那条教学只提示一次
+    pasted_hint: bool,
     /// 索引以哪个目录为根（= 进程 cwd，与 `read` 解析相对路径的口径一致）
     index_root: PathBuf,
     /// 补全面板的高亮下标
@@ -443,7 +446,8 @@ impl App {
             index_building: false,
             index_stale: false,
             index_built: None,
-            index_trunc_warned: false,
+            help_panel: false,
+            pasted_hint: false,
             index_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             status_extra: std::collections::BTreeMap::new(),
             ext_tabs: std::collections::BTreeMap::new(),
@@ -489,6 +493,8 @@ impl App {
                     },
                     crate::log::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
                     crate::log::Kind::Warn => UiEvent::Notice(notice.text),
+                    // 诊断级：`emit` 已经拦掉了（装了出口就永不落地），这里只是穷尽分支
+                    crate::log::Kind::Debug => return false,
                 };
                 tx.send(event).is_ok()
             })
@@ -988,20 +994,9 @@ impl App {
                 self.index_building = false;
                 self.index_stale = false;
                 self.index_built = Some(Instant::now());
-                match result {
-                    Some(index) => {
-                        if index.truncated() && !self.index_trunc_warned {
-                            self.index_trunc_warned = true;
-                            let cap = files::MAX_ENTRIES;
-                            self.push_notice(&format!("[文件补全] 目录太大，只索引了前 {cap} 条"));
-                        }
-                        self.file_index = Some(index);
-                    }
-                    None => {
-                        self.file_index = None;
-                        self.push_notice("[文件补全] 目录索引失败（`@` 补全暂时不可用）");
-                    }
-                }
+                // 不往消息流报：用户没请求过这个动作，也多半修不了。降级信息改成 `@` 面板底部
+                // 的一行（见 `panel`），只有真去用补全时才看见。
+                self.file_index = result;
             }
             UiEvent::Balance(result) => match result {
                 Ok(balance) => {
@@ -1115,7 +1110,7 @@ impl App {
                         // 没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹
                         Cell::cancel_running(&mut self.cells);
                         // 取消成功：历史里已经有一条终止消息（在 session 里写的），这里只提示一下
-                        self.push_notice("已停止本回合（历史里留了一条终止记录）");
+                        self.push_notice("已停止");
                     }
                     Ok(text) => {
                         // 非流式时正文是由 Answer 事件推的；这里只防 “既没流式也没 Answer” 的极端情况
@@ -1187,8 +1182,9 @@ impl App {
             return;
         }
         if self.busy {
-            // 回合进行中先把输入挡回去（唯一的停止入口是 `Esc`，2026-09-23 移除了 `/stop`）
-            self.push_notice("回合进行中（按 Esc 停止）");
+            // 回合进行中先把输入挡回去（唯一的停止入口是 `Esc`，2026-09-23 移除了 `/stop`）。
+            // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
+            self.toast("回合进行中（按 Esc 停止）", false);
             return;
         }
         if let Some(cmd) = trimmed.strip_prefix('/') {
@@ -1223,8 +1219,10 @@ impl App {
         };
         match name {
             "help" => {
-                let text = palette::help_text();
-                self.push_notice(&text);
+                // 帮助走**面板**（不进消息流）：把输入框变成 `/`，面板就把所有命令连同说明列出来
+                // （↑/↓ 翻、Tab 补全、Esc 收起）；非 `/` 的那几个入口作为面板底部一行。
+                self.input.set_text("/");
+                self.help_panel = true;
             }
             "exit" => self.should_quit = true,
             "status" => self.with_session("状态", |s| s.usage_report()),
@@ -1373,7 +1371,11 @@ impl App {
         };
         match outcome {
             Ok(text) => self.push_notice(&text),
-            Err(()) => self.push_notice(&format!("回合进行中，{what} 稍后再试")),
+            // 回合在跑 → 右下角浮一条就走（消息流只放“发生过的事”，不放“这个命令没生效”）
+            Err(()) => self.toast(
+                format!("回合进行中：{what} 此刻不可用（先按 Esc 停）"),
+                false,
+            ),
         }
     }
 
@@ -1391,7 +1393,10 @@ impl App {
                 self.snapshot = snapshot;
                 self.push_notice(&text);
             }
-            Err(()) => self.push_notice(&format!("回合进行中，{what} 稍后再试")),
+            Err(()) => self.toast(
+                format!("回合进行中：{what} 此刻不可用（先按 Esc 停）"),
+                false,
+            ),
         }
     }
 
@@ -1643,10 +1648,11 @@ impl App {
         }
         // 取消当前回合：模型请求会被打断、shell 会杀掉进程组，收尾时历史里留一条终止消息
         self.cancel.cancel();
+        // 不再往消息流贴一行：状态栏已经是 `Activity::Stopping`（还带计时），回合收尾还有
+        // 一条「已停止」—— 同一件事说三遍纯属噪音。
         self.activity = Activity::Stopping {
             since: Instant::now(),
         };
-        self.push_notice("已请求停止…");
     }
 
     /// 切视图：`delta` 负 = 往左、正 = 往右（两端夹住）。
@@ -1900,9 +1906,26 @@ impl App {
                 &self.snapshot.model,
                 &self.snapshot.reasoning_effort,
                 &self.thinking_levels,
+                self.busy,
             ),
             None,
         )
+    }
+
+    /// 文件补全面板底部那行降级说明（索引被截断 / 还在扫 / 建失败）；没降级就 `None`。
+    ///
+    /// 为什么放面板而不是消息流：用户没请求过扫盘，也多半修不了（就是目录大），只有**真去用
+    /// `@`** 的时候这条才有意义。
+    fn file_panel_footer(&self) -> Option<String> {
+        self.file_token()?;
+        match (&self.file_index, self.index_building) {
+            (Some(index), _) if index.truncated() => {
+                Some(format!("目录太大，只索引了前 {} 条", files::MAX_ENTRIES))
+            }
+            (Some(_), _) => None,
+            (None, true) => Some("正在扫目录…".to_string()),
+            (None, false) => Some("目录索引失败：`@` 补全暂时不可用".to_string()),
+        }
     }
 
     /// 光标处的路径 token：`(替换起点, 片段)`；没有就 `None`。
@@ -2059,7 +2082,11 @@ impl App {
         match clipboard::paste_image(&self.storage, session_dir.as_deref()) {
             Some(path) => {
                 self.input.insert(&path);
-                self.push_notice("已插入图片路径（回车即 read 它）");
+                // 路径已经在输入框里了，教学一次就够；之后只插入、不啰嗦
+                if !self.pasted_hint {
+                    self.pasted_hint = true;
+                    self.push_notice("已插入图片路径（回车即 read 它）");
+                }
             }
             None => self.push_notice(&format!("剪贴板里没有图片{}", clipboard::no_image_hint())),
         }
@@ -2193,13 +2220,33 @@ impl App {
         } else {
             self.palette_index.min(matches.len() - 1)
         };
-        let panel = if !self.asks.is_empty() {
+        let mut panel = if !self.asks.is_empty() {
             self.ask_panel_lines()
         } else if self.palette_hidden {
             Vec::new()
         } else {
             palette::panel_lines(&matches, self.palette_index, &self.palette)
         };
+        // `/help` 的脚注：非 `/` 的入口（`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）
+        if self.help_panel && self.asks.is_empty() && !self.palette_hidden && !panel.is_empty() {
+            panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                palette::HELP_FOOTER,
+                self.palette.style_faint(),
+            )));
+        }
+        if !self.input.text().starts_with('/') {
+            self.help_panel = false; // 输入框里没有 `/` 了 → 帮助面板的脚注该收
+        }
+        // 文件补全的降级说明：只在 `@` 面板开着时补一行
+        if self.asks.is_empty()
+            && !self.palette_hidden
+            && let Some(footer) = self.file_panel_footer()
+        {
+            panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                format!("… {footer}"),
+                self.palette.style_faint(),
+            )));
+        }
 
         // 宽度要传进去：输入框现在是**软换行**的，长行会折成多行、高度跟着长
         // （`Borders::TOP` 不占左右格，所以可用宽 = 整区宽度）。
@@ -3445,10 +3492,18 @@ mod tests {
         app.on_turn_event(UiEvent::FilesIndex(None));
         assert!(app.file_index.is_none());
         assert!(!app.palette_visible());
+        // 降级不再写进消息流（用户没请求、也修不了），改成面板底部一行
         assert!(
-            last_notice(&app).contains("索引失败"),
-            "{}",
+            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            "索引失败不该进消息流：{:?}",
             last_notice(&app)
+        );
+        assert!(
+            app.file_panel_footer()
+                .unwrap_or_default()
+                .contains("索引失败"),
+            "{:?}",
+            app.file_panel_footer()
         );
     }
 
@@ -4645,12 +4700,48 @@ mod tests {
         }
         assert!(!app.should_quit, "/quit 不再退出（只有 /exit 与 Ctrl+C）");
 
-        // 回合进行中敲 `/stop`：只提醒按 Esc（它不再是一条命令）
+        // 回合进行中敲任何东西：右下角浮一条就走（不进消息流）
         app.busy = true;
         app.input.set_text("/stop");
         app.submit();
         app.busy = false;
-        assert!(last_notice(&app).contains("Esc"), "{}", last_notice(&app));
+        let toast = app.toast.as_ref().expect("busy 撞回来该有 toast");
+        assert!(toast.text.contains("Esc"), "{}", toast.text);
+    }
+
+    /// `/help` 走**面板**而不是消息流：输入框变成 `/`（面板列全部命令），底下一行非 `/` 的入口。
+    #[test]
+    fn help_opens_the_panel_instead_of_writing_a_message() {
+        let (mut app, _rx) = app_with_rx();
+        app.input.set_text("/help");
+        app.submit();
+        assert!(
+            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            "帮助不该再进消息流"
+        );
+        assert_eq!(
+            app.input.text(),
+            "/",
+            "输入框变成 `/`，面板自然列出全部命令"
+        );
+        assert!(app.help_panel, "底部的非 `/` 入口脚注要挂上");
+        assert!(app.palette_visible());
+    }
+
+    /// Esc 停下时不再往消息流贴「已请求停止…」：状态栏已经是 `Stopping`，收尾还有一条「已停止」。
+    #[test]
+    fn stopping_does_not_write_a_stream_line() {
+        let (mut app, _rx) = app_with_rx();
+        app.busy = true;
+        app.request_stop();
+        assert!(
+            matches!(app.activity, Activity::Stopping { .. }),
+            "状态栏要进入 Stopping"
+        );
+        assert!(
+            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            "停止请求不该进消息流"
+        );
     }
 
     /// 最后一条 Notice 文本（命令反馈都走它）。
