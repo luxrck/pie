@@ -354,9 +354,10 @@ VIRTUAL_ENV=~/.pie/envs/base .venv/bin/maturin develop
   不会拿 cwd 兜底，也不认 `.pie`（那是数据根标记）。
 - **cwd 层**：就是进程 cwd（`$PWD`），只有 CLI 有（SDK 的库语义不受调用方 cwd 影响）。
 - 取法：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖）；`AGENTS.md` **逐层叠加**（根在前）；
-  全局记忆 `<数据根>/memory.md` 永远注入。`/cd` 之后按新 cwd 重算并重拼（项目根没显式给就一起重找）。
-- 不想要记忆就关掉：配置里 `memory = false`（默认 `true`）→ `memory` 那一节**整节不存在**
-  （连那两个文件都不读），`AGENTS.md` / `SYSTEM.md` 不受影响。SDK 写 `Pie::memory(false)`，
+  全局记忆 `<数据根>/memory.md` 永远注入（但仅在 `memory = true` 时这一节才存在）。`/cd` 之后按新 cwd
+  重算并重拼（项目根没显式给就一起重找）。
+- **记忆默认关**（`memory = false`）：`memory` 那一节**整节不存在**（连那两个文件都不读），
+  `AGENTS.md` / `SYSTEM.md` 不受影响。要记忆就在配置里写 `memory = true`；SDK 写 `Pie::memory(true)`，
   ⚠ 要放在 `.at(..)` **之前**（提示词只在建会话 / 重建时拼）。
 
 ## 更多

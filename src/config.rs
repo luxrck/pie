@@ -1222,8 +1222,11 @@ pub struct Config {
     /// `None` = 不做任何上下文压缩（**默认**：配置文件里没写 `[compaction]` 就是它）。
     #[serde(deserialize_with = "de_compaction")]
     pub compaction: Option<CompactionConfig>,
-    /// 「等不到数据」的上限（秒）：建连 / 等响应头 / 流式两个数据块之间。**不是**整个请求的总时长：
-    /// 非流式请求整体受它限制，流式只要数据还在流就不会被它砍。
+    /// 「等不到数据」的上限（秒，**默认 3600**）：建连 / 等响应头 / 流式两个数据块之间。**不是**
+    /// 整个请求的总时长：非流式请求整体受它限制，流式只要数据还在流就不会被它砍。
+    ///
+    /// 下限 1 秒（`LlmClient::new` 里 `.max(1.0)`），**不能写 `none` / 0 表示不限时**；
+    /// 默认取大值是靠「静默期」口径兜住卡死的连接 —— 只要还在进字节就不算超时。
     pub timeout_seconds: f64,
     pub max_retries: usize,
     pub max_retry_delay_seconds: f64,
@@ -1237,11 +1240,11 @@ pub struct Config {
     pub files: FilesConfig,
     /// 同一批 tool_calls 是否并发执行。
     pub parallel_tools: bool,
-    /// 是否把**记忆**拼进 system prompt（默认 `true`）。
+    /// 是否把**记忆**拼进 system prompt（默认 `false`）。
     ///
-    /// 关掉就整节跳过：全局 `<数据根>/memory.md` 与项目 `MEMORY.md` 都不读（`AGENTS.md` /
-    /// `SYSTEM.md` 不受影响）。给「不要跨会话记忆」的嵌入方用（评测 / 子任务：多一份别人的
-    /// 事实清单只会干扰）。
+    /// 默认整节跳过：全局 `<数据根>/memory.md` 与项目 `MEMORY.md` 都不读（`AGENTS.md` /
+    /// `SYSTEM.md` 不受影响）；要的人显式写 `memory = true`（适合「不要跨会话记忆」的默认：
+    /// 别人的事实清单只会干扰，且这份文件可能很大）。
     ///
     /// SDK 侧：[`crate::pie::Pie::memory`]。⚠ 与其它提示词配置一样，在建会话 / 重建提示词
     /// （`-r` / `/clear` / `/cd`）时才生效 —— 已经建好的会话不会跑到一半换掉提示词。
@@ -1309,7 +1312,7 @@ impl Default for Config {
             context_window: Some(DEFAULT_CONTEXT_WINDOW),
             // 默认**不压**：压缩会改写模型看到的历史，要的人自己写 `[compaction]`。
             compaction: None,
-            timeout_seconds: 120.0,
+            timeout_seconds: 3600.0,
             max_retries: 5,
             max_retry_delay_seconds: 10.0,
             theme: "catppuccin".to_string(),
@@ -1318,7 +1321,8 @@ impl Default for Config {
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
             parallel_tools: true,
-            memory: true,
+            // 默认**不注入记忆**：全局 `memory.md` + 项目 `MEMORY.md` 要的人写 `memory = true`。
+            memory: false,
             resolved_context_window: None,
             resolved_max_output: None,
             config_file: None,
@@ -3166,6 +3170,8 @@ lean = true
             storage: Storage::at(base.join("data")),
             workspace: Some(root.clone()),
             prompt_cwd: Some(sub.clone()),
+            // 记忆默认关：这个用例比的是「分层取哪份」，得显式打开。
+            memory: true,
             ..Config::default()
         };
         assert_eq!(
@@ -3221,6 +3227,7 @@ lean = true
 
         let config = Config {
             storage: storage.clone(),
+            memory: true,
             ..Config::default()
         };
         // 按**路径**判有无：项目记忆里可能碰巧引用了「全局记忆」这几个字
@@ -3422,6 +3429,7 @@ lean = true
                 storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.clone()),
                 prompt_cwd: Some(sub.clone()),
+                memory: true,
                 ..Config::default()
             };
             config.storage.ensure_global_memory();
@@ -3439,7 +3447,8 @@ lean = true
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// `Config::memory = false` → **整节没有**（全局与项目两份都不读），其余节照旧。
+        /// `Config::memory` 默认 `false` → **整节没有**（全局与项目两份都不读），其余节照旧；
+        /// 显式开 `true` 才拼。
         #[test]
         fn memory_can_be_switched_off_entirely() {
             let dir = std::env::temp_dir().join(format!("pie-prompt-nomem-{}", std::process::id()));
@@ -3456,19 +3465,8 @@ lean = true
                 workspace: Some(dir.clone()),
                 ..Config::default()
             };
-            let on = SystemPrompt::build(&base)
-                .sections()
-                .expect("按配置拼出来的");
-            assert!(
-                on.iter().any(|s| s.name == MEMORY),
-                "默认就有记忆那一节：{:?}",
-                on.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
-            );
-
-            let off = SystemPrompt::build(&Config {
-                memory: false,
-                ..base.clone()
-            });
+            assert!(!base.memory, "默认关");
+            let off = SystemPrompt::build(&base);
             let names: Vec<String> = off
                 .sections()
                 .expect("按配置拼出来的")
@@ -3477,7 +3475,7 @@ lean = true
                 .collect();
             assert!(
                 !names.iter().any(|n| n == MEMORY),
-                "关掉就没有那一节：{names:?}"
+                "默认没有那一节：{names:?}"
             );
             let text = off.render();
             assert!(!text.contains("项目记忆"), "项目记忆不读：{text}");
@@ -3485,6 +3483,27 @@ lean = true
             // 别的节照旧（这是个**只动记忆**的开关）
             assert!(text.contains("根约定"), "AGENTS.md 不受影响：{text}");
             assert!(text.starts_with("角色"), "SYSTEM.md 不受影响：{text}");
+
+            // 打开：两份记忆都回来（各带 path）
+            let on = SystemPrompt::build(&Config {
+                memory: true,
+                ..base.clone()
+            });
+            let names: Vec<String> = on
+                .sections()
+                .expect("按配置拼出来的")
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(
+                names.iter().any(|n| n == MEMORY),
+                "打开就有记忆那一节：{names:?}"
+            );
+            let text = on.render();
+            assert!(
+                text.contains("项目记忆") && text.contains("memory_file"),
+                "{text}"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -2,7 +2,9 @@
 //!
 //! 键位（在 `app` 里分发，这里只提供动作）：
 //!   - `⏎` 提交；`⇧⏎` / `Ctrl+J` 换行（多数终端把 ⇧⏎ 编成 LF，所以两个都认）
-//!   - `↑`/`↓`：输入为空或正在翻历史时，翻输入历史
+//!   - `↑`/`↓`：输入为空或正在翻历史时，翻输入历史；`PgUp`/`PgDn` 同口径（有历史且输入框
+//!     空着时翻历史，否则滚消息流）—— 历史里包含**会话里当初输入过的话**（启动 / `-r`
+//!     时由 [`Input::seed_history`] 按 messages 回填）
 //!   - `Ctrl+G`：粘贴剪贴板**图片**的路径（纯文本用终端自己的粘贴键，见 `clipboard`）
 //!
 //! **鼠标拖选**：消息流靠鼠标捕获滚轮（终端自己的选择就没了），所以输入框里的选择也得
@@ -35,6 +37,11 @@ const DEFAULT_PLACEHOLDER: &str = "问点什么…（/help 看命令）";
 /// 空白、不贴着底栏（用户点名要的默认行高，2026-09-23；此前 MIN_H = 2 会紧贴底栏）。
 const MIN_H: u16 = 3;
 const MAX_H: u16 = 10;
+
+/// 输入历史最多留多少条（`↑` 从最新往旧翻，所以超了丢**最旧**的）。
+///
+/// 从会话回填时会长到整段对话的量级，钉个上限免得 `-r` 一个几千回合的会话白占内存。
+const HISTORY_CAP: usize = 200;
 
 pub struct Input {
     area: TextArea<'static>,
@@ -116,6 +123,30 @@ impl Input {
 
     pub fn is_empty(&self) -> bool {
         self.text().trim().is_empty()
+    }
+
+    /// 用**会话历史**回填输入历史（`pie -r` / 启动回放时调，按 `messages` 重建）。
+    ///
+    /// 只收调用方挑好的「用户当初敲的话」（见 `App::user_prompts`）；这里再做三件事：
+    /// 丢掉空白、**相邻重复只留一份**（连问两次同一句在 `↑` 里连着出现两遍没意义）、
+    /// 超过 [`HISTORY_CAP`] 只留最后那些。回填后翻历史的游标与草稿都归零。
+    pub fn seed_history(&mut self, items: impl IntoIterator<Item = String>) {
+        self.history.clear();
+        for text in items {
+            if text.trim().is_empty() {
+                continue;
+            }
+            if self.history.last() == Some(&text) {
+                continue;
+            }
+            self.history.push(text);
+        }
+        if self.history.len() > HISTORY_CAP {
+            let drop = self.history.len() - HISTORY_CAP;
+            self.history.drain(..drop);
+        }
+        self.hist_idx = None;
+        self.draft.clear();
     }
 
     /// 取走当前内容（回车提交）；内容进历史。
@@ -248,6 +279,12 @@ impl Input {
     /// 是否正在翻阅输入历史（决定 ↑/↓ 该给历史还是给光标）
     pub fn history_active(&self) -> bool {
         self.hist_idx.is_some()
+    }
+
+    /// 有没有可翻的历史（`-r` 回填过、或者这个进程里提交过）—— `PgUp` 靠它决定
+    /// 「翻历史」还是「滚消息流」。
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
     }
 
     // ---------------------------------------------------------------- 鼠标拖选
@@ -647,6 +684,36 @@ mod tests {
         // ↓ 回到（空的）草稿
         input.history_next();
         assert_eq!(input.text(), "");
+    }
+
+    #[test]
+    fn seed_history_dedupes_drops_blanks_and_caps() {
+        let mut input = Input::new();
+        input.seed_history([
+            "甲".to_string(),
+            "甲".to_string(),  // 相邻重复 → 只留一份
+            "   ".to_string(), // 空白 → 丢
+            "乙".to_string(),
+            "甲".to_string(), // 隔开的重复照留（同 shell 的 `↑`）
+        ]);
+        input.history_prev();
+        assert_eq!(input.text(), "甲");
+        input.history_prev();
+        assert_eq!(input.text(), "乙");
+        input.history_prev();
+        assert_eq!(input.text(), "甲");
+
+        // 超长时只留最后 HISTORY_CAP 条（往上翻不到最老的那些）
+        let mut input = Input::new();
+        let many: Vec<String> = (0..(HISTORY_CAP + 10))
+            .map(|i| format!("第{i}句"))
+            .collect();
+        input.seed_history(many);
+        assert!(!input.history_active(), "回填只是铺数据，不进入翻历史状态");
+        for _ in 0..HISTORY_CAP {
+            input.history_prev();
+        }
+        assert_eq!(input.text(), "第10句", "最老的那 10 条被丢了");
     }
 
     #[test]

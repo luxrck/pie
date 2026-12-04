@@ -66,8 +66,9 @@
   `log::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `log::progress`，
   仍在消息流里就地更新的一个块。回合失败后也**不再**往消息流贴「回车即重试」——那句话只在输入框的
   placeholder（`status::hint_text`）。
-- **`Config::memory`（默认 `true`）关掉 = system prompt 的 `memory` 节整跳**（连文件都不读；`AGENTS.md` /
-  `SYSTEM.md` 不受影响）。SDK 是 `Pie::memory(false)`，⚠ **建会话前**调（提示词只在建会话 / 重建时拼）。
+- **`Config::memory` 默认 `false`**（2026-12-04 改，同 compaction）：不写这个键 = system prompt 的 `memory`
+  节整跳（连文件都不读；`AGENTS.md` / `SYSTEM.md` 不受影响）。要记忆写 `memory = true` / SDK 的
+  `Pie::memory(true)`，⚠ **建会话前**调（提示词只在建会话 / 重建时拼）。**老配置文件里那行 `memory = true` 不动**。
 - **system prompt 只有一处组装**：`config::SystemPrompt`（`src/config.rs` 里的分节：
   preamble / project_context / memory / addendum / runtime）；别在 `session.rs` 里另拼一份。`runtime` 那节靠 `set(RUNTIME, ..)`，
   **没有**字符串锚点（旧的 `RUNTIME_STATE_HEADING` 已删）。`chat(messages)` 的 system 仍是整份照抄。
@@ -108,7 +109,7 @@
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
 - 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）/ `Batch::tools`（只这批）；**没有** `with_tools`。
   **空与不给分开**：`""` = 无工具、`"builtin"` = 全量；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
-- SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时）。
+- SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时；默认 3600s，下限 1 秒、**不能写 `none`/`0`**）。
 - SDK 的 `chat()` **不自动落盘**，要显式 `p.save()`；子任务默认带全套工具（写数据时给空 `Registry`，否则模型会去 `ls`/`read` 整仓）。
 - 插件状态只有一个写法 `S.state["k"] = v`（`S.state_put` 已删）；动作名 = `Session` 公开方法名（`set_hook_state`）。
 - Python 绑定 = 薄封装：可以少绑，**不能自己长新函数/新语义**（`_flow.py` / `_ledger.py` 已删，`_batch.py` 待决）。

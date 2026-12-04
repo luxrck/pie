@@ -222,7 +222,7 @@ impl PyConfig {
         self.inner.parallel_tools = value;
     }
 
-    /// 是否把全局 `memory.md` + 项目 `MEMORY.md` 拼进 system prompt（默认 `True`）。
+    /// 是否把全局 `memory.md` + 项目 `MEMORY.md` 拼进 system prompt（默认 `False`）。
     ///
     /// 关掉 = 那一节整跳（连文件都不读）；`AGENTS.md` / `SYSTEM.md` 不受影响。
     /// ⚠ 与其它提示词配置一样，建会话 / 重建提示词时才生效。

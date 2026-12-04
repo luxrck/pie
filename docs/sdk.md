@@ -28,7 +28,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 **配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
 `temperature(t)` / `max_tokens(n)` / `tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` /
-`memory(on)`（记忆那一节进不进提示词；**建会话前**调）/ `builtin_tools`
+`memory(on)`（记忆那一节进不进提示词；**默认关**，**建会话前**调）/ `builtin_tools`
 
 **会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
 `fork(Inherit)` / `fork_named(Inherit, name)`（`children/<name>`，团队里按名字寻址）/
@@ -327,7 +327,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - **文档落本地副本**（与图统一：副本进**会话目录**的 `files/`，与图同一套 `store` / `sync` 逻辑；
   `pie files` 那套只管云端）；**TTL 默认 30**，
   `ttl_days = 0` 才是永久（文档重传要**重新按页计费**，所以能设 0 但不默认 0）。
-- 文档上传：**没有单独的超时**（2026-11-29 统一）：`timeout_seconds`（默认 120s）就是静默期口径，
+- 文档上传：**没有单独的超时**（2026-11-29 统一）：`timeout_seconds`（默认 3600s）就是静默期口径，
   建连 / 发完 body 等响应头 / 逐块读 body 各自用它。`Timeout` / `504` **不重试**（只有
   `408/429/503` 重试，见 `upload_retry`）。
 - **实测（2026-11-29，真端点）**：

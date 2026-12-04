@@ -41,7 +41,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::event::{SessionEvent, Subscription};
-use crate::llm::LlmError;
+use crate::llm::{LlmError, Message};
 use crate::session::{Session, TurnEvent};
 
 use super::clipboard;
@@ -327,6 +327,20 @@ pub struct App {
 /// （`Some((行, 列))` = 从这一列到光标；`None` = 整行换成候选）。
 type Completions = (Vec<(String, String)>, Option<(usize, usize)>);
 
+/// 从会话历史里挑出「用户当初真敲进去的话」，给输入框回填历史（启动 / `-r` 时用）。
+///
+/// 只认 `role == "user"` 且**不是**注入的（`synthetic` = 图片之类拼上去的消息、`hidden` = 扩展
+/// `custom_message` 那种不画的）；纯图片消息取不出文本 → 自然被空白过滤。
+/// 走的是 `full_history()`，所以压缩过的回合里那几句 user 也还在。
+fn user_prompts(history: &[Message]) -> Vec<String> {
+    history
+        .iter()
+        .filter(|m| m.role == "user" && !m.synthetic && !m.hidden)
+        .map(Message::content_text)
+        .filter(|text| !text.trim().is_empty())
+        .collect()
+}
+
 impl App {
     /// 建 App + 取出事件接收端（`rx` 由主循环持有，避免和 `select!` 里的 `&mut self` 打架）。
     pub fn new(
@@ -379,6 +393,10 @@ impl App {
         // 默认并留一句告警——`run()` 里装好出口后再说（此刻 raw mode + 交替屏，写 stderr 会砸花）。
         let (palette, theme_warning) = Palette::resolve(&session.config.theme);
         let clipboard_mode = clipboard::Mode::parse(&session.config.tui.clipboard);
+        // 输入历史：按 messages 回填 —— `-r` 回来（或任何带历史的会话）按 ↑↓ / PgUp PgDn 就能
+        // 翻出当初敲过的句子，不用重敲。新会话只有 system → 空历史，跟以前一样。
+        let mut input = Input::new();
+        input.seed_history(user_prompts(&history));
         let app = Self {
             session: Arc::new(Mutex::new(session)),
             _session_events: session_events,
@@ -386,7 +404,7 @@ impl App {
             storage,
             tx,
             cells,
-            input: Input::new(),
+            input,
             palette,
             theme_warning,
             focused: true,
@@ -927,8 +945,17 @@ impl App {
             // 正 = 往历史更早处（同 [`Self::scroll`] 的口径）：↑ 看更早、↓ 回底部。
             (KeyCode::Up, ..) if alt => self.scroll(3),
             (KeyCode::Down, ..) if alt => self.scroll(-3),
-            // PgUp/PgDn：滚消息流。**PgUp = 看更早**（正），与滚轮 / Alt+↑ 同向；
-            // 以前这里写成 `-8`，按 PgUp 反而往底部跑（已修）。
+            // PgUp：**有输入历史、输入框又空着（或正在翻历史）**时翻历史 —— 同 ↑ 的口径，
+            // 这样 `-r` 回来连按 PgUp 就能把当初的提问一条条提上来；否则滚消息流。
+            // PgDn 只在「已经在翻历史」时接历史，否则照旧滚（否则滚上去之后 PgDn 回不到底部）。
+            // 滚消息流：**PgUp = 看更早**（正），与滚轮 / Alt+↑ 同向；以前写成 `-8` 会往底部跑（已修）。
+            (KeyCode::PageUp, ..)
+                if self.input.has_history()
+                    && (self.input.is_empty() || self.input.history_active()) =>
+            {
+                self.input.history_prev()
+            }
+            (KeyCode::PageDown, ..) if self.input.history_active() => self.input.history_next(),
             (KeyCode::PageUp, ..) => self.scroll(8),
             (KeyCode::PageDown, ..) => self.scroll(-8),
             // 补全面板开着时：Tab 接受候选、↑/↓ 切候选
@@ -3511,6 +3538,67 @@ mod tests {
         let flat = squash(&app.render_to_string(80, 24));
         assert!(flat.contains("›上次的问题"), "{flat}");
         assert!(flat.contains("上次的回答"), "{flat}");
+    }
+
+    /// resume：已有历史要回放进消息流（否则打开就是一片空白，看着像丢了对话）——
+    /// 顺带把**用户当初敲的话回填成输入历史**（`↑` / `PgUp` 能翻出来），助手 / 工具 / 合成的消息不算。
+    #[test]
+    fn resume_rebuilds_the_input_history_from_user_messages() {
+        let config = Config {
+            model: "deepseek-flash".into(),
+            ..Default::default()
+        };
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        let tools = crate::tools::Registry::new(Default::default());
+        let mut session = Session::ephemeral(&config, llm, tools);
+        session.messages.push(crate::llm::Message::user("第一句"));
+        session.messages.push(crate::llm::Message::assistant("答"));
+        // 注入的图片（`synthetic`）与扩展的 `hidden` 消息都不是用户敲的 → 不进历史
+        session.messages.push(crate::llm::Message {
+            role: "user".into(),
+            synthetic: true,
+            ..Default::default()
+        });
+        session.messages.push(crate::llm::Message {
+            role: "user".into(),
+            hidden: true,
+            content: Some(crate::llm::Content::Text("扩展注入".into())),
+            ..Default::default()
+        });
+        session.messages.push(crate::llm::Message::user("第二句"));
+        let mut app = App::new(session, None, None).0;
+
+        assert!(app.input.has_history(), "回填后要能翻历史");
+        app.input.history_prev();
+        assert_eq!(app.input.text(), "第二句", "最近一次在最前面");
+        app.input.history_prev();
+        assert_eq!(app.input.text(), "第一句");
+        app.input.history_next();
+        app.input.history_next();
+        assert_eq!(app.input.text(), "", "翻完恢复草稿（这里是空）");
+    }
+
+    /// 有输入历史、输入框又空着时，`PgUp` 翻历史（不再滚消息流）；`PgDn` 在翻历史时往回走。
+    /// 没历史时那两个键还是滚消息流（`page_keys_and_alt_arrows_scroll_without_mouse_events`）。
+    #[test]
+    fn pgup_walks_the_input_history_when_the_box_is_empty() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.cells.push(Cell::User(long));
+        app.render_to_string(60, 12);
+        assert!(app.max_scroll() > 8, "内容得比可视区高");
+        app.input.seed_history(["旧问题".to_string()]);
+
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "旧问题", "PgUp 提上历史里的句子");
+        assert_eq!(app.scroll_from_bottom, 0, "翻历史时不该同时滚消息流");
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.input.text(), "", "PgDn 翻回草稿");
+        assert_eq!(app.scroll_from_bottom, 0);
+
+        // 已经不在翻历史了 → PgUp/PgDn 恢复「滚消息流」的老语义
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll_from_bottom, 0, "贴底时 PgDn 夹在 0");
     }
 
     #[test]

@@ -2,6 +2,50 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（TUI 启动回填输入历史：`PgUp`/`PgDn` 也能翻）
+
+用户点名：「pie 启动 tui 之后也根据 messages 重建一下输入框的历史吧，这样我按下 pgup/pgdown 可以选择历史」。
+
+- **回填**：`App::new` 拿已有的 `session.history()`（`full_history()`，压缩过的回合里的 user 也还在）挑出**用户当初真敲的话**
+  → `Input::seed_history`。只收 `role == "user"` 且非 `synthetic`（图片/文档附件那种注入）/ 非 `hidden`（扩展的
+  `custom_message`）的；空白丢、**相邻重复只留一份**、上限 `HISTORY_CAP = 200` 条（丢最老的）。新会话只有 system → 空历史，行为不变。
+- **键位**：`PgUp` 在「有输入历史 + 输入框空着（或正在翻历史）」时翻历史，否则仍旧滚消息流；`PgDn` 只在
+  **正在翻历史**时才走历史（否则滚上去之后 `PgDn` 回不到底部）。即与 `↑`/`↓` 完全同口径（`↑` 本来就是这个规则）。
+  代价：**有历史且输入框空着时 `PgUp` 不再滚消息流** —— 滚动还有鼠标滚轮与 `Alt+↑/↓`（不依赖鼠标上报的那条路）。
+  底栏提示改成 `PgUp/PgDn 历史/滚动`。
+- 测试：`tui::input::tests::seed_history_dedupes_drops_blanks_and_caps`、
+  `tui::app::tests::resume_rebuilds_the_input_history_from_user_messages`、
+  `tui::app::tests::pgup_walks_the_input_history_when_the_box_is_empty`；既有的
+  `page_keys_and_alt_arrows_scroll_without_mouse_events` 不动（`test_app` 没历史 → `PgUp` 还是滚）。
+
+## 2026-12-04（五）（`timeout_seconds` 默认 120 → 3600）
+
+用户点名：「那默认给一个大数吧，3600？」
+
+- 只改一个值：`Config::default()` 的 `timeout_seconds: 120.0` → `3600.0`。口径不变（仍是**静默期**：
+  建连 / 等响应头 / 流式两个数据块之间；还在进字节就不算超时）。动机：默认**关不掉**这个旋钮
+  （字段是裸 `f64`，写 `none` 直接解析失败；写 `0` 被 `LlmClient::new` 的 `.max(1.0)` 夹成 1 秒），
+  所以想「基本不会被我自己的超时砍断」只能默认给大值 —— 真正卡死的连接由静默期 + 重试兜。
+- 跟着改的地方：`Config` 字段注释（写明默认 3600、下限 1 秒、不能写 `none`/`0`）/ `LlmClient::upload_file`
+  doc 里的「默认 120s」/ `docs/sdk.md` 文档上传那节。
+- 注意：**已存在的配置文件不动**（`render()` 一直写这个键）—— 老配置里的 `timeout_seconds = 120.0` 还是 120。
+
+## 2026-12-04（五）（记忆默认关：`Config::default().memory = false`）
+
+用户点名：「默认 config 里的 memory 改成 false」。
+
+- 只改一个值：`Config::default()` 的 `memory: true` → `false`。于是**配置文件里不写 `memory` 就不注入记忆**
+  （全局 `<数据根>/memory.md` 与项目 `MEMORY.md` 连读都不读，`AGENTS.md` / `SYSTEM.md` 照旧），
+  `pie setup` 生成的默认配置现在是一行 `memory = false`。要记忆写 `memory = true`（SDK 写 `Pie::memory(true)`，
+  ⚠ 仍要放在 `.at(..)` **之前**）。
+- 注意：**已存在的配置文件不动**（`render()` 一直写这个键）—— 老配置里那行 `memory = true` 还是开着；
+  想关就手改。
+- 跟着改的地方：`Config` 字段注释 / 两处靠「默认开着」的 prompt 用例改成显式 `memory: true`
+  （`prompt_layers_cover_roles_and_stack_agents` / `memory_files_carry_paths_and_project_takes_deepest`）/
+  `memory_can_be_switched_off_entirely` 反过来验（默认没有 → 开 `true` 才有）/ `Pie::memory` 与绑定的
+  doc / 绑定的 `test_memory_switch_drops_the_section`（默认断言反成 `False`）/ README 记忆那节 /
+  `docs/internals.md`、`docs/sdk.md`。
+
 ## 2026-12-03（四）（压缩默认关：`Config::default().compaction = None`）
 
 用户点名：「默认 compaction 为 false」。

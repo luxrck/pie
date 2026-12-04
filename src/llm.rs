@@ -1510,7 +1510,7 @@ impl LlmClient {
     ///   顺序序列化 —— 所以先 `.text("purpose", …)` 再 `.part("file", …)`。
     /// - 超时**统一用 `timeout_seconds`**（静默期口径）：建连 / 发完 body 等响应头 / 逐块读 body，
     ///   三段各自受它限。文档解析期间服务端一个字节都不发，所以「等服务端」那一段的预算就是它 ——
-    ///   调大它（默认 120s）同时放宽了慢网大文件的上传（`req.send()` 覆盖整个 body 上传）。
+    ///   调大它（默认 3600s）同时放宽了慢网大文件的上传（`req.send()` 覆盖整个 body 上传）。
     /// - `expires_after` 是 DeepSeek 扩展字段，用**方括号展开**的两个表单字段发：
     ///   `expires_after[anchor]=created_at`、`expires_after[seconds]=N` ——
     ///   这是 OpenAI SDK 内部 `_serialize_multipartform`（`stringify_items(array_format="brackets")`）

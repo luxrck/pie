@@ -367,13 +367,12 @@ impl Pie {
     }
 
     /// 是否把**记忆**（全局 `<数据根>/memory.md` + 项目 `MEMORY.md`）拼进 system prompt；
-    /// 默认跟随配置（`true`）。
+    /// 默认跟随配置（`Config::memory`，**默认 `false`**）。
     ///
-    /// `p.memory(false)` = 这节整跳：给「不要跨会话记忆」的嵌入方（评测 / 子任务：别人的事实
-    /// 清单只会干扰）。`AGENTS.md` / `SYSTEM.md` 不受影响。
+    /// `p.memory(true)` = 要记忆；不调就默认没有（`AGENTS.md` / `SYSTEM.md` 不受影响）。
     ///
     /// ⚠ 与其它提示词配置一个口径：**提示词在变** —— 已经建好的会话不会跑到一半换掉；
-    /// 想看效果就放在建会话之前（`p.memory(false).chat(..)`），或之后 `/clear` 重建。
+    /// 想看效果就放在建会话之前（`p.memory(true).chat(..)`），或之后 `/clear` 重建。
     pub fn memory(self, on: bool) -> Self {
         let inner = self.inner.with_config_edit(|config| config.memory = on);
         Self {
@@ -5950,7 +5949,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `Pie::memory(false)`：记忆那一节整体不进提示词（`AGENTS.md` / `SYSTEM.md` 照旧）。
+    /// `Pie::memory(true/false)`：记忆那一节进不进提示词（`AGENTS.md` / `SYSTEM.md` 照旧）。
     #[test]
     fn memory_switch_knocks_the_section_out_of_the_prompt() {
         let dir = std::env::temp_dir().join(format!("pie-memory-off-{}", std::process::id()));
@@ -5975,7 +5974,7 @@ mod tests {
             pie.system_prompt()
         };
         let on = build(true);
-        assert!(on.contains("项目记忆"), "默认带记忆：{on}");
+        assert!(on.contains("项目记忆"), "打开就有：{on}");
         assert!(on.contains("memory_file"), "{on}");
 
         let off = build(false);
