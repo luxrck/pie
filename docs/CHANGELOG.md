@@ -2,6 +2,19 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-04（五）（`[tui] histsize`：输入历史上限可配，默认 65536）
+
+用户点名：「给 `[tui]` 加一个 histsize，默认值为 65536」。
+
+- 新配置键 `[tui] histsize`（默认 **65536**，`0` = 不留历史），`pie setup` 生成的配置里也会写出来。
+- 它管的是**输入历史**（`↑` / `PgUp` 往旧翻的那串）：既是 `-r` 回填的上限（`Input::seed_history`），
+  也是本会话新敲的上限（回车提交那条路以前**完全没夹**，`take()` 会一直 Push）。超了丢最旧的。
+- 落地：`Input` 多了 `history_cap` 字段 + `Input::with_history_size(cap)`（`Input::new()` 保留 =
+  `DEFAULT_HISTORY_CAP` 65536，测试与默认路径都走它），`App::new` 按 `session.config.tui.histsize` 建。
+- 测试：`config::tests::tui_histsize_is_configurable_and_rendered`（解析 / 默认 / 写回）、
+  `tui::input::tests::seed_history_dedupes_drops_blanks_and_caps` 扩成三种口径（小上限丢最旧、
+  `0` = 不留、回车提交也受上限约束）。`cargo test --lib` **529 绿**、`--features repl` **573**。
+
 ## 2026-12-04（五）（review 修的两处：`brief()` 中文 panic、过期文档里的 `context gc`）
 
 用户让「review 一下 src/」。除了这份记录，查出来的东西按严重度排过（P1 真崩 / P2 文档与代码不一致 /

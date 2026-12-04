@@ -395,7 +395,7 @@ impl App {
         let clipboard_mode = clipboard::Mode::parse(&session.config.tui.clipboard);
         // 输入历史：按 messages 回填 —— `-r` 回来（或任何带历史的会话）按 ↑↓ / PgUp PgDn 就能
         // 翻出当初敲过的句子，不用重敲。新会话只有 system → 空历史，跟以前一样。
-        let mut input = Input::new();
+        let mut input = Input::with_history_size(session.config.tui.histsize);
         input.seed_history(user_prompts(&history));
         let app = Self {
             session: Arc::new(Mutex::new(session)),

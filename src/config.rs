@@ -1042,6 +1042,12 @@ pub struct TuiConfig {
     /// 没有 X11/Wayland 的环境也能复制；前提是终端支持并在设置里允许。
     #[serde(default)]
     pub clipboard: String,
+    /// 输入历史最多留多少条（`↑` / `PgUp` 从最新往旧翻）。**`0` = 不留历史**。
+    ///
+    /// 只活在内存里：`-r` 时按会话里「用户当初敲的话」回填（`Input::seed_history`），加上本次
+    /// 会话新敲的。超了丢**最旧**的 —— 大一个数量级也无所谓（一条一条字符串），这个数只是防
+    /// 「几万回合的会话全量塞进内存」。
+    pub histsize: usize,
 }
 
 impl Default for TuiConfig {
@@ -1049,6 +1055,7 @@ impl Default for TuiConfig {
         Self {
             lean: true,
             clipboard: "auto".to_string(),
+            histsize: 65_536,
         }
     }
 }
@@ -1683,6 +1690,7 @@ impl Config {
             "clipboard".to_string(),
             V::String(self.tui.clipboard.clone()),
         );
+        tui.insert("histsize".to_string(), V::Integer(self.tui.histsize as i64));
         put("tui", V::Table(tui));
         let mut files = toml::map::Map::new();
         files.insert("api".to_string(), V::Boolean(self.files.api));
@@ -2517,6 +2525,23 @@ lean = true
         assert_eq!(comp.session.unwrap().tail, 5);
         assert!(comp.turn);
         assert!(config.tui.lean);
+        // `[tui] histsize` 没写 → 65536（老配置文件不带这个键也不能突然没历史）
+        assert_eq!(config.tui.histsize, 65_536);
+    }
+
+    /// `[tui] histsize`：显式给了就听它（`0` = 不留历史），并且能原样写回文件。
+    #[test]
+    fn tui_histsize_is_configurable_and_rendered() {
+        let c: Config = toml::from_str("[tui]\nhistsize = 20\n").unwrap();
+        assert_eq!(c.tui.histsize, 20);
+        let text = c.render();
+        assert!(text.contains("histsize = 20"), "{text}");
+        // 默认值也要出现在生成的配置里（否则用户不知道有这个键）
+        assert!(
+            Config::default().render().contains("histsize = 65536"),
+            "{}",
+            Config::default().render()
+        );
     }
 
     /// `[files]` 段：三档 purpose 的字符串形状，以及没写的键取什么默认值。

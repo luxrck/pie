@@ -38,14 +38,17 @@ const DEFAULT_PLACEHOLDER: &str = "问点什么…（/help 看命令）";
 const MIN_H: u16 = 3;
 const MAX_H: u16 = 10;
 
-/// 输入历史最多留多少条（`↑` 从最新往旧翻，所以超了丢**最旧**的）。
+/// 输入历史最多留多少条 —— [`Input::new`] 的默认值（= `[tui] histsize` 的缺省）。
 ///
-/// 从会话回填时会长到整段对话的量级，钉个上限免得 `-r` 一个几千回合的会话白占内存。
-const HISTORY_CAP: usize = 200;
+/// 真正生效的数由配置给（[`Input::with_history_size`]）；从会话回填时会长到整段对话的量级，
+/// 钉个上限免得 `-r` 一个几万回合的会话白占内存。
+pub const DEFAULT_HISTORY_CAP: usize = 65_536;
 
 pub struct Input {
     area: TextArea<'static>,
     history: Vec<String>,
+    /// 历史条数上限（`[tui] histsize`；`0` = 不留历史）
+    history_cap: usize,
     /// 当前正在翻的历史下标（None = 在编辑新内容）
     hist_idx: Option<usize>,
     /// 历史保存的草稿（翻回来时恢复）
@@ -91,9 +94,15 @@ impl Input {
     }
 
     pub fn new() -> Self {
+        Self::with_history_size(DEFAULT_HISTORY_CAP)
+    }
+
+    /// 按 `[tui] histsize` 建（`cap = 0` = 不留历史：`↑` 翻不出东西）。
+    pub fn with_history_size(cap: usize) -> Self {
         Self {
             area: Self::new_area(DEFAULT_PLACEHOLDER, Style::default()),
             history: Vec::new(),
+            history_cap: cap,
             hist_idx: None,
             draft: String::new(),
             placeholder: DEFAULT_PLACEHOLDER.to_string(),
@@ -129,10 +138,13 @@ impl Input {
     ///
     /// 只收调用方挑好的「用户当初敲的话」（见 `App::user_prompts`）；这里再做三件事：
     /// 丢掉空白、**相邻重复只留一份**（连问两次同一句在 `↑` 里连着出现两遍没意义）、
-    /// 超过 [`HISTORY_CAP`] 只留最后那些。回填后翻历史的游标与草稿都归零。
+    /// 超过 `[tui] histsize` 只留最后那些。回填后翻历史的游标与草稿都归零。
     pub fn seed_history(&mut self, items: impl IntoIterator<Item = String>) {
         self.history.clear();
         for text in items {
+            if self.history_cap == 0 {
+                break; // 不留历史：连扫都不扫
+            }
             if text.trim().is_empty() {
                 continue;
             }
@@ -141,19 +153,25 @@ impl Input {
             }
             self.history.push(text);
         }
-        if self.history.len() > HISTORY_CAP {
-            let drop = self.history.len() - HISTORY_CAP;
-            self.history.drain(..drop);
-        }
+        self.trim_history();
         self.hist_idx = None;
         self.draft.clear();
     }
 
-    /// 取走当前内容（回车提交）；内容进历史。
+    /// 超出 `[tui] histsize` 就丢最旧的（`↑` 从最新往旧翻，所以砍头）。
+    fn trim_history(&mut self) {
+        if self.history.len() > self.history_cap {
+            let drop = self.history.len() - self.history_cap;
+            self.history.drain(..drop);
+        }
+    }
+
+    /// 取走当前内容（回车提交）；内容进历史（同样受 `[tui] histsize` 约束）。
     pub fn take(&mut self) -> String {
         let text = self.text();
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty() && self.history_cap > 0 {
             self.history.push(text.clone());
+            self.trim_history();
         }
         self.reset();
         text
@@ -703,17 +721,36 @@ mod tests {
         input.history_prev();
         assert_eq!(input.text(), "甲");
 
-        // 超长时只留最后 HISTORY_CAP 条（往上翻不到最老的那些）
-        let mut input = Input::new();
-        let many: Vec<String> = (0..(HISTORY_CAP + 10))
-            .map(|i| format!("第{i}句"))
-            .collect();
+        // 超长时只留最后 `[tui] histsize` 条（往上翻不到最老的那些）
+        let mut input = Input::with_history_size(20);
+        let many: Vec<String> = (0..30).map(|i| format!("第{i}句")).collect();
         input.seed_history(many);
         assert!(!input.history_active(), "回填只是铺数据，不进入翻历史状态");
-        for _ in 0..HISTORY_CAP {
+        for _ in 0..20 {
             input.history_prev();
         }
         assert_eq!(input.text(), "第10句", "最老的那 10 条被丢了");
+
+        // `histsize = 0` = 不留历史（连回车提交的也不记）
+        let mut input = Input::with_history_size(0);
+        input.seed_history(["旧问题".to_string()]);
+        input.set_text("新问题");
+        let _ = input.take();
+        input.history_prev();
+        assert_eq!(input.text(), "", "0 = 不留历史");
+
+        // 回车提交也受上限约束（不只是回填那条路）
+        let mut input = Input::with_history_size(2);
+        for q in ["一", "二", "三"] {
+            input.set_text(q);
+            let _ = input.take();
+        }
+        input.history_prev();
+        assert_eq!(input.text(), "三");
+        input.history_prev();
+        assert_eq!(input.text(), "二");
+        input.history_prev();
+        assert_eq!(input.text(), "二", "只剩两条，翻不到「一」");
     }
 
     #[test]
