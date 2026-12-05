@@ -69,10 +69,29 @@ pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
 `announce` 的 cursor 按 **feed** 推进（不按 topic）：公告是“新消息”，订阅前的历史不重放；
 要完整事实用 `board`。
 
-## 5. 未做
+## 4.1 读端：`drain_inbox` 怎么消费这个文件
 
-1. **读端**：`drain_inbox` 还不读 `<session_dir>/inbox.jsonl` —— 所以 `mail` 投出去的消息
-   目前只有“写”这一半，跨进程 steer 还没通（同进程仍是 `Pie::send`）；
-2. **索引注入**：`brief()` 里带一句“板上有 N 条相关”还没做 —— 纯 pull 的黑板没有它就会饿死
-   （agent 不主动 `get` 就永远不知道有东西）；
-3. **ownership**：`env.*` 只允许 lead 写、`fx.*` 各 task 写自己前缀 —— 还没在工具里强制。
+`Session::drain_inbox`（每步开头）在 drain 完内存收件箱后，再读一次
+`<会话目录>/inbox.jsonl` 的新增量：
+
+- **只消费以 `\n` 结尾的完整行**：写方 `O_APPEND` 的单次写入是原子的，但读方可能正好洽在
+  一次写的中途（跨进程没锁）—— 半行留着下次再读；
+- **偏移记在 `<会话目录>/inbox.pos`**，消息真的进了历史才推进（写失败宁可下次重复消费，
+  不能丢）；
+- 一行非 UTF-8 / 非 JSON / 缺 `text` **跳过并告警**（pos 照旧前进，不让一行垃圾卡住信箱）；
+- 变成的是一条**带 `source` 的 user 消息**（`source.session` = 发送方会话 id）；
+  与内存收件箱**同一套语义**（回合边界生效、agent 之间的话不计轮次）；
+- 防御：一次最多读 1 MiB（`mail` 单条 ≤ 2 KiB，这里只是兜底）。
+
+所以 `mail` 现在是**闭环**的：投递 → 目标会话的下一个回合边界生效。
+
+## 5. 已接 / 未做
+
+**已接**：`drain_inbox` 读 `inbox.jsonl`（见 §4.1）—— `mail` 不只投递，已经被消费。
+
+**未做（都不在 pie 里）**：
+
+1. **索引注入**属于调用方（编排层的 `brief()`）：`board list tag=…` 就是那个摘要，在 brief 里
+   调一次即可。pie 核心不该为“黑板有没有东西”去读库 —— hub 默认不装，没板子时那句话是噪声。
+2. **ownership**（`env.*` 只 lead 能写）住在编排层：pie 不该懂“lead”这个角色。工具侧只保证
+   upsert 原子与同 key 覆盖，不做角色判断。

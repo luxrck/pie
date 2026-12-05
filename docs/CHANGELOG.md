@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`hub` 闭环：`drain_inbox` 读 `inbox.jsonl`）
+
+上一版 `mail` 只有投递这一半（写 `<会话目录>/inbox.jsonl`），没有消费端。补上：
+
+- `Session::drain_inbox` 在 drain 完**内存**收件箱后，再读一次 `<会话目录>/inbox.jsonl` 的
+  新增量（`Session::drain_inbox_file`）—— 每步开头生效，变成一条**带 `source` 的 user 消息**，
+  与 `Pie::send` 那条路**同一套语义**（agent 之间的话不计轮次、不取标题）。
+- **只消费以 `\n` 结尾的完整行**：写方 `O_APPEND` 单次写入是原子的，但读方可能赶在一次写的
+  中途（跨进程没有锁）→ 半行留着下次再读。
+- 进度记在 `<会话目录>/inbox.pos`（字节偏移），**消息真进了历史才推进**：pos 写失败宁可下次
+  重复消费，不能丢。文件被截断/重写（pos > 文件长度）→ 从头来。
+- 一行非 UTF-8 / 非 JSON / 缺 `text`：跳过 + `log::warn`，pos 照旧前进（不让一行垃圾卡住信箱）。
+- 防御：一次最多读 1 MiB（`mail` 单条 ≤ 2 KiB，这里只是兜底）。
+- 测试 3 条：完整行被消费 + 半行留着 + pos 不重复；垃圾行跳过；**端到端**（`mail` 写出来的
+  那一行正好被 `drain_inbox_file` 读回来，`source.session` = 发送方）。
+
+`docs/hub.md` §4.1 记了这套语义；§5 只剩两条“不在 pie 里”的事（brief 索引注入属于编排层、
+ownership 不该由 pie 懂“lead”角色）。
+
+验证：`cargo test --lib` **547 全绿**；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`--tools "builtin"` → `"core"`；顺带修一个静默退化的坑）
 
 用户点出：“内置”现在不止四个——hub 三件、动态加载的 bin/wasm 工具都算“内置加载的”，

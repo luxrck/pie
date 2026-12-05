@@ -3306,6 +3306,82 @@ impl Session {
                 self.push_message(m);
             }
         }
+        self.drain_inbox_file();
+    }
+
+    /// **跨进程递话**：读 `<会话目录>/inbox.jsonl` 的新增行（偏移记在 `inbox.pos`）。
+    ///
+    /// 与内存收件箱**同一套语义**（每步开头生效、变成带 `source` 的 user 消息、只认 `user`），
+    /// 区别只有投递方在别的进程里（`mail` 工具，或任何能往这个文件追加一行的程序）。
+    ///
+    /// 只消费**以 `\n` 结尾**的完整行：写方 `O_APPEND` 的单次写入是原子的，但读方可能正好
+    /// 赶在一次写的中途（跨进程没有锁）—— 半行留着下次再读。
+    fn drain_inbox_file(&mut self) {
+        if !self.durable || !self.path.is_dir() {
+            return; // 临时会话 / 目录还没建：跨进程那条路不适用
+        }
+        let inbox = self.path.join("inbox.jsonl");
+        // 防御：一条投递 ≤ 2 KiB（`mail` 的上限），这里再兜一层，别让一个坏文件吃光内存。
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let Ok(mut f) = std::fs::File::open(&inbox) else {
+            return; // 没人给你发过东西
+        };
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        if (&mut f).take(MAX_BYTES).read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        let pos_file = self.path.join("inbox.pos");
+        let pos: u64 = std::fs::read_to_string(&pos_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        // 文件被换过（截断 / 重写）→ 从头来；否则接着上次消费的位置。
+        let start = if pos as usize > bytes.len() {
+            0
+        } else {
+            pos as usize
+        };
+        let tail = &bytes[start..];
+        let Some(end) = tail.iter().rposition(|b| *b == b'\n') else {
+            return; // 一行完整的都没有
+        };
+        let complete = &tail[..=end];
+        for seg in complete.split_inclusive(|b| *b == b'\n') {
+            let line = seg.strip_suffix(b"\n").unwrap_or(seg);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(line) else {
+                crate::log::warn("[inbox] 跳过一行不是 UTF-8 的投递");
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+                crate::log::warn("[inbox] 跳过一行不是 JSON 的投递");
+                continue;
+            };
+            let Some(text) = v.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let from = v
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("external");
+            let mut m = Message::user(text.to_string());
+            m.source = Some(crate::inbox::Source {
+                session: from.to_string(),
+                name: None,
+            });
+            self.push_message(m);
+        }
+        // 消息已经进了历史才推进 pos：写失败宁可下次重复消费，也不能丢。
+        let consumed = start + complete.len();
+        if let Err(e) = std::fs::write(&pos_file, consumed.to_string()) {
+            crate::log::warn(format!(
+                "[inbox] 记不住消费位置 {}: {e}",
+                pos_file.display()
+            ));
+        }
     }
 
     /// 拿一份收件箱句柄（`Arc` 的克隆）：**投递方**用它，不需要 `&mut Session`。
@@ -3641,6 +3717,109 @@ mod tests {
         // agent 之间的话**不算用户轮次**（否则 turns 会被刷成天文数字）
         assert_eq!(s.turn_count, 0, "agent 消息不计轮次");
         assert!(s.title.is_none(), "标题也不该从 agent 的话里取");
+    }
+
+    /// **跨进程递话**：`inbox.jsonl` 里的完整行在回合边界变成带 `source` 的 user 消息；
+    /// pos 推进后不重复；**半行（没有 `\n` 结尾）留着下次**。
+    #[test]
+    fn inbox_file_is_drained_at_the_boundary_and_pos_advances() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("inbox-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        std::fs::create_dir_all(&s.path).unwrap();
+        let inbox = s.path.join("inbox.jsonl");
+
+        // 一行完整 + 一行“写了一半”（没换行）—— 半行不该被消费
+        std::fs::write(
+            &inbox,
+            "{\"from\":\"agent-a\",\"text\":\"第一句\"}\n{\"from\":\"agent-b\",\"text\":\"第二句\"}",
+        )
+        .unwrap();
+        let before = s.messages.len();
+        s.drain_inbox();
+        assert_eq!(s.messages.len(), before + 1, "只该消费完整的那一行");
+        let last = s.messages.last().unwrap();
+        assert_eq!(last.content_text(), "第一句");
+        assert!(
+            matches!(&last.source, Some(crate::inbox::Source { session, .. }) if session == "agent-a"),
+            "来源落进消息：{:?}",
+            last.source
+        );
+
+        // 补上换行 → 下次消费第二句
+        std::fs::write(
+            &inbox,
+            "{\"from\":\"agent-a\",\"text\":\"第一句\"}\n{\"from\":\"agent-b\",\"text\":\"第二句\"}\n",
+        )
+        .unwrap();
+        s.drain_inbox();
+        assert_eq!(s.messages.last().unwrap().content_text(), "第二句");
+
+        // pos 已推进 → 再 drain 不重复
+        let before = s.messages.len();
+        s.drain_inbox();
+        assert_eq!(s.messages.len(), before, "pos 已推进，不该重复消费");
+    }
+
+    /// **端到端**：`mail` 工具投递的那一行，正好能被 `drain_inbox_file` 读回来
+    /// （两端格式对齐：`{"from","text"}`）。
+    #[tokio::test]
+    async fn mail_output_is_what_drain_expects() {
+        use crate::tools::core::Tool as _;
+
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("mail-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = crate::config::Storage::at(dir.clone()).session_dir("target");
+        let mut s = Session::at(target, &Config::default(), llm(), registry());
+        std::fs::create_dir_all(&s.path).unwrap();
+
+        let mut ctx = crate::tools::core::Ctx::default();
+        ctx.storage = crate::config::Storage::at(dir.clone());
+        ctx.session.cwd = dir.clone();
+        ctx.session.id = "sender".into();
+        let mail = crate::tools::hub::Mail {
+            action: "send".into(),
+            to: Some("target".into()),
+            text: Some("别改 tests，只补边界".into()),
+        };
+        let out = mail.call(ctx).await.unwrap();
+        assert_eq!(out.status, crate::tools::core::Status::Success);
+
+        s.drain_inbox();
+        let last = s.messages.last().unwrap();
+        assert_eq!(last.content_text(), "别改 tests，只补边界");
+        assert!(
+            matches!(&last.source, Some(crate::inbox::Source { session, .. }) if session == "sender"),
+            "来源该是发送方的会话 id：{:?}",
+            last.source
+        );
+    }
+
+    /// 非 JSON / 缺 `text` 的行直接跳过（pos 照旧前进）—— 不让一行垃圾卡住整个信箱。
+    #[test]
+    fn inbox_file_skips_garbage_lines() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("inbox-garbage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        std::fs::create_dir_all(&s.path).unwrap();
+        std::fs::write(
+            s.path.join("inbox.jsonl"),
+            "not json\n{\"from\":\"a\"}\n{\"from\":\"b\",\"text\":\"好\"}\n",
+        )
+        .unwrap();
+        let before = s.messages.len();
+        s.drain_inbox();
+        assert_eq!(s.messages.len(), before + 1, "只有最后一行是有效投递");
+        assert_eq!(s.messages.last().unwrap().content_text(), "好");
     }
 
     /// 投递方只需要一份句柄（`Arc` 克隆），不需要 `&mut Session`。

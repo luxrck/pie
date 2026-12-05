@@ -34,8 +34,8 @@
   （点对点，写目标会话的 `inbox.jsonl`）。存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
   存储依赖），库文件 `<cwd>/.pie/hub.db`，进程内按路径缓存 `Arc<Database>`（redb 5.0 同进程二次
   `create` 会报 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
-  设计/上限/未做见 `docs/hub.md`。⚠ 读端（`drain_inbox` 读 `inbox.jsonl`）**还没接**——`mail`
-  目前只有投递这一半。
+  设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
+  `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以 `mail` 是闭环的。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
