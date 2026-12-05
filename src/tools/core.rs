@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::state::SessionState;
 use crate::tools::builtin::{Bash, Edit, Read, Writ};
+use crate::tools::hub::{Announce, Board, Mail};
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
@@ -1195,10 +1196,16 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `repl`**）
 ///   + 动态工具；想要 `repl` 得在名单里点名，如 `"builtin"` 换成 `"read,edit,writ,bash,repl"`。
 ///
+/// **`hub` 三件（`board` / `announce` / `mail`）默认不装**（不是每个会话都需要共享能力）：
+/// 要就点名，如 `"builtin,board"` / `"read,mail"` —— 未点名的不会出现。
+///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
 /// 得先知道工具都叫什么。
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
+    /// `hub` 的三个工具：**不进默认集**（不是每个会话都要广播能力），要就点名：
+    /// `--tools "builtin,board,announce,mail"` 或只给其中几个。
+    const HUB: [&str; 3] = ["board", "announce", "mail"];
 
     let Some(spec) = spec.map(str::trim) else {
         return registry;
@@ -1213,9 +1220,10 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let plugins: Vec<&str> = registry
         .names()
         .into_iter()
-        .filter(|n| !BUILTINS.contains(n))
+        .filter(|n| !BUILTINS.contains(n) && !HUB.contains(n))
         .collect();
     let mut enabled: Vec<&'static str> = Vec::new();
+    let mut enabled_hub: Vec<&'static str> = Vec::new();
     let mut enabled_plugins: Vec<String> = Vec::new();
     let mut allow_cmds: Vec<String> = Vec::new();
     for token in spec.split(',').map(str::trim) {
@@ -1225,6 +1233,10 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         if let Some(&name) = BUILTINS.iter().find(|b| **b == token) {
             if !enabled.contains(&name) {
                 enabled.push(name);
+            }
+        } else if let Some(&name) = HUB.iter().find(|h| **h == token) {
+            if !enabled_hub.contains(&name) {
+                enabled_hub.push(name);
             }
         } else if plugins.contains(&token) {
             if !enabled_plugins.iter().any(|n| n == token) {
@@ -1239,6 +1251,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     // ⚠ 但全量（`registry`）默认**不含 `repl`**：列了 repl 就不能短路，得走下面重建把它装回去。
     if allow_cmds.is_empty()
         && enabled_plugins.is_empty()
+        && enabled_hub.is_empty()
         && enabled.len() == BUILTINS.len()
         && !enabled.contains(&"repl")
     {
@@ -1284,6 +1297,14 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
                 reg
             }
             _ => reg.with_tool::<Bash>("bash"),
+        };
+    }
+    // hub 三件（默认不装）：点名才加，位置在内置之后、动态工具之前。
+    for name in enabled_hub {
+        reg = match name {
+            "board" => reg.with_tool::<Board>("board"),
+            "announce" => reg.with_tool::<Announce>("announce"),
+            _ => reg.with_tool::<Mail>("mail"),
         };
     }
     // 动态注册的工具（插件 / 扩展贡献的）：从全量表里按名字搬过来（定义与调用体一起，别重造）

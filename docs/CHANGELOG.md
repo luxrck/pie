@@ -2,6 +2,40 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`hub`：跨 agent 的共享状态与通信；工具层拆成 `src/tools/` + `builtin/`）
+
+两件事一起做：先把工具层搬家（阶段 A/C，两个独立 commit），再在上面加 `hub`。
+
+### 搬家（纯结构，零逻辑改动）
+
+- `src/tools.rs` → `src/tools/core.rs`、`src/bintool.rs` → `src/tools/bintool.rs`（两个 `git rename`，0 行改动）；
+  `src/tools/mod.rs` 用 `pub use self::core::*` 兜住 36 个符号 ⇒ 外部 60+ 处 `crate::tools::X` 一个字不改。
+  ⚠ `self::` 不能省：`core` 也是 std 的 crate 名。
+- `read` / `edit` / `writ` / `bash` 各自成文件（`src/tools/builtin/`），跨工具共用的 BOM / 换行 /
+  splice / 文件锁 / **read 快照**（`ReadMark`——read 与 edit 共用）搬进 `builtin/text.rs`。
+  `core.rs` 5513 → 3496 行；测试仍住 `core` 的 `mod tests`（搬测试另作一次）。
+
+### `hub`
+
+- 三个工具：`board`（共享事实，**pull**，同 key 覆盖）/ `announce`（公告，append + topic 过滤 +
+  cursor，合并成一句）/ `mail`（点对点，追加目标会话的 `inbox.jsonl`）。
+- **存储选 redb**（不是 SQLite）：纯 Rust、零 C 依赖、单文件 ACID，官方声明支持多进程访问。
+  库文件 `<cwd>/.pie/hub.db`，四张表（board / announce / cursor / meta）。
+  踩到的坑：**redb 5.0 在同一进程第二次 `Database::create` 同一路径会报 `Database already open`**
+  （进程内锁表，不是文件锁），而工具可以并行调用 ⇒ `db::open` 按路径缓存 `Arc<Database>`；
+  跨进程交给 redb 自己的文件锁。
+- **默认不装**（不是每个会话都要共享能力）：`--tools "builtin,board"` 点名才加；`tools_from_spec`
+  里多加一个 `HUB` 名单（不进 `BUILTINS`，所以 `"read,edit,writ,bash"` 的语义与测试断言都不变）。
+- 上限：value ≤ 4 KiB、公告一次回 5 条 / 400 字、邮件正文 ≤ 2 KiB（`O_APPEND` 原子写入的前提）。
+- **不做「聊天室」**：广播会把每个 agent 的上下文灌满，而且互相模仿会让产出趋同——共享信息用
+  “事实 + 按需读”，不用“消息 + 全量推”。
+- 测试 8 条（upsert / 两写者不丢 / 两句柄交替提交 / topic 过滤 + cursor 推进 / mail 一行 JSON /
+  未知收件人 / 超长 value / 按需开启）。
+- **未做**：`drain_inbox` 读 `inbox.jsonl`（所以 `mail` 只有投递那一半）、`brief()` 的“板上有 N 条”
+  索引注入、namespace 所有权。详见 `docs/hub.md §5`。
+
+验证：`cargo test --lib` **544 全绿**；`cargo build` 零警告；`--features wasm,repl` 通过；fmt 干净。
+
 ## 2026-12-04（五）（`/clear` 提示写错了目录：窗口块早就跟着会话走了）
 
 用户看到 `/clear` 之后那句「文件在 `~/.pie/windows/`」当场质疑。**代码是对的**：`Storage::store(Window)`

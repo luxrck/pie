@@ -30,6 +30,12 @@
   **TUI 那一半也跟着走**（2026-12-02）：`Tab::Repl` 变体 / `src/tui/repl.rs`（画布）/ `/repl` /
   `pick_terminal_protocol` / `ratatui-image` 依赖全在 `repl` 里 —— 没开这个 feature 时 `Tab::ALL`
   只有对话一档（状态栏就一个 `c`），画布的键/滚轮/滚动条分支也一起消失。
+- **`hub` 三件（2026-12-05）**：`board`（共享事实，pull）/ `announce`（公告，topic + cursor）/ `mail`
+  （点对点，写目标会话的 `inbox.jsonl`）。存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
+  存储依赖），库文件 `<cwd>/.pie/hub.db`，进程内按路径缓存 `Arc<Database>`（redb 5.0 同进程二次
+  `create` 会报 `Database already open`）。**默认不装**：`--tools "builtin,board"` 点名才加。
+  设计/上限/未做见 `docs/hub.md`。⚠ 读端（`drain_inbox` 读 `inbox.jsonl`）**还没接**——`mail`
+  目前只有投递这一半。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。

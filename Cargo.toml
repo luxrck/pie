@@ -156,6 +156,7 @@ wasmtime = { version = "51", optional = true }
 # guest 侧是 `wasm32-wasip2`（带 std）→ 任何真 guest 都要 WASI 的 import（`wasi:io/poll`、`wasi:cli`…）。
 # 没有它，组件连实例化都过不去。特性面（preopen / 网络 / env）由我们给，见 `src/wasm.rs`。
 wasmtime-wasi = { version = "51", optional = true }
+redb = "5.0.1"
 
 [dev-dependencies]
 # 只给 `chat_emits_tracing_events` 用：把事件抓进内存里断言（库本身不装 subscriber）

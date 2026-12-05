@@ -15,6 +15,7 @@
 pub mod bintool;
 pub mod builtin;
 pub mod core;
+pub mod hub;
 
 pub use self::builtin::*;
 pub use self::core::*;
