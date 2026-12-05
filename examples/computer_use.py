@@ -656,7 +656,7 @@ def run(args: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
 
 def main(argv: list[str]) -> int:
     if "--schema" in argv:
-        # 一行 JSON（与 `src/bintool.rs` 的探针约定一致：stdout 一行、exit 0、无副作用）
+        # 一行 JSON（与 `src/tools/bintool.rs` 的探针约定一致：stdout 一行、exit 0、无副作用）
         print(json.dumps(MANIFEST, ensure_ascii=False, separators=(",", ":")))
         return 0
 

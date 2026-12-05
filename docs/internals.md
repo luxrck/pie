@@ -24,7 +24,10 @@ pie/
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
 │   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
-│   ├── tools.rs      # 工具层：Tool trait + Registry + read/edit/writ/bash + 子进程管线（grouped / collect）
+│   ├── tools/        # 工具层：Tool trait + Registry + read/edit/writ/bash + 子进程管线（grouped / collect）
+│   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
+│   │   ├── core.rs   #   ↑ 那些都在这里（原 `src/tools.rs`，搬家时零逻辑改动）
+│   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── repl/         # repl 工具**连同它独占的两块**都住这个目录：
 │   │   ├── mod.rs    #   工具本体（会话内持久的 IPython）
@@ -128,7 +131,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
   **没有折进 `ToolDef`**：`with_owner` 有「只声明归属、工具根本没注册」的合法用法
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
-- **`Ctx` 是工具 / 扩展共用的执行上下文**（`tools.rs`）：一个类型、能力用 `Option` 表达（**不是权限**：
+- **`Ctx` 是工具 / 扩展共用的执行上下文**（`tools/core.rs`）：一个类型、能力用 `Option` 表达（**不是权限**：
   `ui` 为 `None` 只因为 `-p` 一次性模式没有 TUI）。字段分四类：身份与落地（`name` / `cancel` /
   `storage` / `transcript` / `session_dir` / `state`）、会话只读投影（`session: SessionView`）、
   排队动作（`actions`）、未来扩展面（`tools` / `ui`）。**不持有 `Session`/`Pie` 引用** —— 跨 wasm

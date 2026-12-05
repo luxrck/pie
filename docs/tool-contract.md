@@ -1,6 +1,6 @@
 # pie：工具契约（bin tool / wasm tool）—— 设计稿
 
-> **状态**：L1（`--schema`）**已实现**（`src/bintool.rs`）；L3（从 `--help` 推导）**未实现**。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
+> **状态**：L1（`--schema`）**已实现**（`src/tools/bintool.rs`）；L3（从 `--help` 推导）**未实现**。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
 > ✅ `shplugin` / `pyplugin` 已于 2026-12 删除（`docs/sh-plugins.md` 一并删），本稿是它们的替代品之一
 > （另一半是 `docs/wasm-extension.md`）。
 > 相关：`docs/internals.md`（代码约定）、`docs/extension.md`（事件 / `S` 代理，仍有效）、`MEMORY.md`。
@@ -200,7 +200,7 @@ spawn，所以 clap 侧天然安全。
 
 ### 5.4 已落地（2026-12）
 
-`src/bintool.rs`。三条值得记：
+`src/tools/bintool.rs`。三条值得记：
 - **探测有上限**（5s）：它跑在启动路径上，卡住的工具不能把 pie 拖死；读管道用线程先读空，
   否则「子进程写满管道 → 等父进程读」互等。
 - **`setsid` 但**不** `dup2(1,2)`**（与 `tools::grouped` 的差别）：`kill_group` 要独立进程组，
@@ -439,7 +439,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
-| 1 | ✅ **L1 执行器**（`src/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`ToolBody::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
+| 1 | ✅ **L1 执行器**（`src/tools/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`ToolBody::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
 | 2 | ✅ **`state` 收口**：`state` 头区是宿主消费键 → `Session` 在 `settle_output` 里收进会话槽（顺带修掉「wasm 的 state 从没真正往返」） | 单测经 `bintool` 往返 |
 | 3 | ✅ **加载入口**：`src/extensions.rs` 一个目录按 facet 分派（见 `docs/wasm-extension.md §10`） | ✅ 单测（可执行文件装成 bin 工具） |
 | 4 | ⬜ **L3**（`src/binhelp.rs`）：clap 方言解析（5 种排版）+ `[int]`/`[T[]]` 标记 + 告警 + 覆盖报告 | 6 份 fixture：`pie --help` / `pie files --help` / 列表枚举 / 裸 flag+`default:true` 告警 / 非 clap 排版跳过 / 混合 |
@@ -449,11 +449,11 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 ## 14. 与现有代码的接口
 
-**复用（不改）**：`header.rs`（宿主侧的渲染 / `take`）、`tools.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
+**复用（不改）**：`header.rs`（宿主侧的渲染 / `take`）、`tools/core.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
 `session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `tool_specs`）、`config` 的
 `[tools.<name>]`。
 
-**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`src/bintool.rs`（`impl Tool` 的执行器）。
+**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`src/tools/bintool.rs`（`impl Tool` 的执行器）。
 
 **删除（最后一步）**：`src/pyplugin.rs`、`src/pyhost.rs`、`src/shplugin.rs`、`[python]` 配置项、
 `_tool.py` 的宿主注入路径（绑定里那份保留给 SDK 用）。

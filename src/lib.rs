@@ -26,7 +26,6 @@
 
 pub mod action;
 pub mod arch;
-pub mod bintool;
 pub mod cancel;
 pub mod cli;
 pub mod config;

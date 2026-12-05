@@ -201,7 +201,7 @@
   ⚠ wasm 工具的 manifest **不再是旁边的 `<stem>.json`**（2026-12 删）：组件自己 `export manifest`，
   返回 `{"contract":1,"tools":[…]}` —— 信封是**列表**（一个组件可报多个工具，`run` 按入参 `tool`
   分派），单条形状与 `--schema` 共用 `bintool::Schema`。启动时探一次（2s + epoch）。
-  ⑬c **bin 工具（L1）落地**（`src/bintool.rs`）：`<exec> --schema` 自报 manifest；**入参只走 stdin**
+  ⑬c **bin 工具（L1）落地**（`src/tools/bintool.rs`）：`<exec> --schema` 自报 manifest；**入参只走 stdin**
   （`{"args","config","state","tool"}`，所以「JSON → argv」那整层转译规则不存在）；出参 = stdout 一份 **JSON**
   （`{"body","limits","state","attachments","meta"}`，`tools::Reply` —— **与 wasm 同一份**；
   `header!` 块与 `saved` 指针只由宿主渲染，`limits.lines: 0` = 全文落盘 + 正文空）+ **exit code 定成败**；

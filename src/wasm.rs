@@ -946,7 +946,7 @@ pub struct WasmTool {
     pub timeout_seconds: Option<u64>,
 }
 
-/// `manifest` 的**信封**（单条工具的形状见 [`crate::bintool::Schema`]，两边共用）。
+/// `manifest` 的**信封**（单条工具的形状见 [`crate::tools::bintool::Schema`]，两边共用）。
 ///
 /// ```json
 /// { "contract": 1,
@@ -956,10 +956,10 @@ pub struct WasmTool {
 /// 信封从第一天就是**列表**（单工具的组件写一条）：“一个组件注册几个工具”不该是破坏性变更。
 #[derive(Debug, serde::Deserialize)]
 struct Envelope {
-    #[serde(default = "crate::bintool::one")]
+    #[serde(default = "crate::tools::bintool::one")]
     contract: u32,
     #[serde(default)]
-    tools: Vec<crate::bintool::Schema>,
+    tools: Vec<crate::tools::bintool::Schema>,
 }
 
 /// `manifest` 探针的上限：**跑在启动路径上**，一个卡住的组件不能把 pie 拖死

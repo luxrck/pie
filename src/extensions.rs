@@ -322,7 +322,7 @@ pub fn install_tools(mut registry: crate::tools::Registry, dir: &Path) -> crate:
         if artefact.bin {
             // `install` 吃掉一个 `Registry`、成功才还回来（失败 = 撞名，那个注册表就没了）。
             // 克隆一次的代价只在启动时、每个动态工具一次 —— 换来「撞名只跳过这一个」。
-            match crate::bintool::BinTool::load(&artefact.path)
+            match crate::tools::bintool::BinTool::load(&artefact.path)
                 .and_then(|tool| tool.install(registry.clone()))
             {
                 Ok(next) => registry = next,

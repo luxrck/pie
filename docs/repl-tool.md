@@ -56,7 +56,7 @@
 
 ### 2.1 工具是「无状态函数指针」
 
-`src/tools.rs`：
+`src/tools/core.rs`：
 
 ```rust
 pub type CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<ToolResult> + Send + Sync>;
@@ -198,7 +198,7 @@ Rust 侧用 `AsyncReadExt::read_exact` 读定长帧。
 **R1（推荐）：给 `ToolCtx` 加「会话级状态槽」，`Session` 持有它。**
 
 ```rust
-// tools.rs
+// tools/core.rs
 pub struct ToolCtx {
     pub cancel: Option<crate::cancel::Cancel>,
     pub storage: crate::config::Storage,
@@ -544,7 +544,7 @@ while True:
 
 | 文件 | 改动 |
 |------|------|
-| `src/tools.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.with_tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
+| `src/tools/core.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.with_tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
 | `src/session.rs` | `Session` 加 `tool_state: Arc<SessionState>`；`Session::at` 初始化；`tool_call` 构造 `ToolCtx` 时带上 |
 | `src/tools/repl_driver.py` | 新增（数据文件，不进构建） |
 | `AGENTS.md` / `MEMORY.md` | 记录 `repl` 工具与「会话级状态槽」这个新概念 |

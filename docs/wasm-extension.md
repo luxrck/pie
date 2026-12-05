@@ -82,7 +82,7 @@ events/ui    ── 建会话时 instantiate，随会话存亡              （�
 
 ## 3. `Ctx`：一个类型，运行时能力检查
 
-`ToolCtx` → **`Ctx`**（`src/tools.rs:342` 现在 6 个字段，改名 110 处 / 7 文件）。
+`ToolCtx` → **`Ctx`**（`src/tools/core.rs:342` 现在 6 个字段，改名 110 处 / 7 文件）。
 
 ```rust
 #[derive(Clone)]
@@ -161,7 +161,7 @@ WIT 的 `resource` 句柄天然满足这条。bin tool 那条路不需要（它�
 
 ## 4. Registry：静态注册表 + 每会话实例
 
-### 4.1 现在为什么这么胖（`src/tools.rs:2160`）
+### 4.1 现在为什么这么胖（`src/tools/core.rs:2160`）
 
 ```rust
 pub struct Registry {
