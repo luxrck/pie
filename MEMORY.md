@@ -33,7 +33,7 @@
 - **`hub` 三件（2026-12-05）**：`board`（共享事实，pull）/ `announce`（公告，topic + cursor）/ `mail`
   （点对点，写目标会话的 `inbox.jsonl`）。存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
   存储依赖），库文件 `<cwd>/.pie/hub.db`，进程内按路径缓存 `Arc<Database>`（redb 5.0 同进程二次
-  `create` 会报 `Database already open`）。**默认不装**：`--tools "builtin,board"` 点名才加。
+  `create` 会报 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
   设计/上限/未做见 `docs/hub.md`。⚠ 读端（`drain_inbox` 读 `inbox.jsonl`）**还没接**——`mail`
   目前只有投递这一半。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
@@ -131,7 +131,7 @@
   `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit)`（`Inherit` = 只回答带什么上下文）。
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
 - 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）/ `Batch::tools`（只这批）；**没有** `with_tools`。
-  **空与不给分开**：`""` = 无工具、`"builtin"` = 全量；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
+  **空与不给分开**：`""` = 无工具、`"core"` = 全量（旧名 `"builtin"` 仍认但 warn）；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
 - SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时；默认 3600s，下限 1 秒、**不能写 `none`/`0`**）。
 - SDK 的 `chat()` **不自动落盘**，要显式 `p.save()`；子任务默认带全套工具（写数据时给空 `Registry`，否则模型会去 `ls`/`read` 整仓）。
 - 插件状态只有一个写法 `S.state["k"] = v`（`S.state_put` 已删）；动作名 = `Session` 公开方法名（`set_hook_state`）。

@@ -299,7 +299,7 @@ class Registry:
     def from_spec(spec: str, config: Config | None = ...) -> Registry:
         """按 `--tools` 那套 spec 裁剪（非内置名 → 受限 bash 的子命令白名单）。
 
-        **空串 = 一个工具都没有**；`"builtin"` = 内置全量（`read/edit/writ/bash/repl`）。
+        **空串 = 一个工具都没有**；`"core"` = 内置全量（`read/edit/writ/bash`，不含 `repl`）。
         """
 
     def names(self) -> list[str]: ...
@@ -607,7 +607,7 @@ class Chat:
     def max_steps(self, n: int) -> Chat:
         """每步的步数上限（= Rust `Chat::max_steps`）。"""
     def tools(self, tools: str | Registry | None = ...) -> Chat:
-        """**从这一步起**换工具集。`None` / `""` = 无工具；`"builtin"` = 内置全量；
+        """**从这一步起**换工具集。`None` / `""` = 无工具；`"core"` = 内置全量；
         `"read,ls"` = 按 `--tools` 说明；`pie.Registry` = 整张表。"""
         """**从这一步起**换工具集（= Rust `Chat::tools`）：`"read,ls"` 或一张 `pie.Registry`。
 

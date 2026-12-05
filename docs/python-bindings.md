@@ -552,7 +552,7 @@ answer = await task
   opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")
   ```
 - `p.tools(..)` / `p.chat(..).tools(..)` / `batch.tools(..)` 的入参统一：`None` / `""` = **无工具**，
-  `"builtin"` = 内置全量，`"read,ls"` = `--tools` 说明，`Registry` = 整张表。
+  `"core"` = 内置全量，`"read,ls"` = `--tools` 说明，`Registry` = 整张表。
   `pie.Registry()` 一直是**空表**（无工具），`Registry.builtins(cfg)` 才是全量。
 - `Session.turn(..)` / `aturn(..)` / `turn_future(..)` 的 `input` 也吃一批消息
   （`[{role, content}, …]`，开头的 `system` 换掉 system prompt —— 与 Rust `aturn_messages` 同一件事）。

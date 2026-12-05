@@ -1203,19 +1203,29 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
-/// - `Some("builtin")` → 显式全量（内置 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
+/// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
 ///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `repl`**）
-///   + 动态工具；想要 `repl` 得在名单里点名，如 `"builtin"` 换成 `"read,edit,writ,bash,repl"`。
+///   + 动态工具；想要 `repl` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,repl"`。
+///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
 ///
 /// **`hub` 三件（`board` / `announce` / `mail`）默认不装**（不是每个会话都需要共享能力）：
-/// 要就点名，如 `"builtin,board"` / `"read,mail"` —— 未点名的不会出现。
+/// 要就点名，如 `"core,board"` / `"read,mail"` —— 未点名的不会出现。
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
 /// 得先知道工具都叫什么。
+/// 按名字装一个 hub 工具（`tools_from_spec` 的两条路径共用：`core` 的全量路径与正常重建路径）。
+fn with_hub_tool(reg: Registry, name: &str) -> Registry {
+    match name {
+        "board" => reg.with_tool::<Board>("board"),
+        "announce" => reg.with_tool::<Announce>("announce"),
+        _ => reg.with_tool::<Mail>("mail"),
+    }
+}
+
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
     /// `hub` 的三个工具：**不进默认集**（不是每个会话都要广播能力），要就点名：
-    /// `--tools "builtin,board,announce,mail"` 或只给其中几个。
+    /// `--tools "core,board,announce,mail"` 或只给其中几个。
     const HUB: [&str; 3] = ["board", "announce", "mail"];
 
     let Some(spec) = spec.map(str::trim) else {
@@ -1223,9 +1233,6 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     };
     if spec.is_empty() {
         return Registry::empty(registry.defaults.clone());
-    }
-    if spec == "builtin" {
-        return registry;
     }
 
     let plugins: Vec<&str> = registry
@@ -1237,8 +1244,20 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let mut enabled_hub: Vec<&'static str> = Vec::new();
     let mut enabled_plugins: Vec<String> = Vec::new();
     let mut allow_cmds: Vec<String> = Vec::new();
+    let mut all_core = false;
     for token in spec.split(',').map(str::trim) {
         if token.is_empty() {
+            continue;
+        }
+        // `core`（旧名 `builtin`）= 全量。**必须按 token 处理**（不是只匹配整串），
+        // 否则 `"core,board"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
+        if token == "core" || token == "builtin" {
+            if token == "builtin" {
+                crate::log::warn(
+                    "[tools] `--tools \"builtin\"` 已改名为 `\"core\"`（这次仍按 core 处理；请改配置）",
+                );
+            }
+            all_core = true;
             continue;
         }
         if let Some(&name) = BUILTINS.iter().find(|b| **b == token) {
@@ -1258,7 +1277,23 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         }
     }
 
-    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `builtin`）。
+    // `core` = 全量（核心 + 已加载的动态工具）；可与 hub 名字混写（`core,board`）。
+    // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明 core 被忽略。
+    if all_core {
+        if !allow_cmds.is_empty() {
+            crate::log::warn(
+                "[tools] `core` 与 shell 子命令白名单同时给了：以白名单为准，核心全量被忽略",
+            );
+        } else {
+            let mut reg = registry;
+            for name in &enabled_hub {
+                reg = with_hub_tool(reg, name);
+            }
+            return reg;
+        }
+    }
+
+    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `core`）。
     // ⚠ 但全量（`registry`）默认**不含 `repl`**：列了 repl 就不能短路，得走下面重建把它装回去。
     if allow_cmds.is_empty()
         && enabled_plugins.is_empty()
@@ -1311,12 +1346,8 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         };
     }
     // hub 三件（默认不装）：点名才加，位置在内置之后、动态工具之前。
-    for name in enabled_hub {
-        reg = match name {
-            "board" => reg.with_tool::<Board>("board"),
-            "announce" => reg.with_tool::<Announce>("announce"),
-            _ => reg.with_tool::<Mail>("mail"),
-        };
+    for name in &enabled_hub {
+        reg = with_hub_tool(reg, name);
     }
     // 动态注册的工具（插件 / 扩展贡献的）：从全量表里按名字搬过来（定义与调用体一起，别重造）
     for tool in &registry.tools {
@@ -1351,7 +1382,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    // 内置工具搬进 `builtin/` 之后，单测仍住在这里（搬测试是另一件事）：
+    // 四个核心工具搬进 `core/` 之后，单测仍住在这里（搬测试是另一件事）：
     // 这里只补「跨模块才拿得到」的那些名字（含 edit 的模块级辅助与常量）。
     use super::edit::{MAX_ALL_REPLACEMENTS, merge_compatible, unified_diff};
     use super::text::file_lock;
@@ -2795,11 +2826,27 @@ mod tests {
         let none = tools_from_spec(Some("   "), builtin());
         assert!(none.names().is_empty(), "空白也算空");
 
-        // `builtin` → 全量（简称，省得抄四个名字）
-        let builtin_only = tools_from_spec(Some("builtin"), builtin());
-        let mut names = builtin_only.names();
+        // `core` → 全量（简称，省得抄四个名字）
+        let core_only = tools_from_spec(Some("core"), builtin());
+        let mut names = core_only.names();
         names.sort();
         assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
+
+        // 旧名 `builtin` 仍等价（兼容；会打一条 warn）
+        let legacy = tools_from_spec(Some("builtin"), builtin());
+        let mut legacy_names = legacy.names();
+        legacy_names.sort();
+        assert_eq!(legacy_names, names, "旧名 builtin 该与 core 等价");
+
+        // `core` 可以跟 hub 名字混写：**不能**退化成“只允许 core 命令的受限 bash”。
+        let mixed = tools_from_spec(Some("core,board"), builtin());
+        let mut mixed_names = mixed.names();
+        mixed_names.sort();
+        assert_eq!(
+            mixed_names,
+            vec!["bash", "board", "edit", "read", "writ"],
+            "core,board = 全量 + board"
+        );
 
         // 五个全列（含 repl）→ **不能短路回全量**（全量没有 repl），得走重建把它装回去。
         // ⚠ 只在编了 `repl` feature 的构建里断言：没编时 `--tools repl` 是「告警 + 忽略」。

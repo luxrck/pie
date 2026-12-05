@@ -2,6 +2,22 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`--tools "builtin"` → `"core"`；顺带修一个静默退化的坑）
+
+用户点出：“内置”现在不止四个——hub 三件、动态加载的 bin/wasm 工具都算“内置加载的”，
+`builtin` 这个词不再准确。改名：
+
+- `--tools "core"` = 全量（核心四件 + 已加载的动态工具），语义与旧 `builtin` 完全一致；
+- 旧名 `"builtin"` **仍认**，但会打一条 `warn`（“已改名为 core；请改配置”）。
+  不直接删是因为：删了它就会掉进“未知名字 → shell 子命令白名单”，旧配置会静默变成
+  *只允许跑 `builtin` 命令的受限 bash*——比报错难查得多。
+- **顺带修了一个既有 bug**：原来 `builtin` 只在**整串**相等时短路，所以 `"builtin,board"`
+  里的 `builtin` 会被当成 shell 子命令（`src/tools/hub/mod.rs` 的测试恰好因此“碰巧通过”）。
+  现在 `core`/`builtin` 在 **token 级**处理，可与 hub 名字混写：`core,board` = 全量 + board；
+  与白名单混写时以白名单为准（更严）并 warn。
+- 绑定侧（`chat` / `batch` / `tools` 的 doc、`.pyi`、pytest）与 `docs/{sdk,python-bindings,hub}.md`
+  一并改；pytest 保留一条 `"builtin"` 的兼容断言。
+
 ## 2026-12-05（六）（`hub`：跨 agent 的共享状态与通信；工具层拆成 `src/tools/` + `builtin/`）
 
 两件事一起做：先把工具层搬家（阶段 A/C，两个独立 commit），再在上面加 `hub`。

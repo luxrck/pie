@@ -20,7 +20,7 @@ pub use announce::Announce;
 pub use board::Board;
 pub use mail::Mail;
 
-// 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**，`--tools "builtin,board"` 点名才加。
+// 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**，`--tools "core,board"` 点名才加。
 
 #[cfg(test)]
 mod tests {
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(v["text"], "别改 tests，只补边界");
     }
 
-    /// hub 三件是**按需开启**的：默认集不含它们，`--tools "builtin,board"` 才装上（只装点名的）。
+    /// hub 三件是**按需开启**的：默认集不含它们，`--tools "core,board"` 才装上（只装点名的）。
     #[test]
     fn hub_tools_are_opt_in_via_spec() {
         let base = crate::tools::core::Registry::new(Default::default());
@@ -234,11 +234,11 @@ mod tests {
             base.names()
         );
 
-        let reg = crate::tools::core::tools_from_spec(Some("builtin,board"), base);
+        let reg = crate::tools::core::tools_from_spec(Some("core,board"), base);
         let names = reg.names();
         assert!(names.contains(&"board"), "点名的该装上：{names:?}");
         assert!(!names.contains(&"mail"), "没点名的不该出现：{names:?}");
-        assert!(names.contains(&"bash"), "builtin 仍要在：{names:?}");
+        assert!(names.contains(&"bash"), "core 里的 bash 仍要在：{names:?}");
     }
 
     #[tokio::test]

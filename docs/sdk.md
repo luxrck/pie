@@ -251,7 +251,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - 工具集：`Pie::tools(impl IntoTools) -> Self`（**设定**，`&str` 按 `--tools` 说明裁内置 / `Registry` 直接给表）；
   存 `Inner.tools`，**每回合**同步进会话（2026-11-29 修：之前只在建会话时读 `resolved_tools()`，
   对已有会话 `p.tools(..)` 会被静默忽略）。
-  **空与不给是两回事**：`""` = 一个工具都没有；`"builtin"` = 内置全量；不给就是默认全量。
+  **空与不给是两回事**：`""` = 一个工具都没有；`"core"` = 内置全量（旧名 `"builtin"` 仍认，但会 warn）；不给就是默认全量。
   三处覆盖：`p.clone().tools(..)`（整链 + 之后的回合）、`Chat::tools(..)`（**从这一步起**，不消耗回合）、
   `Batch::tools(..)`（只这批子任务）。**没有** `with_tools`。
 - `Chat<'a>` **持有** `Pie`（不是借用）：`p.chat(..)` 之后 `p` 立刻可用；`'a` 只约束链上的闭包。

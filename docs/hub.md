@@ -22,7 +22,7 @@
 **默认不装**（不是每个会话都需要共享能力）。点名才加：
 
 ```bash
-pie -p "..." --tools "builtin,board,announce,mail"
+pie -p "..." --tools "core,board,announce,mail"
 pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
 ```
 

@@ -36,7 +36,7 @@ impl Step {
     }
 }
 
-/// `tools()` 的入参：`None` / `""`（无工具）、`"builtin"`（全量）、`"read,ls"`（说明）、
+/// `tools()` 的入参：`None` / `""`（无工具）、`"core"`（全量）、`"read,ls"`（说明）、
 /// 或一张 `pie.Registry` —— 与 `Pie.tools` / `Batch.tools` 同一个口子。
 fn registry_of(pie: &Pie, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
     crate::tools::registry_from_py(pie.config(), tools)

@@ -1465,8 +1465,8 @@ def test_chat_with_a_system_message_replaces_the_prompt_verbatim(env, tmp_path):
 
 
 def test_tools_none_and_empty_mean_no_tools(env, tmp_path):
-    """`p.tools()` / `p.tools("")` = **一个工具都没有**；`"builtin"` = 内置全量；
-    `pie.Registry()` 也是无工具（不是 builtin）。"""
+    """`p.tools()` / `p.tools("")` = **一个工具都没有**；`"core"` = 内置全量；
+    `pie.Registry()` 也是无工具（不是 core）。"""
     import asyncio
 
     cfg, _, _, server = env
@@ -1487,10 +1487,14 @@ def test_tools_none_and_empty_mean_no_tools(env, tmp_path):
     asyncio.run(ask(p.tools("")))
     assert names(server.requests[-1]) == set()
 
-    # `builtin` → 内置全量（四件 + 已加载的插件工具；`repl` 不在默认集里）
-    asyncio.run(ask(p.tools("builtin")))
+    # `core` → 内置全量（四件 + 已加载的插件工具；`repl` 不在默认集里）
+    asyncio.run(ask(p.tools("core")))
     assert names(server.requests[-1]) >= {"read", "edit", "writ", "bash"}
     assert "repl" not in names(server.requests[-1])
+
+    # 旧名 `builtin` 仍等价（兼容；Rust 侧会打一条 warn）
+    asyncio.run(ask(p.tools("builtin")))
+    assert names(server.requests[-1]) >= {"read", "edit", "writ", "bash"}
 
     # `pie.Registry()` = 空表（无工具），`builtins(cfg)` 才是内置全量
     assert pie.Registry().names() == []
@@ -1498,9 +1502,9 @@ def test_tools_none_and_empty_mean_no_tools(env, tmp_path):
     asyncio.run(ask(p.tools(pie.Registry())))
     assert names(server.requests[-1]) == set()
 
-    # `Registry.from_spec("")` 与 `from_spec("builtin")` 同口径
+    # `Registry.from_spec("")` 与 `from_spec("core")` 同口径
     assert pie.Registry.from_spec("").names() == []
-    assert "read" in pie.Registry.from_spec("builtin").names()
+    assert "read" in pie.Registry.from_spec("core").names()
 
 
 def test_pie_temperature_and_max_tokens_reach_the_request(env):
