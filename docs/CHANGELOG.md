@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`send` 跨进程回退；白板 = `status.*` 前缀）
+
+### `Pie::send` 跨进程回退
+
+之前 `send` 只认**进程内**活着的收件人（`inbox::lookup` 失败就报错）。现在：
+
+- 进程内有 → 内存队列（原路，返回收件箱 id）；
+- 进程内没有、但**会话目录存在** → 追加到它的 `<会话目录>/inbox.jsonl`（与 `mail` 工具
+  **同一个格式**），返回 `0` = “已投递、无 id”；只承载正文（`system` 并进同一段文本）。
+- 入方向本来就是通的（`drain_inbox_file`），所以 `send` 现在是**双向跨进程**。
+- `inbox::deliver_to_file` 是这份投递的**单一实现**：`Pie::send` 的跨进程回退与 `mail` 工具
+  都走它（格式只可能有一份）。
+
+### 白板：`status.*`
+
+不新增工具：白板就是黑板的一个前缀约定（`board list prefix="status."`，`prefix` 与 `tags`
+可叠加）。形状（哪些字段、多久刷一次）属于编排层；pie 只提供“按前缀取”。
+
+测试：`send_falls_back_to_inbox_file_for_other_processes`、`deliver_to_file_*` ×2、
+`board_list_filters_by_prefix`。
+
+验证：`cargo test --lib` 动态全绿；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`hub` 闭环：`drain_inbox` 读 `inbox.jsonl`）
 
 上一版 `mail` 只有投递这一半（写 `<会话目录>/inbox.jsonl`），没有消费端。补上：

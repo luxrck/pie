@@ -85,6 +85,25 @@ pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
 
 所以 `mail` 现在是**闭环**的：投递 → 目标会话的下一个回合边界生效。
 
+## 4.2 白板：`status.*` 前缀
+
+**不另做工具** —— 白板就是黑板的一个前缀约定：
+
+```jsonc
+// 写（agent 自己 / 编排器每 N 秒 upsert 一次）
+{"action":"put","key":"status.t-0013",
+ "value":"{\"stage\":\"solution\",\"state\":\"running\",\"tok\":12000}",
+ "tags":["status"]}
+
+// 读（监控面板）
+{"action":"list","prefix":"status."}
+```
+
+- **谁写**：agent 自己（“我到 solution 了”）、或编排器（统一的进度）；
+- **谁读**：监控面板 —— 一个文件都不用引入，直接 `board list prefix="status."`；
+- **为什么不内建 `status` 工具**：看板长什么形状（哪些字段、多久刷一次）属于**编排层**；
+  pie 只提供“按前缀取”这个能力（`prefix`，与 `tags` 可叠加）。
+
 ## 5. 已接 / 未做
 
 **已接**：`drain_inbox` 读 `inbox.jsonl`（见 §4.1）—— `mail` 不只投递，已经被消费。

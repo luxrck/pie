@@ -182,8 +182,12 @@ while let Some(m) = writer.recv(Duration::from_secs(120)).await {
   绝不会插在 `tool_calls` 与 tool 结果之间（那样服务端会 400）。
 - 两条路：会话内部自动 drain（消息变成历史里的 user 消息，带 `source`）；**常驻成员**用
   `recv` 自己取走（取走的不在历史里，交给 `chat` 才入历史）。
-- 进程内路由表（`inbox::route/lookup`，键 = 会话目录的**绝对路径**）；**没有 socket / 文件信箱 / daemon**
-  —— 跨进程（另一个 `pie` 进程、TUI 插话）还没做。
+- 进程内路由表（`inbox::route/lookup`，键 = 会话目录的**绝对路径**）；**没有 socket / daemon**。
+  **跨进程有两个方向，都靠「会话目录里的 `inbox.jsonl`」**（与 `mail` 工具同一格式）：
+  - **出**：`send` 在进程内找不到收件人、但会话目录存在时，**回退成追加**它的
+    `<会话目录>/inbox.jsonl`；返回 `0`（没有内存 id），且只承载正文（`system` 会并进同一段文本）；
+  - **入**：别人往我们的 `inbox.jsonl` 追加一行，`drain_inbox` 在回合边界把它变成一条
+    带 `source` 的 user 消息（只消费完整行，进度记在 `inbox.pos`）。
 - ⚠ 死锁规则：父对子只 `send` 不等；成员等自己的收件箱。别写“父等子、子等父”。
 
 完整例子：`examples/team.py`（lead + 常驻成员，靠收件箱派活与汇报）。

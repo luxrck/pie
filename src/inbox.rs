@@ -92,6 +92,8 @@ pub enum InboxError {
     TooMany { limit: usize },
     /// 角色不对：只收 `system` / `user`（且最后一条必须是 `user`）。
     BadRole { index: usize, detail: String },
+    /// 跨进程投递失败（写 `inbox.jsonl` 的 I/O 错）。
+    Io(String),
 }
 
 impl std::fmt::Display for InboxError {
@@ -104,6 +106,7 @@ impl std::fmt::Display for InboxError {
             InboxError::BadRole { index, detail } => {
                 write!(f, "第 {} 条不合规：{detail}", index + 1)
             }
+            InboxError::Io(e) => write!(f, "跨进程投递失败：{e}"),
         }
     }
 }
@@ -186,6 +189,61 @@ pub fn validate(messages: &[crate::llm::Message]) -> Result<(), InboxError> {
         });
     }
     Ok(())
+}
+
+/// 跨进程投递时单条正文的上限（与 `mail` 工具一致：留足 JSON 转义余量后仍 < 4 KiB，
+/// 才能保证 `O_APPEND` 的单次写入是原子的）。
+pub const MAX_FILE_TEXT_BYTES: usize = 2 * 1024;
+
+/// **跨进程投递**：把一批消息合并成一行 JSON，追加到目标会话的 `inbox.jsonl`。
+///
+/// 读端是 `Session::drain_inbox_file`（每步开头），格式与 `mail` 工具完全一致
+/// （`{"from","text"}`）—— 两个投递方共用同一个读端，少一套格式就少一处会漂的地方。
+///
+/// 与内存收件箱的差别（都写在这里，别指望读端再补）：
+///   - 只承载**正文**：`system` 那几条会被并进同一段文本（落地后一律是 user 消息）；
+///   - 单条正文超 [`MAX_FILE_TEXT_BYTES`] 直接报错，**不截断**（截断 = 静默丢语义）。
+pub fn deliver_to_file(
+    dir: &std::path::Path,
+    from: &str,
+    messages: &[crate::llm::Message],
+) -> Result<(), InboxError> {
+    validate(messages)?;
+    let text = messages
+        .iter()
+        .map(|m| m.content_text())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if text.len() > MAX_FILE_TEXT_BYTES {
+        return Err(InboxError::TooLong {
+            limit: MAX_FILE_TEXT_BYTES,
+        });
+    }
+    let ts = crate::config::now().as_millis() as u64;
+    // `id` 只需要“同一次投递能对上”：`from` + 毫秒 + 纳秒尾数（跨进程也不会撞到同一条）。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "id": format!("{from}-{ts}-{nanos}"),
+        "from": from,
+        "text": text,
+        "ts": ts,
+        "reply_to": null,
+        "hops": 0,
+    })
+    .to_string()
+        + "\n";
+    let file = dir.join("inbox.jsonl");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&file)
+        .map_err(|e| InboxError::Io(format!("打不开 {}: {e}", file.display())))?;
+    // **一次 write**：两次会让别的进程插进半条消息（`O_APPEND` 只保证单次写的原子性）。
+    std::io::Write::write_all(&mut f, line.as_bytes())
+        .map_err(|e| InboxError::Io(format!("写 {} 失败: {e}", file.display())))
 }
 
 /// **进程内路由表**：会话目录（绝对路径）→ 它的收件箱。
@@ -385,6 +443,49 @@ mod tests {
     /// 一条 user 消息（测试里最常用的形状）。
     fn say(text: &str) -> Vec<crate::llm::Message> {
         vec![crate::llm::Message::user(text)]
+    }
+
+    /// 跨进程投递：一条消息 → `inbox.jsonl` 里**一行可解析的 JSON**（读端是 `drain_inbox_file`）。
+    #[test]
+    fn deliver_to_file_writes_one_parseable_line() {
+        let dir = std::env::temp_dir().join(format!("pie-inbox-deliver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        deliver_to_file(&dir, "parent", &say("补边界")).unwrap();
+        // 再来一条：追加，不覆盖
+        deliver_to_file(&dir, "parent", &say("别改 tests")).unwrap();
+
+        let raw = std::fs::read_to_string(dir.join("inbox.jsonl")).unwrap();
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "两条投递 = 两行：{raw}");
+        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["from"], "parent");
+        assert_eq!(v["text"], "补边界");
+    }
+
+    /// 跨进程投递拒绝坏输入：超长（不截断，直接报错）、非 user/system 的角色。
+    #[test]
+    fn deliver_to_file_rejects_bad_input() {
+        let dir =
+            std::env::temp_dir().join(format!("pie-inbox-deliver-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = "x".repeat(MAX_FILE_TEXT_BYTES + 1);
+        let err = deliver_to_file(&dir, "p", &say(&big)).unwrap_err();
+        assert!(
+            matches!(err, InboxError::TooLong { .. }),
+            "应当 TooLong：{err}"
+        );
+
+        let mut m = crate::llm::Message::user("hi");
+        m.role = "assistant".into();
+        let err = deliver_to_file(&dir, "p", &[m]).unwrap_err();
+        assert!(
+            matches!(err, InboxError::BadRole { .. }),
+            "应当 BadRole：{err}"
+        );
+        assert!(!dir.join("inbox.jsonl").exists(), "失败时一行也不该写");
     }
 
     /// FIFO + id 单调 + `drain` 取空。

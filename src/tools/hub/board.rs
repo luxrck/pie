@@ -32,6 +32,9 @@ pub struct Board {
     /// `put` 的标签 / `list` 的过滤条件
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// `list` 只取这个前缀的键（如 `status.` / `env.`）—— 白板就是靠它分区的
+    #[serde(default)]
+    pub prefix: Option<String>,
     /// 私有参数：hub 库路径（默认 `<cwd>/.pie/hub.db`）
     #[schemars(skip)]
     #[serde(default)]
@@ -45,6 +48,7 @@ impl Tool for Board {
             key,
             value,
             tags,
+            prefix,
             _db,
         } = self;
         let who = author(&ctx);
@@ -110,6 +114,7 @@ impl Tool for Board {
                     .open_table(db::BOARD)
                     .map_err(|e| ToolError(format!("board 表打不开: {e}")))?;
                 let want = tags.unwrap_or_default();
+                let want_prefix = prefix.unwrap_or_default();
                 let mut lines = Vec::new();
                 let mut total = 0usize;
                 for item in table
@@ -118,6 +123,9 @@ impl Tool for Board {
                 {
                     let (k, v) = item.map_err(|e| ToolError(format!("board 遍历失败: {e}")))?;
                     let (key, raw) = (k.value().to_string(), v.value().to_string());
+                    if !want_prefix.is_empty() && !key.starts_with(&want_prefix) {
+                        continue;
+                    }
                     if !want.is_empty() && !has_tags(&raw, &want) {
                         continue;
                     }

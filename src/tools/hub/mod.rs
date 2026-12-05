@@ -57,6 +57,7 @@ mod tests {
             key: None,
             value: None,
             tags: None,
+            prefix: None,
             _db: None,
         }
     }
@@ -97,6 +98,42 @@ mod tests {
             out.body.content.lines().count(),
             1,
             "upsert 之后只该有一条：{}",
+            out.body.content
+        );
+    }
+
+    /// 白板就是 `status.*` 前缀：`list prefix="status."` 只回状态，不掺事实。
+    #[tokio::test]
+    async fn board_list_filters_by_prefix() {
+        let dir = tmp("board-prefix");
+        let a = ctx(&dir, "a");
+        for (k, v) in [
+            ("env.python", "3.12"),
+            ("status.t-1", "running"),
+            ("status.t-2", "done"),
+        ] {
+            let mut put = board("put");
+            put.key = Some(k.into());
+            put.value = Some(v.into());
+            put.call(a.clone()).await.unwrap();
+        }
+
+        let mut list = board("list");
+        list.prefix = Some("status.".into());
+        let out = list.call(a.clone()).await.unwrap();
+        assert!(
+            out.body.content.contains("status.t-1"),
+            "{}",
+            out.body.content
+        );
+        assert!(
+            out.body.content.contains("status.t-2"),
+            "{}",
+            out.body.content
+        );
+        assert!(
+            !out.body.content.contains("env.python"),
+            "前缀外的键不该出现：{}",
             out.body.content
         );
     }

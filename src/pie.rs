@@ -747,8 +747,10 @@ impl Pie {
     ///
     /// 返回收件箱 id：**受理 ≠ 已生效** —— 生效点是目标的下一个 apply point（每步开头）。
     ///
-    /// 为什么是 `async`：现在它只是往内存里的收件箱 push（`await` 立刻返回、不碰 IO），
-    /// 和 [`Pie::recv`] 成对——将来跨进程那层接上来（写 socket / 等回执）时**调用形状不用变**。
+    /// **跨进程回退**：目标不在本进程里活着（但会话目录存在）时，消息被追加到它的
+    /// `<会话目录>/inbox.jsonl`（与 `mail` 工具同一格式，读端是那边的 `drain_inbox_file`）。
+    /// 那条路没有内存 id 可返，返回 `0` 表示“已投递、无 id”；且只承载正文
+    /// （`system` 会并进同一段文本，落地后一律是 user 消息）。
     pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
         let messages = prompt.into().into_messages();
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
@@ -761,16 +763,22 @@ impl Pie {
             ));
         }
         let id = self.session_id().ok_or(Error::NoConv)?;
-        let inbox = crate::inbox::lookup(&target).ok_or(Error::NoConv)?;
-        inbox
-            .push(
-                crate::inbox::Source {
-                    session: id.clone(),
-                    name: Some(id),
-                },
-                messages,
-            )
-            .map_err(|e| Error::Args(e.to_string()))
+        if let Some(inbox) = crate::inbox::lookup(&target) {
+            return inbox
+                .push(
+                    crate::inbox::Source {
+                        session: id.clone(),
+                        name: Some(id),
+                    },
+                    messages,
+                )
+                .map_err(|e| Error::Args(e.to_string()));
+        }
+        // 目标不在本进程：落到它的 `inbox.jsonl`（读端是那个进程的 `drain_inbox_file`）。
+        // 没有内存收件箱 id 可返：`0` = 已投递、无 id。
+        crate::inbox::deliver_to_file(&target, &id, &messages)
+            .map_err(|e| Error::Args(e.to_string()))?;
+        Ok(0)
     }
 
     /// 把 `to` 解析成"这个进程里活着的某个会话目录"。
@@ -791,10 +799,10 @@ impl Pie {
         candidates.push(PathBuf::from(to));
         candidates
             .into_iter()
-            .find(|dir| crate::inbox::lookup(dir).is_some())
+            .find(|dir| crate::inbox::lookup(dir).is_some() || dir.is_dir())
             .ok_or_else(|| {
                 Error::Args(format!(
-                    "找不到 agent {to:?}：它不在这个进程里活着（或者名字/路径写错了）"
+                    "找不到 agent {to:?}：这个进程里没有它，也没有叫这个名字的会话目录"
                 ))
             })
     }
@@ -4444,6 +4452,38 @@ mod tests {
         let p = std::env::temp_dir().join(format!("pie-batch-{}-{tag}.jsonl", std::process::id()));
         std::fs::write(&p, body).expect("写临时 jsonl");
         p
+    }
+
+    /// `send` 到**不在本进程里活着**的会话：回退成写它的 `inbox.jsonl`
+    /// （返回 `0` = 已投递、没有内存 id）。
+    #[tokio::test]
+    async fn send_falls_back_to_inbox_file_for_other_processes() {
+        let dir = std::env::temp_dir().join(format!("pie-send-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = crate::config::Storage::at(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = Pie::from_config(Config {
+            storage: storage.clone(),
+            ..Config::default()
+        })
+        .unwrap()
+        .at(&ws)
+        .unwrap();
+
+        let target = dir.join("target-sess");
+        std::fs::create_dir_all(&target).unwrap();
+        let id = p.send(target.to_str().unwrap(), "补边界").await.unwrap();
+        assert_eq!(id, 0, "文件投递没有内存 id");
+
+        let raw = std::fs::read_to_string(target.join("inbox.jsonl")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(v["text"], "补边界");
+        assert!(
+            v["from"].as_str().is_some_and(|s| !s.is_empty()),
+            "from 该是发送方的会话 id：{raw}"
+        );
     }
 
     /// 内存源 + 纯变换 + `collect::<Vec<_>>`。

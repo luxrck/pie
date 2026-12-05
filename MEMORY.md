@@ -36,6 +36,9 @@
   `create` 会报 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
   设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
   `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以 `mail` 是闭环的。
+  同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
+  `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
+  白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。

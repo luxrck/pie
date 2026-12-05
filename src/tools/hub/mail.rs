@@ -6,15 +6,12 @@
 //!
 //! ⚠ 这个工具只管**投递**。消息什么时候被消费由读端的 drain 决定（不是即时的）。
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
 
 use super::board::author;
-use super::db;
 use crate::tools::core::{Ctx, Tool, ToolError, ToolOutput, ToolResult};
 
 /// 单条消息正文的上限：留足 JSON 转义余量后仍 < 4 KiB（`O_APPEND` 原子的前提）。
@@ -53,31 +50,13 @@ impl Tool for Mail {
                         dir.display()
                     )));
                 }
-                let ts = db::now_ms();
-                // id 只需要“同一次投递能对上”：会话 id + 毫秒 + 纳秒尾数（跨进程也不会撞到同一条）。
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos())
-                    .unwrap_or(0);
-                let line = json!({
-                    "id": format!("{}-{ts}-{nanos}", author(&ctx)),
-                    "from": author(&ctx),
-                    "text": text,
-                    "ts": ts,
-                    "reply_to": null,
-                    "hops": 0,
-                })
-                .to_string()
-                    + "\n";
-                let file = dir.join("inbox.jsonl");
-                let mut f = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(&file)
-                    .map_err(|e| ToolError(format!("打不开 {}: {e}", file.display())))?;
-                // **一次 write**：两次 write 会让别的进程插进半条消息。
-                f.write_all(line.as_bytes())
-                    .map_err(|e| ToolError(format!("写 {} 失败: {e}", file.display())))?;
+                // 与 `Pie::send` 的跨进程回退共用**同一个实现**（少一处会漂的格式）。
+                crate::inbox::deliver_to_file(
+                    &dir,
+                    &author(&ctx),
+                    &[crate::llm::Message::user(text)],
+                )
+                .map_err(|e| ToolError(e.to_string()))?;
                 Ok(ToolOutput::text(format!("queued → {}", dir.display())))
             }
             other => Ok(ToolOutput::failure(format!(
