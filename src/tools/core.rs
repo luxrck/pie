@@ -1,10 +1,21 @@
-//! 工具层：内置 read / edit / writ / bash + 统一的「Headers\n\nBody」输出格式。
+//! 工具层：核心工具（read / edit / writ / bash）+ 统一的「Headers\n\nBody」输出格式、
+//! 执行上下文（[`Ctx`]）与注册表（[`Registry`]）。
+//!
+//! 四个工具各自住在子模块里（[`read`] / [`edit`] / [`writ`] / [`bash`]），跨工具共用的
+//! 文本处理与 read 快照在 [`text`]。本文件只留“大家都得用”的那些：类型、`Ctx`、`Registry`、
+//! `tools_from_spec`。
 //!
 //! 行为契约：
 //!   - 返回文本统一为 `Headers\n\nBody`（headers 一行一个 `[...]`；body 为空则省略空行）；
 //!   - 私有参数（下划线开头）不进 schema，由配置按工具名注入；
 //!   - read 截断**不落盘**（内容可再生，按 offset 续读）；bash 截断**落盘**（stdout 不可再生）；
 //!   - bash 必须独立进程组 + killpg（否则取消/超时会被孙进程持有的管道卡住）。
+
+pub mod bash;
+pub mod edit;
+pub mod read;
+pub mod text;
+pub mod writ;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,8 +24,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use self::{bash::Bash, edit::Edit, read::Read, writ::Writ};
 use crate::state::SessionState;
-use crate::tools::builtin::{Bash, Edit, Read, Writ};
 use crate::tools::hub::{Announce, Board, Mail};
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
@@ -1342,9 +1353,8 @@ mod tests {
 
     // 内置工具搬进 `builtin/` 之后，单测仍住在这里（搬测试是另一件事）：
     // 这里只补「跨模块才拿得到」的那些名字（含 edit 的模块级辅助与常量）。
-    use crate::tools::builtin::edit::{MAX_ALL_REPLACEMENTS, merge_compatible, unified_diff};
-    use crate::tools::builtin::text::file_lock;
-    use crate::tools::builtin::*;
+    use super::edit::{MAX_ALL_REPLACEMENTS, merge_compatible, unified_diff};
+    use super::text::file_lock;
     use schemars::JsonSchema;
 
     fn tmp(name: &str) -> PathBuf {

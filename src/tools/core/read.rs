@@ -1,6 +1,6 @@
 //! `read`：文本按 UTF-8 全文 / offset 分页读；图片/文档走附件；其余只报大小。
 //!
-//! 搬家自 `src/tools/core.rs`（阶段 B）：**逐字节没改逻辑**，只搬了位置 + 补了 `use`。
+//! 原在 `src/tools/core.rs`（单文件）里，拆出来时**逻辑一行没改**，只搬位置 + 补 `use`。
 
 use std::path::{Path, PathBuf};
 

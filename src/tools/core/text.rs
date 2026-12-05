@@ -1,6 +1,6 @@
 //! 跨工具共用的文本与快照件：BOM / 换行归一 / splice / 文件锁，以及 `read` 快照（`edit` 用）。
 //!
-//! 搬家自 `src/tools/core.rs`（阶段 B）：**逐字节没改逻辑**，只搬了位置 + 补了 `use`。
+//! 原在 `src/tools/core.rs`（单文件）里，拆出来时**逻辑一行没改**，只搬位置 + 补 `use`。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

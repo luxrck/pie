@@ -11,7 +11,7 @@
 - `src/tools.rs` → `src/tools/core.rs`、`src/bintool.rs` → `src/tools/bintool.rs`（两个 `git rename`，0 行改动）；
   `src/tools/mod.rs` 用 `pub use self::core::*` 兜住 36 个符号 ⇒ 外部 60+ 处 `crate::tools::X` 一个字不改。
   ⚠ `self::` 不能省：`core` 也是 std 的 crate 名。
-- `read` / `edit` / `writ` / `bash` 各自成文件（`src/tools/builtin/`），跨工具共用的 BOM / 换行 /
+- `read` / `edit` / `writ` / `bash` 各自成文件（`src/tools/core/`），跨工具共用的 BOM / 换行 /
   splice / 文件锁 / **read 快照**（`ReadMark`——read 与 edit 共用）搬进 `builtin/text.rs`。
   `core.rs` 5513 → 3496 行；测试仍住 `core` 的 `mod tests`（搬测试另作一次）。
 

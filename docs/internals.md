@@ -24,10 +24,10 @@ pie/
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
 │   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
-│   ├── tools/        # 工具层：Tool trait + Registry + 内置工具 + 子进程管线（grouped / collect）
+│   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
-│   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`）
-│   │   ├── builtin/  #   read / edit / writ / bash 各自一个文件 + `text.rs`（跨工具共用的文本件）
+│   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`，模块根）
+│   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
 │   │   ├── hub/      #   跨 agent 的共享状态与通信（redb）：board / announce / mail（**默认不装**）
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）

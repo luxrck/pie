@@ -13,9 +13,13 @@
 //! 裸写 `use core::*` 会解析到那个 crate。
 
 pub mod bintool;
-pub mod builtin;
 pub mod core;
 pub mod hub;
 
-pub use self::builtin::*;
+pub use self::core::bash::{
+    Bash, Ended, ShellMode, collect, exit_code, foreground, grouped, spawn_shell, tail_lines,
+};
+pub use self::core::edit::{Edit, EditOp};
+pub use self::core::read::Read;
+pub use self::core::writ::Writ;
 pub use self::core::*;
