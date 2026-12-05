@@ -13,6 +13,8 @@
 //! 裸写 `use core::*` 会解析到那个 crate。
 
 pub mod bintool;
+pub mod builtin;
 pub mod core;
 
+pub use self::builtin::*;
 pub use self::core::*;
