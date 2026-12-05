@@ -39,6 +39,11 @@
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
+- **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
+  （`pie -p … -s <父会话>/children/<name> --mode json`），四个 action：`spawn`（立刻返回 id）/
+  `list` / `wait`（默认 600s 上限）/ `cancel`（`killpg`）。递话走 `mail`（`inbox.jsonl`）。
+  子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
+  JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,mail,task"`）。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。

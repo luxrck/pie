@@ -2,6 +2,32 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`task` 工具：派 subagent = 一个独立的 `pie` 子进程）
+
+按用户点名的名字（`task`）落地。四个 action：
+
+| action | 行为 |
+| --- | --- |
+| `spawn` | `pie -p <prompt> -s <父会话>/children/<name> --mode json`，**立刻返回 id**（不阻塞回合） |
+| `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
+| `wait` | 等它结束（`timeout_seconds`，默认 600s，`0` = 无限），返回 answer + usage |
+| `cancel` | `killpg` 整个进程组 |
+
+- **为什么是子进程**：隔离（崩了/死循环不影响父）、能 kill、能换 `--tools` / `-w`，
+  而且**不需要给 `Ctx` 塞 Pie 句柄**（那是同进程 fork 方案的门槛）。代价是递话只能走文件 ——
+  正好复用 `mail` / `Pie::send` 的跨进程那条路。
+- 句柄住 `SessionState` 的槽（会话级、跨回合活着）；后台任务读 stdout/stderr（不读会把管道写满、
+  子进程卡死），退出后解析 `--mode json` 的那一行。
+- **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全。
+- ⚠ **踩到的坑**：一开始用 `tools::grouped()` 设进程组，结果 `echo >&2` 的内容出现在 stdout 里
+  —— `grouped` 带 `dup2(1, 2)`（把 stderr 并进 stdout，那是给 `bash` 用的）。改用
+  `process_group(0)`；有测试（`failed_child_reports_stderr_tail`）钉住“stderr 走 stderr”。
+- 与 hub 三件一样属**可选集**：`--tools "core,mail,task"` 点名才装（`tools_from_spec` 的
+  `HUB` 名单改名 `EXTRAS` 并加了 `task`）。
+- 测试 4 条：spawn→wait→list 往返、失败带 stderr 尾巴、未知 id 只是失败不 panic、`cancel` 真杀进程组。
+
+验证：`cargo test --lib` **555 全绿**；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`send` 跨进程回退；白板 = `status.*` 前缀）
 
 ### `Pie::send` 跨进程回退

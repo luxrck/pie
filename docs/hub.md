@@ -104,7 +104,28 @@ pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
 - **为什么不内建 `status` 工具**：看板长什么形状（哪些字段、多久刷一次）属于**编排层**；
   pie 只提供“按前缀取”这个能力（`prefix`，与 `tags` 可叠加）。
 
-## 5. 已接 / 未做
+## 5. `task`：派 subagent
+
+与 hub 配套的第四个**可选**工具（`--tools "core,mail,task"`）：起一个**独立的 `pie` 子进程**跑任务，
+再用句柄管它。
+
+| action | 干什么 |
+| --- | --- |
+| `spawn` | `pie -p <prompt> -s <dir> --mode json`，**立刻返回 id**（不阻塞回合） |
+| `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
+| `wait` | 等它结束（`timeout_seconds`，默认 600s，`0` = 无限），返回答案与 usage |
+| `cancel` | `killpg` 整个进程组 |
+
+- **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
+  事后 `pie -r <目录>` 能接管；
+- **递话**：`mail to=<id>`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
+- **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
+- ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，
+  那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
+- 出参只取 stdout 的**最后一行非空行**（`{"answer","session","turns","usage"}`）；
+  失败时正文带 stderr 的尾巴（截断 500 字）。
+
+## 6. 已接 / 未做
 
 **已接**：`drain_inbox` 读 `inbox.jsonl`（见 §4.1）—— `mail` 不只投递，已经被消费。
 
