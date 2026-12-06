@@ -288,6 +288,8 @@ pub struct App {
     task_state: std::sync::Arc<crate::state::SessionState>,
     /// `/task` 扫的子会话目录（`<会话目录>/children`）。
     task_children: PathBuf,
+    /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
+    task_hint_at: Option<Instant>,
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
     /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
     info_panel: Option<(String, Vec<String>)>,
@@ -463,6 +465,7 @@ impl App {
             status_extra: std::collections::BTreeMap::new(),
             task_state,
             task_children,
+            task_hint_at: None,
             info_panel: None,
             ext_tabs: std::collections::BTreeMap::new(),
             asks: std::collections::VecDeque::new(),
@@ -1226,6 +1229,37 @@ impl App {
         self.start_turn(Some(text));
     }
 
+    /// 状态栏那段 `2/3 tasks`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
+    ///
+    /// 段塞进 `status_extra`（与扩展的 `ui.status` 同一条渲染路径），空的时候摘掉。
+    fn refresh_task_hint(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(1);
+        if self
+            .task_hint_at
+            .is_some_and(|t| now.duration_since(t) < EVERY)
+        {
+            return;
+        }
+        self.task_hint_at = Some(now);
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let (total, running) = crate::tools::hub::task::counts(&tasks, &self.task_children);
+        let text = match (total, running) {
+            (0, _) => None,
+            (1, 0) => Some("1 task".to_string()),
+            (_, 0) => Some(format!("{total} tasks")),
+            (_, r) => Some(format!("{r}/{total} tasks")),
+        };
+        match text {
+            Some(t) => {
+                self.status_extra.insert("tasks".to_string(), t);
+            }
+            None => {
+                self.status_extra.remove("tasks");
+            }
+        }
+    }
+
     fn command(&mut self, cmd: &str) {
         let (name, arg) = match cmd.split_once(char::is_whitespace) {
             Some((n, a)) => (n, a.trim()),
@@ -1292,6 +1326,17 @@ impl App {
                 // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
                 let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
+                // `/task cancel <id>`：**人**的明确动作 —— 结果进消息流（它是「发生过的事」）。
+                if let Some(id) = arg
+                    .strip_prefix("cancel")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let text = crate::tools::hub::task::cancel_by(id, &tasks, &self.task_children);
+                    self.task_hint_at = None; // 立刻让状态栏重算
+                    self.push_notice(&text);
+                    return;
+                }
                 let text = if arg.is_empty() {
                     crate::tools::hub::task::snapshot(&tasks, &self.task_children)
                 } else {
@@ -2318,6 +2363,7 @@ impl App {
         .areas(area);
 
         let now = Instant::now();
+        self.refresh_task_hint(now);
         if let Some(key) = self.active_ext.clone() {
             // 扩展 tab：正文区整块归它。**只用宿主缓存的行**（推模型），按可见高度取尾部，
             // 折行/滚动留给 v2（`pane` 的折行是消息流的红线，v1 不另起一套，长行直接截断）。
@@ -4836,6 +4882,52 @@ mod tests {
             .as_ref()
             .is_some_and(|(for_input, _)| *for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
+    }
+
+    /// `/task cancel`：结果进**消息流**（它是「发生过的事」），并且立刻让状态栏重算。
+    #[test]
+    fn task_cancel_reports_into_the_stream() {
+        let mut app = durable_app();
+        app.command("task cancel nope");
+        let last = last_notice(&app);
+        assert!(last.contains("没有这个 task"), "{last}");
+        assert!(
+            app.task_hint_at.is_none(),
+            "cancel 之后该让状态栏下一帧重算"
+        );
+    }
+
+    /// 状态栏那段：`N tasks` / `R/T tasks`，没有 task 时摘掉。
+    #[test]
+    fn task_hint_counts_and_clears() {
+        let mut app = durable_app();
+        app.refresh_task_hint(std::time::Instant::now());
+        assert!(!app.status_extra.contains_key("tasks"), "没 task 就不占位");
+
+        // 磁盘上放一条“已结束”的记录 → scan 认它（`.running` 没人持锁 = ended）
+        let d = app.task_children.join("t-x");
+        std::fs::create_dir_all(&d).unwrap();
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 999_999, "started": 1_700_000_000_000u64}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
+        std::fs::write(d.join(".running"), "").unwrap();
+
+        app.task_hint_at = None;
+        app.refresh_task_hint(std::time::Instant::now());
+        assert_eq!(
+            app.status_extra.get("tasks").map(String::as_str),
+            Some("1 task"),
+            "一条已结束的 task 也该计数"
+        );
+
+        // 清掉 → 段摘掉
+        std::fs::remove_dir_all(&d).unwrap();
+        app.task_hint_at = None;
+        app.refresh_task_hint(std::time::Instant::now());
+        assert!(!app.status_extra.contains_key("tasks"));
     }
 
     /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻），

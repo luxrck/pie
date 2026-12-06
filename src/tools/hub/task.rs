@@ -163,6 +163,54 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
     lines.join("\n")
 }
 
+/// 给状态栏用的计数：`(总, 在跑)`（内存句柄表 ∪ 磁盘恢复的）。
+///
+/// 每秒钟被 TUI 调一次，所以**必须便宜**：只做一次 `kill(0)` 级别的探测（`try_lock_shared`），
+/// 不读轨迹。
+pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize) {
+    let (mut total, mut running) = (0usize, 0usize);
+    let mut seen = std::collections::BTreeSet::new();
+    {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        for h in map.values() {
+            seen.insert(h.id.clone());
+            total += 1;
+            if !h.state.lock().unwrap_or_else(|e| e.into_inner()).finished() {
+                running += 1;
+            }
+        }
+    }
+    for f in scan(children) {
+        if seen.contains(&f.name) {
+            continue;
+        }
+        total += 1;
+        if f.alive() {
+            running += 1;
+        }
+    }
+    (total, running)
+}
+
+/// **TUI 用的入口**：`/task cancel <id>`。返回给人看的一句话。
+pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String {
+    let t = Task {
+        action: "cancel".into(),
+        prompt: None,
+        name: None,
+        tools: None,
+        workspace: None,
+        id: Some(id.to_string()),
+        timeout_seconds: None,
+        _pie: None,
+        _children: None,
+    };
+    match cancel(t, tasks, children) {
+        Ok(out) => out.body.content,
+        Err(e) => e.0,
+    }
+}
+
 /// 同上，单个 task 的详情（轨迹尾巴）；找不到 → `None`。
 pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String> {
     let live = {

@@ -41,7 +41,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/task",
-        "看 subagent：无参列全部、`/task <id>` 看详情（读账本，不花模型调用）",
+        "看 subagent：无参列全部、`/task <id>` 看详情、`/task cancel <id>` 杀掉（读账本，不花模型调用）",
     ),
     ("/save", "保存会话"),
     ("/reset", "清空对话历史"),
