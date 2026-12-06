@@ -1020,7 +1020,27 @@ fn open_session(
             .map(|p| p.display().to_string());
         let workspace = config.workspace.as_ref().map(|p| p.display().to_string());
         let sessions = config.storage.sessions();
-        match cli::latest_session(&sessions, cwd.as_deref(), workspace.as_deref()) {
+        // 当前根里没有 → **再看别的候选根**（`~/.pie` / `<cwd>/.pie`）。数据根会因为某处多了个
+        // `.pie` 而变（见 `config::looks_like_data_root`），`-r` 的意图是“接着上次聊”。
+        let mut found = cli::latest_session(&sessions, cwd.as_deref(), workspace.as_deref());
+        if found.is_none() {
+            for other in config::other_roots(&config.storage.root) {
+                if let Some(hit) = cli::latest_session(
+                    &other.join("sessions"),
+                    cwd.as_deref(),
+                    workspace.as_deref(),
+                ) {
+                    pie::log::warn(format!(
+                        "当前数据根（{}）里没有历史，用了 {} 的",
+                        config.storage.root.display(),
+                        other.display()
+                    ));
+                    found = Some(hit);
+                    break;
+                }
+            }
+        }
+        match found {
             Some(path) => return Session::load(&path, config, llm, registry),
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
@@ -1053,7 +1073,23 @@ fn open_session(
         if p.exists() || p.is_absolute() || p.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
             return p.to_path_buf();
         }
-        config.storage.session_dir(raw)
+        // 纯名字：先按当前数据根，**再找别的候选根**（`~/.pie` / `<cwd>/.pie`）——
+        // 数据根可能因为某处多了个 `.pie` 而变，而用户的意图是“打开那个会话”，
+        // 不是“在当前根里新建一个同名空会话”（以前那种静默新建最坑）。
+        match config::find_session_dir(&config.storage.root, raw) {
+            Some(dir) => {
+                let root = config.storage.root.clone();
+                if dir.parent().and_then(|p| p.parent()) != Some(root.as_path()) {
+                    pie::log::warn(format!(
+                        "会话 {raw} 不在当前数据根（{}）里，用了 {}",
+                        root.display(),
+                        dir.display()
+                    ));
+                }
+                dir
+            }
+            None => config.storage.session_dir(raw),
+        }
     });
     let Some(path) = &dir else {
         return Ok(Session::new(config, None, llm, registry));
@@ -1207,8 +1243,18 @@ mod tests {
     }
 
     /// `-r` 没有历史会话时**不该失败**：与裸 `pie` 等价，开一个新会话（首跑 / 刚换数据根必然落空）。
+    ///
+    /// ⚠ 要把 `HOME` 也隔离掉：`-r` 现在会**再找别的根**（`~/.pie` / `<cwd>/.pie`），
+    /// 否则这条用例会捡到开发机自己的历史。
     #[test]
     fn resume_without_history_starts_a_new_session() {
+        let home = std::env::temp_dir().join(format!("pie-resume-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let old_home = std::env::var_os("HOME");
+        // SAFETY: 这个测试二进制里只有本条用例碰环境变量（lib 的用例是另一个进程）。
+        unsafe { std::env::set_var("HOME", &home) };
+
         let root = std::env::temp_dir().join(format!("pie-resume-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sessions")).unwrap();
@@ -1230,7 +1276,15 @@ mod tests {
             "新会话落在 sessions/ 下：{}",
             session.path.display()
         );
+        // SAFETY: 同上
+        unsafe {
+            match old_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// `--reserved-tokens` 认 `N` / `128k` / `auto`；坏值直接报错（不静默改配置）。

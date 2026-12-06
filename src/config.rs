@@ -796,8 +796,27 @@ pub fn hash_of(path: &Path) -> String {
         .to_string()
 }
 
-/// 数据根目录：`PIE_HOME`（给了路径就听它的）→ 当前目录下的 `.pie`（**真的存在**才算，不凭空造：
-/// 不能让任何目录一跑就长出一个 `.pie`）→ `~/.pie`。
+/// `<cwd>/.pie` 算不算数据根：**得是“明确想要本地数据根”才算**。
+///
+/// 只看“目录存在”会把命运交给任何顺手在那儿建目录的工具 —— 2026-12-05 的实例：`board`
+/// 把 `hub.db` 放在 `<cwd>/.pie/`，于是整个数据根悄悄从 `~/.pie` 变成 `./.pie`，
+/// 用户的 `-s <会话 id>` 找不到（会话在 `~/.pie/sessions/`）、配置与记忆也跟着换了套。
+///
+/// 判据只能是**用户的明确意图**，不能是“pie 自己跑过留下的痕迹”：
+///
+/// - ✅ `config.toml` —— 只有人（或 `pie setup`）会放；
+/// - ✅ `extensions/` —— 人放的 bin / wasm 工具；
+/// - ❌ `sessions/` / `memory.md` / `hub.db` —— 这些**跑一次就会自己长出来**（`ensure_global_memory`
+///   会写 `memory.md`；一次解析错的 `-s` 就会建出 `sessions/<空会话>`）——拿它们当记号，
+///   等于让 bug 自己证明自己是正确的。
+///
+/// 要本地数据根：在 `<项目>/.pie/config.toml` 放一份配置（哪怕只有一行）。
+fn looks_like_data_root(dir: &Path) -> bool {
+    dir.join("config.toml").is_file() || dir.join("extensions").is_dir()
+}
+
+/// 数据根目录：`PIE_HOME`（给了路径就听它的）→ 当前目录下的 `.pie`（**真的存在且像个数据根**才算，
+/// 不凭空造：不能让任何目录一跑就长出一个 `.pie`）→ `~/.pie`。
 ///
 /// `PIE_HOME` 那一档只管“变量里有没有值”，**不管那个目录的实际状态**：不存在就建（`Storage::from_env`），
 /// 里面已经有上一版 pie 的旧配置 / 旧会话也照用（不迁移、不清空、不覆盖——只补缺的）。
@@ -815,11 +834,39 @@ pub fn pie_dir() -> PathBuf {
     }
     if let Ok(cwd) = std::env::current_dir() {
         let local = cwd.join(".pie");
-        if local.is_dir() {
+        if local.is_dir() && looks_like_data_root(&local) {
             return local;
         }
     }
     home_dir().join(".pie")
+}
+
+/// `-r` 用：当前根之外还该找哪些根（`~/.pie`、`<cwd>/.pie`，去重、去掉当前根）。
+pub fn other_roots(root: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for cand in [home_dir().join(".pie")].into_iter().chain(
+        std::env::current_dir()
+            .ok()
+            .map(|c| c.join(".pie"))
+            .into_iter(),
+    ) {
+        if cand != root && cand.is_dir() && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+/// 按**名字**找会话目录：先当前数据根，再其它候选（`~/.pie`、`<cwd>/.pie`）。
+///
+/// 为什么不是“只查当前根”：数据根会因为某处多了个 `.pie` 而变（见 [`looks_like_data_root`]），
+/// 而用户 `-s <id>` 的意图是「打开那个会话」，不是「在当前根里新建一个同名空会话」。
+/// 都没有 → `None`（调用方回落到“在**当前**根里新建”）。
+pub fn find_session_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    std::iter::once(root.to_path_buf())
+        .chain(other_roots(root))
+        .map(|r| r.join("sessions").join(name))
+        .find(|dir| dir.is_dir())
 }
 
 // ---------------------------------------------------------------- 时间（没日期库，自己换算）
@@ -2274,6 +2321,76 @@ mod tests {
             Some(v) => set_env("HOME", v),
             None => unset_env("HOME"),
         }
+    }
+
+    /// `<cwd>/.pie` **不像数据根**时不算数：只有一个 `hub.db` 的 `.pie` 不该劫持数据根。
+    ///
+    /// 现场：`board` 把 `hub.db` 放在 `<cwd>/.pie/`，于是数据根从 `~/.pie` 变成 `./.pie`，
+    /// 用户的 `-s <会话 id>` 找不到会话（它在 `~/.pie/sessions/` 里）。
+    #[test]
+    fn a_bare_pie_dir_is_not_a_data_root() {
+        let dir = std::env::temp_dir().join(format!("pie-bare-dotpie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pie = dir.join(".pie");
+        std::fs::create_dir_all(&pie).unwrap();
+
+        // 只有 hub.db → 不像
+        std::fs::write(pie.join("hub.db"), b"x").unwrap();
+        assert!(!looks_like_data_root(&pie), "只有 hub.db 不算数据根");
+
+        // `sessions/` / `memory.md` 是**跑一次就会长出来**的痕迹，不能当记号
+        //（否则一次解析错的 `-s` 就能把 bug 变成“配置”）
+        std::fs::create_dir_all(pie.join("sessions").join("x")).unwrap();
+        std::fs::write(pie.join("memory.md"), b"x").unwrap();
+        assert!(!looks_like_data_root(&pie), "跑出来的痕迹不算用户意图");
+
+        // `extensions/` → 像（人放的工具）
+        std::fs::create_dir_all(pie.join("extensions")).unwrap();
+        assert!(looks_like_data_root(&pie), "有 extensions/ 就是数据根");
+
+        // 只有 config.toml → 也算（明确表态“我要本地数据根”）
+        let dir2 = std::env::temp_dir().join(format!("pie-cfg-dotpie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let pie2 = dir2.join(".pie");
+        std::fs::create_dir_all(&pie2).unwrap();
+        std::fs::write(pie2.join("config.toml"), b"").unwrap();
+        assert!(looks_like_data_root(&pie2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// `-s <名字>` 的解析：先当前根，再 `~/.pie` / `<cwd>/.pie`；都没有 → `None`
+    ///（调用方回落成“在当前根里新建”）。
+    #[test]
+    fn find_session_dir_falls_back_to_other_roots() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_home = std::env::var_os("HOME");
+        let base = std::env::temp_dir().join(format!("pie-find-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cur, home) = (base.join("cur"), base.join("home"));
+        std::fs::create_dir_all(home.join(".pie").join("sessions").join("only-in-home")).unwrap();
+        std::fs::create_dir_all(cur.join("sessions").join("here")).unwrap();
+        set_env("HOME", &home);
+
+        // 当前根里有 → 用当前根（优先级最高）
+        assert_eq!(
+            find_session_dir(&cur, "here"),
+            Some(cur.join("sessions").join("here"))
+        );
+        // 当前根没有、`~/.pie` 有 → 用 `~/.pie`（**不新建**一个空的同名会话）
+        assert_eq!(
+            find_session_dir(&cur, "only-in-home"),
+            Some(home.join(".pie").join("sessions").join("only-in-home"))
+        );
+        // 都没有 → None
+        assert_eq!(find_session_dir(&cur, "nope"), None);
+
+        match old_home {
+            Some(v) => set_env("HOME", v),
+            None => unset_env("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `PIE_HOME` 指到还不存在的目录：照用它（**不回去找 `~/.pie`**），并就地建出来。

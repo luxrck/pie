@@ -81,7 +81,11 @@
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
-  数据根 = `PIE_HOME` → `<cwd>/.pie` → `~/.pie`（`-c` 可换）。提示词按层取：`workspace → … → cwd`，
+  数据根 = `PIE_HOME` → `<cwd>/.pie`（**得是明确想要本地数据根**：有 `config.toml` 或 `extensions/`
+  才算 —— `sessions/` / `memory.md` / `hub.db` 都是跑一次就自己长出来的痕迹，2026-12-05 就是
+  `board` 的 `hub.db` 把数据根悄悄劫持走、用户的 `-s <会话>` 找不到会话）→ `~/.pie`（`-c` 可换）。
+  另：`-s <纯名字>` 与 `-r` 在当前根找不到时会**再找 `~/.pie` / `<cwd>/.pie`**（并 warn 一句），
+  免得“以为恢复了、其实新建了一个空会话”。提示词按层取：`workspace → … → cwd`，
   `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加；cwd 层只有 CLI 有（`Config.prompt_cwd`，SDK 不设）。
 - 模块清单、数据流、各层约定、已知限制 → `docs/internals.md`（改代码前扫一遍）。
 

@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（数据根被 `<cwd>/.pie/hub.db` 劫持：`-s` 找不到会话）
+
+用户报的：`pie -s <会话 id>` 找不到会话 —— 因为它从 `./.pie` 里找，而会话在 `~/.pie/sessions/`。
+
+根因：`board` 把 `hub.db` 放进 `<cwd>/.pie/`，而数据根的判据是「`<cwd>/.pie` **存在**就用它」。
+于是一个只在里面丢了个 `hub.db` 的目录，把整个数据根从 `~/.pie` 换成了 `./.pie` ——
+会话、配置、记忆全跟着换了套。更糟的是 `-s` 对“找不到”的处置是**新建**：用户以为恢复了，
+其实开了个空会话（仓库 `.pie/sessions/chat-…/session.jsonl` 里就躺着这么一条：只有 system）。
+
+两处一起改：
+
+1. **数据根判据改成“用户的明确意图”**：`<cwd>/.pie` 里有 `config.toml` 或 `extensions/` 才算。
+   `sessions/` / `memory.md` / `hub.db` **都不算** —— 这些跑一次就会自己长出来（
+   `ensure_global_memory` 写 `memory.md`；一次解析错的 `-s` 就建出 `sessions/<空会话>`）。
+   拿“跑出来的痕迹”当记号，等于让 bug 自己证明自己是配置。
+2. **按名字找会话时多搜几个根**（`config::find_session_dir` / `other_roots`）：
+   `-s <纯名字>` 在当前根没有 → 依次看 `~/.pie` / `<cwd>/.pie`，命中就 warn 一句
+   「会话 X 不在当前数据根（…）里，用了 …」；`-r` 同理（当前根没历史 → 看别的根）。
+
+顺手清掉仓库里那两个由这个 bug 生出来的东西（空的 `sessions/chat-…` 和 `memory.md`；`hub.db` 留着）。
+
+验证：单测 2 条（`a_bare_pie_dir_is_not_a_data_root`、`find_session_dir_falls_back_to_other_roots`）+
+手工端到端：隔离 `HOME`，在带 `config.toml` 的 `./.pie` 里 `pie -s sess-x` → 打出
+「不在当前数据根…用了 /tmp/…/home/.pie/sessions/sess-x」，会话确实在那儿打开并落盘。
+
+`cargo test --lib` **590 全绿**。
+
 ## 2026-12-05（六）（`/task` 的两个真 bug：模型视图换不上 + 代码表没有 status）
 
 用户按 `/task` 看到的是：
