@@ -2,6 +2,9 @@
 //!
 //! pull 式：谁需要谁读，不往任何人的上下文里推。`put` 是 upsert（同 key 覆盖），
 //! 所以多写者并发也不会“丢一条”（redb 的写事务串行化 + 一次事务内完成读改写）。
+//!
+//! 每条写入带一个单调 `seq`：`list since=<上次的号>` 就是“**变了什么**”——
+//! 这就是当初 `announce` 想干的事，只是不需要第二张表（也没有它的历史包袱）。
 
 use std::path::PathBuf;
 
@@ -35,6 +38,9 @@ pub struct Board {
     /// `list` 只取这个前缀的键（如 `status.` / `env.`）—— 白板就是靠它分区的
     #[serde(default)]
     pub prefix: Option<String>,
+    /// `list` 只要**比这个序号更新**的条目（返回里带新的 max seq，下次用它当 `since`）
+    #[serde(default)]
+    pub since: Option<u64>,
     /// 私有参数：hub 库路径（默认 `<cwd>/.pie/hub.db`）
     #[schemars(skip)]
     #[serde(default)]
@@ -49,6 +55,7 @@ impl Tool for Board {
             value,
             tags,
             prefix,
+            since,
             _db,
         } = self;
         let who = author(&ctx);
@@ -76,6 +83,10 @@ impl Tool for Board {
                 let txn = db
                     .begin_write()
                     .map_err(|e| ToolError(format!("hub 写事务失败: {e}")))?;
+                // 序号在同一写事务里取：并发下不会重号（与 redb 的写串行化同一个前提）
+                let seq = db::next_board_seq(&txn).map_err(ToolError)?;
+                let mut entry = entry;
+                entry["seq"] = json!(seq);
                 {
                     let mut table = txn
                         .open_table(db::BOARD)
@@ -86,7 +97,8 @@ impl Tool for Board {
                 }
                 txn.commit()
                     .map_err(|e| ToolError(format!("board 提交失败: {e}")))?;
-                Ok(ToolOutput::text(format!("ok: {key}")))
+                // 回 `#seq`：调用方可以把它当 `since` 的起点
+                Ok(ToolOutput::text(format!("ok: {key} (#{seq})")))
             }
             "get" => {
                 let Some(key) = key else {
@@ -117,12 +129,22 @@ impl Tool for Board {
                 let want_prefix = prefix.unwrap_or_default();
                 let mut lines = Vec::new();
                 let mut total = 0usize;
+                // 返回给调用方的水位：这库里最大的 seq（不管过没过滤），下次当 `since` 用。
+                // 没传 `since` 时它只是“现在到几号了”，不往正文里写。
+                let mut max_seq = 0u64;
                 for item in table
                     .iter()
                     .map_err(|e| ToolError(format!("board 遍历失败: {e}")))?
                 {
                     let (k, v) = item.map_err(|e| ToolError(format!("board 遍历失败: {e}")))?;
                     let (key, raw) = (k.value().to_string(), v.value().to_string());
+                    let seq = seq_of(&raw);
+                    max_seq = max_seq.max(seq);
+                    if let Some(since) = since
+                        && seq <= since
+                    {
+                        continue; // 没变过
+                    }
                     if !want_prefix.is_empty() && !key.starts_with(&want_prefix) {
                         continue;
                     }
@@ -135,13 +157,20 @@ impl Tool for Board {
                     }
                 }
                 if total == 0 {
-                    return Ok(ToolOutput::text("（黑板是空的）"));
+                    return Ok(ToolOutput::text(match since {
+                        Some(since) => format!("（没有比 #{since} 更新的条目；现在到 #{max_seq}）"),
+                        None => "（黑板是空的）".to_string(),
+                    }));
                 }
                 if total > lines.len() {
                     lines.push(format!(
                         "…还有 {} 条（用 get 取具体键）",
                         total - lines.len()
                     ));
+                }
+                // 带了 `since` 就把新水位写进正文：调用方不存的话也能从这一行拿到
+                if since.is_some() {
+                    lines.insert(0, format!("[{total} 条新条目 · 现在到 #{max_seq}]"));
                 }
                 Ok(ToolOutput::text(lines.join("\n")))
             }
@@ -172,6 +201,14 @@ fn entry_line(key: &str, raw: &str) -> String {
         body.to_string()
     };
     format!("{key} — {text}  (by {by})")
+}
+
+/// 条目的写入序号（老条目没有这个键 → `0`，所以 `list since=<正数>` 不会回它们）。
+fn seq_of(raw: &str) -> u64 {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("seq").and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn has_tags(raw: &str, want: &[String]) -> bool {

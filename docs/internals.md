@@ -28,7 +28,7 @@ pie/
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
 │   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`，模块根）
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
-│   │   ├── hub/      #   跨 agent 的共享状态与通信（redb）：board / announce / mail（**默认不装**）
+│   │   ├── hub/      #   跨 agent 的共享状态与通信（redb）：board / mail（**默认不装**）
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── repl/         # repl 工具**连同它独占的两块**都住这个目录：

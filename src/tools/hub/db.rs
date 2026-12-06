@@ -3,28 +3,30 @@
 //! 为什么不是 SQLite：`rusqlite` 是 C 依赖；redb 零 C 依赖、单文件、ACID，而且官方明确
 //! 支持「多进程访问同一个库（单写或多写）」，正好覆盖「几个 pie 进程共用一个黑板」。
 //!
-//! 四张表（键/值都是 UTF-8 字符串，值是 JSON 文本 —— 结构留在调用方，库里只当账本）：
+//! 两张表（键/值都是 UTF-8 字符串，值是 JSON 文本 —— 结构留在调用方，库里只当账本）：
 //!
 //! | 表 | 键 | 值 | 用途 |
 //! | --- | --- | --- | --- |
-//! | `board` | key | `{"v","by","ts","tags"}` | 共享事实（upsert） |
-//! | `announce` | 自增序号 | `{"topic","text","from","ts"}` | 公告（append） |
-//! | `cursor` | `<agent>:<feed>` | 已读序号 | 每个 agent 自己的读进度 |
-//! | `meta` | `announce_seq` | 下一个序号 | 自增 |
+//! | `board` | key | `{"v","by","ts","tags","seq"}` | 共享事实（upsert，每条带单调 `seq`） |
+//! | `meta` | `board_seq` | 下一个序号 | 自增（`seq` 的来源） |
+//!
+//! 老库里可能还留着 `announce` / `cursor` 两张表（那个工具已经删了）：不读不写，
+//! redb 不会因为它们存在而报错。
 
 use std::path::{Path, PathBuf};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::tools::core::Ctx;
 
 pub(crate) const BOARD: TableDefinition<&str, &str> = TableDefinition::new("board");
-pub(crate) const ANNOUNCE: TableDefinition<u64, &str> = TableDefinition::new("announce");
-pub(crate) const CURSOR: TableDefinition<&str, u64> = TableDefinition::new("cursor");
 pub(crate) const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 
-/// 公告序号的键（`meta` 表里唯一一条）。
-pub(crate) const ANNOUNCE_SEQ: &str = "announce_seq";
+/// 黑板序号的键（`meta` 表里唯一一条）。
+///
+/// 每条 `board` 写入（含 upsert 同 key）都从这里取一个新号 → 调用方拿
+/// `list since=<上次的号>` 就能问“**变了什么**”，不必再单独存一张事件表。
+pub(crate) const BOARD_SEQ: &str = "board_seq";
 
 /// 库文件：`<cwd>/.pie/hub.db`，可用私有参数 `_db` 覆盖。
 ///
@@ -65,13 +67,9 @@ pub(crate) fn open(path: &Path) -> Result<std::sync::Arc<Database>, String> {
         .begin_write()
         .map_err(|e| format!("hub 写事务失败: {e}"))?;
     {
-        // 四张表的 key/value 类型各不相同，不能放同一个数组里循环。
+        // 两张表的 key/value 类型各不相同，不能放同一个数组里循环。
         txn.open_table(BOARD)
             .map_err(|e| format!("hub 建表失败（board）: {e}"))?;
-        txn.open_table(ANNOUNCE)
-            .map_err(|e| format!("hub 建表失败（announce）: {e}"))?;
-        txn.open_table(CURSOR)
-            .map_err(|e| format!("hub 建表失败（cursor）: {e}"))?;
         txn.open_table(META)
             .map_err(|e| format!("hub 建表失败（meta）: {e}"))?;
     }
@@ -89,51 +87,20 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 读一条 `cursor`（没读过就是 `0`）。
-pub(crate) fn read_cursor(db: &Database, who: &str, feed: &str) -> Result<u64, String> {
-    let key = format!("{who}:{feed}");
-    let txn = db
-        .begin_read()
-        .map_err(|e| format!("hub 读事务失败: {e}"))?;
-    let table = txn
-        .open_table(CURSOR)
-        .map_err(|e| format!("hub cursor 表打不开: {e}"))?;
-    Ok(table
-        .get(key.as_str())
-        .map_err(|e| format!("hub cursor 读失败: {e}"))?
-        .map(|v| v.value())
-        .unwrap_or(0))
-}
-
-/// 写一条 `cursor`。
-pub(crate) fn write_cursor(db: &Database, who: &str, feed: &str, pos: u64) -> Result<(), String> {
-    let key = format!("{who}:{feed}");
-    let txn = db
-        .begin_write()
-        .map_err(|e| format!("hub 写事务失败: {e}"))?;
-    {
-        let mut table = txn
-            .open_table(CURSOR)
-            .map_err(|e| format!("hub cursor 表打不开: {e}"))?;
-        table
-            .insert(key.as_str(), pos)
-            .map_err(|e| format!("hub cursor 写失败: {e}"))?;
-    }
-    txn.commit()
-        .map_err(|e| format!("hub cursor 提交失败: {e}"))
-}
-
-/// 拿下一个公告序号（在**写事务内**调用，否则并发下会重号）。
-pub(crate) fn next_announce_seq(txn: &redb::WriteTransaction) -> Result<u64, String> {
+/// 取下一个黑板序号（在**写事务内**调用，否则并发下会重号）。
+///
+/// 老库（这个工具加 `seq` 之前建的）里没有这条键 → 从 `1` 开始；那些老条目没有 `seq`，
+/// 一律当 `0`：`list since=0` 不会回它们（它们是“旧的”），但 `list`（不带 `since`）照样能看到。
+pub(crate) fn next_board_seq(txn: &redb::WriteTransaction) -> Result<u64, String> {
     let mut meta = txn
         .open_table(META)
         .map_err(|e| format!("hub meta 表打不开: {e}"))?;
     let next = meta
-        .get(ANNOUNCE_SEQ)
+        .get(BOARD_SEQ)
         .map_err(|e| format!("hub meta 读失败: {e}"))?
         .map(|v| v.value())
         .unwrap_or(1);
-    meta.insert(ANNOUNCE_SEQ, next + 1)
+    meta.insert(BOARD_SEQ, next + 1)
         .map_err(|e| format!("hub meta 写失败: {e}"))?;
     Ok(next)
 }

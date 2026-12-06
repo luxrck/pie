@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use self::{bash::Bash, edit::Edit, read::Read, writ::Writ};
 use crate::state::SessionState;
-use crate::tools::hub::{Announce, Board, Mail};
+use crate::tools::hub::{Board, Mail};
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
@@ -1208,8 +1208,8 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///   + 动态工具；想要 `repl` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,repl"`。
 ///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
 ///
-/// **`hub` 一组（`board` / `announce` / `mail` / `task`）默认不装**（不是每个会话都要协作能力）：
-/// `"hub"` 一次装四个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。
+/// **`hub` 一组（`board` / `mail` / `task`）默认不装**（不是每个会话都要协作能力）：
+/// `"hub"` 一次装三个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。
 /// 两个组名可以混写：`"core,hub"` = 全部（核心 + 协作 + 动态工具）。
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
@@ -1218,7 +1218,6 @@ pub fn valid_tool_name(name: &str) -> bool {
 fn with_extra_tool(reg: Registry, name: &str) -> Registry {
     match name {
         "board" => reg.with_tool::<Board>("board"),
-        "announce" => reg.with_tool::<Announce>("announce"),
         "mail" => reg.with_tool::<Mail>("mail"),
         "task" => reg.with_tool::<crate::tools::hub::Task>("task"),
         _ => reg.with_tool::<Mail>("mail"),
@@ -1227,8 +1226,8 @@ fn with_extra_tool(reg: Registry, name: &str) -> Registry {
 
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
-    /// **可选组**（不进默认集）：hub 四件；`--tools "hub"` 整组装上。
-    const EXTRAS: [&str; 4] = ["board", "announce", "mail", "task"];
+    /// **可选组**（不进默认集）：hub 三件；`--tools "hub"` 整组装上。
+    const EXTRAS: [&str; 3] = ["board", "mail", "task"];
 
     let Some(spec) = spec.map(str::trim) else {
         return registry;
@@ -1263,7 +1262,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
             all_core = true;
             continue;
         }
-        // `hub` = 协作四件（board / announce / mail / task）。与 `core` 同形的组名。
+        // `hub` = 协作三件（board / mail / task）。与 `core` 同形的组名。
         if token == "hub" {
             all_hub = true;
             continue;
@@ -1285,7 +1284,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         }
     }
 
-    // 组名：`core` = 核心全量（含动态工具）；`hub` = 协作四件。两者可混写。
+    // 组名：`core` = 核心全量（含动态工具）；`hub` = 协作三件。两者可混写。
     // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明组被忽略。
     if all_core || all_hub {
         if !allow_cmds.is_empty() {
@@ -2856,11 +2855,11 @@ mod tests {
         legacy_names.sort();
         assert_eq!(legacy_names, names, "旧名 builtin 该与 core 等价");
 
-        // `hub` = 整组（board / announce / mail / task），不含核心四件
+        // `hub` = 整组（board / mail / task），不含核心四件
         let hub_only = tools_from_spec(Some("hub"), builtin());
         let mut hub_names = hub_only.names();
         hub_names.sort();
-        assert_eq!(hub_names, vec!["announce", "board", "mail", "task"]);
+        assert_eq!(hub_names, vec!["board", "mail", "task"]);
 
         // `core,hub` = 全部
         let both = tools_from_spec(Some("core,hub"), builtin());
@@ -2868,10 +2867,8 @@ mod tests {
         both_names.sort();
         assert_eq!(
             both_names,
-            vec![
-                "announce", "bash", "board", "edit", "mail", "read", "task", "writ"
-            ],
-            "core + hub 该是八个"
+            vec!["bash", "board", "edit", "mail", "read", "task", "writ"],
+            "core + hub 该是七个"
         );
 
         // `core` 可以跟 hub 名字混写：**不能**退化成“只允许 core 命令的受限 bash”。

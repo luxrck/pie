@@ -1,29 +1,34 @@
 # `hub`：跨 agent 的共享状态与通信
 
-> **状态**：三个工具已落地（`src/tools/hub/`）；**读端还差一半** —— `mail` 只负责投递，
-> 消费端（pie 的 `drain_inbox` 读 `inbox.jsonl`）**还没接**，见文末「未做」。
+> **状态**：三个工具已落地（`src/tools/hub/`），读端也已闭环（`drain_inbox` 读 `inbox.jsonl`）。
 
 ## 0. 一句话
 
-三个工具、一个库、三种语义 —— **推的要少而准，拉的可以大**。
+三个工具、一个库、两种语义 —— **推的要点对点且小，拉的可以大**。
 
 | 工具 | 语义 | 方向 | 谁消费 | 对应传统形态 |
 | --- | --- | --- | --- | --- |
-| `board` | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖 | **pull** | agent 主动 `get` / `list` | BBS / 维基 |
-| `announce` | 公告（append，topic 过滤，cursor 推进） | push（合并成一句） | agent 主动 `read` | 邮件列表（digest） |
-| `mail` | 点对点指令，追加到目标会话的 `inbox.jsonl` | push | pie 的 `drain_inbox`（回合边界） | 邮件 |
+| `board` | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖，每条带单调 `seq` | **pull** | agent 主动 `get` / `list` / `list since=` | BBS / 维基 |
+| `mail` | 点对点指令，追加到目标会话的 `inbox.jsonl` | **push** | pie 的 `drain_inbox`（回合边界） | 邮件 |
+| `task` | 派一个 subagent（独立 `pie` 子进程）并管理它 | — | 父 agent 用 `list` / `status` / `wait` | — |
 
 **为什么不做「聊天室」**：广播 = 每个 agent 的上下文都塞进所有人的话 → token 翻几倍，
 而且 agent 之间互相模仿会让产出**趋同**（合成数据最怕这个）。共享信息用“事实 + 按需读”，
 不用“消息 + 全量推”。
+
+**为什么没有「公告 / 事件流」**：那个工具（`announce`，append-only + 每 agent cursor）曾经在，
+但**没有任何消费者** —— 它是 pull 的，却要求 agent 记得去读；而它折叠时还会说“用 board 取完整事实”，
+而那些被折叠的条目并不在 board 里。现在「**变了什么**」由 `board list since=<上次的 seq>` 回答
+（同一条 upsert 也是变化，所以“同一个键改了值”同样能被看见），
+“某个 agent 发生过什么”由它自己的 `session.jsonl` 回答。少一张表、少一个模型要选的东西。
 
 ## 1. 怎么开
 
 **默认不装**（不是每个会话都需要协作能力）。四个工具是一个**组**，与 `core` 同形：
 
 ```bash
-pie "..." --tools "hub"                      # 协作四件（board / announce / mail / task）
-pie "..." --tools "core,hub"                 # 核心四件 + 协作四件（= 全部）
+pie "..." --tools "hub"                      # 协作三件（board / mail / task）
+pie "..." --tools "core,hub"                 # 核心四件 + 协作三件（= 全部）
 pie "..." --tools "core,mail"                # 只给点对点
 pie "..." --tools "core,board,task"          # 逐个点名
 ```
@@ -40,20 +45,23 @@ pie "..." --tools "core,board,task"          # 逐个点名
 - **进程内**：同一个库文件只能有一个 `Database`（redb 5.0 第二次 `create` 会报
   `Database already open`），所以 `hub::db::open` 按路径缓存 `Arc<Database>`；
 - **跨进程**：由 redb 自己用文件锁协调，我们不管；
-- 四张表：`board`（key → JSON）、`announce`（自增序号 → JSON）、`cursor`（`<agent>:<feed>` → 序号）、
-  `meta`（`announce_seq`）。
+- 两张表：`board`（key → JSON，含 `seq`）、`meta`（`board_seq`，序号来源）。
+  老库里可能还留着 `announce` / `cursor`（那个工具已删）：不读不写，redb 不会因此报错。
 
 ## 3. 三个工具的参数
 
 ```jsonc
 // board
 {"action":"put","key":"fixtures.no-network","value":"所有 HTTP 必须 mock","tags":["fixtures"]}
-{"action":"get","key":"fixtures.no-network"}
-{"action":"list","tags":["fixtures"]}
+// → ok: fixtures.no-network (#7)
 
-// announce
-{"action":"post","topic":"env","text":"pytest-asyncio 要加 marker"}
-{"action":"read","topics":["env"]}          // 只取订阅的话题
+{"action":"get","key":"fixtures.no-network"}
+{"action":"list","tags":["fixtures"]}          // 现在的事实
+
+{"action":"list","since":7}                    // 变了什么（#7 之后的写入/改动）
+// → [2 条新条目 · 现在到 #9]
+//    env.pytest — …  (by t-0003)
+//    fixtures.no-network — …  (by lead)
 
 // mail
 {"action":"send","to":"t-0013","text":"别改 tests，只补边界"}
@@ -66,12 +74,12 @@ pie "..." --tools "core,board,task"          # 逐个点名
 | 项 | 上限 | 为什么 |
 | --- | --- | --- |
 | `board` value | 4 KiB | 黑板是“事实”，不是仓库：长内容写文件，板上放路径 |
-| `announce` 一次回 | 5 条 / 400 字 | 公告是推给人的，合并成一句（邮件列表的 digest） |
+| `board` `list` 一次回 | 50 条 | 再多就只报总数（列表是索引，不是全文） |
 | `mail` 正文 | 2 KiB | 留足 JSON 转义余量后仍 < 4 KiB ⇒ `O_APPEND` 单次写入是原子的 |
 | `mail` 的 `hops` | 字段预留（默认 0） | 将来防“互相通知”风暴 |
 
-`announce` 的 cursor 按 **feed** 推进（不按 topic）：公告是“新消息”，订阅前的历史不重放；
-要完整事实用 `board`。
+`list since=` 的水位由**调用方自己记**（`put` 会回 `#seq`，`list since=` 的首行给新水位）——
+pie 不替你存“读到哪了”，因为那属于调度层的账（一个 agent 一个 cursor，或编排层一份全局的）。
 
 ## 4.1 读端：`drain_inbox` 怎么消费这个文件
 

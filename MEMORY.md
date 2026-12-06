@@ -30,15 +30,21 @@
   **TUI 那一半也跟着走**（2026-12-02）：`Tab::Repl` 变体 / `src/tui/repl.rs`（画布）/ `/repl` /
   `pick_terminal_protocol` / `ratatui-image` 依赖全在 `repl` 里 —— 没开这个 feature 时 `Tab::ALL`
   只有对话一档（状态栏就一个 `c`），画布的键/滚轮/滚动条分支也一起消失。
-- **`hub` 三件（2026-12-05）**：`board`（共享事实，pull）/ `announce`（公告，topic + cursor）/ `mail`
-  （点对点，写目标会话的 `inbox.jsonl`）。存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
+- **`hub` 三件（2026-12-05）**：`board`（共享事实，pull，每条带单调 `seq`）/ `mail`
+  （点对点，写目标会话的 `inbox.jsonl`）/ `task`（见下一条）。
+  ⚠ **原来的 `announce` 已删**（2026-12-05）：append-only + 每 agent cursor，但**没有任何消费者**
+  （pull 却要求 agent 记得读），而且它折叠时那句“用 board 取完整事实”是假的（折叠的条目不在 board）。
+  「变了什么」现在由 `board list since=<上次的 seq>` 回答（upsert 也算变化）；「某个 agent
+  发生过什么」由它自己的 `session.jsonl` 回答。**判据：没有消费者的原语是负债。**
+  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
   存储依赖），库文件 `<cwd>/.pie/hub.db`，进程内按路径缓存 `Arc<Database>`（redb 5.0 同进程二次
   `create` 会报 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
   设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
   `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以 `mail` 是闭环的。
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
-  白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
+  白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具；
+  `list since=` 的**水位由调用方自己记**（`put` 回 `#seq`、`list since=` 首行给新水位）。
   **TUI 命令**（`/task`，不花模型调用）：无参列全部（`id/state/time/src/what`）/ `info <id>` 详情 / `follow <id>`（内建视图，
   tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，`Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
   `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用

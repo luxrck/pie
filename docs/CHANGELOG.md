@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（删掉 `announce`：黑板加 `seq` 就够，事件流没有消费者）
+
+`hub` 曾经是四件：`board` / `announce` / `mail` / `task`。`announce` 是 append-only 的事件流
+（自增序号 + 每 agent 一个 `cursor`），设计上抄“邮件列表的 digest”。问题是：
+
+- **没有任何消费者**：它和 `board` 一样是 pull 的，agent 不记得去读就永远看不到；
+- 它折叠时那句「还有 N 条（用 board 取完整事实）」**是假的** —— 折叠的条目只在 `announce`
+  表里，而工具没有回看它们的路径（表从此只增不减，等于付了存储费却没人能读）；
+- 工具面上多一个和 `board` / `mail` 长得很像的东西，模型每次要选。
+
+于是按“**没有消费者的原语是负债**”砍掉它，把它的唯一不可替代能力（“我漏了什么”）搬进 `board`：
+
+- 每条写入（**含 upsert 同 key**）从 `meta['board_seq']` 取一个单调 `seq`，存进条目 JSON；
+- `put` 回 `ok: <key> (#7)`；`list since=<上次的 seq>` 只回比它更新的条目，首行给新水位
+  `[2 条新条目 · 现在到 #9]`，追上了就说「没有比 #7 更新的条目」；
+- **水位由调用方自己记**（pie 不替你存“读到哪了”：一个 agent 一个游标，或编排层一份全局的，
+  那属于调度层的账）；
+- `db.rs` 只剩两张表（`board` / `meta`）；老库里的 `announce` / `cursor` 表不读不写。
+
+`hub` 组因此从四件变三件（`board` / `mail` / `task`），`--tools "core,hub"` 从八个变七个。
+
+测试：删 `announce_reads_only_new_and_advances_cursor`，加
+`board_list_since_reports_what_changed`（写入序号 / `since` 过滤 / 追上后的提示 / upsert 也算变化）；
+`tools_from_spec_selects_and_restricts` 的 `hub` 与 `core,hub` 断言跟着改。
+
+验证：`cargo test --lib` **583 全绿**；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`wait` / `status` 对齐：同一份内容，一个等一个不等）
 
 没有把两个 action 合并（阻塞与不阻塞是两种保证；而且 `timeout_seconds = 0` 在本仓库是

@@ -2,26 +2,27 @@
 //!
 //! | 工具 | 语义 | 方向 | 谁消费 |
 //! | --- | --- | --- | --- |
-//! | [`board`] | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖 | **pull** | agent 主动 `get` / `list` |
-//! | [`announce`] | 公告（append，topic 过滤，cursor 推进） | push（合并成一句） | agent 主动 `read` |
-//! | [`mail`] | 点对点指令，追加到目标会话的 `inbox.jsonl` | push | pie 的 `drain_inbox`（回合边界） |
+//! | [`board`] | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖，每条带单调 `seq` | **pull** | agent 主动 `get` / `list` / `list since=` |
+//! | [`mail`] | 点对点指令，追加到目标会话的 `inbox.jsonl` | **push** | pie 的 `drain_inbox`（回合边界） |
 //! | [`task`] | 派生一个 subagent（独立 `pie` 子进程）并管理它 | — | 父 agent 用 `list` / `status` / `wait` |
 //!
-//! 一条纪律：**推的要少而准（announce/mail 有上限），拉的可以大（board）**。广播式聊天室是
+//! 一条纪律：**推的要点对点且小（mail 单条 ≤ 2 KiB），拉的可以大（board）**。广播式聊天室是
 //! 反模式 —— 它会把每个 agent 的上下文灌满，还让产出互相趋同。
 //!
-//! 存储（前三件）见 [`db`]：redb（纯 Rust，零 C 依赖，多进程访问），库文件默认 `<cwd>/.pie/hub.db`。
+//! “**变了什么**”用 `board list since=<上次的 seq>`，不需要单独的事件流（原来的 `announce`
+//! 就是那张表，它没有任何消费者；而“某个 agent 发生过什么”本来就在它自己的
+//! `session.jsonl` 里）。
+//!
+//! 存储（前两件）见 [`db`]：redb（纯 Rust，零 C 依赖，多进程访问），库文件默认 `<cwd>/.pie/hub.db`。
 //! `task` 不用那个库：它管的是**进程**（子会话自己落盘）。
 //!
-//! **整组装卸**：`--tools "hub"` 一次四个（组名，与 `core` 同形）；也可以逐个点名。
+//! **整组装卸**：`--tools "hub"` 一次三个（组名，与 `core` 同形）；也可以逐个点名。
 
-pub mod announce;
 pub mod board;
 pub mod db;
 pub mod mail;
 pub mod task;
 
-pub use announce::Announce;
 pub use board::Board;
 pub use mail::Mail;
 pub use task::Task;
@@ -65,6 +66,7 @@ mod tests {
             value: None,
             tags: None,
             prefix: None,
+            since: None,
             _db: None,
         }
     }
@@ -145,6 +147,80 @@ mod tests {
         );
     }
 
+    /// `list since=` = “**变了什么**”：只回比那个号更新的条目，并带上新水位。
+    ///
+    /// 这就是原来 `announce`（append-only 事件流）想干的事，只是不必存第二张表：
+    /// 黑板每条写入都有单调 `seq`，**upsert 也算一次变化**（同一个键改值也要能被看见）。
+    #[tokio::test]
+    async fn board_list_since_reports_what_changed() {
+        let dir = tmp("board-since");
+        let a = ctx(&dir, "a");
+
+        let mut put = board("put");
+        put.key = Some("env.python".into());
+        put.value = Some("3.12".into());
+        let out = put.call(a.clone()).await.unwrap();
+        assert!(
+            out.body.content.contains("#1"),
+            "写回序号：{}",
+            out.body.content
+        );
+
+        let mut put2 = board("put");
+        put2.key = Some("status.t-1".into());
+        put2.value = Some("running".into());
+        put2.call(a.clone()).await.unwrap();
+
+        // 只看 #1 之后：只该回 status.t-1，首行是水位
+        let mut list = board("list");
+        list.since = Some(1);
+        let out = list.call(a.clone()).await.unwrap();
+        assert!(
+            out.body.content.contains("status.t-1"),
+            "{}",
+            out.body.content
+        );
+        assert!(
+            !out.body.content.contains("env.python"),
+            "没变的不该出现：{}",
+            out.body.content
+        );
+        assert!(
+            out.body.content.contains("现在到 #2"),
+            "{}",
+            out.body.content
+        );
+
+        // 追上之后：明确说“没有更新的”，而不是回一句“黑板是空的”
+        let mut list = board("list");
+        list.since = Some(2);
+        let out = list.call(a.clone()).await.unwrap();
+        assert!(
+            out.body.content.contains("没有比 #2 更新的"),
+            "{}",
+            out.body.content
+        );
+
+        // upsert 同一个键 = 一次新变化（#3）
+        let mut put3 = board("put");
+        put3.key = Some("env.python".into());
+        put3.value = Some("3.13".into());
+        put3.call(a.clone()).await.unwrap();
+        let mut list = board("list");
+        list.since = Some(2);
+        let out = list.call(a.clone()).await.unwrap();
+        assert!(
+            out.body.content.contains("env.python"),
+            "{}",
+            out.body.content
+        );
+        assert!(
+            out.body.content.contains("现在到 #3"),
+            "{}",
+            out.body.content
+        );
+    }
+
     /// 两个署名不同的 agent 各写一条：谁都不该丢（redb 的写事务串行化 + upsert 一条事务）。
     #[tokio::test]
     async fn two_writers_do_not_lose_updates() {
@@ -193,56 +269,6 @@ mod tests {
         for key in ["k.1", "k.2", "k.3"] {
             assert!(t.get(key).unwrap().is_some(), "{key} 丢了");
         }
-    }
-
-    #[tokio::test]
-    async fn announce_reads_only_new_and_advances_cursor() {
-        let dir = tmp("announce");
-        let poster = ctx(&dir, "poster");
-        let reader = ctx(&dir, "reader");
-
-        let post = |topic: &str, text: &str| Announce {
-            action: "post".into(),
-            topic: Some(topic.into()),
-            text: Some(text.into()),
-            topics: None,
-            _db: None,
-        };
-        post("env", "pytest-asyncio 要加 marker")
-            .call(poster.clone())
-            .await
-            .unwrap();
-        post("fixtures", "所有 HTTP 必须 mock")
-            .call(poster.clone())
-            .await
-            .unwrap();
-
-        let read = || Announce {
-            action: "read".into(),
-            topic: None,
-            text: None,
-            topics: Some(vec!["env".into()]),
-            _db: None,
-        };
-        let out = read().call(reader.clone()).await.unwrap();
-        assert!(
-            out.body.content.contains("pytest-asyncio"),
-            "{}",
-            out.body.content
-        );
-        assert!(
-            !out.body.content.contains("HTTP"),
-            "topic 过滤没生效：{}",
-            out.body.content
-        );
-
-        // cursor 已推进 → 第二次没有新公告
-        let out = read().call(reader.clone()).await.unwrap();
-        assert!(
-            out.body.content.contains("没有新公告"),
-            "{}",
-            out.body.content
-        );
     }
 
     #[tokio::test]
