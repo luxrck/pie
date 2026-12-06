@@ -3351,10 +3351,24 @@ impl Session {
             crate::log::warn(format!("会话落盘失败（runtime 记录跳过）: {e}"));
             return None;
         }
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "pid": std::process::id(),
             "started": crate::config::now().as_millis() as u64,
         });
+        // `task spawn` 通过环境变量把"谁派的、用什么工具、什么模式"传下来 —— 让**子进程自己**
+        // 把这些写进账本（父不写子目录，单一真相）。
+        for (key, env) in [
+            ("prompt", "PIE_TASK_PROMPT"),
+            ("tools", "PIE_TASK_TOOLS"),
+            ("mode", "PIE_TASK_MODE"),
+        ] {
+            if let Ok(v) = std::env::var(env)
+                && !v.is_empty()
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert(key.to_string(), serde_json::Value::String(v));
+            }
+        }
         self.log_append(crate::entry::Entry::Custom {
             base: crate::entry::Base::new("", None),
             custom_type: "runtime".to_string(),
@@ -3387,19 +3401,28 @@ impl Session {
     /// 只消费**以 `\n` 结尾**的完整行：写方 `O_APPEND` 的单次写入是原子的，但读方可能正好
     /// 赶在一次写的中途（跨进程没有锁）—— 半行留着下次再读。
     fn drain_inbox_file(&mut self) {
+        for m in self.pull_inbox_file() {
+            self.push_message(m);
+        }
+    }
+
+    /// 读 `inbox.jsonl` 的增量并**返回**消息（不推进历史）——
+    /// `drain_inbox` 与常驻模式的 [`Session::next_inbox`] 共用这一份解析。
+    fn pull_inbox_file(&mut self) -> Vec<Message> {
+        let mut out: Vec<Message> = Vec::new();
         if !self.durable || !self.path.is_dir() {
-            return; // 临时会话 / 目录还没建：跨进程那条路不适用
+            return out; // 临时会话 / 目录还没建：跨进程那条路不适用
         }
         let inbox = self.path.join("inbox.jsonl");
         // 防御：一条投递 ≤ 2 KiB（`mail` 的上限），这里再兜一层，别让一个坏文件吃光内存。
         const MAX_BYTES: u64 = 1024 * 1024;
         let Ok(mut f) = std::fs::File::open(&inbox) else {
-            return; // 没人给你发过东西
+            return out; // 没人给你发过东西
         };
         let mut bytes = Vec::new();
         use std::io::Read as _;
         if (&mut f).take(MAX_BYTES).read_to_end(&mut bytes).is_err() {
-            return;
+            return out;
         }
         let pos_file = self.path.join("inbox.pos");
         let pos: u64 = std::fs::read_to_string(&pos_file)
@@ -3414,7 +3437,7 @@ impl Session {
         };
         let tail = &bytes[start..];
         let Some(end) = tail.iter().rposition(|b| *b == b'\n') else {
-            return; // 一行完整的都没有
+            return out; // 一行完整的都没有
         };
         let complete = &tail[..=end];
         for seg in complete.split_inclusive(|b| *b == b'\n') {
@@ -3442,15 +3465,46 @@ impl Session {
                 session: from.to_string(),
                 name: None,
             });
-            self.push_message(m);
+            out.push(m);
         }
-        // 消息已经进了历史才推进 pos：写失败宁可下次重复消费，也不能丢。
+        // 消息已经进了历史（或交给调用方）才推进 pos：写失败宁可下次重复消费，也不能丢。
         let consumed = start + complete.len();
         if let Err(e) = std::fs::write(&pos_file, consumed.to_string()) {
             crate::log::warn(format!(
                 "[inbox] 记不住消费位置 {}: {e}",
                 pos_file.display()
             ));
+        }
+        out
+    }
+
+    /// **常驻模式**用：等下一批投递（内存队列 + `inbox.jsonl`），最多等 `timeout`。
+    ///
+    /// 返回拼好的文本（多条用空行连）；超时 / 取消 → `None`。**不**推进历史
+    /// （调用方把它当成新一轮的输入交给 `aturn`）。
+    pub async fn next_inbox(&mut self, timeout: std::time::Duration) -> Option<String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut msgs: Vec<Message> = Vec::new();
+            for msg in self.inbox.drain() {
+                for mut m in msg.messages {
+                    m.source = Some(msg.from.clone());
+                    msgs.push(m);
+                }
+            }
+            msgs.extend(self.pull_inbox_file());
+            if !msgs.is_empty() {
+                return Some(
+                    msgs.iter()
+                        .map(|m| m.content_text())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                );
+            }
+            if self.cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
@@ -3823,6 +3877,30 @@ mod tests {
         assert!(probe.try_lock_shared().is_ok(), "租约 drop 后锁该释放");
     }
 
+    /// `task spawn` 通过环境变量把 prompt / tools / mode 传下来，账本要照收
+    /// （父不写子目录：子进程自己写自己的账本）。
+    #[test]
+    fn announce_running_records_task_metadata_from_env() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("runtime-env");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        crate::config::set_env("PIE_TASK_PROMPT", "整理今天的论文");
+        crate::config::set_env("PIE_TASK_TOOLS", "core,mail");
+        crate::config::set_env("PIE_TASK_MODE", "resident");
+        let _lease = s.announce_running().expect("该拿到租约");
+        crate::config::unset_env("PIE_TASK_PROMPT");
+        crate::config::unset_env("PIE_TASK_TOOLS");
+        crate::config::unset_env("PIE_TASK_MODE");
+
+        let raw = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
+        assert!(raw.contains("\"prompt\":\"整理今天的论文\""), "{raw}");
+        assert!(raw.contains("\"tools\":\"core,mail\""), "{raw}");
+        assert!(raw.contains("\"mode\":\"resident\""), "{raw}");
+    }
+
     /// 第二个 `announce_running`（同一会话、另一个进程的视角）拿不到锁时**不写**第二条
     /// runtime —— 两条互相矛盾的 pid 记录比没有更糟。
     #[test]
@@ -3889,6 +3967,39 @@ mod tests {
         let before = s.messages.len();
         s.drain_inbox();
         assert_eq!(s.messages.len(), before, "pos 已推进，不该重复消费");
+    }
+
+    /// **常驻模式**的入口：`next_inbox` 只**返回**投递的文本（不推进历史 —— 它的调用方
+    /// 把这段当成新一轮的**输入**交给 `aturn`）；空邮箱超时返回 `None`。
+    #[tokio::test]
+    async fn next_inbox_returns_text_without_touching_history() {
+        let dir = tmp("next-inbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        std::fs::create_dir_all(&s.path).unwrap();
+
+        // 空邮箱：超时（这里给 1ms）→ None，不能卡住
+        let none = s.next_inbox(std::time::Duration::from_millis(1)).await;
+        assert!(none.is_none(), "空邮箱不该返回消息：{none:?}");
+
+        // 投两行 → 一次拿回两句（用空行连），且**不**进 messages
+        std::fs::write(
+            s.path.join("inbox.jsonl"),
+            "{\"from\":\"agent-a\",\"text\":\"第一句\"}\n{\"from\":\"agent-b\",\"text\":\"第二句\"}\n",
+        )
+        .unwrap();
+        let before = s.messages.len();
+        let got = s.next_inbox(std::time::Duration::from_secs(2)).await;
+        assert_eq!(got.as_deref(), Some("第一句\n\n第二句"));
+        assert_eq!(
+            s.messages.len(),
+            before,
+            "常驻模式的输入由调用方交给 aturn，不直接入历史"
+        );
+
+        // pos 推进了 → 再等也不会重复拿到
+        let again = s.next_inbox(std::time::Duration::from_millis(1)).await;
+        assert!(again.is_none(), "已消费过的不能重复返回：{again:?}");
     }
 
     /// **端到端**：`mail` 工具投递的那一行，正好能被 `drain_inbox_file` 读回来

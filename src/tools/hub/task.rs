@@ -6,11 +6,20 @@
 //!
 //! | action | 干什么 |
 //! | --- | --- |
-//! | `spawn` | 起一个 `pie -p <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
-//! | `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
+//! | `spawn` | 起一个 `pie <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
+//! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要 |
 //! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+//! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
 //! | `wait` | 等一个 task 结束（默认**不限时**），返回它的答案与用量 |
 //! | `cancel` | 杀掉它的进程组（`killpg`） |
+//!
+//! 两种生命周期（`mode`）：
+//!
+//! - `once`（默认）：跑完就退出 → `wait` 拿结果。
+//! - `resident`：跑完首轮**不退出**，继续等 `inbox` 消息（`pie --resident`）。谁都能递：
+//!   父 agent 的 `task send` / `mail` / 你在 TUI 里 `/task send` / 外部脚本往
+//!   `<会话目录>/inbox.jsonl` 追加一行。它的**每一轮回答都落在 `session.jsonl`**，
+//!   订阅方用 `/task follow`（或 tail）看 —— 所以 `wait` 对它没有意义（直接报错）。
 //!
 //! 子进程的会话目录默认在 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状），
 //! 所以那个 task 事后可以 `pie -r <目录>` 接管。
@@ -33,9 +42,12 @@ use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
+/// 列表里任务描述列最多几个字符（`/task` 一行要装下 id / state / time / src）。
+const WHAT_MAX: usize = 48;
+
 #[derive(Deserialize, JsonSchema)]
 pub struct Task {
-    /// `spawn` / `list` / `wait` / `cancel`
+    /// `spawn` / `list` / `status` / `send` / `wait` / `cancel`
     pub action: String,
     /// `spawn`：交给 subagent 的任务描述（它自己会跑完整回合）
     #[serde(default)]
@@ -49,9 +61,16 @@ pub struct Task {
     /// `spawn`：工作根（`-w`），默认继承父进程
     #[serde(default)]
     pub workspace: Option<String>,
-    /// `status` / `wait` / `cancel` 的目标 id
+    /// `status` / `wait` / `cancel` / `send` 的目标 id
     #[serde(default)]
     pub id: Option<String>,
+    /// `send`：要递给它的话（会变成它历史里的一条 user 消息）
+    #[serde(default)]
+    pub text: Option<String>,
+    /// `spawn`：`once`（默认，跑完退出）/ `resident`（常驻，等 `inbox` 消息，
+    /// **不会自己结束** → 对它用 `wait` 会直接报错；看进度/结果用 `status` / `follow`）
+    #[serde(default)]
+    pub mode: Option<String>,
     /// `wait` 的上限（秒）。**不给 = 一直等**（task 本来就是长活）；`0` 同义
     /// （与仓库里 `timeout_seconds` 的全局约定一致：`0` = 不限时）。
     #[serde(default)]
@@ -94,6 +113,10 @@ struct Handle {
     session_dir: PathBuf,
     pid: u32,
     started: Instant,
+    /// `once` / `resident`（决定 `wait` 能不能用）。
+    mode: String,
+    /// 任务描述的一行摘要 —— 列表里靠它认出"这个 subagent 是干嘛的"。
+    what: String,
     state: Arc<Mutex<State>>,
 }
 
@@ -154,9 +177,12 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
 
 /// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
 /// TUI 用它把 running 那几行点亮，工具用 [`snapshot`]（纯文本）。
+///
+/// 五列：`id / state / time / src / what`。最后一列是任务描述的一行摘要——
+/// 派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"有用得多。
 pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)> {
-    // (id, state, 秒, src)
-    let mut rows: Vec<(String, String, u64, &'static str)> = Vec::new();
+    // (id, state, 秒, src, 描述)
+    let mut rows: Vec<(String, String, u64, &'static str, String)> = Vec::new();
     {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         for h in map.values() {
@@ -166,6 +192,7 @@ pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)>
                 state.label().to_string(),
                 h.started.elapsed().as_secs(),
                 "mem",
+                one_liner(&h.what, WHAT_MAX),
             ));
         }
     }
@@ -180,6 +207,7 @@ pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)>
             if alive { "running" } else { "ended" }.to_string(),
             secs,
             "disk",
+            one_liner(&f.what, WHAT_MAX),
         ));
     }
     if rows.is_empty() {
@@ -192,19 +220,23 @@ pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)>
         .unwrap_or(2)
         .max(2);
     let mut out: Vec<(String, u8)> = vec![(
-        format!("{:<id_w$}  {:<7}  {:>6}  {}", "id", "state", "time", "src"),
+        format!(
+            "{:<id_w$}  {:<7}  {:>6}  {:<4}  {}",
+            "id", "state", "time", "src", "what"
+        ),
         1, // 表头 dim
     )];
-    for (id, state, secs, src) in rows {
+    for (id, state, secs, src, what) in rows {
         // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
         let style = u8::from(state == "running") * 2;
         out.push((
             format!(
-                "{:<id_w$}  {:<7}  {:>6}  {}",
+                "{:<id_w$}  {:<7}  {:>6}  {:<4}  {}",
                 id,
                 state,
                 fmt_secs(secs),
-                src
+                src,
+                what
             ),
             style,
         ));
@@ -265,6 +297,8 @@ pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String
         tools: None,
         workspace: None,
         id: Some(id.to_string()),
+        text: None,
+        mode: None,
         timeout_seconds: None,
         _pie: None,
         _children: None,
@@ -275,7 +309,7 @@ pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String
     }
 }
 
-/// 同上，单个 task 的详情（轨迹尾巴）；找不到 → `None`。
+/// 同上，单个 task 的详情（任务描述 + 轨迹尾巴）；找不到 → `None`。
 pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String> {
     let live = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,26 +318,35 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
                 h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 h.started.elapsed().as_secs(),
                 h.session_dir.clone(),
+                h.mode.clone(),
+                h.what.clone(),
             )
         })
     };
-    if let Some((state, secs, dir)) = live {
+    if let Some((state, secs, dir, mode, what)) = live {
         let mut out = format!(
-            "{id}  {}  {}  → {}\n",
+            "{id}  {}  {}  {mode}  → {}\n",
             state.label(),
             fmt_secs(secs),
             dir.display()
         );
+        if !what.trim().is_empty() {
+            out.push_str(&format!("任务：{}\n", one_liner(&what, 200)));
+        }
         out.push_str(&progress_of(&dir));
         return Some(out);
     }
     let f = scan(children).into_iter().find(|f| f.name == id)?;
     let mut out = format!(
-        "{id}  {}  {}  → {}  （从磁盘恢复）\n",
+        "{id}  {}  {}  {}  → {}  （从磁盘恢复）\n",
         if f.alive() { "running" } else { "ended" },
         fmt_secs(f.elapsed_secs()),
+        f.mode,
         f.session_dir.display()
     );
+    if !f.what.trim().is_empty() {
+        out.push_str(&format!("任务：{}\n", one_liner(&f.what, 200)));
+    }
     out.push_str(&progress_of(&f.session_dir));
     Some(out)
 }
@@ -316,10 +359,11 @@ impl Tool for Task {
             "spawn" => spawn(self, &ctx, &tasks, &children).await,
             "list" => Ok(list(&tasks, &children)),
             "status" => status(self, &tasks, &children),
+            "send" => send(self, &ctx, &tasks, &children),
             "wait" => wait(self, &tasks, &children).await,
             "cancel" => cancel(self, &tasks, &children),
             other => Ok(ToolOutput::failure(format!(
-                "未知 action {other:?}（spawn / list / status / wait / cancel）"
+                "未知 action {other:?}（spawn / list / status / send / wait / cancel）"
             ))),
         }
     }
@@ -331,6 +375,10 @@ struct Found {
     session_dir: PathBuf,
     pid: u32,
     started_ms: u64,
+    /// `once` / `resident`（老记录没这个键 → `once`）。
+    mode: String,
+    /// 任务描述的一行摘要（老记录没这个键 → 空）。
+    what: String,
 }
 
 impl Found {
@@ -354,8 +402,18 @@ fn alive(dir: &Path) -> bool {
     matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
 }
 
-/// 读 `custom{runtime}`（pid / started）：子进程启动时写的，是恢复的唯一抓手。
-fn runtime_of(dir: &Path) -> Option<(u32, u64)> {
+/// `custom{runtime}` 里记的东西：子进程启动时自己写的，是恢复的唯一抓手。
+struct Runtime {
+    pid: u32,
+    started_ms: u64,
+    /// `once` / `resident`（老记录没这个键 → `once`）。
+    mode: String,
+    /// 任务描述（store 完整，展示时截断）。
+    what: String,
+}
+
+/// 读 `custom{runtime}`（pid / started / mode / prompt）。
+fn runtime_of(dir: &Path) -> Option<Runtime> {
     let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
     for line in text.lines().rev() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -369,10 +427,32 @@ fn runtime_of(dir: &Path) -> Option<(u32, u64)> {
         }
         let data = v.get("data")?;
         let pid = data.get("pid")?.as_u64()? as u32;
-        let started = data.get("started").and_then(Value::as_u64).unwrap_or(0);
-        return Some((pid, started));
+        return Some(Runtime {
+            pid,
+            started_ms: data.get("started").and_then(Value::as_u64).unwrap_or(0),
+            mode: data
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("once")
+                .to_string(),
+            what: data
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
     }
     None
+}
+
+/// 一行摘要：压掉换行与连续空白，超长截到 `max` 个字符（按字符边界，中文不会切坏）。
+fn one_liner(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
 }
 
 /// 扫 `children/*/`：每个带 `custom{runtime}` 的子会话目录都是一条 task。
@@ -386,14 +466,16 @@ fn scan(children: &Path) -> Vec<Found> {
         if !dir.is_dir() {
             continue;
         }
-        let Some((pid, started_ms)) = runtime_of(&dir) else {
+        let Some(rt) = runtime_of(&dir) else {
             continue;
         };
         out.push(Found {
             name: e.file_name().to_string_lossy().into_owned(),
             session_dir: dir,
-            pid,
-            started_ms,
+            pid: rt.pid,
+            started_ms: rt.started_ms,
+            mode: rt.mode,
+            what: rt.what,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -445,6 +527,7 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
         task.name.as_deref(),
         task.tools.as_deref(),
         task.workspace.as_deref(),
+        task.mode.as_deref(),
         task._pie.as_deref(),
         tasks,
         children,
@@ -465,10 +548,15 @@ pub(crate) fn spawn_now(
     name: Option<&str>,
     tools: Option<&str>,
     workspace: Option<&str>,
+    mode: Option<&str>,
     pie: Option<&str>,
     tasks: &Arc<Tasks>,
     children: &Path,
 ) -> Result<String, String> {
+    let mode = mode.unwrap_or("once").to_string();
+    if mode != "once" && mode != "resident" {
+        return Err(format!("mode 只能是 once / resident（收到 {mode:?}）"));
+    }
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| tasks.next_name());
@@ -513,6 +601,15 @@ pub(crate) fn spawn_now(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if mode == "resident" {
+        cmd.arg("--resident");
+    }
+    // 让子进程自己把这几样写进它的账本（`custom{runtime}`）—— 父不写子目录。
+    cmd.env("PIE_TASK_PROMPT", prompt)
+        .env("PIE_TASK_MODE", &mode);
+    if let Some(tools) = tools {
+        cmd.env("PIE_TASK_TOOLS", tools);
+    }
     if let Some(tools) = tools {
         cmd.arg("--tools").arg(tools);
     }
@@ -573,11 +670,23 @@ pub(crate) fn spawn_now(
             session_dir: dir.clone(),
             pid,
             started: Instant::now(),
+            mode: mode.clone(),
+            what: prompt.to_string(),
             state,
         },
     );
+    let hint = if mode == "resident" {
+        format!(
+            "常驻（等 inbox）：递话 `task send id={id} text=…`；看轨迹 `task status id={id}`；停 `task cancel id={id}`\n\
+             注：它**不会自己退出**，`wait` 等不到结束"
+        )
+    } else {
+        format!(
+            "看进度 `task status id={id}`；收结果 `task wait id={id}`；递话 `task send id={id} text=…`"
+        )
+    };
     Ok(format!(
-        "{id} started（pid {pid}）→ {}\n看进度 `task status id={id}`；收结果 `task wait id={id}`；递话 `mail to={id}`",
+        "{id} started（pid {pid}, {mode}）→ {}\n{hint}",
         dir.display()
     ))
 }
@@ -712,6 +821,40 @@ fn progress_of(dir: &Path) -> String {
     }
 }
 
+/// `send`：往目标 task 的 `inbox.jsonl` 递一句话（它在**下一个回合边界**收到，
+/// 变成一条带 `source` 的 user 消息）。
+fn send(task: Task, ctx: &Ctx, tasks: &Tasks, children: &Path) -> ToolResult {
+    let (Some(id), Some(text)) = (task.id, task.text) else {
+        return Ok(ToolOutput::failure("send 需要 id + text"));
+    };
+    let from = if ctx.session.id.is_empty() {
+        "agent".to_string()
+    } else {
+        ctx.session.id.clone()
+    };
+    match send_to(&id, &text, &from, tasks, children) {
+        Ok(text) => Ok(ToolOutput::text(text)),
+        Err(e) => Ok(ToolOutput::failure(e)),
+    }
+}
+
+/// **TUI 用的入口**：`/task send <id> <text>`。
+pub(crate) fn send_to(
+    id: &str,
+    text: &str,
+    from: &str,
+    tasks: &Tasks,
+    children: &Path,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("要递的话不能是空的".to_string());
+    }
+    let dir = dir_of(tasks, children, id).ok_or_else(|| format!("没有这个 task: {id}"))?;
+    crate::inbox::deliver_to_file(&dir, from, &[crate::llm::Message::user(text)])
+        .map_err(|e| e.to_string())?;
+    Ok(format!("queued → {id}（下一个回合边界生效）"))
+}
+
 async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("wait 需要 id"));
@@ -727,9 +870,15 @@ async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     // 句柄在手上：等它的 state 变 finished。
     let live_state = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&id).map(|h| Arc::clone(&h.state))
+        map.get(&id).map(|h| (Arc::clone(&h.state), h.mode.clone()))
     };
-    if let Some(state) = live_state {
+    if let Some((state, mode)) = live_state {
+        if mode == "resident" {
+            return Ok(ToolOutput::failure(format!(
+                "{id} 是常驻 agent（mode=resident）：它**不会自己退出**，`wait` 等不到结束。\
+                 看进度用 `status` / `follow`，要停用 `cancel`"
+            )));
+        }
         loop {
             let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if current.finished() {
@@ -746,6 +895,12 @@ async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
+    if f.mode == "resident" {
+        return Ok(ToolOutput::failure(format!(
+            "{id} 是常驻 agent（mode=resident）：它不会自己退出，`wait` 等不到结束。\
+             看进度用 `status` / `follow`，要停用 `cancel`"
+        )));
+    }
     loop {
         if !f.alive() {
             return Ok(match result_of(&f.session_dir) {
@@ -886,6 +1041,8 @@ mod tests {
             workspace: None,
             id: None,
             timeout_seconds: None,
+            text: None,
+            mode: None,
             _pie: Some(pie.to_string()),
             _children: None,
         }
@@ -901,6 +1058,8 @@ mod tests {
             workspace: None,
             id: None,
             timeout_seconds: None,
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -908,12 +1067,29 @@ mod tests {
 
     /// 手写一个"子会话目录"：`custom{runtime}`（pid）+ 一条 assistant + 空的 `.running`。
     fn fake_child(children: &Path, name: &str, pid: u32, answer: &str) {
+        fake_child_mode(children, name, pid, answer, "once");
+    }
+
+    /// 同上，`mode` 可指定（`resident` 用来测 `wait` 的拒绝）。
+    fn fake_child_mode(children: &Path, name: &str, pid: u32, answer: &str, mode: &str) {
+        fake_child_full(children, name, pid, answer, mode, "干活");
+    }
+
+    /// 同上，连 `prompt`（列表里那列 `what` 的来源）也指定。
+    fn fake_child_full(
+        children: &Path,
+        name: &str,
+        pid: u32,
+        answer: &str,
+        mode: &str,
+        prompt: &str,
+    ) {
         let d = children.join(name);
         std::fs::create_dir_all(&d).unwrap();
         let rt = serde_json::json!({
             "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
             "custom_type": "runtime",
-            "data": {"pid": pid, "started": 1_700_000_000_000u64}
+            "data": {"pid": pid, "started": 1_700_000_000_000u64, "mode": mode, "prompt": prompt}
         });
         let msg = serde_json::json!({
             "type": "message", "id": "e3",
@@ -921,6 +1097,41 @@ mod tests {
         });
         std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
+    }
+
+    /// 列表最后一列是**任务摘要**：派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"
+    /// 有用得多。多行 prompt 压成一行（否则表格就被撑断了）。
+    #[tokio::test]
+    async fn list_shows_the_prompt_summary() {
+        let dir = tmp("what");
+        let children = dir.join("children");
+        fake_child_full(
+            &children,
+            "t-1",
+            999_999,
+            "…",
+            "once",
+            "把 t-0013 的测试补边界\n第二行不该换行",
+        );
+        let mut t = base_task("list");
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        let body = &out.body.content;
+        assert!(
+            body.contains("把 t-0013 的测试补边界 第二行不该换行"),
+            "{body}"
+        );
+        assert!(body.contains("what"), "表头该有 what 列：{body}");
+    }
+
+    /// 超长 prompt 在列表里被截到一列宽（末尾 `…`）——不能把整行撑爆。
+    #[test]
+    fn one_liner_truncates_on_char_boundaries() {
+        assert_eq!(one_liner("a\n b\t c", 40), "a b c");
+        let long = "整理".repeat(30);
+        let got = one_liner(&long, 8);
+        assert_eq!(got.chars().count(), 8);
+        assert!(got.ends_with('…'), "{got}");
     }
 
     /// **父进程重启过**：内存槽是空的，四个 action 都得能从 `children/*/` 恢复。
@@ -1002,6 +1213,29 @@ mod tests {
         );
     }
 
+    /// `mode=resident` 时命令里多一个 `--resident`。
+    #[tokio::test]
+    async fn resident_mode_adds_the_flag() {
+        let dir = tmp("argv-resident");
+        let argv_file = dir.join("argv.txt");
+        let pie = fake_pie(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
+        );
+        let c = ctx(&dir);
+        let mut t = spawn_task(&pie, "res");
+        t.mode = Some("resident".into());
+        t.call(c).await.unwrap();
+        for _ in 0..200 {
+            if argv_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        assert!(argv.lines().any(|l| l == "--resident"), "{argv}");
+    }
+
     /// 租约被持有 = 还在跑（判活只看 `.running` 的锁，不看 pid）。
     #[tokio::test]
     async fn a_held_lease_means_the_task_is_still_running() {
@@ -1026,6 +1260,44 @@ mod tests {
         t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
+    }
+
+    /// `mode=resident` 的 task **不会自己退出** —— `wait` 必须拒绝（否则永远等）。
+    #[tokio::test]
+    async fn wait_refuses_a_resident_agent() {
+        let dir = tmp("resident");
+        let children = dir.join("children");
+        fake_child_mode(&children, "r-1", 999_999, "…", "resident");
+        let mut t = base_task("wait");
+        t.id = Some("r-1".into());
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert_eq!(out.status, Status::Failed);
+        assert!(
+            out.body.content.contains("resident"),
+            "{}",
+            out.body.content
+        );
+        assert!(out.body.content.contains("follow"), "{}", out.body.content);
+    }
+
+    /// `send`：投到目标会话的 `inbox.jsonl`（读端是那个进程的 `drain_inbox_file`）。
+    #[tokio::test]
+    async fn send_appends_to_the_target_inbox() {
+        let dir = tmp("send");
+        let children = dir.join("children");
+        fake_child(&children, "t-1", 999_999, "…");
+        let tasks: Arc<Tasks> = Arc::new(Tasks::default());
+
+        let msg = send_to("t-1", "别改 tests", "lead", &tasks, &children).unwrap();
+        assert!(msg.contains("queued"), "{msg}");
+        let raw = std::fs::read_to_string(children.join("t-1").join("inbox.jsonl")).unwrap();
+        assert!(raw.contains("别改 tests"), "{raw}");
+        assert!(raw.contains("\"lead\""), "{raw}");
+
+        // 找不到 id / 空正文：明确报错，不 panic
+        assert!(send_to("nope", "x", "lead", &tasks, &children).is_err());
+        assert!(send_to("t-1", "  ", "lead", &tasks, &children).is_err());
     }
 
     /// 同名 spawn 直接报错（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的那个上）。
@@ -1078,6 +1350,8 @@ mod tests {
             workspace: None,
             id: Some("t-1".into()),
             timeout_seconds: Some(10),
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1103,6 +1377,8 @@ mod tests {
             workspace: None,
             id: None,
             timeout_seconds: None,
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1153,6 +1429,8 @@ mod tests {
             workspace: None,
             id: Some("long".into()),
             timeout_seconds: Some(1),
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1171,6 +1449,8 @@ mod tests {
             workspace: None,
             id: Some("long".into()),
             timeout_seconds: None,
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1192,6 +1472,8 @@ mod tests {
             workspace: None,
             id: Some("bad".into()),
             timeout_seconds: Some(10),
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1213,6 +1495,8 @@ mod tests {
             workspace: None,
             id: Some("nope".into()),
             timeout_seconds: Some(1),
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1243,6 +1527,8 @@ mod tests {
             workspace: None,
             id: Some("slow".into()),
             timeout_seconds: None,
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }
@@ -1263,6 +1549,8 @@ mod tests {
             workspace: None,
             id: Some("slow".into()),
             timeout_seconds: Some(10),
+            text: None,
+            mode: None,
             _pie: None,
             _children: None,
         }

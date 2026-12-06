@@ -108,6 +108,12 @@ struct Cli {
     #[arg(short = 's', long = "session")]
     session: Option<String>,
 
+    /// **常驻模式**：跑完首轮后**不退出**，继续等 `inbox` 消息（谁都能递：父 agent / `mail` /
+    /// 往 `<会话目录>/inbox.jsonl` 追加一行）。`task spawn mode=resident` 用它拉起。
+    /// 输出不进 stdout：每轮回答落在 `session.jsonl`（订阅者用 `/task follow` 或 tail 看）。
+    #[arg(long)]
+    resident: bool,
+
     /// 一次性模式的输出格式：`text` = 只输出答案（默认）；
     /// `json` = 一行 JSON：`answer/session/turns/usage`；`transcript` = 完整历史 JSON
     #[arg(long, value_name = "MODE", default_value = "text")]
@@ -217,6 +223,17 @@ fn init_tracing(cli: &Cli) {
         .try_init();
 }
 
+/// 常驻循环的下一步：拿到新消息就用它，**没有就清空**。
+///
+/// ⚠ 不能“超时就 `continue` 而留着 `input`”：那会把上一轮的 prompt 当成新输入再跑一遍，
+/// 变成一个每 200ms 烧一次模型的死循环（真踩过）。
+fn next_resident_input(current: &mut String, got: Option<String>) {
+    match got {
+        Some(text) => *current = text,
+        None => current.clear(),
+    }
+}
+
 async fn run(cli: Cli) -> i32 {
     // `--cwd` 已移除（2026-11-30）：cwd 就是进程 cwd（`$PWD`），由 shell 的 `cd` 决定；
     // 「在别的目录干活」拆成两件事 —— 项目根用 `-w`，数据根用 `PIE_HOME` / `-c`。
@@ -294,7 +311,7 @@ async fn run(cli: Cli) -> i32 {
             task = buf;
         }
     }
-    let session_mode = cli.resume || cli.session.is_some();
+    let session_mode = cli.resume || cli.session.is_some() || cli.resident;
 
     // 两个**按次**的执行旋钮（不在配置里）：
     // `--max-steps` / `--no-stream` 直接传给每个回合（含 TUI 里的回合）。
@@ -445,33 +462,54 @@ async fn run(cli: Cli) -> i32 {
             print_event(ev, mode);
             Ok(())
         });
-        let answer = match session
-            // `parallel_tools` 跟随配置（CLI 没有覆盖它的旗标）；`stream` 是**请求的属性**
-            //（思考深度用客户端/配置的、`response_format` = text，其余走默认）
-            .aturn(
-                &task,
-                max_steps,
-                None,
-                RequestOptions::default().with_stream(stream),
-            )
-            .await
-        {
-            Ok(answer) => answer,
-            Err(e) => {
-                eprintln!("\n{e}");
-                // 失败也把历史写回去：`aturn` 已经补了一条 `[请求失败] <错误>` 的 assistant，落盘
-                // 才留得住（否则这次提问连同失败原因一起消失，下次 resume 莫名其妙）。写不进去
-                // 就算了——失败原因可能正是磁盘 / 权限；退出码仍是 1。
-                let _ = session.save();
-                return 1;
+        // 一轮：跑 `input`（空串跳过 —— 常驻模式可能只建会话等消息）
+        // `parallel_tools` 跟随配置（CLI 没有覆盖它的旗标）；`stream` 是**请求的属性**。
+        let mut input = task.clone();
+        loop {
+            if !input.trim().is_empty() {
+                match session
+                    .aturn(
+                        &input,
+                        max_steps,
+                        None,
+                        RequestOptions::default().with_stream(stream),
+                    )
+                    .await
+                {
+                    Ok(answer) => {
+                        if !cli.resident {
+                            dump_result(&session, &answer, mode, cli.stat, stream);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("\n{e}");
+                        // 失败也把历史写回去：`aturn` 已经补了一条 `[请求失败] <错误>` 的
+                        // assistant，落盘才留得住（否则这次提问连同失败原因一起消失）。
+                        let _ = session.save();
+                        if !cli.resident {
+                            return 1;
+                        }
+                    }
+                }
+                if let Err(e) = session.save() {
+                    eprintln!("{e}");
+                    if !cli.resident {
+                        return 1;
+                    }
+                }
             }
-        };
-        dump_result(&session, &answer, mode, cli.stat, stream);
-        if let Err(e) = session.save() {
-            eprintln!("{e}");
-            return 1;
+            if !cli.resident {
+                return 0;
+            }
+            // 常驻：等下一封（内存队列 + `inbox.jsonl`，200ms 一轮）。输出只落轨迹
+            // —— 订阅方用 `/task follow` 或 tail `<会话目录>/session.jsonl` 看。
+            next_resident_input(
+                &mut input,
+                session
+                    .next_inbox(std::time::Duration::from_millis(200))
+                    .await,
+            );
         }
-        return 0;
     }
 
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
@@ -1110,6 +1148,20 @@ mod tests {
             Cli::try_parse_from(["pie", "--cwd", "/tmp"]).unwrap().cwd,
             Some(std::path::PathBuf::from("/tmp"))
         );
+    }
+
+    /// **常驻循环**：等不到消息时必须**清空**上一轮的输入。
+    ///
+    /// 曾经的 bug：超时走 `continue` 而 `input` 没清 → 同一句 prompt 被当成新输入反复重跑
+    /// （实测 12 秒烧了 20+ 次模型调用）。这条钉住那个不变量。
+    #[test]
+    fn resident_timeout_clears_the_previous_input() {
+        let mut input = "只回答两个字：好的".to_string();
+        next_resident_input(&mut input, None);
+        assert!(input.is_empty(), "超时必须清空：{input:?}");
+
+        next_resident_input(&mut input, Some("再来一句".into()));
+        assert_eq!(input, "再来一句");
     }
 
     /// `--mode` 的三种取值：`text` 补收尾换行、`json` 给一行结构化、`transcript` 给完整历史。

@@ -2,6 +2,40 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`task` 支持常驻 subagent：`mode=resident` + `task send`）
+
+`task` 原来只会“派出去、等回来”（`once`）。现在也能派一个**不退出**的：
+
+```jsonc
+{"action":"spawn","prompt":"盯一下 t-0013","mode":"resident","tools":"core,mail"}
+{"action":"send","id":"t-1","text":"别改 tests，只补边界"}
+```
+
+- **`pie --resident`**：跑完首轮不退出，循环等 `inbox` 消息（`Session::next_inbox`：内存队列 +
+  `inbox.jsonl` 增量，50ms 一轮）。消息在回合边界读入、当成新一轮的**输入**交给 `aturn`，
+  所以对模型来说和“人又打了一句话”没区别。输出不进 stdout，每轮回答落 `session.jsonl`
+  （订阅方用 `/task follow` 或 tail）——**常驻不需要任何新协议**。
+- **`task send`**：投到目标会话的 `inbox.jsonl`（与 `mail` 同一个底层 `deliver_to_file`）。
+  TUI 里是 `/task send <id> <text>`（不花模型调用）。
+- **`wait` 对 `resident` 直接报错**（它不会自己退出）：看进度用 `status` / `follow`，停用 `cancel`。
+- **账本多了三项**：`custom{runtime}` 现在由子进程自己写 `mode` / `prompt` / `tools`
+  （启动时经环境变量带下来，父不写子目录）。所以父重启后 `task list` 能显示
+  **谁在干什么**（新增第五列 `what`，多行 prompt 压成一行、超长按字符边界截到 48 字）。
+  `prompt` 存**完整**，`/task info` 里给 200 字。
+
+⚠ **踩到的坑（严重）**：常驻循环里“等不到消息”原本走 `continue` 而没清空 `input`，
+于是**上一轮的 prompt 被当成新输入反复重跑** —— 实测 12 秒烧了 20+ 次模型调用。
+现在收成 `next_resident_input(&mut input, got)`，并有回归测试
+`resident_timeout_clears_the_previous_input` 钉住那个不变量。
+
+测试 +3：`resident_mode_adds_the_flag`（命令里多 `--resident`）、`wait_refuses_a_resident_agent`、
+`send_appends_to_the_target_inbox`、`list_shows_the_prompt_summary`、
+`next_inbox_returns_text_without_touching_history`（常驻模式的输入不直接进历史）。
+
+验证：`cargo test --lib` **577 全绿**、`cargo test --bin pie` 全绿；fmt 干净；`--features wasm,repl` 通过；
+并且用真 `pie --resident` 跑了一次端到端：首轮 → 等 → 追加一行 `inbox.jsonl` → 第二轮作为新回合执行
+（各只发生一次）。
+
 ## 2026-12-05（六）（`task` 的账本落到子会话目录：父重启后照样能管）
 
 之前 `list` / `wait` / `cancel` 全看父进程的**内存句柄表** —— `-r` 回来就全空了（子进程还活着，

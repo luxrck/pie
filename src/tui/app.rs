@@ -1466,6 +1466,27 @@ impl App {
                         self.task_hint_at = None;
                         self.push_notice(&text);
                     }
+                    "send" => {
+                        let (id, text) = match rest.split_once(char::is_whitespace) {
+                            Some((id, text)) => (id, text.trim()),
+                            None => (rest, ""),
+                        };
+                        if id.is_empty() || text.is_empty() {
+                            self.push_notice("`/task send <id> <text>`：给那个 task 递一句话");
+                        } else {
+                            let from = self
+                                .task_children
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "tui".to_string());
+                            let msg = crate::tools::hub::task::send_to(
+                                id, text, &from, &tasks, &children,
+                            )
+                            .unwrap_or_else(|e| e);
+                            self.push_notice(&msg);
+                        }
+                    }
                     "follow" => {
                         if rest.is_empty() {
                             self.push_notice("`/task follow <id>`：实时跟一个 task 的轨迹");
@@ -1480,7 +1501,7 @@ impl App {
                         // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
                         // 名字自动（`task-<序号>`），工具集跟随默认。
                         match crate::tools::hub::task::spawn_now(
-                            arg, None, None, None, None, &tasks, &children,
+                            arg, None, None, None, None, None, &tasks, &children,
                         ) {
                             Ok(text) => {
                                 self.task_hint_at = None;
@@ -2124,9 +2145,10 @@ impl App {
         let rest = text.strip_prefix("/task ")?;
 
         // 子命令后面：列 id
-        const SUBS: [(&str, &str); 3] = [
+        const SUBS: [(&str, &str); 4] = [
             ("info", "看这个 task 的详情"),
             ("cancel", "杀掉这个 task"),
+            ("send", "给它递一句话（/task send <id> <text>）"),
             ("follow", "实时跟它的轨迹（`/tab off` 或 Esc 回来）"),
         ];
         let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =

@@ -110,16 +110,40 @@ pie "..." --tools "core,board,task"          # 逐个点名
 
 ## 5. `task`：派 subagent
 
-与 hub 配套的第四个**可选**工具（`--tools "core,mail,task"`）：起一个**独立的 `pie` 子进程**跑任务，
+与 hub 配套的可选工具（`--tools "core,hub"` 或 `"core,task"`）：起一个**独立的 `pie` 子进程**跑任务，
 再用句柄管它。
 
 | action | 干什么 |
 | --- | --- |
 | `spawn` | `pie <prompt> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合） |
-| `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
+| `list` | 手上所有 task：`id / state / time / src / what`（最后一列是任务的一行摘要） |
 | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+| `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
 | `wait` | 等它结束（`timeout_seconds` **默认不给 = 一直等**；`0` 同义），返回答案与 usage |
 | `cancel` | `killpg` 整个进程组 |
+
+### 5.1 两种生命周期：`once`（默认）/ `resident`
+
+```jsonc
+{"action":"spawn","prompt":"盯一下 t-0013","mode":"resident","tools":"core,mail"}
+```
+
+| | `once` | `resident`（`pie --resident`） |
+| --- | --- | --- |
+| 跑完首轮 | 退出 | **不退出**，等 `inbox` 消息继续跑 |
+| 拿结果 | `wait` | `wait` **直接报错**（它不会自己结束）—— 用 `status` / `/task follow` |
+| 停 | 自然结束 | `cancel` |
+
+**谁给它发 “user message”**：任何能写 `<会话目录>/inbox.jsonl` 的东西 —— 父 agent 的
+`task send`、`mail`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的
+效果一样。**输出**也不需要新协议：每轮回答落 `session.jsonl`，订阅方 tail 或 `/task follow`。
+
+⚠ 常驻的真实代价是**上下文会一直长**（靠 `[compaction]` 兜）；要它长期记住事实，让它写 `board`。
+
+### 5.2 账本（`custom{runtime}`）
+
+子进程启动时**自己**写（父不写子目录）：`pid` / `started` / `mode` / `prompt` / `tools` ——
+所以父重启后 `list` 仍能显示“谁在干什么”。`prompt` 存完整（列表显示时截断）。
 
 - **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
   事后 `pie -r <目录>` 能接管；
@@ -128,7 +152,8 @@ pie "..." --tools "core,board,task"          # 逐个点名
   `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
   → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` 前必须先确认锁在，否则可能误杀）；
   → `wait` 的结果也从 `session.jsonl` 的最后一条 assistant 读回来，不依赖父的管道；
-- **递话**：`mail to=<id>`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
+- **递话**：`task send id=<id> text=…`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
+  `mail to=<id>` 是同一个底层（面向“给任意会话发消息”）。
 - **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
 - ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。

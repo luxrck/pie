@@ -39,20 +39,22 @@
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
-  **TUI 命令**（`/task`，不花模型调用）：无参列全部 / `info <id>` 详情 / `follow <id>`（内建视图，
-  tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，`Esc` 或 `/tab off` 退出）/ `cancel`（无参 = 全杀在跑的）/
+  **TUI 命令**（`/task`，不花模型调用）：无参列全部（`id/state/time/src/what`）/ `info <id>` 详情 / `follow <id>`（内建视图，
+  tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，`Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
   `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
-  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），四个 action：`spawn`（立刻返回 id）/
-  `list` / `status`（读痕迹尾巴：最近调了什么工具）/ `wait`（**默认不限时**；`0` 同义）/
-  `cancel`（`killpg`）。**父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid）+
+  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`）/ `list`（`id/state/time/src/what` 五列）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话）/ `wait`（**默认不限时**；`0` 同义）/ `cancel`（`killpg`）。
+  **父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid / mode / prompt / tools）+
   `.running` 租约（`Session::announce_running`，`File::lock`，内核保证 SIGKILL 也释放）；
-  **判活只看锁不看 pid**（pid 会复用，`cancel` 前必须确认锁在）。递话走 `mail`（`inbox.jsonl`）；
-  想结构化上报就让子 agent 自己
-  `board put status.<id> …`（需 spawn 时给 `board` 工具）。
+  **判活只看锁不看 pid**（pid 会复用，`cancel` 前必须确认锁在）。
+  **两种生命周期**：`once`（跑完退出，`wait` 拿结果）/ `resident`（`pie --resident`：跑完首轮不退出，
+  继续等 `inbox` 消息；`wait` 对它**直接报错**，看用 `status`/`follow`、停用 `cancel`）。
+  递话统一走 `inbox.jsonl`（`task send` / `mail` / TUI 的 `/task send` / 外部脚本都行）。
+  ⚠ 常驻循环等不到消息时**必须清空 input**——否则上一轮的 prompt 会被当成新输入反复重跑（真踩过，
+  12 秒烧了 20+ 次模型调用；`next_resident_input` 有回归测试）。
   子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
-  JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,mail,task"`）。
+  JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,hub"`）。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
