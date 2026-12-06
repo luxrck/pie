@@ -844,12 +844,8 @@ pub fn pie_dir() -> PathBuf {
 /// `-r` 用：当前根之外还该找哪些根（`~/.pie`、`<cwd>/.pie`，去重、去掉当前根）。
 pub fn other_roots(root: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for cand in [home_dir().join(".pie")].into_iter().chain(
-        std::env::current_dir()
-            .ok()
-            .map(|c| c.join(".pie"))
-            .into_iter(),
-    ) {
+    let cwd_root = std::env::current_dir().ok().map(|c| c.join(".pie"));
+    for cand in std::iter::once(home_dir().join(".pie")).chain(cwd_root) {
         if cand != root && cand.is_dir() && !out.contains(&cand) {
             out.push(cand);
         }
