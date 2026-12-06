@@ -1184,12 +1184,31 @@ pub struct TuiConfig {
 }
 
 /// `[tui.task]`：只看 `/task` 面板的呈现。
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct TuiTaskConfig {
-    /// 见 [`TuiConfig::task`]。
+    /// 见 [`TuiConfig::task`]。默认就是 [`DEFAULT_RENDER_PROMPT`]（内置那份**写进配置**，
+    /// 而不是藏在代码里当 fallback）—— 用户能直接看到、直接改。
+    #[serde(default = "default_render_prompt")]
     pub render_prompt: Option<String>,
 }
+
+fn default_render_prompt() -> Option<String> {
+    Some(DEFAULT_RENDER_PROMPT.to_string())
+}
+
+impl Default for TuiTaskConfig {
+    fn default() -> Self {
+        Self {
+            render_prompt: default_render_prompt(),
+        }
+    }
+}
+
+/// `/task` 模型视图的**默认呈现约定**（一句一行，写进生成的配置里）。
+pub const DEFAULT_RENDER_PROMPT: &str = "输出一张 markdown 表格：固定三列 `id | state | time`，后面接 \
+     `status` 里出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\
+     只输出表格本身，不要解释。";
 
 impl Default for TuiConfig {
     fn default() -> Self {
@@ -1835,6 +1854,13 @@ impl Config {
             V::String(self.tui.clipboard.clone()),
         );
         tui.insert("histsize".to_string(), V::Integer(self.tui.histsize as i64));
+        // `[tui.task] render_prompt`：**默认값 就写出来**（内置那份），用户能直接看到/改；
+        // 不写的话这个旋钮就藏起来了（空表还会被 `render()` 省掉）。
+        if let Some(prompt) = &self.tui.task.render_prompt {
+            let mut task = toml::map::Map::new();
+            task.insert("render_prompt".to_string(), V::String(prompt.clone()));
+            tui.insert("task".to_string(), V::Table(task));
+        }
         put("tui", V::Table(tui));
         let mut files = toml::map::Map::new();
         files.insert("api".to_string(), V::Boolean(self.files.api));
@@ -1908,11 +1934,9 @@ const CONFIG_HEADER: &str = "\
 /// 前面带一个空行：`toml_edit` 只在本就分节的表之间自动空行，挂 prefix 不会。
 const CONFIG_COMPACTION_NOTE: &str = "\n# 三级压缩：turn = 轮次级、tool = 工具输出级、session = 会话级（head / tail = 保留头尾几行、几条）\n";
 
-/// `[tui]` 表头那句：`[tui.task] render_prompt` 的默认值是 `None`（空表会被省略），
-/// 不写这一句用户根本不知道有这个旋钮。
-const CONFIG_TUI_NOTE: &str = "\n\
-     # `/task` 面板的模型视图约定：表格 / 分组列表 / 一行摘要都行；可写 {{data}} 占位。\n\
-     # 留空 = 内置默认表格。例：task = { render_prompt = \"按两行写，不要表格\" }\n";
+/// `[tui]` 表头那句：`task.render_prompt` 默认会**写出内置那份**，这里只提醒它可以占位。
+const CONFIG_TUI_NOTE: &str =
+    "\n# `/task` 的模型视图约定（可写 {{data}} 占位完全接管；留空 = 内置默认）\n";
 
 /// `toml::Value` → `toml_edit` 的项。
 ///
@@ -2783,15 +2807,31 @@ lean = true
         );
     }
 
-    /// `[tui.task] render_prompt`：默认是 `None`（空表会被省掉），但生成的配置里得
-    /// **能看到这个旋钮** —— 否则没人发现 `/task` 的呈现是可配的。
+    /// `[tui.task] render_prompt`：**默认值就是内置那份**，而且要**写进生成的配置**——
+    /// 否则这个旋钮藏在代码里没人发现；写出来用户就能直接改。
     #[test]
-    fn tui_task_render_prompt_is_documented_in_the_generated_config() {
-        let text = Config::default().render();
-        assert!(
-            text.contains("task = { render_prompt"),
-            "生成的配置里该有这一行示例：{text}"
+    fn tui_task_render_prompt_defaults_to_the_builtin_and_is_written_out() {
+        // 默认 = 内置那份
+        let d = Config::default();
+        assert_eq!(
+            d.tui.task.render_prompt.as_deref(),
+            Some(DEFAULT_RENDER_PROMPT)
         );
+
+        // 生成的配置里能看得到那个值（而不是一个空表或注释）
+        let text = Config::default().render();
+        assert!(text.contains("[tui.task]"), "该有这一节：{text}");
+        assert!(text.contains("render_prompt = "), "该有那个键：{text}");
+        assert!(text.contains("固定三列"), "默认值该是内置那份：{text}");
+
+        // 缺这个键 / 写了空串 → 仍然是内置那份（不能用旧配置把它弄没）
+        let old: Config = toml::from_str("[tui]\nlean = false\n").unwrap();
+        assert_eq!(
+            old.tui.task.render_prompt.as_deref(),
+            Some(DEFAULT_RENDER_PROMPT)
+        );
+        let blank: Config = toml::from_str("[tui.task]\nrender_prompt = \"\"\n").unwrap();
+        assert_eq!(blank.tui.task.render_prompt.as_deref(), Some(""));
 
         // 真写了就解析得出来，且能原样写回
         let c: Config =

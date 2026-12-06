@@ -1267,24 +1267,32 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
 ///
 /// 抠出来是为了能单测：真正起子进程那段只能验“话有没有说清楚”。
 fn view_prompt(rows: &str, spec: Option<&str>) -> String {
-    match spec.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) if spec.contains("{{data}}") => spec.replace("{{data}}", rows),
-        Some(spec) => format!(
+    let spec = spec.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(spec) = spec {
+        // 作者写了 `{{data}}` → 整段归作者（只做占位替换）
+        if spec.contains("{{data}}") {
+            return spec.replace("{{data}}", rows);
+        }
+        return format!(
             "按下面的**渲染约定**把数据呈现出来（形态由约定决定——表格、列表、分组、甚至一行摘要都行）。\n\
              --- 渲染约定（必须遵守）---\n\
              {spec}\n\
              --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
              {rows}\n\
              只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。"
-        ),
-        None => format!(
-            "把下面这份数据渲染成一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` \
-             里出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\n\
-             --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
-             {rows}\n\
-             只输出表格本身，不要解释。**你没有任何工具，不要尝试调用工具**。"
-        ),
+        );
     }
+    // 没给（老配置把键删了 / 显式留空）→ 用同一份内置默认（`config::DEFAULT_RENDER_PROMPT`）：
+    // 一处定义，配置里的默认值和这里的 fallback 不可能漂。
+    format!(
+        "把下面这份数据渲染成表格。\n\
+         --- 渲染约定（必须遵守）---\n\
+         {}\n\
+         --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
+         {rows}\n\
+         只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。",
+        crate::config::DEFAULT_RENDER_PROMPT
+    )
 }
 
 /// **派一个 subagent 把任务数据“渲染”出来**（形态由 `[tui.task] render_prompt` 定：表格 /
@@ -1401,6 +1409,22 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path.display().to_string()
+    }
+
+    /// 假 `pie` 把 argv 写进 `argv.txt`，**先写临时文件再 rename**：
+    /// 否则测试一看到 `argv.txt` 存在就去读，而那时 shell 可能才写了一半个 —— 内容是飘的。
+    fn fake_pie_argv(dir: &Path) -> (String, PathBuf) {
+        let argv = dir.join("argv.txt");
+        let pie = fake_pie(
+            dir,
+            &format!(
+                "printf '%s\\n' \"$@\" > {}.tmp && mv {}.tmp {}",
+                argv.display(),
+                argv.display(),
+                argv.display()
+            ),
+        );
+        (pie, argv)
     }
 
     fn ctx(dir: &Path) -> Ctx {
@@ -1538,7 +1562,7 @@ mod tests {
             .set_modified(ended)
             .unwrap();
 
-        let mut t = base_task("list");
+        let t = base_task("list");
         let out = t.call(ctx(&dir)).await.unwrap();
         let body = &out.body.content;
         assert!(body.contains("1m"), "该显示一共跑了 1 分钟：{body}");
@@ -1559,7 +1583,7 @@ mod tests {
             "once",
             "把 t-0013 的测试补边界\n第二行不该换行",
         );
-        let mut t = base_task("list");
+        let t = base_task("list");
         let out = t.call(ctx(&dir)).await.unwrap();
         let body = &out.body.content;
         assert!(
@@ -1614,7 +1638,7 @@ mod tests {
         let c = ctx(&dir);
 
         // list：看到它（ended + 从磁盘恢复）
-        let mut t = base_task("list");
+        let t = base_task("list");
         let out = t.call(c.clone()).await.unwrap();
         assert!(out.body.content.contains("t-1"), "{}", out.body.content);
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
@@ -1668,11 +1692,7 @@ mod tests {
     #[tokio::test]
     async fn auto_names_skip_dirs_taken_by_someone_else() {
         let dir = tmp("argv-shared");
-        let argv_file = dir.join("argv.txt");
-        let pie = fake_pie(
-            &dir,
-            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
-        );
+        let (pie, _argv_file) = fake_pie_argv(&dir);
         let c = ctx(&dir);
         // 提前占掉 task-1 / task-2（模拟“别的 agent 已经用过”）
         for n in ["task-1", "task-2"] {
@@ -1694,12 +1714,8 @@ mod tests {
     #[tokio::test]
     async fn spawn_passes_the_prompt_as_a_positional_arg() {
         let dir = tmp("argv");
-        let argv_file = dir.join("argv.txt");
         // 假 pie：把 argv 写成文件（stdout 是 `--mode json` 的通道，不能混）。
-        let pie = fake_pie(
-            &dir,
-            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
-        );
+        let (pie, argv_file) = fake_pie_argv(&dir);
         let c = ctx(&dir);
         spawn_task(&pie, "argv").call(c.clone()).await.unwrap();
 
@@ -1726,11 +1742,7 @@ mod tests {
     #[tokio::test]
     async fn resident_mode_adds_the_flag() {
         let dir = tmp("argv-resident");
-        let argv_file = dir.join("argv.txt");
-        let pie = fake_pie(
-            &dir,
-            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
-        );
+        let (pie, argv_file) = fake_pie_argv(&dir);
         let c = ctx(&dir);
         let mut t = spawn_task(&pie, "res");
         t.mode = Some("resident".into());
@@ -1758,13 +1770,13 @@ mod tests {
             .unwrap();
         lease.lock().unwrap();
 
-        let mut t = base_task("list");
+        let t = base_task("list");
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("running"), "{}", out.body.content);
         drop(lease);
 
         // 锁释放之后 → ended
-        let mut t = base_task("list");
+        let t = base_task("list");
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
     }
