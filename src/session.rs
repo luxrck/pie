@@ -699,8 +699,11 @@ impl Session {
                 *m = placeholder_assistant();
             } else if is_error_turn(m) {
                 // 本地记账：标成 synthetic（不计轮次），内容照旧 —— 它记录了那次为什么失败
+                // 只数**这次才标上**的：否则每次 `-r` 都会把同一条再报一遍
+                if !m.synthetic {
+                    failed_kept += 1;
+                }
                 m.synthetic = true;
-                failed_kept += 1;
             }
         }
         if patched > 0 {
@@ -711,7 +714,10 @@ impl Session {
             ));
         }
         if failed_kept > 0 {
-            crate::log::warn(format!(
+            // **诊断级**（`log::debug`）：这是宿主的内部记账，用户不能据此做任何事。
+            // 那次失败本身在消息流里是一条红色的 `✗`（`Cell::Error`，回放时还原），
+            // 所以这句只对改核心的人有用。
+            crate::log::debug(format!(
                 "历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
