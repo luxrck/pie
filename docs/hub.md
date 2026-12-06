@@ -212,18 +212,25 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 2. 起一个**独立子进程**（`--tools ""`，纯排版、零工具）把这份 JSON 渲染成 markdown；
 3. 面板用 `tui-markdown` 渲染它 —— **表格会按终端宽度折列**，列宽/对齐都不用约定。
 
-**列由谁定**：内容与格式住在项目的 `SYSTEM.md`（那本来就是“项目约定”的家），pie 只提供
-“一行一个 task + status”这份数据。一个可用的样例：
+**形态由 `SYSTEM.md` 定，不限表格**：内容与格式住在项目的 `SYSTEM.md`（那本来就是“项目约定”
+的家），pie 只提供“一行一个 task + status”这份数据；约定可以把这些数据画成表格、分组列表、
+仪表盘、甚至一行摘要。没有 `SYSTEM.md` 时用内置的默认约定（三列 `id | state | time` + `status`
+的键）。两个可用的样例：
 
 ```markdown
+<!-- 表格 -->
 ## 渲染任务列表（当被要求时）
+输入是一份 JSON 数组（`id`/`state`/`time`/`task`/`status`）。只输出一张 markdown 表格：
+固定三列 `id | state | time`，后面接 `status` 里出现过的键（stage → step → 其他）；
+一格 ≤ 12 字符，`status` 为 null 写 `—`。
+```
 
-当被要求“渲染任务表”时，输入是一份 JSON 数组（每项一个 task：`id`/`state`/`time`/`task`/`status`）。
-只输出一张 markdown 表格：
-
-- 固定三列 `id | state | time`，后面接 `status` 里出现过的键（顺序 stage → try → 其他）；
-- 一格 ≤ 12 字符；`status` 为 null 的写 `—`；
-- 只输出表格本身，不要解释。
+```markdown
+<!-- 非表格：分组列表 -->
+## 渲染任务列表（当被要求时）
+- 在跑的每条一行：`id  时间  status 的键值  —— task`，超过 8 条只列前 8 + “还有 N 条”；
+- 已结束的压成一行：`已结束（3）：a 45s · b 44s · c 46s`；
+- 只输出这些内容，不要解释。
 ```
 
 ⚠ **事实不能让 guest 自己算**：判断“还活着吗”要拿 `.running` 的文件锁，而 `flock(1)` 在 macOS

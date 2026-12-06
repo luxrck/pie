@@ -1262,14 +1262,15 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
     Some((answer, v.get("usage").cloned().unwrap_or(Value::Null)))
 }
 
-/// **派一个 subagent 把任务表渲染成 markdown**（格式优先用项目的 `SYSTEM.md`，没有就用内置通用格式）。
+/// **派一个 subagent 把任务数据“渲染”出来**（形态由项目的 `SYSTEM.md` 定：表格 / 列表 /
+/// 仪表盘 / 一行摘要都行；没有 `SYSTEM.md` 就用内置的默认表格）。
 ///
-/// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只排版：
+/// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只负责呈现：
 ///
 /// - 判断存活要拿 `.running` 的锁，而 `flock(1)` 在 macOS 上根本不存在 —— 让 guest 自己算
 ///   就是错（实测：它只能猜，结果把在跑的 task 判成没在跑）；
-/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只是把 JSON 排成表。所以格式约定
-///   （`SYSTEM.md`）得由调用方读好、当 `spec` 传进来（它自己读不了文件）。
+/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只排版。所以约定（`SYSTEM.md`）
+///   得由调用方读好、当 `spec` 传进来（它自己读不了文件）。
 ///
 /// 为什么不占本会话的回合：它是独立进程 → **主 agent 跑着的时候照样能按 `/task`**
 ///（那正是监控最需要的时刻）。失败 / 超时 → `None`（调用方退回上一次缓存或代码渲染）。
@@ -1278,19 +1279,20 @@ pub(crate) async fn render_view(
     spec: Option<&str>,
     timeout: Duration,
 ) -> Option<String> {
-    let format = match spec.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => format!("项目的渲染约定（SYSTEM.md）：\n{spec}\n"),
-        None => "格式：固定三列 `id | state | time`，后面接 `status` 里出现过的键\
-                 （顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\n"
+    // 约定**优先**：有 `SYSTEM.md` 就完全听它（不限定形态）；没有才用内置的默认表格。
+    let convention = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => spec.to_string(),
+        None => "渲染成一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` 里\\
+                 出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。"
             .to_string(),
     };
     let prompt = format!(
-        "把下面这份数据渲染成一张 markdown 表格。\n\
-         数据已经是事实（`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）：\n\
+        "按下面的**渲染约定**把数据呈现出来（形态由约定决定——表格、列表、分组、甚至一行摘要都行）。\n\
+         --- 渲染约定（必须遵守）---\n\
+         {convention}\n\
+         --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
          {}\n\
-         {format}\
-\
-         **你没有任何工具，不要尝试调用工具**；只输出表格本身，不要解释、不要前后废话。",
+         只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。",
         serde_json::to_string(rows).ok()?
     );
     let exe = std::env::current_exe().ok()?;
