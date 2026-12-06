@@ -66,7 +66,7 @@
 
 | action | 行为 |
 | --- | --- |
-| `spawn` | `pie -p <prompt> -s <父会话>/children/<name> --mode json`，**立刻返回 id**（不阻塞回合） |
+| `spawn` | `pie <prompt> -s <父会话>/children/<name> --mode json`，**立刻返回 id**（不阻塞回合） |
 | `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
 | `wait` | 等它结束（`timeout_seconds`，默认 600s，`0` = 无限），返回 answer + usage |
 | `cancel` | `killpg` 整个进程组 |

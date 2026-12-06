@@ -252,15 +252,16 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
         return Ok(ToolOutput::failure("spawn 需要 prompt"));
     };
     let name = task.name.unwrap_or_else(|| tasks.next_name());
-    // 同名不能有两条：句柄表里覆盖就等于把前一个进程变成孤儿（`wait` 还会打到错的 task 上）。
-    if tasks
-        .map
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&name)
-    {
+    // 同名不能有两条**在跑的**（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的 task 上）；
+    // 但**已结束**的可以复用这个名字（重跑一个失败/结束的 task 是最常见的用法）。
+    let busy = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&name)
+            .is_some_and(|h| !h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
+    };
+    if busy {
         return Ok(ToolOutput::failure(format!(
-            "已经有个叫 {name} 的 task：换个 name，或者先 wait / cancel 它"
+            "已经有个叫 {name} 的 task 在跑：换个 name，或者先 wait / cancel 它"
         )));
     }
     let dir = children.join(&name);
@@ -286,7 +287,8 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
         .unwrap_or_else(|| "pie".to_string());
 
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd.arg("-p")
+    cmd
+        // 任务描述是**位置参数**（`pie [OPTIONS] [TASK]...`）—— **没有** `-p`。
         .arg(&prompt)
         .arg("-s")
         .arg(&dir)
@@ -762,6 +764,40 @@ mod tests {
             out.body.content.contains("已经结束"),
             "{}",
             out.body.content
+        );
+    }
+
+    /// spawn 传给子进程的 argv 形状：任务描述是**位置参数**（`pie [TASK]...`），**没有** `-p`。
+    ///
+    /// （这个 bug 溜过一次：假 pie 不校验参数，所以整条链路"看起来能跑"。）
+    #[tokio::test]
+    async fn spawn_passes_the_prompt_as_a_positional_arg() {
+        let dir = tmp("argv");
+        let argv_file = dir.join("argv.txt");
+        // 假 pie：把 argv 写成文件（stdout 是 `--mode json` 的通道，不能混）。
+        let pie = fake_pie(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
+        );
+        let c = ctx(&dir);
+        spawn_task(&pie, "argv").call(c.clone()).await.unwrap();
+
+        for _ in 0..200 {
+            if argv_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+        assert!(!argv.lines().any(|l| l == "-p"), "不该有 `-p`：{argv}");
+        assert!(
+            argv.lines().any(|l| l == "干活"),
+            "prompt 该是位置参数：{argv}"
+        );
+        assert!(argv.lines().any(|l| l == "-s"), "该有 `-s <目录>`：{argv}");
+        assert!(
+            argv.lines().any(|l| l == "--mode"),
+            "该有 `--mode json`：{argv}"
         );
     }
 

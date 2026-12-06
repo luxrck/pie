@@ -40,7 +40,7 @@
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
-  （`pie -p … -s <父会话>/children/<name> --mode json`），四个 action：`spawn`（立刻返回 id）/
+  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），四个 action：`spawn`（立刻返回 id）/
   `list` / `status`（读痕迹尾巴：最近调了什么工具）/ `wait`（**默认不限时**；`0` 同义）/
   `cancel`（`killpg`）。**父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid）+
   `.running` 租约（`Session::announce_running`，`File::lock`，内核保证 SIGKILL 也释放）；

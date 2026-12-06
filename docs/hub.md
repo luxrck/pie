@@ -22,10 +22,10 @@
 **默认不装**（不是每个会话都需要协作能力）。四个工具是一个**组**，与 `core` 同形：
 
 ```bash
-pie -p "..." --tools "hub"                      # 协作四件（board / announce / mail / task）
-pie -p "..." --tools "core,hub"                 # 核心四件 + 协作四件（= 全部）
-pie -p "..." --tools "core,mail"                # 只给点对点
-pie -p "..." --tools "core,board,task"          # 逐个点名
+pie "..." --tools "hub"                      # 协作四件（board / announce / mail / task）
+pie "..." --tools "core,hub"                 # 核心四件 + 协作四件（= 全部）
+pie "..." --tools "core,mail"                # 只给点对点
+pie "..." --tools "core,board,task"          # 逐个点名
 ```
 
 组名在 token 级处理（`"hub"` 不会被当成 shell 子命令）；未点名的不会出现
@@ -115,7 +115,7 @@ pie -p "..." --tools "core,board,task"          # 逐个点名
 
 | action | 干什么 |
 | --- | --- |
-| `spawn` | `pie -p <prompt> -s <dir> --mode json`，**立刻返回 id**（不阻塞回合） |
+| `spawn` | `pie <prompt> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合） |
 | `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
 | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
 | `wait` | 等它结束（`timeout_seconds` **默认不给 = 一直等**；`0` 同义），返回答案与 usage |
