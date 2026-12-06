@@ -1249,22 +1249,35 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
     Some((answer, v.get("usage").cloned().unwrap_or(Value::Null)))
 }
 
-/// **派一个 subagent 把任务表渲染成 markdown**（格式由项目的 `SYSTEM.md` 定）。
+/// **派一个 subagent 把任务表渲染成 markdown**（格式优先用项目的 `SYSTEM.md`，没有就用内置通用格式）。
 ///
 /// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只排版：
 ///
 /// - 判断存活要拿 `.running` 的锁，而 `flock(1)` 在 macOS 上根本不存在 —— 让 guest 自己算
 ///   就是错（实测：它只能猜，结果把在跑的 task 判成没在跑）；
-/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只是把 JSON 排成表。
+/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只是把 JSON 排成表。所以格式约定
+///   （`SYSTEM.md`）得由调用方读好、当 `spec` 传进来（它自己读不了文件）。
 ///
 /// 为什么不占本会话的回合：它是独立进程 → **主 agent 跑着的时候照样能按 `/task`**
 ///（那正是监控最需要的时刻）。失败 / 超时 → `None`（调用方退回上一次缓存或代码渲染）。
-pub(crate) async fn render_view(rows: &Value, timeout: Duration) -> Option<String> {
+pub(crate) async fn render_view(
+    rows: &Value,
+    spec: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    let format = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => format!("项目的渲染约定（SYSTEM.md）：\n{spec}\n"),
+        None => "格式：固定三列 `id | state | time`，后面接 `status` 里出现过的键\
+                 （顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\n"
+            .to_string(),
+    };
     let prompt = format!(
-        "按项目 SYSTEM.md 里「渲染任务列表」一节的**格式约定**，把下面这份数据渲染成表格。\n\
+        "把下面这份数据渲染成一张 markdown 表格。\n\
          数据已经是事实（`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）：\n\
          {}\n\
-         只输出表格本身（markdown），不要解释、不要前后废话。",
+         {format}\
+\
+         **你没有任何工具，不要尝试调用工具**；只输出表格本身，不要解释、不要前后废话。",
         serde_json::to_string(rows).ok()?
     );
     let exe = std::env::current_exe().ok()?;
@@ -1297,6 +1310,15 @@ pub(crate) async fn render_view(rows: &Value, timeout: Duration) -> Option<Strin
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
     let v: Value = serde_json::from_str(line).ok()?;
     let answer = v.get("answer")?.as_str()?.trim().to_string();
+    // 模型有时会**把工具调用当正文吐出来**（DeepSeek 的 `<||DSML||invoke …>` 那类）：
+    // 它不是表格，拿它填面板只会让人一脸问号 → 当失败（调用方退回上一次缓存或代码表）。
+    if answer.contains("DSML") || answer.contains("<|") || answer.contains("invoke name=") {
+        crate::log::debug(format!(
+            "[task] 模型视图返回的是工具调用标记而不是表格，已丢弃：{}",
+            answer.chars().take(160).collect::<String>()
+        ));
+        return None;
+    }
     (!answer.is_empty()).then_some(answer)
 }
 

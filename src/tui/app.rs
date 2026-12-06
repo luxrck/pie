@@ -367,8 +367,6 @@ pub struct App {
     /// 截断提示只提一次（回合结束就会重建，每次重建都提就把消息流刷屏了）
     /// `/help` 打开的面板：底部多一行「非 `/` 入口」的脚注
     help_panel: bool,
-    /// 「已插入图片路径」那条教学只提示一次
-    pasted_hint: bool,
     /// 索引以哪个目录为根（= 进程 cwd，与 `read` 解析相对路径的口径一致）
     index_root: PathBuf,
     /// 补全面板的高亮下标
@@ -392,6 +390,11 @@ pub struct App {
     task_view: TaskViewState,
     /// 面板里 markdown 的渲染缓存（按 `(源, 宽度)` 键 —— 宽度变了要重排表格）
     task_view_md: crate::tui::markdown::MarkdownCache,
+    /// `/task` 模型视图的**格式约定**：项目 `SYSTEM.md`（最深一份）的正文，启动时拍一份。
+    ///
+    /// 为什么要拍：渲染子进程**没有任何工具**（`--tools ""`），读不了文件 —— 所以只能由
+    /// pie 把那段约定读出来拼进 prompt。没有 `SYSTEM.md` → 用内置那份通用格式（三列 + status 的键）。
+    task_view_spec: Option<String>,
     /// 面板现在显示的是不是 `/task` 的**任务列表**。
     ///
     /// ⚠ 不能靠 `PanelBody` 的类型判：第一次按下 `/task` 时还没有模型结果，面板是 `Lines`
@@ -496,6 +499,15 @@ impl App {
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
         let task_state = session.state.clone();
         let task_children = session.path.join("children");
+        // `/task` 模型视图的格式约定（项目 `SYSTEM.md` 最深一份；没有就用内置通用格式）
+        let task_view_spec = {
+            let config = &session.config;
+            crate::config::prompt_layers(config)
+                .iter()
+                .rev()
+                .find_map(|dir| config.storage.system_file_at(dir))
+                .map(|f| f.text)
+        };
         // resume 的历史：把已有对话回放进消息流**与 REPL 画布**（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // （画布的图靠 `state.repl.images` 认回来，见 `Repl::from_messages`。）
@@ -566,7 +578,6 @@ impl App {
             index_stale: false,
             index_built: None,
             help_panel: false,
-            pasted_hint: false,
             index_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             status_extra: std::collections::BTreeMap::new(),
             task_state,
@@ -577,6 +588,7 @@ impl App {
             info_panel: None,
             task_view: TaskViewState::default(),
             task_view_md: crate::tui::markdown::MarkdownCache::default(),
+            task_view_spec,
             info_panel_is_tasks: false,
             view_render: true,
             ext_tabs: std::collections::BTreeMap::new(),
@@ -1500,23 +1512,26 @@ impl App {
             return;
         }
         // **事实先算好**（存活要看 `.running` 的锁 —— 那个判断不能让 guest 猜）
-        let statuses = std::env::current_dir()
-            .map(|cwd| {
-                crate::tools::hub::board::statuses(&crate::tools::hub::db::path_in(&cwd), "status.")
-            })
-            .unwrap_or_default();
+        let statuses = self.board_statuses();
         let rows = crate::tools::hub::task::rows_json(tasks, children, true, &statuses);
         self.task_view.inflight = true;
         let tx = self.tx.clone();
+        // 格式约定（`SYSTEM.md`）也一并带过去：子进程没有工具，自己读不了文件
+        let spec = self.task_view_spec.clone();
         tokio::spawn(async move {
-            let (md, err) =
-                match crate::tools::hub::task::render_view(&rows, TASK_VIEW_TIMEOUT).await {
-                    Some(md) => (Some(md), None),
-                    None => (
-                        None,
-                        Some("模型视图渲染失败（超时或没有可用模型）".to_string()),
-                    ),
-                };
+            let (md, err) = match crate::tools::hub::task::render_view(
+                &rows,
+                spec.as_deref(),
+                TASK_VIEW_TIMEOUT,
+            )
+            .await
+            {
+                Some(md) => (Some(md), None),
+                None => (
+                    None,
+                    Some("模型视图渲染失败（超时或没有可用模型）".to_string()),
+                ),
+            };
             let _ = tx.send(UiEvent::TaskView { md, err });
         });
     }
@@ -2598,14 +2613,9 @@ impl App {
         // 副本跟会话走：拿当前会话目录（锁被占就回落到全局池，不值得为粘贴阻塞）
         let session_dir = self.session.try_lock().ok().map(|s| s.path.clone());
         match clipboard::paste_image(&self.storage, session_dir.as_deref()) {
-            Some(path) => {
-                self.input.insert(&path);
-                // 路径已经在输入框里了，教学一次就够；之后只插入、不啰嗦
-                if !self.pasted_hint {
-                    self.pasted_hint = true;
-                    self.push_notice("已插入图片路径（回车即 read 它）");
-                }
-            }
+            // 路径插进输入框就够了，**不再多说一句**（“回车即 read 它”是给新手的教学，
+            // 对常用户就是噪声）。
+            Some(path) => self.input.insert(&path),
             None => self.push_notice(&format!("剪贴板里没有图片{}", clipboard::no_image_hint())),
         }
     }
