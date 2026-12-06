@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`wait` / `status` 对齐：同一份内容，一个等一个不等）
+
+没有把两个 action 合并（阻塞与不阻塞是两种保证；而且 `timeout_seconds = 0` 在本仓库是
+“不限时”， 合并必然要拿它同时表达“不等待”，一个值两个含义）。做的是把**内容对齐**：
+
+1. **`wait` 超时/在跑时带进度**：以前只说“还在跑（等满 Ns）：先用 task list 看”（那个建议是错的，
+   list 只有一行摘要）。现在附 `progress_of()` —— 拿这一句就能判断“继续等还是 cancel”。
+2. **`status` 对已结束的 task 给最终答复 + usage**：以前只读轨迹尾巴（“这个 task 怎么样了”答不上）。
+   答复限 20 行 / 1200 字，并告诉人全文在哪个 `session.jsonl`。TUI 的 `/task info` 再加一道
+   30 行上限（面板没滚动条，会把消息流挤没）。
+3. **常驻 agent 的 `wait` = 等“下一轮回答”**（这是真缺口：`send` 之后父没干净的拿回复方式）。
+   基线 = 调用那一刻轨迹里最后一条 assistant 的 entry id；有新 assistant 就返回它 + usage；
+   超时回“现在 idle（带进度）”；进程没了直接说清（判活只看租约）。
+   默认 **600s**（`RESIDENT_WAIT_SECS`）—— 它等的是“一次变化”，而 idle 的常驻 agent 永远不会自己动，
+   不限时会把调用方挂到死。`once` 仍然默认不限时。
+
+测试改为行为级：`wait_on_a_resident_returns_the_next_reply`（100ms 后它答一轮 → 拿到新回答，
+不拿旧的）、`wait_on_an_idle_resident_times_out_with_progress`、`wait_on_a_dead_resident_says_so`、
+`status_of_a_finished_task_includes_the_answer`、`clip_block_cuts_long_answers_and_points_at_the_file`；
+`wait_with_a_limit_reports_still_running` 加了“带 status 提示”的断言。
+
+验证：`cargo test --lib` **583 全绿**；`--bin pie` 7 全绿；fmt 干净。
+
 ## 2026-12-05（六）（压缩后水位作废：修“手动 `/compact` 完，下一句又来一次”）
 
 用户报的现场：`compaction = false` 时上下文超限报错 → 关 pie、改配置开压缩 → 重启 → 手动 `/compact`

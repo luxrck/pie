@@ -10,7 +10,7 @@
 //! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要 |
 //! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
 //! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
-//! | `wait` | 等一个 task 结束（默认**不限时**），返回它的答案与用量 |
+//! | `wait` | 等它到“下一步”：`once` = 等退出（返回答案 + 用量）；`resident` = 等下一轮回答 |
 //! | `cancel` | 杀掉它的进程组（`killpg`） |
 //!
 //! 两种生命周期（`mode`）：
@@ -19,7 +19,8 @@
 //! - `resident`：跑完首轮**不退出**，继续等 `inbox` 消息（`pie --resident`）。谁都能递：
 //!   父 agent 的 `task send` / `mail` / 你在 TUI 里 `/task send` / 外部脚本往
 //!   `<会话目录>/inbox.jsonl` 追加一行。它的**每一轮回答都落在 `session.jsonl`**，
-//!   订阅方用 `/task follow`（或 tail）看 —— 所以 `wait` 对它没有意义（直接报错）。
+//!   订阅方用 `/task follow`（或 tail）看；要程序化拿回复就 `send` 后 `wait`（等“下一轮回答”，
+//!   默认 600s）。
 //!
 //! 子进程的会话目录默认在 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状），
 //! 所以那个 task 事后可以 `pie -r <目录>` 接管。
@@ -45,6 +46,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// 列表里任务描述列最多几个字符（`/task` 一行要装下 id / state / time / src）。
 const WHAT_MAX: usize = 48;
 
+/// 常驻 agent 的 `wait` 默认等多久（“等下一轮回答”，不是等进程死）。
+///
+/// 它必须**有界**：一个 idle 的常驻 agent 不会自己动，不限时就会把调用方挂到死。
+const RESIDENT_WAIT_SECS: u64 = 600;
+
 #[derive(Deserialize, JsonSchema)]
 pub struct Task {
     /// `spawn` / `list` / `status` / `send` / `wait` / `cancel`
@@ -68,11 +74,12 @@ pub struct Task {
     #[serde(default)]
     pub text: Option<String>,
     /// `spawn`：`once`（默认，跑完退出）/ `resident`（常驻，等 `inbox` 消息，
-    /// **不会自己结束** → 对它用 `wait` 会直接报错；看进度/结果用 `status` / `follow`）
+    /// **不会自己结束**）；看进度用 `status` / `follow`，停用 `cancel`
     #[serde(default)]
     pub mode: Option<String>,
-    /// `wait` 的上限（秒）。**不给 = 一直等**（task 本来就是长活）；`0` 同义
-    /// （与仓库里 `timeout_seconds` 的全局约定一致：`0` = 不限时）。
+    /// `wait` 的上限（秒）。`once`：**不给 = 一直等**；`resident`：不给 = 等 600s
+    /// （它等的是“下一轮回答”，不是等进程死）。`0` = 用各自的默认值
+    ///（与仓库里 `timeout_seconds` 的全局约定一致：`0` = 不限时；常驻必须有界，例外见上）。
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
     /// 私有参数：`pie` 可执行文件（默认 `current_exe`）
@@ -333,7 +340,19 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
         if !what.trim().is_empty() {
             out.push_str(&format!("任务：{}\n", one_liner(&what, 200)));
         }
-        out.push_str(&progress_of(&dir));
+        // **已经结束的补结果**：“这个 task 怎么样了”问的就是那个答复，
+        // 只给一行轨迹尾巴不够（`wait` 能给，`status` 也应能给 —— 同一份快照，不同的保证）。
+        match &state {
+            State::Done { answer, usage } => {
+                out.push_str(&format!(
+                    "\n结果：\n\n{}\n\nusage: {}",
+                    clip_block(answer, &dir),
+                    usage_line(usage)
+                ));
+            }
+            State::Failed { reason } => out.push_str(&format!("\n失败：{reason}")),
+            _ => out.push_str(&progress_of(&dir)),
+        }
         return Some(out);
     }
     let f = scan(children).into_iter().find(|f| f.name == id)?;
@@ -347,7 +366,15 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
     if !f.what.trim().is_empty() {
         out.push_str(&format!("任务：{}\n", one_liner(&f.what, 200)));
     }
-    out.push_str(&progress_of(&f.session_dir));
+    // 同上：磁盘路径下“结束”就看轨迹最后一条 assistant（那就是它的最终答复）
+    match (f.alive(), result_of(&f.session_dir)) {
+        (false, Some((answer, usage))) => out.push_str(&format!(
+            "\n结果：\n\n{}\n\nusage: {}",
+            clip_block(&answer, &f.session_dir),
+            usage_line(&usage)
+        )),
+        _ => out.push_str(&progress_of(&f.session_dir)),
+    }
     Some(out)
 }
 
@@ -486,6 +513,15 @@ fn scan(children: &Path) -> Vec<Found> {
 ///
 /// 这是父进程重启后 `wait` 还能给答案的原因 —— 结果在**子会话自己的磁盘**上，不在父的管道里。
 fn result_of(dir: &Path) -> Option<(String, Value)> {
+    let (_, answer, usage) = last_assistant(dir)?;
+    Some((answer, usage))
+}
+
+/// 轨迹里最后一条 assistant：`(entry id, 正文, usage)`。
+///
+/// 带上 **entry id** 是因为常驻 agent 的 `wait` 需要它当基线：
+/// "比调用时那一条更新" 才算它答了一轮。
+fn last_assistant(dir: &Path) -> Option<(String, String, Value)> {
     let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
     for line in text.lines().rev() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -494,17 +530,24 @@ fn result_of(dir: &Path) -> Option<(String, Value)> {
         if v.get("type").and_then(Value::as_str) != Some("message") {
             continue;
         }
-        let msg = v.get("message")?;
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let answer = msg
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         let usage = msg.get("usage").cloned().unwrap_or(Value::Null);
-        return Some((answer, usage));
+        return Some((id, answer, usage));
     }
     None
 }
@@ -677,8 +720,8 @@ pub(crate) fn spawn_now(
     );
     let hint = if mode == "resident" {
         format!(
-            "常驻（等 inbox）：递话 `task send id={id} text=…`；看轨迹 `task status id={id}`；停 `task cancel id={id}`\n\
-             注：它**不会自己退出**，`wait` 等不到结束"
+            "常驻（等 inbox）：递话 `task send id={id} text=…` → `task wait id={id}` 等它对这一句的回复\
+             （默认最多等 {RESIDENT_WAIT_SECS}s）；看轨迹 `task status id={id}`；停 `task cancel id={id}`"
         )
     } else {
         format!(
@@ -859,33 +902,30 @@ async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("wait 需要 id"));
     };
-    // 默认**不限时**：task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
+    // 默认**不限时**：`once` 的 task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
+    // 常驻的 `wait` 等的是“下一轮回答”（等一次变化，不是等进程死），所以给个有界的默认值
+    // ——否则一个 idle 的常驻 agent 能把调用方挂到死。
     let secs = task.timeout_seconds.unwrap_or(0);
-    let deadline = if secs == 0 {
-        None
-    } else {
-        Some(Instant::now() + Duration::from_secs(secs))
-    };
 
-    // 句柄在手上：等它的 state 变 finished。
-    let live_state = {
+    // 句柄在手上：`once` 等 state 变 finished；`resident` 等轨迹里冒出一条**新的** assistant。
+    let live = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&id).map(|h| (Arc::clone(&h.state), h.mode.clone()))
+        map.get(&id)
+            .map(|h| (Arc::clone(&h.state), h.mode.clone(), h.session_dir.clone()))
     };
-    if let Some((state, mode)) = live_state {
+    if let Some((state, mode, dir)) = live {
         if mode == "resident" {
-            return Ok(ToolOutput::failure(format!(
-                "{id} 是常驻 agent（mode=resident）：它**不会自己退出**，`wait` 等不到结束。\
-                 看进度用 `status` / `follow`，要停用 `cancel`"
-            )));
+            let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
+            return Ok(wait_next_reply(&id, &dir, deadline, secs).await);
         }
+        let deadline = deadline_of(secs, 0);
         loop {
             let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if current.finished() {
                 return Ok(render(&id, &current));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(still_running(&id, secs));
+                return Ok(still_running(&id, secs, Some(&dir)));
             }
             tokio::time::sleep(POLL).await;
         }
@@ -896,11 +936,15 @@ async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
     if f.mode == "resident" {
-        return Ok(ToolOutput::failure(format!(
-            "{id} 是常驻 agent（mode=resident）：它不会自己退出，`wait` 等不到结束。\
-             看进度用 `status` / `follow`，要停用 `cancel`"
-        )));
+        if !f.alive() {
+            return Ok(ToolOutput::failure(format!(
+                "{id} 是常驻 agent，但它的进程已经不在了（.running 没人持锁）"
+            )));
+        }
+        let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
+        return Ok(wait_next_reply(&id, &f.session_dir, deadline, secs).await);
     }
+    let deadline = deadline_of(secs, 0);
     loop {
         if !f.alive() {
             return Ok(match result_of(&f.session_dir) {
@@ -914,17 +958,62 @@ async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             });
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Ok(still_running(&id, secs));
+            return Ok(still_running(&id, secs, Some(&f.session_dir)));
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-fn still_running(id: &str, secs: u64) -> ToolOutput {
+fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutput {
+    // 带上“最近在干什么”：不然调用方还得再发一次 `status` 才能判断“继续等还是 cancel”。
+    let progress = dir.map(progress_of).unwrap_or_default();
+    let tail = if progress.is_empty() {
+        String::new()
+    } else {
+        format!("\n{progress}")
+    };
     ToolOutput::text(format!(
-        "{id} 还在跑（等满 {secs}s）：先用 task list 看，稍后再 wait"
+        "{id} 还在跑（等满 {secs}s）：稍后再 wait，或 task status id={id}{tail}"
     ))
     .with_status(Status::Success)
+}
+
+/// 算 deadline：`secs == 0` = “没给”→ 用 `default`（`default == 0` 则真不限时）。
+fn deadline_of(secs: u64, default: u64) -> Option<Instant> {
+    let secs = if secs == 0 { default } else { secs };
+    (secs > 0).then(|| Instant::now() + Duration::from_secs(secs))
+}
+
+/// **常驻 agent 的 `wait`**：等它产出一条**新的** assistant（= 答了一轮）。
+///
+/// 基线是调用那一刻轨迹里最后一条 assistant —— 所以 `task send` 后 `wait` 拿到的就是
+/// 它对这一句的回复；没新回复就等到超时（报“现在 idle”）。
+async fn wait_next_reply(id: &str, dir: &Path, deadline: Option<Instant>, secs: u64) -> ToolOutput {
+    let baseline = last_assistant(dir).map(|(eid, _, _)| eid);
+    let secs = secs.max(1);
+    loop {
+        if let Some((eid, answer, usage)) = last_assistant(dir)
+            && Some(&eid) != baseline.as_ref()
+        {
+            return ToolOutput::text(format!(
+                "{id} 答了一轮\n\n{answer}\n\nusage: {}",
+                usage_line(&usage)
+            ));
+        }
+        // 进程没了 → 先说清楚，别让人以为它还会答（判活只看租约，不看 pid）
+        if !alive(dir) {
+            return ToolOutput::failure(format!(
+                "{id} 是常驻 agent，但它的进程已经不在了（看 `task status id={id}` 拿最后的轨迹）"
+            ));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            let progress = progress_of(dir);
+            return ToolOutput::text(format!(
+                "{id} 现在 idle（等满 {secs}s 没有新回答）：递句话用 `task send`，看轨迹用 `task status`\n{progress}"
+            ));
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 fn cancel(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
@@ -988,6 +1077,27 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
     let v: Value = serde_json::from_str(line).ok()?;
     let answer = v.get("answer")?.as_str()?.to_string();
     Some((answer, v.get("usage").cloned().unwrap_or(Value::Null)))
+}
+
+/// 结果正文的展示上限（`status` / `/task info` 共用）：20 行 / 1200 字。
+///
+/// 两个消费者都要它：工具怕把上下文撑爆，TUI 面板怕长回答把屏幕（和消息流）顶飞。
+fn clip_block(text: &str, dir: &Path) -> String {
+    const MAX_CHARS: usize = 1200;
+    const MAX_LINES: usize = 20;
+    let total_lines = text.lines().count();
+    let total_chars = text.chars().count();
+    let mut out: String = text.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
+    if out.chars().count() > MAX_CHARS {
+        out = out.chars().take(MAX_CHARS).collect();
+    }
+    if total_lines > MAX_LINES || total_chars > out.chars().count() {
+        out.push_str(&format!(
+            "\n…（已截断：全文 {total_lines} 行 / {total_chars} 字；原文在 {}）",
+            dir.join(crate::entry::FILE).display()
+        ));
+    }
+    out
 }
 
 /// 正文裁剪（错误信息不该把整段 stdout 塞进上下文）。
@@ -1262,23 +1372,119 @@ mod tests {
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
     }
 
-    /// `mode=resident` 的 task **不会自己退出** —— `wait` 必须拒绝（否则永远等）。
+    /// **常驻 agent 的 `wait` = 等“下一轮回答”**（不是等进程死）：`task send` 之后调它，
+    /// 拿到的是它对这一句的回复。基线是调用那一刻轨迹里最后一条 assistant。
     #[tokio::test]
-    async fn wait_refuses_a_resident_agent() {
-        let dir = tmp("resident");
+    async fn wait_on_a_resident_returns_the_next_reply() {
+        let dir = tmp("resident-next");
         let children = dir.join("children");
-        fake_child_mode(&children, "r-1", 999_999, "…", "resident");
+        fake_child_mode(&children, "r-1", 999_999, "旧回答", "resident");
+        let child_dir = children.join("r-1");
+        // 持住租约 = 进程还活着（判活只看锁）
+        let lease = std::fs::File::create(child_dir.join(".running")).unwrap();
+        lease.lock().unwrap();
+
+        // 100ms 后它“答了一轮”
+        let trace = child_dir.join(crate::entry::FILE);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let line = serde_json::json!({
+                "type": "message", "id": "e4",
+                "message": {"role": "assistant", "content": "新回答", "usage": {"calls": 3}}
+            });
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&trace)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        });
+
         let mut t = base_task("wait");
         t.id = Some("r-1".into());
+        t.timeout_seconds = Some(5);
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert_eq!(out.status, Status::Success, "{}", out.body.content);
+        assert!(out.body.content.contains("新回答"), "{}", out.body.content);
+        assert!(!out.body.content.contains("旧回答"), "{}", out.body.content);
+        assert!(out.body.content.contains("3 calls"), "{}", out.body.content);
+    }
+
+    /// 常驻 agent 没新回答 → 超时回“现在 idle”（带进度），**不能**挂死也不能报错。
+    #[tokio::test]
+    async fn wait_on_an_idle_resident_times_out_with_progress() {
+        let dir = tmp("resident-idle");
+        let children = dir.join("children");
+        fake_child_mode(&children, "r-1", 999_999, "旧回答", "resident");
+        let lease = std::fs::File::create(children.join("r-1").join(".running")).unwrap();
+        lease.lock().unwrap();
+
+        let mut t = base_task("wait");
+        t.id = Some("r-1".into());
+        t.timeout_seconds = Some(1);
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert_eq!(out.status, Status::Success, "{}", out.body.content);
+        assert!(out.body.content.contains("idle"), "{}", out.body.content);
+        assert!(
+            out.body.content.contains("task send"),
+            "{}",
+            out.body.content
+        );
+    }
+
+    /// `status` 对**已结束**的 task 要给出最终答复 + usage——不只是轨迹尾巴。
+    /// （`wait` 能给的东西，`status` 也应该能给：同一个快照，不同的保证。）
+    #[tokio::test]
+    async fn status_of_a_finished_task_includes_the_answer() {
+        let dir = tmp("status-answer");
+        let children = dir.join("children");
+        fake_child(&children, "t-1", 999_999, "最终答复");
+        let mut t = base_task("status");
+        t.id = Some("t-1".into());
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert!(out.body.content.contains("结果"), "{}", out.body.content);
+        assert!(
+            out.body.content.contains("最终答复"),
+            "{}",
+            out.body.content
+        );
+        assert!(out.body.content.contains("2 calls"), "{}", out.body.content);
+    }
+
+    /// 超长答复要剪：不把上下文（或 TUI 面板）撑爆，并告诉人原文在哪。
+    #[test]
+    fn clip_block_cuts_long_answers_and_points_at_the_file() {
+        let dir = Path::new("/tmp/child");
+        let short = "两行\n正文";
+        assert_eq!(clip_block(short, dir), short);
+
+        let long = "行\n".repeat(100);
+        let got = clip_block(&long, dir);
+        assert!(got.contains("已截断"), "{got}");
+        assert!(got.contains("100 行"), "{got}");
+        assert!(got.ends_with("session.jsonl）"), "{got}");
+    }
+
+    /// 常驻 agent 的进程已经不在了（租约没人持）→ 明确说清，而不是傻等。
+    #[tokio::test]
+    async fn wait_on_a_dead_resident_says_so() {
+        let dir = tmp("resident-dead");
+        let children = dir.join("children");
+        fake_child_mode(&children, "r-1", 999_999, "旧回答", "resident");
+        let mut t = base_task("wait");
+        t.id = Some("r-1".into());
+        t.timeout_seconds = Some(5);
         t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert_eq!(out.status, Status::Failed);
         assert!(
-            out.body.content.contains("resident"),
+            out.body.content.contains("进程已经不在"),
             "{}",
             out.body.content
         );
-        assert!(out.body.content.contains("follow"), "{}", out.body.content);
     }
 
     /// `send`：投到目标会话的 `inbox.jsonl`（读端是那个进程的 `drain_inbox_file`）。
@@ -1439,6 +1645,12 @@ mod tests {
         .unwrap();
         assert_eq!(out.status, Status::Success, "超时只是“还在跑”，不是失败");
         assert!(out.body.content.contains("还在跑"), "{}", out.body.content);
+        // 带上进度就省一次 status 往返（这里还没写出轨迹，所以提示里会提 status）
+        assert!(
+            out.body.content.contains("task status"),
+            "{}",
+            out.body.content
+        );
 
         // 收尾：别把 sleep 30 留着
         let _ = Task {

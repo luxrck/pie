@@ -117,10 +117,13 @@ pie "..." --tools "core,board,task"          # 逐个点名
 | --- | --- |
 | `spawn` | `pie <prompt> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合） |
 | `list` | 手上所有 task：`id / state / time / src / what`（最后一列是任务的一行摘要） |
-| `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+| `status` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage |
 | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
-| `wait` | 等它结束（`timeout_seconds` **默认不给 = 一直等**；`0` 同义），返回答案与 usage |
+| `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答 |
 | `cancel` | `killpg` 整个进程组 |
+
+**`wait` 与 `status` 的分工**：同一份内容（state / 进度 / 答复 / usage），一个**等**一个**不等**。
+所以 `wait` 超时的时候也会把进度带上（省一次往返），`status` 对已结束的 task 也会给出最终答复。
 
 ### 5.1 两种生命周期：`once`（默认）/ `resident`
 
@@ -131,8 +134,12 @@ pie "..." --tools "core,board,task"          # 逐个点名
 | | `once` | `resident`（`pie --resident`） |
 | --- | --- | --- |
 | 跑完首轮 | 退出 | **不退出**，等 `inbox` 消息继续跑 |
-| 拿结果 | `wait` | `wait` **直接报错**（它不会自己结束）—— 用 `status` / `/task follow` |
+| `wait` | 等进程退出（答案 + usage；**默认不限时**） | 等**下一轮回答**（基线 = 调用时最后一条 assistant；**默认 600s**，idle 则回“现在 idle”） |
+| `status` | 进度（已结束则带答复） | 进度（每轮回答落轨迹） |
 | 停 | 自然结束 | `cancel` |
+
+常驻的 `wait` **必须有界**（默认 `RESIDENT_WAIT_SECS = 600`）：它等的是“一次变化”，
+而一个 idle 的常驻 agent 永远不会自己动 —— 不限时就会把调用方挂到死。
 
 **谁给它发 “user message”**：任何能写 `<会话目录>/inbox.jsonl` 的东西 —— 父 agent 的
 `task send`、`mail`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的

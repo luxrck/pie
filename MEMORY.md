@@ -49,7 +49,10 @@
   `.running` 租约（`Session::announce_running`，`File::lock`，内核保证 SIGKILL 也释放）；
   **判活只看锁不看 pid**（pid 会复用，`cancel` 前必须确认锁在）。
   **两种生命周期**：`once`（跑完退出，`wait` 拿结果）/ `resident`（`pie --resident`：跑完首轮不退出，
-  继续等 `inbox` 消息；`wait` 对它**直接报错**，看用 `status`/`follow`、停用 `cancel`）。
+  继续等 `inbox` 消息；对它的 `wait` = **等下一轮回答**（默认 600s，基线=调用时最后一条
+  assistant；idle 回“现在 idle”），停用 `cancel`）。
+  `wait` / `status` 是**同一份内容（state/进度/答复/usage），一个等一个不等**：所以 `wait` 超时
+  带进度、`status` 对已结束的会给最终答复（限 20 行/1200 字）。
   递话统一走 `inbox.jsonl`（`task send` / `mail` / TUI 的 `/task send` / 外部脚本都行）。
   ⚠ 常驻循环等不到消息时**必须清空 input**——否则上一轮的 prompt 会被当成新输入反复重跑（真踩过，
   12 秒烧了 20+ 次模型调用；`next_resident_input` 有回归测试）。

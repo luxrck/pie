@@ -1451,10 +1451,20 @@ impl App {
                             crate::tools::hub::task::detail(&tasks, &children, rest)
                                 .unwrap_or_else(|| format!("没有这个 task: {rest}"))
                         };
-                        self.info_panel = Some((
-                            self.input.text().to_string(),
-                            text.lines().map(|l| (l.to_string(), 0)).collect(),
-                        ));
+                        // 面板高度按行数占位：太长会把消息流挤没（它没有滚动条），
+                        // 所以这里再兜一刀（`detail` 里已经把结果剪到 20 行）。
+                        let mut lines: Vec<(String, u8)> =
+                            text.lines().map(|l| (l.to_string(), 0)).collect();
+                        const MAX: usize = 30;
+                        if lines.len() > MAX {
+                            let total = lines.len();
+                            lines.truncate(MAX);
+                            lines.push((
+                                format!("…（共 {total} 行；全文在子会话的 session.jsonl）"),
+                                1,
+                            ));
+                        }
+                        self.info_panel = Some((self.input.text().to_string(), lines));
                     }
                     "cancel" => {
                         // 无参 = 杀掉所有**还在跑**的；带 id = 只杀那个。
