@@ -192,6 +192,21 @@ pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize) {
     (total, running)
 }
 
+/// 账本里的 id（内存 ∪ 磁盘），给 TUI 的子命令补全用。
+pub(crate) fn ids(tasks: &Tasks, children: &Path) -> Vec<String> {
+    let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        for h in map.values() {
+            out.insert(h.id.clone());
+        }
+    }
+    for f in scan(children) {
+        out.insert(f.name);
+    }
+    out.into_iter().collect()
+}
+
 /// **TUI 用的入口**：`/task cancel <id>`。返回给人看的一句话。
 pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String {
     let t = Task {

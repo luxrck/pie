@@ -1969,6 +1969,39 @@ impl App {
     ///   - `None`：整条输入换成候选（`/` 命令，含 `/model `/`/thinking `）。
     ///
     /// 光标处的 `@` 优先：它就住在光标旁，而 `/` 命令是整行的事。
+    /// `/task ...` 的子命令补全：`cancel` 与账本里的 id。
+    ///
+    /// 为什么住 App 而不是 `palette::matches`：id 来自 `SessionState` 的 `Tasks` 槽 + 磁盘扫描，
+    /// 是**动态**的；palette 那边是纯函数（只认静态命令表与模型/档位）。
+    fn task_completions(&self) -> Option<Vec<(String, String)>> {
+        let text = self.input.text();
+        let rest = text.strip_prefix("/task ")?;
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let ids = crate::tools::hub::task::ids(&tasks, &self.task_children);
+
+        // `/task cancel <prefix>` → 只列 id
+        if let Some(prefix) = rest.strip_prefix("cancel ") {
+            return Some(
+                ids.iter()
+                    .filter(|id| id.starts_with(prefix))
+                    .map(|id| (format!("/task cancel {id}"), "杀掉这个 task".to_string()))
+                    .collect(),
+            );
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        if "cancel".starts_with(rest) {
+            out.push((
+                "/task cancel ".to_string(),
+                "杀掉一个 task（/task cancel <id>）".to_string(),
+            ));
+        }
+        for id in ids.iter().filter(|id| id.starts_with(rest)) {
+            out.push((format!("/task {id}"), "看这个 task 的详情".to_string()));
+        }
+        Some(out)
+    }
+
     fn completions(&self) -> Completions {
         if let Some((from, fragment)) = self.file_token() {
             // `..` / `/` / `~/` 三档实时列目录（不依赖索引），其余走索引
@@ -1981,6 +2014,10 @@ impl App {
             if !items.is_empty() {
                 return (items, Some(from));
             }
+        }
+        // `/task ...`：子命令 `cancel` + **账本里的 id**（动态，palette 那个纯函数看不到）
+        if let Some(items) = self.task_completions() {
+            return (items, None);
         }
         (
             palette::matches(
@@ -3342,16 +3379,24 @@ mod tests {
         let screen = app.render_to_string(80, 24);
         let flat = squash(&screen);
         assert!(flat.contains("▸/compact"), "面板高亮首项：{screen}");
-        assert!(
-            flat.contains("/compactturns"),
-            "多词命令也在候选里：{screen}"
-        );
 
-        // Tab 接受高亮候选
+        // 子命令在**空格之后**才列（`/compact tools|turns|auto`）
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.input.set_text("/compact ");
+        let screen = app.render_to_string(80, 24);
+        let flat = squash(&screen);
+        assert!(flat.contains("/compacttools"), "子命令该列出来：{screen}");
+        assert!(flat.contains("/compactturns"), "{screen}");
+
+        app.input.set_text("/co");
+        let _ = app.render_to_string(80, 24);
+        // Tab 接受高亮候选（`/co` 现在只剩 `/compact` 一个 —— 子命令挪到空格之后）
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "/compact");
-        // ↓ 切到第二个候选再 Tab 接受
-        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+
+        // 空格之后 Tab 接受第一个子命令
+        app.input.set_text("/compact ");
+        app.palette_index = 0;
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "/compact tools");
 
@@ -4882,6 +4927,41 @@ mod tests {
             .as_ref()
             .is_some_and(|(for_input, _)| *for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
+    }
+
+    /// `/task` 的子命令补全：`cancel` 与账本里的 id（id 是动态的，所以住 App 而不是 palette）。
+    #[test]
+    fn task_completion_lists_cancel_and_ids() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-x");
+        std::fs::create_dir_all(&d).unwrap();
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 999_999, "started": 1_700_000_000_000u64}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
+        std::fs::write(d.join(".running"), "").unwrap();
+
+        app.input.set_text("/task ");
+        let items = app.task_completions().expect("该接管");
+        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(names.contains(&"/task cancel "), "{names:?}");
+        assert!(names.contains(&"/task t-x"), "{names:?}");
+
+        app.input.set_text("/task cancel ");
+        let items = app.task_completions().expect("该接管");
+        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(names, vec!["/task cancel t-x"]);
+
+        // 前缀过滤
+        app.input.set_text("/task ca");
+        let items = app.task_completions().expect("该接管");
+        assert_eq!(items.len(), 1, "{items:?}");
+
+        // 不是 `/task ` 开头的输入不接管（落回 palette）
+        app.input.set_text("/t");
+        assert!(app.task_completions().is_none());
     }
 
     /// `/task cancel`：结果进**消息流**（它是「发生过的事」），并且立刻让状态栏重算。

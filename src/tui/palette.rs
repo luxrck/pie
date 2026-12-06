@@ -29,8 +29,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/compact",
         "工具级 + 轮次级压缩（/compact [tools|turns|auto]）",
     ),
-    ("/compact tools", "只做工具级压缩"),
-    ("/compact turns", "只做轮次级压缩"),
     ("/clear", "归档当前窗口，开新窗口"),
     ("/cd", "切换工作目录（/cd <路径>；数据目录跟着走）"),
     #[cfg(feature = "repl")]
@@ -128,6 +126,21 @@ pub fn matches(
             })
             .collect();
     }
+    // `/compact <prefix>`：子命令（不再把三条完整命令并排塞进命令表 —— 那是"补全"的活）
+    if let Some(prefix) = value.strip_prefix("/compact ")
+        && allowed("/compact", busy)
+    {
+        const MODES: [(&str, &str); 3] = [
+            ("tools", "只做工具级压缩"),
+            ("turns", "只做轮次级压缩"),
+            ("auto", "自动（按水位）"),
+        ];
+        return MODES
+            .iter()
+            .filter(|(m, _)| m.starts_with(prefix))
+            .map(|(m, d)| (format!("/compact {m}"), (*d).to_string()))
+            .collect();
+    }
     COMMANDS
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(value) && allowed(cmd, busy))
@@ -160,7 +173,11 @@ fn allowed(cmd: &str, busy: bool) -> bool {
 
 /// 输入值是否已经是完整命令（此时回车直接提交，不再替换成候选）。
 pub fn is_complete_command(value: &str) -> bool {
-    COMMANDS.iter().any(|(cmd, _)| *cmd == value)
+    if COMMANDS.iter().any(|(cmd, _)| *cmd == value) {
+        return true;
+    }
+    // 子命令不在命令表里（它们由 `/compact <prefix>` 的补全产生），但敲完整就该直接执行。
+    matches!(value, "/compact tools" | "/compact turns" | "/compact auto")
 }
 
 /// 首词是不是已知命令名。
@@ -239,7 +256,32 @@ mod tests {
     fn matches_commands_by_prefix() {
         let found = matches("/co", &models(), "deepseek-flash", "high", &levels(), false);
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(names, vec!["/compact", "/compact tools", "/compact turns"]);
+        assert_eq!(names, vec!["/compact"], "子命令只在空格之后才列");
+
+        // 空格之后才展开子命令（`/compact tools` / `turns` / `auto`）
+        let found = matches(
+            "/compact ",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+            false,
+        );
+        let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["/compact tools", "/compact turns", "/compact auto"]
+        );
+        let found = matches(
+            "/compact t",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+            false,
+        );
+        let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(names, vec!["/compact tools", "/compact turns"]);
 
         // 完整命令也留着（面板不闪断）
         let found = matches(
