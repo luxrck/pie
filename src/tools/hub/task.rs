@@ -40,6 +40,38 @@ use serde_json::Value;
 
 use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 
+/// 从项目的 `SYSTEM.md` 里**只抽“任务列表渲染”那一节**。
+///
+/// 为什么不整份用它：`SYSTEM.md` 是**项目总约定**（人设、目录、常用命令、其它规矩…），
+/// 里面只有一小节跟 `/task` 有关。整份塞进渲染 prompt 既浪费 token，又容易让模型被
+/// 无关的话带跑（例如“先给一句总结”会直接破坏表格）。
+///
+/// 认的标题（不区分大小写，`contains` 匹配）：`任务列表` / `task list` / `task view`。
+/// 抽到**同级或更高级**的下一个标题为止；找不到就是 `None`（调用方用内置默认约定）。
+pub(crate) fn task_view_spec(system_md: &str) -> Option<String> {
+    fn heading_level(line: &str) -> Option<usize> {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        (hashes > 0 && hashes <= 6 && line[hashes..].starts_with(' ')).then_some(hashes)
+    }
+    let lines: Vec<&str> = system_md.lines().collect();
+    let start = lines.iter().position(|l| {
+        heading_level(l).is_some_and(|_| {
+            let lower = l.to_lowercase();
+            lower.contains("任务列表") || lower.contains("task list") || lower.contains("task view")
+        })
+    })?;
+    let level = heading_level(lines[start]).unwrap_or(2);
+    let mut out: Vec<&str> = vec![lines[start]];
+    for line in &lines[start + 1..] {
+        if heading_level(line).is_some_and(|l| l <= level) {
+            break;
+        }
+        out.push(line);
+    }
+    let text = out.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
@@ -1561,6 +1593,28 @@ mod tests {
 
     /// 超长 prompt 在列表里被截到一列宽（末尾 `…`）——不能把整行撑爆。
     #[test]
+    /// 从 `SYSTEM.md` 里**只抽那一节**：不是整份文件，也不能把后面同级的节一起吞进来。
+    #[test]
+    fn task_view_spec_takes_only_the_render_section() {
+        let md = "# 项目总则\n\n你是 pie…\n\n## 渲染任务列表\n\n用分组列表，不要表格。\n超过 8 条压成一行。\n\n### 例外\n\n空列表写（没有在跑的）。\n\n## 其它规矩\n\n提交信息用中文。\n";
+        let got = task_view_spec(md).expect("该抽到那一节");
+        assert!(got.starts_with("## 渲染任务列表"), "{got}");
+        assert!(got.contains("用分组列表"), "{got}");
+        assert!(got.contains("### 例外"), "子节该跟着走：{got}");
+        assert!(!got.contains("提交信息"), "不能把后面同级的节吞进来：{got}");
+        assert!(!got.contains("你是 pie"), "前面的内容不该混进来：{got}");
+
+        // 英文标题也认
+        let en = "## Task list\nUse a table.\n";
+        assert_eq!(
+            task_view_spec(en).as_deref(),
+            Some("## Task list\nUse a table.")
+        );
+
+        // 没这一节 → None（调用方用内置默认）
+        assert!(task_view_spec("# 只有别的\n随便写点。").is_none());
+    }
+
     fn one_liner_truncates_on_char_boundaries() {
         assert_eq!(one_liner("a\n b\t c", 40), "a b c");
         let long = "整理".repeat(30);
@@ -1686,7 +1740,8 @@ mod tests {
         );
     }
 
-    /// `mode=resident` 时命令里多一个 `--resident`。    #[tokio::test]
+    /// `mode=resident` 时命令里多一个 `--resident`。
+    #[tokio::test]
     async fn resident_mode_adds_the_flag() {
         let dir = tmp("argv-resident");
         let argv_file = dir.join("argv.txt");

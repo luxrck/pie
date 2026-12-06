@@ -500,13 +500,15 @@ impl App {
         let task_state = session.state.clone();
         let task_children = crate::tools::hub::task::ledger_root(&session.path);
         // `/task` 模型视图的格式约定（项目 `SYSTEM.md` 最深一份；没有就用内置通用格式）
+        // `/task` 模型视图的渲染约定：**只从项目 `SYSTEM.md` 里抽“任务列表”那一节**
+        // （整份文件里还有一大堆与渲染无关的约定，塞进 prompt 既浪费又容易跑偏）。
         let task_view_spec = {
             let config = &session.config;
             crate::config::prompt_layers(config)
                 .iter()
                 .rev()
                 .find_map(|dir| config.storage.system_file_at(dir))
-                .map(|f| f.text)
+                .and_then(|f| crate::tools::hub::task::task_view_spec(&f.text))
         };
         // resume 的历史：把已有对话回放进消息流**与 REPL 画布**（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。

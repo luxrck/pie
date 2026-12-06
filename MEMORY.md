@@ -59,7 +59,9 @@
   （不占主 agent 的回合 → 回合跑着也能按；TTL 10s 缓存，过期先画旧表再后台刷新，`R` 强刷，
   45s 超时；失败退回代码表）。**事实由 pie 先算好**（`rows_json`：id/state/time/task/`status.<id>`）
   —— 存活只能靠 `.running` 的租约锁判定，而 `flock(1)` 在 macOS 上根本不存在，让 guest 自己算是错的
-  （实测会漏报在跑的）。子进程 `--tools ""`，纯排版。**列的内容/格式住项目的 `SYSTEM.md`**（pie 不懂领域）。
+  （实测会漏报在跑的）。子进程 `--tools ""`，纯排版。**呈现形态住 `SYSTEM.md` 里那一节**
+  （标题含「任务列表」/`task list`/`task view`；只抽那一节，不整份 —— 里面还有一堆无关约定），
+  抽不到用内置默认表格；pie 不懂领域。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`）/ `list`（`id/state/time/src/what` 五列）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话）/ `wait`（**默认不限时**；`0` 同义）/ `cancel`（`killpg`）。
   **父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid / mode / prompt / tools）+
