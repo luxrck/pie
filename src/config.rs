@@ -1730,6 +1730,10 @@ impl Config {
         if let Some(toml_edit::Item::Table(table)) = doc.as_table_mut().get_mut("compaction") {
             table.decor_mut().set_prefix(CONFIG_COMPACTION_NOTE);
         }
+        // `[tui.task]` 默认为空（空表会被省掉）——但那个旋钮得让人找得到
+        if let Some(toml_edit::Item::Table(table)) = doc.as_table_mut().get_mut("tui") {
+            table.decor_mut().set_prefix(CONFIG_TUI_NOTE);
+        }
         format!("{CONFIG_HEADER}{doc}")
     }
 
@@ -1903,6 +1907,12 @@ const CONFIG_HEADER: &str = "\
 /// `[compaction]` 表头那行说明（`turn` / `tool` / `session` 光看名字猜不出含义）。
 /// 前面带一个空行：`toml_edit` 只在本就分节的表之间自动空行，挂 prefix 不会。
 const CONFIG_COMPACTION_NOTE: &str = "\n# 三级压缩：turn = 轮次级、tool = 工具输出级、session = 会话级（head / tail = 保留头尾几行、几条）\n";
+
+/// `[tui]` 表头那句：`[tui.task] render_prompt` 的默认值是 `None`（空表会被省略），
+/// 不写这一句用户根本不知道有这个旋钮。
+const CONFIG_TUI_NOTE: &str = "\n\
+     # `/task` 面板的模型视图约定：表格 / 分组列表 / 一行摘要都行；可写 {{data}} 占位。\n\
+     # 留空 = 内置默认表格。例：task = { render_prompt = \"按两行写，不要表格\" }\n";
 
 /// `toml::Value` → `toml_edit` 的项。
 ///
@@ -2771,6 +2781,26 @@ lean = true
             "{}",
             Config::default().render()
         );
+    }
+
+    /// `[tui.task] render_prompt`：默认是 `None`（空表会被省掉），但生成的配置里得
+    /// **能看到这个旋钮** —— 否则没人发现 `/task` 的呈现是可配的。
+    #[test]
+    fn tui_task_render_prompt_is_documented_in_the_generated_config() {
+        let text = Config::default().render();
+        assert!(
+            text.contains("task = { render_prompt"),
+            "生成的配置里该有这一行示例：{text}"
+        );
+
+        // 真写了就解析得出来，且能原样写回
+        let c: Config =
+            toml::from_str("[tui.task]\nrender_prompt = \"\"\"按两行写，不要表格\"\"\"\n").unwrap();
+        assert_eq!(
+            c.tui.task.render_prompt.as_deref(),
+            Some("按两行写，不要表格")
+        );
+        assert!(c.render().contains("按两行写，不要表格"), "{}", c.render());
     }
 
     /// `[files]` 段：三档 purpose 的字符串形状，以及没写的键取什么默认值。
