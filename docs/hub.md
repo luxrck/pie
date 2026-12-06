@@ -19,14 +19,18 @@
 
 ## 1. 怎么开
 
-**默认不装**（不是每个会话都需要共享能力）。点名才加：
+**默认不装**（不是每个会话都需要协作能力）。四个工具是一个**组**，与 `core` 同形：
 
 ```bash
-pie -p "..." --tools "core,board,announce,mail"
-pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
+pie -p "..." --tools "hub"                      # 协作四件（board / announce / mail / task）
+pie -p "..." --tools "core,hub"                 # 核心四件 + 协作四件（= 全部）
+pie -p "..." --tools "core,mail"                # 只给点对点
+pie -p "..." --tools "core,board,task"          # 逐个点名
 ```
 
-未点名的不会出现（有测试钉住：`hub_tools_are_opt_in_via_spec`）。
+组名在 token 级处理（`"hub"` 不会被当成 shell 子命令）；未点名的不会出现
+（有测试钉住：`hub_tools_are_opt_in_via_spec` 与 `tools_from_spec_selects_and_restricts` 里的
+`hub` / `core,hub` 断言）。
 
 ## 2. 存储：redb
 

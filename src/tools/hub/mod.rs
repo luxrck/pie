@@ -1,26 +1,33 @@
-//! `hub`：跨 agent 的**共享状态与通信**（redb 一个库，三种用法）。
+//! `hub`：**多 agent 协作**的一组工具——共享状态、通信、以及派生 subagent。
 //!
 //! | 工具 | 语义 | 方向 | 谁消费 |
 //! | --- | --- | --- | --- |
 //! | [`board`] | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖 | **pull** | agent 主动 `get` / `list` |
 //! | [`announce`] | 公告（append，topic 过滤，cursor 推进） | push（合并成一句） | agent 主动 `read` |
 //! | [`mail`] | 点对点指令，追加到目标会话的 `inbox.jsonl` | push | pie 的 `drain_inbox`（回合边界） |
+//! | [`task`] | 派生一个 subagent（独立 `pie` 子进程）并管理它 | — | 父 agent 用 `list` / `status` / `wait` |
 //!
 //! 一条纪律：**推的要少而准（announce/mail 有上限），拉的可以大（board）**。广播式聊天室是
 //! 反模式 —— 它会把每个 agent 的上下文灌满，还让产出互相趋同。
 //!
-//! 存储见 [`db`]：redb（纯 Rust，零 C 依赖，多进程访问），库文件默认 `<cwd>/.pie/hub.db`。
+//! 存储（前三件）见 [`db`]：redb（纯 Rust，零 C 依赖，多进程访问），库文件默认 `<cwd>/.pie/hub.db`。
+//! `task` 不用那个库：它管的是**进程**（子会话自己落盘）。
+//!
+//! **整组装卸**：`--tools "hub"` 一次四个（组名，与 `core` 同形）；也可以逐个点名。
 
 pub mod announce;
 pub mod board;
 pub mod db;
 pub mod mail;
+pub mod task;
 
 pub use announce::Announce;
 pub use board::Board;
 pub use mail::Mail;
+pub use task::Task;
 
-// 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**，`--tools "core,board"` 点名才加。
+// 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**；`--tools "hub"` 一次四个，
+// 也可以逐个点名（`"core,board,task"`）。
 
 #[cfg(test)]
 mod tests {

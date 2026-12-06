@@ -1208,8 +1208,9 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///   + 动态工具；想要 `repl` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,repl"`。
 ///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
 ///
-/// **`hub` 三件（`board` / `announce` / `mail`）默认不装**（不是每个会话都需要共享能力）：
-/// 要就点名，如 `"core,board"` / `"read,mail"` —— 未点名的不会出现。
+/// **`hub` 一组（`board` / `announce` / `mail` / `task`）默认不装**（不是每个会话都要协作能力）：
+/// `"hub"` 一次装四个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。
+/// 两个组名可以混写：`"core,hub"` = 全部（核心 + 协作 + 动态工具）。
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
 /// 得先知道工具都叫什么。
@@ -1219,14 +1220,14 @@ fn with_extra_tool(reg: Registry, name: &str) -> Registry {
         "board" => reg.with_tool::<Board>("board"),
         "announce" => reg.with_tool::<Announce>("announce"),
         "mail" => reg.with_tool::<Mail>("mail"),
-        "task" => reg.with_tool::<crate::tools::task::Task>("task"),
+        "task" => reg.with_tool::<crate::tools::hub::Task>("task"),
         _ => reg.with_tool::<Mail>("mail"),
     }
 }
 
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
-    /// **可选工具集**（不进默认集）：hub 三件 + task，点名才装（`--tools "core,board,task"`）。
+    /// **可选组**（不进默认集）：hub 四件；`--tools "hub"` 整组装上。
     const EXTRAS: [&str; 4] = ["board", "announce", "mail", "task"];
 
     let Some(spec) = spec.map(str::trim) else {
@@ -1246,11 +1247,12 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let mut enabled_plugins: Vec<String> = Vec::new();
     let mut allow_cmds: Vec<String> = Vec::new();
     let mut all_core = false;
+    let mut all_hub = false;
     for token in spec.split(',').map(str::trim) {
         if token.is_empty() {
             continue;
         }
-        // `core`（旧名 `builtin`）= 全量。**必须按 token 处理**（不是只匹配整串），
+        // `core`（旧名 `builtin`）= 核心全量。**必须按 token 处理**（不是只匹配整串），
         // 否则 `"core,board"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
         if token == "core" || token == "builtin" {
             if token == "builtin" {
@@ -1259,6 +1261,11 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
                 );
             }
             all_core = true;
+            continue;
+        }
+        // `hub` = 协作四件（board / announce / mail / task）。与 `core` 同形的组名。
+        if token == "hub" {
+            all_hub = true;
             continue;
         }
         if let Some(&name) = BUILTINS.iter().find(|b| **b == token) {
@@ -1278,16 +1285,26 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         }
     }
 
-    // `core` = 全量（核心 + 已加载的动态工具）；可与 hub 名字混写（`core,board`）。
-    // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明 core 被忽略。
-    if all_core {
+    // 组名：`core` = 核心全量（含动态工具）；`hub` = 协作四件。两者可混写。
+    // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明组被忽略。
+    if all_core || all_hub {
         if !allow_cmds.is_empty() {
             crate::log::warn(
-                "[tools] `core` 与 shell 子命令白名单同时给了：以白名单为准，核心全量被忽略",
+                "[tools] `core`/`hub` 与 shell 子命令白名单同时给了：以白名单为准，组被忽略",
             );
         } else {
-            let mut reg = registry;
-            for name in &enabled_extras {
+            let mut reg = if all_core {
+                registry
+            } else {
+                Registry::empty(registry.defaults.clone())
+            };
+            // `hub` = 整组；否则只装逐点名的那些（`core,board`）。
+            let extras: Vec<&str> = if all_hub {
+                EXTRAS.to_vec()
+            } else {
+                enabled_extras.clone()
+            };
+            for name in extras {
                 reg = with_extra_tool(reg, name);
             }
             return reg;
@@ -2838,6 +2855,24 @@ mod tests {
         let mut legacy_names = legacy.names();
         legacy_names.sort();
         assert_eq!(legacy_names, names, "旧名 builtin 该与 core 等价");
+
+        // `hub` = 整组（board / announce / mail / task），不含核心四件
+        let hub_only = tools_from_spec(Some("hub"), builtin());
+        let mut hub_names = hub_only.names();
+        hub_names.sort();
+        assert_eq!(hub_names, vec!["announce", "board", "mail", "task"]);
+
+        // `core,hub` = 全部
+        let both = tools_from_spec(Some("core,hub"), builtin());
+        let mut both_names = both.names();
+        both_names.sort();
+        assert_eq!(
+            both_names,
+            vec![
+                "announce", "bash", "board", "edit", "mail", "read", "task", "writ"
+            ],
+            "core + hub 该是八个"
+        );
 
         // `core` 可以跟 hub 名字混写：**不能**退化成“只允许 core 命令的受限 bash”。
         let mixed = tools_from_spec(Some("core,board"), builtin());

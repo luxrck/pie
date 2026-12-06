@@ -93,7 +93,8 @@ struct Cli {
     #[arg(long)]
     models: bool,
 
-    /// 限制可用工具（逗号分隔）：内置名（read/edit/writ/bash/repl）启用该工具，插件工具名（Python / shell）启用它，其余名字当 shell 子命令白名单
+    /// 限制可用工具（逗号分隔）。组名：`core` = 核心四件 + 动态工具，`hub` = 协作四件（board/announce/mail/task）；
+    /// 其余内置名（read/edit/writ/bash/repl）逐个启用，插件工具名启用它，其余名字当 shell 子命令白名单
     /// （如 `--tools read,ls,grep` = read + 只允许 ls/grep 的受限 bash）
     #[arg(long)]
     tools: Option<String>,

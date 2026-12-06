@@ -2,6 +2,21 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`hub` 变成一个**组名**：`--tools "hub"` = board + announce + mail + task）
+
+用户点出：`read/edit/writ/bash` 对应 `core`，那 `board/announce/mail/task` 也该有一个组名。
+于是：
+
+- `src/tools/task.rs` → `src/tools/hub/task.rs`（协作这一组住一个目录，与 `core/` 对称）；
+- `tools_from_spec` 多认一个组名 **`hub`** = `board` + `announce` + `mail` + `task`；
+  与 `core` 一样在 **token 级**处理（`"hub"` 不会被当成 shell 子命令），可混写：
+  `"core,hub"` = 八个，`"core,mail"` = 核心四件 + 点对点，`"hub,board"` 不重复装。
+- 组名与 shell 子命令白名单同时给时**以白名单为准**（更严）并 warn —— 与 `core` 同一条规则。
+
+测试：`tools_from_spec_selects_and_restricts` 里加了 `hub`（恰好四件）与 `core,hub`（八个）两条断言。
+
+验证：`cargo test --lib` 全绿；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`task`：`wait` 默认不限时 + `status` 看进度）
 
 用户点出两件：
