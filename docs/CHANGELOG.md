@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`task`：`wait` 默认不限时 + `status` 看进度）
+
+用户点出两件：
+
+1. **`wait` 不该有 10 分钟默认上限** —— task 本来就是长活，拦一个莫名其妙的超时只会逼人重跑。
+   改成 **不给 `timeout_seconds` = 一直等**（`0` 同义，与仓库里 `timeout_seconds` 的全局约定一致）。
+   超时那条路保留：给个上限就按时返回“还在跑”（**不是失败**），之后可以继续 `wait` 或 `cancel`。
+2. **正在跑的 task 能不能报进度**：
+
+   - **被动**（新增 `status` action，零配合）：读 `<子会话>/session.jsonl` 的尾巴 ——
+     最后一条 assistant 的工具调用 + 它说的话（截断 500 字）。父侧随时看，不打扰子 agent；
+   - **主动（结构化）**：子 agent 自己 `board put key="status.<id>" …`，监控面板
+     `board list prefix="status."` 收（这要求 spawn 时把 `board` 放进 `--tools`，prompt 里约定时机）；
+   - ⚠ 子 agent 用 `mail to=<父>` 汇报也可以，但父正在 `wait` 时回合被占 → 消息要等下一个
+     边界才生效。所以“父看进度”首选 `status` / 黑板，不是点对点消息。
+
+测试 +2：`progress_reads_the_last_tool_call_and_text`（轨迹尾巴解析 + 空轨迹不报错）、
+`wait_with_a_limit_reports_still_running`（有限等待返回 Success + “还在跑”，随后 cancel 收尾）。
+
+验证：`cargo test --lib` **557 全绿**；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`task` 工具：派 subagent = 一个独立的 `pie` 子进程）
 
 按用户点名的名字（`task`）落地。四个 action：

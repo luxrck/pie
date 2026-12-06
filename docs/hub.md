@@ -113,7 +113,8 @@ pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
 | --- | --- |
 | `spawn` | `pie -p <prompt> -s <dir> --mode json`，**立刻返回 id**（不阻塞回合） |
 | `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
-| `wait` | 等它结束（`timeout_seconds`，默认 600s，`0` = 无限），返回答案与 usage |
+| `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+| `wait` | 等它结束（`timeout_seconds` **默认不给 = 一直等**；`0` 同义），返回答案与 usage |
 | `cancel` | `killpg` 整个进程组 |
 
 - **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
@@ -124,6 +125,14 @@ pie -p "..." --tools "read,edit,writ,bash,mail"     # 只给点对点
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
 - 出参只取 stdout 的**最后一行非空行**（`{"answer","session","turns","usage"}`）；
   失败时正文带 stderr 的尾巴（截断 500 字）。
+- **进度分两档**：
+  - **被动**（不需要子 agent 配合）：`task status id=…` 读 `<子会话>/session.jsonl` 的尾巴
+    —— 最后一条 assistant 的工具调用 + 它说的话；
+  - **主动**（结构化）：子 agent 自己 `board put key="status.<自己的 id>" value='{…}' tags=["status"]`，
+    监控面板用 `board list prefix="status."` 收。这要求 spawn 时把 `board` 放进 `--tools`，
+    并在 prompt 里约定什么时候写（pie 不猜）。
+  - ⚠ 子 agent 也可以用 `mail to=<父>` 主动汇报，但**父正在 `wait` 时回合被占**，
+    消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 黑板。
 
 ## 6. 已接 / 未做
 

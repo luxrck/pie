@@ -8,7 +8,8 @@
 //! | --- | --- |
 //! | `spawn` | 起一个 `pie -p <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
 //! | `list` | 手上所有 task：状态 / 耗时 / 会话目录 |
-//! | `wait` | 等一个 task 结束（有上限），返回它的答案与用量 |
+//! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+//! | `wait` | 等一个 task 结束（默认**不限时**），返回它的答案与用量 |
 //! | `cancel` | 杀掉它的进程组（`killpg`） |
 //!
 //! 子进程的会话目录默认在 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状），
@@ -17,7 +18,7 @@
 //! ⚠ 子进程**不随父进程退出而死**（没有 kill_on_drop）：父被打断时让它跑完、自己落盘更安全。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +30,6 @@ use serde_json::Value;
 
 use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 
-/// `wait` 的缺省上限（秒）：没给 `timeout_seconds` 时用它。
-const DEFAULT_WAIT_SECS: u64 = 600;
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
@@ -50,10 +49,11 @@ pub struct Task {
     /// `spawn`：工作根（`-w`），默认继承父进程
     #[serde(default)]
     pub workspace: Option<String>,
-    /// `wait` / `cancel` 的目标 id
+    /// `status` / `wait` / `cancel` 的目标 id
     #[serde(default)]
     pub id: Option<String>,
-    /// `wait` 的上限（秒；`0` = 等到天荒地老）
+    /// `wait` 的上限（秒）。**不给 = 一直等**（task 本来就是长活）；`0` 同义
+    /// （与仓库里 `timeout_seconds` 的全局约定一致：`0` = 不限时）。
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
     /// 私有参数：`pie` 可执行文件（默认 `current_exe`）
@@ -116,6 +116,7 @@ impl Tool for Task {
         match self.action.as_str() {
             "spawn" => spawn(self, &ctx, &tasks).await,
             "list" => Ok(list(&tasks)),
+            "status" => status(self, &tasks),
             "wait" => wait(self, &tasks).await,
             "cancel" => cancel(self, &tasks),
             other => Ok(ToolOutput::failure(format!(
@@ -230,7 +231,7 @@ async fn spawn(task: Task, ctx: &Ctx, tasks: &Arc<Tasks>) -> ToolResult {
         },
     );
     Ok(ToolOutput::text(format!(
-        "{id} started（pid {pid}）→ {}\n用 `task wait id={id}` 收结果；递话用 `mail to={id}`",
+        "{id} started（pid {pid}）→ {}\n看进度 `task status id={id}`；收结果 `task wait id={id}`；递话 `mail to={id}`",
         dir.display()
     )))
 }
@@ -255,6 +256,95 @@ fn list(tasks: &Tasks) -> ToolOutput {
     ToolOutput::text(lines.join("\n"))
 }
 
+/// `status`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
+fn status(task: Task, tasks: &Tasks) -> ToolResult {
+    let Some(id) = task.id else {
+        return Ok(ToolOutput::failure("status 需要 id"));
+    };
+    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = map.get(&id) else {
+        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+    };
+    let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = format!(
+        "{id}  {}  {}s  → {}\n",
+        state.label(),
+        h.started.elapsed().as_secs(),
+        h.session_dir.display()
+    );
+    out.push_str(&progress_of(&h.session_dir));
+    Ok(ToolOutput::text(out))
+}
+
+/// 从 `<会话目录>/session.jsonl` 里读“最近在干什么”：最后一条 assistant 的工具调用 + 它说的话。
+///
+/// 这是**被动观测**（读它的轨迹），所以不需要子 agent 配合、也不会打扰它。
+/// 想让 task **主动上报**更结构化的进度（阶段 / 计数），让它自己调 `board put status.<id> …`
+/// —— 那需要 spawn 时把 `board` 放进 `--tools`。
+fn progress_of(dir: &Path) -> String {
+    let file = dir.join(crate::entry::FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return "（还没有轨迹：会话文件尚未写出）".to_string();
+    };
+    let mut tool: Option<String> = None;
+    let mut said: Option<String> = None;
+    for line in text.lines().rev().take(400) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if tool.is_none()
+            && let Some(call) = msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        {
+            let name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let args = call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            tool = Some(format!("{name}({})", clip(args)));
+        }
+        if said.is_none()
+            && let Some(t) = msg.get("content").and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            said = Some(clip(t));
+        }
+        if tool.is_some() && said.is_some() {
+            break;
+        }
+    }
+    match (tool, said) {
+        (None, None) => "（轨迹里还没有 assistant 消息）".to_string(),
+        (tool, said) => {
+            let mut out = String::from("最近：");
+            if let Some(t) = &tool {
+                out.push_str(&format!("调了 {t}"));
+            }
+            if let Some(s) = &said {
+                if tool.is_some() {
+                    out.push_str("；");
+                }
+                out.push_str(&format!("说「{s}」"));
+            }
+            out
+        }
+    }
+}
+
 async fn wait(task: Task, tasks: &Arc<Tasks>) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("wait 需要 id"));
@@ -266,7 +356,8 @@ async fn wait(task: Task, tasks: &Arc<Tasks>) -> ToolResult {
         };
         Arc::clone(&h.state)
     };
-    let secs = task.timeout_seconds.unwrap_or(DEFAULT_WAIT_SECS);
+    // 默认**不限时**：task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
+    let secs = task.timeout_seconds.unwrap_or(0);
     let deadline = if secs == 0 {
         None
     } else {
@@ -452,6 +543,71 @@ mod tests {
         .unwrap();
         assert!(list.body.content.contains("t-1"), "{}", list.body.content);
         assert!(list.body.content.contains("done"), "{}", list.body.content);
+    }
+
+    /// `status` 的实质是读它的轨迹尾巴：最后一条 assistant 的工具调用 + 它说的话。
+    #[test]
+    fn progress_reads_the_last_tool_call_and_text() {
+        let dir = tmp("progress");
+        let line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": "先跑测试",
+                "tool_calls": [{
+                    "function": {"name": "bash", "arguments": "{\"command\":\"pytest -q\"}"}
+                }]
+            }
+        });
+        std::fs::write(dir.join(crate::entry::FILE), format!("{line}\n")).unwrap();
+        let out = progress_of(&dir);
+        assert!(out.contains("bash("), "{out}");
+        assert!(out.contains("先跑测试"), "{out}");
+
+        // 没有轨迹 → 一句话说明，不报错
+        let empty = tmp("progress-empty");
+        assert!(progress_of(&empty).contains("还没有轨迹"));
+    }
+
+    /// `wait` 给了上限就按时返回“还在跑”（不是失败），之后 `cancel` 收尾。
+    #[tokio::test]
+    async fn wait_with_a_limit_reports_still_running() {
+        let dir = tmp("wait-limit");
+        let pie = fake_pie(&dir, "sleep 30");
+        let c = ctx(&dir);
+        spawn_task(&pie, "long").call(c.clone()).await.unwrap();
+
+        let out = Task {
+            action: "wait".into(),
+            prompt: None,
+            name: None,
+            tools: None,
+            workspace: None,
+            id: Some("long".into()),
+            timeout_seconds: Some(1),
+            _pie: None,
+            _children: None,
+        }
+        .call(c.clone())
+        .await
+        .unwrap();
+        assert_eq!(out.status, Status::Success, "超时只是“还在跑”，不是失败");
+        assert!(out.body.content.contains("还在跑"), "{}", out.body.content);
+
+        // 收尾：别把 sleep 30 留着
+        let _ = Task {
+            action: "cancel".into(),
+            prompt: None,
+            name: None,
+            tools: None,
+            workspace: None,
+            id: Some("long".into()),
+            timeout_seconds: None,
+            _pie: None,
+            _children: None,
+        }
+        .call(c)
+        .await;
     }
 
     #[tokio::test]

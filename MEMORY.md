@@ -41,7 +41,9 @@
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie -p … -s <父会话>/children/<name> --mode json`），四个 action：`spawn`（立刻返回 id）/
-  `list` / `wait`（默认 600s 上限）/ `cancel`（`killpg`）。递话走 `mail`（`inbox.jsonl`）。
+  `list` / `status`（读痕迹尾巴：最近调了什么工具）/ `wait`（**默认不限时**；`0` 同义）/
+  `cancel`（`killpg`）。递话走 `mail`（`inbox.jsonl`）；想结构化上报就让子 agent 自己
+  `board put status.<id> …`（需 spawn 时给 `board` 工具）。
   子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
   JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,mail,task"`）。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
