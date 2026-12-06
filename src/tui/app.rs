@@ -352,8 +352,9 @@ pub struct App {
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
+    /// 每行带样式档（0 plain / 1 dim / 2 accent），面板默认是 faint —— running 那几行要能亮起来。
     /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
-    info_panel: Option<(String, Vec<String>)>,
+    info_panel: Option<(String, Vec<(String, u8)>)>,
     /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
     ext_tabs: std::collections::BTreeMap<String, ExtTab>,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
@@ -1433,13 +1434,13 @@ impl App {
                 };
                 match sub {
                     "" => {
-                        let text = crate::tools::hub::task::snapshot(&tasks, &children);
-                        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        let mut lines = crate::tools::hub::task::snapshot_rows(&tasks, &children);
                         const MAX: usize = 20;
                         if lines.len() > MAX {
-                            let total = text.lines().count();
+                            let total = lines.len();
                             lines.truncate(MAX);
-                            lines.push(format!("…（共 {total} 行；`/task info <id>` 看单个）"));
+                            lines
+                                .push((format!("…（共 {total} 行；`/task info <id>` 看单个）"), 1));
                         }
                         self.info_panel = Some((self.input.text().to_string(), lines));
                     }
@@ -1452,7 +1453,7 @@ impl App {
                         };
                         self.info_panel = Some((
                             self.input.text().to_string(),
-                            text.lines().map(str::to_string).collect(),
+                            text.lines().map(|l| (l.to_string(), 0)).collect(),
                         ));
                     }
                     "cancel" => {
@@ -2507,11 +2508,14 @@ impl App {
         } else if let Some((_, lines)) = &self.info_panel {
             lines
                 .iter()
-                .map(|l| {
-                    ratatui::text::Line::from(ratatui::text::Span::styled(
-                        l.clone(),
-                        self.palette.style_faint(),
-                    ))
+                .map(|(text, style)| {
+                    let style = match style {
+                        2 => self.palette.style_emphasis(self.focused),
+                        1 => self.palette.style_muted(),
+                        3 | 4 => self.palette.style_error(),
+                        _ => self.palette.style_faint(),
+                    };
+                    ratatui::text::Line::from(ratatui::text::Span::styled(text.clone(), style))
                 })
                 .collect()
         } else if self.palette_hidden {
@@ -5056,7 +5060,7 @@ mod tests {
         // `/task info <id>`：找不到也走面板（一句话），不 panic
         app.command("task info t-nope");
         let (_, lines) = app.info_panel.as_ref().expect("面板该开着");
-        assert!(lines[0].contains("没有这个 task"), "{lines:?}");
+        assert!(lines[0].0.contains("没有这个 task"), "{lines:?}");
 
         // 输入一变就收起（由 draw 负责；这里直接验证判定条件）
         app.input.set_text("/task x");

@@ -129,38 +129,87 @@ pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
         .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("tasks"))
 }
 
-/// **TUI 用的入口**：不经过工具调用直接读账本（省一次模型调用）。
-pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
-    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lines = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for h in map.values() {
-        seen.insert(h.id.clone());
-        let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        lines.push(format!(
-            "{}  {:8}  {:>4}s  {}",
-            h.id,
-            state.label(),
-            h.started.elapsed().as_secs(),
-            h.session_dir.display()
-        ));
+/// 时长人性化：`42s` / `7m` / `2.6h` / `3d`（列宽固定 6，右对齐）。
+fn fmt_secs(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86399 => format!("{:.1}h", secs as f64 / 3600.0),
+        _ => format!("{}d", secs / 86400),
     }
+}
+
+/// **TUI 用的入口**：不经过工具调用直接读账本（省一次模型调用）。
+///
+/// 排版是给**人一眼扫**的：`id / state / time / src` 四列对齐，**不打全路径**
+/// （id 就是目录名；要路径用 `/task info <id>`）。`src` 只有两档：`mem` = 本进程手里的
+/// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
+pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
+    snapshot_rows(tasks, children)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
+/// TUI 用它把 running 那几行点亮，工具用 [`snapshot`]（纯文本）。
+pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)> {
+    // (id, state, 秒, src)
+    let mut rows: Vec<(String, String, u64, &'static str)> = Vec::new();
+    {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        for h in map.values() {
+            let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            rows.push((
+                h.id.clone(),
+                state.label().to_string(),
+                h.started.elapsed().as_secs(),
+                "mem",
+            ));
+        }
+    }
+    let known: std::collections::BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
     for f in scan(children) {
-        if seen.contains(&f.name) {
+        if known.contains(&f.name) {
             continue;
         }
-        lines.push(format!(
-            "{}  {:8}  {:>4}s  {}  （从磁盘恢复）",
+        let (alive, secs) = (f.alive(), f.elapsed_secs());
+        rows.push((
             f.name,
-            if f.alive() { "running" } else { "ended" },
-            f.elapsed_secs(),
-            f.session_dir.display()
+            if alive { "running" } else { "ended" }.to_string(),
+            secs,
+            "disk",
         ));
     }
-    if lines.is_empty() {
-        return "（没有 task）".to_string();
+    if rows.is_empty() {
+        return vec![("（没有 task）".to_string(), 1)];
     }
-    lines.join("\n")
+    let id_w = rows
+        .iter()
+        .map(|r| r.0.chars().count())
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    let mut out: Vec<(String, u8)> = vec![(
+        format!("{:<id_w$}  {:<7}  {:>6}  {}", "id", "state", "time", "src"),
+        1, // 表头 dim
+    )];
+    for (id, state, secs, src) in rows {
+        // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
+        let style = u8::from(state == "running") * 2;
+        out.push((
+            format!(
+                "{:<id_w$}  {:<7}  {:>6}  {}",
+                id,
+                state,
+                fmt_secs(secs),
+                src
+            ),
+            style,
+        ));
+    }
+    out
 }
 
 /// 给状态栏用的计数：`(总, 在跑)`（内存句柄表 ∪ 磁盘恢复的）。
@@ -239,15 +288,20 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
         })
     };
     if let Some((state, secs, dir)) = live {
-        let mut out = format!("{id}  {}  {secs}s  → {}\n", state.label(), dir.display());
+        let mut out = format!(
+            "{id}  {}  {}  → {}\n",
+            state.label(),
+            fmt_secs(secs),
+            dir.display()
+        );
         out.push_str(&progress_of(&dir));
         return Some(out);
     }
     let f = scan(children).into_iter().find(|f| f.name == id)?;
     let mut out = format!(
-        "{id}  {}  {}s  → {}  （从磁盘恢复）\n",
+        "{id}  {}  {}  → {}  （从磁盘恢复）\n",
         if f.alive() { "running" } else { "ended" },
-        f.elapsed_secs(),
+        fmt_secs(f.elapsed_secs()),
         f.session_dir.display()
     );
     out.push_str(&progress_of(&f.session_dir));
@@ -884,11 +938,7 @@ mod tests {
         let out = t.call(c.clone()).await.unwrap();
         assert!(out.body.content.contains("t-1"), "{}", out.body.content);
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
-        assert!(
-            out.body.content.contains("从磁盘恢复"),
-            "{}",
-            out.body.content
-        );
+        assert!(out.body.content.contains("disk"), "{}", out.body.content);
 
         // status：轨迹尾巴
         let mut t = base_task("status");
