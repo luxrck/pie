@@ -43,6 +43,9 @@ use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
+/// 账本根（子会话目录）的环境变量：`task spawn` 传给子进程 → **整棵 agent 树共用一份账本**。
+const TASK_ROOT_ENV: &str = "PIE_TASK_ROOT";
+
 /// 列表里任务描述列最多几个字符（`/task` 一行要装下 id / state / time / src）。
 const WHAT_MAX: usize = 48;
 
@@ -141,9 +144,17 @@ impl Tasks {
     }
 }
 
-/// 子会话目录：**就是 `<本会话目录>/children/`**（`Ctx.session_dir` 已经在那儿了，
-/// 不需要任何参数）。没有会话目录（临时会话）时兜底到 `<cwd>/.pie/tasks`。
+/// 子会话目录：**由环境变量 `PIE_TASK_ROOT` 决定，没有就是 `<本会话目录>/children/`**。
+///
+/// 为什么能来自环境：`task spawn` 会把**自己看到的那个根**传给子进程 → 整棵 agent 树共用
+/// 同一份账本，子 agent 的 `task list` 看得到父 agent 派的那批（也能接着派）。
+/// 没会话目录（临时会话）又没环境变量时兜底 `<cwd>/.pie/tasks`。
 pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
+    if let Some(root) = std::env::var_os(TASK_ROOT_ENV)
+        && !root.is_empty()
+    {
+        return PathBuf::from(root);
+    }
     ctx.session_dir
         .as_ref()
         .map(|d| d.join("children"))
@@ -735,9 +746,17 @@ pub(crate) fn spawn_now(
     if mode != "once" && mode != "resident" {
         return Err(format!("mode 只能是 once / resident（收到 {mode:?}）"));
     }
-    let name = name
-        .map(str::to_string)
-        .unwrap_or_else(|| tasks.next_name());
+    // 自动名：账本可能是**整棵树共用**的，`task-N` 已被别的 agent 用掉就不能再落同一个目录
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => {
+            let mut candidate = tasks.next_name();
+            while children.join(&candidate).exists() {
+                candidate = tasks.next_name();
+            }
+            candidate
+        }
+    };
     // 同名不能有两条**在跑的**（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的 task 上）；
     // 但**已结束**的可以复用这个名字（重跑一个失败/结束的 task 是最常见的用法）。
     let busy = {
@@ -784,7 +803,10 @@ pub(crate) fn spawn_now(
     }
     // 让子进程自己把这几样写进它的账本（`custom{runtime}`）—— 父不写子目录。
     cmd.env("PIE_TASK_PROMPT", prompt)
-        .env("PIE_TASK_MODE", &mode);
+        .env("PIE_TASK_MODE", &mode)
+        // 把**自己看到的账本根**传下去：子 agent 的 `task list` 因此看得到父派的那批，
+        // 它再 spawn 的孙子也落在同一个根里（整棵树共用一份账本）。
+        .env(TASK_ROOT_ENV, children);
     if let Some(tools) = tools {
         cmd.env("PIE_TASK_TOOLS", tools);
     }
@@ -1579,6 +1601,58 @@ mod tests {
         );
     }
 
+    /// **账本根继承**：`task spawn` 把 `PIE_TASK_ROOT` 传下去 —— 子 agent 的 `task list`
+    /// 因此看得到父派的那批（整棵 agent 树共用一份账本）。
+    #[tokio::test]
+    async fn spawn_passes_the_task_root_down() {
+        let dir = tmp("argv-root");
+        let out_file = dir.join("env.txt");
+        let pie = fake_pie(
+            &dir,
+            &format!("printf '%s' \"$PIE_TASK_ROOT\" > {}", out_file.display()),
+        );
+        let c = ctx(&dir);
+        let children = children_for(&c);
+        spawn_task(&pie, "root").call(c).await.unwrap();
+
+        for _ in 0..200 {
+            if out_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let got = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert_eq!(
+            got.trim(),
+            children.display().to_string(),
+            "子进程该拿到同一个账本根"
+        );
+    }
+
+    /// 共用账本时，自动名 `task-N` 撞到别人用过的目录就继续往后找（不能两条挤一个目录）。
+    #[tokio::test]
+    async fn auto_names_skip_dirs_taken_by_someone_else() {
+        let dir = tmp("argv-shared");
+        let argv_file = dir.join("argv.txt");
+        let pie = fake_pie(
+            &dir,
+            &format!("printf '%s\\n' \"$@\" > {}", argv_file.display()),
+        );
+        let c = ctx(&dir);
+        // 提前占掉 task-1 / task-2（模拟“别的 agent 已经用过”）
+        for n in ["task-1", "task-2"] {
+            std::fs::create_dir_all(children_for(&c).join(n)).unwrap();
+        }
+        let mut t = spawn_task(&pie, "ignored");
+        t.name = None; // 要自动名
+        let out = t.call(c).await.unwrap();
+        assert!(
+            out.body.content.contains("task-3"),
+            "该跳到 task-3：{}",
+            out.body.content
+        );
+    }
+
     /// spawn 传给子进程的 argv 形状：任务描述是**位置参数**（`pie [TASK]...`），**没有** `-p`。
     ///
     /// （这个 bug 溜过一次：假 pie 不校验参数，所以整条链路"看起来能跑"。）
@@ -1613,8 +1687,7 @@ mod tests {
         );
     }
 
-    /// `mode=resident` 时命令里多一个 `--resident`。
-    #[tokio::test]
+    /// `mode=resident` 时命令里多一个 `--resident`。    #[tokio::test]
     async fn resident_mode_adds_the_flag() {
         let dir = tmp("argv-resident");
         let argv_file = dir.join("argv.txt");
