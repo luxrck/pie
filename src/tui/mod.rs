@@ -52,10 +52,18 @@ pub async fn run(
     max_steps: Option<usize>,
     stream: Option<bool>,
 ) -> std::io::Result<()> {
+    // `PIE_STARTUP=1` 时把各阶段耗时写到 `<数据根>/startup.log`（不砸屏：启动阶段已经进了
+    // 备用屏，stderr 不能用）。默认零开销。
+    let t0 = std::time::Instant::now();
+    let watch = std::env::var_os("PIE_STARTUP").is_some();
+    let mut marks: Vec<(&'static str, u128)> = Vec::new();
     let mut terminal = init_terminal()?;
+    marks.push(("terminal", t0.elapsed().as_millis()));
     enable_modes();
 
-    let (app, rx) = app::App::new(session, max_steps, stream);
+    let (mut app, rx) = app::App::new(session, max_steps, stream);
+    marks.push(("app_new", t0.elapsed().as_millis()));
+    app.startup = Some((t0, marks, watch));
     let outcome = app.run(&mut terminal, rx).await;
 
     suspend_terminal();

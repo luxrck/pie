@@ -345,6 +345,8 @@ pub struct App {
     task_state: std::sync::Arc<crate::state::SessionState>,
     /// `/task` 扫的子会话目录（`<会话目录>/children`）。
     task_children: PathBuf,
+    /// `PIE_STARTUP=1` 时的启动计时：`(起点, 各阶段, 要不要写文件)`；首帧画完就消费掉。
+    pub(crate) startup: Option<(Instant, Vec<(&'static str, u128)>, bool)>,
     /// `/task follow` 的实时视图（tail -f 一个 task 的轨迹）；`Some` 时压过消息流。
     follow: Option<Follow>,
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
@@ -524,6 +526,7 @@ impl App {
             status_extra: std::collections::BTreeMap::new(),
             task_state,
             task_children,
+            startup: None,
             follow: None,
             task_hint_at: None,
             info_panel: None,
@@ -634,6 +637,18 @@ impl App {
                     terminal.set_cursor_position((x, y))?;
                 }
                 self.needs_draw = false;
+                // 首帧画完 → 启动计时落地（`PIE_STARTUP=1`）
+                if let Some((t0, mut marks, on)) = self.startup.take()
+                    && on
+                {
+                    marks.push(("first_frame", t0.elapsed().as_millis()));
+                    let line: Vec<String> =
+                        marks.iter().map(|(k, ms)| format!("{k}={ms}ms")).collect();
+                    let _ = std::fs::write(
+                        self.storage.root.join("startup.log"),
+                        format!("{}\n", line.join(" ")),
+                    );
+                }
             }
             tokio::select! {
                 maybe = events.next() => {
