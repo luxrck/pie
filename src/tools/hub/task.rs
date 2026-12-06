@@ -386,7 +386,38 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
     let Some(prompt) = task.prompt.filter(|p| !p.trim().is_empty()) else {
         return Ok(ToolOutput::failure("spawn 需要 prompt"));
     };
-    let name = task.name.unwrap_or_else(|| tasks.next_name());
+    match spawn_now(
+        &prompt,
+        task.name.as_deref(),
+        task.tools.as_deref(),
+        task.workspace.as_deref(),
+        task._pie.as_deref(),
+        tasks,
+        children,
+    ) {
+        Ok(text) => Ok(ToolOutput::text(text)),
+        Err(e) => Ok(ToolOutput::failure(e)),
+    }
+}
+
+/// **起一个 subagent 的同步核心**（工具与 TUI 共用）。
+///
+/// `tokio::process::Command::spawn` 本身是同步的；后台读管道用 `tokio::spawn`（要求调用方
+/// 在 runtime 里 —— CLI 和 TUI 都是）。所以这个函数不需要 `async`，TUI 的 `/task <prompt>`
+/// 才能直接调。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_now(
+    prompt: &str,
+    name: Option<&str>,
+    tools: Option<&str>,
+    workspace: Option<&str>,
+    pie: Option<&str>,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+) -> Result<String, String> {
+    let name = name
+        .map(str::to_string)
+        .unwrap_or_else(|| tasks.next_name());
     // 同名不能有两条**在跑的**（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的 task 上）；
     // 但**已结束**的可以复用这个名字（重跑一个失败/结束的 task 是最常见的用法）。
     let busy = {
@@ -395,25 +426,21 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
             .is_some_and(|h| !h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
     };
     if busy {
-        return Ok(ToolOutput::failure(format!(
+        return Err(format!(
             "已经有个叫 {name} 的 task 在跑：换个 name，或者先 wait / cancel 它"
-        )));
+        ));
     }
     let dir = children.join(&name);
     if alive(&dir) {
-        return Ok(ToolOutput::failure(format!(
+        return Err(format!(
             "{} 已经有一个活着的进程（.running 被持有）：换个 name",
             dir.display()
-        )));
+        ));
     }
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Ok(ToolOutput::failure(format!(
-            "子会话目录建不出来 {}: {e}",
-            dir.display()
-        )));
-    }
-    let exe = task
-        ._pie
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("子会话目录建不出来 {}: {e}", dir.display()))?;
+    let exe = pie
+        .map(str::to_string)
         .or_else(|| {
             std::env::current_exe()
                 .ok()
@@ -424,7 +451,7 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
     let mut cmd = tokio::process::Command::new(&exe);
     cmd
         // 任务描述是**位置参数**（`pie [OPTIONS] [TASK]...`）—— **没有** `-p`。
-        .arg(&prompt)
+        .arg(prompt)
         .arg("-s")
         .arg(&dir)
         .arg("--mode")
@@ -432,10 +459,10 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(tools) = &task.tools {
+    if let Some(tools) = tools {
         cmd.arg("--tools").arg(tools);
     }
-    if let Some(ws) = &task.workspace {
+    if let Some(ws) = workspace {
         cmd.arg("-w").arg(ws);
     }
     // 独立进程组：`cancel` 用 `killpg` 一次收掉孙进程。
@@ -447,14 +474,9 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
         cmd.as_std_mut().process_group(0);
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return Ok(ToolOutput::failure(format!(
-                "起不了 subagent（{exe}）: {e}；`[tools.task] _pie` 可以指到 pie 的路径"
-            )));
-        }
-    };
+    let mut child = cmd.spawn().map_err(|e| {
+        format!("起不了 subagent（{exe}）: {e}；`[tools.task] _pie` 可以指到 pie 的路径")
+    })?;
     let pid = child.id().unwrap_or(0);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -500,10 +522,42 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
             state,
         },
     );
-    Ok(ToolOutput::text(format!(
+    Ok(format!(
         "{id} started（pid {pid}）→ {}\n看进度 `task status id={id}`；收结果 `task wait id={id}`；递话 `mail to={id}`",
         dir.display()
-    )))
+    ))
+}
+
+/// **TUI 用的入口**：`/task cancel`（无参）= 杀掉所有**还在跑**的（先判活）。
+pub(crate) fn cancel_all(tasks: &Arc<Tasks>, children: &Path) -> String {
+    let mut killed: Vec<String> = Vec::new();
+    let live: Vec<(String, u32, Arc<Mutex<State>>)> = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .map(|h| (h.id.clone(), h.pid, Arc::clone(&h.state)))
+            .collect()
+    };
+    for (id, pid, state) in live {
+        let finished = state.lock().unwrap_or_else(|e| e.into_inner()).finished();
+        if finished {
+            continue;
+        }
+        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
+        killed.push(id);
+    }
+    for f in scan(children) {
+        if !f.alive() {
+            continue;
+        }
+        crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
+        killed.push(f.name);
+    }
+    if killed.is_empty() {
+        "没有在跑的 task".to_string()
+    } else {
+        format!("cancelled: {}", killed.join(", "))
+    }
 }
 
 fn list(tasks: &Tasks, children: &Path) -> ToolOutput {

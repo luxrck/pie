@@ -1248,13 +1248,9 @@ impl App {
         self.task_hint_at = Some(now);
         let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
             self.task_state.get_or_init(Default::default);
-        let (total, running) = crate::tools::hub::task::counts(&tasks, &self.task_children);
-        let text = match (total, running) {
-            (0, _) => None,
-            (1, 0) => Some("1 task".to_string()),
-            (_, 0) => Some(format!("{total} tasks")),
-            (_, r) => Some(format!("{r}/{total} tasks")),
-        };
+        // 只显示**在跑**的：全是 ended 的账本在状态栏上纯占地方（要看全量敲 `/task`）。
+        let (_, running) = crate::tools::hub::task::counts(&tasks, &self.task_children);
+        let text = (running > 0).then(|| format!("{running} running"));
         match text {
             Some(t) => {
                 self.status_extra.insert("tasks".to_string(), t);
@@ -1331,32 +1327,64 @@ impl App {
                 // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
                 let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
-                // `/task cancel <id>`：**人**的明确动作 —— 结果进消息流（它是「发生过的事」）。
-                if let Some(id) = arg
-                    .strip_prefix("cancel")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let text = crate::tools::hub::task::cancel_by(id, &tasks, &self.task_children);
-                    self.task_hint_at = None; // 立刻让状态栏重算
-                    self.push_notice(&text);
-                    return;
-                }
-                let text = if arg.is_empty() {
-                    crate::tools::hub::task::snapshot(&tasks, &self.task_children)
-                } else {
-                    crate::tools::hub::task::detail(&tasks, &self.task_children, arg)
-                        .unwrap_or_else(|| format!("没有这个 task: {arg}"))
+                let children = self.task_children.clone();
+                let (sub, rest) = match arg.split_once(char::is_whitespace) {
+                    Some((sub, rest)) => (sub, rest.trim()),
+                    None => (arg, ""),
                 };
-                // 面板高度跟着行数走：太多就截断（body 还得留活路）。
-                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-                const MAX: usize = 20;
-                if lines.len() > MAX {
-                    let total = text.lines().count();
-                    lines.truncate(MAX);
-                    lines.push(format!("…（共 {total} 行；`/task <id>` 看单个）"));
+                match sub {
+                    "" => {
+                        let text = crate::tools::hub::task::snapshot(&tasks, &children);
+                        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                        const MAX: usize = 20;
+                        if lines.len() > MAX {
+                            let total = text.lines().count();
+                            lines.truncate(MAX);
+                            lines.push(format!("…（共 {total} 行；`/task info <id>` 看单个）"));
+                        }
+                        self.info_panel = Some((self.input.text().to_string(), lines));
+                    }
+                    "info" => {
+                        let text = if rest.is_empty() {
+                            "info 需要 id".to_string()
+                        } else {
+                            crate::tools::hub::task::detail(&tasks, &children, rest)
+                                .unwrap_or_else(|| format!("没有这个 task: {rest}"))
+                        };
+                        self.info_panel = Some((
+                            self.input.text().to_string(),
+                            text.lines().map(str::to_string).collect(),
+                        ));
+                    }
+                    "cancel" => {
+                        // 无参 = 杀掉所有**还在跑**的；带 id = 只杀那个。
+                        let text = if rest.is_empty() {
+                            crate::tools::hub::task::cancel_all(&tasks, &children)
+                        } else {
+                            crate::tools::hub::task::cancel_by(rest, &tasks, &children)
+                        };
+                        self.task_hint_at = None;
+                        self.push_notice(&text);
+                    }
+                    "tail" | "follow" => {
+                        // 下一步做；现在先占住这两个保留字 —— 否则 `/task tail t-a` 会把
+                        // "tail t-a" 当成任务描述发出去。
+                        self.push_notice("`/task tail` 还没做（下一步）");
+                    }
+                    _ => {
+                        // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
+                        // 名字自动（`task-<序号>`），工具集跟随默认。
+                        match crate::tools::hub::task::spawn_now(
+                            arg, None, None, None, None, &tasks, &children,
+                        ) {
+                            Ok(text) => {
+                                self.task_hint_at = None;
+                                self.push_notice(&text);
+                            }
+                            Err(e) => self.push_notice(&e),
+                        }
+                    }
                 }
-                self.info_panel = Some((self.input.text().to_string(), lines));
             }
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
@@ -1977,37 +2005,44 @@ impl App {
     ///   - `None`：整条输入换成候选（`/` 命令，含 `/model `/`/thinking `）。
     ///
     /// 光标处的 `@` 优先：它就住在光标旁，而 `/` 命令是整行的事。
-    /// `/task ...` 的子命令补全：`cancel` 与账本里的 id。
+    /// `/task ...` 的子命令补全：`info` / `cancel` / `tail` / `follow`，以及它们后面的 id。
     ///
-    /// 为什么住 App 而不是 `palette::matches`：id 来自 `SessionState` 的 `Tasks` 槽 + 磁盘扫描，
-    /// 是**动态**的；palette 那边是纯函数（只认静态命令表与模型/档位）。
+    /// 为什么住 App：id 来自 `SessionState` 的 `Tasks` 槽 + 磁盘扫描，是**动态**的；
+    /// palette 那边是纯函数（只认静态命令表与模型/档位）。
+    ///
+    /// ⚠ **`/task <裸参数>` 是 prompt（手动 spawn）**，所以补全里不列 id —— 否则用户
+    /// 会以为敲 id 是"看详情"，实际是把 id 当任务描述发出去。
     fn task_completions(&self) -> Option<Vec<(String, String)>> {
         let text = self.input.text();
         let rest = text.strip_prefix("/task ")?;
+
+        // 子命令后面：列 id
+        const SUBS: [(&str, &str); 4] = [
+            ("info", "看这个 task 的详情"),
+            ("cancel", "杀掉这个 task"),
+            ("tail", "实时跟它的轨迹（新 tab，`/tab off` 回来）"),
+            ("follow", "同 `/task tail`"),
+        ];
         let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         let ids = crate::tools::hub::task::ids(&tasks, &self.task_children);
-
-        // `/task cancel <prefix>` → 只列 id
-        if let Some(prefix) = rest.strip_prefix("cancel ") {
-            return Some(
-                ids.iter()
-                    .filter(|id| id.starts_with(prefix))
-                    .map(|id| (format!("/task cancel {id}"), "杀掉这个 task".to_string()))
-                    .collect(),
-            );
+        for (sub, desc) in SUBS {
+            if let Some(prefix) = rest.strip_prefix(&format!("{sub} ")) {
+                return Some(
+                    ids.iter()
+                        .filter(|id| id.starts_with(prefix))
+                        .map(|id| (format!("/task {sub} {id}"), desc.to_string()))
+                        .collect(),
+                );
+            }
         }
-        let mut out: Vec<(String, String)> = Vec::new();
-        if "cancel".starts_with(rest) {
-            out.push((
-                "/task cancel ".to_string(),
-                "杀掉一个 task（/task cancel <id>）".to_string(),
-            ));
-        }
-        for id in ids.iter().filter(|id| id.starts_with(rest)) {
-            out.push((format!("/task {id}"), "看这个 task 的详情".to_string()));
-        }
-        Some(out)
+        // 裸 `/task `：只列子命令
+        Some(
+            SUBS.iter()
+                .filter(|(sub, _)| sub.starts_with(rest))
+                .map(|(sub, desc)| (format!("/task {sub} "), (*desc).to_string()))
+                .collect(),
+        )
     }
 
     fn completions(&self) -> Completions {
@@ -4923,8 +4958,8 @@ mod tests {
         assert!(!lines.is_empty());
         assert_eq!(app.cells.len(), before, "面板不进消息流");
 
-        // 带 id：找不到也走面板（一句话），不 panic
-        app.command("task t-nope");
+        // `/task info <id>`：找不到也走面板（一句话），不 panic
+        app.command("task info t-nope");
         let (_, lines) = app.info_panel.as_ref().expect("面板该开着");
         assert!(lines[0].contains("没有这个 task"), "{lines:?}");
 
@@ -5004,11 +5039,23 @@ mod tests {
         std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
 
+        // 裸 `/task ` 只列子命令（id 不是子命令 —— 裸参数是 prompt）
         app.input.set_text("/task ");
         let items = app.task_completions().expect("该接管");
         let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(names.contains(&"/task info "), "{names:?}");
         assert!(names.contains(&"/task cancel "), "{names:?}");
-        assert!(names.contains(&"/task t-x"), "{names:?}");
+        assert!(names.contains(&"/task tail "), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("t-x")),
+            "不该列 id：{names:?}"
+        );
+
+        // 子命令后面才列 id
+        app.input.set_text("/task info ");
+        let items = app.task_completions().expect("该接管");
+        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(names, vec!["/task info t-x"]);
 
         app.input.set_text("/task cancel ");
         let items = app.task_completions().expect("该接管");
@@ -5023,6 +5070,33 @@ mod tests {
         // 不是 `/task ` 开头的输入不接管（落回 palette）
         app.input.set_text("/t");
         assert!(app.task_completions().is_none());
+    }
+
+    /// `/task <prompt>` 是**手动 spawn**（不经过模型）：不是保留字就一律当任务描述。
+    ///
+    /// ⚠ 要 tokio runtime：`spawn_now` 里用 `tokio::process::Command` + `tokio::spawn`
+    /// （TUI 主循环和 CLI 都在 runtime 里）。
+    #[tokio::test]
+    async fn task_with_a_bare_argument_spawns() {
+        let mut app = test_app();
+        app.command("task 用 bash 跑 echo hi");
+        let last = last_notice(&app);
+        // 测试进程的 current_exe 不是 pie，起不来 —— 但**走的是 spawn 分支**（错误信息能认出来）
+        assert!(
+            last.contains("起不了 subagent") || last.contains("started"),
+            "该走 spawn 分支：{last}"
+        );
+    }
+
+    /// `/task cancel`（无参）= 杀掉所有在跑的。
+    #[test]
+    fn task_cancel_without_id_kills_everything_running() {
+        let mut app = test_app();
+        let last = {
+            app.command("task cancel");
+            last_notice(&app)
+        };
+        assert!(last.contains("没有在跑的 task"), "{last}");
     }
 
     /// `/task cancel`：结果进**消息流**（它是「发生过的事」），并且立刻让状态栏重算。
@@ -5056,13 +5130,27 @@ mod tests {
         std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
 
+        // 已结束的不占状态栏（只显示在跑的）
+        app.task_hint_at = None;
+        app.refresh_task_hint(std::time::Instant::now());
+        assert!(
+            !app.status_extra.contains_key("tasks"),
+            "ended 的不该上状态栏"
+        );
+
+        // 持住租约 = 在跑 → 才有那一段
+        let lease = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join(".running"))
+            .unwrap();
+        lease.lock().unwrap();
         app.task_hint_at = None;
         app.refresh_task_hint(std::time::Instant::now());
         assert_eq!(
             app.status_extra.get("tasks").map(String::as_str),
-            Some("1 task"),
-            "一条已结束的 task 也该计数"
+            Some("1 running")
         );
+        drop(lease);
 
         // 清掉 → 段摘掉
         std::fs::remove_dir_all(&d).unwrap();
