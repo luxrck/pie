@@ -1199,10 +1199,15 @@ impl App {
             return;
         }
         if self.busy {
-            // 回合进行中先把输入挡回去（唯一的停止入口是 `Esc`，2026-09-23 移除了 `/stop`）。
+            // 回合进行中：**只读命令**照常放行 —— `/task` 就是为这个生的（监控恰恰那时最需要，
+            // 它不拿会话锁）。其余输入照旧挡回去（唯一的停止入口仍是 `Esc`）。
             // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
-            self.toast("回合进行中（按 Esc 停止）", false);
-            return;
+            let read_only =
+                palette::is_known_command(trimmed) && palette::allowed_while_busy(trimmed);
+            if !read_only {
+                self.toast("回合进行中（按 Esc 停止）", false);
+                return;
+            }
         }
         if let Some(cmd) = trimmed.strip_prefix('/') {
             // `/` 开头但不是已知命令（粘进来的绝对路径最常见）→ 当**普通消息**发出去
@@ -4927,6 +4932,39 @@ mod tests {
             .as_ref()
             .is_some_and(|(for_input, _)| *for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
+    }
+
+    /// 回合进行中：**只读命令**（`/task`）照常能用，普通输入仍被挡（toast，不进消息流）。
+    #[test]
+    fn read_only_commands_survive_a_busy_turn() {
+        let mut app = test_app();
+        app.busy = true;
+
+        app.input.set_text("/task");
+        app.submit();
+        assert!(
+            app.info_panel.is_some(),
+            "`/task` 不拿会话锁，回合进行中该能用（监控恰恰那时最需要）"
+        );
+
+        // 普通输入照旧被挡：进 toast，不进消息流
+        let before = app.cells.len();
+        app.toast = None;
+        app.input.set_text("你好");
+        app.submit();
+        assert_eq!(app.cells.len(), before, "回合进行中不该发出去");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("回合进行中")),
+            "该给一条 toast"
+        );
+
+        // 会拿锁的命令也照旧被挡
+        app.toast = None;
+        app.input.set_text("/status");
+        app.submit();
+        assert!(app.toast.is_some(), "`/status` 要锁，busy 时该被挡");
     }
 
     /// `/task` 的子命令补全：`cancel` 与账本里的 id（id 是动态的，所以住 App 而不是 palette）。

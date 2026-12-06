@@ -148,6 +148,17 @@ pub fn matches(
         .collect()
 }
 
+/// 这条命令在**回合进行中**能不能用。
+///
+/// 判据只有一个：它要不要拿会话锁。`/task`（读账本）、`/help`、`/tab`、`/exit`、`/balance`
+/// 都不拿 —— 回合跑着时照样能用，而"看 task 跑到哪了"恰恰那时最需要。
+pub fn allowed_while_busy(text: &str) -> bool {
+    let name = text.split_whitespace().next().unwrap_or("");
+    !BUSY_BLOCKED
+        .iter()
+        .any(|b| b.split_whitespace().next() == Some(name))
+}
+
 /// **回合进行中**（会话锁被那一轮占着）用不了的命令。
 ///
 /// 它们都会走 `with_session*`，那时候只会回一句「此刻不可用」—— 面板干脆不列，省得用户选了
