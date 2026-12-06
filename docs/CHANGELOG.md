@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（修：redb 不支持多进程共享句柄 —— 10 个 subagent 里 4 个写不进黑板）
+
+实测暴露的真 bug。造了 10 个 subagent 并行跑 4 阶段管线、每阶段 `board put` 一次，结果
+**只有 6 条 `status.*` 写进去**。原因在 `board` 的 tool 结果里：
+
+```
+[工具错误] 打开 hub /…/.pie/hub.db 失败: Database already open. Cannot acquire lock.
+```
+
+`db.rs` 的旧注释写着“官方声明支持多进程访问（含多写者）”——**那是错的**：redb 5 的
+`Database` 一打开就持有整文件的排他锁，直到 `drop`（见 redb 文档 “Dropping the Database …
+the file lock is released”）。而旧的 `db::open` 还**按路径缓存 `Arc<Database>`**，于是
+哪个进程先开过，就占着锁直到进程退出 —— 后来的进程一次都拿不到。
+
+修法：**不缓存**，一次工具调用 = 一次开-用-关（`db::open` 返回 `Database`，函数末尾 drop），
+遇到 `Database already open` 短重试（40 × 25ms，约 1s）。语义仍是单写者（redb 的模型），
+但持锁窗口从“进程生命周期”降到毫秒级。
+
+验证：6 个并发 `pie` 各自 `board put` → **6/6 成功，seq 1..6 连续**（`/tmp/hubtest` 隔离库）。
+测试把 `two_db_handles_open_at_once_both_commit`（断言两个句柄能同时开，是错的前提）换成
+`opening_waits_for_a_concurrent_holder_to_finish`（另一个持有者 100ms 后放手 → 这边重试后拿到）。
+
+文档同步：`db.rs` / `hub/mod.rs` 模块头、`docs/hub.md §2`、`MEMORY.md` 都把“支持多进程共享”
+改准，并写清“绝不能缓存句柄”的理由。
+
+`cargo test --lib` **586 全绿**（连跑 3 次稳定）。
+
 ## 2026-12-05（六）（`time` 列改成“一共花了多久”）
 
 用户点出来的：`/task` / `task list` 的 `time` 一直涨 —— 一小时前跑完的显示 `1.0h`。因为它是

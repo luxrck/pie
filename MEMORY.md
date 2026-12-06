@@ -36,9 +36,11 @@
   （pull 却要求 agent 记得读），而且它折叠时那句“用 board 取完整事实”是假的（折叠的条目不在 board）。
   「变了什么」现在由 `board list since=<上次的 seq>` 回答（upsert 也算变化）；「某个 agent
   发生过什么」由它自己的 `session.jsonl` 回答。**判据：没有消费者的原语是负债。**
-  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的
-  存储依赖），库文件 `<cwd>/.pie/hub.db`，进程内按路径缓存 `Arc<Database>`（redb 5.0 同进程二次
-  `create` 会报 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
+  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的存储依赖），库文件 `<cwd>/.pie/hub.db`。
+  ⚠ **redb 5 不支持多进程同时打开**（`Database` 一打开就独占整文件，直到 drop）——所以是
+  **一次工具调用 = 一次开-用-关** + 短重试（40×25ms），**绝不能按路径缓存句柄**：
+  那样谁先开过谁占着锁到进程退出，十个 subagent 里只有先开的那个能写黑板（2026-12-05 实测：
+  10 个里 6 个写进、4 个全程 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
   设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
   `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以 `mail` 是闭环的。
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的

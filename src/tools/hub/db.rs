@@ -1,7 +1,10 @@
-//! `hub` 的存储：redb（纯 Rust 嵌入式 KV，MVCC + 多进程访问）。
+//! `hub` 的存储：redb（纯 Rust 嵌入式 KV，MVCC）。
 //!
-//! 为什么不是 SQLite：`rusqlite` 是 C 依赖；redb 零 C 依赖、单文件、ACID，而且官方明确
-//! 支持「多进程访问同一个库（单写或多写）」，正好覆盖「几个 pie 进程共用一个黑板」。
+//! 为什么不是 SQLite：`rusqlite` 是 C 依赖；redb 零 C 依赖、单文件、ACID。
+//!
+//! ⚠ **redb 5 不支持多进程同时打开**：`Database` 一打开就持有整文件的排他锁，直到 `drop`。
+//! 所以“几个 pie 进程共用一个黑板”靠的是**开-用-关**（每次工具调用一次）+ 短重试把持锁窗口
+//! 压到毫秒级，**不是**共享句柄。见 [`open`]。
 //!
 //! 两张表（键/值都是 UTF-8 字符串，值是 JSON 文本 —— 结构留在调用方，库里只当账本）：
 //!
@@ -14,6 +17,7 @@
 //! redb 不会因为它们存在而报错。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use redb::{Database, ReadableTable, TableDefinition};
 
@@ -43,45 +47,62 @@ pub(crate) fn path_in(cwd: &Path) -> PathBuf {
     cwd.join(".pie").join("hub.db")
 }
 
-/// 进程内缓存：**同一个库文件在一个进程里只能有一个 `Database`**。
+/// 打开（没有就建）并确保两张表存在。**没有缓存** —— 拿到就用，函数结束 `drop` 时释放文件锁。
 ///
-/// redb 5.0 在**同进程**第二次 `create` 同一路径会直接报 `Database already open`（进程内的
-/// 锁表，不是文件锁）；而工具是可以并行调用的（`parallel_tools` 默认开），所以必须复用。
-/// 跨进程不需要我们管：redb 自己用文件锁协调（官方声明支持多进程访问，含多写者）。
-static CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Database>>>,
-> = std::sync::OnceLock::new();
+/// ⚠ 这一版修的是一个真 bug。以前按路径缓存 `Arc<Database>`，注释还写着“官方声明支持多进程访问”
+/// —— **那是错的**：redb 5 的 `Database` 一打开就持有整文件的排他锁，直到 `drop`（见 redb 的
+/// `Database` 文档：“Dropping the Database ... the file lock is released”）。于是哪个进程先开过，
+/// 就占着锁直到退出 —— 十个 subagent 里只有先开的那个能用黑板，其余全程
+/// `Database already open. Cannot acquire lock.`（2026-12-05 实测：10 个里 6 个写进、4 个一次都没成）。
+///
+/// 现在：**一次工具调用 = 一次开-关**，持锁窗口压到毫秒级，冲突用短重试兜住。
+/// 语义仍是**单写者**（redb 的模型），但不再有人占着锁到进程退出。
+pub(crate) fn open(path: &Path) -> Result<Database, String> {
+    /// 重试次数 × 间隔 ≈ 最多等 1s。黑板操作都是毫秒级，正常一次就过。
+    const TRIES: usize = 40;
+    const WAIT: Duration = Duration::from_millis(25);
 
-/// 打开（没有就建）并**确保四张表存在**；同进程内按路径复用同一个句柄。
-///
-/// 每次工具调用都走这里：进程内是 `Arc` 克隆（零成本），跨进程靠 redb 自己的锁。
-pub(crate) fn open(path: &Path) -> Result<std::sync::Arc<Database>, String> {
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(db) = map.get(path) {
-        return Ok(std::sync::Arc::clone(db));
-    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("hub 目录建不出来 {}: {e}", dir.display()))?;
     }
-    let db =
-        Database::create(path).map_err(|e| format!("打开 hub {} 失败: {e}", path.display()))?;
-    // 建表是幂等的：写事务里 `open_table` 不存在就建。空事务 commit 也不会产生垃圾页。
+    let mut last = String::new();
+    for attempt in 0..TRIES {
+        match Database::create(path) {
+            Ok(db) => {
+                ensure_tables(&db)?;
+                return Ok(db);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !msg.contains("already open") {
+                    return Err(format!("打开 hub {} 失败: {e}", path.display()));
+                }
+                last = msg;
+                if attempt + 1 < TRIES {
+                    std::thread::sleep(WAIT);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "黑板正被别的进程占用（重试 {} 次仍未拿到锁）：{last}",
+        TRIES
+    ))
+}
+
+/// 建表（幂等）：写事务里 `open_table` 不存在就建，空事务 commit 也不产生垃圾页。
+fn ensure_tables(db: &Database) -> Result<(), String> {
     let txn = db
         .begin_write()
         .map_err(|e| format!("hub 写事务失败: {e}"))?;
     {
-        // 两张表的 key/value 类型各不相同，不能放同一个数组里循环。
         txn.open_table(BOARD)
             .map_err(|e| format!("hub 建表失败（board）: {e}"))?;
         txn.open_table(META)
             .map_err(|e| format!("hub 建表失败（meta）: {e}"))?;
     }
-    txn.commit().map_err(|e| format!("hub 建表提交失败: {e}"))?;
-    let db = std::sync::Arc::new(db);
-    map.insert(path.to_path_buf(), std::sync::Arc::clone(&db));
-    Ok(db)
+    txn.commit().map_err(|e| format!("hub 建表提交失败: {e}"))
 }
 
 /// 毫秒时间戳（只用于展示与排序，不要求单调）。

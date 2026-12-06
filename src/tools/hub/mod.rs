@@ -13,7 +13,8 @@
 //! 就是那张表，它没有任何消费者；而“某个 agent 发生过什么”本来就在它自己的
 //! `session.jsonl` 里）。
 //!
-//! 存储（前两件）见 [`db`]：redb（纯 Rust，零 C 依赖，多进程访问），库文件默认 `<cwd>/.pie/hub.db`。
+//! 存储（前两件）见 [`db`]：redb（纯 Rust，零 C 依赖；**单进程持有**，靠“开-用-关 + 重试”共享），
+//! 库文件默认 `<cwd>/.pie/hub.db`。
 //! `task` 不用那个库：它管的是**进程**（子会话自己落盘）。
 //!
 //! **整组装卸**：`--tools "hub"` 一次三个（组名，与 `core` 同形）；也可以逐个点名。
@@ -246,29 +247,43 @@ mod tests {
         );
     }
 
-    /// 两个 `Database` **同时打开**同一个库文件（redb 的多进程模型），交替提交各自的事务：
-    /// 谁都不该丢、也不该有 `DatabaseAlreadyOpen` 之类的错。这是选 redb 的前提，钉住它。
+    /// **同一个库文件同时只能有一个 `Database` 打开**（redb 5 打开期间独占文件锁）——
+    /// 所以 `db::open` 不缓存句柄，而是**开-用-关** + 短重试。这条钉住那个重试。
+    ///
+    /// （以前这里是相反的断言：以为 redb 支持多进程共享句柄，于是缓存了 `Arc<Database>`。
+    /// 结果是十个 subagent 里只有先开的那个能用黑板。见 `db::open` 的注释。）
     #[tokio::test]
-    async fn two_db_handles_open_at_once_both_commit() {
-        let dir = tmp("two-handles");
+    async fn opening_waits_for_a_concurrent_holder_to_finish() {
+        let dir = tmp("db-lock");
         let path = dir.join(".pie").join("hub.db");
-        let db1 = db::open(&path).unwrap();
-        let db2 = db::open(&path).unwrap();
 
-        for (db, key) in [(&db1, "k.1"), (&db2, "k.2"), (&db1, "k.3")] {
-            let txn = db.begin_write().unwrap();
-            {
-                let mut t = txn.open_table(db::BOARD).unwrap();
-                t.insert(key, "v").unwrap();
-            }
-            txn.commit().unwrap();
-        }
+        // 另一个“进程”先占住（100ms）
+        let holder = path.clone();
+        let t = std::thread::spawn(move || {
+            let db = db::open(&holder).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(db);
+        });
 
-        let txn = db1.begin_read().unwrap();
-        let t = txn.open_table(db::BOARD).unwrap();
-        for key in ["k.1", "k.2", "k.3"] {
-            assert!(t.get(key).unwrap().is_some(), "{key} 丢了");
+        // 等它先拿到锁
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // 这边该**重试直到它放手**，而不是立刻报错
+        let db = db::open(&path).expect("重试后该拿到锁");
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(db::BOARD).unwrap();
+            table.insert("k.1", "v").unwrap();
         }
+        txn.commit().unwrap();
+        drop(db);
+        t.join().unwrap();
+
+        // 再开一次能读到刚才那条（说明写进去了、锁也放干净了）
+        let db = db::open(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(db::BOARD).unwrap();
+        assert_eq!(table.get("k.1").unwrap().unwrap().value(), "v");
     }
 
     #[tokio::test]
