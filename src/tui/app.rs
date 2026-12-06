@@ -67,31 +67,6 @@ pub enum Tab {
     Repl,
 }
 
-impl Tab {
-    /// 视图环（`← / →` 与状态栏都按这个顺序走）。
-    pub const ALL: &'static [Tab] = {
-        #[cfg(feature = "repl")]
-        {
-            &[Tab::Chat, Tab::Repl]
-        }
-        #[cfg(not(feature = "repl"))]
-        {
-            &[Tab::Chat]
-        }
-    };
-
-    /// 状态栏上显示的名字：**一个字符**（`c` = 对话、`r` = REPL 画布）。
-    ///
-    /// 两档邻着显示成 `cr`，靠强调色 + 粗体区分当前那一档——一个字符就够认，省出状态栏宽度。
-    pub fn label(self) -> &'static str {
-        match self {
-            Tab::Chat => "c",
-            #[cfg(feature = "repl")]
-            Tab::Repl => "r",
-        }
-    }
-}
-
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
     Turn(TurnEvent),
@@ -1044,9 +1019,6 @@ impl App {
             // Ctrl+A = 全选（控件默认把它当跳到行首）
             (KeyCode::Char('a'), true, _) => self.input.select_all(),
             (KeyCode::Esc, _, _) => self.on_escape(),
-            // ← / → 切视图：**只在输入框为空时**（非空时它们是输入框的光标移动键）
-            (KeyCode::Left, ..) if self.input.is_empty() => self.switch_tab(-1),
-            (KeyCode::Right, ..) if self.input.is_empty() => self.switch_tab(1),
             // ⇧⏎ 在多数终端里就是 LF（= Ctrl+J），两个都认
             (KeyCode::Enter, _, true) | (KeyCode::Char('j'), true, _) => self.input.newline(),
             (KeyCode::Enter, _, false) => self.submit(),
@@ -1896,16 +1868,6 @@ impl App {
         };
     }
 
-    /// 切视图：`delta` 负 = 往左、正 = 往右（两端夹住）。
-    ///
-    /// 环的内容是 [`Tab::ALL`]（没开 `repl` 时里面只有对话）。
-    fn switch_tab(&mut self, delta: i32) {
-        let tabs = Tab::ALL;
-        let current = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as i32;
-        let next = (current + delta).clamp(0, tabs.len() as i32 - 1) as usize;
-        self.tab = tabs[next];
-    }
-
     // ---------------------------------------------------------------- 扩展按键
 
     /// 这个键要不要被扩展吞掉？**护栏 + 只喂快捷键**。
@@ -2697,7 +2659,6 @@ impl App {
                 area.width,
                 self.balance.as_deref(),
                 self.focused,
-                self.tab,
                 &self.status_extra,
             )),
             status_row,
@@ -3066,32 +3027,6 @@ mod tests {
     }
 
     /// `←` / `→` 切视图：**只在输入框为空时**（非空时它们是输入框的光标移动键）。
-    #[test]
-    fn arrow_keys_flip_tabs_only_when_the_input_is_empty() {
-        let mut app = test_app();
-        assert_eq!(app.tab, Tab::Chat);
-
-        // 输入非空：← / → 留给输入框，视图不动
-        app.input.set_text("abc");
-        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(app.tab, Tab::Chat, "输入非空时不切视图");
-
-        // 输入为空：→ 去画布、← 回对话（没开 `repl` 时环里只有对话一档 → 不动）
-        app.input.set_text("");
-        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(app.tab, Tab::ALL[Tab::ALL.len() - 1]);
-        #[cfg(feature = "repl")]
-        assert_eq!(app.tab, Tab::Repl);
-        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        assert_eq!(app.tab, Tab::Chat);
-
-        // 已经在最右／最左：夹住，不循环
-        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        assert_eq!(app.tab, Tab::Chat);
-    }
-
-    /// `/repl` 进画布、`Esc` 回对话（`Esc` 在画布里优先于其它 Esc 语义）。
     #[test]
     #[cfg(feature = "repl")]
     fn slash_repl_opens_the_canvas_and_esc_returns() {
@@ -3512,8 +3447,8 @@ mod tests {
                 .find(|&y| buf[(0, y)].symbol() == "─")
                 .map(|y| buf[(0, y)].fg)
                 .expect("输入框上边框");
-            // 状态栏开头是 `<视图指示><模型>`（视图指示本身占几列见 `status::tab_prefix`）
-            let status = buf[(status::tab_prefix().len() as u16, 23)].fg;
+            // 状态栏开头就是模型名（视图指示 `cr` 已移除）
+            let status = buf[(0, 23)].fg;
             (carets, border, status)
         };
 
@@ -4784,10 +4719,7 @@ mod tests {
         })));
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().expect("状态栏在最后一行");
-        assert!(
-            status.starts_with(&format!("{}deepseek-flash high ·", status::tab_prefix())),
-            "{status:?}"
-        );
+        assert!(status.starts_with("deepseek-flash high ·"), "{status:?}");
         assert!(
             status.contains("0/920,576 (0.0%) │ ¥110.00"),
             "余额紧跟在用量后面（都在左边）：{status:?}"
@@ -4800,10 +4732,7 @@ mod tests {
         };
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().unwrap();
-        assert!(
-            status.starts_with(&format!("{}deepseek-flash high ·", status::tab_prefix())),
-            "{status:?}"
-        );
+        assert!(status.starts_with("deepseek-flash high ·"), "{status:?}");
         assert!(status.ends_with("Waiting… 0.0s"), "{status:?}");
         assert!(status.contains("¥110.00"), "{status:?}");
 
@@ -4854,7 +4783,7 @@ mod tests {
         assert!(!after.contains(" high "), "旧深度要消失：{after}");
         let status = after.lines().last().expect("状态栏在最后一行");
         assert!(
-            status.starts_with(&format!("{}deepseek-flash", status::tab_prefix())),
+            status.starts_with("deepseek-flash"),
             "模型名紧跟视图指示（不再有 `pie` 前缀）：{status:?}"
         );
         // `/thinking` 是**会话级**的：状态栏变了，但配置文件**不该被写**（否则整个项目的

@@ -142,7 +142,6 @@ pub fn status_line(
     width: u16,
     balance: Option<&str>,
     focused: bool,
-    tab: Tab,
     // 状态栏的**具名段**（`ui.status` 推进来的）：按 key 排序、拼在 cwd 后面。
     // 放最后是因为它最不重要 —— 状态栏挤的时候 `trim_to` 会先从尾部截掉它，而模型/cwd 保住。
     extra: &std::collections::BTreeMap<String, String>,
@@ -202,21 +201,19 @@ pub fn status_line(
         })
         .unwrap_or(0);
 
-    // 最左边是视图指示（`cr`），名字跟在它后面
-    let (view_spans, view_len) = view_tabs(palette, tab, focused);
-    // 名字按剩余宽度截尾（视图指示 + 右侧块 + 尾部 + 两边空格 + 至少 1 格间隔）
-    let name_max = (width as usize).saturating_sub(view_len + tail_len + right_len + 3);
+    // 名字按剩余宽度截尾（右侧块 + 尾部 + 两边空格 + 至少 1 格间隔）
+    let name_max = (width as usize).saturating_sub(tail_len + right_len + 3);
     let name_text = trim_to(&name, name_max);
     // 名字是这一行里最「亮」的一档——窗口失焦时它跟活动指示一起变灰（连粗体一起去掉）。
     let mut name_style = palette.style_emphasis(focused);
     if focused {
         name_style = name_style.add_modifier(Modifier::BOLD);
     }
-    let mut spans = view_spans;
+    let mut spans: Vec<Span<'static>> = Vec::new();
     spans.push(Span::styled(format!("{name_text} "), name_style));
     spans.extend(tail);
     // 中间填空：把活动指示顶到屏幕右边缘
-    let used = view_len + name_text.chars().count() + 1 + tail_len;
+    let used = name_text.chars().count() + 1 + tail_len;
     let pad = (width as usize).saturating_sub(used + right_len);
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
@@ -225,45 +222,6 @@ pub fn status_line(
         spans.extend(right.spans);
     }
     Line::from(spans)
-}
-
-/// 状态栏最左边的**视图指示**：两档缩写挨着显示（`cr`，`c` = 对话、`r` = REPL 画布；
-/// 当前那一档强调色 + 粗体，另一档 muted）。
-///
-/// 返回 `(spans, 显示宽度)` —— 宽度要参与 `status_line` 后面的填空计算（名字截尾、右侧活动指示）。
-fn view_tabs(palette: &Palette, tab: Tab, focused: bool) -> (Vec<Span<'static>>, usize) {
-    let mut spans: Vec<Span<'static>> = vec![];
-    let mut width = 0;
-    for t in Tab::ALL.iter().copied() {
-        let current = t == tab;
-        let mut style = if current {
-            palette.style_emphasis(focused)
-        } else {
-            palette.style_muted()
-        };
-        if current && focused {
-            style = style.add_modifier(Modifier::BOLD);
-        }
-        width += t.label().chars().count();
-        spans.push(Span::styled(t.label(), style));
-    }
-    spans.push(Span::raw(" "));
-    (spans, width + 1)
-}
-
-/// 状态栏左端的**视图指示**（`c` 对话、`r` REPL 画布；没开 `repl` feature 时只有前者）。
-///
-/// 只在测试里用来拼"整行该长什么样"的期望值 —— 渲染本身走 [`view_tabs`]。
-#[cfg(test)]
-pub fn tab_prefix() -> &'static str {
-    #[cfg(feature = "repl")]
-    {
-        "cr "
-    }
-    #[cfg(not(feature = "repl"))]
-    {
-        "c "
-    }
 }
 
 /// 余额 → 状态栏右下角那一小段文本（`¥110.00`；多币种用 `·` 连）。
@@ -363,14 +321,14 @@ pub fn hint_text(busy: bool, tab: Tab, pending: Pending) -> &'static str {
         }
     }
     match (tab, busy) {
-        // REPL 画布：输入框照旧在（还能发消息），只是提示换成视图相关的键
+        // REPL 画布：输入框照旧在（还能发消息）；进 / 出都走 `/repl` 与 `Esc`（←/→ 已移除）
         #[cfg(feature = "repl")]
-        (Tab::Repl, false) => "← / → 切视图 · Esc 返回对话 · ⏎ 发送",
+        (Tab::Repl, false) => "Esc 返回对话 · ⏎ 发送",
         #[cfg(feature = "repl")]
-        (Tab::Repl, true) => "Esc 停止 · ← / → 切视图",
+        (Tab::Repl, true) => "Esc 停止 · Esc 返回对话",
         (Tab::Chat, true) => "Esc 停止 · PgUp/PgDn 历史/滚动 · Ctrl+C 退出",
         (Tab::Chat, false) => {
-            "← / → 切视图 · ⏎ 发送 · ⇧⏎ 换行 · PgUp/PgDn 历史/滚动 · Ctrl+G 粘贴图片 · Ctrl+C 退出"
+            "⏎ 发送 · ⇧⏎ 换行 · PgUp/PgDn 历史/滚动 · Ctrl+G 粘贴图片 · Ctrl+C 退出"
         }
     }
 }
@@ -429,7 +387,6 @@ mod tests {
             width,
             balance,
             focused,
-            super::Tab::Chat,
             &EMPTY_EXTRA,
         )
     }
@@ -509,10 +466,7 @@ mod tests {
         );
         // 不带 `pie` 前缀（用户点名去掉）——模型名紧跟视图指示（别拿 `contains` 判：cwd 里
         // 完全可能正好叫 pie）
-        assert!(
-            text.starts_with(&format!("{}deepseek-flash", tab_prefix())),
-            "{text}"
-        );
+        assert!(text.starts_with("deepseek-flash"), "{text}");
         // 深度为空 → 不占位（`{模型} · {目录}`，不会多一个空段落）
         let no_effort = Snapshot {
             reasoning_effort: String::new(),
@@ -589,11 +543,7 @@ mod tests {
         };
         let text = balance_text(&balance).expect("有明细就有文本");
         assert_eq!(text, "¥110.00");
-        let left = format!(
-            "{}deepseek-flash high · ~/Projects/pie │ 24,048/920,576 (2.6%) │ ¥110.00",
-            tab_prefix()
-        );
-        let left = left.as_str();
+        let left = "deepseek-flash high · ~/Projects/pie │ 24,048/920,576 (2.6%) │ ¥110.00";
 
         // 空闲：左边一串常驻信息，右边什么都没有（剩下的都是填空）
         let idle = line_text(&status_line(
@@ -706,75 +656,6 @@ mod tests {
         assert!(detail.contains("可调用 API：否"), "{detail}");
     }
 
-    /// 窗口失焦 → 状态栏里「亮」的几档（名字 / 转圈 / 耗时）一起降成 muted，与输入框上边框、
-    /// 视图指示：两档缩写挨着（`cr`），当前那一档 accent + 粗体、另一档 muted。
-    #[test]
-    fn view_tabs_marks_the_current_one() {
-        let palette = Palette::mocha();
-        fn span_of<'a>(spans: &'a [Span<'static>], c: &str) -> &'a Span<'static> {
-            spans
-                .iter()
-                .find(|s| s.content == c)
-                .unwrap_or_else(|| panic!("没有 {c} 那一档：{spans:?}"))
-        }
-
-        // 对话视图
-        let (spans, _) = view_tabs(&palette, Tab::Chat, true);
-        assert_eq!(span_of(&spans, "c").style.fg, Some(palette.accent));
-        assert!(
-            span_of(&spans, "c")
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-
-        // 画布那一档只在开了 `repl` feature 的构建里存在
-        #[cfg(feature = "repl")]
-        {
-            let (spans, width) = view_tabs(&palette, Tab::Repl, true);
-            assert_eq!(
-                line_text(&Line::from(spans.clone())),
-                "cr ",
-                "两档挨着，没有分隔符"
-            );
-            assert_eq!(width, 3, "宽度参与后面的填空计算");
-            assert_eq!(
-                span_of(&spans, "r").style.fg,
-                Some(palette.accent),
-                "当前档：r"
-            );
-            assert!(
-                span_of(&spans, "r")
-                    .style
-                    .add_modifier
-                    .contains(Modifier::BOLD)
-            );
-            assert_eq!(span_of(&spans, "c").style.fg, Some(palette.muted));
-
-            // 对话视图：反过来说
-            let (spans, _) = view_tabs(&palette, Tab::Chat, true);
-            assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
-
-            // 失焦：当前档也降成 muted（不留在 accent 上）
-            let (spans, _) = view_tabs(&palette, Tab::Repl, false);
-            assert_eq!(span_of(&spans, "r").style.fg, Some(palette.muted));
-            assert!(
-                !span_of(&spans, "r")
-                    .style
-                    .add_modifier
-                    .contains(Modifier::BOLD)
-            );
-        }
-
-        // 没开 `repl`：只有对话一档
-        #[cfg(not(feature = "repl"))]
-        {
-            let (spans, width) = view_tabs(&palette, Tab::Chat, true);
-            assert_eq!(line_text(&Line::from(spans)), "c ");
-            assert_eq!(width, 2);
-        }
-    }
-
     /// 光标同一口径；用量 / 余额本来就用 muted，不动。**只是颜色变，文本一个字不变**。
     #[test]
     fn status_line_dims_when_the_window_loses_focus() {
@@ -807,12 +688,8 @@ mod tests {
         };
 
         let on = line(true);
-        // accent 有四处：当前视图那个 tab、名字、转圈、耗时
-        assert_eq!(
-            accent_spans(&on),
-            4,
-            "聚焦：tab + 名字 + 转圈 + 耗时：{on:?}"
-        );
+        // accent 有三处：名字、转圈、耗时（视图指示 `cr` 已移除）
+        assert_eq!(accent_spans(&on), 3, "聚焦：名字 + 转圈 + 耗时：{on:?}");
         assert!(
             name_span(&on).style.add_modifier.contains(Modifier::BOLD),
             "聚焦：名字带粗体"
