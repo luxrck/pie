@@ -155,8 +155,10 @@ struct Follow {
     dir: PathBuf,
     /// 已读到的字节偏移（只消费完整行）。
     pos: u64,
-    /// 尾部若干行（超出丢最旧 —— tail 的语义就是"只留最近的"）。
-    lines: std::collections::VecDeque<String>,
+    /// 已经解析成消息的轨迹（与主界面同一套 `Cell`，所以渲染/折行/样式全都复用）。
+    cells: Vec<Cell>,
+    /// 排版缓存（与主界面同一个 `Pane`：按当前宽度折行、增量重建）。
+    pane: Pane,
     /// 上次轮询的时刻（节流到 200ms，别每帧读盘）。
     at: Instant,
     /// 离底行数（0 = 贴底跟随）。
@@ -164,13 +166,15 @@ struct Follow {
 }
 
 impl Follow {
-    const MAX_LINES: usize = 500;
+    /// 最多留多少条消息（tail 的语义是"只看最近的"；多了丢最旧）。
+    const MAX_CELLS: usize = 200;
 
     fn new(dir: PathBuf) -> Self {
         let mut f = Self {
             dir,
             pos: 0,
-            lines: std::collections::VecDeque::new(),
+            cells: Vec::new(),
+            pane: Pane::default(),
             at: Instant::now(),
             scroll: 0,
         };
@@ -178,7 +182,10 @@ impl Follow {
         f
     }
 
-    /// 读新增内容并渲染成行；**只消费完整行**（写方可能正写到一半）。
+    /// 读新增内容并转成 `Cell`（**只消费完整行**：写方可能正写到一半）。
+    ///
+    /// 走 `Cell::from_messages`（主界面回放也用它）—— 所以折行、markdown、工具行、配色
+    /// 与消息流**完全一样**，不需要第二套渲染。
     fn poll(&mut self) {
         let path = self.dir.join(crate::entry::FILE);
         let Ok(mut file) = std::fs::File::open(&path) else {
@@ -202,92 +209,25 @@ impl Follow {
             if raw.is_empty() {
                 continue;
             }
-            if let Some(rendered) = render_entry(raw) {
-                self.lines.push_back(rendered);
-                while self.lines.len() > Self::MAX_LINES {
-                    self.lines.pop_front();
-                }
+            let Ok(entry) = serde_json::from_str::<crate::entry::Entry>(raw) else {
+                continue;
+            };
+            if let crate::entry::Entry::Message { message, .. } = entry {
+                self.cells.extend(Cell::from_messages(&[message]));
+            }
+            while self.cells.len() > Self::MAX_CELLS {
+                self.cells.remove(0);
             }
         }
     }
 
-    /// 面板可滚的最大行数（贴底 = 0）。
+    /// 可滚的最大**显示行**数（贴底 = 0）：读的是上一帧 `pane` 的排版结果。
     fn max_scroll(&self, height: usize) -> u16 {
-        self.lines
-            .len()
+        self.pane
+            .total()
             .saturating_sub(height)
             .min(u16::MAX as usize) as u16
     }
-}
-
-/// 一条 `session.jsonl` 的 entry → 一行人类可读文本（`tail` 视图用）。
-///
-/// 只渲染"看得出这孩子在干嘛"的那几类；压缩流水 / system 快照这类跳过。
-fn render_entry(raw: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let at = v
-        .get("timestamp")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|t| t.split('T').nth(1))
-        .unwrap_or("")
-        .to_string();
-    match v.get("type").and_then(serde_json::Value::as_str)? {
-        "message" => {
-            let m = v.get("message")?;
-            let role = m.get("role").and_then(serde_json::Value::as_str)?;
-            let text = m
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let mut out = format!("{at} {role:>9}  {text}");
-            if let Some(calls) = m.get("tool_calls").and_then(serde_json::Value::as_array) {
-                for c in calls {
-                    let name = c
-                        .pointer("/function/name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("?");
-                    let args = c
-                        .pointer("/function/arguments")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    out.push_str(&format!("  → {name}({})", clip_line(args, 80)));
-                }
-            }
-            Some(squash_line(&out, 400))
-        }
-        "custom" => {
-            let kind = v.get("custom_type").and_then(serde_json::Value::as_str)?;
-            if kind != "runtime" {
-                return None;
-            }
-            let data = v.get("data")?;
-            Some(format!(
-                "{at}    runtime  pid={}",
-                data.get("pid")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            ))
-        }
-        "compaction_event" => Some(format!("{at}   compact  压实记录")),
-        _ => None,
-    }
-}
-
-/// 单行截断（按字符，别把中文劈开）。
-fn clip_line(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    format!("{}…", text.chars().take(max).collect::<String>())
-}
-
-/// 折成单行（`tail` 视图一行一条，不折行）。
-fn squash_line(text: &str, max: usize) -> String {
-    let one: String = text
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    clip_line(&one, max)
 }
 
 /// 一个**等用户回答**的问题（`ui.select` / `confirm` / `input`）。
@@ -430,7 +370,7 @@ pub struct App {
     task_state: std::sync::Arc<crate::state::SessionState>,
     /// `/task` 扫的子会话目录（`<会话目录>/children`）。
     task_children: PathBuf,
-    /// `/task tail` 的实时视图（tail -f 一个 task 的轨迹）；`Some` 时压过消息流。
+    /// `/task follow` 的实时视图（tail -f 一个 task 的轨迹）；`Some` 时压过消息流。
     follow: Option<Follow>,
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
@@ -737,8 +677,10 @@ impl App {
                 }
                 _ = ticker.tick() => {
                     self.frame = self.frame.wrapping_add(1);
-                    // 只有「有东西在动」才值得重画（流式 / 思考计时 / 重试倒计时）
-                    if self.busy || self.toast.is_some() {
+                    // 只有「有东西在动」才值得重画（流式 / 思考计时 / 重试倒计时）。
+                    // ⚠ `follow` 也算：它是 tail -f —— 空转不重画就永远看不到新行（`poll_follow`
+                    // 挂在 `render` 里，不画 = 不读盘）。
+                    if self.busy || self.toast.is_some() || self.follow.is_some() {
                         self.needs_draw = true;
                     }
                 }
@@ -1379,7 +1321,7 @@ impl App {
         self.start_turn(Some(text));
     }
 
-    /// `/task tail <id>`：进实时视图（tail -f 它的 `session.jsonl`）。
+    /// `/task follow <id>`：进实时视图（tail -f 它的 `session.jsonl`）。
     fn start_follow(&mut self, id: String, dir: PathBuf) {
         self.follow = Some(Follow::new(dir));
         // 与扩展 tab 互斥（两者都占正文区）
@@ -1536,9 +1478,9 @@ impl App {
                         self.task_hint_at = None;
                         self.push_notice(&text);
                     }
-                    "tail" | "follow" => {
+                    "follow" => {
                         if rest.is_empty() {
-                            self.push_notice("`/task tail <id>`：实时跟一个 task 的轨迹");
+                            self.push_notice("`/task follow <id>`：实时跟一个 task 的轨迹");
                         } else {
                             match crate::tools::hub::task::dir_of(&tasks, &children, rest) {
                                 Some(dir) => self.start_follow(rest.to_string(), dir),
@@ -2204,11 +2146,10 @@ impl App {
         let rest = text.strip_prefix("/task ")?;
 
         // 子命令后面：列 id
-        const SUBS: [(&str, &str); 4] = [
+        const SUBS: [(&str, &str); 3] = [
             ("info", "看这个 task 的详情"),
             ("cancel", "杀掉这个 task"),
-            ("tail", "实时跟它的轨迹（新 tab，`/tab off` 回来）"),
-            ("follow", "同 `/task tail`"),
+            ("follow", "实时跟它的轨迹（`/tab off` 或 Esc 回来）"),
         ];
         let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
             self.task_state.get_or_init(Default::default);
@@ -2638,19 +2579,22 @@ impl App {
         let now = Instant::now();
         self.refresh_task_hint(now);
         self.poll_follow(now);
-        if let Some(f) = self.follow.as_ref() {
-            // tail 视图：尾部 height 行（可向上滚）
-            let height = body.height as usize;
-            let end = f.lines.len().saturating_sub(f.scroll as usize);
-            let start = end.saturating_sub(height);
-            let lines: Vec<ratatui::text::Line<'static>> = f
-                .lines
+        if let Some(f) = self.follow.as_mut() {
+            // tail 视图：与消息流**同一套排版**（`Pane` 折行 + 增量重建），只是数据源是子会话。
+            f.pane
+                .layout(&f.cells, &self.palette, body.width, self.lean);
+            let total = f.pane.total();
+            let bottom = total.saturating_sub(body.height as usize);
+            f.scroll = f.scroll.min(bottom.min(u16::MAX as usize) as u16);
+            let offset = bottom.saturating_sub(f.scroll as usize);
+            let lines: Vec<Line<'static>> = f
+                .pane
                 .iter()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .map(|l| ratatui::text::Line::from(l.clone()))
+                .skip(offset)
+                .take(body.height as usize)
+                .map(|r| r.line.clone())
                 .collect();
-            frame.render_widget(ratatui::widgets::Paragraph::new(lines), body);
+            frame.render_widget(Paragraph::new(lines), body);
         } else if let Some(key) = self.active_ext.clone() {
             // 扩展 tab：正文区整块归它。**只用宿主缓存的行**（推模型），按可见高度取尾部，
             // 折行/滚动留给 v2（`pane` 的折行是消息流的红线，v1 不另起一套，长行直接截断）。
@@ -5252,7 +5196,7 @@ mod tests {
         let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
         assert!(names.contains(&"/task info "), "{names:?}");
         assert!(names.contains(&"/task cancel "), "{names:?}");
-        assert!(names.contains(&"/task tail "), "{names:?}");
+        assert!(names.contains(&"/task follow "), "{names:?}");
         assert!(
             !names.iter().any(|n| n.contains("t-x")),
             "不该列 id：{names:?}"
@@ -5279,43 +5223,25 @@ mod tests {
         assert!(app.task_completions().is_none());
     }
 
-    /// `tail` 的一行：`session.jsonl` 的 entry → 人类可读文本（工具调用也在同一行里）。
+    /// `/task follow <id>` 进 tail 视图；`Esc` 退出（与 `/tab off` 同一个出口）。
     #[test]
-    fn tail_renders_entries_as_one_liners() {
-        let msg = r#"{"type":"message","message":{"role":"assistant","content":"先跑测试","tool_calls":[{"function":{"name":"bash","arguments":"{\"command\":\"pytest -q\"}"}}]}}"#;
-        let line = render_entry(msg).expect("assistant 该渲染");
-        assert!(line.contains("assistant"), "{line}");
-        assert!(line.contains("先跑测试"), "{line}");
-        assert!(line.contains("→ bash("), "{line}");
-        assert!(!line.contains('\n'), "必须是单行：{line}");
-
-        let rt = r#"{"type":"custom","custom_type":"runtime","data":{"pid":42}}"#;
-        assert!(render_entry(rt).unwrap().contains("pid=42"));
-
-        // 压缩流水 / 其它 entry 不进 tail 视图
-        assert!(render_entry(r#"{"type":"usage"}"#).is_none());
-        assert!(render_entry("不是 JSON").is_none());
-    }
-
-    /// `/task tail <id>` 进 tail 视图；`Esc` 退出（与 `/tab off` 同一个出口）。
-    #[test]
-    fn task_tail_opens_and_escapes_back() {
+    fn task_follow_opens_and_escapes_back() {
         let mut app = durable_app();
         // 造一个“子会话目录”：一条 runtime + 一条 assistant
         let d = app.task_children.join("t-y");
         std::fs::create_dir_all(&d).unwrap();
         let body = concat!(
-            r#"{"type":"custom","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
             "\n",
-            r#"{"type":"message","message":{"role":"assistant","content":"干完了"}}"#,
+            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:01","message":{"role":"assistant","content":"干完了"}}"#,
             "\n"
         );
         std::fs::write(d.join(crate::entry::FILE), body).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
 
-        app.command("task tail t-y");
+        app.command("task follow t-y");
         let f = app.follow.as_ref().expect("该进 tail 视图");
-        assert!(f.lines.iter().any(|l| l.contains("pid=7")), "{:?}", f.lines);
+        assert!(!f.cells.is_empty(), "轨迹该解析成 Cell：{body}");
         assert_eq!(
             app.status_extra.get("follow").map(String::as_str),
             Some("follow t-y")
@@ -5326,7 +5252,7 @@ mod tests {
         assert!(!app.status_extra.contains_key("follow"));
 
         // `/tab off` 也走同一个出口
-        app.command("task tail t-y");
+        app.command("task follow t-y");
         assert!(app.follow.is_some());
         app.command("tab off");
         assert!(app.follow.is_none());

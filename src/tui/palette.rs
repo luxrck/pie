@@ -39,7 +39,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/task",
-        "subagent：无参列全部、`/task info <id>` 详情、`/task tail <id>` 实时跟、`/task cancel` 全杀、`/task <prompt>` 手动起一个",
+        "subagent：无参列全部、`/task info <id>` 详情、`/task follow <id>` 实时跟、`/task cancel` 全杀、`/task <prompt>` 手动起一个",
     ),
     ("/save", "保存会话"),
     ("/reset", "清空对话历史"),
