@@ -123,6 +123,11 @@ pie -p "..." --tools "core,board,task"          # 逐个点名
 
 - **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
   事后 `pie -r <目录>` 能接管；
+- **父重启后照样能管**（`list` / `status` / `wait` / `cancel` 都会从磁盘恢复）：账本**不是**父的内存表，
+  而是子会话目录里的两样东西 —— `session.jsonl` 的 `custom{runtime}`（pid / started）与
+  `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
+  → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` 前必须先确认锁在，否则可能误杀）；
+  → `wait` 的结果也从 `session.jsonl` 的最后一条 assistant 读回来，不依赖父的管道；
 - **递话**：`mail to=<id>`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
 - **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
 - ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，

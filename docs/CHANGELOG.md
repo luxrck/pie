@@ -2,6 +2,28 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`task` 的账本落到子会话目录：父重启后照样能管）
+
+之前 `list` / `wait` / `cancel` 全看父进程的**内存句柄表** —— `-r` 回来就全空了（子进程还活着，
+但父手上没有 pid）。现在账本就是**子会话目录本身**：
+
+- 子进程启动时（`-s` 会话模式）由 `Session::announce_running` 写 `custom{runtime}`（pid / started）
+  并**持有** `<会话目录>/.running` 的独占锁（std 的 `File::lock`，跨平台零依赖）；
+- `task` 的四个 action 在句柄缺失时扫 `children/*/` 恢复：pid 从 `custom{runtime}` 读、
+  **判活只看 `.running` 的锁**（`TryLockError::WouldBlock` = 有人持 = 活着）、
+  `wait` 的结果从 `session.jsonl` 的最后一条 assistant 读回来（不依赖父的管道）；
+- `cancel` 在恢复路径下**先判活再杀**（pid 会被系统复用，误杀无辜进程比"没杀成"糟得多）；
+- `spawn` 拒绝同名（以前会静默覆盖句柄 → 前一个进程变孤儿，`wait` 还会打到错的那个上）。
+
+所以 `tasks/<name>.json` 那套**不存在**：目录结构上 `children/<name>/`（子会话）与
+`tasks/`（父账本）合成了一个 —— 子写自己的运行时信息，父只读不写。
+
+测试 +3：`recovers_tasks_from_disk_after_a_parent_restart`（list/status/wait/cancel 全走恢复路径）、
+`a_held_lease_means_the_task_is_still_running`（锁在 = running，drop 后变 ended）、
+`spawn_refuses_a_duplicate_name`。
+
+验证：`cargo test --lib` **562 全绿**；fmt 干净；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（`hub` 变成一个**组名**：`--tools "hub"` = board + announce + mail + task）
 
 用户点出：`read/edit/writ/bash` 对应 `core`，那 `board/announce/mail/task` 也该有一个组名。

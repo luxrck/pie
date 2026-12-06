@@ -110,33 +110,166 @@ impl Tasks {
     }
 }
 
+/// 子会话目录的父目录：`_children` 优先，否则 `<当前会话目录>/children`。
+fn children_dir(task: &Task, ctx: &Ctx) -> PathBuf {
+    task._children
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| ctx.session_dir.as_ref().map(|d| d.join("children")))
+        .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("tasks"))
+}
+
 impl Tool for Task {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
+        let children = children_dir(&self, &ctx);
         match self.action.as_str() {
-            "spawn" => spawn(self, &ctx, &tasks).await,
-            "list" => Ok(list(&tasks)),
-            "status" => status(self, &tasks),
-            "wait" => wait(self, &tasks).await,
-            "cancel" => cancel(self, &tasks),
+            "spawn" => spawn(self, &ctx, &tasks, &children).await,
+            "list" => Ok(list(&tasks, &children)),
+            "status" => status(self, &tasks, &children),
+            "wait" => wait(self, &tasks, &children).await,
+            "cancel" => cancel(self, &tasks, &children),
             other => Ok(ToolOutput::failure(format!(
-                "未知 action {other:?}（spawn / list / wait / cancel）"
+                "未知 action {other:?}（spawn / list / status / wait / cancel）"
             ))),
         }
     }
 }
 
-async fn spawn(task: Task, ctx: &Ctx, tasks: &Arc<Tasks>) -> ToolResult {
+/// 一条**从磁盘恢复**的 task：父进程重启之后内存句柄没了，账本还在子会话目录里。
+struct Found {
+    name: String,
+    session_dir: PathBuf,
+    pid: u32,
+    started_ms: u64,
+}
+
+impl Found {
+    /// 还活着吗？**只看租约**（`.running` 的独占锁），不看 pid（它会被人复用）。
+    fn alive(&self) -> bool {
+        alive(&self.session_dir)
+    }
+    fn elapsed_secs(&self) -> u64 {
+        (crate::config::now().as_millis() as u64).saturating_sub(self.started_ms) / 1000
+    }
+}
+
+/// 这个会话目录现在有没有进程在跑：**拿不到共享锁 = 有人持独占 = 活着**。
+///
+/// 只有 `WouldBlock` 才算活着；其他错误（文件不在 / 没权限）一律当"不在跑"。
+fn alive(dir: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(dir.join(".running")) else {
+        return false;
+    };
+    // ⚠ 错误类型是 `std::fs::TryLockError`（不是 `io::Error`）：`WouldBlock` = 有人持锁。
+    matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// 读 `custom{runtime}`（pid / started）：子进程启动时写的，是恢复的唯一抓手。
+fn runtime_of(dir: &Path) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("custom") {
+            continue;
+        }
+        if v.get("custom_type").and_then(Value::as_str) != Some("runtime") {
+            continue;
+        }
+        let data = v.get("data")?;
+        let pid = data.get("pid")?.as_u64()? as u32;
+        let started = data.get("started").and_then(Value::as_u64).unwrap_or(0);
+        return Some((pid, started));
+    }
+    None
+}
+
+/// 扫 `children/*/`：每个带 `custom{runtime}` 的子会话目录都是一条 task。
+fn scan(children: &Path) -> Vec<Found> {
+    let Ok(rd) = std::fs::read_dir(children) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Found> = Vec::new();
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some((pid, started_ms)) = runtime_of(&dir) else {
+            continue;
+        };
+        out.push(Found {
+            name: e.file_name().to_string_lossy().into_owned(),
+            session_dir: dir,
+            pid,
+            started_ms,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 从轨迹里取"最终结果"：最后一条 assistant 的正文 + 它的 usage。
+///
+/// 这是父进程重启后 `wait` 还能给答案的原因 —— 结果在**子会话自己的磁盘**上，不在父的管道里。
+fn result_of(dir: &Path) -> Option<(String, Value)> {
+    let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let msg = v.get("message")?;
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let answer = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let usage = msg.get("usage").cloned().unwrap_or(Value::Null);
+        return Some((answer, usage));
+    }
+    None
+}
+
+/// `usage` 的一行摘要（句柄路径与恢复路径共用）。
+fn usage_line(usage: &Value) -> String {
+    usage
+        .get("calls")
+        .and_then(Value::as_u64)
+        .map(|c| format!("{c} calls"))
+        .unwrap_or_else(|| usage.to_string())
+}
+
+async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(prompt) = task.prompt.filter(|p| !p.trim().is_empty()) else {
         return Ok(ToolOutput::failure("spawn 需要 prompt"));
     };
     let name = task.name.unwrap_or_else(|| tasks.next_name());
-    let children = task
-        ._children
-        .map(PathBuf::from)
-        .or_else(|| ctx.session_dir.as_ref().map(|d| d.join("children")))
-        .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("tasks"));
+    // 同名不能有两条：句柄表里覆盖就等于把前一个进程变成孤儿（`wait` 还会打到错的 task 上）。
+    if tasks
+        .map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&name)
+    {
+        return Ok(ToolOutput::failure(format!(
+            "已经有个叫 {name} 的 task：换个 name，或者先 wait / cancel 它"
+        )));
+    }
     let dir = children.join(&name);
+    if alive(&dir) {
+        return Ok(ToolOutput::failure(format!(
+            "{} 已经有一个活着的进程（.running 被持有）：换个 name",
+            dir.display()
+        )));
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return Ok(ToolOutput::failure(format!(
             "子会话目录建不出来 {}: {e}",
@@ -236,43 +369,70 @@ async fn spawn(task: Task, ctx: &Ctx, tasks: &Arc<Tasks>) -> ToolResult {
     )))
 }
 
-fn list(tasks: &Tasks) -> ToolOutput {
+fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
     let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-    if map.is_empty() {
-        return ToolOutput::text("（没有 task）");
-    }
     let mut lines = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for h in map.values() {
+        seen.insert(h.id.clone());
         let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let elapsed = h.started.elapsed().as_secs();
         lines.push(format!(
             "{}  {:8}  {:>4}s  {}",
             h.id,
             state.label(),
-            elapsed,
+            h.started.elapsed().as_secs(),
             h.session_dir.display()
         ));
+    }
+    // 父进程重启过：内存里没有，但磁盘上有（扫 `children/*/`）。
+    for f in scan(children) {
+        if seen.contains(&f.name) {
+            continue;
+        }
+        lines.push(format!(
+            "{}  {:8}  {:>4}s  {}  （从磁盘恢复）",
+            f.name,
+            if f.alive() { "running" } else { "ended" },
+            f.elapsed_secs(),
+            f.session_dir.display()
+        ));
+    }
+    if lines.is_empty() {
+        return ToolOutput::text("（没有 task）");
     }
     ToolOutput::text(lines.join("\n"))
 }
 
 /// `status`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
-fn status(task: Task, tasks: &Tasks) -> ToolResult {
+fn status(task: Task, tasks: &Tasks, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("status 需要 id"));
     };
-    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = map.get(&id) else {
+    let live = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).map(|h| {
+            (
+                h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                h.started.elapsed().as_secs(),
+                h.session_dir.clone(),
+            )
+        })
+    };
+    if let Some((state, secs, dir)) = live {
+        let mut out = format!("{id}  {}  {secs}s  → {}\n", state.label(), dir.display());
+        out.push_str(&progress_of(&dir));
+        return Ok(ToolOutput::text(out));
+    }
+    let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
-    let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out = format!(
-        "{id}  {}  {}s  → {}\n",
-        state.label(),
-        h.started.elapsed().as_secs(),
-        h.session_dir.display()
+        "{id}  {}  {}s  → {}  （从磁盘恢复）\n",
+        if f.alive() { "running" } else { "ended" },
+        f.elapsed_secs(),
+        f.session_dir.display()
     );
-    out.push_str(&progress_of(&h.session_dir));
+    out.push_str(&progress_of(&f.session_dir));
     Ok(ToolOutput::text(out))
 }
 
@@ -345,16 +505,9 @@ fn progress_of(dir: &Path) -> String {
     }
 }
 
-async fn wait(task: Task, tasks: &Arc<Tasks>) -> ToolResult {
+async fn wait(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("wait 需要 id"));
-    };
-    let state = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(h) = map.get(&id) else {
-            return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
-        };
-        Arc::clone(&h.state)
     };
     // 默认**不限时**：task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
     let secs = task.timeout_seconds.unwrap_or(0);
@@ -363,43 +516,89 @@ async fn wait(task: Task, tasks: &Arc<Tasks>) -> ToolResult {
     } else {
         Some(Instant::now() + Duration::from_secs(secs))
     };
+
+    // 句柄在手上：等它的 state 变 finished。
+    let live_state = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).map(|h| Arc::clone(&h.state))
+    };
+    if let Some(state) = live_state {
+        loop {
+            let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if current.finished() {
+                return Ok(render(&id, &current));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(still_running(&id, secs));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    // 恢复路径（父重启过）：句柄没了 → 看**租约**；租约没了就从轨迹取结果。
+    let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
+        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+    };
     loop {
-        let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if current.finished() {
-            return Ok(render(&id, &current));
+        if !f.alive() {
+            return Ok(match result_of(&f.session_dir) {
+                Some((answer, usage)) => ToolOutput::text(format!(
+                    "{id} done（从磁盘恢复）\n\n{answer}\n\nusage: {}",
+                    usage_line(&usage)
+                )),
+                None => ToolOutput::failure(format!(
+                    "{id} 已经结束（.running 没人持锁），但轨迹里没有 assistant 回复"
+                )),
+            });
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Ok(ToolOutput::text(format!(
-                "{id} 还在跑（等满 {secs}s）：先用 task list 看，稍后再 wait"
-            ))
-            .with_status(Status::Success));
+            return Ok(still_running(&id, secs));
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-fn cancel(task: Task, tasks: &Arc<Tasks>) -> ToolResult {
+fn still_running(id: &str, secs: u64) -> ToolOutput {
+    ToolOutput::text(format!(
+        "{id} 还在跑（等满 {secs}s）：先用 task list 看，稍后再 wait"
+    ))
+    .with_status(Status::Success)
+}
+
+fn cancel(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("cancel 需要 id"));
     };
-    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = map.get(&id) else {
+    let live = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).map(|h| (h.pid, Arc::clone(&h.state)))
+    };
+    if let Some((pid, state)) = live {
+        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
+        return Ok(ToolOutput::text(format!("{id} cancelled（pid {pid}）")));
+    }
+    let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
-    crate::cancel::kill_group(h.pid, crate::cancel::SIGKILL);
-    *h.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
-    Ok(ToolOutput::text(format!("{id} cancelled（pid {}）", h.pid)))
+    // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比"没杀成"糟得多。
+    if !f.alive() {
+        return Ok(ToolOutput::text(format!(
+            "{id} 已经结束了（.running 没人持锁）：没有可杀的进程"
+        )));
+    }
+    crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
+    Ok(ToolOutput::text(format!(
+        "{id} cancelled（pid {}，从磁盘恢复）",
+        f.pid
+    )))
 }
 
 fn render(id: &str, state: &State) -> ToolOutput {
     match state {
         State::Done { answer, usage } => ToolOutput::text(format!(
             "{id} done\n\n{answer}\n\nusage: {}",
-            usage
-                .get("calls")
-                .and_then(Value::as_u64)
-                .map(|c| format!("{c} calls"))
-                .unwrap_or_else(|| usage.to_string())
+            usage_line(usage)
         )),
         State::Failed { reason } => ToolOutput::failure(format!("{id} failed: {reason}")),
         State::Cancelled => {
@@ -483,6 +682,138 @@ mod tests {
             _pie: Some(pie.to_string()),
             _children: None,
         }
+    }
+
+    /// 一个 task 的默认参数（测试里只改需要的那几个字段）。
+    fn base_task(action: &str) -> Task {
+        Task {
+            action: action.into(),
+            prompt: None,
+            name: None,
+            tools: None,
+            workspace: None,
+            id: None,
+            timeout_seconds: None,
+            _pie: None,
+            _children: None,
+        }
+    }
+
+    /// 手写一个"子会话目录"：`custom{runtime}`（pid）+ 一条 assistant + 空的 `.running`。
+    fn fake_child(children: &Path, name: &str, pid: u32, answer: &str) {
+        let d = children.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": pid, "started": 1_700_000_000_000u64}
+        });
+        let msg = serde_json::json!({
+            "type": "message", "id": "e3",
+            "message": {"role": "assistant", "content": answer, "usage": {"calls": 2}}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
+        std::fs::write(d.join(".running"), "").unwrap();
+    }
+
+    /// **父进程重启过**：内存槽是空的，四个 action 都得能从 `children/*/` 恢复。
+    #[tokio::test]
+    async fn recovers_tasks_from_disk_after_a_parent_restart() {
+        let dir = tmp("recover");
+        let children = dir.join("children");
+        fake_child(&children, "t-1", 999_999, "做完了");
+        let c = ctx(&dir);
+        let kids = children.display().to_string();
+
+        // list：看到它（ended + 从磁盘恢复）
+        let mut t = base_task("list");
+        t._children = Some(kids.clone());
+        let out = t.call(c.clone()).await.unwrap();
+        assert!(out.body.content.contains("t-1"), "{}", out.body.content);
+        assert!(out.body.content.contains("ended"), "{}", out.body.content);
+        assert!(
+            out.body.content.contains("从磁盘恢复"),
+            "{}",
+            out.body.content
+        );
+
+        // status：轨迹尾巴
+        let mut t = base_task("status");
+        t.id = Some("t-1".into());
+        t._children = Some(kids.clone());
+        let out = t.call(c.clone()).await.unwrap();
+        assert!(out.body.content.contains("做完了"), "{}", out.body.content);
+
+        // wait：租约没人持 → 立刻 done，答案来自轨迹（不依赖父的管道）
+        let mut t = base_task("wait");
+        t.id = Some("t-1".into());
+        t._children = Some(kids.clone());
+        let out = t.call(c.clone()).await.unwrap();
+        assert!(out.body.content.contains("done"), "{}", out.body.content);
+        assert!(out.body.content.contains("做完了"), "{}", out.body.content);
+        assert!(out.body.content.contains("2 calls"), "{}", out.body.content);
+
+        // cancel：已结束 → 不杀任何东西
+        let mut t = base_task("cancel");
+        t.id = Some("t-1".into());
+        t._children = Some(kids);
+        let out = t.call(c).await.unwrap();
+        assert!(
+            out.body.content.contains("已经结束"),
+            "{}",
+            out.body.content
+        );
+    }
+
+    /// 租约被持有 = 还在跑（判活只看 `.running` 的锁，不看 pid）。
+    #[tokio::test]
+    async fn a_held_lease_means_the_task_is_still_running() {
+        let dir = tmp("recover-alive");
+        let children = dir.join("children");
+        fake_child(&children, "t-2", 999_999, "…");
+        // 模拟“子进程还活着”：另一个句柄持独占锁
+        let lease = std::fs::OpenOptions::new()
+            .write(true)
+            .open(children.join("t-2").join(".running"))
+            .unwrap();
+        lease.lock().unwrap();
+
+        let mut t = base_task("list");
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert!(out.body.content.contains("running"), "{}", out.body.content);
+        drop(lease);
+
+        // 锁释放之后 → ended
+        let mut t = base_task("list");
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        assert!(out.body.content.contains("ended"), "{}", out.body.content);
+    }
+
+    /// 同名 spawn 直接报错（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的那个上）。
+    #[tokio::test]
+    async fn spawn_refuses_a_duplicate_name() {
+        let dir = tmp("dup-name");
+        let pie = fake_pie(&dir, "sleep 5");
+        let c = ctx(&dir);
+        let mut first = spawn_task(&pie, "same");
+        first.tools = None;
+        first.call(c.clone()).await.unwrap();
+
+        let second = spawn_task(&pie, "same");
+        let out = second.call(c.clone()).await.unwrap();
+        assert_eq!(out.status, Status::Failed);
+        assert!(
+            out.body.content.contains("已经有个叫 same"),
+            "{}",
+            out.body.content
+        );
+
+        // 收尾
+        let mut k = base_task("cancel");
+        k.id = Some("same".into());
+        let _ = k.call(c).await;
     }
 
     #[tokio::test]

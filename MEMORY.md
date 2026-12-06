@@ -42,7 +42,10 @@
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie -p … -s <父会话>/children/<name> --mode json`），四个 action：`spawn`（立刻返回 id）/
   `list` / `status`（读痕迹尾巴：最近调了什么工具）/ `wait`（**默认不限时**；`0` 同义）/
-  `cancel`（`killpg`）。递话走 `mail`（`inbox.jsonl`）；想结构化上报就让子 agent 自己
+  `cancel`（`killpg`）。**父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid）+
+  `.running` 租约（`Session::announce_running`，`File::lock`，内核保证 SIGKILL 也释放）；
+  **判活只看锁不看 pid**（pid 会复用，`cancel` 前必须确认锁在）。递话走 `mail`（`inbox.jsonl`）；
+  想结构化上报就让子 agent 自己
   `board put status.<id> …`（需 spawn 时给 `board` 工具）。
   子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
   JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,mail,task"`）。
