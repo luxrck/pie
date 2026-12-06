@@ -284,6 +284,13 @@ pub struct App {
     /// 补全面板的高亮下标
     /// 状态栏的**具名段**（`ui.status` 推进来的；键带扩展名做命名空间）。
     status_extra: std::collections::BTreeMap<String, String>,
+    /// `/task` 用的会话级状态（`SessionState` 的 `Tasks` 槽就住这儿）——**不需要会话锁**。
+    task_state: std::sync::Arc<crate::state::SessionState>,
+    /// `/task` 扫的子会话目录（`<会话目录>/children`）。
+    task_children: PathBuf,
+    /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
+    /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
+    info_panel: Option<(String, Vec<String>)>,
     /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
     ext_tabs: std::collections::BTreeMap<String, ExtTab>,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
@@ -377,6 +384,10 @@ impl App {
         let lean = session.config.tui.lean;
         let storage = session.config.storage.clone();
         let snapshot = Snapshot::capture(&session);
+        // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
+        // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
+        let task_state = session.state.clone();
+        let task_children = session.path.join("children");
         // resume 的历史：把已有对话回放进消息流**与 REPL 画布**（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // （画布的图靠 `state.repl.images` 认回来，见 `Repl::from_messages`。）
@@ -450,6 +461,9 @@ impl App {
             pasted_hint: false,
             index_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             status_extra: std::collections::BTreeMap::new(),
+            task_state,
+            task_children,
+            info_panel: None,
             ext_tabs: std::collections::BTreeMap::new(),
             asks: std::collections::VecDeque::new(),
             active_ext: None,
@@ -1274,6 +1288,26 @@ impl App {
             #[cfg(feature = "repl")]
             "repl" => self.tab = Tab::Repl,
             "tab" => self.switch_ext_tab(arg.trim()),
+            "task" => {
+                // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
+                let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+                    self.task_state.get_or_init(Default::default);
+                let text = if arg.is_empty() {
+                    crate::tools::hub::task::snapshot(&tasks, &self.task_children)
+                } else {
+                    crate::tools::hub::task::detail(&tasks, &self.task_children, arg)
+                        .unwrap_or_else(|| format!("没有这个 task: {arg}"))
+                };
+                // 面板高度跟着行数走：太多就截断（body 还得留活路）。
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                const MAX: usize = 20;
+                if lines.len() > MAX {
+                    let total = text.lines().count();
+                    lines.truncate(MAX);
+                    lines.push(format!("…（共 {total} 行；`/task <id>` 看单个）"));
+                }
+                self.info_panel = Some((self.input.text().to_string(), lines));
+            }
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
                 self.pending = status::Pending::None;
@@ -2224,8 +2258,26 @@ impl App {
         } else {
             self.palette_index.min(matches.len() - 1)
         };
+        // 一次性信息面板（`/task`）：**输入一变就收起** —— 不用 Esc，也不会顶走消息流。
+        if self
+            .info_panel
+            .as_ref()
+            .is_some_and(|(for_input, _)| *for_input != self.input.text())
+        {
+            self.info_panel = None;
+        }
         let mut panel = if !self.asks.is_empty() {
             self.ask_panel_lines()
+        } else if let Some((_, lines)) = &self.info_panel {
+            lines
+                .iter()
+                .map(|l| {
+                    ratatui::text::Line::from(ratatui::text::Span::styled(
+                        l.clone(),
+                        self.palette.style_faint(),
+                    ))
+                })
+                .collect()
         } else if self.palette_hidden {
             Vec::new()
         } else {
@@ -4758,6 +4810,32 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    /// `/task` 走**面板**（不进消息流，也不拿会话锁）；带 id 看单个。
+    #[test]
+    fn task_command_opens_the_info_panel() {
+        let mut app = durable_app();
+        let before = app.cells.len();
+        app.command("task");
+        let (for_input, lines) = app.info_panel.as_ref().expect("面板该开着");
+        // 执行命令时输入框已经被清空了 —— 记的该是「触发那一刻」的内容
+        assert_eq!(*for_input, app.input.text());
+        assert!(!lines.is_empty());
+        assert_eq!(app.cells.len(), before, "面板不进消息流");
+
+        // 带 id：找不到也走面板（一句话），不 panic
+        app.command("task t-nope");
+        let (_, lines) = app.info_panel.as_ref().expect("面板该开着");
+        assert!(lines[0].contains("没有这个 task"), "{lines:?}");
+
+        // 输入一变就收起（由 draw 负责；这里直接验证判定条件）
+        app.input.set_text("/task x");
+        let stale = app
+            .info_panel
+            .as_ref()
+            .is_some_and(|(for_input, _)| *for_input != app.input.text());
+        assert!(stale, "输入变了 → 面板该被判定为过期");
     }
 
     /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻），

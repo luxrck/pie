@@ -39,6 +39,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/tab",
         "扩展 tab：无参列出、/tab <名字> 切过去、/tab off 回对话",
     ),
+    (
+        "/task",
+        "看 subagent：无参列全部、`/task <id>` 看详情（读账本，不花模型调用）",
+    ),
     ("/save", "保存会话"),
     ("/reset", "清空对话历史"),
     ("/exit", "退出"),

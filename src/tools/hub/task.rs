@@ -110,13 +110,85 @@ impl Tasks {
     }
 }
 
-/// 子会话目录的父目录：`_children` 优先，否则 `<当前会话目录>/children`。
+/// 子会话目录的父目录：`_children` 优先，否则 [`children_for`]。
 fn children_dir(task: &Task, ctx: &Ctx) -> PathBuf {
     task._children
         .as_ref()
         .map(PathBuf::from)
-        .or_else(|| ctx.session_dir.as_ref().map(|d| d.join("children")))
+        .unwrap_or_else(|| children_for(ctx))
+}
+
+/// 默认的子会话目录（`<当前会话目录>/children`）。
+///
+/// TUI 的 `/task` 也用这个：它拿不到 `[tools.task] _children`（那是工具参数注入），
+/// 所以**只认默认路径** —— 改过 `_children` 的会话在 TUI 里看不到（工具里照常）。
+pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
+    ctx.session_dir
+        .as_ref()
+        .map(|d| d.join("children"))
         .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("tasks"))
+}
+
+/// **TUI 用的入口**：不经过工具调用直接读账本（省一次模型调用）。
+pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
+    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lines = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for h in map.values() {
+        seen.insert(h.id.clone());
+        let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        lines.push(format!(
+            "{}  {:8}  {:>4}s  {}",
+            h.id,
+            state.label(),
+            h.started.elapsed().as_secs(),
+            h.session_dir.display()
+        ));
+    }
+    for f in scan(children) {
+        if seen.contains(&f.name) {
+            continue;
+        }
+        lines.push(format!(
+            "{}  {:8}  {:>4}s  {}  （从磁盘恢复）",
+            f.name,
+            if f.alive() { "running" } else { "ended" },
+            f.elapsed_secs(),
+            f.session_dir.display()
+        ));
+    }
+    if lines.is_empty() {
+        return "（没有 task）".to_string();
+    }
+    lines.join("\n")
+}
+
+/// 同上，单个 task 的详情（轨迹尾巴）；找不到 → `None`。
+pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String> {
+    let live = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(id).map(|h| {
+            (
+                h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                h.started.elapsed().as_secs(),
+                h.session_dir.clone(),
+            )
+        })
+    };
+    if let Some((state, secs, dir)) = live {
+        let mut out = format!("{id}  {}  {secs}s  → {}\n", state.label(), dir.display());
+        out.push_str(&progress_of(&dir));
+        return Some(out);
+    }
+    let f = scan(children).into_iter().find(|f| f.name == id)?;
+    let mut out = format!(
+        "{id}  {}  {}s  → {}  （从磁盘恢复）\n",
+        if f.alive() { "running" } else { "ended" },
+        f.elapsed_secs(),
+        f.session_dir.display()
+    );
+    out.push_str(&progress_of(&f.session_dir));
+    Some(out)
 }
 
 impl Tool for Task {
@@ -372,37 +444,7 @@ async fn spawn(task: Task, _ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> T
 }
 
 fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
-    let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lines = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for h in map.values() {
-        seen.insert(h.id.clone());
-        let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        lines.push(format!(
-            "{}  {:8}  {:>4}s  {}",
-            h.id,
-            state.label(),
-            h.started.elapsed().as_secs(),
-            h.session_dir.display()
-        ));
-    }
-    // 父进程重启过：内存里没有，但磁盘上有（扫 `children/*/`）。
-    for f in scan(children) {
-        if seen.contains(&f.name) {
-            continue;
-        }
-        lines.push(format!(
-            "{}  {:8}  {:>4}s  {}  （从磁盘恢复）",
-            f.name,
-            if f.alive() { "running" } else { "ended" },
-            f.elapsed_secs(),
-            f.session_dir.display()
-        ));
-    }
-    if lines.is_empty() {
-        return ToolOutput::text("（没有 task）");
-    }
-    ToolOutput::text(lines.join("\n"))
+    ToolOutput::text(snapshot(tasks, children))
 }
 
 /// `status`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
@@ -410,32 +452,10 @@ fn status(task: Task, tasks: &Tasks, children: &Path) -> ToolResult {
     let Some(id) = task.id else {
         return Ok(ToolOutput::failure("status 需要 id"));
     };
-    let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&id).map(|h| {
-            (
-                h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                h.started.elapsed().as_secs(),
-                h.session_dir.clone(),
-            )
-        })
-    };
-    if let Some((state, secs, dir)) = live {
-        let mut out = format!("{id}  {}  {secs}s  → {}\n", state.label(), dir.display());
-        out.push_str(&progress_of(&dir));
-        return Ok(ToolOutput::text(out));
+    match detail(tasks, children, &id) {
+        Some(text) => Ok(ToolOutput::text(text)),
+        None => Ok(ToolOutput::failure(format!("没有这个 task: {id}"))),
     }
-    let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
-        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
-    };
-    let mut out = format!(
-        "{id}  {}  {}s  → {}  （从磁盘恢复）\n",
-        if f.alive() { "running" } else { "ended" },
-        f.elapsed_secs(),
-        f.session_dir.display()
-    );
-    out.push_str(&progress_of(&f.session_dir));
-    Ok(ToolOutput::text(out))
 }
 
 /// 从 `<会话目录>/session.jsonl` 里读“最近在干什么”：最后一条 assistant 的工具调用 + 它说的话。
