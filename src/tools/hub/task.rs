@@ -452,9 +452,14 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
     let live = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id).map(|h| {
+            // 耗时口径与列表一致：结束的用 `ended - started`（定住），在跑的才 `now - started`
+            let secs = match *h.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+                Some(end) => end.saturating_duration_since(h.started).as_secs(),
+                None => h.started.elapsed().as_secs(),
+            };
             (
                 h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                h.started.elapsed().as_secs(),
+                secs,
                 h.session_dir.clone(),
                 h.mode.clone(),
                 h.what.clone(),

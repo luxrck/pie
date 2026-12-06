@@ -1669,7 +1669,9 @@ impl App {
                         // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
                         self.task_panel(&tasks, &children, sub.is_empty());
                     }
-                    "info" => {
+                    // `info` 就是工具里的 `status`（同一份详情）—— 两个名字都认，
+                    // 免得“工具叫 status、面板叫 info”让人找不到。
+                    "info" | "status" => {
                         let text = if rest.is_empty() {
                             "info 需要 id".to_string()
                         } else {
@@ -2382,7 +2384,7 @@ impl App {
 
         // 子命令后面：列 id
         const SUBS: [(&str, &str); 4] = [
-            ("info", "看这个 task 的详情"),
+            ("info", "看这个 task 的详情（`/task status` 也行）"),
             ("cancel", "杀掉这个 task"),
             ("send", "给它递一句话（/task send <id> <text>）"),
             ("follow", "实时跟它的轨迹（`/tab off` 或 Esc 回来）"),
