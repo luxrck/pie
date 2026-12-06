@@ -201,6 +201,12 @@ pub struct Session {
     dirty: bool,
     /// 用量：token 是最近一次上报值，`calls` 累计（见 `UsageTracker`）。
     pub usage: UsageTracker,
+    /// 水位（[`Session::usage`] 的 `prompt_tokens`）**已经过时**：自上次 API 上报以后发生过压缩。
+    ///
+    /// 压缩是「换表示」（轮次原文落盘 + 指针/摘要），**服务端报告的那个数不会跟着变** ——
+    /// 拿旧数字再判一次水位就会立刻再压一次（用户看到的是“我刚 `/compact` 完，下一句又来一次”）。
+    /// 所以压缩 / `/clear` 之后一律**先等一次新的上报**再判水位；上报一到就清掉这个标记。
+    watermark_stale: bool,
     /// 历史窗口块（会话级压缩产出）：由 `custom{compaction_event}` 里的 `Session` 变体重建，
     /// 不单独落盘。
     pub windows: Vec<PathBuf>,
@@ -564,6 +570,21 @@ impl Session {
                 session.title = proj.title.clone();
             }
             session.log = log;
+            // 水位在 `-r` 回来之后还算不算数：日志里“压缩”出现在**最后一次用量上报之后**
+            // → 那个上报数是压缩前量的，拿它判水位会一 resume 就再压一次。
+            let (mut last_usage, mut last_compact) = (None, None);
+            for (i, e) in session.log.entries.iter().enumerate() {
+                match e {
+                    crate::entry::Entry::Usage { .. } => last_usage = Some(i),
+                    crate::entry::Entry::Compaction { .. }
+                    | crate::entry::Entry::CompactionEvent { .. } => last_compact = Some(i),
+                    _ => {}
+                }
+            }
+            session.watermark_stale = matches!(
+                (last_compact, last_usage),
+                (Some(c), Some(u)) if c > u
+            );
             // system prompt 一律按当前配置重建（历史里那份会过时，见 `save` 的注释）
             let mut msgs = Vec::with_capacity(proj.messages.len());
             for (m, id) in proj.messages.into_iter().zip(proj.ids) {
@@ -1490,6 +1511,8 @@ impl Session {
 
             let tool_calls = result.tool_calls.clone();
             self.usage.record(&result.usage);
+            // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
+            self.watermark_stale = false;
             // **空回复不许进历史**：既没正文也没 tool_calls 的 assistant 回放时会被判
             // `content or tool_calls must be set`（400），一写进去就会让之后每一轮都失败。
             // 流式路径下这种情况已经被 `LlmError::Incomplete` 拦掉了（没有 `[DONE]` / `finish_reason`
@@ -2589,13 +2612,23 @@ impl Session {
             ids: &mut self.ids,
             ops: Vec::new(),
         };
+        // 水位已经过时（刚压过 / 刚 `/clear`）→ 当“没有上报”处理：先等一次新上报再判。
+        let reported = if self.watermark_stale {
+            None
+        } else {
+            self.usage.prompt_tokens
+        };
         let (stats, events, ops) = context::maybe_compact_tracked(
             &mut self.messages,
             &mut Some(&mut tracked),
             &self.config,
             &self.path,
-            self.usage.prompt_tokens,
+            reported,
         );
+        if stats.tools > 0 || stats.turns > 0 {
+            // 真压了东西 → 窗口变了，旧水位作废
+            self.watermark_stale = true;
+        }
         self.compaction_events.extend(events.clone());
         self.push_compaction_ops(ops);
         (stats, events)
@@ -2618,6 +2651,10 @@ impl Session {
             mode,
             self.usage.prompt_tokens.map(|t| t.max(0) as usize),
         );
+        if stats.tools > 0 || stats.turns > 0 {
+            // 手动 `/compact` 之后水位也是旧的：不然下一句就会因水位超软阈值再压一次
+            self.watermark_stale = true;
+        }
         self.compaction_events.extend(events.clone());
         self.push_compaction_ops(ops);
         (stats, events)
@@ -3047,6 +3084,8 @@ impl Session {
         )?;
         let ops = std::mem::take(&mut tracked.ops);
         if let Some((path, event)) = archived {
+            // `/clear` 把整个窗口归档成一页摘要 → 实上下文大降，旧水位作废
+            self.watermark_stale = true;
             self.compaction_events.push(event);
             self.bus.send(
                 Event::Session(SessionEvent::Cleared {
@@ -3197,6 +3236,7 @@ impl Session {
             ids: Vec::new(),
             custom_written: HashMap::new(),
             usage: UsageTracker::default(),
+            watermark_stale: false,
             windows: Vec::new(),
             files: HashMap::new(),
             doc_files: std::collections::HashSet::new(),
@@ -5687,6 +5727,81 @@ mod tests {
         );
         // 轮次级压缩不动 user
         assert!(texts.iter().any(|t| t == "第一问"), "{texts:?}");
+    }
+
+    /// **手动 `/compact` 之后旧水位作废** —— 否则下一句（用户实际遇到的那个“继续”）
+    /// 会因“水位超过软阈值”再自动压一次（因为服务器报的那个数不会因压缩而变小）。
+    #[test]
+    fn manual_compact_invalidates_the_watermark() {
+        let root = std::env::temp_dir().join(format!("pie-watermark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = Config {
+            storage: crate::config::Storage::at(&root),
+            compaction: Some(config::CompactionConfig::default()),
+            // 软阈值压到 1000，方便“水位早已超标”这件事造出来（不依赖真窗口大小）
+            auto_compact_threshold: Some(1000),
+            ..Config::default()
+        };
+        let mut s = Session::new(&config, Some(&root.join("s")), llm(), registry());
+        s.push_user("第一问");
+        s.push_assistant("第一答");
+        s.push_user("第二问");
+        s.push_assistant("第二答");
+        // 服务器报了一个远超软阈值的数（跟真实历史无关，这就是“旧水位”）
+        s.usage.record(&usage(50_000));
+
+        // 手动压（跳过水位）——真压了东西，于是水位作废
+        let manual = s.compact(context::CompactMode::Auto);
+        assert!(manual.turns >= 1, "手动压缩应当真压一轮：{manual:?}");
+        assert!(s.watermark_stale, "压过之后水位就必须标成过时");
+
+        // 用户接着说话（这就是他遇到的“继续”）：又一轮变“已完成”
+        s.push_user("继续");
+        s.push_assistant("好的");
+        let (stats, _) = s.maybe_compact_tracked();
+        assert_eq!(
+            (stats.tools, stats.turns),
+            (0, 0),
+            "旧水位不能拿来再压一次：{stats:?}"
+        );
+
+        // 来了一次真上报（aturn 里也会这么清）→ 水位重新可信
+        s.usage.record(&usage(50_000));
+        s.watermark_stale = false;
+        s.push_user("再继续");
+        s.push_assistant("好");
+        let (stats, _) = s.maybe_compact_tracked();
+        assert!(stats.turns >= 1, "新上报后水位超标就该正常压：{stats:?}");
+    }
+
+    /// `-r` 回来时同样要判：日志里“压缩”晚于“最后一次用量上报” → 那个上报数是旧水位。
+    #[test]
+    fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
+        let root = std::env::temp_dir().join(format!("pie-wm-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = Config {
+            storage: crate::config::Storage::at(&root),
+            compaction: Some(config::CompactionConfig::default()),
+            auto_compact_threshold: Some(1000),
+            ..Config::default()
+        };
+        let mut s = Session::new(&config, Some(&root.join("s")), llm(), registry());
+        s.push_user("一");
+        s.push_assistant("甲");
+        s.push_user("二");
+        s.push_assistant("乙");
+        s.usage.record(&usage(50_000));
+        s.save().expect("save");
+
+        // 没压过 → 水位可信
+        let before = Session::load(&s.path, &config, llm(), registry()).expect("load");
+        assert!(!before.watermark_stale, "未压过的会话，上报值仍然可信");
+
+        // 压一次再落盘 → 下次载入必须标成过时
+        assert!(s.compact(context::CompactMode::Turns).turns >= 1);
+        s.save().expect("save");
+        let after = Session::load(&s.path, &config, llm(), registry()).expect("load");
+        assert!(after.watermark_stale, "压缩晚于上报 → 水位过时");
     }
 
     /// 扩展排的队：**排队档**在 `submit` 时**不生效**（回执只说「已受理」），到 apply point 才落地；

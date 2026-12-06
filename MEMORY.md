@@ -95,6 +95,10 @@
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
 - 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
+- **压缩后水位作废**（2026-12-05 修）：水位 = 服务端上报的 `prompt_tokens`，压缩只是“换表示”
+  → 那个数**不会变小**。所以任何一次真压了东西的压缩（手动 `/compact` / 自动 / 超限强压）
+  与 `/clear` 都把 `Session.watermark_stale` 置位，之后**先等一次新上报再判水位**（`-r` 时
+  扫日志：压缩条目晚于最后一次上报也置位）。不置位的话“刚 `/compact` 完，下一句又压一次”。
 - **压缩默认关**（2026-12 改）：`Config::default().compaction = None`，配置文件里**不写 `[compaction]`
   就完全不压**（手动 `/compact` 也只回“未配置”）。要压显式写 `[compaction]`（或 `compaction = true`）。
 - TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
