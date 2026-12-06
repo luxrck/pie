@@ -125,7 +125,8 @@
 - fmt：跑 `cargo fmt --all` 前先 `--check` 看规模（换工具链会漂，别混进逻辑提交）。
   仓库现在 fmt 干净（`6ce1bb1`），但**没有** CI 闸门、也**没有** `rust-toolchain.toml`。
 - 本机 `pie` 命令是 `cargo install --path .` 装进 `~/.cargo/bin` 的拷贝：改完代码不重装，跑的仍是旧版
-  （先 `lsof -p <pid> | grep txt` 确认在跑哪个）。
+  （先 `lsof -p <pid> | grep txt` 确认在跑哪个）。⚠ **装 release，别 `--debug`**：debug 的 TUI 启动
+  1.32s vs release 0.32s（二进制 94MB vs 18MB；用户报过"启动慢"，就是它）。
 - ⛔ **别在这个仓里用 `find .` 全树扫**（WSL，`/mnt/d` 是 drvfs，每次 stat ≈1.2 ms；`target/` 6 万多
   个文件 → 一条 `find . -name x` 能跑 70 秒）。`-not -path "./target/*"` 不是剪枝。找文件用
   `rg --files -g '<glob>'`（几十毫秒），非要 `find` 就用 `-path ./target -prune -o … -print`。
