@@ -2498,6 +2498,16 @@ impl Session {
                 data,
             });
         }
+        // 运行时记录（`custom{runtime}`）：不是"视图"的一部分，但**必须活过压实** ——
+        // `task` 判活之后要找 pid，丢了就 cancel 不了。
+        if let Some(rt) = self.log.entries.iter().rev().find(|e| {
+            matches!(
+                e,
+                crate::entry::Entry::Custom { custom_type, .. } if custom_type == "runtime"
+            )
+        }) {
+            let _ = log.push(rt.clone());
+        }
         // 累计用量与压缩流水（也是日志里的 `custom` 条目）—— 压实后必须一起重建，
         // 否则 `usage` 回到 0、`/clear` 的窗口块从列表里消失。
         // system prompt 的快照跟着压实一起重建（否则压实后 `-r` 就看不到它了）：
@@ -3298,6 +3308,66 @@ impl Session {
     /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
     /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
     ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
+    /// 宣告"这个**会话**正在跑"：写一条 `custom{runtime}`（pid / started），并**持有**
+    /// `<会话目录>/.running` 的独占锁。
+    ///
+    /// 返回的 `File` 必须活到进程结束（drop 即释放锁）。那个锁是"还有进程活着"的
+    /// **唯一可靠证据**：内核保证进程以任何方式退出（含 `SIGKILL`）都会释放它，
+    /// 所以 `task` 用它判活（pid 会被系统复用，不可信）。
+    ///
+    /// 顺带它也是一把**会话锁**：拿不到锁说明另一个进程正在跑同一个会话 —— 那时
+    /// **不写** runtime entry（两条互相矛盾的 pid 记录比没有更糟），只留一条告警。
+    pub fn announce_running(&mut self) -> Option<std::fs::File> {
+        if !self.durable {
+            return None;
+        }
+        // 新会话这时目录还没建（`open_session` 只构造、不落盘）——这里顺手建出来。
+        if let Err(e) = std::fs::create_dir_all(&self.path) {
+            crate::log::warn(format!("建不了会话目录 {}: {e}", self.path.display()));
+            return None;
+        }
+        let path = self.path.join(".running");
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                crate::log::warn(format!("建不了 {}: {e}", path.display()));
+                return None;
+            }
+        };
+        if let Err(e) = file.try_lock() {
+            crate::log::warn(format!(
+                "会话 {} 已有另一个进程在跑（{e}）：这次不写 runtime 记录",
+                self.path.display()
+            ));
+            return None;
+        }
+        // ⚠ 顺序重要：**先把会话骨架落盘**。第一次 `save` 走「重建」分支，而重建只认
+        // `messages` / 工具状态 / 用量那些 —— `custom{runtime}` 不在它的视野里，反过来写就会被丢。
+        if let Err(e) = self.save() {
+            crate::log::warn(format!("会话落盘失败（runtime 记录跳过）: {e}"));
+            return None;
+        }
+        let data = serde_json::json!({
+            "pid": std::process::id(),
+            "started": crate::config::now().as_millis() as u64,
+        });
+        self.log_append(crate::entry::Entry::Custom {
+            base: crate::entry::Base::new("", None),
+            custom_type: "runtime".to_string(),
+            data,
+        });
+        // `custom` 是记账类 entry，`log_append` 不会为它立即落盘 —— 手动存一次，
+        // 否则「刚起来就被杀」时父侧连 pid 都读不到。
+        if let Err(e) = self.save() {
+            crate::log::warn(format!("runtime 记录落盘失败: {e}"));
+        }
+        Some(file)
+    }
+
     fn drain_inbox(&mut self) {
         for msg in self.inbox.drain() {
             for mut m in msg.messages {
@@ -3717,6 +3787,63 @@ mod tests {
         // agent 之间的话**不算用户轮次**（否则 turns 会被刷成天文数字）
         assert_eq!(s.turn_count, 0, "agent 消息不计轮次");
         assert!(s.title.is_none(), "标题也不该从 agent 的话里取");
+    }
+
+    /// `announce_running`：写 `custom{runtime}`（pid 落盘）+ 持有 `.running` 的独占锁；
+    /// drop 掉租约锁就释放（`task` 判活靠的正是这个"锁在不在"）。
+    #[test]
+    fn announce_running_records_pid_and_holds_the_lease() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("runtime");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        let lease = s.announce_running().expect("该拿到租约");
+
+        let raw = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
+        assert!(
+            raw.contains("\"custom_type\":\"runtime\""),
+            "runtime entry 该落盘：{raw}"
+        );
+        assert!(
+            raw.contains(&std::process::id().to_string()),
+            "pid 该落盘：{raw}"
+        );
+
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .open(s.path.join(".running"))
+            .unwrap();
+        assert!(
+            probe.try_lock_shared().is_err(),
+            "有进程持锁时，判活该说“还活着”"
+        );
+        drop(lease);
+        assert!(probe.try_lock_shared().is_ok(), "租约 drop 后锁该释放");
+    }
+
+    /// 第二个 `announce_running`（同一会话、另一个进程的视角）拿不到锁时**不写**第二条
+    /// runtime —— 两条互相矛盾的 pid 记录比没有更糟。
+    #[test]
+    fn second_announce_does_not_add_a_conflicting_pid() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("runtime-dup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
+        let _first = s.announce_running().expect("第一个该拿到");
+        let before = std::fs::read_to_string(s.path.join(crate::entry::FILE))
+            .unwrap()
+            .matches("custom_type\":\"runtime")
+            .count();
+        assert!(s.announce_running().is_none(), "锁被占 → 拿不到");
+        let after = std::fs::read_to_string(s.path.join(crate::entry::FILE))
+            .unwrap()
+            .matches("custom_type\":\"runtime")
+            .count();
+        assert_eq!(after, before, "拿不到锁就不该再写一条 runtime");
     }
 
     /// **跨进程递话**：`inbox.jsonl` 里的完整行在回合边界变成带 `source` 的 user 消息；

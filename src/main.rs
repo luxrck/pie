@@ -415,6 +415,9 @@ async fn run(cli: Cli) -> i32 {
                 return 1;
             }
         };
+        // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
+        // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
+        let _lease = session.announce_running();
         if task.trim().is_empty() {
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
             eprintln!(
