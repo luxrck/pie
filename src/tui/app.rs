@@ -392,6 +392,11 @@ pub struct App {
     task_view: TaskViewState,
     /// 面板里 markdown 的渲染缓存（按 `(源, 宽度)` 键 —— 宽度变了要重排表格）
     task_view_md: crate::tui::markdown::MarkdownCache,
+    /// 面板现在显示的是不是 `/task` 的**任务列表**。
+    ///
+    /// ⚠ 不能靠 `PanelBody` 的类型判：第一次按下 `/task` 时还没有模型结果，面板是 `Lines`
+    /// （代码兜底），而结果到了**必须**换成 `Rendered` —— 只看“当前是不是 Rendered”会永远等不到。
+    info_panel_is_tasks: bool,
     /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
     view_render: bool,
     /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
@@ -572,6 +577,7 @@ impl App {
             info_panel: None,
             task_view: TaskViewState::default(),
             task_view_md: crate::tui::markdown::MarkdownCache::default(),
+            info_panel_is_tasks: false,
             view_render: true,
             ext_tabs: std::collections::BTreeMap::new(),
             asks: std::collections::VecDeque::new(),
@@ -1401,6 +1407,8 @@ impl App {
         children: &std::path::Path,
         running_only: bool,
     ) {
+        // 面板属于“任务列表”（迟到的模型结果要能刷新它）；`/task all` 不算
+        self.info_panel_is_tasks = running_only;
         let fresh = self
             .task_view
             .at
@@ -1408,9 +1416,12 @@ impl App {
         if running_only && !fresh {
             self.start_task_render(tasks, children);
         }
+        // 代码兜底也带一列 `status`（它自己写在黑板上的进度）—— 这样 `/task` 不依赖模型调用
+        // 也能看到“到哪一步了”；模型视图只是把它排版得更好看。
+        let statuses = self.board_statuses();
         // `/task all` 永远走代码渲染（历史列表不需要模型；也避免它挤掉模型视图）
         let body = if !running_only {
-            PanelBody::Lines(self.task_rows(tasks, children, false))
+            PanelBody::Lines(self.task_rows(tasks, children, false, &statuses))
         } else {
             match self.task_view.md.clone() {
                 Some(md) => {
@@ -1432,7 +1443,7 @@ impl App {
                 }
                 None => {
                     // 还没有模型视图：先给代码表，别让人对着“渲染中…”干等
-                    let mut lines = self.task_rows(tasks, children, true);
+                    let mut lines = self.task_rows(tasks, children, true, &statuses);
                     let foot = if self.task_view.inflight {
                         "（模型视图渲染中…；先给代码表）".to_string()
                     } else if let Some(err) = self.task_view.err.clone() {
@@ -1454,8 +1465,10 @@ impl App {
         tasks: &crate::tools::hub::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
+        statuses: &serde_json::Map<String, serde_json::Value>,
     ) -> Vec<(String, u8)> {
-        let mut lines = crate::tools::hub::task::snapshot_rows(tasks, children, running_only);
+        let mut lines =
+            crate::tools::hub::task::snapshot_rows(tasks, children, running_only, statuses);
         const MAX: usize = 20;
         if lines.len() > MAX {
             let total = lines.len();
@@ -1463,6 +1476,15 @@ impl App {
             lines.push((format!("…（共 {total} 行；`/task info <id>` 看单个）"), 1));
         }
         lines
+    }
+
+    /// 读黑板上 `status.*`（每个 task 自己写的进度）。读不到就空表（不影响表格本身）。
+    fn board_statuses(&self) -> serde_json::Map<String, serde_json::Value> {
+        std::env::current_dir()
+            .map(|cwd| {
+                crate::tools::hub::board::statuses(&crate::tools::hub::db::path_in(&cwd), "status.")
+            })
+            .unwrap_or_default()
     }
 
     /// 起一个后台渲染（**不占本会话的回合** → 主 agent 跑着时也能按 `/task`）。
@@ -1512,7 +1534,8 @@ impl App {
             }
             None => self.task_view.err = err.or(Some("渲染失败".to_string())),
         }
-        if let Some((_, PanelBody::Rendered(_))) = &self.info_panel
+        if self.info_panel.is_some()
+            && self.info_panel_is_tasks
             && let Some(md) = self.task_view.md.clone()
         {
             let mut text = self.render_markdown(&md);
@@ -5393,6 +5416,32 @@ mod tests {
 
         drop(leases);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **第一次**按下 `/task` 时面板是代码兜底（`Lines`）——模型结果到了必须换成 `Rendered`。
+    ///
+    /// 这一条钉的是一个真 bug：以前用“当前是不是 `Rendered`”来决定要不要刷新面板，
+    /// 于是第一次的结果永远换不上去，屏幕一直停在「（模型视图渲染中…）」。
+    #[tokio::test]
+    async fn task_view_result_replaces_the_code_fallback() {
+        let mut app = durable_app();
+        app.command("task");
+        assert!(
+            matches!(app.info_panel, Some((_, PanelBody::Lines(_)))),
+            "第一次按下该先给代码兜底"
+        );
+        assert!(app.info_panel_is_tasks, "面板要记着“我是任务列表”");
+
+        app.apply_task_view(
+            Some("| id | state |\n| --- | --- |\n| t-x | running |".into()),
+            None,
+        );
+        assert!(
+            matches!(app.info_panel, Some((_, PanelBody::Rendered(_)))),
+            "结果到了就该换成渲染后的表"
+        );
+        assert!(panel_text(&app).contains("t-x"));
+        assert!(!app.task_view.inflight);
     }
 
     /// 模型视图回来了：面板换成渲染后的 markdown；过期后 `R` 会再发起一次。

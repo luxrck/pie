@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`/task` 的两个真 bug：模型视图换不上 + 代码表没有 status）
+
+用户按 `/task` 看到的是：
+
+```
+（现在没有在跑的 task）
+（模型视图渲染中…；先给代码表）
+```
+
+两个问题叠在一起：
+
+1. **模型结果永远换不上面板**。`apply_task_view` 用「当前 body 是不是 `PanelBody::Rendered`」来决定
+   要不要刷新——可第一次按下 `/task` 时还没有模型结果，面板是 `Lines`（代码兜底），于是结果到了
+   也被跳过，屏幕一直停在「渲染中…」。改成显式的 `info_panel_is_tasks: bool`（`/task` 设为 true，
+   `/task all` / `/task info` 为 false，面板关掉时清位）。
+2. **代码兜底看不到进度**。以前 `status.<id>` 只有模型视图会呈现，模型慢/失败时就什么都看不到。
+   现在 `snapshot_rows` 多一路参数 `statuses`：有人写过 `status.*` 就多一列（`solution 2/4` 这种，
+   压成一格、超 16 字符截断、没写的行给 `—`；谁都没写就**不加那一列**）。
+   → `/task` 不再依赖模型调用就能看到“到哪一步了”。
+
+另外顺手：`/task` 自己渲染时也读一次黑板（一次 open-close，毫秒级）。
+
+测试 +2：`task_view_result_replaces_the_code_fallback`（第一次按下的 `Lines` → 结果到 → `Rendered`）、
+`snapshot_shows_the_status_column_when_present`（有 status 才加列 / 压格 / 缺值给 `—`）。
+
+`cargo test --lib` **588 全绿**。
+
 ## 2026-12-05（六）（修：redb 不支持多进程共享句柄 —— 10 个 subagent 里 4 个写不进黑板）
 
 实测暴露的真 bug。造了 10 个 subagent 并行跑 4 阶段管线、每阶段 `board put` 一次，结果

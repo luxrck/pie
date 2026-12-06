@@ -180,7 +180,7 @@ fn fmt_secs(secs: u64) -> String {
 /// （id 就是目录名；要路径用 `/task info <id>`）。`src` 只有两档：`mem` = 本进程手里的
 /// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
 pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
-    snapshot_rows(tasks, children, false)
+    snapshot_rows(tasks, children, false, &serde_json::Map::new())
         .into_iter()
         .map(|(text, _)| text)
         .collect::<Vec<_>>()
@@ -275,15 +275,19 @@ pub(crate) fn rows_json(
 /// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
 /// TUI 用它把 running 那几行点亮，工具用 [`snapshot`]（纯文本）。
 ///
-/// 五列：`id / state / time / src / what`。最后一列是任务描述的一行摘要——
-/// 派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"有用得多。
+/// 五列：`id / state / time / src / what`，再加上（有的话）它自己写在黑板上的 `status`。
+/// 最后一列派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"有用得多。
 ///
 /// `running_only` = 只列还在跑的（`/task` 用它：监控要看的是“现在在干什么”，
 /// 历史进 `task list` 或 `/task all`）。
+///
+/// `statuses` = 黑板上的 `status.<id>`（键是 **task id**）。有人写了就多一列——
+/// **这一步不依赖模型**：`/task` 的表格先给代码版（含 status），模型视图只是排版更好看。
 pub(crate) fn snapshot_rows(
     tasks: &Tasks,
     children: &Path,
     running_only: bool,
+    statuses: &serde_json::Map<String, Value>,
 ) -> Vec<(String, u8)> {
     let rows = collect(tasks, children, running_only);
     if rows.is_empty() {
@@ -302,17 +306,38 @@ pub(crate) fn snapshot_rows(
         .max()
         .unwrap_or(2)
         .max(2);
-    let mut out: Vec<(String, u8)> = vec![(
+    // 有没有人写 status：决定要不要加那一列
+    let any_status = rows.iter().any(|r| statuses.contains_key(&r.id));
+    let head = if any_status {
+        format!(
+            "{:<id_w$}  {:<7}  {:>6}  {:<4}  {:<16}  {}",
+            "id", "state", "time", "src", "status", "what"
+        )
+    } else {
         format!(
             "{:<id_w$}  {:<7}  {:>6}  {:<4}  {}",
             "id", "state", "time", "src", "what"
-        ),
-        1, // 表头 dim
-    )];
+        )
+    };
+    let mut out: Vec<(String, u8)> = vec![(head, 1)]; // 表头 dim
     for r in rows {
         // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
         let style = u8::from(r.state == "running") * 2;
-        out.push((
+        let line = if any_status {
+            let st = statuses
+                .get(&r.id)
+                .map(compact_status)
+                .unwrap_or_else(|| "—".to_string());
+            format!(
+                "{:<id_w$}  {:<7}  {:>6}  {:<4}  {:<16}  {}",
+                r.id,
+                r.state,
+                fmt_secs(r.secs),
+                r.src,
+                st,
+                r.what
+            )
+        } else {
             format!(
                 "{:<id_w$}  {:<7}  {:>6}  {:<4}  {}",
                 r.id,
@@ -320,11 +345,36 @@ pub(crate) fn snapshot_rows(
                 fmt_secs(r.secs),
                 r.src,
                 r.what
-            ),
-            style,
-        ));
+            )
+        };
+        out.push((line, style));
     }
     out
+}
+
+/// 把 `status.<id>` 的值压成一格：`{"stage":"solution","step":"2/4"}` → `solution 2/4`。
+///
+/// 1. 是对象就按**插入顺序**拼值（键名不进格子：列头已经说了这是 status）；
+/// 2. 单个值、或者不是对象就当字符串；
+/// 3. 超 16 个字符截断（终端一行放不下更多；`solution 2/4` 这种常见值要放得下）。
+fn compact_status(v: &Value) -> String {
+    let text = match v {
+        Value::Object(map) => map
+            .values()
+            .map(|x| match x {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if text.chars().count() > 16 {
+        format!("{}…", text.chars().take(15).collect::<String>())
+    } else {
+        text
+    }
 }
 
 /// 给状态栏用的计数：`(总, 在跑)`（内存句柄表 ∪ 磁盘恢复的）。
@@ -853,10 +903,14 @@ pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Option<PathBuf
         .map(|f| f.session_dir)
 }
 
+/// `cancel_all` 要拿的一行：`(id, pid, state, ended)` —— 杀掉之后还得把**结束时刻**记下，
+/// 否则 `time` 列会一直涨（它是“一共花了多久”）。
+type LiveTask = (String, u32, Arc<Mutex<State>>, Arc<Mutex<Option<Instant>>>);
+
 /// **TUI 用的入口**：`/task cancel`（无参）= 杀掉所有**还在跑**的（先判活）。
 pub(crate) fn cancel_all(tasks: &Arc<Tasks>, children: &Path) -> String {
     let mut killed: Vec<String> = Vec::new();
-    let live: Vec<(String, u32, Arc<Mutex<State>>, Arc<Mutex<Option<Instant>>>)> = {
+    let live: Vec<LiveTask> = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         map.values()
             .map(|h| {
@@ -1374,6 +1428,38 @@ mod tests {
         });
         std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
+    }
+
+    /// 代码兜底也要带 `status` 列（它自己写黑板上的进度）——`/task` 不该依赖模型调用
+    /// 才能看到“到哪一步了”。
+    #[tokio::test]
+    async fn snapshot_shows_the_status_column_when_present() {
+        let dir = tmp("status-col");
+        let children = dir.join("children");
+        fake_child(&children, "t-1", 999_999, "…");
+        fake_child(&children, "t-2", 999_998, "…");
+
+        let mut statuses = serde_json::Map::new();
+        statuses.insert(
+            "t-1".into(),
+            serde_json::json!({"stage": "solution", "step": "2/4"}),
+        );
+
+        let rows: Vec<String> = snapshot_rows(&Tasks::default(), &children, false, &statuses)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let body = rows.join("\n");
+        assert!(body.contains("status"), "表头该有 status 列：{body}");
+        assert!(body.contains("solution 2/4"), "值压成一格：{body}");
+        assert!(body.contains('—'), "没写 status 的那行给 —：{body}");
+
+        // 谁都没写 → 不加那一列（表不该为了空列变宽）
+        let rows = snapshot_rows(&Tasks::default(), &children, false, &Default::default());
+        assert!(
+            !rows.iter().any(|(t, _)| t.contains("status")),
+            "没人写 status 时不该有那一列"
+        );
     }
 
     /// `time` 列是「**一共花了多久**」，不是「从开始到现在过了多久」。
