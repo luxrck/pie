@@ -498,7 +498,7 @@ impl App {
         // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
         let task_state = session.state.clone();
-        let task_children = session.path.join("children");
+        let task_children = crate::tools::hub::task::ledger_root(&session.path);
         // `/task` 模型视图的格式约定（项目 `SYSTEM.md` 最深一份；没有就用内置通用格式）
         let task_view_spec = {
             let config = &session.config;

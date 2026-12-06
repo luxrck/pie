@@ -43,9 +43,6 @@ use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
-/// 账本根（子会话目录）的环境变量：`task spawn` 传给子进程 → **整棵 agent 树共用一份账本**。
-const TASK_ROOT_ENV: &str = "PIE_TASK_ROOT";
-
 /// 列表里任务描述列最多几个字符（`/task` 一行要装下 id / state / time / src）。
 const WHAT_MAX: usize = 48;
 
@@ -144,21 +141,33 @@ impl Tasks {
     }
 }
 
-/// 子会话目录：**由环境变量 `PIE_TASK_ROOT` 决定，没有就是 `<本会话目录>/children/`**。
+/// 账本根（子会话目录 `…/children/`）：**从会话目录路径里推**，不需要任何参数、也不需要环境变量。
 ///
-/// 为什么能来自环境：`task spawn` 会把**自己看到的那个根**传给子进程 → 整棵 agent 树共用
-/// 同一份账本，子 agent 的 `task list` 看得到父 agent 派的那批（也能接着派）。
-/// 没会话目录（临时会话）又没环境变量时兜底 `<cwd>/.pie/tasks`。
-pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
-    if let Some(root) = std::env::var_os(TASK_ROOT_ENV)
-        && !root.is_empty()
-    {
-        return PathBuf::from(root);
+/// - 主 agent的会话目录里没有 `children` 组件 → `<会话目录>/children/`；
+/// - 已经是子 agent（`<账本根>/<name>`，而账本根以 `children` 结尾）→ 找到路径里**第一个**
+///   `children` 组件，把它前面的部分 + `children` 当账本根。
+///
+/// 于是**整棵 agent 树自然共用一个账本**（孙子的 `…/children/m01/children/x1` 也回到同一个根），
+/// 而且用不着 `PIE_TASK_ROOT` 那种隐式环境变量。
+///
+/// 没会话目录（临时会话）才兜底 `<cwd>/.pie/tasks`。
+pub(crate) fn ledger_root(session_dir: &Path) -> PathBuf {
+    let mut base = PathBuf::new();
+    for comp in session_dir.components() {
+        if comp.as_os_str() == "children" && !base.as_os_str().is_empty() {
+            return base.join("children");
+        }
+        base.push(comp);
     }
-    ctx.session_dir
-        .as_ref()
-        .map(|d| d.join("children"))
-        .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("tasks"))
+    session_dir.join("children")
+}
+
+/// 本会话的账本根（见 [`ledger_root`]）。
+pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
+    match ctx.session_dir.as_ref() {
+        Some(dir) => ledger_root(dir),
+        None => ctx.session.cwd.join(".pie").join("tasks"),
+    }
 }
 
 /// 时长人性化：`42s` / `7m` / `2.6h` / `3d`（列宽固定 6，右对齐）。
@@ -803,10 +812,7 @@ pub(crate) fn spawn_now(
     }
     // 让子进程自己把这几样写进它的账本（`custom{runtime}`）—— 父不写子目录。
     cmd.env("PIE_TASK_PROMPT", prompt)
-        .env("PIE_TASK_MODE", &mode)
-        // 把**自己看到的账本根**传下去：子 agent 的 `task list` 因此看得到父派的那批，
-        // 它再 spawn 的孙子也落在同一个根里（整棵树共用一份账本）。
-        .env(TASK_ROOT_ENV, children);
+        .env("PIE_TASK_MODE", &mode);
     if let Some(tools) = tools {
         cmd.env("PIE_TASK_TOOLS", tools);
     }
@@ -1601,32 +1607,23 @@ mod tests {
         );
     }
 
-    /// **账本根继承**：`task spawn` 把 `PIE_TASK_ROOT` 传下去 —— 子 agent 的 `task list`
-    /// 因此看得到父派的那批（整棵 agent 树共用一份账本）。
-    #[tokio::test]
-    async fn spawn_passes_the_task_root_down() {
-        let dir = tmp("argv-root");
-        let out_file = dir.join("env.txt");
-        let pie = fake_pie(
-            &dir,
-            &format!("printf '%s' \"$PIE_TASK_ROOT\" > {}", out_file.display()),
-        );
-        let c = ctx(&dir);
-        let children = children_for(&c);
-        spawn_task(&pie, "root").call(c).await.unwrap();
+    /// **账本根从会话目录路径里推**：主 agent → `<会话目录>/children`；
+    /// 已经是子 agent（目录里带 `children` 组件）→ 回到那个 `children`（孙子也回同一个）。
+    #[test]
+    fn ledger_root_is_derived_from_the_session_path() {
+        let s = Path::new("/w/sessions/chat-1");
+        assert_eq!(ledger_root(s), Path::new("/w/sessions/chat-1/children"));
 
-        for _ in 0..200 {
-            if out_file.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let got = std::fs::read_to_string(&out_file).unwrap_or_default();
-        assert_eq!(
-            got.trim(),
-            children.display().to_string(),
-            "子进程该拿到同一个账本根"
-        );
+        // 子 agent：`<账本根>/<name>`
+        let child = Path::new("/w/sessions/chat-1/children/m01");
+        assert_eq!(ledger_root(child), Path::new("/w/sessions/chat-1/children"));
+
+        // 孙子的孙子：回到同一个根（整棵树共用一份账本）
+        let deep = Path::new("/w/sessions/chat-1/children/m01/children/x1");
+        assert_eq!(ledger_root(deep), Path::new("/w/sessions/chat-1/children"));
+
+        // 相对路径也不炸
+        assert_eq!(ledger_root(Path::new("s")), Path::new("s/children"));
     }
 
     /// 共用账本时，自动名 `task-N` 撞到别人用过的目录就继续往后找（不能两条挤一个目录）。
