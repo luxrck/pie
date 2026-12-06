@@ -238,7 +238,21 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `repl::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
 
 - **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`Ctx.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
-- **数据根**（`config::pie_dir`）：**默认就是 `~/.pie`**；`PIE_HOME` 可指定；`<cwd>/.pie` 是**显式 opt-in** —— 只有它像数据根时才算（`config.toml` 或 `extensions/` 在，见 `looks_like_data_root`）。`sessions/` / `memory.md` / `hub.db` **不算**：它们跑一次就会自己长出来（2026-12-05：`board` 的 `hub.db` 就把数据根从 `~/.pie` 劫持成 `./.pie`，用户的 `-s <会话>` 直接找不到）。另：`-s <纯名字>` / `-r` 在当前根找不到会再看 `~/.pie` / `<cwd>/.pie`（`config::other_roots`）并 warn。`Storage::default()` / `Config::default()` 只解析一次，之后一路显式传。
+- **两个根：作用域根（写）+ 全局根（兜底）**（2026-12-05 定形）。`Storage { root, global }`：
+  - **全局根** = `PIE_HOME` → `~/.pie`（`config::global_dir`）。`config.toml` / `memory.md` 的兜底、
+    全局记忆都在这儿。
+  - **作用域根** = 写落点 + 第一查找顺位（`config::scope_dir`）：`PIE_HOME` 给了 → 单根；
+    cwd 在 workspace（项目根）里 → **`<ws>/.pie`**（没有就建，**不看 cwd**）；否则 `<cwd>/.pie`
+    **存在**才用；否则 → 全局根。所以仓库任一子目录跑 pie 都是同一份历史、同一块黑板。
+  - **查找一律“先找到先用”**（不合并），顺序 = `Storage::lookup_roots()`（作用域根 → 全局根）：
+    `config.toml` / `memory.md` 取第一个存在的；`-s <纯名字>`、`-r` 也是这个顺序（都没有才新建，
+    且建在**作用域根**）；`extensions/` 是**两处都扫、同名以作用域根为准**。
+  - `workspace` 是 `Config` 算的（`project_root_markers` 默认 `.git`，或 `-w` 显式），而配置本身要
+    先知道存储位置 → `Storage::from_env` 先用默认 markers 猜一次，`Config` 定了 workspace 再
+    `resync_scope` 纠正（`/cd` **不**纠正：切目录不搬历史/黑板）。
+  - `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`pie setup` 只在**没有**本地
+    `config.toml` / `memory.md` 时补**全局**那份（否则会在仓库里种一份默认配置，用“先找到先用”
+    把 `~/.pie` 的真配置挡住）。
 - **附件投递在构造消息之前定**（2026-10-27 定形，2026-11-29 改投递位置）：`read` / shell 插件的
   附件 → `Session::settle_output` 备齐、`Message::user_with_attachments` 成型。⚠ **不挂 tool 消息**：
   tool 消息里的 `file` 块服务端只当图片，文档会被 400（实测文案见 `docs/sdk.md` §4）→ 图与文档

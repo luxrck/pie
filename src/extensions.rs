@@ -246,7 +246,10 @@ mod tests {
             "冒烟 guest 的 manifest 里该至少报一条工具"
         );
 
-        let registry = install_tools(crate::tools::Registry::empty(Default::default()), &dir);
+        let registry = install_tools(
+            crate::tools::Registry::empty(Default::default()),
+            &[dir.clone()],
+        );
         for name in &expected {
             assert!(
                 registry.names().contains(&name.as_str()),
@@ -286,7 +289,10 @@ mod tests {
             "bin 工具是 tool facet 的一档"
         );
 
-        let registry = install_tools(crate::tools::Registry::empty(Default::default()), &dir);
+        let registry = install_tools(
+            crate::tools::Registry::empty(Default::default()),
+            &[dir.clone()],
+        );
         assert!(
             registry.names().contains(&"hello"),
             "bin 工具该装进注册表：{:?}",
@@ -314,7 +320,20 @@ mod tests {
 /// 坏掉 / 说不清自己是什么的由 [`scan`] 告警并跳过；这里只处理「装的时候撞名」这种只有注册表
 /// 知道的错 —— 撞名只跳过**那一条**，同一个组件里其它工具照装。
 /// 没有 `wasm` feature 时 wasm 那一档自动跳过（bin 工具照常）。
-pub fn install_tools(mut registry: crate::tools::Registry, dir: &Path) -> crate::tools::Registry {
+/// 装工具：`dirs` 按**优先级**给（作用域根在前、全局根在后）。
+///
+/// 同名（`artefact.name`）后到的会被 `install` 判成撞名 → 跳过 —— 也就是“作用域根覆盖全局”。
+pub fn install_tools(
+    mut registry: crate::tools::Registry,
+    dirs: &[std::path::PathBuf],
+) -> crate::tools::Registry {
+    for dir in dirs {
+        registry = install_tools_from(registry, dir);
+    }
+    registry
+}
+
+fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate::tools::Registry {
     for artefact in scan(dir) {
         if !artefact.tool {
             continue;

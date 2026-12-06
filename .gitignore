@@ -18,3 +18,13 @@ bindings/*/python/*/*.so
 
 # 端到端脚手架的产物（examples/scenes_workflow.py 的 --root）
 runs/
+
+# 项目级 pie 数据（作用域根 `<ws>/.pie/`：会话 / 黑板 / 附件副本 / repl 环境）。
+# 该进仓库的只有 `config.toml` 和 `extensions/`。
+.pie/hub.db
+.pie/hub.db-*
+.pie/sessions/
+.pie/files/
+.pie/envs/
+.pie/windows/
+.pie/memory.md

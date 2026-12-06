@@ -281,6 +281,9 @@ async fn run(cli: Cli) -> i32 {
     if config.workspace.is_none() {
         config.workspace = config::project_root_at(&cwd, &config.project_root_markers);
     }
+    // workspace 定了 → **重新定作用域根**（有 workspace 就 `<ws>/.pie`，否则按 cwd/全局）。
+    // `Storage::from_env` 那会儿只能按默认 markers 猜一次（配置还没读出来）。
+    config.storage.resync_scope(config.workspace.as_deref());
 
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
@@ -338,7 +341,8 @@ async fn run(cli: Cli) -> i32 {
     // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
     // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
     let registry = Registry::new(config.tool_defaults());
-    let registry = pie::extensions::install_tools(registry, &config.storage.extensions());
+    // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
+    let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
     let registry = tools_from_spec(cli.tools.as_deref(), registry);
 
     // TTY 且没有任务 → 进 TUI（`-r` / `-s` 就接着那个会话聊）；非 TTY 保持原来的行为
@@ -694,6 +698,7 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
         }
         config.workspace = Some(dir);
         config.workspace_explicit = true;
+        config.storage.resync_scope(config.workspace.as_deref());
     }
     if let Some(t) = &cli.thinking {
         // `-t off` 是给人看的写法 → 归一到配置口径 `none`
@@ -1020,20 +1025,19 @@ fn open_session(
             .map(|p| p.display().to_string());
         let workspace = config.workspace.as_ref().map(|p| p.display().to_string());
         let sessions = config.storage.sessions();
-        // 当前根里没有 → **再看别的候选根**（`~/.pie` / `<cwd>/.pie`）。数据根会因为某处多了个
-        // `.pie` 而变（见 `config::looks_like_data_root`），`-r` 的意图是“接着上次聊”。
+        // **作用域根优先**：它里面有匹配就用它；没有才看全局根（`~/.pie`）。
         let mut found = cli::latest_session(&sessions, cwd.as_deref(), workspace.as_deref());
         if found.is_none() {
-            for other in config::other_roots(&config.storage.root) {
+            for other in config.storage.lookup_roots().into_iter().skip(1) {
                 if let Some(hit) = cli::latest_session(
                     &other.join("sessions"),
                     cwd.as_deref(),
                     workspace.as_deref(),
                 ) {
                     pie::log::warn(format!(
-                        "当前数据根（{}）里没有历史，用了 {} 的",
-                        config.storage.root.display(),
-                        other.display()
+                        "{} 里没有历史，用了 {} 的",
+                        sessions.display(),
+                        other.join("sessions").display()
                     ));
                     found = Some(hit);
                     break;
@@ -1073,15 +1077,14 @@ fn open_session(
         if p.exists() || p.is_absolute() || p.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
             return p.to_path_buf();
         }
-        // 纯名字：先按当前数据根，**再找别的候选根**（`~/.pie` / `<cwd>/.pie`）——
-        // 数据根可能因为某处多了个 `.pie` 而变，而用户的意图是“打开那个会话”，
-        // 不是“在当前根里新建一个同名空会话”（以前那种静默新建最坑）。
-        match config::find_session_dir(&config.storage.root, raw) {
+        // 纯名字：**作用域根优先**，再找全局根（`~/.pie`）——
+        // 意图是“打开那个会话”，不是“在作用域根里新建一个同名空会话”。
+        match config::find_session_dir(&config.storage, raw) {
             Some(dir) => {
                 let root = config.storage.root.clone();
                 if dir.parent().and_then(|p| p.parent()) != Some(root.as_path()) {
                     pie::log::warn(format!(
-                        "会话 {raw} 不在当前数据根（{}）里，用了 {}",
+                        "会话 {raw} 不在作用域根（{}）里，用了 {}",
                         root.display(),
                         dir.display()
                     ));

@@ -39,7 +39,7 @@ pie "..." --tools "core,board,task"          # 逐个点名
 
 ## 2. 存储：redb
 
-`<cwd>/.pie/hub.db`（可用私有参数 `_db` 覆盖）。选 redb 而不是 SQLite：**纯 Rust、零 C 依赖**、
+**作用域根**下的 `hub.db` —— 有 workspace 就是 `<ws>/.pie/hub.db`（子目录共用），没有则按作用域根规则；可用私有参数 `_db` 覆盖。选 redb 而不是 SQLite：**纯 Rust、零 C 依赖**、
 单文件、ACID。⚠ **redb 5 不支持多进程同时打开**：`Database` 一打开就持有整文件的排他锁，直到
 `drop`。所以“几个 pie 进程共用一个黑板”不是靠共享句柄，而是**一次工具调用 = 一次开-用-关**
 （持锁窗口毫秒级）+ 短重试（40 × 25ms）。

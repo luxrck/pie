@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（重做数据根：作用域根（写）+ 全局根（兜底），会话跟项目走）
+
+上一版把“`<cwd>/.pie` 存在即数据根”收紧成“必须有 config.toml/extensions”——**方向反了**。
+用户要的是：**按顺序找、前者覆盖后者**，而且**会话跟着 workspace 走**。
+
+现在的模型（`Storage { root, global }`）：
+
+- **全局根** `= PIE_HOME → ~/.pie`（`config::global_dir`）：`config.toml` / `memory.md` 的兜底、全局记忆；
+- **作用域根**（写落点 + 第一顺位，`config::scope_dir`）：`PIE_HOME` 给了 → 单根；cwd 在 workspace
+  （`project_root_markers` 默认 `.git`，或 `-w`）里 → **`<ws>/.pie`**（没有就建，**不看 cwd**）；
+  否则 `<cwd>/.pie` **存在**才用；否则 → 全局根；
+- **查找一律“先找到先用”（不合并）**，顺序 = `lookup_roots()`：`config.toml` / `memory.md` /
+  `-s <纯名字>` / `-r`；`extensions/` 是**两处都扫、同名以作用域根为准**（bin 撞名跳过、wasm 同名去重）；
+- `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根 —— 仓库任意子目录跑 pie 都是同一份历史、
+  同一块黑板（`hub.db` 从 `cwd` 改成作用域根）；`pie sessions` 两处都列（同名以作用域根为准）；
+- `workspace` 是配置算出来的、配置又得先知道存储位置 → `Storage::from_env` 先用默认 markers 猜，
+  `Config` 定了 workspace 再 `resync_scope` 纠正（`-w`、SDK 的 `at`/`load` 都走这条）；`/cd` **不**换根；
+- `pie setup`：目录建在作用域根，但 `config.toml` / `memory.md` **只在两处都没有时补全局那份**
+  （否则仓库里一份默认模板会把 `~/.pie` 的真配置挡住 —— “先找到先用”是短路）。
+
+验证：单测 2 条（`scope_root_prefers_workspace_then_existing_cwd_pie`、`find_session_dir_prefers_scope_then_global`）
++ 手工端到端（隔离 HOME）：仓库里 `pie -s fresh` → `<repo>/.pie/sessions/fresh`；
+`pie -s old`（只在 `~/.pie`）→ warn「不在作用域根…用了 ~/.pie/…」并在那儿打开；
+普通目录有 `.pie` 用它；裸目录不建 `.pie`、用全局。
+
+`cargo test` 全绿（lib 590 / bin 7 / doctest）。
+
 ## 2026-12-05（六）（数据根被 `<cwd>/.pie/hub.db` 劫持：`-s` 找不到会话）
 
 用户报的：`pie -s <会话 id>` 找不到会话 —— 因为它从 `./.pie` 里找，而会话在 `~/.pie/sessions/`。

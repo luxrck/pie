@@ -1675,7 +1675,11 @@ impl Inner {
     /// 复制一份 `Inner`（`client` / `cancel` / `usage` / `tape` / `record` 都共享），只改配置。
     fn with_config_edit(&self, f: impl FnOnce(&mut Config)) -> Self {
         let mut config = self.config.clone();
+        let _ = &config;
         f(&mut config);
+        // workspace 变了 → 作用域根跟着变（有 workspace 就 `<ws>/.pie`，否则按 cwd/全局）。
+        // 放在这儿：SDK 的 `at` / `load` 改 workspace 走的是同一条路。
+        config.storage.resync_scope(config.workspace.as_deref());
         // 客户端要**跟着配置走**：`model` / `reasoning_effort` / `max_tokens` 都是它的字段，
         // 而 `Session` 直接读客户端 —— 只改 `config` 会让两条路各说各话
         // （`Llm` 显式传参、`Session` 读客户端），指纹还会对不上。
@@ -1856,8 +1860,9 @@ impl Inherit<'_> {
 
 /// 项目本地会话落点的目录名：`<workspace>/.pie_session/`（`Pie::at` / `Pie::load` 用）。
 ///
-/// 为什么不是 `<workspace>/.pie/`：`.pie/` 是**数据根**的约定目录（`pie_dir()` 见到它就把数据根
-/// 钉在那儿）→ 会顺手把 sessions/cache/files/plugins/全局 memory 全搬进项目。
+/// 为什么不是 `<workspace>/.pie/sessions/<id>/`：`.pie/` 是**数据根/作用域根**的约定目录
+/// （CLI 会把会话放在 `<ws>/.pie/sessions/`）—— SDK 有自己的命名与清理规则（`Pie::at` 一项目一条），
+/// 混进去会跟 CLI 那套“一个会话一个目录”的扫描互相干扰。
 pub const SESSION_DIR: &str = ".pie_session";
 
 /// 目录名消毒（`Sample::id` 可能是哈希/带斜杠的路径）。

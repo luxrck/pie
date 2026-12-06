@@ -32,19 +32,20 @@ pub(crate) const META: TableDefinition<&str, u64> = TableDefinition::new("meta")
 /// `list since=<上次的号>` 就能问“**变了什么**”，不必再单独存一张事件表。
 pub(crate) const BOARD_SEQ: &str = "board_seq";
 
-/// 库文件：`<cwd>/.pie/hub.db`，可用私有参数 `_db` 覆盖。
+/// 库文件：**作用域根的 `hub.db`**（`<ws>/.pie/hub.db`；没有 workspace 时按作用域根规则），
+/// 可用私有参数 `_db` 覆盖。
 ///
-/// 放 `cwd` 而不是数据根：黑板是**这批任务**的共享事实，跟着项目走（而且 `.pie/` 能进 git，
-/// agent 写进去的“知识”因此可被 review）。
+/// 为什么是作用域根而不是 cwd：黑板是**这批任务**的共享事实，跟着项目走 —— 在仓库的任意子目录
+/// 跑 pie、包括它 spawn 出来的 subagent，都共用同一块黑板（以前按 cwd 算，子目录里就成了另一份）。
 pub(crate) fn path_of(ctx: &Ctx, explicit: Option<&Path>) -> PathBuf {
     explicit
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| path_in(&ctx.session.cwd))
+        .unwrap_or_else(|| path_in(&ctx.storage.root))
 }
 
-/// 同一个库的位置，但只给 `cwd`（TUI 没有 `Ctx`：`/task` 的模型视图要读它）。
-pub(crate) fn path_in(cwd: &Path) -> PathBuf {
-    cwd.join(".pie").join("hub.db")
+/// 作用域根 → 库文件（TUI 没有 `Ctx`：`/task` 的模型视图要读它）。
+pub(crate) fn path_in(scope_root: &Path) -> PathBuf {
+    scope_root.join("hub.db")
 }
 
 /// 打开（没有就建）并确保两张表存在。**没有缓存** —— 拿到就用，函数结束 `drop` 时释放文件锁。

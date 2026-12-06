@@ -36,7 +36,8 @@
   （pull 却要求 agent 记得读），而且它折叠时那句“用 board 取完整事实”是假的（折叠的条目不在 board）。
   「变了什么」现在由 `board list since=<上次的 seq>` 回答（upsert 也算变化）；「某个 agent
   发生过什么」由它自己的 `session.jsonl` 回答。**判据：没有消费者的原语是负债。**
-  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的存储依赖），库文件 `<cwd>/.pie/hub.db`。
+  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的存储依赖），库文件在**作用域根**：
+  `<ws>/.pie/hub.db`（有 workspace 时；子目录共用一块黑板），没有则按作用域根规则。
   ⚠ **redb 5 不支持多进程同时打开**（`Database` 一打开就独占整文件，直到 drop）——所以是
   **一次工具调用 = 一次开-用-关** + 短重试（40×25ms），**绝不能按路径缓存句柄**：
   那样谁先开过谁占着锁到进程退出，十个 subagent 里只有先开的那个能写黑板（2026-12-05 实测：
@@ -81,11 +82,15 @@
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
-  数据根 = `PIE_HOME` → `<cwd>/.pie`（**得是明确想要本地数据根**：有 `config.toml` 或 `extensions/`
-  才算 —— `sessions/` / `memory.md` / `hub.db` 都是跑一次就自己长出来的痕迹，2026-12-05 就是
-  `board` 的 `hub.db` 把数据根悄悄劫持走、用户的 `-s <会话>` 找不到会话）→ `~/.pie`（`-c` 可换）。
-  另：`-s <纯名字>` 与 `-r` 在当前根找不到时会**再找 `~/.pie` / `<cwd>/.pie`**（并 warn 一句），
-  免得“以为恢复了、其实新建了一个空会话”。提示词按层取：`workspace → … → cwd`，
+  **两个根**（2026-12-05 定形，`Storage { root, global }`）：
+  - **全局根** = `PIE_HOME` → `~/.pie`（`global_dir`）：`config.toml` / `memory.md` 的兜底、全局记忆；
+  - **作用域根** = 写落点（`scope_dir`）：`PIE_HOME` 给了 → 单根；cwd 在 workspace 里 →
+    **`<ws>/.pie`**（没有就建，不看 cwd）；否则 `<cwd>/.pie` **存在**才用；否则 → 全局根。
+  **查找一律“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`config.toml` / `memory.md`、
+  `-s <纯名字>` / `-r` 都这样（都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
+  `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`process` 不共享会话。
+  `/cd` **不换作用域根**（切目录不搬历史/黑板）。`pie setup` 只在两处都没有时补**全局**的
+  `config.toml` / `memory.md`（否则仓库里那份默认会把真配置挡住）。提示词按层取：`workspace → … → cwd`，
   `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加；cwd 层只有 CLI 有（`Config.prompt_cwd`，SDK 不设）。
 - 模块清单、数据流、各层约定、已知限制 → `docs/internals.md`（改代码前扫一遍）。
 

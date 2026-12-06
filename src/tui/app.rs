@@ -1480,11 +1480,11 @@ impl App {
 
     /// 读黑板上 `status.*`（每个 task 自己写的进度）。读不到就空表（不影响表格本身）。
     fn board_statuses(&self) -> serde_json::Map<String, serde_json::Value> {
-        std::env::current_dir()
-            .map(|cwd| {
-                crate::tools::hub::board::statuses(&crate::tools::hub::db::path_in(&cwd), "status.")
-            })
-            .unwrap_or_default()
+        // 黑板在**作用域根**（`<ws>/.pie/hub.db`），不是 cwd
+        crate::tools::hub::board::statuses(
+            &crate::tools::hub::db::path_in(&self.storage.root),
+            "status.",
+        )
     }
 
     /// 起一个后台渲染（**不占本会话的回合** → 主 agent 跑着时也能按 `/task`）。

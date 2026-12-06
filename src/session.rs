@@ -856,6 +856,8 @@ impl Session {
             self.config.workspace =
                 crate::config::project_root_at(&cwd, &self.config.project_root_markers);
         }
+        // `/cd` **不换数据根**（会话目录、黑板都留在启动时那个作用域根）：切目录只是换个
+        // 干活的地方，把历史 / 黑板一起搬走会让人找不到刚才那些 task。
         if !self.system.is_verbatim() {
             self.refresh_system_prompt();
         }
@@ -3285,14 +3287,26 @@ impl Session {
     fn attach_wasm_extensions(&self) {
         #[cfg(feature = "wasm")]
         {
-            let dir = self.config.storage.extensions();
             // 目录是**混装**的（工具 / 扩展 / 干脆不是 artifact）：只看导出了 `events` 的
             // 那几个 —— 导出 `run` 的是工具，归 `main` 装进注册表（`crate::extensions`）。
-            let files: Vec<std::path::PathBuf> = crate::extensions::scan(&dir)
-                .into_iter()
-                .filter(|a| a.events)
-                .map(|a| a.path)
-                .collect();
+            // 分层：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，**同名只看前者**。
+            let mut files: Vec<std::path::PathBuf> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for dir in self.config.storage.extension_dirs() {
+                for a in crate::extensions::scan(&dir)
+                    .into_iter()
+                    .filter(|a| a.events)
+                {
+                    let name = a
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if seen.insert(name) {
+                        files.push(a.path);
+                    }
+                }
+            }
             if files.is_empty() {
                 return;
             }

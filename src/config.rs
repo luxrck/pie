@@ -127,7 +127,13 @@ pub fn unset_env(key: &str) {
 /// 注入临时 root —— 不必再动进程级 `PIE_HOME`。
 #[derive(Clone, Debug)]
 pub struct Storage {
+    /// **写落点**（作用域根）：会话 / files / envs / hub.db 都写这儿，见 [`scope_dir`]。
     pub root: PathBuf,
+    /// **全局根**：`PIE_HOME` 或 `~/.pie`。`config.toml` / `memory.md` 的兜底和全局记忆都在这儿。
+    ///
+    /// 为什么要两个：作用域根可能是 `<仓库>/.pie`（会话跟着项目走），而“全局记忆 / 全局配置”
+    /// 必须固定在一处 —— 否则仓库里会各长一份 `memory.md`，谁也看不到真正的全局记忆。
+    pub global: PathBuf,
 }
 
 impl Default for Storage {
@@ -175,14 +181,49 @@ impl Storage {
     /// 目录**已经存在就照原样用**（哪怕里面是上一版 pie 的旧配置 / 旧会话）：不迁移、不清空，
     /// 各写入点只补缺的（`ensure_config_file` / `ensure_global_memory_file` 不覆盖已有文件）。
     pub fn from_env() -> Self {
-        let root = pie_dir();
+        let global = global_dir();
+        let root = scope_dir(&global, default_workspace().as_deref());
         let _ = std::fs::create_dir_all(&root);
-        Self { root }
+        Self { root, global }
     }
 
-    /// 指定 root（测试注入临时目录用）。
+    /// 已知 workspace 之后**重新定作用域根**（`-w` / SDK 设了 workspace 时调）。
+    ///
+    /// 为什么不在 `from_env` 里一次算完：workspace 是**配置算出来的**（`project_root_markers`
+    /// 可配、`-w` 可显式给），而配置又要先知道存储位置 —— 鸡生蛋。所以先按默认 markers 猜一次，
+    /// 拿到真 workspace 再纠正。
+    pub fn resync_scope(&mut self, workspace: Option<&Path>) {
+        let root = scope_dir(&self.global, workspace);
+        if root != self.root {
+            let _ = std::fs::create_dir_all(&root);
+            self.root = root;
+        }
+    }
+
+    /// 指定 root（测试注入临时目录用）：作用域根与全局根**都**指它（单根，行为跟以前一样）。
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            global: root.clone(),
+            root,
+        }
+    }
+
+    /// 两个根分开指定（要验“作用域根写、全局根兜底”的用例用）。
+    pub fn at_split(scope: impl Into<PathBuf>, global: impl Into<PathBuf>) -> Self {
+        Self {
+            root: scope.into(),
+            global: global.into(),
+        }
+    }
+
+    /// 查找顺序：作用域根 → 全局根（去重）。**先找到先用**（不合并）。
+    pub fn lookup_roots(&self) -> Vec<PathBuf> {
+        if self.root == self.global {
+            vec![self.root.clone()]
+        } else {
+            vec![self.root.clone(), self.global.clone()]
+        }
     }
 
     /// 会话根：`<root>/sessions/`（下面一个会话一个目录；`sessions` 子命令与 `-r` 都扫它）。
@@ -246,6 +287,17 @@ impl Storage {
         self.root.join("extensions")
     }
 
+    /// **扩展目录的查找顺序**（作用域根 → 全局根，去重）。
+    ///
+    /// 两处都扫：**同名**（文件名）以作用域根为准（后者被覆盖），不同名的都加载。
+    /// 例：`<仓库>/.pie/extensions/my-tool` 会盖掉 `~/.pie/extensions/my-tool`。
+    pub fn extension_dirs(&self) -> Vec<PathBuf> {
+        self.lookup_roots()
+            .into_iter()
+            .map(|r| r.join("extensions"))
+            .collect()
+    }
+
     /// **旧的插件目录**：`<root>/plugins/`。
     ///
     /// ⚠ 2026-12 起**没有任何消费者**（pyplugin / shplugin 已退役），而且**不会再回来了**：
@@ -268,13 +320,23 @@ impl Storage {
 
     /// 配置文件：`<root>/config.toml`（`-c` / `PIE_CONFIG_FILE` 能改到别处，见
     /// [`Storage::resolve_config_file`]）。
+    /// 配置文件路径：**先找到先用**（作用域根 → 全局根）；都没有 → 全局根那份（新建落点）。
+    ///
+    /// “先找到先用”是一条短路规则：第一个存在的 `config.toml` 就是全部，不与后面的合并。
     pub fn config_file(&self) -> PathBuf {
-        self.root.join("config.toml")
+        self.lookup_roots()
+            .into_iter()
+            .map(|r| r.join("config.toml"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| self.global.join("config.toml"))
     }
 
-    /// 全局记忆：`<root>/memory.md`（拼进 system prompt 的那份，`pie setup` 只种下骨架）。
+    /// 全局记忆：**全局根**下的 `memory.md`（`~/.pie/memory.md`），与作用域根无关。
+    ///
+    /// 为什么不跟作用域根走：仓库里那份会各长一个种子，然后“先找到先用”把它当成全局记忆 ——
+    /// 真正的 `~/.pie/memory.md` 就再也读不到了。
     pub fn global_memory(&self) -> PathBuf {
-        self.root.join("memory.md")
+        self.global.join("memory.md")
     }
 
     /// 在**给定项目根**里读一份运行时提示词文件（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）。
@@ -796,71 +858,73 @@ pub fn hash_of(path: &Path) -> String {
         .to_string()
 }
 
-/// `<cwd>/.pie` 算不算数据根：**得是“明确想要本地数据根”才算**。
+/// 默认 workspace：cwd 往上最近的含 `.git` 的目录（`project_root_markers` 的默认值）。
 ///
-/// 只看“目录存在”会把命运交给任何顺手在那儿建目录的工具 —— 2026-12-05 的实例：`board`
-/// 把 `hub.db` 放在 `<cwd>/.pie/`，于是整个数据根悄悄从 `~/.pie` 变成 `./.pie`，
-/// 用户的 `-s <会话 id>` 找不到（会话在 `~/.pie/sessions/`）、配置与记忆也跟着换了套。
-///
-/// 判据只能是**用户的明确意图**，不能是“pie 自己跑过留下的痕迹”：
-///
-/// - ✅ `config.toml` —— 只有人（或 `pie setup`）会放；
-/// - ✅ `extensions/` —— 人放的 bin / wasm 工具；
-/// - ❌ `sessions/` / `memory.md` / `hub.db` —— 这些**跑一次就会自己长出来**（`ensure_global_memory`
-///   会写 `memory.md`；一次解析错的 `-s` 就会建出 `sessions/<空会话>`）——拿它们当记号，
-///   等于让 bug 自己证明自己是正确的。
-///
-/// 要本地数据根：在 `<项目>/.pie/config.toml` 放一份配置（哪怕只有一行）。
-fn looks_like_data_root(dir: &Path) -> bool {
-    dir.join("config.toml").is_file() || dir.join("extensions").is_dir()
+/// 只用于**配置还没读出来之前**猜一次作用域根；真正的 workspace（含 `-w`）由 `Config` 定，
+/// 之后 `Storage::resync_scope` 纠正。
+fn default_workspace() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    project_root_at(&cwd, &crate::config::default_project_root_markers())
 }
 
-/// 数据根目录：`PIE_HOME`（给了路径就听它的）→ 当前目录下的 `.pie`（**真的存在且像个数据根**才算，
-/// 不凭空造：不能让任何目录一跑就长出一个 `.pie`）→ `~/.pie`。
+/// 全局根：`PIE_HOME`（非空）→ `~/.pie`。
 ///
-/// `PIE_HOME` 那一档只管“变量里有没有值”，**不管那个目录的实际状态**：不存在就建（`Storage::from_env`），
-/// 里面已经有上一版 pie 的旧配置 / 旧会话也照用（不迁移、不清空、不覆盖——只补缺的）。
-/// 空串 / 全空白 = 没给（问的是“变量值里有没有路径”，与“目录里是空的”是两回事）：
-/// 空路径不是个能用的目录（`join` 出来全是相对当前目录的），所以照 `没设` 走。
+/// `PIE_HOME` 那一档只管“变量里有没有值”，**不管那个目录的实际状态**：不存在就建
+/// （`Storage::from_env`），里面已经有上一版 pie 的旧配置 / 旧会话也照用（不迁移、不清空、
+/// 不覆盖——只补缺的）。空串 / 全空白 = 没给。
+pub fn global_dir() -> PathBuf {
+    env_pie_home().unwrap_or_else(|| home_dir().join(".pie"))
+}
+
+/// `PIE_HOME` 的值（非空才算）。空串 / 全空白 = 没给。
+fn env_pie_home() -> Option<PathBuf> {
+    let raw = std::env::var_os("PIE_HOME")?;
+    let root = PathBuf::from(raw);
+    (!root.as_os_str().is_empty() && !root.to_string_lossy().trim().is_empty()).then_some(root)
+}
+
+/// **作用域根**（写落点 + 第一查找顺位）：
 ///
-/// 就这三步、都写在这儿：**别为了好测把顺序拆成单独的函数**（要测就改环境变量测能测的那两档，
-/// 见用例；`<cwd>/.pie` 那档得改进程 cwd，代价比收益大）。
-pub fn pie_dir() -> PathBuf {
-    if let Some(raw) = std::env::var_os("PIE_HOME") {
-        let root = PathBuf::from(raw);
-        if !root.as_os_str().is_empty() && !root.to_string_lossy().trim().is_empty() {
-            return root;
-        }
+/// 1. `PIE_HOME` 给了 → 就是它（与全局根同一个目录，等于“单根”）；
+/// 2. cwd 在某个 workspace（项目根）里 → **`<ws>/.pie`**（没有就建；不看 cwd）；
+/// 3. 否则 `<cwd>/.pie` **存在** → 用它（不存在不建）；
+/// 4. 否则 → 全局根（`~/.pie`）。
+///
+/// 为什么 workspace 那档要“不看 cwd、没有就建”：会话 / 黑板跟着**项目**走 —— 在仓库的
+/// 任意子目录跑 pie，都是同一份历史、同一块黑板。
+///
+/// workspace = `project_root_at(cwd)`（往上最近的含 `.git` 的目录，见 `project_root_markers`）
+/// 或 `-w/--workspace` 显式给的那个；判定本身在 `Config::load`（它已经算好了），这里只吃 `Option`。
+pub fn scope_dir(global: &Path, workspace: Option<&Path>) -> PathBuf {
+    // `PIE_HOME` 显式给了 → 单根（作用域 = 全局）
+    if env_pie_home().is_some() {
+        return global.to_path_buf();
+    }
+    if let Some(ws) = workspace {
+        return ws.join(".pie");
     }
     if let Ok(cwd) = std::env::current_dir() {
         let local = cwd.join(".pie");
-        if local.is_dir() && looks_like_data_root(&local) {
+        if local.is_dir() {
             return local;
         }
     }
-    home_dir().join(".pie")
+    global.to_path_buf()
 }
 
-/// `-r` 用：当前根之外还该找哪些根（`~/.pie`、`<cwd>/.pie`，去重、去掉当前根）。
-pub fn other_roots(root: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let cwd_root = std::env::current_dir().ok().map(|c| c.join(".pie"));
-    for cand in std::iter::once(home_dir().join(".pie")).chain(cwd_root) {
-        if cand != root && cand.is_dir() && !out.contains(&cand) {
-            out.push(cand);
-        }
-    }
-    out
+/// 数据根目录（= 作用域根）。**兼容入口**：workspace 由 `Config::load` 算，这里取不到，
+/// 所以按“无 workspace”的口径；判断 workspace 的调用方请用 [`scope_dir`] 直接给。
+pub fn pie_dir() -> PathBuf {
+    scope_dir(&global_dir(), None)
 }
 
-/// 按**名字**找会话目录：先当前数据根，再其它候选（`~/.pie`、`<cwd>/.pie`）。
+/// 按**名字**找会话目录：作用域根 → 全局根（**先找到先用**）。
 ///
-/// 为什么不是“只查当前根”：数据根会因为某处多了个 `.pie` 而变（见 [`looks_like_data_root`]），
-/// 而用户 `-s <id>` 的意图是「打开那个会话」，不是「在当前根里新建一个同名空会话」。
-/// 都没有 → `None`（调用方回落到“在**当前**根里新建”）。
-pub fn find_session_dir(root: &Path, name: &str) -> Option<PathBuf> {
-    std::iter::once(root.to_path_buf())
-        .chain(other_roots(root))
+/// 都没有 → `None`（调用方回落到“在**作用域根**里新建”）。
+pub fn find_session_dir(storage: &Storage, name: &str) -> Option<PathBuf> {
+    storage
+        .lookup_roots()
+        .into_iter()
         .map(|r| r.join("sessions").join(name))
         .find(|dir| dir.is_dir())
 }
@@ -2319,73 +2383,92 @@ mod tests {
         }
     }
 
-    /// `<cwd>/.pie` **不像数据根**时不算数：只有一个 `hub.db` 的 `.pie` 不该劫持数据根。
-    ///
-    /// 现场：`board` 把 `hub.db` 放在 `<cwd>/.pie/`，于是数据根从 `~/.pie` 变成 `./.pie`，
-    /// 用户的 `-s <会话 id>` 找不到会话（它在 `~/.pie/sessions/` 里）。
+    /// 作用域根：有 workspace 就 `<ws>/.pie`（不看 cwd）；否则 `<cwd>/.pie`（存在才算）；否则全局。
     #[test]
-    fn a_bare_pie_dir_is_not_a_data_root() {
-        let dir = std::env::temp_dir().join(format!("pie-bare-dotpie-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let pie = dir.join(".pie");
-        std::fs::create_dir_all(&pie).unwrap();
+    fn scope_root_prefers_workspace_then_existing_cwd_pie() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("PIE_HOME");
+        unset_env("PIE_HOME");
+        let _cwd = cwd_guard();
+        let saved = std::env::current_dir().unwrap();
+        // macOS 的 `/var` 是 `/private/var` 的软链：`current_dir()` 拿的是规范化后的路径，
+        // 期望值也要用规范化的 base（否则比的是同一个目录的两个拼法）
+        let tmp = std::env::temp_dir();
+        let base = tmp
+            .canonicalize()
+            .unwrap_or(tmp)
+            .join(format!("pie-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ws, plain) = (base.join("ws"), base.join("plain"));
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(plain.join(".pie")).unwrap();
+        let global = base.join("global");
 
-        // 只有 hub.db → 不像
-        std::fs::write(pie.join("hub.db"), b"x").unwrap();
-        assert!(!looks_like_data_root(&pie), "只有 hub.db 不算数据根");
+        // 在 workspace 里（哪怕是它的子目录）→ `<ws>/.pie`
+        let nested = ws.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::env::set_current_dir(&nested).unwrap();
+        assert_eq!(scope_dir(&global, Some(&ws)), ws.join(".pie"));
+        assert_eq!(
+            scope_dir(&global, None),
+            global.clone(),
+            "没有 workspace 信息时只看 cwd/.pie（这里 cwd 是 ws 子目录，没有 .pie）"
+        );
 
-        // `sessions/` / `memory.md` 是**跑一次就会长出来**的痕迹，不能当记号
-        //（否则一次解析错的 `-s` 就能把 bug 变成“配置”）
-        std::fs::create_dir_all(pie.join("sessions").join("x")).unwrap();
-        std::fs::write(pie.join("memory.md"), b"x").unwrap();
-        assert!(!looks_like_data_root(&pie), "跑出来的痕迹不算用户意图");
+        // 普通目录、`<cwd>/.pie` 在 → 用它
+        std::env::set_current_dir(&plain).unwrap();
+        assert_eq!(scope_dir(&global, None), plain.join(".pie"));
 
-        // `extensions/` → 像（人放的工具）
-        std::fs::create_dir_all(pie.join("extensions")).unwrap();
-        assert!(looks_like_data_root(&pie), "有 extensions/ 就是数据根");
+        // 普通目录、没有 `.pie` → 全局根
+        let bare = base.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::env::set_current_dir(&bare).unwrap();
+        assert_eq!(scope_dir(&global, None), global);
 
-        // 只有 config.toml → 也算（明确表态“我要本地数据根”）
-        let dir2 = std::env::temp_dir().join(format!("pie-cfg-dotpie-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir2);
-        let pie2 = dir2.join(".pie");
-        std::fs::create_dir_all(&pie2).unwrap();
-        std::fs::write(pie2.join("config.toml"), b"").unwrap();
-        assert!(looks_like_data_root(&pie2));
+        // `PIE_HOME` 给了 → 单根
+        set_env("PIE_HOME", "/tmp/pie-home-stub");
+        assert_eq!(
+            scope_dir(Path::new("/tmp/pie-home-stub"), Some(&ws)),
+            PathBuf::from("/tmp/pie-home-stub")
+        );
 
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
+        std::env::set_current_dir(saved).unwrap();
+        match old {
+            Some(v) => set_env("PIE_HOME", v),
+            None => unset_env("PIE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `-s <名字>` 的解析：先当前根，再 `~/.pie` / `<cwd>/.pie`；都没有 → `None`
-    ///（调用方回落成“在当前根里新建”）。
+    /// `-s <名字>`：**先找到先用**（作用域根 → 全局根），不新建同名空会话。
     #[test]
-    fn find_session_dir_falls_back_to_other_roots() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old_home = std::env::var_os("HOME");
+    fn find_session_dir_prefers_scope_then_global() {
         let base = std::env::temp_dir().join(format!("pie-find-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let (cur, home) = (base.join("cur"), base.join("home"));
-        std::fs::create_dir_all(home.join(".pie").join("sessions").join("only-in-home")).unwrap();
-        std::fs::create_dir_all(cur.join("sessions").join("here")).unwrap();
-        set_env("HOME", &home);
+        let (scope, global) = (base.join("scope"), base.join("global"));
+        std::fs::create_dir_all(scope.join("sessions").join("both")).unwrap();
+        std::fs::create_dir_all(scope.join("sessions").join("in-scope")).unwrap();
+        std::fs::create_dir_all(global.join("sessions").join("both")).unwrap();
+        std::fs::create_dir_all(global.join("sessions").join("in-global")).unwrap();
+        let st = Storage::at_split(&scope, &global);
 
-        // 当前根里有 → 用当前根（优先级最高）
+        // 两边都有 → 作用域根赢
         assert_eq!(
-            find_session_dir(&cur, "here"),
-            Some(cur.join("sessions").join("here"))
+            find_session_dir(&st, "both"),
+            Some(scope.join("sessions").join("both"))
         );
-        // 当前根没有、`~/.pie` 有 → 用 `~/.pie`（**不新建**一个空的同名会话）
+        // 只在全局 → 用全局（不是新建）
         assert_eq!(
-            find_session_dir(&cur, "only-in-home"),
-            Some(home.join(".pie").join("sessions").join("only-in-home"))
+            find_session_dir(&st, "in-global"),
+            Some(global.join("sessions").join("in-global"))
         );
-        // 都没有 → None
-        assert_eq!(find_session_dir(&cur, "nope"), None);
-
-        match old_home {
-            Some(v) => set_env("HOME", v),
-            None => unset_env("HOME"),
-        }
+        // 只在作用域根 → 用它
+        assert_eq!(
+            find_session_dir(&st, "in-scope"),
+            Some(scope.join("sessions").join("in-scope"))
+        );
+        // 都没有 → None（调用方在作用域根新建）
+        assert_eq!(find_session_dir(&st, "nope"), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

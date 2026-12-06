@@ -245,8 +245,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   CLI 启动时 `= storage.project_root_at(cwd)`；`None` = 无项目（只全局 `<数据根>/memory.md`）。
   `project_root_at(from)` = 往上找**边界**（`.git` / `.pie`），无边界就停在起点（`.git`/内容不再混判）；
   提示词文件在边界内各自取。**工具相对路径仍按进程 cwd**（这一步还没做）。
-  `.pie_session/` 不能换成 `.pie/`：后者是**数据根的 opt-in 标记**（有 `config.toml` 或 `extensions/` 时
-  `pie_dir()` 会把数据根钉在那儿，见 `docs/internals.md`）。
+  `.pie_session/` 不能换成 `.pie/sessions/<id>/`：CLI 那套是“一个会话一个目录 + 扫描/接管/子会话”的
+  规矩，SDK 的是“一个项目一条”（`Pie::at`），混进去会互相干扰（见 `docs/internals.md` 的“两个根”）。
 - **派生只有一个入口 `Pie::fork(&self, Inherit) -> Result<Self>`**（2026-11-21）：`Inherit::{None, Brief, Forked}` 是**纯枚举**，
   只回答"带什么上下文"；**身份**（目录/落盘）交给 `.persist(Some(id))`。`new_session()` / `Pie::agent()` 已删
   （`fork(Inherit::None)` 就是它）；`batch` 每条样本用 `pub(crate) detached()`（**不建 children/**，否则 batch(1000) 堆 1000 个空目录）。

@@ -26,7 +26,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 
 | 命令 | 作用 |
 | --- | --- |
-| `pie setup` | 补齐**数据根**（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆。**默认构建不碰 Python**（Python 唯一消费者是 `repl`，默认不编；只有 `--features repl` 的构建才会用 `uv` 建 `<数据根>/envs/base` 并装 `ipython` / `httpx2` / `matplotlib`）。已存在不动、幂等 |
+| `pie setup` | 补齐**作用域根**（有 workspace 就是 `<ws>/.pie`，否则按 `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆。**默认构建不碰 Python**（Python 唯一消费者是 `repl`，默认不编；只有 `--features repl` 的构建才会用 `uv` 建 `<数据根>/envs/base` 并装 `ipython` / `httpx2` / `matplotlib`）。已存在不动、幂等 |
 | `pie sessions [-l N] [--all] [--json]` | 列出历史会话（默认 20 个） |
 | `pie files list` / `rm <id>` | **只看云端**：列出 / 删掉本账号的 Files API 上传件（`rm` 之后引用它的历史图会降级成占位文本）。本地副本跟会话目录走（`<会话>/files/`），这个子命令既列不到也不删它 |
 | `pie files upload <路径> [--mime <类型>] [--purpose <用途>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录；`read` 读图 / 读文档那条路上传时自动完成）。`--purpose` 取 `user_data` / `text_recognition` / `rich_layout_recognition`，缺省时 PDF / Word / PowerPoint 听配置 `[files] purpose`、其余一律 `user_data` |

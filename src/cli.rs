@@ -134,14 +134,24 @@ pub fn list_sessions(
     limit: Option<usize>,
     include_children: bool,
 ) -> Vec<SessionInfo> {
-    let Ok(entries) = std::fs::read_dir(storage.sessions()) else {
-        return Vec::new();
-    };
+    // 作用域根 → 全局根（**两处都列**；同名以作用域根为准 —— 那才是 `-s` 会打开的那条）
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut all: Vec<PathBuf> = Vec::new();
+    for root in storage.lookup_roots() {
+        let Ok(entries) = std::fs::read_dir(root.join("sessions")) else {
+            continue;
+        };
+        for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            if let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned())
+                && seen.insert(name)
+            {
+                all.push(dir);
+            }
+        }
+    }
     // 排序用 `SystemTime`（**不是秒**：同一秒里连开两个会话，秒级排序会任意选）
-    let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = all
+        .into_iter()
         // 子会话（header 里 `parent` 非空 = 某个工具开的）默认不列：它们不是"跟用户的对话"
         .filter(|p| include_children || session_parent(p).is_none())
         .filter_map(|dir| {
