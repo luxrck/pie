@@ -86,10 +86,6 @@ pub struct Task {
     #[schemars(skip)]
     #[serde(default)]
     pub _pie: Option<String>,
-    /// 私有参数：子会话目录的父目录（默认 `<当前会话目录>/children`）
-    #[schemars(skip)]
-    #[serde(default)]
-    pub _children: Option<String>,
 }
 
 /// 一个 task 的一生：`Running` → 结束（成功 / 失败 / 被杀）。
@@ -145,18 +141,8 @@ impl Tasks {
     }
 }
 
-/// 子会话目录的父目录：`_children` 优先，否则 [`children_for`]。
-fn children_dir(task: &Task, ctx: &Ctx) -> PathBuf {
-    task._children
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| children_for(ctx))
-}
-
-/// 默认的子会话目录（`<当前会话目录>/children`）。
-///
-/// TUI 的 `/task` 也用这个：它拿不到 `[tools.task] _children`（那是工具参数注入），
-/// 所以**只认默认路径** —— 改过 `_children` 的会话在 TUI 里看不到（工具里照常）。
+/// 子会话目录：**就是 `<本会话目录>/children/`**（`Ctx.session_dir` 已经在那儿了，
+/// 不需要任何参数）。没有会话目录（临时会话）时兜底到 `<cwd>/.pie/tasks`。
 pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
     ctx.session_dir
         .as_ref()
@@ -434,7 +420,6 @@ pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String
         mode: None,
         timeout_seconds: None,
         _pie: None,
-        _children: None,
     };
     match cancel(t, tasks, children) {
         Ok(out) => out.body.content,
@@ -507,7 +492,7 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
 impl Tool for Task {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
-        let children = children_dir(&self, &ctx);
+        let children = children_for(&ctx);
         match self.action.as_str() {
             "spawn" => spawn(self, &ctx, &tasks, &children).await,
             "list" => Ok(list(&tasks, &children)),
@@ -1381,7 +1366,8 @@ mod tests {
     fn ctx(dir: &Path) -> Ctx {
         let mut c = Ctx::default();
         c.session.cwd = dir.to_path_buf();
-        c.session_dir = Some(dir.join("session"));
+        // 子会话目录 = `<session_dir>/children`，所以这里直接指到 dir
+        c.session_dir = Some(dir.to_path_buf());
         c
     }
 
@@ -1397,7 +1383,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: Some(pie.to_string()),
-            _children: None,
         }
     }
 
@@ -1414,7 +1399,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
     }
 
@@ -1515,7 +1499,6 @@ mod tests {
             .unwrap();
 
         let mut t = base_task("list");
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         let body = &out.body.content;
         assert!(body.contains("1m"), "该显示一共跑了 1 分钟：{body}");
@@ -1537,7 +1520,6 @@ mod tests {
             "把 t-0013 的测试补边界\n第二行不该换行",
         );
         let mut t = base_task("list");
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         let body = &out.body.content;
         assert!(
@@ -1564,11 +1546,9 @@ mod tests {
         let children = dir.join("children");
         fake_child(&children, "t-1", 999_999, "做完了");
         let c = ctx(&dir);
-        let kids = children.display().to_string();
 
         // list：看到它（ended + 从磁盘恢复）
         let mut t = base_task("list");
-        t._children = Some(kids.clone());
         let out = t.call(c.clone()).await.unwrap();
         assert!(out.body.content.contains("t-1"), "{}", out.body.content);
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
@@ -1577,14 +1557,12 @@ mod tests {
         // status：轨迹尾巴
         let mut t = base_task("status");
         t.id = Some("t-1".into());
-        t._children = Some(kids.clone());
         let out = t.call(c.clone()).await.unwrap();
         assert!(out.body.content.contains("做完了"), "{}", out.body.content);
 
         // wait：租约没人持 → 立刻 done，答案来自轨迹（不依赖父的管道）
         let mut t = base_task("wait");
         t.id = Some("t-1".into());
-        t._children = Some(kids.clone());
         let out = t.call(c.clone()).await.unwrap();
         assert!(out.body.content.contains("done"), "{}", out.body.content);
         assert!(out.body.content.contains("做完了"), "{}", out.body.content);
@@ -1593,7 +1571,6 @@ mod tests {
         // cancel：已结束 → 不杀任何东西
         let mut t = base_task("cancel");
         t.id = Some("t-1".into());
-        t._children = Some(kids);
         let out = t.call(c).await.unwrap();
         assert!(
             out.body.content.contains("已经结束"),
@@ -1673,14 +1650,12 @@ mod tests {
         lease.lock().unwrap();
 
         let mut t = base_task("list");
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("running"), "{}", out.body.content);
         drop(lease);
 
         // 锁释放之后 → ended
         let mut t = base_task("list");
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("ended"), "{}", out.body.content);
     }
@@ -1716,7 +1691,6 @@ mod tests {
         let mut t = base_task("wait");
         t.id = Some("r-1".into());
         t.timeout_seconds = Some(5);
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert_eq!(out.status, Status::Success, "{}", out.body.content);
         assert!(out.body.content.contains("新回答"), "{}", out.body.content);
@@ -1736,7 +1710,6 @@ mod tests {
         let mut t = base_task("wait");
         t.id = Some("r-1".into());
         t.timeout_seconds = Some(1);
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert_eq!(out.status, Status::Success, "{}", out.body.content);
         assert!(out.body.content.contains("idle"), "{}", out.body.content);
@@ -1756,7 +1729,6 @@ mod tests {
         fake_child(&children, "t-1", 999_999, "最终答复");
         let mut t = base_task("status");
         t.id = Some("t-1".into());
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert!(out.body.content.contains("结果"), "{}", out.body.content);
         assert!(
@@ -1790,7 +1762,6 @@ mod tests {
         let mut t = base_task("wait");
         t.id = Some("r-1".into());
         t.timeout_seconds = Some(5);
-        t._children = Some(children.display().to_string());
         let out = t.call(ctx(&dir)).await.unwrap();
         assert_eq!(out.status, Status::Failed);
         assert!(
@@ -1872,7 +1843,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c.clone())
         .await
@@ -1899,7 +1869,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c)
         .await
@@ -1951,7 +1920,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c.clone())
         .await
@@ -1977,7 +1945,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c)
         .await;
@@ -2000,7 +1967,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c)
         .await
@@ -2023,7 +1989,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(ctx(&dir))
         .await
@@ -2055,7 +2020,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c.clone())
         .await
@@ -2077,7 +2041,6 @@ mod tests {
             text: None,
             mode: None,
             _pie: None,
-            _children: None,
         }
         .call(c)
         .await
