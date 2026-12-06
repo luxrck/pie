@@ -528,6 +528,20 @@ pub(crate) fn spawn_now(
     ))
 }
 
+/// 某个 task 的会话目录（先内存句柄，再磁盘扫描）——`/task tail` 要它。
+pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Option<PathBuf> {
+    {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = map.get(id) {
+            return Some(h.session_dir.clone());
+        }
+    }
+    scan(children)
+        .into_iter()
+        .find(|f| f.name == id)
+        .map(|f| f.session_dir)
+}
+
 /// **TUI 用的入口**：`/task cancel`（无参）= 杀掉所有**还在跑**的（先判活）。
 pub(crate) fn cancel_all(tasks: &Arc<Tasks>, children: &Path) -> String {
     let mut killed: Vec<String> = Vec::new();

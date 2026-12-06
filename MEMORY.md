@@ -39,6 +39,10 @@
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具。
+  **TUI 命令**（`/task`，不花模型调用）：无参列全部 / `info <id>` 详情 / `tail <id>`（内建视图，
+  tail -f 那个子会话的轨迹，200ms 增量，`Esc` 或 `/tab off` 退出）/ `cancel`（无参 = 全杀在跑的）/
+  `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
+  （`palette::allowed_while_busy`）。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），四个 action：`spawn`（立刻返回 id）/
   `list` / `status`（读痕迹尾巴：最近调了什么工具）/ `wait`（**默认不限时**；`0` 同义）/

@@ -148,6 +148,148 @@ struct ExtTab {
     lines: Vec<crate::ui::TabLine>,
 }
 
+/// `/task tail` 的实时视图：**tail -f 一个 task 的轨迹**（`session.jsonl`）。
+///
+/// 只读被 tail 的那个文件；`lines` 是已经渲染好的**人类可读**行（不是原始 JSON）。
+struct Follow {
+    dir: PathBuf,
+    /// 已读到的字节偏移（只消费完整行）。
+    pos: u64,
+    /// 尾部若干行（超出丢最旧 —— tail 的语义就是"只留最近的"）。
+    lines: std::collections::VecDeque<String>,
+    /// 上次轮询的时刻（节流到 200ms，别每帧读盘）。
+    at: Instant,
+    /// 离底行数（0 = 贴底跟随）。
+    scroll: u16,
+}
+
+impl Follow {
+    const MAX_LINES: usize = 500;
+
+    fn new(dir: PathBuf) -> Self {
+        let mut f = Self {
+            dir,
+            pos: 0,
+            lines: std::collections::VecDeque::new(),
+            at: Instant::now(),
+            scroll: 0,
+        };
+        f.poll();
+        f
+    }
+
+    /// 读新增内容并渲染成行；**只消费完整行**（写方可能正写到一半）。
+    fn poll(&mut self) {
+        let path = self.dir.join(crate::entry::FILE);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if file.seek(SeekFrom::Start(self.pos)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        for line in text.split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break; // 半行：下次再读
+            }
+            self.pos += line.len() as u64;
+            let raw = line.trim_end_matches('\n');
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(rendered) = render_entry(raw) {
+                self.lines.push_back(rendered);
+                while self.lines.len() > Self::MAX_LINES {
+                    self.lines.pop_front();
+                }
+            }
+        }
+    }
+
+    /// 面板可滚的最大行数（贴底 = 0）。
+    fn max_scroll(&self, height: usize) -> u16 {
+        self.lines
+            .len()
+            .saturating_sub(height)
+            .min(u16::MAX as usize) as u16
+    }
+}
+
+/// 一条 `session.jsonl` 的 entry → 一行人类可读文本（`tail` 视图用）。
+///
+/// 只渲染"看得出这孩子在干嘛"的那几类；压缩流水 / system 快照这类跳过。
+fn render_entry(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let at = v
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|t| t.split('T').nth(1))
+        .unwrap_or("")
+        .to_string();
+    match v.get("type").and_then(serde_json::Value::as_str)? {
+        "message" => {
+            let m = v.get("message")?;
+            let role = m.get("role").and_then(serde_json::Value::as_str)?;
+            let text = m
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut out = format!("{at} {role:>9}  {text}");
+            if let Some(calls) = m.get("tool_calls").and_then(serde_json::Value::as_array) {
+                for c in calls {
+                    let name = c
+                        .pointer("/function/name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?");
+                    let args = c
+                        .pointer("/function/arguments")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    out.push_str(&format!("  → {name}({})", clip_line(args, 80)));
+                }
+            }
+            Some(squash_line(&out, 400))
+        }
+        "custom" => {
+            let kind = v.get("custom_type").and_then(serde_json::Value::as_str)?;
+            if kind != "runtime" {
+                return None;
+            }
+            let data = v.get("data")?;
+            Some(format!(
+                "{at}    runtime  pid={}",
+                data.get("pid")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            ))
+        }
+        "compaction_event" => Some(format!("{at}   compact  压实记录")),
+        _ => None,
+    }
+}
+
+/// 单行截断（按字符，别把中文劈开）。
+fn clip_line(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(max).collect::<String>())
+}
+
+/// 折成单行（`tail` 视图一行一条，不折行）。
+fn squash_line(text: &str, max: usize) -> String {
+    let one: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    clip_line(&one, max)
+}
+
 /// 一个**等用户回答**的问题（`ui.select` / `confirm` / `input`）。
 ///
 /// `reply` 是 guest 那一侧的阻塞通道：答了（或者取消 / App 退出）就给它一条结果；
@@ -288,6 +430,8 @@ pub struct App {
     task_state: std::sync::Arc<crate::state::SessionState>,
     /// `/task` 扫的子会话目录（`<会话目录>/children`）。
     task_children: PathBuf,
+    /// `/task tail` 的实时视图（tail -f 一个 task 的轨迹）；`Some` 时压过消息流。
+    follow: Option<Follow>,
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
@@ -465,6 +609,7 @@ impl App {
             status_extra: std::collections::BTreeMap::new(),
             task_state,
             task_children,
+            follow: None,
             task_hint_at: None,
             info_panel: None,
             ext_tabs: std::collections::BTreeMap::new(),
@@ -1234,7 +1379,32 @@ impl App {
         self.start_turn(Some(text));
     }
 
-    /// 状态栏那段 `2/3 tasks`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
+    /// `/task tail <id>`：进实时视图（tail -f 它的 `session.jsonl`）。
+    fn start_follow(&mut self, id: String, dir: PathBuf) {
+        self.follow = Some(Follow::new(dir));
+        // 与扩展 tab 互斥（两者都占正文区）
+        self.active_ext = None;
+        self.status_extra.remove("ui:tab");
+        self.status_extra
+            .insert("follow".to_string(), format!("follow {id}"));
+        // 别让补全面板挡着它
+        self.palette_hidden = true;
+    }
+
+    /// 轮询被 tail 的文件（200ms 节流）：有新行就进 `lines`，下一帧自然画出来。
+    fn poll_follow(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_millis(200);
+        let Some(f) = self.follow.as_mut() else {
+            return;
+        };
+        if now.duration_since(f.at) < EVERY {
+            return;
+        }
+        f.at = now;
+        f.poll();
+    }
+
+    /// 状态栏那段 `2 running`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
     ///
     /// 段塞进 `status_extra`（与扩展的 `ui.status` 同一条渲染路径），空的时候摘掉。
     fn refresh_task_hint(&mut self, now: Instant) {
@@ -1367,9 +1537,14 @@ impl App {
                         self.push_notice(&text);
                     }
                     "tail" | "follow" => {
-                        // 下一步做；现在先占住这两个保留字 —— 否则 `/task tail t-a` 会把
-                        // "tail t-a" 当成任务描述发出去。
-                        self.push_notice("`/task tail` 还没做（下一步）");
+                        if rest.is_empty() {
+                            self.push_notice("`/task tail <id>`：实时跟一个 task 的轨迹");
+                        } else {
+                            match crate::tools::hub::task::dir_of(&tasks, &children, rest) {
+                                Some(dir) => self.start_follow(rest.to_string(), dir),
+                                None => self.push_notice(&format!("没有这个 task: {rest}")),
+                            }
+                        }
                     }
                     _ => {
                         // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
@@ -1729,6 +1904,11 @@ impl App {
 
     /// `Esc`（对话视图）：按优先级依次收选区 / 面板 / 停回合 / 清输入。
     fn on_escape(&mut self) {
+        // tail 视图：`Esc` 先回主界面（与 `/tab off` 同一个出口）
+        if self.follow.is_some() {
+            self.show_chat();
+            return;
+        }
         // 在扩展 tab 里：`Esc` 先退出那个 tab（与 REPL 画布同一口径）
         if self.active_ext.is_some() {
             self.show_chat();
@@ -1877,6 +2057,11 @@ impl App {
             return;
         }
         if arg.is_empty() {
+            // tail 视图也占着正文区：`/tab` 至少要说一句它怎么退（否则面板里一片空白时更懵）。
+            if self.follow.is_some() {
+                self.toast("正在 tail 一个 task：`/tab off` 或 Esc 回主界面", true);
+                return;
+            }
             if self.ext_tabs.is_empty() {
                 crate::log::warn("/tab：现在没有扩展 tab");
                 return;
@@ -1921,8 +2106,10 @@ impl App {
 
     fn show_chat(&mut self) {
         self.active_ext = None;
+        self.follow = None;
         self.tab = Tab::Chat;
         self.status_extra.remove("ui:tab");
+        self.status_extra.remove("follow");
     }
 
     // ---------------------------------------------------------------- 对话框渲染
@@ -2282,6 +2469,12 @@ impl App {
     /// 继续往更早处滚只是把状态越加越大（画面被 `offset` 那端的饱和收住了），想往回滚得先把
     /// 这些「空转」的圈数滚回来。
     fn scroll(&mut self, delta: i32) {
+        // tail 视图有它自己的滚动位置（贴底跟随 = 0）
+        if let Some(f) = self.follow.as_mut() {
+            let max = f.max_scroll(self.body.height as usize) as i32;
+            f.scroll = (f.scroll as i32 + delta).clamp(0, max) as u16;
+            return;
+        }
         let max = self.max_scroll() as i32;
         let next = (self.scroll_from_bottom as i32 + delta).clamp(0, max);
         self.scroll_from_bottom = next as u16;
@@ -2444,7 +2637,21 @@ impl App {
 
         let now = Instant::now();
         self.refresh_task_hint(now);
-        if let Some(key) = self.active_ext.clone() {
+        self.poll_follow(now);
+        if let Some(f) = self.follow.as_ref() {
+            // tail 视图：尾部 height 行（可向上滚）
+            let height = body.height as usize;
+            let end = f.lines.len().saturating_sub(f.scroll as usize);
+            let start = end.saturating_sub(height);
+            let lines: Vec<ratatui::text::Line<'static>> = f
+                .lines
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .map(|l| ratatui::text::Line::from(l.clone()))
+                .collect();
+            frame.render_widget(ratatui::widgets::Paragraph::new(lines), body);
+        } else if let Some(key) = self.active_ext.clone() {
             // 扩展 tab：正文区整块归它。**只用宿主缓存的行**（推模型），按可见高度取尾部，
             // 折行/滚动留给 v2（`pane` 的折行是消息流的红线，v1 不另起一套，长行直接截断）。
             self.body = Rect::default();
@@ -5070,6 +5277,59 @@ mod tests {
         // 不是 `/task ` 开头的输入不接管（落回 palette）
         app.input.set_text("/t");
         assert!(app.task_completions().is_none());
+    }
+
+    /// `tail` 的一行：`session.jsonl` 的 entry → 人类可读文本（工具调用也在同一行里）。
+    #[test]
+    fn tail_renders_entries_as_one_liners() {
+        let msg = r#"{"type":"message","message":{"role":"assistant","content":"先跑测试","tool_calls":[{"function":{"name":"bash","arguments":"{\"command\":\"pytest -q\"}"}}]}}"#;
+        let line = render_entry(msg).expect("assistant 该渲染");
+        assert!(line.contains("assistant"), "{line}");
+        assert!(line.contains("先跑测试"), "{line}");
+        assert!(line.contains("→ bash("), "{line}");
+        assert!(!line.contains('\n'), "必须是单行：{line}");
+
+        let rt = r#"{"type":"custom","custom_type":"runtime","data":{"pid":42}}"#;
+        assert!(render_entry(rt).unwrap().contains("pid=42"));
+
+        // 压缩流水 / 其它 entry 不进 tail 视图
+        assert!(render_entry(r#"{"type":"usage"}"#).is_none());
+        assert!(render_entry("不是 JSON").is_none());
+    }
+
+    /// `/task tail <id>` 进 tail 视图；`Esc` 退出（与 `/tab off` 同一个出口）。
+    #[test]
+    fn task_tail_opens_and_escapes_back() {
+        let mut app = durable_app();
+        // 造一个“子会话目录”：一条 runtime + 一条 assistant
+        let d = app.task_children.join("t-y");
+        std::fs::create_dir_all(&d).unwrap();
+        let body = concat!(
+            r#"{"type":"custom","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":"干完了"}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), body).unwrap();
+        std::fs::write(d.join(".running"), "").unwrap();
+
+        app.command("task tail t-y");
+        let f = app.follow.as_ref().expect("该进 tail 视图");
+        assert!(f.lines.iter().any(|l| l.contains("pid=7")), "{:?}", f.lines);
+        assert_eq!(
+            app.status_extra.get("follow").map(String::as_str),
+            Some("follow t-y")
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.follow.is_none(), "Esc 该退出 tail");
+        assert!(!app.status_extra.contains_key("follow"));
+
+        // `/tab off` 也走同一个出口
+        app.command("task tail t-y");
+        assert!(app.follow.is_some());
+        app.command("tab off");
+        assert!(app.follow.is_none());
     }
 
     /// `/task <prompt>` 是**手动 spawn**（不经过模型）：不是保留字就一律当任务描述。
