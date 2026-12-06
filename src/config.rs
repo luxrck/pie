@@ -1171,6 +1171,24 @@ pub struct TuiConfig {
     /// 会话新敲的。超了丢**最旧**的 —— 大一个数量级也无所谓（一条一条字符串），这个数只是防
     /// 「几万回合的会话全量塞进内存」。
     pub histsize: usize,
+    /// `/task` 面板的**模型视图**约定（`/task` 渲染成什么形态：表格 / 分组列表 / 一行摘要都行）。
+    ///
+    /// 为什么住配置而不是 `SYSTEM.md`：那是**界面呈现**的事，不是 agent 行为 —— 放进 system
+    /// prompt 会污染每个 agent（干活的那批根本不看表），还得猜是哪一节。
+    ///
+    /// 约定里可以写 `{{data}}` 占位：出现时原样替换成数据 JSON（wrapper 完全归你）；
+    /// 不写就由 pie 把数据接在后面，并补上“只输出结果 / 你没有工具”两句。
+    /// 留空 = 内置默认（三列 `id | state | time` + `status` 的键）。
+    #[serde(default)]
+    pub task: TuiTaskConfig,
+}
+
+/// `[tui.task]`：只看 `/task` 面板的呈现。
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct TuiTaskConfig {
+    /// 见 [`TuiConfig::task`]。
+    pub render_prompt: Option<String>,
 }
 
 impl Default for TuiConfig {
@@ -1179,6 +1197,7 @@ impl Default for TuiConfig {
             lean: true,
             clipboard: "auto".to_string(),
             histsize: 65_536,
+            task: TuiTaskConfig::default(),
         }
     }
 }

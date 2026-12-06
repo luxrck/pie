@@ -212,27 +212,42 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 2. 起一个**独立子进程**（`--tools ""`，纯排版、零工具）把这份 JSON 渲染成 markdown；
 3. 面板用 `tui-markdown` 渲染它 —— **表格会按终端宽度折列**，列宽/对齐都不用约定。
 
-**形态由 `SYSTEM.md` 里的一节定，不限表格**：`SYSTEM.md` 是**项目总约定**（人设、目录、
-常用命令…），里面只有一小节跟 `/task` 有关 —— 所以 pie **只抽那一节**（标题含
-`任务列表` / `task list` / `task view`，不区分大小写；抽到下一个同级或更高级标题为止），
-不把整份文件塞进 prompt（既浪费 token，也容易被无关的话带跑）。抽不到就用内置的默认约定
-（三列 `id | state | time` + `status` 的键）。两个可用的样例：
+**形态由配置 `[tui.task] render_prompt` 定，不限表格**：这是**界面呈现**的事，不该往
+`SYSTEM.md` 里塞（那是 agent 的 system prompt，每个干活的 agent 都会背上它，还得猜是哪一节）。
+它就是一段字符串，写在项目的 `.pie/config.toml` 里（跟其它项目配置一起）：
 
-```markdown
-<!-- 表格 -->
-## 渲染任务列表（当被要求时）
-输入是一份 JSON 数组（`id`/`state`/`time`/`task`/`status`）。只输出一张 markdown 表格：
-固定三列 `id | state | time`，后面接 `status` 里出现过的键（stage → step → 其他）；
-一格 ≤ 12 字符，`status` 为 null 写 `—`。
+```toml
+[tui.task]
+# 留空 / 不写 = 内置默认（三列 `id | state | time` + `status` 的键）
+render_prompt = """
+形态：按两行写，不要表格。
+第一行「在跑：<id 列表>」，第二行「已结束：<数量>」。
+"""
+
+# 也可以完全接管：写了 `{{data}}` 就只做占位替换，pie 不再加任何话
+# render_prompt = """只把这份数据照原样缩成一行：{{data}}"""
 ```
 
-```markdown
-<!-- 非表格：分组列表 -->
-## 渲染任务列表（当被要求时）
+两个样例（都写在 `render_prompt` 里）：表格 / 分组列表：
+
+```toml
+# 表格
+render_prompt = """
+只输出一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` 里出现过的键
+（stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。
+"""
+
+# 非表格：分组列表
+render_prompt = """
 - 在跑的每条一行：`id  时间  status 的键值  —— task`，超过 8 条只列前 8 + “还有 N 条”；
 - 已结束的压成一行：`已结束（3）：a 45s · b 44s · c 46s`；
 - 只输出这些内容，不要解释。
+"""
 ```
+
+数据形状（`rows_json` 给的，固定）：`[{id, state, time, task, status}]` —— `state` 是
+`running` / `ended` / `done` / `failed` / `cancelled`，`status` 是那个 task 自己写在黑板上的
+`status.<id>`（可能是 null）。
 
 ⚠ **事实不能让 guest 自己算**：判断“还活着吗”要拿 `.running` 的文件锁，而 `flock(1)` 在 macOS
 上根本不存在 —— 实测让子进程自己查会把在跑的 task 判成没在跑。所以 pie 先算、模型只排版，

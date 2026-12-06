@@ -40,38 +40,6 @@ use serde_json::Value;
 
 use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
 
-/// 从项目的 `SYSTEM.md` 里**只抽“任务列表渲染”那一节**。
-///
-/// 为什么不整份用它：`SYSTEM.md` 是**项目总约定**（人设、目录、常用命令、其它规矩…），
-/// 里面只有一小节跟 `/task` 有关。整份塞进渲染 prompt 既浪费 token，又容易让模型被
-/// 无关的话带跑（例如“先给一句总结”会直接破坏表格）。
-///
-/// 认的标题（不区分大小写，`contains` 匹配）：`任务列表` / `task list` / `task view`。
-/// 抽到**同级或更高级**的下一个标题为止；找不到就是 `None`（调用方用内置默认约定）。
-pub(crate) fn task_view_spec(system_md: &str) -> Option<String> {
-    fn heading_level(line: &str) -> Option<usize> {
-        let hashes = line.chars().take_while(|c| *c == '#').count();
-        (hashes > 0 && hashes <= 6 && line[hashes..].starts_with(' ')).then_some(hashes)
-    }
-    let lines: Vec<&str> = system_md.lines().collect();
-    let start = lines.iter().position(|l| {
-        heading_level(l).is_some_and(|_| {
-            let lower = l.to_lowercase();
-            lower.contains("任务列表") || lower.contains("task list") || lower.contains("task view")
-        })
-    })?;
-    let level = heading_level(lines[start]).unwrap_or(2);
-    let mut out: Vec<&str> = vec![lines[start]];
-    for line in &lines[start + 1..] {
-        if heading_level(line).is_some_and(|l| l <= level) {
-            break;
-        }
-        out.push(line);
-    }
-    let text = out.join("\n").trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
 
@@ -1294,15 +1262,39 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
     Some((answer, v.get("usage").cloned().unwrap_or(Value::Null)))
 }
 
-/// **派一个 subagent 把任务数据“渲染”出来**（形态由项目的 `SYSTEM.md` 定：表格 / 列表 /
-/// 仪表盘 / 一行摘要都行；没有 `SYSTEM.md` 就用内置的默认表格）。
+/// 拼渲染 prompt：`spec`（= `[tui.task] render_prompt`）为空 → 内置默认表格；
+/// 写了 `{{data}}` → 整段归作者（只做占位替换，不额外加任何话）。
+///
+/// 抠出来是为了能单测：真正起子进程那段只能验“话有没有说清楚”。
+fn view_prompt(rows: &str, spec: Option<&str>) -> String {
+    match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) if spec.contains("{{data}}") => spec.replace("{{data}}", rows),
+        Some(spec) => format!(
+            "按下面的**渲染约定**把数据呈现出来（形态由约定决定——表格、列表、分组、甚至一行摘要都行）。\n\
+             --- 渲染约定（必须遵守）---\n\
+             {spec}\n\
+             --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
+             {rows}\n\
+             只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。"
+        ),
+        None => format!(
+            "把下面这份数据渲染成一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` \
+             里出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\n\
+             --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
+             {rows}\n\
+             只输出表格本身，不要解释。**你没有任何工具，不要尝试调用工具**。"
+        ),
+    }
+}
+
+/// **派一个 subagent 把任务数据“渲染”出来**（形态由 `[tui.task] render_prompt` 定：表格 /
+/// 列表 / 仪表盘 / 一行摘要都行；留空就用内置的默认表格）。
 ///
 /// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只负责呈现：
 ///
 /// - 判断存活要拿 `.running` 的锁，而 `flock(1)` 在 macOS 上根本不存在 —— 让 guest 自己算
 ///   就是错（实测：它只能猜，结果把在跑的 task 判成没在跑）；
-/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只排版。所以约定（`SYSTEM.md`）
-///   得由调用方读好、当 `spec` 传进来（它自己读不了文件）。
+/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只排版。
 ///
 /// 为什么不占本会话的回合：它是独立进程 → **主 agent 跑着的时候照样能按 `/task`**
 ///（那正是监控最需要的时刻）。失败 / 超时 → `None`（调用方退回上一次缓存或代码渲染）。
@@ -1311,22 +1303,8 @@ pub(crate) async fn render_view(
     spec: Option<&str>,
     timeout: Duration,
 ) -> Option<String> {
-    // 约定**优先**：有 `SYSTEM.md` 就完全听它（不限定形态）；没有才用内置的默认表格。
-    let convention = match spec.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => spec.to_string(),
-        None => "渲染成一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` 里\\
-                 出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。"
-            .to_string(),
-    };
-    let prompt = format!(
-        "按下面的**渲染约定**把数据呈现出来（形态由约定决定——表格、列表、分组、甚至一行摘要都行）。\n\
-         --- 渲染约定（必须遵守）---\n\
-         {convention}\n\
-         --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
-         {}\n\
-         只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。",
-        serde_json::to_string(rows).ok()?
-    );
+    // 约定来自 `[tui.task] render_prompt`（可写 `{{data}}` 占位）；留空 = 内置默认表格。
+    let prompt = view_prompt(&serde_json::to_string(rows).ok()?, spec);
     let exe = std::env::current_exe().ok()?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg(&prompt)
@@ -1593,34 +1571,38 @@ mod tests {
 
     /// 超长 prompt 在列表里被截到一列宽（末尾 `…`）——不能把整行撑爆。
     #[test]
-    /// 从 `SYSTEM.md` 里**只抽那一节**：不是整份文件，也不能把后面同级的节一起吞进来。
-    #[test]
-    fn task_view_spec_takes_only_the_render_section() {
-        let md = "# 项目总则\n\n你是 pie…\n\n## 渲染任务列表\n\n用分组列表，不要表格。\n超过 8 条压成一行。\n\n### 例外\n\n空列表写（没有在跑的）。\n\n## 其它规矩\n\n提交信息用中文。\n";
-        let got = task_view_spec(md).expect("该抽到那一节");
-        assert!(got.starts_with("## 渲染任务列表"), "{got}");
-        assert!(got.contains("用分组列表"), "{got}");
-        assert!(got.contains("### 例外"), "子节该跟着走：{got}");
-        assert!(!got.contains("提交信息"), "不能把后面同级的节吞进来：{got}");
-        assert!(!got.contains("你是 pie"), "前面的内容不该混进来：{got}");
-
-        // 英文标题也认
-        let en = "## Task list\nUse a table.\n";
-        assert_eq!(
-            task_view_spec(en).as_deref(),
-            Some("## Task list\nUse a table.")
-        );
-
-        // 没这一节 → None（调用方用内置默认）
-        assert!(task_view_spec("# 只有别的\n随便写点。").is_none());
-    }
-
     fn one_liner_truncates_on_char_boundaries() {
         assert_eq!(one_liner("a\n b\t c", 40), "a b c");
         let long = "整理".repeat(30);
         let got = one_liner(&long, 8);
         assert_eq!(got.chars().count(), 8);
         assert!(got.ends_with('…'), "{got}");
+    }
+
+    /// `[tui.task] render_prompt` 怎么变成 prompt：约定块 + 数据 + 两句约束；
+    /// 写了 `{{data}}` 则 wrapper 完全归作者（不额外加任何话）。
+    #[test]
+    fn view_prompt_uses_the_configured_convention() {
+        let rows = "[{\"id\":\"t-1\"}]";
+
+        // 默认：内置表格约定 + 数据
+        let got = view_prompt(rows, None);
+        assert!(got.contains("markdown 表格"), "{got}");
+        assert!(got.contains(rows), "{got}");
+        assert!(got.contains("不要尝试调用工具"), "{got}");
+
+        // 自定义约定：它进“必须遵守”那一块，数据接在后面
+        let got = view_prompt(rows, Some("画成分组列表，不要表格。"));
+        assert!(got.contains("画成分组列表，不要表格。"), "{got}");
+        assert!(got.contains(rows), "{got}");
+        assert!(!got.contains("markdown 表格"), "约定优先：{got}");
+
+        // `{{data}}` → 完全归作者
+        let got = view_prompt(rows, Some("只输出这些：{{data}}"));
+        assert_eq!(got, format!("只输出这些：{rows}"));
+
+        // 空白约定 = 没给
+        assert!(view_prompt(rows, Some("   ")).contains("markdown 表格"));
     }
 
     /// **父进程重启过**：内存槽是空的，四个 action 都得能从 `children/*/` 恢复。
