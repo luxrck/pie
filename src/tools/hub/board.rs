@@ -6,7 +6,7 @@
 //! 每条写入带一个单调 `seq`：`list since=<上次的号>` 就是“**变了什么**”——
 //! 这就是当初 `announce` 想干的事，只是不需要第二张表（也没有它的历史包袱）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -179,6 +179,41 @@ impl Tool for Board {
             ))),
         }
     }
+}
+
+/// 读出 `prefix` 开头的所有条目，解析成 `{<去掉前缀的键> → 值}`（`/task` 的模型视图用）。
+///
+/// 库文件不在 → 空表，**不建库**（只是读一下，不该有副作用）。
+/// 值是 JSON 就解析成对象（约定：`status.<id>` 里放 `{"stage":…}`），否则原样给字符串。
+pub(crate) fn statuses(db: &Path, prefix: &str) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    if !db.is_file() {
+        return out;
+    }
+    let Ok(db) = db::open(db) else {
+        return out;
+    };
+    let Ok(txn) = db.begin_read() else {
+        return out;
+    };
+    let Ok(table) = txn.open_table(db::BOARD) else {
+        return out;
+    };
+    for item in table.iter().into_iter().flatten() {
+        let Ok((k, v)) = item else { continue };
+        let key = k.value().to_string();
+        let Some(rest) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        let raw: Value = serde_json::from_str(v.value()).unwrap_or(Value::Null);
+        let body = raw.get("v").cloned().unwrap_or(Value::Null);
+        let value = match &body {
+            Value::String(t) => serde_json::from_str::<Value>(t).unwrap_or(body.clone()),
+            other => other.clone(),
+        };
+        out.insert(rest.to_string(), value);
+    }
+    out
 }
 
 /// 这条消息的署名：会话 id（临时会话可能没有，兜个底）。

@@ -175,11 +175,91 @@ fn fmt_secs(secs: u64) -> String {
 /// （id 就是目录名；要路径用 `/task info <id>`）。`src` 只有两档：`mem` = 本进程手里的
 /// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
 pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
-    snapshot_rows(tasks, children)
+    snapshot_rows(tasks, children, false)
         .into_iter()
         .map(|(text, _)| text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// 账本里的一行（内存句柄 ∪ 磁盘恢复出来的），**判活与耗时的唯一口径**。
+///
+/// 两个消费者：`snapshot_rows`（TUI/工具的文本表）和 `rows_json`（喂给模型渲染的
+/// markdown 表）—— 所以判活只看 `.running` 的锁这件事只写在这里。
+struct Row {
+    id: String,
+    state: String,
+    secs: u64,
+    src: &'static str,
+    what: String,
+}
+
+/// 收集 [-，]`running_only` = 只留还在跑的。
+fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        for h in map.values() {
+            let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            rows.push(Row {
+                id: h.id.clone(),
+                state: state.label().to_string(),
+                secs: h.started.elapsed().as_secs(),
+                src: "mem",
+                what: one_liner(&h.what, WHAT_MAX),
+            });
+        }
+    }
+    let known: std::collections::BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+    for f in scan(children) {
+        if known.contains(&f.name) {
+            continue;
+        }
+        let (alive, secs) = (f.alive(), f.elapsed_secs());
+        rows.push(Row {
+            id: f.name,
+            state: if alive { "running" } else { "ended" }.to_string(),
+            secs,
+            src: "disk",
+            what: one_liner(&f.what, WHAT_MAX),
+        });
+    }
+    if running_only {
+        rows.retain(|r| r.state == "running");
+    }
+    rows
+}
+
+/// 给**模型渲染**用的结构化数据：一行一个 task，`status` 是它自己写在黑板上的进度。
+///
+/// 为什么把事实先算好再交给模型：判断“还活着吗”要拿 `.running` 的锁（`flock(1)` 在
+/// macOS 上根本没有，让 guest 自己算就是错），而**排版**才是模型该干的事。
+pub(crate) fn rows_json(
+    tasks: &Tasks,
+    children: &Path,
+    running_only: bool,
+    statuses: &serde_json::Map<String, Value>,
+) -> Value {
+    let rows: Vec<Value> = collect(tasks, children, running_only)
+        .into_iter()
+        .map(|r| {
+            Value::Object(
+                [
+                    ("id".to_string(), Value::String(r.id.clone())),
+                    ("state".to_string(), Value::String(r.state)),
+                    ("time".to_string(), Value::String(fmt_secs(r.secs))),
+                    ("task".to_string(), Value::String(one_liner(&r.what, 60))),
+                    (
+                        "status".to_string(),
+                        statuses.get(&r.id).cloned().unwrap_or(Value::Null),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        })
+        .collect();
+    Value::Array(rows)
 }
 
 /// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
@@ -187,42 +267,28 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
 ///
 /// 五列：`id / state / time / src / what`。最后一列是任务描述的一行摘要——
 /// 派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"有用得多。
-pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)> {
-    // (id, state, 秒, src, 描述)
-    let mut rows: Vec<(String, String, u64, &'static str, String)> = Vec::new();
-    {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        for h in map.values() {
-            let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            rows.push((
-                h.id.clone(),
-                state.label().to_string(),
-                h.started.elapsed().as_secs(),
-                "mem",
-                one_liner(&h.what, WHAT_MAX),
-            ));
-        }
-    }
-    let known: std::collections::BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
-    for f in scan(children) {
-        if known.contains(&f.name) {
-            continue;
-        }
-        let (alive, secs) = (f.alive(), f.elapsed_secs());
-        rows.push((
-            f.name,
-            if alive { "running" } else { "ended" }.to_string(),
-            secs,
-            "disk",
-            one_liner(&f.what, WHAT_MAX),
-        ));
-    }
+///
+/// `running_only` = 只列还在跑的（`/task` 用它：监控要看的是“现在在干什么”，
+/// 历史进 `task list` 或 `/task all`）。
+pub(crate) fn snapshot_rows(
+    tasks: &Tasks,
+    children: &Path,
+    running_only: bool,
+) -> Vec<(String, u8)> {
+    let rows = collect(tasks, children, running_only);
     if rows.is_empty() {
-        return vec![("（没有 task）".to_string(), 1)];
+        return vec![(
+            if running_only {
+                "（现在没有在跑的 task）".to_string()
+            } else {
+                "（没有 task）".to_string()
+            },
+            1,
+        )];
     }
     let id_w = rows
         .iter()
-        .map(|r| r.0.chars().count())
+        .map(|r| r.id.chars().count())
         .max()
         .unwrap_or(2)
         .max(2);
@@ -233,17 +299,17 @@ pub(crate) fn snapshot_rows(tasks: &Tasks, children: &Path) -> Vec<(String, u8)>
         ),
         1, // 表头 dim
     )];
-    for (id, state, secs, src, what) in rows {
+    for r in rows {
         // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
-        let style = u8::from(state == "running") * 2;
+        let style = u8::from(r.state == "running") * 2;
         out.push((
             format!(
                 "{:<id_w$}  {:<7}  {:>6}  {:<4}  {}",
-                id,
-                state,
-                fmt_secs(secs),
-                src,
-                what
+                r.id,
+                r.state,
+                fmt_secs(r.secs),
+                r.src,
+                r.what
             ),
             style,
         ));
@@ -1077,6 +1143,57 @@ fn parse_answer(out: &str) -> Option<(String, Value)> {
     let v: Value = serde_json::from_str(line).ok()?;
     let answer = v.get("answer")?.as_str()?.to_string();
     Some((answer, v.get("usage").cloned().unwrap_or(Value::Null)))
+}
+
+/// **派一个 subagent 把任务表渲染成 markdown**（格式由项目的 `SYSTEM.md` 定）。
+///
+/// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只排版：
+///
+/// - 判断存活要拿 `.running` 的锁，而 `flock(1)` 在 macOS 上根本不存在 —— 让 guest 自己算
+///   就是错（实测：它只能猜，结果把在跑的 task 判成没在跑）；
+/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只是把 JSON 排成表。
+///
+/// 为什么不占本会话的回合：它是独立进程 → **主 agent 跑着的时候照样能按 `/task`**
+///（那正是监控最需要的时刻）。失败 / 超时 → `None`（调用方退回上一次缓存或代码渲染）。
+pub(crate) async fn render_view(rows: &Value, timeout: Duration) -> Option<String> {
+    let prompt = format!(
+        "按项目 SYSTEM.md 里「渲染任务列表」一节的**格式约定**，把下面这份数据渲染成表格。\n\
+         数据已经是事实（`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）：\n\
+         {}\n\
+         只输出表格本身（markdown），不要解释、不要前后废话。",
+        serde_json::to_string(rows).ok()?
+    );
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg(&prompt)
+        .arg("--mode")
+        .arg("json")
+        // 纯排版：不给任何工具
+        .arg("--tools")
+        .arg("")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+    let child = cmd.spawn().ok()?;
+    let pid = child.id().unwrap_or(0);
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        _ => {
+            // 超时：连进程组一起收掉
+            crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let v: Value = serde_json::from_str(line).ok()?;
+    let answer = v.get("answer")?.as_str()?.trim().to_string();
+    (!answer.is_empty()).then_some(answer)
 }
 
 /// 结果正文的展示上限（`status` / `/task info` 共用）：20 行 / 1200 字。

@@ -35,7 +35,12 @@ pub(crate) const BOARD_SEQ: &str = "board_seq";
 pub(crate) fn path_of(ctx: &Ctx, explicit: Option<&Path>) -> PathBuf {
     explicit
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| ctx.session.cwd.join(".pie").join("hub.db"))
+        .unwrap_or_else(|| path_in(&ctx.session.cwd))
+}
+
+/// 同一个库的位置，但只给 `cwd`（TUI 没有 `Ctx`：`/task` 的模型视图要读它）。
+pub(crate) fn path_in(cwd: &Path) -> PathBuf {
+    cwd.join(".pie").join("hub.db")
 }
 
 /// 进程内缓存：**同一个库文件在一个进程里只能有一个 `Database`**。

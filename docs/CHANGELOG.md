@@ -2,6 +2,38 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`/task` 只列在跑的 + 模型渲染的表格，格式住 `SYSTEM.md`）
+
+两件一起做，因为它们是同一个判断的两面：**热键归代码、呈现归模型**。
+
+1. **`/task` 只列还在跑的**（`/task all` 看全部）——监控要看的是“现在”，历史进 `task list`。
+2. **表格可以由模型渲染**：`/task` 派一个**独立子进程**把数据排成 markdown，面板用
+   `tui-markdown` 渲染（表格按终端宽度折列，列宽/对齐都不用约定）。好处是加一列 = 改
+   `SYSTEM.md`，pie 零改动；而且它不占主 agent 的回合，**回合跑着的时候照样能按**。
+
+三个工程决定，都是踩出来的：
+
+- **事实由 pie 先算好**（`rows_json`：`id/state/time/task/status.<id>`），模型只排版。
+  第一版让子进程自己判断“还活着吗”，它需要一个 `flock(1)` —— **macOS 上根本没有这个命令**，
+  实测把在跑的 task 判成没在跑。存活只能靠 `.running` 的租约锁（`File::lock`），那是宿主的事。
+- 于是子进程 **`--tools ""`**：纯排版，零工具，也就没有任何副作用面。
+- **stale-while-revalidate**：TTL 10s，过期时先画旧表、后台再刷新（`UiEvent::TaskView` 回填，
+  `inflight` 挡住连按）；`R` 强刷；45s 超时连进程组一起杀。失败时保留上次结果，
+  从没有过就退回代码表——`/task` 不能在最需要的时候空屏。
+
+面板因此支持两种 body：`PanelBody::Lines`（代码表，`/task all` / `info`）与
+`PanelBody::Rendered`（markdown，模型视图）；迟到的模型结果只会替换后者，不会挤掉 `/task all`。
+
+测试 +3：`task_lists_only_running_by_default`（真实 `.running` 租约）、
+`task_view_result_replaces_the_panel`（结果回填 / `inflight` 清位）、
+`task_command_opens_the_info_panel`（改成断言摊平后的文本）。另外 `view_render` 在测试里默认关掉
+（否则会去跑测试自己的可执行文件）。
+
+端到端验过：手搭一份 `SYSTEM.md` + rows JSON，跑真 `pie --mode json --tools ""`，
+产出正是约定的那张表（`| id | state | time | stage | try |`）。
+
+验证：`cargo test --lib` **585 全绿**；fmt 干净；clippy 无新增；`--features wasm,repl` 通过。
+
 ## 2026-12-05（六）（删掉 `announce`：黑板加 `seq` 就够，事件流没有消费者）
 
 `hub` 曾经是四件：`board` / `announce` / `mail` / `task`。`announce` 是 append-only 的事件流

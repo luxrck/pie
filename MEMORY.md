@@ -45,10 +45,16 @@
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具；
   `list since=` 的**水位由调用方自己记**（`put` 回 `#seq`、`list since=` 首行给新水位）。
-  **TUI 命令**（`/task`，不花模型调用）：无参列全部（`id/state/time/src/what`）/ `info <id>` 详情 / `follow <id>`（内建视图，
-  tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，`Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
+  **TUI 命令**（`/task`）：无参**只列在跑的**（`/task all` = 全部；`id/state/time/src/what`）/ `info <id>` /
+  `follow <id>`（内建视图，tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，
+  `Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
   `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
+  **`/task` 的模型视图**（2026-12-05）：面板那张表可由一个**独立子进程**渲染成 markdown
+  （不占主 agent 的回合 → 回合跑着也能按；TTL 10s 缓存，过期先画旧表再后台刷新，`R` 强刷，
+  45s 超时；失败退回代码表）。**事实由 pie 先算好**（`rows_json`：id/state/time/task/`status.<id>`）
+  —— 存活只能靠 `.running` 的租约锁判定，而 `flock(1)` 在 macOS 上根本不存在，让 guest 自己算是错的
+  （实测会漏报在跑的）。子进程 `--tools ""`，纯排版。**列的内容/格式住项目的 `SYSTEM.md`**（pie 不懂领域）。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`）/ `list`（`id/state/time/src/what` 五列）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话）/ `wait`（**默认不限时**；`0` 同义）/ `cancel`（`killpg`）。
   **父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid / mode / prompt / tools）+

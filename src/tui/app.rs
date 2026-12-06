@@ -101,6 +101,11 @@ pub enum UiEvent {
     RetryDone {
         key: String,
     },
+    /// `/task` 的**模型渲染**回来了（`md` = 模型给的 markdown；`None` = 失败，`err` 说原因）
+    TaskView {
+        md: Option<String>,
+        err: Option<String>,
+    },
 }
 
 /// tick 间隔（约 15fps）：思考计时的秒数要跟着走，但不必更高。
@@ -256,6 +261,34 @@ fn inside(area: Rect, column: u16, row: u16) -> bool {
         && row < area.bottom()
 }
 
+/// 信息面板的内容：一行一条（代码渲染）或**已渲染的 markdown**（`/task` 的模型渲染）。
+///
+/// 为什么要两种：`/task` 的表格现在由 subagent 按 `SYSTEM.md` 的约定产出 markdown，
+/// 而 markdown 表格要过 `tui-markdown`（它会按终端宽度折列、画边框）——所以存的不是
+/// 字符串数组而是渲染结果。`/task info`、`/task all` 这些还是纯文本路径。
+enum PanelBody {
+    /// `(文本, 样式档 0 plain / 1 dim / 2 accent / 3 warn / 4 error)`
+    Lines(Vec<(String, u8)>),
+    /// 已经渲染好的 markdown（宽度一变就重渲，见 `App::render_markdown`）
+    Rendered(ratatui::text::Text<'static>),
+}
+
+/// `/task` 的**模型渲染**缓存（不落盘：它是派生数据，重建只要一次模型调用）。
+///
+/// 三个字段各管一件事：`md` 是内容、`at` 是新鲜度、`inflight` 挡住“连按多次 = 多个进程”。
+#[derive(Default)]
+struct TaskViewState {
+    md: Option<String>,
+    at: Option<Instant>,
+    inflight: bool,
+    err: Option<String>,
+}
+
+/// 模型渲染的 TTL：这段时间内再按 `/task` 不重新调用（`R` 强制刷新）。
+const TASK_VIEW_TTL: Duration = Duration::from_secs(10);
+/// 单次渲染的上限：超时就杀掉进程组，退回上一次缓存。
+const TASK_VIEW_TIMEOUT: Duration = Duration::from_secs(45);
+
 pub struct App {
     /// 会话（回合任务与 UI 共用；回合期间锁被任务握着）。
     session: Arc<Mutex<Session>>,
@@ -354,7 +387,13 @@ pub struct App {
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
     /// 每行带样式档（0 plain / 1 dim / 2 accent），面板默认是 faint —— running 那几行要能亮起来。
     /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
-    info_panel: Option<(String, Vec<(String, u8)>)>,
+    info_panel: Option<(String, PanelBody)>,
+    /// `/task` 的模型渲染缓存 + 是否有一个在跑
+    task_view: TaskViewState,
+    /// 面板里 markdown 的渲染缓存（按 `(源, 宽度)` 键 —— 宽度变了要重排表格）
+    task_view_md: crate::tui::markdown::MarkdownCache,
+    /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
+    view_render: bool,
     /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
     ext_tabs: std::collections::BTreeMap<String, ExtTab>,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
@@ -531,6 +570,9 @@ impl App {
             follow: None,
             task_hint_at: None,
             info_panel: None,
+            task_view: TaskViewState::default(),
+            task_view_md: crate::tui::markdown::MarkdownCache::default(),
+            view_render: true,
             ext_tabs: std::collections::BTreeMap::new(),
             asks: std::collections::VecDeque::new(),
             active_ext: None,
@@ -1034,6 +1076,16 @@ impl App {
             (KeyCode::Char('g'), true, _) => self.paste_clipboard(),
             // Ctrl+A = 全选（控件默认把它当跳到行首）
             (KeyCode::Char('a'), true, _) => self.input.select_all(),
+            // 面板开着时的 `R`：强制重渲 `/task` 的模型视图（TTL 内也重来）
+            (KeyCode::Char('r'), false, false) if self.info_panel.is_some() => {
+                if matches!(self.info_panel, Some((_, PanelBody::Rendered(_)))) {
+                    self.task_view.at = None;
+                    let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+                        self.task_state.get_or_init(Default::default);
+                    let children = self.task_children.clone();
+                    self.start_task_render(&tasks, &children);
+                }
+            }
             (KeyCode::Esc, _, _) => self.on_escape(),
             // ⇧⏎ 在多数终端里就是 LF（= Ctrl+J），两个都认
             (KeyCode::Enter, _, true) | (KeyCode::Char('j'), true, _) => self.input.newline(),
@@ -1107,6 +1159,7 @@ impl App {
                 _ => self.push_retry(&key, &text),
             },
             UiEvent::RetryDone { key } => self.clear_retry(&key),
+            UiEvent::TaskView { md, err } => self.apply_task_view(md, err),
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
             UiEvent::Session(_) => {}
             UiEvent::Turn(TurnEvent::ReasoningDelta { text: _ }) => {
@@ -1337,6 +1390,153 @@ impl App {
     /// 状态栏那段 `2 running`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
     ///
     /// 段塞进 `status_extra`（与扩展的 `ui.status` 同一条渲染路径），空的时候摘掉。
+    /// `/task` 的面板内容。优先用**模型渲染**的表格（格式按项目 `SYSTEM.md` 的约定），
+    /// 没有就退回代码渲染的简表（兜底：模型超时 / 没配模型 / 测试里关掉了渲染）。
+    ///
+    /// 缓存策略是 **stale-while-revalidate**：过期了先把旧表画出来、后台再刷新——
+    /// 按一下立刻有东西看，不用盯着“渲染中…”等几秒。
+    fn task_panel(
+        &mut self,
+        tasks: &crate::tools::hub::task::Tasks,
+        children: &std::path::Path,
+        running_only: bool,
+    ) {
+        let fresh = self
+            .task_view
+            .at
+            .is_some_and(|at| at.elapsed() < TASK_VIEW_TTL);
+        if running_only && !fresh {
+            self.start_task_render(tasks, children);
+        }
+        // `/task all` 永远走代码渲染（历史列表不需要模型；也避免它挤掉模型视图）
+        let body = if !running_only {
+            PanelBody::Lines(self.task_rows(tasks, children, false))
+        } else {
+            match self.task_view.md.clone() {
+                Some(md) => {
+                    let mut text = self.render_markdown(&md);
+                    let foot = if self.task_view.inflight {
+                        Some("（模型视图刷新中…）".to_string())
+                    } else if let Some(err) = self.task_view.err.clone() {
+                        Some(format!("（{err}；按 R 重试）"))
+                    } else if !fresh {
+                        Some("（旧视图；按 R 刷新）".to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(foot) = foot {
+                        text.lines
+                            .push(Line::from(Span::styled(foot, self.palette.style_faint())));
+                    }
+                    PanelBody::Rendered(text)
+                }
+                None => {
+                    // 还没有模型视图：先给代码表，别让人对着“渲染中…”干等
+                    let mut lines = self.task_rows(tasks, children, true);
+                    let foot = if self.task_view.inflight {
+                        "（模型视图渲染中…；先给代码表）".to_string()
+                    } else if let Some(err) = self.task_view.err.clone() {
+                        format!("（{err}；按 R 重试）")
+                    } else {
+                        "（代码视图；`/task` 的模型视图稍后可用）".to_string()
+                    };
+                    lines.push((foot, 1));
+                    PanelBody::Lines(lines)
+                }
+            }
+        };
+        self.info_panel = Some((self.input.text().to_string(), body));
+    }
+
+    /// 代码渲染的表（`running_only` = 只列在跑的）。超过 20 行折叠 + 提示。
+    fn task_rows(
+        &self,
+        tasks: &crate::tools::hub::task::Tasks,
+        children: &std::path::Path,
+        running_only: bool,
+    ) -> Vec<(String, u8)> {
+        let mut lines = crate::tools::hub::task::snapshot_rows(tasks, children, running_only);
+        const MAX: usize = 20;
+        if lines.len() > MAX {
+            let total = lines.len();
+            lines.truncate(MAX);
+            lines.push((format!("…（共 {total} 行；`/task info <id>` 看单个）"), 1));
+        }
+        lines
+    }
+
+    /// 起一个后台渲染（**不占本会话的回合** → 主 agent 跑着时也能按 `/task`）。
+    ///
+    /// 守卫：`inflight` 挡住连按（一次只跑一个）；`view_render == false` 时什么都不做
+    ///（测试：否则会去跑测试自己的可执行文件）。
+    fn start_task_render(
+        &mut self,
+        tasks: &crate::tools::hub::task::Tasks,
+        children: &std::path::Path,
+    ) {
+        if !self.view_render || self.task_view.inflight {
+            return;
+        }
+        // **事实先算好**（存活要看 `.running` 的锁 —— 那个判断不能让 guest 猜）
+        let statuses = std::env::current_dir()
+            .map(|cwd| {
+                crate::tools::hub::board::statuses(&crate::tools::hub::db::path_in(&cwd), "status.")
+            })
+            .unwrap_or_default();
+        let rows = crate::tools::hub::task::rows_json(tasks, children, true, &statuses);
+        self.task_view.inflight = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (md, err) =
+                match crate::tools::hub::task::render_view(&rows, TASK_VIEW_TIMEOUT).await {
+                    Some(md) => (Some(md), None),
+                    None => (
+                        None,
+                        Some("模型视图渲染失败（超时或没有可用模型）".to_string()),
+                    ),
+                };
+            let _ = tx.send(UiEvent::TaskView { md, err });
+        });
+    }
+
+    /// 模型渲染回来了：更新缓存，面板正开着**模型视图**就顺手刷新。
+    ///
+    /// （`/task all` 那种代码表是 `PanelBody::Lines`，不会被迟到的结果挤掉。）
+    fn apply_task_view(&mut self, md: Option<String>, err: Option<String>) {
+        self.task_view.inflight = false;
+        match md {
+            Some(md) => {
+                self.task_view.md = Some(md);
+                self.task_view.at = Some(Instant::now());
+                self.task_view.err = None;
+            }
+            None => self.task_view.err = err.or(Some("渲染失败".to_string())),
+        }
+        if let Some((_, PanelBody::Rendered(_))) = &self.info_panel
+            && let Some(md) = self.task_view.md.clone()
+        {
+            let mut text = self.render_markdown(&md);
+            if let Some(err) = self.task_view.err.clone() {
+                text.lines.push(Line::from(Span::styled(
+                    format!("（{err}）"),
+                    self.palette.style_error(),
+                )));
+            }
+            self.info_panel = Some((self.input.text().to_string(), PanelBody::Rendered(text)));
+        }
+        self.needs_draw = true;
+    }
+
+    /// markdown → 渲染好的行（宽度取消息流区域；表格会按它折列）。
+    fn render_markdown(&mut self, md: &str) -> ratatui::text::Text<'static> {
+        let width = if self.body.width > 0 {
+            self.body.width as usize
+        } else {
+            100
+        };
+        self.task_view_md.get(md, width).clone()
+    }
+
     fn refresh_task_hint(&mut self, now: Instant) {
         const EVERY: Duration = Duration::from_secs(1);
         if self
@@ -1433,16 +1633,9 @@ impl App {
                     None => (arg, ""),
                 };
                 match sub {
-                    "" => {
-                        let mut lines = crate::tools::hub::task::snapshot_rows(&tasks, &children);
-                        const MAX: usize = 20;
-                        if lines.len() > MAX {
-                            let total = lines.len();
-                            lines.truncate(MAX);
-                            lines
-                                .push((format!("…（共 {total} 行；`/task info <id>` 看单个）"), 1));
-                        }
-                        self.info_panel = Some((self.input.text().to_string(), lines));
+                    "" | "all" => {
+                        // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
+                        self.task_panel(&tasks, &children, sub.is_empty());
                     }
                     "info" => {
                         let text = if rest.is_empty() {
@@ -1464,7 +1657,8 @@ impl App {
                                 1,
                             ));
                         }
-                        self.info_panel = Some((self.input.text().to_string(), lines));
+                        self.info_panel =
+                            Some((self.input.text().to_string(), PanelBody::Lines(lines)));
                     }
                     "cancel" => {
                         // 无参 = 杀掉所有**还在跑**的；带 id = 只杀那个。
@@ -2537,19 +2731,22 @@ impl App {
         }
         let mut panel = if !self.asks.is_empty() {
             self.ask_panel_lines()
-        } else if let Some((_, lines)) = &self.info_panel {
-            lines
-                .iter()
-                .map(|(text, style)| {
-                    let style = match style {
-                        2 => self.palette.style_emphasis(self.focused),
-                        1 => self.palette.style_muted(),
-                        3 | 4 => self.palette.style_error(),
-                        _ => self.palette.style_faint(),
-                    };
-                    ratatui::text::Line::from(ratatui::text::Span::styled(text.clone(), style))
-                })
-                .collect()
+        } else if let Some((_, body)) = &self.info_panel {
+            match body {
+                PanelBody::Rendered(text) => text.lines.clone(),
+                PanelBody::Lines(lines) => lines
+                    .iter()
+                    .map(|(text, style)| {
+                        let style = match style {
+                            2 => self.palette.style_emphasis(self.focused),
+                            1 => self.palette.style_muted(),
+                            3 | 4 => self.palette.style_error(),
+                            _ => self.palette.style_faint(),
+                        };
+                        ratatui::text::Line::from(ratatui::text::Span::styled(text.clone(), style))
+                    })
+                    .collect(),
+            }
         } else if self.palette_hidden {
             Vec::new()
         } else {
@@ -3166,7 +3363,28 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        App::new(Session::ephemeral(&config, llm, tools), None, None)
+        let (mut app, rx) = App::new(Session::ephemeral(&config, llm, tools), None, None);
+        // 测试里别真去起子进程渲染 `/task`（那会跑测试自己的可执行文件）
+        app.view_render = false;
+        (app, rx)
+    }
+
+    /// 同上，但目录自己指定（要往 `<会话目录>/children` 里造假 task 时用）。
+    fn durable_app_at(dir: &std::path::Path) -> App {
+        let config = Config {
+            model: "deepseek-flash".into(),
+            storage: crate::config::Storage::at(dir.to_path_buf()),
+            ..Default::default()
+        };
+        let llm = crate::llm::LlmClient::new(&config).expect("client");
+        let tools = crate::tools::Registry::new(Default::default());
+        let (mut app, _) = App::new(
+            Session::new(&config, Some(&dir.join("s")), llm, tools),
+            None,
+            None,
+        );
+        app.view_render = false;
+        app
     }
 
     /// 同上，但会话是**落盘**的（`/clear` / 压缩这类要目录的命令用；临时会话会直接报错）。
@@ -3177,7 +3395,9 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        App::new(Session::new(&config, None, llm, tools), None, None).0
+        let (mut app, _) = App::new(Session::new(&config, None, llm, tools), None, None);
+        app.view_render = false; // 测试里不起子进程渲染 `/task`
+        app
     }
 
     /// 断言用：把空白全去掉再比（`TestBackend` buffer 里宽字符占了两格，拼出来带空格）。
@@ -5077,22 +5297,48 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// 面板内容摊平成一行行文本（断言用；两种 body 统一成字符串）。
+    fn panel_text(app: &App) -> String {
+        let (_, body) = app.info_panel.as_ref().expect("面板该开着");
+        match body {
+            PanelBody::Lines(lines) => lines
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            PanelBody::Rendered(text) => text
+                .lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
     /// `/task` 走**面板**（不进消息流，也不拿会话锁）；带 id 看单个。
     #[test]
     fn task_command_opens_the_info_panel() {
         let mut app = durable_app();
         let before = app.cells.len();
         app.command("task");
-        let (for_input, lines) = app.info_panel.as_ref().expect("面板该开着");
+        let (for_input, _) = app.info_panel.as_ref().expect("面板该开着");
         // 执行命令时输入框已经被清空了 —— 记的该是「触发那一刻」的内容
         assert_eq!(*for_input, app.input.text());
-        assert!(!lines.is_empty());
+        assert!(!panel_text(&app).trim().is_empty());
         assert_eq!(app.cells.len(), before, "面板不进消息流");
 
         // `/task info <id>`：找不到也走面板（一句话），不 panic
         app.command("task info t-nope");
-        let (_, lines) = app.info_panel.as_ref().expect("面板该开着");
-        assert!(lines[0].0.contains("没有这个 task"), "{lines:?}");
+        assert!(
+            panel_text(&app).contains("没有这个 task"),
+            "{}",
+            panel_text(&app)
+        );
 
         // 输入一变就收起（由 draw 负责；这里直接验证判定条件）
         app.input.set_text("/task x");
@@ -5101,6 +5347,75 @@ mod tests {
             .as_ref()
             .is_some_and(|(for_input, _)| *for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
+    }
+
+    /// `/task` 只列**在跑的**（监控要看“现在”）；`/task all` 列全部。
+    #[tokio::test]
+    async fn task_lists_only_running_by_default() {
+        let dir = std::env::temp_dir().join(format!("pie-taskview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = durable_app_at(&dir);
+        app.view_render = false; // 测试里不起子进程
+
+        // 造两条：一条已结束（没有租约）、一条在跑（持着租约）
+        let children = app.task_children.clone();
+        let mut leases = Vec::new();
+        for (name, hold) in [("t-done", false), ("t-live", true)] {
+            let d = children.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let rt = serde_json::json!({
+                "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+                "custom_type": "runtime",
+                "data": {"pid": 999_999, "started": 1_700_000_000_000u64, "mode": "once"}
+            });
+            std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
+            std::fs::write(d.join(".running"), "").unwrap();
+            if hold {
+                // 持住租约 = 活着（判活只看锁）
+                let lease = std::fs::File::create(d.join(".running")).unwrap();
+                lease.lock().unwrap();
+                leases.push(lease);
+            }
+        }
+
+        app.command("task");
+        let text = panel_text(&app);
+        assert!(text.contains("t-live"), "在跑的该出现：{text}");
+        assert!(
+            !text.contains("t-done"),
+            "已结束的不该出现在 `/task`：{text}"
+        );
+
+        app.command("task all");
+        let text = panel_text(&app);
+        assert!(text.contains("t-done") && text.contains("t-live"), "{text}");
+
+        drop(leases);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 模型视图回来了：面板换成渲染后的 markdown；过期后 `R` 会再发起一次。
+    #[tokio::test]
+    async fn task_view_result_replaces_the_panel() {
+        let mut app = durable_app();
+        app.view_render = false;
+        // 先塞一份“旧的”模型视图，让面板走 Rendered 分支
+        app.task_view.md = Some("| id | state |\n| --- | --- |\n| t-1 | running |".into());
+        app.task_view.at = Some(Instant::now());
+        app.command("task");
+        assert!(matches!(app.info_panel, Some((_, PanelBody::Rendered(_)))));
+
+        // 新结果到了 → 内容换掉
+        app.task_view.inflight = true;
+        app.apply_task_view(
+            Some("| id | state |\n| --- | --- |\n| t-2 | running |".into()),
+            None,
+        );
+        let text = panel_text(&app);
+        assert!(text.contains("t-2"), "{text}");
+        assert!(!text.contains("t-1"), "{text}");
+        assert!(!app.task_view.inflight, "inflight 该被清掉");
     }
 
     /// `Esc` 能手动收掉 `/task` 的面板（第一下只收界面，不当停止键）。
