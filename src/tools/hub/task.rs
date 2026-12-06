@@ -124,6 +124,11 @@ struct Handle {
     mode: String,
     /// 任务描述的一行摘要 —— 列表里靠它认出"这个 subagent 是干嘛的"。
     what: String,
+    /// **跑完的那一刻**（`None` = 还在跑）。
+    ///
+    /// 列表里的 `time` `是“一共花了多久”，不是“从开始到现在过了多久” —— 后者对已经结束的
+    /// task 会一直涨（一小时前跑完的会显示 `1.0h`），那是错的。
+    ended: Arc<Mutex<Option<Instant>>>,
     state: Arc<Mutex<State>>,
 }
 
@@ -201,10 +206,15 @@ fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec<Row> {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         for h in map.values() {
             let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // 结束的用 `ended - started`（定住），在跑的才用 `now - started`
+            let secs = match *h.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+                Some(end) => end.saturating_duration_since(h.started).as_secs(),
+                None => h.started.elapsed().as_secs(),
+            };
             rows.push(Row {
                 id: h.id.clone(),
                 state: state.label().to_string(),
-                secs: h.started.elapsed().as_secs(),
+                secs,
                 src: "mem",
                 what: one_liner(&h.what, WHAT_MAX),
             });
@@ -215,7 +225,7 @@ fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec<Row> {
         if known.contains(&f.name) {
             continue;
         }
-        let (alive, secs) = (f.alive(), f.elapsed_secs());
+        let (alive, secs) = (f.alive(), f.dur_secs());
         rows.push(Row {
             id: f.name,
             state: if alive { "running" } else { "ended" }.to_string(),
@@ -425,7 +435,7 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
     let mut out = format!(
         "{id}  {}  {}  {}  → {}  （从磁盘恢复）\n",
         if f.alive() { "running" } else { "ended" },
-        fmt_secs(f.elapsed_secs()),
+        fmt_secs(f.dur_secs()),
         f.mode,
         f.session_dir.display()
     );
@@ -472,6 +482,8 @@ struct Found {
     mode: String,
     /// 任务描述的一行摘要（老记录没这个键 → 空）。
     what: String,
+    /// 跑完的那一刻（`session.jsonl` 的 mtime；`None` = 还在跑 / 文件没了）。
+    ended_ms: Option<u64>,
 }
 
 impl Found {
@@ -479,9 +491,29 @@ impl Found {
     fn alive(&self) -> bool {
         alive(&self.session_dir)
     }
-    fn elapsed_secs(&self) -> u64 {
-        (crate::config::now().as_millis() as u64).saturating_sub(self.started_ms) / 1000
+
+    /// **一共花了多久**（不是在跑的话就定住）。
+    ///
+    /// 在跑 → `now - started`；已经结束 → `mtime(session.jsonl) - started`
+    ///（子进程最后一次写轨迹就是它退出的时候）。`time` 列要的是这个，
+    /// 而不是“从开始到现在过了多久”——后者对一小时前跑完的 task 会显示 `1.0h`。
+    fn dur_secs(&self) -> u64 {
+        let now_ms = crate::config::now().as_millis() as u64;
+        let end = if self.alive() {
+            now_ms
+        } else {
+            self.ended_ms.unwrap_or(now_ms).min(now_ms)
+        };
+        end.saturating_sub(self.started_ms) / 1000
     }
+}
+
+/// 文件最后修改时刻（毫秒时间戳）—— 拿不到就 `None`。
+fn mtime_ms(path: &Path) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?.modified().ok()?;
+    m.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
 }
 
 /// 这个会话目录现在有没有进程在跑：**拿不到共享锁 = 有人持独占 = 活着**。
@@ -562,6 +594,7 @@ fn scan(children: &Path) -> Vec<Found> {
         let Some(rt) = runtime_of(&dir) else {
             continue;
         };
+        let ended_ms = mtime_ms(&dir.join(crate::entry::FILE));
         out.push(Found {
             name: e.file_name().to_string_lossy().into_owned(),
             session_dir: dir,
@@ -569,6 +602,7 @@ fn scan(children: &Path) -> Vec<Found> {
             started_ms: rt.started_ms,
             mode: rt.mode,
             what: rt.what,
+            ended_ms,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -742,12 +776,16 @@ pub(crate) fn spawn_now(
     let stderr = child.stderr.take();
     let state = Arc::new(Mutex::new(State::Running));
     let state_for_watch = Arc::clone(&state);
+    let ended = Arc::new(Mutex::new(None));
+    let ended_for_watch = Arc::clone(&ended);
 
     // 后台读输出 + 等退出：不读会把管道的 64 KiB 写满，子进程直接卡死。
     tokio::spawn(async move {
         let out = drain(stdout).await;
         let err = drain(stderr).await;
         let status = child.wait().await;
+        // 先记结束时刻（耗时口径：`ended - started`），再改状态
+        *ended_for_watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let mut slot = state_for_watch.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*slot, State::Cancelled) {
             return;
@@ -781,6 +819,7 @@ pub(crate) fn spawn_now(
             started: Instant::now(),
             mode: mode.clone(),
             what: prompt.to_string(),
+            ended,
             state,
         },
     );
@@ -817,19 +856,27 @@ pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Option<PathBuf
 /// **TUI 用的入口**：`/task cancel`（无参）= 杀掉所有**还在跑**的（先判活）。
 pub(crate) fn cancel_all(tasks: &Arc<Tasks>, children: &Path) -> String {
     let mut killed: Vec<String> = Vec::new();
-    let live: Vec<(String, u32, Arc<Mutex<State>>)> = {
+    let live: Vec<(String, u32, Arc<Mutex<State>>, Arc<Mutex<Option<Instant>>>)> = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         map.values()
-            .map(|h| (h.id.clone(), h.pid, Arc::clone(&h.state)))
+            .map(|h| {
+                (
+                    h.id.clone(),
+                    h.pid,
+                    Arc::clone(&h.state),
+                    Arc::clone(&h.ended),
+                )
+            })
             .collect()
     };
-    for (id, pid, state) in live {
+    for (id, pid, state, ended) in live {
         let finished = state.lock().unwrap_or_else(|e| e.into_inner()).finished();
         if finished {
             continue;
         }
         crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
         *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
+        *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         killed.push(id);
     }
     for f in scan(children) {
@@ -1088,11 +1135,14 @@ fn cancel(task: Task, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     };
     let live = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&id).map(|h| (h.pid, Arc::clone(&h.state)))
+        map.get(&id)
+            .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
-    if let Some((pid, state)) = live {
+    if let Some((pid, state, ended)) = live {
         crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
         *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
+        // 结束时刻要记下：`time` 列是“一共花了多久”，不记就会一直涨
+        *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         return Ok(ToolOutput::text(format!("{id} cancelled（pid {pid}）")));
     }
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
@@ -1324,6 +1374,44 @@ mod tests {
         });
         std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
+    }
+
+    /// `time` 列是「**一共花了多久**」，不是「从开始到现在过了多久」。
+    ///
+    /// 已结束的 task 要定住（`ended - started`），否则一小时前跑完的会显示 `1.0h`。
+    /// 磁盘恢复路径的“结束时刻”取 `session.jsonl` 的 mtime（子进程最后一次写轨迹≈退出）。
+    #[tokio::test]
+    async fn duration_freezes_for_finished_tasks() {
+        let dir = tmp("dur");
+        let children = dir.join("children");
+        let d = children.join("t-1");
+        std::fs::create_dir_all(&d).unwrap();
+        let now = crate::config::now().as_millis() as u64;
+        let started = now.saturating_sub(300_000); // 5 分钟前开始
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 999_999, "started": started, "mode": "once"}
+        });
+        let trace = d.join(crate::entry::FILE);
+        std::fs::write(&trace, format!("{rt}\n")).unwrap();
+        std::fs::write(d.join(".running"), "").unwrap(); // 有文件但没人持锁 = 已结束
+
+        // 结束时刻 = 4 分钟前 → 一共跑了 1 分钟
+        let ended = std::time::UNIX_EPOCH + Duration::from_millis(now.saturating_sub(240_000));
+        std::fs::File::options()
+            .write(true)
+            .open(&trace)
+            .unwrap()
+            .set_modified(ended)
+            .unwrap();
+
+        let mut t = base_task("list");
+        t._children = Some(children.display().to_string());
+        let out = t.call(ctx(&dir)).await.unwrap();
+        let body = &out.body.content;
+        assert!(body.contains("1m"), "该显示一共跑了 1 分钟：{body}");
+        assert!(!body.contains("5m"), "不该是“从开始到现在”：{body}");
     }
 
     /// 列表最后一列是**任务摘要**：派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"

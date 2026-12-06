@@ -2,6 +2,22 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-05（六）（`time` 列改成“一共花了多久”）
+
+用户点出来的：`/task` / `task list` 的 `time` 一直涨 —— 一小时前跑完的显示 `1.0h`。因为它是
+`now - started`，而**已结束的 task 不该再涨**。
+
+改成：
+- 内存句柄：`Handle.ended: Arc<Mutex<Option<Instant>>>`，在 watcher 观测到子进程退出时、以及
+  `cancel` / `cancel all` 标记取消时记下 → `time = ended - started`（定住）；还在跑的才是 `now - started`；
+- 磁盘恢复：结束时刻取 `session.jsonl` 的 **mtime**（子进程最后一次写轨迹 ≈ 退出那一刻）→
+  `time = mtime - started`；拿不到 mtime 才退回 `now - started`。
+
+所以现在：跑着 → 一直涨（正常）；跑完 → 定住（`42s` / `1m` / `2.6h`）。
+
+测试：`duration_freezes_for_finished_tasks`（started = 5 分钟前、mtime = 4 分钟前 → 显示 `1m`，
+**不是** `5m`）。`cargo test --lib` **586 全绿**。
+
 ## 2026-12-05（六）（`/task` 只列在跑的 + 模型渲染的表格，格式住 `SYSTEM.md`）
 
 两件一起做，因为它们是同一个判断的两面：**热键归代码、呈现归模型**。

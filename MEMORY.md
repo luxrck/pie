@@ -50,6 +50,8 @@
   `Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
   `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
+  **`time` 列 = 一共花了多久**：在跑的 `now-started`，结束的 `ended-started`（`Handle.ended`；
+  磁盘路径用 `session.jsonl` 的 mtime）—— 不这么算，一小时前跑完的会显示 `1.0h`。
   **`/task` 的模型视图**（2026-12-05）：面板那张表可由一个**独立子进程**渲染成 markdown
   （不占主 agent 的回合 → 回合跑着也能按；TTL 10s 缓存，过期先画旧表再后台刷新，`R` 强刷，
   45s 超时；失败退回代码表）。**事实由 pie 先算好**（`rows_json`：id/state/time/task/`status.<id>`）

@@ -197,6 +197,9 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 | `/task <prompt>` | 手动 spawn |
 | 面板开着时按 `R` | 强制重渲模型视图（TTL 内也重来） |
 
+`time` 列是「**一共花了多久**」：在跑的 = `now - started`，已结束的 = **`ended - started`**（定住）。
+磁盘恢复出来的 task 拿 `session.jsonl` 的 mtime 当结束时刻（子进程最后一次写轨迹≈退出）。
+
 **模型视图怎么来**（一次模型调用，`/task` 按 TTL 缓存 10s；过期时先画旧表再后台刷新）：
 
 1. pie **先算好事实**：每行 `{id, state, time, task, status}` —— `state` 靠 `.running` 的租约锁判定，
