@@ -1718,6 +1718,9 @@ impl App {
         } else if self.input.has_selection() {
             // 输入框里的选区同理（先收选区，再轮到面板 / 停回合）
             self.input.clear_selection();
+        } else if self.info_panel.is_some() {
+            // `/task` 那种一次性信息面板：Esc 收它（与补全面板同一档 —— 第一下只收界面）
+            self.info_panel = None;
         } else if self.palette_visible() {
             // 面板开着就先收面板（Esc 第一下只收面板，不当停止键）
             self.palette_hidden = true;
@@ -4932,6 +4935,26 @@ mod tests {
             .as_ref()
             .is_some_and(|(for_input, _)| *for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
+    }
+
+    /// `Esc` 能手动收掉 `/task` 的面板（第一下只收界面，不当停止键）。
+    #[test]
+    fn esc_closes_the_info_panel() {
+        let mut app = test_app();
+        app.command("task");
+        assert!(app.info_panel.is_some(), "面板该开着");
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.info_panel.is_none(), "Esc 该收掉 /task 的面板");
+        assert!(!app.busy, "空闲时 Esc 不该开始/停止回合");
+        // 消息流里不该多出“当前没有正在跑的回合”那句（Esc 被面板吃掉了）
+        assert!(
+            !app.cells.iter().any(|c| matches!(
+                c,
+                Cell::Notice(t) if t.contains("没有正在跑的回合")
+            )),
+            "收面板不该顺带触发停止提示"
+        );
     }
 
     /// 回合进行中：**只读命令**（`/task`）照常能用，普通输入仍被挡（toast，不进消息流）。
