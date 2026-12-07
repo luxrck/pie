@@ -63,13 +63,49 @@
   （配置项，不是 SYSTEM.md —— 那是 agent 的提示词；可写 `{{data}}` 占位完全接管），
   留空用内置默认表格；pie 不懂领域。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
-  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`）/ `list`（`id/state/time/src/what` 五列）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话）/ `wait`（**默认不限时**；`0` 同义）/ `cancel`（`killpg`）。
+  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/what`）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ `cancel`（`killpg`；排队的 = 出队）。
+  **worker pool（2026-12-06）**：`[tools.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），
+  一条跑完/被 cancel 时 `pump()` 按入队序号 FIFO 起下一条；`resident` **也占槽位**。
+  ⚠ 池子是**每个 agent 进程一份**（`Tasks` 住 `SessionState`），账本却是整棵树一个 `children/` —— 子 agent 的 fan-out 不受父的上限约束，但 `/task` 看得到别人的 task。
+  ⚠ 排队句柄 `pid = 0`，**任何 `killpg(pid)` 前必须判 0**（`killpg(0, …)` 杀自己这一组）。
+  TUI 的 `/task [key=value …] <文本>` 与工具 `spawn` 走**同一条** `manual_spawn()`（解析 agent 定义 +
+  拼 system/配置 + 定名字），只差“拿不拿得到父会话的 Config”（TUI 给 None）。
+  旋钮只吃**开头连续**的 `agent=` / `tools=` / `name=` / `mode=`（就这四个；`per=` 之类是
+  **域命令**的参数、不是 `/task` 的）—— 认出来但不接受的 token 留在正文里 + 弹 toast。
+  **默认名 = `<agent 或 task>-<prompt hash 前 8 位>`**（不再是 `task-1`）：同 prompt 重跑 = 同名重建
+  （归档旧会话），只有撞上活着的同名才加 `-2`；  `a_held_lease_means_the_task_is_still_running` 在本机并行跑时**本来就偶发失败**（同进程 fork 期间子进程短暂共享那份 OFD 的锁）——已改成轮询 1s。
+  **入参两层（2026-12-07）**：`Task` 是**平铺**的（出 schema、反序列化；`action: Action` 六值、
+  `mode: Option<Mode>` 两值），`TaskOp` 是内部 enum（`TryFrom<Task>` 校验必填后得到），
+  `Tool::call` 对它穷尽 match。**不要**把 `Task` 改成 `#[serde(tag)]` 的 enum：schema 会变
+  `oneOf`，模型侧更难选（契约 §9 也不支持 `oneOf`）。六条动作说明写在 `Action` 的**类型文档**上
+  （写变体文档会让 schemars 生成 `oneOf`+`const`）。
+  **同名重建**：`name` 复用（上一条已结束）时旧目录挪到 `<children>/.prev/<名字>-<戳>/`，
+  新的从干净历史开始 —— 不挪的话 `-s <目录>` 会**载入**旧历史（上下文污染，`wait` 可能读到旧答复）；
+  挪不动就失败。`.prev` 不进 `list`（没有 `session.jsonl`），但能 `pie -s` 打开。
   **父重启后照样能管**：账本在子会话目录里 —— `custom{runtime}`（pid / mode / prompt / tools）+
   `.running` 租约（`Session::announce_running`，`File::lock`，内核保证 SIGKILL 也释放）；
   **判活只看锁不看 pid**（pid 会复用，`cancel` 前必须确认锁在）。
   **两种生命周期**：`once`（跑完退出，`wait` 拿结果）/ `resident`（`pie --resident`：跑完首轮不退出，
   继续等 `inbox` 消息；对它的 `wait` = **等下一轮回答**（默认 600s，基线=调用时最后一条
   assistant；idle 回“现在 idle”），停用 `cancel`）。
+  **角色（2026-12-07）**：`spawn agent=<名字>` → 读 `<作用域根>/agents/<名字>.md`
+  （优先）→ `<全局根>/agents/`（兜底）：正文写 `<子会话>/agent-system.md`（0600）→
+  `--append-system-prompt`（**append 不是 replace**，域知识保留）；`tools` → `--tools`；
+  **其余每个键都是配置覆盖**，而**基础值是父会话的生效配置**（连 `-m`/`--no-memory` 这类 CLI
+  覆盖一起继承）：父把配置序列化（`Config::to_table`，先过 JSON 剪掉 None —— TOML 没 null）
+  → 叠 frontmatter → `<子会话>/config.toml`（0600）→ `-c <文件>`。
+  名字不存在 → 报错 + 列可选项；配置类型错 → `spawn` 直接失败；对不上的键 → 告警
+  （`Config` 没有 `deny_unknown_fields`）。**frontmatter 就是 TOML**（不是 YAML）；
+  **类型 = 文件名主干**（`agents/case-fixer.md` → `agent="case-fixer"`；写 `name` 会被忽略+告警）；
+  保留键只剩 `description`（可选，报错列可选项时用）/ `tools`（只能字符串或数组；
+  `[tools.<name>]` 这类写进 `[config.tools.<name>]`），其余键 = 配置覆盖。
+  查找是**按路径直取**（`<root>/agents/<类型>.md` → `<global>/agents/<类型>.md`），不扫目录
+  （类型 = 文件名，扫一遍反而每个文件都解析一次）；`Lookup::{Found, Missing{available,problems}}`
+  让“找不到”和“文件写坏了”都能进 spawn 的报错。
+  `Ctx.config: Option<Arc<Config>>` 是这条链的入口（`Session` 每次分发时填）。
+  往 system prompt 追加的正文**只有 `agent` 一个来源**（原来的 `system` 参数删了：它和 `prompt`
+  是同一件事，而角色该住文件）。**`text` 也只有一个**（`prompt` 并入）：`spawn` 时是初始任务
+  （子 agent 的第一条 user 消息），`send` 时是递给运行中会话的下一句。
   `wait` / `status` 是**同一份内容（state/进度/答复/usage），一个等一个不等**：所以 `wait` 超时
   带进度、`status` 对已结束的会给最终答复（限 20 行/1200 字）。
   递话统一走 `inbox.jsonl`（`task send` / `mail` / TUI 的 `/task send` / 外部脚本都行）。
@@ -88,8 +124,11 @@
   - **全局根** = `PIE_HOME` → `~/.pie`（`global_dir`）：`config.toml` / `memory.md` 的兜底、全局记忆；
   - **作用域根** = 写落点（`scope_dir`）：`PIE_HOME` 给了 → 单根；cwd 在 workspace 里 →
     **`<ws>/.pie`**（没有就建，不看 cwd）；否则 `<cwd>/.pie` **存在**才用；否则 → 全局根。
-  **查找一律“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`config.toml` / `memory.md`、
-  `-s <纯名字>` / `-r` 都这样（都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
+  **`config.toml` 是覆盖式（2026-12-07）**：`<全局根>/config.toml` 打底 → `<作用域根>/config.toml` 盖上去
+  （同一个 key 后层赢，嵌套表**递归**合并、数组整体替换 —— 所以「全局配端点 / 仓库只改 model」成立）；
+  `-c` 是显式指定，仍只读那一个文件（不合并）。回写落点 = **最后一层**（层都没有 → 全局根）。
+  其余**仍是“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`memory.md`、`-s <纯名字>` / `-r`
+  （都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
   `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`process` 不共享会话。
   `/cd` **不换作用域根**（切目录不搬历史/黑板）。`pie setup` 只在两处都没有时补**全局**的
   `config.toml` / `memory.md`（否则仓库里那份默认会把真配置挡住）。提示词按层取：`workspace → … → cwd`，

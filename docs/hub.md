@@ -128,20 +128,127 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 
 | action | 干什么 |
 | --- | --- |
-| `spawn` | `pie <prompt> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合） |
-| `list` | 手上所有 task：`id / state / time / src / what`（最后一列是任务的一行摘要） |
+| `spawn` | `pie <text> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合）。池子满了就**排队** |
+| `list` | 手上所有 task：第一行是池子（`在跑/上限 · 排队 · 共几条`），下面 `id / state / time / src / what` |
 | `status` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage |
-| `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
-| `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答 |
-| `cancel` | `killpg` 整个进程组 |
+| `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；**排队中的拒收** |
+| `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答；**不给 `id` = 等任意一条** |
+| `cancel` | `killpg` 整个进程组；**还在排队的 = 出队** |
+
+`action` 在 schema 里是**枚举**（六个值之一），`mode` 也是（`once` / `resident`）—— 拼错在参数
+校验阶段就被拒，不再等运行时。
+
+`text` 只有一个：`spawn` 时是**初始任务描述**（子 agent 的第一条 user 消息），`send` 时是递给
+**已经在跑**的会话的下一句话（下一个 step 边界插进去）。两者不是两个字段 —— 同一段文本，一进一出。
 
 **`wait` 与 `status` 的分工**：同一份内容（state / 进度 / 答复 / usage），一个**等**一个**不等**。
 所以 `wait` 超时的时候也会把进度带上（省一次往返），`status` 对已结束的 task 也会给出最终答复。
 
+### 5.0 池子：`[tools.task] _max_workers`（默认 8）
+满了**排队，不失败**：对调用方（多半是模型）来说，排队的代价是时间（而且能取消），失败的代价是
+**一个回合**去参悟“我是不是该重试” —— 资源保护不该变成 prompt 里的调度逻辑。
+
+```jsonc
+{"action":"spawn","text":"修 by-extension-hard-03","name":"c03","tools":"read,edit,writ,bash,odata"}
+// → 有位置： "c03 started（pid 1234, once）→ …"
+// → 满了：   "c03 queued（第 2 位；池子上限 8，现在有位置空出来就自动起）…"
+```
+
+- **排队项只在内存里**：不建目录、不经账本、**不花 token**。父进程重启后它们消失 —— 这是故意的：
+  写进账本会留下一个“只有半个 runtime 记录”的目录，`scan()` 会把它当 succeeded/ended，列表就开始骗人。
+- **有槽位就自己起来**：一条跑完（watcher）/ 被 `cancel` / spawn 之后都会 `pump()` 一次；FIFO 按
+  入队序号（不是 id 字典序，`task-10` < `task-9`）。
+- **`resident` 也占槽位**（它是活进程），要 `cancel` 才让位。
+- **`wait id=<排队的>` 也能等**：它会一直等到“起来 → 跑完”（同一个句柄）。
+- 池子是**每个 agent 进程各自一份**（`Tasks` 住 `SessionState`）：子 agent 再 fan-out 不受父的上限约束；
+  但**账本是整棵树一个目录**（`children/`），所以 `/task` 看得到别人的 task。
+
+**worker pool 的标准用法**：`spawn` N 条（超了自然排队）→ 反复 `wait`（不给 id）逐条收 →
+每条收完自然补位。不需要自己写重试循环，也不需要“按波 spawn”。
+
+### 5.0.1 角色：`agent=<名字>`（定义住 `<作用域根>/agents/*.md`）
+
+`spawn` 可以点名一个 **agent 定义**（照 pi 的子 agent 形状，2026-12 加）：
+
+```markdown
+<!-- <ws>/.pie/agents/case-fixer.md —— frontmatter 就是 TOML；**文件名就是类型** -->
+---
+description = "修一条 case 到两门都过"        # 可选：写错名字时用它列可选项
+tools = ["read", "edit", "writ", "bash", "odata_case"]   # 或 "read,bash"
+model = "deepseek-flash"
+memory = false
+compaction = false
+timeout_seconds = 900
+---
+你是修复者。先读 `eval/vet/solution/tests.*.error.log`…
+```
+
+```jsonc
+{"action":"spawn","agent":"case-fixer","text":"<一段任务描述>","name":"c03",
+ "workspace":"/abs/ws"}
+```
+
+怎么生效：
+
+| 定义里的 | 变成 |
+| --- | --- |
+| **正文**（frontmatter 之后的部分） | 写 `<子会话>/agent-system.md`（`0600`）→ `--append-system-prompt <文件>` |
+| `tools` | `--tools …`（**不是**配置键，而是这个子 agent 的工具装载表；调用方显式给 `tools` 就听调用方的） |
+| **其它每一个键** | **配置覆盖**：子进程的 `config.toml` = **父会话的生效配置** + 这些差异 → `-c <文件>` |
+
+### 配置：默认继承父会话，frontmatter 只放差异
+
+子 agent **默认继承父的生效配置**（包括 `-m` / `-t` / `--no-memory` / `-c` 这类**命令行覆盖**，
+不只是配置文件里的值）。实现方式是：父把自己那份配置序列化成 TOML，叠上 frontmatter 的覆盖，
+写进 `<子会话>/config.toml`（`0600`），子进程用 `-c <文件>` 读。
+
+所以 frontmatter 里可以写**任意合法配置键**，不只是 `memory` / `compaction`：
+
+```markdown
+---
+tools = ["read", "edit", "writ", "bash", "odata_case"]
+model = "deepseek-flash"
+memory = false               # MEMORY.md / 全局记忆不进提示词
+compaction = false           # 整块不压
+timeout_seconds = 600
+max_retries = 2
+
+[compaction]                 # 表 / 点号都是 TOML 原生写法
+auto = false
+
+[config.tools.task]          # 键名跟保留键 `tools` 撞了 → 写进 [config]
+_max_workers = 2
+---
+```
+
+三条规矩：
+
+1. **frontmatter 是 TOML**（与 `config.toml` 同一套语言）：值有类型，字符串**必须加引号**
+   （`model = "fast-1"`，不再是 YAML 那种裸写）。
+   **类型 = 文件名主干**（`agents/case-fixer.md` → `agent = "case-fixer"`）：文件里写 `name` 会被
+   **忽略并告警**（一处真相；要换名字就改文件名）。保留键只剩两个：`description`（可选，纯说明，
+   唯一用途是写错名字时报错里列出它）/ `tools`（工具装载表，只能是字符串或字符串数组）——
+   要配 `[tools.<name>]` 就写 `[config.tools.<name>]`（`[config]` 是显式覆盖表，同名时顶层优先）。
+2. **写错的键不会静默失效**：合并后先反序列化一次（类型不对 → `spawn` 直接失败，报
+   “agent 定义的配置覆盖不合法”），再跟“反序列化回去的生效配置”比对 —— 对不上的键
+   （`Config` 没有 `deny_unknown_fields`）报警。
+3. **append 不是 replace**：子 agent 仍然看到它自己那套 `SYSTEM.md` / `AGENTS.md`（域知识、红线），
+   角色只是叠在上面的一段 —— 替换整份提示要靠 CLI 的 `--system-prompt`，工具里没这个口子。
+
+另外两条：
+
+- **名字不存在就报错并列出可选项**，绝不静默跑成一个没角色的 agent（那种错最难查）。
+- **查找顺序**：`<作用域根>/agents/<类型>.md`（优先）→ `<全局根>/agents/<类型>.md`（兜底），与
+  `extensions/` 一致。**按路径直取，不扫目录** —— 类型就是文件名，扫一遍只会把每个文件都解析一遍；
+  只有在“类型写错”要列可选项时才扫目录。
+人手跑也能用同名 CLI 开关：`--memory` / `--no-memory`、`--compaction` / `--no-compaction`
+（它们改的是**父自己的**配置，所以子孙自然继承）。一次性的子 agent 通常记忆与压缩都关 ——
+开着只是烧 token。
+
 ### 5.1 两种生命周期：`once`（默认）/ `resident`
 
 ```jsonc
-{"action":"spawn","prompt":"盯一下 t-0013","mode":"resident","tools":"core,mail"}
+{"action":"spawn","text":"盯一下 t-0013","mode":"resident","tools":"core,mail"}
 ```
 
 | | `once` | `resident`（`pie --resident`） |
@@ -166,7 +273,14 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 所以父重启后 `list` 仍能显示“谁在干什么”。`prompt` 存完整（列表显示时截断）。
 
 - **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
-  事后 `pie -r <目录>` 能接管；
+  事后 `pie -s <目录>` 能接管；
+- **默认名 = `<agent 或 task>-<prompt 的 hash 前 8 位>`**（不再用 `task-1` 这种序号）：
+  同一个 prompt 重跑 = 同名 → 旧会话归档；只有撞上**活着的**同名才加 `-2`。
+- **同名重建 = 换一个新会话**：`name` 复用（上一条已结束）时，旧目录会被挪到
+  `<children>/.prev/<名字>-<戳>/`，新那条从**干净历史**开始。为什么不直接复用目录：`-s <目录>`
+  的语义是“已存在就**载入**”，不挪的话新 agent 会接着旧 agent 的历史说下去（上下文污染，
+  `wait` 甚至可能读到旧答复）。归档目录不在 `list` 里（它没有 `session.jsonl`），但还能 `read` /
+  `pie -s` 打开；
 - **父重启后照样能管**（`list` / `status` / `wait` / `cancel` 都会从磁盘恢复）：账本**不是**父的内存表，
   而是子会话目录里的两样东西 —— `session.jsonl` 的 `custom{runtime}`（pid / started）与
   `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
@@ -199,16 +313,17 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 | `/task info <id>` | 单个详情（含它的最终答复） |
 | `/task follow <id>` | 实时 tail 它的轨迹 |
 | `/task cancel [<id>]` | 无参 = 杀掉所有在跑的 |
-| `/task <prompt>` | 手动 spawn |
+| `/task [key=value …] <文本>` | 手动 spawn（不经过模型）；开头可带 **`agent=` / `tools=` / `name=` / `mode=`** 四个旋钮，剩下的整行是任务描述。**别的 key（如 `per=`）不是旋钮** —— 留在正文里，但会弹一条 toast 提醒 |
 | 面板开着时按 `R` | 强制重渲模型视图（TTL 内也重来） |
 
 `time` 列是「**一共花了多久**」：在跑的 = `now - started`，已结束的 = **`ended - started`**（定住）。
 磁盘恢复出来的 task 拿 `session.jsonl` 的 mtime 当结束时刻（子进程最后一次写轨迹≈退出）。
+**排队中的是 `0`**（它一秒都没花过，也没花 token）。
 
 **模型视图怎么来**（一次模型调用，`/task` 按 TTL 缓存 10s；过期时先画旧表再后台刷新）：
 
 1. pie **先算好事实**：每行 `{id, state, time, task, status}` —— `state` 靠 `.running` 的租约锁判定，
-   `status` 来自黑板上的 `status.<id>`（见 §4.2）；
+   `status` 来自黑板上的 `status.<id>`（见 §4.2）；排队中的行 `state = queued`、`time = 0`；
 2. 起一个**独立子进程**（`--tools ""`，纯排版、零工具）把这份 JSON 渲染成 markdown；
 3. 面板用 `tui-markdown` 渲染它 —— **表格会按终端宽度折列**，列宽/对齐都不用约定。
 

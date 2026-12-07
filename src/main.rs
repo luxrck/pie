@@ -89,6 +89,23 @@ struct Cli {
     #[arg(long = "append-system-prompt", action = clap::ArgAction::Append)]
     append_system_prompt: Vec<String>,
 
+    /// 把 `MEMORY.md` / 全局记忆**从提示词里去掉**（覆盖配置 `memory`）。
+    /// 一次性 subagent 不需要记忆，开着只是白烧 token
+    #[arg(long = "no-memory")]
+    no_memory: bool,
+
+    /// 强制打开记忆（覆盖配置 `memory = false`）
+    #[arg(long = "memory")]
+    memory: bool,
+
+    /// **整份不压缩**（覆盖配置 `[compaction]`）。
+    #[arg(long = "no-compaction")]
+    no_compaction: bool,
+
+    /// 用默认参数打开压缩（覆盖“配置里没写 `[compaction]`”的默认关）
+    #[arg(long = "compaction")]
+    compaction: bool,
+
     /// 列出端点可用的模型 id
     #[arg(long)]
     models: bool,
@@ -733,6 +750,18 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
             .iter()
             .map(|v| read_text_or_path(v))
             .collect();
+    }
+    if cli.no_memory {
+        config.memory = false;
+    }
+    if cli.memory {
+        config.memory = true;
+    }
+    if cli.no_compaction {
+        config.compaction = None;
+    }
+    if cli.compaction {
+        config.compaction = Some(Default::default());
     }
     Ok(())
 }

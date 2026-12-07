@@ -462,6 +462,44 @@ fn user_prompts(history: &[Message]) -> Vec<String> {
         .collect()
 }
 
+/// `/task` 裸文本里的前置旋钮：`agent=case-fixer tools=core 修 xxx` → (`{agent, tools}`, `修 xxx`)。
+///
+/// 只吃**开头连续**的 `key=value`，且 key 在白名单里；遇到第一个不认识的 token 就停，
+/// 剩下的整段都是任务描述（正文里出现 `=` 不会被吃掉）。
+///
+/// 第三个返回值：**看起来像旋钮但没接受**的第一个 token（`per=8`）—— 它留在正文里，
+/// 但调用方要吭一声（悄悄塞进 prompt 是最难查的一类）。
+fn split_knobs(
+    arg: &str,
+) -> (
+    std::collections::HashMap<String, String>,
+    &str,
+    Option<String>,
+) {
+    const KNOBS: [&str; 4] = ["agent", "tools", "name", "mode"];
+    let mut map = std::collections::HashMap::new();
+    let mut rejected: Option<String> = None;
+    let mut rest = arg.trim_start();
+    loop {
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let Some((key, value)) = token.split_once('=') else {
+            break;
+        };
+        if !KNOBS.contains(&key) {
+            // 打错的旋钮（`per=8`）：不当旋钮，但记下来让调用方提示
+            rejected.get_or_insert_with(|| token.to_string());
+            break;
+        }
+        if value.is_empty() {
+            break;
+        }
+        map.insert(key.to_string(), value.to_string());
+        rest = rest[token_end..].trim_start();
+    }
+    (map, rest, rejected)
+}
+
 impl App {
     /// 建 App + 取出事件接收端（`rx` 由主循环持有，避免和 `select!` 里的 `&mut self` 打架）。
     pub fn new(
@@ -1581,8 +1619,15 @@ impl App {
         let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         // 只显示**在跑**的：全是 ended 的账本在状态栏上纯占地方（要看全量敲 `/task`）。
-        let (_, running) = crate::tools::hub::task::counts(&tasks, &self.task_children);
-        let text = (running > 0).then(|| format!("{running} running"));
+        let (_, running, queued) = crate::tools::hub::task::counts(&tasks, &self.task_children);
+        let text = (running > 0 || queued > 0).then(|| {
+            if queued > 0 {
+                // 队列不能隐形成“怎么还没起”：池子上限是用户配的，得看得见
+                format!("{running} running · {queued} queued")
+            } else {
+                format!("{running} running")
+            }
+        });
         match text {
             Some(t) => {
                 self.status_extra.insert("tasks".to_string(), t);
@@ -1737,9 +1782,38 @@ impl App {
                     }
                     _ => {
                         // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
-                        // 名字自动（`task-<序号>`），工具集跟随默认。
-                        match crate::tools::hub::task::spawn_now(
-                            arg, None, None, None, None, None, &tasks, &children,
+                        // 开头的 `key=value` 是旋钮（`agent=` / `tools=` / `name=` / `mode=`），
+                        // 剩下的整行是任务描述 —— 所以 prompt 里出现 `=` 也不会被误伤。
+                        let (knobs, prompt, rejected) = split_knobs(arg);
+                        if let Some(token) = rejected {
+                            self.push_notice(&format!(
+                                "`{token}` 不是 `/task` 的旋钮（认 agent / tools / name / mode）：\
+                                 它被当成任务描述的一部分了"
+                            ));
+                        }
+                        if prompt.trim().is_empty() {
+                            self.push_notice(
+                                "`/task <任务描述>`；也可以前面加旋钮：\
+                                 `/task agent=case-fixer 修 cases/xxx`",
+                            );
+                            return;
+                        }
+                        let spec = crate::tools::hub::task::ManualSpawn {
+                            prompt: prompt.to_string(),
+                            agent: knobs.get("agent").cloned(),
+                            tools: knobs.get("tools").cloned(),
+                            name: knobs.get("name").cloned(),
+                            mode: knobs.get("mode").cloned(),
+                            workspace: None,
+                            pie: None,
+                            max_workers: None,
+                        };
+                        match crate::tools::hub::task::manual_spawn(
+                            &self.storage,
+                            None, // TUI 拿不到父会话的 Config 引用：子进程自己按环境解析配置
+                            &tasks,
+                            &children,
+                            spec,
                         ) {
                             Ok(text) => {
                                 self.task_hint_at = None;
@@ -5524,6 +5598,34 @@ mod tests {
         app.input.set_text("/status");
         app.submit();
         assert!(app.toast.is_some(), "`/status` 要锁，busy 时该被挡");
+    }
+
+    /// `/task <文本>` 的前置旋钮：只吃开头连续的 `key=value`，其余整段是任务描述。
+    #[test]
+    fn task_prompt_knobs_are_parsed_only_at_the_front() {
+        let (knobs, prompt, rejected) = split_knobs("agent=case-fixer tools=core,mail 修 cases/x");
+        assert_eq!(knobs.get("agent").map(String::as_str), Some("case-fixer"));
+        assert_eq!(knobs.get("tools").map(String::as_str), Some("core,mail"));
+        assert_eq!(prompt, "修 cases/x");
+        assert!(rejected.is_none());
+
+        // 没有旋钮 → 整句都是 prompt
+        let (knobs, prompt, rejected) = split_knobs("把那三个测试也补上");
+        assert!(knobs.is_empty() && rejected.is_none());
+        assert_eq!(prompt, "把那三个测试也补上");
+
+        // 打错的旋钮（`per=8` 是域命令的参数，不是 /task 的）：不当旋钮，但要报出来
+        let (knobs, prompt, rejected) = split_knobs("agent=case-maker per=8 给 by-size 造 8 条");
+        assert_eq!(knobs.get("agent").map(String::as_str), Some("case-maker"));
+        assert_eq!(rejected.as_deref(), Some("per=8"));
+        assert_eq!(prompt, "per=8 给 by-size 造 8 条", "它留在正文里");
+
+        // 出现在中间 / 空值 → 都不是旋钮
+        for arg in ["干活 agent=x", "agent= 干活"] {
+            let (knobs, _prompt, rejected) = split_knobs(arg);
+            assert!(knobs.is_empty(), "{arg:?} → {knobs:?}");
+            assert!(rejected.is_none(), "{arg:?}");
+        }
     }
 
     /// `/task` 的子命令补全：`cancel` 与账本里的 id（id 是动态的，所以住 App 而不是 palette）。

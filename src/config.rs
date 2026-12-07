@@ -503,6 +503,22 @@ impl Storage {
         self.config_file()
     }
 
+    /// **配置的层级**（低 → 高）：`<全局根>/config.toml` → `<作用域根>/config.toml`。
+    ///
+    /// 只返回**存在**的文件；两个根相同（`PIE_HOME` 给了）时只有一份。
+    /// 加载是**覆盖式**：后一层盖前一层（同一个 key 后层赢；嵌套表递归合并；
+    /// 数组整体替换）。所以「全局配好端点 / 仓库里只改 model」是成立的。
+    pub fn config_layers(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for dir in [&self.global, &self.root] {
+            let path = dir.join("config.toml");
+            if path.is_file() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
     /// 配置文件不存在就写一份默认的（父目录 `<root>/` 也一起建）。
     ///
     /// 已存在**一律不覆盖**（里面可能有用户自己的 key / 注释），所以可以反复跑。
@@ -1055,7 +1071,7 @@ fn non_empty_var(name: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- 压缩配置
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
 pub struct ToolCompaction {
     pub head: usize,
@@ -1074,7 +1090,7 @@ impl Default for ToolCompaction {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
 pub struct SessionCompaction {
     pub head: usize,
@@ -1114,7 +1130,7 @@ where
 
 /// 三级压缩的总配置。写了 `[compaction]` 即开启（**不写 = 关**）；某一级为 `false` 表示关闭该级；
 /// 整个 compaction 为 `false` 表示不做任何压缩。
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
 pub struct CompactionConfig {
     #[serde(deserialize_with = "de_level")]
@@ -1145,7 +1161,7 @@ impl Default for CompactionConfig {
 
 /// `[python]` 段：Python 相关的东西放一处 —— `interpreter` 给 `repl`（`_python` 的默认值）。
 /// 以前 Python 工具宿主也共用它，插件退役后只剩 `repl` 一个消费者。
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, Serialize)]
 #[serde(default)]
 pub struct PythonConfig {
     /// 解释器路径/命令（缺省：各消费者自己的默认 —— `python3`，Windows `python`）。
@@ -1154,7 +1170,7 @@ pub struct PythonConfig {
 }
 
 /// `[tui]` 段（TUI 还没移植，先把配置形状收着，保证老配置文件能读进来）。
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
 pub struct TuiConfig {
     pub lean: bool,
@@ -1184,7 +1200,7 @@ pub struct TuiConfig {
 }
 
 /// `[tui.task]`：只看 `/task` 面板的呈现。
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
 pub struct TuiTaskConfig {
     /// 见 [`TuiConfig::task`]。默认就是 [`DEFAULT_RENDER_PROMPT`]（内置那份**写进配置**，
@@ -1226,7 +1242,7 @@ impl Default for TuiConfig {
 /// 协议层只有三个值（`user_data` / `text_recognition` / `rich_layout_recognition`，见
 /// [`crate::llm::Purpose`]）；`off` 是本地的"不投递"档 —— 所以**两级枚举**：这里含 `Off`，
 /// 协议层不含。`off` 永远走不到上传，"给服务端发 off" 在类型上就构造不出来。
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum DocPurpose {
     /// 不把文档送给模型（`read` 对 PDF / Office 只报「无法按文本读取」）。
     #[serde(rename = "off")]
@@ -1255,7 +1271,7 @@ impl DocPurpose {
 ///
 /// 2026-11-24 由顶层 `files_api` / `files_ttl_days` 聚合而来：老键在 [`Config::load`]
 /// 里搬家（`migrate_legacy_files`），`save()` 一次就只剩新形状。
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default)]
 pub struct FilesConfig {
     /// 端点有没有 Files API。**默认关**（`false`）→ 图走内联、文档一律不送。
@@ -1372,7 +1388,7 @@ pub fn project_root_at(from: &Path, markers: &[String]) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- Config
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
     pub model: String,
@@ -1560,10 +1576,7 @@ impl Config {
                 }
                 Err(e) => return Err(ConfigError::Io(p.to_path_buf(), e.to_string())),
             },
-            None => {
-                let storage = Storage::from_env();
-                (storage.resolve_config_file(None), storage)
-            }
+            None => return Self::load_overlay(&Storage::from_env()),
         };
         let mut config = if path.exists() {
             let text = std::fs::read_to_string(&path)
@@ -1586,6 +1599,60 @@ impl Config {
         config.storage = storage;
         config.config_file = Some(path);
         Ok(config)
+    }
+
+    /// 生效配置 → `toml::Table`（给子 agent **继承**用）。
+    ///
+    /// `None` 字段会被丢掉：TOML 没有 null，而 `Config` 里 `Option` 很多 —— 先过一遗
+    /// `serde_json::Value` 把 null 剪掉，再转 TOML（比给每个字段挂 `skip_serializing_if` 稳，
+    /// 也不会因新加字段而漏挂）。
+    ///
+    /// ⚠ 里面含 `api_key`：调用方写文件时必须 `0600`。
+    pub fn to_table(&self) -> Result<toml::Table, String> {
+        let mut json = serde_json::to_value(self).map_err(|e| format!("配置序列化失败：{e}"))?;
+        drop_nulls(&mut json);
+        match toml::Value::deserialize(json) {
+            Ok(toml::Value::Table(table)) => Ok(table),
+            Ok(_) => Err("配置不是一个表".to_string()),
+            Err(e) => Err(format!("配置转 TOML 失败：{e}")),
+        }
+    }
+
+    /// **覆盖式加载**：`<全局根>/config.toml` 打底，`<作用域根>/config.toml` 盖在上面。
+    ///
+    /// 与 `-c` 的区别：`-c` 是**显式指定**，只读那一个文件（不合并）；这里是“没指定时”的默认行为。
+    fn load_overlay(storage: &Storage) -> Result<Self, ConfigError> {
+        let layers = storage.config_layers();
+        let mut config = Self::from_layers(&layers)?;
+        // **环境变量优先**：`OPENAI_*` 一设就盖掉文件里的值（换 key / 换端点不该非去改文件）
+        config.api_key = env_api_key().unwrap_or(config.api_key);
+        config.base_url = env_base_url().unwrap_or(config.base_url);
+        config.storage = storage.clone();
+        // 回写的落点 = **最后一层**（作用域根那份）；一层都没有就落到全局根（`pie setup` 会建它）
+        config.config_file = Some(
+            layers
+                .last()
+                .cloned()
+                .unwrap_or_else(|| storage.global.join("config.toml")),
+        );
+        Ok(config)
+    }
+
+    /// 按顺序把若干 `config.toml` 叠起来（**后一个赢**）；不存在的层跳过。
+    fn from_layers(paths: &[PathBuf]) -> Result<Self, ConfigError> {
+        let mut merged = toml::Table::new();
+        for path in paths {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
+            let mut raw: toml::Table = toml::from_str(&text)
+                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
+            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），否则会被静默忽略
+            migrate_legacy_files(&mut raw);
+            merge_tables(&mut merged, raw);
+        }
+        toml::Value::Table(merged)
+            .try_into()
+            .map_err(|e| ConfigError::Parse(PathBuf::from("config.toml（合并后）"), e.to_string()))
     }
 
     /// 可用输入预算：服务端按「输入 tokens + max_tokens ≤ 窗口」判超限。
@@ -2105,6 +2172,25 @@ enum CompactionRaw {
 
 /// `[compaction]` 可以为 `false`（整体关闭）或一张表；**不写 = `false`（默认不压）**，
 /// 写 `compaction = true` = 三级全开（各级用默认参数）。
+/// 递归剪掉 JSON 里的 `null`（TOML 没有这个值，转过去会报错）。
+fn drop_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                drop_nulls(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.retain(|v| !v.is_null());
+            for v in items {
+                drop_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn de_compaction<'de, D>(d: D) -> Result<Option<CompactionConfig>, D::Error>
 where
     D: Deserializer<'de>,
@@ -2116,8 +2202,24 @@ where
     })
 }
 
-// ---------------------------------------------------------------- system prompt
+/// 深合并 TOML 表：**嵌套表递归合并，其余（标量 / 数组）后层整体覆盖**。
+///
+/// 表格整体替换会让「全局写 `[compaction]` 的默认值、仓库里只关掉 `auto`」变不可能 ——
+/// 所以表要递归，数组不递归（数组的“合并”语义没法通用）。
+fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(target)), toml::Value::Table(source)) => {
+                merge_tables(target, source);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
 
+// ---------------------------------------------------------------- system prompt
 /// 提示词分层取文件：**workspace（项目根）→ cwd**，含两端、按路径去重。
 ///
 /// - `workspace` 是 cwd 的祖先 → 中间的每一层都算（与 Codex「root → cwd 逐层」一致），
@@ -2395,6 +2497,97 @@ pub fn runtime_state() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 覆盖式加载：**全局打底，作用域根赢**；嵌套表递归合并，数组整体替换。
+    #[test]
+    fn config_layers_overlay_global_then_scope() {
+        let base = std::env::temp_dir().join(format!("pie-config-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("global");
+        let scope = base.join("ws");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            global.join("config.toml"),
+            "model = \"from-global\"\nmax_retries = 2\n\n[compaction]\nauto = true\nsoft_ratio = 0.7\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scope.join("config.toml"),
+            "max_retries = 9\n\n[compaction]\nauto = false\n",
+        )
+        .unwrap();
+
+        let storage = Storage::at_split(&scope, &global);
+        assert_eq!(
+            storage.config_layers(),
+            vec![global.join("config.toml"), scope.join("config.toml")],
+            "低 → 高：全局在前"
+        );
+
+        let config = Config::load_overlay(&storage).expect("该加载出来");
+        assert_eq!(config.model, "from-global", "没被覆盖的键沿用全局");
+        assert_eq!(config.max_retries, 9, "后一层赢");
+        let compaction = config.compaction.expect("compaction 该有");
+        assert!(!compaction.auto, "嵌套表：作用域只写 auto，其余沿用全局");
+        assert!(
+            (compaction.soft_ratio - 0.7).abs() < 1e-9,
+            "soft_ratio 该从全局来"
+        );
+        assert_eq!(
+            config.config_file.as_deref(),
+            Some(scope.join("config.toml").as_path()),
+            "回写落点 = 最后一层"
+        );
+
+        // 只有全局那份时也能加载，且回写落点指向它
+        std::fs::remove_file(scope.join("config.toml")).unwrap();
+        let only_global = Config::load_overlay(&storage).expect("该加载出来");
+        assert_eq!(only_global.max_retries, 2);
+        assert_eq!(
+            only_global.config_file.as_deref(),
+            Some(global.join("config.toml").as_path())
+        );
+
+        // 一层都没有 → 全是默认值，落点是全局根（`pie setup` 会建它）
+        std::fs::remove_file(global.join("config.toml")).unwrap();
+        assert!(storage.config_layers().is_empty());
+        let none = Config::load_overlay(&storage).expect("该加载出来");
+        assert_eq!(
+            none.config_file.as_deref(),
+            Some(global.join("config.toml").as_path())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `to_table()` 是子 agent 继承父配置的底座：必须**能原样读回来**，
+    /// 而且里面不能有 null（TOML 没有那个值 —— 这就是先过 JSON 剪 null 的原因）。
+    #[test]
+    fn config_round_trips_through_toml_for_child_inheritance() {
+        let mut config = Config::default();
+        config.model = "demo-1".to_string();
+        config.memory = false;
+        config.timeout_seconds = 600.0;
+        config.max_retries = 3;
+        config.compaction = Some(CompactionConfig::default());
+        config
+            .tools
+            .insert("task".to_string(), toml::Value::Table(toml::Table::new()));
+
+        let table = config.to_table().expect("该能转成 TOML");
+        let text = toml::to_string(&toml::Value::Table(table.clone())).expect("该能写成文本");
+        let back: Config = toml::from_str(&text).expect("该能读回来");
+
+        assert_eq!(back.model, "demo-1");
+        assert!(!back.memory);
+        assert_eq!(back.timeout_seconds, 600.0);
+        assert_eq!(back.max_retries, 3);
+        assert!(back.compaction.is_some(), "Some 该原样写出去");
+        assert!(back.tools.contains_key("task"));
+        // 运行时字段不进文件（否则子进程会被父的存储路径带跑）
+        assert!(!text.contains("config_file"), "{text}");
+        assert!(!text.contains("system_prompt"), "{text}");
+    }
 
     /// 数据根目录：`PIE_HOME`（非空）→ `<cwd>/.pie`（存在才算）→ `<home>/.pie`。
     ///

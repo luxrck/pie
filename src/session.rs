@@ -1199,6 +1199,7 @@ impl Session {
             self.config.storage.clone(),
             self.state.clone(),
         )
+        .with_config(self.config.clone())
         .with_transcript(self.transcript_for_tools())
         .in_session_opt(self.durable.then_some(self.path.as_path()))
         .with_session(self.view())
@@ -2037,6 +2038,7 @@ impl Session {
                                 self.config.storage.clone(),
                                 self.state.clone(),
                             )
+                            .with_config(self.config.clone())
                             .with_transcript(self.transcript_for_tools())
                             .in_session_opt(self.durable.then_some(self.path.as_path()))
                             .with_session(view)
@@ -3316,6 +3318,7 @@ impl Session {
                 self.config.storage.clone(),
                 self.state.clone(),
             )
+            .with_config(self.config.clone())
             .with_session(self.view())
             .with_actions(self.actions.clone())
             .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(

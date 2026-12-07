@@ -512,6 +512,9 @@ pub struct Ctx {
     pub cancel: Option<crate::cancel::Cancel>,
     /// 数据目录（bash 全文落盘要用；默认从 `PIE_HOME` 解析）。
     pub storage: crate::config::Storage,
+    /// 本会话的**生效配置**（`Arc` 省克隆）：`task spawn` 要把它交给子 agent（继承），
+    /// 子 agent 的 frontmatter 再在上面做覆盖。`None` = 没有会话语境（单测）。
+    pub config: Option<Arc<crate::config::Config>>,
     /// 本会话的**会话文件**路径（活的 `session.jsonl`，每事件落盘）；临时会话 / 还没写过消息 → `None`。
     /// `repl` 把它交给解释器（`PIE_TRANSCRIPT`），于是 `history()` 能把历史当数据查。
     pub transcript: Option<PathBuf>,
@@ -642,6 +645,7 @@ impl Default for Ctx {
         Self {
             cancel: None,
             storage: crate::config::Storage::default(),
+            config: None,
             transcript: None,
             state: Arc::new(SessionState::default()),
             name: String::new(),
@@ -664,6 +668,7 @@ impl Ctx {
         Self {
             cancel: Some(cancel),
             storage,
+            config: None,
             transcript: None,
             state,
             name: String::new(),
@@ -674,6 +679,12 @@ impl Ctx {
             depth: 0,
             epoch: Arc::new(EpochControl::default()),
         }
+    }
+
+    /// 带上**生效配置**（`Session` 分发时调）：子 agent 靠它继承父的配置。
+    pub fn with_config(mut self, config: crate::config::Config) -> Self {
+        self.config = Some(Arc::new(config));
+        self
     }
 
     /// 带上会话投影（`Session` 分发时调）。

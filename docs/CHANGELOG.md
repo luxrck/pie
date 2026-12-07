@@ -2,6 +2,137 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-07（`task`：入参拆成 Action/Mode 枚举 + 内部 TaskOp）
+
+工具的**入参**必须是一个平铺对象（`action` + 所有动作参数的并集）——那是模型侧最好用的 schema，
+不能改成 `#[serde(tag)]` 的 `oneOf`（`docs/tool-contract.md §9`：我们支持的 keyword 里没有 `oneOf`，
+而且六个变体里有四个带 `text`/`id`，模型选变体比选字段更容易错）。
+
+但**业务代码**不该在那堆 `Option` 里自己拼。于是两层：
+
+- `Task`（平铺，出 schema、做反序列化）：`action: Action`（六个值）、`mode: Option<Mode>`（两个值）；
+- `TaskOp`（内部 enum，`TryFrom<Task>` 校验「形状 + 必填」后得到）：`Spawn(Spawn)` / `List` /
+  `Status{id}` / `Send{id,text}` / `Wait{id?,secs}` / `Cancel{id}`。
+- `Tool::call` 对 `TaskOp` 做**穷尽 match**，`未知 action` 那条运行时分支消失；
+  `spawn` / `send` / `status` / `cancel` 各自收自己的参数，不再从 `Task` 里捞 `Option`。
+
+顺带：`Action` 的六个说明写在**类型文档**上（而不是每个变体的文档）——schemars 见到变体文档就会
+生成 `oneOf: [{const: "spawn", …}]`，而我们要的是 `{"type":"string","enum":[…]}`。
+
+## 2026-12-07（`/task` 能带旋钮；默认名改成 `<agent>-<hash>`）
+
+**TUI 手动派活**：`/task <文本>` 现在支持开头连续的 `key=value`（`agent=` / `tools=` / `name=` /
+`mode=`），剩下的整行是任务描述 —— 于是能在 TUI 里直接派“用 `case-fixer` 这个角色”的活，
+以前只能让模型去调 `task` 工具。解析只吃**开头**、只认白名单 key（**只有 `agent` / `tools` / `name` / `mode`**）；
+正文里的 `=` 不会被吃掉。打错的旋钮（`per=8` 是域命令的参数、不是 `/task` 的）留在正文里，
+但会弹一条 toast —— 悄悄塞进 prompt 是最难查的一类。
+
+**默认名**：`task-<序号>` → **`<agent 或 task>-<prompt 的 hash 前 8 位>`**。同一个 prompt 重跑
+得到同一个名字 → 走“同名重建 = 归档旧会话”，不再堆出 `task-17` 这种看不出干什么的名字；
+只有撞上**活着的**同名才加 `-2`。
+
+顺带把「解析 agent 定义 + 拼 system prompt/配置 + 定名字」抽成 `manual_spawn`：工具的 `spawn`
+与 TUI 的 `/task` 走**同一条**路（以前 TUI 那条什么都设不了）。
+
+## 2026-12-07（`config.toml` 改成**覆盖式**加载）
+
+以前是“先找到先用”：`<ws>/.pie/config.toml` 一旦存在，`~/.pie/config.toml` **整份被忽略** ——
+于是「全局配好端点 / 仓库里只改 model」做不到，仓库里那份必须写全。
+
+现在：`<全局根>/config.toml` 打底 → `<作用域根>/config.toml` 盖上去（`Storage::config_layers()`）：
+
+- **同一个 key 后层赢**；
+- **嵌套表递归合并**（仓库里写 `[compaction] auto = false`，`soft_ratio` 仍沿用全局）；
+- 数组整体替换（数组的“合并”语义没法通用）；
+- `-c`（文件或目录）是**显式指定**，仍只读那一个（不合并）—— 显式就不该猜；
+- 回写落点 `config.config_file` = **最后一层**；一层都没有 → `<全局根>/config.toml`（`pie setup` 建它）。
+
+其余（`memory.md` / `-s` / `-r`）仍是“先找到先用”。测试：`config_layers_overlay_global_then_scope`。
+
+## 2026-12-07（`task`：同名重建时归档旧会话）
+
+`name` 可以复用（重跑一个失败的是常见用法），但 `-s <目录>` 的语义是“已存在就**载入**”——
+于是新那条 subagent 会**接着旧那条的历史**说下去：上下文污染、白花 token，`wait` 甚至在它
+还没答复时读到**旧答复**。
+
+改法：spawn 时如果同名目录已存在（且租约没被持 → 上一条确实结束了），先把它挪到
+`<children>/.prev/<名字>-<本地戳>/`，再建新的。挪不动就**失败**（继续等于悄悄接上旧历史）。
+归档目录不会出现在 `list`（`scan` 要 `session.jsonl`），但 `read` / `pie -s` 都能打开；
+回执里会写一句“上一个同名 task 的会话已归档 → …”。
+
+## 2026-12-07（`task`：角色定义 `agent=` —— per-subagent 的 system prompt + 配置覆盖）
+
+起因：`SpawnReq` 一直没有 **per-subagent 的角色入口** —— 想给某一条子 agent 一句“你是修复者，
+只读证据、不许改阈值”，只能塞进那条 prompt（属 user 消息，而且和任务描述混在一起）。
+
+做法照 pi（`examples/extensions/subagent/`）：**agent 定义 = markdown（frontmatter + 正文）**，
+住 `<作用域根>/agents/`（优先）→ `<全局根>/agents/`（兜底）；`task spawn` 多一个 `agent=<名字>`。
+
+**配置：默认继承父会话，frontmatter 只放差异。**
+
+子 agent 继承的是父的**生效配置**（含 `-m` / `-t` / `--no-memory` 这些 CLI 覆盖，不只是配置文件），
+做法是父把自己那份序列化成 TOML、叠上 frontmatter、写进 `<子会话>/config.toml`（0600），
+子进程用 `-c <文件>` 读。所以 frontmatter 能写**任意合法配置键**（`timeout_seconds` /
+`max_retries` / `compaction.auto` / `tools.task._max_workers`…），`memory` / `compaction` 只是例子。
+
+| 定义里 | 变成 |
+| --- | --- |
+| 正文 | `<子会话>/agent-system.md`（0600）→ `--append-system-prompt <文件>` |
+| `tools` | `--tools`（**不是**配置键，是这个子 agent 的工具装载表；调用方显式给就听调用方的） |
+| 其它每个键 | 配置覆盖 → 合并进 `<子会话>/config.toml` → `-c <文件>` |
+
+四条拍板：
+
+1. **append 不是 replace**：子 agent 仍看到它自己那套 `SYSTEM.md`/`AGENTS.md`（域知识、红线），
+   角色只是叠在上面。要整份替换靠 CLI 的 `--system-prompt`，工具里不开这个口子
+   （一不小心就把域红线删了）。
+2. **frontmatter 就是 TOML**（2026-12-07 定）：与 `config.toml` 同一套语言、值有类型、嵌套表
+   与点号键原生支持 —— 于是那一版手写解析器（`key: value`、裸字符串兜底、YAML `yes/no` 拒绝）
+   整块删掉。**类型 = 文件名主干**（写 `name` 反而制造两处真相 → 忽略 + 告警）；保留键只剩
+   `description`（可选，写错名字时用来列可选项）/ `tools`（只能字符串或数组；要配
+   `[tools.<name>]` 写 `[config.tools.<name>]`，`[config]` 是显式覆盖表）。
+3. **写错的键不会静默失效**：合并后先反序列化一次（类型错 → `spawn` 直接失败），
+   再跟“反序列化回去的生效配置”比对，对不上的键告警（`Config` 没有 `deny_unknown_fields`）。
+4. `memory` / `compaction` 同时给 CLI 开关：`--memory` / `--no-memory`、`--compaction` / `--no-compaction`
+   （它们改的是**父自己**的配置，所以子孙自然继承）。
+
+顺带：`frontmatter` 用**手写的最小解析**（`key: value` + `[a, b]` / `a, b`），不引 YAML 依赖 ——
+未知键只告警不失败（一个文件的笔误不该让整个工具加载不上）。
+
+## 2026-12-06（`task`：worker pool + `wait` 不给 id = 等任意一条）
+
+起因：要把「一个会话里管很多条 subagent」做成能用的形态（数据生产：一条 case 一个 worker）。
+两个能力缺一不可 —— 一个调度的旋钮、一个收结果的旋钮。
+
+**① 池子上限 `[tools.task] _max_workers`（默认 8）：满了排队，不失败。**
+
+判据是**代价不对称**：排队的代价是时间（而且能 `cancel`），失败的代价是**一个模型回合**去
+参悟“我是不是该重试”。资源保护不该变成 prompt 里的调度逻辑。代价是排队项**只在内存里**
+（不建目录、不花 token、父重启就没了）—— 写进账本会留下一个只有半个 `custom{runtime}` 的目录，
+`scan()` 会把它当 ended/成功，列表从此骗人。
+
+- `pump()`（一条跑完 / `cancel` / `spawn` 之后各一次）按入队序号 FIFO 起下一条；
+- 句柄新增 `order`（别用 id 字典序：`task-10` < `task-9`）/ `pending`；`State` 新增 `Queued`；
+- **排队句柄 `pid = 0`** → `cancel` / `cancel_all` 里必须先判 0 再 `killpg`
+  （`killpg(0, …)` 杀的是**自己所在的进程组**，一次能把 pie 带走）；
+- `Tasks.starting` 计数：`spawn` 到 `insert` 之间那一小段也要算槽位，否则两次并发 `pump` 会超卖；
+- ⚠ 第一版把 `Queued` 也算进 `busy()` → 解除一条后 `busy` 仍等于上限，队列**永远动不了**（测试抓住）。
+
+**② `wait` 不给 `id` = 等任意一条先到下一步**（`once` = 退出；`resident` = 答一轮）。
+
+串行 `wait <id>` 会让**最慢的那条决定节奏**；按波 spawn 又浪费槽位。实现是拍基线 +
+轮询比较（常驻 agent 的“最新回答”按 `session.jsonl` mtime 缓存，不每 50ms 读整份）。
+开局没见过的 id 一旦 `done` 就算“我等的时候跑完的”，排队的起来了又完了也不会漏。
+
+顺带：`list` 首行给池子（一次 `collect` 喂两个消费者，扫两遍会自相矛盾），
+`spawn`/`wait` 的返回都带上 `池子：N/M 在跑 · K 排队`；TUI 状态栏显示 `N running · M queued`；
+TUI 的 `/task <prompt>` 改走同一条 `enqueue()`（否则“上限”是假的）。
+
+验证：新增 5 条（排队不失败 / 让出槽位自动起 / 排队中的 `wait id` 跟到底 / `wait` 任意一条 /
+空池报错）；`cargo test --lib` 599 全绿。顺手把一个**本来就偶发**的用例
+（`a_held_lease_means_the_task_is_still_running`：同进程 fork 期间子进程短暂持有那份 OFD 的锁，
+HEAD 上并行跑约 1/3 失败）从“立刻断言”改成轮询 1s。
+
 ## 2026-12-05（六）（重做数据根：作用域根（写）+ 全局根（兜底），会话跟项目走）
 
 上一版把“`<cwd>/.pie` 存在即数据根”收紧成“必须有 config.toml/extensions”——**方向反了**。

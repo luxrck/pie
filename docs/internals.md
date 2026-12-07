@@ -244,9 +244,13 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   - **作用域根** = 写落点 + 第一查找顺位（`config::scope_dir`）：`PIE_HOME` 给了 → 单根；
     cwd 在 workspace（项目根）里 → **`<ws>/.pie`**（没有就建，**不看 cwd**）；否则 `<cwd>/.pie`
     **存在**才用；否则 → 全局根。所以仓库任一子目录跑 pie 都是同一份历史、同一块黑板。
-  - **查找一律“先找到先用”**（不合并），顺序 = `Storage::lookup_roots()`（作用域根 → 全局根）：
-    `config.toml` / `memory.md` 取第一个存在的；`-s <纯名字>`、`-r` 也是这个顺序（都没有才新建，
-    且建在**作用域根**）；`extensions/` 是**两处都扫、同名以作用域根为准**。
+  - **`config.toml` 是覆盖式**：`Storage::config_layers()` = `[<全局根>/config.toml, <作用域根>/config.toml]`
+    （只含存在的），`Config::load_overlay` 依次深合并 —— **同一个 key 后层赢**，嵌套表递归合并，
+    数组整体替换（所以「全局配端点、仓库只改 model」成立）。`-c` 是显式指定，只读那一个（不合并）。
+    回写落点（`config.config_file`）= 最后一层；一层都没有 → `<全局根>/config.toml`。
+  - **其余仍是“先找到先用”**（不合并），顺序 = `Storage::lookup_roots()`（作用域根 → 全局根）：
+    `memory.md` 取第一个存在的；`-s <纯名字>`、`-r` 也是这个顺序（都没有才新建，且建在**作用域根**）；
+    `extensions/` 是**两处都扫、同名以作用域根为准**。
   - `workspace` 是 `Config` 算的（`project_root_markers` 默认 `.git`，或 `-w` 显式），而配置本身要
     先知道存储位置 → `Storage::from_env` 先用默认 markers 猜一次，`Config` 定了 workspace 再
     `resync_scope` 纠正（`/cd` **不**纠正：切目录不搬历史/黑板）。
