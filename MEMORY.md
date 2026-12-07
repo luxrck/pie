@@ -68,8 +68,14 @@
   一条跑完/被 cancel 时 `pump()` 按入队序号 FIFO 起下一条；`resident` **也占槽位**。
   ⚠ 池子是**每个 agent 进程一份**（`Tasks` 住 `SessionState`），账本却是整棵树一个 `children/` —— 子 agent 的 fan-out 不受父的上限约束，但 `/task` 看得到别人的 task。
   ⚠ 排队句柄 `pid = 0`，**任何 `killpg(pid)` 前必须判 0**（`killpg(0, …)` 杀自己这一组）。
-  TUI 的 `/task [key=value …] <文本>` 与工具 `spawn` 走**同一条** `manual_spawn()`（解析 agent 定义 +
+  TUI 的 `/task [key=value …] <文本>` 与工具 `spawn` 走**同一条** `spawn()`（解析 agent 定义 +
   拼 system/配置 + 定名字），只差“拿不拿得到父会话的 Config”（TUI 给 None）。
+  **一份参数（2026-12-08）**：`Spawn` 是**唯一**的 spawn 参数（owned，`system`/`config` 是
+  `spawn()` 填的派生字段）——以前那三份 `Spawn` / `SpawnReq<'a>` / `Pending` 已删；
+  `Handle.pending` 就存这一份。加旋钮只需改 `Spawn`（构造点只有 `TryFrom<Task>` 和 TUI 两处）。
+  **模块**（2026-12-08 从单文件 `task.rs` 拆开，对外路径不变）：`task/mod.rs`（schema + `impl Tool`）/
+  `pool.rs`（句柄与调度：`enqueue` 有槽就起、满了排队；`pump`）/ `spawn.rs`（参数与进程：`Spawn`、
+  `child_config`、`launch`）/ `scan.rs`（只读磁盘）/ `render.rs`（排版）/ `ops.rs`（六个动作）/ `agents.rs`（角色定义）。
   旋钮只吃**开头连续**的 `agent=` / `tools=` / `name=` / `mode=`（就这四个；`per=` 之类是
   **域命令**的参数、不是 `/task` 的）—— 认出来但不接受的 token 留在正文里 + 弹 toast。
   **默认名 = `<agent 或 task>-<prompt hash 前 8 位>`**（不再是 `task-1`）：同 prompt 重跑 = 同名重建
@@ -191,6 +197,10 @@
 - 按字节切字符串前先退到字符边界（`floor_char_boundary`），否则中文 panic 崩整屏、会话都落不了盘。
 - 测试改进程级 env 一律走 `config::set_env` / `config::unset_env`（2024 edition 起直接调是 `unsafe`，编译不过）；
   目录隔离用 `Config { storage: Storage::at(临时目录), .. }`，别用 `PIE_HOME` 抢进程级状态。
+- **进程级状态（env / cwd）只有一把测试锁 `config::ENV_LOCK`**（`cwd_guard()` 就是它）：
+  `cwd` 与 `env` 都是进程级的，用两把锁必然出现「A 持 env 等 cwd、B 持 cwd 等 env」→ **整个测试二进制挂死**
+  （`cargo test --lib` 偶发卡几分钟、没有任何输出，`sample` 一看十几个线程全在 `__psynch_mutexwait`）。
+  ⚠ 同一个用例**只能取一次**（取了两次 = 自己等自己）。
 - 修测试时警惕两类**假失败**：并行 spawn 偶发 `[exit=137]` / `killed_shell_is_a_failure` 报
   `getcwd: cannot access parent directories`（根因：有 4 处测试 `std::env::set_current_dir` 改进程级
   cwd，并行的 spawn 用例会继承到已被删的目录 → 单跑必过、重跑多半绿）、`log` 的进程级 sink 被

@@ -2,6 +2,66 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-08（`task`：拆目录、spawn 参数收成一份、修测试的 ABBA 死锁）
+
+三件独立的整理 + 一个真 bug，**行为零变化**（43 条 task 用例 / 616 条 lib 用例全程绿）。
+
+### ① `src/tools/hub/task.rs`（3623 行）→ `src/tools/hub/task/`
+
+按“派 / 盯 / 排版 / 收结果”切：
+
+| 文件 | 管什么 |
+| --- | --- |
+| `mod.rs` | 模块文档 + `Task` / `Action` / `Mode` / `TaskOp` + `impl Tool` |
+| `pool.rs` | 句柄与调度：`State` / `Handle` / `Tasks` / `enqueue` / `pump` / `start_queued` |
+| `spawn.rs` | 参数与进程：`Spawn` / `child_config` / `launch`（argv、落文件、watcher） |
+| `scan.rs` | 只读磁盘：`scan` / 判活（租约） / `last_assistant` / `marks` |
+| `render.rs` | 排版：`snapshot_rows` / `rows_json` / `detail` / `render_view` |
+| `ops.rs` | 六个动作：`list` / `status` / `send` / `wait` / `cancel` |
+| `tests.rs` | 原来那 43 条用例 |
+
+**对外路径不变**：`mod.rs` 用 `pub(crate) use …::*` 把子模块平铺回 `task`，`tui/app.rs` 一行没改。
+`agent_def.rs` 改名 `agents.rs`（模块 `task::agents`，与 `<作用域根>/agents/` 对齐）——它在线上就叫那个
+目录，“agent 定义”这个说法是中文文档里的，不是文件名的职责。
+
+### ② spawn 的参数只剩一份：`Spawn`
+
+同一个 8 字段以前拄了三遍：`Spawn`（校验过的入参）、`SpawnReq<'a>`（借用版，省 clone）、`Pending`
+（排队时又拄一遍，必须 owned）。判据很简单 —— **排队项必须 owned**（要活过调用、住进 `Handle`），
+那就以 owned 的这份为准：
+
+- `Spawn` 加两个**派生字段** `system` / `config`（都由 `agent` 定义算出来，调用方给 `None`）；
+- 删 `SpawnReq` / `Pending`，`Handle.pending: Option<Spawn>`；
+- `manual_spawn` + 那个 `async fn spawn` 壳 → **一个** `spawn(storage, config, tasks, children, spec)`，
+  工具（`TaskOp::Spawn`）与 TUI（`/task`）共用；
+- `spawn_now` 并回 `enqueue`（它唯一的调用方）：那 30 行用一个**立即执行的闭包**包住，好让
+  `starting` 的 `fetch_sub` 只有一处 —— 内联后散成三处的话，漏一个就是“槽位永久占着，队列再也不动”；
+- `enqueue` / `launch` 的 `max_workers` / `mode` 参数消失（读 `spec` 里的）。
+
+净效果：加一个 spawn 旋钮从**四处变一处**（`Spawn` + 两个构造点）。
+
+### ③ TOML 表工具只留一份
+
+`config.rs` 本来就有覆盖式加载用的 `merge_tables`，`task/spawn.rs` 又写了一份同语义的 `merge`。
+现在 `merge_tables` 提成 `pub(crate)`（吃 `&Table`，免得调用方为了它 clone），`leaf_paths` /
+`value_at`（原 `lookup`，避开已有的 `lookup_roots`）一起搬过去 —— “合并 + 逐个比对拓写错的键”
+这一套只在一处。`launch` 里“写 `0600` 文件 + 传 `flag <path>`”的两段合成了 `pass_secret_file`
+（`config.toml` / `agent-system.md`），`0600` 只写一遍。
+
+### ④ 顺带修了 `cargo test --lib` 偶发卡死（**不是慢，是死锁**）
+
+现象：跑几次就整个测试二进制挂住、没有任何输出，手动杀掉后重跑又绿。`sample` 一看十几个
+用例线程全在 `__psynch_mutexwait`：
+
+- 根因是两把**进程级**锁取了相反顺序：`prompt_files_…_then_cwd` 是 `cwd_guard()` → `ENV_LOCK`，
+  `scope_root_…_existing_cwd_pie` 是 `ENV_LOCK` → `cwd_guard()` → ABBA 互等，其余 env 类用例全在后面排队；
+- 修法：`cwd` 与 `env` 都是进程级状态，**合成一把锁**（结构上不可能 ABBA），5 个同时取两把的用例
+  去掉多余那次；代价只是这两类用例串行跑（测试里几乎不计）；
+- 同一类隐患一起收：task 测试里阻塞的 `File::lock()` → `try_lock` + 有界重试（拿不到就报错，不挂）；
+  唯一一个没给上限的 `wait` 补上 `timeout_seconds`。
+
+验证：`cargo check --all-targets` / `cargo fmt --check` 干净；`cargo test --lib` 616 passed，修完连跑 10 次无卡死。
+
 ## 2026-12-07（`task`：入参拆成 Action/Mode 枚举 + 内部 TaskOp）
 
 工具的**入参**必须是一个平铺对象（`action` + 所有动作参数的并集）——那是模型侧最好用的 schema，
