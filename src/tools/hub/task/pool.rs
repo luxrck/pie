@@ -176,9 +176,56 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     let max = tasks.max(spawn.max_workers);
     if tasks.busy() < max {
         // **先占位再起**：工具是并发执行的（`parallel_tools` 默认开），同一批里两条 `spawn`
-        // 会同时读到“还有位置”，两个都起就超卖了。`starting` 就是这个窗口里的占位。
+        // 会同时读到“还有位置”，两个都起就超卖了。`starting` 就是这个窗口里的占位，
+        // 包含下面所有提前返回的路径 —— 漏一处就会“槽位永久占着”，队列再也不动。
         tasks.starting.fetch_add(1, Ordering::Relaxed);
-        return spawn_now(&name, &spawn, tasks, children);
+        let started = (|| {
+            let dir = children.join(&name);
+            if alive(&dir) {
+                return Err(format!(
+                    "{} 已经有一个活着的进程（.running 被持有）：换个 name",
+                    dir.display()
+                ));
+            }
+            // 同名意味着“重建这个 worker”：上一条已结束的会话要挪走，否则新那条会载入它的历史。
+            let archived = archive_previous(&dir, children)?;
+            let state = Arc::new(Mutex::new(State::Queued));
+            let ended = Arc::new(Mutex::new(None));
+            let pid = launch(
+                &name,
+                &dir,
+                &spawn,
+                Arc::clone(&state),
+                Arc::clone(&ended),
+                tasks,
+                children,
+            )?;
+            tasks.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                name.clone(),
+                Handle {
+                    id: name.clone(),
+                    session_dir: dir.clone(),
+                    pid,
+                    started: Instant::now(),
+                    order: tasks.next_order(),
+                    pending: None,
+                    mode: spawn.mode.clone(),
+                    what: spawn.text.clone(),
+                    ended,
+                    state,
+                },
+            );
+            let mut message = started_message(&name, pid, &spawn.mode, &dir, tasks);
+            if let Some(path) = archived {
+                message.push_str(&format!(
+                    "\n（上一个同名 task 的会话已归档 → {}）",
+                    path.display()
+                ));
+            }
+            Ok(message)
+        })();
+        tasks.starting.fetch_sub(1, Ordering::Relaxed);
+        return started;
     }
     // 满了 → 排队。**不建目录、不花钱**：写进账本会留下半个 runtime 记录，列表就开始骗人。
     let id = name;

@@ -1,14 +1,13 @@
 //! 真起一条子进程：定名字（撞名就归档旧会话）、拼 argv、落 `config.toml` / `agent-system.md`、
 //! 后台读它的 stdout/stderr。
 //!
-//! 这里**不碰 `tasks.map` 的语义**：「立刻起」（[`spawn_now`]）与「从队列里起」
-//! （[`super::pool::start_queued`]）共用 [`launch`] 这一段。
+//! [`launch`] 只管**进程**（建目录、argv、watcher），**句柄**由调用方维护：`pool::enqueue`
+//! 的「立刻起」与 `pool::start_queued` 的「从队列里起」共用这一段。
 
 use super::*;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -126,15 +125,15 @@ fn child_config(
         Some(cfg) => cfg.to_table()?,
         None => toml::Table::new(),
     };
-    merge(&mut table, patch);
+    crate::config::merge_tables(&mut table, patch);
     // ① 类型/结构校验：反序列化不过就是作者写错了
     let cfg: crate::config::Config = toml::Value::Table(table.clone())
         .try_into()
         .map_err(|e| format!("agent 定义的配置覆盖不合法：{e}"))?;
     // ② 有没有被静默忽略的键
     let effective = cfg.to_table().unwrap_or_default();
-    for path in leaf_paths(patch) {
-        if lookup(&effective, &path).is_none() {
+    for path in crate::config::leaf_paths(patch) {
+        if crate::config::value_at(&effective, &path).is_none() {
             crate::log::warn(format!(
                 "agent 定义里的 `{}` 不是可配置项（会被忽略）",
                 path.join(".")
@@ -144,44 +143,6 @@ fn child_config(
     toml::to_string(&toml::Value::Table(table))
         .map(Some)
         .map_err(|e| format!("配置转 TOML 文本失败：{e}"))
-}
-
-/// 深合并（表递归，其余覆盖）。
-fn merge(base: &mut toml::Table, patch: &toml::Table) {
-    for (key, value) in patch {
-        match (base.get_mut(key), value) {
-            (Some(toml::Value::Table(target)), toml::Value::Table(source)) => merge(target, source),
-            _ => {
-                base.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
-
-/// 所有叶子路径（`[compaction] auto = false` → `["compaction", "auto"]`）。
-fn leaf_paths(table: &toml::Table) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    for (key, value) in table {
-        match value {
-            toml::Value::Table(inner) if !inner.is_empty() => {
-                for mut path in leaf_paths(inner) {
-                    path.insert(0, key.clone());
-                    out.push(path);
-                }
-            }
-            _ => out.push(vec![key.clone()]),
-        }
-    }
-    out
-}
-
-fn lookup<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'a toml::Value> {
-    let (head, rest) = path.split_first()?;
-    let value = table.get(head)?;
-    if rest.is_empty() {
-        return Some(value);
-    }
-    value.as_table().and_then(|t| lookup(t, rest))
 }
 
 /// 名字定下来：显式给的照用；自动名跳过**已存在的目录**与**已占用的名字**（含排队项）。
@@ -235,7 +196,7 @@ pub(crate) fn default_name(prompt: &str, agent: Option<&str>) -> String {
 ///
 /// 挪到 `<children>/.prev/<名字>-<戳>/`：可查（`read` / `pie -s` 都能打开），而且
 /// `scan()` 不会把它当任务（那个目录里没有 `session.jsonl`）。
-fn archive_previous(dir: &Path, children: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn archive_previous(dir: &Path, children: &Path) -> Result<Option<PathBuf>, String> {
     if !dir.exists() {
         return Ok(None);
     }
@@ -265,14 +226,28 @@ fn archive_previous(dir: &Path, children: &Path) -> Result<Option<PathBuf>, Stri
     Ok(Some(target))
 }
 
-/// 写一个只给子进程看的文件（`0600`：里面是它的 system prompt，不该被别的用户读到）。
-fn write_secret(path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)?;
+/// 把一个只给子进程看的文件（`0600`）落盘，再把它的**路径**作为 `flag <path>` 交给子进程。
+///
+/// 为什么走文件而不是 argv：一长段多行文本（配置 / system prompt）走 argv 不如走文件稳，
+/// 也让人能 `read` 到“这个子 agent 到底被告知了什么”。落点是子会话目录，跟着它会话一起归档。
+/// （`0600`：里面是它的 system prompt，不该被别的用户读到。）
+fn pass_secret_file(
+    cmd: &mut tokio::process::Command,
+    path: &Path,
+    text: Option<&str>,
+    flag: &str,
+) -> Result<(), String> {
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return Ok(());
+    };
+    std::fs::write(path, text).map_err(|e| format!("写不进 {}：{e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("写不进 {}：{e}", path.display()))?;
     }
+    cmd.arg(flag).arg(path);
     Ok(())
 }
 
@@ -326,22 +301,19 @@ pub(crate) fn launch(
     }
     // 子进程配置：**继承父的生效配置**（+ agent 定义的覆盖），落成它自己的 `config.toml`，
     // 用 `-c <文件>` 交给它（数据目录仍按环境解析，不受影响）。
-    if let Some(text) = spec.config.as_deref().filter(|t| !t.trim().is_empty()) {
-        let path = dir.join("config.toml");
-        if let Err(e) = write_secret(&path, text) {
-            return Err(format!("写不进 {}：{e}", path.display()));
-        }
-        cmd.arg("-c").arg(&path);
-    }
-    // 追加的 system prompt：落成文件再传（一长段多行文本走 argv 不如走文件稳，
-    // 也让人能 `read` 到“这个子 agent 到底被告知了什么”）。落点是子会话目录，跟着它会话一起归档。
-    if let Some(system) = spec.system.as_deref().filter(|s| !s.trim().is_empty()) {
-        let path = dir.join("agent-system.md");
-        if let Err(e) = write_secret(&path, system) {
-            return Err(format!("写不进 {}：{e}", path.display()));
-        }
-        cmd.arg("--append-system-prompt").arg(&path);
-    }
+    pass_secret_file(
+        &mut cmd,
+        &dir.join("config.toml"),
+        spec.config.as_deref(),
+        "-c",
+    )?;
+    // 追加的 system prompt（`agent` 定义的正文）：落成文件再传。
+    pass_secret_file(
+        &mut cmd,
+        &dir.join("agent-system.md"),
+        spec.system.as_deref(),
+        "--append-system-prompt",
+    )?;
     // 独立进程组：`cancel` 用 `killpg` 一次收掉孙进程。
     // ⚠ **不能用 `tools::grouped`**：它带 `dup2(1, 2)`（把 stderr 并进 stdout，那是给 bash 用的），
     // 而这里要的是干净的 stdout —— `--mode json` 只该有一行 JSON，混进错误信息就没法解析。
@@ -402,66 +374,6 @@ pub(crate) fn launch(
 
     let _ = id;
     Ok(pid)
-}
-
-/// 立刻起（不排队）：名字已定好，这里只做「确实能起」的检查。
-pub(crate) fn spawn_now(
-    name: &str,
-    spec: &Spawn,
-    tasks: &Arc<Tasks>,
-    children: &Path,
-) -> Result<String, String> {
-    let dir = children.join(name);
-    if alive(&dir) {
-        return Err(format!(
-            "{} 已经有一个活着的进程（.running 被持有）：换个 name",
-            dir.display()
-        ));
-    }
-    // 同名意味着“重建这个 worker”：上一条已结束的会话要挪走，否则新那条会载入它的历史。
-    let archived = archive_previous(&dir, children)?;
-    let state = Arc::new(Mutex::new(State::Queued));
-    let ended = Arc::new(Mutex::new(None));
-    // `starting` 由**调用方**（`enqueue`）在检查槽位之前占好位，这里只负责在结束时还回去
-    let pid = match launch(
-        name,
-        &dir,
-        spec,
-        Arc::clone(&state),
-        Arc::clone(&ended),
-        tasks,
-        children,
-    ) {
-        Ok(pid) => pid,
-        Err(e) => {
-            tasks.starting.fetch_sub(1, Ordering::Relaxed);
-            return Err(e);
-        }
-    };
-    tasks.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        name.to_string(),
-        Handle {
-            id: name.to_string(),
-            session_dir: dir.clone(),
-            pid,
-            started: Instant::now(),
-            order: tasks.next_order(),
-            pending: None,
-            mode: spec.mode.clone(),
-            what: spec.text.clone(),
-            ended,
-            state,
-        },
-    );
-    tasks.starting.fetch_sub(1, Ordering::Relaxed);
-    let mut message = started_message(name, pid, &spec.mode, &dir, tasks);
-    if let Some(path) = archived {
-        message.push_str(&format!(
-            "\n（上一个同名 task 的会话已归档 → {}）",
-            path.display()
-        ));
-    }
-    Ok(message)
 }
 
 pub(crate) fn started_message(id: &str, pid: u32, mode: &str, dir: &Path, tasks: &Tasks) -> String {

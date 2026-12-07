@@ -1655,7 +1655,7 @@ impl Config {
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
             // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），否则会被静默忽略
             migrate_legacy_files(&mut raw);
-            merge_tables(&mut merged, raw);
+            merge_tables(&mut merged, &raw);
         }
         toml::Value::Table(merged)
             .try_into()
@@ -2213,17 +2213,48 @@ where
 ///
 /// 表格整体替换会让「全局写 `[compaction]` 的默认值、仓库里只关掉 `auto`」变不可能 ——
 /// 所以表要递归，数组不递归（数组的“合并”语义没法通用）。
-fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+/// `agent` 定义的 frontmatter 也叠在这一份（`task::spawn::child_config`），语义只写在这里。
+pub(crate) fn merge_tables(base: &mut toml::Table, over: &toml::Table) {
     for (key, value) in over {
-        match (base.get_mut(&key), value) {
+        match (base.get_mut(key), value) {
             (Some(toml::Value::Table(target)), toml::Value::Table(source)) => {
                 merge_tables(target, source);
             }
-            (_, value) => {
-                base.insert(key, value);
+            _ => {
+                base.insert(key.clone(), value.clone());
             }
         }
     }
+}
+
+/// 表里所有叶子路径（`[compaction] auto = false` → `["compaction", "auto"]`）。
+///
+/// 用途：合并完再跟「反序列化回去的生效配置」逐个比对 —— 对不上的键就是写错的名字
+/// （`Config` 没有 `deny_unknown_fields`，一个拼错的键会被静默忽略，那是最难查的一类）。
+pub(crate) fn leaf_paths(table: &toml::Table) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for (key, value) in table {
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => {
+                for mut path in leaf_paths(inner) {
+                    path.insert(0, key.clone());
+                    out.push(path);
+                }
+            }
+            _ => out.push(vec![key.clone()]),
+        }
+    }
+    out
+}
+
+/// 按路径取一个值（`["compaction", "auto"]` → `false`）。
+pub(crate) fn value_at<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'a toml::Value> {
+    let (head, rest) = path.split_first()?;
+    let value = table.get(head)?;
+    if rest.is_empty() {
+        return Some(value);
+    }
+    value.as_table().and_then(|t| value_at(t, rest))
 }
 
 // ---------------------------------------------------------------- system prompt
