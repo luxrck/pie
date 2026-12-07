@@ -1798,17 +1798,23 @@ impl App {
                             );
                             return;
                         }
-                        let spec = crate::tools::hub::task::ManualSpawn {
-                            prompt: prompt.to_string(),
+                        let spec = crate::tools::hub::task::Spawn {
+                            text: prompt.to_string(),
                             agent: knobs.get("agent").cloned(),
                             tools: knobs.get("tools").cloned(),
                             name: knobs.get("name").cloned(),
-                            mode: knobs.get("mode").cloned(),
+                            mode: knobs
+                                .get("mode")
+                                .cloned()
+                                .unwrap_or_else(|| "once".to_string()),
                             workspace: None,
                             pie: None,
                             max_workers: None,
+                            // agent 定义的正文 / 配置覆盖，由 `task::spawn` 去解析填充
+                            system: None,
+                            config: None,
                         };
-                        match crate::tools::hub::task::manual_spawn(
+                        match crate::tools::hub::task::spawn(
                             &self.storage,
                             None, // TUI 拿不到父会话的 Config 引用：子进程自己按环境解析配置
                             &tasks,
@@ -3320,11 +3326,8 @@ mod tests {
     /// 这里只钉「历史没被污染」；那节本身的重拼在 `session::tests` 里钉。
     #[test]
     fn cd_switches_working_dir_and_announces_it() {
-        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
-        // cwd 与 `PIE_HOME` 都是进程级的 → 与其它环境类用例共用锁，收尾原样恢复
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // cwd 与 `PIE_HOME` 都是进程级的 → **同一个进程级锁**（取一次就够）
+        let _cwd = crate::config::cwd_guard();
         let saved_cwd = std::env::current_dir().unwrap();
         let saved_pie = std::env::var_os("PIE_HOME");
         crate::config::unset_env("PIE_HOME");

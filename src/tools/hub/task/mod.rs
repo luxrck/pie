@@ -1,0 +1,296 @@
+//! `task`：派一个 **subagent**（独立的 `pie` 子进程），再用句柄管它。
+//!
+//! 为什么是子进程而不是同进程 fork：隔离（崩了/死循环不影响父）、能 kill、能换 `--tools`
+//! 与 `-w`，而且**不需要给 `Ctx` 塞 Pie 句柄**。代价是递话只能走文件 —— 那正是
+//! `mail` / `Pie::send` 跨进程那条路（`<会话目录>/inbox.jsonl` → 对方的 `drain_inbox_file`）。
+//!
+//! | action | 干什么 |
+//! | --- | --- |
+//! | `spawn` | 起一个 `pie <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
+//! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要（含排队数与池子上限） |
+//! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+//! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
+//! | `wait` | 等它到“下一步”：`once` = 等退出（返回答案 + 用量）；`resident` = 等下一轮回答；**不给 `id` = 等任意一条** |
+//! | `cancel` | 杀掉它的进程组（`killpg`）；还在排队的 = 出队 |
+//!
+//! ## 池子（`[tools.task] _max_workers`，默认 8）
+//!
+//! `spawn` 满了**排队**而不是失败：对调用方（多半是模型）来说，排队的代价是时间（还能取消），
+//! 失败的代价是**一个回合**去参悟“我是不是该重试” —— 资源保护不该变成 prompt 里的调度逻辑。
+//! `wait`（不给 id）+ 池子 = 一个最朴素的 worker pool：`spawn` N 条，然后一条条收。
+//!
+//! ⚠ 排队项**只在内存里**（没建目录、没花过 token）：父进程重启后不会自己起来。这是故意的 ——
+//! 写进账本会留下一个“只有半个 runtime 记录”的目录，`scan()` 会把它当 ended，列表就开始骗人。
+//! ⚠ 池子是**每个 agent 进程各自一份**（`Tasks` 住 `SessionState`）：子 agent 再 fan-out 不受父的
+//! 上限约束。整棵树的账本仍是一个目录（`children/`），所以 `/task` 看得到别人的 task。
+//! ⚠ `resident` 也占槽位（它是活进程），要 `cancel` 才让位。
+//!
+//! 两种生命周期（`mode`）：
+//!
+//! - `once`（默认）：跑完就退出 → `wait` 拿结果。
+//! - `resident`：跑完首轮**不退出**，继续等 `inbox` 消息（`pie --resident`）。谁都能递：
+//!   父 agent 的 `task send` / `mail` / 你在 TUI 里 `/task send` / 外部脚本往
+//!   `<会话目录>/inbox.jsonl` 追加一行。它的**每一轮回答都落在 `session.jsonl`**，
+//!   订阅方用 `/task follow`（或 tail）看；要程序化拿回复就 `send` 后 `wait`（等“下一轮回答”，
+//!   默认 600s）。
+//!
+//! 子进程的会话目录默认在 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状），
+//! 所以那个 task 事后可以 `pie -r <目录>` 接管。
+//!
+//! ⚠ 子进程**不随父进程退出而死**（没有 kill_on_drop）：父被打断时让它跑完、自己落盘更安全。
+//!
+//! ## 这个目录的分工
+//!
+//! 原来是一整份 `task.rs`（3600 行）。现在按“派 / 盯 / 排版 / 收结果”分开，**路径不变**
+//! （外面照旧 `crate::tools::hub::task::…`）：
+//!
+//! | 文件 | 管什么 |
+//! | --- | --- |
+//! | [`pool`] | 句柄表与池子：`State` / `Handle` / [`Tasks`] / `enqueue` / [`pump`] |
+//! | [`spawn`] | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
+//! | [`scan`] | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
+//! | [`render`] | 排版：列表 / 结构化 JSON / `status` 详情 / 模型视图 |
+//! | [`ops`] | 六个动作的实现：`list` / `status` / `send` / `wait` / `cancel` |
+//! | [`agents`] | 角色定义（`<作用域根>/agents/*.md`）的解析与查找 |
+
+mod ops;
+mod pool;
+mod render;
+mod scan;
+mod spawn;
+
+#[cfg(test)]
+mod tests;
+
+pub mod agents;
+
+// 子模块平铺进 `task` 这一个命名空间：外面的 `crate::tools::hub::task::Tasks`（等等）不变，
+// 子模块之间也用不着写长路径。
+pub(crate) use ops::*;
+pub(crate) use pool::*;
+pub(crate) use render::*;
+pub(crate) use scan::*;
+pub(crate) use spawn::*;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
+
+/// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
+const POLL: Duration = Duration::from_millis(50);
+
+/// 列表里任务描述列最多几个字符（`/task` 一行要装下 id / state / time / src）。
+const WHAT_MAX: usize = 48;
+
+/// 常驻 agent 的 `wait` 默认等多久（“等下一轮回答”，不是等进程死）。
+///
+/// 它必须**有界**：一个 idle 的常驻 agent 不会自己动，不限时就会把调用方挂到死。
+const RESIDENT_WAIT_SECS: u64 = 600;
+
+/// 池子上限的默认值（`[tools.task] _max_workers` 可以改）。
+///
+/// 8 这个数的来历：一个 subagent 就是一条模型流 + 一个子进程；再往上加，瓶颈立刻变成网关
+/// 与磁盘（`odata run --parallel 70` 那次白等就是同一类错误）。
+const DEFAULT_MAX_WORKERS: usize = 8;
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Task {
+    /// 要做什么（见 [`Action`]；schema 里是六个值之一）
+    pub action: Action,
+    /// `spawn`：子会话名（决定目录名，默认 `task-<序号>`）
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `spawn`：工具集（`--tools` 同一套说明，如 `"read,edit,bash"`）
+    #[serde(default)]
+    pub tools: Option<String>,
+    /// `spawn`：工作根（`-w`），默认继承父进程
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// `spawn`：agent **类型**（`<作用域根>/agents/<类型>.md`，见 [`super::agents`]）。
+    /// 它的正文会**追加**到子 agent 的 system prompt（`--append-system-prompt`），
+    /// frontmatter 还能覆盖任何配置键（`tools` / `model` / `memory` / `compaction` / …）。
+    /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// `status` / `wait` / `cancel` / `send` 的目标 id。**`wait` 不给 = 等任意一条**
+    /// （哪条先到下一步就返回哪条：配合 `spawn` 的排队就是一个 worker pool）
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 给这个 subagent 的**话**（一段文本，一进一出都用它）：
+    /// - `spawn`：它的**初始任务描述**（变成它自己的第一条 user 消息）；
+    /// - `send`：递给**已经在跑**的会话的下一句话（在下一个 step 边界插进去）。
+    #[serde(default)]
+    pub text: Option<String>,
+    /// `spawn`：生命周期。`once`（默认，跑完退出）/ `resident`（常驻，等 `inbox` 消息，
+    /// **不会自己结束**）；看进度用 `status` / `follow`，停用 `cancel`
+    #[serde(default)]
+    pub mode: Option<Mode>,
+    /// `wait` 的上限（秒）。`once`：**不给 = 一直等**；`resident`：不给 = 等 600s
+    /// （它等的是“下一轮回答”，不是等进程死）。`0` = 用各自的默认值
+    ///（与仓库里 `timeout_seconds` 的全局约定一致：`0` = 不限时；常驻必须有界，例外见上）。
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+    /// 私有参数：`pie` 可执行文件（默认 `current_exe`）
+    #[schemars(skip)]
+    #[serde(default)]
+    pub _pie: Option<String>,
+    /// 私有参数：池子上限（`[tools.task] _max_workers`，默认 8）。满了**排队**，不失败
+    #[schemars(skip)]
+    #[serde(default)]
+    pub _max_workers: Option<usize>,
+}
+
+/// `task` 的六个动作（**唯一拼写来源**）：
+/// - `spawn`：起一个 subagent（立刻返回 id；池子满了排队）
+/// - `list`：手上的 task（首行池子，下面 `id/state/time/src/what`）
+/// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
+/// - `send`：递给运行中的会话一句话（下一个 step 边界生效）
+/// - `wait`：等下一步（不给 id = 等任意一条）
+/// - `cancel`：`killpg` 整个进程组；排队中的 = 出队
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Spawn,
+    List,
+    Status,
+    Send,
+    Wait,
+    Cancel,
+}
+
+/// 生命周期：`once` 跑完退出；`resident` 不退出，等 `inbox` 消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Once,
+    Resident,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Once => "once",
+            Mode::Resident => "resident",
+        }
+    }
+}
+
+/// 一次调用的**意图**：每个动作只带自己的参数，`Tool::call` 对它做穷尽 match。
+///
+/// 为什么要有这一层：工具的**入参**必须是一个平铺对象（`action` + 所有动作参数的并集），
+/// 那是模型侧最好用的 schema；但业务代码不该在那堆 `Option` 里自己拼 —— 于是先用
+/// [`TaskOp::try_from`] 把「形状 + 必填」校验掉，再交给各自的实现。
+pub(crate) enum TaskOp {
+    Spawn(Spawn),
+    List,
+    Status {
+        id: String,
+    },
+    Send {
+        id: String,
+        text: String,
+    },
+    Wait {
+        id: Option<String>,
+        /// 0 = 用默认值（`once` 不限时 / `resident` 600s）
+        timeout_seconds: u64,
+    },
+    Cancel {
+        id: String,
+    },
+}
+
+impl TryFrom<Task> for TaskOp {
+    type Error = String;
+
+    fn try_from(task: Task) -> Result<Self, String> {
+        let Task {
+            action,
+            text,
+            name,
+            tools,
+            workspace,
+            agent,
+            id,
+            mode,
+            timeout_seconds,
+            _pie,
+            _max_workers,
+        } = task;
+        let mode = mode.unwrap_or_default();
+        Ok(match action {
+            Action::Spawn => TaskOp::Spawn(Spawn {
+                text: non_empty(text, "spawn 需要 text（任务描述）")?,
+                name,
+                tools,
+                workspace,
+                agent,
+                mode: mode.as_str().to_string(),
+                pie: _pie,
+                max_workers: _max_workers,
+                // 下面两项是 `spawn()` 解析 agent 定义后填的，工具这条路上进来时还没有
+                system: None,
+                config: None,
+            }),
+            Action::List => TaskOp::List,
+            Action::Status => TaskOp::Status {
+                id: required(id, "status 需要 id")?,
+            },
+            Action::Send => TaskOp::Send {
+                id: required(id, "send 需要 id")?,
+                text: non_empty(text, "send 需要 text（要递的话）")?,
+            },
+            Action::Wait => TaskOp::Wait {
+                id,
+                timeout_seconds: timeout_seconds.unwrap_or(0),
+            },
+            Action::Cancel => TaskOp::Cancel {
+                id: required(id, "cancel 需要 id")?,
+            },
+        })
+    }
+}
+
+fn non_empty(value: Option<String>, what: &str) -> Result<String, String> {
+    match value {
+        Some(text) if !text.trim().is_empty() => Ok(text),
+        _ => Err(what.to_string()),
+    }
+}
+
+fn required(value: Option<String>, what: &str) -> Result<String, String> {
+    value.ok_or_else(|| what.to_string())
+}
+
+impl Tool for Task {
+    async fn call(self, ctx: Ctx) -> ToolResult {
+        // 先把「形状 + 必填」校验掉，再进各自实现：业务代码不必在 Option 堆里自己拼。
+        let op = match TaskOp::try_from(self) {
+            Ok(op) => op,
+            Err(e) => return Ok(ToolOutput::failure(e)),
+        };
+        let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
+        let children = children_for(&ctx);
+        match op {
+            TaskOp::Spawn(spec) => Ok(
+                match spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec) {
+                    Ok(text) => ToolOutput::text(text),
+                    Err(e) => ToolOutput::failure(e),
+                },
+            ),
+            TaskOp::List => Ok(list(&tasks, &children)),
+            TaskOp::Status { id } => status(&id, &tasks, &children),
+            TaskOp::Send { id, text } => send(&id, &text, &ctx, &tasks, &children),
+            TaskOp::Wait {
+                id,
+                timeout_seconds,
+            } => wait(id.as_deref(), timeout_seconds, &tasks, &children).await,
+            TaskOp::Cancel { id } => cancel(&id, &tasks, &children),
+        }
+    }
+}

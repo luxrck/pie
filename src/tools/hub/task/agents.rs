@@ -16,7 +16,7 @@
 //! - 两个**保留键**：`description`（可选，纯说明）/ `tools`（工具装载表，不是配置项，
 //!   所以只能是字符串或字符串数组）；
 //! - **其余每个键都是配置覆盖**（`model` / `memory` / `compaction` / `timeout_seconds` / …），
-//!   基础值是**父会话的生效配置**（继承，见 `task.rs::child_config`）；
+//!   基础值是**父会话的生效配置**（继承，见 `task/spawn.rs` 的 `child_config`）；
 //! - 有键名跟保留键冲突时（典型是配置里也有 `[tools.<name>]`），把覆盖写进 `[config]` 表：
 //!   `[config.tools.task] _max_workers = 2` —— 顶层写 `tools.*` 只会被当成装载表，报错提示改写法；
 //! - **frontmatter 就是 TOML**（不是 YAML）：与 `config.toml` 同一套语言，值有类型，

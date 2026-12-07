@@ -4298,8 +4298,7 @@ mod tests {
     /// 回放时按 `name` 折叠，而不是"最后一条整份替换"。
     #[test]
     fn system_patches_are_incremental_and_fold_by_name() {
-        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
-        let _g = env_lock();
+        let _cwd = crate::config::cwd_guard(); // cwd 与 env 共用一个锁（见 cwd_guard 的注释）
         let saved = std::env::current_dir().unwrap();
         let dir = std::env::temp_dir().join(format!("pie-sys-patch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6042,8 +6041,7 @@ mod tests {
     /// 的老病（span 就是「两个 user 之间的一切」）的解药。
     #[test]
     fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
-        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
-        let _g = env_lock(); // cwd 是进程级的 → 与其它环境类用例串行
+        let _cwd = crate::config::cwd_guard(); // cwd 与 env 共用一个锁（见 cwd_guard 的注释）
         let saved = std::env::current_dir().unwrap();
         let dir = std::env::temp_dir().join(format!("pie-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

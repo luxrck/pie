@@ -19,7 +19,6 @@
 //!
 //! **整组装卸**：`--tools "hub"` 一次三个（组名，与 `core` 同形）；也可以逐个点名。
 
-pub mod agent_def;
 pub mod board;
 pub mod db;
 pub mod mail;

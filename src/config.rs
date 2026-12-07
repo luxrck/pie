@@ -1520,16 +1520,23 @@ impl Default for Config {
     }
 }
 
-/// 测试用：串行化「**改进程 cwd**」的用例。
+/// 测试用：串行化「**进程级状态**」（`cwd` / env）的用例。
 ///
 /// 为什么必须有：`/cd` 类用例会 `set_current_dir(tmp)`，而 **cwd 是进程级**的 —— 两个这样的
 /// 用例并行跑时，各自保存的「原 cwd」可能是对方临时目录；先结束的那个把它删掉，后走的那个
 /// 就停在「已删除的目录」里，于是**任何并行的起子进程用例**都会看到
 /// `shell-init: error retrieving current directory ...`（本仓踩过，`killed_shell_is_a_failure` 偶发红）。
+///
+/// 为什么和 [`ENV_LOCK`] 是**同一把锁**：`cwd` 与 `env` 都是进程级的，用两把锁就必然出现
+/// 「A 持 env 等 cwd、B 持 cwd 等 env」—— `prompt_files_…_then_cwd`（cwd→env）和
+/// `scope_root_…_existing_cwd_pie`（env→cwd）就是这么撞上的，**整个测试二进制挂死**
+///（`cargo test --lib` 偶发卡几分钟，`sample` 一看十几个用例线程全在 `__psynch_mutexwait`）。
+/// 一把锁 = 结构上不可能 ABBA；代价是这两类用例串行跑（测试里几乎不计）。
+///
+/// ⚠ 所以**一个用例只能取一次**（同一个线程取第二次 = 自己等自己，也是死锁）。
 #[cfg(test)]
 pub(crate) fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Config {
@@ -2632,10 +2639,9 @@ mod tests {
     /// 作用域根：有 workspace 就 `<ws>/.pie`（不看 cwd）；否则 `<cwd>/.pie`（存在才算）；否则全局。
     #[test]
     fn scope_root_prefers_workspace_then_existing_cwd_pie() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // cwd 与 env 共用一个锁
         let old = std::env::var_os("PIE_HOME");
         unset_env("PIE_HOME");
-        let _cwd = cwd_guard();
         let saved = std::env::current_dir().unwrap();
         // macOS 的 `/var` 是 `/private/var` 的软链：`current_dir()` 拿的是规范化后的路径，
         // 期望值也要用规范化的 base（否则比的是同一个目录的两个拼法）
@@ -3613,8 +3619,7 @@ lean = true
     /// 项目根 = 从 cwd 往上第一个含 `project_root_markers`（默认 `.git`）的目录，**不越过去**。
     #[test]
     fn prompt_files_resolve_from_project_root_then_cwd() {
-        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，见 cwd_guard 的注释
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cwd = crate::config::cwd_guard(); // cwd 与 env 共用一个锁（见 cwd_guard 的注释）
         let saved = std::env::current_dir().unwrap();
         let base = std::env::temp_dir().join(format!("pie-prompts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
