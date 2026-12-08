@@ -2,6 +2,39 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（`Pie::open(ws, Attach)`：与 CLI 的 `-r` / `-s` 一一对应）
+
+```rust
+Pie::open(&ws, Attach::New)?              // 总是新开一条落盘会话（<ws>/.pie/sessions/chat-<戳>）
+Pie::open(&ws, Attach::Latest)?           // = pie -r：同 workspace 最近一条；没有就新开
+Pie::open(&ws, Attach::Id("c03"))?        // = pie -s c03（纯名字；作用域根 → 全局根 → 否则新建）
+Pie::open(&ws, Attach::Dir(&p))?          // = pie -s <路径>（旧格式 .jsonl 报错；子会话目录接管）
+```
+
+对外**只有一个**构造入口（`open`），配置按 `ws` 从磁盘读；仓内测试 / 嵌入要注入配置走
+`pub(crate) open_with(config, ws, attach)`（**不进公开面**）。
+
+三条决定：
+
+1. **`ws` 一次决定三件事**：配置（新增 `Config::load_for(ws)`：scope 根先钉在 `<ws>/.pie` 再走
+   覆盖式加载）、scope 根（`sessions/` / `hub.db` / `files/` / 提示词文件）、workspace。
+   这修掉一个旧偏差：以前 `Pie::new().at(ws)` 是“会话落在 ws、配置来自进程 cwd”。
+2. **一个名字管四档**（不再有 `session` / `session_dir` 两个并行入口）：CLI 的每种会话形态
+   都有对应变体，`New` 是 CLI 里没有 flag 的那档（“总是新开”）。
+3. **解析规则搬进 `src/attach.rs`**，与 CLI 同口径（纯名字绝不当路径、旧格式报错、子会话接管）。
+   `latest_session` 直接复用 `cli::latest_session`（SDK 没 `prompt_cwd`，所以只按 workspace 匹配）。
+
+一起删掉的：**`Pie::at` / `Pie::load` / `SESSION_DIR`（`.pie_session/` 整个概念）**。
+会话一律在 `<ws>/.pie/sessions/<id>/` 下，与 CLI 同一套“一个会话一个目录”。
+两个细节点：
+
+- 用**现成配置**挂会话：`Pie::from_config(cfg)?.attach(ws, attach)`（Python 的 `p.at(ws)` / `p.load(ws)`
+  就走它，分别对应 `Attach::New` / `Attach::Latest`）；
+- 旧 `.pie_session/` 里的会话**不自动迁移**：用 `pie -s <那个目录>` 接管一眼，再用 `pie -s`
+  指定一个新名字落进 `sessions/`（自动搬家会把 `-r` 的结果变成猜谜）。
+
+剩下的：没有会话的 `Pie`（`Pie::new()`）仍然可以 `fork` 出暂存子会话，不需要先 attach。
+
 ## 2026-12-09（`fork` 收成一个入口：`Name::{Auto, Id}`）
 
 `fork(Inherit)` 与 `fork_named(Inherit, name)` 合并成 **`fork(Inherit, Name)`**：

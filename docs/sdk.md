@@ -30,7 +30,8 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 `temperature(t)` / `max_tokens(n)` / `tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` /
 `memory(on)`（记忆那一节进不进提示词；**默认关**，**建会话前**调）/ `builtin_tools`
 
-**会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
+**会话身份**：`open(ws, Attach)`（**唯一带身份的入口**：`Attach::New` 总是新建 / `Latest` 接上次 /
+`Id("c03")` 按名字 / `Dir(&p)` 按路径；等价 CLI 的 `-r` 与 `-s`）/ `attach(ws, Attach)`（用现成配置）/
 `fork(Inherit, Name)`（`Name::Auto` 自动名 / `Name::Id("writer")` 团队里按名字寻址）/
 `ephemeral()`（**暂存视图**：目录在 `.staging/`、活不过进程）/ `save` / `session_id` / `session_dir` /
 `history` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
@@ -237,17 +238,17 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - **`persist`/`resume` 只认目录**（2026-11-23）：`persist(None)`→`<数据根>/sessions/chat-<ts>`；
   `persist(Some(dir))`→**原样**（相对就相对，不拼 `sessions/`）；`resume(dir)`→`load(dir)`。
   `id → 目录` 只由 `Storage::session_dir(id)` / `pie.session_dir(id)` 提供。
-- **`Pie` 的身份面 = `at` / `load` / `open`**（2026-11-23 用户拍板 A）：
-  `at(ws)` = workspace + 新会话（会话落 `ws/.pie_session/`；那边已有会话/槽非空 → 报错；
-  `at` 已**兼任 workspace**）；`load(ws)` = 从 `ws/.pie_session/` 接上；`open(ws)` = 有就 load、没就 at。
-  `Session` 对称：`new(dir)` / `load(dir)` / `open(dir)`。`persist` / `resume` / `Session::rehome` /
-  配置版 `Pie::load` 全删。
-- **workspace 是项目根（≠ cwd）**：`Config.workspace: Option<PathBuf>`（不落盘）；`at/load` 设成 `ws`，
+- **`Pie` 的身份面 = `open(ws, Attach)`**（2026-12-09；旧的 `at` / `load` / `.pie_session/` **全删**）：
+  `Attach::New`（总是新的）/ `Latest`（同 workspace 最近一条；没历史就新建）/ `Id(名字)`（作用域根 → 全局根 →
+  否则新建）/ `Dir(路径)`（旧格式报错、子会话接管）。`ws` 一次决定配置（`Config::load_for`）、
+  scope 根与会话目录；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`。
+  `Session` 仍对称：`new(dir)` / `load(dir)` / `open(dir)`。
+- **workspace 是项目根（≠ cwd）**：`Config.workspace: Option<PathBuf>`（不落盘）；`open/attach` 设成 `ws`，
   CLI 启动时 `= storage.project_root_at(cwd)`；`None` = 无项目（只全局 `<数据根>/memory.md`）。
   `project_root_at(from)` = 往上找**边界**（`.git` / `.pie`），无边界就停在起点（`.git`/内容不再混判）；
   提示词文件在边界内各自取。**工具相对路径仍按进程 cwd**（这一步还没做）。
-  `.pie_session/` 不能换成 `.pie/sessions/<id>/`：CLI 那套是“一个会话一个目录 + 扫描/接管/子会话”的
-  规矩，SDK 的是“一个项目一条”（`Pie::at`），混进去会互相干扰（见 `docs/internals.md` 的“两个根”）。
+  会话一律在 `<ws>/.pie/sessions/<id>/`：与 CLI 同一套（“一个会话一个目录 + 扫描/接管/子会话”），
+  SDK 不再占一个固定目录名（旧的 `.pie_session/` 已删）。
 - **派生只有一个入口 `Pie::fork(&self, Inherit) -> Result<Self>`**（2026-11-21）：`Inherit::{None, Brief, Forked}` 是**纯枚举**，
   只回答"带什么上下文"；**身份**（目录/落盘）交给 `.persist(Some(id))`。`new_session()` / `Pie::agent()` 已删
   （`fork(Inherit::None)` 就是它）；`batch` 每条样本用 `pub(crate) detached()`（**不建 children/**，否则 batch(1000) 堆 1000 个空目录）。

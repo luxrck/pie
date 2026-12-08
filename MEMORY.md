@@ -238,8 +238,9 @@
   `Round { index, stage_index, answer, messages }`（两个 index 0 起；`messages` = 本轮增量）。
   `until` / `json` / `Verdict` / `IntoUntil` 已删。
 - **tape / cache 已删**（同一个拍板）：不再有请求中间层与指纹；测试用按顺序回话的假端点。
-- 身份面 = `at` / `load` / `open`（会话落 `ws/.pie_session/`，不能换成 `.pie/`）；`persist` / `resume` **只认目录**；
-  `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit)`（`Inherit` = 只回答带什么上下文）。
+- 身份面 = `open(ws, Attach)`（`Attach::{New,Latest,Id,Dir}`；会话落 `<ws>/.pie/sessions/<id>/`，
+  旧的 `.pie_session/` 已删）；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`；
+  `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit, Name)`（`Inherit` = 只回答带什么上下文）。
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
 - 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）/ `Batch::tools`（只这批）；**没有** `with_tools`。
   **空与不给分开**：`""` = 无工具、`"core"` = 全量（旧名 `"builtin"` 仍认但 warn）；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。

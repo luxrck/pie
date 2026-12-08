@@ -11,8 +11,8 @@ python examples/scenes_workflow.py
     scenes.jsonl     场景集合
     brief.md         经验包（建议人审一眼再扇出）
     tasks.jsonl      最终产物
-    .pie_session/    主会话（workspace = `ROOT`：会话落这里，`MEMORY.md` / `AGENTS.md` 也只看这一层）
-回看主会话：`pie -s runs/scenes-v3/.pie_session`（项目本地会话不在数据根下，`-r` 扫不到）。
+    .pie/sessions/   主会话（workspace = `ROOT`：会话落这儿，`MEMORY.md` / `AGENTS.md` 也只看这一层）
+回看主会话：`pie -r`（或 `pie -s runs/scenes-v3/.pie/sessions/<id>`）
 
 三步为什么这么切：
 1. 扩充只有**一条对话** —— 经验靠同一段历史 + 一个可写文件长出来，一并行就没了因果链；
@@ -77,7 +77,7 @@ async def main() -> None:
         print(f"场景都已合成（{len(tasks)} 条）→ 跳过扩充和扇出")
         return
 
-    # 主会话：workspace = ROOT（会话落 `ROOT/.pie_session/`）。
+    # 主会话：workspace = ROOT（会话落 `ROOT/.pie/sessions/`）。
     # 链式设定：工具集先定下来（主链要 read/edit/writ 写 scenes.jsonl；扇出那边会用空表盖掉）。
     p = pie.Pie().tools("read,edit,writ,bash").open(ROOT)
 
@@ -90,7 +90,7 @@ async def main() -> None:
         return EXPAND.format(root=ROOT)
 
     out = await p.chat(EXPAND.format(root=ROOT)).then(next_round).max_turns(ROUNDS)
-    p.save()  # `chat()` 不自动落盘：存一份才能回看（`pie -s runs/scenes-v3/.pie_session`）
+    p.save()  # `chat()` 不自动落盘：存一份才能回看（`pie -r` 或 `pie -s <会话目录>`）
     print(f"场景 {len(read_scenes())} 个（扩充 {len(out['texts'])} 轮）")
 
     # ② 冻经验（建议人审一眼再扇出 —— 经验是资产，不是每次现生成的 blackbox）

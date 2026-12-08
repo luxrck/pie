@@ -26,6 +26,7 @@
 
 pub mod action;
 pub mod arch;
+pub mod attach;
 pub mod cancel;
 pub mod cli;
 pub mod config;
@@ -64,6 +65,7 @@ pub mod wasm;
 
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Llm` / `pie::Completion` / `pie::Error`，
 // 以及批处理那套：`pie::Batch` / `pie::Sample` / `pie::Json` / `pie::ok` …
+pub use attach::Attach;
 pub use dedup::{Deduper, ExactDeduper, Key, MinhashDeduper, SimhashDeduper, Tokenizer};
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,

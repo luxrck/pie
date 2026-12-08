@@ -18,7 +18,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::{Error as PieErrorCore, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
+use pie::{Attach, Error as PieErrorCore, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
+
 
 use crate::chat::PyChat;
 use crate::pie_error;
@@ -408,35 +409,34 @@ impl PyPie {
         PyPie::wrap(self.inner.ephemeral())
     }
 
-    /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::at`）：
+    /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）：
     /// workspace = `ws`（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取），
-    /// 会话落 `ws/.pie_session/`。`ws` 里已经有一条会话 → 报错（要接着跑用 `load(ws)`）。
-    ///
-    /// 返回**新的** `Pie`。
+    /// 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用当前 `Pie` 的配置。
     fn at(&self, ws: std::path::PathBuf) -> PyResult<Self> {
         self.inner
             .clone()
-            .at(ws.as_path())
+            .attach(ws.as_path(), Attach::New)
             .map(Self::wrap)
             .map_err(pie_error)
     }
 
-    /// **接上 `ws` 里那条会话**（= Rust `Pie::load`）：从 `ws/.pie_session/` 恢复，workspace = `ws`。
+    /// **接上 `ws` 里最近一条会话**（= Rust `Pie::attach(ws, Attach::Latest)`）= CLI 的 `-r`。
+    ///
+    /// ⚠ 旧版本这里是“从 `ws/.pie_session/` 恢复”：那个固定目录已经取消，
+    /// 会话一律在 `<ws>/.pie/sessions/<id>/` 下。
     fn load(&self, ws: std::path::PathBuf) -> PyResult<Self> {
         self.inner
             .clone()
-            .load(ws.as_path())
+            .attach(ws.as_path(), Attach::Latest)
             .map(Self::wrap)
             .map_err(pie_error)
     }
 
-    /// **打开 `ws` 的会话**（= Rust `Pie::open`）：有就接上、没有就开一条。
+    /// **打开 `ws` 的会话**（= CLI 的 `-r`）：同 workspace 下最近一条；没有就新开一条。
     ///
-    /// “不关心是不是第一次”的日常入口；要**断言**状态用 `load`（必须已有）/ `at`（必须没有）。
+    /// 配置按 `ws` 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(ws)` / `load(ws)`。
     fn open(&self, ws: std::path::PathBuf) -> PyResult<Self> {
-        self.inner
-            .clone()
-            .open(ws.as_path())
+        Pie::open(ws.as_path(), Attach::Latest)
             .map(Self::wrap)
             .map_err(pie_error)
     }

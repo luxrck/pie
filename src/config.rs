@@ -1630,6 +1630,19 @@ impl Config {
     /// **环境变量优先**：`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了就盖掉配置文件里的
     /// `api_key` / `base_url`（脚本 / CI / 容器里换 key、换端点不用改文件）；环境变量没设
     /// （缺变量 / 空串 / 全空白）才用文件里的。只改内存、不写回配置文件（`save()` 照旧落盘当前值）。
+    /// **按 workspace 读配置**：scope 根先钉在 `<ws>/.pie`，再走覆盖式加载（全局打底 → 作用域盖上）。
+    ///
+    /// 与 [`Config::load`] 的唯一区别：那个用**进程 cwd** 定 scope（`Storage::from_env`），
+    /// 这个用你给的 `ws`。`Pie::open(ws, ..)` 走这条 —— 否则会出现“会话落在 ws、配置来自 cwd”。
+    pub fn load_for(ws: &Path) -> Result<Self, ConfigError> {
+        let mut storage = Storage::from_env();
+        storage.resync_scope(Some(ws));
+        let mut config = Self::load_overlay(&storage)?;
+        config.workspace = Some(ws.to_path_buf());
+        config.workspace_explicit = true;
+        Ok(config)
+    }
+
     pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         // ① 先定「读哪个文件」与「数据根」：显式路径分目录/文件两种，其余走环境解析
         let (path, storage) = match explicit.filter(|p| !p.as_os_str().is_empty()) {

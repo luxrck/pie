@@ -132,7 +132,7 @@ def make_user_agent(p: pie.Pie, goal: dict, path: Path, check: str | None, timeo
 async def main() -> int:
     ap = argparse.ArgumentParser(description="goal + round-driver（chat.then + 异步 user_agent）")
     ap.add_argument("objective", nargs="?", default=None, help="目标（--resume 时可省略）")
-    ap.add_argument("--ws", default="runs/goal", help="workspace（会话落 <ws>/.pie_session/）")
+    ap.add_argument("--ws", default="runs/goal", help="workspace（会话落 <ws>/.pie/sessions/）")
     ap.add_argument("--check", default=None, help="外部判据命令（退出码 0 = 达成）")
     ap.add_argument("--check-timeout", type=int, default=600)
     ap.add_argument("--max-rounds", type=int, default=8)

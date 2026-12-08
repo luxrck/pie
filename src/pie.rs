@@ -31,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
+use crate::attach::Attach;
 use crate::cancel::Cancel;
 use crate::config::Config;
 use crate::llm::{
@@ -578,93 +579,55 @@ impl Pie {
         Some(out)
     }
 
-    /// **在 workspace `ws` 里开一条新会话**：上下文与落点都归 `ws`。
+    /// **打开一条会话**（唯一带身份的入口）：= CLI 的 `-r` / `-s`，外加一个“总是新建”。
     ///
-    /// - **workspace = `ws`**：`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取（**不往上找**）；
-    /// - **会话落 `ws/.pie_session/`**（`session.jsonl` / `children/` / `context/` / `windows/` 都在里面）；
-    /// - `ws/.pie_session/` **已经有会话** → 报错（不覆盖别人的历史；要接着跑用 [`Pie::load`]）；
-    /// - 这条 `Pie` **已经有会话**（`chat` / `fork` / `load` 过）→ 报错（要新的一条就 `fork(..)`）。
+    /// `ws` 是**项目身份**：配置（`Config::load_for`）、scope 根（`<ws>/.pie`）、会话目录、
+    /// 黑板、提示词文件全跟它走 —— 与 CLI 同口径。
     ///
-    /// ⚠ 返回的是**新** `Pie`（会话槽是新的）；原来的 `Pie` 仍指向它自己那条。
-    pub fn at(self, ws: &Path) -> Result<Self> {
-        let dir = ws.join(SESSION_DIR);
-        if dir.join(crate::entry::FILE).exists() || dir.join("messages.jsonl").exists() {
-            return Err(Error::Args(format!(
-                "{} 里已经有一条会话了（{}）：要接着跑用 `.load(..)`，要开新的就换个 workspace",
-                ws.display(),
-                dir.display()
-            )));
-        }
-        let mut inner = self.inner.with_config_edit(|c| {
-            c.workspace = Some(ws.to_path_buf());
-            c.workspace_explicit = true; // 显式给的：`/cd` 不再按新 cwd 重找项目根
-        });
-        // 槽非空 → `at` 不是“换身份”（那是删掉的 `persist` 的旧行为）：要新的一条就 fork 一个新的 Pie
-        {
-            let slot = inner.session.lock().unwrap_or_else(|e| e.into_inner());
-            match &*slot {
-                Slot::Busy => return Err(Error::Busy),
-                Slot::Live(_) => {
-                    return Err(Error::Args(
-                        "这条 Pie 已经有会话了：要另开一条就 `fork(..)`，要接旧的用 `load(..)`"
-                            .to_string(),
-                    ));
-                }
-                Slot::Empty => {}
-            }
-        }
-        let mut session = self.build_session(&inner.config, Some(&dir));
-        // 会话 id 用 workspace 的目录名：否则所有项目本地会话都叫 `.pie_session`
-        // （`p.session_id()` / 子会话的 `header.parent.session` 全靠它）
-        session.log.header.id = ws
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| SESSION_DIR.to_string());
-        inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
-        inner.persist_id = Some(dir.display().to_string());
-        let (halt, upstream) = inner.fork_halt();
-        inner.halt = halt;
-        inner.upstream = upstream;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
+    /// 要改**创建期**旋钮（`memory` / `system_prompt` / `append_system_prompt`）就写进
+    /// `<ws>/.pie/config.toml`（跟 CLI 一样）；`model` / `tools` / `stream` / `temperature` /
+    /// `max_tokens` 是每回合同步的，开完之后再改也生效。
+    pub fn open(ws: &Path, attach: Attach<'_>) -> Result<Self> {
+        let config = Config::load_for(ws).map_err(|e| Error::Args(e.to_string()))?;
+        Self::from_config(config)?.attach(ws, attach)
     }
 
-    /// **接上 `ws` 里那条会话**（历史 / 用量 / 压缩记录都从盘上恢复），workspace = `ws`。
+    /// 给**这条** `Pie` 挂上一条会话（用现成配置的场合：嵌入 / 绑定 / 测试）：
     ///
-    /// 会话目录是 `ws/.pie_session/`；不存在 / 读不出来 → `Args` 错（不静默建一条空会话）。
-    /// system prompt 按 `ws` 重建（历史里那份会过时）。
-    pub fn load(self, ws: &Path) -> Result<Self> {
-        let dir = ws.join(SESSION_DIR);
+    /// ```ignore
+    /// Pie::from_config(cfg)?.attach(&ws, Attach::New)?
+    /// ```
+    ///
+    /// 会把 `workspace` 钉成 `ws`（`workspace_explicit`）并按它重定 scope 根 ——
+    /// 所以传进来的 `config.storage` 里的 root 会被覆盖，这正是“ws 决定落点”的意思。
+    /// 已经有过会话的 `Pie` 不能 attach（要新的一条就 `fork(..)`）。
+    pub fn attach(self, ws: &Path, attach: Attach<'_>) -> Result<Self> {
+        if !matches!(
+            &*self.inner.session.lock().unwrap_or_else(|e| e.into_inner()),
+            Slot::Empty
+        ) {
+            return Err(Error::Busy);
+        }
+        let tools = self.resolved_tools();
         let mut inner = self.inner.with_config_edit(|c| {
             c.workspace = Some(ws.to_path_buf());
             c.workspace_explicit = true;
         });
-        let tools = Registry::new(inner.config.tool_defaults());
-        let session = Session::load(&dir, &inner.config, (*inner.client).clone(), tools)
-            .map_err(|e| Error::Args(format!("恢复会话失败（{}）：{e}", dir.display())))?;
+        let session = crate::attach::resolve(
+            &attach.owned(),
+            &inner.config,
+            (*inner.client).clone(),
+            tools,
+        )
+        .map_err(Error::Args)?;
+        inner.persist_id = Some(session.path.display().to_string());
         inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
-        inner.persist_id = Some(dir.display().to_string());
         let (halt, upstream) = inner.fork_halt();
         inner.halt = halt;
         inner.upstream = upstream;
         Ok(Self {
             inner: Arc::new(inner),
         })
-    }
-
-    /// **打开 `ws` 的会话**：有就接上（[`Pie::load`]），没有就开一条（[`Pie::at`]）。
-    ///
-    /// 脚本 / 服务里的日常入口（不关心“是不是第一次”）；要**断言**状态就用
-    /// `at`（必须还没有）/ `load`（必须已经有）—— 那两条会把不期望的状态当场报出来。
-    pub fn open(self, ws: &Path) -> Result<Self> {
-        let dir = ws.join(SESSION_DIR);
-        if dir.join(crate::entry::FILE).exists() || dir.join("messages.jsonl").exists() {
-            self.load(ws)
-        } else {
-            self.at(ws)
-        }
     }
 
     /// 派生**一条独立对话**（子任务用）。
@@ -1119,8 +1082,7 @@ impl Pie {
             return Some(planned);
         }
         self.with_session(|s| {
-            // header 里那个 id 才是会话的“名字”：项目本地会话的目录一律叫 `.pie_session`，
-            // 拿目录名当 id 会让所有项目都同名（`Pie::at` 建会话时写的是 workspace 的目录名）。
+            // header 里那个 id 才是会话的“名字”（= 目录名；暂存/子会话可能有别的 id）。
             let id = s.log.header.id.trim();
             if !id.is_empty() {
                 return id.to_string();
@@ -1836,13 +1798,6 @@ impl Inherit<'_> {
         }
     }
 }
-
-/// 项目本地会话落点的目录名：`<workspace>/.pie_session/`（`Pie::at` / `Pie::load` 用）。
-///
-/// 为什么不是 `<workspace>/.pie/sessions/<id>/`：`.pie/` 是**数据根/作用域根**的约定目录
-/// （CLI 会把会话放在 `<ws>/.pie/sessions/`）—— SDK 有自己的命名与清理规则（`Pie::at` 一项目一条），
-/// 混进去会跟 CLI 那套“一个会话一个目录”的扫描互相干扰。
-pub const SESSION_DIR: &str = ".pie_session";
 
 /// 目录名消毒（`Sample::id` 可能是哈希/带斜杠的路径）。
 fn sanitize_key(key: &str) -> String {
@@ -4444,6 +4399,24 @@ mod tests {
         .expect("建 Pie")
     }
 
+    /// 旧名字的**薄糖**（新 API 是 `attach(ws, Attach::{New,Latest})`）：
+    /// 一堆用例写的是 `pie.attach(&ws, Attach::New)` 前的 `.at(&ws)` / `.load(&ws)`。
+    trait AttachExt {
+        /// 新开一条（= 旧 `at`）。
+        fn at(self, ws: &Path) -> Result<Pie>;
+        /// 接上同 workspace 最近一条（= 旧 `load`）。
+        fn load(self, ws: &Path) -> Result<Pie>;
+    }
+
+    impl AttachExt for Pie {
+        fn at(self, ws: &Path) -> Result<Pie> {
+            self.attach(ws, Attach::New)
+        }
+        fn load(self, ws: &Path) -> Result<Pie> {
+            self.attach(ws, Attach::Latest)
+        }
+    }
+
     /// 临时文件路径（每个用例一个名字，避免互相踩）。
     fn tmp_jsonl(tag: &str, body: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("pie-batch-{}-{tag}.jsonl", std::process::id()));
@@ -5006,13 +4979,13 @@ mod tests {
         assert!(agent.session_id().is_none(), "默认不落盘，且还没开会话");
         assert!(agent.history().is_empty());
 
-        // 项目本地版：`at(ws)` → 会话落 `<ws>/.pie_session/`，id = ws 的目录名
+        // 项目本地版：`attach(ws, Attach::New)` → 会话落 `<ws>/.pie/sessions/chat-<戳>`
         let ws = pie.inner.config.storage.sessions().join("run-1");
-        let agent = pie.detached().at(&ws).expect("落盘");
+        let agent = pie.detached().attach(&ws, Attach::New).expect("落盘");
         let dir = agent.session_dir().expect("落过盘就有目录");
-        assert!(dir.ends_with(".pie_session"), "{dir:?}");
-        assert_eq!(agent.session_id().as_deref(), Some("run-1"));
-        assert_eq!(agent.session_dir(), Some(dir));
+        let id = crate::config::name_of(&dir);
+        assert!(id.starts_with("chat-"), "自动名：{id}");
+        assert_eq!(agent.session_id().as_deref(), Some(id.as_str()));
     }
 
     /// **暂存会话**（`Pie::new()` / `fork` 在父无落点时的子会话）先不报落点；
@@ -5042,6 +5015,194 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---------------------------------------------------------------- `Pie::open(ws, Attach)`
+
+    /// 一个指向临时存储的配置（不联网：只建会话、不发请求）。
+    ///
+    /// ⚠ `open_with` 会 `resync_scope(ws)`，而 `scope_dir` 在 `PIE_HOME` 存在时直接返回全局根 ——
+    /// 所以这些用例一律先拿 `ENV_LOCK`（否则并行的环境类用例会把 scope 抢过去）。
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 拿 env 锁并**清掉 `PIE_HOME`**：`Storage::scope_dir` 里 `PIE_HOME` 优先，
+    /// 不清掉的话 `ws` 就不决定落点了（用例也就验不到“ws 决定 scope”这件事）。
+    struct WsEnv {
+        _g: std::sync::MutexGuard<'static, ()>,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl WsEnv {
+        fn new() -> Self {
+            let g = env_guard();
+            let old = std::env::var_os("PIE_HOME");
+            crate::config::unset_env("PIE_HOME");
+            Self { _g: g, old }
+        }
+    }
+
+    impl Drop for WsEnv {
+        fn drop(&mut self) {
+            match self.old.take() {
+                Some(v) => crate::config::set_env("PIE_HOME", v),
+                None => crate::config::unset_env("PIE_HOME"),
+            }
+        }
+    }
+
+    fn open_cfg(dir: &std::path::Path) -> Config {
+        Config {
+            storage: crate::config::Storage::at(dir),
+            api_key: "test".to_string(),
+            base_url: "http://127.0.0.1:9/".to_string(),
+            max_retries: 0,
+            ..Config::default()
+        }
+    }
+
+    /// `Attach::New`：**总是**新开一条落盘会话（`<ws>/.pie/sessions/chat-<戳>`），
+    /// 而且 `ws` 同时定了配置/scope 根与 workspace。
+    #[test]
+    fn open_new_creates_a_durable_session_under_the_workspace() {
+        let _env = WsEnv::new();
+        let dir = std::env::temp_dir().join(format!("pie-open-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+
+        let p = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::New)
+            .expect("open");
+        let session_dir = p.session_dir().expect("立刻就有会话");
+        assert!(
+            session_dir.starts_with(ws.join(".pie").join("sessions")),
+            "{session_dir:?}"
+        );
+        let id = crate::config::name_of(&session_dir);
+        assert!(id.starts_with("chat-"), "自动名：{id}");
+        assert_eq!(p.session_id().as_deref(), Some(id.as_str()));
+        // 落盘会话：`durable == true`（暂存会话才是 false）
+        assert_eq!(p.with_session(|s| s.is_durable()), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Attach::Id`：作用域根里没有就**新建在作用域根**；下一次同 id 就**载入同一目录**。
+    #[test]
+    fn open_id_creates_then_loads_the_same_dir() {
+        let _env = WsEnv::new();
+        let dir = std::env::temp_dir().join(format!("pie-open-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+
+        let p = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Id("c03"))
+            .expect("新建");
+        let first = p.session_dir().expect("有目录");
+        assert_eq!(crate::config::name_of(&first), "c03");
+        // 写盘（= 一条真会话）：否则第二次只是“同名新目录”
+        p.with_session_mut(|s| s.save())
+            .expect("有会话")
+            .expect("save");
+        drop(p);
+
+        let again = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Id("c03"))
+            .expect("载入");
+        assert_eq!(
+            again.session_dir().as_deref(),
+            Some(first.as_path()),
+            "同一个目录"
+        );
+
+        // 带路径分隔符的名字 → 明确拒绝（要路径用 Attach::Dir）
+        let e = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Id("a/b"))
+            .err()
+            .expect("该拒")
+            .to_string();
+        assert!(e.contains("只接受纯名字"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Attach::Dir`：显式路径照用；旧版 `.jsonl` 文件 → 明确报错（不默默新建同名目录）。
+    #[test]
+    fn open_dir_uses_the_path_and_rejects_legacy_files() {
+        let _env = WsEnv::new();
+        let dir = std::env::temp_dir().join(format!("pie-open-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        let target = dir.join("somewhere").join("conv");
+
+        let p = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Dir(&target))
+            .expect("按路径开");
+        assert_eq!(p.session_dir().as_deref(), Some(target.as_path()));
+        drop(p);
+
+        let legacy = dir.join("old.jsonl");
+        std::fs::write(&legacy, "{}\n").unwrap();
+        let e = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Dir(&legacy))
+            .err()
+            .expect("旧格式该拒")
+            .to_string();
+        assert!(e.contains("旧格式"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Attach::Latest`：同一个 ws 下没历史 → 新开一条；写盘之后再来 → 接上那一条。
+    #[test]
+    fn open_latest_creates_then_resumes_within_the_workspace() {
+        let _env = WsEnv::new();
+        let dir = std::env::temp_dir().join(format!("pie-open-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+
+        let p = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Latest)
+            .expect("没历史 → 新开");
+        let first = p.session_dir().expect("有目录");
+        p.with_session_mut(|s| s.save())
+            .expect("有会话")
+            .expect("save");
+        drop(p);
+
+        // `latest_session` 靠 `header.cwd` 匹配 workspace；这里把会话文件里的 cwd 改成 ws，
+        // 模拟“这条会话当初就是在 ws 里跑的”（测试进程 cwd 不在临时 ws 下）。
+        let log = first.join(crate::entry::FILE);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if let Some(head) = lines.first_mut() {
+            let mut v: Value = serde_json::from_str(head).unwrap();
+            v["cwd"] = Value::String(ws.display().to_string());
+            *head = v.to_string();
+        }
+        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+
+        let again = Pie::from_config(open_cfg(&dir))
+            .expect("建 Pie")
+            .attach(&ws, Attach::Latest)
+            .expect("接上");
+        assert_eq!(
+            again.session_dir().as_deref(),
+            Some(first.as_path()),
+            "接的是同一条"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 取消：① 在飞请求被立刻打断；② 取消后直接 `Cancelled`，不发请求。
     #[tokio::test]
     async fn cancel_stops_llm_and_agent() {
@@ -5068,53 +5229,6 @@ mod tests {
             pie.llm("hi", LlmOptions::default()).await,
             Err(Error::Cancelled)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// **③**：`resume` 接上已有会话；`persist` 撞到已有会话 → 报错（不覆盖别人的历史）。
-    #[tokio::test]
-    async fn resume_loads_and_persist_refuses_to_overwrite() {
-        let dir = std::env::temp_dir().join(format!("pie-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap();
-
-        // 先造一个「已有内容」的会话并落盘（workspace = `ws`，会话在 `ws/.pie_session/`）
-        let ws = dir.join("ws-taken");
-        {
-            let mut s = pie.build_session(&pie.inner.config, Some(&ws.join(".pie_session")));
-            // 直接改 `messages`（`push_message` 是核心私有的）：测试只要「盘上有历史」
-            s.messages.push(Message::user("旧问题"));
-            s.messages.push(Message::assistant("旧答复"));
-            s.save().expect("落盘");
-        }
-
-        // 同一个 workspace 再 `at` → **开的时候就报错**（不静默覆盖，也不用等到 run）
-        match pie.detached().at(&ws) {
-            Err(Error::Args(msg)) => {
-                assert!(msg.contains("已经有一条会话"), "{msg}");
-                assert!(msg.contains("load"), "{msg}");
-            }
-            other => panic!("应当拒绝覆盖，实际：{:?}", other.map(|_| ())),
-        }
-
-        // load → 历史被接上（旧问题/旧答复都在）
-        let agent = pie.detached().load(&ws).expect("恢复");
-        let hist = agent.history();
-        let roles: Vec<&str> = hist.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
-        assert_eq!(hist[2].content_text(), "旧答复");
-
-        // load 一个没有会话的 workspace → 明确报错
-        assert!(matches!(
-            pie.detached().load(&dir.join("ws-nope")),
-            Err(Error::Args(m)) if m.contains("恢复会话失败")
-        ));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5243,28 +5357,16 @@ mod tests {
 
         let ws = dir.join("ws-shared");
         let a = base.clone().at(&ws).expect("落盘会话");
-        assert_eq!(a.session_id().as_deref(), Some("ws-shared"));
-        a.save()
-            .expect("先把历史写盘（下面才测得到“不覆盖”那一条）");
+        let id = a.session_id().expect("有 id");
+        assert!(id.starts_with("chat-"), "自动名：{id}");
+        a.save().expect("写盘");
         let b = a.clone();
-        assert_eq!(
-            b.session_id().as_deref(),
-            Some("ws-shared"),
-            "clone 是同一个会话"
-        );
+        assert_eq!(b.session_id(), Some(id.clone()), "clone 是同一个会话");
 
-        // 同一个 workspace 再 `at` → 报错并指路 `load`（不能静默覆盖）
-        match base.clone().at(&ws) {
-            Err(Error::Args(m)) => {
-                assert!(m.contains("已经有一条会话"), "{m}");
-                assert!(m.contains("load"), "{m}");
-            }
-            other => panic!("应当拒绝覆盖，实际：{:?}", other.map(|_| ())),
-        }
-
-        // `load` 回来的会话是**新的** Pie（历史一样）
-        let r = base.load(&ws).expect("恢复");
-        assert_eq!(r.session_id().as_deref(), Some("ws-shared"));
+        // 再 `attach(New)` → **另一条**（不覆盖别人的历史）
+        std::thread::sleep(std::time::Duration::from_millis(2)); // 自动名精度到微秒
+        let a2 = base.clone().at(&ws).expect("再来一条");
+        assert_ne!(a2.session_dir(), a.session_dir(), "每次 New 都是新目录");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5310,13 +5412,6 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "第一问") && texts.iter().any(|t| t == "第一答"),
             "fork 带过来的历史不能丢：{texts:?}"
-        );
-        assert!(
-            matches!(
-                child.at(&dir.join("ws-kid")),
-                Err(Error::Args(m)) if m.contains("已经有会话")
-            ),
-            "fork 之后再 at 应当被拒绝"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5804,8 +5899,10 @@ mod tests {
         assert_eq!(rows.len(), 1);
 
         let child_dir = rows[0].session_dir.clone().expect("父落盘 → 子有目录");
-        assert!(
-            child_dir.starts_with(dir.join("ws-parent").join(SESSION_DIR)),
+        let parent_dir = pie.session_dir().expect("父会话有目录");
+        assert_eq!(
+            child_dir,
+            parent_dir.join("children").join("#0"),
             "子会话必须在**父会话目录**下面：{}",
             child_dir.display()
         );
@@ -5915,7 +6012,11 @@ mod tests {
             .await
             .expect("收到");
         assert_eq!(got.messages[0].content_text(), "写开头");
-        assert_eq!(got.from.session, "ws", "来源是父会话");
+        assert_eq!(
+            Some(got.from.session.clone()),
+            lead.session_id(),
+            "来源是父会话的 id"
+        );
         assert!(
             writer
                 .recv(std::time::Duration::from_millis(50))

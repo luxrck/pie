@@ -221,8 +221,9 @@ tail = 5
 **`batch` 是变换数据**（`spawn` 是它“每条开一条子会话”的简写，同一个类型）；细节见 `docs/sdk.md`。
 
 ```rust
-let p = pie::Pie::new()?.open(Path::new("runs/scenes-v3"))?;  // workspace = 该目录（会话落 `<ws>/.pie_session/`）
-// `open` = 有就接上、没就开；断言状态用 `load`（必须已有）/ `at`（必须没有）
+let p = pie::Pie::open(Path::new("runs/scenes-v3"), pie::Attach::Latest)?;  // = CLI 的 `-r`
+// `Attach::Latest` 接上次、`New` 总是新建、`Id("c03")` 按名字、`Dir(&p)` 按路径；
+// 配置、scope 根、会话目录全跟这个 workspace 走（`<ws>/.pie/sessions/<id>/`）
 
 // ① 一条主线，跑到收敛（`then` = 一段策略：返回 Some 就再跑一轮，返回 None 就收工）
 p.chat("先读 seeds.jsonl 和 notes.md")

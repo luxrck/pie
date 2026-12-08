@@ -29,7 +29,7 @@ def test_map_gets_its_own_planned_session_per_item(tmp_path) -> None:
     # 懒建：一条都没 chat 过 → 没有会话、也不该在盘上留目录
     assert all(r.session_dir is None for r in rows), [r.session_dir for r in rows]
     assert all(r.steps == 0 for r in rows)
-    assert not (tmp_path / "main" / ".pie_session" / "children").exists()
+    assert not (tmp_path / "main" / ".pie" / "sessions").exists(), "懒建：没 chat 过就不建会话目录"
 
 
 def test_sample_id_defaults_to_index_and_can_come_from_a_field(tmp_path) -> None:

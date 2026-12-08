@@ -86,7 +86,7 @@ async def run(args: argparse.Namespace) -> int:
             # 名字已被占用（上一轮跑过）→ 直接接管它，记忆延续
             print(f"（{name} 已存在：{exc}）")
             raise SystemExit(
-                f"  换个名字，或先 `pie -s {ws}/.pie_session/children/{name}` 看看它上次干了什么"
+                f"  换个名字，或先 `pie -s {ws}/.pie/sessions/<父会话>/children/{name}` 看看它上次干了什么"
             ) from None
         print(f"成员 {name:<9} → {members[name].session_dir()}")
 
@@ -133,7 +133,7 @@ async def run(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="lead + 常驻成员的团队（收件箱递话）")
-    ap.add_argument("--ws", default="runs/team", help="workspace（会话落 <ws>/.pie_session）")
+    ap.add_argument("--ws", default="runs/team", help="workspace（会话落 <ws>/.pie/sessions/）")
     ap.add_argument("--tasks", nargs="+", default=["写一段 README 开头", "审一遍错别字"])
     ap.add_argument("--members", default="writer,reviewer,runner", help="逗号分隔的成员名字")
     ap.add_argument("--idle", type=float, default=120.0, help="收件箱空闲超时（秒）")

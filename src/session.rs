@@ -349,11 +349,6 @@ impl Session {
         self.durable
     }
 
-    /// 每来一条消息就写盘？（暂存会话默认关：攒到 `save()` 一次写清。）
-    pub fn set_autosave(&mut self, on: bool) {
-        self.autosave = on;
-    }
-
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
     ///
     /// ⚠ 暂时只有单测在读它：入口是交互层（`/model`），一次性 CLI 用 `--models`。
