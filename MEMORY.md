@@ -30,8 +30,12 @@
   **TUI 那一半也跟着走**（2026-12-02）：`Tab::Repl` 变体 / `src/tui/repl.rs`（画布）/ `/repl` /
   `pick_terminal_protocol` / `ratatui-image` 依赖全在 `repl` 里 —— 没开这个 feature 时 `Tab::ALL`
   只有对话一档（状态栏就一个 `c`），画布的键/滚轮/滚动条分支也一起消失。
-- **`hub` 三件（2026-12-05）**：`board`（共享事实，pull，每条带单调 `seq`）/ `mail`
-  （点对点，写目标会话的 `inbox.jsonl`）/ `task`（见下一条）。
+- **`hub` 两件（2026-12-08 收口）**：`board`（共享事实，pull，每条带单调 `seq`）/ `task`（见下一条）。
+  ⚠ **`mail` 已删**：它和 `task send` 都在写 `inbox.jsonl`（同一份 `deliver_to_file`），但各自
+  实现寻址（`mail` 不认 `lead`/兄弟，`task send` 只认自己管辖的 task）。现在寻址与投递各一份
+  （`inbox::resolve` / `inbox::send`），`task send` 的 `id` 接受 `task id | lead | 兄弟名 |
+  会话 id | 路径`：池子/账本里的 task **做存活检查**（排队拒、已结束拒），其余只投递不判活。
+  纯名字**绝不**当相对路径解析（否则 cwd 里有同名目录就静默误投 —— 实测投进了 `<repo>/target/`）。
   ⚠ **原来的 `announce` 已删**（2026-12-05）：append-only + 每 agent cursor，但**没有任何消费者**
   （pull 却要求 agent 记得读），而且它折叠时那句“用 board 取完整事实”是假的（折叠的条目不在 board）。
   「变了什么」现在由 `board list since=<上次的 seq>` 回答（upsert 也算变化）；「某个 agent
@@ -43,7 +47,7 @@
   那样谁先开过谁占着锁到进程退出，十个 subagent 里只有先开的那个能写黑板（2026-12-05 实测：
   10 个里 6 个写进、4 个全程 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
   设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
-  `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以 `mail` 是闭环的。
+  `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以递话是闭环的。
   同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具；
@@ -114,7 +118,7 @@
   （子 agent 的第一条 user 消息），`send` 时是递给运行中会话的下一句。
   `wait` / `status` 是**同一份内容（state/进度/答复/usage），一个等一个不等**：所以 `wait` 超时
   带进度、`status` 对已结束的会给最终答复（限 20 行/1200 字）。
-  递话统一走 `inbox.jsonl`（`task send` / `mail` / TUI 的 `/task send` / 外部脚本都行）。
+  递话统一走 `inbox.jsonl`（`task send` / TUI 的 `/task send` / SDK 的 `Pie::send` / 外部脚本都行）。
   ⚠ 常驻循环等不到消息时**必须清空 input**——否则上一轮的 prompt 会被当成新输入反复重跑（真踩过，
   12 秒烧了 20+ 次模型调用；`next_resident_input` 有回归测试）。
   子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
@@ -136,8 +140,12 @@
   其余**仍是“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`memory.md`、`-s <纯名字>` / `-r`
   （都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
   `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`process` 不共享会话。
-  `/cd` **不换作用域根**（切目录不搬历史/黑板）。`pie setup` 只在两处都没有时补**全局**的
-  `config.toml` / `memory.md`（否则仓库里那份默认会把真配置挡住）。提示词按层取：`workspace → … → cwd`，
+  `/cd` **不换作用域根**（切目录不搬历史/黑板）。**`pie setup` 的落点跟配置层级同一条优先级
+  （2026-12-08）**：默认落**作用域根**；两个根不同时 → 全局那份写**完整默认**（底座）、作用域那份
+  只写**全注释的覆盖层样板**（否则完整默认会把全局真配置整份盖掉）；`--global` 强制全局根；
+  `-c`/`PIE_CONFIG_FILE` 给了就只写那一份。`memory.md` 永远在全局根。
+  ⚠ `<ws>/.pie` 这个空目录**任何一次 pie 启动都会建**（`Storage::from_env`），不是 setup 干的。
+  提示词按层取：`workspace → … → cwd`，
   `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加；cwd 层只有 CLI 有（`Config.prompt_cwd`，SDK 不设）。
 - 模块清单、数据流、各层约定、已知限制 → `docs/internals.md`（改代码前扫一遍）。
 
@@ -247,7 +255,7 @@
 - 工具执行进度未做（TUI 看不到 bash 跑到一半的输出）；`Tool::call` 已有 `ToolCtx`，加就挂那儿。
 - 无 CI（fmt / clippy / test 都没闸门）、无 `rust-toolchain.toml`、`pie setup` 没有交互式向导。
   `pie setup` 现在只建目录（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆；**Python 环境跟着
-  `repl` feature 走**（默认构建连 `uv` 都不找、`envs/` 都不建）。
+  `repl` feature 走**（默认构建连 `uv` 都不找、`envs/` 都不建）。落点：作用域根（`--global` = 全局根）。
 - 工具 schema 没有逐字对拍契约测试（只有 `builtin_tool_names` 钉注册名与顺序）。
 - 扩展想「拦下 + 暂停回合」只能用 `S.cancel()`（答复会变成 `CANCEL_TEXT`，看着像用户按了 Esc）；
   语义更准的做法要改核心层（当初显式砍掉的地方），**先问**。

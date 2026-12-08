@@ -4,13 +4,17 @@
 
 ## 0. 一句话
 
-三个工具、一个库、两种语义 —— **推的要点对点且小，拉的可以大**。
+两个工具、一个库、两种语义 —— **推的要点对点且小，拉的可以大**。
 
 | 工具 | 语义 | 方向 | 谁消费 | 对应传统形态 |
 | --- | --- | --- | --- | --- |
 | `board` | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖，每条带单调 `seq` | **pull** | agent 主动 `get` / `list` / `list since=` | BBS / 维基 |
-| `mail` | 点对点指令，追加到目标会话的 `inbox.jsonl` | **push** | pie 的 `drain_inbox`（回合边界） | 邮件 |
-| `task` | 派一个 subagent（独立 `pie` 子进程）并管理它 | — | 父 agent 用 `list` / `status` / `wait` | — |
+| `task` | 派一个 subagent（独立 `pie` 子进程）并管理它；`send` 也能给 `lead` / 兄弟 / 任意会话递话 | **push**（`send`） | 父 agent 用 `list` / `status` / `wait`；目标会话的 `drain_inbox` | — |
+
+> **`mail` 已并入 `task send`（2026-12-08）**：两者原本各自实现寻址（`mail` 还不认识 `lead`
+> 与兄弟，`task send` 又只认自己管辖的 task），投递却是同一份 `inbox::deliver_to_file`。
+> 现在寻址与投递各只有一份（`inbox::resolve` / `inbox::send`），工具面少一个：
+> `task send id=<task id | lead | 兄弟名 | 会话 id | 路径>`。
 
 **为什么不做「聊天室」**：广播 = 每个 agent 的上下文都塞进所有人的话 → token 翻几倍，
 而且 agent 之间互相模仿会让产出**趋同**（合成数据最怕这个）。共享信息用“事实 + 按需读”，
@@ -27,9 +31,9 @@
 **默认不装**（不是每个会话都需要协作能力）。四个工具是一个**组**，与 `core` 同形：
 
 ```bash
-pie "..." --tools "hub"                      # 协作三件（board / mail / task）
-pie "..." --tools "core,hub"                 # 核心四件 + 协作三件（= 全部）
-pie "..." --tools "core,mail"                # 只给点对点
+pie "..." --tools "hub"                      # 协作两件（board / task）
+pie "..." --tools "core,hub"                 # 核心四件 + 协作两件（= 全部）
+pie "..." --tools "core,task"                # 只给派活/递话
 pie "..." --tools "core,board,task"          # 逐个点名
 ```
 
@@ -68,11 +72,15 @@ pie "..." --tools "core,board,task"          # 逐个点名
 //    env.pytest — …  (by t-0003)
 //    fixtures.no-network — …  (by lead)
 
-// mail
+// task send（递话；原来那个 `mail` 就是它）
 {"action":"send","to":"t-0013","text":"别改 tests，只补边界"}
+{"action":"send","id":"lead","text":"我修好了 3 条"}          // 子 → 父
+{"action":"send","id":"c04","text":"c05 我占了，你别动"}      // 兄弟
 ```
 
-`mail` 的 `to`：会话 id（走 `storage.session_dir`）/ 绝对路径 / 含 `/` 的相对路径（相对 cwd）。
+`send` 的 `id` 四档解析（全仓只有一份：`inbox::resolve`）：
+`lead`（父会话）→ `<树根>/children/<名>`（兄弟）→ `<sessions 根>/<会话 id>` → **看起来像路径才**当路径。
+纯名字**绝不**被当成相对路径（否则 cwd 里有同名目录就会静默误投）。
 
 ## 4. 上限与纪律
 
@@ -80,8 +88,8 @@ pie "..." --tools "core,board,task"          # 逐个点名
 | --- | --- | --- |
 | `board` value | 4 KiB | 黑板是“事实”，不是仓库：长内容写文件，板上放路径 |
 | `board` `list` 一次回 | 50 条 | 再多就只报总数（列表是索引，不是全文） |
-| `mail` 正文 | 2 KiB | 留足 JSON 转义余量后仍 < 4 KiB ⇒ `O_APPEND` 单次写入是原子的 |
-| `mail` 的 `hops` | 字段预留（默认 0） | 将来防“互相通知”风暴 |
+| `task send` 正文 | 2 KiB | 留足 JSON 转义余量后仍 < 4 KiB ⇒ `O_APPEND` 单次写入是原子的 |
+| `inbox.jsonl` 的 `hops` | 字段预留（默认 0） | 将来防“互相通知”风暴 |
 
 `list since=` 的水位由**调用方自己记**（`put` 会回 `#seq`，`list since=` 的首行给新水位）——
 pie 不替你存“读到哪了”，因为那属于调度层的账（一个 agent 一个 cursor，或编排层一份全局的）。
@@ -98,9 +106,9 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 - 一行非 UTF-8 / 非 JSON / 缺 `text` **跳过并告警**（pos 照旧前进，不让一行垃圾卡住信箱）；
 - 变成的是一条**带 `source` 的 user 消息**（`source.session` = 发送方会话 id）；
   与内存收件箱**同一套语义**（回合边界生效、agent 之间的话不计轮次）；
-- 防御：一次最多读 1 MiB（`mail` 单条 ≤ 2 KiB，这里只是兜底）。
+- 防御：一次最多读 1 MiB（一条投递 ≤ 2 KiB，这里只是兜底）。
 
-所以 `mail` 现在是**闭环**的：投递 → 目标会话的下一个回合边界生效。
+所以递话现在是**闭环**的：投递 → 目标会话的下一个回合边界生效。
 
 ## 4.2 白板：`status.*` 前缀
 
@@ -248,7 +256,7 @@ _max_workers = 2
 ### 5.1 两种生命周期：`once`（默认）/ `resident`
 
 ```jsonc
-{"action":"spawn","text":"盯一下 t-0013","mode":"resident","tools":"core,mail"}
+{"action":"spawn","text":"盯一下 t-0013","mode":"resident","tools":"core,task"}
 ```
 
 | | `once` | `resident`（`pie --resident`） |
@@ -262,7 +270,7 @@ _max_workers = 2
 而一个 idle 的常驻 agent 永远不会自己动 —— 不限时就会把调用方挂到死。
 
 **谁给它发 “user message”**：任何能写 `<会话目录>/inbox.jsonl` 的东西 —— 父 agent 的
-`task send`、`mail`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的
+`task send`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的
 效果一样。**输出**也不需要新协议：每轮回答落 `session.jsonl`，订阅方 tail 或 `/task follow`。
 
 ⚠ 常驻的真实代价是**上下文会一直长**（靠 `[compaction]` 兜）；要它长期记住事实，让它写 `board`。
@@ -287,7 +295,7 @@ _max_workers = 2
   → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` 前必须先确认锁在，否则可能误杀）；
   → `wait` 的结果也从 `session.jsonl` 的最后一条 assistant 读回来，不依赖父的管道；
 - **递话**：`task send id=<id> text=…`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
-  `mail to=<id>` 是同一个底层（面向“给任意会话发消息”）。
+  `task send id=<lead|兄弟|会话 id|路径>` 走的是同一份底层（`inbox::send`）。
 - **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
 - ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
@@ -299,7 +307,7 @@ _max_workers = 2
   - **主动**（结构化）：子 agent 自己 `board put key="status.<自己的 id>" value='{…}' tags=["status"]`，
     监控面板用 `board list prefix="status."` 收。这要求 spawn 时把 `board` 放进 `--tools`，
     并在 prompt 里约定什么时候写（pie 不猜）。
-  - ⚠ 子 agent 也可以用 `mail to=<父>` 主动汇报，但**父正在 `wait` 时回合被占**，
+  - ⚠ 子 agent 也可以用 `task send id=lead` 主动汇报，但**父正在 `wait` 时回合被占**，
     消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 黑板。
 
 ### 5.3 TUI 里的 `/task`：代码表 + **模型渲染**
@@ -372,7 +380,7 @@ render_prompt = """
 
 ## 6. 已接 / 未做
 
-**已接**：`drain_inbox` 读 `inbox.jsonl`（见 §4.1）—— `mail` 不只投递，已经被消费。
+**已接**：`drain_inbox` 读 `inbox.jsonl`（见 §4.1）—— 递话不只投递，已经被消费。
 
 **未做（都不在 pie 里）**：
 

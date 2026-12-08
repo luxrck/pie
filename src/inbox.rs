@@ -94,6 +94,10 @@ pub enum InboxError {
     BadRole { index: usize, detail: String },
     /// 跨进程投递失败（写 `inbox.jsonl` 的 I/O 错）。
     Io(String),
+    /// `to` 解析不出任何会话目录（名字就错了 / 目录不存在）。
+    NotFound { to: String },
+    /// 发给自己（那是死循环的种子）。
+    SelfSend,
 }
 
 impl std::fmt::Display for InboxError {
@@ -107,6 +111,11 @@ impl std::fmt::Display for InboxError {
                 write!(f, "第 {} 条不合规：{detail}", index + 1)
             }
             InboxError::Io(e) => write!(f, "跨进程投递失败：{e}"),
+            InboxError::NotFound { to } => write!(
+                f,
+                "找不到 agent {to:?}（试过：树根的 children / 自身的 children / lead / 会话目录 / 路径）"
+            ),
+            InboxError::SelfSend => write!(f, "不能发给自己（那是死循环的种子）"),
         }
     }
 }
@@ -272,12 +281,25 @@ pub fn lookup(dir: &std::path::Path) -> Option<Inbox> {
     routes().get(&normalize(dir)).cloned()
 }
 
-/// 把 `to` 解析成"这个进程里活着的某个会话目录"（**给插件动作通道用**：它只有当前会话目录，
-/// 没有 `Pie` 的配置与路线解析）。
+/// 把 `to` 解析成“某个会话目录”。
 ///
-/// 顺序与 `Pie::send` 一致：`<树根>/children/<to>` → 自身 `children/<to>` → 树根（目录名或
-/// `lead`）→ 直接当路径。找不到 → `None`。
-pub fn resolve_peer(me: &std::path::Path, to: &str) -> Option<std::path::PathBuf> {
+/// 候选顺序（**全仓只有这一份**：`Pie::send` / 扩展动作 `send` / `task send` / 工具都走它）：
+///   ① `lead` 或树根的目录名 → 树根（父会话）
+///   ② `<树根>/children/<to>`（兄弟）
+///   ③ 自身 `children/<to>`（我手下的）
+///   ④ `<sessions_root>/<to>`（全局会话目录，给了才有）
+///   ⑤ **看起来像路径才考虑**直接当路径（绝对 / 带 `/` / 以 `.` 开头）
+///
+/// 命中判据：**进程内有它的收件箱** 或 **目录存在**（前者让尚未 `save` 的会话也能寻址）。
+///
+/// ⚠ 第⑤那一条必须加“看起来像路径”这个限：否则一个普通名字（如 `target` / `src`）会
+/// 恰好命中 **cwd 里同名目录**，把消息默默投到目录外（实测把消息写进了 `<repo>/target/inbox.jsonl`）。
+/// 纯名字只允许通过会话目录解析。
+pub fn resolve(
+    me: &std::path::Path,
+    to: &str,
+    sessions_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
     let me = normalize(me);
     let root = crate::pie::tree_root(&me).to_path_buf();
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -288,8 +310,71 @@ pub fn resolve_peer(me: &std::path::Path, to: &str) -> Option<std::path::PathBuf
     if root != me {
         candidates.push(me.join("children").join(to));
     }
-    candidates.push(std::path::PathBuf::from(to));
-    candidates.into_iter().find(|dir| lookup(dir).is_some())
+    if let Some(sessions) = sessions_root {
+        candidates.push(sessions.join(to));
+    }
+    let looks_like_path = to.contains('/')
+        || to.contains(std::path::MAIN_SEPARATOR)
+        || to.starts_with('.')
+        || std::path::Path::new(to).is_absolute();
+    if looks_like_path {
+        candidates.push(std::path::PathBuf::from(to));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| lookup(dir).is_some() || dir.is_dir())
+}
+
+/// 一次投递落到哪儿了。
+#[derive(Debug)]
+pub enum Delivered {
+    /// 同进程：进了内存队列（带上收件箱 id）。
+    Memory(u64),
+    /// 跨进程：追到了它的 `inbox.jsonl`（读端是那边的 `drain_inbox_file`）。
+    File(std::path::PathBuf),
+}
+
+/// **唯一的投递入口**：先解析，再“活句柄优先，否则写文件”。
+///
+/// 为什么要合成一个：以前 `Pie::send` / `mail` / `task send` / 扩展动作各写一遍寻址与投递，
+/// 四份实现互相偏差（比如 `mail` 不认识 `lead` 与兄弟）。现在它们全走这里，
+/// 只各自保留自己**多出来的那一步**（比如 `task send` 去池子/账本里查 id）。
+pub fn send(
+    me: &std::path::Path,
+    to: &str,
+    from: &str,
+    messages: &[crate::llm::Message],
+    sessions_root: Option<&std::path::Path>,
+) -> Result<Delivered, InboxError> {
+    validate(messages)?;
+    let dir = resolve(me, to, sessions_root)
+        .ok_or_else(|| InboxError::NotFound { to: to.to_string() })?;
+    deliver(&dir, me, from, messages)
+}
+
+/// 向**已知目录**投递（`to` 已解析好）：活句柄优先，否则写文件。
+pub fn deliver(
+    dir: &std::path::Path,
+    me: &std::path::Path,
+    from: &str,
+    messages: &[crate::llm::Message],
+) -> Result<Delivered, InboxError> {
+    validate(messages)?;
+    if normalize(dir) == normalize(me) {
+        return Err(InboxError::SelfSend);
+    }
+    if let Some(inbox) = lookup(dir) {
+        let id = inbox.push(
+            Source {
+                session: from.to_string(),
+                name: Some(from.to_string()),
+            },
+            messages.to_vec(),
+        )?;
+        return Ok(Delivered::Memory(id));
+    }
+    deliver_to_file(dir, from, messages)?;
+    Ok(Delivered::File(dir.to_path_buf()))
 }
 
 /// 路径归一：**纯词法**，绝不碰文件系统。
@@ -556,5 +641,39 @@ mod tests {
         assert_eq!(got.text(), "来了");
         assert_eq!(b.len(), 1, "`wait` 只看不动 —— 消费仍走 drain");
         producer.await.unwrap();
+    }
+    /// 寻址：`lead` → 树根；兄弟名 → `<树根>/children/<名>`；纯名字 → 全局会话目录；
+    /// **纯名字绝不被当成相对路径**（曾经把消息投进 `<repo>/target/inbox.jsonl`，因为 cwd 里
+    /// 恰好有个同名目录 —— 这是静默误投，必须钉住）。
+    #[test]
+    fn resolve_prefers_the_session_tree_and_never_guesses_paths() {
+        let base = std::env::temp_dir().join(format!("pie-inbox-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lead = base.join("chat-1");
+        let kids = lead.join("children");
+        let sibling = kids.join("c04");
+        let mine = kids.join("c03");
+        let other = base.join("sessions").join("chat-9");
+        let sink = base.join("a-plain-dir");
+        for p in [&sibling, &mine, &other, &sink] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let sessions = base.join("sessions");
+        let got = |to: &str| resolve(&mine, to, Some(&sessions));
+
+        assert_eq!(got("lead"), Some(lead.clone()), "`lead` 该指向树根");
+        assert_eq!(
+            got("c04"),
+            Some(sibling.clone()),
+            "兄弟名该指向 `<树根>/children/<名>`"
+        );
+        assert_eq!(got("chat-9"), Some(other.clone()), "纯名字该查全局会话目录");
+        // ① 纯名字：哪儿都没有就 `None`（绝不能落到 `PathBuf::from(to)`）
+        assert_eq!(got("no-such-name"), None, "纯名字不该当相对路径");
+        // ② 看起来像路径：照路径用
+        let as_path = sink.to_string_lossy().into_owned();
+        assert_eq!(got(&as_path), Some(sink.clone()), "绝对路径该照用");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

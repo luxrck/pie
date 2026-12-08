@@ -1757,16 +1757,25 @@ impl App {
                         if id.is_empty() || text.is_empty() {
                             self.push_notice("`/task send <id> <text>`：给那个 task 递一句话");
                         } else {
-                            let from = self
+                            // 当前会话目录 = `children/` 的父（`send` 的寻址起点）；
+                            // 全局会话目录也照给，和工具那条路一致（`/task send <会话 id>` 也认）
+                            let me = self
                                 .task_children
                                 .parent()
-                                .and_then(|p| p.file_name())
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "tui".to_string());
-                            let msg = crate::tools::hub::task::send_to(
-                                id, text, &from, &tasks, &children,
-                            )
-                            .unwrap_or_else(|e| e);
+                                .map(std::path::Path::to_path_buf);
+                            let sessions = self.storage.sessions();
+                            let msg = match &me {
+                                Some(me) => crate::tools::hub::task::send_to(
+                                    id,
+                                    text,
+                                    me,
+                                    Some(&sessions),
+                                    &tasks,
+                                    &children,
+                                )
+                                .unwrap_or_else(|e| e),
+                                None => "没有会话目录，递不了话".to_string(),
+                            };
                             self.push_notice(&msg);
                         }
                     }

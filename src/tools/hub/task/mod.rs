@@ -116,8 +116,11 @@ pub struct Task {
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
     #[serde(default)]
     pub agent: Option<String>,
-    /// `status` / `wait` / `cancel` / `send` 的目标 id。**`wait` 不给 = 等任意一条**
-    /// （哪条先到下一步就返回哪条：配合 `spawn` 的排队就是一个 worker pool）
+    /// `status` / `wait` / `cancel` / `send` 的目标。**`wait` 不给 = 等任意一条**
+    /// （哪条先到下一步就返回哪条：配合 `spawn` 的排队就是一个 worker pool）。
+    /// `send` 还认下面三种别名（不限于“我手下的 task”）：`lead`（父会话）、
+    /// 兄弟名（同一个 `children/` 里的其它会话）、会话 id（`<数据根>/sessions/<id>`）、
+    /// 以及任何绝对/相对路径。
     #[serde(default)]
     pub id: Option<String>,
     /// 给这个 subagent 的**话**（一段文本，一进一出都用它）：
@@ -148,7 +151,8 @@ pub struct Task {
 /// - `spawn`：起一个 subagent（立刻返回 id；池子满了排队）
 /// - `list`：手上的 task（首行池子，下面 `id/state/time/src/what`）
 /// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
-/// - `send`：递给运行中的会话一句话（下一个 step 边界生效）
+/// - `send`：给另一个会话递一句话（下一个 step 边界生效）。`id` 不限于 task：
+///   `lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
 /// - `wait`：等下一步（不给 id = 等任意一条）
 /// - `cancel`：`killpg` 整个进程组；排队中的 = 出队
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]

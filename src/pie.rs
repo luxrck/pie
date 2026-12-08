@@ -754,57 +754,21 @@ impl Pie {
     pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
         let messages = prompt.into().into_messages();
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
-        let target = self.resolve_agent(to)?;
-        if let Some(mine) = self.session_dir()
-            && crate::inbox::normalize(&mine) == crate::inbox::normalize(&target)
-        {
-            return Err(Error::Args(
-                "不能 send 给自己（那是死循环的种子）".to_string(),
-            ));
-        }
+        let me = self.session_dir().ok_or(Error::NoConv)?;
         let id = self.session_id().ok_or(Error::NoConv)?;
-        if let Some(inbox) = crate::inbox::lookup(&target) {
-            return inbox
-                .push(
-                    crate::inbox::Source {
-                        session: id.clone(),
-                        name: Some(id),
-                    },
-                    messages,
-                )
-                .map_err(|e| Error::Args(e.to_string()));
-        }
-        // 目标不在本进程：落到它的 `inbox.jsonl`（读端是那个进程的 `drain_inbox_file`）。
-        // 没有内存收件箱 id 可返：`0` = 已投递、无 id。
-        crate::inbox::deliver_to_file(&target, &id, &messages)
-            .map_err(|e| Error::Args(e.to_string()))?;
-        Ok(0)
-    }
-
-    /// 把 `to` 解析成"这个进程里活着的某个会话目录"。
-    fn resolve_agent(&self, to: &str) -> Result<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(me) = self.session_dir() {
-            let root = tree_root(&me).to_path_buf();
-            // 父（树根）：按目录名找，或者直接叫 `lead`
-            if to == "lead" || crate::config::name_of(&root) == to {
-                candidates.push(root.clone());
-            }
-            candidates.push(root.join("children").join(to));
-            if root != me {
-                candidates.push(me.join("children").join(to));
-            }
-        }
-        candidates.push(self.inner.config.storage.session_dir(to));
-        candidates.push(PathBuf::from(to));
-        candidates
-            .into_iter()
-            .find(|dir| crate::inbox::lookup(dir).is_some() || dir.is_dir())
-            .ok_or_else(|| {
-                Error::Args(format!(
-                    "找不到 agent {to:?}：这个进程里没有它，也没有叫这个名字的会话目录"
-                ))
-            })
+        let got = crate::inbox::send(
+            &me,
+            to,
+            &id,
+            &messages,
+            Some(&self.inner.config.storage.sessions()),
+        )
+        .map_err(|e| Error::Args(e.to_string()))?;
+        // 内存队列 → 收件箱 id；跨进程文件 → 没有 id 可返（`0` = 已投递）
+        Ok(match got {
+            crate::inbox::Delivered::Memory(id) => id,
+            crate::inbox::Delivered::File(_) => 0,
+        })
     }
 
     /// 从**当前对话**蒸馏一份经验包（`.brief(..)` 的输入）。

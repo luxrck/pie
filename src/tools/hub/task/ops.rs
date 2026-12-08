@@ -33,16 +33,26 @@ pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
     }
 }
 
-/// `send`：往目标 task 的 `inbox.jsonl` 递一句话（它在**下一个回合边界**收到，
-/// 变成一条带 `source` 的 user 消息）。
+/// `send`：往目标递一句话（它在**下一个回合边界**收到，变成一条带 `source` 的 user 消息）。
+///
+/// `id` 不再只认“我手下的 task”：
+///   - 池子 / 账本里的 task id（**做存活检查**：排队中拒、已结束拒）；
+///   - `lead` / 兄弟名 / 其它会话 id / 路径（**只投递，不判活**——那个会话可能只是暂时没在跑，
+///     它的 `inbox.jsonl` 下次启动/下一步照样会被读到）。
+///
+/// 之前这两半分属 `task send` 与 `mail` 两个工具，各自实现了寻址（`mail` 还不认识 `lead` 与兄弟）；
+/// 现在只有一份：[`crate::inbox::send`]。
 pub(crate) fn send(id: &str, text: &str, ctx: &Ctx, tasks: &Tasks, children: &Path) -> ToolResult {
     let text = text.to_string();
-    let from = if ctx.session.id.is_empty() {
-        "agent".to_string()
-    } else {
-        ctx.session.id.clone()
-    };
-    match send_to(id, &text, &from, tasks, children) {
+    let sessions = ctx.storage.sessions();
+    match send_to(
+        id,
+        &text,
+        &ctx.session.path,
+        Some(&sessions),
+        tasks,
+        children,
+    ) {
         Ok(text) => Ok(ToolOutput::text(text)),
         Err(e) => Ok(ToolOutput::failure(e)),
     }
@@ -52,13 +62,17 @@ pub(crate) fn send(id: &str, text: &str, ctx: &Ctx, tasks: &Tasks, children: &Pa
 pub(crate) fn send_to(
     id: &str,
     text: &str,
-    from: &str,
+    me: &Path,
+    sessions: Option<&Path>,
     tasks: &Tasks,
     children: &Path,
 ) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("要递的话不能是空的".to_string());
     }
+    // 发送方就是“当前这条会话”（目录名即会话名，与 `Pie::send` 同一个口径）
+    let from = crate::config::name_of(me);
+    let messages = [crate::llm::Message::user(text)];
     // 排队中：它还没起来，现在递的话会在它的第一轮就冒出来（不像“下一轮”），所以干脆拒绝
     if let Some(mode) = tasks
         .map
@@ -72,23 +86,38 @@ pub(crate) fn send_to(
             "{id} 还在排队（还没起）：等它起来再递话（`task list` 看池子）"
         ));
     }
-    let dir = dir_of(tasks, children, id).ok_or_else(|| format!("没有这个 task: {id}"))?;
-    // **已经结束的就别收**：`once` 跑完就退出，没有人会再读 inbox —— 收下等于石沉大海，
-    // 而回执还说“下一个回合边界生效”，是把人往错的方向推。
-    let finished = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(id)
-            .map(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
-    };
-    if finished == Some(true) || (finished.is_none() && !alive(&dir)) {
-        return Err(format!(
-            "{id} 已经结束（不会再读 inbox）：要接着干就在它基础上新起一条（`spawn` + `prompt`）\
-             —— 想让它长期收话就用 `mode=resident`"
-        ));
+    // ① 我手下的 task（池子 / 账本）：做存活检查
+    if let Some(dir) = dir_of(tasks, children, id) {
+        // **已经结束的就别收**：`once` 跑完就退出，没有人会再读 inbox —— 收下等于石沉大海，
+        // 而回执还说“下一个回合边界生效”，是把人往错的方向推。
+        let finished = {
+            let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(id)
+                .map(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
+        };
+        if finished == Some(true) || (finished.is_none() && !alive(&dir)) {
+            return Err(format!(
+                "{id} 已经结束（不会再读 inbox）：要接着干就在它基础上新起一条（`spawn` + `prompt`）\
+                 —— 想让它长期收话就用 `mode=resident`"
+            ));
+        }
+        crate::inbox::deliver(&dir, me, &from, &messages).map_err(|e| e.to_string())?;
+        return Ok(format!("queued → {id}（下一个回合边界生效）"));
     }
-    crate::inbox::deliver_to_file(&dir, from, &[crate::llm::Message::user(text)])
-        .map_err(|e| e.to_string())?;
-    Ok(format!("queued → {id}（下一个回合边界生效）"))
+    // ② 别名：`lead` / 兄弟 / 其它会话 id / 路径 → 同一份寻址（不判活）
+    match crate::inbox::send(me, id, &from, &messages, sessions) {
+        Ok(crate::inbox::Delivered::Memory(_)) => {
+            Ok(format!("已递给 {id}（同一进程，下一步生效）"))
+        }
+        Ok(crate::inbox::Delivered::File(dir)) => Ok(format!(
+            "已投递 → {}（对方每一步开头读 inbox；它没在跑也不丢）",
+            dir.display()
+        )),
+        Err(crate::inbox::InboxError::NotFound { .. }) => Err(format!(
+            "没有这个 task，也找不到叫 {id:?} 的会话（试过：lead / 兄弟 / 会话 id / 路径）"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub(crate) async fn wait(

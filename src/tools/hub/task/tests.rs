@@ -47,6 +47,13 @@ fn ctx(dir: &Path) -> Ctx {
     c.session.cwd = dir.to_path_buf();
     // 子会话目录 = `<session_dir>/children`，所以这里直接指到 dir
     c.session_dir = Some(dir.to_path_buf());
+    // `session.path` = 当前会话目录（`send` 的 `lead`/兄弟寻址以它为起点）
+    c.session.path = dir.to_path_buf();
+    c.session.id = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    c.storage = crate::config::Storage::at(dir);
     c
 }
 
@@ -862,15 +869,63 @@ async fn send_appends_to_the_target_inbox() {
     let _lease = hold_lease(&children.join("t-1"));
     let tasks: Arc<Tasks> = Arc::new(Tasks::default());
 
-    let msg = send_to("t-1", "别改 tests", "lead", &tasks, &children).unwrap();
+    // `me` = 父会话目录（`children/` 的父），发送方名就是它
+    let me = dir.join("lead");
+    std::fs::create_dir_all(&me).unwrap();
+    let msg = send_to("t-1", "别改 tests", &me, None, &tasks, &children).unwrap();
     assert!(msg.contains("queued"), "{msg}");
     let raw = std::fs::read_to_string(children.join("t-1").join("inbox.jsonl")).unwrap();
     assert!(raw.contains("别改 tests"), "{raw}");
     assert!(raw.contains("\"lead\""), "{raw}");
 
     // 找不到 id / 空正文：明确报错，不 panic
-    assert!(send_to("nope", "x", "lead", &tasks, &children).is_err());
-    assert!(send_to("t-1", "  ", "lead", &tasks, &children).is_err());
+    assert!(send_to("nope", "x", &me, None, &tasks, &children).is_err());
+    assert!(send_to("t-1", "  ", &me, None, &tasks, &children).is_err());
+}
+
+/// `send` 的 `id` 不再只认“我手下的 task”：`lead`（父会话）、兄弟名、路径都认。
+/// 这三档**不判活**（那个会话可能只是暂时没在跑，inbox 下次启动照样会被读到）。
+#[tokio::test]
+async fn send_reaches_lead_and_siblings_through_the_session_tree() {
+    let base = tmp("send-aliases");
+    let lead = base.join("chat-1");
+    let kids = lead.join("children");
+    let me = kids.join("c03");
+    let sibling = kids.join("c04");
+    for p in [&me, &sibling] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let c = ctx(&me); // 我是 c03
+
+    // ① `lead` → 父会话
+    let mut t = base_task(Action::Send);
+    t.id = Some("lead".into());
+    t.text = Some("修好了 3 条".into());
+    let out = t.call(c.clone()).await.unwrap();
+    assert!(!out.body.content.contains("找不到"), "{}", out.body.content);
+    let raw = std::fs::read_to_string(lead.join("inbox.jsonl")).unwrap();
+    assert!(raw.contains("修好了 3 条"), "父会话的 inbox：{raw}");
+    assert!(raw.contains("\"c03\""), "发送方该是 c03：{raw}");
+
+    // ② 兄弟名 → `<树根>/children/<名>`
+    let mut t = base_task(Action::Send);
+    t.id = Some("c04".into());
+    t.text = Some("c05 我占了，你别动".into());
+    let out = t.call(c.clone()).await.unwrap();
+    assert!(!out.body.content.contains("找不到"), "{}", out.body.content);
+    let raw = std::fs::read_to_string(sibling.join("inbox.jsonl")).unwrap();
+    assert!(raw.contains("c05 我占了"), "兄弟的 inbox：{raw}");
+
+    // ③ 哪儿都没有：明确报错（不静默、不误投）
+    let mut t = base_task(Action::Send);
+    t.id = Some("no-such-agent".into());
+    t.text = Some("hi".into());
+    let out = t.call(c).await.unwrap();
+    assert!(
+        out.body.content.contains("找不到"),
+        "该报找不到：{}",
+        out.body.content
+    );
 }
 
 /// 同名 spawn 直接报错（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的那个上）。

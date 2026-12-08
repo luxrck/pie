@@ -3641,30 +3641,19 @@ impl Session {
                     args.get("text").and_then(Value::as_str),
                 ) {
                     (Some(to), Some(text)) if !text.trim().is_empty() => {
-                        match crate::inbox::resolve_peer(&self.path, to)
-                            .and_then(|dir| crate::inbox::lookup(&dir))
+                        let me = config::name_of(&self.path);
+                        // 与 `Pie::send` / `task send` **同一份寻址与投递**（扩展只看得到自己的目录，
+                        // 所以没有“全局会话目录”那一档）
+                        match crate::inbox::send(&self.path, to, &me, &[Message::user(text)], None)
                         {
-                            // 发给自己 = 死循环的种子（与 `Pie::send` 同一个判据）
-                            Some(inbox) if inbox.same_as(&self.inbox) => {
-                                crate::log::warn("[扩展] send 不能发给自己");
+                            Ok(_) => crate::log::warn(format!(
+                                "[扩展] 已给 {to} 递话（{} 字符）",
+                                text.chars().count()
+                            )),
+                            Err(crate::inbox::InboxError::SelfSend) => {
+                                crate::log::warn("[扩展] send 不能发给自己")
                             }
-                            Some(inbox) => {
-                                let me = config::name_of(&self.path);
-                                match inbox.push(
-                                    crate::inbox::Source {
-                                        session: me.clone(),
-                                        name: Some(me),
-                                    },
-                                    vec![Message::user(text)],
-                                ) {
-                                    Ok(_) => crate::log::warn(format!(
-                                        "[扩展] 已给 {to} 递话（{} 字符）",
-                                        text.chars().count()
-                                    )),
-                                    Err(e) => crate::log::warn(format!("[扩展] 递话失败: {e}")),
-                                }
-                            }
-                            None => crate::log::warn(format!("[扩展] send 找不到目标 {to:?}")),
+                            Err(e) => crate::log::warn(format!("[扩展] 递话失败: {e}")),
                         }
                     }
                     _ => crate::log::warn("[扩展] send 需要 to + text"),
@@ -4065,39 +4054,67 @@ mod tests {
         assert!(again.is_none(), "已消费过的不能重复返回：{again:?}");
     }
 
-    /// **端到端**：`mail` 工具投递的那一行，正好能被 `drain_inbox_file` 读回来
-    /// （两端格式对齐：`{"from","text"}`）。
+    /// **端到端**：一条投递从“写”到“读”再到“变成一条带 `source` 的 user 消息”。
+    ///
+    /// 两条路都得对：同进程 → 内存队列；跨进程（把发送方/接收方分开）→ `inbox.jsonl`，
+    /// 且两边的格式对齐（`{"from","text"}`）。
     #[tokio::test]
-    async fn mail_output_is_what_drain_expects() {
-        use crate::tools::core::Tool as _;
-
+    async fn delivered_line_is_what_drain_expects() {
         let _g = crate::config::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = tmp("mail-e2e");
         std::fs::create_dir_all(&dir).unwrap();
+        let sessions = dir.join("sessions");
         let target = crate::config::Storage::at(dir.clone()).session_dir("target");
-        let mut s = Session::at(target, &Config::default(), llm(), registry());
+        let mut s = Session::at(target.clone(), &Config::default(), llm(), registry());
         std::fs::create_dir_all(&s.path).unwrap();
 
-        let mut ctx = crate::tools::core::Ctx::default();
-        ctx.storage = crate::config::Storage::at(dir.clone());
-        ctx.session.cwd = dir.clone();
-        ctx.session.id = "sender".into();
-        let mail = crate::tools::hub::Mail {
-            action: "send".into(),
-            to: Some("target".into()),
-            text: Some("别改 tests，只补边界".into()),
-        };
-        let out = mail.call(ctx).await.unwrap();
-        assert_eq!(out.status, crate::tools::core::Status::Success);
+        // 发送方目录（自己的会话目录）—— 给寻址一个起点
+        let me = dir.join("sender");
+        std::fs::create_dir_all(&me).unwrap();
+        let say = || vec![crate::llm::Message::user("别改 tests，只补边界")];
 
+        // ① 同进程：目标的路由还在 → 走内存队列（不碰磁盘）
+        let got = crate::inbox::send(&me, "target", "sender", &say(), Some(&sessions))
+            .expect("投递该成功");
+        assert!(
+            matches!(got, crate::inbox::Delivered::Memory(_)),
+            "同进程该走内存队列：{got:?}"
+        );
         s.drain_inbox();
         let last = s.messages.last().unwrap();
         assert_eq!(last.content_text(), "别改 tests，只补边界");
         assert!(
             matches!(&last.source, Some(crate::inbox::Source { session, .. }) if session == "sender"),
             "来源该是发送方的会话 id：{:?}",
+            last.source
+        );
+
+        // ② 跨进程：把会话关掉（`drop` 注销路由）再发 → 落 `inbox.jsonl`；
+        //    再开一条同目录的会话，`drain_inbox` 能从文件读回来（这就是子进程那条路）。
+        drop(s);
+        let got = crate::inbox::send(&me, "target", "sender", &say(), Some(&sessions))
+            .expect("第二次投递该成功");
+        assert!(
+            matches!(got, crate::inbox::Delivered::File(_)),
+            "没有活句柄 → 该走文件：{got:?}"
+        );
+        let inbox_path = target.join("inbox.jsonl");
+        assert!(
+            inbox_path.is_file(),
+            "投递该落到 {}（durable={}）",
+            inbox_path.display(),
+            true
+        );
+
+        let mut again = Session::at(target, &Config::default(), llm(), registry());
+        again.drain_inbox();
+        let last = again.messages.last().unwrap();
+        assert_eq!(last.content_text(), "别改 tests，只补边界");
+        assert!(
+            matches!(&last.source, Some(crate::inbox::Source { session, .. }) if session == "sender"),
+            "文件那条路的来源也得对：{:?}",
             last.source
         );
     }

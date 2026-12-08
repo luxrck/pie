@@ -489,18 +489,23 @@ impl Storage {
     /// 两项都跳过**空路径**（`-c ""` / `PIE_CONFIG_FILE=` 跟没给一样）：空路径写下去就是
     /// 相对当前目录的一个名字，不是用户想要的（与 [`pie_dir`] 那两行同一套口径）。
     pub fn resolve_config_file(&self, explicit: Option<&Path>) -> PathBuf {
+        self.explicit_config_file(explicit)
+            .unwrap_or_else(|| self.config_file())
+    }
+
+    /// `-c` / `PIE_CONFIG_FILE` 里**真正给出来的**那个路径（都没给 = `None`）。
+    ///
+    /// 与 [`Self::resolve_config_file`] 的区别：那个会兜底到「先找到先用」的那份，这个不会。
+    /// `pie setup` 靠它区分「用户指了文件」与「我该自己挑落点」。
+    pub fn explicit_config_file(&self, explicit: Option<&Path>) -> Option<PathBuf> {
         if let Some(p) = explicit
             && !p.as_os_str().is_empty()
         {
-            return p.to_path_buf();
+            return Some(p.to_path_buf());
         }
-        if let Some(raw) = std::env::var_os("PIE_CONFIG_FILE") {
-            let path = PathBuf::from(raw);
-            if !path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty() {
-                return path;
-            }
-        }
-        self.config_file()
+        let raw = std::env::var_os("PIE_CONFIG_FILE")?;
+        let path = PathBuf::from(raw);
+        (!path.as_os_str().is_empty() && !path.to_string_lossy().trim().is_empty()).then_some(path)
     }
 
     /// **配置的层级**（低 → 高）：`<全局根>/config.toml` → `<作用域根>/config.toml`。
@@ -519,25 +524,56 @@ impl Storage {
         out
     }
 
-    /// 配置文件不存在就写一份默认的（父目录 `<root>/` 也一起建）。
+    /// 把默认件写成文件（已存在**一律不覆盖**：里面可能有用户自己的 key / 注释）。
     ///
-    /// 已存在**一律不覆盖**（里面可能有用户自己的 key / 注释），所以可以反复跑。
+    /// 落点跟配置层级同一条优先级：
+    ///   ① `-c` / `PIE_CONFIG_FILE` 给了 → 只写那一份（内容 = 完整默认）；
+    ///   ② 单个根（`PIE_HOME` / 没有 workspace / `--global`）→ `<全局根>/config.toml`（完整默认）；
+    ///   ③ 两个根不同 → `<全局根>/config.toml` 补完整默认（**底座**）+ `<作用域根>/config.toml`
+    ///      写一份**全注释的覆盖层样板**（原因见 [`OVERLAY_TEMPLATE`]）。
+    ///
     /// 默认值只有一个来源：`Config::default()` —— 与「没有配置文件时 `pie` 的行为」逐字一致。
-    /// 返回 `(路径, 是否新建)`。
+    /// 返回 `(落点, 是否新建)`；③ 报的是**作用域**那份（那是“这次新在哪建了东西”的正解）。
     pub fn ensure_config_file(
         &self,
         explicit: Option<&Path>,
     ) -> Result<(PathBuf, bool), ConfigError> {
-        let path = self.resolve_config_file(explicit);
+        // ① 显式指定（`-c` / `PIE_CONFIG_FILE`）→ 只写那一份，内容 = 完整默认
+        if let Some(path) = self.explicit_config_file(explicit) {
+            return self.write_default_config(&path);
+        }
+        let global = self.global.join("config.toml");
+        // ② 单根（`PIE_HOME` 给了 / 没有 workspace / `--global`）→ 就是全局那份，完整默认
+        if self.root == self.global {
+            return self.write_default_config(&global);
+        }
+        // ③ 两个根不同（`<ws>/.pie` 或存在的 `<cwd>/.pie`）：
+        //    全局那份是**底座**（完整默认，缺就补）；作用域那份是**覆盖层样板**（全注释）。
+        self.write_default_config(&global)?;
+        let path = self.root.join("config.toml");
         if path.exists() {
             return Ok((path, false));
         }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::Io(parent.to_path_buf(), e.to_string()))?;
+        }
+        std::fs::write(&path, OVERLAY_TEMPLATE)
+            .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
+        Ok((path, true))
+    }
+
+    /// 写一份**完整默认**的 `config.toml`（已存在一律不动）。返回 `(路径, 是否新建)`。
+    fn write_default_config(&self, path: &Path) -> Result<(PathBuf, bool), ConfigError> {
+        if path.exists() {
+            return Ok((path.to_path_buf(), false));
+        }
         let config = Config {
-            config_file: Some(path.clone()), // 让 save() 写到解析出来的那个路径
+            config_file: Some(path.to_path_buf()), // 让 save() 写到解析出来的那个路径
             ..Config::default()
         };
         config.save()?;
-        Ok((path, true))
+        Ok((path.to_path_buf(), true))
     }
 
     /// 全局记忆种子：不存在就写一份（`prompts/memory.md` 的正文，编译期嵌入），已存在不动。
@@ -674,12 +710,31 @@ impl Storage {
     /// `pie setup`：把数据根（[`pie_dir`] 的搜索结果）下缺的默认件补齐 —— 默认配置文件、
     /// 全局记忆种子、`envs/base`。**非交互**（只写默认值）、已存在一律不覆盖 → 幂等；
     /// 成败逐项交给调用方打印（见 [`SetupReport`]）。
-    pub fn setup(&self, explicit_config: Option<&Path>) -> SetupReport {
+    pub fn setup(&self, explicit_config: Option<&Path>, global: bool) -> SetupReport {
+        let target = self.setup_target(global);
         SetupReport {
-            dirs: self.ensure_dirs(),
-            config_file: self.ensure_config_file(explicit_config),
-            memory: self.ensure_global_memory_file(),
-            python_env: self.ensure_base_env(),
+            dirs: target.ensure_dirs(),
+            config_file: target.ensure_config_file(explicit_config),
+            // 全局记忆**永远**在全局根（与落点无关）：仓库里各长一份种子就再也看不到真的了
+            memory: target.ensure_global_memory_file(),
+            python_env: target.ensure_base_env(),
+        }
+    }
+
+    /// `pie setup` 的落点：默认**作用域根**（`<ws>/.pie` → `<cwd>/.pie`(存在) → 全局根，
+    /// 与配置层级同一条优先级）；`global=true`（`--global`）强制落到全局根。
+    ///
+    /// 落点决定 `sessions/` / `files/` / `extensions/` / `envs/` / `config.toml` 写哪儿；
+    /// `memory.md` 例外，它永远在全局根（见 [`Self::global_memory`]）。
+    pub fn setup_target(&self, global: bool) -> Storage {
+        if global {
+            // 单根：作用域 = 全局（跟 `PIE_HOME` 给了时的形状一样）
+            Storage {
+                root: self.global.clone(),
+                global: self.global.clone(),
+            }
+        } else {
+            self.clone()
         }
     }
 
@@ -712,6 +767,25 @@ impl Storage {
             .collect()
     }
 }
+
+/// 作用域层 `config.toml` 的模板：**只有注释**（没有任何生效的键）。
+///
+/// 为什么不往这一层写完整默认值：加载是**覆盖式**（全局打底 → 作用域盖上去），而完整默认值里
+/// **每个键都有值** —— 一旦落在作用域层，就会把全局那份真配置整份盖掉（端点 / model / key 全变默认）。
+/// 用户只是想在仓库里 `pie setup` 一下，不该把 `~/.pie/config.toml` 里配好的东西弄没。
+///
+/// 所以：**底座写全局（完整默认），这一层只给样板**；留空/全注释 = 跟全局一样。
+const OVERLAY_TEMPLATE: &str = r#"# 仓库这一层的配置覆盖（`pie setup` 生成的样板；全注释 = 不覆盖任何东西）。
+#
+# 加载是覆盖式：`~/.pie/config.toml` 打底 → 这一份盖上去（同一个 key 后层赢；
+# 嵌套表递归合并；数组整体替换）。所以这里只写**要改的那几个键**。
+#
+# [compaction]           # 这个仓库里允许自动压缩
+# auto = true
+#
+# [tools.task]           # 这个仓库的 subagent 池子上限
+# _max_workers = 4
+"#;
 
 /// `pie setup` 的结果：四样各自成 / 败（落点与成败都在这儿定，打印归 CLI）。
 pub struct SetupReport {
@@ -3376,7 +3450,7 @@ lean = true
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
 
-        let report = storage.setup(None);
+        let report = storage.setup(None, false);
         for path in [
             storage.root.clone(),
             storage.sessions(),
@@ -3392,7 +3466,7 @@ lean = true
         );
 
         // 幂等：再跑一次，一个都不该报「新建」
-        let again = storage.setup(None);
+        let again = storage.setup(None, false);
         assert!(
             again.dirs.iter().all(|(_, created)| !created),
             "第二次不该再建：{:?}",
@@ -3414,6 +3488,123 @@ lean = true
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `pie setup` 的**落点**跟配置层级同一条优先级：作用域层只放覆盖层样板（全注释），
+    /// 完整默认写进全局根（底座）—— 否则全局那份真配置会被默认值整份盖掉。
+    #[test]
+    fn setup_writes_a_comment_only_overlay_in_the_scope_and_full_defaults_in_global() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("PIE_CONFIG_FILE");
+        unset_env("PIE_CONFIG_FILE");
+        let base = std::env::temp_dir().join(format!("pie-setup-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let storage = Storage::at_split(base.join("ws/.pie"), base.join("global"));
+
+        let (scope_path, created) = storage.setup(None, false).config_file.expect("写配置");
+        assert_eq!(
+            scope_path,
+            storage.root.join("config.toml"),
+            "报的是作用域那份"
+        );
+        assert!(created, "第一次该新建");
+
+        // 底座：全局那份是**完整默认**（有真实键）
+        let global_text =
+            std::fs::read_to_string(storage.global.join("config.toml")).expect("全局底座");
+        let global: toml::Value = toml::from_str(&global_text).expect("底座得是合法 TOML");
+        assert!(
+            global.as_table().is_some_and(|t| t.contains_key("model")),
+            "全局那份该是完整默认：{global_text}"
+        );
+
+        // 作用域那份：全是注释 → 解析出来是空表（所以一个键都不会盖住全局）
+        let scope_text = std::fs::read_to_string(&storage.root.join("config.toml")).unwrap();
+        let scope: toml::Value = toml::from_str(&scope_text).expect("样板本身得是合法 TOML");
+        assert!(
+            scope.as_table().is_some_and(toml::Table::is_empty),
+            "作用域样板不能有生效的键：{scope_text}"
+        );
+
+        // 幂等：再跑一次不重建、也不改内容
+        let (_, again) = storage.setup(None, false).config_file.expect("再跑");
+        assert!(!again, "已存在不该算新建");
+        assert_eq!(
+            std::fs::read_to_string(&scope_path).unwrap(),
+            scope_text,
+            "已有文件一律不动"
+        );
+
+        match old {
+            Some(v) => set_env("PIE_CONFIG_FILE", v),
+            None => unset_env("PIE_CONFIG_FILE"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `--global`：连目录带配置全写全局根，作用域根一个字节都不建。
+    #[test]
+    fn setup_global_writes_everything_into_the_global_root() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("PIE_CONFIG_FILE");
+        unset_env("PIE_CONFIG_FILE");
+        let base = std::env::temp_dir().join(format!("pie-setup-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let storage = Storage::at_split(base.join("ws/.pie"), base.join("global"));
+
+        let report = storage.setup(None, true);
+        let (path, created) = report.config_file.expect("写配置");
+        assert_eq!(path, storage.global.join("config.toml"));
+        assert!(created);
+        assert!(
+            report
+                .dirs
+                .iter()
+                .any(|(p, _)| p == &storage.global.join("sessions")),
+            "目录该建在全局根：{:?}",
+            report.dirs
+        );
+        assert_eq!(
+            report.memory.expect("记忆").0,
+            storage.global.join("memory.md"),
+            "记忆永远在全局根"
+        );
+        assert!(
+            !storage.root.exists(),
+            "作用域根不该被建出来：{}",
+            storage.root.display()
+        );
+
+        match old {
+            Some(v) => set_env("PIE_CONFIG_FILE", v),
+            None => unset_env("PIE_CONFIG_FILE"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `-c` 显式给了文件：只写那一份，不另外建底座、也不碰作用域样板。
+    #[test]
+    fn setup_with_an_explicit_config_file_writes_only_that_one() {
+        let base = std::env::temp_dir().join(format!("pie-setup-explicit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let storage = Storage::at_split(base.join("ws/.pie"), base.join("global"));
+        let explicit = base.join("custom.toml");
+
+        let (path, created) = storage
+            .setup(Some(&explicit), false)
+            .config_file
+            .expect("写配置");
+        assert_eq!(path, explicit);
+        assert!(created && explicit.is_file());
+        assert!(
+            !storage.global.join("config.toml").exists(),
+            "显式指定时不该顺手建全局底座"
+        );
+        assert!(
+            !storage.root.join("config.toml").exists(),
+            "也不该建作用域样板"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 默认配置落盘的**形状**：值是默认值（与 `to_toml()` 对拍，漂移靠这一条守），

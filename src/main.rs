@@ -6,6 +6,7 @@
 // 这里换成对 lib 的引用（核心层已提成 `pie` 库，CLI 只是它的一个消费者）。
 // ⚠ 模块声明在 `src/lib.rs`，别在这里再写 `mod xxx;`——那会变成两份独立的编译单元。
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -110,7 +111,7 @@ struct Cli {
     #[arg(long)]
     models: bool,
 
-    /// 限制可用工具（逗号分隔）。组名：`core` = 核心四件 + 动态工具，`hub` = 协作三件（board/mail/task）；
+    /// 限制可用工具（逗号分隔）。组名：`core` = 核心四件 + 动态工具，`hub` = 协作两件（board/task；递话用 `task send`，原来的 `mail` 已并入）；
     /// 其余内置名（read/edit/writ/bash/repl）逐个启用，插件工具名启用它，其余名字当 shell 子命令白名单
     /// （如 `--tools read,ls,grep` = read + 只允许 ls/grep 的受限 bash）
     #[arg(long)]
@@ -150,7 +151,14 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// 生成默认配置文件与全局记忆（已存在则原样保留）
-    Setup,
+    ///
+    /// 落点跟配置层级同一条优先级：有 workspace（或 cwd 有 `.pie`）就写**作用域根**
+    /// （`<ws>/.pie`），否则写全局根（`~/.pie`）。`--global` 强制全局根。
+    Setup {
+        /// 强制写到全局根（`~/.pie`），忽略 workspace / cwd 那一层
+        #[arg(long)]
+        global: bool,
+    },
     /// 图片上传件维护
     Files {
         #[command(subcommand)]
@@ -266,8 +274,11 @@ async fn run(cli: Cli) -> i32 {
 
     // `pie setup`：只补缺的默认件，**不读也不改**已有配置（配置缺失/坏掉正是它要处理的情形），
     // 所以要在 `Config::load` 之前、也在启动时那发记忆种子之前接住它。
-    if matches!(cli.command.as_ref(), Some(Cmd::Setup)) {
-        return setup_main(&cli);
+    if let Some(Cmd::Setup { global }) = cli.command.as_ref() {
+        // ⚠ `Storage::from_env()` 会顺手建作用域根目录（`<ws>/.pie`）—— 任何一次 pie 启动都如此，
+        // 与 setup 无关。`--global` 只影响**写什么**（配置 / 目录 / 记忆全落全局根），
+        // 那个空目录仍会出现（里面不会有 config.toml）。
+        return setup_main(&config::Storage::from_env(), cli.config.as_deref(), *global);
     }
 
     let mut config = match config::Config::load(cli.config.as_deref()) {
@@ -307,7 +318,7 @@ async fn run(cli: Cli) -> i32 {
         return match cmd {
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
-            Cmd::Setup => setup_main(&cli),
+            Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),
             Cmd::Files { action } => files_main(&config, action).await,
             Cmd::Sessions { limit, all, json } => sessions_main(
                 &config.storage,
@@ -565,15 +576,14 @@ async fn run(cli: Cli) -> i32 {
     }
 }
 
-/// `pie setup`：把数据根（`PIE_HOME` → `<cwd>/.pie` → `~/.pie`）下缺的默认件补齐 ——
-/// 默认配置文件 + 全局记忆种子 + `envs/base`（Python 环境）。
+/// `pie setup`：把**落点**（默认作用域根，`--global` 时全局根）下缺的默认件补齐 —— 默认配置文件、
+/// 全局记忆种子、`envs/base`（Python 环境）。
 ///
-/// 落点与成败全交给 [`config::Storage::setup`]（路径跟 `pie_dir` 走，不在这儿拼）。**非交互**
+/// 落点与成败全交给 [`config::Storage::setup`]（路径跟配置层级同一条优先级，不在这儿拼）。**非交互**
 /// （只写默认值，之后自己改），已存在的文件**一律不覆盖**（里面可能有用户自己的 key 与记忆）
 /// → 重复跑安全、幂等。**成功时一个字节都不打**（要的就是安静）；只有真出错才走 stderr。
-fn setup_main(cli: &Cli) -> i32 {
-    let storage = config::Storage::from_env();
-    let report = storage.setup(cli.config.as_deref());
+fn setup_main(storage: &config::Storage, explicit_config: Option<&Path>, global: bool) -> i32 {
+    let report = storage.setup(explicit_config, global);
     let mut code = 0;
 
     if let Err(e) = &report.config_file {

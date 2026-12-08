@@ -2,6 +2,71 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-08（`hub` 收口：寻址/投递各一份，`mail` 并入 `task send`）
+
+背景：`Pie::send` / 扩展动作 `send` / `mail` 工具 / `task send` **四处**各自实现“把一句话送到
+另一个会话”，其中只有最底层 `inbox::deliver_to_file` 共用。偏差已经发生：
+
+| 入口 | 寻址 | 投递 |
+| --- | --- | --- |
+| `Pie::send` | `lead` / 兄弟 / 全局会话目录 / 路径 | 内存队列优先，文件回退 |
+| 扩展动作 `send` | 树 / 路径（**没有**全局会话目录） | 内存 |
+| `mail` 工具 | 绝对 / 相对 cwd / 全局会话目录（**没有**树 → 认不出 `lead` 与兄弟） | 永远文件 |
+| `task send` | 池子 / 账本里的 task id | 永远文件（+ 排队/已结束检查） |
+
+### 现在
+
+- **一份寻址** `inbox::resolve(me, to, sessions_root)`：`lead`/树根名 → `<树根>/children/<名>` →
+  自身 `children/<名>` → `<sessions 根>/<名>` → **看起来像路径才**当路径。
+  ⚠ 最后一条必须带“看起来像路径”这个限：纯名字（`target` / `src`）会撞上 **cwd 里的同名目录**
+  —— 实测把消息写进了 `<repo>/target/inbox.jsonl`（cargo 的 target 目录）。
+- **一份投递** `inbox::send` / `inbox::deliver`：活句柄优先（同进程走内存队列），否则写
+  `inbox.jsonl`；发给自己、空正文、超长都在这里判。
+- 四个入口全部改成薄壳：`Pie::send`（SDK）、扩展动作 `send`、`task send`、TUI 的 `/task send`。
+- **删掉 `mail` 工具**（`src/tools/hub/mail.rs`）：`hub` 从三件变两件（`board` / `task`）。
+  `task send` 的 `id` 现在接受 `task id | lead | 兄弟名 | 会话 id | 路径`；
+  池子/账本里的 task **做存活检查**（排队中拒、已结束拒），其余只投递不判活
+  （那个会话可能只是暂时没在跑，`inbox.jsonl` 下次启动照样被读到）。
+  `--tools "core,hub"` 不受影响；显式写了 `mail` 的配置会退化成 shell 白名单 token（按既有语义）。
+
+### 验证
+
+- `inbox::resolve_prefers_the_session_tree_and_never_guesses_paths`：`lead` / 兄弟 / 全局会话 /
+  纯名字不误投 / 绝对路径照用；
+- `session::delivered_line_is_what_drain_expects`：同进程走内存、跨进程走文件，两条路的
+  格式与 `source` 标注都对得上；
+- `task::send_reaches_lead_and_siblings_through_the_session_tree`：`send id=lead` → 父的
+  `inbox.jsonl`、`id=c04` → 兄弟的、`id=no-such-agent` → 明确报错；
+- 619 条 lib 用例全绿（原 `mail_*` 三条随模块一起删/改）。
+
+## 2026-12-08（`pie setup` 的落点跟配置层级同一条优先级 + `--global`）
+
+背景：`config.toml` 已经是**覆盖式**（全局打底 → 作用域盖上去），但 `pie setup` 还在按老规则找落点
+（`config_file()` = “先找到先用”，没找到才给全局）。于是在仓库里跑 `pie setup`，只要 `~/.pie/config.toml`
+存在，就一个字节也不会写、也不告诉你为什么不写 —— “在仓库里建一层覆盖”这件事压根做不到。
+
+### 落点（`Storage::ensure_config_file`）
+
+| 情形 | 写什么 |
+| --- | --- |
+| `-c` / `PIE_CONFIG_FILE` 给了 | 只写那一份，**完整默认** |
+| 单个根（`PIE_HOME` / 没有 workspace / `--global`） | `<全局根>/config.toml`，**完整默认** |
+| 两个根不同（`<ws>/.pie` 或已存在的 `<cwd>/.pie`） | `<全局根>` 补**完整默认**（底座）+ `<作用域根>` 写**全注释的覆盖层样板** |
+
+为什么作用域层不写完整默认：加载是覆盖式，而完整默认**每个键都有值** —— 一旦落在作用域层就把
+全局那份真配置整份盖掉（端点 / model / key 全变默认）。所以那一层只给样板（全注释 = 不覆盖任何键，
+解析出来是空表；有测试钉着）。
+
+### 其它
+
+- `Setup { #[arg(long)] global: bool }` + `Storage::setup_target(global)`：`--global` = 作用域根改成全局根
+  （目录 / 配置 / Python 环境全落全局），`memory.md` 本来就永远在全局根。
+- `resolve_config_file` 拆出 `explicit_config_file`：分开“用户指了文件”与“我该自己挑落点”。
+- 三条新测试：覆盖层样板只有注释且幂等 / `--global` 不建作用域根（`at_split` 下）/ `-c` 不旁建底座。
+  原有两条 `setup(None)` 调用点跟着改签名，619 条 lib 用例全绿。
+- ⚠ 残留：`Storage::from_env()` 会建 `<ws>/.pie`（任何一次 pie 启动都如此），所以 `--global` 后那个
+  空目录仍在 —— 只影响观感，里面没有 `config.toml`。
+
 ## 2026-12-08（`task`：拆目录、spawn 参数收成一份、修测试的 ABBA 死锁）
 
 三件独立的整理 + 一个真 bug，**行为零变化**（43 条 task 用例 / 616 条 lib 用例全程绿）。

@@ -3,10 +3,9 @@
 //! | 工具 | 语义 | 方向 | 谁消费 |
 //! | --- | --- | --- | --- |
 //! | [`board`] | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖，每条带单调 `seq` | **pull** | agent 主动 `get` / `list` / `list since=` |
-//! | [`mail`] | 点对点指令，追加到目标会话的 `inbox.jsonl` | **push** | pie 的 `drain_inbox`（回合边界） |
-//! | [`task`] | 派生一个 subagent（独立 `pie` 子进程）并管理它 | — | 父 agent 用 `list` / `status` / `wait` |
+//! | [`task`] | 派生一个 subagent（独立 `pie` 子进程）并管理它；`send` 也能给 `lead` / 兄弟 / 任意会话递话 | — | 父 agent 用 `list` / `status` / `wait` / `send` |
 //!
-//! 一条纪律：**推的要点对点且小（mail 单条 ≤ 2 KiB），拉的可以大（board）**。广播式聊天室是
+//! 一条纪律：**推的要点对点且小（`task send` 单条 ≤ 2 KiB），拉的可以大（board）**。广播式聊天室是
 //! 反模式 —— 它会把每个 agent 的上下文灌满，还让产出互相趋同。
 //!
 //! “**变了什么**”用 `board list since=<上次的 seq>`，不需要单独的事件流（原来的 `announce`
@@ -21,11 +20,9 @@
 
 pub mod board;
 pub mod db;
-pub mod mail;
 pub mod task;
 
 pub use board::Board;
-pub use mail::Mail;
 pub use task::Task;
 
 // 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**；`--tools "hub"` 一次四个，
@@ -286,29 +283,6 @@ mod tests {
         assert_eq!(table.get("k.1").unwrap().unwrap().value(), "v");
     }
 
-    #[tokio::test]
-    async fn mail_appends_one_json_line_to_the_target_inbox() {
-        let dir = tmp("mail");
-        let sender = ctx(&dir, "sender");
-        let target = dir.join("sessions").join("target");
-        std::fs::create_dir_all(&target).unwrap();
-
-        let send = Mail {
-            action: "send".into(),
-            to: Some("target".into()),
-            text: Some("别改 tests，只补边界".into()),
-        };
-        let out = send.call(sender.clone()).await.unwrap();
-        assert!(out.body.content.contains("queued"), "{}", out.body.content);
-
-        let raw = std::fs::read_to_string(target.join("inbox.jsonl")).unwrap();
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 1, "一条消息一行：{raw}");
-        let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(v["from"], "sender");
-        assert_eq!(v["text"], "别改 tests，只补边界");
-    }
-
     /// hub 三件是**按需开启**的：默认集不含它们，`--tools "core,board"` 才装上（只装点名的）。
     #[test]
     fn hub_tools_are_opt_in_via_spec() {
@@ -322,20 +296,8 @@ mod tests {
         let reg = crate::tools::core::tools_from_spec(Some("core,board"), base);
         let names = reg.names();
         assert!(names.contains(&"board"), "点名的该装上：{names:?}");
-        assert!(!names.contains(&"mail"), "没点名的不该出现：{names:?}");
+        assert!(!names.contains(&"task"), "没点名的不该出现：{names:?}");
         assert!(names.contains(&"bash"), "core 里的 bash 仍要在：{names:?}");
-    }
-
-    #[tokio::test]
-    async fn mail_rejects_unknown_target() {
-        let dir = tmp("mail-bad");
-        let send = Mail {
-            action: "send".into(),
-            to: Some("no-such-session".into()),
-            text: Some("hi".into()),
-        };
-        let out = send.call(ctx(&dir, "a")).await.unwrap();
-        assert_eq!(out.status, crate::tools::core::Status::Failed);
     }
 
     #[tokio::test]
