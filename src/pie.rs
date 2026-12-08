@@ -246,7 +246,7 @@ struct Inner {
     /// `Pie::on` 注册的监听者**在这里长活**：调用方把返回的凭据丢了也不会静默退订
     /// （以前 TUI 得靠一个字段专门“留着它”，就是这个坑）。
     subs: Arc<Mutex<Vec<crate::event::Subscription>>>,
-    /// 这条会话的**落盘 id**（`None` = ephemeral）。派生出的子任务用它拼 `<父>/children/<key>`。
+    /// 这条会话的**落盘 id**（`None` = 还没有稳定落点 / 暂存会话）。派生出的子任务用它拼 `<父>/children/<key>`。
     persist_id: Option<String>,
 }
 
@@ -492,9 +492,9 @@ impl Drop for Leased<'_> {
 }
 
 impl Pie {
-    /// 现建一条**不落盘**的会话（`chat` 遇到空槽时用）。
-    fn build_ephemeral(&self) -> Session {
-        let s = Session::ephemeral(
+    /// 现建一条**暂存**会话（`chat` 遇到空槽时用）：目录在 `.staging/`，`save()` 才提升。
+    fn build_staging(&self) -> Session {
+        let s = Session::staging(
             &self.inner.config,
             (*self.inner.client).clone(),
             self.resolved_tools(),
@@ -516,16 +516,16 @@ impl Pie {
         s
     }
 
-    /// 租会话；槽是空的就现建一条 ephemeral（所以 `p.chat(..)` 不用先 `persist`）。
+    /// 租会话；槽是空的就现建一条**暂存**会话（所以 `p.chat(..)` 不用先落盘）。
     fn lease(&self) -> Result<Leased<'_>> {
         let mut slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
         match &*slot {
             Slot::Busy => return Err(Error::Busy),
             Slot::Empty => {
-                // 懒建：有计则按计建（`p.spawn` 的每条），否则现建一条 ephemeral（视图）
+                // 懒建：有计则按计建（`p.spawn` 的每条），否则现建一条暂存会话（视图）
                 let session = match self.inner.pending.clone() {
                     Some(plan) => Self::build_child(&self.inner, &plan),
-                    None => self.build_ephemeral(),
+                    None => self.build_staging(),
                 };
                 *slot = Slot::Live(Box::new(session));
             }
@@ -667,52 +667,44 @@ impl Pie {
         }
     }
 
-    /// 派生**一条独立对话**（子任务用）：`Inherit` 决定它的上下文前缀。
+    /// 派生**一条独立对话**（子任务用）。
     ///
-    /// - `Inherit::None`：空历史（最便宜）；
-    /// - `Inherit::Brief(b)`：把经验包拼进 system prompt 末尾（子任务之间前缀相同 → 缓存命中）；
-    /// - `Inherit::Forked`：复制父对话的历史（只留 user/assistant 文本）。
+    /// - `how`：带什么上下文（`Inherit::None` / `Brief(&b)` / `Forked`）；
+    /// - `name`：子会话的**名字**（`<父>/children/<名字>/`）—— `Name::Auto` 自动生成，
+    ///   `Name::Id("writer")` 留给团队按名字寻址（`send("writer", ..)`）。
     ///
-    /// 接收者是 `&self`（**派生**语义：父继续可用）；只有 `Forked` 会失败（父会话正忙 → `Busy`）。
-    pub fn fork(&self, how: Inherit<'_>) -> Result<Self> {
-        // ⚠ key 决定子会话的目录名（`<父>/children/<key>/`）**和**它的转录快照路径。
-        // 只用毫秒会撞：并发扇出（`file_concurrency=5`、一批 chat 同时 fork）常在**同一毫秒**
-        // 派生好几条，撞进同一个目录 → 会话文件互相覆盖、转录快照写同一个 `.tmp`
-        // （表现为 `[转录快照] 写入失败 …: No such file or directory`）。
-        // 所以补一个进程内原子序号：同一毫秒也各不相同。
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let key = format!(
-            "fork-{millis}-{}",
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        self.fork_owned(&how.owned(), &key)
-    }
-
-    /// 派生**一条有名字的**子会话（`children/<name>`）：团队里按名字寻址（`send("writer", ..)`）。
+    /// 接收者是 `&self`（**派生**语义：父继续可用）。
     ///
-    /// `name` 只允许 `[A-Za-z0-9._-]`、1–64 字符；`children/<name>` 已经有会话 → `Error::Args`
-    /// （名字是身份，不能悄悄覆盖；要接着聊就自己去 `load` 那个目录）。
-    pub fn fork_named(&self, how: Inherit<'_>, name: &str) -> Result<Self> {
-        let key = crate::pie::sanitize_key(name);
-        if key.is_empty() || key.len() > 64 || key != name {
-            return Err(Error::Args(format!(
-                "子会话名字 {name:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
-            )));
-        }
-        if let Some(dir) = self.session_dir() {
-            let child = dir.join("children").join(&key);
-            // 两种"已被占用"：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork 的
-            // 还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
-            if child.join(crate::entry::FILE).exists() || crate::inbox::lookup(&child).is_some() {
-                return Err(Error::Args(format!(
-                    "children/{key} 已经有会话了；换个名字，或自己去 load 那个目录"
-                )));
+    /// **持久性由父决定**：父有落点 → 子落 `<父>/children/<名字>/`（durable）；父是**暂存会话**
+    /// （`.staging/`）→ 子也在里面，父 `save()` 提升时整棵树跟着 `rename` 走。
+    ///
+    /// 失败面：`Inherit::Forked` + 父会话正忙 → [`Error::Busy`]；`Name::Id` 名字非法 / 已被占用
+    /// → [`Error::Args`]（名字即身份，不悄悄覆盖，也不悄悄改名）。
+    pub fn fork(&self, how: Inherit<'_>, name: Name<'_>) -> Result<Self> {
+        let key = match name {
+            Name::Auto => auto_key(),
+            Name::Id(id) => {
+                let key = crate::pie::sanitize_key(id);
+                if key.is_empty() || key.len() > 64 || key != id {
+                    return Err(Error::Args(format!(
+                        "子会话名字 {id:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
+                    )));
+                }
+                if let Some(dir) = self.session_dir() {
+                    let child = dir.join("children").join(&key);
+                    // 两种“已被占用”：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork
+                    // 的还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
+                    if child.join(crate::entry::FILE).exists()
+                        || crate::inbox::lookup(&child).is_some()
+                    {
+                        return Err(Error::Args(format!(
+                            "children/{key} 已经有会话了；换个名字，或自己去 load 那个目录"
+                        )));
+                    }
+                }
+                key
             }
-        }
+        };
         self.fork_owned(&how.owned(), &key)
     }
 
@@ -881,7 +873,7 @@ impl Pie {
                 (*inner.client).clone(),
                 tools,
             ),
-            None => Session::ephemeral(&inner.config, (*inner.client).clone(), tools),
+            None => Session::staging(&inner.config, (*inner.client).clone(), tools),
         };
         // 标上父会话：header 的 `parent` 一非空，`pie -r` 就不会把子会话当成“最新的主会话”抢走。
         session.parent = plan.parent.clone();
@@ -991,7 +983,8 @@ impl Pie {
     ///
     /// 给「只算一笔、不要留痕」的场景用（`batch` 的每条 item 拿到的就是它）：
     /// - clone 很便宜（共享 config / client / cache / tape）；各条之间**互不共享会话**；
-    /// - 这里 `chat(..)` 能跑（多轮 / `until` 都行），但会话是**临时**的 —— 不落盘、不回执；
+    /// - 这里 `chat(..)` 能跑（多轮 / `until` 都行），但会话是**暂存**的 —— 目录在 `.staging/`、
+    ///   活不过本进程（要留就用 `save()` 提升）；
     /// - 要可复盘的子会话用 [`Pie::spawn`]。
     pub fn ephemeral(&self) -> Self {
         self.detached()
@@ -1139,14 +1132,18 @@ impl Pie {
         })
     }
 
-    /// 当前会话的目录；**没有落点 → `None`**（还没会话，或者是临时会话）。
+    /// 当前会话的目录；**没有落点 → `None`**（还没会话，或者是**还没提升**的暂存会话）。
     ///
     /// “有落点”的定义：由 `.at(ws)` / `.open(ws)` / `.load(ws)` 给的，或派生出的子会话
-    /// （`<父>/children/<id>/`）。临时会话（ephemeral）虽然内部有个路径拿来回显，但**不写盘**，
-    /// 所以这里一律 `None` —— 调用方看到的“能不能落盘”和“落在哪里”只有这一个问题。
+    /// （`<父>/children/<id>/`），或者暂存会话被 `save()` **提升**之后。
     pub fn session_dir(&self) -> Option<PathBuf> {
-        self.inner.persist_id.as_ref()?; // 没有稳定落点（还没会话 / 临时会话）→ None
-        self.with_session(|s| s.path.clone())
+        if self.inner.persist_id.is_some() {
+            return self.with_session(|s| s.path.clone());
+        }
+        // 没有预登记的落点（`Pie::new()` / `ephemeral()` 那条路）：
+        // **提升了才算有** —— 暂存会话的目录还在 `.staging/` 里，不对外报。
+        self.with_session(|s| s.is_durable().then(|| s.path.clone()))
+            .flatten()
     }
 
     /// 订阅会话事件（跨回合、按事件名订；`"*"` = 全部）。
@@ -1734,6 +1731,24 @@ pub enum Inherit<'a> {
     Forked,
 }
 
+/// [`Pie::fork`] 的子会话**名字**（= `<父>/children/<名字>/` 的目录名，也就是它的会话 id）。
+///
+/// 与 [`Inherit`] 正交：那个管“带什么上下文”，这个只管“叫什么”——
+/// 持久性不在这里（**父有落点 → 子也落；父是暂存会话 → 子也暂存**）。
+pub enum Name<'a> {
+    /// 自动名：`fork-<本地戳>-<进程内序号>`。
+    ///
+    /// 为什么不只用毫秒：并发扇出（`file_concurrency=5`、一批 `chat` 同时 fork）常在**同一毫秒**
+    /// 派生好几条，撞进同一个目录 → 会话文件互相覆盖、转录快照写同一个 `.tmp`
+    ///（表现为 `[转录快照] 写入失败 …: No such file or directory`）。序号让它同一毫秒也不同。
+    Auto,
+    /// 调用方给的名字：团队里按名字寻址（`send("writer", ..)`）。
+    ///
+    /// 只允许 `[A-Za-z0-9._-]`、1–64 字符；**不静默改名**（非法就报错）；
+    /// `children/<名字>` 已经被占（盘上或本进程路由表里）也报错——名字就是身份。
+    Id(&'a str),
+}
+
 /// 蒸馏出来的**经验包**：规则 / 反例 / 步骤，一份文本、可落盘、可人工改。
 ///
 /// 由 [`Pie::brief`] 产出；也可以 `Brief::new(include_str!("brief.md"))` 直接读现成的
@@ -1840,6 +1855,19 @@ fn sanitize_key(key: &str) -> String {
         })
         .collect();
     if s.is_empty() { "item".to_string() } else { s }
+}
+
+/// [`Name::Auto`] 生成的那个名字：`fork-<毫秒>-<进程内序号>`（并发扇出也不会撞）。
+fn auto_key() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!(
+        "fork-{millis}-{}",
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 // ---------------------------------------------------------------- 一次调用（无会话）
@@ -3572,7 +3600,7 @@ impl Policy {
     ///
     /// 三档由这批的策略决定（这是“一条样本拿哪种 `Pie`”的**唯一判定点**）：
     ///
-    /// - 不落盘 + 不继承 + 不带 brief → [`Pie::ephemeral`]（干净视图，不建会话、零成本）；
+    /// - 不落盘 + 不继承 + 不带 brief → [`Pie::ephemeral`]（暂存视图，不建会话目录、零成本）；
     /// - 否则 → 懒建子会话（`children/<id>/` + 父历史快照 + brief）；
     /// - `tools` / `max_steps` 与有没有会话无关（临时视图也生效）。
     fn open(&self, root: &Pie, id: &str) -> Result<Pie> {
@@ -4987,6 +5015,33 @@ mod tests {
         assert_eq!(agent.session_dir(), Some(dir));
     }
 
+    /// **暂存会话**（`Pie::new()` / `fork` 在父无落点时的子会话）先不报落点；
+    /// `save()` 就是“提升”：目录搬到 `<sessions>/<id>/`，`session_dir()` 从此有值。
+    #[test]
+    fn a_staging_session_promotes_into_sessions_on_save() {
+        let p = pie();
+        let child = p.fork(Inherit::None, Name::Auto).expect("派生一条暂存会话");
+        assert!(child.session_dir().is_none(), "没提升前不算有落点");
+        let id = child.session_id().expect("有会话就有 id");
+        assert!(id.starts_with("chat-"), "id 该是会话目录名：{id}");
+
+        child.save().expect("提升");
+        let dir = child.session_dir().expect("提升之后就有落点");
+        assert_eq!(
+            dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some(id.clone()),
+            "id 与目录名一致"
+        );
+        assert!(
+            !dir.components()
+                .any(|c| c.as_os_str() == crate::session::STAGING_DIR),
+            "提升之后不在 `.staging/` 下：{}",
+            dir.display()
+        );
+        assert!(dir.join(crate::entry::FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 取消：① 在飞请求被立刻打断；② 取消后直接 `Cancelled`，不发请求。
     #[tokio::test]
     async fn cancel_stops_llm_and_agent() {
@@ -5233,7 +5288,7 @@ mod tests {
         assert!(!pie.is_cancelled(), "链条跑完就回到未停状态");
 
         // ② 往上不传：子停 → 父不动
-        let child = pie.fork(Inherit::None).expect("派生");
+        let child = pie.fork(Inherit::None, Name::Auto).expect("派生");
         child.cancel();
         assert!(child.is_cancelled());
         assert!(!pie.is_cancelled(), "子停不能把父也停了");
@@ -5250,7 +5305,7 @@ mod tests {
         let out = pie.chat("第一问").await.expect("跑完");
         assert_eq!(out.text, "第一答");
 
-        let child = pie.fork(Inherit::Forked).expect("fork");
+        let child = pie.fork(Inherit::Forked, Name::Auto).expect("fork");
         let texts: Vec<String> = child.history().iter().map(|m| m.content_text()).collect();
         assert!(
             texts.iter().any(|t| t == "第一问") && texts.iter().any(|t| t == "第一答"),
@@ -5587,7 +5642,9 @@ mod tests {
     /// 回归：`fork` 的 key 以前只有毫秒（`fork-<millis>`），并发扇出（造夹具时
     /// `file_concurrency=5` 一起 fork）常撞进同一个 `children/` 目录 —— 会话文件互相覆盖，
     /// 转录快照（`pie-transcript-<hash>.jsonl`）也争同一个路径，报
-    /// `[转录快照] 写入失败 …: No such file or directory`。
+    /// 并发扇出（同一毫秒）也不会撞目录。
+    ///
+    /// 同时钉住 `Name::Auto` 的名字形状：`fork-<毫秒>-<序号>`（`children/` 下一眼看出是派生出来的）。
     #[tokio::test]
     async fn forks_in_the_same_millisecond_get_distinct_dirs() {
         let dir = std::env::temp_dir().join(format!("pie-fork-key-{}", std::process::id()));
@@ -5603,13 +5660,20 @@ mod tests {
 
         let mut seen = Vec::new();
         for _ in 0..5 {
-            let child = pie.fork(Inherit::None).expect("fork");
+            let child = pie.fork(Inherit::None, Name::Auto).expect("fork");
             let _ = child.history(); // 懒建：读历史就把会话建出来
             seen.push(child.session_dir());
         }
         let dirs: Vec<_> = seen.into_iter().map(|d| d.expect("有目录")).collect();
         let unique: std::collections::HashSet<_> = dirs.iter().collect();
         assert_eq!(unique.len(), dirs.len(), "撞了：{dirs:?}");
+        for dir in &dirs {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with("fork-"),
+                "`Name::Auto` 的形状：{name}（{dir:?}）"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5786,7 +5850,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
-        let child = parent.fork(Inherit::None).expect("fork 立刻建会话");
+        let child = parent
+            .fork(Inherit::None, Name::Auto)
+            .expect("fork 立刻建会话");
         let key = child
             .session_dir()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -5810,17 +5876,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `fork_named` + `recv`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
+    /// `Name::Id` + `recv`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
     #[tokio::test]
-    async fn fork_named_and_recv() {
+    async fn fork_with_a_name_and_recv() {
         let (url, _seen) = seq_endpoint(&["ok"]);
         let dir = std::env::temp_dir().join(format!("pie-team-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lead = pie_at(&url, &dir).at(&dir.join("ws")).expect("lead");
         let writer = lead
-            .fork_named(Inherit::None, "writer")
-            .expect("fork_named");
+            .fork(Inherit::None, Name::Id("writer"))
+            .expect("fork 有名子会话");
         let name = writer
             .session_dir()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -5828,7 +5894,7 @@ mod tests {
         assert_eq!(name, "writer", "名字就是目录名（团队里按名字寻址）");
 
         // 名字是身份：再 fork 同一个名字 → 明确报错，不悄悄覆盖
-        let e = match lead.fork_named(Inherit::None, "writer") {
+        let e = match lead.fork(Inherit::None, Name::Id("writer")) {
             Ok(_) => panic!("重名要被拒"),
             Err(e) => e.to_string(),
         };
@@ -5868,7 +5934,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
-        let child = parent.fork(Inherit::None).expect("fork");
+        let child = parent.fork(Inherit::None, Name::Auto).expect("fork");
         parent.chat("先跑一轮").await.expect("父会话建起来");
         child.chat("子先跑一轮").await.expect("子会话建起来");
 
@@ -6146,7 +6212,7 @@ mod tests {
     fn fork_with_brief_injects_into_system_prompt() {
         let pie = pie();
         let brief = Brief::new("规则：每条 task 必须有失败模式。");
-        let child = pie.fork(Inherit::Brief(&brief)).expect("派生");
+        let child = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("派生");
         let sys = child
             .history()
             .first()
@@ -6160,8 +6226,17 @@ mod tests {
         assert!(pie.history().is_empty());
 
         // Forked 与 None 都是空历史起步（父没历史时）
-        assert_eq!(pie.fork(Inherit::None).unwrap().history().len(), 1);
-        assert_eq!(pie.fork(Inherit::Forked).unwrap().history().len(), 1);
+        assert_eq!(
+            pie.fork(Inherit::None, Name::Auto).unwrap().history().len(),
+            1
+        );
+        assert_eq!(
+            pie.fork(Inherit::Forked, Name::Auto)
+                .unwrap()
+                .history()
+                .len(),
+            1
+        );
     }
 
     // ------------------------------------------------------------ 在飞中断 / 并发 / 取消传播 / 前缀一致
@@ -6514,8 +6589,8 @@ mod tests {
     fn brief_children_share_the_same_system_prompt() {
         let pie = pie();
         let brief = Brief::new("## 规则\n每条 task 必须有失败模式。");
-        let a = pie.fork(Inherit::Brief(&brief)).expect("a");
-        let b = pie.fork(Inherit::Brief(&brief)).expect("b");
+        let a = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("a");
+        let b = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("b");
         // 比 **addendum 那一节**（brief 就落在那儿），不比整份：整份里还有 `runtime`（cwd），
         // 而别的用例会改进程 cwd —— 那样这条断言会在并行跑时偶发失败。
         let addendum = |p: &Pie| {

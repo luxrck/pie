@@ -31,8 +31,8 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 `memory(on)`（记忆那一节进不进提示词；**默认关**，**建会话前**调）/ `builtin_tools`
 
 **会话身份**：`at(ws)`（新建，已存在则报错）/ `load(ws)`（接着）/ `open(ws)`（有就接、没有就开）/
-`fork(Inherit)` / `fork_named(Inherit, name)`（`children/<name>`，团队里按名字寻址）/
-`ephemeral()`（临时会话，只读）/ `save` / `session_id` / `session_dir` /
+`fork(Inherit, Name)`（`Name::Auto` 自动名 / `Name::Id("writer")` 团队里按名字寻址）/
+`ephemeral()`（**暂存视图**：目录在 `.staging/`、活不过进程）/ `save` / `session_id` / `session_dir` /
 `history` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
 
 **agent 之间递话**（见 §1.7）：`send(to, prompt).await`（话进对方收件箱）/ `recv(timeout).await`（成员自己等活）
@@ -44,8 +44,9 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 **远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
 
-**「会话槽」的三态**：`Empty`（还没对话）→ `Live`（有会话，`ephemeral` 或落盘）→ 落盘与否由
-`session_dir()` 表达（`None` = 临时会话：不 save、不压缩、不可 `/clear`、工具超限只截断）。
+**「会话槽」的三态**：`Empty`（还没对话）→ `Live`（有会话）→ 会不会活过进程由
+`Session::is_durable()` 表达（`false` = **暂存会话**：目录在 `<sessions>/.staging/<id>/`，
+写法跟普通会话一样；`save()` = `rename` 提升到 `<sessions>/<id>/`，不提升就 `Drop` 删）。
 
 ### 2. `Chat`（8 个方法，`IntoFuture`）
 
@@ -175,7 +176,7 @@ while let Some(m) = writer.recv(Duration::from_secs(120)).await {
 ```
 
 - `to` 的解析顺序：`<树根>/children/<to>` → 自身 `children/<to>` → 根的目录名或 `"lead"` →
-  `<数据根>/sessions/<to>` → 直接当路径。名字来自 `fork_named(.., "writer")`（= `children/writer`）。
+  `<数据根>/sessions/<to>` → 直接当路径。名字来自 `fork(.., Name::Id("writer"))`（= `children/writer`）。
 - 只收 `system` / `user`，**最后一条必须是 user**（否则这一批不构成“一次提问”）；
   `assistant` / `tool` 一律拒 —— 那是伪造对方说过的话 / 远程触发工具。上限 8 条 / 32 KiB。
 - **生效点 = 对方的下一个 apply point**（每步开头 `drain_inbox`）→ 天然是 steer，
@@ -225,7 +226,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   （用户原话：不需要这个**方法**，不是要把类型藏起来）、`Agent` 只留 `pub type Agent = Pie` 一版别名；
   对外只有 `Pie` + 两个惰性 builder（`Chat` / `Batch`）+ 值类型（`Inherit` / `LlmOptions` / `Prompt` / `Sample` / `ChatOutcome`）。
   **`Session` 类型保持 `pub`**（TUI / Python 绑定 / 测试都直接用 `pie::session::Session`），不要私有化 —— 曾误判成"把 `Session` 转 pub(crate) + feature gate"，那个方案已否决。
-- `Pie` 内部持有当前对话：字段名 **`session: Arc<Mutex<Slot>>`**，`Slot = Empty | Busy | Live(Box<Session>)`（叫过 `convo`，已改名）。`Empty` 与 `Busy` 必须分开：前者 `chat` 现建一条 ephemeral，后者报 `Error::Busy`。租借用 `Leased` 的 `Drop` 归还（future 被 drop / panic 也不会卡死在 Busy）。
+- `Pie` 内部持有当前对话：字段名 **`session: Arc<Mutex<Slot>>`**，`Slot = Empty | Busy | Live(Box<Session>)`（叫过 `convo`，已改名）。`Empty` 与 `Busy` 必须分开：前者 `chat` 现建一条暂存会话，后者报 `Error::Busy`。租借用 `Leased` 的 `Drop` 归还（future 被 drop / panic 也不会卡死在 Busy）。
 - **`Session` 公开面 34 → 26**（2026-11-23 用户逐条点名；**只删/改名，不加名字**）：
   `new(config, Option<&Path>, llm, registry)`（`new_at`/`path_for`/`resolve_dir` 删；目录原样、`None`→时间戳）；
   `load(dir)` 是唯一载入入口（`Session::resume`/`resume_in` 删，“最近会话”搬到 `cli::latest_session`）；

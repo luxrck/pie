@@ -2,7 +2,8 @@
 //!
 //! 回合循环原来在独立的 `loop.rs`（`run_turn`），已并进 `Session::aturn`：两者本来就是一件事的
 //! 两半，分开只会让每次调用在两模块之间穿 7 个参数（其中 4 个还是 `self` 的字段）。
-//! 一次性模式改走 `Session::ephemeral()`（不落盘、压缩事件只在内存）。
+//! 一次性模式走 `Session::staging()`：目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
+//! 只是默认不每事件落盘（`autosave = false`），且没有 `save()` 提升就活不过本进程。
 //!
 //! **持久化契约**：一个会话 = **一个目录** `~/.pie/sessions/chat-<YYYYMMDD-HHMMSS>_<微秒>/`
 //!
@@ -53,15 +54,6 @@ pub(crate) const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
-/// 临时会话的压缩结果：什么都没做，并说明原因（`skipped` 就是 `/compact` 的回显）。
-fn ephemeral_skip() -> context::CompactStats {
-    context::CompactStats {
-        turns: 0,
-        tools: 0,
-        skipped: Some("临时会话（ephemeral）不压缩".to_string()),
-    }
-}
-
 fn is_error_turn(m: &Message) -> bool {
     matches!(&m.content, Some(Content::Text(t)) if t.starts_with(ERROR_TURN_PREFIX))
 }
@@ -126,19 +118,27 @@ const MAX_DOCUMENT_PARTS: usize = 20;
 const META_FILE: &str = "meta.json";
 const MESSAGES_FILE: &str = "messages.jsonl";
 
+/// 暂存会话的目录名（`<sessions>/.staging/<id>/`）：`sessions -l` / `-r` 不扫它，
+/// `save()` 把里面的目录 `rename` 到 `<sessions>/<id>/` 就算“提升”。
+pub(crate) const STAGING_DIR: &str = ".staging";
+
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
     /// 也是 `save` 的默认目标（**首次 save 才真正建出来**）。
     ///
-    /// ⚠ 临时会话（[`Session::ephemeral`]）也有一个路径（拿来回显/当会话名），
-    /// 但 `durable == false` ⇒ **四道门禁全部拒绝写盘**：`save` / 压缩 / `/clear` / 工具输出落盘。
+    /// 暂存会话（[`Session::staging`]）的路径在 `<sessions>/.staging/<id>/` ——
+    /// 写法**一模一样**（压缩 / spill / 租约 / 收件箱全照常），只是 `durable == false`：
+    /// `save()` 会把它 `rename` 到 `<sessions>/<id>/`（“提升”），而 `Drop` 时没提升的会被删。
     pub path: PathBuf,
-    /// 这条会话能不能写盘（`false` = 临时会话，只读）。
+    /// 已经**提升**了吗（`false` = 还在 `.staging/` 里，活不过本进程）。
     ///
     /// 为什么不是 `path: Option<PathBuf>`：`path` 还当会话名/回显用（要一直有值）；
-    /// 而“能不能写”是另一件事。写盘点很少（`save` / 压缩 / `clear_window` / 工具 spill），四道门禁就够。
+    /// 而“要不要活过进程”是另一件事 —— 只影响 `save()`（提升）与 `Drop`（删目录）。
     durable: bool,
+    /// 每来一条消息就追加进 `session.jsonl`？（普通会话 `true`；**暂存会话 `false`** ——
+    /// 它攒着，直到 `save()` 提升时一次写清。写盘就只在 [`Session::flush_append`] 一处判。）
+    autosave: bool,
     /// 配置快照（压缩水位 / 压缩参数（含保护窗口）/ 数据目录都从它取）。
     pub config: Config,
     /// 模型后端（会话自己持有）。
@@ -162,7 +162,8 @@ pub struct Session {
     ///
     /// 以前单独 append 到 `~/.pie/context/<会话名>.manifest.jsonl`；现在**只住内存**，
     /// `save()` 时逐条落成 `custom{compaction_event}`（追写）——于是它跟消息里的 `compaction` 指针
-    /// **同一趟车**，不会出现「账记了、指针没记」（`ephemeral` 会话不 `save`，自然也就不落盘）。
+    /// **同一趟车**，不会出现「账记了、指针没记」（没 `save()` 的暂存会话呢？ 它自己 `Drop` 就没了，
+    /// 指针也跟着作废，仍然是自洽的）。
     pub compaction_events: Vec<context::CompactEvent>,
     /// 完整历史（`messages[0]` 是当前 system prompt）——**当前视图**（投影后的）。
     ///
@@ -256,6 +257,11 @@ impl Drop for Session {
     /// ⚠ 发事件的是 drop 的那条线程（TUI 主线程 / 绑定回收对象那条）—— 监听者里同样别阻塞。
     fn drop(&mut self) {
         crate::inbox::unroute(&self.path);
+        // **没提升的暂存会话用完就丢**：目录（连同 `context/` spill、`files/` 副本、`children/`）
+        // 一起删。提升过的（`durable = true`，或本来就是普通会话）不动。
+        if !self.durable && self.path.exists() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
         self.bus.send(
             Event::Session(SessionEvent::Close {
                 id: config::name_of(&self.path),
@@ -315,16 +321,22 @@ impl Session {
         Self::at(dir, config, llm, registry)
     }
 
-    /// 临时会话（`pie "任务"` 用）：**只读** —— 不落盘、不压缩、不可 `/clear`、工具输出超限只截断。
+    /// **暂存会话**（`pie "任务"` 的一次性模式用）：目录在 `<sessions>/.staging/<id>/`。
     ///
-    /// 既然回合循环已经并在 `Session` 上，
-    /// 就用“不记账的 Session”表达同一件事。
-    pub fn ephemeral(config: &Config, llm: LlmClient, registry: Registry) -> Self {
+    /// 它和普通会话**没有分支差异**（压缩 / `/clear` / 工具输出落盘 / 租约 / 收件箱全部照常），
+    /// 差别只有两处：
+    /// - **看不见**：`sessions -l` / `-r` 不扫 `.staging`（没有晋升前就不是“历史会话”）；
+    /// - **活不过进程**：自毁时（`Drop`）把目录删掉；要留就 `save()` 把它**提升**到
+    ///   `<sessions>/<id>/`（`rename`，同 FS 原子）。
+    pub fn staging(config: &Config, llm: LlmClient, registry: Registry) -> Self {
         Self::with_durability(
             config
                 .storage
                 .sessions()
-                .join(format!("ephemeral-{}", timestamp())),
+                .join(STAGING_DIR)
+                // id **不能**带 `ephemeral-`：`header.id` 就是从路径末段取的（`path_name_hint`），
+                // 提升之后 id 要和普通会话一样干净（`chat-<戳>`），否则 `-r` 会显示个怪名字。
+                .join(format!("chat-{}", timestamp())),
             config,
             llm,
             registry,
@@ -332,9 +344,14 @@ impl Session {
         )
     }
 
-    /// 这条会话能不能写盘（`false` = 临时会话）。
+    /// 已经**提升**（活过进程）了吗？`false` = 还在 `.staging/` 里，`Drop` 就删。
     pub fn is_durable(&self) -> bool {
         self.durable
+    }
+
+    /// 每来一条消息就写盘？（暂存会话默认关：攒到 `save()` 一次写清。）
+    pub fn set_autosave(&mut self, on: bool) {
+        self.autosave = on;
     }
 
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
@@ -1201,7 +1218,7 @@ impl Session {
         )
         .with_config(self.config.clone())
         .with_transcript(self.transcript_for_tools())
-        .in_session_opt(self.durable.then_some(self.path.as_path()))
+        .in_session_opt(Some(self.path.as_path()))
         .with_session(self.view())
         .with_actions(self.actions.clone())
         .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
@@ -1754,7 +1771,7 @@ impl Session {
     /// 不是压缩的轮次边界、TUI 不画成用户输入）。
     ///
     /// **副本与投递是两件事**（[`Session::store_copy`]）：图 / 文档每次都先在会话里落一份
-    /// （`<会话>/files/`，删会话即回收；ephemeral 回落全局池），**跟传不传无关**。
+    /// （`<会话>/files/`，删会话即回收），**跟传不传无关**。
     ///
     /// 投递（能不能让模型看到）取决于配置：
     ///
@@ -2040,7 +2057,7 @@ impl Session {
                             )
                             .with_config(self.config.clone())
                             .with_transcript(self.transcript_for_tools())
-                            .in_session_opt(self.durable.then_some(self.path.as_path()))
+                            .in_session_opt(Some(self.path.as_path()))
                             .with_session(view)
                             .with_actions(actions)
                             .with_tools(tools)
@@ -2171,10 +2188,10 @@ impl Session {
     /// 落一份附件副本（内容寻址）→ 落盘路径；写不进去只告警、返回 `None`。
     ///
     /// **与上传无关**：`files.api` 管的是「传不传给服务端」，副本是会话里的原件，两者不绑定。
-    /// 作用域跟会话走（`<会话>/files/`，删会话即回收）；**ephemeral 会话**（不落盘）没地方放，
-    /// 回落到全局池 `files/`（与 `repl` 图副本 / TUI 剪贴板同一条兜底）。
+    /// 作用域跟会话走（`<会话>/files/`，删会话即回收）；**没有会话语境**（插件 / 测试的裸 `Ctx`）
+    /// 才回落到全局池 `files/`（与 `repl` 图副本 / TUI 剪贴板同一条兜底）。
     fn store_copy(&self, data: &[u8], ext: &str) -> Option<PathBuf> {
-        let scope = self.durable.then_some(self.path.as_path());
+        let scope = Some(self.path.as_path());
         match self
             .config
             .storage
@@ -2318,11 +2335,15 @@ impl Session {
 
     /// 把会话写回目录：**只追加** `session.jsonl`（脏了才压实重写）。
     ///
+    /// - 普通会话：目录已经在 `<sessions>/<id>/` 了，这里只补写；
+    /// - **暂存会话**（[`Session::staging`]）：先**提升** —— 把 `<sessions>/.staging/<id>/`
+    ///   `rename` 成 `<sessions>/<id>/`（同 FS 原子、零拷贝），之后再照常写。
+    ///   这是“临时→保留”的唯一开关：调过一次就不再自毁。
+    ///
     /// 首次 `save` 才把会话目录建出来（`Session::new` 不建：避免在 `sessions/` 里堆空目录）。
-    /// 临时会话（`ephemeral`）调它直接报错：那是调用方该知道的事，不是静默丢。
     pub fn save(&mut self) -> Result<(), String> {
         if !self.durable {
-            return Err("临时会话（ephemeral）不落盘".to_string());
+            self.promote()?;
         }
         let dir = self.path.clone();
         fs::create_dir_all(&dir).map_err(|e| format!("创建会话目录失败 {}: {e}", dir.display()))?;
@@ -2400,6 +2421,45 @@ impl Session {
         Ok(())
     }
 
+    /// **提升**：`<sessions>/.staging/<id>/` → `<sessions>/<id>/`。
+    ///
+    /// - 目录已经写过（`flush_append` 建过）→ `rename`，同 FS 零拷贝；
+    /// - 还没写过 → 只改 `path`，后面的 `create_dir_all` 会建在最终位置；
+    /// - 目标已存在 → **报错**，不覆盖别人的会话（名字即身份）。
+    ///
+    /// 提升之后 `durable = true`：`Drop` 不再删目录，`-r` / `sessions -l` 也看得见它了。
+    fn promote(&mut self) -> Result<(), String> {
+        let id = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let target = self.config.storage.sessions().join(&id);
+        if target.exists() {
+            return Err(format!(
+                "{} 已经有会话了，不能把暂存会话提升过去；换个 session id 或先移走它",
+                target.display()
+            ));
+        }
+        if self.path.exists() {
+            if let Some(parent) = target.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Err(format!("创建会话目录失败 {}: {e}", parent.display()));
+            }
+            std::fs::rename(&self.path, &target).map_err(|e| {
+                format!(
+                    "提升会话失败（{} → {}）：{e}",
+                    self.path.display(),
+                    target.display()
+                )
+            })?;
+        }
+        self.path = target;
+        self.durable = true;
+        Ok(())
+    }
+
     /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
     fn log_append(&mut self, entry: crate::entry::Entry) -> Option<String> {
         // 只有**消息**才触发“立即落盘”：用户输入 / 模型回复 / 工具结果。
@@ -2427,13 +2487,13 @@ impl Session {
         id
     }
 
-    /// 把还没落盘的 entry 追加进 `session.jsonl`（`durable` 才写；失败只警告，不炸回合）。
+    /// 把还没落盘的 entry 追加进 `session.jsonl`（失败只警告，不炸回合）。
     ///
     /// - 第一次写：先建目录 + 写 header（`entry::create`），之后一律追加；
     /// - `dirty`（压缩 / `/clear` / `/reset` 就地改过视图）→ 交给 [`Session::save`] 整份压实，
     ///   这里不动手（否则会追加到一份即将被重写的文件上）。
     fn flush_append(&mut self) {
-        if !self.durable || self.dirty {
+        if self.dirty || !self.autosave {
             return;
         }
         let saved = self.saved.load(std::sync::atomic::Ordering::Relaxed);
@@ -2615,9 +2675,6 @@ impl Session {
     /// 压缩=entry 之后，**不再需要整份重写**：日志里多一条"这段被摘要替代"的记录即可，
     /// 而原文（`context/` / `windows/`）与历史 entry 都还在 —— 于是 fork 点也不会因为压缩而失效。
     fn maybe_compact_tracked(&mut self) -> (context::CompactStats, Vec<context::CompactEvent>) {
-        if !self.durable {
-            return (ephemeral_skip(), Vec::new());
-        }
         let mut tracked = context::Tracked {
             ids: &mut self.ids,
             ops: Vec::new(),
@@ -2683,9 +2740,6 @@ impl Session {
     /// 手动压缩（`/compact`）：不看水位，按 `mode` 压；轮次级一路压到不能再压。
     /// **不含会话级**（整窗口归档是 `/clear` 的事）。
     pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
-        if !self.durable {
-            return ephemeral_skip();
-        }
         let (stats, events) = self.compact_inner(mode);
         for e in &events {
             self.bus.send(
@@ -3014,7 +3068,7 @@ impl Session {
     /// （父前缀在父文件里、`header.fork` 指过去，`history()` 不会替你拼回去）。
     fn transcript_for_tools(&self) -> Option<PathBuf> {
         let live = self.path.join(crate::entry::FILE);
-        (self.durable && live.exists()).then_some(live)
+        live.exists().then_some(live)
     }
 
     /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
@@ -3066,11 +3120,6 @@ impl Session {
     /// 返回归档后手上的窗口块**总数**（调用方拿去提示）；落盘失败则原样返回、**不动窗口**
     ///（宁可不清，也不能把历史弄丢）。
     pub fn clear_window(&mut self) -> std::io::Result<usize> {
-        if !self.durable {
-            return Err(std::io::Error::other(
-                "临时会话（ephemeral）没有归档目录，/clear 不可用",
-            ));
-        }
         // `[compaction.session]` 没配就用默认值（head/tail 只影响摘要保留几轮）
         let session_config = self
             .config
@@ -3201,8 +3250,8 @@ impl Session {
         Self::with_durability(path, config, llm, registry, true)
     }
 
-    /// 构造本体：`durable` 一开局就定死 —— 临时会话必须在**第一次 `log_append` 之前**就是
-    /// `false`，否则那个「每事件落盘」会把 `ephemeral-…` 目录建出来（构造期也会推 entry）。
+    /// 构造本体：`durable`（要不要活过进程）与 `autosave`（每事件落盘）一开局就定死：
+    /// 普通会话两个都是 `true`，**暂存会话**（`Session::staging`）都是 `false`。
     fn with_durability(
         path: PathBuf,
         config: &Config,
@@ -3219,6 +3268,7 @@ impl Session {
         let mut session = Self {
             path,
             durable,
+            autosave: durable,
             config: config.clone(),
             llm,
             registry,
@@ -3381,9 +3431,6 @@ impl Session {
     /// 顺带它也是一把**会话锁**：拿不到锁说明另一个进程正在跑同一个会话 —— 那时
     /// **不写** runtime entry（两条互相矛盾的 pid 记录比没有更糟），只留一条告警。
     pub fn announce_running(&mut self) -> Option<std::fs::File> {
-        if !self.durable {
-            return None;
-        }
         // 新会话这时目录还没建（`open_session` 只构造、不落盘）——这里顺手建出来。
         if let Err(e) = std::fs::create_dir_all(&self.path) {
             crate::log::warn(format!("建不了会话目录 {}: {e}", self.path.display()));
@@ -3473,8 +3520,8 @@ impl Session {
     /// `drain_inbox` 与常驻模式的 [`Session::next_inbox`] 共用这一份解析。
     fn pull_inbox_file(&mut self) -> Vec<Message> {
         let mut out: Vec<Message> = Vec::new();
-        if !self.durable || !self.path.is_dir() {
-            return out; // 临时会话 / 目录还没建：跨进程那条路不适用
+        if !self.path.is_dir() {
+            return out; // 目录还没建：跨进程那条路不适用
         }
         let inbox = self.path.join("inbox.jsonl");
         // 防御：一条投递 ≤ 2 KiB（`mail` 的上限），这里再兜一层，别让一个坏文件吃光内存。
@@ -3827,37 +3874,75 @@ mod tests {
         Registry::new(Default::default())
     }
 
-    /// 跑一批工具的会话（不落盘、不碰 `~/.pie`）：`tool_call` 只需要一个 `&Session`。
+    /// 跑一批工具的会话（**暂存**会话：不碰真实的 `~/.pie`，用完自毁）。
     fn session() -> Session {
-        Session::ephemeral(&Config::default(), llm(), registry())
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pie-staging-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let config = Config {
+            storage: config::Storage::at(root),
+            ..Config::default()
+        };
+        Session::staging(&config, llm(), registry())
     }
 
-    /// 临时会话是**只读**的：`save` / `compact` / `/clear` 全拒（且都没副作用）。
+    /// **暂存会话跟普通会话只有两处不同**：目录在 `.staging/` 下、活不过进程（`save()` 才提升）。
+    /// 其余一律照常 —— 这里钉的就是“能写”：压缩、`/clear`、租约都工作。
     #[test]
-    fn ephemeral_session_refuses_every_kind_of_write() {
-        use crate::context::CompactMode;
-
+    fn staging_session_writes_like_a_normal_one_and_promotes_on_save() {
         let mut s = session();
-        assert!(!s.is_durable(), "ephemeral 就是非落盘");
-
-        let err = s.save().expect_err("临时会话不能存盘");
-        assert!(err.contains("ephemeral"), "{err}");
-
-        let stats = s.compact(CompactMode::Tools);
-        assert_eq!(stats.tools + stats.turns, 0, "什么都没压");
+        assert!(!s.is_durable(), "暂存会话还没提升");
+        let staging_path = s.path.clone();
         assert!(
-            stats
-                .skipped
-                .as_deref()
-                .unwrap_or_default()
-                .contains("临时会话"),
+            staging_path
+                .components()
+                .any(|c| c.as_os_str() == STAGING_DIR),
+            "目录该在 `.staging/` 下：{}",
+            staging_path.display()
+        );
+        assert!(
+            config::name_of(&staging_path).starts_with("chat-"),
+            "id 不能带 `ephemeral-`（提升后 id = 目录名）：{}",
+            staging_path.display()
+        );
+
+        // ① 压缩不再被拒（旧行为是 `ephemeral_skip()`：不管配置怎样都直接跳）
+        //    （这里 `Config::default()` 没配 `[compaction]`，所以 legit 的 skip 理由会是“未配置” ——
+        //      要钉的是“**不再因为暂存会话**被跳过”）
+        let stats = s.compact(crate::context::CompactMode::Tools);
+        let why = stats.skipped.clone().unwrap_or_default();
+        assert!(
+            !why.contains("暂存") && !why.contains("ephemeral"),
             "{stats:?}"
         );
 
-        let err = s.clear_window().expect_err("临时会话不能 /clear");
-        assert!(err.to_string().contains("ephemeral"), "{err}");
+        // ② 租约能写（`task` 判活靠它；旧行为直接 `None`）
+        let lease = s.announce_running().expect("暂存会话也该能持租约");
+        drop(lease);
 
-        assert!(!s.path.exists(), "一圈下来不该在盘上留下任何东西");
+        // ③ `save()` = **提升**：目录搬到 `<sessions>/<id>/`，id 不变
+        let id = config::name_of(&staging_path);
+        s.save().expect("暂存会话能提升");
+        assert!(s.is_durable(), "提升之后就是普通会话");
+        assert_eq!(config::name_of(&s.path), id, "id 不跟着变");
+        assert!(!staging_path.exists(), "旧位置该没了");
+        assert!(
+            s.path.join(crate::entry::FILE).exists(),
+            "真相文件落在新位置"
+        );
+        assert!(
+            s.path.components().all(|c| c.as_os_str() != STAGING_DIR),
+            "不在 `.staging/` 下了：{}",
+            s.path.display()
+        );
+
+        // 提升后再存一次也不炸（目标已存在就是它自己）
+        s.save().expect("幂等");
+        let _ = std::fs::remove_dir_all(&s.path);
     }
 
     // ---------------------------------------------------------------- 收件箱
@@ -5024,7 +5109,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         let mut out = ToolOutput {
             attachments: vec![Attachment::Image {
                 path: png.clone(),
@@ -5054,7 +5139,7 @@ mod tests {
     fn thinking_levels_follow_the_model_entry() {
         let _g = env_lock();
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         assert_eq!(
             s.thinking_levels(),
             ["none", "low", "high", "max"],
@@ -5083,7 +5168,7 @@ mod tests {
     fn document_budget_downgrades_the_oldest_parts() {
         let _g = env_lock();
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         let push = |s: &mut Session, id: &str| {
             s.messages.push(Message::user_with_attachments(
                 "",
@@ -5125,7 +5210,7 @@ mod tests {
         assert!(!s.enforce_document_budget(false), "已经不超了");
 
         // 兜底：认不出哪些是文档（`doc_files` 空）也要能压
-        let mut blind = Session::ephemeral(&config, llm(), registry());
+        let mut blind = Session::staging(&config, llm(), registry());
         for i in 0..22 {
             push(&mut blind, &format!("file-x{i}"));
         }
@@ -5150,7 +5235,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         let mut out = ToolOutput {
             attachments: vec![Attachment::File {
                 path: pdf.clone(),
@@ -5198,7 +5283,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         let mut out = ToolOutput::text("ok");
         out.headers.push(("lines".into(), json!("1-1")));
         out.headers.push((
@@ -5259,7 +5344,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
         let mut out = ToolOutput {
             attachments: vec![Attachment::Image {
@@ -5325,20 +5410,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ephemeral 会话没地方放副本（不建 `ephemeral-*` 目录）→ 回落全局池。
+    /// 图片副本跟会话走（`<会话>/files/`）—— 暂存会话也一样，随它一起被回收。
     #[test]
-    fn store_copy_falls_back_to_the_global_pool_for_ephemeral() {
+    fn store_copy_lands_under_a_staging_session_too() {
         let _g = env_lock();
-        let dir = pie_dir_tmp("copy-eph");
-        let s = Session::ephemeral(&Config::default(), llm(), registry());
-        let path = s.store_copy(b"bytes", ".jpg").expect("兜底落盘");
+        let s = session();
+        let path = s.store_copy(b"bytes", ".jpg").expect("跟会话落盘");
         assert!(
-            path.starts_with(config::Storage::default().files()),
-            "全局池：{}",
-            path.display()
+            path.starts_with(&s.path),
+            "该落在会话目录下：{} vs {}",
+            path.display(),
+            s.path.display()
         );
-        assert!(!s.path.exists(), "ephemeral 目录不该被建出来");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 没开 `files.api`（或模型不支持）时不上传，但**会话里的副本照落**（那就是原件）；
@@ -5372,7 +5455,7 @@ mod tests {
         );
         assert!(
             !storage().files().exists(),
-            "全局池是 ephemeral 的兜底，durable 会话不该往这儿写"
+            "全局池只给没有会话语境的裸 `Ctx` 兜底"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5431,7 +5514,7 @@ mod tests {
         let dir = pie_dir_tmp("full-history");
         std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
 
         // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）
         let full_text = "line1\nline2\nline3\n";
@@ -5497,7 +5580,7 @@ mod tests {
         let dir = pie_dir_tmp("full-history-gone");
         std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
 
         let turn = raw("[]", "turn");
         let mut summary =
@@ -5539,7 +5622,7 @@ mod tests {
         assert!(body.contains("第一问"), "{body:?}");
 
         // 临时会话：不落盘 → 没有转录文件
-        let mut e = Session::ephemeral(&config, llm(), registry());
+        let mut e = Session::staging(&config, llm(), registry());
         e.push_user("hi");
         assert_eq!(e.transcript_for_tools(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6069,7 +6152,7 @@ mod tests {
             compaction: Some(config::CompactionConfig::default()),
             ..Config::default()
         };
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
 
         let before = s.messages[0].content_text();
         let heading = format!("<{}>", crate::config::RUNTIME);
@@ -6309,7 +6392,7 @@ mod tests {
                 max_retries: 0,
                 ..Config::default()
             };
-            let mut s = Session::ephemeral(
+            let mut s = Session::staging(
                 &config,
                 LlmClient::new(&config).expect("client"),
                 registry(),
@@ -6347,7 +6430,7 @@ mod tests {
                 max_retries: 0,
                 ..Config::default()
             };
-            let mut s = Session::ephemeral(
+            let mut s = Session::staging(
                 &config,
                 LlmClient::new(&config).expect("client"),
                 registry(),
@@ -6394,7 +6477,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
             let config = Config::default();
-            let mut s = Session::ephemeral(&config, llm(), registry());
+            let mut s = Session::staging(&config, llm(), registry());
             let before = s.messages.len();
             let answer = s
                 .retry(None, None, RequestOptions::default())
@@ -6412,7 +6495,7 @@ mod tests {
     #[test]
     fn has_pending_turn_tracks_a_dangling_question() {
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         assert!(!s.has_pending_turn(), "新会话（只有 system）没有可接的");
         s.push_user("在看吗？");
         assert!(s.has_pending_turn(), "问了没人答 → 可以接");
@@ -6439,7 +6522,7 @@ mod tests {
                 max_retries: 0,
                 ..Config::default()
             };
-            let mut s = Session::ephemeral(
+            let mut s = Session::staging(
                 &config,
                 LlmClient::new(&config).expect("client"),
                 registry(),
@@ -6492,7 +6575,7 @@ mod tests {
                 max_retries: 0,
                 ..Config::default()
             };
-            let mut s = Session::ephemeral(
+            let mut s = Session::staging(
                 &config,
                 LlmClient::new(&config).expect("client"),
                 registry(),
@@ -6712,7 +6795,7 @@ mod tests {
     #[test]
     fn sanitize_history_patches_empty_assistant_before_a_request() {
         let config = Config::default();
-        let mut s = Session::ephemeral(&config, llm(), registry());
+        let mut s = Session::staging(&config, llm(), registry());
         s.push_user("你好");
         s.push_message(crate::llm::Message {
             role: "assistant".into(),
@@ -6768,13 +6851,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 临时会话：**push 消息也不落盘**（每事件落盘只对 durable 会话生效）。
+    /// 暂时会话：**消息只进内存**（`autosave = false`）：`save()` 提升时才一次写清。
     #[test]
-    fn an_ephemeral_session_never_writes_even_after_messages() {
+    fn a_staging_session_keeps_messages_in_memory_until_saved() {
         let mut s = session();
         assert!(!s.is_durable());
         s.push_user("你好");
-        assert!(!s.path.exists(), "临时会话不该建目录：{}", s.path.display());
+        assert!(!s.path.exists(), "暂存会话不该建目录：{}", s.path.display());
+        s.save().expect("提升时一次写清");
+        assert!(s.path.join(crate::entry::FILE).exists());
+        let _ = std::fs::remove_dir_all(&s.path);
     }
 
     /// 一行坏就整份会话打不开（`-r` 报错）比丢那一行差得多：残行 / 非法 UTF-8 都要忍。

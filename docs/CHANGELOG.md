@@ -2,6 +2,58 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（`fork` 收成一个入口：`Name::{Auto, Id}`）
+
+`fork(Inherit)` 与 `fork_named(Inherit, name)` 合并成 **`fork(Inherit, Name)`**：
+
+| `Name` | 落点 | 撞名 |
+| --- | --- | --- |
+| `Auto` | `<父>/children/fork-<毫秒>-<进程内序号>/` | 不查（key 每次新） |
+| `Id("writer")` | `<父>/children/writer/` | **查**（盘上有 `session.jsonl` 或本进程路由表里有活会话 → `Args`） |
+
+两条决定：
+
+1. **持久性不归 `Name` 管**：父有落点 → 子落 `children/`；父是**暂存会话**（`.staging/`）→ 子也在里面，
+   父 `save()` 提升时整棵树跟着 `rename`（同 FS 原子）。所以 `Name` 只回答“叫什么”，不回答“要不要留”。
+2. **`Name::Id` 不静默改名**（`sanitize_key(name) != name` 就报错）：名字就是身份，
+   团队里靠它寻址（`send("writer", ..)`）。
+
+`Pie::ephemeral()` **保持原名不动**：staging 落地后它表达的是**生命周期**（暂存视图、活不过进程、
+`save()` 才提升），不是“不能写”。`Session::staging` 与它是一个事情的两层（目录机制 / 视图语义）。
+
+## 2026-12-09（`Session::ephemeral` → `Session::staging`：会话只有一处不同）
+
+起因：`durable = false` 一个 bool 挂了 **7 道写盘门禁**（`save` / 每事件追加 / 自动压缩 / 手动压缩 /
+`clear_window` / 租约 / `inbox.pos`），而其中只有前两道是“会话内容”，其余都是**功能性小写**。
+后果是一堆“临时会话不能……”：
+
+| 以前 `ephemeral` 下 | 现在 |
+| --- | --- |
+| 根本不压缩（`ephemeral_skip()`）→ 长上下文直接爆窗口（而 `batch` 正是它的主用户） | 正常压缩 |
+| 工具输出超限只能丢尾巴，全文不可恢复 | 有 `context/` 可落 |
+| `pull_inbox_file` 直接早退 → 收不到跨进程消息 | 正常收 |
+| `announce_running` → `None` → `task` 判活失明 | 正常持租约 |
+| `task spawn` 的账本兜底到 `<cwd>/.pie/tasks` | 归到自己的 `children/` |
+| 图片副本回落全局池 `files/` | 跟会话走（随目录一起回收） |
+
+### 现在
+
+- `Session::ephemeral` → **`Session::staging`**：目录在 `<sessions>/.staging/<id>/`，
+  **写法跟普通会话一模一样**，只差两件事：
+  1. **看不见**：`sessions -l` / `-r` / `cli::latest_session` 不扫 `.staging`；
+  2. **活不过进程**：`Drop` 删目录；要留就 `save()` —— 它是**提升**：
+     `rename(<sessions>/.staging/<id>, <sessions>/<id>)`（同 FS 原子、零拷贝），之后 `durable = true`。
+- `durable` 的语义从“能不能写”收成“**已提升**吗”，`autosave` 才管“要不要每事件写”
+  （暂存会话默认 `false`：攒到提升时一次写清）。
+- id 不再叫 `ephemeral-<戳>` 而直接是 **`chat-<戳>`**：`header.id` 取自路径末段（`path_name_hint`），
+  提升后 id 必须与目录名一致（否则 `-r` 会显示个怪名字）。
+
+### 没变的（仍分两档）
+
+「**目录在 `.staging/` 还是 `sessions/<id>/` + 要不要提升**」仍是一维差异；`Pie::ephemeral`
+（暂存视图，`batch` 每条用它）与 `Session::is_durable()` 都还在，只是语义修正了。
+`hub.db` / `files/` 仍是 **scope 级**（不跟会话走）：临时会话会留 scope 级痕迹，这一点没变。
+
 ## 2026-12-08（`hub` 收口：寻址/投递各一份，`mail` 并入 `task send`）
 
 背景：`Pie::send` / 扩展动作 `send` / `mail` 工具 / `task send` **四处**各自实现“把一句话送到

@@ -74,6 +74,12 @@ pub fn latest_session(
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_dir())
+            // **暂存会话不算历史**：`sessions/.staging/<id>/` 还没 `save()` 提升，
+            // `-r` / `sessions -l` 不该挑中它（它是“活不过进程”的那半）。
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n != crate::session::STAGING_DIR)
+            })
             .filter(|p| session_parent(p).is_none())
             .filter_map(|session| {
                 let file = [crate::entry::FILE, "messages.jsonl"]

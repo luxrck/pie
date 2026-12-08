@@ -547,7 +547,7 @@ async fn run(cli: Cli) -> i32 {
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
     // 回合循环现在就在 `Session::aturn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut session = Session::ephemeral(&config, client, registry);
+    let mut session = Session::staging(&config, client, registry);
     let _deltas = session.on("content_delta", move |ev| {
         print_event(ev, mode);
         Ok(())
@@ -1248,7 +1248,7 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let session = Session::ephemeral(&config, llm, tools);
+        let session = Session::staging(&config, llm, tools);
 
         assert_eq!(
             result_text(&session, "答案", Mode::Text, None),
@@ -1273,8 +1273,8 @@ mod tests {
                 .unwrap()
                 .rsplit('/')
                 .next()
-                .is_some_and(|id| id.starts_with("ephemeral-")),
-            "session 现在是**会话目录**：{json}"
+                .is_some_and(|id| id.starts_with("chat-")),
+            "session 现在是**会话目录**（一次性模式是 `.staging/chat-<戳>`）：{json}"
         );
 
         let transcript = result_text(&session, "答案", Mode::Transcript, None).unwrap();

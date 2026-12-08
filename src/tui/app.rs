@@ -3478,7 +3478,7 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let (mut app, rx) = App::new(Session::ephemeral(&config, llm, tools), None, None);
+        let (mut app, rx) = App::new(Session::staging(&config, llm, tools), None, None);
         // 测试里别真去起子进程渲染 `/task`（那会跑测试自己的可执行文件）
         app.view_render = false;
         (app, rx)
@@ -4238,7 +4238,7 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let mut session = Session::ephemeral(&config, llm, tools);
+        let mut session = Session::staging(&config, llm, tools);
         session
             .messages
             .push(crate::llm::Message::user("上次的问题"));
@@ -4267,7 +4267,7 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let mut session = Session::ephemeral(&config, llm, tools);
+        let mut session = Session::staging(&config, llm, tools);
         session.messages.push(crate::llm::Message::user("第一句"));
         session.messages.push(crate::llm::Message::assistant("答"));
         // 注入的图片（`synthetic`）与扩展的 `hidden` 消息都不是用户敲的 → 不进历史
@@ -5151,7 +5151,7 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let mut app = App::new(Session::ephemeral(&config, llm, tools), None, None).0;
+        let mut app = App::new(Session::staging(&config, llm, tools), None, None).0;
 
         let before = app.render_to_string(90, 16);
         assert!(
@@ -5939,7 +5939,7 @@ mod tests {
             ..Default::default()
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
-        let mut session = Session::ephemeral(
+        let mut session = Session::staging(
             &config,
             llm,
             crate::tools::Registry::new(Default::default()),

@@ -1142,14 +1142,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// `fork` 的共用实现：`name` 给了就走 `fork_named`（有名子会话，团队里按名字寻址）。
+/// `fork` 的共用实现：`name` 给了就当子会话的名字（团队里按名字寻址）。
 fn fork_with(
     pie: &pie::Pie,
     name: Option<&str>,
     how: pie::Inherit<'_>,
 ) -> Result<pie::Pie, pie::Error> {
     match name {
-        Some(n) => pie.fork_named(how, n),
-        None => pie.fork(how),
+        Some(n) => pie.fork(how, pie::Name::Id(n)),
+        None => pie.fork(how, pie::Name::Auto),
     }
 }

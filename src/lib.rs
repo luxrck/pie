@@ -71,7 +71,7 @@ pub use judge::{
 pub use llm::ResponseFormat;
 pub use pie::{
     Batch, Brief, Chat, ChatOutcome, Collected, Completion, Error, ErrorPolicy, Failure, FromBatch,
-    Inherit, IntoTools, Iter, Json, LlmOptions, LoadOptions, Meta, Pie, Policy, Progress,
+    Inherit, IntoTools, Iter, Json, LlmOptions, LoadOptions, Meta, Name, Pie, Policy, Progress,
     ProgressBar, ProgressState, Prompt, Round, SPAWN_CONCURRENCY, Sample, SampleStream, Source,
     Stats, Step, iter, ok,
 };

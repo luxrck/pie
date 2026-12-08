@@ -186,7 +186,7 @@ impl PySession {
     #[staticmethod]
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(CoreSession::ephemeral(&core_config, llm, tools))
+        Self::wrap(CoreSession::staging(&core_config, llm, tools))
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 `meta.json` + `messages.jsonl`）。

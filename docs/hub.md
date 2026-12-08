@@ -280,7 +280,7 @@ _max_workers = 2
 子进程启动时**自己**写（父不写子目录）：`pid` / `started` / `mode` / `prompt` / `tools` ——
 所以父重启后 `list` 仍能显示“谁在干什么”。`prompt` 存完整（列表显示时截断）。
 
-- **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork_named` 同一形状）→
+- **子会话目录**默认 `<当前会话目录>/children/<name>`（与 `Pie::fork(.., Name::Id(..))` 同一形状）→
   事后 `pie -s <目录>` 能接管；
 - **默认名 = `<agent 或 task>-<prompt 的 hash 前 8 位>`**（不再用 `task-1` 这种序号）：
   同一个 prompt 重跑 = 同名 → 旧会话归档；只有撞上**活着的**同名才加 `-2`。
