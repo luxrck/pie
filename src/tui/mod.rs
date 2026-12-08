@@ -31,6 +31,7 @@ pub mod pane;
 #[cfg(feature = "repl")]
 pub mod repl;
 pub mod status;
+pub mod tabs;
 pub mod theme;
 
 use crate::session::Session;

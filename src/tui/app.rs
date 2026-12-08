@@ -53,6 +53,7 @@ use super::pane::{self, Cell, Pane};
 #[cfg(feature = "repl")]
 use super::repl::Repl;
 use super::status::{self, Activity, Snapshot};
+use super::tabs::{KeyOutcome, LinesTab, Tabs, TailTab};
 use super::theme::{Palette, Status};
 
 /// 当前顶层视图（tab）。
@@ -119,96 +120,6 @@ const TOAST_TTL: Duration = Duration::from_secs(3);
 /// 真正的失效信号是「回合 / `!cmd` 结束」（那时可能刚写过文件），这个是兑底：外部
 /// （编辑器、别的进程）改了文件也能自己好。
 const FILE_INDEX_TTL: Duration = Duration::from_secs(60);
-
-/// 一个扩展 tab（`ui.tab-*` 推来的）：只存**宿主缓存的行**，排版归 App。
-struct ExtTab {
-    /// 状态栏上的短标记（扩展给的，≤2 字符）。
-    label: String,
-    /// 全量行（**整份替换**，不是增量）。
-    lines: Vec<crate::ui::TabLine>,
-}
-
-/// `/task tail` 的实时视图：**tail -f 一个 task 的轨迹**（`session.jsonl`）。
-///
-/// 只读被 tail 的那个文件；`lines` 是已经渲染好的**人类可读**行（不是原始 JSON）。
-struct Follow {
-    dir: PathBuf,
-    /// 已读到的字节偏移（只消费完整行）。
-    pos: u64,
-    /// 已经解析成消息的轨迹（与主界面同一套 `Cell`，所以渲染/折行/样式全都复用）。
-    cells: Vec<Cell>,
-    /// 排版缓存（与主界面同一个 `Pane`：按当前宽度折行、增量重建）。
-    pane: Pane,
-    /// 上次轮询的时刻（节流到 200ms，别每帧读盘）。
-    at: Instant,
-    /// 离底行数（0 = 贴底跟随）。
-    scroll: u16,
-}
-
-impl Follow {
-    /// 最多留多少条消息（tail 的语义是"只看最近的"；多了丢最旧）。
-    const MAX_CELLS: usize = 200;
-
-    fn new(dir: PathBuf) -> Self {
-        let mut f = Self {
-            dir,
-            pos: 0,
-            cells: Vec::new(),
-            pane: Pane::default(),
-            at: Instant::now(),
-            scroll: 0,
-        };
-        f.poll();
-        f
-    }
-
-    /// 读新增内容并转成 `Cell`（**只消费完整行**：写方可能正写到一半）。
-    ///
-    /// 走 `Cell::from_messages`（主界面回放也用它）—— 所以折行、markdown、工具行、配色
-    /// 与消息流**完全一样**，不需要第二套渲染。
-    fn poll(&mut self) {
-        let path = self.dir.join(crate::entry::FILE);
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            return;
-        };
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        if file.seek(SeekFrom::Start(self.pos)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        for line in text.split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break; // 半行：下次再读
-            }
-            self.pos += line.len() as u64;
-            let raw = line.trim_end_matches('\n');
-            if raw.is_empty() {
-                continue;
-            }
-            let Ok(entry) = serde_json::from_str::<crate::entry::Entry>(raw) else {
-                continue;
-            };
-            if let crate::entry::Entry::Message { message, .. } = entry {
-                self.cells.extend(Cell::from_messages(&[message]));
-            }
-            while self.cells.len() > Self::MAX_CELLS {
-                self.cells.remove(0);
-            }
-        }
-    }
-
-    /// 可滚的最大**显示行**数（贴底 = 0）：读的是上一帧 `pane` 的排版结果。
-    fn max_scroll(&self, height: usize) -> u16 {
-        self.pane
-            .total()
-            .saturating_sub(height)
-            .min(u16::MAX as usize) as u16
-    }
-}
 
 /// 一个**等用户回答**的问题（`ui.select` / `confirm` / `input`）。
 ///
@@ -378,8 +289,7 @@ pub struct App {
     task_children: PathBuf,
     /// `PIE_STARTUP=1` 时的启动计时：`(起点, 各阶段, 要不要写文件)`；首帧画完就消费掉。
     pub(crate) startup: Option<(Instant, Vec<(&'static str, u128)>, bool)>,
-    /// `/task follow` 的实时视图（tail -f 一个 task 的轨迹）；`Some` 时压过消息流。
-    follow: Option<Follow>,
+    /// `/task follow` 的实时视图已经并进 `tabs`（key = `task:<id>`）。
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
@@ -402,12 +312,11 @@ pub struct App {
     info_panel_is_tasks: bool,
     /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
     view_render: bool,
-    /// 扩展的 tab 面板（`ui.tab-*`）：键是 `"<扩展名>:<自己的 id>"`，内容由扩展**推**过来。
-    ext_tabs: std::collections::BTreeMap<String, ExtTab>,
+    /// 正文区的标签页（`/tab <key>`）：`repl` / `task:<id>` / `ext:<owner>:<id>`（见 `tabs`）。
+    /// `active == None` = 对话（“家”）。
+    tabs: Tabs,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
     asks: std::collections::VecDeque<Asking>,
-    /// 当前显示的扩展 tab（`Some` 时压过 `tab` 的 body 渲染）。
-    active_ext: Option<String>,
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
     ///
     /// 从 `SessionState` 那个槽里取（`Session::attach_routes` 已经装好），所以**不需要
@@ -615,7 +524,6 @@ impl App {
             task_state,
             task_children,
             startup: None,
-            follow: None,
             task_hint_at: None,
             info_panel: None,
             task_view: TaskViewState::default(),
@@ -623,9 +531,8 @@ impl App {
             task_view_spec,
             info_panel_is_tasks: false,
             view_render: true,
-            ext_tabs: std::collections::BTreeMap::new(),
+            tabs: Tabs::new(),
             asks: std::collections::VecDeque::new(),
-            active_ext: None,
             #[cfg(feature = "wasm")]
             wasm_ext: wasm_ext.clone(),
             palette_index: 0,
@@ -761,9 +668,9 @@ impl App {
                 _ = ticker.tick() => {
                     self.frame = self.frame.wrapping_add(1);
                     // 只有「有东西在动」才值得重画（流式 / 思考计时 / 重试倒计时）。
-                    // ⚠ `follow` 也算：它是 tail -f —— 空转不重画就永远看不到新行（`poll_follow`
-                    // 挂在 `render` 里，不画 = 不读盘）。
-                    if self.busy || self.toast.is_some() || self.follow.is_some() {
+                    // ⚠ 有 tab 也算（tail 是 `tail -f`：空转不重画就永远看不到新行；
+                    // `tabs.poll` 挂在 `render` 里，不画 = 不读盘）。
+                    if self.busy || self.toast.is_some() || self.tabs.active_key().is_some() {
                         self.needs_draw = true;
                     }
                 }
@@ -1111,6 +1018,22 @@ impl App {
         if self.ext_consumes_key(&key) {
             return;
         }
+        // 正文区归某个 tab 时，**键先给它**（`Close` = Esc 回对话）。
+        if self.tabs.active_key().is_some() {
+            let outcome = self
+                .tabs
+                .active_mut()
+                .map(|v| v.on_key(&key))
+                .unwrap_or(KeyOutcome::Ignored);
+            match outcome {
+                KeyOutcome::Consumed => return,
+                KeyOutcome::Close => {
+                    self.show_chat();
+                    return;
+                }
+                KeyOutcome::Ignored => {}
+            }
+        }
         // REPL 画布自己的键（`Alt+↑↓` / `PgUp`/`PgDn` 滚的是画布）。语义住在 `Repl::on_key`，
         // 这里只转发：少一个“这个键在两个视图里意思不同”的分叉点。
         #[cfg(feature = "repl")]
@@ -1412,29 +1335,31 @@ impl App {
         self.start_turn(Some(text));
     }
 
-    /// `/task follow <id>`：进实时视图（tail -f 它的 `session.jsonl`）。
+    /// `/tab task:<id>`（旧名 `/task follow <id>`）：打开/切到那个 task 的实时视图。
     fn start_follow(&mut self, id: String, dir: PathBuf) {
-        self.follow = Some(Follow::new(dir));
-        // 与扩展 tab 互斥（两者都占正文区）
-        self.active_ext = None;
-        self.status_extra.remove("ui:tab");
-        self.status_extra
-            .insert("follow".to_string(), format!("follow {id}"));
+        let key = format!("task:{id}");
+        if !self.tabs.contains(&key) {
+            self.tabs.open(key.clone(), Box::new(TailTab::new(dir)));
+        }
+        self.show_tab(&key);
         // 别让补全面板挡着它
         self.palette_hidden = true;
     }
 
-    /// 轮询被 tail 的文件（200ms 节流）：有新行就进 `lines`，下一帧自然画出来。
-    fn poll_follow(&mut self, now: Instant) {
-        const EVERY: Duration = Duration::from_millis(200);
-        let Some(f) = self.follow.as_mut() else {
-            return;
-        };
-        if now.duration_since(f.at) < EVERY {
+    /// 切到某个 tab（状态栏那段标记也一起换）。
+    fn show_tab(&mut self, key: &str) {
+        if !self.tabs.set_active(Some(key.to_string())) {
             return;
         }
-        f.at = now;
-        f.poll();
+        #[cfg(feature = "repl")]
+        {
+            self.tab = Tab::Chat;
+        }
+        self.status_extra.remove("follow");
+        let label = self.tabs.get(key).map(|v| v.label()).unwrap_or_default();
+        let short: String = label.chars().take(2).collect();
+        self.status_extra
+            .insert("ui:tab".to_string(), format!("[{short}]"));
     }
 
     /// 状态栏那段 `2 running`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
@@ -2182,13 +2107,9 @@ impl App {
 
     /// `Esc`（对话视图）：按优先级依次收选区 / 面板 / 停回合 / 清输入。
     fn on_escape(&mut self) {
-        // tail 视图：`Esc` 先回主界面（与 `/tab off` 同一个出口）
-        if self.follow.is_some() {
-            self.show_chat();
-            return;
-        }
-        // 在扩展 tab 里：`Esc` 先退出那个 tab（与 REPL 画布同一口径）
-        if self.active_ext.is_some() {
+        // 在某个 tab 里（repl / task tail / 扩展）：`Esc` 先回对话（与 `/tab off` 同一个出口）。
+        // 视图**不销毁** —— 要收掉它用 `/tab close`。
+        if self.tabs.active_key().is_some() {
             self.show_chat();
             return;
         }
@@ -2267,35 +2188,45 @@ impl App {
         use crate::ui::UiMsg;
         match msg {
             UiMsg::TabOpen { key, label } => {
-                self.ext_tabs
-                    .entry(key)
-                    .or_insert_with(|| ExtTab {
-                        label: label.clone(),
-                        lines: Vec::new(),
-                    })
-                    .label = label.clone();
+                match self.tabs.get_mut(&key) {
+                    // 已存在：只换 label（内容等 `TabPush`）
+                    Some(v) => {
+                        if let Some(lines_tab) = v.as_lines() {
+                            *lines_tab.label_mut() = label;
+                        }
+                    }
+                    None => self
+                        .tabs
+                        .open(key, Box::new(LinesTab::new(label, Vec::new()))),
+                }
             }
             UiMsg::TabPush { key, lines } => {
                 // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
-                let label = key
+                let label: String = key
                     .rsplit(':')
                     .next()
                     .unwrap_or("?")
                     .chars()
                     .take(2)
                     .collect();
-                self.ext_tabs
-                    .entry(key)
-                    .or_insert_with(|| ExtTab {
-                        label,
-                        lines: Vec::new(),
-                    })
-                    .lines = lines;
+                let kind = self.tabs.get_mut(&key).map(|v| v.as_lines().is_some());
+                match kind {
+                    // 已存在的行视图：整份替换（`TabPush` 的语义）
+                    Some(true) => {
+                        if let Some(lines_tab) = self.tabs.get_mut(&key).and_then(|v| v.as_lines())
+                        {
+                            lines_tab.set_lines(lines);
+                        }
+                    }
+                    // tail / 画布不吃 push
+                    Some(false) => {}
+                    None => self.tabs.open(key, Box::new(LinesTab::new(label, lines))),
+                }
             }
-            UiMsg::TabFocus { key } => self.show_ext_tab(&key),
+            UiMsg::TabFocus { key } => self.show_tab(&key),
             UiMsg::TabClose { key } => {
-                self.ext_tabs.remove(&key);
-                if self.active_ext.as_deref() == Some(key.as_str()) {
+                self.tabs.close(&key);
+                if self.tabs.active_key().is_none() {
                     self.show_chat();
                 }
             }
@@ -2318,63 +2249,74 @@ impl App {
         }
     }
 
-    /// `/tab`：无参 = 列出所有扩展 tab；`off` = 回对话；否则按 key 或 label 切过去。
+    /// `/tab`：无参 = 列出所有 tab；`off`（或 `chat`）= 回对话；`close [key]` = 收掉；
+    /// 否则按 key / 短名 / label 切过去。
     fn switch_ext_tab(&mut self, arg: &str) {
-        if arg == "off" {
+        let arg = arg.trim();
+        if arg == "off" || arg == "chat" {
             self.show_chat();
             return;
         }
+        // `/tab repl`：画布暂时还是 `Tab::Repl`（下一步并进注册表）
+        #[cfg(feature = "repl")]
+        if arg == "repl" {
+            self.show_chat();
+            self.tab = Tab::Repl;
+            return;
+        }
+        if let Some(want) = arg.strip_prefix("close") {
+            let want = want.trim();
+            let key = if want.is_empty() {
+                self.tabs.active_key().map(str::to_string)
+            } else {
+                self.tabs.resolve(want)
+            };
+            match key {
+                Some(key) => {
+                    self.tabs.close(&key);
+                    if self.tabs.active_key().is_none() {
+                        self.show_chat();
+                    }
+                    self.toast(&format!("已收掉 tab {key}"), true);
+                }
+                None => crate::log::warn("/tab close：现在没有这个 tab"),
+            }
+            return;
+        }
         if arg.is_empty() {
-            // tail 视图也占着正文区：`/tab` 至少要说一句它怎么退（否则面板里一片空白时更懵）。
-            if self.follow.is_some() {
-                self.toast("正在 tail 一个 task：`/tab off` 或 Esc 回主界面", true);
+            if self.tabs.is_empty() {
+                let mut hint = "现在没有 tab（`/task follow <id>` 可开一个 task 的轨迹".to_string();
+                hint.push_str("；扩展可以 `ui.tab-open`）");
+                crate::log::warn(hint);
                 return;
             }
-            if self.ext_tabs.is_empty() {
-                crate::log::warn("/tab：现在没有扩展 tab");
-                return;
-            }
-            let list: Vec<String> = self
-                .ext_tabs
+            let keys = self.tabs.keys();
+            let list: Vec<String> = keys
                 .iter()
-                .map(|(k, t)| format!("{}（{}）", k, t.label))
+                .map(|k| match self.tabs.get(k) {
+                    Some(v) => format!("{k}（{}）", v.label()),
+                    None => (*k).to_string(),
+                })
                 .collect();
             crate::log::warn(format!("/tab：{}", list.join(" · ")));
             return;
         }
-        // 先按完整 key，再按 label（后者对用户更友好）
-        let hit = self
-            .ext_tabs
-            .keys()
-            .find(|k| k.as_str() == arg || k.ends_with(&format!(":{arg}")))
-            .cloned()
-            .or_else(|| {
-                self.ext_tabs
-                    .iter()
-                    .find(|(_, t)| t.label == arg)
-                    .map(|(k, _)| k.clone())
-            });
+        // 先按完整 key，再按“短名”（`ext:`/`task:` 前缀可省），最后按 label
+        let hit = self.tabs.resolve(arg).or_else(|| {
+            self.tabs
+                .keys()
+                .into_iter()
+                .find(|k| k.rsplit(':').next() == Some(arg))
+                .map(str::to_string)
+        });
         match hit {
-            Some(key) => self.show_ext_tab(&key),
+            Some(key) => self.show_tab(&key),
             None => crate::log::warn(format!("/tab：没有 `{arg}` 这个 tab")),
         }
     }
 
-    fn show_ext_tab(&mut self, key: &str) {
-        if !self.ext_tabs.contains_key(key) {
-            crate::log::warn(format!("/tab：没有 `{key}` 这个 tab"));
-            return;
-        }
-        self.active_ext = Some(key.to_string());
-        // 状态栏上给一眼：`[label]` 拼在名字后面（与扩展自己用的具名段同一机制）
-        let label = self.ext_tabs[key].label.clone();
-        self.status_extra
-            .insert("ui:tab".to_string(), format!("[{label}]"));
-    }
-
     fn show_chat(&mut self) {
-        self.active_ext = None;
-        self.follow = None;
+        self.tabs.set_active(None);
         self.tab = Tab::Chat;
         self.status_extra.remove("ui:tab");
         self.status_extra.remove("follow");
@@ -2732,10 +2674,10 @@ impl App {
     /// 继续往更早处滚只是把状态越加越大（画面被 `offset` 那端的饱和收住了），想往回滚得先把
     /// 这些「空转」的圈数滚回来。
     fn scroll(&mut self, delta: i32) {
-        // tail 视图有它自己的滚动位置（贴底跟随 = 0）
-        if let Some(f) = self.follow.as_mut() {
-            let max = f.max_scroll(self.body.height as usize) as i32;
-            f.scroll = (f.scroll as i32 + delta).clamp(0, max) as u16;
+        // 正文区归某个 tab 时：滚它自己的（`true` = 它吃了）
+        if let Some(v) = self.tabs.active_mut()
+            && v.on_wheel(0, 0, delta)
+        {
             return;
         }
         let max = self.max_scroll() as i32;
@@ -2906,47 +2848,19 @@ impl App {
 
         let now = Instant::now();
         self.refresh_task_hint(now);
-        self.poll_follow(now);
-        if let Some(f) = self.follow.as_mut() {
-            // tail 视图：与消息流**同一套排版**（`Pane` 折行 + 增量重建），只是数据源是子会话。
-            f.pane
-                .layout(&f.cells, &self.palette, body.width, self.lean);
-            let total = f.pane.total();
-            let bottom = total.saturating_sub(body.height as usize);
-            f.scroll = f.scroll.min(bottom.min(u16::MAX as usize) as u16);
-            let offset = bottom.saturating_sub(f.scroll as usize);
-            let lines: Vec<Line<'static>> = f
-                .pane
-                .iter()
-                .skip(offset)
-                .take(body.height as usize)
-                .map(|r| r.line.clone())
-                .collect();
-            frame.render_widget(Paragraph::new(lines), body);
-        } else if let Some(key) = self.active_ext.clone() {
-            // 扩展 tab：正文区整块归它。**只用宿主缓存的行**（推模型），按可见高度取尾部，
-            // 折行/滚动留给 v2（`pane` 的折行是消息流的红线，v1 不另起一套，长行直接截断）。
+        self.tabs.poll(now);
+        // 正文区：**当前 tab** 优先（它自己画、自己管滚动），否则画布，最后才是消息流。
+        let plain = self.tabs.active().map(|v| v.plain_body()).unwrap_or(false);
+        if plain {
             self.body = Rect::default();
             self.scroll_top = 0;
             self.bar = Rect::default();
-            if let Some(tab) = self.ext_tabs.get(&key) {
-                let height = body.height as usize;
-                let start = tab.lines.len().saturating_sub(height);
-                let lines: Vec<Line<'static>> = tab.lines[start..]
-                    .iter()
-                    .map(|l| {
-                        let style = match l.style {
-                            1 => self.palette.style_muted(),
-                            2 => self.palette.style_emphasis(self.focused),
-                            3 => self.palette.style_error(),
-                            4 => self.palette.style_error(),
-                            _ => Style::default(),
-                        };
-                        Line::from(Span::styled(l.text.clone(), style))
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(lines), body);
-            }
+        }
+        if self
+            .tabs
+            .render_active(frame, body, &self.palette, self.lean, self.focused)
+        {
+            // 画完（tail / 扩展行都在 `View::render` 里）
         } else if self.draw_repl_canvas(frame, body) {
             // 画布那一帧已经画完了（`false` = 这个视图不归画布，落到下面的消息流）
         } else {
@@ -2998,11 +2912,13 @@ impl App {
             frame.render_widget(Paragraph::new(panel), palette_area);
         }
         let asking = !self.asks.is_empty();
+        // 占着正文区的 tab 自己会怎么说、怎么退（“Esc 返回对话 …”），优先于全局提示。
+        let tab_hint = self.tabs.active().and_then(|v| v.hint(self.busy));
         self.input.set_placeholder(
             if asking {
                 "先回答上面的问题（Esc 取消）"
             } else {
-                status::hint_text(self.busy, self.tab, self.pending)
+                tab_hint.unwrap_or_else(|| status::hint_text(self.busy, self.tab, self.pending))
             },
             self.palette.style_faint(),
         );
@@ -3571,7 +3487,7 @@ mod tests {
 
         // `/tab` 按 id 后缀切（用户不用记住 `ext:` 前缀）
         app.switch_ext_tab("board");
-        assert_eq!(app.active_ext.as_deref(), Some("ext:board"));
+        assert_eq!(app.tabs.active_key(), Some("ext:board"));
         let screen = app.render_to_string(80, 24);
         assert!(squash(&screen).contains("扩展面板第一行"), "{screen}");
 
@@ -3583,7 +3499,7 @@ mod tests {
 
         // Esc 回对话，标记也摘掉
         app.on_escape();
-        assert!(app.active_ext.is_none(), "Esc 应退出扩展 tab");
+        assert!(app.tabs.active_key().is_none(), "Esc 应退出那个 tab");
         assert_eq!(app.tab, Tab::Chat);
         assert!(!app.status_extra.contains_key("ui:tab"));
     }
@@ -3599,12 +3515,12 @@ mod tests {
             label: "X".to_string(),
         });
         app.switch_ext_tab("x");
-        assert!(app.active_ext.is_some());
+        assert!(app.tabs.active_key().is_some());
         app.on_ui(UiMsg::TabClose {
             key: "ext:x".to_string(),
         });
-        assert!(app.active_ext.is_none());
-        assert!(app.ext_tabs.is_empty());
+        assert!(app.tabs.active_key().is_none());
+        assert!(app.tabs.is_empty());
     }
 
     /// 造一个问题并往 App 里塞（返回回执的接收端，用来断言「guest 拿到了什么」）。
@@ -5704,22 +5620,31 @@ mod tests {
         std::fs::write(d.join(".running"), "").unwrap();
 
         app.command("task follow t-y");
-        let f = app.follow.as_ref().expect("该进 tail 视图");
-        assert!(!f.cells.is_empty(), "轨迹该解析成 Cell：{body}");
+        assert_eq!(app.tabs.active_key(), Some("task:t-y"), "该进 tail 视图");
         assert_eq!(
-            app.status_extra.get("follow").map(String::as_str),
-            Some("follow t-y")
+            app.status_extra.get("ui:tab").map(String::as_str),
+            Some("[t-]"),
+            "状态栏上有标记"
         );
 
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.follow.is_none(), "Esc 该退出 tail");
-        assert!(!app.status_extra.contains_key("follow"));
+        assert!(app.tabs.active_key().is_none(), "Esc 该退出 tail");
+        assert!(!app.status_extra.contains_key("ui:tab"));
 
-        // `/tab off` 也走同一个出口
+        // `/tab off` 也走同一个出口；`/tab close <key>` 才真收掉（不再在 `/tab` 列表里）
         app.command("task follow t-y");
-        assert!(app.follow.is_some());
+        assert!(app.tabs.active_key().is_some());
         app.command("tab off");
-        assert!(app.follow.is_none());
+        assert!(app.tabs.active_key().is_none());
+        assert!(
+            app.tabs.resolve("task:t-y").is_some(),
+            "视图还在（Esc 不销毁）"
+        );
+        app.command("tab close t-y");
+        assert!(
+            app.tabs.resolve("task:t-y").is_none(),
+            "`/tab close <key>` 才收掉"
+        );
     }
 
     /// `/task <prompt>` 是**手动 spawn**（不经过模型）：不是保留字就一律当任务描述。

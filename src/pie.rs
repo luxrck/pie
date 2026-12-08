@@ -503,18 +503,18 @@ impl Pie {
         s
     }
 
-    /// 建一条会话（`dir = None` → 时间戳目录，落盘）。
+    /// 建一条会话（**测试用**：给目录就落盘，`None` 就时间戳目录）。
     ///
-    /// `config` 显式给：`at(ws)` 要用**带 workspace 的那份** config 建会话（system prompt 按它拼）；
-    /// 其余调用点传 `&self.inner.config` 即可。
+    /// 对外只有 [`Pie::open`] / [`Pie::attach`] / [`Pie::fork`]；这里留着是因为一堆用例
+    /// 只想“拿一条会话看内部状态”。
+    #[cfg(test)]
     fn build_session(&self, config: &Config, dir: Option<&Path>) -> Session {
-        let s = Session::new(
+        Session::new(
             config,
             dir,
             (*self.inner.client).clone(),
             self.resolved_tools(),
-        );
-        s
+        )
     }
 
     /// 租会话；槽是空的就现建一条**暂存**会话（所以 `p.chat(..)` 不用先落盘）。
@@ -4400,20 +4400,15 @@ mod tests {
     }
 
     /// 旧名字的**薄糖**（新 API 是 `attach(ws, Attach::{New,Latest})`）：
-    /// 一堆用例写的是 `pie.attach(&ws, Attach::New)` 前的 `.at(&ws)` / `.load(&ws)`。
+    /// 一堆用例写的是 `.at(&ws)`，这里把它接回 `attach(ws, Attach::New)`。
     trait AttachExt {
         /// 新开一条（= 旧 `at`）。
         fn at(self, ws: &Path) -> Result<Pie>;
-        /// 接上同 workspace 最近一条（= 旧 `load`）。
-        fn load(self, ws: &Path) -> Result<Pie>;
     }
 
     impl AttachExt for Pie {
         fn at(self, ws: &Path) -> Result<Pie> {
             self.attach(ws, Attach::New)
-        }
-        fn load(self, ws: &Path) -> Result<Pie> {
-            self.attach(ws, Attach::Latest)
         }
     }
 
