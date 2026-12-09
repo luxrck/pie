@@ -299,18 +299,26 @@ pub(crate) fn signal(
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id).map(|h| (h.pid, h.session_dir.clone()))
     };
-    let (pid, dir) = match live {
-        Some((pid, dir)) => (pid, dir),
+    let (pid, dir, inline) = match live {
+        Some((pid, dir)) => (pid, dir, false),
         None => {
-            let f = scan(children)
+            // **递归**（`walk`）：账本是真嵌套的，`exec/wf-1/c1` 这种孙代 `scan` 扫不到。
+            let f = walk(children)
                 .into_iter()
                 .find(|f| f.name == id)
                 .ok_or_else(|| format!("没有这个 agent：{id}"))?;
-            (f.pid, f.session_dir)
+            (f.pid, f.session_dir, f.inline)
         }
     };
     if pid == 0 {
         return Err(format!("{id} 还在排队（没起进程）：用 cancel 出队"));
+    }
+    // **进程内子会话**（`inline`）：pid 是宿主的，`killpg` 会把宿主一起打死 —— 必须拒绝。
+    if inline {
+        return Err(format!(
+            "{id} 是**进程内**子 agent（跑在宿主进程里，pid 就是宿主的）：\n\
+             不能对它发信号。要停它：让它自己在下个边界退出，或停它的父（`/cancel <父>`）"
+        ));
     }
     if !alive(&dir) {
         return Err(format!("{id} 已经结束（.running 没人持锁）"));

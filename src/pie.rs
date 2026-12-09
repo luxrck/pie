@@ -621,6 +621,10 @@ impl Pie {
         )
         .map_err(Error::Args)?;
         inner.persist_id = Some(session.path.display().to_string());
+        // 同 `build_child`：让它在账本里可见（exec 内核 attach 到 `<宿主会话>/children/exec`，
+        // 宣告之后 `/tab exec` 才能 tail、`/info` 才能报父子关系）。
+        let mut session = session;
+        session.announce_inline();
         inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
         let (halt, upstream) = inner.fork_halt();
         inner.halt = halt;
@@ -876,6 +880,12 @@ impl Pie {
                  检查 fork 前后有没有改过配置（model/effort/tools/append_system_prompt）"
                     .to_string(),
             );
+        }
+        // **让这个子会话在账本里出现**（2026-12-09）：写 `custom{runtime}` + 持 `.running` 租约。
+        // 没有它，`/task`、`/tab`、`/info` 里根本看不到 SDK 建出来的子 agent（`found_of` 的硬判据）。
+        // 只有**有落点**的子会话才宣告（暂存会话没目录，宣告也没人扫得到）。
+        if plan.dir.is_some() {
+            session.announce_inline();
         }
         session
     }
@@ -5906,6 +5916,43 @@ mod tests {
             "应当落在 <父>/children/<key>：{}",
             child_dir.display()
         );
+
+        // **账本可见性**（2026-12-09）：子会话要写 `custom{runtime}`（带 `inline` 与逻辑全名
+        // `parent`）并持 `.running` 租约 —— 否则 `/task`、`/tab`、`/info` 根本看不到它。
+        // ⚠ 租约跟着**句柄**走：`Batch` 的 child 在闭包里就被 drop 了，所以这里手动 fork 一个攥着。
+        let kid = pie
+            .fork(Inherit::None, Name::Id("kid"))
+            .expect("fork 一个子会话");
+        let kid_dir = kid.session_dir().expect("子会话有目录");
+        let found = crate::tools::hub::task::walk(&parent_dir.join("children"))
+            .into_iter()
+            .find(|f| f.session_dir == kid_dir)
+            .expect("子会话该出现在账本里");
+        assert!(found.inline, "SDK 建的子会话是**进程内**的");
+        assert!(found.alive(), "句柄还攥着 → 租约该 held");
+        assert!(
+            found.full().ends_with("/kid"),
+            "逻辑全名该拼出父前缀：{}",
+            found.full()
+        );
+        // 句柄丢掉 → 租约释放（“跑完了”）
+        drop(kid);
+        let after = crate::tools::hub::task::walk(&parent_dir.join("children"))
+            .into_iter()
+            .find(|f| f.session_dir == kid_dir)
+            .expect("记录还在（历史可复盘）");
+        assert!(!after.alive(), "句柄没了就不该再算‘在跑’");
+
+        // **`/cancel` 护栏**：进程内子会话的 pid 是宿主的 —— `signal()` 必须拒绝，不能 killpg
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> = Default::default();
+        let err = crate::tools::hub::task::signal(
+            "kid",
+            &tasks,
+            &parent_dir.join("children"),
+            crate::cancel::SIGINT,
+        )
+        .expect_err("进程内子会话不能发信号");
+        assert!(err.contains("进程内"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// `.tools(..)` 是**从这一步起**换工具集，且不消耗回合。

@@ -151,6 +151,12 @@ pub struct Session {
     /// 而工具不该认识 `Session` —— 反过来依赖会把分层倒过来。会话只是**持有**它，
     /// 就像 `Config` / `Cancel` / `EventBus` 也都住在各自的模块里。
     pub state: std::sync::Arc<SessionState>,
+    /// `.running` 的租约（**进程内子会话**才持）：活到 `Session` 被 drop —— 那是
+    /// “这个子 agent 还在跑”的唯一证据（`/task`、`/tab`、`/info` 都靠它判活）。
+    ///
+    /// 为什么由 `Session` 自己拿：`Pie::fork`/`Batch` 建出来的子会话没有独立进程，
+    /// 没人替它宣告；放在这里就**跟着句柄的生命周期**走（drop 即释放）。
+    lease: Option<std::fs::File>,
     /// **收件箱**：别的 agent / 跨进程客户端给这个会话递的话（见 [`crate::inbox`]）。
     ///
     /// 住在 `Arc` 里 → 锁外也能投递（`push` 不需要 `&mut Session`）；每步开头由
@@ -3261,6 +3267,7 @@ impl Session {
             llm,
             registry,
             state: state.clone(),
+            lease: None,
             inbox: crate::inbox::Inbox::default(),
             compaction_events: Vec::new(),
             messages: vec![Message::system_with_sections(
@@ -3419,6 +3426,26 @@ impl Session {
     /// 顺带它也是一把**会话锁**：拿不到锁说明另一个进程正在跑同一个会话 —— 那时
     /// **不写** runtime entry（两条互相矛盾的 pid 记录比没有更糟），只留一条告警。
     pub fn announce_running(&mut self) -> Option<std::fs::File> {
+        self.announce(false)
+    }
+
+    /// **进程内子会话**的宣告（`Pie::fork` / `Batch` / `Pie::attach` 出来的那些）：
+    /// 与 [`Self::announce_running`] 同一条记录，但多一个 `"inline": true` 标记。
+    ///
+    /// 为什么要那个标记：这些子会话的 `pid` 是**宿主进程**的 pid —— `/cancel` 若照旧
+    /// `killpg(pid)` 会把整个宿主打死。`signal()` 认到 `inline` 就拒绝，并指路“去停它的父”。
+    ///
+    /// 租约存在 `self.lease` 里：`Session` 活着 = 这个子 agent 活着（drop 即释放）。
+    pub fn announce_inline(&mut self) -> bool {
+        let lease = self.announce(true);
+        let ok = lease.is_some();
+        if let Some(file) = lease {
+            self.lease = Some(file);
+        }
+        ok
+    }
+
+    fn announce(&mut self, inline: bool) -> Option<std::fs::File> {
         // 新会话这时目录还没建（`open_session` 只构造、不落盘）——这里顺手建出来。
         if let Err(e) = std::fs::create_dir_all(&self.path) {
             crate::log::warn(format!("建不了会话目录 {}: {e}", self.path.display()));
@@ -3453,6 +3480,30 @@ impl Session {
             "pid": std::process::id(),
             "started": crate::config::now().as_millis() as u64,
         });
+        // **进程内子会话**：标上 `inline`（pid 是宿主的，`/cancel` 不许照它 killpg），
+        // 并把 `parent` 补成**逻辑全名**（`chat-1/a1`）—— 树是按它拼 `full` 的。
+        // 路径形状必须是 `<父>/children/<名字>`；不在 `children/` 下的（用户自己 attach 的
+        // 目录）就不猜父，让树把它挂在根上。
+        if inline {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("inline".to_string(), serde_json::Value::Bool(true));
+                if !obj.contains_key("parent")
+                    && let Some(parent_dir) = self
+                        .path
+                        .parent()
+                        .filter(|p| p.file_name().is_some_and(|n| n == "children"))
+                        .and_then(|p| p.parent())
+                {
+                    let sessions = &self.config.storage.sessions();
+                    obj.insert(
+                        "parent".to_string(),
+                        serde_json::Value::String(crate::tools::hub::task::logical_id(
+                            sessions, parent_dir,
+                        )),
+                    );
+                }
+            }
+        }
         // `task spawn` 通过环境变量把"谁派的、用什么工具、什么模式"传下来 —— 让**子进程自己**
         // 把这些写进账本（父不写子目录，单一真相）。
         for (key, env) in [

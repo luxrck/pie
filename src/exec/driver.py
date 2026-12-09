@@ -285,6 +285,46 @@ class _Tee:
 # 首行清单放在**准备工作全做完之后**：对端在启动期等它，等不到就把「驱动起不来」
 # （缺 IPython / import 报错）当成启动失败 —— 比「起来了但一调就死」清楚得多
 # （所以这一行不能摆在文件开头）。
+# ---------------------------------------------------------------- 注入 p（当前会话的子会话）
+#
+# `p` = 一个**已经初始化好**的 `pie.Pie`，挂在 `<宿主会话>/children/exec`（路标走环境变量）：
+# 于是 `p.fork()/spawn()` 出来的子 agent 都落在那棵树下，`/task`、`/tab`、`/info` 看得见。
+# 拿不到就给一个**会说话的**占位对象（在用的地方报清楚原因），而不是让 `p.spawn` 抛 AttributeError。
+_p_err = ""
+try:
+    import pie as _pie
+
+    _run_dir = os.environ.get("PIE_RUN_DIR")
+    _ws = os.environ.get("PIE_WORKSPACE") or os.getcwd()
+    if _run_dir:
+        p = _pie.Pie().open(_ws, dir=_run_dir)
+    else:
+        p = None
+        _p_err = "没有 PIE_RUN_DIR（不是从 pie 的 exec 工具起的？）"
+except ImportError:
+    p = None
+    _p_err = "没装 pie 的 Python 绑定（pip install -e <仓库>/bindings/pie-py）"
+except Exception as _e:  # attach 失败（目录没权限 / ws 解析不出来…）也别把内核带崩
+    p = None
+    _p_err = repr(_e)
+
+if p is None:
+    class _NoPie:
+        """`p` 不可用时的占位：任何属性访问都报**为什么**。"""
+        def __getattr__(self, name):
+            raise RuntimeError(f"Pie 不可用：{_p_err}")
+
+        def __repr__(self):
+            return f"<pie 不可用: {_p_err}>"
+
+        def __bool__(self):
+            return False
+
+    p = _NoPie()
+
+shell.user_ns["p"] = p
+shell.user_ns_hidden["p"] = p
+
 # `progress()` 注入得晚一点：它的实现（`_emit`）在下面才定义
 shell.user_ns["progress"] = progress
 shell.user_ns_hidden["progress"] = progress

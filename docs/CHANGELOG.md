@@ -2,6 +2,40 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（地基：Python 里起的子 agent 能被 TUI 看见；`exec` 内核注入 `p`）
+
+两条一起做，因为它们是同一条链的两半：
+
+**① 账本可见性（地基）**：`Pie::fork` / `Batch` / `Pie::attach` 建出来的会话，现在建好就
+`announce_inline()` —— 写一条 `custom{runtime}`（带 `"inline": true` 与**逻辑全名** `parent`）并
+持 `.running` 租约（租约挂在 `Session` 上，句柄丢掉即释放）。于是：
+
+- `/task`、`/task all`（`walk`，递归）能看到它们，`/tab <全名>` 能 tail，`/info *` 能报父子关系；
+- 判活仍是「`.running` 有锁」——**句柄活着 = 在跑**，drop 即“已结束”。
+
+**② `inline` 标记是安全护栏**：这些子会话的 `pid` 是**宿主进程**的，`signal()` 若照旧
+`killpg(pid)` 会把整个 TUI 打死。现在 `signal()` 认到 `inline` 直接拒绝，并说明“停它的父”；
+顺带把它的查找从 `scan`（只扫一层）换成 `walk`（递归）—— 否则 `/cancel exec/wf-1/c1` 这种孙代
+根本解析不到。
+
+**③ `exec` 内核注入 `p`**：`Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`，
+名字固定 —— 父目录本身唯一，重启接回同一节点）与 `PIE_WORKSPACE`；driver 里
+`p = pie.Pie().open(ws, dir=run_dir)`（= `Attach::Dir`），塞进 `user_ns`。所以模型/脚本里：
+
+```python
+%run scripts/audit.py      # 脚本里直接用 p
+run = await p.fork(mode="none", name="audit-1")   # 子 agent 落在 exec/children/audit-1
+```
+
+没装 `pie` 绑定（或在别的解释器里）时 `p` 是个**会说话的占位**：任何属性访问抛
+`RuntimeError("Pie 不可用：…")`，纯 Python 照常可用。SDK 侧新增 `Pie.open(ws, dir=…)`
+（= `Attach::Dir`，与 CLI 的 `-s <路径>` 同形）。
+
+验证（真 TUI + 假端点）：`exec` 里 `type(p).__name__` = `Pie`、`p.session_dir()` 命中
+`<会话>/children/exec`；该目录落盘且带 `"inline":true` 的 runtime 记录；`/task` 面板里出现 `exec`；
+`/tab exec` 状态栏标记 `[exec]`。单测：`children_live_under_the_parent_session` 钉住
+“账本里可见 + 租约随句柄释放 + `/cancel` 对 inline 拒绝”。
+
 ## 2026-12-09（`exec`：进度摘要 + 实时输出；`log::stream` 新出口）
 
 以前 `exec` 是"整段跑完才回一帧"：driver 用 `capture_output()` 把 stdout 攒到最后，界面只有

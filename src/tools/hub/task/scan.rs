@@ -30,6 +30,10 @@ pub(crate) struct Found {
     pub(crate) agent: Option<String>,
     /// 它当时用的工具集（重启沿用）
     pub(crate) tools: Option<String>,
+    /// **进程内子会话**（`Pie::fork` / `Batch` / `Pie::attach` 建的那些）：`pid` 是**宿主**的。
+    ///
+    /// 取消这种目标**绝不能** `killpg(pid)` —— 那会打死整个宿主（TUI）。`signal()` 认到它就拒绝。
+    pub(crate) inline: bool,
 }
 
 impl Found {
@@ -103,6 +107,8 @@ pub(crate) struct Runtime {
     pub(crate) what: String,
     /// 谁派的（逻辑全名；见 [`Found::parent`]）。
     pub(crate) parent: Option<String>,
+    /// 进程内子会话（见 [`Found::inline`]）。
+    pub(crate) inline: bool,
 }
 
 /// 读 `custom{runtime}`（pid / started / mode / prompt）。
@@ -146,6 +152,7 @@ fn runtime_of(dir: &Path) -> Option<Runtime> {
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty())
                 .map(str::to_string),
+            inline: data.get("inline").and_then(Value::as_bool).unwrap_or(false),
         });
     }
     None
@@ -192,6 +199,7 @@ fn found_of(dir: &Path, name: &str) -> Option<Found> {
         idle: idle_marker(dir),
         agent: rt.agent,
         tools: rt.tools,
+        inline: rt.inline,
     })
 }
 

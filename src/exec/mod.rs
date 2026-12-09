@@ -114,6 +114,20 @@ impl Tool for Exec {
             spec.env
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
+        // **给内核里的 `p` 用的两个路标**（driver 用它 `Pie.open(ws, dir=…)` 把自己挂成
+        // 当前会话的一个子会话：`<宿主会话>/children/exec`）：
+        //   - `PIE_RUN_DIR`：那个目录。固定名字 `exec` —— 父目录本身唯一，重启接回同一个节点；
+        //   - `PIE_WORKSPACE`：宿主 workspace（`Pie.open` 要它来读同一份配置）。
+        if let Some(dir) = &ctx.session_dir {
+            spec.env.push((
+                "PIE_RUN_DIR".to_string(),
+                dir.join("children").join("exec").display().to_string(),
+            ));
+        }
+        if let Some(ws) = ctx.config.as_ref().and_then(|c| c.workspace.as_ref()) {
+            spec.env
+                .push(("PIE_WORKSPACE".to_string(), ws.display().to_string()));
+        }
         let payload = json!({"code": code});
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
         // `0` / 负数 = 不限时。

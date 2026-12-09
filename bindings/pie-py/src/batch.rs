@@ -435,8 +435,17 @@ impl PyPie {
     /// **打开 `ws` 的会话**（= CLI 的 `-r`）：同 workspace 下最近一条；没有就新开一条。
     ///
     /// 配置按 `ws` 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(ws)` / `load(ws)`。
-    fn open(&self, ws: std::path::PathBuf) -> PyResult<Self> {
-        Pie::open(ws.as_path(), Attach::Latest)
+    ///
+    /// `dir=…` = **挂到那个会话目录**（`Attach::Dir`：有就载入、没有就新建）—— 与 CLI 的
+    /// `-s <路径>` 同一个形态。典型用法：`exec` 内核把自己挂成当前会话的一个子会话
+    /// （`<宿主会话>/children/exec`），于是它起的子 agent 都落在那棵树下、TUI 里 `/tab` 看得见。
+    #[pyo3(signature = (ws, dir=None))]
+    fn open(&self, ws: std::path::PathBuf, dir: Option<&str>) -> PyResult<Self> {
+        let attach = match dir {
+            Some(d) => Attach::Dir(std::path::Path::new(d)),
+            None => Attach::Latest,
+        };
+        Pie::open(ws.as_path(), attach)
             .map(Self::wrap)
             .map_err(pie_error)
     }

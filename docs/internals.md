@@ -147,6 +147,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   → 状态会串台。目前两个用户：`exec` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
   （会话级 read 快照：路径 → 整文件 hash + **读过的行区间**（多次局部 read 合并、文件一变就重置），
   用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
+- **`exec` 内核注入 `p`**（2026-12-09）：`Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）
+  与 `PIE_WORKSPACE`；driver 里 `pie.Pie().open(ws, dir=run_dir)`（= `Attach::Dir`）——
+  于是这个解释器在账本上就是当前会话的一个子会话（`inline: true` + `parent` 逻辑全名）。
+  **地基**：`Pie::fork` / `Batch` / `attach` 建出的会话都会 `announce_inline()`（写
+  `custom{runtime}` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
+  ⚠ `inline` 的 `pid` 是**宿主**的 —— `signal()` 认到它**拒绝** `killpg`（否则会把 TUI 打死）。
 - **`exec` 不带头区**（2026-12-09 改）：以前每次调用都拼 `exec` / `defined` / `new` 三行
   （解释器里有什么），现在**删了**——没信息量（代码是模型自己写的），还每轮吃上下文。
   想看就用 IPython 自带的 `%who`。`to_text` 仍会自动补 `status`（取消/超时/失败且正文为空），
