@@ -99,7 +99,7 @@ fn dbg_schema() {
 /// schema 里 `action` 必须是**六个值的枚举**（不是任意字符串）—— 这是模型侧唯一能
 /// 提前拒绝拼错的地方；同时也是 `Action` 与文档同步的守门人。
 #[test]
-fn schema_lists_the_six_actions() {
+fn schema_lists_the_seven_actions() {
     let schema = serde_json::to_value(schemars::schema_for!(Task)).unwrap();
     let action = &schema["properties"]["action"];
     // 生产用的生成器会把 `$ref` 内联（`inline_subschemas`），这里直接跑 `schema_for!`
@@ -122,7 +122,7 @@ fn schema_lists_the_six_actions() {
         .collect();
     assert_eq!(
         values,
-        ["spawn", "list", "status", "send", "wait", "cancel"]
+        ["spawn", "list", "status", "send", "wait", "cancel", "exit"]
     );
     assert!(
         schema["required"]
@@ -182,7 +182,7 @@ fn default_names_carry_the_agent_and_a_prompt_hash() {
 /// 同名重建：上一条（已结束）的会话目录该被**挪走**，新那条从干净历史开始
 /// —— `-s <目录>` 是“已存在就载入”，不挪就等于让新 agent 接着旧 agent 说下去。
 #[tokio::test]
-async fn reusing_a_name_archives_the_finished_session() {
+async fn reusing_a_name_continues_the_same_agent() {
     let dir = tmp("reuse-name");
     let (pie, _argv_file) = fake_pie_argv(&dir);
     let c = ctx(&dir);
@@ -191,34 +191,26 @@ async fn reusing_a_name_archives_the_finished_session() {
     // 上一条：跑完了（有痕迹、没有锁）
     fake_child(&children, "w1", 4242, "上一轮的答复");
     let old = children.join("w1");
-    assert!(old.join(crate::entry::FILE).exists());
+    let before = std::fs::read_to_string(old.join(crate::entry::FILE)).unwrap();
+    assert!(!before.is_empty());
 
     let out = spawn_task(&pie, "w1").call(c.clone()).await.unwrap();
     let text = &out.body.content;
     assert!(text.contains("w1 started"), "{text}");
-    assert!(text.contains("已归档"), "回执要告诉人旧会话去哪了：{text}");
+    assert!(
+        text.contains("同一个 agent"),
+        "同名该被当成同一个 agent（接着历史跑）：{text}"
+    );
 
-    // 旧内容进了 `.prev/`，新目录是干净的（假 pie 不写会话，所以只有建好的空目录）
-    let prev: Vec<_> = std::fs::read_dir(children.join(".prev"))
-        .expect(".prev 该建出来")
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(prev.len(), 1, "{prev:?}");
-    assert!(prev[0].starts_with("w1-"), "{prev:?}");
-    let moved = children.join(".prev").join(&prev[0]);
-    assert!(
-        moved.join(crate::entry::FILE).exists(),
-        "旧会话该整份搬过去"
+    // **不归档**：历史原封不动留在原地（新进程 `-s <dir>` 会载入它），也没有 `.prev/`
+    assert_eq!(
+        std::fs::read_to_string(old.join(crate::entry::FILE)).unwrap(),
+        before,
+        "旧历史该原样留着（同一个 agent）"
     );
     assert!(
-        !old.join(crate::entry::FILE).exists(),
-        "新目录里不该还留着旧历史"
-    );
-    // `.prev` 不会被当成一条 task
-    assert!(
-        !scan(&children).iter().any(|f| f.name == ".prev"),
-        "归档目录不该出现在 task 列表里"
+        !children.join(".prev").exists(),
+        "不再归档：`.prev/` 不该出现"
     );
 }
 
@@ -449,19 +441,128 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
 /// 已经是子 agent（目录里带 `children` 组件）→ 回到那个 `children`（孙子也回同一个）。
 #[test]
 fn ledger_root_is_derived_from_the_session_path() {
+    // **真嵌套**：每个会话的账本就是它自己的 `children/`
     let s = Path::new("/w/sessions/chat-1");
     assert_eq!(ledger_root(s), Path::new("/w/sessions/chat-1/children"));
 
-    // 子 agent：`<账本根>/<name>`
+    // 子 agent 的工人落在**它自己**的 children 下（不再回到根那一份）
     let child = Path::new("/w/sessions/chat-1/children/m01");
-    assert_eq!(ledger_root(child), Path::new("/w/sessions/chat-1/children"));
-
-    // 孙子的孙子：回到同一个根（整棵树共用一份账本）
-    let deep = Path::new("/w/sessions/chat-1/children/m01/children/x1");
-    assert_eq!(ledger_root(deep), Path::new("/w/sessions/chat-1/children"));
+    assert_eq!(
+        ledger_root(child),
+        Path::new("/w/sessions/chat-1/children/m01/children")
+    );
 
     // 相对路径也不炸
     assert_eq!(ledger_root(Path::new("s")), Path::new("s/children"));
+}
+
+/// **最短唯一后缀**：同名不同分支时自动退到更长的后缀。
+#[test]
+fn shortest_names_are_minimal_but_unambiguous() {
+    let fulls: Vec<String> = [
+        "chat-1/t1",
+        "chat-1/t1/a",
+        "chat-1/t1/a/b",
+        "chat-2/t2",
+        "chat-2/t2/a",
+        "chat-2/t2/a/c",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(
+        render::shortest(&fulls),
+        vec!["t1", "t1/a", "b", "t2", "t2/a", "c"],
+        "`t1`/`t2`/`b`/`c` 本来就唯一；两个 `a` 撞了才退到 `t1/a`、`t2/a`"
+    );
+
+    // 全同名的极端：只能写到底
+    let same: Vec<String> = ["c1/a/b", "c2/a/b"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(render::shortest(&same), vec!["c1/a/b", "c2/a/b"]);
+
+    // 空列表也不炸
+    assert!(render::shortest(&[]).is_empty());
+}
+
+/// **真嵌套**：子 agent 派活落在它自己的 `children/`，而根递归看得到孙子辈。
+#[tokio::test]
+async fn a_subagent_spawns_into_its_own_children_and_the_root_still_sees_it() {
+    let base = tmp("nested-dir");
+    let root = base.join("sessions").join("chat-1");
+    let a1 = root.join("children").join("a1");
+    fake_child_full(&root.join("children"), "a1", 1, "干活", "once", "派活");
+    let pie = fake_pie(&base, "sleep 1");
+
+    // 我是 a1（会话目录 = <root>/children/a1）
+    let mut c = Ctx::default();
+    c.session.cwd = base.clone();
+    c.session.path = a1.clone();
+    c.storage = crate::config::Storage::at(&base);
+    c.session_dir = Some(a1.clone());
+
+    spawn_task(&pie, "c3").call(c).await.unwrap();
+    let nested = a1.join("children").join("c3");
+    for _ in 0..100 {
+        if nested.is_dir() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(nested.is_dir(), "a1 的工人在 a1/children/c3 下");
+    assert!(
+        !root.join("children").join("c3").exists(),
+        "不该再落到根那一层（不搞兼容）"
+    );
+
+    // 假 pie 不会自己写 `custom{runtime}`，补一条记录（真子进程由 `announce_running` 写）
+    fake_child_full(&a1.join("children"), "c3", 1, "干活", "once", "修一条");
+    // 从根扫：a1 与其下的 c3 都在（递归可见），层级靠 `parent` 拼
+    let seen: Vec<String> = walk(&root.join("children"))
+        .iter()
+        .map(|f| f.full())
+        .collect();
+    assert_eq!(
+        seen,
+        vec!["a1".to_string(), "c3".to_string()],
+        "根递归看得到两层"
+    );
+}
+
+/// 同短名分叉后 `dir_of` 要**报歧义**（要求写全名），不能猜。
+#[tokio::test]
+async fn a_duplicate_short_name_needs_the_full_id() {
+    let base = tmp("dup-short");
+    let root = base.join("sessions").join("chat-1");
+    let children = root.join("children");
+    // 两个分支各有一个 `b`：a1/children/b 与 a2/children/b
+    for a in ["a1", "a2"] {
+        let d = children.join(a).join("children").join("b");
+        std::fs::create_dir_all(&d).unwrap();
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e2", "timestamp": "2026-12-10T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 1, "started": 1_700_000_000_000u64, "mode": "once",
+                     "prompt": "干活", "parent": format!("chat-1/{a}")}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
+    }
+    let tasks = Tasks::default();
+    let err = dir_of(&tasks, &children, "b").unwrap_err();
+    assert!(err.contains("有 2 个 task 叫 b"), "{err}");
+    assert!(
+        err.contains("/chat-1/a1/b") && err.contains("/chat-1/a2/b"),
+        "{err}"
+    );
+
+    // 写全名就精确命中
+    assert_eq!(
+        dir_of(&tasks, &children, "chat-1/a2/b").unwrap(),
+        children.join("a2").join("children").join("b")
+    );
+    assert_eq!(
+        dir_of(&tasks, &children, "/chat-1/a1/b").unwrap(),
+        children.join("a1").join("children").join("b")
+    );
 }
 
 /// 自动名撞到**活着的**同名时才加 `-2`；已结束的同名走归档、不换名。
@@ -873,7 +974,7 @@ async fn send_appends_to_the_target_inbox() {
     let me = dir.join("lead");
     std::fs::create_dir_all(&me).unwrap();
     let msg = send_to("t-1", "别改 tests", &me, None, &tasks, &children).unwrap();
-    assert!(msg.contains("queued"), "{msg}");
+    assert!(msg.message.contains("queued"), "{}", msg.message);
     let raw = std::fs::read_to_string(children.join("t-1").join("inbox.jsonl")).unwrap();
     assert!(raw.contains("别改 tests"), "{raw}");
     assert!(raw.contains("\"lead\""), "{raw}");
@@ -881,6 +982,124 @@ async fn send_appends_to_the_target_inbox() {
     // 找不到 id / 空正文：明确报错，不 panic
     assert!(send_to("nope", "x", &me, None, &tasks, &children).is_err());
     assert!(send_to("t-1", "  ", &me, None, &tasks, &children).is_err());
+}
+
+/// **嵌套派活**：子 agent 再 spawn，账本里的 `parent` 是**它自己**（不是根）。
+///
+/// 磁盘是扁平的（`ledger_root` 让整棵树共用一个 `children/`），所以父链只能靠
+/// `PIE_TASK_PARENT` 记 —— 记错成根的话 `/info` 的层级、`/cancel ../*` 全都会错。
+#[tokio::test]
+async fn a_nested_spawn_records_its_real_parent() {
+    let base = tmp("nested-parent");
+    let sessions = base.join("sessions");
+    let root = sessions.join("chat-1");
+    let children = root.join("children");
+    let me = children.join("a1");
+    std::fs::create_dir_all(&me).unwrap();
+
+    // 假 pie 把 `PIE_TASK_PARENT` 写出来
+    let parent_file = base.join("parent.txt");
+    let pie = fake_pie(
+        &base,
+        &format!(
+            "printf '%s' \"$PIE_TASK_PARENT\" > {t}.tmp && mv {t}.tmp {t}",
+            t = parent_file.display()
+        ),
+    );
+
+    // 我是 a1：会话目录 = `<root>/children/a1`；`children_for` 仍指向根那一份（扁平）
+    let mut c = Ctx::default();
+    c.session.cwd = base.clone();
+    c.session.path = me.clone();
+    c.session.id = "a1".into();
+    c.storage = crate::config::Storage::at(&base);
+    c.session_dir = Some(me.clone());
+    assert_eq!(
+        children_for(&c),
+        me.join("children"),
+        "真嵌套：a1 的工人在 a1/children/ 下"
+    );
+
+    spawn_task(&pie, "c3").call(c).await.unwrap();
+    for _ in 0..100 {
+        if parent_file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&parent_file).unwrap_or_default(),
+        "chat-1/a1",
+        "parent 该是派它的那个 agent（不是根）"
+    );
+}
+
+/// 造一个“跑完了”的 agent，账本里带角色 / 工具 / 重启次数（重启要还原同一个人）。
+fn finished_agent(children: &Path, name: &str, agent: &str) {
+    let d = children.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let rt = serde_json::json!({
+        "type": "custom", "id": "e1", "timestamp": "2026-12-10T10:00:00",
+        "custom_type": "runtime",
+        "data": {"pid": 1, "started": 1_700_000_000_000u64, "mode": "once",
+                 "prompt": "修 case", "agent": agent, "tools": "read,bash",
+                 "parent": "chat-1"}
+    });
+    let old = serde_json::json!({
+        "type": "message", "id": "e2",
+        "message": {"role": "assistant", "content": "上一轮的结论", "usage": {"calls": 2}}
+    });
+    std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{old}\n")).unwrap();
+}
+
+/// 给**已经结束**的 agent 递话：模型那条路拒；人那条路重启它，**历史不丢**。
+#[tokio::test]
+async fn resuming_a_finished_agent_keeps_its_history() {
+    let dir = tmp("resume");
+    let (pie, argv_file) = fake_pie_argv(&dir);
+    let c = ctx(&dir);
+    let children = children_for(&c);
+    finished_agent(&children, "c03", "case-fixer");
+    let tasks: std::sync::Arc<Tasks> = Default::default();
+    let me = dir.join("me");
+    std::fs::create_dir_all(&me).unwrap();
+
+    // ① 模型（`task send`）：拒绝，并指出人可以怎么用
+    let err = send_to("c03", "接着看 c04", &me, None, &tasks, &children).unwrap_err();
+    assert!(err.contains("已经结束"), "{err}");
+    assert!(err.contains("/send"), "要告诉模型人是怎么做的：{err}");
+
+    // ② 人（TUI `/send`、tab 里回车）：重启它，这一句就是新一轮的第一句
+    let ok = send_ext(
+        "c03",
+        "接着看 c04",
+        &me,
+        None,
+        &tasks,
+        &children,
+        true,
+        Some(&pie),
+    )
+    .unwrap();
+    assert!(ok.resumed, "要标出这是重启");
+    assert!(ok.message.contains("重新启动"), "措辞：{}", ok.message);
+    for _ in 0..100 {
+        if argv_file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+    assert!(
+        argv.contains("接着看 c04"),
+        "新的一句要变成它的输入：{argv}"
+    );
+    assert!(argv.contains("--tools"), "工具集沿用账本：{argv}");
+
+    // 历史还在（同名 = 同一个 agent，`-s <dir>` 会载入它）
+    let log = std::fs::read_to_string(children.join("c03").join(crate::entry::FILE)).unwrap();
+    assert!(log.contains("上一轮的结论"), "重启不能清历史：{log}");
+    assert_eq!(argv.matches("--mode").count(), 1, "只该被拉起一次：{argv}");
 }
 
 /// `send` 的 `id` 不再只认“我手下的 task”：`lead`（父会话）、兄弟名、路径都认。
@@ -1329,10 +1548,29 @@ async fn cancel_kills_the_child_process_group() {
     .await
     .unwrap();
     assert!(
-        out.body.content.contains("cancelled"),
-        "{}",
+        out.body.content.contains("已打断当前回合"),
+        "cancel 现在是温和的（SIGINT，进程不退）：{}",
         out.body.content
     );
+
+    // 真收摊得 `exit`（SIGKILL）
+    let out = Task {
+        action: Action::Exit,
+        name: None,
+        tools: None,
+        workspace: None,
+        agent: None,
+        id: Some("slow".into()),
+        timeout_seconds: None,
+        text: None,
+        mode: None,
+        _pie: None,
+        _max_workers: None,
+    }
+    .call(c.clone())
+    .await
+    .unwrap();
+    assert!(out.body.content.contains("已结束"), "{}", out.body.content);
 
     let wait = Task {
         action: Action::Wait,

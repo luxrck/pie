@@ -128,7 +128,7 @@ struct Cli {
 
     /// **常驻模式**：跑完首轮后**不退出**，继续等 `inbox` 消息（谁都能递：父 agent / `mail` /
     /// 往 `<会话目录>/inbox.jsonl` 追加一行）。`task spawn mode=resident` 用它拉起。
-    /// 输出不进 stdout：每轮回答落在 `session.jsonl`（订阅者用 `/task follow` 或 tail 看）。
+    /// 输出不进 stdout：每轮回答落在 `session.jsonl`（订阅者用 `/tab task:<id>` 或 tail 看）。
     #[arg(long)]
     resident: bool,
 
@@ -467,6 +467,19 @@ async fn run(cli: Cli) -> i32 {
         // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
         // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
         let _lease = session.announce_running();
+        // **SIGINT = 取消当前回合，不退出**（`/cancel` 就是往这儿发信号）。
+        // 没有这一段时 SIGINT 就是“进程直接死”，跟 SIGKILL 没区别 —— 那样 `/cancel` 就没意义了。
+        // TUI 不走这条分支（raw mode 下 Ctrl-C 是按键，不是信号）。
+        let cancel_handle = session.canceller();
+        let _sigint = tokio::spawn(async move {
+            loop {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    break;
+                }
+                eprintln!("[session] 收到 SIGINT：取消当前回合（进程不退出）");
+                cancel_handle.cancel();
+            }
+        });
         if task.trim().is_empty() {
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
             eprintln!(
@@ -497,8 +510,11 @@ async fn run(cli: Cli) -> i32 {
         // 一轮：跑 `input`（空串跳过 —— 常驻模式可能只建会话等消息）
         // `parallel_tools` 跟随配置（CLI 没有覆盖它的旗标）；`stream` 是**请求的属性**。
         let mut input = task.clone();
+        let mut cancelled = false;
         loop {
             if !input.trim().is_empty() {
+                // 有新输入 = 它又在干活了 → 摘掉“等消息”标记
+                let _ = std::fs::remove_file(session.path.join(pie::tools::hub::IDLE_MARKER));
                 match session
                     .aturn(
                         &input,
@@ -509,7 +525,11 @@ async fn run(cli: Cli) -> i32 {
                     .await
                 {
                     Ok(answer) => {
-                        if !cli.resident {
+                        // **被 cancel 的一轮**：不算“跑完了”。`once` 也不退出 —— 转“等消息”
+                        // （写 `.idle` 标记，父侧 `wait`/`status` 靠它一眼看出“它在等我说话”）。
+                        // 要不要收场由人/调用方决定（`/send` 继续，或 `/exit` 杀掉）。
+                        cancelled = answer.trim() == pie::cancel::CANCEL_TEXT;
+                        if !cli.resident && !cancelled {
                             dump_result(&session, &answer, mode, cli.stat, stream);
                         }
                     }
@@ -531,10 +551,18 @@ async fn run(cli: Cli) -> i32 {
                 }
             }
             if !cli.resident {
-                return 0;
+                if !cancelled {
+                    return 0;
+                }
+                // 被 cancel：**不退**，写标记后去等消息（与 resident 同一条路）
+                if let Err(e) = std::fs::write(session.path.join(pie::tools::hub::IDLE_MARKER), "")
+                {
+                    eprintln!("写 idle 标记失败: {e}");
+                }
+                let _ = session.save();
             }
             // 常驻：等下一封（内存队列 + `inbox.jsonl`，200ms 一轮）。输出只落轨迹
-            // —— 订阅方用 `/task follow` 或 tail `<会话目录>/session.jsonl` 看。
+            // —— 订阅方用 `/tab task:<id>` 或 tail `<会话目录>/session.jsonl` 看。
             next_resident_input(
                 &mut input,
                 session

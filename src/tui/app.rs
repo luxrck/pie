@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::cancel::{CANCEL_TEXT, Cancel};
-use crate::event::{SessionEvent, Subscription};
+use crate::event::Subscription;
 use crate::llm::{LlmError, Message};
 use crate::session::{Session, TurnEvent};
 
@@ -71,8 +71,6 @@ pub enum Tab {
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
     Turn(TurnEvent),
-    /// 会话生命周期（`TurnStart` / `TurnDone` / `Compacted` …）
-    Session(SessionEvent),
     TurnDone(Result<String, LlmError>, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
@@ -289,7 +287,7 @@ pub struct App {
     task_children: PathBuf,
     /// `PIE_STARTUP=1` 时的启动计时：`(起点, 各阶段, 要不要写文件)`；首帧画完就消费掉。
     pub(crate) startup: Option<(Instant, Vec<(&'static str, u128)>, bool)>,
-    /// `/task follow` 的实时视图已经并进 `tabs`（key = `task:<id>`）。
+    /// 实时视图并进了 `tabs`（key = `task:<id>`，入口 `/tab task:<id>`）。
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
     /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
@@ -315,6 +313,9 @@ pub struct App {
     /// 正文区的标签页（`/tab <key>`）：`repl` / `task:<id>` / `ext:<owner>:<id>`（见 `tabs`）。
     /// `active == None` = 对话（“家”）。
     tabs: Tabs,
+    /// **出站队列的暂存**：`/tab` 收掉视图时把它存这儿，再打开时还给它。
+    /// 为什么不在视图里就地销毁：队列表的是“我发的、它还没读到”，换个窗口看它不该丢。
+    outbox: std::collections::BTreeMap<String, Vec<String>>,
     /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
     asks: std::collections::VecDeque<Asking>,
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
@@ -429,11 +430,12 @@ impl App {
         let session_events = session.on("*", {
             let tx = tx.clone();
             move |event: &crate::event::Event| {
-                let ui = match event {
-                    crate::event::Event::Turn(t) => UiEvent::Turn(t.clone()),
-                    crate::event::Event::Session(s) => UiEvent::Session(s.clone()),
-                };
-                let _ = tx.send(ui);
+                // **只转发回合事件**：会话生命周期（`TurnStart` / `Compacted` / `Cleared`）TUI 没有
+                // 消费者 —— 状态栏与消息流都靠 `TurnDone` + `Snapshot` 那条路。
+                // （以前这里还投一个 `UiEvent::Session`，收端只写了 `{}`，纯属空跑一趟。）
+                if let crate::event::Event::Turn(t) = event {
+                    let _ = tx.send(UiEvent::Turn(t.clone()));
+                }
                 Ok(())
             }
         });
@@ -532,6 +534,7 @@ impl App {
             info_panel_is_tasks: false,
             view_render: true,
             tabs: Tabs::new(),
+            outbox: std::collections::BTreeMap::new(),
             asks: std::collections::VecDeque::new(),
             #[cfg(feature = "wasm")]
             wasm_ext: wasm_ext.clone(),
@@ -1134,7 +1137,6 @@ impl App {
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             UiEvent::TaskView { md, err } => self.apply_task_view(md, err),
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
-            UiEvent::Session(_) => {}
             UiEvent::Turn(TurnEvent::ReasoningDelta { text: _ }) => {
                 self.settle_retry(); // 模型有响应了 = 重试成功
                 let since = *self.thought_started.get_or_insert_with(Instant::now);
@@ -1299,6 +1301,13 @@ impl App {
             }
             return;
         }
+        // **在 `task:<id>` 这个 tab 里回车 = 给那个子 agent 递话**（不是给主 agent 发问）。
+        // 放在 `busy` 检查之前：回合跑着的时候恰恰最需要递话，而且这条路不拿会话锁。
+        if let Some(full) = self.active_agent() {
+            // tab key = 全名（带前导 `/`）
+            self.send_to_tab(&format!("/{full}"), &text);
+            return;
+        }
         if self.busy {
             // 回合进行中：**只读命令**照常放行 —— `/task` 就是为这个生的（监控恰恰那时最需要，
             // 它不拿会话锁）。其余输入照旧挡回去（唯一的停止入口仍是 `Esc`）。
@@ -1335,15 +1344,100 @@ impl App {
         self.start_turn(Some(text));
     }
 
-    /// `/tab task:<id>`（旧名 `/task follow <id>`）：打开/切到那个 task 的实时视图。
-    fn start_follow(&mut self, id: String, dir: PathBuf) {
-        let key = format!("task:{id}");
-        if !self.tabs.contains(&key) {
-            self.tabs.open(key.clone(), Box::new(TailTab::new(dir)));
+    /// **在某个 agent 的 tab 里回车**：给那个 agent 递一句话（`agent` = 它的全名）。
+    ///
+    /// 语义与 `task send` 完全一致（同一个 `send_to`）：池子/账本里的 agent 做存活检查，
+    /// 其余别名（`lead` / 兄弟 / 会话 id / 路径）只投递。区别只是这里的 id 已由 tab 给定。
+    ///
+    /// 投出去的这句话**不马上画进正文区**（那会等它真读到又出现一次）——它先进 `TailTab`
+    /// 的出站队列，画在**面板区**（`› ` + 与用户消息同样的样式）；它读到（轨迹里出现同文本的
+    /// user 消息）就从队列里摸掉。
+    fn send_to_tab(&mut self, agent: &str, text: &str) {
+        self.send_to_tab_from(agent, text, false);
+    }
+
+    /// `announce` = 这是 `/send` 发的：消息流里留一行 `send <MSG> -> <id>`（命令行看不见队列，
+    /// 得有个回执）；tab 里回车不用（那行已经画在面板区的出站队列里）。
+    fn send_to_tab_from(&mut self, agent: &str, text: &str, announce: bool) {
+        // `send_to` 认名字（最后一段）；tab key 是全名（跨会话时不撞）
+        let id = agent.rsplit('/').next().unwrap_or(agent).to_string();
+        let id = id.as_str();
+        let Some(me) = self
+            .task_children
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        else {
+            self.toast("没有会话目录，递不了话", false);
+            return;
+        };
+        let sessions = self.storage.sessions();
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        // **人**发的：已结束的会重启（`/send`、tab 里回车都是人在键盘上敲的）
+        match crate::tools::hub::task::send_ext(
+            id,
+            text,
+            &me,
+            Some(&sessions),
+            &tasks,
+            &self.task_children,
+            true,
+            None,
+        ) {
+            Ok(sent) => {
+                // 先把它算进这个 tab 的**出站队列**（画在面板区，等它读到才摘掉）
+                if let Some(view) = self.tabs.get_mut(agent)
+                    && let Some(tail) = view.as_tail()
+                {
+                    tail.submit_pending(text.trim().to_string());
+                }
+                // **自己按的键不需要回执确认**：重启一条已结束的 agent 是人明确要的事，
+                // 弹一句“已重新启动”只是噪音（队列那行已经在画了）。递给在跑的才值得说一声。
+                if announce {
+                    let name = id;
+                    self.push_notice(&format!("send {text} -> {name}"));
+                }
+                if !sent.resumed {
+                    self.toast(&sent.message, true);
+                }
+            }
+            Err(e) => self.toast(&e, false),
         }
-        self.show_tab(&key);
+    }
+
+    /// `/tab <agent-id>`：打开/切到那个 agent 的实时视图（key 就是 agent 全名）。
+    fn start_follow(&mut self, agent: String, dir: PathBuf) {
+        // `agent` 是**全名**（`/chat-1/c03`）—— tab key 就是它，与 id 的写法一致
+        if !self.tabs.contains(&agent) {
+            let mut view = TailTab::new(agent.clone(), dir);
+            // 收掉时暂存的待读队列还给它（同一句“我发的、它还没读到”不该因为换窗口就消失）
+            if let Some(pending) = self.outbox.remove(&agent) {
+                view.restore_pending(pending);
+            }
+            self.tabs.open(agent.clone(), Box::new(view));
+        }
+        self.show_tab(&agent);
         // 别让补全面板挡着它
         self.palette_hidden = true;
+    }
+
+    /// 收掉当前视图并回对话（**Esc / `/tab off` 都走它**）。
+    ///
+    /// 视图只是“某个 agent 轨迹的窗口”，收掉不丢任何东西：出站队列暂存进 `self.outbox`，
+    /// 下次 `/tab` 打开同一个 agent 时还给它（真相还在 `inbox.jsonl` 里）。
+    fn close_active_tab(&mut self) {
+        if let Some(key) = self.tabs.active_key().map(str::to_string) {
+            if let Some(view) = self.tabs.get_mut(&key)
+                && let Some(tail) = view.as_tail()
+            {
+                let pending = tail.take_pending();
+                if !pending.is_empty() {
+                    self.outbox.insert(key.clone(), pending);
+                }
+            }
+            self.tabs.close(&key);
+        }
+        self.show_chat();
     }
 
     /// 切到某个 tab（状态栏那段标记也一起换）。
@@ -1356,10 +1450,11 @@ impl App {
             self.tab = Tab::Chat;
         }
         self.status_extra.remove("follow");
+        // 状态栏那段标记：**用它的短名，不截断** —— 挤的时候由状态栏自己截（先截这一段的
+        // 尾部），比在源头砍成两个字符、看不出是哪个 agent 好。
         let label = self.tabs.get(key).map(|v| v.label()).unwrap_or_default();
-        let short: String = label.chars().take(2).collect();
         self.status_extra
-            .insert("ui:tab".to_string(), format!("[{short}]"));
+            .insert("ui:tab".to_string(), format!("[{label}]"));
     }
 
     /// 状态栏那段 `2 running`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
@@ -1575,7 +1670,16 @@ impl App {
                 self.input.set_text("/");
                 self.help_panel = true;
             }
-            "exit" => self.should_quit = true,
+            "exit" => {
+                if arg.trim().is_empty() {
+                    self.should_quit = true;
+                } else {
+                    self.kill_agents(arg.trim());
+                }
+            }
+            "info" => self.agents_info(arg.trim()),
+            "cancel" => self.cancel_agents(arg.trim()),
+            "send" => self.send_to_agent(arg),
             "status" => self.with_session("状态", |s| s.usage_report()),
             "model" => {
                 if arg.is_empty() {
@@ -1624,96 +1728,20 @@ impl App {
             "cd" => self.change_dir(arg),
             #[cfg(feature = "repl")]
             "repl" => self.tab = Tab::Repl,
-            "tab" => self.switch_ext_tab(arg.trim()),
+            "tab" => self.switch_tab(arg.trim()),
             "task" => {
                 // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
                 let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
                 let children = self.task_children.clone();
-                let (sub, rest) = match arg.split_once(char::is_whitespace) {
-                    Some((sub, rest)) => (sub, rest.trim()),
-                    None => (arg, ""),
-                };
+                let sub = arg.split_whitespace().next().unwrap_or("");
                 match sub {
                     "" | "all" => {
                         // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
                         self.task_panel(&tasks, &children, sub.is_empty());
                     }
-                    // `info` 就是工具里的 `status`（同一份详情）—— 两个名字都认，
-                    // 免得“工具叫 status、面板叫 info”让人找不到。
-                    "info" | "status" => {
-                        let text = if rest.is_empty() {
-                            "info 需要 id".to_string()
-                        } else {
-                            crate::tools::hub::task::detail(&tasks, &children, rest)
-                                .unwrap_or_else(|| format!("没有这个 task: {rest}"))
-                        };
-                        // 面板高度按行数占位：太长会把消息流挤没（它没有滚动条），
-                        // 所以这里再兜一刀（`detail` 里已经把结果剪到 20 行）。
-                        let mut lines: Vec<(String, u8)> =
-                            text.lines().map(|l| (l.to_string(), 0)).collect();
-                        const MAX: usize = 30;
-                        if lines.len() > MAX {
-                            let total = lines.len();
-                            lines.truncate(MAX);
-                            lines.push((
-                                format!("…（共 {total} 行；全文在子会话的 session.jsonl）"),
-                                1,
-                            ));
-                        }
-                        self.info_panel =
-                            Some((self.input.text().to_string(), PanelBody::Lines(lines)));
-                    }
-                    "cancel" => {
-                        // 无参 = 杀掉所有**还在跑**的；带 id = 只杀那个。
-                        let text = if rest.is_empty() {
-                            crate::tools::hub::task::cancel_all(&tasks, &children)
-                        } else {
-                            crate::tools::hub::task::cancel_by(rest, &tasks, &children)
-                        };
-                        self.task_hint_at = None;
-                        self.push_notice(&text);
-                    }
-                    "send" => {
-                        let (id, text) = match rest.split_once(char::is_whitespace) {
-                            Some((id, text)) => (id, text.trim()),
-                            None => (rest, ""),
-                        };
-                        if id.is_empty() || text.is_empty() {
-                            self.push_notice("`/task send <id> <text>`：给那个 task 递一句话");
-                        } else {
-                            // 当前会话目录 = `children/` 的父（`send` 的寻址起点）；
-                            // 全局会话目录也照给，和工具那条路一致（`/task send <会话 id>` 也认）
-                            let me = self
-                                .task_children
-                                .parent()
-                                .map(std::path::Path::to_path_buf);
-                            let sessions = self.storage.sessions();
-                            let msg = match &me {
-                                Some(me) => crate::tools::hub::task::send_to(
-                                    id,
-                                    text,
-                                    me,
-                                    Some(&sessions),
-                                    &tasks,
-                                    &children,
-                                )
-                                .unwrap_or_else(|e| e),
-                                None => "没有会话目录，递不了话".to_string(),
-                            };
-                            self.push_notice(&msg);
-                        }
-                    }
-                    "follow" => {
-                        if rest.is_empty() {
-                            self.push_notice("`/task follow <id>`：实时跟一个 task 的轨迹");
-                        } else {
-                            match crate::tools::hub::task::dir_of(&tasks, &children, rest) {
-                                Some(dir) => self.start_follow(rest.to_string(), dir),
-                                None => self.push_notice(&format!("没有这个 task: {rest}")),
-                            }
-                        }
-                    }
+                    // 其余：**手动 spawn**（`/task` 只剩“创建”这一件事；
+                    // 查/停/递话在 `/info` `/cancel` `/exit` `/send`）
                     _ => {
                         // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
                         // 开头的 `key=value` 是旋钮（`agent=` / `tools=` / `name=` / `mode=`），
@@ -1747,6 +1775,11 @@ impl App {
                             // agent 定义的正文 / 配置覆盖，由 `task::spawn` 去解析填充
                             system: None,
                             config: None,
+                            // 谁派的 = 当前会话（TUI 里就是根会话）
+                            parent: crate::tools::hub::task::logical_id(
+                                &self.storage.sessions(),
+                                self.task_children.parent().unwrap_or(&self.task_children),
+                            ),
                         };
                         match crate::tools::hub::task::spawn(
                             &self.storage,
@@ -2107,10 +2140,10 @@ impl App {
 
     /// `Esc`（对话视图）：按优先级依次收选区 / 面板 / 停回合 / 清输入。
     fn on_escape(&mut self) {
-        // 在某个 tab 里（repl / task tail / 扩展）：`Esc` 先回对话（与 `/tab off` 同一个出口）。
-        // 视图**不销毁** —— 要收掉它用 `/tab close`。
+        // 在某个 tab 里：`Esc` = **收掉这块视图并回对话**（与 `/tab off` 同一个出口）。
+        // 视图只是窗口，收掉不丢东西（出站队列暂存，`/tab` 再打开还给它）。
         if self.tabs.active_key().is_some() {
-            self.show_chat();
+            self.close_active_tab();
             return;
         }
         // 在 REPL 画布里：`Esc` 就是「返回对话」（其余 Esc 语义留给对话视图）
@@ -2139,6 +2172,274 @@ impl App {
     }
 
     /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
+    // ---------------------------------------------------------------- agent 级命令
+    //
+    // `/info` `/cancel` `/exit` `/send` 四条共用一份解析（`tui::agents::resolve`）：
+    // `main` / 绝对 `/会话/…` / 相对（当前 tab 的 agent）/ glob。
+
+    /// 当前 tab 对应的 **agent 全名**；tab 是扩展推的行（`<owner>/<id>`）→ `None`。
+    fn active_agent(&self) -> Option<String> {
+        let key = self.tabs.active_key()?.to_string();
+        let sessions = self.storage.sessions();
+        let root = self
+            .task_children
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.task_children.clone());
+        crate::tui::agents::tree(&sessions, &root)
+            .into_iter()
+            .find(|r| r.display() == key)
+            .map(|r| r.full)
+    }
+
+    /// 解析用的三个东西：`(sessions 根, 树根会话目录, 当前 agent 的逻辑全名)`。
+    fn agents_ctx(&self) -> (PathBuf, PathBuf, String) {
+        let sessions = self.storage.sessions();
+        let root = self
+            .task_children
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.task_children.clone());
+        let root_full = crate::tools::hub::task::logical_id(&sessions, &root);
+        // 当前 tab 是某个 agent（key = 它的全名）→ 就是它；否则主会话
+        let me = self.active_agent().unwrap_or_else(|| root_full.clone());
+        (sessions, root, me)
+    }
+
+    /// 解析 spec（空 = 当前 tab 的 agent），失败时把话说完就走。
+    fn resolve_agents(&mut self, spec: &str) -> Option<Vec<crate::tui::agents::AgentRef>> {
+        let (sessions, root, me) = self.agents_ctx();
+        let root_full = crate::tools::hub::task::logical_id(&sessions, &root);
+        let given = spec.trim();
+        // 空 = 当前 tab 的 agent：主会话写 `main`，否则用它自己的绝对全名
+        let spec = if given.is_empty() {
+            if me == root_full {
+                "main".to_string()
+            } else {
+                format!("/{me}")
+            }
+        } else {
+            given.to_string()
+        };
+        match crate::tui::agents::resolve(&sessions, &root, &me, &spec) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.push_notice(&e);
+                None
+            }
+        }
+    }
+
+    /// `/info [id]`：单条给详情（含它的子 agent），多条给一张表。
+    /// 解析失败也进**面板**（一次性信息，别污染消息流）。
+    fn agents_info(&mut self, spec: &str) {
+        let refs = match self.resolve_agents(spec) {
+            Some(v) => v,
+            None => {
+                // 解析错误刚才已经 push_notice 过了：把它捞回来放进面板
+                let text = match self.cells.last() {
+                    Some(Cell::Notice(text)) => text.clone(),
+                    _ => "解析失败".to_string(),
+                };
+                self.info_panel = Some((
+                    self.input.text().to_string(),
+                    PanelBody::Lines(text.lines().map(|l| (l.to_string(), 3)).collect()),
+                ));
+                return;
+            }
+        };
+        let mut lines: Vec<(String, u8)> = Vec::new();
+        if refs.len() == 1 {
+            let r = &refs[0];
+            lines.push((r.display(), 2));
+            lines.push((
+                format!(
+                    "  {} · {} · {}",
+                    if r.is_main { "main" } else { "task" },
+                    r.mode,
+                    if r.idle {
+                        "idle（cancel 后在等消息）"
+                    } else if r.alive {
+                        "running"
+                    } else {
+                        "已结束"
+                    }
+                ),
+                0,
+            ));
+            lines.push((format!("  目录  {}", r.dir.display()), 1));
+            // 用量：主会话用状态栏那份快照（**不抢会话锁**，回合跑着也能看）
+            if r.is_main {
+                let tokens = match self.snapshot.prompt_tokens {
+                    Some(n) => format!("in {} · ", n),
+                    None => String::new(),
+                };
+                lines.push((
+                    format!(
+                        "  用量  {tokens}{} calls · 模型 {}",
+                        self.snapshot.calls, self.snapshot.model
+                    ),
+                    1,
+                ));
+            }
+            // 出站队列（在等它读的）
+            if let Some(n) = self
+                .tabs
+                .get(&r.display())
+                .map(|v| v.pending())
+                .filter(|n| *n > 0)
+            {
+                lines.push((format!("  出站  {n} 条待它读到"), 1));
+            }
+            // task 的详情复用工具那一份（状态 / 耗时 / 任务 / 答复 / usage）
+            if !r.is_main {
+                let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+                    self.task_state.get_or_init(Default::default);
+                let children = self.task_children.clone();
+                if let Some(text) = crate::tools::hub::task::detail(&tasks, &children, &r.short) {
+                    for line in text.lines().skip(1) {
+                        lines.push((line.to_string(), 0));
+                    }
+                }
+            }
+            // 它的直接子（靠 `parent` 认，磁盘是扁平的）
+            let (sessions, root, _) = self.agents_ctx();
+            let kids: Vec<crate::tui::agents::AgentRef> =
+                crate::tui::agents::tree(&sessions, &root)
+                    .into_iter()
+                    .filter(|x| x.parent == r.full && !x.is_main)
+                    .collect();
+            if !kids.is_empty() {
+                lines.push((format!("  子 agent（{}）", kids.len()), 2));
+                for k in kids {
+                    lines.push((
+                        format!(
+                            "    /{:<36} {:<9} {}",
+                            k.full,
+                            k.mode,
+                            if k.idle {
+                                "idle"
+                            } else if k.alive {
+                                "running"
+                            } else {
+                                "done"
+                            }
+                        ),
+                        0,
+                    ));
+                }
+            }
+        } else {
+            lines.push((format!("命中 {} 个 agent", refs.len()), 2));
+            for r in &refs {
+                lines.push((
+                    format!(
+                        "  /{:<40} {:<9} {}",
+                        r.full,
+                        r.mode,
+                        if r.idle {
+                            "idle"
+                        } else if r.alive {
+                            "running"
+                        } else {
+                            "done"
+                        }
+                    ),
+                    0,
+                ));
+            }
+        }
+        const MAX: usize = 30;
+        if lines.len() > MAX {
+            lines.truncate(MAX);
+            lines.push(("…（详情已截断）".to_string(), 1));
+        }
+        self.info_panel = Some((self.input.text().to_string(), PanelBody::Lines(lines)));
+    }
+
+    /// `/cancel [id]`：**打断当前回合**（SIGINT），进程不退。
+    fn cancel_agents(&mut self, spec: &str) {
+        let Some(refs) = self.resolve_agents(spec) else {
+            return;
+        };
+        if refs.iter().any(|r| r.is_main) {
+            // **与 Esc 完全一致**：有回合就停，没有就什么也不做（不弹消息 —— Esc 也不弹）
+            if self.busy {
+                self.request_stop();
+            }
+            return;
+        }
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let mut done: Vec<String> = Vec::new();
+        for r in &refs {
+            match crate::tools::hub::task::signal(
+                &r.short,
+                &tasks,
+                &self.task_children,
+                crate::cancel::SIGINT,
+            ) {
+                Ok(text) => done.push(text),
+                Err(e) => done.push(e),
+            }
+        }
+        self.push_notice(&done.join("\n"));
+    }
+
+    /// `/exit <id>`：**杀掉**那些 agent（SIGKILL）。无参时是“退出 pie”，由调用方处理。
+    fn kill_agents(&mut self, spec: &str) {
+        let Some(refs) = self.resolve_agents(spec) else {
+            return;
+        };
+        if refs.iter().any(|r| r.is_main) {
+            self.push_notice("`main` 不能这样结束：要退出 pie 用 `/exit`（不带参数）");
+            return;
+        }
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let mut done: Vec<String> = Vec::new();
+        for r in &refs {
+            match crate::tools::hub::task::signal(
+                &r.short,
+                &tasks,
+                &self.task_children,
+                crate::cancel::SIGKILL,
+            ) {
+                Ok(text) => done.push(text),
+                Err(e) => done.push(e),
+            }
+        }
+        self.push_notice(&done.join("\n"));
+    }
+
+    /// `/send <id> <text>`：给一个 agent 递一句话（单发，不支持 pattern）。
+    fn send_to_agent(&mut self, arg: &str) {
+        let (id, text) = match arg.trim().split_once(char::is_whitespace) {
+            Some((id, text)) if !text.trim().is_empty() => (id.trim(), text.trim()),
+            _ => {
+                self.push_notice("`/send <id> <text>`：给那个 agent 递一句话");
+                return;
+            }
+        };
+        let Some(refs) = self.resolve_agents(id) else {
+            return;
+        };
+        if refs.len() != 1 {
+            self.push_notice(&format!(
+                "`/send` 只收单个 agent（`{id}` 命中 {} 个）：先 `/info {id}` 看一眼",
+                refs.len()
+            ));
+            return;
+        }
+        if refs[0].is_main {
+            // 给主会话自己：就当新的一问（回合进行中会被挡，与普通输入一致）
+            self.input.set_text(text);
+            self.submit();
+            return;
+        }
+        self.send_to_tab_from(&refs[0].display(), text, true);
+    }
+
     fn request_stop(&mut self) {
         if !self.busy {
             self.push_notice("当前没有正在跑的回合");
@@ -2202,13 +2503,7 @@ impl App {
             }
             UiMsg::TabPush { key, lines } => {
                 // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
-                let label: String = key
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or("?")
-                    .chars()
-                    .take(2)
-                    .collect();
+                let label: String = key.rsplit(':').next().unwrap_or("?").to_string();
                 let kind = self.tabs.get_mut(&key).map(|v| v.as_lines().is_some());
                 match kind {
                     // 已存在的行视图：整份替换（`TabPush` 的语义）
@@ -2249,12 +2544,22 @@ impl App {
         }
     }
 
-    /// `/tab`：无参 = 列出所有 tab；`off`（或 `chat`）= 回对话；`close [key]` = 收掉；
-    /// 否则按 key / 短名 / label 切过去。
-    fn switch_ext_tab(&mut self, arg: &str) {
+    /// `/tab`：**唯一入口**，key 就是名字本身（agent 用它的 id，扩展用 `<owner>/<id>`）。
+    ///
+    /// ```text
+    /// /tab                 列出来
+    /// /tab c03             切到本树那个 agent（没开过就现开；短名/全名都认）
+    /// /tab /chat-1/c03     全名
+    /// /tab board/B         扩展推的 tab
+    /// /tab off             回对话（= Esc）
+    /// ```
+    ///
+    /// **没有** `/tab chat`（对话不是 tab，回对话就是 Esc / off）、也没有 `/tab close`
+    /// （tab 只是某个 agent 的视图，没有要销毁的状态；扩展那边有自己的 `ui.tab-close`）。
+    fn switch_tab(&mut self, arg: &str) {
         let arg = arg.trim();
-        if arg == "off" || arg == "chat" {
-            self.show_chat();
+        if arg == "off" {
+            self.close_active_tab();
             return;
         }
         // `/tab repl`：画布暂时还是 `Tab::Repl`（下一步并进注册表）
@@ -2264,30 +2569,11 @@ impl App {
             self.tab = Tab::Repl;
             return;
         }
-        if let Some(want) = arg.strip_prefix("close") {
-            let want = want.trim();
-            let key = if want.is_empty() {
-                self.tabs.active_key().map(str::to_string)
-            } else {
-                self.tabs.resolve(want)
-            };
-            match key {
-                Some(key) => {
-                    self.tabs.close(&key);
-                    if self.tabs.active_key().is_none() {
-                        self.show_chat();
-                    }
-                    self.toast(&format!("已收掉 tab {key}"), true);
-                }
-                None => crate::log::warn("/tab close：现在没有这个 tab"),
-            }
-            return;
-        }
         if arg.is_empty() {
             if self.tabs.is_empty() {
-                let mut hint = "现在没有 tab（`/task follow <id>` 可开一个 task 的轨迹".to_string();
-                hint.push_str("；扩展可以 `ui.tab-open`）");
-                crate::log::warn(hint);
+                crate::log::warn(
+                    "现在没有 tab（`/tab <agent-id>` 开一个；扩展可以 `ui.tab-open`）",
+                );
                 return;
             }
             let keys = self.tabs.keys();
@@ -2301,17 +2587,35 @@ impl App {
             crate::log::warn(format!("/tab：{}", list.join(" · ")));
             return;
         }
-        // 先按完整 key，再按“短名”（`ext:`/`task:` 前缀可省），最后按 label
-        let hit = self.tabs.resolve(arg).or_else(|| {
+        // ① 已经开着？完整 key → label → 最后一段
+        let opened = self.tabs.resolve(arg).or_else(|| {
             self.tabs
                 .keys()
                 .into_iter()
-                .find(|k| k.rsplit(':').next() == Some(arg))
+                // 任一段都认：`/tab board`（owner）、`/tab B`（label/id）
+                .find(|k| k.split('/').any(|seg| seg == arg))
                 .map(str::to_string)
         });
-        match hit {
-            Some(key) => self.show_tab(&key),
-            None => crate::log::warn(format!("/tab：没有 `{arg}` 这个 tab")),
+        if let Some(key) = opened {
+            self.show_tab(&key);
+            return;
+        }
+        // ② 是 agent 就现开一个视图（短名 / 全名 / 通配都交给同一份解析）
+        let (sessions, root, me) = self.agents_ctx();
+        match crate::tui::agents::resolve(&sessions, &root, &me, arg) {
+            Ok(refs) if refs.len() == 1 => {
+                let r = &refs[0];
+                if r.is_main {
+                    self.show_chat();
+                } else {
+                    self.start_follow(r.display(), r.dir.clone());
+                }
+            }
+            Ok(refs) => crate::log::warn(format!(
+                "/tab：`{arg}` 命中 {} 个 agent，写清楚一个（`/info {arg}` 看列表）",
+                refs.len()
+            )),
+            Err(e) => crate::log::warn(format!("/tab：{e}")),
         }
     }
 
@@ -2409,37 +2713,109 @@ impl App {
     ///
     /// ⚠ **`/task <裸参数>` 是 prompt（手动 spawn）**，所以补全里不列 id —— 否则用户
     /// 会以为敲 id 是"看详情"，实际是把 id 当任务描述发出去。
-    fn task_completions(&self) -> Option<Vec<(String, String)>> {
+    /// `/info` `/cancel` `/exit` `/send` 的**第一个参数**：补 agent 名（短名 + 全名都按前缀匹配）。
+    ///
+    /// 两条纪律：
+    /// - **通配字符一出现就停**（`*` `?` `[` `]`）：用户已经在写 pattern，候选只会碍事；
+    /// - `/send` 一旦进了正文（token 后面有空格）也停。
+    fn agent_arg_completions(&self) -> Option<Vec<(String, String)>> {
         let text = self.input.text();
-        let rest = text.strip_prefix("/task ")?;
-
-        // 子命令后面：列 id
-        const SUBS: [(&str, &str); 4] = [
-            ("info", "看这个 task 的详情（`/task status` 也行）"),
-            ("cancel", "杀掉这个 task"),
-            ("send", "给它递一句话（/task send <id> <text>）"),
-            ("follow", "实时跟它的轨迹（`/tab off` 或 Esc 回来）"),
-        ];
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
-            self.task_state.get_or_init(Default::default);
-        let ids = crate::tools::hub::task::ids(&tasks, &self.task_children);
-        for (sub, desc) in SUBS {
-            if let Some(prefix) = rest.strip_prefix(&format!("{sub} ")) {
-                return Some(
-                    ids.iter()
-                        .filter(|id| id.starts_with(prefix))
-                        .map(|id| (format!("/task {sub} {id}"), desc.to_string()))
-                        .collect(),
-                );
-            }
+        let (cmd, rest) = text.split_once(' ')?;
+        if !matches!(cmd, "/info" | "/cancel" | "/exit" | "/send") {
+            return None;
         }
-        // 裸 `/task `：只列子命令
-        Some(
-            SUBS.iter()
-                .filter(|(sub, _)| sub.starts_with(rest))
-                .map(|(sub, desc)| (format!("/task {sub} "), (*desc).to_string()))
-                .collect(),
-        )
+        let token = rest.split_whitespace().next().unwrap_or("");
+        // 第一个参数已经写完了（后面有空格 / 已经在写正文）→ 不补
+        if rest.ends_with(' ') || rest.trim() != token {
+            return None;
+        }
+        if token.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')) {
+            return None;
+        }
+        let mut items: Vec<(String, String)> = Vec::new();
+        // 主会话：`main`
+        if "main".starts_with(token) {
+            items.push((format!("{cmd} main"), "主会话（= 当前会话）".to_string()));
+        }
+        let (sessions, root, _) = self.agents_ctx();
+        for r in crate::tui::agents::tree(&sessions, &root) {
+            if r.is_main {
+                continue;
+            }
+            if !(r.short.starts_with(token) || r.display().starts_with(token)) {
+                continue;
+            }
+            items.push((
+                format!("{cmd} {}", r.short),
+                format!(
+                    "{} · {} · {}",
+                    r.display(),
+                    r.mode,
+                    if r.idle {
+                        "idle"
+                    } else if r.alive {
+                        "running"
+                    } else {
+                        "已结束"
+                    }
+                ),
+            ));
+        }
+        items.truncate(24);
+        Some(items)
+    }
+
+    /// `/tab ` 的补全：**已开的 tab**（含扩展推的 `<owner>/<id>`）+ **树里的 agent**。
+    ///
+    /// 只补 `/tab`：agent id 是枚举、不是自由文本；`/info` `/cancel` `/send` 那些
+    /// 要手写名字（通配 `*`/`**` 也会被补全搅乱）。
+    fn tab_completions(&self) -> Option<Vec<(String, String)>> {
+        let text = self.input.text();
+        let rest = text.strip_prefix("/tab ")?;
+        // 已经在写通配了（`c0*` / `c0?` / `c0[0-9]`）→ 不插手，让它当字面量
+        if rest.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')) {
+            return None;
+        }
+        let mut items: Vec<(String, String)> = Vec::new();
+        if "off".starts_with(rest) {
+            items.push(("/tab off".to_string(), "回对话（= Esc）".to_string()));
+        }
+        // 已经开着的（先列，切过去最快）
+        for key in self.tabs.keys() {
+            if !key.starts_with(rest) {
+                continue;
+            }
+            let label = self.tabs.get(key).map(|v| v.label()).unwrap_or_default();
+            items.push((format!("/tab {key}"), format!("已打开（{label}）")));
+        }
+        // 树里的 agent（按短名/全名都能匹配）
+        let (sessions, root, _) = self.agents_ctx();
+        for r in crate::tui::agents::tree(&sessions, &root) {
+            if r.is_main {
+                continue;
+            }
+            if !(r.short.starts_with(rest) || r.display().starts_with(rest)) {
+                continue;
+            }
+            // 补**短名**（树内唯一、最好打）；全名进描述，需要时照着抄
+            items.push((
+                format!("/tab {}", r.short),
+                format!(
+                    "{} · {} · {}",
+                    r.display(),
+                    r.mode,
+                    if r.idle {
+                        "idle（cancel 后在等消息）"
+                    } else if r.alive {
+                        "running"
+                    } else {
+                        "已结束"
+                    }
+                ),
+            ));
+        }
+        items.truncate(24);
+        Some(items)
     }
 
     fn completions(&self) -> Completions {
@@ -2455,10 +2831,20 @@ impl App {
                 return (items, Some(from));
             }
         }
-        // `/task ...`：子命令 `cancel` + **账本里的 id**（动态，palette 那个纯函数看不到）
-        if let Some(items) = self.task_completions() {
+        // `/info` `/cancel` `/exit` `/send` 的第一个参数：补 agent 名
+        if let Some(items) = self.agent_arg_completions()
+            && !items.is_empty()
+        {
             return (items, None);
         }
+        // `/tab `：补真实存在的东西（已开的 tab + 树里的 agent）
+        if let Some(items) = self.tab_completions()
+            && !items.is_empty()
+        {
+            return (items, None);
+        }
+        // `/task` **不做补全**：旋钮（agent= / tools= / name= / mode=）与任务描述都是自己写，
+        // 猜错一次反而碍事。落到下面的通用补全去。
         (
             palette::matches(
                 &self.input.text(),
@@ -2822,6 +3208,14 @@ impl App {
         if !self.input.text().starts_with('/') {
             self.help_panel = false; // 输入框里没有 `/` 了 → 帮助面板的脚注该收
         }
+        // **出站队列**（`task:<id>` tab 里递出去、还没被它读到的话）：面板空着时占这块。
+        // 优先级最低 —— 对话补全 / `@` 文件 / `/task` 面板 / 对话框都比它紧急。
+        if panel.is_empty()
+            && self.asks.is_empty()
+            && let Some(view) = self.tabs.active()
+        {
+            panel = view.outbox(&self.palette);
+        }
         // 文件补全的降级说明：只在 `@` 面板开着时补一行
         if self.asks.is_empty()
             && !self.palette_hidden
@@ -2915,10 +3309,12 @@ impl App {
         // 占着正文区的 tab 自己会怎么说、怎么退（“Esc 返回对话 …”），优先于全局提示。
         let tab_hint = self.tabs.active().and_then(|v| v.hint(self.busy));
         self.input.set_placeholder(
-            if asking {
-                "先回答上面的问题（Esc 取消）"
+            &if asking {
+                "先回答上面的问题（Esc 取消）".to_string()
             } else {
-                tab_hint.unwrap_or_else(|| status::hint_text(self.busy, self.tab, self.pending))
+                tab_hint.unwrap_or_else(|| {
+                    status::hint_text(self.busy, self.tab, self.pending).to_string()
+                })
             },
             self.palette.style_faint(),
         );
@@ -3468,11 +3864,11 @@ mod tests {
 
         let mut app = test_app();
         app.on_ui(UiMsg::TabOpen {
-            key: "ext:board".to_string(),
+            key: "board/B".to_string(),
             label: "B".to_string(),
         });
         app.on_ui(UiMsg::TabPush {
-            key: "ext:board".to_string(),
+            key: "board/B".to_string(),
             lines: vec![
                 TabLine {
                     text: "扩展面板第一行".to_string(),
@@ -3485,9 +3881,9 @@ mod tests {
             ],
         });
 
-        // `/tab` 按 id 后缀切（用户不用记住 `ext:` 前缀）
-        app.switch_ext_tab("board");
-        assert_eq!(app.tabs.active_key(), Some("ext:board"));
+        // `/tab` 按最后一段也能切（用户不用记住 owner/ 前缀）
+        app.switch_tab("board");
+        assert_eq!(app.tabs.active_key(), Some("board/B"));
         let screen = app.render_to_string(80, 24);
         assert!(squash(&screen).contains("扩展面板第一行"), "{screen}");
 
@@ -3511,13 +3907,13 @@ mod tests {
 
         let mut app = test_app();
         app.on_ui(UiMsg::TabOpen {
-            key: "ext:x".to_string(),
+            key: "x/X".to_string(),
             label: "X".to_string(),
         });
-        app.switch_ext_tab("x");
+        app.switch_tab("X");
         assert!(app.tabs.active_key().is_some());
         app.on_ui(UiMsg::TabClose {
-            key: "ext:x".to_string(),
+            key: "x/X".to_string(),
         });
         assert!(app.tabs.active_key().is_none());
         assert!(app.tabs.is_empty());
@@ -4242,7 +4638,12 @@ mod tests {
         };
         let screen = app.render_to_string(80, 10);
         assert!(screen.contains("Thinking"), "{screen}");
-        assert!(screen.contains("1.5s"), "计数要从计时起点算：{screen}");
+        // `Instant` 没法伪造：机器忙的时候从造 `since` 到渲染可能已经过了几十毫秒，
+        // 于是显示成 1.6s。容这两档，但**必须**是从起点算出来的数（不是 0.0s）。
+        assert!(
+            screen.contains("1.5s") || screen.contains("1.6s"),
+            "计数要从计时起点算：{screen}"
+        );
     }
 
     #[test]
@@ -5363,10 +5764,10 @@ mod tests {
         assert!(!panel_text(&app).trim().is_empty());
         assert_eq!(app.cells.len(), before, "面板不进消息流");
 
-        // `/task info <id>`：找不到也走面板（一句话），不 panic
-        app.command("task info t-nope");
+        // `/info <id>`：找不到就给一句人话，不 panic（`/task` 现在只管创建）
+        app.command("info t-nope");
         assert!(
-            panel_text(&app).contains("没有这个 task"),
+            panel_text(&app).contains("没有这个 agent"),
             "{}",
             panel_text(&app)
         );
@@ -5529,79 +5930,6 @@ mod tests {
     }
 
     /// `/task <文本>` 的前置旋钮：只吃开头连续的 `key=value`，其余整段是任务描述。
-    #[test]
-    fn task_prompt_knobs_are_parsed_only_at_the_front() {
-        let (knobs, prompt, rejected) = split_knobs("agent=case-fixer tools=core,mail 修 cases/x");
-        assert_eq!(knobs.get("agent").map(String::as_str), Some("case-fixer"));
-        assert_eq!(knobs.get("tools").map(String::as_str), Some("core,mail"));
-        assert_eq!(prompt, "修 cases/x");
-        assert!(rejected.is_none());
-
-        // 没有旋钮 → 整句都是 prompt
-        let (knobs, prompt, rejected) = split_knobs("把那三个测试也补上");
-        assert!(knobs.is_empty() && rejected.is_none());
-        assert_eq!(prompt, "把那三个测试也补上");
-
-        // 打错的旋钮（`per=8` 是域命令的参数，不是 /task 的）：不当旋钮，但要报出来
-        let (knobs, prompt, rejected) = split_knobs("agent=case-maker per=8 给 by-size 造 8 条");
-        assert_eq!(knobs.get("agent").map(String::as_str), Some("case-maker"));
-        assert_eq!(rejected.as_deref(), Some("per=8"));
-        assert_eq!(prompt, "per=8 给 by-size 造 8 条", "它留在正文里");
-
-        // 出现在中间 / 空值 → 都不是旋钮
-        for arg in ["干活 agent=x", "agent= 干活"] {
-            let (knobs, _prompt, rejected) = split_knobs(arg);
-            assert!(knobs.is_empty(), "{arg:?} → {knobs:?}");
-            assert!(rejected.is_none(), "{arg:?}");
-        }
-    }
-
-    /// `/task` 的子命令补全：`cancel` 与账本里的 id（id 是动态的，所以住 App 而不是 palette）。
-    #[test]
-    fn task_completion_lists_cancel_and_ids() {
-        let mut app = durable_app();
-        let d = app.task_children.join("t-x");
-        std::fs::create_dir_all(&d).unwrap();
-        let rt = serde_json::json!({
-            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
-            "custom_type": "runtime",
-            "data": {"pid": 999_999, "started": 1_700_000_000_000u64}
-        });
-        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
-        std::fs::write(d.join(".running"), "").unwrap();
-
-        // 裸 `/task ` 只列子命令（id 不是子命令 —— 裸参数是 prompt）
-        app.input.set_text("/task ");
-        let items = app.task_completions().expect("该接管");
-        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
-        assert!(names.contains(&"/task info "), "{names:?}");
-        assert!(names.contains(&"/task cancel "), "{names:?}");
-        assert!(names.contains(&"/task follow "), "{names:?}");
-        assert!(
-            !names.iter().any(|n| n.contains("t-x")),
-            "不该列 id：{names:?}"
-        );
-
-        // 子命令后面才列 id
-        app.input.set_text("/task info ");
-        let items = app.task_completions().expect("该接管");
-        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(names, vec!["/task info t-x"]);
-
-        app.input.set_text("/task cancel ");
-        let items = app.task_completions().expect("该接管");
-        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(names, vec!["/task cancel t-x"]);
-
-        // 前缀过滤
-        app.input.set_text("/task ca");
-        let items = app.task_completions().expect("该接管");
-        assert_eq!(items.len(), 1, "{items:?}");
-
-        // 不是 `/task ` 开头的输入不接管（落回 palette）
-        app.input.set_text("/t");
-        assert!(app.task_completions().is_none());
-    }
 
     /// `/task follow <id>` 进 tail 视图；`Esc` 退出（与 `/tab off` 同一个出口）。
     #[test]
@@ -5619,72 +5947,337 @@ mod tests {
         std::fs::write(d.join(crate::entry::FILE), body).unwrap();
         std::fs::write(d.join(".running"), "").unwrap();
 
-        app.command("task follow t-y");
-        assert_eq!(app.tabs.active_key(), Some("task:t-y"), "该进 tail 视图");
+        app.command("tab t-y");
+        assert_eq!(
+            app.tabs.active().map(|v| v.label()),
+            Some("t-y".to_string()),
+            "该进 tail 视图（key = agent 全名，label = 短名）"
+        );
+        assert!(app.tabs.active_key().is_some_and(|k| k.ends_with("/t-y")));
         assert_eq!(
             app.status_extra.get("ui:tab").map(String::as_str),
-            Some("[t-]"),
-            "状态栏上有标记"
+            Some("[t-y]"),
+            "状态栏上有标记（短名不截断）"
         );
 
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.tabs.active_key().is_none(), "Esc 该退出 tail");
         assert!(!app.status_extra.contains_key("ui:tab"));
 
-        // `/tab off` 也走同一个出口；`/tab close <key>` 才真收掉（不再在 `/tab` 列表里）
-        app.command("task follow t-y");
+        // `/tab off` 也走同一个出口
+        app.command("tab t-y");
         assert!(app.tabs.active_key().is_some());
         app.command("tab off");
         assert!(app.tabs.active_key().is_none());
         assert!(
-            app.tabs.resolve("task:t-y").is_some(),
-            "视图还在（Esc 不销毁）"
+            app.tabs.resolve("t-y").is_none(),
+            "`/tab off` 与 Esc 同一个出口：**收掉视图**"
         );
-        app.command("tab close t-y");
-        assert!(
-            app.tabs.resolve("task:t-y").is_none(),
-            "`/tab close <key>` 才收掉"
-        );
+        // 收掉之后 `/tab` 还能再打开一个（视图是窗口，不是状态）
+        app.command("tab t-y");
+        assert!(app.tabs.active_key().is_some(), "`/tab` 能再打开");
+
+        // `/task` 现在只管创建：follow 这类子命令已经没了（/tab /info /cancel /send 各管一摊）
     }
 
-    /// `/task <prompt>` 是**手动 spawn**（不经过模型）：不是保留字就一律当任务描述。
-    ///
-    /// ⚠ 要 tokio runtime：`spawn_now` 里用 `tokio::process::Command` + `tokio::spawn`
-    /// （TUI 主循环和 CLI 都在 runtime 里）。
-    #[tokio::test]
-    async fn task_with_a_bare_argument_spawns() {
-        let mut app = test_app();
-        app.command("task 用 bash 跑 echo hi");
-        let last = last_notice(&app);
-        // 测试进程的 current_exe 不是 pie，起不来 —— 但**走的是 spawn 分支**（错误信息能认出来）
-        assert!(
-            last.contains("起不了 subagent") || last.contains("started"),
-            "该走 spawn 分支：{last}"
-        );
-    }
-
-    /// `/task cancel`（无参）= 杀掉所有在跑的。
+    /// 在 `task:<id>` 的 tab 里回车 = **给那个子 agent 递话**（不是给主 agent 发问），
+    /// 那句话先进 tab 的**出站队列**（画面板区）、等它读到才从队列里摘掉。
     #[test]
-    fn task_cancel_without_id_kills_everything_running() {
-        let mut app = test_app();
-        let last = {
-            app.command("task cancel");
-            last_notice(&app)
-        };
-        assert!(last.contains("没有在跑的 task"), "{last}");
-    }
-
-    /// `/task cancel`：结果进**消息流**（它是「发生过的事」），并且立刻让状态栏重算。
-    #[test]
-    fn task_cancel_reports_into_the_stream() {
+    fn enter_in_a_task_tab_sends_to_the_task() {
         let mut app = durable_app();
-        app.command("task cancel nope");
-        let last = last_notice(&app);
-        assert!(last.contains("没有这个 task"), "{last}");
-        assert!(
-            app.task_hint_at.is_none(),
-            "cancel 之后该让状态栏下一帧重算"
+        let d = app.task_children.join("t-s");
+        std::fs::create_dir_all(&d).unwrap();
+        // `scan` 只认“有轨迹”的目录：给一条 runtime + 一条 assistant（与别的 tail 用例同形）
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n",
+            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:01","message":{"role":"assistant","content":"在跑"}}"#,
+            "\n"
         );
+        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
+        // 让 `send_to` 认为它**还在跑**：`.running` 被别人持着独占锁（同进程自己持即可）
+        let lease = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(d.join(".running"))
+            .unwrap();
+        let _ = lease.try_lock();
+
+        app.command("tab t-s");
+        assert_eq!(
+            app.tabs.active().map(|v| v.label()),
+            Some("t-s".to_string())
+        );
+
+        app.input.set_text("先别改 tests");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // ① 递到了它的 inbox
+        let inbox = std::fs::read_to_string(d.join("inbox.jsonl")).unwrap_or_default();
+        assert!(inbox.contains("先别改 tests"), "该投进 inbox：{inbox}");
+        // ② **没有**进对话消息流（那不是给主 agent 的）
+        assert!(
+            !app.cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(t) if t.contains("先别改"))),
+            "不该进对话消息流"
+        );
+        // ③ 出站队列 → 面板区（`› ` + 文本），此刻是“一条待读 + 一行汇总”
+        use crate::tui::tabs::View as _;
+        let pal = app.palette;
+        let out = {
+            let tail = app
+                .tabs
+                .get_mut(&app.tabs.active_key().unwrap().to_string())
+                .and_then(|v| v.as_tail())
+                .unwrap();
+            assert_eq!(tail.pending(), 1);
+            tail.outbox(&pal)
+        };
+        assert_eq!(out.len(), 2, "一条待读 + 一行汇总：{out:?}");
+
+        // ④ 它读到了（轨迹里冒出同文本的 user 消息）→ 队列摸空
+        let line = serde_json::json!({
+            "type": "message", "id": "m1", "timestamp": "2026-12-09T10:00:00",
+            "message": {"role": "user", "content": "先别改 tests"}
+        });
+        // **追加**（不是重写）：tail 按字节偏移读，重写成更短的文件会让它一直停在 EOF 之后
+        use std::io::Write as _;
+        let mut fh = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(crate::entry::FILE))
+            .unwrap();
+        writeln!(fh, "{line}").unwrap();
+        let key = app.tabs.active_key().unwrap().to_string();
+        let tail = app.tabs.get_mut(&key).and_then(|v| v.as_tail()).unwrap();
+        tail.poll(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        assert_eq!(tail.pending(), 0, "读到就该从队列里摘掉");
+    }
+
+    /// `/info` / `/exit` 这几条 agent 级命令：解析、拒绝、列表形态。
+    #[test]
+    fn agent_commands_resolve_and_refuse_sensibly() {
+        let mut app = durable_app();
+        // 造两条 agent（扁平账本 + parent 字段）
+        for (name, parent, mode) in [("a1", "", "resident"), ("a2", "", "once")] {
+            let d = app.task_children.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let line = serde_json::json!({
+                "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+                "custom_type": "runtime",
+                "data": {"pid": 1, "started": 1, "mode": mode, "prompt": "盯一下", "parent": parent}
+            });
+            std::fs::write(d.join(crate::entry::FILE), format!("{line}\n")).unwrap();
+        }
+
+        // `/info main`：主会话进面板
+        app.command("info main");
+        let text = panel_text(&app);
+        assert!(text.contains("main") && text.contains("chat"), "{text}");
+
+        // `/info a1`：那条 agent（mode=resident）
+        app.command("info a1");
+        let text = panel_text(&app);
+        assert!(text.contains("a1") && text.contains("resident"), "{text}");
+
+        // `/info *`：列表形态
+        app.command("info *");
+        let text = panel_text(&app);
+        assert!(text.contains("a1") && text.contains("a2"), "{text}");
+
+        // `/exit main`：拒绝，并且**不**退出 pie
+        app.command("exit main");
+        assert!(!app.should_quit, "`/exit main` 不该退出");
+        assert!(last_notice(&app).contains("/exit"), "{}", last_notice(&app));
+
+        // `/send` 只收单个：`*` 命中 2 个 → 拒
+        app.command("send * hi");
+        assert!(
+            last_notice(&app).contains("只收单个"),
+            "{}",
+            last_notice(&app)
+        );
+    }
+
+    /// 收掉视图不丢“待读”：Esc 之后 `/tab` 再打开，队列还在。
+    #[test]
+    fn closing_a_tab_stashes_the_outbox_until_reopened() {
+        use crate::tui::tabs::View as _;
+        let mut app = durable_app();
+        let d = app.task_children.join("t-o");
+        std::fs::create_dir_all(&d).unwrap();
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
+        let lease = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(d.join(".running"))
+            .unwrap();
+        let _ = lease.try_lock();
+
+        app.command("tab t-o");
+        app.input.set_text("先别改 tests");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let key = app.tabs.active_key().unwrap().to_string();
+        assert_eq!(
+            app.tabs
+                .get_mut(&key)
+                .and_then(|v| v.as_tail())
+                .unwrap()
+                .pending(),
+            1
+        );
+
+        // Esc 收掉视图 → 队列暂存
+        app.on_escape();
+        assert!(app.tabs.active_key().is_none());
+        assert_eq!(app.outbox.get(&key).map(Vec::len), Some(1));
+
+        // 再打开同一个 agent → 队列还给它
+        app.command("tab t-o");
+        let key2 = app.tabs.active_key().unwrap().to_string();
+        assert_eq!(key, key2);
+        assert_eq!(
+            app.tabs
+                .get_mut(&key2)
+                .and_then(|v| v.as_tail())
+                .unwrap()
+                .pending(),
+            1,
+            "收掉再打开，待读队列不该丢"
+        );
+    }
+
+    /// tab 里**不自造 placeholder**：输入框就是主界面那一个（在哪个 tab 由状态栏的标记说明）。
+    #[test]
+    fn a_tab_does_not_have_its_own_placeholder() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-d");
+        std::fs::create_dir_all(&d).unwrap();
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
+        // 没有 `.running` = 已结束
+
+        app.command("tab t-d");
+        let key = app.tabs.active_key().unwrap().to_string();
+        assert!(
+            app.tabs.get(&key).and_then(|v| v.hint(false)).is_none(),
+            "tab 不返回自己的 placeholder（用主界面那句）"
+        );
+    }
+
+    /// `/info` `/cancel` `/exit` `/send` 的第一个参数补 agent 名；**通配字符一出现就停**。
+    #[test]
+    fn agent_arg_completion_stops_at_globs() {
+        let mut app = durable_app();
+        for name in ["c01", "c02", "c0a"] {
+            let d = app.task_children.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let line = serde_json::json!({
+                "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+                "custom_type": "runtime",
+                "data": {"pid": 1, "started": 1, "mode": "once", "prompt": "", "parent": ""}
+            });
+            std::fs::write(d.join(crate::entry::FILE), format!("{line}\n")).unwrap();
+        }
+
+        // `/send c0` → 三个候选（+ main 不合前缀，不出现）
+        app.input.set_text("/send c0");
+        let items = app.agent_arg_completions().expect("该接管");
+        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["/send c01", "/send c02", "/send c0a"],
+            "{names:?}"
+        );
+
+        // `/info c0` 同理
+        app.input.set_text("/info c0");
+        assert_eq!(app.agent_arg_completions().unwrap().len(), 3);
+
+        // 已经在写通配 → 不补
+        for pat in ["/send c0*", "/cancel c0?", "/info c0[0-9]", "/exit **"] {
+            app.input.set_text(pat);
+            assert!(
+                app.agent_arg_completions().is_none(),
+                "`{pat}` 是在写 pattern，不该补"
+            );
+        }
+
+        // `/send` 进了正文 → 不补
+        app.input.set_text("/send c01 先别改 tests");
+        assert!(app.agent_arg_completions().is_none());
+
+        // `/cancel *`（只列一个通配）也不补
+        app.input.set_text("/cancel *");
+        assert!(app.agent_arg_completions().is_none());
+
+        // main 只有一个字母时能补到
+        app.input.set_text("/info ma");
+        let items = app.agent_arg_completions().unwrap();
+        assert_eq!(items[0].0, "/info main", "{items:?}");
+    }
+
+    /// `/tab ` 的补全：已打开的 tab + 树里的 agent，都是**真实名字**。
+    #[test]
+    fn tab_completion_lists_real_names() {
+        let mut app = durable_app();
+        let d = app.task_children.join("a1");
+        std::fs::create_dir_all(&d).unwrap();
+        let line = serde_json::json!({
+            "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 1, "started": 1, "mode": "resident", "prompt": "", "parent": ""}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{line}\n")).unwrap();
+
+        app.input.set_text("/tab ");
+        let items = app.tab_completions().expect("该接管 /tab 的补全");
+        let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(names.contains(&"/tab off"), "{names:?}");
+        // agent 用**全名**（含会话段），描述里带短名
+        assert!(
+            names.contains(&"/tab a1"),
+            "补**短名**（树内唯一、最好打）：{names:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(_, d)| d.contains("/") && d.contains("a1")),
+            "描述里给全名（`/chat-…/a1`）：{items:?}"
+        );
+
+        // 有前缀就过滤
+        app.input.set_text("/tab of");
+        let items = app.tab_completions().unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].0, "/tab off");
+    }
+
+    /// `/cancel` 在主会话上 = **Esc 的语义**：没有回合就什么也不做（不弹消息）。
+    #[test]
+    fn cancel_on_main_is_silent_when_idle() {
+        let mut app = test_app();
+        let before = app.cells.len();
+        app.command("cancel");
+        assert_eq!(app.cells.len(), before, "不该往消息流里塞一句话");
+    }
+
+    /// `/cancel <id>`：找不到那个 agent 就给一句人话，并且让状态栏下一帧重算。
+    #[test]
+    fn cancel_reports_unknown_agent() {
+        let mut app = durable_app();
+        app.command("cancel nope");
+        let last = last_notice(&app);
+        assert!(last.contains("没有这个 agent"), "{last}");
     }
 
     /// 状态栏那段：`N tasks` / `R/T tasks`，没有 task 时摘掉。

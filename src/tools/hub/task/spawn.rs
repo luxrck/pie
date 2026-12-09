@@ -35,6 +35,28 @@ pub(crate) struct Spawn {
     /// 子进程的配置文本（父的生效配置 + `agent` 定义的覆盖，落 `config.toml`）。
     /// **派生字段**：调用方给 `None`，由 [`spawn`] 填；`None` = 不传 `-c`
     pub(crate) config: Option<String>,
+    /// 谁派的：**父的逻辑全名**（`chat-1/a1`）。派生字段，由 [`spawn`] 从 `storage` + 会话目录算
+    pub(crate) parent: String,
+}
+
+/// 从 `children/` 目录反推**它所属的会话目录**：`<会话>/children` → `<会话>`。
+fn parent_dir(children: &Path) -> PathBuf {
+    children
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| children.to_path_buf())
+}
+
+/// 会话目录 → **逻辑全名**：`<sessions>/chat-1/children/a1` → `chat-1/a1`（丢掉 `children` 段）。
+///
+/// 磁盘是扁平的（整棵树共用一个 `children/`），所以层级只看这条字符串与账本里的 `parent`。
+pub(crate) fn logical_id(sessions: &Path, dir: &Path) -> String {
+    let rel = dir.strip_prefix(sessions).unwrap_or(dir);
+    rel.components()
+        .filter(|c| c.as_os_str() != "children")
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// **派一条 subagent 的唯一入口**（工具的 `TaskOp::Spawn` 与 TUI 的 `/task <text>` 都走它）：
@@ -50,6 +72,11 @@ pub(crate) fn spawn(
 ) -> Result<String, String> {
     if spec.text.trim().is_empty() {
         return Err("spawn 需要 text（任务描述）".to_string());
+    }
+    // 谁派的：调用方（`Task::call`）已经按**当前会话目录**算好了（见那里的注释）。
+    // 这里只兜底：TUI 那条路也走 `spawn`，它同样会填。
+    if spec.parent.is_empty() {
+        spec.parent = logical_id(&storage.sessions(), &parent_dir(children));
     }
 
     // `agent=<类型>`：定义住 `<作用域根>/agents/<类型>.md`（正文追加进 system prompt，
@@ -194,37 +221,6 @@ pub(crate) fn default_name(prompt: &str, agent: Option<&str>) -> String {
 /// 不挪的后果：`-s <目录>` 是“已存在就**载入**”，新 agent 会接着旧 agent 的历史说下去
 /// —— 上下文污染、token 白花，`wait` 甚至可能读到旧答复。
 ///
-/// 挪到 `<children>/.prev/<名字>-<戳>/`：可查（`read` / `pie -s` 都能打开），而且
-/// `scan()` 不会把它当任务（那个目录里没有 `session.jsonl`）。
-pub(crate) fn archive_previous(dir: &Path, children: &Path) -> Result<Option<PathBuf>, String> {
-    if !dir.exists() {
-        return Ok(None);
-    }
-    let name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("task")
-        .to_string();
-    let keep = children.join(".prev");
-    std::fs::create_dir_all(&keep)
-        .map_err(|e| format!("建不了归档目录 {}：{e}", keep.display()))?;
-    let stamp = crate::config::fmt_local_stamp(crate::config::now().as_secs() as i64);
-    let mut target = keep.join(format!("{name}-{stamp}"));
-    let mut n = 1;
-    while target.exists() {
-        target = keep.join(format!("{name}-{stamp}-{n}"));
-        n += 1;
-    }
-    // 挪不动就**失败**：继续下去等于悄悄接上旧历史（比报错糟得多）。
-    std::fs::rename(dir, &target).map_err(|e| {
-        format!(
-            "同名会话目录挪不开（{} → {}）：{e}；手工挪走或换个 name",
-            dir.display(),
-            target.display()
-        )
-    })?;
-    Ok(Some(target))
-}
 
 /// 把一个只给子进程看的文件（`0600`）落盘，再把它的**路径**作为 `flag <path>` 交给子进程。
 ///
@@ -291,7 +287,14 @@ pub(crate) fn launch(
     }
     // 让子进程自己把这几样写进它的账本（`custom{runtime}`）—— 父不写子目录。
     cmd.env("PIE_TASK_PROMPT", &spec.text)
+        // 重启要能还原**同一个角色**（`.pie/agents/<类型>.md` 带 tools + 配置覆盖），
+        // 所以类型名也由子进程自己记进账本
+        // 谁派的：逻辑全名（`chat-1/a1`）。层级 ID 靠它重建（磁盘是扁平的）
+        .env("PIE_TASK_PARENT", &spec.parent)
         .env("PIE_TASK_MODE", mode);
+    if let Some(agent) = spec.agent.as_deref() {
+        cmd.env("PIE_TASK_AGENT", agent);
+    }
     if let Some(tools) = spec.tools.as_deref() {
         cmd.env("PIE_TASK_TOOLS", tools);
         cmd.arg("--tools").arg(tools);

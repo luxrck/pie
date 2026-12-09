@@ -31,7 +31,7 @@
 //! - `resident`：跑完首轮**不退出**，继续等 `inbox` 消息（`pie --resident`）。谁都能递：
 //!   父 agent 的 `task send` / `mail` / 你在 TUI 里 `/task send` / 外部脚本往
 //!   `<会话目录>/inbox.jsonl` 追加一行。它的**每一轮回答都落在 `session.jsonl`**，
-//!   订阅方用 `/task follow`（或 tail）看；要程序化拿回复就 `send` 后 `wait`（等“下一轮回答”，
+//!   订阅方用 `/tab task:<id>`（或 tail）看；要程序化拿回复就 `send` 后 `wait`（等“下一轮回答”，
 //!   默认 600s）。
 //!
 //! 子进程的会话目录默认在 `<当前会话目录>/children/<name>`（与 `Pie::fork(.., Name::Id(..))` 同一形状），
@@ -50,7 +50,7 @@
 //! | [`spawn`] | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
 //! | [`scan`] | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
 //! | [`render`] | 排版：列表 / 结构化 JSON / `status` 详情 / 模型视图 |
-//! | [`ops`] | 六个动作的实现：`list` / `status` / `send` / `wait` / `cancel` |
+//! | [`ops`] | 七个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit` |
 //! | [`agents`] | 角色定义（`<作用域根>/agents/*.md`）的解析与查找 |
 
 mod ops;
@@ -70,6 +70,8 @@ pub(crate) use ops::*;
 pub(crate) use pool::*;
 pub(crate) use render::*;
 pub(crate) use scan::*;
+// `.idle` 标记要给 bin（`main.rs` 写、这里读）用
+pub use scan::IDLE_MARKER;
 pub(crate) use spawn::*;
 
 use std::sync::Arc;
@@ -147,14 +149,15 @@ pub struct Task {
     pub _max_workers: Option<usize>,
 }
 
-/// `task` 的六个动作（**唯一拼写来源**）：
+/// `task` 的七个动作（**唯一拼写来源**）：
 /// - `spawn`：起一个 subagent（立刻返回 id；池子满了排队）
 /// - `list`：手上的 task（首行池子，下面 `id/state/time/src/what`）
 /// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
 /// - `send`：给另一个会话递一句话（下一个 step 边界生效）。`id` 不限于 task：
 ///   `lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
 /// - `wait`：等下一步（不给 id = 等任意一条）
-/// - `cancel`：`killpg` 整个进程组；排队中的 = 出队
+/// - `cancel`：**打断**当前回合（SIGINT）—— 进程不退，可继续 `send`
+/// - `exit`：**结束**那个 agent（SIGKILL）；排队中的 = 出队
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -164,6 +167,7 @@ pub enum Action {
     Send,
     Wait,
     Cancel,
+    Exit,
 }
 
 /// 生命周期：`once` 跑完退出；`resident` 不退出，等 `inbox` 消息。
@@ -207,6 +211,9 @@ pub(crate) enum TaskOp {
     Cancel {
         id: String,
     },
+    Exit {
+        id: String,
+    },
 }
 
 impl TryFrom<Task> for TaskOp {
@@ -237,9 +244,10 @@ impl TryFrom<Task> for TaskOp {
                 mode: mode.as_str().to_string(),
                 pie: _pie,
                 max_workers: _max_workers,
-                // 下面两项是 `spawn()` 解析 agent 定义后填的，工具这条路上进来时还没有
+                // 下面三项是 `spawn()` 解析 agent 定义 / 会话目录后填的，工具这条路上进来时还没有
                 system: None,
                 config: None,
+                parent: String::new(),
             }),
             Action::List => TaskOp::List,
             Action::Status => TaskOp::Status {
@@ -255,6 +263,9 @@ impl TryFrom<Task> for TaskOp {
             },
             Action::Cancel => TaskOp::Cancel {
                 id: required(id, "cancel 需要 id")?,
+            },
+            Action::Exit => TaskOp::Exit {
+                id: required(id, "exit 需要 id")?,
             },
         })
     }
@@ -281,8 +292,16 @@ impl Tool for Task {
         let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
         let children = children_for(&ctx);
         match op {
-            TaskOp::Spawn(spec) => Ok(
-                match spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec) {
+            TaskOp::Spawn(mut spec) => Ok(
+                match {
+                    // 谁派的 = **当前会话**的逻辑全名（`chat-1/a1`）。不能从 `children` 反推：
+                    // 账本是扁平的，子 agent 的 `children` 也指向根那一份，反推出来永远是根。
+                    spec.parent = crate::tools::hub::task::logical_id(
+                        &ctx.storage.sessions(),
+                        &ctx.session.path,
+                    );
+                    spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec)
+                } {
                     Ok(text) => ToolOutput::text(text),
                     Err(e) => ToolOutput::failure(e),
                 },
@@ -295,6 +314,7 @@ impl Tool for Task {
                 timeout_seconds,
             } => wait(id.as_deref(), timeout_seconds, &tasks, &children).await,
             TaskOp::Cancel { id } => cancel(&id, &tasks, &children),
+            TaskOp::Exit { id } => exit(&id, &tasks, &children),
         }
     }
 }

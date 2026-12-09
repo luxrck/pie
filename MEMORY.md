@@ -52,11 +52,36 @@
   `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具；
   `list since=` 的**水位由调用方自己记**（`put` 回 `#seq`、`list since=` 首行给新水位）。
-  **TUI 命令**（`/task`）：无参**只列在跑的**（`/task all` = 全部；`id/state/time/src/what`）/ `info <id>` /
-  `follow <id>`（内建视图，tail -f 那个子会话的轨迹，200ms 增量、**复用 `Cell`/`Pane` 渲染**，
-  `Esc` 或 `/tab off` 退出）/ `send <id> <text>`（递话）/ `cancel`（无参 = 全杀在跑的）/
-  `<prompt>` = 手动 spawn。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
+  **TUI 命令**（`/task`，2026-12-09 收口成**只管「列」和「创建」**）：无参**只列在跑的**（`/task all` = 全部；
+  `id/state/time/src/what`）/ `<prompt>` = 手动 spawn（可带 `agent=` `tools=` `name=` `mode=`）。
+  ~~`info` / `send` / `cancel` / `follow`~~ 四个子命令**已删**，分别改走 `/info` `/send` `/cancel` `/tab task:<id>`。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
+  **agent 级命令（2026-12-09）**：`/info [id]` / `/cancel [id]` / `/exit [id]` / `/send <id> <text>`，
+  四条共用一份解析 `src/tui/agents.rs`（`main` / 绝对 `/会话/a1` / 相对当前 tab / `*` `?` `**`）。
+  **名字树内唯一 = 身份**：同名 spawn 接着那份历史跑（**不再归档**，`archive_previous` 已删）；
+  **账本是真嵌套的**（2026-12-10 改）：`a1` 的工人在 `a1/children/`，与 `/chat-1/a1/b2` 这个全名、
+  和 SDK 的 `Pie::spawn` 一致（`ledger_root` 就是 `session_dir.join("children")`，**不搞扁平兼容**）。
+  看全树靠 `scan::walk` 递归（深度 ≤8，按目录下钻 —— 没有 runtime 记录的中转目录也会往下走），
+  所以根仍看得到孙子辈。层级 ID 靠账本的 `custom{runtime}.parent`（`PIE_TASK_PARENT`）重建。
+  **显示名 = 最短唯一后缀**（`render::shortest`）：`/t1/a/b` 与 `/t2/a/c` → `b`、`c`；
+  两个 `a` 撞了才退到 `t1/a`、`t2/a`。同名分叉时 `dir_of` **报歧义**（列全名，不猜）。
+  ⚠ `parent` 必须是**当前会话目录**算出来的（`ctx.session.path`），不能从 `children` 反推：
+  账本扁平，子 agent 的 `children` 也指向根那一份，反推出来永远是根（2026-12-10 修）。
+  给**已结束**的 agent 递话：模型那条路（`task send`）**拒**；人（TUI 的 `/send`、tab 里回车）
+  会**重启它**（同名 = 接续历史，角色/工具从账本恢复；**不设次数上限** —— 只有人能触发，
+  要不要停由人判断）。
+  **`/cancel` = 打断当前回合（SIGINT，进程不退，可继续 `/send`）**，`/exit <id>` = SIGKILL；
+  被 cancel 的 `once` 也不退出（写 `.idle`，转等消息），`wait` 见到 `.idle` **立刻返回**。
+  `pie` 现在装了 SIGINT 处理器（`tokio::signal::ctrl_c` → `session.cancel()`，不退出）——
+  没有它 SIGINT 就是直接死，`/cancel` 与 `/exit` 没区别。
+  **TUI 视图是一个注册表**（2026-12-09，`src/tui/tabs.rs`）：`View` trait + `Tabs{key→view}`，
+  `active == None` 就是对话。内置 `task:<id>`（tail 那个子会话，200ms 增量、**复用 `Cell`/`Pane` 渲染**）
+  与 `ext:<owner>:<id>`（扩展推的行）；`/tab <key>` 是唯一入口（`/tab` 列全部、`/tab off` 回对话 = Esc）。**key 就是名字**：
+  agent 用 id（`c03` / `chat-1/c03`），扩展用 `<owner>/<id>`（`ui::key`）；
+  **没有 `/tab chat` / `/tab close`**（对话不是 tab；视图没有要销毁的状态）。能同时 tail 多个 task。
+  **在 `task:<id>` tab 里回车 = 给那个子 agent 递话**（同一个 `send_to`；回合跑着也能发，不拿会话锁）：
+  投出去的句子**先不进正文区**，而是画在**面板区**（`› ` + 与用户消息同款样式）当“待读队列”；
+  它真读到（轨迹里出现同文本 user 消息）就从队列摘掉 —— 所以不需要“回显+去重”。
   **`time` 列 = 一共花了多久**：在跑的 `now-started`，结束的 `ended-started`（`Handle.ended`；
   磁盘路径用 `session.jsonl` 的 mtime）—— 不这么算，一小时前跑完的会显示 `1.0h`。
   **`/task` 的模型视图**（2026-12-05）：面板那张表可由一个**独立子进程**渲染成 markdown
@@ -67,7 +92,7 @@
   （配置项，不是 SYSTEM.md —— 那是 agent 的提示词；可写 `{{data}}` 占位完全接管），
   留空用内置默认表格；pie 不懂领域。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
-  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），六个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/what`）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ `cancel`（`killpg`；排队的 = 出队）。
+  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），七个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/what`）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ **`cancel` = 打断当前回合（SIGINT，进程不退，可继续 `send`）** / **`exit` = 结束进程（SIGKILL）**；排队中的两者都是出队。
   **worker pool（2026-12-06）**：`[tools.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），
   一条跑完/被 cancel 时 `pump()` 按入队序号 FIFO 起下一条；`resident` **也占槽位**。
   ⚠ 池子是**每个 agent 进程一份**（`Tasks` 住 `SessionState`），账本却是整棵树一个 `children/` —— 子 agent 的 fan-out 不受父的上限约束，但 `/task` 看得到别人的 task。
@@ -79,7 +104,7 @@
   `Handle.pending` 就存这一份。加旋钮只需改 `Spawn`（构造点只有 `TryFrom<Task>` 和 TUI 两处）。
   **模块**（2026-12-08 从单文件 `task.rs` 拆开，对外路径不变）：`task/mod.rs`（schema + `impl Tool`）/
   `pool.rs`（句柄与调度：`enqueue` 有槽就起、满了排队；`pump`）/ `spawn.rs`（参数与进程：`Spawn`、
-  `child_config`、`launch`）/ `scan.rs`（只读磁盘）/ `render.rs`（排版）/ `ops.rs`（六个动作）/ `agents.rs`（角色定义）。
+  `child_config`、`launch`）/ `scan.rs`（只读磁盘）/ `render.rs`（排版）/ `ops.rs`（七个动作）/ `agents.rs`（角色定义）。
   旋钮只吃**开头连续**的 `agent=` / `tools=` / `name=` / `mode=`（就这四个；`per=` 之类是
   **域命令**的参数、不是 `/task` 的）—— 认出来但不接受的 token 留在正文里 + 弹 toast。
   **默认名 = `<agent 或 task>-<prompt hash 前 8 位>`**（不再是 `task-1`）：同 prompt 重跑 = 同名重建
@@ -293,6 +318,8 @@
   ⑨ `call-tool` 接上（`Ctx.tools: Option<Arc<ToolInvoker>>` + `Ctx.depth` + `MAX_TOOL_DEPTH=4`）；
   ⑩ `ui.status` / `ui.progress`：**复用 log sink**（`Kind::Status` + 既有 `Progress` → `UiEvent::Retry`），
   key 由宿主加 `<扩展名>:` 前缀；TUI 状态栏按 key 拼在 cwd 后面（挤的时候先被截掉）。
+  `ui:tab` 那段是 `[短名]`（**不截断** —— 2026-12-11 之前硬砍成 2 字符，看不出是哪个 agent；
+  挤的时候由状态栏自己从尾部截）。tab 里**不自造 placeholder**（用主界面那一句）。
   ⑪ **`events` facet**：`world extension`（`on-tool-call -> option<string>` 可否决）+ `ui.notify`，
   每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
   实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。

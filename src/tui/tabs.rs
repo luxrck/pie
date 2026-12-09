@@ -36,7 +36,7 @@ pub(crate) enum KeyOutcome {
     Ignored,
     /// 吃了（别再看对话的键）。
     Consumed,
-    /// `Esc`：回对话（视图**不销毁**，`/tab close` 才销毁）。
+    /// `Esc`：回对话（视图**不销毁**；`/tab` 能直接切回来）。
     Close,
 }
 
@@ -59,8 +59,21 @@ pub(crate) trait View {
     /// 定时轮询（tail 读文件）；`App` 每帧调一次**当前**那块。
     fn poll(&mut self, _now: Instant) {}
     /// 状态栏那句提示（`None` = 用默认的）。
-    fn hint(&self, _busy: bool) -> Option<&'static str> {
+    fn hint(&self, _busy: bool) -> Option<String> {
         None
+    }
+    /// **出站队列**：已投递、还没被对方读到的话（画在面板区，`› ` + 与用户消息同样的样式）。
+    /// 空 = 这一帧不占面板。
+    fn outbox(&self, _pal: &Palette) -> Vec<Line<'static>> {
+        Vec::new()
+    }
+    /// 这个视图能接受“发一条话”吗（能的话 `App` 会把回车从对话抢过来）。
+    fn as_tail(&mut self) -> Option<&mut TailTab> {
+        None
+    }
+    /// 出站队列条数（`/info` 要报“还有几条没被读到”）；普通视图 = 0。
+    fn pending(&self) -> usize {
+        0
     }
     /// 占正文区时要不要把 `body`/`bar` 标成“没有消息流”（纯行视图一般是）。
     fn plain_body(&self) -> bool {
@@ -200,7 +213,7 @@ impl Tabs {
 
 /// 扩展 tab（`ui.tab-*` 推来的）：只存**宿主缓存的行**，按可见高度取尾部（长行截断）。
 pub(crate) struct LinesTab {
-    /// 状态栏上的短标记（扩展给的，≤2 字符）。
+    /// 状态栏上的短标记（扩展给的名字）。
     label: String,
     /// 全量行（**整份替换**，不是增量）。
     lines: Vec<crate::ui::TabLine>,
@@ -262,6 +275,8 @@ impl View for LinesTab {
 /// 走 `Cell::from_messages`（与主界面回放同一套）—— 折行、markdown、工具行、配色
 /// 与消息流**完全一样**，不需要第二套渲染。
 pub(crate) struct TailTab {
+    /// task id（= key `task:<id>` 里那一段；发消息要用）
+    id: String,
     dir: PathBuf,
     /// 已读到的字节偏移（只消费完整行）。
     pos: u64,
@@ -273,6 +288,16 @@ pub(crate) struct TailTab {
     at: Option<Instant>,
     /// 离底行数（0 = 贴底跟随）。
     scroll: u16,
+    /// **出站队列**：已投递、还没被它读到的话。
+    ///
+    /// 它就是面板区那几行“待读”的来源：读到一条→从这摆一条（同一句文本），
+    /// 所以**不需要“回显 + 去重”**——画布里只会出现真实那一条。
+    pending: Vec<String>,
+    /// **被 cancel 之后在等消息**（`.idle` 标记）：`poll` 时算，别每帧开文件。
+    ///
+    /// （原来还有个 `alive`，只服务“已结束所以没人读”那条告警；现在给已结束的 agent
+    /// 发消息会重启它，那条告警等于说谎，连字段一起删了。）
+    idle: bool,
 }
 
 impl TailTab {
@@ -280,18 +305,45 @@ impl TailTab {
     const MAX_CELLS: usize = 200;
     /// 轮询间隔。
     const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+    /// 面板最多同时显示几条待读（多了只给汇总）。
+    const MAX_OUTBOX: usize = 3;
 
-    pub(crate) fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(id: String, dir: PathBuf) -> Self {
         let mut t = Self {
+            id,
             dir,
             pos: 0,
             cells: Vec::new(),
             pane: WrapPane::default(),
             at: None,
             scroll: 0,
+            pending: Vec::new(),
+            idle: false,
         };
         t.poll(Instant::now());
         t
+    }
+
+    /// 记一条“刚递出去的话”（`App::submit` 在 `send_to` 成功后调）。
+    pub(crate) fn submit_pending(&mut self, text: impl Into<String>) {
+        self.pending.push(text.into());
+    }
+
+    /// 把待读队列整份取走（收掉视图时暂存到 `App.outbox`）。
+    pub(crate) fn take_pending(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// 重新打开同一个 agent 时把暂存还回来。
+    pub(crate) fn restore_pending(&mut self, pending: Vec<String>) {
+        self.pending = pending;
+    }
+
+    /// 它读到了（轨迹里出现了同文本的 user 消息）→ 从待读里摘掉一条。
+    fn mark_read(&mut self, text: &str) {
+        if let Some(index) = self.pending.iter().position(|p| p == text) {
+            self.pending.remove(index);
+        }
     }
 
     fn read_new(&mut self) {
@@ -321,6 +373,11 @@ impl TailTab {
                 continue;
             };
             if let crate::entry::Entry::Message { message, .. } = entry {
+                // 它把 inbox 里的话读进去了 → 面板上那条“待读”可以撤了
+                if message.role == "user" {
+                    let text = message.content_text();
+                    self.mark_read(&text);
+                }
                 self.cells.extend(Cell::from_messages(&[message]));
             }
             while self.cells.len() > Self::MAX_CELLS {
@@ -338,11 +395,9 @@ impl TailTab {
 }
 
 impl View for TailTab {
+    /// 状态栏/`/tab` 列表里的短标记 = 名字的最后一段（`chat-1/a1` → `a1`）。
     fn label(&self) -> String {
-        self.dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        self.id.rsplit('/').next().unwrap_or(&self.id).to_string()
     }
 
     fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool, focused: bool) {
@@ -377,10 +432,60 @@ impl View for TailTab {
         }
         self.at = Some(now);
         self.read_new();
+        self.idle = crate::tools::hub::task::idle_marker(&self.dir);
     }
 
-    fn hint(&self, busy: bool) -> Option<&'static str> {
-        let _ = busy;
-        Some("Esc 返回对话 · PgUp/PgDn 滚动 · `/tab close` 收掉这块")
+    fn hint(&self, _busy: bool) -> Option<String> {
+        // **不自造 placeholder**：输入框就是主界面那一个（`⏎ 发送 · …`），
+        // 在哪个 tab 由状态栏的 `[短名]` 标记说明 —— 两处都在说“你在跟谁说话”只会重复。
+        None
+    }
+
+    fn outbox(&self, pal: &Palette) -> Vec<Line<'static>> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Line<'static>> = Vec::new();
+        let start = self.pending.len().saturating_sub(Self::MAX_OUTBOX);
+        for text in &self.pending[start..] {
+            // 与消息流里的用户输入**同一套视觉**（`› ` 亮色 + `style_user`）
+            out.push(Line::from(vec![
+                Span::styled(
+                    "› ",
+                    Style::default()
+                        .fg(pal.accent)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                ),
+                Span::styled(text.clone(), pal.style_user()),
+            ]));
+        }
+        let hidden = start;
+        // **没有“已结束所以没人读”这一档**：给已结束的 agent 发消息会重启它（见 `send_to_tab`），
+        // 所以队列只有“还没被读到”一种含义 —— 真正丢了话是异常（它跑崩了），不该在这里许诺。
+        let (note, style) = if hidden > 0 {
+            (
+                format!(
+                    "…另有 {hidden} 条（共 {} 条待 {} 读到）",
+                    self.pending.len(),
+                    self.id
+                ),
+                pal.style_faint(),
+            )
+        } else {
+            (
+                format!("待 {} 读到（它下一步生效）", self.id),
+                pal.style_faint(),
+            )
+        };
+        out.push(Line::from(Span::styled(note, style)));
+        out
+    }
+
+    fn as_tail(&mut self) -> Option<&mut TailTab> {
+        Some(self)
+    }
+
+    fn pending(&self) -> usize {
+        self.pending.len()
     }
 }

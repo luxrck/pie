@@ -23,7 +23,7 @@ pub mod db;
 pub mod task;
 
 pub use board::Board;
-pub use task::Task;
+pub use task::{IDLE_MARKER, Task};
 
 // 注册入口在 `crate::tools::core::tools_from_spec`：**默认不装**；`--tools "hub"` 一次四个，
 // 也可以逐个点名（`"core,board,task"`）。

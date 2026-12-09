@@ -87,6 +87,87 @@ Pie::open(&ws, Attach::Dir(&p))?          // = pie -s <路径>（旧格式 .json
 （暂存视图，`batch` 每条用它）与 `Session::is_durable()` 都还在，只是语义修正了。
 `hub.db` / `files/` 仍是 **scope 级**（不跟会话走）：临时会话会留 scope 级痕迹，这一点没变。
 
+## 2026-12-09（agent 级命令：`/info` `/cancel` `/exit` `/send`，取消 = 打断而不杀）
+
+四个命令都吃**一个 agent 引用**（`main` / 绝对 `/会话/a1` / 相对当前 tab / glob），
+所以四条共用一份解析（`src/tui/agents.rs`）。名字**树内唯一**，重名 = 同一个 agent。
+
+### 取消与结束分开
+
+| | `/cancel [id]` | `/exit <id>` |
+| --- | --- | --- |
+| 无参 | 当前 tab 的 agent（对话 tab = `main` → 打断当前回合） | 退出 pie（原行为） |
+| 带 id | **SIGINT**：打断当前回合，**进程不退**，可继续 `/send` | **SIGKILL** |
+| pattern | ✅（命中多条先打印名单） | ✅ |
+
+要让 `/cancel` 真的“只停一轮”，`pie` 里补了 **SIGINT 处理器**（`tokio::signal::ctrl_c`
+→ `session.cancel()`，进程不退出）；没有它时 SIGINT 就是“直接死”，与 `/exit` 没区别。
+被 cancel 的一轮**不算跑完**：`once` agent 也不退出，写 `.idle` 标记后转“等消息”
+（它什么时候收场由人/调用方决定：`/send` 继续，或 `/exit` 杀掉）。
+
+`wait` 见到 `.idle` **立刻返回**（`<id> 被 cancel 了，正在等消息…`）——
+否则“等它退出”的语义会永久阻塞。
+
+### 名字是身份：不再归档
+
+`task spawn` 同名（上一条已结束）不再把旧会话挪到 `.prev/`，而是**接着那份历史跑**
+（`-s <dir>` 载入）。名字就是身份，想要新的就换个名字。`archive_previous` 删除。
+
+### 账本加 `parent`
+
+层级 ID（`/chat-1/a1/c3`）需要“谁派的谁”，而磁盘是**扁平**的（整棵树一个 `children/`）。
+所以 `spawn` 传 `PIE_TASK_PARENT`，`announce_running` 记进 `custom{runtime}.parent`。
+`agents::tree()` 用它重建层级；`..` 上溯、`*`/`?` 单段通配、`**` 任意深度。
+
+### TUI
+
+- `/info [id]`：一条给详情（含**它的子 agent**、目录、mode、状态、usage），多条给表；
+- `/cancel` / `/exit` 打印每个目标的处理结果（`已打断当前回合 c05（pid …）` / `已结束 …`）；
+- `/send <id> <text>`：单发（命中多条就拒，让人先 `/info`）；目标是主会话时 = 新的一问；
+- `/task info|cancel|send …` 仍可用（同一实现）；`/tab task:<id>` 里的回车仍然是“递给它”。
+
+### 验证
+
+`tui::agents` 三条（层级重建 / 绝对·相对·glob / 段通配）、
+`tui::agent_commands_resolve_and_refuse_sensibly`（`/info main|a1|*`、`/exit main` 拒绝、
+`/send` 命中多条拒绝）、`reusing_a_name_continues_the_same_agent`（不归档、历史保留）。
+628 条 lib 用例全绿，`fmt --check` 干净。
+
+## 2026-12-09（在 task 的 tab 里直接递话 + 删 `/task follow`）
+
+`8be8d8c` 把正文区收成了 `View` + `Tabs` 注册表，但**输入仍然只属于对话**：在 `task:<id>` 的
+tab 里回车，那句话还是发给主 agent。这一条把输入也接过去。
+
+### 回车 = 给那块视图发消息
+
+`App::submit` 里多一档（**放在 `busy` 检查之前**）：当前 tab 的 key 是 `task:<id>` → 走
+`task::send_to`（与工具 `task send` **同一个实现**，池子/账本里的 task 做存活检查），
+**不**开新回合、**不**进对话消息流。回合正跑着时也能发（这条路不拿会话锁）。
+
+### 出站队列：画在面板区，读到就消失
+
+投出去的话**不立刻画进正文区**（那会等它真读到又出现一次、要按文本去重）。它先进
+`TailTab.pending`，渲染在**面板区**（`palette_area`，输入框正上方，优先级最低：对话框 /
+`/task` 面板 / 补全都没有时才占这块），样式**与消息流里的用户输入完全一样**（`› ` + `style_user`）。
+
+- 最多 3 行 + 一行汇总（`…另有 N 条（共 M 条待 c03 读到）`）；
+- 它读到（`session.jsonl` 里出现同文本的 user 消息）→ 从队列里摘一条；
+- 它已经结束（`.running` 租约没了）且队列非空 → 汇总行变红：`⚠ c03 已结束，N 条没被读到`；
+- 输入框 placeholder 跟着变：`待 c03 读到 2 条 · 回车继续递 · Esc 返回对话`。
+
+### 删 `/task follow`
+
+入口统一成 `/tab task:<id>`（`/tab` 里没开过就现开；`start_follow` 改由它调）。
+旧命令只回一句人话（`已并入 /tab task:<id>`），不建视图。文档/提示/`palette` 里的措辞都跟着改了。
+
+### 验证
+
+- `tui::enter_in_a_task_tab_sends_to_the_task`：回车 → 投进目标 `inbox.jsonl`、**不进**对话
+  消息流、出站队列 1 条（面板 2 行）；轨迹里追加同文本 user 消息后队列摸空；
+- `tui::task_follow_opens_and_escapes_back` 改成走 `/tab task:<id>`，并钉住“旧入口只回一句、
+  不建 tab”；
+- 624 条 lib 用例全绿，`fmt --check` 干净，`cargo check --all-targets` 0 warning。
+
 ## 2026-12-08（`hub` 收口：寻址/投递各一份，`mail` 并入 `task send`）
 
 背景：`Pie::send` / 扩展动作 `send` / `mail` 工具 / `task send` **四处**各自实现“把一句话送到
@@ -587,7 +668,7 @@ the file lock is released”）。而旧的 `db::open` 还**按路径缓存 `Arc
 - **`pie --resident`**：跑完首轮不退出，循环等 `inbox` 消息（`Session::next_inbox`：内存队列 +
   `inbox.jsonl` 增量，50ms 一轮）。消息在回合边界读入、当成新一轮的**输入**交给 `aturn`，
   所以对模型来说和“人又打了一句话”没区别。输出不进 stdout，每轮回答落 `session.jsonl`
-  （订阅方用 `/task follow` 或 tail）——**常驻不需要任何新协议**。
+  （订阅方用 `/tab task:<id>` 或 tail）——**常驻不需要任何新协议**。
 - **`task send`**：投到目标会话的 `inbox.jsonl`（与 `mail` 同一个底层 `deliver_to_file`）。
   TUI 里是 `/task send <id> <text>`（不花模型调用）。
 - **`wait` 对 `resident` 直接报错**（它不会自己退出）：看进度用 `status` / `follow`，停用 `cancel`。

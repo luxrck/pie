@@ -226,8 +226,8 @@ async fn invoke(
     cmd.env("PIE_STATE_DIR", &state_dir);
     detached(cmd.as_std_mut());
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_async(&mut cmd)
+        .await
         .map_err(|e| format!("启动 {} 失败: {e}", path.display()))?;
     // 先把 payload 写完再等：小载荷直接写；大载荷交给一个任务（不占这次调用的线程）。
     if let Some(mut stdin) = child.stdin.take() {
@@ -295,6 +295,50 @@ fn into_output(ctx: &Ctx, stdout: &str, stderr: &str, status: Status) -> ToolOut
     }
 }
 
+/// 起进程，**遇到 `ETXTBSY` 短重试**。
+///
+/// 为什么会有 `Text file busy`：工具是“刚写出来的脚本 + 立刻 exec”，而同一进程里别的线程
+/// 可能正在 `fork`（子进程在 exec 之前短暂持有继承来的 fd）。内核在执行 `execve` 时会检查
+/// “这个文件还被谁以写方式打开”，撞上就返回 `ETXTBSY`。重试几次就过去（实测 10 次并行跑
+/// 全量用例时必现）。
+///
+/// 这也不只是测试问题：部署时**替换正在运行的工具**（写新文件再 rename/覆盖）同样会撞上。
+fn text_busy(e: &std::io::Error) -> bool {
+    // Linux 的 `ETXTBSY` 是 26；有些工具链把它的 `ErrorKind` 归到 `Uncategorized`，
+    // 所以两条都认（字符串比对只在极端情况兜底）。
+    e.raw_os_error() == Some(26) || e.to_string().contains("Text file busy")
+}
+
+/// 同步重试：`std::process::Command::spawn`（`--schema` 探针那条路）。
+fn spawn_sync(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if text_busy(&e) && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 异步重试：`tokio::process::Command::spawn`（真正调用工具那条路）。
+async fn spawn_async(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if text_busy(&e) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// 跑 `<exec> <arg>` 并收输出；超时就杀掉。
 ///
 /// 用**同步**进程 + 轮询等：它跑在启动路径上（没有 tokio 可用），而且 `--schema` 本来就该立刻返回。
@@ -308,9 +352,8 @@ fn probe(path: &Path, arg: &str) -> Result<std::process::Output, String> {
         .env("NO_COLOR", "1");
     detached(&mut cmd);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 {} {arg} 失败: {e}", path.display()))?;
+    let mut child =
+        spawn_sync(&mut cmd).map_err(|e| format!("启动 {} {arg} 失败: {e}", path.display()))?;
     // 先起线程把管道读空：管道写满会把子进程卡住，父进程又在等它退出 → 互等。
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -420,6 +463,29 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    /// **`ETXTBSY` 要重试**：工具是“刚写出来的脚本 + 立刻 exec”，而同进程别的线程可能正在
+    /// `fork`（子进程在 exec 前短暂持有继承来的写 fd），内核会回 `Text file busy`。
+    ///
+    /// 这里把它变成**确定性**的：自己拿着写句柄 50ms 再放，`load()` 必须靠重试活下来。
+    #[test]
+    fn load_retries_while_the_script_is_still_open_for_writing() {
+        let dir = tmpdir("busy");
+        let path = script(
+            &dir,
+            "busy",
+            "#!/bin/sh\necho '{\"contract\":1,\"name\":\"busy\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}'\n",
+        );
+        let holder = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(holder);
+        });
+
+        let tool = BinTool::load(&path).expect("ETXTBSY 该被重试掉，而不是直接失败");
+        assert_eq!(tool.name, "busy");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 最小 L1 工具：`--schema` 报 manifest，调用时把 **stdin 载荷**（本身是 JSON）

@@ -130,24 +130,12 @@ impl Tasks {
     }
 }
 
-/// 账本根（子会话目录 `…/children/`）：**从会话目录路径里推**，不需要任何参数、也不需要环境变量。
+/// 本会话的账本根 = **它自己的** `children/`。
 ///
-/// - 主 agent的会话目录里没有 `children` 组件 → `<会话目录>/children/`；
-/// - 已经是子 agent（`<账本根>/<name>`，而账本根以 `children` 结尾）→ 找到路径里**第一个**
-///   `children` 组件，把它前面的部分 + `children` 当账本根。
-///
-/// 于是**整棵 agent 树自然共用一个账本**（孙子的 `…/children/m01/children/x1` 也回到同一个根），
-/// 而且用不着 `PIE_TASK_ROOT` 那种隐式环境变量。
-///
-/// 没会话目录（临时会话）才兜底 `<cwd>/.pie/tasks`。
+/// 以前是“一路回到最外层那个 `children`”（整棵树共用一份账本），代价是子 agent 的工人
+/// 跟它平级，层级只活在 `parent` 字段里。现在改成真嵌套：`a1` 的工人在 `a1/children/`，
+/// 和磁盘直觉、和 SDK 的 `Pie::spawn` 一致。看全树靠 [`walk`](super::scan::walk) 递归。
 pub(crate) fn ledger_root(session_dir: &Path) -> PathBuf {
-    let mut base = PathBuf::new();
-    for comp in session_dir.components() {
-        if comp.as_os_str() == "children" && !base.as_os_str().is_empty() {
-            return base.join("children");
-        }
-        base.push(comp);
-    }
     session_dir.join("children")
 }
 
@@ -187,8 +175,8 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
                     dir.display()
                 ));
             }
-            // 同名意味着“重建这个 worker”：上一条已结束的会话要挪走，否则新那条会载入它的历史。
-            let archived = archive_previous(&dir, children)?;
+            // 同名 = **同一个 agent**：不归档、不新建目录，直接接着那份历史跑（`-s <dir>` 会载入它）。
+            // 名字是身份（像文件名一样），想要新的就换个名字。
             let state = Arc::new(Mutex::new(State::Queued));
             let ended = Arc::new(Mutex::new(None));
             let pid = launch(
@@ -215,12 +203,11 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
                     state,
                 },
             );
+            // 同名的旧会话（已结束）会被**接着用**：明确告它一句，免得以为开了新的
+            let reused = dir.join(crate::entry::FILE).exists();
             let mut message = started_message(&name, pid, &spawn.mode, &dir, tasks);
-            if let Some(path) = archived {
-                message.push_str(&format!(
-                    "\n（上一个同名 task 的会话已归档 → {}）",
-                    path.display()
-                ));
+            if reused {
+                message.push_str("\n（同名 = 同一个 agent：接着它原来的历史跑）");
             }
             Ok(message)
         })();

@@ -39,15 +39,24 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
 /// 两个消费者：`snapshot_rows`（TUI/工具的文本表）和 `rows_json`（喂给模型渲染的
 /// markdown 表）—— 所以判活只看 `.running` 的锁这件事只写在这里。
 pub(crate) struct Row {
+    /// 显示用的名字 = **最短唯一后缀**（`b`、`t1/a`、`chat-1/t1`，见 [`shortest`]）
     pub(crate) id: String,
+    /// 账本里的原名（目录名）：黑板 `status.<name>`、`dir_of` 都认它
+    pub(crate) name: String,
+    /// 逻辑全名（`chat-1/a1/c3`）：[`shortest`] 用它算显示名
+    pub(crate) full: String,
     pub(crate) state: String,
     pub(crate) secs: u64,
     pub(crate) src: &'static str,
     pub(crate) what: String,
 }
 
-/// 收集 [-，]`running_only` = 只留还在跑的。
+/// 收集账本里的 task：**递归扫整棵子树**（`children/` 是每个 agent 自己的），
+/// 再用内存句柄覆盖判活与耗时（盘上的状态只有“活着/结束”，内存里的更准）。
+///
+/// `running_only` = 只留还在跑的。
 pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec<Row> {
+    let mut found = walk(children);
     let mut rows: Vec<Row> = Vec::new();
     {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -63,33 +72,81 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
                     None => h.started.elapsed().as_secs(),
                 }
             };
-            rows.push(Row {
-                id: h.id.clone(),
-                state: state.label().to_string(),
-                secs,
-                src: "mem",
-                what: one_liner(&h.what, WHAT_MAX),
-            });
+            // 盘上有同一条（按**目录**认亲，名字可能重）：内存的状态更准，覆盖它
+            match found.iter_mut().find(|f| f.session_dir == h.session_dir) {
+                Some(f) => {
+                    f.pid = h.pid;
+                    rows.push(Row {
+                        id: String::new(),
+                        name: f.name.clone(),
+                        state: state.label().to_string(),
+                        secs,
+                        src: "mem",
+                        what: one_liner(&h.what, WHAT_MAX),
+                        full: f.full(),
+                    });
+                    f.name.clear(); // 标记：已经由内存那一行代表了
+                }
+                // 还没有目录（排队中 / 正在起）：只有内存这一份
+                None => rows.push(Row {
+                    id: String::new(),
+                    name: h.id.clone(),
+                    state: state.label().to_string(),
+                    secs,
+                    src: "mem",
+                    what: one_liner(&h.what, WHAT_MAX),
+                    full: h.id.clone(),
+                }),
+            }
         }
     }
-    let known: std::collections::BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
-    for f in scan(children) {
-        if known.contains(&f.name) {
+    for f in found {
+        if f.name.is_empty() {
             continue;
         }
-        let (alive, secs) = (f.alive(), f.dur_secs());
+        let alive = f.alive();
         rows.push(Row {
-            id: f.name,
+            id: String::new(),
+            name: f.name.clone(),
             state: if alive { "running" } else { "ended" }.to_string(),
-            secs,
+            secs: f.dur_secs(),
             src: "disk",
             what: one_liner(&f.what, WHAT_MAX),
+            full: f.full(),
         });
+    }
+    // 显示名：每个 task 取**最短的唯一后缀**（`/t1/a/b` 与 `/t2/a/c` → `b`、`c`；
+    // 两个 `a` 撞了 → `t1/a`、`t2/a`）。这样面板里同名不同分支也不会看错。
+    let names = shortest(&rows.iter().map(|r| r.full.clone()).collect::<Vec<_>>());
+    for (r, n) in rows.iter_mut().zip(names) {
+        r.id = n;
     }
     if running_only {
         rows.retain(|r| r.state == "running");
     }
     rows
+}
+
+/// 每个全名取**最短的唯一后缀**：`["chat-1/t1","chat-1/t1/a","chat-2/t2/a"]`
+/// → `["t1","t1/a","t2/a"]`。判据是“没有任何别人的全名以它结尾”。
+pub(crate) fn shortest(fulls: &[String]) -> Vec<String> {
+    let segs: Vec<Vec<&str>> = fulls.iter().map(|f| f.split('/').collect()).collect();
+    (0..segs.len())
+        .map(|i| {
+            let n = segs[i].len();
+            for k in 1..=n {
+                let cand = &segs[i][n - k..];
+                let clash = segs
+                    .iter()
+                    .enumerate()
+                    .any(|(j, s)| j != i && s.len() >= k && s[s.len() - k..] == *cand);
+                if !clash {
+                    return cand.join("/");
+                }
+            }
+            segs[i].join("/")
+        })
+        .collect()
 }
 
 /// 给**模型渲染**用的结构化数据：一行一个 task，`status` 是它自己写在黑板上的进度。
@@ -172,7 +229,7 @@ pub(crate) fn table_of(
         .unwrap_or(2)
         .max(2);
     // 有没有人写 status：决定要不要加那一列
-    let any_status = rows.iter().any(|r| statuses.contains_key(&r.id));
+    let any_status = rows.iter().any(|r| statuses.contains_key(&r.name));
     let head = if any_status {
         format!(
             "{:<id_w$}  {:<7}  {:>6}  {:<4}  {:<16}  {}",
@@ -190,7 +247,7 @@ pub(crate) fn table_of(
         let style = u8::from(r.state == "running") * 2;
         let line = if any_status {
             let st = statuses
-                .get(&r.id)
+                .get(&r.name)
                 .map(compact_status)
                 .unwrap_or_else(|| "—".to_string());
             format!(
@@ -272,21 +329,6 @@ pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize, usize) {
         }
     }
     (total, running, queued)
-}
-
-/// 账本里的 id（内存 ∪ 磁盘），给 TUI 的子命令补全用。
-pub(crate) fn ids(tasks: &Tasks, children: &Path) -> Vec<String> {
-    let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        for h in map.values() {
-            out.insert(h.id.clone());
-        }
-    }
-    for f in scan(children) {
-        out.insert(f.name);
-    }
-    out.into_iter().collect()
 }
 
 /// 同上，单个 task 的详情（任务描述 + 轨迹尾巴）；找不到 → `None`。

@@ -21,7 +21,8 @@
 //!   - `clipboard`：`arboard` —— 粘贴（图片 → 位图落本地副本 / 文件引用取原路径，插入路径）
 //!     与**写剪贴板**（消息流框选复制）
 
-pub mod app;
+pub(crate) mod agents;
+mod app;
 pub mod clipboard;
 pub mod files;
 pub mod input;

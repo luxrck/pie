@@ -83,8 +83,10 @@ pub enum UiMsg {
 }
 
 /// 组合键：`owner`（扩展名）加命名空间，两个扩展用同一个 `id` 也不会互相盖。
+/// 扩展 tab 的 key：**`<owner>/<id>`**（与 agent id 同形 —— 两者都是用 `/` 走的路径，
+/// 只是首段是“扩展名”还是“会话名”）。`/tab` 解析时先试 agent，再试扩展 tab。
 pub fn key(owner: &str, id: &str) -> String {
-    format!("{owner}:{id}")
+    format!("{owner}/{id}")
 }
 
 type Sink = Box<dyn Fn(UiMsg) -> bool + Send>;
@@ -209,7 +211,7 @@ mod tests {
             assert_eq!(got.len(), 2, "两条都该到");
             assert!(matches!(
                 &got[0],
-                UiMsg::TabOpen { key, label } if key == "ext:board" && label == "B"
+                UiMsg::TabOpen { key, label } if *key == self::key("ext", "board") && label == "B"
             ));
         }
 

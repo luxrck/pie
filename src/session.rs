@@ -1167,6 +1167,12 @@ impl Session {
         self.cancel.cancel();
     }
 
+    /// 拿一份**取消句柄**（`Cancel` 是共享令牌的克隆）：给信号处理器用 ——
+    /// 它只需要 `&self`，不必和回合循环抢 `&mut Session`。
+    pub fn canceller(&self) -> crate::cancel::Cancel {
+        self.cancel.clone()
+    }
+
     /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `tool_specs` / `dispatch` 读它）。
     ///
     /// ⚠ 插件工具声明的**事件订阅**（`Registry::extensions`）是构造时挂到总线上的，这里不会重挂
@@ -3466,6 +3472,11 @@ impl Session {
             ("prompt", "PIE_TASK_PROMPT"),
             ("tools", "PIE_TASK_TOOLS"),
             ("mode", "PIE_TASK_MODE"),
+            // 谁派的（逻辑全名）：层级 ID 靠它重建
+            ("parent", "PIE_TASK_PARENT"),
+            // 角色类型：`/send` 给已结束的 agent 递话时会把它重新启动，
+            // 重启必须恢复**同一个角色**（tools / 配置覆盖都在定义里）
+            ("agent", "PIE_TASK_AGENT"),
         ] {
             if let Ok(v) = std::env::var(env)
                 && !v.is_empty()

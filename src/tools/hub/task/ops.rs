@@ -7,7 +7,7 @@
 use super::*;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
@@ -42,7 +42,13 @@ pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
 ///
 /// 之前这两半分属 `task send` 与 `mail` 两个工具，各自实现了寻址（`mail` 还不认识 `lead` 与兄弟）；
 /// 现在只有一份：[`crate::inbox::send`]。
-pub(crate) fn send(id: &str, text: &str, ctx: &Ctx, tasks: &Tasks, children: &Path) -> ToolResult {
+pub(crate) fn send(
+    id: &str,
+    text: &str,
+    ctx: &Ctx,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+) -> ToolResult {
     let text = text.to_string();
     let sessions = ctx.storage.sessions();
     match send_to(
@@ -53,20 +59,48 @@ pub(crate) fn send(id: &str, text: &str, ctx: &Ctx, tasks: &Tasks, children: &Pa
         tasks,
         children,
     ) {
-        Ok(text) => Ok(ToolOutput::text(text)),
+        Ok(sent) => Ok(ToolOutput::text(sent.message)),
         Err(e) => Ok(ToolOutput::failure(e)),
     }
 }
 
 /// **TUI 用的入口**：`/task send <id> <text>`。
+/// 一次投递的结果：给人看的那句话 + 它是不是“把已结束的 agent 重新启动”了。
+///
+/// 为什么要这个标记：**人自己按的键不需要回执去确认**（`/send`、tab 里回车 = 我知道我干了什么），
+/// 而“递给了在跑的那个”值得确认一下（它会在下一步读到）。
+#[derive(Debug, Clone)]
+pub(crate) struct Sent {
+    pub(crate) message: String,
+    pub(crate) resumed: bool,
+}
+
 pub(crate) fn send_to(
     id: &str,
     text: &str,
     me: &Path,
     sessions: Option<&Path>,
-    tasks: &Tasks,
+    tasks: &Arc<Tasks>,
     children: &Path,
-) -> Result<String, String> {
+) -> Result<Sent, String> {
+    send_ext(id, text, me, sessions, tasks, children, false, None)
+}
+
+/// 同上，但**已经结束的**可以重启（`resume`）—— 只有人（TUI 的 `/send`、tab 里回车）这么用。
+///
+/// 模型不行：一条 `send` 触发一个完整回合（还要重放整份历史），代价远大于“递句话”，
+/// 让它默认就能这么干，等于把成本开关交给运气。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_ext(
+    id: &str,
+    text: &str,
+    me: &Path,
+    sessions: Option<&Path>,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+    resume: bool,
+    pie: Option<&str>,
+) -> Result<Sent, String> {
     if text.trim().is_empty() {
         return Err("要递的话不能是空的".to_string());
     }
@@ -87,7 +121,7 @@ pub(crate) fn send_to(
         ));
     }
     // ① 我手下的 task（池子 / 账本）：做存活检查
-    if let Some(dir) = dir_of(tasks, children, id) {
+    if let Ok(dir) = dir_of(tasks, children, id) {
         // **已经结束的就别收**：`once` 跑完就退出，没有人会再读 inbox —— 收下等于石沉大海，
         // 而回执还说“下一个回合边界生效”，是把人往错的方向推。
         let finished = {
@@ -96,28 +130,80 @@ pub(crate) fn send_to(
                 .map(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
         };
         if finished == Some(true) || (finished.is_none() && !alive(&dir)) {
+            if resume {
+                return resume_agent(&dir, id, text, tasks, children, pie).map(|m| Sent {
+                    message: m,
+                    resumed: true,
+                });
+            }
             return Err(format!(
-                "{id} 已经结束（不会再读 inbox）：要接着干就在它基础上新起一条（`spawn` + `prompt`）\
+                "{id} 已经结束（不会再读 inbox）。人可以这样接着用：TUI 里 `/send {id} …` 或在它的 tab 里\n\
+                 直接输入（会**重启它**并跑一轮）；模型要接着干就在它基础上 `spawn`（同名 = 接续历史）\
                  —— 想让它长期收话就用 `mode=resident`"
             ));
         }
         crate::inbox::deliver(&dir, me, &from, &messages).map_err(|e| e.to_string())?;
-        return Ok(format!("queued → {id}（下一个回合边界生效）"));
+        return Ok(Sent {
+            message: format!("queued → {id}（下一个回合边界生效）"),
+            resumed: false,
+        });
     }
     // ② 别名：`lead` / 兄弟 / 其它会话 id / 路径 → 同一份寻址（不判活）
     match crate::inbox::send(me, id, &from, &messages, sessions) {
-        Ok(crate::inbox::Delivered::Memory(_)) => {
-            Ok(format!("已递给 {id}（同一进程，下一步生效）"))
-        }
-        Ok(crate::inbox::Delivered::File(dir)) => Ok(format!(
-            "已投递 → {}（对方每一步开头读 inbox；它没在跑也不丢）",
-            dir.display()
-        )),
+        Ok(crate::inbox::Delivered::Memory(_)) => Ok(Sent {
+            message: format!("已递给 {id}（同一进程，下一步生效）"),
+            resumed: false,
+        }),
+        Ok(crate::inbox::Delivered::File(dir)) => Ok(Sent {
+            message: format!(
+                "已投递 → {}（对方每一步开头读 inbox；它没在跑也不丢）",
+                dir.display()
+            ),
+            resumed: false,
+        }),
         Err(crate::inbox::InboxError::NotFound { .. }) => Err(format!(
             "没有这个 task，也找不到叫 {id:?} 的会话（试过：lead / 兄弟 / 会话 id / 路径）"
         )),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// **重启一个已经结束的 agent**，把 `text` 当成新一轮的第一句话。
+///
+/// 名字 = 身份：目录还在 → `enqueue` 走“接续历史”那条路（`-s <dir>` 会载入全部上下文），
+/// 所以它接着原来那件事往下干，而不是从零开始。角色（`agent`）、工具集、重启次数都从账本里恢复
+/// —— 少了角色就等于换了个人（tools / 配置覆盖都写在 `.pie/agents/<类型>.md` 里）。
+fn resume_agent(
+    dir: &Path,
+    id: &str,
+    text: &str,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+    pie: Option<&str>,
+) -> Result<String, String> {
+    let found = walk(children)
+        .into_iter()
+        .find(|f| f.session_dir == dir)
+        .ok_or_else(|| format!("{id} 的账本读不出来（{}）", dir.display()))?;
+    // `.idle` 是“被 cancel 之后在等消息”的标记：重启了就不再是那个状态
+    let _ = std::fs::remove_file(dir.join(IDLE_MARKER));
+    let spec = Spawn {
+        text: text.to_string(),
+        name: Some(id.to_string()),
+        tools: found.tools.clone(),
+        workspace: None,
+        agent: found.agent.clone(),
+        mode: "once".to_string(),
+        pie: pie.map(str::to_string),
+        max_workers: None,
+        system: None,
+        config: None,
+        parent: found.parent.clone().unwrap_or_default(),
+    };
+    let out = enqueue(spec, tasks, children)?;
+    Ok(format!(
+        "{id} 已结束 → 已按同一身份重新启动（沿用原有上下文）\n{out}"
+    ))
 }
 
 pub(crate) async fn wait(
@@ -151,6 +237,10 @@ pub(crate) async fn wait(
             if current.finished() {
                 return Ok(render(&id, &current));
             }
+            // 被 `/cancel` 打断后在等消息：**立刻返回**，别把人挂在这儿（它可能永远等下去）
+            if idle_marker(&dir) {
+                return Ok(cancelled_idle(&id));
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(still_running(&id, secs, Some(&dir)));
             }
@@ -173,6 +263,9 @@ pub(crate) async fn wait(
     }
     let deadline = deadline_of(secs, 0);
     loop {
+        if f.idle {
+            return Ok(cancelled_idle(&id));
+        }
         if !f.alive() {
             return Ok(match result_of(&f.session_dir) {
                 Some((answer, usage)) => ToolOutput::text(format!(
@@ -189,6 +282,58 @@ pub(crate) async fn wait(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// **给某个 agent 发信号**（`/cancel` = SIGINT，`/exit` = SIGKILL）。
+///
+/// 只认本树里的 task（`main` 由调用方处理）。找 pid 的顺序与 `cancel` 一致：内存句柄 → 账本；
+/// **先判活再发**（pid 会被系统复用，杀错人比没杀成糟得多）。
+pub(crate) fn signal(
+    id: &str,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+    sig: i32,
+) -> Result<String, String> {
+    let live = {
+        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(id).map(|h| (h.pid, h.session_dir.clone()))
+    };
+    let (pid, dir) = match live {
+        Some((pid, dir)) => (pid, dir),
+        None => {
+            let f = scan(children)
+                .into_iter()
+                .find(|f| f.name == id)
+                .ok_or_else(|| format!("没有这个 agent：{id}"))?;
+            (f.pid, f.session_dir)
+        }
+    };
+    if pid == 0 {
+        return Err(format!("{id} 还在排队（没起进程）：用 cancel 出队"));
+    }
+    if !alive(&dir) {
+        return Err(format!("{id} 已经结束（.running 没人持锁）"));
+    }
+    crate::cancel::kill_group(pid, sig);
+    Ok(format!(
+        "{} {id}（pid {pid}）",
+        if sig == crate::cancel::SIGINT {
+            "已打断当前回合："
+        } else {
+            "已结束"
+        }
+    ))
+}
+
+/// 被 `/cancel` 打断、正在等消息的 task：`wait` 见到它就**立刻返回**。
+///
+/// 为什么不继续等：`cancel` 之后它不会自己退出（等人 `/send` 或 `/exit`），
+/// 而 `wait` 对 `once` 的语义是“等它退出” —— 继续等就是永久阻塞。
+pub(crate) fn cancelled_idle(id: &str) -> ToolOutput {
+    ToolOutput::text(format!(
+        "{id} 被 cancel 了，正在等消息（这一轮已作废）：`send` 继续，或 `cancel`/`kill` 收场"
+    ))
+    .with_status(Status::Success)
 }
 
 pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutput {
@@ -320,13 +465,12 @@ pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResul
                 "{id} 已出队（它还没起，没花过 token）"
             )));
         }
-        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
-        // 结束时刻要记下：`time` 列是“一共花了多久”，不记就会一直涨
-        *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        // 槽位空出来了 → 起下一条排队的
-        pump(tasks, children);
-        return Ok(ToolOutput::text(format!("{id} cancelled（pid {pid}）")));
+        // **温和**：SIGINT 让子进程取消当前回合（它装了处理器，不会退出）。
+        // 槽位**不释放** —— 进程还在跑（在等消息），要看它收场得 `exit`。
+        crate::cancel::kill_group(pid, crate::cancel::SIGINT);
+        return Ok(ToolOutput::text(format!(
+            "{id} 已打断当前回合（pid {pid}）：它还在，可继续 send；要结束用 exit"
+        )));
     }
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
@@ -337,68 +481,57 @@ pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResul
             "{id} 已经结束了（.running 没人持锁）：没有可杀的进程"
         )));
     }
-    crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
+    crate::cancel::kill_group(f.pid, crate::cancel::SIGINT);
     Ok(ToolOutput::text(format!(
-        "{id} cancelled（pid {}，从磁盘恢复）",
+        "{id} 已打断当前回合（pid {}，从磁盘恢复）：要结束用 exit",
         f.pid
     )))
 }
 
 /// **TUI 用的入口**：`/task cancel <id>`。返回给人看的一句话。
-pub(crate) fn cancel_by(id: &str, tasks: &Arc<Tasks>, children: &Path) -> String {
-    match cancel(id, tasks, children) {
-        Ok(out) => out.body.content,
-        Err(e) => e.0,
-    }
-}
-
-/// `cancel_all` 要拿的一行：`(id, pid, state, ended)` —— 杀掉之后还得把**结束时刻**记下，
-/// 否则 `time` 列会一直涨（它是“一共花了多久”）。
-type LiveTask = (String, u32, Arc<Mutex<State>>, Arc<Mutex<Option<Instant>>>);
-
-/// **TUI 用的入口**：`/task cancel`（无参）= 杀掉所有**还在跑**的（先判活）。
-pub(crate) fn cancel_all(tasks: &Arc<Tasks>, children: &Path) -> String {
-    let mut killed: Vec<String> = Vec::new();
-    let live: Vec<LiveTask> = {
+/// **结束**一个 agent（SIGKILL）：进程不在了，槽位释放、`time` 定住。
+///
+/// 与 [`cancel`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
+pub(crate) fn exit(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    let live = {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.values()
-            .map(|h| {
-                (
-                    h.id.clone(),
-                    h.pid,
-                    Arc::clone(&h.state),
-                    Arc::clone(&h.ended),
-                )
-            })
-            .collect()
+        map.get(id)
+            .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
-    for (id, pid, state, ended) in live {
-        let finished = state.lock().unwrap_or_else(|e| e.into_inner()).finished();
-        if finished {
-            continue;
+    if let Some((pid, state, ended)) = live {
+        if pid == 0 {
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
+            *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            tasks
+                .map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            pump(tasks, children);
+            return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
-        // **排队中的 pid 是 0**：`killpg(0, …)` 杀的是自己所在的进程组。出队就够了。
-        if pid != 0 {
-            crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
-        }
+        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
         *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
         *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        killed.push(id);
+        pump(tasks, children);
+        return Ok(ToolOutput::text(format!(
+            "{id} 已结束（SIGKILL，pid {pid}）"
+        )));
     }
-    for f in scan(children) {
-        if !f.alive() {
-            continue;
-        }
-        crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
-        killed.push(f.name);
+    let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
+        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+    };
+    // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比“没杀成”糟得多。
+    if !f.alive() {
+        return Ok(ToolOutput::text(format!(
+            "{id} 已经结束了（没有可杀的进程）"
+        )));
     }
-    // 槽位空出来了（但队列也被清空了，pump 会什么也不做）
-    pump(tasks, children);
-    if killed.is_empty() {
-        "没有在跑的 task".to_string()
-    } else {
-        format!("cancelled: {}", killed.join(", "))
-    }
+    crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
+    Ok(ToolOutput::text(format!(
+        "{id} 已结束（SIGKILL，pid {}，从磁盘恢复）",
+        f.pid
+    )))
 }
 
 pub(crate) fn render(id: &str, state: &State) -> ToolOutput {
@@ -417,15 +550,29 @@ pub(crate) fn render(id: &str, state: &State) -> ToolOutput {
 }
 
 /// 某个 task 的会话目录（先内存句柄，再磁盘扫描）——`/task tail` 要它。
-pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Result<PathBuf, String> {
+    let id = id.trim().trim_start_matches('/');
     {
         let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = map.get(id) {
-            return Some(h.session_dir.clone());
+            return Ok(h.session_dir.clone());
         }
     }
-    scan(children)
-        .into_iter()
-        .find(|f| f.name == id)
-        .map(|f| f.session_dir)
+    // 账本是嵌套的：**递归**找子孙（根能看到整棵树，子 agent 只看自己这棵）
+    let tree = walk(children);
+    if let Some(f) = tree.iter().find(|f| f.full() == id) {
+        return Ok(f.session_dir.clone());
+    }
+    let hits: Vec<&Found> = tree.iter().filter(|f| f.name == id).collect();
+    match hits.len() {
+        0 => Err(format!("没有这个 task: {id}")),
+        1 => Ok(hits[0].session_dir.clone()),
+        n => Err(format!(
+            "有 {n} 个 task 叫 {id}：{}（写全名）",
+            hits.iter()
+                .map(|f| format!("/{}", f.full()))
+                .collect::<Vec<_>>()
+                .join("、")
+        )),
+    }
 }

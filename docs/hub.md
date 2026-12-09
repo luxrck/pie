@@ -141,7 +141,8 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 | `status` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage |
 | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；**排队中的拒收** |
 | `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答；**不给 `id` = 等任意一条** |
-| `cancel` | `killpg` 整个进程组；**还在排队的 = 出队** |
+| `cancel` | **打断当前回合**（SIGINT）：进程不退，可继续 `send`；**排队中的 = 出队** |
+| `exit` | **结束进程**（SIGKILL）；排队中的 = 出队 |
 
 `action` 在 schema 里是**枚举**（六个值之一），`mode` 也是（`once` / `resident`）—— 拼错在参数
 校验阶段就被拒，不再等运行时。
@@ -166,7 +167,7 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
   写进账本会留下一个“只有半个 runtime 记录”的目录，`scan()` 会把它当 succeeded/ended，列表就开始骗人。
 - **有槽位就自己起来**：一条跑完（watcher）/ 被 `cancel` / spawn 之后都会 `pump()` 一次；FIFO 按
   入队序号（不是 id 字典序，`task-10` < `task-9`）。
-- **`resident` 也占槽位**（它是活进程），要 `cancel` 才让位。
+- **`resident` 也占槽位**（它是活进程）；`cancel` 只打断这一轮，**不让位** —— 要收摊用 `exit`。
 - **`wait id=<排队的>` 也能等**：它会一直等到“起来 → 跑完”（同一个句柄）。
 - 池子是**每个 agent 进程各自一份**（`Tasks` 住 `SessionState`）：子 agent 再 fan-out 不受父的上限约束；
   但**账本是整棵树一个目录**（`children/`），所以 `/task` 看得到别人的 task。
@@ -264,14 +265,14 @@ _max_workers = 2
 | 跑完首轮 | 退出 | **不退出**，等 `inbox` 消息继续跑 |
 | `wait` | 等进程退出（答案 + usage；**默认不限时**） | 等**下一轮回答**（基线 = 调用时最后一条 assistant；**默认 600s**，idle 则回“现在 idle”） |
 | `status` | 进度（已结束则带答复） | 进度（每轮回答落轨迹） |
-| 停 | 自然结束 | `cancel` |
+| 停一轮 | 自然结束 | `cancel`（进程还在）/ `exit`（SIGKILL） |
 
 常驻的 `wait` **必须有界**（默认 `RESIDENT_WAIT_SECS = 600`）：它等的是“一次变化”，
 而一个 idle 的常驻 agent 永远不会自己动 —— 不限时就会把调用方挂到死。
 
 **谁给它发 “user message”**：任何能写 `<会话目录>/inbox.jsonl` 的东西 —— 父 agent 的
 `task send`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的
-效果一样。**输出**也不需要新协议：每轮回答落 `session.jsonl`，订阅方 tail 或 `/task follow`。
+效果一样。**输出**也不需要新协议：每轮回答落 `session.jsonl`，订阅方 tail 或 `/tab task:<id>`。
 
 ⚠ 常驻的真实代价是**上下文会一直长**（靠 `[compaction]` 兜）；要它长期记住事实，让它写 `board`。
 
@@ -292,7 +293,7 @@ _max_workers = 2
 - **父重启后照样能管**（`list` / `status` / `wait` / `cancel` 都会从磁盘恢复）：账本**不是**父的内存表，
   而是子会话目录里的两样东西 —— `session.jsonl` 的 `custom{runtime}`（pid / started）与
   `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
-  → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` 前必须先确认锁在，否则可能误杀）；
+  → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` / `exit` 前必须先确认锁在，否则可能误杀）；
   → `wait` 的结果也从 `session.jsonl` 的最后一条 assistant 读回来，不依赖父的管道；
 - **递话**：`task send id=<id> text=…`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
   `task send id=<lead|兄弟|会话 id|路径>` 走的是同一份底层（`inbox::send`）。
@@ -314,14 +315,29 @@ _max_workers = 2
 
 `/task` 是热键，**不经过主 agent 的回合**（所以回合跑着的时候照样能用）：
 
+**agent 级四条命令**（`src/tui/agents.rs` 一份解析：`main` / 绝对 `/会话/a1` / 相对当前 tab / glob）：
+
+| 命令 | 内容 |
+| --- | --- |
+| `/info [id]` | 当前 tab 的 agent（对话 tab = `main`）／指定 agent：mode、状态、目录、任务、答复、usage、**它的子 agent**、出站待读条数 |
+| `/cancel [id]` | **打断当前回合**（SIGINT）：进程不退，可继续 `/send`；对话 tab 上 = 打断主回合（= Esc） |
+| `/exit [id]` | 无参 = 退出 pie；带 id = **结束**那些 agent（SIGKILL） |
+| `/send <id> <text>` | 给一个 agent 递一句话（单发；命中多条就拒） |
+
+**任务面板命令**（`/task`）：
+
 | 命令 | 内容 |
 | --- | --- |
 | `/task` | 只列**还在跑**的；优先显示**模型渲染**的 markdown 表，没有就退回代码表 |
 | `/task all` | 全部（含已结束），纯代码表 |
-| `/task info <id>` | 单个详情（含它的最终答复） |
-| `/task follow <id>` | 实时 tail 它的轨迹 |
-| `/task cancel [<id>]` | 无参 = 杀掉所有在跑的 |
-| `/task [key=value …] <文本>` | 手动 spawn（不经过模型）；开头可带 **`agent=` / `tools=` / `name=` / `mode=`** 四个旋钮，剩下的整行是任务描述。**别的 key（如 `per=`）不是旋钮** —— 留在正文里，但会弹一条 toast 提醒 |
+| `/tab <agent-id>` | 实时 tail 它的轨迹（回车 = 给它递话，画面板区待读）；短名/全名都认 |
+| `/task [key=value …] <文本>` | **起一个 subagent**（不经过模型）；开头可带 **`agent=` / `tools=` / `name=` / `mode=`** 四个旋钮，剩下的整行是任务描述。**别的 key（如 `per=`）不是旋钮** —— 留在正文里，但会弹一条 toast 提醒 |
+
+**`/tab` 的 key 就是名字本身**（2026-12-09）：agent 用它的 id（`c03` 或 `chat-1/c03`），
+扩展用 `<owner>/<id>`（`ui::key` 拼的就是这个）。没有 `/tab chat`（回对话是 `Esc` / `/tab off`）、
+也没有 `/tab close`（视图没有要销毁的状态）。
+
+> `/task` **只管「列」和「创建」**：查/停/递话/跟轨迹分别在 `/info` `/cancel` `/exit` `/send` `/tab task:<id>`（2026-12-09 收口，子命令已删）。
 | 面板开着时按 `R` | 强制重渲模型视图（TTL 内也重来） |
 
 `time` 列是「**一共花了多久**」：在跑的 = `now - started`，已结束的 = **`ended - started`**（定住）。

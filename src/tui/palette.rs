@@ -35,15 +35,27 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/repl", "切到 REPL 画布（看 repl 工具的 code / 输出）"),
     (
         "/tab",
-        "扩展 tab：无参列出、/tab <名字> 切过去、/tab off 回对话",
+        "切正文视图：无参列出、`/tab <agent-id>` 看它的轨迹、`/tab <owner>/<id>` 看扩展推的、`/tab off` 回对话",
     ),
     (
         "/task",
-        "subagent：无参列全部、`/task info <id>` 详情、`/task follow <id>` 实时跟、`/task cancel` 全杀、`/task <prompt>` 手动起一个",
+        "**起一个 subagent**（`/task [agent=… tools=… name=… mode=…] <任务描述>`）；         无参或 `all` = 列出（模型渲染表）。别的动作在 `/info` `/cancel` `/exit` `/send`",
     ),
+    (
+        "/info",
+        "看一个 agent 的详情（无参 = 当前 tab；含它有哪些子 agent）",
+    ),
+    (
+        "/cancel",
+        "打断 agent 的当前回合（无参 = 当前 tab；支持 glob）—— 进程不退，可继续 /send",
+    ),
+    ("/send", "给一个 agent 递一句话（/send <id> <text>）"),
     ("/save", "保存会话"),
     ("/reset", "清空对话历史"),
-    ("/exit", "退出"),
+    (
+        "/exit",
+        "退出 pie；`/exit <id>` 结束那些 agent（支持 glob）",
+    ),
 ];
 
 /// 已移除的旧命令 → 现在该用什么。
