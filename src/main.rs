@@ -625,11 +625,8 @@ fn setup_main(storage: &config::Storage, explicit_config: Option<&Path>, global:
         );
         code = 1;
     }
-    // 默认 Python 环境：`uv` 建的 `envs/base`（`exec` 工具用它）。建不成**不算 setup 失败**
-    // ——只是 `exec` 没得用，告警一句就行。
-    if let Err(msg) = &report.python_env {
-        eprintln!("Python 环境  {msg}");
-    }
+    // **不再预设 Python 环境**（2026-12-09）：`pie setup` 只建目录 + 配置 + 全局记忆。
+    // 解释器由用户自己装（`exec` 只找 `[python] interpreter` / `python3`）。
     code
 }
 

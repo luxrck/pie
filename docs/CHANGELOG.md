@@ -2,6 +2,18 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（`pie setup` 不再预设 Python 环境：只找解释器）
+
+`envs/base`（`pie setup` 用 uv 建、装 IPython/httpx2/matplotlib）整个去掉 —— 环境交给用户自己装：
+
+- `ensure_base_env()` / `base_env()` / `base_env_python()` 删除，`SetupReport.python_env` 删除；
+- `pie setup` 只建目录（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆，**一个 venv 都不建**；
+- 解释器解析只剩两档：`[tools.exec] _python` → `[python] interpreter` → `python3`（消费者默认）；
+- 缺 IPython / 缺 `pie` 绑定时，`exec` 把**真实报错**回给模型（`ModuleNotFoundError: No module named 'IPython'`
+  之类），而不是留一句“去跑 pie setup”。
+
+这样 `pie` 的落盘面少了 `envs/`，“装什么、装哪儿”全归用户（`[python] interpreter` 指过去即可）。
+
 ## 2026-12-09（地基：Python 里起的子 agent 能被 TUI 看见；`exec` 内核注入 `p`）
 
 两条一起做，因为它们是同一条链的两半：

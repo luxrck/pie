@@ -269,14 +269,14 @@ impl Storage {
         self.root.join("files")
     }
 
-    /// Python 环境目录：`<root>/envs/`（`pie setup` 用 uv 建环境就建在这里）。
+    /// Python 环境目录：`<root>/envs/`。
+    ///
+    /// ⚠ **`pie setup` 不再往这里建任何东西**（2026-12-09）：解释器由用户自己装，
+    /// `exec` 只认 `[python] interpreter` / `python3`。这个访问器留着是给“用户想自己把
+    /// venv 放在这儿”的场合（那时把 `[python] interpreter` 指过来）。
+
     pub fn envs(&self) -> PathBuf {
         self.root.join("envs")
-    }
-
-    /// 默认 Python 环境：`<root>/envs/base`（`exec` 与 Python 工具共用同一个）。
-    pub fn base_env(&self) -> PathBuf {
-        self.envs().join("base")
     }
 
     /// **扩展目录**：`<root>/extensions/`（`docs/wasm-extension.md` / `docs/tool-contract.md`）。
@@ -306,16 +306,6 @@ impl Storage {
     /// 这个访问器留着只因它是公开 API（外部可能引用）—— 不要往这里加消费者。
     pub fn plugins(&self) -> PathBuf {
         self.root.join("plugins")
-    }
-
-    /// 上面那个环境的解释器（Windows 是 `Scripts/python.exe`）。
-    pub fn base_env_python(&self) -> PathBuf {
-        let rel = if cfg!(windows) {
-            "Scripts/python.exe"
-        } else {
-            "bin/python"
-        };
-        self.base_env().join(rel)
     }
 
     /// 配置文件：`<root>/config.toml`（`-c` / `PIE_CONFIG_FILE` 能改到别处，见
@@ -480,7 +470,7 @@ impl Storage {
 
     // ---------------------------------------------------------------- 缺省件（`pie setup`）
     //
-    // 三样都在这一层：默认配置文件、全局记忆种子、`envs/base`（`exec` 与 Python 工具共用的解释器）。
+    // 两样都在这一层：默认配置文件、全局记忆种子（Python 环境不再预设，见 `envs()`）。
     // 落点全由 `self.root` 定（= [`pie_dir`] 的搜索结果：`PIE_HOME` → `<cwd>/.pie` → `~/.pie`），
     // 只有配置文件还能被 `-c` / `PIE_CONFIG_FILE` 改到别处 —— 打印归 CLI，落点与成败在这儿。
 
@@ -598,105 +588,8 @@ impl Storage {
         Ok((path, true))
     }
 
-    /// 确保默认 Python 环境 `envs/base` 可用（`pie setup` 调）：没有 uv 或建不成就**回一句告警文案**
-    /// （`Err`），setup 不该因此失败。
-    ///
-    /// 消费者只有 `exec` 工具（2026-12-09 起它是**基础能力**，不再有 feature 门）：bin / wasm 工具都是
-    /// 自带运行时的可执行文件或组件，Python 唯一消费者就是它。
-    ///
-    /// 幂等：venv 已在就不建；默认那三样（`IPython` / `httpx2` / `matplotlib`）都在就不装
-    /// （用户自己的依赖自己 `uv pip install --python <环境>/bin/python …` 装进这个环境）。
-    pub fn ensure_base_env(&self) -> Result<String, String> {
-        // 默认依赖只这三样，缺哪样装哪样（**都是 `exec` 用的**：Python 工具那条路已随 pyplugin 退役）：
-        const PACKAGES: [(&str, &str); 3] = [
-            ("IPython", "ipython"),
-            ("httpx2", "httpx2"),
-            ("matplotlib", "matplotlib"),
-        ];
-        let python = self.base_env_python();
-        let uv_ok = std::process::Command::new("uv")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !uv_ok {
-            return Err(format!(
-                "没找到可用的 uv：装上 uv 后重跑 `pie setup`，或手写 [python] interpreter（想用的解释器路径）\n  （venv 要建在 {}）",
-                self.base_env().display()
-            ));
-        }
-
-        let existed = python.exists();
-        if !existed {
-            let out = std::process::Command::new("uv")
-                .arg("venv")
-                .arg(self.base_env())
-                .output()
-                .map_err(|e| format!("跑 `uv venv` 失败: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "`uv venv {}` 失败: {}",
-                    self.base_env().display(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-        }
-
-        // 探一次就知道缺哪几样（`uv pip install` 对已满足的是 no-op，探不出来就全装，不亏）。
-        let modules: Vec<&str> = PACKAGES.iter().map(|(module, _)| *module).collect();
-        let probe = format!(
-            "import importlib.util as u\nprint(' '.join(m for m in {modules:?} if u.find_spec(m) is None))"
-        );
-        let missing: Vec<&str> = match std::process::Command::new(&python)
-            .arg("-c")
-            .arg(&probe)
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let absent = String::from_utf8_lossy(&out.stdout);
-                let absent = absent.trim();
-                PACKAGES
-                    .iter()
-                    .filter(|(module, _)| absent.split_whitespace().any(|m| m == *module))
-                    .map(|(_, pip)| *pip)
-                    .collect()
-            }
-            _ => PACKAGES.iter().map(|(_, pip)| *pip).collect(),
-        };
-        let label = if existed { "已存在" } else { "已创建" };
-        if missing.is_empty() {
-            return Ok(format!(
-                "{label}（ipython / httpx2 / matplotlib 都在）  {}",
-                self.base_env().display()
-            ));
-        }
-        let out = std::process::Command::new("uv")
-            .args(["pip", "install", "--python"])
-            .arg(&python)
-            .args(&missing)
-            .output()
-            .map_err(|e| format!("跑 `uv pip install` 失败: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{label} {}，但装 {} 失败（`exec` / Python 工具要它们）：{}\n  自己补：uv pip install --python {} {}",
-                self.base_env().display(),
-                missing.join(" / "),
-                String::from_utf8_lossy(&out.stderr).trim(),
-                python.display(),
-                missing.join(" ")
-            ));
-        }
-        Ok(format!(
-            "{label} + 已装 {}  {}",
-            missing.join(" / "),
-            self.base_env().display()
-        ))
-    }
-
     /// `pie setup`：把数据根（[`pie_dir`] 的搜索结果）下缺的默认件补齐 —— 默认配置文件、
-    /// 全局记忆种子、`envs/base`。**非交互**（只写默认值）、已存在一律不覆盖 → 幂等；
+    /// 全局记忆种子。**非交互**（只写默认值）、已存在一律不覆盖 → 幂等；
     /// 成败逐项交给调用方打印（见 [`SetupReport`]）。
     pub fn setup(&self, explicit_config: Option<&Path>, global: bool) -> SetupReport {
         let target = self.setup_target(global);
@@ -705,14 +598,13 @@ impl Storage {
             config_file: target.ensure_config_file(explicit_config),
             // 全局记忆**永远**在全局根（与落点无关）：仓库里各长一份种子就再也看不到真的了
             memory: target.ensure_global_memory_file(),
-            python_env: target.ensure_base_env(),
         }
     }
 
     /// `pie setup` 的落点：默认**作用域根**（`<ws>/.pie` → `<cwd>/.pie`(存在) → 全局根，
     /// 与配置层级同一条优先级）；`global=true`（`--global`）强制落到全局根。
     ///
-    /// 落点决定 `sessions/` / `files/` / `extensions/` / `envs/` / `config.toml` 写哪儿；
+    /// 落点决定 `sessions/` / `files/` / `extensions/` / `config.toml` 写哪儿；
     /// `memory.md` 例外，它永远在全局根（见 [`Self::global_memory`]）。
     pub fn setup_target(&self, global: bool) -> Storage {
         if global {
@@ -731,15 +623,15 @@ impl Storage {
     /// 建这些是为了「一眼看得见该往哪放东西」，不是为了运行时（各处用的时候本来就会 `create_dir_all`）：
     /// 尤其 `extensions/` —— 用户得先知道有这么个目录，才会往里丢工具。
     ///
-    /// 返回 `(路径, 是否这次新建)`。`envs/` 只在这个构建真需要 Python 时才算（见 [`Self::ensure_base_env`]）。
+    /// 返回 `(路径, 是否这次新建)`。
     pub fn ensure_dirs(&self) -> Vec<(PathBuf, bool)> {
-        let mut want = vec![
+        let want = vec![
             self.root.clone(),
             self.sessions(),
             self.files(),
             self.extensions(),
         ];
-        want.push(self.envs());
+        // `envs/` **不再预设**（2026-12-09）：Python 环境由用户自己装（`exec` 只找解释器）。
         want.into_iter()
             .map(|path| {
                 let created = !path.exists();
@@ -780,8 +672,6 @@ pub struct SetupReport {
     pub config_file: Result<(PathBuf, bool), ConfigError>,
     /// 全局记忆种子 `(路径, 是否新建)`。
     pub memory: std::io::Result<(PathBuf, bool)>,
-    /// `envs/base` 的一句话结果（`Err` 只告警：`exec` / Python 工具没得用，不算 setup 失败）。
-    pub python_env: Result<String, String>,
 }
 
 // ---------------------------------------------------------------- 落盘名字（id）
@@ -1804,7 +1694,7 @@ impl Config {
             .or_insert(toml::Value::Integer(DOC_PARSE_MAX));
         read.entry("_max_data_bytes".to_string())
             .or_insert(toml::Value::Integer(DOC_DATA_MAX));
-        // `[python] interpreter`（没显式写就用 `envs/base`）→ `exec` 的 `_python` 默认值。
+        // `[python] interpreter`（没写就不给）→ `exec` 的 `_python` 默认值。
         // 用户在 `[tools.exec] _python` 里显式写了就听用户的。
         if let Some(interpreter) = self.python_interpreter() {
             out.entry("exec".to_string())
@@ -1820,16 +1710,13 @@ impl Config {
         normalize_reasoning_effort(&self.reasoning_effort)
     }
 
-    /// 解释器解析顺序：显式 `[python] interpreter` → `envs/base`（**存在才算**，`pie setup` 建的）
-    /// → `None`（= 各消费者自己的默认：`python3` / Windows `python`）。
+    /// 解释器解析：显式 `[python] interpreter` → `None`（= 各消费者自己的默认：`python3` / Windows `python`）。
     ///
-    /// `exec` 的 `_python` 取它（见 [`Self::tool_defaults`]）。
+    /// **不再预设 venv**（2026-12-09 改）：`pie setup` 不建 `envs/base`，环境由用户自己装
+    /// （`pip install ipython` / 要跑 SDK 就 `pip install -e bindings/pie-py`）。要指到某个
+    /// venv 就在 `[python] interpreter` 或 `[tools.exec] _python` 里写死。
     pub fn python_interpreter(&self) -> Option<String> {
-        if let Some(explicit) = &self.python.interpreter {
-            return Some(explicit.clone());
-        }
-        let base = self.storage.base_env_python();
-        base.exists().then(|| base.to_string_lossy().into_owned())
+        self.python.interpreter.clone()
     }
 
     /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）。
@@ -3282,17 +3169,7 @@ lean = true
         assert_eq!(config.python_interpreter(), None);
         assert_eq!(repl_python(&config), None);
 
-        // `envs/base` 存在 → 不写配置也用它（`pie setup` 建的就是它）
-        let python = storage.base_env_python();
-        std::fs::create_dir_all(python.parent().expect("bin/")).unwrap();
-        std::fs::write(&python, "").unwrap();
-        let base = python.to_string_lossy().into_owned();
-        assert_eq!(config.python_interpreter(), Some(base.clone()));
-        assert_eq!(
-            repl_python(&config),
-            Some(base),
-            "exec 的 `_python` 默认要跟解释器解析同一条（一处配置、两处消费）"
-        );
+        // **不再预设 venv**（2026-12-09）：`envs/base` 存在也不算数 —— 只有显式配置才给 `_python`
 
         // 显式配置最高优先
         config.python.interpreter = Some("~/my/python".to_string());
@@ -3443,7 +3320,7 @@ lean = true
 
     /// `pie setup` 建目录 + 拿 Python 环境（`exec` 要用；建不成就告警，不算失败）。
     #[test]
-    fn setup_creates_dirs_and_tries_python_env() {
+    fn setup_creates_dirs_without_presetting_python() {
         let dir = std::env::temp_dir().join(format!("pie-setup-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
@@ -3471,12 +3348,12 @@ lean = true
             again.dirs
         );
 
-        // Python 环境：`exec` 是基础能力 → 会去建（CI / 无 uv 机器上拿 Err 也是合法结果，`setup` 仍算成功）。
-        // 这里只钉一条：不管成功失败，它必须有个结论（`Err` 带告警文案），不能静默。
-        match &report.python_env {
-            Ok(msg) => assert!(!msg.is_empty(), "成功时该有一句结果：{msg}"),
-            Err(msg) => assert!(!msg.is_empty(), "失败时该有一句告警：{msg}"),
-        }
+        // **不预设 Python 环境**（2026-12-09）：`envs/` 一个目录都不该建出来。
+        assert!(
+            !storage.envs().exists(),
+            "`pie setup` 不该再建 venv：{}",
+            storage.envs().display()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

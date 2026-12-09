@@ -153,6 +153,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   **地基**：`Pie::fork` / `Batch` / `attach` 建出的会话都会 `announce_inline()`（写
   `custom{runtime}` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
   ⚠ `inline` 的 `pid` 是**宿主**的 —— `signal()` 认到它**拒绝** `killpg`（否则会把 TUI 打死）。
+- **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有
+  `[tools.exec] _python` → `[python] interpreter` → `python3` 三档。缺库就把真实报错回给模型。
 - **`exec` 不带头区**（2026-12-09 改）：以前每次调用都拼 `exec` / `defined` / `new` 三行
   （解释器里有什么），现在**删了**——没信息量（代码是模型自己写的），还每轮吃上下文。
   想看就用 IPython 自带的 `%who`。`to_text` 仍会自动补 `status`（取消/超时/失败且正文为空），

@@ -26,7 +26,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 
 | 命令 | 作用 |
 | --- | --- |
-| `pie setup` | 补齐**作用域根**（有 workspace 就是 `<ws>/.pie`，否则按 `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆 + `envs/base`（`exec` 用的 Python 环境；没有 `uv` 就告警、不算失败）。已存在不动、幂等 |
+| `pie setup` | 补齐**作用域根**（有 workspace 就是 `<ws>/.pie`，否则按 `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆。**不预设 Python 环境**（2026-12-09 起）：解释器用户自己装，`exec` 只认 `[python] interpreter` / `python3`。已存在不动、幂等 |
 | `pie sessions [-l N] [--all] [--json]` | 列出历史会话（默认 20 个） |
 | `pie files list` / `rm <id>` | **只看云端**：列出 / 删掉本账号的 Files API 上传件（`rm` 之后引用它的历史图会降级成占位文本）。本地副本跟会话目录走（`<会话>/files/`），这个子命令既列不到也不删它 |
 | `pie files upload <路径> [--mime <类型>] [--purpose <用途>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录；`read` 读图 / 读文档那条路上传时自动完成）。`--purpose` 取 `user_data` / `text_recognition` / `rich_layout_recognition`，缺省时 PDF / Word / PowerPoint 听配置 `[files] purpose`、其余一律 `user_data` |
@@ -89,9 +89,10 @@ df.plot()                              # 图存成 PNG，路径写在结果末�
 - **程序不会因压缩消失**：被压缩带走的 exec 代码块会集中列在 system prompt 末尾那节
   （`__meta__.exec_blocks`）—— 丢的是**体积**（工具输出），留的是**结构**（代码 + 结论）。
 - **中断不丢状态**：`Esc` 取消给解释器发 `SIGINT`（命名空间保住），停不住才 `SIGKILL`；输出超限与 `bash` 同款（落盘 + 指针）。
-- **解释器从哪来**：`[tools.exec] _python` → `[python] interpreter` → `~/.pie/envs/base/bin/python`（`pie setup` 用 uv 建好、
-  连 IPython / httpx2 / matplotlib 一起装上）→ `python3`。所以只跑过 `pie setup` 的话，`exec` 开箱就能用
-  （系统 python3 通常没有 IPython，画图也没有 matplotlib）。
+- **解释器从哪来**：`[tools.exec] _python` → `[python] interpreter` → `python3`（PATH 上的）。
+  **不再预设 venv**（2026-12-09 改）：`pie setup` 不建 `envs/base`，环境你自己装 ——
+  `pip install ipython matplotlib`（要跑 SDK 编排再加 `pip install -e <仓库>/bindings/pie-py`），
+  或者把 `[python] interpreter` 指到你自己的 venv。缺库时工具会把真实的 `ModuleNotFoundError` 回给你。
 
 什么时候该用它：分几段写、边看边改（探查数据 / 调参数 / 试算法）；任务里有**贵的准备**；要**画图**。
 反过来，一次性命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接 —— `bash` 每次都是新进程。
