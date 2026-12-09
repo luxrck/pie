@@ -1,12 +1,14 @@
-# `repl` 工具：调研与设计报告
+# `exec` 工具（原名 `repl`）：调研与设计报告
 
-> ⚠ **默认不编**（2026-12）：`repl` 现在是一个 cargo feature，`cargo install --path .` 不会带它 ——
-> 要就 `--features repl`。理由：它要真的 Python/IPython 环境，而插件系统退役后宿主传输只剩它一个用户
-> （见 `docs/wasm-extension.md §8.1`）。
+> ⚠ **2026-12-09 的两处变更**（本文其余部分是当初的调研脉络，保留作决策依据）：
+> - 工具**改名 `exec`**，且从 cargo feature 变成**基础能力**（默认构建就带，`--tools core,exec` 才会装进工具集）；
+> - **REPL 画布整个删了**：`src/tui/repl.rs` / `/repl` / `ratatui-image` / `Attachment::Canvas` /
+>   `state.images` 全部消失；matplotlib 的图现在存成 PNG，**路径写进工具结果正文**。
+>   下文提到「画布」「Attachment::Canvas」「显示图片」的段落均为历史。
 >
 > ⚠ **部分内容已过时**（本文保留作为决策脉络，不再逐句维护）。现在的事实以代码为准：
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
- > - **传输层在 `src/repl/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
+ > - **传输层在 `src/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
 >   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
 > - 会话级状态槽现在住 **`src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
 

@@ -6,7 +6,7 @@
 ## 项目概述
 
 pie 是一个极简的 agent harness，**纯 Rust 实现**（[`pi`](https://github.com/earendil-works/pi) 的 Rust 重实现，名字取自 π 的谐音）：
-内置 read / edit / **writ** / **bash** / **repl** 五个工具（`writ` / `bash` 的名字是用户点名的，**不是笔误**）、YOLO 模式（无权限确认、
+内置 read / edit / **writ** / **bash** 四个工具（`exec` 是第五个：基础能力、默认集不含它，要 `--tools core,exec`）、YOLO 模式（无权限确认、
 不做沙箱）、模型走 OpenAI 兼容接口（DeepSeek / Qwen / vLLM / Ollama…）。
 
 本仓库对外有三样东西：可执行文件 `pie`（CLI + TUI）、库 `pie`（核心层，lib 名 `pie`）、
@@ -31,11 +31,10 @@ pie/
 │   │   ├── hub/      #   跨 agent 的共享状态与通信（redb）：board / mail（**默认不装**）
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
-│   ├── repl/         # repl 工具**连同它独占的两块**都住这个目录：
-│   │   ├── mod.rs    #   工具本体（会话内持久的 IPython）
+│   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
+│   │   ├── mod.rs    #   工具本体
 │   │   ├── host.rs   #   长活宿主传输 + 进程生命周期（一行一 JSON、id 配对、懒重启、按进程组杀）
 │   │   └── driver.py #   嵌进二进制的驱动（`include_str!`）
-│                     #   ⚠ **默认不编**（`Cargo.toml` 的 `repl` feature）：`cargo install --path . --features repl`
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
 │   ├── session.rs    # 会话 JSONL + resume + 回合循环（Session::aturn）+ 附件投递（Files API / 内联 base64）
 │   ├── entry.rs      # 会话文件（format 3）：append-only 的 entry 树（第 1 行 header，其余带 id / parent_id）；
@@ -58,7 +57,7 @@ pie/
 │   └── tui/          # ratatui 界面（模块划分见 src/tui/mod.rs 顶部注释）
 │       ├── app.rs        # 状态机 + 事件循环 + 全部渲染（最大的文件）
 │       ├── pane.rs       # 消息流面板：每消息一条 Cell + **自己折行** + 选区切片
-│       ├── repl.rs       # REPL 画布（tab 视图：repl 工具的 code / 输出 + matplotlib 图的固定渲染区）
+│       ├── tabs.rs       # 正文区的标签页（`Transcript` 唯一实现 + `Tab`）+ agent tab / 扩展 tab
 │       ├── markdown.rs   # markdown → Text（按宽度缓存；表格宽度交上游 table_width）
 │       ├── palette.rs    # `/` 命令补全（候选表是唯一事实来源，/help 由它生成）
 │       ├── files.rs      # `@` 文件路径补全（gitignore-aware 索引，后台建；`@..`/`@/`/`@~/` 实时列目录）
@@ -70,7 +69,7 @@ pie/
 ├── bindings/pie-py/  # PyO3 绑定（**自己的 Cargo workspace**，被根 workspace exclude）
 ├── docs/             # 长文：internals.md（本文件）/ build.md（构建·环境·踩坑）/ CHANGELOG.md（历史决策）
 │                     #   + extension.md / tool-contract.md / wasm-extension.md / rpc.md
-│                     #   + python-bindings.md / repl-tool.md / session-state.md / sdk.md
+│                     #   + python-bindings.md / exec-tool.md / session-state.md / sdk.md
 ├── MEMORY.md         # 项目持久记忆（运行时被拼进 system prompt；只留当前状态与红线）
 └── README.md         # 面向人的总说明
 ```
@@ -140,23 +139,23 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   边界传不了，in-tree 里回合中也借不出去（`docs/wasm-extension.md §3.3`）；要写会话走 `actions` 的
   立即/排队两档。旧名 `ToolCtx` 已改（2026-12，纯改名 + `SessionView`/`actions` 两个字段）。
 - **会话级状态只有一处容器**：`state.rs` 的 `SessionState`（`TypeId → Arc<T>` 槽，`Ctx.state` 下发；
-  `repl` 的 IPython 宿主、`read`/`edit` 的读快照、`ReplBlocks` 都住这儿）。`Session` 建一份、
+  `exec` 的 IPython 宿主、`read`/`edit` 的读快照、`ReplBlocks` 都住这儿）。`Session` 建一份、
   每次工具调用 clone 进去。⚠ **落盘的键仍写在 `Session::save` / `load` 里**（`meta["state"]`）：
   会话文件是对外契约，不该随「槽里有什么」漂移；目前只有一个可落盘条目，所以**没有**注册表那套。
-  有状态的工具（`repl` 的长活 IPython）用 `ctx.state.get_or_init::<T>(…)` 存长活对象——同一 `Session`
+  有状态的工具（`exec` 的长活 IPython）用 `ctx.state.get_or_init::<T>(…)` 存长活对象——同一 `Session`
   共享、不同 `Session` 各一份。**别把它放 `Registry`**：registry 会被多个 session 复用（绑定的常见用法）
-  → 状态会串台。目前两个用户：`repl` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
+  → 状态会串台。目前两个用户：`exec` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
   （会话级 read 快照：路径 → 整文件 hash + **读过的行区间**（多次局部 read 合并、文件一变就重置），
   用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
-- **`repl` 的输出头区总报解释器状态**（`repl.rs::headers`，数据来自 driver 的 `Namespace`）：
-  头区的 `repl`（变量数）/ `defined`（名字清单）/ `new`（本次新增）。为什么每帧都报：模型看不到
+- **`exec` 的输出头区总报解释器状态**（`exec/mod.rs::headers`，数据来自 driver 的 `Namespace`）：
+  头区的 `exec`（变量数）/ `defined`（名字清单）/ `new`（本次新增）。为什么每帧都报：模型看不到
   解释器内部，而**压缩会把那些代码块一起卷走** —— 状态得由每次执行自己带回来（让模型另发一次
   询问 = 白搭一次往返）。
   为什么放**头区**：`head_prefix` 保留的是开头，超限截断/落盘时它得跟着走。
-  ⚠ driver 没上报（`state: None`）就不加那些键 —— 与「上报了、是空的」（`repl: 0`）是两回事。
-  ⚠ `repl` 的 `function.description` 走 **`#[schemars(description = …)]` 显式给**（不再加 doc 注释）：
+  ⚠ driver 没上报（`state: None`）就不加那些键 —— 与「上报了、是空的」（`exec: 0`）是两回事。
+  ⚠ `exec` 的 `function.description` 走 **`#[schemars(description = …)]` 显式给**（不再加 doc 注释）：
   schemars 会把 doc 里的单换行**合并成空格**，而那份描述要多行（同 `Edit`）。改它 = 改模型选工具时的判据 ——
-  往「什么时候该用 repl」的方向写（多段 Python / 贵的准备 / 画图 → repl；一次性命令 → bash）。
+  往「什么时候该用 exec」的方向写（多段 Python / 贵的准备 / 画图 → exec；一次性命令 → bash）。
 - **解释器里有 `history()`（历史即数据）**：读的是 `Session::write_transcript` **每轮开头**
   重写的转录快照（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 交给 driver）。
   ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在
@@ -167,8 +166,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   工具输出只给 `full_output_path`、**不**把全文塞回来（那正是它当初落盘的原因）。
   为什么值得做：我们的压缩本来就**无损**（原文都在盘上），缺的是**可达性** ——
   `[轮次原文已保存: path]` 是散文里的一个路径，要模型记得去 `read`；`history()` 把引用变成**可编程遍历的数据**。
-- **`repl` 跑过的代码住进 system prompt 末尾那节（`<runtime>`）**（`meta["state"]["repl"].blocks`）：压缩会把 `tool_calls` 删掉，
-  所以 `Session` **每轮开头**把消息里新增的 repl cell 收进 `repl_blocks`（**独立于压缩**、按 call id 去重、
+- **`exec` 跑过的代码住进 system prompt 末尾那节（`<runtime>`）**（`meta["state"]["exec"].blocks`）：压缩会把 `tool_calls` 删掉，
+  所以 `Session` **每轮开头**把消息里新增的 exec cell 收进 `repl_blocks`（**独立于压缩**、按 call id 去重、
   上限 `REPL_BLOCKS_MAX`=24 个 / 每个 `REPL_BLOCK_MAX_CHARS`=2000 字符）；而**那节只列
   id 已不在 `messages` 里的那些**（= 被压缩带走的），还在对话里的不重复列。
   两条性质因此白拿：两次压缩之间那节**逐字不变**（前缀缓存不受影响）；只有真被压走东西的那一刻才变
@@ -185,7 +184,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `header!` 由 `ToolOutput::to_text()` 渲染。头区的语法与解析只有一处定义
   `src/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
   `strip_headers`）—— 它是**给模型与程序的元数据**（`lines/total/next` / `replaced` / `wrote` /
-  `saved` / `repl` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
+  `saved` / `exec` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
   （`state` / `attachments`）用 `header::take` 在读的那一头就摘掉 —— 它们不是给模型看的。
   **结局是结构化的**：`ToolOutput.status: Status`（`Success` / `Failed` / `Cancelled` /
   `Timeout { secs }`）→ `TurnEvent::ToolResult.status`（界面画 ✓/✗/⏹/⏱）→ tool 消息的
@@ -196,7 +195,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **落盘判据：不可再生才落盘**。bash 的 stdout 进程一结束就没了 → 全文落盘 + 头区 `saved`
   （文件在就再加 `bytes`）指针（超限只留开头）；read 的内容可再生（原文件还在、自带 offset
   分页）→ 头区给 `next`（下一段的 offset），**不落盘**。
-- **落盘路径是结构化的**：`Tool::call` 返回 `ToolOutput { headers, body }`（`body.spill` 只有 bash / repl
+- **落盘路径是结构化的**：`Tool::call` 返回 `ToolOutput { headers, body }`（`body.spill` 只有 bash / exec
   超限时给），消息层**进历史前**就把压缩元数据设好（`msg.compaction = Some(Compaction::tool(&path))`
   —— 变体即级别，与 `CompactEvent` 的 Tool / Turn / Session 一一对应）
   —— 别再拿正文里那行指针去嗅探（`extract_spill_path` / `mark_tool_spill` 已删，连带那个
@@ -209,7 +208,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `out.starts_with(…)` 得改成 `out.to_text().starts_with(…)`）。
 - bash 起进程必须独立进程组（`process_group(0)`）+ 取消/超时按组杀：只杀 `bash` 会让
   孙进程变孤儿并持有管道写端，等待被卡到子孙自然退出。**原语只有一份**：
-  `cancel::kill_group(pid, sig)` + `cancel::{SIGINT, SIGKILL}`（bash / `repl::host` 都调它）。
+  `cancel::kill_group(pid, sig)` + `cancel::{SIGINT, SIGKILL}`（bash / `exec::host` 都调它）。
   shell 名/选项只住 `impl Bash` 的 `const SHELLS` / `SHELL_FLAG`（Unix `["bash", "sh"]` + `-c`；否则 `["cmd"]` + `/C`），
   起进程一律走 `tools::spawn_shell`（`bash` 工具与 TUI 的 `!cmd` 共用），别在别处再写字面量。
   ⚠ 候选要逐个试：**没有 bash 的系统（OHOS / busybox / alpine）上 `execvp("bash")` 报的是
@@ -222,7 +221,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   —— `Bash::call` / shell 插件 / TUI 的 `!cmd` 共用这一份；Windows 上按「stdout 之后接 stderr」
   拼（顺序不保证，但字不丢、不卡）。
 - ~~**Python 插件 / shell 插件**~~ **已于 2026-12 退役**（`pyplugin.rs` / `shplugin.rs` / `docs/sh-plugins.md`
-  全部删除；宿主传输只剩 `repl` 用，搬进 **`src/repl/host.rs`**、随 `repl` feature 门控）。
+  全部删除；宿主传输只剩 `exec` 用，搬进 **`src/exec/host.rs`**、随 `exec` feature 门控）。
   替代品是两份设计稿：**bin tool**（`docs/tool-contract.md`）与 **wasm 扩展**（`docs/wasm-extension.md`）。
   下面几条是它们还在时的约定，保留作为「为什么那么设计」的脉络：
   - 事件订阅曾经走 `Registry.extensions`（`ExtensionHook`）+ `Session::attach_extensions`；动作曾经走
@@ -230,12 +229,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     「宿主进程级、会话级订阅」，而 in-process wasm 实例按会话持有，不需要这层绕路。
   - `Registry.owners`（工具 → 归属）**留下了**：它还有「只声明归属、工具没注册」的用法
     （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组）。
-- **驱动落文件时必须带 coding cookie**（2026-12 修）：`repl/host.rs` 把超过 8KB 的驱动写临时文件再
+- **驱动落文件时必须带 coding cookie**（2026-12 修）：`exec/host.rs` 把超过 8KB 的驱动写临时文件再
   `python <文件>`（Windows 命令行 32767 字符上限）。macOS 自带的 Python 3.9 有个 tokenizer
   缓冲区边界 bug：**一行里多字节字符超过几百字节**就误报
   `SyntaxError: Non-UTF-8 code starting with '\xe5'`（`-c` 那条路不会踩，源码是已解码的 str）。
-  修法是在文件头补 `# -*- coding: utf-8 -*-`。`repl` 的驱动 12KB 里有长中文行，不补直接起不来；
-  `repl::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
+  修法是在文件头补 `# -*- coding: utf-8 -*-`。`exec` 的驱动 12KB 里有长中文行，不补直接起不来；
+  `exec::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
 
 - **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`Ctx.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
 - **两个根：作用域根（写）+ 全局根（兜底）**（2026-12-05 定形）。`Storage { root, global }`：
@@ -312,15 +311,14 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### TUI（src/tui/）
 
-- 依赖：`ratatui 0.30` + `crossterm 0.29`（`event-stream`）+ `ratatui-textarea 0.9`（多行 + 软换行）+ `tui-markdown 0.3.10`（默认特性 `highlight-code` 开着 = syntect 高亮，代价是 oniguruma/`cc`；**表格折行交上游** `Options::table_width(w)`，默认 `None` = 自然宽度）+ `catppuccin 2.8`（开 `ratatui` feature）+ `ratatui-image 11.1`（**默认特性关掉**：`chafa-dyn` 要 pkg-config/libchafa，只开 `crossterm`）+ `arboard` + `ignore`（`@` 索引）+ `unicode-width`（显示宽度）+ `unicode-segmentation`（**词级折行**的词边界：只给 `WrapMode::WordOrGlyph` 档用）。全在 `tui` feature 下。
+- 依赖：`ratatui 0.30` + `crossterm 0.29`（`event-stream`）+ `ratatui-textarea 0.9`（多行 + 软换行）+ `tui-markdown 0.3.10`（默认特性 `highlight-code` 开着 = syntect 高亮，代价是 oniguruma/`cc`；**表格折行交上游** `Options::table_width(w)`，默认 `None` = 自然宽度）+ `catppuccin 2.8`（开 `ratatui` feature）+ `arboard` + `ignore`（`@` 索引）+ `unicode-width`（显示宽度）+ `unicode-segmentation`（**词级折行**的词边界：只给 `WrapMode::WordOrGlyph` 档用）。全在 `tui` feature 下。（`ratatui-image` 已随 REPL 画布于 2026-12-09 删除。）
 - 状态栏在**最下方**：左侧常驻 `<模型> · <思考深度> · <目录> │ 用量 │ 余额`（千分位 + 百分比、不带 `tok`），右侧只有活动指示（spinner + 计时）贴右缘。**退避重试也画在那里**（`⠹ Retry 1/5 after 2.1s`，倒计时；`Activity::Retry`）：它不属于消息流，而属于“这一回合在等”；倒计时归零就退回 `Waiting…`。余额查不到（非 DeepSeek 端点常见 404）就不显示且不再每回合白试。快照结构 `Snapshot::capture(&Session)` 是字段唯一来源。
-- **两个视图（tab）**：`Chat`（消息流）/ `Repl`（REPL 画布，`src/tui/repl.rs` 的 `Repl`；原 `repl_view.rs` / `ReplView`）。`←`/`→`（**输入框为空时**）切、`/repl` 进、`Esc` 回、`PgUp/PgDn` 滚当前视图（Chat 下若是「输入框空着 + 有输入历史」则先给输入历史，见下面“输入框”那条）；状态栏最左是 `cr` 视图指示（`c`=对话 / `r`=画布 `Tab::label()` 各一个字符、挨着显示；当前那档 accent+bold、另一档 muted）。画布的数据来自 `TurnEvent::ToolCall/ToolResult` 里 `name == "repl"` 的事件（消息流里仍保留一行摘要），折行复用 `pane::wrap_segments`。**不嵌消息流**：独立固定 Rect → 将来贴图不会被滚动重传；画布右缘也有自己的滚动条（与消息流同一套画法/换算）。
-- **画布能贴图（2026-10-01）**：`repl` 里 matplotlib 的图走**结构化通道**（driver 的 `post_execute` 扫还开着的 figure，**判重按内容 sha256、不再 `plt.close("all")`**（2026-10-03 修：关闭会把 figure 从 pyplot 注销 → 跨 cell 增量改同一个 `fig` 永远抓不到） → `Reply.images` → `ToolOutput.attachments`（`Attachment::Canvas`）→ `TurnEvent::ToolResult.images` → 画布**右下角**的固定浮层（文本仍占**整块**画布；浮层默认占画布 40%（`IMAGE_RATIO_DEFAULT`）、上限 60 行；`Image` 靠右下贴，图被缩/放到**刚好装进**浮层（`fit_to_cells` 补上了 `Fit` 缺的「放大」那半——滚到 100% 就占满画布）；**滚轮悬在图上 = 缩放**（2026-10-12）：`Repl::zoom` 调比例 20%–100%，`Repl::image_area()` 记上一帧矩形供 `App::wheel` 命中——只改比例，`Cached` 的 cells 缓存自动让它重编）；`ratatui-image` 渲染**跟随滚动位置**的那张（滚到哪条记录就显示那条的图，那条没图就往前找最近一张；固定 Rect 才不会因滚动重传），`Protocol` 编码一次、区域变了才重编；无状态 `Image` widget，不用阻塞渲染线程的 `StatefulImage`）。⚠ 协议档位**只按环境变量定**（`tui::pick_terminal_protocol`）——**别用 `Picker::from_query_stdio`**：它的读终端线程超时后杀不掉，会跟 crossterm 抢 stdin（`←`/`→` 直接失效）。WezTerm 系（含 Kaku）只有 iTerm2 无 bug。**图活过重启（2026-10-01）**：driver 的临时 PNG 由 `repl.rs::format_reply` 转存成内容寻址副本 `files/img-<hash>.png`，`Session::record_repl_images` 把 `{local, calls, src:"repl"}` 登记进 `__meta__.files`（`local` = 那份副本的本地路径、`calls` = `-r` 复原的线索），`Repl::from_messages(messages, files)` 按 `calls` 把图填回；与 `read` 那条路共表 → `ensure_image_file` **按字段合并**。⚠ **`Picker` 的 `FontSize` 必须等于终端真实字符格**（`window_size()` 的 `xpixel/ypixel ÷ 列/行` 现问；本机 Kaku = **20×58**）——iTerm2 协议按 `Npx` 发图、终端就 1:1 画，拿 `halfblocks()` 默认的 10×20 算会让图只有一半大、还顶在浮层左上角（2026-10-01 修）。
-- 输入框：`ENTER` 发送、`Shift+Enter`/`Ctrl+J` 换行、`Ctrl+A` 全选、`Ctrl+C`/`Ctrl+D`（空输入）退出、`Ctrl+G` **只认图片**；`↑`/`↓` 翻输入历史（输入为空或正在翻历史时），**`PgUp`/`PgDn` 同口径**（有历史且输入框空着/正在翻历史 → 翻历史，否则滚当前视图）—— 历史在启动时按 messages 回填（`Input::seed_history`，只收非 `synthetic` / 非 `hidden` 的 user 消息，相邻重复只留一份、上限 200 条），所以 `-r` 回来就能把当初的提问一条条提上来；高度 = 文本行数 + 1 且 `MIN_H = 3`、上边框与光标**都跟随窗口焦点**（规则住在色板 `Palette::style_emphasis` / `style_caret`）：聚焦 = accent，失焦 = muted（**状态栏也一起变灰**）。边框交控件渲染（`set_block`），内容区（`inner_rect()`）就是渲染时从同一个块里取的那块（记在 `Input::inner`）；插入符位置问控件 `screen_cursor()`；滚轮悬在输入框上且它能滚时滚输入框，REPL 画布下悬在图上则缩放图，否则滚当前视图。
+- **正文区只有一块实现**（`tabs.rs` 的 `Transcript`）：`cells` + `Pane` 排版 + 滚动 + 拖选复制 + 滚动条。主界面持一个、每个 tab 也各持一个（agent 轨迹 / 扩展推的行都是 `Cell::Plain`）。tab 只多两样：`label` 与 `follow: Option<Follow>`（正在跟哪个子会话的 `session.jsonl`）。`/tab <key>` 进、`Esc` 出（有活先停、停完再按一下就收掉）。REPL 画布已于 2026-12-09 删除。
+- 输入框：`ENTER` 发送、`Shift+Enter`/`Ctrl+J` 换行、`Ctrl+A` 全选、`Ctrl+C`/`Ctrl+D`（空输入）退出、`Ctrl+G` **只认图片**；`↑`/`↓` 翻输入历史（输入为空或正在翻历史时），**`PgUp`/`PgDn` 同口径**（有历史且输入框空着/正在翻历史 → 翻历史，否则滚当前视图）—— 历史在启动时按 messages 回填（`Input::seed_history`，只收非 `synthetic` / 非 `hidden` 的 user 消息，相邻重复只留一份、上限 200 条），所以 `-r` 回来就能把当初的提问一条条提上来；高度 = 文本行数 + 1 且 `MIN_H = 3`、上边框与光标**都跟随窗口焦点**（规则住在色板 `Palette::style_emphasis` / `style_caret`）：聚焦 = accent，失焦 = muted（**状态栏也一起变灰**）。边框交控件渲染（`set_block`），内容区（`inner_rect()`）就是渲染时从同一个块里取的那块（记在 `Input::inner`）；插入符位置问控件 `screen_cursor()`；滚轮悬在输入框上且它能滚时滚输入框，否则滚当前正文块。
 - **宽字符后半格的 diff 盲区**：`BufferDiff` 不重画宽字形后面那格（模型里它就是普通空格，与真空格全等）→ 被删汉字右半边 / placeholder 里 `⏎`·`⇧` 的碎片会**永久残留**。`input.rs` 的 `StaleTail` 每帧把「已写区间右边、上一帧写过的那段」标 `AlwaysUpdate` 强制重画（只在行变短那帧；静止帧零开销）；⚠ **只标已写区间之外**——写正文里那格会把汉字擦掉半个。光标压在宽字符上 = 2 格 accent **有意保留**。
 - **终端光标每帧都摆到插入符上**（`App::run`：`draw` 之后 `terminal.set_cursor_position(Input::caret_position())`，光标本身仍隐藏）：IME 候选框的锚点是**终端光标单元格**，不摆就停在「上一帧 diff 最后写入的格子」——点一下消息流就会把候选框带到点击处。
 - `/` 命令候选表 `palette::COMMANDS` 是唯一事实来源（`/help` 由它生成）；已移除的旧命令在 `palette::REMOVED`。`/cd <路径>` = **切工作目录**：`set_current_dir` + `Session::resync_after_cd()`（cwd 层换到新目录；项目根**没被 `-w`/`Pie::at` 显式指定**时按新 cwd 重找）+ 消息流一条 `Notice`（含新的项目根与提示词层）+ 作废 `@` 索引（`file_index = None`）；`~` 会展开；数据根不动。⚠ **不往会话历史里插消息**（2026-10-03 改）：模型看到的 cwd 来自 system prompt 的**最后一节 `<runtime>`** —— `system_prompt::runtime_state()` 产内容，`Session::refresh_runtime_state` 在**每个 `aturn` 开头** `set(RUNTIME, ..)` 后重渲染 `messages[0]`（幂等：内容没变就逐字相同，服务端前缀缓存不失效）。为什么不住历史里：往历史插一条 system 会被轮次级压缩卷进 `[轮次原文已保存]` 摘要（span = 相邻两个 user 之间的**一切**，不按 role 过滤）→ 模型再也看不见；`messages[0]` 则压缩免疫（轮次级只在 user 之间动手、会话级明确「system 不动」）。`@` 路径补全用 `ignore`（`require_git(false)` + `git_global(false)` + `hidden(true)`）建 cwd 索引（`MAX_ENTRIES=20000`、`spawn_blocking`、回合结束后标 stale + 60s TTL）；接受目录时留「路径补全会话」可逐层钻。索引之外的目录也能列：`@..`/`@/`/`@~/` 走实时 `read_dir`（只列一层、不依赖索引；`~` 插入时展开成绝对路径，因为 `read` 不认 `~`）。
-- 消息流**自己折行**（`Pane::layout`，每条消息一个 `Cell`，`CellBlock::rebuild(&Cell, palette, width, lean)` 重建自己的显示行（`CellBlock::render` 里那个 match 就是"这条消息长什么样"）；**增量**：宽度/简洁/配色没变且某条 cell 的指纹没变 → 那条整块复用，只有变了的才重折）：滚动偏移按折行后的显示行数、复制按源文本切（`Pane::slice_text`：软换行不产生换行、宽字符不劈开、行首装饰按 `Row::indent` 跳过）。**消息流的折行与行首宽度都只住 `pane.rs` 一处**：`CellBlock::push_line` 是唯一折行出口（折行宽度 = `width - indent`），`WrapMode`（两档：**生产走 `WordOrGlyph`** = 词级断 + 超长词退回逐字断，规则对齐 `ratatui-textarea`；`Glyph` = 纯逐字硬断。没有 `WRAP_MODE` 常量，档位就是 `CellBlock::push_line` 里那个字面量）、`wrap_segments`、`PREFIX_CELLS`（用户消息 `› ` 悬挂缩进宽度）、`char_width` 都在那儿；`Row` 自描述（`indent` + `continues`）；`Cell` 是**纯数据**（`&[Cell]` 即可排版），`App.pane: pane::Pane` 只持 `frame_key` + **`blocks: Vec<CellBlock>`**（与 `cells` 下标一一对应）；每块 = 那条 cell 的显示行 + 指纹 + **它自己的 markdown 缓存**（三样捆一起，不可能错位），`is_stale` / `rebuild` / `render` / `push_line` / `end_cell` / `markdown_lines` 都是它的方法——**拿到 `&mut CellBlock` 就物理上只能写这一条**。`Pane::total()` = 行总数、`Pane::iter()` = 按序迭代（`App` 只用这三个接口）。**输入框是普通编辑器**：软换行固定 `WrapMode::Glyph`（**不跟消息流对齐**：它复刻控件的字素级逐字折行）、不带 `› `；**几何不共用**（它的 `screen_rows` 只复刻控件那份，供命中 / 框高 / 残影 / 视口滚动用）。鼠标捕获为滚轮常开 → 框选/拖选自算；写完剪贴板用长活 `Copier`（drop 就砸屏 + 复制不生效）；复制后右下角 Toast（`TOAST_TTL=3s`）。`Esc` 先收选区/面板再当停止键。消息流与 REPL 画布**各有自己**的滚动条（当前视图右缘**固定**留 1 列；只有溢出才画 thumb；点/拖只滚当前视图，输入框/状态栏不受影响）——固定留是因为折行宽度与 md 缓存键都吃 `width`。画法只有一份 `App::render_scrollbar`，它给 `ScrollbarState::new(...)` 传的是「可滚位置数」`total - height + 1`（**不是总行数**：ratatui 的 `position` 满量程 = `content_length - 1`，传总行数会让滚到底也贴不到轨道底；2026-10-01 修）。
+- 消息流**自己折行**（`Pane::layout`，每条消息一个 `Cell`，`CellBlock::rebuild(&Cell, palette, width, lean)` 重建自己的显示行（`CellBlock::render` 里那个 match 就是"这条消息长什么样"）；**增量**：宽度/简洁/配色没变且某条 cell 的指纹没变 → 那条整块复用，只有变了的才重折）：滚动偏移按折行后的显示行数、复制按源文本切（`Pane::slice_text`：软换行不产生换行、宽字符不劈开、行首装饰按 `Row::indent` 跳过）。**消息流的折行与行首宽度都只住 `pane.rs` 一处**：`CellBlock::push_line` 是唯一折行出口（折行宽度 = `width - indent`），`WrapMode`（两档：**生产走 `WordOrGlyph`** = 词级断 + 超长词退回逐字断，规则对齐 `ratatui-textarea`；`Glyph` = 纯逐字硬断。没有 `WRAP_MODE` 常量，档位就是 `CellBlock::push_line` 里那个字面量）、`wrap_segments`、`PREFIX_CELLS`（用户消息 `› ` 悬挂缩进宽度）、`char_width` 都在那儿；`Row` 自描述（`indent` + `continues`）；`Cell` 是**纯数据**（`&[Cell]` 即可排版），`App.pane: pane::Pane` 只持 `frame_key` + **`blocks: Vec<CellBlock>`**（与 `cells` 下标一一对应）；每块 = 那条 cell 的显示行 + 指纹 + **它自己的 markdown 缓存**（三样捆一起，不可能错位），`is_stale` / `rebuild` / `render` / `push_line` / `end_cell` / `markdown_lines` 都是它的方法——**拿到 `&mut CellBlock` 就物理上只能写这一条**。`Pane::total()` = 行总数、`Pane::iter()` = 按序迭代（`App` 只用这三个接口）。**输入框是普通编辑器**：软换行固定 `WrapMode::Glyph`（**不跟消息流对齐**：它复刻控件的字素级逐字折行）、不带 `› `；**几何不共用**（它的 `screen_rows` 只复刻控件那份，供命中 / 框高 / 残影 / 视口滚动用）。鼠标捕获为滚轮常开 → 框选/拖选自算；写完剪贴板用长活 `Copier`（drop 就砸屏 + 复制不生效）；复制后右下角 Toast（`TOAST_TTL=3s`）。`Esc` 先收面板/停回合，再收选区。滚动条画法只有一份（`Transcript::render`），它给 `ScrollbarState::new(...)` 传的是「可滚位置数」`total - height + 1`（**不是总行数**：ratatui 的 `position` 满量程 = `content_length - 1`；2026-10-01 修）。
 - ⚠ **主循环一轮 = 一帧 × 一整队回合事件**：`run` 的 `select!` 收到一个 `UiEvent::Turn` 后立刻 `drain_turn_events` 把积压的整队吃掉（**别退化成一帧一个事件**：长思考一次几百上千个增量，会被帧率钉死成每秒几十个 → 界面落后现实几十秒；实测 debug 构建、19k 行时一帧 ≈ 13ms）。事件的状态更新很便宜（`push_str` / 压 cell），贵的是**渲染**（那一帧），所以「消化整队 + 一帧只画一次」还顺带省掉中间的 markdown 重解析。
 - ⚠ **渲染是每帧全量重排**（`Pane::layout` 走完全部 cells + 全量克隆行给 `Paragraph`；唯一缓存是 markdown 渲染，住 `App.pane.md`）：每个终端事件 / 流式 delta / 66ms tick 都一帧，无 dirty 标记（ratatui diff 只省终端写入）。实测与治法（① 复用上一帧排版——`rows` 与缓存在 `Pane` 里同住，最容易做 ② 只重排尾部 cell ③ 只克隆可见行）见 `docs/CHANGELOG.md` 2026-09-28。
 - **提示消息的四个出口**（2026-12-04 整理）：消息流（`Cell::Notice`）只放「发生过的事」——

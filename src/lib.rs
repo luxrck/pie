@@ -34,6 +34,12 @@ pub mod context;
 pub mod dedup;
 pub mod entry;
 pub mod event;
+/// `exec` 工具（会话内持久的 Python 解释器）+ 它独占的两块：`exec::host`（长活宿主传输）
+/// 与 `driver.py`（嵌进二进制的驱动）。
+///
+/// **基础能力**（2026-12-09 起）：默认构建就带，不再有 feature 门。运行时缺 Python/IPython 会报错，
+/// 不影响编译。
+pub mod exec;
 /// `<数据根>/extensions/` 的加载入口：一个目录，按 artifact 自己声明的 facet 分派。
 pub mod extensions;
 pub mod header;
@@ -43,13 +49,6 @@ pub mod ledger;
 pub mod llm;
 pub mod log;
 pub mod pie;
-/// `repl` 工具（会话内持久的 IPython）+ 它独占的两块：`repl::host`（长活宿主传输）
-/// 与 `driver.py`（嵌进二进制的驱动）。
-///
-/// 默认**不编**（`Cargo.toml` 的 `repl` feature）：它要一个真的 Python/IPython 环境，
-/// 而插件退役后这套东西只剩它一个用户。要就 `--features repl`。
-#[cfg(feature = "repl")]
-pub mod repl;
 pub mod session;
 pub mod state;
 pub mod tools;

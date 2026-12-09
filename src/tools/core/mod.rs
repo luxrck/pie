@@ -30,7 +30,7 @@ use crate::tools::hub::Board;
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
-/// 包一层是因为 `bash` / `repl` 都成对持有它，而 `fit(full, a, b)` 里两个
+/// 包一层是因为 `bash` / `exec` 都成对持有它，而 `fit(full, a, b)` 里两个
 /// `Option<i64>` 传反了编译器不会报错。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Limits {
@@ -55,7 +55,7 @@ pub(crate) const DYNAMIC_LIMITS: Limits = Limits {
 /// 一次工具调用的**缺省超时**（秒）：参数 `timeout_seconds` 没人给（模型没说、配置也没配）、
 /// 工具自己也没自报时用它。
 ///
-/// 四个执行器（`bash` / `repl` / bin / wasm）**共用这一个数**，别再各写一份。
+/// 四个执行器（`bash` / `exec` / bin / wasm）**共用这一个数**，别再各写一份。
 ///
 /// 为什么不再「不限时」：无 tty 的命令 / 解释器一旦卡在人身上（等输入、等密码），整个回合就永远
 /// 挂着，模型既等不到结果、也没机会改写法 —— 把“卡死”变成一条带改法的失败，比硬等有用。
@@ -185,10 +185,6 @@ impl ToolBody {
 }
 
 /// 工具产出的一张图（**本地可读文件**）。
-///
-/// **去向在产出时就定了**（工具最清楚自己这张图是给谁看的），所以用 enum 而不是 `struct + bool`：
-/// 两条路要的字段本来就不同（`Canvas` 只要路径，`Model` 还要 mime / size / dim 去上传和写说明），
-/// 用 struct 会逼前者填一堆占位值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attachment {
     /// **送给模型**的一张图：`Session` 走 Files API 上传（或回退内联 base64）→ 挂进那条 tool 消息。
@@ -214,11 +210,6 @@ pub enum Attachment {
         /// `text_recognition` / `rich_layout_recognition` / `user_data`
         /// （`read` 结合配置自己算；插件在头区交的文档由 [`crate::session::Session::settle_output`] 算）
         purpose: crate::llm::Purpose,
-    },
-    /// **只给界面**（TUI 的 REPL 画布）——模型看不到。
-    Canvas {
-        /// 工具侧已经转存好的内容寻址副本（`files/file-<hash>.png`）
-        path: PathBuf,
     },
 }
 
@@ -250,9 +241,9 @@ pub struct ToolOutput {
     /// 头区：`(键, JSON 值)` 有序列表（`lines` / `total` / `image` / `saved` …）。
     pub headers: Header,
     pub body: ToolBody,
-    /// 产出的图（见 [`Attachment`]）—— `Model` 那条会进请求体，`Canvas` 只给界面
+    /// 产出的图（见 [`Attachment`]）—— 会进请求体（模型看得到）
     ///
-    /// 只有**内置工具**造它（`read` / `repl` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
+    /// 只有**内置工具**造它（`read` / `exec` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
     /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
     /// [`crate::session::Session::settle_output`] 在投递现场摘出来解析。
     pub attachments: Vec<Attachment>,
@@ -294,17 +285,6 @@ impl ToolOutput {
     pub fn with_status(mut self, status: Status) -> Self {
         self.status = status;
         self
-    }
-
-    /// 给界面的图（`Canvas` 那批）—— `TurnEvent` 只送这些（模型看不到它们）。
-    pub fn canvas_images(&self) -> Vec<PathBuf> {
-        self.attachments
-            .iter()
-            .filter_map(|a| match a {
-                Attachment::Canvas { path } => Some(path.clone()),
-                Attachment::Image { .. } | Attachment::File { .. } => None,
-            })
-            .collect()
     }
 
     /// **唯一序列化出口**：头区 → （落盘了才有的）指针行 → 正文。
@@ -516,7 +496,7 @@ pub struct Ctx {
     /// 子 agent 的 frontmatter 再在上面做覆盖。`None` = 没有会话语境（单测）。
     pub config: Option<Arc<crate::config::Config>>,
     /// 本会话的**会话文件**路径（活的 `session.jsonl`，每事件落盘）；临时会话 / 还没写过消息 → `None`。
-    /// `repl` 把它交给解释器（`PIE_TRANSCRIPT`），于是 `history()` 能把历史当数据查。
+    /// `exec` 把它交给解释器（`PIE_TRANSCRIPT`），于是 `history()` 能把历史当数据查。
     pub transcript: Option<PathBuf>,
     /// 会话级工具状态槽（有状态的工具用它存长活对象；调用方每轮把它 clone 进 ctx）。
     pub state: Arc<SessionState>,
@@ -729,8 +709,8 @@ impl Ctx {
         self
     }
 
-    /// 带上转录快照路径（`repl` 的 `history()` 读它）。
-    /// 本会话的**会话文件**（= 转录；`repl` 把它当 `PIE_TRANSCRIPT`）。`None` = 没有（临时会话）。
+    /// 带上转录快照路径（`exec` 的 `history()` 读它）。
+    /// 本会话的**会话文件**（= 转录；`exec` 把它当 `PIE_TRANSCRIPT`）。`None` = 没有（临时会话）。
     pub fn with_transcript(mut self, path: Option<PathBuf>) -> Self {
         self.transcript = path;
         self
@@ -986,9 +966,8 @@ impl Registry {
 
     /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
     ///
-    /// `repl` **不在这儿**（默认集尽量小：它是个长活解释器，不用的人不该在 schema 里付这份预算）。
-    /// 要它得**显式点名**：`--tools read,edit,writ,bash,repl` / `p.tools("repl")`，
-    /// 或自己 `Registry::empty(..).with_tool::<repl::Repl>("repl")`。
+    /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
+    /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
     pub fn new(defaults: HashMap<String, toml::Table>) -> Self {
         Self::empty(defaults)
             .with_tool::<Read>("read")
@@ -1147,7 +1126,7 @@ impl std::fmt::Debug for ToolHandle {
 }
 
 /// 工具调用的一行摘要：从参数 JSON 里抠出最有信息量的那个字段（`read`/`writ`/`edit` 取
-/// `path`、`bash` 取 `command`、`repl` 取 `code`）。
+/// `path`、`bash` 取 `command`、`exec` 取 `code`）。
 ///
 /// 只有这三个键可达 —— 内置工具的字符串参数就 `path` / `command` / `code` / `content` /
 /// `edits`（`content` 是正文、`edits` 是数组，都不适合当摘要），没有哪些工具用 `file_path` /
@@ -1201,7 +1180,7 @@ pub fn valid_tool_name(name: &str) -> bool {
 /// 按 `--tools` 说明裁剪**已注册的工具集**（无 spec / 空串 → 原样全量）。
 ///
 /// 解析优先级：内置工具名 > 动态工具名（bin tool / wasm 扩展贡献的）> shell 子命令。
-///   - 名字 ∈ 内置（read/edit/writ/bash/repl）→ 启用该工具；
+///   - 名字 ∈ 内置（read/edit/writ/bash/exec）→ 启用该工具；
 ///   - 名字 ∈ `registry` 里动态注册的工具 → 启用它；
 ///   - 其他名字 → 收集成 shell 允许的子命令白名单，并隐式启用**受限 shell**；
 ///   - 未显式列 shell 且没有任何非内置名 → shell 工具禁用。
@@ -1215,8 +1194,8 @@ pub fn valid_tool_name(name: &str) -> bool {
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
 /// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
-///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `repl`**）
-///   + 动态工具；想要 `repl` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,repl"`。
+///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）
+///   + 动态工具；想要 `exec` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,exec"`。
 ///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
 ///
 /// **`hub` 一组（`board` / `task`）默认不装**（不是每个会话都要协作能力）：
@@ -1236,7 +1215,7 @@ fn with_extra_tool(reg: Registry, name: &str) -> Registry {
 }
 
 pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
-    const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "repl"];
+    const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "exec"];
     /// **可选组**（不进默认集）：hub 两件；`--tools "hub"` 整组装上。
     const EXTRAS: [&str; 2] = ["board", "task"];
 
@@ -1322,12 +1301,12 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     }
 
     // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `core`）。
-    // ⚠ 但全量（`registry`）默认**不含 `repl`**：列了 repl 就不能短路，得走下面重建把它装回去。
+    // ⚠ 但全量（`registry`）默认**不含 `exec`**：列了 exec 就不能短路，得走下面重建把它装回去。
     if allow_cmds.is_empty()
         && enabled_plugins.is_empty()
         && enabled_extras.is_empty()
         && enabled.len() == BUILTINS.len()
-        && !enabled.contains(&"repl")
+        && !enabled.contains(&"exec")
     {
         return registry;
     }
@@ -1359,17 +1338,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
             "read" => reg.with_tool::<Read>("read"),
             "edit" => reg.with_tool::<Edit>("edit"),
             "writ" => reg.with_tool::<Writ>("writ"),
-            #[cfg(feature = "repl")]
-            "repl" => reg.with_tool::<crate::repl::Repl>("repl"),
-            // 没编 `repl` 的构建：**明确告警**而不是静默少一个工具 ——
-            // `--tools repl` 看着像生效了才是最坏的结果。
-            #[cfg(not(feature = "repl"))]
-            "repl" => {
-                crate::log::warn(
-                    "[tools] 这个构建没开 `repl` feature（`--features repl`），已忽略 `repl`",
-                );
-                reg
-            }
+            "exec" => reg.with_tool::<crate::exec::Exec>("exec"),
             _ => reg.with_tool::<Bash>("bash"),
         };
     }
@@ -2740,7 +2709,7 @@ mod tests {
 
     /// 默认内置工具的注册名与顺序（`writ` / `bash` 是用户点名改的名，别再改回去）。
     ///
-    /// `repl` **不在默认集里**（默认只装四件）：要它得在 `--tools` 名单里点名。
+    /// `exec` **不在默认集里**（默认只装四件）：要它得在 `--tools` 名单里点名。
     #[test]
     fn builtin_tool_names() {
         assert_eq!(builtin().names(), vec!["read", "edit", "writ", "bash"]);
@@ -2842,7 +2811,7 @@ mod tests {
 
     #[test]
     fn tools_from_spec_selects_and_restricts() {
-        // 无 spec → 默认全量（四件；`repl` 不在默认集里）
+        // 无 spec → 默认全量（四件；`exec` 不在默认集里）
         let all = tools_from_spec(None, builtin());
         let mut names = all.names();
         names.sort();
@@ -2892,29 +2861,15 @@ mod tests {
             "core,board = 全量 + board"
         );
 
-        // 五个全列（含 repl）→ **不能短路回全量**（全量没有 repl），得走重建把它装回去。
-        // ⚠ 只在编了 `repl` feature 的构建里断言：没编时 `--tools repl` 是「告警 + 忽略」。
-        #[cfg(feature = "repl")]
-        {
-            let reg = tools_from_spec(Some("read,edit,writ,bash,repl"), builtin());
-            assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "repl"]);
+        // 五个全列（含 exec）→ **不能短路回全量**（全量没有 exec），得走重建把它装回去。
+        let reg = tools_from_spec(Some("read,edit,writ,bash,exec"), builtin());
+        assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "exec"]);
 
-            // 只点名 repl → 也能装上（默认集里没有它）
-            let reg = tools_from_spec(Some("repl"), builtin());
-            assert_eq!(reg.names(), vec!["repl"]);
-        }
-        // 没编 repl：点名它 = 告警 + 忽略（不静默变成受限 bash 白名单）
-        #[cfg(not(feature = "repl"))]
-        {
-            let reg = tools_from_spec(Some("repl"), builtin());
-            assert!(
-                reg.names().is_empty(),
-                "没编 repl 就该一个工具也不给: {:?}",
-                reg.names()
-            );
-        }
+        // 只点名 exec → 也能装上（默认集里没有它）
+        let reg = tools_from_spec(Some("exec"), builtin());
+        assert_eq!(reg.names(), vec!["exec"]);
 
-        // 只列老四件 → 不给 repl（没列就不给）
+        // 只列老四件 → 不给 exec（没列就不给）
         let reg = tools_from_spec(Some("read,edit,writ,bash"), builtin());
         assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash"]);
 

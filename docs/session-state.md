@@ -37,7 +37,7 @@
 │       ├── meta.json                   # 会话核心元数据（见 §3）
 │       ├── messages.jsonl              # 纯消息，一行一条（不再有 __meta__ 首行）
 │       ├── state/                      # 会话级持久状态（见 §4）
-│       │   ├── images.json             #   图片上传缓存 / 画布索引（ImageStore）
+│       │   ├── images.json             #   图片上传缓存（ImageStore）
 │       │   └── repl_blocks.json        #   解释器代码块日志
 │       ├── context/                    # 压缩原文 <prefix>-<hash>（内容寻址，会话内去重）
 │       ├── windows/                    # /clear 归档 window-<hash>（内容寻址）
@@ -48,7 +48,7 @@
 ├── files/                              # 图片副本（**全局**，内容寻址 img-<hash><ext>）
 ├── extensions/                         # 工具 / 扩展（混装，按 artifact 分派；pie setup 建）
 ├── state/<tool>/                       # 进程级 / 工具级缓存（shplugin 的 PIE_STATE_DIR，不变）
-└── envs/base/                          # 只有 `--features repl` 的构建才有（pie setup 用 uv 建）
+└── envs/base/                          # `exec` 用的 Python 环境（pie setup 用 uv 建；建不成就告警）
 ```
 
 | 目录 | 作用域 | 谁回收 |
@@ -162,8 +162,8 @@ pub trait Persisted {
 `read` 那条路写全量（`file_id`/`base_url`/`key_fp`/`expires_at`/…）、`repl` 那条路只补
 `local`/`src`/`calls`。
 
-**它的本质**：本会话的**图片上传缓存 + 画布/运维索引**，**不是历史**（消息里的 `file` 块自带
-`file_id`，所以整表丢了历史照常可用，最坏是重传 + 画布没图）。
+**它的本质**：本会话的**图片上传缓存**，**不是历史**（消息里的 `file` 块自带
+`file_id`，所以整表丢了历史照常可用，最坏是重传）。
 
 真消费者（逐字段 grep 过）：
 
@@ -171,7 +171,7 @@ pub trait Persisted {
 |---|---|---|
 | `file_id` + `base_url` + `key_fp` + `expires_at` | `entry_is_usable` → `ensure_image_file` | 上传缓存（服务端**不**去重，同一张图传两次得两个 id） |
 | `file_id` | `invalidate_file`（`downgrade_file_blocks` 调） | 400 之后标失效，同图重传 |
-| `calls` + `local` | **`tui::repl::Repl::from_messages`** | `-r` 后把 repl 出的图配回那次调用（画布回放的唯一线索） |
+| `calls` + `local` | （2026-12-09 起无人消费） | 原本给画布回放用；画布已删，只为旧会话兼容 |
 | `file_id` | `file_id_index` → `files list` | 标注「哪个会话记的」 |
 | `size`/`mime`/`src`/`expires_at` | `files list` | 展示 |
 

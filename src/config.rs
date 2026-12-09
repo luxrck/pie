@@ -89,7 +89,7 @@ pub fn home_dir() -> PathBuf {
 /// 展开路径开头的 `~` / `~/…` → `$HOME`（其余原样）。
 ///
 /// `Command::new` / `PathBuf` 都不认 `~`，而配置里写 `~/.pie/plugins` 是最自然的写法 ——
-/// `repl` 的解释器路径与 `[python]` 段都走这里（**不是 shell，不做变量展开**）。
+/// `exec` 的解释器路径与 `[python]` 段都走这里（**不是 shell，不做变量展开**）。
 pub fn expand_tilde(path: &str) -> String {
     if path == "~" || path.starts_with("~/") {
         return format!("{}{}", home_dir().to_string_lossy(), &path[1..]);
@@ -274,7 +274,7 @@ impl Storage {
         self.root.join("envs")
     }
 
-    /// 默认 Python 环境：`<root>/envs/base`（`repl` 与 Python 工具共用同一个）。
+    /// 默认 Python 环境：`<root>/envs/base`（`exec` 与 Python 工具共用同一个）。
     pub fn base_env(&self) -> PathBuf {
         self.envs().join("base")
     }
@@ -480,7 +480,7 @@ impl Storage {
 
     // ---------------------------------------------------------------- 缺省件（`pie setup`）
     //
-    // 三样都在这一层：默认配置文件、全局记忆种子、`envs/base`（`repl` 与 Python 工具共用的解释器）。
+    // 三样都在这一层：默认配置文件、全局记忆种子、`envs/base`（`exec` 与 Python 工具共用的解释器）。
     // 落点全由 `self.root` 定（= [`pie_dir`] 的搜索结果：`PIE_HOME` → `<cwd>/.pie` → `~/.pie`），
     // 只有配置文件还能被 `-c` / `PIE_CONFIG_FILE` 改到别处 —— 打印归 CLI，落点与成败在这儿。
 
@@ -601,18 +601,13 @@ impl Storage {
     /// 确保默认 Python 环境 `envs/base` 可用（`pie setup` 调）：没有 uv 或建不成就**回一句告警文案**
     /// （`Err`），setup 不该因此失败。
     ///
-    /// ⚠ **只有 `repl` feature 才需要它**（2026-12 起）：Python 工具那条路已随 `pyplugin` 退役，
-    /// bin / wasm 工具都是自带运行时的可执行文件或组件 —— 默认构建里 Python 唯一消费者就是 `repl`。
-    /// 所以没开 feature 时这一项直接跳过，一个 venv 都不建（别为一个没编进来的功能装 3 个包）。
+    /// 消费者只有 `exec` 工具（2026-12-09 起它是**基础能力**，不再有 feature 门）：bin / wasm 工具都是
+    /// 自带运行时的可执行文件或组件，Python 唯一消费者就是它。
     ///
     /// 幂等：venv 已在就不建；默认那三样（`IPython` / `httpx2` / `matplotlib`）都在就不装
     /// （用户自己的依赖自己 `uv pip install --python <环境>/bin/python …` 装进这个环境）。
-    #[cfg(feature = "repl")]
     pub fn ensure_base_env(&self) -> Result<String, String> {
-        // 默认依赖只这三样，缺哪样装哪样（**都是 `repl` 用的**：Python 工具那条路已随 pyplugin 退役）：
-        //   IPython    —— `repl` 跑的就是它（系统 python3 通常没有）；
-        //   httpx2     —— repl 里 import 就用得上（httpx 已停维护，那是它在新环境里的包名）；
-        //   matplotlib —— `repl` 里画的 figure 能随结果回传、界面直接显示。
+        // 默认依赖只这三样，缺哪样装哪样（**都是 `exec` 用的**：Python 工具那条路已随 pyplugin 退役）：
         const PACKAGES: [(&str, &str); 3] = [
             ("IPython", "ipython"),
             ("httpx2", "httpx2"),
@@ -685,7 +680,7 @@ impl Storage {
             .map_err(|e| format!("跑 `uv pip install` 失败: {e}"))?;
         if !out.status.success() {
             return Err(format!(
-                "{label} {}，但装 {} 失败（`repl` / Python 工具要它们）：{}\n  自己补：uv pip install --python {} {}",
+                "{label} {}，但装 {} 失败（`exec` / Python 工具要它们）：{}\n  自己补：uv pip install --python {} {}",
                 self.base_env().display(),
                 missing.join(" / "),
                 String::from_utf8_lossy(&out.stderr).trim(),
@@ -698,13 +693,6 @@ impl Storage {
             missing.join(" / "),
             self.base_env().display()
         ))
-    }
-
-    /// 没开 `repl`：Python 环境这一项**整个跳过**（见上面那条注释）。
-    #[cfg(not(feature = "repl"))]
-    pub fn ensure_base_env(&self) -> Result<String, String> {
-        Err("这个构建没开 `repl` feature，不需要 Python 环境（要就 `cargo install --features repl`）"
-            .to_string())
     }
 
     /// `pie setup`：把数据根（[`pie_dir`] 的搜索结果）下缺的默认件补齐 —— 默认配置文件、
@@ -751,10 +739,7 @@ impl Storage {
             self.files(),
             self.extensions(),
         ];
-        // 用 `cfg!` 而不是 `#[cfg]`：没有 `repl` 的构建里那句 `push` 仍存在，所以 `mut` 不算多余。
-        if cfg!(feature = "repl") {
-            want.push(self.envs());
-        }
+        want.push(self.envs());
         want.into_iter()
             .map(|path| {
                 let created = !path.exists();
@@ -795,7 +780,7 @@ pub struct SetupReport {
     pub config_file: Result<(PathBuf, bool), ConfigError>,
     /// 全局记忆种子 `(路径, 是否新建)`。
     pub memory: std::io::Result<(PathBuf, bool)>,
-    /// `envs/base` 的一句话结果（`Err` 只告警：`repl` / Python 工具没得用，不算 setup 失败）。
+    /// `envs/base` 的一句话结果（`Err` 只告警：`exec` / Python 工具没得用，不算 setup 失败）。
     pub python_env: Result<String, String>,
 }
 
@@ -833,7 +818,7 @@ pub fn finish_hash(hasher: Hasher) -> String {
 /// `file-<hash>` / `<前缀>-<hash>` / `chat-<YYYYMMDD-HHMMSS>_<微秒>`（扩展名不算）。
 ///
 /// ⚠ 别拿它当 [`hash_of`] 用：主干是整个 id（带 `file-` 那截前缀），`hash_of` 才只取 hash 段。
-/// 消费方：图片副本的 id（`session.rs`，与 `Session.files` / `state.repl.images` 的键同形）、
+/// 消费方：图片副本的 id（`session.rs`，与 `Session.files` 的键同形）、
 /// 会话列表的 id（`cli.rs`）。
 pub fn name_of(path: &Path) -> String {
     path.file_stem()
@@ -1233,13 +1218,13 @@ impl Default for CompactionConfig {
     }
 }
 
-/// `[python]` 段：Python 相关的东西放一处 —— `interpreter` 给 `repl`（`_python` 的默认值）。
-/// 以前 Python 工具宿主也共用它，插件退役后只剩 `repl` 一个消费者。
+/// `[python]` 段：Python 相关的东西放一处 —— `interpreter` 给 `exec`（`_python` 的默认值）。
+/// 以前 Python 工具宿主也共用它，插件退役后只剩 `exec` 一个消费者。
 #[derive(Deserialize, Clone, Debug, Default, Serialize)]
 #[serde(default)]
 pub struct PythonConfig {
     /// 解释器路径/命令（缺省：各消费者自己的默认 —— `python3`，Windows `python`）。
-    /// 现在只有 `repl` 用它（插件宿主已随 pyplugin 退役）。
+    /// 现在只有 `exec` 用它（插件宿主已随 pyplugin 退役）。
     pub interpreter: Option<String>,
 }
 
@@ -1489,7 +1474,7 @@ pub struct Config {
     pub theme: String,
     /// 按工具名设默认私有参数（下划线开头，不进 schema）。
     pub tools: HashMap<String, toml::Value>,
-    /// `[python]`：解释器（现在只有 `repl` 用它）。
+    /// `[python]`：解释器（现在只有 `exec` 用它）。
     pub python: PythonConfig,
     pub tui: TuiConfig,
     /// `[files]`：Files API（图片 + 文档上传）的全部配置。
@@ -1819,10 +1804,10 @@ impl Config {
             .or_insert(toml::Value::Integer(DOC_PARSE_MAX));
         read.entry("_max_data_bytes".to_string())
             .or_insert(toml::Value::Integer(DOC_DATA_MAX));
-        // `[python] interpreter`（没显式写就用 `envs/base`）→ `repl` 的 `_python` 默认值。
-        // 用户在 `[tools.repl] _python` 里显式写了就听用户的。
+        // `[python] interpreter`（没显式写就用 `envs/base`）→ `exec` 的 `_python` 默认值。
+        // 用户在 `[tools.exec] _python` 里显式写了就听用户的。
         if let Some(interpreter) = self.python_interpreter() {
-            out.entry("repl".to_string())
+            out.entry("exec".to_string())
                 .or_default()
                 .entry("_python".to_string())
                 .or_insert(toml::Value::String(interpreter));
@@ -1838,7 +1823,7 @@ impl Config {
     /// 解释器解析顺序：显式 `[python] interpreter` → `envs/base`（**存在才算**，`pie setup` 建的）
     /// → `None`（= 各消费者自己的默认：`python3` / Windows `python`）。
     ///
-    /// `repl` 的 `_python` 取它（见 [`Self::tool_defaults`]）。
+    /// `exec` 的 `_python` 取它（见 [`Self::tool_defaults`]）。
     pub fn python_interpreter(&self) -> Option<String> {
         if let Some(explicit) = &self.python.interpreter {
             return Some(explicit.clone());
@@ -3263,7 +3248,7 @@ lean = true
     }
 
     /// 解释器解析：显式 `[python] interpreter` > `envs/base`（**存在才算**）> `None`。
-    /// 后者是「`pie setup` 建了环境，`repl` 自动就用它」的那条线。
+    /// 后者是「`pie setup` 建了环境，`exec` 自动就用它」的那条线。
     #[test]
     fn python_interpreter_resolution_prefers_explicit_then_base_env() {
         let config: Config = toml::from_str("[python]\ninterpreter = \"/x/python3\"").unwrap();
@@ -3289,7 +3274,7 @@ lean = true
         let repl_python = |config: &Config| {
             config
                 .tool_defaults()
-                .get("repl")
+                .get("exec")
                 .and_then(|t| t.get("_python"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
@@ -3306,7 +3291,7 @@ lean = true
         assert_eq!(
             repl_python(&config),
             Some(base),
-            "repl 的 `_python` 默认要跟解释器解析同一条（一处配置、两处消费）"
+            "exec 的 `_python` 默认要跟解释器解析同一条（一处配置、两处消费）"
         );
 
         // 显式配置最高优先
@@ -3319,7 +3304,7 @@ lean = true
         table.insert("_python".to_string(), toml::Value::String("python3".into()));
         config
             .tools
-            .insert("repl".to_string(), toml::Value::Table(table));
+            .insert("exec".to_string(), toml::Value::Table(table));
         assert_eq!(repl_python(&config), Some("python3".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3456,9 +3441,9 @@ lean = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `pie setup` 建目录 + **默认构建不碰 Python**（`repl` 关掉时连 uv 都不该找）。
+    /// `pie setup` 建目录 + 拿 Python 环境（`exec` 要用；建不成就告警，不算失败）。
     #[test]
-    fn setup_creates_dirs_and_skips_python_without_repl() {
+    fn setup_creates_dirs_and_tries_python_env() {
         let dir = std::env::temp_dir().join(format!("pie-setup-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
@@ -3486,19 +3471,11 @@ lean = true
             again.dirs
         );
 
-        // Python 环境：跟着 feature 走
-        #[cfg(not(feature = "repl"))]
-        {
-            assert!(
-                report.python_env.is_err(),
-                "没开 `repl` 就不该建 venv：{:?}",
-                report.python_env
-            );
-            assert!(
-                !storage.envs().exists(),
-                "连 `envs/` 都不该出现：{}",
-                storage.envs().display()
-            );
+        // Python 环境：`exec` 是基础能力 → 会去建（CI / 无 uv 机器上拿 Err 也是合法结果，`setup` 仍算成功）。
+        // 这里只钉一条：不管成功失败，它必须有个结论（`Err` 带告警文案），不能静默。
+        match &report.python_env {
+            Ok(msg) => assert!(!msg.is_empty(), "成功时该有一句结果：{msg}"),
+            Err(msg) => assert!(!msg.is_empty(), "失败时该有一句告警：{msg}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

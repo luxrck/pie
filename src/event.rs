@@ -48,8 +48,6 @@ pub enum TurnEvent {
         /// 工具的输出正文（**原样**，不截断）——线上键名就是 `text`（与绑定那套 dict 一致）。
         text: String,
         arguments: String,
-        /// 工具产出的**图像**（本地文件路径）——只给界面用（模型看不到）。
-        images: Vec<PathBuf>,
         /// 这次调用的**结局**（界面据此画 ✓/✗/⏹/⏱；正文里不再带 `[exit=…]` 之类的头）。
         status: Status,
     },
@@ -844,7 +842,6 @@ mod tests {
                 name: "read".into(),
                 text: "ok".into(),
                 arguments: "{}".into(),
-                images: Vec::new(),
                 status: Status::Success,
             }),
             Event::Turn(TurnEvent::Message {

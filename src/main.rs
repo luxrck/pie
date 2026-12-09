@@ -1,4 +1,4 @@
-//! pie —— 极简 agent harness（YOLO，内置 read / edit / writ / bash / repl）的 CLI 入口。
+//! pie —— 极简 agent harness（YOLO，内置 read / edit / writ / bash / exec）的 CLI 入口。
 //!
 //! 这里只做参数解析与分发：一次性（子 agent）/ 会话 / TUI 三种形态，外加 `sessions` /
 //! `context` / `files` / `setup` 维护类子命令。核心逻辑都在 `pie` 库（见 `src/lib.rs`）。
@@ -112,7 +112,7 @@ struct Cli {
     models: bool,
 
     /// 限制可用工具（逗号分隔）。组名：`core` = 核心四件 + 动态工具，`hub` = 协作两件（board/task；递话用 `task send`，原来的 `mail` 已并入）；
-    /// 其余内置名（read/edit/writ/bash/repl）逐个启用，插件工具名启用它，其余名字当 shell 子命令白名单
+    /// 其余内置名（read/edit/writ/bash/exec）逐个启用，插件工具名启用它，其余名字当 shell 子命令白名单
     /// （如 `--tools read,ls,grep` = read + 只允许 ls/grep 的受限 bash）
     #[arg(long)]
     tools: Option<String>,
@@ -625,13 +625,10 @@ fn setup_main(storage: &config::Storage, explicit_config: Option<&Path>, global:
         );
         code = 1;
     }
-    // 默认 Python 环境（`repl` 与 Python 工具共用）：`uv` 建的 `envs/base`。建不成**不算 setup
-    // 失败**——只是 `repl` / Python 工具没得用，告警一句就行。⚠ 没开 `repl` 的构建里这个 `Err`
-    // 是正常情形（压根不需要 Python）→ 不吭声，否则每次都冒一句「跳过」。
-    if cfg!(feature = "repl") {
-        if let Err(msg) = &report.python_env {
-            eprintln!("Python 环境  {msg}");
-        }
+    // 默认 Python 环境：`uv` 建的 `envs/base`（`exec` 工具用它）。建不成**不算 setup 失败**
+    // ——只是 `exec` 没得用，告警一句就行。
+    if let Err(msg) = &report.python_env {
+        eprintln!("Python 环境  {msg}");
     }
     code
 }

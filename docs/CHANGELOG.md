@@ -2,6 +2,35 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（TUI：删掉 REPL 画布；`repl` 工具改名 `exec`、升为基础能力）
+
+起因：画布为了“在界面上看一眼 matplotlib 的图”，把一套 UI 概念漏进了三层——
+（driver 抓 PNG → `Attachment::Canvas`（**只给界面，模型看不到**）→ `Session` 把 `call_id → 路径`
+记进工具 state → TUI 画布按滚动位置挑一张 → `ratatui-image` 编码 + 浮层 + 滚轮缩放 → `-r` 靠
+`canvas_images` 认回来）。代价是两个问题：
+
+1. **观察结果分叉**：模型读 `stdout`，人看图。图上才有的信息（分布/热力图/曲线）对 agent 是**瞎的**；
+2. **约 320 行只为看图**：`src/tui/repl.rs`（1089 行）/ `pick_terminal_protocol`（45）/
+   `app.rs` 里的 5 处 `Tab::Repl` 特判 / `ratatui-image` 依赖 / `state.*.images` 通道。
+
+现在全删了：
+
+- **图存盘，路径写进结果正文**（`（图 1 已存盘：<path>）`）：模型可以 `read` 它、人也能直接打开、
+  `pie files list` 也认——**一份结果，两边都看得到**。
+- 画布相关全消失：`src/tui/repl.rs`、`tui::Tab` 枚举（`Chat` 已经等于“注册表无 active”）、
+  `App.tab` / `App.repl` 字段、`draw_repl_canvas`、`/repl` 命令、`hint_text` 的 `tab` 参数、
+  `Attachment::Canvas`、`TurnEvent::ToolResult.images`、`state.rs::record_canvas` / `canvas_images`、
+  `pick_terminal_protocol`、`ratatui-image` 依赖。
+- **工具改名 `repl` → `exec`**（模块 `src/repl/` → `src/exec/`），`repl` cargo feature **删除**：
+  它成了基础能力（默认构建就编），`--tools` 里用 `exec` 点名、配置段 `[tools.exec]`。
+  默认工具集仍不含它（长活解释器，不该让不用的人在 schema 里付费）——`--tools core,exec`。
+- `pie setup` 的 Python 环境（`envs/base`）不再跟 feature 走：总是会试建（没 `uv` 就告警，不算失败）。
+- 画布原有的「能滚/能拖选」没了没关系：`exec` 的结果就是一条普通工具行，走 `Transcript`。
+
+验证：`cargo test --lib` **659 全绿**（画布相关 4 条用例删除；`exec` 的 20 条用例现在**总是**跑，
+不再被 feature 门控）；`--features wasm` 可编；真 TUI 冒烟（`--tools core,exec`）正常。
+画的图用例改成钉“路径写进正文”。
+
 ## 2026-12-09（TUI：正文区收成**两块东西** —— `Transcript` + `Tab`）
 
 以前注册表里挂着**两种**视图类型（`TailTab` / `LinesTab`），各带一套 trait 默认方法、各靠

@@ -1,13 +1,13 @@
-//! `repl` 工具：一个**会话内持久**的 IPython —— 调用它就像往一个交互式 IPython 里敲代码，
+//! `exec` 工具：一个**会话内持久**的 Python 解释器 —— 调用它就像往一个交互式 IPython 里敲代码，
 //! 变量 / import / 定义跨调用保留。
 //!
 //! 与其它内置工具的唯一区别是有**会话级状态**（那个 Python 子进程）：状态挂在 `Session` 上的
 //! `state::SessionState` 槽里，本模块只管「取槽 → 懒启动 → 通信」。
 //!
 //! 进程 / 并发模型：
-//!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`host`]（`repl/host.rs`）
+//!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`host`]（`exec/host.rs`）
 //!     （一行一条 JSON、`id` 配对、读线程不受取消影响）；
-//!   - 同一会话内的 `repl` 调用用 `tokio::sync::Mutex` 串行化（状态共享，不能并发跑）；
+//!   - 同一会话内的 `exec` 调用用 `tokio::sync::Mutex` 串行化（状态共享，不能并发跑）；
 //!   - 取消 / 超时：给**子进程组**发 `SIGINT`（保状态），超时路径再等 [`INTERRUPT_GRACE`]
 //!     看它能不能自己停下来，停不住才 `SIGKILL`（丢状态，下次调用重启）。
 //!
@@ -26,7 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use self::host::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::cancel::{CANCEL_TEXT, SIGINT};
 use crate::tools::{
-    Attachment, Ctx, Header, Limits, Status, Tool, ToolBody, ToolError, ToolOutput, ToolResult,
+    Ctx, Header, Limits, Status, Tool, ToolBody, ToolError, ToolOutput, ToolResult,
 };
 
 /// 驱动脚本正文（编译期嵌入；它自己用 IPython 的 `InteractiveShell`）。
@@ -42,13 +42,13 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 // `[解释器]` 头区那行与 `history()` 的来龙去脉见 AGENTS.md。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会随结果回传、在界面上直接显示 —— 画图只能用 repl；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n结果头区总有一行 `[解释器] …`（当前有哪些名字 + 本次新增）：写代码前以它为准，别按记忆猜；要逐条转录与输出，调 `history()`。"
+    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n结果头区总有一行 `[解释器] …`（当前有哪些名字 + 本次新增）：写代码前以它为准，别按记忆猜；要逐条转录与输出，调 `history()`。"
 )]
-pub struct Repl {
+pub struct Exec {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
     pub code: String,
     /// 超时秒数（可选；缺省 [`crate::tools::DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）。
-    /// `[tools.repl] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
+    /// `[tools.exec] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
     pub timeout_seconds: Option<i64>,
     /// 私有参数：解释器（缺省 `[python] interpreter`，没配则 `python3` / Windows `python`；
     /// IPython 装在别的 venv 就指过去；开头的 `~` 会展开成 $HOME）
@@ -69,7 +69,7 @@ pub struct Repl {
 /// 传输/进程生命周期全交给 [`host`]；这里只留「本会话那个宿主句柄」
 /// + 一把串行锁（解释器状态共享，同一会话的 `repl` 调用不能并发跑）。
 #[derive(Default)]
-struct ReplSession {
+struct ExecSession {
     host: AsyncMutex<Option<Arc<PyHost>>>,
 }
 
@@ -105,7 +105,7 @@ struct Namespace {
     defined: Vec<String>,
 }
 
-impl Tool for Repl {
+impl Tool for Exec {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             code,
@@ -123,7 +123,7 @@ impl Tool for Repl {
         let python =
             crate::config::expand_tilde(&_python.unwrap_or_else(|| DEFAULT_PYTHON.to_string()));
         let mut spec = Spec::new(
-            "repl",
+            "exec",
             &python,
             &_driver.unwrap_or_else(|| DRIVER.to_string()),
         );
@@ -143,7 +143,7 @@ impl Tool for Repl {
         };
 
         // 取本会话的 REPL 槽；锁住整段交互（同一会话的 repl 调用串行）。
-        let session = ctx.state.get_or_init(ReplSession::default);
+        let session = ctx.state.get_or_init(ExecSession::default);
         let mut guard = session.host.lock().await;
 
         // 启动 / 断线重启；最多试两次（第一次失败多半是子进程刚自己退了）。
@@ -171,13 +171,13 @@ impl Tool for Repl {
             {
                 Ok(Outcome::Reply(value)) => match serde_json::from_value::<Reply>(value) {
                     Ok(reply) => return Ok(format_reply(reply, &ctx, _max_lines, _max_bytes)),
-                    Err(e) => last = Some(format!("[repl] 解释器返回了非法 JSON: {e}")),
+                    Err(e) => last = Some(format!("[exec] 解释器返回了非法 JSON: {e}")),
                 },
                 Ok(Outcome::Cancelled) => return Ok(ToolOutput::text(CANCEL_TEXT)),
                 Ok(Outcome::TimedOut) => {
                     // 宽限期内没停住 → 已杀进程组；下次调用会重启（状态丢失）。
                     return Ok(ToolOutput::text(format!(
-                        "[repl] 执行超过 {}s 仍未停下，解释器已重启（之前的变量丢失）",
+                        "[exec] 执行超过 {}s 仍未停下，解释器已重启（之前的变量丢失）",
                         crate::tools::effective_timeout(timeout_seconds, None)
                             .map_or(0, |d| d.as_secs())
                     )));
@@ -187,7 +187,7 @@ impl Tool for Repl {
             *guard = None; // 下一轮重起
         }
         Err(ToolError(
-            last.unwrap_or_else(|| "[repl] 解释器不可用".to_string()),
+            last.unwrap_or_else(|| "[exec] 解释器不可用".to_string()),
         ))
     }
 }
@@ -199,31 +199,24 @@ fn format_reply(
     max_lines: Option<i64>,
     max_bytes: Option<i64>,
 ) -> ToolOutput {
-    // 图像附件：driver 出的是**临时** PNG（一小时后它自己会清），这里转存进内容寻址的本地副本
-    // 目录（`files/file-<hash>.png`）——副本落在那儿才能被 `-r` 的画布、`pie files list` 认出来
-    // （见 `Session::settle_output`：它把 `call_id → 路径` 记进 `tool:repl` 的 `data.tools.repl.images`）。
-    // 读不到字节的（已被删掉的临时图）直接跳过。
-    // 去向是 `Canvas`：**只给界面**（TUI 画布），模型看不到——模型自己知道它画了什么。
-    let attachments: Vec<Attachment> = reply
-        .images
-        .iter()
-        .filter_map(|s| std::fs::read(s).ok())
-        .filter_map(|data| {
-            match ctx.storage.store(
-                ctx.session_dir.as_deref(),
-                crate::config::StoreType::Blob {
-                    data: &data,
-                    ext: ".png",
-                },
-            ) {
-                Ok(path) => Some(Attachment::Canvas { path }),
-                Err(e) => {
-                    crate::log::warn(format!("repl 图副本写入失败: {e}"));
-                    None
-                }
-            }
-        })
-        .collect();
+    // 图：driver 出的是**临时** PNG（一小时后自清）→ 转存进内容寻址副本（`files/file-<hash>.png`，
+    // `pie files list` 也认得）→ 把**路径写进正文**。模型和人都看同一份结果（要就把路径 `read` 进来）。
+    let mut figures: Vec<String> = Vec::new();
+    for src in &reply.images {
+        let Ok(data) = std::fs::read(src) else {
+            continue;
+        };
+        match ctx.storage.store(
+            ctx.session_dir.as_deref(),
+            crate::config::StoreType::Blob {
+                data: &data,
+                ext: ".png",
+            },
+        ) {
+            Ok(path) => figures.push(path.display().to_string()),
+            Err(e) => crate::log::warn(format!("exec 图副本写入失败: {e}")),
+        }
+    }
     let reply_errored = reply.error.is_some();
     let mut body = String::new();
     for part in [
@@ -240,6 +233,13 @@ fn format_reply(
         body.push_str(part);
     }
 
+    for (i, path) in figures.iter().enumerate() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!("（图 {} 已存盘：{path}）", i + 1));
+    }
+
     // 单元格输出一旦被消费就没了（不可再生）→ 超限把**全文**落盘、正文只留头段预览
     // （截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；落盘前缀取 `ctx.name`）。
     ToolOutput {
@@ -252,7 +252,7 @@ fn format_reply(
                 bytes: max_bytes,
             },
         ),
-        attachments,
+        attachments: Vec::new(),
         // 代码抛异常（driver 给了 traceback）= 这次调用失败，界面标 ✗
         status: if reply_errored {
             Status::Failed
@@ -262,7 +262,7 @@ fn format_reply(
     }
 }
 
-/// 输出头区：解释器状态（`repl` = 变量数，`defined` = 名字，`new` = 本次新增）。
+/// 输出头区：解释器状态（`exec` = 变量数，`defined` = 名字，`new` = 本次新增）。
 ///
 /// 为什么每次调用都报（包括“空”）：模型看不到解释器内部，压缩之后它连自己写过的代码块都没了
 /// —— “里面有什么”得由每次执行自己带回来，而不能靠模型另发一次询问（白搭一次往返）。
@@ -273,7 +273,7 @@ fn headers(reply: &Reply) -> Header {
         return Header::new(); // driver 没上报（假驱动）—— 别凭空说“空”
     };
     let mut headers = Header::new();
-    headers.push(("repl".into(), json!(state.total)));
+    headers.push(("exec".into(), json!(state.total)));
     if state.total > 0 {
         let mut names = state.names.join(", ");
         if state.total > state.names.len() {
@@ -372,16 +372,17 @@ while True:
     }
 
     fn registry() -> Registry {
-        Registry::empty(HashMap::new()).with_tool::<Repl>("repl")
+        Registry::empty(HashMap::new()).with_tool::<Exec>("exec")
     }
 
     fn ctx_at(tmp: &Path) -> Ctx {
         Ctx {
             cancel: None,
             storage: Storage::at(tmp.to_path_buf()),
+            config: None,
             transcript: None,
             state: Arc::new(crate::state::SessionState::default()),
-            name: "repl".to_string(),
+            name: "exec".to_string(),
             session_dir: Some(tmp.join("session")),
             session: crate::tools::SessionView::default(),
             actions: None,
@@ -393,7 +394,7 @@ while True:
 
     async fn run_code(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
         let args = json!({"code": code, "_python": py, "_driver": FAKE});
-        reg.dispatch("repl", &args, ctx.clone()).await.unwrap()
+        reg.dispatch("exec", &args, ctx.clone()).await.unwrap()
     }
 
     #[tokio::test]
@@ -449,7 +450,7 @@ while True:
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
         };
-        assert_eq!(get("repl"), Some(json!(3)), "{out:?}");
+        assert_eq!(get("exec"), Some(json!(3)), "{out:?}");
         assert_eq!(get("defined"), Some(json!("df, f, math")), "{out:?}");
         assert_eq!(get("new"), Some(json!("df")), "{out:?}");
         assert!(body.starts_with("line1\n"), "{out:?}");
@@ -469,12 +470,12 @@ while True:
         let args = json!({
             "code": "ns:long", "_python": py, "_driver": FAKE, "_max_lines": 2
         });
-        let out = reg.dispatch("repl", &args, ctx.clone()).await.unwrap();
+        let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         let text = out.to_text();
         assert!(text.starts_with("header! {"), "{out:?}");
         let (headers, _) = crate::header::split_header_body(&text);
         assert!(
-            headers.iter().any(|(k, _)| k == "repl"),
+            headers.iter().any(|(k, _)| k == "exec"),
             "解释器状态要在头区：{out:?}"
         );
         assert!(text.contains("\"saved\""), "指针也在头区：{out:?}");
@@ -509,7 +510,7 @@ while True:
     /// 跑**真驱动**（不传 `_driver`）——`history()` 那条路只有真解释器才有。
     async fn run_code_real(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
         let args = json!({"code": code, "_python": py});
-        reg.dispatch("repl", &args, ctx.clone()).await.unwrap()
+        reg.dispatch("exec", &args, ctx.clone()).await.unwrap()
     }
 
     /// `history()`：解释器里能拿到**本会话的完整转录**，压缩指针默认展开。
@@ -526,7 +527,7 @@ while True:
             serde_json::to_string_pretty(&json!([
                 {"role": "assistant", "content": null,
                  "tool_calls": [{"id": "c1", "type": "function", "function":
-                                 {"name": "repl", "arguments": "{\"code\": \"df = 42\"}"}}]},
+                                 {"name": "exec", "arguments": "{\"code\": \"df = 42\"}"}}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "42"}
             ]))
             .unwrap(),
@@ -597,7 +598,7 @@ while True:
         let args = json!({
             "code": "l1\nl2\nl3\nl4", "_python": py, "_driver": FAKE, "_max_lines": 2
         });
-        let out = reg.dispatch("repl", &args, ctx.clone()).await.unwrap();
+        let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         assert!(out.to_text().starts_with("header! {"), "{out:?}");
         assert!(
             out.to_text().contains("\"saved\""),
@@ -618,7 +619,7 @@ while True:
         let reg = registry();
         let ctx = ctx_at(&tempdir("nointerp"));
         let args = json!({"code": "1", "_python": "definitely-not-an-interpreter-xyz"});
-        let e = reg.dispatch("repl", &args, ctx).await.unwrap_err();
+        let e = reg.dispatch("exec", &args, ctx).await.unwrap_err();
         assert!(e.0.contains("启动解释器失败"), "{:?}", e.0);
     }
 
@@ -628,7 +629,7 @@ while True:
         let reg = registry();
         let ctx = ctx_at(&tempdir("crash"));
         let args = json!({"code": "1", "_python": py, "_driver": CRASH});
-        let e = reg.dispatch("repl", &args, ctx).await.unwrap_err();
+        let e = reg.dispatch("exec", &args, ctx).await.unwrap_err();
         assert!(e.0.contains("IPython"), "应带上子进程 stderr: {:?}", e.0);
     }
 
@@ -646,7 +647,7 @@ while True:
             c.cancel();
         });
         let args = json!({"code": "stall", "_python": py, "_driver": FAKE});
-        let out = reg.dispatch("repl", &args, ctx).await.unwrap();
+        let out = reg.dispatch("exec", &args, ctx).await.unwrap();
         assert_eq!(out.to_text(), CANCEL_TEXT);
     }
 
@@ -656,11 +657,12 @@ while True:
         let reg = registry();
         let ctx = ctx_at(&tempdir("timeout"));
         let args = json!({"code": "stall", "_python": py, "_driver": FAKE, "timeout_seconds": 1});
-        let out = reg.dispatch("repl", &args, ctx).await.unwrap();
+        let out = reg.dispatch("exec", &args, ctx).await.unwrap();
         assert!(out.to_text().contains("超过 1s"), "{out:?}");
     }
 
-    /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`（会话才留得住它）。
+    /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`，并把**路径写进正文**
+    /// （模型和人都看同一份结果；不再有“只给界面”的附件）。
     #[tokio::test]
     async fn driver_images_land_in_the_local_store() {
         let Some(py) = python3() else { return };
@@ -674,25 +676,31 @@ while True:
         let args = json!({
             "code": src.display().to_string(), "_python": py, "_driver": FAKE_IMAGES
         });
-        let out = reg.dispatch("repl", &args, ctx).await.unwrap();
-        assert_eq!(out.attachments.len(), 1, "{out:?}");
-        let crate::tools::Attachment::Canvas { path: stored } = &out.attachments[0] else {
-            panic!("repl 的图只给界面：{:?}", out.attachments[0]);
-        };
+        let out = reg.dispatch("exec", &args, ctx).await.unwrap();
+        assert!(out.attachments.is_empty(), "不再走附件：{out:?}");
+        let text = out.to_text();
+        assert!(text.contains("图 1 已存盘"), "正文里得告诉它图在哪：{text}");
+        let path = text
+            .split("图 1 已存盘：")
+            .nth(1)
+            .expect("带路径")
+            .trim_end_matches('）')
+            .trim();
+        let stored = std::path::PathBuf::from(path);
         assert_eq!(
             stored.parent().unwrap(),
             tmp.join("session").join("files"),
             "转存进会话的 files/：{stored:?}"
         );
         assert!(stored.to_string_lossy().ends_with(".png"), "{stored:?}");
-        assert_eq!(std::fs::read(stored).unwrap(), b"fake-png-bytes");
+        assert_eq!(std::fs::read(&stored).unwrap(), b"fake-png-bytes");
     }
 
     /// 对模型暴露的 schema：只有 `code`（必填）+ `timeout_seconds`，私有参数不进。
     #[test]
     fn schema_exposes_code_and_hides_private_params() {
         let spec = registry().tool_specs().remove(0);
-        assert_eq!(spec["function"]["name"], "repl");
+        assert_eq!(spec["function"]["name"], "exec");
         assert!(
             spec["function"]["description"]
                 .as_str()
@@ -725,7 +733,7 @@ while True:
         let reg = registry();
         let ctx = ctx_at(&tempdir("tilde"));
         let args = json!({"code": "1", "_python": "~/no-such-python-xyz"});
-        let e = reg.dispatch("repl", &args, ctx).await.unwrap_err();
+        let e = reg.dispatch("exec", &args, ctx).await.unwrap_err();
         assert!(
             e.0.contains(&format!("{home}/no-such-python-xyz")),
             "~ 未展开: {:?}",

@@ -31,8 +31,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/clear", "归档当前窗口，开新窗口"),
     ("/cd", "切换工作目录（/cd <路径>；数据目录跟着走）"),
-    #[cfg(feature = "repl")]
-    ("/repl", "切到 REPL 画布（看 repl 工具的 code / 输出）"),
     (
         "/tab",
         "切正文视图：无参列出、`/tab <agent-id>` 看它的轨迹、`/tab <owner>/<id>` 看扩展推的；退出用 `Esc`",

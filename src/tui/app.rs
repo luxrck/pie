@@ -50,23 +50,9 @@ use super::files;
 use super::input::Input;
 use super::palette;
 use super::pane::{self, Cell};
-#[cfg(feature = "repl")]
-use super::repl::Repl;
 use super::status::{self, Activity, Snapshot};
 use super::tabs::{Tab as TabView, Tabs, Transcript};
 use super::theme::{Palette, Status};
-
-/// 当前顶层视图（tab）。
-///
-/// `repl` feature 关着时“画布”这一档**不存在**（工具都不在，视图也就没有）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    /// 对话：消息流 + 输入框。
-    Chat,
-    /// REPL 画布：`repl` 工具的 code / 输出。
-    #[cfg(feature = "repl")]
-    Repl,
-}
 
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
@@ -304,7 +290,7 @@ pub struct App {
     info_panel_is_tasks: bool,
     /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
     view_render: bool,
-    /// 正文区的标签页（`/tab <key>`）：`repl` / `task:<id>` / `ext:<owner>:<id>`（见 `tabs`）。
+    /// 正文区的标签页（`/tab <key>`）：agent 的轨迹 / 扩展推的行（见 `tabs`）。
     /// `active == None` = 对话（“家”）。
     tabs: Tabs,
     /// **出站队列的暂存**：`/tab` 收掉视图时把它存这儿，再打开时还给它。
@@ -332,11 +318,6 @@ pub struct App {
     balance: Option<String>,
     /// 余额接口是否可用（查成功过）→ 回合结束后自动再查一次；失败过就不再每回合白试
     balance_supported: bool,
-    /// 当前顶层视图（`←` / `→` 切，`/repl` 进、`Esc` 回）。
-    tab: Tab,
-    /// REPL 画布：`repl` 工具的 code / 输出（与消息流**并行**维护一份）。
-    #[cfg(feature = "repl")]
-    repl: Repl,
     /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Session::aturn`）
     max_steps: Option<usize>,
     stream: Option<bool>,
@@ -445,18 +426,10 @@ impl App {
         // `/task` 模型视图的呈现约定：**配置里的 `[tui.task] render_prompt`**
         // （不住 SYSTEM.md —— 那是 agent 的提示词，不是界面模板）
         let task_view_spec = session.config.tui.task.render_prompt.clone();
-        // resume 的历史：把已有对话回放进消息流**与 REPL 画布**（新会话只有 system → 什么都不做）。
+        // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
-        // （画布的图靠 `state.repl.images` 认回来，见 `Repl::from_messages`。）
         let history = session.history();
         let cells = Cell::from_messages(&history);
-        // 画布只在开了 `repl` feature 的构建里存在（工具都没有，视图也就没有）。
-        // 终端图像能力也是它的：探针在这里顺手做了（不读 stdin，见 `pick_terminal_protocol`）。
-        #[cfg(feature = "repl")]
-        let repl = {
-            let images = session.state.tool_states().canvas_images("repl");
-            Repl::from_messages(&history, &images).with_picker(super::pick_terminal_protocol())
-        };
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
         let pending_turn = session.has_pending_turn();
@@ -533,9 +506,6 @@ impl App {
             last_input: String::new(),
             balance: None,
             balance_supported: false,
-            tab: Tab::Chat,
-            #[cfg(feature = "repl")]
-            repl,
             max_steps,
             stream,
             pending_foreground: None,
@@ -810,13 +780,6 @@ impl App {
     /// 不按 thumb 尺寸做精确抓取（拖动时会“跳”到线性位置）——第一版够用，也不会因为
     /// thumb 长度变化而抖。
     fn scrollbar_jump(&mut self, row: u16) {
-        #[cfg(feature = "repl")]
-        if self.tab == Tab::Repl {
-            // 画布那份：`Repl` 自己按上一帧的行数/高度换算
-            self.repl
-                .jump_to_row(row.saturating_sub(self.bar.y) as usize);
-            return;
-        }
         self.body_mut().jump_to_row(row);
     }
 
@@ -883,45 +846,6 @@ impl App {
         );
     }
 
-    /// 画 REPL 画布：返回 `true` = 这一帧正文区归它。
-    ///
-    /// 没开 `repl` feature 时这个构建里根本没有画布 —— 返回 `false`，正文区自然落到消息流。
-    #[cfg(feature = "repl")]
-    fn draw_repl_canvas(&mut self, frame: &mut Frame, body: Rect) -> bool {
-        if self.tab != Tab::Repl {
-            return false;
-        }
-        // 画布：正文区整块归它（消息流这一帧不排版）；右缘照样**固定**留 1 列给它自己的
-        // 滚动条（画布也折行、也吃 `width`，同样不能「有溢出才留」）。
-        self.body = Rect::default();
-        self.transcript.top = 0;
-        let bar_w = u16::from(body.width > 2);
-        self.bar = Rect {
-            x: body.right() - bar_w,
-            width: bar_w,
-            ..body
-        };
-        let body = Rect {
-            width: body.width - bar_w,
-            ..body
-        };
-        self.repl.render(frame, body, &self.palette);
-        // 画布自己那份滚动条（行数/偏移都是它上一帧排版的记账）
-        self.render_scrollbar(
-            frame,
-            self.bar,
-            self.repl.total(),
-            self.repl.top(),
-            body.height,
-        );
-        true
-    }
-
-    #[cfg(not(feature = "repl"))]
-    fn draw_repl_canvas(&mut self, _frame: &mut Frame, _body: Rect) -> bool {
-        false
-    }
-
     fn on_key(&mut self, key: KeyEvent) {
         // 有对话框在等回答：**键盘全部归它**（模态）。放在最前面：连扩展的按键拦截也轮不到
         // （用户正在回答问题，不该被 `on-key` 抢）。
@@ -931,12 +855,6 @@ impl App {
         }
         // 扩展先看（"扩展优先于内置"），但**停止/退出通道永不经过 guest**（见 `ext_consumes_key`）。
         if self.ext_consumes_key(&key) {
-            return;
-        }
-        // REPL 画布自己的键（`Alt+↑↓` / `PgUp`/`PgDn` 滚的是画布）。语义住在 `Repl::on_key`，
-        // 这里只转发：少一个“这个键在两个视图里意思不同”的分叉点。
-        #[cfg(feature = "repl")]
-        if self.tab == Tab::Repl && self.repl.on_key(&key) {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1060,9 +978,6 @@ impl App {
                 self.activity = Activity::Tool {
                     since: Instant::now(),
                 };
-                // REPL 画布并行记一份（消息流里仍留一行摘要）
-                #[cfg(feature = "repl")]
-                self.repl.on_tool_call(&name, &arguments);
                 self.transcript.cells.push(Cell::Tool {
                     name,
                     summary: pane::tool_summary(&arguments),
@@ -1072,18 +987,10 @@ impl App {
                 });
             }
             UiEvent::Turn(TurnEvent::ToolResult {
-                name,
-                text,
-                // 只有 REPL 画布要图（它自己选哪张显示；消息流不看）
-                #[cfg(feature = "repl")]
-                images,
-                status,
-                ..
+                name, text, status, ..
             }) => {
                 // 结局是结构化的（`Status`）→ 直接映射成界面状态（不嗅文本）
                 let status = pane::tool_status_flagged(status);
-                #[cfg(feature = "repl")]
-                self.repl.on_tool_result(&name, &text, status, &images);
                 Cell::finish_tool(&mut self.transcript.cells, &name, status, &text);
                 self.activity = Activity::Tool {
                     since: Instant::now(),
@@ -1363,10 +1270,6 @@ impl App {
         if !self.tabs.set_active(Some(key.to_string())) {
             return;
         }
-        #[cfg(feature = "repl")]
-        {
-            self.tab = Tab::Chat;
-        }
         self.status_extra.remove("follow");
         // 状态栏那段标记：**用它的短名，不截断** —— 挤的时候由状态栏自己截（先截这一段的
         // 尾部），比在源头砍成两个字符、看不出是哪个 agent 好。
@@ -1644,8 +1547,6 @@ impl App {
                 });
             }
             "cd" => self.change_dir(arg),
-            #[cfg(feature = "repl")]
-            "repl" => self.tab = Tab::Repl,
             "tab" => self.switch_tab(arg.trim()),
             "task" => {
                 // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
@@ -1733,8 +1634,6 @@ impl App {
             }
             "reset" => {
                 self.transcript.cells.clear();
-                #[cfg(feature = "repl")]
-                self.repl.clear();
                 self.body_mut().scroll_to_bottom();
                 self.pending = status::Pending::None; // 历史都清了，没东西可接
                 self.with_session_mut("清空历史", |s| {
@@ -2068,11 +1967,6 @@ impl App {
             return;
         }
         // 在 REPL 画布里：`Esc` 就是「返回对话」（其余 Esc 语义留给对话视图）
-        #[cfg(feature = "repl")]
-        if self.tab == Tab::Repl {
-            self.tab = Tab::Chat;
-            return;
-        }
         if self.info_panel.is_some() {
             // `/task` 那种一次性信息面板：Esc 收它（与补全面板同一档 —— 第一下只收界面）
             self.info_panel = None;
@@ -2523,13 +2417,6 @@ impl App {
             );
             return;
         }
-        // `/tab repl`：画布暂时还是 `Tab::Repl`（下一步并进注册表）
-        #[cfg(feature = "repl")]
-        if arg == "repl" {
-            self.show_chat();
-            self.tab = Tab::Repl;
-            return;
-        }
         if arg.is_empty() {
             if self.tabs.is_empty() {
                 crate::log::warn(
@@ -2582,7 +2469,6 @@ impl App {
 
     fn show_chat(&mut self) {
         self.tabs.set_active(None);
-        self.tab = Tab::Chat;
         self.status_extra.remove("ui:tab");
         self.status_extra.remove("follow");
     }
@@ -3008,42 +2894,7 @@ impl App {
             self.input.wheel(mouse);
             return;
         }
-        // 正文区：画布 / 消息流 / tab 各自滚。画布上悬着图浮层时滚轮 = 缩放（它自己的事）。
-        #[cfg(feature = "repl")]
-        if self.tab == Tab::Repl {
-            self.repl.wheel(mouse.column, mouse.row, delta);
-            return;
-        }
         self.body_mut().scroll(delta);
-    }
-
-    /// 画 REPL 画布那一列的滚动条（正文区自己有 [`Transcript::render`]，不需要这个）。
-    #[cfg(feature = "repl")]
-    fn render_scrollbar(
-        &self,
-        frame: &mut Frame,
-        bar: Rect,
-        total: usize,
-        top: usize,
-        height: u16,
-    ) {
-        use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-        if bar.width == 0 || total <= height as usize {
-            return;
-        }
-        let mut state = ScrollbarState::new(total - height as usize + 1)
-            .position(top)
-            .viewport_content_length(height as usize);
-        frame.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .thumb_symbol("▐")
-                .track_symbol(None)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_style(Style::default().fg(self.palette.cancelled)),
-            bar,
-            &mut state,
-        );
     }
 
     fn push_notice(&mut self, text: &str) {
@@ -3231,8 +3082,6 @@ impl App {
             // 正文区归 tab：命中判定（鼠标）算到它头上
             self.body = tab_body;
             self.bar = tab_bar;
-        } else if self.draw_repl_canvas(frame, body) {
-            // 画布那一帧已经画完了（`false` = 这个视图不归画布，落到下面的消息流）
         } else {
             self.transcript
                 .render(frame, body, &self.palette, self.lean);
@@ -3250,9 +3099,7 @@ impl App {
             &if asking {
                 "先回答上面的问题（Esc 取消）".to_string()
             } else {
-                tab_hint.unwrap_or_else(|| {
-                    status::hint_text(self.busy, self.tab, self.pending).to_string()
-                })
+                tab_hint.unwrap_or_else(|| status::hint_text(self.busy, self.pending).to_string())
             },
             self.palette.style_faint(),
         );
@@ -3639,74 +3486,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// `←` / `→` 切视图：**只在输入框为空时**（非空时它们是输入框的光标移动键）。
-    #[test]
-    #[cfg(feature = "repl")]
-    fn slash_repl_opens_the_canvas_and_esc_returns() {
-        let mut app = test_app();
-        app.input.set_text("/repl");
-        app.submit();
-        assert_eq!(app.tab, Tab::Repl, "`/repl` 应切到画布");
-
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(app.tab, Tab::Chat, "`Esc` 应回到对话");
-    }
-
-    /// 只有 `repl` 的调用/结果进画布；消息流里那行摘要照旧保留。
-    #[test]
-    #[cfg(feature = "repl")]
-    fn repl_calls_land_in_the_canvas_and_other_tools_do_not() {
-        let mut app = test_app();
-        let call = |name: &str, args: &str| {
-            UiEvent::Turn(TurnEvent::ToolCall {
-                name: name.into(),
-                arguments: args.into(),
-            })
-        };
-
-        app.on_turn_event(call("bash", r#"{"command":"ls"}"#));
-        assert!(app.repl.is_empty(), "bash 不进画布");
-
-        app.on_turn_event(call("repl", r#"{"code":"print(42)"}"#));
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-            name: "repl".into(),
-            text: "42".into(),
-            arguments: r#"{"code":"print(42)"}"#.into(),
-            images: Vec::new(),
-            status: crate::tools::Status::Success,
-        }));
-        assert!(!app.repl.is_empty());
-
-        app.tab = Tab::Repl;
-        let screen = app.render_to_string(60, 12);
-        assert!(screen.contains("❯ print(42)"), "{screen}");
-        assert!(screen.contains("42"), "{screen}");
-        let status = screen.lines().last().expect("状态栏在最后一行");
-        assert!(
-            status.starts_with("cr "),
-            "状态栏左端是视图指示（两档都在；当前那一档靠颜色分）：{status:?}"
-        );
-
-        // 切回对话：画布内容不再出现（消息流里只有那行工具摘要）
-        app.tab = Tab::Chat;
-        let screen = app.render_to_string(60, 12);
-        assert!(!screen.contains("❯ print(42)"), "{screen}");
-    }
-
-    /// 画布空着时也要有提示（不然切过去是一片黑）。
-    ///
-    /// 宽字符在 buffer 里占两格、第二格是空白 → 拼出来会多空格，所以用 `squash` 比。
-    #[test]
-    #[cfg(feature = "repl")]
-    fn empty_canvas_shows_a_hint() {
-        let mut app = test_app();
-        app.tab = Tab::Repl;
-        let screen = app.render_to_string(60, 12);
-        let squashed = squash(&screen);
-        assert!(squashed.contains("REPL画布还是空的"), "{screen}");
-        assert!(squashed.contains("←/→切换视图"), "{screen}");
-    }
-
     fn test_app() -> App {
         app_with_rx().0
     }
@@ -3834,7 +3613,6 @@ mod tests {
         // Esc 回对话，标记也摘掉
         app.on_escape();
         assert!(app.tabs.active_key().is_none(), "Esc 应退出那个 tab");
-        assert_eq!(app.tab, Tab::Chat);
         assert!(!app.status_extra.contains_key("ui:tab"));
     }
 
@@ -6004,7 +5782,6 @@ mod tests {
         assert!(app.tabs.active_key().is_none(), "Esc 该退出去");
         assert!(!app.tabs.contains(&key), "没活干时 Esc 收掉视图");
         assert!(!app.status_extra.contains_key("ui:tab"));
-        assert_eq!(app.tab, Tab::Chat);
     }
 
     /// `Esc` 在 agent tab 里：**第一下停工具（留在 tab），第二下（没新动静）关闭 tab 回主界面**。
@@ -7107,127 +6884,5 @@ mod tests {
         assert!(app.toast.is_none(), "滚动条不该弹复制提示");
         assert_eq!(app.input.rect(), input_before, "输入框位置/尺寸不受影响");
         assert_eq!(app.input.text(), "草稿", "输入框内容不受影响");
-    }
-
-    /// 滚轮悬在画布右下角那张图上 = **缩放**它（不滚画布）；离开图区照旧滚画布。
-    #[test]
-    #[cfg(feature = "repl")]
-    fn wheel_over_the_canvas_image_zooms_it_instead_of_scrolling() {
-        let mut app = test_app();
-        app.tab = Tab::Repl;
-        for i in 0..40 {
-            let args = format!(r#"{{"code":"print({i})"}}"#);
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-                name: "repl".into(),
-                arguments: args.clone(),
-            }));
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-                name: "repl".into(),
-                text: "x".into(),
-                arguments: args,
-                // 路径不存在也无妨：命中只看浮层矩形（渲染会退化成一行「图读不出来」）
-                images: if i == 39 {
-                    vec![std::path::PathBuf::from("/nonexistent.png")]
-                } else {
-                    Vec::new()
-                },
-                status: crate::tools::Status::Success,
-            }));
-        }
-        render_buffer(&mut app, 60, 24);
-        let area = app.repl.image_area();
-        assert!(area.width > 0 && area.height > 0, "有图该浮一块矩形");
-        let top = app.repl.top();
-
-        // 在图上滚 → 浮层变大（`ScrollUp` 对应 `zoom(+1 格)`），画布偏移不动
-        app.on_mouse(mouse(MouseEventKind::ScrollUp, area.x + 2, area.y + 2));
-        render_buffer(&mut app, 60, 24);
-        assert!(
-            app.repl.image_area().height >= area.height,
-            "在图上滚该放大（至少不缩）"
-        );
-        assert_eq!(app.repl.top(), top, "滚轮在图上时画布不该被滚");
-
-        // 图区之外（画布左上角）滚 → 照旧滚画布
-        app.on_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
-        render_buffer(&mut app, 60, 24);
-        assert_ne!(app.repl.top(), top, "图区以外照旧滚画布");
-    }
-
-    /// REPL 画布也有自己的滚动条：在画布右缘、点它只滚画布（消息流那份偏移一个数不动）。
-    #[test]
-    #[cfg(feature = "repl")]
-    fn the_repl_canvas_has_its_own_scrollbar() {
-        let mut app = test_app();
-        app.tab = Tab::Repl;
-        for i in 0..40 {
-            let args = format!(r#"{{"code":"print({i})"}}"#);
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-                name: "repl".into(),
-                arguments: args.clone(),
-            }));
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-                name: "repl".into(),
-                text: "x".into(),
-                arguments: args,
-                images: Vec::new(),
-                status: crate::tools::Status::Success,
-            }));
-        }
-        render_buffer(&mut app, 40, 12);
-        assert_eq!(app.body, Rect::default(), "画布视图下不占消息流那份几何");
-        assert_eq!(app.bar.width, 1, "画布右缘留 1 列给滚动条");
-        assert_eq!(app.bar.x, 39, "就在屏幕最右缘");
-        assert_eq!(
-            app.surface_at(app.bar.x, app.bar.y),
-            Some(Surface::Scrollbar)
-        );
-        assert_eq!(
-            app.surface_at(app.bar.x - 1, app.bar.y),
-            None,
-            "画布本身不成框选面"
-        );
-        let total = app.repl.total();
-        assert!(total > app.bar.height as usize, "内容该溢出：total={total}");
-        // thumb 真的画在那一列（`▐`），且没铺满整条
-        let buf = render_buffer(&mut app, 40, 12);
-        let drawn = (0..app.bar.height)
-            .filter(|y| buf[(app.bar.x, app.bar.y + y)].symbol() == "▐")
-            .count();
-        assert!(
-            drawn > 0 && drawn < app.bar.height as usize,
-            "溢出时该画出 thumb，且不铺满：{drawn}"
-        );
-
-        // 点滚动条顶端 → 画布贴顶；消息流那份偏移不动
-        let stream = app.transcript.scroll_value();
-        app.on_mouse(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            app.bar.x,
-            app.bar.y,
-        ));
-        assert!(app.transcript.selection.is_none(), "滚动条上不起选区");
-        render_buffer(&mut app, 40, 12); // `top` 只在渲染时重算
-        assert_eq!(app.repl.top(), 0, "画布贴顶");
-        assert_eq!(app.transcript.scroll_value(), stream, "消息流那份不受影响");
-
-        // 拖到最底 → 画布贴底；松手不弹复制提示
-        app.on_mouse(mouse(
-            MouseEventKind::Drag(MouseButton::Left),
-            app.bar.x,
-            app.bar.bottom() - 1,
-        ));
-        render_buffer(&mut app, 40, 12);
-        assert_eq!(
-            app.repl.top(),
-            total - app.bar.height as usize,
-            "拖到底 = 贴底"
-        );
-        app.on_mouse(mouse(
-            MouseEventKind::Up(MouseButton::Left),
-            app.bar.x,
-            app.bar.bottom() - 1,
-        ));
-        assert!(app.toast.is_none(), "滚动条不该弹复制提示");
     }
 }

@@ -12,7 +12,7 @@
   协议层同理：要接 MCP 就用 `rmcp`（官方 SDK），不要自造 JSON-RPC 客户端。
 - **功能尽量内联**：不给单一消费者写私有辅助函数；**也别为了方便测试而拆功能**（判据只有「有没有第二个消费者」）。
 - 工具名 `writ` / `bash`（不是笔误，别「修」回去）。
-- 要 pie 更多用 `repl`（多段 Python / 贵的准备 / 画图 / 反复试），别用 `bash` 反复 `python3 -c`。
+- 要 pie 更多用 `exec`（多段 Python / 贵的准备 / 反复试），别用 `bash` 反复 `python3 -c`。
 - TUI 形态参考 codex：状态栏在最下方，消息流从第一行开始。
 - 内置提示词正文用**小写文件名**（`prompts/system.md`），与运行时按名找的 `SYSTEM.md` 区分开。
 - 命名：`Config` 当参数就叫 `config`（**不是** `cfg`）；绑定的核心配置叫 `core_config`；
@@ -25,11 +25,12 @@
 
 - 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：bin `pie` + lib `pie` + `bindings/pie-py`（独立 workspace）；
   两个 `Cargo.toml` 都是 edition 2024。本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
-- 内置 5 个工具（read / edit / writ / bash / repl；**默认集只有前 4 个**）。⚠ **`repl` 现在是 cargo
-  feature，默认不编**（`--features repl`）：它要真 Python/IPython，而插件退役后 `pyhost` 只剩它一个用户。
-  **TUI 那一半也跟着走**（2026-12-02）：`Tab::Repl` 变体 / `src/tui/repl.rs`（画布）/ `/repl` /
-  `pick_terminal_protocol` / `ratatui-image` 依赖全在 `repl` 里 —— 没开这个 feature 时 `Tab::ALL`
-  只有对话一档（状态栏就一个 `c`），画布的键/滚轮/滚动条分支也一起消失。
+- 内置 5 个工具（read / edit / writ / bash / exec；**默认集只有前 4 个**）。`exec`（会话内持久的
+  Python/IPython 解释器，原名叫 `repl`）**2026-12-09 起是基础能力**：没有 cargo feature 门，
+  默认构建就编（运行时缺 IPython 才报错）；要装进工具集得显式点名 `--tools core,exec`。
+  同一天**REPL 画布整个删了**：`Tab::Repl` / `src/tui/repl.rs` / `/repl` / `pick_terminal_protocol` /
+  `ratatui-image` / `Attachment::Canvas` / `state.*.images` 全消失 —— 图现在存成 PNG，
+  路径写进工具结果正文（模型和人都能 `read`）。
 - **`hub` 两件（2026-12-08 收口）**：`board`（共享事实，pull，每条带单调 `seq`）/ `task`（见下一条）。
   ⚠ **`mail` 已删**：它和 `task send` 都在写 `inbox.jsonl`（同一份 `deliver_to_file`），但各自
   实现寻址（`mail` 不认 `lead`/兄弟，`task send` 只认自己管辖的 task）。现在寻址与投递各一份
@@ -154,7 +155,7 @@
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
-  宿主传输保留、只服务 `repl`，已搬进 **`src/repl/host.rs`**（与驱动 `driver.py` 一起，同一 feature 门控）。
+  宿主传输保留、只服务 `exec`，住在 **`src/exec/host.rs`**（与驱动 `driver.py` 一起）。
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
@@ -192,7 +193,7 @@
   `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `compaction`。
   新加字段一律照这个来，别混进请求体。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
-- **超时 = 公开参数 `timeout_seconds`**（2026-12-04）：四个执行器（bash / repl / bin / wasm）都有，
+- **超时 = 公开参数 `timeout_seconds`**（2026-12-04）：四个执行器（bash / exec / bin / wasm）都有，
   `tools::effective_timeout(param, manifest)` 一处解析 —— 参数（模型给的 / `[tools.<name>] timeout_seconds`
   注入的默认值）> 工具自报的 manifest `timeout_seconds` > 120s；`0` / 负数 = 不限时。动态工具的
   `timeout_seconds` 由宿主加进 schema、**不进工具**（`take_timeout_param` 摘掉）。私有 `_timeout` 已删。
@@ -283,8 +284,8 @@
 - 工具 panic 未文本化（只捕 `Err(ToolError)`，panic 会带崩整个回合）。
 - 工具执行进度未做（TUI 看不到 bash 跑到一半的输出）；`Tool::call` 已有 `ToolCtx`，加就挂那儿。
 - 无 CI（fmt / clippy / test 都没闸门）、无 `rust-toolchain.toml`、`pie setup` 没有交互式向导。
-  `pie setup` 现在只建目录（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆；**Python 环境跟着
-  `repl` feature 走**（默认构建连 `uv` 都不找、`envs/` 都不建）。落点：作用域根（`--global` = 全局根）。
+  `pie setup` 现在只建目录（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆 + `envs/base`
+  （`exec` 用的 Python 环境；没 `uv` 就告警、不算失败）。落点：作用域根（`--global` = 全局根）。
 - 工具 schema 没有逐字对拍契约测试（只有 `builtin_tool_names` 钉注册名与顺序）。
 - 扩展想「拦下 + 暂停回合」只能用 `S.cancel()`（答复会变成 `CANCEL_TEXT`，看着像用户按了 Esc）；
   语义更准的做法要改核心层（当初显式砍掉的地方），**先问**。
@@ -306,7 +307,7 @@
   （wasm 扩展）。✅ 已完成：① `ToolCtx → Ctx`（110 处）+ `SessionView` / `actions` 字段；
   ② `Pie::cancelled()` → `is_cancelled()`（含 Python 绑定）；③ `Plugin` → `ToolDef`、`Registry.tools`；
   ④ `src/wasm.rs` + `wit/pie-v1.wit`（tool facet，JSON 串边界，`wasm` feature 默认不开）；
-  ⑤ **删掉 `pyplugin` / `shplugin`**、`repl` 变 feature（默认不编）、Registry 的 `extensions` /
+  ⑤ **删掉 `pyplugin` / `shplugin`**、`exec` 变基础能力（2026-12-09：不再有 feature 门）、Registry 的 `extensions` /
   `actions` 路由表一起删；
   ⑥ **wasm 端到端跑通**：`wasmtime-wasi` 挂上（`wasm32-wasip2` 的 guest 必须有）、`bindgen!` +
   4 个 sync host import（`host.session` / `is-cancelled` / `state` / `log`）、`Store` 数据就是
@@ -315,7 +316,7 @@
   ⑦ `sleep` 接上（**sync、有界**，取消提前返回）；⚠ async ABI **故意不用**：带 async 函数的接口会
   把 host trait 换成 `HostWithStore` + `&Accessor`（还要 host 实现类型自己 `HasData`），导出调用
   也全变 async；而且「无界等取消」会让 epoch 打不死。理由见 `docs/wasm-extension.md §5.1.1`。
-  ⑧ **`repl` 相关的三块都搬进 `src/repl/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
+  ⑧ **`exec` 相关的三块都住 `src/exec/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
   顺手删掉 pyplugin 时代的死代码：`Interrupt::Kill`、`CallHandler`/`on_call`、`PyHost::notify`/`label`）；
   `repl` 的驱动落文件 bug 修了（macOS 系统 Python 3.9 的 tokenizer 边界 bug → 补 coding cookie）。
   ⑨ `call-tool` 接上（`Ctx.tools: Option<Arc<ToolInvoker>>` + `Ctx.depth` + `MAX_TOOL_DEPTH=4`）；
@@ -411,7 +412,7 @@
 | 工具契约（bin / wasm tool） | `docs/tool-contract.md` |
 | wasm 扩展（`Ctx` / WIT / UI / 取消） | `docs/wasm-extension.md` |
 | 对外协议 / 多前端（RPC，未实现） | `docs/rpc.md` |
-| `repl` 工具（长活 IPython / history / 画布图） | `docs/repl-tool.md` |
+| `exec` 工具（长活 IPython / history / 图存盘） | `docs/repl-tool.md`（设计脉络；工具已改名 `exec`） |
 | 会话级状态（`meta["state"]` / `SessionState`） | `docs/session-state.md` |
 | SDK（`Pie` / `Chat` / `Batch` / `Llm`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |
 | Python 绑定 | `docs/python-bindings.md` |

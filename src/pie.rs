@@ -323,7 +323,7 @@ impl Pie {
 
     // ---------------------------------------------------------------- 派生
 
-    /// **内置**工具集（`read` / `edit` / `writ` / `bash` / `repl`），私有参数从配置注入。
+    /// **内置**工具集（`read` / `edit` / `writ` / `bash` / `exec`），私有参数从配置注入。
     ///
     /// 这就是 `session()` / `agent()` 的默认工具集；要裁剪就用 [`Pie::tools`]。
     pub fn builtin_tools(&self) -> Registry {
@@ -5283,7 +5283,7 @@ mod tests {
         assert_eq!(
             pie.builtin_tools().names(),
             vec!["read", "edit", "writ", "bash"],
-            "默认内置集不含 repl（要它得在名单里点名）"
+            "默认内置集不含 exec（要它得在名单里点名）"
         );
         // ① 说明式：只留 read（`ls` 这种名字是 shell 白名单，不是工具）
         assert_eq!(

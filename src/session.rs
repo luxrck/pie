@@ -145,7 +145,7 @@ pub struct Session {
     pub llm: LlmClient,
     /// 工具集（`--tools` 裁剪过的注册表就从这里进来）。
     pub registry: Registry,
-    /// 会话级工具状态（同一 Session 的所有工具调用共享；`repl` 的 IPython 子进程就挂这儿）。
+    /// 会话级工具状态（同一 Session 的所有工具调用共享；`exec` 的 IPython 子进程就挂这儿）。
     ///
     /// 类型住 `tools`（不搬过来）：它是 [`Ctx`] 的一部分（工具调用的第三个参数里就带着它），
     /// 而工具不该认识 `Session` —— 反过来依赖会把分层倒过来。会话只是**持有**它，
@@ -252,7 +252,7 @@ impl Drop for Session {
     /// 会话结束（与 [`SessionEvent::Start`] 对应）：广播 [`SessionEvent::Close`]。
     ///
     /// （以前还要删 `/tmp/pie-transcript-*` 的转录快照 —— 那套影子文件已经删了，
-    ///  `repl` 直接读活的 `session.jsonl`。）
+    ///  `exec` 直接读活的 `session.jsonl`。）
     ///
     /// ⚠ 发事件的是 drop 的那条线程（TUI 主线程 / 绑定回收对象那条）—— 监听者里同样别阻塞。
     fn drop(&mut self) {
@@ -768,7 +768,7 @@ impl Session {
         ids.extend(restored_ids);
         ids.resize(session.messages.len(), None); // 老格式（v1）没有 id → 补 None
         session.ids = ids;
-        // 工具 / 扩展状态：从 `custom` 条目重放（repl 追加聚合、`tool:*` 覆盖）
+        // 工具 / 扩展状态：从 `custom` 条目重放（exec 追加聚合、`tool:*` 覆盖）
         session.replay_custom();
         // 重放出来的是"日志里那份"（`system` patch 折叠的结果）→ 它就是基线：
         // 下面按配置重建时，两者的差别会被记成一条新 patch（对齐 pi：转录记它有的，配置是期望值，
@@ -1329,7 +1329,7 @@ impl Session {
         let result = self
             .aturn_inner(input, max_steps, parallel_tools, request_options)
             .await;
-        // 回合收尾：把本轮新增的工具状态（repl 代码块 / 画布图 / 插件 state）写进日志。
+        // 回合收尾：把本轮新增的工具状态（exec 代码块 / 画布图 / 插件 state）写进日志。
         // 成功失败都做 —— 工具跑过就有状态，不能因为这一轮报错就丢。
         self.flush_custom_state();
         let (answer, error) = match &result {
@@ -1714,7 +1714,7 @@ impl Session {
             };
             let name = call.function.name.as_str();
             // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
-            // （`file_id`）或内联 base64，`repl` 的画布图记进会话状态的 `repl.images`（落成 `custom` 条目）。
+            // （`file_id`）或内联 base64。
             // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
             // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
             let attachments = self.settle_output(call, &mut out).await;
@@ -1725,7 +1725,7 @@ impl Session {
             for value in crate::header::take(&mut out.headers, "state") {
                 self.state.tool_states().commit(name, value);
             }
-            // 工具自带落盘（bash / repl 超限）→ 消息**进历史前**就带上原文指针（工具级），
+            // 工具自带落盘（bash / exec 超限）→ 消息**进历史前**就带上原文指针（工具级），
             // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
             // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
             // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
@@ -1760,9 +1760,8 @@ impl Session {
         (!calls.is_empty()).then(|| calls.clone())
     }
 
-    /// 一批工具产出物的**会话侧收尾**：要送给模型的图 / 文档先上传（拿 `file_id`），`repl` 的画布图
-    /// 记进会话状态的 `repl.images`（落盘为 `custom` 条目）。返回该批要投递的附件
-    /// （空 = 这一批没有附件消息）。
+    /// 一批工具产出物的**会话侧收尾**：要送给模型的图 / 文档先上传（拿 `file_id`）。返回该批要投递的
+    /// 附件（空 = 这一批没有附件消息）。
     ///
     /// **在消息进历史之前调**：附件由 `Message::user_with_attachments` 一次成型。
     ///
@@ -1791,7 +1790,7 @@ impl Session {
     async fn settle_output(&mut self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Delivered> {
         let mut delivered = Vec::new();
         let name = call.function.name.as_str();
-        // 头区声明的路径 → 附件（与 `read` / `repl` 直接造的那些汇成一批，下面同一个循环处理）。
+        // 头区声明的路径 → 附件（与 `read` / `exec` 直接造的那些汇成一批，下面同一个循环处理）。
         // 认不出的扩展名 / 文件不在 / `[files] purpose = off` 的文档 → **只告警跳过**，不是工具错误。
         let mut declared: Vec<Attachment> = Vec::new();
         for value in crate::header::take(&mut out.headers, "attachments") {
@@ -1955,16 +1954,6 @@ impl Session {
                         delivered.push(Delivered::Uploaded { file_id });
                     }
                 }
-                // 画布图（只给界面看，模型看不到）→ 该**工具**状态的 `images[call_id]`：
-                // `-r` 之后画布靠它把图配回那次调用。它不上传，所以不属于 `Session.files`。
-                // ⚠ 工具名从 `call.function.name` 来 —— 框架不认识具体工具（`repl` 只是目前唯一
-                // 产出画布的），读它的是 TUI（自己解析 `tool_states().get("repl")`）。
-                Attachment::Canvas { path } => {
-                    if !path.is_file() {
-                        continue;
-                    }
-                    self.state.tool_states().record_canvas(name, &call.id, path);
-                }
             }
         }
         delivered
@@ -2094,7 +2083,6 @@ impl Session {
                     name: calls[index].function.name.clone(),
                     text: finished.to_text().clone(),
                     arguments: calls[index].function.arguments.clone(),
-                    images: finished.canvas_images(),
                     status: finished.status,
                 }),
                 None,
@@ -2190,7 +2178,7 @@ impl Session {
     ///
     /// **与上传无关**：`files.api` 管的是「传不传给服务端」，副本是会话里的原件，两者不绑定。
     /// 作用域跟会话走（`<会话>/files/`，删会话即回收）；**没有会话语境**（插件 / 测试的裸 `Ctx`）
-    /// 才回落到全局池 `files/`（与 `repl` 图副本 / TUI 剪贴板同一条兜底）。
+    /// 才回落到全局池 `files/`（与 `exec` 图副本 / TUI 剪贴板同一条兜底）。
     fn store_copy(&self, data: &[u8], ext: &str) -> Option<PathBuf> {
         let scope = Some(self.path.as_path());
         match self
@@ -2919,8 +2907,7 @@ impl Session {
         }
     }
 
-    /// 一个 `custom{tool:<owner>}`：**覆盖**（后来者胜）。插件/工具的形状自己定；`repl` 的画布图
-    /// 就在它自己的 `{"images": {call: [路径]}}` 里，读它的是 TUI（框架不解释）。
+    /// 一个 `custom{tool:<owner>}`：**覆盖**（后来者胜）。插件/工具的形状自己定。
     fn replay_tool_state(&mut self, custom_type: &str, data: &Value) {
         let Some(owner) = custom_type.strip_prefix("tool:") else {
             return;
@@ -2948,7 +2935,7 @@ impl Session {
     ///
     /// `data` 形状自描述：`{"tools": {"<工具名>": <该工具的状态>, …}, "hooks": <插件状态>}`
     /// —— 载入时不依赖 registry 就能拆回各工具；`hooks` 只有写过 `set_hook_state` 的插件才有。
-    /// 没有 owner 的内置工具（如 `repl`）→ owner = 工具自己的名字。
+    /// 没有 owner 的内置工具（如 `exec`）→ owner = 工具自己的名字。
     fn grouped_tool_states(&self) -> Vec<(String, serde_json::Value)> {
         let owners = self.registry.owners();
         let mut grouped: std::collections::BTreeMap<String, serde_json::Map<String, Value>> =
@@ -3058,7 +3045,7 @@ impl Session {
     /// 转录快照的路径：**临时目录** + 会话路径的 hash。
     ///
     /// 放临时目录是为了不占数据目录（一次性子 agent 也会写它，不该在 `sessions/` 里留垃圾）；
-    /// 交给工具（`repl` 的 `PIE_TRANSCRIPT`）的路径 = **活的会话文件**。
+    /// 交给工具（`exec` 的 `PIE_TRANSCRIPT`）的路径 = **活的会话文件**。
     ///
     /// 2026-11-24 起 `session.jsonl` 每事件落盘，它本身就是"当前转录"：一份文件、一个真相。
     /// 原来那套 `/tmp/pie-transcript-<hash>.jsonl` 影子文件（每轮全量重写、`Drop` 时删）
@@ -5036,67 +5023,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `repl` 出的画布图登记在 `state.repl.images`（`call_id → 本地路径`）：
-    /// `-r` 之后画布靠它把图配回那次调用；**不上传**，所以不进 `Session.files`。
-    #[test]
-    fn repl_canvas_images_land_in_state() {
-        let dir = std::env::temp_dir().join(format!("pie-repl-img-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = Config {
-            storage: config::Storage::at(&dir),
-            ..Default::default()
-        };
-        let mut s = Session::new(&config, Some(&dir.join("s")), llm(), registry());
-        let image = config
-            .storage
-            .store(
-                None,
-                config::StoreType::Blob {
-                    data: b"png-bytes",
-                    ext: ".png",
-                },
-            )
-            .unwrap();
-        let call = |id: &str| ToolCall {
-            id: id.into(),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: "repl".into(),
-                arguments: "{}".into(),
-            },
-        };
-        let out = || {
-            let mut o = ToolOutput::text("");
-            o.attachments = vec![Attachment::Canvas {
-                path: image.clone(),
-            }];
-            o
-        };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(s.settle_output(&call("c1"), &mut out()));
-
-        let images = s.state.tool_states().canvas_images("repl");
-        assert_eq!(
-            images["c1"],
-            vec![image.display().to_string()],
-            "记下那图是哪次调用产的"
-        );
-        assert!(s.files.is_empty(), "画布图不上传，不进上传缓存");
-
-        // 同一次调用重复产出 → 不重复记；另一次调用再产出 → 各自的桶
-        rt.block_on(s.settle_output(&call("c1"), &mut out()));
-        rt.block_on(s.settle_output(&call("c2"), &mut out()));
-        let images = s.state.tool_states().canvas_images("repl");
-        assert_eq!(images["c1"], vec![image.display().to_string()], "不重复");
-        assert_eq!(images["c2"], vec![image.display().to_string()]);
-
-        // 落盘 → 读回：画布索引跟着 `meta.state.repl` 走
-        s.save().unwrap();
-        let back = Session::load(&s.path, &s.config, llm(), registry()).expect("load");
-        assert_eq!(back.state.tool_states().canvas_images("repl"), images);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// 图送不送只看两条投递路（`vision` 已移除，2026-11-29）：
     /// `files.api = false` **且** `image_fallback = false` → 一张都不投，也不留上传记录。
     #[test]
@@ -5606,7 +5532,7 @@ mod tests {
 
     /// 转录快照：每轮**重写**（不是追加），解释器的 `history()` 读它。
     ///
-    /// `repl` 的 `PIE_TRANSCRIPT` 就是**活的会话文件**（快照那套已删）。
+    /// `exec` 的 `PIE_TRANSCRIPT` 就是**活的会话文件**（快照那套已删）。
     ///
     /// - 普通（durable）会话：`Some(<会话目录>/session.jsonl)`，而且每事件落盘 → 随时能读到；
     /// - 临时会话 / 还没写过消息的会话：`None`（解释器里 `history()` 空）。

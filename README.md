@@ -1,12 +1,12 @@
 # pie
 
 `pie` 是 [`pi`](https://github.com/earendil-works/pi)（TypeScript 写的 agent harness）的 **Rust 重实现**：一个极简的
-agent harness —— 内置 read / edit / **writ** / **bash** 四个工具（`repl` 是第五个，编进二进制才有），
+agent harness —— 内置 read / edit / **writ** / **bash** 四个工具（`exec` 是第五个，要显式点名才装），
 另可加载 **wasm 组件**或**本地可执行文件**当扩展（工具 / 事件钩子 / UI 面板，见「扩展」）。
 对外提供 cli 可执行文件、Rust API 库和相应的 Python 绑定。
 
-`repl` 不是「跑一段 Python 就完」的沙箱，而是**本会话的一台长活解释器**（见下面那节）。它是个 cargo
-feature（`--features repl`，**默认不编**：要一个真 IPython 环境）；wasm 扩展执行器同理（`--features wasm`）。
+`exec` 不是「跑一段 Python 就完」的沙箱，而是**本会话的一台长活解释器**（见下面那节）。它是**基础能力**：
+默认构建就编进去，运行时缺 IPython 才报错；wasm 扩展执行器仍是 cargo feature（`--features wasm`）。
 
 ## 命令行
 
@@ -26,7 +26,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 
 | 命令 | 作用 |
 | --- | --- |
-| `pie setup` | 补齐**作用域根**（有 workspace 就是 `<ws>/.pie`，否则按 `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆。**默认构建不碰 Python**（Python 唯一消费者是 `repl`，默认不编；只有 `--features repl` 的构建才会用 `uv` 建 `<数据根>/envs/base` 并装 `ipython` / `httpx2` / `matplotlib`）。已存在不动、幂等 |
+| `pie setup` | 补齐**作用域根**（有 workspace 就是 `<ws>/.pie`，否则按 `~/.pie`）下缺的默认件：**目录**（`sessions/` / `files/` / `extensions/`）+ 配置 + 全局记忆 + `envs/base`（`exec` 用的 Python 环境；没有 `uv` 就告警、不算失败）。已存在不动、幂等 |
 | `pie sessions [-l N] [--all] [--json]` | 列出历史会话（默认 20 个） |
 | `pie files list` / `rm <id>` | **只看云端**：列出 / 删掉本账号的 Files API 上传件（`rm` 之后引用它的历史图会降级成占位文本）。本地副本跟会话目录走（`<会话>/files/`），这个子命令既列不到也不删它 |
 | `pie files upload <路径> [--mime <类型>] [--purpose <用途>]` | 把一个文件传到 Files API、打印 `file_id`（运维用：不写会话记录；`read` 读图 / 读文档那条路上传时自动完成）。`--purpose` 取 `user_data` / `text_recognition` / `rich_layout_recognition`，缺省时 PDF / Word / PowerPoint 听配置 `[files] purpose`、其余一律 `user_data` |
@@ -44,7 +44,7 @@ pie [OPTIONS] [TASK]... [COMMAND]
 | `--auto-compact-threshold <N>` | 服务端上报的上下文超过该值即自动压缩 |
 | `--timeout-seconds` / `--max-retries` / `--max-retry-delay-seconds` | 「等不到数据」的秒数上限（建连 / 响应头 / 流式数据块间隔，**不是**总时长） / 重试次数 / 重试等待上限 |
 | `-w, --workspace <目录>` | 指定**项目根**（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 从这儿取，`-r` 的「同项目」也按它）。不给就自动从 cwd 往上找 `project_root_markers`（默认 `[".git"]`）。**不**影响数据根 |
-| `--tools <名单>` | 限制可用工具，如 `read,ls,grep`（内置名 `read/edit/writ/bash/repl` 启用对应工具；其余名字先跟**扩展提供的工具**对（wasm / bin），对不上当 shell 子命令白名单）。**空串 = 一个工具都没有**；`builtin` = 内置全量；不给 = 全量 |
+| `--tools <名单>` | 限制可用工具，如 `read,ls,grep`（内置名 `read/edit/writ/bash/exec` 启用对应工具；其余名字先跟**扩展提供的工具**对（wasm / bin），对不上当 shell 子命令白名单）。**空串 = 一个工具都没有**；`builtin` = 内置全量；不给 = 全量 |
 | `--system-prompt <文本或路径>` / `--append-system-prompt <…>` | 替换基础提示 / 追加到 system prompt（可重复） |
 | `--mode <text\|json\|transcript>` | 一次性模式的输出格式（默认 `text`） |
 | `--stat` | 跑完把 `/stat` 报告（上下文占用 / 压缩事件 / API 用量）打到 stderr |
@@ -52,13 +52,13 @@ pie [OPTIONS] [TASK]... [COMMAND]
 
 `pie <子命令> --help` 看细节。
 
-## repl：会话内持久的 IPython
+## exec：会话内持久的 Python 解释器
 
-> ⚠ `repl` 是 **cargo feature**（默认**不**编）：`cargo build --release --features repl` /
-> `cargo install --path . --features repl`。默认构建里没有这个工具（`--tools repl` 会告警并忽略），
-> TUI 也就没有 REPL 画布那一档（`/repl`、`←`/`→` 切换都不存在）。
+> `exec` 是**基础能力**：不需要 cargo feature（2026-12-09 起）。它要一个真的 IPython 环境
+> （`pie setup` 用 uv 建 `<数据根>/envs/base`），缺了就在调用时报错，不影响编译。
+> 默认工具集里**不含**它：要就 `--tools core,exec`。
 
-`repl` 是**同一个进程**里的一台 IPython：变量 / import / 定义跨调用、**跨轮次**都留着。
+`exec` 是**同一个进程**里的一台 IPython：变量 / import / 定义跨调用、**跨轮次**都留着。
 所以「加载一次、反复掏」这类活儿（大表、模型、连接、子进程）只付一次代价，而不是用 `bash` 每轮重跑一遍。
 
 ```python
@@ -68,20 +68,20 @@ df = pd.read_csv("sales.csv")          # 贵的活只做一次
 
 # 下一个 cell、下一轮对话都还在同一个解释器里
 df.groupby("month")["amount"].sum()
-df.plot()                              # 图直接回到界面（见下）
+df.plot()                              # 图存成 PNG，路径写在结果末尾
 ```
 
 - **状态可见**：结果头区那行 `[解释器] 共 12 个：df, model, pd …（本次新增：df）` 每次都报当前命名空间。
   上下文压缩可能已经把你写过的代码块卷走了，所以「解释器里现在有什么」由**每次执行自己带回来**，而不是靠模型回忆。
 - **`history()`**：解释器里能拿到**本会话的完整转录**（压缩指针已展开，逐条含角色 / 内容 / 代码 / 落盘全文的路径）
   —— 记不清早先写过什么、跑过什么就查它。
-- **图能活着回来**：matplotlib 的 figure 走结构化通道回传，TUI 里 `←` / `→` 切到 **REPL 画布**（或 `/repl`）直接看；
-  **鼠标滚轮悬在图上**可以放大 / 缩小它；图会转存成内容寻址副本并登记进会话，`-r` 回来还在。
-- **程序不会因压缩消失**：被压缩带走的 repl 代码块会集中列在 system prompt 末尾那节
-  （`__meta__.repl_blocks`）—— 丢的是**体积**（工具输出），留的是**结构**（代码 + 结论）。
+- **图画完能找回来**：matplotlib 的 figure 会存成 PNG（`files/file-<hash>.png`），**路径写在结果正文末尾**
+  —— 模型可以 `read` 它、人也可以直接打开；`pie files list` 也认。
+- **程序不会因压缩消失**：被压缩带走的 exec 代码块会集中列在 system prompt 末尾那节
+  （`__meta__.exec_blocks`）—— 丢的是**体积**（工具输出），留的是**结构**（代码 + 结论）。
 - **中断不丢状态**：`Esc` 取消给解释器发 `SIGINT`（命名空间保住），停不住才 `SIGKILL`；输出超限与 `bash` 同款（落盘 + 指针）。
-- **解释器从哪来**：`[tools.repl] _python` → `[python] interpreter` → `~/.pie/envs/base/bin/python`（`pie setup` 用 uv 建好、
-  连 IPython / httpx2 / matplotlib 一起装上）→ `python3`。所以只跑过 `pie setup` 的话，`repl` 开箱就能用
+- **解释器从哪来**：`[tools.exec] _python` → `[python] interpreter` → `~/.pie/envs/base/bin/python`（`pie setup` 用 uv 建好、
+  连 IPython / httpx2 / matplotlib 一起装上）→ `python3`。所以只跑过 `pie setup` 的话，`exec` 开箱就能用
   （系统 python3 通常没有 IPython，画图也没有 matplotlib）。
 
 什么时候该用它：分几段写、边看边改（探查数据 / 调参数 / 试算法）；任务里有**贵的准备**；要**画图**。
@@ -193,7 +193,7 @@ echo '{"args":{"dir":"/tmp"},"config":{},"state":{},"tool":"disk_usage"}' | ./di
   只会再强压一次工具级/轮次级，压不动就报错（`log::warn` 提示 `/clear`）。
   TUI 里可以 `/compact [tools|turns|auto]` 手动压一次（不看水位）；`pie --stat "任务"` 跑完会把上下文占用 / 压缩事件 / API 用量打到 stderr。
 - 压缩级别**只升不降**；落盘按内容 sha256 寻址（同一份内容只存一次），落在**会话目录**里（`sessions/<id>/context/`），删会话目录即回收。
-- 压掉的是**体积**，不是**结构**：被压走的 repl 代码块会集中保留在 system prompt 末尾那节（见上面 repl 那节）；
+- 压掉的是**体积**，不是**结构**：被压走的 exec 代码块会集中保留在 system prompt 末尾那节（见上面 exec 那节）；
   `[轮次原文已保存: …]` / `[历史窗口: …]` 这些指针都是**真路径**，模型可以 `read` 回去。
 - 目录分工：一个会话 = 一个目录 `sessions/chat-<ts>/`（真相只有 `session.jsonl`：首行 header + append-only 条目流；
   旁边 `context/` 放压缩原文、`windows/` 放 `/clear` 的窗口块、`files/` 放图 / 文档副本）；
@@ -298,7 +298,7 @@ await pie.allm("异步的那份")                      # 同一语义，跑在�
 
 ```bash
 cargo build --release                 # → target/release/pie（默认：cli + tui）
-cargo build --release --features repl,wasm   # 带上 repl 工具（IPython）与 wasm 扩展执行器
+cargo build --release --features wasm   # 带上 wasm 扩展执行器（exec 不需要 feature）
 ```
 
 `aarch64-unknown-linux-gnu`（交叉编译，用 zig 当 cc，不必装 aarch64 工具链）：
