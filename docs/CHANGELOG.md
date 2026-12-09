@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（`exec`：进度摘要 + 实时输出；`log::stream` 新出口）
+
+以前 `exec` 是"整段跑完才回一帧"：driver 用 `capture_output()` 把 stdout 攒到最后，界面只有
+`⏳ exec(...) 41s` 在转。现在两档都通了（之前讨论的**档 A + 档 B**）：
+
+- **档 A · 进度摘要**：脚本里调 `progress("3/8 已审")` → driver 发 `{"event":"progress","text":…}`
+  → host 读线程转给 sink → `log::progress` → TUI 里**就地刷新的一行**（跑完 `progress_done` 撤掉）。
+- **档 B · 实时 stdout**：在 `capture_output()` 里再包一层 `_Tee`，`stdout`/`stderr` 的增量按
+  **80ms / 4KB** 节流发 `{"event":"stream","stream":"stdout","chunk":…}` → `log::stream`
+  → `UiEvent::ToolStream` → 追加到**正在跑的那条工具行正文**（只留尾部 8KB；结算时被完整结果替换）。
+
+协议上的关键：事件帧**不带 `id`**，`host.rs` 的读线程在 `id` 配对**之前**先认它（`event` 键），
+所以不会打乱"请求 ↔ 应答"（回归：`event_frames_do_not_disturb_the_reply` /
+`event_frames_go_to_the_sink_not_the_reply`）。driver 的 stdout 早就是"协议走 dup 出来的 fd"，
+`_Tee` 只是在那之上多写一份，**不破帧**。
+
+顺带的收益：`log::stream` 是通用出口（`bash` 以后也能用同一套往工具行里流式追加）；
+非 TUI 形态**丢掉**流式输出（那是给眼睛看的，写 stderr 只会刷屏），进度仍走 stderr 的就地刷新。
+
+验证：`cargo test --lib` **662 全绿**（+3：host 层事件分派、exec 应答不受事件影响、
+TUI 的"追加到运行中的行 / 结算替换 / 晚到的尾巴丢弃"）；真 TUI + 假端点端到端：
+`tick` 与 `1/3`、`2/3` 在跑的过程中就出现在屏幕上。
+
 ## 2026-12-09（TUI：删掉 REPL 画布；`repl` 工具改名 `exec`、升为基础能力）
 
 起因：画布为了“在界面上看一眼 matplotlib 的图”，把一套 UI 概念漏进了三层——

@@ -86,6 +86,12 @@ pub enum UiEvent {
     RetryDone {
         key: String,
     },
+    /// **流式输出**（`crate::log::stream`）：把 `chunk` 追加到那条**正在跑**的工具行正文里。
+    /// `key` = 工具名（与 `Cell::finish_tool` 同一个匹配口径）。
+    ToolStream {
+        key: String,
+        chunk: String,
+    },
     /// `/task` 的**模型渲染**回来了（`md` = 模型给的 markdown；`None` = 失败，`err` 说原因）
     TaskView {
         md: Option<String>,
@@ -535,6 +541,10 @@ impl App {
                         retry: notice.retry,
                     },
                     crate::log::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
+                    crate::log::Kind::Stream => UiEvent::ToolStream {
+                        key: notice.key,
+                        chunk: notice.text,
+                    },
                     crate::log::Kind::Warn => UiEvent::Notice(notice.text),
                     // 诊断级：`emit` 已经拦掉了（装了出口就永不落地），这里只是穷尽分支
                     crate::log::Kind::Debug => return false,
@@ -949,6 +959,7 @@ impl App {
                 _ => self.push_retry(&key, &text),
             },
             UiEvent::RetryDone { key } => self.clear_retry(&key),
+            UiEvent::ToolStream { key, chunk } => self.append_tool_stream(&key, &chunk),
             UiEvent::TaskView { md, err } => self.apply_task_view(md, err),
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
             UiEvent::Turn(TurnEvent::ReasoningDelta { text: _ }) => {
@@ -2938,6 +2949,39 @@ impl App {
     }
 
     /// 这串进度结束了（`with_retry` 出口）：撤掉那个块 / 状态栏那格。
+    /// **流式输出**：把 `chunk` 追加到那条**正在跑**的工具行正文里（同 `finish_tool` 的匹配口径：
+    /// 从后往前找 `name == key` 且 `Running` 的那一行）。
+    ///
+    /// - 没有在跑的那一行（已经结束 / 没建）→ **静默丢弃**：这不是告警，只是晚到的尾巴；
+    /// - 只留尾部 `STREAM_TAIL` 字节：10 分钟的脚本能吐几十 MB，界面只需要“最新一段”
+    ///   （全文由工具结束时的那份 body 负责，它自己会落盘/截断）。
+    fn append_tool_stream(&mut self, key: &str, chunk: &str) {
+        const STREAM_TAIL: usize = 8 * 1024;
+        for cell in self.transcript.cells.iter_mut().rev() {
+            if let Cell::Tool {
+                name,
+                status: Status::Running,
+                body,
+                ..
+            } = cell
+                && name == key
+            {
+                let text = body.get_or_insert_with(String::new);
+                text.push_str(chunk);
+                if text.len() > STREAM_TAIL {
+                    // 按字符边界砍（中文不能切坏）
+                    let cut = text.len() - STREAM_TAIL;
+                    let cut = (cut..text.len())
+                        .find(|i| text.is_char_boundary(*i))
+                        .unwrap_or(text.len());
+                    text.drain(..cut);
+                }
+                self.needs_draw = true;
+                return;
+            }
+        }
+    }
+
     fn clear_retry(&mut self, key: &str) {
         self.transcript.cells.retain(|cell| match cell {
             Cell::Retry { key: k, .. } => k != key,
@@ -4671,6 +4715,48 @@ mod tests {
             flat.contains("上一回合失败·⏎重试"),
             "placeholder 里说：{flat}"
         );
+    }
+
+    /// **流式输出**（`UiEvent::ToolStream`）：追加到那条**正在跑**的工具行正文里，
+    /// 工具结算时被完整结果替换；没有在跑的行（晚到的尾巴）则静默丢弃。
+    #[test]
+    fn tool_stream_appends_to_the_running_row() {
+        let mut app = test_app();
+        app.lean = false; // 简洁模式会隐藏**成功**工具行的正文，这条用例要看正文
+        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+            name: "exec".into(),
+            arguments: "{}".into(),
+        }));
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "exec".into(),
+            chunk: "tick 0\n".into(),
+        });
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "exec".into(),
+            chunk: "tick 1\n".into(),
+        });
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("tick0"), "跑到一半的输出该看见：{flat}");
+        assert!(flat.contains("tick1"), "{flat}");
+
+        // 结算：完整结果替换流式那一段（不是叠加）
+        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
+            name: "exec".into(),
+            text: "最终结果".into(),
+            arguments: "{}".into(),
+            status: crate::tools::Status::Success,
+        }));
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("最终结果"), "{flat}");
+        assert!(!flat.contains("tick0"), "流式那一段该被替换：{flat}");
+
+        // 没有在跑的行 → 丢弃，不 panic
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "exec".into(),
+            chunk: "late".into(),
+        });
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(!flat.contains("late"), "晚到的尾巴该丢掉：{flat}");
     }
 
     #[test]

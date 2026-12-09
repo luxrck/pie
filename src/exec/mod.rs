@@ -42,7 +42,7 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 // `history()` 的来龙去脉见 `docs/repl-tool.md`。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
+    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n- 跑得久就给界面报进度：`progress(...)`（就地刷新一行，不进消息流）；`print` 的输出会**实时**出现在工具行正文里。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
 )]
 pub struct Exec {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
@@ -147,26 +147,55 @@ impl Tool for Exec {
                     }
                 },
             };
-            match host
+            // **事件出口**：进度 → 消息流里就地刷新的那一块；流式输出 → 工具行正文。
+            // 每次调用重装一遍：`key` 要钉住本次的工具名（`Cell::Tool` 也是按名字匹配的）。
+            let key = ctx.name.clone();
+            let sink_key = key.clone();
+            host.on_event(Arc::new(move |value: &serde_json::Value| {
+                let key = &sink_key;
+                match value.get("event").and_then(serde_json::Value::as_str) {
+                    Some("progress") => {
+                        if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
+                            crate::log::progress(&key, text);
+                        }
+                    }
+                    Some("stream") => {
+                        if let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
+                        {
+                            crate::log::stream(&key, chunk);
+                        }
+                    }
+                    _ => {}
+                }
+            }));
+            let outcome = match host
                 .request(payload.clone(), ctx.cancel.as_ref(), deadline, interrupt)
                 .await
             {
                 Ok(Outcome::Reply(value)) => match serde_json::from_value::<Reply>(value) {
-                    Ok(reply) => return Ok(format_reply(reply, &ctx, _max_lines, _max_bytes)),
-                    Err(e) => last = Some(format!("[exec] 解释器返回了非法 JSON: {e}")),
+                    Ok(reply) => Ok(format_reply(reply, &ctx, _max_lines, _max_bytes)),
+                    Err(e) => {
+                        last = Some(format!("[exec] 解释器返回了非法 JSON: {e}"));
+                        continue;
+                    }
                 },
-                Ok(Outcome::Cancelled) => return Ok(ToolOutput::text(CANCEL_TEXT)),
+                Ok(Outcome::Cancelled) => Ok(ToolOutput::text(CANCEL_TEXT)),
                 Ok(Outcome::TimedOut) => {
                     // 宽限期内没停住 → 已杀进程组；下次调用会重启（状态丢失）。
-                    return Ok(ToolOutput::text(format!(
+                    Ok(ToolOutput::text(format!(
                         "[exec] 执行超过 {}s 仍未停下，解释器已重启（之前的变量丢失）",
                         crate::tools::effective_timeout(timeout_seconds, None)
                             .map_or(0, |d| d.as_secs())
-                    )));
+                    )))
                 }
-                Err(e) => last = Some(e),
-            }
-            *guard = None; // 下一轮重起
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            // 一次调用结束时把「进度块」撤掉（`progress()` 报的那行是**临时**的）。
+            crate::log::progress_done(&key, "");
+            return outcome;
         }
         Err(ToolError(
             last.unwrap_or_else(|| "[exec] 解释器不可用".to_string()),
@@ -277,6 +306,12 @@ while True:
         payload = {"stdout": "", "stderr": "oops\n", "error": None}
     elif code == "error":
         payload = {"stdout": "", "stderr": "", "error": "ValueError: boom"}
+    elif code.startswith("events:"):
+        # 先发事件帧（不带 id），再回那一帧应答：验证事件不会打乱 id 配对
+        payload = {"stdout": "done\n", "stderr": "", "error": None}
+        out.write(json.dumps({"event": "progress", "text": "1/1"}) + "\n")
+        out.write(json.dumps({"event": "stream", "stream": "stdout", "chunk": "tick\n"}) + "\n")
+        out.flush()
     elif code.startswith("ns:"):
         # 一段足够长的输出（测截断）
         payload = {"stdout": "".join("line%d\n" % i for i in range(1, 20)),
@@ -390,6 +425,17 @@ while True:
         let t = run_code(&reg, &ctx, py, "error").await;
         assert_eq!(t.to_text(), "ValueError: boom");
         // 异常是 REPL 的正常输出，不是工具失败（dispatch 返回 Ok）
+    }
+
+    /// **事件帧不影响应答**：驱动先发 `progress` / `stream` 两帧，再回那一帧带 `id` 的应答 ——
+    /// `request` 必须照旧拿到自己的应答（事件走的是另一条路，不参与 `id` 配对）。
+    #[tokio::test]
+    async fn event_frames_do_not_disturb_the_reply() {
+        let Some(py) = python3() else { return };
+        let reg = registry();
+        let ctx = ctx_at(&tempdir("events"));
+        let out = run_code(&reg, &ctx, py, "events:any").await;
+        assert_eq!(out.to_text(), "done\n", "{out:?}");
     }
 
     /// `exec` **不带头区**（`exec`/`defined`/`new` 那三行已删）：正文就是全部结果。

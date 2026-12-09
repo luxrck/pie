@@ -132,7 +132,14 @@ pub struct PyHost {
     generation: AtomicU64,
     /// 子进程 stderr 的尾巴（出错时附上）。
     stderr_tail: Arc<Mutex<Vec<String>>>,
+    /// **事件帧的出口**（`{"event": …}` 那些行：进度 / 流式输出）。
+    ///
+    /// 与应答（`id` 配对）分开：事件可以有任意多条、不需要谁来等。没装（`None`）就丢掉。
+    events: EventSink,
 }
+
+/// 事件出口：宿主每收到一条 `{"event": …}` 就调一次（在**读线程**上跑，要快）。
+pub type EventSink = Arc<Mutex<Option<Arc<dyn Fn(&Value) + Send + Sync>>>>;
 
 impl PyHost {
     /// 起一个宿主：spawn + 读首行清单（原样返回，由调用方解释）。
@@ -168,10 +175,18 @@ impl PyHost {
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(None)),
         });
         let (manifest, stdin) = host.spawn().await?;
         *host.stdin.lock().await = Some(stdin);
         Ok((host, manifest))
+    }
+
+    /// 装一个**事件出口**（`{"event": …}` 帧的消费者）：进度 / 流式输出走这里。
+    ///
+    /// 每条事件在**读线程**上同步回调 —— 别在里面做重活（`log::progress` 这种就够）。
+    pub fn on_event(&self, sink: Arc<dyn Fn(&Value) + Send + Sync>) {
+        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     /// 起子进程 + 读首行清单，把剩下的 stdout 交给读线程；返回 `stdin` 让调用方自己存
@@ -260,6 +275,7 @@ impl PyHost {
             Arc::clone(&self.alive),
             generation,
             spec.label.clone(),
+            Arc::clone(&self.events),
         ));
         Ok((manifest, stdin))
     }
@@ -422,6 +438,7 @@ async fn reader_loop(
     alive: Arc<AtomicBool>,
     generation: u64,
     label: String,
+    events: EventSink,
 ) {
     let mut lines = reader.lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -446,6 +463,18 @@ async fn reader_loop(
                 alive.store(false, Ordering::SeqCst);
             } else {
                 let _ = child_stdin.flush().await;
+            }
+            continue;
+        }
+        // **事件帧**（`{"event": …}`）：进度 / 流式输出，任意多条，不参与应答配对。
+        if value.get("event").is_some() {
+            if let Some(sink) = events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
+                sink(&value);
             }
             continue;
         }
@@ -540,6 +569,61 @@ while True:
     out.write(json.dumps({"id": req["id"], "echo": req.get("echo"), "pid": os.getpid()}) + "\n")
     out.flush()
 "#;
+
+    /// **事件帧**（`{"event": …}`）走 sink，**不打断应答配对**：驱动先发两帧事件、再回那一帧
+    /// 带 `id` 的应答，`request` 必须拿到应答而不是被事件带偏。
+    #[tokio::test]
+    async fn event_frames_go_to_the_sink_not_the_reply() {
+        let Some(_py) = python3() else { return };
+        const TALKATIVE: &str = r#"
+import json, os, sys
+inp = os.fdopen(os.dup(sys.stdin.fileno()), "r", encoding="utf-8", buffering=1)
+out = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+out.write(json.dumps({"ready": True}) + "\n"); out.flush()
+while True:
+    line = inp.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    out.write(json.dumps({"event": "progress", "text": "1/2"}) + "\n")
+    out.write(json.dumps({"event": "stream", "stream": "stdout", "chunk": "tick"}) + "\n")
+    out.write(json.dumps({"event": "progress", "text": "2/2"}) + "\n")
+    out.write(json.dumps({"id": req["id"], "stdout": "done"}) + "\n")
+    out.flush()
+"#;
+        let host = start(TALKATIVE).await;
+        let got: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_out = Arc::clone(&got);
+        host.on_event(Arc::new(move |value: &Value| {
+            sink_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(value.clone());
+        }));
+
+        let out = host
+            .request(json!({}), None, None, no_interrupt())
+            .await
+            .expect("回帧");
+        let value = match out {
+            Outcome::Reply(value) => value,
+            Outcome::Cancelled | Outcome::TimedOut => panic!("不该被取消/超时"),
+        };
+        assert_eq!(value["stdout"], "done", "应答照旧按 id 配对");
+
+        // 事件是**异步**读线程回调的：给它几毫秒落地
+        for _ in 0..100 {
+            if got.lock().unwrap_or_else(|e| e.into_inner()).len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let events = got.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(events.len(), 3, "三帧事件都该到：{events:?}");
+        assert_eq!(events[0]["text"], "1/2");
+        assert_eq!(events[1]["chunk"], "tick");
+        assert_eq!(events[2]["text"], "2/2");
+    }
 
     async fn start(driver: &str) -> Arc<PyHost> {
         let py = python3().expect("调用方先查过");

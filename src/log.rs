@@ -29,6 +29,9 @@ pub enum Kind {
     Warn,
     /// 进度：同一个块就地刷新（重试次数…）
     Progress,
+    /// **流式输出**（工具边跑边吐的文）：TUI 把它追加到那条工具行正文里；
+    /// 非 TUI 形态**丢掉**（那是给眼睛看的，写 stderr 会刷屏）。
+    Stream,
     /// 这串进度结束了（成功或放弃）：把那个块撤掉
     ProgressDone,
     /// **诊断级**（工具附件契约、历史修复记账…）：TUI 里**永远不画**；要看得开 `PIE_DEBUG`
@@ -157,6 +160,17 @@ pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
 /// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
 ///
 /// `text` 非空 = 收尾那一行打完再换行（非 TUI 时就地刷新出最终形态，如 `✓ 3 轮 · 8 steps`）。
+/// **流式输出**（`exec` 打印的东西 / `bash` 跑到一半的输出）：`key` = 哪个工具（现在就
+/// 是工具名）：TUI 把它**追加到那条正在跑的工具行正文**里。非 TUI 形态一律丢掉。
+pub fn stream(key: &str, chunk: impl Into<String>) {
+    emit(Notice {
+        kind: Kind::Stream,
+        key: key.to_string(),
+        text: chunk.into(),
+        retry: None,
+    })
+}
+
 pub fn progress_done(key: &str, text: impl Into<String>) {
     emit(Notice {
         kind: Kind::ProgressDone,
@@ -448,6 +462,10 @@ fn emit(notice: Notice) {
         }
         return;
     }
+    // 流式输出：只服务 TUI（没装出口就丢掉）；**永不走下面的 stderr 分支**
+    if notice.kind == Kind::Stream && slot_lock().is_none() {
+        return;
+    }
     let handled = slot_lock()
         .as_ref()
         .map(|sink| sink(notice.clone()))
@@ -519,6 +537,8 @@ fn emit(notice: Notice) {
                 *open = None;
             }
         }
+        // 流式输出在非 TUI 形态一律丢掉（上面已拦）
+        Kind::Stream => {}
     }
     let _ = err.flush();
 }

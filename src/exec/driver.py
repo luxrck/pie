@@ -220,9 +220,75 @@ def _send(payload):
     proto_out.flush()
 
 
+# ---------------------------------------------------------------- 事件（进度 / 流式输出）
+#
+# 与应答分开：事件帧是 `{"event": …}`，**不带 `id`**（任意多条，不需要谁来等）。
+# Rust 侧 `host.rs` 的读线程认出来就转给工具（进度 → 就地刷新的块；流 → 工具行正文）。
+def _emit(event, **fields):
+    payload = {"event": event}
+    payload.update(fields)
+    _send(payload)
+
+
+def progress(text):
+    """给界面报一行**进度**（就地刷新，不进消息流）。脚本里直接 `progress("3/8")`。"""
+    _emit("progress", text=str(text))
+
+
+# 流式输出：把 cell 期间的 stdout/stderr **边跑边**发（节流：>=80ms 或 >=4KB 才发一帧）。
+# `capture_output()` 已经把 `sys.stdout` 换成它自己的 StringIO；我们把那层再包一个 tee：
+#   写的时候既转给原来的捕获器（最终 payload 仍然是完整文本），又发一帧增量给界面。
+_STREAM_EVERY = 0.08
+_STREAM_CHUNK = 4096
+
+
+class _Tee:
+    def __init__(self, inner, stream):
+        self._inner = inner
+        self._stream = stream          # "stdout" / "stderr"
+        self._buf = []
+        self._size = 0
+        self._at = time.monotonic()
+
+    def write(self, s):
+        self._inner.write(s)
+        self._buf.append(s)
+        self._size += len(s)
+        now = time.monotonic()
+        if self._size >= _STREAM_CHUNK or now - self._at >= _STREAM_EVERY:
+            self._flush()
+        return len(s)
+
+    def _flush(self):
+        if not self._buf:
+            return
+        chunk = "".join(self._buf)
+        self._buf.clear()
+        self._size = 0
+        self._at = time.monotonic()
+        try:
+            _emit("stream", stream=self._stream, chunk=chunk)
+        except Exception:
+            pass  # 管子断了（父退出）→ 静默；真正收尾时会发现 EOF
+
+    def flush(self):
+        self._flush()
+        try:
+            self._inner.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 # 首行清单放在**准备工作全做完之后**：对端在启动期等它，等不到就把「驱动起不来」
 # （缺 IPython / import 报错）当成启动失败 —— 比「起来了但一调就死」清楚得多
 # （所以这一行不能摆在文件开头）。
+# `progress()` 注入得晚一点：它的实现（`_emit`）在下面才定义
+shell.user_ns["progress"] = progress
+shell.user_ns_hidden["progress"] = progress
+
 _send({"ready": True})
 
 
@@ -249,7 +315,16 @@ while True:
     _images.clear()
     try:
         with capture_output() as cap:
-            result = shell.run_cell(code, store_history=True)
+            # 把捕获器再包一层：边写边把增量发给界面（最终全文仍来自 cap.*）
+            orig_out, orig_err = sys.stdout, sys.stderr
+            tee_out, tee_err = _Tee(orig_out, "stdout"), _Tee(orig_err, "stderr")
+            sys.stdout, sys.stderr = tee_out, tee_err
+            try:
+                result = shell.run_cell(code, store_history=True)
+            finally:
+                tee_out._flush()
+                tee_err._flush()
+                sys.stdout, sys.stderr = orig_out, orig_err
         stdout = cap.stdout
         # display() 的富文本里能取 text/plain 的，也算作输出（图像之类取不到就跳过）。
         for output in getattr(cap, "outputs", []):

@@ -154,6 +154,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   ⚠ `exec` 的 `function.description` 走 **`#[schemars(description = …)]` 显式给**（不再加 doc 注释）：
   schemars 会把 doc 里的单换行**合并成空格**，而那份描述要多行（同 `Edit`）。改它 = 改模型选工具时的判据 ——
   往「什么时候该用 exec」的方向写（多段 Python / 贵的准备 / 画图 → exec；一次性命令 → bash）。
+- **进度 / 流式输出**（2026-12-09）：driver 在 `capture_output()` 里再包一层 tee（`_Tee`），
+  把 `stdout`/`stderr` 的增量按 80ms / 4KB 节流发 `{"event":"stream"}` 帧；`progress(text)` 发
+  `{"event":"progress"}`。`exec/host.rs` 的读线程先认 `event` 帧（走 `EventSink`，**不参与 `id` 配对**），
+  再由 `exec` 转成 `log::stream` / `log::progress` —— TUI 侧：流式追加到**正在跑**的工具行正文
+  （`UiEvent::ToolStream`，尾部只留 8KB），进度是就地刷新的块（跑完 `progress_done` 撤掉）。
+  非 TUI 形态：流式输出**丢掉**（不是日志），进度照旧走 stderr 的就地刷新。
 - **解释器里有 `history()`（历史即数据）**：读的是 `Session::write_transcript` **每轮开头**
   重写的转录快照（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 交给 driver）。
   ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在 `%who` 里
