@@ -758,18 +758,28 @@ class Pie:
         在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执。
         `p.batch(..)` 的每条 item 拿到的就是它；要可复盘的子会话用 `p.spawn(..)`。
         """
-    def at(self, ws: Path | str) -> Pie:
-        """在 workspace `ws` 里开一条新会话（= Rust `Pie::at`）。
+    def announce(self) -> bool:
+        """**宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `custom{runtime}`
+        （`inline: true`）+ 持 `.running` 租约 → TUI 的 `/task` / `/tab` / `/info` 看得见它。
 
-        - workspace = `ws`：`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取（不往上找）；
-        - 会话落 `ws/.pie_session/`；那里已经有一条 → 报错（要接着跑用 `load(ws)`）。
+        不是自动的：`at` / `load` / `open` 保持懒建。返回 `False` = 拿不到租约 / 没落点。
+        """
+    def at(self, ws: Path | str) -> Pie:
+        """在 workspace `ws` 里**开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）。
+
+        - workspace = `ws`：`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取；
+        - 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用的是**当前 `Pie` 的配置**。
         """
     def load(self, ws: Path | str) -> Pie:
-        """接上 `ws` 里那条会话（= Rust `Pie::load`）：从 `ws/.pie_session/` 恢复，workspace = `ws`。"""
-    def open(self, ws: Path | str) -> Pie:
-        """打开 `ws` 的会话（= Rust `Pie::open`）：**有就接上、没有就开一条**。
+        """接上 `ws` 里**最近一条**会话（= Rust `Pie::attach(ws, Attach::Latest)`）= CLI 的 `-r`。"""
+    def open(self, ws: Path | str, dir: str | None = ...) -> Pie:
+        """打开 `ws` 的会话（= Rust `Pie::open`）：同 workspace 最近一条，没有就新开一条。
 
-        日常入口（不关心是不是第一次）；要断言状态用 `load`（必须已有）/ `at`（必须没有）。
+        配置按 `ws` 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(ws)` / `load(ws)`。
+
+        `dir=…` = **挂到那个会话目录**（`Attach::Dir`：有就载入、没有就新建），与 CLI 的
+        `-s <路径>` 同一个形态。典型用法：`exec` 内核把自己挂成当前会话的一个子会话
+        （`<宿主会话>/children/exec`），于是它起的子 agent 都落在那棵树下、TUI 里 `/tab` 看得见。
         """
     def save(self) -> None:
         """把当前会话写盘（`chat()` **不会**自动落盘：`at(ws)` 只给了目录）。"""

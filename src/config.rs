@@ -1545,7 +1545,24 @@ impl Config {
                 }
                 Err(e) => return Err(ConfigError::Io(p.to_path_buf(), e.to_string())),
             },
-            None => return Self::load_overlay(&Storage::from_env()),
+            // `PIE_CONFIG_FILE` 指了文件 → 只读那一份（与「显式给文件」同一条路）。
+            // 没指 → 走**覆盖式**两层（全局根 → 作用域根），这是 CLI 的常规口径。
+            None => match Storage::from_env().explicit_config_file(None) {
+                Some(file) => match std::fs::metadata(&file) {
+                    Ok(meta) if meta.is_file() => (file, Storage::from_env()),
+                    Ok(_) => {
+                        return Err(ConfigError::Io(
+                            file,
+                            "PIE_CONFIG_FILE 既不是目录也不是普通文件".to_string(),
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ConfigError::Missing(file));
+                    }
+                    Err(e) => return Err(ConfigError::Io(file, e.to_string())),
+                },
+                None => return Self::load_overlay(&Storage::from_env()),
+            },
         };
         let mut config = if path.exists() {
             let text = std::fs::read_to_string(&path)

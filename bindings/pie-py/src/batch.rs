@@ -400,6 +400,15 @@ impl PyPie {
         }
     }
 
+    /// **宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `custom{runtime}`
+    /// （`inline: true`）+ 持 `.running` 租约，让 TUI 的 `/task` / `/tab` / `/info` 看得见它。
+    ///
+    /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。
+    /// `exec` 内核用它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`）。
+    fn announce(&self) -> bool {
+        self.inner.announce()
+    }
+
     /// 一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
     ///
     /// 在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执、

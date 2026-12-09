@@ -298,6 +298,9 @@ try:
     _ws = os.environ.get("PIE_WORKSPACE") or os.getcwd()
     if _run_dir:
         p = _pie.Pie().open(_ws, dir=_run_dir)
+        # `open` 是懒建的（不写就一个目录都不建）→ 显式宣告，账本里才有 `exec` 这个子会话：
+        # `/task` / `/tab exec` / `/info` 都靠它。
+        p.announce()
     else:
         p = None
         _p_err = "没有 PIE_RUN_DIR（不是从 pie 的 exec 工具起的？）"

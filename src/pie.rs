@@ -621,10 +621,9 @@ impl Pie {
         )
         .map_err(Error::Args)?;
         inner.persist_id = Some(session.path.display().to_string());
-        // 同 `build_child`：让它在账本里可见（exec 内核 attach 到 `<宿主会话>/children/exec`，
-        // 宣告之后 `/tab exec` 才能 tail、`/info` 才能报父子关系）。
-        let mut session = session;
-        session.announce_inline();
+        // ⚠ **不在这里宣告**：`attach` 要保持“懒建”（没写过就一个目录都不建）。
+        // 要让账本看见（比如 exec 内核把自己挂成宿主会话的子会话），由调用方**显式**调
+        // [`Pie::announce`]。
         inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
         let (halt, upstream) = inner.fork_halt();
         inner.halt = halt;
@@ -632,6 +631,16 @@ impl Pie {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// **显式宣告**“这条会话正在跑”：写 `custom{runtime}`（`inline: true`）+ 持 `.running` 租约。
+    ///
+    /// 为什么不是自动的：`attach` / `at` 必须保持“懒建”（没写过就一个目录都不建）；而有些
+    /// 场景（`exec` 内核 = 宿主会话的子会话）**需要**它在账本里出现 —— 那就自己调一下。
+    /// 返回 `false` = 拿不到租约（同目录已有别的进程在跑）/ 没落点（暂存会话）。
+    pub fn announce(&self) -> bool {
+        self.with_session_mut(|s| s.announce_inline())
+            .unwrap_or(false)
     }
 
     /// 派生**一条独立对话**（子任务用）。

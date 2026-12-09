@@ -644,14 +644,15 @@ def test_llm_error_carries_status(env):
 def test_tool_registry_specs_and_tool_defaults():
     cfg = pie.Config()
     names = pie.Registry.builtins(cfg).names()
-    assert names == ["read", "edit", "writ", "bash"]  # `repl` 要显式点名，不在默认集
-    assert "repl" not in names
-    # 绑定这一侧**永远**没有 `repl`：它要真 Python/IPython 环境，是核心的 cargo feature
-    # （默认不编），绑定的 Cargo.toml 只开 `progress`。点名它 = 宿主告警一句、工具集不变。
-    assert pie.Registry.from_spec("repl", cfg).names() == []
-    assert pie.Registry.from_spec("read,edit,writ,bash,repl", cfg).names() == [
-        "read", "edit", "writ", "bash"
+    assert names == ["read", "edit", "writ", "bash"]  # `exec` 要显式点名，不在默认集
+    assert "exec" not in names
+    # `exec`（原来的 `repl`）2026-12-09 起是**基础能力**：没有 cargo feature 门，绑定里也有。
+    assert pie.Registry.from_spec("exec", cfg).names() == ["exec"]
+    assert pie.Registry.from_spec("read,edit,writ,bash,exec", cfg).names() == [
+        "read", "edit", "writ", "bash", "exec"
     ]
+    # 旧名 `repl` 不再是内置名 → 落到「shell 子命令白名单」那一档（= 受限 bash）
+    assert pie.Registry.from_spec("repl", cfg).names() == ["bash"]
     limited = pie.Registry.from_spec("read,ls", cfg)
     assert limited.names() == ["read", "bash"]  # 非内置名 → 受限 bash
 
@@ -839,11 +840,11 @@ def test_llm_without_config_reads_the_config_file(env, monkeypatch, tmp_path):
     assert server.requests[-1]["model"] == "file-model"
     assert server.last_headers["authorization"] == "Bearer file-key"
 
-    # **配置文件优先**：文件里给了 api_key 就用它，`OPENAI_*` 只是兜底（2026-10-27 起的口径）
+    # **环境变量优先**（`feat(config)!: 环境变量优先` 那份口径）：`OPENAI_*` 一设就盖掉文件里的值
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
     assert pie.llm("hi") == "来自配置文件"
-    assert server.last_headers["authorization"] == "Bearer file-key"
+    assert server.last_headers["authorization"] == "Bearer env-key", "env 盖掉文件里的 key"
     assert cfg.model, "env 只在这一路生效，不动传进来的 config"
 
     # 文件里**没给** api_key → 环境变量兜底
@@ -1303,6 +1304,26 @@ def test_session_proxy_must_be_the_first_parameter():
             return text
 
 
+def test_open_with_dir_attaches_to_that_session(tmp_path):
+    """`open(ws, dir=…)` = `Attach::Dir`：**挂到那条会话目录**（有就载入、没有就新建）。
+
+    `exec` 内核就靠它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`），于是它起的
+    子 agent 都落在那棵树下、TUI 的 `/tab`、`/task` 看得见。
+    """
+    import os
+
+    run = tmp_path / "children" / "exec"
+    p = pie.Pie().open(str(tmp_path), dir=str(run))
+    assert p.session_dir() == str(run), "挂到的就是那个目录"
+    assert not run.exists(), "`open` 是**懒建**：没写过就一个目录都不建"
+
+    assert p.announce() is True, "显式宣告：账本里要看得见它"
+    text = (run / "session.jsonl").read_text(encoding="utf-8")
+    assert '"custom_type":"runtime"' in text, "要写 runtime 记录（否则树里扫不到）"
+    assert '"inline":true' in text, "进程内子会话要标 inline（`/cancel` 不许照 pid 发信号）"
+    assert (run / ".running").exists(), "租约在（句柄还攥着 = 在跑）"
+
+
 # ---------------------------------------------------------------- 扇出（= Rust `Pie::spawn`）
 
 
@@ -1590,7 +1611,7 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
         if isinstance(m.get("content"), str) and m["content"] == "父说的话"
     ]
     assert said, "子历史里应当有父说的话"
-    assert said[0].get("source", {}).get("session") == "ws", said[0].get("source")
+    assert said[0].get("source", {}).get("session") == parent.session_id(), said[0].get("source")
 
     # 明确报错：未知目标 / 尾巴不是 user / 夹带 assistant
     async def bad():
@@ -1691,7 +1712,7 @@ def test_fork_named_and_recv(env, tmp_path):
         await lead.send("writer", "写开头")
         got = await writer.recv(timeout=2.0)
         assert got is not None and got["messages"][0]["content"] == "写开头"
-        assert got["from"]["session"] == "ws", got["from"]
+        assert got["from"]["session"] == lead.session_id(), got["from"]
         assert await writer.recv(timeout=0.1) is None   # 取走了
         return await writer.chat("写开头")
 
