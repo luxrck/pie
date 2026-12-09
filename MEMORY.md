@@ -74,9 +74,12 @@
   被 cancel 的 `once` 也不退出（写 `.idle`，转等消息），`wait` 见到 `.idle` **立刻返回**。
   `pie` 现在装了 SIGINT 处理器（`tokio::signal::ctrl_c` → `session.cancel()`，不退出）——
   没有它 SIGINT 就是直接死，`/cancel` 与 `/exit` 没区别。
-  **TUI 视图是一个注册表**（2026-12-09，`src/tui/tabs.rs`）：`View` trait + `Tabs{key→view}`，
-  `active == None` 就是对话。内置 `task:<id>`（tail 那个子会话，200ms 增量、**复用 `Cell`/`Pane` 渲染**）
-  与 `ext:<owner>:<id>`（扩展推的行）；`/tab <key>` 是唯一入口（`/tab` 列全部、`/tab off` 回对话 = Esc）。**key 就是名字**：
+  **TUI 视图只有两块东西**（2026-12-09，`src/tui/tabs.rs`）：`Transcript`（正文的唯一实现：
+  `cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条——**主界面持一个、每个 tab 也持一个**）
+  与 `Tab { label, body: Transcript, follow: Option<Follow> }`；`active == None` 就是对话。
+  `follow = Some`（`task:<id>`，200ms 增量读 `session.jsonl`）与 `None`（`ext:<owner>:<id>`，
+  扩展 `ui.tab-push` 整份替换）——`/tab <key>` 是唯一入口（`/tab` 列全部；**退出 tab 只走 `Esc`**：
+  有活先停，停完再按一下就收掉视图回对话——`/tab off` 已删）。**key 就是名字**：
   agent 用 id（`c03` / `chat-1/c03`），扩展用 `<owner>/<id>`（`ui::key`）；
   **没有 `/tab chat` / `/tab close`**（对话不是 tab；视图没有要销毁的状态）。能同时 tail 多个 task。
   **在 `task:<id>` tab 里回车 = 给那个子 agent 递话**（同一个 `send_to`；回合跑着也能发，不拿会话锁）：

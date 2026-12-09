@@ -35,7 +35,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -49,11 +49,11 @@ use super::files;
 
 use super::input::Input;
 use super::palette;
-use super::pane::{self, Cell, Pane};
+use super::pane::{self, Cell};
 #[cfg(feature = "repl")]
 use super::repl::Repl;
 use super::status::{self, Activity, Snapshot};
-use super::tabs::{KeyOutcome, LinesTab, Tabs, TailTab};
+use super::tabs::{Tab as TabView, Tabs, Transcript};
 use super::theme::{Palette, Status};
 
 /// 当前顶层视图（tab）。
@@ -211,7 +211,9 @@ pub struct App {
     /// 免得为一个同步路径去异步锁会话）。
     storage: crate::config::Storage,
     tx: UnboundedSender<UiEvent>,
-    cells: Vec<Cell>,
+    /// **主界面**那块正文（每个 tab 各有一块自己的，见 [`tabs::Tab`]）。
+    /// 消息流、滚动、拖选、滚动条都在它里面 —— 与 tab 同一份实现。
+    transcript: Transcript,
     input: Input,
     palette: Palette,
     /// `Config.theme` 认不出来时的那句告警，等 `run()` 装好日志出口后再提（现在提会砸屏）。
@@ -223,23 +225,15 @@ pub struct App {
     retry_key: Option<String>,
     /// 思考起点（首个 reasoning 增量时记）
     thought_started: Option<Instant>,
-    /// 距底部的滚动偏移（0 = 贴底跟随）
-    scroll_from_bottom: u16,
-    /// 上一帧的消息流**文本区**（鼠标坐标 → 显示行/列；**不含**右缘那列滚动条）
+    /// 上一帧的正文**文本区**（鼠标坐标 → 显示行/列；**不含**右缘那列滚动条）
     body: Rect,
     /// 上一帧的滚动条那一列（`body` 右边相邻的 1 格；宽度为 0 = 没留）。
-    /// 消息流与 REPL 画布**各有各的那一列**（看当前 tab，两个渲染分支各自赋值）。
+    /// 消息流与 REPL 画布**各有各的那一列**（看当前视图，两个渲染分支各自赋值）。
     bar: Rect,
-    /// 上一帧第一条可见的显示行号（同上；绝对行号 = `scroll_top` + 区域内行偏移）
-    scroll_top: u16,
     /// 上一帧输入框插入符的屏幕单元格（[`Input::caret_position`]）：每帧 `draw` 之后把它
     /// 交给终端（`Terminal::set_cursor_position`）——终端光标一直隐藏着，但它是**输入法**
     /// 定位候选框的锚点，见 [`App::run`] 里的注释。
     caret: Option<(u16, u16)>,
-    /// 消息流面板的跨帧状态：上一帧的排版 + markdown 渲染缓存（复制 / 算滚动范围时按它切源文本）
-    pane: Pane,
-    /// 鼠标框选：起点 / 终点（**绝对**显示行, 单元格列）；`None` = 没在选
-    selection: Option<((u16, u16), (u16, u16))>,
     /// 左键正在拖哪个「文本面」（按下的那一刻定下，拖动中不变）
     drag: Option<Surface>,
     /// 右下的临时提示（复制完弹一条，`TOAST_TTL` 后自消）
@@ -480,7 +474,7 @@ impl App {
             cancel,
             storage,
             tx,
-            cells,
+            transcript: Transcript::with_cells(cells),
             input,
             palette,
             theme_warning,
@@ -489,13 +483,9 @@ impl App {
             activity: Activity::Idle,
             retry_key: None,
             thought_started: None,
-            scroll_from_bottom: 0,
             body: Rect::default(),
             bar: Rect::default(),
-            scroll_top: 0,
             caret: None,
-            pane: Pane::default(),
-            selection: None,
             drag: None,
             toast: None,
             copier: clipboard::Copier::with_mode(clipboard_mode),
@@ -716,32 +706,33 @@ impl App {
                 self.drag = None;
                 match self.surface_at(mouse.column, mouse.row) {
                     Some(Surface::Input) => {
-                        self.selection = None;
+                        self.transcript.selection = None;
                         self.input.selection_start(mouse.column, mouse.row);
                         self.drag = Some(Surface::Input);
                     }
                     Some(Surface::Log) => {
                         self.input.clear_selection();
-                        self.selection = self.cell_at(mouse.column, mouse.row).map(|pt| (pt, pt));
-                        self.drag = self.selection.map(|_| Surface::Log);
+                        let pt = self.body().cell_at(mouse.column, mouse.row);
+                        self.body_mut().selection = pt.map(|pt| (pt, pt));
+                        self.drag = pt.map(|_| Surface::Log);
                     }
                     // 滚动条：点/拖都只改消息流的滚动偏移（不产生选区）
                     Some(Surface::Scrollbar) => {
                         self.input.clear_selection();
-                        self.selection = None;
+                        self.transcript.selection = None;
                         self.drag = Some(Surface::Scrollbar);
                         self.scrollbar_jump(mouse.row);
                     }
-                    None => self.selection = None,
+                    None => self.transcript.selection = None,
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => match self.drag {
                 Some(Surface::Input) => self.input.selection_extend(mouse.column, mouse.row),
                 Some(Surface::Log) => {
-                    if let Some((start, _)) = self.selection
-                        && let Some(pt) = self.cell_at(mouse.column, mouse.row)
+                    if let Some((start, _)) = self.body().selection
+                        && let Some(pt) = self.body().cell_at(mouse.column, mouse.row)
                     {
-                        self.selection = Some((start, pt));
+                        self.body_mut().selection = Some((start, pt));
                     }
                 }
                 Some(Surface::Scrollbar) => self.scrollbar_jump(mouse.row),
@@ -796,23 +787,37 @@ impl App {
     ///
     /// 不按 thumb 尺寸做精确抓取（拖动时会“跳”到线性位置）——第一版够用，也不会因为
     /// thumb 长度变化而抖。
+    /// 当前正文那一块：主界面的是 `self.transcript`，tab 的是它自己的（同一个类型）。
+    fn body(&self) -> &Transcript {
+        match self.tabs.active() {
+            Some(tab) => &tab.body,
+            None => &self.transcript,
+        }
+    }
+
+    fn body_mut(&mut self) -> &mut Transcript {
+        match self.tabs.active_mut() {
+            Some(tab) => &mut tab.body,
+            None => &mut self.transcript,
+        }
+    }
+
+    /// 点/拖滚动条：把屏幕行线性映到**当前视图**的滚动偏移（消息流 / tab / REPL 画布各滚各的）。
+    ///
+    /// 于是输入框 / 状态栏（各自在垂直布局的下面几行）跟本函数毫无关系，拖动滚动条不会碰它们；
+    /// 输入框自己的视口滚动只由「滚轮悬在它上面」驱动（[`Self::wheel`]）。
+    ///
+    /// 不按 thumb 尺寸做精确抓取（拖动时会“跳”到线性位置）——第一版够用，也不会因为
+    /// thumb 长度变化而抖。
     fn scrollbar_jump(&mut self, row: u16) {
         #[cfg(feature = "repl")]
         if self.tab == Tab::Repl {
-            // 画布那份：`Repl` 自己按上一帧的行数/高度换算（画布视图下 `self.body` 是空的）
+            // 画布那份：`Repl` 自己按上一帧的行数/高度换算
             self.repl
                 .jump_to_row(row.saturating_sub(self.bar.y) as usize);
             return;
         }
-        let height = self.body.height as usize;
-        let total = self.pane.total();
-        if height == 0 || total <= height {
-            return; // 没溢出：滚动条根本没画
-        }
-        let y = (row.saturating_sub(self.body.y) as usize).min(height - 1);
-        let max_off = total - height;
-        let offset = y * max_off / (height - 1).max(1);
-        self.scroll_from_bottom = (max_off - offset) as u16;
+        self.body_mut().jump_to_row(row);
     }
 
     /// 松开鼠标：从**正在拖的那个面**取选区文本，写剪贴板 + 右下角弹一条提示。
@@ -822,7 +827,7 @@ impl App {
     /// 那个零宽选区）。
     fn finish_drag(&mut self, target: Surface) {
         let text = match target {
-            Surface::Log => self.take_selection_text(),
+            Surface::Log => self.body_mut().take_selection_text(),
             Surface::Input => self.input.take_selection(),
             // 滚动条上没有文本可取（松开就是结束拖动了）
             Surface::Scrollbar => None,
@@ -837,17 +842,6 @@ impl App {
             "复制失败：剪贴板不可用".to_string()
         };
         self.toast(msg, copied);
-    }
-
-    /// 屏幕坐标 → 选区的 `(绝对显示行, 单元格列)`；超出消息流区域就贴到边上。
-    fn cell_at(&self, column: u16, row: u16) -> Option<(u16, u16)> {
-        let area = self.body;
-        if area.width == 0 || area.height == 0 {
-            return None;
-        }
-        let col = column.saturating_sub(area.x).min(area.width - 1);
-        let line = row.saturating_sub(area.y).min(area.height - 1);
-        Some((self.scroll_top.saturating_add(line), col))
     }
 
     /// 弹一条右下角临时提示（`TOAST_TTL` 后自消）。
@@ -889,20 +883,6 @@ impl App {
         );
     }
 
-    /// 取走选区文本（不碰剪贴板——这一半是纯逻辑，好测）。空选区返回 `None`。
-    fn take_selection_text(&mut self) -> Option<String> {
-        let ((r1, c1), (r2, c2)) = self.selection.take()?;
-        let ((r1, c1), (r2, c2)) = if (r1, c1) <= (r2, c2) {
-            ((r1, c1), (r2, c2))
-        } else {
-            ((r2, c2), (r1, c1))
-        };
-        let text = self
-            .pane
-            .slice_text(r1 as usize, c1 as usize, r2 as usize, c2 as usize);
-        (!text.is_empty()).then_some(text)
-    }
-
     /// 画 REPL 画布：返回 `true` = 这一帧正文区归它。
     ///
     /// 没开 `repl` feature 时这个构建里根本没有画布 —— 返回 `false`，正文区自然落到消息流。
@@ -914,7 +894,7 @@ impl App {
         // 画布：正文区整块归它（消息流这一帧不排版）；右缘照样**固定**留 1 列给它自己的
         // 滚动条（画布也折行、也吃 `width`，同样不能「有溢出才留」）。
         self.body = Rect::default();
-        self.scroll_top = 0;
+        self.transcript.top = 0;
         let bar_w = u16::from(body.width > 2);
         self.bar = Rect {
             x: body.right() - bar_w,
@@ -942,74 +922,6 @@ impl App {
         false
     }
 
-    /// 画当前视图的滚动条：**只有真的溢出才画**（否则 thumb 会铺满整条轨道，像块实心的）。
-    ///
-    /// 轨道那一列宽度是**固定**留出来的（见 `render`），画不画都不影响排版 —— 消息流与 REPL 画布
-    /// 各调一次，`total` / `top` / `height` 都是各自那一份。
-    fn render_scrollbar(
-        &self,
-        frame: &mut Frame,
-        bar: Rect,
-        total: usize,
-        top: usize,
-        height: u16,
-    ) {
-        if bar.width == 0 || total <= height as usize {
-            return;
-        }
-        // `top` 是「顶部显示行」（满量程 `total - height`），而 ratatui 把 `position` 的满量程当成
-        // `content_length - 1`（`thumb_start = position*track/(content-1+viewport)`）——直接传「总行数」
-        // 会让分母多算 `height - 1`：滚到底 thumb 只到轨道 `total/(total+height-1)` 处，永远差一截。
-        // 改传「可滚位置数」（满量程正好 = 最大偏移 `total - height`）两边才对上。
-        let mut state = ScrollbarState::new(total - height as usize + 1)
-            .position(top)
-            .viewport_content_length(height as usize);
-        frame.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .thumb_symbol("▐")
-                .track_symbol(None) // 只画 thumb（codex / claude code 那种极简风）
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_style(Style::default().fg(self.palette.cancelled)),
-            bar,
-            &mut state,
-        );
-    }
-
-    /// 框选高亮：选中的单元格换成 accent 底 + accent_text 字（同终端选择 / 输入框选中）。
-    ///
-    /// 在消息流渲染**之后**直接改 buf 里的单元格样式——纯几何（跟屏幕上真正显示的行列一致），
-    /// 不需要知道折行是怎么折的。
-    fn paint_selection(&self, frame: &mut Frame, body: Rect) {
-        let Some(((r1, c1), (r2, c2))) = self.selection else {
-            return;
-        };
-        let ((r1, c1), (r2, c2)) = if (r1, c1) <= (r2, c2) {
-            ((r1, c1), (r2, c2))
-        } else {
-            ((r2, c2), (r1, c1))
-        };
-        let style = self.palette.style_selection();
-        let buf = frame.buffer_mut();
-        for r in r1..=r2 {
-            let Some(line) = r.checked_sub(self.scroll_top) else {
-                continue;
-            };
-            if line >= body.height {
-                break; // 越往下越不可见，后面都不用画
-            }
-            let from = if r == r1 { c1 } else { 0 };
-            let to = if r == r2 {
-                c2.saturating_add(1) // 光标压住的那个单元格也算
-            } else {
-                body.width
-            };
-            for x in from..to.min(body.width) {
-                buf[(body.x + x, body.y + line)].set_style(style);
-            }
-        }
-    }
-
     fn on_key(&mut self, key: KeyEvent) {
         // 有对话框在等回答：**键盘全部归它**（模态）。放在最前面：连扩展的按键拦截也轮不到
         // （用户正在回答问题，不该被 `on-key` 抢）。
@@ -1020,22 +932,6 @@ impl App {
         // 扩展先看（"扩展优先于内置"），但**停止/退出通道永不经过 guest**（见 `ext_consumes_key`）。
         if self.ext_consumes_key(&key) {
             return;
-        }
-        // 正文区归某个 tab 时，**键先给它**（`Close` = Esc 回对话）。
-        if self.tabs.active_key().is_some() {
-            let outcome = self
-                .tabs
-                .active_mut()
-                .map(|v| v.on_key(&key))
-                .unwrap_or(KeyOutcome::Ignored);
-            match outcome {
-                KeyOutcome::Consumed => return,
-                KeyOutcome::Close => {
-                    self.show_chat();
-                    return;
-                }
-                KeyOutcome::Ignored => {}
-            }
         }
         // REPL 画布自己的键（`Alt+↑↓` / `PgUp`/`PgDn` 滚的是画布）。语义住在 `Repl::on_key`，
         // 这里只转发：少一个“这个键在两个视图里意思不同”的分叉点。
@@ -1069,8 +965,8 @@ impl App {
             // Alt+↑/↓：不依赖鼠标的滚动（终端不上报鼠标事件时用：OHOS 模拟器 / 某些
             // Windows 控制台）。步长与滚轮一致（3 行）。
             // 正 = 往历史更早处（同 [`Self::scroll`] 的口径）：↑ 看更早、↓ 回底部。
-            (KeyCode::Up, ..) if alt => self.scroll(3),
-            (KeyCode::Down, ..) if alt => self.scroll(-3),
+            (KeyCode::Up, ..) if alt => self.body_mut().scroll(3),
+            (KeyCode::Down, ..) if alt => self.body_mut().scroll(-3),
             // PgUp：**有输入历史、输入框又空着（或正在翻历史）**时翻历史 —— 同 ↑ 的口径，
             // 这样 `-r` 回来连按 PgUp 就能把当初的提问一条条提上来；否则滚消息流。
             // PgDn 只在「已经在翻历史」时接历史，否则照旧滚（否则滚上去之后 PgDn 回不到底部）。
@@ -1082,8 +978,8 @@ impl App {
                 self.input.history_prev()
             }
             (KeyCode::PageDown, ..) if self.input.history_active() => self.input.history_next(),
-            (KeyCode::PageUp, ..) => self.scroll(8),
-            (KeyCode::PageDown, ..) => self.scroll(-8),
+            (KeyCode::PageUp, ..) => self.body_mut().scroll(8),
+            (KeyCode::PageDown, ..) => self.body_mut().scroll(-8),
             // 补全面板开着时：Tab 接受候选、↑/↓ 切候选
             (KeyCode::Tab, ..) if self.palette_visible() => self.palette_accept(),
             // `@` token 在、索引还没落地（刚敲下 `@` 那一两帧）时，Tab 不能变成一个字面
@@ -1151,12 +1047,12 @@ impl App {
                         since: Instant::now(),
                     };
                 }
-                Cell::push_assistant_text(&mut self.cells, &delta);
+                Cell::push_assistant_text(&mut self.transcript.cells, &delta);
             }
             UiEvent::Turn(TurnEvent::Answer { text }) => {
                 self.settle_retry();
                 self.settle_thought();
-                Cell::push_assistant_text(&mut self.cells, &text);
+                Cell::push_assistant_text(&mut self.transcript.cells, &text);
             }
             UiEvent::Turn(TurnEvent::ToolCall { name, arguments }) => {
                 self.settle_retry();
@@ -1167,7 +1063,7 @@ impl App {
                 // REPL 画布并行记一份（消息流里仍留一行摘要）
                 #[cfg(feature = "repl")]
                 self.repl.on_tool_call(&name, &arguments);
-                self.cells.push(Cell::Tool {
+                self.transcript.cells.push(Cell::Tool {
                     name,
                     summary: pane::tool_summary(&arguments),
                     status: Status::Running,
@@ -1188,7 +1084,7 @@ impl App {
                 let status = pane::tool_status_flagged(status);
                 #[cfg(feature = "repl")]
                 self.repl.on_tool_result(&name, &text, status, &images);
-                Cell::finish_tool(&mut self.cells, &name, status, &text);
+                Cell::finish_tool(&mut self.transcript.cells, &name, status, &text);
                 self.activity = Activity::Tool {
                     since: Instant::now(),
                 };
@@ -1213,7 +1109,7 @@ impl App {
                         "这条命令需要终端 → 换成 `!!{cmd}` 重跑（会交给终端，Esc 不再生效）"
                     ));
                 }
-                Cell::finish_tool(&mut self.cells, "bash", status, &body);
+                Cell::finish_tool(&mut self.transcript.cells, "bash", status, &body);
             }
             UiEvent::TurnDone(result, snapshot) => {
                 self.settle_retry();
@@ -1228,22 +1124,22 @@ impl App {
                 match result {
                     Ok(text) if text == crate::cancel::CANCEL_TEXT => {
                         // 没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹
-                        Cell::cancel_running(&mut self.cells);
+                        Cell::cancel_running(&mut self.transcript.cells);
                         // 取消成功：历史里已经有一条终止消息（在 session 里写的），这里只提示一下
                         self.push_notice("已停止");
                     }
                     Ok(text) => {
                         // 非流式时正文是由 Answer 事件推的；这里只防 “既没流式也没 Answer” 的极端情况
                         if !text.is_empty()
-                            && !self.cells.iter().rev().take(3).any(
+                            && !self.transcript.cells.iter().rev().take(3).any(
                                 |c| matches!(c, Cell::Assistant { text: t, .. } if !t.is_empty()),
                             )
                         {
-                            Cell::push_assistant_text(&mut self.cells, &text);
+                            Cell::push_assistant_text(&mut self.transcript.cells, &text);
                         }
                     }
                     Err(e) => {
-                        self.cells.push(Cell::Error(format!("{e}")));
+                        self.transcript.cells.push(Cell::Error(format!("{e}")));
                         // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
                         // 这句提示不再单独占一行：输入框的 placeholder 此时已经变成「⏎ 重试」
                         // （见 `status::hint_text`），错下面再挂一句话只是噪音。
@@ -1251,14 +1147,14 @@ impl App {
                     }
                 }
                 // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
-                if let Some(Cell::Assistant { text, .. }) = self.cells.last()
+                if let Some(Cell::Assistant { text, .. }) = self.transcript.cells.last()
                     && text.trim().is_empty()
                 {
-                    self.cells.pop();
+                    self.transcript.cells.pop();
                 }
                 // 回合收尾：留一枚**居中**的本地时刻（失败 / 取消也留：那同样是一轮的结束）。
                 // 放在末尾是为了让它排在这次回合的所有产出（正文 / 思考行 / 错误 / 提示）之后。
-                self.cells.push(Cell::Clock(clock_now()));
+                self.transcript.cells.push(Cell::Clock(clock_now()));
                 self.snapshot = snapshot;
                 self.snapshot.busy = false;
                 self.input.move_cursor_end();
@@ -1277,7 +1173,7 @@ impl App {
         };
         let elapsed = Instant::now().saturating_duration_since(start);
         if elapsed >= THOUGHT_TRACE_MIN {
-            self.cells.push(Cell::Thought(elapsed));
+            self.transcript.cells.push(Cell::Thought(elapsed));
         }
     }
 
@@ -1301,35 +1197,44 @@ impl App {
             }
             return;
         }
-        // **在 `task:<id>` 这个 tab 里回车 = 给那个子 agent 递话**（不是给主 agent 发问）。
+        // **命令永远先认**：在 agent 的 tab 里回车是「给那个 agent 递话」，但斜杠命令
+        // 是**给 pie 的**，不是话 —— 先递话的话 `/info` / `/send` / `/exit` / `/tab`
+        // 全被喂给子 agent，那个 tab 就再也退不出来了（连其它 TUI 命令一起哑掉）。
+        if let Some(cmd) = trimmed.strip_prefix('/')
+            && palette::is_known_command(trimmed)
+        {
+            // 回合进行中：**只读命令**照常放行 —— `/task` / `/tab` 就是为这个生的（监控恰恰
+            // 那时最需要，它们不拿会话锁）。其余照旧挡回去（唯一的停止入口仍是 `Esc`）。
+            // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
+            if self.busy && !palette::allowed_while_busy(trimmed) {
+                self.toast("回合进行中（按 Esc 停止）", false);
+                return;
+            }
+            self.command(cmd);
+            return;
+        }
+        // 已移除的旧命令（`/stop` `/paste` `/quit`）别当消息发给模型（也别递给孩子 agent），
+        // 只提一句改用什么；回合进行中仍旧先挡（一次性反馈走 toast，与其它输入同一个口径）。
+        if let Some(hint) = palette::removed_hint(trimmed) {
+            if self.busy {
+                self.toast("回合进行中（按 Esc 停止）", false);
+            } else {
+                self.push_notice(hint);
+            }
+            return;
+        }
+        // **在 agent 的 tab 里回车 = 给那个 agent 递话**（不是给主 agent 发问）。
         // 放在 `busy` 检查之前：回合跑着的时候恰恰最需要递话，而且这条路不拿会话锁。
+        // 走到这里的 `/` 开头就是**普通消息**（粘进来的绝对路径最常见）。
         if let Some(full) = self.active_agent() {
             // tab key = 全名（带前导 `/`）
             self.send_to_tab(&format!("/{full}"), &text);
             return;
         }
         if self.busy {
-            // 回合进行中：**只读命令**照常放行 —— `/task` 就是为这个生的（监控恰恰那时最需要，
-            // 它不拿会话锁）。其余输入照旧挡回去（唯一的停止入口仍是 `Esc`）。
-            // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
-            let read_only =
-                palette::is_known_command(trimmed) && palette::allowed_while_busy(trimmed);
-            if !read_only {
-                self.toast("回合进行中（按 Esc 停止）", false);
-                return;
-            }
-        }
-        if let Some(cmd) = trimmed.strip_prefix('/') {
-            // `/` 开头但不是已知命令（粘进来的绝对路径最常见）→ 当**普通消息**发出去
-            if palette::is_known_command(trimmed) {
-                self.command(cmd);
-                return;
-            }
-            // 已移除的旧命令（`/stop` `/paste` `/quit`）别当消息发给模型，只提一句改用什么
-            if let Some(hint) = palette::removed_hint(trimmed) {
-                self.push_notice(hint);
-                return;
-            }
+            // 剩下的就是真·输入：回合进行中一律挡回去（唯一的停止入口仍是 `Esc`）。
+            self.toast("回合进行中（按 Esc 停止）", false);
+            return;
         }
         // `!!cmd` 先判：让出终端跑（交互式命令的唯一出路）。`!cmd` 仍是捕获输出那把。
         if let Some(cmd) = trimmed.strip_prefix("!!") {
@@ -1340,7 +1245,7 @@ impl App {
             self.run_shell(cmd.trim());
             return;
         }
-        self.cells.push(Cell::User(text.clone()));
+        self.transcript.cells.push(Cell::User(text.clone()));
         self.start_turn(Some(text));
     }
 
@@ -1384,57 +1289,70 @@ impl App {
             true,
             None,
         ) {
-            Ok(sent) => {
-                // 先把它算进这个 tab 的**出站队列**（画在面板区，等它读到才摘掉）
-                if let Some(view) = self.tabs.get_mut(agent)
-                    && let Some(tail) = view.as_tail()
-                {
-                    tail.submit_pending(text.trim().to_string());
+            Ok(_sent) => {
+                // 先把它算进这个 tab 的**出站队列**（画在面板区，等它读到才摘掉）。
+                // 队列只有一份真相：`App.outbox`（`Tab` 不再自己存）。
+                if self.tabs.contains(agent) {
+                    self.outbox
+                        .entry(agent.to_string())
+                        .or_default()
+                        .push(text.trim().to_string());
                 }
-                // **自己按的键不需要回执确认**：重启一条已结束的 agent 是人明确要的事，
-                // 弹一句“已重新启动”只是噪音（队列那行已经在画了）。递给在跑的才值得说一声。
+                // **成功不发 toast**：面板区那行 `› 文本` 就是回执。以前这里会弹
+                // `已投递 → <绝对路径>（对方每一步开头读 inbox…）` 这种——纯噪音。
+                // 只有 `/send`（`announce`）才在消息流里留一行（命令行看不到队列）。
                 if announce {
                     let name = id;
                     self.push_notice(&format!("send {text} -> {name}"));
-                }
-                if !sent.resumed {
-                    self.toast(&sent.message, true);
                 }
             }
             Err(e) => self.toast(&e, false),
         }
     }
 
+    /// 面板区的**出站队列**：已递出、还没被那个 agent 读到的话（`› ` + 与用户消息同样的样式）。
+    /// 空 = 这一帧不占面板。
+    fn outbox_lines(&self, key: &str) -> Vec<ratatui::text::Line<'static>> {
+        let Some(queue) = self.outbox.get(key) else {
+            return Vec::new();
+        };
+        // 只画最近几条（多了没意义：它下一步就把它们读走了）
+        const MAX: usize = 3;
+        let start = queue.len().saturating_sub(MAX);
+        queue[start..]
+            .iter()
+            .map(|text| {
+                ratatui::text::Line::from(vec![
+                    ratatui::text::Span::styled(
+                        "› ",
+                        Style::default()
+                            .fg(self.palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    ratatui::text::Span::styled(text.clone(), self.palette.style_user()),
+                ])
+            })
+            .collect()
+    }
+
     /// `/tab <agent-id>`：打开/切到那个 agent 的实时视图（key 就是 agent 全名）。
-    fn start_follow(&mut self, agent: String, dir: PathBuf) {
-        // `agent` 是**全名**（`/chat-1/c03`）—— tab key 就是它，与 id 的写法一致
+    /// 打开（或切到）一个 agent 的 tab：key 就是它的**全名**（`chat-1/c03`）。
+    fn open_agent_tab(&mut self, agent: String, dir: PathBuf) {
         if !self.tabs.contains(&agent) {
-            let mut view = TailTab::new(agent.clone(), dir);
-            // 收掉时暂存的待读队列还给它（同一句“我发的、它还没读到”不该因为换窗口就消失）
-            if let Some(pending) = self.outbox.remove(&agent) {
-                view.restore_pending(pending);
-            }
-            self.tabs.open(agent.clone(), Box::new(view));
+            self.tabs
+                .open(agent.clone(), TabView::agent(agent.clone(), dir));
         }
         self.show_tab(&agent);
         // 别让补全面板挡着它
         self.palette_hidden = true;
     }
 
-    /// 收掉当前视图并回对话（**Esc / `/tab off` 都走它**）。
+    /// 收掉当前视图并回对话（`Esc` 在“没活可取消”时的那个出口）。
     ///
     /// 视图只是“某个 agent 轨迹的窗口”，收掉不丢任何东西：出站队列暂存进 `self.outbox`，
     /// 下次 `/tab` 打开同一个 agent 时还给它（真相还在 `inbox.jsonl` 里）。
     fn close_active_tab(&mut self) {
         if let Some(key) = self.tabs.active_key().map(str::to_string) {
-            if let Some(view) = self.tabs.get_mut(&key)
-                && let Some(tail) = view.as_tail()
-            {
-                let pending = tail.take_pending();
-                if !pending.is_empty() {
-                    self.outbox.insert(key.clone(), pending);
-                }
-            }
             self.tabs.close(&key);
         }
         self.show_chat();
@@ -1814,10 +1732,10 @@ impl App {
                 })
             }
             "reset" => {
-                self.cells.clear();
+                self.transcript.cells.clear();
                 #[cfg(feature = "repl")]
                 self.repl.clear();
-                self.scroll_from_bottom = 0;
+                self.body_mut().scroll_to_bottom();
                 self.pending = status::Pending::None; // 历史都清了，没东西可接
                 self.with_session_mut("清空历史", |s| {
                     s.reset();
@@ -1849,7 +1767,7 @@ impl App {
         }
         let target = expand_tilde(arg.trim());
         if let Err(e) = std::env::set_current_dir(&target) {
-            self.cells.push(Cell::Error(format!(
+            self.transcript.cells.push(Cell::Error(format!(
                 "切换工作目录失败 {}: {e}",
                 target.display()
             )));
@@ -1940,7 +1858,7 @@ impl App {
         self.activity = Activity::Waiting {
             since: Instant::now(),
         };
-        self.scroll_from_bottom = 0; // 回到贴底跟随
+        self.body_mut().scroll_to_bottom(); // 回到贴底跟随
         let session = self.session.clone();
         let tx = self.tx.clone();
         // `self.cancel` 就是会话的取消信号（`App::new` 里留的句柄）；`aturn` 开头会 reset 它。
@@ -1969,7 +1887,7 @@ impl App {
         if cmd.is_empty() {
             return;
         }
-        self.cells.push(Cell::Tool {
+        self.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
             summary: format!("$ {cmd}"),
             status: Status::Running,
@@ -1981,7 +1899,7 @@ impl App {
         self.activity = Activity::Tool {
             since: Instant::now(),
         };
-        self.scroll_from_bottom = 0; // 回到贴底跟随
+        self.body_mut().scroll_to_bottom(); // 回到贴底跟随
         // 手动 `!cmd` 与回合**共用同一个停止信号**（UI 上只有一个「停」）——所以要先把上一回合
         // 可能留下的取消清掉（这一路径不经 `aturn`，没人替它 reset）。
         self.cancel.reset();
@@ -2013,7 +1931,7 @@ impl App {
             self.run_shell(cmd);
             return;
         }
-        self.cells.push(Cell::Tool {
+        self.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
             summary: format!("!! {cmd}"),
             status: Status::Running,
@@ -2025,7 +1943,7 @@ impl App {
         self.activity = Activity::Tool {
             since: Instant::now(),
         };
-        self.scroll_from_bottom = 0;
+        self.body_mut().scroll_to_bottom();
         self.pending_foreground = Some(cmd.to_string());
         self.needs_draw = true;
     }
@@ -2044,13 +1962,13 @@ impl App {
             Ok(code) => {
                 let status = if code == 0 { Status::Ok } else { Status::Fail };
                 Cell::finish_tool_with_meta(
-                    &mut self.cells,
+                    &mut self.transcript.cells,
                     "bash",
                     status,
                     &format!("exit={code}"),
                 );
             }
-            Err(e) => Cell::finish_tool(&mut self.cells, "bash", Status::Fail, &e),
+            Err(e) => Cell::finish_tool(&mut self.transcript.cells, "bash", Status::Fail, &e),
         }
         self.needs_draw = true;
     }
@@ -2138,11 +2056,14 @@ impl App {
         self.needs_draw = true;
     }
 
-    /// `Esc`（对话视图）：按优先级依次收选区 / 面板 / 停回合 / 清输入。
+    /// `Esc`（对话视图）：按优先级依次收面板 / 停回合 / 收选区 / 清输入。
     fn on_escape(&mut self) {
-        // 在某个 tab 里：`Esc` = **收掉这块视图并回对话**（与 `/tab off` 同一个出口）。
-        // 视图只是窗口，收掉不丢东西（出站队列暂存，`/tab` 再打开还给它）。
+        // 在某个 tab 里：`Esc` 是**两步** —— 有活先停（见 [`Self::cancel_in_tab`]），
+        // 停完再按一下就退出去（收掉视图并回对话）。
         if self.tabs.active_key().is_some() {
+            if self.cancel_in_tab() {
+                return;
+            }
             self.close_active_tab();
             return;
         }
@@ -2152,23 +2073,69 @@ impl App {
             self.tab = Tab::Chat;
             return;
         }
-        if self.selection.is_some() {
-            // 鼠标在窗口外松开时可能收不到 Up 事件 → 高亮会一直留着，Esc 先把选区收掉
-            self.selection = None;
-        } else if self.input.has_selection() {
-            // 输入框里的选区同理（先收选区，再轮到面板 / 停回合）
-            self.input.clear_selection();
-        } else if self.info_panel.is_some() {
+        if self.info_panel.is_some() {
             // `/task` 那种一次性信息面板：Esc 收它（与补全面板同一档 —— 第一下只收界面）
             self.info_panel = None;
         } else if self.palette_visible() {
             // 面板开着就先收面板（Esc 第一下只收面板，不当停止键）
             self.palette_hidden = true;
         } else if self.busy {
+            // **停回合排在任何“收掉的看不见的东西”之前**：选区（鼠标拖到窗口外松开时
+            // Up 事件永远收不到 → 高亮可能早就没了、状态却还在）不占屏幕，却会把这一次
+            // Esc 吞掉 —— 用户看到的是“工具在跑，按 Esc 没反应”（得按两下）。
+            // 面板不一样：它在屏幕上，用户看得见自己刚收起了一个面板。
             self.request_stop();
+        } else if self.transcript.selection.is_some() {
+            // 鼠标在窗口外松开时可能收不到 Up 事件 → 高亮会一直留着，Esc 先把选区收掉
+            self.transcript.selection = None;
+        } else if self.input.has_selection() {
+            // 输入框里的选区同理（先收选区，再轮到面板 / 停回合）
+            self.input.clear_selection();
         } else if !self.input.is_empty() {
             self.input.clear();
         }
+    }
+
+    /// 在 tab 里按 `Esc`：**有活就先停，停完再按一下就退出去**。返回是否真发出了取消。
+    ///
+    /// - agent tab（`task:<id>`）：在跑的是**孩子**的回合 → 与 `/cancel` 同一条路（SIGINT；
+    ///   它自己的回合循环把这一轮作废，进程不退）。停完这一下**要吭一声**：下一发 `Esc`
+    ///   已经没事可停了，那一下就是“退出 tab 回主界面”（见 `View::cancelling`）。
+    /// - 其它视图（扩展推的行 / REPL 画布）：没有“那个 agent”，就是主回合 —— 与主界面的
+    ///   `Esc` 完全一致（状态栏自己会变成 `Stopping`）。
+    ///
+    /// `false` = 没活干（孩子已经结束 / 已经被上一发 `Esc` 停过 / 主回合空闲）→ 调用方
+    /// 退回“收掉视图”
+    fn cancel_in_tab(&mut self) -> bool {
+        if let Some(full) = self.active_agent() {
+            // 上一发 `Esc` 已经打断过它、之后又没有新动静 → 这一下该退出去了（不再补一发 SIGINT）
+            if self.tabs.active().is_some_and(|t| t.stopped()) {
+                return false;
+            }
+            let short = full.rsplit('/').next().unwrap_or(&full).to_string();
+            let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+                self.task_state.get_or_init(Default::default);
+            return match crate::tools::hub::task::signal(
+                &short,
+                &tasks,
+                &self.task_children,
+                crate::cancel::SIGINT,
+            ) {
+                Ok(_) => {
+                    if let Some(tab) = self.tabs.active_mut() {
+                        tab.mark_stopped();
+                    }
+                    true
+                }
+                // 已经结束 / 还在排队：没有可打断的东西 —— 让 `Esc` 照旧退出去
+                Err(_) => false,
+            };
+        }
+        if self.busy {
+            self.request_stop();
+            return true;
+        }
+        false
     }
 
     /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
@@ -2237,7 +2204,7 @@ impl App {
             Some(v) => v,
             None => {
                 // 解析错误刚才已经 push_notice 过了：把它捞回来放进面板
-                let text = match self.cells.last() {
+                let text = match self.transcript.cells.last() {
                     Some(Cell::Notice(text)) => text.clone(),
                     _ => "解析失败".to_string(),
                 };
@@ -2284,9 +2251,9 @@ impl App {
             }
             // 出站队列（在等它读的）
             if let Some(n) = self
-                .tabs
+                .outbox
                 .get(&r.display())
-                .map(|v| v.pending())
+                .map(Vec::len)
                 .filter(|n| *n > 0)
             {
                 lines.push((format!("  出站  {n} 条待它读到"), 1));
@@ -2447,6 +2414,9 @@ impl App {
         }
         // 取消当前回合：模型请求会被打断、shell 会杀掉进程组，收尾时历史里留一条终止消息
         self.cancel.cancel();
+        // **不发 toast**：停完还要挂 3 秒的提示只会碍事（用户已经停了，不用再被通知一遁）。
+        // 反馈靠两处已有的东西：状态栏那格 `Stopping`（带计时）、工具行随结果结算成 `⏹`。
+        self.needs_draw = true;
         // 不再往消息流贴一行：状态栏已经是 `Activity::Stopping`（还带计时），回合收尾还有
         // 一条「已停止」—— 同一件事说三遍纯属噪音。
         self.activity = Activity::Stopping {
@@ -2458,8 +2428,8 @@ impl App {
 
     /// 这个键要不要被扩展吞掉？**护栏 + 只喂快捷键**。
     ///
-    /// 护栏（永不进 guest）：`ctrl+c`（退出）、`ctrl+d`（退出）、`esc`（收面板 / 停回合）——
-    /// 它们是用户唯一的停止通道，扩展吞掉就等于 TUI 死锁。
+    /// 护栏（永不进 guest）：`ctrl+c`（退出）、`ctrl+d`（退出）、`esc`（收面板 / 停回合 /
+    /// 取消 tab 里那一步）—— 它们是用户唯一的停止与退出通道，扩展吞掉就等于 TUI 死锁。
     ///
     /// 只喂「可能是快捷键」的：带 `ctrl` / `alt` 的组合、`F1..F12`。普通打字、方向键、
     /// 退格都不喂 —— 打字路径一帧都别多走。
@@ -2491,31 +2461,19 @@ impl App {
             UiMsg::TabOpen { key, label } => {
                 match self.tabs.get_mut(&key) {
                     // 已存在：只换 label（内容等 `TabPush`）
-                    Some(v) => {
-                        if let Some(lines_tab) = v.as_lines() {
-                            *lines_tab.label_mut() = label;
-                        }
-                    }
-                    None => self
-                        .tabs
-                        .open(key, Box::new(LinesTab::new(label, Vec::new()))),
+                    Some(tab) => tab.set_label(label),
+                    None => self.tabs.open(key, TabView::pushed(label, Vec::new())),
                 }
             }
             UiMsg::TabPush { key, lines } => {
-                // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
-                let label: String = key.rsplit(':').next().unwrap_or("?").to_string();
-                let kind = self.tabs.get_mut(&key).map(|v| v.as_lines().is_some());
-                match kind {
-                    // 已存在的行视图：整份替换（`TabPush` 的语义）
-                    Some(true) => {
-                        if let Some(lines_tab) = self.tabs.get_mut(&key).and_then(|v| v.as_lines())
-                        {
-                            lines_tab.set_lines(lines);
-                        }
+                match self.tabs.get_mut(&key) {
+                    // 已存在：整份替换（`TabPush` 的语义；跟文件的 tab 不吃 push）
+                    Some(tab) => tab.push_lines(lines),
+                    // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
+                    None => {
+                        let label: String = key.rsplit(':').next().unwrap_or("?").to_string();
+                        self.tabs.open(key, TabView::pushed(label, lines));
                     }
-                    // tail / 画布不吃 push
-                    Some(false) => {}
-                    None => self.tabs.open(key, Box::new(LinesTab::new(label, lines))),
                 }
             }
             UiMsg::TabFocus { key } => self.show_tab(&key),
@@ -2551,15 +2509,18 @@ impl App {
     /// /tab c03             切到本树那个 agent（没开过就现开；短名/全名都认）
     /// /tab /chat-1/c03     全名
     /// /tab board/B         扩展推的 tab
-    /// /tab off             回对话（= Esc）
     /// ```
     ///
-    /// **没有** `/tab chat`（对话不是 tab，回对话就是 Esc / off）、也没有 `/tab close`
-    /// （tab 只是某个 agent 的视图，没有要销毁的状态；扩展那边有自己的 `ui.tab-close`）。
+    /// **没有 `/tab off`**（2026-12-09 删）：退出 tab 统一走 `Esc`（有活先停，停完再按一下就退出），
+    /// 不设第二个入口。同理也没有 `/tab chat`（对话不是 tab）、`/tab close`（扩展那边有自己的
+    /// `ui.tab-close`）。
     fn switch_tab(&mut self, arg: &str) {
         let arg = arg.trim();
+        // 已移除的子命令：别当一个 agent 名去解析（用户会一头难水），直接告诉他改用什么
         if arg == "off" {
-            self.close_active_tab();
+            self.push_notice(
+                "`/tab off` 已移除：退出 tab 直接按 Esc（有活先停，停完再按一下就退）",
+            );
             return;
         }
         // `/tab repl`：画布暂时还是 `Tab::Repl`（下一步并进注册表）
@@ -2608,7 +2569,7 @@ impl App {
                 if r.is_main {
                     self.show_chat();
                 } else {
-                    self.start_follow(r.display(), r.dir.clone());
+                    self.open_agent_tab(r.display(), r.dir.clone());
                 }
             }
             Ok(refs) => crate::log::warn(format!(
@@ -2777,8 +2738,9 @@ impl App {
             return None;
         }
         let mut items: Vec<(String, String)> = Vec::new();
-        if "off".starts_with(rest) {
-            items.push(("/tab off".to_string(), "回对话（= Esc）".to_string()));
+        // `off` 不再是子命令（退出 tab 统一走 `Esc`）：敲了 `o` 不补，也不去匹配 tab 名
+        if !rest.is_empty() && "off".starts_with(rest) {
+            return Some(Vec::new());
         }
         // 已经开着的（先列，切过去最快）
         for key in self.tabs.keys() {
@@ -3046,43 +3008,46 @@ impl App {
             self.input.wheel(mouse);
             return;
         }
-        // 正文区：画布 / 消息流各自滚。画布上悬着图浮层时滚轮 = 缩放（它自己的事）。
+        // 正文区：画布 / 消息流 / tab 各自滚。画布上悬着图浮层时滚轮 = 缩放（它自己的事）。
         #[cfg(feature = "repl")]
         if self.tab == Tab::Repl {
             self.repl.wheel(mouse.column, mouse.row, delta);
             return;
         }
-        self.scroll(delta);
+        self.body_mut().scroll(delta);
     }
 
-    /// 滚历史：`delta` 加到 `scroll_from_bottom`（离底行数）上——**正 = 往更早处滚、负 = 往底滚**。
-    /// 两端都夹住：**贴底（0）**与**贴顶**（[`Self::max_scroll`]）——不夹顶的话，滚到最上面后
-    /// 继续往更早处滚只是把状态越加越大（画面被 `offset` 那端的饱和收住了），想往回滚得先把
-    /// 这些「空转」的圈数滚回来。
-    fn scroll(&mut self, delta: i32) {
-        // 正文区归某个 tab 时：滚它自己的（`true` = 它吃了）
-        if let Some(v) = self.tabs.active_mut()
-            && v.on_wheel(0, 0, delta)
-        {
+    /// 画 REPL 画布那一列的滚动条（正文区自己有 [`Transcript::render`]，不需要这个）。
+    #[cfg(feature = "repl")]
+    fn render_scrollbar(
+        &self,
+        frame: &mut Frame,
+        bar: Rect,
+        total: usize,
+        top: usize,
+        height: u16,
+    ) {
+        use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+        if bar.width == 0 || total <= height as usize {
             return;
         }
-        let max = self.max_scroll() as i32;
-        let next = (self.scroll_from_bottom as i32 + delta).clamp(0, max);
-        self.scroll_from_bottom = next as u16;
-    }
-
-    /// 往上最多能滚多少行（贴底 = 0）：折行后的总显示行数 - 消息流可见高度。
-    ///
-    /// 读的是**上一帧**的排版与区域（`scroll` 在事件处理里跑，那时还没重排）。
-    fn max_scroll(&self) -> u16 {
-        self.pane
-            .total()
-            .saturating_sub(self.body.height as usize)
-            .min(u16::MAX as usize) as u16
+        let mut state = ScrollbarState::new(total - height as usize + 1)
+            .position(top)
+            .viewport_content_length(height as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(None)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(self.palette.cancelled)),
+            bar,
+            &mut state,
+        );
     }
 
     fn push_notice(&mut self, text: &str) {
-        self.cells.push(Cell::Notice(text.to_string()));
+        self.transcript.cells.push(Cell::Notice(text.to_string()));
     }
 
     /// 一般进度：**就地更新**同一 `key` 的那个块（没有就新建）——「只显示 1 个块」。
@@ -3090,7 +3055,7 @@ impl App {
     /// 按 `key`（哪个请求 / 哪个扩展）分组：并行的两条流程各占一块，不会互相把内容改掉。
     /// 退避重试不走这里（它去状态栏，见 [`App::show_retry`]）。
     fn push_retry(&mut self, key: &str, text: &str) {
-        for cell in self.cells.iter_mut().rev() {
+        for cell in self.transcript.cells.iter_mut().rev() {
             if let Cell::Retry { key: k, text: t } = cell
                 && k == key
             {
@@ -3098,7 +3063,7 @@ impl App {
                 return;
             }
         }
-        self.cells.push(Cell::Retry {
+        self.transcript.cells.push(Cell::Retry {
             key: key.to_string(),
             text: text.to_string(),
         });
@@ -3123,7 +3088,7 @@ impl App {
 
     /// 这串进度结束了（`with_retry` 出口）：撤掉那个块 / 状态栏那格。
     fn clear_retry(&mut self, key: &str) {
-        self.cells.retain(|cell| match cell {
+        self.transcript.cells.retain(|cell| match cell {
             Cell::Retry { key: k, .. } => k != key,
             _ => true,
         });
@@ -3137,7 +3102,8 @@ impl App {
     /// 模型恢复响应了（或回合收尾）：重试块是**临时进度**，一并撤掉（含启动时拉模型列表
     /// 留下的那块——它已经过时了）；状态栏那一格也退回普通「等响应」。
     fn settle_retry(&mut self) {
-        self.cells
+        self.transcript
+            .cells
             .retain(|cell| !matches!(cell, Cell::Retry { .. }));
         self.retry_key = None;
         self.settle_retry_bar();
@@ -3208,13 +3174,13 @@ impl App {
         if !self.input.text().starts_with('/') {
             self.help_panel = false; // 输入框里没有 `/` 了 → 帮助面板的脚注该收
         }
-        // **出站队列**（`task:<id>` tab 里递出去、还没被它读到的话）：面板空着时占这块。
+        // **出站队列**（agent tab 里递出去、还没被它读到的话）：面板空着时占这块。
         // 优先级最低 —— 对话补全 / `@` 文件 / `/task` 面板 / 对话框都比它紧急。
         if panel.is_empty()
             && self.asks.is_empty()
-            && let Some(view) = self.tabs.active()
+            && let Some(key) = self.tabs.active_key()
         {
-            panel = view.outbox(&self.palette);
+            panel = self.outbox_lines(key);
         }
         // 文件补全的降级说明：只在 `@` 面板开着时补一行
         if self.asks.is_empty()
@@ -3242,72 +3208,44 @@ impl App {
 
         let now = Instant::now();
         self.refresh_task_hint(now);
-        self.tabs.poll(now);
-        // 正文区：**当前 tab** 优先（它自己画、自己管滚动），否则画布，最后才是消息流。
-        let plain = self.tabs.active().map(|v| v.plain_body()).unwrap_or(false);
-        if plain {
-            self.body = Rect::default();
-            self.scroll_top = 0;
-            self.bar = Rect::default();
-        }
-        if self
-            .tabs
-            .render_active(frame, body, &self.palette, self.lean, self.focused)
+        // 跟文件的 tab：读新行 → 它读到的 user 消息从出站队列里摸掉（队列真相只有 `outbox` 一份）
+        if let Some((key, read)) = self.tabs.poll(now)
+            && !read.is_empty()
+            && let Some(queue) = self.outbox.get_mut(&key)
         {
-            // 画完（tail / 扩展行都在 `View::render` 里）
+            for text in &read {
+                if let Some(i) = queue.iter().position(|p| p == text) {
+                    queue.remove(i);
+                }
+            }
+            if queue.is_empty() {
+                self.outbox.remove(&key);
+            }
+        }
+        // 正文区：**当前 tab** 优先（它自己画、自己管滚动），否则画布，最后才是消息流。
+        // 三者用的是同一个 [`Transcript`]（消息流那块是 `self.transcript`）。
+        if let Some((tab_body, tab_bar)) =
+            self.tabs
+                .render_active(frame, body, &self.palette, self.lean)
+        {
+            // 正文区归 tab：命中判定（鼠标）算到它头上
+            self.body = tab_body;
+            self.bar = tab_bar;
         } else if self.draw_repl_canvas(frame, body) {
             // 画布那一帧已经画完了（`false` = 这个视图不归画布，落到下面的消息流）
         } else {
-            // 消息流右缘留 1 列给滚动条（**固定**留：折行宽度与 markdown 缓存键都吃 `width`，
-            // 若「有溢出才留」，跨过阈值那一下会换宽度 → 整段重排 + 缓存全失效）。
-            // 窗口窄到剩不下正文时就别留了。
-            let bar_w = u16::from(body.width > 2);
-            let bar = Rect {
-                x: body.right() - bar_w,
-                width: bar_w,
-                ..body
-            };
-            let body = Rect {
-                width: body.width - bar_w,
-                ..body
-            };
-
-            self.pane
-                .layout(&self.cells, &self.palette, body.width, self.lean);
-            let total = self.pane.total();
-            // 滚动偏移按**显示行**算（`Paragraph::scroll` 跳过的是折行之后的行）
-            let bottom = total.saturating_sub(body.height as usize);
-            // 内容变短时把偏移夹回可用范围（不然「往上滚了 N 行」会一直留着，得先滚回来才动）
-            self.scroll_from_bottom = self
-                .scroll_from_bottom
-                .min(bottom.min(u16::MAX as usize) as u16);
-            let offset = bottom.saturating_sub(self.scroll_from_bottom as usize);
-            // 鼠标框选要知道「屏幕坐标 ↔ 哪条显示行」，记下这一帧的几何信息与排版
-            self.scroll_top = offset.min(u16::MAX as usize) as u16;
-            self.body = body;
-            self.bar = bar;
-            // 只克隆**可见窗口**里的显示行：`pane` 已按 `body.width` 折好行，这里既不用再折
-            // （所以不交给 `Paragraph::wrap`），也不用 `Paragraph::scroll` 跳过前 `offset` 行。
-            // 以前是「全部行 clone 一遍 + `wrap` + `scroll`」——会话越长单帧越贵，还会把帧推过
-            // `TICK` 从而触发忙等。
-            let lines: Vec<Line<'static>> = self
-                .pane
-                .iter()
-                .skip(offset)
-                .take(body.height as usize)
-                .map(|r| r.line.clone())
-                .collect();
-            frame.render_widget(Paragraph::new(lines), body);
-            self.paint_selection(frame, body);
-            self.render_scrollbar(frame, bar, total, self.scroll_top as usize, body.height);
+            self.transcript
+                .render(frame, body, &self.palette, self.lean);
+            self.body = self.transcript.body;
+            self.bar = self.transcript.bar;
         }
 
         if !panel.is_empty() {
             frame.render_widget(Paragraph::new(panel), palette_area);
         }
         let asking = !self.asks.is_empty();
-        // 占着正文区的 tab 自己会怎么说、怎么退（“Esc 返回对话 …”），优先于全局提示。
-        let tab_hint = self.tabs.active().and_then(|v| v.hint(self.busy));
+        // 视图不自造 placeholder（= `None`）：**与主界面保持一致**（`status::hint_text` 那句）。
+        let tab_hint: Option<String> = None;
         self.input.set_placeholder(
             &if asking {
                 "先回答上面的问题（Esc 取消）".to_string()
@@ -3592,7 +3530,7 @@ fn hotkey_input(key: &KeyEvent) -> Option<crate::wasm::KeyInput> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // 护栏：这三类永不进 guest。
+    // 护栏：`ctrl+c` / `ctrl+d` / `esc` 永不进 guest（见 `ext_consumes_key`）。
     if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
         return None;
     }
@@ -3685,7 +3623,7 @@ mod tests {
         }
         let text = target.display().to_string();
         assert!(
-            matches!(app.cells.last(), Some(Cell::Notice(t)) if t.contains(&text)),
+            matches!(app.transcript.cells.last(), Some(Cell::Notice(t)) if t.contains(&text)),
             "消息流里应有一条带新路径的 Notice"
         );
         // 新目录有 `.pie/` → 必须说明「本次会话仍用旧根，重启才切」
@@ -4183,7 +4121,7 @@ mod tests {
     fn lean_hides_successful_tool_body_unless_disabled() {
         let mut app = test_app();
         assert!(app.lean, "配置默认开简洁模式");
-        app.cells.push(Cell::Tool {
+        app.transcript.cells.push(Cell::Tool {
             name: "read".into(),
             summary: "a.rs".into(),
             status: Status::Ok,
@@ -4250,10 +4188,13 @@ mod tests {
         app.input.insert("/statu");
         app.submit();
         assert!(
-            app.cells.iter().all(|c| !matches!(c, Cell::User(_))),
+            app.transcript
+                .cells
+                .iter()
+                .all(|c| !matches!(c, Cell::User(_))),
             "半截命令不应作为消息发出去"
         );
-        assert!(matches!(app.cells.last(), Some(Cell::Notice(_))));
+        assert!(matches!(app.transcript.cells.last(), Some(Cell::Notice(_))));
     }
 
     // ---------------------------------------------------------- `@` 文件路径补全
@@ -4468,7 +4409,10 @@ mod tests {
         assert!(!app.palette_visible());
         // 降级不再写进消息流（用户没请求、也修不了），改成面板底部一行
         assert!(
-            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::Notice(_))),
             "索引失败不该进消息流：{:?}",
             last_notice(&app)
         );
@@ -4502,17 +4446,19 @@ mod tests {
     #[test]
     fn renders_header_history_and_hint() {
         let mut app = test_app();
-        app.cells.push(Cell::User("你好".into()));
-        Cell::push_assistant_text(&mut app.cells, "**在**的");
-        app.cells.push(Cell::Thought(Duration::from_millis(2100)));
-        app.cells.push(Cell::Tool {
+        app.transcript.cells.push(Cell::User("你好".into()));
+        Cell::push_assistant_text(&mut app.transcript.cells, "**在**的");
+        app.transcript
+            .cells
+            .push(Cell::Thought(Duration::from_millis(2100)));
+        app.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
             summary: "pwd".into(),
             status: Status::Ok,
             body: Some("/tmp".into()),
             manual: false,
         });
-        app.cells.push(Cell::Notice("粘贴成功".into()));
+        app.transcript.cells.push(Cell::Notice("粘贴成功".into()));
 
         let screen = app.render_to_string(80, 24);
         let flat = squash(&screen);
@@ -4561,7 +4507,10 @@ mod tests {
         });
         let mut app = App::new(session, None, None).0;
         assert!(
-            app.cells.iter().any(|c| matches!(c, Cell::User(_))),
+            app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(_))),
             "历史消息要回放成单元格"
         );
         let flat = squash(&app.render_to_string(80, 24));
@@ -4613,21 +4562,21 @@ mod tests {
     fn pgup_walks_the_input_history_when_the_box_is_empty() {
         let mut app = test_app();
         let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
-        app.cells.push(Cell::User(long));
+        app.transcript.cells.push(Cell::User(long));
         app.render_to_string(60, 12);
-        assert!(app.max_scroll() > 8, "内容得比可视区高");
+        assert!(app.transcript.max_scroll() > 8, "内容得比可视区高");
         app.input.seed_history(["旧问题".to_string()]);
 
         app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "旧问题", "PgUp 提上历史里的句子");
-        assert_eq!(app.scroll_from_bottom, 0, "翻历史时不该同时滚消息流");
+        assert_eq!(app.transcript.scroll_value(), 0, "翻历史时不该同时滚消息流");
         app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "", "PgDn 翻回草稿");
-        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(app.transcript.scroll_value(), 0);
 
         // 已经不在翻历史了 → PgUp/PgDn 恢复「滚消息流」的老语义
         app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        assert_eq!(app.scroll_from_bottom, 0, "贴底时 PgDn 夹在 0");
+        assert_eq!(app.transcript.scroll_value(), 0, "贴底时 PgDn 夹在 0");
     }
 
     #[test]
@@ -4655,7 +4604,7 @@ mod tests {
 
         app.on_turn_event(UiEvent::Notice("[retry] 第 1 次".into()));
         assert!(
-            matches!(app.cells.last(), Some(Cell::Notice(t)) if t.contains("retry")),
+            matches!(app.transcript.cells.last(), Some(Cell::Notice(t)) if t.contains("retry")),
             "告警要进消息流，不是 stderr"
         );
     }
@@ -4669,7 +4618,10 @@ mod tests {
         app.input.insert("第三行");
         assert_eq!(app.input.text(), "第一行\n\n第三行");
         assert!(
-            app.cells.iter().all(|c| !matches!(c, Cell::User(_))),
+            app.transcript
+                .cells
+                .iter()
+                .all(|c| !matches!(c, Cell::User(_))),
             "换行不该把内容发出去"
         );
     }
@@ -4967,11 +4919,11 @@ mod tests {
     #[test]
     fn turn_end_appends_a_centered_clock() {
         let mut app = test_app();
-        app.cells.push(Cell::assistant("答完了"));
+        app.transcript.cells.push(Cell::assistant("答完了"));
         let snapshot = app.snapshot.clone();
         app.on_turn_event(UiEvent::TurnDone(Ok(String::new()), snapshot.clone()));
 
-        let stamp = match app.cells.last() {
+        let stamp = match app.transcript.cells.last() {
             Some(Cell::Clock(t)) => t.clone(),
             _ => panic!("回合收尾要留一枚 Cell::Clock"),
         };
@@ -4989,7 +4941,10 @@ mod tests {
             "`YYYY-MM-DD HH:MM`：{stamp}"
         );
         assert!(
-            matches!(app.cells[app.cells.len() - 2], Cell::Assistant { .. }),
+            matches!(
+                app.transcript.cells[app.transcript.cells.len() - 2],
+                Cell::Assistant { .. }
+            ),
             "时刻排在正文后面"
         );
 
@@ -5011,7 +4966,7 @@ mod tests {
             snapshot,
         ));
         assert!(
-            matches!(app.cells.last(), Some(Cell::Clock(_))),
+            matches!(app.transcript.cells.last(), Some(Cell::Clock(_))),
             "失败收尾也要留时刻"
         );
     }
@@ -5030,7 +4985,10 @@ mod tests {
         app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
         app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 5, y));
         assert_eq!(app.input.selection_text().as_deref(), Some("hello"));
-        assert!(app.selection.is_none(), "输入框里拖选不该起消息流选区");
+        assert!(
+            app.transcript.selection.is_none(),
+            "输入框里拖选不该起消息流选区"
+        );
 
         // 选中的单元格在屏幕上高亮成 accent 底（用的是控件自己的选中样式）
         let buf = render_buffer(&mut app, 80, 12);
@@ -5086,12 +5044,12 @@ mod tests {
     fn click_outside_the_input_does_not_touch_it() {
         let mut app = test_app();
         app.input.insert("abc");
-        app.cells.push(Cell::User("日志内容".into()));
+        app.transcript.cells.push(Cell::User("日志内容".into()));
         app.render_to_string(80, 12);
         let body = app.body;
         // 消息流里拖：走的是消息流框选，输入框不受影响
         drag(&mut app, (body.x, body.y), (body.x + 3, body.y));
-        assert!(app.selection.is_some());
+        assert!(app.transcript.selection.is_some());
         assert!(app.drag.is_some(), "拖动中记着拖的是哪个面");
         assert!(!app.input.has_selection());
         // 松开：走消息流那条收尾
@@ -5101,7 +5059,7 @@ mod tests {
             body.y,
         ));
         assert!(
-            app.drag.is_none() && app.selection.is_none(),
+            app.drag.is_none() && app.transcript.selection.is_none(),
             "消息流选区松开即取走"
         );
     }
@@ -5109,7 +5067,7 @@ mod tests {
     #[test]
     fn drag_target_is_fixed_when_the_mouse_goes_down() {
         let mut app = test_app();
-        app.cells.push(Cell::User("日志内容".into()));
+        app.transcript.cells.push(Cell::User("日志内容".into()));
         app.input.insert("abc");
         app.render_to_string(80, 12);
         let body = app.body;
@@ -5132,7 +5090,7 @@ mod tests {
     #[test]
     fn mouse_drag_copies_wrapped_line_as_one_line() {
         let mut app = test_app();
-        app.cells.push(Cell::User(
+        app.transcript.cells.push(Cell::User(
             "hello world 这是一个很长的句子用来测试折行".into(),
         ));
         app.render_to_string(30, 12); // 先渲染一帧：App 才会记下区域 / 偏移 / 排版
@@ -5142,7 +5100,10 @@ mod tests {
             (body.x, body.y),
             (body.x + body.width - 1, body.y + body.height - 1),
         );
-        let text = app.take_selection_text().expect("拖过内容就有选区");
+        let text = app
+            .transcript
+            .take_selection_text()
+            .expect("拖过内容就有选区");
         assert_eq!(
             text.trim_end(),
             "hello world 这是一个很长的句子用来测试折行",
@@ -5171,27 +5132,27 @@ mod tests {
     fn scrolling_stops_at_the_top_instead_of_banking_extra_ticks() {
         let mut app = test_app();
         let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
-        app.cells.push(Cell::User(long));
+        app.transcript.cells.push(Cell::User(long));
         app.render_to_string(60, 12); // 先渲染一帧：`scroll` 靠上一帧的排版算贴顶位置
-        let max = app.max_scroll();
+        let max = app.transcript.max_scroll();
         assert!(max > 4, "内容得比可视区高：{max}");
 
         // 一直往历史更早处滚（终端上报的 `ScrollDown`，见 `on_mouse`）：到头就夹住，不越界
         for _ in 0..(max as usize / 3 + 5) {
             app.on_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
         }
-        assert_eq!(app.scroll_from_bottom, max, "滚到最开始就夹住");
+        assert_eq!(app.transcript.scroll_value(), max, "滚到最开始就夹住");
 
         // 立刻能往回滚（不用先把空转的圈数滚回来）
         app.on_mouse(mouse(MouseEventKind::ScrollUp, 5, 5));
-        assert_eq!(app.scroll_from_bottom, max - 3);
+        assert_eq!(app.transcript.scroll_value(), max - 3);
         app.on_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
-        assert_eq!(app.scroll_from_bottom, max, "再往更早处还是顶");
+        assert_eq!(app.transcript.scroll_value(), max, "再往更早处还是顶");
         // PageUp / PageDown 走同一个 `scroll`：往下翻也一样不会低于贴底
         for _ in 0..(max as usize / 8 + 5) {
-            app.scroll(-8);
+            app.transcript.scroll(-8);
         }
-        assert_eq!(app.scroll_from_bottom, 0, "滚到底就夹住");
+        assert_eq!(app.transcript.scroll_value(), 0, "滚到底就夹住");
     }
 
     /// 终端不上报鼠标事件时（OHOS 模拟器 / 某些 Windows 控制台）的滚动路径：
@@ -5200,25 +5161,25 @@ mod tests {
     fn page_keys_and_alt_arrows_scroll_without_mouse_events() {
         let mut app = test_app();
         let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
-        app.cells.push(Cell::User(long));
+        app.transcript.cells.push(Cell::User(long));
         app.render_to_string(60, 12); // 先渲染一帧：`scroll` 靠上一帧的排版算上限
-        assert!(app.max_scroll() > 16, "内容得比可视区高得多");
+        assert!(app.transcript.max_scroll() > 16, "内容得比可视区高得多");
 
         // PgUp = 往更早（正方向）、PgDn = 回底部
         app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-        assert_eq!(app.scroll_from_bottom, 8, "PgUp 该看更早的内容");
+        assert_eq!(app.transcript.scroll_value(), 8, "PgUp 该看更早的内容");
         app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        assert_eq!(app.scroll_from_bottom, 0, "PgDn 回到底部跟随");
+        assert_eq!(app.transcript.scroll_value(), 0, "PgDn 回到底部跟随");
 
         // Alt+↑ / Alt+↓ 同向，步长与滚轮一致（3 行）
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-        assert_eq!(app.scroll_from_bottom, 3);
+        assert_eq!(app.transcript.scroll_value(), 3);
         app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(app.transcript.scroll_value(), 0);
 
         // 裸 ↑/↓ （无 Alt）仍然是输入框的历史 / 光标，不能误伤
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.scroll_from_bottom, 0, "不加 Alt 不该滚历史区");
+        assert_eq!(app.transcript.scroll_value(), 0, "不加 Alt 不该滚历史区");
     }
 
     /// 内容变短（工具行结算、`/clear` 之类）时，旧的偏移也得跟着夹回去——
@@ -5227,17 +5188,21 @@ mod tests {
     fn shrinking_the_history_clamps_the_scroll_offset() {
         let mut app = test_app();
         let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
-        app.cells.push(Cell::User(long));
+        app.transcript.cells.push(Cell::User(long));
         app.render_to_string(60, 12);
         for _ in 0..20 {
-            app.scroll(3);
+            app.transcript.scroll(3);
         }
-        assert!(app.scroll_from_bottom > 0, "先得真的滚到更早处了");
+        assert!(app.transcript.scroll_value() > 0, "先得真的滚到更早处了");
 
-        app.cells.clear();
-        app.cells.push(Cell::User("短".into()));
+        app.transcript.cells.clear();
+        app.transcript.cells.push(Cell::User("短".into()));
         app.render_to_string(60, 12);
-        assert_eq!(app.scroll_from_bottom, 0, "内容变短 → 偏移夹回可用范围");
+        assert_eq!(
+            app.transcript.scroll_value(),
+            0,
+            "内容变短 → 偏移夹回可用范围"
+        );
     }
 
     /// 滚轮按位置分派：悬在输入框上且**输入框真的能滚** → 滚输入框（不碰消息流）；
@@ -5246,7 +5211,9 @@ mod tests {
     fn wheel_over_the_input_scrolls_the_input_unless_it_cannot_scroll() {
         // ① 草稿比框高 → 滚轮给输入框
         let mut app = test_app();
-        app.cells.push(Cell::User("消息流里的内容".into()));
+        app.transcript
+            .cells
+            .push(Cell::User("消息流里的内容".into()));
         let draft: String = (0..20).map(|i| format!("第 {i} 行\n")).collect();
         app.input.set_text(draft.trim_end());
         let buf = render_buffer(&mut app, 40, 24);
@@ -5257,30 +5224,33 @@ mod tests {
                 .collect()
         };
         let before = input_rows(&buf);
-        let flow_before = app.scroll_from_bottom;
+        let flow_before = app.transcript.scroll_value();
         app.on_mouse(mouse(MouseEventKind::ScrollUp, inner.x + 1, inner.y));
         let after = input_rows(&render_buffer(&mut app, 40, 24));
         assert_ne!(before, after, "滚轮该滚输入框自己的视口");
-        assert_eq!(app.scroll_from_bottom, flow_before, "消息流不该被滚");
+        assert_eq!(app.transcript.scroll_value(), flow_before, "消息流不该被滚");
 
         // ② 草稿装得下 → 滚轮照旧给消息流（光标常停在输入框上，不能变成一块死区）
         let mut app = test_app();
         let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
-        app.cells.push(Cell::User(long));
+        app.transcript.cells.push(Cell::User(long));
         app.input.set_text("短");
         app.render_to_string(40, 24);
-        assert!(app.max_scroll() > 4, "消息流得能滚，否则这条用例没意义");
-        app.scroll(3);
-        assert_eq!(app.scroll_from_bottom, 3);
+        assert!(
+            app.transcript.max_scroll() > 4,
+            "消息流得能滚，否则这条用例没意义"
+        );
+        app.transcript.scroll(3);
+        assert_eq!(app.transcript.scroll_value(), 3);
         let inner = app.input.inner_rect();
         app.on_mouse(mouse(MouseEventKind::ScrollUp, inner.x + 1, inner.y));
-        assert_eq!(app.scroll_from_bottom, 0, "滚轮该给消息流");
+        assert_eq!(app.transcript.scroll_value(), 0, "滚轮该给消息流");
     }
 
     #[test]
     fn dragging_paints_the_selection_in_accent() {
         let mut app = test_app();
-        app.cells.push(Cell::User("选中我".into()));
+        app.transcript.cells.push(Cell::User("选中我".into()));
         app.render_to_string(30, 12);
         let (x, y) = (app.body.x, app.body.y);
         drag(&mut app, (x, y), (x + 3, y));
@@ -5301,17 +5271,17 @@ mod tests {
     fn selection_uses_absolute_rows_so_it_follows_scrolling() {
         let mut app = test_app();
         for i in 0..20 {
-            app.cells.push(Cell::Notice(format!("第{i}行")));
+            app.transcript.cells.push(Cell::Notice(format!("第{i}行")));
         }
         app.render_to_string(30, 12);
-        app.scroll(-8); // 往上看（PgUp / 滚轮的效果）
+        app.transcript.scroll(-8); // 往上看（PgUp / 滚轮的效果）
         app.render_to_string(30, 12); // 重渲染：App 才会记下新的 scroll_top
-        assert!(app.scroll_top > 0, "先真的滚上去了");
+        assert!(app.transcript.top > 0, "先真的滚上去了");
         let (x, y) = (app.body.x, app.body.y);
         let bottom = y + app.body.height - 1;
         // 从第二条可见行拖到底：滚上去后可见的已经不是最后几行
         drag(&mut app, (x, y + 1), (x + 5, bottom));
-        let text = app.take_selection_text().unwrap_or_default();
+        let text = app.transcript.take_selection_text().unwrap_or_default();
         let first = text
             .lines()
             .find(|l| l.starts_with("· 第"))
@@ -5330,17 +5300,17 @@ mod tests {
     #[test]
     fn escape_clears_the_selection_and_click_outside_does_not_start_one() {
         let mut app = test_app();
-        app.cells.push(Cell::User("abc".into()));
+        app.transcript.cells.push(Cell::User("abc".into()));
         app.render_to_string(30, 12);
         // 点输入框 / 底栏那一带（消息流区域之外）不该起选区
         app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 11));
-        assert!(app.selection.is_none(), "区域外按下不算选区");
+        assert!(app.transcript.selection.is_none(), "区域外按下不算选区");
         // 区域内拖选，然后 Esc 收掉
         let (x, y) = (app.body.x, app.body.y);
         drag(&mut app, (x, y), (x + 2, y));
-        assert!(app.selection.is_some());
+        assert!(app.transcript.selection.is_some());
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.selection.is_none(), "Esc 先收选区");
+        assert!(app.transcript.selection.is_none(), "Esc 先收选区");
     }
 
     #[test]
@@ -5405,7 +5375,7 @@ mod tests {
     #[test]
     fn balance_lands_in_the_status_bar() {
         let mut app = test_app();
-        app.cells.push(Cell::User("你好".into()));
+        app.transcript.cells.push(Cell::User("你好".into()));
         // 100 列：名字 + 用量 + 余额 + 右侧的活动指示都放得下，名字不会被截
         let (w, h) = (100u16, 16u16);
         let before = app.render_to_string(w, h);
@@ -5538,7 +5508,7 @@ mod tests {
     #[test]
     fn status_bar_lives_at_the_bottom() {
         let mut app = test_app();
-        app.cells.push(Cell::User("你好".into()));
+        app.transcript.cells.push(Cell::User("你好".into()));
         let (w, h) = (70u16, 20u16);
         let screen = app.render_to_string(w, h);
         let rows: Vec<&str> = screen.lines().collect();
@@ -5606,7 +5576,7 @@ mod tests {
         let mut app = test_app();
         // 每条都很长（显示宽度 40 下必然折成多行）：逻辑行数 ≠ 显示行数
         for i in 0..20 {
-            app.cells.push(Cell::Notice(format!(
+            app.transcript.cells.push(Cell::Notice(format!(
                 "第{i}条 {}",
                 "很长很长的中文内容".repeat(8)
             )));
@@ -5625,7 +5595,7 @@ mod tests {
         // （`tool_result` 事件的 text 现在是原样的，见 `Session::tool_call`）
         let long_body: String = (1..=100).map(|i| format!("line {i}\n")).collect();
         assert!(long_body.len() > 500);
-        app.cells.push(Cell::Tool {
+        app.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
             summary: "seq 1 100".into(),
             status: Status::Fail,
@@ -5662,7 +5632,10 @@ mod tests {
             app.submit();
             assert!(!app.busy, "{cmd} 不该起回合");
             assert!(
-                !app.cells.iter().any(|c| matches!(c, Cell::User(_))),
+                !app.transcript
+                    .cells
+                    .iter()
+                    .any(|c| matches!(c, Cell::User(_))),
                 "{cmd} 不该进消息流（那是发给模型的）"
             );
             let notice = last_notice(&app);
@@ -5689,7 +5662,10 @@ mod tests {
         app.input.set_text("/help");
         app.submit();
         assert!(
-            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::Notice(_))),
             "帮助不该再进消息流"
         );
         assert_eq!(
@@ -5701,7 +5677,7 @@ mod tests {
         assert!(app.palette_visible());
     }
 
-    /// Esc 停下时不再往消息流贴「已请求停止…」：状态栏已经是 `Stopping`，收尾还有一条「已停止」。
+    /// Esc 停下时**不发 toast、不进消息流**：状态栏已经是 `Stopping`，收尾还有一条「已停止」。
     #[test]
     fn stopping_does_not_write_a_stream_line() {
         let (mut app, _rx) = app_with_rx();
@@ -5712,14 +5688,49 @@ mod tests {
             "状态栏要进入 Stopping"
         );
         assert!(
-            !app.cells.iter().any(|c| matches!(c, Cell::Notice(_))),
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::Notice(_))),
             "停止请求不该进消息流"
         );
+        assert!(
+            app.toast.is_none(),
+            "停回合不该弹 toast（停完还要挂 3 秒的提示只会碍事）"
+        );
+    }
+
+    /// 回合在跑时，**看不见的选区不许吐掉 Esc**：鼠标拖到窗口外松开 → `Up` 永远收不到，
+    /// 高亮可能早就不在屏幕上了，状态里却还揣着一个选区。以前它排在 `busy` 前面，
+    /// 结果是「工具在跑，按 Esc 没反应」（得按两下）。
+    #[test]
+    fn a_stuck_selection_does_not_eat_the_stop_escape() {
+        let mut app = test_app();
+        app.transcript.cells.push(Cell::User("abc".into()));
+        app.render_to_string(30, 12);
+        let (x, y) = (app.body.x, app.body.y);
+        drag(&mut app, (x, y), (x + 2, y));
+        assert!(app.transcript.selection.is_some(), "先造一个挂着不走的选区");
+
+        app.busy = true;
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(app.activity, Activity::Stopping { .. }),
+            "一次 Esc 就该停回合（不能先拿去做选区收尾）"
+        );
+
+        // 面板不一样：它在屏幕上，用户看得见自己收起了一个面板 —— 仍旧先收面板
+        app.activity = Activity::Idle;
+        app.info_panel = Some(("/task".to_string(), PanelBody::Lines(Vec::new())));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.info_panel.is_none(), "第一下只收面板");
+        assert!(app.activity == Activity::Idle, "这一下不该顺带停回合");
     }
 
     /// 最后一条 Notice 文本（命令反馈都走它）。
     fn last_notice(app: &App) -> String {
-        app.cells
+        app.transcript
+            .cells
             .iter()
             .rev()
             .find_map(|c| match c {
@@ -5756,13 +5767,13 @@ mod tests {
     #[test]
     fn task_command_opens_the_info_panel() {
         let mut app = durable_app();
-        let before = app.cells.len();
+        let before = app.transcript.cells.len();
         app.command("task");
         let (for_input, _) = app.info_panel.as_ref().expect("面板该开着");
         // 执行命令时输入框已经被清空了 —— 记的该是「触发那一刻」的内容
         assert_eq!(*for_input, app.input.text());
         assert!(!panel_text(&app).trim().is_empty());
-        assert_eq!(app.cells.len(), before, "面板不进消息流");
+        assert_eq!(app.transcript.cells.len(), before, "面板不进消息流");
 
         // `/info <id>`：找不到就给一句人话，不 panic（`/task` 现在只管创建）
         app.command("info t-nope");
@@ -5888,7 +5899,7 @@ mod tests {
         assert!(!app.busy, "空闲时 Esc 不该开始/停止回合");
         // 消息流里不该多出“当前没有正在跑的回合”那句（Esc 被面板吃掉了）
         assert!(
-            !app.cells.iter().any(|c| matches!(
+            !app.transcript.cells.iter().any(|c| matches!(
                 c,
                 Cell::Notice(t) if t.contains("没有正在跑的回合")
             )),
@@ -5910,11 +5921,11 @@ mod tests {
         );
 
         // 普通输入照旧被挡：进 toast，不进消息流
-        let before = app.cells.len();
+        let before = app.transcript.cells.len();
         app.toast = None;
         app.input.set_text("你好");
         app.submit();
-        assert_eq!(app.cells.len(), before, "回合进行中不该发出去");
+        assert_eq!(app.transcript.cells.len(), before, "回合进行中不该发出去");
         assert!(
             app.toast
                 .as_ref()
@@ -5931,7 +5942,185 @@ mod tests {
 
     /// `/task <文本>` 的前置旋钮：只吃开头连续的 `key=value`，其余整段是任务描述。
 
-    /// `/task follow <id>` 进 tail 视图；`Esc` 退出（与 `/tab off` 同一个出口）。
+    /// tab 里的回车是「递话」，但**斜杠命令不是话**（全是给 pie 的）。先递话的话
+    /// `/info` / `/send` / `/tab` 会被喂给子 agent —— 那个 tab 就再也退不出来了。
+    #[test]
+    fn slash_commands_still_work_inside_an_agent_tab() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-c");
+        std::fs::create_dir_all(&d).unwrap();
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
+
+        // 真按键路径：`/tab t-c` + ⏎
+        app.input.set_text("/tab t-c");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let key = app.tabs.active_key().expect("tab 该打开").to_string();
+        assert!(key.ends_with("/t-c"), "key = agent 全名（{key}）");
+
+        // `/tab`（列出来）在 tab 里也照样当命令跑：不递给孩子、视图不动
+        app.input.set_text("/tab");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.tabs.active_key().map(str::to_string),
+            Some(key.clone()),
+            "列 tab 不该把视图收掉"
+        );
+        assert_eq!(
+            app.outbox.get(&key).map_or(0, Vec::len),
+            0,
+            "命令不该被当话递给孩子 agent"
+        );
+
+        // 退出统一走 `Esc`（`/tab off` 已删）：这个 agent 已经结束，没活可取消 → 收掉视图
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            app.tabs.active_key().is_none(),
+            "Esc 在没活干的 tab 里该退出去"
+        );
+        assert!(!app.status_extra.contains_key("ui:tab"));
+    }
+
+    /// `Esc` 在**没活可取消**的 tab 里就是“收掉视图回对话”。
+    #[test]
+    fn esc_closes_a_tab_with_nothing_to_cancel() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-b");
+        std::fs::create_dir_all(&d).unwrap();
+        // 只有 runtime 记录、`.running` 没人持锁 → 这个 agent 已经结束（没活可取消）
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
+
+        app.command("tab t-b");
+        let key = app.tabs.active_key().expect("tab 该打开").to_string();
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tabs.active_key().is_none(), "Esc 该退出去");
+        assert!(!app.tabs.contains(&key), "没活干时 Esc 收掉视图");
+        assert!(!app.status_extra.contains_key("ui:tab"));
+        assert_eq!(app.tab, Tab::Chat);
+    }
+
+    /// `Esc` 在 agent tab 里：**第一下停工具（留在 tab），第二下（没新动静）关闭 tab 回主界面**。
+    #[cfg(unix)]
+    #[test]
+    fn esc_in_agent_tab_stops_then_closes() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut app = durable_app();
+        let d = app.task_children.join("t-live");
+        std::fs::create_dir_all(&d).unwrap();
+        // 一个真进程当“孩子”：**独立进程组**（`kill_group` 打的就是这个组）
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("起 sleep");
+        let pid = child.id();
+        std::fs::write(
+            d.join(crate::entry::FILE),
+            format!(
+                "{{\"type\":\"custom\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"custom_type\":\"runtime\",\"data\":{{\"pid\":{pid}}}}}\n"
+            ),
+        )
+        .unwrap();
+        // `.running` 的独占锁 = “还活着”（`alive` 只看这个，不看 pid）
+        let lease = std::fs::File::create(d.join(".running")).unwrap();
+        lease.lock().unwrap();
+
+        app.command("tab t-live");
+        let key = app.tabs.active_key().expect("tab 该打开").to_string();
+
+        // 第一下：停活，**留在 tab 里**
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            app.tabs.active_key().map(str::to_string),
+            Some(key.clone()),
+            "停工具的那一下不该把视图收掉"
+        );
+        assert!(
+            app.toast.is_none(),
+            "打断不发 toast（停完就完了，不要再挂个提示）"
+        );
+
+        // 真打断了：sleep 收到 SIGINT（兜底自己 kill，不把测试拖 30 秒）
+        let mut died = false;
+        for _ in 0..150 {
+            if child.try_wait().unwrap().is_some() {
+                died = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !died {
+            let _ = child.kill();
+        }
+        drop(lease);
+        assert!(
+            died,
+            "sleep 该被 SIGINT 带走（kill_group 打的是它的进程组）"
+        );
+
+        // 第二下（它没再产出任何东西）：关闭 tab，回主界面
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tabs.active_key().is_none(), "第二下 Esc 该退出 tab");
+        assert!(!app.tabs.contains(&key), "视图收掉");
+        assert!(!app.status_extra.contains_key("ui:tab"));
+    }
+
+    /// 它又动了（轨迹里冒出新条目）→ “已经停过”作废，下一发 Esc 又该是“停”。
+    #[cfg(unix)]
+    #[test]
+    fn a_running_child_takes_fresh_esc_after_new_output() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-again");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(crate::entry::FILE),
+            concat!(
+                r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        app.command("tab t-again");
+        let key = app.tabs.active_key().expect("tab 该打开").to_string();
+        assert!(!app.tabs.get(&key).unwrap().stopped());
+
+        app.tabs.get_mut(&key).unwrap().mark_stopped();
+        assert!(app.tabs.get(&key).unwrap().stopped());
+
+        // 追加一条轨迹（= 它又干活了）→ 标记清掉
+        let more = concat!(
+            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:05","message":{"role":"assistant","content":"又开工了"}}"#,
+            "\n"
+        );
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(crate::entry::FILE))
+            .unwrap();
+        f.write_all(more.as_bytes()).unwrap();
+        drop(f);
+
+        app.tabs
+            .get_mut(&key)
+            .unwrap()
+            .poll(std::time::Instant::now() + std::time::Duration::from_secs(1)); // 越过 200ms 节流
+        assert!(
+            !app.tabs.get(&key).unwrap().stopped(),
+            "有新产出 → 下一发 Esc 又该是“停”"
+        );
+    }
+
+    /// `/task follow <id>` 进 tail 视图；`Esc` 退出（这是**唯一**出口：`/tab off` 已删）。
     #[test]
     fn task_follow_opens_and_escapes_back() {
         let mut app = durable_app();
@@ -5950,7 +6139,7 @@ mod tests {
         app.command("tab t-y");
         assert_eq!(
             app.tabs.active().map(|v| v.label()),
-            Some("t-y".to_string()),
+            Some("t-y"),
             "该进 tail 视图（key = agent 全名，label = 短名）"
         );
         assert!(app.tabs.active_key().is_some_and(|k| k.ends_with("/t-y")));
@@ -5964,16 +6153,29 @@ mod tests {
         assert!(app.tabs.active_key().is_none(), "Esc 该退出 tail");
         assert!(!app.status_extra.contains_key("ui:tab"));
 
-        // `/tab off` 也走同一个出口
+        // `/tab off` 已经删了：敲了也不会把视图弄没，只给一句“改用 Esc”
         app.command("tab t-y");
         assert!(app.tabs.active_key().is_some());
+        let before = app.tabs.active_key().map(str::to_string);
         app.command("tab off");
+        assert!(
+            last_notice(&app).contains("已移除") && last_notice(&app).contains("Esc"),
+            "要找一句人话：{}",
+            last_notice(&app)
+        );
+        assert_eq!(
+            app.tabs.active_key().map(str::to_string),
+            before,
+            "`/tab off` 不应再能关掉视图"
+        );
+
+        // 收掉之后 `/tab` 还能再打开一个（视图是窗口，不是状态）
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.tabs.active_key().is_none());
         assert!(
             app.tabs.resolve("t-y").is_none(),
-            "`/tab off` 与 Esc 同一个出口：**收掉视图**"
+            "Esc 是收掉视图（不是只切回对话）"
         );
-        // 收掉之后 `/tab` 还能再打开一个（视图是窗口，不是状态）
         app.command("tab t-y");
         assert!(app.tabs.active_key().is_some(), "`/tab` 能再打开");
 
@@ -6005,10 +6207,7 @@ mod tests {
         let _ = lease.try_lock();
 
         app.command("tab t-s");
-        assert_eq!(
-            app.tabs.active().map(|v| v.label()),
-            Some("t-s".to_string())
-        );
+        assert_eq!(app.tabs.active().map(|v| v.label()), Some("t-s"));
 
         app.input.set_text("先别改 tests");
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6018,24 +6217,17 @@ mod tests {
         assert!(inbox.contains("先别改 tests"), "该投进 inbox：{inbox}");
         // ② **没有**进对话消息流（那不是给主 agent 的）
         assert!(
-            !app.cells
+            !app.transcript
+                .cells
                 .iter()
                 .any(|c| matches!(c, Cell::User(t) if t.contains("先别改"))),
             "不该进对话消息流"
         );
-        // ③ 出站队列 → 面板区（`› ` + 文本），此刻是“一条待读 + 一行汇总”
-        use crate::tui::tabs::View as _;
-        let pal = app.palette;
-        let out = {
-            let tail = app
-                .tabs
-                .get_mut(&app.tabs.active_key().unwrap().to_string())
-                .and_then(|v| v.as_tail())
-                .unwrap();
-            assert_eq!(tail.pending(), 1);
-            tail.outbox(&pal)
-        };
-        assert_eq!(out.len(), 2, "一条待读 + 一行汇总：{out:?}");
+        // ③ 出站队列 → 面板区（`› ` + 文本）：**只有那句话本身**，不再补“待 x 读到”那种说明行
+        let key = app.tabs.active_key().unwrap().to_string();
+        assert_eq!(app.outbox.get(&key).map_or(0, Vec::len), 1);
+        let out = app.outbox_lines(&key);
+        assert_eq!(out.len(), 1, "只画那句话本身，不额外补说明行：{out:?}");
 
         // ④ 它读到了（轨迹里冒出同文本的 user 消息）→ 队列摸空
         let line = serde_json::json!({
@@ -6050,9 +6242,17 @@ mod tests {
             .unwrap();
         writeln!(fh, "{line}").unwrap();
         let key = app.tabs.active_key().unwrap().to_string();
-        let tail = app.tabs.get_mut(&key).and_then(|v| v.as_tail()).unwrap();
-        tail.poll(std::time::Instant::now() + std::time::Duration::from_millis(500));
-        assert_eq!(tail.pending(), 0, "读到就该从队列里摘掉");
+        app.tabs
+            .get_mut(&key)
+            .unwrap()
+            .poll(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        // 队列的真相在 `App.outbox`：`tabs.poll` 返回“读到了哪几条”，由 `App` 摸掉
+        let read = app
+            .tabs
+            .get_mut(&key)
+            .unwrap()
+            .poll(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        assert!(read.is_empty(), "已经读过一次了：第二发不该再报");
     }
 
     /// `/info` / `/exit` 这几条 agent 级命令：解析、拒绝、列表形态。
@@ -6100,56 +6300,165 @@ mod tests {
         );
     }
 
-    /// 收掉视图不丢“待读”：Esc 之后 `/tab` 再打开，队列还在。
+    /// 收掉视图不丢“待读”：`Esc` 退出 tab 之后 `/tab` 再打开，队列还在。
+    ///
+    /// 这里用一个**真进程**当孩子（不只是占位 pid）：第一发 `Esc` 会向它的进程组发 SIGINT，
+    /// 第二发（没新动静）才把视图收掉——收掉时才把待读队列暂存到 `app.outbox`。
+    #[cfg(unix)]
     #[test]
     fn closing_a_tab_stashes_the_outbox_until_reopened() {
-        use crate::tui::tabs::View as _;
+        use std::os::unix::process::CommandExt as _;
+
         let mut app = durable_app();
         let d = app.task_children.join("t-o");
         std::fs::create_dir_all(&d).unwrap();
-        let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
-            "\n"
-        );
-        std::fs::write(d.join(crate::entry::FILE), seed).unwrap();
-        let lease = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(d.join(".running"))
-            .unwrap();
-        let _ = lease.try_lock();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("起 sleep");
+        std::fs::write(
+            d.join(crate::entry::FILE),
+            format!(
+                "{{\"type\":\"custom\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"custom_type\":\"runtime\",\"data\":{{\"pid\":{}}}}}\n",
+                child.id()
+            ),
+        )
+        .unwrap();
+        let lease = std::fs::File::create(d.join(".running")).unwrap();
+        lease.lock().unwrap();
 
         app.command("tab t-o");
         app.input.set_text("先别改 tests");
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let key = app.tabs.active_key().unwrap().to_string();
-        assert_eq!(
-            app.tabs
-                .get_mut(&key)
-                .and_then(|v| v.as_tail())
-                .unwrap()
-                .pending(),
-            1
-        );
+        assert_eq!(app.outbox.get(&key).map_or(0, Vec::len), 1);
 
-        // Esc 收掉视图 → 队列暂存
-        app.on_escape();
-        assert!(app.tabs.active_key().is_none());
+        // 第一发 `Esc`：停活（留在 tab）；第二发：收掉视图（队列**留在 outbox**）
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tabs.active_key().is_some(), "第一发只停活");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tabs.active_key().is_none(), "第二发退出 tab");
         assert_eq!(app.outbox.get(&key).map(Vec::len), Some(1));
 
-        // 再打开同一个 agent → 队列还给它
+        let _ = child.kill();
+        drop(lease);
+
+        // 再打开同一个 agent → 队列还在（它根本就没动过：真相只有 `outbox` 一份）
         app.command("tab t-o");
         let key2 = app.tabs.active_key().unwrap().to_string();
         assert_eq!(key, key2);
         assert_eq!(
-            app.tabs
-                .get_mut(&key2)
-                .and_then(|v| v.as_tail())
-                .unwrap()
-                .pending(),
+            app.outbox.get(&key2).map_or(0, Vec::len),
             1,
             "收掉再打开，待读队列不该丢"
+        );
+    }
+
+    /// 扩展推的 tab 与主界面、agent tab **共用同一块正文实现**：折行、滚动、拖选复制都白拿。
+    ///
+    /// 以前它是另一套（`LinesTab`）：长行截断、不能滚、不能拖选。
+    #[test]
+    fn an_extension_tab_gets_the_same_body_as_the_main_view() {
+        use crate::ui::{TabLine, UiMsg};
+
+        let mut app = test_app();
+        let long = "长".repeat(200); // 远超 80 列：走“按宽度折行”那条路
+        let mut lines: Vec<TabLine> = (0..40)
+            .map(|i| TabLine {
+                text: format!("第 {i} 行"),
+                style: 0,
+            })
+            .collect();
+        lines.push(TabLine {
+            text: long.clone(),
+            style: 2,
+        });
+
+        app.on_ui(UiMsg::TabOpen {
+            key: "board:B".into(),
+            label: "B".into(),
+        });
+        app.on_ui(UiMsg::TabPush {
+            key: "board:B".into(),
+            lines,
+        });
+        app.command("tab board:B");
+        assert_eq!(app.tabs.active_key(), Some("board:B"));
+
+        app.render_to_string(80, 20);
+        let total = app.body().total();
+        assert!(
+            total > 41,
+            "长行该折成多行（与消息流同一个 `Pane`），实际 {total}"
+        );
+        assert!(app.body().max_scroll() > 0, "内容超过一屏 → 能滚");
+
+        // 滚一下：真的离开贴底（以前扩展 tab 根本没有滚动这个概念）
+        app.body_mut().scroll(5);
+        assert_eq!(app.body().scroll_value(), 5);
+
+        // 拖选能取到文本（与消息流同一套 `slice_text`）：先重画一次，让几何与 `top` 对齐
+        app.render_to_string(80, 20);
+        let (x, y) = (app.body.x, app.body.y);
+        drag(&mut app, (x, y), (x + 3, y));
+        assert!(app.body().selection.is_some(), "扩展 tab 里也能起选区");
+        let text = app.body_mut().take_selection_text();
+        assert!(
+            text.is_some_and(|t| !t.is_empty()),
+            "扩展 tab 里也能拖选复制"
+        );
+
+        // `TabPush` 是**整份替换**
+        app.on_ui(UiMsg::TabPush {
+            key: "board:B".into(),
+            lines: vec![TabLine {
+                text: "只剩一行".into(),
+                style: 1,
+            }],
+        });
+        let mut app2 = app;
+        let screen = squash(&app2.render_to_string(80, 20));
+        assert_eq!(
+            app2.body().cells.len(),
+            1,
+            "push 是整份替换（旧的 41 行没了）"
+        );
+        assert!(screen.contains("只剩一行"), "新内容该画出来：{screen}");
+        assert!(!screen.contains("第0行"), "旧内容不该还留着");
+    }
+
+    /// 跟着文件的 tab **不吃** `ui.tab-push`（那会和孩子写的轨迹打架）。
+    #[test]
+    fn a_followed_agent_tab_ignores_pushes() {
+        use crate::ui::{TabLine, UiMsg};
+
+        let mut app = durable_app();
+        let d = app.task_children.join("t-p");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(crate::entry::FILE),
+            concat!(
+                r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        app.command("tab t-p");
+        let key = app.tabs.active_key().unwrap().to_string();
+        let before = app.tabs.get(&key).unwrap().body.cells.len();
+        app.on_ui(UiMsg::TabPush {
+            key: key.clone(),
+            lines: vec![TabLine {
+                text: "外部想盖掉它".into(),
+                style: 0,
+            }],
+        });
+        assert_eq!(
+            app.tabs.get(&key).unwrap().body.cells.len(),
+            before,
+            "跟文件的 tab 不接受 push"
         );
     }
 
@@ -6168,10 +6477,8 @@ mod tests {
 
         app.command("tab t-d");
         let key = app.tabs.active_key().unwrap().to_string();
-        assert!(
-            app.tabs.get(&key).and_then(|v| v.hint(false)).is_none(),
-            "tab 不返回自己的 placeholder（用主界面那句）"
-        );
+        // 视图不自造 placeholder：`Tab` 没有 `hint()`，落回 `status::hint_text`（主界面那句）
+        assert!(app.tabs.get(&key).is_some());
     }
 
     /// `/info` `/cancel` `/exit` `/send` 的第一个参数补 agent 名；**通配字符一出现就停**。
@@ -6242,7 +6549,10 @@ mod tests {
         app.input.set_text("/tab ");
         let items = app.tab_completions().expect("该接管 /tab 的补全");
         let names: Vec<&str> = items.iter().map(|(c, _)| c.as_str()).collect();
-        assert!(names.contains(&"/tab off"), "{names:?}");
+        assert!(
+            !names.contains(&"/tab off"),
+            "`/tab off` 已删（退出统一走 Esc）：{names:?}"
+        );
         // agent 用**全名**（含会话段），描述里带短名
         assert!(
             names.contains(&"/tab a1"),
@@ -6255,20 +6565,19 @@ mod tests {
             "描述里给全名（`/chat-…/a1`）：{items:?}"
         );
 
-        // 有前缀就过滤
+        // 敲了 `of` 也不给 `off`（那个子命令没了），也不硬去匹配名字
         app.input.set_text("/tab of");
         let items = app.tab_completions().unwrap();
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0].0, "/tab off");
+        assert!(items.is_empty(), "`off` 不再是子命令：{items:?}");
     }
 
     /// `/cancel` 在主会话上 = **Esc 的语义**：没有回合就什么也不做（不弹消息）。
     #[test]
     fn cancel_on_main_is_silent_when_idle() {
         let mut app = test_app();
-        let before = app.cells.len();
+        let before = app.transcript.cells.len();
         app.command("cancel");
-        assert_eq!(app.cells.len(), before, "不该往消息流里塞一句话");
+        assert_eq!(app.transcript.cells.len(), before, "不该往消息流里塞一句话");
     }
 
     /// `/cancel <id>`：找不到那个 agent 就给一句人话，并且让状态栏下一帧重算。
@@ -6342,7 +6651,7 @@ mod tests {
         crate::config::set_env("PIE_HOME", &dir);
 
         let mut app = durable_app();
-        app.cells.push(Cell::User("旧消息".into()));
+        app.transcript.cells.push(Cell::User("旧消息".into()));
         app.session.try_lock().expect("空闲").push_user("旧问题");
 
         app.command("clear");
@@ -6358,7 +6667,10 @@ mod tests {
             "提示要给真实目录（会话目录下的 windows/）：{notice}"
         );
         assert!(
-            app.cells.iter().any(|c| matches!(c, Cell::User(_))),
+            app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(_))),
             "clear 不该清屏：{}",
             last_notice(&app)
         );
@@ -6370,7 +6682,10 @@ mod tests {
 
         app.command("reset");
         assert!(
-            !app.cells.iter().any(|c| matches!(c, Cell::User(_))),
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(_))),
             "reset 清屏（只剩命令反馈那条 Notice）"
         );
         assert!(
@@ -6386,7 +6701,7 @@ mod tests {
         let mut app = test_app();
         app.input.insert("!");
         app.submit();
-        assert!(app.cells.is_empty(), "空命令不产生行");
+        assert!(app.transcript.cells.is_empty(), "空命令不产生行");
         assert!(!app.busy);
     }
 
@@ -6424,7 +6739,8 @@ mod tests {
         assert!(app.busy, "空输入回车也要起一回合（重试）");
         assert_eq!(app.pending, status::Pending::None, "起手后提示该收掉");
         assert_eq!(
-            app.cells
+            app.transcript
+                .cells
                 .iter()
                 .filter(|c| matches!(c, Cell::User(_)))
                 .count(),
@@ -6483,7 +6799,8 @@ mod tests {
         assert_eq!(app.pending, status::Pending::None);
         // 界面上不该多出一条用户消息（历史里那句提问还在）
         assert_eq!(
-            app.cells
+            app.transcript
+                .cells
                 .iter()
                 .filter(|c| matches!(c, Cell::User(_)))
                 .count(),
@@ -6617,13 +6934,15 @@ mod tests {
             "末事件是工具调用 → 状态栏就该是工具"
         );
         assert!(
-            app.cells
+            app.transcript
+                .cells
                 .iter()
                 .any(|c| matches!(c, Cell::Tool { name, .. } if name == "edit")),
             "工具行进了消息流"
         );
         assert!(
-            app.cells
+            app.transcript
+                .cells
                 .iter()
                 .any(|c| matches!(c, Cell::Assistant { text, .. } if text == "正在改文件")),
             "正文增量都攒在同一条上"
@@ -6636,17 +6955,17 @@ mod tests {
     #[test]
     fn a_second_identical_frame_relays_out_nothing() {
         let mut app = test_app();
-        app.cells.push(Cell::User("问题".into()));
-        app.cells.push(Cell::assistant("**答**"));
+        app.transcript.cells.push(Cell::User("问题".into()));
+        app.transcript.cells.push(Cell::assistant("**答**"));
         app.render_to_string(80, 24);
-        assert!(app.pane.relaid() > 0, "第一帧得真的排过");
+        assert!(app.transcript.relaid() > 0, "第一帧得真的排过");
         app.render_to_string(80, 24);
-        assert_eq!(app.pane.relaid(), 0, "输入没变：一条都不该重排");
+        assert_eq!(app.transcript.relaid(), 0, "输入没变：一条都不该重排");
 
         // 流式追加 → 只重排被改的那一条（历史那部分不动）
-        Cell::push_assistant_text(&mut app.cells, "的补充");
+        Cell::push_assistant_text(&mut app.transcript.cells, "的补充");
         render_buffer(&mut app, 80, 24);
-        assert_eq!(app.pane.relaid(), 1, "流式只该重排尾巴那一条");
+        assert_eq!(app.transcript.relaid(), 1, "流式只该重排尾巴那一条");
     }
 
     /// 滚动条：右缘那列**一直**留着（宽度固定 → 不会因跨越溢出阈值而重排），
@@ -6655,7 +6974,7 @@ mod tests {
     fn scrollbar_appears_only_when_the_stream_overflows() {
         const W: u16 = 40;
         let mut app = test_app();
-        app.cells.push(Cell::User("短消息".into()));
+        app.transcript.cells.push(Cell::User("短消息".into()));
         let buf = render_buffer(&mut app, W, 12);
         assert_eq!(app.body.width, W - 1, "右缘固定留 1 列给滚动条");
         let bar_x = app.body.right();
@@ -6678,7 +6997,7 @@ mod tests {
 
         // 撑到溢出（行数 > 视口高）→ 出现 thumb
         for i in 0..40 {
-            app.cells.push(Cell::User(format!("第 {i} 行")));
+            app.transcript.cells.push(Cell::User(format!("第 {i} 行")));
         }
         let buf = render_buffer(&mut app, W, 12);
         let drawn = (0..app.body.height)
@@ -6701,18 +7020,18 @@ mod tests {
         const W: u16 = 40;
         let mut app = test_app();
         for i in 0..6 {
-            app.cells.push(Cell::User(format!("第 {i} 行")));
+            app.transcript.cells.push(Cell::User(format!("第 {i} 行")));
         }
         let buf = render_buffer(&mut app, W, 12);
         let bar_x = app.body.right();
-        let total = app.pane.total();
+        let total = app.transcript.total();
         let height = app.body.height as usize;
         assert!(total > height, "该溢出：total={total} height={height}");
         assert!(
             total < 2 * height + 2,
             "要挑「内容只比视口多一点」的场景（V/C 大，分母算错才看得出来）：total={total}"
         );
-        assert_eq!(app.scroll_from_bottom, 0, "默认贴底");
+        assert_eq!(app.transcript.scroll_value(), 0, "默认贴底");
         assert_eq!(
             buf[(bar_x, app.body.bottom() - 1)].symbol(),
             "▐",
@@ -6724,7 +7043,8 @@ mod tests {
             "贴底时轨道第一行不该是 thumb"
         );
 
-        app.scroll_from_bottom = app.max_scroll();
+        let max = app.transcript.max_scroll() as i32;
+        app.transcript.scroll(max);
         let buf = render_buffer(&mut app, W, 12);
         assert_eq!(
             buf[(bar_x, app.body.y)].symbol(),
@@ -6743,9 +7063,9 @@ mod tests {
     #[test]
     fn dragging_the_scrollbar_scrolls_only_the_stream() {
         let mut app = test_app();
-        app.cells.push(Cell::User("顶部".into()));
+        app.transcript.cells.push(Cell::User("顶部".into()));
         for i in 0..60 {
-            app.cells.push(Cell::User(format!("第 {i} 行")));
+            app.transcript.cells.push(Cell::User(format!("第 {i} 行")));
         }
         app.input.set_text("草稿");
         render_buffer(&mut app, 40, 12);
@@ -6760,10 +7080,14 @@ mod tests {
             bar_x,
             app.body.y,
         ));
-        assert_eq!(app.scroll_from_bottom, app.max_scroll(), "顶部 = 贴顶");
-        assert!(app.selection.is_none(), "滚动条上不起选区");
+        assert_eq!(
+            app.transcript.scroll_value(),
+            app.transcript.max_scroll(),
+            "顶部 = 贴顶"
+        );
+        assert!(app.transcript.selection.is_none(), "滚动条上不起选区");
         render_buffer(&mut app, 40, 12); // `scroll_top` 只在渲染时重算
-        assert_eq!(app.scroll_top, 0, "重新渲染后 scroll_top 也跟着到顶");
+        assert_eq!(app.transcript.top, 0, "重新渲染后 scroll_top 也跟着到顶");
 
         // 拖到底 → 贴底
         app.on_mouse(mouse(
@@ -6771,7 +7095,7 @@ mod tests {
             bar_x,
             app.body.bottom() - 1,
         ));
-        assert_eq!(app.scroll_from_bottom, 0, "拖到底 = 贴底跟随");
+        assert_eq!(app.transcript.scroll_value(), 0, "拖到底 = 贴底跟随");
 
         // 松手：不产生复制提示（滚动条上没有文本）
         app.on_mouse(mouse(
@@ -6876,16 +7200,16 @@ mod tests {
         );
 
         // 点滚动条顶端 → 画布贴顶；消息流那份偏移不动
-        let stream = app.scroll_from_bottom;
+        let stream = app.transcript.scroll_value();
         app.on_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             app.bar.x,
             app.bar.y,
         ));
-        assert!(app.selection.is_none(), "滚动条上不起选区");
+        assert!(app.transcript.selection.is_none(), "滚动条上不起选区");
         render_buffer(&mut app, 40, 12); // `top` 只在渲染时重算
         assert_eq!(app.repl.top(), 0, "画布贴顶");
-        assert_eq!(app.scroll_from_bottom, stream, "消息流那份不受影响");
+        assert_eq!(app.transcript.scroll_value(), stream, "消息流那份不受影响");
 
         // 拖到最底 → 画布贴底；松手不弹复制提示
         app.on_mouse(mouse(

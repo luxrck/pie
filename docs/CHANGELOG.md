@@ -2,6 +2,72 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（TUI：正文区收成**两块东西** —— `Transcript` + `Tab`）
+
+以前注册表里挂着**两种**视图类型（`TailTab` / `LinesTab`），各带一套 trait 默认方法、各靠
+`as_tail()` / `as_lines()` 反查具体类型（`App` 里 13 处 downcast）。而主界面那块正文（`cells` +
+`App.pane` + 滚动 + 拖选 + 滚动条）是**第三套**。现在只有两块东西：
+
+```rust
+struct Tab { label: String, body: Transcript, follow: Option<Follow> }
+```
+
+- **`Transcript`**（`src/tui/tabs.rs`）= **正文的唯一实现**：主界面持一个，每个 tab 也各持一个。
+  折行（`Pane` 增量缓存）、滚动（夹顶/夹底/贴底跟随）、拖选复制（`slice_text`）、滚动条全在里面。
+  主界面与 tab 的区别只剩“内容从哪来”和“有没有输入框那层壳”。
+- **`follow: Option<Follow>`** = 内容是不是“跟着一个子会话的轨迹”（`Follow { dir, pos, stopped }`）。
+  只要三样：读盘游标（推不出来）、目录（比每帧反查 agents 树便宜）、上一发 `Esc` 停过没有。
+  其余全推导：`id` 来自 tab 的 key（agent 全名），`idle` 现读 `.idle` 标记，**待读队列归 `App.outbox`**
+  （以前它住在 `TailTab` 里、关 tab 时再暂存进 `App.outbox`——那段 `take_pending`/`restore_pending`
+  的搬运工连同 `close_active_tab` 里的 stash 逻辑一起删了）。
+- 删掉的：`View` trait（十个“只服务一种视图”的默认方法）、`Box<dyn View>`、`as_tail`/`as_lines`、
+  `LinesTab`/`TailTab`、`plain_body()`、`App.cells` / `App.pane` / `scroll_from_bottom` / `scroll_top` / `selection`。
+- **扩展 tab 白拿三项能力**：长行按宽度折行（不再截断）、可滚动、可拖选复制。做法是给 `Cell` 加一个
+  `Plain { text, style }` 变体（扩展的 `ui.tab-line` 原样画，不走 markdown），`WIT` 契约不变。
+
+`Esc` 语义不变（两步：有活先停、停完再按就退出），但判活不再靠 downcast：`Tab::stopped()` /
+`Tab::mark_stopped()`。新增回归：`an_extension_tab_gets_the_same_body_as_the_main_view`（折行/滚动/
+拖选/push 整份替换）、`a_followed_agent_tab_ignores_pushes`。
+
+`tui::Tab` 枚举（`Chat` / `Repl`）本轮**没动**：它是“正文区是哪一档”的旧枚举，`Chat` 已经等价于
+“注册表无 active”；等 repl 画布并进注册表时一起删。
+
+## 2026-12-09（TUI：`Esc` 在 tab 里 = “先停活，再退出”）
+
+以前 `Esc` 在 `/tab <id>` 里只有一个意思（收掉视图回对话），想打断那个子 agent 只能 `/cancel`。
+现在 `Esc` 是**两步**，与主界面的 “Esc = 停” 一致：
+
+- **有活 → 停活，视图留着**：
+  - agent tab（`task:<id>`）→ 在跑的是**孩子**的回合：与 `/cancel` 同一条路（按组 SIGINT），
+    它自己的回合循环把这轮作废、进程不退（**不发 toast**，见下）。
+  - 其它视图（扩展推的行 / REPL 画布）→ 没有“那个 agent”，就是主回合（`request_stop`，
+    状态栏自己变 `Stopping`）。
+- **没活 → 收掉视图回对话**。“没活”有三档：孩子已经结束 / **上一发 `Esc` 已经
+  停过它、之后又没有新产出**（`TailTab::stopped`，轨迹里一有新条目就清）/ 主回合空闲。
+
+所以“工具在跑”时是：第一下停工具（留在 tab 里看结果），第二下退出 tab 回主界面。
+不要再记第二个返回键：`Ctrl+B` 那个方案已经**撤掉**；**`/tab off` 也删了**（退出 tab
+统一走 `Esc`，不设第二个入口）。
+
+tab 里的**输入框 placeholder 与主界面完全一致**（`View::hint` 默认 `None`，落回
+`status::hint_text`）—— 不在 tab 里另造一套键位提示。
+
+顺手把 `submit()` 里的命令/递话顺序修正的回归留着：斜杠命令永远先认（见下一条）。
+
+**同一轮修的一个真 bug（用户报“工具跑着时 Esc 没反应，按两下才停”）**：`on_escape` 原来把
+「收选区」排在 `busy` 前面。鼠标拖选把光标拉到窗口外再松手 → `Up` 事件永远收不到 →
+选中状态一直揣着（高亮早被涂掉/滚走，**屏幕上看不出来**）→ 每一次“第一下 Esc”都被它吃掉。
+现在的顺序是：面板（看得见）→ **停回合** → 选区 → 输入框选区 → 清输入。
+回归用例：`a_stuck_selection_does_not_eat_the_stop_escape`。
+
+**停回合/停工具都不发 toast**：以前弹的那条 `已请求停止…` 在停完之后还要挂 3 秒，用户已经停了却还在
+被通知一遍，反而碍事。反馈靠两处已有的东西：状态栏那格 `Stopping`（带计时）、工具行随
+结果/TurnDone 结算成 `⏹`（**不**抢在前面结，否则会把“用户手动终止”那段正文盖掉）。
+
+临时排查用的 `PIE_KEYLOG=<文件>`（逐键日志 + Esc 分支追踪）**已删干净**。最后查清：那台机器的
+**VS Code** 把 `Escape` 事件在投递给应用前吃掉了（vim 也收不到；`Ctrl+[` / `Ctrl+Esc` 反而正常，
+同一个 `0x1b`）—— 更新 VS Code 后恢复。pie 侧无问题。
+
 ## 2026-12-09（`Pie::open(ws, Attach)`：与 CLI 的 `-r` / `-s` 一一对应）
 
 ```rust

@@ -34,6 +34,15 @@ const TOOL_BODY_LINES: usize = 24;
 pub enum Cell {
     /// 用户输入（`› ` 前缀 + 亮色）
     User(String),
+    /// **外部推来的一行**（扩展 `ui.tab-line`）：原样画，不走 markdown、不解释。
+    ///
+    /// `style`：0 plain / 1 dim / 2 accent / 3 warn / 4 error（WIT 契约里的那五档）。
+    /// 折行、滚动、拖选复制与其它 cell **完全同待遇** —— 它就是“tab 里的一行文本”，
+    /// 不再为扩展单独一套渲染。
+    Plain {
+        text: String,
+        style: u8,
+    },
     /// 助手正文（markdown 渲染；渲染缓存在 `Pane` 里按 cell 下标存，不在 cell 里）
     Assistant {
         text: String,
@@ -461,6 +470,28 @@ impl CellBlock {
                     );
                 }
             }
+            Cell::Plain { text, style } => {
+                // **原样**：无装饰、不解析 —— 扩展给的就是“这一行长这样”。
+                let style = match style {
+                    1 => palette.style_muted(),
+                    2 => palette.style_emphasis(true),
+                    3 | 4 => palette.style_error(),
+                    _ => Style::default(),
+                };
+                // 空的行也要占一行（扩展可能拿它当间隔）
+                if text.is_empty() {
+                    self.push_line(Line::from(""), 0, width, None);
+                } else {
+                    for line in text.lines() {
+                        self.push_line(
+                            Line::from(Span::styled(line.to_string(), style)),
+                            0,
+                            width,
+                            None,
+                        );
+                    }
+                }
+            }
             Cell::Retry { text, .. } => {
                 // 重试进度：单个块，每次重试就地改写（不再一行一条）
                 for (i, line) in text.lines().enumerate() {
@@ -674,6 +705,10 @@ fn cell_key(cell: &Cell) -> u64 {
     let mut h = DefaultHasher::new();
     match cell {
         Cell::User(t) | Cell::Notice(t) | Cell::Error(t) | Cell::Clock(t) => text_sig(t, &mut h),
+        Cell::Plain { text, style } => {
+            text_sig(text, &mut h);
+            style.hash(&mut h);
+        }
         Cell::Retry { text, .. } => text_sig(text, &mut h),
         Cell::Assistant { text } => text_sig(text, &mut h),
         Cell::Thought(d) => d.hash(&mut h),
@@ -1152,6 +1187,7 @@ mod tests {
             Cell::Thought(_) => "thought",
             Cell::Tool { .. } => "tool",
             Cell::Notice(_) => "notice",
+            Cell::Plain { .. } => "plain",
             Cell::Retry { .. } => "retry",
             Cell::Error(_) => "error",
             Cell::Clock(_) => "clock",

@@ -1,17 +1,24 @@
-//! 正文区的**标签页**：一个 `View` trait + 一个注册表，`/tab <key>` 是唯一入口。
+//! 正文区的**标签页**：一个 `Tab` 类型 + 一个注册表，`/tab <key>` 是唯一入口，`Esc` 是唯一出口。
 //!
-//! 为什么要有这层：以前正文区有**三套并列状态**——`Tab::{Chat, Repl}`（画布）、
-//! `ext_tabs`（扩展推的行）、`follow`（tail 任务轨迹）。三套各自判优先级、各自处理 Esc /
-//! 滚轮，`/tab` 又只认扩展那一套。现在统一成「一个 key → 一个 `View`」：
+//! 为什么要有这层：以前正文区有**三套并列状态**——`Tab::{Chat, Repl}`（画布）、`ext_tabs`（扩展推的行）、
+//! `follow`（tail 任务轨迹）。三套各自判优先级、各自处理 Esc / 滚轮，`/tab` 又只认扩展那一套。
+//! 现在统一成「一个 key → 一个 `Tab`」：
 //!
-//! | key | 谁 | 内容 |
-//! | --- | --- | --- |
-//! | `repl` | 内置（`feature = "repl"`） | REPL 画布（见 `app.rs` 的桥接） |
-//! | `task:<id>` | 内置 | `tail -f` 那个子会话的 `session.jsonl` |
-//! | `ext:<owner>:<id>` | 扩展（`ui.tab-*`） | 宿主缓存的行（`TabLine`） |
+//! | key | 内容 |
+//! | --- | --- |
+//! | `repl` | REPL 画布（`feature = "repl"`，暂时还是 `App` 那边的 `Tab::Repl`，下一步并进来） |
+//! | agent 全名（`chat-1/c03`） | `follow = Some(..)`：跟着那个子会话的 `session.jsonl` |
+//! | `<owner>:<id>` | `follow = None`：扩展 `ui.tab-*` 推来的行 |
 //!
 //! **对话不是 tab**：它是“家”（`active == None`），拥有输入框 / 历史 / 选区 / 滚动，
 //! 塞进注册表只会让生命周期和输入状态纠缠。
+//!
+//! ## 正文只有一份实现：[`Transcript`]
+//!
+//! 主界面和每个 tab 的正文都是同一个 `Transcript`（`cells` + 排版缓存 + 滚动 + 拖选 + 滚动条）。
+//! 所以「折行 / 滚动条 / 拖选复制」这些能力**只有一份代码**：扩展推来的行也照样折行、能滚、
+//! 能拖选复制（以前是另一套：长行截断、不能滚）。`Tab` 只多两样东西：`label`，和
+//! “内容是从哪来的”——`follow: Option<Follow>`。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,76 +27,412 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::pane::{Cell, Pane as WrapPane};
 use super::theme::Palette;
 
-/// 一个按键被谁吃了。
+// ---------------------------------------------------------------- 正文（唯一的实现）
+
+/// 一块**可滚动的正文**：主界面与每个 tab 各持有一个，渲染/滚动/选区/滚动条全在这里。
 ///
-/// `Consumed` / `Close` 是给“会自己处理键”的视图留的（tail / 行视图现在都不用）；
-/// 现在 Esc 统一由 `App::on_escape` 收。
-#[allow(dead_code)]
-pub(crate) enum KeyOutcome {
-    /// 不认（交给外层继续处理）。
-    Ignored,
-    /// 吃了（别再看对话的键）。
-    Consumed,
-    /// `Esc`：回对话（视图**不销毁**；`/tab` 能直接切回来）。
-    Close,
+/// 几何（`body` / `bar` / `top`）也记在这儿：拖选与滚动条拖动都要把**屏幕坐标**换算成显示行/列，
+/// 而那只对“正在画的那一块”有意义。
+pub(crate) struct Transcript {
+    /// 内容（主界面：消息流；tab：那个子会话的轨迹 / 扩展推来的行）
+    pub(crate) cells: Vec<Cell>,
+    /// 排版缓存（按 cell 增量重建；宽度 / 简洁模式 / 配色变了才整份重排）
+    pane: WrapPane,
+    /// 距底部的滚动偏移（0 = 贴底跟随）
+    scroll: u16,
+    /// 上一帧的正文矩形（**不含**右缘滚动条那一列）
+    pub(crate) body: Rect,
+    /// 上一帧的滚动条那一列（宽度 0 = 没留）
+    pub(crate) bar: Rect,
+    /// 上一帧的「顶部显示行」（框选 / 滚动条要它）
+    pub(crate) top: u16,
+    /// 框选：`(起点, 终点)`，都是 `(绝对显示行, 单元格列)`
+    pub(crate) selection: Option<((u16, u16), (u16, u16))>,
+    /// 本帧的两个样式（滚动条 thumb / 框选高亮）——渲染入口从 `Palette` 取，别处不自持配色
+    thumb_color: ratatui::style::Color,
+    selection_style: Style,
 }
 
-/// 正文区的一块视图（标签页）。
-///
-/// 只放“怎么画 + 怎么被操作”；**不碰 App 的其它状态**（palette / 焦点由调用方递进来）。
-pub(crate) trait View {
-    /// `/tab` 列表与状态栏用的短标记（`repl` / `c03` / `B`）。
-    fn label(&self) -> String;
-    /// 画正文区整块（自己管滚动）。
-    fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool, focused: bool);
-    /// 按键：默认不认。
-    fn on_key(&mut self, _key: &crossterm::event::KeyEvent) -> KeyOutcome {
-        KeyOutcome::Ignored
-    }
-    /// 滚轮/点击：返回 `true` = 吃了。
-    fn on_wheel(&mut self, _column: u16, _row: u16, _delta: i32) -> bool {
-        false
-    }
-    /// 定时轮询（tail 读文件）；`App` 每帧调一次**当前**那块。
-    fn poll(&mut self, _now: Instant) {}
-    /// 状态栏那句提示（`None` = 用默认的）。
-    fn hint(&self, _busy: bool) -> Option<String> {
-        None
-    }
-    /// **出站队列**：已投递、还没被对方读到的话（画在面板区，`› ` + 与用户消息同样的样式）。
-    /// 空 = 这一帧不占面板。
-    fn outbox(&self, _pal: &Palette) -> Vec<Line<'static>> {
-        Vec::new()
-    }
-    /// 这个视图能接受“发一条话”吗（能的话 `App` 会把回车从对话抢过来）。
-    fn as_tail(&mut self) -> Option<&mut TailTab> {
-        None
-    }
-    /// 出站队列条数（`/info` 要报“还有几条没被读到”）；普通视图 = 0。
-    fn pending(&self) -> usize {
-        0
-    }
-    /// 占正文区时要不要把 `body`/`bar` 标成“没有消息流”（纯行视图一般是）。
-    fn plain_body(&self) -> bool {
-        false
-    }
-    /// 行视图（`ui.tab-push` 只对它们有意义）；其它视图返回 `None`。
-    fn as_lines(&mut self) -> Option<&mut LinesTab> {
-        None
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            pane: WrapPane::default(),
+            scroll: 0,
+            body: Rect::default(),
+            bar: Rect::default(),
+            top: 0,
+            selection: None,
+            thumb_color: ratatui::style::Color::Reset,
+            selection_style: Style::default(),
+        }
     }
 }
 
-/// 注册表：`key → 视图`，外加“现在看哪一块”。
+impl Transcript {
+    /// 画进 `area`（整块正文区，**含**右缘留给滚动条的那一列）。
+    ///
+    /// 右缘那一列**固定**留出（`width > 2` 时）：排版宽度与“有没有溢出”无关，
+    /// 否则内容一长一短会左右抖一列。
+    pub(crate) fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool) {
+        self.thumb_color = pal.cancelled;
+        self.selection_style = pal.style_selection();
+        let bar_w = u16::from(area.width > 2);
+        self.bar = Rect {
+            x: area.right() - bar_w,
+            width: bar_w,
+            ..area
+        };
+        let body = Rect {
+            width: area.width - bar_w,
+            ..area
+        };
+        self.pane.layout(&self.cells, pal, body.width, lean);
+        let total = self.pane.total();
+        let bottom = total.saturating_sub(body.height as usize);
+        // 内容变短时把偏移夹回可用范围（不然「往上滚了 N 行」会一直留着，得先滚回来才动）
+        self.scroll = self.scroll.min(bottom.min(u16::MAX as usize) as u16);
+        let offset = bottom.saturating_sub(self.scroll as usize);
+        self.top = offset.min(u16::MAX as usize) as u16;
+        self.body = body;
+        // 只克隆**可见窗口**里的显示行：`pane` 已按 `body.width` 折好行，这里既不用再折
+        // （所以不交给 `Paragraph::wrap`），也不用 `Paragraph::scroll` 跳过前 `offset` 行。
+        let lines: Vec<ratatui::text::Line<'static>> = self
+            .pane
+            .iter()
+            .skip(offset)
+            .take(body.height as usize)
+            .map(|r| r.line.clone())
+            .collect();
+        f.render_widget(Paragraph::new(lines), body);
+        self.paint_selection(f);
+        self.render_scrollbar(f, total);
+    }
+
+    /// 用一批现成的单元格起一块正文（`-r` 回放历史时用）。
+    pub(crate) fn with_cells(cells: Vec<Cell>) -> Self {
+        Self {
+            cells,
+            ..Self::default()
+        }
+    }
+
+    /// 距底滚动偏移（0 = 贴底）——测试与「有没有滚走」的判断用。
+    #[cfg(test)]
+    pub(crate) fn scroll_value(&self) -> u16 {
+        self.scroll
+    }
+
+    /// 上一帧真的重排了几条（测试用：验证增量排版没白干）。
+    #[cfg(test)]
+    pub(crate) fn relaid(&self) -> usize {
+        self.pane.relaid()
+    }
+
+    /// 折行后的总显示行数（上一帧的排版结果）。
+    pub(crate) fn total(&self) -> usize {
+        self.pane.total()
+    }
+
+    /// 往上最多能滚多少行（贴底 = 0）：总显示行数 - 可见高度。
+    pub(crate) fn max_scroll(&self) -> u16 {
+        self.total()
+            .saturating_sub(self.body.height as usize)
+            .min(u16::MAX as usize) as u16
+    }
+
+    /// 滚历史：`delta` **正 = 往更早处滚**，负 = 往底滚。两端都夹住。
+    pub(crate) fn scroll(&mut self, delta: i32) {
+        let max = self.max_scroll() as i32;
+        self.scroll = (self.scroll as i32 + delta).clamp(0, max) as u16;
+    }
+
+    /// 滚到贴底（新内容进来 / 用户发话时把视线拉回最新）。
+    pub(crate) fn scroll_to_bottom(&mut self) {
+        self.scroll = 0;
+    }
+
+    /// 拖动滚动条：把轨道行 `row`（绝对屏幕行）线性映到滚动偏移。
+    pub(crate) fn jump_to_row(&mut self, row: u16) {
+        let height = self.body.height as usize;
+        let total = self.pane.total();
+        if height == 0 || total <= height {
+            return; // 没溢出：滚动条根本没画
+        }
+        let y = (row.saturating_sub(self.body.y) as usize).min(height - 1);
+        let max_off = total - height;
+        let offset = y * max_off / (height - 1).max(1);
+        self.scroll = (max_off - offset) as u16;
+    }
+
+    /// 屏幕坐标 → 选区的 `(绝对显示行, 单元格列)`；超出正文区域就贴到边上。
+    pub(crate) fn cell_at(&self, column: u16, row: u16) -> Option<(u16, u16)> {
+        let area = self.body;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let col = column.saturating_sub(area.x).min(area.width - 1);
+        let line = row.saturating_sub(area.y).min(area.height - 1);
+        Some((self.top.saturating_add(line), col))
+    }
+
+    /// 取走选区文本（不碰剪贴板——这一半是纯逻辑，好测）。空选区返回 `None`。
+    pub(crate) fn take_selection_text(&mut self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.selection.take()?;
+        let ((r1, c1), (r2, c2)) = if (r1, c1) <= (r2, c2) {
+            ((r1, c1), (r2, c2))
+        } else {
+            ((r2, c2), (r1, c1))
+        };
+        let text = self
+            .pane
+            .slice_text(r1 as usize, c1 as usize, r2 as usize, c2 as usize);
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// 画当前视图的滚动条：**只有真的溢出才画**（否则 thumb 会铺满整条轨道，像块实心的）。
+    fn render_scrollbar(&self, frame: &mut Frame, total: usize) {
+        let (bar, height) = (self.bar, self.body.height);
+        if bar.width == 0 || total <= height as usize {
+            return;
+        }
+        // `top` 是「顶部显示行」（满量程 `total - height`），而 ratatui 把 `position` 的满量程当成
+        // `content_length - 1`（`thumb_start = position*track/(content-1+viewport)`）——直接传「总行数」
+        // 会让分母多算 `height - 1`：滚到底 thumb 只到轨道 `total/(total+height-1)` 处，永远差一截。
+        // 改传「可滚位置数」（满量程正好 = 最大偏移 `total - height`）两边才对上。
+        let mut state = ScrollbarState::new(total - height as usize + 1)
+            .position(self.top as usize)
+            .viewport_content_length(height as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("▐")
+                .track_symbol(None) // 只画 thumb（codex / claude code 那种极简风）
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(self.thumb_color)),
+            bar,
+            &mut state,
+        );
+    }
+
+    /// 框选高亮：选中的单元格换成 accent 底 + accent_text 字（同终端选择 / 输入框选中）。
+    fn paint_selection(&self, frame: &mut Frame) {
+        let Some(((r1, c1), (r2, c2))) = self.selection else {
+            return;
+        };
+        let ((r1, c1), (r2, c2)) = if (r1, c1) <= (r2, c2) {
+            ((r1, c1), (r2, c2))
+        } else {
+            ((r2, c2), (r1, c1))
+        };
+        let body = self.body;
+        let style = self.selection_style;
+        let buf = frame.buffer_mut();
+        for r in r1..=r2 {
+            let Some(line) = r.checked_sub(self.top) else {
+                continue;
+            };
+            if line >= body.height {
+                break; // 越往下越不可见，后面都不用画
+            }
+            let from = if r == r1 { c1 } else { 0 };
+            let to = if r == r2 {
+                c2.saturating_add(1) // 光标压住的那个单元格也算
+            } else {
+                body.width
+            };
+            for x in from..to.min(body.width) {
+                buf[(body.x + x, body.y + line)].set_style(style);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 注册表
+
+/// 一个 tab：一块 [`Transcript`] + 一个短标记 + “内容从哪来”。
+pub(crate) struct Tab {
+    /// 状态栏 / `/tab` 列表里的短标记（agent 用短名，扩展给什么用什么）
+    label: String,
+    pub(crate) body: Transcript,
+    /// `Some` = 正跟着一个子会话的轨迹（`task:<id>`，要定时读盘、能被 `Esc` 打断）；
+    /// `None` = 内容由外部整份推（`ext:<owner>:<id>`，`ui.tab-push` 直接替换）。
+    pub(crate) follow: Option<Follow>,
+}
+
+/// “正跟着一个子会话”的那点状态。
+///
+/// 只有三样是推不出来的：目录（比每帧反查 agents 树便宜）、读到第几字节、上一发 `Esc` 停过没有。
+/// 其余（id / idle / 待读队列）都从 key、`.idle` 标记、`App.outbox` 现取。
+pub(crate) struct Follow {
+    pub(crate) dir: PathBuf,
+    /// 已读到的字节偏移（只消费完整行）
+    pos: u64,
+    /// **上一发 `Esc` 已经停过它、之后又没产出新东西** → 再按 `Esc` 就该退出 tab
+    stopped: bool,
+    /// 上次轮询时刻（节流到 200ms，别每帧读盘）
+    at: Option<Instant>,
+}
+
+impl Follow {
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(crate) fn mark_stopped(&mut self) {
+        self.stopped = true;
+    }
+}
+
+impl Tab {
+    /// 最多留多少条消息（跟文件的语义是“只看最近的”；多了丢最旧）。
+    const MAX_CELLS: usize = 200;
+    /// 轮询间隔（别每帧读盘）。
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// `task:<id>`：跟着 `dir` 下的 `session.jsonl`。
+    ///
+    /// `id` 是 agent 的**全名**（`chat-1/c03`，也就是 tab 的 key）；`label` 取最后一段当短名
+    /// （状态栏与 `/tab` 列表里显示它）。
+    pub(crate) fn agent(id: impl Into<String>, dir: PathBuf) -> Self {
+        let id = id.into();
+        let label = id.rsplit('/').next().unwrap_or(&id).to_string();
+        let mut tab = Self {
+            label,
+            body: Transcript::default(),
+            follow: Some(Follow {
+                dir,
+                pos: 0,
+                stopped: false,
+                at: None,
+            }),
+        };
+        tab.read_new();
+        tab
+    }
+
+    /// `ext:<owner>:<id>`：扩展推内容（`ui.tab-push` 整份替换）。
+    pub(crate) fn pushed(label: impl Into<String>, lines: Vec<crate::ui::TabLine>) -> Self {
+        let mut tab = Self {
+            label: label.into(),
+            body: Transcript::default(),
+            follow: None,
+        };
+        tab.push_lines(lines);
+        tab
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub(crate) fn set_label(&mut self, label: impl Into<String>) {
+        self.label = label.into();
+    }
+
+    /// 扩展 `ui.tab-push`：**整份替换**。跟着文件的 tab 不吃 push（那会和孩子写的轨迹打架）。
+    pub(crate) fn push_lines(&mut self, lines: Vec<crate::ui::TabLine>) {
+        if self.follow.is_some() {
+            return;
+        }
+        self.body.cells = lines
+            .into_iter()
+            .map(|l| Cell::Plain {
+                text: l.text,
+                style: l.style,
+            })
+            .collect();
+        self.body.scroll_to_bottom();
+    }
+
+    /// 被 `Esc` 打断之后又没动静？→ 下一发 `Esc` 该退出去，而不是再补一枪。
+    pub(crate) fn stopped(&self) -> bool {
+        self.follow.as_ref().is_some_and(Follow::stopped)
+    }
+
+    pub(crate) fn mark_stopped(&mut self) {
+        if let Some(follow) = &mut self.follow {
+            follow.mark_stopped();
+        }
+    }
+
+    /// 定时轮询（读文件）。返回**它刚读到的那几条 user 消息文本** —— `App` 拿它们去清 `outbox`
+    /// 里对应的“还没被读到”条目（出站队列的真相现在只有 `App.outbox` 一份）。
+    pub(crate) fn poll(&mut self, now: Instant) -> Vec<String> {
+        let Some(follow) = &mut self.follow else {
+            return Vec::new();
+        };
+        if follow
+            .at
+            .is_some_and(|t| now.duration_since(t) < Self::EVERY)
+        {
+            return Vec::new();
+        }
+        follow.at = Some(now);
+        self.read_new()
+    }
+
+    /// 读 `session.jsonl` 的新行，解析成 [`Cell`] 追加。
+    fn read_new(&mut self) -> Vec<String> {
+        let Some(follow) = &mut self.follow else {
+            return Vec::new();
+        };
+        let path = follow.dir.join(crate::entry::FILE);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if file.seek(SeekFrom::Start(follow.pos)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let mut read_user: Vec<String> = Vec::new();
+        let mut fresh = false;
+        for line in text.split_inclusive('\n') {
+            if !line.ends_with('\n') {
+                break; // 半行：下次再读
+            }
+            follow.pos += line.len() as u64;
+            let raw = line.trim_end_matches('\n');
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<crate::entry::Entry>(raw) else {
+                continue;
+            };
+            if let crate::entry::Entry::Message { message, .. } = entry {
+                if message.role == "user" {
+                    read_user.push(message.content_text());
+                }
+                self.body.cells.extend(Cell::from_messages(&[message]));
+                fresh = true;
+            }
+            while self.body.cells.len() > Self::MAX_CELLS {
+                self.body.cells.remove(0);
+            }
+        }
+        // 它又动了 → “已经停过”这一笔作废（下一发 `Esc` 又该是“停”而不是“退出去”）
+        if fresh {
+            follow.stopped = false;
+        }
+        read_user
+    }
+}
+
+/// 注册表：`key → Tab`，外加“现在看哪一块”。
 #[derive(Default)]
 pub(crate) struct Tabs {
-    map: BTreeMap<String, Box<dyn View>>,
-    /// 打开顺序（`/tab` 列表与将来的 Tab/Shift-Tab 循环按它）。
+    map: BTreeMap<String, Tab>,
+    /// 打开顺序（`/tab` 列表按它）。
     order: Vec<String>,
     /// `None` = 对话。
     active: Option<String>,
@@ -101,9 +444,9 @@ impl Tabs {
     }
 
     /// 打开（或替换）一个 tab。**不自动切过去**（扩展 push 不该抢焦点）。
-    pub(crate) fn open(&mut self, key: impl Into<String>, view: Box<dyn View>) {
+    pub(crate) fn open(&mut self, key: impl Into<String>, tab: Tab) {
         let key = key.into();
-        if self.map.insert(key.clone(), view).is_none() {
+        if self.map.insert(key.clone(), tab).is_none() {
             self.order.push(key);
         }
     }
@@ -112,22 +455,22 @@ impl Tabs {
         self.map.contains_key(key)
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<&dyn View> {
-        self.map.get(key).map(|v| &**v)
+    pub(crate) fn get(&self, key: &str) -> Option<&Tab> {
+        self.map.get(key)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Box<dyn View>> {
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Tab> {
         self.map.get_mut(key)
     }
 
-    /// 按完整 key、再按 label 找（用户不用记 `ext:` 前缀）。
+    /// 按完整 key、再按 label 找（用户不用记会话段）。
     pub(crate) fn resolve(&self, want: &str) -> Option<String> {
         if self.map.contains_key(want) {
             return Some(want.to_string());
         }
         self.order
             .iter()
-            .find(|k| self.map.get(*k).is_some_and(|v| v.label() == want))
+            .find(|k| self.map.get(*k).is_some_and(|t| t.label() == want))
             .cloned()
     }
 
@@ -135,12 +478,11 @@ impl Tabs {
         self.active.as_deref()
     }
 
-    pub(crate) fn active(&self) -> Option<&dyn View> {
-        let key = self.active.as_deref()?;
-        self.get(key)
+    pub(crate) fn active(&self) -> Option<&Tab> {
+        self.get(self.active.as_deref()?)
     }
 
-    pub(crate) fn active_mut(&mut self) -> Option<&mut Box<dyn View>> {
+    pub(crate) fn active_mut(&mut self) -> Option<&mut Tab> {
         let key = self.active.clone()?;
         self.map.get_mut(&key)
     }
@@ -181,311 +523,25 @@ impl Tabs {
         self.map.is_empty()
     }
 
-    /// 每帧调一次**当前**那块（tail 读文件、画布取图）。
-    pub(crate) fn poll(&mut self, now: Instant) {
-        if let Some(v) = self.active_mut() {
-            v.poll(now);
-        }
+    /// 每帧调一次**当前**那块（跟文件的 tab 读盘）。返回 `(key, 新读到的 user 消息)`。
+    pub(crate) fn poll(&mut self, now: Instant) -> Option<(String, Vec<String>)> {
+        let key = self.active.clone()?;
+        let tab = self.map.get_mut(&key)?;
+        Some((key, tab.poll(now)))
     }
 
-    /// 把当前那块画进 `area`。返回是否真画了（`false` = 当前没有 tab）。
+    /// 把当前那块画进 `area`。返回 `None` = 当前没有 tab；否则是本次用到的
+    /// `(正文矩形, 滚动条那一列)`（鼠标命中判定要用）。
     pub(crate) fn render_active(
         &mut self,
         f: &mut Frame,
         area: Rect,
         pal: &Palette,
         lean: bool,
-        focused: bool,
-    ) -> bool {
-        let Some(key) = self.active.clone() else {
-            return false;
-        };
-        let Some(view) = self.map.get_mut(&key) else {
-            self.active = None;
-            return false;
-        };
-        view.render(f, area, pal, lean, focused);
-        true
-    }
-}
-
-// ---------------------------------------------------------------- 内置视图
-
-/// 扩展 tab（`ui.tab-*` 推来的）：只存**宿主缓存的行**，按可见高度取尾部（长行截断）。
-pub(crate) struct LinesTab {
-    /// 状态栏上的短标记（扩展给的名字）。
-    label: String,
-    /// 全量行（**整份替换**，不是增量）。
-    lines: Vec<crate::ui::TabLine>,
-}
-
-impl LinesTab {
-    pub(crate) fn new(label: impl Into<String>, lines: Vec<crate::ui::TabLine>) -> Self {
-        Self {
-            label: label.into(),
-            lines,
-        }
-    }
-
-    pub(crate) fn label_mut(&mut self) -> &mut String {
-        &mut self.label
-    }
-
-    /// 整份替换（`TabPush` 的语义）。
-    pub(crate) fn set_lines(&mut self, lines: Vec<crate::ui::TabLine>) {
-        self.lines = lines;
-    }
-}
-
-impl View for LinesTab {
-    fn label(&self) -> String {
-        self.label.clone()
-    }
-
-    fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool, focused: bool) {
-        let _ = lean;
-        let height = area.height as usize;
-        let start = self.lines.len().saturating_sub(height);
-        let lines: Vec<Line<'static>> = self.lines[start..]
-            .iter()
-            .map(|l| {
-                let style = match l.style {
-                    1 => pal.style_muted(),
-                    2 => pal.style_emphasis(focused),
-                    3 | 4 => pal.style_error(),
-                    _ => Style::default(),
-                };
-                Line::from(Span::styled(l.text.clone(), style))
-            })
-            .collect();
-        f.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn plain_body(&self) -> bool {
-        true
-    }
-
-    fn as_lines(&mut self) -> Option<&mut LinesTab> {
-        Some(self)
-    }
-}
-
-/// `tail -f` 一个 task 的轨迹（`session.jsonl`）：只读那个文件，渲染成人类可读的行。
-///
-/// 走 `Cell::from_messages`（与主界面回放同一套）—— 折行、markdown、工具行、配色
-/// 与消息流**完全一样**，不需要第二套渲染。
-pub(crate) struct TailTab {
-    /// task id（= key `task:<id>` 里那一段；发消息要用）
-    id: String,
-    dir: PathBuf,
-    /// 已读到的字节偏移（只消费完整行）。
-    pos: u64,
-    /// 已经解析成消息的轨迹。
-    cells: Vec<Cell>,
-    /// 排版缓存（按当前宽度折行、增量重建）。
-    pane: WrapPane,
-    /// 上次轮询的时刻（节流到 200ms，别每帧读盘）。
-    at: Option<Instant>,
-    /// 离底行数（0 = 贴底跟随）。
-    scroll: u16,
-    /// **出站队列**：已投递、还没被它读到的话。
-    ///
-    /// 它就是面板区那几行“待读”的来源：读到一条→从这摆一条（同一句文本），
-    /// 所以**不需要“回显 + 去重”**——画布里只会出现真实那一条。
-    pending: Vec<String>,
-    /// **被 cancel 之后在等消息**（`.idle` 标记）：`poll` 时算，别每帧开文件。
-    ///
-    /// （原来还有个 `alive`，只服务“已结束所以没人读”那条告警；现在给已结束的 agent
-    /// 发消息会重启它，那条告警等于说谎，连字段一起删了。）
-    idle: bool,
-}
-
-impl TailTab {
-    /// 最多留多少条消息（tail 的语义是"只看最近的"；多了丢最旧）。
-    const MAX_CELLS: usize = 200;
-    /// 轮询间隔。
-    const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
-    /// 面板最多同时显示几条待读（多了只给汇总）。
-    const MAX_OUTBOX: usize = 3;
-
-    pub(crate) fn new(id: String, dir: PathBuf) -> Self {
-        let mut t = Self {
-            id,
-            dir,
-            pos: 0,
-            cells: Vec::new(),
-            pane: WrapPane::default(),
-            at: None,
-            scroll: 0,
-            pending: Vec::new(),
-            idle: false,
-        };
-        t.poll(Instant::now());
-        t
-    }
-
-    /// 记一条“刚递出去的话”（`App::submit` 在 `send_to` 成功后调）。
-    pub(crate) fn submit_pending(&mut self, text: impl Into<String>) {
-        self.pending.push(text.into());
-    }
-
-    /// 把待读队列整份取走（收掉视图时暂存到 `App.outbox`）。
-    pub(crate) fn take_pending(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending)
-    }
-
-    /// 重新打开同一个 agent 时把暂存还回来。
-    pub(crate) fn restore_pending(&mut self, pending: Vec<String>) {
-        self.pending = pending;
-    }
-
-    /// 它读到了（轨迹里出现了同文本的 user 消息）→ 从待读里摘掉一条。
-    fn mark_read(&mut self, text: &str) {
-        if let Some(index) = self.pending.iter().position(|p| p == text) {
-            self.pending.remove(index);
-        }
-    }
-
-    fn read_new(&mut self) {
-        let path = self.dir.join(crate::entry::FILE);
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            return;
-        };
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        if file.seek(SeekFrom::Start(self.pos)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        for line in text.split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break; // 半行：下次再读
-            }
-            self.pos += line.len() as u64;
-            let raw = line.trim_end_matches('\n');
-            if raw.is_empty() {
-                continue;
-            }
-            let Ok(entry) = serde_json::from_str::<crate::entry::Entry>(raw) else {
-                continue;
-            };
-            if let crate::entry::Entry::Message { message, .. } = entry {
-                // 它把 inbox 里的话读进去了 → 面板上那条“待读”可以撤了
-                if message.role == "user" {
-                    let text = message.content_text();
-                    self.mark_read(&text);
-                }
-                self.cells.extend(Cell::from_messages(&[message]));
-            }
-            while self.cells.len() > Self::MAX_CELLS {
-                self.cells.remove(0);
-            }
-        }
-    }
-
-    fn max_scroll(&self, height: usize) -> u16 {
-        self.pane
-            .total()
-            .saturating_sub(height)
-            .min(u16::MAX as usize) as u16
-    }
-}
-
-impl View for TailTab {
-    /// 状态栏/`/tab` 列表里的短标记 = 名字的最后一段（`chat-1/a1` → `a1`）。
-    fn label(&self) -> String {
-        self.id.rsplit('/').next().unwrap_or(&self.id).to_string()
-    }
-
-    fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool, focused: bool) {
-        let _ = focused;
-        // 与消息流**同一套排版**（`WrapPane` 折行 + 增量重建），只是数据源是子会话。
-        self.pane.layout(&self.cells, pal, area.width, lean);
-        let total = self.pane.total();
-        let bottom = total.saturating_sub(area.height as usize);
-        self.scroll = self.scroll.min(bottom.min(u16::MAX as usize) as u16);
-        let offset = bottom.saturating_sub(self.scroll as usize);
-        let lines: Vec<Line<'static>> = self
-            .pane
-            .iter()
-            .skip(offset)
-            .take(area.height as usize)
-            .map(|r| r.line.clone())
-            .collect();
-        f.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn on_wheel(&mut self, _column: u16, _row: u16, delta: i32) -> bool {
-        let max = self.max_scroll(self.pane.total().max(1)) as i32;
-        let _ = max;
-        // 贴底跟随 = 0；向上滚 = 变大。
-        self.scroll = (self.scroll as i32 + delta).clamp(0, u16::MAX as i32) as u16;
-        true
-    }
-
-    fn poll(&mut self, now: Instant) {
-        if self.at.is_some_and(|t| now.duration_since(t) < Self::EVERY) {
-            return;
-        }
-        self.at = Some(now);
-        self.read_new();
-        self.idle = crate::tools::hub::task::idle_marker(&self.dir);
-    }
-
-    fn hint(&self, _busy: bool) -> Option<String> {
-        // **不自造 placeholder**：输入框就是主界面那一个（`⏎ 发送 · …`），
-        // 在哪个 tab 由状态栏的 `[短名]` 标记说明 —— 两处都在说“你在跟谁说话”只会重复。
-        None
-    }
-
-    fn outbox(&self, pal: &Palette) -> Vec<Line<'static>> {
-        if self.pending.is_empty() {
-            return Vec::new();
-        }
-        let mut out: Vec<Line<'static>> = Vec::new();
-        let start = self.pending.len().saturating_sub(Self::MAX_OUTBOX);
-        for text in &self.pending[start..] {
-            // 与消息流里的用户输入**同一套视觉**（`› ` 亮色 + `style_user`）
-            out.push(Line::from(vec![
-                Span::styled(
-                    "› ",
-                    Style::default()
-                        .fg(pal.accent)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-                Span::styled(text.clone(), pal.style_user()),
-            ]));
-        }
-        let hidden = start;
-        // **没有“已结束所以没人读”这一档**：给已结束的 agent 发消息会重启它（见 `send_to_tab`），
-        // 所以队列只有“还没被读到”一种含义 —— 真正丢了话是异常（它跑崩了），不该在这里许诺。
-        let (note, style) = if hidden > 0 {
-            (
-                format!(
-                    "…另有 {hidden} 条（共 {} 条待 {} 读到）",
-                    self.pending.len(),
-                    self.id
-                ),
-                pal.style_faint(),
-            )
-        } else {
-            (
-                format!("待 {} 读到（它下一步生效）", self.id),
-                pal.style_faint(),
-            )
-        };
-        out.push(Line::from(Span::styled(note, style)));
-        out
-    }
-
-    fn as_tail(&mut self) -> Option<&mut TailTab> {
-        Some(self)
-    }
-
-    fn pending(&self) -> usize {
-        self.pending.len()
+    ) -> Option<(Rect, Rect)> {
+        let key = self.active.clone()?;
+        let tab = self.map.get_mut(&key)?;
+        tab.body.render(f, area, pal, lean);
+        Some((tab.body.body, tab.body.bar))
     }
 }

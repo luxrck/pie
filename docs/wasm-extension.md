@@ -508,12 +508,14 @@ App ： 每帧从自己的缓冲区渲染（pane 折行 + 滚动条 + pageup/alt
   宿主用 `ui::key(扩展名, id)` 加前缀，两个扩展撞不到。
 - **传输**：`src/ui.rs`（`install` / `send` / `Guard`，与 `log::install` 同形；没装出口 = 静默丢弃）。
   **为什么不复用 `log`**：`Notice` 只带一个字符串，而 tab 要「一堆带样式的行」，`ask` 还要回执。
-- **App 侧**：`ext_tabs: BTreeMap<String, ExtTab { label, lines }>` + `active_ext`；
-  渲染时 `active_ext` **压过** `tab` 的 body 分支，按可见高度取**尾部**若干行（`style` 映射到 palette 档）。
-- **切换**：`/tab`（无参列出）、`/tab <名字>`（按 key 后缀或 label）、`/tab off`；
-  `Esc` 与 REPL 画布同口径 —— 先退出 tab 回对话。状态栏上用 `status_extra["ui:tab"] = "[B]"` 标一眼。
-- **v1 的取舍**：扩展 tab **不做折行也不做滚动**（`pane` 的折行是消息流的红线，不另起一套），
-  长行截断、只显示尾部。滚动/折行留 v2（那时再决定要不要把 `Pane` 泛化成通用渲染器）。
+- **App 侧**：扩展推的行变成 `Cell::Plain { text, style }`，进与消息流**同一块**
+  [`Transcript`](tabs.rs)（`cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条）。
+  所以长行按宽度**折行**、可滚、可拖选复制——不再“截断 + 只看尾部”。
+- **切换**：`/tab`（无参列出）、`/tab <名字>`（按 key 后缀或 label）；**没有 `/tab off`**（退出只走 `Esc`）。
+  `Esc` 在 tab 里是**两步**：有活先停（扩展行视图没有活 → 就是主回合），停完再按一下就关掉视图回对话。
+  状态栏上用 `status_extra["ui:tab"] = "[B]"` 标一眼。
+- **v1 的取舍已改**（2026-12-09）：扩展 tab 现在与消息流共用一份渲染（``Pane``），折行/滚动/
+  拖选复制都白拿；代价是每帧跑一遍 `Pane::layout`（有增量缓存，只重排变过的行）。
 
 #### 6.6 `on-key`（✅ 2026-12，含护栏）
 

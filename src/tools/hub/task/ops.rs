@@ -67,11 +67,12 @@ pub(crate) fn send(
 /// **TUI 用的入口**：`/task send <id> <text>`。
 /// 一次投递的结果：给人看的那句话 + 它是不是“把已结束的 agent 重新启动”了。
 ///
-/// 为什么要这个标记：**人自己按的键不需要回执去确认**（`/send`、tab 里回车 = 我知道我干了什么），
-/// 而“递给了在跑的那个”值得确认一下（它会在下一步读到）。
+/// `resumed` 现在**生产路径不读**了（TUI 递成功不再发 toast，队列那行就是回执），
+/// 留着是因为它区分了“投给在跑的”与“重启已结束的”两种语义，`task` 的测试靠它钉住这一点。
 #[derive(Debug, Clone)]
 pub(crate) struct Sent {
     pub(crate) message: String,
+    #[allow(dead_code)]
     pub(crate) resumed: bool,
 }
 
