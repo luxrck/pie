@@ -1204,6 +1204,17 @@ pub fn valid_tool_name(name: &str) -> bool {
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
 /// 得先知道工具都叫什么。
+/// 按名字装一个**内置**工具（`tools_from_spec` 的三条路径共用）。
+fn with_builtin(reg: Registry, name: &str) -> Registry {
+    match name {
+        "read" => reg.with_tool::<Read>("read"),
+        "edit" => reg.with_tool::<Edit>("edit"),
+        "writ" => reg.with_tool::<Writ>("writ"),
+        "exec" => reg.with_tool::<crate::exec::Exec>("exec"),
+        _ => reg.with_tool::<Bash>("bash"),
+    }
+}
+
 /// 按名字装一个 hub 工具（`tools_from_spec` 的两条路径共用：`core` 的全量路径与正常重建路径）。
 fn with_extra_tool(reg: Registry, name: &str) -> Registry {
     match name {
@@ -1296,6 +1307,11 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
             for name in extras {
                 reg = with_extra_tool(reg, name);
             }
+            // **逐点名的内置也要补上**（`core,exec`）：全量里没有 `exec`（长活解释器不进默认集），
+            // 而这一支以前直接 `return registry` —— `core,repl` / `core,exec` 会被**静默丢掉**。
+            for name in &enabled {
+                reg = with_builtin(reg, name);
+            }
             return reg;
         }
     }
@@ -1334,13 +1350,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         if !(enabled.contains(&name) || (name == "bash" && restricted)) {
             continue;
         }
-        reg = match name {
-            "read" => reg.with_tool::<Read>("read"),
-            "edit" => reg.with_tool::<Edit>("edit"),
-            "writ" => reg.with_tool::<Writ>("writ"),
-            "exec" => reg.with_tool::<crate::exec::Exec>("exec"),
-            _ => reg.with_tool::<Bash>("bash"),
-        };
+        reg = with_builtin(reg, name);
     }
     // hub 三件（默认不装）：点名才加，位置在内置之后、动态工具之前。
     for name in &enabled_extras {
@@ -2872,6 +2882,20 @@ mod tests {
         // 只列老四件 → 不给 exec（没列就不给）
         let reg = tools_from_spec(Some("read,edit,writ,bash"), builtin());
         assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash"]);
+
+        // `core,exec`：组名 + 逐点名 —— exec **不能被静默丢掉**（回归：以前 `all_core` 那支直接
+        // `return registry`，而全量里没有 exec）。
+        let reg = tools_from_spec(Some("core,exec"), builtin());
+        assert!(
+            reg.names().contains(&"exec"),
+            "`core,exec` 得真装上 exec：{:?}",
+            reg.names()
+        );
+        assert!(
+            reg.names().contains(&"bash"),
+            "core 那四件照旧：{:?}",
+            reg.names()
+        );
 
         // 仅 read → shell 禁用
         let reg = tools_from_spec(Some("read"), builtin());

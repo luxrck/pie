@@ -147,19 +147,17 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   → 状态会串台。目前两个用户：`exec` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
   （会话级 read 快照：路径 → 整文件 hash + **读过的行区间**（多次局部 read 合并、文件一变就重置），
   用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
-- **`exec` 的输出头区总报解释器状态**（`exec/mod.rs::headers`，数据来自 driver 的 `Namespace`）：
-  头区的 `exec`（变量数）/ `defined`（名字清单）/ `new`（本次新增）。为什么每帧都报：模型看不到
-  解释器内部，而**压缩会把那些代码块一起卷走** —— 状态得由每次执行自己带回来（让模型另发一次
-  询问 = 白搭一次往返）。
-  为什么放**头区**：`head_prefix` 保留的是开头，超限截断/落盘时它得跟着走。
-  ⚠ driver 没上报（`state: None`）就不加那些键 —— 与「上报了、是空的」（`exec: 0`）是两回事。
+- **`exec` 不带头区**（2026-12-09 改）：以前每次调用都拼 `exec` / `defined` / `new` 三行
+  （解释器里有什么），现在**删了**——没信息量（代码是模型自己写的），还每轮吃上下文。
+  想看就用 IPython 自带的 `%who`。`to_text` 仍会自动补 `status`（取消/超时/失败且正文为空），
+  以及超限落盘时的 `saved`/`bytes` —— 那几行是有信息量的。
   ⚠ `exec` 的 `function.description` 走 **`#[schemars(description = …)]` 显式给**（不再加 doc 注释）：
   schemars 会把 doc 里的单换行**合并成空格**，而那份描述要多行（同 `Edit`）。改它 = 改模型选工具时的判据 ——
   往「什么时候该用 exec」的方向写（多段 Python / 贵的准备 / 画图 → exec；一次性命令 → bash）。
 - **解释器里有 `history()`（历史即数据）**：读的是 `Session::write_transcript` **每轮开头**
   重写的转录快照（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 交给 driver）。
-  ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在
-  `defined` / `new` 的名字清单里（发现渠道是工具描述）；⚠ 只管**显示**，`history = 5` 照样盖掉它。
+  ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在 `%who` 里
+  （发现渠道是工具描述）；⚠ 只管**显示**，`history = 5` 照样盖掉它。
   为什么不直接读会话文件：
   它**只在退出 / `/save` 时**落盘，会话进行中根本不存在（一次性会话更是永远不落盘）。
   压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 JSONL 与 JSON 数组两种形状）；

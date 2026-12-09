@@ -39,10 +39,10 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 // （重新起一个干净的）——活进程没法跨进程重启携带。
 // 工具描述用 `#[schemars(description = …)]` 显式给（doc 注释不行：schemars 会把单换行
 // 合并成空格，而这里要多行）—— 跟 `Edit` 上面那条注释同一个理由。
-// `[解释器]` 头区那行与 `history()` 的来龙去脉见 AGENTS.md。
+// `history()` 的来龙去脉见 `docs/repl-tool.md`。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n结果头区总有一行 `[解释器] …`（当前有哪些名字 + 本次新增）：写代码前以它为准，别按记忆猜；要逐条转录与输出，调 `history()`。"
+    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
 )]
 pub struct Exec {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
@@ -67,7 +67,7 @@ pub struct Exec {
 /// 本会话的 REPL 状态（挂在 `SessionState` 槽里，一会话一份）。
 ///
 /// 传输/进程生命周期全交给 [`host`]；这里只留「本会话那个宿主句柄」
-/// + 一把串行锁（解释器状态共享，同一会话的 `repl` 调用不能并发跑）。
+/// + 一把串行锁（解释器状态共享，同一会话的 `exec` 调用不能并发跑）。
 #[derive(Default)]
 struct ExecSession {
     host: AsyncMutex<Option<Arc<PyHost>>>,
@@ -82,27 +82,9 @@ struct Reply {
     stderr: String,
     #[serde(default)]
     error: Option<String>,
-    /// 本次执行产出的图（driver 把 matplotlib 的 figure 存成 PNG 后的**绝对路径**）。
-    /// 只给界面用（模型看不到）——走结构化通道，不从正文里嗅探。
+    /// 本次执行产出的图（driver 把 matplotlib 的 figure 存成 PNG 后的**绝对路径**）
     #[serde(default)]
     images: Vec<String>,
-    /// 解释器状态：driver 报的 `state`（见 `Namespace`）。`None` = **没上报**（假驱动/老驱动）
-    /// —— 与「上报了、是空的」是两回事：前者不加头区那行，后者要加（“空”正是模型最该知道的事）。
-    #[serde(default)]
-    state: Option<Namespace>,
-}
-
-/// 解释器里现在有什么（driver 的 `_namespace` 口径）。
-#[derive(Deserialize, Default)]
-struct Namespace {
-    /// 当前命名空间（非下划线、非 IPython 注入的），driver 已截断到 32。
-    #[serde(default)]
-    names: Vec<String>,
-    #[serde(default)]
-    total: usize,
-    /// 本次执行新增的名字。
-    #[serde(default)]
-    defined: Vec<String>,
 }
 
 impl Tool for Exec {
@@ -142,7 +124,7 @@ impl Tool for Exec {
             grace: INTERRUPT_GRACE,
         };
 
-        // 取本会话的 REPL 槽；锁住整段交互（同一会话的 repl 调用串行）。
+        // 取本会话的解释器槽；锁住整段交互（同一会话的 exec 调用串行）。
         let session = ctx.state.get_or_init(ExecSession::default);
         let mut guard = session.host.lock().await;
 
@@ -243,7 +225,9 @@ fn format_reply(
     // 单元格输出一旦被消费就没了（不可再生）→ 超限把**全文**落盘、正文只留头段预览
     // （截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；落盘前缀取 `ctx.name`）。
     ToolOutput {
-        headers: headers(&reply),
+        // **不带头区**（2026-12-09）：`exec` / `defined` / `new` 那三行没信息量（模型自己写的代码，
+        // 它知道里面有什么），反而每次调用都吃一段上下文。正文就是唯一的结果。
+        headers: Header::new(),
         body: ToolBody::fit(
             ctx,
             &body,
@@ -260,31 +244,6 @@ fn format_reply(
             Status::Success
         },
     }
-}
-
-/// 输出头区：解释器状态（`exec` = 变量数，`defined` = 名字，`new` = 本次新增）。
-///
-/// 为什么每次调用都报（包括“空”）：模型看不到解释器内部，压缩之后它连自己写过的代码块都没了
-/// —— “里面有什么”得由每次执行自己带回来，而不能靠模型另发一次询问（白搭一次往返）。
-/// 为什么放**头区**：`head_prefix` 保留的是开头，超限截断/落盘时它得跟着走；
-/// 而“输出很长”恰恰是最需要它的场合。
-fn headers(reply: &Reply) -> Header {
-    let Some(state) = &reply.state else {
-        return Header::new(); // driver 没上报（假驱动）—— 别凭空说“空”
-    };
-    let mut headers = Header::new();
-    headers.push(("exec".into(), json!(state.total)));
-    if state.total > 0 {
-        let mut names = state.names.join(", ");
-        if state.total > state.names.len() {
-            names.push('…');
-        }
-        headers.push(("defined".into(), json!(names)));
-    }
-    if !state.defined.is_empty() {
-        headers.push(("new".into(), json!(state.defined.join(", "))));
-    }
-    headers
 }
 
 #[cfg(test)]
@@ -319,10 +278,9 @@ while True:
     elif code == "error":
         payload = {"stdout": "", "stderr": "", "error": "ValueError: boom"}
     elif code.startswith("ns:"):
-        # 上报解释器状态 + 一段足够长的输出（测截断时状态行还在不在头区）
+        # 一段足够长的输出（测截断）
         payload = {"stdout": "".join("line%d\n" % i for i in range(1, 20)),
-                   "stderr": "", "error": None,
-                   "state": {"names": ["df", "f", "math"], "total": 3, "defined": ["df"]}}
+                   "stderr": "", "error": None}
     else:
         payload = {"stdout": "call#%d: %s\n" % (count, code), "stderr": "", "error": None}
     payload["id"] = rid
@@ -434,34 +392,26 @@ while True:
         // 异常是 REPL 的正常输出，不是工具失败（dispatch 返回 Ok）
     }
 
-    /// 解释器状态行：模型压缩后看不到代码块，就靠这一行知道解释器里有什么。
+    /// `exec` **不带头区**（`exec`/`defined`/`new` 那三行已删）：正文就是全部结果。
     #[tokio::test]
-    async fn namespace_digest_lands_in_the_header() {
+    async fn no_header_block_at_all() {
         let Some(py) = python3() else { return };
         let reg = registry();
         let ctx = ctx_at(&tempdir("ns"));
 
-        let out = run_code(&reg, &ctx, py, "ns:any").await;
+        let out = run_code(&reg, &ctx, py, "hello").await;
         let text = out.to_text();
-        let (headers, body) = crate::header::split_header_body(&text);
-        let get = |key: &str| {
-            headers
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
-        assert_eq!(get("exec"), Some(json!(3)), "{out:?}");
-        assert_eq!(get("defined"), Some(json!("df, f, math")), "{out:?}");
-        assert_eq!(get("new"), Some(json!("df")), "{out:?}");
-        assert!(body.starts_with("line1\n"), "{out:?}");
-        // 没上报状态的驱动（上面的 FAKE）不该凭空多出这一行
-        let plain = run_code(&reg, &ctx, py, "hello").await;
-        assert!(plain.to_text().starts_with("call#"), "{plain:?}");
+        assert!(out.headers.is_empty(), "不该有头区：{out:?}");
+        assert!(
+            !text.starts_with("header!"),
+            "正文里也不该出现 header 块：{text:?}"
+        );
+        assert!(text.starts_with("call#"), "{text:?}");
     }
 
-    /// 输出超限落盘时状态行**得留在头区**（`head_prefix` 保留开头）——不然最需要它的场合恰好丢掉。
+    /// 输出超限落盘时：头区里只有**指针**（`lines`/`total`/`saved`），不再有解释器状态那几行。
     #[tokio::test]
-    async fn namespace_digest_survives_truncation() {
+    async fn spill_keeps_only_the_pointer_header() {
         let Some(py) = python3() else { return };
         let tmp = tempdir("ns-spill");
         let reg = registry();
@@ -475,10 +425,10 @@ while True:
         assert!(text.starts_with("header! {"), "{out:?}");
         let (headers, _) = crate::header::split_header_body(&text);
         assert!(
-            headers.iter().any(|(k, _)| k == "exec"),
-            "解释器状态要在头区：{out:?}"
+            !headers.iter().any(|(k, _)| k == "exec"),
+            "解释器状态不再进头区：{out:?}"
         );
-        assert!(text.contains("\"saved\""), "指针也在头区：{out:?}");
+        assert!(text.contains("\"saved\""), "落盘指针还在：{out:?}");
         assert!(
             out.to_text().contains("line1\nline2\n"),
             "只留开头两行：{out:?}"

@@ -26,6 +26,15 @@
   默认工具集仍不含它（长活解释器，不该让不用的人在 schema 里付费）——`--tools core,exec`。
 - `pie setup` 的 Python 环境（`envs/base`）不再跟 feature 走：总是会试建（没 `uv` 就告警，不算失败）。
 - 画布原有的「能滚/能拖选」没了没关系：`exec` 的结果就是一条普通工具行，走 `Transcript`。
+- **`exec` 不再带 `header!` 块**：`exec`（变量数）/ `defined` / `new` 那三行删了 —— 它们没信息量
+  （代码是模型自己写的），还每次调用都吃一段上下文。driver 也不再上报 `state`（`_namespace()` 一并删）。
+  头区只剩两种情况：**取消/超时/失败且正文为空**时 `to_text` 自动补的 `status`，以及超限落盘时的
+  `saved`/`bytes` —— 那几行有信息量。
+
+**顺手修的一个真 bug**（用户问“`--tools core,exec` 怎么不生效”时查出来的）：`core` 走的是
+“直接返回全量”的早退分支，而全量里**没有** `exec`（长活解释器不进默认集）—— 所以 `core,exec` /
+以前 `core,repl` 的逐点名会被**静默丢掉**。现在那个分支也会把逐点名的内置补上，回归用例
+`core,exec 得真装上 exec`。
 
 验证：`cargo test --lib` **659 全绿**（画布相关 4 条用例删除；`exec` 的 20 条用例现在**总是**跑，
 不再被 feature 门控）；`--features wasm` 可编；真 TUI 冒烟（`--tools core,exec`）正常。

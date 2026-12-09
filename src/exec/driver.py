@@ -4,7 +4,7 @@
 
     发（首行）: {"ready": true}                       ← 清单（告诉对端「驱动起来了」，还能顺便报版本）
     收      : {"id": N, "code": "…"}
-    发      : {"id": N, "stdout":…, "stderr":…, "error":…, "images":[…], "state":{…}}
+    发      : {"id": N, "stdout":…, "stderr":…, "error":…, "images":[…]}
 
 **帧里的 `id` 原样回写**（对端靠它对上请求）；JSON 自己会把换行转义掉，所以「一行一帧」安全。
 
@@ -120,16 +120,6 @@ except Exception:
     pass  # 老版本 IPython 没有 events 就放弃（图就看不到，但工具照常工作）
 
 
-def _namespace():
-    """用户自己的名字：丢掉 IPython 注入的 `_i1` / `In` / `Out` / `exit` / `open` 那些噪音
-    （后者在 `user_ns_hidden` 里，前者以 `_` 开头）。"""
-    try:
-        hidden = getattr(shell, "user_ns_hidden", {})
-        return sorted(n for n in shell.user_ns if not n.startswith("_") and n not in hidden)
-    except Exception:
-        return []
-
-
 # ---------------------------------------------------------------- 历史即数据
 #
 # `history()`：把**本会话的转录**变成解释器里的一份数据。路径走 `PIE_TRANSCRIPT`，
@@ -219,7 +209,7 @@ def history(expand=True, turn=None):
 
 shell.user_ns["history"] = history
 # 同时同步进 `user_ns_hidden`（IPython 自己的惯例：`exit` / `quit` / `open` 就是这么藏的，
-# 好让 `%who` 看不见）—— 它是我们预置的**库函数**，不该混进 `[解释器] …` 那行的名字清单里；
+# 好让 `%who` 看不见）—— 它是我们预置的**库函数**，不该跟用户自己的名字混在一起；
 # 它仍然可用，发现渠道是工具描述（每次请求都在）。
 # ⚠ 只管**显示**：用户写 `history = 5` 照样会盖掉它。
 shell.user_ns_hidden["history"] = history
@@ -257,7 +247,6 @@ while True:
         code = str(code)
 
     _images.clear()
-    before = set(_namespace())
     try:
         with capture_output() as cap:
             result = shell.run_cell(code, store_history=True)
@@ -282,12 +271,4 @@ while True:
     except BaseException as exc:  # KeyboardInterrupt / 驱动自身异常：也要回一帧，别让 Rust 卡住
         payload = {"stdout": "", "stderr": "", "error": _format_exc(exc), "images": []}
     payload["id"] = rid  # 回写请求的 id：对端靠它对上（**必须在 `_send` 之前**）
-    # 解释器状态随每一帧回去（异常帧也要）：模型看不到解释器内部，压缩之后它连代码块都没了
-    # —— 有这一行，它才不会按记忆里的变量名瞎写。Rust 侧拼成输出**头区**那行 `[解释器] …`。
-    names = _namespace()
-    payload["state"] = {
-        "names": names[:32],
-        "total": len(names),
-        "defined": [n for n in names if n not in before][:16],
-    }
     _send(payload)
