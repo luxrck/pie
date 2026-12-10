@@ -6354,6 +6354,32 @@ mod tests {
         assert!(!flat.contains("pid"), "{flat}");
     }
 
+    /// **`Cell::Plain` 不带尾部空行**：一条 exec 里代码/输出紧挨着，只在**条目之间**空一行。
+    #[test]
+    fn exec_cells_have_no_double_spacing() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-spacing");
+        std::fs::create_dir_all(&d).unwrap();
+        let body = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n",
+            r#"{"type":"custom","id":"e2","timestamp":"2026-12-05T10:00:01","custom_type":"exec","data":{"code":"a = 1","stdout":"1\n2\n","status":"ok","ms":1}}"#,
+            "\n",
+            r#"{"type":"custom","id":"e3","timestamp":"2026-12-05T10:00:02","custom_type":"exec","data":{"code":"b = 2","stdout":"3\n","status":"ok","ms":1}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), body).unwrap();
+
+        app.command("tab t-spacing");
+        app.render_to_string(60, 20);
+        // 条目 1：代码 1 行 + 输出 2 行 = 3 行；空 1 行；条目 2：代码 1 + 输出 1 = 2 行
+        assert_eq!(
+            app.tabs.active().unwrap().body.total(),
+            3 + 1 + 2,
+            "一条条目内不该有空行，只在条目之间空一行"
+        );
+    }
+
     /// 代码 **前 200 行**（多了给 `...`），输出只留**尾巴 50 行**（截断时先说省了多少）。
     #[test]
     fn exec_cells_truncate_code_and_output() {

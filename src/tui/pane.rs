@@ -342,7 +342,7 @@ impl CellBlock {
         self.rows.clear(); // 复用这一条的容量
         self.key = cell_key(cell);
         self.render(cell, palette, width, lean);
-        self.end_cell();
+        self.end_cell(cell);
     }
 
     /// 把**这条 cell** 按本帧的旋钮（配色 / 宽度 / 简洁模式）写进 `self`。
@@ -569,7 +569,13 @@ impl CellBlock {
     }
 
     /// 两条消息之间恰好一行空白（流的结构，不属于任何一条 cell）。
-    fn end_cell(&mut self) {
+    fn end_cell(&mut self, cell: &Cell) {
+        // `Plain` 是“**一段文本**”（扩展推来的行 / `exec` 每格的账），不是“一条消息”：
+        // 不补尾部空行 —— 否则一行文本配一行空行，读起来像双倍行距（2026-12-09 用户报的）。
+        // 要隔开就在内容里自己留空行（`exec` 是条目之间插一条空 `Plain`）。
+        if matches!(cell, Cell::Plain { .. }) {
+            return;
+        }
         self.rows.push(Row {
             line: Line::default(),
             continues: false,

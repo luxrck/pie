@@ -2,6 +2,19 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-10（`Cell::Plain` 不再带尾部空行：exec / 扩展 tab 的双倍行距）
+
+`CellBlock::end_cell()` 以前对**每条** cell 无条件补一行空行（消息流里用来隔开两条消息）。
+而 exec 的每一行输出、扩展 `ui.tab-line` 推的每一行都是 `Cell::Plain` —— 于是「一行内容 + 一行
+空白」，读起来像双倍行距。
+
+- `end_cell(cell)` 改成按种类判断：`Cell::Plain` 是**一段文本**，不是“一条消息”，不补尾部空行；
+- 要隔开就自己在内容里留空行：`Tab::read_new` 遇到新的 `custom{exec}`、且前面已有内容时先 push
+  一条空 `Plain` → **条目之间**恰好一行，条目内紧凑；
+- 扩展推的 tab（`ui.tab-line`）同一个修（多行文本现在是正常行距）。
+
+验证：`exec_cells_have_no_double_spacing`（两条 exec：3 行 + 1 空行 + 2 行）**665 全绿**。
+
 ## 2026-12-09（`/tab exec` 里能看到每格代码与输出）
 
 以前 `/tab exec` 是**空的**：exec 跑的代码不写会话文件，而 `/tab` 只读 `session.jsonl` 且只认

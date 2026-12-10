@@ -425,6 +425,13 @@ impl Tab {
                 crate::entry::Entry::Custom {
                     custom_type, data, ..
                 } if custom_type == "exec" => {
+                    // 条目之间空一行（`Cell::Plain` 自己不带尾部空行，见 `pane.rs::end_cell`）
+                    if !self.body.cells.is_empty() {
+                        self.body.cells.push(Cell::Plain {
+                            text: String::new(),
+                            style: 1,
+                        });
+                    }
                     self.body.cells.extend(exec_cells(&data));
                     fresh = true;
                 }
