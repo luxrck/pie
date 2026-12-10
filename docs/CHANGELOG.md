@@ -2,6 +2,25 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-10（`examples/workflow_exec.py`：在 `exec` 里跑的最小 workflow）
+
+一段普通 Python，专演示 `exec` 和 SDK 怎么对接（不是框架）：
+
+- `exec` 内核注入 `p`（= `<会话>/children/exec` 那条 `pie.Pie`）与 `progress()`；
+- 脚本 `await main({...})`：`p.fork(mode="none", name=f"wf-<戥>-<i>")` 扇出 →
+  `await child.chat(prompt)` → `asyncio.gather` 收成 JSON；`progress(..)` 就地报进度；
+- `dry=True`（默认）= 只 fork 不调模型，零 token 确认接线；`concurrency=` 限并发；
+- 独立跑也能用（`python examples/workflow_exec.py --ws runs/wf --dry`，自己 `pie.Pie().open(..)`）。
+
+两个坑写进脚本里了：① `%run` **也**把 `__name__` 设成 `"__main__"` —— 入口判了 `get_ipython()`，
+否则 `%run examples/workflow_exec.py` 会把 workflow **直接真跑一遍**（花 token）；
+② `%run` 把脚本放进**独立命名空间**，注入的 `p` / `progress` 在 `shell.user_ns` 里，
+脚本的 `globals()` 看不到 → `_lookup()` 两处都找。
+
+验证：真 TUI 的 exec 里 `%run` + `main({"dry": True})` → 两个子会话落在
+`children/exec/children/wf-*`；`main({"targets": ["Cargo.toml"], "dry": False})` 真跑 → 子 agent
+回“Cargo.toml 是 Rust 项目的配置文件…”。
+
 ## 2026-12-10（`Cell::Plain` 不再带尾部空行：exec / 扩展 tab 的双倍行距）
 
 `CellBlock::end_cell()` 以前对**每条** cell 无条件补一行空行（消息流里用来隔开两条消息）。
