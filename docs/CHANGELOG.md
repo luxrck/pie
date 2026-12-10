@@ -9,8 +9,10 @@
 
 - **driver 每跑完一格写一条** `custom{custom_type:"exec", data:{code, stdout, status, error, ms}}`
   —— 与 `custom{runtime}` 同一档：**不进 `messages`**，不会被发给模型；
-- **`Tab::read_new` 认它** → `» <代码首行>` + 输出尾巴（最多 6 行，超出给一行省略）；
-  失败那格再补一行 `✗ <traceback 最后一行>`；
+- **`Tab::read_new` 认它** → `» ` 打头的**代码前 200 行**（多了收一行 `...`）+ **输出尾巴 50 行**
+  （截断时先说 `...（前 N 行省略）`）；失败那格再补一行 `✗ <traceback 最后一行>`。
+  driver 侧对应把落账上限放到 20 KB（够 200 行代码 / 50 行输出），`Tab::MAX_CELLS` 从 200 提到 600
+  —— 一条 exec 自己就能占 250 行，设小了会把**同一条**的头尾拆开；
 - 顺带清掉 `app.rs` 里过期的 `TailTab` 注释（那个类型上一轮已经并进 `Tab` 了）。
 
 ⚠ 和 `custom{runtime}` 一样：会话若被**整份压实重写**（压缩 / `/clear`），这些条目会丢 ——

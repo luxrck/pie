@@ -289,8 +289,11 @@ impl Follow {
 }
 
 impl Tab {
-    /// 最多留多少条消息（跟文件的语义是“只看最近的”；多了丢最旧）。
-    const MAX_CELLS: usize = 200;
+    /// 最多留多少条正文行（跟文件的语义是“只看最近的”；多了丢最旧）。
+    ///
+    /// 比“条数”大得多是因为一条 `custom{exec}` 自己就能占 250 行（代码 200 + 输出 50）；
+    /// 设得太小会把**同一条**的头尾拆开（`remove(0)` 从头吃）。
+    const MAX_CELLS: usize = 600;
     /// 轮询间隔（别每帧读盘）。
     const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -439,36 +442,57 @@ impl Tab {
     }
 }
 
-/// 一条 `custom{exec}` → 几条正文行：`» 代码首行` + 输出尾巴（最多 6 行，超出给一行省略）。
+/// 一条 `custom{exec}` → 正文行：**代码前 200 行**（多了给一行 `...`）+ **输出尾巴 50 行**
+/// （截断时先给一行 `...（前 N 行省略）`）+ 失败时的 `✗ <traceback 末行>`。
 ///
-/// 为什么只留首行 + 尾巴：tab 是“翻看跑到哪了”的窗口，整段代码/整份输出在主消息流那行
-/// 工具结果里（那里有完整正文 + 落盘指针）。
+/// 上限是给“翻看跑到哪了”定的：整段代码/整份输出仍在主消息流那行工具结果里（含落盘指针）。
 fn exec_cells(data: &serde_json::Value) -> Vec<Cell> {
-    const TAIL: usize = 6;
+    /// 代码最多显示多少行（其余用 `...` 收尾）
+    const CODE_LINES: usize = 200;
+    /// 输出只显示**尾巴**多少行
+    const OUT_LINES: usize = 50;
+    const ACCENT: u8 = 2;
+    const DIM: u8 = 1;
+
     let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str);
+    let mut cells: Vec<Cell> = Vec::new();
+
+    // ① 代码：`» ` 打头，续行两格悬挂缩进
     let code = text("code").unwrap_or_default();
-    let head = code.lines().next().unwrap_or_default().trim();
-    let mut cells = vec![Cell::Plain {
-        text: format!("» {head}"),
-        style: 2,
-    }];
+    let code_lines: Vec<&str> = code.lines().collect();
+    for (i, line) in code_lines.iter().take(CODE_LINES).enumerate() {
+        let prefix = if i == 0 { "» " } else { "  " };
+        cells.push(Cell::Plain {
+            text: format!("{prefix}{line}"),
+            style: ACCENT,
+        });
+    }
+    if code_lines.len() > CODE_LINES {
+        cells.push(Cell::Plain {
+            text: "  ...".to_string(),
+            style: DIM,
+        });
+    }
+
+    // ② 输出：只留尾巴（截断时先说一句“前面省略了多少”）
     if let Some(out) = text("stdout").filter(|s| !s.trim().is_empty()) {
         let lines: Vec<&str> = out.trim_end().lines().collect();
-        let skip = lines.len().saturating_sub(TAIL);
+        let skip = lines.len().saturating_sub(OUT_LINES);
+        if skip > 0 {
+            cells.push(Cell::Plain {
+                text: format!("  ...（前 {skip} 行省略）"),
+                style: DIM,
+            });
+        }
         for line in lines.iter().skip(skip) {
             cells.push(Cell::Plain {
                 text: format!("  {line}"),
-                style: 1,
-            });
-        }
-        if skip > 0 {
-            cells.push(Cell::Plain {
-                text: format!("  …（前 {skip} 行省略）"),
-                style: 1,
+                style: DIM,
             });
         }
     }
-    // 失败时那条 traceback 的最后一行最有信息量
+
+    // ③ 失败：traceback 的最后一行最有信息量
     if data.get("status").and_then(serde_json::Value::as_str) != Some("ok")
         && let Some(err) = text("error").filter(|s| !s.trim().is_empty())
     {

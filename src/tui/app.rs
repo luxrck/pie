@@ -6354,6 +6354,62 @@ mod tests {
         assert!(!flat.contains("pid"), "{flat}");
     }
 
+    /// 代码 **前 200 行**（多了给 `...`），输出只留**尾巴 50 行**（截断时先说省了多少）。
+    #[test]
+    fn exec_cells_truncate_code_and_output() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-trunc");
+        std::fs::create_dir_all(&d).unwrap();
+        let code: String = (1..=250).map(|i| format!("code_line_{i}\n")).collect();
+        let out: String = (1..=80).map(|i| format!("out_line_{i}\n")).collect();
+        let entry = serde_json::json!({
+            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:01",
+            "custom_type": "exec",
+            "data": {"code": code, "stdout": out, "status": "ok", "ms": 1}
+        });
+        let seed = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), format!("{seed}{entry}\n")).unwrap();
+
+        app.command("tab t-trunc");
+        let cells = &app.tabs.active().unwrap().body.cells;
+        let text: Vec<String> = cells
+            .iter()
+            .map(|c| match c {
+                crate::tui::pane::Cell::Plain { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        // 代码：200 行 + 一行 `...`
+        assert!(
+            text.iter().any(|t| t.contains("code_line_200")),
+            "第 200 行要看得到"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("code_line_201")),
+            "第 201 行该被截掉"
+        );
+        assert!(
+            text.iter().any(|t| t.trim() == "..."),
+            "代码截断要留一行 `...`"
+        );
+        // 输出：没说省了多少 + 只留最后 50 行
+        assert!(
+            text.iter().any(|t| t.contains("前 30 行省略")),
+            "80 行输出 → 省 30 行：{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("out_line_80")),
+            "最后一行要看得到"
+        );
+        assert!(
+            !text.iter().any(|t| t.contains("out_line_30")),
+            "第 30 行该被截掉"
+        );
+    }
+
     /// tab 里**不自造 placeholder**：输入框就是主界面那一个（在哪个 tab 由状态栏的标记说明）。
     #[test]
     fn a_tab_does_not_have_its_own_placeholder() {

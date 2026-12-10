@@ -247,8 +247,9 @@ def _log_cell(code, stdout, error, ms):
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "custom_type": "exec",
             "data": {
-                "code": code[:4000],
-                "stdout": stdout[-2000:],
+                # 给 `/tab exec` 的渲染留够：200 行代码（含长行）/ 尾巴 50 行输出
+                "code": code[:20000],
+                "stdout": stdout[-20000:],
                 "status": "error" if error else "ok",
                 "error": (error or "")[-2000:],
                 "ms": ms,
