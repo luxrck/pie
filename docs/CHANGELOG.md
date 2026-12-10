@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-09（`/tab exec` 里能看到每格代码与输出）
+
+以前 `/tab exec` 是**空的**：exec 跑的代码不写会话文件，而 `/tab` 只读 `session.jsonl` 且只认
+`Entry::Message`（只有 `p.chat(..)` 那种 LLM 回合才会产生）。现在：
+
+- **driver 每跑完一格写一条** `custom{custom_type:"exec", data:{code, stdout, status, error, ms}}`
+  —— 与 `custom{runtime}` 同一档：**不进 `messages`**，不会被发给模型；
+- **`Tab::read_new` 认它** → `» <代码首行>` + 输出尾巴（最多 6 行，超出给一行省略）；
+  失败那格再补一行 `✗ <traceback 最后一行>`；
+- 顺带清掉 `app.rs` 里过期的 `TailTab` 注释（那个类型上一轮已经并进 `Tab` 了）。
+
+⚠ 和 `custom{runtime}` 一样：会话若被**整份压实重写**（压缩 / `/clear`），这些条目会丢 ——
+exec 的账本本来就是“最近跑过什么”的流水，不是历史。
+
+验证：单测 `exec_cells_show_up_in_the_tab`；真 TUI + 假端点跑两格（`print(20+1)` / `1/0`）后
+`session.jsonl` 里有两条 `custom{exec}`，`/tab exec` 里能看到 `print(20+1)`、`21`、
+`ZeroDivisionError`。**663 全绿**。
+
 ## 2026-12-09（`pie setup` 不再预设 Python 环境：只找解释器）
 
 `envs/base`（`pie setup` 用 uv 建、装 IPython/httpx2/matplotlib）整个去掉 —— 环境交给用户自己装：

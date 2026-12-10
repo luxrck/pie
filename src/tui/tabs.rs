@@ -408,12 +408,24 @@ impl Tab {
             let Ok(entry) = serde_json::from_str::<crate::entry::Entry>(raw) else {
                 continue;
             };
-            if let crate::entry::Entry::Message { message, .. } = entry {
-                if message.role == "user" {
-                    read_user.push(message.content_text());
+            match entry {
+                crate::entry::Entry::Message { message, .. } => {
+                    if message.role == "user" {
+                        read_user.push(message.content_text());
+                    }
+                    self.body.cells.extend(Cell::from_messages(&[message]));
+                    fresh = true;
                 }
-                self.body.cells.extend(Cell::from_messages(&[message]));
-                fresh = true;
+                // **`exec` 的一格**（driver 每跑完一格写一条）：代码首行 + 输出尾巴。
+                // 它不进 `messages`（不污染模型上下文），所以只有这里的 tail 看得到 ——
+                // 这就是 `/tab exec` 里“这台解释器跑过什么”。
+                crate::entry::Entry::Custom {
+                    custom_type, data, ..
+                } if custom_type == "exec" => {
+                    self.body.cells.extend(exec_cells(&data));
+                    fresh = true;
+                }
+                _ => {}
             }
             while self.body.cells.len() > Self::MAX_CELLS {
                 self.body.cells.remove(0);
@@ -425,6 +437,48 @@ impl Tab {
         }
         read_user
     }
+}
+
+/// 一条 `custom{exec}` → 几条正文行：`» 代码首行` + 输出尾巴（最多 6 行，超出给一行省略）。
+///
+/// 为什么只留首行 + 尾巴：tab 是“翻看跑到哪了”的窗口，整段代码/整份输出在主消息流那行
+/// 工具结果里（那里有完整正文 + 落盘指针）。
+fn exec_cells(data: &serde_json::Value) -> Vec<Cell> {
+    const TAIL: usize = 6;
+    let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str);
+    let code = text("code").unwrap_or_default();
+    let head = code.lines().next().unwrap_or_default().trim();
+    let mut cells = vec![Cell::Plain {
+        text: format!("» {head}"),
+        style: 2,
+    }];
+    if let Some(out) = text("stdout").filter(|s| !s.trim().is_empty()) {
+        let lines: Vec<&str> = out.trim_end().lines().collect();
+        let skip = lines.len().saturating_sub(TAIL);
+        for line in lines.iter().skip(skip) {
+            cells.push(Cell::Plain {
+                text: format!("  {line}"),
+                style: 1,
+            });
+        }
+        if skip > 0 {
+            cells.push(Cell::Plain {
+                text: format!("  …（前 {skip} 行省略）"),
+                style: 1,
+            });
+        }
+    }
+    // 失败时那条 traceback 的最后一行最有信息量
+    if data.get("status").and_then(serde_json::Value::as_str) != Some("ok")
+        && let Some(err) = text("error").filter(|s| !s.trim().is_empty())
+    {
+        let last = err.trim_end().lines().last().unwrap_or_default();
+        cells.push(Cell::Plain {
+            text: format!("  ✗ {last}"),
+            style: 3,
+        });
+    }
+    cells
 }
 
 /// 注册表：`key → Tab`，外加“现在看哪一块”。

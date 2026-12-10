@@ -1172,7 +1172,7 @@ impl App {
     /// 语义与 `task send` 完全一致（同一个 `send_to`）：池子/账本里的 agent 做存活检查，
     /// 其余别名（`lead` / 兄弟 / 会话 id / 路径）只投递。区别只是这里的 id 已由 tab 给定。
     ///
-    /// 投出去的这句话**不马上画进正文区**（那会等它真读到又出现一次）——它先进 `TailTab`
+    /// 投出去的这句话**不马上画进正文区**（那会等它真读到又出现一次）——它先进 `App.outbox`
     /// 的出站队列，画在**面板区**（`› ` + 与用户消息同样的样式）；它读到（轨迹里出现同文本的
     /// user 消息）就从队列里摸掉。
     fn send_to_tab(&mut self, agent: &str, text: &str) {
@@ -6323,6 +6323,35 @@ mod tests {
             before,
             "跟文件的 tab 不接受 push"
         );
+    }
+
+    /// **`/tab exec` 里能看到每格代码与输出**：driver 每跑完一格写一条 `custom{exec}`
+    /// （不进 `messages`，所以只有这条 tail 看得到）。
+    #[test]
+    fn exec_cells_show_up_in_the_tab() {
+        let mut app = durable_app();
+        let d = app.task_children.join("t-x");
+        std::fs::create_dir_all(&d).unwrap();
+        let body = concat!(
+            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            "\n",
+            r#"{"type":"custom","id":"e2","timestamp":"2026-12-05T10:00:01","custom_type":"exec","data":{"code":"print(20+1)","stdout":"21\n","status":"ok","ms":3}}"#,
+            "\n",
+            r#"{"type":"custom","id":"e3","timestamp":"2026-12-05T10:00:02","custom_type":"exec","data":{"code":"1/0","stdout":"","error":"ZeroDivisionError: division by zero","status":"error","ms":1}}"#,
+            "\n"
+        );
+        std::fs::write(d.join(crate::entry::FILE), body).unwrap();
+
+        app.command("tab t-x");
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("»print(20+1)"), "代码首行要看得到：{flat}");
+        assert!(flat.contains("21"), "输出尾巴也要：{flat}");
+        assert!(
+            flat.contains("ZeroDivisionError"),
+            "失败那格给最后一行：{flat}"
+        );
+        // 不是 `exec` 的 custom（runtime）不该混进来
+        assert!(!flat.contains("pid"), "{flat}");
     }
 
     /// tab 里**不自造 placeholder**：输入框就是主界面那一个（在哪个 tab 由状态栏的标记说明）。

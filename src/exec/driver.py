@@ -230,6 +230,36 @@ def _emit(event, **fields):
     _send(payload)
 
 
+# ---------------------------------------------------------------- 每格落一条账
+#
+# 与 `custom{runtime}` 同一档：**不进 messages**（不会被发给模型），只是“这台解释器跑过
+# 什么”的流水 —— `/tab exec` 读它（`Tab::read_new` 认 `custom_type == "exec"`），`-r` 复盘
+# 也能看。写失败就当没写（tab 少几行而已，不该影响执行）。
+def _log_cell(code, stdout, error, ms):
+    run_dir = os.environ.get("PIE_RUN_DIR")
+    if not run_dir:
+        return
+    try:
+        os.makedirs(run_dir, exist_ok=True)
+        record = {
+            "type": "custom",
+            "id": f"exec-{int(time.time() * 1000)}-{os.getpid()}",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "custom_type": "exec",
+            "data": {
+                "code": code[:4000],
+                "stdout": stdout[-2000:],
+                "status": "error" if error else "ok",
+                "error": (error or "")[-2000:],
+                "ms": ms,
+            },
+        }
+        with open(os.path.join(run_dir, "session.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def progress(text):
     """给界面报一行**进度**（就地刷新，不进消息流）。脚本里直接 `progress("3/8")`。"""
     _emit("progress", text=str(text))
@@ -356,6 +386,7 @@ while True:
         code = str(code)
 
     _images.clear()
+    _at = time.monotonic()
     try:
         with capture_output() as cap:
             # 把捕获器再包一层：边写边把增量发给界面（最终全文仍来自 cap.*）
@@ -388,5 +419,6 @@ while True:
         }
     except BaseException as exc:  # KeyboardInterrupt / 驱动自身异常：也要回一帧，别让 Rust 卡住
         payload = {"stdout": "", "stderr": "", "error": _format_exc(exc), "images": []}
+    _log_cell(code, payload.get("stdout", ""), payload.get("error"), int((time.monotonic() - _at) * 1000))
     payload["id"] = rid  # 回写请求的 id：对端靠它对上（**必须在 `_send` 之前**）
     _send(payload)
