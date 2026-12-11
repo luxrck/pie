@@ -16,9 +16,9 @@
   - TUI：`tui::notice` 装一个**只接 `pie::notice`** 的 layer，写出来的一行直接变成
     `UiEvent::Notice`（消息流里一条）——TUI 不往 stderr 写一个字；频道关了（TUI 退出）就退回 stderr；
   - Python 绑定：模块初始化时装同款，所以 `[retry] …` / `✓ …` 照样出现在 fd 2（pytest 就是抠它）。
-- **叙事 → `crate::ui`**：`ui::progress` / `ui::retry` / `ui::stream` + `Kind` / `Notice` / `install`
-  （`ui::notice` 子模块），挂起与判据是 `ui::suspend_progress` / `ui::can_draw`。
-  `src/ui.rs` 变成一个目录（`mod.rs` 结构化消息 / `notice.rs` 叙事 / `quiet.rs` / `stderr.rs`）。
+- **叙事 → `crate::ui`**（**仍然是单文件 `src/ui.rs`**，按小节分）：`ui::progress` / `ui::retry` /
+  `ui::stream` + `Notice` / `NoticeKind` / `Retry` / `install_notice`；挂起与判据是
+  `ui::suspend_progress` / `ui::can_draw`。结构化消息那半（`install` / `UiMsg` / `ask`）不动。
 - **`crate::log` 整个删掉**（名字还给 `tracing`）；`PIE_DEBUG` 也删——诊断走
   `PIE_LOG=pie::debug=debug`（以前 TUI 下这些行是彻底丢失的）。
 - 测试：抓 `tracing` 的用例统一走 `crate::test_trace`（全局 subscriber 一个进程只能装一次，

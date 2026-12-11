@@ -2181,7 +2181,7 @@ async fn run_one(
 ) -> Result<(String, usize, Vec<Message>)> {
     let len_before = session.messages.len();
     // **要不要逐帧刷**只看这一处（`ui::can_draw()`）：TUI 装了 sink → 帧走进度块；
-    // 非 TUI 但 stderr 是 tty → 帧走 `ui::notice` 的 `\r\x1b[K` 就地刷新；
+    // 非 TUI 但 stderr 是 tty → 帧走 `ui` 的 `\r\x1b[K` 就地刷新；
     // 两者都不是（重定向到文件/管道）→ 一拍都不刷，只留收尾那一行。
     let draw = crate::ui::can_draw();
     // 帧是 ticker / 事件回调从**别的线程**推的 → key 拿成自己的（原来 `Live` 内部自己拷一份）

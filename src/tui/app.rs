@@ -80,7 +80,7 @@ pub enum UiEvent {
     Retry {
         key: String,
         text: String,
-        retry: Option<crate::ui::notice::Retry>,
+        retry: Option<crate::ui::Retry>,
     },
     /// 这串进度（`key`）结束了：把那个块 / 状态栏那格撤掉
     RetryDone {
@@ -533,15 +533,15 @@ impl App {
         // 会把字符按在当前光标处，而 ratatui 只重写变化的单元格 → 砸坏的行再也不会被修复。
         let notice_guard = {
             let tx = self.tx.clone();
-            crate::ui::notice::install(move |notice| {
+            crate::ui::install_notice(move |notice| {
                 let event = match notice.kind {
-                    crate::ui::notice::Kind::Progress => UiEvent::Retry {
+                    crate::ui::NoticeKind::Progress => UiEvent::Retry {
                         key: notice.key,
                         text: notice.text,
                         retry: notice.retry,
                     },
-                    crate::ui::notice::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
-                    crate::ui::notice::Kind::Stream => UiEvent::ToolStream {
+                    crate::ui::NoticeKind::ProgressDone => UiEvent::RetryDone { key: notice.key },
+                    crate::ui::NoticeKind::Stream => UiEvent::ToolStream {
                         key: notice.key,
                         chunk: notice.text,
                     },
@@ -2941,7 +2941,7 @@ impl App {
     ///
     /// 倒计时靠 `Activity::Retry` 里的 `since` + `delay` 算（`activity_line` 每帧重算），
     /// 所以这里只记一笔，不必每帧送来。
-    fn show_retry(&mut self, key: &str, info: crate::ui::notice::Retry) {
+    fn show_retry(&mut self, key: &str, info: crate::ui::Retry) {
         self.activity = Activity::Retry {
             since: Instant::now(),
             attempt: info.attempt,
@@ -4619,7 +4619,7 @@ mod tests {
         let retry = |attempt: u32, n: usize| UiEvent::Retry {
             key: "流式请求".into(),
             text: format!("[retry] 流式请求失败（boom），2.1s 后第 {attempt}/{n} 次重试"),
-            retry: Some(crate::ui::notice::Retry {
+            retry: Some(crate::ui::Retry {
                 attempt,
                 total: n as u32,
                 delay: 2.1,
@@ -4669,7 +4669,7 @@ mod tests {
         app.on_turn_event(UiEvent::Retry {
             key: "流式请求".into(),
             text: "[retry] …".into(),
-            retry: Some(crate::ui::notice::Retry {
+            retry: Some(crate::ui::Retry {
                 attempt: 1,
                 total: 5,
                 delay: 2.1,
@@ -4693,7 +4693,7 @@ mod tests {
         app.on_turn_event(UiEvent::Retry {
             key: "余额查询".into(),
             text: "[retry] 余额查询失败（boom），1.0s 后第 1/5 次重试".into(),
-            retry: Some(crate::ui::notice::Retry {
+            retry: Some(crate::ui::Retry {
                 attempt: 1,
                 total: 5,
                 delay: 1.0,

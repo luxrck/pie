@@ -1108,7 +1108,7 @@ impl WasmTool {
 #[cfg(test)]
 mod tests {
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
-    use crate::ui::notice::{Kind, Notice};
+    use crate::ui::{Notice, NoticeKind};
     use crate::wasm::WasmTool;
     use std::path::Path;
 
@@ -1167,7 +1167,7 @@ mod tests {
         assert!(parse_manifest(path, r#"{"contract":2,"tools":[{"parameters":{}}]}"#).is_err());
     }
 
-    /// sink（`ui::notice::install` / `ui::install`）都是**进程级**的，而 cargo 默认并行跑同一 module 的
+    /// sink（`ui::install_notice` / `ui::install`）都是**进程级**的，而 cargo 默认并行跑同一 module 的
     /// 用例 —— 不串行化的话「谁最后装谁赢」，断言会随机看别人的 sink（历史上有过这种假红）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1193,7 +1193,7 @@ mod tests {
         // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let _guard = crate::ui::notice::install(move |n| {
+        let _guard = crate::ui::install_notice(move |n| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
             true
         });
@@ -1283,7 +1283,7 @@ mod tests {
         assert!(
             notices
                 .iter()
-                .any(|n| n.kind == Kind::Progress && n.key == format!("{}:job", tool.name)),
+                .any(|n| n.kind == NoticeKind::Progress && n.key == format!("{}:job", tool.name)),
             "`ui.progress` 该推进 sink：{notices:?}"
         );
         drop(notices);
@@ -1381,7 +1381,7 @@ mod tests {
         // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let _guard = crate::ui::notice::install(move |n| {
+        let _guard = crate::ui::install_notice(move |n| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
             true
         });

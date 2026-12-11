@@ -1421,7 +1421,7 @@ impl LlmClient {
         // 右下角（`Retry 1/5 after 2.1s`，带倒计时），不进消息流。
         crate::ui::retry(
             what,
-            crate::ui::notice::Retry {
+            crate::ui::Retry {
                 attempt,
                 total: self.max_retries,
                 delay,

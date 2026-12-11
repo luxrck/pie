@@ -11,7 +11,7 @@
 //!   - `tui::UiEvent` —— 它引用 `LlmError` / `Balance` / `Snapshot` / `Status` / `files::Index`，
 //!     搬进来会把 TUI 依赖拖进核心、破坏 `tui` feature 隔离；
 //!   - `llm::Retry` —— 它是控制动词（重试怎么走），不是「发生了什么」；
-//!   - `ui::notice::Kind` / `ui::notice::Notice` —— 叙事（进度块 / 流式输出），是**进程内**的
+//!   - `ui::NoticeKind` / `ui::Notice` —— 叙事（进度块 / 流式输出），是**进程内**的
 //!     前端出口，不走事件总线。
 //!
 //! 各原模块用 `pub use crate::event::…` 再导出，所以调用点（`pie::session::TurnEvent`、

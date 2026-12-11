@@ -51,9 +51,8 @@ pie/
 │   ├── context.rs    # 三级压缩 + 落盘指针 + gc + 窗口归档目录
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
 │   ├── notice.rs     # 一行文本通知/诊断：`warn` / `debug` / `line` —— 出口是 `tracing`（`pie::notice` / `pie::debug`）
-│   ├── ui/           # **前端才需要**的东西（没前端就退化/丢弃）
-│   │                 #   mod.rs 结构化消息（tab/状态段/ask）· notice.rs 叙事（进度块/流式输出/重试）
-│   │                 #   quiet.rs 挂起与 can_draw · stderr.rs 非 TUI 的渲染（\r 就地刷 / 帧去重 / 上色）
+│   ├── ui.rs         # **前端才需要**的东西（没前端就退化/丢弃）：结构化消息（tab/状态段/ask）
+│   │                 #   + 叙事（进度块/流式输出/重试）+ 挂起与 can_draw + 非 TUI 的渲染
 │   ├── arch/         # 平台专场（SELinux/内核拒 syscall 时的兜底；按 target_env 分，目前只有 ohos）
 │   │   └── ohos/     #   net.rs（getsockopt(SO_ERROR) 同名定义）/ tty.rs（raw 模式 + 窗口大小，要 tui feature）
 │   └── tui/          # ratatui 界面（模块划分见 src/tui/mod.rs 顶部注释）

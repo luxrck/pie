@@ -337,8 +337,8 @@
   每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
   实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。
   ⚠ 坑：`Store::new` 后 deadline=0 → 实例化当场 trap「interrupt」；每次进 guest 前都要 `arm()`。
-  ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui/mod.rs`（结构化 UI 通道，
-  与 `ui::notice::install` 同形——但叙事那条只带字符串，装不下带样式的行）。App 侧 `ext_tabs` + `active_ext`，
+  ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui.rs` 的结构化消息那一半（`install`），
+  与叙事那半（`install_notice`）同形——但叙事只带字符串，装不下带样式的行。App 侧 `ext_tabs` + `active_ext`，
   `/tab` 切换、Esc 退出；**v1 不折行不滚动**（取尾部若干行），滚动留 v2。
   ⑫b **对话框 `select` / `confirm` / `input`**（= 早期口头说的 `ask_user`）：对外三个函数、对内一套
   `Ask`；`App.asks` 是**模态队列**（`parallel_tools` 默认开 → 同批两个都问是合法的，拒绝后到的
