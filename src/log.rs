@@ -181,7 +181,7 @@ fn stderr_is_tty() -> bool {
     *TTY.get_or_init(|| std::io::stderr().is_terminal())
 }
 
-/// 有没有人在画进度条（`indicatif` 或调用方自己 —— Python 那边 `rich` 画活条也算）。
+/// 有没有人在画进度条（调用方自己 —— Python 那边 `rich` 画的活条、TUI 的进度块都算）。
 ///
 /// 挂着时**挂起** chat 类的就地刷新：两边都往 stderr 的同一行写，会互相踩。
 fn suspended() -> &'static std::sync::atomic::AtomicUsize {
