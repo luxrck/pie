@@ -52,7 +52,7 @@ pie/
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
 │   ├── notice.rs     # 一行文本通知/诊断：`warn` / `debug` / `line` —— 出口是 `tracing`（`pie::notice` / `pie::debug`）
 │   ├── ui.rs         # **前端才需要**的东西（没前端就退化/丢弃）：结构化消息（tab/状态段/ask）
-│   │                 #   + 叙事（进度块/流式输出/重试）+ 挂起与 can_draw + 非 TUI 的渲染
+│   │                 #   + 叙事（进度块/流式输出/重试）—— **只交给装了 sink 的前端**，没装就丢（CLI 在 main.rs 画）
 │   ├── arch/         # 平台专场（SELinux/内核拒 syscall 时的兜底；按 target_env 分，目前只有 ohos）
 │   │   └── ohos/     #   net.rs（getsockopt(SO_ERROR) 同名定义）/ tty.rs（raw 模式 + 窗口大小，要 tui feature）
 │   └── tui/          # ratatui 界面（模块划分见 src/tui/mod.rs 顶部注释）

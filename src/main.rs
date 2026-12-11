@@ -207,9 +207,105 @@ fn main() {
 
     let cli = Cli::parse();
     init_tracing(&cli);
+    // CLI **自己**装叙事的出口（进度 / 流式 / 重试）：库只把 `Notice` 递出来，画是前端的事。
+    // TUI 形态下由 TUI 自己装（它要画进 alternate screen），所以这里跳过 —— 判据同 `init_tracing`。
+    let _progress_sink = init_progress_sink(&cli);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = rt.block_on(run(cli));
     std::process::exit(code);
+}
+
+/// 这次是不是**交互式 TUI**（没有任务 + 没有维护类子命令 + stdin 是 tty）。
+///
+/// 两个 `init_*` 共用这一条判据：TUI 形态下 stderr 是画布，库/CLI 都不能往里写字节。
+fn is_tui(cli: &Cli) -> bool {
+    cli.task.is_empty() && cli.command.is_none() && !cli.models && std::io::stdin().is_terminal()
+}
+
+/// CLI 的**叙事出口**：把库递出来的 `Notice`（进度 / 流式 / 重试）画到 stderr。
+///
+/// 为什么在 bin 里：库不该替调用方决定“在终端上画一行”—— TUI 画进 alternate screen、
+/// CLI 就画在 stderr、Python SDK 什么都不画（要画用 `rich` 自己画）。所以那套
+/// `\r\x1b[K` 就地刷新从这里起归 CLI 所有。
+///
+/// 返回的 `Guard` 要活到进程结束（drop 即卸载出口）。
+fn init_progress_sink(cli: &Cli) -> Option<pie::ui::NoticeGuard> {
+    if is_tui(cli) {
+        return None;
+    }
+    Some(pie::ui::install_notice(|notice| {
+        render_progress(&notice);
+        true
+    }))
+}
+
+/// stderr 是不是 tty —— 决定能不能“就地刷新一行”。
+fn stderr_is_tty() -> bool {
+    static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TTY.get_or_init(|| std::io::stderr().is_terminal())
+}
+
+/// 当前“占着那一行”的进度：`(key, 写下去的正文)` —— 存正文是为了去重
+/// （同一行同一个字不重写；告警把它擦掉后必须重画）。
+fn open_line() -> &'static std::sync::Mutex<Option<(String, String)>> {
+    static OPEN: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
+        std::sync::OnceLock::new();
+    OPEN.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 给 tty 上的那一行上色：把 `✓ ✗ ⚠ ↻` 标上色（只在 tty 路径上做）。
+fn styled(text: &str) -> String {
+    if !text.chars().any(|c| matches!(c, '✓' | '✗' | '⚠' | '↻')) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    for c in text.chars() {
+        match c {
+            '✓' => out.push_str("\x1b[32m✓\x1b[0m"),
+            '✗' => out.push_str("\x1b[31m✗\x1b[0m"),
+            '⚠' => out.push_str("\x1b[33m⚠\x1b[0m"),
+            '↻' => out.push_str("\x1b[33m↻\x1b[0m"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 画一条 `Notice`：tty 上同一个 `key` **就地刷新一行**，重定向时**一行一条**。
+fn render_progress(notice: &pie::ui::Notice) {
+    use pie::ui::NoticeKind;
+    use std::io::Write;
+    // 重定向到文件/管道：一行一条，绝不塞 `\r`（那是给终端看的）
+    if !stderr_is_tty() {
+        if notice.kind != NoticeKind::Stream && !notice.text.is_empty() {
+            eprintln!("{}", notice.text);
+        }
+        return;
+    }
+    let text = styled(&notice.text);
+    let mut err = std::io::stderr().lock();
+    let mut open = open_line().lock().unwrap_or_else(|e| e.into_inner());
+    match notice.kind {
+        NoticeKind::Progress => {
+            let same = open
+                .as_ref()
+                .is_some_and(|(k, t)| k == &notice.key && t == &text);
+            if !same {
+                let _ = write!(err, "\r\x1b[K{text}");
+                *open = Some((notice.key.clone(), text.clone()));
+            }
+        }
+        // 收尾：把刚才那一帧换行定格
+        NoticeKind::ProgressDone => {
+            if open.as_ref().map(|(k, _)| k.as_str()) == Some(notice.key.as_str()) {
+                let _ = writeln!(err);
+                *open = None;
+            }
+        }
+        // 流式输出没有“一行”可言（那是 TUI 才有的事）：CLI 里丢掉
+        NoticeKind::Stream => {}
+    }
+    let _ = err.flush();
 }
 
 /// 装 `tracing` 的出口（**只在非 TUI 形态**）：文本通知/诊断都走这儿。
@@ -221,12 +317,8 @@ fn main() {
 ///      TUI 自己装一个只接 `pie::notice` 的 layer（`crate::tui::notice`）；
 ///   3. 库只发事件，装 subscriber 是应用的事（`pie` 作为库被别的程序用时同理）。
 fn init_tracing(cli: &Cli) {
-    // 交互式 TUI 会把 stderr 当画布用 → 不装。判据与 `run()` 里进 TUI 的那条一致
-    // （没有任务 + 没有维护类子命令 + stdin 是 tty）。
-    let tui = cli.task.is_empty()
-        && cli.command.is_none()
-        && !cli.models
-        && std::io::stdin().is_terminal();
+    // 交互式 TUI 会把 stderr 当画布用 → 不装（判据见 [`is_tui`]）。
+    let tui = is_tui(cli);
     let spec = std::env::var("PIE_LOG")
         .ok()
         .filter(|s| !s.trim().is_empty());

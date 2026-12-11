@@ -1779,36 +1779,18 @@ async def _say(p, text: str) -> None:
     await p.chat(text).max_steps(2)
 
 
-def test_chat_writes_nothing_to_stderr(env, tmp_path: Path, capfd) -> None:
-    """SDK 的 `Chat` **不往 stderr 写东西**：轮次/步数在返回值里，要显示是调用方的事。
+def test_sdk_never_draws_on_the_callers_terminal(env, tmp_path: Path, capfd) -> None:
+    """**库不画，SDK 什么都不写**：`Chat` 没有进度行，进度/重试帧也没有 sink。
 
-    以前这里有一行 `✓ 说句话 · 0.0s · 1 step(s)`（`notice::line`），`pie.suspend_progress()`
-    就是为把它关掉而生（odata 的 rich 活条跟它抢同一行）。现在 `Chat` 是执行体、不是 UI，
-    那一行整个删了 —— 于是挂起/恢复也就没有可观察的差别了。
+    2026-12-11：`pie.suspend_progress()` 一起删了 —— 它就是为了关掉那行收尾而产生的；
+    现在 Python 侧什么都不画，要进度条就 `rich` 自己画。
     抓的是 **fd 2**（Rust 的 `eprintln!` 写 fd，`capsys` 抓不到 → 必须 `capfd`）。
     """
     cfg, *_rest = env
     p = pie.Pie(config=cfg).at(str(tmp_path / "ws"))
     asyncio.run(_say(p, "第一句"))
-    assert capfd.readouterr().err == "", "Chat 不该写 stderr（连收尾行也没有）"
-
-
-def test_suspend_progress_is_nestable_and_close_is_idempotent(env, tmp_path: Path) -> None:
-    """`Suspend` 是计数凭据：可嵌套、`close()` 幂等、`with` 退出即恢复 —— 挂起与否都能正常跑。"""
-    cfg, *_rest = env
-    p = pie.Pie(config=cfg).at(str(tmp_path / "ws3"))
-
-    with pie.suspend_progress() as outer:
-        assert isinstance(outer, pie.Suspend)
-        inner = pie.suspend_progress()
-        inner.close()
-        inner.close()  # 幂等：重复 close 不该把计数减成负数
-        asyncio.run(_say(p, "嵌套"))
-    # 全部 close 之后照常能跑（这里没有可观察的输出差异了，断言不炸 + 结果对）
-    async def say_again():
-        return await p.chat("恢复")
-
-    assert "text" in asyncio.run(say_again())
+    assert capfd.readouterr().err == "", "SDK 不该往 stderr 写东西"
+    assert not hasattr(pie, "Suspend") and not hasattr(pie, "suspend_progress")
 
 
 def test_fanout_is_the_callers_job(env, tmp_path: Path) -> None:

@@ -107,7 +107,7 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 | 并发窗口 | tokio：`JoinSet` + `Semaphore`；asyncio：`gather` + `Semaphore` |
 | 断点续跑 | 自己读产物 jsonl 的 `id` → 过滤输入（~15 行） |
 | 边跑边落盘 | 自己写 jsonl，**每行 flush**（崩了也留得下已完成的行） |
-| 进度条 / 失败计数 | 自己画 / 自己数（`ui::suspend_progress()` 能在扇出期间把进度帧静音） |
+| 进度条 / 失败计数 | 自己画 / 自己数（库不画：`ui::progress` 只给装了 sink 的前端） |
 
 ```rust
 // 每条样本一个句柄；并发/收集都是 tokio 原语
@@ -478,11 +478,12 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   （`Session::on("tool_call" / "tool_result")` 或 `TurnEvent` 流，TUI 就是这么画消息流的）。
   想给 CLI 加一行“正在干什么”，那是前端自己的事，不要塞回 `Chat`。
 - **叙事（进度 / 流式 / 重试）只由工具层发**：`exec` 的进度与 `stream`、`llm` 的重试帧
-  （`ui::progress` / `ui::stream` / `ui::retry`）—— 一律“有前端才画，没前端就按 tty 决定画不画”。
-- **扇出时自己画条**（核心库不再有进度条）：想静音这些帧就挂 `ui::suspend_progress()`
-  （Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
-- **库内没有第三方 UI/终端依赖**（2026-12-11 删了 `Live` 那层 + `indicatif` + `progress` feature）：
-  `ui::progress` 在 tty 上用 `ui.rs` 里手写的 `\r\x1b[K` 就地刷新（重定向时一行一条）。
+  （`ui::progress` / `ui::stream` / `ui::retry`）—— **只有装了 sink 的前端能看见**，
+  没装就**丢掉**：库不往调用方的终端上画东西。
+  - CLI：`main.rs::init_progress_sink` 自己装一个（tty 上 `\r\x1b[K` 就地刷新、重定向一行一条）；
+  - TUI：自己的事件循环装一个（画进 alternate screen）；
+  - **Python SDK：什么都不装** —— 要进度条就用 `rich` 自己画（所以 `pie.suspend_progress`
+    2026-12-11 也删了：它只是为了关掉库自己画的那行，现在没得关）。
 - **库只发事件，装 subscriber 是应用的事**：CLI 里 `main::init_tracing` 默认只放 `pie::notice`
   并只输出正文；`PIE_LOG=pie::spawn=debug pie "…"` 换成带 target/级别的调试形态（通知那句
   仍然保留，由 `notice::env_filter_spec` 拼）。TUI 自己装一个只接 `pie::notice` 的 layer。

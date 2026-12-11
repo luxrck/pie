@@ -42,11 +42,7 @@ fn check_tool_name(name: &str) -> PyResult<()> {
 ///   （`header::render` 是唯一一份），`state` 落进会话槽（`meta["state"][<工具名>]`）。
 ///
 /// 不认识的键直接报错 —— `{"bdy": …}` 静默忽略只会让人查半天。
-fn result_of(
-    raw: &Bound<'_, PyAny>,
-    tool: &str,
-    ctx: &tools::Ctx,
-) -> PyResult<tools::ToolOutput> {
+fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<tools::ToolOutput> {
     if let Ok(text) = raw.extract::<String>() {
         return Ok(tools::ToolOutput::text(text));
     }
@@ -126,7 +122,10 @@ pub(crate) fn registry_from_py(
         return Ok(Registry::empty(config.tool_defaults()));
     };
     if let Ok(spec) = value.extract::<String>() {
-        return Ok(pie::IntoTools::into_tools(spec.as_str(), config.tool_defaults()));
+        return Ok(pie::IntoTools::into_tools(
+            spec.as_str(),
+            config.tool_defaults(),
+        ));
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
         return Ok(reg.borrow().inner.clone());

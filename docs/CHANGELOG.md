@@ -2,6 +2,25 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（库不再往你的终端上画东西：`ui.rs` 的自动渲染搬进 CLI）
+
+上一笔删了 `Chat` 的进度行，但 `ui.rs` 里还留着**自动渲染**：没有 sink 时它自己往 stderr 写
+（tty 上 `\r\x1b[K` 就地刷新一行、重定向一行一条）。于是 “用 SDK 写个脚本” 会看到库在**你的终端上**
+画 `[retry] 流式请求失败…` / `exec` 的进度 —— 笨拙且不灵活（颜色、样式、要不要画，全由库决定）。
+
+- `ui::emit_notice` 现在**只递给装了 sink 的前端**，没装就**丢掉**；`write_stderr` /
+  `open_line` / `frame_is_new` / `styled` / `stderr_is_tty` 整段从库里删掉（`src/ui.rs` 473 行）；
+- 那套渲染**搬到 bin**（`main.rs::init_progress_sink` + `render_progress`）：CLI 是前端，它自己
+  决定画在 stderr 上；TUI 照旧装自己的 sink 画进 alternate screen；
+- **`pie.suspend_progress()` / `pie.Suspend` 删掉**：它就是为“关掉库自己画的那行”而生的，
+  现在 Python 侧什么都不画 —— 要进度条用 `rich` 自己画。Rust 侧的 `ui::suspend_progress` /
+  `Suspend` 一并删（没有消费者了）。
+
+验证：`cargo test --lib` **634 passed**；`cargo fmt --check`、`--features wasm` 干净；
+`pytest` **77 passed**（`test_sdk_never_draws_on_the_callers_terminal`：`Chat` 的 stderr 必须是空的、
+`pie.Suspend` / `pie.suspend_progress` 已不存在）；真机：SDK 两条路（非 tty / 伪 tty）stderr 都是 **0 字节**，
+CLI 对端拒连 → 仍然逐条打 `[retry] …`（bin 的 sink 在画），`pie "…"` 一次性模式行为不变。
+
 ## 2026-12-11（`Chat` 一行 UI 都不写：删掉 `run_one` 的进度行 / spinner / 工具状态区）
 
 上一笔只删了“没前端时的收尾行”，但 `run_one` 里还留着整套**逐帧进度**：`StepState`（spinner 帧 +

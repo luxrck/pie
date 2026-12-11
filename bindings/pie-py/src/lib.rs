@@ -355,55 +355,14 @@ fn list_sessions(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
     Ok(list.into_any().unbind())
 }
 
-/// 挂起**进度类**输出（`progress` / 收尾行）：`with suspend_progress(): …` 或手动 `close()`。
-///
-/// 进程级、**计数**（可嵌套）：期间所有会话的进度与逐回合收尾行都不写；一行通知
-/// （`pie::notice`，走 `tracing`）照旧穿透。所以「我自己画活条」时挂上它，屏幕就只剩你那一条。
-///
-/// 典型用法（odata `build` 的 Ticker）：``with pie.suspend_progress(): t.start()``，
-/// 或在活条的生命周期里持着这个对象。
-#[pyclass(name = "Suspend")]
-pub struct PySuspend {
-    /// `Drop` 即恢复；`close()` / 退出 `with` 会把它 take 走（幂等）
-    inner: Option<pie::ui::Suspend>,
-}
-
-#[pymethods]
-impl PySuspend {
-    /// 恢复（幂等：重复调只生效一次）。不调也行 —— 对象被回收时自然恢复。
-    fn close(&mut self) {
-        self.inner.take();
-    }
-
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __exit__(
-        &mut self,
-        _exc_type: &Bound<'_, PyAny>,
-        _exc: &Bound<'_, PyAny>,
-        _tb: &Bound<'_, PyAny>,
-    ) {
-        self.inner.take();
-    }
-}
-
-/// 挂起进度输出（见 [`PySuspend`]）：返回的对象 drop / `close()` / 退出 `with` 时恢复。
-#[pyfunction]
-fn suspend_progress() -> PySuspend {
-    PySuspend {
-        inner: Some(pie::ui::suspend_progress()),
-    }
-}
-
 /// 把库里的一行通知（`pie::notice`，走 `tracing`）打到 stderr —— **进程内只装一次**。
 ///
 /// 库本身不装 subscriber（当库用的人自己定去哪）；Python 用户默认想看得到
-/// `[retry] …` / `✓ 3 轮 · 8 steps` 这种过程行，所以绑定这边装一个跟 CLI 同款的：
-/// 只要 `pie::notice`，并且只输出那行正文（不带 target / 级别 / 时间戳）。
+/// `notice::warn` 那类句子，所以绑定这边装一个跟 CLI 同款的：只要 `pie::notice`，
+/// 并且只输出那行正文（不带 target / 级别 / 时间戳）。装了 `PIE_LOG` 就以它为准。
 ///
-/// 装了 `PIE_LOG` 就以它为准（诊断 `pie::debug` 也就能出来了）。
+/// ⚠ **进度/流式一概不画**（2026-12-11）：库只把 `Notice` 递给装了 sink 的前端，Python 侧
+/// 没装 → 丢掉。要进度条就用 `rich` 自己画（`pie` 不再往你的终端上写东西）。
 fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -445,8 +404,6 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // 先装日志出口，`import pie` 之后的每一行通知就有地方去了
     init_tracing();
     m.add_function(wrap_pyfunction!(version, m)?)?;
-    m.add_function(wrap_pyfunction!(suspend_progress, m)?)?;
-    m.add_class::<PySuspend>()?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
     #[cfg(feature = "asyncio")]
     m.add_function(wrap_pyfunction!(arun, m)?)?;

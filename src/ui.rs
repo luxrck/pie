@@ -1,10 +1,8 @@
 //! **前端通道**：凡是“只有界面才看得见”的东西都在这儿。
 //!
 //! 一、**结构化消息**（tab / 状态段）+ 要等回执的 `ask` —— 没前端就静默丢弃 / 立刻 `Err`；
-//! 二、**叙事**：进度块 / 流式输出 / 重试（[`Notice`]）—— 没前端时 tty 上就地刷一行、
-//!     重定向一行一条，`Stream` 直接丢；
-//! 三、上面那半的**内部实现**：挂起计数（[`suspend_progress`] / [`can_draw`]）与
-//!     手写 `\r\x1b[K` 渲染。
+//! 二、**叙事**：进度块 / 流式输出 / 重试（[`Notice`]）—— **只交给装了 sink 的前端**，
+//!     没装就**丢掉**（库不往调用方的终端上画东西：要画是前端的事，比如 CLI 自己装一个）。
 //!
 //! 而**一行文本的通知/诊断**（`warn` / `debug`）不在这里：那是日志，走 [`crate::notice`] → `tracing`。
 //!
@@ -13,8 +11,6 @@
 //!
 //! 唯一的例外是 `ask` —— 它天生要等，见 [`ask`]。
 
-use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -283,144 +279,17 @@ pub fn stream(key: &str, chunk: impl Into<String>) {
     });
 }
 
-/// **一条叙事消息该去哪**（唯一的分发点）：
+/// **一条叙事消息该去哪**（唯一的分发点）：**只有装了 sink 的前端会看到**。
 ///
-/// 1. `Stream`：只服务 TUI（没 sink 就丢掉）——它**永远**不走 stderr。
-/// 2. 有 sink 就交给它；接住了（返回 `true`）就结束。
-/// 3. 挂着 `suspend_progress`（有人在画进度）→ 静默，别抢人家那行。
-/// 4. 剩下的一律走 [`write_stderr`]。
+/// 没装 sink（一次性被调用方当库用 / Python SDK）→ **直接丢掉**：库不替调用方决定
+/// “在终端上画一行”——那是前端的事（CLI 在 `main.rs` 里自己装一个 sink 画进度，
+/// TUI 在自己的事件循环里画，Python 用户用 `rich` 自己画）。
 fn emit_notice(notice: Notice) {
-    if notice.kind == NoticeKind::Stream && notice_lock().is_none() {
-        return;
-    }
     let handled = notice_lock()
         .as_ref()
-        .map(|sink| sink(notice.clone()))
+        .map(|sink| sink(notice))
         .unwrap_or(false);
-    if handled {
-        return;
-    }
-    if progress_suspended() {
-        return;
-    }
-    write_stderr(&notice);
-}
-
-// ================================================================ 三、挂起与“要不要逐帧刷”
-
-/// 有没有人在画进度条（调用方自己 —— Python 那边 `rich` 画的活条、TUI 的进度块都算）。
-///
-/// 挂着时**挂起** chat 类的就地刷新：两边都往 stderr 的同一行写，会互相踩。
-fn suspended() -> &'static AtomicUsize {
-    static N: OnceLock<AtomicUsize> = OnceLock::new();
-    N.get_or_init(|| AtomicUsize::new(0))
-}
-
-/// 现在是不是“有人在画进度”的挂起态。
-///
-/// **两处**用它：`emit_notice` 里进度类一律静默（别抢别人那行）；逐回合的收尾行该不该打。
-pub(crate) fn progress_suspended() -> bool {
-    suspended().load(Ordering::Relaxed) > 0
-}
-
-/// 挂起就地刷新的凭据（drop 即恢复）。
-pub struct Suspend;
-
-/// **把“这段时间别写进度”交给调用方**：调用方自己画活条时（`rich` / `indicatif` / TUI）
-/// 调它，期间 `progress` 与逐回合收尾行都不写；一行通知（`crate::notice`）照旧穿透。
-pub fn suspend_progress() -> Suspend {
-    suspended().fetch_add(1, Ordering::Relaxed);
-    Suspend
-}
-
-impl Drop for Suspend {
-    fn drop(&mut self) {
-        suspended().fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-// ================================================================ 四、非 TUI 那一半渲染
-
-/// stderr 是不是 tty —— 决定能不能“就地刷新一行”。
-fn stderr_is_tty() -> bool {
-    static TTY: OnceLock<bool> = OnceLock::new();
-    *TTY.get_or_init(|| std::io::stderr().is_terminal())
-}
-
-/// 当前“占着那一行”的进度：`(key, 写下去的正文)`。
-///
-/// 存正文是为了去重：思考计时每 150ms 推一帧，小数位常常没变 —— 同一行同一个字不用重写。
-/// （`None` = 当前没有就地刷新的行；告警写时会先把它擦掉。）
-fn open_line() -> &'static Mutex<Option<(String, String)>> {
-    static OPEN: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
-    OPEN.get_or_init(|| Mutex::new(None))
-}
-
-/// 这一帧要不要写：**同一行（key）同一个字**就不写。
-///
-/// `open` 为 `None`（还没画 / 被告警擦掉了）→ 一律写：擦掉之后即使内容没变也得重新画，
-/// 否则那一行就永远消失了。
-fn frame_is_new(open: &Option<(String, String)>, key: &str, text: &str) -> bool {
-    match open {
-        Some((k, t)) => k != key || t != text,
-        None => true,
-    }
-}
-
-/// 给 tty 上的那一行上色：把 `✓ ✗ ⚠ ↻` 标上色。
-///
-/// 只在 tty 路径上调（重定向到文件时不会塞进 ANSI 转义符）；TUI 走 sink，颜色由它自己管。
-fn styled(text: &str) -> String {
-    if !text.chars().any(|c| matches!(c, '✓' | '✗' | '⚠' | '↻')) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 32);
-    for c in text.chars() {
-        match c {
-            '✓' => out.push_str("\x1b[32m✓\x1b[0m"),
-            '✗' => out.push_str("\x1b[31m✗\x1b[0m"),
-            '⚠' => out.push_str("\x1b[33m⚠\x1b[0m"),
-            '↻' => out.push_str("\x1b[33m↻\x1b[0m"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// 把一条叙事消息写到 stderr（`emit` 的最后一步：**没有 sink** 才会走到这儿）。
-fn write_stderr(notice: &Notice) {
-    // 重定向到文件/管道：一行一条，绝不塞 `\r`（那是给终端看的）
-    if !stderr_is_tty() {
-        if !notice.text.is_empty() {
-            eprintln!("{}", notice.text);
-        }
-        return;
-    }
-    let text = styled(&notice.text);
-    let mut err = std::io::stderr().lock();
-    let mut open = open_line().lock().unwrap_or_else(|e| e.into_inner());
-    match notice.kind {
-        NoticeKind::Progress => {
-            if frame_is_new(&open, &notice.key, &text) {
-                let _ = write!(err, "\r\x1b[K{text}");
-                *open = Some((notice.key.clone(), text.clone()));
-            }
-        }
-        // 收尾：把刚才那一帧换行定格（`None` 不带文字，所以「带结论收尾」= 先发一帧 `Some`）
-        NoticeKind::ProgressDone => {
-            if open.as_ref().map(|(k, _)| k.as_str()) == Some(notice.key.as_str()) {
-                if notice.text.is_empty() {
-                    let _ = writeln!(err);
-                } else {
-                    let _ = writeln!(err, "\r\x1b[K{text}");
-                }
-                *open = None;
-            }
-        }
-        // 流式输出在非 TUI 形态一律丢掉（`emit` 里已拦，这里只是穷尽分支）
-        NoticeKind::Stream => {}
-    }
-    let _ = err.flush();
+    let _ = handled; // 拒收（界面已退出）也一样：没人画就不画
 }
 
 #[cfg(test)]
@@ -600,62 +469,5 @@ mod tests {
         progress("流式请求", Some("[retry] 没人接就写 stderr"));
         drop(guard);
         assert_eq!(ours(&seen.lock().unwrap()).len(), 2);
-    }
-
-    // ---------------------------------------------------------------- 挂起 / 判据
-
-    /// 扇出期间（调用方在画进度）孩子的收尾行**一个字都不写** ——
-    /// 写了就会把别人那一行顶歪，屏幕上多出一条残条（2026-11-24 那个“一排进度条”）。
-    #[test]
-    fn quiet_close_stays_silent_while_the_caller_draws() {
-        // 挂起计数是**进程级**的（并行用例也会抬它）→ 只断言相对关系
-        let base = progress_suspended();
-        {
-            let _s = suspend_progress();
-            assert!(progress_suspended(), "有人在画进度 → 收尾行不写");
-        }
-        assert_eq!(progress_suspended(), base, "挂起结束后要恢复");
-    }
-
-    /// `suspend_progress()` 期间进度类**一律静默**（通知照旧穿透）。
-    #[test]
-    fn suspend_progress_silences_only_progress_not_notices() {
-        let _s = suspend_progress();
-        // 静默的是“进 stderr 的那条路”；这里只断言计数确实抬起来了（行为由 emit 早退保证）
-        assert!(suspended().load(Ordering::Relaxed) >= 1);
-    }
-
-    // ---------------------------------------------------------------- 非 TUI 渲染
-
-    /// **同一行同一个字不重写**（思考计时每 150ms 一帧，小数位常常没变）；
-    /// 告警把行擦掉（`open = None`）之后，同一帧也**必须**重新画。
-    #[test]
-    fn identical_frames_are_skipped_but_always_drawn_on_an_empty_line() {
-        let a = ("chat-1".to_string(), "Thought for 1.0s".to_string());
-        let open = Some(a.clone());
-        assert!(
-            !frame_is_new(&open, "chat-1", "Thought for 1.0s"),
-            "同key同字→不写"
-        );
-        assert!(
-            frame_is_new(&open, "chat-1", "Thought for 1.1s"),
-            "字变了→写"
-        );
-        assert!(
-            frame_is_new(&open, "chat-2", "Thought for 1.0s"),
-            "换行（key）→写"
-        );
-        assert!(
-            frame_is_new(&None, "chat-1", "Thought for 1.0s"),
-            "被告警擦掉之后，同一帧也得重画（否则那行就永远没了）"
-        );
-    }
-
-    /// 上色只在 tty 路径生效（这里直接测纯函数：没有 ✓✗⚠↻ 的文本一个字都不改）。
-    #[test]
-    fn styling_leaves_plain_text_alone_and_colours_the_marks() {
-        assert_eq!(styled("普通一行"), "普通一行");
-        assert_eq!(styled("✓ ok"), "\x1b[32m✓\x1b[0m ok");
-        assert!(styled("✗ 坏了").contains("\x1b[31m"));
     }
 }
