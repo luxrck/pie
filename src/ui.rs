@@ -56,9 +56,9 @@ pub struct TabLine {
     pub style: TabStyle,
 }
 
-/// 一个可选项（`select` 的一行、`confirm` 的两个按钮）。
+/// 一个可选项（`select` 的一行；`confirm` 的两个按钮是它现造的）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskOption {
+pub struct Choice {
     /// 回给调用方的标识（不是下标：调用方不用跟数组对齐，将来做模糊过滤也不会错位）。
     pub value: String,
     /// 给人看的短标签。
@@ -67,29 +67,111 @@ pub struct AskOption {
     pub description: Option<String>,
 }
 
-/// 用户的回答。
+/// 用户的回答（回执通道那一侧的形状）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AskAnswer {
+pub enum Answer {
     /// 选了 / 确认了 / 输入了。`confirm` 用 `"true"` / `"false"`。
     Value(String),
     /// 按了 `Esc`、界面没了、或者这个前端根本没有 UI —— 对调用方都是“没问成”。
     Cancelled,
 }
 
-/// 一次「问用户」的**内容**（纯数据，可以 clone 可以比较）。
+/// 一次「问用户」：**公共部分**（谁问、问什么话、灰色详情）+ [`AskKind`]。
 ///
 /// 不掺任何 wasm 概念：将来 RPC 前端拿到的也是这一份。回执通道在 [`Msg::Ask`] 那侧。
 pub struct Ask {
     /// 谁在问（扩展名）：显示在标题上，让用户知道是哪个东西在弹窗。
-    pub owner: String,
+    pub from: String,
     /// 顶上一句话（accent 色）。
     pub prompt: String,
     /// 灰色详情（`confirm` 的 `message`、`input` 的 `placeholder`）。
     pub detail: Option<String>,
-    /// 选项；**空 = 文本输入**（`input`）。
-    pub options: Vec<AskOption>,
-    /// `true` = 输入时回显成 `*`（**只影响显示**，值照常交给调用方）。
-    pub secret: bool,
+    /// **问什么**。形状放在这个 enum 里，`options` 与 `secret` 就不会配出非法组合
+    /// （以前 `Ask { options: vec![..], secret: true }` 是画得出来的：既像 select 又带掩码）。
+    pub kind: AskKind,
+}
+
+/// 「问什么」的三档。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskKind {
+    /// 从若干选项里挑一个。
+    Select { options: Vec<Choice> },
+    /// 是/否：前端画成两个固定选项，值仍是 `"true"` / `"false"`。
+    Confirm,
+    /// 一行文本；`secret` 只影响**显示**（值照常交给调用方）。
+    Input { secret: bool },
+}
+
+impl Ask {
+    /// 从若干选项里挑一个。
+    pub fn select(
+        from: impl Into<String>,
+        prompt: impl Into<String>,
+        options: Vec<Choice>,
+    ) -> Self {
+        Self {
+            from: from.into(),
+            prompt: prompt.into(),
+            detail: None,
+            kind: AskKind::Select { options },
+        }
+    }
+
+    /// 是/否。
+    pub fn confirm(from: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            from: from.into(),
+            prompt: prompt.into(),
+            detail: None,
+            kind: AskKind::Confirm,
+        }
+    }
+
+    /// 一行文本（`secret` = 回显成 `*`）。
+    pub fn input(from: impl Into<String>, prompt: impl Into<String>, secret: bool) -> Self {
+        Self {
+            from: from.into(),
+            prompt: prompt.into(),
+            detail: None,
+            kind: AskKind::Input { secret },
+        }
+    }
+
+    /// 灰色详情（`confirm` 的 message / `input` 的 placeholder）。
+    pub fn detail(mut self, detail: Option<String>) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    /// 是不是**文本输入**（前端据此决定画输入框还是选项列表、键怎么走）。
+    pub fn is_input(&self) -> bool {
+        matches!(self.kind, AskKind::Input { .. })
+    }
+
+    /// 要不要把输入回显成 `*`（只对 `Input` 有意义）。
+    pub fn is_secret(&self) -> bool {
+        matches!(self.kind, AskKind::Input { secret: true })
+    }
+
+    /// 这一问要显示的**选项**：`Select` 的、`Confirm` 现造的两个、`Input` 空。
+    pub fn choices(&self) -> Vec<Choice> {
+        match &self.kind {
+            AskKind::Select { options } => options.clone(),
+            AskKind::Confirm => vec![
+                Choice {
+                    value: "true".to_string(),
+                    label: "确定".to_string(),
+                    description: None,
+                },
+                Choice {
+                    value: "false".to_string(),
+                    label: "取消".to_string(),
+                    description: None,
+                },
+            ],
+            AskKind::Input { .. } => Vec::new(),
+        }
+    }
 }
 
 /// 发给前端的一条消息（四个子域：tab / 状态段 / 提问 / 叙事帧）。
@@ -103,7 +185,7 @@ pub enum Msg {
     /// 状态栏的具名段：`None` = 摘掉那一段。
     Status { key: String, text: Option<String> },
     /// 问用户一个问题：前端显示出来后，用户答完，答案从 `reply` 回给 [`ask`]。
-    Ask { ask: Ask, reply: Sender<AskAnswer> },
+    Ask { ask: Ask, reply: Sender<Answer> },
     /// **叙事帧**（进度 / 流式输出 / 重试）：高频、会就地刷新或被撤销，
     /// 所以它们和上面那些“结构化消息”共用一条出口、但有自己的一套形状（见 [`Notice`]）。
     Notice(Notice),
@@ -191,7 +273,7 @@ const ASK_SLICE: Duration = Duration::from_millis(100);
 /// ⚠ 调用方在等之前要把「我在等用户」的旗标立起来（`Ctx::awaiting_user`）—— epoch 的
 /// deadline 回调靠它判断「这段等待不该计入硬超时」。见 `src/wasm.rs`。
 pub fn ask(req: Ask, cancel: Option<&crate::cancel::Cancel>) -> Result<String, AskError> {
-    let (tx, rx) = std::sync::mpsc::channel::<AskAnswer>();
+    let (tx, rx) = std::sync::mpsc::channel::<Answer>();
     if !send(Msg::Ask {
         ask: req,
         reply: tx,
@@ -200,8 +282,8 @@ pub fn ask(req: Ask, cancel: Option<&crate::cancel::Cancel>) -> Result<String, A
     }
     loop {
         match rx.recv_timeout(ASK_SLICE) {
-            Ok(AskAnswer::Value(value)) => return Ok(value),
-            Ok(AskAnswer::Cancelled) => return Err(AskError::Cancelled),
+            Ok(Answer::Value(value)) => return Ok(value),
+            Ok(Answer::Cancelled) => return Err(AskError::Cancelled),
             // 这一段没答案：查一次取消（Esc 之外唯一能穿刺进来的路）。
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if cancel.is_some_and(|c| c.is_cancelled()) {
@@ -309,13 +391,7 @@ mod tests {
     }
 
     fn ask_req(prompt: &str) -> Ask {
-        Ask {
-            owner: "t".into(),
-            prompt: prompt.into(),
-            detail: None,
-            options: Vec::new(),
-            secret: false,
-        }
+        Ask::input("t", prompt, false)
     }
 
     /// 装了出口就收到；`Guard` 掉了就没人接（`send` 返回 `false`，不 panic）。
@@ -401,28 +477,31 @@ mod tests {
         let guard = install(|msg| {
             if let Msg::Ask { reply, .. } = msg {
                 // 假装用户选了第二项
-                let _ = reply.send(AskAnswer::Value("b".to_string()));
+                let _ = reply.send(Answer::Value("b".to_string()));
             }
         });
-        let mut req = ask_req("选一个");
-        req.options = vec![
-            AskOption {
-                value: "a".into(),
-                label: "甲".into(),
-                description: None,
-            },
-            AskOption {
-                value: "b".into(),
-                label: "乙".into(),
-                description: None,
-            },
-        ];
+        let req = Ask::select(
+            "t",
+            "选一个",
+            vec![
+                Choice {
+                    value: "a".into(),
+                    label: "甲".into(),
+                    description: None,
+                },
+                Choice {
+                    value: "b".into(),
+                    label: "乙".into(),
+                    description: None,
+                },
+            ],
+        );
         assert_eq!(ask(req, None).unwrap(), "b");
         drop(guard);
 
         let guard = install(|msg| {
             if let Msg::Ask { reply, .. } = msg {
-                let _ = reply.send(AskAnswer::Cancelled);
+                let _ = reply.send(Answer::Cancelled);
             }
         });
         assert_eq!(

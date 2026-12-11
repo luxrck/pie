@@ -176,42 +176,19 @@ impl bindings::pie::ext::host::Host for Ctx {
         prompt: String,
         options: Vec<bindings::pie::ext::host::AskOption>,
     ) -> Result<String, String> {
-        let ask = crate::ui::Ask {
-            owner: self.name.clone(),
-            prompt,
-            detail: None,
-            options: options
-                .into_iter()
-                .map(|o| crate::ui::AskOption {
-                    value: o.value,
-                    label: o.label,
-                    description: o.description,
-                })
-                .collect(),
-            secret: false,
-        };
-        self.ask_inner(ask)
+        let options = options
+            .into_iter()
+            .map(|o| crate::ui::Choice {
+                value: o.value,
+                label: o.label,
+                description: o.description,
+            })
+            .collect();
+        self.ask_inner(crate::ui::Ask::select(self.name.clone(), prompt, options))
     }
 
     fn confirm(&mut self, prompt: String, message: Option<String>) -> Result<bool, String> {
-        let ask = crate::ui::Ask {
-            owner: self.name.clone(),
-            prompt,
-            detail: message,
-            options: vec![
-                crate::ui::AskOption {
-                    value: "true".to_string(),
-                    label: "确定".to_string(),
-                    description: None,
-                },
-                crate::ui::AskOption {
-                    value: "false".to_string(),
-                    label: "取消".to_string(),
-                    description: None,
-                },
-            ],
-            secret: false,
-        };
+        let ask = crate::ui::Ask::confirm(self.name.clone(), prompt).detail(message);
         self.ask_inner(ask).map(|v| v == "true")
     }
 
@@ -221,13 +198,7 @@ impl bindings::pie::ext::host::Host for Ctx {
         placeholder: Option<String>,
         secret: bool,
     ) -> Result<String, String> {
-        let ask = crate::ui::Ask {
-            owner: self.name.clone(),
-            prompt,
-            detail: placeholder,
-            options: Vec::new(),
-            secret,
-        };
+        let ask = crate::ui::Ask::input(self.name.clone(), prompt, secret).detail(placeholder);
         self.ask_inner(ask)
     }
 }
@@ -1217,14 +1188,12 @@ mod tests {
             }
             if let Msg::Ask { ask, reply } = &msg {
                 // select / confirm / input 各给一种答案
-                let value = if ask.options.is_empty() {
-                    "sk-typed"
-                } else if ask.options.len() == 2 && ask.options[1].value == "false" {
-                    "true" // confirm
-                } else {
-                    "b" // select → 第二项
+                let value = match ask.kind {
+                    crate::ui::AskKind::Input { .. } => "sk-typed",
+                    crate::ui::AskKind::Confirm => "true",
+                    crate::ui::AskKind::Select { .. } => "b", // 第二项
                 };
-                let _ = reply.send(crate::ui::AskAnswer::Value(value.to_string()));
+                let _ = reply.send(crate::ui::Answer::Value(value.to_string()));
             }
             tab_sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
         });
@@ -1444,7 +1413,7 @@ mod tests {
         let _ui_guard = crate::ui::install(|msg| {
             if let crate::ui::Msg::Ask { reply, .. } = msg {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
-                let _ = reply.send(crate::ui::AskAnswer::Value("true".to_string()));
+                let _ = reply.send(crate::ui::Answer::Value("true".to_string()));
             }
         });
 
@@ -1502,7 +1471,7 @@ mod tests {
                         ask.detail.unwrap_or_default()
                     ));
                 let ok = *sink_answer.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = reply.send(crate::ui::AskAnswer::Value(ok.to_string()));
+                let _ = reply.send(crate::ui::Answer::Value(ok.to_string()));
             }
         });
 

@@ -117,7 +117,7 @@ const FILE_INDEX_TTL: Duration = Duration::from_secs(60);
 /// **丢了它** = guest 拿到 `Err("界面没了")` —— 所以任何“从队列里移走”的路径都要发一条。
 struct Asking {
     ask: crate::ui::Ask,
-    reply: std::sync::mpsc::Sender<crate::ui::AskAnswer>,
+    reply: std::sync::mpsc::Sender<crate::ui::Answer>,
     /// `select` / `confirm` 的高亮下标（`options` 为空时无意义）。
     index: usize,
     /// 文本输入的缓冲（`input` 用；单行，不走主编辑框的 `TextArea`）。
@@ -1903,29 +1903,30 @@ impl App {
                 }
             }
             // 只取消**当前**那一个，接着弹下一个（想全推掉就继续按）。
-            (KeyCode::Esc, _) => self.finish_ask(crate::ui::AskAnswer::Cancelled),
+            (KeyCode::Esc, _) => self.finish_ask(crate::ui::Answer::Cancelled),
             (KeyCode::Enter, _) => {
                 let Some(a) = self.asks.front() else { return };
-                let answer = if a.ask.options.is_empty() {
+                let answer = if a.ask.is_input() {
                     // 空串也照发：要不要允许空串是 guest 的事（它可以自己再问一遍）。
                     a.buffer.clone()
                 } else {
-                    let index = a.index.min(a.ask.options.len() - 1);
-                    a.ask.options[index].value.clone()
+                    let choices = a.ask.choices();
+                    let index = a.index.min(choices.len().saturating_sub(1));
+                    choices[index].value.clone()
                 };
-                self.finish_ask(crate::ui::AskAnswer::Value(answer));
+                self.finish_ask(crate::ui::Answer::Value(answer));
             }
             (KeyCode::Up, _) => self.ask_move(-1),
             (KeyCode::Down, _) => self.ask_move(1),
             // 文本输入（单行）：不重用主编辑框那个 `TextArea`（那样得存取草稿，边界一堆）。
             (KeyCode::Char(c), false) => {
-                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.options.is_empty()) {
+                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.is_input()) {
                     a.buffer.push(c);
                     self.needs_draw = true;
                 }
             }
             (KeyCode::Backspace, _) => {
-                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.options.is_empty()) {
+                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.is_input()) {
                     a.buffer.pop();
                     self.needs_draw = true;
                 }
@@ -1939,7 +1940,7 @@ impl App {
         let Some(a) = self.asks.front_mut() else {
             return;
         };
-        let len = a.ask.options.len();
+        let len = a.ask.choices().len();
         if len == 0 {
             return;
         }
@@ -1951,7 +1952,7 @@ impl App {
     ///
     /// `reply` 被 `pop` 出来的是唯一的所有者：发了就发了；如果 `send` 失败（guest 已经因
     /// 取消 / 超时溜走）也不报错 —— 它那边已经拿到 `Err` 了。
-    fn finish_ask(&mut self, answer: crate::ui::AskAnswer) {
+    fn finish_ask(&mut self, answer: crate::ui::Answer) {
         if let Some(a) = self.asks.pop_front() {
             let _ = a.reply.send(answer);
             self.needs_draw = true;
@@ -1961,7 +1962,7 @@ impl App {
     /// 把所有在等的问题一次性撤掉（`Ctrl+C` / 回合结束 / 退出）。
     fn cancel_asks(&mut self) {
         while let Some(a) = self.asks.pop_front() {
-            let _ = a.reply.send(crate::ui::AskAnswer::Cancelled);
+            let _ = a.reply.send(crate::ui::Answer::Cancelled);
         }
         self.needs_draw = true;
     }
@@ -2517,7 +2518,7 @@ impl App {
         };
         out.push(Line::from(vec![
             Span::styled("  ".to_string(), accent),
-            Span::styled(format!("{} 问：", a.ask.owner), accent),
+            Span::styled(format!("{} 问：", a.ask.from), accent),
             Span::styled(format!("{}{seq}", a.ask.prompt), Style::default()),
         ]));
         if let Some(detail) = &a.ask.detail {
@@ -2526,9 +2527,9 @@ impl App {
                 self.palette.style_muted(),
             )));
         }
-        if a.ask.options.is_empty() {
+        if a.ask.is_input() {
             // 文本输入：`secret` 只改**显示**（值照常交给 guest）。
-            let shown = if a.ask.secret {
+            let shown = if a.ask.is_secret() {
                 "*".repeat(a.buffer.chars().count())
             } else {
                 a.buffer.clone()
@@ -2545,9 +2546,9 @@ impl App {
         } else {
             let items: Vec<(String, String)> = a
                 .ask
-                .options
-                .iter()
-                .map(|o| (o.label.clone(), o.description.clone().unwrap_or_default()))
+                .choices()
+                .into_iter()
+                .map(|o| (o.label, o.description.unwrap_or_default()))
                 .collect();
             out.extend(palette::panel_lines(&items, a.index, &self.palette));
             out.push(Line::from(Span::styled(
@@ -3698,25 +3699,25 @@ mod tests {
         prompt: &str,
         options: &[(&str, &str)],
         secret: bool,
-    ) -> std::sync::mpsc::Receiver<crate::ui::AskAnswer> {
+    ) -> std::sync::mpsc::Receiver<crate::ui::Answer> {
         let (tx, rx) = std::sync::mpsc::channel();
-        app.on_ui(crate::ui::Msg::Ask {
-            ask: crate::ui::Ask {
-                owner: "ext".to_string(),
-                prompt: prompt.to_string(),
-                detail: None,
-                options: options
+        let ask = if options.is_empty() {
+            crate::ui::Ask::input("ext", prompt, secret)
+        } else {
+            crate::ui::Ask::select(
+                "ext",
+                prompt,
+                options
                     .iter()
-                    .map(|(value, label)| crate::ui::AskOption {
+                    .map(|(value, label)| crate::ui::Choice {
                         value: (*value).to_string(),
                         label: (*label).to_string(),
                         description: None,
                     })
                     .collect(),
-                secret,
-            },
-            reply: tx,
-        });
+            )
+        };
+        app.on_ui(crate::ui::Msg::Ask { ask, reply: tx });
         rx
     }
 
@@ -3746,7 +3747,7 @@ mod tests {
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Value("no".to_string())
+            crate::ui::Answer::Value("no".to_string())
         );
         assert!(app.asks.is_empty(), "答完就该出队");
     }
@@ -3769,7 +3770,7 @@ mod tests {
             first
                 .recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Value("a".to_string())
+            crate::ui::Answer::Value("a".to_string())
         );
         assert_eq!(app.asks.len(), 1, "答完第一个，第二个顶上来");
         assert!(squash(&app.render_to_string(80, 24)).contains("第二个"));
@@ -3779,7 +3780,7 @@ mod tests {
             second
                 .recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Value("b".to_string())
+            crate::ui::Answer::Value("b".to_string())
         );
         assert!(app.asks.is_empty());
     }
@@ -3796,7 +3797,7 @@ mod tests {
             first
                 .recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Cancelled
+            crate::ui::Answer::Cancelled
         );
         assert_eq!(app.asks.len(), 1, "第二个还在等");
         // 第二个没被连带取消（`try_recv` 该是空的）
@@ -3817,7 +3818,7 @@ mod tests {
             assert_eq!(
                 rx.recv_timeout(std::time::Duration::from_millis(50))
                     .unwrap(),
-                crate::ui::AskAnswer::Cancelled
+                crate::ui::Answer::Cancelled
             );
         }
 
@@ -3844,7 +3845,7 @@ mod tests {
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Value("sk-".to_string()),
+            crate::ui::Answer::Value("sk-".to_string()),
             "交给 guest 的必须是原始值"
         );
     }

@@ -2,6 +2,26 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`ui.rs` 的 `Ask*` 三件套收成「公共部分 + `AskKind`」）
+
+`Ask { owner, prompt, detail, options, secret }` 一个结构盖三种形态（select / confirm / input），
+判别靠 `options.is_empty()` + `secret` —— 于是 `Ask { options: vec![..], secret: true }` 这种
+“既像 select 又带掩码”的组合画得出来（渲染那边静默忽略 `secret`）。
+
+```rust
+pub struct Ask { from, prompt, detail, kind }          // 公共部分留平
+pub enum AskKind { Select { options: Vec<Choice> }, Confirm, Input { secret } }
+impl Ask { select(..) / confirm(..) / input(..) / detail(..) / is_input() / is_secret() / choices() }
+```
+
+- `owner` → `from`（“谁在问”，与 `Msg` 里其它 `key` 的说法不冲突）；
+- `AskOption` → **`Choice`**（不再把 “Ask” 说两遍）；`AskAnswer` → **`Answer`**；
+- `Confirm` 不再由调用方拼两个 `Choice`，前端用 `choices()` 现造（值仍是 `"true"`/`"false"`）；
+- `choices()` / `is_input()` / `is_secret()` 让 TUI 的渲染与键处理都只问这一处，不再各自 `options.is_empty()`；
+- 绑定 `ui::ask` 不变，WIT 那边的 `AskOption` 也不动（那是 guest 契约）。
+
+验证：`cargo test --lib` 636 passed、`--features wasm` 646 passed；`cargo fmt --check` 干净。
+
 ## 2026-12-11（`ui::UiMsg` → `ui::Msg`）
 
 模块已经叫 `ui` 了，类型再叫 `UiMsg` 只是把 “UI” 说两遍。改名 `Msg`：
