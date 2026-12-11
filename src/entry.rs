@@ -586,7 +586,7 @@ pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
         };
         let (Some(&a), Some(&b)) = (idx.get(from.as_str()), idx.get(to.as_str())) else {
             // 端点在 path 外（rewind / 别的分支）→ 整条忽略，不能"部分生效"
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "compaction {} 的 range {from}..{to} 不在当前链上，已忽略",
                 base.id
             ));

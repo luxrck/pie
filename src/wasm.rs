@@ -341,7 +341,7 @@ impl Ctx {
     /// `notify` 的唯一实现（两个世界的 Host 都转发到这儿）。
     fn notify_user(&mut self, level: u8, message: &str) {
         let _ = level;
-        crate::log::warn(format!("[{}] {message}", self.name));
+        crate::notice::warn(format!("[{}] {message}", self.name));
     }
 
     // —— tab：两个世界各有自己的 `TabLine` 类型，所以逻辑只写一份，两边各自转换成
@@ -381,7 +381,7 @@ impl Ctx {
 
     fn progress_inner(&mut self, key: String, text: Option<String>) {
         let key = format!("{}:{key}", self.name);
-        crate::log::progress(&key, text.as_deref());
+        crate::ui::progress(&key, text.as_deref());
     }
 
     fn log_inner(&mut self, level: u8, message: String) {
@@ -391,7 +391,7 @@ impl Ctx {
             1 => "info",
             _ => "warn",
         };
-        crate::log::warn(format!("[wasm:{}][{tag}] {message}", self.name));
+        crate::notice::warn(format!("[wasm:{}][{tag}] {message}", self.name));
     }
 
     /// 问用户（`select` / `confirm` / `input` 共用）。
@@ -816,7 +816,7 @@ impl LoadedExtension {
             Ok(consumed) => consumed,
             Err(e) => {
                 if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::log::warn(format!(
+                    crate::notice::warn(format!(
                         "[wasm:{}] on-key 失败（按键一律放行，后续不再重复告警）：{e}",
                         self.name
                     ));
@@ -854,7 +854,7 @@ impl LoadedExtension {
         {
             Ok(verdict) => verdict,
             Err(e) => {
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "[wasm:{}] on-tool-call 失败（放行）：{e}",
                     self.name
                 ));
@@ -1107,8 +1107,8 @@ impl WasmTool {
 /// ```
 #[cfg(test)]
 mod tests {
-    use crate::log::{Kind, Notice};
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
+    use crate::ui::notice::{Kind, Notice};
     use crate::wasm::WasmTool;
     use std::path::Path;
 
@@ -1167,7 +1167,7 @@ mod tests {
         assert!(parse_manifest(path, r#"{"contract":2,"tools":[{"parameters":{}}]}"#).is_err());
     }
 
-    /// sink（`log::install` / `ui::install`）都是**进程级**的，而 cargo 默认并行跑同一 module 的
+    /// sink（`ui::notice::install` / `ui::install`）都是**进程级**的，而 cargo 默认并行跑同一 module 的
     /// 用例 —— 不串行化的话「谁最后装谁赢」，断言会随机看别人的 sink（历史上有过这种假红）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1193,7 +1193,7 @@ mod tests {
         // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let _guard = crate::log::install(move |n| {
+        let _guard = crate::ui::notice::install(move |n| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
             true
         });
@@ -1381,7 +1381,7 @@ mod tests {
         // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let _guard = crate::log::install(move |n| {
+        let _guard = crate::ui::notice::install(move |n| {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
             true
         });

@@ -25,7 +25,7 @@ pub(crate) fn progress_suspended() -> bool {
 pub struct Suspend;
 
 /// **把“这段时间别写进度”交给调用方**：调用方自己画活条时（`rich` / `indicatif` / TUI）
-/// 调它，期间 `progress` 与逐回合收尾行都不写；`log::warn` 照旧穿透。
+/// 调它，期间 `progress` 与逐回合收尾行都不写；一行通知（`crate::notice`）照旧穿透。
 pub fn suspend_progress() -> Suspend {
     suspended().fetch_add(1, Ordering::Relaxed);
     Suspend
@@ -42,7 +42,7 @@ impl Drop for Suspend {
 /// 两个用处：`can_draw()` 的一半；“收尾时那块留着还是换行”也靠它
 /// （TUI 里进度块由它自己管，非 TUI 的 tty 上手写完得换行）。
 pub(crate) fn has_ui() -> bool {
-    super::bus::slot_lock().is_some()
+    super::notice::slot_lock().is_some()
 }
 
 /// 现在该不该往终端/界面**逐帧**刷一行（`chat` 那行的思考计时 / 工具名）。
@@ -86,6 +86,6 @@ mod tests {
     #[test]
     fn can_draw_is_the_single_criterion() {
         // 测试进程一般没装 sink；结果只取决于 stderr 是不是 tty（两种都不该 panic）
-        assert_eq!(can_draw(), has_ui() || super::super::stderr::is_tty());
+        assert_eq!(can_draw(), has_ui() || crate::ui::stderr::is_tty());
     }
 }

@@ -2,6 +2,33 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（拆两个出口：一行文本归 `tracing`，进度/流式归 `ui`）
+
+`crate::log` 那个模块里混了两类东西：**一行文本的通知/诊断**（85 处 `warn` + 11 处 `debug`）
+和**会就地刷新/会撤销/是增量的叙事**（进度块、流式输出、重试）。前者是日志的形状，后者不是。
+
+- **一行文本 → `tracing`**（新模块 `crate::notice`）：`notice::warn`（`target = pie::notice`，info）/
+  `notice::debug`（`pie::debug`，默认关）。**库只发事件、不装 subscriber**，去哪由应用定：
+  - CLI：`main::init_tracing` **现在默认也装**（以前只在 `PIE_LOG` 时装），默认只放
+    `pie::notice` 且**只输出正文**（与以前 `eprintln!` 逐字一样）；给了 `PIE_LOG` 就带 target/级别，
+    且**通知那句仍然保留**（`notice::env_filter_spec` 拼好——`EnvFilter` 里全局级别会把目标级指令吃掉，
+    实测 `pie::notice=info,info` 一条都不出，所以有全局级别时不拼）；
+  - TUI：`tui::notice` 装一个**只接 `pie::notice`** 的 layer，写出来的一行直接变成
+    `UiEvent::Notice`（消息流里一条）——TUI 不往 stderr 写一个字；频道关了（TUI 退出）就退回 stderr；
+  - Python 绑定：模块初始化时装同款，所以 `[retry] …` / `✓ …` 照样出现在 fd 2（pytest 就是抠它）。
+- **叙事 → `crate::ui`**：`ui::progress` / `ui::retry` / `ui::stream` + `Kind` / `Notice` / `install`
+  （`ui::notice` 子模块），挂起与判据是 `ui::suspend_progress` / `ui::can_draw`。
+  `src/ui.rs` 变成一个目录（`mod.rs` 结构化消息 / `notice.rs` 叙事 / `quiet.rs` / `stderr.rs`）。
+- **`crate::log` 整个删掉**（名字还给 `tracing`）；`PIE_DEBUG` 也删——诊断走
+  `PIE_LOG=pie::debug=debug`（以前 TUI 下这些行是彻底丢失的）。
+- 测试：抓 `tracing` 的用例统一走 `crate::test_trace`（全局 subscriber 一个进程只能装一次，
+  谁先跑谁赢过 —— `chat_emits_tracing_events` 与 `notice` 的用例撞过）。
+
+验证：`cargo test --lib` **640 passed**；`cargo fmt --check`、`--features wasm`、
+`--no-default-features`（含只开 `tui`）都干净；`pytest` 78 passed；真机三条路：
+SDK 非 tty → 一行 `✓ 说句话 · 0.0s · 1 step(s)`；SDK 伪 tty（`script`）→ `\r\x1b[K⠋ …` 逐帧 + 收尾定格；
+`PIE_LOG=pie::spawn=debug` 时通知**仍然出**（带 target/级别），CLI 一次性模式行为不变。
+
 ## 2026-12-11（删 `log::Live` + `indicatif`：核心库不再碰终端）
 
 紧接上一笔：`Batch` 的 `ProgressBar` 删了之后，`log::Live` 就是最后一个 `indicatif` 消费者。

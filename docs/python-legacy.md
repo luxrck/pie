@@ -125,7 +125,7 @@ pie 最初是一套**纯 Python 实现**；2026-09-23 用户把整套代码重�
 
 - **告警不写 stderr，走进程级出口**（`src/log.rs`）：TUI 期间终端是 raw mode + 交替屏，直接写 stderr
   的字节会落在当前光标处，而 ratatui 只重画变化格子 → 砸花的行永不恢复。所以重试提示 / 压缩统计 /
-  上传告警都走 `log::warn`（`App::run` 装了出口就是消息流里一条 `· …`，没装就 `eprintln!`）。
+  上传告警都走 `notice::warn`（走 `tracing`：TUI 里是消息流一条 `· …`，没装 subscriber 就什么都不出）。
 - **消息流自己折行**：`history::layout(cells, palette, width, lean)` 自己按宽度折好，滚动偏移按
   折行后的显示行算（旧版 Textual 是「渲染后再对齐 + 对不上就回退」的启发式）。自己折的动机有两个：
   **复制**（每个 `Row` 带逻辑行号，选区文本用 `Layout::slice_text` 从源文本切——软换行不产生换行、

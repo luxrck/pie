@@ -104,7 +104,7 @@ impl Palette {
     /// [`Self::from_name`] + 认不出来时该提的那句告警（`None` = 认出来了，不用提）。
     ///
     /// 告警文案住在这里（而不是调用方），因为「哪些名字有效」只有本模块知道；TUI 拿它去
-    /// `log::warn`（界面里就是消息流一条 `· …`）。
+    /// `crate::notice::warn`（界面里就是消息流一条 `· …`）。
     pub fn resolve(name: &str) -> (Self, Option<String>) {
         match Self::from_name(name) {
             Some(palette) => (palette, None),

@@ -107,7 +107,7 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 | 并发窗口 | tokio：`JoinSet` + `Semaphore`；asyncio：`gather` + `Semaphore` |
 | 断点续跑 | 自己读产物 jsonl 的 `id` → 过滤输入（~15 行） |
 | 边跑边落盘 | 自己写 jsonl，**每行 flush**（崩了也留得下已完成的行） |
-| 进度条 / 失败计数 | 自己画 / 自己数（`log::suspend_progress()` 可以在扇出期间把子会话的收尾行静音） |
+| 进度条 / 失败计数 | 自己画 / 自己数（`ui::suspend_progress()` 可以在扇出期间把子会话的收尾行静音） |
 
 ```rust
 // 每条样本一个句柄；并发/收集都是 tokio 原语
@@ -466,18 +466,27 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ## 7. 观测（日志 / 进度 / tracing）
 
 
-- **进度走 `log::progress(key, Option<&str>)`（`None` = 这串结束）**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
-  重定向时一行一条）。`Chat::run` 每轮一行（`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个。
-  策略步（`then` 循环）也会逐轮打同一行的 `✓ … · N step(s)`；卡在策略里时看不到行（那一轮还没开始）。
-- **进度条不归库**（2026-12-11）：扇出时自己画（`indicatif` / `rich` / 手写 `\r`），
-  想静音逐回合收尾行就挂 `log::suspend_progress()`（Python：`with pie.suspend_progress():`）
-  —— **别让两拨人抢 stderr 同一行**。
-- **库内不再有第三方 UI/终端依赖**（2026-12-11 删了 `log::Live` + `indicatif` + `progress` feature）：
-  chat 那一行现在是 `log::progress()` 自己刷的（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
-  要不要逐帧刷只看 `log::can_draw()`（TUI 装了 sink 或 stderr 是 tty；重定向就只留收尾行）。
-- **`tracing` 是库的日志出口**（targets：`pie::chat` / `pie::spawn` / `pie::llm`），库**不装 subscriber**；
-  CLI 用 `PIE_LOG=pie::spawn=debug pie "…"`（TUI 形态不装）。写事件测试要用 `set_global_default`：
-  thread-local 的 `set_default` 会被“callsite interest 已被别的用例缓存成 never”坑掉。
+**两个出口，按“能不能被撤回”分**（2026-12-11 定）：
+
+| | 走什么 | 例子 | 没前端时 |
+| --- | --- | --- | --- |
+| **一行文本**（通知/诊断）| `tracing`，包装在 `crate::notice` | `notice::warn`（`pie::notice`，info）/ `notice::debug`（`pie::debug`，默认关） | 应用装的 subscriber 决定（CLI → stderr，TUI → 消息流，不装 → 什么都不出） |
+| **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` | tty 上就地刷一行，重定向一行一条，`stream` 丢掉 |
+
+- **进度**：`ui::progress(key, Some(text))` 就地刷新同一个块，`ui::progress(key, None)` = 这串结束
+  （TUI 撤块；tty 上换行收尾 —— 要带一句结论就先发一帧 `Some(✓ …)`）。`Chat::run` 每轮一行
+  （`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个；策略步（`then` 循环）也逐轮打同一行。
+- **扇出时自己画条**（核心库不再有进度条）：想静音逐回合收尾行就挂 `ui::suspend_progress()`
+  （Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
+- **库内没有第三方 UI/终端依赖**（2026-12-11 删了 `Live` 那层 + `indicatif` + `progress` feature）：
+  chat 那一行由 `ui::progress` 自己刷（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
+  要不要逐帧刷只看 `ui::can_draw()`（TUI 装了 sink 或 stderr 是 tty；重定向就只留收尾行）。
+- **库只发事件，装 subscriber 是应用的事**：CLI 里 `main::init_tracing` 默认只放 `pie::notice`
+  并只输出正文；`PIE_LOG=pie::spawn=debug pie "…"` 换成带 target/级别的调试形态（通知那句
+  仍然保留，由 `notice::env_filter_spec` 拼）。TUI 自己装一个只接 `pie::notice` 的 layer。
+  Python 绑定在模块初始化时装同款，所以 `[retry] …` / `✓ …` 看得到。
+  写事件测试走 `crate::test_trace`（全局 subscriber 一个进程只能装一次；thread-local 的
+  `set_default` 会被“callsite interest 已被缓存成 never”坑掉）。
 
 ## 8. 已知 bug（未修）
 

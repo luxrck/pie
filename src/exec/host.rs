@@ -187,7 +187,7 @@ impl PyHost {
 
     /// 装一个**事件出口**（`{"event": …}` 帧的消费者）：进度 / 流式输出走这里。
     ///
-    /// 每条事件在**读线程**上同步回调 —— 别在里面做重活（`log::progress` 这种就够）。
+    /// 每条事件在**读线程**上同步回调 —— 别在里面做重活（`ui::progress` 这种就够）。
     pub fn on_event(&self, sink: Arc<dyn Fn(&Value) + Send + Sync>) {
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
@@ -452,7 +452,7 @@ async fn reader_loop(
         let value = match serde_json::from_str::<Value>(&line) {
             Ok(value) => value,
             Err(e) => {
-                crate::log::warn(format!("[{label}] 应答不是合法 JSON: {e}（{line}）"));
+                crate::notice::warn(format!("[{label}] 应答不是合法 JSON: {e}（{line}）"));
                 continue;
             }
         };
@@ -466,7 +466,7 @@ async fn reader_loop(
                 continue;
             };
             if let Err(e) = child_stdin.write_all(reply.as_bytes()).await {
-                crate::log::warn(format!("[{label}] 写动作回执失败: {e}"));
+                crate::notice::warn(format!("[{label}] 写动作回执失败: {e}"));
                 alive.store(false, Ordering::SeqCst);
             } else {
                 let _ = child_stdin.flush().await;
@@ -498,7 +498,7 @@ async fn reader_loop(
             // 没有 id 的行 = 宿主连请求都认不出来（协议外的东西）→ 当告警
             None => {
                 if let Some(err) = value.get("error").and_then(Value::as_str) {
-                    crate::log::warn(format!("[{label}] {err}"));
+                    crate::notice::warn(format!("[{label}] {err}"));
                 }
             }
         }
@@ -520,7 +520,7 @@ async fn stderr_loop(stderr: ChildStderr, tail: Arc<Mutex<Vec<String>>>, prefix:
             continue;
         }
         if let Some(prefix) = &prefix {
-            crate::log::warn(format!("[{prefix}] {line}"));
+            crate::notice::warn(format!("[{prefix}] {line}"));
         }
         let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
         tail.push(line);

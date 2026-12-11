@@ -365,7 +365,7 @@ PIE_WASM_GUEST=/tmp/wasmguest/target/wasm32-wasip2/release/wasmguest.wasm \
 | --- | --- | --- |
 | `session()` | sync，返回 record | id / path / cwd / model / effort / turn_count / title |
 | `state` 读写 | sync | 会话级槽，transient 内存 + 交回时落 `meta["state"]` |
-| `log(level, msg)` | sync | 走 `log::warn`（TUI 期间不能写 stderr） |
+| `log(level, msg)` | sync | 走 `notice::warn` / `notice::debug`（`tracing`；TUI 期间不能写 stderr） |
 | `is-cancelled()` | sync → bool | 廉价查询，可放内循环 |
 | `sleep(ms)` | **sync**（✅ v1 已接） | 有界等待；取消时 `err("cancelled")` 提前返回 |
 | 动作（`set-model` / `compact` / `clear-window` / `reset` / `inject-context` / `send`） | sync（排队） | 落 `Actions` + apply point，语义不变 |
@@ -506,7 +506,7 @@ App ： 每帧从自己的缓冲区渲染（pane 折行 + 滚动条 + pageup/alt
 - **WIT**：`tab-open / tab-push / tab-focus / tab-close` + `record tab-line { text, style }`
   （`style`：0 plain / 1 dim / 2 accent / 3 warn / 4 error）。`id` 只在本扩展内唯一 ——
   宿主用 `ui::key(扩展名, id)` 加前缀，两个扩展撞不到。
-- **传输**：`src/ui.rs`（`install` / `send` / `Guard`，与 `log::install` 同形；没装出口 = 静默丢弃）。
+- **传输**：`src/ui/mod.rs`（`install` / `send` / `Guard`；没装出口 = 静默丢弃）。
   **为什么不复用 `log`**：`Notice` 只带一个字符串，而 tab 要「一堆带样式的行」，`ask` 还要回执。
 - **App 侧**：扩展推的行变成 `Cell::Plain { text, style }`，进与消息流**同一块**
   [`Transcript`](tabs.rs)（`cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条）。

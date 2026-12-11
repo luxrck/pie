@@ -50,8 +50,9 @@ pie/
 │   │                 #   `sessions -l` 的数据源；只读磁盘，不改会话状态。TUI 与绑定同样用它）
 │   ├── context.rs    # 三级压缩 + 落盘指针 + gc + 窗口归档目录
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
-│   ├── log/          # 告警/叙事出口（TUI 期间不能直接写 stderr）
-│   │                 #   mod.rs 入口（warn/line/debug/progress/retry/stream）· bus.rs 词汇+sink+emit
+│   ├── notice.rs     # 一行文本通知/诊断：`warn` / `debug` / `line` —— 出口是 `tracing`（`pie::notice` / `pie::debug`）
+│   ├── ui/           # **前端才需要**的东西（没前端就退化/丢弃）
+│   │                 #   mod.rs 结构化消息（tab/状态段/ask）· notice.rs 叙事（进度块/流式输出/重试）
 │   │                 #   quiet.rs 挂起与 can_draw · stderr.rs 非 TUI 的渲染（\r 就地刷 / 帧去重 / 上色）
 │   ├── arch/         # 平台专场（SELinux/内核拒 syscall 时的兜底；按 target_env 分，目前只有 ohos）
 │   │   └── ohos/     #   net.rs（getsockopt(SO_ERROR) 同名定义）/ tty.rs（raw 模式 + 窗口大小，要 tui feature）
@@ -166,8 +167,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **进度 / 流式输出**（2026-12-09）：driver 在 `capture_output()` 里再包一层 tee（`_Tee`），
   把 `stdout`/`stderr` 的增量按 80ms / 4KB 节流发 `{"event":"stream"}` 帧；`progress(text)` 发
   `{"event":"progress"}`。`exec/host.rs` 的读线程先认 `event` 帧（走 `EventSink`，**不参与 `id` 配对**），
-  再由 `exec` 转成 `log::stream` / `log::progress` —— TUI 侧：流式追加到**正在跑**的工具行正文
-  （`UiEvent::ToolStream`，尾部只留 8KB），进度是就地刷新的块（跑完 `progress_done` 撤掉）。
+  再由 `exec` 转成 `ui::stream` / `ui::progress` —— TUI 侧：流式追加到**正在跑**的工具行正文
+  （`UiEvent::ToolStream`，尾部只留 8KB），进度是就地刷新的块（跑完 `ui::progress(key, None)` 撤掉）。
   非 TUI 形态：流式输出**丢掉**（不是日志），进度照旧走 stderr 的就地刷新。
 - **解释器里有 `history()`（历史即数据）**：读的是 `Session::write_transcript` **每轮开头**
   重写的转录快照（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 交给 driver）。
@@ -297,7 +298,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - reqwest + **手写 SSE**，不含任何 SDK；`GET /user/balance` 查余额（金额是字符串）、`GET /models` 列模型。
 - **请求体只有一处出口** `request_body`（`complete` / `stream` 共用）：`model` + `messages`，可选 `tools` / `reasoning_effort` 或关闭思考的 `thinking:{type:disabled}` / `max_tokens` / `stream`+`stream_options`。**按次覆盖**走 `llm::RequestOptions`（enum、按协议分：现在只有 `ChatCompletions { reasoning_effort: Option<&str>, response_format: ResponseFormat }`，将来 Responses API = 加一个变体；`Default` 手写）—— 从 `LlmClient::complete`/`stream` 一路透到 `Session::aturn` 与绑定的 `turn`/`aturn`/`turn_future`/`run`/`arun`（CLI/TUI 不暴露、传 `RequestOptions::default()`）；`reasoning_effort` 的 `None` = 客户端自身的，空串/`none` = 关闭思考，`response_format` 的 `Text` 默认 = **不发**该字段。归一逻辑住 `config::normalize_reasoning_effort`（`Config` 那个方法也调它）。对照文档**没补**的：`temperature`/`top_p`/`stop`/`tool_choice`/`logprobs`/`user_id`（两个 `*_penalty` 已 deprecated、不发是对的）。
-- 重试收敛成**唯一驱动器** `LlmClient::with_retry(what, op, decide)` + 枚举 `Retry::{Backoff, Now, Give}`：`complete`/`list_models` 用 `default_retry`（额度 = `1 + max_retries`，只认 408/409/429/5xx 与传输层异常），`stream` 的两条特例写在它自己的 `decide` 里（**已吐过增量 → Give**；400 拒 `stream_options` → 改写开关 + `Now`，不占额度）。`Retry-After` 优先并夹在 `[1.0, 60.0]`。重试进度走 `log::retry(key, Retry{attempt,total,delay}, …)`（带结构信息，不是拼好的字符串）：TUI 侧显示在**状态栏右下角**、**不进消息流**；其它进度（扩展的 `ui.progress`）仍走 `log::progress` → 消息流里同 `key` 就地更新的一个块。
+- 重试收敛成**唯一驱动器** `LlmClient::with_retry(what, op, decide)` + 枚举 `Retry::{Backoff, Now, Give}`：`complete`/`list_models` 用 `default_retry`（额度 = `1 + max_retries`，只认 408/409/429/5xx 与传输层异常），`stream` 的两条特例写在它自己的 `decide` 里（**已吐过增量 → Give**；400 拒 `stream_options` → 改写开关 + `Now`，不占额度）。`Retry-After` 优先并夹在 `[1.0, 60.0]`。重试进度走 `ui::retry(key, Retry{attempt,total,delay}, …)`（带结构信息，不是拼好的字符串）：TUI 侧显示在**状态栏右下角**、**不进消息流**；其它进度（扩展的 `ui.progress`）仍走 `ui::progress` → 消息流里同 `key` 就地更新的一个块。
 - **超时按「等不到数据」算，不按总时长**（2026-10-17）：client 只设 `connect_timeout`；非流式 `send_json` 整体限时；流式 `send` 限响应头、`stream_once` 对每个 `stream.next()` 按**静默期**限时（`timeout_seconds`）。reqwest 的 client 级 `.timeout()` 覆盖整个 body（长回答必被砍），且 body 阶段错误被包成 `Kind::Decode` → 误报 `error decoding response body`。新增 `LlmError::Timeout { what, secs }`；`Transport` 的 Display 带 `source()` 链（`chain`，四层 / 300 字）。
 - **上下文两笔账，别搞混**（2026-11-29 实测确认）：
 
@@ -336,8 +337,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - ⚠ **渲染是每帧全量重排**（`Pane::layout` 走完全部 cells + 全量克隆行给 `Paragraph`；唯一缓存是 markdown 渲染，住 `App.pane.md`）：每个终端事件 / 流式 delta / 66ms tick 都一帧，无 dirty 标记（ratatui diff 只省终端写入）。实测与治法（① 复用上一帧排版——`rows` 与缓存在 `Pane` 里同住，最容易做 ② 只重排尾部 cell ③ 只克隆可见行）见 `docs/CHANGELOG.md` 2026-09-28。
 - **提示消息的四个出口**（2026-12-04 整理）：消息流（`Cell::Notice`）只放「发生过的事」——
   真实结果 + 用户能行动的告警；一次按键没生效 → 右下角 toast；补全降级 / `/help` → 面板；
-  工具契约、历史修复这类诊断 → `log::debug`（TUI 永不画，`PIE_DEBUG` + 非 TUI 才落 stderr）。
-  `log::warn` 的正文不带 `[warn] ` 前缀（来源标记保留）。
+  工具契约、历史修复这类诊断 → `notice::debug`（默认关；`PIE_LOG=pie::debug=debug` 才落盘/上屏）。
+  通知的正文不带 `[warn] ` 前缀（来源标记保留）。
 - 输入历史（`↑` / `PgUp`）住内存：`[tui] histsize`（默认 **65536**，`0` = 不留）既是 `-r` 回填的上限、
   也是本会话新敲的上限，超了丢最旧的（`Input::with_history_size`）。
 - lean 模式（`[tui] lean`，默认 true）只压工具活动那一行（失败/取消才跟正文块，`TOOL_BODY_LINES=12` 截断）；`!cmd` 手动 shell **不吃** lean。多行粘贴必须自己 `EnableBracketedPaste`（`ratatui::init()` 不开）。

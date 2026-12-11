@@ -384,7 +384,7 @@ impl Session {
             match self.llm.fetch_models().await {
                 Ok(infos) => self.model_infos = Some(infos),
                 Err(e) => {
-                    crate::log::warn(format!(
+                    crate::notice::warn(format!(
                         "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
                     ));
                     return;
@@ -409,7 +409,7 @@ impl Session {
             .and_then(|infos| infos.iter().find(|m| m.id == model))
             .cloned()
         else {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "端点没列出模型 {model}：窗口 / max_tokens 上限用配置里的"
             ));
             return;
@@ -422,7 +422,7 @@ impl Session {
         if let (Some(reserved), Some(limit)) = (self.config.reserved_tokens, info.max_output_tokens)
             && reserved > limit
         {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "reserved_tokens {reserved} 超过服务端上限 {limit}：按 {limit} 用\
                  （它同时是每请求的 max_tokens 与输入预算的预留）"
             ));
@@ -674,7 +674,7 @@ impl Session {
         }
         if !skipped.is_empty() {
             // 不静默：丢了什么、丢了几行说清楚（下一次 `save` 就会把这行去掉）
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "会话消息有 {} 行读不出来，已跳过：{}",
                 skipped.len(),
                 skipped.join(" / ")
@@ -725,17 +725,17 @@ impl Session {
             }
         }
         if patched > 0 {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "历史第 {} 条是断流残留（空回复），已就地换成占位说明；后面的 {} 条对话保留",
                 first_patched + 1,
                 restored.len() - first_patched - 1
             ));
         }
         if failed_kept > 0 {
-            // **诊断级**（`log::debug`）：这是宿主的内部记账，用户不能据此做任何事。
+            // **诊断级**（`crate::notice::debug`）：这是宿主的内部记账，用户不能据此做任何事。
             // 那次失败本身在消息流里是一条红色的 `✗`（`Cell::Error`，回放时还原），
             // 所以这句只对改核心的人有用。
-            crate::log::debug(format!(
+            crate::notice::debug(format!(
                 "历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
@@ -1125,7 +1125,7 @@ impl Session {
         // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
         let dropped = self.drop_error_turns();
         if patched + dropped > 0 {
-            crate::log::debug(format!(
+            crate::notice::debug(format!(
                 "历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
                 patched + dropped
             ));
@@ -1386,7 +1386,7 @@ impl Session {
                 // 剩下的唯一要考虑的事：历史里根本没提问（比如 `/reset` 之后）
                 // → 不发一轮只有 system 的空请求。
                 if !self.messages.iter().any(|m| m.role == "user") {
-                    crate::log::debug("重试：历史里没有用户输入，什么也没做");
+                    crate::notice::debug("重试：历史里没有用户输入，什么也没做");
                     return Ok(String::new());
                 }
             }
@@ -1465,7 +1465,7 @@ impl Session {
             // `insufficient tool messages following…`）。
             // ⚠ 这**真的会执行工具**（`bash` 会真跑），所以先打一条 warn 说明来历。
             if let Some(calls) = self.pending_tool_calls() {
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
                     calls.len()
                 ));
@@ -1486,7 +1486,7 @@ impl Session {
                     // file_id 失效（服务端删了 / 中途换了 key）：把历史里的图片块降级成文本占位、
                     // 记录标失效（下次同图重传），再试一次——不然整个回合 400 报废。
                     if e.is_stale_file_error() && self.downgrade_file_blocks() {
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
                         ));
                         match self.model_call(&specs, &mut clock, request_options).await {
@@ -1499,7 +1499,7 @@ impl Session {
                     } else if e.is_file_limit_error() && self.enforce_document_budget(true) {
                         // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
                         // 降级最老的几个再试一次。总比整轮 400 强。
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
                         ));
                         match self.model_call(&specs, &mut clock, request_options).await {
@@ -1517,13 +1517,13 @@ impl Session {
                         if stats.tools == 0 && stats.turns == 0 {
                             // 工具级 / 轮次级都压不动了 → **不自动归档**：换窗口是用户的动作，
                             // 自动做会让模型在回合中途莫名「失忆」（当前轮的工作记忆只剩摘要）
-                            crate::log::warn(
+                            crate::notice::warn(
                                 "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
                             );
                             self.push_error_turn(&e);
                             return Err(e);
                         }
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
                             stats.tools, stats.turns
                         ));
@@ -1815,12 +1815,14 @@ impl Session {
                     Value::Object(map) => match map.get("path").and_then(Value::as_str) {
                         Some(path) => (path, map.get("purpose").and_then(Value::as_str)),
                         None => {
-                            crate::log::debug(format!("{name}: attachments 条目没有 path，跳过"));
+                            crate::notice::debug(format!(
+                                "{name}: attachments 条目没有 path，跳过"
+                            ));
                             continue;
                         }
                     },
                     _ => {
-                        crate::log::debug(format!(
+                        crate::notice::debug(format!(
                             "{name}: attachments 条目既不是路径也不是对象，跳过"
                         ));
                         continue;
@@ -1832,21 +1834,21 @@ impl Session {
                     .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
                     .unwrap_or_default();
                 let Ok(meta) = std::fs::metadata(path) else {
-                    crate::log::debug(format!(
+                    crate::notice::debug(format!(
                         "{name}: attachments 里的 {} 不在了，跳过",
                         path.display()
                     ));
                     continue;
                 };
                 if !meta.is_file() {
-                    crate::log::debug(format!(
+                    crate::notice::debug(format!(
                         "{name}: attachments 里的 {} 不是文件，跳过",
                         path.display()
                     ));
                     continue;
                 }
                 let Some(mime) = config::mime_of_ext(&ext) else {
-                    crate::log::debug(format!(
+                    crate::notice::debug(format!(
                         "{name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
                         path.display()
                     ));
@@ -1861,7 +1863,7 @@ impl Session {
                         Some("text_recognition") => config::DocPurpose::Text,
                         Some("rich_layout_recognition") => config::DocPurpose::Rich,
                         Some(other) => {
-                            crate::log::debug(format!(
+                            crate::notice::debug(format!(
                                 "{name}: attachments 里的 purpose={other} 不认识\
                                  （认 off / text_recognition / rich_layout_recognition），跳过"
                             ));
@@ -1876,7 +1878,7 @@ impl Session {
                         Purpose::from_doc(configured)
                     };
                     let Some(purpose) = purpose else {
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "{name}: `[files] purpose = off`，{} 不投递",
                             path.display()
                         ));
@@ -1897,7 +1899,7 @@ impl Session {
                         dim: None,
                     });
                 } else {
-                    crate::log::debug(format!(
+                    crate::notice::debug(format!(
                         "{name}: attachments 里的 {} 不是图片也不是文档，跳过",
                         path.display()
                     ));
@@ -1933,7 +1935,7 @@ impl Session {
                             data,
                         });
                     } else {
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
                             path.display(),
                             data.len()
@@ -2177,7 +2179,7 @@ impl Session {
             }
         }
         if changed > 0 {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
             ));
         }
@@ -2198,7 +2200,7 @@ impl Session {
         {
             Ok(path) => Some(path),
             Err(e) => {
-                crate::log::warn(format!("附件本地副本写入失败: {e}"));
+                crate::notice::warn(format!("附件本地副本写入失败: {e}"));
                 None
             }
         }
@@ -2252,7 +2254,7 @@ impl Session {
             Ok(v) => v,
             Err(e) => {
                 // 上传失败由调用方决定要不要回退内联（`settle_output`），这里只记一笔
-                crate::log::warn(format!("附件上传失败: {e}"));
+                crate::notice::warn(format!("附件上传失败: {e}"));
                 return None;
             }
         };
@@ -2288,7 +2290,7 @@ impl Session {
         let items = match self.llm.list_files(None).await {
             Ok(items) => items,
             Err(e) => {
-                crate::log::warn(format!("附件缓存同步失败（用本地缓存继续）: {e}"));
+                crate::notice::warn(format!("附件缓存同步失败（用本地缓存继续）: {e}"));
                 return;
             }
         };
@@ -2473,7 +2475,7 @@ impl Session {
         let id = match self.log.push(entry) {
             Ok(()) => self.log.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
-                crate::log::warn(format!("entry 未写入（{e}）"));
+                crate::notice::warn(format!("entry 未写入（{e}）"));
                 return None;
             }
         };
@@ -2502,17 +2504,17 @@ impl Session {
         let path = self.path.join(crate::entry::FILE);
         if !path.exists() {
             if let Err(e) = std::fs::create_dir_all(&self.path) {
-                crate::log::warn(format!("会话目录建不出来 {}: {e}", self.path.display()));
+                crate::notice::warn(format!("会话目录建不出来 {}: {e}", self.path.display()));
                 return;
             }
             if let Err(e) = crate::entry::create(&path, &self.log.header) {
-                crate::log::warn(format!("会话文件建不出来 {}: {e}", path.display()));
+                crate::notice::warn(format!("会话文件建不出来 {}: {e}", path.display()));
                 return;
             }
         }
         for entry in self.log.entries.iter().skip(saved) {
             if let Err(e) = crate::entry::append(&path, entry) {
-                crate::log::warn(format!("会话落盘失败 {}: {e}", path.display()));
+                crate::notice::warn(format!("会话落盘失败 {}: {e}", path.display()));
                 return; // 记着 `saved` 没动，下次事件再试
             }
             self.saved
@@ -3394,7 +3396,7 @@ impl Session {
                         Ok(loaded) => std::sync::Arc::new(loaded),
                         Err(e) => {
                             // 坏了就跳过**这一个**扩展（不拖累会话）
-                            crate::log::warn(format!("[wasm] 扩展被跳过：{e}"));
+                            crate::notice::warn(format!("[wasm] 扩展被跳过：{e}"));
                             continue;
                         }
                     };
@@ -3463,7 +3465,7 @@ impl Session {
     fn announce(&mut self, inline: bool) -> Option<std::fs::File> {
         // 新会话这时目录还没建（`open_session` 只构造、不落盘）——这里顺手建出来。
         if let Err(e) = std::fs::create_dir_all(&self.path) {
-            crate::log::warn(format!("建不了会话目录 {}: {e}", self.path.display()));
+            crate::notice::warn(format!("建不了会话目录 {}: {e}", self.path.display()));
             return None;
         }
         let path = self.path.join(".running");
@@ -3474,12 +3476,12 @@ impl Session {
         {
             Ok(f) => f,
             Err(e) => {
-                crate::log::warn(format!("建不了 {}: {e}", path.display()));
+                crate::notice::warn(format!("建不了 {}: {e}", path.display()));
                 return None;
             }
         };
         if let Err(e) = file.try_lock() {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "会话 {} 已有另一个进程在跑（{e}）：这次不写 runtime 记录",
                 self.path.display()
             ));
@@ -3488,7 +3490,7 @@ impl Session {
         // ⚠ 顺序重要：**先把会话骨架落盘**。第一次 `save` 走「重建」分支，而重建只认
         // `messages` / 工具状态 / 用量那些 —— `custom{runtime}` 不在它的视野里，反过来写就会被丢。
         if let Err(e) = self.save() {
-            crate::log::warn(format!("会话落盘失败（runtime 记录跳过）: {e}"));
+            crate::notice::warn(format!("会话落盘失败（runtime 记录跳过）: {e}"));
             return None;
         }
         let mut data = serde_json::json!({
@@ -3546,7 +3548,7 @@ impl Session {
         // `custom` 是记账类 entry，`log_append` 不会为它立即落盘 —— 手动存一次，
         // 否则「刚起来就被杀」时父侧连 pid 都读不到。
         if let Err(e) = self.save() {
-            crate::log::warn(format!("runtime 记录落盘失败: {e}"));
+            crate::notice::warn(format!("runtime 记录落盘失败: {e}"));
         }
         Some(file)
     }
@@ -3615,11 +3617,11 @@ impl Session {
                 continue;
             }
             let Ok(text) = std::str::from_utf8(line) else {
-                crate::log::warn("[inbox] 跳过一行不是 UTF-8 的投递");
+                crate::notice::warn("[inbox] 跳过一行不是 UTF-8 的投递");
                 continue;
             };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
-                crate::log::warn("[inbox] 跳过一行不是 JSON 的投递");
+                crate::notice::warn("[inbox] 跳过一行不是 JSON 的投递");
                 continue;
             };
             let Some(text) = v.get("text").and_then(serde_json::Value::as_str) else {
@@ -3639,7 +3641,7 @@ impl Session {
         // 消息已经进了历史（或交给调用方）才推进 pos：写失败宁可下次重复消费，也不能丢。
         let consumed = start + complete.len();
         if let Err(e) = std::fs::write(&pos_file, consumed.to_string()) {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "[inbox] 记不住消费位置 {}: {e}",
                 pos_file.display()
             ));
@@ -3689,9 +3691,9 @@ impl Session {
                     Some(name) => {
                         self.model(name);
                         let note = format!("已切到 {name}（仅本会话）");
-                        crate::log::warn(format!("[扩展] {note}"));
+                        crate::notice::warn(format!("[扩展] {note}"));
                     }
-                    None => crate::log::warn("[扩展] set_model 缺 name 参数"),
+                    None => crate::notice::warn("[扩展] set_model 缺 name 参数"),
                 },
                 "set_reasoning_effort" => match args.get("level").and_then(Value::as_str) {
                     Some(level) => {
@@ -3700,9 +3702,9 @@ impl Session {
                             Some(l) => format!("思考深度 = {l}（仅本会话）"),
                             None => "思考已关闭（仅本会话）".to_string(),
                         };
-                        crate::log::warn(format!("[扩展] {note}"));
+                        crate::notice::warn(format!("[扩展] {note}"));
                     }
-                    None => crate::log::warn("[扩展] set_reasoning_effort 缺 level 参数"),
+                    None => crate::notice::warn("[扩展] set_reasoning_effort 缺 level 参数"),
                 },
                 "compact" => {
                     let mode = match args.get("mode").and_then(Value::as_str) {
@@ -3711,31 +3713,31 @@ impl Session {
                         _ => context::CompactMode::Auto,
                     };
                     let stats = self.compact(mode);
-                    crate::log::warn(format!(
+                    crate::notice::warn(format!(
                         "[扩展] 已压缩（工具级 {} / 轮次级 {}）",
                         stats.tools, stats.turns
                     ));
                 }
                 "clear_window" => match self.clear_window() {
                     Ok(count) => {
-                        crate::log::warn(format!("[扩展] 已归档当前窗口（累计 {count} 块）"))
+                        crate::notice::warn(format!("[扩展] 已归档当前窗口（累计 {count} 块）"))
                     }
-                    Err(e) => crate::log::warn(format!("[扩展] 归档窗口失败: {e}")),
+                    Err(e) => crate::notice::warn(format!("[扩展] 归档窗口失败: {e}")),
                 },
                 "reset" => {
                     self.reset();
-                    crate::log::warn("[扩展] 已清空历史（只留 system prompt）");
+                    crate::notice::warn("[扩展] 已清空历史（只留 system prompt）");
                 }
                 // 插件把外部事实塞给模型：投影成 `synthetic` user 消息（不计轮次、不当标题）
                 "inject_context" => {
                     let custom_type = args.get("type").and_then(Value::as_str).unwrap_or("plugin");
                     let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
                     if text.trim().is_empty() {
-                        crate::log::warn("[扩展] inject_context 缺 text 参数");
+                        crate::notice::warn("[扩展] inject_context 缺 text 参数");
                     } else {
                         let display = args.get("display").and_then(Value::as_bool).unwrap_or(true);
                         self.inject_context(custom_type, text, display);
-                        crate::log::warn(format!(
+                        crate::notice::warn(format!(
                             "[扩展] 已注入一条上下文（{custom_type}，{} 字符）",
                             text.chars().count()
                         ));
@@ -3752,19 +3754,19 @@ impl Session {
                         // 所以没有“全局会话目录”那一档）
                         match crate::inbox::send(&self.path, to, &me, &[Message::user(text)], None)
                         {
-                            Ok(_) => crate::log::warn(format!(
+                            Ok(_) => crate::notice::warn(format!(
                                 "[扩展] 已给 {to} 递话（{} 字符）",
                                 text.chars().count()
                             )),
                             Err(crate::inbox::InboxError::SelfSend) => {
-                                crate::log::warn("[扩展] send 不能发给自己")
+                                crate::notice::warn("[扩展] send 不能发给自己")
                             }
-                            Err(e) => crate::log::warn(format!("[扩展] 递话失败: {e}")),
+                            Err(e) => crate::notice::warn(format!("[扩展] 递话失败: {e}")),
                         }
                     }
-                    _ => crate::log::warn("[扩展] send 需要 to + text"),
+                    _ => crate::notice::warn("[扩展] send 需要 to + text"),
                 },
-                other => crate::log::warn(format!("[扩展] 未知动作: {other}")),
+                other => crate::notice::warn(format!("[扩展] 未知动作: {other}")),
             }
         }
     }

@@ -82,7 +82,7 @@ pub(crate) fn restore() {
             Ok((fd, _tty)) => {
                 unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &original) };
             }
-            Err(e) => crate::log::warn(&format!("恢复终端失败: {e}")),
+            Err(e) => crate::notice::warn(&format!("恢复终端失败: {e}")),
         }
     }
     let _ = execute!(io::stdout(), LeaveAlternateScreen);

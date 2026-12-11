@@ -46,13 +46,13 @@ pub mod inbox;
 pub mod judge;
 pub mod ledger;
 pub mod llm;
-pub mod log;
+pub mod notice;
 pub mod pie;
 pub mod session;
 pub mod state;
 pub mod tools;
-/// 扩展的 **UI 通道**：结构化消息（tab / 状态段）+ 需要回执的对话框（`ask`）。
-/// 出口由 TUI 装，没装就静默丢弃（`ask` 则立刻 `Err`）。
+/// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
+/// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
 pub mod ui;
 /// `.wasm` 扩展执行器（`docs/wasm-extension.md`）。
 ///
@@ -60,6 +60,10 @@ pub mod ui;
 /// 编译时间与体积都明显上涨。等执行器验完（step 4/5）再翻成默认 feature。
 #[cfg(feature = "wasm")]
 pub mod wasm;
+
+/// 测试用的进程级 `tracing` sink（全局只能装一次，集中在一处）。
+#[cfg(test)]
+pub(crate) mod test_trace;
 
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Chat` / `pie::Completion` / `pie::Error` …
 // （**扇出/批处理不在核心库**：每个样本拿一个句柄（`fork` / `ephemeral`），并发/续跑/进度

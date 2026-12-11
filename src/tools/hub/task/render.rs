@@ -498,7 +498,7 @@ pub(crate) async fn render_view(
     // 模型有时会**把工具调用当正文吐出来**（DeepSeek 的 `<||DSML||invoke …>` 那类）：
     // 它不是表格，拿它填面板只会让人一脸问号 → 当失败（调用方退回上一次缓存或代码表）。
     if answer.contains("DSML") || answer.contains("<|") || answer.contains("invoke name=") {
-        crate::log::debug(format!(
+        crate::notice::debug(format!(
             "[task] 模型视图返回的是工具调用标记而不是表格，已丢弃：{}",
             answer.chars().take(160).collect::<String>()
         ));

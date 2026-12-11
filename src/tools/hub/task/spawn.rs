@@ -161,7 +161,7 @@ fn child_config(
     let effective = cfg.to_table().unwrap_or_default();
     for path in crate::config::leaf_paths(patch) {
         if crate::config::value_at(&effective, &path).is_none() {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "agent 定义里的 `{}` 不是可配置项（会被忽略）",
                 path.join(".")
             ));

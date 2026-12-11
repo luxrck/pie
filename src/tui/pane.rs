@@ -65,7 +65,7 @@ pub enum Cell {
     },
     /// 系统提示（回合中不可用的命令、粘贴结果…）
     Notice(String),
-    /// 重试进度（**就地更新**的单个块：`log::progress` 来的，同一个 `key` 只占一行）
+    /// 重试进度（**就地更新**的单个块：`ui::progress` 来的，同一个 `key` 只占一行）
     Retry {
         key: String,
         text: String,

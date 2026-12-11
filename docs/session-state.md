@@ -326,7 +326,7 @@ sessions/<parent>/agents/<tool-name>/{meta.json, messages.jsonl, context/, state
    否则 `/stat`、状态栏、压缩水位全部失真 —— 这是 `computer_use` v2 被退掉的三条理由之一。
 2. **取消共享**：子 `Session` 的 `Cancel` 直接用父的 `clone()`（内部是 `Arc`）→ 一次 `Esc` 父与子一起停。
 3. **事件不刷屏**：子会话的 `TurnEvent`（增量、reasoning）**不进**父的消息流，父这边只留一条
-   `log::progress`（`subagent 第 3 步`）+ 那个 spinner。
+   `ui::progress`（`subagent 第 3 步`）+ 那个 spinner。
 4. **工具集防递归**：子 `Registry` 不能含 `subagent` 自己（否则无限套娃）；用父的 registry 减掉自己，
    或在 `[tools.subagent]` 里给白名单。
 

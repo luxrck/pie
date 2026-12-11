@@ -37,7 +37,7 @@ fn warn_once(path: &Path, msg: String) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(path.to_path_buf());
     if fresh {
-        crate::log::warn(msg);
+        crate::notice::warn(msg);
     }
 }
 

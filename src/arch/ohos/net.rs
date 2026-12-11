@@ -98,7 +98,7 @@ pub unsafe extern "C" fn getsockopt(
                 if tracing() {
                     static FALLBACK: Once = Once::new();
                     FALLBACK.call_once(|| {
-                        crate::log::warn(
+                        crate::notice::warn(
                             "[ohos/net] recv 也被拒（EACCES/EPERM）→ 退回 poll；errno 只能猜",
                         )
                     });
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn getsockopt(
                 fresh
             };
             if fresh {
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "[ohos/net] getsockopt(level={level}, opt={optname}) 转发后仍失败（errno={}）",
                     errno()
                 ));
@@ -185,7 +185,7 @@ pub unsafe extern "C" fn getsockopt(
         // 只报第一次：这行出现 = 这层真的被 tokio 调到了（没出现 = 没接线 / 没生效）
         static TAKEN: Once = Once::new();
         TAKEN.call_once(|| {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "[ohos/net] 接管 getsockopt(SO_ERROR) fd={fd} → {err}（此后不重复）"
             ))
         });

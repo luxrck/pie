@@ -11,7 +11,8 @@
 //!   - `tui::UiEvent` —— 它引用 `LlmError` / `Balance` / `Snapshot` / `Status` / `files::Index`，
 //!     搬进来会把 TUI 依赖拖进核心、破坏 `tui` feature 隔离；
 //!   - `llm::Retry` —— 它是控制动词（重试怎么走），不是「发生了什么」；
-//!   - `log::Kind` / `log::Notice` —— 带外诊断，是**进程内**的告警出口，不走事件总线。
+//!   - `ui::notice::Kind` / `ui::notice::Notice` —— 叙事（进度块 / 流式输出），是**进程内**的
+//!     前端出口，不走事件总线。
 //!
 //! 各原模块用 `pub use crate::event::…` 再导出，所以调用点（`pie::session::TurnEvent`、
 //! `crate::llm::ChunkEvent` …）路径不变。
@@ -539,7 +540,7 @@ impl EventBus {
             None
         } else {
             if !Event::NAMES.contains(&name) {
-                crate::log::warn(format!("事件名拼错了？订阅了一个不存在的事件：{name}"));
+                crate::notice::warn(format!("事件名拼错了？订阅了一个不存在的事件：{name}"));
             }
             Some(name.to_string())
         };
@@ -573,7 +574,7 @@ impl EventBus {
         if !denials.is_empty() {
             // `send` 这条路是「陈述句」（回合边界、正文增量…），没有「动作前」的语义 ——
             // 监听者在这儿返回的理由没人能用，说一声，别让人以为拦住了什么。
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "{} 事件上有订阅者给了否决理由，但这类事件没有「动作前」语义，已忽略：{}",
                 event.name(),
                 denials.join("；")

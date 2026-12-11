@@ -29,13 +29,14 @@
 
 - **pty 驱动验证 TUI**：必须设 winsize（`ioctl(TIOCSWINSZ)`），否则界面根本不出现；断言屏幕内容用 pyte 还原（`screen.buffer[y][x].data` 自己拼文本），且**必须在 Ctrl+C 之前抓屏**（退出时 restore 会抹掉）。
 - **字符串按字节切片前退到字符边界**（`markdown.rs::fingerprint` 曾因中文超 64 字节 panic 崩整屏、会话都没落盘）。
-- **TUI 期间写 stderr = 砸屏** → 一律走 `log::warn`（进程级单槽 sink，`App::run` 装/卸，没装就 eprintln）。
+- **TUI 期间写 stderr = 砸屏** → 一行文本走 `notice::warn`（`tracing`，`pie::notice`；TUI 装一个只接这个
+  target 的 layer 进消息流），进度/流式走 `ui::progress` / `ui::stream`（进程级单槽 sink，`App::run` 装/卸）。
 - **PyO3**：`Python::with_gil`/`allow_threads` 改名 `attach`/`detach`，`detach` 闭包按引用捕获要求 `Sync`（`mpsc::Receiver` 得按值进闭包）；`bool::into_pyobject` 给 `Borrowed<PyBool>`（要 `.to_owned()`）；给异常实例挂属性得 `call1` 建实例再 `PyErr::from_value`。核心层现实：`Config::default()` 的 `compaction` 是**关的**（`None`，要压得显式写 `[compaction]`）、`Config`/`CompactStats` **没实现 `Serialize`**（绑定的 `to_dict`/统计 dict 手工拼，复用 `Config::to_toml()` 保证字段一处定义）。
 - **修 TUI 的测试别用 `PIE_HOME` 环境变量隔离**（进程级，会与并行用例抢）；`/model`、`/thinking` 这类会写回配置的用例要自己给 `Config { config_file: Some(临时路径), .. }` —— 否则覆盖用户真实的 `~/.pie/config.toml`。目录隔离现在有更好的路子：`Config { storage: config::Storage::at(临时目录), .. }`（落盘都走 `storage.store(...)`，不再读 `PIE_HOME`）——存量用例仍沿用 `PIE_HOME` + `env_lock`（只迁了 `context::tests::gc_keeps_referenced_files_only` 作示范）。**env 改动一律走 `config::set_env` / `config::unset_env`**（2024 edition 起 `std::env::set_var` / `remove_var` 是 `unsafe`，那层 unsafe 收在 helper 里）。
 - **`prompts/` 里的内置正文用小写名**（`system.md` / `memory.md`）：代码是 `include_str!("../prompts/system.md")`，macOS 大小写不敏感照样编过，**Linux 上会直接编译失败**。
-- **`log` 的 sink 是进程级的**：`log::tests::installed_sink_takes_over_until_dropped` 原来断言 sink 的
-  **全部**内容 → 别的用例同时 `warn`（`shplugin` / `pyplugin` 的「坏脚本跳过」）就会随机红；
-  现在只比对本用例那几条（`[retry]` / `流式请求`）。写这类全局单槽的测试要按「自己的标记」过滤。
+- **批/扇出的 sink 与 `tracing` 的全局 subscriber 都是进程级的**：`ui::notice::tests::installed_sink_takes_over_until_dropped`
+  原来断言 sink 的**全部**内容 → 别的用例同时 `warn` 就会随机红；现在只比对本用例那几条。
+  抓 `tracing` 的用例统一走 `crate::test_trace`（全局 subscriber 只能装一次，谁先跑谁赢过）。
 - 并行跑 `cargo test` 时偶发假失败（macOS）：刚 spawn 的子进程偶尔立刻以 SIGKILL 返回（`[exit=137]`，旧版记 `-1`），表现为 `shell_*` 随机挂一条；单跑或 `--test-threads=1` 永远通过，与代码无关 → 挂了先重跑。
 - **第二类假失败：env 竞态**（2026-10-08 实测）。`config::tests::ensure_config_file_writes_defaults_once_and_keeps_existing` 调 `Config::load` 读 `OPENAI_API_KEY`，但**自己不持 `ENV_LOCK`**，而别的用例（`config::tests::env_overrides_*`）会临时把该变量设成 `sk-env` → 断言 `left: sk-469c… / right: sk-env` 随机红。`cargo test --lib ensure_config_file` 单跑必过。同款风险：凡「`Config::load()` + 断言 env 相关字段」的用例都该拿 `ENV_LOCK`。
 

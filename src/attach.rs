@@ -77,7 +77,7 @@ pub(crate) fn resolve(
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "（无 workspace）".to_string());
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "{} 里没有 {ws} 之内的历史会话：开一个新会话",
                     storage.sessions().display()
                 ));
@@ -147,7 +147,7 @@ fn open_dir(
     // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
     // 这条永远进不了 `-r`（`latest_session` 跳过有 `parent` 的）。
     if session.parent.take().is_some() {
-        crate::log::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
+        crate::notice::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
     }
     Ok(session)
 }

@@ -898,7 +898,7 @@ impl Pie {
             if let Err(e) = std::fs::create_dir_all(&brief_dir)
                 .and_then(|()| std::fs::write(&path, text.as_bytes()))
             {
-                crate::log::warn(format!("brief 快照没写下去（{}）：{e}", path.display()));
+                crate::notice::warn(format!("brief 快照没写下去（{}）：{e}", path.display()));
             } else {
                 session.log.header.brief = Some(crate::entry::BriefRef {
                     sha,
@@ -917,7 +917,7 @@ impl Pie {
                 .map(|m| m.content_text())
                 .is_some_and(|child_sys| &child_sys != parent_sys)
         {
-            crate::log::warn(
+            crate::notice::warn(
                 "Forked 子会话的 system prompt 与父不一致（前缀缓存会失效）；\
                  检查 fork 前后有没有改过配置（model/effort/tools/append_system_prompt）"
                     .to_string(),
@@ -1327,7 +1327,7 @@ impl<'a> Chat<'a> {
         let out = self.run_with(&key).await;
         // 成功**不打链尾那一行**：上一轮自己那行已经把「几 steps、花多久」说完了。
         if let Err(e) = &out {
-            crate::log::line(format!("[chat] ✗ {e}"));
+            crate::notice::line(format!("[chat] ✗ {e}"));
         }
         out
     }
@@ -2180,10 +2180,10 @@ async fn run_one(
     label: &str,
 ) -> Result<(String, usize, Vec<Message>)> {
     let len_before = session.messages.len();
-    // **要不要逐帧刷**只看这一处（`log::can_draw()`）：TUI 装了 sink → 帧走进度块；
-    // 非 TUI 但 stderr 是 tty → 帧走 `log::emit` 的 `\r\x1b[K` 就地刷新；
+    // **要不要逐帧刷**只看这一处（`ui::can_draw()`）：TUI 装了 sink → 帧走进度块；
+    // 非 TUI 但 stderr 是 tty → 帧走 `ui::notice` 的 `\r\x1b[K` 就地刷新；
     // 两者都不是（重定向到文件/管道）→ 一拍都不刷，只留收尾那一行。
-    let draw = crate::log::can_draw();
+    let draw = crate::ui::can_draw();
     // 帧是 ticker / 事件回调从**别的线程**推的 → key 拿成自己的（原来 `Live` 内部自己拷一份）
     let key = key.to_string();
     let state = Arc::new(Mutex::new(StepState::default()));
@@ -2193,7 +2193,7 @@ async fn run_one(
         .unwrap_or_else(|e| e.into_inner())
         .render(label);
     if draw {
-        crate::log::progress(&key, Some(&first));
+        crate::ui::progress(&key, Some(&first));
     }
     let started = std::time::Instant::now();
     // 思考秒数 + spinner 帧得自己刷：这一行只报“这一段想了多久”，不是整轮计时。
@@ -2212,7 +2212,7 @@ async fn run_one(
                     st.render(&lbl)
                 };
                 if draw {
-                    crate::log::progress(&key, Some(&text));
+                    crate::ui::progress(&key, Some(&text));
                 }
             }
         }))
@@ -2236,7 +2236,7 @@ async fn run_one(
                     st.render(&lbl)
                 };
                 if draw {
-                    crate::log::progress(&sub_key, Some(&text));
+                    crate::ui::progress(&sub_key, Some(&text));
                 }
             }
             Ok(())
@@ -2267,7 +2267,7 @@ async fn run_one(
                     st.render(&lbl)
                 };
                 if draw {
-                    crate::log::progress(&sub_key, Some(&text));
+                    crate::ui::progress(&sub_key, Some(&text));
                 }
             }
             Ok(())
@@ -2284,7 +2284,7 @@ async fn run_one(
         Err(e) => {
             // 当场把那行抹掉（不等收尾）：错误信息不该被半截进度行压着
             if draw {
-                crate::log::progress(&key, None);
+                crate::ui::progress(&key, None);
             }
             return Err(e);
         }
@@ -2293,16 +2293,16 @@ async fn run_one(
     let done_line = format!("✓ {label} · {turn_secs:.1}s · {used} step(s)");
     if draw {
         // 就地定格成收尾行（`\r\x1b[K…`）；TUI 里则是把那个进度块换成 `✓ …`
-        crate::log::progress(&key, Some(&done_line));
-        if !crate::log::has_ui() {
+        crate::ui::progress(&key, Some(&done_line));
+        if !crate::ui::has_ui() {
             // 非 TUI 的 tty：手写那一行得换行收尾；TUI 的块自己留着（下一轮同 key 会更新它），
             // 否则“✓ 3.4s · 11 step(s)”在 TUI 里一行都看不到
-            crate::log::progress(&key, None);
+            crate::ui::progress(&key, None);
         }
-    } else if crate::log::progress_suspended() {
+    } else if crate::ui::progress_suspended() {
         // 有人在画进度（调用方自己挂的 `suspend_progress`）：一个字都不写，别把人家那行顶歪
     } else {
-        crate::log::line(done_line);
+        crate::notice::line(done_line);
     }
     tracing::debug!(
         target: "pie::chat",
@@ -3327,41 +3327,8 @@ mod tests {
     /// 这个用例单跑绿、全量跑红。
     #[tokio::test]
     async fn chat_emits_tracing_events() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex, OnceLock};
-
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl Write for Buf {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        /// 进程级：第一个跑到这里的用例装一次，之后大家共用这块 buffer。
-        fn sink() -> Arc<Mutex<Vec<u8>>> {
-            static BUF: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-            let buf = BUF.get_or_init(|| Arc::new(Mutex::new(Vec::new()))).clone();
-            static INIT: std::sync::Once = std::sync::Once::new();
-            INIT.call_once(|| {
-                let w = buf.clone();
-                let sub = tracing_subscriber::fmt()
-                    .with_writer(move || Buf(w.clone()))
-                    .with_ansi(false)
-                    .with_target(true)
-                    .with_max_level(tracing::Level::DEBUG) // `pie::chat` 是 debug 级
-                    .finish();
-                let _ = tracing::subscriber::set_global_default(sub);
-            });
-            buf
-        }
-
-        let buf = sink();
-        buf.lock().unwrap().clear();
+        // 共享的进程级 sink（全量跑时别的用例也会打印东西 → 每次先 clear）
+        let buf = crate::test_trace::capture_clear();
 
         // 一条最小对话：tape 里已录好这一问一答
         let dir = std::env::temp_dir().join(format!("pie-trace-{}", std::process::id()));
@@ -3372,7 +3339,7 @@ mod tests {
 
         pie.chat("打个招呼").await.expect("一回合");
 
-        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let text = crate::test_trace::text(&buf);
         assert!(text.contains("回合完成"), "事件没发出来：\n{text}");
         assert!(text.contains("pie::chat"), "target 不对：\n{text}");
     }

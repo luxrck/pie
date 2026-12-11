@@ -1,21 +1,27 @@
-//! 扩展的 **UI 通道**：结构化消息（tab / 状态段）+ 需要回执的对话框（`ask`）。
+//! **前端通道**：凡是“只有界面才看得见”的东西都在这儿。
 //!
-//! 与 [`crate::log`] 的分界不是历史遗留，判据是「**没有 TUI 时它还有没有意义**」：
+//! 三个子模块，分界判据是「**没有 TUI 时它还有没有意义**」：
 //!
-//! | | `crate::log` | 本模块 |
+//! | 子模块 | 内容 | 非 TUI 时 |
 //! | --- | --- | --- |
-//! | 内容 | 一行**文本**（告警 / 进度） | **结构化**（带样式的多行、选项列表） |
-//! | 回执 | 没有（fire-and-forget） | `ask` **要等用户回答** |
-//! | 非 TUI 时 | 写 stderr（有意义：CI / 重定向都在看） | 静默丢弃 / 立刻 `Err`（没界面可画） |
+//! | 本文件 | **结构化消息**（tab / 状态段）+ 要等回执的 `ask` | 静默丢弃 / 立刻 `Err` |
+//! | [`notice`] | **叙事**：进度块 / 流式输出 / 重试（`Kind` / `Notice` / `install`） | tty 上就地刷一行，重定向一行一条 |
+//! | `quiet` / `stderr` | 后者的内部实现：挂起计数、`can_draw()`、手写 `\r\x1b[K` 渲染 | — |
 //!
-//! 所以 `warn` / `progress` 留在 `log`（它们有 stderr 形态、还要跟进度条抢那一行），
-//! 而状态段、tab、对话框在这里。`status` 原来挂在 `log::Kind::Status` 上，搬过来的理由就是
-//! 表里那一条：一次性模式**没有状态栏**，它在那儿是个永远静默的空分支。
+//! 而**一行文本的通知/诊断**（`warn` / `debug`）不在这里：那是日志，走 [`crate::notice`] → `tracing`。
 //!
 //! 一条纪律：**推，不是拉**。TUI 只读自己缓存的行，永不回调 guest 取内容（主循环 66ms
 //! 一帧，一次慢回调就是掉帧）。扩展要刷新就再 `tab_push` 一次。
 //!
 //! 唯一的例外是 `ask` —— 它天生要等，见 [`ask`]。
+
+pub mod notice;
+mod quiet;
+mod stderr;
+
+pub use notice::{progress, retry, stream};
+pub use quiet::{Suspend, suspend_progress};
+pub(crate) use quiet::{can_draw, has_ui, progress_suspended};
 
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};

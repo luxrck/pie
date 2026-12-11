@@ -213,15 +213,24 @@
   扫日志：压缩条目晚于最后一次上报也置位）。不置位的话“刚 `/compact` 完，下一句又压一次”。
 - **压缩默认关**（2026-12 改）：`Config::default().compaction = None`，配置文件里**不写 `[compaction]`
   就完全不压**（手动 `/compact` 也只回“未配置”）。要压显式写 `[compaction]`（或 `compaction = true`）。
-- TUI 期间写 stderr = 砸屏 → 一律 `log::warn`；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
+- TUI 期间写 stderr = 砸屏 → 一行文本一律 `notice::warn`（走 `tracing`，TUI 装一个只接
+  `pie::notice` 的 layer 进消息流）；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
+- **两个出口，别再搞第三个**（2026-12-11 定）：
+  - **日志**（一行一条、不可撤销、可过滤可落盘）= `tracing`，包装在 `crate::notice`：
+    `notice::warn`（`target = pie::notice`，默认级别 info）/ `notice::debug`（`pie::debug`，默认关）。
+    「默认只输出正文」的那个 subscriber 由**应用**装（`main::init_tracing` / Python 绑定 / TUI layer）。
+  - **叙事**（会就地刷新 / 会被撤销 / 是增量）= `crate::ui`：**只服务前端**，没前端就退化成 stderr
+    （`ui::progress` → 进度块；`ui::retry` → 状态栏右下角；`ui::stream` → 追加到工具行正文）。
+    判断标准：**一行不能携带着“上一步画了什么”的信息都归叙事**（`tracing` 天然没有撤回）。
 - **提示消息分四档，别往消息流里塞**（2026-12-04 整理）：消息流只放「**发生过的事**」——
   模型/工具/会话的真实结果 + 用户该知道且能行动的告警（附件上传失败、上下文超限、会话落盘失败）。
   其余四档各有去处：① 一次按键/命令没生效（`回合进行中`…）→ 右下角 **toast**；
-  ② `@` 补全降级、`/help` → **面板**；③ 工具附件契约、历史修复记账这类**诊断** → `log::debug`
-  （TUI 永不画；`PIE_DEBUG=1` + 非 TUI 才落 stderr）；④ 会话内长活的进度 → `log::progress` 的就地块。
-  `log::warn` 的正文**不再带 `[warn] ` 前缀**（那是 stderr 时代的残留），来源标记（`[扩展]` / `[wasm]`）保留。
+  ② `@` 补全降级、`/help` → **面板**；③ 工具附件契约、历史修复记账这类**诊断** → `notice::debug`
+  （默认关：`PIE_LOG=pie::debug=debug` 才能落盘/上屏；以前 TUI 下是彻底丢失的）；
+  ④ 会话内长活的进度 → `ui::progress` 的就地块。
+  通知的正文**不带 `[warn] ` 前缀**，来源标记（`[扩展]` / `[wasm]`）保留。
 - **退避重试只画在状态栏右下角**（`Activity::Retry`，`Retry 1/5 after 2.1s` 带倒计时），**不进消息流**：
-  `log::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `log::progress`，
+  `ui::retry` 带结构化信息 → `UiEvent::Retry.retry` 有值就是它；扩展的 `ui.progress` 走 `ui::progress`，
   仍在消息流里就地更新的一个块。回合失败后也**不再**往消息流贴「回车即重试」——那句话只在输入框的
   placeholder（`status::hint_text`）。
 - **`Config::memory` 默认 `false`**（2026-12-04 改，同 compaction）：不写这个键 = system prompt 的 `memory`
@@ -328,8 +337,8 @@
   每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
   实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。
   ⚠ 坑：`Store::new` 后 deadline=0 → 实例化当场 trap「interrupt」；每次进 guest 前都要 `arm()`。
-  ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui.rs`（结构化 UI 通道，
-  与 `log::install` 同形；`Notice` 只带字符串，装不下带样式的行）。App 侧 `ext_tabs` + `active_ext`，
+  ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui/mod.rs`（结构化 UI 通道，
+  与 `ui::notice::install` 同形——但叙事那条只带字符串，装不下带样式的行）。App 侧 `ext_tabs` + `active_ext`，
   `/tab` 切换、Esc 退出；**v1 不折行不滚动**（取尾部若干行），滚动留 v2。
   ⑫b **对话框 `select` / `confirm` / `input`**（= 早期口头说的 `ask_user`）：对外三个函数、对内一套
   `Ask`；`App.asks` 是**模态队列**（`parallel_tools` 默认开 → 同批两个都问是合法的，拒绝后到的

@@ -75,18 +75,18 @@ pub enum UiEvent {
     /// 状态栏的具名段已并入 `UiEvent::Ui(crate::ui::UiMsg::Status)` —— 它们走同一条出口。
     /// 进度：同 `key` 的**就地更新同一个块**（不再一行一条）。
     ///
-    /// `retry` 非空 = 这是个**退避重试**（见 `crate::log::retry`）：不进消息流，
+    /// `retry` 非空 = 这是个**退避重试**（见 `crate::ui::retry`）：不进消息流，
     /// 改用状态栏右下角那块画 `Retry 1/5 after 2.1s`（带倒计时）。
     Retry {
         key: String,
         text: String,
-        retry: Option<crate::log::Retry>,
+        retry: Option<crate::ui::notice::Retry>,
     },
     /// 这串进度（`key`）结束了：把那个块 / 状态栏那格撤掉
     RetryDone {
         key: String,
     },
-    /// **流式输出**（`crate::log::stream`）：把 `chunk` 追加到那条**正在跑**的工具行正文里。
+    /// **流式输出**（`crate::ui::stream`）：把 `chunk` 追加到那条**正在跑**的工具行正文里。
     /// `key` = 工具名（与 `Cell::finish_tool` 同一个匹配口径）。
     ToolStream {
         key: String,
@@ -212,7 +212,7 @@ pub struct App {
     theme_warning: Option<String>,
     snapshot: Snapshot,
     activity: Activity,
-    /// 当前在状态栏右下角的那次重试属于**哪个流程**（`log::retry` 的 `key`）：
+    /// 当前在状态栏右下角的那次重试属于**哪个流程**（`ui::retry` 的 `key`）：
     /// 两条流程并行时，别人的 `RetryDone` 不该把这一格撤掉。
     retry_key: Option<String>,
     /// 思考起点（首个 reasoning 增量时记）
@@ -529,29 +529,29 @@ impl App {
         terminal: &mut ratatui::DefaultTerminal,
         mut rx: UnboundedReceiver<UiEvent>,
     ) -> std::io::Result<Option<String>> {
-        // 回合中途的告警走消息流：raw mode + alternate screen 下直接写 stderr 会把字符
-        // 按在当前光标处，而 ratatui 只重写变化的单元格 → 砸坏的行再也不会被修复。
-        let log_guard = {
+        // 叙事（进度块 / 流式输出 / 重试）进消息流：raw mode + alternate screen 下直接写 stderr
+        // 会把字符按在当前光标处，而 ratatui 只重写变化的单元格 → 砸坏的行再也不会被修复。
+        let notice_guard = {
             let tx = self.tx.clone();
-            crate::log::install(move |notice| {
+            crate::ui::notice::install(move |notice| {
                 let event = match notice.kind {
-                    crate::log::Kind::Progress => UiEvent::Retry {
+                    crate::ui::notice::Kind::Progress => UiEvent::Retry {
                         key: notice.key,
                         text: notice.text,
                         retry: notice.retry,
                     },
-                    crate::log::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
-                    crate::log::Kind::Stream => UiEvent::ToolStream {
+                    crate::ui::notice::Kind::ProgressDone => UiEvent::RetryDone { key: notice.key },
+                    crate::ui::notice::Kind::Stream => UiEvent::ToolStream {
                         key: notice.key,
                         chunk: notice.text,
                     },
-                    crate::log::Kind::Warn => UiEvent::Notice(notice.text),
-                    // 诊断级：`emit` 已经拦掉了（装了出口就永不落地），这里只是穷尽分支
-                    crate::log::Kind::Debug => return false,
                 };
                 tx.send(event).is_ok()
             })
         };
+        // 一行文本的通知/诊断走 `tracing`（`crate::notice`）：装一个只接 `pie::notice` 的
+        // layer 把它们变成消息流一行（TUI 不往 stderr 写一个字）。
+        let _log_guard = crate::tui::notice::install(self.tx.clone());
         // 扩展的 UI（tab / 状态段 / 对话框）：第二条出口（结构化消息，见 `crate::ui`）。
         let ui_tx = self.tx.clone();
         let _ui_guard = crate::ui::install(move |msg| ui_tx.send(UiEvent::Ui(msg)).is_ok());
@@ -562,7 +562,7 @@ impl App {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 出口装好后才敢提（`Config.theme` 认不出来时的退路告警）
         if let Some(text) = self.theme_warning.take() {
-            crate::log::warn(text);
+            crate::notice::warn(text);
         }
         // 启动不再往消息流里推一行键位提示：底栏已经在显示键位、`/help` 有完整命令表，
         // 那一行只会在每次开新会话时把历史区顶掉一行。
@@ -650,7 +650,10 @@ impl App {
             }
         }
         let warning = self.shutdown().await;
-        drop(log_guard); // 出口卸下：之后再写的告警回到 stderr
+        // 叙事出口卸下：之后再发进度/流式就回到 stderr。
+        // `log_guard`（tracing subscriber）卸不掉 —— 靠 `LineWriter` 的“频道关了写 stderr”兑底，
+        // 收尾阶段那些告警一样看得到。
+        drop(notice_guard);
         Ok(warning)
     }
 
@@ -2430,7 +2433,7 @@ impl App {
         }
         if arg.is_empty() {
             if self.tabs.is_empty() {
-                crate::log::warn(
+                crate::notice::warn(
                     "现在没有 tab（`/tab <agent-id>` 开一个；扩展可以 `ui.tab-open`）",
                 );
                 return;
@@ -2443,7 +2446,7 @@ impl App {
                     None => (*k).to_string(),
                 })
                 .collect();
-            crate::log::warn(format!("/tab：{}", list.join(" · ")));
+            crate::notice::warn(format!("/tab：{}", list.join(" · ")));
             return;
         }
         // ① 已经开着？完整 key → label → 最后一段
@@ -2470,11 +2473,11 @@ impl App {
                     self.open_agent_tab(r.display(), r.dir.clone());
                 }
             }
-            Ok(refs) => crate::log::warn(format!(
+            Ok(refs) => crate::notice::warn(format!(
                 "/tab：`{arg}` 命中 {} 个 agent，写清楚一个（`/info {arg}` 看列表）",
                 refs.len()
             )),
-            Err(e) => crate::log::warn(format!("/tab：{e}")),
+            Err(e) => crate::notice::warn(format!("/tab：{e}")),
         }
     }
 
@@ -2938,7 +2941,7 @@ impl App {
     ///
     /// 倒计时靠 `Activity::Retry` 里的 `since` + `delay` 算（`activity_line` 每帧重算），
     /// 所以这里只记一笔，不必每帧送来。
-    fn show_retry(&mut self, key: &str, info: crate::log::Retry) {
+    fn show_retry(&mut self, key: &str, info: crate::ui::notice::Retry) {
         self.activity = Activity::Retry {
             since: Instant::now(),
             attempt: info.attempt,
@@ -3362,7 +3365,9 @@ async fn run_foreground(cmd: &str) -> Result<i32, String> {
         // 交不出前台组（stdin 不是控制终端 / 没有 tty）：命令**照样跑完了**、输出也在屏幕上，
         // 只是 Ctrl-C / 窗口变化不会派发到它 —— 提醒一句，别把它错报成“命令失败”。
         if !ok {
-            crate::log::warn("终端没能交给子进程（tcsetpgrp 失败）：Ctrl-C / 窗口变化不会送到它");
+            crate::notice::warn(
+                "终端没能交给子进程（tcsetpgrp 失败）：Ctrl-C / 窗口变化不会送到它",
+            );
         }
         match waited {
             Ok(status) => Ok(crate::tools::exit_code(&status)),
@@ -4614,7 +4619,7 @@ mod tests {
         let retry = |attempt: u32, n: usize| UiEvent::Retry {
             key: "流式请求".into(),
             text: format!("[retry] 流式请求失败（boom），2.1s 后第 {attempt}/{n} 次重试"),
-            retry: Some(crate::log::Retry {
+            retry: Some(crate::ui::notice::Retry {
                 attempt,
                 total: n as u32,
                 delay: 2.1,
@@ -4664,7 +4669,7 @@ mod tests {
         app.on_turn_event(UiEvent::Retry {
             key: "流式请求".into(),
             text: "[retry] …".into(),
-            retry: Some(crate::log::Retry {
+            retry: Some(crate::ui::notice::Retry {
                 attempt: 1,
                 total: 5,
                 delay: 2.1,
@@ -4688,7 +4693,7 @@ mod tests {
         app.on_turn_event(UiEvent::Retry {
             key: "余额查询".into(),
             text: "[retry] 余额查询失败（boom），1.0s 后第 1/5 次重试".into(),
-            retry: Some(crate::log::Retry {
+            retry: Some(crate::ui::notice::Retry {
                 attempt: 1,
                 total: 5,
                 delay: 1.0,

@@ -1,4 +1,4 @@
-//! **非 TUI 那一半渲染**：没人装 sink 时，一条告警落到 stderr 上该长什么样。
+//! **非 TUI 那一半渲染**：没人装 sink 时，一条叙事消息落到 stderr 上该长什么样。
 //!
 //! 三件事：
 //! - 重定向时**一行一条**（不塞 `\r`）；tty 上同一个 `key` 的进度**就地刷新一行**；
@@ -10,7 +10,7 @@
 use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, OnceLock};
 
-use super::bus::{Kind, Notice};
+use super::notice::{Kind, Notice};
 
 /// stderr 是不是 tty —— 决定能不能“就地刷新一行”。
 pub(super) fn is_tty() -> bool {
@@ -58,7 +58,7 @@ fn styled(text: &str) -> String {
     out
 }
 
-/// 把一条告警写到 stderr（`emit` 的最后一步：**没有 sink** 才会走到这儿）。
+/// 把一条叙事消息写到 stderr（`emit` 的最后一步：**没有 sink** 才会走到这儿）。
 pub(super) fn write(notice: &Notice) {
     // 重定向到文件/管道：一行一条，绝不塞 `\r`（那是给终端看的）
     if !is_tty() {
@@ -77,19 +77,6 @@ pub(super) fn write(notice: &Notice) {
                 *open = Some((notice.key.clone(), text.clone()));
             }
         }
-        // 告警要占一行：先把还没收尾的进度行擦掉，别让它俩叠在同一行
-        Kind::Warn => {
-            if open.take().is_some() {
-                let _ = write!(err, "\r\x1b[K");
-            }
-            let _ = writeln!(err, "{text}");
-        }
-        // 这两个档在 `emit` 里就被拦掉了（`Debug` 只走 PIE_DEBUG、`Stream` 只要 TUI）；
-        // 留着分支是为了 `match` 穷尽，真走到这里也按一行写/丢掉处理。
-        Kind::Debug => {
-            let _ = writeln!(err, "{text}");
-        }
-        Kind::Stream => {}
         // 收尾：把刚才那一帧换行定格（`None` 不带文字，所以「带结论收尾」= 先发一帧 `Some`）
         Kind::ProgressDone => {
             if open.as_ref().map(|(k, _)| k.as_str()) == Some(notice.key.as_str()) {
@@ -101,6 +88,8 @@ pub(super) fn write(notice: &Notice) {
                 *open = None;
             }
         }
+        // 流式输出在非 TUI 形态一律丢掉（`emit` 里已拦，这里只是穷尽分支）
+        Kind::Stream => {}
     }
     let _ = err.flush();
 }

@@ -605,7 +605,7 @@ pub fn maybe_compact_tracked(
         );
     }
     if stats.tools > 0 || stats.turns > 0 {
-        crate::log::warn(format!(
+        crate::notice::warn(format!(
             "[context] 水位 {} 超软阈值 {} → 压缩（tools={}, turns={}）",
             tokens,
             config.soft_limit(),

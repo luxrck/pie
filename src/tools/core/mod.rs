@@ -125,7 +125,7 @@ pub(crate) fn take_timeout_param(args: &mut Value) -> Option<i64> {
         _ => None,
     };
     if secs.is_none() {
-        crate::log::warn(format!(
+        crate::notice::warn(format!(
             "`timeout_seconds` 不是整数秒（{value}），按缺省处理"
         ));
     }
@@ -423,7 +423,7 @@ impl Reply {
         let mut headers = Header::new();
         for (key, value) in self.meta {
             if RESERVED_META.contains(&key.as_str()) {
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "{}: meta 里的 `{key}` 是宿主保留键，已忽略",
                     if ctx.name.is_empty() {
                         "tool"
@@ -1111,7 +1111,7 @@ fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args:
     {
         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if WARNED.set(()).is_ok() {
-            crate::log::warn(format!(
+            crate::notice::warn(format!(
                 "{name}: `[tools.{name}] _timeout` / `_timeout_seconds` 不再生效 ——\
                  超时现在是公开参数，写 `timeout_seconds = N`"
             ));
@@ -1285,7 +1285,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         // 否则 `"core,board"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
         if token == "core" || token == "builtin" {
             if token == "builtin" {
-                crate::log::warn(
+                crate::notice::warn(
                     "[tools] `--tools \"builtin\"` 已改名为 `\"core\"`（这次仍按 core 处理；请改配置）",
                 );
             }
@@ -1318,7 +1318,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明组被忽略。
     if all_core || all_hub {
         if !allow_cmds.is_empty() {
-            crate::log::warn(
+            crate::notice::warn(
                 "[tools] `core`/`hub` 与 shell 子命令白名单同时给了：以白名单为准，组被忽略",
             );
         } else {

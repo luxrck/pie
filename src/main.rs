@@ -212,40 +212,57 @@ fn main() {
     std::process::exit(code);
 }
 
-/// `PIE_LOG=pie::spawn=debug pie …`：把库里的 `tracing` 事件打到 stderr。
+/// 装 `tracing` 的出口（**只在非 TUI 形态**）：文本通知/诊断都走这儿。
 ///
 /// 三条约定：
-///   1. **不设 `PIE_LOG` 就什么都不装**（默认零输出、零开销）；
-///   2. **TUI 形态下不装**：那是 raw mode + alternate screen，往 stderr 写字节会砸坏屏幕
-///      （要调试 TUI 就用 `--no-tui` 的一次性形态跑同一条任务）；
+///   1. **不设 `PIE_LOG` 也装**：默认只放 `pie::notice`（info），并且**只要那行正文**
+///      （不带 target / 级别 / 时间戳）—— 与以前 `eprintln!` 的逐字一样；
+///   2. **TUI 形态下不装**：那是 raw mode + alternate screen，往 stderr 写字节会砸坏屏幕；
+///      TUI 自己装一个只接 `pie::notice` 的 layer（`crate::tui::notice`）；
 ///   3. 库只发事件，装 subscriber 是应用的事（`pie` 作为库被别的程序用时同理）。
 fn init_tracing(cli: &Cli) {
-    let Ok(spec) = std::env::var("PIE_LOG") else {
-        return;
-    };
-    if spec.trim().is_empty() {
-        return;
-    }
     // 交互式 TUI 会把 stderr 当画布用 → 不装。判据与 `run()` 里进 TUI 的那条一致
     // （没有任务 + 没有维护类子命令 + stdin 是 tty）。
     let tui = cli.task.is_empty()
         && cli.command.is_none()
         && !cli.models
         && std::io::stdin().is_terminal();
+    let spec = std::env::var("PIE_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     if tui {
-        eprintln!("[pie] TUI 形态下不装 PIE_LOG 的 subscriber（要调试就用 --task/-p）");
+        if spec.is_some() {
+            eprintln!("[pie] TUI 形态下不装 PIE_LOG 的 subscriber（要调试就用 --task/-p）");
+        }
         return;
     }
-    let filter = tracing_subscriber::EnvFilter::try_new(spec.trim())
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let builder = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         // 重定向到文件时别塞 ANSI（默认是“总是带上”）
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_target(true)
-        .compact()
-        .try_init();
+        .with_ansi(std::io::stderr().is_terminal());
+    let _ = match spec {
+        // 用户显式给了 spec：照它过（通知那句由 `env_filter_spec` 拼好），带 target / 级别
+        Some(spec) => {
+            let filter =
+                tracing_subscriber::EnvFilter::new(pie::notice::env_filter_spec(Some(&spec)));
+            builder
+                .with_env_filter(filter)
+                .with_target(true)
+                .compact()
+                .try_init()
+        }
+        // 默认：只要 `pie::notice`，而且只输出那行正文
+        None => {
+            let filter = tracing_subscriber::EnvFilter::new(pie::notice::env_filter_spec(None));
+            builder
+                .with_env_filter(filter)
+                .without_time()
+                .with_level(false)
+                .with_target(false)
+                .with_ansi(false)
+                .try_init()
+        }
+    };
 }
 
 /// 常驻循环的下一步：拿到新消息就用它，**没有就清空**。
@@ -1094,7 +1111,7 @@ fn open_session(
                     cwd.as_deref(),
                     workspace.as_deref(),
                 ) {
-                    pie::log::warn(format!(
+                    pie::notice::warn(format!(
                         "{} 里没有历史，用了 {} 的",
                         sessions.display(),
                         other.join("sessions").display()
@@ -1109,7 +1126,7 @@ fn open_session(
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
-            None => pie::log::warn(match (&cwd, &workspace) {
+            None => pie::notice::warn(match (&cwd, &workspace) {
                 (Some(c), Some(w)) => format!(
                     "{} 里没有 {c}（或项目根 {w} 之内）的历史会话：开一个新会话（要接别处的旧会话用 `-s`）",
                     sessions.display()
@@ -1143,7 +1160,7 @@ fn open_session(
             Some(dir) => {
                 let root = config.storage.root.clone();
                 if dir.parent().and_then(|p| p.parent()) != Some(root.as_path()) {
-                    pie::log::warn(format!(
+                    pie::notice::warn(format!(
                         "会话 {raw} 不在作用域根（{}）里，用了 {}",
                         root.display(),
                         dir.display()
@@ -1170,7 +1187,7 @@ fn open_session(
     // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
     // 这条永远进不了 `-r`（`latest_session` 跳过有 `parent` 的）。
     if session.parent.take().is_some() {
-        pie::log::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
+        pie::notice::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
     }
     Ok(session)
 }

@@ -39,6 +39,8 @@ wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 # 它要一个真的 Python/IPython 环境（`pie setup` 建 `envs/base`），运行时缺了就报错，不影响编译。
 # TUI 及其一切实现依赖（绑定**绝不**开这个 feature）
 tui = [
+    # TUI 自己装一个只接 `pie::notice` 的 tracing layer（消息流那一行）
+    "dep:tracing-subscriber",
     "dep:ratatui",
     "dep:crossterm",
     "dep:ratatui-textarea",

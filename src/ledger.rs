@@ -67,7 +67,7 @@ impl Ledger {
             }
             // 容错：崩溃可能留下半截末行；单行坏只丢那一行，不让整份数据集打不开
             let Ok(row) = serde_json::from_str::<Value>(line) else {
-                crate::log::warn(format!(
+                crate::notice::warn(format!(
                     "{} 第 {} 行不是合法 JSON，已跳过",
                     ledger.path.display(),
                     n + 1
@@ -177,7 +177,7 @@ impl Ledger {
     /// 写进视图 + 记进待落盘队列。
     fn apply(&mut self, row: Value) {
         let Ok(key) = self.key_of(&row) else {
-            crate::log::warn(format!("跳过一个缺主键 `{}` 的行：{row}", self.key));
+            crate::notice::warn(format!("跳过一个缺主键 `{}` 的行：{row}", self.key));
             return;
         };
         match self.index.get(&key) {

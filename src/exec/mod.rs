@@ -171,13 +171,13 @@ impl Tool for Exec {
                 match value.get("event").and_then(serde_json::Value::as_str) {
                     Some("progress") => {
                         if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
-                            crate::log::progress(&key, Some(text));
+                            crate::ui::progress(&key, Some(text));
                         }
                     }
                     Some("stream") => {
                         if let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
                         {
-                            crate::log::stream(&key, chunk);
+                            crate::ui::stream(&key, chunk);
                         }
                     }
                     _ => {}
@@ -209,7 +209,7 @@ impl Tool for Exec {
                 }
             };
             // 一次调用结束时把「进度块」撤掉（`progress()` 报的那行是**临时**的）。
-            crate::log::progress(&key, None);
+            crate::ui::progress(&key, None);
             return outcome;
         }
         Err(ToolError(
@@ -240,7 +240,7 @@ fn format_reply(
             },
         ) {
             Ok(path) => figures.push(path.display().to_string()),
-            Err(e) => crate::log::warn(format!("exec 图副本写入失败: {e}")),
+            Err(e) => crate::notice::warn(format!("exec 图副本写入失败: {e}")),
         }
     }
     let reply_errored = reply.error.is_some();

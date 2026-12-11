@@ -1197,7 +1197,7 @@ impl LlmClient {
             }
         };
         // 这串重试结束了（成功或放弃）：让界面把那个进度块撤掉（没重试过就是空操作）
-        crate::log::progress(what, None);
+        crate::ui::progress(what, None);
         result
     }
 
@@ -1419,9 +1419,9 @@ impl LlmClient {
         let delay = retry_delay(self.max_retry_delay, e.retry_after());
         // 退避重试：**结构化**交出去（第几次 / 共几次 / 等多久），TUI 侧把它显示在状态栏
         // 右下角（`Retry 1/5 after 2.1s`，带倒计时），不进消息流。
-        crate::log::retry(
+        crate::ui::retry(
             what,
-            crate::log::Retry {
+            crate::ui::notice::Retry {
                 attempt,
                 total: self.max_retries,
                 delay,

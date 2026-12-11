@@ -357,16 +357,15 @@ fn list_sessions(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
 
 /// 挂起**进度类**输出（`progress` / 收尾行）：`with suspend_progress(): …` 或手动 `close()`。
 ///
-/// 进程级、**计数**（可嵌套）：期间所有会话的进度都不写 stderr / TUI；`pie.log` 的告警
-/// （`Kind::Warn`）照旧穿透。`Batch` 内部用的就是同一个计数 —— 所以「我自己画活条」时
-/// 挂上它，屏幕就只剩你那一条。
+/// 进程级、**计数**（可嵌套）：期间所有会话的进度与逐回合收尾行都不写；一行通知
+/// （`pie::notice`，走 `tracing`）照旧穿透。所以「我自己画活条」时挂上它，屏幕就只剩你那一条。
 ///
 /// 典型用法（odata `build` 的 Ticker）：``with pie.suspend_progress(): t.start()``，
 /// 或在活条的生命周期里持着这个对象。
 #[pyclass(name = "Suspend")]
 pub struct PySuspend {
     /// `Drop` 即恢复；`close()` / 退出 `with` 会把它 take 走（幂等）
-    inner: Option<pie::log::Suspend>,
+    inner: Option<pie::ui::Suspend>,
 }
 
 #[pymethods]
@@ -394,8 +393,45 @@ impl PySuspend {
 #[pyfunction]
 fn suspend_progress() -> PySuspend {
     PySuspend {
-        inner: Some(pie::log::suspend_progress()),
+        inner: Some(pie::ui::suspend_progress()),
     }
+}
+
+/// 把库里的一行通知（`pie::notice`，走 `tracing`）打到 stderr —— **进程内只装一次**。
+///
+/// 库本身不装 subscriber（当库用的人自己定去哪）；Python 用户默认想看得到
+/// `[retry] …` / `✓ 3 轮 · 8 steps` 这种过程行，所以绑定这边装一个跟 CLI 同款的：
+/// 只要 `pie::notice`，并且只输出那行正文（不带 target / 级别 / 时间戳）。
+///
+/// 装了 `PIE_LOG` 就以它为准（诊断 `pie::debug` 也就能出来了）。
+fn init_tracing() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let builder = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false);
+        let _ = match std::env::var("PIE_LOG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            // 用户显式给了 spec：照它过（通知那句由 `env_filter_spec` 拼好）
+            Some(spec) => {
+                let filter =
+                    tracing_subscriber::EnvFilter::new(pie::notice::env_filter_spec(Some(&spec)));
+                builder.with_env_filter(filter).with_target(true).try_init()
+            }
+            None => {
+                let filter = tracing_subscriber::EnvFilter::new(pie::notice::env_filter_spec(None));
+                builder
+                    .with_env_filter(filter)
+                    .without_time()
+                    .with_level(false)
+                    .with_target(false)
+                    .try_init()
+            }
+        };
+    });
 }
 
 #[pyfunction]
@@ -406,6 +442,8 @@ fn version() -> &'static str {
 #[pymodule]
 fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+    // 先装日志出口，`import pie` 之后的每一行通知就有地方去了
+    init_tracing();
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(suspend_progress, m)?)?;
     m.add_class::<PySuspend>()?;
