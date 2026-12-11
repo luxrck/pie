@@ -471,7 +471,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 | | 走什么 | 例子 | 没前端时 |
 | --- | --- | --- | --- |
 | **一行文本**（通知/诊断）| `tracing`，包装在 `crate::notice` | `notice::warn`（`pie::notice`，info）/ `notice::debug`（`pie::debug`，默认关） | 应用装的 subscriber 决定（CLI → stderr，TUI → 消息流，不装 → 什么都不出） |
-| **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` → 同一个 sink 上的 `UiMsg::Notice` | 没装 sink 就丢掉（CLI / TUI 自己装） |
+| **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` → 同一个 sink 上的 `ui::Msg::Notice` | 没装 sink 就丢掉（CLI / TUI 自己装） |
 
 - **`Chat` 一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
   轮次 / 耗时 / 步数在 `ChatOutcome`（`texts` / `steps`），要看“现在在干什么”就订阅事件

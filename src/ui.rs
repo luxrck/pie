@@ -78,7 +78,7 @@ pub enum AskAnswer {
 
 /// 一次「问用户」的**内容**（纯数据，可以 clone 可以比较）。
 ///
-/// 不掺任何 wasm 概念：将来 RPC 前端拿到的也是这一份。回执通道在 [`UiMsg::Ask`] 那侧。
+/// 不掺任何 wasm 概念：将来 RPC 前端拿到的也是这一份。回执通道在 [`Msg::Ask`] 那侧。
 pub struct Ask {
     /// 谁在问（扩展名）：显示在标题上，让用户知道是哪个东西在弹窗。
     pub owner: String,
@@ -92,11 +92,12 @@ pub struct Ask {
     pub secret: bool,
 }
 
-/// 发给前端的一条 UI 消息（四个子域：tab / 状态段 / 提问 / 叙事帧）。
+/// 发给前端的一条消息（四个子域：tab / 状态段 / 提问 / 叙事帧）。
 ///
+/// 名字就叫 `Msg` —— 模块名已经是 `ui`，再叫 `UiMsg` 只是把 “UI” 说两遍。
 /// tab 的 `key` 见 [`tab_key`]，状态段的见 [`status_key`]。
 /// 没有 `Clone` / `PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**。
-pub enum UiMsg {
+pub enum Msg {
     /// 对某个扩展 tab 做一件事（`key` 见 [`tab_key`]）。
     Tab { key: String, op: TabOp },
     /// 状态栏的具名段：`None` = 摘掉那一段。
@@ -108,7 +109,7 @@ pub enum UiMsg {
     Notice(Notice),
 }
 
-/// 对扩展 tab 的**一个动作**（`key` 在 [`UiMsg::Tab`] 那层，不在这里重复）。
+/// 对扩展 tab 的**一个动作**（`key` 在 [`Msg::Tab`] 那层，不在这里重复）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabOp {
     /// 打开（或只更新 label，内容等 [`TabOp::Push`]）。
@@ -135,7 +136,7 @@ pub fn status_key(owner: &str, id: &str) -> String {
     format!("{owner}:{id}")
 }
 
-type Sink = Box<dyn Fn(UiMsg) + Send>;
+type Sink = Box<dyn Fn(Msg) + Send>;
 
 fn slot() -> &'static Mutex<Option<Sink>> {
     static SLOT: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
@@ -148,8 +149,8 @@ fn slot_lock() -> MutexGuard<'static, Option<Sink>> {
 
 /// 安装**唯一**的前端出口（TUI / CLI 各自装一个）；`Guard` drop 时卸载。
 ///
-/// 结构化消息与叙事帧走同一条路：前端只需判 `UiMsg::Notice(_)` 并挑要画的那几档。
-pub fn install(sink: impl Fn(UiMsg) + Send + 'static) -> Guard {
+/// 结构化消息与叙事帧走同一条路：前端只需判 `Msg::Notice(_)` 并挑要画的那几档。
+pub fn install(sink: impl Fn(Msg) + Send + 'static) -> Guard {
     *slot_lock() = Some(Box::new(sink));
     Guard
 }
@@ -166,7 +167,7 @@ impl Drop for Guard {
 /// 发一条消息。返回 `false` = 没人接（一次性模式 / 界面已经退出）。
 ///
 /// 没人接就丢掉：库不替调用方决定“在终端上画一行”（CLI 自己装 sink 画，SDK 什么都不画）。
-pub fn send(msg: UiMsg) -> bool {
+pub fn send(msg: Msg) -> bool {
     match slot_lock().as_ref() {
         Some(sink) => {
             sink(msg);
@@ -191,7 +192,7 @@ const ASK_SLICE: Duration = Duration::from_millis(100);
 /// deadline 回调靠它判断「这段等待不该计入硬超时」。见 `src/wasm.rs`。
 pub fn ask(req: Ask, cancel: Option<&crate::cancel::Cancel>) -> Result<String, AskError> {
     let (tx, rx) = std::sync::mpsc::channel::<AskAnswer>();
-    if !send(UiMsg::Ask {
+    if !send(Msg::Ask {
         ask: req,
         reply: tx,
     }) {
@@ -273,7 +274,7 @@ pub struct Retry {
 /// `Some(text)` = 这一串现在到哪了；`None` = **这串结束了**（撤块）。两个语义一个函数 ——
 /// 它们本来就是同一个块的开与关。
 pub fn progress(key: &str, text: Option<&str>) {
-    send(UiMsg::Notice(Notice::Progress {
+    send(Msg::Notice(Notice::Progress {
         key: key.to_string(),
         text: text.map(str::to_string),
         retry: None,
@@ -282,7 +283,7 @@ pub fn progress(key: &str, text: Option<&str>) {
 
 /// 一次**退避重试**的进度：与 [`progress`] 同一条路，但带上了结构化信息（[`Retry`]）。
 pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
-    send(UiMsg::Notice(Notice::Progress {
+    send(Msg::Notice(Notice::Progress {
         key: key.to_string(),
         text: Some(msg.into()),
         retry: Some(info),
@@ -291,7 +292,7 @@ pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
 
 /// **流式输出**（`exec` 打印的东西 / `bash` 跑到一半的输出）：`key` = 哪个工具（就是工具名）。
 pub fn stream(key: &str, chunk: impl Into<String>) {
-    send(UiMsg::Notice(Notice::Stream {
+    send(Msg::Notice(Notice::Stream {
         key: key.to_string(),
         chunk: chunk.into(),
     }));
@@ -328,13 +329,13 @@ mod tests {
         });
 
         let board = tab_key("ext", "board");
-        assert!(send(UiMsg::Tab {
+        assert!(send(Msg::Tab {
             key: board.clone(),
             op: TabOp::Open {
                 label: "B".to_string()
             },
         }));
-        assert!(send(UiMsg::Tab {
+        assert!(send(Msg::Tab {
             key: board.clone(),
             op: TabOp::Close,
         }));
@@ -343,13 +344,13 @@ mod tests {
             assert_eq!(got.len(), 2, "两条都该到");
             assert!(matches!(
                 &got[0],
-                UiMsg::Tab { key, op: TabOp::Open { label } } if *key == board && label == "B"
+                Msg::Tab { key, op: TabOp::Open { label } } if *key == board && label == "B"
             ));
         }
 
         drop(guard);
         assert!(
-            !send(UiMsg::Tab {
+            !send(Msg::Tab {
                 key: board,
                 op: TabOp::Close
             }),
@@ -368,17 +369,17 @@ mod tests {
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
         });
         let key = status_key("ext", "todo");
-        send(UiMsg::Status {
+        send(Msg::Status {
             key: key.clone(),
             text: Some("3/8".to_string()),
         });
-        send(UiMsg::Status { key, text: None });
+        send(Msg::Status { key, text: None });
         let got = got.lock().unwrap();
         assert!(matches!(
             &got[0],
-            UiMsg::Status { text: Some(t), .. } if t == "3/8"
+            Msg::Status { text: Some(t), .. } if t == "3/8"
         ));
-        assert!(matches!(&got[1], UiMsg::Status { text: None, .. }));
+        assert!(matches!(&got[1], Msg::Status { text: None, .. }));
         drop(guard);
     }
 
@@ -398,7 +399,7 @@ mod tests {
     fn ask_returns_the_answer_or_the_reason() {
         let _serial = serial();
         let guard = install(|msg| {
-            if let UiMsg::Ask { reply, .. } = msg {
+            if let Msg::Ask { reply, .. } = msg {
                 // 假装用户选了第二项
                 let _ = reply.send(AskAnswer::Value("b".to_string()));
             }
@@ -420,7 +421,7 @@ mod tests {
         drop(guard);
 
         let guard = install(|msg| {
-            if let UiMsg::Ask { reply, .. } = msg {
+            if let Msg::Ask { reply, .. } = msg {
                 let _ = reply.send(AskAnswer::Cancelled);
             }
         });
@@ -452,7 +453,7 @@ mod tests {
         let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
         let sink_seen = seen.clone();
         let guard = install(move |msg| {
-            if let UiMsg::Notice(notice) = msg {
+            if let Msg::Notice(notice) = msg {
                 let line = match notice {
                     Notice::Progress { key, text, retry } => {
                         format!("progress/{key}:{text:?}/retry={}", retry.is_some())

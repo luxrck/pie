@@ -338,7 +338,7 @@
   实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。
   ⚠ 坑：`Store::new` 后 deadline=0 → 实例化当场 trap「interrupt」；每次进 guest 前都要 `arm()`。
   ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui.rs` 的结构化消息那一半（`install`），
-  —— 只有**一个**出口 `ui::install`（叙事帧是同一个 sink 上的 `UiMsg::Notice`），但 tab 行带样式档，装不下纯字符串。App 侧 `ext_tabs` + `active_ext`，
+  —— 只有**一个**出口 `ui::install`（叙事帧是同一个 sink 上的 `ui::Msg::Notice`），但 tab 行带样式档，装不下纯字符串。App 侧 `ext_tabs` + `active_ext`，
   `/tab` 切换、Esc 退出；**v1 不折行不滚动**（取尾部若干行），滚动留 v2。
   ⑫b **对话框 `select` / `confirm` / `input`**（= 早期口头说的 `ask_user`）：对外三个函数、对内一套
   `Ask`；`App.asks` 是**模态队列**（`parallel_tools` 默认开 → 同批两个都问是合法的，拒绝后到的

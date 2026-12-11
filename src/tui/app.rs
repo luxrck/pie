@@ -71,8 +71,8 @@ pub enum UiEvent {
     /// 进程级通知（压缩 / 图片…，见 `crate::notice`）：**不能写 stderr**，进消息流
     Notice(String),
     /// 扩展的 UI 消息（`ui.*`，见 `crate::ui`）：tab / 状态段 / 对话框。
-    Ui(crate::ui::UiMsg),
-    /// 状态栏的具名段已并入 `UiEvent::Ui(crate::ui::UiMsg::Status)` —— 它们走同一条出口。
+    Ui(crate::ui::Msg),
+    /// 状态栏的具名段已并入 `UiEvent::Ui(crate::ui::Msg::Status)` —— 它们走同一条出口。
     /// 进度：同 `key` 的**就地更新同一个块**（不再一行一条）。
     ///
     /// `retry` 非空 = 这是个**退避重试**（见 `crate::ui::retry`）：不进消息流，
@@ -539,13 +539,13 @@ impl App {
             let tx = self.tx.clone();
             crate::ui::install(move |msg| {
                 let event = match msg {
-                    crate::ui::UiMsg::Notice(crate::ui::Notice::Progress { key, text, retry }) => {
+                    crate::ui::Msg::Notice(crate::ui::Notice::Progress { key, text, retry }) => {
                         match text {
                             Some(text) => UiEvent::Retry { key, text, retry },
                             None => UiEvent::RetryDone { key },
                         }
                     }
-                    crate::ui::UiMsg::Notice(crate::ui::Notice::Stream { key, chunk }) => {
+                    crate::ui::Msg::Notice(crate::ui::Notice::Stream { key, chunk }) => {
                         UiEvent::ToolStream { key, chunk }
                     }
                     other => UiEvent::Ui(other),
@@ -2360,10 +2360,10 @@ impl App {
     ///
     /// **只改缓存**：真正排版在 `render` 里做（App 每帧从自己这份缓存画，永不回调 guest）。
     /// 唯一的例外是 `Ask`：它要等用户回答，所以进**模态队列**（一次只显示一个）。
-    fn on_ui(&mut self, msg: crate::ui::UiMsg) {
-        use crate::ui::{TabOp, UiMsg};
+    fn on_ui(&mut self, msg: crate::ui::Msg) {
+        use crate::ui::{Msg, TabOp};
         match msg {
-            UiMsg::Tab { key, op } => match op {
+            Msg::Tab { key, op } => match op {
                 crate::ui::TabOp::Open { label } => match self.tabs.get_mut(&key) {
                     // 已存在：只换 label（内容等 `Push`）
                     Some(tab) => tab.set_label(label),
@@ -2387,7 +2387,7 @@ impl App {
                     }
                 }
             },
-            UiMsg::Status { key, text } => match text {
+            Msg::Status { key, text } => match text {
                 None => {
                     self.status_extra.remove(&key);
                 }
@@ -2397,11 +2397,11 @@ impl App {
             },
             // 叙事帧在装 sink 那一步就分流成 `Retry` / `ToolStream` 了，走不到这里；
             // 真走到了（未来某个前端直接塞）也不该当结构化消息处理。
-            UiMsg::Notice(_) => {}
+            Msg::Notice(_) => {}
             // 模态队列：**不拒绝**后到的（并行批次里两个工具都问是合法的）——
             // 一次只显示队首，答完自然弹下一个。队列长度天然有界：guest 在 `ask` 里是阻塞的，
             // 一个 guest 同一时刻最多贡献一个问题，而跨回合不会叠（下一轮要等整批结果）。
-            UiMsg::Ask { ask, reply } => self.asks.push_back(Asking {
+            Msg::Ask { ask, reply } => self.asks.push_back(Asking {
                 ask,
                 reply,
                 index: 0,
@@ -3627,16 +3627,16 @@ mod tests {
     /// 这里直接喂 `on_ui`，钉的是 App 侧的缓存 / 切换 / 渲染 / Esc 语义。
     #[test]
     fn ext_tab_push_switch_render_and_escape() {
-        use crate::ui::{TabLine, TabOp, UiMsg};
+        use crate::ui::{Msg, TabLine, TabOp};
 
         let mut app = test_app();
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "board/B".to_string(),
             op: TabOp::Open {
                 label: "B".to_string(),
             },
         });
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "board/B".to_string(),
             op: TabOp::Push {
                 lines: vec![
@@ -3673,10 +3673,10 @@ mod tests {
     /// `TabClose` 关掉的正好是当前那个 → 也回对话（别停在一个不存在的 tab 上）。
     #[test]
     fn closing_the_active_ext_tab_falls_back_to_chat() {
-        use crate::ui::{TabOp, UiMsg};
+        use crate::ui::{Msg, TabOp};
 
         let mut app = test_app();
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "x/X".to_string(),
             op: TabOp::Open {
                 label: "X".to_string(),
@@ -3684,7 +3684,7 @@ mod tests {
         });
         app.switch_tab("X");
         assert!(app.tabs.active_key().is_some());
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "x/X".to_string(),
             op: TabOp::Close,
         });
@@ -3700,7 +3700,7 @@ mod tests {
         secret: bool,
     ) -> std::sync::mpsc::Receiver<crate::ui::AskAnswer> {
         let (tx, rx) = std::sync::mpsc::channel();
-        app.on_ui(crate::ui::UiMsg::Ask {
+        app.on_ui(crate::ui::Msg::Ask {
             ask: crate::ui::Ask {
                 owner: "ext".to_string(),
                 prompt: prompt.to_string(),
@@ -6236,7 +6236,7 @@ mod tests {
     /// 以前它是另一套（`LinesTab`）：长行截断、不能滚、不能拖选。
     #[test]
     fn an_extension_tab_gets_the_same_body_as_the_main_view() {
-        use crate::ui::{TabLine, TabOp, UiMsg};
+        use crate::ui::{Msg, TabLine, TabOp};
 
         let mut app = test_app();
         let long = "长".repeat(200); // 远超 80 列：走“按宽度折行”那条路
@@ -6251,11 +6251,11 @@ mod tests {
             style: crate::ui::TabStyle::Accent,
         });
 
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "board:B".into(),
             op: TabOp::Open { label: "B".into() },
         });
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "board:B".into(),
             op: TabOp::Push { lines },
         });
@@ -6286,7 +6286,7 @@ mod tests {
         );
 
         // `TabPush` 是**整份替换**
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: "board:B".into(),
             op: TabOp::Push {
                 lines: vec![TabLine {
@@ -6309,7 +6309,7 @@ mod tests {
     /// 跟着文件的 tab **不吃** `ui.tab-push`（那会和孩子写的轨迹打架）。
     #[test]
     fn a_followed_agent_tab_ignores_pushes() {
-        use crate::ui::{TabLine, TabOp, UiMsg};
+        use crate::ui::{Msg, TabLine, TabOp};
 
         let mut app = durable_app();
         let d = app.task_children.join("t-p");
@@ -6326,7 +6326,7 @@ mod tests {
         app.command("tab t-p");
         let key = app.tabs.active_key().unwrap().to_string();
         let before = app.tabs.get(&key).unwrap().body.cells.len();
-        app.on_ui(UiMsg::Tab {
+        app.on_ui(Msg::Tab {
             key: key.clone(),
             op: TabOp::Push {
                 lines: vec![TabLine {

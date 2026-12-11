@@ -2,6 +2,15 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`ui::UiMsg` → `ui::Msg`）
+
+模块已经叫 `ui` 了，类型再叫 `UiMsg` 只是把 “UI” 说两遍。改名 `Msg`：
+
+- `ui::Msg::{Tab, Status, Ask, Notice}`、`ui::install(|msg: Msg| …)`、`ui::send(msg)`；
+- 为什么不用别的：`Event` 已经是回合事件（`crate::event::Event`），
+  `Action` 已经是扩展的「改实例」通道（`crate::action`）—— 再借一个同义词只会让 grep 变糊。
+- 调用点全跟着改：`tui/app.rs`（`UiEvent::Ui(msg)` 那层不变）、`wasm.rs`、`main.rs`（CLI sink）。
+
 ## 2026-12-11（`ui.rs` 再收一步：四个 `Tab*` 合成 `UiMsg::Tab { key, op }`）
 
 `TabOpen/TabPush/TabFocus/TabClose` 四个变体里 **`key` 每次都重复**，而且它们彼此互斥地描述

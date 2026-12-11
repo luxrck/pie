@@ -120,7 +120,7 @@ impl bindings::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        crate::ui::send(crate::ui::UiMsg::Status {
+        crate::ui::send(crate::ui::Msg::Status {
             key: crate::ui::status_key(&self.name, &key),
             text,
         });
@@ -265,7 +265,7 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        crate::ui::send(crate::ui::UiMsg::Status {
+        crate::ui::send(crate::ui::Msg::Status {
             key: crate::ui::status_key(&self.name, &key),
             text,
         });
@@ -362,7 +362,7 @@ impl Ctx {
                 "tab label 只能是 1~2 个字符（状态栏放不下），收到 {label:?}"
             ));
         }
-        crate::ui::send(crate::ui::UiMsg::Tab {
+        crate::ui::send(crate::ui::Msg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
             op: crate::ui::TabOp::Open { label },
         });
@@ -370,7 +370,7 @@ impl Ctx {
     }
 
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
-        crate::ui::send(crate::ui::UiMsg::Tab {
+        crate::ui::send(crate::ui::Msg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
             op: crate::ui::TabOp::Push { lines },
         });
@@ -378,14 +378,14 @@ impl Ctx {
     }
 
     fn tab_focus_inner(&mut self, id: String) {
-        crate::ui::send(crate::ui::UiMsg::Tab {
+        crate::ui::send(crate::ui::Msg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
             op: crate::ui::TabOp::Focus,
         });
     }
 
     fn tab_close_inner(&mut self, id: String) {
-        crate::ui::send(crate::ui::UiMsg::Tab {
+        crate::ui::send(crate::ui::Msg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
             op: crate::ui::TabOp::Close,
         });
@@ -1120,7 +1120,7 @@ impl WasmTool {
 #[cfg(test)]
 mod tests {
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
-    use crate::ui::{Notice, TabOp, UiMsg};
+    use crate::ui::{Msg, Notice, TabOp};
     use crate::wasm::WasmTool;
     use std::path::Path;
 
@@ -1202,20 +1202,20 @@ mod tests {
         const MARKER: &str = "NESTED-OK";
         std::fs::write("/tmp/pie-wasm-smoke.txt", format!("{MARKER}\n")).expect("写测试文件");
 
-        // **一个**出口：叙事帧（`UiMsg::Notice`）与结构化消息都进这里。
+        // **一个**出口：叙事帧（`Msg::Notice`）与结构化消息都进这里。
         //
         // `Ask` 在这里**代替用户回答**：这一条用例验的是「host → 前端 → 回执 → guest」整条路通，
         // 不模拟真实按键（那部分在 `tui::app` 的单测里）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let tabs: std::sync::Arc<std::sync::Mutex<Vec<UiMsg>>> = Default::default();
+        let tabs: std::sync::Arc<std::sync::Mutex<Vec<Msg>>> = Default::default();
         let tab_sink = tabs.clone();
         let _guard = crate::ui::install(move |msg| {
-            if let UiMsg::Notice(notice) = msg {
+            if let Msg::Notice(notice) = msg {
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
                 return;
             }
-            if let UiMsg::Ask { ask, reply } = &msg {
+            if let Msg::Ask { ask, reply } = &msg {
                 // select / confirm / input 各给一种答案
                 let value = if ask.options.is_empty() {
                     "sk-typed"
@@ -1296,7 +1296,7 @@ mod tests {
         let tab_key = format!("{}:board", tool.name);
         assert!(
             tabs.iter().any(
-                |m| matches!(m, crate::ui::UiMsg::Tab { key, op: TabOp::Open { label } }
+                |m| matches!(m, crate::ui::Msg::Tab { key, op: TabOp::Open { label } }
                 if key == &tab_key && label == "B")
             ),
             "`ui.tab-open` 该推进 sink：{} 条消息",
@@ -1304,7 +1304,7 @@ mod tests {
         );
         assert!(
             tabs.iter().any(
-                |m| matches!(m, crate::ui::UiMsg::Tab { key, op: TabOp::Push { lines } }
+                |m| matches!(m, crate::ui::Msg::Tab { key, op: TabOp::Push { lines } }
                 if key == &tab_key && lines.len() == 1 && lines[0].text.contains("扩展面板"))
             ),
             "`ui.tab-push` 该把行推过来：{} 条消息",
@@ -1312,7 +1312,7 @@ mod tests {
         );
         assert!(
             tabs.iter()
-                .any(|m| matches!(m, crate::ui::UiMsg::Status { key, text }
+                .any(|m| matches!(m, crate::ui::Msg::Status { key, text }
                 if key == &format!("{}:mode", tool.name)
                     && text.as_deref() == Some("fast"))),
             "`ui.status` 该走 ui 这条出口：{} 条消息",
@@ -1387,10 +1387,10 @@ mod tests {
         // **一个**出口：叙事帧与结构化消息都进这里（这里只收集，不画）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let tabs: std::sync::Arc<std::sync::Mutex<Vec<crate::ui::UiMsg>>> = Default::default();
+        let tabs: std::sync::Arc<std::sync::Mutex<Vec<crate::ui::Msg>>> = Default::default();
         let tab_sink = tabs.clone();
         let _guard = crate::ui::install(move |msg| {
-            if let UiMsg::Notice(notice) = msg {
+            if let Msg::Notice(notice) = msg {
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
                 return;
             }
@@ -1442,7 +1442,7 @@ mod tests {
 
         // 每次 `Ask` 都「想」1.2 秒再答 —— 比 1 秒的预算还长
         let _ui_guard = crate::ui::install(|msg| {
-            if let crate::ui::UiMsg::Ask { reply, .. } = msg {
+            if let crate::ui::Msg::Ask { reply, .. } = msg {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 let _ = reply.send(crate::ui::AskAnswer::Value("true".to_string()));
             }
@@ -1492,7 +1492,7 @@ mod tests {
         let sink_answer = answer.clone();
         let sink_asked = asked.clone();
         let _ui_guard = crate::ui::install(move |msg| {
-            if let crate::ui::UiMsg::Ask { ask, reply } = msg {
+            if let crate::ui::Msg::Ask { ask, reply } = msg {
                 sink_asked
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

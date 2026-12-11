@@ -235,7 +235,7 @@ fn init_progress_sink(cli: &Cli) -> Option<pie::ui::Guard> {
     }
     Some(pie::ui::install(|msg| {
         // CLI 只关心叙事帧（结构化消息 / 对话框是 TUI 的事）
-        if let pie::ui::UiMsg::Notice(notice) = msg {
+        if let pie::ui::Msg::Notice(notice) = msg {
             render_progress(&notice);
         }
     }))
