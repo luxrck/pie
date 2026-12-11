@@ -75,7 +75,7 @@ df.plot()                              # 图存成 PNG，路径写在结果末�
   模型自己写的代码，它知道里面有什么；那三行反而每次调用都吃一段上下文）。
   想看命名空间就在单元格里敲 `%who`（IPython 自带），或者 `history()` 查本会话跑过的代码。
 - **内核里有 `p`**（2026-12-09 起）：一个**已经初始化好**的 `pie.Pie`，挂在
-  `<当前会话>/children/exec` —— 它就是「当前会话的一个子 agent」。所以 `p.fork()/spawn()`
+  `<当前会话>/children/exec` —— 它就是「当前会话的一个子 agent」。所以 `p.fork(name=…)`
   起的子 agent 都落在那棵树下，TUI 的 `/task`、`/tab exec`、`/info` 都看得见（树是递归扫的）。
   要 `pip install -e <仓库>/bindings/pie-py` 到 `exec` 用的解释器里；没装就 `p` 是个会说话的占位
   （用到时报清楚原因，纯 Python 照常可用）。
@@ -227,8 +227,9 @@ tail = 5
 
 ## SDK（Rust）：`Pie` 一个对象搞定
 
-公开面只有 `Pie`（配置 + 运行时 + 当前会话），两个惰性链式入口：**`chat` 是一条对话**、
-**`batch` 是变换数据**（`spawn` 是它“每条开一条子会话”的简写，同一个类型）；细节见 `docs/sdk.md`。
+公开面只有 `Pie`（配置 + 运行时 + 当前会话）＋ 一个惰性链式入口 **`chat`**（一条对话）；
+**扇出不在库里**：每条样本自己 `p.fork(..)` 拿句柄，并发/限流/续跑/进度用 tokio 或 asyncio 写
+（2026-12-11 删了 `Batch` / `spawn` / 去重器）；细节见 `docs/sdk.md`。
 
 ```rust
 let p = pie::Pie::open(Path::new("runs/scenes-v3"), pie::Attach::Latest)?;  // = CLI 的 `-r`
@@ -249,29 +250,30 @@ p.chat("先读 seeds.jsonl 和 notes.md")
  .await?;
 
 // ② 冻经验（可落盘给人审 —— 经验是资产，不是每次现生成的 Blackbox）
-let brief = p.brief(3000).await?;
+let brief = p.brief(3000).await?;   // `pie::Brief`：正文 + 8 位 sha（同版 brief 的子会话共享一个快照文件）
 
-// ③ 扇出：每个子任务一条独立会话，继承经验但不复制历史
-let rows = p
-    .spawn(scenes)                  // 每条一条受管子会话（= `p.batch(scenes).sessions()`）
-    .brief(brief.text())            // 经验包：system prompt 前缀，所有子任务逐字节相同 → 缓存命中
-    .max_steps(20)                  // 每条 item 的 token 上界
-    .map(|child, s| async move { child.chat(format!("为场景 {} 合成 3 条 task", s.id)).await })
-    .concurrency(8)
-    .collect_samples()
-    .await?;
-
-// ④ 收口交给确定性代码
-for row in &rows { println!("{} → {}", row.id, row.session_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()); }
+// ③ 扇出：每条样本一个句柄（`children/<名字>/`），并发用 tokio 自己管
+let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+let mut set = tokio::task::JoinSet::new();
+for s in scenes {
+    let child = p.fork(pie::Inherit::Brief(&brief), pie::Name::Id(&s.id))?;
+    let sem = sem.clone();
+    set.spawn(async move {
+        let _slot = sem.acquire().await;
+        let text = child.chat(format!("为场景 {} 合成 3 条 task", s.id)).await?;
+        Ok::<_, pie::Error>((s.id, text.text, child.session_dir()))
+    });
+}
+while let Some(done) = set.join_next().await { /* 自己收集 / 计数 / 落盘 */ }
 ```
 
 - **工具集**三处：`p.tools(..)`（这个 `Pie` 之后都用）、`p.clone().tools(..)`（同一条对话整链换）、
-  `p.chat(..).tools(..)`（**从这一步起**换，不消耗回合）、`spawn(..).tools(..)`（只这一批子任务）。
+  `p.chat(..).tools(..)`（**从这一步起**换，不消耗回合）；子会话上同样是 `.tools(..)`。
   输入两种：`"read,ls"`（按 `--tools` 说明裁内置 + shell 白名单；**`""` = 无工具、`"builtin"` = 全量**）
   或一张 `Registry`（唯一能带**扩展提供的工具**的入口）。`p.tools(..)` 对**已有**会话也生效（每回合同步进去）。
 - **改 system prompt 只有一个入口**：`p.chat(Prompt::system_user("你是评审", "看这段"))` —— 开头的
   `system` 就是发出去那条（照抄，不拼任何层）；会话里落一条 `custom{system}`，`-r` / `/clear` 之后都在。
-- `&p` / `p.clone()` = 同一条对话；`p.fork(..)` / `p.spawn(..)` = 独立对话。
+- `&p` / `p.clone()` = 同一条对话；`p.fork(..)` = 独立对话（扇出就是它，一条样本一个）。
 - 取消只有一个入口 `p.cancel()`：停这一支（在飞打断 + 本链后续回合不跑 + 派生子任务一起停），
   **不粘滞**（下一次 `chat` 照常），**往下传不往上**。要在回合前先留一个句柄用 `Session::cancel_handle()`
   （`Pie` 只有 `cancel()` / `is_cancelled()`）。
@@ -296,8 +298,9 @@ await pie.allm("异步的那份")                      # 同一语义，跑在�
 `model=` / `max_tokens=` 是按次覆盖。要 `usage` / `tool_calls` 用 `LlmClient.complete`，要工具循环 / 流式用 `Session`。
 
 上面那套是最底层的写法；日常用 SDK 那一层（与 Rust 的 `Pie` 同一个东西）：
-`pie.Pie(config=cfg).at("runs/x")` / `.chat("…")` / `.batch(…)` / `.fork(…)`，另有 `pie.Registry`（工具集，
+`pie.Pie(config=cfg).at("runs/x")` / `.chat("…")` / `.fork(name=…)`，另有 `pie.Registry`（工具集，
 含 `<数据根>/extensions/` 里加载的扩展工具）与 `pie.Tool`（用 Python 写一个工具，进程内注册）。
+扇出自己写两行：`p.fork(name=s["id"])` + `asyncio.gather(..)`（见 `bindings/pie-py/examples/fanout.py`）。
 它能做的、不能做的（可以少绑，**不能自己长新语义**）见 `docs/python-bindings.md`。
 
 ## 构建
@@ -377,7 +380,7 @@ VIRTUAL_ENV=~/.pie/envs/base .venv/bin/maturin develop
 - `docs/internals.md` —— 内部结构、代码约定、已知限制（**改代码前读**）
 - `docs/wasm-extension.md` —— wasm 扩展：`Ctx` / WIT / host 能力面 / UI / 取消与 epoch / 实测记录
 - `docs/tool-contract.md` —— 工具契约（bin 工具的 `--schema` / stdin / 出参 JSON）
-- `docs/sdk.md` —— `Pie` / `Chat` / `Batch` 的 API 面与设计原则（SDK 侧）
+- `docs/sdk.md` —— `Pie` / `Chat` 的 API 面与设计原则（SDK 侧）
 - `docs/rpc.md` —— 对外 RPC（多前端：web / 手机）的协议设计，**未实现**
 - `docs/build.md` —— 构建、工具链、代理与 rustls、OHOS 交叉编译与 TUI、踩坑记录
 - `docs/CHANGELOG.md` —— 历史决策与变更

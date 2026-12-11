@@ -43,8 +43,7 @@ pie/
 │   │                 #   消息上的本地字段（只进文件、不进 API）：usage / model / effort / thought_ms / source / sections / hidden / synthetic / compaction
 │   ├── event.rs      # 事件词汇表（TurnEvent / CompactEvent / SessionEvent…）+ 观察信封 Event + 事件总线
 │   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
-│   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat / Batch；无状态调用是 `Pie::llm`
-│   ├── dedup.rs      # 去重器（Exact / Simhash / Minhash），喂给 Batch::dedup
+│   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat；无状态调用是 `Pie::llm`
 │   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
 │   ├── cli.rs        # 磁盘维护：会话 / 压缩原文的列表与 GC（`pie sessions` /
@@ -150,7 +149,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **`exec` 内核注入 `p`**（2026-12-09）：`Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）
   与 `PIE_WORKSPACE`；driver 里 `pie.Pie().open(ws, dir=run_dir)`（= `Attach::Dir`）——
   于是这个解释器在账本上就是当前会话的一个子会话（`inline: true` + `parent` 逻辑全名）。
-  **地基**：`Pie::fork` / `Batch` / `attach` 建出的会话都会 `announce_inline()`（写
+  **地基**：`Pie::fork` / `attach` 建出的会话都会 `announce_inline()`（写
   `custom{runtime}` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
   ⚠ `inline` 的 `pid` 是**宿主**的 —— `signal()` 认到它**拒绝** `killpg`（否则会把 TUI 打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有

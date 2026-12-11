@@ -542,7 +542,8 @@ answer = await task
 
 ### 与 Rust 面的对齐（2026-11-29 审过一遍）
 
-按方法逐个对过：`Chat` 8/8、`Batch` 23/23 完全对齐；`Pie` / `Session` 的差异如下，**都是有意的**。
+按方法逐个对过：`Chat` 8/8 完全对齐（ `Batch` / `Sample` / `Stats` / 去重器已于 2026-12-11 从两边一起删掉）；
+`Pie` / `Session` 的差异如下，**都是有意的**。
 
 **形状对齐（改了）**
 
@@ -551,7 +552,7 @@ answer = await task
   ```python
   opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")
   ```
-- `p.tools(..)` / `p.chat(..).tools(..)` / `batch.tools(..)` 的入参统一：`None` / `""` = **无工具**，
+- `p.tools(..)` / `p.chat(..).tools(..)` / 子会话 `.tools(..)` 的入参统一：`None` / `""` = **无工具**，
   `"core"` = 内置全量，`"read,ls"` = `--tools` 说明，`Registry` = 整张表。
   `pie.Registry()` 一直是**空表**（无工具），`Registry.builtins(cfg)` 才是全量。
 - `Session.turn(..)` / `aturn(..)` / `turn_future(..)` 的 `input` 也吃一批消息

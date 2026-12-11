@@ -61,7 +61,7 @@
   四条共用一份解析 `src/tui/agents.rs`（`main` / 绝对 `/会话/a1` / 相对当前 tab / `*` `?` `**`）。
   **名字树内唯一 = 身份**：同名 spawn 接着那份历史跑（**不再归档**，`archive_previous` 已删）；
   **账本是真嵌套的**（2026-12-10 改）：`a1` 的工人在 `a1/children/`，与 `/chat-1/a1/b2` 这个全名、
-  和 SDK 的 `Pie::spawn` 一致（`ledger_root` 就是 `session_dir.join("children")`，**不搞扁平兼容**）。
+  和 SDK 的 `Pie::fork(name=…)` 一致（`ledger_root` 就是 `session_dir.join("children")`，**不搞扁平兼容**）。
   看全树靠 `scan::walk` 递归（深度 ≤8，按目录下钻 —— 没有 runtime 记录的中转目录也会往下走），
   所以根仍看得到孙子辈。层级 ID 靠账本的 `custom{runtime}.parent`（`PIE_TASK_PARENT`）重建。
   **显示名 = 最短唯一后缀**（`render::shortest`）：`/t1/a/b` 与 `/t2/a/c` → `b`、`c`；
@@ -257,7 +257,8 @@
 
 > 完整决策与踩坑（Files API 文档支持、观测、fork bug、hold 清单）见 `docs/sdk.md`。
 
-- 对外**只有一个类型 `Pie`** + 两个惰性 builder（`Chat` / `Batch`；**`Spawn` 已删**）+ 值类型（`LlmOptions` 等）；
+- 对外**只有一个类型 `Pie`** + 一个惰性 builder `Chat` + 值类型（`LlmOptions` 等）；
+  **`Batch` / `Sample` / `Stats` / `spawn` / 去重器已删**（2026-12-11，扇出归调用方），`Spawn` 更早就删了；
   `Agent` 只是 `pub type Agent = Pie`（`Pie::agent()` / `new_session()` 已删）。**`Session` 保持 `pub`**（别提私有化）。
 - **`Llm` 句柄已删**（2026-11-29）：无状态调用是 `Pie::llm(prompt, LlmOptions) -> Completion`，
   外加 `Pie::json::<T>` / `choose(.., choices)` / `judge(..)`；`LlmOptions` 是值类型（**无链式 setter**）。
@@ -271,12 +272,12 @@
   旧的 `.pie_session/` 已删）；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`；
   `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit, Name)`（`Inherit` = 只回答带什么上下文）。
 - 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
-- 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）/ `Batch::tools`（只这批）；**没有** `with_tools`。
+- 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）；**没有** `with_tools`。
   **空与不给分开**：`""` = 无工具、`"core"` = 全量（旧名 `"builtin"` 仍认但 warn）；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
 - SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时；默认 3600s，下限 1 秒、**不能写 `none`/`0`**）。
 - SDK 的 `chat()` **不自动落盘**，要显式 `p.save()`；子任务默认带全套工具（写数据时给空 `Registry`，否则模型会去 `ls`/`read` 整仓）。
 - 插件状态只有一个写法 `S.state["k"] = v`（`S.state_put` 已删）；动作名 = `Session` 公开方法名（`set_hook_state`）。
-- Python 绑定 = 薄封装：可以少绑，**不能自己长新函数/新语义**（`_flow.py` / `_ledger.py` 已删，`_batch.py` 待决）。
+- Python 绑定 = 薄封装：可以少绑，**不能自己长新函数/新语义**（`_flow.py` / `_ledger.py` / `_batch.py` 均删）。
 - 已知 bug：`Pie::fork` 的子会话 key 只有毫秒精度 → 同毫秒内兄弟撞同一目录（Python 扇出已绕过；根修 = 加进程级序号）。
 
 ## 待办 / 已知缺口
@@ -298,9 +299,8 @@
   引用追踪那一层已退场，见 `docs/session-state.md §6`；`src/cli.rs` 的旧 doc 已改准）。
   要清理只能手工删目录；`-s <外部路径>` 的会话更是连自动清理都没有。
 - TUI：`Config.theme` 已接线，仍缺明暗自适应（无 OSC 11 探测）与 `/theme` 运行中热切。
-- **SDK 侧**（细见 `docs/sdk.md`）：`python/pie/_batch.py`（Rust `Batch` 的 Python 重写）与「不搞两套」冲突，删还是绑 Rust 版待拍板；
-  `examples/scenes_workflow.py` 端到端等用户真跑一次（会花钱）；`Reply::Ask`（插件向用户提问）是候选；
-  `Pie::fork` 的毫秒 key 待加序号根修。
+- **SDK 侧**（细见 `docs/sdk.md`）：`examples/scenes_workflow.py` 端到端等用户真跑一次（会花钱）；
+  `Reply::Ask`（插件向用户提问）是候选；`Pie::fork` 的毫秒 key 待加序号根修。
 - **MCP 支持**（2026-12 记）：用 `rmcp`（MCP 的 Rust 官方 SDK）——**排在 plugin 重构之后**再评估。
   前提是插件协议的工具面对齐 MCP（`tools/list` / `tools/call`），届时就只剩一层薄适配。
 - **plugin 重构**（设计已定、**在落地中**）：`docs/tool-contract.md`（bin tool）+ `docs/wasm-extension.md`
@@ -414,5 +414,5 @@
 | 对外协议 / 多前端（RPC，未实现） | `docs/rpc.md` |
 | `exec` 工具（长活 IPython / history / 图存盘） | `docs/repl-tool.md`（设计脉络；工具已改名 `exec`） |
 | 会话级状态（`meta["state"]` / `SessionState`） | `docs/session-state.md` |
-| SDK（`Pie` / `Chat` / `Batch` / `Llm`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |
+| SDK（`Pie` / `Chat`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |
 | Python 绑定 | `docs/python-bindings.md` |

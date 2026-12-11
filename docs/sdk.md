@@ -1,29 +1,30 @@
-# SDK（`Pie` / `Chat` / `Batch`）—— API 面与决策
+# SDK（`Pie` / `Chat`）—— API 面与决策
 
 > 2026-11-29 合并：原 `docs/sdk-design.md`（2026-11-24 的 API 面设计，已删）+ 另一台设备上的项目记忆
 > `mem.md`（2026-11-19 ~ 11-24 的架构决策与踩坑，已删）。
 > **同日删掉 `Llm` 句柄与 tape/cache**（见 §5）：无状态调用现在是 `Pie::llm(prompt, LlmOptions)`。
+> **2026-12-11 删掉 `Batch` / `Sample` / `Stats` / `spawn` / 去重器**（见 §5）：扇出归调用方（tokio / asyncio）。
 > **红线与当前状态**见 `MEMORY.md`；历史见 `docs/CHANGELOG.md`；Python 侧见
 > `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
 
 ## 0. 一句话与全景
 
-**`Pie` 是「一条任务的执行体（配置 + 会话槽 + 默认参数）」，`Batch` 是「一批样本流过若干阶段」，
-`Chat` 是「一条对话链」。** 三者都由同一个 `Pie` 派生，共享它的配置、取消树、记账。
+**`Pie` 是「一条任务的执行体（配置 + 会话槽 + 默认参数）」，`Chat` 是「一条对话链」。**
+**扇出（批处理）不是库的事**：每条样本自己 `fork` 一个句柄，并发/限流/续跑/进度由调用方用
+tokio 或 asyncio 写。
 
 ```
 Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循环 / 工具循环）
       ├─ llm(prompt, options) → Completion  一次无状态调用（不建会话、不进历史）
       ├─ json::<T>(..) / choose(..) / judge(..)   上面那条的三个特化
-      ├─ batch(src)          → Batch       一批样本（每条一个运行时视图）
-      ├─ spawn(src)          → Batch       同上，但每条一条**受管子会话**（落盘 + 回执）
-      ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）
+      ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）← 扇出的句柄就是它
+      ├─ on(kind, cb)                     跨回合事件订阅（回合 / 工具 / 模型变化）
       └─ brief(n)            → Brief       从当前对话蒸馏经验包
 ```
 
 ## 1. API 面
 
-### 1. `Pie`（42 个 `pub fn`）
+### 1. `Pie`（~35 个 `pub fn`）
 
 
 **配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
@@ -38,7 +39,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 **agent 之间递话**（见 §1.7）：`send(to, prompt).await`（话进对方收件箱）/ `recv(timeout).await`（成员自己等活）
 
-**干活**：`chat(prompt)` / `run`（一句 → 正文）/ `batch` / `spawn` / `brief` /
+**干活**：`chat(prompt)` / `run`（一句 → 正文）/ `brief` /
 **一次调用**（无会话）：`llm(prompt, LlmOptions)` / `json::<T>` / `choose(.., choices)` / `judge(rubric, ev, opts)`
 
 **控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
@@ -92,32 +93,46 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 覆盖落成 `{"type":"system","text":…}` 条目（last-wins，`session.jsonl` 里看得见）→ `-r` / `/clear` / 压缩压实后都还在；
 值没变就不重写（不搅前缀缓存）。`Pie::llm(..)` 那条无会话的路本来也是照抄。
 
-### 3. `Batch<T>`（23 个方法 + `Stream`）
+### 3. 扇出 = 调用方自己写（库里只有 `fork`）
 
+**2026-12-11 删了 `Batch` / `Spawn` / `Sample` / `Stats` / 去重器**：它们是「tokio / asyncio
+本来就该干的事」+ 一层只有 SDK 认识的契约（`resume` / `write_jsonl` / 进度口径）。
+库里只留**句柄**：
 
-**源**：`Vec` / `Json::file(path).on_error(..).id_field(..).skip_lines(..).array()` / `iter(..)`，
-统一由 `Source` trait 抽象（`total()` 给进度条分母）。
+| 你要的 | 用什么 |
+|---|---|
+| 一条样本一个**受管子会话**（落盘 + 目录身份） | `p.fork(Inherit::None, Name::Id("<id>"))` → `<父>/children/<id>/` |
+| 一条样本一个**临时视图**（不落盘） | `p.ephemeral()` |
+| 带经验包 / 带父历史 | `fork(Inherit::Brief(&brief), ..)` / `fork(Inherit::Forked, ..)` |
+| 并发窗口 | tokio：`JoinSet` + `Semaphore`；asyncio：`gather` + `Semaphore` |
+| 断点续跑 | 自己读产物 jsonl 的 `id` → 过滤输入（~15 行） |
+| 边跑边落盘 | 自己写 jsonl，**每行 flush**（崩了也留得下已完成的行） |
+| 进度条 / 失败计数 | 自己画 / 自己数（`log::suspend_progress()` 可以在扇出期间把子会话的收尾行静音） |
 
-**旋钮**：`concurrency(n)` / `on_error(Keep|FailFast)` / `progress(sink)` / `take` / `skip` /
-`resume(path)`（跳过已完成的 id）/ `sessions` / `inherit` / `brief(text)` / `tools(..)` / `max_steps(n)`
+```rust
+// 每条样本一个句柄；并发/收集都是 tokio 原语
+let sem = Arc::new(tokio::sync::Semaphore::new(8));
+let mut set = tokio::task::JoinSet::new();
+for s in scenes {
+    let child = p.fork(pie::Inherit::Brief(&brief), pie::Name::Id(&s.id))?;
+    let sem = sem.clone();
+    set.spawn(async move {
+        let _slot = sem.acquire().await;
+        let out = child.chat(format!("为场景 {} 合成 3 条 task", s.id)).await?;
+        Ok::<_, pie::Error>((s.id, out.text, child.session_dir()))
+    });
+}
+let mut ok = 0usize;
+while let Some(done) = set.join_next().await {
+    if let Ok(Ok((id, text, dir))) = done {
+        writeln!(out_file, "{}", serde_json::json!({"id": id, "text": text, "child": dir}))?;
+        out_file.flush()?;   // 断点续跑靠它
+        ok += 1;
+    }
+}
+```
 
-**阶段**（惰性登记，只跑一次）：`map` / `sequential` / `concurrent(n, f)` / `unordered` /
-`filter` / `flat_map` / `dedup`
-
-**终端**：`collect::<Vec<_> | Collected<_> | Result<..>>()` / `collect_samples()` /
-`for_each(f)` / `run()` / `write_jsonl(path)`，**外加 `impl Stream`**（`while let Some(step) = b.next().await`）。
-
-**闭包拿到什么**：`Fn(Pie, Sample<T>) -> Result<U>`。那个 `Pie` 是**这条样本的句柄**：
-
-| 入口 | 每条 item 拿到 | 落盘 / 回执 |
-|---|---|---|
-| `p.batch(src)` | 运行时视图（`chat` 随用随建，聊完即弃） | ✗ |
-| `p.spawn(src)` = `batch(src).sessions().concurrency(8)` | 懒建子会话（第一次 `chat` 才建） | ✓（`<父>/children/<id>/`） |
-
-`filter` / `flat_map` 的闭包**永远拿视图**（它们是“决定”，不是“干活”）。
-
-**回执**：`Sample { id, data, meta, session_dir, steps, usage, brief }` —— 前四个字段永远有，
-后四个只在会话型批里填（`Policy::close`）。
+Python 侧的等价写法见 `bindings/pie-py/examples/fanout.py`（~20 行）。
 
 ### 4. 一次调用（无会话）：`Pie::llm` / `json` / `choose` / `judge`
 
@@ -150,18 +165,12 @@ pub struct LlmOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。
 
 
 ```rust
-pub enum ErrorPolicy { Keep, FailFast }   // 一条轴：源里读不出来的记录 + 阶段里失败的样本
 pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的上下文策略
 ```
 
-⚠ `Inherit` 只服务 `Pie::fork(..)`（要**立即**建会话的场合）；**批**上的写法是 `.inherit()`
-（无参 = 复制父历史）+ `.brief(text)`（两者可组合，见 §1.3）。`Budget { children, steps_per_child }`
+`Inherit` 只服务 `Pie::fork(..)`（要**立即**建会话的场合）。`Budget { children, steps_per_child }`
 已从核心库删除（`steps_per_child` → `.max_steps(n)`，`children` 预检归调用方）。
 
-- `Stats { items, kept, dropped, failed, calls, tokens_prompt, tokens_completion, elapsed, failures }`：
-  `Tally` 在跑流时累加，**只有终端能给出**（裸流不背）；
-- `Collected<T> { items, stats }`：`collect::<Collected<_>>()` 一次拿两样；
-- 去重：`ExactDeduper` / `SimhashDeduper` / `MinhashDeduper`（`Deduper::accept(&Sample<T>)`）；
 - 数据集：`Ledger(path, key)`（append-only + `_prov`，`upsert/upsert_with/flush/all/get`）；
 - 判分：`Rubric` / `Evidence` / `Judgement` / `JudgeOptions`，入口是 `Pie::judge(..)`（失败不抛，
   进 `Judgement::error`）。
@@ -209,13 +218,13 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ## 2. 三条设计原则（踩过坑之后定的）
 
 
-1. **一份实现**：编排/语义只在 Rust 里写一次，Python 绑定只做 adapter。为此 `pie.batch` 直接绑
-   `Batch`、`ProgressBar` 直接绑 `indicatif`、`Sample`/`Stats` 就是 Rust 的类型。
-2. **不要两个 builder**：`Spawn` / `Ctx` / `ChatRequest` 都是（`Inherit` / `LlmOptions` 是**值类型**，保留）
+1. **一份实现**：编排/语义只在 Rust 里写一次，Python 绑定只做 adapter。**但“扇出”不算库的语义**
+   —— 那是 tokio / asyncio 的事，写两边就必然漂（`_batch.py` 的教训，见 §5）。
+2. **不要两个 builder**：`Spawn` / `Ctx` / `ChatRequest` / `Batch` 都是（`Inherit` / `LlmOptions` 是**值类型**，保留）
    “同一件事的第二种写法”，各自漂移过一次 → 全部删掉，用类型参数或入口区分意图
-   （`p.batch` vs `p.spawn`；`Pie::chat` vs `Pie::llm`）。
-3. **回执只给会话型**：`Sample` 后四个字段的意义是“这条子任务落在哪、花了多少”；管线行没有会话，
-   就不该有回执 —— 于是 `batch` 的闭包给视图、`spawn` 的给懒建子会话，差别只有一处（`Policy::open`）。
+   （`Pie::chat` vs `Pie::llm`）。
+3. **落盘身份只由 `fork(Name)` 给**：一条子会话落在哪、叫什么，只有一个入口（`<父>/children/<名字>/`）。
+   “一条样本一个会话”就是调用方循环里 `fork` 一下 —— 不用另一层类型去表达。
 
 ## 3. 架构决策（2026-11-19 ~ 11-24）
 
@@ -225,7 +234,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   没有 `Agent::session() -> &Session` 的对应物（用 `history()`）。
 - **SDK 公开面收敛为一个类型 `Pie`**（2026-11-19 定稿）：删掉 **`Pie::session(..)`** 这个入口
   （用户原话：不需要这个**方法**，不是要把类型藏起来）、`Agent` 只留 `pub type Agent = Pie` 一版别名；
-  对外只有 `Pie` + 两个惰性 builder（`Chat` / `Batch`）+ 值类型（`Inherit` / `LlmOptions` / `Prompt` / `Sample` / `ChatOutcome`）。
+  对外只有 `Pie` + 一个惰性 builder `Chat` + 值类型（`Inherit` / `LlmOptions` / `Prompt` / `ChatOutcome`）。
   **`Session` 类型保持 `pub`**（TUI / Python 绑定 / 测试都直接用 `pie::session::Session`），不要私有化 —— 曾误判成"把 `Session` 转 pub(crate) + feature gate"，那个方案已否决。
 - `Pie` 内部持有当前对话：字段名 **`session: Arc<Mutex<Slot>>`**，`Slot = Empty | Busy | Live(Box<Session>)`（叫过 `convo`，已改名）。`Empty` 与 `Busy` 必须分开：前者 `chat` 现建一条暂存会话，后者报 `Error::Busy`。租借用 `Leased` 的 `Drop` 归还（future 被 drop / panic 也不会卡死在 Busy）。
 - **`Session` 公开面 34 → 26**（2026-11-23 用户逐条点名；**只删/改名，不加名字**）：
@@ -251,7 +260,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   SDK 不再占一个固定目录名（旧的 `.pie_session/` 已删）。
 - **派生只有一个入口 `Pie::fork(&self, Inherit) -> Result<Self>`**（2026-11-21）：`Inherit::{None, Brief, Forked}` 是**纯枚举**，
   只回答"带什么上下文"；**身份**（目录/落盘）交给 `.persist(Some(id))`。`new_session()` / `Pie::agent()` 已删
-  （`fork(Inherit::None)` 就是它）；`batch` 每条样本用 `pub(crate) detached()`（**不建 children/**，否则 batch(1000) 堆 1000 个空目录）。
+  （`fork(Inherit::None)` 就是它）；`ephemeral()` 给“不建 `children/` 的运行时视图”
+  （否则扇出 1000 条就堆 1000 个空目录）。
   `fork` 借 `&self`（派生）、`persist`/`resume` 吃 `self`（改身份）；只有 `Forked` 会失败（父 `Busy`）。
 - 共享/派生规则：`&p` = 同一对话（借用）；`p.clone()` = 同一对话（与 Python 传对象同义）；`p.fork(..)` = 派生独立对话。
 - `Inherit` 只管"子任务上下文前缀"：`None`（默认）/ `Brief(&b)`（生产数据默认，共享前缀可命中缓存）/ `Forked`（保真，`N×父历史`）。不做 flags 矩阵。
@@ -260,28 +270,23 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   对已有会话 `p.tools(..)` 会被静默忽略）。
   **空与不给是两回事**：`""` = 一个工具都没有；`"core"` = 内置全量（旧名 `"builtin"` 仍认，但会 warn）；不给就是默认全量。
   三处覆盖：`p.clone().tools(..)`（整链 + 之后的回合）、`Chat::tools(..)`（**从这一步起**，不消耗回合）、
-  `Batch::tools(..)`（只这批子任务）。**没有** `with_tools`。
+  子会话上的 `.tools(..)`（只那条子会话）。**没有** `with_tools`。
 - `Chat<'a>` **持有** `Pie`（不是借用）：`p.chat(..)` 之后 `p` 立刻可用；`'a` 只约束链上的闭包。
-- 分工一句话：**`batch` 变换数据，`spawn` 派生任务**（`Batch::spawn` 是另一件事：那是把一批扔后台）。
-- **`Batch` 没有后台跑**（`Batch::spawn` / `Handle` 2026-11-19 已删）：它的净增量只有"能拿 `Stats`"，
-  而后台/停止用 `tokio::spawn(batch.collect())` + `JoinHandle::abort()` 就够。要统计就别后台，直接 await。
+- **扇出不在库里**（2026-12-11）：`p.fork(..)` 拿句柄，并发/限流/续跑/进度用 tokio 或 asyncio（§1.3）。
 - `Chat` 同时支持两种写法：`p.chat("a").chat("b").await`（惰性队列）与 `p.chat("a").await?; p.chat("b").await?`（借用型 builder，跑完释放）。
 - 记账**只有一个口径**（2026-11-19 定）：`UsageTracker` 的 token = 最近一次上报（= 当前上下文，与 TUI 同口径），只有 `calls` 累加；`Pie::usage()` 按这条并会话用量（calls 累加、token 覆盖）；`Outcome` 不报 token（只 `steps`）；`Budget` 不按 token 限流。
 - 取消**只有一个方法**（2026-11-19 定）：`p.cancel()`（`.stop()` 已删并入它）—— 停这一支（在飞打断 + 本链后续回合不跑 + 子任务跟着停），**不粘滞**（`Chat::run` 开头复位，下一次 chat 照常），**往下传不往上**。实现：`Inner.halt: Cancel` + `upstream: Option<Cancel>`（派生时新建 + 记父只读），`Inner::halted()` 统一判断，上游取消时在收尾时落到自己身上逐级下传。**没有 `reset_cancel`**。
-- **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` 已删、`_batch.py` 待处理）：
-  - 扇出只有一个接口：`p.spawn(items, id=None)` → **`pie.Batch`**（= `batch(items).sessions().concurrency(8)`）。
-    旋钮沿用 `Batch`：`map` / `concurrency` / `tools` / `brief` / `inherit`（**无参**，= 拿父历史做种子）/
-    `on_error` / `progress` → `collect()`。**`Spawn` 这个类不存在**（Rust 与 Python 都没有，
-    测试钉着 `not hasattr(pie, "Spawn")`）；`spawn_iter` / `on_done` / `_render` / Python 版 `ChildOutcome` 也全删。
+- **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` / `_batch.py` 均已删）：
+  - **扇出不在两边**（2026-12-11）：`pie.Batch` / `Sample` / `Stats` / `ProgressBar` / 去重器全删，
+    `p.batch` / `p.spawn` 也没了 —— 每个样本 `p.fork(mode="none", name=<id>)` + `asyncio.gather`，
+    示例：`bindings/pie-py/examples/fanout.py`。测试钉着 `not hasattr(pie, "Batch")`。
   - `pie.Ledger` = `pie::ledger::Ledger`（`extend` 删了：核心库没有）；`pie.Chat` 已导出。
   - **绑定不提供“核心库没有的小工具”**（2026-11-22 再删一批）：`pie.read_jsonl` / `read_ids` /
     `write_jsonl` / `simhash` 都没了 —— 它们就是“整份读 + 逐行 serde_json + 转 Python”，读一个 jsonl 用
-    `json.loads` 三行就行；核心库那边是 `Json`（流式源）/ `Batch::write_jsonl` / `Ledger` / `SimhashDeduper::hash`。
+    `json.loads` 三行就行；去重用 `difflib` / 自己写，落盘用 `open(..., "a")` + 每行 `flush()`。
     判据：**绑定可以少绑定，不能自己长新函数**（除了 `@tool` 这种 Python 侧才存在的东西）。
-  - 把 Python 回调桥进 Rust 异步流水线的唯一写法：`TaskLocals::with_running_loop(py)` 在
-    `collect()`（调用时）拷一份，再 `tokio::scope(locals, into_future(coro))` —— **不能只 `into_future`**，
-    否则 tokio 线程上 `get_running_loop()` 直接失败。
-  - 副作用：`Batch::collect()`（扇出那条路）必须在**运行中的 loop 里**调（与 `chat().run()` 同口径）。
+  - 传 Python 回调进 Rust 的唯一写法：`TaskLocals::with_running_loop(py)` + `tokio::scope(locals, into_future(coro))`
+  （`Chat.then` 那条路还在用）；**不能只 `into_future`**，否则 tokio 线程上 `get_running_loop()` 直接失败。
 - **插件状态两条腿**（2026-11-22 落地）：
   - `SessionState { tools: ToolStates, slots }` —— 工具状态**内联成字段**（热路径，`tool_states()` 返回 `&ToolStates`），
     槽表留着：两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`（`repl` 的长活宿主句柄 + 串行锁）。
@@ -367,18 +372,19 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 | 删 | 原因 |
 |---|---|
-| `Spawn` / `Ctx` | 与 `Batch` / `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
-| `Batch::inherit(Inherit)` | 批上只留无参 `.inherit()`（= `Forked`）+ `.brief(text)`；
-  `Inherit` 仍保留给 `Pie::fork(..)`（那个语义就是要立刻建会话） |
+| **`Batch` / `Sample` / `Stats` / `ProgressBar` / `ProgressState` / `ErrorPolicy` / `Source`/`Json` / `iter` / `ok` / `Collected` / `FromBatch` / `resume`**（2026-12-11） | “批处理”是 tokio / asyncio 的事，写成库 API 就得自己再实现并发窗口 / 背压 / 续跑 / 进度 / 失败策略，还得在两边各写一份（`_batch.py` 漂移过一次）。净增量只有“续跑 + 落盘 + 笔口径”，而这十几个在调用方是一共 ~40 行。**留下的只有句柄**：`fork(Inherit, Name)` / `ephemeral()` |
+| **`Pie::spawn` / `pie.Batch` / `pie.Sample` / `pie.Stats` / `pie.ProgressBar` / 去重器（`Exact`/`Simhash`/`Minhash`）**（同日） | `spawn` 就是 `batch(..).sessions()` 的别名；去重器唯一消费者是 `Batch::dedup`（`src/dedup.rs` 630 行随之删掉）。Python 扇出的标准写法改看 `bindings/pie-py/examples/fanout.py` |
+| `Spawn` / `Ctx` | 与 `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
+| `Batch::inherit(Inherit)` | 批上当时只留无参 `.inherit()` + `.brief(text)`（整个 `Batch` 后来也删了） |
 | `ChatRequest` | 与“句柄旋钮”有 4 个字段重复；payload 归参数、旋钮归值类型 |
 | `Llm` 句柄（与 `LlmOptions`） | 2026-11-29 用户拍板：“无状态调用就是一个方法”。现在就是 `Pie::llm(prompt, LlmOptions)`；`Llm::text/chat/complete` 收成 `llm` 的返回值、`json`/`choose`/`judge` 成 `Pie` 的方法；`yes` 直接删（零消费者） |
 | `tape` / `recording` / `Cache` / `Hits` | 同一个拍板：回放/缓存两套设施与请求路径上的中间层（`ChatIntercept` / `ModelCall`）一并删 —— 指纹（`tape_key`）随之消失。代价：测试不再能“录一次回放”，改用按顺序回话的假端点（`seq_endpoint`，只在 `src/pie.rs` 的测试里） |
 | `Chat::{until, json}` / `Verdict` / `IntoUntil` | `then` 自己就能判停（`None` = 本段结束），不需要第二套判据词表；“每回合要 JSON”的需求极窄，删掉后要用就传 `RequestOptions`（低层） |
 | `BadLine` | 与 `ErrorPolicy` 是同一条轴（“遇到坏的怎么办”），合并 |
-| `pie.batch`（全局函数） | 纯别名 + 一次 Rust→Python→Rust 往返；主入口是 `p.batch(src)` |
+| `pie.batch`（全局函数） | 纯别名 + 一次 Rust→Python→Rust 往返；后来连 `p.batch` 也删了（见上） |
 | `Budget`（核心消费） | 只被绑定用来做两个预检/转发，核心库不再读它 |
 | `Agent`（类型别名） | 1.5.0 已把 `Agent` 并进 `Pie`，别名是历史残留 |
-| `pie::Item` / `ChildOutcome` | 合并成 `Sample`（管线元素与扇出产物是同一个“行”） |
+| `pie::Item` / `ChildOutcome` | 合并成 `Sample`；`Sample` 本身也于 2026-12-11 删了（扇出归调用方） |
 
 ## 6. 待办 / 验收 / 候选 / 开发环境 / 铁律
 
@@ -386,18 +392,15 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ### 验收（脚手架已就位）
 
 1. **真实 `seeds.jsonl` 端到端**：`examples/scenes_workflow.py`（阶段1 `p.chat(..).then(..)` 收敛 →
-   `p.brief()` → `p.spawn(pending, id="id").brief(brief).map(..).collect()`，`map` 里边跑边
+   `p.brief()` → 逐个 `p.fork(Inherit::Brief, Name::Id(scene_id))` + `asyncio.gather`，边跑边
    `Ledger.upsert` → 纯代码收口）。
    2026-11-22：例子已改到最新接口、种子已备（`examples/seeds.jsonl` 15 条，agent 任务场景）
    ——**等用户真跑一次**（只需 key；会真花钱：扩充 6 轮 + 每个场景一条子任务）。
-   例子刻意写成**一条直线**（无 argparse / 无辅助函数，只有个 `scene_count()`），读者应从上看下去就能
-   看出整体逻辑 —— 用户 2026-11-22 明确要求："不需要那么复杂"。
+   2026-12-11：扇出那段已重写成 asyncio（`fork` + `gather` + `Semaphore` + 自己画的一行进度）。
 
-2. **`python/pie/_batch.py`（657 行）＝ Rust `Batch` 的 Python 重写**，与“不搞两套”冲突。
-   收掉它只有两条路：① 删（Python 侧只留 `Batch` + `Ledger` + asyncio，批处理自己写 `asyncio.gather`）；
-   ② 绑 Rust `Batch`（`Batch::map` 的闭包经 `into_future` + `TaskLocals` 桥回 Rust）—— 但那样用户回调
-   **不能用 asyncio 原语**（`gather` / `sleep` / 队列都要 running loop，而回调跑在 tokio 线程驱动下）。
-   **待用户拍板**。
+2. ~~`python/pie/_batch.py`（657 行）＝ Rust `Batch` 的 Python 重写~~ —— **已拍板：两边一起删**
+   （2026-12-11）。理由：回调桥回 Rust（`into_future` + `TaskLocals`）能跑，但“两份实现必然漂”，
+   而真正值钱的三样（续跑 / 落盘 / 子会话身份）在调用方也就 40 行。
 
 ### 候选（用户点过名，未排期）
 
@@ -442,7 +445,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 - **SDK 的 `chat()` 不自动落盘**（2026-11-22 定位）：要显式 `p.save()`（核心库 `Pie::save`，绑定已补）；
   `persist(id)` 只给目录不写文件；子任务那边 `run_child` 自己调 `probe.save()`，所以子会话有文件。
-- **子任务默认带全套工具**（`Batch` 不设 `.tools(..)` 就跟随父 `Pie`）：拿它写数据/合成文本时要
+- **子会话默认跟随父的工具集**（`fork(..)` 不设 `.tools(..)` 就跟随）：拿它写数据/合成文本时要
   `.tools(pie.Registry())`（空表 = 零工具），否则模型会去 `ls`/`read` 整个仓库（实测一条 35 次 bash）。
 - **`timeout_seconds` 只有一个口径：静默期**（2026-11-22 统一）。流式 = 两个数据块之间（`stream.next()`
   一块一计时）；非流式 = `send_json` 用 `bytes_stream()` 逐块读 body、每块重置。**判据：只要还在进
@@ -450,14 +453,14 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   计时器在请求**第一次被 poll**（= 真发出去）时才创建。重试是**每次尝试各自计时**（`max_retries=5`
   最坏 ≈ 6 分钟）。**例外（未实施）**：文档上传服务端「解析完才回响应、中途零字节」→ 要 `max(它, 300)`
   且 `Timeout`/`504` 不重试，见 §4「Files API：文档支持」。
-- **SDK 默认 `stream = true`**（2026-11-22 用户定；`Inner.stream`）。`Pie::chat` / `Batch` 子任务走流式
+- **SDK 默认 `stream = true`**（2026-11-22 用户定；`Inner.stream`）。`Pie::chat` 走流式
   → `timeout_seconds` 按“等不到数据”计，每块重置；要回非流式 `p.stream(false)`（Python 已绑 `p.stream(False)`）。
   **`Pie::llm` 那条路（`llm/json/choose`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
 - **非流式救不了“服务端算完才发”**：真非流式后端中途没有字节，高思考/长输出照样撞满；这就是默认开流式
   的原因。撞了又被 `on_error="keep"` 静默丢掉 → “看起来没结果”。
 - **Files API（`upload_file` / `list_files` / `delete_file`）也走 `send`/`send_json`**（2026-11-22 补）：
   以前是裸 `send()`，连接死了永远挂着。全文件只剩 `send()` 里一处 `req.send()`。
-- `Pie.chat`/`Pie.spawn` 的报错一律是 `PieError`（`LlmError` 的类型与 `.status` 在绑定层被抹掉了）；
+- `Pie.chat` 的报错一律是 `PieError`（`LlmError` 的类型与 `.status` 在绑定层被抹掉了）；
   只有 `LlmClient.complete` / `llm()` 那条路拿得到 `LlmError`。
 
 ## 7. 观测（日志 / 进度 / tracing）
@@ -466,9 +469,9 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - **进度走 `log::progress(key, Option<&str>)`（`None` = 这串结束）**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
   重定向时一行一条）。`Chat::run` 每轮一行（`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个。
   策略步（`then` 循环）也会逐轮打同一行的 `✓ … · N step(s)`；卡在策略里时看不到行（那一轮还没开始）。
-- **`Batch` 的进度条** = `ProgressBar::basic()`（内部 `indicatif`，feature `progress`，非 tty 自动关）。
-  有进度条在画时 `log` 的就地刷新会挂起（`log::suspend_progress()`）——**别让两拨人抢 stderr 同一行**。
-  Python 侧：`p.spawn(...).progress(pie.ProgressBar.basic())`（传 `True` 会被**静默忽略**）。
+- **进度条不归库**（2026-12-11）：扇出时自己画（`indicatif` / `rich` / 手写 `\r`），
+  想静音逐回合收尾行就挂 `log::suspend_progress()`（Python：`with pie.suspend_progress():`）
+  —— **别让两拨人抢 stderr 同一行**。库内唯一还画东西的是 `log::Live`（chat 那一行，feature `progress`）。
 - **`tracing` 是库的日志出口**（targets：`pie::chat` / `pie::spawn` / `pie::llm`），库**不装 subscriber**；
   CLI 用 `PIE_LOG=pie::spawn=debug pie "…"`（TUI 形态不装）。写事件测试要用 `set_global_default`：
   thread-local 的 `set_default` 会被“callsite interest 已被别的用例缓存成 never”坑掉。
@@ -476,11 +479,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ## 8. 已知 bug（未修）
 
 
-- **`Pie::fork` 的子会话 key 只有毫秒精度**（`fork-<unix_ms>`）：同一毫秒里派生的兄弟会**撞同一个
-  `children/` 目录**（实测 concurrency=8 时 8 条只落到 6 个目录），两条会话往同一个 `session.jsonl` 里追加。
-  **2026-11-22 起 Python 扇出已不踩它**：`p.spawn(..)` 走核心库 `fork_owned(inherit, &item.id)`，
-  目录即 item id；受影响的只剩直接 `p.fork()` 连调（和 Rust 侧 `Pie::fork`）。根修：`src/pie.rs::fork`
-  加一个进程级 `AtomicU64` 序号（改了要 `maturin develop --release` 重编绑定）。
+- **`Pie::fork` 的子会话 key 只有毫秒精度**（`Name::Auto` → `fork-<unix_ms>-<序号>`）：同一毫秒里派生的兄弟
+  靠序号区分（已不再撞目录）；自己给 `Name::Id(..)` 的话重名**直接报错**（不悄悄覆盖）。
 
 ## 9. 已知取舍（别再当 bug 报）
 

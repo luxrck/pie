@@ -2,6 +2,34 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（删 `Batch` / `spawn` / 去重器：扇出归调用方）
+
+用户拍板：**“批的话是你用了批的语义（例如 tokio）再做呗，那和 Pie 也没啥关系了。”**
+落地就是删 —— 库只留**句柄**（`fork` 给身份、`chat`/`llm` 给动作、`on` 给观察），
+并发窗口 / 限流 / 续跑 / 进度条全部回调用方。
+
+- **删**：`Batch<T>`（23 个方法 + `impl Stream`）/ `Sample` / `Meta` / `Stats` / `Collected` /
+  `FromBatch` / `Source`+`Json`+`iter` / `Policy` / `ErrorPolicy` / `Failure` / `Tally` /
+  `Progress`+`ProgressState`+`ProgressBar` / `Pie::batch` / `Pie::spawn` / `SPAWN_CONCURRENCY`；
+  以及 `src/dedup.rs` 整个（`Exact`/`Simhash`/`Minhash` + `Key`/`Tokenizer`，唯一消费者是 `Batch::dedup`）。
+  `src/pie.rs` ≈ 2200 行（含测试）→ 剩 4900 行。
+- **绑定跟着瘦**：`pybatch.rs`(1041) / `progress.rs`(150) / `_batch.py`(48) / `Sample` 壳全部删，
+  `pie.Batch` / `Sample` / `Stats` / `ProgressBar` / `ProgressState` / `ExactDeduper` / `SimhashDeduper` /
+  `MinhashDeduper` / `p.batch` / `p.spawn` 都没了；绑定代码 5000 → ~2900 行。
+- **判据写进文档**：`docs/sdk.md` §1.3 换成“扇出 = 调用方自己写”（tokio 那段 20 行），§5 记进“删掉的”。
+- **例子重写**：`examples/scenes_workflow.py` 与 `bindings/pie-py/examples/fanout.py`（原 `batch.py`）
+  都改成 `fork(name=<id>)` + `asyncio.gather` + `Semaphore` + 自己画的 `\r` 进度，
+  扇出期间 `with pie.suspend_progress():` 把子会话的收尾行静音（以前这是 `Batch` 内部干的）。
+
+⚠ **代价要说清**：`resume` / `write_jsonl`(逐行 flush) / `@stage` 目录防撞 / 失败口径 这几样
+ 从“库保证”变成“每个脚本自己保证”—— 但每一件在调用方都是 10~15 行，而且不再有两份实现漂移。
+
+验证：`cargo test --lib` **636 passed**（删了 38 个 batch 用例，3 个改写成 `fork`/`ephemeral` 版：
+  `children_live_under_the_parent_session` / `cancel_propagates_to_children` /
+  `brief_snapshot_is_written_and_reported` / `ephemeral_pies_do_not_share_the_session_slot`）；
+  `pytest` **78 passed**（`test_batch.py` / `test_flow.py` 删，新增 `test_fanout_is_the_callers_job`）；
+  `fanout.py` 真跑一遍（打标 5 条 / 两个带 `read,bash` 的子 agent / 续跑 2+2）全绿。
+
 ## 2026-12-11（`pie.suspend_progress()`：把"这段时间别写进度"交给调用方）
 
 现场（`odata build --bar`）：odata 用 rich 画一条活条，pie 却往同一个 stderr 写**逐回合收尾行**
