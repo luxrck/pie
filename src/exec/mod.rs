@@ -170,7 +170,7 @@ impl Tool for Exec {
                 match value.get("event").and_then(serde_json::Value::as_str) {
                     Some("progress") => {
                         if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
-                            crate::log::progress(&key, text);
+                            crate::log::progress(&key, Some(text));
                         }
                     }
                     Some("stream") => {
@@ -208,7 +208,7 @@ impl Tool for Exec {
                 }
             };
             // 一次调用结束时把「进度块」撤掉（`progress()` 报的那行是**临时**的）。
-            crate::log::progress_done(&key, "");
+            crate::log::progress(&key, None);
             return outcome;
         }
         Err(ToolError(

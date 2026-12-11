@@ -8,8 +8,8 @@
 //! 非 TUI（一次性 / `--stat` 等）没人装 sink，行为与以前一致：直接 `eprintln!`。
 //!
 //! 两类含义不同：`warn` 是**一条独立告警**（进消息流就是一条新提示）；`progress` 是**进度**
-//! （同一个东西在往前走）——TUI 侧把同 `key` 的进度**就地更新**成单个块；`progress_done`
-//! 宣布这串进度结束（成功或放弃），TUI 侧把那个块撤掉。`key` 由发进度的一方给，这样并行的
+//! （同一个东西在往前走）——TUI 侧把同 `key` 的进度**就地更新**成单个块；
+//! `progress(key, None)` 宣布这串结束（成功或放弃），TUI 侧把那个块撤掉。`key` 由发进度的一方给，这样并行的
 //! 两条流程（回合请求 / 启动时拉模型列表）各占一块，不会互相覆盖。
 //!
 //! **退避重试是特例**（[`retry`]）：它带结构化信息（第几次 / 共几次 / 退避多久），TUI 侧
@@ -130,11 +130,20 @@ pub fn debug(msg: impl Into<String>) {
 }
 
 /// 一行**进度**（详见 [`Kind::Progress`]）：TUI 侧会把同一 `key` 的进度写进同一个块。
-pub fn progress(key: &str, msg: impl Into<String>) {
+/// 一行**进度**：TUI 侧把同一 `key` 的进度**就地刷新**成同一个块。
+///
+/// `Some(text)` = 这一串进度现在到哪了；`None` = **这串结束了**（TUI 撤掉那块；
+/// 非 TUI 时就地刷出最终形态后换行）。两个语义一个函数 —— 它们本来就是同一个块的开与关，
+/// 分成两个名字只会让人问“为什么 ui.progress 有一个、log::progress 有一个”。
+pub fn progress(key: &str, text: Option<&str>) {
+    let (kind, text) = match text {
+        Some(text) => (Kind::Progress, text.to_string()),
+        None => (Kind::ProgressDone, String::new()),
+    };
     emit(Notice {
-        kind: Kind::Progress,
+        kind,
         key: key.to_string(),
-        text: msg.into(),
+        text,
         retry: None,
     })
 }
@@ -155,11 +164,6 @@ pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
 
 /// [`crate::ui::status`] 原来住在这里（`Kind::Status`），搬走的判据是「非 TUI 模式下它有没有
 /// 意义」：一次性模式没有状态栏，它是那儿一个永远静默的分支。
-///
-/// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
-/// 这串进度（`key`）结束了：TUI 侧把那个块撤掉（成功、放弃都算结束）。
-///
-/// `text` 非空 = 收尾那一行打完再换行（非 TUI 时就地刷新出最终形态，如 `✓ 3 轮 · 8 steps`）。
 /// **流式输出**（`exec` 打印的东西 / `bash` 跑到一半的输出）：`key` = 哪个工具（现在就
 /// 是工具名）：TUI 把它**追加到那条正在跑的工具行正文**里。非 TUI 形态一律丢掉。
 pub fn stream(key: &str, chunk: impl Into<String>) {
@@ -167,15 +171,6 @@ pub fn stream(key: &str, chunk: impl Into<String>) {
         kind: Kind::Stream,
         key: key.to_string(),
         text: chunk.into(),
-        retry: None,
-    })
-}
-
-pub fn progress_done(key: &str, text: impl Into<String>) {
-    emit(Notice {
-        kind: Kind::ProgressDone,
-        key: key.to_string(),
-        text: text.into(),
         retry: None,
     })
 }
@@ -314,7 +309,7 @@ impl Live {
         let quiet = !ui;
         if !quiet {
             // 有界面（TUI）→ 先把这一块建出来，之后 `set` 就地刷新它
-            progress(key, text.clone());
+            progress(key, Some(&text));
         }
         Self {
             inner: Arc::new(LiveInner {
@@ -349,7 +344,7 @@ impl Live {
             return;
         }
         if !self.inner.quiet {
-            progress(&self.inner.key, text);
+            progress(&self.inner.key, Some(&text));
         }
     }
 
@@ -394,7 +389,7 @@ impl Live {
                 line(text);
             }
         } else {
-            progress_done(&self.inner.key, text);
+            progress(&self.inner.key, Some(&text));
         }
     }
 }
@@ -412,7 +407,7 @@ impl LiveInner {
             return;
         }
         if !self.quiet {
-            progress_done(&self.key, "");
+            progress(&self.key, None);
         }
     }
 }
@@ -614,8 +609,8 @@ mod tests {
             true
         });
         warn(format!("[retry] 第 {} 次", 2));
-        progress("流式请求", "[retry] 第 3 次");
-        progress_done("流式请求", "");
+        progress("流式请求", Some("[retry] 第 3 次"));
+        progress("流式请求", None);
         assert_eq!(
             ours(&seen.lock().unwrap()),
             [

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -1775,3 +1776,44 @@ def test_chat_tools_accepts_a_registry(env):
     p = pie.Pie(config=cfg)
     chat = p.chat("x").tools(tools)
     assert isinstance(chat, pie.Chat)
+
+
+async def _say(p, text: str) -> None:
+    """跑一句（`Chat` 惰性：必须在事件循环里 await）。"""
+    await p.chat(text).max_steps(2)
+
+
+def test_suspend_progress_silences_the_close_line(env, tmp_path: Path, capfd) -> None:
+    """`with pie.suspend_progress():` 期间**一条进度/收尾行都不写**，退出后恢复。
+
+    odata `build` 自己画活条时就靠它把 stderr 让出来（`Batch` 内部用的同一个计数）。
+    抓的是 **fd 2**（Rust 的 `eprintln!` 写 fd，`capsys` 抓不到 → 必须 `capfd`）。
+    """
+    cfg, *_rest = env
+    p = pie.Pie(config=cfg).at(str(tmp_path / "ws"))
+
+    asyncio.run(_say(p, "第一句"))
+    assert "第一句" in capfd.readouterr().err, "不挂起时该有收尾行"
+
+    with pie.suspend_progress() as s:
+        assert isinstance(s, pie.Suspend)
+        q = pie.Pie(config=cfg).at(str(tmp_path / "ws2"))
+        asyncio.run(_say(q, "第二句"))
+    assert "第二句" not in capfd.readouterr().err, "挂起期间一个字都不该写"
+
+    asyncio.run(_say(p, "第三句"))
+    assert "第三句" in capfd.readouterr().err, "退出 with 后要恢复"
+
+
+def test_suspend_progress_is_nestable_and_close_is_idempotent(env, tmp_path: Path, capfd) -> None:
+    cfg, *_rest = env
+    outer = pie.suspend_progress()
+    inner = pie.suspend_progress()
+    inner.close()
+    inner.close()  # 幂等：重复 close 不该把计数减成负数
+    p = pie.Pie(config=cfg).at(str(tmp_path / "ws3"))
+    asyncio.run(_say(p, "嵌套"))
+    assert "嵌套" not in capfd.readouterr().err, "外层还挂着 → 仍然静默"
+    outer.close()
+    asyncio.run(_say(p, "恢复"))
+    assert "恢复" in capfd.readouterr().err, "全部 close 之后恢复"

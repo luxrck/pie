@@ -463,7 +463,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ## 7. 观测（日志 / 进度 / tracing）
 
 
-- **进度走 `log::{progress, progress_done}`**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
+- **进度走 `log::progress(key, Option<&str>)`（`None` = 这串结束）**（TUI 装 sink 就地刷新块；非 TUI 在 tty 上就地刷新一行、
   重定向时一行一条）。`Chat::run` 每轮一行（`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个。
   策略步（`then` 循环）也会逐轮打同一行的 `✓ … · N step(s)`；卡在策略里时看不到行（那一轮还没开始）。
 - **`Batch` 的进度条** = `ProgressBar::basic()`（内部 `indicatif`，feature `progress`，非 tty 自动关）。

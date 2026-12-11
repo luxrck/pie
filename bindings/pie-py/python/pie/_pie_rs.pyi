@@ -564,6 +564,29 @@ def allm(
 ) -> Coroutine[Any, Any, str]:
     """`llm` 的**异步**版：跑在进程级 runtime 上（不占线程）；⚠ 要求运行中的 asyncio loop。"""
 
+class Suspend:
+    """**挂起进度输出**的凭据（= Rust `pie::log::Suspend`）：`with` 退出 / `close()` / 被回收时恢复。
+
+    进程级、**计数**（可嵌套）：期间所有会话的 `progress` 与逐回合收尾行都不写
+    stderr / TUI；`pie.log` 的告警（`Kind::Warn`）照旧穿透。
+
+    典型用法（自己画活条时把屏幕让出来）：:
+
+        with pie.suspend_progress():
+            await p.chat("...")
+    """
+
+    def close(self) -> None:
+        """恢复（幂等：重复调只生效一次；不调也行，对象被回收时自然恢复）。"""
+    def __enter__(self) -> "Suspend": ...
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None: ...
+
+
+def suspend_progress() -> Suspend:
+    """挂起进度输出（见 [`Suspend`]）：返回的对象 drop / `close()` / 退出 `with` 时恢复。"""
+...
+
+
 def version() -> str: ...
 
 # ---------------------------------------------------------------- Chat（对话流）

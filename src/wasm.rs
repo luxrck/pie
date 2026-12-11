@@ -381,10 +381,7 @@ impl Ctx {
 
     fn progress_inner(&mut self, key: String, text: Option<String>) {
         let key = format!("{}:{key}", self.name);
-        match text {
-            Some(text) => crate::log::progress(&key, text),
-            None => crate::log::progress_done(&key, ""),
-        }
+        crate::log::progress(&key, text.as_deref());
     }
 
     fn log_inner(&mut self, level: u8, message: String) {

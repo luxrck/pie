@@ -1190,7 +1190,7 @@ impl LlmClient {
             }
         };
         // 这串重试结束了（成功或放弃）：让界面把那个进度块撤掉（没重试过就是空操作）
-        crate::log::progress_done(what, "");
+        crate::log::progress(what, None);
         result
     }
 

@@ -357,6 +357,49 @@ fn list_sessions(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
     Ok(list.into_any().unbind())
 }
 
+/// 挂起**进度类**输出（`progress` / 收尾行）：`with suspend_progress(): …` 或手动 `close()`。
+///
+/// 进程级、**计数**（可嵌套）：期间所有会话的进度都不写 stderr / TUI；`pie.log` 的告警
+/// （`Kind::Warn`）照旧穿透。`Batch` 内部用的就是同一个计数 —— 所以「我自己画活条」时
+/// 挂上它，屏幕就只剩你那一条。
+///
+/// 典型用法（odata `build` 的 Ticker）：``with pie.suspend_progress(): t.start()``，
+/// 或在活条的生命周期里持着这个对象。
+#[pyclass(name = "Suspend")]
+pub struct PySuspend {
+    /// `Drop` 即恢复；`close()` / 退出 `with` 会把它 take 走（幂等）
+    inner: Option<pie::log::Suspend>,
+}
+
+#[pymethods]
+impl PySuspend {
+    /// 恢复（幂等：重复调只生效一次）。不调也行 —— 对象被回收时自然恢复。
+    fn close(&mut self) {
+        self.inner.take();
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc: &Bound<'_, PyAny>,
+        _tb: &Bound<'_, PyAny>,
+    ) {
+        self.inner.take();
+    }
+}
+
+/// 挂起进度输出（见 [`PySuspend`]）：返回的对象 drop / `close()` / 退出 `with` 时恢复。
+#[pyfunction]
+fn suspend_progress() -> PySuspend {
+    PySuspend {
+        inner: Some(pie::log::suspend_progress()),
+    }
+}
+
 #[pyfunction]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -366,6 +409,8 @@ fn version() -> &'static str {
 fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(suspend_progress, m)?)?;
+    m.add_class::<PySuspend>()?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
     #[cfg(feature = "asyncio")]
     m.add_function(wrap_pyfunction!(arun, m)?)?;
