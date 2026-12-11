@@ -6668,7 +6668,7 @@ mod tests {
         );
         {
             let guard = app.session.try_lock().expect("空闲");
-            assert_eq!(guard.windows.len(), 1, "会话手上多了一个窗口块");
+            assert_eq!(guard.compaction.windows.len(), 1, "会话手上多了一个窗口块");
             assert_eq!(guard.messages.len(), 2, "system + 窗口摘要");
         }
 

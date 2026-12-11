@@ -280,7 +280,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   只取 `Text` 会把它吞成空串。传图决策**不看模型名**（`model_supports_files` 白名单已删，2026-11-29）。
 - **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
   per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
-  （`Session::enforce_document_budget`，`doc_files` 集合认哪些 id 是文档；认不出时按 400 兜底全算上）。
+  （`Session::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
 - 事件形状（**词汇表一处定义**：`event.rs` 的 serde `tag = "type"` + `rename_all = "snake_case"`，
   `Event::name()` 与之一致、有契约测试钉住）：`TurnEvent::{ContentDelta{text}, ReasoningDelta{text},
   ToolCall{name, arguments}, ToolResult{name, text, arguments, images}, Message{message}, Answer{text}}`

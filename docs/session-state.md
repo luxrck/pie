@@ -104,7 +104,7 @@
 
 判据：**`Session::load` 必须先读到、才能把自己构造出来的东西，留在 `meta.json`**。把「构造自身
 所需」塞进「按需懒建的槽表」是循环依赖（要先有 Session 才能拿到 state，而 state 的内容决定
-Session 怎么建）。顺带说明这条线早就在：`Session.available_models` 上就写着「不持久化」。
+Session 怎么建）。顺带说明这条线早就在：`Session.model_ids()`（从 `model_infos` 派生）上就写着「不持久化」。
 
 ### 3.2 拆分的真理由 / 真成本
 

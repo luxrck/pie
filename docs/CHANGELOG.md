@@ -2,6 +2,38 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
+
+`session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：
+
+**字段：31 → 25**
+- 删 **`parent`**（**只写不读**：四处赋值，零处读取；真相一直是 `journal.header.parent`）。
+  顺带修了一个真 bug：`-w`/`-s` 打开子会话时的「已接管」提示**从来没生效过** —— 它只清了内存里那份
+  副本，header 还留着 `parent`，`-r` 照样跳过。现在清 header + `mark_dirty()`，下次 `save` 重写时生效。
+- 删 **`available_models`**（从 `model_infos` 派生）→ 新增 `pub fn model_ids()`。
+- 删 **`doc_files`**（是 `files` 的子集）→ `FileEntry.kind: FileKind::{Image, Doc}`，文档预算按它算。
+- 四个字段组合并（生命周期完全一致）：`system`+`system_logged` → `SystemState{prompt, logged}`；
+  `compaction_events`+`windows`+`watermark_stale` → `CompactionState`；
+  `durable`+`autosave`+`dirty`+`saved` → `Persist`；`files`+`files_synced` → `Attachments`。
+
+**方法**
+- 删 `canceller()`（与 `cancel_handle()` 逐字相同）与 `push_assistant()`（仓内零引用）；
+- `apply_system()` + `note_system()` → **`commit_system()`**（它们总是成对：只写一处会一半生效）；
+- `refresh_system_prompt()` / `refresh_runtime_state()` → **`sync_system(SystemSync::Full | Runtime)`**；
+- `resolve_model_info()` 不再自己 `fetch_models()`，复用 `models()`（一条拉取路径）；
+- `push_message_inner(msg, false)` 那个布尔参数 → **`push_injected(msg)`**（+ `push_view` 收尾）。
+
+**拆函数**：`run_turn`/`aturn_inner` **290 → 41 行**（“问一次模型 + 三类可自愈重试 + 记账 + 落历史”
+抽成 `model_step`，124 行）；`load` **258 → 190 行**（`load_legacy_meta` / `materialize_fork` 各 ~35 行）。
+
+**热路径**
+- `pull_inbox_file`（**每步开头**跑）：以前把整个 `inbox.jsonl` 读进内存再按 `pos` 切片，
+  现在 `seek(pos)` 只读尾巴；
+- `refresh_runtime_state`（每回合）：以前**渲染整份 prompt 两次**只为比较，现在只比 runtime 那一节。
+
+验证：`cargo test --lib` 636 passed、`--features wasm` 646 passed；`cargo fmt --check` 干净；
+绑定 `maturin develop --release` + `pytest` 77 passed；`pie` 已重装。
+
 ## 2026-12-11（扩展动作名 `inject_context` → `inject`：不做向后兼容）
 
 上一笔只改了 Rust/Python 的方法名，把扩展那条 **wire 动作名**留着当“契约”。

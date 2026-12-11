@@ -122,6 +122,70 @@ const MESSAGES_FILE: &str = "messages.jsonl";
 /// `save()` 把里面的目录 `rename` 到 `<sessions>/<id>/` 就算“提升”。
 pub(crate) const STAGING_DIR: &str = ".staging";
 
+/// system prompt 的两份状态：当前那份 + **上次写进日志的形状**（增量 diff 的基线）。
+#[derive(Debug, Clone)]
+struct SystemState {
+    /// 当前那份（`chat(messages)` 给了 `system` 时就是那份覆盖，`is_verbatim()` 为真）。
+    prompt: crate::config::SystemPrompt,
+    /// `system_state()` 的形状（`(verbatim, 分节)`）：`note_system` 拿它算增量；
+    /// `None` = 还没写过基线（建会话时来自 system 消息）。
+    logged: Option<(bool, Vec<(String, String)>)>,
+}
+
+/// [`Session::sync_system`] 的两档：整份重建 / 只换运行时那一节。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemSync {
+    Full,
+    Runtime,
+}
+
+/// 压缩相关的一切：事件流水 + 窗口块 + 水位是否过时。
+///
+/// 三个字段的生命周期完全一致（`load` 一起重建、`save`/`rebuild_journal` 一起用、
+/// `maybe_compact_tracked` 一起改），所以住一个结构里。
+#[derive(Debug, Clone, Default)]
+pub struct CompactionState {
+    /// 已发生的压缩事件（每条落盘成 `custom{compaction_event}`；复盘 / 窗口登记靠它）。
+    pub events: Vec<context::CompactEvent>,
+    /// 历史窗口块（会话级压缩产出）：由 `custom{compaction_event}` 里的 `Session` 变体重建。
+    pub windows: Vec<PathBuf>,
+    /// 水位（[`Session::usage`] 的 `prompt_tokens`）**已经过时**：自上次 API 上报以后发生过压缩。
+    ///
+    /// 压缩是「换表示」（轮次原文落盘 + 指针/摘要），**服务端报告的那个数不会跟着变** ——
+    /// 拿旧数字再判一次水位就会立刻再压一次。所以压缩 / `/clear` 之后一律**先等一次新上报**。
+    watermark_stale: bool,
+}
+
+/// 落盘状态：能不能丢 / 要不要自动写 / 要不要整份重写 / 写到第几条。
+#[derive(Debug)]
+struct Persist {
+    /// 已经**提升**了吗（`false` = 还在 `.staging/` 里，活不过本进程）。
+    ///
+    /// 为什么不是 `path: Option<PathBuf>`：`path` 还当会话名/回显用（要一直有值）；
+    /// 而“要不要活过进程”是另一件事 —— 只影响 `save()`（提升）与 `Drop`（删目录）。
+    durable: bool,
+    /// 每来一条消息就追加进 `session.jsonl`？（普通会话 `true`；**暂存会话 `false`** ——
+    /// 它攒着，直到 `save()` 提升时一次写清。写盘就只在 [`Session::flush_append`] 一处判。）
+    autosave: bool,
+    /// 视图被**就地改过**（`reset` / 前置历史 / 换目录）→ 下次 `save` 整份重写（压实）。
+    ///
+    /// 压缩**不**走这条：它落成 `compaction` 条目（投影已实现，见 `entry.rs`），日志仍然只追加。
+    dirty: bool,
+    /// 已经落盘的 entry 条数（只追加的游标）。
+    saved: std::sync::atomic::AtomicUsize,
+}
+
+/// 附件登记：会话内副本的 `file_id` 缓存 + 文档预算流水。
+///
+/// **运行时数据、不落盘**：能从 `GET /files` 重建（见 [`Session::sync_files`]），丢了只是重传一次。
+#[derive(Debug, Clone, Default)]
+pub struct Attachments {
+    /// `<本地副本主干>#<purpose>`（`file-<hash>#user_data`）→ 上传件。
+    pub files: HashMap<String, FileEntry>,
+    /// `files` 是否已跟服务端同步过（一次会话一次；失败也置位，别每条消息都试）。
+    synced: bool,
+}
+
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
@@ -131,14 +195,8 @@ pub struct Session {
     /// 写法**一模一样**（压缩 / spill / 租约 / 收件箱全照常），只是 `durable == false`：
     /// `save()` 会把它 `rename` 到 `<sessions>/<id>/`（“提升”），而 `Drop` 时没提升的会被删。
     pub path: PathBuf,
-    /// 已经**提升**了吗（`false` = 还在 `.staging/` 里，活不过本进程）。
-    ///
-    /// 为什么不是 `path: Option<PathBuf>`：`path` 还当会话名/回显用（要一直有值）；
-    /// 而“要不要活过进程”是另一件事 —— 只影响 `save()`（提升）与 `Drop`（删目录）。
-    durable: bool,
-    /// 每来一条消息就追加进 `session.jsonl`？（普通会话 `true`；**暂存会话 `false`** ——
-    /// 它攒着，直到 `save()` 提升时一次写清。写盘就只在 [`Session::flush_append`] 一处判。）
-    autosave: bool,
+    /// 落盘状态：能不能丢 / 要不要自动写 / 要不要整份重写 / 写到第几条。
+    persist: Persist,
     /// 配置快照（压缩水位 / 压缩参数（含保护窗口）/ 数据目录都从它取）。
     pub config: Config,
     /// 模型后端（会话自己持有）。
@@ -163,33 +221,18 @@ pub struct Session {
     /// [`Session::drain_inbox`] 取走、变成带 `source` 的 user 消息。
     /// **和 `Cancel` 分工**：`stop` / Esc 走 `Cancel`（立即），递话走这里（回合边界）。
     pub inbox: crate::inbox::Inbox,
-    /// 压缩事件流水（每条落盘成 `{kind, ts, path, hash, summary?}`，`kind` 就是类型标签；
-    /// 旧会话里的键是 `raw_path` / `raw_hash`，靠 `CompactEvent` 的 serde alias 读回）。
-    ///
-    /// 以前单独 append 到 `~/.pie/context/<会话名>.manifest.jsonl`；现在**只住内存**，
-    /// `save()` 时逐条落成 `custom{compaction_event}`（追写）——于是它跟消息里的 `compaction` 指针
-    /// **同一趟车**，不会出现「账记了、指针没记」（没 `save()` 的暂存会话呢？ 它自己 `Drop` 就没了，
-    /// 指针也跟着作废，仍然是自洽的）。
-    pub compaction_events: Vec<context::CompactEvent>,
+    /// 压缩的一切：事件流水 + 窗口块 + 水位是否过时（见 [`CompactionState`]）。
+    pub compaction: CompactionState,
     /// 完整历史（`messages[0]` 是当前 system prompt）——**当前视图**（投影后的）。
     ///
-    /// 真相是 [`Session::log`]（append-only 的 entry 流）；`messages` 是它投影出来的视图。
+    /// 真相是 [`Session::journal`]（append-only 的 entry 流）；`messages` 是它投影出来的视图。
     /// 压缩不改历史，而是落一条 `compaction` 条目（下次投影时生效）→ "视图第几条" 对
-    /// "日志哪条 entry" 的翻译表见 [`Session::ids`]。
+    /// "日志哪条 entry" 的翻译表见 `Session::ids`（`pub(crate)`）。
     pub messages: Vec<Message>,
-    /// **整份 system prompt 的覆盖**：`chat(messages)` 开头带 `system` 消息时设（见
-    /// [`Session::push_messages`]）。`Some` = 它**就是**发出去的那条 system（照抄）：
-    /// 不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态。
-    ///
-    /// 落成 `custom{system}`（last-wins）：`-r` 载入、`/clear`、压缩压实都认它 —— 否则用户注入的
-    /// 角色提示会在恢复会话时**静默消失**（比一开始就不支持更坏）。
-    system: crate::config::SystemPrompt,
-    /// 「日志里那份」提示词：`(verbatim, 折叠后的分节)` —— 增量 patch 的基线。
-    system_logged: Option<(bool, Vec<(String, String)>)>,
+    /// 整份 system prompt（`chat(messages)` 的覆盖 + 落日志的基线）——见 [`SystemState`]。
+    system: SystemState,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
     pub journal: crate::entry::Journal,
-    /// 已经落盘的 entry 条数（只追加的游标）。
-    saved: std::sync::atomic::AtomicUsize,
     /// 已经写进日志的 `custom` 状态（`custom_type → data`）：用来判"这条状态变了没"，
     /// 避免每轮都把同一份插件状态重写一遍。
     custom_written: HashMap<String, serde_json::Value>,
@@ -201,43 +244,14 @@ pub struct Session {
     /// 视图开头有多少条是**父会话的前缀**（fork-delta）：这些不进本会话的 entry 流
     /// （父的 `session.jsonl` 已经是它们的真相，header.fork 指向那个点）。
     prefix_len: usize,
-    /// 视图被**就地改过**（`reset` / 前置历史 / 换目录 `rehome`）→ 下次 `save` 整份重写（压实）。
-    ///
-    /// 压缩**不**走这条：它落成 `compaction` 条目（投影已实现，见 `entry.rs`），日志仍然只追加。
-    /// 剩下这几条都是"无法用 entry 表达"的不规则改动。
-    dirty: bool,
     /// 用量：token 是最近一次上报值，`calls` 累计（见 `UsageTracker`）。
     pub usage: UsageTracker,
-    /// 水位（[`Session::usage`] 的 `prompt_tokens`）**已经过时**：自上次 API 上报以后发生过压缩。
-    ///
-    /// 压缩是「换表示」（轮次原文落盘 + 指针/摘要），**服务端报告的那个数不会跟着变** ——
-    /// 拿旧数字再判一次水位就会立刻再压一次（用户看到的是“我刚 `/compact` 完，下一句又来一次”）。
-    /// 所以压缩 / `/clear` 之后一律**先等一次新的上报**再判水位；上报一到就清掉这个标记。
-    watermark_stale: bool,
-    /// 历史窗口块（会话级压缩产出）：由 `custom{compaction_event}` 里的 `Session` 变体重建，
-    /// 不单独落盘。
-    pub windows: Vec<PathBuf>,
-    /// 附件上传缓存：`<本地副本主干>#<purpose>`（`file-<hash>#user_data`）→ 上传件。
-    /// **运行时数据、不落盘** —— 能从 `GET /files` 重建（见 [`Session::sync_files`]），
-    /// 丢了只是重传一次。
-    pub files: HashMap<String, FileEntry>,
-    /// 哪些 `file_id` 是**文档**（PDF / Office / 表格 / 电子书）：服务端每请求最多收 20 个文档块，
-    /// 超出前要把最老的降级掉（[`Session::enforce_document_budget`]）。**运行时数据、不落盘**：
-    /// 上传时登记，`-r` 之后由 [`Session::sync_files`] 按文件名扩展名重新认回来。
-    doc_files: std::collections::HashSet<String>,
-    /// `files` 是否已跟服务端同步过（一次会话一次；失败也置位，别每条消息都试）。
-    files_synced: bool,
+    /// 附件登记（`file_id` 缓存 + 文档预算流水）——见 [`Attachments`]。
+    pub attachments: Attachments,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
     pub title: Option<String>,
-    /// **父会话 id**：`Some` = 这是某个工具开的子会话（落成 header 的 `parent`）。
-    ///
-    /// 与主会话**平级**（都在 `sessions/` 下）——`sessions -l` 与 `-r` 按它过滤，
-    /// `pie -s <子会话>` 显式打开时清空 = **接管**（从此是正常会话）。
-    pub parent: Option<String>,
     /// 用户消息条数（载入时按历史重算）。
     pub turn_count: usize,
-    /// 启动时拉取的可用模型 id（`/model` 的候选；**不持久化**）。
-    pub available_models: Option<Vec<String>>,
     /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
     model_infos: Option<Vec<crate::llm::ModelInfo>>,
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
@@ -265,7 +279,7 @@ impl Drop for Session {
         crate::inbox::unroute(&self.path);
         // **没提升的暂存会话用完就丢**：目录（连同 `context/` spill、`files/` 副本、`children/`）
         // 一起删。提升过的（`durable = true`，或本来就是普通会话）不动。
-        if !self.durable && self.path.exists() {
+        if !self.persist.durable && self.path.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
         self.bus.send(
@@ -283,6 +297,12 @@ impl Drop for Session {
 /// （中途插进来的工具调用不算停）。量到的毫秒数写进本回合的 assistant 消息（`thought_ms`，
 /// 只进会话文件），退出再 `pie -r` 回来才还原得出这一行——`reasoning_content` 只说"思考过"，
 /// 没说是多久。非流式没有增量事件 → 量不到（实时视图那边同样不显示这行）。
+/// 「问一次模型」的产物：答复正文 + 这一批工具调用（`run_turn` 只用这两样）。
+struct StepResult {
+    answer: Option<String>,
+    tool_calls: Vec<ToolCall>,
+}
+
 #[derive(Default)]
 struct ThoughtClock {
     started: Option<std::time::Instant>,
@@ -350,9 +370,14 @@ impl Session {
         )
     }
 
+    /// 标记“视图被就地改过 → 下次 `save` 整份重写”（接管子会话这类改 header 的场合用）。
+    pub fn mark_dirty(&mut self) {
+        self.persist.dirty = true;
+    }
+
     /// 已经**提升**（活过进程）了吗？`false` = 还在 `.staging/` 里，`Drop` 就删。
     pub fn is_durable(&self) -> bool {
-        self.durable
+        self.persist.durable
     }
 
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
@@ -361,11 +386,16 @@ impl Session {
     #[allow(dead_code)]
     pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
         let infos = self.llm.fetch_models().await?;
-        let ids: Vec<String> = infos.iter().map(|m| m.id.clone()).collect();
         self.model_infos = Some(infos); // 顺手把能力信息留下（窗口 / 输出上限 / 思考档位）
-        self.available_models = Some(ids.clone());
         self.apply_model_info();
-        Ok(ids)
+        Ok(self.model_ids().unwrap_or_default())
+    }
+
+    /// 可用模型 id（`/model` 的候选）：从 `model_infos` **派生**，不再单独存一份。
+    pub fn model_ids(&self) -> Option<Vec<String>> {
+        self.model_infos
+            .as_ref()
+            .map(|infos| infos.iter().map(|m| m.id.clone()).collect())
     }
 
     /// 解析**当前模型**的能力信息：窗口、单次输出上限、思考档位。
@@ -381,14 +411,12 @@ impl Session {
         // 假端点不用多伺候一个连接）。`auto` 才问服务端；其能力信息一旦到手（比如 TUI
         // 启动时 `/model ` 候选已经拉过）就顺手用上。
         if self.config.context_window.is_none() && self.model_infos.is_none() {
-            match self.llm.fetch_models().await {
-                Ok(infos) => self.model_infos = Some(infos),
-                Err(e) => {
-                    crate::notice::warn(format!(
-                        "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
-                    ));
-                    return;
-                }
+            // 走**同一条**拉取路径（`models()` 顺便 `apply_model_info`），别两份实现
+            if let Err(e) = self.models().await {
+                crate::notice::warn(format!(
+                    "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
+                ));
+                return;
             }
         }
         // 有信息才应用：显式配了 `context_window` 且从没拉过 → 什么也不做（也不再告警，
@@ -523,34 +551,22 @@ impl Session {
         }
     }
 
-    /// 从会话目录恢复：主路是 `session.jsonl`（header + entry 投影），老会话回退
-    /// `meta.json` + `messages.jsonl`。
-    pub fn load(
-        dir: &Path,
-        config: &Config,
-        llm: LlmClient,
-        registry: Registry,
-    ) -> Result<Self, String> {
-        let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
-        // meta.json 已经**退场**（真相层只有 `session.jsonl`），但老会话还在用它 → 有就读、没就跳过。
-        // 优先级：日志里的值（`custom` / header）胜过 meta（下面的 fallback 只在日志里没有时生效）。
-        let meta_path = dir.join(META_FILE);
-        let meta: Value = fs::read_to_string(&meta_path)
+    /// 老会话的 `meta.json` 兜底（**真相层只有 `session.jsonl`**，这个文件已退场）。
+    ///
+    /// 有就读、没就跳过；日志里的值（`custom` / header）后面会盖过它 —— 这里只是"日志里没有时"的起点。
+    fn load_legacy_meta(&mut self, dir: &Path) {
+        let meta: Value = fs::read_to_string(dir.join(META_FILE))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_else(|| json!({}));
         if let Some(u) = meta.get("usage") {
-            session.usage = serde_json::from_value(u.clone()).unwrap_or_default();
+            self.usage = serde_json::from_value(u.clone()).unwrap_or_default();
         }
-        session.title = meta
+        self.title = meta
             .get("title")
             .and_then(Value::as_str)
             .map(str::to_string);
-        session.parent = meta
-            .get("parent")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        session.windows = meta
+        self.compaction.windows = meta
             .get("windows")
             .and_then(Value::as_array)
             .map(|a| {
@@ -562,7 +578,7 @@ impl Session {
             .unwrap_or_default();
         // 压缩事件流水（与消息里的 `compaction` 指针同车落盘）
         // 逐条解析：单条坏（手改过？）只丢那条，不让整份流水变空
-        session.compaction_events = meta
+        self.compaction.events = meta
             .get("compaction_events")
             .and_then(Value::as_array)
             .map(|a| {
@@ -571,6 +587,58 @@ impl Session {
                     .collect()
             })
             .unwrap_or_default();
+    }
+
+    /// 把 `header.fork` 指的那段**父会话前缀**物化进 `messages`（fork-delta）。
+    ///
+    /// 父的原文不进本会话文件（`header.fork` 只是指针），所以每次载入都要去父文件投影一次。
+    /// 失败给的是**可操作**的错（"改用 Inherit::Brief"），因为 fork 点被父的压缩/压实毁掉是常态。
+    fn materialize_fork(
+        &mut self,
+        dir: &Path,
+        prefix_ids: &mut Vec<Option<String>>,
+    ) -> Result<(), String> {
+        let Some(fork) = self.journal.header.fork.clone() else {
+            return Ok(());
+        };
+        let parent_dir = dir.join(&fork.path);
+        let parent_log = crate::entry::read(&parent_dir.join(crate::entry::FILE)).map_err(|e| {
+            format!(
+                "父会话读不出来（fork 点 {} 在 {}）：{e}",
+                fork.entry,
+                parent_dir.display()
+            )
+        })?;
+        let parent_proj =
+            crate::entry::project(&parent_log, Some(&fork.entry)).map_err(|e| {
+                format!(
+                    "fork 点 {} 已不在父会话里（父可能被压缩/压实过）：{e} \n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话",
+                    fork.entry
+                )
+            })?;
+        let mut prefix: Vec<Message> = Vec::new();
+        for (m, id) in parent_proj.messages.into_iter().zip(parent_proj.ids) {
+            if m.role == "system" {
+                continue;
+            }
+            prefix.push(m);
+            prefix_ids.push(id);
+        }
+        self.prefix_len = prefix.len();
+        self.messages.splice(1..1, prefix);
+        Ok(())
+    }
+
+    /// 从会话目录恢复：主路是 `session.jsonl`（header + entry 投影），老会话回退
+    /// `meta.json` + `messages.jsonl`。
+    pub fn load(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Self, String> {
+        let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
+        session.load_legacy_meta(dir);
         // 消息来源：**v3 走 entry 流**（`session.jsonl`）；老会话（`messages.jsonl`）兜底读，
         // 下一次 `save` 就会把真相层重建成 entry 流。
         let log_path = dir.join(crate::entry::FILE);
@@ -582,6 +650,7 @@ impl Session {
             let journal = crate::entry::read(&log_path)?;
             let proj = crate::entry::project(&journal, None)?;
             session
+                .persist
                 .saved
                 .store(journal.entries.len(), std::sync::atomic::Ordering::Relaxed);
             if session.title.is_none() {
@@ -599,7 +668,7 @@ impl Session {
                     _ => {}
                 }
             }
-            session.watermark_stale = matches!(
+            session.compaction.watermark_stale = matches!(
                 (last_compact, last_usage),
                 (Some(c), Some(u)) if c > u
             );
@@ -613,39 +682,8 @@ impl Session {
                 restored_ids.push(id);
             }
             restored = msgs;
-            // 父会话 id 以 header 为准（meta 的 `parent` 是老会话的 fallback）
-            if let Some(p) = &session.journal.header.parent {
-                session.parent = Some(p.session.clone());
-            }
             // fork-delta：父前缀住在**父会话文件**里 → 按 header.fork 物化到那个点
-            if let Some(fork) = session.journal.header.fork.clone() {
-                let parent_dir = dir.join(&fork.path);
-                let parent_log =
-                    crate::entry::read(&parent_dir.join(crate::entry::FILE)).map_err(|e| {
-                        format!(
-                            "父会话读不出来（fork 点 {} 在 {}）：{e}",
-                            fork.entry,
-                            parent_dir.display()
-                        )
-                    })?;
-                let parent_proj = crate::entry::project(&parent_log, Some(&fork.entry))
-                    .map_err(|e| {
-                        format!(
-                            "fork 点 {} 已不在父会话里（父可能被压缩/压实过）：{e} \n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话",
-                            fork.entry
-                        )
-                    })?;
-                let mut prefix: Vec<Message> = Vec::new();
-                for (m, id) in parent_proj.messages.into_iter().zip(parent_proj.ids) {
-                    if m.role == "system" {
-                        continue;
-                    }
-                    prefix.push(m);
-                    prefix_ids.push(id);
-                }
-                session.prefix_len = prefix.len();
-                session.messages.splice(1..1, prefix);
-            }
+            session.materialize_fork(dir, &mut prefix_ids)?;
         } else {
             let messages_path = dir.join(MESSAGES_FILE);
             // **按字节读、逐行容错**：一行坏就整份会话打不开（`-r` 直接报错）比丢那一行差得多。
@@ -779,12 +817,12 @@ impl Session {
         // 重放出来的是"日志里那份"（`system` patch 折叠的结果）→ 它就是基线：
         // 下面按配置重建时，两者的差别会被记成一条新 patch（对齐 pi：转录记它有的，配置是期望值，
         // 差别追加成 patch）。
-        session.system_logged = Some(system_state(&session.system));
-        session.refresh_system_prompt();
+        session.system.logged = Some(system_state(&session.system.prompt));
+        session.sync_system(SystemSync::Full);
         Ok(session)
     }
 
-    /// 按 `self.windows` 生成历史窗口的摘要 system 消息（`compaction.session` 关掉就不生成）。
+    /// 按 `self.compaction.windows` 生成历史窗口的摘要 system 消息（`compaction.session` 关掉就不生成）。
     fn window_summary_messages(&self) -> Vec<Message> {
         let Some(session_config) = self
             .config
@@ -795,7 +833,7 @@ impl Session {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for block in &self.windows {
+        for block in &self.compaction.windows {
             if !block.exists() {
                 continue; // 窗口块没了（被 gc 清掉？）→ 不硬塞死链
             }
@@ -850,12 +888,11 @@ impl Session {
     /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn set_system_override(&mut self, text: String) {
-        if self.system.get(crate::config::PREAMBLE) == Some(text.as_str()) {
+        if self.system.prompt.get(crate::config::PREAMBLE) == Some(text.as_str()) {
             return;
         }
-        self.system = crate::config::SystemPrompt::verbatim(text);
-        self.refresh_system_prompt();
-        self.note_system();
+        self.system.prompt = crate::config::SystemPrompt::verbatim(text);
+        self.commit_system();
     }
 
     /// 换**这条会话的工作目录**：`cwd` 换掉、提示词重拼（`messages[0]` 里那几层跟着变）。
@@ -871,8 +908,8 @@ impl Session {
     pub fn set_cwd(&mut self, dir: &Path) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         self.config.cwd = Some(dir);
-        if !self.system.is_verbatim() {
-            self.refresh_system_prompt();
+        if !self.system.prompt.is_verbatim() {
+            self.sync_system(SystemSync::Full);
         }
     }
 
@@ -888,7 +925,7 @@ impl Session {
     /// 当前 system prompt 的**整份**落盘快照（只在 `rebuild_journal` 压实重建时用：
     /// 压实后旧的 patch 都没了，需要一条全量当新基线）。
     fn system_entry(&self) -> Option<crate::entry::Entry> {
-        let (verbatim, sections) = system_state(&self.system);
+        let (verbatim, sections) = system_state(&self.system.prompt);
         Some(crate::entry::Entry::System {
             base: crate::entry::Base::new("", None),
             verbatim,
@@ -906,12 +943,12 @@ impl Session {
     /// 基线是"日志里那份"（`system_logged`：建会话时来自 system 消息，之后每次写 patch 更新）。
     /// 规则：模式变了（进 / 出整份照抄）→ 整条；`verbatim` 只有一节 → 整条；其余 → 只写变了的节。
     fn note_system(&mut self) {
-        let current = system_state(&self.system);
-        if self.system_logged.as_ref() == Some(&current) {
+        let current = system_state(&self.system.prompt);
+        if self.system.logged.as_ref() == Some(&current) {
             return;
         }
         let (verbatim, sections) = &current;
-        let delta: Vec<crate::config::Section> = match &self.system_logged {
+        let delta: Vec<crate::config::Section> = match &self.system.logged {
             Some((logged_verbatim, logged)) if *logged_verbatim == *verbatim && !*verbatim => {
                 sections
                     .iter()
@@ -939,28 +976,56 @@ impl Session {
             sections: delta,
             text: None,
         });
-        self.system_logged = Some(current);
+        self.system.logged = Some(current);
     }
 
-    /// 按当前配置重拼 `messages[0]`（`-r` / `/clear` / `/cd` / 换提示词都用它）。
+    /// 同步 `messages[0]`：**整份重建**（`Full`）或**只换运行时那一节**（`Runtime`）。
     ///
-    /// 整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
-    fn refresh_system_prompt(&mut self) {
-        if !self.system.is_verbatim() {
-            self.system = crate::config::SystemPrompt::build(&self.config);
+    /// 两个入口共用一条收尾（[`Session::commit_system`]）：
+    /// - `Full`：按当前配置重建分节（`-r` / `/clear` / `/cd` / 换提示词）；
+    ///   整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
+    /// - `Runtime`：只换 cwd 那一节（每回合开头校准），内容没变就什么都不做。
+    fn sync_system(&mut self, what: SystemSync) {
+        match what {
+            // 整份：`chat(messages)` 给过覆盖（verbatim）就**原样提交**它，否则按配置重建
+            SystemSync::Full => {
+                if !self.system.prompt.is_verbatim() {
+                    self.system.prompt = crate::config::SystemPrompt::build(&self.config);
+                }
+                self.commit_system();
+            }
+            // 只换运行时那一节：覆盖模式下**一个字都不加**
+            SystemSync::Runtime => {
+                if self.system.prompt.is_verbatim() {
+                    return;
+                }
+                let text = crate::config::runtime_state(&self.effective_cwd());
+                if self.system.prompt.get(crate::config::RUNTIME) == Some(text.as_str()) {
+                    return;
+                }
+                self.system.prompt.set(crate::config::RUNTIME, text);
+                self.commit_system();
+            }
         }
-        self.apply_system();
-        self.note_system();
     }
 
-    /// 把当前 system prompt 写进 `messages[0]`：`content` = 渲染后的文本（发出去的就是它），
-    /// `sections` = 分节（只进会话文件，对齐 pi 的 `SystemMessage.sections`）。
-    fn apply_system(&mut self) {
-        let message = Message::system_with_sections(self.system.render(), self.system.sections());
+    /// **把当前 system prompt 落到两处**：`messages[0]`（发出去的那条）+ 日志里的增量 patch。
+    ///
+    /// 两步必须成对：只写 message 不写 patch → `-r` 之后提示词回到旧基线；只写 patch 不写
+    /// message → 这一回合发出去的还是旧的。
+    fn commit_system(&mut self) {
+        // ① `messages[0]`：`content` = 渲染后的文本（发出去的就是它），
+        //    `sections` = 分节（只进会话文件，对齐 pi 的 `SystemMessage.sections`）。
+        let message = Message::system_with_sections(
+            self.system.prompt.render(),
+            self.system.prompt.sections(),
+        );
         match self.messages.first_mut() {
             Some(first) => *first = message,
             None => self.messages.push(message),
         }
+        // ② 日志：只记变了的节（`note_system`）
+        self.note_system();
     }
 
     /// 还没有标题时，用这句话的第一行命名（自动命名也留痕，`-r` 的列表里名字才不会漂）。
@@ -1022,10 +1087,10 @@ impl Session {
                 self.prefix_len = n;
                 self.journal.header.fork = Some(point);
                 self.journal.header.parent = parent.map(|session| crate::entry::Parent { session });
-                self.dirty = false; // 前缀不落盘，自己的 entry 流里没有待写的东西
+                self.persist.dirty = false; // 前缀不落盘，自己的 entry 流里没有待写的东西
             }
             // 内联复制的历史没有对应 entry（它是"压进来的一段"）→ 压实后才有
-            None => self.dirty = true,
+            None => self.persist.dirty = true,
         }
     }
 
@@ -1057,15 +1122,7 @@ impl Session {
         });
         // ⚠ 真相层已经写过 `CustomMessage` 了 → 这里**别再写一条 `Message`**，
         // 否则 `-r` 时 `project()` 会把同一条注入投影成两遍。
-        self.push_message_inner(msg, false);
-    }
-
-    /// 追加一条 **assistant** 消息（纯文本、无 `tool_calls`）——给嵌入方补历史用。
-    ///
-    /// 典型场景（synthetic 那套）：模型这一轮什么也没改，就在历史里补一条 assistant 再补一条
-    /// user 提醒，然后**接着跑**下一个 `aturn`。计 `turn_count` 只数用户消息，这里不动它。
-    pub fn push_assistant(&mut self, text: &str) {
-        self.push_message(Message::assistant(text));
+        self.push_injected(msg);
     }
 
     /// 模型请求失败（外部因素：网络 / 服务端错 / 协议错）→ 往历史里补一条 assistant 消息
@@ -1140,26 +1197,27 @@ impl Session {
     /// 所有写入口都走这里（user / assistant / tool 结果 / 取消与失败的收尾回执）：`message` 事件
     /// 因此与 `messages` 里那条**一一对应、同序** —— 消费者拿它就能重建对话，不必自己拼增量。
     fn push_message(&mut self, message: Message) {
-        self.push_message_inner(message, true);
+        // 真相层：一条消息 = 一条 entry（压缩以外的路径**只追加**）
+        let id = self.record(crate::entry::Entry::Message {
+            base: crate::entry::Base::new("", None),
+            message: message.clone(),
+        });
+        self.push_view(message, id);
     }
 
-    /// [`push_message`] 的“**真相层已经写过一条 entry**”版本（`log = false`）。
+    /// [`Session::inject`] 专用：真相层**已经**写过 `Entry::CustomMessage` 了。
     ///
-    /// 只为 [`Session::inject`] 存在：它先把注入写成 `Entry::CustomMessage`（那是这条消息的**唯一**
-    /// 真相，`project()` 会把它投影回一条 `synthetic` user 消息），再走这里补内存 / 事件。
+    /// 那条 `CustomMessage` 是这条消息的**唯一**真相（`project()` 会把它投影回一条 `synthetic`
+    /// user 消息），所以这里**不再**写 `Entry::Message`，只补内存视图 + 广播事件 ——
     /// 要是两条都写，`-r` 之后 `project()` 会把同一条注入投影成**两遍**（踩过）。
-    fn push_message_inner(&mut self, message: Message, log: bool) {
+    fn push_injected(&mut self, message: Message) {
+        self.push_view(message, None);
+    }
+
+    /// 把一条消息挂进视图 + 广播事件（真相层由调用方负责）。
+    fn push_view(&mut self, message: Message, id: Option<String>) {
         let event = TurnEvent::Message {
             message: message.clone(),
-        };
-        // 真相层：一条消息 = 一条 entry（压缩以外的路径**只追加**）
-        let id = if log {
-            self.record(crate::entry::Entry::Message {
-                base: crate::entry::Base::new("", None),
-                message: message.clone(),
-            })
-        } else {
-            None
         };
         self.messages.push(message);
         self.ids.push(id);
@@ -1190,12 +1248,6 @@ impl Session {
     /// 不会污染下一回合。
     pub fn cancel(&self) {
         self.cancel.cancel();
-    }
-
-    /// 拿一份**取消句柄**（`Cancel` 是共享令牌的克隆）：给信号处理器用 ——
-    /// 它只需要 `&self`，不必和回合循环抢 `&mut Session`。
-    pub fn canceller(&self) -> crate::cancel::Cancel {
-        self.cancel.clone()
     }
 
     /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `tool_specs` / `dispatch` 读它）。
@@ -1388,7 +1440,7 @@ impl Session {
 
         // 每轮开头：先收解释器代码块（压缩会把 `tool_calls` 删掉，这是最后的收集机会），
         // 再校准 system prompt 末尾那节（cwd 可能被 `/cd` 改过）——都必须先于任何请求
-        self.refresh_runtime_state();
+        self.sync_system(SystemSync::Runtime);
         // 上一个回合可能留下「半条回复」（断流 / 空回复）：**绝不能发给服务端**，见 `sanitize_history`。
         // 出错的那条已经由 `push_error_turn` 补上了，所以这里只是把残留清掉。
         self.sanitize_history();
@@ -1494,124 +1546,20 @@ impl Session {
                 continue; // 回到顶部重新判水位 / 步数
             }
 
-            let specs = self.registry.tool_specs();
-            let called = match self.model_call(&specs, &mut clock, request_options).await {
-                Ok(option) => option,
-                Err(e) => {
-                    // file_id 失效（服务端删了 / 中途换了 key）：把历史里的图片块降级成文本占位、
-                    // 记录标失效（下次同图重传），再试一次——不然整个回合 400 报废。
-                    if e.is_stale_file_error() && self.downgrade_file_blocks() {
-                        crate::notice::warn(format!(
-                            "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
-                        ));
-                        match self.model_call(&specs, &mut clock, request_options).await {
-                            Ok(option) => option,
-                            Err(e) => {
-                                self.push_error_turn(&e);
-                                return Err(e);
-                            }
-                        }
-                    } else if e.is_file_limit_error() && self.enforce_document_budget(true) {
-                        // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
-                        // 降级最老的几个再试一次。总比整轮 400 强。
-                        crate::notice::warn(format!(
-                            "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
-                        ));
-                        match self.model_call(&specs, &mut clock, request_options).await {
-                            Ok(option) => option,
-                            Err(e) => {
-                                self.push_error_turn(&e);
-                                return Err(e);
-                            }
-                        }
-                    } else if e.is_context_overflow() {
-                        // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
-                        // **无视水位**强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
-                        let (stats, events) = self.compact_inner(context::CompactMode::Auto);
-                        send_compacted(&bus, &events);
-                        if stats.tools == 0 && stats.turns == 0 {
-                            // 工具级 / 轮次级都压不动了 → **不自动归档**：换窗口是用户的动作，
-                            // 自动做会让模型在回合中途莫名「失忆」（当前轮的工作记忆只剩摘要）
-                            crate::notice::warn(
-                                "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
-                            );
-                            self.push_error_turn(&e);
-                            return Err(e);
-                        }
-                        crate::notice::warn(format!(
-                            "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
-                            stats.tools, stats.turns
-                        ));
-                        match self.model_call(&specs, &mut clock, request_options).await {
-                            Ok(option) => option,
-                            Err(e) => {
-                                self.push_error_turn(&e);
-                                return Err(e);
-                            }
-                        }
-                    } else {
-                        // 放弃前把错误写进历史（否则这条 user 就没人应答了，见 `push_error_turn`）
-                        self.push_error_turn(&e);
-                        return Err(e);
-                    }
-                }
-            };
-            let Some(result) = called else {
-                cancelled = true; // 模型请求被取消：不 push 任何消息
-                break;
-            };
-
-            let tool_calls = result.tool_calls.clone();
-            self.usage.record(&result.usage);
-            // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
-            self.watermark_stale = false;
-            // **空回复不许进历史**：既没正文也没 tool_calls 的 assistant 回放时会被判
-            // `content or tool_calls must be set`（400），一写进去就会让之后每一轮都失败。
-            // 流式路径下这种情况已经被 `LlmError::Incomplete` 拦掉了（没有 `[DONE]` / `finish_reason`
-            // 就该报错）；这里是第二道闸，管「非流式返回空」与各种服务器怪行为。
-            if result
-                .content
-                .as_deref()
-                .is_none_or(|c| c.trim().is_empty())
-                && tool_calls.is_empty()
+            // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
+            let step = match self
+                .model_step(&mut clock, request_options, &bus, &mut compacted, &effort)
+                .await
             {
-                let e = LlmError::Incomplete {
-                    what: format!(
-                        "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
-                        result
-                            .reasoning_content
-                            .as_deref()
-                            .map(|r| r.chars().count())
-                            .unwrap_or(0)
-                    ),
-                };
-                self.push_error_turn(&e); // 留一条合法 assistant，user 不悬空
-                return Err(e);
-            }
-            // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
-            let (_stats, mut events) = self.maybe_compact_tracked();
-            send_compacted(&bus, &events);
-            compacted.append(&mut events);
-            self.push_message(Message {
-                role: "assistant".into(),
-                content: result
-                    .content
-                    .as_deref()
-                    .map(|c| Content::Text(c.to_string())),
-                tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
-                reasoning_content: result.reasoning_content.clone(),
-                thought_ms: clock.take_ms(), // 本次「思考」时长（None = 这轮模型没给 reasoning）
-                // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。`/model`
-                // 与 `/thinking` 是会话级的，不记的话复盘就分不清哪条是哪个模型跑的。
-                model: Some(self.llm.model.clone()),
-                effort: effort.clone(),
-                // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
-                usage: Some(result.usage.clone()),
-                ..Default::default()
-            });
-
-            if tool_calls.is_empty() {
-                answer = result.content;
+                Ok(Some(step)) => step,
+                Ok(None) => {
+                    cancelled = true; // 模型请求被取消：不 push 任何消息
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            if step.tool_calls.is_empty() {
+                answer = step.answer;
                 if !use_stream {
                     // 非流式：正文从没被推过 → 用 answer 事件交出去（流式下已增量推过）
                     bus.send(
@@ -1627,7 +1575,7 @@ impl Session {
 
             // —— 一批工具调用：并发（默认）或按模型返回顺序串行
             if self
-                .run_tool_batch(&tool_calls, use_parallel, &mut compacted)
+                .run_tool_batch(&step.tool_calls, use_parallel, &mut compacted)
                 .await
             {
                 cancelled = true;
@@ -1635,13 +1583,14 @@ impl Session {
             }
         }
 
-        // 会话级压缩（level 3）产出的窗口块 → 登记进 `self.windows`
-        self.windows
+        // 会话级压缩（level 3）产出的窗口块 → 登记进 `self.compaction.windows`
+        self.compaction
+            .windows
             .extend(compacted.iter().filter_map(|e| match e {
                 context::CompactEvent::Session { path, .. } => Some(path.clone()),
                 _ => None,
             }));
-        self.compaction_events.append(&mut compacted);
+        self.compaction.events.append(&mut compacted);
 
         if cancelled {
             // 历史里留一条终止消息，并把它当本轮答复
@@ -1663,6 +1612,138 @@ impl Session {
         // 不会破坏配对（与循环顶部那个 apply point 同一个判据）。
         self.drain_actions();
         Ok(answer.unwrap_or_default())
+    }
+
+    /// 「问一次模型」这一步：请求 → （三类可自愈错误的补救重试）→ 记账 → 把 assistant 消息落进历史。
+    ///
+    /// `Ok(None)` = 请求期间被取消（不 push 任何消息，收尾由 `run_turn` 统一做）。
+    /// `Err` = 已经 `push_error_turn`（历史里那条 user 不悬空），调用方直接向上抛。
+    ///
+    /// 三类自愈：① `file_id` 失效 → 降级历史里的附件块再试；② 文档块超每请求上限 → 降级最老的再试；
+    /// ③ 上下文超限 → 无视水位强压一次再试（都只试一次，失败就抛）。
+    async fn model_step(
+        &mut self,
+        clock: &mut ThoughtClock,
+        request_options: RequestOptions<'_>,
+        bus: &EventBus,
+        compacted: &mut Vec<context::CompactEvent>,
+        effort: &Option<String>,
+    ) -> Result<Option<StepResult>, LlmError> {
+        let specs = self.registry.tool_specs();
+        let called = match self.model_call(&specs, clock, request_options).await {
+            Ok(option) => option,
+            Err(e) => {
+                // file_id 失效（服务端删了 / 中途换了 key）：把历史里的图片块降级成文本占位、
+                // 记录标失效（下次同图重传），再试一次——不然整个回合 400 报废。
+                if e.is_stale_file_error() && self.downgrade_file_blocks() {
+                    crate::notice::warn(format!(
+                        "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
+                    ));
+                    match self.model_call(&specs, clock, request_options).await {
+                        Ok(option) => option,
+                        Err(e) => {
+                            self.push_error_turn(&e);
+                            return Err(e);
+                        }
+                    }
+                } else if e.is_file_limit_error() && self.enforce_document_budget(true) {
+                    // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
+                    // 降级最老的几个再试一次。总比整轮 400 强。
+                    crate::notice::warn(format!(
+                        "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
+                    ));
+                    match self.model_call(&specs, clock, request_options).await {
+                        Ok(option) => option,
+                        Err(e) => {
+                            self.push_error_turn(&e);
+                            return Err(e);
+                        }
+                    }
+                } else if e.is_context_overflow() {
+                    // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
+                    // 无视水位强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
+                    let (stats, events) = self.compact_inner(context::CompactMode::Auto);
+                    send_compacted(bus, &events);
+                    if stats.tools == 0 && stats.turns == 0 {
+                        // 工具级 / 轮次级都压不动了 → 不自动归档：换窗口是用户的动作，
+                        // 自动做会让模型在回合中途莫名「失忆」
+                        crate::notice::warn(
+                            "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
+                        );
+                        self.push_error_turn(&e);
+                        return Err(e);
+                    }
+                    crate::notice::warn(format!(
+                        "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
+                        stats.tools, stats.turns
+                    ));
+                    match self.model_call(&specs, clock, request_options).await {
+                        Ok(option) => option,
+                        Err(e) => {
+                            self.push_error_turn(&e);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    // 放弃前把错误写进历史（否则这条 user 就没人应答了，见 `push_error_turn`）
+                    self.push_error_turn(&e);
+                    return Err(e);
+                }
+            }
+        };
+        let Some(result) = called else {
+            return Ok(None);
+        };
+
+        let tool_calls = result.tool_calls.clone();
+        self.usage.record(&result.usage);
+        // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
+        self.compaction.watermark_stale = false;
+        // **空回复不许进历史**：既没正文也没 tool_calls 的 assistant 回放时会被判
+        // `content or tool_calls must be set`（400），一写进去就会让之后每一轮都失败。
+        if result
+            .content
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty())
+            && tool_calls.is_empty()
+        {
+            let e = LlmError::Incomplete {
+                what: format!(
+                    "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
+                    result
+                        .reasoning_content
+                        .as_deref()
+                        .map(|r| r.chars().count())
+                        .unwrap_or(0)
+                ),
+            };
+            self.push_error_turn(&e); // 留一条合法 assistant，user 不悬空
+            return Err(e);
+        }
+        // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
+        let (_stats, mut events) = self.maybe_compact_tracked();
+        send_compacted(bus, &events);
+        compacted.append(&mut events);
+        self.push_message(Message {
+            role: "assistant".into(),
+            content: result
+                .content
+                .as_deref()
+                .map(|c| Content::Text(c.to_string())),
+            tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
+            reasoning_content: result.reasoning_content.clone(),
+            thought_ms: clock.take_ms(), // 本次「思考」时长（None = 这轮模型没给 reasoning）
+            // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
+            model: Some(self.llm.model.clone()),
+            effort: effort.clone(),
+            // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
+            usage: Some(result.usage.clone()),
+            ..Default::default()
+        });
+        Ok(Some(StepResult {
+            answer: result.content,
+            tool_calls,
+        }))
     }
 
     /// 一次模型调用（流式 / 非流式两条路）；`Ok(None)` = 请求期间被取消（不 push 任何消息，
@@ -1977,7 +2058,6 @@ impl Session {
                         .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
                         .unwrap_or_default();
                     if let Some(file_id) = self.ensure_file(&data, mime, &ext, *purpose).await {
-                        self.doc_files.insert(file_id.clone());
                         delivered.push(Delivered::Uploaded { file_id });
                     }
                 }
@@ -2161,7 +2241,13 @@ impl Session {
     /// `all_parts = true` 是**服务端已经报过 400** 的兜底：认不出哪些 `file_id` 是文档时，
     /// 把所有 `file` 块都当文档算（宁可多降级几个图，也别整轮失败）。
     fn enforce_document_budget(&mut self, all_parts: bool) -> bool {
-        let docs = self.doc_files.clone();
+        let docs: std::collections::HashSet<&str> = self
+            .attachments
+            .files
+            .values()
+            .filter(|e| e.kind == FileKind::Doc)
+            .map(|e| e.file_id.as_str())
+            .collect();
         let mut slots: Vec<(usize, usize)> = Vec::new();
         for (mi, msg) in self.messages.iter().enumerate() {
             let Some(Content::Parts(parts)) = &msg.content else {
@@ -2228,7 +2314,7 @@ impl Session {
     ///
     /// **副本与上传是两件事**：副本（[`Session::store_copy`]）无论如何都落（那是会话里的原件）；
     /// `files.api = false` 只是不上传 —— 副本已落，返回 `None` 由调用方决定要不要回退内联。
-    /// 缓存**不落盘**（[`Session::files`] 是运行时数据），第一次用到附件时先跟服务端对一次账。
+    /// 缓存**不落盘**（[`Session::attachments`] 是运行时数据），第一次用到附件时先跟服务端对一次账。
     async fn ensure_file(
         &mut self,
         data: &[u8],
@@ -2244,7 +2330,7 @@ impl Session {
         let name = config::name_of(&local); // `file-<hash>`
         let key = format!("{name}#{}", purpose.as_str());
         self.sync_files().await;
-        if let Some(entry) = self.files.get(&key)
+        if let Some(entry) = self.attachments.files.get(&key)
             && entry.usable()
         {
             return Some(entry.file_id.clone());
@@ -2273,11 +2359,14 @@ impl Session {
                 return None;
             }
         };
-        self.files.insert(
+        // 是不是文档由**扩展名**认（`purpose` 只决定服务端怎么解析：图片也走 UserData）
+        let kind = FileKind::of_ext(&ext);
+        self.attachments.files.insert(
             key,
             FileEntry {
                 file_id: uploaded.id.clone(),
                 expires_at: uploaded.expires_at,
+                kind,
             },
         );
         Some(uploaded.id)
@@ -2290,7 +2379,7 @@ impl Session {
     }
 
     /// 跟服务端对一次账（**一次会话一次**，失败也置位）：`GET /files` 里名字是 `file-<hash>…`
-    /// （老件 `img-<hash>…`）的条目就是我们的上传件 → 重建 [`Session::files`]。
+    /// （老件 `img-<hash>…`）的条目就是我们的上传件 → 重建 [`Session::attachments`]。
     ///
     /// 这张表**不落盘**，所以它是"丢了能重建"的缓存：换机器 / 缓存被清 → 靠这次同步认回来，
     /// 不用重传。列表是账号级的（会带别的会话 / 别的工具传的件），无害 —— 它只是一个
@@ -2298,10 +2387,10 @@ impl Session {
     ///
     /// ⚠ 两个前缀都要认，而且是**永久**的：服务端老件的名字是 `img-…`，改不了。
     async fn sync_files(&mut self) {
-        if self.files_synced {
+        if self.attachments.synced {
             return;
         }
-        self.files_synced = true;
+        self.attachments.synced = true;
         let items = match self.llm.list_files(None).await {
             Ok(items) => items,
             Err(e) => {
@@ -2324,17 +2413,16 @@ impl Session {
                     None => continue, // 不是我们传的（`pie files upload` 之类）
                 },
             };
-            // 文档（PDF / Office / 表格 / 电子书）→ 记进 `doc_files`（预算计算要用）
-            if crate::config::doc_kind(&format!(".{}", _ext.to_ascii_lowercase())).is_some() {
-                self.doc_files.insert(item.id.clone());
-            }
+            // 文档（PDF / Office / 表格 / 电子书）按扩展名认回来（预算计算要用）
+            let kind = FileKind::of_ext(&format!(".{}", _ext.to_ascii_lowercase()));
             // 缓存键带 purpose（与 `ensure_file` 一致）。缺字段的老件/图片当 `user_data`。
             let purpose = item.purpose.as_deref().unwrap_or("user_data");
-            self.files.insert(
+            self.attachments.files.insert(
                 format!("{id}#{purpose}"),
                 FileEntry {
                     file_id: item.id,
                     expires_at: item.expires_at,
+                    kind,
                 },
             );
         }
@@ -2342,7 +2430,7 @@ impl Session {
 
     /// 把某个 `file_id` 标成失效（服务端删了 / 换了 key）：下次同图重新上传。
     fn invalidate_file(&mut self, file_id: &str) {
-        for entry in self.files.values_mut() {
+        for entry in self.attachments.files.values_mut() {
             if entry.file_id == file_id {
                 entry.expires_at = Some(0); // 0 = 早就过期 → 下次同图直接重传
             }
@@ -2358,7 +2446,7 @@ impl Session {
     ///
     /// 首次 `save` 才把会话目录建出来（`Session::new` 不建：避免在 `sessions/` 里堆空目录）。
     pub fn save(&mut self) -> Result<(), String> {
-        if !self.durable {
+        if !self.persist.durable {
             self.promote()?;
         }
         let dir = self.path.clone();
@@ -2377,9 +2465,12 @@ impl Session {
         //
         // 压实不丢数据：被压掉的原文在 `context/` / `windows/`（压缩流水记着指针）。
         let log_path = dir.join(crate::entry::FILE);
-        let saved = self.saved.load(std::sync::atomic::Ordering::Relaxed);
+        let saved = self
+            .persist
+            .saved
+            .load(std::sync::atomic::Ordering::Relaxed);
         // cwd 变了就补一条 `cwd_change`（`/cd` 改的是**进程** cwd，没有 setter 可挂钩）
-        if !self.dirty {
+        if !self.persist.dirty {
             let cwd = std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
@@ -2400,18 +2491,19 @@ impl Session {
                 });
             }
         }
-        if !self.dirty && saved <= self.journal.entries.len() && log_path.exists() {
+        if !self.persist.dirty && saved <= self.journal.entries.len() && log_path.exists() {
             for entry in self.journal.entries.iter().skip(saved) {
                 crate::entry::append(&log_path, entry)?;
             }
-            self.saved.store(
+            self.persist.saved.store(
                 self.journal.entries.len(),
                 std::sync::atomic::Ordering::Relaxed,
             );
         } else {
             let log = self.rebuild_journal();
             crate::entry::rewrite(&log_path, &log)?;
-            self.saved
+            self.persist
+                .saved
                 .store(log.entries.len(), std::sync::atomic::Ordering::Relaxed);
             // 压实后内存里的真相层也要换新编号，否则下一次"只追加"会续错 parent_id；
             // `ids` 也必须跟着重排（压缩记账靠它把"视图第几条"翻成 entry id）
@@ -2434,7 +2526,7 @@ impl Session {
             // 它既填 `custom_written`，也把状态按日志重放一遍，值相同）
             self.custom_written.clear();
             self.replay_custom();
-            self.dirty = false;
+            self.persist.dirty = false;
         }
         Ok(())
     }
@@ -2474,7 +2566,7 @@ impl Session {
             })?;
         }
         self.path = target;
-        self.durable = true;
+        self.persist.durable = true;
         Ok(())
     }
 
@@ -2511,10 +2603,13 @@ impl Session {
     /// - `dirty`（压缩 / `/clear` / `/reset` 就地改过视图）→ 交给 [`Session::save`] 整份压实，
     ///   这里不动手（否则会追加到一份即将被重写的文件上）。
     fn flush_append(&mut self) {
-        if self.dirty || !self.autosave {
+        if self.persist.dirty || !self.persist.autosave {
             return;
         }
-        let saved = self.saved.load(std::sync::atomic::Ordering::Relaxed);
+        let saved = self
+            .persist
+            .saved
+            .load(std::sync::atomic::Ordering::Relaxed);
         if saved >= self.journal.entries.len() {
             return;
         }
@@ -2534,10 +2629,11 @@ impl Session {
                 crate::notice::warn(format!("会话落盘失败 {}: {e}", path.display()));
                 return; // 记着 `saved` 没动，下次事件再试
             }
-            self.saved
+            self.persist
+                .saved
                 .store(saved + 1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.saved.store(
+        self.persist.saved.store(
             self.journal.entries.len(),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -2632,7 +2728,7 @@ impl Session {
             base: crate::entry::Base::new("", None),
             usage: self.usage.clone(),
         });
-        for event in self.compaction_events.iter() {
+        for event in self.compaction.events.iter() {
             let _ = log.push(crate::entry::Entry::CompactionEvent {
                 base: crate::entry::Base::new("", None),
                 event: event.clone(),
@@ -2650,7 +2746,7 @@ impl Session {
     ///
     /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
     pub fn system_prompt(&self) -> String {
-        self.system.render()
+        self.system.prompt.render()
     }
 
     /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
@@ -2668,6 +2764,7 @@ impl Session {
             .iter()
             .filter_map(|name| {
                 self.system
+                    .prompt
                     .get(name)
                     .filter(|text| !text.trim().is_empty())
                     .map(|text| (name.to_string(), text.to_string()))
@@ -2700,7 +2797,7 @@ impl Session {
             ops: Vec::new(),
         };
         // 水位已经过时（刚压过 / 刚 `/clear`）→ 当“没有上报”处理：先等一次新上报再判。
-        let reported = if self.watermark_stale {
+        let reported = if self.compaction.watermark_stale {
             None
         } else {
             self.usage.prompt_tokens
@@ -2714,9 +2811,9 @@ impl Session {
         );
         if stats.tools > 0 || stats.turns > 0 {
             // 真压了东西 → 窗口变了，旧水位作废
-            self.watermark_stale = true;
+            self.compaction.watermark_stale = true;
         }
-        self.compaction_events.extend(events.clone());
+        self.compaction.events.extend(events.clone());
         self.push_compaction_ops(ops);
         (stats, events)
     }
@@ -2740,9 +2837,9 @@ impl Session {
         );
         if stats.tools > 0 || stats.turns > 0 {
             // 手动 `/compact` 之后水位也是旧的：不然下一句就会因水位超软阈值再压一次
-            self.watermark_stale = true;
+            self.compaction.watermark_stale = true;
         }
-        self.compaction_events.extend(events.clone());
+        self.compaction.events.extend(events.clone());
         self.push_compaction_ops(ops);
         (stats, events)
     }
@@ -2845,31 +2942,6 @@ impl Session {
 
     // `messages[0]` 的两件维护工作：这里的「运行时状态」与下面的 `/clear` 重建。
 
-    /// 每轮开头校准 `messages[0]` 末尾的「运行时状态」节（cwd 之类）。
-    ///
-    /// 把最后一次出现的标题之前那段原样留下、尾部重拼 —— 幂等：cwd 没变时结果逐字相同，
-    /// 服务端提示词前缀缓存照旧命中（所以不必先比较再赋值）。
-    ///
-    /// 为什么住 `messages[0]` 而不是历史里的一条 system：见 [`config::runtime_state`]。
-    fn refresh_runtime_state(&mut self) {
-        // 提示词被 `chat(messages)` 显式指定过 → **一个字都不加**（含 runtime 节）
-        if self.system.is_verbatim() {
-            return;
-        }
-        // 换那一节，不碰别的（以前是 `rfind("## 运行时状态")` 截断重拼 —— 靠字符串约定的写法）
-        let before = self.system.render();
-        self.system.set(
-            crate::config::RUNTIME,
-            crate::config::runtime_state(&self.effective_cwd()),
-        );
-        // 内容没变就别动：改了会打掉服务端的前缀缓存，也会让日志每回合长一行
-        if self.system.render() == before {
-            return;
-        }
-        self.apply_system();
-        self.note_system();
-    }
-
     /// 从日志里重放「视图之外的状态」（`load` 用）：`system` / `usage` / `compaction_event`
     /// （各自 last-wins 或累积）与 `custom{tool:<owner>}`（工具 / 插件状态）。
     ///
@@ -2919,7 +2991,8 @@ impl Session {
             }
         }
         if let Some(prompt) = system {
-            self.system = prompt;
+            self.system.prompt = prompt;
+            self.system.logged = Some(system_state(&self.system.prompt));
         }
         if let Some(usage) = usage {
             self.usage = usage;
@@ -2927,12 +3000,12 @@ impl Session {
         for event in events {
             if matches!(event, crate::event::CompactEvent::Session { .. }) {
                 let path = event.raw_path().to_path_buf();
-                if !self.windows.contains(&path) {
-                    self.windows.push(path);
+                if !self.compaction.windows.contains(&path) {
+                    self.compaction.windows.push(path);
                 }
             }
-            if !self.compaction_events.contains(&event) {
-                self.compaction_events.push(event);
+            if !self.compaction.events.contains(&event) {
+                self.compaction.events.push(event);
             }
         }
         for (custom_type, data) in tools {
@@ -3038,7 +3111,8 @@ impl Session {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
         let events: Vec<(usize, crate::event::CompactEvent)> = self
-            .compaction_events
+            .compaction
+            .events
             .iter()
             .enumerate()
             .skip(written)
@@ -3071,7 +3145,7 @@ impl Session {
         // 游标：已经写到第几条压缩事件（下轮只补新的）
         self.custom_written.insert(
             "compaction_events".to_string(),
-            json!(self.compaction_events.len()),
+            json!(self.compaction.events.len()),
         );
     }
 
@@ -3132,7 +3206,7 @@ impl Session {
     /// 只留 system prompt（`/clear` 的一半：换窗口）。
     #[allow(dead_code)] // 入口是交互层的 `/clear`
     pub fn reset(&mut self) {
-        self.dirty = true;
+        self.persist.dirty = true;
         self.messages.truncate(1);
         // 历史没了 → 工具状态里指向历史的东西（画布图、插件游标…）也就成了噪声
         self.state.tool_states().clear();
@@ -3174,8 +3248,8 @@ impl Session {
         let ops = std::mem::take(&mut tracked.ops);
         if let Some((path, event)) = archived {
             // `/clear` 把整个窗口归档成一页摘要 → 实上下文大降，旧水位作废
-            self.watermark_stale = true;
-            self.compaction_events.push(event);
+            self.compaction.watermark_stale = true;
+            self.compaction.events.push(event);
             self.bus.send(
                 Event::Session(SessionEvent::Cleared {
                     archived: path.clone(),
@@ -3183,13 +3257,13 @@ impl Session {
                 }),
                 None,
             );
-            self.windows.push(path);
+            self.compaction.windows.push(path);
         }
         self.push_compaction_ops(ops);
         // `/clear` 的特性（兜底没有）：system prompt 顺便重建一次（记忆变化要反映进来；
         // cwd 那节每轮也会被 `refresh_runtime_state` 重拼）
-        self.refresh_system_prompt();
-        Ok(self.windows.len())
+        self.sync_system(SystemSync::Full);
+        Ok(self.compaction.windows.len())
     }
 
     /// `/stat` 的报告文本：
@@ -3246,7 +3320,7 @@ impl Session {
         let mut counts = [0i64; 3];
         let mut evicted: i64 = 0;
         let mut folded: i64 = 0;
-        for e in &self.compaction_events {
+        for e in &self.compaction.events {
             match e.level() {
                 1 => counts[0] += 1,
                 2 => counts[1] += 1,
@@ -3265,7 +3339,7 @@ impl Session {
         ));
         parts.push(format!(
             "本会话已压缩 {} 次 (当前为压缩视图)，折叠原文 {} 条，落盘原文 {} 字节 (可经指针恢复)",
-            self.compaction_events.len(),
+            self.compaction.events.len(),
             config::thousands(folded),
             config::thousands(evicted)
         ));
@@ -3297,21 +3371,31 @@ impl Session {
         let system = crate::config::SystemPrompt::build(config);
         let mut session = Self {
             path,
-            durable,
-            autosave: durable,
+            persist: Persist {
+                durable,
+                autosave: durable,
+                dirty: false,
+                saved: std::sync::atomic::AtomicUsize::new(0),
+            },
             config: config.clone(),
             llm,
             registry,
             state: state.clone(),
             lease: None,
             inbox: crate::inbox::Inbox::default(),
-            compaction_events: Vec::new(),
+            compaction: CompactionState {
+                events: Vec::new(),
+                windows: Vec::new(),
+                watermark_stale: false,
+            },
             messages: vec![Message::system_with_sections(
                 system.render(),
                 system.sections(),
             )],
-            system: system.clone(),
-            system_logged: Some(system_state(&system)),
+            system: SystemState {
+                prompt: system.clone(),
+                logged: Some(system_state(&system)),
+            },
             journal: crate::entry::Journal {
                 header: crate::entry::Header::new(
                     name_hint,
@@ -3321,21 +3405,16 @@ impl Session {
                 ),
                 entries: Vec::new(),
             },
-            saved: std::sync::atomic::AtomicUsize::new(0),
-            dirty: false,
             prefix_len: 0,
             ids: Vec::new(),
             custom_written: HashMap::new(),
             usage: UsageTracker::default(),
-            watermark_stale: false,
-            windows: Vec::new(),
-            files: HashMap::new(),
-            doc_files: std::collections::HashSet::new(),
-            files_synced: false,
+            attachments: Attachments {
+                files: HashMap::new(),
+                synced: false,
+            },
             title: None,
-            parent: None,
             turn_count: 0,
-            available_models: None,
             model_infos: None,
             model_info_resolved: false,
             bus: EventBus::new(),
@@ -3604,28 +3683,28 @@ impl Session {
             return out; // 目录还没建：跨进程那条路不适用
         }
         let inbox = self.path.join("inbox.jsonl");
-        // 防御：一条投递 ≤ 2 KiB（`mail` 的上限），这里再兜一层，别让一个坏文件吃光内存。
+        // 防御：一次最多读 1 MiB，别让一个坏文件吃光内存。
         const MAX_BYTES: u64 = 1024 * 1024;
         let Ok(mut f) = std::fs::File::open(&inbox) else {
             return out; // 没人给你发过东西
         };
-        let mut bytes = Vec::new();
-        use std::io::Read as _;
-        if (&mut f).take(MAX_BYTES).read_to_end(&mut bytes).is_err() {
-            return out;
-        }
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let pos_file = self.path.join("inbox.pos");
         let pos: u64 = std::fs::read_to_string(&pos_file)
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        // 文件被换过（截断 / 重写）→ 从头来；否则接着上次消费的位置。
-        let start = if pos as usize > bytes.len() {
-            0
-        } else {
-            pos as usize
-        };
-        let tail = &bytes[start..];
+        // 文件被换过（截断 / 重写）→ 从头来；否则**从 pos 直接 seek**，只读尾巴
+        // （这条每步开头都跑，别每次把整个收件箱读进内存）。
+        let start = if pos > len { 0 } else { pos };
+        if std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start)).is_err() {
+            return out;
+        }
+        let mut tail = Vec::new();
+        use std::io::Read as _;
+        if (&mut f).take(MAX_BYTES).read_to_end(&mut tail).is_err() {
+            return out;
+        }
         let Some(end) = tail.iter().rposition(|b| *b == b'\n') else {
             return out; // 一行完整的都没有
         };
@@ -3658,7 +3737,7 @@ impl Session {
             out.push(m);
         }
         // 消息已经进了历史（或交给调用方）才推进 pos：写失败宁可下次重复消费，也不能丢。
-        let consumed = start + complete.len();
+        let consumed = start + complete.len() as u64;
         if let Err(e) = std::fs::write(&pos_file, consumed.to_string()) {
             crate::notice::warn(format!(
                 "[inbox] 记不住消费位置 {}: {e}",
@@ -3819,6 +3898,26 @@ pub struct FileEntry {
     pub file_id: String,
     /// 过期时间（unix 秒）；`None` = 服务端永久件。`Some(0)` = 已被标失效 → 下次重传。
     pub expires_at: Option<i64>,
+    /// 图还是文档（文档有“每请求最多 20 个块”的预算，见 [`Session::enforce_document_budget`]）。
+    pub kind: FileKind,
+}
+
+/// 附件种类：只有文档要算预算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Image,
+    Doc,
+}
+
+impl FileKind {
+    /// 按文件扩展名认：认识的是文档（pdf / office / 表格 / 电子书），其余当图。
+    fn of_ext(ext: &str) -> Self {
+        if crate::config::doc_kind(ext).is_some() {
+            FileKind::Doc
+        } else {
+            FileKind::Image
+        }
+    }
 }
 
 impl FileEntry {
@@ -4371,7 +4470,7 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("看这段"), "标题照旧从 user 取");
 
         // 之后每轮开头也不会往它尾巴上补「运行时状态」（否则第一轮干净、第二轮又冒出来）
-        s.refresh_runtime_state();
+        s.sync_system(SystemSync::Runtime);
         assert_eq!(
             s.messages[0].content_text(),
             "你是严格的代码评审\n\n只输出 JSON"
@@ -4509,7 +4608,7 @@ mod tests {
         let moved = dir.join("ws2");
         std::fs::create_dir_all(&moved).unwrap();
         std::env::set_current_dir(&moved).unwrap();
-        s.refresh_runtime_state();
+        s.sync_system(SystemSync::Runtime);
         s.save().expect("save");
 
         let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
@@ -4879,14 +4978,15 @@ mod tests {
         assert!(text.contains("[历史窗口:"), "{text}");
         assert!(text.contains("第一问"), "{text}");
 
-        // 压缩流水里记了一条会话级事件（就在 `Session.compaction_events`，随 save 落盘）
+        // 压缩流水里记了一条会话级事件（就在 `Session.compaction.events`，随 save 落盘）
         let events: Vec<context::CompactEvent> = s
-            .compaction_events
+            .compaction
+            .events
             .iter()
             .filter(|e| matches!(e, context::CompactEvent::Session { .. }))
             .cloned()
             .collect();
-        assert_eq!(events.len(), 1, "{:?}", s.compaction_events);
+        assert_eq!(events.len(), 1, "{:?}", s.compaction.events);
         let (hash, path) = match &events[0] {
             context::CompactEvent::Session { hash, path, .. } => (hash.clone(), path.clone()),
             other => panic!("期望会话级事件：{other:?}"),
@@ -4896,7 +4996,7 @@ mod tests {
             &hash,
             &config::hash_of(&block),
             "raw_hash 要跟文件名一致：{:?}",
-            s.compaction_events
+            s.compaction.events
         );
         assert_eq!(&path, &block);
 
@@ -4908,8 +5008,8 @@ mod tests {
         assert!(!log.contains("\"level\""), "{log}");
         let back =
             Session::load(&s.path, &s.config, s.llm.clone(), s.registry.clone()).expect("load");
-        assert_eq!(back.compaction_events.len(), s.compaction_events.len());
-        assert_eq!(back.compaction_events[0].raw_path(), events[0].raw_path());
+        assert_eq!(back.compaction.events.len(), s.compaction.events.len());
+        assert_eq!(back.compaction.events[0].raw_path(), events[0].raw_path());
 
         // 归档的信息一条不少（展开回原样）
         let full = s.history();
@@ -4918,7 +5018,7 @@ mod tests {
 
         // 第二次 /clear：新窗口里没东西可归档 → 块数不变
         assert_eq!(s.clear_window().expect("再来一次"), 1);
-        assert_eq!(s.windows.len(), 1);
+        assert_eq!(s.compaction.windows.len(), 1);
     }
 
     /// 工具输出**原样**推给嵌入方：Session 不在这里截断——少显示是展示层的事（TUI 按
@@ -5018,11 +5118,12 @@ mod tests {
             synthetic: true,
             ..Default::default()
         });
-        s.files.insert(
+        s.attachments.files.insert(
             "file-1#user_data".into(),
             FileEntry {
                 file_id: "file-abc".into(),
                 expires_at: Some(9_999_999_999),
+                kind: FileKind::Doc,
             },
         );
 
@@ -5038,7 +5139,7 @@ mod tests {
             );
         }
         // 记录被标失效 → 下次同图 / 同文档重传
-        assert_eq!(s.files["file-1#user_data"].expires_at, Some(0));
+        assert_eq!(s.attachments.files["file-1#user_data"].expires_at, Some(0));
         // 再调一次：已经没 file 块了 → 没改动
         assert!(!s.downgrade_file_blocks());
         let _ = std::fs::remove_file(&path);
@@ -5082,6 +5183,7 @@ mod tests {
         let entry = |expires_at: Option<i64>| FileEntry {
             file_id: "f1".into(),
             expires_at,
+            kind: FileKind::Image,
         };
         assert!(entry(None).usable(), "未记有效期 = 永久件");
         assert!(entry(Some(config::now().as_secs() as i64 + 3600)).usable());
@@ -5158,7 +5260,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let files = rt.block_on(s.settle_output(&call, &mut out));
         assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
-        assert!(s.files.is_empty(), "也不该留上传记录");
+        assert!(s.attachments.files.is_empty(), "也不该留上传记录");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5207,10 +5309,17 @@ mod tests {
         };
         for i in 0..21 {
             let id = format!("file-doc{i}");
-            s.doc_files.insert(id.clone());
+            s.attachments.files.insert(
+                format!("{id}#x"),
+                FileEntry {
+                    file_id: id.clone(),
+                    expires_at: None,
+                    kind: FileKind::Doc,
+                },
+            );
             push(&mut s, &id);
         }
-        // 一张图（不在 doc_files 里）不该被降级
+        // 一张图（`kind = Image`）不该被降级
         push(&mut s, "file-img");
         assert!(s.enforce_document_budget(false), "21 个文档 → 该降级最老的");
         let file_parts: Vec<String> = s
@@ -5237,7 +5346,7 @@ mod tests {
         // 再压一次就没得压了
         assert!(!s.enforce_document_budget(false), "已经不超了");
 
-        // 兜底：认不出哪些是文档（`doc_files` 空）也要能压
+        // 兜底：认不出哪些是文档（`attachments` 里没登记）也要能压
         let mut blind = Session::staging(&config, llm(), registry());
         for i in 0..22 {
             push(&mut blind, &format!("file-x{i}"));
@@ -5399,7 +5508,7 @@ mod tests {
             matches!(&delivered[0], Delivered::Inline { .. }),
             "{delivered:?}"
         );
-        assert!(s.files.is_empty(), "内联不上传，不该有记录");
+        assert!(s.attachments.files.is_empty(), "内联不上传，不该有记录");
         let msg = Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered);
         let Some(Content::Parts(parts)) = &msg.content else {
             panic!("内联后该是 parts：{:?}", msg.content);
@@ -5473,7 +5582,7 @@ mod tests {
             rt.block_on(s.ensure_image_file(b"bytes", "image/png"))
                 .is_none()
         );
-        assert!(s.files.is_empty());
+        assert!(s.attachments.files.is_empty());
         assert!(
             std::fs::read_dir(dir.join("s").join("files"))
                 .map(|d| d.count())
@@ -5718,7 +5827,7 @@ mod tests {
             fh.write_all(b"{\"type\":\"title\",\"id\":\"e99\",\"title\":\"garbage\"}\n")
                 .unwrap();
         }
-        s.dirty = true; // 等价于"压缩过"
+        s.mark_dirty(); // 等价于"压缩过"
         s.save().unwrap();
         let compacted = std::fs::read_to_string(&file).unwrap();
         assert!(
@@ -5759,7 +5868,7 @@ mod tests {
         let pdir = root.join("sessions").join("parent");
         let mut parent = Session::new(&config, Some(pdir.as_path()), llm(), registry());
         parent.push_user("父问题");
-        parent.push_assistant("父答复");
+        parent.push_message(Message::assistant("父答复"));
         parent.save().expect("父落盘");
         let leaf = parent
             .journal
@@ -5847,14 +5956,14 @@ mod tests {
         };
         let mut s = Session::new(&config, Some(&root.join("cmp")), llm(), registry());
         s.push_user("第一问");
-        s.push_assistant("第一答");
+        s.push_message(Message::assistant("第一答"));
         s.save().expect("save");
         let file = s.path.join(crate::entry::FILE);
         let before = std::fs::read_to_string(&file).unwrap();
         let fork_point = s.journal.entries.last().unwrap().id().to_string();
 
         s.push_user("第二问");
-        s.push_assistant("第二答");
+        s.push_message(Message::assistant("第二答"));
         let stats = s.compact(context::CompactMode::Turns);
         assert!(stats.turns >= 1, "应当压掉一轮：{stats:?}");
         s.save().expect("save");
@@ -5900,20 +6009,20 @@ mod tests {
         };
         let mut s = Session::new(&config, Some(&root.join("s")), llm(), registry());
         s.push_user("第一问");
-        s.push_assistant("第一答");
+        s.push_message(Message::assistant("第一答"));
         s.push_user("第二问");
-        s.push_assistant("第二答");
+        s.push_message(Message::assistant("第二答"));
         // 服务器报了一个远超软阈值的数（跟真实历史无关，这就是“旧水位”）
         s.usage.record(&usage(50_000));
 
         // 手动压（跳过水位）——真压了东西，于是水位作废
         let manual = s.compact(context::CompactMode::Auto);
         assert!(manual.turns >= 1, "手动压缩应当真压一轮：{manual:?}");
-        assert!(s.watermark_stale, "压过之后水位就必须标成过时");
+        assert!(s.compaction.watermark_stale, "压过之后水位就必须标成过时");
 
         // 用户接着说话（这就是他遇到的“继续”）：又一轮变“已完成”
         s.push_user("继续");
-        s.push_assistant("好的");
+        s.push_message(Message::assistant("好的"));
         let (stats, _) = s.maybe_compact_tracked();
         assert_eq!(
             (stats.tools, stats.turns),
@@ -5923,9 +6032,9 @@ mod tests {
 
         // 来了一次真上报（aturn 里也会这么清）→ 水位重新可信
         s.usage.record(&usage(50_000));
-        s.watermark_stale = false;
+        s.compaction.watermark_stale = false;
         s.push_user("再继续");
-        s.push_assistant("好");
+        s.push_message(Message::assistant("好"));
         let (stats, _) = s.maybe_compact_tracked();
         assert!(stats.turns >= 1, "新上报后水位超标就该正常压：{stats:?}");
     }
@@ -5943,21 +6052,24 @@ mod tests {
         };
         let mut s = Session::new(&config, Some(&root.join("s")), llm(), registry());
         s.push_user("一");
-        s.push_assistant("甲");
+        s.push_message(Message::assistant("甲"));
         s.push_user("二");
-        s.push_assistant("乙");
+        s.push_message(Message::assistant("乙"));
         s.usage.record(&usage(50_000));
         s.save().expect("save");
 
         // 没压过 → 水位可信
         let before = Session::load(&s.path, &config, llm(), registry()).expect("load");
-        assert!(!before.watermark_stale, "未压过的会话，上报值仍然可信");
+        assert!(
+            !before.compaction.watermark_stale,
+            "未压过的会话，上报值仍然可信"
+        );
 
         // 压一次再落盘 → 下次载入必须标成过时
         assert!(s.compact(context::CompactMode::Turns).turns >= 1);
         s.save().expect("save");
         let after = Session::load(&s.path, &config, llm(), registry()).expect("load");
-        assert!(after.watermark_stale, "压缩晚于上报 → 水位过时");
+        assert!(after.compaction.watermark_stale, "压缩晚于上报 → 水位过时");
     }
 
     /// 扩展排的队：**排队档**在 `submit` 时**不生效**（回执只说「已受理」），到 apply point 才落地；
@@ -6203,8 +6315,8 @@ mod tests {
         let base = before[..before.rfind(&heading).unwrap()].to_string();
 
         // 幂等：故意连搅两次，逐字相同（不堆出第二节）
-        s.refresh_runtime_state();
-        s.refresh_runtime_state();
+        s.sync_system(SystemSync::Runtime);
+        s.sync_system(SystemSync::Runtime);
         assert_eq!(s.messages[0].content_text(), before, "cwd 没变就该逐字相同");
 
         // 轮到新 cwd：下一轮反映进去，而且**只有尾部那节变**（前面那段原样 → 缓存前缀照旧）
@@ -6213,7 +6325,7 @@ mod tests {
         std::fs::create_dir_all(&moved).unwrap();
         let moved = moved.canonicalize().unwrap();
         std::env::set_current_dir(&moved).unwrap();
-        s.refresh_runtime_state();
+        s.sync_system(SystemSync::Runtime);
         let after = s.messages[0].content_text();
         assert!(after.starts_with(&base), "标题前面的那段不该变：{after}");
         assert_eq!(
@@ -6311,9 +6423,9 @@ mod tests {
         let mut s = Session::new(&config, Some(path.as_path()), llm(), registry());
         assert_eq!(s.path, path);
         s.push_user("第一轮：读一下 Cargo.toml");
-        // 走 `push_assistant`（= `push_message`）：真代码只这么加消息 —— 直接往 `messages`
+        // 走 `push_message`：真代码只这么加消息 —— 直接往 `messages`
         // 里塞会和 entry 流分叉，而「每事件落盘」之后 `save` 不再无条件从视图重建。
-        s.push_assistant("好的");
+        s.push_message(Message::assistant("好的"));
         s.usage.record(&usage(10));
         s.save().expect("save");
 
@@ -6352,23 +6464,23 @@ mod tests {
 
         let s = Session::load(&dir, &config, llm(), registry()).expect("load");
         assert_eq!(
-            s.compaction_events.len(),
+            s.compaction.events.len(),
             3,
             "未知 kind 只丢那条：{:?}",
-            s.compaction_events
+            s.compaction.events
         );
-        assert_eq!(s.compaction_events[0].level(), 1);
+        assert_eq!(s.compaction.events[0].level(), 1);
         assert_eq!(
-            s.compaction_events[0].raw_path(),
+            s.compaction.events[0].raw_path(),
             old_path.as_path(),
             "旧键 raw_path"
         );
-        match &s.compaction_events[1] {
+        match &s.compaction.events[1] {
             context::CompactEvent::Session { summary, .. } => assert_eq!(summary, "旧摘要"),
             other => panic!("期望会话级事件：{other:?}"),
         }
         assert_eq!(
-            s.compaction_events[2].raw_path(),
+            s.compaction.events[2].raw_path(),
             new_path.as_path(),
             "新键 path"
         );

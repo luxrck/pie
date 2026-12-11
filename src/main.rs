@@ -583,7 +583,7 @@ async fn run(cli: Cli) -> i32 {
         // **SIGINT = 取消当前回合，不退出**（`/cancel` 就是往这儿发信号）。
         // 没有这一段时 SIGINT 就是“进程直接死”，跟 SIGKILL 没区别 —— 那样 `/cancel` 就没意义了。
         // TUI 不走这条分支（raw mode 下 Ctrl-C 是按键，不是信号）。
-        let cancel_handle = session.canceller();
+        let cancel_handle = session.cancel_handle();
         let _sigint = tokio::spawn(async move {
             loop {
                 if tokio::signal::ctrl_c().await.is_err() {
@@ -1282,7 +1282,10 @@ fn open_session(
     let mut session = Session::open(path, config, llm, registry)?;
     // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
     // 这条永远进不了 `-r`（`latest_session` 跳过有 `parent` 的）。
-    if session.parent.take().is_some() {
+    // ⚠ 真相是 header：清掉它并置 dirty，下次 `save` 重写 header 时才真生效
+    //（以前只清内存里那份副本，`-r` 照样跳过 —— 提示了但没接管）。
+    if session.journal.header.parent.take().is_some() {
+        session.mark_dirty();
         pie::notice::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
     }
     Ok(session)

@@ -885,7 +885,6 @@ impl Pie {
             None => Session::staging(&inner.config, (*inner.client).clone(), tools),
         };
         // 标上父会话：header 的 `parent` 一非空，`pie -r` 就不会把子会话当成“最新的主会话”抢走。
-        session.parent = plan.parent.clone();
         session.journal.header.parent = plan
             .parent
             .clone()

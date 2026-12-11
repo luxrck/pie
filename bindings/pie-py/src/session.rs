@@ -178,7 +178,10 @@ impl PySession {
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
         let mut session = CoreSession::new(&core_config, dir.as_deref(), llm, tools);
-        session.parent = parent.map(str::to_string);
+        // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
+        session.journal.header.parent = parent.map(|p| pie::entry::Parent {
+            session: p.to_string(),
+        });
         Self::wrap(session)
     }
 
@@ -327,11 +330,6 @@ impl PySession {
         self.tools(tools)
     }
 
-    fn push_assistant(&self, text: &str) -> PyResult<()> {
-        self.lock()?.push_assistant(text);
-        Ok(())
-    }
-
     /// **API 形状**的消息（去掉压缩元数据）——存档 / 喂给别的模型用；
     /// `messages` 给的是原始 dict（含 `compaction` 那类压缩元数据）。
     #[getter]
@@ -344,7 +342,7 @@ impl PySession {
     /// 压缩历史（`meta.json` 里 `compaction_events` 的每条事件，dict 列表）。
     fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.compaction_events)
+        crate::to_py(py, &guard.compaction.events)
     }
 
     // ------------------------------------------------------------ 写

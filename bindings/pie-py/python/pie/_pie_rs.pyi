@@ -407,8 +407,6 @@ class Session:
     def set_tools(self, tools: Registry) -> None:
         """旧名（= `tools(..)`）。"""
 
-    def push_assistant(self, text: str) -> None:
-        """补一条 assistant 消息（纯文本、无工具调用）——嵌入方补历史用。"""
 
     def clear_window(self) -> int:
         """把当前窗口归档成窗口块后开新窗口；返回手上的窗口块总数。"""
