@@ -182,24 +182,23 @@ fn stderr_is_tty() -> bool {
     *TTY.get_or_init(|| std::io::stderr().is_terminal())
 }
 
-/// 有没有活跃的进度条（`indicatif` 自己在画 stderr）。
+/// 有没有人在画进度条（`indicatif` 或调用方自己 —— Python 那边 `rich` 画活条也算）。
 ///
-/// 有进度条时**挂起** chat 类的就地刷新：两者都往 stderr 的同一行写，会互相踩。
-/// 条上已经有 `kept/failed/ETA` 这些聚合信息，那几行 chat 细节本来也是噪音。
+/// 挂着时**挂起** chat 类的就地刷新：两边都往 stderr 的同一行写，会互相踩。
 fn suspended() -> &'static std::sync::atomic::AtomicUsize {
     static N: OnceLock<std::sync::atomic::AtomicUsize> = OnceLock::new();
     N.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
 }
 
-/// 静默档的收尾要不要打那一行：**扇出期间（批的进度条在画）一律不打**。
+/// 静默档的收尾要不要打那一行：**调用方自己在画进度时一律不打**。
 ///
-/// 打了会把批的那一行顶歪 —— 下一帧重画到新行上，屏幕上就多一条“残条”。
+/// 打了会把别人那一行顶歪 —— 下一帧重画到新行上，屏幕上就多一条“残条”。
 /// （`Live::start` 抢不到 stderr 那行时也是静默档，但那时没有别人的条在画，要留结论。）
 fn quiet_close_writes() -> bool {
     !progress_suspended()
 }
 
-/// 现在是不是“扇出/批在跑”的挂起态（测试用得着）。
+/// 现在是不是“有人在画进度”的挂起态（测试用得着）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn progress_suspended() -> bool {
     suspended().load(std::sync::atomic::Ordering::Relaxed) > 0
@@ -208,7 +207,8 @@ pub(crate) fn progress_suspended() -> bool {
 /// 挂起就地刷新的凭据（drop 即恢复）。
 pub struct Suspend;
 
-/// 有进度条在画（`Batch` 的 `ProgressBar`）时调用：期间 `progress` 不进 stderr。
+/// **把“这段时间别写进度”交给调用方**：调用方自己画活条时（`rich` / `indicatif` / TUI）
+/// 调它，期间 `progress` 与逐回合收尾行都不写；`log::warn` 照旧穿透。
 pub fn suspend_progress() -> Suspend {
     suspended().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Suspend
@@ -239,7 +239,7 @@ struct LiveInner {
     done: AtomicBool,
     /// **不逐帧刷**：只输出**收尾那一行**。三种情况会进这一档 ——
     /// 没有界面可画（非 TUI 且 stderr 不是 tty）、stderr 那条活行已被别的 chat 占着
-    /// （并发第 2 条起）、或者正在扇出（`suspend_progress`，批的进度条说了算）。
+    /// （并发第 2 条起）、或者调用方挂了 `suspend_progress`（它自己在画进度）。
     ///
     /// 理由：`Thinking…` / `⚙ read` 这类逐帧状态只对“盯着一个会话看”的人有用；
     /// 并发时它们会互相踩同一行，进日志（重定向）更是纯噪声。
@@ -378,13 +378,12 @@ impl Live {
             return;
         }
         if self.inner.quiet {
-            // 静默的那些（并发里的第 2 条起 / 非 tty / 扇出中）没有“那一行”可收，
+            // 静默的那些（并发里的第 2 条起 / 非 tty / 调用方在画进度）没有“那一行”可收，
             // 但「✓ 3 轮 · 8 steps」这种结论还是要留下 —— 打一行普通日志。
             //
-            // ⚠ **扇出期间（`suspend_progress`）一个字都不写**：批的进度条正占着 stderr 的
-            // 那一行，我们这一行会把它顶歪 —— 下一帧重新画到**新的一行**上，屏幕上就多出
-            // 一条“残条”（2026-11-24 现场：造夹具时两三条进度条并排，跑一夜攒成一排）。
-            // 那一刻的结论已经在批进度条的 `✓ n/m` 与 `Stats` 里了，孩子的流水一律不写。
+            // ⚠ **挂着 `suspend_progress` 时一个字都不写**：别人正占着 stderr 的那一行，
+            // 我们这一行会把它顶歪 —— 下一帧重新画到**新的一行**上，屏幕上就多出
+            // 一条“残条”（2026-11-24 现场：两三条进度条并排，跑一夜攒成一排）。
             if quiet_close_writes() {
                 line(text);
             }

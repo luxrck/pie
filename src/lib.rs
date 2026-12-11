@@ -31,7 +31,6 @@ pub mod cancel;
 pub mod cli;
 pub mod config;
 pub mod context;
-pub mod dedup;
 pub mod entry;
 pub mod event;
 /// `exec` 工具（会话内持久的 Python 解释器）+ 它独占的两块：`exec::host`（长活宿主传输）
@@ -62,19 +61,17 @@ pub mod ui;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
-// SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Llm` / `pie::Completion` / `pie::Error`，
-// 以及批处理那套：`pie::Batch` / `pie::Sample` / `pie::Json` / `pie::ok` …
+// SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Chat` / `pie::Completion` / `pie::Error` …
+// （**扇出/批处理不在核心库**：每个样本拿一个句柄（`fork` / `ephemeral`），并发/续跑/进度
+// 都由调用方用 tokio / asyncio 自己写。）
 pub use attach::Attach;
-pub use dedup::{Deduper, ExactDeduper, Key, MinhashDeduper, SimhashDeduper, Tokenizer};
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };
 pub use llm::ResponseFormat;
 pub use pie::{
-    Batch, Brief, Chat, ChatOutcome, Collected, Completion, Error, ErrorPolicy, Failure, FromBatch,
-    Inherit, IntoTools, Iter, Json, LlmOptions, LoadOptions, Meta, Name, Pie, Policy, Progress,
-    ProgressBar, ProgressState, Prompt, Round, SPAWN_CONCURRENCY, Sample, SampleStream, Source,
-    Stats, Step, iter, ok,
+    Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, LlmOptions, Name, Pie, Prompt,
+    Round,
 };
 
 /// TUI（ratatui + crossterm）。**不进绑定**：`default-features = false` 时整个模块不参与编译，

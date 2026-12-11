@@ -1,25 +1,16 @@
-//! Batch SDK 的 Python 绑定：**只出原语**，编排在 Python 侧（`python/pie/_batch.py`）。
+//! `Pie` / `Chat` / `Llm` 那套的 Python 绑定（会话、配置、工具表、判定）。
 //!
-//! 为什么不把 Rust 的 `Batch` 直接搬过来：它的阶段是 `async` 闭包，而 Python 回调要么是普通函数、
-//! 要么是 coroutine —— 让 tokio 的任务去 await 一个 Python coroutine，要跨语言传 waker、跨 FFI 传播
-//! `CancelledError`、还要处理「loop 归谁」的问题。同一件事在 Python 侧用 asyncio 写一遍只要百来行，
-//! 而且栈是纯 Python 的（好调试）。所以这里只出：
+//! **扇出不在这里**（2026-12-11）：`pie.Batch` / `pie.Sample` / `pie.Stats` / `pie.ProgressBar` /
+//! 去重器全删了 —— 批处理归调用方（`p.fork(..)` + `asyncio.gather`），核心库不再有那套。
+//! 这里只出：
 //!
-//!   - [`PyPie`]   ：配置 + 共享资源（模型/思考深度/缓存/tape/取消/记账）
-//!   - [`PyLlm`]   ：一次模型调用（返回 Python 可 await 的对象）
-//!   - [`PyExactDeduper`] / [`PySimhashDeduper`] / [`PyMinhashDeduper`]：去重器（`add(value) -> bool`）
-//!
-//! 去重器接收的是**任意 Python 对象**（转成 JSON 再走核心的 `Key`），所以 `key=` 的默认值
-//! （JSON 的 `text` 字段）与 Rust 侧完全一致。
-
-use std::sync::Mutex;
+//!   - [`PyPie`]   ：配置 + 共享资源（模型/思考深度/缓存/取消/记账）+ `chat` / `fork` / `llm`
+//!   - [`PyLlmOptions`] / [`PyCompletion`] / [`PyJudgement`]：按次调用与判定的值类型
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use serde_json::Value;
 
-use pie::{Attach, Error as PieErrorCore, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
-
+use pie::{Attach, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
 
 use crate::chat::PyChat;
 use crate::pie_error;
@@ -41,16 +32,6 @@ pub struct PyPie {
 }
 
 impl PyPie {
-    /// crate 内构造（`PyBatch` 用）：不给 config 时读默认配置。
-    pub(crate) fn new_public(config: Option<&crate::PyConfig>) -> PyResult<Self> {
-        let inner = match config {
-            Some(c) => Pie::from_config(c.inner.clone()),
-            None => Pie::new(),
-        }
-        .map_err(pie_error)?;
-        Ok(Self { inner })
-    }
-
     /// `tools(None | "read,ls" | pie.Registry)` → 一张 `Registry`（`PyPie.tools` 与 `child` 共用）。
     fn tools_of(&self, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
         crate::tools::registry_from_py(self.inner.config(), tools)
@@ -256,37 +237,6 @@ impl PyPie {
     /// 会话目录（还没会话 / 临时会话 → `None`）。
     fn session_dir(&self) -> Option<String> {
         self.inner.session_dir().map(|p| p.display().to_string())
-    }
-
-    /// `p.batch(src, id=…)`（= Rust `Pie::batch`）：一个批，阶段/终端与 Rust 同名。
-    ///
-    /// `src` 是 `list` 或 jsonl 路径；`id=` 指定哪个字段当 `Sample.id`（不给 = `#i` / 行哈希）；
-    /// `on_error=` 与 `Batch.on_error(..)` 同一个语义：源里读不出来的记录 / 阶段里失败的样本
-    /// 怎么办 — `"keep"`（默认，跳过继续）/ `"fail_fast"`（第一条就停）。
-    #[pyo3(signature = (source, id=None, on_error=None, bad_line=None))]
-    fn batch(
-        &self,
-        py: Python<'_>,
-        source: &Bound<'_, PyAny>,
-        id: Option<&str>,
-        on_error: Option<&str>,
-        bad_line: Option<&str>,
-    ) -> PyResult<Py<PyAny>> {
-        // 直接调 `pie.Batch(src, pie=self, …)` 这个 pyclass 构造器 —— **不再**转一手
-        // `pie._batch.batch`（那会变成 Rust → Python → Rust 的往返，且模块里已经没有那个函数了）。
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("pie", Py::new(py, Self::wrap(self.inner.clone()))?)?;
-        if let Some(id) = id {
-            kwargs.set_item("id", id)?;
-        }
-        // `bad_line=` 是旧名（语义相同），两个都给以 `on_error=` 为准
-        if let Some(p) = on_error.or(bad_line) {
-            kwargs.set_item("on_error", p)?;
-        }
-        py.import("pie")?
-            .getattr("Batch")?
-            .call((source,), Some(&kwargs))
-            .map(|obj| obj.unbind())
     }
 
     /// 手动压缩（= Rust `Pie::compact`）：`mode` = `"auto"` / `"tools"` / `"turns"`，不看水位。
@@ -556,38 +506,6 @@ impl PyPie {
         Ok(Self::wrap(self.inner.clone().tools(reg)))
     }
 
-    /// **扇出一批子任务**（= 核心库 `Pie::spawn`）：每条一条**受管子会话**，返回的就是 `Batch`。
-    ///
-    /// 等价于 `p.batch(items, id=…).sessions().concurrency(8)` —— 阶段/旋钮/终端与 `Batch`
-    /// 完全一致（`filter` / `flat_map` / `write_jsonl` / `resume` / `async for` … 都能用）。
-    ///
-    /// 参数只有两个绑定层的东西：`items`（Python 的 `list`）和 `id`（用哪个字段当 `Sample.id`，
-    /// 不给就是序号 `#0` / `#1`…，与核心库的 `Vec` 源一致）。
-    #[pyo3(signature = (items, id=None))]
-    fn spawn(
-        &self,
-        py: Python<'_>,
-        items: &Bound<'_, PyAny>,
-        id: Option<&str>,
-    ) -> PyResult<Py<PyAny>> {
-        // 走 `pie.Batch(src, pie=…)` 这条路（与 `p.batch` 同一份构造），再就地改成会话型。
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("pie", Py::new(py, Self::wrap(self.inner.clone()))?)?;
-        if let Some(id) = id {
-            kwargs.set_item("id", id)?;
-        }
-        let built = py
-            .import("pie")?
-            .getattr("Batch")?
-            .call((items,), Some(&kwargs))?;
-        let batch: Py<crate::pybatch::PyBatch> = built.extract()?;
-        Python::attach(|py| {
-            let borrowed = batch.borrow(py);
-            crate::pybatch::PyBatch::into_spawn_ref(&borrowed)
-        })?;
-        Ok(batch.into_any())
-    }
-
     /// 一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
     ///
     /// 它就是 `p.chat(task)` 拿 `.text`；模块级 `pie.run(..)` 是「建一个默认 `Pie` 再调它」的糖。
@@ -802,17 +720,20 @@ impl PyLlmOptions {
     /// `"text"` / `"json_object"`（没给 → `None` = 默认 `text`）。
     #[getter]
     fn response_format(&self) -> Option<&'static str> {
-        self.response_format
-            .map(|f| match f {
-                pie::llm::ResponseFormat::JsonObject => "json_object",
-                pie::llm::ResponseFormat::Text => "text",
-            })
+        self.response_format.map(|f| match f {
+            pie::llm::ResponseFormat::JsonObject => "json_object",
+            pie::llm::ResponseFormat::Text => "text",
+        })
     }
 
     fn __repr__(&self) -> String {
         format!(
             "<pie.LlmOptions model={:?} temperature={:?} max_tokens={:?} effort={:?} format={:?}>",
-            self.model, self.temperature, self.max_tokens, self.reasoning_effort, self.response_format
+            self.model,
+            self.temperature,
+            self.max_tokens,
+            self.reasoning_effort,
+            self.response_format
         )
     }
 }
@@ -830,7 +751,6 @@ impl PyLlmOptions {
         }
     }
 }
-
 
 /// 一次调用的**原始结果**（= Rust `pie::Completion`；`Llm.complete(..)` 回它）。
 ///
@@ -1024,137 +944,6 @@ fn evidence_from_py(evidence: &Bound<'_, PyAny>) -> PyResult<Evidence> {
 
 // ---------------------------------------------------------------- Chat 的产物
 // （`Outcome` → dict 在 `chat.rs` 里，那边是唯一的消费方）
-
-// ---------------------------------------------------------------- 去重器
-
-/// 把 Python 对象包成 `Sample<Value>`（`id` 用 JSON 的短哈希，`meta` 空）。
-fn as_item(value: &Bound<'_, PyAny>) -> PyResult<pie::Sample<Value>> {
-    let data = crate::py_to_json(value)?;
-    Ok(pie::Sample::with_meta(
-        String::new(),
-        data,
-        pie::Meta::default(),
-    ))
-}
-
-fn dedup_err(e: PieErrorCore) -> PyErr {
-    pie_error(e)
-}
-
-/// 严格相等去重：指纹完全一样才算重复。key 默认取 JSON 的 `text` 字段。
-///
-/// ```python
-/// d = pie.ExactDeduper()                  # 默认 text
-/// d = pie.ExactDeduper(key="id")          # 指定字段
-/// d = pie.ExactDeduper(whole=True)        # 整条记录相等才算重
-/// d.add({"text": "x"})                    # True = 第一次见到
-/// ```
-#[pyclass(name = "ExactDeduper", module = "pie")]
-pub struct PyExactDeduper {
-    pub inner: Mutex<pie::ExactDeduper>,
-}
-
-#[pymethods]
-impl PyExactDeduper {
-    #[new]
-    #[pyo3(signature = (*, key=None, whole=false))]
-    fn new(key: Option<&str>, whole: bool) -> Self {
-        let mut d = pie::ExactDeduper::new();
-        if whole {
-            d = d.whole();
-        } else if let Some(k) = key {
-            d = d.field(Box::leak(k.to_string().into_boxed_str()));
-        }
-        Self {
-            inner: Mutex::new(d),
-        }
-    }
-
-    /// 这条见过没？`True` = 第一次见到（并已记下）。
-    fn add(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let item = as_item(value)?;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        pie::Deduper::accept(&mut *guard, &item).map_err(dedup_err)
-    }
-}
-
-/// **Simhash**：64 bit 指纹，汉明距离 ≤ 阈值算重复（默认 10）。
-///
-/// ```python
-/// d = pie.SimhashDeduper(hamming=10, key="text")
-/// ```
-#[pyclass(name = "SimhashDeduper", module = "pie")]
-pub struct PySimhashDeduper {
-    pub inner: Mutex<pie::SimhashDeduper>,
-}
-
-#[pymethods]
-impl PySimhashDeduper {
-    #[new]
-    #[pyo3(signature = (hamming=10, *, key=None, whole=false))]
-    fn new(hamming: u32, key: Option<&str>, whole: bool) -> Self {
-        let mut d = pie::SimhashDeduper::new().hamming(hamming);
-        if whole {
-            d = d.whole();
-        } else if let Some(k) = key {
-            d = d.field(Box::leak(k.to_string().into_boxed_str()));
-        }
-        Self {
-            inner: Mutex::new(d),
-        }
-    }
-
-    /// 这段文本的 64 bit 指纹（调试/测试用）。
-    fn hash(&self, text: &str) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hash(text)
-    }
-
-    fn add(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let item = as_item(value)?;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        pie::Deduper::accept(&mut *guard, &item).map_err(dedup_err)
-    }
-}
-
-/// **Minhash**：Jaccard 相似度 ≥ 阈值算重复（默认 0.85）。
-///
-/// ```python
-/// d = pie.MinhashDeduper(jaccard=0.85, shingle=5, key="text")
-/// ```
-#[pyclass(name = "MinhashDeduper", module = "pie")]
-pub struct PyMinhashDeduper {
-    pub inner: Mutex<pie::MinhashDeduper>,
-}
-
-#[pymethods]
-impl PyMinhashDeduper {
-    #[new]
-    #[pyo3(signature = (jaccard=0.85, shingle=5, k=64, *, key=None, whole=false))]
-    fn new(jaccard: f32, shingle: usize, k: usize, key: Option<&str>, whole: bool) -> Self {
-        let mut d = pie::MinhashDeduper::new()
-            .jaccard(jaccard)
-            .shingle(shingle)
-            .k(k);
-        if whole {
-            d = d.whole();
-        } else if let Some(k) = key {
-            d = d.field(Box::leak(k.to_string().into_boxed_str()));
-        }
-        Self {
-            inner: Mutex::new(d),
-        }
-    }
-
-    fn add(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let item = as_item(value)?;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        pie::Deduper::accept(&mut *guard, &item).map_err(dedup_err)
-    }
-}
-
 // ---------------------------------------------------------------- 注册
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1163,9 +952,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLlmOptions>()?;
     m.add_class::<PyCompletion>()?;
     m.add_class::<PyJudgement>()?;
-    m.add_class::<PyExactDeduper>()?;
-    m.add_class::<PySimhashDeduper>()?;
-    m.add_class::<PyMinhashDeduper>()?;
     Ok(())
 }
 

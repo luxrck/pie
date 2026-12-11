@@ -878,17 +878,9 @@ def test_stub_covers_every_exported_name():
     declared = {n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
     # 这些由绑定自带的纯 Python 层提供，不在扩展模块（`_pie_rs`）的存根里：
     #   - `tool` / `Tool`：`pie/_tool.py`
-    #   - Batch SDK 的编排层：`pie/_batch.py`（Rust 只出 `Pie` / `Llm` / 去重器这些原语）
     python_layer = {
         "tool",
         "Tool",
-        "Batch",
-        "Ctx",
-        "Item",
-        "ProgressBar",
-        "ProgressState",
-        "Stats",
-        "batch",
     }
     assert set(pie.__all__) - python_layer <= declared, set(pie.__all__) - python_layer - declared
 
@@ -906,14 +898,8 @@ def test_stub_declares_every_public_attribute():
             continue  # 异常类只查「存根里有这个名字」（继承来的 args 之类不用写）
         if name in {
             "Tool",
-            "Batch",
-            "Ctx",
-            "Item",
-            "ProgressBar",
-            "ProgressState",
-            "Stats",
         }:
-            continue  # 绑定自带纯 Python 层（`_tool.py` / `_batch.py`），存根不管它们
+            continue  # 绑定自带纯 Python 层（`_tool.py`），存根不管它们
         node = classes[name]
         declared = set()
         for item in node.body:
@@ -1325,11 +1311,15 @@ def test_open_with_dir_attaches_to_that_session(tmp_path):
     assert (run / ".running").exists(), "租约在（句柄还攥着 = 在跑）"
 
 
-# ---------------------------------------------------------------- 扇出（= Rust `Pie::spawn`）
+# ---------------------------------------------------------------- 扇出（= 调用方自己写）
 
 
-def test_spawn_runs_a_real_turn_each(env, tmp_path):
-    """`p.spawn(..)` 直接转发核心库：每条一个会话、各自真跑一回合。"""
+def test_fanout_with_fork_and_gather_runs_a_real_turn_each(env, tmp_path):
+    """扇出**在调用方**（2026-12-11 删了 `Batch` / `spawn`）：每条 `p.fork(name=…)` + `gather`。
+
+    这一段就是“以前 `p.spawn(..)` 一行、现在自己写 10 行”的对照版：
+    句柄 = `fork`，并发窗口 = `Semaphore`，落点 = `children/<name>/`。
+    """
     import asyncio
 
     cfg, _, tools, server = env
@@ -1337,16 +1327,22 @@ def test_spawn_runs_a_real_turn_each(env, tmp_path):
     p = pie.Pie(config=cfg).at(str(tmp_path / "main"))
     scenes = [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]
 
-    async def one(child, sample):
-        return (await child.chat(f"打个招呼：{sample.data['text']}"))["text"]
-
     async def run():
-        return await p.spawn(scenes, id="id").map(one).concurrency(2).tools(tools).collect()
+        sem = asyncio.Semaphore(2)
+        children = [
+            p.fork(mode="none", name=s["id"]).tools(tools) for s in scenes
+        ]
 
-    rows = asyncio.run(run())
-    assert [r.data for r in rows] == ["ok", "ok"]
-    assert [r.id for r in rows] == ["a", "b"]
-    assert len({r.session_dir for r in rows}) == 2, "每条一个落盘子会话"
+        async def one(child, scene):
+            async with sem:
+                return (await child.chat(f"打个招呼：{scene['text']}"))["text"]
+
+        return await asyncio.gather(*(one(c, s) for c, s in zip(children, scenes)))
+
+    assert asyncio.run(run()) == ["ok", "ok"]
+    for name in ("a", "b"):
+        child_dir = Path(p.session_dir()) / "children" / name
+        assert child_dir.is_dir(), f"子会话该落在 <父>/children/{name}：{child_dir}"
 
 
 def test_is_cancelled_reflects_cancel() -> None:
@@ -1786,7 +1782,8 @@ async def _say(p, text: str) -> None:
 def test_suspend_progress_silences_the_close_line(env, tmp_path: Path, capfd) -> None:
     """`with pie.suspend_progress():` 期间**一条进度/收尾行都不写**，退出后恢复。
 
-    odata `build` 自己画活条时就靠它把 stderr 让出来（`Batch` 内部用的同一个计数）。
+    odata `build` 自己画活条时就靠它把 stderr 让出来（扇出后各条子会话的“✓ 3 轮”
+    不会再刷满屏幕）。
     抓的是 **fd 2**（Rust 的 `eprintln!` 写 fd，`capsys` 抓不到 → 必须 `capfd`）。
     """
     cfg, *_rest = env
@@ -1817,3 +1814,39 @@ def test_suspend_progress_is_nestable_and_close_is_idempotent(env, tmp_path: Pat
     outer.close()
     asyncio.run(_say(p, "恢复"))
     assert "恢复" in capfd.readouterr().err, "全部 close 之后恢复"
+
+
+def test_fanout_is_the_callers_job(env, tmp_path: Path) -> None:
+    """**扇出不在库里**（2026-12-11 删了 `Batch` / `Sample` / `Stats` / `ProgressBar` / 去重器）：
+    每条样本自己 `p.fork(name=…)` 拿句柄，并发/续跑/进度由 `asyncio` / `tokio` 那边写。
+
+    这个用例同时是“别把批处理加回来”的保险丝。
+    """
+    cfg, _, _, server = env
+    server.answer = "ok"
+    for name in ("Batch", "Sample", "Stats", "ProgressBar", "ProgressState", "ExactDeduper"):
+        assert not hasattr(pie, name), f"`pie.{name}` 已删（扇出归调用方）"
+    assert not hasattr(pie.Pie, "batch") and not hasattr(pie.Pie, "spawn")
+
+    p = pie.Pie(config=cfg).at(str(tmp_path / "fanout"))
+    children = [p.fork(mode="none", name=f"case-{i}") for i in range(3)]
+
+    async def one(child, prompt: str) -> str:
+        got = await child.chat(prompt).max_steps(2)
+        return got["text"]
+
+    async def run() -> list[str]:
+        # 限并发：asyncio 的 `Semaphore`（以前是 `Batch.concurrency(n)`）
+        sem = asyncio.Semaphore(2)
+
+        async def limited(child, prompt: str) -> str:
+            async with sem:
+                return await one(child, prompt)
+
+        return await asyncio.gather(*(limited(c, f"问 {i}") for i, c in enumerate(children)))
+
+    assert asyncio.run(run()) == ["ok", "ok", "ok"]
+    # `fork(name=)` 的身份就是目录名：`<父>/children/<name>/`
+    dirs = [Path(c.session_dir()) for c in children]
+    assert [d.name for d in dirs] == ["case-0", "case-1", "case-2"], dirs
+    assert all(d.parent.name == "children" for d in dirs), dirs

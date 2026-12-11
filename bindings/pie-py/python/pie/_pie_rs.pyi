@@ -24,17 +24,14 @@ __all__ = [
     "Registry",
     "Chat",
     "Completion",
-    "Sample",
     "Ledger",
-    "ExactDeduper",
     "Llm",
-    "MinhashDeduper",
     "Pie",
-    "SimhashDeduper",
     "arun",
     "list_sessions",
     "session_dir",
     "run",
+    "suspend_progress",
     "version",
 ]
 
@@ -645,7 +642,7 @@ class Chat:
     def run(self) -> Coroutine[Any, Any, dict[str, Any]]: ...
     def __await__(self) -> Any: ...
 
-# ---------------------------------------------------------------- Batch SDK
+# ---------------------------------------------------------------- Pie（会话 + 共享资源）
 
 class Pie:
     """一套配置 + 共享资源的根（`llm()` / 取消 / 记账都从它派生）。"""
@@ -726,32 +723,10 @@ class Pie:
     def brief(self, max_chars: int) -> Coroutine[Any, Any, str]: ...
     def chat(self, text: str | Sequence[Mapping[str, Any]]) -> "Chat":
         """开一条对话（`str` 或一批消息，见 `Chat.chat`；开头的 `system` 换基础提示）。"""
-    def spawn(self, items: Sequence[Any], id: str | None = ...) -> "Batch":
-        """扇出一批子任务（= Rust `Pie::spawn`）：每条一条**受管子会话**，返回的**就是 `Batch`**。
-
-        等价于 `p.batch(items, id=…).sessions().concurrency(8)` —— 阶段/旋钮/终端与 `Batch` 完全一致
-        （`filter` / `flat_map` / `write_jsonl` / `resume` / `sessions()` … 都能用）。
-
-        `items` 是 `list`（每条一个 JSON 值）；`id` 指定哪个字段当 `Sample.id`（不给 = 序号 `#i`）。
-        """
     def history(self) -> list[dict[str, Any]]: ...
     def session_id(self) -> str | None: ...
     def session_dir(self) -> str | None:
         """会话**目录**；**没有落点 → `None`**（还没会话，或者是临时会话）。"""
-
-    def batch(
-        self,
-        source: Sequence[Any] | str,
-        *,
-        id: str | None = ...,
-        on_error: Literal["keep", "fail_fast"] | None = ...,
-        bad_line: Literal["skip", "fail"] | None = ...,
-    ) -> Any:
-        """`p.batch(src)`（= Rust `Pie::batch`）：阶段/终端与 Rust 同名。
-
-        `on_error=` 与 `Batch.on_error(..)` 同一语义（源里读不出来的记录 / 阶段里失败的样本）；
-        `bad_line=` 是旧名，仍认。
-        """
 
     def compact(self, mode: str | None = ...) -> dict[str, Any]:
         """手动压缩（= Rust `Pie::compact`）：`"auto"` / `"tools"` / `"turns"`，不看水位。"""
@@ -881,163 +856,6 @@ class Pie:
 
     def usage(self) -> dict[str, Any]: ...
 
-class Sample:
-    """管线/扇出里的一行（= Rust `pie::Sample`，两边**同一个类型**）。
-
-    - `p.batch(...).collect()` / `p.spawn(...).collect()` 都回它；
-    - 前四样两边都有；`session_dir` / `steps` / `usage()` / `brief` 只有 `spawn` 那侧才有值。
-    """
-
-    def __init__(
-        self,
-        id: str,
-        data: Any,
-        meta: Mapping[str, Any] | None = ...,
-    ) -> None:
-        """造一行（`data` 任意类型；`spawn` 那侧的行由库自己造）。"""
-
-    id: str
-    """稳定标识（去重/断点续跑的锚；`p.batch(.., id=…)` 决定的那个字段）。"""
-    data: Any
-    """这一行装的东西：管线里是上一个阶段的返回值；`spawn` 里是子任务交回的正文。"""
-    meta: dict[str, Any]
-    """来源（`{"source", "line", "extra"}`）。"""
-    session_dir: str | None
-    """子会话落在哪儿（仅 `spawn`；父会话有 id 时是 `<主会话>/children/<id>/`）。"""
-    steps: int
-    """子任务一共问了几次模型（仅 `spawn`）。"""
-    brief: str | None
-    """用的是哪版经验包（仅 `spawn` + `inherit("brief")`）。"""
-
-    def usage(self) -> dict[str, Any] | None:
-        """这条子任务的用量（仅 `spawn`；管线行回 `None`）。"""
-    def as_dict(self) -> dict[str, Any]: ...
-
-class ProgressState:
-    """进度快照（= Rust `pie::ProgressState`，字段一一对应）。
-
-    - `done` = **处理完的输入条数**（含失败与被 `filter`/`dedup` 丢掉的）；
-    - `total` = 源里的条数（`list` 源有；jsonl 流式源 / `flat_map` 之后是 `None`）；
-    - `elapsed` 是**秒**。
-    """
-
-    def __init__(
-        self,
-        done: int = ...,
-        kept: int = ...,
-        dropped: int = ...,
-        failed: int = ...,
-        total: int | None = ...,
-        elapsed: float = ...,
-    ) -> None: ...
-    done: int
-    kept: int
-    dropped: int
-    failed: int
-    total: int | None
-    elapsed: float
-    def line(self) -> str:
-        """一行文本形态（有 `total` 画条，没有只报计数）。"""
-    def fraction(self) -> float | None:
-        """完成比例（`total` 未知 → `None`）。"""
-
-class ProgressBar:
-    """内建进度条（= Rust `pie::ProgressBar`，`indicatif` 画；**不是** Python 自己渲染）。
-
-    只写 stderr、**stderr 不是 tty 时自动关**、没有 `total` 时只报计数不画假条 —— 三条都由核心库守。
-    """
-
-    @staticmethod
-    def basic() -> "ProgressBar":
-        """stderr 上一行刷新（非 tty / CI 里自动什么都不画）。"""
-    @staticmethod
-    def off() -> "ProgressBar": ...
-    def note(self, text: str) -> None:
-        """进度条**上面那行**的状态文字（就地刷新，不打日志）。"""
-    def is_on(self) -> bool:
-        """进度条开着吗（非 tty / `off()` → False；不开时该退回打日志）。"""
-    def update(self, state: ProgressState) -> None: ...
-    def finish(self, state: ProgressState) -> None: ...
-
-class Stats:
-    """一批跑完的汇总（= Rust `pie::Stats`，字段一一对应）。"""
-
-    items: int
-    kept: int
-    dropped: int
-    failed: int
-    calls: int
-    tokens_prompt: int
-    tokens_completion: int
-    elapsed: float
-    failures: list[tuple[str, str]]
-    """失败清单 `[(id, 说明)]`（最多 20 条，与核心库同口径）。"""
-    def as_dict(self) -> dict[str, Any]: ...
-
-class Batch:
-    """一条批（= Rust `pie::Batch`）：阶段 / 旋钮 / 终端一一对应。
-
-    ```python
-    rows = await (
-        pie.Pie().batch("units.jsonl", id="id").concurrency(8)
-         .map(lambda p, s: p.llm(prompt(s)))
-         .write_jsonl("tasks.jsonl")
-    )
-    async for sample in p.batch("units.jsonl", id="id").map(fn):
-        ...
-    ```
-
-    链式方法**就地改自己并返回同一个对象**；阶段只登记，终端才开跑，且**只能跑一次**。
-    """
-
-    def __init__(
-        self,
-        source: Sequence[Any] | str,
-        *,
-        pie: Pie | None = ...,
-        id: str | None = ...,
-        on_error: Literal["keep", "fail_fast"] = ...,
-        bad_line: Literal["skip", "fail"] | None = ...,
-    ) -> None: ...
-
-    # ---- 旋钮 ----
-    def concurrency(self, n: int) -> Batch: ...
-    def on_error(self, policy: Literal["keep", "fail_fast"]) -> Batch: ...
-    def progress(self, sink: ProgressBar | Callable[[ProgressState], None]) -> Batch: ...
-    def take(self, n: int) -> Batch: ...
-    def skip(self, n: int) -> Batch: ...
-    def resume(self, path: str) -> Batch:
-        """跳过这份 jsonl 里写过的 id（与 `write_jsonl(同一个 path)` 搭配 = 追加）。"""
-    def sessions(self) -> Batch:
-        """每条一条受管子会话（落 `<父>/children/<id>/`；懒建）。"""
-    def inherit(self) -> Batch: ...
-    def brief(self, text: str) -> Batch: ...
-    def tools(self, tools: str | Registry | None = ...) -> Batch: ...
-    def max_steps(self, n: int) -> Batch: ...
-
-    # ---- 阶段 ----
-    def map(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
-    def sequential(self, f: Callable[[Pie, Sample], Any]) -> Batch:
-        """这个阶段串行（= Rust `Batch::sequential`）。"""
-    def concurrent(self, n: int, f: Callable[[Pie, Sample], Any]) -> Batch:
-        """这个阶段用 n 并发（= Rust `Batch::concurrent`）。"""
-    def unordered(self, f: Callable[[Pie, Sample], Any]) -> Batch:
-        """这个阶段不保序（= Rust `Batch::unordered`）。"""
-    def filter(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
-    def flat_map(self, f: Callable[[Pie, Sample], Any]) -> Batch: ...
-    def dedup(self, deduper: ExactDeduper | SimhashDeduper | MinhashDeduper) -> Batch: ...
-
-    # ---- 终端 ----
-    def collect(self) -> Coroutine[Any, Any, list[Sample]]: ...
-    def collect_samples(self) -> Coroutine[Any, Any, list[Sample]]: ...
-    def run(self) -> Coroutine[Any, Any, Stats]: ...
-    def for_each(self, f: Callable[[Sample], Any]) -> Coroutine[Any, Any, Stats]: ...
-    def write_jsonl(self, path: str) -> Coroutine[Any, Any, Stats]: ...
-    def next(self) -> Coroutine[Any, Any, Sample | None]:
-        """逐条取（`async for` 的底座）：取完 → `None`。"""
-    def __aiter__(self) -> Batch: ...
-    def __anext__(self) -> Coroutine[Any, Any, Sample]: ...
-
 class Ledger:
     """append-only 的 jsonl 数据集（= Rust `pie::ledger::Ledger`）。
 
@@ -1127,34 +945,4 @@ class Completion:
     usage: dict[str, Any]
 
     def as_dict(self) -> dict[str, Any]: ...
-
-class ExactDeduper:
-    """严格相等去重（key 默认取 JSON 的 `text` 字段）。"""
-
-    def __init__(self, *, key: str | None = ..., whole: bool = ...) -> None: ...
-    def add(self, value: Any) -> bool:
-        """`True` = 第一次见到（并已记下）。"""
-
-class SimhashDeduper:
-    """Simhash 近似去重（64 bit，汉明距离 ≤ `hamming` 算重复）。"""
-
-    def __init__(
-        self, hamming: int = ..., *, key: str | None = ..., whole: bool = ...
-    ) -> None: ...
-    def hash(self, text: str) -> int: ...
-    def add(self, value: Any) -> bool: ...
-
-class MinhashDeduper:
-    """Minhash 近似去重（Jaccard ≥ `jaccard` 算重复）。"""
-
-    def __init__(
-        self,
-        jaccard: float = ...,
-        shingle: int = ...,
-        k: int = ...,
-        *,
-        key: str | None = ...,
-        whole: bool = ...,
-    ) -> None: ...
-    def add(self, value: Any) -> bool: ...
 

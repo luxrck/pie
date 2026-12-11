@@ -76,19 +76,13 @@ from ._pie_rs import (
     version,
 )
 
-from ._batch import Batch, Stats
-from ._pie_rs import ProgressBar, ProgressState
 from ._pie_rs import (
     Chat,
     Completion,
-    ExactDeduper,
     Judgement,
     Ledger,
     LlmOptions,
-    MinhashDeduper,
     Pie,
-    Sample,
-    SimhashDeduper,
 )
 from ._tool import SessionProxy, Tool, tool
 
@@ -105,19 +99,11 @@ __all__ = [
     "ToolError",
     "Registry",
     "Tool",
-    "Sample",
     "Chat",
     "Completion",
-    "Batch",
-    "ExactDeduper",
     "Judgement",
     "Ledger",
-    "MinhashDeduper",
     "Pie",
-    "ProgressBar",
-    "ProgressState",
-    "SimhashDeduper",
-    "Stats",
     "Suspend",
     "allm",
     "arun",

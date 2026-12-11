@@ -16,8 +16,6 @@ mod chat;
 mod config;
 mod flow;
 mod llm;
-mod progress;
-mod pybatch;
 mod session;
 mod tools;
 
@@ -429,8 +427,6 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     batch::register(m)?;
     flow::register(m)?;
-    progress::register(m)?;
-    pybatch::register(m)?;
 
     m.add("PieError", py.get_type::<PieError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;

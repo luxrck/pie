@@ -1,138 +1,14 @@
-//! `pie.Sample` / `pie.Ledger` 的薄封装 —— **零编排逻辑**（编排全在核心库的 `Batch`）。
+//! `pie.Ledger` 的薄封装（**零编排逻辑**）。
 //!
-//! 2026-11-24 之前这里还有一个 `PySpawn`（Python 侧的第二个 builder，只覆盖 `Batch` 23 个方法里
-//! 的 11 个）—— 已删：`Pie.spawn(items, id=…)` 现在就是
-//! `p.batch(items, id=…).sessions().concurrency(SPAWN_CONCURRENCY)`，返回的类是**同一个** `Batch`。
+//! 2026-12-11：`pie.Sample` / `pie.Batch` / `pie.Stats` 一起删了 —— 扇出归调用方（`p.fork(...)` +
+//! asyncio），核心库不再有批处理，也就没有“样本行”这层壳。
 
 use std::sync::Mutex;
 
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::{Meta, Sample};
-
 use crate::{json_to_py, pie_error, py_to_json};
-
-// ---------------------------------------------------------------- Sample
-
-/// 管线里的一行 **或** 一次扇出的产物（核心库 [`pie::Sample`]）。
-///
-/// 两边共用一个类 —— 这正是 `p.batch(...).collect()` 和 `p.spawn(...).collect()`
-/// 返回同一个类型的原因：用户侧只需要记 `id` / `data` / `meta` 三样。
-///
-/// - 管线行（`p.batch`）：`Sample(id, data, meta=…)`；
-/// - 扇出产物（`p.spawn` / `.sessions()`）：另有 `session_dir` / `steps` / `usage()` / `brief`
-///   四个**回执**字段（子会话落在哪、问了几次模型、用哪版经验包）。
-///
-/// **失败的行不进结果**（`Stats.failures` / `Stats.failed` 才是它的去处，与 Rust 同口径）。
-#[pyclass(name = "Sample", module = "pie")]
-pub struct PySample {
-    #[pyo3(get, set)]
-    pub(crate) id: String,
-    #[pyo3(get, set)]
-    pub(crate) data: Py<PyAny>,
-    /// 来源（`{"source", "line", "extra"}`）。
-    #[pyo3(get, set)]
-    pub(crate) meta: Py<PyAny>,
-    /// 子会话目录（会话型批才有；父会话没 id 时是 `None`）。
-    #[pyo3(get, set)]
-    pub(crate) session_dir: Option<String>,
-    /// 这条子任务问了几次模型（会话型批才有）。
-    #[pyo3(get, set)]
-    pub(crate) steps: usize,
-    /// 经验包版本（会话型批 + `brief`）。
-    #[pyo3(get, set)]
-    pub(crate) brief: Option<String>,
-    /// 用量（仅 `spawn`；管线行没有）。
-    usage: Option<pie::llm::UsageTracker>,
-}
-
-impl PySample {
-    /// 从核心库的行转过来（`pie.batch` 用）：`data` 已是 Python 对象。
-    pub(crate) fn from_sample(
-        py: Python<'_>,
-        sample: &Sample<crate::pybatch::PyVal>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            id: sample.id.clone(),
-            data: sample.data.0.clone_ref(py),
-            meta: meta_to_py(py, &sample.meta)?,
-            session_dir: sample.session_dir.as_ref().map(|d| d.display().to_string()),
-            steps: sample.steps,
-            brief: sample.brief.clone(),
-            usage: Some(sample.usage.clone()),
-        })
-    }
-}
-
-#[pymethods]
-impl PySample {
-    #[new]
-    #[pyo3(signature = (id, data, meta=None))]
-    fn new(py: Python<'_>, id: String, data: Py<PyAny>, meta: Option<Py<PyAny>>) -> PyResult<Self> {
-        Ok(Self {
-            id,
-            data,
-            meta: match meta {
-                Some(m) => m,
-                None => PyDict::new(py).into_any().unbind(),
-            },
-            session_dir: None,
-            steps: 0,
-            brief: None,
-            usage: None,
-        })
-    }
-
-    /// 这条子任务的用量（管线行 → `None`）。
-    fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let Some(u) = &self.usage else {
-            return Ok(py.None());
-        };
-        let d = PyDict::new(py);
-        d.set_item("calls", u.calls)?;
-        d.set_item("prompt_tokens", u.prompt_tokens)?;
-        d.set_item("completion_tokens", u.completion_tokens)?;
-        d.set_item("total_tokens", u.total_tokens)?;
-        Ok(d.into_any().unbind())
-    }
-
-    fn as_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let d = PyDict::new(py);
-        d.set_item("id", self.id.clone())?;
-        d.set_item("data", self.data.clone_ref(py))?;
-        d.set_item("meta", self.meta.clone_ref(py))?;
-        d.set_item("session_dir", self.session_dir.clone())?;
-        d.set_item("steps", self.steps)?;
-        d.set_item("brief", self.brief.clone())?;
-        d.set_item("usage", self.usage(py)?)?;
-        Ok(d.into_any().unbind())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> String {
-        format!(
-            "<pie.Sample id={} data={:?} steps={} dir={:?}>",
-            self.id,
-            self.data
-                .bind(py)
-                .repr()
-                .map(|r| r.to_string())
-                .unwrap_or_default(),
-            self.steps,
-            self.session_dir
-        )
-    }
-}
-
-/// `Meta` → dict（`{"source", "line", "extra"}`）。`Sample` 的回执/来源都靠它。
-fn meta_to_py(py: Python<'_>, meta: &Meta) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("source", meta.source.clone())?;
-    d.set_item("line", meta.line)?;
-    d.set_item("extra", json_to_py(py, &Value::Object(meta.extra.clone()))?)?;
-    Ok(d.into_any().unbind())
-}
 
 // ---------------------------------------------------------------- Ledger
 
@@ -236,7 +112,6 @@ impl PyLedger {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PySample>()?;
     m.add_class::<PyLedger>()?;
     Ok(())
 }

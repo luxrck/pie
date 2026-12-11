@@ -74,7 +74,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 # 结构化日志：**必带**（没有 subscriber 时事件是空操作，代价≈0；库只发事件，装 subscriber 是应用的事）
 tracing = "0.1"
-# 进度条（`Spawn` / `Batch` 的 `ProgressBar`）；不想要这个依赖就 --no-default-features --features cli,tui
+# 进度条（chat 那条就地刷新的活行 `log::Live`）；不想要这个依赖就 --no-default-features --features cli,tui
 indicatif = { version = "0.18", optional = true }
 # 只给 bin 用：`PIE_LOG=pie::spawn=debug pie …` 时把 tracing 事件打到 stderr（库不装 subscriber）
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
