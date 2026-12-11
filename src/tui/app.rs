@@ -3234,7 +3234,7 @@ impl App {
 /// 候选 shell、独立进程组、stderr 归并（`2>&1`）、超时/取消杀组全在那儿。
 /// 正文就是命令输出（取消时在后面补一行 `[用户手动终止]`），**不再带 `[exit=…]` 文本**。
 async fn exec_shell(cmd: &str, cancel: &Cancel) -> (Status, String) {
-    let child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Piped) {
+    let child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Piped, None) {
         Ok(child) => child,
         Err(e) => return (Status::Fail, format!("启动失败: {e}")),
     };
@@ -3319,7 +3319,8 @@ async fn run_foreground(cmd: &str) -> Result<i32, String> {
         }
     };
 
-    let mut child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Foreground) {
+    let mut child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Foreground, None)
+    {
         Ok(child) => child,
         Err(e) => return Err(format!("启动失败: {e}")),
     };

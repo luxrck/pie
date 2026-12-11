@@ -109,6 +109,7 @@ impl Tool for Exec {
             &python,
             &_driver.unwrap_or_else(|| DRIVER.to_string()),
         );
+        spec.cwd = Some(ctx.session.cwd.clone());
         if let Some(path) = &ctx.transcript {
             // 解释器的 `history()` 读这份转录快照（每轮开头由 `Session` 重写）
             spec.env

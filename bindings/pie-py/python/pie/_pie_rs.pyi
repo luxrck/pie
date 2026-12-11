@@ -671,6 +671,15 @@ class Pie:
 
         **受理 ≠ 已生效**：目标在它下一个 apply point（每步开头）才会看到。
         """
+    def cwd(self, cwd: Path | str) -> None:
+        """换**这条会话的工作目录**（工具目录 + 提示词最深一层）；会话的家（workspace）**不动**。
+
+        - 立即生效（回合边界；回合跑着 → `Busy`）；
+        - **不搬家**：`session_dir()` / 数据根 / `Attach::Latest` 的匹配范围都留在 attach 时那个 ws；
+        - 跨项目请另开一条（`Pie.open(repo, Attach::New)`）—— 改 ws 会让「会话在 ws1、行为按 ws2」；
+        - 这是**会话动作**：`Pie.config().cwd` 不变，之后 `fork(..)` 的子会话不继承它。
+        """
+
     def fork(
         self,
         mode: str | None = ...,
@@ -787,11 +796,13 @@ class Pie:
 
         不是自动的：`at` / `load` / `open` 保持懒建。返回 `False` = 拿不到租约 / 没落点。
         """
-    def at(self, ws: Path | str) -> Pie:
-        """在 workspace `ws` 里**开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）。
+    def at(self, cwd: Path | str) -> Pie:
+        """在 `cwd` 里**开一条新会话**（= Rust `Pie::attach(cwd, Attach::New)`）。
 
-        - workspace = `ws`：`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取；
-        - 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用的是**当前 `Pie` 的配置**。
+        - `cwd` = **工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 全按它走）；
+        - workspace **从它推导**（按 `project_root_markers`，默认 `.git` 往上找；找不到 = `cwd`）：
+          `MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从那层取；
+        - 会话落 `<workspace>/.pie/sessions/chat-<戳>/`，用的是**当前 `Pie` 的配置**。
         """
     def load(self, ws: Path | str) -> Pie:
         """接上 `ws` 里**最近一条**会话（= Rust `Pie::attach(ws, Attach::Latest)`）= CLI 的 `-r`。"""

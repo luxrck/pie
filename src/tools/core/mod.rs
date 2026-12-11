@@ -556,13 +556,13 @@ pub struct EpochControl {
 ///
 /// 字段名与 `Session` 的公开投影一致 —— 扩展作者看到的应该就是「在 Session 上做事」的形状，
 /// 只是它能跨 wasm 边界（值，不是引用）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionView {
     /// 会话 id = 会话目录名（`config::name_of`）。
     pub id: String,
     /// 会话目录（临时会话也有）。
     pub path: PathBuf,
-    /// 进程 cwd（`$PWD`；pie 没有 `--cwd`）。
+    /// 工具真正的工作目录：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
     pub cwd: PathBuf,
     /// 当前模型 id。
     pub model: String,
@@ -572,6 +572,22 @@ pub struct SessionView {
     pub turn_count: usize,
     /// 标题 = 首个用户输入的首行；还没有就是空串。
     pub title: String,
+}
+
+impl Default for SessionView {
+    /// 没有会话语境（单测的 `Ctx::default()`）时 `cwd` 退回**进程 cwd** —— 与加这个字段之前
+    /// 的行为一致，测试里的相对路径照旧能解析。
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            path: PathBuf::new(),
+            cwd: std::env::current_dir().unwrap_or_default(),
+            model: String::new(),
+            effort: String::new(),
+            turn_count: 0,
+            title: String::new(),
+        }
+    }
 }
 
 /// **嵌套调用**的句柄（`Ctx.tools`）：给 wasm 扩展的 `host.call-tool` 用。
@@ -636,6 +652,19 @@ impl Default for Ctx {
             depth: 0,
             epoch: Arc::new(EpochControl::default()),
         }
+    }
+}
+
+/// 相对路径按**会话 cwd**（`ctx.session.cwd`）解析；绝对路径原样。
+///
+/// 一个口子：`read` / `writ` / `edit` / `bash` 都走它 —— 这样 `Pie::open(dir)` 设的工具目录
+/// 才会真的生效（各工具自己 `Path::new(&path)` 等于永远按进程 cwd 解析）。
+pub(crate) fn resolve_path(ctx: &Ctx, path: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        ctx.session.cwd.join(p)
     }
 }
 
@@ -3078,6 +3107,46 @@ mod tests {
             "成功：纯正文、没有退出码头：{out:?}"
         );
         // stderr 已合并到 stdout（顺序稳定：同一个管道）
+    }
+
+    /// **会话级 cwd**：`ctx.session.cwd` 决定 `bash` 在哪跑、`read`/`writ`/`edit` 的相对路径
+    /// 按哪解析（`Pie::open(dir)` / `Pie::attach(dir)` 设的就是它；以前一律用进程 cwd）。
+    #[tokio::test]
+    async fn tools_use_the_session_cwd() {
+        let dir = std::env::temp_dir().join(format!("pie-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello cwd\n").unwrap();
+        let dir = dir.canonicalize().unwrap();
+
+        let ctx = || Ctx {
+            session: SessionView {
+                cwd: dir.clone(),
+                ..SessionView::default()
+            },
+            ..Ctx::default()
+        };
+
+        let out = builtin()
+            .dispatch("bash", &json!({"command": "pwd"}), ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            out.to_text().trim(),
+            dir.display().to_string(),
+            "bash 该在会话 cwd 里跑：{out:?}"
+        );
+
+        let out = builtin()
+            .dispatch("read", &json!({"path": "a.txt"}), ctx())
+            .await
+            .unwrap();
+        assert!(
+            out.to_text().contains("hello cwd"),
+            "read 的相对路径该按会话 cwd 解析：{out:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 非 0 退出且**零输出**：`to_text` 自动补一行 `status: "failed"`（否则模型只拿到空串）。

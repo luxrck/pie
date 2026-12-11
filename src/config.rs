@@ -1415,20 +1415,17 @@ pub struct Config {
     #[serde(skip)]
     pub workspace: Option<PathBuf>,
 
-    /// 运行时属性（不落盘）：**cwd 层** —— CLI 设成进程 cwd（`$PWD`）。
+    /// 运行时属性（不落盘）：**工具的工作目录**（`bash` 的 `current_dir`、`read`/`writ`/`edit`
+    /// / `exec` 的相对路径都按它解析），**同时也是提示词里最深的那一层**
+    /// （`prompt_layers` 用它把 `AGENTS.md` / `SYSTEM.md` / `MEMORY.md` 逐层拼进 system prompt）。
     ///
-    /// 为什么单独一个字段而不是让 `workspace` 兜底成 cwd：cwd 是「我此刻站在哪」，
-    /// workspace 是「项目在哪」，两者可以不同（`-w` 指向别的目录时）。更要紧的是提示词层的
-    /// 优先级要说得清：**cwd 层最具体，最后拼**（与 Codex「root → cwd 逐层」一致）。
+    /// 一个字段管两件事是故意的：它们永远是同一个值（CLI 是进程 cwd，SDK 是
+    /// `Pie::open(dir)` 的 dir）。曾有第二个字段 `prompt_cwd` 只喂提示词层，结果是
+    /// “工具在 A、提示词按 B”这种半生效状态没人能一眼看出来 —— 已合并。
     ///
-    /// ⚠ SDK **不设**它：`Pie::at(ws)` 的库语义不该被调用方的进程 cwd 影响。
+    /// `None` = 用进程 cwd。
     #[serde(skip)]
-    pub prompt_cwd: Option<PathBuf>,
-
-    /// 运行时属性（不落盘）：`workspace` 是**显式给的**（`-w` / `Pie::at`）。
-    /// `true` 时 `/cd` 不重找项目根（用户说了算）。
-    #[serde(skip)]
-    pub workspace_explicit: bool,
+    pub cwd: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -1463,8 +1460,7 @@ impl Default for Config {
             storage: Storage::default(),
             project_root_markers: default_project_root_markers(),
             workspace: None,
-            prompt_cwd: None,
-            workspace_explicit: false,
+            cwd: None,
         }
     }
 }
@@ -1489,6 +1485,13 @@ pub(crate) fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl Config {
+    /// 工具 / 提示词实际用的工作目录：`cwd`（`Pie::open(dir)` / `Pie::cwd(dir)` 设的）> 进程 cwd。
+    pub fn effective_cwd(&self) -> PathBuf {
+        self.cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
     /// 从配置文件加载。`explicit` 收**目录**或**文件**：
     ///
     ///   - **目录** → 读 `<dir>/config.toml`（**缺了就报错**），且**数据根 = `dir`**；
@@ -1514,7 +1517,6 @@ impl Config {
         storage.resync_scope(Some(ws));
         let mut config = Self::load_overlay(&storage)?;
         config.workspace = Some(ws.to_path_buf());
-        config.workspace_explicit = true;
         Ok(config)
     }
 
@@ -2245,7 +2247,7 @@ pub(crate) fn value_at<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'
 /// AGENTS.md **逐层叠加**（说明性文件，多层的都要看）。
 pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
     let ws = config.workspace.as_deref();
-    let cwd = config.prompt_cwd.as_deref();
+    let cwd = config.cwd.as_deref();
     match (ws, cwd) {
         (Some(ws), Some(cwd)) if cwd.starts_with(ws) => {
             let mut chain: Vec<PathBuf> = cwd
@@ -2397,7 +2399,7 @@ impl SystemPrompt {
             sections.push((ADDENDUM.to_string(), addendum));
         }
 
-        sections.push((RUNTIME.to_string(), runtime_state()));
+        sections.push((RUNTIME.to_string(), runtime_state(&config.effective_cwd())));
         Self::Built(sections)
     }
 
@@ -2497,12 +2499,13 @@ fn tagged_file(tag: &str, path: &Path, text: &str) -> String {
 
 /// 运行时状态节的内容（**只是内容**，包不包 tag 由 [`SystemPrompt::render`] 决定）。
 ///
-/// 只有 cwd：`read` / `edit` / `bash` 的相对路径都相对它，而它会中途变化（`/cd`），
+/// 只有 cwd：`read` / `edit` / `bash` 的相对路径都相对它，而它会中途变化（`/cd` / `Pie::cwd`），
 /// 所以每个回合开头都要重拼（幂等：内容没变就逐字相同，服务端前缀缓存不失效）。
-pub fn runtime_state() -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "?".to_string());
+///
+/// ⚠ `cwd` 要**传进来**（会话的 `config.cwd`），别在这儿 `env::current_dir()` ——
+/// 那是进程 cwd，SDK 的会话级 cwd 不写在里面（踩过：`Pie.cwd()` 之后这一节还说旧目录）。
+pub fn runtime_state(cwd: &Path) -> String {
+    let cwd = cwd.display();
     format!(
         "当前工作目录：{cwd}\n（`read` / `edit` / `bash` 的相对路径都相对它；它可能中途变化，别假设整段对话里不变。）"
     )
@@ -3797,7 +3800,7 @@ lean = true
         let config = Config {
             storage: Storage::at(base.join("data")),
             workspace: Some(root.clone()),
-            prompt_cwd: Some(sub.clone()),
+            cwd: Some(sub.clone()),
             // 记忆默认关：这个用例比的是「分层取哪份」，得显式打开。
             memory: true,
             ..Config::default()
@@ -3824,7 +3827,7 @@ lean = true
         let config = Config {
             storage: Storage::at(base.join("data")),
             workspace: None,
-            prompt_cwd: Some(root.clone()),
+            cwd: Some(root.clone()),
             ..Config::default()
         };
         assert_eq!(prompt_layers(&config), vec![root.clone()]);
@@ -3840,7 +3843,7 @@ lean = true
         let config = Config {
             storage: Storage::at(base.join("data")),
             workspace: Some(other.clone()),
-            prompt_cwd: Some(sub.clone()),
+            cwd: Some(sub.clone()),
             ..Config::default()
         };
         assert_eq!(prompt_layers(&config), vec![other, sub]);
@@ -3958,7 +3961,7 @@ lean = true
             Config {
                 storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.to_path_buf()),
-                prompt_cwd: Some(dir.to_path_buf()),
+                cwd: Some(dir.to_path_buf()),
                 ..Config::default()
             }
         }
@@ -4025,7 +4028,7 @@ lean = true
             let config = Config {
                 storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.clone()),
-                prompt_cwd: Some(sub.clone()),
+                cwd: Some(sub.clone()),
                 ..Config::default()
             };
             let text = SystemPrompt::build(&config).render();
@@ -4056,7 +4059,7 @@ lean = true
             let config = Config {
                 storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.clone()),
-                prompt_cwd: Some(sub.clone()),
+                cwd: Some(sub.clone()),
                 memory: true,
                 ..Config::default()
             };

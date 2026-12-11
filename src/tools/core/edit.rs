@@ -416,14 +416,14 @@ pub(crate) fn diff_span(start: usize, len: usize) -> String {
 impl Tool for Edit {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self { path, edits } = self;
-        let p = Path::new(&path);
+        let p = super::resolve_path(&ctx, &path);
         // 读-改-写整段持锁：同一文件的另一条 edit 会在这儿等（`parallel_tools` 下并发是常态，
         // 不加锁会各读一份原文、后写的覆盖先写的）。不同文件照样并行。
-        let _lock = file_lock(p).lock_owned().await;
+        let _lock = file_lock(&p).lock_owned().await;
         if !p.exists() {
             return err(format!("文件不存在: {path}"));
         }
-        let raw = match std::fs::read_to_string(p) {
+        let raw = match std::fs::read_to_string(&p) {
             Ok(c) => c,
             Err(e) => return err(format!("无法读取 {path}: {e}")),
         };
@@ -703,7 +703,7 @@ impl Tool for Edit {
                         .collect::<Vec<_>>()
                         .join("、")
                 };
-                msg.push(match ctx.state.get_or_init(ReadSnapshots::default).last(p) {
+                msg.push(match ctx.state.get_or_init(ReadSnapshots::default).last(&p) {
                     Some(mark) if mark.hash != *hash => "    提示：这个文件在你上次 read 之后**已被改动** —— \
                          你手上那段是旧副本；请重新 read 后整段复制（整个文件都可能已变，不只这一处）。"
                         .to_string(),
@@ -814,7 +814,7 @@ impl Tool for Edit {
         }
 
         let out = format!("{bom}{}", splice_text(raw_body, &replacements, &order));
-        if let Err(e) = std::fs::write(p, out) {
+        if let Err(e) = std::fs::write(&p, out) {
             return err(format!("写入失败 {path}: {e}"));
         }
         Ok(ToolOutput {

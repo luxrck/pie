@@ -20,11 +20,11 @@ pub struct Writ {
 }
 
 impl Tool for Writ {
-    async fn call(self, _ctx: Ctx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> ToolResult {
         let Self { path, content } = self;
-        let p = Path::new(&path);
+        let p = super::resolve_path(&ctx, &path);
         // 与 `edit` 共用同一把按路径的锁：一批工具并发时，「写完再改」不能交错。
-        let _lock = file_lock(p).lock_owned().await;
+        let _lock = file_lock(&p).lock_owned().await;
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
             && let Err(e) = std::fs::create_dir_all(parent)

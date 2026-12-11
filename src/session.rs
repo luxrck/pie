@@ -858,27 +858,31 @@ impl Session {
         self.note_system();
     }
 
-    /// 工作目录变了（TUI 的 `/cd`）：按新 cwd 重算提示词层，并重拼 `messages[0]`。
+    /// 换**这条会话的工作目录**：`cwd` 换掉、提示词重拼（`messages[0]` 里那几层跟着变）。
     ///
-    /// - `prompt_cwd` 换到新 cwd（**cwd 层是最深的那层**，最具体）；
-    /// - `workspace` **没被显式指定**（没有 `-w`、不是 `Pie::at`）→ 按新 cwd 重找项目根；
-    ///   显式给了就不动（用户说了算）；
-    /// - 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
+    /// `workspace` **一个字都不动** —— 它是**会话的家**（`session.path` 在哪、`<ws>/.pie/sessions/`、
+    /// `Attach::Latest` 的匹配范围），attach 那一刻就定了，物理上搬不走：
+    /// 改它只会让「会话在 ws1、行为按 ws2」这种分裂写得出。跨项目请 `Pie::open(repo2)` 另开一条。
+    ///
+    /// 所以这里只做两件事：`config.cwd = dir`（工具目录 + 提示词最深一层）+ 重拼提示词。
+    /// 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
     ///
     /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
-    pub fn resync_after_cd(&mut self) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
-        self.config.prompt_cwd = Some(cwd.clone());
-        if !self.config.workspace_explicit {
-            self.config.workspace =
-                crate::config::project_root_at(&cwd, &self.config.project_root_markers);
-        }
-        // `/cd` **不换数据根**（会话目录、黑板都留在启动时那个作用域根）：切目录只是换个
-        // 干活的地方，把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    pub fn set_cwd(&mut self, dir: &Path) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        self.config.cwd = Some(dir);
         if !self.system.is_verbatim() {
             self.refresh_system_prompt();
         }
+    }
+
+    /// TUI 的 `/cd`：真 `chdir` 之后把新目录交给 [`Session::set_cwd`]。
+    ///
+    /// 数据根**不动**（会话目录、黑板都留在 attach 时那个作用域根）：切目录只是换个干活的地方，
+    /// 把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    pub fn resync_after_cd(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.set_cwd(&cwd);
     }
 
     /// 当前 system prompt 的**整份**落盘快照（只在 `rebuild_log` 压实重建时用：
@@ -2833,8 +2837,10 @@ impl Session {
         }
         // 换那一节，不碰别的（以前是 `rfind("## 运行时状态")` 截断重拼 —— 靠字符串约定的写法）
         let before = self.system.render();
-        self.system
-            .set(crate::config::RUNTIME, crate::config::runtime_state());
+        self.system.set(
+            crate::config::RUNTIME,
+            crate::config::runtime_state(&self.effective_cwd()),
+        );
         // 内容没变就别动：改了会打掉服务端的前缀缓存，也会让日志每回合长一行
         if self.system.render() == before {
             return;
@@ -3068,17 +3074,26 @@ impl Session {
     /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
     ///
     /// 不返回 `&Session`：跨 wasm 边界传不了引用，in-tree 里回合中也借不出去
-    /// （见 `docs/wasm-extension.md §3.3`）。cwd 取**进程 cwd**（pie 没有 `--cwd`）。
+    /// （见 `docs/wasm-extension.md §3.3`）。cwd 取 `config.cwd`（SDK 设的工具目录），
+    /// 缺省才是进程 cwd。
     fn view(&self) -> crate::tools::SessionView {
         crate::tools::SessionView {
             id: config::name_of(&self.path),
             path: self.path.clone(),
-            cwd: std::env::current_dir().unwrap_or_default(),
+            cwd: self.effective_cwd(),
             model: self.config.model.clone(),
             effort: self.config.reasoning_effort.clone(),
             turn_count: self.turn_count,
             title: self.title.clone().unwrap_or_default(),
         }
+    }
+
+    /// 工具真正的**工作目录**：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
+    ///
+    /// 一个地方算，工具全读 [`SessionView::cwd`] —— 别再各自 `std::env::current_dir()`，
+    /// 否则“会话级 cwd”会一半生效一半不生效。
+    pub fn effective_cwd(&self) -> PathBuf {
+        self.config.effective_cwd()
     }
 
     /// 写一份**插件级**状态（键 = 插件名；落盘成 `custom{tool:<插件名>}` 的 `data.hooks`）。
@@ -4400,7 +4415,7 @@ mod tests {
         let config = Config {
             storage: crate::config::Storage::at(&dir.join("data")),
             workspace: Some(dir.join("ws")),
-            prompt_cwd: Some(dir.join("ws")),
+            cwd: Some(dir.join("ws")),
             ..Config::default()
         };
         let mut s = Session::at(dir.join("s"), &config, llm(), registry());
@@ -4453,7 +4468,8 @@ mod tests {
         let config = Config {
             storage: crate::config::Storage::at(&dir.join("data")),
             workspace: Some(dir.join("ws")),
-            prompt_cwd: Some(dir.join("ws")),
+            // `cwd` 故意**不设**：这个用例测的是"进程 cwd 变了 → runtime 节跟着变"，
+            // 设了会话级 cwd 就把这条路径锁死了（`effective_cwd()` 会用配置里的值）
             ..Config::default()
         };
         let mut s = Session::at(dir.join("s"), &config, llm(), registry());
@@ -6143,7 +6159,7 @@ mod tests {
         assert!(
             before.ends_with(&format!(
                 "{heading}\n{}\n</{}>",
-                crate::config::runtime_state(),
+                crate::config::runtime_state(&std::env::current_dir().unwrap_or_default()),
                 crate::config::RUNTIME
             )),
             "建会话时那节就该在末尾：{before}"

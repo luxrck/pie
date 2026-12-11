@@ -581,27 +581,38 @@ impl Pie {
 
     /// **打开一条会话**（唯一带身份的入口）：= CLI 的 `-r` / `-s`，外加一个“总是新建”。
     ///
-    /// `ws` 是**项目身份**：配置（`Config::load_for`）、scope 根（`<ws>/.pie`）、会话目录、
-    /// 黑板、提示词文件全跟它走 —— 与 CLI 同口径。
+    /// `dir` 是**工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 全按它走）；
+    /// **项目根（workspace）从它推导**：按 `project_root_markers`（默认 `.git`）往上找最近的
+    /// 一个，找不到就用 `dir` 本身 —— 与 CLI 的 `cd <dir> && pie` 同一条发现规则。
+    ///
+    /// 两件事分开是因为它们本来就不同：`cwd` 决定“文件真的读写在哪”，`ws` 决定
+    /// 「配置 / scope 根（`<ws>/.pie`）/ 会话目录 / 黑板 / 提示词文件」在哪。
     ///
     /// 要改**创建期**旋钮（`memory` / `system_prompt` / `append_system_prompt`）就写进
     /// `<ws>/.pie/config.toml`（跟 CLI 一样）；`model` / `tools` / `stream` / `temperature` /
     /// `max_tokens` 是每回合同步的，开完之后再改也生效。
-    pub fn open(ws: &Path, attach: Attach<'_>) -> Result<Self> {
-        let config = Config::load_for(ws).map_err(|e| Error::Args(e.to_string()))?;
-        Self::from_config(config)?.attach(ws, attach)
+    pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
+        // `dir` 是"此刻站在哪"；项目根按 `project_root_markers`（默认 `.git`）往上找，
+        // 找不到就用 `dir` 本身 —— 与 CLI 同一条发现规则。
+        let ws =
+            crate::config::project_root_at(dir, &crate::config::default_project_root_markers())
+                .unwrap_or_else(|| dir.to_path_buf());
+        let config = Config::load_for(&ws).map_err(|e| Error::Args(e.to_string()))?;
+        Self::from_config(config)?.attach(dir, attach)
     }
 
     /// 给**这条** `Pie` 挂上一条会话（用现成配置的场合：嵌入 / 绑定 / 测试）：
     ///
     /// ```ignore
-    /// Pie::from_config(cfg)?.attach(&ws, Attach::New)?
+    /// Pie::from_config(cfg)?.attach(&dir, Attach::New)?
     /// ```
     ///
-    /// 会把 `workspace` 钉成 `ws`（`workspace_explicit`）并按它重定 scope 根 ——
-    /// 所以传进来的 `config.storage` 里的 root 会被覆盖，这正是“ws 决定落点”的意思。
+    /// `dir` = **工具的工作目录**（写进 `config.cwd`）；
+    /// `workspace` 若**没被显式给过**（`-w` / `Config::load_for`），就从 `dir` 推导并按它重定
+    /// scope 根 —— 所以传进来的 `config.storage` 里的 root 会被覆盖。
+    ///
     /// 已经有过会话的 `Pie` 不能 attach（要新的一条就 `fork(..)`）。
-    pub fn attach(self, ws: &Path, attach: Attach<'_>) -> Result<Self> {
+    pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
         if !matches!(
             &*self.inner.session.lock().unwrap_or_else(|e| e.into_inner()),
             Slot::Empty
@@ -609,9 +620,20 @@ impl Pie {
             return Err(Error::Busy);
         }
         let tools = self.resolved_tools();
+        // **只变绝对、不解析软链**（`canonicalize` 只看目录存不存在：同一个 `dir` 第一次给
+        // “还不在”会拿到 `/var/…`、第二次拿到 `/private/var/…` → 同一个 ws 两条会话）。
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut inner = self.inner.with_config_edit(|c| {
-            c.workspace = Some(ws.to_path_buf());
-            c.workspace_explicit = true;
+            // `dir` = **工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 都读它），
+            // 同时也是提示词里最深的那一层（`[cwd, workspace]`）—— 同一个字段，不再分两份。
+            c.cwd = Some(dir.clone());
+            // **会话的家**：attach 这一刻从 dir 推导（找不到项目根 → dir 自己就是）；
+            // 之后只读 —— `/cd` / `Pie::cwd` 只换工具目录，不搬家（跨项目请另 `open`）。
+            c.workspace = Some(
+                crate::config::project_root_at(&dir, &c.project_root_markers)
+                    .unwrap_or_else(|| dir.clone()),
+            );
+            c.storage.resync_scope(c.workspace.as_deref());
         });
         let session = crate::attach::resolve(
             &attach.owned(),
@@ -631,6 +653,23 @@ impl Pie {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// 换**这条会话的工作目录**（工具目录 + 提示词最深一层）；**不搬家**。
+    ///
+    /// - `workspace`（会话的家）**不动**：`session.path` / 数据根 / `Attach::Latest` 的范围都在
+    ///   attach 那一刻定了，改它只会让「会话在 ws1、行为按 ws2」这种分裂写得出；
+    /// - 跨项目请另开一条：`Pie::open(repo2, Attach::New)`。
+    ///
+    /// 回合边界（回合跑着 → `Error::Busy`；还没 attach → `Error::NoConv`）。
+    ///
+    /// ⚠ 这是**会话动作**，只动当前这条会话（`Pie::config().cwd` 不变）：之后 `fork(..)` 出去的
+    /// 子会话**不继承**它。要改"未来会话的默认目录"用 `Pie::open(dir)` / `from_config`。
+    pub fn cwd(&self, dir: &Path) -> Result<()> {
+        let mut leased = self.lease_existing()?;
+        let session = leased.sess.as_deref_mut().ok_or(Error::NoConv)?;
+        session.set_cwd(dir);
+        Ok(())
     }
 
     /// **显式宣告**“这条会话正在跑”：写 `custom{runtime}`（`inline: true`）+ 持 `.running` 租约。
@@ -5215,6 +5254,82 @@ mod tests {
             "接的是同一条"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cwd(dir)`：只换**工具目录 + 提示词最深一层**，会话的家（ws / `session.path`）一个字不动。
+    #[test]
+    fn cwd_moves_the_tools_but_not_the_sessions_home() {
+        let _env = WsEnv::new();
+        let base = std::env::temp_dir().join(format!("pie-cwd-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo1, other) = (base.join("repo1"), base.join("other"));
+        for dir in [&repo1, &other] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        std::fs::write(repo1.join("AGENTS.md"), "HOME_RULE\n").unwrap();
+        std::fs::write(other.join("AGENTS.md"), "OTHER_RULE\n").unwrap();
+        let (repo1, other) = (repo1.canonicalize().unwrap(), other.canonicalize().unwrap());
+
+        let p = Pie::from_config(open_cfg(&base))
+            .expect("建 Pie")
+            .attach(&repo1, Attach::New)
+            .expect("开一条");
+        let home = p.session_dir().expect("有落点");
+        p.cwd(&other).expect("换目录");
+
+        assert_eq!(
+            p.config().workspace.as_deref(),
+            Some(repo1.as_path()),
+            "家（ws）不该跟着 cwd 走"
+        );
+        assert_eq!(p.session_dir().unwrap(), home, "会话不搬家");
+        let prompt = p.system_prompt();
+        assert!(
+            prompt.contains("HOME_RULE") && prompt.contains("OTHER_RULE"),
+            "提示词层 = [ws, cwd] 两段都得在：{prompt}"
+        );
+        assert!(
+            prompt.contains(other.to_str().unwrap()),
+            "运行时状态里的 cwd 也该换成新目录：{prompt}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `attach(dir)`：`dir` 是**工具的工作目录**；项目根按 `project_root_markers` 往上推导
+    /// （`dir` 在 `repo/` 里且 `repo/.git` 在 → ws = repo，会话落 `repo/.pie/`）。
+    #[test]
+    fn attach_sets_the_tool_cwd_and_derives_the_workspace_from_it() {
+        let _env = WsEnv::new();
+        let base = std::env::temp_dir().join(format!("pie-attach-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sub = repo.join("deep").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (repo, sub) = (repo.canonicalize().unwrap(), sub.canonicalize().unwrap());
+
+        let p = Pie::from_config(open_cfg(&base))
+            .expect("建 Pie")
+            .attach(&sub, Attach::New)
+            .expect("开一条");
+        assert_eq!(
+            p.config().cwd.as_deref(),
+            Some(sub.as_path()),
+            "cwd = 给的 dir"
+        );
+        assert_eq!(
+            p.config().workspace.as_deref(),
+            Some(repo.as_path()),
+            "ws 从 dir 推导"
+        );
+        assert!(
+            p.session_dir()
+                .expect("有落点")
+                .starts_with(repo.join(".pie")),
+            "会话落 ws 的 scope 根"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 取消：① 在飞请求被立刻打断；② 取消后直接 `Cancelled`，不发请求。

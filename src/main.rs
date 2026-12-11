@@ -293,11 +293,11 @@ async fn run(cli: Cli) -> i32 {
     // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`config.storage`）。
     config.storage.ensure_global_memory();
 
-    // **cwd 层**：就是进程 cwd（`$PWD`）。它只进提示词（`[prompt_cwd, workspace]` 的最深一层），
-    // 不参与数据根 / 配置的定位（那是 `pie_dir()` 的事，启动时就定了）。
-    // SDK 不设它：`Pie::at(ws)` 的库语义不该被调用方的进程 cwd 影响。
+    // **cwd**：就是进程 cwd（`$PWD`）。它同时决定两件事：工具的目录（`bash` / `read` / …）
+    // 和提示词里最深那一层（`[cwd, workspace]`）。不参与数据根 / 配置的定位（那是 `pie_dir()`）。
+    // SDK 不在这里：`Pie::open(dir)` / `attach(dir)` 自己设。
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    config.prompt_cwd = Some(cwd.clone());
+    config.cwd = Some(cwd.clone());
 
     // 一次性覆盖（`-m` / `-t` / `--reserved-tokens` / `-w` …）——只改内存里的 config，不写回文件
     if let Err(e) = apply_overrides(&mut config, &cli) {
@@ -746,7 +746,6 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
             return Err(format!("--workspace {} 不是目录", dir.display()));
         }
         config.workspace = Some(dir);
-        config.workspace_explicit = true;
         config.storage.resync_scope(config.workspace.as_deref());
     }
     if let Some(t) = &cli.thinking {
@@ -1236,7 +1235,6 @@ mod tests {
         let mut config = config::Config::default();
         apply_overrides(&mut config, &cli(&["-w", "."])).expect("`.` 是存在的目录");
         assert!(config.workspace.is_some());
-        assert!(config.workspace_explicit, "显式给的要标记，`/cd` 才不重找");
 
         let mut config = config::Config::default();
         let err = apply_overrides(&mut config, &cli(&["-w", "/definitely/not/here"]))

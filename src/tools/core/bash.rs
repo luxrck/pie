@@ -104,11 +104,19 @@ pub enum ShellMode {
 /// `mode` 定 stdio 与「有没有控制终端」的形态（见 [`ShellMode`]）；`Piped` 还会把 stdin 接成
 /// `/dev/null` —— 否则 TUI 下子进程会**继承 raw mode 的终端**，`vim` / `git commit` 能直接抢键盘，
 /// 把界面搞死。
-pub fn spawn_shell(command: &str, mode: ShellMode) -> std::io::Result<tokio::process::Child> {
+pub fn spawn_shell(
+    command: &str,
+    mode: ShellMode,
+    cwd: Option<&std::path::Path>,
+) -> std::io::Result<tokio::process::Child> {
     let mut last: Option<(&'static str, std::io::Error)> = None;
     for shell in Bash::SHELLS {
         let mut cmd = tokio::process::Command::new(shell);
         cmd.arg(Bash::SHELL_FLAG).arg(command);
+        // 会话级 cwd（`Pie::open(dir)` 设的）：不给就继承进程 cwd（CLI / TUI 的 `!` 命令）
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         match mode {
             ShellMode::Piped => {
                 cmd.stdin(Stdio::null())
@@ -388,7 +396,7 @@ impl Tool for Bash {
         }
         // 命令交给 shell（`bash -c`，没有 bash 就 `sh -c`；Windows 是 `cmd /C`）——候选、选项、
         // 进程组与管道只在 [`spawn_shell`] 一处。
-        let child = match spawn_shell(&command, ShellMode::Piped) {
+        let child = match spawn_shell(&command, ShellMode::Piped, Some(&ctx.session.cwd)) {
             Ok(child) => child,
             Err(e) => return err(format!("启动失败: {e}")),
         };

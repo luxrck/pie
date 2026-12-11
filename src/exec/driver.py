@@ -328,6 +328,8 @@ try:
     _run_dir = os.environ.get("PIE_RUN_DIR")
     _ws = os.environ.get("PIE_WORKSPACE") or os.getcwd()
     if _run_dir:
+        # `open(cwd, dir=会话目录)`：第一个参数是**工具的工作目录**（`Pie::open` 的语义），
+        # 项目根从它推导；这里用宿主 ws（没有就进程 cwd）—— 内核里的相对路径跟宿主同一处。
         p = _pie.Pie().open(_ws, dir=_run_dir)
         # `open` 是懒建的（不写就一个目录都不建）→ 显式宣告，账本里才有 `exec` 这个子会话：
         # `/task` / `/tab exec` / `/info` 都靠它。

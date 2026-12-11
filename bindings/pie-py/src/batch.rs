@@ -421,10 +421,10 @@ impl PyPie {
     /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）：
     /// workspace = `ws`（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取），
     /// 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用当前 `Pie` 的配置。
-    fn at(&self, ws: std::path::PathBuf) -> PyResult<Self> {
+    fn at(&self, dir: std::path::PathBuf) -> PyResult<Self> {
         self.inner
             .clone()
-            .attach(ws.as_path(), Attach::New)
+            .attach(dir.as_path(), Attach::New)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -441,22 +441,31 @@ impl PyPie {
             .map_err(pie_error)
     }
 
-    /// **打开 `ws` 的会话**（= CLI 的 `-r`）：同 workspace 下最近一条；没有就新开一条。
+    /// **在 `cwd` 里打开一条会话**（= CLI 的 `-r`）：同 workspace 下最近一条；没有就新开。
     ///
-    /// 配置按 `ws` 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(ws)` / `load(ws)`。
+    /// `cwd` 是**工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 全按它走）；
+    /// 项目根（workspace）**从它推导**（按 `project_root_markers`，默认 `.git` 往上找，找不到 = dir）。
+    /// 配置按推导出的 workspace 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(cwd)`。
     ///
     /// `dir=…` = **挂到那个会话目录**（`Attach::Dir`：有就载入、没有就新建）—— 与 CLI 的
     /// `-s <路径>` 同一个形态。典型用法：`exec` 内核把自己挂成当前会话的一个子会话
     /// （`<宿主会话>/children/exec`），于是它起的子 agent 都落在那棵树下、TUI 里 `/tab` 看得见。
-    #[pyo3(signature = (ws, dir=None))]
-    fn open(&self, ws: std::path::PathBuf, dir: Option<&str>) -> PyResult<Self> {
+    #[pyo3(signature = (cwd, dir=None))]
+    fn open(&self, cwd: std::path::PathBuf, dir: Option<&str>) -> PyResult<Self> {
         let attach = match dir {
             Some(d) => Attach::Dir(std::path::Path::new(d)),
             None => Attach::Latest,
         };
-        Pie::open(ws.as_path(), attach)
+        Pie::open(cwd.as_path(), attach)
             .map(Self::wrap)
             .map_err(pie_error)
+    }
+
+    /// 换**这条会话的工作目录**（工具目录 + 提示词最深一层）；会话的家（workspace）**不动**。
+    ///
+    /// 跨项目请另开一条：`Pie.open(repo, Attach::New)` —— 改 ws 只会让「会话在 ws1、行为按 ws2」。
+    fn cwd(&self, dir: std::path::PathBuf) -> PyResult<()> {
+        self.inner.cwd(dir.as_path()).map_err(pie_error)
     }
 
     /// 派生**一条独立对话**（子任务用）：`mode="none"`（默认，空上下文）/ `"forked"`（带父历史）/

@@ -62,6 +62,8 @@ pub struct Spec {
     pub files: Vec<PathBuf>,
     /// 额外环境变量（`PIE_TRANSCRIPT` 之类）。
     pub env: Vec<(String, String)>,
+    /// 子进程的工作目录（会话级 cwd）；`None` = 继承进程 cwd。
+    pub cwd: Option<PathBuf>,
     /// `Some(prefix)` = 子进程 stderr 逐行转成 `[prefix] …` 告警；`None` = 只留尾巴。
     pub stderr_prefix: Option<String>,
     pub handshake_timeout: Duration,
@@ -75,6 +77,7 @@ impl Spec {
             driver: driver.to_string(),
             files: Vec::new(),
             env: Vec::new(),
+            cwd: None,
             stderr_prefix: None,
             handshake_timeout: HANDSHAKE_TIMEOUT,
         }
@@ -196,6 +199,10 @@ impl PyHost {
         let mut cmd = tokio::process::Command::new(&spec.python);
         // `-X utf8`：中文经 stdin/stdout 进出不靠 locale；`-u`：别让 stdout 缓冲住一行应答
         cmd.arg("-X").arg("utf8").arg("-u");
+        // 会话级 cwd：内核里的相对路径（`open("a.txt")`、`!ls`）跟 `bash` 看到的是同一个目录
+        if let Some(dir) = &spec.cwd {
+            cmd.current_dir(dir);
+        }
         // 长正文走临时文件（`python <文件> <插件…>`）；短的就还 `-c`（`sys.argv[1:]` 两种一样）
         match &self.driver_file {
             Some(path) => {

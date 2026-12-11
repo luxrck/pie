@@ -308,11 +308,11 @@ impl Tool for Read {
             _max_document_bytes,
             _max_data_bytes,
         } = self;
-        let p = Path::new(&path);
+        let p = super::resolve_path(&ctx, &path);
         if !p.exists() {
             return err(format!("文件不存在: {path}"));
         }
-        let head = match std::fs::File::open(p).and_then(|mut f| {
+        let head = match std::fs::File::open(&p).and_then(|mut f| {
             use std::io::Read;
             let mut buf = vec![0u8; READ_HEAD_BYTES];
             let n = f.read(&mut buf)?;
@@ -486,7 +486,7 @@ impl Tool for Read {
         // 文本：**流式按行扫**（见 [`TextScan`]）——内存只跟窗口走，不跟文件大小走。
         // 非 UTF-8 / 打不开一律按「二进制文件」回（与以前 `read_to_string` 的口径一致）。
         let scanned = match TextScan::open(
-            p,
+            &p,
             start,
             _max_lines.min(limit.unwrap_or(usize::MAX)),
             _max_bytes,
@@ -520,7 +520,7 @@ impl Tool for Read {
         // 记一笔快照（**整文件** hash + 这次读到的行区间）：`edit` 靠它区分「抄错了 / 手里那份
         // 是旧的 / 压根没读过这一段」。hash 是扫的时候顺手算的，不额外过一遍文件。
         ctx.state.get_or_init(ReadSnapshots::default).record(
-            p,
+            &p,
             scanned.hash,
             (start + 1, start + picked.len()),
         );
