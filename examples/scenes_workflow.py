@@ -26,12 +26,17 @@ python examples/scenes_workflow.py
 
 进度：主链每轮一行（`⠹ 把种子扩充成场景… · Thought for 3.4s` →
 `⠹ 把种子扩充成场景… · • read(seeds.jsonl)` → 完了定格成
-`✓ 把种子扩充成场景… · 70.8s · 11 step(s) · 未命中（判据 0.01s）`），
-扇出是一条进度条（`.progress(pie.ProgressBar.basic())`；只报进度与计数，不报时间）。
+`✓ 把种子扩充成场景… · 70.8s · 11 step(s) · 未命中（判据 0.01s）`）。
+
+**扇出由调用方自己做**（2026-12-11 工具库删掉了 `Batch` / `spawn`）：每个场景
+`p.fork(mode="none", name=<id>)` 拿一个句柄，`asyncio.gather` 扇出，`Semaphore` 限并发，
+进度条就是下面 8 行 `\r`。扇出期间挂上 `pie.suspend_progress()`：子会话逐回合的
+`✓ … · 3 step(s)` 收尾行会往同一个 stderr 刷，条就没法看了。
 """
 
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -98,36 +103,57 @@ async def main() -> None:
     # (ROOT / "brief.md").write_text(brief, encoding="utf-8")
     # print(f"经验包 {len(brief)} 字 → {ROOT / 'brief.md'}")
 
-    # ③ 扇出：每个场景一条子任务，各自一条独立会话（`Inherit::None` = 只带自己的 prompt）。
-    #    要把经验包当共享前缀就打开 ②，改成 `.brief(brief)`（所有子任务前缀逐字节相同 → 缓存命中）。
-    async def synth(child: pie.Pie, item: dict) -> str:
-        key, scene = item["id"], item["data"]
-        out = await child.chat(SYNTH.format(id=key, title=scene.get("title", "")))
-        return out["text"]
-
+    # ③ 扇出：每个场景一条子任务 —— **批处理归调用方**（`fork` 拿句柄 + `asyncio` 管并发/进度）。
+    #    `Inherit::None`（`mode="none"`）= 只带自己的 prompt；要用经验包就 `mode="brief", brief=brief`。
+    owner = p.reasoning_effort("none")  # 只是写 JSON，用不着长思考（high 的思考会把静默超时撞满）
     started = time.time()
     pending = [s for s in read_scenes() if s["id"] not in tasks]  # 扩充后重新读：已合成过的跳过
-    rows = await (
-        p.reasoning_effort("none")  # 只是写 JSON，用不着长思考（high 的思考会把静默超时撞满）
-        .spawn(pending, id="id")
-        .map(synth)  # 每条跑一段任意代码（同步函数或协程都行）
-        .tools(pie.Registry())  # 空表 = 不给工具（否则它会去 ls/read 整个仓库，慢十几倍）
-        .concurrency(CONCURRENCY)
-        .progress(pie.ProgressBar.basic())  # stderr 上一条进度条（非 tty 自动关）
-        .collect()
-    )
 
-    # ④ 收口交给纯代码：一条子任务的产物落一行（`_prov` 记哪版经验、哪条子会话）
-    for row in rows:
-        # `map` 的返回值就是新的 `Sample.data`（这里是一条 task 的正文）
-        tasks.upsert(
-            {"key": row.id, "text": row.data},
-            prov={"brief": row.brief, "child": row.session_dir},
-        )
+    sem = asyncio.Semaphore(CONCURRENCY)
+    shown = 0
+    lock = asyncio.Lock()
+
+    def tick() -> None:
+        """一行进度（只在 stderr 是终端时画；重定向到文件就安安静静）。"""
+        if not sys.stderr.isatty():
+            return
+        total = max(1, len(pending))
+        bar = "#" * round(20 * shown / total)
+        tty = sys.stderr
+        print(f"\r[{bar:<20}] {shown}/{len(pending)}", end="", file=tty, flush=True)
+
+    async def synth(scene: dict) -> tuple[str, str | None, str]:
+        nonlocal shown
+        # 句柄 = `fork(name=…)`：会话落到 `<父>/children/<id>/`（名字即身份，重名会报错）
+        child = owner.fork(mode="none", name=scene["id"]).tools(pie.Registry())
+        try:
+            async with sem:  # 并发窗口（以前是 `Batch.concurrency(n)`）
+                got = await child.chat(SYNTH.format(id=scene["id"], title=scene.get("title", "")))
+                return scene["id"], child.session_dir(), got["text"]
+        finally:
+            async with lock:
+                shown += 1
+                tick()
+
+    # 扇出期间把逐回合的“✓ …”收尾行挂掉（否则每条都往 stderr 刷一行，进度就花了）
+    with pie.suspend_progress():
+        results = await asyncio.gather(*(synth(s) for s in pending), return_exceptions=True)
+    if sys.stderr.isatty():
+        print(file=sys.stderr)  # 收尾换行，不然提示符粘在条尾
+
+    # ④ 收口交给纯代码：一条子任务的产物落一行（`_prov` 记哪条子会话）
+    ok = 0
+    for got in results:
+        if isinstance(got, BaseException):  # “keep” 语义：失败的那条不进结果，不拖垮整批
+            print(f"✗ 一条子任务失败：{got!r}", file=sys.stderr)
+            continue
+        key, child_dir, text = got
+        tasks.upsert({"key": key, "text": text}, prov={"child": child_dir})
+        ok += 1
     tasks.flush()
     print(
         f"task {len(tasks)} 条 → {ROOT / 'tasks.jsonl'}"
-        f"（{len(rows)}/{len(pending)} 条子任务成功，{time.time() - started:.0f}s）"
+        f"（{ok}/{len(pending)} 条子任务成功，{time.time() - started:.0f}s）"
     )
 
 
