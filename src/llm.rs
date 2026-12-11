@@ -1077,6 +1077,13 @@ impl LlmClient {
         T: serde::de::DeserializeOwned,
     {
         let resp = self.send(req).await?; // 等响应头（含状态码）：一段静默
+        let status = resp.status().as_u16();
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let mut body = Vec::new();
         let mut chunks = resp.bytes_stream();
         loop {
@@ -1088,7 +1095,7 @@ impl LlmClient {
             }
         }
         serde_json::from_slice(&body)
-            .map_err(|e| LlmError::Protocol(format!("响应不是合法 JSON：{e}")))
+            .map_err(|e| LlmError::Protocol(wrong_json_message(status, &ctype, &body, &e)))
     }
 
     /// 请求体。`request_options` 是**按次**覆盖（见 [`RequestOptions`]）：
@@ -1933,6 +1940,26 @@ pub struct ModelEffort {
     pub default_level: Option<String>,
 }
 
+/// 非流式响应不是 JSON 时的人话（带上**证据**，否则只会看到 “expected value at line 1”）。
+///
+/// 踩过：`base_url` 少写 `/v1` 时，new-api 会把 `POST /chat/completions` 当**网页请求**，
+/// 回 200 + `text/html`（它自己的首页）—— 根本猜不到是“地址拼错了”。
+fn wrong_json_message(status: u16, ctype: &str, body: &[u8], err: &serde_json::Error) -> String {
+    let head = String::from_utf8_lossy(&body[..body.len().min(120)]);
+    let looks_html = ctype.contains("html") || head.trim_start().starts_with('<');
+    let hint = if looks_html {
+        "；这是网页/HTML 响应 —— `base_url` 可能少了 `/v1`（例：`https://host:8081/v1`）"
+    } else if body.is_empty() {
+        "；响应体是空的（端点没回内容 / 被代理吃掉了）"
+    } else {
+        ""
+    };
+    format!(
+        "响应不是合法 JSON（http {status}，{ctype}，{}B）：{err}；body 开头：{head}{hint}",
+        body.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2762,5 +2789,47 @@ mod tests {
         // 混合内容也不行：首字节是 ASCII、后面全是 CJK 时 240 不再是字符边界
         let brief = LlmError::Protocol(format!("x{}", "中文".repeat(200))).brief();
         assert!(brief.chars().count() <= 240);
+    }
+}
+
+#[cfg(test)]
+mod wrong_json_tests {
+    use super::wrong_json_message;
+
+    fn err() -> serde_json::Error {
+        serde_json::from_str::<serde_json::Value>("<!doctype html>").unwrap_err()
+    }
+
+    /// 踩过的现场：`base_url` 少 `/v1` → new-api 回 200 + HTML 首页。
+    /// 报错里必须带**证据**（状态码 / content-type / body 开头）**并且**点出 `/v1`。
+    #[test]
+    fn html_response_points_at_the_missing_v1() {
+        let msg = wrong_json_message(
+            200,
+            "text/html; charset=utf-8",
+            b"<!doctype html>\n<html lang=\"en\">",
+            &err(),
+        );
+        assert!(msg.contains("http 200"), "{msg}");
+        assert!(msg.contains("text/html"), "{msg}");
+        assert!(msg.contains("<!doctype html>"), "{msg}");
+        assert!(msg.contains("/v1"), "该提示 base_url 少 /v1：{msg}");
+    }
+
+    /// 空 body 单独一句（端点/代理把内容吃掉了），别也甩给 `/v1`。
+    #[test]
+    fn empty_body_says_so_without_the_v1_hint() {
+        let msg = wrong_json_message(200, "application/json", b"", &err());
+        assert!(msg.contains("0B"), "{msg}");
+        assert!(msg.contains("空的"), "{msg}");
+        assert!(!msg.contains("/v1"), "{msg}");
+    }
+
+    /// 普通“像 JSON 但坏了”的响应：给证据，但不瞎猜 `/v1`。
+    #[test]
+    fn plain_bad_json_does_not_blame_the_base_url() {
+        let msg = wrong_json_message(200, "application/json", b"{\"choices\": [", &err());
+        assert!(msg.contains("{\"choices\""), "{msg}");
+        assert!(!msg.contains("/v1"), "{msg}");
     }
 }
