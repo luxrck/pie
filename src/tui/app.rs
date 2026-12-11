@@ -68,7 +68,7 @@ pub enum UiEvent {
     FilesIndex(Option<Arc<files::Index>>),
     /// 余额查询结果（启动时 / 每回合结束后 / `/balance`）
     Balance(Result<crate::llm::Balance, LlmError>),
-    /// 进程级告警（压缩 / 图片…，见 `crate::log`）：**不能写 stderr**，进消息流
+    /// 进程级通知（压缩 / 图片…，见 `crate::notice`）：**不能写 stderr**，进消息流
     Notice(String),
     /// 扩展的 UI 消息（`ui.*`，见 `crate::ui`）：tab / 状态段 / 对话框。
     Ui(crate::ui::UiMsg),
@@ -3185,7 +3185,7 @@ impl App {
 
     /// 退出前保存会话（回合在跑就**先请求取消**，再等最多 5 秒拿锁）。
     ///
-    /// 返回要提示的一行：此时终端还是 raw mode，写 stderr 会砸花屏幕（见 `crate::log`），
+    /// 返回要提示的一行：此时终端还是 raw mode，写 stderr 会砸花屏幕（见 `crate::notice`），
     /// 所以交给 `tui::run` 在 `restore()` 之后打印。
     async fn shutdown(&self) -> Option<String> {
         if self.busy {
