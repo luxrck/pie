@@ -50,7 +50,9 @@ pie/
 │   │                 #   `sessions -l` 的数据源；只读磁盘，不改会话状态。TUI 与绑定同样用它）
 │   ├── context.rs    # 三级压缩 + 落盘指针 + gc + 窗口归档目录
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
-│   ├── log.rs        # 告警出口（TUI 期间不能直接写 stderr）
+│   ├── log/          # 告警/叙事出口（TUI 期间不能直接写 stderr）
+│   │                 #   mod.rs 入口（warn/line/debug/progress/retry/stream）· bus.rs 词汇+sink+emit
+│   │                 #   quiet.rs 挂起与 can_draw · stderr.rs 非 TUI 的渲染（\r 就地刷 / 帧去重 / 上色）
 │   ├── arch/         # 平台专场（SELinux/内核拒 syscall 时的兜底；按 target_env 分，目前只有 ohos）
 │   │   └── ohos/     #   net.rs（getsockopt(SO_ERROR) 同名定义）/ tty.rs（raw 模式 + 窗口大小，要 tui feature）
 │   └── tui/          # ratatui 界面（模块划分见 src/tui/mod.rs 顶部注释）
