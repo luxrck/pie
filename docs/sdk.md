@@ -107,7 +107,7 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 | 并发窗口 | tokio：`JoinSet` + `Semaphore`；asyncio：`gather` + `Semaphore` |
 | 断点续跑 | 自己读产物 jsonl 的 `id` → 过滤输入（~15 行） |
 | 边跑边落盘 | 自己写 jsonl，**每行 flush**（崩了也留得下已完成的行） |
-| 进度条 / 失败计数 | 自己画 / 自己数（`ui::suspend_progress()` 可以在扇出期间把子会话的收尾行静音） |
+| 进度条 / 失败计数 | 自己画 / 自己数（`ui::suspend_progress()` 能在扇出期间把进度帧静音） |
 
 ```rust
 // 每条样本一个句柄；并发/收集都是 tokio 原语
@@ -474,13 +474,15 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 | **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` | tty 上就地刷一行，重定向一行一条，`stream` 丢掉 |
 
 - **进度**：`ui::progress(key, Some(text))` 就地刷新同一个块，`ui::progress(key, None)` = 这串结束
-  （TUI 撤块；tty 上换行收尾 —— 要带一句结论就先发一帧 `Some(✓ …)`）。`Chat::run` 每轮一行
-  （`[chat 2] …` → `✓ 12.3s · 3 step(s)`），key 每条链一个；策略步（`then` 循环）也逐轮打同一行。
-- **扇出时自己画条**（核心库不再有进度条）：想静音逐回合收尾行就挂 `ui::suspend_progress()`
-  （Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
+  （TUI 撤块；tty 上换行收尾）。`Chat` 每轮**有前端时**推帧（`⠋ 把种子…: Thought for 3.4s` →
+  `✓ … · 11 step(s)`），key 每条链一个；策略步（`then` 循环）也逐轮打同一行。
+- **`Chat` 不往 stderr 写任何东西**（2026-12-11）：没有前端（重定向 / SDK）时连收尾行都不打 ——
+  轮次 / 耗时 / 步数在 `ChatOutcome` 里，要显示是调用方的事。`Chat` 是执行体，不是 UI。
+- **扇出时自己画条**（核心库不再有进度条）：想静音进度帧（重试行 / 子会话的就地刷新）就挂
+  `ui::suspend_progress()`（Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
 - **库内没有第三方 UI/终端依赖**（2026-12-11 删了 `Live` 那层 + `indicatif` + `progress` feature）：
-  chat 那一行由 `ui::progress` 自己刷（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
-  要不要逐帧刷只看 `ui::can_draw()`（TUI 装了 sink 或 stderr 是 tty；重定向就只留收尾行）。
+  有前端时那一行由 `ui::progress` 自己刷（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
+  要不要逐帧刷只看 `ui::can_draw()`（TUI 装了 sink 或 stderr 是 tty）。
 - **库只发事件，装 subscriber 是应用的事**：CLI 里 `main::init_tracing` 默认只放 `pie::notice`
   并只输出正文；`PIE_LOG=pie::spawn=debug pie "…"` 换成带 target/级别的调试形态（通知那句
   仍然保留，由 `notice::env_filter_spec` 拼）。TUI 自己装一个只接 `pie::notice` 的 layer。

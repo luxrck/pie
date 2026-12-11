@@ -63,17 +63,6 @@ pub fn env_filter_spec(spec: Option<&str>) -> String {
     }
 }
 
-/// 打一整行结论（`✓ 3 轮 · 8 steps`），**扇出期间静默**。
-///
-/// 与 [`warn`] 的唯一区别：调用方自己挂着 `suspend_progress`（在画进度条）时一个字都不写 ——
-/// 那时屏幕上那一行归它，我们这一行会把它顶歪（2026-11-24 现场：两三条进度条并排）。
-pub(crate) fn line(msg: impl Into<String>) {
-    if crate::ui::progress_suspended() {
-        return;
-    }
-    warn(msg);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,20 +84,5 @@ mod tests {
         assert!(text.contains("pie::notice"), "{text}");
         assert!(text.contains("诊断那一行"), "{text}");
         assert!(text.contains("pie::debug"), "{text}");
-    }
-
-    /// `line()` 在挂了 `suspend_progress` 时**一个字都不写**。
-    #[test]
-    fn line_is_silent_while_the_caller_draws() {
-        let buf = buf();
-        let s = crate::ui::suspend_progress();
-        line("扇出期间的收尾行");
-        assert!(
-            !crate::test_trace::text(&buf).contains("扇出期间的收尾行"),
-            "有人在画进度 → 收尾行不写"
-        );
-        drop(s);
-        line("扇出结束后的收尾行");
-        assert!(crate::test_trace::text(&buf).contains("扇出结束后的收尾行"));
     }
 }

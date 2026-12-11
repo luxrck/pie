@@ -1325,10 +1325,7 @@ impl<'a> Chat<'a> {
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         });
         let out = self.run_with(&key).await;
-        // 成功**不打链尾那一行**：上一轮自己那行已经把「几 steps、花多久」说完了。
-        if let Err(e) = &out {
-            crate::notice::line(format!("[chat] ✗ {e}"));
-        }
+        // 链尾也**不打那一行**：`Chat` 只返回 `ChatOutcome` / `Err`，要显示怎么显示是调用方的事。
         out
     }
 
@@ -2290,20 +2287,18 @@ async fn run_one(
         }
     };
     let turn_secs = started.elapsed().as_secs_f64();
-    let done_line = format!("✓ {label} · {turn_secs:.1}s · {used} step(s)");
     if draw {
         // 就地定格成收尾行（`\r\x1b[K…`）；TUI 里则是把那个进度块换成 `✓ …`
+        let done_line = format!("✓ {label} · {turn_secs:.1}s · {used} step(s)");
         crate::ui::progress(&key, Some(&done_line));
         if !crate::ui::has_ui() {
             // 非 TUI 的 tty：手写那一行得换行收尾；TUI 的块自己留着（下一轮同 key 会更新它），
             // 否则“✓ 3.4s · 11 step(s)”在 TUI 里一行都看不到
             crate::ui::progress(&key, None);
         }
-    } else if crate::ui::progress_suspended() {
-        // 有人在画进度（调用方自己挂的 `suspend_progress`）：一个字都不写，别把人家那行顶歪
-    } else {
-        crate::notice::line(done_line);
     }
+    // 没有前端（重定向 / SDK）就**什么都不写**：`Chat` 是执行体，不是 UI ——
+    // 轮次/耗时/步数在返回值里（`ChatOutcome`），要显示是调用方的事。
     tracing::debug!(
         target: "pie::chat",
         steps = used,

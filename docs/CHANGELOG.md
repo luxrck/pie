@@ -2,6 +2,22 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`Chat` 不再往 stderr 写收尾行：执行体不是 UI）
+
+`Chat`（`run_one` + `Chat::run`）以前会在**没有前端**时往 stderr 打两行：每回合的
+`✓ 说句话 · 0.0s · 1 step(s)`，以及链失败时的 `[chat] ✗ …`。它跟“库不碰 UI”冲突：
+轮次 / 耗时 / 步数已经在 `ChatOutcome` 里（`texts` / `steps`），TUI 自己也有那块进度，
+SDK 更不需要——那一行存在的唯一历史原因是 CLI 一次性模式曾经走过 `Chat`，早就不是了。
+
+- 删掉 `notice::line`（它就为这两行而生）以及两个调用点；没前端（重定向 / SDK）时
+  `run_one` **一拍都不写**，有前端（TUI sink / tty）照旧推 `ui::progress` 的帧与收尾定格式。
+- **连带**：Python 的 `pie.suspend_progress()` 在 SDK 里只剩“静音重试行这类 `ui::progress` 帧”
+  这一个作用（原来主要是为了那行收尾）；对应的两个 pytest 改成新契约
+  （`Chat` 的 stderr 必须是空的 / `Suspend` 可嵌套 + `close` 幂等）。
+
+验证：`cargo test --lib` **639 passed**（`line_is_silent_while_the_caller_draws` 随 `line` 一起删）；
+`pytest` **78 passed**；真机：SDK 非 tty → stderr **0 字节**，伪 tty → `\r\x1b[K⠋ …` 逐帧 + `✓ …` 定格。
+
 ## 2026-12-11（拆两个出口：一行文本归 `tracing`，进度/流式归 `ui`）
 
 `crate::log` 那个模块里混了两类东西：**一行文本的通知/诊断**（85 处 `warn` + 11 处 `debug`）
