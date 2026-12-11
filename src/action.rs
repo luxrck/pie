@@ -43,7 +43,7 @@ pub const QUEUED: &[&str] = &[
     "clear_window",
     "reset",
     // 插件往**当前会话**里说话（这两条以前做不到：插件只拿得到 `S`，拿不到 `Pie`）
-    "inject_context",
+    "inject",
     "send",
 ];
 

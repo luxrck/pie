@@ -1657,7 +1657,7 @@ impl Session {
             return Ok(CANCEL_TEXT.to_string());
         }
         debug_assert!(done, "回合既没正常结束也没取消");
-        // **回合收尾再 drain 一次**：插件常在"最后一批工具"里 `inject_context` / `send` 动作，
+        // **回合收尾再 drain 一次**：插件常在"最后一批工具"里 `inject` / `send` 动作，
         // 而那两个是**排队档**（下一步生效）。不在收尾 drain 的话，模型恰好这一轮就答完 → 意图
         // 攒着没落地，随会话丢弃。放在这里仍然安全：此刻没有在飞的 `tool_calls`，插一条 user
         // 不会破坏配对（与循环顶部那个 apply point 同一个判据）。
@@ -3748,13 +3748,11 @@ impl Session {
                     crate::notice::warn("[扩展] 已清空历史（只留 system prompt）");
                 }
                 // 插件把外部事实塞给模型：投影成 `synthetic` user 消息（不计轮次、不当标题）
-                // ⚠ 这个字符串是**扩展的 wire 契约**（guest 的 `S.inject_context(..)` 提交的动作名），
-                // 与 Rust 侧的方法名 `Session::inject` 故意不同名：改它会让已有扩展静默失效。
-                "inject_context" => {
+                "inject" => {
                     let custom_type = args.get("type").and_then(Value::as_str).unwrap_or("plugin");
                     let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
                     if text.trim().is_empty() {
-                        crate::notice::warn("[扩展] inject_context 缺 text 参数");
+                        crate::notice::warn("[扩展] inject 缺 text 参数");
                     } else {
                         let display = args.get("display").and_then(Value::as_bool).unwrap_or(true);
                         self.inject(custom_type, text, display);
@@ -4552,7 +4550,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 插件动作 `inject_context` / `send` 走的是**同一个** `drain_actions`（排队档）：
+    /// 插件动作 `inject` / `send` 走的是**同一个** `drain_actions`（排队档）：
     /// 这里只测「插件发来的意图确实落到会话上」。
     #[tokio::test]
     async fn plugin_actions_inject_and_send() {
@@ -4572,7 +4570,7 @@ mod tests {
         let handle = child.actions.clone();
 
         handle.submit(
-            "inject_context",
+            "inject",
             serde_json::json!({"type": "checks", "text": "cargo test: 3 passed", "display": false}),
         );
         child.drain_actions();

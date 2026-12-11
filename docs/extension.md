@@ -157,13 +157,12 @@ Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` / `header! 
 
 `S`：**属性**=事实（`S.session_id` / `S.session_path` / `S.cwd` / `S.model`），**方法**=动作
 （`S.cancel()` / `S.set_model(…)` / `S.set_reasoning_effort(…)` / `S.compact(mode)` / `S.clear_window()` /
-`S.reset()` / **`S.inject_context(text, type=…, display=…)`** / **`S.send(to, text)`**），
+`S.reset()` / **`S.inject(text, type=…, display=…)`** / **`S.send(to, text)`**），
 外加 **`S.state`**：本会话 + 本工具（或本插件）的 dict —— **工具里和事件里都可写**，返回时整份交回
 （工具交回 `data.tools.<工具名>`，事件交回 `data.hooks.<插件名>`）。
-`S.inject_context(text, type="…", display=True)` = **把一条外部事实塞给当前会话的模型**
-（Rust / Python 侧对应的方法叫 `Session::inject` / `Pie::inject` / `p.inject(..)`；
-动作名保持 `inject_context` 是**guest 契约**，别改）
-（π 的 `custom_message`）：投影成一条 `synthetic` user 消息（**不计轮次、不当标题**），
+`S.inject(text, type="…", display=True)` = **把一条外部事实塞给当前会话的模型**
+（π 的 `custom_message`；Rust / Python 侧同名列 `Session::inject` / `Pie::inject` / `p.inject(..)`）：
+投影成一条 `synthetic` user 消息（**不计轮次、不当标题**），
 `source = custom:<type>` 标明出处，`display=False` → 界面不画（请求里照样带着）。
 `S.send(to, text)` = **替当前 agent 给同一棵树里的另一条会话递话**：`to` 可以是
 `children/<名字>` / 树根（目录名或 `"lead"`）/ 路径；受理 ≠ 已生效（对方下一个 apply point 才看到）。

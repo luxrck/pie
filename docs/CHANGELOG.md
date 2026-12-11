@@ -2,6 +2,23 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（扩展动作名 `inject_context` → `inject`：不做向后兼容）
+
+上一笔只改了 Rust/Python 的方法名，把扩展那条 **wire 动作名**留着当“契约”。
+用户明确：**从不做向后兼容**。于是一起改：
+
+- `src/action.rs::QUEUED` 白名单与 `session.rs` 的 match 臂：`"inject_context"` → **`"inject"`**
+  （guest 的 `S.inject(...)` 现在与方法名同名，不再有“两边不同名”的注释）；
+- 缺 `text` 参数的告警文案、`docs/extension.md`（`S.inject_context` → `S.inject`）、
+  `docs/wasm-extension.md` 的冻结说明一起改；
+- **已有 `.wasm` 扩展若还发 `inject_context` 会收到“不认识的动作”错误** —— 这是故意的。
+
+同时把这条偏好写进 `MEMORY.md`（用户偏好）：改名/改形状/改 wire 契约就直接改，不留 alias、
+不加 `#[deprecated]` 转发。
+
+验证：`cargo test --lib` 636 passed（含 `drain_actions` 那条把动作名换成 `inject` 的用例）、
+`--features wasm` 646 passed；`cargo fmt --check` 干净。
+
 ## 2026-12-11（三个会混的名字：`entry::Log` → `Journal`、`Session.log_append` → `record`、`inject_context` → `inject`）
 
 仓库里 “log” 被四样东西用过：`crate::log`（告警出口，已改名 `notice`）、`tracing`、

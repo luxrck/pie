@@ -435,7 +435,7 @@ awaiting（正在等）→ Continue(1)          // 饿不死，但用户不答�
 
 `Ctx` 是 ABI 中心：WIT 一发布就要版本，每个版本 host 都得留实现。所以 v1 **故意小**（读数 5 个 +
 动作 6 个 + 工具 1 个 + UI 4 个）。加东西一律走新版本号，别改老接口。这和
-`docs/extension.md §2` 冻结 `S` 是同一个判断（那次冻结是对的：只加了 `inject_context` / `send` 两个）。
+`docs/extension.md §2` 冻结 `S` 是同一个判断（那次冻结是对的：只加了 `inject` / `send` 两个）。
 
 ---
 
