@@ -1623,8 +1623,8 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     asyncio.run(bad())
 
 
-def test_inject_context_lands_in_context(env, tmp_path):
-    """`p.inject_context(..)`（pi 的 `custom_message`）：模型看得到、不算轮次、`display=False` 不画。"""
+def test_inject_lands_in_context(env, tmp_path):
+    """`p.inject(..)`（pi 的 `custom_message`）：模型看得到、不算轮次、`display=False` 不画。"""
     import asyncio
 
     cfg, _, tools, server = env
@@ -1635,7 +1635,7 @@ def test_inject_context_lands_in_context(env, tmp_path):
         return await p.chat("只回答：ok")
 
     asyncio.run(first())
-    p.inject_context("checks", "cargo test: 3 passed", display=False)
+    p.inject("checks", "cargo test: 3 passed", display=False)
     last = p.history()[-1]
     assert last["role"] == "user"
     assert last["content"] == "cargo test: 3 passed"

@@ -671,7 +671,7 @@ class Pie:
         **取走后不在你的历史里** —— 常驻成员把它交给 `chat(..)` 当作这一轮的提问。
         `None` = 超时（没人给你发东西）。
         """
-    def inject_context(self, custom_type: str, text: str, display: bool = True) -> None:
+    def inject(self, custom_type: str, text: str, display: bool = True) -> None:
         """**注入一条上下文**（对齐 pi 的 `custom_message`）：模型看得到、用户没说过。
 
         投影成一条 `synthetic` user 消息（不计轮数、不当标题），`-r` 之后还在；

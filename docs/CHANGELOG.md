@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（三个会混的名字：`entry::Log` → `Journal`、`Session.log_append` → `record`、`inject_context` → `inject`）
+
+仓库里 “log” 被四样东西用过：`crate::log`（告警出口，已改名 `notice`）、`tracing`、
+`src/ledger.rs`（另一个 append-only 数据集）、以及 `entry::Log`（会话流水）。最后一个看名字
+完全猜不出是“会话的真相层”，改掉：
+
+- `entry::Log` → **`entry::Journal`**（`session.jsonl` 的内存形态：header + 按序 entries）；
+- `Session.log: Log` → **`Session.journal: Journal`**；`Session::log_append` → **`Session::record`**
+  （“往会话流水里记一条”）；`rebuild_log` → `rebuild_journal`；
+- `Session::inject_context` / `Pie::inject_context` / `p.inject_context` → **`Session::inject` /
+  `Pie::inject` / `p.inject`**。
+  ⚠ **扩展那条 wire 动作名保持 `inject_context`**（guest 的 `S.inject_context(..)` 提交的字符串，
+  改了会让已有扩展静默失效）；`src/session.rs` 的 match 臂上写了注释说明两边为什么不同名。
+
+验证：`cargo test --lib` 636 passed、`--features wasm` 646 passed；`cargo fmt --check` 干净；
+绑定 `pytest` 77 passed（`p.inject(..)` 那个用例改名跟着改）。`Session.log` 是 `pub` 字段 ——
+仓外没人用（绑定 0 处），但这是一次破坏性改名。
+
 ## 2026-12-11（`ui.rs` 的 `Ask*` 三件套收成「公共部分 + `AskKind`」）
 
 `Ask { owner, prompt, detail, options, secret }` 一个结构盖三种形态（select / confirm / input），

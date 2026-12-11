@@ -834,7 +834,7 @@ impl Pie {
         // 前提是父真有落盘目录（临时父没文件可指 → 退化成内联复制）。
         let fork_point = match how {
             OwnedInherit::Forked if !seeded.is_empty() && self.session_dir().is_some() => self
-                .with_session(|s| s.log.entries.last().map(|e| e.id().to_string()))
+                .with_session(|s| s.journal.entries.last().map(|e| e.id().to_string()))
                 .flatten()
                 .map(|leaf| {
                     (
@@ -886,7 +886,7 @@ impl Pie {
         };
         // 标上父会话：header 的 `parent` 一非空，`pie -r` 就不会把子会话当成“最新的主会话”抢走。
         session.parent = plan.parent.clone();
-        session.log.header.parent = plan
+        session.journal.header.parent = plan
             .parent
             .clone()
             .map(|session| crate::entry::Parent { session });
@@ -900,7 +900,7 @@ impl Pie {
             {
                 crate::notice::warn(format!("brief 快照没写下去（{}）：{e}", path.display()));
             } else {
-                session.log.header.brief = Some(crate::entry::BriefRef {
+                session.journal.header.brief = Some(crate::entry::BriefRef {
                     sha,
                     path: PathBuf::from("brief").join(path.file_name().unwrap_or_default()),
                 });
@@ -1051,11 +1051,11 @@ impl Pie {
         self.with_session(|s| s.summary()).unwrap_or_default()
     }
 
-    /// **注入一条上下文**（对齐 pi 的 `custom_message`）：见 [`Session::inject_context`]。
+    /// **注入一条上下文**（对齐 pi 的 `custom_message`）：见 [`Session::inject`]。
     ///
     /// 只在**回合边界**用（别在工具执行中间插）。还没会话 → 报错。
-    pub fn inject_context(&self, custom_type: &str, text: &str, display: bool) -> Result<()> {
-        self.with_session_mut(|s| s.inject_context(custom_type, text, display))
+    pub fn inject(&self, custom_type: &str, text: &str, display: bool) -> Result<()> {
+        self.with_session_mut(|s| s.inject(custom_type, text, display))
             .ok_or(Error::NoConv)
     }
 
@@ -1104,7 +1104,7 @@ impl Pie {
         }
         self.with_session(|s| {
             // header 里那个 id 才是会话的“名字”（= 目录名；暂存/子会话可能有别的 id）。
-            let id = s.log.header.id.trim();
+            let id = s.journal.header.id.trim();
             if !id.is_empty() {
                 return id.to_string();
             }
@@ -3970,7 +3970,7 @@ mod tests {
             .expect("fork 一条子会话");
         child.chat("为 a 做 task").await.expect("一条子任务");
         let sha = child
-            .with_session(|s| s.log.header.brief.as_ref().map(|b| b.sha.clone()))
+            .with_session(|s| s.journal.header.brief.as_ref().map(|b| b.sha.clone()))
             .flatten()
             .expect("应当报出 brief sha");
         assert_eq!(sha.len(), 8, "{sha}");

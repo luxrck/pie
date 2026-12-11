@@ -332,16 +332,19 @@ impl Compaction {
     }
 }
 
-// ---------------------------------------------------------------- 日志（读 / 写）
+// ---------------------------------------------------------------- 会话流水（读 / 写）
 
-/// 一整个会话文件：header + 按写入顺序的 entries。
+/// **一整个会话文件**：header + 按写入顺序的 entries（`session.jsonl` 的内存形态）。
+///
+/// 叫 `Journal` 而不是 `Log`：这个仓库里 “log” 已经被告警出口（`crate::notice`，原 `crate::log`）
+/// 和 `tracing` 占着，而这里是**会话的追加式流水**（只 append、按 `parent_id` 串成链）。
 #[derive(Clone, Debug)]
-pub struct Log {
+pub struct Journal {
     pub header: Header,
     pub entries: Vec<Entry>,
 }
 
-impl Log {
+impl Journal {
     /// 当前叶子：最后一条 entry（将来的分支/rewind 由参数覆盖）。
     pub fn leaf(&self) -> Option<&str> {
         self.entries.last().map(|e| e.id())
@@ -389,13 +392,13 @@ pub fn read_header(path: &Path) -> Option<Header> {
 }
 
 /// 读一个会话文件。**半截行容错**：最后一行可能因为崩溃是残的 → 丢掉它。
-pub fn read(path: &Path) -> Result<Log, String> {
+pub fn read(path: &Path) -> Result<Journal, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {}: {e}", path.display()))?;
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// 解析文本（`read` 的内核，测试直接用它）。
-pub fn parse(text: &str) -> Result<Log, String> {
+pub fn parse(text: &str) -> Result<Journal, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let head = lines
         .next()
@@ -421,7 +424,7 @@ pub fn parse(text: &str) -> Result<Log, String> {
             }
         }
     }
-    Ok(Log { header, entries })
+    Ok(Journal { header, entries })
 }
 
 /// 老会话（`format: 3` 早期）把 system / usage / compaction_event 也塞在 `custom` 里：
@@ -517,7 +520,7 @@ fn escape_line_breaks(line: &str) -> String {
 /// 整份重写（**只在"发生过就地改动"时用**：压缩 / `/clear` / `/reset` 会就地改视图）。
 ///
 /// 先写同目录临时件再 `rename` —— 和 `Storage::write_file` 同一套原子性保证。
-pub fn rewrite(path: &Path, log: &Log) -> Result<(), String> {
+pub fn rewrite(path: &Path, log: &Journal) -> Result<(), String> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("建目录: {e}"))?;
     let tmp = dir.join(format!(
@@ -562,7 +565,7 @@ pub struct Projection {
 }
 
 /// 投影一遍。`leaf = None` → 用最后一条 entry。
-pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
+pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> {
     let path = walk(log, leaf)?;
     let idx: HashMap<&str, usize> = path.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
 
@@ -699,7 +702,7 @@ pub fn project(log: &Log, leaf: Option<&str>) -> Result<Projection, String> {
 }
 
 /// 从 leaf 回溯出时间正序的 path。
-fn walk<'a>(log: &'a Log, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
+fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
     let by_id: HashMap<&str, &Entry> = log.entries.iter().map(|e| (e.id(), e)).collect();
     let leaf = match leaf {
         Some(id) => id,
@@ -762,8 +765,8 @@ mod tests {
         }
     }
 
-    fn log_with(entries: Vec<Entry>) -> Log {
-        let mut log = Log {
+    fn log_with(entries: Vec<Entry>) -> Journal {
+        let mut log = Journal {
             header: header(),
             entries: Vec::new(),
         };
@@ -780,7 +783,7 @@ mod tests {
     /// 所有 entry 都能序列化 → 解析回来（信封印在顶层、`type` 是判别位）。
     #[test]
     fn entry_round_trip() {
-        let mut log = Log {
+        let mut log = Journal {
             header: header(),
             entries: Vec::new(),
         };
@@ -1147,7 +1150,7 @@ mod tests {
     /// `compaction{range:[from,to]}` 时，靠它把"视图里的第几条"翻译成"日志里的哪条 entry"。
     #[test]
     fn projection_ids_line_up_with_messages() {
-        let mut log = Log {
+        let mut log = Journal {
             header: header(),
             entries: Vec::new(),
         };

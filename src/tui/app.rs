@@ -2362,7 +2362,7 @@ impl App {
     /// **只改缓存**：真正排版在 `render` 里做（App 每帧从自己这份缓存画，永不回调 guest）。
     /// 唯一的例外是 `Ask`：它要等用户回答，所以进**模态队列**（一次只显示一个）。
     fn on_ui(&mut self, msg: crate::ui::Msg) {
-        use crate::ui::{Msg, TabOp};
+        use crate::ui::Msg;
         match msg {
             Msg::Tab { key, op } => match op {
                 crate::ui::TabOp::Open { label } => match self.tabs.get_mut(&key) {
