@@ -2,6 +2,84 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`pie.suspend_progress()`：把"这段时间别写进度"交给调用方）
+
+现场（`odata build --bar`）：odata 用 rich 画一条活条，pie 却往同一个 stderr 写**逐回合收尾行**
+（`✓ … · 18 step(s)`）和重试行 → 两套渲染抢一行，屏幕上留一串"残条"。想关掉 pie 那边，
+Python 侧**没有任何开关**（`Pie.progress` 不存在），而 `Batch` 内部用的正是
+`log::suspend_progress()` —— 只是没导出来。
+
+- `pie.suspend_progress() -> Suspend`：进程级、**计数**（可嵌套）、`with` / `close()` / 回收即恢复；
+  期间 `progress` 与逐回合收尾行（`log::line`）都不写，**`Warn` 照旧穿透**；
+- 不绑到 `Pie` 上：进度出口是**进程级**的（`log::emit`，`Notice` 里没有会话标识），
+  `p.progress(False)` 会被误读成 per-Pie，且多 Pie 并发时"谁说了算"不清楚；
+- 用法：`with pie.suspend_progress(): …`（odata 的 Ticker 在画活条期间持着它）。
+
+验证：`cargo build` + 绑定重建；`pytest tests` **101 passed**（新增 2 个：with 期间一条都不写 /
+嵌套与 `close()` 幂等）；手工验：不挂起时 stderr 有 `✓ 第一句 · 1 step(s)`，with 里的那句没有，
+退出后 `✓ 第三句` 恢复。
+
+
+## 2026-12-11（会话级 cwd：`Pie::open(dir)` / `attach(dir)` 才是"在哪干活"）
+
+以前 `Pie` 只能指定 **workspace**，`cwd` 永远是进程 cwd —— 于是 SDK 里"每条 case 一个目录"做不到：
+`bash` 的子进程继承进程 cwd、`read`/`writ`/`edit` 的相对路径按进程 cwd 解析、`exec` 的内核也在进程 cwd。
+副作用还有 `Attach::Latest`（`-r`）在 SDK 里接不上历史：它靠 `under(会话 header.cwd, ws)` 匹配，
+而 `at(ws)` 建的会话 header 记的是**进程** cwd。
+
+改成 CLL 那套语义：
+
+    Pie::open(dir, attach)        // dir = 工具的工作目录；ws 从 dir 推导
+    Pie::attach(dir, attach)      // 同上，但用现成配置（`-w` 的显式 ws 不覆盖）
+
+- `Config.cwd: Option<PathBuf>`（运行时、不落盘）：工具目录；`None` = 进程 cwd；
+- `Session::effective_cwd()` 一处算，`SessionView.cwd` 从它来 —— 工具全读 `ctx.session.cwd`；
+- `bash`：`spawn_shell(.., Some(&ctx.session.cwd))`；`read`/`writ`/`edit`：`resolve_path(ctx, path)`
+  把相对路径拼上去；`exec`：内核子进程 `current_dir`；
+- `open/attach(dir)`：`cwd = dir`（工具目录 + 提示词最深一层，合并了原来的 `prompt_cwd`）；
+  `workspace` **没被显式给过**才从 dir 推导
+  （`project_root_at` + markers，找不到 = dir），并 `resync_scope`；会话 header 的 cwd 于是就是 dir，
+  **`open(dir, Attach::Latest)` 在 SDK 里也能接上历史了**；
+- `/cd` 同步写 `config.cwd`（它本来就是真 `chdir`，但工具读的是 `config.cwd`）；
+- **顺手合并 `prompt_cwd`**：它只喂 `prompt_layers`，与 `cwd` 的值永远相同 —— 两个字段让
+  “工具在 A、提示词按 B”这种半生效状态写得出却看不出来。现在只留 `cwd`，`prompt_layers` 读它
+  （`cwd = None` 时行为与合并前 `prompt_cwd = None` 的 SDK 完全一致）。
+
+**`workspace_explicit` 已删**（连“升成 enum `{Derived, Pinned}`”那个待办一起）：那个 bool 存在的
+唯一理由是“`/cd` 要不要重推 ws”，而正确的答案是不重推 —— `workspace` 是**会话的家**
+（`session.path` / 数据根 / `Attach::Latest` 的范围），attach 那一刻定了，物理上搬不走；改它只会让
+「会话在 ws1、行为按 ws2」这种分裂写得出。于是：
+
+- `Session::set_cwd(dir)`：只换 `cwd` + 重拼提示词；`resync_after_cd`（`/cd`）就是“真 chdir 之后调它”；
+- `Pie::cwd(dir)`（SDK）：同一个动作，回合边界，**不搬家**；跨项目用 `Pie::open(repo2)` 另开一条；
+- 提示词层仍是 `[workspace, cwd]` 两段（“我在 ws 这个项目里，此刻站在 cwd”）。
+
+现在结构上就没有“改 ws”这条路了，`-w` 的语义（家钉在 /other、工具在 `$PWD`）**因为删掉了显式
+标记而变成默认**。
+
+迁移：目录里**没有** `.git` 时 `ws == dir`，行为完全不变；在 repo 子目录里建会话会落 `<repo>/.pie/`
+（与 CLI 一致）。
+
+验证：`cargo test --lib` 670 passed（新增两个：工具读会话 cwd、`attach` 设 cwd 并推导 ws）；
+真机 SDK 跑 `Pie.at("<repo>/sub")` → 会话落 `<repo>/.pie/sessions/`，模型 `bash pwd` 回 `<repo>/sub`。
+
+
+## 2026-12-11（`base_url` 少 `/v1` 不再是一句天书：非流式响应不是 JSON 时带证据）
+
+现场：`OPENAI_BASE_URL=http://host:8082`（少了 `/v1`）→ new-api 把 `POST /chat/completions` 当**网页请求**，
+回 `200 + text/html`（它自己的首页 1707B）→ 报 `协议错误: 响应不是合法 JSON：expected value at line 1 column 1`，
+猜不到是地址拼错了。
+
+- `send_json()` 把 `status` / `content-type` / body 前 120 字节带进错误：
+  `响应不是合法 JSON（http 200，text/html，1707B）：…；body 开头：<!doctype html>…`；
+- 看起来是网页（`text/html` 或 body 以 `<` 开头）就补一句：**“`base_url` 可能少了 `/v1`”**；
+  空 body 单独一句（“端点没回内容 / 被代理吃掉了”），不瞎猜 `/v1`；
+- **不**自动给 `base_url` 补 `/v1`：同一个 `url()` 还拼 `GET /user/balance`（DeepSeek 在**根路径**，
+  带 `/v1` 会 404）—— 想自动补得先把“按端点的 base”与“根 base”分开，代价大于收益。
+
+验证：`cargo test --lib` 668 passed（含新增 3 个：HTML → 提示 `/v1`、空 body → 不提示、
+普通坏 JSON → 不瞎猜）；`cargo fmt --check` 干净。
+
 ## 2026-12-10（`examples/workflow_exec.py`：在 `exec` 里跑的最小 workflow）
 
 一段普通 Python，专演示 `exec` 和 SDK 怎么对接（不是框架）：
