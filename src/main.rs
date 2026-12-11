@@ -229,13 +229,15 @@ fn is_tui(cli: &Cli) -> bool {
 /// `\r\x1b[K` 就地刷新从这里起归 CLI 所有。
 ///
 /// 返回的 `Guard` 要活到进程结束（drop 即卸载出口）。
-fn init_progress_sink(cli: &Cli) -> Option<pie::ui::NoticeGuard> {
+fn init_progress_sink(cli: &Cli) -> Option<pie::ui::Guard> {
     if is_tui(cli) {
         return None;
     }
-    Some(pie::ui::install_notice(|notice| {
-        render_progress(&notice);
-        true
+    Some(pie::ui::install(|msg| {
+        // CLI 只关心叙事帧（结构化消息 / 对话框是 TUI 的事）
+        if let pie::ui::UiMsg::Notice(notice) = msg {
+            render_progress(&notice);
+        }
     }))
 }
 
@@ -271,39 +273,41 @@ fn styled(text: &str) -> String {
     out
 }
 
-/// 画一条 `Notice`：tty 上同一个 `key` **就地刷新一行**，重定向时**一行一条**。
+/// 画一条叙事帧：tty 上同一个 `key` **就地刷新一行**，重定向时**一行一条**。
 fn render_progress(notice: &pie::ui::Notice) {
-    use pie::ui::NoticeKind;
+    use pie::ui::Notice;
     use std::io::Write;
+    let (key, text) = match notice {
+        Notice::Progress { key, text, .. } => (key, text.as_deref()),
+        // 流式输出没有“一行”可言（那是 TUI 才有的事）：CLI 里丢掉
+        Notice::Stream { .. } => return,
+    };
     // 重定向到文件/管道：一行一条，绝不塞 `\r`（那是给终端看的）
     if !stderr_is_tty() {
-        if notice.kind != NoticeKind::Stream && !notice.text.is_empty() {
-            eprintln!("{}", notice.text);
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            eprintln!("{text}");
         }
         return;
     }
-    let text = styled(&notice.text);
     let mut err = std::io::stderr().lock();
     let mut open = open_line().lock().unwrap_or_else(|e| e.into_inner());
-    match notice.kind {
-        NoticeKind::Progress => {
-            let same = open
-                .as_ref()
-                .is_some_and(|(k, t)| k == &notice.key && t == &text);
+    match text {
+        // 刷新那一帧（同一个字不重写）
+        Some(text) => {
+            let text = styled(text);
+            let same = open.as_ref().is_some_and(|(k, t)| k == key && t == &text);
             if !same {
                 let _ = write!(err, "\r\x1b[K{text}");
-                *open = Some((notice.key.clone(), text.clone()));
+                *open = Some((key.clone(), text));
             }
         }
-        // 收尾：把刚才那一帧换行定格
-        NoticeKind::ProgressDone => {
-            if open.as_ref().map(|(k, _)| k.as_str()) == Some(notice.key.as_str()) {
+        // 这串结束：换行定格
+        None => {
+            if open.as_ref().map(|(k, _)| k.as_str()) == Some(key.as_str()) {
                 let _ = writeln!(err);
                 *open = None;
             }
         }
-        // 流式输出没有“一行”可言（那是 TUI 才有的事）：CLI 里丢掉
-        NoticeKind::Stream => {}
     }
     let _ = err.flush();
 }

@@ -429,7 +429,7 @@ impl Tab {
                     if !self.body.cells.is_empty() {
                         self.body.cells.push(Cell::Plain {
                             text: String::new(),
-                            style: 1,
+                            style: crate::ui::TabStyle::Dim,
                         });
                     }
                     self.body.cells.extend(exec_cells(&data));
@@ -458,8 +458,8 @@ fn exec_cells(data: &serde_json::Value) -> Vec<Cell> {
     const CODE_LINES: usize = 200;
     /// 输出只显示**尾巴**多少行
     const OUT_LINES: usize = 50;
-    const ACCENT: u8 = 2;
-    const DIM: u8 = 1;
+    const ACCENT: crate::ui::TabStyle = crate::ui::TabStyle::Accent;
+    const DIM: crate::ui::TabStyle = crate::ui::TabStyle::Dim;
 
     let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str);
     let mut cells: Vec<Cell> = Vec::new();
@@ -506,7 +506,7 @@ fn exec_cells(data: &serde_json::Value) -> Vec<Cell> {
         let last = err.trim_end().lines().last().unwrap_or_default();
         cells.push(Cell::Plain {
             text: format!("  ✗ {last}"),
-            style: 3,
+            style: crate::ui::TabStyle::Warn,
         });
     }
     cells

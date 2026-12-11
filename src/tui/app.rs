@@ -531,30 +531,31 @@ impl App {
     ) -> std::io::Result<Option<String>> {
         // 叙事（进度块 / 流式输出 / 重试）进消息流：raw mode + alternate screen 下直接写 stderr
         // 会把字符按在当前光标处，而 ratatui 只重写变化的单元格 → 砸坏的行再也不会被修复。
-        let notice_guard = {
+        // **一个出口**：结构化消息（tab / 状态段 / 对话框）与叙事帧（进度 / 流式）走同一条，
+        // 这里按形状分派到 TUI 自己的事件：叙事画进消息流 / 状态栏，其余原样下去。
+        // 为什么不能写 stderr：raw mode + alternate screen 下那些字节会落在光标处，
+        // 而 ratatui 只重写变化的单元格 → 砸坏的行再也不会被修复。
+        let ui_guard = {
             let tx = self.tx.clone();
-            crate::ui::install_notice(move |notice| {
-                let event = match notice.kind {
-                    crate::ui::NoticeKind::Progress => UiEvent::Retry {
-                        key: notice.key,
-                        text: notice.text,
-                        retry: notice.retry,
-                    },
-                    crate::ui::NoticeKind::ProgressDone => UiEvent::RetryDone { key: notice.key },
-                    crate::ui::NoticeKind::Stream => UiEvent::ToolStream {
-                        key: notice.key,
-                        chunk: notice.text,
-                    },
+            crate::ui::install(move |msg| {
+                let event = match msg {
+                    crate::ui::UiMsg::Notice(crate::ui::Notice::Progress { key, text, retry }) => {
+                        match text {
+                            Some(text) => UiEvent::Retry { key, text, retry },
+                            None => UiEvent::RetryDone { key },
+                        }
+                    }
+                    crate::ui::UiMsg::Notice(crate::ui::Notice::Stream { key, chunk }) => {
+                        UiEvent::ToolStream { key, chunk }
+                    }
+                    other => UiEvent::Ui(other),
                 };
-                tx.send(event).is_ok()
+                let _ = tx.send(event);
             })
         };
         // 一行文本的通知/诊断走 `tracing`（`crate::notice`）：装一个只接 `pie::notice` 的
         // layer 把它们变成消息流一行（TUI 不往 stderr 写一个字）。
         let _log_guard = crate::tui::notice::install(self.tx.clone());
-        // 扩展的 UI（tab / 状态段 / 对话框）：第二条出口（结构化消息，见 `crate::ui`）。
-        let ui_tx = self.tx.clone();
-        let _ui_guard = crate::ui::install(move |msg| ui_tx.send(UiEvent::Ui(msg)).is_ok());
         let mut events = EventStream::new();
         let mut ticker = tokio::time::interval(TICK);
         // ⚠ 默认是 `Burst`：帧耗时超过 `TICK` 会积压 tick，之后每轮 `tick()` 立刻就绪 → 循环
@@ -650,10 +651,10 @@ impl App {
             }
         }
         let warning = self.shutdown().await;
-        // 叙事出口卸下：之后再发进度/流式就回到 stderr。
-        // `log_guard`（tracing subscriber）卸不掉 —— 靠 `LineWriter` 的“频道关了写 stderr”兑底，
+        // 出口卸下：之后再发的 UI 消息没人接（静默丢掉）。
+        // `_log_guard`（tracing subscriber）卸不掉 —— 靠 `LineWriter` 的“频道关了写 stderr”兑底，
         // 收尾阶段那些告警一样看得到。
-        drop(notice_guard);
+        drop(ui_guard);
         Ok(warning)
     }
 
@@ -1037,7 +1038,7 @@ impl App {
                 self.settle_thought();
                 // 回合结束 = 不再有工具在跑 → 还挂着的对话框不会有人来收了，全部回 `Err`
                 // （否则那个 guest 会一直阻塞在 `ask` 里，等到 100ms 那一片才发现取消）。
-                self.cancel_asks(crate::ui::CANCELLED);
+                self.cancel_asks();
                 self.busy = false;
                 self.activity = Activity::Idle;
                 // 回合里可能刚写过 / 删过文件（`writ` / `edit` / `bash`）→ 下次用到 `@` 时重建
@@ -1896,15 +1897,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match (key.code, ctrl) {
             (KeyCode::Char('c'), true) => {
-                self.cancel_asks(crate::ui::CANCELLED);
+                self.cancel_asks();
                 if self.busy {
                     self.request_stop();
                 }
             }
             // 只取消**当前**那一个，接着弹下一个（想全推掉就继续按）。
-            (KeyCode::Esc, _) => self.finish_ask(crate::ui::AskAnswer::Cancelled(
-                crate::ui::CANCELLED.to_string(),
-            )),
+            (KeyCode::Esc, _) => self.finish_ask(crate::ui::AskAnswer::Cancelled),
             (KeyCode::Enter, _) => {
                 let Some(a) = self.asks.front() else { return };
                 let answer = if a.ask.options.is_empty() {
@@ -1960,11 +1959,9 @@ impl App {
     }
 
     /// 把所有在等的问题一次性撤掉（`Ctrl+C` / 回合结束 / 退出）。
-    fn cancel_asks(&mut self, reason: &str) {
+    fn cancel_asks(&mut self) {
         while let Some(a) = self.asks.pop_front() {
-            let _ = a
-                .reply
-                .send(crate::ui::AskAnswer::Cancelled(reason.to_string()));
+            let _ = a.reply.send(crate::ui::AskAnswer::Cancelled);
         }
         self.needs_draw = true;
     }
@@ -2391,13 +2388,17 @@ impl App {
                     self.show_chat();
                 }
             }
-            UiMsg::Status { key, text } => {
-                if text.is_empty() {
+            UiMsg::Status { key, text } => match text {
+                None => {
                     self.status_extra.remove(&key);
-                } else {
+                }
+                Some(text) => {
                     self.status_extra.insert(key, text);
                 }
-            }
+            },
+            // 叙事帧在装 sink 那一步就分流成 `Retry` / `ToolStream` 了，走不到这里；
+            // 真走到了（未来某个前端直接塞）也不该当结构化消息处理。
+            UiMsg::Notice(_) => {}
             // 模态队列：**不拒绝**后到的（并行批次里两个工具都问是合法的）——
             // 一次只显示队首，答完自然弹下一个。队列长度天然有界：guest 在 `ask` 里是阻塞的，
             // 一个 guest 同一时刻最多贡献一个问题，而跨回合不会叠（下一轮要等整批结果）。
@@ -3639,11 +3640,11 @@ mod tests {
             lines: vec![
                 TabLine {
                     text: "扩展面板第一行".to_string(),
-                    style: 2,
+                    style: crate::ui::TabStyle::Accent,
                 },
                 TabLine {
                     text: "第二行".to_string(),
-                    style: 0,
+                    style: crate::ui::TabStyle::Plain,
                 },
             ],
         });
@@ -3789,7 +3790,7 @@ mod tests {
             first
                 .recv_timeout(std::time::Duration::from_millis(50))
                 .unwrap(),
-            crate::ui::AskAnswer::Cancelled(crate::ui::CANCELLED.to_string())
+            crate::ui::AskAnswer::Cancelled
         );
         assert_eq!(app.asks.len(), 1, "第二个还在等");
         // 第二个没被连带取消（`try_recv` 该是空的）
@@ -3810,7 +3811,7 @@ mod tests {
             assert_eq!(
                 rx.recv_timeout(std::time::Duration::from_millis(50))
                     .unwrap(),
-                crate::ui::AskAnswer::Cancelled(crate::ui::CANCELLED.to_string())
+                crate::ui::AskAnswer::Cancelled
             );
         }
 
@@ -6236,12 +6237,12 @@ mod tests {
         let mut lines: Vec<TabLine> = (0..40)
             .map(|i| TabLine {
                 text: format!("第 {i} 行"),
-                style: 0,
+                style: crate::ui::TabStyle::Plain,
             })
             .collect();
         lines.push(TabLine {
             text: long.clone(),
-            style: 2,
+            style: crate::ui::TabStyle::Accent,
         });
 
         app.on_ui(UiMsg::TabOpen {
@@ -6283,7 +6284,7 @@ mod tests {
             key: "board:B".into(),
             lines: vec![TabLine {
                 text: "只剩一行".into(),
-                style: 1,
+                style: crate::ui::TabStyle::Dim,
             }],
         });
         let mut app2 = app;
@@ -6321,7 +6322,7 @@ mod tests {
             key: key.clone(),
             lines: vec![TabLine {
                 text: "外部想盖掉它".into(),
-                style: 0,
+                style: crate::ui::TabStyle::Plain,
             }],
         });
         assert_eq!(

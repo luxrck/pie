@@ -2,6 +2,31 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`ui.rs` 接口整理：一个出口、无非法状态、无魔法数字）
+
+拆完两个出口之后 `ui.rs` 的 API 有四处“能靠类型消掉的不一致”，一次收拾：
+
+- **两个 sink 合成一个**：`install(sink: impl Fn(UiMsg))` + `UiMsg::Notice(Notice)`。
+  `install_notice` / `NoticeGuard` / `notice_slot` 全删；TUI 少一个适配器（装一次、按形状分派），
+  CLI 的 sink 只挑 `UiMsg::Notice`。sink 不再返回 `bool`（那个返回值没人看），
+  `send()` 改成报「装了没有」。
+- **`Notice` 从平铺结构改成 enum**：`Progress { key, text: Option<String>, retry }` /
+  `Stream { key, chunk }`。于是 `NoticeKind` 没了、`ProgressDone` 那个「`text` 恒空」的空洞没了、
+  `retry` 也挂在它真正有意义的那个变体上。
+- **`UiMsg::Status { text: Option<String> }`**：`None` = 摘掉那一段（不再用空串当哨兵），
+  `ui::status()` 那层糖删掉。
+- **`TabLine.style: u8` → `TabStyle`**（`Plain/Dim/Accent/Warn/Error`，`TryFrom<u8>`：
+  5 以上**报错**而不是静默当 plain）；TUI 的 `Cell::Plain.style` 跟着换成这个 enum，`pane.rs` 里
+  那串 `1 => …` 魔法数字变成 match 变体。
+- 顺手：`ui::key()` 拆成 `tab_key()`（`owner/id`，因为 `/tab` 按路径段解析）与
+  `status_key()`（`owner:id`）；`ask()` 的错误从三个字符串常量变成
+  `AskError { NoUi, Cancelled, FrontendGone }` + `Display`，`AskAnswer::Cancelled` 不再带一个
+  谁都不看的理由。
+
+验证：`cargo test --lib` **636 passed**、`--features wasm` **646 passed**；`cargo fmt --check` 干净；
+绑定 `pytest` 77 passed（`ui` 的改动不进 Python 面）；真机：CLI 对端拒连仍逐条打 `[retry] …`，
+SDK 两条路 stderr 都是 0 字节。
+
 ## 2026-12-11（库不再往你的终端上画东西：`ui.rs` 的自动渲染搬进 CLI）
 
 上一笔删了 `Chat` 的进度行，但 `ui.rs` 里还留着**自动渲染**：没有 sink 时它自己往 stderr 写

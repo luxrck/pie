@@ -120,7 +120,10 @@ impl bindings::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        crate::ui::status(&format!("{}:{key}", self.name), text);
+        crate::ui::send(crate::ui::UiMsg::Status {
+            key: crate::ui::status_key(&self.name, &key),
+            text,
+        });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -150,11 +153,13 @@ impl bindings::pie::ext::host::Host for Ctx {
     ) -> Result<(), String> {
         let lines = lines
             .into_iter()
-            .map(|l| crate::ui::TabLine {
-                text: l.text,
-                style: l.style,
+            .map(|l| {
+                Ok(crate::ui::TabLine {
+                    text: l.text,
+                    style: l.style.try_into()?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         self.tab_push_inner(id, lines)
     }
 
@@ -260,7 +265,10 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        crate::ui::status(&format!("{}:{key}", self.name), text);
+        crate::ui::send(crate::ui::UiMsg::Status {
+            key: crate::ui::status_key(&self.name, &key),
+            text,
+        });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -290,11 +298,13 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
     ) -> Result<(), String> {
         let lines = lines
             .into_iter()
-            .map(|l| crate::ui::TabLine {
-                text: l.text,
-                style: l.style,
+            .map(|l| {
+                Ok(crate::ui::TabLine {
+                    text: l.text,
+                    style: l.style.try_into()?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         self.tab_push_inner(id, lines)
     }
 
@@ -353,7 +363,7 @@ impl Ctx {
             ));
         }
         crate::ui::send(crate::ui::UiMsg::TabOpen {
-            key: crate::ui::key(&self.name, &id),
+            key: crate::ui::tab_key(&self.name, &id),
             label,
         });
         Ok(())
@@ -361,7 +371,7 @@ impl Ctx {
 
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
         crate::ui::send(crate::ui::UiMsg::TabPush {
-            key: crate::ui::key(&self.name, &id),
+            key: crate::ui::tab_key(&self.name, &id),
             lines,
         });
         Ok(())
@@ -369,13 +379,13 @@ impl Ctx {
 
     fn tab_focus_inner(&mut self, id: String) {
         crate::ui::send(crate::ui::UiMsg::TabFocus {
-            key: crate::ui::key(&self.name, &id),
+            key: crate::ui::tab_key(&self.name, &id),
         });
     }
 
     fn tab_close_inner(&mut self, id: String) {
         crate::ui::send(crate::ui::UiMsg::TabClose {
-            key: crate::ui::key(&self.name, &id),
+            key: crate::ui::tab_key(&self.name, &id),
         });
     }
 
@@ -415,7 +425,7 @@ impl Ctx {
             }
         }
         let _lower = Lower(epoch);
-        crate::ui::ask(ask, self.cancel.as_ref())
+        crate::ui::ask(ask, self.cancel.as_ref()).map_err(|e| e.to_string())
     }
 
     /// 嵌套调另一个工具（**sync**：我们本来就在阻塞线程上，`block_on` 是安全的）。
@@ -1108,7 +1118,7 @@ impl WasmTool {
 #[cfg(test)]
 mod tests {
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
-    use crate::ui::{Notice, NoticeKind};
+    use crate::ui::{Notice, UiMsg};
     use crate::wasm::WasmTool;
     use std::path::Path;
 
@@ -1167,7 +1177,7 @@ mod tests {
         assert!(parse_manifest(path, r#"{"contract":2,"tools":[{"parameters":{}}]}"#).is_err());
     }
 
-    /// sink（`ui::install_notice` / `ui::install`）都是**进程级**的，而 cargo 默认并行跑同一 module 的
+    /// sink（`ui::install`）是**进程级**的，而 cargo 默认并行跑同一 module 的
     /// 用例 —— 不串行化的话「谁最后装谁赢」，断言会随机看别人的 sink（历史上有过这种假红）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1190,38 +1200,31 @@ mod tests {
         const MARKER: &str = "NESTED-OK";
         std::fs::write("/tmp/pie-wasm-smoke.txt", format!("{MARKER}\n")).expect("写测试文件");
 
-        // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
-        let sink = seen.clone();
-        let _guard = crate::ui::install_notice(move |n| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
-            true
-        });
-
-        // 第二条出口：扩展的 UI 消息（tab / 状态段 / 对话框，见 `ui`）。
+        // **一个**出口：叙事帧（`UiMsg::Notice`）与结构化消息都进这里。
         //
         // `Ask` 在这里**代替用户回答**：这一条用例验的是「host → 前端 → 回执 → guest」整条路通，
         // 不模拟真实按键（那部分在 `tui::app` 的单测里）。
-        let tabs: std::sync::Arc<std::sync::Mutex<Vec<crate::ui::UiMsg>>> = Default::default();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
+        let sink = seen.clone();
+        let tabs: std::sync::Arc<std::sync::Mutex<Vec<UiMsg>>> = Default::default();
         let tab_sink = tabs.clone();
-        let _ui_guard = crate::ui::install(move |msg| {
-            let answer = match &msg {
+        let _guard = crate::ui::install(move |msg| {
+            if let UiMsg::Notice(notice) = msg {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
+                return;
+            }
+            if let UiMsg::Ask { ask, reply } = &msg {
                 // select / confirm / input 各给一种答案
-                crate::ui::UiMsg::Ask { ask, reply } => {
-                    let value = if ask.options.is_empty() {
-                        "sk-typed"
-                    } else if ask.options.len() == 2 && ask.options[1].value == "false" {
-                        "true" // confirm
-                    } else {
-                        "b" // select → 第二项
-                    };
-                    let _ = reply.send(crate::ui::AskAnswer::Value(value.to_string()));
-                    true
-                }
-                _ => false,
-            };
+                let value = if ask.options.is_empty() {
+                    "sk-typed"
+                } else if ask.options.len() == 2 && ask.options[1].value == "false" {
+                    "true" // confirm
+                } else {
+                    "b" // select → 第二项
+                };
+                let _ = reply.send(crate::ui::AskAnswer::Value(value.to_string()));
+            }
             tab_sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
-            answer
         });
 
         let tool = load_one(Path::new(&guest));
@@ -1275,15 +1278,13 @@ mod tests {
                 && text.contains("typed=sk-typed"),
             "`ui.select` / `confirm` / `input` 应该把用户的答案带回 guest：{text:?}"
         );
-        // 状态栏具名段 + 进度块：都该以「扩展名:自己的 key」的形态推到 sink。
-        //
-        // ⚠ 状态段走的是 `ui`（结构化），不是 `log` —— 它没有 stderr 形态，所以搬了家
-        // （见 `src/ui.rs` 模块头那张表）。进度仍在 `log`。
+        // 进度块：以「扩展名:自己的 key」的形态推进同一个 sink（叙事帧）。
         let notices = seen.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             notices
                 .iter()
-                .any(|n| n.kind == NoticeKind::Progress && n.key == format!("{}:job", tool.name)),
+                .any(|n| matches!(n, Notice::Progress { key, .. }
+                    if key == &format!("{}:job", tool.name))),
             "`ui.progress` 该推进 sink：{notices:?}"
         );
         drop(notices);
@@ -1308,7 +1309,8 @@ mod tests {
         assert!(
             tabs.iter()
                 .any(|m| matches!(m, crate::ui::UiMsg::Status { key, text }
-                if key == &format!("{}:mode", tool.name) && text == "fast")),
+                if key == &format!("{}:mode", tool.name)
+                    && text.as_deref() == Some("fast"))),
             "`ui.status` 该走 ui 这条出口：{} 条消息",
             tabs.len()
         );
@@ -1378,20 +1380,17 @@ mod tests {
             return;
         };
 
-        // 抓 guest 推过来的 UI 通知（状态栏 / 进度 / notify 都走这条 sink）。
+        // **一个**出口：叙事帧与结构化消息都进这里（这里只收集，不画）。
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Notice>>> = Default::default();
         let sink = seen.clone();
-        let _guard = crate::ui::install_notice(move |n| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(n);
-            true
-        });
-
-        // 第二条出口：扩展的 tab 面板消息（结构化，见 `ui`）。
         let tabs: std::sync::Arc<std::sync::Mutex<Vec<crate::ui::UiMsg>>> = Default::default();
         let tab_sink = tabs.clone();
-        let _ui_guard = crate::ui::install(move |msg| {
+        let _guard = crate::ui::install(move |msg| {
+            if let UiMsg::Notice(notice) = msg {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
+                return;
+            }
             tab_sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
-            true
         });
 
         // 直接调 `invoke`（不经 registry）：这条用例验的是 **deadline**，与 manifest 那一层无关，
@@ -1443,7 +1442,6 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 let _ = reply.send(crate::ui::AskAnswer::Value("true".to_string()));
             }
-            true
         });
 
         // 同样绕过 registry：只要 1 秒预算（manifest 里的 `timeout_seconds` 不是这条用例的对象）。
@@ -1502,7 +1500,6 @@ mod tests {
                 let ok = *sink_answer.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = reply.send(crate::ui::AskAnswer::Value(ok.to_string()));
             }
-            true
         });
 
         let tool = load_one(Path::new(&guest));

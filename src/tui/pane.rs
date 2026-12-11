@@ -36,12 +36,12 @@ pub enum Cell {
     User(String),
     /// **外部推来的一行**（扩展 `ui.tab-line`）：原样画，不走 markdown、不解释。
     ///
-    /// `style`：0 plain / 1 dim / 2 accent / 3 warn / 4 error（WIT 契约里的那五档）。
+    /// `style` 就是 [`crate::ui::TabStyle`]（跨 wasm 边界收 `u8`，进来时已转好）。
     /// 折行、滚动、拖选复制与其它 cell **完全同待遇** —— 它就是“tab 里的一行文本”，
     /// 不再为扩展单独一套渲染。
     Plain {
         text: String,
-        style: u8,
+        style: crate::ui::TabStyle,
     },
     /// 助手正文（markdown 渲染；渲染缓存在 `Pane` 里按 cell 下标存，不在 cell 里）
     Assistant {
@@ -473,10 +473,10 @@ impl CellBlock {
             Cell::Plain { text, style } => {
                 // **原样**：无装饰、不解析 —— 扩展给的就是“这一行长这样”。
                 let style = match style {
-                    1 => palette.style_muted(),
-                    2 => palette.style_emphasis(true),
-                    3 | 4 => palette.style_error(),
-                    _ => Style::default(),
+                    crate::ui::TabStyle::Dim => palette.style_muted(),
+                    crate::ui::TabStyle::Accent => palette.style_emphasis(true),
+                    crate::ui::TabStyle::Warn | crate::ui::TabStyle::Error => palette.style_error(),
+                    crate::ui::TabStyle::Plain => Style::default(),
                 };
                 // 空的行也要占一行（扩展可能拿它当间隔）
                 if text.is_empty() {
@@ -713,7 +713,7 @@ fn cell_key(cell: &Cell) -> u64 {
         Cell::User(t) | Cell::Notice(t) | Cell::Error(t) | Cell::Clock(t) => text_sig(t, &mut h),
         Cell::Plain { text, style } => {
             text_sig(text, &mut h);
-            style.hash(&mut h);
+            (*style as u8).hash(&mut h);
         }
         Cell::Retry { text, .. } => text_sig(text, &mut h),
         Cell::Assistant { text } => text_sig(text, &mut h),
