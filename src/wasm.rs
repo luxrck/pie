@@ -362,30 +362,32 @@ impl Ctx {
                 "tab label 只能是 1~2 个字符（状态栏放不下），收到 {label:?}"
             ));
         }
-        crate::ui::send(crate::ui::UiMsg::TabOpen {
+        crate::ui::send(crate::ui::UiMsg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
-            label,
+            op: crate::ui::TabOp::Open { label },
         });
         Ok(())
     }
 
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
-        crate::ui::send(crate::ui::UiMsg::TabPush {
+        crate::ui::send(crate::ui::UiMsg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
-            lines,
+            op: crate::ui::TabOp::Push { lines },
         });
         Ok(())
     }
 
     fn tab_focus_inner(&mut self, id: String) {
-        crate::ui::send(crate::ui::UiMsg::TabFocus {
+        crate::ui::send(crate::ui::UiMsg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
+            op: crate::ui::TabOp::Focus,
         });
     }
 
     fn tab_close_inner(&mut self, id: String) {
-        crate::ui::send(crate::ui::UiMsg::TabClose {
+        crate::ui::send(crate::ui::UiMsg::Tab {
             key: crate::ui::tab_key(&self.name, &id),
+            op: crate::ui::TabOp::Close,
         });
     }
 
@@ -1118,7 +1120,7 @@ impl WasmTool {
 #[cfg(test)]
 mod tests {
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
-    use crate::ui::{Notice, UiMsg};
+    use crate::ui::{Notice, TabOp, UiMsg};
     use crate::wasm::WasmTool;
     use std::path::Path;
 
@@ -1293,16 +1295,18 @@ mod tests {
         let tabs = tabs.lock().unwrap_or_else(|e| e.into_inner());
         let tab_key = format!("{}:board", tool.name);
         assert!(
-            tabs.iter()
-                .any(|m| matches!(m, crate::ui::UiMsg::TabOpen { key, label }
-                if key == &tab_key && label == "B")),
+            tabs.iter().any(
+                |m| matches!(m, crate::ui::UiMsg::Tab { key, op: TabOp::Open { label } }
+                if key == &tab_key && label == "B")
+            ),
             "`ui.tab-open` 该推进 sink：{} 条消息",
             tabs.len()
         );
         assert!(
-            tabs.iter()
-                .any(|m| matches!(m, crate::ui::UiMsg::TabPush { key, lines }
-                if key == &tab_key && lines.len() == 1 && lines[0].text.contains("扩展面板"))),
+            tabs.iter().any(
+                |m| matches!(m, crate::ui::UiMsg::Tab { key, op: TabOp::Push { lines } }
+                if key == &tab_key && lines.len() == 1 && lines[0].text.contains("扩展面板"))
+            ),
             "`ui.tab-push` 该把行推过来：{} 条消息",
             tabs.len()
         );

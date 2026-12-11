@@ -2361,33 +2361,32 @@ impl App {
     /// **只改缓存**：真正排版在 `render` 里做（App 每帧从自己这份缓存画，永不回调 guest）。
     /// 唯一的例外是 `Ask`：它要等用户回答，所以进**模态队列**（一次只显示一个）。
     fn on_ui(&mut self, msg: crate::ui::UiMsg) {
-        use crate::ui::UiMsg;
+        use crate::ui::{TabOp, UiMsg};
         match msg {
-            UiMsg::TabOpen { key, label } => {
-                match self.tabs.get_mut(&key) {
-                    // 已存在：只换 label（内容等 `TabPush`）
+            UiMsg::Tab { key, op } => match op {
+                crate::ui::TabOp::Open { label } => match self.tabs.get_mut(&key) {
+                    // 已存在：只换 label（内容等 `Push`）
                     Some(tab) => tab.set_label(label),
                     None => self.tabs.open(key, TabView::pushed(label, Vec::new())),
-                }
-            }
-            UiMsg::TabPush { key, lines } => {
-                match self.tabs.get_mut(&key) {
-                    // 已存在：整份替换（`TabPush` 的语义；跟文件的 tab 不吃 push）
+                },
+                crate::ui::TabOp::Push { lines } => match self.tabs.get_mut(&key) {
+                    // 已存在：整份替换（`Push` 的语义；跟文件的 tab 不吃 push）
                     Some(tab) => tab.push_lines(lines),
-                    // 没先 open 就 push：按文件名（`<扩展名>:<id>` 的主干）兜底建一个
+                    // 没先 open 就 push：按 key 的主干（`<owner>/<id>` 的 id）兜底建一个
                     None => {
-                        let label: String = key.rsplit(':').next().unwrap_or("?").to_string();
+                        let label: String =
+                            key.rsplit(['/', ':']).next().unwrap_or("?").to_string();
                         self.tabs.open(key, TabView::pushed(label, lines));
                     }
+                },
+                crate::ui::TabOp::Focus => self.show_tab(&key),
+                crate::ui::TabOp::Close => {
+                    self.tabs.close(&key);
+                    if self.tabs.active_key().is_none() {
+                        self.show_chat();
+                    }
                 }
-            }
-            UiMsg::TabFocus { key } => self.show_tab(&key),
-            UiMsg::TabClose { key } => {
-                self.tabs.close(&key);
-                if self.tabs.active_key().is_none() {
-                    self.show_chat();
-                }
-            }
+            },
             UiMsg::Status { key, text } => match text {
                 None => {
                     self.status_extra.remove(&key);
@@ -3628,25 +3627,29 @@ mod tests {
     /// 这里直接喂 `on_ui`，钉的是 App 侧的缓存 / 切换 / 渲染 / Esc 语义。
     #[test]
     fn ext_tab_push_switch_render_and_escape() {
-        use crate::ui::{TabLine, UiMsg};
+        use crate::ui::{TabLine, TabOp, UiMsg};
 
         let mut app = test_app();
-        app.on_ui(UiMsg::TabOpen {
+        app.on_ui(UiMsg::Tab {
             key: "board/B".to_string(),
-            label: "B".to_string(),
+            op: TabOp::Open {
+                label: "B".to_string(),
+            },
         });
-        app.on_ui(UiMsg::TabPush {
+        app.on_ui(UiMsg::Tab {
             key: "board/B".to_string(),
-            lines: vec![
-                TabLine {
-                    text: "扩展面板第一行".to_string(),
-                    style: crate::ui::TabStyle::Accent,
-                },
-                TabLine {
-                    text: "第二行".to_string(),
-                    style: crate::ui::TabStyle::Plain,
-                },
-            ],
+            op: TabOp::Push {
+                lines: vec![
+                    TabLine {
+                        text: "扩展面板第一行".to_string(),
+                        style: crate::ui::TabStyle::Accent,
+                    },
+                    TabLine {
+                        text: "第二行".to_string(),
+                        style: crate::ui::TabStyle::Plain,
+                    },
+                ],
+            },
         });
 
         // `/tab` 按最后一段也能切（用户不用记住 owner/ 前缀）
@@ -3670,17 +3673,20 @@ mod tests {
     /// `TabClose` 关掉的正好是当前那个 → 也回对话（别停在一个不存在的 tab 上）。
     #[test]
     fn closing_the_active_ext_tab_falls_back_to_chat() {
-        use crate::ui::UiMsg;
+        use crate::ui::{TabOp, UiMsg};
 
         let mut app = test_app();
-        app.on_ui(UiMsg::TabOpen {
+        app.on_ui(UiMsg::Tab {
             key: "x/X".to_string(),
-            label: "X".to_string(),
+            op: TabOp::Open {
+                label: "X".to_string(),
+            },
         });
         app.switch_tab("X");
         assert!(app.tabs.active_key().is_some());
-        app.on_ui(UiMsg::TabClose {
+        app.on_ui(UiMsg::Tab {
             key: "x/X".to_string(),
+            op: TabOp::Close,
         });
         assert!(app.tabs.active_key().is_none());
         assert!(app.tabs.is_empty());
@@ -6230,7 +6236,7 @@ mod tests {
     /// 以前它是另一套（`LinesTab`）：长行截断、不能滚、不能拖选。
     #[test]
     fn an_extension_tab_gets_the_same_body_as_the_main_view() {
-        use crate::ui::{TabLine, UiMsg};
+        use crate::ui::{TabLine, TabOp, UiMsg};
 
         let mut app = test_app();
         let long = "长".repeat(200); // 远超 80 列：走“按宽度折行”那条路
@@ -6245,13 +6251,13 @@ mod tests {
             style: crate::ui::TabStyle::Accent,
         });
 
-        app.on_ui(UiMsg::TabOpen {
+        app.on_ui(UiMsg::Tab {
             key: "board:B".into(),
-            label: "B".into(),
+            op: TabOp::Open { label: "B".into() },
         });
-        app.on_ui(UiMsg::TabPush {
+        app.on_ui(UiMsg::Tab {
             key: "board:B".into(),
-            lines,
+            op: TabOp::Push { lines },
         });
         app.command("tab board:B");
         assert_eq!(app.tabs.active_key(), Some("board:B"));
@@ -6280,12 +6286,14 @@ mod tests {
         );
 
         // `TabPush` 是**整份替换**
-        app.on_ui(UiMsg::TabPush {
+        app.on_ui(UiMsg::Tab {
             key: "board:B".into(),
-            lines: vec![TabLine {
-                text: "只剩一行".into(),
-                style: crate::ui::TabStyle::Dim,
-            }],
+            op: TabOp::Push {
+                lines: vec![TabLine {
+                    text: "只剩一行".into(),
+                    style: crate::ui::TabStyle::Dim,
+                }],
+            },
         });
         let mut app2 = app;
         let screen = squash(&app2.render_to_string(80, 20));
@@ -6301,7 +6309,7 @@ mod tests {
     /// 跟着文件的 tab **不吃** `ui.tab-push`（那会和孩子写的轨迹打架）。
     #[test]
     fn a_followed_agent_tab_ignores_pushes() {
-        use crate::ui::{TabLine, UiMsg};
+        use crate::ui::{TabLine, TabOp, UiMsg};
 
         let mut app = durable_app();
         let d = app.task_children.join("t-p");
@@ -6318,12 +6326,14 @@ mod tests {
         app.command("tab t-p");
         let key = app.tabs.active_key().unwrap().to_string();
         let before = app.tabs.get(&key).unwrap().body.cells.len();
-        app.on_ui(UiMsg::TabPush {
+        app.on_ui(UiMsg::Tab {
             key: key.clone(),
-            lines: vec![TabLine {
-                text: "外部想盖掉它".into(),
-                style: crate::ui::TabStyle::Plain,
-            }],
+            op: TabOp::Push {
+                lines: vec![TabLine {
+                    text: "外部想盖掉它".into(),
+                    style: crate::ui::TabStyle::Plain,
+                }],
+            },
         });
         assert_eq!(
             app.tabs.get(&key).unwrap().body.cells.len(),

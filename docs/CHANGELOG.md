@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`ui.rs` 再收一步：四个 `Tab*` 合成 `UiMsg::Tab { key, op }`）
+
+`TabOpen/TabPush/TabFocus/TabClose` 四个变体里 **`key` 每次都重复**，而且它们彼此互斥地描述
+“对某个 tab 做一件事”。收成：
+
+```rust
+UiMsg::Tab { key: String, op: TabOp }
+enum TabOp { Open { label }, Push { lines }, Focus, Close }
+```
+
+- `key` 只出现一次（它本来就总在）；
+- `UiMsg` 顶层从 7 个变体降到 4 个，每个是一个子域（`Tab` / `Status` / `Ask` / `Notice`）——
+  与 `Notice` 同一个形状，TUI 的外层 `match` 以后不必跟着 tab 操作的增减改；
+- 顺手修了 `Push` 兜底 label 的老 bug：它按 `:` 切（那是 status key 的分隔符），
+  tab key 是 `owner/id` → 兜底 label 一直拿到整串；现在 `rsplit(['/', ':'])`。
+
+验证：`cargo test --lib` 636 passed、`--features wasm` 646 passed；`cargo fmt --check` 干净。
+
 ## 2026-12-11（`ui.rs` 接口整理：一个出口、无非法状态、无魔法数字）
 
 拆完两个出口之后 `ui.rs` 的 API 有四处“能靠类型消掉的不一致”，一次收拾：

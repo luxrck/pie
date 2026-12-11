@@ -92,18 +92,13 @@ pub struct Ask {
     pub secret: bool,
 }
 
-/// 扩展发过来的一条 UI 消息。`key` 一律是 [`key`] 拼出来的 `"<扩展名>:<自己的 id>"`。
+/// 发给前端的一条 UI 消息（四个子域：tab / 状态段 / 提问 / 叙事帧）。
 ///
+/// tab 的 `key` 见 [`tab_key`]，状态段的见 [`status_key`]。
 /// 没有 `Clone` / `PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**。
 pub enum UiMsg {
-    /// 打开（或更新 label）一个 tab。
-    TabOpen { key: String, label: String },
-    /// 整份替换一个 tab 的内容。
-    TabPush { key: String, lines: Vec<TabLine> },
-    /// 切到那个 tab（可选；不调就等用户自己 `/tab`）。
-    TabFocus { key: String },
-    /// 关掉那个 tab。
-    TabClose { key: String },
+    /// 对某个扩展 tab 做一件事（`key` 见 [`tab_key`]）。
+    Tab { key: String, op: TabOp },
     /// 状态栏的具名段：`None` = 摘掉那一段。
     Status { key: String, text: Option<String> },
     /// 问用户一个问题：前端显示出来后，用户答完，答案从 `reply` 回给 [`ask`]。
@@ -111,6 +106,19 @@ pub enum UiMsg {
     /// **叙事帧**（进度 / 流式输出 / 重试）：高频、会就地刷新或被撤销，
     /// 所以它们和上面那些“结构化消息”共用一条出口、但有自己的一套形状（见 [`Notice`]）。
     Notice(Notice),
+}
+
+/// 对扩展 tab 的**一个动作**（`key` 在 [`UiMsg::Tab`] 那层，不在这里重复）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabOp {
+    /// 打开（或只更新 label，内容等 [`TabOp::Push`]）。
+    Open { label: String },
+    /// 整份替换内容。
+    Push { lines: Vec<TabLine> },
+    /// 切过去（可选；不调就等用户自己 `/tab`）。
+    Focus,
+    /// 关掉。
+    Close,
 }
 
 /// 扩展 tab 的 key：**`<owner>/<id>`**。
@@ -320,23 +328,31 @@ mod tests {
         });
 
         let board = tab_key("ext", "board");
-        assert!(send(UiMsg::TabOpen {
+        assert!(send(UiMsg::Tab {
             key: board.clone(),
-            label: "B".to_string(),
+            op: TabOp::Open {
+                label: "B".to_string()
+            },
         }));
-        assert!(send(UiMsg::TabClose { key: board.clone() }));
+        assert!(send(UiMsg::Tab {
+            key: board.clone(),
+            op: TabOp::Close,
+        }));
         {
             let got = got.lock().unwrap();
             assert_eq!(got.len(), 2, "两条都该到");
             assert!(matches!(
                 &got[0],
-                UiMsg::TabOpen { key, label } if *key == board && label == "B"
+                UiMsg::Tab { key, op: TabOp::Open { label } } if *key == board && label == "B"
             ));
         }
 
         drop(guard);
         assert!(
-            !send(UiMsg::TabClose { key: board }),
+            !send(UiMsg::Tab {
+                key: board,
+                op: TabOp::Close
+            }),
             "卸载之后不该再有人接"
         );
         assert_eq!(got.lock().unwrap().len(), 2);
