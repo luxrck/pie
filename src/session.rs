@@ -1055,7 +1055,9 @@ impl Session {
             session: format!("custom:{custom_type}"),
             name: None,
         });
-        self.push_message(msg);
+        // ⚠ 真相层已经写过 `CustomMessage` 了 → 这里**别再写一条 `Message`**，
+        // 否则 `-r` 时 `project()` 会把同一条注入投影成两遍。
+        self.push_message_inner(msg, false);
     }
 
     /// 追加一条 **assistant** 消息（纯文本、无 `tool_calls`）——给嵌入方补历史用。
@@ -1138,14 +1140,27 @@ impl Session {
     /// 所有写入口都走这里（user / assistant / tool 结果 / 取消与失败的收尾回执）：`message` 事件
     /// 因此与 `messages` 里那条**一一对应、同序** —— 消费者拿它就能重建对话，不必自己拼增量。
     fn push_message(&mut self, message: Message) {
+        self.push_message_inner(message, true);
+    }
+
+    /// [`push_message`] 的“**真相层已经写过一条 entry**”版本（`log = false`）。
+    ///
+    /// 只为 `inject_context` 存在：它先把注入写成 `Entry::CustomMessage`（那是这条消息的**唯一**
+    /// 真相，`project()` 会把它投影回一条 `synthetic` user 消息），再走这里补内存 / 事件。
+    /// 要是两条都写，`-r` 之后 `project()` 会把同一条注入投影成**两遍**（踩过）。
+    fn push_message_inner(&mut self, message: Message, log: bool) {
         let event = TurnEvent::Message {
             message: message.clone(),
         };
         // 真相层：一条消息 = 一条 entry（压缩以外的路径**只追加**）
-        let id = self.log_append(crate::entry::Entry::Message {
-            base: crate::entry::Base::new("", None),
-            message: message.clone(),
-        });
+        let id = if log {
+            self.log_append(crate::entry::Entry::Message {
+                base: crate::entry::Base::new("", None),
+                message: message.clone(),
+            })
+        } else {
+            None
+        };
         self.messages.push(message);
         self.ids.push(id);
         self.bus.send(Event::Turn(event), None);
@@ -4622,6 +4637,14 @@ mod tests {
                 .any(|m| m.content_text().contains("cargo test: 3 passed")),
             "重放要保住它"
         );
+        // **不能重复**：`inject_context` 若既写 `CustomMessage` 又写 `Message`，
+        // 载入时 `project()` 会把两条都投影成消息 → `-r` 后出现两遍。
+        let hits = loaded
+            .history()
+            .iter()
+            .filter(|m| m.content_text().contains("cargo test: 3 passed"))
+            .count();
+        assert_eq!(hits, 1, "注入的那条在 `-r` 之后该只有一条，实际 {hits} 条");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
