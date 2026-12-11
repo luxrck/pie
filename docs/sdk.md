@@ -471,7 +471,10 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   策略步（`then` 循环）也会逐轮打同一行的 `✓ … · N step(s)`；卡在策略里时看不到行（那一轮还没开始）。
 - **进度条不归库**（2026-12-11）：扇出时自己画（`indicatif` / `rich` / 手写 `\r`），
   想静音逐回合收尾行就挂 `log::suspend_progress()`（Python：`with pie.suspend_progress():`）
-  —— **别让两拨人抢 stderr 同一行**。库内唯一还画东西的是 `log::Live`（chat 那一行，feature `progress`）。
+  —— **别让两拨人抢 stderr 同一行**。
+- **库内不再有第三方 UI/终端依赖**（2026-12-11 删了 `log::Live` + `indicatif` + `progress` feature）：
+  chat 那一行现在是 `log::progress()` 自己刷的（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
+  要不要逐帧刷只看 `log::can_draw()`（TUI 装了 sink 或 stderr 是 tty；重定向就只留收尾行）。
 - **`tracing` 是库的日志出口**（targets：`pie::chat` / `pie::spawn` / `pie::llm`），库**不装 subscriber**；
   CLI 用 `PIE_LOG=pie::spawn=debug pie "…"`（TUI 形态不装）。写事件测试要用 `set_global_default`：
   thread-local 的 `set_default` 会被“callsite interest 已被别的用例缓存成 never”坑掉。

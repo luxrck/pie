@@ -2180,35 +2180,46 @@ async fn run_one(
     label: &str,
 ) -> Result<(String, usize, Vec<Message>)> {
     let len_before = session.messages.len();
+    // **要不要逐帧刷**只看这一处（`log::can_draw()`）：TUI 装了 sink → 帧走进度块；
+    // 非 TUI 但 stderr 是 tty → 帧走 `log::emit` 的 `\r\x1b[K` 就地刷新；
+    // 两者都不是（重定向到文件/管道）→ 一拍都不刷，只留收尾那一行。
+    let draw = crate::log::can_draw();
+    // 帧是 ticker / 事件回调从**别的线程**推的 → key 拿成自己的（原来 `Live` 内部自己拷一份）
+    let key = key.to_string();
     let state = Arc::new(Mutex::new(StepState::default()));
     state.lock().unwrap_or_else(|e| e.into_inner()).think();
     let first = state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .render(label);
-    let live = crate::log::Live::start(key, first);
+    if draw {
+        crate::log::progress(&key, Some(&first));
+    }
     let started = std::time::Instant::now();
-    // 思考秒数得自己刷：indicatif 只给"整轮计时"，而这一行只报"思考了多久"。
+    // 思考秒数 + spinner 帧得自己刷：这一行只报“这一段想了多久”，不是整轮计时。
     let ticker = {
-        let (st, l, lbl) = (state.clone(), live.clone(), label.to_string());
+        let (st, lbl, key) = (state.clone(), label.to_string(), key.clone());
         Ticker(tokio::spawn(async move {
             let mut every = tokio::time::interval(THOUGHT_TICK);
             loop {
                 every.tick().await;
                 let text = {
-                    let st = st.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
                     if st.thinking.is_none() {
                         continue;
                     }
+                    st.spin();
                     st.render(&lbl)
                 };
-                l.set(text);
+                if draw {
+                    crate::log::progress(&key, Some(&text));
+                }
             }
         }))
     };
     // 工具事件 → 状态区（订阅 drop 即退订，所以按轮建、跑完就撤）
     let subs = {
-        let (st, l, lbl) = (state.clone(), live.clone(), label.to_string());
+        let (st, lbl, sub_key) = (state.clone(), label.to_string(), key.clone());
         let call = session.on("tool_call", move |ev| {
             if let crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
                 name,
@@ -2224,11 +2235,13 @@ async fn run_one(
                     );
                     st.render(&lbl)
                 };
-                l.set(text);
+                if draw {
+                    crate::log::progress(&sub_key, Some(&text));
+                }
             }
             Ok(())
         });
-        let (st, l, lbl) = (state.clone(), live.clone(), label.to_string());
+        let (st, lbl, sub_key) = (state.clone(), label.to_string(), key.clone());
         let done = session.on("tool_result", move |ev| {
             if let crate::event::Event::Turn(crate::event::TurnEvent::ToolResult {
                 name,
@@ -2253,7 +2266,9 @@ async fn run_one(
                     st.think();
                     st.render(&lbl)
                 };
-                l.set(text);
+                if draw {
+                    crate::log::progress(&sub_key, Some(&text));
+                }
             }
             Ok(())
         });
@@ -2267,12 +2282,28 @@ async fn run_one(
     let (text, used) = match turned {
         Ok(v) => v,
         Err(e) => {
-            live.abandon();
+            // 当场把那行抹掉（不等收尾）：错误信息不该被半截进度行压着
+            if draw {
+                crate::log::progress(&key, None);
+            }
             return Err(e);
         }
     };
     let turn_secs = started.elapsed().as_secs_f64();
-    live.finish(format!("✓ {label} · {turn_secs:.1}s · {used} step(s)"));
+    let done_line = format!("✓ {label} · {turn_secs:.1}s · {used} step(s)");
+    if draw {
+        // 就地定格成收尾行（`\r\x1b[K…`）；TUI 里则是把那个进度块换成 `✓ …`
+        crate::log::progress(&key, Some(&done_line));
+        if !crate::log::has_ui() {
+            // 非 TUI 的 tty：手写那一行得换行收尾；TUI 的块自己留着（下一轮同 key 会更新它），
+            // 否则“✓ 3.4s · 11 step(s)”在 TUI 里一行都看不到
+            crate::log::progress(&key, None);
+        }
+    } else if crate::log::progress_suspended() {
+        // 有人在画进度（调用方自己挂的 `suspend_progress`）：一个字都不写，别把人家那行顶歪
+    } else {
+        crate::log::line(done_line);
+    }
     tracing::debug!(
         target: "pie::chat",
         steps = used,
@@ -2316,9 +2347,18 @@ struct StepState {
     thought: std::time::Duration,
     /// 最近一次工具：`• read(seeds.jsonl)` / `✓ read(seeds.jsonl)`
     tail: String,
+    /// spinner 转到了第几帧（每次 `spin()` +1，只有 ticker 调它）
+    ticked: usize,
 }
 
+/// spinner 的帧（只在“该逐帧刷”的形态用得上；非 tty 时根本看不到）
+const SPINNER: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+
 impl StepState {
+    /// 转一格 spinner（ticker 每 `THOUGHT_TICK` 调一次）。
+    fn spin(&mut self) {
+        self.ticked = self.ticked.wrapping_add(1);
+    }
     /// 开始一段思考（送请求 / 工具返回后模型又要想一想）
     fn think(&mut self) {
         self.thinking = Some(std::time::Instant::now());
@@ -2340,7 +2380,12 @@ impl StepState {
     }
 
     fn render(&self, label: &str) -> String {
-        format!("{label} {}", self.status_text())
+        // 帧字符 + 正文：只有 ticker 推的帧会转，工具事件那几帧停在当前格上
+        let tick = SPINNER
+            .chars()
+            .nth(self.ticked % SPINNER.chars().count())
+            .unwrap_or(' ');
+        format!("{tick} {label} {}", self.status_text())
     }
 
     fn status_text(&self) -> String {

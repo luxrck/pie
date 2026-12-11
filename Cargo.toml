@@ -24,11 +24,11 @@ path = "src/main.rs"
 required-features = ["cli", "tui"]
 
 [features]
-default = ["cli", "tui", "progress"]
+default = ["cli", "tui"]
 # CLI 参数解析（只有 bin 用；绑定不需要 → 不进依赖图）
 cli = ["dep:clap", "dep:tracing-subscriber"]
-# 进度条后端（`indicatif`）：非 tty 时自动退化成 hidden，不用调用方操心。
-progress = ["dep:indicatif"]
+# 注：曾有一个 `progress` feature（`indicatif` 的就地刷新进度条）。2026-12-11 删了 ——
+# 核心库现在一个第三方 UI 依赖都没有，`stderr` 上那行是 `log::emit` 里手写的 `\r\x1b[K`。
 # wasm 扩展执行器（`docs/wasm-extension.md`）。**暂不进 default**：执行器还在落地中，等 step 4/5
 # 验完再翻成默认开（否则每次 `cargo check` 都要编 cranelift）。
 # ⚠ 打开它 = 编译时间与 bin 体积明显上涨（wasmtime + cranelift，上百个 crate）。
@@ -74,8 +74,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 # 结构化日志：**必带**（没有 subscriber 时事件是空操作，代价≈0；库只发事件，装 subscriber 是应用的事）
 tracing = "0.1"
-# 进度条（chat 那条就地刷新的活行 `log::Live`）；不想要这个依赖就 --no-default-features --features cli,tui
-indicatif = { version = "0.18", optional = true }
 # 只给 bin 用：`PIE_LOG=pie::spawn=debug pie …` 时把 tracing 事件打到 stderr（库不装 subscriber）
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 serde_json = "1"

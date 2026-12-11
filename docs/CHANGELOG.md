@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（删 `log::Live` + `indicatif`：核心库不再碰终端）
+
+紧接上一笔：`Batch` 的 `ProgressBar` 删了之后，`log::Live` 就是最后一个 `indicatif` 消费者。
+而它干的事（“就地刷一行”）**`log::emit` 里早就手写好了**（`\r\x1b[K` + `open_line` 按 key 判 +
+告警先擦行）—— 两套实现。于是：
+
+- `run_one`（`Chat` 的一回合）不再建 `Live`：逐帧内容直接 `log::progress(key, Some(text))`，
+  要不要刷只看 **`log::can_draw()`**（TUI 装了 sink，或 stderr 是 tty；重定向就一拍不刷，
+  只留收尾行 `✓ … · 11 step(s)`）；
+- spinner 自己转：`StepState.ticked` + `Ticker` 每 150ms 推一帧（以前是 indicatif 的
+  `enable_steady_tick(120ms)`），帧字符 `⠋⠙⠹…`；
+- **`indicatif` 依赖 + `progress` feature 一起删**（绑定那侧 `features = ["progress"]` 也跟着删）；
+- `open_line()` 顺带记正文做**帧去重**（同一 key 同一字不重写；被告警擦掉后必须重画）；
+- TUI 行为不变：收尾那行仍然**留在进度块里**（`has_ui()` 决定发不发 `None`），
+  tty 上才靠 `ProgressDone` 换行 —— 不然 `✓ …` 在 TUI 里一行都看不到。
+
+验证：`cargo test --lib` **637 passed**（新增 `can_draw_is_the_single_criterion` / `frame_is_new`
+两个纯函数用例，替掉直接量 `Live.inner.quiet` 那个）；`pytest` 78 passed；真机验了三条路：
+重定向 stderr → 只有一行 `✓ 说句话 · 0.0s · 1 step(s)`；伪 tty（`script`）→
+`\r\x1b[K⠋ …` 逐帧 + 收尾定格；`pie "…"`（CLI 一次性）不变（它本来就不走 `run_one`）。
+
 ## 2026-12-11（删 `Batch` / `spawn` / 去重器：扇出归调用方）
 
 用户拍板：**“批的话是你用了批的语义（例如 tokio）再做呗，那和 Pie 也没啥关系了。”**
