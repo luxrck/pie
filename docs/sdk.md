@@ -473,20 +473,20 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 | **一行文本**（通知/诊断）| `tracing`，包装在 `crate::notice` | `notice::warn`（`pie::notice`，info）/ `notice::debug`（`pie::debug`，默认关） | 应用装的 subscriber 决定（CLI → stderr，TUI → 消息流，不装 → 什么都不出） |
 | **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` | tty 上就地刷一行，重定向一行一条，`stream` 丢掉 |
 
-- **进度**：`ui::progress(key, Some(text))` 就地刷新同一个块，`ui::progress(key, None)` = 这串结束
-  （TUI 撤块；tty 上换行收尾）。`Chat` 每轮**有前端时**推帧（`⠋ 把种子…: Thought for 3.4s` →
-  `✓ … · 11 step(s)`），key 每条链一个；策略步（`then` 循环）也逐轮打同一行。
-- **`Chat` 不往 stderr 写任何东西**（2026-12-11）：没有前端（重定向 / SDK）时连收尾行都不打 ——
-  轮次 / 耗时 / 步数在 `ChatOutcome` 里，要显示是调用方的事。`Chat` 是执行体，不是 UI。
-- **扇出时自己画条**（核心库不再有进度条）：想静音进度帧（重试行 / 子会话的就地刷新）就挂
-  `ui::suspend_progress()`（Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
+- **`Chat` 一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
+  轮次 / 耗时 / 步数在 `ChatOutcome`（`texts` / `steps`），要看“现在在干什么”就订阅事件
+  （`Session::on("tool_call" / "tool_result")` 或 `TurnEvent` 流，TUI 就是这么画消息流的）。
+  想给 CLI 加一行“正在干什么”，那是前端自己的事，不要塞回 `Chat`。
+- **叙事（进度 / 流式 / 重试）只由工具层发**：`exec` 的进度与 `stream`、`llm` 的重试帧
+  （`ui::progress` / `ui::stream` / `ui::retry`）—— 一律“有前端才画，没前端就按 tty 决定画不画”。
+- **扇出时自己画条**（核心库不再有进度条）：想静音这些帧就挂 `ui::suspend_progress()`
+  （Python：`with pie.suspend_progress():`）—— **别让两拨人抢 stderr 同一行**。
 - **库内没有第三方 UI/终端依赖**（2026-12-11 删了 `Live` 那层 + `indicatif` + `progress` feature）：
-  有前端时那一行由 `ui::progress` 自己刷（`\r\x1b[K`，帧由 `Ticker` 每 150ms 推），
-  要不要逐帧刷只看 `ui::can_draw()`（TUI 装了 sink 或 stderr 是 tty）。
+  `ui::progress` 在 tty 上用 `ui.rs` 里手写的 `\r\x1b[K` 就地刷新（重定向时一行一条）。
 - **库只发事件，装 subscriber 是应用的事**：CLI 里 `main::init_tracing` 默认只放 `pie::notice`
   并只输出正文；`PIE_LOG=pie::spawn=debug pie "…"` 换成带 target/级别的调试形态（通知那句
   仍然保留，由 `notice::env_filter_spec` 拼）。TUI 自己装一个只接 `pie::notice` 的 layer。
-  Python 绑定在模块初始化时装同款，所以 `[retry] …` / `✓ …` 看得到。
+  Python 绑定在模块初始化时装同款，所以 `notice::warn` 那类句子看得到（`Chat` 自己已经不发任何东西）。
   写事件测试走 `crate::test_trace`（全局 subscriber 一个进程只能装一次；thread-local 的
   `set_default` 会被“callsite interest 已被缓存成 never”坑掉）。
 

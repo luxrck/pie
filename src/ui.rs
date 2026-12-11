@@ -339,26 +339,6 @@ impl Drop for Suspend {
     }
 }
 
-/// 有没有界面在接事件（TUI 装了 sink）。
-///
-/// 两个用处：`can_draw()` 的一半；“收尾时那块留着还是换行”也靠它
-/// （TUI 里进度块由它自己管，非 TUI 的 tty 上手写完得换行）。
-pub(crate) fn has_ui() -> bool {
-    notice_lock().is_some()
-}
-
-/// 现在该不该往终端/界面**逐帧**刷一行（`chat` 那行的思考计时 / 工具名）。
-///
-/// 两个条件满足一个就行：
-/// - **TUI 装了 sink** → 帧走进度块，绝不自己碰 stderr；
-/// - **非 TUI 但 stderr 是 tty** → 帧走 [`write_stderr`] 里那套 `\r\x1b[K` 就地刷新。
-///
-/// 两个都不满足（重定向到文件/管道）→ **不逐帧**，只留收尾那一行（否则 150ms 一帧就是刷屏）。
-/// 调用方拿它当唯一判据，别再自己 `is_terminal()` / 自己也画一套。
-pub(crate) fn can_draw() -> bool {
-    has_ui() || stderr_is_tty()
-}
-
 // ================================================================ 四、非 TUI 那一半渲染
 
 /// stderr 是不是 tty —— 决定能不能“就地刷新一行”。
@@ -643,13 +623,6 @@ mod tests {
         let _s = suspend_progress();
         // 静默的是“进 stderr 的那条路”；这里只断言计数确实抬起来了（行为由 emit 早退保证）
         assert!(suspended().load(Ordering::Relaxed) >= 1);
-    }
-
-    /// `can_draw()` 是“要不要逐帧刷”的**唯一判据**：TUI 装了 sink 或 stderr 是 tty。
-    #[test]
-    fn can_draw_is_the_single_criterion() {
-        // 测试进程一般没装 sink；结果只取决于 stderr 是不是 tty（两种都不该 panic）
-        assert_eq!(can_draw(), has_ui() || stderr_is_tty());
     }
 
     // ---------------------------------------------------------------- 非 TUI 渲染

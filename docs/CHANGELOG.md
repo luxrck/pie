@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-11（`Chat` 一行 UI 都不写：删掉 `run_one` 的进度行 / spinner / 工具状态区）
+
+上一笔只删了“没前端时的收尾行”，但 `run_one` 里还留着整套**逐帧进度**：`StepState`（spinner 帧 +
+`Thought for 3.4s` + `• bash(ls)`）、每 150ms 的 `Ticker`、为它挂的两条 `tool_call`/`tool_result`
+订阅，以及 `ui::can_draw()` / `ui::has_ui()` / `ui::progress` 的推帧与定格。**`Chat` 是执行体**，
+没有立场决定屏幕上画什么 —— 全删。
+
+- `run_one` 现在就是「`inner.turn(..)` + 计时 + `tracing::debug!("回合完成")`」，参数里也去掉了
+  `key` / `label`（`Chat::run` 不再生成 `chat-N` 这个进度 key，`preview(&messages_label(..))` 一起删）；
+- 连根拔掉：`StepState` / `Ticker` / `SPINNER` / `THOUGHT_TICK` / `STATUS_PREVIEW` /
+  `PROGRESS_PREVIEW` / `preview()` / `messages_label()`，以及 `ui::can_draw` / `ui::has_ui`
+  （消费者只有 `Chat` 一个，一并删）。
+- `src/pie.rs` 里再无 `crate::ui::`（只剩 `fork`/`build_child` 的真告警 `notice::warn`）。
+
+⚠ **TUI 会少一块**：以前回合跑着时消息流上方有 `⠋ 把种子扩充成场景…: • read(seeds.jsonl)` 那块
+就地刷新的进度。现在没有 —— TUI 想要就自己从 `TurnEvent`（它本来就在收）里推一块，那是前端的事。
+
+验证：`cargo test --lib` **638 passed**（`can_draw_is_the_single_criterion` 随函数删）；
+`cargo fmt --check`、`--features wasm` 干净；绑定 `pytest` 78 passed（`test_chat_writes_nothing_to_stderr`
+仍然绿）；真机：SDK 非 tty → stderr **0 字节**，伪 tty → **也是 0 字节**（连就地刷新的那行都没了）。
+
 ## 2026-12-11（`Chat` 不再往 stderr 写收尾行：执行体不是 UI）
 
 `Chat`（`run_one` + `Chat::run`）以前会在**没有前端**时往 stderr 打两行：每回合的

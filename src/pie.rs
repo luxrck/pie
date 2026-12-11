@@ -1319,17 +1319,10 @@ impl<'a> Chat<'a> {
 
     /// 真跑（`run()` 与 `.await` 等价）。
     pub async fn run(self) -> Result<ChatOutcome> {
-        // 一条链一个进度 key：同一个 key 的 `progress` 会**就地刷新一行**。
-        let key = format!("chat-{}", {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        });
-        let out = self.run_with(&key).await;
-        // 链尾也**不打那一行**：`Chat` 只返回 `ChatOutcome` / `Err`，要显示怎么显示是调用方的事。
-        out
+        self.run_with().await
     }
 
-    async fn run_with(mut self, key: &str) -> Result<ChatOutcome> {
+    async fn run_with(mut self) -> Result<ChatOutcome> {
         if let Some(e) = self.invalid.take() {
             return Err(Error::Args(e));
         }
@@ -1390,17 +1383,8 @@ impl<'a> Chat<'a> {
                     if max_turns.is_some_and(|m| texts.len() >= m) {
                         break 'stages;
                     }
-                    let label = preview(&messages_label(&messages), PROGRESS_PREVIEW);
-                    let (text, used, delta) = run_one(
-                        &pie.inner,
-                        lease.session(),
-                        messages,
-                        max_steps,
-                        parallel,
-                        key,
-                        &label,
-                    )
-                    .await?;
+                    let (text, used, delta) =
+                        run_one(&pie.inner, lease.session(), messages, max_steps, parallel).await?;
                     steps += used;
                     last = text.clone();
                     texts.push(text);
@@ -1435,15 +1419,12 @@ impl<'a> Chat<'a> {
                         let Some(input) = f(pie.clone(), round).await else {
                             break; // 这一段跑完了 → 下一步
                         };
-                        let label = preview(&input, PROGRESS_PREVIEW);
                         let (text, used, delta) = run_one(
                             inner,
                             lease.session(),
                             vec![Message::user(input)],
                             max_steps,
                             parallel,
-                            key,
-                            &label,
                         )
                         .await?;
                         steps += used;
@@ -2068,21 +2049,6 @@ fn parse_choice(text: &str, len: usize) -> Option<usize> {
         .map(|n| n - 1)
 }
 
-/// 一批消息 → 进度行上的标签（取最后一条 user 的正文首行）。
-fn messages_label(messages: &[Message]) -> String {
-    messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(Message::content_text)
-        .unwrap_or_else(|| {
-            messages
-                .first()
-                .map(Message::content_text)
-                .unwrap_or_default()
-        })
-}
-
 /// **消息列表的合法性**（与 OpenAI 兼容端的校验同口径，2026-11-29 实测）：
 ///
 /// 1. 非空；
@@ -2163,9 +2129,11 @@ pub(crate) fn tree_root(mut dir: &std::path::Path) -> &std::path::Path {
     dir
 }
 
-/// 跑**一个回合**（含进度行与工具事件的状态区），返回 `(答复, 调用次数, 本轮新增的消息)`。
+/// 跑**一个回合**，返回 `(答复, 调用次数, 本轮新增的消息)`。
 ///
-/// `Chat` 的两种步骤（`Send` / `Next`）共用它 —— 回合内的循环在 `Session::aturn_messages`。
+/// ⚠ **一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
+/// `Chat` 是执行体。要看“现在在干什么”就订阅事件：`Session::on("tool_call" / "tool_result")`
+/// 或者 `TurnEvent` 流（TUI 就是这么画消息流的），进度条同理由前端自己维护。
 #[allow(clippy::too_many_arguments)]
 async fn run_one(
     inner: &Inner,
@@ -2173,132 +2141,13 @@ async fn run_one(
     messages: Vec<Message>,
     max_steps: Option<usize>,
     parallel_tools: Option<bool>,
-    key: &str,
-    label: &str,
 ) -> Result<(String, usize, Vec<Message>)> {
     let len_before = session.messages.len();
-    // **要不要逐帧刷**只看这一处（`ui::can_draw()`）：TUI 装了 sink → 帧走进度块；
-    // 非 TUI 但 stderr 是 tty → 帧走 `ui` 的 `\r\x1b[K` 就地刷新；
-    // 两者都不是（重定向到文件/管道）→ 一拍都不刷，只留收尾那一行。
-    let draw = crate::ui::can_draw();
-    // 帧是 ticker / 事件回调从**别的线程**推的 → key 拿成自己的（原来 `Live` 内部自己拷一份）
-    let key = key.to_string();
-    let state = Arc::new(Mutex::new(StepState::default()));
-    state.lock().unwrap_or_else(|e| e.into_inner()).think();
-    let first = state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .render(label);
-    if draw {
-        crate::ui::progress(&key, Some(&first));
-    }
     let started = std::time::Instant::now();
-    // 思考秒数 + spinner 帧得自己刷：这一行只报“这一段想了多久”，不是整轮计时。
-    let ticker = {
-        let (st, lbl, key) = (state.clone(), label.to_string(), key.clone());
-        Ticker(tokio::spawn(async move {
-            let mut every = tokio::time::interval(THOUGHT_TICK);
-            loop {
-                every.tick().await;
-                let text = {
-                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.thinking.is_none() {
-                        continue;
-                    }
-                    st.spin();
-                    st.render(&lbl)
-                };
-                if draw {
-                    crate::ui::progress(&key, Some(&text));
-                }
-            }
-        }))
-    };
-    // 工具事件 → 状态区（订阅 drop 即退订，所以按轮建、跑完就撤）
-    let subs = {
-        let (st, lbl, sub_key) = (state.clone(), label.to_string(), key.clone());
-        let call = session.on("tool_call", move |ev| {
-            if let crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
-                name,
-                arguments,
-            }) = ev
-            {
-                let text = {
-                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
-                    st.settle();
-                    st.tail = format!(
-                        "• {name}({})",
-                        preview(&crate::tools::tool_summary(arguments), STATUS_PREVIEW)
-                    );
-                    st.render(&lbl)
-                };
-                if draw {
-                    crate::ui::progress(&sub_key, Some(&text));
-                }
-            }
-            Ok(())
-        });
-        let (st, lbl, sub_key) = (state.clone(), label.to_string(), key.clone());
-        let done = session.on("tool_result", move |ev| {
-            if let crate::event::Event::Turn(crate::event::TurnEvent::ToolResult {
-                name,
-                arguments,
-                status,
-                ..
-            }) = ev
-            {
-                let text = {
-                    let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
-                    st.settle();
-                    st.tail = format!(
-                        "{} {name}({})",
-                        match status {
-                            crate::tools::Status::Success => "✓",
-                            crate::tools::Status::Cancelled => "⏹",
-                            crate::tools::Status::Timeout { .. } => "⏱",
-                            crate::tools::Status::Failed => "✗",
-                        },
-                        preview(&crate::tools::tool_summary(arguments), STATUS_PREVIEW)
-                    );
-                    st.think();
-                    st.render(&lbl)
-                };
-                if draw {
-                    crate::ui::progress(&sub_key, Some(&text));
-                }
-            }
-            Ok(())
-        });
-        (call, done)
-    };
-    let turned = inner
+    let (text, used) = inner
         .turn(session, messages, max_steps, parallel_tools, None)
-        .await;
-    drop(subs);
-    drop(ticker);
-    let (text, used) = match turned {
-        Ok(v) => v,
-        Err(e) => {
-            // 当场把那行抹掉（不等收尾）：错误信息不该被半截进度行压着
-            if draw {
-                crate::ui::progress(&key, None);
-            }
-            return Err(e);
-        }
-    };
+        .await?;
     let turn_secs = started.elapsed().as_secs_f64();
-    if draw {
-        // 就地定格成收尾行（`\r\x1b[K…`）；TUI 里则是把那个进度块换成 `✓ …`
-        let done_line = format!("✓ {label} · {turn_secs:.1}s · {used} step(s)");
-        crate::ui::progress(&key, Some(&done_line));
-        if !crate::ui::has_ui() {
-            // 非 TUI 的 tty：手写那一行得换行收尾；TUI 的块自己留着（下一轮同 key 会更新它），
-            // 否则“✓ 3.4s · 11 step(s)”在 TUI 里一行都看不到
-            crate::ui::progress(&key, None);
-        }
-    }
-    // 没有前端（重定向 / SDK）就**什么都不写**：`Chat` 是执行体，不是 UI ——
-    // 轮次/耗时/步数在返回值里（`ChatOutcome`），要显示是调用方的事。
     tracing::debug!(
         target: "pie::chat",
         steps = used,
@@ -2312,111 +2161,6 @@ async fn run_one(
         .map(|s| s.to_vec())
         .unwrap_or_default();
     Ok((text, used, delta))
-}
-
-/// 进度行里预览多长（字符数，超了截断加 `…`）。
-///
-/// 这行还要放状态（`Thought for 3.4s` / `• read(seeds.jsonl)`），80 列终端下
-/// 标签占 24 字刚好：再长就会被终端折行、把“一行刷新”的样子毁掉。
-const PROGRESS_PREVIEW: usize = 24;
-
-/// 状态区里工具参数摘要的长度：`tool_summary` 最长 240 字（TUI 那边够用），
-/// 但这一行还得放下提示词，所以自己再截一刀（超了会被终端折行、把“一行刷新”毁掉）。
-const STATUS_PREVIEW: usize = 40;
-
-/// 思考计时的刷屏节奏（只用于“Thought for Xs”那个数字）。
-const THOUGHT_TICK: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// 一轮内画在 chat 那行上的状态：就两件事 —— 在想多久 / 最近一次工具。
-///
-/// 措辞对齐 TUI（lean 模式）：思考是 `Thought for 3.4s`，工具是 `{mark} name(args)`
-/// （`•` 在跑 / `✓` `✗` `⏹` `⏱` 是结局）。不报“这一轮跑了多久”——
-/// 那是轮末那一行的事。
-#[derive(Default)]
-struct StepState {
-    /// 正在思考的起点（`None` = 当前不在思考，而是在跑工具）
-    thinking: Option<std::time::Instant>,
-    /// **上一个 step** 的思考时长（那一次模型往返想了多久）——
-    /// 不是整轮的累计：一轮里有多个 step（工具调用前后各一次），把它们相加只会得到
-    /// 一个和任一次都不一样的大数字。
-    thought: std::time::Duration,
-    /// 最近一次工具：`• read(seeds.jsonl)` / `✓ read(seeds.jsonl)`
-    tail: String,
-    /// spinner 转到了第几帧（每次 `spin()` +1，只有 ticker 调它）
-    ticked: usize,
-}
-
-/// spinner 的帧（只在“该逐帧刷”的形态用得上；非 tty 时根本看不到）
-const SPINNER: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-
-impl StepState {
-    /// 转一格 spinner（ticker 每 `THOUGHT_TICK` 调一次）。
-    fn spin(&mut self) {
-        self.ticked = self.ticked.wrapping_add(1);
-    }
-    /// 开始一段思考（送请求 / 工具返回后模型又要想一想）
-    fn think(&mut self) {
-        self.thinking = Some(std::time::Instant::now());
-    }
-
-    /// 结算这一步的思考（**只记这一步**，不往上一轮里累加）
-    fn settle(&mut self) {
-        if let Some(at) = self.thinking.take() {
-            self.thought = at.elapsed();
-        }
-    }
-
-    /// 当前这一步的思考时长：还在想就是“到现在为止”，想完了就是那一段
-    fn thought_now(&self) -> std::time::Duration {
-        match self.thinking {
-            Some(at) => at.elapsed(),
-            None => self.thought,
-        }
-    }
-
-    fn render(&self, label: &str) -> String {
-        // 帧字符 + 正文：只有 ticker 推的帧会转，工具事件那几帧停在当前格上
-        let tick = SPINNER
-            .chars()
-            .nth(self.ticked % SPINNER.chars().count())
-            .unwrap_or(' ');
-        format!("{tick} {label} {}", self.status_text())
-    }
-
-    fn status_text(&self) -> String {
-        if self.thinking.is_some() {
-            return format!("• Thought for {:.1}s", self.thought_now().as_secs_f64());
-        }
-        if self.tail.is_empty() {
-            return format!("• Thought for {:.1}s", self.thought_now().as_secs_f64());
-        }
-        self.tail.clone()
-    }
-}
-
-/// 一轮结束就停的刷屏任务（`Drop` 即 abort：错误路径、取消也不会把它漏下）。
-struct Ticker(tokio::task::JoinHandle<()>);
-
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// 一段文字 → 一行预览（控制字符/空白压成一个空格）——进度行不能自己撑成多行。
-fn preview(text: &str, max: usize) -> String {
-    let flat = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if flat.chars().count() <= max {
-        return flat;
-    }
-    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
-    format!("{cut}…")
 }
 
 #[cfg(test)]
