@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（`bash` 也能实时输出：流式 key 从工具名换成 **call id**）
+
+以前只有 `exec` 有实时输出：`bash` 的 `collect()` 是 `read_to_end`，命令输出跑完才一次性出现。
+
+- `collect()` 改成**边读边推**（`Streamer`）：stdout/stderr 各一个，≥100ms 或 ≥8 KiB 发一次，
+  总量封顶 256 KiB（界面只留尾部 8 KiB，再发没人看得见），收尾 flush 不许丢最后一小段；
+- key 从**工具名**换成 **call id**（`Ctx.call_id` ← `tool_calls[].id`，`Session` 分发时填）：
+  同一批里两个 `bash` 并行时，名字根本分不开 —— 以前两条输出会挤进同一行。
+- 顺带把“结果配回哪一行”也改成按 id（`Cell::finish_tool`）：同一个坑，同名并行时结果会写到
+  另一条身上。`id` 为空或对不上（`!cmd` / 老会话 / `ToolInvoker`）才退回按名字配。
+- `TurnEvent::ToolCall` / `ToolResult` 各多一个 `id` 字段（事件线上形状变了；wasm 扩展的
+  `on_tool_call` 因此能拿到真的 id，以前一直传空串）。
+- `!cmd` 不推流：它的输出已经直接写到终端上，再推一份到消息流是重复；bin 工具也不推（它的
+  正文由自己的协议给，不是裸流）。
+
+验收：664 lib 全绿（新增 3 条：`Streamer` 的三道闸、`collect` 真跑一个 `sh` 边读边推且最终正文
+不丢、TUI 里两个同名 `bash` 的流式输出/结果各归各行）。
+
 ## 2026-12-13（展开正文的上限从 24 行抬到 200 行）
 
 `TOOL_BODY_LINES` 24 → **200**（`pane.rs`）。24 行看不下一次 `ls -l`，而截了又没有第二个出路。

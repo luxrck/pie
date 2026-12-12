@@ -2237,6 +2237,7 @@ impl Session {
         let mut denied: Vec<Option<String>> = Vec::with_capacity(calls.len());
         for call in calls {
             let event = Event::Turn(TurnEvent::ToolCall {
+                id: call.id.clone(),
                 name: call.function.name.clone(),
                 arguments: call.function.arguments.clone(),
             });
@@ -2297,8 +2298,10 @@ impl Session {
                             .with_session(view)
                             .with_actions(actions)
                             .with_tools(tools)
-                            // 工具名 → `ToolBody::fit` 的落盘前缀（`ctx.name`）
-                            .named(&call.function.name);
+                            // 工具名 → `ToolBody::fit` 的落盘前缀（`ctx.name`）；
+                            // call id → 流式输出的 key（同名并行时靠它区分哪一行）
+                            .named(&call.function.name)
+                            .with_call_id(&call.id);
                             let out = match registry.dispatch(&call.function.name, &args, ctx).await
                             {
                                 Ok(out) => out,
@@ -2326,6 +2329,7 @@ impl Session {
                 .unwrap_or_else(|| ToolOutput::text(CANCEL_TEXT).cancelled());
             bus.send(
                 Event::Turn(TurnEvent::ToolResult {
+                    id: calls[index].id.clone(),
                     name: calls[index].function.name.clone(),
                     text: finished.to_text().clone(),
                     arguments: calls[index].function.arguments.clone(),
@@ -6429,11 +6433,9 @@ mod tests {
             let s = session();
             // 只拦「命令里含 rm 」的 bash
             let _sub = s.on("tool_call", |ev| match ev {
-                Event::Turn(TurnEvent::ToolCall { name, arguments })
-                    if name == "bash" && arguments.contains("rm ") =>
-                {
-                    Err("检测到 rm".to_string())
-                }
+                Event::Turn(TurnEvent::ToolCall {
+                    name, arguments, ..
+                }) if name == "bash" && arguments.contains("rm ") => Err("检测到 rm".to_string()),
                 _ => Ok(()),
             });
             // 跑得起来就会创建 marker

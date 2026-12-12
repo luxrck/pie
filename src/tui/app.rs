@@ -964,10 +964,18 @@ impl App {
             TurnEvent::ReasoningDelta { .. } => self.on_reasoning_delta(),
             TurnEvent::ContentDelta { text } => self.on_content_delta(&text),
             TurnEvent::Answer { text } => self.on_answer(&text),
-            TurnEvent::ToolCall { name, arguments } => self.on_tool_call(name, arguments),
+            TurnEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            } => self.on_tool_call(id, name, arguments),
             TurnEvent::ToolResult {
-                name, text, status, ..
-            } => self.on_tool_result(&name, &text, status),
+                id,
+                name,
+                text,
+                status,
+                ..
+            } => self.on_tool_result(&id, &name, &text, status),
             // 完整消息：消息流是**增量拼**出来的（`ContentDelta` / `ToolCall` / `ToolResult`），
             // 不再消费这条 —— 否则同一段正文会显示两遍。
             TurnEvent::Message { .. } => {}
@@ -1002,7 +1010,7 @@ impl App {
     }
 
     /// 工具调用：先落一行 `•`（跑着），结果回来再由 `on_tool_result` 结算。
-    fn on_tool_call(&mut self, name: String, arguments: String) {
+    fn on_tool_call(&mut self, id: String, name: String, arguments: String) {
         self.settle_retry();
         self.settle_thought();
         self.activity = Activity::Tool {
@@ -1015,13 +1023,17 @@ impl App {
             body: None,
             manual: false,
             expanded: false,
+            id,
         });
     }
 
     /// 工具结果：结局是结构化的（`Status`）→ 直接映射成界面状态（不嗅文本）。
-    fn on_tool_result(&mut self, name: &str, text: &str, status: crate::tools::Status) {
+    ///
+    /// 按 **call id** 配回调用那一行（同名并行时只靠它）；id 对不上（`!cmd` / 老会话）
+    /// 才退回按名字配。
+    fn on_tool_result(&mut self, id: &str, name: &str, text: &str, status: crate::tools::Status) {
         let status = pane::tool_status_flagged(status);
-        Cell::finish_tool(&mut self.transcript.cells, name, status, text);
+        Cell::finish_tool(&mut self.transcript.cells, id, name, status, text);
         self.activity = Activity::Tool {
             since: Instant::now(),
         };
@@ -1045,7 +1057,7 @@ impl App {
                 "这条命令需要终端 → 换成 `!!{cmd}` 重跑（会交给终端，Esc 不再生效）"
             ));
         }
-        Cell::finish_tool(&mut self.transcript.cells, "bash", status, &body);
+        Cell::finish_tool(&mut self.transcript.cells, "", "bash", status, &body);
     }
 
     /// 整轮结束：收尾（对话框 / 忙状态 / 尾部空块 / 本地时刻）比结局本身更要紧，
@@ -1848,6 +1860,7 @@ impl App {
             body: None,
             manual: true,
             expanded: false,
+            id: String::new(),
         });
         self.busy = true;
         self.snapshot.busy = true;
@@ -1893,6 +1906,7 @@ impl App {
             body: None,
             manual: true,
             expanded: false,
+            id: String::new(),
         });
         self.busy = true;
         self.snapshot.busy = true;
@@ -1919,12 +1933,13 @@ impl App {
                 let status = if code == 0 { Status::Ok } else { Status::Fail };
                 Cell::finish_tool_with_meta(
                     &mut self.transcript.cells,
+                    "",
                     "bash",
                     status,
                     &format!("exit={code}"),
                 );
             }
-            Err(e) => Cell::finish_tool(&mut self.transcript.cells, "bash", Status::Fail, &e),
+            Err(e) => Cell::finish_tool(&mut self.transcript.cells, "", "bash", Status::Fail, &e),
         }
         self.needs_draw = true;
     }
@@ -2923,36 +2938,51 @@ impl App {
     }
 
     /// 这串进度结束了（`with_retry` 出口）：撤掉那个块 / 状态栏那格。
-    /// **流式输出**：把 `chunk` 追加到那条**正在跑**的工具行正文里（同 `finish_tool` 的匹配口径：
-    /// 从后往前找 `name == key` 且 `Running` 的那一行）。
+    /// **流式输出**：把 `chunk` 追加到**这次调用**那条工具行的正文里。
+    ///
+    /// `key` 是 **call id**（`tool_calls[].id`）—— 同一批里两个 `bash` 并行时，
+    /// 只有它能区分谁是谁（以前用工具名，两条输出会挤在同一行）。
+    /// 对不上 id 时退回按名字找最新那条 running 的（`!cmd` / 老会话的 key 就是名字）。
     ///
     /// - 没有在跑的那一行（已经结束 / 没建）→ **静默丢弃**：这不是告警，只是晚到的尾巴；
     /// - 只留尾部 `STREAM_TAIL` 字节：10 分钟的脚本能吐几十 MB，界面只需要“最新一段”
     ///   （全文由工具结束时的那份 body 负责，它自己会落盘/截断）。
     fn append_tool_stream(&mut self, key: &str, chunk: &str) {
         const STREAM_TAIL: usize = 8 * 1024;
-        for cell in self.transcript.cells.iter_mut().rev() {
-            if let Cell::Tool {
-                name,
-                status: Status::Running,
-                body,
-                ..
-            } = cell
-                && name == key
-            {
-                let text = body.get_or_insert_with(String::new);
-                text.push_str(chunk);
-                if text.len() > STREAM_TAIL {
-                    // 按字符边界砍（中文不能切坏）
-                    let cut = text.len() - STREAM_TAIL;
-                    let cut = (cut..text.len())
-                        .find(|i| text.is_char_boundary(*i))
-                        .unwrap_or(text.len());
-                    text.drain(..cut);
+        let running = |cell: &Cell| {
+            matches!(
+                cell,
+                Cell::Tool {
+                    status: Status::Running,
+                    ..
                 }
-                self.needs_draw = true;
-                return;
+            )
+        };
+        let hit = self
+            .transcript
+            .cells
+            .iter()
+            .rposition(|c| {
+                running(c) && matches!(c, Cell::Tool { id, .. } if !id.is_empty() && id == key)
+            })
+            .or_else(|| {
+                self.transcript.cells.iter().rposition(|c| {
+                    running(c) && matches!(c, Cell::Tool { name, .. } if name == key)
+                })
+            });
+        let Some(idx) = hit else { return };
+        if let Cell::Tool { body, .. } = &mut self.transcript.cells[idx] {
+            let text = body.get_or_insert_with(String::new);
+            text.push_str(chunk);
+            if text.len() > STREAM_TAIL {
+                // 按字符边界砍（中文不能切坏）
+                let cut = text.len() - STREAM_TAIL;
+                let cut = (cut..text.len())
+                    .find(|i| text.is_char_boundary(*i))
+                    .unwrap_or(text.len());
+                text.drain(..cut);
             }
+            self.needs_draw = true;
         }
     }
 
@@ -3285,7 +3315,8 @@ async fn exec_shell(cmd: &str, cancel: &Cancel) -> (Status, String) {
         Ok(child) => child,
         Err(e) => return (Status::Fail, format!("启动失败: {e}")),
     };
-    match crate::tools::collect(child, None, Some(cancel.clone())).await {
+    // `!cmd` 的输出已经直接写到终端上（不捕获），这里不需要再推一份到消息流
+    match crate::tools::collect(child, None, Some(cancel.clone()), None).await {
         Ok(crate::tools::Ended::Done {
             stdout,
             stderr,
@@ -4122,6 +4153,7 @@ mod tests {
             body: Some("fn main() {}".into()),
             manual: false,
             expanded: false,
+            id: String::new(),
         });
         let flat = squash(&app.render_to_string(80, 24));
         assert!(flat.contains("✓read(a.rs)"), "{flat}");
@@ -4453,6 +4485,7 @@ mod tests {
             body: Some("/tmp".into()),
             manual: false,
             expanded: false,
+            id: String::new(),
         });
         app.transcript.cells.push(Cell::Notice("粘贴成功".into()));
 
@@ -4898,6 +4931,7 @@ mod tests {
         let mut app = test_app();
         app.lean = false; // 简洁模式会隐藏**成功**工具行的正文，这条用例要看正文
         app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
             name: "exec".into(),
             arguments: "{}".into(),
         }));
@@ -4915,6 +4949,7 @@ mod tests {
 
         // 结算：完整结果替换流式那一段（不是叠加）
         app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
+            id: "c1".into(),
             name: "exec".into(),
             text: "最终结果".into(),
             arguments: "{}".into(),
@@ -4931,6 +4966,58 @@ mod tests {
         });
         let flat = squash(&app.render_to_string(60, 20));
         assert!(!flat.contains("late"), "晚到的尾巴该丢掉：{flat}");
+    }
+
+    /// 同一批里**两个同名工具**并行：流式输出与结果都按 **call id** 配回各自那行。
+    ///
+    /// 以前按名字配（“最新一个同名 running”）—— 两条 `bash` 的输出会挤在同一行，
+    /// 先完成的那条还会把另一条的结果写到自己身上。
+    #[test]
+    fn streams_and_results_match_by_call_id_not_name() {
+        let mut app = test_app();
+        app.lean = false; // 成功的正文要看得见，才能断言“配上没”
+        for id in ["c1", "c2"] {
+            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"sleep 1"}"#.into(),
+            }));
+        }
+        // 先推后一条的流，再推前一条：按 id 配的话，位置不会按到达顺序错乱
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "c2".into(),
+            chunk: "我是第二条\n".into(),
+        });
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "c1".into(),
+            chunk: "我是第一条\n".into(),
+        });
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(
+            flat.contains("我是第一条") && flat.contains("我是第二条"),
+            "{flat}"
+        );
+        assert!(
+            flat.find("我是第一条").unwrap() < flat.find("我是第二条").unwrap(),
+            "c1 的行在上面（按调用顺序）：{flat}"
+        );
+
+        // 结果也只落到 c1 那一行
+        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
+            id: "c1".into(),
+            name: "bash".into(),
+            text: "第一条跑完了".into(),
+            arguments: "{}".into(),
+            status: crate::tools::Status::Success,
+        }));
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("第一条跑完了"), "{flat}");
+        assert!(flat.contains("我是第二条"), "第二条还在跑：{flat}");
+        // 第二条的结果还没来 → 它不该被 c1 的正文顶掉
+        assert!(
+            !flat.contains("我是第一条"),
+            "c1 的流式内容已被结果替换：{flat}"
+        );
     }
 
     #[test]
@@ -5117,6 +5204,7 @@ mod tests {
             body: Some("a.rs\nb.rs".into()),
             manual: false,
             expanded: false,
+            id: String::new(),
         });
         let flat = squash(&app.render_to_string(60, 12));
         assert!(!flat.contains("a.rs"), "默认收起：{flat}");
@@ -5159,6 +5247,7 @@ mod tests {
                 ),
                 manual: false,
                 expanded: false,
+                id: String::new(),
             });
         }
         app.render_to_string(60, 10);
@@ -5207,6 +5296,7 @@ mod tests {
                 ),
                 manual: false,
                 expanded: false,
+                id: String::new(),
             });
         }
         let before = app.render_to_string(60, 10);
@@ -5774,6 +5864,7 @@ mod tests {
             body: Some(long_body),
             manual: false,
             expanded: false,
+            id: String::new(),
         });
         let screen = app.render_to_string(80, 60);
         let flat = squash(&screen);
@@ -7278,6 +7369,7 @@ mod tests {
                 text: "改文件".into(),
             },
             TurnEvent::ToolCall {
+                id: "c1".into(),
                 name: "edit".into(),
                 arguments: r#"{"path":"a.rs"}"#.into(),
             },

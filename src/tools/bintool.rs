@@ -239,7 +239,8 @@ async fn invoke(
     }
 
     // 超时 / 取消 / 杀进程组 / 三态保留已读输出：全在 `tools::collect` 一处。
-    let ended = crate::tools::collect(child, limit, ctx.cancel.clone())
+    // 动态工具的正文由它自己的协议给（不是裸流），这里不推实时输出
+    let ended = crate::tools::collect(child, limit, ctx.cancel.clone(), None)
         .await
         .map_err(|e| format!("等 {} 失败: {e}", path.display()))?;
 

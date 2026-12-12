@@ -258,15 +258,37 @@ pub fn foreground(cmd: &mut std::process::Command) {
 ///
 /// `timeout = None` 表示不限时；超时/取消走 `kill_group`（杀掉整个进程组），
 /// 然后先 `drop` 读取 future 再取缓冲区——否则「报错后才卡住」的那段输出会丢。
+///
+/// `stream = Some(key)` 时**边读边发**（`crate::ui::stream`）：TUI 那条工具行能实时看到输出；
+/// `None` = 不推（一次性模式 / 「只想要最后结果」的调用方）。
 pub async fn collect(
     mut child: tokio::process::Child,
     timeout: Option<std::time::Duration>,
     cancel: Option<crate::cancel::Cancel>,
+    stream: Option<&str>,
 ) -> std::io::Result<Ended> {
-    async fn read_all<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, buf: &mut Vec<u8>) {
+    // 读流 + 攒进 `buf` + 顺手节流推给界面。
+    //
+    // 节流三道闸（`Streamer`）：时间（≥100ms）、大小（≥8 KiB）、总量（≤256 KiB）。
+    // 为什么要限：一条 `yes` / 一个几 MB 的 dump 一帧能发上千个事件，而界面只留尾部 8 KiB
+    // —— 多发一个字节都是白花的 CPU 与队列内存。结尾 `flush` 保证“最后那点”不丢。
+    async fn read_all<R: tokio::io::AsyncRead + Unpin>(
+        reader: Option<R>,
+        buf: &mut Vec<u8>,
+        sink: &mut Streamer,
+    ) {
         let Some(mut reader) = reader else { return };
-        use tokio::io::AsyncReadExt;
-        let _ = reader.read_to_end(buf).await;
+        use tokio::io::AsyncReadExt as _;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    sink.push(&chunk[..n]);
+                }
+            }
+        }
     }
 
     let stdout = child.stdout.take();
@@ -276,12 +298,19 @@ pub async fn collect(
 
     let mut out = Vec::new();
     let mut err = Vec::new();
+    // stdout / stderr 各有自己的 `Streamer`（两个 reader 在 `join!` 里并发，共用 `&mut` 会
+    // 撞借用；加锁又要为一个纯同步的调用付锁钱）。推出去就是**各自到达的顺序**；
+    // 最终正文仍是“先 stdout 后 stderr”（那是两个 consumer，不必一致）。
+    let mut out_sink = Streamer::new(stream);
+    let mut err_sink = Streamer::new(stream);
     let mut reading = Box::pin(async {
         let (_, _, status) = tokio::join!(
-            read_all(stdout, &mut out),
-            read_all(stderr, &mut err),
+            read_all(stdout, &mut out, &mut out_sink),
+            read_all(stderr, &mut err, &mut err_sink),
             child.wait(),
         );
+        out_sink.finish();
+        err_sink.finish();
         status
     });
     let mut cancel_waiter = Box::pin(async {
@@ -345,6 +374,73 @@ pub async fn collect(
     })
 }
 
+/// 把读到的东西**边读边推**给界面（`crate::ui::stream`），带三道闸（见 [`collect`]）。
+///
+/// 不住在异步任务里：两个 reader 在同一个 `join!` 里共一个 `&mut`，不需要锁也不需要 channel。
+///
+/// 三道闸：时间（≥ 100ms）、大小（每次 ≤ 8 KiB）、总量（≤ 256 KiB）。为什么限：
+/// 一条 `yes` / 一个几 MB 的 dump 一帧能发上千个事件，而界面只留尾部 8 KiB —— 多发一个
+/// 字节都是白花的 CPU 与队列内存。收尾 `finish()` 保证“最后那点”不丢。
+struct Streamer {
+    /// `None` = 不推（一次性模式 / 不需要实时输出的调用方）
+    key: Option<String>,
+    /// 攒着还没发的（节流窗口内的字节）
+    pending: String,
+    /// 上次真的发出去的时刻
+    last: std::time::Instant,
+    /// 已经发出去的字节数（总量闸）
+    sent: usize,
+}
+
+impl Streamer {
+    const BATCH: usize = 8 * 1024;
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+    const TOTAL: usize = 256 * 1024;
+
+    fn new(key: Option<&str>) -> Self {
+        Self {
+            key: key.map(str::to_string),
+            pending: String::new(),
+            last: std::time::Instant::now(),
+            sent: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.key.is_none() || self.sent >= Self::TOTAL {
+            return;
+        }
+        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        if self.pending.len() >= Self::BATCH || self.last.elapsed() >= Self::EVERY {
+            self.flush();
+        }
+    }
+
+    /// 把攒下的发掉（单次 ≤ [`Self::BATCH`] 字节；总量到了就不再发）。
+    fn flush(&mut self) {
+        let Some(key) = self.key.clone() else { return };
+        while !self.pending.is_empty() && self.sent < Self::TOTAL {
+            let mut cut = self.pending.len().min(Self::BATCH);
+            while cut > 0 && !self.pending.is_char_boundary(cut) {
+                cut -= 1; // 中文不能切坏
+            }
+            if cut == 0 {
+                break; // 一个字符都比 BATCH 大（理论上不会）：留着下次
+            }
+            let rest = self.pending.split_off(cut);
+            let chunk = std::mem::replace(&mut self.pending, rest);
+            self.sent += chunk.len();
+            crate::ui::stream(&key, chunk);
+        }
+        self.last = std::time::Instant::now();
+    }
+
+    /// 收尾：最后那点不留着。
+    fn finish(&mut self) {
+        self.flush();
+    }
+}
+
 /// 取一段文本的**尾部** `n` 行（超时/取消时附在正文后面用）。
 pub fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -404,7 +500,10 @@ impl Tool for Bash {
         // 超时：参数 `timeout_seconds`（模型给的 / `[tools.bash]` 注入的默认值）> 缺省；
         // **显式 0 = 不限时**。`kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`]。
         let limit = effective_timeout(timeout_seconds, None);
-        let ended = match collect(child, limit, ctx.cancel.clone()).await {
+        // 实时把输出推给界面（`ui::stream`，key = 这次调用的 call id；没有 id 就退回工具名）。
+        // 一次性模式没人订阅 → `ui::stream` 自己丢掉，零渲染开销。
+        let key = ctx.stream_key().to_string();
+        let ended = match collect(child, limit, ctx.cancel.clone(), Some(&key)).await {
             Ok(ended) => ended,
             Err(e) => return err(format!("等待子进程失败: {e}")),
         };
@@ -464,5 +563,97 @@ impl Tool for Bash {
             attachments: Vec::new(),
             status,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 接住 `ui::stream` 发出来的东西（`(key, chunk)`）。
+    type Got = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    fn sink() -> (Got, crate::ui::Guard) {
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let copy = std::sync::Arc::clone(&got);
+        let guard = crate::ui::install(move |msg| {
+            if let crate::ui::Msg::Notice(crate::ui::Notice::Stream { key, chunk }) = msg {
+                copy.lock().unwrap().push((key, chunk));
+            }
+        });
+        (got, guard)
+    }
+
+    /// `Streamer` 的三道闸：时间、大小（≥ 8 KiB 立刻发）、总量（256 KiB 封顶）；
+    /// `key = None` 一个字节都不发（一次性模式 / 不需要实时输出的调用方）。
+    #[test]
+    fn streamer_throttles_and_caps() {
+        let (got, _guard) = sink();
+
+        // 小块：先攒着，收尾时一次发出去
+        let mut s = Streamer::new(Some("c1"));
+        s.push("你好".as_bytes());
+        assert!(got.lock().unwrap().is_empty(), "攒着，不立刻发");
+        s.finish();
+        assert_eq!(
+            got.lock().unwrap().as_slice(),
+            [("c1".to_string(), "你好".to_string())]
+        );
+        got.lock().unwrap().clear();
+
+        // 大块（≥ BATCH）：满一批就发
+        let mut s = Streamer::new(Some("c2"));
+        s.push(&vec![b'x'; Streamer::BATCH]);
+        assert_eq!(got.lock().unwrap().len(), 1, "满一批就发：{:?}", got);
+        got.lock().unwrap().clear();
+
+        // 总量闸：超过 TOTAL 之后不再发（界面只留尾部 8 KiB，再发没人看得见）
+        let mut s = Streamer::new(Some("c3"));
+        for _ in 0..(Streamer::TOTAL / Streamer::BATCH + 8) {
+            s.push(&vec![b'y'; Streamer::BATCH]);
+        }
+        s.finish();
+        let sent: usize = got.lock().unwrap().iter().map(|(_, c)| c.len()).sum();
+        assert!(
+            sent <= Streamer::TOTAL + Streamer::BATCH,
+            "总量该封顶：{sent}"
+        );
+        got.lock().unwrap().clear();
+
+        // 没有 key：一个字节都不发
+        let mut s = Streamer::new(None);
+        s.push(&vec![b'z'; Streamer::BATCH * 2]);
+        s.finish();
+        assert!(got.lock().unwrap().is_empty(), "没订阅就不该发");
+    }
+
+    /// 真跑一个子进程：`collect` 会把它吐的东西**边读边推**（key = 这次调用的 id），
+    /// 而最终正文仍是完整的一份。
+    #[tokio::test]
+    async fn collect_streams_while_running() {
+        let (got, _guard) = sink();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("printf 'a\\nb\\n'")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd.spawn().expect("起 sh");
+        let ended = collect(child, None, None, Some("call-1"))
+            .await
+            .expect("收完");
+        match ended {
+            Ended::Done { stdout, code, .. } => {
+                assert_eq!(code, 0);
+                assert_eq!(stdout, "a\nb\n", "最终正文照旧是完整的一份");
+            }
+            other => panic!("该正常结束：{other:?}"),
+        }
+        let seen = got.lock().unwrap();
+        let joined: String = seen.iter().map(|(_, c)| c.clone()).collect();
+        assert_eq!(joined, "a\nb\n", "流式那一份也得一字不差：{seen:?}");
+        assert!(
+            seen.iter().all(|(k, _)| k == "call-1"),
+            "key 是 call id：{seen:?}"
+        );
     }
 }

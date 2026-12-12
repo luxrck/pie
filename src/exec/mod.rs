@@ -163,8 +163,9 @@ impl Tool for Exec {
                 },
             };
             // **事件出口**：进度 → 消息流里就地刷新的那一块；流式输出 → 工具行正文。
-            // 每次调用重装一遍：`key` 要钉住本次的工具名（`Cell::Tool` 也是按名字匹配的）。
-            let key = ctx.name.clone();
+            // 每次调用重装一遍：`key` 钉住**这次调用**（call id），同名并行也分得开
+            //（没有 id 的路径退回工具名）。
+            let key = ctx.stream_key().to_string();
             let sink_key = key.clone();
             host.on_event(Arc::new(move |value: &serde_json::Value| {
                 let key = &sink_key;
@@ -391,6 +392,7 @@ while True:
             transcript: None,
             state: Arc::new(crate::state::SessionState::default()),
             name: "exec".to_string(),
+            call_id: String::new(),
             session_dir: Some(tmp.join("session")),
             session: crate::tools::SessionView::default(),
             actions: None,

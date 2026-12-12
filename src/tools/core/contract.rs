@@ -495,6 +495,9 @@ pub struct Ctx {
     /// **这次调用的工具名**（注册名）——落盘文件名前缀（`context/<名字>-<hash>`）取它。
     /// 分发时由 `Session` 填（[`Ctx::named`]）；空串兜底成 `"tool"`。
     pub name: String,
+    /// **这次调用的 id**（模型给的 `tool_calls[].id`）：流式输出 / 结果靠它配回界面那次
+    /// （同一批里两个 `bash` 并行时，名字区分不开）。空串 = 没有（单测 / `ToolInvoker`）。
+    pub call_id: String,
     /// **会话目录**（`<root>/sessions/<id>/`）：工具输出落盘进它下面的 `context/`。
     /// 分发时由 `Session` 填（[`Ctx::in_session`]）。
     ///
@@ -637,6 +640,7 @@ impl Default for Ctx {
             transcript: None,
             state: Arc::new(SessionState::default()),
             name: String::new(),
+            call_id: String::new(),
             session_dir: Some(std::env::temp_dir().join("pie-toolctx")),
             session: SessionView::default(),
             actions: None,
@@ -673,6 +677,7 @@ impl Ctx {
             transcript: None,
             state,
             name: String::new(),
+            call_id: String::new(),
             session_dir: None,
             session: SessionView::default(),
             actions: None,
@@ -728,6 +733,21 @@ impl Ctx {
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.to_string();
         self
+    }
+
+    /// 带上**这次调用的 id**（模型给的 `tool_calls[].id`）—— 流式输出的 key 用它。
+    pub fn with_call_id(mut self, id: &str) -> Self {
+        self.call_id = id.to_string();
+        self
+    }
+
+    /// 流式输出的 **key**：优先用 call id（同名并行也能分开），没有就退回工具名。
+    pub fn stream_key(&self) -> &str {
+        if self.call_id.is_empty() {
+            &self.name
+        } else {
+            &self.call_id
+        }
     }
 
     /// 带上转录快照路径（`exec` 的 `history()` 读它）。

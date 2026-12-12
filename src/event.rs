@@ -42,10 +42,20 @@ pub enum TurnEvent {
     /// 思考增量
     ReasoningDelta { text: String },
     /// 即将执行某个工具
-    ToolCall { name: String, arguments: String },
+    ///
+    /// `id` = 模型给的 `tool_calls[].id`：同一批里**同名工具**（两个 `bash`）靠它区分。
+    /// 界面按它把“流式输出 / 结果”配回**那一次**调用；空串 = 没有 id（扩展自己造的）
+    /// —— 消费方退回按名字配（旧口径）。
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
     /// 工具执行完毕（按真实完成顺序推；`content` 是**原样**文本，不再截断——
     /// 少显示是展示层的事，见 `Session::tool_call`）
     ToolResult {
+        /// 同上：配回那次调用（同名并行时只靠它）。
+        id: String,
         name: String,
         /// 工具的输出正文（**原样**，不截断）——线上键名就是 `text`（与绑定那套 dict 一致）。
         text: String,
@@ -780,6 +790,7 @@ mod tests {
         );
         bus.send(
             Event::Turn(TurnEvent::ToolCall {
+                id: "c1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
             }),
@@ -828,10 +839,12 @@ mod tests {
             Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
             Event::Turn(TurnEvent::ReasoningDelta { text: "x".into() }),
             Event::Turn(TurnEvent::ToolCall {
+                id: "c1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
             }),
             Event::Turn(TurnEvent::ToolResult {
+                id: "c1".into(),
                 name: "read".into(),
                 text: "ok".into(),
                 arguments: "{}".into(),

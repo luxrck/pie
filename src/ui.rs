@@ -374,7 +374,8 @@ pub fn retry(key: &str, info: Retry, msg: impl Into<String>) {
     }));
 }
 
-/// **流式输出**（`exec` 打印的东西 / `bash` 跑到一半的输出）：`key` = 哪个工具（就是工具名）。
+/// **流式输出**（`exec` 打印的东西 / `bash` 跑到一半的输出）：`key` = **call id**
+///（没有就用工具名）—— 同一批里两个同名工具并行时，名字分不开它们。
 pub fn stream(key: &str, chunk: impl Into<String>) {
     send(Msg::Notice(Notice::Stream {
         key: key.to_string(),

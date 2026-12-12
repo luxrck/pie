@@ -71,6 +71,9 @@ pub enum Cell {
         ///
         /// 不进会话文件：它是**视图状态**，`-r` 回放后回到收起（正文本身在，再点一下就开）。
         expanded: bool,
+        /// 这次调用的 `tool_calls[].id`：**同名并行**时靠它把流式输出 / 结果配回那一次
+        /// （名字配不上才退回按名字 —— 旧行为，`!cmd` 与老会话就是空串）。
+        id: String,
     },
     /// 系统提示（回合中不可用的命令、粘贴结果…）
     Notice(String),
@@ -80,6 +83,39 @@ pub enum Cell {
         text: String,
     },
     Error(String),
+}
+
+/// 找出「这次调用」对应的那条**运行中**的工具行：先按 `id` 精确配（同名并行时名字会配错行），
+/// `id` 为空或对不上（`!cmd` / 老会话）才退回“最新一个同名 running”。
+fn find_running<'a>(cells: &'a mut [Cell], id: &str, name: &str) -> Option<&'a mut Cell> {
+    let mut hit = None;
+    if !id.is_empty() {
+        for (i, cell) in cells.iter().enumerate() {
+            if let Cell::Tool {
+                id: cid,
+                status: Status::Running,
+                ..
+            } = cell
+                && cid == id
+            {
+                hit = Some(i);
+            }
+        }
+    }
+    if hit.is_none() {
+        for (i, cell) in cells.iter().enumerate() {
+            if let Cell::Tool {
+                name: n,
+                status: Status::Running,
+                ..
+            } = cell
+                && n == name
+            {
+                hit = Some(i);
+            }
+        }
+    }
+    hit.map(|i| &mut cells[i])
 }
 
 impl Cell {
@@ -96,47 +132,42 @@ impl Cell {
         }
     }
 
-    /// 更新最近一个还在「运行中」的工具单元格（工具结果是成对回来的）。
-    pub fn finish_tool(cells: &mut [Cell], name: &str, outcome: Status, body: &str) {
-        for cell in cells.iter_mut().rev() {
-            if let Cell::Tool {
-                name: n,
-                status,
-                body: b,
-                ..
-            } = cell
-                && n == name
-                && *status == Status::Running
-            {
-                *status = outcome;
-                *b = Some(crate::header::strip_headers(body).trim().to_string());
-                return;
-            }
+    /// 更新还在「运行中」的那条工具行（工具结果与调用是成对回来的）。
+    ///
+    /// **先按 `id` 配**（同名并行时名字会配错行）；`id` 为空或对不上（`!cmd` / 老会话）
+    /// 才退回按名字找最新那条 running 的。
+    pub fn finish_tool(cells: &mut [Cell], id: &str, name: &str, outcome: Status, body: &str) {
+        if let Some(Cell::Tool {
+            status, body: b, ..
+        }) = find_running(cells, id, name)
+        {
+            *status = outcome;
+            *b = Some(crate::header::strip_headers(body).trim().to_string());
         }
     }
 
     /// 结算一个还在跑的单元格，把**元信息并进标题行**（摘要），**不留正文**。
     ///
     /// `!!cmd` 用：输出已经在终端上、这里只该留一行「跑了什么 · exit=N」。
-    /// 工具名不匹配 / 没有运行中的行就静默不动（与 [`Cell::finish_tool`] 同口径）。
-    pub fn finish_tool_with_meta(cells: &mut [Cell], name: &str, outcome: Status, meta: &str) {
-        for cell in cells.iter_mut().rev() {
-            if let Cell::Tool {
-                name: n,
-                summary,
-                status,
-                body,
-                ..
-            } = cell
-                && n == name
-                && *status == Status::Running
-            {
-                *status = outcome;
-                summary.push_str(" · ");
-                summary.push_str(meta);
-                *body = None;
-                return;
-            }
+    /// 配不上（同名 / id 都对不上）就静默不动（与 [`Cell::finish_tool`] 同口径）。
+    pub fn finish_tool_with_meta(
+        cells: &mut [Cell],
+        id: &str,
+        name: &str,
+        outcome: Status,
+        meta: &str,
+    ) {
+        if let Some(Cell::Tool {
+            summary,
+            status,
+            body,
+            ..
+        }) = find_running(cells, id, name)
+        {
+            *status = outcome;
+            summary.push_str(" · ");
+            summary.push_str(meta);
+            *body = None;
         }
     }
 
@@ -242,6 +273,7 @@ impl Cell {
                             body: None,
                             manual: false,
                             expanded: false,
+                            id: call.id.clone(),
                         });
                     }
                 }
@@ -272,6 +304,8 @@ impl Cell {
                             body,
                             manual: false,
                             expanded: false,
+                            // 配不上调用那次：id 只能留空（退回按名字配）
+                            id: m.tool_call_id.clone().unwrap_or_default(),
                         }),
                     }
                 }
@@ -451,6 +485,7 @@ impl CellBlock {
                 body,
                 manual,
                 expanded,
+                ..
             } => {
                 let (mark, color) = palette.mark(*status);
                 self.push_line(
@@ -1445,6 +1480,7 @@ mod tests {
                 body: Some("/tmp\n".into()),
                 manual: false,
                 expanded: false,
+                id: String::new(),
             },
         ];
         // 末尾是 Tool → 新建一条助手格；紧接着再来一条则**就地追加**到同一格
@@ -1472,6 +1508,7 @@ mod tests {
                 body: Some("fn main() {}".into()),
                 manual: false,
                 expanded: false,
+                id: String::new(),
             },
             Cell::Tool {
                 name: "bash".into(),
@@ -1480,6 +1517,7 @@ mod tests {
                 body: Some("[exit=1]\n\nboom".into()),
                 manual: false,
                 expanded: false,
+                id: String::new(),
             },
             // 手动 `!cmd`：成功也带正文
             Cell::Tool {
@@ -1489,6 +1527,7 @@ mod tests {
                 body: Some("[exit=0]\n\n/tmp".into()),
                 manual: true,
                 expanded: false,
+                id: String::new(),
             },
         ];
         let pane = rendered(&cells, &palette, 80, true);
@@ -1513,8 +1552,9 @@ mod tests {
             body: None,
             manual: true,
             expanded: false,
+            id: String::new(),
         }];
-        Cell::finish_tool_with_meta(&mut cells, "bash", Status::Fail, "exit=1");
+        Cell::finish_tool_with_meta(&mut cells, "", "bash", Status::Fail, "exit=1");
         match &cells[0] {
             Cell::Tool {
                 status,
@@ -1529,7 +1569,7 @@ mod tests {
             _ => panic!("还是 Tool"),
         }
         // 已结算的不再被改（与 finish_tool 同口径）
-        Cell::finish_tool_with_meta(&mut cells, "bash", Status::Ok, "exit=0");
+        Cell::finish_tool_with_meta(&mut cells, "", "bash", Status::Ok, "exit=0");
         match &cells[0] {
             Cell::Tool {
                 status, summary, ..
@@ -1550,8 +1590,9 @@ mod tests {
             body: None,
             manual: false,
             expanded: false,
+            id: String::new(),
         }];
-        Cell::finish_tool(&mut cells, "bash", Status::Fail, "[exit=1]\n\nboom");
+        Cell::finish_tool(&mut cells, "", "bash", Status::Fail, "[exit=1]\n\nboom");
         match &cells[0] {
             Cell::Tool { status, body, .. } => {
                 assert_eq!(*status, Status::Fail);
@@ -1560,7 +1601,7 @@ mod tests {
             _ => panic!("还是 Tool"),
         }
         // 已经结束的不再被改
-        Cell::finish_tool(&mut cells, "bash", Status::Ok, "[exit=0]");
+        Cell::finish_tool(&mut cells, "", "bash", Status::Ok, "[exit=0]");
         match &cells[0] {
             Cell::Tool { status, .. } => assert_eq!(*status, Status::Fail),
             _ => panic!("还是 Tool"),
@@ -1575,6 +1616,7 @@ mod tests {
                 body: None,
                 manual: false,
                 expanded: false,
+                id: String::new(),
             },
             Cell::Tool {
                 name: "read".into(),
@@ -1583,6 +1625,7 @@ mod tests {
                 body: None,
                 manual: false,
                 expanded: false,
+                id: String::new(),
             },
         ];
         Cell::cancel_running(&mut cells);
@@ -1758,12 +1801,13 @@ mod tests {
             body: None,
             manual: false,
             expanded: false,
+            id: String::new(),
         }];
         let mut pane = Pane::default();
         pane.layout(&cells, &palette, 40, false);
         assert!(plain(pane.iter()).contains('•'), "运行中：•");
 
-        Cell::finish_tool(&mut cells, "bash", Status::Fail, "[exit=1]\n\nboom");
+        Cell::finish_tool(&mut cells, "", "bash", Status::Fail, "[exit=1]\n\nboom");
         pane.layout(&cells, &palette, 40, false);
         assert_eq!(pane.relaid, 1, "status 变了必须重排这一条");
         let text = plain(pane.iter());
