@@ -77,6 +77,33 @@
 一行没改（除了反缩进 + rustfmt 断行重排，每个文件都 `diff` 自证过）。唯一的生产代码改动是
 两处 `include_str!` 的相对路径（文件下沉了一层）。
 
+### 10. 会话 cwd 成为**唯一**口径
+
+会话级 cwd（`config.cwd` > 进程 cwd）落地后一直两套口径并存，
+`unwrap_or_default()`（空 PathBuf / 空串）与 `"."` 还是两种兜底话。逐处按
+“这里的 cwd 属于会话还是属于进程”判了一遍：
+
+- **改成会话 cwd**：`Session::save` 的 `cwd_change`、`rebuild_journal` 的压实重建、
+  `Header::new(.., cwd)`（账本记的“家”就是它，`-r`/`Attach::Latest`/`cli::latest_session`
+  都按它匹配）、TUI 的 `@` 补全索引根（必须和 `read`/`edit` 解析相对路径的基准一致）；
+- **保留进程 cwd**：`resync_after_cd`（`/cd` 刚 chdir 过）、数据根 / `PIE_HOME`、`bash` 起子进程、
+  `main.rs` 的 `--cwd` 兜底、测试里 `set_current_dir` 的用例；
+- **兜底统一成 `"."`**（不是空 PathBuf）：空路径在多数接口里等于“没给”（`chdir("")` 直接 ENOENT），
+  `"."` 至少还是“当前目录”；`effective_cwd` / `set_cwd` / `save` 三处现在一致。
+
+### 11. 公开面收窄：24 个 `pub mod` → 12 个
+
+`lib.rs` 原来 24 个 `pub mod`，但根上只 `pub use` 了少数类型 —— 于是 `pie::config::hash_id`、
+`pie::llm::*`、`pie::entry::*` “名义公开”，实际只是内部工具。
+
+判据是「CLI 与绑定真的按 `pie::<模块>::` 在用」：保留 `config`/`llm`/`session`/`tools`(+`hub`)/
+`event`/`cli`/`context`/`entry`/`ledger`/`notice`/`cancel`/`extensions`/`ui`，其余转 `pub(crate)`
+（`action`/`arch`/`attach`/`exec`/`header`/`inbox`/`judge`/`pie`/`prompt`/`state`/`storage`/`sync`/
+`tree`/`tui`/`wasm`）。`tui` 对外只剩一个 `pie::run_tui`。
+
+关键是**改模块声明就够了**：`pub(crate) mod x` 里的 `pub fn` 本来就出不去，不必逐个改
+`pub` → `pub(crate)`（那是巨大且零收益的机械改动）。
+
 ## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
 
 `session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：
