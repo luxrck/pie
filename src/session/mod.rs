@@ -948,6 +948,10 @@ impl Session {
     ///
     /// 数据根**不动**（会话目录、黑板都留在 attach 时那个作用域根）：切目录只是换个干活的地方，
     /// 把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    ///
+    /// 这里读的必须是**进程 cwd**（刚 chdir 过，它就是新目录；会话级 cwd 还是旧的）。
+    /// `current_dir()` 失败（目录被删）时退回 `"."`：与 [`Config::effective_cwd`] 同一个兜底口径 ——
+    /// 空 `PathBuf` 交给 `set_cwd` 会变成“没给目录”，`"."` 至少还是“当前目录”。
     pub fn resync_after_cd(&mut self) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         self.set_cwd(&cwd);
@@ -2578,11 +2582,12 @@ impl Session {
             .persist
             .saved
             .load(std::sync::atomic::Ordering::Relaxed);
-        // cwd 变了就补一条 `cwd_change`（`/cd` 改的是**进程** cwd，没有 setter 可挂钩）
+        // 会话 cwd 变了就补一条 `cwd_change`。口径是**会话的** cwd（`effective_cwd`：
+        // `config.cwd` > 进程 cwd）：SDK 的 `Pie::open(dir)` 不 chdir，写进程 cwd 会把
+        // “这条会话在 dir 里干活”记成别处，`-r` 之后就对不上了。
+        // （原来的 `!cwd.is_empty()` 兜底已不需要：`effective_cwd()` 的兜底是 `"."`，不会是空串。）
         if !self.persist.dirty {
-            let cwd = std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let cwd = self.effective_cwd().display().to_string();
             let last = self
                 .journal
                 .entries
@@ -2593,7 +2598,7 @@ impl Session {
                     _ => None,
                 })
                 .unwrap_or_else(|| self.journal.header.cwd.clone());
-            if cwd != last && !cwd.is_empty() {
+            if cwd != last {
                 self.record(crate::entry::Entry::CwdChange {
                     base: crate::entry::Base::new("", None),
                     cwd,
@@ -2799,9 +2804,7 @@ impl Session {
                 .normalized_reasoning_effort()
                 .map(str::to_string),
         });
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let cwd = self.effective_cwd().display().to_string();
         if cwd != log.header.cwd {
             let _ = log.push(crate::entry::Entry::CwdChange {
                 base: crate::entry::Base::new("", None),
@@ -3556,11 +3559,12 @@ impl Session {
                 logged: Some(system_state(&system)),
             },
             journal: crate::entry::Journal {
+                // header 记的是**会话的** cwd（`config.cwd` > 进程 cwd）：`-r` / `Attach::Latest`
+                // 靠它找“同一条会话”。写进程 cwd 的话，SDK 的 `Pie::open(dir)` 开了会话
+                // 却把家记在别处。
                 header: crate::entry::Header::new(
                     name_hint,
-                    std::env::current_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
+                    config.effective_cwd().display().to_string(),
                 ),
                 entries: Vec::new(),
             },

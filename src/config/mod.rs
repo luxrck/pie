@@ -805,10 +805,14 @@ pub(crate) fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
 
 impl Config {
     /// 工具 / 提示词实际用的工作目录：`cwd`（`Pie::open(dir)` / `Pie::cwd(dir)` 设的）> 进程 cwd。
+    ///
+    /// 连进程 cwd 都取不到（目录被删 / 权限）时退回 `"."`，**不是空 `PathBuf`**：`"."` 交给
+    /// 子进程、`open`、`chdir` 都还是「当前目录」这个语义；空路径在多数接口里等于「没给」
+    /// （`chdir("")` 直接 `ENOENT`，相对路径则是跟着父进程走 —— 未必是同一件事）。
     pub fn effective_cwd(&self) -> PathBuf {
         self.cwd
             .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
     /// 从配置文件加载。`explicit` 收**目录**或**文件**：

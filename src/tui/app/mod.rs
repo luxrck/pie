@@ -262,7 +262,7 @@ pub struct App {
     /// 截断提示只提一次（回合结束就会重建，每次重建都提就把消息流刷屏了）
     /// `/help` 打开的面板：底部多一行「非 `/` 入口」的脚注
     help_panel: bool,
-    /// 索引以哪个目录为根（= 进程 cwd，与 `read` 解析相对路径的口径一致）
+    /// 索引以哪个目录为根（= 会话 cwd，与 `read` 解析相对路径的口径一致）
     index_root: PathBuf,
     /// 补全面板的高亮下标
     /// 状态栏的**具名段**（`ui.status` 推进来的；键带扩展名做命名空间）。
@@ -448,6 +448,9 @@ impl App {
         // 翻出当初敲过的句子，不用重敲。新会话只有 system → 空历史，跟以前一样。
         let mut input = Input::with_history_size(session.config.tui.histsize);
         input.seed_history(user_prompts(&history));
+        // `@` 补全的索引根 = **会话 cwd**（`read` / `edit` 解析相对路径也按它，见 `resolve_path`）：
+        // 两边口径不一致时，补全列出来的文件 `read` 会去另一个目录找。
+        let index_root = session.effective_cwd();
         let app = Self {
             session: Arc::new(Mutex::new(session)),
             _session_events: session_events,
@@ -491,7 +494,7 @@ impl App {
             index_stale: false,
             index_built: None,
             help_panel: false,
-            index_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            index_root,
             status_extra: std::collections::BTreeMap::new(),
             task_state,
             task_children,
