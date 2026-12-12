@@ -157,8 +157,25 @@ impl Cell {
     ///     配上工具名、参数摘要与最终状态。
     pub fn from_messages(messages: &[Message]) -> Vec<Cell> {
         let mut cells: Vec<Cell> = Vec::new();
-        // tool_call_id → 那条工具行在 cells 里的下标（工具结果消息只带 id，名字/参数在调用里）
         let mut pending: HashMap<String, usize> = HashMap::new();
+        Self::append_messages(&mut cells, &mut pending, messages);
+        cells
+    }
+
+    /// 同 [`Cell::from_messages`]，但**追加**到现成的 `cells`，并把“调用↔结果”的配对状态留在
+    /// `pending` 里跨调用保持。
+    ///
+    /// 为什么需要它：`tabs` 是**逐条**读 `session.jsonl` 的（一条 `Entry::Message` 一次调用），
+    /// 若每次新建 `pending`，tool 结果就永远配不上它的调用行 —— 界面上表现为
+    /// `• bash(命令)` 与 `✓ bash()`（摘要空）**成对出现**，而实际是同一个工具调用。
+    ///
+    /// ⚠ `pending` 里存的是 **`cells` 的绝对下标**：调用方如果从头 `remove` 旧单元格，
+    /// 必须同步平移（见 `tabs::Tab::read_new` 的 `MAX_CELLS` 截断）。
+    pub fn append_messages(
+        cells: &mut Vec<Cell>,
+        pending: &mut HashMap<String, usize>,
+        messages: &[Message],
+    ) {
         for m in messages {
             match m.role.as_str() {
                 "system" => {}
@@ -239,7 +256,6 @@ impl Cell {
                 _ => {}
             }
         }
-        cells
     }
 }
 
@@ -1167,6 +1183,74 @@ mod tests {
             2
         );
         assert!(cells.iter().any(|c| matches!(c, Cell::User(_))));
+    }
+
+    /// `tabs` 是**逐条**读 `session.jsonl` 的（一条消息一次 `append_messages`）：跨调用的 `pending`
+    /// 必须把 tool 结果并回它的调用行。以前这里每行新建映射，`/tab <task>` 里每条工具调用
+    /// 都显示成**两行** —— `• bash(命令)` + `✓ bash()`（摘要空），看起来像两个不同的步骤。
+    #[test]
+    fn append_messages_pairs_results_across_separate_calls() {
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "bash".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+            },
+        };
+        let assistant = Message {
+            role: "assistant".into(),
+            tool_calls: Some(vec![call]),
+            ..Default::default()
+        };
+        let result = Message::tool_result("c1", "bash", "/tmp");
+
+        // 一条一次调用（`tabs::Tab::read_new` 的真实形状）
+        let mut cells: Vec<Cell> = Vec::new();
+        let mut pending = HashMap::new();
+        Cell::append_messages(&mut cells, &mut pending, &[Message::user("跑一下")]);
+        Cell::append_messages(&mut cells, &mut pending, &[assistant]);
+        Cell::append_messages(&mut cells, &mut pending, &[result]);
+
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|c| matches!(c, Cell::Tool { .. }))
+                .count(),
+            1,
+            "结果要并回调用行，不是另起一行"
+        );
+        match &cells[1] {
+            Cell::Tool {
+                summary,
+                status,
+                body,
+                ..
+            } => {
+                assert!(!summary.is_empty(), "调用行的摘要不能丢");
+                assert_eq!(*status, Status::Ok);
+                assert!(body.as_deref().is_some_and(|b| b.contains("/tmp")));
+            }
+            _ => panic!("第二个 cell 该是工具行"),
+        }
+        // 两种入口不分叉：整段跑一遍得到同一结果
+        let whole = Cell::from_messages(&[
+            Message::user("跑一下"),
+            Message {
+                role: "assistant".into(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "bash".into(),
+                        arguments: r#"{"command":"pwd"}"#.into(),
+                    },
+                }]),
+                ..Default::default()
+            },
+            Message::tool_result("c1", "bash", "/tmp"),
+        ]);
+        assert_eq!(whole.len(), cells.len());
     }
 
     /// 回放看 tool 消息上的**结构化 `failed`**（新会话）；没有那个字段的旧会话退回嗅文本

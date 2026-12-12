@@ -276,6 +276,12 @@ pub(crate) struct Follow {
     stopped: bool,
     /// 上次轮询时刻（节流到 200ms，别每帧读盘）
     at: Option<Instant>,
+    /// `tool_call_id → 工具行在 `body.cells` 里的下标`。
+    ///
+    /// 必须**跨轮**保持：这里是逐条读 `session.jsonl` 的（一条消息一次 `append_messages`），
+    /// 每次新建映射的话，tool 结果就永远配不上它的调用行 —— 界面上就是
+    /// `• bash(命令)` 和 `✓ bash()`（摘要空）成对出现。
+    pending: std::collections::HashMap<String, usize>,
 }
 
 impl Follow {
@@ -312,6 +318,7 @@ impl Tab {
                 pos: 0,
                 stopped: false,
                 at: None,
+                pending: std::collections::HashMap::new(),
             }),
         };
         tab.read_new();
@@ -416,7 +423,8 @@ impl Tab {
                     if message.role == "user" {
                         read_user.push(message.content_text());
                     }
-                    self.body.cells.extend(Cell::from_messages(&[message]));
+                    // 逐条也要带上跨轮 `pending`：否则 tool 结果会另起一行（摘要空）
+                    Cell::append_messages(&mut self.body.cells, &mut follow.pending, &[message]);
                     fresh = true;
                 }
                 // **`exec` 的一格**（driver 每跑完一格写一条）：代码首行 + 输出尾巴。
@@ -439,6 +447,15 @@ impl Tab {
             }
             while self.body.cells.len() > Self::MAX_CELLS {
                 self.body.cells.remove(0);
+                // `pending` 存的是绝对下标：从头吃掉一条，其余全部左移一格。
+                follow.pending.retain(|_, idx| {
+                    if *idx == 0 {
+                        false
+                    } else {
+                        *idx -= 1;
+                        true
+                    }
+                });
             }
         }
         // 它又动了 → “已经停过”这一笔作废（下一发 `Esc` 又该是“停”而不是“退出去”）
