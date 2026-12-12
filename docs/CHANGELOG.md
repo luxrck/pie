@@ -51,6 +51,32 @@
 静态扫 `#[pymethods]`（含 `#[new]`/`getter`/`setter`/`pyo3(name=)`/`pyo3(get)` 字段）与 `ast` 解析的
 存根双向对拍，差异打印成人能看懂的清单；不 import `pie`，扩展没构建也跑得了。
 
+### 7. `history` 缓存 / `settle_output` 拆分 / `tui::notice` → `tui::trace`
+
+- **`Session::history`**：每次调用都展开压缩指针（**读盘**）+ 克隆全卷消息。新增
+  `pub fn history_arc(&self) -> Arc<[Message]>`（命中缓存只克隆一个 `Arc`）；失效靠
+  `HistoryKey`（日志条数 / 压缩事件数 / fork 前缀 / 视图条数 / 视图修订）**现取**，
+  不在十几个写入点各插一行——以后新加写入路径也漏不了。
+- **`settle_output`** 172 行 → 编排 15 行（7 个小函数，每个 ≤55）。（文档预算本来就不在它里，
+  由 `enforce_document_budget` 负责。）
+- **`tui::notice` → `tui::trace`**：`crate::notice` 是**发**（一行文本 → tracing），后者是**收**
+  （tracing → 消息流）——方向相反的两个东西同名，读代码的人会懵。
+
+### 8. `tests/`：从 0 到 14 个端到端用例
+
+仓里原来一个 Rust 集成测试都没有，而最容易回归的恰好是这几条路。新增三个 crate，
+**全部不联网、不调模型、自带沙箱清理**（共 0.1s 跑完）：`cli_help` / `cli_session_resume` /
+`cli_ledger_maintenance`（`-r` 真的**采纳**手工会话、`-s` 真的写 runtime/usage、`--version` 真的不落盘）。
+
+### 9. inline 测试搬出生产文件（`mod tests;` → 同目录 `tests.rs`）
+
+`src/` 57k 行里 21k 行（37%）是 inline 测试，最重的几个文件读起来是“前半截生产、后半截测试”。
+7 个文件改成 `x/mod.rs` + `x/tests.rs`：`tui/app`（7256 → 3629 + 3626）、`session`（7322 → 4140 + 3176）、
+`pie`（4007 → 2147 + 1858）、`config`、`storage`、`prompt`、`tools/core/contract`。
+**纯搬移**：`tests` 成为 `mod.rs` 的子模块，`super::*` 指向的仍是原来那个模块，所以测试代码
+一行没改（除了反缩进 + rustfmt 断行重排，每个文件都 `diff` 自证过）。唯一的生产代码改动是
+两处 `include_str!` 的相对路径（文件下沉了一层）。
+
 ## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
 
 `session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：
