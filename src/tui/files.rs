@@ -107,10 +107,14 @@ impl Index {
         &self.root
     }
 
+    // `tui` 收窄成 `pub(crate)` 之后，这一对没人用了（外面调不到）——留着给 `Index` 的
+    // 完整视图，别再让 dead_code 噪音盖住真的死代码。
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

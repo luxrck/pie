@@ -15,7 +15,7 @@ use pie::event::Event;
 use pie::llm::{LlmClient, Purpose, RequestOptions};
 use pie::session::{Session, TurnEvent};
 use pie::tools::{Registry, tools_from_spec};
-use pie::{cli, config, context, tui};
+use pie::{cli, config, context};
 
 /// 一次性模式的输出格式（`text` / `json` / `transcript`）。
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,7 +507,7 @@ async fn run(cli: Cli) -> i32 {
         } else {
             Session::new(&config, None, client, registry)
         };
-        return match tui::run(session, max_steps, stream).await {
+        return match pie::run_tui(session, max_steps, stream).await {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("TUI 启动失败: {e}");

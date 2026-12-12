@@ -58,6 +58,10 @@ pub fn split_header_body(text: &str) -> (Headers, &str) {
 }
 
 /// 展示用：剥掉开头的 `header!` 块（没有就原样返回）。
+///
+/// 只有 TUI 在用（`tui::pane`）；`default-features = false`（绑定）时 `tui` 不参与编译 → 在这里
+/// 会报 dead_code，别删。
+#[allow(dead_code)]
 pub fn strip_headers(text: &str) -> &str {
     split_header_body(text).1
 }

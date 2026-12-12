@@ -851,6 +851,9 @@ impl LoadedExtension {
 pub struct WasmExtensions {
     pub instances: Vec<std::sync::Arc<LoadedExtension>>,
     /// 订阅凭据（只为保活）。
+    ///
+    /// `wasm` 模块收窄成 `pub(crate)` 后外面读不到它了，但**不能删**：它一 drop 就退订。
+    #[allow(dead_code)]
     pub subs: Vec<crate::event::Subscription>,
 }
 
