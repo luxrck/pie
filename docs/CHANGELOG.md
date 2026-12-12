@@ -68,14 +68,15 @@
 **全部不联网、不调模型、自带沙箱清理**（共 0.1s 跑完）：`cli_help` / `cli_session_resume` /
 `cli_ledger_maintenance`（`-r` 真的**采纳**手工会话、`-s` 真的写 runtime/usage、`--version` 真的不落盘）。
 
-### 9. inline 测试搬出生产文件（`mod tests;` → 同目录 `tests.rs`）
+### 9. inline 测试搬出生产文件 —— **试过，又撤回了**
 
 `src/` 57k 行里 21k 行（37%）是 inline 测试，最重的几个文件读起来是“前半截生产、后半截测试”。
-7 个文件改成 `x/mod.rs` + `x/tests.rs`：`tui/app`（7256 → 3629 + 3626）、`session`（7322 → 4140 + 3176）、
-`pie`（4007 → 2147 + 1858）、`config`、`storage`、`prompt`、`tools/core/contract`。
-**纯搬移**：`tests` 成为 `mod.rs` 的子模块，`super::*` 指向的仍是原来那个模块，所以测试代码
-一行没改（除了反缩进 + rustfmt 断行重排，每个文件都 `diff` 自证过）。唯一的生产代码改动是
-两处 `include_str!` 的相对路径（文件下沉了一层）。
+先按 `x/mod.rs` + `x/tests.rs` 拆了 7 个文件（`tui/app`、`session`、`pie`、`config`、`storage`、`prompt`、
+`tools/core/contract`，纯搬移，测试代码一行没改，每个文件都 `diff` 自证过）。
+
+**但随即撤回了**：这 7 个目录每个只有两个文件，除了「把测试从生产文件里挪开」没有任何结构收益，
+反而让 `src/` 多出一批只装两个文件的目录。回到单文件 + 文件末尾的 `#[cfg(test)] mod tests` ——
+真想只看生产部分时，`#[cfg(test)]` 那道边界一眼就能看到，不值得为它付出 7 个目录。
 
 ### 10. 会话 cwd 成为**唯一**口径
 
