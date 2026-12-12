@@ -22,6 +22,11 @@ const MAX_VALUE_BYTES: usize = 4 * 1024;
 /// `list` 一次最多给多少条（再多就只报总数）。
 const MAX_LIST: usize = 50;
 
+/// 跨会话 / 跨进程的**共享事实板**：`put` 一条带 `seq` 的事实，别人用 `list since=<seq>` 问“变了什么”。
+///
+/// 何时用：几个 agent（或父会话与子会话）要**对事实** —— 约定好的接口、已查清的结论、
+/// 不能碰的红线。键建议 `<命名空间>.<名字>`（`fixtures.no-network`、`status.a1`），
+/// 分区靠 `prefix`。它是**事实账，不是仓库**：单条上限 4 KB，别往里塞日志或全文。
 #[derive(Deserialize, JsonSchema)]
 pub struct Board {
     /// `list` / `get` / `put`

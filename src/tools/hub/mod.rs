@@ -283,6 +283,24 @@ mod tests {
         assert_eq!(table.get("k.1").unwrap().unwrap().value(), "v");
     }
 
+    /// 每个工具都该有自己的 description。
+    ///
+    /// 它由**结构体的 doc 注释**派生（`schema_of::<T>()` 取根 schema 的 `description`）——
+    /// 结构体上没写 doc，模型看到的就是一空串工具：知道怎么调，不知道什么时候调、调完注意什么。
+    /// （`task` / `board` 之前就是这个状态。）
+    #[test]
+    fn every_hub_tool_documents_itself() {
+        use crate::tools::core::schema_of;
+        let task = schema_of::<crate::tools::hub::Task>();
+        assert!(task.0.contains("并行"), "task 的 description：{:?}", task.0);
+        let board = schema_of::<crate::tools::hub::Board>();
+        assert!(
+            board.0.contains("共享事实"),
+            "board 的 description：{:?}",
+            board.0
+        );
+    }
+
     /// hub 三件是**按需开启**的：默认集不含它们，`--tools "core,board"` 才装上（只装点名的）。
     #[test]
     fn hub_tools_are_opt_in_via_spec() {
