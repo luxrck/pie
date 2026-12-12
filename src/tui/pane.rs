@@ -28,8 +28,13 @@ use unicode_width::UnicodeWidthChar;
 /// （输入框**不**跟它对齐了：那是个普通编辑器，左边不留 gutter —— 见 `docs/CHANGELOG.md` 2026-09-28。）
 pub(crate) const PREFIX_CELLS: u16 = 2;
 
-/// 工具正文最多显示多少行（codex 那种紧凑风格；超出的按 §省略）。
-const TOOL_BODY_LINES: usize = 24;
+/// 工具正文最多显示多少行（超出的按 §省略）。
+///
+/// 2026-12-13 从 24 抬到 200：24 行对“看完整命令输出”的目标太紧（一次 `ls -l` 就能超），
+/// 而且截了没有第二个出路。为什么不干脆不设上限：工具返回本身已经有预算
+///（`bash` 默认 1000 行 / 128 KiB，超过的部分落盘并留指针），再往上放开只会让一条
+/// 最长的 cell 占满整屏、把后面的对话顶得看不见—— 200 行盖住了绝大多数真实输出。
+const TOOL_BODY_LINES: usize = 200;
 
 pub enum Cell {
     /// 用户输入（`› ` 前缀 + 亮色）

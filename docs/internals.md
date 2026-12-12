@@ -342,7 +342,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   通知的正文不带 `[warn] ` 前缀（来源标记保留）。
 - 输入历史（`↑` / `PgUp`）住内存：`[tui] histsize`（默认 **65536**，`0` = 不留）既是 `-r` 回填的上限、
   也是本会话新敲的上限，超了丢最旧的（`Input::with_history_size`）。
-- lean 模式（`[tui] lean`，默认 true）只压工具活动那一行（失败/取消才跟正文块，`TOOL_BODY_LINES=24` 截断）；`!cmd` 手动 shell **不吃** lean。**单条可点开**（2026-12-13）：点一下带正文的工具行就展/收（`Cell::Tool.expanded`，与 `lean` 正交），重排后把那一行钉在原位（贴底时则继续贴底）；裸点一下不再当成“选中 1 个字符”复制（`Up` 与 `Down` 同位置 = 点击）。多行粘贴必须自己 `EnableBracketedPaste`（`ratatui::init()` 不开）。
+- lean 模式（`[tui] lean`，默认 true）只压工具活动那一行（失败/取消才跟正文块，`TOOL_BODY_LINES=200` 截断；2026-12-13 从 24 抬上来的：24 行看不下一次 `ls -l`，而再往上放开只会让最长那条吃掉整屏）；`!cmd` 手动 shell **不吃** lean。**单条可点开**（2026-12-13）：点一下带正文的工具行就展/收（`Cell::Tool.expanded`，与 `lean` 正交），重排后把那一行钉在原位（贴底时则继续贴底）；裸点一下不再当成“选中 1 个字符”复制（`Up` 与 `Down` 同位置 = 点击）。多行粘贴必须自己 `EnableBracketedPaste`（`ratatui::init()` 不开）。
 - Markdown 表格的宽度预算交给上游（`tui-markdown 0.3.10` 的 `Options::table_width`，含边框/内边距/外层引用前缀；pie 自写的 `fit_tables` 已删）；`MarkdownCache` 的缓存键**要带宽度**（表的折行结果依赖宽度）；`markdown.rs` 截断/指纹类字符串操作必须先退到字符边界（`floor_char_boundary`，裸切片遇中文会 panic 崩整屏）；`Line`/`Span` 里的 `\n` **不是换行**（会被挤掉）→ 多行提示要按 `text.lines()` 逐行 push。
 - `Config.theme` **已被读取**（启动时 `Palette::resolve(&config.theme)`，认 `catppuccin` / `catppuccin-<flavor>` / 裸 flavor 名，认不出回 mocha + `[theme] …` 告警）：语义色板取自 `catppuccin` crate（槽位映射只有 `Palette::from_flavor` 一处；四个 flavor 快捷构造；不再手写 RGB）。映射 accent=blue / accent_text=crust / user=ok=green / assistant=text / tool=teal / fail=red / cancelled=overlay2 / muted=overlay0 / warn=yellow / code_bg=base。**仍缺** OSC 11 明暗自适应与 `/theme` 热切。视图层只认 `Palette` 字段名；**聚焦那几档样式也住在那儿**。
 

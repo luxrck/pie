@@ -5763,13 +5763,13 @@ mod tests {
     #[test]
     fn tool_lines_and_notices_are_compact_by_default() {
         let mut app = test_app();
-        // 100 行 ≈ 900 字（**超过 500**）：展示层自己截，不依赖 Session 上游截断
+        // 300 行 ≈ 2700 字（**超过 500**）：展示层自己截，不依赖 Session 上游截断
         // （`tool_result` 事件的 text 现在是原样的，见 `Session::tool_call`）
-        let long_body: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        let long_body: String = (1..=300).map(|i| format!("line {i}\n")).collect();
         assert!(long_body.len() > 500);
         app.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
-            summary: "seq 1 100".into(),
+            summary: "seq 1 300".into(),
             status: Status::Fail,
             body: Some(long_body),
             manual: false,
@@ -5777,10 +5777,15 @@ mod tests {
         });
         let screen = app.render_to_string(80, 60);
         let flat = squash(&screen);
-        assert!(flat.contains("✗bash(seq1100)"), "{screen}");
-        assert!(flat.contains("line1"), "{screen}");
-        assert!(!flat.contains("line100"), "正文截断：{screen}");
+        // 贴底：看得到的是正文**末尾** + 省略提示（摘要行被滚上去了）
+        assert!(flat.contains("line200"), "{screen}");
+        assert!(!flat.contains("line300"), "正文截断：{screen}");
         assert!(flat.contains("已省略"), "{screen}");
+        // 滚到顶：摘要行和前几行都在（这一条 cell 自己就是个可滚的块）
+        app.body_mut().scroll(9999);
+        let top = squash(&app.render_to_string(80, 60));
+        assert!(top.contains("✗bash(seq1300)"), "{top}");
+        assert!(top.contains("line1"), "{top}");
     }
 
     #[test]
