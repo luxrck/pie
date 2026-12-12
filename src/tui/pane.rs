@@ -60,8 +60,11 @@ pub enum Cell {
         ms: Duration,
         /// `None` / 空白 = 没有正文可展开（没返回思考内容的 provider）
         text: Option<String>,
-        /// 用户点开了吗（与 `Cell::Tool` 同一套）
-        expanded: bool,
+        /// 用户点开了吗。`None` = 没点过（默认收起）/ `Some(true/false)` = 用户明确要开着/关着。
+        ///
+        /// 与 [`Cell::Tool`] 同一套三态：这里默认就是**收起**，所以 `None` 等价于 false —— 但
+        /// 统一成 `Option` 能让“切换”那一段代码只有一份。
+        expanded: Option<bool>,
     },
     /// 回合结束的时刻（`2026-11-11 17:54`，**居中**）：轮与轮之间的分界，由 TUI 在 `TurnDone` 时现取。
     ///
@@ -76,10 +79,19 @@ pub enum Cell {
         body: Option<String>,
         /// 手动 `!cmd`（用户自己执行的）：**不吃简洁模式**——输出本身就是要看的东西
         manual: bool,
-        /// 用户**点开了**这一行（逐条展开，与全局的 `lean` 无关）。
+        /// 用户对这条工具行的展开态度。
         ///
-        /// 不进会话文件：它是**视图状态**，`-r` 回放后回到收起（正文本身在，再点一下就开）。
-        expanded: bool,
+        /// **三态**，不是 `bool`：因为“默认该不该显示正文”本身就取决于状态 ——
+        /// 跑着的行要**边跑边看**（流式输出），失败的行要**直接给出错误**，而
+        /// 简洁模式（`lean`）下**成功**的行只留一行。所以：
+        ///   - `None` = 跟默认（`manual || !lean || status != Ok`）；
+        ///   - `Some(true)` = 用户强制展开；`Some(false)` = 用户强制收起。
+        ///
+        /// 为什么不能用一个 `bool`：那样“点一下跑着的行”就是**看不见的变化**（它本来就展开着）——
+        /// 用户会以为点坏了、而其实里外里翻了两次。
+        ///
+        /// 不进会话文件：它是**视图状态**，`-r` 回放后回到默认。
+        expanded: Option<bool>,
         /// 这次调用的 `tool_calls[].id`：**同名并行**时靠它把流式输出 / 结果配回那一次
         /// （名字配不上才退回按名字 —— 旧行为，`!cmd` 与老会话就是空串）。
         id: String,
@@ -192,15 +204,26 @@ impl Cell {
     }
 
     /// 切换展开状态；不可展开的不动，返回 `false`。
-    pub fn toggle_expand(&mut self) -> bool {
+    ///
+    /// `lean` 要传进来：工具行的**当前实际可见性**取决于它（三态 `expanded = None` 时跟默认），
+    /// 而点一下的语义是“把**看得见的关掉、看不见的打开”——所以不能只翻 `Option`。
+    pub fn toggle_expand(&mut self, lean: bool) -> bool {
         match self {
-            Cell::Tool { expanded, body, .. } if body.is_some() => {
-                *expanded = !*expanded;
+            Cell::Tool {
+                expanded,
+                body,
+                status,
+                manual,
+                ..
+            } if body.is_some() => {
+                let showing = expanded.unwrap_or(*manual || !lean || *status != Status::Ok);
+                *expanded = Some(!showing);
                 true
             }
             // 思考行：有正文才可展开（没返回思考内容的 provider 点了也没东西）
             Cell::Thought { expanded, text, .. } if text.is_some() => {
-                *expanded = !*expanded;
+                let showing = expanded.unwrap_or(false);
+                *expanded = Some(!showing);
                 true
             }
             _ => false,
@@ -224,7 +247,7 @@ impl Cell {
                 && t.is_none()
             {
                 *t = Some(text.to_string());
-                *expanded = false;
+                *expanded = None; // 挂上正文后仍是收起状态
                 return true;
             }
         }
@@ -294,7 +317,7 @@ impl Cell {
                         cells.push(Cell::Thought {
                             ms: Duration::from_millis(ms),
                             text: m.reasoning_content.clone().filter(|t| !t.trim().is_empty()),
-                            expanded: false,
+                            expanded: None,
                         });
                     }
                     let text = m.content_text();
@@ -315,7 +338,7 @@ impl Cell {
                             status: Status::Running,
                             body: None,
                             manual: false,
-                            expanded: false,
+                            expanded: None,
                             id: call.id.clone(),
                         });
                     }
@@ -346,7 +369,7 @@ impl Cell {
                             status,
                             body,
                             manual: false,
-                            expanded: false,
+                            expanded: None,
                             // 配不上调用那次：id 只能留空（退回按名字配）
                             id: m.tool_call_id.clone().unwrap_or_default(),
                         }),
@@ -503,7 +526,9 @@ impl CellBlock {
                     width,
                     None,
                 );
-                if *expanded && let Some(text) = text {
+                if expanded.unwrap_or(false)
+                    && let Some(text) = text
+                {
                     // 思考正文按普通文本画（不跑 markdown：它是次要信息，而且大多是小段英文/半句
                     // 中文）。与工具正文同一条规矩：缩进两格、截到 `TOOL_BODY_LINES` 行。
                     let total = text.lines().count();
@@ -568,13 +593,11 @@ impl CellBlock {
                     None,
                 );
                 if let Some(body) = body {
-                    // 啥时候展开正文：
-                    //   - 用户**点开了这一条**（`expanded`，逐条状态）；
-                    //   - 手动 `!cmd`（用户主动执行，输出就是要看的东西）；
-                    //   - 非简洁模式（`[tui] lean = false`，盒子式全展开）；
-                    //   - 失败 / 取消 / **还在跑**（流式输出正往这里追加）。
-                    // 剩余情形（简洁模式下的成功行）收成一行。
-                    if *manual || *expanded || !lean || *status != Status::Ok {
+                    // 要不要展开正文：三态 `expanded` 优先（用户点过就听用户的），
+                    // 否则跟默认：手动 `!cmd` / 非简洁模式 / 失败 · 取消 · **还在跑**（流式输出
+                    // 正往这里追加）—— 只剩“简洁模式下的成功行”收成一行。
+                    let show = expanded.unwrap_or(*manual || !lean || *status != Status::Ok);
+                    if show {
                         let total = body.lines().count();
                         for line in body.lines().take(TOOL_BODY_LINES) {
                             // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）
@@ -1421,7 +1444,7 @@ mod tests {
         match &cells[0] {
             Cell::Thought { text, expanded, .. } => {
                 assert_eq!(text.as_deref(), Some("先看 A，再看 B。"));
-                assert!(!expanded, "默认收起");
+                assert_eq!(*expanded, None, "默认没点过 = 收起");
             }
             _ => panic!("第一条该是思考行"),
         }
@@ -1579,7 +1602,7 @@ mod tests {
             Cell::Thought {
                 ms: Duration::from_millis(3400),
                 text: None,
-                expanded: false,
+                expanded: None,
             },
             Cell::Tool {
                 name: "bash".into(),
@@ -1587,7 +1610,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("/tmp\n".into()),
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
         ];
@@ -1615,7 +1638,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("fn main() {}".into()),
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
             Cell::Tool {
@@ -1624,7 +1647,7 @@ mod tests {
                 status: Status::Fail,
                 body: Some("[exit=1]\n\nboom".into()),
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
             // 手动 `!cmd`：成功也带正文
@@ -1634,7 +1657,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("[exit=0]\n\n/tmp".into()),
                 manual: true,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
         ];
@@ -1659,7 +1682,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: true,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         }];
         Cell::finish_tool_with_meta(&mut cells, "", "bash", Status::Fail, "exit=1");
@@ -1697,7 +1720,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         }];
         Cell::finish_tool(&mut cells, "", "bash", Status::Fail, "[exit=1]\n\nboom");
@@ -1723,7 +1746,7 @@ mod tests {
                 status: Status::Running,
                 body: None,
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
             Cell::Tool {
@@ -1732,7 +1755,7 @@ mod tests {
                 status: Status::Ok,
                 body: None,
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             },
         ];
@@ -1908,7 +1931,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         }];
         let mut pane = Pane::default();

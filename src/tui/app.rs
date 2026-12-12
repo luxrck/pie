@@ -190,9 +190,6 @@ pub struct App {
     caret: Option<(u16, u16)>,
     /// 左键正在拖哪个「文本面」（按下的那一刻定下，拖动中不变）
     drag: Option<Surface>,
-    /// 左键**按下的位置**（`column, row`）：松开时与它比一下，就知道这是“点了一下”
-    /// 还是“拖了一段”。点 = 切换展开（或什么都不做），拖 = 选区复制。
-    press: Option<(u16, u16)>,
     /// 右下的临时提示（复制完弹一条，`TOAST_TTL` 后自消）
     toast: Option<Toast>,
     /// 系统剪贴板写入句柄（**长活**：见 `clipboard::Copier`——写完就 drop 会把屏幕砸花）
@@ -427,7 +424,6 @@ impl App {
             width: 80,
             caret: None,
             drag: None,
-            press: None,
             toast: None,
             copier: clipboard::Copier::with_mode(clipboard_mode),
             frame: 0,
@@ -647,7 +643,6 @@ impl App {
             // 没按在任何一个面上（底栏 / 空白）就不起选区
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
-                self.press = Some((mouse.column, mouse.row));
                 match self.surface_at(mouse.column, mouse.row) {
                     Some(Surface::Input) => {
                         self.transcript.selection = None;
@@ -689,27 +684,35 @@ impl App {
                 None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
-                let moved = self.press.is_some_and(|p| p != (mouse.column, mouse.row));
-                self.press = None;
-                if let Some(target) = self.drag.take() {
-                    if moved {
-                        self.finish_drag(target);
-                    } else {
-                        self.click(target, mouse);
-                    }
+                let Some(target) = self.drag.take() else {
+                    return;
+                };
+                // “点了一下”看的是**选区还是个单点**，而不是按下/松开的坐标是否完全相等：
+                // 真终端里手一抖就是 1 格，那不该被当成拖选（否则“点不开/关不掉”就是这么来的）。
+                let click = match target {
+                    Surface::Log => matches!(self.body().selection, Some((a, b)) if a == b),
+                    Surface::Input => !self.input.has_selection(),
+                    _ => false,
+                };
+                if click {
+                    self.click(target, mouse);
+                } else {
+                    self.finish_drag(target);
                 }
             }
             _ => {}
         }
     }
 
-    /// 左键**没拖动就松开** = 点了一下。
+    /// 左键**没拖动就松开** = 点了一下（判据：选区还是个单点，见 `on_mouse` 的 `Up`）。
     ///
     /// 两件事：
     /// 1. **不再复制**：以前裸点一下会留下一个 `(r,c)-(r,c)` 的选区，松手时被当“选中 1 个字符”
     ///    复制走（还弹一条 toast）—— 那是误操作。
-    /// 2. 在消息流上点到一条**可展开的** cell（带正文的工具行）就展开/收起，并且把那一行
-    ///    钉在屏幕原位（展开会在它下面插行，不调 `scroll` 的话视线会跳）。
+    /// 2. 在消息流上点到一条**可展开的** cell（工具行 / 思考行）就切换展开，并且把那一行
+    ///    钉在屏幕原位（切换会改行数，不调 `scroll` 的话视线会跳）。
+    ///    跑着的工具行**默认就是展开的**（流式输出），所以点它是“收起”—— 必须真的收起来，
+    ///    否则就是白点一下。
     fn click(&mut self, target: Surface, mouse: MouseEvent) {
         if target != Surface::Log {
             // 输入框：点一下 = 放光标/收起选区（现有语义不变）
@@ -1023,7 +1026,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: false,
-            expanded: false,
+            expanded: None,
             id,
         });
     }
@@ -1186,7 +1189,7 @@ impl App {
             self.transcript.cells.push(Cell::Thought {
                 ms: elapsed,
                 text: None,
-                expanded: false,
+                expanded: None,
             });
         }
     }
@@ -1873,7 +1876,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: true,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         self.busy = true;
@@ -1919,7 +1922,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: true,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         self.busy = true;
@@ -4213,7 +4216,7 @@ mod tests {
             status: Status::Ok,
             body: Some("fn main() {}".into()),
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         let flat = squash(&app.render_to_string(80, 24));
@@ -4539,7 +4542,7 @@ mod tests {
         app.transcript.cells.push(Cell::Thought {
             ms: Duration::from_millis(2100),
             text: None,
-            expanded: false,
+            expanded: None,
         });
         app.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
@@ -4547,7 +4550,7 @@ mod tests {
             status: Status::Ok,
             body: Some("/tmp".into()),
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         app.transcript.cells.push(Cell::Notice("粘贴成功".into()));
@@ -5094,7 +5097,7 @@ mod tests {
         app.transcript.cells.push(Cell::Thought {
             ms: Duration::from_millis(2300),
             text: None,
-            expanded: false,
+            expanded: None,
         });
         app.on_turn_event(UiEvent::Turn(TurnEvent::Message {
             message: crate::llm::Message {
@@ -5306,7 +5309,7 @@ mod tests {
             status: Status::Ok,
             body: Some("a.rs\nb.rs".into()),
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         let flat = squash(&app.render_to_string(60, 12));
@@ -5331,6 +5334,89 @@ mod tests {
         assert!(!flat.contains("a.rs"), "再点该收起：{flat}");
     }
 
+    /// 手抖 1 格也算点击。
+    ///
+    /// 判据不能是“按下与松开的坐标完全相等”：真终端里差一格很常见，那会被当成拖选 → 只选中
+    /// 一个格、什么都不切换（用户看到的就是“点了没反应 / 关不掉”）。现在看的是“选区还是个单点”。
+    #[test]
+    fn a_one_cell_jitter_still_counts_as_a_click() {
+        let mut app = test_app();
+        app.transcript.cells.push(Cell::Tool {
+            name: "bash".into(),
+            summary: "ls".into(),
+            status: Status::Ok,
+            body: Some("a.rs\nb.rs".into()),
+            manual: false,
+            expanded: None,
+            id: String::new(),
+        });
+        app.render_to_string(60, 12);
+        let (x, y) = (app.body.x + 2, app.body.y);
+
+        // 按下在 (x,y)、松开在 (x+1,y)：没有 Drag 事件 = 没真的拖，该算点击
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 1, y));
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(flat.contains("a.rs"), "手抖一格也该展开：{flat}");
+        assert!(app.toast.is_none(), "不该弹复制提示");
+    }
+
+    /// 跑着的工具行：正文**默认就看得见**（流式输出），点一下该能**收起**，而且收起要保持住
+    /// （输出还在继续长，不能自己又弹回来），再点一下再展开。
+    ///
+    /// 这就直接钉了用户报的那个现象（“点开了关不掉”）：以前 `expanded` 是 `bool`、
+    /// 而跑着的行**本来就展开着**，所以点一下是**看不见的变化**，里外里翻两次就像“坏了”。
+    #[test]
+    fn clicking_a_live_tool_row_hides_and_shows_it_again() {
+        let mut app = test_app();
+        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"while true; do date; sleep 4; done"}"#.into(),
+        }));
+        for i in 0..40 {
+            app.on_turn_event(UiEvent::ToolStream {
+                key: "c1".into(),
+                chunk: format!("tick-{i}\n"),
+            });
+        }
+        let first = app.render_to_string(60, 12);
+        assert!(
+            squash(&first).contains("tick-39"),
+            "跑着的时候正文默认可见（贴底看到最新一行）：{first}"
+        );
+        let (x, y) = (app.body.x + 2, app.body.y + 1);
+        let expanded_of = |app: &App| match app.transcript.cells.last() {
+            Some(Cell::Tool { expanded, .. }) => *expanded,
+            _ => panic!("最后一条该是工具行"),
+        };
+        assert_eq!(expanded_of(&app), None, "没点过 = 跟默认（跑着就显示）");
+
+        // 点一下 → **收起**（有可见效果，而不是白点一下）
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(expanded_of(&app), Some(false), "点一下该收起");
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(!flat.contains("tick-"), "收起了就不该再画正文：{flat}");
+
+        // 输出还在继续长：**收起必须保持住**（不能自己又弹回来）
+        for i in 40..44 {
+            app.on_turn_event(UiEvent::ToolStream {
+                key: "c1".into(),
+                chunk: format!("tick-{i}\n"),
+            });
+        }
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(!flat.contains("tick-"), "还在流也不该自己弹回来：{flat}");
+
+        // 再点一下 → 展开，而且看到的是**最新**几行
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(expanded_of(&app), Some(true), "再点一下该展开");
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(flat.contains("tick-43"), "展开后看到最新输出：{flat}");
+    }
+
     /// 展开**上方**的工具行时，正在看的那一行不许被推走（视线钉在原位）。
     ///
     /// `top` 是从文档顶部算的：不补 `scroll` 的话，在它前面插 10 行会把屏幕内容整体顶下去。
@@ -5349,7 +5435,7 @@ mod tests {
                         .join("\n"),
                 ),
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             });
         }
@@ -5398,7 +5484,7 @@ mod tests {
                         .join("\n"),
                 ),
                 manual: false,
-                expanded: false,
+                expanded: None,
                 id: String::new(),
             });
         }
@@ -6008,7 +6094,7 @@ mod tests {
             status: Status::Fail,
             body: Some(long_body),
             manual: false,
-            expanded: false,
+            expanded: None,
             id: String::new(),
         });
         let screen = app.render_to_string(80, 60);

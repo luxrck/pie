@@ -160,7 +160,11 @@ impl Transcript {
         let anchor = self.first_row_of(idx).saturating_sub(self.top as usize);
         // 本来就贴底（跟看着最新那行）→ 展开后也贴底；否则把被点那行钉在原地。
         let was_bottom = self.scroll == 0;
-        if !self.cells.get_mut(idx).is_some_and(Cell::toggle_expand) {
+        let toggled = self
+            .cells
+            .get_mut(idx)
+            .is_some_and(|c| c.toggle_expand(lean));
+        if !toggled {
             return false;
         }
         self.pane.layout(&self.cells, palette, width, lean);
