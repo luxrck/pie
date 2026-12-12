@@ -129,6 +129,40 @@
 只是把“单个”从入口里提成了函数；多目标那两支复用现有的 `marks()` 快照（内存句柄 ∪ 磁盘恢复 + mtime 缓存），
 **没有新增任何轮询路径**。
 
+### 13. `cancel` / `send` / `exit` 也改成 `ids`
+
+`wait` 落地后，`id` 就只剩 `status` 一个动作在用 —— 那不如让能点目标的都统一成 `ids`：
+
+| 动作 | 多条时 |
+| --- | --- |
+| `cancel` | 逐个打断（SIGINT，进程不退） |
+| `send` | 同一句话**每个都递一份** |
+| `exit` | 逐个收摊（SIGKILL） |
+
+聚合口径：每条一行回执（**单目标时正文与老版本逐字相同**）；全成功 = `Success`，任一失败 = `Failed`。
+**部分失败不吞** —— 这几条动作是并列的（同一句话递给三个会话），一条失败不该让其它几条的结果消失；
+也不报 `Cancelled`（那表示“这次调用被取消了”，与“某条目标没做到”是两件事）。
+
+单条逻辑抽成 `send_one` / `cancel_one` / `exit_one`，多目标由共用的 `each_of` 聚合；
+`TryFrom` 里一套 `dedupe` + `targets`（至少一个）。去重对 `wait all` 是**必需**的
+（它靠“完成条数 == 目标数”判收尾），对 `cancel`/`exit` 是“别对同一条发两遍信号”。
+
+### 14. `/tab <task>` 里工具调用显示成两行（已修）
+
+`tabs::Tab::read_new` 是**逐条**读 `session.jsonl` 的（一条 `Entry::Message` 一次调用），
+而 `Cell::from_messages` 每次进来都新建 `pending`（`tool_call_id → 工具行下标`）——于是工具结果
+永远配不上它的调用行，界面上每条工具调用都是：
+
+```
+• bash(mkdir -p … && cd …)     ← 调用行，状态停在 Running
+✓ bash()                       ← 结果行，另起一个 cell，摘要空
+```
+
+修法：配对状态交给调用方保管 —— `Cell::append_messages(cells, pending, messages)`，
+`tabs::Follow` 里带一个跨轮保持的 `pending`；`MAX_CELLS` 从头 `remove(0)` 时把里面的绝对下标
+整体左移（越界丢弃）。这是该方案唯一的坑，测试 `append_messages_pairs_results_across_separate_calls`
+按 `tabs` 的真实形状（一条一次调用）钉住了。
+
 ## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
 
 `session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：
