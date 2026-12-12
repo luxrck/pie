@@ -171,13 +171,13 @@ impl Tool for Exec {
                 match value.get("event").and_then(serde_json::Value::as_str) {
                     Some("progress") => {
                         if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
-                            crate::ui::progress(&key, Some(text));
+                            crate::ui::progress(key, Some(text));
                         }
                     }
                     Some("stream") => {
                         if let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
                         {
-                            crate::ui::stream(&key, chunk);
+                            crate::ui::stream(key, chunk);
                         }
                     }
                     _ => {}

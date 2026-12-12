@@ -508,7 +508,7 @@ impl Session {
         }
         let mut out = vec![crate::config::REASONING_NONE.to_string()];
         for level in supported {
-            if !out.iter().any(|seen| *seen == level) {
+            if !out.contains(&level) {
                 out.push(level);
             }
         }
@@ -2054,7 +2054,7 @@ impl Session {
             return None;
         };
         match config::doc_kind(&ext) {
-            Some(kind) => self.declared_doc(name, path, &mime, meta.len(), kind, purpose),
+            Some(kind) => self.declared_doc(name, path, mime, meta.len(), kind, purpose),
             None if mime.starts_with("image/") => {
                 // 尺寸不嗅探（插件没必要为一张图再算一遭）：`dim` 只用于给模型的说明文字
                 Some(Attachment::Image {
@@ -2503,7 +2503,7 @@ impl Session {
             }
         };
         // 是不是文档由**扩展名**认（`purpose` 只决定服务端怎么解析：图片也走 UserData）
-        let kind = FileKind::of_ext(&ext);
+        let kind = FileKind::of_ext(ext);
         self.attachments.files.insert(
             key,
             FileEntry {
@@ -3799,24 +3799,22 @@ impl Session {
         // 并把 `parent` 补成**逻辑全名**（`chat-1/a1`）—— 树是按它拼 `full` 的。
         // 路径形状必须是 `<父>/children/<名字>`；不在 `children/` 下的（用户自己 attach 的
         // 目录）就不猜父，让树把它挂在根上。
-        if inline {
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert("inline".to_string(), serde_json::Value::Bool(true));
-                if !obj.contains_key("parent")
-                    && let Some(parent_dir) = self
-                        .path
-                        .parent()
-                        .filter(|p| p.file_name().is_some_and(|n| n == "children"))
-                        .and_then(|p| p.parent())
-                {
-                    let sessions = &self.config.storage.sessions();
-                    obj.insert(
-                        "parent".to_string(),
-                        serde_json::Value::String(crate::tools::hub::task::logical_id(
-                            sessions, parent_dir,
-                        )),
-                    );
-                }
+        if inline && let Some(obj) = data.as_object_mut() {
+            obj.insert("inline".to_string(), serde_json::Value::Bool(true));
+            if !obj.contains_key("parent")
+                && let Some(parent_dir) = self
+                    .path
+                    .parent()
+                    .filter(|p| p.file_name().is_some_and(|n| n == "children"))
+                    .and_then(|p| p.parent())
+            {
+                let sessions = &self.config.storage.sessions();
+                obj.insert(
+                    "parent".to_string(),
+                    serde_json::Value::String(crate::tools::hub::task::logical_id(
+                        sessions, parent_dir,
+                    )),
+                );
             }
         }
         // `task spawn` 通过环境变量把"谁派的、用什么工具、什么模式"传下来 —— 让**子进程自己**
@@ -4720,7 +4718,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
         let config = Config {
-            storage: crate::config::Storage::at(&dir.join("data")),
+            storage: crate::config::Storage::at(dir.join("data")),
             workspace: Some(dir.join("ws")),
             cwd: Some(dir.join("ws")),
             ..Config::default()
@@ -4773,7 +4771,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
         let config = Config {
-            storage: crate::config::Storage::at(&dir.join("data")),
+            storage: crate::config::Storage::at(dir.join("data")),
             workspace: Some(dir.join("ws")),
             // `cwd` 故意**不设**：这个用例测的是"进程 cwd 变了 → runtime 节跟着变"，
             // 设了会话级 cwd 就把这条路径锁死了（`effective_cwd()` 会用配置里的值）
@@ -4801,8 +4799,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
         let last_sys = text
             .lines()
-            .filter(|l| l.contains("\"type\":\"system\""))
-            .next_back()
+            .rfind(|l| l.contains("\"type\":\"system\""))
             .expect("有 system 条目");
         let entry: crate::entry::Entry =
             crate::entry::parse(&format!("{}\n{last_sys}\n", text.lines().next().unwrap()))
@@ -5033,7 +5030,11 @@ mod tests {
                 shell_call("c2", "sleep 0.6; echo two"),
                 shell_call("c3", "sleep 0.05; echo three"),
             ];
-            let s = session();
+            // cwd **钉住**（不跟进程 cwd）：这里要等 0.6s，而并行的 `/cd` 用例会把进程 cwd
+            // 切到临时目录、再删掉它 —— 不钉的话子 shell 会起在“已删除的目录”里立即失败
+            // （`sleep 0.6` 那条实测变 0.62s，见 `cwd_guard` 的注释）。
+            let mut s = session();
+            s.config.cwd = Some(std::env::temp_dir());
             let (events, _sub) = collect_turn_events(&s);
             let started = std::time::Instant::now();
             let outcomes = s.tool_call(&calls, true).await;
@@ -5073,7 +5074,9 @@ mod tests {
                 shell_call("c1", "sleep 0.6; echo one"),
                 shell_call("c2", "sleep 0.6; echo two"),
             ];
-            let s = session();
+            // 同上：两个 0.6s 串行跑，窗口更长，更要钉住 cwd。
+            let mut s = session();
+            s.config.cwd = Some(std::env::temp_dir());
             let (events, _sub) = collect_turn_events(&s);
             let started = std::time::Instant::now();
             s.tool_call(&calls, false).await;
@@ -5600,11 +5603,8 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(file_parts.len(), 21, "降级一个、剩 20 个文档 + 1 张图");
-        assert!(
-            !file_parts.contains(&"file-doc0".to_string()),
-            "最老的被换掉"
-        );
-        assert!(file_parts.contains(&"file-img".to_string()), "图不动");
+        assert!(!file_parts.iter().any(|i| i == "file-doc0"), "最老的被换掉");
+        assert!(file_parts.iter().any(|i| i == "file-img"), "图不动");
         // 再压一次就没得压了
         assert!(!s.enforce_document_budget(false), "已经不超了");
 

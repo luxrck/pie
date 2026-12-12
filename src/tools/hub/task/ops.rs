@@ -276,20 +276,20 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
     if let Some((state, mode, dir)) = live {
         if mode == "resident" {
             let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
-            return Ok(wait_next_reply(&id, &dir, deadline, secs).await);
+            return Ok(wait_next_reply(id, &dir, deadline, secs).await);
         }
         let deadline = deadline_of(secs, 0);
         loop {
             let current = state.lock_ok().clone();
             if current.finished() {
-                return Ok(render(&id, &current));
+                return Ok(render(id, &current));
             }
             // 被 `/cancel` 打断后在等消息：**立刻返回**，别把人挂在这儿（它可能永远等下去）
             if idle_marker(&dir) {
-                return Ok(cancelled_idle(&id));
+                return Ok(cancelled_idle(id));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(still_running(&id, secs, Some(&dir)));
+                return Ok(still_running(id, secs, Some(&dir)));
             }
             tokio::time::sleep(POLL).await;
         }
@@ -306,12 +306,12 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
             )));
         }
         let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
-        return Ok(wait_next_reply(&id, &f.session_dir, deadline, secs).await);
+        return Ok(wait_next_reply(id, &f.session_dir, deadline, secs).await);
     }
     let deadline = deadline_of(secs, 0);
     loop {
         if f.idle {
-            return Ok(cancelled_idle(&id));
+            return Ok(cancelled_idle(id));
         }
         if !f.alive() {
             return Ok(match result_of(&f.session_dir) {
@@ -325,7 +325,7 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
             });
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Ok(still_running(&id, secs, Some(&f.session_dir)));
+            return Ok(still_running(id, secs, Some(&f.session_dir)));
         }
         tokio::time::sleep(POLL).await;
     }

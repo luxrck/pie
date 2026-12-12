@@ -442,7 +442,7 @@ mod tests {
                 "没 AGENTS.md 就不该有这节"
             );
             assert!(!text.contains("<memory>"), "没记忆文件就不该有这节");
-            assert!(text.contains("<addendum>") == false);
+            assert!(!text.contains("<addendum>"));
 
             // 加一节 append → 出现在 runtime 之前（顺序 = 渲染顺序）
             let mut config = cfg(&dir);

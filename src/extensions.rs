@@ -154,6 +154,69 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// 把目录里**所有工具 facet** 装进注册表：`.wasm` 导出 `manifest` 的（一个组件可以贡献**多个**）
+/// + 可执行的 bin 工具。
+///
+/// 坏掉 / 说不清自己是什么的由 [`scan`] 告警并跳过；这里只处理「装的时候撞名」这种只有注册表
+/// 知道的错 —— 撞名只跳过**那一条**，同一个组件里其它工具照装。
+/// 没有 `wasm` feature 时 wasm 那一档自动跳过（bin 工具照常）。
+/// 装工具：`dirs` 按**优先级**给（作用域根在前、全局根在后）。
+///
+/// 同名（`artefact.name`）后到的会被 `install` 判成撞名 → 跳过 —— 也就是“作用域根覆盖全局”。
+pub fn install_tools(
+    mut registry: crate::tools::Registry,
+    dirs: &[std::path::PathBuf],
+) -> crate::tools::Registry {
+    for dir in dirs {
+        registry = install_tools_from(registry, dir);
+    }
+    registry
+}
+
+fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate::tools::Registry {
+    for artefact in scan(dir) {
+        if !artefact.tool {
+            continue;
+        }
+        if artefact.bin {
+            // `install` 吃掉一个 `Registry`、成功才还回来（失败 = 撞名，那个注册表就没了）。
+            // 克隆一次的代价只在启动时、每个动态工具一次 —— 换来「撞名只跳过这一个」。
+            match crate::tools::bintool::BinTool::load(&artefact.path)
+                .and_then(|tool| tool.install(registry.clone()))
+            {
+                Ok(next) => registry = next,
+                Err(e) => warn_once(
+                    &artefact.path,
+                    format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
+                ),
+            }
+            continue;
+        }
+        #[cfg(feature = "wasm")]
+        {
+            // 一个组件 → 若干工具：逐条装。
+            match crate::wasm::WasmTool::load_all(&artefact.path) {
+                Ok(tools) => {
+                    for tool in tools {
+                        match tool.install(registry.clone()) {
+                            Ok(next) => registry = next,
+                            Err(e) => warn_once(
+                                &artefact.path,
+                                format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
+                            ),
+                        }
+                    }
+                }
+                Err(e) => warn_once(
+                    &artefact.path,
+                    format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
+                ),
+            }
+        }
+    }
+    registry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,7 +353,7 @@ mod tests {
 
         let registry = install_tools(
             crate::tools::Registry::empty(Default::default()),
-            &[dir.clone()],
+            std::slice::from_ref(&dir),
         );
         assert!(
             registry.names().contains(&"hello"),
@@ -311,67 +374,4 @@ mod tests {
         assert!(scan(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// 把目录里**所有工具 facet** 装进注册表：`.wasm` 导出 `manifest` 的（一个组件可以贡献**多个**）
-/// + 可执行的 bin 工具。
-///
-/// 坏掉 / 说不清自己是什么的由 [`scan`] 告警并跳过；这里只处理「装的时候撞名」这种只有注册表
-/// 知道的错 —— 撞名只跳过**那一条**，同一个组件里其它工具照装。
-/// 没有 `wasm` feature 时 wasm 那一档自动跳过（bin 工具照常）。
-/// 装工具：`dirs` 按**优先级**给（作用域根在前、全局根在后）。
-///
-/// 同名（`artefact.name`）后到的会被 `install` 判成撞名 → 跳过 —— 也就是“作用域根覆盖全局”。
-pub fn install_tools(
-    mut registry: crate::tools::Registry,
-    dirs: &[std::path::PathBuf],
-) -> crate::tools::Registry {
-    for dir in dirs {
-        registry = install_tools_from(registry, dir);
-    }
-    registry
-}
-
-fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate::tools::Registry {
-    for artefact in scan(dir) {
-        if !artefact.tool {
-            continue;
-        }
-        if artefact.bin {
-            // `install` 吃掉一个 `Registry`、成功才还回来（失败 = 撞名，那个注册表就没了）。
-            // 克隆一次的代价只在启动时、每个动态工具一次 —— 换来「撞名只跳过这一个」。
-            match crate::tools::bintool::BinTool::load(&artefact.path)
-                .and_then(|tool| tool.install(registry.clone()))
-            {
-                Ok(next) => registry = next,
-                Err(e) => warn_once(
-                    &artefact.path,
-                    format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
-                ),
-            }
-            continue;
-        }
-        #[cfg(feature = "wasm")]
-        {
-            // 一个组件 → 若干工具：逐条装。
-            match crate::wasm::WasmTool::load_all(&artefact.path) {
-                Ok(tools) => {
-                    for tool in tools {
-                        match tool.install(registry.clone()) {
-                            Ok(next) => registry = next,
-                            Err(e) => warn_once(
-                                &artefact.path,
-                                format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
-                            ),
-                        }
-                    }
-                }
-                Err(e) => warn_once(
-                    &artefact.path,
-                    format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
-                ),
-            }
-        }
-    }
-    registry
 }

@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn ask_fails_when_the_frontend_drops_the_question() {
         let _serial = serial();
-        let guard = install(|msg| drop(msg));
+        let guard = install(drop);
         assert_eq!(
             ask(ask_req("问点什么"), None).unwrap_err(),
             AskError::FrontendGone

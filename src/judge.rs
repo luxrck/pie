@@ -612,12 +612,11 @@ fn build_messages(rubric: &Rubric, evidence: &Evidence, max_chars: usize) -> Vec
 /// 判分用的 system prompt：优先读 `prompts/judge.md`（项目根 / 当前目录 / `$PIE_JUDGE_PROMPT`），
 /// 都没有就用内置这份。**故意不拼 `Config.system_prompt`**（不能让评审带上被测 agent 的人设）。
 fn system_prompt() -> String {
-    if let Ok(path) = std::env::var("PIE_JUDGE_PROMPT") {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if !text.trim().is_empty() {
-                return text;
-            }
-        }
+    if let Ok(path) = std::env::var("PIE_JUDGE_PROMPT")
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && !text.trim().is_empty()
+    {
+        return text;
     }
     let storage = crate::config::Storage::from_env();
     // 判分器的提示跟“被测 agent 的 workspace”无关：它自己按 cwd 找（最近的 `.git` 标记）

@@ -491,12 +491,11 @@ impl Drop for Leased<'_> {
 impl Pie {
     /// 现建一条**暂存**会话（`chat` 遇到空槽时用）：目录在 `.staging/`，`save()` 才提升。
     fn build_staging(&self) -> Session {
-        let s = Session::staging(
+        Session::staging(
             &self.inner.config,
             (*self.inner.client).clone(),
             self.resolved_tools(),
-        );
-        s
+        )
     }
 
     /// 建一条会话（**测试用**：给目录就落盘，`None` 就时间戳目录）。
@@ -3995,7 +3994,7 @@ mod tests {
         let pie = pie();
         match pie
             .chat("再扩")
-            .then(|_, r| std::future::ready(Some(format!("{}", r.answer))))
+            .then(|_, r| std::future::ready(Some(r.answer.to_string())))
             .run()
             .await
         {

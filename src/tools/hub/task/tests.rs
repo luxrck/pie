@@ -97,7 +97,7 @@ fn base_task(action: Action) -> Task {
 #[test]
 fn dbg_schema() {
     let schema = serde_json::to_value(schemars::schema_for!(Task)).unwrap();
-    println!("{} 的入参（切出 wait 用的那几个）", "task");
+    println!("task 的入参（切出 wait 用的那几个）");
     for k in ["id", "ids", "all", "timeout_seconds"] {
         println!(
             "{k}: {}",

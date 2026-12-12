@@ -256,7 +256,7 @@ pub(crate) fn progress_of(dir: &Path) -> String {
             }
             if let Some(s) = &said {
                 if tool.is_some() {
-                    out.push_str("；");
+                    out.push('；');
                 }
                 out.push_str(&format!("说「{s}」"));
             }

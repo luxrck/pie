@@ -139,7 +139,7 @@ impl Ledger {
     pub fn flush(&mut self) -> Result<(), String> {
         // 视图里的行序 ≠ 追加顺序（更新会覆盖原位置），所以按“上次 written 之后新增的行”写：
         // 这里记录的是**原始追加序列**，见 `pendings`。
-        let pending: Vec<Value> = self.pending.drain(..).collect();
+        let pending: Vec<Value> = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             return Ok(());
         }

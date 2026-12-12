@@ -1056,7 +1056,7 @@ mod tests {
         );
 
         // 作用域那份：全是注释 → 解析出来是空表（所以一个键都不会盖住全局）
-        let scope_text = std::fs::read_to_string(&storage.root.join("config.toml")).unwrap();
+        let scope_text = std::fs::read_to_string(storage.root.join("config.toml")).unwrap();
         let scope: toml::Value = toml::from_str(&scope_text).expect("样板本身得是合法 TOML");
         assert!(
             scope.as_table().is_some_and(toml::Table::is_empty),

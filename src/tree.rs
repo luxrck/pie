@@ -441,7 +441,7 @@ fn expand(nodes: &[Node], base: &str, pattern: &str) -> Vec<Node> {
             let parents: Vec<String> = pool.iter().filter_map(|n| n.parent.clone()).collect();
             pool = nodes
                 .iter()
-                .filter(|n| parents.iter().any(|p| *p == n.full))
+                .filter(|n| parents.contains(&n.full))
                 .cloned()
                 .collect();
         } else if *seg == "**" {

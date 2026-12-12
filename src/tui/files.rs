@@ -410,14 +410,14 @@ mod tests {
 
         let index = Index::build(&dir);
         let paths = paths(&index);
-        assert!(paths.contains(&"a.rs".to_string()), "{paths:?}");
-        assert!(paths.contains(&"sub/ok.rs".to_string()), "{paths:?}");
+        assert!(paths.iter().any(|i| i == "a.rs"), "{paths:?}");
+        assert!(paths.iter().any(|i| i == "sub/ok.rs"), "{paths:?}");
         assert!(
-            paths.contains(&"keep.log".to_string()),
+            paths.iter().any(|i| i == "keep.log"),
             "`!` 取反要生效：{paths:?}"
         );
         assert!(
-            !paths.contains(&"a.log".to_string()),
+            !paths.iter().any(|i| i == "a.log"),
             "`*.log` 要排除：{paths:?}"
         );
         assert!(
@@ -428,10 +428,7 @@ mod tests {
             !paths.iter().any(|p| p.starts_with("sub/gen/")),
             "嵌套 .gitignore 要生效：{paths:?}"
         );
-        assert!(
-            !paths.contains(&".env".to_string()),
-            "点文件不收：{paths:?}"
-        );
+        assert!(!paths.iter().any(|i| i == ".env"), "点文件不收：{paths:?}");
         assert!(
             !paths.iter().any(|p| p.contains(".hidden")),
             "点目录不收：{paths:?}"
@@ -606,7 +603,7 @@ mod tests {
             ins("rs")
         );
         assert!(
-            ins("tui").contains(&"src/tui/".to_string()),
+            ins("tui").iter().any(|i: &String| i == "src/tui/"),
             "{:?}",
             ins("tui")
         );
@@ -626,10 +623,10 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert!(
-            hit.contains(&"bindings/pie-py/setup.py".to_string()),
+            hit.iter().any(|i| i == "bindings/pie-py/setup.py"),
             "{hit:?}"
         );
-        assert!(hit.contains(&"bindings/pie-py/".to_string()), "{hit:?}");
+        assert!(hit.iter().any(|i| i == "bindings/pie-py/"), "{hit:?}");
         // 目录候选带「目录」说明、插进去带 `/`；文件不带说明
         let (insert, desc) = index.matches("src/", MATCH_LIMIT)[1].clone();
         assert_eq!((insert.as_str(), desc.as_str()), ("src/tui/", "目录"));
