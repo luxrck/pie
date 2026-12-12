@@ -48,8 +48,10 @@ pub mod ledger;
 pub mod llm;
 pub mod notice;
 pub mod pie;
+pub mod prompt;
 pub mod session;
 pub mod state;
+pub mod storage;
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
 pub(crate) mod sync;
 pub mod tools;
