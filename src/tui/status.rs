@@ -78,45 +78,20 @@ pub enum ApiHealth {
     Down,
 }
 
-/// 4x4 点阵的**环**（外圈 12 个点，两个 braille 字符宽），按占比顺时针点亮。
+/// 上下文占比 → 一个**圆形**的进度符号（5 档：空 / 1/4 / 半 / 3/4 / 满）。
 ///
-/// 为什么 12 档而不是百分比：状态栏只有两格宽，精确数字由旁边的 `42%` 给。
-/// 点位顺序 = 顺时针（上边从左到右 → 右边 → 下边从右到左 → 左边）。
-/// `(是否右半格, braille 位)`。
-const RING: [(bool, u8); 12] = [
-    (false, 0x01),
-    (false, 0x10),
-    (true, 0x01),
-    (true, 0x10), // ── 上边
-    (true, 0x20),
-    (true, 0x40), // ── 右边
-    (true, 0x80),
-    (true, 0x08), // ── 右下
-    (false, 0x80),
-    (false, 0x08), // ── 下边
-    (false, 0x04),
-    (false, 0x02), // ── 左边
-];
-
-/// 上下文占比 → 一个**环形**进度（两个 braille 字符）。
+/// 为什么不精确到百分点：状态栏只要一眼看出“快满了没有”，精确数字由旁边的 `47%` 给。
 ///
-/// `0%` 时两个都是空白（看不见）—— 左边紧跟着的 `0%` 就是付他的说明。
-pub fn ring(percent: f64) -> String {
-    let lit = ((percent.clamp(0.0, 100.0) / 100.0) * RING.len() as f64).round() as usize;
-    let mut left = 0x2800u32; // U+2800 = 空白 braille
-    let mut right = 0x2800u32;
-    for (i, (is_right, bit)) in RING.iter().enumerate() {
-        if i < lit {
-            if *is_right {
-                right |= *bit as u32;
-            } else {
-                left |= *bit as u32;
-            }
-        }
-    }
-    let l = char::from_u32(left).unwrap_or(' ');
-    let r = char::from_u32(right).unwrap_or(' ');
-    format!("{l}{r}")
+/// 为什么不用 emoji：
+/// - 🌑🌒🌓🌔🌕… 是**亮度**，过了 50% 又变暗（作不了进度）；
+/// - 🟢🟡🔴 只有“纯色”，没有“填充比例”；
+/// - **emoji 的顔色不受前景色控制** —— 而这里的签名就是“顔色 = 端点健康”。
+///
+/// 这几个是几何符号（不是 emoji）：字体里就是圆的，而且**能染色**。
+pub fn ring(percent: f64) -> char {
+    const STEPS: [char; 5] = ['○', '◔', '◑', '◕', '●'];
+    let i = ((percent.clamp(0.0, 100.0) / 100.0) * (STEPS.len() - 1) as f64).round() as usize;
+    STEPS[i.min(STEPS.len() - 1)]
 }
 
 /// 活动指示文本：`⠹ Thinking… 3.4s`（空闲 → None）。
@@ -214,17 +189,17 @@ pub fn status_line(
         name.push_str(" · ");
         name.push_str(text);
     }
-    // 上下文占比：一个**环**（两格 braille）+ 百分比。环的**颜色**就是端点健康态。
+    // 上下文占比：一个**圆形符号**（五档）+ 百分比。符号的**顔色**就是端点健康态。
     //
     // 绝对值（`385,357/920,576`）不在这里了：太宽，而且两个数字里真正要随时盯的只有水位。
     // provider 还没上报（新会话）按 0 算 —— 位置固定，不会一会儿是 `N calls` 一会儿是百分比。
     // （配置没写窗口 → 没有分母，这一块整个不显示。）
-    let (ring_text, pct_text) = if snap.budget > 0 {
+    let (ring_char, pct_text) = if snap.budget > 0 {
         let tokens = snap.prompt_tokens.unwrap_or(0) as f64;
         let pct = (tokens * 100.0 / snap.budget as f64).clamp(0.0, 100.0);
-        (ring(pct), format!("{pct:.0}%"))
+        (Some(ring(pct)), format!("{pct:.0}%"))
     } else {
-        (String::new(), String::new())
+        (None, String::new())
     };
     // 环的颜色：正常绿 / 连不上红 / 还没请求过灰。
     let ring_style = match health {
@@ -236,11 +211,11 @@ pub fn status_line(
     // —— 左侧尾部：上下文环 + 百分比（常驻信息，紧跟在名字后面）
     let mut tail: Vec<Span<'static>> = Vec::new();
     let mut tail_len = 0usize;
-    if !ring_text.is_empty() {
+    if let Some(mark) = ring_char {
         tail.push(Span::styled("│ ".to_string(), palette.style_muted()));
         tail_len += 2;
-        tail.push(Span::styled(ring_text, ring_style));
-        tail_len += 2; // 两个 braille 字符
+        tail.push(Span::styled(mark.to_string(), ring_style));
+        tail_len += 1; // 一个符号（`∘` 系是 Ambiguous 宽，按 1 列算）
         tail_len += 1 + pct_text.chars().count();
         tail.push(Span::styled(format!(" {pct_text}"), palette.style_muted()));
     }
@@ -778,18 +753,17 @@ mod tests {
     }
 
     /// 新会话（还没任何 provider 上报）显示 `0/<预算> (0.0%)`，而不是 `0 calls`。
-    /// 上下文环：12 个外圈点顺时针点亮。0% 全空、100% 全亮。
+    /// 上下文占比 → 五档圆形符号（几何符号，能染色 —— 所以颜色可以拿来表达健康态）。
     #[test]
-    fn ring_lights_up_clockwise() {
-        // 0% → 两个空白 braille（看不见，靠旁边的 `0%` 说明）
-        assert_eq!(ring(0.0), "\u{2800}\u{2800}");
-        // 100% → 外圈 12 点全亮（左半格 = 左列全 + 两个右上右下，右半格同理）
-        assert_eq!(ring(100.0), "\u{289f}\u{28f9}");
-        // 50% → 上边 4 点 + 右边 2 点
-        assert_eq!(ring(50.0), "\u{2811}\u{2871}");
+    fn ring_steps_through_the_five_circles() {
+        assert_eq!(ring(0.0), '○');
+        assert_eq!(ring(25.0), '◔');
+        assert_eq!(ring(50.0), '◑');
+        assert_eq!(ring(75.0), '◕');
+        assert_eq!(ring(100.0), '●');
         // 超范围不 panic、不越界
-        assert_eq!(ring(-5.0), ring(0.0));
-        assert_eq!(ring(150.0), ring(100.0));
+        assert_eq!(ring(-5.0), '○');
+        assert_eq!(ring(150.0), '●');
     }
 
     #[test]
