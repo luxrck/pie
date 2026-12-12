@@ -929,162 +929,226 @@ impl App {
         }
     }
 
+    /// 回合事件**总入口**：只做分派，每类的处理细节都在各自的 `on_xxx` 里 ——
+    /// 一个方法塞下全部事件，改一类事件时得先在几百行里找到它。
     fn on_turn_event(&mut self, event: UiEvent) {
         self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
         match event {
+            // 回合之外的旁路结果：后台取回的数据（模型列表 / 思考档位 / 索引 / 余额），只改字段
             UiEvent::Models(models) => self.models = models,
-            UiEvent::ThinkingLevels(levels) => {
-                if !levels.is_empty() {
-                    self.thinking_levels = levels;
-                }
-            }
-            UiEvent::FilesIndex(result) => {
-                self.index_building = false;
-                self.index_stale = false;
-                self.index_built = Some(Instant::now());
-                // 不往消息流报：用户没请求过这个动作，也多半修不了。降级信息改成 `@` 面板底部
-                // 的一行（见 `panel`），只有真去用补全时才看见。
-                self.file_index = result;
-            }
-            UiEvent::Balance(result) => match result {
-                Ok(balance) => {
-                    self.balance = status::balance_text(&balance);
-                    self.balance_supported = true;
-                }
-                // 拿不到（非 DeepSeek 端点常见）→ À 降级成「不显示」，也不每回合再试
-                Err(_) => self.balance_supported = false,
-            },
+            UiEvent::ThinkingLevels(levels) => self.on_thinking_levels(levels),
+            UiEvent::FilesIndex(result) => self.on_files_index(result),
+            UiEvent::Balance(result) => self.on_balance(result),
+            // 扩展 / 面板推来的消息：本来就是一行转手，就地转给管它们的那块
             UiEvent::Notice(text) => self.push_notice(&text),
             UiEvent::Ui(msg) => self.on_ui(msg),
-            // 退避重试 + **回合在跑** → 状态栏右下角；其余（扩展的 `ui.progress` / 一轮之外的
-            // 后台重试，如余额查询）仍然进消息流，同 `key` 就地更新一个块。
-            UiEvent::Retry { key, text, retry } => match retry {
-                Some(info) if self.busy => self.show_retry(&key, info),
-                _ => self.push_retry(&key, &text),
-            },
+            UiEvent::Retry { key, text, retry } => self.on_retry(key, text, retry),
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             UiEvent::ToolStream { key, chunk } => self.append_tool_stream(&key, &chunk),
             UiEvent::TaskView { md, err } => self.apply_task_view(md, err),
+            // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
+            UiEvent::Turn(turn) => self.on_turn_step(turn),
+            UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
+            UiEvent::TurnDone(result, snapshot) => self.on_turn_done(result, snapshot),
+        }
+    }
+
+    /// 模型这一侧的单步事件：思考 / 正文增量、工具调用与结果。
+    ///
+    /// 「模型有响应了 = 重试成功」在每一步都得先结算（`settle_retry`），正文与工具调用
+    /// 还要顺带把思考行结算掉 —— 所以这两个收尾都在各自的分支里做，不在外层统一做
+    /// （`ToolResult` 就不该重开思考行）。
+    fn on_turn_step(&mut self, step: TurnEvent) {
+        match step {
             // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
-            UiEvent::Turn(TurnEvent::ReasoningDelta { text: _ }) => {
-                self.settle_retry(); // 模型有响应了 = 重试成功
-                let since = *self.thought_started.get_or_insert_with(Instant::now);
-                self.activity = Activity::Thinking { since };
-            }
-            UiEvent::Turn(TurnEvent::ContentDelta { text: delta }) => {
-                self.settle_retry(); // 模型开始出字 = 重试成功了
-                self.settle_thought();
-                // 首个正文增量：开一段「Responding」计时（⚠ 不能每个增量都重设，否则永远是 0.0s）
-                if !matches!(self.activity, Activity::Streaming { .. }) {
-                    self.activity = Activity::Streaming {
-                        since: Instant::now(),
-                    };
-                }
-                Cell::push_assistant_text(&mut self.transcript.cells, &delta);
-            }
-            UiEvent::Turn(TurnEvent::Answer { text }) => {
-                self.settle_retry();
-                self.settle_thought();
-                Cell::push_assistant_text(&mut self.transcript.cells, &text);
-            }
-            UiEvent::Turn(TurnEvent::ToolCall { name, arguments }) => {
-                self.settle_retry();
-                self.settle_thought();
-                self.activity = Activity::Tool {
-                    since: Instant::now(),
-                };
-                self.transcript.cells.push(Cell::Tool {
-                    name,
-                    summary: pane::tool_summary(&arguments),
-                    status: Status::Running,
-                    body: None,
-                    manual: false,
-                });
-            }
-            UiEvent::Turn(TurnEvent::ToolResult {
+            TurnEvent::ReasoningDelta { .. } => self.on_reasoning_delta(),
+            TurnEvent::ContentDelta { text } => self.on_content_delta(&text),
+            TurnEvent::Answer { text } => self.on_answer(&text),
+            TurnEvent::ToolCall { name, arguments } => self.on_tool_call(name, arguments),
+            TurnEvent::ToolResult {
                 name, text, status, ..
-            }) => {
-                // 结局是结构化的（`Status`）→ 直接映射成界面状态（不嗅文本）
-                let status = pane::tool_status_flagged(status);
-                Cell::finish_tool(&mut self.transcript.cells, &name, status, &text);
-                self.activity = Activity::Tool {
-                    since: Instant::now(),
-                };
-            }
+            } => self.on_tool_result(&name, &text, status),
             // 完整消息：消息流是**增量拼**出来的（`ContentDelta` / `ToolCall` / `ToolResult`），
             // 不再消费这条 —— 否则同一段正文会显示两遍。
-            UiEvent::Turn(TurnEvent::Message { .. }) => {}
-            UiEvent::ShellDone(status, body) => {
-                self.busy = false;
-                self.snapshot.busy = false;
-                self.activity = Activity::Idle;
-                // 手打的命令可能刚建/删了文件
-                self.index_stale = true;
-                let cmd = self.last_bang.take();
-                // 管道下跑不了「等人输入」的命令（无 tty）：直接告诉他改用 `!!`，别让他猜为什么没反应。
-                // 不自动重跑（同一条命令执行两遍，副作用不可控）。
-                if status != Status::Ok
-                    && let Some(cmd) = cmd
-                    && looks_like_needs_tty(&body)
-                {
-                    self.push_notice(&format!(
-                        "这条命令需要终端 → 换成 `!!{cmd}` 重跑（会交给终端，Esc 不再生效）"
-                    ));
-                }
-                Cell::finish_tool(&mut self.transcript.cells, "bash", status, &body);
+            TurnEvent::Message { .. } => {}
+        }
+    }
+
+    /// 思考增量：切到「思考中」并记下起点（**只记一次**，`get_or_insert_with`）。
+    fn on_reasoning_delta(&mut self) {
+        self.settle_retry(); // 模型有响应了 = 重试成功
+        let since = *self.thought_started.get_or_insert_with(Instant::now);
+        self.activity = Activity::Thinking { since };
+    }
+
+    /// 正文增量：边涨边拼进消息流。
+    fn on_content_delta(&mut self, delta: &str) {
+        self.settle_retry(); // 模型开始出字 = 重试成功了
+        self.settle_thought();
+        // 首个正文增量：开一段「Responding」计时（⚠ 不能每个增量都重设，否则永远是 0.0s）
+        if !matches!(self.activity, Activity::Streaming { .. }) {
+            self.activity = Activity::Streaming {
+                since: Instant::now(),
+            };
+        }
+        Cell::push_assistant_text(&mut self.transcript.cells, delta);
+    }
+
+    /// 非流式的最终答复：整段一次到，不再另开计时段。
+    fn on_answer(&mut self, text: &str) {
+        self.settle_retry();
+        self.settle_thought();
+        Cell::push_assistant_text(&mut self.transcript.cells, text);
+    }
+
+    /// 工具调用：先落一行 `•`（跑着），结果回来再由 `on_tool_result` 结算。
+    fn on_tool_call(&mut self, name: String, arguments: String) {
+        self.settle_retry();
+        self.settle_thought();
+        self.activity = Activity::Tool {
+            since: Instant::now(),
+        };
+        self.transcript.cells.push(Cell::Tool {
+            name,
+            summary: pane::tool_summary(&arguments),
+            status: Status::Running,
+            body: None,
+            manual: false,
+        });
+    }
+
+    /// 工具结果：结局是结构化的（`Status`）→ 直接映射成界面状态（不嗅文本）。
+    fn on_tool_result(&mut self, name: &str, text: &str, status: crate::tools::Status) {
+        let status = pane::tool_status_flagged(status);
+        Cell::finish_tool(&mut self.transcript.cells, name, status, text);
+        self.activity = Activity::Tool {
+            since: Instant::now(),
+        };
+    }
+
+    /// 手动 `!cmd` 跑完：收掉忙状态、结算那一行 `bash`。
+    fn on_shell_done(&mut self, status: Status, body: String) {
+        self.busy = false;
+        self.snapshot.busy = false;
+        self.activity = Activity::Idle;
+        // 手打的命令可能刚建/删了文件
+        self.index_stale = true;
+        let cmd = self.last_bang.take();
+        // 管道下跑不了「等人输入」的命令（无 tty）：直接告诉他改用 `!!`，别让他猜为什么没反应。
+        // 不自动重跑（同一条命令执行两遍，副作用不可控）。
+        if status != Status::Ok
+            && let Some(cmd) = cmd
+            && looks_like_needs_tty(&body)
+        {
+            self.push_notice(&format!(
+                "这条命令需要终端 → 换成 `!!{cmd}` 重跑（会交给终端，Esc 不再生效）"
+            ));
+        }
+        Cell::finish_tool(&mut self.transcript.cells, "bash", status, &body);
+    }
+
+    /// 整轮结束：收尾（对话框 / 忙状态 / 尾部空块 / 本地时刻）比结局本身更要紧，
+    /// 所以结局只分派给三个小方法，收尾一律在这儿做一遍。
+    fn on_turn_done(&mut self, result: Result<String, LlmError>, snapshot: Snapshot) {
+        self.settle_retry();
+        self.settle_thought();
+        // 回合结束 = 不再有工具在跑 → 还挂着的对话框不会有人来收了，全部回 `Err`
+        // （否则那个 guest 会一直阻塞在 `ask` 里，等到 100ms 那一片才发现取消）。
+        self.cancel_asks();
+        self.busy = false;
+        self.activity = Activity::Idle;
+        // 回合里可能刚写过 / 删过文件（`writ` / `edit` / `bash`）→ 下次用到 `@` 时重建
+        self.index_stale = true;
+        match result {
+            Ok(text) if text == crate::cancel::CANCEL_TEXT => self.on_turn_cancelled(),
+            Ok(text) => self.on_turn_text(&text),
+            Err(e) => self.on_turn_failed(&e),
+        }
+        // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
+        if let Some(Cell::Assistant { text, .. }) = self.transcript.cells.last()
+            && text.trim().is_empty()
+        {
+            self.transcript.cells.pop();
+        }
+        // 回合收尾：留一枚**居中**的本地时刻（失败 / 取消也留：那同样是一轮的结束）。
+        // 放在末尾是为了让它排在这次回合的所有产出（正文 / 思考行 / 错误 / 提示）之后。
+        self.transcript.cells.push(Cell::Clock(clock_now()));
+        self.snapshot = snapshot;
+        self.snapshot.busy = false;
+        self.input.move_cursor_end();
+        // 刚花掉一点 token，顺手把余额刷新一下（只在接口确实可用时）
+        if self.balance_supported {
+            self.spawn_fetch_balance(false);
+        }
+    }
+
+    /// 用户按了停止：没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹。
+    fn on_turn_cancelled(&mut self) {
+        Cell::cancel_running(&mut self.transcript.cells);
+        // 取消成功：历史里已经有一条终止消息（在 session 里写的），这里只提示一下
+        self.push_notice("已停止");
+    }
+
+    /// 回合正常结束：非流式时正文是由 `Answer` 事件推的，这里只防 “既没流式也没 Answer” 的极端情况。
+    fn on_turn_text(&mut self, text: &str) {
+        if !text.is_empty()
+            && !self
+                .transcript
+                .cells
+                .iter()
+                .rev()
+                .take(3)
+                .any(|c| matches!(c, Cell::Assistant { text: t, .. } if !t.is_empty()))
+        {
+            Cell::push_assistant_text(&mut self.transcript.cells, text);
+        }
+    }
+
+    /// 回合失败：错误进消息流，并把「空输入回车 = 重试」置上。
+    fn on_turn_failed(&mut self, e: &LlmError) {
+        self.transcript.cells.push(Cell::Error(format!("{e}")));
+        // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
+        // 这句提示不再单独占一行：输入框的 placeholder 此时已经变成「⏎ 重试」
+        // （见 `status::hint_text`），错下面再挂一句话只是噪音。
+        self.pending = status::Pending::Retry;
+    }
+
+    /// 思考档位（`/thinking ` 的候选）：空列表 = 端点没这能力，留着上一份不动。
+    fn on_thinking_levels(&mut self, levels: Vec<String>) {
+        if !levels.is_empty() {
+            self.thinking_levels = levels;
+        }
+    }
+
+    /// `@` 文件补全索引建好了。
+    fn on_files_index(&mut self, result: Option<Arc<files::Index>>) {
+        self.index_building = false;
+        self.index_stale = false;
+        self.index_built = Some(Instant::now());
+        // 不往消息流报：用户没请求过这个动作，也多半修不了。降级信息改成 `@` 面板底部
+        // 的一行（见 `panel`），只有真去用补全时才看见。
+        self.file_index = result;
+    }
+
+    /// 余额查询结果。
+    fn on_balance(&mut self, result: Result<crate::llm::Balance, LlmError>) {
+        match result {
+            Ok(balance) => {
+                self.balance = status::balance_text(&balance);
+                self.balance_supported = true;
             }
-            UiEvent::TurnDone(result, snapshot) => {
-                self.settle_retry();
-                self.settle_thought();
-                // 回合结束 = 不再有工具在跑 → 还挂着的对话框不会有人来收了，全部回 `Err`
-                // （否则那个 guest 会一直阻塞在 `ask` 里，等到 100ms 那一片才发现取消）。
-                self.cancel_asks();
-                self.busy = false;
-                self.activity = Activity::Idle;
-                // 回合里可能刚写过 / 删过文件（`writ` / `edit` / `bash`）→ 下次用到 `@` 时重建
-                self.index_stale = true;
-                match result {
-                    Ok(text) if text == crate::cancel::CANCEL_TEXT => {
-                        // 没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹
-                        Cell::cancel_running(&mut self.transcript.cells);
-                        // 取消成功：历史里已经有一条终止消息（在 session 里写的），这里只提示一下
-                        self.push_notice("已停止");
-                    }
-                    Ok(text) => {
-                        // 非流式时正文是由 Answer 事件推的；这里只防 “既没流式也没 Answer” 的极端情况
-                        if !text.is_empty()
-                            && !self.transcript.cells.iter().rev().take(3).any(
-                                |c| matches!(c, Cell::Assistant { text: t, .. } if !t.is_empty()),
-                            )
-                        {
-                            Cell::push_assistant_text(&mut self.transcript.cells, &text);
-                        }
-                    }
-                    Err(e) => {
-                        self.transcript.cells.push(Cell::Error(format!("{e}")));
-                        // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
-                        // 这句提示不再单独占一行：输入框的 placeholder 此时已经变成「⏎ 重试」
-                        // （见 `status::hint_text`），错下面再挂一句话只是噪音。
-                        self.pending = status::Pending::Retry;
-                    }
-                }
-                // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
-                if let Some(Cell::Assistant { text, .. }) = self.transcript.cells.last()
-                    && text.trim().is_empty()
-                {
-                    self.transcript.cells.pop();
-                }
-                // 回合收尾：留一枚**居中**的本地时刻（失败 / 取消也留：那同样是一轮的结束）。
-                // 放在末尾是为了让它排在这次回合的所有产出（正文 / 思考行 / 错误 / 提示）之后。
-                self.transcript.cells.push(Cell::Clock(clock_now()));
-                self.snapshot = snapshot;
-                self.snapshot.busy = false;
-                self.input.move_cursor_end();
-                // 刚花掉一点 token，顺手把余额刷新一下（只在接口确实可用时）
-                if self.balance_supported {
-                    self.spawn_fetch_balance(false);
-                }
-            }
+            // 拿不到（非 DeepSeek 端点常见）→ À 降级成「不显示」，也不每回合再试
+            Err(_) => self.balance_supported = false,
+        }
+    }
+
+    /// 退避重试：见分支里的两条去处。
+    fn on_retry(&mut self, key: String, text: String, retry: Option<crate::ui::Retry>) {
+        // 退避重试 + **回合在跑** → 状态栏右下角；其余（扩展的 `ui.progress` / 一轮之外的
+        // 后台重试，如余额查询）仍然进消息流，同 `key` 就地更新一个块。
+        match retry {
+            Some(info) if self.busy => self.show_retry(&key, info),
+            _ => self.push_retry(&key, &text),
         }
     }
 
@@ -1494,11 +1558,26 @@ impl App {
         }
     }
 
+    /// 命令**总入口**：只做分派 —— 一组命令一个 `cmd_xxx`，各自返回「这一组认不认这个名字」。
+    ///
+    /// 名字不重叠，所以顺序无关；用 `||` 串起来就不必再维护一个「谁先谁后」的表。
     fn command(&mut self, cmd: &str) {
         let (name, arg) = match cmd.split_once(char::is_whitespace) {
             Some((n, a)) => (n, a.trim()),
             None => (cmd, ""),
         };
+        let handled = self.cmd_view(name, arg)
+            || self.cmd_agent(name, arg)
+            || self.cmd_model(name, arg)
+            || self.cmd_session(name)
+            || self.cmd_task(name, arg);
+        if !handled {
+            self.push_notice(&format!("未知命令：/{name}（/help 看列表）"));
+        }
+    }
+
+    /// 视图类：`/help` 面板、`/cd` 换目录、`/tab` 换正文区。
+    fn cmd_view(&mut self, name: &str, arg: &str) -> bool {
         match name {
             "help" => {
                 // 帮助走**面板**（不进消息流）：把输入框变成 `/`，面板就把所有命令连同说明列出来
@@ -1506,6 +1585,20 @@ impl App {
                 self.input.set_text("/");
                 self.help_panel = true;
             }
+            "cd" => self.change_dir(arg),
+            "tab" => self.switch_tab(arg.trim()),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 子 agent：查（`/info`）/ 停（`/cancel`）/ 递话（`/send`）/ 连人带壳干掉（`/exit <名字>`）。
+    fn cmd_agent(&mut self, name: &str, arg: &str) -> bool {
+        match name {
+            "info" => self.agents_info(arg.trim()),
+            "cancel" => self.cancel_agents(arg.trim()),
+            "send" => self.send_to_agent(arg),
+            // `/exit` 不带参数才是退出 TUI；带参数是「退掉那个 agent」
             "exit" => {
                 if arg.trim().is_empty() {
                     self.should_quit = true;
@@ -1513,10 +1606,14 @@ impl App {
                     self.kill_agents(arg.trim());
                 }
             }
-            "info" => self.agents_info(arg.trim()),
-            "cancel" => self.cancel_agents(arg.trim()),
-            "send" => self.send_to_agent(arg),
-            "status" => self.with_session("状态", |s| s.usage_report()),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 模型与上下文：`/model`、`/thinking`、`/compact` —— 都只改**本会话**。
+    fn cmd_model(&mut self, name: &str, arg: &str) -> bool {
+        match name {
             "model" => {
                 if arg.is_empty() {
                     self.with_session("当前模型", |s| s.config.model.clone());
@@ -1561,76 +1658,15 @@ impl App {
                     )
                 });
             }
-            "cd" => self.change_dir(arg),
-            "tab" => self.switch_tab(arg.trim()),
-            "task" => {
-                // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
-                let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
-                    self.task_state.get_or_init(Default::default);
-                let children = self.task_children.clone();
-                let sub = arg.split_whitespace().next().unwrap_or("");
-                match sub {
-                    "" | "all" => {
-                        // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
-                        self.task_panel(&tasks, &children, sub.is_empty());
-                    }
-                    // 其余：**手动 spawn**（`/task` 只剩“创建”这一件事；
-                    // 查/停/递话在 `/info` `/cancel` `/exit` `/send`）
-                    _ => {
-                        // 其余一律当**任务描述**：手动 spawn 一个 subagent（不经过模型）。
-                        // 开头的 `key=value` 是旋钮（`agent=` / `tools=` / `name=` / `mode=`），
-                        // 剩下的整行是任务描述 —— 所以 prompt 里出现 `=` 也不会被误伤。
-                        let (knobs, prompt, rejected) = split_knobs(arg);
-                        if let Some(token) = rejected {
-                            self.push_notice(&format!(
-                                "`{token}` 不是 `/task` 的旋钮（认 agent / tools / name / mode）：\
-                                 它被当成任务描述的一部分了"
-                            ));
-                        }
-                        if prompt.trim().is_empty() {
-                            self.push_notice(
-                                "`/task <任务描述>`；也可以前面加旋钮：\
-                                 `/task agent=case-fixer 修 cases/xxx`",
-                            );
-                            return;
-                        }
-                        let spec = crate::tools::hub::task::Spawn {
-                            text: prompt.to_string(),
-                            agent: knobs.get("agent").cloned(),
-                            tools: knobs.get("tools").cloned(),
-                            name: knobs.get("name").cloned(),
-                            mode: knobs
-                                .get("mode")
-                                .cloned()
-                                .unwrap_or_else(|| "once".to_string()),
-                            workspace: None,
-                            pie: None,
-                            max_workers: None,
-                            // agent 定义的正文 / 配置覆盖，由 `task::spawn` 去解析填充
-                            system: None,
-                            config: None,
-                            // 谁派的 = 当前会话（TUI 里就是根会话）
-                            parent: crate::tools::hub::task::logical_id(
-                                &self.storage.sessions(),
-                                self.task_children.parent().unwrap_or(&self.task_children),
-                            ),
-                        };
-                        match crate::tools::hub::task::spawn(
-                            &self.storage,
-                            None, // TUI 拿不到父会话的 Config 引用：子进程自己按环境解析配置
-                            &tasks,
-                            &children,
-                            spec,
-                        ) {
-                            Ok(text) => {
-                                self.task_hint_at = None;
-                                self.push_notice(&text);
-                            }
-                            Err(e) => self.push_notice(&e),
-                        }
-                    }
-                }
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// 会话自身：报告 / 换窗口 / 清历史 / 落盘 / 余额。
+    fn cmd_session(&mut self, name: &str) -> bool {
+        match name {
+            "status" => self.with_session("状态", |s| s.usage_report()),
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
                 self.pending = status::Pending::None;
@@ -1662,7 +1698,87 @@ impl App {
                 Err(e) => format!("保存失败: {e}"),
             }),
             "balance" => self.spawn_fetch_balance(true),
-            other => self.push_notice(&format!("未知命令：/{other}（/help 看列表）")),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `/task`：不带参数（或 `all`）= 列任务看板；其余一律当**任务描述**，手动派一个 subagent。
+    fn cmd_task(&mut self, name: &str, arg: &str) -> bool {
+        if name != "task" {
+            return false;
+        }
+        // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
+        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let children = self.task_children.clone();
+        let sub = arg.split_whitespace().next().unwrap_or("");
+        match sub {
+            // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
+            "" | "all" => self.task_panel(&tasks, &children, sub.is_empty()),
+            // 其余：**手动 spawn**（`/task` 只剩“创建”这一件事；
+            // 查/停/递话在 `/info` `/cancel` `/exit` `/send`）
+            _ => self.spawn_task(&tasks, &children, arg),
+        }
+        true
+    }
+
+    /// `/task <任务描述>`：不经过模型，直接派一个 subagent。
+    fn spawn_task(
+        &mut self,
+        tasks: &std::sync::Arc<crate::tools::hub::task::Tasks>,
+        children: &std::path::Path,
+        arg: &str,
+    ) {
+        // 开头的 `key=value` 是旋钮（`agent=` / `tools=` / `name=` / `mode=`），
+        // 剩下的整行是任务描述 —— 所以 prompt 里出现 `=` 也不会被误伤。
+        let (knobs, prompt, rejected) = split_knobs(arg);
+        if let Some(token) = rejected {
+            self.push_notice(&format!(
+                "`{token}` 不是 `/task` 的旋钮（认 agent / tools / name / mode）：\
+                 它被当成任务描述的一部分了"
+            ));
+        }
+        if prompt.trim().is_empty() {
+            self.push_notice(
+                "`/task <任务描述>`；也可以前面加旋钮：\
+                 `/task agent=case-fixer 修 cases/xxx`",
+            );
+            return;
+        }
+        let spec = crate::tools::hub::task::Spawn {
+            text: prompt.to_string(),
+            agent: knobs.get("agent").cloned(),
+            tools: knobs.get("tools").cloned(),
+            name: knobs.get("name").cloned(),
+            mode: knobs
+                .get("mode")
+                .cloned()
+                .unwrap_or_else(|| "once".to_string()),
+            workspace: None,
+            pie: None,
+            max_workers: None,
+            // agent 定义的正文 / 配置覆盖，由 `task::spawn` 去解析填充
+            system: None,
+            config: None,
+            // 谁派的 = 当前会话（TUI 里就是根会话）
+            parent: crate::tools::hub::task::logical_id(
+                &self.storage.sessions(),
+                self.task_children.parent().unwrap_or(&self.task_children),
+            ),
+        };
+        match crate::tools::hub::task::spawn(
+            &self.storage,
+            None, // TUI 拿不到父会话的 Config 引用：子进程自己按环境解析配置
+            tasks,
+            children,
+            spec,
+        ) {
+            Ok(text) => {
+                self.task_hint_at = None;
+                self.push_notice(&text);
+            }
+            Err(e) => self.push_notice(&e),
         }
     }
 
@@ -3017,9 +3133,43 @@ impl App {
 
     // ---------------------------------------------------------------- 渲染
 
+    /// 每帧的**布局**：面板 / 输入框的高度要各自算出来，所以顺序是「内容先定 → 切区块 → 画」。
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
 
+        // 面板的内容（以及它带出的状态同步）要在切布局之前定：它的行数就是面板区的高度
+        let mut panel = self.panel_view();
+        self.panel_fill(&mut panel);
+
+        // 宽度要传进去：输入框现在是**软换行**的，长行会折成多行、高度跟着长
+        // （`Borders::TOP` 不占左右格，所以可用宽 = 整区宽度）。
+        let input_height = self.input.desired_height(area.width);
+        // 状态行（模型 / 工作目录 / 上下文用量 / 活动指示）在最**下**方——像 codex / claude code
+        // 那样当状态栏用：消息流从屏幕第一行开始，底部一整块 chrome（面板 + 输入框 + 状态）。
+        let [body, palette_area, input, status_row] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(panel.len() as u16),
+            Constraint::Length(input_height),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        let now = Instant::now();
+        self.sync_tabs(now);
+        self.render_body(frame, body);
+        if !panel.is_empty() {
+            frame.render_widget(Paragraph::new(panel), palette_area);
+        }
+        self.render_input(frame, input);
+        self.render_status(frame, status_row, area.width, now);
+        self.paint_toasts(frame, area, input.y, now);
+    }
+
+    /// 面板这一帧的**主体**：对话框 / `/task` 信息面板 / 补全候选（三者只有一个赢）。
+    ///
+    /// 顺手把「输入一变 → 恢复被 `Esc` 收起的补全、收起 `/task` 面板」的状态同步做掉：
+    /// 这三件事全都靠上一帧的输入文本判，散在 `render` 里很容易漏掉其中一件。
+    fn panel_view(&mut self) -> Vec<ratatui::text::Line<'static>> {
         // 输入一变就恢复被 `Esc` 收起的补全面板
         let text = self.input.text();
         if text != self.last_input {
@@ -3040,7 +3190,7 @@ impl App {
         {
             self.info_panel = None;
         }
-        let mut panel = if !self.asks.is_empty() {
+        if !self.asks.is_empty() {
             self.ask_panel_lines()
         } else if let Some((_, body)) = &self.info_panel {
             match body {
@@ -3062,7 +3212,12 @@ impl App {
             Vec::new()
         } else {
             palette::panel_lines(&matches, self.palette_index, &self.palette)
-        };
+        }
+    }
+
+    /// 面板的**补充行**：`/help` 脚注 / 出站队列 / 文件补全的降级说明（优先级依次降低，
+    /// 所以后两条只在面板还空着时才顶上去）。
+    fn panel_fill(&mut self, panel: &mut Vec<ratatui::text::Line<'static>>) {
         // `/help` 的脚注：非 `/` 的入口（`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）
         if self.help_panel && self.asks.is_empty() && !self.palette_hidden && !panel.is_empty() {
             panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
@@ -3079,7 +3234,7 @@ impl App {
             && self.asks.is_empty()
             && let Some(key) = self.tabs.active_key()
         {
-            panel = self.outbox_lines(key);
+            *panel = self.outbox_lines(key);
         }
         // 文件补全的降级说明：只在 `@` 面板开着时补一行
         if self.asks.is_empty()
@@ -3091,21 +3246,10 @@ impl App {
                 self.palette.style_faint(),
             )));
         }
+    }
 
-        // 宽度要传进去：输入框现在是**软换行**的，长行会折成多行、高度跟着长
-        // （`Borders::TOP` 不占左右格，所以可用宽 = 整区宽度）。
-        let input_height = self.input.desired_height(area.width);
-        // 状态行（模型 / 工作目录 / 上下文用量 / 活动指示）在最**下**方——像 codex / claude code
-        // 那样当状态栏用：消息流从屏幕第一行开始，底部一整块 chrome（面板 + 输入框 + 状态）。
-        let [body, palette_area, input, status_row] = Layout::vertical([
-            Constraint::Min(3),
-            Constraint::Length(panel.len() as u16),
-            Constraint::Length(input_height),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-
-        let now = Instant::now();
+    /// 每帧一次的「跟着文件」动作：`/task` 计数与文件 tab 的新行。
+    fn sync_tabs(&mut self, now: Instant) {
         self.refresh_task_hint(now);
         // 跟文件的 tab：读新行 → 它读到的 user 消息从出站队列里摸掉（队列真相只有 `outbox` 一份）
         if let Some((key, read)) = self.tabs.poll(now)
@@ -3121,25 +3265,28 @@ impl App {
                 self.outbox.remove(&key);
             }
         }
-        // 正文区：**当前 tab** 优先（它自己画、自己管滚动），否则画布，最后才是消息流。
-        // 三者用的是同一个 [`Transcript`]（消息流那块是 `self.transcript`）。
+    }
+
+    /// 正文区：**当前 tab** 优先（它自己画、自己管滚动），否则画布，最后才是消息流。
+    /// 三者用的是同一个 [`Transcript`]（消息流那块是 `self.transcript`）。
+    fn render_body(&mut self, frame: &mut Frame, area: Rect) {
         if let Some((tab_body, tab_bar)) =
             self.tabs
-                .render_active(frame, body, &self.palette, self.lean)
+                .render_active(frame, area, &self.palette, self.lean)
         {
             // 正文区归 tab：命中判定（鼠标）算到它头上
             self.body = tab_body;
             self.bar = tab_bar;
         } else {
             self.transcript
-                .render(frame, body, &self.palette, self.lean);
+                .render(frame, area, &self.palette, self.lean);
             self.body = self.transcript.body;
             self.bar = self.transcript.bar;
         }
+    }
 
-        if !panel.is_empty() {
-            frame.render_widget(Paragraph::new(panel), palette_area);
-        }
+    /// 输入框 + 插入符。
+    fn render_input(&mut self, frame: &mut Frame, area: Rect) {
         let asking = !self.asks.is_empty();
         // 视图不自造 placeholder（= `None`）：**与主界面保持一致**（`status::hint_text` 那句）。
         let tab_hint: Option<String> = None;
@@ -3152,14 +3299,17 @@ impl App {
             self.palette.style_faint(),
         );
         self.input
-            .render(frame, input, &self.palette, self.focused && !asking);
+            .render(frame, area, &self.palette, self.focused && !asking);
         // 插入符只在主输入框有焦点时摆：对话框开着时光标不该在输入框里闪。
         self.caret = if asking {
             None
         } else {
             self.input.caret_position()
         };
-        // 状态栏：整个界面唯一一处常驻 chrome，放最下方（避开消息流的第一眼位置）
+    }
+
+    /// 状态栏：整个界面唯一一处常驻 chrome，放最下方（避开消息流的第一眼位置）。
+    fn render_status(&mut self, frame: &mut Frame, area: Rect, width: u16, now: Instant) {
         frame.render_widget(
             Paragraph::new(status::status_line(
                 &self.palette,
@@ -3167,20 +3317,23 @@ impl App {
                 self.activity,
                 self.frame,
                 now,
-                area.width,
+                width,
                 self.balance.as_deref(),
                 self.focused,
                 &self.status_extra,
             )),
-            status_row,
+            area,
         );
-        // 右下角临时提示：过期的先收掉（每帧一次，所以到点最多差一帧就消）；
-        // 活着的画在**所有控件之后**——它是浮层。
+    }
+
+    /// 右下角临时提示：过期的先收掉（每帧一次，所以到点最多差一帧就消）；
+    /// 活着的画在**所有控件之后**——它是浮层。
+    fn paint_toasts(&mut self, frame: &mut Frame, area: Rect, above: u16, now: Instant) {
         if self.toast.as_ref().is_some_and(|t| t.until <= now) {
             self.toast = None;
         }
         if let Some(toast) = &self.toast {
-            self.paint_toast(frame, area, input.y, toast);
+            self.paint_toast(frame, area, above, toast);
         }
     }
 
