@@ -24,7 +24,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 ## 1. API 面
 
-### 1. `Pie`（~35 个 `pub fn`）
+### 1. `Pie`（37 个 `pub fn`）
 
 
 **配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
@@ -35,7 +35,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 `Id("c03")` 按名字 / `Dir(&p)` 按路径；等价 CLI 的 `-r` 与 `-s`）/ `attach(ws, Attach)`（用现成配置）/
 `fork(Inherit, Name)`（`Name::Auto` 自动名 / `Name::Id("writer")` 团队里按名字寻址）/
 `ephemeral()`（**暂存视图**：目录在 `.staging/`、活不过进程）/ `save` / `session_id` / `session_dir` /
-`history` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
+`history` / `history_arc` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
 
 **agent 之间递话**（见 §1.7）：`send(to, prompt).await`（话进对方收件箱）/ `recv(timeout).await`（成员自己等活）
 
