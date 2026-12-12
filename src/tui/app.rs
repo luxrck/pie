@@ -150,6 +150,8 @@ enum Surface {
     Input,
     /// 消息流 / REPL 画布右缘的滚动条（当前视图一份；只跳/滚当前视图，不产生选区）
     Scrollbar,
+    /// 一次性信息面板（`/task` `/info` 那份）—— 它比可用高度高时能滚。
+    Panel,
 }
 
 /// 屏幕坐标在不在这个区域里（宽/高为 0 的未布局区域一律不算）。
@@ -285,6 +287,13 @@ pub struct App {
     /// 每行带样式档（0 plain / 1 dim / 2 accent），面板默认是 faint —— running 那几行要能亮起来。
     /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
     info_panel: Option<(String, PanelBody)>,
+    /// 信息面板的**滚动偏移**（顶部显示第几行）。只有面板比可用高度高时才不为 0。
+    ///
+    /// 为什么需要它：面板高度原来是 `panel.len()`（有多少行占多少行），
+    /// 长一点的 `/task` / `/info` 会把正文挤成 0 行 —— 然后多出来的部分直接看不见。
+    panel_scroll: usize,
+    /// 上一帧面板占的区域（滚轮命中判定用）。
+    panel_area: Rect,
     /// `/task` 的模型渲染缓存 + 是否有一个在跑
     task_view: TaskViewState,
     /// 面板里 markdown 的渲染缓存（按 `(源, 宽度)` 键 —— 宽度变了要重排表格）
@@ -507,6 +516,8 @@ impl App {
             startup: None,
             task_hint_at: None,
             info_panel: None,
+            panel_scroll: 0,
+            panel_area: Rect::default(),
             task_view: TaskViewState::default(),
             task_view_md: crate::tui::markdown::MarkdownCache::default(),
             task_view_spec,
@@ -717,6 +728,11 @@ impl App {
                         self.drag = Some(Surface::Scrollbar);
                         self.scrollbar_jump(mouse.row);
                     }
+                    // 信息面板：没有可拖的东西（它只能上下滚）—— 按下就当“没按到文本面”
+                    Some(Surface::Panel) => {
+                        self.input.clear_selection();
+                        self.transcript.selection = None;
+                    }
                     None => self.transcript.selection = None,
                 }
             }
@@ -730,6 +746,7 @@ impl App {
                     }
                 }
                 Some(Surface::Scrollbar) => self.scrollbar_jump(mouse.row),
+                Some(Surface::Panel) => {}
                 None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
@@ -769,6 +786,10 @@ impl App {
             Some(Surface::Scrollbar)
         } else if inside(self.body, column, row) {
             Some(Surface::Log)
+        } else if inside(self.panel_area, column, row) {
+            // 面板在布局里是**独立的一段**（不压正文也不压输入框）—— 放最后只是为了避免
+            // 以后谁把面板挪进正文区时抢了 `Log` 的命中。
+            Some(Surface::Panel)
         } else {
             None
         }
@@ -816,8 +837,8 @@ impl App {
         let text = match target {
             Surface::Log => self.body_mut().take_selection_text(),
             Surface::Input => self.input.take_selection(),
-            // 滚动条上没有文本可取（松开就是结束拖动了）
-            Surface::Scrollbar => None,
+            // 滚动条 / 信息面板上没有文本可取（松开就是结束拖动了）
+            Surface::Scrollbar | Surface::Panel => None,
         };
         let Some(text) = text else {
             return;
@@ -913,6 +934,11 @@ impl App {
             // 这样 `-r` 回来连按 PgUp 就能把当初的提问一条条提上来；否则滚消息流。
             // PgDn 只在「已经在翻历史」时接历史，否则照旧滚（否则滚上去之后 PgDn 回不到底部）。
             // 滚消息流：**PgUp = 看更早**（正），与滚轮 / Alt+↑ 同向；以前写成 `-8` 会往底部跑（已修）。
+            //
+            // **信息面板开着时先滚它**：那块是“我正在看的东西”，PgUp 去偷偷滚背后
+            // 的消息流等于没反应（面板盖在上半屏，滚动结果看不见）。
+            (KeyCode::PageUp, ..) if self.info_panel.is_some() => self.panel_scroll_by(8),
+            (KeyCode::PageDown, ..) if self.info_panel.is_some() => self.panel_scroll_by(-8),
             (KeyCode::PageUp, ..)
                 if self.input.has_history()
                     && (self.input.is_empty() || self.input.history_active()) =>
@@ -2122,6 +2148,7 @@ impl App {
         if self.info_panel.is_some() {
             // `/task` 那种一次性信息面板：Esc 收它（与补全面板同一档 —— 第一下只收界面）
             self.info_panel = None;
+            self.panel_scroll = 0;
         } else if self.palette_visible() {
             // 面板开着就先收面板（Esc 第一下只收面板，不当停止键）
             self.palette_hidden = true;
@@ -3016,7 +3043,28 @@ impl App {
             self.input.wheel(mouse);
             return;
         }
+        // 悬在**信息面板**上：滚面板（长的 `/task` / `/info` 否则后半截根本看不到）
+        if self.surface_at(mouse.column, mouse.row) == Some(Surface::Panel) {
+            self.panel_scroll_by(delta);
+            return;
+        }
         self.body_mut().scroll(delta);
+    }
+
+    /// 滚信息面板。`delta` 与 [`tabs::Tab::scroll`] **同一个口径**：**正 = 往更早处**（往上）。
+    ///
+    /// 上限不在这里夹 —— 只有 `render` 知道面板当时给了几行，那里一并 clamp。
+    fn panel_scroll_by(&mut self, delta: i32) {
+        if self.info_panel.is_none() {
+            return;
+        }
+        self.panel_scroll = if delta >= 0 {
+            self.panel_scroll.saturating_sub(delta as usize)
+        } else {
+            self.panel_scroll
+                .saturating_add(delta.unsigned_abs() as usize)
+        };
+        self.needs_draw = true;
     }
 
     fn push_notice(&mut self, text: &str) {
@@ -3137,21 +3185,59 @@ impl App {
         // 宽度要传进去：输入框现在是**软换行**的，长行会折成多行、高度跟着长
         // （`Borders::TOP` 不占左右格，所以可用宽 = 整区宽度）。
         let input_height = self.input.desired_height(area.width);
+        // 面板高度**封顶**：给正文留至少 `MIN_BODY` 行 + 输入框 + 状态栏。
+        //
+        // 原来是 `Constraint::Length(panel.len())` —— 面板有多少行就占多少行。长的
+        // `/task` / `/info` 会把正文挤成 0 行，而多出来的部分**谁也看不见**（`Layout` 不给滚动）。
+        // 现在：超了就只给一块，剩下的靠 `panel_scroll` 翻。
+        const MIN_BODY: u16 = 3;
+        let chrome = input_height.saturating_add(1);
+        let max_panel = area.height.saturating_sub(chrome).saturating_sub(MIN_BODY);
+        let total = panel.len();
+        let avail = (total as u16).min(max_panel);
+        // 装不下就留一行做「上面/下面还有多少」的提示
+        let needs_scroll = total > avail as usize;
+        let content_h = if needs_scroll {
+            avail.saturating_sub(1)
+        } else {
+            avail
+        } as usize;
+        self.panel_scroll = self.panel_scroll.min(total.saturating_sub(content_h));
+        let scroll = self.panel_scroll;
+        let mut rows: Vec<Line<'static>> = panel.into_iter().skip(scroll).take(content_h).collect();
+        if needs_scroll {
+            let below = total.saturating_sub(scroll + rows.len());
+            let mut hint = String::new();
+            if scroll > 0 {
+                hint.push_str(&format!("▲ 上面还有 {scroll} 行"));
+            }
+            if below > 0 {
+                if !hint.is_empty() {
+                    hint.push_str(" · ");
+                }
+                hint.push_str(&format!("▼ 下面还有 {below} 行"));
+            }
+            hint.push_str("（PgUp/PgDn 或滚轮）");
+            rows.push(Line::from(Span::styled(hint, self.palette.style_faint())));
+        }
+        let panel_h = rows.len() as u16;
+
         // 状态行（模型 / 工作目录 / 上下文用量 / 活动指示）在最**下**方——像 codex / claude code
         // 那样当状态栏用：消息流从屏幕第一行开始，底部一整块 chrome（面板 + 输入框 + 状态）。
         let [body, palette_area, input, status_row] = Layout::vertical([
-            Constraint::Min(3),
-            Constraint::Length(panel.len() as u16),
+            Constraint::Min(MIN_BODY),
+            Constraint::Length(panel_h),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .areas(area);
+        self.panel_area = palette_area;
 
         let now = Instant::now();
         self.sync_tabs(now);
         self.render_body(frame, body);
-        if !panel.is_empty() {
-            frame.render_widget(Paragraph::new(panel), palette_area);
+        if !rows.is_empty() {
+            frame.render_widget(Paragraph::new(rows), palette_area);
         }
         self.render_input(frame, input);
         self.render_status(frame, status_row, area.width, now);
@@ -3182,6 +3268,7 @@ impl App {
             .is_some_and(|(for_input, _)| *for_input != self.input.text())
         {
             self.info_panel = None;
+            self.panel_scroll = 0; // 下次开面板从头看，不要接着上次的位置
         }
         if !self.asks.is_empty() {
             self.ask_panel_lines()
@@ -3370,7 +3457,20 @@ impl App {
                 (0..buffer.area.width)
                     .filter_map(|x| {
                         let symbol = buffer[(x, y)].symbol();
-                        // 宽字符（中文等）的后半格 symbol 是空串 → 跳过，不然会拼出“你 好”
+                        // 宽字符（中文等）占两格：后半格在 TestBackend 里是**一个空格**
+                        // （不是空串）—— 不跳过就会拼出「你 好」。用前一格的**显示宽度**判，
+                        // 比看当前格是不是空串可靠。
+                        if symbol == " "
+                            && x > 0
+                            && buffer[(x - 1, y)]
+                                .symbol()
+                                .chars()
+                                .map(crate::tui::pane::char_width)
+                                .sum::<usize>()
+                                >= 2
+                        {
+                            return None;
+                        }
                         (!symbol.is_empty()).then(|| symbol.to_string())
                     })
                     .collect::<String>()
@@ -3746,6 +3846,42 @@ mod tests {
 
     fn test_app() -> App {
         app_with_rx().0
+    }
+
+    /// 信息面板比可用高度高时：**面板封顶**（不把正文挤没）+ PgUp/PgDn 能翻 + 底部一行提示。
+    ///
+    /// 原来的面板高度是 `panel.len()`：长一点的 `/task` / `/info` 会把正文挤成 0 行，
+    /// 而多出来的部分根本没地方显示（`Layout` 不会给它滚动）。
+    #[test]
+    fn a_tall_info_panel_scrolls_instead_of_eating_the_body() {
+        let mut app = test_app();
+        app.input.set_text("/task");
+        let lines: Vec<(String, u8)> = (0..60).map(|i| (format!("row-{i}"), 0)).collect();
+        app.info_panel = Some(("/task".to_string(), PanelBody::Lines(lines)));
+
+        let text = app.render_to_string(40, 20);
+        // 面板封顶：没占满整屏，正文仍至少有 MIN_BODY 行
+        assert!(
+            app.panel_area.height < 20,
+            "面板不该吃掉整屏：{}",
+            app.panel_area.height
+        );
+        assert!(app.body.height >= 3, "正文被挤没了：{}", app.body.height);
+        // 第一屏只看得到开头 + “下面还有”的提示
+        assert!(text.contains("row-0"), "{text}");
+        assert!(!text.contains("row-59"), "第一屏不该看到尾部：{text}");
+        assert!(text.contains("下面还有"), "该有一行提示：{text}");
+
+        // PgDn 往下翻：头部不见了，提示变成“上面还有”
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let text = app.render_to_string(40, 20);
+        assert!(!text.contains("row-0\n"), "翻下去之后头部该滚走：{text}");
+        assert!(text.contains("上面还有"), "该提示上面还有：{text}");
+
+        // 面板收起后滚动位置复位（下次开面板从头看）
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.info_panel.is_none());
+        assert_eq!(app.panel_scroll, 0, "收起面板该把滚动位置归零");
     }
 
     /// 建 App + 事件接收端（需要等后台任务（回合 / `!cmd`）回传事件时用）。
