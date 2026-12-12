@@ -240,10 +240,12 @@ pub fn compact_session_tracked(
     ));
 
     // 重开窗口：system 不动，旧摘要留着（不入档），后面接新摘要
-    // 记账：被归档的是 `[1, len-1]` 这一段（两端都要是真消息）
+    // 记账：被归档的是 `[1, len-1]` 这一段 —— 端点取这一段里**第一条 / 最后一条真消息**：
+    // 换过窗口之后这一段开头全是窗口摘要（`ids` 是 `None`），死取第 1 条就再也拿不到 range，
+    // 整条记账被丢掉 → 折叠只留在内存里，重开 / `-r` 就退化回全量（2026-12-12 实测事故）。
     let range = tracked
         .as_mut()
-        .and_then(|t| t.span(1, messages.len().saturating_sub(1)));
+        .and_then(|t| t.span_real(1, messages.len().saturating_sub(1)));
     let text = summary.content.as_ref().map(|c| c.text());
     let mut rebuilt: Vec<Message> = Vec::with_capacity(2 + old_summaries.len());
     rebuilt.push(messages[0].clone());
@@ -319,6 +321,17 @@ impl Tracked<'_> {
         let a = self.ids.get(from)?.clone()?;
         let b = self.ids.get(to)?.clone()?;
         Some((a, b))
+    }
+
+    /// 同上，但端点取区间里**第一条 / 最后一条真消息**（跳过头尾的摘要条）。
+    ///
+    /// 会话级压缩（`/clear`）必须走这条：换过一次窗口之后，视图开头是窗口摘要（`ids = None`），
+    /// 死取 `from` 永远拿不到端点 → 记账被静默丢掉 → 折叠只存在于内存，重开就退化。
+    fn span_real(&self, from: usize, to: usize) -> Option<(String, String)> {
+        let span = self.ids.get(from..to.checked_add(1)?)?;
+        let first = span.iter().find_map(|id| id.clone())?;
+        let last = span.iter().rev().find_map(|id| id.clone())?;
+        Some((first, last))
     }
 }
 

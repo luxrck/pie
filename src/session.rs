@@ -808,6 +808,10 @@ impl Session {
                 "历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
+        // 视图之外的状态（`system` / `usage` / 压缩流水 / 工具状态）先重放：**必须在下面
+        // 「按 `windows` 重建窗口摘要」之前** —— 那份列表就是从 `compaction_event` 条目补出来的，
+        // 晚于它重建就是空跑（v3 会话从此只剩 `project()` 投影那一份摘要）。
+        session.replay_custom();
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
         // fork 前缀里的也算（它同样是这段对话的"问过几句"）
         session.turn_count = restored
@@ -832,6 +836,24 @@ impl Session {
         // 文件里的旧 system（提示词 / 窗口摘要）都已丢掉 → 按 `windows` 列表**重建**窗口摘要：
         // 摘要文本随 `head/tail` 配置与提示词变化，重建比留着旧的更准。
         let window_summaries = session.window_summary_messages();
+        // 去重：账本里那条折叠（`compaction{kind:session}`）被 `project()` 投影成一条 assistant
+        // 摘要，而下面又按 `windows` 重建一份 system 摘要 —— 同一块出现两遍（实测：一块窗口的
+        // 头一条就是这份重复体，而且它会被下一次 `/clear` 当成普通消息归档进新块）。
+        // 重建那份才是唯一来源（跟着 `head/tail` 配置走）；`windows` 一份都没有
+        // （`[compaction.session]` 关掉 / 块被删）时才留着投影那份，否则就什么都没了。
+        if !window_summaries.is_empty() {
+            let mut i = 0;
+            while i < restored.len() {
+                if Self::is_fold_summary(&restored[i]) {
+                    restored.remove(i);
+                    if i < restored_ids.len() {
+                        restored_ids.remove(i);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
         let window_count = window_summaries.len();
         session.messages.extend(window_summaries);
         session.messages.extend(restored);
@@ -844,13 +866,21 @@ impl Session {
         ids.resize(session.messages.len(), None); // 老格式（v1）没有 id → 补 None
         session.ids = ids;
         // 工具 / 扩展状态：从 `custom` 条目重放（exec 追加聚合、`tool:*` 覆盖）
-        session.replay_custom();
         // 重放出来的是"日志里那份"（`system` patch 折叠的结果）→ 它就是基线：
         // 下面按配置重建时，两者的差别会被记成一条新 patch（对齐 pi：转录记它有的，配置是期望值，
         // 差别追加成 patch）。
         session.system.logged = Some(system_state(&session.system.prompt));
         session.sync_system(SystemSync::Full);
         Ok(session)
+    }
+
+    /// 账本里的折叠（`compaction{kind:session}`）被投影成的那条消息 —— 正文就是窗口摘要本身
+    /// （`project()` 给的是 `assistant` + `synthetic`，前缀标记与 [`context::window_summary_text`] 共一个）。
+    ///
+    /// 载入时要认得它：`window_summary_messages()` 会按 `compaction.windows` **重建**同一份摘要，
+    /// 投影那份留着就是同一段历史出现两遍，而且它会被下一次 `/clear` 当成普通消息归档进新块。
+    fn is_fold_summary(m: &Message) -> bool {
+        m.synthetic && m.content_text().starts_with(context::WINDOW_SUMMARY_MARKER)
     }
 
     /// 按 `self.compaction.windows` 生成历史窗口的摘要 system 消息（`compaction.session` 关掉就不生成）。
@@ -3168,6 +3198,13 @@ impl Session {
                 self.compaction.events.push(event);
             }
         }
+        // 游标对齐：这些事件已经落过盘了（从日志里读回来的；老格式那几条来自 `meta.json`，
+        // 那份文件还在）→ 下次 `save` 别再写一遍。不设的话每次重开后的第一次 save 会把整条
+        // 横水重写（实测：同一块在账本里出现过 6 次）。
+        self.custom_written.insert(
+            "compaction_events".to_string(),
+            json!(self.compaction.events.len()),
+        );
         for (custom_type, data) in tools {
             self.replay_tool_state(&custom_type, &data);
         }
@@ -5169,6 +5206,81 @@ mod tests {
         // 第二次 /clear：新窗口里没东西可归档 → 块数不变
         assert_eq!(s.clear_window().expect("再来一次"), 1);
         assert_eq!(s.compaction.windows.len(), 1);
+    }
+
+    /// 第二次 `/clear` 也得**记进账本**（`compaction{kind:session, range}`）：换过窗口之后
+    /// 视图开头是窗口摘要（`ids = None`），端点在死取第 1 条时永远为 `None` → 折叠只留在内存里，
+    /// 重开 / `-r` 就退化回全量（2026-12-12 实测：重启后 1.28M → 400）。
+    ///
+    /// 顺带钉住两件事：载入时**同一块不要两份摘要**（账本投影一份 + `windows` 重建一份）、
+    /// 重开后的 `save` 不把压缩流水整条重写。
+    #[test]
+    fn a_second_clear_window_survives_a_reload() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("clear-twice");
+        // 开着会话级压缩（= 载入时会从 `windows` 重建摘要，去重那条路才跑得到）
+        let config = Config {
+            compaction: Some(config::CompactionConfig::default()),
+            ..Config::default()
+        };
+        let mut s = Session::at(dir.join("s.jsonl"), &config, llm(), registry());
+        s.push_user("第一问");
+        s.push_message(Message::assistant("第一答"));
+        assert_eq!(s.clear_window().expect("归档成功"), 1, "一个窗口块");
+
+        // 新窗口里再聊两句：这一段才是第二次 `/clear` 要归档的东西
+        s.push_user("第二问");
+        s.push_message(Message::assistant("第二答"));
+        assert_eq!(s.clear_window().expect("再来一次"), 2, "两个窗口块");
+        assert_eq!(s.messages.len(), 3, "system + 两块摘要：{:?}", s.messages);
+        s.save().expect("save");
+
+        let log = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
+        assert_eq!(
+            log.matches("\"type\":\"compaction\"").count(),
+            2,
+            "两次 `/clear` 各要有一条会话级折叠：{log}"
+        );
+
+        // save → load：历史不能又回来（折叠得是持久的），摘要也不能出现两份
+        let mut back =
+            Session::load(&s.path, &config, s.llm.clone(), s.registry.clone()).expect("load");
+        assert_eq!(
+            back.messages.len(),
+            3,
+            "system + 两块重建的摘要（没有原文、也没有重复的投影摘要）：{:?}",
+            back.messages
+                .iter()
+                .map(|m| m.content_text())
+                .collect::<Vec<_>>()
+        );
+        let summaries = back
+            .messages
+            .iter()
+            .filter(|m| m.content_text().starts_with(context::WINDOW_SUMMARY_MARKER))
+            .count();
+        assert_eq!(summaries, 2, "一块一份摘要：{:?}", back.messages);
+        assert!(
+            back.messages.iter().all(|m| m.role == "system"),
+            "重建的窗口摘要得是 system（旧 system 一律丢、按 `windows` 重建）：{:?}",
+            back.messages
+                .iter()
+                .map(|m| m.role.as_str())
+                .collect::<Vec<_>>()
+        );
+        // `ids` 要与视图对齐（下一次 `/clear` 的记账靠它翻译）
+        assert_eq!(back.ids.len(), back.messages.len());
+        assert!(back.ids[0].is_some(), "第 0 条是真 system entry");
+
+        // 再存一次：压缩流水游标跟着载入对齐了 → 不重写（之前每次重开都写一遍）
+        back.save().expect("save");
+        let log = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
+        assert_eq!(
+            log.matches("\"type\":\"compaction_event\"").count(),
+            2,
+            "流水已落盘的两条不该再写一遍：{log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 工具输出**原样**推给嵌入方：Session 不在这里截断——少显示是展示层的事（TUI 按
