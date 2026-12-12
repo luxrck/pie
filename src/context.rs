@@ -695,6 +695,7 @@ mod tests {
     use super::*;
     use crate::config::{CompactionConfig, SessionCompaction, ToolCompaction};
     use crate::llm::{FunctionCall, ToolCall};
+    use crate::sync::LockExt;
     use serde_json::json;
 
     /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
@@ -713,9 +714,7 @@ mod tests {
     /// 测试会改进程级 `PIE_HOME` → 用全局锁把它们串行化（与 `llm` 的测试共用同一把锁）。
     /// 某个测试 panic 后锁会中毒（这不是错误，只是个测试挂了）→ 继续拿锁，别连锁失败。
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::config::ENV_LOCK.lock_ok()
     }
 
     fn pie_dir_tmp(name: &str) -> PathBuf {

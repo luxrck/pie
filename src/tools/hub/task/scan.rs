@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::sync::LockExt;
+
 /// 一条**从磁盘恢复**的 task：父进程重启之后内存句柄没了，账本还在子会话目录里。
 pub(crate) struct Found {
     pub(crate) name: String,
@@ -290,7 +292,7 @@ fn resident_last(id: &str, dir: &Path, cache: &mut MarkCache) -> String {
 }
 
 fn mark_of(h: &Handle, cache: &mut MarkCache) -> Mark {
-    let done = h.state.lock().unwrap_or_else(|e| e.into_inner()).finished();
+    let done = h.state.lock_ok().finished();
     let last = if h.mode == "resident" && !done {
         resident_last(&h.id, &h.session_dir, cache)
     } else {
@@ -307,7 +309,7 @@ pub(crate) fn marks(
 ) -> BTreeMap<String, Mark> {
     let mut out: BTreeMap<String, Mark> = BTreeMap::new();
     {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         for h in map.values() {
             out.insert(h.id.clone(), mark_of(h, cache));
         }

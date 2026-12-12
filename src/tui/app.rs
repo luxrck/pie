@@ -3628,6 +3628,7 @@ fn normalize_newlines(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::sync::LockExt;
 
     /// `/cd`：切 cwd + 数据目录跟着重解析 + 消息流一条 Notice。
     ///
@@ -6788,9 +6789,7 @@ mod tests {
     /// 不重定向就落到用户真实的 `~/.pie/`。
     #[test]
     fn clear_archives_window_and_reset_wipes_history() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::config::set_env("PIE_HOME", &dir);

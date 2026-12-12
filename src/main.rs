@@ -290,6 +290,8 @@ fn render_progress(notice: &pie::ui::Notice) {
         return;
     }
     let mut err = std::io::stderr().lock();
+    // 这里是 bin crate（只拿得到 `pie::` 的公开面），用不了 lib 内的 `sync::LockExt`——全仓
+    // 只剩这一处裸样板，其余 140+ 处都是 `.lock_ok()`。
     let mut open = open_line().lock().unwrap_or_else(|e| e.into_inner());
     match text {
         // 刷新那一帧（同一个字不重写）

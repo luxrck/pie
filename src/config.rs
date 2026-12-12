@@ -15,6 +15,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+/// `cwd_guard` 是 `#[cfg(test)]` 的，所以 import 也只在这个构建里要。
+#[cfg(test)]
+use crate::sync::LockExt;
+
 // ---------------------------------------------------------------- 拆分后的 re-export
 //
 // 这里原来还住着 `Storage`（→ [`crate::storage`]）与分层 system prompt（→ [`crate::prompt`]），
@@ -796,7 +800,7 @@ impl Default for Config {
 /// ⚠ 所以**一个用例只能取一次**（同一个线程取第二次 = 自己等自己，也是死锁）。
 #[cfg(test)]
 pub(crate) fn cwd_guard() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    ENV_LOCK.lock_ok()
 }
 
 impl Config {
@@ -1655,7 +1659,7 @@ mod tests {
             fn tzset();
         }
 
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old = std::env::var_os("TZ");
         let set_tz = |tz: &str| {
             set_env("TZ", tz);
@@ -1686,7 +1690,7 @@ mod tests {
             fn tzset();
         }
 
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old = std::env::var_os("TZ");
         let set_tz = |tz: &str| {
             set_env("TZ", tz);
@@ -2172,7 +2176,7 @@ lean = true
     /// （数据根照环境算）；以及「显式给了却不存在」必须报错，不许静默退化成默认值。
     #[test]
     fn load_accepts_dir_or_file_and_never_silently_defaults() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let saved_pie = std::env::var_os("PIE_HOME");
         let root = std::env::temp_dir().join(format!("pie-load-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2228,7 +2232,7 @@ lean = true
     /// 没设（空串 / 全空白 = 没设）才用文件里的。
     #[test]
     fn env_wins_over_config_file() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -729,6 +729,7 @@ pub fn project_root_at(from: &Path, markers: &[String]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::{Config, cwd_guard, env_api_key, env_base_url};
+    use crate::sync::LockExt;
 
     /// 数据根目录：`PIE_HOME`（非空）→ `<cwd>/.pie`（存在才算）→ `<home>/.pie`。
     ///
@@ -736,7 +737,7 @@ mod tests {
     /// 而给 `pie_dir` 开注入参数是为了测试拆代码（不干）——那几行直接读代码。
     #[test]
     fn pie_dir_prefers_env_then_home() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old_dir = std::env::var_os("PIE_HOME");
         let old_home = std::env::var_os("HOME");
 
@@ -773,7 +774,7 @@ mod tests {
     /// 作用域根：有 workspace 就 `<ws>/.pie`（不看 cwd）；否则 `<cwd>/.pie`（存在才算）；否则全局。
     #[test]
     fn scope_root_prefers_workspace_then_existing_cwd_pie() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // cwd 与 env 共用一个锁
+        let _g = ENV_LOCK.lock_ok(); // cwd 与 env 共用一个锁
         let old = std::env::var_os("PIE_HOME");
         unset_env("PIE_HOME");
         let saved = std::env::current_dir().unwrap();
@@ -861,7 +862,7 @@ mod tests {
     /// `PIE_HOME` 指到还不存在的目录：照用它（**不回去找 `~/.pie`**），并就地建出来。
     #[test]
     fn storage_from_env_creates_a_missing_pie_dir() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old_dir = std::env::var_os("PIE_HOME");
         let parent = std::env::temp_dir().join(format!("pie-root-missing-{}", std::process::id()));
         let dir = parent.join("nested");
@@ -883,7 +884,7 @@ mod tests {
     /// 不迁移、不清空、不覆盖 —— `<root>` 下已有的一律原样留着，`ensure_*` 只补缺的。
     #[test]
     fn storage_from_env_reuses_an_existing_pie_dir() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old_dir = std::env::var_os("PIE_HOME");
         let old_config = std::env::var_os("PIE_CONFIG_FILE");
         let root = std::env::temp_dir().join(format!("pie-root-legacy-{}", std::process::id()));
@@ -1030,7 +1031,7 @@ mod tests {
     /// 完整默认写进全局根（底座）—— 否则全局那份真配置会被默认值整份盖掉。
     #[test]
     fn setup_writes_a_comment_only_overlay_in_the_scope_and_full_defaults_in_global() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old = std::env::var_os("PIE_CONFIG_FILE");
         unset_env("PIE_CONFIG_FILE");
         let base = std::env::temp_dir().join(format!("pie-setup-overlay-{}", std::process::id()));
@@ -1081,7 +1082,7 @@ mod tests {
     /// `--global`：连目录带配置全写全局根，作用域根一个字节都不建。
     #[test]
     fn setup_global_writes_everything_into_the_global_root() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let old = std::env::var_os("PIE_CONFIG_FILE");
         unset_env("PIE_CONFIG_FILE");
         let base = std::env::temp_dir().join(format!("pie-setup-global-{}", std::process::id()));
@@ -1146,7 +1147,7 @@ mod tests {
     #[test]
     fn ensure_config_file_writes_defaults_once_and_keeps_existing() {
         // 断言里要比 `env_api_key()` / `env_base_url()`：这两项会被其它用例改，得拿住锁
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-setup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);

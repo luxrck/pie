@@ -37,6 +37,7 @@ use crate::llm::{
     LlmClient, LlmError, Message, RequestOptions, ResponseFormat, ToolCall, Usage, UsageTracker,
 };
 use crate::session::Session;
+use crate::sync::LockExt;
 use crate::tools::Registry;
 
 /// SDK 的统一错误：调用方只需要认这一种。
@@ -448,11 +449,7 @@ impl Pie {
 
     /// 累计用量（调用次数 / token / 命中缓存的 token）。
     pub fn usage(&self) -> UsageTracker {
-        self.inner
-            .usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.usage.lock_ok().clone()
     }
 
     /// 端点可用模型 id。
@@ -486,7 +483,7 @@ impl Leased<'_> {
 impl Drop for Leased<'_> {
     fn drop(&mut self) {
         if let Some(s) = self.sess.take() {
-            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Slot::Live(s);
+            *self.slot.lock_ok() = Slot::Live(s);
         }
     }
 }
@@ -518,7 +515,7 @@ impl Pie {
 
     /// 租会话；槽是空的就现建一条**暂存**会话（所以 `p.chat(..)` 不用先落盘）。
     fn lease(&self) -> Result<Leased<'_>> {
-        let mut slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.inner.session.lock_ok();
         match &*slot {
             Slot::Busy => return Err(Error::Busy),
             Slot::Empty => {
@@ -545,7 +542,7 @@ impl Pie {
 
     /// 租一个**已经存在**的会话（空 → `NoConv`，正忙 → `Busy`）：`compact` / `clear` 用。
     fn lease_existing(&self) -> Result<Leased<'_>> {
-        let mut slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.inner.session.lock_ok();
         match std::mem::replace(&mut *slot, Slot::Busy) {
             Slot::Live(s) => {
                 drop(slot);
@@ -564,7 +561,7 @@ impl Pie {
 
     /// 看一眼会话（只读，不租）：槽空或正忙都返回 `None`。
     fn with_session<T>(&self, f: impl FnOnce(&Session) -> T) -> Option<T> {
-        let slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = self.inner.session.lock_ok();
         match &*slot {
             Slot::Live(s) => Some(f(s)),
             _ => None,
@@ -612,10 +609,7 @@ impl Pie {
     ///
     /// 已经有过会话的 `Pie` 不能 attach（要新的一条就 `fork(..)`）。
     pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        if !matches!(
-            &*self.inner.session.lock().unwrap_or_else(|e| e.into_inner()),
-            Slot::Empty
-        ) {
+        if !matches!(&*self.inner.session.lock_ok(), Slot::Empty) {
             return Err(Error::Busy);
         }
         let tools = self.resolved_tools();
@@ -1037,7 +1031,7 @@ impl Pie {
 
     /// 历史快照的**严格版**：没会话 → [`Error::NoConv`]，正忙（回合跑着）→ [`Error::Busy`]。
     pub fn try_history(&self) -> Result<Vec<Message>> {
-        let slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = self.inner.session.lock_ok();
         match &*slot {
             Slot::Live(s) => Ok(s.history()),
             Slot::Busy => Err(Error::Busy),
@@ -1141,7 +1135,7 @@ impl Pie {
         + 'static,
     ) -> Result<crate::event::Subscription> {
         let owning = {
-            let slot = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = self.inner.session.lock_ok();
             match &*slot {
                 Slot::Live(s) => s.on(name, listener),
                 _ => return Err(Error::NoConv),
@@ -1149,11 +1143,7 @@ impl Pie {
         };
         // 长活：owning 那份存在 `Inner` 里（会话换掉时旧凭据只是空转，无害）
         let handle = owning.keep_alive();
-        self.inner
-            .subs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(owning);
+        self.inner.subs.lock_ok().push(owning);
         Ok(handle)
     }
 }
@@ -1476,7 +1466,7 @@ impl Inner {
     /// 把会话的用量并进 `Pie`：**token 覆盖**（取最近一次，与 `Session.usage` / TUI 同口径），
     /// `calls` 累加。
     fn record_session_usage(&self, calls: i64, last: &UsageTracker) {
-        let mut u = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut u = self.usage.lock_ok();
         u.calls += calls;
         fn take(dst: &mut Option<i64>, src: Option<i64>) {
             if src.is_some() {
@@ -1630,10 +1620,7 @@ impl Inner {
 
     /// 记一次成功调用的用量。
     fn record_usage(&self, usage: &Usage) {
-        self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(usage);
+        self.usage.lock_ok().record(usage);
     }
 
     /// 生效的模型：按次覆盖 > 这个 `Pie` 的默认（`config.model`，可被 `Pie::model` 改）。
@@ -2235,7 +2222,7 @@ mod tests {
         .await
         .expect("跑一次");
 
-        let bodies = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let bodies = seen.lock_ok();
         assert!(
             bodies[0].contains("\"model\":\"deepseek-flash\""),
             "{}",
@@ -2277,7 +2264,7 @@ mod tests {
             .llm("hi", LlmOptions::default())
             .await
             .expect("跑一次");
-        let body = seen.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+        let body = seen.lock_ok()[0].clone();
         assert!(body.contains("\"model\":\"m-root\""), "{body}");
         assert!(body.contains("\"reasoning_effort\":\"low\""), "{body}");
         assert!(body.contains("\"temperature\":0.2"), "{body}");
@@ -2294,7 +2281,7 @@ mod tests {
             )
             .await
             .expect("跑一次");
-        let body = seen.lock().unwrap_or_else(|e| e.into_inner())[1].clone();
+        let body = seen.lock_ok()[1].clone();
         assert!(body.contains("\"model\":\"m-call\""), "{body}");
         assert!(
             body.contains("\"temperature\":0.89999"),
@@ -2419,9 +2406,7 @@ mod tests {
     /// ⚠ `open_with` 会 `resync_scope(ws)`，而 `scope_dir` 在 `PIE_HOME` 存在时直接返回全局根 ——
     /// 所以这些用例一律先拿 `ENV_LOCK`（否则并行的环境类用例会把 scope 抢过去）。
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::config::ENV_LOCK.lock_ok()
     }
 
     /// 拿 env 锁并**清掉 `PIE_HOME`**：`Storage::scope_dir` 里 `PIE_HOME` 优先，
@@ -3527,7 +3512,7 @@ mod tests {
             .await
             .expect("第三回合");
 
-        let bodies = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let bodies = seen.lock_ok();
         assert_eq!(bodies.len(), 3, "{bodies:?}");
         assert!(bodies[0].contains("\"name\":\"bash\""), "{}", bodies[0]);
         let second = &bodies[1];
@@ -3609,8 +3594,7 @@ mod tests {
                         .unwrap_or(0);
                     let mut body = vec![0u8; len];
                     let _ = stream.read_exact(&mut body);
-                    sink.lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                    sink.lock_ok()
                         .push(String::from_utf8_lossy(&body).into_owned());
                     let payload = r#"{"id":"stub","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
                     let resp = format!(
@@ -3663,7 +3647,7 @@ mod tests {
                     let mut body = vec![0u8; len];
                     let _ = stream.read_exact(&mut body);
                     let n = {
-                        let mut c = count.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut c = count.lock_ok();
                         c.push(body.len());
                         c.len() - 1
                     };
@@ -3711,7 +3695,7 @@ mod tests {
             .unwrap();
         assert_eq!(got.content, "{}");
         assert!(
-            !seen.lock().unwrap_or_else(|e| e.into_inner())[0].contains("json_object"),
+            !seen.lock_ok()[0].contains("json_object"),
             "普通调用不该开 JSON 模式"
         );
         assert!(seen.lock().unwrap()[0].contains("\"max_tokens\":16"));

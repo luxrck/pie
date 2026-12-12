@@ -23,6 +23,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::sync::LockExt;
+
 /// 同一条告警只打一次（进程级）。
 ///
 /// 为什么需要：`scan` 有**两个**调用者 —— `main` 装工具、每个 `Session` 装扩展钩子。同一条
@@ -32,10 +34,7 @@ fn warn_once(path: &Path, msg: String) {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
         std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let fresh = seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf());
+    let fresh = seen.lock_ok().insert(path.to_path_buf());
     if fresh {
         crate::notice::warn(msg);
     }

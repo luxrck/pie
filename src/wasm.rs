@@ -44,6 +44,7 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::sync::LockExt;
 use crate::tools::{CallFn, Ctx, Registry, SessionView, Status, ToolError, ToolOutput};
 
 /// 一次 guest 调用的**硬上限**（epoch 兜底；合作式取消是主路径，见模块头）。
@@ -566,8 +567,7 @@ fn component(path: &Path) -> Result<Component, String> {
     let cache = COMPONENTS.get_or_init(|| Mutex::new(HashMap::new()));
 
     let cached = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_ok()
         .get(path)
         .filter(|(m, n, _)| *m == mtime && *n == size)
         .map(|(_, _, c)| c.clone());
@@ -578,8 +578,7 @@ fn component(path: &Path) -> Result<Component, String> {
     let compiled = Component::from_file(engine(), path)
         .map_err(|e| format!("wasm 组件编译失败 {}: {e}", path.display()))?;
     cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_ok()
         .insert(path.to_path_buf(), (mtime, size, compiled.clone()));
     Ok(compiled)
 }
@@ -787,7 +786,7 @@ impl LoadedExtension {
     /// fail-open：trap / 超时 / 报错都按「没消费」处理，并且**每个实例只告警一次**
     /// （按键是高频路径，坏扩展不能每按一下就刷一条）。
     pub fn on_key(&self, key: &KeyInput) -> bool {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.store.lock_ok();
         arm(&mut store, EXT_KEY_LIMIT);
         let k = bindings_ext::exports::pie::ext::events::Key {
             code: key.code.clone(),
@@ -820,7 +819,7 @@ impl LoadedExtension {
         name: &str,
         args: &str,
     ) -> Option<String> {
-        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.store.lock_ok();
         // 常驻 store 的 deadline 是**每次回调重装**的：不装的话第一次心跳就过期（见 `arm`）。
         arm(&mut store, EXT_EVENT_LIMIT);
         // 会话投影可能在两次事件之间变了（换模型、标题）→ 每次调用前刷新一份。
@@ -1090,6 +1089,7 @@ impl WasmTool {
 /// ```
 #[cfg(test)]
 mod tests {
+    use crate::sync::LockExt;
     use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
     use crate::ui::{Msg, Notice, TabOp};
     use crate::wasm::WasmTool;
@@ -1154,7 +1154,7 @@ mod tests {
     /// 用例 —— 不串行化的话「谁最后装谁赢」，断言会随机看别人的 sink（历史上有过这种假红）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        LOCK.lock_ok()
     }
 
     /// 端到端：装载 → 调用 → 拿回正文 + `state`。
@@ -1183,7 +1183,7 @@ mod tests {
         let tab_sink = tabs.clone();
         let _guard = crate::ui::install(move |msg| {
             if let Msg::Notice(notice) = msg {
-                sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
+                sink.lock_ok().push(notice);
                 return;
             }
             if let Msg::Ask { ask, reply } = &msg {
@@ -1195,7 +1195,7 @@ mod tests {
                 };
                 let _ = reply.send(crate::ui::Answer::Value(value.to_string()));
             }
-            tab_sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            tab_sink.lock_ok().push(msg);
         });
 
         let tool = load_one(Path::new(&guest));
@@ -1250,7 +1250,7 @@ mod tests {
             "`ui.select` / `confirm` / `input` 应该把用户的答案带回 guest：{text:?}"
         );
         // 进度块：以「扩展名:自己的 key」的形态推进同一个 sink（叙事帧）。
-        let notices = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let notices = seen.lock_ok();
         assert!(
             notices
                 .iter()
@@ -1261,7 +1261,7 @@ mod tests {
         drop(notices);
 
         // tab 面板 + 状态段：都从 `ui` 这条出口出来，key 带扩展名前缀
-        let tabs = tabs.lock().unwrap_or_else(|e| e.into_inner());
+        let tabs = tabs.lock_ok();
         let tab_key = format!("{}:board", tool.name);
         assert!(
             tabs.iter().any(
@@ -1360,10 +1360,10 @@ mod tests {
         let tab_sink = tabs.clone();
         let _guard = crate::ui::install(move |msg| {
             if let Msg::Notice(notice) = msg {
-                sink.lock().unwrap_or_else(|e| e.into_inner()).push(notice);
+                sink.lock_ok().push(notice);
                 return;
             }
-            tab_sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            tab_sink.lock_ok().push(msg);
         });
 
         // 直接调 `invoke`（不经 registry）：这条用例验的是 **deadline**，与 manifest 那一层无关，
@@ -1462,15 +1462,12 @@ mod tests {
         let sink_asked = asked.clone();
         let _ui_guard = crate::ui::install(move |msg| {
             if let crate::ui::Msg::Ask { ask, reply } = msg {
-                sink_asked
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(format!(
-                        "{}: {}",
-                        ask.prompt,
-                        ask.detail.unwrap_or_default()
-                    ));
-                let ok = *sink_answer.lock().unwrap_or_else(|e| e.into_inner());
+                sink_asked.lock_ok().push(format!(
+                    "{}: {}",
+                    ask.prompt,
+                    ask.detail.unwrap_or_default()
+                ));
+                let ok = *sink_answer.lock_ok();
                 let _ = reply.send(crate::ui::Answer::Value(ok.to_string()));
             }
         });
@@ -1515,13 +1512,10 @@ mod tests {
             !text.contains("header!"),
             "bash 自己的 `header!` 该被摘掉（不然是嵌套协议）：{text:?}"
         );
-        assert!(
-            asked.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
-            "不带 rm 的命令不该问用户"
-        );
+        assert!(asked.lock_ok().is_empty(), "不带 rm 的命令不该问用户");
 
         // ② 带 rm + 用户拒绝 → 不执行
-        *answer.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *answer.lock_ok() = false;
         let deny = registry
             .dispatch(
                 &tool.name,
@@ -1536,11 +1530,7 @@ mod tests {
             deny.to_text()
         );
         assert!(victim.exists(), "用户拒绝了，`rm` 绝不能真跑");
-        assert_eq!(
-            asked.lock().unwrap_or_else(|e| e.into_inner()).len(),
-            1,
-            "这条该问过一次"
-        );
+        assert_eq!(asked.lock_ok().len(), 1, "这条该问过一次");
         assert!(
             asked.lock().unwrap()[0].contains("rm"),
             "问题的详情里该带命令本身：{:?}",
@@ -1548,7 +1538,7 @@ mod tests {
         );
 
         // ③ 带 rm + 用户同意 → 执行
-        *answer.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *answer.lock_ok() = true;
         let ok = registry
             .dispatch(
                 &tool.name,
