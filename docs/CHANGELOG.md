@@ -91,9 +91,9 @@
 - **兜底统一成 `"."`**（不是空 PathBuf）：空路径在多数接口里等于“没给”（`chdir("")` 直接 ENOENT），
   `"."` 至少还是“当前目录”；`effective_cwd` / `set_cwd` / `save` 三处现在一致。
 
-### 11. 公开面收窄：24 个 `pub mod` → 12 个
+### 11. 公开面收窄：26 个 `pub mod` → 13 个
 
-`lib.rs` 原来 24 个 `pub mod`，但根上只 `pub use` 了少数类型 —— 于是 `pie::config::hash_id`、
+`lib.rs` 原来 26 个 `pub mod`（另有 2 个已经是 `pub(crate)`），但根上只 `pub use` 了少数类型 —— 于是 `pie::config::hash_id`、
 `pie::llm::*`、`pie::entry::*` “名义公开”，实际只是内部工具。
 
 判据是「CLI 与绑定真的按 `pie::<模块>::` 在用」：保留 `config`/`llm`/`session`/`tools`(+`hub`)/
