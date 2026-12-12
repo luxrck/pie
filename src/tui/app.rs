@@ -2652,7 +2652,12 @@ impl App {
                 .into_iter()
                 .map(|o| (o.label, o.description.unwrap_or_default()))
                 .collect();
-            out.extend(palette::panel_lines(&items, a.index, &self.palette));
+            out.extend(palette::panel_lines(
+                &items,
+                a.index,
+                &self.palette,
+                self.width as usize,
+            ));
             out.push(Line::from(Span::styled(
                 "  ↑↓ 选择 · Enter 确认 · Esc 取消".to_string(),
                 self.palette.style_faint(),
@@ -3199,7 +3204,12 @@ impl App {
         } else if self.palette_hidden {
             Vec::new()
         } else {
-            palette::panel_lines(&matches, self.palette_index, &self.palette)
+            palette::panel_lines(
+                &matches,
+                self.palette_index,
+                &self.palette,
+                self.width as usize,
+            )
         }
     }
 

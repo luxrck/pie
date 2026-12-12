@@ -19,12 +19,15 @@ use super::theme::Palette;
 ///
 /// 多词命令（`/compact tools`）照样进表：前缀匹配天然支持「打 `/c` 看到 `/compact` 和
 /// `/compact tools`」；`is_complete_command` 也认它们。
+///
+/// ⚠ 说明是**纯文本**：面板不解析 markdown，写 `**` / 反引号会原样显示成噪声。
+/// 也别写太长 —— 超宽的会按显示宽度折行（续行缩进对齐），但折多了面板一样挤。
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "显示帮助"),
     ("/status", "查看 token 用量"),
-    ("/thinking", "查看思考深度 / /thinking <level> 切换"),
-    ("/model", "查看模型 / /model <id> 切换"),
-    ("/balance", "查一次账号余额（结果也显示在状态栏右下角）"),
+    ("/thinking", "查看思考深度；/thinking <level> 切换"),
+    ("/model", "查看模型；/model <id> 切换"),
+    ("/balance", "查一次账号余额（也显示在状态栏右下角）"),
     (
         "/compact",
         "工具级 + 轮次级压缩（/compact [tools|turns|auto]）",
@@ -33,27 +36,21 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/cd", "切换工作目录（/cd <路径>；数据目录跟着走）"),
     (
         "/tab",
-        "切正文视图：无参列出、`/tab <agent-id>` 看它的轨迹、`/tab <owner>/<id>` 看扩展推的；退出用 `Esc`",
+        "切正文视图：无参列出，/tab <id> 看它的轨迹；Esc 退出",
     ),
     (
         "/task",
-        "**起一个 subagent**（`/task [agent=… tools=… name=… mode=…] <任务描述>`）；         无参或 `all` = 列出（模型渲染表）。别的动作在 `/info` `/cancel` `/exit` `/send`",
+        "起一个 subagent：/task [agent=… tools=… name=… mode=…] <描述>；无参 = 列出",
     ),
-    (
-        "/info",
-        "看一个 agent 的详情（无参 = 当前 tab；含它有哪些子 agent）",
-    ),
+    ("/info", "看 agent 详情：无参 = 当前 tab，含它的子 agent"),
     (
         "/cancel",
-        "打断 agent 的当前回合（无参 = 当前 tab；支持 glob）—— 进程不退，可继续 /send",
+        "打断当前回合（无参 = 当前 tab；支持 glob）；进程不退，可继续 /send",
     ),
-    ("/send", "给一个 agent 递一句话（/send <id> <text>）"),
+    ("/send", "给 agent 递一句话（/send <id> <text>）"),
     ("/save", "保存会话"),
     ("/reset", "清空对话历史"),
-    (
-        "/exit",
-        "退出 pie；`/exit <id>` 结束那些 agent（支持 glob）",
-    ),
+    ("/exit", "退出 pie；/exit <id> 结束那些 agent（支持 glob）"),
 ];
 
 /// 已移除的旧命令 → 现在该用什么。
@@ -61,21 +58,47 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// 「`/` 开头但不是已知命令」的输入本来是按普通消息发出去的（为了保护粘进来的绝对路径），
 /// 但把 `/quit` 当成情给模型就很困惑了 —— 这几个名字拦一下，告诉用户改用什么。
 pub const REMOVED: &[(&str, &str)] = &[
-    ("stop", "`/stop` 已移除：按 `Esc` 停止本回合"),
+    ("stop", "/stop 已移除：按 Esc 停止本回合"),
     (
         "paste",
-        "`/paste` 已移除：按 `Ctrl+G` 把剪贴板里的图片路径插进输入框",
+        "/paste 已移除：按 Ctrl+G 把剪贴板图片路径插进输入框",
     ),
-    ("quit", "`/quit` 已移除：用 `/exit`，或直接 `Ctrl+C`"),
+    ("quit", "/quit 已移除：用 /exit，或 Ctrl+C"),
 ];
 
 /// 面板一次最多显示几项（**滚动窗口**：窗跟高亮走，见 [`panel_lines`]）。
 pub const MAX_SHOWN: usize = 12;
 
+/// 说明文字按**显示宽度**折行（一个汉字 2 列）。
+///
+/// 不折的后果是 `Paragraph` 把超出的部分**直接裁掉**（它没开 `Wrap`）——
+/// `/task` 那条描述就是这么被切碎成“…别的动”的。
+///
+/// ⚠ 可用宽度再小也**不设下限**：宁可窄终端上一个字一行，也不要让整段被裁掉。
+fn wrap_desc(text: &str, avail: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0usize;
+    for ch in text.chars() {
+        let cw = crate::tui::pane::char_width(ch);
+        if w + cw > avail && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// `/help` 的**底部一行**：不住在候选表里的那几个入口（它们不是 `/` 命令，面板列不出来）。
 ///
 /// 面板本身由 [`COMMANDS`] 直接生成（唯一事实来源，不再维护一份拼好的帮助正文）。
-pub const HELP_FOOTER: &str = "@path 文件路径补全 · !cmd 直接跑 shell（不进上下文）· !!cmd 交还终端 · Esc 停止回合 · Ctrl+G 粘贴图片";
+pub const HELP_FOOTER: &str =
+    "@path 文件路径 · !cmd 跑 shell · !!cmd 交还终端 · Esc 停止回合 · Ctrl+G 粘图";
 
 /// 是不是已移除的旧命令？是就给一句「改用什么」。
 pub fn removed_hint(text: &str) -> Option<&'static str> {
@@ -220,6 +243,7 @@ pub fn panel_lines(
     matches: &[(String, String)],
     index: usize,
     palette: &Palette,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
@@ -250,10 +274,25 @@ pub fn panel_lines(
             Span::styled(mark.to_string(), style_cmd),
             Span::styled(format!("{cmd} "), style_cmd),
         ];
-        if !desc.is_empty() {
-            spans.push(Span::styled(format!("— {desc}"), style_desc));
+        if desc.is_empty() {
+            out.push(Line::from(spans));
+            continue;
         }
+        // 说明**按显示宽度折行**，续行缩进对齐到说明的起始列（`▸ /task — ` 那么宽）。
+        // 注意这里**不解析 markdown**（面板是纯文本）：描述里写 `**` / 反引号会原样显示。
+        let head: String = format!("{mark}{cmd} — ");
+        let head_w: usize = head.chars().map(crate::tui::pane::char_width).sum();
+        let avail = width.saturating_sub(head_w).max(1);
+        let chunks = wrap_desc(desc, avail);
+        let (first, rest) = chunks.split_first().expect("desc 非空就有至少一段");
+        spans.push(Span::styled(format!("— {first}"), style_desc));
         out.push(Line::from(spans));
+        for chunk in rest {
+            out.push(Line::from(vec![
+                Span::raw(" ".repeat(head_w)),
+                Span::styled(chunk.clone(), style_desc),
+            ]));
+        }
     }
     out
 }
@@ -436,8 +475,8 @@ mod tests {
                 .any(|(cmd, desc)| *cmd == "/help" && desc.contains("帮助")),
             "候选表里要有 /help"
         );
-        assert!(HELP_FOOTER.contains("!cmd 直接跑 shell"), "{HELP_FOOTER}");
-        assert!(HELP_FOOTER.contains("@path 文件路径补全"), "{HELP_FOOTER}");
+        assert!(HELP_FOOTER.contains("!cmd 跑 shell"), "{HELP_FOOTER}");
+        assert!(HELP_FOOTER.contains("@path 文件路径"), "{HELP_FOOTER}");
         assert!(HELP_FOOTER.contains("Ctrl+G"), "{HELP_FOOTER}");
     }
 
@@ -487,7 +526,7 @@ mod tests {
             .map(|i| (format!("/cmd{i}"), "说明".to_string()))
             .collect();
         let rows_of = |index: usize| -> Vec<String> {
-            panel_lines(&many, index, &palette)
+            panel_lines(&many, index, &palette, 100)
                 .iter()
                 .map(|l| {
                     l.spans
@@ -537,7 +576,7 @@ mod tests {
         let many: Vec<(String, String)> = (0..MAX_SHOWN + 8)
             .map(|i| (format!("/cmd{i}"), "说明".to_string()))
             .collect();
-        let lines = panel_lines(&many, 1, &palette);
+        let lines = panel_lines(&many, 1, &palette, 100);
         // 面板是**滚动窗口**：最多 `MAX_SHOWN` 行（不再有「… 还有 N 个候选」那种尾巴）
         assert_eq!(lines.len(), MAX_SHOWN, "窗口最多 {MAX_SHOWN} 行");
         let text = |l: &Line<'_>| {
@@ -554,8 +593,8 @@ mod tests {
         assert!(!text(&lines[0]).starts_with('▸'));
 
         // 项数不够就不凑数（窗口长度 = min(项数, MAX_SHOWN)）
-        assert_eq!(panel_lines(&many[..3], 0, &palette).len(), 3);
-        assert!(panel_lines(&[], 0, &palette).is_empty());
+        assert_eq!(panel_lines(&many[..3], 0, &palette, 100).len(), 3);
+        assert!(panel_lines(&[], 0, &palette, 100).is_empty());
     }
 
     /// 说明为空时不再画那截 ` — `（`@` 文件候选多数不带说明）。
@@ -572,8 +611,40 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect::<String>()
         };
-        let lines = panel_lines(&items, 0, &palette);
+        let lines = panel_lines(&items, 0, &palette, 100);
         assert_eq!(text(&lines[0]), "▸ src/tui/app.rs ");
         assert_eq!(text(&lines[1]), "  src/tui/ — 目录");
+    }
+
+    /// 说明太长时按**显示宽度**折行，而不是让 `Paragraph` 裁掉尾部。
+    ///
+    /// 不折的话就是“/task 那条说明显示到‘…别的动’就没了”：面板没开 `Wrap`，
+    /// 而一行的宽度是按**字符数**留的 —— 10 个汉字就是 20 列。
+    #[test]
+    fn long_descriptions_wrap_instead_of_being_cut() {
+        let palette = Palette::mocha();
+        let items = vec![("/task".to_string(), "一二三四五六七八九十".to_string())];
+        // 宽 20：`▸ /task — ` 占 10 列，只剩 10 列给说明 → 10 个汉字得折成两行
+        let lines = panel_lines(&items, 0, &palette, 20);
+        assert_eq!(lines.len(), 2, "该折成两行：{lines:?}");
+        // 把所有行拼起来（去掉续行的缩进空格），**一个字符都不能少**
+        let all: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("")
+            .replace(' ', "");
+        assert!(all.contains("一二三四五六七八九十"), "说明被裁了：{all:?}");
+        // 续行要对齐到说明的起始列（`▸ /task — ` 那么宽），不是顶到最左边
+        assert!(
+            lines[1].spans[0].content.starts_with("  "),
+            "续行该缩进：{:?}",
+            lines[1].spans[0].content
+        );
     }
 }
