@@ -118,16 +118,16 @@ pub struct Task {
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
     #[serde(default)]
     pub agent: Option<String>,
-    /// `status` / `wait` / `cancel` / `send` 的目标。**`wait` 不给目标 = 等手上任意一条**
-    /// （哪条先到下一步就返回哪条：配合 `spawn` 的排队就是一个 worker pool）。
-    /// `wait` 也可以改用 [`Self::ids`] 一次点几个；两个都给就是并集。
+    /// `status` / `send` / `cancel` / `exit` 的目标（**`wait` 不看这个，用 [`Self::ids`]**；
+    /// 给 `wait` 带 `id` 会直接报错，而不是默默回退成“等任意一条”）。
     /// `send` 还认下面三种别名（不限于“我手下的 task”）：`lead`（父会话）、
     /// 兄弟名（同一个 `children/` 里的其它会话）、会话 id（`<数据根>/sessions/<id>`）、
     /// 以及任何绝对/相对路径。
     #[serde(default)]
     pub id: Option<String>,
-    /// `wait`：一次点**多个**目标（与 [`Self::id`] 合并去重）。语义由 [`Self::all`] 定：
-    /// 默认“这几个里任意一条先到下一步就返回”，`all = true` 时“全到齐才返回”。
+    /// `wait`：要等谁（**空 = 手上任意一条**）。一条 = 就是它；多条 = 这几个里先到位的那一条
+    /// （配合 `spawn` 的排队就是一个 worker pool），`all = true` 时改成“全到齐”。
+    /// 重复的会去重 —— `all` 靠“完成条数 == 目标数”判收尾，重复会让它永远等不齐。
     #[serde(default)]
     pub ids: Vec<String>,
     /// `wait`：只在点了多个目标时有意义。`false`（默认）= 谁先到位先说谁；
@@ -164,8 +164,8 @@ pub struct Task {
 /// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
 /// - `send`：给另一个会话递一句话（下一个 step 边界生效）。`id` 不限于 task：
 ///   `lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
-/// - `wait`：等下一步。目标按 `id` / `ids` 拼（都不给 = 手上任意一条）；
-///   多个目标默认“任意一条先到”，`all = true` 则等全部
+/// - `wait`：等下一步。`ids` 空 = 手上任意一条，否则点名的这几个（多个默认“任意一条先到”，
+///   `all = true` 则等全部）
 /// - `cancel`：**打断**当前回合（SIGINT）—— 进程不退，可继续 `send`
 /// - `exit`：**结束**那个 agent（SIGKILL）；排队中的 = 出队
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -248,6 +248,15 @@ impl TryFrom<Task> for TaskOp {
             _max_workers,
         } = task;
         let mode = mode.unwrap_or_default();
+        // `wait` 只认 `ids`：`id` 是**单目标**那几个动作（status / send / cancel / exit）的参数。
+        // 不静默回退成“等任意一条”——那会让调用方以为在等它，其实在等别人。
+        if action == Action::Wait
+            && let Some(one) = id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Err(format!(
+                "wait 用 `ids`（如 {{\"action\":\"wait\",\"ids\":[\"{one}\"]}}）；`id` 是 status / send / cancel / exit 的参数"
+            ));
+        }
         Ok(match action {
             Action::Spawn => TaskOp::Spawn(Spawn {
                 text: non_empty(text, "spawn 需要 text（任务描述）")?,
@@ -272,17 +281,15 @@ impl TryFrom<Task> for TaskOp {
                 text: non_empty(text, "send 需要 text（要递的话）")?,
             },
             Action::Wait => {
-                // `id` 与 `ids` 是并集：老的调用只给 `id`，新的可以只给 `ids`，两个都给就拼起来
-                // 去重（保留出现顺序 —— 返回的“谁先到”按这个顺序无意义，但报告里读起来稳定）。
-                let mut merged: Vec<String> = Vec::with_capacity(1 + ids.len());
-                for one in id.iter().chain(ids.iter()) {
-                    let one = one.trim();
-                    if !one.is_empty() && !merged.iter().any(|m| m == one) {
-                        merged.push(one.to_string());
+                // 去重：`all` 靠“完成条数 == 目标数”判收尾，重复的 id 会让它永远等不齐。
+                let mut one_each: Vec<String> = Vec::with_capacity(ids.len());
+                for one in ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if !one_each.iter().any(|m| m == one) {
+                        one_each.push(one.to_string());
                     }
                 }
                 TaskOp::Wait {
-                    ids: merged,
+                    ids: one_each,
                     all,
                     timeout_seconds: timeout_seconds.unwrap_or(0),
                 }

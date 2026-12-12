@@ -97,7 +97,38 @@ fn base_task(action: Action) -> Task {
 #[test]
 fn dbg_schema() {
     let schema = serde_json::to_value(schemars::schema_for!(Task)).unwrap();
-    println!("{}", schema["$defs"]["Action"]);
+    println!("{} 的入参（切出 wait 用的那几个）", "task");
+    for k in ["id", "ids", "all", "timeout_seconds"] {
+        println!(
+            "{k}: {}",
+            serde_json::to_string_pretty(&schema["properties"][k]).unwrap()
+        );
+    }
+}
+
+/// `wait` 的三个入参必须在 schema 里（且 `ids` 是**字符串数组**）：这是模型看到的唯一契约，
+/// 改名/改类型而不改这里就是静默改变行为。
+#[test]
+fn wait_fields_are_in_the_schema() {
+    let schema = serde_json::to_value(schemars::schema_for!(Task)).unwrap();
+    let props = &schema["properties"];
+    assert_eq!(props["ids"]["type"], "array", "{props}");
+    assert_eq!(props["ids"]["items"]["type"], "string", "{props}");
+    assert_eq!(props["all"]["type"], "boolean", "{props}");
+    // 可空字段：`type` 是 `["integer", "null"]` 这种形状
+    let ty = &props["timeout_seconds"]["type"];
+    assert!(
+        ty.as_array()
+            .is_some_and(|t| t.iter().any(|v| v == "integer")),
+        "{props}"
+    );
+    // `id` 还在（status/send/cancel/exit 要用），但 `wait` 的说明里不该再出现它
+    let ty = &props["id"]["type"];
+    assert!(
+        ty.as_array()
+            .is_some_and(|t| t.iter().any(|v| v == "string")),
+        "{props}"
+    );
 }
 
 /// schema 里 `action` 必须是**六个值的枚举**（不是任意字符串）—— 这是模型侧唯一能
@@ -422,7 +453,7 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
 
     // wait：租约没人持 → 立刻 done，答案来自轨迹（不依赖父的管道）
     let mut t = base_task(Action::Wait);
-    t.id = Some("t-1".into());
+    t.ids = vec!["t-1".into()];
     // 测试**永不**用“不限时”：万一租约被判成“还活着”，无上限的 wait 就是挂死
     t.timeout_seconds = Some(5);
     let out = t.call(c.clone()).await.unwrap();
@@ -883,7 +914,7 @@ async fn wait_on_a_resident_returns_the_next_reply() {
     });
 
     let mut t = base_task(Action::Wait);
-    t.id = Some("r-1".into());
+    t.ids = vec!["r-1".into()];
     t.timeout_seconds = Some(5);
     let out = t.call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Success, "{}", out.body.content);
@@ -901,7 +932,7 @@ async fn wait_on_an_idle_resident_times_out_with_progress() {
     let _lease = hold_lease(&children.join("r-1"));
 
     let mut t = base_task(Action::Wait);
-    t.id = Some("r-1".into());
+    t.ids = vec!["r-1".into()];
     t.timeout_seconds = Some(1);
     let out = t.call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Success, "{}", out.body.content);
@@ -953,7 +984,7 @@ async fn wait_on_a_dead_resident_says_so() {
     let children = dir.join("children");
     fake_child_mode(&children, "r-1", 999_999, "旧回答", "resident");
     let mut t = base_task(Action::Wait);
-    t.id = Some("r-1".into());
+    t.ids = vec!["r-1".into()];
     t.timeout_seconds = Some(5);
     let out = t.call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Failed);
@@ -1199,8 +1230,8 @@ async fn spawn_wait_and_list_round_trip() {
         tools: None,
         workspace: None,
         agent: None,
-        id: Some("t-1".into()),
-        ids: Vec::new(),
+        id: None,
+        ids: vec!["t-1".into()],
         all: false,
         timeout_seconds: Some(10),
         text: None,
@@ -1282,8 +1313,8 @@ async fn wait_with_a_limit_reports_still_running() {
         tools: None,
         workspace: None,
         agent: None,
-        id: Some("long".into()),
-        ids: Vec::new(),
+        id: None,
+        ids: vec!["long".into()],
         all: false,
         timeout_seconds: Some(1),
         text: None,
@@ -1335,8 +1366,8 @@ async fn failed_child_reports_stderr_tail() {
         tools: None,
         workspace: None,
         agent: None,
-        id: Some("bad".into()),
-        ids: Vec::new(),
+        id: None,
+        ids: vec!["bad".into()],
         all: false,
         timeout_seconds: Some(10),
         text: None,
@@ -1599,10 +1630,9 @@ async fn wait_on_ids_that_do_not_exist_says_so() {
 
 /// `id` 与 `ids` 是**并集**且去重（老的调用只给 `id`，新的可以只给 `ids`，两个都给不重复等）。
 #[test]
-fn wait_merges_id_and_ids_without_duplicates() {
+fn wait_dedupes_ids() {
     let mut t = base_task(Action::Wait);
-    t.id = Some(" a ".into());
-    t.ids = vec!["a".into(), "b".into(), "  ".into()];
+    t.ids = vec!["a".into(), "a".into(), " b ".into(), "  ".into()];
     t.all = true;
     match TaskOp::try_from(t) {
         Ok(TaskOp::Wait { ids, all, .. }) => {
@@ -1611,6 +1641,24 @@ fn wait_merges_id_and_ids_without_duplicates() {
         }
         _ => panic!("该是 TaskOp::Wait"),
     }
+}
+
+/// `wait` **不认 `id`**：给了就报错并点名用 `ids`：默默回退成“等任意一条”比报错坑得多。
+#[test]
+fn wait_rejects_id_and_points_at_ids() {
+    let mut t = base_task(Action::Wait);
+    t.id = Some(" c03 ".into());
+    match TaskOp::try_from(t) {
+        Err(e) => {
+            assert!(e.contains("ids"), "{e}");
+            assert!(e.contains("c03"), "错误里带上给的那个值：{e}");
+        }
+        _ => panic!("wait + id 该报错"),
+    }
+    // 其它动作照旧用 `id`
+    let mut s = base_task(Action::Status);
+    s.id = Some("c03".into());
+    assert!(matches!(TaskOp::try_from(s), Ok(TaskOp::Status { .. })));
 }
 
 /// 排队中的 task 也能 `wait <id>`：它会一直等到“起来 → 跑完”（同一个句柄，不会换对象）。
@@ -1633,7 +1681,7 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
     assert!(out.body.content.contains("queued"), "{}", out.body.content);
 
     let mut w = base_task(Action::Wait);
-    w.id = Some("w2".into());
+    w.ids = vec!["w2".into()];
     w.timeout_seconds = Some(15);
     let out = w.call(c).await.unwrap();
     assert_eq!(out.status, Status::Success, "{}", out.body.content);
@@ -1649,8 +1697,8 @@ async fn wait_on_unknown_id_is_a_failure_not_a_panic() {
         tools: None,
         workspace: None,
         agent: None,
-        id: Some("nope".into()),
-        ids: Vec::new(),
+        id: None,
+        ids: vec!["nope".into()],
         all: false,
         timeout_seconds: Some(1),
         text: None,
@@ -1728,8 +1776,8 @@ async fn cancel_kills_the_child_process_group() {
         tools: None,
         workspace: None,
         agent: None,
-        id: Some("slow".into()),
-        ids: Vec::new(),
+        id: None,
+        ids: vec!["slow".into()],
         all: false,
         timeout_seconds: Some(10),
         text: None,
