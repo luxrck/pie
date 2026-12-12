@@ -11,6 +11,7 @@
 pub mod bintool;
 pub mod core;
 pub mod hub;
+pub mod spec;
 
 pub use self::core::bash::{
     Bash, Ended, ShellMode, collect, exit_code, foreground, grouped, spawn_shell, tail_lines,
@@ -18,5 +19,8 @@ pub use self::core::bash::{
 pub use self::core::edit::{Edit, EditOp};
 pub use self::core::read::Read;
 pub use self::core::writ::Writ;
-pub use self::core::*;
 pub use self::hub::Task;
+// `spec` 的 `tools_from_spec` / `valid_tool_name` 从根上照旧可达：`core` 也重新导出了同一批
+// 名字（`crate::tools::core::tools_from_spec` 是既有路径）。这里保持同一份导出。
+pub use self::core::*;
+pub use self::spec::*;

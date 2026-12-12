@@ -1,0 +1,459 @@
+//! `--tools <spec>` 的**字符串解析**：一句话决定这一场会话装哪些工具。
+//!
+//! 从 `core/mod.rs` 拆出来（那里只留门面）：解析分两步 —— [`parse_spec`] 把一个 spec 字符串
+//! 归类成纯数据（[`Spec`]），[`apply_spec`] 再把这份意图落到注册表上。两层各自能独立测试：
+//! 前者不碰注册表，后者不碰字符串。
+//!
+//! 工具名的合法性（[`valid_tool_name`]）也住这儿：所有外部来的名字都得先过这一道。
+
+use serde_json::{Value, json};
+
+use crate::tools::core::registry::{Registry, with_builtin, with_extra_tool};
+
+/// 内置工具（`core` 那一组；`exec` 要显式点名，默认集里没有它）。
+const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "exec"];
+
+/// **可选组**（不进默认集）：hub 两件；`--tools "hub"` 整组装上。
+const EXTRAS: [&str; 2] = ["board", "task"];
+
+/// 工具名得是 `[A-Za-z0-9_-]{1,64}`（OpenAI 兼容端点对 `function.name` 的硬要求）。
+///
+/// 住这儿是因为它属于**注册表的规矩**（所有外部来的名字都得先过这一道）。
+/// `with_dynamic` 撞重名是 panic（Rust 侧的编程错误）。
+pub fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// 一个 spec 字符串解析出来的**意图**（纯数据，不碰注册表）。
+///
+/// 每个字段对应 [`apply_spec`] 里的一条路径：组名两档（核心 / 协作）、逐点名的工具两档
+/// （内置 / hub）、动态工具、剩下的全是 shell 子命令白名单。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Spec {
+    /// `core`（旧名 `builtin`）出现过 → 核心全量。
+    all_core: bool,
+    /// `hub` 出现过 → 协作整组（board / task）。
+    all_hub: bool,
+    /// 逐点名的内置工具（去重、保序）。
+    builtins: Vec<&'static str>,
+    /// 逐点名的 hub 工具（去重、保序）。
+    extras: Vec<&'static str>,
+    /// 逐点名的动态工具（插件 / 扩展贡献的，去重、保序）。
+    plugins: Vec<String>,
+    /// 剩下的名字 = shell 子命令白名单（隐式启用受限 shell，去重、保序）。
+    allow_cmds: Vec<String>,
+}
+
+/// 解析一个（已 trim 的）spec 字符串：把每个 token 归类。
+///
+/// 解析优先级：组名（`core` / `builtin` / `hub`）> 内置工具名 > hub 工具名 > 动态工具名
+/// （`known_plugins`，即注册表里已有的那些）> shell 子命令。
+fn parse_spec(spec: &str, known_plugins: &[&str]) -> Spec {
+    let mut plan = Spec::default();
+    for token in spec.split(',').map(str::trim) {
+        if token.is_empty() {
+            continue;
+        }
+        // `core`（旧名 `builtin`）= 核心全量。**必须按 token 处理**（不是只匹配整串），
+        // 否则 `"core,board"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
+        if token == "core" || token == "builtin" {
+            if token == "builtin" {
+                crate::notice::warn(
+                    "[tools] `--tools \"builtin\"` 已改名为 `\"core\"`（这次仍按 core 处理；请改配置）",
+                );
+            }
+            plan.all_core = true;
+            continue;
+        }
+        // `hub` = 协作两件（board / task）。与 `core` 同形的组名。
+        if token == "hub" {
+            plan.all_hub = true;
+            continue;
+        }
+        if let Some(&name) = BUILTINS.iter().find(|b| **b == token) {
+            if !plan.builtins.contains(&name) {
+                plan.builtins.push(name);
+            }
+        } else if let Some(&name) = EXTRAS.iter().find(|h| **h == token) {
+            if !plan.extras.contains(&name) {
+                plan.extras.push(name);
+            }
+        } else if known_plugins.contains(&token) {
+            if !plan.plugins.iter().any(|n| n == token) {
+                plan.plugins.push(token.to_string());
+            }
+        } else if !plan.allow_cmds.iter().any(|c| c == token) {
+            plan.allow_cmds.push(token.to_string());
+        }
+    }
+    plan
+}
+
+/// 把一份 spec 意图落到注册表上：按 `plan` 重建工具集（规格之外的都不装）。
+fn apply_spec(plan: Spec, registry: Registry) -> Registry {
+    let Spec {
+        all_core,
+        all_hub,
+        builtins: enabled,
+        extras: enabled_extras,
+        plugins: enabled_plugins,
+        allow_cmds,
+    } = plan;
+
+    // 组名：`core` = 核心全量（含动态工具）；`hub` = 协作两件（board/task）。两者可混写。
+    // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明组被忽略。
+    if all_core || all_hub {
+        if !allow_cmds.is_empty() {
+            crate::notice::warn(
+                "[tools] `core`/`hub` 与 shell 子命令白名单同时给了：以白名单为准，组被忽略",
+            );
+        } else {
+            let mut reg = if all_core {
+                registry
+            } else {
+                Registry::empty(registry.defaults.clone())
+            };
+            // `hub` = 整组；否则只装逐点名的那些（`core,board`）。
+            let extras: Vec<&str> = if all_hub {
+                EXTRAS.to_vec()
+            } else {
+                enabled_extras.clone()
+            };
+            for name in extras {
+                reg = with_extra_tool(reg, name);
+            }
+            // **逐点名的内置也要补上**（`core,exec`）：全量里没有 `exec`（长活解释器不进默认集），
+            // 而这一支以前直接 `return registry` —— `core,repl` / `core,exec` 会被**静默丢掉**。
+            for name in &enabled {
+                reg = with_builtin(reg, name);
+            }
+            return reg;
+        }
+    }
+
+    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `core`）。
+    // ⚠ 但全量（`registry`）默认**不含 `exec`**：列了 exec 就不能短路，得走下面重建把它装回去。
+    if allow_cmds.is_empty()
+        && enabled_plugins.is_empty()
+        && enabled_extras.is_empty()
+        && enabled.len() == BUILTINS.len()
+        && !enabled.contains(&"exec")
+    {
+        return registry;
+    }
+
+    let restricted = !allow_cmds.is_empty();
+    let mut defaults = registry.defaults.clone();
+    if restricted {
+        // 白名单走「私有参数注入」这条路：Shell 里有 `_allow_cmds` 字段（→ `#[schemars(skip)]`，不进 schema）
+        let mut table = defaults.remove("bash").unwrap_or_default();
+        table.insert(
+            "_allow_cmds".to_string(),
+            toml::Value::Array(
+                allow_cmds
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
+        defaults.insert("bash".to_string(), table);
+    }
+
+    let mut reg = registry.rebuild_with(defaults);
+    for name in BUILTINS {
+        if !(enabled.contains(&name) || (name == "bash" && restricted)) {
+            continue;
+        }
+        reg = with_builtin(reg, name);
+    }
+    // hub 三件（默认不装）：点名才加，位置在内置之后、动态工具之前。
+    for name in &enabled_extras {
+        reg = with_extra_tool(reg, name);
+    }
+    // 动态注册的工具（插件 / 扩展贡献的）：从全量表里按名字搬过来（定义与调用体一起，别重造）
+    for tool in &registry.tools {
+        if enabled_plugins.iter().any(|n| n == &tool.name) {
+            reg.tools.push(tool.clone());
+        }
+    }
+    if restricted {
+        // description 追加白名单，让模型事先知道边界、少试错
+        let allow_txt = allow_cmds.join(", ");
+        if let Some(tool) = reg.tools.iter_mut().find(|p| p.name == "bash") {
+            tool.description
+                .push_str(&format!("\n本次运行仅允许以这些命令开头: {allow_txt}"));
+        }
+    }
+    reg
+}
+
+/// 按 `--tools` 说明裁剪**已注册的工具集**（无 spec / 空串 → 原样全量）。
+///
+/// 解析优先级：内置工具名 > 动态工具名（bin tool / wasm 扩展贡献的）> shell 子命令。
+///   - 名字 ∈ 内置（read/edit/writ/bash/exec）→ 启用该工具；
+///   - 名字 ∈ `registry` 里动态注册的工具 → 启用它；
+///   - 其他名字 → 收集成 shell 允许的子命令白名单，并隐式启用**受限 shell**；
+///   - 未显式列 shell 且没有任何非内置名 → shell 工具禁用。
+///
+/// 示例：`"read"` → 仅 read；`"read,bash"` → read + 不限子命令的 bash；
+/// `"read,ls,grep"` → read + 只允许 ls/grep 的受限 bash（当 `ls`/`grep` 不是已注册的
+/// 动态工具时）；`"ls,grep"` → 仅受限 bash。
+///
+/// **空与不给是两回事**（2026-11-29 改，之前 `""` 也走全量，反直觉）：
+///
+/// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
+/// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
+/// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
+///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）
+///   + 动态工具；想要 `exec` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,exec"`。
+///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
+///
+/// **`hub` 一组（`board` / `task`）默认不装**（不是每个会话都要协作能力）：
+/// `"hub"` 一次装三个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。
+/// 两个组名可以混写：`"core,hub"` = 全部（核心 + 协作 + 动态工具）。
+///
+/// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
+/// 得先知道工具都叫什么。
+pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
+    let Some(spec) = spec.map(str::trim) else {
+        return registry;
+    };
+    if spec.is_empty() {
+        return Registry::empty(registry.defaults.clone());
+    }
+
+    let plugins: Vec<&str> = registry
+        .names()
+        .into_iter()
+        .filter(|n| !BUILTINS.contains(n) && !EXTRAS.contains(n))
+        .collect();
+    apply_spec(parse_spec(spec, &plugins), registry)
+}
+
+pub(crate) fn toml_to_json(v: &toml::Value) -> Value {
+    match v {
+        toml::Value::Integer(i) => json!(i),
+        toml::Value::Float(f) => json!(f),
+        toml::Value::String(s) => json!(s),
+        toml::Value::Boolean(b) => json!(b),
+        toml::Value::Array(items) => Value::Array(items.iter().map(toml_to_json).collect()),
+        other => json!(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::core::{CallFn, Ctx, ToolOutput};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn builtin() -> Registry {
+        Registry::new(HashMap::new())
+    }
+
+    #[test]
+    fn tool_names_must_match_api_rules() {
+        assert!(valid_tool_name("echo"));
+        assert!(valid_tool_name("word_count-2"));
+        assert!(!valid_tool_name(""));
+        assert!(!valid_tool_name("有中文"));
+        assert!(!valid_tool_name("a.b"));
+        assert!(!valid_tool_name(&"x".repeat(65)));
+    }
+
+    /// 解析那一步只看字符串与「已知的动态工具名」：分组、去重、空 token 跳过都在这里定，
+    /// 与注册表无关（`apply_spec` 才碰注册表）。
+    #[test]
+    fn parse_spec_classifies_each_token() {
+        // 组名 / 内置 / hub / 动态工具 / 剩下的当 shell 子命令
+        assert_eq!(
+            parse_spec("core,hub,read,board,word_count,echo", &["word_count"]),
+            Spec {
+                all_core: true,
+                all_hub: true,
+                builtins: vec!["read"],
+                extras: vec!["board"],
+                plugins: vec!["word_count".to_string()],
+                allow_cmds: vec!["echo".to_string()],
+            }
+        );
+
+        // 重复的名字去重、空 token（多余逗号 / 空白）跳过；token 周围的空白照样 trim
+        assert_eq!(
+            parse_spec(" read , ,read,echo,echo ,", &[]),
+            Spec {
+                builtins: vec!["read"],
+                allow_cmds: vec!["echo".to_string()],
+                ..Spec::default()
+            }
+        );
+
+        // 没在名单里的「工具名」= shell 子命令；在名单里的才算动态工具
+        assert_eq!(
+            parse_spec("ls", &["word_count"]).allow_cmds,
+            vec!["ls".to_string()]
+        );
+        assert_eq!(
+            parse_spec("word_count", &["word_count"]).plugins,
+            vec!["word_count".to_string()]
+        );
+    }
+
+    #[test]
+    fn tools_from_spec_selects_and_restricts() {
+        // 无 spec → 默认全量（四件；`exec` 不在默认集里）
+        let all = tools_from_spec(None, builtin());
+        let mut names = all.names();
+        names.sort();
+        assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
+
+        // 显式空串 → **一个工具都没有**（与「不给」区分开）
+        let none = tools_from_spec(Some(""), builtin());
+        assert!(none.names().is_empty(), "{:?}", none.names());
+        let none = tools_from_spec(Some("   "), builtin());
+        assert!(none.names().is_empty(), "空白也算空");
+
+        // `core` → 全量（简称，省得抄四个名字）
+        let core_only = tools_from_spec(Some("core"), builtin());
+        let mut names = core_only.names();
+        names.sort();
+        assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
+
+        // 旧名 `builtin` 仍等价（兼容；会打一条 warn）
+        let legacy = tools_from_spec(Some("builtin"), builtin());
+        let mut legacy_names = legacy.names();
+        legacy_names.sort();
+        assert_eq!(legacy_names, names, "旧名 builtin 该与 core 等价");
+
+        // `hub` = 整组（board / task），不含核心四件
+        let hub_only = tools_from_spec(Some("hub"), builtin());
+        let mut hub_names = hub_only.names();
+        hub_names.sort();
+        assert_eq!(hub_names, vec!["board", "task"]);
+
+        // `core,hub` = 全部
+        let both = tools_from_spec(Some("core,hub"), builtin());
+        let mut both_names = both.names();
+        both_names.sort();
+        assert_eq!(
+            both_names,
+            vec!["bash", "board", "edit", "read", "task", "writ"],
+            "core + hub 该是七个"
+        );
+
+        // `core` 可以跟 hub 名字混写：**不能**退化成“只允许 core 命令的受限 bash”。
+        let mixed = tools_from_spec(Some("core,board"), builtin());
+        let mut mixed_names = mixed.names();
+        mixed_names.sort();
+        assert_eq!(
+            mixed_names,
+            vec!["bash", "board", "edit", "read", "writ"],
+            "core,board = 全量 + board"
+        );
+
+        // 五个全列（含 exec）→ **不能短路回全量**（全量没有 exec），得走重建把它装回去。
+        let reg = tools_from_spec(Some("read,edit,writ,bash,exec"), builtin());
+        assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash", "exec"]);
+
+        // 只点名 exec → 也能装上（默认集里没有它）
+        let reg = tools_from_spec(Some("exec"), builtin());
+        assert_eq!(reg.names(), vec!["exec"]);
+
+        // 只列老四件 → 不给 exec（没列就不给）
+        let reg = tools_from_spec(Some("read,edit,writ,bash"), builtin());
+        assert_eq!(reg.names(), vec!["read", "edit", "writ", "bash"]);
+
+        // `core,exec`：组名 + 逐点名 —— exec **不能被静默丢掉**（回归：以前 `all_core` 那支直接
+        // `return registry`，而全量里没有 exec）。
+        let reg = tools_from_spec(Some("core,exec"), builtin());
+        assert!(
+            reg.names().contains(&"exec"),
+            "`core,exec` 得真装上 exec：{:?}",
+            reg.names()
+        );
+        assert!(
+            reg.names().contains(&"bash"),
+            "core 那四件照旧：{:?}",
+            reg.names()
+        );
+
+        // 仅 read → shell 禁用
+        let reg = tools_from_spec(Some("read"), builtin());
+        assert_eq!(reg.names(), vec!["read"]);
+
+        // 非内置名 → 隐式启用受限 shell；description 追加白名单；私有参数仍不进 schema
+        let reg = tools_from_spec(Some("read, echo ,echo"), builtin());
+        assert_eq!(reg.names(), vec!["read", "bash"]);
+        let shell = reg
+            .tool_specs()
+            .into_iter()
+            .find(|s| s["function"]["name"] == "bash")
+            .expect("有 shell");
+        let desc = shell["function"]["description"].as_str().unwrap();
+        assert!(
+            desc.contains("本次运行仅允许以这些命令开头: echo"),
+            "{desc}"
+        );
+        assert!(
+            shell["function"]["parameters"]["properties"]
+                .get("_allow_cmds")
+                .is_none()
+        );
+    }
+
+    /// 非内置名先跟已注册的插件工具对：对上 = 放行该工具（**不进** shell 白名单），对不上 = shell 子命令。
+    #[test]
+    fn tools_from_spec_matches_python_tools_before_shell() {
+        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
+        let seed = builtin().with_dynamic(
+            "word_count",
+            "数词",
+            json!({"type": "object", "properties": {}}),
+            call,
+        );
+        let reg = tools_from_spec(Some("read,word_count,ls"), seed);
+        assert_eq!(reg.names(), vec!["read", "bash", "word_count"]);
+        // `word_count` 是工具、不是子命令 → 白名单里只有 ls
+        let shell = reg
+            .tool_specs()
+            .into_iter()
+            .find(|s| s["function"]["name"] == "bash")
+            .expect("有 shell");
+        let desc = shell["function"]["description"].as_str().unwrap();
+        assert!(desc.contains("本次运行仅允许以这些命令开头: ls"), "{desc}");
+    }
+
+    #[tokio::test]
+    async fn restricted_shell_rejects_commands_outside_allowlist() {
+        let reg = tools_from_spec(Some("echo"), builtin());
+        assert_eq!(reg.names(), vec!["bash"]);
+        // 白名单内 → 正常执行
+        let out = reg
+            .dispatch("bash", &json!({"command": "echo hi"}), Ctx::default())
+            .await
+            .unwrap();
+        assert!(out.to_text().contains("hi"), "{out}");
+        // 白名单外（含空命令）→ 直接回给模型，不启动进程
+        let e = reg
+            .dispatch(
+                "bash",
+                &json!({"command": "rm -rf /tmp/nope"}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("本次仅允许以这些命令开头: echo"), "{e}");
+        assert!(e.0.contains("收到: rm"), "{e}");
+        let e = reg
+            .dispatch("bash", &json!({"command": "  "}), Ctx::default())
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("收到: (空命令)"), "{e}");
+    }
+}

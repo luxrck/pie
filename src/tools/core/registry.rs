@@ -1,0 +1,467 @@
+//! **注册表**：名字 → [`ToolDef`] 的表 + `[tools.<name>]` 的私有参数默认值 + 归属 + 分发。
+//!
+//! 从 `core/mod.rs` 拆出来（那里只留门面）：契约类型在 [`super::contract`]，`--tools` 的
+//! spec 解析在 `crate::tools::spec`。这里还住着两个「按名字装工具」的小函数
+//! （[`with_builtin`] / [`with_extra_tool`]），它们只服务 spec 的重建路径。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::bash::Bash;
+use super::contract::{CallFn, Ctx, Tool, ToolDef, ToolHandle, ToolResult, erased, err, schema_of};
+use super::edit::Edit;
+use super::read::Read;
+use super::writ::Writ;
+use crate::tools::hub::Board;
+use crate::tools::spec::toml_to_json;
+
+#[derive(Debug, Clone)]
+pub struct Registry {
+    /// 注册表里的工具（内置 + 动态注册 + 扩展贡献）。
+    ///
+    /// 名字叫 `tools` 而不是 `plugins`：这里的每一条都是**一个工具**，不再意味着一个插件。
+    /// 「归属」（哪个插件/脚本注册的）仍住 `owners`，那层留着 —— 它还有「只声明归属、工具没注册」
+    /// 的用法（`hooks` 无工具插件、`Session` 的落盘分组），折进 `ToolDef` 要等扩展实例模型。
+    pub(crate) tools: Vec<ToolDef>,
+    pub(crate) defaults: HashMap<String, toml::Table>,
+    /// 工具 → **归属**（哪个插件/脚本注册的）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
+    /// 没有归属的内置工具不在表里（写日志时回落成工具自己的名字）。
+    ///
+    /// ⚠ 它**不是** `ToolDef` 的字段：合理用法包括「只声明归属、工具根本没注册」（纯钩子插件的
+    /// `hooks` 状态、`Session` 的落盘分组）。wasm 扩展的归属会挂到实例上，那时这张表才会消失。
+    owners: HashMap<String, String>,
+}
+
+impl Registry {
+    /// 空注册表，用 `.with_tool::<T>("名字")` 往里加。
+    pub fn empty(defaults: HashMap<String, toml::Table>) -> Self {
+        Self {
+            tools: Vec::new(),
+            defaults,
+            owners: HashMap::new(),
+        }
+    }
+
+    /// 换一套工具、但**保留归属表**。
+    ///
+    /// `--tools <spec>` 会重建工具集（`tools_from_spec`）—— 那边必须走这个方法，不能用
+    /// `Registry::empty`：归属表（工具 → 写日志时的分组）得跟着走，否则 `--tools` 之后
+    /// 同属一个 owner 的工具状态会被拆成几份。
+    pub fn rebuild_with(&self, defaults: HashMap<String, toml::Table>) -> Registry {
+        let mut reg = Registry::empty(defaults);
+        reg.owners = self.owners.clone();
+        reg
+    }
+
+    /// **注册一个工具**：`.with_tool::<Read>("read")`。
+    ///
+    /// 传的是**类型**而不是值——因为「结构体即参数」，带字段的结构体在 Rust 里根本不是
+    /// 一个值表达式（`Read` 这三个字写不出来）。名字得手动给。
+    pub fn with_tool<T: Tool>(mut self, name: &str) -> Self {
+        assert!(
+            !self.tools.iter().any(|p| p.name == name),
+            "工具已存在: {name}"
+        );
+        let (description, parameters) = schema_of::<T>();
+        self.tools.push(ToolDef {
+            name: name.to_string(),
+            description,
+            parameters,
+            call: std::sync::Arc::new(erased::<T>),
+        });
+        self
+    }
+    /// **动态注册**（Python / shell 插件走这条）：名字 / 描述 / schema 都是运行时给的，
+    /// 调用体由调用方提供（绑定里就是「往 Python 里叫一次」那段）。
+    ///
+    /// 与 `with_tool` 同规矩：重名直接 panic（注册期编程错误，不是运行期数据问题）。
+    pub fn with_dynamic(
+        mut self,
+        name: &str,
+        description: &str,
+        parameters: Value,
+        call: CallFn,
+    ) -> Self {
+        assert!(
+            !self.tools.iter().any(|p| p.name == name),
+            "工具已存在: {name}"
+        );
+        self.tools.push(ToolDef {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters,
+            call,
+        });
+        self
+    }
+
+    /// 给一个工具标**归属**（插件/脚本名）：写日志时同属一个 owner 的工具共用一份状态。
+    ///
+    /// 只影响落盘分组；**运行时**仍按工具名存取（协议不变）。
+    pub fn with_owner(mut self, name: &str, owner: &str) -> Self {
+        self.owners.insert(name.to_string(), owner.to_string());
+        self
+    }
+
+    /// 工具 → owner 的映射（`Session` 写日志时用；没标的查不到 → 回落工具名）。
+    pub fn owners(&self) -> &HashMap<String, String> {
+        &self.owners
+    }
+
+    /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
+    ///
+    /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
+    /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
+    pub fn new(defaults: HashMap<String, toml::Table>) -> Self {
+        Self::empty(defaults)
+            .with_tool::<Read>("read")
+            .with_tool::<Edit>("edit")
+            .with_tool::<Writ>("writ")
+            .with_tool::<Bash>("bash")
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.tools.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// 发给模型的 `tools` 数组（OpenAI 线上形状：`{"type": "function", "function": …}`）。
+    ///
+    /// 形状知识就放在这儿（工具层自己出 `definition`），
+    /// llm 层只管把整个数组塞进请求体的 `tools` 键。
+    pub fn tool_specs(&self) -> Vec<Value> {
+        self.tools
+            .iter()
+            .map(|e| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": e.name,
+                        "description": e.description,
+                        "parameters": e.parameters,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// 某个工具的 `[tools.<name>]` 配置表（没有就是空表）。
+    ///
+    /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
+    /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `timeout_seconds`
+    /// （以前叫 `_timeout`），那是它唯一自己消费的键。
+    pub fn tool_config(&self, name: &str) -> toml::Table {
+        self.defaults.get(name).cloned().unwrap_or_default()
+    }
+
+    /// 注入**参数默认值**：配置里 `[tools.<name>]` 的键塞进 args（[`inject_arg_defaults`]：
+    /// `_` 开头的私有参数一律注入、其余需在 schema 里有这个参数），显式传的参数优先。
+    pub fn inject_defaults(&self, name: &str, args: &mut Value) {
+        if let (Some(values), Some(def)) = (self.defaults.get(name), self.get(name)) {
+            inject_arg_defaults(name, values, &def.parameters, args);
+        }
+    }
+
+    /// 造一个**可调用的句柄**（[`ToolHandle`]，`Session::tool` 给扩展的入口）：
+    /// 定义与私有参数默认值都从这一条注册项里填，调用方只管给 `ctx`。
+    pub fn handle(&self, name: &str, ctx: Ctx) -> Option<ToolHandle> {
+        let plugin = self.get(name)?;
+        Some(ToolHandle::new(
+            plugin.name.clone(),
+            plugin.description.clone(),
+            plugin.parameters.clone(),
+            Arc::clone(&plugin.call),
+            self.defaults.get(name).cloned().unwrap_or_default(),
+            ctx.named(name),
+        ))
+    }
+
+    /// 按注册名取一条（`None` = 没这个工具）。
+    pub fn get(&self, name: &str) -> Option<&ToolDef> {
+        self.tools.iter().find(|plugin| plugin.name == name)
+    }
+
+    /// 按名字分发（解析 + 调用都在工具自己那边，注册表只管找）。
+    pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> ToolResult {
+        let Some(plugin) = self.tools.iter().find(|p| p.name.as_str() == name) else {
+            let names: Vec<&str> = self.tools.iter().map(|p| p.name.as_str()).collect();
+            return err(format!("未知工具: {name}（可用: {}）", names.join(", ")));
+        };
+        let mut args = args.clone();
+        if let Some(values) = self.defaults.get(name) {
+            inject_arg_defaults(name, values, &plugin.parameters, &mut args);
+        }
+        (plugin.call)(args, ctx).await
+    }
+}
+
+/// 注入**参数默认值**：`[tools.<name>]` 里的键 → 模型的 `args`（已经有了的不动）。
+///
+/// 两档（它们是同一个机制，差别只在要不要进 schema）：
+///   - `_` 开头 = **私有参数**：不进 `parameters`（模型看不见），但永远注入 —— 工具用一个
+///     `#[schemars(skip)] pub _xxx` 字段接住就完事（`_max_lines` / `_allow_cmds` 都走这条）；
+///   - 其余键：**只有 schema 里真有这个参数时才注入** —— 配置里写错键名不该悄悄变成模型参数。
+///     动态工具看不到的键仍会随整张表进调用载荷的 `config`（那是另一条路，见 `tool_config`）。
+///
+/// 两个消费者：[`Registry::dispatch`]（模型发起的调用）与 [`ToolHandle::call`]（扩展里再调一次）——
+/// 走同一条注入路，保证「同样的 args 得到同样的行为」。
+pub(crate) fn inject_arg_defaults(
+    name: &str,
+    defaults: &toml::Table,
+    schema: &Value,
+    args: &mut Value,
+) {
+    let Some(map) = args.as_object_mut() else {
+        return;
+    };
+    let props = schema.get("properties").and_then(Value::as_object);
+    for (key, value) in defaults {
+        let wanted = key.starts_with('_') || props.is_some_and(|p| p.contains_key(key));
+        if wanted && !map.contains_key(key) {
+            map.insert(key.clone(), toml_to_json(value));
+        }
+    }
+    // 旧键告警：`_timeout` / `_timeout_seconds` 现在是**公开参数** `timeout_seconds`（`_` 开头
+    // 的私有参数）。不静默吞掉：写错了会安静地退回 120s，很难看出来。
+    if props.is_some_and(|p| p.contains_key("timeout_seconds"))
+        && !defaults.contains_key("timeout_seconds")
+        && !map.contains_key("timeout_seconds")
+        && ["_timeout", "_timeout_seconds"]
+            .iter()
+            .any(|k| defaults.contains_key(*k))
+    {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {
+            crate::notice::warn(format!(
+                "{name}: `[tools.{name}] _timeout` / `_timeout_seconds` 不再生效 ——\
+                 超时现在是公开参数，写 `timeout_seconds = N`"
+            ));
+        }
+    }
+}
+
+/// 工具调用的一行摘要：从参数 JSON 里抠出最有信息量的那个字段（`read`/`writ`/`edit` 取
+/// `path`、`bash` 取 `command`、`exec` 取 `code`）。
+///
+/// 只有这三个键可达 —— 内置工具的字符串参数就 `path` / `command` / `code` / `content` /
+/// `edits`（`content` 是正文、`edits` 是数组，都不适合当摘要），没有哪些工具用 `file_path` /
+/// `pattern` / `query` 这类键。以后加新工具再往这里补它的键。
+///
+/// 两个消费者：TUI 的工具行（`tui::pane`）与 chat 进度行（`Chat` 的状态区）。
+/// 住 core 是因为 `tui` 模块带 feature gate，进度行不能依赖它。
+pub fn tool_summary(arguments: &str) -> String {
+    const KEYS: [&str; 3] = ["path", "command", "code"];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
+        for key in KEYS {
+            if let Some(v) = value.get(key).and_then(|v| v.as_str()) {
+                return one_line(v, 240);
+            }
+        }
+    }
+    one_line(arguments, 240)
+}
+
+/// 多行/带控制字符的文字 → 一行（超长截断加 `…`）。
+fn one_line(text: &str, max: usize) -> String {
+    let flattened: String = text
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if flattened.chars().count() > max {
+        format!("{}…", flattened.chars().take(max).collect::<String>())
+    } else {
+        flattened
+    }
+}
+
+/// 按名字装一个**内置**工具（`tools_from_spec` 的三条路径共用）。
+pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
+    match name {
+        "read" => reg.with_tool::<Read>("read"),
+        "edit" => reg.with_tool::<Edit>("edit"),
+        "writ" => reg.with_tool::<Writ>("writ"),
+        "exec" => reg.with_tool::<crate::exec::Exec>("exec"),
+        _ => reg.with_tool::<Bash>("bash"),
+    }
+}
+
+/// 按名字装一个 hub 工具（`tools_from_spec` 的两条路径共用：`core` 的全量路径与正常重建路径）。
+pub(crate) fn with_extra_tool(reg: Registry, name: &str) -> Registry {
+    match name {
+        "board" => reg.with_tool::<Board>("board"),
+        "task" => reg.with_tool::<crate::tools::hub::Task>("task"),
+        // 兜底与 `board` 一样：名字对不上时按 board 装（保持“多装一个总比少装好”的老口径）
+        _ => reg.with_tool::<Board>("board"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::core::{Status, ToolOutput};
+
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    fn builtin() -> Registry {
+        Registry::new(HashMap::new())
+    }
+
+    /// 默认内置工具的注册名与顺序（`writ` / `bash` 是用户点名改的名，别再改回去）。
+    ///
+    /// `exec` **不在默认集里**（默认只装四件）：要它得在 `--tools` 名单里点名。
+    #[test]
+    fn builtin_tool_names() {
+        assert_eq!(builtin().names(), vec!["read", "edit", "writ", "bash"]);
+    }
+
+    /// `read` 的独有能力（图片走多模态）只写在它自己的 description 里
+    /// （`prompts/system.md` 只给工具轮廓，细节以 description 为准 → 这里丢了模型就不知道能读图）。
+    #[test]
+    fn read_description_mentions_images() {
+        let specs = builtin().tool_specs();
+        let read = specs
+            .iter()
+            .find(|s| s["function"]["name"] == "read")
+            .expect("read 未注册");
+        let desc = read["function"]["description"].as_str().unwrap_or_default();
+        assert!(desc.contains("多模态图像"), "{desc}");
+        assert!(desc.contains("next"), "{desc}");
+        // 文档那条也得说清楚（模型得知道 `read` 一个 pdf 是能拿到内容的）
+        assert!(desc.contains("PDF"), "{desc}");
+        assert!(desc.contains("Markdown"), "{desc}");
+    }
+
+    // 自测工具（非内置）：验证 `.with_tool` 这条公开路径。
+    /// 自测工具
+    #[derive(Deserialize, JsonSchema)]
+    struct Demo {
+        /// 要回显的文本
+        text: String,
+        /// 可选计数
+        count: Option<i64>,
+        /// 私有参数，不进 schema
+        #[schemars(skip)]
+        hidden: Option<i64>,
+    }
+
+    impl Tool for Demo {
+        async fn call(self, _ctx: Ctx) -> ToolResult {
+            Ok(ToolOutput::text(format!(
+                "{}:{}:{}",
+                self.text,
+                self.count.unwrap_or(0),
+                self.hidden.is_some()
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn with_tool_registers_and_dispatches() {
+        let reg = Registry::empty(HashMap::new()).with_tool::<Demo>("demo");
+        assert_eq!(reg.names(), vec!["demo"]);
+
+        let spec = reg.tool_specs().remove(0);
+        assert_eq!(spec["function"]["name"], "demo");
+        // 结构体 doc 注释 → function.description
+        assert_eq!(spec["function"]["description"], "自测工具");
+        // 非 Option 即必填
+        assert_eq!(spec["function"]["parameters"]["required"], json!(["text"]));
+        assert_eq!(
+            spec["function"]["parameters"]["properties"]["count"]["type"],
+            "integer"
+        );
+        // 私有参数不进 schema
+        assert!(
+            spec["function"]["parameters"]["properties"]
+                .get("hidden")
+                .is_none()
+        );
+
+        // 分发：JSON → 结构体 → call
+        let out = reg
+            .dispatch(
+                "demo",
+                &json!({"text": "hi", "count": 2, "hidden": 1}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.to_text(), "hi:2:true");
+
+        // 未知工具：带上可用列表（对模型有用）
+        let e = reg
+            .dispatch("nope", &json!({}), Ctx::default())
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("未知工具"), "{}", e.0);
+        assert!(e.0.contains("可用: demo"), "{}", e.0);
+    }
+
+    /// 重名注册是编程错误 → 直接 panic。
+    #[test]
+    #[should_panic(expected = "工具已存在")]
+    fn with_tool_rejects_duplicate_name() {
+        let _ = Registry::empty(HashMap::new())
+            .with_tool::<Demo>("demo")
+            .with_tool::<Demo>("demo");
+    }
+
+    /// 注入 = **给参数一个默认值**：`[tools.bash] timeout_seconds = 1` 就是给 bash 的公开参数
+    /// 一个默认值（端到端：真跑一个 2s 的命令，1s 就被杀）。
+    #[tokio::test]
+    async fn bash_timeout_seconds_can_come_from_config() {
+        let _cwd = crate::config::cwd_guard(); // 子 shell 继承进程 cwd，见 `cwd_guard`
+        let mut defaults: HashMap<String, toml::Table> = HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert("timeout_seconds".into(), toml::Value::Integer(1));
+        defaults.insert("bash".into(), table);
+
+        let out = Registry::new(defaults)
+            .dispatch("bash", &json!({"command": "sleep 2"}), Ctx::default())
+            .await
+            .unwrap();
+        assert!(
+            matches!(out.status, Status::Timeout { secs: 1 }),
+            "配置注入的 1s 该生效：{:?} {out}",
+            out.status
+        );
+    }
+
+    /// 注入 = **给参数一个默认值**：`_` 开头的私有参数永远注入（不进 schema），其余只在 schema
+    /// 真声明了这个参数时注入；模型显式给的永远优先。
+    #[test]
+    fn inject_defaults_treats_schema_params_and_private_keys_alike() {
+        let mut defaults: HashMap<String, toml::Table> = HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert("_max_lines".into(), toml::Value::Integer(7)); // 私有参数：不在 schema 里
+        table.insert("limit".into(), toml::Value::Integer(99)); // 公开参数：schema 里有
+        table.insert("nope".into(), toml::Value::Integer(1)); // 谁都不认识 → 不注入
+        defaults.insert("read".into(), table);
+        let reg = Registry::new(defaults);
+
+        let mut args = json!({"path": "x"});
+        reg.inject_defaults("read", &mut args);
+        assert_eq!(args["_max_lines"], 7, "私有参数照样注入");
+        assert_eq!(args["limit"], 99, "schema 里的参数也能给默认值");
+        assert!(args.get("nope").is_none(), "schema 里没有的键不注入");
+
+        // 模型显式给的优先（两种参数都一样）
+        let mut args = json!({"path": "x", "limit": 3, "_max_lines": 5});
+        reg.inject_defaults("read", &mut args);
+        assert_eq!(args["limit"], 3);
+        assert_eq!(args["_max_lines"], 5);
+
+        // 没有配置项的工具：什么都不注入
+        let mut args = json!({"path": "x"});
+        reg.inject_defaults("bash", &mut args);
+        assert_eq!(args, json!({"path": "x"}));
+    }
+}
