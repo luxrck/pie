@@ -2,11 +2,12 @@
 //!
 //! 从 `core/mod.rs` 拆出来（那里只留门面）：契约类型在 [`super::contract`]，`--tools` 的
 //! spec 解析在 `crate::tools::spec`。这里还住着两个「按名字装工具」的小函数
-//! （[`with_builtin`] / [`with_extra_tool`]），它们只服务 spec 的重建路径。
+//! （`with_builtin` / `with_extra_tool`），它们只服务 spec 的重建路径。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 
 use super::bash::Bash;
@@ -155,7 +156,7 @@ impl Registry {
         self.defaults.get(name).cloned().unwrap_or_default()
     }
 
-    /// 注入**参数默认值**：配置里 `[tools.<name>]` 的键塞进 args（[`inject_arg_defaults`]：
+    /// 注入**参数默认值**：配置里 `[tools.<name>]` 的键塞进 args（`inject_arg_defaults`：
     /// `_` 开头的私有参数一律注入、其余需在 schema 里有这个参数），显式传的参数优先。
     pub fn inject_defaults(&self, name: &str, args: &mut Value) {
         if let (Some(values), Some(def)) = (self.defaults.get(name), self.get(name)) {
@@ -183,6 +184,10 @@ impl Registry {
     }
 
     /// 按名字分发（解析 + 调用都在工具自己那边，注册表只管找）。
+    ///
+    /// **工具 panic 在这一层兜住**（`catch_tool_panic`）：模型发起的每一次调用都从这里出去，
+    /// 工具实现炸掉不该把整个 `aturn` / TUI 回合带走 —— 那会让历史里缺一条配对的 tool 消息，
+    /// 模型下一次请求直接 400。
     pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> ToolResult {
         let Some(plugin) = self.tools.iter().find(|p| p.name.as_str() == name) else {
             let names: Vec<&str> = self.tools.iter().map(|p| p.name.as_str()).collect();
@@ -192,7 +197,43 @@ impl Registry {
         if let Some(values) = self.defaults.get(name) {
             inject_arg_defaults(name, values, &plugin.parameters, &mut args);
         }
-        (plugin.call)(args, ctx).await
+        catch_tool_panic(name, (plugin.call)(args, ctx)).await
+    }
+}
+
+/// 把一次工具调用**兜成 `Err`**：panic 不再沿 future 往上冒，而是变成一条普通的工具错误
+/// （调用方 `session` 那边和 `Err(e)` 走同一条路 → 文本化回给模型）。
+///
+/// 为什么收口在这里：`Registry::dispatch` 是模型发起调用的唯一出口（`ToolHandle::call` 自己
+/// 直连 `CallFn`，不经过这里 —— 扩展里包装工具那条路暂时还没这层保护）。
+/// 内置工具（read/edit/writ/bash）、bin 工具、wasm host 回调的 panic 都从这一处过。
+///
+/// `AssertUnwindSafe` 是必须的：`CallFn` 的捕获状态（`Arc` 共享的东西）本来就不是 `UnwindSafe`，
+/// 而这里是「崩了就丢掉这次调用的结果」，没有可观察的坏状态需要保护。
+///
+/// ⚠ 已知限制：`.cargo/config.toml` 的 `[unstable] build-std = ["std", "panic_abort"]` 只对
+/// **非宿主** target（ohos）生效，那里 panic 直接 abort → `catch_unwind` 兜不住；宿主构建是
+/// 正常 unwinding，行为如上。
+async fn catch_tool_panic(name: &str, fut: super::contract::BoxFuture<ToolResult>) -> ToolResult {
+    let fut = std::panic::AssertUnwindSafe(fut);
+    match fut.catch_unwind().await {
+        Ok(result) => result,
+        Err(payload) => err(format!(
+            "[工具 panic] {name}: {}",
+            panic_payload_text(payload.as_ref())
+        )),
+    }
+}
+
+/// panic payload → 一句人话。`panic!("字面量")` 给的是 `&'static str`，`panic!("{x}")` /
+/// `unwrap()` / `assert!` 给的是 `String`；别的类型（自定义 `panic_any`）没法通用地打印。
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic（不是 str/String 载荷）".to_string()
     }
 }
 
@@ -417,6 +458,7 @@ mod tests {
     /// 注入 = **给参数一个默认值**：`[tools.bash] timeout_seconds = 1` 就是给 bash 的公开参数
     /// 一个默认值（端到端：真跑一个 2s 的命令，1s 就被杀）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // cwd 串行锁必须覆盖 bash 的 await（见 `cwd_guard`）
     async fn bash_timeout_seconds_can_come_from_config() {
         let _cwd = crate::config::cwd_guard(); // 子 shell 继承进程 cwd，见 `cwd_guard`
         let mut defaults: HashMap<String, toml::Table> = HashMap::new();
@@ -463,5 +505,49 @@ mod tests {
         let mut args = json!({"path": "x"});
         reg.inject_defaults("bash", &mut args);
         assert_eq!(args, json!({"path": "x"}));
+    }
+
+    /// 一个 `call` 里直接 panic 的工具（模拟内置 / bin / wasm 工具的实现 bug）。
+    fn panicking(name: &str) -> Registry {
+        Registry::empty(HashMap::new()).with_dynamic(
+            name,
+            "自测：一调就 panic",
+            json!({"type": "object"}),
+            Arc::new(|_args, _ctx| Box::pin(async { panic!("boom") })),
+        )
+    }
+
+    /// 工具 panic → `Err`（不是把回合炸掉）：文本里带工具名（日志里能看出是谁炸的）与 payload，
+    /// 而测试自己不崩就说明 future 上的 panic 真被兜住了。
+    #[tokio::test]
+    async fn dispatch_turns_tool_panic_into_error() {
+        let e = panicking("exploder")
+            .dispatch("exploder", &json!({}), Ctx::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, "[工具 panic] exploder: boom");
+    }
+
+    /// 崩溃**不污染注册表**：同一个 `Registry` 上的别的工具照常能调，再调那个坏的也还是 `Err`。
+    #[tokio::test]
+    async fn registry_survives_a_tool_panic() {
+        let reg = panicking("exploder").with_tool::<Demo>("demo");
+
+        assert!(
+            reg.dispatch("exploder", &json!({}), Ctx::default())
+                .await
+                .is_err()
+        );
+        let out = reg
+            .dispatch("demo", &json!({"text": "hi"}), Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(out.to_text(), "hi:0:false");
+        // 坏的那个仍在表里，也只是继续返回 `Err`
+        assert!(
+            reg.dispatch("exploder", &json!({}), Ctx::default())
+                .await
+                .is_err()
+        );
     }
 }
