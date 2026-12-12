@@ -266,14 +266,12 @@ pub(crate) struct Tab {
 
 /// “正跟着一个子会话”的那点状态。
 ///
-/// 只有三样是推不出来的：目录（比每帧反查 agents 树便宜）、读到第几字节、上一发 `Esc` 停过没有。
+/// 只有两样是推不出来的：目录（比每帧反查 agents 树便宜）、读到第几字节。
 /// 其余（id / idle / 待读队列）都从 key、`.idle` 标记、`App.outbox` 现取。
 pub(crate) struct Follow {
     pub(crate) dir: PathBuf,
     /// 已读到的字节偏移（只消费完整行）
     pos: u64,
-    /// **上一发 `Esc` 已经停过它、之后又没产出新东西** → 再按 `Esc` 就该退出 tab
-    stopped: bool,
     /// 上次轮询时刻（节流到 200ms，别每帧读盘）
     at: Option<Instant>,
     /// `tool_call_id → 工具行在 `body.cells` 里的下标`。
@@ -282,16 +280,6 @@ pub(crate) struct Follow {
     /// 每次新建映射的话，tool 结果就永远配不上它的调用行 —— 界面上就是
     /// `• bash(命令)` 和 `✓ bash()`（摘要空）成对出现。
     pending: std::collections::HashMap<String, usize>,
-}
-
-impl Follow {
-    pub(crate) fn stopped(&self) -> bool {
-        self.stopped
-    }
-
-    pub(crate) fn mark_stopped(&mut self) {
-        self.stopped = true;
-    }
 }
 
 impl Tab {
@@ -316,7 +304,6 @@ impl Tab {
             follow: Some(Follow {
                 dir,
                 pos: 0,
-                stopped: false,
                 at: None,
                 pending: std::collections::HashMap::new(),
             }),
@@ -359,17 +346,6 @@ impl Tab {
         self.body.scroll_to_bottom();
     }
 
-    /// 被 `Esc` 打断之后又没动静？→ 下一发 `Esc` 该退出去，而不是再补一枪。
-    pub(crate) fn stopped(&self) -> bool {
-        self.follow.as_ref().is_some_and(Follow::stopped)
-    }
-
-    pub(crate) fn mark_stopped(&mut self) {
-        if let Some(follow) = &mut self.follow {
-            follow.mark_stopped();
-        }
-    }
-
     /// 定时轮询（读文件）。返回**它刚读到的那几条 user 消息文本** —— `App` 拿它们去清 `outbox`
     /// 里对应的“还没被读到”条目（出站队列的真相现在只有 `App.outbox` 一份）。
     pub(crate) fn poll(&mut self, now: Instant) -> Vec<String> {
@@ -405,7 +381,6 @@ impl Tab {
         }
         let text = String::from_utf8_lossy(&buf).into_owned();
         let mut read_user: Vec<String> = Vec::new();
-        let mut fresh = false;
         for line in text.split_inclusive('\n') {
             if !line.ends_with('\n') {
                 break; // 半行：下次再读
@@ -425,7 +400,6 @@ impl Tab {
                     }
                     // 逐条也要带上跨轮 `pending`：否则 tool 结果会另起一行（摘要空）
                     Cell::append_messages(&mut self.body.cells, &mut follow.pending, &[message]);
-                    fresh = true;
                 }
                 // **`exec` 的一格**（driver 每跑完一格写一条）：代码首行 + 输出尾巴。
                 // 它不进 `messages`（不污染模型上下文），所以只有这里的 tail 看得到 ——
@@ -441,7 +415,6 @@ impl Tab {
                         });
                     }
                     self.body.cells.extend(exec_cells(&data));
-                    fresh = true;
                 }
                 _ => {}
             }
@@ -457,10 +430,6 @@ impl Tab {
                     }
                 });
             }
-        }
-        // 它又动了 → “已经停过”这一笔作废（下一发 `Esc` 又该是“停”而不是“退出去”）
-        if fresh {
-            follow.stopped = false;
         }
         read_user
     }

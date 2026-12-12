@@ -163,6 +163,35 @@
 整体左移（越界丢弃）。这是该方案唯一的坑，测试 `append_messages_pairs_results_across_separate_calls`
 按 `tabs` 的真实形状（一条一次调用）钉住了。
 
+### 15. `Esc` 在 tab 里改回单步：**退出就是退出，不先停活**
+
+用户报“有工具在跑时 `Esc` 先停、再点才能回 main，感觉有点问题”。按代码数出来的实际次数比“两下”更糟：
+
+| tab 里那个 agent 的状态 | 旧行为按几下 | 第一下干了什么 |
+| --- | --- | --- |
+| 在跑工具（`/task` 起的独立进程） | **3 下**（手快 2 下） | SIGINT 打掉它这一轮 |
+| `idle` 在等消息（`/cancel` 过） | 2 下 | 给一个闲着的进程发 SIGINT（什么也没停） |
+| 已经结束 | 1 下 | — |
+| 进程内子 agent（`exec` / `fork`，`inline:true`） | 1 下 | —（`signal` 拒绝对它发信号） |
+
+**为什么变 3 下**（真 bug）：`cancel_in_tab` 发完 SIGINT 会 `tab.mark_stopped()`；而孩子被取消时
+要写收尾（工具结果 `⏹ 用户手动终止` + 一条 assistant `用户手动终止`，`session.rs:1636` →
+`record`），tab 200ms 轮询读到这些新条目就把 `stopped` 清掉（`tabs.rs` 的 `if fresh { stopped = false }`）
+——**判据撞在了自己制造的输出上**，于是下一发 `Esc` 又被当成“停”。另外 `tree::idle()` 现成就在，
+`cancel_in_tab` 却没看它（闲着的孩子也算“有活”），`inline` 孩子根本收不到信号（同一个键在不同 tab
+里意思不一样）。
+
+**改法：tab 是只读窗口，退出是导航**。`close_active_tab` 的注释自己写着“收掉不丢任何东西”，那就没
+道理把“杀掉孩子这一轮”（**不可逆**）当成退出的必经第一步。现在：
+
+- `Esc` 在 tab 里**只有一个意思：退出**（对话视图里的 `Esc` 照旧是“停本回合”，两处不重叠）；
+- 停那个 agent 走 `/cancel`（空参 = 当前 tab 的那个）/ `task cancel ids=[…]`；
+- `Follow.stopped` / `mark_stopped` / `read_new` 末尾那段“新产出就重新武装”**整套删掉**。
+
+回归：`esc_in_agent_tab_closes_without_touching_the_child`（真起一个 `sleep` 当孩子、`.running`
+加锁 = 它活着：一发 `Esc` 就该收掉视图，且**孩子不能被碰**）；`closing_a_tab_stashes_the_outbox_until_reopened`
+的“第一发只停活”断言改成“一发就退、队列留在 `outbox`”。删了 `a_running_child_takes_fresh_esc_after_new_output`。
+
 ## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
 
 `session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：

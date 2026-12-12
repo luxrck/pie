@@ -83,7 +83,7 @@
   与 `Tab { label, body: Transcript, follow: Option<Follow> }`；`active == None` 就是对话。
   `follow = Some`（`task:<id>`，200ms 增量读 `session.jsonl`）与 `None`（`ext:<owner>:<id>`，
   扩展 `ui.tab-push` 整份替换）——`/tab <key>` 是唯一入口（`/tab` 列全部；**退出 tab 只走 `Esc`**：
-  有活先停，停完再按一下就收掉视图回对话——`/tab off` 已删）。**key 就是名字**：
+  一下就退，不打断里面那个 agent —— 停它用 `/cancel`，空参就是当前 tab 的那个；`/tab off` 已删）。**key 就是名字**：
   agent 用 id（`c03` / `chat-1/c03`），扩展用 `<owner>/<id>`（`ui::key`）；
   **没有 `/tab chat` / `/tab close`**（对话不是 tab；视图没有要销毁的状态）。能同时 tail 多个 task。
   **在 `task:<id>` tab 里回车 = 给那个子 agent 递话**（同一个 `send_to`；回合跑着也能发，不拿会话锁）：

@@ -1337,7 +1337,7 @@ impl App {
         self.palette_hidden = true;
     }
 
-    /// 收掉当前视图并回对话（`Esc` 在“没活可取消”时的那个出口）。
+    /// 收掉当前视图并回对话（`Esc` 在 tab 里的那个出口 —— **直接退，不碰里面那个 agent**）。
     ///
     /// 视图只是“某个 agent 轨迹的窗口”，收掉不丢任何东西：出站队列暂存进 `self.outbox`，
     /// 下次 `/tab` 打开同一个 agent 时还给它（真相还在 `inbox.jsonl` 里）。
@@ -2089,12 +2089,12 @@ impl App {
 
     /// `Esc`（对话视图）：按优先级依次收面板 / 停回合 / 收选区 / 清输入。
     fn on_escape(&mut self) {
-        // 在某个 tab 里：`Esc` 是**两步** —— 有活先停（见 [`Self::cancel_in_tab`]），
-        // 停完再按一下就退出去（收掉视图并回对话）。
+        // 在某个 tab 里：`Esc` **只有一个意思 —— 退出**（回对话）。
+        //
+        // tab 是**只读窗口**（见 [`Self::close_active_tab`]）：收掉它不丢任何东西，所以退出
+        // 不该以“打断里面那个 agent 这一轮”为代价 —— 那是不可逆的，也不是导航该干的事。
+        // 停 agent 走别的入口：`/cancel`（空参 = 当前 tab 的那个）。
         if self.tabs.active_key().is_some() {
-            if self.cancel_in_tab() {
-                return;
-            }
             self.close_active_tab();
             return;
         }
@@ -2120,48 +2120,6 @@ impl App {
         } else if !self.input.is_empty() {
             self.input.clear();
         }
-    }
-
-    /// 在 tab 里按 `Esc`：**有活就先停，停完再按一下就退出去**。返回是否真发出了取消。
-    ///
-    /// - agent tab（`task:<id>`）：在跑的是**孩子**的回合 → 与 `/cancel` 同一条路（SIGINT；
-    ///   它自己的回合循环把这一轮作废，进程不退）。停完这一下**要吭一声**：下一发 `Esc`
-    ///   已经没事可停了，那一下就是“退出 tab 回主界面”（见 `View::cancelling`）。
-    /// - 其它视图（扩展推的行 / REPL 画布）：没有“那个 agent”，就是主回合 —— 与主界面的
-    ///   `Esc` 完全一致（状态栏自己会变成 `Stopping`）。
-    ///
-    /// `false` = 没活干（孩子已经结束 / 已经被上一发 `Esc` 停过 / 主回合空闲）→ 调用方
-    /// 退回“收掉视图”
-    fn cancel_in_tab(&mut self) -> bool {
-        if let Some(full) = self.active_agent() {
-            // 上一发 `Esc` 已经打断过它、之后又没有新动静 → 这一下该退出去了（不再补一发 SIGINT）
-            if self.tabs.active().is_some_and(|t| t.stopped()) {
-                return false;
-            }
-            let short = full.rsplit('/').next().unwrap_or(&full).to_string();
-            let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
-                self.task_state.get_or_init(Default::default);
-            return match crate::tools::hub::task::signal(
-                &short,
-                &tasks,
-                &self.task_children,
-                crate::cancel::SIGINT,
-            ) {
-                Ok(_) => {
-                    if let Some(tab) = self.tabs.active_mut() {
-                        tab.mark_stopped();
-                    }
-                    true
-                }
-                // 已经结束 / 还在排队：没有可打断的东西 —— 让 `Esc` 照旧退出去
-                Err(_) => false,
-            };
-        }
-        if self.busy {
-            self.request_stop();
-            return true;
-        }
-        false
     }
 
     /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
@@ -2540,15 +2498,15 @@ impl App {
     /// /tab board/B         扩展推的 tab
     /// ```
     ///
-    /// **没有 `/tab off`**（2026-12-09 删）：退出 tab 统一走 `Esc`（有活先停，停完再按一下就退出），
-    /// 不设第二个入口。同理也没有 `/tab chat`（对话不是 tab）、`/tab close`（扩展那边有自己的
-    /// `ui.tab-close`）。
+    /// **没有 `/tab off`**（2026-12-09 删）：退出 tab 统一走 `Esc`（**一下就退**，不先停活 ——
+    /// 停那个 agent 走 `/cancel`，空参就是当前 tab 的），不设第二个入口。同理也没有
+    /// `/tab chat`（对话不是 tab）、`/tab close`（扩展那边有自己的 `ui.tab-close`）。
     fn switch_tab(&mut self, arg: &str) {
         let arg = arg.trim();
         // 已移除的子命令：别当一个 agent 名去解析（用户会一头难水），直接告诉他改用什么
         if arg == "off" {
             self.push_notice(
-                "`/tab off` 已移除：退出 tab 直接按 Esc（有活先停，停完再按一下就退）",
+                "`/tab off` 已移除：退出 tab 直接按 Esc（一下就退；停那个 agent 用 `/cancel`）",
             );
             return;
         }
@@ -6042,16 +6000,19 @@ mod tests {
         assert!(!app.status_extra.contains_key("ui:tab"));
     }
 
-    /// `Esc` 在 agent tab 里：**第一下停工具（留在 tab），第二下（没新动静）关闭 tab 回主界面**。
+    /// `Esc` 在 agent tab 里：**一发就退出，不动里面那个 agent**（2026-12-10）。
+    ///
+    /// tab 是只读窗口 —— 退出是导航，不该拿“打断孩子这一轮”当代价（那是不可逆的）。
+    /// 停它走 `/cancel`（空参 = 当前 tab 的那个）。
     #[cfg(unix)]
     #[test]
-    fn esc_in_agent_tab_stops_then_closes() {
+    fn esc_in_agent_tab_closes_without_touching_the_child() {
         use std::os::unix::process::CommandExt as _;
 
         let mut app = durable_app();
         let d = app.task_children.join("t-live");
         std::fs::create_dir_all(&d).unwrap();
-        // 一个真进程当“孩子”：**独立进程组**（`kill_group` 打的就是这个组）
+        // 一个真进程当“孩子”：**独立进程组**（旧行为下 `kill_group` 打的就是这个组）
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .process_group(0)
@@ -6065,93 +6026,28 @@ mod tests {
             ),
         )
         .unwrap();
-        // `.running` 的独占锁 = “还活着”（`alive` 只看这个，不看 pid）
+        // `.running` 的独占锁 = “它还在跑”（正因为它活着，旧行为才会拿这一发 Esc 去停它）
         let lease = std::fs::File::create(d.join(".running")).unwrap();
         lease.lock().unwrap();
 
         app.command("tab t-live");
         let key = app.tabs.active_key().expect("tab 该打开").to_string();
 
-        // 第一下：停活，**留在 tab 里**
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(
-            app.tabs.active_key().map(str::to_string),
-            Some(key.clone()),
-            "停工具的那一下不该把视图收掉"
-        );
-        assert!(
-            app.toast.is_none(),
-            "打断不发 toast（停完就完了，不要再挂个提示）"
-        );
-
-        // 真打断了：sleep 收到 SIGINT（兜底自己 kill，不把测试拖 30 秒）
-        let mut died = false;
-        for _ in 0..150 {
-            if child.try_wait().unwrap().is_some() {
-                died = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !died {
-            let _ = child.kill();
-        }
-        drop(lease);
-        assert!(
-            died,
-            "sleep 该被 SIGINT 带走（kill_group 打的是它的进程组）"
-        );
-
-        // 第二下（它没再产出任何东西）：关闭 tab，回主界面
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.tabs.active_key().is_none(), "第二下 Esc 该退出 tab");
+        assert!(app.tabs.active_key().is_none(), "Esc 该一下就把视图收掉");
         assert!(!app.tabs.contains(&key), "视图收掉");
         assert!(!app.status_extra.contains_key("ui:tab"));
-    }
+        assert!(app.toast.is_none(), "退出不发 toast（本来就没拦住你）");
 
-    /// 它又动了（轨迹里冒出新条目）→ “已经停过”作废，下一发 Esc 又该是“停”。
-    #[cfg(unix)]
-    #[test]
-    fn a_running_child_takes_fresh_esc_after_new_output() {
-        let mut app = durable_app();
-        let d = app.task_children.join("t-again");
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join(crate::entry::FILE),
-            concat!(
-                r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-
-        app.command("tab t-again");
-        let key = app.tabs.active_key().expect("tab 该打开").to_string();
-        assert!(!app.tabs.get(&key).unwrap().stopped());
-
-        app.tabs.get_mut(&key).unwrap().mark_stopped();
-        assert!(app.tabs.get(&key).unwrap().stopped());
-
-        // 追加一条轨迹（= 它又干活了）→ 标记清掉
-        let more = concat!(
-            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:05","message":{"role":"assistant","content":"又开工了"}}"#,
-            "\n"
-        );
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(d.join(crate::entry::FILE))
-            .unwrap();
-        f.write_all(more.as_bytes()).unwrap();
-        drop(f);
-
-        app.tabs
-            .get_mut(&key)
-            .unwrap()
-            .poll(std::time::Instant::now() + std::time::Duration::from_secs(1)); // 越过 200ms 节流
+        // **孩子没被碰**：一发 Esc 不该给它发 SIGINT
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(lease);
         assert!(
-            !app.tabs.get(&key).unwrap().stopped(),
-            "有新产出 → 下一发 Esc 又该是“停”"
+            alive,
+            "退出 tab 不能把里面那个 agent 打断（那是 `/cancel` 的事）"
         );
     }
 
@@ -6337,8 +6233,8 @@ mod tests {
 
     /// 收掉视图不丢“待读”：`Esc` 退出 tab 之后 `/tab` 再打开，队列还在。
     ///
-    /// 这里用一个**真进程**当孩子（不只是占位 pid）：第一发 `Esc` 会向它的进程组发 SIGINT，
-    /// 第二发（没新动静）才把视图收掉——收掉时才把待读队列暂存到 `app.outbox`。
+    /// 这里用一个**真进程**当孩子（不只是占位 pid）：它活着的时侯 `Esc` 也只退出、不碰它 ——
+    /// 收掉时把待读队列暂存到 `app.outbox`。
     #[cfg(unix)]
     #[test]
     fn closing_a_tab_stashes_the_outbox_until_reopened() {
@@ -6369,14 +6265,13 @@ mod tests {
         let key = app.tabs.active_key().unwrap().to_string();
         assert_eq!(app.outbox.get(&key).map_or(0, Vec::len), 1);
 
-        // 第一发 `Esc`：停活（留在 tab）；第二发：收掉视图（队列**留在 outbox**）
+        // `Esc`：**一发就收掉视图**（队列**留在 outbox**），不管孩子是不是在跑
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.tabs.active_key().is_some(), "第一发只停活");
-        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.tabs.active_key().is_none(), "第二发退出 tab");
+        assert!(app.tabs.active_key().is_none(), "Esc 该直接退出 tab");
         assert_eq!(app.outbox.get(&key).map(Vec::len), Some(1));
 
         let _ = child.kill();
+        let _ = child.wait();
         drop(lease);
 
         // 再打开同一个 agent → 队列还在（它根本就没动过：真相只有 `outbox` 一份）
