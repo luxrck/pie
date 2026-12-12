@@ -50,7 +50,7 @@
 //! | `pool` | 句柄表与池子：`State` / `Handle` / `Tasks` / `enqueue` / `pump` |
 //! | `spawn` | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
 //! | `scan` | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
-//! | `render` | 排版：列表 / 结构化 JSON / `status` 详情 / 模型视图 |
+//! | `render` | 排版：列表（TUI 面板 / 工具回执）/ `status` 详情 |
 //! | `ops` | 七个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit` |
 //! | [`agents`] | 角色定义（`<作用域根>/agents/*.md`）的解析与查找 |
 

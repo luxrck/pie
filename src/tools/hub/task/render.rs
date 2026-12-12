@@ -1,13 +1,14 @@
-//! 排版这一半：列表（TUI 面板 / 工具回执）、喂给模型的结构化数据（`rows_json`）、
-//! `status` 的详情文本，以及“让子 agent 只负责排版”的模型视图。
+//! 排版这一半：列表（TUI 面板 / 工具回执）、`status` 的详情文本。
 //!
-//! 一条纪律：**事实先算好再交给排版**（判活要拿 `.running` 的锁，模型猜不出来）。
+//! 一条纪律：**事实先算好再交给排版**（判活要拿 `.running` 的锁，调用方猜不出来）。
+//!
+//! （“让子 agent 只负责排版”的模型视图已删：`/task` 直接列账本，
+//! 见 [`crate::tui::app::App`] 里那个 `show_task`。差一套“先算事实→拼 prompt→起子进程→
+//! 收 markdown”的链路，而版面只好看一点点，值不回一次模型调用的代价。）
 
 use super::*;
 
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -26,10 +27,10 @@ pub(crate) fn fmt_secs(secs: u64) -> String {
     }
 }
 
-/// **TUI 用的入口**：不经过工具调用直接读账本（省一次模型调用）。
+/// **工具回执用的入口**：不经过额外一层直接读账本。
 ///
 /// 排版是给**人一眼扫**的：`id / state / time / src` 四列对齐，**不打全路径**
-/// （id 就是目录名；要路径用 `/task info <id>`）。`src` 只有两档：`mem` = 本进程手里的
+/// （id 就是目录名；要路径用 `/info <id>`）。`src` 只有两档：`mem` = 本进程手里的
 /// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
 pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
     snapshot_rows(tasks, children, false, &serde_json::Map::new(), WHAT_MAX)
@@ -41,8 +42,8 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
 
 /// 账本里的一行（内存句柄 ∪ 磁盘恢复出来的），**判活与耗时的唯一口径**。
 ///
-/// 两个消费者：`snapshot_rows`（TUI/工具的文本表）和 `rows_json`（喂给模型渲染的
-/// markdown 表）—— 所以判活只看 `.running` 的锁这件事只写在这里。
+/// 消费者：[`snapshot_rows`]（TUI 面板 / 工具回执）、[`detail`]（单个 task 的详情）、
+/// [`counts`]（状态栏那行计数）—— 所以判活只看 `.running` 的锁这件事只写在这里。
 pub(crate) struct Row {
     /// 显示用的名字 = **最短唯一后缀**（`b`、`t1/a`、`chat-1/t1`，见 [`shortest`]）
     pub(crate) id: String,
@@ -53,8 +54,8 @@ pub(crate) struct Row {
     pub(crate) state: String,
     pub(crate) secs: u64,
     pub(crate) src: &'static str,
-    /// **完整**任务描述（不截）。截/折留给展示层：模型那张表用 `one_liner(…, 48)`（一行装得下就行，
-    /// 要看全叫他 `status`）；TUI 面板要按**终端宽度**折行（中文按显示宽度算，不是字符数）。
+    /// **完整**任务描述（不截）。截/折留给展示层：工具回执用 `one_liner(…, 48)`（一行装得下就行，
+    /// 要看全叫它 `status`）；TUI 面板要按**终端宽度**折行（中文按显示宽度算，不是字符数）。
     pub(crate) what: String,
 }
 
@@ -134,38 +135,6 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
     rows
 }
 
-/// 给**模型渲染**用的结构化数据：一行一个 task，`status` 是它自己写在黑板上的进度。
-///
-/// 为什么把事实先算好再交给模型：判断“还活着吗”要拿 `.running` 的锁（`flock(1)` 在
-/// macOS 上根本没有，让 guest 自己算就是错），而**排版**才是模型该干的事。
-pub(crate) fn rows_json(
-    tasks: &Tasks,
-    children: &Path,
-    running_only: bool,
-    statuses: &serde_json::Map<String, Value>,
-) -> Value {
-    let rows: Vec<Value> = collect(tasks, children, running_only)
-        .into_iter()
-        .map(|r| {
-            Value::Object(
-                [
-                    ("id".to_string(), Value::String(r.id.clone())),
-                    ("state".to_string(), Value::String(r.state)),
-                    ("time".to_string(), Value::String(fmt_secs(r.secs))),
-                    ("task".to_string(), Value::String(one_liner(&r.what, 60))),
-                    (
-                        "status".to_string(),
-                        statuses.get(&r.id).cloned().unwrap_or(Value::Null),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            )
-        })
-        .collect();
-    Value::Array(rows)
-}
-
 /// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
 /// TUI 用它把 running 那几行点亮，工具用 [`snapshot`]（纯文本）。
 ///
@@ -176,7 +145,7 @@ pub(crate) fn rows_json(
 /// 历史进 `task list` 或 `/task all`）。
 ///
 /// `statuses` = 黑板上的 `status.<id>`（键是 **task id**）。有人写了就多一列——
-/// **这一步不依赖模型**：`/task` 的表格先给代码版（含 status），模型视图只是排版更好看。
+/// `/task` 要看“到哪一步了”，而那是 task 自己写的（不靠猜）。
 pub(crate) fn snapshot_rows(
     tasks: &Tasks,
     children: &Path,
@@ -195,8 +164,8 @@ pub(crate) fn snapshot_rows(
 /// 排版（只吃现成的 `rows`）：**一次 `collect` 要喂两个消费者**（表 + 池子那一行），
 /// 否则同样的账本扫两遍、判活探两遍 —— 两遍之间状态变了还会自相矛盾。
 ///
-/// `what_max` 是 `what` 列留几个**字符**：模型那张表传 [`WHAT_MAX`]（一行装得下就行），
-/// TUI 传 `usize::MAX`（它按显示宽度自己折行，见 `tui::app::wrap_panel_line`）。
+/// `what_max` 是 `what` 列留几个**字符**：工具回执传 [`WHAT_MAX`]（一行装得下就行），
+/// TUI 传 `usize::MAX`（它按显示宽度自己折行，见 `tui::app::wrap_line`）。
 pub(crate) fn table_of(
     rows: &[Row],
     running_only: bool,
@@ -418,100 +387,7 @@ pub(crate) fn pool_of(rows: &[Row], max: usize) -> String {
     )
 }
 
-/// 拼渲染 prompt：`spec`（= `[tui.task] render_prompt`）为空 → 内置默认表格；
-/// 写了 `{{data}}` → 整段归作者（只做占位替换，不额外加任何话）。
-///
-/// 抠出来是为了能单测：真正起子进程那段只能验“话有没有说清楚”。
-pub(crate) fn view_prompt(rows: &str, spec: Option<&str>) -> String {
-    let spec = spec.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(spec) = spec {
-        // 作者写了 `{{data}}` → 整段归作者（只做占位替换）
-        if spec.contains("{{data}}") {
-            return spec.replace("{{data}}", rows);
-        }
-        return format!(
-            "按下面的**渲染约定**把数据呈现出来（形态由约定决定——表格、列表、分组、甚至一行摘要都行）。\n\
-             --- 渲染约定（必须遵守）---\n\
-             {spec}\n\
-             --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
-             {rows}\n\
-             只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。"
-        );
-    }
-    // 没给（老配置把键删了 / 显式留空）→ 用同一份内置默认（`config::DEFAULT_RENDER_PROMPT`）：
-    // 一处定义，配置里的默认值和这里的 fallback 不可能漂。
-    format!(
-        "把下面这份数据渲染成表格。\n\
-         --- 渲染约定（必须遵守）---\n\
-         {}\n\
-         --- 数据（已经是事实：`state` = 是否在跑，`status` = 它自己写的进度，可能为 null）---\n\
-         {rows}\n\
-         只输出渲染结果本身；不要解释、不要前后废话。**你没有任何工具，不要尝试调用工具**。",
-        crate::config::DEFAULT_RENDER_PROMPT
-    )
-}
-
-/// **派一个 subagent 把任务数据“渲染”出来**（形态由 `[tui.task] render_prompt` 定：表格 /
-/// 列表 / 仪表盘 / 一行摘要都行；留空就用内置的默认表格）。
-///
-/// 事实（谁在跑 / 多久 / 它自己写的 `status`）由 [`rows_json`] **先算好**，模型只负责呈现：
-///
-/// - 判断存活要拿 `.running` 的锁，而 `flock(1)` 在 macOS 上根本不存在 —— 让 guest 自己算
-///   就是错（实测：它只能猜，结果把在跑的 task 判成没在跑）；
-/// - 于是这个子进程**一个工具都不给**（`--tools ""`）：它只排版。
-///
-/// 为什么不占本会话的回合：它是独立进程 → **主 agent 跑着的时候照样能按 `/task`**
-///（那正是监控最需要的时刻）。失败 / 超时 → `None`（调用方退回上一次缓存或代码渲染）。
-pub(crate) async fn render_view(
-    rows: &Value,
-    spec: Option<&str>,
-    timeout: Duration,
-) -> Option<String> {
-    // 约定来自 `[tui.task] render_prompt`（可写 `{{data}}` 占位）；留空 = 内置默认表格。
-    let prompt = view_prompt(&serde_json::to_string(rows).ok()?, spec);
-    let exe = std::env::current_exe().ok()?;
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg(&prompt)
-        .arg("--mode")
-        .arg("json")
-        // 纯排版：不给任何工具
-        .arg("--tools")
-        .arg("")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.as_std_mut().process_group(0);
-    }
-    let child = cmd.spawn().ok()?;
-    let pid = child.id().unwrap_or(0);
-    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        _ => {
-            // 超时：连进程组一起收掉
-            crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
-            return None;
-        }
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().rev().find(|l| !l.trim().is_empty())?;
-    let v: Value = serde_json::from_str(line).ok()?;
-    let answer = v.get("answer")?.as_str()?.trim().to_string();
-    // 模型有时会**把工具调用当正文吐出来**（DeepSeek 的 `<||DSML||invoke …>` 那类）：
-    // 它不是表格，拿它填面板只会让人一脸问号 → 当失败（调用方退回上一次缓存或代码表）。
-    if answer.contains("DSML") || answer.contains("<|") || answer.contains("invoke name=") {
-        crate::notice::debug(format!(
-            "[task] 模型视图返回的是工具调用标记而不是表格，已丢弃：{}",
-            answer.chars().take(160).collect::<String>()
-        ));
-        return None;
-    }
-    (!answer.is_empty()).then_some(answer)
-}
-
-/// 结果正文的展示上限（`status` / `/task info` 共用）：20 行 / 1200 字。
+/// 结果正文的展示上限（`status` / `/info` 共用）：20 行 / 1200 字。
 ///
 /// 两个消费者都要它：工具怕把上下文撑爆，TUI 面板怕长回答把屏幕（和消息流）顶飞。
 pub(crate) fn clip_block(text: &str, dir: &Path) -> String {

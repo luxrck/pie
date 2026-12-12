@@ -91,13 +91,14 @@
   它真读到（轨迹里出现同文本 user 消息）就从队列摘掉 —— 所以不需要“回显+去重”。
   **`time` 列 = 一共花了多久**：在跑的 `now-started`，结束的 `ended-started`（`Handle.ended`；
   磁盘路径用 `session.jsonl` 的 mtime）—— 不这么算，一小时前跑完的会显示 `1.0h`。
-  **`/task` 的模型视图**（2026-12-05）：面板那张表可由一个**独立子进程**渲染成 markdown
-  （不占主 agent 的回合 → 回合跑着也能按；TTL 10s 缓存，过期先画旧表再后台刷新，`R` 强刷，
-  45s 超时；失败退回代码表）。**事实由 pie 先算好**（`rows_json`：id/state/time/task/`status.<id>`）
-  —— 存活只能靠 `.running` 的租约锁判定，而 `flock(1)` 在 macOS 上根本不存在，让 guest 自己算是错的
-  （实测会漏报在跑的）。子进程 `--tools ""`，纯排版。**呈现形态住 `[tui.task] render_prompt`**
-  （配置项，不是 SYSTEM.md —— 那是 agent 的提示词；可写 `{{data}}` 占位完全接管），
-  留空用内置默认表格；pie 不懂领域。
+  **`/task` 直接列账本，不经模型**（2026-12-13 删了 2026-12-05 那版的模型视图）：五列
+  `id / state / time / src / status / what`，`status` 是 task 自己写在黑板上的 `status.<id>`。
+  **面板开着时每秒自己重算**（`App::refresh_task_hint` 那一拍，只刷在跑视图：`/task all` 是
+  历史列表，不跟着变），所以没有 `R` 键、也不会把 `scroll` 打回顶部。
+  删掉的理由：模型只能干“排版”这一件事，而事实（谁在跑 / 多久 / 到哪一步）必须由 pie 先算
+  —— 判活要拿 `.running` 的租约锁，`flock(1)` 在 macOS 上根本不存在，让 guest 自己算就是错
+  （实测漏报在跑的）。换来的只是一张“好看一点的表”，却要一次模型调用 + TTL 缓存 + 超时兜底。
+  ⚠ 以后别再为了“好看”把展示层接到模型上：先把形态定成代码能排的，排不了再说。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），七个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/what`）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ **`cancel` = 打断当前回合（SIGINT，进程不退，可继续 `send`）** / **`exit` = 结束进程（SIGKILL）**；排队中的两者都是出队。
   **worker pool（2026-12-06）**：`[tools.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），

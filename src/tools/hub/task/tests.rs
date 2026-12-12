@@ -411,32 +411,6 @@ fn one_liner_truncates_on_char_boundaries() {
     assert!(got.ends_with('…'), "{got}");
 }
 
-/// `[tui.task] render_prompt` 怎么变成 prompt：约定块 + 数据 + 两句约束；
-/// 写了 `{{data}}` 则 wrapper 完全归作者（不额外加任何话）。
-#[test]
-fn view_prompt_uses_the_configured_convention() {
-    let rows = "[{\"id\":\"t-1\"}]";
-
-    // 默认：内置表格约定 + 数据
-    let got = view_prompt(rows, None);
-    assert!(got.contains("markdown 表格"), "{got}");
-    assert!(got.contains(rows), "{got}");
-    assert!(got.contains("不要尝试调用工具"), "{got}");
-
-    // 自定义约定：它进“必须遵守”那一块，数据接在后面
-    let got = view_prompt(rows, Some("画成分组列表，不要表格。"));
-    assert!(got.contains("画成分组列表，不要表格。"), "{got}");
-    assert!(got.contains(rows), "{got}");
-    assert!(!got.contains("markdown 表格"), "约定优先：{got}");
-
-    // `{{data}}` → 完全归作者
-    let got = view_prompt(rows, Some("只输出这些：{{data}}"));
-    assert_eq!(got, format!("只输出这些：{rows}"));
-
-    // 空白约定 = 没给
-    assert!(view_prompt(rows, Some("   ")).contains("markdown 表格"));
-}
-
 /// **父进程重启过**：内存槽是空的，四个 action 都得能从 `children/*/` 恢复。
 #[tokio::test]
 async fn recovers_tasks_from_disk_after_a_parent_restart() {

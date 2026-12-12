@@ -478,44 +478,7 @@ pub struct TuiConfig {
     /// 会话新敲的。超了丢**最旧**的 —— 大一个数量级也无所谓（一条一条字符串），这个数只是防
     /// 「几万回合的会话全量塞进内存」。
     pub histsize: usize,
-    /// `/task` 面板的**模型视图**约定（`/task` 渲染成什么形态：表格 / 分组列表 / 一行摘要都行）。
-    ///
-    /// 为什么住配置而不是 `SYSTEM.md`：那是**界面呈现**的事，不是 agent 行为 —— 放进 system
-    /// prompt 会污染每个 agent（干活的那批根本不看表），还得猜是哪一节。
-    ///
-    /// 约定里可以写 `{{data}}` 占位：出现时原样替换成数据 JSON（wrapper 完全归你）；
-    /// 不写就由 pie 把数据接在后面，并补上“只输出结果 / 你没有工具”两句。
-    /// 留空 = 内置默认（三列 `id | state | time` + `status` 的键）。
-    #[serde(default)]
-    pub task: TuiTaskConfig,
 }
-
-/// `[tui.task]`：只看 `/task` 面板的呈现。
-#[derive(Deserialize, Clone, Debug, Serialize)]
-#[serde(default)]
-pub struct TuiTaskConfig {
-    /// 见 [`TuiConfig::task`]。默认就是 [`DEFAULT_RENDER_PROMPT`]（内置那份**写进配置**，
-    /// 而不是藏在代码里当 fallback）—— 用户能直接看到、直接改。
-    #[serde(default = "default_render_prompt")]
-    pub render_prompt: Option<String>,
-}
-
-fn default_render_prompt() -> Option<String> {
-    Some(DEFAULT_RENDER_PROMPT.to_string())
-}
-
-impl Default for TuiTaskConfig {
-    fn default() -> Self {
-        Self {
-            render_prompt: default_render_prompt(),
-        }
-    }
-}
-
-/// `/task` 模型视图的**默认呈现约定**（一句一行，写进生成的配置里）。
-pub const DEFAULT_RENDER_PROMPT: &str = "输出一张 markdown 表格：固定三列 `id | state | time`，后面接 \
-     `status` 里出现过的键（顺序 stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。\
-     只输出表格本身，不要解释。";
 
 impl Default for TuiConfig {
     fn default() -> Self {
@@ -523,7 +486,6 @@ impl Default for TuiConfig {
             lean: true,
             clipboard: "auto".to_string(),
             histsize: 65_536,
-            task: TuiTaskConfig::default(),
         }
     }
 }
@@ -1120,10 +1082,6 @@ impl Config {
         if let Some(toml_edit::Item::Table(table)) = doc.as_table_mut().get_mut("compaction") {
             table.decor_mut().set_prefix(CONFIG_COMPACTION_NOTE);
         }
-        // `[tui.task]` 默认为空（空表会被省掉）——但那个旋钮得让人找得到
-        if let Some(toml_edit::Item::Table(table)) = doc.as_table_mut().get_mut("tui") {
-            table.decor_mut().set_prefix(CONFIG_TUI_NOTE);
-        }
         format!("{CONFIG_HEADER}{doc}")
     }
 
@@ -1225,13 +1183,6 @@ impl Config {
             V::String(self.tui.clipboard.clone()),
         );
         tui.insert("histsize".to_string(), V::Integer(self.tui.histsize as i64));
-        // `[tui.task] render_prompt`：**默认값 就写出来**（内置那份），用户能直接看到/改；
-        // 不写的话这个旋钮就藏起来了（空表还会被 `render()` 省掉）。
-        if let Some(prompt) = &self.tui.task.render_prompt {
-            let mut task = toml::map::Map::new();
-            task.insert("render_prompt".to_string(), V::String(prompt.clone()));
-            tui.insert("task".to_string(), V::Table(task));
-        }
         put("tui", V::Table(tui));
         let mut files = toml::map::Map::new();
         files.insert("api".to_string(), V::Boolean(self.files.api));
@@ -1304,10 +1255,6 @@ const CONFIG_HEADER: &str = "\
 /// `[compaction]` 表头那行说明（`turn` / `tool` / `session` 光看名字猜不出含义）。
 /// 前面带一个空行：`toml_edit` 只在本就分节的表之间自动空行，挂 prefix 不会。
 const CONFIG_COMPACTION_NOTE: &str = "\n# 三级压缩：turn = 轮次级、tool = 工具输出级、session = 会话级（head / tail = 保留头尾几行、几条）\n";
-
-/// `[tui]` 表头那句：`task.render_prompt` 默认会**写出内置那份**，这里只提醒它可以占位。
-const CONFIG_TUI_NOTE: &str =
-    "\n# `/task` 的模型视图约定（可写 {{data}} 占位完全接管；留空 = 内置默认）\n";
 
 /// `toml::Value` → `toml_edit` 的项。
 ///
@@ -1846,42 +1793,6 @@ lean = true
             "{}",
             Config::default().render()
         );
-    }
-
-    /// `[tui.task] render_prompt`：**默认值就是内置那份**，而且要**写进生成的配置**——
-    /// 否则这个旋钮藏在代码里没人发现；写出来用户就能直接改。
-    #[test]
-    fn tui_task_render_prompt_defaults_to_the_builtin_and_is_written_out() {
-        // 默认 = 内置那份
-        let d = Config::default();
-        assert_eq!(
-            d.tui.task.render_prompt.as_deref(),
-            Some(DEFAULT_RENDER_PROMPT)
-        );
-
-        // 生成的配置里能看得到那个值（而不是一个空表或注释）
-        let text = Config::default().render();
-        assert!(text.contains("[tui.task]"), "该有这一节：{text}");
-        assert!(text.contains("render_prompt = "), "该有那个键：{text}");
-        assert!(text.contains("固定三列"), "默认值该是内置那份：{text}");
-
-        // 缺这个键 / 写了空串 → 仍然是内置那份（不能用旧配置把它弄没）
-        let old: Config = toml::from_str("[tui]\nlean = false\n").unwrap();
-        assert_eq!(
-            old.tui.task.render_prompt.as_deref(),
-            Some(DEFAULT_RENDER_PROMPT)
-        );
-        let blank: Config = toml::from_str("[tui.task]\nrender_prompt = \"\"\n").unwrap();
-        assert_eq!(blank.tui.task.render_prompt.as_deref(), Some(""));
-
-        // 真写了就解析得出来，且能原样写回
-        let c: Config =
-            toml::from_str("[tui.task]\nrender_prompt = \"\"\"按两行写，不要表格\"\"\"\n").unwrap();
-        assert_eq!(
-            c.tui.task.render_prompt.as_deref(),
-            Some("按两行写，不要表格")
-        );
-        assert!(c.render().contains("按两行写，不要表格"), "{}", c.render());
     }
 
     /// `[files]` 段：三档 purpose 的字符串形状，以及没写的键取什么默认值。

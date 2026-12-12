@@ -131,24 +131,15 @@ pub(crate) struct AskState {
 pub(crate) struct InfoState {
     /// 触发它的输入 —— **输入一变就失效**（不用 Esc 也能收）。
     pub(crate) for_input: String,
-    pub(crate) body: Body,
-    /// 是不是 `/task` 的任务列表（迟到的模型结果要能刷新它）。
-    pub(crate) is_tasks: bool,
-    /// 渲染后附在**末尾**的一行提示（“（旧视图；按 `R` 刷新）”这类）。
+    /// 内容：`(文本, 样式档 0 plain / 1 dim / 2 accent / 3 warn / 4 error)`。
     ///
-    /// 为什么不住 `Body` 里：它是**渲染后**的行（要带配色），而 `Body` 只存原始数据。
-    pub(crate) foot: Option<String>,
-    /// 这条内容自己的 markdown 缓存 —— 宽度变了要重渲（存在 `Rendered(Text)` 里就做不到）。
-    pub(crate) md: crate::tui::markdown::MarkdownCache,
+    /// 只存**行**、不存 markdown：这两块内容都是代码排出来的（`/task` 读账本、`/info` 读
+    /// 会话树），没有“把一段 markdown 渲成行”这一步了（模型视图已删）。
+    pub(crate) body: Vec<(String, u8)>,
+    /// 是不是 `/task` 的任务列表（**它是唯一会自己刷新的快照**：每秒重读一次账本，
+    /// 见 `App::refresh_task_hint`）。
+    pub(crate) is_tasks: bool,
     pub(crate) scroll: usize,
-}
-
-/// 内容**只存原始数据**，渲染在 [`InfoState::lines`] 里做（带着缓存）。
-pub(crate) enum Body {
-    /// 代码生成的行：`(文本, 样式档 0 plain / 1 dim / 2 accent / 3 warn / 4 error)`
-    Lines(Vec<(String, u8)>),
-    /// 原始 markdown
-    Markdown(String),
 }
 
 /// 要提给用户回答的一问（跨 `ui::ask` 的那条通道）。
@@ -164,35 +155,20 @@ pub(crate) struct Asking {
 }
 
 impl InfoState {
-    /// 这块内容的行（按 `width` 渲染 markdown，末尾拼上 [`Self::foot`]）。
-    fn lines(&mut self, width: usize, palette: &Palette) -> Vec<Line<'static>> {
-        let mut out: Vec<Line<'static>> = match &self.body {
-            Body::Lines(lines) => lines
-                .iter()
-                .map(|(text, style)| {
-                    let style = match style {
-                        2 => palette.style_emphasis(true),
-                        1 => palette.style_muted(),
-                        3 | 4 => palette.style_error(),
-                        _ => palette.style_faint(),
-                    };
-                    Line::from(Span::styled(text.clone(), style))
-                })
-                .collect(),
-            Body::Markdown(md) => {
-                // clone 一次避开「`self.md` 可变借 + `self.body` 不可变借」的冲突；
-                // markdown 文本通常不大，且缓存命中的是渲染结果（不是它）。
-                let md = md.clone();
-                self.md.get(&md, width).lines.clone()
-            }
-        };
-        if let Some(foot) = &self.foot {
-            out.push(Line::from(Span::styled(
-                foot.clone(),
-                palette.style_faint(),
-            )));
-        }
-        out
+    /// 这块内容的行。
+    fn lines(&self, palette: &Palette) -> Vec<Line<'static>> {
+        self.body
+            .iter()
+            .map(|(text, style)| {
+                let style = match style {
+                    2 => palette.style_emphasis(true),
+                    1 => palette.style_muted(),
+                    3 | 4 => palette.style_error(),
+                    _ => palette.style_faint(),
+                };
+                Line::from(Span::styled(text.clone(), style))
+            })
+            .collect()
     }
 }
 
@@ -357,18 +333,10 @@ impl Popovers {
         self.layers.insert(at, Popover::Info(i));
     }
 
-    /// 栈里那个信息面板（迟到的模型结果要写回它）。
+    /// 栈里那个信息面板（`/task` 每秒把自己的内容换新时用它）。
     pub(crate) fn info_mut(&mut self) -> Option<&mut InfoState> {
         self.layers.iter_mut().find_map(|l| match l {
             Popover::Info(s) => Some(s),
-            _ => None,
-        })
-    }
-
-    /// 栈里那个信息面板的内容（`/task` 的 `R` 键要判“是不是 markdown 视图”）。
-    pub(crate) fn info_body(&self) -> Option<&Body> {
-        self.layers.iter().find_map(|l| match l {
-            Popover::Info(s) => Some(&s.body),
             _ => None,
         })
     }
@@ -431,7 +399,7 @@ impl Popovers {
         match self.layers.last_mut() {
             None => None,
             Some(Popover::Ask(s)) => Some(s.lines(width, palette)),
-            Some(Popover::Info(s)) => Some(s.lines(width, palette)),
+            Some(Popover::Info(s)) => Some(s.lines(palette)),
         }
     }
 

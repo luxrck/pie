@@ -43,7 +43,7 @@ pub(crate) fn path_of(ctx: &Ctx, explicit: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| path_in(&ctx.storage.root))
 }
 
-/// 作用域根 → 库文件（TUI 没有 `Ctx`：`/task` 的模型视图要读它）。
+/// 作用域根 → 库文件（TUI 没有 `Ctx`：`/task` 的 `status` 列要读它）。
 pub(crate) fn path_in(scope_root: &Path) -> PathBuf {
     scope_root.join("hub.db")
 }

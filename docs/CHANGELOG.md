@@ -2,6 +2,34 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（`/task` 不再经过模型：直接列账本，面板每秒自己刷新）
+
+`/task` 以前会把账本先算成 `rows_json`，再起一个独立子进程（`--tools ""`）让模型“排版”成
+markdown，配上 10s TTL 的 stale-while-revalidate、`R` 强刷、45s 超时兜底。整条链摘掉，
+面板直接排那五列（`id / state / time / src / status / what`）。
+
+**删掉的东西**：`render::rows_json` / `render::view_prompt` / `render::render_view`、
+`App` 的 `TaskViewState` / `TASK_VIEW_TTL` / `TASK_VIEW_TIMEOUT` / `start_task_render` /
+`apply_task_view` / `UiEvent::TaskView`、`popover::Body`（只剩一种变体，直接换成
+`Vec<(String, u8)>`）与 `InfoState.md`（那份 markdown 缓存只服务于模型视图）。
+
+**配置面**：`[tui.task] render_prompt` 与 `TuiTaskConfig` / `DEFAULT_RENDER_PROMPT` 一并删了
+（没有消费者了）。老配置里留着这一节不会报错（`Config` 没有 `deny_unknown_fields`），只是
+**静默失效**——这正是那个键该被删而不是该保留的原因：留着个没人读的旋钮比删掉更误导。
+
+**行为变化（唯一一处，也是向上的）**：面板开着时**每秒重算一次**（挂在 `refresh_task_hint`
+那一拍上，它每秒本来就在扫同一棵会话树）。以前内容是一次模型调用的快照，得 TTL 过期或按 `R`；
+现在是真监控，而且重算**不碰 `info.scroll`**（滚到哪就停在哪），`R` 键随之下线（回到正常输入）。
+`/task all`（历史列表）不变：`is_tasks = false`，不跟着每秒变。
+
+**为什么不接模型**：它只能干“排版”这一件事，而事实（谁在跑 / 多久 / 到哪一步）本来就只能
+由 pie 先算——判活要拿 `.running` 的租约锁，`flock(1)` 在 macOS 上根本不存在，让 guest 自己算
+就是错（实测会把在跑的判成没在跑）。换来的只是一张“好看一点的表”，代价是一次模型调用 + 一层
+缓存 + 一层超时兜底。
+
+验收：`cargo test --lib` 665 绿（删 4 条模型视图的用例，新增 2 条：面板自己刷出新起的 task、
+刷新不打回滚动位置），clippy / rustdoc / fmt 与改动前持平。
+
 ## 2026-12-12（按文件边界并行推进的整仓清理：锁样板 / 模块拆分 / 会话树 / 存根对拍）
 
 这一轮是按“文件不相交”把活切成 6 块、各开一个 git worktree（独立 target 目录）并行做的，

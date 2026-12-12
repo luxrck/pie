@@ -93,11 +93,6 @@ pub enum UiEvent {
         key: String,
         chunk: String,
     },
-    /// `/task` 的**模型渲染**回来了（`md` = 模型给的 markdown；`None` = 失败，`err` 说原因）
-    TaskView {
-        md: Option<String>,
-        err: Option<String>,
-    },
 }
 
 /// tick 间隔（约 15fps）：思考计时的秒数要跟着走，但不必更高。
@@ -151,22 +146,6 @@ fn inside(area: Rect, column: u16, row: u16) -> bool {
         && row >= area.y
         && row < area.bottom()
 }
-
-/// `/task` 的**模型渲染**缓存（不落盘：它是派生数据，重建只要一次模型调用）。
-///
-/// 三个字段各管一件事：`md` 是内容、`at` 是新鲜度、`inflight` 挡住“连按多次 = 多个进程”。
-#[derive(Default)]
-struct TaskViewState {
-    md: Option<String>,
-    at: Option<Instant>,
-    inflight: bool,
-    err: Option<String>,
-}
-
-/// 模型渲染的 TTL：这段时间内再按 `/task` 不重新调用（`R` 强制刷新）。
-const TASK_VIEW_TTL: Duration = Duration::from_secs(10);
-/// 单次渲染的上限：超时就杀掉进程组，退回上一次缓存。
-const TASK_VIEW_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub struct App {
     /// 会话（回合任务与 UI 共用；回合期间锁被任务握着）。
@@ -256,7 +235,6 @@ pub struct App {
     task_children: PathBuf,
     /// `PIE_STARTUP=1` 时的启动计时：`(起点, 各阶段, 要不要写文件)`；首帧画完就消费掉。
     pub(crate) startup: Option<(Instant, Vec<(&'static str, u128)>, bool)>,
-    /// 实时视图并进了 `tabs`（key = `task:<id>`，入口 `/tab task:<id>`）。
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
     /// **叠在输入框上方的内容实例**（栈：`Info` 在下、`Ask` 在上）。
@@ -266,15 +244,6 @@ pub struct App {
     popovers: popover::Popovers,
     /// 上一帧那块区域（滚轮命中判定用）。
     popover_area: Rect,
-    /// `/task` 的模型渲染缓存 + 是否有一个在跑
-    task_view: TaskViewState,
-    /// `/task` 模型视图的**格式约定**：项目 `SYSTEM.md`（最深一份）的正文，启动时拍一份。
-    ///
-    /// 为什么要拍：渲染子进程**没有任何工具**（`--tools ""`），读不了文件 —— 所以只能由
-    /// pie 把那段约定读出来拼进 prompt。没有 `SYSTEM.md` → 用内置那份通用格式（三列 + status 的键）。
-    task_view_spec: Option<String>,
-    /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
-    view_render: bool,
     /// 正文区的标签页（`/tab <key>`）：agent 的轨迹 / 扩展推的行（见 `tabs`）。
     /// `active == None` = 对话（“家”）。
     tabs: Tabs,
@@ -416,9 +385,6 @@ impl App {
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
         let task_state = session.state.clone();
         let task_children = crate::tools::hub::task::ledger_root(&session.path);
-        // `/task` 模型视图的呈现约定：**配置里的 `[tui.task] render_prompt`**
-        // （不住 SYSTEM.md —— 那是 agent 的提示词，不是界面模板）
-        let task_view_spec = session.config.tui.task.render_prompt.clone();
         // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // 走 `history_arc()`：缓存命中时不读盘、不克隆整卷消息（`&history` 照样当切片用）。
@@ -490,9 +456,6 @@ impl App {
             task_hint_at: None,
             popovers: popover::Popovers::default(),
             popover_area: Rect::default(),
-            task_view: TaskViewState::default(),
-            task_view_spec,
-            view_render: true,
             tabs: Tabs::new(),
             outbox: std::collections::BTreeMap::new(),
             #[cfg(feature = "wasm")]
@@ -882,16 +845,6 @@ impl App {
             (KeyCode::Char('g'), true, _) => self.paste_clipboard(),
             // Ctrl+A = 全选（控件默认把它当跳到行首）
             (KeyCode::Char('a'), true, _) => self.input.select_all(),
-            // 面板开着时的 `R`：强制重渲 `/task` 的模型视图（TTL 内也重来）
-            (KeyCode::Char('r'), false, false) if !self.popovers.is_empty() => {
-                if matches!(self.popovers.info_body(), Some(popover::Body::Markdown(_))) {
-                    self.task_view.at = None;
-                    let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
-                        self.task_state.get_or_init(Default::default);
-                    let children = self.task_children.clone();
-                    self.start_task_render(&tasks, &children);
-                }
-            }
             (KeyCode::Esc, _, _) => self.on_escape(),
             // ⇧⏎ 在多数终端里就是 LF（= Ctrl+J），两个都认
             (KeyCode::Enter, _, true) | (KeyCode::Char('j'), true, _) => self.input.newline(),
@@ -956,7 +909,6 @@ impl App {
             UiEvent::Retry { key, text, retry } => self.on_retry(key, text, retry),
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             UiEvent::ToolStream { key, chunk } => self.append_tool_stream(&key, &chunk),
-            UiEvent::TaskView { md, err } => self.apply_task_view(md, err),
             // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
             UiEvent::Turn(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
@@ -1375,77 +1327,42 @@ impl App {
             .insert("ui:tab".to_string(), format!("[{label}]"));
     }
 
-    /// 状态栏那段 `2 running`：每秒算一次（`counts` 只做锁探测，不读轨迹）。
+    /// `/task` 的面板内容：**直接列账本**（代码渲染，不经模型）。
     ///
-    /// 段塞进 `status_extra`（与扩展的 `ui.status` 同一条渲染路径），空的时候摘掉。
-    /// `/task` 的面板内容。优先用**模型渲染**的表格（格式按项目 `SYSTEM.md` 的约定），
-    /// 没有就退回代码渲染的简表（兜底：模型超时 / 没配模型 / 测试里关掉了渲染）。
-    ///
-    /// 缓存策略是 **stale-while-revalidate**：过期了先把旧表画出来、后台再刷新——
-    /// 按一下立刻有东西看，不用盯着“渲染中…”等几秒。
+    /// 以前这里会起一个独立子进程把账本“渲染”成 markdown（形态可配），代价是一次模型调用 +
+    /// 10s TTL 缓存 + `R` 强刷 + 45s 超时兜底；收益只是“表格好看一点”。现在不绕这一圈：
+    /// 那五列（`id / state / time / src / status / what`）本来就是给人扫一眼的排版，
+    /// 而且**面板开着时每秒自己刷一次**（见 [`Self::refresh_task_hint`]）——
+    /// 这比缓存的快照更实时，也不再需要 `R` 键。
     fn show_task(
         &mut self,
         tasks: &crate::tools::hub::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
     ) {
-        // 面板属于“任务列表”（迟到的模型结果要能刷新它）；`/task all` 不算
+        // 面板属于“任务列表”：它是唯一会自己刷新的快照（`/task all` 是历史列表，不看它）
         let is_tasks = running_only;
-        let fresh = self
-            .task_view
-            .at
-            .is_some_and(|at| at.elapsed() < TASK_VIEW_TTL);
-        if running_only && !fresh {
-            self.start_task_render(tasks, children);
-        }
-        // 代码兜底也带一列 `status`（它自己写在黑板上的进度）—— 这样 `/task` 不依赖模型调用
-        // 也能看到“到哪一步了”；模型视图只是把它排版得更好看。
-        let statuses = self.board_statuses();
-        // `/task all` 永远走代码渲染（历史列表不需要模型；也避免它挤掉模型视图）
-        let (body, foot) = if !running_only {
-            (
-                popover::Body::Lines(self.task_rows(tasks, children, false, &statuses)),
-                None,
-            )
-        } else {
-            match self.task_view.md.clone() {
-                Some(md) => {
-                    let foot = if self.task_view.inflight {
-                        Some("（模型视图刷新中…）".to_string())
-                    } else if let Some(err) = self.task_view.err.clone() {
-                        Some(format!("（{err}；按 R 重试）"))
-                    } else if !fresh {
-                        Some("（旧视图；按 R 刷新）".to_string())
-                    } else {
-                        None
-                    };
-                    (popover::Body::Markdown(md), foot)
-                }
-                None => {
-                    // 还没有模型视图：先给代码表，别让人对着“渲染中…”干等
-                    let mut lines = self.task_rows(tasks, children, true, &statuses);
-                    let foot = if self.task_view.inflight {
-                        "（模型视图渲染中…；先给代码表）".to_string()
-                    } else if let Some(err) = self.task_view.err.clone() {
-                        format!("（{err}；按 R 重试）")
-                    } else {
-                        "（代码视图；`/task` 的模型视图稍后可用）".to_string()
-                    };
-                    lines.push((foot, 1));
-                    (popover::Body::Lines(lines), None)
-                }
-            }
-        };
+        let body = self.task_body(tasks, children, running_only);
         self.popovers.show_info(popover::InfoState {
             for_input: self.input.text().to_string(),
             body,
             is_tasks,
-            foot,
-            md: Default::default(),
             scroll: 0,
         });
     }
 
+    /// 列表的正文（代码渲染，`running_only` = 只列在跑的）。
+    ///
+    /// 两个消费者：`/task` 打开时算一遍，以及它开着时每秒重算一遍（任务在跑 → 要能看见进展）。
+    fn task_body(
+        &self,
+        tasks: &crate::tools::hub::task::Tasks,
+        children: &std::path::Path,
+        running_only: bool,
+    ) -> Vec<(String, u8)> {
+        let statuses = self.board_statuses();
+        self.task_rows(tasks, children, running_only, &statuses)
+    }
     /// 代码渲染的表（`running_only` = 只列在跑的）。超过 20 行折叠 + 提示。
     ///
     /// 描述**不在这里截**：交给 [`Self::wrap_line`] 按**显示宽度**折行 —— 中文一个字占 2 列，
@@ -1474,7 +1391,7 @@ impl App {
         if lines.len() > MAX {
             let total = lines.len();
             lines.truncate(MAX);
-            lines.push((format!("…（共 {total} 行；`/task info <id>` 看单个）"), 1));
+            lines.push((format!("…（共 {total} 行；`/info <id>` 看单个）"), 1));
         }
         lines
     }
@@ -1488,66 +1405,15 @@ impl App {
         )
     }
 
-    /// 起一个后台渲染（**不占本会话的回合** → 主 agent 跑着时也能按 `/task`）。
+    /// 每秒一次的「跟着文件」：状态栏那段 `2 running`（`counts` 只做锁探测，不读轨迹），
+    /// 以及 `/task` 面板开着时把它重算一遍。
     ///
-    /// 守卫：`inflight` 挡住连按（一次只跑一个）；`view_render == false` 时什么都不做
-    ///（测试：否则会去跑测试自己的可执行文件）。
-    fn start_task_render(
-        &mut self,
-        tasks: &crate::tools::hub::task::Tasks,
-        children: &std::path::Path,
-    ) {
-        if !self.view_render || self.task_view.inflight {
-            return;
-        }
-        // **事实先算好**（存活要看 `.running` 的锁 —— 那个判断不能让 guest 猜）
-        let statuses = self.board_statuses();
-        let rows = crate::tools::hub::task::rows_json(tasks, children, true, &statuses);
-        self.task_view.inflight = true;
-        let tx = self.tx.clone();
-        // 格式约定（`SYSTEM.md`）也一并带过去：子进程没有工具，自己读不了文件
-        let spec = self.task_view_spec.clone();
-        tokio::spawn(async move {
-            let (md, err) = match crate::tools::hub::task::render_view(
-                &rows,
-                spec.as_deref(),
-                TASK_VIEW_TIMEOUT,
-            )
-            .await
-            {
-                Some(md) => (Some(md), None),
-                None => (
-                    None,
-                    Some("模型视图渲染失败（超时或没有可用模型）".to_string()),
-                ),
-            };
-            let _ = tx.send(UiEvent::TaskView { md, err });
-        });
-    }
-
-    /// 模型渲染回来了：更新缓存，面板正开着**模型视图**就顺手刷新。
+    /// 为什么面板要跟着刷：它看的是“**现在**在干什么”（在跑 / 跑到哪一步 / 花了多久），
+    /// 一次快照到关掉为止就不叫监控了。以前这件事靠“TTL 内沿用旧表 + 过期后一次模型调用”，
+    /// 现在只是一次账本扫描（而 `counts` 每秒本来就在扫同一棵树）。
     ///
-    /// （`/task all` 那种代码表是 `popover::Body::Lines`，不会被迟到的结果挤掉。）
-    fn apply_task_view(&mut self, md: Option<String>, err: Option<String>) {
-        self.task_view.inflight = false;
-        match md {
-            Some(md) => {
-                self.task_view.md = Some(md);
-                self.task_view.at = Some(Instant::now());
-                self.task_view.err = None;
-            }
-            None => self.task_view.err = err.or(Some("渲染失败".to_string())),
-        }
-        if let Some(info) = self.popovers.info_mut()
-            && info.is_tasks
-            && let Some(md) = self.task_view.md.clone()
-        {
-            info.body = popover::Body::Markdown(md);
-            info.foot = self.task_view.err.clone().map(|e| format!("（{e}）"));
-        }
-        self.needs_draw = true;
-    }
-
+    /// 只刷**在跑视图**（`is_tasks`）：`/task all` 是历史列表，不需要每秒变；
+    /// 滚到哪由 `info.scroll` 自己记着（这里不碰它）。
     fn refresh_task_hint(&mut self, now: Instant) {
         const EVERY: Duration = Duration::from_secs(1);
         if self
@@ -1575,6 +1441,21 @@ impl App {
             }
             None => {
                 self.status_extra.remove("tasks");
+            }
+        }
+        // 面板开着 → 内容换新（**不经过 `show_info`**：那会把 `scroll` / `for_input` 重置）
+        if self.popovers.info_mut().is_some_and(|i| i.is_tasks) {
+            let body = self.task_body(&tasks, &self.task_children, true);
+            let changed = if let Some(info) = self.popovers.info_mut()
+                && info.body != body
+            {
+                info.body = body;
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.needs_draw = true;
             }
         }
     }
@@ -2229,10 +2110,8 @@ impl App {
                 };
                 self.popovers.show_info(popover::InfoState {
                     for_input: self.input.text().to_string(),
-                    body: popover::Body::Lines(text.lines().map(|l| (l.to_string(), 3)).collect()),
+                    body: text.lines().map(|l| (l.to_string(), 3)).collect(),
                     is_tasks: false,
-                    foot: None,
-                    md: Default::default(),
                     scroll: 0,
                 });
                 return;
@@ -2350,10 +2229,8 @@ impl App {
         }
         self.popovers.show_info(popover::InfoState {
             for_input: self.input.text().to_string(),
-            body: popover::Body::Lines(lines),
+            body: lines,
             is_tasks: false,
-            foot: None,
-            md: Default::default(),
             scroll: 0,
         });
     }
@@ -3774,10 +3651,8 @@ mod tests {
         let lines: Vec<(String, u8)> = (0..60).map(|i| (format!("row-{i}"), 0)).collect();
         app.popovers.show_info(popover::InfoState {
             for_input: "/task".to_string(),
-            body: popover::Body::Lines(lines),
+            body: lines,
             is_tasks: false,
-            foot: None,
-            md: Default::default(),
             scroll: 0,
         });
 
@@ -3823,9 +3698,7 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let (mut app, rx) = App::new(Session::staging(&config, llm, tools), None, None);
-        // 测试里别真去起子进程渲染 `/task`（那会跑测试自己的可执行文件）
-        app.view_render = false;
+        let (app, rx) = App::new(Session::staging(&config, llm, tools), None, None);
         (app, rx)
     }
 
@@ -3838,12 +3711,11 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let (mut app, _) = App::new(
+        let (app, _) = App::new(
             Session::new(&config, Some(&dir.join("s")), llm, tools),
             None,
             None,
         );
-        app.view_render = false;
         app
     }
 
@@ -3855,8 +3727,7 @@ mod tests {
         };
         let llm = crate::llm::LlmClient::new(&config).expect("client");
         let tools = crate::tools::Registry::new(Default::default());
-        let (mut app, _) = App::new(Session::new(&config, None, llm, tools), None, None);
-        app.view_render = false; // 测试里不起子进程渲染 `/task`
+        let (app, _) = App::new(Session::new(&config, None, llm, tools), None, None);
         app
     }
 
@@ -5874,10 +5745,8 @@ mod tests {
         app.activity = Activity::Idle;
         app.popovers.show_info(popover::InfoState {
             for_input: "/task".to_string(),
-            body: popover::Body::Lines(Vec::new()),
+            body: Vec::new(),
             is_tasks: false,
-            foot: None,
-            md: Default::default(),
             scroll: 0,
         });
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -5956,7 +5825,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = durable_app_at(&dir);
-        app.view_render = false; // 测试里不起子进程
 
         // 造两条：一条已结束（没有租约）、一条在跑（持着租约）
         let children = app.task_children.clone();
@@ -5995,59 +5863,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **第一次**按下 `/task` 时面板是代码兜底（`Lines`）——模型结果到了必须换成 `Rendered`。
+    /// 面板开着时**每秒自己刷**：新起的 task 不敲命令也能出现在表里。
     ///
-    /// 这一条钉的是一个真 bug：以前用“当前是不是 `Rendered`”来决定要不要刷新面板，
-    /// 于是第一次的结果永远换不上去，屏幕一直停在「（模型视图渲染中…）」。
-    #[tokio::test]
-    async fn task_view_result_replaces_the_code_fallback() {
-        let mut app = durable_app();
+    /// 这是“直接列账本”换来的唯一一个行为变化：以前内容是一次模型调用 + 10s TTL 的缓存，
+    /// 现在就是一帧一次重读（所以面板是个真监控），而 `/task all` 那种历史列表不跟着变。
+    #[test]
+    fn the_task_panel_refreshes_itself_every_second() {
+        let dir = std::env::temp_dir().join(format!("pie-tasklive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = durable_app_at(&dir);
+
         app.command("task");
         assert!(
-            matches!(app.popovers.info_body(), Some(popover::Body::Lines(_))),
-            "第一次按下该先给代码兜底"
+            !popover_text(&mut app).contains("t-late"),
+            "刚打开时还没有它"
         );
         assert!(
             app.popovers.info().is_some_and(|i| i.is_tasks),
-            "面板要记着“我是任务列表”"
+            "面板要记着“我是任务列表”（每秒刷新的那个）"
         );
 
-        app.apply_task_view(
-            Some("| id | state |\n| --- | --- |\n| t-x | running |".into()),
-            None,
-        );
+        // 迟到的 task（持着租约 = 在跑）
+        let d = app.task_children.join("t-late");
+        std::fs::create_dir_all(&d).unwrap();
+        let rt = serde_json::json!({
+            "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": 999_999, "started": 1_700_000_000_000u64, "mode": "once"}
+        });
+        std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n")).unwrap();
+        let lease = std::fs::File::create(d.join(".running")).unwrap();
+        lease.lock().unwrap();
+
+        // 一秒后那次 tick（面板没关、也没重敲命令）
+        app.task_hint_at = None;
+        app.refresh_task_hint(Instant::now());
         assert!(
-            matches!(app.popovers.info_body(), Some(popover::Body::Markdown(_))),
-            "结果到了就该换成渲染后的表"
+            popover_text(&mut app).contains("t-late"),
+            "面板该自己刷新出新起的 task"
         );
-        assert!(popover_text(&mut app).contains("t-x"));
-        assert!(!app.task_view.inflight);
+
+        // 滚到哪不能被刷新弄丢（刷新不碰 `scroll`）
+        app.popover_scroll_by(3);
+        let scrolled = app.popovers.scroll();
+        app.task_hint_at = None;
+        app.refresh_task_hint(Instant::now());
+        assert_eq!(
+            app.popovers.scroll(),
+            scrolled,
+            "刷新不该把滚动位置打回顶部"
+        );
+
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 模型视图回来了：面板换成渲染后的 markdown；过期后 `R` 会再发起一次。
-    #[tokio::test]
-    async fn task_view_result_replaces_the_panel() {
+    /// `/task all` 是**历史列表**：它不跟着每秒变（`is_tasks == false`）。
+    #[test]
+    fn the_all_tasks_list_is_not_the_live_one() {
         let mut app = durable_app();
-        app.view_render = false;
-        // 先塞一份“旧的”模型视图，让面板走 Rendered 分支
-        app.task_view.md = Some("| id | state |\n| --- | --- |\n| t-1 | running |".into());
-        app.task_view.at = Some(Instant::now());
-        app.command("task");
-        assert!(matches!(
-            app.popovers.info_body(),
-            Some(popover::Body::Markdown(_))
-        ));
-
-        // 新结果到了 → 内容换掉
-        app.task_view.inflight = true;
-        app.apply_task_view(
-            Some("| id | state |\n| --- | --- |\n| t-2 | running |".into()),
-            None,
+        app.command("task all");
+        assert!(
+            app.popovers.info().is_some_and(|i| !i.is_tasks),
+            "`/task all` 不该被打上“每秒刷新”的标记"
         );
-        let text = popover_text(&mut app);
-        assert!(text.contains("t-2"), "{text}");
-        assert!(!text.contains("t-1"), "{text}");
-        assert!(!app.task_view.inflight, "inflight 该被清掉");
     }
 
     /// **栈**：`/task` 列表被 `ui.ask` 盖住 → 答完**回来**，而且滚动位置也还在。
@@ -6059,10 +5939,8 @@ mod tests {
         let lines: Vec<(String, u8)> = (0..60).map(|i| (format!("info-{i}"), 0)).collect();
         app.popovers.show_info(popover::InfoState {
             for_input: app.input.text(),
-            body: popover::Body::Lines(lines),
+            body: lines,
             is_tasks: false,
-            foot: None,
-            md: Default::default(),
             scroll: 0,
         });
         // 先滚一段

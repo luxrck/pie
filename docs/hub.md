@@ -346,8 +346,8 @@ _max_workers = 2
 
 | 命令 | 内容 |
 | --- | --- |
-| `/task` | 只列**还在跑**的；优先显示**模型渲染**的 markdown 表，没有就退回代码表 |
-| `/task all` | 全部（含已结束），纯代码表 |
+| `/task` | 只列**还在跑**的：五列 `id / state / time / src / status / what`，**面板开着时每秒自己刷新** |
+| `/task all` | 全部（含已结束），同一张表，不跟着刷 |
 | `/tab <agent-id>` | 实时 tail 它的轨迹（回车 = 给它递话，画面板区待读）；短名/全名都认 |
 | `/task [key=value …] <文本>` | **起一个 subagent**（不经过模型）；开头可带 **`agent=` / `tools=` / `name=` / `mode=`** 四个旋钮，剩下的整行是任务描述。**别的 key（如 `per=`）不是旋钮** —— 留在正文里，但会弹一条 toast 提醒 |
 
@@ -366,61 +366,21 @@ agent tab 跟一个子会话的 `session.jsonl`，扩展 tab 由 `ui.tab-push` �
 tab 里的输入框提示**与主界面一致**（不另造一套键位提示）。**`/tab off` 已删**：退出只走 `Esc`。
 
 > `/task` **只管「列」和「创建」**：查/停/递话/跟轨迹分别在 `/info` `/cancel` `/exit` `/send` `/tab task:<id>`（2026-12-09 收口，子命令已删）。
-| 面板开着时按 `R` | 强制重渲模型视图（TTL 内也重来） |
 
 `time` 列是「**一共花了多久**」：在跑的 = `now - started`，已结束的 = **`ended - started`**（定住）。
 磁盘恢复出来的 task 拿 `session.jsonl` 的 mtime 当结束时刻（子进程最后一次写轨迹≈退出）。
 **排队中的是 `0`**（它一秒都没花过，也没花 token）。
 
-**模型视图怎么来**（一次模型调用，`/task` 按 TTL 缓存 10s；过期时先画旧表再后台刷新）：
+**这张表由代码直接排**（2026-12-13 起**不经模型**）：`status` 是那个 task 自己写在黑板上的
+`status.<id>`（见 §4.2）—— 有谁写了才加那一列。
 
-1. pie **先算好事实**：每行 `{id, state, time, task, status}` —— `state` 靠 `.running` 的租约锁判定，
-   `status` 来自黑板上的 `status.<id>`（见 §4.2）；排队中的行 `state = queued`、`time = 0`；
-2. 起一个**独立子进程**（`--tools ""`，纯排版、零工具）把这份 JSON 渲染成 markdown；
-3. 面板用 `tui-markdown` 渲染它 —— **表格会按终端宽度折列**，列宽/对齐都不用约定。
+为什么把模型视图删了：它换来的只是“表格好看一点”（代价是一次模型调用 + 10s TTL 缓存 +
+`R` 强刷 + 45s 超时兜底）；而**事实**（谁在跑、跑了多久、到哪一步）本来就只能由 pie 先算好
+—— 判活要拿 `.running` 的租约锁，`flock(1)` 在 macOS 上根本不存在，让 guest 自己算就是错
+（实测会把在跑的 task 判成没在跑）。直接排没有这一圈，而且**更实时**：面板开着时每秒重读
+一次账本（`App::refresh_task_hint` 那一拍），不用按 `R`，滚到哪也不会被打回顶部。
 
-**形态由配置 `[tui.task] render_prompt` 定，不限表格**：这是**界面呈现**的事，不该往
-`SYSTEM.md` 里塞（那是 agent 的 system prompt，每个干活的 agent 都会背上它，还得猜是哪一节）。
-它就是一段字符串，写在项目的 `.pie/config.toml` 里（跟其它项目配置一起）：
-
-```toml
-[tui.task]
-# 留空 / 不写 = 内置默认（三列 `id | state | time` + `status` 的键）
-render_prompt = """
-形态：按两行写，不要表格。
-第一行「在跑：<id 列表>」，第二行「已结束：<数量>」。
-"""
-
-# 也可以完全接管：写了 `{{data}}` 就只做占位替换，pie 不再加任何话
-# render_prompt = """只把这份数据照原样缩成一行：{{data}}"""
-```
-
-两个样例（都写在 `render_prompt` 里）：表格 / 分组列表：
-
-```toml
-# 表格
-render_prompt = """
-只输出一张 markdown 表格：固定三列 `id | state | time`，后面接 `status` 里出现过的键
-（stage → step → 其他）；一格 ≤ 12 字符，`status` 为 null 写 `—`。
-"""
-
-# 非表格：分组列表
-render_prompt = """
-- 在跑的每条一行：`id  时间  status 的键值  —— task`，超过 8 条只列前 8 + “还有 N 条”；
-- 已结束的压成一行：`已结束（3）：a 45s · b 44s · c 46s`；
-- 只输出这些内容，不要解释。
-"""
-```
-
-数据形状（`rows_json` 给的，固定）：`[{id, state, time, task, status}]` —— `state` 是
-`running` / `ended` / `done` / `failed` / `cancelled`，`status` 是那个 task 自己写在黑板上的
-`status.<id>`（可能是 null）。
-
-⚠ **事实不能让 guest 自己算**：判断“还活着吗”要拿 `.running` 的文件锁，而 `flock(1)` 在 macOS
-上根本不存在 —— 实测让子进程自己查会把在跑的 task 判成没在跑。所以 pie 先算、模型只排版，
-子进程连工具都不给。
-
-失败/超时（45s）时：保留上一次的模型视图（面板上补一行原因），从没有过就退回代码表。
+**`/task all`** 是历史列表：一样直接排，但不跟着每秒刷新。
 
 ## 6. 已接 / 未做
 
