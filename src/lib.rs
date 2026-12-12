@@ -55,6 +55,7 @@ pub mod storage;
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
 pub(crate) mod sync;
 pub mod tools;
+pub mod tree;
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
 pub mod ui;

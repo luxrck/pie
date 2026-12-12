@@ -13,6 +13,9 @@ use serde_json::Value;
 
 use crate::sync::LockExt;
 
+/// 每个全名取**最短的唯一后缀**（实现在 [`crate::tree::shortest`]：判据只说一遍）。
+pub(crate) use crate::tree::shortest;
+
 /// 时长人性化：`42s` / `7m` / `2.6h` / `3d`（列宽固定 6，右对齐）。
 pub(crate) fn fmt_secs(secs: u64) -> String {
     match secs {
@@ -127,28 +130,6 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
         rows.retain(|r| r.state == "running");
     }
     rows
-}
-
-/// 每个全名取**最短的唯一后缀**：`["chat-1/t1","chat-1/t1/a","chat-2/t2/a"]`
-/// → `["t1","t1/a","t2/a"]`。判据是“没有任何别人的全名以它结尾”。
-pub(crate) fn shortest(fulls: &[String]) -> Vec<String> {
-    let segs: Vec<Vec<&str>> = fulls.iter().map(|f| f.split('/').collect()).collect();
-    (0..segs.len())
-        .map(|i| {
-            let n = segs[i].len();
-            for k in 1..=n {
-                let cand = &segs[i][n - k..];
-                let clash = segs
-                    .iter()
-                    .enumerate()
-                    .any(|(j, s)| j != i && s.len() >= k && s[s.len() - k..] == *cand);
-                if !clash {
-                    return cand.join("/");
-                }
-            }
-            segs[i].join("/")
-        })
-        .collect()
 }
 
 /// 给**模型渲染**用的结构化数据：一行一个 task，`status` 是它自己写在黑板上的进度。

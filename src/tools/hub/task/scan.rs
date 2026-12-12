@@ -2,6 +2,9 @@
 //! 以及 `wait`（不给 id）用的“谁到下一步了”基线。
 //!
 //! 一条纪律：**判活只看 `.running` 的独占锁，不看 pid**（pid 会被系统复用）。
+//!
+//! ⚠ “谁是谁的子 / 全名怎么拼 / 还活着吗”这三件事实在 [`crate::tree`]（TUI 和这里共用一份）；
+//! 这里只剩**一条 task 的形状**（[`Found`]）加上它自己的轨迹尾巴。
 
 use super::*;
 
@@ -37,27 +40,49 @@ pub(crate) struct Found {
 }
 
 impl Found {
+    /// 树上扫出来的节点 → 一条从磁盘恢复的 task。
+    fn of(node: crate::tree::Node) -> Found {
+        let crate::tree::Node {
+            name,
+            dir,
+            rt,
+            idle,
+            ..
+        } = node;
+        Found {
+            ended_ms: mtime_ms(&dir.join(crate::entry::FILE)),
+            name,
+            session_dir: dir,
+            pid: rt.pid,
+            started_ms: rt.started_ms,
+            mode: rt.mode,
+            what: rt.what,
+            parent: rt.parent,
+            idle,
+            agent: rt.agent,
+            tools: rt.tools,
+            inline: rt.inline,
+        }
+    }
+
     /// 逻辑全名：`parent` 是派它的那个 agent（账本记的逻辑 id），拼起来就是 `/chat-1/a1/c3` 去掉前导 `/`。
     pub(crate) fn full(&self) -> String {
-        match self.parent.as_deref() {
-            Some(p) if !p.is_empty() => format!("{p}/{}", self.name),
-            _ => self.name.clone(),
-        }
+        crate::tree::join(self.parent.as_deref(), &self.name)
     }
 }
 
 /// “等消息”标记：子进程被 cancel 后写，接到下一条消息前删（见 `main.rs` 的回合循环）。
-pub const IDLE_MARKER: &str = ".idle";
+pub use crate::tree::IDLE_MARKER;
 
 /// 这条 task 现在是不是“cancel 后等消息”。
 pub(crate) fn idle_marker(dir: &Path) -> bool {
-    dir.join(IDLE_MARKER).exists()
+    crate::tree::idle(dir)
 }
 
 impl Found {
     /// 还活着吗？**只看租约**（`.running` 的独占锁），不看 pid（它会被人复用）。
     pub(crate) fn alive(&self) -> bool {
-        alive(&self.session_dir)
+        crate::tree::alive(&self.session_dir)
     }
 
     /// **一共花了多久**（不是在跑的话就定住）。
@@ -84,78 +109,9 @@ pub(crate) fn mtime_ms(path: &Path) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-/// 这个会话目录现在有没有进程在跑：**拿不到共享锁 = 有人持独占 = 活着**。
-///
-/// 只有 `WouldBlock` 才算活着；其他错误（文件不在 / 没权限）一律当"不在跑"。
+/// 这个会话目录现在有没有进程在跑（判据见 [`crate::tree::alive`]：只看 `.running` 的锁）。
 pub(crate) fn alive(dir: &Path) -> bool {
-    let Ok(f) = std::fs::File::open(dir.join(".running")) else {
-        return false;
-    };
-    // ⚠ 错误类型是 `std::fs::TryLockError`（不是 `io::Error`）：`WouldBlock` = 有人持锁。
-    matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
-}
-
-/// `custom{runtime}` 里记的东西：子进程启动时自己写的，是恢复的唯一抓手。
-pub(crate) struct Runtime {
-    agent: Option<String>,
-    tools: Option<String>,
-    pub(crate) pid: u32,
-    pub(crate) started_ms: u64,
-    /// `once` / `resident`（老记录没这个键 → `once`）。
-    pub(crate) mode: String,
-    /// 任务描述（store 完整，展示时截断）。
-    pub(crate) what: String,
-    /// 谁派的（逻辑全名；见 [`Found::parent`]）。
-    pub(crate) parent: Option<String>,
-    /// 进程内子会话（见 [`Found::inline`]）。
-    pub(crate) inline: bool,
-}
-
-/// 读 `custom{runtime}`（pid / started / mode / prompt）。
-fn runtime_of(dir: &Path) -> Option<Runtime> {
-    let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
-    for line in text.lines().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(Value::as_str) != Some("custom") {
-            continue;
-        }
-        if v.get("custom_type").and_then(Value::as_str) != Some("runtime") {
-            continue;
-        }
-        let data = v.get("data")?;
-        let pid = data.get("pid")?.as_u64()? as u32;
-        return Some(Runtime {
-            pid,
-            started_ms: data.get("started").and_then(Value::as_u64).unwrap_or(0),
-            mode: data
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("once")
-                .to_string(),
-            what: data
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            agent: data
-                .get("agent")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            tools: data
-                .get("tools")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            parent: data
-                .get("parent")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
-            inline: data.get("inline").and_then(Value::as_bool).unwrap_or(false),
-        });
-    }
-    None
+    crate::tree::alive(dir)
 }
 
 /// 一行摘要：压掉换行与连续空白，超长截到 `max` 个字符（按字符边界，中文不会切坏）。
@@ -168,80 +124,27 @@ pub(crate) fn one_liner(text: &str, max: usize) -> String {
     format!("{head}…")
 }
 
-/// 扫 `children/*/`：每个带 `custom{runtime}` 的子会话目录都是一条 task。
+/// 扫 `children/*/` 一层：每个带 `custom{runtime}` 的子会话目录都是一条 task（按名字排）。
 pub(crate) fn scan(children: &Path) -> Vec<Found> {
-    let Ok(rd) = std::fs::read_dir(children) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Found> = rd
-        .flatten()
-        .filter_map(|e| found_of(&e.path(), &e.file_name().to_string_lossy()))
-        .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    crate::tree::children(children)
+        .into_iter()
+        .map(Found::of)
+        .collect()
 }
 
-/// 单个目录 → 一条 task（没有 `custom{runtime}` 记录、不是目录、是 `.prev` → `None`）。
-fn found_of(dir: &Path, name: &str) -> Option<Found> {
-    if !dir.is_dir() || name == ".prev" {
-        return None;
-    }
-    let rt = runtime_of(dir)?;
-    Some(Found {
-        name: name.to_string(),
-        session_dir: dir.to_path_buf(),
-        pid: rt.pid,
-        started_ms: rt.started_ms,
-        mode: rt.mode,
-        what: rt.what,
-        parent: rt.parent,
-        ended_ms: mtime_ms(&dir.join(crate::entry::FILE)),
-        idle: idle_marker(dir),
-        agent: rt.agent,
-        tools: rt.tools,
-        inline: rt.inline,
-    })
+/// 递归扫一整棵子树（账本是真嵌套的：每个 agent 的工人在它自己的 `children/` 下）。
+///
+/// 排的是**全名**，所以父子在列表里相邻。
+pub(crate) fn walk(children: &Path) -> Vec<Found> {
+    crate::tree::walk(children)
+        .into_iter()
+        .map(Found::of)
+        .collect()
 }
 
 /// 从轨迹里取"最终结果"：最后一条 assistant 的正文 + 它的 usage。
 ///
 /// 这是父进程重启后 `wait` 还能给答案的原因 —— 结果在**子会话自己的磁盘**上，不在父的管道里。
-/// 递归扫一棵子树（深度上限 [MAX_DEPTH]，`scan` 已经跳过 `.prev`）。
-///
-/// 账本是真嵌套的（每个 agent 的工人在它自己的 `children/` 下），所以“看全树”只能递归。
-pub(crate) fn walk(children: &Path) -> Vec<Found> {
-    fn rec(dir: &Path, depth: usize, out: &mut Vec<Found>) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let d = e.path();
-            if !d.is_dir() {
-                continue;
-            }
-            if let Some(f) = found_of(&d, &e.file_name().to_string_lossy()) {
-                out.push(f);
-            }
-            // 关键词：**按目录往下走**，不靠“这一层有没有记录” ——
-            // 否则一个还没有 `custom{runtime}` 的中转目录（刚建好、正在起）会把整棵子树截断。
-            let kids = d.join("children");
-            if kids.is_dir() {
-                rec(&kids, depth + 1, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    rec(children, 0, &mut out);
-    out.sort_by(|a, b| a.full().cmp(&b.full()));
-    out
-}
-
-/// 递归深度上限：防一个坏账本把 `task list` 拖垮。
-const MAX_DEPTH: usize = 8;
-
 pub(crate) fn result_of(dir: &Path) -> Option<(String, Value)> {
     let (_, answer, usage) = last_assistant(dir)?;
     Some((answer, usage))

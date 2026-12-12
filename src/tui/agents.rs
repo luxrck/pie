@@ -6,14 +6,17 @@
 //!
 //! 两条事实决定了这里的形状：
 //!
-//! 1. **磁盘是扁平的**：整棵树共用一个 `children/`（见 `task/pool.rs::ledger_root`），
-//!    所以“谁是谁的子”只能靠账本里的 `parent`（`custom{runtime}.parent`，spawn 时写）。
+//! 1. **谁是谁的子只看账本**：子会话落在 `<父>/children/<名字>/`，但层级由 `parent`
+//!    （`custom{runtime}.parent`，spawn 时写）说了算 —— 扫目录只能说明“落在哪儿”。
 //! 2. **名字树内唯一**（同名 = 同一个 agent，不归档），所以纯名字一般**够用**；
 //!    带 `/` 的全名只在跨会话、写脚本时才需要。
+//!
+//! ⚠ 这两条事实与解析本身都在 [`crate::tree`]（与 `/task` 共用一份）；
+//! 这里只剩 **TUI 的形状**：[`AgentRef`] 是给 tab / `/info` / 状态栏用的那一层。
 
 use std::path::{Path, PathBuf};
 
-use crate::tools::hub::task;
+use crate::tree::{self, Node};
 
 /// 一个 agent 的引用（逻辑身份 + 落点 + 现在什么状态）。
 #[derive(Debug, Clone)]
@@ -37,49 +40,31 @@ impl AgentRef {
     pub(crate) fn display(&self) -> String {
         format!("/{}", self.full)
     }
+
+    /// 树上的节点 → TUI 的引用（事实怎么算的都在 [`crate::tree`]）。
+    fn of(node: Node) -> AgentRef {
+        let alive = node.alive();
+        AgentRef {
+            full: node.full,
+            short: node.short,
+            parent: node.parent.unwrap_or_default(),
+            dir: node.dir,
+            mode: node.rt.mode,
+            alive,
+            idle: node.idle,
+            is_main: node.is_root,
+        }
+    }
 }
 
-/// 扫出**整棵树**：根会话 + `children/` 下所有 agent（扁平），用 `parent` 拼出逻辑全名。
+/// 扫出**整棵树**：根会话 + `children/` 下所有 agent，用 `parent` 拼出逻辑全名。
 ///
 /// `root` = 根会话目录（`<sessions>/chat-1`），`sessions` = `<数据根>/sessions`。
 pub(crate) fn tree(sessions: &Path, root: &Path) -> Vec<AgentRef> {
-    let mut out: Vec<AgentRef> = Vec::new();
-    let root_full = task::logical_id(sessions, root);
-    out.push(AgentRef {
-        full: root_full.clone(),
-        short: root_full
-            .rsplit('/')
-            .next()
-            .unwrap_or(&root_full)
-            .to_string(),
-        parent: String::new(),
-        dir: root.to_path_buf(),
-        mode: "chat".to_string(),
-        alive: true, // 主会话就在本进程里
-        idle: false,
-        is_main: true,
-    });
-    // 账本是真嵌套的（每个 agent 的工人在它自己的 `children/` 下），所以**递归**扫整棵树
-    for f in task::walk(&root.join("children")) {
-        let parent = f.parent.clone().unwrap_or_else(|| root_full.clone());
-        out.push(AgentRef {
-            full: format!("{parent}/{}", f.name),
-            short: f.name.clone(),
-            parent,
-            dir: f.session_dir.clone(),
-            mode: f.mode.clone(),
-            alive: f.alive(),
-            idle: f.idle,
-            is_main: false,
-        });
-    }
-    // 短名 = **最短的唯一后缀**（`t1` / `t2` / `t1/a` / `t2/a` / `b` / `c`）：
-    // 同名不同分支时自动退到更长的后缀，不用人写全名。
-    let shorts = task::shortest(&out.iter().map(|r| r.full.clone()).collect::<Vec<_>>());
-    for (r, s) in out.iter_mut().zip(shorts) {
-        r.short = s;
-    }
-    out
+    tree::whole(sessions, root)
+        .into_iter()
+        .map(AgentRef::of)
+        .collect()
 }
 
 /// 解析一个 spec → 命中的 agent（可能多个：通配）。
@@ -97,145 +82,26 @@ pub(crate) fn resolve(
     me: &str,
     spec: &str,
 ) -> Result<Vec<AgentRef>, String> {
-    let spec = spec.trim();
-    let root_full = task::logical_id(sessions, root);
-    if spec.is_empty() || spec == "main" {
-        let refs = tree(sessions, root);
-        return refs
-            .into_iter()
-            .find(|r| r.is_main)
-            .map(|r| vec![r])
-            .ok_or_else(|| "根会话不见了".to_string());
-    }
-    // 绝对：第一段是**根会话 id**（`main` = 当前根）；否则它得是 `<sessions>/` 下的另一个会话
-    let (refs, base, pattern) = match spec.strip_prefix('/') {
-        Some(rest) => {
-            let (first, rest) = match rest.split_once('/') {
-                Some((a, b)) => (a, b),
-                None => (rest, ""),
-            };
-            let other = !first.is_empty() && first != "main" && first != root_full;
-            if other {
-                let dir = sessions.join(first);
-                if !dir.is_dir() {
-                    return Err(format!("没有这个会话：/{first}（`main` = 当前会话）"));
-                }
-                let full = task::logical_id(sessions, &dir);
-                (tree(sessions, &dir), full, rest.to_string())
-            } else {
-                (tree(sessions, root), root_full.clone(), rest.to_string())
-            }
-        }
-        None => (tree(sessions, root), me.to_string(), spec.to_string()),
-    };
-    if pattern.is_empty() {
-        // `/` 或 `/chat-1`：就是那个根本身
-        return refs
-            .iter()
-            .find(|r| r.full == base)
-            .cloned()
-            .map(|r| vec![r])
-            .ok_or_else(|| format!("没有这个 agent：{spec}"));
-    }
-    let mut base = base;
-    let hits = walk(&refs, &mut base, &pattern);
-    if !hits.is_empty() {
-        return Ok(hits);
-    }
-    // 兜底：纯名字（不含 `/`、不含通配）在整棵树里唯一
-    if !spec.contains('/') && !spec.contains('*') && !spec.contains('?') {
-        let same: Vec<AgentRef> = refs.iter().filter(|r| r.short == spec).cloned().collect();
-        if same.len() == 1 {
-            return Ok(same);
-        }
-    }
-    Err(format!(
-        "没有这个 agent：{spec}（`/info` 不带参数看当前，`main` 是主会话）"
-    ))
-}
-
-/// 从 `base` 出发按 `pattern`（`/` 分段）走；`..` 上溯，`*`/`?` 匹配，`**` 任意深度。
-fn walk(refs: &[AgentRef], base: &mut String, pattern: &str) -> Vec<AgentRef> {
-    let mut current: Vec<AgentRef> = if pattern.is_empty() {
-        refs.iter().filter(|r| r.full == *base).cloned().collect()
-    } else {
-        vec![]
-    };
-    let mut pool: Vec<AgentRef> = refs.iter().filter(|r| r.full == *base).cloned().collect();
-    let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    for (index, seg) in segments.iter().enumerate() {
-        let last = index + 1 == segments.len();
-        if *seg == ".." {
-            // 上溯：当前这批的父（不许越过根）
-            let parents: Vec<String> = pool.iter().map(|r| r.parent.clone()).collect();
-            pool = refs
-                .iter()
-                .filter(|r| parents.iter().any(|p| *p == r.full))
-                .cloned()
-                .collect();
-        } else if *seg == "**" {
-            // 任意深度：把那批的整棵子树都收进来
-            let mut wanted: Vec<String> = pool.iter().map(|r| r.full.clone()).collect();
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for r in refs {
-                    if wanted.iter().any(|w| *w == r.parent) && !wanted.contains(&r.full) {
-                        wanted.push(r.full.clone());
-                        changed = true;
-                    }
-                }
-            }
-            pool = refs
-                .iter()
-                .filter(|r| wanted.contains(&r.full))
-                .cloned()
-                .collect();
-        } else {
-            pool = refs
-                .iter()
-                .filter(|r| pool.iter().any(|p| r.parent == p.full))
-                .filter(|r| glob_match(seg, r.full.rsplit('/').next().unwrap_or(&r.full)))
-                .cloned()
-                .collect();
-        }
-        if last {
-            current = pool.clone();
-        }
-    }
-    if segments.is_empty() {
-        current
-    } else {
-        current
-    }
-    .into_iter()
-    .filter(|r| !r.is_main || pattern == "/")
-    .collect()
+    // 先把整棵树扫出来：短名要按**整棵树**算（`/info` 的单条详情拿它当 task 名去查）
+    let nodes = tree::whole(sessions, root);
+    tree::resolve(&nodes, sessions, me, spec)
+        .map(|hits| hits.into_iter().map(AgentRef::of).collect())
 }
 
 /// 单段 glob：`*` 任意串、`?` 单字符，其它字面匹配。
+///
+/// 实现只有一份（[`crate::tree::glob_match`]）；这里留着这个入口是因为
+/// `tui::agents::*` 已经是对外的一层壳——**解析本身搬去了 [`crate::tree`]**。
+#[allow(dead_code)]
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    fn inner(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('*', rest)) => {
-                // 星号：吃掉 0..n 个字符
-                (0..=t.len()).any(|n| inner(rest, &t[n..]))
-            }
-            Some(('?', rest)) => !t.is_empty() && inner(rest, &t[1..]),
-            Some((c, rest)) => t.first() == Some(c) && inner(rest, &t[1..]),
-        }
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    inner(&p, &t)
+    tree::glob_match(pattern, text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
+    fn tmp(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("pie-agents-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
@@ -243,7 +109,7 @@ mod tests {
     }
 
     /// 造一棵树（**真嵌套**）：`a1`、`b2` 是根的子；`a1` 又派了 `c3`（落在 `a1/children/`）。
-    fn fixture(name: &str) -> (PathBuf, PathBuf) {
+    fn fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let base = tmp(name);
         let sessions = base.join("sessions");
         let root = sessions.join("chat-1");

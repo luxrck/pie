@@ -2114,18 +2114,10 @@ fn validate_batch(messages: &[Message], pending_ok: bool) -> std::result::Result
 }
 
 /// 会话树的根：把末尾的 `/children/<key>` 一层层剥掉（父子同树判定用它）。
-pub(crate) fn tree_root(mut dir: &std::path::Path) -> &std::path::Path {
-    while dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n == "children")
-        == Some(true)
-    {
-        let Some(parent) = dir.parent() else { break };
-        let Some(root) = parent.parent() else { break };
-        dir = root;
-    }
-    dir
+///
+/// 实现只有一份：[`crate::tree::root`]（TUI 列树、`/task` 判层级用的是同一个）。
+pub(crate) fn tree_root(dir: &std::path::Path) -> &std::path::Path {
+    crate::tree::root(dir)
 }
 
 /// 跑**一个回合**，返回 `(答复, 调用次数, 本轮新增的消息)`。

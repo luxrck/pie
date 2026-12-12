@@ -15,6 +15,9 @@ use serde_json::Value;
 
 use crate::sync::LockExt;
 
+/// 会话目录 → **逻辑全名**（实现在 [`crate::tree::logical_id`]：名字只说一遍）。
+pub(crate) use crate::tree::logical_id;
+
 /// 派一条 subagent 要的**全部**参数：工具（`TaskOp::Spawn`）、TUI（`/task`）与排队项共用一份。
 ///
 /// 为什么只有**一份**（而不是入参 / 借用 / 排队三份）：同一批字段在三个地方来回搬容易加漏——
@@ -47,18 +50,6 @@ fn parent_dir(children: &Path) -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| children.to_path_buf())
-}
-
-/// 会话目录 → **逻辑全名**：`<sessions>/chat-1/children/a1` → `chat-1/a1`（丢掉 `children` 段）。
-///
-/// 磁盘是扁平的（整棵树共用一个 `children/`），所以层级只看这条字符串与账本里的 `parent`。
-pub(crate) fn logical_id(sessions: &Path, dir: &Path) -> String {
-    let rel = dir.strip_prefix(sessions).unwrap_or(dir);
-    rel.components()
-        .filter(|c| c.as_os_str() != "children")
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// **派一条 subagent 的唯一入口**（工具的 `TaskOp::Spawn` 与 TUI 的 `/task <text>` 都走它）：
