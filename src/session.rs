@@ -974,17 +974,24 @@ impl Session {
         }
     }
 
-    /// TUI 的 `/cd`：真 `chdir` 之后把新目录交给 [`Session::set_cwd`]。
+    /// TUI 的 `/cd`：真 `chdir` 之后把新目录交给会话，**只换 cwd，不重拼提示词**。
     ///
-    /// 数据根**不动**（会话目录、黑板都留在 attach 时那个作用域根）：切目录只是换个干活的地方，
-    /// 把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    /// 与 [`Session::set_cwd`] 的区别就是“要不要重拼”：`/cd` 的语义是**换个干活的地方**，
+    /// 而 `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 那几层是**开会话时那套**（“项目”没变）——
+    /// 切到一个目录就默默换人设，比“规则陈旧一点”难查得多。要新的一套就重开一个 `pie`。
+    ///
+    /// 数据根**不动**（会话目录 / 作用域根 / task 账本都在 attach 时定了）：切目录只是换个
+    /// 干活的地方，把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    ///
+    /// 提示词里唯一会跟着变的是 `runtime` 那一节（每个回合开头按 cwd 重拼，见
+    /// `sync_system(SystemSync::Runtime)`）—— 它本来就说的是“现在在哪”。
     ///
     /// 这里读的必须是**进程 cwd**（刚 chdir 过，它就是新目录；会话级 cwd 还是旧的）。
     /// `current_dir()` 失败（目录被删）时退回 `"."`：与 [`Config::effective_cwd`] 同一个兜底口径 ——
-    /// 空 `PathBuf` 交给 `set_cwd` 会变成“没给目录”，`"."` 至少还是“当前目录”。
-    pub fn resync_after_cd(&mut self) {
+    /// 空 `PathBuf` 会被当成“没给目录”，`"."` 至少还是“当前目录”。
+    pub fn adopt_process_cwd(&mut self) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        self.set_cwd(&cwd);
+        self.config.cwd = Some(cwd.canonicalize().unwrap_or(cwd));
     }
 
     /// 当前 system prompt 的**整份**落盘快照（只在 `rebuild_journal` 压实重建时用：

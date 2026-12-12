@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（TUI 的 `/cd` 只切 cwd：不换项目根、**不重拼提示词**）
+
+以前 `/cd` 会 `Session::set_cwd` → `sync_system(Full)` → 按新 cwd 重算 `prompt_layers`
+并整条替换 `messages[0]`。后果有两个：
+
+1. 切到一个目录就**默默换人设 / 项目规则**（`SYSTEM.md` / `AGENTS.md` / `MEMORY.md`）；
+2. `/cd` **不**重找项目根（`project_root_at` 只在启动 / `Pie::open` 跑），而 `prompt_layers` 在
+   cwd 落到 ws 之外时返回 `[ws, cwd]` —— 于是**旧项目的规则仍然被拼进来**，新旧两套同时生效。
+   更容易误读的是 `/cd` 回执里那句“项目根：…”印的正是这个没变的旧值。
+
+现在：`/cd` = `set_current_dir` + `Session::adopt_process_cwd()`（**只**改 `config.cwd`）。
+- 提示词**一字不动**（`messages[0]` 不重拼）；要新的一套就重开一个 `pie`；
+- 唯一跟着变的是 system prompt 末尾的 `runtime` 那一节（每回合按 cwd 现拼 —— 它本来就说的是
+  “现在在哪”）；
+- 回执会把“哪些没变”说清楚（数据目录 / 提示词 / 项目根）；`/help` 里那句错的
+  “数据目录跟着走”一并改成“只换 cwd：数据目录、提示词都不变”。
+
+SDK 的 `Pie::cwd(dir)` **不变**（仍然重拼提示词）：它文档上就是“工具目录 + 提示词最深一层”，
+而 SDK 那边 workspace 本来就启动定死、没有 `/cd` 这条路径。
+
+验收：668 lib 全绿（`cd_switches_working_dir_and_announces_it` 扩了三条断言：`messages[0]`
+一字未动、`config.cwd` 换过去、回执里说清提示词不变）。
+
 ## 2026-12-13（状态栏的目录只显示 basename；顺手修“用进程 cwd 而不是会话 cwd”）
 
 状态栏那格由 `/Users/luxrck/Projects/pie`（实测 27 列）变成 `pie`：模型名 + 思考档 + 状态段

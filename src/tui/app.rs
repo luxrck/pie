@@ -1743,8 +1743,10 @@ impl App {
 
     /// `/cd <路径>`：切工作目录（进程级 `set_current_dir`）。
     ///
-    /// 数据目录**不动**（启动时定死）。提示词层**跟着切**：cwd 层 = 新目录；项目根在
-    /// 没被 `-w` / `Pie::at` 显式指定时，也按新 cwd 往上重找（`project_root_markers`，默认 `.git`）。
+    /// **只换 cwd，不重拼提示词**（2026-12-13 改）：数据目录不动（启动时定死），
+    /// `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 那几层也还是**开会话时那套** —— 切到一个目录就
+    /// 默默换人设比“规则陈旧一点”难查得多。要新的一套就重开一个 `pie`。
+    /// 提示词里只有 `runtime` 那一节跟着变（本来就说的是“现在在哪”）。
     ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
     /// 由 `Session::aturn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
@@ -1772,21 +1774,24 @@ impl App {
                 self.storage.root.display()
             ));
         }
-        // 提示词层按新 cwd 重算（项目根没显式指定时一起重找），并把结果说给用户看
+        // 只换 cwd：提示词**不重拼**（还是开会话时那套），所以回执要把“哪些没变”说清楚 ——
+        // 否则用户会照旧以为“换了目录 = 换了项目规则”。
         self.with_session_mut("切工作目录", |s| {
-            s.resync_after_cd();
+            // 重拼前的层（就是 messages[0] 里实际用的那几层）——重拼之后算不出来，先拍一份。
+            let layers: Vec<String> = crate::config::prompt_layers(&s.config)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
             let ws = s
                 .config
                 .workspace
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "（无项目根，只按 cwd）".to_string());
-            let layers: Vec<String> = crate::config::prompt_layers(&s.config)
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
+            s.adopt_process_cwd();
             format!(
-                "已切换工作目录：{}；项目根：{ws}；提示词层：{}{tail}",
+                "已切换工作目录：{}；提示词**不变**（仍是项目根 {ws} 那套：{}）；\
+                 要新的一套请重开 `pie`{tail}",
                 cwd.display(),
                 layers.join(" → ")
             )
@@ -3687,6 +3692,11 @@ mod tests {
         let shown = target.join(".pie");
 
         let mut app = test_app();
+        // 提示词**不该**因为 `/cd` 重拼：先拍一份 system prompt 原文
+        let prompt_before = {
+            let session = app.session.try_lock().unwrap();
+            session.messages[0].content_text()
+        };
         app.input.set_text(&format!("/cd {}", target.display()));
         app.submit();
 
@@ -3708,16 +3718,29 @@ mod tests {
                 "历史里不该多出消息（只剩 system prompt）"
             );
             assert_eq!(session.messages[0].role, "system");
+            // cwd 换了，但**提示词一字未动**（“/cd 只换干活的地方”，要新的一套就重开）
+            assert_eq!(
+                session.messages[0].content_text(),
+                prompt_before,
+                "`/cd` 不该重拼 system prompt"
+            );
+            assert_eq!(
+                session.config.cwd.as_deref(),
+                Some(target.as_path()),
+                "会话 cwd 该换过去（工具按它找文件）"
+            );
         }
         let text = target.display().to_string();
         assert!(
             matches!(app.transcript.cells.last(), Some(Cell::Notice(t)) if t.contains(&text)),
             "消息流里应有一条带新路径的 Notice"
         );
-        // 新目录有 `.pie/` → 必须说明「本次会话仍用旧根，重启才切」
+        // 新目录有 `.pie/` → 必须说明「本次会话仍用旧根，重启才切」；另外要把“提示词没变”说清楚
         let notice = last_notice(&app);
         assert!(notice.contains("数据目录不变"), "{notice}");
         assert!(notice.contains("重启"), "{notice}");
+        assert!(notice.contains("提示词"), "{notice}");
+        assert!(notice.contains("重开"), "{notice}");
 
         std::env::set_current_dir(&saved_cwd).unwrap();
         match saved_pie {
