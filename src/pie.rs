@@ -961,7 +961,7 @@ impl Pie {
     /// - clone 很便宜（共享 config / client / cache / tape）；各条之间**互不共享会话**；
     /// - 这里 `chat(..)` 能跑（多轮 / `until` 都行），但会话是**暂存**的 —— 目录在 `.staging/`、
     ///   活不过本进程（要留就用 `save()` 提升）；
-    /// - 要可复盘的子会话用 [`Pie::spawn`]。
+    /// - 要可复盘的子会话用 [`Pie::fork`]（`Name::Id` 起名就落到 `<父>/children/<名字>`）。
     pub fn ephemeral(&self) -> Self {
         self.detached()
     }
@@ -1204,7 +1204,7 @@ pub struct Round {
 
 /// 一条对话跑完的产物（[`Chat::run`] / `.await`）。
 ///
-/// 与管线/扇出里那个「行」([`Sample`]) **不是一类东西**：这里只有「每轮说了什么 + 问了几次」，
+/// 与管线/扇出里那个「行」（`Batch` 的输入输出对） **不是一类东西**：这里只有「每轮说了什么 + 问了几次」，
 /// 没有 id/data/meta，也不流经 `Batch`。
 ///
 /// **不报 token**：全系统只有一个 token 口径（[`UsageTracker`] —— token 字段是**最近一次**上报值，

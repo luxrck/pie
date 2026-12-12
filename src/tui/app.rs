@@ -2122,7 +2122,6 @@ impl App {
         }
     }
 
-    /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
     // ---------------------------------------------------------------- agent 级命令
     //
     // `/info` `/cancel` `/exit` `/send` 四条共用一份解析（`tui::agents::resolve`）：
@@ -2391,6 +2390,7 @@ impl App {
         self.send_to_tab_from(&refs[0].display(), text, true);
     }
 
+    /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
     fn request_stop(&mut self) {
         if !self.busy {
             self.push_notice("当前没有正在跑的回合");
@@ -3251,12 +3251,11 @@ impl App {
     fn render_input(&mut self, frame: &mut Frame, area: Rect) {
         let asking = !self.asks.is_empty();
         // 视图不自造 placeholder（= `None`）：**与主界面保持一致**（`status::hint_text` 那句）。
-        let tab_hint: Option<String> = None;
         self.input.set_placeholder(
             &if asking {
                 "先回答上面的问题（Esc 取消）".to_string()
             } else {
-                tab_hint.unwrap_or_else(|| status::hint_text(self.busy, self.pending).to_string())
+                status::hint_text(self.busy, self.pending).to_string()
             },
             self.palette.style_faint(),
         );
@@ -5934,7 +5933,7 @@ mod tests {
         assert!(app.toast.is_some(), "`/status` 要锁，busy 时该被挡");
     }
 
-    /// `/task <文本>` 的前置旋钮：只吃开头连续的 `key=value`，其余整段是任务描述。
+    // `/task <文本>` 的前置旋钮：只吃开头连续的 `key=value`，其余整段是任务描述。
 
     /// tab 里的回车是「递话」，但**斜杠命令不是话**（全是给 pie 的）。先递话的话
     /// `/info` / `/send` / `/tab` 会被喂给子 agent —— 那个 tab 就再也退不出来了。

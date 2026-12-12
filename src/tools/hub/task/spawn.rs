@@ -209,12 +209,6 @@ pub(crate) fn default_name(prompt: &str, agent: Option<&str>) -> String {
     format!("{prefix}-{}", &hash[..8])
 }
 
-/// 复用同名时：把**上一条（已结束）**的会话目录挪走，让新那条从干净历史开始。
-///
-/// 不挪的后果：`-s <目录>` 是“已存在就**载入**”，新 agent 会接着旧 agent 的历史说下去
-/// —— 上下文污染、token 白花，`wait` 甚至可能读到旧答复。
-///
-
 /// 把一个只给子进程看的文件（`0600`）落盘，再把它的**路径**作为 `flag <path>` 交给子进程。
 ///
 /// 为什么走文件而不是 argv：一长段多行文本（配置 / system prompt）走 argv 不如走文件稳，

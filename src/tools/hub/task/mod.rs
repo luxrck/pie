@@ -47,11 +47,11 @@
 //!
 //! | 文件 | 管什么 |
 //! | --- | --- |
-//! | [`pool`] | 句柄表与池子：`State` / `Handle` / [`Tasks`] / `enqueue` / [`pump`] |
-//! | [`spawn`] | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
-//! | [`scan`] | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
-//! | [`render`] | 排版：列表 / 结构化 JSON / `status` 详情 / 模型视图 |
-//! | [`ops`] | 七个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit` |
+//! | `pool` | 句柄表与池子：`State` / `Handle` / `Tasks` / `enqueue` / `pump` |
+//! | `spawn` | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
+//! | `scan` | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
+//! | `render` | 排版：列表 / 结构化 JSON / `status` 详情 / 模型视图 |
+//! | `ops` | 七个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit` |
 //! | [`agents`] | 角色定义（`<作用域根>/agents/*.md`）的解析与查找 |
 
 mod ops;
@@ -113,7 +113,7 @@ pub struct Task {
     /// `spawn`：工作根（`-w`），默认继承父进程
     #[serde(default)]
     pub workspace: Option<String>,
-    /// `spawn`：agent **类型**（`<作用域根>/agents/<类型>.md`，见 [`super::agents`]）。
+    /// `spawn`：agent **类型**（`<作用域根>/agents/<类型>.md`，见 `task::agents`）。
     /// 它的正文会**追加**到子 agent 的 system prompt（`--append-system-prompt`），
     /// frontmatter 还能覆盖任何配置键（`tools` / `model` / `memory` / `compaction` / …）。
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
@@ -346,20 +346,17 @@ impl Tool for Task {
         let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
         let children = children_for(&ctx);
         match op {
-            TaskOp::Spawn(mut spec) => Ok(
-                match {
-                    // 谁派的 = **当前会话**的逻辑全名（`chat-1/a1`）。不能从 `children` 反推：
-                    // 账本是扁平的，子 agent 的 `children` 也指向根那一份，反推出来永远是根。
-                    spec.parent = crate::tools::hub::task::logical_id(
-                        &ctx.storage.sessions(),
-                        &ctx.session.path,
-                    );
-                    spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec)
-                } {
+            TaskOp::Spawn(mut spec) => {
+                // 谁派的 = **当前会话**的逻辑全名（`chat-1/a1`）。不能从 `children` 反推：
+                // 账本是扁平的，子 agent 的 `children` 也指向根那一份，反推出来永远是根。
+                spec.parent =
+                    crate::tools::hub::task::logical_id(&ctx.storage.sessions(), &ctx.session.path);
+                let out = spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec);
+                Ok(match out {
                     Ok(text) => ToolOutput::text(text),
                     Err(e) => ToolOutput::failure(e),
-                },
-            ),
+                })
+            }
             TaskOp::List => Ok(list(&tasks, &children)),
             TaskOp::Status { id } => status(&id, &tasks, &children),
             TaskOp::Send { ids, text } => send_many(&ids, &text, &ctx, &tasks, &children),

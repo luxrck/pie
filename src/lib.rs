@@ -8,18 +8,17 @@
 //!   - [`config`]  —— 配置加载/保存 + 分层 system prompt + 全局记忆种子（绑定在用）
 //!   - [`llm`]     —— OpenAI 兼容客户端（reqwest + 手写 SSE，无 SDK）+ 重试 + Files API（绑定在用）
 //!   - [`tools`]   —— read / edit / writ / bash（结构体即参数：一个工具 = 一个结构体）
-//!   - [`repl`]    —— `repl`：会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）
-//!                    + 它自己的传输层 `repl::host` 与驱动 `driver.py`（都在 `src/repl/` 下）
+//!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）；传输层 `exec::host` 与驱动 `driver.py` 在 `src/exec/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
 //!   - [`cli`] —— 会话/图片文件的列表与维护（`pie sessions` / `files list|gc` 的数据源；绑定在用）
-//!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`repl_blocks` 落盘那一条也住这儿）
+//!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
 //!   - [`session`] —— 会话 JSONL + resume + **回合循环**（`Session::aturn`，原 loop.rs 已并入）
 //!   - [`context`] —— 三级压缩 + 落盘指针 + gc（绑定在用 `CompactMode`）
 //!   - [`event`] —— 事件词汇表（`TurnEvent` / `ChunkEvent` / `CompactEvent` / `SessionEvent`）+ 观察信封 `Event`
-//!                  —— **有意公开**：订阅事件（`EventBus` / `Subscription` / `to_wire`）是从外面观察会话的唯一途径
+//!     —— **有意公开**：订阅事件（`EventBus` / `Subscription` / `to_wire`）是从外面观察会话的唯一途径
 //!   - `header` —— **内部**：工具结果的头区（`header! { … }` 块 + 空行 + 正文）
 //!   - `action`  —— **内部**：扩展「改实例」的动作通道（宿主发意图 → 落到 `Session` 已有的方法上）
 //!   - [`cancel`]  —— 取消信号（TUI 的 Esc；绑定在用 `Cancel`）
-//!   - [`log`]     —— 告警出口（TUI 期间不能直接写 stderr）
+//!   - [`notice`]  —— 一行通知/诊断的出口（`tracing`；TUI 期间不碰 stderr）
 //!   - `arch`    —— **内部**：平台专场（目前只有 OHOS：`getsockopt` 与终端开关的兜底）
 //!
 //! **收窄过一轮**：`pub mod` 只留**别的 crate 真的按 `pie::<模块>::` 在用**的那些 —— CLI

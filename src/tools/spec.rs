@@ -1,7 +1,7 @@
 //! `--tools <spec>` 的**字符串解析**：一句话决定这一场会话装哪些工具。
 //!
-//! 从 `core/mod.rs` 拆出来（那里只留门面）：解析分两步 —— [`parse_spec`] 把一个 spec 字符串
-//! 归类成纯数据（[`Spec`]），[`apply_spec`] 再把这份意图落到注册表上。两层各自能独立测试：
+//! 从 `core/mod.rs` 拆出来（那里只留门面）：解析分两步 —— `parse_spec` 把一个 spec 字符串
+//! 归类成纯数据（`Spec`），`apply_spec` 再把这份意图落到注册表上。两层各自能独立测试：
 //! 前者不碰注册表，后者不碰字符串。
 //!
 //! 工具名的合法性（[`valid_tool_name`]）也住这儿：所有外部来的名字都得先过这一道。
@@ -209,9 +209,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
 /// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
-///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）
-///   + 动态工具；想要 `exec` 得在名单里点名，如 `"core"` 换成 `"read,edit,writ,bash,exec"`。
-///   （旧名 `"builtin"` 仍认，但会一条 `warn` 并等同 `core`。）
+///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）+ 动态工具；想要 `exec` 得点名，旧名 `"builtin"` 仍认（warn，等同 `core`）。
 ///
 /// **`hub` 一组（`board` / `task`）默认不装**（不是每个会话都要协作能力）：
 /// `"hub"` 一次装三个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。

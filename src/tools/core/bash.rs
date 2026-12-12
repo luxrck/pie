@@ -16,7 +16,7 @@ use crate::tools::core::*;
 pub struct Bash {
     /// Shell command to execute
     pub command: String,
-    /// 超时秒数（可选；缺省 [`DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）。
+    /// 超时秒数（可选；缺省 `DEFAULT_TIMEOUT_SECS`，`0` = 不限时）。
     /// `[tools.bash] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
     pub timeout_seconds: Option<i64>,
     /// 私有参数：由配置注入，不进 schema
@@ -94,7 +94,7 @@ pub enum ShellMode {
 /// Windows 上没有 `pre_exec` / dup2 → stderr 是**另一根**管道，调用方必须也读它（[`drain_lines`]），
 /// 否则命令往 stderr 写满管道缓冲（约 64KB）就会把自己卡死，而那些字也一个都看不到。
 ///
-/// 候选与选项见 [`Bash::SHELLS`] / [`Bash::SHELL_FLAG`]：逐个试，`ENOENT`（没这个件）与
+/// 候选与选项见 `Bash::SHELLS` / `Bash::SHELL_FLAG`：逐个试，`ENOENT`（没这个件）与
 /// `EACCES`（PATH 里那个目录不可读）都算「这个候选不行」，换下一个；其余错（以及全部候选
 /// 都起不来）带上 shell 名直接抛出去。
 ///

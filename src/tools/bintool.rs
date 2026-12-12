@@ -36,7 +36,7 @@ pub struct BinTool {
     pub parameters: Value,
     pub path: PathBuf,
     /// 工具自报的 `timeout_seconds`（`0` = 不限时）；真正生效的由
-    /// [`crate::tools::effective_timeout`] 算（参数 `timeout_seconds` 会盖掉它）。
+    /// `crate::tools::effective_timeout` 算（参数 `timeout_seconds` 会盖掉它）。
     pub timeout_seconds: Option<u64>,
 }
 

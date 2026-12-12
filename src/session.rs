@@ -178,7 +178,7 @@ struct Persist {
 
 /// 附件登记：会话内副本的 `file_id` 缓存 + 文档预算流水。
 ///
-/// **运行时数据、不落盘**：能从 `GET /files` 重建（见 [`Session::sync_files`]），丢了只是重传一次。
+/// **运行时数据、不落盘**：能从 `GET /files` 重建（见 `Session::sync_files`），丢了只是重传一次。
 #[derive(Debug, Clone, Default)]
 pub struct Attachments {
     /// `<本地副本主干>#<purpose>`（`file-<hash>#user_data`）→ 上传件。
@@ -238,10 +238,10 @@ pub struct Session {
     /// 为什么由 `Session` 自己拿：`Pie::fork`/`Batch` 建出来的子会话没有独立进程，
     /// 没人替它宣告；放在这里就**跟着句柄的生命周期**走（drop 即释放）。
     lease: Option<std::fs::File>,
-    /// **收件箱**：别的 agent / 跨进程客户端给这个会话递的话（见 [`crate::inbox`]）。
+    /// **收件箱**：别的 agent / 跨进程客户端给这个会话递的话（见 `crate::inbox`）。
     ///
     /// 住在 `Arc` 里 → 锁外也能投递（`push` 不需要 `&mut Session`）；每步开头由
-    /// [`Session::drain_inbox`] 取走、变成带 `source` 的 user 消息。
+    /// `Session::drain_inbox` 取走、变成带 `source` 的 user 消息。
     /// **和 `Cancel` 分工**：`stop` / Esc 走 `Cancel`（立即），递话走这里（回合边界）。
     pub inbox: crate::inbox::Inbox,
     /// 压缩的一切：事件流水 + 窗口块 + 水位是否过时（见 [`CompactionState`]）。
@@ -3382,7 +3382,7 @@ impl Session {
 
     /// 工具真正的**工作目录**：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
     ///
-    /// 一个地方算，工具全读 [`SessionView::cwd`] —— 别再各自 `std::env::current_dir()`，
+    /// 一个地方算，工具全读 `SessionView::cwd` —— 别再各自 `std::env::current_dir()`，
     /// 否则“会话级 cwd”会一半生效一半不生效。
     pub fn effective_cwd(&self) -> PathBuf {
         self.config.effective_cwd()
@@ -3718,19 +3718,6 @@ impl Session {
         }
     }
 
-    /// **apply point**：把扩展排下的动作执行掉（见 [`crate::action`]）。
-    ///
-    /// 只有拿到 `&mut self` 的地方能调 —— 现在就 `aturn` 的「每步开头」一处（那里上一批工具已回填完，
-    /// 改配置 / 压缩都不会把序列弄乱）。立即档（`cancel`）走不到这儿：它在 [`crate::action::Actions`]
-    /// 里当场就办了。
-    ///
-    /// `pub(crate)`：集成测试需要把排队的动作推到 apply point（那一端不许走 `aturn`
-    /// —— 测试里不能真发模型请求）。
-    /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
-    ///
-    /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
-    /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
-    ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
     /// 宣告"这个**会话**正在跑"：写一条 `custom{runtime}`（pid / started），并**持有**
     /// `<会话目录>/.running` 的独占锁。
     ///
@@ -3769,6 +3756,9 @@ impl Session {
         let path = self.path.join(".running");
         let file = match std::fs::OpenOptions::new()
             .create(true)
+            // `.running` 是**锁文件**，内容没人读：不能截断（持锁方正在写的东西会被抹掉，
+            // 并发判活也可能看到半份）。这里只是把 `create` 后面容易忘的那项**显式关掉**。
+            .truncate(false)
             .write(true)
             .open(&path)
         {
@@ -3849,6 +3839,11 @@ impl Session {
         Some(file)
     }
 
+    /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
+    ///
+    /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
+    /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
+    ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
     fn drain_inbox(&mut self) {
         for msg in self.inbox.drain() {
             for mut m in msg.messages {
@@ -3980,6 +3975,14 @@ impl Session {
         self.inbox.clone()
     }
 
+    /// **apply point**：把扩展排下的动作执行掉（见 `crate::action`）。
+    ///
+    /// 只有拿到 `&mut self` 的地方能调 —— 现在就 `aturn` 的「每步开头」一处（那里上一批工具已回填完，
+    /// 改配置 / 压缩都不会把序列弄乱）。立即档（`cancel`）走不到这儿：它在 `crate::action::Actions`
+    /// 里当场就办了。
+    ///
+    /// `pub(crate)`：集成测试需要把排队的动作推到 apply point（那一端不许走 `aturn`
+    /// —— 测试里不能真发模型请求）。
     pub(crate) fn drain_actions(&mut self) {
         for MethodCall { method, args } in self.actions.take() {
             match method.as_str() {
@@ -4096,7 +4099,7 @@ pub struct FileEntry {
     pub file_id: String,
     /// 过期时间（unix 秒）；`None` = 服务端永久件。`Some(0)` = 已被标失效 → 下次重传。
     pub expires_at: Option<i64>,
-    /// 图还是文档（文档有“每请求最多 20 个块”的预算，见 [`Session::enforce_document_budget`]）。
+    /// 图还是文档（文档有“每请求最多 20 个块”的预算，见 `Session::enforce_document_budget`）。
     pub kind: FileKind,
 }
 
@@ -6570,7 +6573,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 事件帧里的 `ctx["state"]` / `ctx["hooks"]` 按事件分级带。
+    // 事件帧里的 `ctx["state"]` / `ctx["hooks"]` 按事件分级带。
 
     /// 事件没在 `Session::NAMES` 里？—— 无关键；这里钉的是：观察者返回 `Ok(())` 不影响任何东西，
     /// 而 `ask` 在任何事件上都能收理由（只有 `tool_call` 拿它去做事）。

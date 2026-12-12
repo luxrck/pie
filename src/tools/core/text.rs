@@ -62,12 +62,6 @@ pub(crate) fn snapshot_key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 工具 / 扩展的执行上下文。
-///
-/// 一个类型同时服务**内置工具**与**扩展**（`docs/wasm-extension.md §3`）：不再拆成
-/// `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` 三层 —— wasm 边界
-/// 本来就是运行时校验，编译期分层对 guest 没有约束力，反而污染所有签名。
-
 /// 剥 UTF-8 BOM：返回 `(BOM, 剩下的正文)`。
 ///
 /// 模型看不见 BOM，照抄下来的 `oldText` 也不会带它 —— 所以 `edit` 匹配前必须剥掉，写回时原样加回

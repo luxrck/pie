@@ -135,7 +135,6 @@ fn clone_pairs(map: &BTreeMap<String, Value>) -> Vec<(String, Value)> {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
 

@@ -21,7 +21,7 @@ use crate::llm::LlmClient;
 use crate::session::Session;
 use crate::tools::core::Registry;
 
-/// `Pie::open` 的第二个参数（借用形态；进 `Pie` 里会转成 [`AttachOwned`]）。
+/// `Pie::open` 的第二个参数（借用形态；进 `Pie` 里会转成 `AttachOwned`）。
 #[derive(Clone, Debug)]
 pub enum Attach<'a> {
     /// **总是新开**一条（`<作用域根>/sessions/chat-<本地戳>`，不接任何历史）。

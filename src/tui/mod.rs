@@ -39,7 +39,7 @@ use crate::session::Session;
 /// `max_steps` / `stream` 是 CLI 传下来的**按次**执行旋钮，原样转给每次 `Session::aturn`
 /// （见它的文档）；`None` = 默认（不限步数 / 流式）。
 ///
-/// 终端初始化/恢复走 [`init_terminal`] / [`restore_terminal`]（一般平台 = ratatui 的
+/// 终端初始化/恢复走 `init_terminal` / `restore_terminal`（一般平台 = ratatui 的
 /// `try_init()` / `restore()`，顺带装了 panic hook，崩了也不会把终端留在 raw 模式；
 /// OHOS 得自己来，见 `crate::arch::ohos::tty`）；鼠标捕获、**bracketed paste** 与**窗口焦点上报**要自己开，
 /// 退出前一定关掉。

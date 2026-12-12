@@ -979,6 +979,13 @@ impl LlmClient {
     pub fn new(config: &Config) -> Result<Self, LlmError> {
         // TLS 的 crypto provider 只用 ring（reqwest 0.13 默认是 aws-lc-rs，要多一套 cmake/NASM 构建）；
         // 装过一次就全局生效，重复装会返回 Err —— 忽略即可。
+        //
+        // ⚠ `ring::default_provider` 从 rustls 0.23.48 起标了 deprecated（"no support for
+        // post-quantum algorithms"）。这是**已知且接受**的取舍：我们连的是模型 API，握手不需要
+        // 后量子抗性；而换 aws-lc-rs 会拉进 cmake/NASM 的 C 构建链，与本仓「零 C 依赖」冲突。
+        // 上游没给不 deprecate 的 ring 入口（`Ring` / `SUPPORTED_SIG_ALGS` 都是 `pub(crate)`），
+        // 所以就地 allow —— 不要因为这条 warning 就真去改 provider。
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let timeout_secs = config.timeout_seconds.max(1.0);
         let http = reqwest::Client::builder()

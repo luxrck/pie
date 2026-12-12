@@ -195,12 +195,12 @@ pub enum Attachment {
         mime: String,
         size: u64,
         /// `text_recognition` / `rich_layout_recognition` / `user_data`
-        /// （`read` 结合配置自己算；插件在头区交的文档由 [`crate::session::Session::settle_output`] 算）
+        /// （`read` 结合配置自己算；插件在头区交的文档由 `crate::session::Session::settle_output` 算）
         purpose: crate::llm::Purpose,
     },
 }
 
-/// 头区：`(键, JSON 值)` 的有序列表（语法见 [`crate::header`]）。
+/// 头区：`(键, JSON 值)` 的有序列表（语法见 `crate::header`）。
 pub type Header = crate::header::Headers;
 
 /// 工具调用的**结局**（结构化事实；[`ToolOutput::to_text`] 会把它镜像进头区的 `status` 键）。
@@ -232,7 +232,7 @@ pub struct ToolOutput {
     ///
     /// 只有**内置工具**造它（`read` / `exec` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
     /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
-    /// [`crate::session::Session::settle_output`] 在投递现场摘出来解析。
+    /// `crate::session::Session::settle_output` 在投递现场摘出来解析。
     pub attachments: Vec<Attachment>,
     /// 这次调用**怎么结束的**（成功 / 失败 / 取消 / 超时）。
     ///
@@ -469,6 +469,11 @@ pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 //
 // ---------------------------------------------------------------- 工具上下文
 
+/// 工具 / 扩展的执行上下文。
+///
+/// 一个类型同时服务**内置工具**与**扩展**（`docs/wasm-extension.md §3`）：不再拆成
+/// `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` 三层 —— wasm 边界
+/// 本来就是运行时校验，编译期分层对 guest 没有约束力，反而污染所有签名。
 ///
 /// 能力用 `Option` 表达，**不是权限**：比如将来的 `ui` 字段为 `None` 只因为 `-p` 一次性模式没有 TUI。
 /// 缺能力时门面方法返回 `Unavailable` 错误，别 panic（panic 会带崩 guest 调用）。
@@ -502,7 +507,7 @@ pub struct Ctx {
     /// 在 `aturn` 期间被 `&mut` 独占借走，也借不出去（见 `docs/wasm-extension.md §3.3`）。
     /// 分发时由 `Session` 填（[`Ctx::with_session`]）；单测里是空的。
     pub session: SessionView,
-    /// 扩展「改会话」的动作入口（立即档 / 排队档，见 [`crate::action`]）。
+    /// 扩展「改会话」的动作入口（立即档 / 排队档，见 `crate::action`）。
     ///
     /// 内置工具不填（`None`）；扩展调用与会话分发时填（[`Ctx::with_actions`]）。
     pub actions: Option<crate::action::Actions>,
@@ -2506,6 +2511,9 @@ mod tests {
     /// `kill -TERM $$` → 143（在自己终端里 `echo $?` 也是这个数），不是一句 `-1`。
     #[cfg(unix)]
     #[tokio::test]
+    // 串行锁**故意**跨 await 持有：这个用例跑 bash（await），而并行的 `/cd` 用例会在那段
+    // 时间里改进程 cwd —— 锁一旦在 await 前丢了，串行语义就没了。当前线程 runtime 不要求 Send。
+    #[allow(clippy::await_holding_lock)]
     async fn killed_shell_is_a_failure() {
         // 子 shell 会**继承进程 cwd**：别的用例把 cwd 改到一个随后被删掉的目录时，
         // `/bin/sh` 一起就报 `getcwd: cannot access parent directories`（假红，见过多次）。
@@ -2584,6 +2592,7 @@ mod tests {
     /// `[tools.bash]` **没配**时也要有兜底（否则一条几十 MB 的工具结果会把请求体撑到网关 413）。
     /// 默认 1000 行 / 128 KiB，两个旋钮各自生效；显式 `0` 仍是「正文空、全文落盘」。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 同上：cwd 串行锁必须覆盖 bash 的 await
     async fn bash_has_a_default_output_budget() {
         // 子 shell 会**继承进程 cwd**，而 `/cd` 类用例会把进程 cwd 改到随后被删的目录
         // （并发的 spawn 用例就报 `getcwd: cannot access parent directories`，见 `cwd_guard`）

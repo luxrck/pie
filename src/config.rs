@@ -2,8 +2,8 @@
 //!
 //! 物理上拆成三块（外部路径不变，见下面的 re-export）：
 //!   - 这里：`Config` + TOML 读写、`DocKind` / mime 表、时间格式化；
-//!   - [`crate::storage`]：`Storage`（数据根 / 作用域 / 原子写）、项目根查找；
-//!   - [`crate::prompt`]：分层 system prompt（`prompt_layers` / `SystemPrompt`）。
+//!   - `crate::storage`：`Storage`（数据根 / 作用域 / 原子写）、项目根查找；
+//!   - `crate::prompt`：分层 system prompt（`prompt_layers` / `SystemPrompt`）。
 //!
 //! 迁移取舍：只保留**当前**的配置形状 + 少量仍在用的容错，不背历史键迁移链
 //! （早期那版 load() 里那一大堆 max_tokens→reserved_tokens、compress_tools→compaction … 已不再维护）。
@@ -236,10 +236,6 @@ pub fn hash_of(path: &Path) -> String {
         .to_string()
 }
 
-/// 默认 workspace：cwd 往上最近的含 `.git` 的目录（`project_root_markers` 的默认值）。
-///
-/// 只用于**配置还没读出来之前**猜一次作用域根；真正的 workspace（含 `-w`）由 `Config` 定，
-/// 之后 `Storage::resync_scope` 纠正。
 // ---------------------------------------------------------------- 时间（没日期库，自己换算）
 //
 // 只有一个时钟出口 `now()`，其余都是**纯函数**（unix 秒 → 文本）。落盘的 unix 时间戳一律取
@@ -315,7 +311,7 @@ fn local_fields(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 
 /// unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`（`pie sessions` / `files list` 的时间列）。
 ///
-/// 只给人看、不参与任何判断；换算全在 [`local_fields`]（秒那截这里不用）。
+/// 只给人看、不参与任何判断；换算全在 `local_fields`（秒那截这里不用）。
 pub fn fmt_local(secs: i64) -> String {
     let (y, m, d, hh, mm, _ss) = local_fields(secs);
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
@@ -1070,7 +1066,7 @@ impl Config {
     ///   - `compaction = None` 写成 `false`（**默认就是它**），某一级关掉写成 `tool = false`；
     ///
     /// 运行时字段（`config_file`）不写进去。**排版**另说（键序 / 行内表 / 注释）——见
-    /// [`Self::render`]，落盘的正文就是它。
+    /// `Self::render`，落盘的正文就是它。
     #[allow(dead_code)]
     pub fn save(&self) -> Result<PathBuf, ConfigError> {
         // 没指定路径就按「`-c` > `PIE_CONFIG_FILE` > `<root>/config.toml`」现算（与 load 同一条）。
