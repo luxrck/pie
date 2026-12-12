@@ -152,9 +152,11 @@ pub fn activity_line(
     ]))
 }
 
-/// 状态栏：**左边**是常驻信息 `<模型> <思考深度> · <目录> │ <环> <百分比>`
+/// 状态栏：**行首**是上下文环（五档圆），后面跟 `<模型> <思考深度> · <目录>`
 /// （**不带 `pie` 前缀**——用户点名去掉，省下的列给目录）；**右边**贴屏幕右边缘的只有
-/// **活动指示**（转圈 + 耗时）——它一直变，单独占右边一位，不会把用量推来推去。
+/// **活动指示**（转圈 + 耗时）——它一直变，单独占右边一位，不会把左边推来推去。
+///
+/// **环不跟百分比数字**：五档已经够看出“快没快满”，要精确数字看 `/status`。
 ///
 /// `health` = **端点现在能不能用**，它就是那个环的**颜色**（绿 = 正常、红 = 连不上、
 /// 灰 = 还没请求过）。为什么把这个信号挂在环上：以前它是“余额能不能查到”
@@ -194,12 +196,12 @@ pub fn status_line(
     // 绝对值（`385,357/920,576`）不在这里了：太宽，而且两个数字里真正要随时盯的只有水位。
     // provider 还没上报（新会话）按 0 算 —— 位置固定，不会一会儿是 `N calls` 一会儿是百分比。
     // （配置没写窗口 → 没有分母，这一块整个不显示。）
-    let (ring_char, pct_text) = if snap.budget > 0 {
+    let ring_char = if snap.budget > 0 {
         let tokens = snap.prompt_tokens.unwrap_or(0) as f64;
         let pct = (tokens * 100.0 / snap.budget as f64).clamp(0.0, 100.0);
-        (Some(ring(pct)), format!("{pct:.0}%"))
+        Some(ring(pct))
     } else {
-        (None, String::new())
+        None
     };
     // 环的颜色：正常绿 / 连不上红 / 还没请求过灰。
     let ring_style = match health {
@@ -208,16 +210,14 @@ pub fn status_line(
         ApiHealth::Unknown => palette.style_muted(),
     };
 
-    // —— 左侧尾部：上下文环 + 百分比（常驻信息，紧跟在名字后面）
-    let mut tail: Vec<Span<'static>> = Vec::new();
-    let mut tail_len = 0usize;
+    // —— 行首：上下文环（**最左**，名字之前）。不占百分比：五档已经够看出快没快满，
+    // 精确数字要看就去 `/status`。
+    let mut head: Vec<Span<'static>> = Vec::new();
+    let mut head_len = 0usize;
     if let Some(mark) = ring_char {
-        tail.push(Span::styled("│ ".to_string(), palette.style_muted()));
-        tail_len += 2;
-        tail.push(Span::styled(mark.to_string(), ring_style));
-        tail_len += 1; // 一个符号（`∘` 系是 Ambiguous 宽，按 1 列算）
-        tail_len += 1 + pct_text.chars().count();
-        tail.push(Span::styled(format!(" {pct_text}"), palette.style_muted()));
+        head.push(Span::styled(mark.to_string(), ring_style));
+        head.push(Span::raw(" "));
+        head_len += 2; // 一个符号（`○` 系是 Ambiguous 宽，按 1 列算）+ 一个空格
     }
 
     // —— 右侧：只有活动指示（空闲 → 什么也没有）
@@ -232,19 +232,18 @@ pub fn status_line(
         })
         .unwrap_or(0);
 
-    // 名字按剩余宽度截尾（右侧块 + 尾部 + 两边空格 + 至少 1 格间隔）
-    let name_max = (width as usize).saturating_sub(tail_len + right_len + 3);
+    // 名字按剩余宽度截尾（行首块 + 右侧块 + 两边空格 + 至少 1 格间隔）
+    let name_max = (width as usize).saturating_sub(head_len + right_len + 3);
     let name_text = trim_to(&name, name_max);
     // 名字是这一行里最「亮」的一档——窗口失焦时它跟活动指示一起变灰（连粗体一起去掉）。
     let mut name_style = palette.style_emphasis(focused);
     if focused {
         name_style = name_style.add_modifier(Modifier::BOLD);
     }
-    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = head;
     spans.push(Span::styled(format!("{name_text} "), name_style));
-    spans.extend(tail);
     // 中间填空：把活动指示顶到屏幕右边缘
-    let used = name_text.chars().count() + 1 + tail_len;
+    let used = head_len + name_text.chars().count() + 1;
     let pad = (width as usize).saturating_sub(used + right_len);
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
@@ -482,8 +481,12 @@ mod tests {
             "左边一直显示思考深度（`/thinking` 改了能一眼看出）：{text}"
         );
         // 不带 `pie` 前缀（用户点名去掉）——模型名紧跟视图指示（别拿 `contains` 判：cwd 里
-        // 完全可能正好叫 pie）
-        assert!(text.starts_with("deepseek-flash"), "{text}");
+        // 完全可能正好叫 pie）。⚠ 现在行首还有一个上下文环（`○ `），模型名在它后面。
+        assert!(text.starts_with('○'), "行首是上下文环：{text}");
+        assert!(
+            text.contains("○ deepseek-flash high · ~/Projects/pie"),
+            "环在最左边，紧跟模型名：{text}"
+        );
         // 深度为空 → 不占位（`{模型} · {目录}`，不会多一个空段落）
         let no_effort = Snapshot {
             reasoning_effort: String::new(),
@@ -503,8 +506,9 @@ mod tests {
             plain.contains("deepseek-flash · ~/Projects/pie"),
             "深度为空就不占位：{plain}"
         );
-        // 24,048 / 920,576 = 2.61…% → 环 + 四舍五入到整数百分比（绝对值不上了）
-        assert!(text.contains("3%"), "上下文占比 = 环 + 百分比：{text}");
+        // 行首是上下文环（24048/920576 = 2.6% → 第一档），不带百分比数字
+        assert!(text.starts_with('○'), "行首是上下文环：{text}");
+        assert!(!text.contains('%'), "不显示百分比：{text}");
     }
 
     #[test]
@@ -545,7 +549,7 @@ mod tests {
             budget: 920_576,
             ..Default::default()
         };
-        let left = "deepseek-flash high · ~/Projects/pie │";
+        let left = "○ deepseek-flash high · ~/Projects/pie";
 
         // 空闲：左边一串常驻信息，右边什么都没有（剩下的都是填空）
         let idle = line_text(&status_line(
@@ -559,11 +563,9 @@ mod tests {
             ApiHealth::Ok,
             true,
         ));
-        assert!(idle.starts_with(left), "上下文占比挨着名字：{idle:?}");
-        assert!(
-            idle.contains("3%"),
-            "24048/920576 = 2.6% 四舍五入到 3%：{idle:?}"
-        );
+        assert!(idle.starts_with(left), "环 + 名字挨在一起：{idle:?}");
+        // 不再有百分比数字（五档已经够看出快没快满，精确数字去 `/status`）
+        assert!(!idle.contains('%'), "不显示百分比：{idle:?}");
         assert_eq!(idle.chars().count(), 120, "整行照旧填满：{idle:?}");
         assert!(!idle.contains("Waiting"), "空闲时右边不该有东西：{idle:?}");
 
@@ -598,7 +600,7 @@ mod tests {
             true,
         ));
         assert!(narrow.contains('…'), "名字截尾：{narrow:?}");
-        assert!(narrow.contains("3%"), "{narrow:?}");
+        assert!(narrow.contains('○'), "窄窗口下环仍在最左：{narrow:?}");
         assert!(narrow.ends_with("Waiting… 0.0s"), "{narrow:?}");
     }
 
@@ -785,8 +787,9 @@ mod tests {
             ApiHealth::Unknown,
             true,
         ));
-        // 上下文占比现在是一个环 + 百分比（绝对值不上了）
-        assert!(text.contains("0%"), "{text}");
+        // 上下文占比现在是行首的一个圆形符号（不占百分比、不带绝对值）
+        assert!(text.starts_with('○'), "行首是上下文环：{text}");
+        assert!(!text.contains('%'), "不显示百分比：{text}");
         assert!(!text.contains("calls"), "{text}");
 
         // 窗口没配（预算 0）→ 没有分母，整块不显示
@@ -805,7 +808,8 @@ mod tests {
             ApiHealth::Unknown,
             true,
         ));
-        // 没有用量块 → 一个分隔符都不剩（视图指示 `cr` 里也没有）
+        // 没有分母 → 整个环都不画（行首直接是模型名）
+        assert!(text.starts_with("deepseek-flash"), "{text}");
         assert_eq!(text.matches('│').count(), 0, "{text}");
         assert!(!text.contains("calls"), "{text}");
     }

@@ -4301,8 +4301,15 @@ mod tests {
                 .find(|&y| buf[(0, y)].symbol() == "─")
                 .map(|y| buf[(0, y)].fg)
                 .expect("输入框上边框");
-            // 状态栏开头就是模型名（视图指示 `cr` 已移除）
-            let status = buf[(0, 23)].fg;
+            // 状态栏开头是上下文环（`○ `），模型名紧跟在它后面
+            let status = (0..10)
+                .find_map(|x| {
+                    let cell = &buf[(x, 23)];
+                    cell.symbol()
+                        .starts_with(|ch: char| ch.is_ascii_alphabetic())
+                        .then_some(cell.fg)
+                })
+                .expect("状态栏里的模型名");
             (carets, border, status)
         };
 
@@ -4697,7 +4704,7 @@ mod tests {
         let screen = app.render_to_string(80, 24);
         let flat = squash(&screen);
         assert!(!flat.contains("0calls"), "不再显示 0 calls：{screen}");
-        assert!(flat.contains("0%"), "新会话按 0% 算：{screen}");
+        assert!(flat.contains('○'), "新会话行首是空环：{screen}");
         assert!(
             !flat.contains("Tab补全命令"),
             "启动不推键位提示行：{screen}"
@@ -5653,15 +5660,18 @@ mod tests {
         })));
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().expect("状态栏在最后一行");
-        assert!(status.starts_with("deepseek-flash high ·"), "{status:?}");
+        assert!(
+            status.starts_with("○ deepseek-flash high ·"),
+            "行首是上下文环，紧跟模型名：{status:?}"
+        );
         assert_eq!(app.health, ApiHealth::Ok, "能查到余额 = 端点通");
         assert!(app.balance_supported, "查成功过");
         assert!(
             !screen.contains('¥'),
             "余额不再上状态栏（要就 /balance 手动问）：{screen}"
         );
-        // 上下文占比还在，位置没变
-        assert!(status.contains("0%"), "{status:?}");
+        // 上下文占比还在（就是个圆形符号），但不显示百分比数字
+        assert!(!status.contains('%'), "不显示百分比：{status:?}");
 
         // 活动指示转圈/计时仍贴到右边
         app.activity = Activity::Waiting {
@@ -5714,8 +5724,8 @@ mod tests {
         assert!(!after.contains(" high "), "旧深度要消失：{after}");
         let status = after.lines().last().expect("状态栏在最后一行");
         assert!(
-            status.starts_with("deepseek-flash"),
-            "模型名紧跟视图指示（不再有 `pie` 前缀）：{status:?}"
+            status.starts_with("○ deepseek-flash low ·"),
+            "行首是上下文环、紧跟模型名（不再有 `pie` 前缀）：{status:?}"
         );
         // `/thinking` 是**会话级**的：状态栏变了，但配置文件**不该被写**（否则整个项目的
         // 默认思考深度就被一次会话内的尝试改了）
@@ -5772,7 +5782,7 @@ mod tests {
         let rows: Vec<&str> = screen.lines().collect();
         let last = squash(rows[h as usize - 1]);
         assert!(last.contains("deepseek-flash"), "状态栏在最下：\n{screen}");
-        assert!(last.contains("0%"), "带上下文占比：\n{screen}");
+        assert!(last.contains('○'), "带上下文占比（行首的圆）：\n{screen}");
         // 第一行就是消息流内容（没有顶栏了）
         assert!(
             squash(rows[0]).contains("›你好"),
