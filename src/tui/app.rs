@@ -112,19 +112,6 @@ const TOAST_TTL: Duration = Duration::from_secs(3);
 /// （编辑器、别的进程）改了文件也能自己好。
 const FILE_INDEX_TTL: Duration = Duration::from_secs(60);
 
-/// 一个**等用户回答**的问题（`ui.select` / `confirm` / `input`）。
-///
-/// `reply` 是 guest 那一侧的阻塞通道：答了（或者取消 / App 退出）就给它一条结果；
-/// **丢了它** = guest 拿到 `Err("界面没了")` —— 所以任何“从队列里移走”的路径都要发一条。
-struct Asking {
-    ask: crate::ui::Ask,
-    reply: std::sync::mpsc::Sender<crate::ui::Answer>,
-    /// `select` / `confirm` 的高亮下标（`options` 为空时无意义）。
-    index: usize,
-    /// 文本输入的缓冲（`input` 用；单行，不走主编辑框的 `TextArea`）。
-    buffer: String,
-}
-
 /// 右下角浮出来的临时提示：
 /// 不占消息流、到点自消，用来报「刚发生了件小事」（复制了几字符…）。
 struct Toast {
@@ -151,8 +138,8 @@ enum Surface {
     Input,
     /// 消息流 / REPL 画布右缘的滚动条（当前视图一份；只跳/滚当前视图，不产生选区）
     Scrollbar,
-    /// 一次性信息面板（`/task` `/info` 那份）—— 它比可用高度高时能滚。
-    Panel,
+    /// 叠在输入框上方那块区域（`/task` 快照 / 扩展提问）—— 它比可用高度高时能滚。
+    Popover,
 }
 
 /// 屏幕坐标在不在这个区域里（宽/高为 0 的未布局区域一律不算）。
@@ -163,18 +150,6 @@ fn inside(area: Rect, column: u16, row: u16) -> bool {
         && column < area.right()
         && row >= area.y
         && row < area.bottom()
-}
-
-/// 信息面板的内容：一行一条（代码渲染）或**已渲染的 markdown**（`/task` 的模型渲染）。
-///
-/// 为什么要两种：`/task` 的表格现在由 subagent 按 `SYSTEM.md` 的约定产出 markdown，
-/// 而 markdown 表格要过 `tui-markdown`（它会按终端宽度折列、画边框）——所以存的不是
-/// 字符串数组而是渲染结果。`/task info`、`/task all` 这些还是纯文本路径。
-enum PanelBody {
-    /// `(文本, 样式档 0 plain / 1 dim / 2 accent / 3 warn / 4 error)`
-    Lines(Vec<(String, u8)>),
-    /// 已经渲染好的 markdown（宽度一变就重渲，见 `App::render_markdown`）
-    Rendered(ratatui::text::Text<'static>),
 }
 
 /// `/task` 的**模型渲染**缓存（不落盘：它是派生数据，重建只要一次模型调用）。
@@ -284,31 +259,20 @@ pub struct App {
     /// 实时视图并进了 `tabs`（key = `task:<id>`，入口 `/tab task:<id>`）。
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
-    /// 一次性信息面板（`/task` 这类「敲一下看一份快照」）：`(触发时的输入, 行)`。
-    /// 每行带样式档（0 plain / 1 dim / 2 accent），面板默认是 faint —— running 那几行要能亮起来。
-    /// 输入一变就自动收起 —— 不用 Esc，也不会顶走消息流。
-    info_panel: Option<(String, PanelBody)>,
-    /// 信息面板的**滚动偏移**（顶部显示第几行）。只有面板比可用高度高时才不为 0。
+    /// **叠在输入框上方的内容实例**（栈：`Info` 在下、`Ask` 在上）。
     ///
-    /// 为什么需要它：面板高度原来是 `panel.len()`（有多少行占多少行），
-    /// 长一点的 `/task` / `/info` 会把正文挤成 0 行 —— 然后多出来的部分直接看不见。
-    panel_scroll: usize,
-    /// 上一帧面板占的区域（滚轮命中判定用）。
-    panel_area: Rect,
+    /// 关掉栈顶，下面那个自动回到可见（`/task` 列表被 `ui.ask` 盖住 → 答完又回来，
+    /// 滚动位置也还在）。
+    popovers: popover::Popovers,
+    /// 上一帧那块区域（滚轮命中判定用）。
+    popover_area: Rect,
     /// `/task` 的模型渲染缓存 + 是否有一个在跑
     task_view: TaskViewState,
-    /// 面板里 markdown 的渲染缓存（按 `(源, 宽度)` 键 —— 宽度变了要重排表格）
-    task_view_md: crate::tui::markdown::MarkdownCache,
     /// `/task` 模型视图的**格式约定**：项目 `SYSTEM.md`（最深一份）的正文，启动时拍一份。
     ///
     /// 为什么要拍：渲染子进程**没有任何工具**（`--tools ""`），读不了文件 —— 所以只能由
     /// pie 把那段约定读出来拼进 prompt。没有 `SYSTEM.md` → 用内置那份通用格式（三列 + status 的键）。
     task_view_spec: Option<String>,
-    /// 面板现在显示的是不是 `/task` 的**任务列表**。
-    ///
-    /// ⚠ 不能靠 `PanelBody` 的类型判：第一次按下 `/task` 时还没有模型结果，面板是 `Lines`
-    /// （代码兜底），而结果到了**必须**换成 `Rendered` —— 只看“当前是不是 Rendered”会永远等不到。
-    info_panel_is_tasks: bool,
     /// 要不要真去起子进程渲染 `/task`（**测试里关掉**：那会去跑测试自己的可执行文件）
     view_render: bool,
     /// 正文区的标签页（`/tab <key>`）：agent 的轨迹 / 扩展推的行（见 `tabs`）。
@@ -317,8 +281,8 @@ pub struct App {
     /// **出站队列的暂存**：`/tab` 收掉视图时把它存这儿，再打开时还给它。
     /// 为什么不在视图里就地销毁：队列表的是“我发的、它还没读到”，换个窗口看它不该丢。
     outbox: std::collections::BTreeMap<String, Vec<String>>,
-    /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，队首在显示。
-    asks: std::collections::VecDeque<Asking>,
+    /// 正在等用户回答的问题（`ui.select` / `confirm` / `input`）：**模态队列**，
+    /// 住在 [`Self::popovers`] 的 `Ask` 层里（队首在显示）。
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
     ///
     /// 从 `SessionState` 那个槽里取（`Session::attach_routes` 已经装好），所以**不需要
@@ -524,17 +488,13 @@ impl App {
             task_children,
             startup: None,
             task_hint_at: None,
-            info_panel: None,
-            panel_scroll: 0,
-            panel_area: Rect::default(),
+            popovers: popover::Popovers::default(),
+            popover_area: Rect::default(),
             task_view: TaskViewState::default(),
-            task_view_md: crate::tui::markdown::MarkdownCache::default(),
             task_view_spec,
-            info_panel_is_tasks: false,
             view_render: true,
             tabs: Tabs::new(),
             outbox: std::collections::BTreeMap::new(),
-            asks: std::collections::VecDeque::new(),
             #[cfg(feature = "wasm")]
             wasm_ext: wasm_ext.clone(),
             palette_index: 0,
@@ -740,7 +700,7 @@ impl App {
                         self.scrollbar_jump(mouse.row);
                     }
                     // 信息面板：没有可拖的东西（它只能上下滚）—— 按下就当“没按到文本面”
-                    Some(Surface::Panel) => {
+                    Some(Surface::Popover) => {
                         self.input.clear_selection();
                         self.transcript.selection = None;
                     }
@@ -757,7 +717,7 @@ impl App {
                     }
                 }
                 Some(Surface::Scrollbar) => self.scrollbar_jump(mouse.row),
-                Some(Surface::Panel) => {}
+                Some(Surface::Popover) => {}
                 None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
@@ -797,10 +757,10 @@ impl App {
             Some(Surface::Scrollbar)
         } else if inside(self.body, column, row) {
             Some(Surface::Log)
-        } else if inside(self.panel_area, column, row) {
+        } else if inside(self.popover_area, column, row) {
             // 面板在布局里是**独立的一段**（不压正文也不压输入框）—— 放最后只是为了避免
             // 以后谁把面板挪进正文区时抢了 `Log` 的命中。
-            Some(Surface::Panel)
+            Some(Surface::Popover)
         } else {
             None
         }
@@ -849,7 +809,7 @@ impl App {
             Surface::Log => self.body_mut().take_selection_text(),
             Surface::Input => self.input.take_selection(),
             // 滚动条 / 信息面板上没有文本可取（松开就是结束拖动了）
-            Surface::Scrollbar | Surface::Panel => None,
+            Surface::Scrollbar | Surface::Popover => None,
         };
         let Some(text) = text else {
             return;
@@ -905,7 +865,7 @@ impl App {
     fn on_key(&mut self, key: KeyEvent) {
         // 有对话框在等回答：**键盘全部归它**（模态）。放在最前面：连扩展的按键拦截也轮不到
         // （用户正在回答问题，不该被 `on-key` 抢）。
-        if !self.asks.is_empty() {
+        if self.popovers.asking() {
             self.on_ask_key(key);
             return;
         }
@@ -923,8 +883,8 @@ impl App {
             // Ctrl+A = 全选（控件默认把它当跳到行首）
             (KeyCode::Char('a'), true, _) => self.input.select_all(),
             // 面板开着时的 `R`：强制重渲 `/task` 的模型视图（TTL 内也重来）
-            (KeyCode::Char('r'), false, false) if self.info_panel.is_some() => {
-                if matches!(self.info_panel, Some((_, PanelBody::Rendered(_)))) {
+            (KeyCode::Char('r'), false, false) if !self.popovers.is_empty() => {
+                if matches!(self.popovers.info_body(), Some(popover::Body::Markdown(_))) {
                     self.task_view.at = None;
                     let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
                         self.task_state.get_or_init(Default::default);
@@ -948,8 +908,8 @@ impl App {
             //
             // **信息面板开着时先滚它**：那块是“我正在看的东西”，PgUp 去偷偷滚背后
             // 的消息流等于没反应（面板盖在上半屏，滚动结果看不见）。
-            (KeyCode::PageUp, ..) if self.info_panel.is_some() => self.panel_scroll_by(8),
-            (KeyCode::PageDown, ..) if self.info_panel.is_some() => self.panel_scroll_by(-8),
+            (KeyCode::PageUp, ..) if !self.popovers.is_empty() => self.popover_scroll_by(8),
+            (KeyCode::PageDown, ..) if !self.popovers.is_empty() => self.popover_scroll_by(-8),
             (KeyCode::PageUp, ..)
                 if self.input.has_history()
                     && (self.input.is_empty() || self.input.history_active()) =>
@@ -1423,14 +1383,14 @@ impl App {
     ///
     /// 缓存策略是 **stale-while-revalidate**：过期了先把旧表画出来、后台再刷新——
     /// 按一下立刻有东西看，不用盯着“渲染中…”等几秒。
-    fn task_panel(
+    fn show_task(
         &mut self,
         tasks: &crate::tools::hub::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
     ) {
         // 面板属于“任务列表”（迟到的模型结果要能刷新它）；`/task all` 不算
-        self.info_panel_is_tasks = running_only;
+        let is_tasks = running_only;
         let fresh = self
             .task_view
             .at
@@ -1442,12 +1402,14 @@ impl App {
         // 也能看到“到哪一步了”；模型视图只是把它排版得更好看。
         let statuses = self.board_statuses();
         // `/task all` 永远走代码渲染（历史列表不需要模型；也避免它挤掉模型视图）
-        let body = if !running_only {
-            PanelBody::Lines(self.task_rows(tasks, children, false, &statuses))
+        let (body, foot) = if !running_only {
+            (
+                popover::Body::Lines(self.task_rows(tasks, children, false, &statuses)),
+                None,
+            )
         } else {
             match self.task_view.md.clone() {
                 Some(md) => {
-                    let mut text = self.render_markdown(&md);
                     let foot = if self.task_view.inflight {
                         Some("（模型视图刷新中…）".to_string())
                     } else if let Some(err) = self.task_view.err.clone() {
@@ -1457,11 +1419,7 @@ impl App {
                     } else {
                         None
                     };
-                    if let Some(foot) = foot {
-                        text.lines
-                            .push(Line::from(Span::styled(foot, self.palette.style_faint())));
-                    }
-                    PanelBody::Rendered(text)
+                    (popover::Body::Markdown(md), foot)
                 }
                 None => {
                     // 还没有模型视图：先给代码表，别让人对着“渲染中…”干等
@@ -1474,11 +1432,18 @@ impl App {
                         "（代码视图；`/task` 的模型视图稍后可用）".to_string()
                     };
                     lines.push((foot, 1));
-                    PanelBody::Lines(lines)
+                    (popover::Body::Lines(lines), None)
                 }
             }
         };
-        self.info_panel = Some((self.input.text().to_string(), body));
+        self.popovers.show_info(popover::InfoState {
+            for_input: self.input.text().to_string(),
+            body,
+            is_tasks,
+            foot,
+            md: Default::default(),
+            scroll: 0,
+        });
     }
 
     /// 代码渲染的表（`running_only` = 只列在跑的）。超过 20 行折叠 + 提示。
@@ -1562,7 +1527,7 @@ impl App {
 
     /// 模型渲染回来了：更新缓存，面板正开着**模型视图**就顺手刷新。
     ///
-    /// （`/task all` 那种代码表是 `PanelBody::Lines`，不会被迟到的结果挤掉。）
+    /// （`/task all` 那种代码表是 `popover::Body::Lines`，不会被迟到的结果挤掉。）
     fn apply_task_view(&mut self, md: Option<String>, err: Option<String>) {
         self.task_view.inflight = false;
         match md {
@@ -1573,30 +1538,14 @@ impl App {
             }
             None => self.task_view.err = err.or(Some("渲染失败".to_string())),
         }
-        if self.info_panel.is_some()
-            && self.info_panel_is_tasks
+        if let Some(info) = self.popovers.info_mut()
+            && info.is_tasks
             && let Some(md) = self.task_view.md.clone()
         {
-            let mut text = self.render_markdown(&md);
-            if let Some(err) = self.task_view.err.clone() {
-                text.lines.push(Line::from(Span::styled(
-                    format!("（{err}）"),
-                    self.palette.style_error(),
-                )));
-            }
-            self.info_panel = Some((self.input.text().to_string(), PanelBody::Rendered(text)));
+            info.body = popover::Body::Markdown(md);
+            info.foot = self.task_view.err.clone().map(|e| format!("（{e}）"));
         }
         self.needs_draw = true;
-    }
-
-    /// markdown → 渲染好的行（宽度取消息流区域；表格会按它折列）。
-    fn render_markdown(&mut self, md: &str) -> ratatui::text::Text<'static> {
-        let width = if self.body.width > 0 {
-            self.body.width as usize
-        } else {
-            100
-        };
-        self.task_view_md.get(md, width).clone()
     }
 
     fn refresh_task_hint(&mut self, now: Instant) {
@@ -1787,7 +1736,7 @@ impl App {
         let sub = arg.split_whitespace().next().unwrap_or("");
         match sub {
             // `/task` = 只列在跑的（监控要看“现在”）；`/task all` = 全部。
-            "" | "all" => self.task_panel(&tasks, &children, sub.is_empty()),
+            "" | "all" => self.show_task(&tasks, &children, sub.is_empty()),
             // 其余：**手动 spawn**（`/task` 只剩“创建”这一件事；
             // 查/停/递话在 `/info` `/cancel` `/exit` `/send`）
             _ => self.spawn_task(&tasks, &children, arg),
@@ -2093,7 +2042,9 @@ impl App {
             // 只取消**当前**那一个，接着弹下一个（想全推掉就继续按）。
             (KeyCode::Esc, _) => self.finish_ask(crate::ui::Answer::Cancelled),
             (KeyCode::Enter, _) => {
-                let Some(a) = self.asks.front() else { return };
+                let Some(a) = self.popovers.asking_state().and_then(|s| s.queue.front()) else {
+                    return;
+                };
                 let answer = if a.ask.is_input() {
                     // 空串也照发：要不要允许空串是 guest 的事（它可以自己再问一遍）。
                     a.buffer.clone()
@@ -2108,13 +2059,23 @@ impl App {
             (KeyCode::Down, _) => self.ask_move(1),
             // 文本输入（单行）：不重用主编辑框那个 `TextArea`（那样得存取草稿，边界一堆）。
             (KeyCode::Char(c), false) => {
-                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.is_input()) {
+                if let Some(a) = self
+                    .popovers
+                    .asking_state_mut()
+                    .and_then(|s| s.queue.front_mut())
+                    .filter(|a| a.ask.is_input())
+                {
                     a.buffer.push(c);
                     self.needs_draw = true;
                 }
             }
             (KeyCode::Backspace, _) => {
-                if let Some(a) = self.asks.front_mut().filter(|a| a.ask.is_input()) {
+                if let Some(a) = self
+                    .popovers
+                    .asking_state_mut()
+                    .and_then(|s| s.queue.front_mut())
+                    .filter(|a| a.ask.is_input())
+                {
                     a.buffer.pop();
                     self.needs_draw = true;
                 }
@@ -2125,7 +2086,11 @@ impl App {
 
     /// `↑`/`↓`：在选项里移动高亮（文本输入时无意义）。
     fn ask_move(&mut self, delta: i32) {
-        let Some(a) = self.asks.front_mut() else {
+        let Some(a) = self
+            .popovers
+            .asking_state_mut()
+            .and_then(|s| s.queue.front_mut())
+        else {
             return;
         };
         let len = a.ask.choices().len();
@@ -2141,7 +2106,7 @@ impl App {
     /// `reply` 被 `pop` 出来的是唯一的所有者：发了就发了；如果 `send` 失败（guest 已经因
     /// 取消 / 超时溜走）也不报错 —— 它那边已经拿到 `Err` 了。
     fn finish_ask(&mut self, answer: crate::ui::Answer) {
-        if let Some(a) = self.asks.pop_front() {
+        if let Some(a) = self.popovers.pop_ask() {
             let _ = a.reply.send(answer);
             self.needs_draw = true;
         }
@@ -2149,7 +2114,7 @@ impl App {
 
     /// 把所有在等的问题一次性撤掉（`Ctrl+C` / 回合结束 / 退出）。
     fn cancel_asks(&mut self) {
-        while let Some(a) = self.asks.pop_front() {
+        while let Some(a) = self.popovers.pop_ask() {
             let _ = a.reply.send(crate::ui::Answer::Cancelled);
         }
         self.needs_draw = true;
@@ -2166,11 +2131,13 @@ impl App {
             self.close_active_tab();
             return;
         }
-        // 在 REPL 画布里：`Esc` 就是「返回对话」（其余 Esc 语义留给对话视图）
-        if self.info_panel.is_some() {
-            // `/task` 那种一次性信息面板：Esc 收它（与补全面板同一档 —— 第一下只收界面）
-            self.info_panel = None;
-            self.panel_scroll = 0;
+        // 叠着的东西（`/task` 快照 / 扩展提问）：`Esc` 收**栈顶**那一层。
+        // 收掉 `/task` 后如果下面还有东西，下一次 `Esc` 才轮到它。
+        if !self.popovers.is_empty() {
+            // 对话框被取消：guest 那一侧必须拿到回执
+            if let popover::Closed::Ask(a) = self.popovers.close_top() {
+                let _ = a.reply.send(crate::ui::Answer::Cancelled);
+            }
         } else if self.palette_visible() {
             // 面板开着就先收面板（Esc 第一下只收面板，不当停止键）
             self.palette_hidden = true;
@@ -2260,10 +2227,14 @@ impl App {
                     Some(Cell::Notice(text)) => text.clone(),
                     _ => "解析失败".to_string(),
                 };
-                self.info_panel = Some((
-                    self.input.text().to_string(),
-                    PanelBody::Lines(text.lines().map(|l| (l.to_string(), 3)).collect()),
-                ));
+                self.popovers.show_info(popover::InfoState {
+                    for_input: self.input.text().to_string(),
+                    body: popover::Body::Lines(text.lines().map(|l| (l.to_string(), 3)).collect()),
+                    is_tasks: false,
+                    foot: None,
+                    md: Default::default(),
+                    scroll: 0,
+                });
                 return;
             }
         };
@@ -2377,7 +2348,14 @@ impl App {
             lines.truncate(MAX);
             lines.push(("…（详情已截断）".to_string(), 1));
         }
-        self.info_panel = Some((self.input.text().to_string(), PanelBody::Lines(lines)));
+        self.popovers.show_info(popover::InfoState {
+            for_input: self.input.text().to_string(),
+            body: popover::Body::Lines(lines),
+            is_tasks: false,
+            foot: None,
+            md: Default::default(),
+            scroll: 0,
+        });
     }
 
     /// `/cancel [id]`：**打断当前回合**（SIGINT），进程不退。
@@ -2553,7 +2531,7 @@ impl App {
             // 模态队列：**不拒绝**后到的（并行批次里两个工具都问是合法的）——
             // 一次只显示队首，答完自然弹下一个。队列长度天然有界：guest 在 `ask` 里是阻塞的，
             // 一个 guest 同一时刻最多贡献一个问题，而跨回合不会叠（下一轮要等整批结果）。
-            Msg::Ask { ask, reply } => self.asks.push_back(Asking {
+            Msg::Ask { ask, reply } => self.popovers.push_ask(popover::Asking {
                 ask,
                 reply,
                 index: 0,
@@ -2637,82 +2615,6 @@ impl App {
         self.tabs.set_active(None);
         self.status_extra.remove("ui:tab");
         self.status_extra.remove("follow");
-    }
-
-    // ---------------------------------------------------------------- 对话框渲染
-
-    /// 对话框的面板（占的就是 palette 那一格：输入框上方）。
-    ///
-    /// 形状（与 `popover::panel_lines` 同一套视觉）：
-    ///
-    /// ```text
-    ///   computer_use 问：允许执行这条命令？
-    ///   只会删构建产物
-    ///
-    /// ▸  允许             只这一次
-    ///    拒绝
-    ///
-    /// ↑↓ 选择 · Enter 确认 · Esc 取消
-    /// ```
-    fn ask_panel_lines(&self) -> Vec<Line<'static>> {
-        let Some(a) = self.asks.front() else {
-            return Vec::new();
-        };
-        let accent = Style::default()
-            .fg(self.palette.accent)
-            .add_modifier(Modifier::BOLD);
-        let mut out: Vec<Line<'static>> = Vec::new();
-        // 标题带序号：让用户知道后面还有几个（模态队列）。
-        let seq = match self.asks.len() {
-            0 | 1 => String::new(),
-            n => format!(" (1/{n})"),
-        };
-        out.push(Line::from(vec![
-            Span::styled("  ".to_string(), accent),
-            Span::styled(format!("{} 问：", a.ask.from), accent),
-            Span::styled(format!("{}{seq}", a.ask.prompt), Style::default()),
-        ]));
-        if let Some(detail) = &a.ask.detail {
-            out.push(Line::from(Span::styled(
-                format!("  {detail}"),
-                self.palette.style_muted(),
-            )));
-        }
-        if a.ask.is_input() {
-            // 文本输入：`secret` 只改**显示**（值照常交给 guest）。
-            let shown = if a.ask.is_secret() {
-                "*".repeat(a.buffer.chars().count())
-            } else {
-                a.buffer.clone()
-            };
-            out.push(Line::from(vec![
-                Span::styled("  ".to_string(), Style::default()),
-                Span::styled(shown, Style::default()),
-                Span::styled("▏", accent),
-            ]));
-            out.push(Line::from(Span::styled(
-                "  Enter 确认 · Esc 取消".to_string(),
-                self.palette.style_faint(),
-            )));
-        } else {
-            let items: Vec<(String, String)> = a
-                .ask
-                .choices()
-                .into_iter()
-                .map(|o| (o.label, o.description.unwrap_or_default()))
-                .collect();
-            out.extend(popover::panel_lines(
-                &items,
-                a.index,
-                &self.palette,
-                self.width as usize,
-            ));
-            out.push(Line::from(Span::styled(
-                "  ↑↓ 选择 · Enter 确认 · Esc 取消".to_string(),
-                self.palette.style_faint(),
-            )));
-        }
-        out
     }
 
     // ---------------------------------------------------------------- 补全
@@ -3070,8 +2972,8 @@ impl App {
             return;
         }
         // 悬在**信息面板**上：滚面板（长的 `/task` / `/info` 否则后半截根本看不到）
-        if self.surface_at(mouse.column, mouse.row) == Some(Surface::Panel) {
-            self.panel_scroll_by(delta);
+        if self.surface_at(mouse.column, mouse.row) == Some(Surface::Popover) {
+            self.popover_scroll_by(delta);
             return;
         }
         self.body_mut().scroll(delta);
@@ -3080,16 +2982,11 @@ impl App {
     /// 滚信息面板。`delta` 与 [`tabs::Tab::scroll`] **同一个口径**：**正 = 往更早处**（往上）。
     ///
     /// 上限不在这里夹 —— 只有 `render` 知道面板当时给了几行，那里一并 clamp。
-    fn panel_scroll_by(&mut self, delta: i32) {
-        if self.info_panel.is_none() {
+    fn popover_scroll_by(&mut self, delta: i32) {
+        if self.popovers.is_empty() {
             return;
         }
-        self.panel_scroll = if delta >= 0 {
-            self.panel_scroll.saturating_sub(delta as usize)
-        } else {
-            self.panel_scroll
-                .saturating_add(delta.unsigned_abs() as usize)
-        };
+        self.popovers.scroll_by(delta);
         self.needs_draw = true;
     }
 
@@ -3205,8 +3102,8 @@ impl App {
         self.width = area.width;
 
         // 面板的内容（以及它带出的状态同步）要在切布局之前定：它的行数就是面板区的高度
-        let mut panel = self.panel_view();
-        self.panel_fill(&mut panel);
+        let mut panel = self.popover_view();
+        self.popover_fill(&mut panel);
 
         // 宽度要传进去：输入框现在是**软换行**的，长行会折成多行、高度跟着长
         // （`Borders::TOP` 不占左右格，所以可用宽 = 整区宽度）。
@@ -3215,7 +3112,7 @@ impl App {
         //
         // 原来是 `Constraint::Length(panel.len())` —— 面板有多少行就占多少行。长的
         // `/task` / `/info` 会把正文挤成 0 行，而多出来的部分**谁也看不见**（`Layout` 不给滚动）。
-        // 现在：超了就只给一块，剩下的靠 `panel_scroll` 翻。
+        // 现在：超了就只给一块，剩下的靠 `popovers.scroll()` 翻。
         const MIN_BODY: u16 = 3;
         let chrome = input_height.saturating_add(1);
         let max_panel = area.height.saturating_sub(chrome).saturating_sub(MIN_BODY);
@@ -3228,8 +3125,8 @@ impl App {
         } else {
             avail
         } as usize;
-        self.panel_scroll = self.panel_scroll.min(total.saturating_sub(content_h));
-        let scroll = self.panel_scroll;
+        self.popovers.clamp_scroll(total.saturating_sub(content_h));
+        let scroll = self.popovers.scroll();
         let mut rows: Vec<Line<'static>> = panel.into_iter().skip(scroll).take(content_h).collect();
         if needs_scroll {
             let below = total.saturating_sub(scroll + rows.len());
@@ -3257,7 +3154,7 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
-        self.panel_area = popover;
+        self.popover_area = popover;
 
         let now = Instant::now();
         self.sync_tabs(now);
@@ -3270,11 +3167,11 @@ impl App {
         self.paint_toasts(frame, area, input.y, now);
     }
 
-    /// 面板这一帧的**主体**：对话框 / `/task` 信息面板 / 补全候选（三者只有一个赢）。
+    /// 这块区域这一帧的**主体**：栈顶那一层（对话框 / `/task` 快照）；栈空 → 补全候选。
     ///
-    /// 顺手把「输入一变 → 恢复被 `Esc` 收起的补全、收起 `/task` 面板」的状态同步做掉：
+    /// 顺手把「输入一变 → 恢复被 `Esc` 收起的补全、收起已经失效的快照」的状态同步做掉：
     /// 这三件事全都靠上一帧的输入文本判，散在 `render` 里很容易漏掉其中一件。
-    fn panel_view(&mut self) -> Vec<ratatui::text::Line<'static>> {
+    fn popover_view(&mut self) -> Vec<ratatui::text::Line<'static>> {
         // 输入一变就恢复被 `Esc` 收起的补全面板
         let text = self.input.text();
         if text != self.last_input {
@@ -3287,37 +3184,15 @@ impl App {
         } else {
             self.palette_index.min(matches.len() - 1)
         };
-        // 一次性信息面板（`/task`）：**输入一变就收起** —— 不用 Esc，也不会顶走消息流。
-        if self
-            .info_panel
-            .as_ref()
-            .is_some_and(|(for_input, _)| *for_input != self.input.text())
-        {
-            self.info_panel = None;
-            self.panel_scroll = 0; // 下次开面板从头看，不要接着上次的位置
-        }
-        if !self.asks.is_empty() {
-            self.ask_panel_lines()
-        } else if let Some((_, body)) = &self.info_panel {
-            match body {
-                PanelBody::Rendered(text) => text.lines.clone(),
-                PanelBody::Lines(lines) => lines
-                    .iter()
-                    .map(|(text, style)| {
-                        let style = match style {
-                            2 => self.palette.style_emphasis(self.focused),
-                            1 => self.palette.style_muted(),
-                            3 | 4 => self.palette.style_error(),
-                            _ => self.palette.style_faint(),
-                        };
-                        ratatui::text::Line::from(ratatui::text::Span::styled(text.clone(), style))
-                    })
-                    .collect(),
-            }
+        // 一次性快照（`/task`）：**输入一变就收起** —— 不用 Esc，也不会顶走消息流。
+        self.popovers.on_input(&self.input.text());
+        // 栈里还有东西 → 画栈顶；空了才退回补全候选。
+        if let Some(lines) = self.popovers.lines(self.width as usize, &self.palette) {
+            lines
         } else if self.palette_hidden {
             Vec::new()
         } else {
-            popover::panel_lines(
+            popover::list_lines(
                 &matches,
                 self.palette_index,
                 &self.palette,
@@ -3328,9 +3203,9 @@ impl App {
 
     /// 面板的**补充行**：`/help` 脚注 / 出站队列 / 文件补全的降级说明（优先级依次降低，
     /// 所以后两条只在面板还空着时才顶上去）。
-    fn panel_fill(&mut self, panel: &mut Vec<ratatui::text::Line<'static>>) {
+    fn popover_fill(&mut self, panel: &mut Vec<ratatui::text::Line<'static>>) {
         // `/help` 的脚注：非 `/` 的入口（`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）
-        if self.help_panel && self.asks.is_empty() && !self.palette_hidden && !panel.is_empty() {
+        if self.help_panel && !self.popovers.asking() && !self.palette_hidden && !panel.is_empty() {
             panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
                 commands::HELP_FOOTER,
                 self.palette.style_faint(),
@@ -3342,13 +3217,13 @@ impl App {
         // **出站队列**（agent tab 里递出去、还没被它读到的话）：面板空着时占这块。
         // 优先级最低 —— 对话补全 / `@` 文件 / `/task` 面板 / 对话框都比它紧急。
         if panel.is_empty()
-            && self.asks.is_empty()
+            && !self.popovers.asking()
             && let Some(key) = self.tabs.active_key()
         {
             *panel = self.outbox_lines(key);
         }
         // 文件补全的降级说明：只在 `@` 面板开着时补一行
-        if self.asks.is_empty()
+        if !self.popovers.asking()
             && !self.palette_hidden
             && let Some(footer) = self.file_panel_footer()
         {
@@ -3398,7 +3273,7 @@ impl App {
 
     /// 输入框 + 插入符。
     fn render_input(&mut self, frame: &mut Frame, area: Rect) {
-        let asking = !self.asks.is_empty();
+        let asking = self.popovers.asking();
         // 视图不自造 placeholder（= `None`）：**与主界面保持一致**（`status::hint_text` 那句）。
         self.input.set_placeholder(
             &if asking {
@@ -3897,14 +3772,21 @@ mod tests {
         let mut app = test_app();
         app.input.set_text("/task");
         let lines: Vec<(String, u8)> = (0..60).map(|i| (format!("row-{i}"), 0)).collect();
-        app.info_panel = Some(("/task".to_string(), PanelBody::Lines(lines)));
+        app.popovers.show_info(popover::InfoState {
+            for_input: "/task".to_string(),
+            body: popover::Body::Lines(lines),
+            is_tasks: false,
+            foot: None,
+            md: Default::default(),
+            scroll: 0,
+        });
 
         let text = app.render_to_string(40, 20);
         // 面板封顶：没占满整屏，正文仍至少有 MIN_BODY 行
         assert!(
-            app.panel_area.height < 20,
+            app.popover_area.height < 20,
             "面板不该吃掉整屏：{}",
-            app.panel_area.height
+            app.popover_area.height
         );
         assert!(app.body.height >= 3, "正文被挤没了：{}", app.body.height);
         // 第一屏只看得到开头 + “下面还有”的提示
@@ -3918,10 +3800,10 @@ mod tests {
         assert!(!text.contains("row-0\n"), "翻下去之后头部该滚走：{text}");
         assert!(text.contains("上面还有"), "该提示上面还有：{text}");
 
-        // 面板收起后滚动位置复位（下次开面板从头看）
+        // 面板收起后滚动位置归零（下次开面板从头看）
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.info_panel.is_none());
-        assert_eq!(app.panel_scroll, 0, "收起面板该把滚动位置归零");
+        assert!(app.popovers.is_empty());
+        assert_eq!(app.popovers.scroll(), 0, "收起面板该把滚动位置归零");
     }
 
     /// 建 App + 事件接收端（需要等后台任务（回合 / `!cmd`）回传事件时用）。
@@ -4132,7 +4014,7 @@ mod tests {
                 .unwrap(),
             crate::ui::Answer::Value("no".to_string())
         );
-        assert!(app.asks.is_empty(), "答完就该出队");
+        assert!(!app.popovers.asking(), "答完就该出队");
     }
 
     /// 两个工具同时问（`parallel_tools` 默认开）：**排队**，答完一个弹下一个 ——
@@ -4142,7 +4024,7 @@ mod tests {
         let mut app = test_app();
         let first = push_ask(&mut app, "第一个", &[("a", "甲")], false);
         let second = push_ask(&mut app, "第二个", &[("b", "乙")], false);
-        assert_eq!(app.asks.len(), 2, "两个都该在队列里，不能被拒");
+        assert_eq!(app.popovers.ask_len(), 2, "两个都该在队列里，不能被拒");
 
         // 队首是第一个；标题带 `(1/2)` 让用户知道后面还有
         let flat = squash(&app.render_to_string(80, 24));
@@ -4155,7 +4037,7 @@ mod tests {
                 .unwrap(),
             crate::ui::Answer::Value("a".to_string())
         );
-        assert_eq!(app.asks.len(), 1, "答完第一个，第二个顶上来");
+        assert_eq!(app.popovers.ask_len(), 1, "答完第一个，第二个顶上来");
         assert!(squash(&app.render_to_string(80, 24)).contains("第二个"));
 
         app.on_key(key(KeyCode::Enter));
@@ -4165,7 +4047,7 @@ mod tests {
                 .unwrap(),
             crate::ui::Answer::Value("b".to_string())
         );
-        assert!(app.asks.is_empty());
+        assert!(!app.popovers.asking());
     }
 
     /// `Esc` **只取消当前那一个**，不是全部（想全推掉就继续按）。
@@ -4182,7 +4064,7 @@ mod tests {
                 .unwrap(),
             crate::ui::Answer::Cancelled
         );
-        assert_eq!(app.asks.len(), 1, "第二个还在等");
+        assert_eq!(app.popovers.ask_len(), 1, "第二个还在等");
         // 第二个没被连带取消（`try_recv` 该是空的）
         assert!(second.try_recv().is_err());
     }
@@ -4195,7 +4077,7 @@ mod tests {
         let second = push_ask(&mut app, "二", &[("b", "乙")], false);
 
         app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(app.asks.is_empty(), "全部撤掉");
+        assert!(!app.popovers.asking(), "全部撤掉");
         assert!(!app.should_quit, "第一下 Ctrl+C 不退出（还有问题挂着时）");
         for rx in [first, second] {
             assert_eq!(
@@ -5990,9 +5872,16 @@ mod tests {
 
         // 面板不一样：它在屏幕上，用户看得见自己收起了一个面板 —— 仍旧先收面板
         app.activity = Activity::Idle;
-        app.info_panel = Some(("/task".to_string(), PanelBody::Lines(Vec::new())));
+        app.popovers.show_info(popover::InfoState {
+            for_input: "/task".to_string(),
+            body: popover::Body::Lines(Vec::new()),
+            is_tasks: false,
+            foot: None,
+            md: Default::default(),
+            scroll: 0,
+        });
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.info_panel.is_none(), "第一下只收面板");
+        assert!(app.popovers.is_empty(), "第一下只收面板");
         assert!(app.activity == Activity::Idle, "这一下不该顺带停回合");
     }
 
@@ -6009,27 +5898,22 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// 面板内容摊平成一行行文本（断言用；两种 body 统一成字符串）。
-    fn panel_text(app: &App) -> String {
-        let (_, body) = app.info_panel.as_ref().expect("面板该开着");
-        match body {
-            PanelBody::Lines(lines) => lines
-                .iter()
-                .map(|(t, _)| t.clone())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            PanelBody::Rendered(text) => text
-                .lines
-                .iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.to_string())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
+    /// 栈顶内容摊平成一行行文本（断言用；两种 body 统一成字符串）。
+    fn popover_text(app: &mut App) -> String {
+        let width = app.width as usize;
+        let palette = app.palette;
+        app.popovers
+            .lines(width, &palette)
+            .unwrap_or_default()
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// `/task` 走**面板**（不进消息流，也不拿会话锁）；带 id 看单个。
@@ -6038,26 +5922,30 @@ mod tests {
         let mut app = durable_app();
         let before = app.transcript.cells.len();
         app.command("task");
-        let (for_input, _) = app.info_panel.as_ref().expect("面板该开着");
+        let for_input = app
+            .popovers
+            .info()
+            .map(|i| i.for_input.clone())
+            .expect("面板该开着");
         // 执行命令时输入框已经被清空了 —— 记的该是「触发那一刻」的内容
-        assert_eq!(*for_input, app.input.text());
-        assert!(!panel_text(&app).trim().is_empty());
+        assert_eq!(for_input, app.input.text());
+        assert!(!popover_text(&mut app).trim().is_empty());
         assert_eq!(app.transcript.cells.len(), before, "面板不进消息流");
 
         // `/info <id>`：找不到就给一句人话，不 panic（`/task` 现在只管创建）
         app.command("info t-nope");
         assert!(
-            panel_text(&app).contains("没有这个 agent"),
+            popover_text(&mut app).contains("没有这个 agent"),
             "{}",
-            panel_text(&app)
+            popover_text(&mut app)
         );
 
         // 输入一变就收起（由 draw 负责；这里直接验证判定条件）
         app.input.set_text("/task x");
         let stale = app
-            .info_panel
-            .as_ref()
-            .is_some_and(|(for_input, _)| *for_input != app.input.text());
+            .popovers
+            .info()
+            .is_some_and(|i| i.for_input != app.input.text());
         assert!(stale, "输入变了 → 面板该被判定为过期");
     }
 
@@ -6092,7 +5980,7 @@ mod tests {
         }
 
         app.command("task");
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("t-live"), "在跑的该出现：{text}");
         assert!(
             !text.contains("t-done"),
@@ -6100,7 +5988,7 @@ mod tests {
         );
 
         app.command("task all");
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("t-done") && text.contains("t-live"), "{text}");
 
         drop(leases);
@@ -6116,20 +6004,23 @@ mod tests {
         let mut app = durable_app();
         app.command("task");
         assert!(
-            matches!(app.info_panel, Some((_, PanelBody::Lines(_)))),
+            matches!(app.popovers.info_body(), Some(popover::Body::Lines(_))),
             "第一次按下该先给代码兜底"
         );
-        assert!(app.info_panel_is_tasks, "面板要记着“我是任务列表”");
+        assert!(
+            app.popovers.info().is_some_and(|i| i.is_tasks),
+            "面板要记着“我是任务列表”"
+        );
 
         app.apply_task_view(
             Some("| id | state |\n| --- | --- |\n| t-x | running |".into()),
             None,
         );
         assert!(
-            matches!(app.info_panel, Some((_, PanelBody::Rendered(_)))),
+            matches!(app.popovers.info_body(), Some(popover::Body::Markdown(_))),
             "结果到了就该换成渲染后的表"
         );
-        assert!(panel_text(&app).contains("t-x"));
+        assert!(popover_text(&mut app).contains("t-x"));
         assert!(!app.task_view.inflight);
     }
 
@@ -6142,7 +6033,10 @@ mod tests {
         app.task_view.md = Some("| id | state |\n| --- | --- |\n| t-1 | running |".into());
         app.task_view.at = Some(Instant::now());
         app.command("task");
-        assert!(matches!(app.info_panel, Some((_, PanelBody::Rendered(_)))));
+        assert!(matches!(
+            app.popovers.info_body(),
+            Some(popover::Body::Markdown(_))
+        ));
 
         // 新结果到了 → 内容换掉
         app.task_view.inflight = true;
@@ -6150,10 +6044,49 @@ mod tests {
             Some("| id | state |\n| --- | --- |\n| t-2 | running |".into()),
             None,
         );
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("t-2"), "{text}");
         assert!(!text.contains("t-1"), "{text}");
         assert!(!app.task_view.inflight, "inflight 该被清掉");
+    }
+
+    /// **栈**：`/task` 列表被 `ui.ask` 盖住 → 答完**回来**，而且滚动位置也还在。
+    ///
+    /// 这一条钉的是「Popover 是**实例**（可叠放、各记各的 `scroll`），不是一块区域」这个模型。
+    #[test]
+    fn an_ask_covers_the_info_panel_and_reveals_it_again() {
+        let mut app = test_app();
+        let lines: Vec<(String, u8)> = (0..60).map(|i| (format!("info-{i}"), 0)).collect();
+        app.popovers.show_info(popover::InfoState {
+            for_input: app.input.text(),
+            body: popover::Body::Lines(lines),
+            is_tasks: false,
+            foot: None,
+            md: Default::default(),
+            scroll: 0,
+        });
+        // 先滚一段
+        let _ = app.render_to_string(40, 20);
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let scrolled = app.popovers.scroll();
+        assert!(scrolled > 0, "PgDn 该把面板滚下去");
+
+        // 弹一个 ask：盖住它
+        let rx = push_ask(&mut app, "问一句", &[("a", "甲")], false);
+        let flat = squash(&app.render_to_string(40, 20));
+        assert!(flat.contains("问一句"), "{flat}");
+        assert!(!flat.contains("info-0"), "ask 该盖住信息面板：{flat}");
+
+        // 答完：信息面板回来，滚动位置还是刚才那个
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .unwrap(),
+            crate::ui::Answer::Value("a".to_string())
+        );
+        let flat = squash(&app.render_to_string(40, 20));
+        assert!(flat.contains("info-"), "答完该回到信息面板：{flat}");
+        assert_eq!(app.popovers.scroll(), scrolled, "滚动位置跟着实例走");
     }
 
     /// `Esc` 能手动收掉 `/task` 的面板（第一下只收界面，不当停止键）。
@@ -6161,10 +6094,10 @@ mod tests {
     fn esc_closes_the_info_panel() {
         let mut app = test_app();
         app.command("task");
-        assert!(app.info_panel.is_some(), "面板该开着");
+        assert!(!app.popovers.is_empty(), "面板该开着");
 
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.info_panel.is_none(), "Esc 该收掉 /task 的面板");
+        assert!(app.popovers.is_empty(), "Esc 该收掉 /task 的面板");
         assert!(!app.busy, "空闲时 Esc 不该开始/停止回合");
         // 消息流里不该多出“当前没有正在跑的回合”那句（Esc 被面板吃掉了）
         assert!(
@@ -6185,7 +6118,7 @@ mod tests {
         app.input.set_text("/task");
         app.submit();
         assert!(
-            app.info_panel.is_some(),
+            !app.popovers.is_empty(),
             "`/task` 不拿会话锁，回合进行中该能用（监控恰恰那时最需要）"
         );
 
@@ -6479,17 +6412,17 @@ mod tests {
 
         // `/info main`：主会话进面板
         app.command("info main");
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("main") && text.contains("chat"), "{text}");
 
         // `/info a1`：那条 agent（mode=resident）
         app.command("info a1");
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("a1") && text.contains("resident"), "{text}");
 
         // `/info *`：列表形态
         app.command("info *");
-        let text = panel_text(&app);
+        let text = popover_text(&mut app);
         assert!(text.contains("a1") && text.contains("a2"), "{text}");
 
         // `/exit main`：拒绝，并且**不**退出 pie
