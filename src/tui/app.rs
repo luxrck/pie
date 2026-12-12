@@ -190,6 +190,9 @@ pub struct App {
     caret: Option<(u16, u16)>,
     /// 左键正在拖哪个「文本面」（按下的那一刻定下，拖动中不变）
     drag: Option<Surface>,
+    /// 左键**按下的位置**（`column, row`）：松开时与它比一下，就知道这是“点了一下”
+    /// 还是“拖了一段”。点 = 切换展开（或什么都不做），拖 = 选区复制。
+    press: Option<(u16, u16)>,
     /// 右下的临时提示（复制完弹一条，`TOAST_TTL` 后自消）
     toast: Option<Toast>,
     /// 系统剪贴板写入句柄（**长活**：见 `clipboard::Copier`——写完就 drop 会把屏幕砸花）
@@ -424,6 +427,7 @@ impl App {
             width: 80,
             caret: None,
             drag: None,
+            press: None,
             toast: None,
             copier: clipboard::Copier::with_mode(clipboard_mode),
             frame: 0,
@@ -643,6 +647,7 @@ impl App {
             // 没按在任何一个面上（底栏 / 空白）就不起选区
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
+                self.press = Some((mouse.column, mouse.row));
                 match self.surface_at(mouse.column, mouse.row) {
                     Some(Surface::Input) => {
                         self.transcript.selection = None;
@@ -684,12 +689,44 @@ impl App {
                 None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
+                let moved = self.press.is_some_and(|p| p != (mouse.column, mouse.row));
+                self.press = None;
                 if let Some(target) = self.drag.take() {
-                    self.finish_drag(target);
+                    if moved {
+                        self.finish_drag(target);
+                    } else {
+                        self.click(target, mouse);
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    /// 左键**没拖动就松开** = 点了一下。
+    ///
+    /// 两件事：
+    /// 1. **不再复制**：以前裸点一下会留下一个 `(r,c)-(r,c)` 的选区，松手时被当“选中 1 个字符”
+    ///    复制走（还弹一条 toast）—— 那是误操作。
+    /// 2. 在消息流上点到一条**可展开的** cell（带正文的工具行）就展开/收起，并且把那一行
+    ///    钉在屏幕原位（展开会在它下面插行，不调 `scroll` 的话视线会跳）。
+    fn click(&mut self, target: Surface, mouse: MouseEvent) {
+        if target != Surface::Log {
+            // 输入框：点一下 = 放光标/收起选区（现有语义不变）
+            if target == Surface::Input {
+                self.input.take_selection();
+            }
+            return;
+        }
+        // 消息流：先收掉那个假的 1 字符选区
+        self.body_mut().selection = None;
+        let area = self.body().body;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let line = mouse.row.saturating_sub(area.y).min(area.height - 1);
+        let (width, lean, palette) = (area.width, self.lean, self.palette);
+        self.body_mut().toggle_at(line, &palette, width, lean);
     }
 
     /// 把 `rx` 里**已经积压**的回合事件一次性消化进状态，返回吃了几个。
@@ -977,6 +1014,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: false,
+            expanded: false,
         });
     }
 
@@ -1809,6 +1847,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: true,
+            expanded: false,
         });
         self.busy = true;
         self.snapshot.busy = true;
@@ -1853,6 +1892,7 @@ impl App {
             status: Status::Running,
             body: None,
             manual: true,
+            expanded: false,
         });
         self.busy = true;
         self.snapshot.busy = true;
@@ -4081,6 +4121,7 @@ mod tests {
             status: Status::Ok,
             body: Some("fn main() {}".into()),
             manual: false,
+            expanded: false,
         });
         let flat = squash(&app.render_to_string(80, 24));
         assert!(flat.contains("✓read(a.rs)"), "{flat}");
@@ -4411,6 +4452,7 @@ mod tests {
             status: Status::Ok,
             body: Some("/tmp".into()),
             manual: false,
+            expanded: false,
         });
         app.transcript.cells.push(Cell::Notice("粘贴成功".into()));
 
@@ -5060,6 +5102,139 @@ mod tests {
         );
     }
 
+    /// 点一下**带正文的工具行** = 展开/收起（`lean` 模式下成功工具的正文平时是收起的）。
+    ///
+    /// 顺手钉住一个旧 bug：以前 `Down` 就建 `(r,c)-(r,c)` 的选区，`Up` 时被当成“选中 1 个字符”
+    /// 复制走——裸点一下消息流会复制一个字并弹 toast。现在点击不选、不复制，只展开。
+    #[test]
+    fn clicking_a_tool_row_expands_its_body() {
+        let mut app = test_app();
+        assert!(app.lean, "默认简洁模式：成功的工具正文是收起的");
+        app.transcript.cells.push(Cell::Tool {
+            name: "bash".into(),
+            summary: "ls".into(),
+            status: Status::Ok,
+            body: Some("a.rs\nb.rs".into()),
+            manual: false,
+            expanded: false,
+        });
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(!flat.contains("a.rs"), "默认收起：{flat}");
+        let (x, y) = (app.body.x + 2, app.body.y);
+
+        // 点一下（按下 + 原地松开）→ 展开
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(
+            flat.contains("a.rs") && flat.contains("b.rs"),
+            "点开看正文：{flat}"
+        );
+        assert!(app.transcript.selection.is_none(), "点一下不是选中");
+        assert!(app.toast.is_none(), "点一下不该弹复制提示");
+
+        // 再点一次 → 收起
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(!flat.contains("a.rs"), "再点该收起：{flat}");
+    }
+
+    /// 展开**上方**的工具行时，正在看的那一行不许被推走（视线钉在原位）。
+    ///
+    /// `top` 是从文档顶部算的：不补 `scroll` 的话，在它前面插 10 行会把屏幕内容整体顶下去。
+    #[test]
+    fn expanding_a_row_above_keeps_the_clicked_row_in_place() {
+        let mut app = test_app();
+        for i in 0..8 {
+            app.transcript.cells.push(Cell::Tool {
+                name: "bash".into(),
+                summary: format!("c{i}"),
+                status: Status::Ok,
+                body: Some(
+                    (0..10)
+                        .map(|k| format!("out-{i}-{k}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                manual: false,
+                expanded: false,
+            });
+        }
+        app.render_to_string(60, 10);
+        app.body_mut().scroll(4); // 往上滚几行，让点击的那条不在屏幕最顶
+        let before = app.render_to_string(60, 10);
+        let row_of = |screen: &str, needle: &str| -> u16 {
+            screen
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("屏幕上找不到 {needle}：\n{screen}")) as u16
+        };
+        let y = row_of(&before, "c5");
+
+        // 点「c5」那一行：展开后它还该在**同一个屏幕行**
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            app.body.x + 2,
+            y,
+        ));
+        app.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            app.body.x + 2,
+            y,
+        ));
+        let after = app.render_to_string(60, 10);
+        assert!(squash(&after).contains("out-5-0"), "该展开：{after}");
+        assert_eq!(row_of(&after, "c5"), y, "被点的那一行该钉在原地：\n{after}");
+    }
+
+    /// 贴底时点开**最后一条**：还贴底——新展开的行就在眼前，不用再往下滚。
+    ///
+    /// （反向的选择是“把这行钉在原位”，那样新内容就沉到屏幕下面了，跟看着最新的习惯相反。）
+    #[test]
+    fn expanding_at_the_bottom_keeps_following() {
+        let mut app = test_app();
+        for i in 0..8 {
+            app.transcript.cells.push(Cell::Tool {
+                name: "bash".into(),
+                summary: format!("c{i}"),
+                status: Status::Ok,
+                body: Some(
+                    (0..10)
+                        .map(|k| format!("out-{i}-{k}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                manual: false,
+                expanded: false,
+            });
+        }
+        let before = app.render_to_string(60, 10);
+        assert_eq!(app.body().scroll_value(), 0, "本来就在底部");
+        let y = before
+            .lines()
+            .position(|l| l.contains("c7"))
+            .expect("末尾那条该在屏幕上") as u16;
+
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            app.body.x + 2,
+            y,
+        ));
+        app.on_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            app.body.x + 2,
+            y,
+        ));
+        let after = app.render_to_string(60, 10);
+        assert_eq!(app.body().scroll_value(), 0, "贴底的习惯不能因为展开就断掉");
+        // 贴底 = 看到的是正文的**末尾**（展开的 10 行里最后那几行）
+        assert!(
+            squash(&after).contains("out-7-9"),
+            "刚展开的内容该看得见：{after}"
+        );
+    }
+
     #[test]
     fn drag_target_is_fixed_when_the_mouse_goes_down() {
         let mut app = test_app();
@@ -5598,6 +5773,7 @@ mod tests {
             status: Status::Fail,
             body: Some(long_body),
             manual: false,
+            expanded: false,
         });
         let screen = app.render_to_string(80, 60);
         let flat = squash(&screen);

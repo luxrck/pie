@@ -62,6 +62,10 @@ pub enum Cell {
         body: Option<String>,
         /// 手动 `!cmd`（用户自己执行的）：**不吃简洁模式**——输出本身就是要看的东西
         manual: bool,
+        /// 用户**点开了**这一行（逐条展开，与全局的 `lean` 无关）。
+        ///
+        /// 不进会话文件：它是**视图状态**，`-r` 回放后回到收起（正文本身在，再点一下就开）。
+        expanded: bool,
     },
     /// 系统提示（回合中不可用的命令、粘贴结果…）
     Notice(String),
@@ -139,6 +143,17 @@ impl Cell {
             {
                 *status = Status::Cancelled;
             }
+        }
+    }
+
+    /// 切换展开状态；不可展开的不动，返回 `false`。
+    pub fn toggle_expand(&mut self) -> bool {
+        match self {
+            Cell::Tool { expanded, body, .. } if body.is_some() => {
+                *expanded = !*expanded;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -221,6 +236,7 @@ impl Cell {
                             status: Status::Running,
                             body: None,
                             manual: false,
+                            expanded: false,
                         });
                     }
                 }
@@ -250,6 +266,7 @@ impl Cell {
                             status,
                             body,
                             manual: false,
+                            expanded: false,
                         }),
                     }
                 }
@@ -428,6 +445,7 @@ impl CellBlock {
                 status,
                 body,
                 manual,
+                expanded,
             } => {
                 let (mark, color) = palette.mark(*status);
                 self.push_line(
@@ -441,9 +459,13 @@ impl CellBlock {
                     None,
                 );
                 if let Some(body) = body {
-                    // 简洁模式：成功的工具结果只留一行（正文丢弃）；失败/取消、以及手动 `!cmd`
-                    // （用户主动执行）才展示。
-                    if *manual || !lean || *status != Status::Ok {
+                    // 啥时候展开正文：
+                    //   - 用户**点开了这一条**（`expanded`，逐条状态）；
+                    //   - 手动 `!cmd`（用户主动执行，输出就是要看的东西）；
+                    //   - 非简洁模式（`[tui] lean = false`，盒子式全展开）；
+                    //   - 失败 / 取消 / **还在跑**（流式输出正往这里追加）。
+                    // 剩余情形（简洁模式下的成功行）收成一行。
+                    if *manual || *expanded || !lean || *status != Status::Ok {
                         let total = body.lines().count();
                         for line in body.lines().take(TOOL_BODY_LINES) {
                             // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）
@@ -619,6 +641,26 @@ impl Pane {
         self.blocks.iter().flat_map(|b| b.rows.iter())
     }
 
+    /// 第 `idx` 条 cell 占了几条显示行（鼠标点击 / 反查行号用）。
+    pub fn rows_of(&self, idx: usize) -> usize {
+        self.blocks.get(idx).map_or(0, |b| b.rows.len())
+    }
+
+    /// 显示行（绝对行号）落在**哪一条 cell** 里。
+    ///
+    /// 鼠标点击靠它反查“点到了哪一行”——与 `total()` / `slice_text` 同一套累加口径，
+    /// 所以三处的行号永远说同一样东西。超出范围→ `None`。
+    pub fn cell_index_at(&self, line: usize) -> Option<usize> {
+        let mut base = 0usize;
+        for (i, block) in self.blocks.iter().enumerate() {
+            base += block.rows.len();
+            if line < base {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// 重排消息流（`width` = 消息流文本区的宽度）。
     ///
     /// **增量**：`(宽度, 简洁模式, 配色)` 没变、且某条 cell 的指纹没变，那一条的显示行整份复用
@@ -739,9 +781,10 @@ fn cell_key(cell: &Cell) -> u64 {
             status,
             body,
             manual,
+            expanded,
             ..
         } => {
-            (summary.len(), *status, *manual).hash(&mut h);
+            (summary.len(), *status, *manual, *expanded).hash(&mut h);
             body.as_ref().map_or(0, String::len).hash(&mut h);
         }
     }
@@ -1396,6 +1439,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("/tmp\n".into()),
                 manual: false,
+                expanded: false,
             },
         ];
         // 末尾是 Tool → 新建一条助手格；紧接着再来一条则**就地追加**到同一格
@@ -1422,6 +1466,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("fn main() {}".into()),
                 manual: false,
+                expanded: false,
             },
             Cell::Tool {
                 name: "bash".into(),
@@ -1429,6 +1474,7 @@ mod tests {
                 status: Status::Fail,
                 body: Some("[exit=1]\n\nboom".into()),
                 manual: false,
+                expanded: false,
             },
             // 手动 `!cmd`：成功也带正文
             Cell::Tool {
@@ -1437,6 +1483,7 @@ mod tests {
                 status: Status::Ok,
                 body: Some("[exit=0]\n\n/tmp".into()),
                 manual: true,
+                expanded: false,
             },
         ];
         let pane = rendered(&cells, &palette, 80, true);
@@ -1460,6 +1507,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: true,
+            expanded: false,
         }];
         Cell::finish_tool_with_meta(&mut cells, "bash", Status::Fail, "exit=1");
         match &cells[0] {
@@ -1496,6 +1544,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: false,
+            expanded: false,
         }];
         Cell::finish_tool(&mut cells, "bash", Status::Fail, "[exit=1]\n\nboom");
         match &cells[0] {
@@ -1520,6 +1569,7 @@ mod tests {
                 status: Status::Running,
                 body: None,
                 manual: false,
+                expanded: false,
             },
             Cell::Tool {
                 name: "read".into(),
@@ -1527,6 +1577,7 @@ mod tests {
                 status: Status::Ok,
                 body: None,
                 manual: false,
+                expanded: false,
             },
         ];
         Cell::cancel_running(&mut cells);
@@ -1701,6 +1752,7 @@ mod tests {
             status: Status::Running,
             body: None,
             manual: false,
+            expanded: false,
         }];
         let mut pane = Pane::default();
         pane.layout(&cells, &palette, 40, false);

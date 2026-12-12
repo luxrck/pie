@@ -138,6 +138,50 @@ impl Transcript {
         self.pane.total()
     }
 
+    /// 点一下某条显示行：能展开就展开/收起。
+    ///
+    /// 返回 `true` = 这一点被吃掉了（调用方就不该再当“点击”以外的意思解）。
+    ///
+    /// 为什么点完就地重排：展开会改行数，而 `top`（顶部显示行）从**文档顶部**算 ——
+    /// 不动 `scroll` 的话，展开上面那一条会把正在看的行推走（像在 `less` 里前面插了几行）。
+    /// 所以记下“这条 cell 的首行原本在屏幕第几行”，重排后再把它算回原位。
+    pub(crate) fn toggle_at(
+        &mut self,
+        line: u16,
+        palette: &Palette,
+        width: u16,
+        lean: bool,
+    ) -> bool {
+        // 行号口径只有一个：`top`（顶部显示行）+ 屏幕内行。
+        let at = self.top as usize + line as usize;
+        let Some(idx) = self.pane.cell_index_at(at) else {
+            return false;
+        };
+        let anchor = self.first_row_of(idx).saturating_sub(self.top as usize);
+        // 本来就贴底（跟看着最新那行）→ 展开后也贴底；否则把被点那行钉在原地。
+        let was_bottom = self.scroll == 0;
+        if !self.cells.get_mut(idx).is_some_and(Cell::toggle_expand) {
+            return false;
+        }
+        self.pane.layout(&self.cells, palette, width, lean);
+        // 点一下不是选中（否则会留下一个 1 字符的选区，松开时被当成复制）
+        self.selection = None;
+        if was_bottom {
+            self.scroll = 0;
+        } else if self.body.height > 0 {
+            let height = self.body.height as usize;
+            let bottom = self.total().saturating_sub(height);
+            let new_top = self.first_row_of(idx).saturating_sub(anchor).min(bottom);
+            self.scroll = (bottom - new_top).min(u16::MAX as usize) as u16;
+        }
+        true
+    }
+
+    /// 第 `idx` 条 cell 的首行在**整份文档**里的绝对行号（与 `Pane::cell_index_at` 同一口径）。
+    fn first_row_of(&self, idx: usize) -> usize {
+        (0..idx).map(|i| self.pane.rows_of(i)).sum()
+    }
+
     /// 往上最多能滚多少行（贴底 = 0）：总显示行数 - 可见高度。
     pub(crate) fn max_scroll(&self) -> u16 {
         self.total()
