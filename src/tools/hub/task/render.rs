@@ -315,7 +315,10 @@ pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize, usize) {
 }
 
 /// 同上，单个 task 的详情（任务描述 + 轨迹尾巴）；找不到 → `None`。
-pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String> {
+///
+/// `show_usage`：结束的 task 末尾要不要那行 `usage: N calls`。工具回执要它（模型据此判断花了多少），
+/// TUI 的 `/info` 不要 —— 它上面已经有一行「用量 in X · N calls · 模型 Y」了，再来一行 1 开始重复。
+pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str, show_usage: bool) -> Option<String> {
     let live = {
         let map = tasks.map.lock_ok();
         map.get(id).map(|h| {
@@ -341,17 +344,16 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
             dir.display()
         );
         if !what.trim().is_empty() {
-            out.push_str(&format!("任务：{}\n", one_liner(&what, 200)));
+            out.push_str(&format!("任务：\n{}\n", task_text(&what, &dir)));
         }
         // **已经结束的补结果**：“这个 task 怎么样了”问的就是那个答复，
         // 只给一行轨迹尾巴不够（`wait` 能给，`status` 也应能给 —— 同一份快照，不同的保证）。
         match &state {
             State::Done { answer, usage } => {
-                out.push_str(&format!(
-                    "\n结果：\n\n{}\n\nusage: {}",
-                    clip_block(answer, &dir),
-                    usage_line(usage)
-                ));
+                out.push_str(&format!("\n结果：\n\n{}", clip_block(answer, &dir)));
+                if show_usage {
+                    out.push_str(&format!("\n\nusage: {}", usage_line(usage)));
+                }
             }
             State::Failed { reason } => out.push_str(&format!("\n失败：{reason}")),
             State::Queued => out.push_str("\n排队中：还没起（没有目录、没花过 token）"),
@@ -368,18 +370,28 @@ pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String>
         f.session_dir.display()
     );
     if !f.what.trim().is_empty() {
-        out.push_str(&format!("任务：{}\n", one_liner(&f.what, 200)));
+        out.push_str(&format!("任务：\n{}\n", task_text(&f.what, &f.session_dir)));
     }
     // 同上：磁盘路径下“结束”就看轨迹最后一条 assistant（那就是它的最终答复）
     match (f.alive(), result_of(&f.session_dir)) {
-        (false, Some((answer, usage))) => out.push_str(&format!(
-            "\n结果：\n\n{}\n\nusage: {}",
-            clip_block(&answer, &f.session_dir),
-            usage_line(&usage)
-        )),
+        (false, Some((answer, usage))) => {
+            out.push_str(&format!(
+                "\n结果：\n\n{}",
+                clip_block(&answer, &f.session_dir)
+            ));
+            if show_usage {
+                out.push_str(&format!("\n\nusage: {}", usage_line(&usage)));
+            }
+        }
         _ => out.push_str(&progress_of(&f.session_dir)),
     }
     Some(out)
+}
+
+/// 任务描述：**不压成一行**（多行任务照原样），只缩进 —— 压扁会丢结构（步骤列表看不出是列表）。
+/// 超长仍走 [`clip_block`]（任务描述原文就在 `custom{runtime}` 里，指路指向同一个会话文件）。
+fn task_text(what: &str, dir: &Path) -> String {
+    indent(&clip_block(what.trim(), dir), "  ")
 }
 
 /// 一行池子快照：`池子：3/8 在跑 · 2 排队 · 共 7 条`。
@@ -520,4 +532,12 @@ pub(crate) fn clip(text: &str) -> String {
     let mut out: String = text.chars().take(MAX).collect();
     out.push('…');
     out
+}
+
+/// 多行文本统一缩进（跟在 `任务：` / `最近：` / `说：` 后面时看得出属于哪一段）。
+pub(crate) fn indent(text: &str, pad: &str) -> String {
+    text.lines()
+        .map(|l| format!("{pad}{l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

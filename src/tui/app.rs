@@ -2241,12 +2241,16 @@ impl App {
             {
                 lines.push((format!("  出站  {n} 条待它读到"), 1));
             }
-            // task 的详情复用工具那一份（状态 / 耗时 / 任务 / 答复 / usage）
+            // task 的详情复用工具那一份（状态 / 耗时 / 任务 / 进度 / 答复）；
+            // **不要 usage**：上面已经有一行「用量  in X · N calls · 模型 Y」了，再来一行 1
+            // 只是重复。首行（`id  state  time  mode  → dir`）也跳过 —— 本面板上面已经拼过了。
             if !r.is_main {
                 let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
                 let children = self.task_children.clone();
-                if let Some(text) = crate::tools::hub::task::detail(&tasks, &children, &r.short) {
+                if let Some(text) =
+                    crate::tools::hub::task::detail(&tasks, &children, &r.short, false)
+                {
                     for line in text.lines().skip(1) {
                         lines.push((line.to_string(), 0));
                     }

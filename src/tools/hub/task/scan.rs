@@ -196,19 +196,30 @@ pub(crate) fn usage_line(usage: &Value) -> String {
         .unwrap_or_else(|| usage.to_string())
 }
 
-/// 从 `<会话目录>/session.jsonl` 里读“最近在干什么”：最后一条 assistant 的工具调用 + 它说的话。
+/// 从 `<会话目录>/session.jsonl` 里读“跑到哪了”：累计工具调用数、最后一次活动距今多久、
+/// 最近那条工具调用（**参数全文**）、以及它最后说的那句话（**全文**）。
 ///
 /// 这是**被动观测**（读它的轨迹），所以不需要子 agent 配合、也不会打扰它。
 /// 想让 task **主动上报**更结构化的进度（阶段 / 计数），让它自己调 `board put status.<id> …`
 /// —— 那需要 spawn 时把 `board` 放进 `--tools`。
+///
+/// “距今”取的是**会话文件的 mtime**：那是最后一条记录写进来的时刻，正是“最后一次活动”。
+/// 不解析 entry 里的 `timestamp`（本地时间字符串，反解还得猜时区，容易错）。
+/// 这也是“卡没卡住”的判据 —— 光看“调了哪个工具”区分不了“在跑长命令”和“卡死”。
 pub(crate) fn progress_of(dir: &Path) -> String {
     let file = dir.join(crate::entry::FILE);
     let Ok(text) = std::fs::read_to_string(&file) else {
         return "（还没有轨迹：会话文件尚未写出）".to_string();
     };
-    let mut tool: Option<String> = None;
+    let mut calls = 0usize;
+    // `(工具名, 原始 JSON 参数)` —— 参数**不在这里截**，交给调用方决定要多长。
+    let mut tool: Option<(String, String)> = None;
     let mut said: Option<String> = None;
-    for line in text.lines().rev().take(400) {
+    for line in text.lines().rev() {
+        // 便宜的预筛：tool 结果行可能占大半体积，`from_str` 不必为它们花时间。
+        if !line.contains("\"role\":\"assistant\"") {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -221,48 +232,51 @@ pub(crate) fn progress_of(dir: &Path) -> String {
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
-        if tool.is_none()
-            && let Some(call) = msg
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-        {
-            let name = call
-                .pointer("/function/name")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let args = call
-                .pointer("/function/arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            tool = Some(format!("{name}({})", clip(args)));
+        if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
+            calls += arr.len();
+            if tool.is_none()
+                && let Some(call) = arr.first()
+            {
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let args = call
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                tool = Some((name.to_string(), args.to_string()));
+            }
         }
         if said.is_none()
             && let Some(t) = msg.get("content").and_then(Value::as_str)
             && !t.trim().is_empty()
         {
-            said = Some(clip(t));
-        }
-        if tool.is_some() && said.is_some() {
-            break;
+            said = Some(t.to_string());
         }
     }
-    match (tool, said) {
-        (None, None) => "（轨迹里还没有 assistant 消息）".to_string(),
-        (tool, said) => {
-            let mut out = String::from("最近：");
-            if let Some(t) = &tool {
-                out.push_str(&format!("调了 {t}"));
-            }
-            if let Some(s) = &said {
-                if tool.is_some() {
-                    out.push('；');
-                }
-                out.push_str(&format!("说「{s}」"));
-            }
-            out
-        }
+
+    if calls == 0 && tool.is_none() && said.is_none() {
+        return "（轨迹里还没有 assistant 消息）".to_string();
     }
+
+    // 头一行：累计 + 停滞判据（两个数字都是单调的，好看出“在推进还是卡住了”）
+    let mut out = format!("进度：已调 {calls} 次工具");
+    if let Some(m) = mtime_ms(&file) {
+        let now = crate::config::now().as_millis() as u64;
+        out.push_str(&format!(
+            " · 最近活动 {} 前",
+            fmt_secs(now.saturating_sub(m) / 1000)
+        ));
+    }
+    if let Some((name, args)) = tool {
+        out.push_str(&format!("\n最近：调了 {name}\n"));
+        out.push_str(&indent(&clip_block(&args, dir), "  "));
+    }
+    if let Some(s) = said {
+        out.push_str(&format!("\n说：\n{}", indent(&clip_block(&s, dir), "  ")));
+    }
+    out
 }
 
 /// 一条 task「到哪一步了」：结束与否 + 常驻 agent 的最新回答（entry id）。

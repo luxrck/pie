@@ -31,7 +31,7 @@ pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
 
 /// `status`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
 pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
-    match detail(tasks, children, id) {
+    match detail(tasks, children, id, true) {
         Some(text) => Ok(ToolOutput::text(text)),
         None => Ok(ToolOutput::failure(format!("没有这个 task: {id}"))),
     }
@@ -382,7 +382,8 @@ async fn wait_all(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path
                 continue;
             };
             if m.done || !m.last.is_empty() {
-                let body = detail(tasks, children, id).unwrap_or_else(|| format!("{id} 结束了"));
+                let body =
+                    detail(tasks, children, id, true).unwrap_or_else(|| format!("{id} 结束了"));
                 finished.push((id.clone(), body));
             }
         }
@@ -624,7 +625,7 @@ async fn wait_any(secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult 
 }
 
 fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> ToolOutput {
-    let body = detail(tasks, children, id).unwrap_or_else(|| format!("{id} 结束了"));
+    let body = detail(tasks, children, id, true).unwrap_or_else(|| format!("{id} 结束了"));
     let note = note.map(|n| format!("\n（{n}）")).unwrap_or_default();
     ToolOutput::text(format!("{body}{note}\n\n{}", pool_line(tasks, children)))
 }

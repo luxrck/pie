@@ -1208,6 +1208,41 @@ async fn spawn_refuses_a_duplicate_name() {
     let _ = k.call(c).await;
 }
 
+/// `detail` 的两处“不丢信息”：任务描述**多行照原样缩进**（压成一行就看不出它是列表）；
+/// `show_usage = false` 时结尾没有 `usage:` —— TUI 的 `/info` 上面已经有一行用量了。
+#[tokio::test]
+async fn detail_keeps_the_task_text_multiline_and_can_hide_usage() {
+    let dir = tmp("detail-text");
+    let pie = fake_pie(&dir, r#"echo '{"answer":"做完了","usage":{"calls":1}}'"#);
+    let c = ctx(&dir);
+    let mut t = spawn_task(&pie, "multi");
+    t.text = Some("第一步：先读文件\n第二步：再改".to_string());
+    t.call(c.clone()).await.unwrap();
+
+    let tasks: std::sync::Arc<Tasks> = c.state.get_or_init(Tasks::default);
+    let children = children_for(&c);
+    for _ in 0..200 {
+        if let Some(text) = detail(&tasks, &children, "multi", false)
+            && text.contains("结果")
+        {
+            assert!(
+                text.contains("任务：\n  第一步：先读文件\n  第二步：再改"),
+                "任务描述该按原样多行：{text}"
+            );
+            assert!(!text.contains("usage:"), "/info 不要 usage：{text}");
+            let with = detail(&tasks, &children, "multi", true).unwrap();
+            assert!(with.contains("usage: 1 calls"), "工具那一侧要保留：{with}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!(
+        "没等到结果：{:?}",
+        detail(&tasks, &children, "multi", false)
+    );
+}
+
 #[tokio::test]
 async fn spawn_wait_and_list_round_trip() {
     let dir = tmp("spawn");
@@ -1292,8 +1327,28 @@ fn progress_reads_the_last_tool_call_and_text() {
     });
     std::fs::write(dir.join(crate::entry::FILE), format!("{line}\n")).unwrap();
     let out = progress_of(&dir);
-    assert!(out.contains("bash("), "{out}");
-    assert!(out.contains("先跑测试"), "{out}");
+    // 累计计数（运行中就有，不必等 done）+ 最近一次调用的**完整参数**
+    assert!(out.contains("已调 1 次工具"), "{out}");
+    assert!(out.contains("最近活动"), "{out}");
+    assert!(out.contains("调了 bash"), "{out}");
+    assert!(out.contains("pytest -q"), "{out}");
+    // 中间产出单独成段，不是塞在“调了什么”后面
+    assert!(out.contains("说：\n  先跑测试"), "{out}");
+
+    // 多行任务描述照原样缩进（不压成一行）
+    let multi = tmp("progress-multi");
+    let first = serde_json::json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "content": "第一步完了\n接着做第二步",
+            "tool_calls": []
+        }
+    });
+    std::fs::write(multi.join(crate::entry::FILE), format!("{first}\n")).unwrap();
+    let out = progress_of(&multi);
+    assert!(out.contains("  第一步完了\n  接着做第二步"), "{out}");
+    assert!(out.contains("已调 0 次工具"), "{out}");
 
     // 没有轨迹 → 一句话说明，不报错
     let empty = tmp("progress-empty");
