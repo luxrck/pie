@@ -45,11 +45,12 @@ use crate::llm::{LlmError, Message};
 use crate::session::{Session, TurnEvent};
 
 use super::clipboard;
+use super::commands;
 use super::files;
 
 use super::input::Input;
-use super::palette;
 use super::pane::{self, Cell};
+use super::popover;
 use super::status::{self, Activity, Snapshot};
 use super::tabs::{Tab as TabView, Tabs, Transcript};
 use super::theme::{Palette, Status};
@@ -1244,12 +1245,12 @@ impl App {
         // 是**给 pie 的**，不是话 —— 先递话的话 `/info` / `/send` / `/exit` / `/tab`
         // 全被喂给子 agent，那个 tab 就再也退不出来了（连其它 TUI 命令一起哑掉）。
         if let Some(cmd) = trimmed.strip_prefix('/')
-            && palette::is_known_command(trimmed)
+            && commands::is_known_command(trimmed)
         {
             // 回合进行中：**只读命令**照常放行 —— `/task` / `/tab` 就是为这个生的（监控恰恰
             // 那时最需要，它们不拿会话锁）。其余照旧挡回去（唯一的停止入口仍是 `Esc`）。
             // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
-            if self.busy && !palette::allowed_while_busy(trimmed) {
+            if self.busy && !commands::allowed_while_busy(trimmed) {
                 self.toast("回合进行中（按 Esc 停止）", false);
                 return;
             }
@@ -1258,7 +1259,7 @@ impl App {
         }
         // 已移除的旧命令（`/stop` `/paste` `/quit`）别当消息发给模型（也别递给孩子 agent），
         // 只提一句改用什么；回合进行中仍旧先挡（一次性反馈走 toast，与其它输入同一个口径）。
-        if let Some(hint) = palette::removed_hint(trimmed) {
+        if let Some(hint) = commands::removed_hint(trimmed) {
             if self.busy {
                 self.toast("回合进行中（按 Esc 停止）", false);
             } else {
@@ -2642,7 +2643,7 @@ impl App {
 
     /// 对话框的面板（占的就是 palette 那一格：输入框上方）。
     ///
-    /// 形状（与 `palette::panel_lines` 同一套视觉）：
+    /// 形状（与 `popover::panel_lines` 同一套视觉）：
     ///
     /// ```text
     ///   computer_use 问：允许执行这条命令？
@@ -2700,7 +2701,7 @@ impl App {
                 .into_iter()
                 .map(|o| (o.label, o.description.unwrap_or_default()))
                 .collect();
-            out.extend(palette::panel_lines(
+            out.extend(popover::panel_lines(
                 &items,
                 a.index,
                 &self.palette,
@@ -2864,7 +2865,7 @@ impl App {
         // `/task` **不做补全**：旋钮（agent= / tools= / name= / mode=）与任务描述都是自己写，
         // 猜错一次反而碍事。落到下面的通用补全去。
         (
-            palette::matches(
+            commands::matches(
                 &self.input.text(),
                 &self.models,
                 &self.snapshot.model,
@@ -2984,7 +2985,7 @@ impl App {
         let index = self.palette_index.min(items.len().saturating_sub(1));
         match replace_from {
             Some(_) => !items[index].0.ends_with('/'),
-            None => !palette::is_complete_command(&self.input.text()),
+            None => !commands::is_complete_command(&self.input.text()),
         }
     }
 
@@ -3249,20 +3250,20 @@ impl App {
 
         // 状态行（模型 / 工作目录 / 上下文用量 / 活动指示）在最**下**方——像 codex / claude code
         // 那样当状态栏用：消息流从屏幕第一行开始，底部一整块 chrome（面板 + 输入框 + 状态）。
-        let [body, palette, input, status] = Layout::vertical([
+        let [body, popover, input, status] = Layout::vertical([
             Constraint::Min(MIN_BODY),
             Constraint::Length(panel_h),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .areas(area);
-        self.panel_area = palette;
+        self.panel_area = popover;
 
         let now = Instant::now();
         self.sync_tabs(now);
         self.render_body(frame, body);
         if !rows.is_empty() {
-            frame.render_widget(Paragraph::new(rows), palette);
+            frame.render_widget(Paragraph::new(rows), popover);
         }
         self.render_input(frame, input);
         self.render_status(frame, status, area.width, now);
@@ -3316,7 +3317,7 @@ impl App {
         } else if self.palette_hidden {
             Vec::new()
         } else {
-            palette::panel_lines(
+            popover::panel_lines(
                 &matches,
                 self.palette_index,
                 &self.palette,
@@ -3331,7 +3332,7 @@ impl App {
         // `/help` 的脚注：非 `/` 的入口（`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）
         if self.help_panel && self.asks.is_empty() && !self.palette_hidden && !panel.is_empty() {
             panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                palette::HELP_FOOTER,
+                commands::HELP_FOOTER,
                 self.palette.style_faint(),
             )));
         }

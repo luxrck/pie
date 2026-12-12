@@ -22,11 +22,12 @@
 pub(crate) mod agents;
 mod app;
 pub mod clipboard;
+pub mod commands;
 pub mod files;
 pub mod input;
 pub mod markdown;
-pub mod palette;
 pub mod pane;
+pub mod popover;
 pub mod status;
 pub mod tabs;
 pub mod theme;

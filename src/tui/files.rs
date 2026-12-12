@@ -1,8 +1,8 @@
 //! `@` 文件路径补全：cwd 文件索引（尊重 `.gitignore`）+ 片段匹配 + token 认读。
 //!
-//! 与 `/` 命令补全（`palette.rs`）的分工：那边候选表是**写死的**，这边是把 cwd 的文件树
-//! **扫一遍**得来的；共同点是「候选 = `(插入文本, 说明)`」且面板渲染复用
-//! `palette::panel_lines`。
+//! 与 `/` 命令补全（`commands.rs`）的分工：那边候选表是**写死的**，这边是把 cwd 的文件树
+//! **扫一遍**得来的；共同点是「候选 = `(插入文本, 说明)`」且候选列表都交给
+//! `popover::panel_lines` 去画。
 //!
 //! 三件事都在这里，各自的边界写清楚：
 //!
@@ -24,7 +24,7 @@ use ignore::WalkBuilder;
 /// 索引条数上限：cwd 万一是巨型目录（比如 `~`），截断总比把内存吃光好。
 pub const MAX_ENTRIES: usize = 20_000;
 
-/// 匹配上限。面板一次只显示一屏（`palette::MAX_SHOWN` 行），但候选是可以 ↓ 一路翻的；
+/// 匹配上限。面板一次只显示一屏（`popover::MAX_SHOWN` 行），但候选是可以 ↓ 一路翻的；
 /// 200 条足够翻、也不至于每帧白算。
 pub const MATCH_LIMIT: usize = 200;
 
@@ -580,7 +580,7 @@ mod tests {
         let dir = tmp("match");
         write(&dir, "README.md", "");
         write(&dir, "src/tui/app.rs", "");
-        write(&dir, "src/tui/palette.rs", "");
+        write(&dir, "src/tui/commands.rs", "");
         write(&dir, "src/session.rs", "");
         write(&dir, "docs/guide.md", "");
         let index = Index::build(&dir);
