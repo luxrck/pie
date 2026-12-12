@@ -20,7 +20,7 @@
 //!
 //! ```no_run
 //! # async fn demo(pie: &pie::Pie) -> pie::Judgement {
-//! use pie::judge::{Evidence, JudgeOptions, Rubric};
+//! use pie::{Evidence, JudgeOptions, Rubric}; // 模块是 pub(crate)，几个类型在 crate 根上
 //!
 //! let rubric = Rubric::load("tests/quality/rubric.json".as_ref()).unwrap();
 //! let ev = Evidence { answer: "已生成 PDF，桌面上有一份".into(), ..Default::default() };
