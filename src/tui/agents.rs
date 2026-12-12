@@ -55,6 +55,34 @@ impl AgentRef {
             is_main: node.is_root,
         }
     }
+
+    /// 补全里那一格状态：`running` / `idle` / `已结束`。
+    ///
+    /// `idle` 是“被打断过、正在等消息”（`.idle` 标记）：进程还活着，所以 `alive` 也是真。
+    pub(crate) fn state_label(&self) -> &'static str {
+        if self.idle {
+            "idle"
+        } else if self.alive {
+            "running"
+        } else {
+            "已结束"
+        }
+    }
+
+    /// 补全里的**排位**：在跑的最前，其次 idle，最后已结束。
+    ///
+    /// 为什么：这四条命令里两条（`/cancel` `/exit`）只对活着的做得了事，而 `/info` `/send`
+    /// 日常也是先看活的 —— 按目录顺序列出来，十几个 agent 里那两三个在跑的就淹了。
+    /// 用 `rank` 而不是直接筛掉结束的：`/info` 看结果、`/send` 重启一个结束的，都是正常用法。
+    pub(crate) fn rank(&self) -> u8 {
+        if self.idle {
+            1
+        } else if self.alive {
+            0
+        } else {
+            2
+        }
+    }
 }
 
 /// 扫出**整棵树**：根会话 + `children/` 下所有 agent，用 `parent` 拼出逻辑全名。

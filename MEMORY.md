@@ -60,6 +60,9 @@
   （`palette::allowed_while_busy`）。
   **agent 级命令（2026-12-09）**：`/info [id]` / `/cancel [id]` / `/exit [id]` / `/send <id> <text>`，
   四条共用一份解析 `src/tui/agents.rs`（`main` / 绝对 `/会话/a1` / 相对当前 tab / `*` `?` `**`）。
+  **参数补全按 `AgentRef::rank()` 排**（2026-12-13）：running → idle → 已结束，`main` 永远第一；
+  **`/cancel` 只列 running**（idle 没回合可打断、已结束的连进程都没了），`/exit` 留 idle
+  （还能收摊），`/info` `/send` 不筛（看结果 / 重启一个结束的都是正常用法）。
   **名字树内唯一 = 身份**：同名 spawn 接着那份历史跑（**不再归档**，`archive_previous` 已删）；
   **账本是真嵌套的**（2026-12-10 改）：`a1` 的工人在 `a1/children/`，与 `/chat-1/a1/b2` 这个全名、
   和 SDK 的 `Pie::fork(name=…)` 一致（`ledger_root` 就是 `session_dir.join("children")`，**不搞扁平兼容**）。

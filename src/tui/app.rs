@@ -2516,28 +2516,29 @@ impl App {
         if "main".starts_with(token) {
             items.push((format!("{cmd} main"), "主会话（= 当前会话）".to_string()));
         }
+        // **在跑的排前面**（`rank`）：`/cancel` `/exit` 只对活着的做得了事，
+        // `/info` `/send` 日常也是先看活的 —— 不能按目录顺序列。
         let (sessions, root, _) = self.agents_ctx();
-        for r in crate::tui::agents::tree(&sessions, &root) {
+        let mut refs = crate::tui::agents::tree(&sessions, &root);
+        refs.sort_by_key(|r| r.rank());
+        for r in &refs {
             if r.is_main {
                 continue;
+            }
+            // 只列**做得了事**的：`/cancel` 对一个 idle（被打断、正在等消息）或已结束的
+            // 没有回合可打断，已结束的连 `exit` 也没得收摊。`/info` `/send` 不筛：
+            // 看结果、把一个结束的重启起来都是正常用法。
+            match cmd {
+                "/cancel" if r.rank() != 0 => continue,
+                "/exit" if !r.alive => continue,
+                _ => {}
             }
             if !(r.short.starts_with(token) || r.display().starts_with(token)) {
                 continue;
             }
             items.push((
                 format!("{cmd} {}", r.short),
-                format!(
-                    "{} · {} · {}",
-                    r.display(),
-                    r.mode,
-                    if r.idle {
-                        "idle"
-                    } else if r.alive {
-                        "running"
-                    } else {
-                        "已结束"
-                    }
-                ),
+                format!("{} · {} · {}", r.display(), r.mode, r.state_label()),
             ));
         }
         items.truncate(24);
@@ -2568,9 +2569,12 @@ impl App {
             let label = self.tabs.get(key).map(|v| v.label()).unwrap_or_default();
             items.push((format!("/tab {key}"), format!("已打开（{label}）")));
         }
-        // 树里的 agent（按短名/全名都能匹配）
+        // 树里的 agent（按短名/全名都能匹配）—— **在跑的排前面**（同上：`/tab` 最常跟的是
+        // 刚派出去、正在跑的那个），已打开的那些还是先在前面（切过去最快）
         let (sessions, root, _) = self.agents_ctx();
-        for r in crate::tui::agents::tree(&sessions, &root) {
+        let mut refs = crate::tui::agents::tree(&sessions, &root);
+        refs.sort_by_key(|r| r.rank());
+        for r in &refs {
             if r.is_main {
                 continue;
             }
@@ -2580,18 +2584,7 @@ impl App {
             // 补**短名**（树内唯一、最好打）；全名进描述，需要时照着抄
             items.push((
                 format!("/tab {}", r.short),
-                format!(
-                    "{} · {} · {}",
-                    r.display(),
-                    r.mode,
-                    if r.idle {
-                        "idle（cancel 后在等消息）"
-                    } else if r.alive {
-                        "running"
-                    } else {
-                        "已结束"
-                    }
-                ),
+                format!("{} · {} · {}", r.display(), r.mode, r.state_label()),
             ));
         }
         items.truncate(24);
@@ -6644,6 +6637,79 @@ mod tests {
         app.input.set_text("/info ma");
         let items = app.agent_arg_completions().unwrap();
         assert_eq!(items[0].0, "/info main", "{items:?}");
+    }
+
+    /// 候选里**在跑的排最前**；`/cancel` 只列真能打住的（running）。
+    ///
+    /// `idle` = 被打断过、正在等消息（`.idle` 标记）：它还活着，但**没有回合可打断**；
+    /// 已结束的连 `exit` 也没得收摊。两条都不该出现在 `/cancel` 的候选里 ——
+    /// 列出来只会换来一句“它已经结束”。
+    #[test]
+    fn agent_completions_put_running_first_and_cancel_lists_only_those() {
+        let mut app = durable_app();
+        let mut leases = Vec::new();
+        for (name, state) in [("run-1", "running"), ("idle-1", "idle"), ("done-1", "done")] {
+            let d = app.task_children.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let line = serde_json::json!({
+                "type": "custom", "id": "e1", "timestamp": "2026-12-13T10:00:00",
+                "custom_type": "runtime",
+                "data": {"pid": 9, "started": 1, "mode": "once", "prompt": "", "parent": ""}
+            });
+            std::fs::write(d.join(crate::entry::FILE), format!("{line}\n")).unwrap();
+            if state != "done" {
+                let lease = std::fs::File::create(d.join(".running")).unwrap();
+                lease.lock().unwrap();
+                leases.push(lease);
+            }
+            if state == "idle" {
+                std::fs::write(d.join(crate::tools::task::IDLE_MARKER), "").unwrap();
+            }
+        }
+
+        // `/info`：`main` 在最前（它是当前会话，不是 task），然后 running → idle → 已结束
+        app.input.set_text("/info ");
+        let names: Vec<String> = app
+            .agent_arg_completions()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["/info main", "/info run-1", "/info idle-1", "/info done-1"],
+            "在跑的排在结束的前面：{names:?}"
+        );
+
+        // `/cancel`：只列真能打住的（main 排第一：它就是打断本回合）
+        app.input.set_text("/cancel ");
+        let names: Vec<String> = app
+            .agent_arg_completions()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["/cancel main", "/cancel run-1"],
+            "/cancel 只列在跑的：{names:?}"
+        );
+
+        // `/exit`：idle 也能收摊（掐掉一个在等消息的），只滤掉已结束的
+        app.input.set_text("/exit ");
+        let names: Vec<String> = app
+            .agent_arg_completions()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["/exit main", "/exit run-1", "/exit idle-1"],
+            "/exit 留 idle（可以收摊）：{names:?}"
+        );
+
+        drop(leases);
     }
 
     /// `/tab ` 的补全：已打开的 tab + 树里的 agent，都是**真实名字**。
