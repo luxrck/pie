@@ -5361,13 +5361,15 @@ mod tests {
         assert!(app.toast.is_none(), "不该弹复制提示");
     }
 
-    /// 跑着的工具行：正文**默认就看得见**（流式输出），点一下该能**收起**，而且收起要保持住
-    /// （输出还在继续长，不能自己又弹回来），再点一下再展开。
+    /// 跑着的工具行：**默认收成一行**（安静，不刷屏），点一下才看实时输出；
+    /// 点开之后**保持开着**（后面继续到的流式内容跟着长），再点一下收起。
     ///
-    /// 这就直接钉了用户报的那个现象（“点开了关不掉”）：以前 `expanded` 是 `bool`、
-    /// 而跑着的行**本来就展开着**，所以点一下是**看不见的变化**，里外里翻两次就像“坏了”。
+    /// 两条旧毛病都钉在这里：
+    ///   · 以前 `expanded` 是 `bool`、而跑着的行本来就展开着 ⇒ 点一下是**看不见的变化**，
+    ///     里外里翻两次就像“坏了”；
+    ///   · 默认展开会把消息流顶得没法看（用户：“默认折叠不显示”）。
     #[test]
-    fn clicking_a_live_tool_row_hides_and_shows_it_again() {
+    fn clicking_a_live_tool_row_shows_the_stream_then_hides_it() {
         let mut app = test_app();
         app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
             id: "c1".into(),
@@ -5380,26 +5382,32 @@ mod tests {
                 chunk: format!("tick-{i}\n"),
             });
         }
-        let first = app.render_to_string(60, 12);
+        // 默认折叠：**只看得到摘要行**
+        let first = squash(&app.render_to_string(60, 12));
         assert!(
-            squash(&first).contains("tick-39"),
-            "跑着的时候正文默认可见（贴底看到最新一行）：{first}"
+            first.contains("bash(whiletrue") || first.contains("bash(while true"),
+            "摘要行要在：{first}"
         );
-        let (x, y) = (app.body.x + 2, app.body.y + 1);
+        assert!(
+            !first.contains("tick-"),
+            "默认不该把实时输出刷出来：{first}"
+        );
+
         let expanded_of = |app: &App| match app.transcript.cells.last() {
             Some(Cell::Tool { expanded, .. }) => *expanded,
             _ => panic!("最后一条该是工具行"),
         };
-        assert_eq!(expanded_of(&app), None, "没点过 = 跟默认（跑着就显示）");
+        assert_eq!(expanded_of(&app), None, "没点过 = 跟默认（跑着也收着）");
+        let (x, y) = (app.body.x + 2, app.body.y);
 
-        // 点一下 → **收起**（有可见效果，而不是白点一下）
+        // 点一下 → 展开，看到**最新**几行（贴底）
         app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
         app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
-        assert_eq!(expanded_of(&app), Some(false), "点一下该收起");
+        assert_eq!(expanded_of(&app), Some(true), "点一下该展开");
         let flat = squash(&app.render_to_string(60, 12));
-        assert!(!flat.contains("tick-"), "收起了就不该再画正文：{flat}");
+        assert!(flat.contains("tick-39"), "展开后看到最新输出：{flat}");
 
-        // 输出还在继续长：**收起必须保持住**（不能自己又弹回来）
+        // 输出还在继续长：**展开必须保持住**
         for i in 40..44 {
             app.on_turn_event(UiEvent::ToolStream {
                 key: "c1".into(),
@@ -5407,14 +5415,20 @@ mod tests {
             });
         }
         let flat = squash(&app.render_to_string(60, 12));
-        assert!(!flat.contains("tick-"), "还在流也不该自己弹回来：{flat}");
+        assert!(flat.contains("tick-43"), "还在流就该跟着长：{flat}");
 
-        // 再点一下 → 展开，而且看到的是**最新**几行
+        // 再点一下 → 收起（**跑着也能关掉**，一直流也不会自己弹回来）
         app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
         app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
-        assert_eq!(expanded_of(&app), Some(true), "再点一下该展开");
+        assert_eq!(expanded_of(&app), Some(false), "再点一下该收起");
+        for i in 44..48 {
+            app.on_turn_event(UiEvent::ToolStream {
+                key: "c1".into(),
+                chunk: format!("tick-{i}\n"),
+            });
+        }
         let flat = squash(&app.render_to_string(60, 12));
-        assert!(flat.contains("tick-43"), "展开后看到最新输出：{flat}");
+        assert!(!flat.contains("tick-"), "收起后还在流也不该弹回来：{flat}");
     }
 
     /// 展开**上方**的工具行时，正在看的那一行不许被推走（视线钉在原位）。

@@ -139,6 +139,22 @@ fn find_running<'a>(cells: &'a mut [Cell], id: &str, name: &str) -> Option<&'a m
     hit.map(|i| &mut cells[i])
 }
 
+/// 工具行的正文该不该画：三态 `expanded` 优先（用户点过就听用户的），否则跟默认。
+///
+/// 默认是**安静**的：
+///   - `!cmd`（用户主动执行）→ 画；
+///   - 非简洁模式（`[tui] lean = false`）→ 画；
+///   - **失败 / 取消 / 超时 → 画**（错误就是正文，不画等于把错因藏了）；
+///   - 其余（成功的、以及**还在跑的**）→ 一行。
+///
+/// ⚠ “还在跑的”也收成一行是有意为之（2026-12-13 用户明确要求“默认折叠不显示”）：实时输出
+/// 是**要看才点开**的东西，默认就刷屏会把消息流顶得没法看。点开之后流式照旧实时追加。
+fn tool_body_shown(expanded: Option<bool>, manual: bool, status: Status, lean: bool) -> bool {
+    let default =
+        manual || !lean || matches!(status, Status::Fail | Status::Cancelled | Status::Timeout);
+    expanded.unwrap_or(default)
+}
+
 impl Cell {
     /// 一条助手正文单元格。
     pub fn assistant(text: impl Into<String>) -> Self {
@@ -216,7 +232,7 @@ impl Cell {
                 manual,
                 ..
             } if body.is_some() => {
-                let showing = expanded.unwrap_or(*manual || !lean || *status != Status::Ok);
+                let showing = tool_body_shown(*expanded, *manual, *status, lean);
                 *expanded = Some(!showing);
                 true
             }
@@ -593,11 +609,9 @@ impl CellBlock {
                     None,
                 );
                 if let Some(body) = body {
-                    // 要不要展开正文：三态 `expanded` 优先（用户点过就听用户的），
-                    // 否则跟默认：手动 `!cmd` / 非简洁模式 / 失败 · 取消 · **还在跑**（流式输出
-                    // 正往这里追加）—— 只剩“简洁模式下的成功行”收成一行。
-                    let show = expanded.unwrap_or(*manual || !lean || *status != Status::Ok);
-                    if show {
+                    // 要不要展开正文：【`tool_body_shown`】——默认安静（跑着也收一行），
+                    // 点开了才看实时输出。
+                    if tool_body_shown(*expanded, *manual, *status, lean) {
                         let total = body.lines().count();
                         for line in body.lines().take(TOOL_BODY_LINES) {
                             // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）
