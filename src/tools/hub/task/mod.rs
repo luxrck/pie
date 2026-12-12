@@ -118,13 +118,22 @@ pub struct Task {
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
     #[serde(default)]
     pub agent: Option<String>,
-    /// `status` / `wait` / `cancel` / `send` 的目标。**`wait` 不给 = 等任意一条**
+    /// `status` / `wait` / `cancel` / `send` 的目标。**`wait` 不给目标 = 等手上任意一条**
     /// （哪条先到下一步就返回哪条：配合 `spawn` 的排队就是一个 worker pool）。
+    /// `wait` 也可以改用 [`Self::ids`] 一次点几个；两个都给就是并集。
     /// `send` 还认下面三种别名（不限于“我手下的 task”）：`lead`（父会话）、
     /// 兄弟名（同一个 `children/` 里的其它会话）、会话 id（`<数据根>/sessions/<id>`）、
     /// 以及任何绝对/相对路径。
     #[serde(default)]
     pub id: Option<String>,
+    /// `wait`：一次点**多个**目标（与 [`Self::id`] 合并去重）。语义由 [`Self::all`] 定：
+    /// 默认“这几个里任意一条先到下一步就返回”，`all = true` 时“全到齐才返回”。
+    #[serde(default)]
+    pub ids: Vec<String>,
+    /// `wait`：只在点了多个目标时有意义。`false`（默认）= 谁先到位先说谁；
+    /// `true` = 等**全部**到齐（超时不是失败，返回「已完成 + 还在跑」两段）。
+    #[serde(default)]
+    pub all: bool,
     /// 给这个 subagent 的**话**（一段文本，一进一出都用它）：
     /// - `spawn`：它的**初始任务描述**（变成它自己的第一条 user 消息）；
     /// - `send`：递给**已经在跑**的会话的下一句话（在下一个 step 边界插进去）。
@@ -155,7 +164,8 @@ pub struct Task {
 /// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
 /// - `send`：给另一个会话递一句话（下一个 step 边界生效）。`id` 不限于 task：
 ///   `lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
-/// - `wait`：等下一步（不给 id = 等任意一条）
+/// - `wait`：等下一步。目标按 `id` / `ids` 拼（都不给 = 手上任意一条）；
+///   多个目标默认“任意一条先到”，`all = true` 则等全部
 /// - `cancel`：**打断**当前回合（SIGINT）—— 进程不退，可继续 `send`
 /// - `exit`：**结束**那个 agent（SIGKILL）；排队中的 = 出队
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -204,7 +214,9 @@ pub(crate) enum TaskOp {
         text: String,
     },
     Wait {
-        id: Option<String>,
+        /// 空 = 手上任意一条；一条 = 就等它；多条 = 这几个里挑（由 `all` 决定任意/全部）
+        ids: Vec<String>,
+        all: bool,
         /// 0 = 用默认值（`once` 不限时 / `resident` 600s）
         timeout_seconds: u64,
     },
@@ -228,6 +240,8 @@ impl TryFrom<Task> for TaskOp {
             workspace,
             agent,
             id,
+            ids,
+            all,
             mode,
             timeout_seconds,
             _pie,
@@ -257,10 +271,22 @@ impl TryFrom<Task> for TaskOp {
                 id: required(id, "send 需要 id")?,
                 text: non_empty(text, "send 需要 text（要递的话）")?,
             },
-            Action::Wait => TaskOp::Wait {
-                id,
-                timeout_seconds: timeout_seconds.unwrap_or(0),
-            },
+            Action::Wait => {
+                // `id` 与 `ids` 是并集：老的调用只给 `id`，新的可以只给 `ids`，两个都给就拼起来
+                // 去重（保留出现顺序 —— 返回的“谁先到”按这个顺序无意义，但报告里读起来稳定）。
+                let mut merged: Vec<String> = Vec::with_capacity(1 + ids.len());
+                for one in id.iter().chain(ids.iter()) {
+                    let one = one.trim();
+                    if !one.is_empty() && !merged.iter().any(|m| m == one) {
+                        merged.push(one.to_string());
+                    }
+                }
+                TaskOp::Wait {
+                    ids: merged,
+                    all,
+                    timeout_seconds: timeout_seconds.unwrap_or(0),
+                }
+            }
             Action::Cancel => TaskOp::Cancel {
                 id: required(id, "cancel 需要 id")?,
             },
@@ -310,9 +336,10 @@ impl Tool for Task {
             TaskOp::Status { id } => status(&id, &tasks, &children),
             TaskOp::Send { id, text } => send(&id, &text, &ctx, &tasks, &children),
             TaskOp::Wait {
-                id,
+                ids,
+                all,
                 timeout_seconds,
-            } => wait(id.as_deref(), timeout_seconds, &tasks, &children).await,
+            } => wait(&ids, all, timeout_seconds, &tasks, &children).await,
             TaskOp::Cancel { id } => cancel(&id, &tasks, &children),
             TaskOp::Exit { id } => exit(&id, &tasks, &children),
         }

@@ -66,6 +66,8 @@ fn spawn_task(pie: &str, name: &str) -> Task {
         workspace: None,
         agent: None,
         id: None,
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         mode: None,
         _pie: Some(pie.to_string()),
@@ -82,6 +84,8 @@ fn base_task(action: Action) -> Task {
         workspace: None,
         agent: None,
         id: None,
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         text: None,
         mode: None,
@@ -147,10 +151,10 @@ fn each_action_checks_its_own_required_params() {
         });
         assert!(err.contains("需要"), "{action:?} → {err}");
     }
-    // `wait` 是唯一允许不给 id 的（= 等任意一条）
+    // `wait` 是唯一允许不给目标的（= 等任意一条）
     assert!(matches!(
         TaskOp::try_from(base_task(Action::Wait)),
-        Ok(TaskOp::Wait { id: None, .. })
+        Ok(TaskOp::Wait { ids, .. }) if ids.is_empty()
     ));
     // `mode` 现在是枚举：拼错在**反序列化**就报（不是运行时）
     assert!(
@@ -1196,6 +1200,8 @@ async fn spawn_wait_and_list_round_trip() {
         workspace: None,
         agent: None,
         id: Some("t-1".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: Some(10),
         text: None,
         mode: None,
@@ -1223,6 +1229,8 @@ async fn spawn_wait_and_list_round_trip() {
         workspace: None,
         agent: None,
         id: None,
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         text: None,
         mode: None,
@@ -1275,6 +1283,8 @@ async fn wait_with_a_limit_reports_still_running() {
         workspace: None,
         agent: None,
         id: Some("long".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: Some(1),
         text: None,
         mode: None,
@@ -1301,6 +1311,8 @@ async fn wait_with_a_limit_reports_still_running() {
         workspace: None,
         agent: None,
         id: Some("long".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         text: None,
         mode: None,
@@ -1324,6 +1336,8 @@ async fn failed_child_reports_stderr_tail() {
         workspace: None,
         agent: None,
         id: Some("bad".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: Some(10),
         text: None,
         mode: None,
@@ -1469,6 +1483,136 @@ async fn wait_without_id_on_an_empty_pool_says_so() {
     );
 }
 
+/// `wait` 点**两个 id** = 只看这两个：谁先到先说谁（其它 task 与池子状态不干扰）。
+#[tokio::test]
+async fn wait_on_several_ids_returns_the_first_to_finish() {
+    let dir = tmp("wait-ids-any");
+    let fast = fake_exe(
+        &dir,
+        "pie-fast",
+        r#"sleep 0.1; echo '{"answer":"快的","usage":{"calls":1}}'"#,
+    );
+    let slow = fake_exe(&dir, "pie-slow", "sleep 3");
+    let c = ctx(&dir);
+    spawn_task(&fast, "fast").call(c.clone()).await.unwrap();
+    spawn_task(&slow, "slow").call(c.clone()).await.unwrap();
+
+    let mut w = base_task(Action::Wait);
+    w.ids = vec!["fast".into(), "slow".into()];
+    w.timeout_seconds = Some(10);
+    let out = w.call(c.clone()).await.unwrap();
+    assert_eq!(out.status, Status::Success, "{}", out.body.content);
+    assert!(out.body.content.contains("fast"), "{}", out.body.content);
+    assert!(out.body.content.contains("快的"), "{}", out.body.content);
+
+    let mut k = base_task(Action::Cancel);
+    k.id = Some("slow".into());
+    let _ = k.call(c).await;
+}
+
+/// `all = true`：全到齐才返回，而且每一条的答复都在。
+#[tokio::test]
+async fn wait_all_returns_every_answer() {
+    let dir = tmp("wait-all");
+    let one = fake_exe(
+        &dir,
+        "pie-one",
+        r#"sleep 0.1; echo '{"answer":"一","usage":{"calls":1}}'"#,
+    );
+    let two = fake_exe(
+        &dir,
+        "pie-two",
+        r#"sleep 0.2; echo '{"answer":"二","usage":{"calls":1}}'"#,
+    );
+    let c = ctx(&dir);
+    spawn_task(&one, "one").call(c.clone()).await.unwrap();
+    spawn_task(&two, "two").call(c.clone()).await.unwrap();
+
+    let mut w = base_task(Action::Wait);
+    w.ids = vec!["one".into(), "two".into()];
+    w.all = true;
+    w.timeout_seconds = Some(10);
+    let out = w.call(c.clone()).await.unwrap();
+    assert_eq!(out.status, Status::Success, "{}", out.body.content);
+    assert!(
+        out.body.content.contains("2 条都到下一步"),
+        "{}",
+        out.body.content
+    );
+    assert!(out.body.content.contains("一"), "{}", out.body.content);
+    assert!(out.body.content.contains("二"), "{}", out.body.content);
+}
+
+/// `all = true` 超时：**不是失败**，返回“已完成 + 还没到”两段 —— 卡住的子 agent
+/// 不该把整批结果吞掉，调用方还能接着 `wait` 剩下那几条。
+#[tokio::test]
+async fn wait_all_times_out_with_a_report_not_a_failure() {
+    let dir = tmp("wait-all-timeout");
+    let fast = fake_exe(
+        &dir,
+        "pie-fast",
+        r#"sleep 0.1; echo '{"answer":"快的","usage":{"calls":1}}'"#,
+    );
+    let slow = fake_exe(&dir, "pie-slow", "sleep 3");
+    let c = ctx(&dir);
+    spawn_task(&fast, "fast").call(c.clone()).await.unwrap();
+    spawn_task(&slow, "slow").call(c.clone()).await.unwrap();
+
+    let mut w = base_task(Action::Wait);
+    w.ids = vec!["fast".into(), "slow".into()];
+    w.all = true;
+    w.timeout_seconds = Some(1);
+    let out = w.call(c.clone()).await.unwrap();
+    assert_eq!(out.status, Status::Success, "超时只是“报告”，不是失败");
+    assert!(
+        out.body.content.contains("1/2 条到齐"),
+        "{}",
+        out.body.content
+    );
+    assert!(out.body.content.contains("快的"), "{}", out.body.content);
+    assert!(
+        out.body.content.contains("还没到：slow"),
+        "{}",
+        out.body.content
+    );
+
+    let mut k = base_task(Action::Cancel);
+    k.id = Some("slow".into());
+    let _ = k.call(c).await;
+}
+
+/// 点的 id 一个都不存在：该报错，而不是当成“还在跑”挂到超时。
+#[tokio::test]
+async fn wait_on_ids_that_do_not_exist_says_so() {
+    let dir = tmp("wait-ids-missing");
+    let mut w = base_task(Action::Wait);
+    w.ids = vec!["nope".into(), "nada".into()];
+    w.timeout_seconds = Some(1);
+    let out = w.call(ctx(&dir)).await.unwrap();
+    assert_eq!(out.status, Status::Failed);
+    assert!(
+        out.body.content.contains("没有这些 task"),
+        "{}",
+        out.body.content
+    );
+}
+
+/// `id` 与 `ids` 是**并集**且去重（老的调用只给 `id`，新的可以只给 `ids`，两个都给不重复等）。
+#[test]
+fn wait_merges_id_and_ids_without_duplicates() {
+    let mut t = base_task(Action::Wait);
+    t.id = Some(" a ".into());
+    t.ids = vec!["a".into(), "b".into(), "  ".into()];
+    t.all = true;
+    match TaskOp::try_from(t) {
+        Ok(TaskOp::Wait { ids, all, .. }) => {
+            assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+            assert!(all);
+        }
+        _ => panic!("该是 TaskOp::Wait"),
+    }
+}
+
 /// 排队中的 task 也能 `wait <id>`：它会一直等到“起来 → 跑完”（同一个句柄，不会换对象）。
 #[tokio::test]
 async fn wait_on_a_queued_task_follows_it_through_the_queue() {
@@ -1506,6 +1650,8 @@ async fn wait_on_unknown_id_is_a_failure_not_a_panic() {
         workspace: None,
         agent: None,
         id: Some("nope".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: Some(1),
         text: None,
         mode: None,
@@ -1538,6 +1684,8 @@ async fn cancel_kills_the_child_process_group() {
         workspace: None,
         agent: None,
         id: Some("slow".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         text: None,
         mode: None,
@@ -1561,6 +1709,8 @@ async fn cancel_kills_the_child_process_group() {
         workspace: None,
         agent: None,
         id: Some("slow".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: None,
         text: None,
         mode: None,
@@ -1579,6 +1729,8 @@ async fn cancel_kills_the_child_process_group() {
         workspace: None,
         agent: None,
         id: Some("slow".into()),
+        ids: Vec::new(),
+        all: false,
         timeout_seconds: Some(10),
         text: None,
         mode: None,

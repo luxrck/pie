@@ -207,20 +207,34 @@ fn resume_agent(
     ))
 }
 
+/// `wait` 的入口：按目标数量分派。
+///
+/// - 没有目标 = 手上**任意一条**先到下一步；
+/// - 一个目标 = 就等它；
+/// - 多个目标 + `all = false` = 这**几个里**先到位的那一条；
+/// - 多个目标 + `all = true` = 全到齐（超时**不是失败**，返回“已完成 + 还在跑”）。
 pub(crate) async fn wait(
-    id: Option<&str>,
+    ids: &[String],
+    all: bool,
     secs: u64,
     tasks: &Arc<Tasks>,
     children: &Path,
 ) -> ToolResult {
-    // 默认**不限时**：`once` 的 task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
-    // 常驻的 `wait` 等的是“下一轮回答”（等一次变化，不是等进程死），所以给个有界的默认值
-    // ——否则一个 idle 的常驻 agent 能把调用方挂到死。
-    let Some(id) = id else {
-        // 不给 id = **等任意一条**先到下一步（配合 `spawn` 的排队就是一个 worker pool）
-        return wait_any(secs, tasks, children).await;
-    };
+    match ids {
+        // 不给目标 = **等任意一条**先到下一步（配合 `spawn` 的排队就是一个 worker pool）
+        [] => wait_any(secs, tasks, children).await,
+        [one] => wait_one(one, secs, tasks, children).await,
+        _ if all => wait_all(ids, secs, tasks, children).await,
+        _ => wait_any_of(ids, secs, tasks, children).await,
+    }
+}
 
+/// 等**一个**目标。
+///
+/// 默认**不限时**：`once` 的 task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
+/// 常驻的 `wait` 等的是“下一轮回答”（等一次变化，不是等进程死），所以给个有界的默认值
+/// ——否则一个 idle 的常驻 agent 能把调用方挂到死。
+async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     // 句柄在手上：`once` 等 state 变 finished；`resident` 等轨迹里冒出一条**新的** assistant。
     let live = {
         let map = tasks.map.lock_ok();
@@ -283,6 +297,131 @@ pub(crate) async fn wait(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// 多个目标、**任意一条**先到位：只在点名的这几个里挑，而且**已经到位的直接返回**
+/// （点名了说明就关心它，不必再等一轮变化 —— 这是与 [`wait_any`] 的区别）。
+async fn wait_any_of(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    let mut cache = MarkCache::new();
+    let deadline = deadline_of(secs, 0);
+    loop {
+        let now = marks(tasks, children, &mut cache);
+        let mut known = 0;
+        for id in ids {
+            let Some(m) = now.get(id.as_str()) else {
+                continue;
+            };
+            known += 1;
+            // `done` = `once` 跑完了；`last` 非空 = 常驻 agent 手里已经有一轮回答
+            if m.done || !m.last.is_empty() {
+                let note = (!m.done).then_some("常驻 agent 答了一轮");
+                return Ok(any_done(id, tasks, children, note));
+            }
+        }
+        // 一个都不存在：拼错的 id 不应该被当成“还在跑”挂在这里
+        if known == 0 {
+            return Ok(ToolOutput::failure(format!(
+                "没有这些 task: {}（`task list` 看现有的）",
+                ids.join(", ")
+            )));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(still_running_many(ids, secs, children));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// 多个目标、**全到齐**：每到一个记一条，最后一并交回。
+///
+/// 超时**不失败**：返回「已完成 + 还没到」两段，调用方还能接着 `wait` 剩下那几条 ——
+/// 一条卡死的 subagent 不该把整批的结果吞掉。
+async fn wait_all(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    let mut cache = MarkCache::new();
+    let deadline = deadline_of(secs, 0);
+    let mut finished: Vec<(String, String)> = Vec::new();
+    loop {
+        let now = marks(tasks, children, &mut cache);
+        for id in ids {
+            if finished.iter().any(|(done, _)| done == id) {
+                continue;
+            }
+            let Some(m) = now.get(id.as_str()) else {
+                continue;
+            };
+            if m.done || !m.last.is_empty() {
+                let body = detail(tasks, children, id).unwrap_or_else(|| format!("{id} 结束了"));
+                finished.push((id.clone(), body));
+            }
+        }
+        if finished.len() == ids.len() {
+            let mut out = format!("{} 条都到下一步了\n", ids.len());
+            for (_, body) in &finished {
+                out.push_str(&format!("\n{body}\n"));
+            }
+            return Ok(ToolOutput::text(format!(
+                "{out}\n{}",
+                pool_line(tasks, children)
+            )));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(all_report(ids, &finished, secs, tasks, children));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// [`wait_all`] 超时之后的报告：已完成的一段 + 还没到的一段（**不是失败**）。
+fn all_report(
+    ids: &[String],
+    finished: &[(String, String)],
+    secs: u64,
+    tasks: &Tasks,
+    children: &Path,
+) -> ToolOutput {
+    let pending: Vec<&str> = ids
+        .iter()
+        .filter(|id| !finished.iter().any(|(done, _)| done == *id))
+        .map(String::as_str)
+        .collect();
+    let mut out = format!("等满 {secs}s：{}/{} 条到齐\n", finished.len(), ids.len());
+    for (_, body) in finished {
+        out.push_str(&format!("\n{body}\n"));
+    }
+    if !finished.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "还没到：{}。继续 `wait`（`all = true`）就接着等它们，或 `task status id=<其中一个>` 看卡在哪\n",
+        pending.join(", ")
+    ));
+    out.push_str(&pool_line(tasks, children));
+    ToolOutput::text(out).with_status(Status::Success)
+}
+
+/// [`wait_any_of`] 超时：逐条带上“最近在干什么”，省一次 `status` 往返。
+fn still_running_many(ids: &[String], secs: u64, children: &Path) -> ToolOutput {
+    let found = scan(children);
+    let lines: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            let progress = found
+                .iter()
+                .find(|f| f.name == *id)
+                .map(|f| progress_of(&f.session_dir))
+                .unwrap_or_default();
+            if progress.is_empty() {
+                format!("- {id}：还在跑")
+            } else {
+                format!("- {id}：{progress}")
+            }
+        })
+        .collect();
+    ToolOutput::text(format!(
+        "等满 {secs}s，这几条都还没到下一步：\n{}\n\n继续 `wait` 就接着等，或 `task status id=<其中一个>` 看卡在哪",
+        lines.join("\n")
+    ))
+    .with_status(Status::Success)
 }
 
 /// **给某个 agent 发信号**（`/cancel` = SIGINT，`/exit` = SIGKILL）。
