@@ -858,9 +858,9 @@ def test_llm_without_config_reads_the_config_file(env, monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------- 存根对拍（防漂移）
-
-
-# ---------------------------------------------------------------- 存根对拍（防漂移）
+#
+# 方法 / 属性级的双向对拍（存根 ↔ `src/*.rs` 的 `#[pymethods]`）在 `tests/test_stub_parity.py`
+# —— 那条不 import `pie`，所以扩展没构建时也跑得了。这里只剩顶层名字与事件形状。
 
 
 def _stub_tree():
@@ -883,36 +883,6 @@ def test_stub_covers_every_exported_name():
         "Tool",
     }
     assert set(pie.__all__) - python_layer <= declared, set(pie.__all__) - python_layer - declared
-
-
-def test_stub_declares_every_public_attribute():
-    """真实类上的公开属性 / 方法都要在存根里声明（新加了 getter 忘了写存根就会红）。"""
-    import ast
-    import inspect
-
-    tree = _stub_tree()
-    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-    for name in pie.__all__:
-        cls = getattr(pie, name, None)
-        if not isinstance(cls, type) or issubclass(cls, BaseException):
-            continue  # 异常类只查「存根里有这个名字」（继承来的 args 之类不用写）
-        if name in {
-            "Tool",
-        }:
-            continue  # 绑定自带纯 Python 层（`_tool.py`），存根不管它们
-        node = classes[name]
-        declared = set()
-        for item in node.body:
-            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                declared.add(item.target.id)
-            elif isinstance(item, ast.FunctionDef):
-                declared.add(item.name)
-        # `__init__` 不看：有的类只能走 staticmethod 造（Session / Registry），存根里本来就不写构造器
-        real = {attr for attr, _ in inspect.getmembers(cls) if not attr.startswith("_")}
-        missing = real - declared
-        assert not missing, f"{name} 存根缺: {sorted(missing)}"
-        extra = {a for a in declared if not a.startswith("_")} - real
-        assert not extra, f"{name} 存根多出来（Rust 侧已没有）: {sorted(extra)}"
 
 
 def test_stub_event_shapes_match_the_real_events(env):
