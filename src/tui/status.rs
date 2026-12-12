@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::pane::fmt_duration;
@@ -60,6 +60,63 @@ pub struct Snapshot {
     pub budget: usize,
     pub calls: i64,
     pub busy: bool,
+}
+
+/// **端点现在能不能用** —— 状态栏那个环的颜色就是它。
+///
+/// 为什么需要它：以前这个信号是「余额能不能查到」（右下角那个 `¥405.30`）。
+/// 余额不再常驻状态栏之后，健康态得单独表达，否则「连不上」和「刚启动还没请求过」
+/// 在界面上长得一模一样。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ApiHealth {
+    /// 还没发过任何请求（刚启动）
+    #[default]
+    Unknown,
+    /// 最近一次请求成功（或服务端正常回了错误码：通信是通的）
+    Ok,
+    /// 连不上 / 超时 / 鉴权被拒
+    Down,
+}
+
+/// 4x4 点阵的**环**（外圈 12 个点，两个 braille 字符宽），按占比顺时针点亮。
+///
+/// 为什么 12 档而不是百分比：状态栏只有两格宽，精确数字由旁边的 `42%` 给。
+/// 点位顺序 = 顺时针（上边从左到右 → 右边 → 下边从右到左 → 左边）。
+/// `(是否右半格, braille 位)`。
+const RING: [(bool, u8); 12] = [
+    (false, 0x01),
+    (false, 0x10),
+    (true, 0x01),
+    (true, 0x10), // ── 上边
+    (true, 0x20),
+    (true, 0x40), // ── 右边
+    (true, 0x80),
+    (true, 0x08), // ── 右下
+    (false, 0x80),
+    (false, 0x08), // ── 下边
+    (false, 0x04),
+    (false, 0x02), // ── 左边
+];
+
+/// 上下文占比 → 一个**环形**进度（两个 braille 字符）。
+///
+/// `0%` 时两个都是空白（看不见）—— 左边紧跟着的 `0%` 就是付他的说明。
+pub fn ring(percent: f64) -> String {
+    let lit = ((percent.clamp(0.0, 100.0) / 100.0) * RING.len() as f64).round() as usize;
+    let mut left = 0x2800u32; // U+2800 = 空白 braille
+    let mut right = 0x2800u32;
+    for (i, (is_right, bit)) in RING.iter().enumerate() {
+        if i < lit {
+            if *is_right {
+                right |= *bit as u32;
+            } else {
+                left |= *bit as u32;
+            }
+        }
+    }
+    let l = char::from_u32(left).unwrap_or(' ');
+    let r = char::from_u32(right).unwrap_or(' ');
+    format!("{l}{r}")
 }
 
 /// 活动指示文本：`⠹ Thinking… 3.4s`（空闲 → None）。
@@ -120,13 +177,15 @@ pub fn activity_line(
     ]))
 }
 
-/// 状态栏：**左边**是常驻信息 `<模型> <思考深度> · <目录> │ <上下文用量> │ <余额>`
+/// 状态栏：**左边**是常驻信息 `<模型> <思考深度> · <目录> │ <环> <百分比>`
 /// （**不带 `pie` 前缀**——用户点名去掉，省下的列给目录）；**右边**贴屏幕右边缘的只有
-/// **活动指示**（转圈 + 耗时）——它一直变，单独占右边一位，不会把用量/余额推来推去。
+/// **活动指示**（转圈 + 耗时）——它一直变，单独占右边一位，不会把用量推来推去。
 ///
-/// `balance` = [`balance_text`] 的产物（拿不到就给 `None`，那一块就不画）。
+/// `health` = **端点现在能不能用**，它就是那个环的**颜色**（绿 = 正常、红 = 连不上、
+/// 灰 = 还没请求过）。为什么把这个信号挂在环上：以前它是“余额能不能查到”
+/// （右下角那个 `¥405.30`）—— 余额不再常驻状态栏之后，这个信号得单独表达。
 /// `focused = false`（窗口不在前台）→ 名字与活动指示一起降成 muted（与输入框上边框 / 光标同款）；
-/// 用量 / 余额本来就用 muted，不动。
+/// 环只降绿/红，不变灰（那会和 Unknown 撞）。
 ///
 /// ⚠ 参数 9 个（clippy 会念）也是故意的：每个都来自不同来源、按帧现取，打包成结构体只是
 /// 把字段挪到调用点去一个个填，反而多一层。
@@ -138,7 +197,7 @@ pub fn status_line(
     frame: u64,
     now: Instant,
     width: u16,
-    balance: Option<&str>,
+    health: ApiHealth,
     focused: bool,
     // 状态栏的**具名段**（`ui.status` 推进来的）：按 key 排序、拼在 cwd 后面。
     // 放最后是因为它最不重要 —— 状态栏挤的时候 `trim_to` 会先从尾部截掉它，而模型/cwd 保住。
@@ -155,36 +214,35 @@ pub fn status_line(
         name.push_str(" · ");
         name.push_str(text);
     }
-    // 形如 `53,134/920,576 (5.8%)`：绝对值给千分位，百分比一眼看得出水位。
-    // provider 还没上报（新会话）就**按 0 算** —— 显示 `0/920,576 (0.0%)`，
-    // 位置固定，不会一会儿是 `N calls` 一会儿是百分比。
+    // 上下文占比：一个**环**（两格 braille）+ 百分比。环的**颜色**就是端点健康态。
+    //
+    // 绝对值（`385,357/920,576`）不在这里了：太宽，而且两个数字里真正要随时盯的只有水位。
+    // provider 还没上报（新会话）按 0 算 —— 位置固定，不会一会儿是 `N calls` 一会儿是百分比。
     // （配置没写窗口 → 没有分母，这一块整个不显示。）
-    let usage = if snap.budget > 0 {
-        let tokens = snap.prompt_tokens.unwrap_or(0);
-        format!(
-            "{}/{} ({:.1}%)",
-            crate::config::thousands(tokens),
-            crate::config::thousands(snap.budget as i64),
-            tokens as f64 * 100.0 / snap.budget as f64
-        )
+    let (ring_text, pct_text) = if snap.budget > 0 {
+        let tokens = snap.prompt_tokens.unwrap_or(0) as f64;
+        let pct = (tokens * 100.0 / snap.budget as f64).clamp(0.0, 100.0);
+        (ring(pct), format!("{pct:.0}%"))
     } else {
-        String::new()
+        (String::new(), String::new())
+    };
+    // 环的颜色：正常绿 / 连不上红 / 还没请求过灰。
+    let ring_style = match health {
+        ApiHealth::Ok => Style::default().fg(palette.ok),
+        ApiHealth::Down => Style::default().fg(palette.fail),
+        ApiHealth::Unknown => palette.style_muted(),
     };
 
-    // —— 左侧尾部：用量 │ 余额（都是常驻信息，紧跟在名字后面）
+    // —— 左侧尾部：上下文环 + 百分比（常驻信息，紧跟在名字后面）
     let mut tail: Vec<Span<'static>> = Vec::new();
     let mut tail_len = 0usize;
-    if !usage.is_empty() {
+    if !ring_text.is_empty() {
         tail.push(Span::styled("│ ".to_string(), palette.style_muted()));
         tail_len += 2;
-        tail_len += usage.chars().count();
-        tail.push(Span::styled(usage, palette.style_muted()));
-    }
-    if let Some(balance) = balance {
-        tail.push(Span::styled(" │ ".to_string(), palette.style_muted()));
-        tail_len += 3;
-        tail_len += balance.chars().count();
-        tail.push(Span::styled(balance.to_string(), palette.style_muted()));
+        tail.push(Span::styled(ring_text, ring_style));
+        tail_len += 2; // 两个 braille 字符
+        tail_len += 1 + pct_text.chars().count();
+        tail.push(Span::styled(format!(" {pct_text}"), palette.style_muted()));
     }
 
     // —— 右侧：只有活动指示（空闲 → 什么也没有）
@@ -359,7 +417,7 @@ mod tests {
         frame: u64,
         now: Instant,
         width: u16,
-        balance: Option<&str>,
+        health: ApiHealth,
         focused: bool,
     ) -> Line<'static> {
         super::status_line(
@@ -369,7 +427,7 @@ mod tests {
             frame,
             now,
             width,
-            balance,
+            health,
             focused,
             &EMPTY_EXTRA,
         )
@@ -440,7 +498,7 @@ mod tests {
             0,
             Instant::now(),
             100,
-            None,
+            ApiHealth::Unknown,
             true,
         ));
         assert!(text.contains("deepseek-flash"), "{text}");
@@ -463,18 +521,15 @@ mod tests {
             0,
             Instant::now(),
             100,
-            None,
+            ApiHealth::Unknown,
             true,
         ));
         assert!(
             plain.contains("deepseek-flash · ~/Projects/pie"),
             "深度为空就不占位：{plain}"
         );
-        // 24,048 / 920,576 = 2.61…% → 保留一位小数
-        assert!(
-            text.contains("24,048/920,576 (2.6%)"),
-            "千分位 + 百分比：{text}"
-        );
+        // 24,048 / 920,576 = 2.61…% → 环 + 四舍五入到整数百分比（绝对值不上了）
+        assert!(text.contains("3%"), "上下文占比 = 环 + 百分比：{text}");
     }
 
     #[test]
@@ -493,7 +548,7 @@ mod tests {
             0,
             Instant::now(),
             40,
-            None,
+            ApiHealth::Unknown,
             true,
         ));
         assert!(text.contains("…"), "{text}");
@@ -503,10 +558,9 @@ mod tests {
         );
     }
 
-    /// 用量和余额都挂在**左边**（紧跟名字）；**右边**只有活动指示，贴屏幕右边缘。
+    /// 上下文占比挂在**左边**（紧跟名字）；**右边**只有活动指示，贴屏幕右边缘。
     #[test]
     fn status_line_groups_usage_and_balance_on_the_left() {
-        use crate::llm::{Balance, BalanceInfo};
         let palette = Palette::mocha();
         let snap = Snapshot {
             model: "deepseek-flash".into(),
@@ -516,18 +570,7 @@ mod tests {
             budget: 920_576,
             ..Default::default()
         };
-        let balance = Balance {
-            is_available: true,
-            balance_infos: vec![BalanceInfo {
-                currency: "CNY".into(),
-                total_balance: "110.00".into(),
-                granted_balance: "10.00".into(),
-                topped_up_balance: "100.00".into(),
-            }],
-        };
-        let text = balance_text(&balance).expect("有明细就有文本");
-        assert_eq!(text, "¥110.00");
-        let left = "deepseek-flash high · ~/Projects/pie │ 24,048/920,576 (2.6%) │ ¥110.00";
+        let left = "deepseek-flash high · ~/Projects/pie │";
 
         // 空闲：左边一串常驻信息，右边什么都没有（剩下的都是填空）
         let idle = line_text(&status_line(
@@ -536,17 +579,18 @@ mod tests {
             Activity::Idle,
             0,
             Instant::now(),
-            // 宽度要放得下「视图指示 + 名字 + 用量 + 余额」——这个用例关心的是两段不互相推挤
+            // 宽度要放得下「名字 + 环 + 百分比」——这个用例关心的是两段不互相推挤
             120,
-            Some(&text),
+            ApiHealth::Ok,
             true,
         ));
-        assert!(idle.starts_with(left), "用量/余额都挨着名字：{idle:?}");
-        assert_eq!(idle.chars().count(), 120, "整行照旧填满：{idle:?}");
+        assert!(idle.starts_with(left), "上下文占比挨着名字：{idle:?}");
         assert!(
-            idle[left.len()..].trim().is_empty(),
-            "空闲时右边不该有东西：{idle:?}"
+            idle.contains("3%"),
+            "24048/920576 = 2.6% 四舍五入到 3%：{idle:?}"
         );
+        assert_eq!(idle.chars().count(), 120, "整行照旧填满：{idle:?}");
+        assert!(!idle.contains("Waiting"), "空闲时右边不该有东西：{idle:?}");
 
         // 忙时：活动指示贴到右边缘，左边的常驻信息一列不挪
         let since = Instant::now();
@@ -557,7 +601,7 @@ mod tests {
             0,
             Instant::now(),
             120,
-            Some(&text),
+            ApiHealth::Ok,
             true,
         ));
         assert!(busy.starts_with(left), "左边不动：{busy:?}");
@@ -567,7 +611,7 @@ mod tests {
         );
         assert_eq!(busy.chars().count(), 120, "{busy:?}");
 
-        // 窄窗口：名字截尾，但用量/余额（左）与活动指示（右）都还在
+        // 窄窗口：名字截尾，但占比（左）与活动指示（右）都还在
         let narrow = line_text(&status_line(
             &palette,
             &snap,
@@ -575,11 +619,11 @@ mod tests {
             0,
             Instant::now(),
             40,
-            Some(&text),
+            ApiHealth::Ok,
             true,
         ));
         assert!(narrow.contains('…'), "名字截尾：{narrow:?}");
-        assert!(narrow.contains("¥110.00"), "{narrow:?}");
+        assert!(narrow.contains("3%"), "{narrow:?}");
         assert!(narrow.ends_with("Waiting… 0.0s"), "{narrow:?}");
     }
 
@@ -660,7 +704,7 @@ mod tests {
                 0,
                 now,
                 100,
-                None,
+                ApiHealth::Unknown,
                 focused,
             )
         };
@@ -699,7 +743,16 @@ mod tests {
         assert_eq!(line_text(&on), line_text(&off), "变的是颜色，不是文本");
 
         // 空闲（右边没活动指示）：失焦时名字一样变灰
-        let idle = status_line(&palette, &snap, Activity::Idle, 0, now, 100, None, false);
+        let idle = status_line(
+            &palette,
+            &snap,
+            Activity::Idle,
+            0,
+            now,
+            100,
+            ApiHealth::Unknown,
+            false,
+        );
         assert_eq!(accent_spans(&idle), 0, "{idle:?}");
         assert_eq!(name_span(&idle).style.fg, Some(palette.muted));
     }
@@ -725,6 +778,20 @@ mod tests {
     }
 
     /// 新会话（还没任何 provider 上报）显示 `0/<预算> (0.0%)`，而不是 `0 calls`。
+    /// 上下文环：12 个外圈点顺时针点亮。0% 全空、100% 全亮。
+    #[test]
+    fn ring_lights_up_clockwise() {
+        // 0% → 两个空白 braille（看不见，靠旁边的 `0%` 说明）
+        assert_eq!(ring(0.0), "\u{2800}\u{2800}");
+        // 100% → 外圈 12 点全亮（左半格 = 左列全 + 两个右上右下，右半格同理）
+        assert_eq!(ring(100.0), "\u{289f}\u{28f9}");
+        // 50% → 上边 4 点 + 右边 2 点
+        assert_eq!(ring(50.0), "\u{2811}\u{2871}");
+        // 超范围不 panic、不越界
+        assert_eq!(ring(-5.0), ring(0.0));
+        assert_eq!(ring(150.0), ring(100.0));
+    }
+
     #[test]
     fn status_line_shows_zero_usage_before_any_report() {
         let palette = Palette::mocha();
@@ -741,10 +808,11 @@ mod tests {
             0,
             Instant::now(),
             100,
-            None,
+            ApiHealth::Unknown,
             true,
         ));
-        assert!(text.contains("0/920,576 (0.0%)"), "{text}");
+        // 上下文占比现在是一个环 + 百分比（绝对值不上了）
+        assert!(text.contains("0%"), "{text}");
         assert!(!text.contains("calls"), "{text}");
 
         // 窗口没配（预算 0）→ 没有分母，整块不显示
@@ -760,10 +828,10 @@ mod tests {
             0,
             Instant::now(),
             100,
-            None,
+            ApiHealth::Unknown,
             true,
         ));
-        // 没有用量 / 余额块 → 一个分隔符都不剩（视图指示 `cr` 里也没有）
+        // 没有用量块 → 一个分隔符都不剩（视图指示 `cr` 里也没有）
         assert_eq!(text.matches('│').count(), 0, "{text}");
         assert!(!text.contains("calls"), "{text}");
     }

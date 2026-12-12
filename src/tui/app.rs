@@ -334,10 +334,18 @@ pub struct App {
     focused: bool,
     /// 上一帧的输入文本（用来发现「输入变了」→ 恢复面板）
     last_input: String,
-    /// 余额（状态栏右下角那一小段，`status::balance_text` 的产物）；`None` = 没拿到
+    /// 余额（`/balance` 的产物）；`None` = 没拿到。**不再上了状态栏**（那块给了上下文环）。
     balance: Option<String>,
-    /// 余额接口是否可用（查成功过）→ 回合结束后自动再查一次；失败过就不再每回合白试
+    /// 余额接口是否可用（查成功过）—— 让 `/balance` 失败时能说清“端点不支持”还是“真的查挂了”
     balance_supported: bool,
+    /// 端点健康态 —— 它就是状态栏那个上下文环的**颜色**。
+    ///
+    /// 由**最近一次请求**的结果定：服务端正常回了（哪怕 4xx / `/models` 或余额能查到）= 绿；
+    /// 连不上 / 超时 / 401·403 = 红；还没请求过 = 灰。
+    ///
+    /// 为什么需要它：以前这个信号是“余额能不能查到”（状态栏那个 `¥405.30`）。
+    /// 余额不再常驻之后，得有个别的东西区分「连不上」和「刚启动还没请求过」。
+    health: status::ApiHealth,
     /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Session::aturn`）
     max_steps: Option<usize>,
     stream: Option<bool>,
@@ -533,6 +541,7 @@ impl App {
             last_input: String::new(),
             balance: None,
             balance_supported: false,
+            health: status::ApiHealth::Unknown,
             max_steps,
             stream,
             pending_foreground: None,
@@ -588,8 +597,9 @@ impl App {
         }
         // 启动不再往消息流里推一行键位提示：底栏已经在显示键位、`/help` 有完整命令表，
         // 那一行只会在每次开新会话时把历史区顶掉一行。
+        // 也不在启动 / 回合结束时自动查余额：那块不再上状态栏，要就 `/balance` 手动问
+        //（健康态由 `spawn_fetch_models` 与每回合的结果提供）。
         self.spawn_fetch_models();
-        self.spawn_fetch_balance(false);
         while !self.should_quit {
             // 待办的**前台作业**（`!!cmd`）：让出终端 → 子进程跑完 → 收回终端 + 全量重画。
             //
@@ -971,7 +981,11 @@ impl App {
         self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
         match event {
             // 回合之外的旁路结果：后台取回的数据（模型列表 / 思考档位 / 索引 / 余额），只改字段
-            UiEvent::Models(models) => self.models = models,
+            UiEvent::Models(models) => {
+                // 能拉到模型列表 = 端点通 → 环变绿（这是启动时的第一份健康信号）。
+                self.health = status::ApiHealth::Ok;
+                self.models = models;
+            }
             UiEvent::ThinkingLevels(levels) => self.on_thinking_levels(levels),
             UiEvent::FilesIndex(result) => self.on_files_index(result),
             UiEvent::Balance(result) => self.on_balance(result),
@@ -1097,7 +1111,11 @@ impl App {
         self.index_stale = true;
         match result {
             Ok(text) if text == crate::cancel::CANCEL_TEXT => self.on_turn_cancelled(),
-            Ok(text) => self.on_turn_text(&text),
+            Ok(text) => {
+                // 回合跑完了 = 端点正常
+                self.health = status::ApiHealth::Ok;
+                self.on_turn_text(&text)
+            }
             Err(e) => self.on_turn_failed(&e),
         }
         // 回合里若新建了助手 cell，去掉尾部的空行（没有正文的回合不留空块）
@@ -1112,10 +1130,6 @@ impl App {
         self.snapshot = snapshot;
         self.snapshot.busy = false;
         self.input.move_cursor_end();
-        // 刚花掉一点 token，顺手把余额刷新一下（只在接口确实可用时）
-        if self.balance_supported {
-            self.spawn_fetch_balance(false);
-        }
     }
 
     /// 用户按了停止：没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹。
@@ -1142,6 +1156,8 @@ impl App {
 
     /// 回合失败：错误进消息流，并把「空输入回车 = 重试」置上。
     fn on_turn_failed(&mut self, e: &LlmError) {
+        // 连不上 / 超时 / 鉴权被拒 → 环标红；能拿到响应就是绿的（4xx/5xx 也是通了）
+        self.health = health_of(e);
         self.transcript.cells.push(Cell::Error(format!("{e}")));
         // 失败后**不再要求用户手打一句"继续"**：空输入回车就重试（见 `submit`）。
         // 这句提示不再单独占一行：输入框的 placeholder 此时已经变成「⏎ 重试」
@@ -1172,9 +1188,14 @@ impl App {
             Ok(balance) => {
                 self.balance = status::balance_text(&balance);
                 self.balance_supported = true;
+                self.health = status::ApiHealth::Ok;
             }
-            // 拿不到（非 DeepSeek 端点常见）→ À 降级成「不显示」，也不每回合再试
-            Err(_) => self.balance_supported = false,
+            // 拿不到（非 DeepSeek 端点常见）→ 不显示，也不每回合再试。
+            // 但**失败的原因有用**：连不上 / 超时就该把环标红（与余额无关）。
+            Err(e) => {
+                self.balance_supported = false;
+                self.health = health_of(&e);
+            }
         }
     }
 
@@ -2990,10 +3011,10 @@ impl App {
         });
     }
 
-    /// 后台查一次余额（启动时、每回合结束后、`/balance` 共用）。
+    /// 后台查一次余额 —— **只给 `/balance` 用**（不再常驻状态栏，也不再每回合自动刷）。
     ///
-    /// `report` = 用户主动问的（`/balance`）：成败都把话说到（进消息流的 Notice）。
-    /// 失败不当错误抛：非 OpenAI 兼容端点大多没这个接口（一般回 404）。
+    /// 失败不当错误抛：非 OpenAI 兼容端点大多没这个接口（一般回 404）。但**失败原因有用**：
+    /// `on_balance` 会据此把端点健康态标红（连不上 / 超时），那个就是状态栏环的颜色。
     ///
     /// ⚠ 只借一下会话锁把客户端**克隆**出来：HTTP 请求不占会话锁（否则回合进行中
     /// 查余额会被一个长回合堵住）。
@@ -3005,7 +3026,11 @@ impl App {
             let result = llm.fetch_balance().await;
             if report {
                 let text = match &result {
-                    Ok(balance) => format!("余额：\n{}", status::balance_detail(balance)),
+                    Ok(balance) => match status::balance_text(balance) {
+                        // 第一行给一行摘要，明细在下面
+                        Some(one) => format!("余额：{one}\n{}", status::balance_detail(balance)),
+                        None => format!("余额：\n{}", status::balance_detail(balance)),
+                    },
                     Err(e) => format!("余额查询失败：{e}"),
                 };
                 let _ = tx.send(UiEvent::Notice(text));
@@ -3402,7 +3427,7 @@ impl App {
                 self.frame,
                 now,
                 width,
-                self.balance.as_deref(),
+                self.health,
                 self.focused,
                 &self.status_extra,
             )),
@@ -3719,6 +3744,20 @@ fn hotkey_input(key: &KeyEvent) -> Option<crate::wasm::KeyInput> {
 /// 粘贴文本里的换行统一成 `\n`（bracketed paste 里可能是 CRLF；孤立 `\r` 当换行）。
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// 一次请求失败说明端点怎么样 —— 状态栏那个上下文环的颜色就是它。
+///
+/// 分两类：
+/// - **连不上 / 超时 / 鉴权被拒** → `Down`（红）；
+/// - 其余（能拿到 HTTP 响应，哪怕是 4xx/5xx；或者协议错 / 流断了）→ `Ok`（绿）：
+///   通信是通的，只是这次请求本身不行。
+fn health_of(e: &LlmError) -> status::ApiHealth {
+    match e {
+        LlmError::Transport(_) | LlmError::Timeout { .. } => status::ApiHealth::Down,
+        LlmError::Api { status, .. } if *status == 401 || *status == 403 => status::ApiHealth::Down,
+        _ => status::ApiHealth::Ok,
+    }
 }
 
 /// 面板一行按**显示宽度**折行（首行不动，续行缩进两格）。
@@ -4658,7 +4697,7 @@ mod tests {
         let screen = app.render_to_string(80, 24);
         let flat = squash(&screen);
         assert!(!flat.contains("0calls"), "不再显示 0 calls：{screen}");
-        assert!(flat.contains("0/920,576(0.0%)"), "新会话按 0 算：{screen}");
+        assert!(flat.contains("0%"), "新会话按 0% 算：{screen}");
         assert!(
             !flat.contains("Tab补全命令"),
             "启动不推键位提示行：{screen}"
@@ -5591,16 +5630,17 @@ mod tests {
         assert!(flat.contains("Esc停止"), "忙时提示 Esc：{flat}");
     }
 
-    /// 状态栏（模型 / 目录 / 用量 / 活动）在最**下**方，屏幕第一行就是消息流。
-    /// 余额事件 → 状态栏**左边**出现 `¥110.00`（跟在用量后面）；活动指示独占**右边**。
+    /// 状态栏（模型 / 目录 / 环 / 活动）在最**下**方，屏幕第一行就是消息流。
+    ///
+    /// 余额事件现在**不再上状态栏**（那块给了上下文环）—— 它只负责把端点标记为健康，
+    /// 那个标记就是环的颜色。
     #[test]
-    fn balance_lands_in_the_status_bar() {
+    fn balance_marks_the_endpoint_healthy_but_stays_off_the_bar() {
+        use crate::tui::status::ApiHealth;
         let mut app = test_app();
         app.transcript.cells.push(Cell::User("你好".into()));
-        // 100 列：名字 + 用量 + 余额 + 右侧的活动指示都放得下，名字不会被截
         let (w, h) = (100u16, 16u16);
-        let before = app.render_to_string(w, h);
-        assert!(!before.contains('¥'), "还没拿到就不显示：{before}");
+        assert_eq!(app.health, ApiHealth::Unknown, "启动时还没验证过");
 
         app.on_turn_event(UiEvent::Balance(Ok(crate::llm::Balance {
             is_available: true,
@@ -5614,34 +5654,31 @@ mod tests {
         let screen = app.render_to_string(w, h);
         let status = screen.lines().last().expect("状态栏在最后一行");
         assert!(status.starts_with("deepseek-flash high ·"), "{status:?}");
+        assert_eq!(app.health, ApiHealth::Ok, "能查到余额 = 端点通");
+        assert!(app.balance_supported, "查成功过");
         assert!(
-            status.contains("0/920,576 (0.0%) │ ¥110.00"),
-            "余额紧跟在用量后面（都在左边）：{status:?}"
+            !screen.contains('¥'),
+            "余额不再上状态栏（要就 /balance 手动问）：{screen}"
         );
-        assert!(app.balance_supported, "查成功过 → 以后每回合刷新");
+        // 上下文占比还在，位置没变
+        assert!(status.contains("0%"), "{status:?}");
 
-        // 活动指示转圈/计时贴到右边（不会把用量/余额推来推去）
+        // 活动指示转圈/计时仍贴到右边
         app.activity = Activity::Waiting {
             since: Instant::now(),
         };
-        let screen = app.render_to_string(w, h);
-        let status = screen.lines().last().unwrap();
-        assert!(status.starts_with("deepseek-flash high ·"), "{status:?}");
+        let status = app.render_to_string(w, h);
+        let status = status.lines().last().unwrap();
         assert!(status.ends_with("Waiting… 0.0s"), "{status:?}");
-        assert!(status.contains("¥110.00"), "{status:?}");
 
-        // 查询失败（非 DeepSeek 端点常见）→ 不再自动重试；已显示的值先留着
+        // 连不上 → 环标红（这才是「API 是否连上」的判据）
         app.activity = Activity::Idle;
-        app.on_turn_event(UiEvent::Balance(Err(LlmError::Protocol("404".into()))));
+        app.on_turn_event(UiEvent::Balance(Err(LlmError::Timeout {
+            what: "余额",
+            secs: 3600.0,
+        })));
+        assert_eq!(app.health, ApiHealth::Down, "超时 = 连不上");
         assert!(!app.balance_supported);
-        assert!(
-            app.render_to_string(w, h)
-                .lines()
-                .last()
-                .unwrap()
-                .contains("¥110.00"),
-            "拿不到新的就先留旧的"
-        );
     }
 
     /// `/thinking` 改了深度 → 状态栏（快照）跟着变；补全面板的「← 当前」也读同一份。
@@ -5735,7 +5772,7 @@ mod tests {
         let rows: Vec<&str> = screen.lines().collect();
         let last = squash(rows[h as usize - 1]);
         assert!(last.contains("deepseek-flash"), "状态栏在最下：\n{screen}");
-        assert!(last.contains("0/920,576"), "带上下文用量：\n{screen}");
+        assert!(last.contains("0%"), "带上下文占比：\n{screen}");
         // 第一行就是消息流内容（没有顶栏了）
         assert!(
             squash(rows[0]).contains("›你好"),
