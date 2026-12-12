@@ -383,14 +383,23 @@ pub fn stream(key: &str, chunk: impl Into<String>) {
     }));
 }
 
+/// 出口是**进程级**的 → 几个用例并行会互相抢 sink，必须串行化（不串行会随机假红，见过）。
+///
+/// 住文件作用域（不在 `mod tests` 里）是因为别的模块的用例也要装 sink：
+/// `bash` 的流式用例就靠它跟这里的用例抢同一把锁。
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// 出口是**进程级**的 → 几个用例并行会互相抢 sink，串行化（不串行会随机假红，见过）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock_ok()
+        super::test_serial()
     }
 
     fn ask_req(prompt: &str) -> Ask {

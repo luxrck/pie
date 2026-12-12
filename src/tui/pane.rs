@@ -52,8 +52,17 @@ pub enum Cell {
     Assistant {
         text: String,
     },
-    /// 思考耗时（一轮结束留痕：`• Thought for 3.4s`）
-    Thought(Duration),
+    /// 思考（一轮结束留痕：`• Thought for 3.4s`；点开看正文）。
+    ///
+    /// 正文来自 `Message.reasoning_content`（会话文件里本来就有，也必须原样回传给
+    /// DeepSeek）；**流式期不显示**——只在结算后可以点开看。
+    Thought {
+        ms: Duration,
+        /// `None` / 空白 = 没有正文可展开（没返回思考内容的 provider）
+        text: Option<String>,
+        /// 用户点开了吗（与 `Cell::Tool` 同一套）
+        expanded: bool,
+    },
     /// 回合结束的时刻（`2026-11-11 17:54`，**居中**）：轮与轮之间的分界，由 TUI 在 `TurnDone` 时现取。
     ///
     /// 自描述：会话文件里没有「每轮什么时候结束」这个字段，所以 `-r` 回放（[`Cell::from_messages`]）
@@ -189,8 +198,37 @@ impl Cell {
                 *expanded = !*expanded;
                 true
             }
+            // 思考行：有正文才可展开（没返回思考内容的 provider 点了也没东西）
+            Cell::Thought { expanded, text, .. } if text.is_some() => {
+                *expanded = !*expanded;
+                true
+            }
             _ => false,
         }
+    }
+
+    /// 把刚写进历史的那条 assistant 的**思考正文**挂到最近一条「思考行」上。
+    ///
+    /// 为什么不在流式期攒：正文在 `Message` 事件里是**一次到齐**的（`reasoning_content`），
+    /// 而 UI 只在结算时建那一行——所以这里只做一次赋值，不需要在 `App` 里攒一份文本。
+    ///
+    /// 返回 `true` = 挂上了（调用方不必再管）。
+    pub fn attach_thought_text(cells: &mut [Cell], text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        for cell in cells.iter_mut().rev() {
+            if let Cell::Thought {
+                text: t, expanded, ..
+            } = cell
+                && t.is_none()
+            {
+                *t = Some(text.to_string());
+                *expanded = false;
+                return true;
+            }
+        }
+        false
     }
 
     /// 历史回放（resume）：把会话消息转成消息流单元格。
@@ -250,9 +288,14 @@ impl Cell {
                     }
                 }
                 "assistant" => {
-                    // 实时视图里「思考」是 TUI 现算的一行；回放靠会话里的 `thought_ms` 还原
+                    // 实时视图里「思考」是 TUI 现算的一行；回放靠会话里的 `thought_ms` 还原，
+                    // 正文靠 `reasoning_content`（本来就在会话文件里，也本来就要回传给模型）。
                     if let Some(ms) = m.thought_ms {
-                        cells.push(Cell::Thought(Duration::from_millis(ms)));
+                        cells.push(Cell::Thought {
+                            ms: Duration::from_millis(ms),
+                            text: m.reasoning_content.clone().filter(|t| !t.trim().is_empty()),
+                            expanded: false,
+                        });
                     }
                     let text = m.content_text();
                     if !text.trim().is_empty() {
@@ -450,15 +493,41 @@ impl CellBlock {
                     self.push_line(line, 0, width, None);
                 }
             }
-            Cell::Thought(d) => self.push_line(
-                Line::from(Span::styled(
-                    format!("• Thought for {}", fmt_duration(*d)),
-                    palette.style_faint(),
-                )),
-                0,
-                width,
-                None,
-            ),
+            Cell::Thought { ms, text, expanded } => {
+                self.push_line(
+                    Line::from(Span::styled(
+                        format!("• Thought for {}", fmt_duration(*ms)),
+                        palette.style_faint(),
+                    )),
+                    0,
+                    width,
+                    None,
+                );
+                if *expanded && let Some(text) = text {
+                    // 思考正文按普通文本画（不跑 markdown：它是次要信息，而且大多是小段英文/半句
+                    // 中文）。与工具正文同一条规矩：缩进两格、截到 `TOOL_BODY_LINES` 行。
+                    let total = text.lines().count();
+                    for line in text.lines().take(TOOL_BODY_LINES) {
+                        self.push_line(
+                            Line::from(Span::styled(format!("  {line}"), palette.style_faint())),
+                            0,
+                            width,
+                            None,
+                        );
+                    }
+                    if total > TOOL_BODY_LINES {
+                        self.push_line(
+                            Line::from(Span::styled(
+                                format!("    …（已省略 {} 行）", total - TOOL_BODY_LINES),
+                                palette.style_faint(),
+                            )),
+                            0,
+                            width,
+                            None,
+                        );
+                    }
+                }
+            }
             Cell::Clock(text) => {
                 // 居中：左边补空白当**行首装饰**（`indent`）——选区 / 复制按 `Row::indent` 跳过它，
                 // 所以复制出来只有时刻本身。不用 `Line::alignment`：那样 `Row` 里的列号与实际
@@ -815,7 +884,9 @@ fn cell_key(cell: &Cell) -> u64 {
         }
         Cell::Retry { text, .. } => text_sig(text, &mut h),
         Cell::Assistant { text } => text_sig(text, &mut h),
-        Cell::Thought(d) => d.hash(&mut h),
+        Cell::Thought { ms, text, expanded } => {
+            (*ms, text.as_ref().map_or(0, String::len), *expanded).hash(&mut h);
+        }
         Cell::Tool {
             summary,
             status,
@@ -1336,6 +1407,39 @@ mod tests {
         assert_eq!(whole.len(), cells.len());
     }
 
+    /// 回放把 `reasoning_content` 一起带上：思考行展开后有正文可看（不必重新跑一遍）。
+    #[test]
+    fn replay_keeps_the_thinking_text_for_expanding() {
+        let msg = Message {
+            role: "assistant".into(),
+            content: Some(crate::llm::Content::Text("答复".into())),
+            thought_ms: Some(3400),
+            reasoning_content: Some("先看 A，再看 B。".into()),
+            ..Default::default()
+        };
+        let cells = Cell::from_messages(&[msg]);
+        match &cells[0] {
+            Cell::Thought { text, expanded, .. } => {
+                assert_eq!(text.as_deref(), Some("先看 A，再看 B。"));
+                assert!(!expanded, "默认收起");
+            }
+            _ => panic!("第一条该是思考行"),
+        }
+
+        // 空白思考内容 = 没东西可展开（不能让它看起来可点）
+        let blank = Message {
+            role: "assistant".into(),
+            content: Some(crate::llm::Content::Text("答复".into())),
+            thought_ms: Some(1000),
+            reasoning_content: Some("   ".into()),
+            ..Default::default()
+        };
+        match &Cell::from_messages(&[blank])[0] {
+            Cell::Thought { text, .. } => assert!(text.is_none(), "空白不该变成可展正文"),
+            _ => panic!("第一条该是思考行"),
+        }
+    }
+
     /// 回放看 tool 消息上的**结构化 `failed`**（新会话）；没有那个字段的旧会话退回嗅文本
     /// ——正文里已经没有 `[exit=…]` 头了，光靠文本分不出成败。
     #[test]
@@ -1357,7 +1461,7 @@ mod tests {
         match cell {
             Cell::User(_) => "user",
             Cell::Assistant { .. } => "assistant",
-            Cell::Thought(_) => "thought",
+            Cell::Thought { .. } => "thought",
             Cell::Tool { .. } => "tool",
             Cell::Notice(_) => "notice",
             Cell::Plain { .. } => "plain",
@@ -1404,7 +1508,7 @@ mod tests {
         // 「思考」那行要排在正文之前
         let thought = cells
             .iter()
-            .position(|c| matches!(c, Cell::Thought(_)))
+            .position(|c| matches!(c, Cell::Thought { .. }))
             .expect("有 thought_ms 就该有一行 Thought");
         let answer = cells
             .iter()
@@ -1415,7 +1519,7 @@ mod tests {
         assert_eq!(
             cells
                 .iter()
-                .filter(|c| matches!(c, Cell::Thought(_)))
+                .filter(|c| matches!(c, Cell::Thought { .. }))
                 .count(),
             1
         );
@@ -1472,7 +1576,11 @@ mod tests {
         let mut cells = vec![
             Cell::User("你好\n第二行".into()),
             Cell::assistant("前"),
-            Cell::Thought(Duration::from_millis(3400)),
+            Cell::Thought {
+                ms: Duration::from_millis(3400),
+                text: None,
+                expanded: false,
+            },
             Cell::Tool {
                 name: "bash".into(),
                 summary: "pwd".into(),

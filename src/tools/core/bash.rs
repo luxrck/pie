@@ -588,6 +588,8 @@ mod tests {
     /// `key = None` 一个字节都不发（一次性模式 / 不需要实时输出的调用方）。
     #[test]
     fn streamer_throttles_and_caps() {
+        // `ui::install` 是全局槽：与其它装 sink 的用例串起来（否则并行时会互相偷）
+        let _serial = crate::ui::test_serial();
         let (got, _guard) = sink();
 
         // 小块：先攒着，收尾时一次发出去
@@ -629,8 +631,13 @@ mod tests {
 
     /// 真跑一个子进程：`collect` 会把它吐的东西**边读边推**（key = 这次调用的 id），
     /// 而最终正文仍是完整的一份。
+    ///
+    /// 锁要跨 await 握着（不握着的话中间被别的用例抢走 sink，断言就随机假红）——
+    /// 这里不存在“持锁等同一把锁”的环形，所以允许。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn collect_streams_while_running() {
+        let _serial = crate::ui::test_serial();
         let (got, _guard) = sink();
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c")

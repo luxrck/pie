@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（思考行可点开看正文；流式期仍然不画）
+
+“实时看思考”不做（明确不要），但**结算后的那一行现在能点开看正文**。
+
+- `Cell::Thought(Duration)` → `Thought { ms, text, expanded }`；正文来自
+  **`Message.reasoning_content`** —— 它在会话文件里本来就有，而且本来就必须原样回传给
+  DeepSeek（不回 400），所以不需要新存一份、也不需要改 entry 格式；
+- 实时路径：结算（`settle_thought`）只建**没有正文**的那行；正文随 `TurnEvent::Message`
+  一次到齐后挂上去（`Cell::attach_thought_text`）—— 流式期不攒、不画（用户不要）；
+- 回放路径：`Cell::from_messages` 直接把 `reasoning_content` 带进 cell（空白的当没有），
+  `-r` 回来后点开也能看；
+- 渲染：折叠时仍然是 `• Thought for 2.3s` 一行；展开时正文按普通文本（faint、缩进两格、
+  截到 `TOOL_BODY_LINES` 行），不跑 markdown（它是次要信息）；
+- 点击复用上一步的机制（`toggle_expand` 扩到 `Thought` 有正文时）。
+
+验收：666 lib 全绿（新增 2 条：回放带正文 / 空白不算可展开；实时路径挂上正文后点开看得到）；
+clippy 10 / rustdoc 0 / fmt 干净。
+
 ## 2026-12-13（`bash` 也能实时输出：流式 key 从工具名换成 **call id**）
 
 以前只有 `exec` 有实时输出：`bash` 的 `collect()` 是 `read_to_end`，命令输出跑完才一次性出现。

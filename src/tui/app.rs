@@ -976,9 +976,10 @@ impl App {
                 status,
                 ..
             } => self.on_tool_result(&id, &name, &text, status),
-            // 完整消息：消息流是**增量拼**出来的（`ContentDelta` / `ToolCall` / `ToolResult`），
-            // 不再消费这条 —— 否则同一段正文会显示两遍。
-            TurnEvent::Message { .. } => {}
+            // 完整消息：正文 / 工具调用都是**增量拼**出来的（`ContentDelta` / `ToolCall`），
+            // 不再拿它重画 —— 否则同一段会显示两遍。**只借它把思考正文挂上去**：
+            // `reasoning_content` 只在这条消息上一次到齐（流式期的 delta 我们故意不用）。
+            TurnEvent::Message { message } => self.on_message_thought(&message),
         }
     }
 
@@ -1173,13 +1174,35 @@ impl App {
     }
 
     /// 思考结算：首个正文/工具/回合结束时把耗时留成一行（太短的不留）。
+    ///
+    /// 正文不在这里：它随 `Message` 事件一次到齐（[`Self::on_message_thought`] 挂上去）。
+    /// 为什么不在流式期攼：用户明确不要“实时看思考正文”，而攼着不画只是白花内存。
     fn settle_thought(&mut self) {
         let Some(start) = self.thought_started.take() else {
             return;
         };
         let elapsed = Instant::now().saturating_duration_since(start);
         if elapsed >= THOUGHT_TRACE_MIN {
-            self.transcript.cells.push(Cell::Thought(elapsed));
+            self.transcript.cells.push(Cell::Thought {
+                ms: elapsed,
+                text: None,
+                expanded: false,
+            });
+        }
+    }
+
+    /// 把这条 assistant 的思考正文挂到最近一条思考行上（**不重画正文**）。
+    ///
+    /// 没返回思考内容的 provider（OpenAI o 系列）→ `reasoning_content` 是 `None`，什么都不做。
+    fn on_message_thought(&mut self, message: &crate::llm::Message) {
+        if message.role != "assistant" {
+            return;
+        }
+        let Some(text) = message.reasoning_content.as_deref() else {
+            return;
+        };
+        if Cell::attach_thought_text(&mut self.transcript.cells, text) {
+            self.needs_draw = true;
         }
     }
 
@@ -4475,9 +4498,11 @@ mod tests {
         let mut app = test_app();
         app.transcript.cells.push(Cell::User("你好".into()));
         Cell::push_assistant_text(&mut app.transcript.cells, "**在**的");
-        app.transcript
-            .cells
-            .push(Cell::Thought(Duration::from_millis(2100)));
+        app.transcript.cells.push(Cell::Thought {
+            ms: Duration::from_millis(2100),
+            text: None,
+            expanded: false,
+        });
         app.transcript.cells.push(Cell::Tool {
             name: "bash".into(),
             summary: "pwd".into(),
@@ -5018,6 +5043,46 @@ mod tests {
             !flat.contains("我是第一条"),
             "c1 的流式内容已被结果替换：{flat}"
         );
+    }
+
+    /// 思考行结算后可以**点开看正文**。
+    ///
+    /// 正文来自 `Message.reasoning_content`（随 `Message` 事件一次到齐）—— 流式期**不画**，
+    /// 只在结算完的那行后面展开（用户要的就是这个：不实时，但回头能看）。
+    #[test]
+    fn clicking_a_thought_row_shows_its_text() {
+        let mut app = test_app();
+        // 实时路径：结算先建一行（正文还没到）
+        app.transcript.cells.push(Cell::Thought {
+            ms: Duration::from_millis(2300),
+            text: None,
+            expanded: false,
+        });
+        app.on_turn_event(UiEvent::Turn(TurnEvent::Message {
+            message: crate::llm::Message {
+                role: "assistant".into(),
+                content: Some(crate::llm::Content::Text("答复".into())),
+                reasoning_content: Some("先看 A，再看 B。".into()),
+                thought_ms: Some(2300),
+                ..Default::default()
+            },
+        }));
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("Thoughtfor2.3s"), "{flat}");
+        assert!(!flat.contains("先看A"), "折叠时不画正文：{flat}");
+
+        // 点一下那一行：正文展开
+        let (x, y) = (app.body.x + 2, app.body.y);
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(flat.contains("先看A，再看B。"), "点开看思考正文：{flat}");
+
+        // 再点一次：收起
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let flat = squash(&app.render_to_string(60, 20));
+        assert!(!flat.contains("先看A"), "再点该收起：{flat}");
     }
 
     #[test]
