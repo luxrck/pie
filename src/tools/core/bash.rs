@@ -655,12 +655,15 @@ mod tests {
             }
             other => panic!("该正常结束：{other:?}"),
         }
+        // 只看**我这个 key** 的：`ui::stream` 是进程级的，同一个测试二进制里别的用例（`session`
+        // 那边跑真 `bash`）也会往它里推。
         let seen = got.lock().unwrap();
-        let joined: String = seen.iter().map(|(_, c)| c.clone()).collect();
+        let mine: Vec<String> = seen
+            .iter()
+            .filter(|(k, _)| k == "call-1")
+            .map(|(_, c)| c.clone())
+            .collect();
+        let joined = mine.concat();
         assert_eq!(joined, "a\nb\n", "流式那一份也得一字不差：{seen:?}");
-        assert!(
-            seen.iter().all(|(k, _)| k == "call-1"),
-            "key 是 call id：{seen:?}"
-        );
     }
 }

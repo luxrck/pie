@@ -1748,6 +1748,9 @@ impl App {
     /// 默默换人设比“规则陈旧一点”难查得多。要新的一套就重开一个 `pie`。
     /// 提示词里只有 `runtime` 那一节跟着变（本来就说的是“现在在哪”）。
     ///
+    /// **回执只一行**（`已切换工作目录：<路径>`）：这些“哪些没变”说一次让人知道就行，每次都弹
+    /// 一整句长文案只会让人不再读它（另外 `Notice` 不渲染 markdown，写 `**不变**` 会原样露星号）。
+    ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
     /// 由 `Session::aturn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
     /// 消息流里那条 `Notice` 才是给人看的。
@@ -1765,36 +1768,19 @@ impl App {
             return;
         }
         let cwd = std::env::current_dir().unwrap_or(target);
-        // 数据根**不动**（启动时定死）。但新目录若带 `.pie/`，用户很可能以为切过去了 → 说明白。
-        let mut tail = String::new();
-        let local = cwd.join(".pie");
-        if local.is_dir() && local != self.storage.root {
-            tail.push_str(&format!(
-                "；数据目录不变，仍用 {}（这个目录有 .pie/，重启 `pie` 才会用它）",
-                self.storage.root.display()
-            ));
-        }
-        // 只换 cwd：提示词**不重拼**（还是开会话时那套），所以回执要把“哪些没变”说清楚 ——
-        // 否则用户会照旧以为“换了目录 = 换了项目规则”。
+        // 唯一值得额外提一句的例外：新目录带 `.pie/` 但本次会话**不会**用它（数据根启动时定死）
+        // —— 不说的话用户会以为切过去了。其余一律不说，回执就一行。
+        let tail = if cwd.join(".pie").is_dir() && cwd.join(".pie") != self.storage.root {
+            "（这个目录有 .pie/，重启 `pie` 才用）"
+        } else {
+            ""
+        };
+        // 只换 cwd（提示词 / 项目根 / 数据目录都不动）。为什么不在回执里逐条声明：这是**每次切目录**
+        // 都会弹出的一行，“哪些没变”属于文档的事 —— 把人天天看的东西写成一整句长文案只会让人
+        // 不再读它。
         self.with_session_mut("切工作目录", |s| {
-            // 重拼前的层（就是 messages[0] 里实际用的那几层）——重拼之后算不出来，先拍一份。
-            let layers: Vec<String> = crate::config::prompt_layers(&s.config)
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            let ws = s
-                .config
-                .workspace
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "（无项目根，只按 cwd）".to_string());
             s.adopt_process_cwd();
-            format!(
-                "已切换工作目录：{}；提示词**不变**（仍是项目根 {ws} 那套：{}）；\
-                 要新的一套请重开 `pie`{tail}",
-                cwd.display(),
-                layers.join(" → ")
-            )
+            format!("已切换工作目录：{}{tail}", cwd.display())
         });
         // `@` 补全的索引与补全会话都是按旧 cwd 建的 → 作废，下次用会在新目录重建
         self.file_index = None;
@@ -3735,12 +3721,19 @@ mod tests {
             matches!(app.transcript.cells.last(), Some(Cell::Notice(t)) if t.contains(&text)),
             "消息流里应有一条带新路径的 Notice"
         );
-        // 新目录有 `.pie/` → 必须说明「本次会话仍用旧根，重启才切」；另外要把“提示词没变”说清楚
+        // 新目录有 `.pie/` → 要提一句“本次会话不会用它”；**其余一律不说**（回执只一行，
+        // 这是每次切换都弹出的东西 —— 写长了就没人读了）。
         let notice = last_notice(&app);
-        assert!(notice.contains("数据目录不变"), "{notice}");
+        assert!(notice.starts_with("已切换工作目录："), "{notice}");
         assert!(notice.contains("重启"), "{notice}");
-        assert!(notice.contains("提示词"), "{notice}");
-        assert!(notice.contains("重开"), "{notice}");
+        assert!(
+            !notice.contains("提示词"),
+            "回执不该再啰嗦提示词的事：{notice}"
+        );
+        assert!(
+            !notice.contains("**"),
+            "Notice 不渲染 markdown，星号会原样露出来：{notice}"
+        );
 
         std::env::set_current_dir(&saved_cwd).unwrap();
         match saved_pie {
