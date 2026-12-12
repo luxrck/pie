@@ -9,11 +9,15 @@
 `ui.status` 那些段，最后才轮到目录）。要看全路径：`/cd`（空参）或 `/status`——后者新多一行
 `工作目录：<全路径>`。
 
-**顺手修了个真的不一致**：那格以前直接读 `std::env::current_dir()`，而工具解析相对路径用的是
-`SessionView.cwd` = `Session::effective_cwd()`（`config.cwd` > 进程 cwd）。CLI 下两者一致，但
-`Pie::open(dir)`（SDK / 嵌入）下不一致 —— 状态栏会显示宿主进程的目录，而工具在另一个目录找文件。
-现在 `Snapshot::capture` 用 `session.effective_cwd()`，与工具同一个口径（`config.rs` 里那句
-“别再各自 `current_dir()`，否则会话级 cwd 会一半生效一半不生效”现在真的成立）。
+**顺手把 cwd 的“唯一来源”收掉一处**（注意：**不是**修了一个可见 bug）：那格以前直接读
+`std::env::current_dir()`，而工具解析相对路径用的是 `SessionView.cwd` = `Session::effective_cwd()`
+（`config.cwd` > 进程 cwd）。今天两者**恒等**（`main.rs` 启动时就把 `config.cwd = 进程 cwd`，
+`/cd` 也是先 `chdir` 再 `set_cwd`），TUI 也**不进 SDK**（`pub(crate) mod tui`，SDK 根本没有状态栏
+—— 别把一个跑不起的场景当理由）。所以这只是把“谁决定 cwd”收成一处：将来 `/cd` 若改成不碰
+进程 cwd（会话级 cwd），状态栏会自动跟上。
+
+⚠ 本条目初版曾写成“修了 SDK 下状态栏与工具目录不一致”——那是**错的**（那个场景不存在）。
+保留这段是因为“没验证就下结论”比写错的代码更值得记下来。
 
 验收：668 lib 全绿（新增 2 条：状态栏只显示目录名且取的是 `config.cwd`；`cwd_short` 的根目录/尾斜杠边界）。
 

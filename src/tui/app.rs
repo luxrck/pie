@@ -3519,8 +3519,13 @@ impl Snapshot {
             model: session.config.model.clone(),
             reasoning_effort: session.config.reasoning_effort.clone(),
             // 用**会话的** cwd（`effective_cwd`：`config.cwd` > 进程 cwd），不是裸的
-            // `std::env::current_dir()` —— 工具解析相对路径读的就是前者
-            //（`SessionView.cwd`），SDK（`Pie::open(dir)`）下两者会不一致。
+            // `std::env::current_dir()` —— 工具解析相对路径读的就是前者（`SessionView.cwd`），
+            // 状态栏该跟它同源。
+            //
+            // ⚠ 今天两者**恒等**：CLI 启动时就把 `config.cwd = 进程 cwd`（`main.rs`），`/cd` 也是
+            // 先 `chdir` 再 `set_cwd`。所以这不是在修一个可见 bug，而是把“谁决定 cwd”收成一处
+            //（`config.rs` 里那句“别再各自 `current_dir()`”说的就是这种地方）；将来若 `/cd` 改成
+            // 不碰进程 cwd（会话级 cwd），状态栏会自动跟上。
             cwd: cwd_short(&session.effective_cwd()),
             prompt_tokens: session.usage.prompt_tokens,
             budget: session.config.context_budget(),
@@ -5932,9 +5937,11 @@ mod tests {
         );
     }
 
-    /// 状态栏那格只放目录**名**（整条路径太宽），而且取的是**会话的** cwd：
-    /// `config.cwd`（`Pie::open(dir)` 设的）优先于进程 cwd —— 工具解析相对路径读的就是它，
-    /// 两处不一致时状态栏在骗人。
+    /// 状态栏那格只放目录**名**（整条路径太宽），而且取的是**会话的** cwd，不是裸的进程 cwd。
+    ///
+    /// `config.cwd` 今天总是等于进程 cwd（`main.rs` 启动时设、`/cd` 同步改），所以这里
+    /// 只能**造**一个不等的会话来验管道 ：重点在于“用的是 `effective_cwd` 而不是
+    /// `std::env::current_dir()`”（两处同源），不是断言现会有差异。
     #[test]
     fn status_bar_shows_only_the_directory_name() {
         let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，这类用例要串行
@@ -5942,7 +5949,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let config = Config {
             model: "deepseek-flash".into(),
-            cwd: Some(dir.clone()), // 模拟 `Pie::open(dir)`：会话 cwd ≠ 进程 cwd
+            cwd: Some(dir.clone()), // 造一个“会话 cwd ≠ 进程 cwd”的会话（今天不会自然发生）
             ..Default::default()
         };
         let mut app = app_with_rx_for(config).0;
