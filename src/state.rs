@@ -25,6 +25,8 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
+use crate::sync::LockExt;
+
 /// 会话级状态：**工具/插件状态**（内联，热路径）+ 类型化槽（懒建：读快照 / `exec` 宿主）。
 #[derive(Default)]
 pub struct SessionState {
@@ -38,7 +40,7 @@ pub struct SessionState {
 impl SessionState {
     /// 取本会话里类型 `T` 的共享状态；没有就用 `init` 建一个（**仅第一次**）。
     pub fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.slots.lock_ok();
         slots
             .entry(TypeId::of::<T>())
             .or_insert_with(|| Box::new(Arc::new(init())))
@@ -117,7 +119,7 @@ impl ToolStates {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, States> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock_ok()
     }
 
     /// 清空两格（`reset`）。

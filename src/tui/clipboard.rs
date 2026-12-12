@@ -245,13 +245,12 @@ fn store_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::LockExt;
 
     /// 真剪贴板不可控（CI/无 X11），这里只验证「图片 → PNG → 内容寻址落盘」这段纯逻辑。
     #[test]
     fn rgba_is_encoded_to_png_and_stored_content_addressed() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-paste-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::config::set_env("PIE_HOME", &dir);

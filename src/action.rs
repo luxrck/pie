@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::cancel::Cancel;
 use crate::state::SessionState;
+use crate::sync::LockExt;
 
 /// 一次方法调用：`{"method": "set_model", "args": {"name": "…"}}`。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -101,13 +102,10 @@ impl Actions {
             self.cancel.cancel();
             return json!({"ok": true, "effective": "now"});
         }
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(MethodCall {
-                method: method.to_string(),
-                args,
-            });
+        self.queue.lock_ok().push(MethodCall {
+            method: method.to_string(),
+            args,
+        });
         json!({"ok": true, "effective": "next_step"})
     }
 
@@ -140,12 +138,12 @@ impl Actions {
 
     /// apply point：取走排队档（调用方拿着 `&mut Session` 逐条执行）。
     pub fn take(&self) -> Vec<MethodCall> {
-        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *self.queue.lock_ok())
     }
 
     /// 手上还排着几条（`Debug` 用）。
     fn queued(&self) -> usize {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.queue.lock_ok().len()
     }
 }
 

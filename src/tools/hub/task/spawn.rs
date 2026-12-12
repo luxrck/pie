@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::sync::LockExt;
+
 /// 派一条 subagent 要的**全部**参数：工具（`TaskOp::Spawn`）、TUI（`/task`）与排队项共用一份。
 ///
 /// 为什么只有**一份**（而不是入参 / 借用 / 排队三份）：同一批字段在三个地方来回搬容易加漏——
@@ -334,7 +336,7 @@ pub(crate) fn launch(
     let stderr = child.stderr.take();
     // 起来了才敢说 Running：**先改状态再挂 watcher**，否则一个秒退的子进程
     // （watcher 先把它设成 Done）会被调用方的“Running”盖回去。
-    *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Running;
+    *state.lock_ok() = State::Running;
 
     let state_for_watch = Arc::clone(&state);
     let ended_for_watch = Arc::clone(&ended);
@@ -346,9 +348,9 @@ pub(crate) fn launch(
         let err = drain(stderr).await;
         let status = child.wait().await;
         // 先记结束时刻（耗时口径：`ended - started`），再改状态
-        *ended_for_watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *ended_for_watch.lock_ok() = Some(Instant::now());
         {
-            let mut slot = state_for_watch.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = state_for_watch.lock_ok();
             if matches!(*slot, State::Cancelled) {
                 // 被 cancel 了：槽位由 cancel 自己让出来（它也会 pump）
                 return;

@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sync::LockExt;
+
 /// 默认队列上限：满了 `push` 明确报错（**不静默丢**，也不无限涨）。
 pub const DEFAULT_INBOX_MAX: usize = 64;
 
@@ -263,7 +265,7 @@ static ROUTES: std::sync::LazyLock<Mutex<std::collections::HashMap<std::path::Pa
 
 fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::path::PathBuf, Inbox>>
 {
-    ROUTES.lock().unwrap_or_else(|e| e.into_inner())
+    ROUTES.lock_ok()
 }
 
 /// 登记一条会话（`Session::at` 调；进程内可见）。
@@ -416,7 +418,7 @@ impl Inbox {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<InboxMsg>> {
-        self.inner.queue.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.queue.lock_ok()
     }
 
     /// 投递一条：返回 id（给投递方做回执）。

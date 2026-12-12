@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::sync::LockExt;
+
 pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
     // 池子那一行放最前面：看列表时首先要知道的正是“还有没有位置”（不然只看到一串 id）。
     // **一次 `collect` 喂两个消费者**：扫两遍会白探一遍锁，两遍之间状态变了还会自相矛盾。
@@ -111,10 +113,9 @@ pub(crate) fn send_ext(
     // 排队中：它还没起来，现在递的话会在它的第一轮就冒出来（不像“下一轮”），所以干脆拒绝
     if let Some(mode) = tasks
         .map
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_ok()
         .get(id)
-        .map(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).queued())
+        .map(|h| h.state.lock_ok().queued())
         && mode
     {
         return Err(format!(
@@ -126,9 +127,8 @@ pub(crate) fn send_ext(
         // **已经结束的就别收**：`once` 跑完就退出，没有人会再读 inbox —— 收下等于石沉大海，
         // 而回执还说“下一个回合边界生效”，是把人往错的方向推。
         let finished = {
-            let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(id)
-                .map(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
+            let map = tasks.map.lock_ok();
+            map.get(id).map(|h| h.state.lock_ok().finished())
         };
         if finished == Some(true) || (finished.is_none() && !alive(&dir)) {
             if resume {
@@ -223,7 +223,7 @@ pub(crate) async fn wait(
 
     // 句柄在手上：`once` 等 state 变 finished；`resident` 等轨迹里冒出一条**新的** assistant。
     let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         map.get(id)
             .map(|h| (Arc::clone(&h.state), h.mode.clone(), h.session_dir.clone()))
     };
@@ -234,7 +234,7 @@ pub(crate) async fn wait(
         }
         let deadline = deadline_of(secs, 0);
         loop {
-            let current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let current = state.lock_ok().clone();
             if current.finished() {
                 return Ok(render(&id, &current));
             }
@@ -296,7 +296,7 @@ pub(crate) fn signal(
     sig: i32,
 ) -> Result<String, String> {
     let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         map.get(id).map(|h| (h.pid, h.session_dir.clone()))
     };
     let (pid, dir, inline) = match live {
@@ -460,15 +460,15 @@ fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> Too
 
 pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         map.get(id)
             .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
     if let Some((pid, state, ended)) = live {
         // **还在排队：pid 是 0**。`killpg(0, …)` 杀的是“我所在的进程组” —— 会把自己带走。
         if pid == 0 {
-            *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
-            *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            *state.lock_ok() = State::Cancelled;
+            *ended.lock_ok() = Some(Instant::now());
             pump(tasks, children);
             return Ok(ToolOutput::text(format!(
                 "{id} 已出队（它还没起，没花过 token）"
@@ -503,25 +503,21 @@ pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResul
 /// 与 [`cancel`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
 pub(crate) fn exit(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         map.get(id)
             .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
     if let Some((pid, state, ended)) = live {
         if pid == 0 {
-            *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
-            *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            tasks
-                .map
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
+            *state.lock_ok() = State::Cancelled;
+            *ended.lock_ok() = Some(Instant::now());
+            tasks.map.lock_ok().remove(id);
             pump(tasks, children);
             return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
         crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = State::Cancelled;
-        *ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *state.lock_ok() = State::Cancelled;
+        *ended.lock_ok() = Some(Instant::now());
         pump(tasks, children);
         return Ok(ToolOutput::text(format!(
             "{id} 已结束（SIGKILL，pid {pid}）"
@@ -562,7 +558,7 @@ pub(crate) fn render(id: &str, state: &State) -> ToolOutput {
 pub(crate) fn dir_of(tasks: &Tasks, children: &Path, id: &str) -> Result<PathBuf, String> {
     let id = id.trim().trim_start_matches('/');
     {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         if let Some(h) = map.get(id) {
             return Ok(h.session_dir.clone());
         }

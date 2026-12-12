@@ -54,6 +54,8 @@ use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::sync::{Mutex, Once, OnceLock};
 
+use crate::sync::LockExt;
+
 /// libc 的 `getsockopt` 签名（转发时用）。
 type Getsockopt =
     unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, *mut libc::socklen_t) -> c_int;
@@ -159,7 +161,7 @@ pub unsafe extern "C" fn getsockopt(
             // 依赖别的选项）。真机上调这个正好当探测器。
             static DENIED: Mutex<Vec<(c_int, c_int)>> = Mutex::new(Vec::new());
             let fresh = {
-                let mut seen = DENIED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = DENIED.lock_ok();
                 let fresh = !seen.contains(&(level, optname));
                 if fresh {
                     seen.push((level, optname));

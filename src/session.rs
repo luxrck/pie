@@ -3981,6 +3981,7 @@ fn first_line(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::llm::{FunctionCall, Usage};
+    use crate::sync::LockExt;
 
     /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
     fn storage() -> config::Storage {
@@ -4006,9 +4007,7 @@ mod tests {
 
     /// 改进程级 `PIE_HOME` 的用例共用 `config::ENV_LOCK`（跟 `context` 的测试串行化）。
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        crate::config::ENV_LOCK.lock_ok()
     }
 
     fn pie_dir_tmp(name: &str) -> PathBuf {
@@ -4163,9 +4162,7 @@ mod tests {
     /// drop 掉租约锁就释放（`task` 判活靠的正是这个"锁在不在"）。
     #[test]
     fn announce_running_records_pid_and_holds_the_lease() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("runtime");
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
@@ -4197,9 +4194,7 @@ mod tests {
     /// （父不写子目录：子进程自己写自己的账本）。
     #[test]
     fn announce_running_records_task_metadata_from_env() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("runtime-env");
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
@@ -4221,9 +4216,7 @@ mod tests {
     /// runtime —— 两条互相矛盾的 pid 记录比没有更糟。
     #[test]
     fn second_announce_does_not_add_a_conflicting_pid() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("runtime-dup");
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
@@ -4244,9 +4237,7 @@ mod tests {
     /// pos 推进后不重复；**半行（没有 `\n` 结尾）留着下次**。
     #[test]
     fn inbox_file_is_drained_at_the_boundary_and_pos_advances() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("inbox-file");
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());
@@ -4324,9 +4315,7 @@ mod tests {
     /// 且两边的格式对齐（`{"from","text"}`）。
     #[tokio::test]
     async fn delivered_line_is_what_drain_expects() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("mail-e2e");
         std::fs::create_dir_all(&dir).unwrap();
         let sessions = dir.join("sessions");
@@ -4386,9 +4375,7 @@ mod tests {
     /// 非 JSON / 缺 `text` 的行直接跳过（pos 照旧前进）—— 不让一行垃圾卡住整个信箱。
     #[test]
     fn inbox_file_skips_garbage_lines() {
-        let _g = crate::config::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = tmp("inbox-garbage");
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::at(dir.join("s"), &Config::default(), llm(), registry());

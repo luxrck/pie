@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::sync::LockExt;
+
 /// 一个 task 的一生：`Queued`（池子满了）→ `Running` → 结束（成功 / 失败 / 被杀）。
 #[derive(Clone, Debug)]
 pub(crate) enum State {
@@ -106,10 +108,10 @@ impl Tasks {
     /// 队列永远动不了（踩过一次：w1 取消后 w2 一直坐着）。
     pub(crate) fn busy(&self) -> usize {
         let live = {
-            let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            let map = self.map.lock_ok();
             map.values()
                 .filter(|h| {
-                    let s = h.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let s = h.state.lock_ok();
                     !s.finished() && !s.queued()
                 })
                 .count()
@@ -117,16 +119,13 @@ impl Tasks {
         live + self.starting.load(Ordering::Relaxed) as usize
     }
     pub(crate) fn queued_count(&self) -> usize {
-        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.values()
-            .filter(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).queued())
-            .count()
+        let map = self.map.lock_ok();
+        map.values().filter(|h| h.state.lock_ok().queued()).count()
     }
     /// 这个名字被占着吗（在跑 / 排队）。**已结束的不算**：重跑一个失败的是常见用法。
     pub(crate) fn taken(&self, name: &str) -> bool {
-        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(name)
-            .is_some_and(|h| !h.state.lock().unwrap_or_else(|e| e.into_inner()).finished())
+        let map = self.map.lock_ok();
+        map.get(name).is_some_and(|h| !h.state.lock_ok().finished())
     }
 }
 
@@ -188,7 +187,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
                 tasks,
                 children,
             )?;
-            tasks.map.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            tasks.map.lock_ok().insert(
                 name.clone(),
                 Handle {
                     id: name.clone(),
@@ -219,7 +218,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     let order = tasks.next_order();
     let what = spawn.text.clone();
     {
-        let mut map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = tasks.map.lock_ok();
         map.insert(
             id.clone(),
             Handle {
@@ -240,22 +239,20 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     // 不补这一下，这条会一直坐着等下一个事件。
     pump(tasks, children);
     let (queued, pid, pos) = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         let (queued, pid) = match map.get(&id) {
             Some(h) => {
                 // ⚠ **先把这个 state guard 放掉再数位置**：下面的 `filter` 会再锁到
                 // **同一个** Mutex（它自己也在这张表里）。std 的 Mutex 不可重入 →
                 // 就自己锁死自己（踩过：三条队列用例全挂在那里，tool 调用一直等到超时）
-                let q = h.state.lock().unwrap_or_else(|e| e.into_inner()).queued();
+                let q = h.state.lock_ok().queued();
                 (q, h.pid)
             }
             None => (true, 0),
         };
         let pos = map
             .values()
-            .filter(|o| {
-                o.state.lock().unwrap_or_else(|e| e.into_inner()).queued() && o.order <= order
-            })
+            .filter(|o| o.state.lock_ok().queued() && o.order <= order)
             .count();
         (queued, pid, pos)
     };
@@ -279,9 +276,9 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
         }
         // 挑 `order` 最小的排队项。**句柄不删**：名字一直占着，别人抢不走。
         let next = {
-            let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+            let map = tasks.map.lock_ok();
             map.values()
-                .filter(|h| h.state.lock().unwrap_or_else(|e| e.into_inner()).queued())
+                .filter(|h| h.state.lock_ok().queued())
                 .min_by_key(|h| h.order)
                 .map(|h| h.id.clone())
         };
@@ -293,10 +290,10 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
         tasks.starting.fetch_sub(1, Ordering::Relaxed);
         if let Err(e) = got {
             // 起不来就标失败：留在队列里会无限重试，而且看着像“马上就起”
-            let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+            let map = tasks.map.lock_ok();
             if let Some(h) = map.get(&id) {
-                *h.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Failed { reason: e };
-                *h.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *h.state.lock_ok() = State::Failed { reason: e };
+                *h.ended.lock_ok() = Some(Instant::now());
             }
         }
     }
@@ -305,7 +302,7 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
 /// 把一条排队项变成真进程（参数就是它自己的 `pending` 那份，名字一直没变）。
 fn start_queued(id: &str, tasks: &Arc<Tasks>, children: &Path) -> Result<(), String> {
     let (spec, dir, state, ended) = {
-        let mut map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = tasks.map.lock_ok();
         let Some(h) = map.get_mut(id) else {
             return Err(format!("{id} 不在队列里"));
         };
@@ -320,7 +317,7 @@ fn start_queued(id: &str, tasks: &Arc<Tasks>, children: &Path) -> Result<(), Str
         )
     };
     let pid = launch(id, &dir, &spec, state, ended, tasks, children)?;
-    let mut map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = tasks.map.lock_ok();
     if let Some(h) = map.get_mut(id) {
         // pid 与计时改成“真起来”的那一刻（排队等的时间不算它花的）
         h.pid = pid;

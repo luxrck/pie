@@ -15,6 +15,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use crate::sync::LockExt;
+
 // ================================================================ 一、结构化消息
 
 /// 扩展 tab 里一行的**样式档**（跨 wasm 边界仍是 `u8`，进来时转成这个 enum）。
@@ -226,7 +228,7 @@ fn slot() -> &'static Mutex<Option<Sink>> {
 }
 
 fn slot_lock() -> MutexGuard<'static, Option<Sink>> {
-    slot().lock().unwrap_or_else(|e| e.into_inner())
+    slot().lock_ok()
 }
 
 /// 安装**唯一**的前端出口（TUI / CLI 各自装一个）；`Guard` drop 时卸载。
@@ -387,7 +389,7 @@ mod tests {
     /// 出口是**进程级**的 → 几个用例并行会互相抢 sink，串行化（不串行会随机假红，见过）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        LOCK.lock_ok()
     }
 
     fn ask_req(prompt: &str) -> Ask {
@@ -401,7 +403,7 @@ mod tests {
         let got = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
         let guard = install(move |msg| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            sink.lock_ok().push(msg);
         });
 
         let board = tab_key("ext", "board");
@@ -442,7 +444,7 @@ mod tests {
         let got = std::sync::Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
         let guard = install(move |msg| {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            sink.lock_ok().push(msg);
         });
         let key = status_key("ext", "todo");
         send(Msg::Status {

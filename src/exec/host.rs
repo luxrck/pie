@@ -36,6 +36,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::cancel::{self, Cancel};
+use crate::sync::LockExt;
 
 /// 启动期等清单的上限：驱动卡在 import 时别把 `pie` 也拖住。
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -189,7 +190,7 @@ impl PyHost {
     ///
     /// 每条事件在**读线程**上同步回调 —— 别在里面做重活（`ui::progress` 这种就够）。
     pub fn on_event(&self, sink: Arc<dyn Fn(&Value) + Send + Sync>) {
-        *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+        *self.events.lock_ok() = Some(sink);
     }
 
     /// 起子进程 + 读首行清单，把剩下的 stdout 交给读线程；返回 `stdin` 让调用方自己存
@@ -325,10 +326,7 @@ impl PyHost {
                 return Err(format!("[{}] 宿主没起来", self.spec.label));
             };
             let generation = self.generation.load(Ordering::SeqCst);
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, (generation, tx));
+            self.pending.lock_ok().insert(id, (generation, tx));
             let written = async {
                 stdin.write_all(line.as_bytes()).await?;
                 stdin.flush().await
@@ -337,10 +335,7 @@ impl PyHost {
             if let Err(e) = written {
                 // 写不进去 = 管道断了（进程刚死）→ 标记待重启，本次调用算失败
                 self.alive.store(false, Ordering::SeqCst);
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
+                self.pending.lock_ok().remove(&id);
                 return Err(format!(
                     "[{}] 写请求失败: {e}{}",
                     self.spec.label,
@@ -392,10 +387,7 @@ impl PyHost {
             }
         };
         // 这一条到此为止：迟到的应答（或根本没有）都由读线程丢掉。
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        self.pending.lock_ok().remove(&id);
         outcome
     }
 
@@ -418,11 +410,7 @@ impl PyHost {
 
     /// 出错时附上的 stderr 尾巴（没有就是空串）。
     fn stderr_suffix(&self) -> String {
-        let tail = self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let tail = self.stderr_tail.lock_ok().clone();
         if tail.is_empty() {
             String::new()
         } else {
@@ -475,23 +463,14 @@ async fn reader_loop(
         }
         // **事件帧**（`{"event": …}`）：进度 / 流式输出，任意多条，不参与应答配对。
         if value.get("event").is_some() {
-            if let Some(sink) = events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned()
-            {
+            if let Some(sink) = events.lock_ok().as_ref().cloned() {
                 sink(&value);
             }
             continue;
         }
         match value.get("id").and_then(Value::as_u64) {
             Some(id) => {
-                if let Some((_, tx)) = pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id)
-                {
+                if let Some((_, tx)) = pending.lock_ok().remove(&id) {
                     let _ = tx.send(value);
                 }
             }
@@ -506,8 +485,7 @@ async fn reader_loop(
     // 进程没了：把自己这一代还挂着的应答通道丢掉（丢弃 = 调用方拿到「没有应答」）。
     alive.store(false, Ordering::SeqCst);
     pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_ok()
         .retain(|_, (gen_of, _)| *gen_of != generation);
     drop(child); // 回收（`kill_on_drop` 也在这里兜底杀掉）
 }
@@ -522,7 +500,7 @@ async fn stderr_loop(stderr: ChildStderr, tail: Arc<Mutex<Vec<String>>>, prefix:
         if let Some(prefix) = &prefix {
             crate::notice::warn(format!("[{prefix}] {line}"));
         }
-        let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tail = tail.lock_ok();
         tail.push(line);
         if tail.len() > STDERR_TAIL {
             tail.remove(0);
@@ -602,10 +580,7 @@ while True:
         let got: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_out = Arc::clone(&got);
         host.on_event(Arc::new(move |value: &Value| {
-            sink_out
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(value.clone());
+            sink_out.lock_ok().push(value.clone());
         }));
 
         let out = host
@@ -620,12 +595,12 @@ while True:
 
         // 事件是**异步**读线程回调的：给它几毫秒落地
         for _ in 0..100 {
-            if got.lock().unwrap_or_else(|e| e.into_inner()).len() >= 3 {
+            if got.lock_ok().len() >= 3 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let events = got.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let events = got.lock_ok().clone();
         assert_eq!(events.len(), 3, "三帧事件都该到：{events:?}");
         assert_eq!(events[0]["text"], "1/2");
         assert_eq!(events[1]["chunk"], "tick");

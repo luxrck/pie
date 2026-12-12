@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::llm::Message;
+use crate::sync::{LockExt, ReadExt, WriteExt};
 use crate::tools::Status;
 use serde::{Deserialize, Serialize};
 
@@ -500,7 +501,7 @@ impl Subscription {
         let Some(bus) = self.bus.upgrade() else {
             return;
         };
-        let mut listeners = bus.listeners.write().unwrap_or_else(|e| e.into_inner());
+        let mut listeners = bus.listeners.write_ok();
         listeners.retain(|(id, _, _)| *id != self.id);
     }
 }
@@ -513,7 +514,7 @@ impl Drop for Subscription {
         let Some(bus) = self.bus.upgrade() else {
             return; // 总线已经没人持有了，本来就该一起没
         };
-        let mut listeners = bus.listeners.write().unwrap_or_else(|e| e.into_inner());
+        let mut listeners = bus.listeners.write_ok();
         listeners.retain(|(id, _, _)| *id != self.id);
     }
 }
@@ -545,11 +546,7 @@ impl EventBus {
             Some(name.to_string())
         };
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut listeners = self
-            .inner
-            .listeners
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut listeners = self.inner.listeners.write_ok();
         listeners.push((id, filter, Arc::new(listener)));
         Subscription {
             bus: Arc::downgrade(&self.inner),
@@ -599,8 +596,7 @@ impl EventBus {
         let listeners: Vec<_> = self
             .inner
             .listeners
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_ok()
             .iter()
             .filter(|(_, filter, _)| filter.as_deref().is_none_or(|want| want == name))
             .map(|(_, _, listener)| Arc::clone(listener))
@@ -619,7 +615,7 @@ impl EventBus {
     /// 队列是**无界** `mpsc`：观察者慢只会让事件积压，既拖不住回合、也**不吃背压**。
     /// 「有界 + 满则丢 + 丢弃计数」等真接上远端观察者（`docs/extension.md` 的观察轴）再加。
     fn enqueue(&self, event: Event) {
-        let mut slot = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.inner.queue.lock_ok();
         let sender = slot.get_or_insert_with(|| {
             let (tx, rx) = std::sync::mpsc::channel::<Event>();
             // 线程里只持 `Weak`：总线没人要了 → `Sender`（住在 `BusInner` 里）随之 drop
@@ -642,11 +638,7 @@ impl EventBus {
 
     /// 当前监听者数量（测试 / 诊断）。
     pub fn listener_count(&self) -> usize {
-        self.inner
-            .listeners
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.inner.listeners.read_ok().len()
     }
 }
 

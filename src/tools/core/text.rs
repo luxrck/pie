@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::sync::LockExt;
 /// 一次（或几次）read 留下的痕迹：整文件内容 hash + **读过的行区间**（1 起、闭区间）。
 #[derive(Clone)]
 pub(crate) struct ReadMark {
@@ -26,7 +28,7 @@ impl ReadSnapshots {
     /// 记一笔：`hash` 是**整文件**内容的 id（流式算的，见 [`TextScan`]），`lines` 是这次实际
     /// 读到的行区间。
     pub(crate) fn record(&self, path: &Path, hash: String, lines: (usize, usize)) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.0.lock_ok();
         let mark = map.entry(snapshot_key(path)).or_insert_with(|| ReadMark {
             hash: hash.clone(),
             ranges: Vec::new(),
@@ -51,11 +53,7 @@ impl ReadSnapshots {
 
     /// 上次读到的是哪一份？`None` = 本次会话还没读过它。
     pub(crate) fn last(&self, path: &Path) -> Option<ReadMark> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&snapshot_key(path))
-            .cloned()
+        self.0.lock_ok().get(&snapshot_key(path)).cloned()
     }
 }
 
@@ -182,10 +180,7 @@ pub(crate) fn line_ending_at(s: &str, offset: usize) -> &'static str {
 /// 「父目录的真实路径 + 文件名」，所以 `writ`（先建文件）与 `edit`（后改它）用的是同一把锁。
 pub(crate) fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let mut map = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = LOCKS.get_or_init(Default::default).lock_ok();
     Arc::clone(
         map.entry(lock_key(path))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),

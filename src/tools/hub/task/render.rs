@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::sync::LockExt;
+
 /// 时长人性化：`42s` / `7m` / `2.6h` / `3d`（列宽固定 6，右对齐）。
 pub(crate) fn fmt_secs(secs: u64) -> String {
     match secs {
@@ -59,15 +61,15 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
     let mut found = walk(children);
     let mut rows: Vec<Row> = Vec::new();
     {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         for h in map.values() {
-            let state = h.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let state = h.state.lock_ok().clone();
             // 结束的用 `ended - started`（定住），在跑的才用 `now - started`；
             // **排队的是 0**（它一秒都没花过）
             let secs = if state.queued() {
                 0
             } else {
-                match *h.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+                match *h.ended.lock_ok() {
                     Some(end) => end.saturating_duration_since(h.started).as_secs(),
                     None => h.started.elapsed().as_secs(),
                 }
@@ -307,11 +309,11 @@ pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize, usize) {
     let (mut total, mut running, mut queued) = (0usize, 0usize, 0usize);
     let mut seen = std::collections::BTreeSet::new();
     {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         for h in map.values() {
             seen.insert(h.id.clone());
             total += 1;
-            let state = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = h.state.lock_ok();
             match *state {
                 State::Queued => queued += 1,
                 ref s if !s.finished() => running += 1,
@@ -334,15 +336,15 @@ pub(crate) fn counts(tasks: &Tasks, children: &Path) -> (usize, usize, usize) {
 /// 同上，单个 task 的详情（任务描述 + 轨迹尾巴）；找不到 → `None`。
 pub(crate) fn detail(tasks: &Tasks, children: &Path, id: &str) -> Option<String> {
     let live = {
-        let map = tasks.map.lock().unwrap_or_else(|e| e.into_inner());
+        let map = tasks.map.lock_ok();
         map.get(id).map(|h| {
             // 耗时口径与列表一致：结束的用 `ended - started`（定住），在跑的才 `now - started`
-            let secs = match *h.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+            let secs = match *h.ended.lock_ok() {
                 Some(end) => end.saturating_duration_since(h.started).as_secs(),
                 None => h.started.elapsed().as_secs(),
             };
             (
-                h.state.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                h.state.lock_ok().clone(),
                 secs,
                 h.session_dir.clone(),
                 h.mode.clone(),
