@@ -6,7 +6,7 @@
 //! | 谁 | 装什么 | 效果 |
 //! | --- | --- | --- |
 //! | CLI 一次性 / `--stat` | `tracing_subscriber::fmt` → stderr（`main::init_tracing`） | 与以前一样一行一条 |
-//! | TUI | 一个只接 `pie::notice` 的 layer → 消息流（`tui::notice`） | 进历史区，绝不碰 stderr |
+//! | TUI | 一个只接 `pie::notice` 的 layer → 消息流（`tui::trace`） | 进历史区，绝不碰 stderr |
 //! | Python 绑定 | `fmt` → stderr（`bindings/pie-py` 模块初始化） | SDK 用户看得到 `[retry]` / `✓ …` |
 //! | 别处（当作库用） | 爱装不装 | 不装就**什么都不输出**（零开销） |
 //!

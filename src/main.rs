@@ -320,7 +320,7 @@ fn render_progress(notice: &pie::ui::Notice) {
 ///   1. **不设 `PIE_LOG` 也装**：默认只放 `pie::notice`（info），并且**只要那行正文**
 ///      （不带 target / 级别 / 时间戳）—— 与以前 `eprintln!` 的逐字一样；
 ///   2. **TUI 形态下不装**：那是 raw mode + alternate screen，往 stderr 写字节会砸坏屏幕；
-///      TUI 自己装一个只接 `pie::notice` 的 layer（`crate::tui::notice`）；
+///      TUI 自己装一个只接 `pie::notice` 的 layer（`crate::tui::trace`）；
 ///   3. 库只发事件，装 subscriber 是应用的事（`pie` 作为库被别的程序用时同理）。
 fn init_tracing(cli: &Cli) {
     // 交互式 TUI 会把 stderr 当画布用 → 不装（判据见 [`is_tui`]）。

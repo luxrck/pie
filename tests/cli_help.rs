@@ -1,0 +1,115 @@
+//! 组 1：`pie --version` / `pie --help`（**纯解析路径**：不读配置、不建目录、不联网）。
+//!
+//! 为什么这三条最值得钉：它们是所有 shell 包装、`pie --help | grep` 类脚本、以及
+//! 打包脚本唯一依赖的稳定面 —— 子命令改名 / 参数改名时，这里会立刻红。
+//! 另一条隐性契约：`--version` 必须在 `Storage::from_env()` **之前**退出（clap 的
+//! `parse()` 直接 exit），所以它不该在任何地方建出数据根。
+
+mod common;
+
+use common::Sandbox;
+
+#[test]
+fn version_prints_the_crate_version_and_writes_nothing_to_disk() {
+    let sandbox = Sandbox::new("version");
+    let want = format!("pie {}", env!("CARGO_PKG_VERSION"));
+
+    // 长短两种写法都得能用（脚本里两种都有人在用）。
+    for flag in ["--version", "-V"] {
+        let out = sandbox.run(&[flag]);
+        assert_eq!(out.code, 0, "`pie {flag}` 该退出 0：{}", out.detail());
+        assert_eq!(
+            out.stdout.trim(),
+            want,
+            "`pie {flag}` 的版本行该是 `{want}`：{}",
+            out.detail()
+        );
+        assert!(
+            out.stderr.trim().is_empty(),
+            "`pie {flag}` 不该往 stderr 写字节：{}",
+            out.detail()
+        );
+    }
+
+    // 版本号走的是 crate 元数据 → 与 Cargo.toml 必然一致；顺手确认它不是写死的旧串。
+    assert!(
+        !env!("CARGO_PKG_VERSION").is_empty(),
+        "CARGO_PKG_VERSION 不该为空"
+    );
+    // clap 在解析完参数就 exit，没走到 `Storage::from_env()`：数据根一个都不该建出来。
+    assert!(
+        !sandbox.home.exists(),
+        "`--version` 不该建数据根 {}",
+        sandbox.home.display()
+    );
+}
+
+#[test]
+fn help_lists_the_subcommands_and_the_main_flags() {
+    let sandbox = Sandbox::new("help");
+    let out = sandbox.run(&["--help"]);
+    assert_eq!(out.code, 0, "`pie --help` 该退出 0：{}", out.detail());
+
+    // 三块都要在：用法行、子命令表、几个关键选项（`-r` / `-s` 是会话形态的入口）。
+    for needle in [
+        "Usage: pie",
+        "Commands:",
+        "setup",
+        "files",
+        "sessions",
+        "-r, --resume",
+        "-s, --session",
+        "-V, --version",
+    ] {
+        assert!(
+            out.stdout.contains(needle),
+            "`pie --help` 里该有 `{needle}`：{}",
+            out.detail()
+        );
+    }
+    assert!(
+        out.stderr.trim().is_empty(),
+        "`pie --help` 不该往 stderr 写字节：{}",
+        out.detail()
+    );
+    // 帮助不碰磁盘（同上：`--version` 那条的姊妹断言）。
+    assert!(
+        !sandbox.home.exists(),
+        "`--help` 不该建数据根 {}",
+        sandbox.home.display()
+    );
+
+    // `pie help` 与 `--help` 是同一条路（clap 的 help 子命令）—— 给只记 `man` 风格的人留的入口。
+    let bare = sandbox.run(&["help"]);
+    assert_eq!(bare.code, 0, "`pie help` 该退出 0：{}", bare.detail());
+    assert!(
+        bare.stdout.contains("Usage: pie") && bare.stdout.contains("Commands:"),
+        "`pie help` 该打印顶层帮助：{}",
+        bare.detail()
+    );
+}
+
+#[test]
+fn sessions_subcommand_help_documents_its_flags() {
+    let sandbox = Sandbox::new("sessions-help");
+    let out = sandbox.run(&["sessions", "--help"]);
+    assert_eq!(
+        out.code,
+        0,
+        "`pie sessions --help` 该退出 0：{}",
+        out.detail()
+    );
+    for needle in ["Usage: pie sessions", "--limit", "--all", "--json"] {
+        assert!(
+            out.stdout.contains(needle),
+            "`pie sessions --help` 里该有 `{needle}`：{}",
+            out.detail()
+        );
+    }
+    // 帮助不该建数据根（同第一条）。
+    assert!(
+        !sandbox.home.exists(),
+        "`pie sessions --help` 不该建数据根 {}",
+        sandbox.home.display()
+    );
+}

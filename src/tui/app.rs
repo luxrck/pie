@@ -434,7 +434,8 @@ impl App {
         let task_view_spec = session.config.tui.task.render_prompt.clone();
         // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
-        let history = session.history();
+        // 走 `history_arc()`：缓存命中时不读盘、不克隆整卷消息（`&history` 照样当切片用）。
+        let history = session.history_arc();
         let cells = Cell::from_messages(&history);
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
@@ -555,7 +556,7 @@ impl App {
         };
         // 一行文本的通知/诊断走 `tracing`（`crate::notice`）：装一个只接 `pie::notice` 的
         // layer 把它们变成消息流一行（TUI 不往 stderr 写一个字）。
-        let _log_guard = crate::tui::notice::install(self.tx.clone());
+        let _log_guard = crate::tui::trace::install(self.tx.clone());
         let mut events = EventStream::new();
         let mut ticker = tokio::time::interval(TICK);
         // ⚠ 默认是 `Burst`：帧耗时超过 `TICK` 会积压 tick，之后每轮 `tick()` 立刻就绪 → 循环

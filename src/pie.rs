@@ -1026,7 +1026,9 @@ impl Pie {
         if self.inner.pending.is_some() && self.with_session(|_| ()).is_none() {
             let _ = self.lease();
         }
-        self.with_session(|s| s.history()).unwrap_or_default()
+        // 走 `history_arc()`（缓存命中时不读盘）；`Vec` 那一步克隆是签名要求的，省不掉
+        self.with_session(|s| s.history_arc().to_vec())
+            .unwrap_or_default()
     }
 
     /// 历史快照的**严格版**：没会话 → [`Error::NoConv`]，正忙（回合跑着）→ [`Error::Busy`]。

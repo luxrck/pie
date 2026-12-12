@@ -2777,6 +2777,31 @@ mod tests {
         assert!(feed_sse_line("data: [DONE]", &mut state, &mut |_| {}, &emitted).unwrap());
     }
 
+    /// `error_text` 是流里 `{"error":…}` 块的**唯一用户可见翻译**：三层优先级
+    /// （`message` → `type` → 整个 JSON）+ 一行 + 长度上限，顺序不能变。
+    ///
+    /// 钉住的是**形状**（不钉具体服务端的措辞）：一旦优先级弄反，用户看到的就从
+    /// `upstream closed` 变成 `{"message":…}` 那一坨。
+    #[test]
+    fn error_text_prefers_message_then_type_then_raw_json() {
+        // 1. 优先 `message`（provider 最像人话的一层）
+        assert_eq!(
+            error_text(&json!({"message":"upstream closed","type":"server_error"})),
+            "upstream closed"
+        );
+        // 2. 没 `message` 就退到 `type`
+        assert_eq!(
+            error_text(&json!({"type":"server_error","code":"x"})),
+            "server_error"
+        );
+        // 3. 两层都没有：原样的 JSON（自己按 chars 收到 200 字，再见不到字段名就真没法猜了）
+        let raw = error_text(&json!({"code":"x","detail":"y"}));
+        assert!(raw.starts_with('{') && raw.ends_with('}'), "{raw}");
+        assert!(raw.chars().count() <= 200, "{} 字", raw.chars().count());
+        // 4. 多行 / 多空白压成一行（消息流里就是一条 `· …`）
+        assert_eq!(error_text(&json!({"message":"a\n  b\tc"})), "a b c");
+    }
+
     /// `brief()` 是**重试日志**用的：中文报错正文以前会踩 `String::truncate(240)`（按字节切，
     /// 240 落在字符中间就 panic）。现在长度只在 `one_line` 里按 chars 收，纯中文也必须安全。
     #[test]

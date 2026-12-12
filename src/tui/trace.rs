@@ -1,5 +1,10 @@
 //! 把 `tracing` 里的**通知**（`target = "pie::notice"`）接进 TUI 的消息流。
 //!
+//! 为什么叫 `trace` 而不是 `notice`：[`crate::notice`] 是**发**的那一侧（一行文本 → `tracing`），
+//! 这里只是**收**的那一侧（`tracing` → 消息流）。两套并存但方向相反，名字必须分开，否则
+//! 读代码时很容易把「发一行告警」和「把告警接进界面」当成一回事。
+//! （`pie::notice` 这个 target 仍是同一个 —— 发的那一侧没改名。）
+//!
 //! 为什么要有这一层：一行文本的通知/诊断已经归 [`crate::notice`] → `tracing` 了（那是日志的
 //! 形状：一行一条、可过滤、可落盘），而 TUI 期间**绝不能往 stderr 写**——raw mode +
 //! alternate screen 下那些字节会落在光标处，而 ratatui 的双缓冲 diff 只重画变化的单元格，

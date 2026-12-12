@@ -25,12 +25,12 @@ pub mod clipboard;
 pub mod files;
 pub mod input;
 pub mod markdown;
-pub(crate) mod notice;
 pub mod palette;
 pub mod pane;
 pub mod status;
 pub mod tabs;
 pub mod theme;
+pub(crate) mod trace;
 
 use crate::session::Session;
 

@@ -40,6 +40,7 @@ use crate::llm::{
     RequestOptions, ToolCall, UsageTracker,
 };
 use crate::state::SessionState;
+use crate::sync::LockExt;
 use crate::tools::{self, Attachment, Ctx, Registry, Status, ToolHandle, ToolOutput};
 
 /// 回合事件（定义已搬去 [`crate::event`]；这里再导出，`pie::session::TurnEvent` 路径不变）。
@@ -186,6 +187,28 @@ pub struct Attachments {
     synced: bool,
 }
 
+/// [`Session::history`] 缓存的**失效锚点**：这五样任何一样变了，就说明「展开的输入」变了。
+///
+/// 为什么不用「在每个写入点上清缓存」：写入路径有十几个（`push_message` / `inject` /
+/// `push_compaction_ops` / `record` / `load` / `rebuild_journal` / `/clear` / fork …），漏一个就是
+/// **读到旧历史**，而且以后新加一条写入路径还得记得回来补一行。锚点是从会话状态**现取**的
+/// （[`Session::history_key`]）：只要历史真的变了，这里面至少有一项跟着变。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct HistoryKey {
+    /// 日志条数：所有追加（消息 / 压缩记账 / 注入 / 标题 / 用量）都会 +1。
+    entries: usize,
+    /// 压缩事件数（工具级 / 轮次级 / 会话级）：**比 entries 更准** —— 压实会重排 entry
+    /// （条数可能不变甚至变少），事件流水只增。
+    compactions: usize,
+    /// fork 前缀条数：父前缀**不进日志**（真相在父文件里），只有视图里有。
+    prefix_len: usize,
+    /// 视图条数：`/clear` 的 `reset()`（truncate）与 `fork_delta()` 只动视图、不动日志。
+    messages: usize,
+    /// 就地改视图的次数：`sanitize_history`（空 assistant 换占位）/ 附件降级 ——
+    /// **内容变了但没有新 entry**，只能靠这个计数器（[`Session::view_rev`]）记。
+    revisions: u64,
+}
+
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
@@ -223,6 +246,14 @@ pub struct Session {
     pub inbox: crate::inbox::Inbox,
     /// 压缩的一切：事件流水 + 窗口块 + 水位是否过时（见 [`CompactionState`]）。
     pub compaction: CompactionState,
+    /// [`Session::history_arc`] 的缓存：`(锚点, 展开好的转录)`。命中也拿 `&self` 能读 → 放锁里。
+    ///
+    /// 值本身是 `Arc<[Message]>`：命中时只克隆**一个指针**，不克隆整卷消息（那才是高频调用的
+    /// 大头）。`history()` 为了保持 `Vec<Message>` 的公开签名仍然 `to_vec()` 一次。
+    history_cache: std::sync::Mutex<Option<(HistoryKey, std::sync::Arc<[Message]>)>>,
+    /// 视图**就地**改过几次（`sanitize_history` / 附件降级）：这两处内容变了却没有新 entry，
+    /// 靠它让 [`Session::history_key`] 看得见（见 [`HistoryKey::revisions`]）。
+    view_rev: u64,
     /// 完整历史（`messages[0]` 是当前 system prompt）——**当前视图**（投影后的）。
     ///
     /// 真相是 [`Session::journal`]（append-only 的 entry 流）；`messages` 是它投影出来的视图。
@@ -1180,6 +1211,10 @@ impl Session {
                 patched += 1;
             }
         }
+        // 换占位是**就地改视图**、不产生 entry → 手动让 `history` 的缓存锚点看见
+        if patched > 0 {
+            self.view_rev += 1;
+        }
         // 尾部的「请求失败」收尾消息清掉（与 `load` 同口径）：它只是本地记账，
         // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
         let dropped = self.drop_error_turns();
@@ -1889,15 +1924,31 @@ impl Session {
     /// 文档只有上传一条路（协议不认内联文档）。源文件被换过（大小对不上）就不送；
     /// `Canvas`（只给界面）只登记、不投递。
     ///
-    /// **头区的 `attachments` 也在这里解析**（插件交附件的唯一通道）：`*.sh` / `*.py` 只会输出
+    /// **头区的 `attachments` 也由这一组函数解析**（插件交附件的唯一通道）：`*.sh` / `*.py` 只会输出
     /// 文本，拿不到 [`Attachment`] 这个类型 —— 所以它们在头区里写路径（路径 / 路径数组 /
-    /// `{"path", "purpose"}`），由这里摘出来变成与内置工具同样的附件，走同一条投递路。
-    /// 它是**宿主消费的键**：读出来就从头区删掉，模型看不到（与 `state` 同款）。
+    /// `{"path", "purpose"}`），由 [`Session::take_declared_attachments`] 摘出来变成与内置工具同样的
+    /// 附件，走同一条投递路。它是**宿主消费的键**：读出来就从头区删掉，模型看不到（与 `state` 同款）。
+    ///
+    /// 拆开是为了读得下：头区解析（`take_declared_attachments` / `declared_attachment` /
+    /// `classify_declared` / `declared_doc`）、每一条的投递（`deliver_attachment` /
+    /// `deliver_image` / `deliver_file`）。
     async fn settle_output(&mut self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Delivered> {
+        // 三块：① 头区声明的路径先变成附件；② 与工具自己造的附件汇成一批；③ 逐个投递。
+        let declared = self.take_declared_attachments(call, out);
         let mut delivered = Vec::new();
+        for att in out.attachments.iter().chain(&declared) {
+            self.deliver_attachment(att, &mut delivered).await;
+        }
+        delivered
+    }
+
+    /// 头区 `attachments` 键 → 附件列表（**插件交附件的唯一通道**）。
+    ///
+    /// 与 `read` / `exec` 直接造的那些汇成一批（同一个投递循环）。认不出的扩展名 / 文件不在 /
+    /// `[files] purpose = off` 的文档 → **只告警跳过**，不是工具错误。
+    /// 它是**宿主消费的键**：`header::take` 读出来就从头区删掉，模型看不到（与 `state` 同款）。
+    fn take_declared_attachments(&self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Attachment> {
         let name = call.function.name.as_str();
-        // 头区声明的路径 → 附件（与 `read` / `exec` 直接造的那些汇成一批，下面同一个循环处理）。
-        // 认不出的扩展名 / 文件不在 / `[files] purpose = off` 的文档 → **只告警跳过**，不是工具错误。
         let mut declared: Vec<Attachment> = Vec::new();
         for value in crate::header::take(&mut out.headers, "attachments") {
             let items: Vec<&Value> = match &value {
@@ -1905,165 +1956,219 @@ impl Session {
                 single => vec![single],
             };
             for item in items {
-                // 字符串 = 路径（种类按扩展名定）；对象 = `{"path": …, "purpose": …}`（purpose 只给文档用）
-                let (raw, purpose) = match item {
-                    Value::String(path) => (path.as_str(), None),
-                    Value::Object(map) => match map.get("path").and_then(Value::as_str) {
-                        Some(path) => (path, map.get("purpose").and_then(Value::as_str)),
-                        None => {
-                            crate::notice::debug(format!(
-                                "{name}: attachments 条目没有 path，跳过"
-                            ));
-                            continue;
-                        }
-                    },
-                    _ => {
-                        crate::notice::debug(format!(
-                            "{name}: attachments 条目既不是路径也不是对象，跳过"
-                        ));
-                        continue;
-                    }
-                };
-                let path = Path::new(raw);
-                let ext = path
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                    .unwrap_or_default();
-                let Ok(meta) = std::fs::metadata(path) else {
-                    crate::notice::debug(format!(
-                        "{name}: attachments 里的 {} 不在了，跳过",
-                        path.display()
-                    ));
-                    continue;
-                };
-                if !meta.is_file() {
-                    crate::notice::debug(format!(
-                        "{name}: attachments 里的 {} 不是文件，跳过",
-                        path.display()
-                    ));
-                    continue;
-                }
-                let Some(mime) = config::mime_of_ext(&ext) else {
-                    crate::notice::debug(format!(
-                        "{name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
-                        path.display()
-                    ));
-                    continue;
-                };
-                if let Some(kind) = config::doc_kind(&ext) {
-                    // 文档：解析档听 `[files] purpose`（`off` 是**花钱开关**，插件不能绕过去）；
-                    // 表格 / 电子书固定 `user_data`（与 `read` 同一套判断）。
-                    let configured = match purpose {
-                        None => self.config.files.purpose,
-                        Some("off") => config::DocPurpose::Off,
-                        Some("text_recognition") => config::DocPurpose::Text,
-                        Some("rich_layout_recognition") => config::DocPurpose::Rich,
-                        Some(other) => {
-                            crate::notice::debug(format!(
-                                "{name}: attachments 里的 purpose={other} 不认识\
-                                 （认 off / text_recognition / rich_layout_recognition），跳过"
-                            ));
-                            continue;
-                        }
-                    };
-                    let purpose = if configured == config::DocPurpose::Off {
-                        None
-                    } else if kind == config::DocKind::Data {
-                        Some(Purpose::UserData)
-                    } else {
-                        Purpose::from_doc(configured)
-                    };
-                    let Some(purpose) = purpose else {
-                        crate::notice::warn(format!(
-                            "{name}: `[files] purpose = off`，{} 不投递",
-                            path.display()
-                        ));
-                        continue;
-                    };
-                    declared.push(Attachment::File {
-                        path: path.to_path_buf(),
-                        mime: mime.to_string(),
-                        size: meta.len(),
-                        purpose,
-                    });
-                } else if mime.starts_with("image/") {
-                    // 尺寸不嗅探（插件没必要为一张图再算一遭）：`dim` 只用于给模型的说明文字
-                    declared.push(Attachment::Image {
-                        path: path.to_path_buf(),
-                        mime: mime.to_string(),
-                        size: meta.len(),
-                        dim: None,
-                    });
-                } else {
-                    crate::notice::debug(format!(
-                        "{name}: attachments 里的 {} 不是图片也不是文档，跳过",
-                        path.display()
-                    ));
-                }
+                declared.extend(self.declared_attachment(name, item));
             }
         }
-        for att in out.attachments.iter().chain(&declared) {
-            match att {
-                Attachment::Image {
-                    path, mime, size, ..
-                } => {
-                    // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
-                    let Ok(data) = std::fs::read(path) else {
-                        continue; // 文件没了 → 正文那行说明仍在，不硬塞
-                    };
-                    if *size > 0 && data.len() as u64 != *size {
-                        continue;
-                    }
-                    // 副本一定会落（`ensure_file` 里先 store 再判断要不要传）；拿不到 id = 没传
-                    if let Some(file_id) = self.ensure_image_file(&data, mime).await {
-                        delivered.push(Delivered::Uploaded { file_id });
-                        continue;
-                    }
-                    // 上传这条路走不通（没配 / 关了 / 传失败）：**只有 `image_fallback` 开着才回退内联**。
-                    // 默认不回退 —— base64 会永久留在历史里每轮重发，这正是 `image_fallback = false`
-                    // 想避的事；read 正文那句「看不到说明这次没能投递」把语义兜住。
-                    if !self.config.files.image_fallback {
-                        continue;
-                    }
-                    if data.len() <= INLINE_MAX_BYTES {
-                        delivered.push(Delivered::Inline {
-                            mime: mime.clone(),
-                            data,
-                        });
-                    } else {
-                        crate::notice::warn(format!(
-                            "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
-                            path.display(),
-                            data.len()
-                        ));
-                    }
+        declared
+    }
+
+    /// 头区 `attachments` 的**单个条目** → 附件（`None` = 认不出 / 文件不在 / 被开关关掉，已告警）。
+    ///
+    /// 条目形状：字符串 = 路径；对象 = `{"path": …, "purpose": …}`（purpose 只给文档用）。
+    fn declared_attachment(&self, name: &str, item: &Value) -> Option<Attachment> {
+        let (raw, purpose) = match item {
+            Value::String(path) => (path.as_str(), None),
+            Value::Object(map) => match map.get("path").and_then(Value::as_str) {
+                Some(path) => (path, map.get("purpose").and_then(Value::as_str)),
+                None => {
+                    crate::notice::debug(format!("{name}: attachments 条目没有 path，跳过"));
+                    return None;
                 }
-                // 文档（PDF / Office / 表格 / 电子书）：**只有上传这一条路** —— 协议不认内联的文档，
-                // 所以拿不到 `file_id` 就这次不送（`read` 正文那句「看不到说明这次没能投递」兜住）。
-                Attachment::File {
-                    path,
-                    mime,
-                    size,
-                    purpose,
-                } => {
-                    // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
-                    let Ok(data) = std::fs::read(path) else {
-                        continue;
-                    };
-                    if *size > 0 && data.len() as u64 != *size {
-                        continue;
-                    }
-                    let ext = path
-                        .extension()
-                        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                        .unwrap_or_default();
-                    if let Some(file_id) = self.ensure_file(&data, mime, &ext, *purpose).await {
-                        delivered.push(Delivered::Uploaded { file_id });
-                    }
-                }
+            },
+            _ => {
+                crate::notice::debug(format!(
+                    "{name}: attachments 条目既不是路径也不是对象，跳过"
+                ));
+                return None;
+            }
+        };
+        self.classify_declared(name, raw, purpose)
+    }
+
+    /// 头区条目里的路径**当场核一遍**再定种类：**不在了 / 不是文件 / 扩展名不认识 → `None`**
+    /// （只告警，不算工具错误 —— 插件写错路径不该把整批产出卡住）。
+    fn classify_declared(
+        &self,
+        name: &str,
+        raw: &str,
+        purpose: Option<&str>,
+    ) -> Option<Attachment> {
+        let path = Path::new(raw);
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        let Ok(meta) = std::fs::metadata(path) else {
+            crate::notice::debug(format!(
+                "{name}: attachments 里的 {} 不在了，跳过",
+                path.display()
+            ));
+            return None;
+        };
+        if !meta.is_file() {
+            crate::notice::debug(format!(
+                "{name}: attachments 里的 {} 不是文件，跳过",
+                path.display()
+            ));
+            return None;
+        }
+        let Some(mime) = config::mime_of_ext(&ext) else {
+            crate::notice::debug(format!(
+                "{name}: attachments 里的 {} 不是认识的图片 / 文档扩展名，跳过",
+                path.display()
+            ));
+            return None;
+        };
+        match config::doc_kind(&ext) {
+            Some(kind) => self.declared_doc(name, path, &mime, meta.len(), kind, purpose),
+            None if mime.starts_with("image/") => {
+                // 尺寸不嗅探（插件没必要为一张图再算一遭）：`dim` 只用于给模型的说明文字
+                Some(Attachment::Image {
+                    path: path.to_path_buf(),
+                    mime: mime.to_string(),
+                    size: meta.len(),
+                    dim: None,
+                })
+            }
+            None => {
+                crate::notice::debug(format!(
+                    "{name}: attachments 里的 {} 不是图片也不是文档，跳过",
+                    path.display()
+                ));
+                None
             }
         }
-        delivered
+    }
+
+    /// 头区声明的**文档**条目 → 附件：解析档听 `[files] purpose`（`off` 是**花钱开关**，
+    /// 插件不能靠头区绕过去）；表格 / 电子书固定 `user_data`（与 `read` 同一套判断）。
+    fn declared_doc(
+        &self,
+        name: &str,
+        path: &Path,
+        mime: &str,
+        size: u64,
+        kind: config::DocKind,
+        purpose: Option<&str>,
+    ) -> Option<Attachment> {
+        let configured = match purpose {
+            None => self.config.files.purpose,
+            Some("off") => config::DocPurpose::Off,
+            Some("text_recognition") => config::DocPurpose::Text,
+            Some("rich_layout_recognition") => config::DocPurpose::Rich,
+            Some(other) => {
+                crate::notice::debug(format!(
+                    "{name}: attachments 里的 purpose={other} 不认识\
+                     （认 off / text_recognition / rich_layout_recognition），跳过"
+                ));
+                return None;
+            }
+        };
+        let purpose = if configured == config::DocPurpose::Off {
+            None
+        } else if kind == config::DocKind::Data {
+            Some(Purpose::UserData)
+        } else {
+            Purpose::from_doc(configured)
+        };
+        let Some(purpose) = purpose else {
+            crate::notice::warn(format!(
+                "{name}: `[files] purpose = off`，{} 不投递",
+                path.display()
+            ));
+            return None;
+        };
+        Some(Attachment::File {
+            path: path.to_path_buf(),
+            mime: mime.to_string(),
+            size,
+            purpose,
+        })
+    }
+
+    /// 一条附件怎么**投递**（能不能让模型看到）：图有「上传 / 内联」两条路，文档只有上传。
+    async fn deliver_attachment(&mut self, att: &Attachment, delivered: &mut Vec<Delivered>) {
+        match att {
+            Attachment::Image {
+                path, mime, size, ..
+            } => self.deliver_image(path, mime, *size, delivered).await,
+            // 文档（PDF / Office / 表格 / 电子书）：**只有上传这一条路** —— 协议不认内联的文档，
+            // 所以拿不到 `file_id` 就这次不送（`read` 正文那句「看不到说明这次没能投递」兜住）。
+            Attachment::File {
+                path,
+                mime,
+                size,
+                purpose,
+            } => {
+                self.deliver_file(path, mime, *size, *purpose, delivered)
+                    .await
+            }
+        }
+    }
+
+    /// 一张图：先上传（副本无论传不传都会落）；拿不到 `file_id` 才看 `image_fallback` 要不要内联。
+    async fn deliver_image(
+        &mut self,
+        path: &Path,
+        mime: &str,
+        size: u64,
+        delivered: &mut Vec<Delivered>,
+    ) {
+        // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
+        let Ok(data) = std::fs::read(path) else {
+            return; // 文件没了 → 正文那行说明仍在，不硬塞
+        };
+        if size > 0 && data.len() as u64 != size {
+            return;
+        }
+        // 副本一定会落（`ensure_file` 里先 store 再判断要不要传）；拿不到 id = 没传
+        if let Some(file_id) = self.ensure_image_file(&data, mime).await {
+            delivered.push(Delivered::Uploaded { file_id });
+            return;
+        }
+        // 上传这条路走不通（没配 / 关了 / 传失败）：**只有 `image_fallback` 开着才回退内联**。
+        // 默认不回退 —— base64 会永久留在历史里每轮重发，这正是 `image_fallback = false`
+        // 想避的事；read 正文那句「看不到说明这次没能投递」把语义兜住。
+        if !self.config.files.image_fallback {
+            return;
+        }
+        if data.len() <= INLINE_MAX_BYTES {
+            delivered.push(Delivered::Inline {
+                mime: mime.to_string(),
+                data,
+            });
+        } else {
+            crate::notice::warn(format!(
+                "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
+                path.display(),
+                data.len()
+            ));
+        }
+    }
+
+    /// 一份文档：**只有上传这一条路**（协议不认内联的文档），拿不到 `file_id` 就这次不送。
+    async fn deliver_file(
+        &mut self,
+        path: &Path,
+        mime: &str,
+        size: u64,
+        purpose: Purpose,
+        delivered: &mut Vec<Delivered>,
+    ) {
+        // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        if size > 0 && data.len() as u64 != size {
+            return;
+        }
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        if let Some(file_id) = self.ensure_file(&data, mime, &ext, purpose).await {
+            delivered.push(Delivered::Uploaded { file_id });
+        }
     }
 
     /// 执行**一批** `tool_call`（`model_call` 的姊妹：那边问模型，这边跑工具）。
@@ -2225,6 +2330,8 @@ impl Session {
             }
         }
         if changed {
+            // 把 `file` 块就地换成文本占位也是**就地改视图**（无新 entry）→ 锚点跟着变
+            self.view_rev += 1;
             for id in &stale_ids {
                 self.invalidate_file(id);
             }
@@ -2280,6 +2387,8 @@ impl Session {
             }
         }
         if changed > 0 {
+            // 就地降级（无新 entry）→ 让 `history` 的缓存锚点看见
+            self.view_rev += 1;
             crate::notice::warn(format!(
                 "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
             ));
@@ -2879,7 +2988,55 @@ impl Session {
     /// 不再把压缩流水里「已不在消息中」的原文追加到末尾——那些原文要么仍在消息
     /// 里（各自展开）、要么属于已归档的窗口块（走 `windows` 重建的摘要消息），另追加一遍只会让回放
     /// 顺序错乱。
+    ///
+    /// **这是要 `Vec` 的那一版**（公开签名不变）：它必然 `to_vec()` 一次，所以嵌入方的高频调用
+    /// 走 [`Session::history_arc`]（缓存命中时只克隆一个 `Arc`）。
     pub fn history(&self) -> Vec<Message> {
+        self.history_arc().to_vec()
+    }
+
+    /// 同 [`Session::history`]，但返回 `Arc<[Message]>`：**缓存命中时不再读盘**（`load_window_dicts`）、
+    /// **不再克隆整卷消息**。
+    ///
+    /// 缓存的失效靠 `HistoryKey`（下面的私有结构）—— 它从会话状态**现取**（日志条数 / 压缩事件数 / fork 前缀 /
+    /// 视图条数 / 就地改视图的次数），不在十几个写入点上各插一行「清缓存」：写没写新 entry、
+    /// 视图变没变，都能从状态本身看出来，以后新加写入路径也漏不了。
+    pub fn history_arc(&self) -> std::sync::Arc<[Message]> {
+        let key = self.history_key();
+        {
+            let cache = self.lock_history_cache();
+            if let Some((cached, expanded)) = cache.as_ref()
+                && *cached == key
+            {
+                return expanded.clone();
+            }
+        }
+        // 没命中：慢慢展开（读指针文件 + 克隆整卷），算完写回
+        let expanded: std::sync::Arc<[Message]> = self.expand_history().into();
+        *self.lock_history_cache() = Some((key, expanded.clone()));
+        expanded
+    }
+
+    /// [`Session::history_arc`] 的缓存锚点：见 [`HistoryKey`]。
+    fn history_key(&self) -> HistoryKey {
+        HistoryKey {
+            entries: self.journal.entries.len(),
+            compactions: self.compaction.events.len(),
+            prefix_len: self.prefix_len,
+            messages: self.messages.len(),
+            revisions: self.view_rev,
+        }
+    }
+
+    /// 缓存本体（毒锁不当错误：缓存脏了顶多重算一次）。
+    fn lock_history_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(HistoryKey, std::sync::Arc<[Message]>)>> {
+        self.history_cache.lock_ok()
+    }
+
+    /// 真正干活的那版（`history_arc` 唯一的慢路径）。
+    fn expand_history(&self) -> Vec<Message> {
         let mut out: Vec<Message> = Vec::new();
         for m in &self.messages {
             let raw = m
@@ -3388,6 +3545,8 @@ impl Session {
                 windows: Vec::new(),
                 watermark_stale: false,
             },
+            history_cache: std::sync::Mutex::new(None),
+            view_rev: 0,
             messages: vec![Message::system_with_sections(
                 system.render(),
                 system.sections(),
@@ -5718,6 +5877,57 @@ mod tests {
             full.iter()
                 .any(|m| m.content_text().contains("[轮次原文已保存")),
             "退回压缩形式：{full:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `history_arc` 是**失效缓存**：命中时**不读盘**（把落盘件删了照样给同一份展开结果），
+    /// 一旦有新写入（entries 变了）就重算。
+    #[test]
+    fn history_arc_caches_and_invalidates() {
+        let _g = env_lock();
+        let dir = pie_dir_tmp("history-cache");
+        std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
+        let config = Config::default();
+        let mut s = Session::staging(&config, llm(), registry());
+
+        // 一条工具级指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
+        let spill = raw("line1\nline2\n", "tool");
+        let mut tool = Message::tool_result(
+            "call_1",
+            "bash",
+            format!("[工具输出全文已保存: {}]\n\nline1", spill.display()),
+        );
+        tool.compaction = Some(Compaction::tool(&spill));
+        s.push_message(tool);
+
+        let first = s.history_arc();
+        assert!(
+            first
+                .iter()
+                .any(|m| m.content_text().ends_with("line1\nline2\n")),
+            "展开成落盘全文：{first:?}"
+        );
+        // 删掉落盘件：命中缓存的话不再读盘，结果与刚才一模一样
+        std::fs::remove_file(&spill).unwrap();
+        let cached = s.history_arc();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached),
+            "命中缓存：应当拿到同一个 Arc（没重算、没读盘）"
+        );
+
+        // 再写一条（entries 变了）→ 锚点失效 → 重算，这次发现落盘件没了 → 退回压缩形式
+        s.push_message(Message::user("再来一句"));
+        let rebuilt = s.history_arc();
+        assert!(
+            !std::sync::Arc::ptr_eq(&cached, &rebuilt),
+            "有新 entry：缓存必须失效"
+        );
+        assert!(
+            rebuilt
+                .iter()
+                .any(|m| m.content_text().contains("[工具输出全文已保存")),
+            "重算时发现落盘件没了 → 退回压缩形式：{rebuilt:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
