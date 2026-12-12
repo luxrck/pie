@@ -32,7 +32,7 @@ pub(crate) fn fmt_secs(secs: u64) -> String {
 /// （id 就是目录名；要路径用 `/task info <id>`）。`src` 只有两档：`mem` = 本进程手里的
 /// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
 pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
-    snapshot_rows(tasks, children, false, &serde_json::Map::new())
+    snapshot_rows(tasks, children, false, &serde_json::Map::new(), WHAT_MAX)
         .into_iter()
         .map(|(text, _)| text)
         .collect::<Vec<_>>()
@@ -53,6 +53,8 @@ pub(crate) struct Row {
     pub(crate) state: String,
     pub(crate) secs: u64,
     pub(crate) src: &'static str,
+    /// **完整**任务描述（不截）。截/折留给展示层：模型那张表用 `one_liner(…, 48)`（一行装得下就行，
+    /// 要看全叫他 `status`）；TUI 面板要按**终端宽度**折行（中文按显示宽度算，不是字符数）。
     pub(crate) what: String,
 }
 
@@ -87,7 +89,7 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
                         state: state.label().to_string(),
                         secs,
                         src: "mem",
-                        what: one_liner(&h.what, WHAT_MAX),
+                        what: h.what.clone(),
                         full: f.full(),
                     });
                     f.name.clear(); // 标记：已经由内存那一行代表了
@@ -99,7 +101,7 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
                     state: state.label().to_string(),
                     secs,
                     src: "mem",
-                    what: one_liner(&h.what, WHAT_MAX),
+                    what: h.what.clone(),
                     full: h.id.clone(),
                 }),
             }
@@ -116,7 +118,7 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
             state: if alive { "running" } else { "ended" }.to_string(),
             secs: f.dur_secs(),
             src: "disk",
-            what: one_liner(&f.what, WHAT_MAX),
+            what: f.what.clone(),
             full: f.full(),
         });
     }
@@ -180,20 +182,26 @@ pub(crate) fn snapshot_rows(
     children: &Path,
     running_only: bool,
     statuses: &serde_json::Map<String, Value>,
+    what_max: usize,
 ) -> Vec<(String, u8)> {
     table_of(
         &collect(tasks, children, running_only),
         running_only,
         statuses,
+        what_max,
     )
 }
 
 /// 排版（只吃现成的 `rows`）：**一次 `collect` 要喂两个消费者**（表 + 池子那一行），
 /// 否则同样的账本扫两遍、判活探两遍 —— 两遍之间状态变了还会自相矛盾。
+///
+/// `what_max` 是 `what` 列留几个**字符**：模型那张表传 [`WHAT_MAX`]（一行装得下就行），
+/// TUI 传 `usize::MAX`（它按显示宽度自己折行，见 `tui::app::wrap_panel_line`）。
 pub(crate) fn table_of(
     rows: &[Row],
     running_only: bool,
     statuses: &serde_json::Map<String, Value>,
+    what_max: usize,
 ) -> Vec<(String, u8)> {
     if rows.is_empty() {
         return vec![(
@@ -228,6 +236,7 @@ pub(crate) fn table_of(
     for r in rows {
         // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
         let style = u8::from(r.state == "running") * 2;
+        let what = one_liner(&r.what, what_max);
         let line = if any_status {
             let st = statuses
                 .get(&r.name)
@@ -240,7 +249,7 @@ pub(crate) fn table_of(
                 fmt_secs(r.secs),
                 r.src,
                 st,
-                r.what
+                what
             )
         } else {
             format!(
@@ -249,7 +258,7 @@ pub(crate) fn table_of(
                 r.state,
                 fmt_secs(r.secs),
                 r.src,
-                r.what
+                what
             )
         };
         out.push((line, style));

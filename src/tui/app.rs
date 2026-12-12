@@ -222,6 +222,11 @@ pub struct App {
     /// 上一帧的滚动条那一列（`body` 右边相邻的 1 格；宽度为 0 = 没留）。
     /// 消息流与 REPL 画布**各有各的那一列**（看当前视图，两个渲染分支各自赋值）。
     bar: Rect,
+    /// 上一帧的**终端宽度**（列）。
+    ///
+    /// `/task` 面板的内容在 `cmd_task` 里就生成了（早于 `render`），而折行要知不知道宽度 ——
+    /// 所以存一份。窗口 resize 后第一帧可能差一列，下一帧就对了。
+    width: u16,
     /// 上一帧输入框插入符的屏幕单元格（[`Input::caret_position`]）：每帧 `draw` 之后把它
     /// 交给终端（`Terminal::set_cursor_position`）——终端光标一直隐藏着，但它是**输入法**
     /// 定位候选框的锚点，见 [`App::run`] 里的注释。
@@ -468,6 +473,7 @@ impl App {
             thought_started: None,
             body: Rect::default(),
             bar: Rect::default(),
+            width: 80,
             caret: None,
             drag: None,
             toast: None,
@@ -1428,6 +1434,10 @@ impl App {
     }
 
     /// 代码渲染的表（`running_only` = 只列在跑的）。超过 20 行折叠 + 提示。
+    ///
+    /// 描述**不在这里截**：交给 [`Self::wrap_line`] 按**显示宽度**折行 —— 中文一个字占 2 列，
+    /// 按字符数留宽度（`one_liner` 的老做法）会把 48 个汉字算成 48 列，实际 96 列，
+    /// 而 `Paragraph` 没开 `Wrap` 时超宽部分是**直接裁掉**的（用户看到的就是“后面被截断”）。
     fn task_rows(
         &self,
         tasks: &crate::tools::hub::task::Tasks,
@@ -1435,8 +1445,18 @@ impl App {
         running_only: bool,
         statuses: &serde_json::Map<String, serde_json::Value>,
     ) -> Vec<(String, u8)> {
-        let mut lines =
-            crate::tools::hub::task::snapshot_rows(tasks, children, running_only, statuses);
+        let raw = crate::tools::hub::task::snapshot_rows(
+            tasks,
+            children,
+            running_only,
+            statuses,
+            usize::MAX,
+        );
+        let width = self.width as usize;
+        let mut lines: Vec<(String, u8)> = Vec::new();
+        for (text, style) in raw {
+            lines.extend(wrap_line(&text, width, style));
+        }
         const MAX: usize = 20;
         if lines.len() > MAX {
             let total = lines.len();
@@ -3102,6 +3122,8 @@ impl App {
     /// 每帧的**布局**：面板 / 输入框的高度要各自算出来，所以顺序是「内容先定 → 切区块 → 画」。
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        // 存一份宽度：`/task` 面板在 `cmd_task` 里就生成好了，那时拿不到 `frame`。
+        self.width = area.width;
 
         // 面板的内容（以及它带出的状态同步）要在切布局之前定：它的行数就是面板区的高度
         let mut panel = self.panel_view();
@@ -3589,11 +3611,67 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// 面板一行按**显示宽度**折行（首行不动，续行缩进两格）。
+///
+/// 为什么必须自己折：`Paragraph::new(panel)` **没开 `Wrap`** —— 超宽的行是被**裁掉**的，
+/// 不是折行。而 `/task` 那张表的 `what` 列按**字符数**留宽度：48 个汉字 = 96 列，
+/// 一行早就超出终端了（用户看到的就是“后面被截断”）。
+///
+/// 续行缩进两格而不是对齐到 `what` 列：窄终端上 `id / state / time / src` 那几列会占掉
+/// 一半宽度，对齐上去反而装不下几个字。
+fn wrap_line(text: &str, width: usize, style: u8) -> Vec<(String, u8)> {
+    if width == 0 || text.is_empty() {
+        return vec![(text.to_string(), style)];
+    }
+    const INDENT: usize = 2;
+    let mut out: Vec<(String, u8)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for ch in text.chars() {
+        let cw = crate::tui::pane::char_width(ch);
+        if cur_w + cw > width && !cur.is_empty() {
+            out.push((std::mem::take(&mut cur), style));
+            cur.push_str("  ");
+            cur_w = INDENT;
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+    if !cur.is_empty() {
+        out.push((cur, style));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::sync::LockExt;
+
+    /// `/task` 面板的折行：按**显示宽度**（一个汉字 2 列），续行缩进两格。
+    ///
+    /// 这条盯的正是那个 bug：`one_liner` 按**字符数**留宽度， 48 个汉字 = 96 列，
+    /// 而 `Paragraph` 没开 `Wrap` → 后面直接裁掉。
+    #[test]
+    fn wrap_line_counts_display_width_not_chars() {
+        // 10 个汉字 = 20 列；宽 12 → 第一行正好 6 个（12 列），剩下 4 个折行
+        let out = wrap_line("一二三四五六七八九十", 12, 2);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0], ("一二三四五六".to_string(), 2));
+        assert_eq!(out[1].0, "  七八九十");
+        // 续行带的样式档跟首行一致（在跑的那行整段都该高亮）
+        assert_eq!(out[1].1, 2);
+
+        // 窄到比一个字还窄：不 panic、不丢字符（缩进空格不算内容）
+        let out = wrap_line("abc", 1, 0);
+        let joined: String = out.iter().map(|(s, _)| s.replace(' ', "")).collect();
+        assert_eq!(joined, "abc");
+
+        // 零宽度 / 空串：原样一行（不能返回空 vec，否则那一行会凭空消失）
+        assert_eq!(wrap_line("x", 0, 0).len(), 1);
+        assert_eq!(wrap_line("", 40, 0), vec![(String::new(), 0)]);
+    }
 
     /// `/cd`：切 cwd + 数据目录跟着重解析 + 消息流一条 Notice。
     ///

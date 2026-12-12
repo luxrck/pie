@@ -317,7 +317,7 @@ async fn snapshot_shows_the_status_column_when_present() {
         serde_json::json!({"stage": "solution", "step": "2/4"}),
     );
 
-    let rows: Vec<String> = snapshot_rows(&Tasks::default(), &children, false, &statuses)
+    let rows: Vec<String> = snapshot_rows(&Tasks::default(), &children, false, &statuses, WHAT_MAX)
         .into_iter()
         .map(|(t, _)| t)
         .collect();
@@ -327,7 +327,13 @@ async fn snapshot_shows_the_status_column_when_present() {
     assert!(body.contains('—'), "没写 status 的那行给 —：{body}");
 
     // 谁都没写 → 不加那一列（表不该为了空列变宽）
-    let rows = snapshot_rows(&Tasks::default(), &children, false, &Default::default());
+    let rows = snapshot_rows(
+        &Tasks::default(),
+        &children,
+        false,
+        &Default::default(),
+        WHAT_MAX,
+    );
     assert!(
         !rows.iter().any(|(t, _)| t.contains("status")),
         "没人写 status 时不该有那一列"
