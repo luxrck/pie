@@ -9,7 +9,7 @@
 
 | 动作 | 语义 | 方向 | 谁消费 |
 | --- | --- | --- | --- |
-| `spawn` / `wait` / `status` / `list` | 派一个 subagent 并管它 | — | 父 agent |
+| `spawn` / `wait` / `info` / `list` | 派一个 subagent 并管它 | — | 父 agent |
 | `send` | 给一个 agent / `lead` / 兄弟 / 任意会话递一句话 | **push** | 目标会话的 `drain_inbox` |
 
 > **`mail` 已并入 `task send`（2026-12-08）**：两者原本各自实现寻址（`mail` 还不认识 `lead`
@@ -22,7 +22,7 @@
 
 **为什么没有「公告 / 事件流」**：那个工具（`announce`，append-only + 每 agent cursor）曾经在，
 但**没有任何消费者** —— 它是 pull 的，却要求 agent 记得去读。“某个 agent 发生过什么”
-由它自己的 `session.jsonl` 回答（`task status` 就是读它），不需要第二张表。
+由它自己的 `session.jsonl` 回答（`task info` 就是读它），不需要第二张表。
 
 ## 1. 怎么开
 
@@ -97,7 +97,7 @@ pie "..." --tools "task"         # 只要它
 
 | 谁看 | 从哪读 | 成本 |
 | --- | --- | --- |
-| `task status id=…` | `<子会话>/session.jsonl` **整份**：累计工具调用数 / 最后一条工具调用（参数全文）/ 它说的最后一句 | 一次性，无所谓 |
+| `task info id=…` | `<子会话>/session.jsonl` **整份**：累计工具调用数 / 最后一条工具调用（参数全文）/ 它说的最后一句 | 一次性，无所谓 |
 | `/task` 面板的 `最近` 列 | 同一个文件的**最后 64 KiB**：最后调的工具名 + 距最后一次活动多久（`bash·3s`） | 每一秒 × 每个在跑的 task，所以只读尾巴 |
 
 两侧都不需要子 agent 配合，也不要求它“记得上报” —— 它只要干活，轨迹自己会说话。
@@ -111,21 +111,21 @@ pie "..." --tools "task"         # 只要它
 | action | 干什么 |
 | --- | --- |
 | `spawn` | `pie <text> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合）。池子满了就**排队** |
-| `list` | 手上所有 task：第一行是池子（`在跑/上限 · 排队 · 共几条`），下面 `id / state / time / src / what` |
-| `status` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage |
+| `list` | 手上所有 task：第一行是池子（`在跑/上限 · 排队 · 共几条`），下面 `id / state / time / src / 最近 / what`（`最近` 只在有在跑的时出现） |
+| `info` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage。叫 `info` 不叫 `status`（TUI 里 `/status` 是**这个会话**的用量，`/info` 才是看 agent 的） |
 | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；`ids` 多个 = **每个都递一份** |
 | `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答。目标只看 `ids`（空 = 手上任意一条）；多个目标默认“谁先到位先说谁”，`all: true` 则等全部 |
 | `cancel` | **打断当前回合**（SIGINT）：进程不退，可继续 `send`；**排队中的 = 出队**。`ids` 多个 = 逐个打断 |
 | `exit` | **结束进程**（SIGKILL）；排队中的 = 出队。`ids` 多个 = 逐个收摊 |
 
-`action` 在 schema 里是**枚举**（六个值之一），`mode` 也是（`once` / `resident`）—— 拼错在参数
+`action` 在 schema 里是**枚举**（七个值之一），`mode` 也是（`once` / `resident`）—— 拼错在参数
 校验阶段就被拒，不再等运行时。
 
 `text` 只有一个：`spawn` 时是**初始任务描述**（子 agent 的第一条 user 消息），`send` 时是递给
 **已经在跑**的会话的下一句话（下一个 step 边界插进去）。两者不是两个字段 —— 同一段文本，一进一出。
 
-**`wait` 与 `status` 的分工**：同一份内容（state / 进度 / 答复 / usage），一个**等**一个**不等**。
-所以 `wait` 超时的时候也会把进度带上（省一次往返），`status` 对已结束的 task 也会给出最终答复。
+**`wait` 与 `info` 的分工**：同一份内容（state / 进度 / 答复 / usage），一个**等**一个**不等**。
+所以 `wait` 超时的时候也会把进度带上（省一次往返），`info` 对已结束的 task 也会给出最终答复。
 
 **`wait` 的四种目标形状**（只认 `ids`：给 `wait` 带 `id` 会直接报错，不会默默退化成“等任意一条”）：
 
@@ -256,7 +256,7 @@ _max_workers = 2
 | --- | --- | --- |
 | 跑完首轮 | 退出 | **不退出**，等 `inbox` 消息继续跑 |
 | `wait` | 等进程退出（答案 + usage；**默认不限时**） | 等**下一轮回答**（基线 = 调用时最后一条 assistant；**默认 600s**，idle 则回“现在 idle”） |
-| `status` | 进度（已结束则带答复） | 进度（每轮回答落轨迹） |
+| `info` | 进度（已结束则带答复） | 进度（每轮回答落轨迹） |
 | 停一轮 | 自然结束 | `cancel`（进程还在）/ `exit`（SIGKILL） |
 
 常驻的 `wait` **必须有界**（默认 `RESIDENT_WAIT_SECS = 600`）：它等的是“一次变化”，
@@ -283,7 +283,7 @@ _max_workers = 2
   的语义是“已存在就**载入**”，不挪的话新 agent 会接着旧 agent 的历史说下去（上下文污染，
   `wait` 甚至可能读到旧答复）。归档目录不在 `list` 里（它没有 `session.jsonl`），但还能 `read` /
   `pie -s` 打开；
-- **父重启后照样能管**（`list` / `status` / `wait` / `cancel` 都会从磁盘恢复）：账本**不是**父的内存表，
+- **父重启后照样能管**（`list` / `info` / `wait` / `cancel` 都会从磁盘恢复）：账本**不是**父的内存表，
   而是子会话目录里的两样东西 —— `session.jsonl` 的 `custom{runtime}`（pid / started）与
   `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
   → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` / `exit` 前必须先确认锁在，否则可能误杀）；
@@ -295,10 +295,10 @@ _max_workers = 2
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
 - 出参只取 stdout 的**最后一行非空行**（`{"answer","session","turns","usage"}`）；
   失败时正文带 stderr 的尾巴（截断 500 字）。
-- **进度只看轨迹**（不需要子 agent 配合）：`task status id=…` 读 `<子会话>/session.jsonl` 的尾巴
+- **进度只看轨迹**（不需要子 agent 配合）：`task info id=…` 读 `<子会话>/session.jsonl` 的尾巴
   —— 最后一条 assistant 的工具调用 + 它说的话；`/task` 面板的 `最近` 列取最后 64 KiB（见 §4.2）。
   - 子 agent 也可以用 `task send ids=["lead"]` 主动汇报，但**父正在 `wait` 时回合被占**，
-    消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 面板。
+    消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `info` / 面板。
 
 ### 5.3 TUI 里的 `/task`：代码表 + **模型渲染**
 

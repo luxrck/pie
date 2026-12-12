@@ -157,7 +157,7 @@ fn schema_lists_the_seven_actions() {
         .collect();
     assert_eq!(
         values,
-        ["spawn", "list", "status", "send", "wait", "cancel", "exit"]
+        ["spawn", "list", "info", "send", "wait", "cancel", "exit"]
     );
     assert!(
         schema["required"]
@@ -172,7 +172,7 @@ fn schema_lists_the_seven_actions() {
 fn each_action_checks_its_own_required_params() {
     let cases: Vec<(Action, Task)> = vec![
         (Action::Spawn, base_task(Action::Spawn)), // 没 text
-        (Action::Status, base_task(Action::Status)),
+        (Action::Info, base_task(Action::Info)),
         (Action::Send, base_task(Action::Send)),
         (Action::Cancel, base_task(Action::Cancel)),
         (Action::Exit, base_task(Action::Exit)),
@@ -304,7 +304,7 @@ fn fake_child_full(children: &Path, name: &str, pid: u32, answer: &str, mode: &s
 
 /// 在跑的行多一列 `最近`：最后调了哪个工具 + 距最后一次活动多久。
 ///
-/// 这列是**从轨迹尾巴读的**（与 `task status` 同一份数据），不靠任何一个 agent 上报（
+/// 这列是**从轨迹尾巴读的**（与 `task info` 同一份数据），不靠任何一个 agent 上报（
 /// 以前的 `status.<id>` 是靠子 agent 自己去写黑板——没人写，所以那一列从来没亮过）。
 #[tokio::test]
 async fn snapshot_shows_the_recent_tool_of_running_tasks() {
@@ -442,8 +442,8 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
     assert!(out.body.content.contains("ended"), "{}", out.body.content);
     assert!(out.body.content.contains("disk"), "{}", out.body.content);
 
-    // status：轨迹尾巴
-    let mut t = base_task(Action::Status);
+    // info：轨迹尾巴
+    let mut t = base_task(Action::Info);
     t.id = Some("t-1".into());
     let out = t.call(c.clone()).await.unwrap();
     assert!(out.body.content.contains("做完了"), "{}", out.body.content);
@@ -941,14 +941,14 @@ async fn wait_on_an_idle_resident_times_out_with_progress() {
     );
 }
 
-/// `status` 对**已结束**的 task 要给出最终答复 + usage——不只是轨迹尾巴。
-/// （`wait` 能给的东西，`status` 也应该能给：同一个快照，不同的保证。）
+/// `info` 对**已结束**的 task 要给出最终答复 + usage——不只是轨迹尾巴。
+/// （`wait` 能给的东西，`info` 也应该能给：同一个快照，不同的保证。）
 #[tokio::test]
-async fn status_of_a_finished_task_includes_the_answer() {
+async fn info_of_a_finished_task_includes_the_answer() {
     let dir = tmp("status-answer");
     let children = dir.join("children");
     fake_child(&children, "t-1", 999_999, "最终答复");
-    let mut t = base_task(Action::Status);
+    let mut t = base_task(Action::Info);
     t.id = Some("t-1".into());
     let out = t.call(ctx(&dir)).await.unwrap();
     assert!(out.body.content.contains("结果"), "{}", out.body.content);
@@ -1379,9 +1379,9 @@ async fn wait_with_a_limit_reports_still_running() {
     .unwrap();
     assert_eq!(out.status, Status::Success, "超时只是“还在跑”，不是失败");
     assert!(out.body.content.contains("还在跑"), "{}", out.body.content);
-    // 带上进度就省一次 status 往返（这里还没写出轨迹，所以提示里会提 status）
+    // 带上进度就省一次 info 往返（这里还没写出轨迹，所以提示里会提 info）
     assert!(
-        out.body.content.contains("task status"),
+        out.body.content.contains("task info"),
         "{}",
         out.body.content
     );
@@ -1504,7 +1504,7 @@ async fn a_freed_slot_starts_the_next_queued_worker() {
     // pump 在 cancel 里同步跑（起进程也是同步的）—— 给几轮呼吸时间，别假设 0ms
     let mut started = false;
     for _ in 0..100 {
-        let mut s = base_task(Action::Status);
+        let mut s = base_task(Action::Info);
         s.id = Some("w2".into());
         let out = s.call(c.clone()).await.unwrap();
         if out.body.content.contains("running") {
@@ -1708,9 +1708,9 @@ fn wait_rejects_id_and_points_at_ids() {
         _ => panic!("wait + id 该报错"),
     }
     // 其它动作照旧用 `id`
-    let mut s = base_task(Action::Status);
+    let mut s = base_task(Action::Info);
     s.id = Some("c03".into());
-    assert!(matches!(TaskOp::try_from(s), Ok(TaskOp::Status { .. })));
+    assert!(matches!(TaskOp::try_from(s), Ok(TaskOp::Info { .. })));
 }
 
 /// 排队中的 task 也能 `wait <id>`：它会一直等到“起来 → 跑完”（同一个句柄，不会换对象）。

@@ -2,6 +2,18 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（`task status` → `task info`：跟 TUI 的命名对齐）
+
+工具里的动作叫 `status`，而 TUI 那边 `/status` 是**这个会话**的用量（`/info` 才是看 agent 的）。
+同一个词两个意思，模型和人都会顺手按旧的那个想 → 把动作改名为 **`info`**（`id` 参数不变），
+文档/提示/报错里“用 `task status` 看卡在哪”这类指路一并改了。
+
+**不留 alias**：`status` 现在会得到一个 `unknown variant \`status\`，expected one of \`spawn\`, \`list\`,
+\`info\`, …` 的参数错误 —— 那句报错本身就是改正指引（比默默接受两个名字干净）。
+TUI 的 `/status`（会话用量）不受影响。
+
+验收：658 lib 全绿（schema 里的 action 枚举、七个动作的必填校验、已结束 task 的 `info` 回执都跟着改）。
+
 ## 2026-12-13（`/info` `/send` `/tab` 的候选按 running 优先；`/cancel` 只列 running）
 
 四条 agent 命令（`/info` `/cancel` `/exit` `/send`，加上 `/tab`）的参数候选原来是**按目录顺序**列的：

@@ -8,7 +8,7 @@
 //! | --- | --- |
 //! | `spawn` | 起一个 `pie <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
 //! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要（含排队数与池子上限） |
-//! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
+//! | `info` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
 //! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；`ids` 多个 = **每个都递一份** |
 //! | `wait` | 等它到“下一步”：`once` = 等退出（返回答案 + 用量）；`resident` = 等下一轮回答；**不给 `ids` = 等任意一条** |
 //! | `cancel` | **打断**这几条的当前回合（`killpg` SIGINT）；还在排队的 = 出队 |
@@ -50,8 +50,8 @@
 //! | `pool` | 句柄表与池子：`State` / `Handle` / `Tasks` / `enqueue` / `pump` |
 //! | `spawn` | 真起一条子进程：定名字、归档旧会话、argv、`config.toml` / `agent-system.md` |
 //! | `scan` | 只读磁盘：从 `children/*/` 恢复出 task、轨迹尾巴、判活（租约）、`wait` 用的基线 |
-//! | `render` | 排版：列表（TUI 面板 / 工具回执）/ `status` 详情 |
-//! | `ops` | 七个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit` |
+//! | `render` | 排版：列表（TUI 面板 / 工具回执）/ `info` 详情 |
+//! | `ops` | 七个动作的实现：`list` / `info` / `send` / `wait` / `cancel` / `exit` |
 //! | [`agents`] | 角色定义（`<作用域根>/agents/*.md`）的解析与查找 |
 
 mod ops;
@@ -105,18 +105,18 @@ const DEFAULT_MAX_WORKERS: usize = 8;
 /// 什么时候值得：几块活之间**没有先后依赖**（不同文件 / 不同目录 / 各自独立的验证）。
 /// 必须串行依赖、或者一两步就收尾的，自己做更快 —— 派出去再干等不加速，上下文还得你自己交代一遍。
 ///
-/// 动作：`spawn`（立刻返回 id；池子满了排队，不失败）/ `list` / `status`（看它跑到哪了）/
+/// 动作：`spawn`（立刻返回 id；池子满了排队，不失败）/ `list` / `info`（看它跑到哪了）/
 /// `wait`（等它到下一步并拿到回答）/ `cancel`（打断当前回合，进程不退）/ `exit`（结束进程）/
 /// `send`（给 `resident` 的 agent 递话）。
 ///
 /// 两条容易踩的：
 /// - `text` 必须**自足**：子 agent 只看得到你写的这段话，看不到这次对话、也没法问你 ——
 ///   要说清改哪里、怎么验、**别碰什么**（并行改同一个文件会互相覆盖）。
-/// - 派出去**别盲等**：`status` 会给「已调 N 次工具 · 最近活动 N 秒前」，后者一直不变就是卡住了；
-///   要么 `wait` 收结果，要么先去做自己的活、回头 `status` 看一眼。
+/// - 派出去**别盲等**：`info` 会给「已调 N 次工具 · 最近活动 N 秒前」，后者一直不变就是卡住了；
+///   要么 `wait` 收结果，要么先去做自己的活、回头 `info` 看一眼。
 #[derive(Deserialize, JsonSchema)]
 pub struct Task {
-    /// 要做什么（见 [`Action`]；schema 里是六个值之一）
+    /// 要做什么（见 [`Action`]；schema 里是**七个**值之一）
     pub action: Action,
     /// `spawn`：子会话名（决定目录名，默认 `task-<序号>`）
     #[serde(default)]
@@ -133,10 +133,10 @@ pub struct Task {
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
     #[serde(default)]
     pub agent: Option<String>,
-    /// `status` 的目标（**单个**；其它动作一律用 [`Self::ids`]，给它们带 `id` 不生效）
+    /// `info` 的目标（**单个**；其它动作一律用 [`Self::ids`]，给它们带 `id` 不生效）
     #[serde(default)]
     pub id: Option<String>,
-    /// 多目标动作的目标（**`status` 不看这个，用 [`Self::id`]**）：
+    /// 多目标动作的目标（**`info` 不看这个，用 [`Self::id`]**）：
     /// - `wait`：要等谁（**空 = 手上任意一条**）。一条 = 就是它；多条 = 这几个里先到位的那一条
     ///   （配合 `spawn` 的排队就是一个 worker pool），`all = true` 时改成“全到齐”。
     /// - `cancel`：打断这几条的当前回合（SIGINT，进程不退，还能接着 `send`）；排队中的 = 出队。
@@ -159,7 +159,7 @@ pub struct Task {
     #[serde(default)]
     pub text: Option<String>,
     /// `spawn`：生命周期。`once`（默认，跑完退出）/ `resident`（常驻，等 `inbox` 消息，
-    /// **不会自己结束**）；看进度用 `status` / `follow`，停用 `cancel`
+    /// **不会自己结束**）；看进度用 `info`（TUI 里是 `/tab task:<id>`），停用 `cancel`
     #[serde(default)]
     pub mode: Option<Mode>,
     /// `wait` 的上限（秒）。`once`：**不给 = 一直等**；`resident`：不给 = 等 600s
@@ -180,7 +180,8 @@ pub struct Task {
 /// `task` 的七个动作（**唯一拼写来源**）：
 /// - `spawn`：起一个 subagent（立刻返回 id；池子满了排队）
 /// - `list`：手上的 task（首行池子，下面 `id/state/time/src/what`）
-/// - `status`：现在什么样（不阻塞；结束的附答复 + usage）。目标 = `id`
+/// - `info`：现在什么样（不阻塞；结束的附答复 + usage）。目标 = `id`
+///   （叫 `info` 而不叫 `status`：TUI 里 `/status` 是**这个会话**的用量，`/info` 才是看 agent 的）
 /// - `send`：给一个或多个会话递同一句话（下一个 step 边界生效）。目标 = `ids`，且不限于
 ///   task：`lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
 /// - `wait`：等下一步。`ids` 空 = 手上任意一条，否则点名的这几个（多个默认“任意一条先到”，
@@ -192,7 +193,7 @@ pub struct Task {
 pub enum Action {
     Spawn,
     List,
-    Status,
+    Info,
     Send,
     Wait,
     Cancel,
@@ -225,7 +226,7 @@ impl Mode {
 pub(crate) enum TaskOp {
     Spawn(Spawn),
     List,
-    Status {
+    Info {
         id: String,
     },
     Send {
@@ -268,13 +269,13 @@ impl TryFrom<Task> for TaskOp {
             _max_workers,
         } = task;
         let mode = mode.unwrap_or_default();
-        // `wait` 只认 `ids`：`id` 是 **`status` 一个动作**的参数。
+        // `wait` 只认 `ids`：`id` 是 **`info` 一个动作**的参数。
         // 不静默回退成“等任意一条”——那会让调用方以为在等它，其实在等别人。
         if action == Action::Wait
             && let Some(one) = id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             return Err(format!(
-                "wait 用 `ids`（如 {{\"action\":\"wait\",\"ids\":[\"{one}\"]}}）；`id` 是 status 的参数"
+                "wait 用 `ids`（如 {{\"action\":\"wait\",\"ids\":[\"{one}\"]}}）；`id` 是 info 的参数"
             ));
         }
         Ok(match action {
@@ -293,8 +294,8 @@ impl TryFrom<Task> for TaskOp {
                 parent: String::new(),
             }),
             Action::List => TaskOp::List,
-            Action::Status => TaskOp::Status {
-                id: required(id, "status 需要 id")?,
+            Action::Info => TaskOp::Info {
+                id: required(id, "info 需要 id")?,
             },
             Action::Send => TaskOp::Send {
                 ids: targets(ids, "send 需要 ids(和 text)")?,
@@ -372,7 +373,7 @@ impl Tool for Task {
                 })
             }
             TaskOp::List => Ok(list(&tasks, &children)),
-            TaskOp::Status { id } => status(&id, &tasks, &children),
+            TaskOp::Info { id } => info(&id, &tasks, &children),
             TaskOp::Send { ids, text } => send_many(&ids, &text, &ctx, &tasks, &children),
             TaskOp::Wait {
                 ids,

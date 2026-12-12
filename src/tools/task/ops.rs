@@ -29,8 +29,8 @@ pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
     ))
 }
 
-/// `status`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
-pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
+/// `info`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
+pub(crate) fn info(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
     match detail(tasks, children, id, true) {
         Some(text) => Ok(ToolOutput::text(text)),
         None => Ok(ToolOutput::failure(format!("没有这个 task: {id}"))),
@@ -425,7 +425,7 @@ fn all_report(
         out.push('\n');
     }
     out.push_str(&format!(
-        "还没到：{}。继续 `wait`（`all = true`）就接着等它们，或 `task status id=<其中一个>` 看卡在哪\n",
+        "还没到：{}。继续 `wait`（`all = true`）就接着等它们，或 `task info id=<其中一个>` 看卡在哪\n",
         pending.join(", ")
     ));
     out.push_str(&pool_line(tasks, children));
@@ -451,7 +451,7 @@ fn still_running_many(ids: &[String], secs: u64, children: &Path) -> ToolOutput 
         })
         .collect();
     ToolOutput::text(format!(
-        "等满 {secs}s，这几条都还没到下一步：\n{}\n\n继续 `wait` 就接着等，或 `task status id=<其中一个>` 看卡在哪",
+        "等满 {secs}s，这几条都还没到下一步：\n{}\n\n继续 `wait` 就接着等，或 `task info id=<其中一个>` 看卡在哪",
         lines.join("\n")
     ))
     .with_status(Status::Success)
@@ -526,7 +526,7 @@ pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutp
         format!("\n{progress}")
     };
     ToolOutput::text(format!(
-        "{id} 还在跑（等满 {secs}s）：稍后再 wait，或 task status id={id}{tail}"
+        "{id} 还在跑（等满 {secs}s）：稍后再 wait，或 task info id={id}{tail}"
     ))
     .with_status(Status::Success)
 }
@@ -556,13 +556,13 @@ async fn wait_next_reply(id: &str, dir: &Path, deadline: Option<Instant>, secs: 
         // 进程没了 → 先说清楚，别让人以为它还会答（判活只看租约，不看 pid）
         if !alive(dir) {
             return ToolOutput::failure(format!(
-                "{id} 是常驻 agent，但它的进程已经不在了（看 `task status id={id}` 拿最后的轨迹）"
+                "{id} 是常驻 agent，但它的进程已经不在了（看 `task info id={id}` 拿最后的轨迹）"
             ));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             let progress = progress_of(dir);
             return ToolOutput::text(format!(
-                "{id} 现在 idle（等满 {secs}s 没有新回答）：递句话用 `task send`，看轨迹用 `task status`\n{progress}"
+                "{id} 现在 idle（等满 {secs}s 没有新回答）：递句话用 `task send`，看轨迹用 `task info`\n{progress}"
             ));
         }
         tokio::time::sleep(POLL).await;

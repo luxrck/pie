@@ -38,7 +38,7 @@
   搬出来）。⚠ **同一天 `board`（共享黑板）+ `redb` 依赖一起删了**：实测全仓只被调过 3 次
   （全是人工记“worktree 分派表”），它跟面板之间的 `status.<id>` 热线**从没被写过**，而
   `task list` 本来就硬编码传空表（写了模型也看不到）。那块“到哪一步了”现在**读轨迹**
-  （`task status` 整份读，面板的 `最近` 列只读尾巴 64 KiB）。**没有板的替代品就是文件。**
+  （`task info` 整份读，面板的 `最近` 列只读尾巴 64 KiB）。**没有板的替代品就是文件。**
   ⚠ `--tools` 里写旧名不会静默出问题：`hub` 打 warn 并按 `task` 处理，`board` 打 warn 并忽略
   （否则会掉进“shell 子命令白名单”那一档，静默变成受限 bash）。组名 `hub` 已不存在。
   ⚠ **`mail` 已删**：它和 `task send` 都在写 `inbox.jsonl`（同一份 `deliver_to_file`），但各自
@@ -102,7 +102,7 @@
   （实测漏报在跑的）。换来的只是一张“好看一点的表”，却要一次模型调用 + TTL 缓存 + 超时兜底。
   ⚠ 以后别再为了“好看”把展示层接到模型上：先把形态定成代码能排的，排不了再说。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
-  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），七个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/what`）/ `status`（读痕迹尾巴：最近调了什么工具）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ **`cancel` = 打断当前回合（SIGINT，进程不退，可继续 `send`）** / **`exit` = 结束进程（SIGKILL）**；排队中的两者都是出队。
+  （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），七个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/最近/what`）/ **`info`**（读痕迹尾巴：最近调了什么工具；叫 `info` 不叫 `status` —— TUI 里 `/status` 是**本会话**的用量，`/info` 才是看 agent 的）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ **`cancel` = 打断当前回合（SIGINT，进程不退，可继续 `send`）** / **`exit` = 结束进程（SIGKILL）**；排队中的两者都是出队。
   **worker pool（2026-12-06）**：`[tools.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），
   一条跑完/被 cancel 时 `pump()` 按入队序号 FIFO 起下一条；`resident` **也占槽位**。
   ⚠ 池子是**每个 agent 进程一份**（`Tasks` 住 `SessionState`），账本却是整棵树一个 `children/` —— 子 agent 的 fan-out 不受父的上限约束，但 `/task` 看得到别人的 task。
@@ -151,8 +151,8 @@
   往 system prompt 追加的正文**只有 `agent` 一个来源**（原来的 `system` 参数删了：它和 `prompt`
   是同一件事，而角色该住文件）。**`text` 也只有一个**（`prompt` 并入）：`spawn` 时是初始任务
   （子 agent 的第一条 user 消息），`send` 时是递给运行中会话的下一句。
-  `wait` / `status` 是**同一份内容（state/进度/答复/usage），一个等一个不等**：所以 `wait` 超时
-  带进度、`status` 对已结束的会给最终答复（限 20 行/1200 字）。
+  `wait` / `info` 是**同一份内容（state/进度/答复/usage），一个等一个不等**：所以 `wait` 超时
+  带进度、`info` 对已结束的会给最终答复（限 20 行/1200 字）。
   递话统一走 `inbox.jsonl`（`task send` / TUI 的 `/task send` / SDK 的 `Pie::send` / 外部脚本都行）。
   ⚠ 常驻循环等不到消息时**必须清空 input**——否则上一轮的 prompt 会被当成新输入反复重跑（真踩过，
   12 秒烧了 20+ 次模型调用；`next_resident_input` 有回归测试）。

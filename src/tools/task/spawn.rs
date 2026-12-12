@@ -370,11 +370,11 @@ pub(crate) fn started_message(id: &str, pid: u32, mode: &str, dir: &Path, tasks:
     let hint = if mode == "resident" {
         format!(
             "常驻（等 inbox）：递话 `task send ids=[\"{id}\"] text=…` → `task wait ids=[\"{id}\"]` 等它对这一句的回复\
-             （默认最多等 {RESIDENT_WAIT_SECS}s）；看轨迹 `task status id={id}`；停 `task cancel ids=[\"{id}\"]`"
+             （默认最多等 {RESIDENT_WAIT_SECS}s）；看轨迹 `task info id={id}`；停 `task cancel ids=[\"{id}\"]`"
         )
     } else {
         format!(
-            "看进度 `task status id={id}`；收结果 `task wait ids=[\"{id}\"]`（不给 ids = 等任意一条）；\
+            "看进度 `task info id={id}`；收结果 `task wait ids=[\"{id}\"]`（不给 ids = 等任意一条）；\
              递话 `task send ids=[\"{id}\"] text=…`"
         )
     };
