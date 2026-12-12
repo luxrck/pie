@@ -812,7 +812,8 @@ impl Tool for Edit {
         }
 
         let out = format!("{bom}{}", splice_text(raw_body, &replacements, &order));
-        if let Err(e) = std::fs::write(&p, out) {
+        // 原子写：写回失败 / 写到一半崩掉不能留下半截源码（`fs::write` 是就地截断）。
+        if let Err(e) = crate::storage::write_atomic(&p, out.as_bytes()) {
             return err(format!("写入失败 {path}: {e}"));
         }
         Ok(ToolOutput {

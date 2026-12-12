@@ -29,7 +29,8 @@ impl Tool for Writ {
         {
             return err(format!("创建目录失败 {}: {e}", parent.display()));
         }
-        match std::fs::write(p, &content) {
+        // 原子写：写到一半崩 / 盘满不能把旧内容也弄没了（`fs::write` 是就地截断）。
+        match crate::storage::write_atomic(&p, content.as_bytes()) {
             Ok(()) => Ok(ToolOutput {
                 headers: vec![
                     ("wrote".into(), json!(content.chars().count())),

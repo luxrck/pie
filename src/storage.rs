@@ -120,6 +120,102 @@ pub struct PromptFile {
     pub text: String,
 }
 
+// ---------------------------------------------------------------- 落盘原语
+
+/// **原子写**：同目录临时件 → `sync_all` → `rename` 覆盖到目标。
+///
+/// 为什么不直接用 `fs::write`：那是**就地截断重写**。写到一半崩 / 被 OOM 杀 / 盘满，
+/// 目标就变成一个半截的文件 —— `edit` / `writ` 改的是用户的源码，那就是直接丢数据。
+/// 这里保证读者要么看到旧的整份、要么看到新的整份。
+///
+/// 几处不显然的地方（每一条都有代价，别顺手化简）：
+/// - 临时件必须**和目标同目录**：`rename` 只有同文件系统内才是原子替换，跨 FS 会 `EXDEV`；
+/// - `sync_all` 把数据真正推到盘上，否则崩溃后可能 rename 上去一个「名字对、内容空」的文件；
+///   它失败**要上报**（说明数据可能没落盘），不能吞；
+/// - unix 上要把目标**原来的 mode** 复制到临时件：`File::create` 建的是 `0666 & ~umask`，
+///   直接 rename 上去会把可执行位 / `0600` 丢掉；目标不存在就无所谓（新建）；
+/// - Windows 上 rename 到已存在的目标可能报 `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`
+///   （对方短暂开着句柄），见 `rename_over` 的短重试；ACL 只能继承目录，复制不了。
+///
+/// **不解决什么**：多进程并发写同一个文件仍然会丢更新 —— 后 rename 的整份盖掉先的，
+/// 要 CAS / 文件锁才行。原子写只管「单次写不半截」，不管「谁赢」。
+/// 另外只 fsync 了文件本身、没 fsync 目录：断电后 rename 这一步本身仍可能丢（但不会半截）。
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_atomic_mode(path, body, None)
+}
+
+/// [`write_atomic`] 的本体：`mode` = 临时件的权限（`None` = 沿用目标已有的 mode）。
+///
+/// 分出这个参数是因为存储层把图片副本这类用户数据强制成 `0o600`，而工具改源码要**保留**
+/// 原来的权限 —— 两种都走同一套「临时件 + fsync + rename」，不各写一份。
+fn write_atomic_mode(path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // pid 区分进程，序号区分同一进程里的并发写：撞名会让两份内容写进同一个临时件。
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{seq}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+
+    let res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(body)?;
+        file.sync_all()?; // 吞了它 = 可能 rename 上去一个空文件
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 目标已存在 → 沿它的 mode（`0o7777` 之外的位对 set_permissions 没意义）
+            let want = mode.or_else(|| {
+                std::fs::metadata(path)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o7777)
+            });
+            if let Some(want) = want {
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(want))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        rename_over(&tmp, path)
+    })();
+    if res.is_err() {
+        // 失败不留垃圾：临时件这会儿已经没用了。
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// `rename` 到目标（可能存在）。unix 上一次就行。
+#[cfg(not(windows))]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Windows：`rename` 到**已存在**的目标时，对方（编辑器 / 杀软 / 索引器）短暂开着句柄会报
+/// `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`（都映射到 `PermissionDenied`）。
+/// 隔十几毫秒重试几次通常就过了；只 3 次 —— 真没权限时别装成卡住，最终失败原样返回。
+#[cfg(windows)]
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..4 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("循环最多 4 轮，最后一轮必定 return")
+}
+
 impl Storage {
     /// 从环境解析默认 root：`PIE_HOME` → 当前目录下的 `.pie`（存在即用）→ `~/.pie`。
     ///
@@ -223,7 +319,6 @@ impl Storage {
     /// ⚠ **`pie setup` 不再往这里建任何东西**（2026-12-09）：解释器由用户自己装，
     /// `exec` 只认 `[python] interpreter` / `python3`。这个访问器留着是给“用户想自己把
     /// venv 放在这儿”的场合（那时把 `[python] interpreter` 指过来）。
-
     pub fn envs(&self) -> PathBuf {
         self.root.join("envs")
     }
@@ -390,7 +485,8 @@ impl Storage {
         self.write_bytes(path, body, mode)
     }
 
-    /// 原子写本身：先写**同目录**临时件再 rename（读者不会看到写了一半的文件）。
+    /// 存储层的原子写：建目录 + 给错误补路径上下文，落盘本身交给 [`write_atomic_mode`]
+    /// （同一套「临时件 + fsync + rename」，`edit` / `writ` 也走它）。
     ///
     /// 目录从 `path` 推（调用方已经 join 好了），所以不用单独传。
     fn write_bytes(&self, path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Result<()> {
@@ -401,20 +497,7 @@ impl Storage {
         }
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| with_path(dir, e))?;
-        let tmp = dir.join(format!(
-            ".{}.tmp-{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, body).map_err(|e| with_path(&tmp, e))?;
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        std::fs::rename(&tmp, path).map_err(|e| with_path(path, e))
+        write_atomic_mode(path, body, mode).map_err(|e| with_path(path, e))
     }
 
     // ---------------------------------------------------------------- 缺省件（`pie setup`）
@@ -469,7 +552,7 @@ impl Storage {
     ///   ① `-c` / `PIE_CONFIG_FILE` 给了 → 只写那一份（内容 = 完整默认）；
     ///   ② 单个根（`PIE_HOME` / 没有 workspace / `--global`）→ `<全局根>/config.toml`（完整默认）；
     ///   ③ 两个根不同 → `<全局根>/config.toml` 补完整默认（**底座**）+ `<作用域根>/config.toml`
-    ///      写一份**全注释的覆盖层样板**（原因见 [`OVERLAY_TEMPLATE`]）。
+    ///      写一份**全注释的覆盖层样板**（原因见 `OVERLAY_TEMPLATE`）。
     ///
     /// 默认值只有一个来源：`Config::default()` —— 与「没有配置文件时 `pie` 的行为」逐字一致。
     /// 返回 `(落点, 是否新建)`；③ 报的是**作用域**那份（那是“这次新在哪建了东西”的正解）。
@@ -1304,6 +1387,65 @@ mod tests {
             .unwrap();
         assert_eq!(blob, again, "同内容 → 同路径（已存在就不动）");
         assert_eq!(std::fs::read(&again).unwrap(), b"same");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一个空目录（用例自己清）：`<tmp>/pie-atomic-<name>-<pid>`。
+    fn atomic_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pie-atomic-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 目录里的条目名（排好序，方便整份断言）。
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 原子写：新文件 → 内容对，且目录里**只有它**（临时件已经 rename 掉）。
+    #[test]
+    fn write_atomic_creates_file_without_leftovers() {
+        let dir = atomic_dir("create");
+        let path = dir.join("a.md");
+        write_atomic(&path, b"hi\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hi\n");
+        assert_eq!(entries(&dir), vec!["a.md".to_string()], "临时件不能留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 覆盖已有的可执行文件：内容换掉、**mode 保住**（不然 `edit` 一下脚本就不能跑了 ——
+    /// rename 上去的是 `File::create` 的默认 mode，不是原文件的）。
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_overwrite_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = atomic_dir("mode");
+        let path = dir.join("run.sh");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_atomic(&path, b"new\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "覆盖写要沿用原来的 mode");
+        assert_eq!(entries(&dir), vec!["run.sh".to_string()], "临时件不能留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败路径：父目录不存在 → `Err`（**不**替调用方建目录），且半截文件 / 临时件都不留。
+    #[test]
+    fn write_atomic_fails_when_parent_missing() {
+        let dir = atomic_dir("noparent");
+        let path = dir.join("missing/sub/a.md");
+        assert!(write_atomic(&path, b"hi").is_err(), "父目录不存在要报错");
+        assert!(!path.exists(), "不能留下半截文件");
+        assert!(entries(&dir).is_empty(), "临时件也不能留");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
