@@ -478,12 +478,22 @@ pub struct TuiConfig {
     /// 会话新敲的。超了丢**最旧**的 —— 大一个数量级也无所谓（一条一条字符串），这个数只是防
     /// 「几万回合的会话全量塞进内存」。
     pub histsize: usize,
+    /// 工具**跑着**的时候，正文（实时输出）默认展开吗？默认 `false`。
+    ///
+    /// `false` = 跑着也收成一行（**安静**，想看就点一下那一行）；`true` = 一跑起来就把输出
+    /// 铺在消息流里。与 [`Self::lean`] **正交**：`live_output = true` + `lean = true` 是
+    /// “跑时看得见、成功了收成一行”；`lean = false` 时这个旋钮没意义（本来就全展开）。
+    ///
+    /// 两个开关的分工：`lean` 管**结果**（成功要不要只留一行），`live_output` 管**过程**
+    /// （跑的时候要不要看实时输出）。
+    pub live_output: bool,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             lean: true,
+            live_output: false,
             clipboard: "auto".to_string(),
             histsize: 65_536,
         }
@@ -1183,6 +1193,7 @@ impl Config {
             V::String(self.tui.clipboard.clone()),
         );
         tui.insert("histsize".to_string(), V::Integer(self.tui.histsize as i64));
+        tui.insert("live_output".to_string(), V::Boolean(self.tui.live_output));
         put("tui", V::Table(tui));
         let mut files = toml::map::Map::new();
         files.insert("api".to_string(), V::Boolean(self.files.api));
@@ -1778,6 +1789,22 @@ lean = true
         assert!(config.tui.lean);
         // `[tui] histsize` 没写 → 65536（老配置文件不带这个键也不能突然没历史）
         assert_eq!(config.tui.histsize, 65_536);
+        // `[tui] live_output` 没写 → false（安静是默认：实时输出点开才看）
+        assert!(!config.tui.live_output);
+    }
+
+    /// `[tui] live_output`：跑着的工具行要不要默认展开实时输出；默认真 false 且**写进**生成的配置。
+    #[test]
+    fn tui_live_output_is_configurable_and_rendered() {
+        assert!(!Config::default().tui.live_output, "默认安静");
+        assert!(
+            Config::default().render().contains("live_output = false"),
+            "默认值也要写出来（否则没人知道有这个键）：{}",
+            Config::default().render()
+        );
+        let c: Config = toml::from_str("[tui]\nlive_output = true\n").unwrap();
+        assert!(c.tui.live_output);
+        assert!(c.render().contains("live_output = true"), "{}", c.render());
     }
 
     /// `[tui] histsize`：显式给了就听它（`0` = 不留历史），并且能原样写回文件。

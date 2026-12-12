@@ -149,9 +149,18 @@ fn find_running<'a>(cells: &'a mut [Cell], id: &str, name: &str) -> Option<&'a m
 ///
 /// ⚠ “还在跑的”也收成一行是有意为之（2026-12-13 用户明确要求“默认折叠不显示”）：实时输出
 /// 是**要看才点开**的东西，默认就刷屏会把消息流顶得没法看。点开之后流式照旧实时追加。
-fn tool_body_shown(expanded: Option<bool>, manual: bool, status: Status, lean: bool) -> bool {
-    let default =
-        manual || !lean || matches!(status, Status::Fail | Status::Cancelled | Status::Timeout);
+fn tool_body_shown(
+    expanded: Option<bool>,
+    manual: bool,
+    status: Status,
+    lean: bool,
+    live: bool,
+) -> bool {
+    let default = manual
+        || !lean
+        // `live = [tui] live_output`：想让实时输出默认可见的人，跑着的行也展开
+        || (live && status == Status::Running)
+        || matches!(status, Status::Fail | Status::Cancelled | Status::Timeout);
     expanded.unwrap_or(default)
 }
 
@@ -223,7 +232,7 @@ impl Cell {
     ///
     /// `lean` 要传进来：工具行的**当前实际可见性**取决于它（三态 `expanded = None` 时跟默认），
     /// 而点一下的语义是“把**看得见的关掉、看不见的打开”——所以不能只翻 `Option`。
-    pub fn toggle_expand(&mut self, lean: bool) -> bool {
+    pub fn toggle_expand(&mut self, lean: bool, live: bool) -> bool {
         match self {
             Cell::Tool {
                 expanded,
@@ -232,7 +241,7 @@ impl Cell {
                 manual,
                 ..
             } if body.is_some() => {
-                let showing = tool_body_shown(*expanded, *manual, *status, lean);
+                let showing = tool_body_shown(*expanded, *manual, *status, lean, live);
                 *expanded = Some(!showing);
                 true
             }
@@ -492,10 +501,10 @@ impl CellBlock {
     /// 按这条 cell **重建**这一块：清空旧行 → 逐行重折（折进 `self`）→ 更新指纹 → 补尾行。
     ///
     /// 这四步以前散在 `Pane::layout` 的循环里；收进来之后 `layout` 只负责「判要不要重建」。
-    fn rebuild(&mut self, cell: &Cell, palette: &Palette, width: usize, lean: bool) {
+    fn rebuild(&mut self, cell: &Cell, palette: &Palette, width: usize, lean: bool, live: bool) {
         self.rows.clear(); // 复用这一条的容量
         self.key = cell_key(cell);
-        self.render(cell, palette, width, lean);
+        self.render(cell, palette, width, lean, live);
         self.end_cell(cell);
     }
 
@@ -503,7 +512,7 @@ impl CellBlock {
     ///
     /// 只回答「这条消息长什么样」——折行与 `indent` / `continues` 的记账都在 `self` 的
     /// `push_line` 里。`cell` 是只读的（渲染不改消息本身）。
-    fn render(&mut self, cell: &Cell, palette: &Palette, width: usize, lean: bool) {
+    fn render(&mut self, cell: &Cell, palette: &Palette, width: usize, lean: bool, live: bool) {
         match cell {
             Cell::User(text) => {
                 // `› `（首行）/ `  `（其余逻辑行）是**悬挂缩进**：每条显示行都带（续行由
@@ -611,7 +620,7 @@ impl CellBlock {
                 if let Some(body) = body {
                     // 要不要展开正文：【`tool_body_shown`】——默认安静（跑着也收一行），
                     // 点开了才看实时输出。
-                    if tool_body_shown(*expanded, *manual, *status, lean) {
+                    if tool_body_shown(*expanded, *manual, *status, lean, live) {
                         let total = body.lines().count();
                         for line in body.lines().take(TOOL_BODY_LINES) {
                             // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）
@@ -818,12 +827,19 @@ impl Pane {
     ///
     /// 例外：手动 `!cmd`（`Cell::Tool { manual: true }`）**任何模式都展开**——那是用户主动
     /// 执行的命令，输出本身就是要看的东西（`!cmd` 的两个盒子都 `lean=False`）。
-    pub fn layout(&mut self, cells: &[Cell], palette: &Palette, width: u16, lean: bool) {
+    pub fn layout(
+        &mut self,
+        cells: &[Cell],
+        palette: &Palette,
+        width: u16,
+        lean: bool,
+        live: bool,
+    ) {
         let width = (width as usize).max(1);
         // 一帧的输入指纹里「与 cells 无关」的那半：宽度 / 简洁模式 / 配色
         let frame_key = {
             let mut h = DefaultHasher::new();
-            (width, lean).hash(&mut h);
+            (width, lean, live).hash(&mut h);
             palette.hash(&mut h);
             h.finish()
         };
@@ -843,7 +859,7 @@ impl Pane {
             {
                 self.relaid += 1;
             }
-            self.blocks[i].rebuild(cell, palette, width, lean);
+            self.blocks[i].rebuild(cell, palette, width, lean, live);
         }
     }
 
@@ -1121,7 +1137,7 @@ mod tests {
     /// 排版一帧（`Pane` 是跨帧状态：这里每次新建，只当「跑一遍」用）。
     fn rendered(cells: &[Cell], palette: &Palette, width: u16, lean: bool) -> Pane {
         let mut pane = Pane::default();
-        pane.layout(cells, palette, width, lean);
+        pane.layout(cells, palette, width, lean, false);
         pane
     }
 
@@ -1826,7 +1842,7 @@ mod tests {
     fn a_single_cell_renders_on_its_own() {
         let palette = Palette::mocha();
         let mut b = CellBlock::default();
-        b.rebuild(&Cell::User("你好".into()), &palette, 40, false);
+        b.rebuild(&Cell::User("你好".into()), &palette, 40, false, false);
         assert_eq!(plain(b.rows.as_slice()).trim_end(), "› 你好");
         assert_eq!(b.rows[0].indent, PREFIX_CELLS);
         assert!(!b.rows[0].continues);
@@ -1837,6 +1853,7 @@ mod tests {
             &Cell::User("alpha beta gamma delta".into()),
             &palette,
             14,
+            false,
             false,
         );
         assert!(b.rows.len() > 1);
@@ -1881,30 +1898,30 @@ mod tests {
             Cell::assistant("回答一"),
             Cell::User("第二行".into()),
         ];
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_eq!(pane.relaid, cells.len(), "第一帧全排");
         assert_eq!(pane.total(), flat(&pane).len(), "total 就是每块行数之和");
 
         // 输入没变 → 一条都不排（这就是 tick / 打字 / 滚轮那些帧）
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_eq!(pane.relaid, 0, "输入没变：一条都不该重排");
 
         // 尾部追加（流式）→ 只排尾巴那一条（末尾是 User，所以这一步会新起一条 Assistant 格）
         Cell::push_assistant_text(&mut cells, "（补一句）");
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_eq!(pane.relaid, 1, "流式只该重排被追加的那一条");
 
         // 中间那条改了（工具结算、命令回显这类）→ 也只排它
         cells[1] = Cell::assistant("换个回答");
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_eq!(pane.relaid, 1, "中间的 cell 也只排它自己");
 
         // 宽度 / 简洁模式 / 配色变了 → 全部重排（折行与取色都变了）
-        pane.layout(&cells, &palette, 24, false);
+        pane.layout(&cells, &palette, 24, false, false);
         assert_eq!(pane.relaid, cells.len(), "宽度变了要全排");
-        pane.layout(&cells, &Palette::latte(), 24, false);
+        pane.layout(&cells, &Palette::latte(), 24, false, false);
         assert_eq!(pane.relaid, cells.len(), "配色变了要全排");
-        pane.layout(&cells, &Palette::latte(), 24, true);
+        pane.layout(&cells, &Palette::latte(), 24, true, false);
         assert_eq!(pane.relaid, cells.len(), "简洁模式变了要全排");
     }
 
@@ -1919,14 +1936,14 @@ mod tests {
             Cell::User("丙".into()),
         ];
         let mut pane = Pane::default();
-        pane.layout(&cells, &palette, 30, false);
+        pane.layout(&cells, &palette, 30, false, false);
 
         Cell::push_assistant_text(&mut cells, "的补充");
         cells.insert(0, Cell::User("新插到最前面的".into()));
-        pane.layout(&cells, &palette, 30, false);
+        pane.layout(&cells, &palette, 30, false, false);
 
         let mut fresh = Pane::default();
-        fresh.layout(&cells, &palette, 30, false);
+        fresh.layout(&cells, &palette, 30, false, false);
         assert_eq!(
             plain(pane.iter()),
             plain(fresh.iter()),
@@ -1949,11 +1966,11 @@ mod tests {
             id: String::new(),
         }];
         let mut pane = Pane::default();
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert!(plain(pane.iter()).contains('•'), "运行中：•");
 
         Cell::finish_tool(&mut cells, "", "bash", Status::Fail, "[exit=1]\n\nboom");
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_eq!(pane.relaid, 1, "status 变了必须重排这一条");
         let text = plain(pane.iter());
         assert!(text.contains("✗ bash(false)"), "{text}");
@@ -1966,10 +1983,10 @@ mod tests {
         let palette = Palette::mocha();
         let mut pane = Pane::default();
         let cells = vec![Cell::User("问题".into()), Cell::assistant("**答**")];
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert!(pane.total() > 0 && !pane.blocks.is_empty());
 
-        pane.layout(&[], &palette, 40, false);
+        pane.layout(&[], &palette, 40, false, false);
         assert_eq!(pane.total(), 0, "没有 cell 就没有行");
         assert!(
             pane.blocks.is_empty(),
@@ -1985,22 +2002,22 @@ mod tests {
         let palette = Palette::mocha();
         let mut pane = Pane::default();
         let cells = vec![Cell::assistant("**粗**"), Cell::User("问题".into())];
-        pane.layout(&cells, &palette, 80, false);
+        pane.layout(&cells, &palette, 80, false, false);
         assert_eq!(pane.blocks[1].md.key(), 0, "User 那条不用 markdown 缓存");
         let key = pane.blocks[0].md.key();
 
         // 同一批 cells 再排一遍 → 命中（键不变 = 没重解析）
-        pane.layout(&cells, &palette, 80, false);
+        pane.layout(&cells, &palette, 80, false, false);
         assert_eq!(pane.blocks[0].md.key(), key, "内容没变不该重算");
 
         // 内容变了（流式追加）→ 重算
         let cells = vec![Cell::assistant("**粗**体"), Cell::User("问题".into())];
-        pane.layout(&cells, &palette, 80, false);
+        pane.layout(&cells, &palette, 80, false, false);
         assert_ne!(pane.blocks[0].md.key(), key, "内容变了要重算");
 
         // 宽度变了 → 也重算（缓存键含宽度：超宽表格的重排按宽度算）
         let narrow_key = pane.blocks[0].md.key();
-        pane.layout(&cells, &palette, 40, false);
+        pane.layout(&cells, &palette, 40, false, false);
         assert_ne!(pane.blocks[0].md.key(), narrow_key, "宽度变了要重算");
 
         // 下标整体移位（往头部插一条）→ 指纹不符 ⇒ 该重排的照样重排（缓存不会张冠李戴）
@@ -2009,9 +2026,9 @@ mod tests {
             Cell::assistant("**粗**体"),
             Cell::User("问题".into()),
         ];
-        pane.layout(&shifted, &palette, 40, false);
+        pane.layout(&shifted, &palette, 40, false, false);
         let mut fresh = Pane::default();
-        fresh.layout(&shifted, &palette, 40, false);
+        fresh.layout(&shifted, &palette, 40, false, false);
         assert_eq!(pane.blocks.len(), 3);
         assert_eq!(
             pane.blocks[1].md.key(),

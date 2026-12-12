@@ -78,7 +78,14 @@ impl Transcript {
     ///
     /// 右缘那一列**固定**留出（`width > 2` 时）：排版宽度与“有没有溢出”无关，
     /// 否则内容一长一短会左右抖一列。
-    pub(crate) fn render(&mut self, f: &mut Frame, area: Rect, pal: &Palette, lean: bool) {
+    pub(crate) fn render(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        pal: &Palette,
+        lean: bool,
+        live: bool,
+    ) {
         self.thumb_color = pal.cancelled;
         self.selection_style = pal.style_selection();
         let bar_w = u16::from(area.width > 2);
@@ -91,7 +98,7 @@ impl Transcript {
             width: area.width - bar_w,
             ..area
         };
-        self.pane.layout(&self.cells, pal, body.width, lean);
+        self.pane.layout(&self.cells, pal, body.width, lean, live);
         let total = self.pane.total();
         let bottom = total.saturating_sub(body.height as usize);
         // 内容变短时把偏移夹回可用范围（不然「往上滚了 N 行」会一直留着，得先滚回来才动）
@@ -151,6 +158,7 @@ impl Transcript {
         palette: &Palette,
         width: u16,
         lean: bool,
+        live: bool,
     ) -> bool {
         // 行号口径只有一个：`top`（顶部显示行）+ 屏幕内行。
         let at = self.top as usize + line as usize;
@@ -163,11 +171,11 @@ impl Transcript {
         let toggled = self
             .cells
             .get_mut(idx)
-            .is_some_and(|c| c.toggle_expand(lean));
+            .is_some_and(|c| c.toggle_expand(lean, live));
         if !toggled {
             return false;
         }
-        self.pane.layout(&self.cells, palette, width, lean);
+        self.pane.layout(&self.cells, palette, width, lean, live);
         // 点一下不是选中（否则会留下一个 1 字符的选区，松开时被当成复制）
         self.selection = None;
         if was_bottom {
@@ -656,10 +664,11 @@ impl Tabs {
         area: Rect,
         pal: &Palette,
         lean: bool,
+        live: bool,
     ) -> Option<(Rect, Rect)> {
         let key = self.active.clone()?;
         let tab = self.map.get_mut(&key)?;
-        tab.body.render(f, area, pal, lean);
+        tab.body.render(f, area, pal, lean, live);
         Some((tab.body.body, tab.body.bar))
     }
 }

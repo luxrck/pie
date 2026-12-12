@@ -207,6 +207,12 @@ pub struct App {
     should_quit: bool,
     /// 简洁模式（`[tui] lean`）：成功的工具结果只留一行，失败/取消才带正文
     lean: bool,
+    /// `[tui] live_output`：工具**跑着**的时候正文（实时输出）默认展开吗？
+    ///
+    /// 默认 `false` —— 跑着也收成一行，想看就点开（点开之后流式照旧实时追加）。
+    /// 与 `lean` 正交：`live_output=true` + `lean=true` = 跑时可见、成功收一行；
+    /// `lean=false` 时它没意义（本来就全展开）。
+    live_output: bool,
     /// 端点可用模型（`/model ` 的补全候选；启动时后台拉，失败了就空着）
     models: Vec<String>,
     /// `/thinking ` 的候选：`none` + 当前模型 `effort.supported_levels`；拉到之前用本地四档
@@ -379,6 +385,7 @@ impl App {
         // 取消句柄也先留一份（同理：回合期间拿不到 `&Session`）
         let cancel = session.cancel_handle();
         let lean = session.config.tui.lean;
+        let live_output = session.config.tui.live_output;
         let storage = session.config.storage.clone();
         let snapshot = Snapshot::capture(&session);
         // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
@@ -438,6 +445,7 @@ impl App {
             busy: false,
             should_quit: false,
             lean,
+            live_output,
             models: Vec::new(),
             thinking_levels: crate::config::reasoning_levels()
                 .map(str::to_string)
@@ -728,8 +736,8 @@ impl App {
             return;
         }
         let line = mouse.row.saturating_sub(area.y).min(area.height - 1);
-        let (width, lean, palette) = (area.width, self.lean, self.palette);
-        self.body_mut().toggle_at(line, &palette, width, lean);
+        let (width, lean, live, palette) = (area.width, self.lean, self.live_output, self.palette);
+        self.body_mut().toggle_at(line, &palette, width, lean, live);
     }
 
     /// 把 `rx` 里**已经积压**的回合事件一次性消化进状态，返回吃了几个。
@@ -3197,14 +3205,14 @@ impl App {
     fn render_body(&mut self, frame: &mut Frame, area: Rect) {
         if let Some((tab_body, tab_bar)) =
             self.tabs
-                .render_active(frame, area, &self.palette, self.lean)
+                .render_active(frame, area, &self.palette, self.lean, self.live_output)
         {
             // 正文区归 tab：命中判定（鼠标）算到它头上
             self.body = tab_body;
             self.bar = tab_bar;
         } else {
             self.transcript
-                .render(frame, area, &self.palette, self.lean);
+                .render(frame, area, &self.palette, self.lean, self.live_output);
             self.body = self.transcript.body;
             self.bar = self.transcript.bar;
         }
@@ -5332,6 +5340,37 @@ mod tests {
         app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
         let flat = squash(&app.render_to_string(60, 12));
         assert!(!flat.contains("a.rs"), "再点该收起：{flat}");
+    }
+
+    /// `[tui] live_output = true`：跑着的工具行**默认就展开**（实时输出直接可见）；
+    /// 点一下仍能收起（三态 `expanded` 优先于这个默认）。
+    #[test]
+    fn live_output_shows_the_stream_by_default() {
+        let mut config = Config {
+            model: "deepseek-flash".into(),
+            ..Default::default()
+        };
+        config.tui.live_output = true;
+        let (mut app, _rx) = app_with_rx_for(config);
+        assert!(app.live_output, "从配置读进来");
+        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"date"}"#.into(),
+        }));
+        app.on_turn_event(UiEvent::ToolStream {
+            key: "c1".into(),
+            chunk: "tick-0\n".into(),
+        });
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(flat.contains("tick-0"), "开了就该直接看到实时输出：{flat}");
+
+        // 点一下仍能收起（用户的明确选择优先于默认）
+        let (x, y) = (app.body.x + 2, app.body.y);
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        let flat = squash(&app.render_to_string(60, 12));
+        assert!(!flat.contains("tick-0"), "点一下该收起：{flat}");
     }
 
     /// 手抖 1 格也算点击。
