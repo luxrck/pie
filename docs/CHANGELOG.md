@@ -2,6 +2,55 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-12（按文件边界并行推进的整仓清理：锁样板 / 模块拆分 / 会话树 / 存根对拍）
+
+这一轮是按“文件不相交”把活切成 6 块、各开一个 git worktree（独立 target 目录）并行做的，
+最后统一验收合并。**每一步都是行为零变化**，靠 `cargo test --lib` 与整仓编译兜底。
+
+### 1. 锁毒化样板：145 处 → 1 处
+
+`x.lock().unwrap_or_else(|e| e.into_inner())` 全仓散落 145 次，逐处手写的唯一效果是让人以为
+“毒化在这儿被处理了”——其实只是忽略了。收进 `sync::{LockExt, ReadExt, WriteExt}`：
+`x.lock_ok()` / `x.read_ok()` / `x.write_ok()`。
+
+唯一的例外是 `src/main.rs`（bin crate，看不到 `pub(crate) mod sync`），那里加了注释说明。
+
+### 2. `config.rs` 三拆：config / storage / prompt
+
+4166 行里混了配置读写、数据根/scope、system prompt 分层、文件种类、时间格式化。
+按“改配置的人不需要读 system prompt”切开，生产代码 2515 → 1552 行。
+`config.rs` 顶部把两边符号**重新导出**，所以 `crate::config::X` 的既有路径一个都没变。
+
+### 3. `tools/core` 三拆：contract / registry / spec
+
+`tools/core/mod.rs` **3666 → 34 行**（只剩模块声明 + re-export）：
+工具契约 → `contract.rs`、注册表 → `registry.rs`、`--tools` 解析 → `tools/spec.rs`。
+顺带把 148 行的 `tools_from_spec` 拆成**纯解析** `parse_spec` + **应用** `apply_spec`，解析器可单独测。
+
+### 4. `tui/app.rs` 的三个巨函数
+
+`on_turn_event`（158/21）、`command`（171/14）、`render`（166/30）→ 顶层只剩瘦分派，
+每支一个 ≤60 行的私有方法（`cmd_view`/`cmd_agent`/`cmd_model`/`cmd_session`/`cmd_task`/
+`panel_view`/`render_body`/`render_status`…）。测试 193 条零改动。
+
+### 5. 会话树：三份实现 → `src/tree.rs`
+
+`tui::agents`（列树 + 名字解析）、`tools::hub::task::scan`（判活 + 渲染）、`pie::tree_root`（剥前缀）
+一直在各自回答同一组问题。事实层收进 `tree.rs`（`Node` / `root` / `join` / `logical_id` / `shortest` /
+`alive` / `children` / `walk` / `whole` / `resolve`），呈现留在各前端；`agents` 320→186 行、
+`scan` 425→328 行、`tree_root` 13→4 行。
+
+**统一时选了更保守的口径**：根会话 `is_root || 租约`（TUI 主会话从不发 `.running`，只用租约
+会把它判成“已结束”），其余节点**只**看租约（不看 pid、不看 mtime）。
+`logical_id`/`shortest` 也从 `task::{spawn,render}` 搬进来，`tree` 不再反向依赖 `tools`。
+
+### 6. 绑定：`pie.pyi` ↔ `#[pymethods]` 方法级双向对拍
+
+原来只比**名字**（`test_stub_covers_every_exported_name`），所以“加了 getter 忘了写存根”要到
+运行时才炸（历史上加 `Suspend` 没同步，`import pie` 直接报错）。新增 `tests/test_stub_parity.py`：
+静态扫 `#[pymethods]`（含 `#[new]`/`getter`/`setter`/`pyo3(name=)`/`pyo3(get)` 字段）与 `ast` 解析的
+存根双向对拍，差异打印成人能看懂的清单；不 import `pie`，扩展没构建也跑得了。
+
 ## 2026-12-11（`session.rs` 收口：字段分组 / 删只写字段 / 拆巨型函数 / 热路径少做无用功）
 
 `session.rs` 7125 行、31 个字段、`impl Session` 里 192 个函数。这一轮只动「重复 / 只写 / 明显浪费」：
