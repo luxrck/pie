@@ -1,22 +1,10 @@
-[target.x86_64-unknown-linux-ohos]
-linker = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/x86_64-unknown-linux-ohos-clang"
-rustflags = [
-    "-C", "link-arg=--sysroot=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/sysroot",
-]
-
-[target.aarch64-unknown-linux-ohos]
-linker = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
-rustflags = [
-    "-C", "link-arg=--sysroot=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/sysroot",
-]
-
-[env]
-CC_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
-AR_aarch64_unknown_linux_ohos = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/llvm-ar"
-CC_x86_64_unknown_linux_ohos  = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/x86_64-unknown-linux-ohos-clang"
-AR_x86_64_unknown_linux_ohos  = "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native/llvm/bin/llvm-ar"
-
-[unstable]
-# ohos 是 tier-3 目标，官方不发预编译标准库 → 必须从源码编 std（等价于命令行 `-Z build-std=std,panic_abort`）。
-# 只在「--target 不是宿主」时生效，本机构建不受影响。
-build-std = ["std", "panic_abort"]
+# 这里**故意是空的**（只有注释），别往里加东西 —— 除非它真的对所有目标无害。
+#
+# OHOS 交叉编译那套（`[target.*]` / `[env]` / `[unstable] build-std`）住在
+# `.cargo/config.ohos.toml`，用 `--config` 显式加载：
+#
+#     cargo --config .cargo/config.ohos.toml build --target aarch64-unknown-linux-ohos
+#
+# 挪出去的理由（2026-12-12）：`[unstable] build-std` 没有 per-target 形式、**全局生效**，
+# 而它同时强制 `panic_abort`。留在默认配置里 = 任何交叉编译都要从源码重编 std，
+# 且那条构建上 `catch_unwind` 失效。详见 `.cargo/config.ohos.toml` 与 `docs/build.md`。

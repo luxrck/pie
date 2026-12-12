@@ -327,8 +327,9 @@ cargo zigbuild --release --target aarch64-unknown-linux-gnu
   `--target aarch64-unknown-linux-gnu.2.17` / `--target x86_64-unknown-linux-gnu.2.17`
   （本机默认基线由构建机决定，交叉产物默认 `manylinux_2_17` 一类老基线）。
 - 源码在 9p 盘（WSL 的 `/mnt/...`）上时建议把产物放大盘：`CARGO_TARGET_DIR=$HOME/.cache/pie-target`。
-- 目标机是 **HarmonyOS / OpenHarmony** 不是这条路（那里用 NDK clang + `build-std`，配在 `.cargo/config.toml`）：
-  `cargo build -r --target aarch64-unknown-linux-ohos`。
+- 目标机是 **HarmonyOS / OpenHarmony** 不是这条路（那里用 NDK clang + `build-std`，配在
+  `.cargo/config.ohos.toml`；**要显式带 `--config`** —— `build-std` 是全局的，放默认配置会连累所有交叉编译）：
+  `cargo --config .cargo/config.ohos.toml build -r --target aarch64-unknown-linux-ohos`。
 
 ### Python 绑定（`bindings/pie-py`）
 

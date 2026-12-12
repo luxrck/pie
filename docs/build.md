@@ -11,7 +11,13 @@
   `cargo build --release && cargo install --path . --force --target-dir target`（`--target-dir` 复用已编好的产物）。
   先确认到底在跑哪个：`lsof -p <pid> | grep txt`。
 - 公司代理 MITM crates.io → `~/.cargo/config.toml` 配了 `http.cainfo=~/.cargo/certs/bundle.pem` 与 `http.proxy`；`api.deepseek.com` **没被** MITM（系统根证书够用）→ reqwest 走 rustls。⚠ **reqwest 0.13 的 `rustls` feature 默认带 aws-lc-rs**（一大坨 C，跨平台要 cmake/NASM）→ pie 用 `rustls-no-provider` + 显式依赖 `rustls`（`ring`）并在 `LlmClient::new` 里 `install_default()`，provider 才是 ring；**不需要** libssl/pkg-config/cmake/perl，依赖只要 `cc`。信任根是 0.13 默认的 `rustls-platform-verifier`（macOS = Keychain，认系统装的企业 CA；`SSL_CERT_FILE` 那条老路不再生效）。
-- **OHOS 交叉编译**（`cargo build --target aarch64-unknown-linux-ohos`，`.cargo/config.toml` 里配好，SDK 在 `~/Projects/ohos/macos/sdk/default/openharmony/native`）：
+- **OHOS 交叉编译**（`cargo --config .cargo/config.ohos.toml build --target aarch64-unknown-linux-ohos`，
+  SDK 在 `~/Projects/ohos/macos/sdk/default/openharmony/native`）：
+  ⚠ **这套配置故意不在 `.cargo/config.toml` 里**（2026-12-12 挪出）：`[unstable] build-std`
+  **没有 per-target 形式、全局生效**，而且带了 `panic_abort`。留在默认配置里 = **任何**交叉编译
+  都从源码重编 std —— 实测 `--target aarch64-apple-darwin`（tier-1，官方有预编译 std）也会去编
+  `compiler_builtins` / `core` / `std`，多几分钟 + 几 GB target 目录；而 `panic_abort` 会让那条构建上
+  的 `catch_unwind` 失效（`Registry::dispatch` 靠它兜住工具 panic）。要编 OHOS 就显式 `--config`。
   ⚠ **cargo 不展开配置里的 `~`**（`linker = "~/…"` 会被当相对 cwd 的 `./~/…` → `linker not found`）→ 路径全写绝对。
   ⚠ `[target.*].linker` 只喂 rustc 链接；`cc` crate 编 C（**ring**）只认 `CC_<triple>` / `TARGET_CC` / `CC` / `CROSS_COMPILE` → 必须在 `[env]` 里钉 `CC_aarch64_unknown_linux_ohos` / `AR_…`，否则退回宿主 Apple clang → `'assert.h' file not found`（2026-10-19 实测）。
   SDK 那几个 `*-linux-ohos-clang` 是包了 `-target … --sysroot=… -D__MUSL__` 的 shell 脚本，cc-rs 再补一个 `--target=` 也能工作；`AR` 用 SDK 的 `llvm-ar`。`target_os` 仍是 `linux`、OHOS 体现在 `target_env = "ohos"` → 条件编译用 `cfg(target_env = "ohos")`。
