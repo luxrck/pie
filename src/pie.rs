@@ -3150,7 +3150,7 @@ mod tests {
             .fork(Inherit::None, Name::Id("kid"))
             .expect("fork 一个子会话");
         let kid_dir = kid.session_dir().expect("子会话有目录");
-        let found = crate::tools::hub::task::walk(&parent_dir.join("children"))
+        let found = crate::tools::task::walk(&parent_dir.join("children"))
             .into_iter()
             .find(|f| f.session_dir == kid_dir)
             .expect("子会话该出现在账本里");
@@ -3163,15 +3163,15 @@ mod tests {
         );
         // 句柄丢掉 → 租约释放（“跑完了”）
         drop(kid);
-        let after = crate::tools::hub::task::walk(&parent_dir.join("children"))
+        let after = crate::tools::task::walk(&parent_dir.join("children"))
             .into_iter()
             .find(|f| f.session_dir == kid_dir)
             .expect("记录还在（历史可复盘）");
         assert!(!after.alive(), "句柄没了就不该再算‘在跑’");
 
         // **`/cancel` 护栏**：进程内子会话的 pid 是宿主的 —— `signal()` 必须拒绝，不能 killpg
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> = Default::default();
-        let err = crate::tools::hub::task::signal(
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> = Default::default();
+        let err = crate::tools::task::signal(
             "kid",
             &tasks,
             &parent_dir.join("children"),

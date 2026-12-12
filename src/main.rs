@@ -629,7 +629,7 @@ async fn run(cli: Cli) -> i32 {
         loop {
             if !input.trim().is_empty() {
                 // 有新输入 = 它又在干活了 → 摘掉“等消息”标记
-                let _ = std::fs::remove_file(session.path.join(pie::tools::hub::IDLE_MARKER));
+                let _ = std::fs::remove_file(session.path.join(pie::tools::task::IDLE_MARKER));
                 match session
                     .aturn(
                         &input,
@@ -670,7 +670,7 @@ async fn run(cli: Cli) -> i32 {
                     return 0;
                 }
                 // 被 cancel：**不退**，写标记后去等消息（与 resident 同一条路）
-                if let Err(e) = std::fs::write(session.path.join(pie::tools::hub::IDLE_MARKER), "")
+                if let Err(e) = std::fs::write(session.path.join(pie::tools::task::IDLE_MARKER), "")
                 {
                     eprintln!("写 idle 标记失败: {e}");
                 }

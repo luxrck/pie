@@ -10,7 +10,7 @@
 //! | [`Attach::Dir`] | `-s <路径>`：原样（存在就载入、没有就新建） |
 //!
 //! 两条纪律：
-//! - **纯名字绝不当相对路径**（否则 cwd 里有同名目录就静默投到一个不相干的会话上 —— `hub`
+//! - **纯名字绝不当相对路径**（否则 cwd 里有同名目录就静默投到一个不相干的会话上 ——
 //!   那次就把消息投进了 `<repo>/target/`）；
 //! - 旧版“一个 `.jsonl` 文件”的会话**明确报错**，不能“新建一个同名空目录”糊过去。
 
@@ -59,7 +59,7 @@ impl Attach<'_> {
 /// `chat` 都走这里）。
 ///
 /// `config` 必须已经按 workspace 定过 scope（`Config::load_for`），这样 `sessions/` 与
-/// `hub.db` 才落在同一个根上。
+/// 会话目录才落在同一个根上。
 pub(crate) fn resolve(
     attach: &AttachOwned,
     config: &config::Config,

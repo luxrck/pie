@@ -43,7 +43,7 @@
 //! ## 这个目录的分工
 //!
 //! 原来是一整份 `task.rs`（3600 行）。现在按“派 / 盯 / 排版 / 收结果”分开，**路径不变**
-//! （外面照旧 `crate::tools::hub::task::…`）：
+//! （外面照旧 `crate::tools::task::…`）：
 //!
 //! | 文件 | 管什么 |
 //! | --- | --- |
@@ -65,7 +65,7 @@ mod tests;
 
 pub mod agents;
 
-// 子模块平铺进 `task` 这一个命名空间：外面的 `crate::tools::hub::task::Tasks`（等等）不变，
+// 子模块平铺进 `task` 这一个命名空间：外面的 `crate::tools::task::Tasks`（等等）不变，
 // 子模块之间也用不着写长路径。
 pub(crate) use ops::*;
 pub(crate) use pool::*;
@@ -364,7 +364,7 @@ impl Tool for Task {
                 // 谁派的 = **当前会话**的逻辑全名（`chat-1/a1`）。不能从 `children` 反推：
                 // 账本是扁平的，子 agent 的 `children` 也指向根那一份，反推出来永远是根。
                 spec.parent =
-                    crate::tools::hub::task::logical_id(&ctx.storage.sessions(), &ctx.session.path);
+                    crate::tools::task::logical_id(&ctx.storage.sessions(), &ctx.session.path);
                 let out = spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec);
                 Ok(match out {
                     Ok(text) => ToolOutput::text(text),

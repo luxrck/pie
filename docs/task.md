@@ -1,15 +1,16 @@
-# `hub`：跨 agent 的共享状态与通信
+# `task`：派 subagent（+ 跨 agent 递话）
 
-> **状态**：三个工具已落地（`src/tools/hub/`），读端也已闭环（`drain_inbox` 读 `inbox.jsonl`）。
+> **状态**：只有一个工具（`src/tools/task/`）。2026-12-13 从 `tools/hub/task/` 搬到 `tools/task/`，
+> 同一天把 `board`（共享黑板）+ `redb` 依赖一起删了（理由见 §2）。
 
 ## 0. 一句话
 
-两个工具、一个库、两种语义 —— **推的要点对点且小，拉的可以大**。
+一个工具、两种语义：**派活**（`spawn`，独立 `pie` 子进程）+ **递话**（`send`，给任意会话）。
 
-| 工具 | 语义 | 方向 | 谁消费 | 对应传统形态 |
-| --- | --- | --- | --- | --- |
-| `board` | 共享事实（约定 / 已知坑 / 结论），同 key 覆盖，每条带单调 `seq` | **pull** | agent 主动 `get` / `list` / `list since=` | BBS / 维基 |
-| `task` | 派一个 subagent（独立 `pie` 子进程）并管理它；`send` 也能给 `lead` / 兄弟 / 任意会话递话 | **push**（`send`） | 父 agent 用 `list` / `status` / `wait`；目标会话的 `drain_inbox` | — |
+| 动作 | 语义 | 方向 | 谁消费 |
+| --- | --- | --- | --- |
+| `spawn` / `wait` / `status` / `list` | 派一个 subagent 并管它 | — | 父 agent |
+| `send` | 给一个 agent / `lead` / 兄弟 / 任意会话递一句话 | **push** | 目标会话的 `drain_inbox` |
 
 > **`mail` 已并入 `task send`（2026-12-08）**：两者原本各自实现寻址（`mail` 还不认识 `lead`
 > 与兄弟，`task send` 又只认自己管辖的 task），投递却是同一份 `inbox::deliver_to_file`。
@@ -17,62 +18,46 @@
 > `task send ids=[<task id | lead | 兄弟名 | 会话 id | 路径>] text=…`。
 
 **为什么不做「聊天室」**：广播 = 每个 agent 的上下文都塞进所有人的话 → token 翻几倍，
-而且 agent 之间互相模仿会让产出**趋同**（合成数据最怕这个）。共享信息用“事实 + 按需读”，
-不用“消息 + 全量推”。
+而且 agent 之间互相模仿会让产出**趋同**（合成数据最怕这个）。所以只有点对点的 `send`。
 
 **为什么没有「公告 / 事件流」**：那个工具（`announce`，append-only + 每 agent cursor）曾经在，
-但**没有任何消费者** —— 它是 pull 的，却要求 agent 记得去读；而它折叠时还会说“用 board 取完整事实”，
-而那些被折叠的条目并不在 board 里。现在「**变了什么**」由 `board list since=<上次的 seq>` 回答
-（同一条 upsert 也是变化，所以“同一个键改了值”同样能被看见），
-“某个 agent 发生过什么”由它自己的 `session.jsonl` 回答。少一张表、少一个模型要选的东西。
+但**没有任何消费者** —— 它是 pull 的，却要求 agent 记得去读。“某个 agent 发生过什么”
+由它自己的 `session.jsonl` 回答（`task status` 就是读它），不需要第二张表。
 
 ## 1. 怎么开
 
-**默认不装**（不是每个会话都需要协作能力）。四个工具是一个**组**，与 `core` 同形：
+**默认不装**（不是每个会话都需要协作能力）：
 
 ```bash
-pie "..." --tools "hub"                      # 协作两件（board / task）
-pie "..." --tools "core,hub"                 # 核心四件 + 协作两件（= 全部）
-pie "..." --tools "core,task"                # 只给派活/递话
-pie "..." --tools "core,board,task"          # 逐个点名
+pie "..." --tools "core,task"    # 核心四件 + 派活/递话
+pie "..." --tools "task"         # 只要它
 ```
 
-组名在 token 级处理（`"hub"` 不会被当成 shell 子命令）；未点名的不会出现
-（有测试钉住：`hub_tools_are_opt_in_via_spec` 与 `tools_from_spec_selects_and_restricts` 里的
-`hub` / `core,hub` 断言）。
+旧名字（2026-12-13 删）：`hub`（原来的组名）打一条 warn **并按 `task` 处理**；
+`board`（白板）打一条 warn **并被忽略**。两个都**不会**静默变成 shell 子命令
+（否则 `--tools "core,hub"` 会意外退化成“只允许命令 `hub` 的受限 bash”）。
 
-## 2. 存储：redb
+## 2. 为什么没有 board（共享黑板）了
 
-**作用域根**下的 `hub.db` —— 有 workspace 就是 `<ws>/.pie/hub.db`（子目录共用），没有则按作用域根规则；可用私有参数 `_db` 覆盖。选 redb 而不是 SQLite：**纯 Rust、零 C 依赖**、
-单文件、ACID。⚠ **redb 5 不支持多进程同时打开**：`Database` 一打开就持有整文件的排他锁，直到
-`drop`。所以“几个 pie 进程共用一个黑板”不是靠共享句柄，而是**一次工具调用 = 一次开-用-关**
-（持锁窗口毫秒级）+ 短重试（40 × 25ms）。
-→ 别再按路径缓存 `Database`：那样谁先开过谁就占着锁到进程退出，**十个 subagent 里只有先开的
-那个能用黑板**（2026-12-05 实测：10 个里 6 个写进、4 个一次都没成，报
-`Database already open. Cannot acquire lock.`）。
+`board`（`put` / `get` / `list since=`，redb 存储，`<ws>/.pie/hub.db`）在 2026-12-13 删掉。
+删前实测了一遍：
 
-- **进程内**：同一个库文件只能有一个 `Database`（redb 5.0 第二次 `create` 会报
-  `Database already open`），所以 `hub::db::open` 按路径缓存 `Arc<Database>`；
-- **跨进程**：由 redb 自己用文件锁协调，我们不管；
-- 两张表：`board`（key → JSON，含 `seq`）、`meta`（`board_seq`，序号来源）。
-  老库里可能还留着 `announce` / `cursor`（那个工具已删）：不读不写，redb 不会因此报错。
+- 仓库会话日志里 `board` 工具调用**一共 3 次**，全是同一件事（人让它记“5 个 worktree 分派到哪了”）；
+- 它跟 `/task` 面板之间那条热线（`status.<id>`）**从未被写过**；而 `task list` 工具本来就硬编码
+  传空表 —— 即使有人写了，模型也看不到（只有人看的面板看得到）；
+- 代价：`board.rs` + `db.rs` 近 400 行 + 一个 `redb` 依赖（全仓只它用，还带着
+  “单进程持有 → 开-用-关 + 重试”那层绕法）。
 
-## 3. 三个工具的参数
+那些真实用法（“这波并行改动的分派表”）用一个文件就够，而且 `read` 得回来。
+面板的“到哪一步了”改成**从子会话轨迹里读**（见 §5.3），不要求任何人上报。
+
+## 3. `task` 的参数
 
 ```jsonc
-// board
-{"action":"put","key":"fixtures.no-network","value":"所有 HTTP 必须 mock","tags":["fixtures"]}
-// → ok: fixtures.no-network (#7)
+// 派活（任务描述是必填，其余都可省）
+{"action":"spawn","text":"修 cases/xxx 里的三个用例","agent":"case-fixer","name":"fix-xxx","mode":"once"}
 
-{"action":"get","key":"fixtures.no-network"}
-{"action":"list","tags":["fixtures"]}          // 现在的事实
-
-{"action":"list","since":7}                    // 变了什么（#7 之后的写入/改动）
-// → [2 条新条目 · 现在到 #9]
-//    env.pytest — …  (by t-0003)
-//    fixtures.no-network — …  (by lead)
-
-// task send（递话；原来那个 `mail` 就是它）
+// 递话（原来那个 `mail` 就是它）
 {"action":"send","to":"t-0013","text":"别改 tests，只补边界"}
 {"action":"send","id":"lead","text":"我修好了 3 条"}          // 子 → 父
 {"action":"send","id":"c04","text":"c05 我占了，你别动"}      // 兄弟
@@ -86,13 +71,8 @@ pie "..." --tools "core,board,task"          # 逐个点名
 
 | 项 | 上限 | 为什么 |
 | --- | --- | --- |
-| `board` value | 4 KiB | 黑板是“事实”，不是仓库：长内容写文件，板上放路径 |
-| `board` `list` 一次回 | 50 条 | 再多就只报总数（列表是索引，不是全文） |
 | `task send` 正文 | 2 KiB | 留足 JSON 转义余量后仍 < 4 KiB ⇒ `O_APPEND` 单次写入是原子的 |
 | `inbox.jsonl` 的 `hops` | 字段预留（默认 0） | 将来防“互相通知”风暴 |
-
-`list since=` 的水位由**调用方自己记**（`put` 会回 `#seq`，`list since=` 的首行给新水位）——
-pie 不替你存“读到哪了”，因为那属于调度层的账（一个 agent 一个 cursor，或编排层一份全局的）。
 
 ## 4.1 读端：`drain_inbox` 怎么消费这个文件
 
@@ -110,28 +90,22 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 
 所以递话现在是**闭环**的：投递 → 目标会话的下一个回合边界生效。
 
-## 4.2 白板：`status.*` 前缀
+## 4.2 “到哪一步了”从哪来：读轨迹，不靠上报
 
-**不另做工具** —— 白板就是黑板的一个前缀约定：
+（以前这里是「白板 `status.*` 前缀」：子 agent 自己往黑板写 `status.<id>`，面板按前缀取。
+那条路已经不存在了 —— 不但没人写，`task list` 工具还一直硬编码传空表。现在统一走**被动观测**：）
 
-```jsonc
-// 写（agent 自己 / 编排器每 N 秒 upsert 一次）
-{"action":"put","key":"status.t-0013",
- "value":"{\"stage\":\"solution\",\"state\":\"running\",\"tok\":12000}",
- "tags":["status"]}
+| 谁看 | 从哪读 | 成本 |
+| --- | --- | --- |
+| `task status id=…` | `<子会话>/session.jsonl` **整份**：累计工具调用数 / 最后一条工具调用（参数全文）/ 它说的最后一句 | 一次性，无所谓 |
+| `/task` 面板的 `最近` 列 | 同一个文件的**最后 64 KiB**：最后调的工具名 + 距最后一次活动多久（`bash·3s`） | 每一秒 × 每个在跑的 task，所以只读尾巴 |
 
-// 读（监控面板）
-{"action":"list","prefix":"status."}
-```
-
-- **谁写**：agent 自己（“我到 solution 了”）、或编排器（统一的进度）；
-- **谁读**：监控面板 —— 一个文件都不用引入，直接 `board list prefix="status."`；
-- **为什么不内建 `status` 工具**：看板长什么形状（哪些字段、多久刷一次）属于**编排层**；
-  pie 只提供“按前缀取”这个能力（`prefix`，与 `tags` 可叠加）。
+两侧都不需要子 agent 配合，也不要求它“记得上报” —— 它只要干活，轨迹自己会说话。
+卡没卡住也看得出来：`最近` 那一格的时间会一直涨（`time` 列在涨而 `最近` 不动 = 卡住）。
 
 ## 5. `task`：派 subagent
 
-与 hub 配套的可选工具（`--tools "core,hub"` 或 `"core,task"`）：起一个**独立的 `pie` 子进程**跑任务，
+与 `task` 工具配套（`--tools "core,task"`）：起一个**独立的 `pie` 子进程**跑任务，
 再用句柄管它。
 
 | action | 干什么 |
@@ -292,7 +266,8 @@ _max_workers = 2
 `task send`、TUI 里的 `/task send`、外部脚本。它在回合边界读进来，和人工打字进入的
 效果一样。**输出**也不需要新协议：每轮回答落 `session.jsonl`，订阅方 tail 或 `/tab task:<id>`。
 
-⚠ 常驻的真实代价是**上下文会一直长**（靠 `[compaction]` 兜）；要它长期记住事实，让它写 `board`。
+⚠ 常驻的真实代价是**上下文会一直长**（靠 `[compaction]` 兜）；要它长期记住事实，让它写文件
+（写进自己的工区，别指望“黑板”——那东西已经删了）。
 
 ### 5.2 账本（`custom{runtime}`）
 
@@ -320,14 +295,10 @@ _max_workers = 2
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
 - 出参只取 stdout 的**最后一行非空行**（`{"answer","session","turns","usage"}`）；
   失败时正文带 stderr 的尾巴（截断 500 字）。
-- **进度分两档**：
-  - **被动**（不需要子 agent 配合）：`task status id=…` 读 `<子会话>/session.jsonl` 的尾巴
-    —— 最后一条 assistant 的工具调用 + 它说的话；
-  - **主动**（结构化）：子 agent 自己 `board put key="status.<自己的 id>" value='{…}' tags=["status"]`，
-    监控面板用 `board list prefix="status."` 收。这要求 spawn 时把 `board` 放进 `--tools`，
-    并在 prompt 里约定什么时候写（pie 不猜）。
-  - ⚠ 子 agent 也可以用 `task send ids=["lead"]` 主动汇报，但**父正在 `wait` 时回合被占**，
-    消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 黑板。
+- **进度只看轨迹**（不需要子 agent 配合）：`task status id=…` 读 `<子会话>/session.jsonl` 的尾巴
+  —— 最后一条 assistant 的工具调用 + 它说的话；`/task` 面板的 `最近` 列取最后 64 KiB（见 §4.2）。
+  - 子 agent 也可以用 `task send ids=["lead"]` 主动汇报，但**父正在 `wait` 时回合被占**，
+    消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 面板。
 
 ### 5.3 TUI 里的 `/task`：代码表 + **模型渲染**
 
@@ -371,8 +342,8 @@ tab 里的输入框提示**与主界面一致**（不另造一套键位提示）
 磁盘恢复出来的 task 拿 `session.jsonl` 的 mtime 当结束时刻（子进程最后一次写轨迹≈退出）。
 **排队中的是 `0`**（它一秒都没花过，也没花 token）。
 
-**这张表由代码直接排**（2026-12-13 起**不经模型**）：`status` 是那个 task 自己写在黑板上的
-`status.<id>`（见 §4.2）—— 有谁写了才加那一列。
+**这张表由代码直接排**（2026-12-13 起**不经模型**）：在跑的行多一列 `最近` = 最后调的工具 +
+距最后一次活动多久（读子会话轨迹尾巴，见 §4.2）—— 不需要谁上报，也没有“没写就没有”这回事。
 
 为什么把模型视图删了：它换来的只是“表格好看一点”（代价是一次模型调用 + 10s TTL 缓存 +
 `R` 强刷 + 45s 超时兜底）；而**事实**（谁在跑、跑了多久、到哪一步）本来就只能由 pie 先算好
@@ -388,7 +359,7 @@ tab 里的输入框提示**与主界面一致**（不另造一套键位提示）
 
 **未做（都不在 pie 里）**：
 
-1. **索引注入**属于调用方（编排层的 `brief()`）：`board list tag=…` 就是那个摘要，在 brief 里
-   调一次即可。pie 核心不该为“黑板有没有东西”去读库 —— hub 默认不装，没板子时那句话是噪声。
-2. **ownership**（`env.*` 只 lead 能写）住在编排层：pie 不该懂“lead”这个角色。工具侧只保证
-   upsert 原子与同 key 覆盖，不做角色判断。
+1. **索引注入**属于调用方（编排层的 `brief()`）：把已知事实写成一个文件、在 brief 里 `read` 一次即可。
+   pie 核心不该为“要不要带一份摘要”去读库 —— `task` 默认不装，没它时一切都是噪声。
+2. **ownership**（“只有 lead 能改”这类规则）住在编排层：pie 不该懂“lead”这个角色。
+   工具侧只保证投递原子（`O_APPEND` 单次写 ≤ 2 KiB）与点对点，不做角色判断。

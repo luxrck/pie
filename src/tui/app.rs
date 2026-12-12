@@ -384,7 +384,7 @@ impl App {
         // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
         let task_state = session.state.clone();
-        let task_children = crate::tools::hub::task::ledger_root(&session.path);
+        let task_children = crate::tools::task::ledger_root(&session.path);
         // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // 走 `history_arc()`：缓存命中时不读盘、不克隆整卷消息（`&history` 照样当切片用）。
@@ -1232,10 +1232,10 @@ impl App {
             return;
         };
         let sessions = self.storage.sessions();
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         // **人**发的：已结束的会重启（`/send`、tab 里回车都是人在键盘上敲的）
-        match crate::tools::hub::task::send_ext(
+        match crate::tools::task::send_ext(
             id,
             text,
             &me,
@@ -1336,7 +1336,7 @@ impl App {
     /// 这比缓存的快照更实时，也不再需要 `R` 键。
     fn show_task(
         &mut self,
-        tasks: &crate::tools::hub::task::Tasks,
+        tasks: &crate::tools::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
     ) {
@@ -1356,13 +1356,13 @@ impl App {
     /// 两个消费者：`/task` 打开时算一遍，以及它开着时每秒重算一遍（任务在跑 → 要能看见进展）。
     fn task_body(
         &self,
-        tasks: &crate::tools::hub::task::Tasks,
+        tasks: &crate::tools::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
     ) -> Vec<(String, u8)> {
-        let statuses = self.board_statuses();
-        self.task_rows(tasks, children, running_only, &statuses)
+        self.task_rows(tasks, children, running_only)
     }
+
     /// 代码渲染的表（`running_only` = 只列在跑的）。超过 20 行折叠 + 提示。
     ///
     /// 描述**不在这里截**：交给 [`Self::wrap_line`] 按**显示宽度**折行 —— 中文一个字占 2 列，
@@ -1370,18 +1370,11 @@ impl App {
     /// 而 `Paragraph` 没开 `Wrap` 时超宽部分是**直接裁掉**的（用户看到的就是“后面被截断”）。
     fn task_rows(
         &self,
-        tasks: &crate::tools::hub::task::Tasks,
+        tasks: &crate::tools::task::Tasks,
         children: &std::path::Path,
         running_only: bool,
-        statuses: &serde_json::Map<String, serde_json::Value>,
     ) -> Vec<(String, u8)> {
-        let raw = crate::tools::hub::task::snapshot_rows(
-            tasks,
-            children,
-            running_only,
-            statuses,
-            usize::MAX,
-        );
+        let raw = crate::tools::task::snapshot_rows(tasks, children, running_only, usize::MAX);
         let width = self.width as usize;
         let mut lines: Vec<(String, u8)> = Vec::new();
         for (text, style) in raw {
@@ -1394,15 +1387,6 @@ impl App {
             lines.push((format!("…（共 {total} 行；`/info <id>` 看单个）"), 1));
         }
         lines
-    }
-
-    /// 读黑板上 `status.*`（每个 task 自己写的进度）。读不到就空表（不影响表格本身）。
-    fn board_statuses(&self) -> serde_json::Map<String, serde_json::Value> {
-        // 黑板在**作用域根**（`<ws>/.pie/hub.db`），不是 cwd
-        crate::tools::hub::board::statuses(
-            &crate::tools::hub::db::path_in(&self.storage.root),
-            "status.",
-        )
     }
 
     /// 每秒一次的「跟着文件」：状态栏那段 `2 running`（`counts` 只做锁探测，不读轨迹），
@@ -1423,10 +1407,10 @@ impl App {
             return;
         }
         self.task_hint_at = Some(now);
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         // 只显示**在跑**的：全是 ended 的账本在状态栏上纯占地方（要看全量敲 `/task`）。
-        let (_, running, queued) = crate::tools::hub::task::counts(&tasks, &self.task_children);
+        let (_, running, queued) = crate::tools::task::counts(&tasks, &self.task_children);
         let text = (running > 0 || queued > 0).then(|| {
             if queued > 0 {
                 // 队列不能隐形成“怎么还没起”：池子上限是用户配的，得看得见
@@ -1611,7 +1595,7 @@ impl App {
             return false;
         }
         // 只读快照：**不经过模型**（省一次调用），也不拿会话锁（回合跑着也能看）。
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         let children = self.task_children.clone();
         let sub = arg.split_whitespace().next().unwrap_or("");
@@ -1628,7 +1612,7 @@ impl App {
     /// `/task <任务描述>`：不经过模型，直接派一个 subagent。
     fn spawn_task(
         &mut self,
-        tasks: &std::sync::Arc<crate::tools::hub::task::Tasks>,
+        tasks: &std::sync::Arc<crate::tools::task::Tasks>,
         children: &std::path::Path,
         arg: &str,
     ) {
@@ -1648,7 +1632,7 @@ impl App {
             );
             return;
         }
-        let spec = crate::tools::hub::task::Spawn {
+        let spec = crate::tools::task::Spawn {
             text: prompt.to_string(),
             agent: knobs.get("agent").cloned(),
             tools: knobs.get("tools").cloned(),
@@ -1664,12 +1648,12 @@ impl App {
             system: None,
             config: None,
             // 谁派的 = 当前会话（TUI 里就是根会话）
-            parent: crate::tools::hub::task::logical_id(
+            parent: crate::tools::task::logical_id(
                 &self.storage.sessions(),
                 self.task_children.parent().unwrap_or(&self.task_children),
             ),
         };
-        match crate::tools::hub::task::spawn(
+        match crate::tools::task::spawn(
             &self.storage,
             None, // TUI 拿不到父会话的 Config 引用：子进程自己按环境解析配置
             tasks,
@@ -2067,7 +2051,7 @@ impl App {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| self.task_children.clone());
-        let root_full = crate::tools::hub::task::logical_id(&sessions, &root);
+        let root_full = crate::tools::task::logical_id(&sessions, &root);
         // 当前 tab 是某个 agent（key = 它的全名）→ 就是它；否则主会话
         let me = self.active_agent().unwrap_or_else(|| root_full.clone());
         (sessions, root, me)
@@ -2076,7 +2060,7 @@ impl App {
     /// 解析 spec（空 = 当前 tab 的 agent），失败时把话说完就走。
     fn resolve_agents(&mut self, spec: &str) -> Option<Vec<crate::tui::agents::AgentRef>> {
         let (sessions, root, me) = self.agents_ctx();
-        let root_full = crate::tools::hub::task::logical_id(&sessions, &root);
+        let root_full = crate::tools::task::logical_id(&sessions, &root);
         let given = spec.trim();
         // 空 = 当前 tab 的 agent：主会话写 `main`，否则用它自己的绝对全名
         let spec = if given.is_empty() {
@@ -2164,12 +2148,10 @@ impl App {
             // **不要 usage**：上面已经有一行「用量  in X · N calls · 模型 Y」了，再来一行 1
             // 只是重复。首行（`id  state  time  mode  → dir`）也跳过 —— 本面板上面已经拼过了。
             if !r.is_main {
-                let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+                let tasks: std::sync::Arc<crate::tools::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
                 let children = self.task_children.clone();
-                if let Some(text) =
-                    crate::tools::hub::task::detail(&tasks, &children, &r.short, false)
-                {
+                if let Some(text) = crate::tools::task::detail(&tasks, &children, &r.short, false) {
                     for line in text.lines().skip(1) {
                         lines.push((line.to_string(), 0));
                     }
@@ -2247,11 +2229,11 @@ impl App {
             }
             return;
         }
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         let mut done: Vec<String> = Vec::new();
         for r in &refs {
-            match crate::tools::hub::task::signal(
+            match crate::tools::task::signal(
                 &r.short,
                 &tasks,
                 &self.task_children,
@@ -2273,11 +2255,11 @@ impl App {
             self.push_notice("`main` 不能这样结束：要退出 pie 用 `/exit`（不带参数）");
             return;
         }
-        let tasks: std::sync::Arc<crate::tools::hub::task::Tasks> =
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
         let mut done: Vec<String> = Vec::new();
         for r in &refs {
-            match crate::tools::hub::task::signal(
+            match crate::tools::task::signal(
                 &r.short,
                 &tasks,
                 &self.task_children,

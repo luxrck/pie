@@ -28,7 +28,8 @@ pie/
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
 │   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`，模块根）
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
-│   │   ├── hub/      #   跨 agent 的共享状态与通信（redb）：board / mail（**默认不装**）
+│   │   ├── task/    #   派生 subagent（独立 `pie` 子进程）并管它（**默认不装**）
+│   │   │            #   pool（句柄/池子）/ spawn / scan（读盘）/ ops（四个动作）/ render / agents
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
@@ -266,8 +267,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     `extensions/` 是**两处都扫、同名以作用域根为准**。
   - `workspace` 是 `Config` 算的（`project_root_markers` 默认 `.git`，或 `-w` 显式），而配置本身要
     先知道存储位置 → `Storage::from_env` 先用默认 markers 猜一次，`Config` 定了 workspace 再
-    `resync_scope` 纠正（`/cd` **不**纠正：切目录不搬历史/黑板）。
-  - `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`pie setup` 只在**没有**本地
+    `resync_scope` 纠正（`/cd` **不**纠正：切目录不搬历史）。
+  - `sessions/` / `files/` / `envs/` 全跟作用域根；`pie setup` 只在**没有**本地
     `config.toml` / `memory.md` 时补**全局**那份（否则会在仓库里种一份默认配置，用“先找到先用”
     把 `~/.pie` 的真配置挡住）。
 - **附件投递在构造消息之前定**（2026-10-27 定形，2026-11-29 改投递位置）：`read` / shell 插件的

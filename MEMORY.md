@@ -34,30 +34,28 @@
   同一天**REPL 画布整个删了**：`Tab::Repl` / `src/tui/repl.rs` / `/repl` / `pick_terminal_protocol` /
   `ratatui-image` / `Attachment::Canvas` / `state.*.images` 全消失 —— 图现在存成 PNG，
   路径写进工具结果正文（模型和人都能 `read`）。
-- **`hub` 两件（2026-12-08 收口）**：`board`（共享事实，pull，每条带单调 `seq`）/ `task`（见下一条）。
+- **`task`（唯一的协作工具，2026-12-08 收口）**：`src/tools/task/`（2026-12-13 从 `tools/hub/task/`
+  搬出来）。⚠ **同一天 `board`（共享黑板）+ `redb` 依赖一起删了**：实测全仓只被调过 3 次
+  （全是人工记“worktree 分派表”），它跟面板之间的 `status.<id>` 热线**从没被写过**，而
+  `task list` 本来就硬编码传空表（写了模型也看不到）。那块“到哪一步了”现在**读轨迹**
+  （`task status` 整份读，面板的 `最近` 列只读尾巴 64 KiB）。**没有板的替代品就是文件。**
+  ⚠ `--tools` 里写旧名不会静默出问题：`hub` 打 warn 并按 `task` 处理，`board` 打 warn 并忽略
+  （否则会掉进“shell 子命令白名单”那一档，静默变成受限 bash）。组名 `hub` 已不存在。
   ⚠ **`mail` 已删**：它和 `task send` 都在写 `inbox.jsonl`（同一份 `deliver_to_file`），但各自
   实现寻址（`mail` 不认 `lead`/兄弟，`task send` 只认自己管辖的 task）。现在寻址与投递各一份
   （`inbox::resolve` / `inbox::send`），`task send` 的 `id` 接受 `task id | lead | 兄弟名 |
   会话 id | 路径`：池子/账本里的 task **做存活检查**（排队拒、已结束拒），其余只投递不判活。
   纯名字**绝不**当相对路径解析（否则 cwd 里有同名目录就静默误投 —— 实测投进了 `<repo>/target/`）。
   ⚠ **原来的 `announce` 已删**（2026-12-05）：append-only + 每 agent cursor，但**没有任何消费者**
-  （pull 却要求 agent 记得读），而且它折叠时那句“用 board 取完整事实”是假的（折叠的条目不在 board）。
-  「变了什么」现在由 `board list since=<上次的 seq>` 回答（upsert 也算变化）；「某个 agent
-  发生过什么」由它自己的 `session.jsonl` 回答。**判据：没有消费者的原语是负债。**
-  存储是 **redb**（纯 Rust，`Cargo.toml` 里第一个非 std 的存储依赖），库文件在**作用域根**：
-  `<ws>/.pie/hub.db`（有 workspace 时；子目录共用一块黑板），没有则按作用域根规则。
-  ⚠ **redb 5 不支持多进程同时打开**（`Database` 一打开就独占整文件，直到 drop）——所以是
-  **一次工具调用 = 一次开-用-关** + 短重试（40×25ms），**绝不能按路径缓存句柄**：
-  那样谁先开过谁占着锁到进程退出，十个 subagent 里只有先开的那个能写黑板（2026-12-05 实测：
-  10 个里 6 个写进、4 个全程 `Database already open`）。**默认不装**：`--tools "core,board"` 点名才加。
-  设计/上限见 `docs/hub.md`。读端**已接**：`Session::drain_inbox_file` 每步开头读
-  `<会话目录>/inbox.jsonl`（只消费完整行 + `inbox.pos` 记进度）；所以递话是闭环的。
-  同一个文件也是 `Pie::send` 的**跨进程回退**（进程内找不到活着的收件人 → 追加到它的
-  `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
-  白板 = 黑板的一个前缀约定（`status.*` + `board list prefix=…`），不另做工具；
-  `list since=` 的**水位由调用方自己记**（`put` 回 `#seq`、`list since=` 首行给新水位）。
+  （pull 却要求 agent 记得读）。「某个 agent 发生过什么」由它自己的 `session.jsonl` 回答。
+  **判据：没有消费者的原语是负债**（`board` 就是第二次按这条判死的）。
+  **默认不装**：`--tools "core,task"` 点名才加。设计/上限见 `docs/task.md`。读端**已接**：
+  `Session::drain_inbox_file` 每步开头读 `<会话目录>/inbox.jsonl`（只消费完整行 +
+  `inbox.pos` 记进度）；所以递话是闭环的。同一个文件也是 `Pie::send` 的**跨进程回退**
+  （进程内找不到活着的收件人 → 追加到它的 `inbox.jsonl`，返回 `0`）；同进程仍是内存队列。
   **TUI 命令**（`/task`，2026-12-09 收口成**只管「列」和「创建」**）：无参**只列在跑的**（`/task all` = 全部；
-  `id/state/time/src/what`）/ `<prompt>` = 手动 spawn（可带 `agent=` `tools=` `name=` `mode=`）。
+  `id/state/time/src/最近/what`；在跑的那列 `最近` = 最后调的工具 + 距最后一次活动多久，
+  读的是轨迹尾巴）/ `<prompt>` = 手动 spawn（可带 `agent=` `tools=` `name=` `mode=`）。
   ~~`info` / `send` / `cancel` / `follow`~~ 四个子命令**已删**，分别改走 `/info` `/send` `/cancel` `/tab task:<id>`。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
   **agent 级命令（2026-12-09）**：`/info [id]` / `/cancel [id]` / `/exit [id]` / `/send <id> <text>`，
@@ -92,7 +90,8 @@
   **`time` 列 = 一共花了多久**：在跑的 `now-started`，结束的 `ended-started`（`Handle.ended`；
   磁盘路径用 `session.jsonl` 的 mtime）—— 不这么算，一小时前跑完的会显示 `1.0h`。
   **`/task` 直接列账本，不经模型**（2026-12-13 删了 2026-12-05 那版的模型视图）：五列
-  `id / state / time / src / status / what`，`status` 是 task 自己写在黑板上的 `status.<id>`。
+  `id / state / time / src / what`，在跑的再多一列 `最近`（最后调的工具 + 距最后一次活动多久
+  = `scan::recent_of`，只读轨迹尾巴 64 KiB）。“到哪一步了”一律**读轨迹**，不要求谁上报。
   **面板开着时每秒自己重算**（`App::refresh_task_hint` 那一拍，只刷在跑视图：`/task all` 是
   历史列表，不跟着变），所以没有 `R` 键、也不会把 `scroll` 打回顶部。
   删掉的理由：模型只能干“排版”这一件事，而事实（谁在跑 / 多久 / 到哪一步）必须由 pie 先算
@@ -155,7 +154,7 @@
   ⚠ 常驻循环等不到消息时**必须清空 input**——否则上一轮的 prompt 会被当成新输入反复重跑（真踩过，
   12 秒烧了 20+ 次模型调用；`next_resident_input` 有回归测试）。
   子进程**不随父退出而死**。⚠ 设进程组别用 `tools::grouped()`（它 `dup2(1,2)` 会污染 stdout 的
-  JSON），用 `process_group(0)`。与 hub 一样属**可选集**（`--tools "core,hub"`）。
+  JSON），用 `process_group(0)`。与 `exec` 一样属**可选集**（`--tools "core,task"`）。
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
@@ -172,8 +171,8 @@
   `-c` 是显式指定，仍只读那一个文件（不合并）。回写落点 = **最后一层**（层都没有 → 全局根）。
   其余**仍是“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`memory.md`、`-s <纯名字>` / `-r`
   （都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
-  `sessions/` / `files/` / `envs/` / `hub.db` 全跟作用域根；`process` 不共享会话。
-  `/cd` **不换作用域根**（切目录不搬历史/黑板）。**`pie setup` 的落点跟配置层级同一条优先级
+  `sessions/` / `files/` / `envs/` 全跟作用域根；`process` 不共享会话。
+  `/cd` **不换作用域根**（切目录不搬历史）。**`pie setup` 的落点跟配置层级同一条优先级
   （2026-12-08）**：默认落**作用域根**；两个根不同时 → 全局那份写**完整默认**（底座）、作用域那份
   只写**全注释的覆盖层样板**（否则完整默认会把全局真配置整份盖掉）；`--global` 强制全局根；
   `-c`/`PIE_CONFIG_FILE` 给了就只写那一份。`memory.md` 永远在全局根。

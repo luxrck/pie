@@ -10,8 +10,6 @@ use super::*;
 
 use std::path::Path;
 
-use serde_json::Value;
-
 use crate::sync::LockExt;
 
 /// 每个全名取**最短的唯一后缀**（实现在 [`crate::tree::shortest`]：判据只说一遍）。
@@ -33,7 +31,7 @@ pub(crate) fn fmt_secs(secs: u64) -> String {
 /// （id 就是目录名；要路径用 `/info <id>`）。`src` 只有两档：`mem` = 本进程手里的
 /// 句柄、`disk` = 从磁盘恢复的（进程重启过）。
 pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
-    snapshot_rows(tasks, children, false, &serde_json::Map::new(), WHAT_MAX)
+    snapshot_rows(tasks, children, false, WHAT_MAX)
         .into_iter()
         .map(|(text, _)| text)
         .collect::<Vec<_>>()
@@ -47,8 +45,6 @@ pub(crate) fn snapshot(tasks: &Tasks, children: &Path) -> String {
 pub(crate) struct Row {
     /// 显示用的名字 = **最短唯一后缀**（`b`、`t1/a`、`chat-1/t1`，见 [`shortest`]）
     pub(crate) id: String,
-    /// 账本里的原名（目录名）：黑板 `status.<name>`、`dir_of` 都认它
-    pub(crate) name: String,
     /// 逻辑全名（`chat-1/a1/c3`）：[`shortest`] 用它算显示名
     pub(crate) full: String,
     pub(crate) state: String,
@@ -57,6 +53,10 @@ pub(crate) struct Row {
     /// **完整**任务描述（不截）。截/折留给展示层：工具回执用 `one_liner(…, 48)`（一行装得下就行，
     /// 要看全叫它 `status`）；TUI 面板要按**终端宽度**折行（中文按显示宽度算，不是字符数）。
     pub(crate) what: String,
+    /// 在跑的 task “最近在干什么”：最后调用的工具名 + 距最后一次活动多久（见 [`recent_of`]）。
+    ///
+    /// 只给**在跑**的算：结束的那行 `time` 已经定住了，再读轨迹没意义（也白读）。
+    pub(crate) recent: Option<String>,
 }
 
 /// 收集账本里的 task：**递归扫整棵子树**（`children/` 是每个 agent 自己的），
@@ -86,24 +86,27 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
                     f.pid = h.pid;
                     rows.push(Row {
                         id: String::new(),
-                        name: f.name.clone(),
                         state: state.label().to_string(),
                         secs,
                         src: "mem",
                         what: h.what.clone(),
                         full: f.full(),
+                        // 在跑的才读轨迹（“最近在干什么”）：结束的那行 `time` 已定住
+                        recent: matches!(state, State::Running)
+                            .then(|| recent_of(&h.session_dir))
+                            .flatten(),
                     });
                     f.name.clear(); // 标记：已经由内存那一行代表了
                 }
                 // 还没有目录（排队中 / 正在起）：只有内存这一份
                 None => rows.push(Row {
                     id: String::new(),
-                    name: h.id.clone(),
                     state: state.label().to_string(),
                     secs,
                     src: "mem",
                     what: h.what.clone(),
                     full: h.id.clone(),
+                    recent: None,
                 }),
             }
         }
@@ -115,12 +118,12 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
         let alive = f.alive();
         rows.push(Row {
             id: String::new(),
-            name: f.name.clone(),
             state: if alive { "running" } else { "ended" }.to_string(),
             secs: f.dur_secs(),
             src: "disk",
             what: f.what.clone(),
             full: f.full(),
+            recent: alive.then(|| recent_of(&f.session_dir)).flatten(),
         });
     }
     // 显示名：每个 task 取**最短的唯一后缀**（`/t1/a/b` 与 `/t2/a/c` → `b`、`c`；
@@ -138,25 +141,21 @@ pub(crate) fn collect(tasks: &Tasks, children: &Path, running_only: bool) -> Vec
 /// 同上，但每行带**样式档**（0 plain / 1 dim / 2 accent / 3 warn / 4 error）——
 /// TUI 用它把 running 那几行点亮，工具用 [`snapshot`]（纯文本）。
 ///
-/// 五列：`id / state / time / src / what`，再加上（有的话）它自己写在黑板上的 `status`。
-/// 最后一列派了七个 subagent 时，"谁在干什么"比"从哪个目录恢复的"有用得多。
+/// 五列：`id / state / time / src / what`；在跑的再多一列 `最近`（[`recent_of`]：
+/// 最后调了哪个工具 + 距最后一次活动多久）。派了七个 subagent 时，
+/// “谁在干什么”比“从哪个目录恢复的”有用得多。
 ///
 /// `running_only` = 只列还在跑的（`/task` 用它：监控要看的是“现在在干什么”，
 /// 历史进 `task list` 或 `/task all`）。
-///
-/// `statuses` = 黑板上的 `status.<id>`（键是 **task id**）。有人写了就多一列——
-/// `/task` 要看“到哪一步了”，而那是 task 自己写的（不靠猜）。
 pub(crate) fn snapshot_rows(
     tasks: &Tasks,
     children: &Path,
     running_only: bool,
-    statuses: &serde_json::Map<String, Value>,
     what_max: usize,
 ) -> Vec<(String, u8)> {
     table_of(
         &collect(tasks, children, running_only),
         running_only,
-        statuses,
         what_max,
     )
 }
@@ -166,12 +165,7 @@ pub(crate) fn snapshot_rows(
 ///
 /// `what_max` 是 `what` 列留几个**字符**：工具回执传 [`WHAT_MAX`]（一行装得下就行），
 /// TUI 传 `usize::MAX`（它按显示宽度自己折行，见 `tui::app::wrap_line`）。
-pub(crate) fn table_of(
-    rows: &[Row],
-    running_only: bool,
-    statuses: &serde_json::Map<String, Value>,
-    what_max: usize,
-) -> Vec<(String, u8)> {
+pub(crate) fn table_of(rows: &[Row], running_only: bool, what_max: usize) -> Vec<(String, u8)> {
     if rows.is_empty() {
         return vec![(
             if running_only {
@@ -188,12 +182,12 @@ pub(crate) fn table_of(
         .max()
         .unwrap_or(2)
         .max(2);
-    // 有没有人写 status：决定要不要加那一列
-    let any_status = rows.iter().any(|r| statuses.contains_key(&r.name));
-    let head = if any_status {
+    // 有在跑的 task 才加 `最近` 那一列（没调过工具的写 `—`）：全结束的表不需要它
+    let any_recent = rows.iter().any(|r| r.recent.is_some());
+    let head = if any_recent {
         format!(
             "{:<id_w$}  {:<7}  {:>6}  {:<4}  {:<16}  {}",
-            "id", "state", "time", "src", "status", "what"
+            "id", "state", "time", "src", "最近", "what"
         )
     } else {
         format!(
@@ -206,18 +200,16 @@ pub(crate) fn table_of(
         // 在跑的用 accent 点亮（其余 plain）——`/task` 面板平时是 faint 的，一眼就看见谁在跑
         let style = u8::from(r.state == "running") * 2;
         let what = one_liner(&r.what, what_max);
-        let line = if any_status {
-            let st = statuses
-                .get(&r.name)
-                .map(compact_status)
-                .unwrap_or_else(|| "—".to_string());
+        let line = if any_recent {
+            // 一格 16 列（中文按显示宽度算太麻烦，这里就按字符数截，超出自己会折）
+            let recent = r.recent.clone().unwrap_or_else(|| "—".to_string());
             format!(
                 "{:<id_w$}  {:<7}  {:>6}  {:<4}  {:<16}  {}",
                 r.id,
                 r.state,
                 fmt_secs(r.secs),
                 r.src,
-                st,
+                recent,
                 what
             )
         } else {
@@ -233,31 +225,6 @@ pub(crate) fn table_of(
         out.push((line, style));
     }
     out
-}
-
-/// 把 `status.<id>` 的值压成一格：`{"stage":"solution","step":"2/4"}` → `solution 2/4`。
-///
-/// 1. 是对象就按**插入顺序**拼值（键名不进格子：列头已经说了这是 status）；
-/// 2. 单个值、或者不是对象就当字符串；
-/// 3. 超 16 个字符截断（终端一行放不下更多；`solution 2/4` 这种常见值要放得下）。
-fn compact_status(v: &Value) -> String {
-    let text = match v {
-        Value::Object(map) => map
-            .values()
-            .map(|x| match x {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    if text.chars().count() > 16 {
-        format!("{}…", text.chars().take(15).collect::<String>())
-    } else {
-        text
-    }
 }
 
 /// 给状态栏用的计数：`(总, 在跑, 排队)`（内存句柄表 ∪ 磁盘恢复的）。

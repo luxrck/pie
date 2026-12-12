@@ -302,42 +302,58 @@ fn fake_child_full(children: &Path, name: &str, pid: u32, answer: &str, mode: &s
     std::fs::write(d.join(".running"), "").unwrap();
 }
 
-/// 代码兜底也要带 `status` 列（它自己写黑板上的进度）——`/task` 不该依赖模型调用
-/// 才能看到“到哪一步了”。
+/// 在跑的行多一列 `最近`：最后调了哪个工具 + 距最后一次活动多久。
+///
+/// 这列是**从轨迹尾巴读的**（与 `task status` 同一份数据），不靠任何一个 agent 上报（
+/// 以前的 `status.<id>` 是靠子 agent 自己去写黑板——没人写，所以那一列从来没亮过）。
 #[tokio::test]
-async fn snapshot_shows_the_status_column_when_present() {
-    let dir = tmp("status-col");
+async fn snapshot_shows_the_recent_tool_of_running_tasks() {
+    let dir = tmp("recent-col");
     let children = dir.join("children");
-    fake_child(&children, "t-1", 999_999, "…");
-    fake_child(&children, "t-2", 999_998, "…");
+    // 一条已结束的（没人持租约）
+    fake_child(&children, "t-ended", 999_999, "…");
+    // 一条在跑的：持着 `.running` 的锁，且轨迹尾巴里有一次工具调用
+    let d = children.join("t-live");
+    std::fs::create_dir_all(&d).unwrap();
+    let rt = serde_json::json!({
+        "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+        "custom_type": "runtime",
+        "data": {"pid": 999_998, "started": 1_700_000_000_000u64, "mode": "once", "prompt": "干活"}
+    });
+    let call = serde_json::json!({
+        "type": "message", "id": "e4",
+        "message": {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "bash", "arguments": "{}"}}]}
+    });
+    std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{call}\n")).unwrap();
+    let lease = std::fs::File::create(d.join(".running")).unwrap();
+    lease.lock().unwrap();
 
-    let mut statuses = serde_json::Map::new();
-    statuses.insert(
-        "t-1".into(),
-        serde_json::json!({"stage": "solution", "step": "2/4"}),
-    );
-
-    let rows: Vec<String> = snapshot_rows(&Tasks::default(), &children, false, &statuses, WHAT_MAX)
+    let rows: Vec<String> = snapshot_rows(&Tasks::default(), &children, false, WHAT_MAX)
         .into_iter()
         .map(|(t, _)| t)
         .collect();
     let body = rows.join("\n");
-    assert!(body.contains("status"), "表头该有 status 列：{body}");
-    assert!(body.contains("solution 2/4"), "值压成一格：{body}");
-    assert!(body.contains('—'), "没写 status 的那行给 —：{body}");
-
-    // 谁都没写 → 不加那一列（表不该为了空列变宽）
-    let rows = snapshot_rows(
-        &Tasks::default(),
-        &children,
-        false,
-        &Default::default(),
-        WHAT_MAX,
-    );
+    assert!(body.contains("最近"), "表头该有最近列：{body}");
     assert!(
-        !rows.iter().any(|(t, _)| t.contains("status")),
-        "没人写 status 时不该有那一列"
+        body.contains("bash"),
+        "在跑的那行该写明最后调的工具：{body}"
     );
+
+    // 全结束的表不加那一列（没人在跑，“最近”没意义，白占宽度）
+    let ended_only = tmp("recent-none");
+    let ended_children = ended_only.join("children");
+    fake_child(&ended_children, "t-1", 999_999, "…");
+    let rows = snapshot_rows(&Tasks::default(), &ended_children, false, WHAT_MAX);
+    assert!(
+        !rows.iter().any(|(t, _)| t.contains("最近")),
+        "全结束时不加那一列：{rows:?}"
+    );
+
+    drop(lease);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ended_only);
 }
 
 /// `time` 列是「**一共花了多久**」，不是「从开始到现在过了多久」。

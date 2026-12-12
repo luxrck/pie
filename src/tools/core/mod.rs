@@ -30,5 +30,5 @@ pub mod writ;
 pub use self::contract::*;
 pub use self::registry::*;
 // `tools_from_spec` 住 `crate::tools::spec`，但 `crate::tools::core::tools_from_spec` 是既有
-// 路径（`hub` 模块这么用），所以这里单独重新导出这一个名字。
+// 路径（外部调用方这么用），所以这里单独重新导出这一个名字。
 pub use crate::tools::spec::tools_from_spec;

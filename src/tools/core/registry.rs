@@ -15,7 +15,6 @@ use super::contract::{CallFn, Ctx, Tool, ToolDef, ToolHandle, ToolResult, erased
 use super::edit::Edit;
 use super::read::Read;
 use super::writ::Writ;
-use crate::tools::hub::Board;
 use crate::tools::spec::toml_to_json;
 
 #[derive(Debug, Clone)]
@@ -333,13 +332,14 @@ pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
     }
 }
 
-/// 按名字装一个 hub 工具（`tools_from_spec` 的两条路径共用：`core` 的全量路径与正常重建路径）。
+/// 按名字装一个**可选**工具（`tools_from_spec` 的两条路径共用：`core` 的全量路径与正常重建路径）。
+///
+/// 名字对不上就**不装**（不再像以前那样兜底成 `board`：拼错一个名字的代价不该是多给一个工具，
+/// `spec` 那边已经把已删的名字挑出来单独提醒了）。
 pub(crate) fn with_extra_tool(reg: Registry, name: &str) -> Registry {
     match name {
-        "board" => reg.with_tool::<Board>("board"),
-        "task" => reg.with_tool::<crate::tools::hub::Task>("task"),
-        // 兜底与 `board` 一样：名字对不上时按 board 装（保持“多装一个总比少装好”的老口径）
-        _ => reg.with_tool::<Board>("board"),
+        "task" => reg.with_tool::<crate::tools::task::Task>("task"),
+        _ => reg,
     }
 }
 

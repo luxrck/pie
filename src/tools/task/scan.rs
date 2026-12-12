@@ -199,9 +199,7 @@ pub(crate) fn usage_line(usage: &Value) -> String {
 /// 从 `<会话目录>/session.jsonl` 里读“跑到哪了”：累计工具调用数、最后一次活动距今多久、
 /// 最近那条工具调用（**参数全文**）、以及它最后说的那句话（**全文**）。
 ///
-/// 这是**被动观测**（读它的轨迹），所以不需要子 agent 配合、也不会打扰它。
-/// 想让 task **主动上报**更结构化的进度（阶段 / 计数），让它自己调 `board put status.<id> …`
-/// —— 那需要 spawn 时把 `board` 放进 `--tools`。
+/// 这是**被动观测**（读它的轨迹）—— task 不用配合，也不需要谁上报。
 ///
 /// “距今”取的是**会话文件的 mtime**：那是最后一条记录写进来的时刻，正是“最后一次活动”。
 /// 不解析 entry 里的 `timestamp`（本地时间字符串，反解还得猜时区，容易错）。
@@ -277,6 +275,68 @@ pub(crate) fn progress_of(dir: &Path) -> String {
         out.push_str(&format!("\n说：\n{}", indent(&clip_block(&s, dir), "  ")));
     }
     out
+}
+
+/// 列表那一列「最近」：最后调用的工具名 + 距最后一次活动多久（`bash·3s`）。
+///
+/// 与 [`progress_of`] 同一份数据（轨迹），但**只读尾巴**（最后 64 KiB）：这一列每个在跑的
+/// task、每次列表 / 每秒面板刷新都要算一遍，长轨迹整份读会被拖住。
+///
+/// 读不到（还没起 / 没调过工具）→ `None`，表格里那一格写 `—`。
+pub(crate) fn recent_of(dir: &Path) -> Option<String> {
+    const TAIL: u64 = 64 * 1024;
+    let file = dir.join(crate::entry::FILE);
+    let len = std::fs::metadata(&file).ok()?.len();
+    // 从文件尾往回读一小段；起点不在行首时，丢掉被切断的那半行（否则解析不到）。
+    let tail = {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = std::fs::File::open(&file).ok()?;
+        let start = len.saturating_sub(TAIL);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let mut text = String::from_utf8_lossy(&buf).into_owned();
+        if start > 0
+            && let Some(nl) = text.find('\n')
+        {
+            text.drain(..=nl);
+        }
+        text
+    };
+    let mut tool = None;
+    for line in tail.lines().rev() {
+        // 与 `progress_of` 同一个预筛：tool 结果行占大半体积，不必为它们 `from_str`。
+        if !line.contains("\"role\":\"assistant\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(name) = msg
+            .pointer("/tool_calls/0/function/name")
+            .and_then(Value::as_str)
+        {
+            tool = Some(name.to_string());
+            break;
+        }
+    }
+    let tool = tool?;
+    Some(match mtime_ms(&file) {
+        Some(m) => {
+            let now = crate::config::now().as_millis() as u64;
+            format!("{tool}·{}", fmt_secs(now.saturating_sub(m) / 1000))
+        }
+        None => tool,
+    })
 }
 
 /// 一条 task「到哪一步了」：结束与否 + 常驻 agent 的最新回答（entry id）。

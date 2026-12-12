@@ -3801,9 +3801,7 @@ impl Session {
                 let sessions = &self.config.storage.sessions();
                 obj.insert(
                     "parent".to_string(),
-                    serde_json::Value::String(crate::tools::hub::task::logical_id(
-                        sessions, parent_dir,
-                    )),
+                    serde_json::Value::String(crate::tools::task::logical_id(sessions, parent_dir)),
                 );
             }
         }

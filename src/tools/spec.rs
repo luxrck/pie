@@ -13,8 +13,8 @@ use crate::tools::core::registry::{Registry, with_builtin, with_extra_tool};
 /// 内置工具（`core` 那一组；`exec` 要显式点名，默认集里没有它）。
 const BUILTINS: [&str; 5] = ["read", "edit", "writ", "bash", "exec"];
 
-/// **可选组**（不进默认集）：hub 两件；`--tools "hub"` 整组装上。
-const EXTRAS: [&str; 2] = ["board", "task"];
+/// **可选工具**（不进默认集）：`task`（派生 subagent）；`--tools "task"` 点名装上。
+const EXTRAS: [&str; 1] = ["task"];
 
 /// 工具名得是 `[A-Za-z0-9_-]{1,64}`（OpenAI 兼容端点对 `function.name` 的硬要求）。
 ///
@@ -30,17 +30,15 @@ pub fn valid_tool_name(name: &str) -> bool {
 
 /// 一个 spec 字符串解析出来的**意图**（纯数据，不碰注册表）。
 ///
-/// 每个字段对应 [`apply_spec`] 里的一条路径：组名两档（核心 / 协作）、逐点名的工具两档
-/// （内置 / hub）、动态工具、剩下的全是 shell 子命令白名单。
+/// 每个字段对应 [`apply_spec`] 里的一条路径：核心组、逐点名的工具两档（内置 / 可选）、
+/// 动态工具、剩下的全是 shell 子命令白名单。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Spec {
     /// `core`（旧名 `builtin`）出现过 → 核心全量。
     all_core: bool,
-    /// `hub` 出现过 → 协作整组（board / task）。
-    all_hub: bool,
     /// 逐点名的内置工具（去重、保序）。
     builtins: Vec<&'static str>,
-    /// 逐点名的 hub 工具（去重、保序）。
+    /// 逐点名的可选工具（去重、保序）。
     extras: Vec<&'static str>,
     /// 逐点名的动态工具（插件 / 扩展贡献的，去重、保序）。
     plugins: Vec<String>,
@@ -50,7 +48,7 @@ struct Spec {
 
 /// 解析一个（已 trim 的）spec 字符串：把每个 token 归类。
 ///
-/// 解析优先级：组名（`core` / `builtin` / `hub`）> 内置工具名 > hub 工具名 > 动态工具名
+/// 解析优先级：组名（`core` / `builtin`）> 内置工具名 > 可选工具名 > 动态工具名
 /// （`known_plugins`，即注册表里已有的那些）> shell 子命令。
 fn parse_spec(spec: &str, known_plugins: &[&str]) -> Spec {
     let mut plan = Spec::default();
@@ -59,7 +57,7 @@ fn parse_spec(spec: &str, known_plugins: &[&str]) -> Spec {
             continue;
         }
         // `core`（旧名 `builtin`）= 核心全量。**必须按 token 处理**（不是只匹配整串），
-        // 否则 `"core,board"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
+        // 否则 `"core,task"` 里的 `core` 会被当成 shell 子命令，静默变成受限 bash。
         if token == "core" || token == "builtin" {
             if token == "builtin" {
                 crate::notice::warn(
@@ -69,9 +67,21 @@ fn parse_spec(spec: &str, known_plugins: &[&str]) -> Spec {
             plan.all_core = true;
             continue;
         }
-        // `hub` = 协作两件（board / task）。与 `core` 同形的组名。
+        // 两个**已删**的名字：留着就会掉进“shell 子命令白名单”那一档，静默变成受限 bash
+        // （比报错更难查）。点名提醒一下，并且不当子命令。
+        if token == "board" {
+            crate::notice::warn(
+                "[tools] `board` 已删（共享白板没人用，见 CHANGELOG 2026-12-13）；这个名字被忽略",
+            );
+            continue;
+        }
         if token == "hub" {
-            plan.all_hub = true;
+            crate::notice::warn(
+                "[tools] `hub` 组已删（board 没了）。协作只剩 `task`：这次按 `task` 处理，请改配置",
+            );
+            if !plan.extras.contains(&"task") {
+                plan.extras.push("task");
+            }
             continue;
         }
         if let Some(&name) = BUILTINS.iter().find(|b| **b == token) {
@@ -97,33 +107,23 @@ fn parse_spec(spec: &str, known_plugins: &[&str]) -> Spec {
 fn apply_spec(plan: Spec, registry: Registry) -> Registry {
     let Spec {
         all_core,
-        all_hub,
         builtins: enabled,
         extras: enabled_extras,
         plugins: enabled_plugins,
         allow_cmds,
     } = plan;
 
-    // 组名：`core` = 核心全量（含动态工具）；`hub` = 协作两件（board/task）。两者可混写。
-    // 与 shell 子命令白名单混写时**以白名单为准**（更严），并说明组被忽略。
-    if all_core || all_hub {
+    // `core` = 核心全量（含动态工具）。与 shell 子命令白名单混写时**以白名单为准**
+    //（更严），并说明组被忽略。
+    if all_core {
         if !allow_cmds.is_empty() {
             crate::notice::warn(
-                "[tools] `core`/`hub` 与 shell 子命令白名单同时给了：以白名单为准，组被忽略",
+                "[tools] `core` 与 shell 子命令白名单同时给了：以白名单为准，组被忽略",
             );
         } else {
-            let mut reg = if all_core {
-                registry
-            } else {
-                Registry::empty(registry.defaults.clone())
-            };
-            // `hub` = 整组；否则只装逐点名的那些（`core,board`）。
-            let extras: Vec<&str> = if all_hub {
-                EXTRAS.to_vec()
-            } else {
-                enabled_extras.clone()
-            };
-            for name in extras {
+            let mut reg = registry;
+            // 可选工具是点名才装的（`core,task`），位置在内置之后。
+            for name in enabled_extras.clone() {
                 reg = with_extra_tool(reg, name);
             }
             // **逐点名的内置也要补上**（`core,exec`）：全量里没有 `exec`（长活解释器不进默认集），
@@ -171,7 +171,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
         }
         reg = with_builtin(reg, name);
     }
-    // hub 三件（默认不装）：点名才加，位置在内置之后、动态工具之前。
+    // 可选工具（默认不装）：点名才加，位置在内置之后、动态工具之前。
     for name in &enabled_extras {
         reg = with_extra_tool(reg, name);
     }
@@ -211,9 +211,9 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
 /// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
 ///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）+ 动态工具；想要 `exec` 得点名，旧名 `"builtin"` 仍认（warn，等同 `core`）。
 ///
-/// **`hub` 一组（`board` / `task`）默认不装**（不是每个会话都要协作能力）：
-/// `"hub"` 一次装三个；也可以逐个点名（`"core,board,task"`）—— 未点名的不会出现。
-/// 两个组名可以混写：`"core,hub"` = 全部（核心 + 协作 + 动态工具）。
+/// **`task`（派生 subagent）默认不装**（不是每个会话都要协作能力）：
+/// `"core,task"` 点名才装。旧名字：`hub`（组）与 `board`（白板）**已删**——
+/// 还写着它们的配置会收到一条 warn（`hub` 按 `task` 处理），不会静默变成 shell 子命令。
 ///
 /// 传进来的 `registry` 是**全量**（内置 + 动态工具）：「一个非内置名字是工具还是 shell 子命令」
 /// 得先知道工具都叫什么。
@@ -269,18 +269,23 @@ mod tests {
     /// 与注册表无关（`apply_spec` 才碰注册表）。
     #[test]
     fn parse_spec_classifies_each_token() {
-        // 组名 / 内置 / hub / 动态工具 / 剩下的当 shell 子命令
+        // 组名 / 内置 / 可选工具 / 动态工具 / 剩下的当 shell 子命令
         assert_eq!(
-            parse_spec("core,hub,read,board,word_count,echo", &["word_count"]),
+            parse_spec("core,task,read,word_count,echo", &["word_count"]),
             Spec {
                 all_core: true,
-                all_hub: true,
                 builtins: vec!["read"],
-                extras: vec!["board"],
+                extras: vec!["task"],
                 plugins: vec!["word_count".to_string()],
                 allow_cmds: vec!["echo".to_string()],
             }
         );
+
+        // 已删的名字**不当子命令**：`hub` 按 `task` 处理，`board` 直接丢掉（两边都打 warn）
+        let legacy = parse_spec("core,hub,board", &[]);
+        assert!(legacy.all_core);
+        assert_eq!(legacy.extras, vec!["task"]);
+        assert!(legacy.allow_cmds.is_empty(), "{legacy:?}");
 
         // 重复的名字去重、空 token（多余逗号 / 空白）跳过；token 周围的空白照样 trim
         assert_eq!(
@@ -329,30 +334,32 @@ mod tests {
         legacy_names.sort();
         assert_eq!(legacy_names, names, "旧名 builtin 该与 core 等价");
 
-        // `hub` = 整组（board / task），不含核心四件
-        let hub_only = tools_from_spec(Some("hub"), builtin());
-        let mut hub_names = hub_only.names();
-        hub_names.sort();
-        assert_eq!(hub_names, vec!["board", "task"]);
+        // `task` 是点名才装的可选工具（不含核心四件）
+        let task_only = tools_from_spec(Some("task"), builtin());
+        assert_eq!(task_only.names(), vec!["task"]);
 
-        // `core,hub` = 全部
-        let both = tools_from_spec(Some("core,hub"), builtin());
+        // 旧名 `hub` = `task`（board 已删；会打一条 warn）
+        let legacy_hub = tools_from_spec(Some("hub"), builtin());
+        assert_eq!(legacy_hub.names(), vec!["task"]);
+
+        // `core,task` = 全部
+        let both = tools_from_spec(Some("core,task"), builtin());
         let mut both_names = both.names();
         both_names.sort();
         assert_eq!(
             both_names,
-            vec!["bash", "board", "edit", "read", "task", "writ"],
-            "core + hub 该是七个"
+            vec!["bash", "edit", "read", "task", "writ"],
+            "core + task 该是五个"
         );
 
-        // `core` 可以跟 hub 名字混写：**不能**退化成“只允许 core 命令的受限 bash”。
-        let mixed = tools_from_spec(Some("core,board"), builtin());
+        // `core` 可以跟可选工具混写：**不能**退化成“只允许 core 命令的受限 bash”。
+        let mixed = tools_from_spec(Some("core,task"), builtin());
         let mut mixed_names = mixed.names();
         mixed_names.sort();
         assert_eq!(
             mixed_names,
-            vec!["bash", "board", "edit", "read", "writ"],
-            "core,board = 全量 + board"
+            vec!["bash", "edit", "read", "task", "writ"],
+            "core,task = 全量 + task"
         );
 
         // 五个全列（含 exec）→ **不能短路回全量**（全量没有 exec），得走重建把它装回去。

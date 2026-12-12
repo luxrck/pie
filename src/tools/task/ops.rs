@@ -18,7 +18,7 @@ pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
     // 池子那一行放最前面：看列表时首先要知道的正是“还有没有位置”（不然只看到一串 id）。
     // **一次 `collect` 喂两个消费者**：扫两遍会白探一遍锁，两遍之间状态变了还会自相矛盾。
     let rows = collect(tasks, children, false);
-    let body: Vec<String> = table_of(&rows, false, &serde_json::Map::new(), WHAT_MAX)
+    let body: Vec<String> = table_of(&rows, false, WHAT_MAX)
         .into_iter()
         .map(|(text, _)| text)
         .collect();
