@@ -3249,23 +3249,23 @@ impl App {
 
         // 状态行（模型 / 工作目录 / 上下文用量 / 活动指示）在最**下**方——像 codex / claude code
         // 那样当状态栏用：消息流从屏幕第一行开始，底部一整块 chrome（面板 + 输入框 + 状态）。
-        let [body, palette_area, input, status_row] = Layout::vertical([
+        let [body, palette, input, status] = Layout::vertical([
             Constraint::Min(MIN_BODY),
             Constraint::Length(panel_h),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .areas(area);
-        self.panel_area = palette_area;
+        self.panel_area = palette;
 
         let now = Instant::now();
         self.sync_tabs(now);
         self.render_body(frame, body);
         if !rows.is_empty() {
-            frame.render_widget(Paragraph::new(rows), palette_area);
+            frame.render_widget(Paragraph::new(rows), palette);
         }
         self.render_input(frame, input);
-        self.render_status(frame, status_row, area.width, now);
+        self.render_status(frame, status, area.width, now);
         self.paint_toasts(frame, area, input.y, now);
     }
 
