@@ -3481,13 +3481,27 @@ async fn run_foreground(cmd: &str) -> Result<i32, String> {
     }
 }
 
+/// 当前工作目录的**全路径**（`/cd` 空参那句提示用；状态栏只用 [`cwd_short`]）。
 fn cwd_text() -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default()
 }
 
-/// 此刻的本地时刻 `YYYY-MM-DD HH:MM`（回合收尾那枚居中时间戳，见 `pane::Cell::Clock`）。
+/// 状态栏那一格只显示目录**名**（`pie`），不显示整条路径。
+///
+/// 为什么不全路径：它占得太宽（`/Users/luxrck/Projects/pie` 就是 27 列，比模型名 + 思考档
+/// 加起来还长），而状态栏宽度是固定的。要看全路径：`/cd`（空参）或 `/status`。
+///
+/// 边界：根目录没有 basename → 退回原路径（`/`）；取不到就空串。
+fn cwd_short(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 此刻的本地时刻 `YYYY-MM-DD HH24:MI`（回合收尾那枚居中时间戳，见 `pane::Cell::Clock`）。
 ///
 /// 复用 [`crate::config::fmt_local`]：换算与格式那边已有用例钉住，不另起一套。
 /// 每次现取（不缓存）：它标的是「这一轮答完是几点」，缓存下来就成了启动时间。
@@ -3504,7 +3518,10 @@ impl Snapshot {
         Self {
             model: session.config.model.clone(),
             reasoning_effort: session.config.reasoning_effort.clone(),
-            cwd: cwd_text(),
+            // 用**会话的** cwd（`effective_cwd`：`config.cwd` > 进程 cwd），不是裸的
+            // `std::env::current_dir()` —— 工具解析相对路径读的就是前者
+            //（`SessionView.cwd`），SDK（`Pie::open(dir)`）下两者会不一致。
+            cwd: cwd_short(&session.effective_cwd()),
             prompt_tokens: session.usage.prompt_tokens,
             budget: session.config.context_budget(),
             calls: session.usage.calls,
@@ -5913,6 +5930,46 @@ mod tests {
             squash(&screen).contains("第19条"),
             "折行后底部内容必须可见：\n{screen}"
         );
+    }
+
+    /// 状态栏那格只放目录**名**（整条路径太宽），而且取的是**会话的** cwd：
+    /// `config.cwd`（`Pie::open(dir)` 设的）优先于进程 cwd —— 工具解析相对路径读的就是它，
+    /// 两处不一致时状态栏在骗人。
+    #[test]
+    fn status_bar_shows_only_the_directory_name() {
+        let _cwd = crate::config::cwd_guard(); // cwd 是进程级的，这类用例要串行
+        let dir = std::env::temp_dir().join(format!("pie-bar-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = Config {
+            model: "deepseek-flash".into(),
+            cwd: Some(dir.clone()), // 模拟 `Pie::open(dir)`：会话 cwd ≠ 进程 cwd
+            ..Default::default()
+        };
+        let mut app = app_with_rx_for(config).0;
+        assert_eq!(
+            app.snapshot.cwd,
+            dir.file_name().unwrap().to_string_lossy(),
+            "取的是 config.cwd 的 basename"
+        );
+        let bar = squash(&app.render_to_string(100, 12));
+        assert!(bar.contains("pie-bar-"), "状态栏该显示目录名：{bar}");
+        assert!(
+            !bar.contains(&dir.display().to_string()),
+            "不该把整条路径铺上去：{bar}"
+        );
+    }
+
+    /// `cwd_short` 的边界：普通目录取末段，根目录 / 空路径不丢信息。
+    #[test]
+    fn cwd_short_keeps_the_last_segment() {
+        use std::path::Path;
+        assert_eq!(cwd_short(Path::new("/Users/x/Projects/pie")), "pie");
+        assert_eq!(
+            cwd_short(Path::new("/")),
+            "/",
+            "根目录没有 basename，退回原样"
+        );
+        assert_eq!(cwd_short(Path::new("/tmp/")), "tmp", "尾斜杠不影响");
     }
 
     #[test]

@@ -3491,6 +3491,9 @@ impl Session {
         if self.path.exists() {
             parts.push(format!("会话文件：{}", self.path.display()));
         }
+        // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
+        // 要全路径就看这里。
+        parts.push(format!("工作目录：{}", self.effective_cwd().display()));
         match self.usage.prompt_tokens {
             Some(reported) => {
                 let pct = if limit > 0 {
@@ -6729,6 +6732,10 @@ mod tests {
         assert!(report.contains("输入预算"), "{report}");
         assert!(report.contains("上下文压缩：0 / 0 / 0"), "{report}");
         assert!(report.contains("API 用量"), "{report}");
+        assert!(
+            report.contains("工作目录："),
+            "状态栏只给 basename，全路径得看这里：{report}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
