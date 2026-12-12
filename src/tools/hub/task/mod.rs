@@ -9,15 +9,16 @@
 //! | `spawn` | 起一个 `pie <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
 //! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要（含排队数与池子上限） |
 //! | `status` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
-//! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息） |
-//! | `wait` | 等它到“下一步”：`once` = 等退出（返回答案 + 用量）；`resident` = 等下一轮回答；**不给 `id` = 等任意一条** |
-//! | `cancel` | 杀掉它的进程组（`killpg`）；还在排队的 = 出队 |
+//! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；`ids` 多个 = **每个都递一份** |
+//! | `wait` | 等它到“下一步”：`once` = 等退出（返回答案 + 用量）；`resident` = 等下一轮回答；**不给 `ids` = 等任意一条** |
+//! | `cancel` | **打断**这几条的当前回合（`killpg` SIGINT）；还在排队的 = 出队 |
+//! | `exit` | **结束**这几条（`killpg` SIGKILL）；还在排队的 = 出队 |
 //!
 //! ## 池子（`[tools.task] _max_workers`，默认 8）
 //!
 //! `spawn` 满了**排队**而不是失败：对调用方（多半是模型）来说，排队的代价是时间（还能取消），
 //! 失败的代价是**一个回合**去参悟“我是不是该重试” —— 资源保护不该变成 prompt 里的调度逻辑。
-//! `wait`（不给 id）+ 池子 = 一个最朴素的 worker pool：`spawn` N 条，然后一条条收。
+//! `wait`（不给 ids）+ 池子 = 一个最朴素的 worker pool：`spawn` N 条，然后一条条收。
 //!
 //! ⚠ 排队项**只在内存里**（没建目录、没花过 token）：父进程重启后不会自己起来。这是故意的 ——
 //! 写进账本会留下一个“只有半个 runtime 记录”的目录，`scan()` 会把它当 ended，列表就开始骗人。
@@ -118,16 +119,20 @@ pub struct Task {
     /// 目录：`<作用域根>/agents/`（优先）→ `<全局根>/agents/`
     #[serde(default)]
     pub agent: Option<String>,
-    /// `status` / `send` / `cancel` / `exit` 的目标（**`wait` 不看这个，用 [`Self::ids`]**；
-    /// 给 `wait` 带 `id` 会直接报错，而不是默默回退成“等任意一条”）。
-    /// `send` 还认下面三种别名（不限于“我手下的 task”）：`lead`（父会话）、
-    /// 兄弟名（同一个 `children/` 里的其它会话）、会话 id（`<数据根>/sessions/<id>`）、
-    /// 以及任何绝对/相对路径。
+    /// `status` 的目标（**单个**；其它动作一律用 [`Self::ids`]，给它们带 `id` 不生效）
     #[serde(default)]
     pub id: Option<String>,
-    /// `wait`：要等谁（**空 = 手上任意一条**）。一条 = 就是它；多条 = 这几个里先到位的那一条
-    /// （配合 `spawn` 的排队就是一个 worker pool），`all = true` 时改成“全到齐”。
-    /// 重复的会去重 —— `all` 靠“完成条数 == 目标数”判收尾，重复会让它永远等不齐。
+    /// 多目标动作的目标（**`status` 不看这个，用 [`Self::id`]**）：
+    /// - `wait`：要等谁（**空 = 手上任意一条**）。一条 = 就是它；多条 = 这几个里先到位的那一条
+    ///   （配合 `spawn` 的排队就是一个 worker pool），`all = true` 时改成“全到齐”。
+    /// - `cancel`：打断这几条的当前回合（SIGINT，进程不退，还能接着 `send`）；排队中的 = 出队。
+    /// - `send`：把 `text` 这一句话**每个都递一份**（各写各自的 `inbox.jsonl`）。
+    /// - `exit`：结束这几条（SIGKILL）；排队中的 = 出队。
+    ///
+    /// `cancel` / `send` / `exit` **至少要一个**（空列表直接报错）；
+    /// `send` 的目标还不限于“我手下的 task”：`lead`（父会话）、兄弟名（同一个 `children/` 里的
+    /// 其它会话）、会话 id（`<数据根>/sessions/<id>`）、以及任何绝对/相对路径都认。
+    /// 重复/带空白的会去重 —— `wait all` 靠“完成条数 == 目标数”判收尾，重复会让它永远等不齐。
     #[serde(default)]
     pub ids: Vec<String>,
     /// `wait`：只在点了多个目标时有意义。`false`（默认）= 谁先到位先说谁；
@@ -161,13 +166,13 @@ pub struct Task {
 /// `task` 的七个动作（**唯一拼写来源**）：
 /// - `spawn`：起一个 subagent（立刻返回 id；池子满了排队）
 /// - `list`：手上的 task（首行池子，下面 `id/state/time/src/what`）
-/// - `status`：现在什么样（不阻塞；结束的附答复 + usage）
-/// - `send`：给另一个会话递一句话（下一个 step 边界生效）。`id` 不限于 task：
-///   `lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
+/// - `status`：现在什么样（不阻塞；结束的附答复 + usage）。目标 = `id`
+/// - `send`：给一个或多个会话递同一句话（下一个 step 边界生效）。目标 = `ids`，且不限于
+///   task：`lead` / 兄弟 / 会话 id / 路径都认（原来那个 `mail` 工具已并入这一条）
 /// - `wait`：等下一步。`ids` 空 = 手上任意一条，否则点名的这几个（多个默认“任意一条先到”，
 ///   `all = true` 则等全部）
-/// - `cancel`：**打断**当前回合（SIGINT）—— 进程不退，可继续 `send`
-/// - `exit`：**结束**那个 agent（SIGKILL）；排队中的 = 出队
+/// - `cancel`：**打断**这几条的当前回合（SIGINT）—— 进程不退，可继续 `send`。目标 = `ids`
+/// - `exit`：**结束**这几条（SIGKILL）；排队中的 = 出队。目标 = `ids`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -210,7 +215,8 @@ pub(crate) enum TaskOp {
         id: String,
     },
     Send {
-        id: String,
+        /// 一个或多个目标（至少一个；每个都递同一句 `text`）
+        ids: Vec<String>,
         text: String,
     },
     Wait {
@@ -221,10 +227,10 @@ pub(crate) enum TaskOp {
         timeout_seconds: u64,
     },
     Cancel {
-        id: String,
+        ids: Vec<String>,
     },
     Exit {
-        id: String,
+        ids: Vec<String>,
     },
 }
 
@@ -248,13 +254,13 @@ impl TryFrom<Task> for TaskOp {
             _max_workers,
         } = task;
         let mode = mode.unwrap_or_default();
-        // `wait` 只认 `ids`：`id` 是**单目标**那几个动作（status / send / cancel / exit）的参数。
+        // `wait` 只认 `ids`：`id` 是 **`status` 一个动作**的参数。
         // 不静默回退成“等任意一条”——那会让调用方以为在等它，其实在等别人。
         if action == Action::Wait
             && let Some(one) = id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             return Err(format!(
-                "wait 用 `ids`（如 {{\"action\":\"wait\",\"ids\":[\"{one}\"]}}）；`id` 是 status / send / cancel / exit 的参数"
+                "wait 用 `ids`（如 {{\"action\":\"wait\",\"ids\":[\"{one}\"]}}）；`id` 是 status 的参数"
             ));
         }
         Ok(match action {
@@ -277,31 +283,46 @@ impl TryFrom<Task> for TaskOp {
                 id: required(id, "status 需要 id")?,
             },
             Action::Send => TaskOp::Send {
-                id: required(id, "send 需要 id")?,
+                ids: targets(ids, "send 需要 ids(和 text)")?,
                 text: non_empty(text, "send 需要 text（要递的话）")?,
             },
-            Action::Wait => {
-                // 去重：`all` 靠“完成条数 == 目标数”判收尾，重复的 id 会让它永远等不齐。
-                let mut one_each: Vec<String> = Vec::with_capacity(ids.len());
-                for one in ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    if !one_each.iter().any(|m| m == one) {
-                        one_each.push(one.to_string());
-                    }
-                }
-                TaskOp::Wait {
-                    ids: one_each,
-                    all,
-                    timeout_seconds: timeout_seconds.unwrap_or(0),
-                }
-            }
+            Action::Wait => TaskOp::Wait {
+                ids: dedupe(ids),
+                all,
+                timeout_seconds: timeout_seconds.unwrap_or(0),
+            },
             Action::Cancel => TaskOp::Cancel {
-                id: required(id, "cancel 需要 id")?,
+                ids: targets(ids, "cancel 需要 ids")?,
             },
             Action::Exit => TaskOp::Exit {
-                id: required(id, "exit 需要 id")?,
+                ids: targets(ids, "exit 需要 ids")?,
             },
         })
     }
+}
+
+/// `ids` 的**去重 / 去空白**（`wait` / `send` / `cancel` / `exit` 共用一套口径）。
+///
+/// 去重对 `wait all` 是**必需**的（它靠“完成条数 == 目标数”判收尾，重复会永远等不齐），
+/// 对 `cancel` / `exit` 是“别对同一条发两遍信号”。
+fn dedupe(ids: Vec<String>) -> Vec<String> {
+    let mut one_each: Vec<String> = Vec::with_capacity(ids.len());
+    for one in ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !one_each.iter().any(|m| m == one) {
+            one_each.push(one.to_string());
+        }
+    }
+    one_each
+}
+
+/// **至少一个目标**（`send` / `cancel` / `exit`）：空列表在**进实现之前**就报清楚
+/// （`wait` 的空列表有语义——“等任意一条”——所以它用 [`dedupe`] 而不是这个）。
+fn targets(ids: Vec<String>, what: &str) -> Result<Vec<String>, String> {
+    let ids = dedupe(ids);
+    if ids.is_empty() {
+        return Err(what.to_string());
+    }
+    Ok(ids)
 }
 
 fn non_empty(value: Option<String>, what: &str) -> Result<String, String> {
@@ -341,14 +362,14 @@ impl Tool for Task {
             ),
             TaskOp::List => Ok(list(&tasks, &children)),
             TaskOp::Status { id } => status(&id, &tasks, &children),
-            TaskOp::Send { id, text } => send(&id, &text, &ctx, &tasks, &children),
+            TaskOp::Send { ids, text } => send_many(&ids, &text, &ctx, &tasks, &children),
             TaskOp::Wait {
                 ids,
                 all,
                 timeout_seconds,
             } => wait(&ids, all, timeout_seconds, &tasks, &children).await,
-            TaskOp::Cancel { id } => cancel(&id, &tasks, &children),
-            TaskOp::Exit { id } => exit(&id, &tasks, &children),
+            TaskOp::Cancel { ids } => cancel_many(&ids, &tasks, &children),
+            TaskOp::Exit { ids } => exit_many(&ids, &tasks, &children),
         }
     }
 }

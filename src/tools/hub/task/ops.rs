@@ -1,8 +1,10 @@
-//! 六个动作的实现：`list` / `status` / `send` / `wait` / `cancel`。
+//! 六个动作的实现：`list` / `status` / `send` / `wait` / `cancel` / `exit`。
 //!
-//! 两条纪律：
+//! 三条纪律：
 //! - `wait` 默认**不限时**（`once` 的 task 本来就该是长活），但常驻 agent 必须**有界**；
-//! - `cancel` 先判 `pid == 0`：排队项的 `killpg(0, …)` 会把自己这一组带走。
+//! - `cancel` 先判 `pid == 0`：排队项的 `killpg(0, …)` 会把自己这一组带走；
+//! - `cancel` / `send` / `exit` 都能点**多个目标**：单条逻辑在 `*_one` 里，多目标用
+//!   [`each_of`] 聚合（每条一行回执，部分失败不吞）。
 
 use super::*;
 
@@ -35,7 +37,29 @@ pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
     }
 }
 
-/// `send`：往目标递一句话（它在**下一个回合边界**收到，变成一条带 `source` 的 user 消息）。
+/// **多目标动作的共用小工具**（`cancel` / `send` / `exit`）：逐个做，把每条的结果拼成多行正文。
+///
+/// 为什么部分失败要留在正文里：这几条动作是**并列**的（`cancel` 两个 agent、同一句话递给三个
+/// 会话），一条失败不该让其它几条的结果消失 —— 调用方要能一眼看出“谁成了、谁没成”。
+/// 整体状态只在**全成功**时是 `Success`，任一失败就是 `Failed`（不是 `Cancelled`：
+/// 那表示“这次调用被取消了”，与“某条目标没做到”是两件事）。
+fn each_of(ids: &[String], mut one: impl FnMut(&str) -> ToolResult) -> ToolResult {
+    let mut lines: Vec<String> = Vec::with_capacity(ids.len());
+    let mut failed = false;
+    for id in ids {
+        let out = one(id)?;
+        failed |= out.status == Status::Failed;
+        lines.push(out.body.content.trim_end().to_string());
+    }
+    let body = lines.join("\n");
+    Ok(if failed {
+        ToolOutput::failure(body)
+    } else {
+        ToolOutput::text(body)
+    })
+}
+
+/// `send`：往**一个**目标递一句话（它在**下一个回合边界**收到，变成一条带 `source` 的 user 消息）。
 ///
 /// `id` 不再只认“我手下的 task”：
 ///   - 池子 / 账本里的 task id（**做存活检查**：排队中拒、已结束拒）；
@@ -44,13 +68,7 @@ pub(crate) fn status(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
 ///
 /// 之前这两半分属 `task send` 与 `mail` 两个工具，各自实现了寻址（`mail` 还不认识 `lead` 与兄弟）；
 /// 现在只有一份：[`crate::inbox::send`]。
-pub(crate) fn send(
-    id: &str,
-    text: &str,
-    ctx: &Ctx,
-    tasks: &Arc<Tasks>,
-    children: &Path,
-) -> ToolResult {
+fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let text = text.to_string();
     let sessions = ctx.storage.sessions();
     match send_to(
@@ -64,6 +82,20 @@ pub(crate) fn send(
         Ok(sent) => Ok(ToolOutput::text(sent.message)),
         Err(e) => Ok(ToolOutput::failure(e)),
     }
+}
+
+/// `send` 的**多目标**入口（工具层）：同一句话**每个目标各递一份**。
+///
+/// 逐条投递、逐条留回执：前一条已经写进对方的 `inbox.jsonl`，收不回来，所以后面的失败
+/// 只该体现在状态与那一行里，不该让整次调用看起来“没发生”。
+pub(crate) fn send_many(
+    ids: &[String],
+    text: &str,
+    ctx: &Ctx,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+) -> ToolResult {
+    each_of(ids, |id| send_one(id, text, ctx, tasks, children))
 }
 
 /// **TUI 用的入口**：`/task send <id> <text>`。
@@ -536,7 +568,7 @@ async fn wait_next_reply(id: &str, dir: &Path, deadline: Option<Instant>, secs: 
     }
 }
 
-/// **`wait` 不给 id**：等**任意一条**到下一步（结束 / 常驻 agent 答了一轮），返回那一条。
+/// **`wait` 不给 ids**：等**任意一条**到下一步（结束 / 常驻 agent 答了一轮），返回那一条。
 ///
 /// 为什么需要它：`spawn` 满了会排队，而池子满了之后调用方要做的就是“收一条、放一条”；
 /// 串行 `wait <id>` 会让**最慢的那条决定节奏**（快的几条白等），按波 spawn 又会浪费槽位。
@@ -597,7 +629,10 @@ fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> Too
     ToolOutput::text(format!("{body}{note}\n\n{}", pool_line(tasks, children)))
 }
 
-pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+/// `cancel`：**温和**地打断**一个** agent 的当前回合（SIGINT，进程不退）；排队中的 = 出队。
+///
+/// 多目标见 [`cancel_many`]。
+fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let live = {
         let map = tasks.map.lock_ok();
         map.get(id)
@@ -636,11 +671,17 @@ pub(crate) fn cancel(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResul
     )))
 }
 
-/// **TUI 用的入口**：`/task cancel <id>`。返回给人看的一句话。
+/// `cancel` 的**多目标**入口（工具层）：逐个打断，每条一行回执。
+///
+/// 一条不存在不该让其它几条停手（点名了就都试一遍），所以照做，只是整体算 `Failed`。
+pub(crate) fn cancel_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    each_of(ids, |id| cancel_one(id, tasks, children))
+}
+
 /// **结束**一个 agent（SIGKILL）：进程不在了，槽位释放、`time` 定住。
 ///
-/// 与 [`cancel`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
-pub(crate) fn exit(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+/// 与 [`cancel_one`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
+fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let live = {
         let map = tasks.map.lock_ok();
         map.get(id)
@@ -676,6 +717,11 @@ pub(crate) fn exit(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult 
         "{id} 已结束（SIGKILL，pid {}，从磁盘恢复）",
         f.pid
     )))
+}
+
+/// `exit` 的**多目标**入口（工具层）：逐个收摊，每条一行回执（同 [`cancel_many`] 的口径）。
+pub(crate) fn exit_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    each_of(ids, |id| exit_one(id, tasks, children))
 }
 
 pub(crate) fn render(id: &str, state: &State) -> ToolOutput {

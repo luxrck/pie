@@ -14,7 +14,7 @@
 > **`mail` 已并入 `task send`（2026-12-08）**：两者原本各自实现寻址（`mail` 还不认识 `lead`
 > 与兄弟，`task send` 又只认自己管辖的 task），投递却是同一份 `inbox::deliver_to_file`。
 > 现在寻址与投递各只有一份（`inbox::resolve` / `inbox::send`），工具面少一个：
-> `task send id=<task id | lead | 兄弟名 | 会话 id | 路径>`。
+> `task send ids=[<task id | lead | 兄弟名 | 会话 id | 路径>] text=…`。
 
 **为什么不做「聊天室」**：广播 = 每个 agent 的上下文都塞进所有人的话 → token 翻几倍，
 而且 agent 之间互相模仿会让产出**趋同**（合成数据最怕这个）。共享信息用“事实 + 按需读”，
@@ -139,10 +139,10 @@ pie 不替你存“读到哪了”，因为那属于调度层的账（一个 age
 | `spawn` | `pie <text> -s <dir> --mode json`（任务描述是**位置参数**），**立刻返回 id**（不阻塞回合）。池子满了就**排队** |
 | `list` | 手上所有 task：第一行是池子（`在跑/上限 · 排队 · 共几条`），下面 `id / state / time / src / what` |
 | `status` | **现在什么样**（不阻塞）：state / 耗时 / mode / 任务 / 进度；已结束则附最终答复 + usage |
-| `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；**排队中的拒收** |
+| `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；`ids` 多个 = **每个都递一份** |
 | `wait` | **等下一步**：`once` = 等退出（返回答案 + usage）；`resident` = 等下一轮回答。目标只看 `ids`（空 = 手上任意一条）；多个目标默认“谁先到位先说谁”，`all: true` 则等全部 |
-| `cancel` | **打断当前回合**（SIGINT）：进程不退，可继续 `send`；**排队中的 = 出队** |
-| `exit` | **结束进程**（SIGKILL）；排队中的 = 出队 |
+| `cancel` | **打断当前回合**（SIGINT）：进程不退，可继续 `send`；**排队中的 = 出队**。`ids` 多个 = 逐个打断 |
+| `exit` | **结束进程**（SIGKILL）；排队中的 = 出队。`ids` 多个 = 逐个收摊 |
 
 `action` 在 schema 里是**枚举**（六个值之一），`mode` 也是（`once` / `resident`）—— 拼错在参数
 校验阶段就被拒，不再等运行时。
@@ -313,8 +313,8 @@ _max_workers = 2
   `.running` 的**租约锁**（子进程持独占锁到退出，内核保证 SIGKILL 也释放）。
   → **判活只看锁，不看 pid**（pid 会被系统复用；`cancel` / `exit` 前必须先确认锁在，否则可能误杀）；
   → `wait` 的结果也从 `session.jsonl` 的最后一条 assistant 读回来，不依赖父的管道；
-- **递话**：`task send id=<id> text=…`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
-  `task send id=<lead|兄弟|会话 id|路径>` 走的是同一份底层（`inbox::send`）。
+- **递话**：`task send ids=["<id>"] text=…`（写它的 `inbox.jsonl` → 子进程的 `drain_inbox_file`）；
+  `task send ids=[<lead|兄弟|会话 id|路径>]` 走的是同一份底层（`inbox::send`）。
 - **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
 - ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
@@ -326,7 +326,7 @@ _max_workers = 2
   - **主动**（结构化）：子 agent 自己 `board put key="status.<自己的 id>" value='{…}' tags=["status"]`，
     监控面板用 `board list prefix="status."` 收。这要求 spawn 时把 `board` 放进 `--tools`，
     并在 prompt 里约定什么时候写（pie 不猜）。
-  - ⚠ 子 agent 也可以用 `task send id=lead` 主动汇报，但**父正在 `wait` 时回合被占**，
+  - ⚠ 子 agent 也可以用 `task send ids=["lead"]` 主动汇报，但**父正在 `wait` 时回合被占**，
     消息要等它下一个回合边界才生效 —— 所以“父看进度”首选 `status` / 黑板。
 
 ### 5.3 TUI 里的 `/task`：代码表 + **模型渲染**

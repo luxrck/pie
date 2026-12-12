@@ -263,8 +263,8 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     Ok(format!(
         "{id} queued（第 {pos} 位；池子上限 {max}，现在有位置空出来就自动起）\n\
          排队项只活在本进程里：父进程重启后不会自己起来（也没花过 token）；\
-         看队列 `task list`；不想等就 `task cancel id={id}`；\
-         起来后 `task wait`（不给 id = 等任意一条先到下一步）就能收到它"
+         看队列 `task list`；不想等就 `task cancel ids=[\"{id}\"]`；\
+         起来后 `task wait`（不给 ids = 等任意一条先到下一步）就能收到它"
     ))
 }
 
