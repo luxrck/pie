@@ -321,7 +321,10 @@ world extension { import host; export events; }      // ← 常驻实例收事�
 
 interface events {
     record tool-call { id: string, name: string, args: string }
-    on-tool-call: func(call: tool-call) -> option<string>;   // none = 通过，some(理由) = 否决
+    record event     { kind: string, data: string }             // kind = 事件名，data = 线上 JSON
+    subscribe: func() -> list<string>;                           // 自报要收哪些事件名
+    on-event:  func(ev: event);                                  // 观察（无返回值）
+    on-tool-call: func(call: tool-call) -> option<string>;       // none = 通过，some(理由) = 否决
 }
 ```
 
@@ -329,10 +332,21 @@ interface events {
   `pie:ext/events` 的那几个 —— 导出 `manifest` 的是工具，归 `main` 装注册表），
   实例化后 `session.on("tool_call", …)` 挂上总线；实例和订阅凭据一起存进 `SessionState` 的槽
   （同生共死）。**没有 `session_id` 路由表**：会话级实例自己就带着本会话的 `Ctx`。
-- **可否决**：回 `some(理由)` → `aturn` 把它落成 `[策略拒绝] 理由`（那次调用不执行，历史仍合法）。
-  **fail-open**：guest trap / 报错 → 放行 + 一条告警（拦不住不能把回合卡死）。
+- **订阅名单由 guest 自报（`subscribe()`）**：宿主初始化时问一次，**只挂它报过的名字** ——
+  名单外的名字一个字节都不会跨进 wasm（`content_delta` / `reasoning_delta` 两个增量尤其贵）；
+  名字先过 `event::wanted_names`（剔掉词表外的 + 一条告警、去重、保序）。空的 = 只要否决通道。
+  报了 `tool_call` 会**额外**再收一份观察副本（否决仍走 `on-tool-call`，两条不打架）。
+- **`on-event(kind, data)` 只观察、不改流程**：`data` 就是绑定 / 宿主协议那份线上 JSON
+  （`event::to_wire` 生成），所以 guest 看到的就是 Python 里 `ev["arguments"]["command"]` 那份东西。
+  fail-open：trap / 报错 → 一条告警，事件照常往下传。
+- **可否决（只 `tool_call`）**：回 `some(理由)` → `aturn` 把它落成 `[策略拒绝] 理由`（那次调用不执行，
+  历史仍合法）。**fail-open**：guest trap / 报错 → 放行 + 一条告警（拦不住不能把回合卡死）。
 - **`ui.notify(level, msg)`**：进宿主日志通道 → TUI 的消息流 Notice / CLI 的 stderr。
   （`ui.status` / `progress` / `push-tab-content` 还要改 TUI，见 §6，未做。）
+
+⚠ **`events` 接口加 `subscribe` / `on-event` 是破坏性变更**（2026-12-13）：WIT 是静态契约，
+旧扩展（只实现 `on-tool-call` / `on-key`）会**实例化失败**，得用新 WIT 重编。「新函数可选」
+只能在 WIT 层做（`option<…>` 不能用在导出上），所以没做兼容层。
 
 ⚠ **`Store::new` 之后 deadline 是 0**：心跳每加一次 epoch 就超，于是**实例化当场 trap
 「interrupt」**（第一次写扩展时撞的）。所以每次进 guest 之前都要重装 —— `wasm.rs::arm()`。
@@ -676,7 +690,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 | 3 | Registry 瘦身 —— **3b 已被实际路线吸收**：`pyplugin` / `shplugin` 整个删掉之后，`extensions` / `actions` 两张旁表**已经不存在了**；替代品是「扩展实例按会话持有」（`Session::attach_wasm_extensions` + `SessionState` 槽），不需要 `Provider` trait | ✅ 全绿 |
 | 4 | wasm 执行器 —— **拆三步**：<br>4a ✅ engine 共享 + `Component` 按 mtime 缓存 + epoch 心跳与 deadline + 一次调用一个 `Store`<br>4b-1 ✅ **WASI 挂上** + `bindgen!` + `StoreData` 投影 + 沙箱面（stdout/stderr 丢弃、无 env、无网、cwd 只读预开）<br>4b-2 ✅ `sleep`（sync、有界、取消提前返回）—— async ABI **故意不用**（§5.1.1）<br>4b-3 ✅ `call-tool`（`Ctx.tools` + `Ctx.depth` + `MAX_TOOL_DEPTH=4` + 拒自调用） | ✅ 冒烟 3 条全绿；死循环 guest 被 epoch 打死、不卡主进程 |
 | 5 | ✅ WIT v1 的 **tool facet** 跑通（9 个 host import + `run`） | ✅ 冒烟：真 guest 读到会话投射 / 调 `sleep` / 嵌套 `read` / 交回 `state` |
-| 6 | ✅ **v1 的 UI 面全齐**：`events` facet（`on-tool-call` 否决 + `on-key` 含护栏）+ `notify` / `status` / `progress` / `tab_panel` | ✅ 冒烟：扩展否决 `rm`、`ctrl+t` 被消费；`status`/`progress`/`tab` 到达 sink |
+| 6 | ✅ **v1 的 UI 面全齐**：`events` facet（`on-tool-call` 否决 + `on-key` 含护栏 + 2026-12-13 的 `subscribe()` / `on-event`）+ `notify` / `status` / `progress` / `tab_panel` | ✅ 冒烟：扩展否决 `rm`、`ctrl+t` 被消费；`status`/`progress`/`tab` 到达 sink |
 | 7 | ✅ 删 `pyplugin` / `shplugin`（宿主传输只留 repl 那一半，已搬进 `src/repl/`） | ✅ 全绿 |
 | 8 | ✅ `tab_panel`（`ui.tab-*` + `/tab` + `Esc`；`Tab` 枚举没动，用 `active_ext` 叠加） | ✅ App 单测 2 条 + 冒烟 1 条 |
 | 9 | ✅ `ui.select` / `confirm` / `input`（= 早期口头说的 `ask_user`）：`src/ui.rs` 的 `Ask` + `App` 的模态队列 + epoch 记账（§5.1.2 / §6.5） | ✅ App 单测 4 条（选择 / 排队 / `Esc` 只取消当前 / `Ctrl+C` 清全部 / `secret` 掩码）+ 冒烟 1 条（三种对话框的回执都到 guest）+ 1 条（等用户不烧预算） |

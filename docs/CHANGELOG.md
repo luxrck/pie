@@ -2,6 +2,37 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（wasm 扩展能订阅事件了：`subscribe()` + `on-event`）
+
+`events` facet 之前只能收 `tool_call`（硬编码）—— `cwd_changed` / `model_changed` / `compacted`
+这些会话事件插件一个都看不到。现在名单由 guest 自报：
+
+```wit
+interface events {
+    record event { kind: string, data: string }    // data = 线上 JSON（与绑定同一个 dict）
+    subscribe: func() -> list<string>;             // 空 = 只要否决通道
+    on-event:  func(ev: event);                    // 只观察，没有返回値
+    on-tool-call: func(call: tool-call) -> option<string>;
+}
+```
+
+**为什么 `data` 是 JSON 而不是 WIT variant**：13 个事件写成 variant 就是在 WIT 里手抄
+一遍词表，跟 `event.rs` 必漂；JSON 直接走 `event::to_wire`（Python 绑定 / 宿主协议同一份），
+同时免费拿到“加事件不改 WIT”。
+
+**为什么 `on-event` 没有返回值**：可否决的只有 `tool_call`，而它在关键路径上、需要回话 ——
+那条继续走 `on-tool-call`。两条通道不打架（报了 `tool_call` 的扩展会额外收到一份观察副本）。
+
+**为什么名单要自报**：两个增量事件（`content_delta` / `reasoning_delta`）一条回答几百上千帧 ——
+“什么都发”会把 wasm 调用变成热路径（每次跳 guest + 序列化）。宿主只挂报过的名字，名单先过
+`event::wanted_names`（剔掉词表外的 + 告警、去重、保序）。
+
+⚠ **破坏性**：WIT 是静态契约，旧扩展（只实现 `on-tool-call` / `on-key`）现在实例化失败，
+得用新 WIT 重编 —— 仓里唯一的 `extension` 世界产物就是测试用的手工 guest，影响面仅此。
+
+验收：674 lib（+1：`wanted_names` 的过滤/去重/保序）、684（`--features wasm`）；
+端到端得手工编 guest（`PIE_WASM_EXT=…` 那套，与以前一样不设就跳过）。
+
 ## 2026-12-13（接上 `cwd_changed`：`/cd` 与 `set_cwd` 都发）
 
 `SessionEvent::CwdChanged` 之前只有词表项、没有生产点（删 `start` 之后它成了最后一个死名字）。

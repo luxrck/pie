@@ -844,6 +844,47 @@ impl LoadedExtension {
             }
         }
     }
+
+    /// 这个扩展要收哪些事件名（guest 自报；自报失败 = 空名单，只要否决通道）。
+    ///
+    /// 名单先过一遍词表（[`crate::event::wanted_names`]）：报了不存在的名字只告警 + 剔掉。
+    pub fn subscribe(&self) -> Vec<String> {
+        let mut store = self.store.lock_ok();
+        arm(&mut store, EXT_EVENT_LIMIT);
+        match self.instance.pie_ext_events().call_subscribe(&mut *store) {
+            Ok(names) => crate::event::wanted_names(names),
+            Err(e) => {
+                crate::notice::warn(format!(
+                    "[wasm:{}] subscribe 失败（只保留 tool_call 否决）：{e}",
+                    self.name
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// 观察一个事件：**线上 JSON** 原样递给 guest（与绑定 / 宿主协议同一份形状）。
+    ///
+    /// fail-open：trap / 报错 → 一条告警，事件照常继续往下传（观察者坏了不能带崩回合）。
+    /// 没有返回值：否决走 [`Self::on_tool_call`]（那条在关键路径上、要回话）。
+    pub fn on_event(&self, event: &crate::event::Event) {
+        let Ok(value) = crate::event::to_wire(event) else {
+            return;
+        };
+        let ev = bindings_ext::exports::pie::ext::events::Event {
+            kind: event.name().to_string(),
+            data: value.to_string(),
+        };
+        let mut store = self.store.lock_ok();
+        arm(&mut store, EXT_EVENT_LIMIT);
+        if let Err(e) = self
+            .instance
+            .pie_ext_events()
+            .call_on_event(&mut *store, &ev)
+        {
+            crate::notice::warn(format!("[wasm:{}] on-event 失败（忽略）：{e}", self.name));
+        }
+    }
 }
 
 /// 一个会话装载的**全部**扩展（串上订阅凭据一起活：`Subscription` 一 drop 就退订）。

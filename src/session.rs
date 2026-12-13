@@ -3723,6 +3723,15 @@ impl Session {
                             None => Ok(()),
                         }
                     }));
+                    // 观察通道：名字由 guest 自报（`subscribe()`）——**只挂它报过的**，
+                    // 名单外的名字一个字节都不会跨进 wasm（两个增量事件尤其贵）。
+                    for kind in loaded.subscribe() {
+                        let for_ev = std::sync::Arc::clone(&loaded);
+                        subs.push(bus.on(&kind, move |event| {
+                            for_ev.on_event(event);
+                            Ok(())
+                        }));
+                    }
                     instances.push(loaded);
                 }
                 crate::wasm::WasmExtensions { instances, subs }

@@ -145,6 +145,14 @@ interface events {
         args: string,
     }
 
+    /// **观察**用的事件信封。
+    record event {
+        /// 事件名（`turn_start` / `tool_result` / `cwd_changed` …，与 Python 绑定同一份词表）。
+        kind: string,
+        /// 线上 JSON 形状（与绑定的 dict 同形，宿主侧由 `event::to_wire` 生成）。
+        data: string,
+    }
+
     /// 一次按键（只给「可能是快捷键」的：带 ctrl/alt 的组合、F 键；普通打字不喂）。
     record key {
         /// crossterm 风格的名字：`char:a` / `enter` / `esc` / `f5` / `up` …
@@ -153,6 +161,17 @@ interface events {
         alt: bool,
         shift: bool,
     }
+
+    /// 组件自报要收哪些事件名（空 = 只要 `on-tool-call` 那条否决通道）。
+    ///
+    /// 宿主**只发报过的**：名单外的名字一个字节都不跨进 wasm（两个增量事件尤其贵）。
+    /// 不在词表里的名字 → 一条告警 + 忽略。报了 `tool_call` = 额外再收一份**观察**副本
+    ///（否决仍走 `on-tool-call`）。
+    subscribe: func() -> list<string>;
+
+    /// 观察一个事件（**只观察、不改流程**）。
+    /// 可否决走 `on-tool-call`：那条在关键路径上、有回话；这条没有返回値。
+    on-event: func(ev: event);
 
     /// 可否决的工具调用。
     on-tool-call: func(call: tool-call) -> option<string>;

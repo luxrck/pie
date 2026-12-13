@@ -374,6 +374,25 @@ impl Event {
     }
 }
 
+/// 把「外部报上来的事件名」收敛成宿主认的那几个：**去重、保序、剔掉词表外的**（带一条告警）。
+///
+/// 谁用：wasm 扩展的 `subscribe()` 自报名单 —— 报了不存在的名字不该静默变成「永远收不到」。
+pub fn wanted_names(reported: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in reported {
+        if !Event::NAMES.contains(&name.as_str()) {
+            crate::notice::warn(format!(
+                "订阅名单里有不存在的事件名：{name}（已忽略；可用的是 Event::NAMES）"
+            ));
+            continue;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// 事件的**线上形状**——唯一出口。
 ///
 /// serde 给规范形状（`#[serde(tag = "type", rename_all = "snake_case")]`），这里只补一处
@@ -652,6 +671,25 @@ mod tests {
             input: "again".into(),
         }));
         assert_eq!(got.lock().unwrap().len(), 3, "{:?}", got.lock().unwrap());
+    }
+
+    /// 外部报上来的名字先过词表：**剔掉不存在的、去重、保序**。
+    ///
+    /// 谁用：wasm 扩展的 `subscribe()` 自报名单（`LoadedExtension::subscribe`）——
+    /// 报了拼错的名字不该静默变成“永远收不到”（跟 `Event::on` 的告警同一个口径）。
+    #[test]
+    fn reported_names_are_filtered_against_the_vocabulary() {
+        let got = super::wanted_names(vec![
+            "cwd_changed".to_string(),
+            "nope".to_string(),
+            "cwd_changed".to_string(),
+            "turn_done".to_string(),
+        ]);
+        assert_eq!(got, ["cwd_changed", "turn_done"]);
+        assert!(
+            super::wanted_names(Vec::new()).is_empty(),
+            "空名单 = 只要否决通道"
+        );
     }
 
     /// 会话事件的**线上形状**（绑定的 dict 键名就靠它 —— `#[serde(tag = "type")]` 那一套）。
