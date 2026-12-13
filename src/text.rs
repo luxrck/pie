@@ -171,6 +171,20 @@ mod tests {
         assert_eq!(sanitize("x\u{85}y"), "xy", "C1（NEL）也是控制字符");
     }
 
+    /// 真实形状：`git diff --color=always` 的几行（粗体头 + 青色 `@@` + 绿色 `+`）。
+    ///
+    /// ⚠ 行首那个 `+` 是**内容**（不是 ANSI），必须留着 —— 模型靠它分增减。
+    #[test]
+    fn real_git_diff_color_output_becomes_plain_text() {
+        let raw = "\u{1b}[1mdiff --git a/x b/x\u{1b}[m\n\
+                   \u{1b}[36m@@ -1,2 +1,3 @@\u{1b}[m\n\
+                   \u{1b}[32m+\u{1b}[m\u{1b}[32m新增\u{1b}[m\n";
+        assert_eq!(
+            sanitize(raw),
+            "diff --git a/x b/x\n@@ -1,2 +1,3 @@\n+新增\n"
+        );
+    }
+
     /// 幂等：已经干净的东西过第二遍不该再变（`to_api` 每次请求都跑一遍，历史会反复过它）。
     #[test]
     fn sanitizing_is_idempotent() {
