@@ -297,6 +297,15 @@ impl PySession {
         Ok(())
     }
 
+    /// 换这条会话的工作目录（工具目录 + 提示词最深一层）；**不搬家**（会话目录不动）。
+    ///
+    /// 目录真变了会广播 ``cwd_changed``（``{"type": "cwd_changed", "to": …}``）——
+    /// 与 CLI 的 ``/cd`` 不一样：这里**会重拼提示词**（``Pie.cwd`` 同一个口径）。
+    fn cwd(&self, path: &str) -> PyResult<()> {
+        self.lock()?.set_cwd(Path::new(path));
+        Ok(())
+    }
+
     /// 追加一条 **assistant** 消息（纯文本、无工具调用）——给嵌入方补历史用。
     ///
     /// 例：模型这一轮什么都没改，就在历史里补一条 assistant 再跑一个 `aturn`（user 提醒），

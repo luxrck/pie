@@ -337,6 +337,24 @@ def test_stream_timeout_resets_on_every_delta(env):
     assert time.time() - started > cfg.timeout_seconds, "这个用例要真的比 timeout 慢才有意义"
 
 
+def test_cwd_broadcasts_cwd_changed(env, tmp_path):
+    """`Session.cwd()` 真换目录时广播 `cwd_changed`：`to` 是规范化后的目录，不变则不发。"""
+    cfg, llm, tools, _ = env
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    got: list[dict] = []
+    sub = session.on("cwd_changed", got.append)
+
+    target = tmp_path / "proj"
+    target.mkdir()
+    session.cwd(str(target))
+    assert [e["type"] for e in got] == ["cwd_changed"]
+    assert got[0]["to"] == str(target.resolve())
+
+    session.cwd(str(target))
+    assert len(got) == 1, "同一个目录不重复发"
+    assert sub is not None  # 留着凭据：丢掉就退订
+
+
 def test_turn_runs_tool_and_streams_events(env):
     cfg, llm, tools, server = env
     session = pie.Session.ephemeral(cfg, llm, tools)

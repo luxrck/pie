@@ -959,12 +959,20 @@ impl Session {
     /// 所以这里只做两件事：`config.cwd = dir`（工具目录 + 提示词最深一层）+ 重拼提示词。
     /// 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
     ///
+    /// 目录**真变了**就广播 [`SessionEvent::CwdChanged`]（与 `/cd` 那条 [`Session::adopt_process_cwd`]
+    /// 同一个事件）：发在重拼之后，监听者看到的是新目录，不是半截状态。
+    ///
     /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
     pub fn set_cwd(&mut self, dir: &Path) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        self.config.cwd = Some(dir);
+        let changed = self.config.cwd.as_deref() != Some(dir.as_path());
+        self.config.cwd = Some(dir.clone());
         if !self.system.prompt.is_verbatim() {
             self.sync_system(SystemSync::Full);
+        }
+        if changed {
+            self.bus
+                .send(Event::Session(SessionEvent::CwdChanged { to: dir }));
         }
     }
 
@@ -985,7 +993,22 @@ impl Session {
     /// 空 `PathBuf` 会被当成“没给目录”，`"."` 至少还是“当前目录”。
     pub fn adopt_process_cwd(&mut self) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        self.config.cwd = Some(cwd.canonicalize().unwrap_or(cwd));
+        self.adopt_cwd(&cwd);
+    }
+
+    /// `adopt_process_cwd` 的落地体（进程 cwd 只是它的一个来源）：只换 cwd、不重拼提示词，
+    /// 真变了就广播 `CwdChanged`。
+    ///
+    /// 拆出来只为一件事：让测试能不透 `std::env::set_current_dir`（那是**进程全局**状态，
+    /// 会跟其他并行用例抢 cwd）。
+    fn adopt_cwd(&mut self, dir: &Path) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let changed = self.config.cwd.as_deref() != Some(dir.as_path());
+        self.config.cwd = Some(dir.clone());
+        if changed {
+            self.bus
+                .send(Event::Session(SessionEvent::CwdChanged { to: dir }));
+        }
     }
 
     /// 当前 system prompt 的**整份**落盘快照（只在 `rebuild_journal` 压实重建时用：
@@ -4167,6 +4190,7 @@ mod tests {
     use super::*;
     use crate::llm::{FunctionCall, Usage};
     use crate::sync::LockExt;
+    use std::sync::{Arc, Mutex};
 
     /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
     fn storage() -> config::Storage {
@@ -7336,6 +7360,70 @@ mod tests {
             .map(|m| m.content_text())
             .collect();
         assert_eq!(kept, ["hi", "ok"], "好的行要留下：{kept:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `set_cwd` 广播 `cwd_changed`：**发在 cwd 生效之后**，`to` 是 canonical 后的新目录；
+    /// 目录没变则不发（`set_cwd` 同一个地方不该刷出事件）。
+    #[test]
+    fn set_cwd_broadcasts_the_new_directory_once() {
+        let mut s = session();
+        let got: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let _sub = s.on("cwd_changed", {
+            let got = Arc::clone(&got);
+            move |e| {
+                if let Event::Session(SessionEvent::CwdChanged { to }) = e {
+                    got.lock().unwrap().push(to.clone());
+                }
+                Ok(())
+            }
+        });
+        let dir = tmp("cwd-event");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        s.set_cwd(&dir);
+        let canonical = dir.canonicalize().unwrap();
+        assert_eq!(
+            got.lock().unwrap().as_slice(),
+            std::slice::from_ref(&canonical)
+        );
+        assert_eq!(
+            s.effective_cwd(),
+            canonical,
+            "事件发在 cwd 生效之后（监听者读到的已经是新值）"
+        );
+
+        s.set_cwd(&dir);
+        assert_eq!(got.lock().unwrap().len(), 1, "没变就不该再发");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TUI 的 `/cd`（`adopt_cwd`）走**同一个事件**：`/cd` 不重拼提示词，但“换了目录”得说出去。
+    ///
+    /// ⚠ 测的是 `adopt_cwd`（不碰进程 cwd）：`adopt_process_cwd` 只多一行 `current_dir()`，
+    /// 而 `std::env::set_current_dir` 是**进程全局**的 —— 会让并行跑的其它用例随机变红。
+    #[test]
+    fn adopt_cwd_broadcasts_the_new_directory() {
+        let mut s = session();
+        let got: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let _sub = s.on("cwd_changed", {
+            let got = Arc::clone(&got);
+            move |e| {
+                if let Event::Session(SessionEvent::CwdChanged { to }) = e {
+                    got.lock().unwrap().push(to.clone());
+                }
+                Ok(())
+            }
+        });
+        let dir = tmp("cd-event");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        s.adopt_cwd(&dir);
+        assert_eq!(
+            got.lock().unwrap().as_slice(),
+            [dir.canonicalize().unwrap()]
+        );
+        assert_eq!(s.effective_cwd(), dir.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

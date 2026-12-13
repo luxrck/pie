@@ -276,8 +276,8 @@ impl CompactEvent {
 /// 与绑定那套（`content_delta` / `tool_call` …）同形。
 ///
 /// ⚠ 生产点现状：`aturn` 里发 `TurnStart` / `TurnDone` / `Compacted`；`Session::clear_window` 发
-/// `Cleared`；`Session::model` 发 `ModelChanged`；`Session` 的 `Drop` 发 `Close`。**还没接的**：
-/// `CwdChanged`（`/cd` 改的是进程工作目录，触发点在 TUI 那层）。
+/// `Cleared`；`Session::model` 发 `ModelChanged`；`Session::set_cwd` / `adopt_process_cwd` 发
+/// `CwdChanged`；`Session` 的 `Drop` 发 `Close`。**每一类都有生产点**（词表里没有死名字了）。
 ///
 /// 曾经的 `Start { id, resume }` 2026-12-13 删了：它描述的是「一次性边界」（会话构造完那一瞬），
 /// 而订阅最早发生在构造**返回之后** —— push 型事件对边界时刻天然无能为力（发了谁也接不到）。

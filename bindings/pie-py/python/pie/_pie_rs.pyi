@@ -47,17 +47,19 @@ class ReasoningDelta(TypedDict):
 
 class ToolCallEvent(TypedDict):
     type: Literal["tool_call"]
+    # 模型给的 `tool_calls[].id`：同一批里**同名工具**（两个 `bash`）靠它区分；空串 = 没有 id
+    id: str
     name: str
     arguments: dict[str, Any]
     arguments_raw: str
 
 class ToolResultEvent(TypedDict):
     type: Literal["tool_result"]
+    # 同上：配回**那一次**调用
+    id: str
     name: str
     text: str
     arguments: dict[str, Any]
-    # 工具产出的图像（本地文件路径）——模型看不到，只有界面用（现在只有 `repl` 给）
-    images: list[str]
     # 这次调用的结局：`"success"` / `"failed"` / `"cancelled"` / `{"timeout": {"secs": N}}`
     status: str | dict[str, Any]
 
@@ -411,6 +413,10 @@ class Session:
 
     def reasoning_effort(self, level: str) -> None:
         """改这份会话的思考深度（**不写配置文件**）。"""
+
+    def cwd(self, path: str) -> None:
+        """换工作目录（工具目录 + 提示词）；
+        真变了会广播 ``cwd_changed``。"""
 
     def cancel(self) -> bool:
         """取消正在跑的回合（= Rust `Session::cancel`）；返回是否确实发过信号。"""

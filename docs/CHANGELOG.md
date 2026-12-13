@@ -2,6 +2,29 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（接上 `cwd_changed`：`/cd` 与 `set_cwd` 都发）
+
+`SessionEvent::CwdChanged` 之前只有词表项、没有生产点（删 `start` 之后它成了最后一个死名字）。
+现在两个入口都发：
+
+- `Session::set_cwd`（`Pie::cwd` / 绑定的 `Session.cwd(path)`）—— **重拼提示词之后**发；
+- `Session::adopt_process_cwd`（TUI 的 `/cd`）—— 不重拼提示词，但“换了目录”照样要说出去。
+
+三个细节：
+
+- **发在 cwd 生效之后**：监听者（以及事后读 `effective_cwd()` 的人）看到的是新值，不是半截状态；
+- **`to` 是 canonical 之后的目录**：`/cd ..` 与 `/cd /abs` 不会给出两种形状的同一个目录；
+- **真变了才发**：同一个目录再来一次不刷事件（事件名就叫 changed）。
+
+绑定侧补了 `Session.cwd(path)`（之前 Python 根本没有换 cwd 的 API，事件在那边永远等不到）。
+顺带修掉 `.pyi` 里 `tool_call` / `tool_result` 缺 `id`、`tool_result` 多了不存在的 `images`
+—— 这条是 pytest 的存根对拍用例自己报出来的（`test_stub_event_shapes_match_the_real_events`）。
+
+验收：673 lib（+2：`set_cwd` / `adopt_cwd` 各一条）、65 pytest、14 集成全绿。
+
+> `adopt_process_cwd` 拆出了私有的 `adopt_cwd(dir)`：测试只测后者 —— `std::env::set_current_dir`
+> 是**进程全局**的，改了会让并行跑的其它用例随机变红（实测百了一回）。
+
 ## 2026-12-13（删掉 `start` 事件：一次性边界不该走事件）
 
 `SessionEvent::Start { id, resume }` 从诞生起就**零生产点**（只有定义、`name()` arm 和测试样本，
