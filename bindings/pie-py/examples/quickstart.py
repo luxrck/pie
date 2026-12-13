@@ -44,8 +44,9 @@ def chat_with_events() -> None:
     # new() 落盘；.ephemeral() 临时（服务 / notebook 用）；.load(path, …) / .resume(…) 续前话
     session = pie.Session.new(cfg, llm, tools)
 
-    def on_event(ev: pie.TurnEvent) -> None:
+    def on_event(ev: pie.Event) -> None:
         # ⚠ 回调里别碰同一个 session，否则抛 RuntimeError("session 正忙")；别的对象随便用。
+        # `ev.data` 是事件的那个 dict（本体）；`ev["type"]` 是同一份的读糖。
         kind = ev["type"]
         if kind == "content_delta":
             print(ev["text"], end="", flush=True)

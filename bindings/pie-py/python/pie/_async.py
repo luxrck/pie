@@ -33,7 +33,7 @@ class _Events:
     def __aiter__(self) -> "_Events":
         return self
 
-    async def __anext__(self) -> dict[str, Any]:
+    async def __anext__(self) -> Any:
         item = await self._queue.get()
         if item is _DONE:
             raise StopAsyncIteration

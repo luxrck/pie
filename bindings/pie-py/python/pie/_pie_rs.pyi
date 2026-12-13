@@ -163,7 +163,8 @@ SessionEvent = (
 """会话生命周期事件。"""
 
 PieEvent = TurnEvent | SessionEvent
-"""`on_event` / `session.events()` 收到的**统一信封**（回合 + 会话）。"""
+"""`ev.data` 的形状（回合 + 会话）：**回调收到的是 `Event` 对象**，这些 TypedDict 描述
+它的 `data`（与 JSONL 同形的那个 dict）。"""
 
 class Usage(TypedDict):
     """token 是**最近一次** provider 上报值（不求和），只有 `calls` 累计。"""
@@ -480,7 +481,7 @@ class Session:
     def turn(
         self,
         input: str | Sequence[Mapping[str, Any]],
-        on_event: Callable[[TurnEvent | SessionEvent], None] | None = ...,
+        on_event: Callable[[Event], None] | None = ...,
         max_steps: int | None = ...,
         stream: bool | None = ...,
         parallel_tools: bool | None = ...,
@@ -523,13 +524,13 @@ class Session:
         否则回退本地四档（`none` / `low` / `high` / `max`）。**只是候选**，不做校验。
         """
 
-    def events(self) -> AsyncIterator[TurnEvent | SessionEvent]:
+    def events(self) -> AsyncIterator[Event]:
         """本回合的事件流（按回合：先 `aturn` 再 `async for`）。"""
 
     def turn_future(
         self,
         input: str | Sequence[Mapping[str, Any]],
-        sink: Callable[[dict[str, Any] | None], None],
+        sink: Callable[[Event | None], None],
         max_steps: int | None = ...,
         stream: bool | None = ...,
         parallel_tools: bool | None = ...,

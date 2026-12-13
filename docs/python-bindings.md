@@ -13,6 +13,11 @@
 > ⚠ 另外：`Session.on` 现在是 **`on(kind, cb)`**（两参，`kind` = 事件名、`"*"` = 全部）；
 > `Session.aturn` 已不再收 `on_event` / `cancel`（事件走订阅、取消是会话级字段）。
 >
+> ⚠ **回调收到的现在是 `pie.Event`（2026-12-13）**，不是 dict：`ev.kind` / `ev.data`（dict 本体）/
+> `ev.set_data(...)`，外加 `ev["..."]` / `get` / `in` / `set(ev)` 读糖（老代码基本不改就能跑）。
+> `ev.data` 改了就生效（白名单：只有 `tool_call` 的 `name` / `arguments`）。下面描述 dict 形状的
+> 那些段落仍然有效 —— 它们现在描述的是 **`ev.data`** 的形状。
+>
 > 目标：把 `pie` 的 harness 能力以原生扩展的形式给 Python 程序调用。包名 `pie`（`import pie`）
 > ——它曾与**旧纯 Python 实现**（`python -m pie`，Textual TUI 那套）同名，但那个实现已于 2026-09-23
 > 删除（历史与差异见 [`python-legacy.md`](python-legacy.md)），本绑定就是它现在的对应物。
