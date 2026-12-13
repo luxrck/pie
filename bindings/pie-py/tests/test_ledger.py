@@ -15,13 +15,17 @@ def test_upsert_is_idempotent_and_last_wins(tmp_path) -> None:
     db.flush()
 
     assert len(db) == 2
-    assert db.get("s01")["title"] == "一（合并后）"
+    row = db.get("s01")
+    assert row is not None
+    assert row["title"] == "一（合并后）"
     assert [r["id"] for r in db] == ["s01", "s02"], "更新不挪位置"
 
     # 重开：同一份视图；文件是 append-only（三行）
     back = pie.Ledger(tmp_path / "scenes.jsonl", key="id")
     assert len(back) == 2
-    assert back.get("s01")["title"] == "一（合并后）"
+    row = back.get("s01")
+    assert row is not None
+    assert row["title"] == "一（合并后）"
     assert len((tmp_path / "scenes.jsonl").read_text().splitlines()) == 3
 
 
@@ -30,8 +34,11 @@ def test_provenance_and_tolerance(tmp_path) -> None:
     db = pie.Ledger(path, key="id")
     db.upsert({"id": "a"}, prov={"round": 3, "by": "main"})
     db.upsert({"id": "b", "_prov": {"by": "child"}}, prov={"round": 9})
-    assert db.get("a")["_prov"]["round"] == 3
-    assert db.get("b")["_prov"]["by"] == "child", "自己的 _prov 不覆盖"
+    a = db.get("a")
+    b = db.get("b")
+    assert a is not None and b is not None
+    assert a["_prov"]["round"] == 3
+    assert b["_prov"]["by"] == "child", "自己的 _prov 不覆盖"
 
     # 缺主键要吵；半截末行要能读
     try:

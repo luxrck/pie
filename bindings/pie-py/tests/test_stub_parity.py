@@ -175,7 +175,9 @@ def _scan_rust() -> dict[str, dict[str, bool]]:
             while j < len(lines) and not _IMPL_RE.match(lines[j]):
                 j += 1
             assert j < len(lines), f"`#[pymethods]` 后面没跟上 `impl <Type>`（第 {i + 1} 行）"
-            rust_ty = _IMPL_RE.match(lines[j]).group(1)
+            m = _IMPL_RE.match(lines[j])
+            assert m is not None
+            rust_ty = m.group(1)
             # 块尾：rustfmt 保证顶层收尾的 `}` 在第 0 列（嵌套的都有缩进）
             k = j + 1
             while k < len(lines) and lines[k].rstrip() != "}":

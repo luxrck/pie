@@ -436,13 +436,17 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
   一条不联网。`PIE_HOME` 指到 tmp 目录 → 不碰真实 `~/.pie`（`ephemeral` 不落盘另有断言）。
 - `.gitignore` 加了 `pie/bindings/*/target/`（这个 crate 有自己的 target/）。
 - 绑定侧 dev 环境：`bindings/pie-py/.venv`（maturin + pytest）。
-- **类型检查：`uvx ty check python/pie examples`**（2026-12-13 起）。Astral 的 `ty`（Rust，极快，零安装 ——
-  `uvx` 直接拉），查绑定包（含手写的 `.pyi`）**和 `examples/`**，**不查 `tests/`**（那里的类型宽松，
-  一次报 43 条：fake server 的动态属性、故意的非法值、未判空 —— 要纳入得先逐条加注解/ignore）。
-  第一次跑就在存根里找到 9 条真问题（`Awaitable` 未导入、`Chat` 方法缺 `...` 导致隐式返回
-  `None`、`_tool.py` 里对 `Callable` 取 `__name__`），并在 `examples/` 抓到 6 条**真漂移**
-  （`pie.suspend_progress` 已删、`aturn` 不再收 `on_event=` / `cancel=`、`Session.resume` 不存在、
-  `append(aturn(...))` 少了 `await`）—— 那些示例用户照抄就会炸。
+- **类型检查：`uvx ty check .`**（2026-12-13 起，**整个绑定目录、含 tests**）。Astral 的 `ty`
+  （Rust，极快，零安装 —— `uvx` 直接拉）：包（含手写的 `.pyi`）、`examples/`、`tests/` 全查，**已归零**。
+  第一次跑就抓到三类真问题：
+  - 存根 9 条（`Awaitable` 未导入、`Chat` 方法缺 `...` 导致隐式返回 `None`、`_tool.py` 对
+    `Callable` 取 `__name__` —— 后者还是真 bug：`functools.partial` 没有该属性）；
+  - `examples/` 6 条**真漂移**（`pie.suspend_progress` 已删、`aturn` 不再收 `on_event=` / `cancel=`、
+    `Session.resume` 不存在、`append(aturn(...))` 少了 `await`）—— 用户照抄就会炸；
+  - `tests/` 43 条：fake server 的动态属性（收进 `_Server` 类）、回调注解还写着 `list[dict]`（应为
+    `list[pie.Event]`）、一个 `seen: list[tuple[int, int]]` 实际存了 3 元组（**真 bug**）、
+    故意的非法值（`response_format="xml"`）改用 `# ty: ignore[invalid-argument-type]`。
+
   ⚠ `ty` **没有** `stubtest` 等价物（只有 `check` / `server`）—— “`.pyi` 与方法名/签名与 Rust
   实现是否一致”仍靠 `tests/test_stub_parity.py`，以及（要更彻底时）`python -m mypy.stubtest pie`。
 

@@ -16,10 +16,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 import pie
+from typing import Any
 
 # ---------------------------------------------------------------- 假端点
 
@@ -50,10 +52,26 @@ def _tool_call_chunk(call_id: str, name: str, arguments: str, index: int = 0) ->
     }
 
 
+class _Server(ThreadingHTTPServer):
+    """带测试字段的假端点。字段在这里声明，类型检查认得出（以前是往实例上“临时挂”）。"""
+
+    requests: list[dict]
+    last_headers: dict[str, str]
+    delay: float
+    body_chunk_delay: float
+    reasoning: str | None
+    answer: str | None
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, *args):  # 别把访问日志打到 stderr
+    @property
+    def srv(self) -> "_Server":
+        """`self.server` 的静态类型是 `BaseServer`；测试里挂了一堆字段，这里收窄一下。"""
+        return cast("_Server", self.server)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002（基类就叫 format）
         pass
 
     def do_GET(self):  # noqa: N802（http.server 的命名）
@@ -92,20 +110,18 @@ class _Handler(BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
-        self.server.requests.append(request)  # type: ignore[attr-defined]
+        self.srv.requests.append(request)
         # 键统一小写（hyper 发出来的就是小写，`dict(self.headers)` 是原样大小写）
-        self.server.last_headers = {  # type: ignore[attr-defined]
-            k.lower(): v for k, v in self.headers.items()
-        }
+        self.srv.last_headers = {k.lower(): v for k, v in self.headers.items()}
 
-        if self.server.delay:  # type: ignore[attr-defined]
-            time.sleep(self.server.delay)  # type: ignore[attr-defined]
+        if self.srv.delay:
+            time.sleep(self.srv.delay)
 
         role_of_last = request["messages"][-1]["role"]
         if getattr(self.server, "answer", None) is not None:
             # `server.answer = "…"` → 不看历史，直接回这一句
             # （给 `pie.llm(...)` 这种「一次性问一句」的用例用）
-            text = self.server.answer
+            text = self.srv.answer
             tool_calls = None
             chunks = (
                 {"choices": [{"delta": {"content": text}}]},
@@ -171,7 +187,7 @@ class _Handler(BaseHTTPRequestHandler):
         # `server.reasoning = "…"` → 先推一段 reasoning 增量（deepseek 思考时会这样），再讲正文
         if getattr(self.server, "reasoning", None):
             chunks = (
-                {"choices": [{"delta": {"reasoning_content": self.server.reasoning}}]},  # type: ignore[attr-defined]
+                {"choices": [{"delta": {"reasoning_content": self.srv.reasoning}}]},
             ) + tuple(chunks)
 
         # 非流式（`turn(stream=False)`）→ 一次性 JSON；与上面的 SSE 路线同一份内容
@@ -222,12 +238,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def fake_llm():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    server.requests = []  # type: ignore[attr-defined]
-    server.delay = 0.0  # type: ignore[attr-defined]
-    server.body_chunk_delay = 0.0  # type: ignore[attr-defined]  # >0 = 分 5 块慢写 body
-    server.reasoning = None  # type: ignore[attr-defined]  # 置上就在正文前先推一段 reasoning 增量
-    server.answer = None  # type: ignore[attr-defined]  # 置上就不看历史、直接回这一句
+    server = _Server(("127.0.0.1", 0), _Handler)
+    server.requests = []
+    server.delay = 0.0
+    server.body_chunk_delay = 0.0  # >0 = 分 5 块慢写 body
+    server.reasoning = None  # 置上就在正文前先推一段 reasoning 增量
+    server.answer = None  # 置上就不看历史、直接回这一句
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -255,7 +271,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_llm):
 
 def test_config_defaults_and_repr_masks_key():
     cfg = pie.Config()
-    assert cfg.model and cfg.base_url and cfg.context_window > 0
+    assert cfg.model and cfg.base_url and (cfg.context_window or 0) > 0
     # ⚠ 核心 `Config::default()` 里压缩是**关着**的（`None`）：
     # 配置文件里没写 `[compaction]` 就完全不压，要压得显式打开。
     assert cfg.compaction is False
@@ -341,7 +357,7 @@ def test_cwd_broadcasts_cwd_changed(env, tmp_path):
     """`Session.cwd()` 真换目录时广播 `cwd_changed`：`to` 是规范化后的目录，不变则不发。"""
     cfg, llm, tools, _ = env
     session = pie.Session.ephemeral(cfg, llm, tools)
-    got: list[dict] = []
+    got: list[pie.Event] = []
     sub = session.on("cwd_changed", got.append)
 
     target = tmp_path / "proj"
@@ -433,7 +449,7 @@ def test_on_can_veto_a_tool_call(env):
     server.tool_arguments = '{"command": "rm -f /tmp/pie-veto-demo"}'
     session = pie.Session.ephemeral(cfg, llm, tools)
 
-    def no_rm(ev: dict) -> str | None:
+    def no_rm(ev: pie.Event) -> str | None:
         return "策略拒绝：检测到 rm" if "rm " in ev["arguments"]["command"] else None
 
     sub = session.on("tool_call", no_rm)
@@ -566,7 +582,7 @@ def test_request_carries_per_call_reasoning_effort_and_response_format(env):
 
     # 非法值当场报错（不用等模型 400）
     with pytest.raises(pie.PieError, match="response_format"):
-        session.turn("再来一次", response_format="xml")
+        session.turn("再来一次", response_format="xml")  # ty: ignore[invalid-argument-type]  # 故意的非法值
 
 
 def test_stop_from_another_thread_aborts_the_turn(env):
@@ -638,7 +654,7 @@ def test_on_subscribes_across_turns(env, tmp_path):
     cfg.config_file = str(tmp_path / "cfg.toml")  # 别写到用户真实的配置
     session = pie.Session.ephemeral(cfg, llm, tools)
 
-    seen: list[dict] = []
+    seen: list[pie.Event] = []
     sub = session.on("*", seen.append)
     assert sub.closed is False
 
@@ -965,7 +981,7 @@ def test_stub_event_shapes_match_the_real_events(env):
     }
 
     cfg, llm, tools, _ = env
-    events: list[dict] = []
+    events: list[pie.Event] = []
     pie.Session.ephemeral(cfg, llm, tools).turn("打个招呼", on_event=events.append)
     assert events
     for ev in events:
@@ -1020,7 +1036,7 @@ def test_tool_schema_shape_is_stable():
     with pytest.raises(ValueError, match="不支持的参数类型注解"):
         pie.tool()(bad)
     with pytest.raises((TypeError, ValueError)):
-        pie.tool()(None)  # type: ignore[arg-type]  # 不是函数
+        pie.tool()(None)  # ty: ignore[invalid-argument-type]  # 不是函数
 
     # `parameters=` 按名字覆盖自动生成的结果（例：补 enum）
     def pick(mode: str) -> str:
@@ -1053,7 +1069,7 @@ def test_tool_schema_shape_is_stable():
 
     # async 现在**能**装饰（pyplugin 宿主有后台 loop，会跑协程）；**绑定跑不了** → 在
     # `register(...)` 那一步拦（见 test_register_validates_name_duplicate_and_async）
-    assert pie.tool(a).handler is a
+    assert pie.tool(cast("Any", a)).handler is a
 
 
 def test_register_python_tool_end_to_end(env):
@@ -1072,7 +1088,7 @@ def test_register_python_tool_end_to_end(env):
 
     server.tool_name = "fetch"
     server.tool_arguments = '{"url": "https://example.com", "retries": 2}'
-    events: list[dict] = []
+    events: list[pie.Event] = []
     answer = pie.Session.ephemeral(cfg, llm, tools).turn("抓一下", on_event=events.append)
 
     assert answer == "搞定了"
@@ -1093,7 +1109,7 @@ def test_python_tool_exception_is_textualized(env):
     tools.register(name="boom", description="炸一个", handler=boom)
     server.tool_name = "boom"
     server.tool_arguments = '{"x": "1"}'
-    events: list[dict] = []
+    events: list[pie.Event] = []
     answer = pie.Session.ephemeral(cfg, llm, tools).turn("炸一下", on_event=events.append)
 
     assert answer == "搞定了", "回合照常跑完"
@@ -1116,7 +1132,7 @@ def test_register_validates_name_duplicate_and_async(env):
     with pytest.raises(ValueError, match="async"):
         tools.register(name="a", handler=a)
     # 装饰器现在**收** async（pyplugin 宿主有后台 loop 能跑协程）；绑定跑不了 → 注册那一步拦
-    decorated = pie.tool(a)
+    decorated = pie.tool(cast("Any", a))
     with pytest.raises(ValueError, match="async"):
         tools.register(decorated)
 
@@ -1357,8 +1373,10 @@ def test_fanout_with_fork_and_gather_runs_a_real_turn_each(env, tmp_path):
         return await asyncio.gather(*(one(c, s) for c, s in zip(children, scenes)))
 
     assert asyncio.run(run()) == ["ok", "ok"]
+    parent_dir = p.session_dir()
+    assert parent_dir is not None
     for name in ("a", "b"):
-        child_dir = Path(p.session_dir()) / "children" / name
+        child_dir = Path(parent_dir) / "children" / name
         assert child_dir.is_dir(), f"子会话该落在 <父>/children/{name}：{child_dir}"
 
 
@@ -1417,7 +1435,7 @@ def test_llm_complete_returns_completion(env):
     async def as_json():
         return await pie.Pie(config=cfg).llm(
             [{"role": "user", "content": "再来一次"}],
-            pie.LlmOptions(response_format="json"),
+            pie.LlmOptions(response_format="json"),  # ty: ignore[invalid-argument-type]  # 故意的非法值
         )
 
     asyncio.run(as_json())
@@ -1425,7 +1443,7 @@ def test_llm_complete_returns_completion(env):
 
     # messages 形状不对要说人话
     with pytest.raises(TypeError):
-        asyncio.run(pie.Pie(config=cfg).llm(123))
+        asyncio.run(pie.Pie(config=cfg).llm(123))  # ty: ignore[invalid-argument-type]  # 故意的非法值
 
 
 def test_llm_options_are_per_call(env):
@@ -1592,7 +1610,7 @@ def test_session_thinking_levels_fall_back_to_four(env):
 def test_llm_options_rejects_unknown_response_format(env):
     """`LlmOptions(response_format=…)` 只收 `text` / `json_object`，别的当场报错。"""
     with pytest.raises(ValueError, match="response_format"):
-        pie.LlmOptions(response_format="xml")
+        pie.LlmOptions(response_format="xml")  # ty: ignore[invalid-argument-type]  # 故意的非法值
 
 
 def test_send_delivers_to_a_child_agent(env, tmp_path):
@@ -1608,7 +1626,9 @@ def test_send_delivers_to_a_child_agent(env, tmp_path):
     child = parent.fork("none")
     child.chat("先跑一轮")  # 先把子会话建出来（fork 会立刻建，这里只是让它有历史）
 
-    key = child.session_dir().rstrip("/").split("/")[-1]
+    child_dir = child.session_dir()
+    assert child_dir is not None
+    key = child_dir.rstrip("/").split("/")[-1]
 
     async def deliver():
         return await parent.send(key, "父说的话")
@@ -1715,7 +1735,9 @@ def test_fork_named_and_recv(env, tmp_path):
     server.answer = "收到"
     lead = pie.Pie(config=cfg).at(str(tmp_path / "ws")).tools(tools)
     writer = lead.fork(name="writer")
-    assert writer.session_dir().rstrip("/").split("/")[-1] == "writer"
+    writer_dir = writer.session_dir()
+    assert writer_dir is not None
+    assert writer_dir.rstrip("/").split("/")[-1] == "writer"
 
     # 名字是身份：重名明确报错（不悄悄覆盖）
     with pytest.raises(pie.PieError, match="已经有会话"):
@@ -1743,7 +1765,7 @@ def test_chat_then_accepts_an_async_callback(env, tmp_path):
     cfg, _, tools, server = env
     server.answer = "ok"
     p = pie.Pie(config=cfg).at(str(tmp_path / "main")).tools(tools)
-    seen: list[tuple[int, int]] = []
+    seen: list[tuple[int, int, int]] = []
 
     async def user_agent(index: int, stage_index: int, answer: str, messages):
         await asyncio.sleep(0)                       # 真的是异步
@@ -1841,6 +1863,10 @@ def test_fanout_is_the_callers_job(env, tmp_path: Path) -> None:
 
     assert asyncio.run(run()) == ["ok", "ok", "ok"]
     # `fork(name=)` 的身份就是目录名：`<父>/children/<name>/`
-    dirs = [Path(c.session_dir()) for c in children]
+    dirs = []
+    for c in children:
+        d = c.session_dir()
+        assert d is not None
+        dirs.append(Path(d))
     assert [d.name for d in dirs] == ["case-0", "case-1", "case-2"], dirs
     assert all(d.parent.name == "children" for d in dirs), dirs
