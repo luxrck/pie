@@ -33,7 +33,7 @@ def one_shot() -> None:
 
 # ---------------------------------------------------------------- 2. 会话 + 事件流
 
-def chat_with_events() -> None:
+async def chat_with_events() -> None:
     cfg = pie.Config.load()          # 读 ~/.pie/config.toml（文件不在 → 默认值）
     cfg.model = "deepseek-flash"     # 只改内存、不写盘；要留就 cfg.save()
     cfg.reasoning_effort = "high"
@@ -41,12 +41,15 @@ def chat_with_events() -> None:
     llm = pie.LlmClient(cfg)
     tools = pie.Registry.builtins(cfg)   # read / edit / writ / bash
 
-    # new() 落盘；.ephemeral() 临时（服务 / notebook 用）；.load(path, …) / .resume(…) 续前话
+    # new() 落盘；.ephemeral() 临时（服务 / notebook 用）；.load(path, …) 续前话
     session = pie.Session.new(cfg, llm, tools)
 
-    def on_event(ev: pie.Event) -> None:
-        # ⚠ 回调里别碰同一个 session，否则抛 RuntimeError("session 正忙")；别的对象随便用。
-        # `ev.data` 是事件的那个 dict（本体）；`ev["type"]` 是同一份的读糖。
+    # 事件流是**按回合**的：先 `create_task(aturn)`，再 `async for ev in session.events()`。
+    # （`aturn` 不再收 `on_event=` —— 那是 2026-10 之前的形状。）
+    task = asyncio.create_task(
+        session.aturn("看看当前目录，挑个文件读 10 行再总结")
+    )
+    async for ev in session.events():
         kind = ev["type"]
         if kind == "content_delta":
             print(ev["text"], end="", flush=True)
@@ -57,10 +60,10 @@ def chat_with_events() -> None:
         elif kind == "tool_result":
             print(f"← {ev['text'][:200]}…")                 # ⚠ text 不截断，要少显示自己切
 
-    answer = session.aturn("看看当前目录，挑个文件读 10 行再总结", on_event=on_event)
+    answer = await task
     print("\n[答复]", answer)
     print("[用量]\n" + session.usage_report())
-    session.save()                    # 落到 ~/.pie/sessions/chat-<时间戳>.jsonl
+    session.save()                    # 落到 ~/.pie/sessions/chat-<时间戳>/
 
 
 # ---------------------------------------------------------------- 3. 自定义 Python 工具
@@ -99,17 +102,16 @@ def cancellable() -> None:
     tools = pie.Registry.builtins(cfg)
     session = pie.Session.ephemeral(cfg, llm, tools)
 
-    token = pie.Cancel()
     result: list[str] = []
 
     def run() -> None:
-        # aturn 期间释放 GIL → 这个线程在等模型，主线程照样能动
-        result.append(session.aturn("写一篇一万字的长文", cancel=token))
+        # `turn` 是**同步阻塞**版（期间释放 GIL）—— 这个线程在等模型，主线程照样能动
+        result.append(session.turn("写一篇一万字的长文"))
 
     thread = threading.Thread(target=run)
     thread.start()
     time.sleep(2.0)
-    token.cancel()                    # 等价：session.stop()（从别处停住正在跑的回合）
+    session.stop()                    # 取消是**会话级**的（`stop()` / `cancel()` / `Esc`）
     thread.join()
     print("[cancelled]", result[0])   # 取消时返回的是 CANCEL_TEXT，不是半截答复
 
@@ -144,9 +146,14 @@ def history_and_resume() -> None:
     llm = pie.LlmClient(cfg)
     tools = pie.Registry.builtins(cfg)
 
-    # 续最近一次会话（等价 CLI 的 `pie -r`）；指定文件用 Session.load(path, …)
-    session = pie.Session.resume(cfg, llm, tools)
-    print("[resume]", session.aturn("接着上次说"))
+    # 续最近一次会话（等价 CLI 的 `pie -r`）
+    latest = pie.list_sessions(limit=1)
+    session = (
+        pie.Session.load(pie.session_dir(latest[0]["id"]), cfg, llm, tools)
+        if latest
+        else pie.Session.new(cfg, llm, tools)
+    )
+    print("[resume]", session.turn("接着上次说"))
     session.save()
 
     # 手动触发一次整窗口归档（自动压缩只做工具级 / 轮次级）
@@ -156,7 +163,7 @@ def history_and_resume() -> None:
 
 def main() -> None:
     one_shot()
-    chat_with_events()
+    asyncio.run(chat_with_events())
     with_python_tool()
     cancellable()
     asyncio.run(async_entry())

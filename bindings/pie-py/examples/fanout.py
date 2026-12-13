@@ -5,8 +5,7 @@
 
     children = [p.fork(mode="none", name=s["id"]) for s in items]     # 句柄（名字即身份）
     sem = asyncio.Semaphore(8)                                        # 并发窗口
-    with pie.suspend_progress():                                      # 别让每条子会话往 stderr 刷“✓ …”
-        out = await asyncio.gather(*[one(c, s) for c, s in zip(children, items)], return_exceptions=True)
+    out = await asyncio.gather(*[one(c, s) for c, s in zip(children, items)], return_exceptions=True)
 
 四段，从「只调模型」到「每条一个 agent + 断点续跑」：
 
@@ -104,9 +103,9 @@ async def label_and_write(path: str) -> None:
         async with sem:
             return await label(text)
 
-    # 每条都会往 stderr 写一行收尾（“✓ 3 step(s)”）→ 扇出期间挂起来，把屏幕留给上面的条
-    with pie.suspend_progress():
-        results = await asyncio.gather(*(one(t) for t in prompts), return_exceptions=True)
+    # 每条都会往 stderr 写一行收尾（“✓ 3 step(s)”）—— 扇出期间刷屏是扇出的代价（
+    # `pie.suspend_progress` 已于 2026-12-11 删除，进度行只能由前端自己控）。
+    results = await asyncio.gather(*(one(t) for t in prompts), return_exceptions=True)
     _newline()
 
     kept, failed, seen = [], 0, set()
@@ -146,10 +145,9 @@ async def agents_with_tools(p: pie.Pie, workdir: str) -> None:
                 tick()
 
     children = [f"dir-{i}" for i in range(len(targets))]
-    with pie.suspend_progress():
-        results = await asyncio.gather(
-            *(one(t, n) for t, n in zip(targets, children)), return_exceptions=True
-        )
+    results = await asyncio.gather(
+        *(one(t, n) for t, n in zip(targets, children)), return_exceptions=True
+    )
     _newline()
 
     out = os.path.join(workdir, "agents.jsonl")
