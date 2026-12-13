@@ -319,34 +319,52 @@ world tool      { import host; export manifest: func() -> string; export run: fu
 world tool      { import host; export manifest: func() -> string; export run: func(input: string) -> string; }
 world extension { import host; export events; }      // ← 常驻实例收事件
 
-interface events {
-    record tool-call { id: string, name: string, args: string }
-    record event     { kind: string, data: string }             // kind = 事件名，data = 线上 JSON
-    subscribe: func() -> list<string>;                           // 自报要收哪些事件名
-    on-event:  func(ev: event);                                  // 观察（无返回值）
-    on-tool-call: func(call: tool-call) -> option<string>;       // none = 通过，some(理由) = 否决
-}
+// host（import）：guest 能调宿主的
+event-kind: func() -> string;              // 当前事件名（只在 on-event 里有效）
+event-data: func() -> string;              // 当前事件的线上 JSON（与 Python 绑定同一份）
+event-set-data: func(data: string);        // 改写（白名单：tool_call 的 name / arguments）
+
+// events（export）：组件实现的
+subscribe: func() -> list<string>;         // 自报要收哪些事件名（空 = 什么也不收）
+on-event: func() -> option<string>;        // 读/改都用 host.event-*；some(理由) = 否决
+on-key: func(key: key) -> bool;
 ```
 
 - **每个会话一份常驻实例**：`Session::attach_wasm_extensions` 扫 `<root>/extensions/`（只看导出
   `pie:ext/events` 的那几个 —— 导出 `manifest` 的是工具，归 `main` 装注册表），
-  实例化后 `session.on("tool_call", …)` 挂上总线；实例和订阅凭据一起存进 `SessionState` 的槽
+  实例化后按 `subscribe()` 报的名字挂上总线；实例和订阅凭据一起存进 `SessionState` 的槽
   （同生共死）。**没有 `session_id` 路由表**：会话级实例自己就带着本会话的 `Ctx`。
 - **订阅名单由 guest 自报（`subscribe()`）**：宿主初始化时问一次，**只挂它报过的名字** ——
   名单外的名字一个字节都不会跨进 wasm（`content_delta` / `reasoning_delta` 两个增量尤其贵）；
-  名字先过 `event::wanted_names`（剔掉词表外的 + 一条告警、去重、保序）。空的 = 只要否决通道。
-  报了 `tool_call` 会**额外**再收一份观察副本（否决仍走 `on-tool-call`，两条不打架）。
-- **`on-event(kind, data)` 只观察、不改流程**：`data` 就是绑定 / 宿主协议那份线上 JSON
-  （`event::to_wire` 生成），所以 guest 看到的就是 Python 里 `ev["arguments"]["command"]` 那份东西。
-  fail-open：trap / 报错 → 一条告警，事件照常往下传。
-- **可否决（只 `tool_call`）**：回 `some(理由)` → `aturn` 把它落成 `[策略拒绝] 理由`（那次调用不执行，
-  历史仍合法）。**fail-open**：guest trap / 报错 → 放行 + 一条告警（拦不住不能把回合卡死）。
+  名字先过 `event::wanted_names`（剔掉词表外的 + 一条告警、去重、保序）。
+  ⚠ **想否决/改写 `tool_call` 就必须报它**（否决与观察是同一个回调）。
+- **一套词汇覆盖全部事件**：`event-kind` + `event-data`（JSON）+ `event-set-data`。加新事件、
+  给事件加字段都**不用再改 WIT** —— 这是当初选它而不要「每个事件一个 variant/verdict」的理由。
+- **改写 = 看起来就在那里改**（不是返回值）：
+
+  ```rust
+  fn on_event() -> Option<String> {
+      if host::event_kind() != "tool_call" { return None }
+      let mut v: serde_json::Value = serde_json::from_str(&host::event_data()).ok()?;
+      if v["arguments"]["command"] == "rm -rf /" {
+          v["arguments"]["command"] = "ls".into();
+          host::event_set_data(&v.to_string());     // ← 执行的就是改后的
+      }
+      None
+  }
+  ```
+
+  宿主侧走 `event::apply_rewrite` 的**白名单**：目前只放 `tool_call` 的 `name` / `arguments`
+  （换工具、改参数）；`id`、`message.role`、`turn_done` 等一律只读。改写会打一条 `notice::debug`
+  （「谁把什么改成了什么」，`PIE_LOG` 开了才看得到）。
+- **可否决（只 `tool_call`）**：`on-event` 回 `some(理由)` → `aturn` 落成 `[策略拒绝] 理由`（那次调用
+  不执行，历史仍合法）。**fail-open**：guest trap / 报错 → 放行 + 一条告警（拦不住不能把回合卡死）。
 - **`ui.notify(level, msg)`**：进宿主日志通道 → TUI 的消息流 Notice / CLI 的 stderr。
   （`ui.status` / `progress` / `push-tab-content` 还要改 TUI，见 §6，未做。）
 
-⚠ **`events` 接口加 `subscribe` / `on-event` 是破坏性变更**（2026-12-13）：WIT 是静态契约，
-旧扩展（只实现 `on-tool-call` / `on-key`）会**实例化失败**，得用新 WIT 重编。「新函数可选」
-只能在 WIT 层做（`option<…>` 不能用在导出上），所以没做兼容层。
+⚠ **`events` 接口两次破坏性变更（都在 2026-12-13）**：先加 `subscribe` / `on-event`，再把
+`on-tool-call` 换成「一套 `event-*` + `on-event`」。WIT 是静态契约，旧扩展会**实例化失败**，
+得用新 WIT 重编。（`option<…>` 不能用在导出上，所以「新函数可选」在 WIT 层做不到。）
 
 ⚠ **`Store::new` 之后 deadline 是 0**：心跳每加一次 epoch 就超，于是**实例化当场 trap
 「interrupt」**（第一次写扩展时撞的）。所以每次进 guest 之前都要重装 —— `wasm.rs::arm()`。

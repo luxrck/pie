@@ -425,7 +425,7 @@ impl PySession {
     /// ① 回调里**别阻塞**（会拖慢回合）；② 回调里**别碰同一个 Session**（回合正占着它）；
     /// ③ 回调抛异常**不会**传回调用方（`send` 无返回值），会打到 stderr——事件是旁路，不该带崩回合。
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PySubscription {
-        let sub = self.bus.on(kind, move |event: &Event| {
+        let sub = self.bus.on(kind, move |event: &mut Event| {
             // 监听者是「发事件方」调用的，所以得现取 GIL（回到 Python 才能调回调）。
             let outcome = Python::attach(|py| -> PyResult<Option<String>> {
                 let dict = event_to_py(py, event)?;
@@ -574,7 +574,7 @@ impl PySession {
         let sink_for_events = sink.clone_ref(py);
         let sink_end = sink;
         // 订阅本会话的事件（凭据随回合一起 drop）
-        let subscription = guard.on("*", move |event: &Event| {
+        let subscription = guard.on("*", move |event: &mut Event| {
             // 事件：只会「往 asyncio 队列里丢」，失败就当没发生（别把回合弄崩）
             let _ = Python::attach(|py| -> PyResult<()> {
                 let obj = event_to_py(py, event)?;
@@ -715,7 +715,7 @@ impl PySession {
         // 订阅本会话的事件：监听者只往 std channel 一丢（`std::sync::mpsc::Sender::send` 是同步的，
         // 不会阻塞回合）。⚠ 凭据交给下面那个任务持有 —— 回合一结束它就 drop → `tx` 随之 drop →
         // 调用线程那侧的 `rx.recv()` 才会断开（否则这里会一直挂着等事件）。
-        let subscription = guard.on("*", move |event: &Event| {
+        let subscription = guard.on("*", move |event: &mut Event| {
             let _ = tx.send(event.clone());
             Ok(()) // `turn(on_event=…)` 这一路只观察，不参与否决
         });

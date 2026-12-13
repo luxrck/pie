@@ -344,10 +344,12 @@
   key 由宿主加 `<扩展名>:` 前缀；TUI 状态栏按 key 拼在 cwd 后面（挤的时候先被截掉）。
   `ui:tab` 那段是 `[短名]`（**不截断** —— 2026-12-11 之前硬砍成 2 字符，看不出是哪个 agent；
   挤的时候由状态栏自己从尾部截）。tab 里**不自造 placeholder**（用主界面那一句）。
-  ⑪ **`events` facet**：`world extension`（`on-tool-call -> option<string>` 可否决 + `on-key`）
-  + **订阅名单 `subscribe() -> list<string>` / 观察 `on-event(kind, data)`**（2026-12-13：宿主只挂
-  guest 报过的名字，`data` = 线上 JSON；加这两个函数是**破坏性** WIT 变更，旧扩展得重编）
-  + `ui.notify`，每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
+  ⑪ **`events` facet**：`world extension` + **一套事件面**（`subscribe()` 自报名字、
+  `on-event()` 回调；**读**用 `host.event-kind` / `event-data`、**改**用 `host.event-set-data`）
+  —— 加新事件/加字段都不改 WIT（当初没选「每事件一个 variant」就是为了这个）；
+  否决就是 `on-event` 返回 `some(理由)`（只对 `tool_call` 有含义）；改写是 `event-set-data`
+  （白名单：`tool_call` 的 `name` / `arguments`）——**没有 verdict 枚举**。
+  每个会话一份常驻实例（`Session::attach_wasm_extensions` 扫 `<root>/extensions/*.wasm`，
   实例与订阅凭据住 `SessionState` 槽）。冒烟 3 条全绿（含扩展否决 `rm`）。
   ⚠ 坑：`Store::new` 后 deadline=0 → 实例化当场 trap「interrupt」；每次进 guest 前都要 `arm()`。
   ⑫ **`tab_panel`**（`ui.tab-open/push/focus/close`）：走 `src/ui.rs` 的结构化消息那一半（`install`），

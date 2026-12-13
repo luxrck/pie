@@ -372,11 +372,11 @@ impl App {
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
         let session_events = session.on("*", {
             let tx = tx.clone();
-            move |event: &crate::event::Event| {
+            move |event: &mut crate::event::Event| {
                 // **只转发回合事件**：会话生命周期（`TurnStart` / `Compacted` / `Cleared`）TUI 没有
                 // 消费者 —— 状态栏与消息流都靠 `TurnDone` + `Snapshot` 那条路。
                 // （以前这里还投一个 `UiEvent::Session`，收端只写了 `{}`，纯属空跑一趟。）
-                if let crate::event::Event::Turn(t) = event {
+                if let crate::event::Event::Turn(t) = &*event {
                     let _ = tx.send(UiEvent::Turn(t.clone()));
                 }
                 Ok(())

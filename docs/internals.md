@@ -299,6 +299,11 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   Rust 侧不会为没订的事件建 dict。**派发一律同步**（无后台队列）：发事件那条线程挨个调监听者，
   慢监听者拖的就是它；要异步自己在监听者里往 channel 一丢。（`cwd_changed` 由
   `Session::set_cwd` / `adopt_process_cwd` 发；目录没变不发。）
+  **监听者拿 `&mut Event`（按注册顺序链式）**：动作前的事件可以在里面**改写**，后面注册的看到的是
+  改过的值。白名单在 `event::apply_rewrite` —— 现在只放 `tool_call` 的 `name` / `arguments`
+  （换工具、改参数），其余只读。`aturn` 的 `tool_call` 流程是「先 ask（改写 + 否决）→ 用改后的参数
+  执行 → `ToolResult.arguments` 给**实际执行**那份 → 改写时打一条 `notice::debug`」。
+  ⚠ **Python 面不能改写**（回调拿到的是 dict 副本，改不回宿主）：只能观察 + 否决。
   ⚠ 曾经的 `Start{id, resume}` 删了（2026-12-13）：它描述的是「会话构造完那一瞬」这种
   **一次性边界**，而订阅最早也在构造返回之后 —— push 型事件对边界时刻无能为力。
   ⚠ `message`（一条完整消息组装好了）与 `close`（会话销毁，`Drop`）是后加的两个：前者与 `messages`

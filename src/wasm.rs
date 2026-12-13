@@ -202,6 +202,68 @@ impl bindings::pie::ext::host::Host for Ctx {
         let ask = crate::ui::Ask::input(self.name.clone(), prompt, secret).detail(placeholder);
         self.ask_inner(ask)
     }
+
+    fn event_kind(&mut self) -> String {
+        current_kind(self)
+    }
+
+    fn event_data(&mut self) -> String {
+        current_data(self)
+    }
+
+    fn event_set_data(&mut self, data: String) {
+        rewrite_current(self, &data);
+    }
+}
+
+/// **`on-event` 回调期间**的当前事件槽。
+///
+/// 为什么用栈：guest 在回调里可以 `call-tool`，而那个工具可能再触发一轮事件（嵌套）——
+/// 用单个 `Option` 会把外层那条抹掉。
+#[derive(Default)]
+struct EventSlot {
+    stack: std::sync::Mutex<Vec<crate::event::Event>>,
+}
+
+/// 取本会话的事件槽（`Ctx.state` 的类型擦除槽，跟会话同生共死）。
+fn event_slot(ctx: &Ctx) -> std::sync::Arc<EventSlot> {
+    ctx.state.get_or_init(EventSlot::default)
+}
+
+/// `host.event-kind`：当前事件的名字（不在回调内 = 空串）。
+fn current_kind(ctx: &Ctx) -> String {
+    let slot = event_slot(ctx);
+    let stack = slot.stack.lock_ok();
+    stack
+        .last()
+        .map(|e| e.name().to_string())
+        .unwrap_or_default()
+}
+
+/// `host.event-data`：当前事件的线上 JSON（与绑定 / 宿主协议同一份）。
+fn current_data(ctx: &Ctx) -> String {
+    let slot = event_slot(ctx);
+    let stack = slot.stack.lock_ok();
+    match stack.last().map(crate::event::to_wire) {
+        Some(Ok(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `host.event-set-data`：改写当前事件（白名单与生效规则都在 [`crate::event::apply_rewrite`]）。
+fn rewrite_current(ctx: &Ctx, data: &str) {
+    let slot = event_slot(ctx);
+    let mut stack = slot.stack.lock_ok();
+    let Some(event) = stack.last_mut() else {
+        crate::notice::warn("event-set-data 在 on-event 回调之外被调用（忽略）");
+        return;
+    };
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(v) => {
+            crate::event::apply_rewrite(event, &v);
+        }
+        Err(e) => crate::notice::warn(format!("event-set-data 不是合法 JSON（忽略）：{e}")),
+    }
 }
 
 /// extension 世界的 host 接口：与 tool 世界**同一个 WIT 接口**，所以行为必须一致 ——
@@ -222,6 +284,18 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
 
     fn is_cancelled(&mut self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    fn event_kind(&mut self) -> String {
+        current_kind(self)
+    }
+
+    fn event_data(&mut self) -> String {
+        current_data(self)
+    }
+
+    fn event_set_data(&mut self, data: String) {
+        rewrite_current(self, &data);
     }
 
     fn state(&mut self) -> String {
@@ -808,44 +882,35 @@ impl LoadedExtension {
         }
     }
 
-    /// 问一次「这次工具调用让不让过」：`None` = 通过、`Some(理由)` = 否决。
+    /// 把一个事件交给扩展：**读**（`host.event-kind` / `event-data`）或**改**（`event-set-data`）。
+    ///
+    /// 返回 `Some(理由)` = **否决**（只有 `tool_call` 有含义）。改写直接写回 `event`：
+    /// guest 调 `event-set-data` → 宿主把 JSON 应用到栈顶那份 → 这里 pop 出来写回调用方。
     ///
     /// **fail-open**：guest 抛错 / trap 一律放行 + 一条告警（拦不住不能把回合卡死 ——
     /// 与以前的 pyplugin 同一条口径）。
-    pub fn on_tool_call(
-        &self,
-        view: &SessionView,
-        id: &str,
-        name: &str,
-        args: &str,
-    ) -> Option<String> {
+    pub fn on_event(&self, event: &mut crate::event::Event) -> Option<String> {
         let mut store = self.store.lock_ok();
+        // 槽先挂上：guest 在回调里读/改的就是这一份
+        let slot = event_slot(&store.data_mut().ctx);
+        slot.stack.lock_ok().push(event.clone());
         // 常驻 store 的 deadline 是**每次回调重装**的：不装的话第一次心跳就过期（见 `arm`）。
         arm(&mut store, EXT_EVENT_LIMIT);
-        // 会话投影可能在两次事件之间变了（换模型、标题）→ 每次调用前刷新一份。
-        store.data_mut().ctx.session = view.clone();
-        let call = bindings_ext::exports::pie::ext::events::ToolCall {
-            id: id.to_string(),
-            name: name.to_string(),
-            args: args.to_string(),
-        };
-        match self
-            .instance
-            .pie_ext_events()
-            .call_on_tool_call(&mut *store, &call)
-        {
+        let verdict = match self.instance.pie_ext_events().call_on_event(&mut *store) {
             Ok(verdict) => verdict,
             Err(e) => {
-                crate::notice::warn(format!(
-                    "[wasm:{}] on-tool-call 失败（放行）：{e}",
-                    self.name
-                ));
+                crate::notice::warn(format!("[wasm:{}] on-event 失败（放行）：{e}", self.name));
                 None
             }
+        };
+        // 取出栈顶（guest 可能改过）→ 写回调用方那份
+        if let Some(changed) = slot.stack.lock_ok().pop() {
+            *event = changed;
         }
+        verdict
     }
 
-    /// 这个扩展要收哪些事件名（guest 自报；自报失败 = 空名单，只要否决通道）。
+    /// 这个扩展要收哪些事件名（guest 自报；自报失败 = 空名单，什么也收不到）。
     ///
     /// 名单先过一遍词表（[`crate::event::wanted_names`]）：报了不存在的名字只告警 + 剔掉。
     pub fn subscribe(&self) -> Vec<String> {
@@ -855,34 +920,11 @@ impl LoadedExtension {
             Ok(names) => crate::event::wanted_names(names),
             Err(e) => {
                 crate::notice::warn(format!(
-                    "[wasm:{}] subscribe 失败（只保留 tool_call 否决）：{e}",
+                    "[wasm:{}] subscribe 失败（什么也收不到）：{e}",
                     self.name
                 ));
                 Vec::new()
             }
-        }
-    }
-
-    /// 观察一个事件：**线上 JSON** 原样递给 guest（与绑定 / 宿主协议同一份形状）。
-    ///
-    /// fail-open：trap / 报错 → 一条告警，事件照常继续往下传（观察者坏了不能带崩回合）。
-    /// 没有返回值：否决走 [`Self::on_tool_call`]（那条在关键路径上、要回话）。
-    pub fn on_event(&self, event: &crate::event::Event) {
-        let Ok(value) = crate::event::to_wire(event) else {
-            return;
-        };
-        let ev = bindings_ext::exports::pie::ext::events::Event {
-            kind: event.name().to_string(),
-            data: value.to_string(),
-        };
-        let mut store = self.store.lock_ok();
-        arm(&mut store, EXT_EVENT_LIMIT);
-        if let Err(e) = self
-            .instance
-            .pie_ext_events()
-            .call_on_event(&mut *store, &ev)
-        {
-            crate::notice::warn(format!("[wasm:{}] on-event 失败（忽略）：{e}", self.name));
         }
     }
 }
@@ -1364,15 +1406,24 @@ mod tests {
             .expect("扩展装不起来");
 
         // 命中策略 → 否决（理由原样回给宿主）
-        let deny = loaded.on_tool_call(&view, "call-1", "bash", r#"{"command":"rm -rf /tmp/x"}"#);
+        let mut deny = crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"rm -rf /tmp/x"}"#.into(),
+        });
+        let verdict = loaded.on_event(&mut deny);
         assert!(
-            deny.as_deref().is_some_and(|r| r.contains("策略拒绝")),
-            "该被否决：{deny:?}"
+            verdict.as_deref().is_some_and(|r| r.contains("策略拒绝")),
+            "该被否决：{verdict:?}"
         );
 
         // 没命中 → 放行
-        let allow = loaded.on_tool_call(&view, "call-2", "bash", r#"{"command":"ls"}"#);
-        assert!(allow.is_none(), "不该否决：{allow:?}");
+        let mut allow = crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
+            id: "call-2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+        });
+        assert!(loaded.on_event(&mut allow).is_none(), "不该否决");
 
         // 按键拦截：扩展只认 ctrl+t，别的放行
         let key = |code: &str, ctrl: bool| crate::wasm::KeyInput {

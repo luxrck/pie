@@ -34,6 +34,47 @@ ESC 宽度 0 被丢掉，剩下的参数字节就成正文）。而且那串字�
 验收：684 lib（+9：`text::sanitize` 7 条 + `to_api` 剥除 + 工具正文上色/展开 tab）、
 694（`--features wasm`）、79 pytest、14 集成全绿；clippy 10 / fmt 干净。
 
+## 2026-12-13（扩展能**改写**工具调用了：一套 `event-*` 覆盖全部事件，没有 verdict 枚举）
+
+用户的三条约束：扩展主力是 wasm；不想手写一套 JSONL 协议；**不想每个事件都设计一套词表**。
+于是选了「**一个可变事件句柄 + JSON**」，而不是 pi 那种「每事件一个 `*EventResult`」
+（那套在 pi 里有十多个接口，加事件 = 加库表）。
+
+**WIT（破坏性变更）**：删 `on-tool-call` / `record tool-call` / `record event`，换成
+
+```wit
+// host（import）
+event-kind: func() -> string;
+event-data: func() -> string;              // 线上 JSON（与 Python 绑定同一份）
+event-set-data: func(data: string);        // 改写
+// events（export）
+subscribe: func() -> list<string>;
+on-event: func() -> option<string>;        // some(理由) = 否决
+```
+
+- **加新事件、给事件加字段都不用再改 WIT** —— 这是选它的唯一理由（这两周 WIT 已被破坏两次）。
+- guest 侧写出来是「读 → 改 → 交回 JSON」，**看起来就在那里改**（不是构造变体）：
+  `let mut v = event_data()…; v["arguments"]["command"] = "ls"; event_set_data(&v)`。
+- 代价（认了）：guest 要解析 JSON（Rust guest 带 `serde_json`）；类型安全降到运行时；
+  宿主侧多一张**白名单**。
+
+**内核**：`EventBus` 的监听者从 `Fn(&Event)` 变成 **`Fn(&mut Event)`**（按注册顺序**链式**，
+后一个看到前一个改过的值——与 pi「就地 mutate」等价）。新函数 `event::apply_rewrite` 是唯一的
+可改面：只放 `tool_call` 的 `name` / `arguments`（换工具、改参数）；`id` / `message.role` /
+`turn_done` 一律只读。
+
+**会话层**：`tool_call` 流程变成「先 ask（改写 + 否决）→ **用改后的参数执行** →
+`ToolResult.arguments` 给实际执行那份（界面看到的才是真跑的）→ 改写时打一条 `notice::debug`」
+（审计：谁把什么改成了什么，`PIE_LOG` 开了才看得到；**没落盘**，要长久留痕得另加 entry）。
+
+**宿主（wasm）**：事件放 `Ctx.state` 的**栈**里（`EventSlot`）——guest 可以在回调里 `call-tool`
+再触发一轮事件，单槽会被外层抹掉。`on_event` 把 guest 改后的那份写回调用方的 `&mut Event`。
+
+**Python 面不能改写**（回调拿到的是 dict 副本，改不回宿主）：只能观察 + 否决，doc 已写明。
+
+验收：687 lib（+2：`apply_rewrite` 白名单、`a_subscriber_can_rewrite_the_arguments_that_get_executed`）、
+697（`--features wasm`）、79 pytest、14 集成全绿。
+
 ## 2026-12-13（wasm 扩展能订阅事件了：`subscribe()` + `on-event`）
 
 `events` facet 之前只能收 `tool_call`（硬编码）—— `cwd_changed` / `model_changed` / `compacted`

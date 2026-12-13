@@ -129,30 +129,29 @@ interface host {
     ///
     /// `level`：0 = debug / 1 = info / 2 = warn（目前都归到宿主的 warn 通道）。
     log: func(level: u8, message: string);
+
+    // ---------------------------------------------------------------- 当前事件（观察 / 改写）
+
+    /// 当前事件的**名字**（`turn_start` / `tool_call` / `cwd_changed` …，与 Python 绑定同一份词表）。
+    ///
+    /// ⚠ **只在 `events.on-event` 回调内有效**（其余时候是空串）：宿主在调 `on-event` 前把
+    /// 事件放进来，返回后取走。同一个回调里的事件从头到尾是**同一份**（可以读完再改）。
+    event-kind: func() -> string;
+
+    /// 当前事件的**线上 JSON**（与 Python 绑定 / 宿主协议同一个 dict；`tool_call` 的 `arguments`
+    /// 已经是**解析后的对象**，改它就用对象或字符串都行）。
+    event-data: func() -> string;
+
+    /// **改写**当前事件（整份 JSON 交回）。
+    ///
+    /// 只对「动作前」的事件生效：现在只有 `tool_call` 的 `name` / `arguments` 会被应用
+    /// （换工具、改参数），其余事件交回来等于没改（白名单在宿主侧）。要**否决**当前调用，
+    /// 不从 `on-event` 返回理由（那条不是改）。
+    event-set-data: func(data: string);
 }
 
 /// **扩展**（常驻实例）能收到的事件。
 interface events {
-    /// 一次工具调用的**征求**：返回 `none` = 通过，`some(理由)` = 否决（那次调用不执行）。
-    ///
-    /// 只有 `tool_call` 有这一档（动作前、可否决）；其余事件是纯观察。
-    record tool-call {
-        /// 调用 id（宿主给的，同一回合内唯一）。
-        id: string,
-        /// 工具名。
-        name: string,
-        /// 参数的 JSON 文本（模型给的原文）。
-        args: string,
-    }
-
-    /// **观察**用的事件信封。
-    record event {
-        /// 事件名（`turn_start` / `tool_result` / `cwd_changed` …，与 Python 绑定同一份词表）。
-        kind: string,
-        /// 线上 JSON 形状（与绑定的 dict 同形，宿主侧由 `event::to_wire` 生成）。
-        data: string,
-    }
-
     /// 一次按键（只给「可能是快捷键」的：带 ctrl/alt 的组合、F 键；普通打字不喂）。
     record key {
         /// crossterm 风格的名字：`char:a` / `enter` / `esc` / `f5` / `up` …
@@ -162,19 +161,20 @@ interface events {
         shift: bool,
     }
 
-    /// 组件自报要收哪些事件名（空 = 只要 `on-tool-call` 那条否决通道）。
+    /// 组件自报要收哪些事件名（空 = 什么也不收）。
     ///
-    /// 宿主**只发报过的**：名单外的名字一个字节都不跨进 wasm（两个增量事件尤其贵）。
-    /// 不在词表里的名字 → 一条告警 + 忽略。报了 `tool_call` = 额外再收一份**观察**副本
-    ///（否决仍走 `on-tool-call`）。
+    /// 宿主**只发报过的**：名单外的名字一个字节都不跳进 wasm（两个增量事件尤其贵）。
+    /// 不在词表里的名字 → 一条告警 + 忽略。
+    ///
+    /// ⚠ **想否决 / 改写 `tool_call` 就必须报它**（现在否决与观察是同一个回调）。
     subscribe: func() -> list<string>;
 
-    /// 观察一个事件（**只观察、不改流程**）。
-    /// 可否决走 `on-tool-call`：那条在关键路径上、有回话；这条没有返回値。
-    on-event: func(ev: event);
-
-    /// 可否决的工具调用。
-    on-tool-call: func(call: tool-call) -> option<string>;
+    /// 收到一个事件：**读**用 `host.event-kind` / `host.event-data`，
+    /// **改**用 `host.event-set-data`（只有 `tool_call` 的 `name` / `arguments` 会被应用）。
+    ///
+    /// 返回 `some(理由)` = **否决**（只对 `tool_call` 有含义：那次调用不执行，历史落成
+    /// `[策略拒绝] 理由`）；`none` = 通过（改了参数就是改了参数）。
+    on-event: func() -> option<string>;
 
     /// 拦截一个按键。返回 `true` = **消费掉**（输入框看不到它）。
     ///

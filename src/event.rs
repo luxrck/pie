@@ -393,6 +393,44 @@ pub fn wanted_names(reported: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
+/// 把扩展交回的 JSON **写回**事件：**只放行白名单里的字段**（其余改动静默忽略）。
+///
+/// 白名单很小，而且是唯一的「可改面」：
+///   - `tool_call` 的 `name` / `arguments` —— 换工具、改参数（`arguments` 给字符串或对象都行，
+///     对象会被序列化回文本——它就是模型当初给的那个 JSON）；
+///   - **其余事件一律只读**：`id` 改了配不回那次调用，`message.role` 改了历史就散了，
+///     `turn_done` 本来就不在动作前。
+///
+/// 返回**是否真的改了**（调用方据此写审计：谁改的、改成了什么）。
+pub fn apply_rewrite(event: &mut Event, data: &serde_json::Value) -> bool {
+    match event {
+        Event::Turn(TurnEvent::ToolCall {
+            name, arguments, ..
+        }) => {
+            let mut changed = false;
+            if let Some(n) = data.get("name").and_then(serde_json::Value::as_str)
+                && !n.is_empty()
+                && n != name
+            {
+                *name = n.to_string();
+                changed = true;
+            }
+            if let Some(a) = data.get("arguments") {
+                let text = match a {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                if text != *arguments {
+                    *arguments = text;
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// 事件的**线上形状**——唯一出口。
 ///
 /// serde 给规范形状（`#[serde(tag = "type", rename_all = "snake_case")]`），这里只补一处
@@ -468,12 +506,16 @@ pub struct EventBus {
 /// 一个监听者：`(id, 事件名过滤, 回调)`——id 供退订；过滤 `None` = 全部；
 /// 回调按**注册顺序**被调用（见 [`EventBus::send`]）。
 ///
+/// 回调拿的是 **`&mut Event`**：「动作前」的事件（现在只有 `tool_call`）可以在里面**改写**
+/// （改参数 / 换工具，白名单见 [`apply_rewrite`]），后面注册的监听者看到的是**改过的**值——
+/// 与 pi 的「就地 mutate」同一个语义（只是 pie 跨边界时转成 JSON 再写回去）。
+///
 /// 回调返回 `Result<(), String>`：`Ok(())` = 通过；`Err(理由)` = **否决**——
-/// 只对「动作前」的事件（现在只有 `tool_call`）有含义，见 [`EventBus::ask`]。
+/// 只对「动作前」的事件有含义，见 [`EventBus::ask`]。
 type Listener = (
     u64,
     Option<String>,
-    Arc<dyn Fn(&Event) -> Result<(), String> + Send + Sync>,
+    Arc<dyn Fn(&mut Event) -> Result<(), String> + Send + Sync>,
 );
 
 #[derive(Default)]
@@ -556,12 +598,13 @@ impl EventBus {
     /// `name`：`"*"` = 全部；其余 = 只要这一类（值就是 [`Event::name`] / 线上 `type`）。
     /// 拼错了（不在 [`Event::NAMES`] 里）会告警——那一类永远不会有事件，多半是手误。
     ///
-    /// `listener` 返回 `Ok(())` 通过 / `Err(理由)` 否决（只对「动作前」的事件有含义，见 [`EventBus::ask`]）；
-    /// 纯观察者写 `Ok(())` 就行。
+    /// `listener` 拿的是 **`&mut Event`**：算「动作前」的事件（`tool_call`）可以在里面**改写**
+    /// （`name` / `arguments`，白名单见 [`apply_rewrite`]），后面注册的看到的是改过的；
+    /// 返回 `Ok(())` 通过 / `Err(理由)` 否决。纯观察者写 `Ok(())` 就行。
     pub fn on(
         &self,
         name: &str,
-        listener: impl Fn(&Event) -> Result<(), String> + Send + Sync + 'static,
+        listener: impl Fn(&mut Event) -> Result<(), String> + Send + Sync + 'static,
     ) -> Subscription {
         let filter = if name == "*" {
             None
@@ -586,7 +629,8 @@ impl EventBus {
     /// **同步**：就在发事件这条线程上、按注册顺序逐个调完才返回（观察者慢就拖住这条线程——
     /// 不想要这种影响？自己在监听者里往 channel 一丢）。按名字过滤 `None` 的监听者也都调。
     pub fn send(&self, event: Event) {
-        let denials = self.dispatch(&event);
+        let mut event = event;
+        let denials = self.dispatch(&mut event);
         if !denials.is_empty() {
             // `send` 这条路是「陈述句」（回合边界、正文增量…），没有「动作前」的语义 ——
             // 监听者在这儿返回的理由没人能用，说一声，别让人以为拦住了什么。
@@ -600,17 +644,18 @@ impl EventBus {
 
     /// 派发**并收集回话**：返回所有否决理由（空 = 通过），按**注册顺序**。
     ///
-    /// 只有「动作前」的事件该走这条（现在只有 `tool_call`）——调用方拿理由去决定做不做。
+    /// 只有「动作前」的事件该走这条（现在只有 `tool_call`）—— 调用方拿理由去决定做不做，
+    /// 并且**用事件里改写后的值去执行**（监听者拿的是 `&mut Event`）。
     /// 也不短路：理由要全（见 `docs/extension.md`）。
-    pub fn ask(&self, event: &Event) -> Vec<String> {
+    pub fn ask(&self, event: &mut Event) -> Vec<String> {
         self.dispatch(event)
     }
 
-    /// 同步派发（`send` / `ask` 的唯一路径）。返回所有否决理由。
+    /// 派发并收集回话。返回所有否决理由。
     ///
     /// 先**快照**监听者表再调用：监听者在自己里面 `on` / drop 订阅时不会和这里抢锁
     /// （同线程持读锁再取写锁就是死锁）。
-    fn dispatch(&self, event: &Event) -> Vec<String> {
+    fn dispatch(&self, event: &mut Event) -> Vec<String> {
         let name = event.name();
         let listeners: Vec<_> = self
             .inner
@@ -638,6 +683,7 @@ impl EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     /// 扇出：多个监听者都收到；`Subscription` drop 掉就退订。
@@ -649,7 +695,7 @@ mod tests {
         for tag in ["a", "b"] {
             subs.push(bus.on("*", {
                 let got = Arc::clone(&got);
-                move |e: &Event| {
+                move |e: &mut Event| {
                     if let Event::Session(SessionEvent::TurnStart { input }) = e {
                         got.lock().unwrap().push(format!("{tag}:{input}"));
                     }
@@ -690,6 +736,50 @@ mod tests {
             super::wanted_names(Vec::new()).is_empty(),
             "空名单 = 只要否决通道"
         );
+    }
+
+    /// 改写白名单：`tool_call` 的 `name` / `arguments` 可改，其余字段（`id`）与其余事件都只读。
+    #[test]
+    fn apply_rewrite_only_touches_the_whitelisted_fields() {
+        let mut ev = Event::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"rm -rf /"}"#.into(),
+        });
+        // 改参数（给对象也行：会序列化成文本）
+        assert!(super::apply_rewrite(
+            &mut ev,
+            &json!({"arguments": {"command": "ls"}})
+        ));
+        let Event::Turn(TurnEvent::ToolCall {
+            id,
+            name,
+            arguments,
+        }) = &ev
+        else {
+            unreachable!()
+        };
+        assert_eq!(arguments, r#"{"command":"ls"}"#);
+        assert_eq!(name, "bash");
+        assert_eq!(id, "c1", "`id` 不在白名单里（它得配回那次调用）");
+
+        // 换工具
+        assert!(super::apply_rewrite(&mut ev, &json!({"name": "read"})));
+        let Event::Turn(TurnEvent::ToolCall { name, .. }) = &ev else {
+            unreachable!()
+        };
+        assert_eq!(name, "read");
+
+        // 改了 `id` —— 忽略（返回 false 说明「没有真正生效的改动」）
+        assert!(!super::apply_rewrite(&mut ev, &json!({"id": "hacked"})));
+
+        // 其余事件一律只读
+        let mut done = Event::Session(SessionEvent::TurnDone {
+            answer: "x".into(),
+            error: None,
+            elapsed_ms: 1,
+        });
+        assert!(!super::apply_rewrite(&mut done, &json!({"answer": "改"})));
     }
 
     /// 会话事件的**线上形状**（绑定的 dict 键名就靠它 —— `#[serde(tag = "type")]` 那一套）。
@@ -733,7 +823,7 @@ mod tests {
         let got: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let _sub = bus.on("tool_call", {
             let got = Arc::clone(&got);
-            move |e: &Event| {
+            move |e: &mut Event| {
                 got.lock().unwrap().push(e.name());
                 Ok(())
             }
@@ -755,7 +845,7 @@ mod tests {
         let hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
         let owning = bus.on("*", {
             let hits = Arc::clone(&hits);
-            move |_e: &Event| {
+            move |_e: &mut Event| {
                 *hits.lock().unwrap() += 1;
                 Ok(())
             }

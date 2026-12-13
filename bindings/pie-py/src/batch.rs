@@ -302,8 +302,12 @@ impl PyPie {
     /// 订阅事件（= Rust `Pie::on`）：`kind` = `"*"` 或具体事件名（`message` / `tool_call` / `turn_done`…）。
     ///
     /// 回调收一个 dict；返回 `None` = 通过，返回 `str` = 否决（只对 `tool_call` 这类“动作前”的事件有含义）。
+    ///
+    /// ⚠ **Python 面只能观察 + 否决，不能改写**：回调拿到的 dict 是**副本**（跨 FFI 转换出来的），
+    /// 改它不会回写到宿主的事件。改写只有 wasm 扩展（`host.event-set-data`）与 Rust 订阅者
+    /// （`&mut Event`）能做。
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
-        let sub = self.inner.on(kind, move |event: &pie::event::Event| {
+        let sub = self.inner.on(kind, move |event: &mut pie::event::Event| {
             let outcome = Python::attach(|py| -> PyResult<Option<String>> {
                 let dict = crate::session::event_to_py(py, event)?;
                 let reply = callback.call1(py, (dict,))?;

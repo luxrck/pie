@@ -1320,15 +1320,16 @@ impl Session {
     /// 订阅本会话的事件（`name`：`"*"` = 全部，其余 = 只要这一类，见 [`Event::name`]）。
     /// 返回的凭据 **drop 即退订**。
     ///
-    /// 回调返回 `Ok(())` = 通过、`Err(理由)` = **否决**；后者只对「动作前」的事件有含义
-    /// （现在只有 `tool_call`，见 [`Event`] 与 `Session::tool_call`）——纯观察者写 `Ok(())` 就行。
+    /// 回调拿的是 **`&mut Event`**：「动作前」的事件（现在只有 `tool_call`）可以在里面**改写**
+    /// （`name` / `arguments`，白名单见 [`crate::event::apply_rewrite`]），按注册顺序链式生效。
+    /// 返回 `Ok(())` = 通过、`Err(理由)` = **否决**（只对动作前的事件有含义）。
     ///
     /// ⚠ 监听者跑在**发事件的那条线程**上，`aturn` 期间 Session 还正被 `&mut` 借用 ——
     /// 所以监听者里别阻塞、更别碰同一个 `Session`（要异步就自己往 channel 里丢）。
     pub fn on(
         &self,
         name: &str,
-        listener: impl Fn(&Event) -> Result<(), String> + Send + Sync + 'static,
+        listener: impl Fn(&mut Event) -> Result<(), String> + Send + Sync + 'static,
     ) -> Subscription {
         self.bus.on(name, listener)
     }
@@ -2244,14 +2245,34 @@ impl Session {
         // 被否决的**不执行**，但仍然要有一条配对的 tool 消息（否则下一轮请求 400）——
         // 下面按原顺序回填时落成 `[策略拒绝] …`。
         let mut denied: Vec<Option<String>> = Vec::with_capacity(calls.len());
+        // **改写 + 否决**（同一次 ask）：监听者拿 `&mut Event`，后注册的看到前面改过的值。
+        // 执行用的是**改后**的 `name` / `arguments` —— 扩展换工具、改参数都在这里生效。
+        // （`id` 不在白名单里：它得和 `tool_calls[].id` 对得上，否则历史就不合法了。）
+        let mut effective: Vec<(String, String)> = Vec::with_capacity(calls.len());
         for call in calls {
-            let event = Event::Turn(TurnEvent::ToolCall {
+            let mut event = Event::Turn(TurnEvent::ToolCall {
                 id: call.id.clone(),
                 name: call.function.name.clone(),
                 arguments: call.function.arguments.clone(),
             });
-            let reasons = bus.ask(&event);
+            let reasons = bus.ask(&mut event);
             denied.push((!reasons.is_empty()).then(|| reasons.join("；")));
+            match event {
+                Event::Turn(TurnEvent::ToolCall {
+                    name, arguments, ..
+                }) => {
+                    // **审记**（不落盘，`PIE_LOG` 开了才看得到）：谁把什么改成了什么。
+                    // 改写本身是「扩展在模型与执行之间插手」，事后排查绕不过这行。
+                    if *name != call.function.name || *arguments != call.function.arguments {
+                        crate::notice::debug(format!(
+                            "扩展改写了工具调用 {}：{} {} → {} {}",
+                            call.id, call.function.name, call.function.arguments, name, arguments
+                        ));
+                    }
+                    effective.push((name, arguments));
+                }
+                _ => unreachable!("ask 不会换掉事件的种类"),
+            }
         }
         // 事件在下面这个循环里「完成的当下」推（顺序 = 真实完成顺序）。
         //
@@ -2272,6 +2293,9 @@ impl Session {
             let view = view.clone();
             let actions = actions.clone();
             let tools = tools.clone();
+            // **执行用的是改后的名字/参数**（扩展可能在 `ask` 里换工具、改参数）
+            let (name, arguments) = effective[index].clone();
+            let call_id = call.id.clone();
             futures.push(async move {
                 let outcome = if let Some(reason) = denial {
                     // 策略否决（`docs/extension.md`：只有「动作前」的事件有这档）
@@ -2282,15 +2306,11 @@ impl Session {
                 } else if cancel.is_cancelled() {
                     None // 还没轮到就取消了
                 } else {
-                    match serde_json::from_str::<Value>(&call.function.arguments) {
+                    match serde_json::from_str::<Value>(&arguments) {
                         // 比 serde 的英文报错有用：把原文回给模型（上限 500 字）
                         Err(_) => Some(ToolOutput::text(format!(
                             "[参数解析失败] 模型返回了非法 JSON: {}",
-                            call.function
-                                .arguments
-                                .chars()
-                                .take(500)
-                                .collect::<String>()
+                            arguments.chars().take(500).collect::<String>()
                         ))),
                         Ok(args) => {
                             // 取消信号与数据目录随 ctx 进工具层（shell 会在等待时 race 它、
@@ -2309,10 +2329,9 @@ impl Session {
                             .with_tools(tools)
                             // 工具名 → `ToolBody::fit` 的落盘前缀（`ctx.name`）；
                             // call id → 流式输出的 key（同名并行时靠它区分哪一行）
-                            .named(&call.function.name)
-                            .with_call_id(&call.id);
-                            let out = match registry.dispatch(&call.function.name, &args, ctx).await
-                            {
+                            .named(&name)
+                            .with_call_id(&call_id);
+                            let out = match registry.dispatch(&name, &args, ctx).await {
                                 Ok(out) => out,
                                 Err(e) => ToolOutput::failure(format!("[工具错误] {e}")),
                             };
@@ -2338,9 +2357,10 @@ impl Session {
                 .unwrap_or_else(|| ToolOutput::text(CANCEL_TEXT).cancelled());
             bus.send(Event::Turn(TurnEvent::ToolResult {
                 id: calls[index].id.clone(),
-                name: calls[index].function.name.clone(),
+                // **实际执行**的名字/参数（可能被扩展改过）—— 界面看到的才是真跑的
+                name: effective[index].0.clone(),
                 text: finished.to_text().clone(),
-                arguments: calls[index].function.arguments.clone(),
+                arguments: effective[index].1.clone(),
                 status: finished.status,
             }));
             outcomes[index] = outcome;
@@ -3691,7 +3711,6 @@ impl Session {
             .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
                 self.registry.clone(),
             )));
-            let view = self.view();
 
             let _ = self.state.get_or_init(|| {
                 let mut instances = Vec::new();
@@ -3705,31 +3724,15 @@ impl Session {
                             continue;
                         }
                     };
-                    let for_cb = std::sync::Arc::clone(&loaded);
-                    let view = view.clone();
-                    // 同步回调：返回 `Err(理由)` = 否决（`aturn` 会把它写成 `[策略拒绝] …`）。
-                    subs.push(bus.on("tool_call", move |event| {
-                        let Event::Turn(TurnEvent::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                        }) = event
-                        else {
-                            return Ok(());
-                        };
-                        // `id` 原样递进去：同名工具并行时，扩展靠它区分“哪一次调用”。
-                        match for_cb.on_tool_call(&view, id, name, arguments) {
-                            Some(reason) => Err(reason),
-                            None => Ok(()),
-                        }
-                    }));
-                    // 观察通道：名字由 guest 自报（`subscribe()`）——**只挂它报过的**，
-                    // 名单外的名字一个字节都不会跨进 wasm（两个增量事件尤其贵）。
+                    // **观察 + 改写 + 否决**：名单由 guest 自报（`subscribe()`）—— 只挂它报过的，
+                    // 名单外的名字一个字节都不会跳进 wasm（两个增量事件尤其贵）。
+                    // 改写与否决在同一个回调里：`on_event` 拿 `&mut Event`，宿主把改后的值
+                    // 拿去执行（`apply_rewrite` 的白名单：`tool_call` 的 `name` / `arguments`）。
                     for kind in loaded.subscribe() {
                         let for_ev = std::sync::Arc::clone(&loaded);
-                        subs.push(bus.on(&kind, move |event| {
-                            for_ev.on_event(event);
-                            Ok(())
+                        subs.push(bus.on(&kind, move |event| match for_ev.on_event(event) {
+                            Some(reason) => Err(reason),
+                            None => Ok(()),
                         }));
                     }
                     instances.push(loaded);
@@ -5028,7 +5031,7 @@ mod tests {
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sub = session.on("*", {
             let got = std::sync::Arc::clone(&got);
-            move |e: &Event| {
+            move |e: &mut Event| {
                 if let Event::Turn(t) = e {
                     got.lock().unwrap().push(t.clone());
                 }
@@ -5330,6 +5333,38 @@ mod tests {
                     assert_eq!(text, &outcome.to_text(), "事件里的文本要原样（不截断）")
                 }
                 other => panic!("第 2 个事件该是结果：{other:?}"),
+            }
+        });
+    }
+
+    /// **扩展改参数**：`tool_call` 的监听者拿 `&mut Event` 改 `arguments`，**执行的就是改后的**
+    /// （`tool_result` 里也是实际执行的那份 —— 界面看到的才是真跑的）。
+    #[test]
+    fn a_subscriber_can_rewrite_the_arguments_that_get_executed() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let s = session();
+            let (events, _sub) = collect_turn_events(&s);
+            // 白名单：`tool_call` 的 `arguments`（与 wasm 扩展 `event-set-data` 同一条路）
+            let _rewrite = s.on("tool_call", |event| {
+                if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
+                    *arguments = r#"{"command":"echo rewritten"}"#.to_string();
+                }
+                Ok(())
+            });
+            let calls = vec![shell_call("c1", "echo original")];
+            let outcomes = s.tool_call(&calls, false).await;
+            let text = outcomes[0].clone().expect("有输出").to_text().to_string();
+            assert!(text.contains("rewritten"), "执行的是改后的参数：{text}");
+            assert!(!text.contains("original"), "原参数不该被执行：{text}");
+
+            let events = events.lock().unwrap();
+            match events.last().expect("至少有结果") {
+                TurnEvent::ToolResult { arguments, .. } => assert!(
+                    arguments.contains("rewritten"),
+                    "`tool_result` 要给**实际执行**的参数：{arguments}"
+                ),
+                other => panic!("{other:?}"),
             }
         });
     }
@@ -6596,19 +6631,15 @@ mod tests {
     fn ask_collects_reasons_for_any_event_but_only_tool_call_acts() {
         let s = session();
         let _sub = s.on("turn_done", |_| Err("不喜欢的答复".to_string()));
-        let reasons = s
-            .bus_handle()
-            .ask(&Event::Session(crate::event::SessionEvent::TurnDone {
-                answer: "x".into(),
-                error: None,
-                elapsed_ms: 1,
-            }));
+        let mut ev = Event::Session(crate::event::SessionEvent::TurnDone {
+            answer: "x".into(),
+            error: None,
+            elapsed_ms: 1,
+        });
+        let reasons = s.bus_handle().ask(&mut ev);
         assert_eq!(reasons, ["不喜欢的答复"]);
-        assert!(
-            s.bus_handle()
-                .ask(&Event::Turn(TurnEvent::Answer { text: "x".into() }))
-                .is_empty()
-        );
+        let mut answer = Event::Turn(TurnEvent::Answer { text: "x".into() });
+        assert!(s.bus_handle().ask(&mut answer).is_empty());
     }
 
     /// 「运行时状态」节活在 `messages[0]` 末尾：每轮重拼、**幂等**（cwd 没变就逐字相同 →
@@ -7013,7 +7044,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let _sub = s.on("*", {
                 let events = std::sync::Arc::clone(&events);
-                move |e: &Event| {
+                move |e: &mut Event| {
                     events.lock().unwrap().push(e.clone());
                     Ok(())
                 }
@@ -7064,7 +7095,7 @@ mod tests {
             let seen: std::sync::Arc<std::sync::Mutex<Vec<Message>>> = Default::default();
             let _sub = s.on("*", {
                 let seen = std::sync::Arc::clone(&seen);
-                move |e: &Event| {
+                move |e: &mut Event| {
                     if let Event::Turn(TurnEvent::Message { message }) = e {
                         seen.lock().unwrap().push(message.clone());
                     }
@@ -7106,7 +7137,7 @@ mod tests {
         let got: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let _sub = s.on("close", {
             let got = std::sync::Arc::clone(&got);
-            move |e: &Event| {
+            move |e: &mut Event| {
                 if let Event::Session(SessionEvent::Close { id }) = e {
                     got.lock().unwrap().push(id.clone());
                 }

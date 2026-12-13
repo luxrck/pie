@@ -1125,12 +1125,14 @@ impl Pie {
 
     /// 订阅会话事件（跨回合、按事件名订；`"*"` = 全部）。
     ///
+    /// 回调拿的是 **`&mut Event`**：动作前的事件（`tool_call`）可以在里面**改写**
+    /// （`name` / `arguments`，白名单见 [`crate::event::apply_rewrite`]）。
     /// 返回的 [`crate::event::Subscription`] **丢掉就退订**，所以留着它；
     /// 还没会话时返回 [`Error::NoConv`]（先 `chat` 或 `persist`）。
     pub fn on(
         &self,
         name: &str,
-        listener: impl Fn(&crate::event::Event) -> std::result::Result<(), String>
+        listener: impl Fn(&mut crate::event::Event) -> std::result::Result<(), String>
         + Send
         + Sync
         + 'static,
