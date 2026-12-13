@@ -316,19 +316,25 @@ world tool      { import host; export manifest: func() -> string; export run: fu
 ✅ **`events` facet 与 `ui.notify` 也落地了（2026-12）**：同一个 WIT 文件里两个世界 ——
 
 ```wit
-world tool      { import host; export manifest: func() -> string; export run: func(input: string) -> string; }
-world extension { import host; export events; }      // ← 常驻实例收事件
+world tool      { import host; import current-event; export manifest: func() -> string; export run: func(input: string) -> string; }
+world extension { import host; import current-event; export events; }   // ← 常驻实例收事件
 
-// host（import）：guest 能调宿主的
-event-kind: func() -> string;              // 当前事件名（只在 on-event 里有效）
-event-data: func() -> string;              // 当前事件的线上 JSON（与 Python 绑定同一份）
-event-set-data: func(data: string);        // 改写（白名单：tool_call 的 name / arguments）
+// current-event（import）：guest 读/改“当前事件”（只在 on-event 回调内有效）
+interface current-event {
+    kind: func() -> string;                // 事件名
+    data: func() -> string;                // 线上 JSON（与 Python 绑定同一份）
+    set-data: func(data: string);          // 改写（白名单：tool_call 的 name / arguments）
+}
 
 // events（export）：组件实现的
 subscribe: func() -> list<string>;         // 自报要收哪些事件名（空 = 什么也不收）
-on-event: func() -> option<string>;        // 读/改都用 host.event-*；some(理由) = 否决
+on-event: func() -> option<string>;        // 读/改都用 current-event::*；some(理由) = 否决
 on-key: func(key: key) -> bool;
 ```
+
+- **为什么是单独一个 interface**：`events` 是 **export**（guest 实现、宿主调），而读/改这三个
+  是 guest **调**宿主的 → 方向反了；放 `host` 里靠 `event-` 前缀分组又容易读成“能拿到事件对象”。
+  现在 guest 侧就是 `current_event::set_data(...)`，命名空间与方向都对。
 
 - **每个会话一份常驻实例**：`Session::attach_wasm_extensions` 扫 `<root>/extensions/`（只看导出
   `pie:ext/events` 的那几个 —— 导出 `manifest` 的是工具，归 `main` 装注册表），
@@ -338,17 +344,17 @@ on-key: func(key: key) -> bool;
   名单外的名字一个字节都不会跨进 wasm（`content_delta` / `reasoning_delta` 两个增量尤其贵）；
   名字先过 `event::wanted_names`（剔掉词表外的 + 一条告警、去重、保序）。
   ⚠ **想否决/改写 `tool_call` 就必须报它**（否决与观察是同一个回调）。
-- **一套词汇覆盖全部事件**：`event-kind` + `event-data`（JSON）+ `event-set-data`。加新事件、
+- **一套词汇覆盖全部事件**：`current-event::kind` + `data`（JSON）+ `set-data`。加新事件、
   给事件加字段都**不用再改 WIT** —— 这是当初选它而不要「每个事件一个 variant/verdict」的理由。
 - **改写 = 看起来就在那里改**（不是返回值）：
 
   ```rust
   fn on_event() -> Option<String> {
-      if host::event_kind() != "tool_call" { return None }
-      let mut v: serde_json::Value = serde_json::from_str(&host::event_data()).ok()?;
+      if current_event::kind() != "tool_call" { return None }
+      let mut v: serde_json::Value = serde_json::from_str(&current_event::data()).ok()?;
       if v["arguments"]["command"] == "rm -rf /" {
           v["arguments"]["command"] = "ls".into();
-          host::event_set_data(&v.to_string());     // ← 执行的就是改后的
+          current_event::set_data(&v.to_string());     // ← 执行的就是改后的
       }
       None
   }

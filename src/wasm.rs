@@ -202,24 +202,31 @@ impl bindings::pie::ext::host::Host for Ctx {
         let ask = crate::ui::Ask::input(self.name.clone(), prompt, secret).detail(placeholder);
         self.ask_inner(ask)
     }
+}
 
-    fn event_kind(&mut self) -> String {
+/// `current-event` interface（**import**）：guest 读/改“当前事件”。
+///
+/// 单独一个 interface 而不是塞进 `host`：命名空间就是 `current_event::set_data(...)`，
+/// 不会让人误以为“能拿到事件对象”（我们只有“当前这一个”，见 `EventSlot`）。
+impl bindings::pie::ext::current_event::Host for Ctx {
+    fn kind(&mut self) -> String {
         current_kind(self)
     }
 
-    fn event_data(&mut self) -> String {
+    fn data(&mut self) -> String {
         current_data(self)
     }
 
-    fn event_set_data(&mut self, data: String) {
+    fn set_data(&mut self, data: String) {
         rewrite_current(self, &data);
     }
 }
 
-/// **`on-event` 回调期间**的当前事件槽。
+/// **`on-event` 回调期间**的当前事件槽（`current-event` 的三个函数读写它）。
 ///
-/// 为什么用栈：guest 在回调里可以 `call-tool`，而那个工具可能再触发一轮事件（嵌套）——
-/// 用单个 `Option` 会把外层那条抹掉。
+/// 用**栈**是防御性的：现在**没有**嵌套事件的路径（`host.call-tool` 直接 `registry.dispatch`，
+/// 不发事件；`ask` / `sleep` / `ui.*` 也都不是事件源），实际深度永远是 1。
+/// 留成栈是为了将来「嵌套调用也进历史/也发事件」时不至于静默抹掉外层那条。
 #[derive(Default)]
 struct EventSlot {
     stack: std::sync::Mutex<Vec<crate::event::Event>>,
@@ -230,7 +237,7 @@ fn event_slot(ctx: &Ctx) -> std::sync::Arc<EventSlot> {
     ctx.state.get_or_init(EventSlot::default)
 }
 
-/// `host.event-kind`：当前事件的名字（不在回调内 = 空串）。
+/// `current-event` 的 `kind`：当前事件的名字（不在回调内 = 空串）。
 fn current_kind(ctx: &Ctx) -> String {
     let slot = event_slot(ctx);
     let stack = slot.stack.lock_ok();
@@ -240,7 +247,7 @@ fn current_kind(ctx: &Ctx) -> String {
         .unwrap_or_default()
 }
 
-/// `host.event-data`：当前事件的线上 JSON（与绑定 / 宿主协议同一份）。
+/// `current-event` 的 `data`：当前事件的线上 JSON（与绑定 / 宿主协议同一份）。
 fn current_data(ctx: &Ctx) -> String {
     let slot = event_slot(ctx);
     let stack = slot.stack.lock_ok();
@@ -250,7 +257,7 @@ fn current_data(ctx: &Ctx) -> String {
     }
 }
 
-/// `host.event-set-data`：改写当前事件（白名单与生效规则都在 [`crate::event::apply_rewrite`]）。
+/// `current-event` 的 `set-data`：改写当前事件（白名单与生效规则都在 [`crate::event::apply_rewrite`]）。
 fn rewrite_current(ctx: &Ctx, data: &str) {
     let slot = event_slot(ctx);
     let mut stack = slot.stack.lock_ok();
@@ -284,18 +291,6 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
 
     fn is_cancelled(&mut self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
-    }
-
-    fn event_kind(&mut self) -> String {
-        current_kind(self)
-    }
-
-    fn event_data(&mut self) -> String {
-        current_data(self)
-    }
-
-    fn event_set_data(&mut self, data: String) {
-        rewrite_current(self, &data);
     }
 
     fn state(&mut self) -> String {
@@ -390,6 +385,21 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
         secret: bool,
     ) -> Result<String, String> {
         bindings::pie::ext::host::Host::input(self, prompt, placeholder, secret)
+    }
+}
+
+/// `current-event`（**两个世界各一份 trait**，逻辑与 tool 世界同一份）。
+impl bindings_ext::pie::ext::current_event::Host for Ctx {
+    fn kind(&mut self) -> String {
+        current_kind(self)
+    }
+
+    fn data(&mut self) -> String {
+        current_data(self)
+    }
+
+    fn set_data(&mut self, data: String) {
+        rewrite_current(self, &data);
     }
 }
 

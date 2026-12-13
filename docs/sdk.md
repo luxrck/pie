@@ -45,7 +45,7 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 **控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
 
-**改写工具调用**（SDK 面能做，与 wasm 扩展的 `event-set-data` 同一条路）：
+**改写工具调用**（SDK 面能做，与 wasm 扩展的 `current_event::set_data` 同一条路）：
 
 ```rust
 use pie::event::{Event, TurnEvent};

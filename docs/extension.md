@@ -69,7 +69,7 @@ session.on("tool_call", lambda event, S: S.cancel())
 
 | 废弃 | 为什么 |
 |---|---|
-| 决策点 / `Reply`（`Allow`/`Deny`/`ReplaceArgs`/`Abort`）god-enum | 换成**一条极小的同步通道**：订阅回调返回 `Ok(())` / `Err(理由)` —— 两态，没有枚举。**改写**走「改掉手上那份事件」（Rust 订阅者拿 `&mut Event`；wasm 扩展调 `host.event-set-data`），白名单在 `event::apply_rewrite` —— 仍然**没有枚举**。 |
+| 决策点 / `Reply`（`Allow`/`Deny`/`ReplaceArgs`/`Abort`）god-enum | 换成**一条极小的同步通道**：订阅回调返回 `Ok(())` / `Err(理由)` —— 两态，没有枚举。**改写**走「改掉手上那份事件」（Rust 订阅者拿 `&mut Event`；wasm 扩展调 `current_event::set_data`），白名单在 `event::apply_rewrite` —— 仍然**没有枚举**。 |
 | `Ctx { facts, caps }` / `CtxFacts` | 它的两半就是 `S` 的**属性**与**方法**，不需要额外一个类型 |
 | `Action` 枚举 | 线上形状就是「**方法名 + 参数**」（`{"method":…,"args":…}`），Rust 侧不再平行维护一份词表 |
 | hooks 清单（`"hooks": ["before_tool", …]`） | 只有一份订阅清单（`"subscribe"`） |

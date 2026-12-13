@@ -5345,7 +5345,7 @@ mod tests {
         rt.block_on(async {
             let s = session();
             let (events, _sub) = collect_turn_events(&s);
-            // 白名单：`tool_call` 的 `arguments`（与 wasm 扩展 `event-set-data` 同一条路）
+            // 白名单：`tool_call` 的 `arguments`（与 wasm 扩展 `current_event::set_data` 同一条路）
             let _rewrite = s.on("tool_call", |event| {
                 if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
                     *arguments = r#"{"command":"echo rewritten"}"#.to_string();

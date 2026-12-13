@@ -34,7 +34,37 @@ ESC 宽度 0 被丢掉，剩下的参数字节就成正文）。而且那串字�
 验收：684 lib（+9：`text::sanitize` 7 条 + `to_api` 剥除 + 工具正文上色/展开 tab）、
 694（`--features wasm`）、79 pytest、14 集成全绿；clippy 10 / fmt 干净。
 
-## 2026-12-13（扩展能**改写**工具调用了：一套 `event-*` 覆盖全部事件，没有 verdict 枚举）
+## 2026-12-13（把当前事件的读写从 `host` 拆成独立的 `current-event` interface）
+
+上一版是 `host.event-kind` / `event-data` / `event-set-data` 三个自由函数，靠前缀分组。
+问题：`host::event_set_data(...)` 读起来像“能拿到事件对象”，而实际上**只有“当前这一个”**，
+且只在 `on-event` 回调内有值。
+
+试过但**不行**的：放进 `interface events` —— 那是 **export**（guest 实现、宿主调），而读/改是
+guest **调**宿主 → 方向反了（硬做成 `import events; export events;` 会生成两套同名 trait，可读性更差）。
+试过但**不做**的：`resource event`（`host::event::set_data(ev)` 那种）—— 它需要 `ResourceTable`，
+而 host impl 挂在 `Ctx` 上（`HasData::Data = &mut Ctx`），要做得先把 46 处 `self.` 迁到 `self.ctx.`；
+而 resource 的主要收益（多句柄）我们**没有场景**：现在没有嵌套事件的路径（`host.call-tool` 直接
+`registry.dispatch`，不发事件），guest 永远只看到一个事件。
+
+落地：
+
+```wit
+interface current-event { kind: func() -> string; data: func() -> string; set-data: func(data: string); }
+world tool      { import host; import current-event; … }
+world extension { import host; import current-event; export events; }
+```
+
+- guest 侧：`current_event::kind()` / `data()` / `set_data(json)`（命名空间与方向都对）。
+- 宿主：新增两个 `…::current_event::Host` impl（tool / extension 各一个，各 3 行转发到
+  `current_kind` / `current_data` / `rewrite_current`）；**不需要**那 46 处迁移。
+- 顺手改掉 `EventSlot` 的错注释：原来写「guest 可以在回调里 call-tool 再触发一轮事件」，
+  **这句是错的**（`call_tool` 直接 dispatch、不发事件）。准确说法：栈是防御性的，为将来「嵌套
+  调用也发事件」留的余地，现在深度永远是 1。
+
+验收：698 lib（`--features wasm`）、687（默认）、fmt 干净。
+
+## 2026-12-13（扩展能**改写**工具调用了：一套事件面覆盖全部事件，没有 verdict 枚举）
 
 用户的三条约束：扩展主力是 wasm；不想手写一套 JSONL 协议；**不想每个事件都设计一套词表**。
 于是选了「**一个可变事件句柄 + JSON**」，而不是 pi 那种「每事件一个 `*EventResult`」

@@ -129,25 +129,31 @@ interface host {
     ///
     /// `level`：0 = debug / 1 = info / 2 = warn（目前都归到宿主的 warn 通道）。
     log: func(level: u8, message: string);
+}
 
-    // ---------------------------------------------------------------- 当前事件（观察 / 改写）
-
+/// **当前事件**（`events.on-event` 回调期间有效）：读 + 改。
+///
+/// 为什么单独一个 interface（而不是塞进 `host` 或 `events`）：
+///   - `events` 是 **export**（guest 实现、宿主调），而这三个是 guest **调**宿主的 → 方向反了；
+///   - 放在 `host` 里靠 `event-` 前缀分组，guest 侧写出来是 `host::event_set_data(...)`，容易误以为
+///     “能拿到事件对象”。单独一个 interface → `current_event::set_data(...)`，命名空间就是对的。
+interface current-event {
     /// 当前事件的**名字**（`turn_start` / `tool_call` / `cwd_changed` …，与 Python 绑定同一份词表）。
     ///
     /// ⚠ **只在 `events.on-event` 回调内有效**（其余时候是空串）：宿主在调 `on-event` 前把
     /// 事件放进来，返回后取走。同一个回调里的事件从头到尾是**同一份**（可以读完再改）。
-    event-kind: func() -> string;
+    kind: func() -> string;
 
     /// 当前事件的**线上 JSON**（与 Python 绑定 / 宿主协议同一个 dict；`tool_call` 的 `arguments`
     /// 已经是**解析后的对象**，改它就用对象或字符串都行）。
-    event-data: func() -> string;
+    data: func() -> string;
 
     /// **改写**当前事件（整份 JSON 交回）。
     ///
     /// 只对「动作前」的事件生效：现在只有 `tool_call` 的 `name` / `arguments` 会被应用
     /// （换工具、改参数），其余事件交回来等于没改（白名单在宿主侧）。要**否决**当前调用，
     /// 不从 `on-event` 返回理由（那条不是改）。
-    event-set-data: func(data: string);
+    set-data: func(data: string);
 }
 
 /// **扩展**（常驻实例）能收到的事件。
@@ -185,6 +191,7 @@ interface events {
 
 world tool {
     import host;
+    import current-event;
 
     /// 组件自报的 **manifest**（JSON 文本）—— 等价 bin 工具的 `<exec> --schema`。
     ///
@@ -237,5 +244,6 @@ world tool {
 /// **扩展** = 常驻实例：建会话时实例化一次，之后收事件回调（而不是被模型调用）。
 world extension {
     import host;
+    import current-event;
     export events;
 }
