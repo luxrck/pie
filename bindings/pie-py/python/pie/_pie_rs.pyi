@@ -6,7 +6,15 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 
 from ._tool import Tool
 from pathlib import Path
@@ -647,19 +655,23 @@ class Chat:
         """
     def max_steps(self, n: int) -> Chat:
         """每步的步数上限（= Rust `Chat::max_steps`）。"""
+        ...
     def tools(self, tools: str | Registry | None = ...) -> Chat:
-        """**从这一步起**换工具集。`None` / `""` = 无工具；`"core"` = 内置全量；
-        `"read,ls"` = 按 `--tools` 说明；`pie.Registry` = 整张表。"""
-        """**从这一步起**换工具集（= Rust `Chat::tools`）：`"read,ls"` 或一张 `pie.Registry`。
+        """**从这一步起**换工具集（= Rust `Chat::tools`）：`"core"` = 内置全量、
+        `"read,ls"` = 按 `--tools` 说明、`None` / `""` = 无工具、`pie.Registry` = 整张表。
 
         不消耗回合：`p.chat(a).tools("read").chat(b)` —— `a` 用 `Pie` 的默认，`b` 用 `read`。
         """
+        ...
     def parallel_tools(self, on: bool) -> Chat:
         """工具并行（= Rust `Chat::parallel_tools`）。"""
+        ...
     def max_turns(self, n: int) -> Chat:
         """最多跑几个回合（全局上限；含 `then` 的链**必须**配它）。"""
+        ...
     def on_turn(self, f: Callable[[int, int, str], Any]) -> Chat:
         """每轮钩子：`f(index, stage_index, answer)`（两个 index 都 0 起）。"""
+        ...
     def run(self) -> Coroutine[Any, Any, dict[str, Any]]: ...
     def __await__(self) -> Any: ...
 

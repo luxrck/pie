@@ -128,7 +128,7 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
 
 
 @overload
-def tool(fn: Callable[..., str | dict[str, Any]]) -> Tool: ...
+def tool(name: Callable[..., str | dict[str, Any]]) -> Tool: ...
 
 
 @overload
@@ -158,6 +158,10 @@ def tool(
     tool_name = name if isinstance(name, str) else None
 
     def decorate(fn: Callable[..., str | dict[str, Any]]) -> Tool:
+        # `__name__` 不是所有 callable 都有（`functools.partial` / 自定义对象）——
+        # 以前直接 `fn.__name__` 会在那种写法上 AttributeError（静默丢掉那个工具），
+        # 而且它也是类型上的错（`Callable` 不保证这个属性）。
+        fname = getattr(fn, "__name__", "tool")
         sig = inspect.signature(fn)
         try:
             hints = get_type_hints(fn)  # 处理 `from __future__ import annotations` 的字符串注解
@@ -175,7 +179,7 @@ def tool(
                 )
                 if index != 1 or not positional:
                     raise TypeError(
-                        f"{fn.__name__}: 会话代理（`S: SessionProxy`）必须是第一个位置参数"
+                        f"{fname}: 会话代理（`S: SessionProxy`）必须是第一个位置参数"
                         f"（现在它在第 {index} 位）"
                     )
                 continue  # 不进 schema：它由宿主注入，不是模型给的
@@ -183,7 +187,7 @@ def tool(
                 continue  # 下划线开头的参数是注入项，不进 schema
             if pname == "S":
                 raise TypeError(
-                    f"{fn.__name__}: 参数 S 要标注成 `S: SessionProxy`（它由宿主注入，不是模型给的）"
+                    f"{fname}: 参数 S 要标注成 `S: SessionProxy`（它由宿主注入，不是模型给的）"
                 )
             if parameters and pname in parameters:
                 schema = parameters[pname]
@@ -197,9 +201,9 @@ def tool(
             props[pname] = schema
             if param.default is inspect.Parameter.empty:
                 required.append(pname)
-        desc = description or (fn.__doc__ or fn.__name__).strip().splitlines()[0]
+        desc = description or (fn.__doc__ or fname).strip().splitlines()[0]
         return Tool(
-            name=tool_name or fn.__name__,
+            name=tool_name or fname,
             description=desc,
             parameters={"type": "object", "properties": props, "required": required},
             handler=fn,

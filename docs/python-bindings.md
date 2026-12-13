@@ -436,6 +436,12 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
   一条不联网。`PIE_HOME` 指到 tmp 目录 → 不碰真实 `~/.pie`（`ephemeral` 不落盘另有断言）。
 - `.gitignore` 加了 `pie/bindings/*/target/`（这个 crate 有自己的 target/）。
 - 绑定侧 dev 环境：`bindings/pie-py/.venv`（maturin + pytest）。
+- **类型检查：`uvx ty check python/pie`**（2026-12-13 起）。Astral 的 `ty`（Rust，极快，零安装 ——
+  `uvx` 直接拉），只查 `python/pie`（含手写的 `.pyi`），**不查 `tests/`**（那里的类型宽松，52 条噪声）。
+  第一次跑就在存根里找到 9 条真问题（`Awaitable` 未导入、`Chat` 方法缺 `...` 导致隐式返回
+  `None`、`_tool.py` 里对 `Callable` 取 `__name__`）。
+  ⚠ `ty` **没有** `stubtest` 等价物（只有 `check` / `server`）—— “`.pyi` 与方法名/签名与 Rust
+  实现是否一致”仍靠 `tests/test_stub_parity.py`，以及（要更彻底时）`python -m mypy.stubtest pie`。
 
 ### 按次旋钮补齐：`reasoning_effort` / `response_format`（2026-10-04）
 
