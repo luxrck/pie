@@ -2,6 +2,44 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（会话事件总线：删掉没人用的后台派发 + 修四处漂移）
+
+起因是「`Pie::on` 能听哪些事件、怎么把它做完备」的梅理。梅理后发现 14 个事件名里有两类问题，
+这一轮只做**低风险那半**（能力扩充留待下轮）：
+
+**1. 删掉「后台派发」半套**（`EventBus::send(event, non_blocking)` → `send(event)`）。
+
+那套东西（懒起的 `pie-events` 线程 + 无界 `mpsc`）写了但**全仓零生产点、零测试**：
+
+- 它只是把「监听者拖慢回合」换成「队列无界涨」（`enqueue` 自己的注释就写了不吃背压）；
+- `close` 发在 `Session::Drop` —— 异步的话它刚排进队列就随总线销毁，**最后一条事件最可能丢**；
+- 否决（`tool_call`）必须等回话，异步那条只能把理由丢了。
+
+参照 `../pi`：它的 `Agent.subscribe` 也是「直接调每个监听者」，慢消费者的解法是 `await`（把慢
+变成背压，`rpc-mode` 甚至订一个空 listener 专门卡 stdout），**根本没有后台线程这个选项**。
+要异步就一个做法：监听者自己往 channel 一丢（TUI / 绑定现在就是这么干的）。
+
+**2. 修四处漂移**（都是「名字/形状与实现对不上」）：
+
+- **wasm 扩展的 `tool_call` 拿得到调用 id 了**：`attach_wasm_extensions` 过去 match 时只取
+  `name`/`arguments`，然后给 `on_tool_call` 传死空串（注释还写着「事件里没有调用 id（v1）」——
+  其实早有了）。WIT 的 `tool-call{id,…}` 一直有，现在原样递进去（同名工具并行靠它区分）。
+- **`docs/internals.md` 的事件形状按 `event.rs` 重写**：旧文写的是
+  `ToolResult{name, text, arguments, images}`（**没有 `images`**，且缺 `id`/`status`）与
+  `ToolCall{name, arguments}`（缺 `id`）。同时补上「派发一律同步」和「两个死名字」。
+- **Python 侧不再手抄事件名清单**：新增 `pie.event_names()`（= `Event::NAMES` 的投影），
+  `Session.on` 的 docstring / `__init__.py` / `.pyi` 一处指向它。原来那张 14 个名字的表在
+  三处各手抄一份，必定漂——而 `cwd_changed` / `start` **根本没有生产点**，抄的人会以为订得到。
+- `docs/extension.md` 的出口那行同步（`send(event)` 单参数）。
+
+**顺带**：上一轮改 `/clear` 文案时漏了 `clear_archives_window_and_reset_wipes_history` 里
+「提示要给真实目录」那条断言（它是当时为了纠「写死 `~/.pie/windows/`」加的）。现在提示不再带
+路径，所以断言改成：文案只带块数、**不带 `/`**；窗口块是否真落在会话目录的 `windows/` 改由
+**文件系统**验。
+
+验收：671 lib 全绿（删 1 条 `non_blocking_send_delivers_off_thread_and_in_order`）、21 集成全绿，
+clippy 10（既有那批）/ fmt 干净；`bindings/pie-py` `cargo check` 通过。
+
 ## 2026-12-13（`/clear` 的提示砍成一句）
 
 以前是 `已切换新窗口（现有 N 个历史窗口块，原文在 <会话目录>/windows/，可经指针回查）`。

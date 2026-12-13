@@ -313,12 +313,9 @@ impl Drop for Session {
         if !self.persist.durable && self.path.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
-        self.bus.send(
-            Event::Session(SessionEvent::Close {
-                id: config::name_of(&self.path),
-            }),
-            None,
-        );
+        self.bus.send(Event::Session(SessionEvent::Close {
+            id: config::name_of(&self.path),
+        }));
     }
 }
 
@@ -536,13 +533,10 @@ impl Session {
         self.llm.set_max_output_limit(None);
         if previous != name {
             self.log_llm_change();
-            self.bus.send(
-                Event::Session(SessionEvent::ModelChanged {
-                    previous,
-                    current: name.to_string(),
-                }),
-                None,
-            );
+            self.bus.send(Event::Session(SessionEvent::ModelChanged {
+                previous,
+                current: name.to_string(),
+            }));
         }
     }
 
@@ -1297,7 +1291,7 @@ impl Session {
         };
         self.messages.push(message);
         self.ids.push(id);
-        self.bus.send(Event::Turn(event), None);
+        self.bus.send(Event::Turn(event));
     }
 
     /// 订阅本会话的事件（`name`：`"*"` = 全部，其余 = 只要这一类，见 [`Event::name`]）。
@@ -1473,12 +1467,9 @@ impl Session {
         self.cancel.reset();
         // 先把出口 clone 出来（`EventBus` 内部是 `Arc`）：之后就不必再借 `self`。
         let bus = self.bus.clone();
-        bus.send(
-            Event::Session(SessionEvent::TurnStart {
-                input: input.event_input(),
-            }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::TurnStart {
+            input: input.event_input(),
+        }));
         let result = self
             .aturn_inner(input, max_steps, parallel_tools, request_options)
             .await;
@@ -1489,14 +1480,11 @@ impl Session {
             Ok(answer) => (answer.clone(), None),
             Err(e) => (String::new(), Some(e.to_string())),
         };
-        bus.send(
-            Event::Session(SessionEvent::TurnDone {
-                answer,
-                error,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::TurnDone {
+            answer,
+            error,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }));
         result
     }
 
@@ -1586,12 +1574,9 @@ impl Session {
                     _ => None,
                 });
                 if !use_stream {
-                    bus.send(
-                        Event::Turn(TurnEvent::Answer {
-                            text: answer.clone().unwrap_or_default(),
-                        }),
-                        None,
-                    );
+                    bus.send(Event::Turn(TurnEvent::Answer {
+                        text: answer.clone().unwrap_or_default(),
+                    }));
                 }
                 done = true;
                 break;
@@ -1638,12 +1623,9 @@ impl Session {
                 answer = step.answer;
                 if !use_stream {
                     // 非流式：正文从没被推过 → 用 answer 事件交出去（流式下已增量推过）
-                    bus.send(
-                        Event::Turn(TurnEvent::Answer {
-                            text: answer.clone().unwrap_or_default(),
-                        }),
-                        None,
-                    );
+                    bus.send(Event::Turn(TurnEvent::Answer {
+                        text: answer.clone().unwrap_or_default(),
+                    }));
                 }
                 done = true;
                 break;
@@ -1672,12 +1654,9 @@ impl Session {
             // 历史里留一条终止消息，并把它当本轮答复
             self.push_message(Message::assistant(CANCEL_TEXT));
             if !use_stream {
-                bus.send(
-                    Event::Turn(TurnEvent::Answer {
-                        text: CANCEL_TEXT.to_string(),
-                    }),
-                    None,
-                );
+                bus.send(Event::Turn(TurnEvent::Answer {
+                    text: CANCEL_TEXT.to_string(),
+                }));
             }
             return Ok(CANCEL_TEXT.to_string());
         }
@@ -1847,12 +1826,12 @@ impl Session {
                 ChunkEvent::ContentDelta(d) => {
                     let ev = TurnEvent::ContentDelta { text: d };
                     clock.on(&ev);
-                    bus.send(ev.into(), None);
+                    bus.send(ev.into());
                 }
                 ChunkEvent::ReasoningDelta(d) => {
                     let ev = TurnEvent::ReasoningDelta { text: d };
                     clock.on(&ev);
-                    bus.send(ev.into(), None);
+                    bus.send(ev.into());
                 }
                 ChunkEvent::ToolCallDelta { .. } => {}
             },
@@ -2334,16 +2313,13 @@ impl Session {
             let finished = outcome
                 .clone()
                 .unwrap_or_else(|| ToolOutput::text(CANCEL_TEXT).cancelled());
-            bus.send(
-                Event::Turn(TurnEvent::ToolResult {
-                    id: calls[index].id.clone(),
-                    name: calls[index].function.name.clone(),
-                    text: finished.to_text().clone(),
-                    arguments: calls[index].function.arguments.clone(),
-                    status: finished.status,
-                }),
-                None,
-            );
+            bus.send(Event::Turn(TurnEvent::ToolResult {
+                id: calls[index].id.clone(),
+                name: calls[index].function.name.clone(),
+                text: finished.to_text().clone(),
+                arguments: calls[index].function.arguments.clone(),
+                status: finished.status,
+            }));
             outcomes[index] = outcome;
         }
         outcomes
@@ -3012,14 +2988,11 @@ impl Session {
     pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
         let (stats, events) = self.compact_inner(mode);
         for e in &events {
-            self.bus.send(
-                Event::Session(SessionEvent::Compacted {
-                    level: e.level(),
-                    path: e.raw_path().to_path_buf(),
-                    hash: e.hash().to_string(),
-                }),
-                None,
-            );
+            self.bus.send(Event::Session(SessionEvent::Compacted {
+                level: e.level(),
+                path: e.raw_path().to_path_buf(),
+                hash: e.hash().to_string(),
+            }));
         }
         stats
     }
@@ -3458,13 +3431,10 @@ impl Session {
             // `/clear` 把整个窗口归档成一页摘要 → 实上下文大降，旧水位作废
             self.compaction.watermark_stale = true;
             self.compaction.events.push(event);
-            self.bus.send(
-                Event::Session(SessionEvent::Cleared {
-                    archived: path.clone(),
-                    count: before,
-                }),
-                None,
-            );
+            self.bus.send(Event::Session(SessionEvent::Cleared {
+                archived: path.clone(),
+                count: before,
+            }));
             self.compaction.windows.push(path);
         }
         self.push_compaction_ops(ops);
@@ -3716,11 +3686,16 @@ impl Session {
                     let view = view.clone();
                     // 同步回调：返回 `Err(理由)` = 否决（`aturn` 会把它写成 `[策略拒绝] …`）。
                     subs.push(bus.on("tool_call", move |event| {
-                        let Event::Turn(TurnEvent::ToolCall { name, arguments }) = event else {
+                        let Event::Turn(TurnEvent::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        }) = event
+                        else {
                             return Ok(());
                         };
-                        // 事件里没有调用 id（v1），用 `name` 兜底 —— 扩展只需要「哪次调用」。
-                        match for_cb.on_tool_call(&view, "", name, arguments) {
+                        // `id` 原样递进去：同名工具并行时，扩展靠它区分“哪一次调用”。
+                        match for_cb.on_tool_call(&view, id, name, arguments) {
                             Some(reason) => Err(reason),
                             None => Ok(()),
                         }
@@ -4086,14 +4061,11 @@ impl Session {
 /// 把压缩事件推给订阅者（TUI 的进度提示靠它）。
 fn send_compacted(bus: &EventBus, events: &[context::CompactEvent]) {
     for e in events {
-        bus.send(
-            Event::Session(SessionEvent::Compacted {
-                level: e.level(),
-                path: e.raw_path().to_path_buf(),
-                hash: e.hash().to_string(),
-            }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::Compacted {
+            level: e.level(),
+            path: e.raw_path().to_path_buf(),
+            hash: e.hash().to_string(),
+        }));
     }
 }
 

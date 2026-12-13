@@ -398,9 +398,7 @@ impl PySession {
 
     /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 dict（形状与 `turn(on_event=…)` 同一套）。
     ///
-    /// `kind` = **事件名**（就是 dict 里的 `type`：`content_delta` / `reasoning_delta` / `tool_call` /
-    /// `tool_result` / `message` / `answer` / `turn_start` / `turn_done` / `compacted` / `cleared` /
-    /// `model_changed` / `cwd_changed` / `start` / `close`），`"*"` = 全部。
+    /// `kind` = **事件名**（就是 dict 里的 `type`；清单见 `pie.event_names()`，别在这里手抄），`"*"` = 全部。
     /// 只要某几类就分别订 —— Rust 侧**根本不会为没订的事件建 dict**（尤其那两个增量）。
     ///
     /// **回调可以否决**：返回 `None`（或什么都不返回）= 通过；返回一个字符串 = 否决，

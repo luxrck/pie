@@ -28,6 +28,7 @@ __all__ = [
     "Llm",
     "Pie",
     "arun",
+    "event_names",
     "list_sessions",
     "session_dir",
     "run",
@@ -559,6 +560,9 @@ def allm(
     """`llm` 的**异步**版：跑在进程级 runtime 上（不占线程）；⚠ 要求运行中的 asyncio loop。"""
 
 def version() -> str: ...
+
+def event_names() -> list[str]:
+    """事件名清单（= ``Session.on(kind, cb)`` 的 ``kind``；``"*"`` 之外的值都来自这里）。"""
 
 # ---------------------------------------------------------------- Chat（对话流）
 

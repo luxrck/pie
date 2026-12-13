@@ -19,10 +19,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, RwLock, Weak};
 
 use crate::llm::Message;
-use crate::sync::{LockExt, ReadExt, WriteExt};
+use crate::sync::{ReadExt, WriteExt};
 use crate::tools::Status;
 use serde::{Deserialize, Serialize};
 
@@ -434,10 +434,11 @@ impl From<SessionEvent> for Event {
 
 /// 事件出口：**发射器 + 订阅**。`Session` 全程持有它，任何位置（含 `aturn` 之外）都能 `send`。
 ///
-/// **默认同步**（`non_blocking` 为 `None` / `Some(false)`）：就在调用方那条线程上按注册顺序逐个调监听者
-/// ——所以：
-///   - 要异步 / 跨线程的消费者，**自己在监听者里往 channel 一丢**（TUI 与绑定就是这么干的），
-///     或直接把 `non_blocking` 给 `Some(true)`（那就走后台派发线程）；
+/// **一律同步**：就在发事件那条线程上、按注册顺序逐个调完监听者才返回 —— 所以：
+///   - 要异步 / 跨线程的消费者，**自己在监听者里往 channel 一丢**（TUI 与绑定就是这么干的）；
+///   - 没有「后台派发」这个选项（无界队列 + 派发线程那套 2026-12-13 删了）：它把「拖慢回合」
+///     换成「队列无界涨」，而消费者一行 channel 就能自救 —— 详见 `docs/CHANGELOG.md`；
+///   - 同一线程上注册顺序 = 调用顺序（`send` 返回时所有监听者都已跑完，这条也是 `close` 能收到的前提）；
 ///   - ⚠ 监听者**不该阻塞**（它跑在回合的那条线程上，阻塞会把回合拖慢）；
 ///   - ⚠ 监听者**不该碰同一个 `Session`**（`aturn` 正持有 `&mut Session`，重入要么借用冲突要么死锁）。
 ///
@@ -461,10 +462,8 @@ type Listener = (
 #[derive(Default)]
 struct BusInner {
     next_id: AtomicU64,
-    /// 监听者表（同步派发时先快照再调，见 [`EventBus::dispatch`]）。
+    /// 监听者表（派发时先快照再调，见 [`EventBus::dispatch`]）。
     listeners: RwLock<Vec<Listener>>,
-    /// 异步派发的入口：**第一次 `send(.., Some(false))` 才起线程**（没人用异步就不起）。
-    queue: Mutex<Option<std::sync::mpsc::Sender<Event>>>,
 }
 
 impl std::fmt::Debug for EventBus {
@@ -567,16 +566,9 @@ impl EventBus {
 
     /// 扇出给所有监听者（**不等回话**）。要回话用 [`EventBus::ask`]。
     ///
-    /// `non_blocking`：`None` / `Some(false)` = **同步**（默认：就在调用方这条线程上、按注册顺序
-    /// 逐个调完才返回）；`Some(true)` = 丢进后台派发线程、立刻返回（观察者慢也拖不住回合）。
-    ///
-    /// ⚠ 两种模式混用时，同一个监听者**可能被并发调用**（同步那条在调用方线程、异步那条在派发
-    /// 线程上），跨路径的相对顺序也不保证（各自路径内才是 FIFO）——监听者该自己保证可重入。
-    pub fn send(&self, event: Event, non_blocking: Option<bool>) {
-        if non_blocking.unwrap_or(false) {
-            self.enqueue(event);
-            return;
-        }
+    /// **同步**：就在发事件这条线程上、按注册顺序逐个调完才返回（观察者慢就拖住这条线程——
+    /// 不想要这种影响？自己在监听者里往 channel 一丢）。按名字过滤 `None` 的监听者也都调。
+    pub fn send(&self, event: Event) {
         let denials = self.dispatch(&event);
         if !denials.is_empty() {
             // `send` 这条路是「陈述句」（回合边界、正文增量…），没有「动作前」的语义 ——
@@ -592,12 +584,12 @@ impl EventBus {
     /// 派发**并收集回话**：返回所有否决理由（空 = 通过），按**注册顺序**。
     ///
     /// 只有「动作前」的事件该走这条（现在只有 `tool_call`）——调用方拿理由去决定做不做。
-    /// **不走异步派发**（要回话就不能丢后台），也不短路（理由要全，见 `docs/extension.md`）。
+    /// 也不短路：理由要全（见 `docs/extension.md`）。
     pub fn ask(&self, event: &Event) -> Vec<String> {
         self.dispatch(event)
     }
 
-    /// 同步派发（`send` 的默认路径；派发线程也走它）。返回所有否决理由。
+    /// 同步派发（`send` / `ask` 的唯一路径）。返回所有否决理由。
     ///
     /// 先**快照**监听者表再调用：监听者在自己里面 `on` / drop 订阅时不会和这里抢锁
     /// （同线程持读锁再取写锁就是死锁）。
@@ -618,32 +610,6 @@ impl EventBus {
             }
         }
         denials
-    }
-
-    /// 异步派发：把事件交给后台线程（懒起、一个总线一个），**立刻返回**。
-    ///
-    /// 队列是**无界** `mpsc`：观察者慢只会让事件积压，既拖不住回合、也**不吃背压**。
-    /// 「有界 + 满则丢 + 丢弃计数」等真接上远端观察者（`docs/extension.md` 的观察轴）再加。
-    fn enqueue(&self, event: Event) {
-        let mut slot = self.inner.queue.lock_ok();
-        let sender = slot.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Event>();
-            // 线程里只持 `Weak`：总线没人要了 → `Sender`（住在 `BusInner` 里）随之 drop
-            // → `recv` 断开 → 线程自己退出，不会把 `BusInner` 吊着不死。
-            let inner = Arc::downgrade(&self.inner);
-            let _ = std::thread::Builder::new()
-                .name("pie-events".to_string())
-                .spawn(move || {
-                    while let Ok(event) = rx.recv() {
-                        let Some(inner) = inner.upgrade() else { break };
-                        // 后台派发不问回话（没人等）→ 理由丢掉
-                        EventBus { inner }.dispatch(&event);
-                    }
-                });
-            tx
-        });
-        // 线程起不来 / 通道已断 → 直接丢：观察者少收一条不该影响回合。
-        let _ = sender.send(event);
     }
 
     /// 当前监听者数量（测试 / 诊断）。
@@ -676,21 +642,17 @@ mod tests {
         }
         assert_eq!(bus.listener_count(), 2);
 
-        bus.send(
-            Event::Session(SessionEvent::TurnStart { input: "hi".into() }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::TurnStart {
+            input: "hi".into(),
+        }));
         // 按**注册顺序**收到
         assert_eq!(got.lock().unwrap().as_slice(), ["a:hi", "b:hi"]);
 
         drop(subs.pop()); // 退订 b
         assert_eq!(bus.listener_count(), 1);
-        bus.send(
-            Event::Session(SessionEvent::TurnStart {
-                input: "again".into(),
-            }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::TurnStart {
+            input: "again".into(),
+        }));
         assert_eq!(got.lock().unwrap().len(), 3, "{:?}", got.lock().unwrap());
     }
 
@@ -729,47 +691,12 @@ mod tests {
                 Ok(())
             }
         });
-        bus.send(
-            Event::Session(SessionEvent::Start {
-                id: "x".into(),
-                resume: false,
-            }),
-            None,
-        );
+        bus.send(Event::Session(SessionEvent::Start {
+            id: "x".into(),
+            resume: false,
+        }));
         assert_eq!(bus.listener_count(), 2);
         assert_eq!(kept.lock().unwrap().len(), 1);
-    }
-
-    /// `Some(true)`：`send` 立刻返回，事件随后仍**按序**到达（后台派发线程里叫监听者）。
-    #[test]
-    fn non_blocking_send_delivers_off_thread_and_in_order() {
-        let bus = EventBus::new();
-        let got: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-        let _sub = bus.on("*", {
-            let got = Arc::clone(&got);
-            move |e: &Event| {
-                if let Event::Session(SessionEvent::Cleared { count, .. }) = e {
-                    got.lock().unwrap().push(*count);
-                }
-                Ok(())
-            }
-        });
-        for n in 0..64usize {
-            bus.send(
-                Event::Session(SessionEvent::Cleared {
-                    archived: PathBuf::from("/tmp/w"),
-                    count: n,
-                }),
-                Some(true),
-            );
-        }
-        // 等后台线程追平（有上限，免得坏了就挂住）
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while got.lock().unwrap().len() < 64 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let got = got.lock().unwrap().clone();
-        assert_eq!(got, (0..64usize).collect::<Vec<_>>(), "少了或乱了：{got:?}");
     }
 
     /// 只订一个事件名：别的名字不进来（宿主 / 绑定靠这个关掉不需要的流量）。
@@ -784,18 +711,12 @@ mod tests {
                 Ok(())
             }
         });
-        bus.send(
-            Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
-            None,
-        );
-        bus.send(
-            Event::Turn(TurnEvent::ToolCall {
-                id: "c1".into(),
-                name: "read".into(),
-                arguments: "{}".into(),
-            }),
-            None,
-        );
+        bus.send(Event::Turn(TurnEvent::ContentDelta { text: "x".into() }));
+        bus.send(Event::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        }));
         assert_eq!(got.lock().unwrap().as_slice(), ["tool_call"]);
     }
 
@@ -814,19 +735,13 @@ mod tests {
         });
         let handle = owning.keep_alive();
         drop(handle); // 非拥有句柄丢了 → 不该退订
-        bus.send(
-            Event::Turn(TurnEvent::ContentDelta { text: "x".into() }),
-            None,
-        );
+        bus.send(Event::Turn(TurnEvent::ContentDelta { text: "x".into() }));
         assert_eq!(*hits.lock().unwrap(), 1, "非拥有句柄 drop 不该退订");
 
         // handle 已经丢了，这里再造一个来显式退订
         let closer = owning.keep_alive();
         closer.close();
-        bus.send(
-            Event::Turn(TurnEvent::ContentDelta { text: "y".into() }),
-            None,
-        );
+        bus.send(Event::Turn(TurnEvent::ContentDelta { text: "y".into() }));
         assert_eq!(*hits.lock().unwrap(), 1, "close() 之后不再收到");
     }
 

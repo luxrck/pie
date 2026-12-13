@@ -7387,14 +7387,22 @@ mod tests {
         app.command("clear");
         let notice = last_notice(&app);
         assert!(notice.contains("窗口块"), "{notice}");
+        // 提示要**简略**（2026-12-13 用户要求）：只留前半句，不再带路径…
         assert!(
-            dir.join("sessions").exists(),
-            "窗口块落在会话目录下的 windows/"
+            notice.contains("个历史窗口块") && !notice.contains('/'),
+            "提示该只带块数、不带路径：{notice}"
         );
+        // …但窗口块**确实**落在会话目录下的 `windows/`（改由文件系统验，不再靠提示文本）。
+        let windows = std::fs::read_dir(dir.join("sessions"))
+            .expect("会话目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().join("windows"))
+            .find(|p| p.is_dir())
+            .expect("窗口块落在会话目录下的 windows/");
         assert!(
-            notice.contains(&*dir.join("sessions").display().to_string())
-                && !notice.contains(".pie/windows"),
-            "提示要给真实目录（会话目录下的 windows/）：{notice}"
+            std::fs::read_dir(&windows).expect("可读").next().is_some(),
+            "windows/ 里要真有一块：{}",
+            windows.display()
         );
         assert!(
             app.transcript

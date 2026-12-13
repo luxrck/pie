@@ -289,11 +289,16 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
   （`Session::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
 - 事件形状（**词汇表一处定义**：`event.rs` 的 serde `tag = "type"` + `rename_all = "snake_case"`，
-  `Event::name()` 与之一致、有契约测试钉住）：`TurnEvent::{ContentDelta{text}, ReasoningDelta{text},
-  ToolCall{name, arguments}, ToolResult{name, text, arguments, images}, Message{message}, Answer{text}}`
-  （`content_delta` / `reasoning_delta` / … 就是线上 `type` 值）；会话侧 `SessionEvent::{TurnStart, TurnDone,
-  Compacted, Cleared, ModelChanged, CwdChanged, Start, Close}`。**订阅按名字**：`Session::on(kind, f)` / 绑定的
-  `Session.on(kind, cb)`，`"*"` = 全部；Rust 侧不会为没订的事件建 dict。
+  `Event::name()` 与之一致、有契约测试钉住；字段以 `event.rs` 为准，本节只列形）：
+  `TurnEvent::{ContentDelta{text}, ReasoningDelta{text}, ToolCall{id, name, arguments},
+  ToolResult{id, name, text, arguments, status}, Message{message}, Answer{text}}`
+  （`content_delta` / `reasoning_delta` / … 就是线上 `type` 值）；会话侧 `SessionEvent::{TurnStart{input},
+  TurnDone{answer, error, elapsed_ms}, Compacted{level, path, hash}, Cleared{archived, count},
+  ModelChanged{previous, current}, CwdChanged{to}, Start{id, resume}, Close{id}}`。
+  **订阅按名字**：`Session::on(kind, f)` / 绑定的 `Session.on(kind, cb)`，`"*"` = 全部；
+  Rust 侧不会为没订的事件建 dict。**派发一律同步**（无后台队列）：发事件那条线程挨个调监听者，
+  慢监听者拖的就是它；要异步自己在监听者里往 channel 一丢。（`cwd_changed` / `start` 两个名字
+  有词表项但**没有生产点** —— 订了收不到，待接或待删。）
   ⚠ `message`（一条完整消息组装好了）与 `close`（会话销毁，`Drop`）是后加的两个：前者与 `messages`
   里那条**一一对应**（`push_message` 是唯一写入口，user / assistant / tool / 取消与失败的收尾回执都走它）；
   后者的触发点就是 `Session` 的 `Drop`（发事件的线程＝drop 的那条）。

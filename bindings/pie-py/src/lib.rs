@@ -398,12 +398,21 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// 事件名清单（= `session.on(kind, cb)` 的 `kind`；`"*"` 之外的值都来自这里）。
+///
+/// 唯一事实来源是 Rust 的 `Event::NAMES` —— 别在 Python 侧手抄名单。
+#[pyfunction]
+fn event_names() -> Vec<&'static str> {
+    pie::event::Event::NAMES.to_vec()
+}
+
 #[pymodule]
 fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     // 先装日志出口，`import pie` 之后的每一行通知就有地方去了
     init_tracing();
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(event_names, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
     #[cfg(feature = "asyncio")]
     m.add_function(wrap_pyfunction!(arun, m)?)?;

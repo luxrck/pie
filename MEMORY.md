@@ -418,6 +418,11 @@
   `ReadonlySessionManager` 真引用（跨进程传不过去）。
 - 事件表 30+ 且每个 `before_*` 都带 Result（可改写请求/上下文/压缩）—— pie 只有 `tool_call` 可否决，
   差距真实存在，但跟不跟是另一个决定（`docs/extension.md §3` 当初显式砍掉的方向）。
+- **派发一律同步**（2026-12-13）：pi 的 `Agent.subscribe` 也是「直接调每个监听者」，只是用 `await`
+  把慢消费者变成背压（`rpc-mode` 甚至订一个空 listener 专门卡 stdout）。pie 曾有的
+  `send(.., non_blocking)` 后台派发线程（无界 mpsc）**已删**：零生产点、零测试，且只是把
+  「拖慢回合」换成「队列无界涨」（`Drop` 里发的 `close` 还会因线程退出而丢）。要异步 ⇒
+  监听者自己一行 channel。
 
 ## 文档地图
 

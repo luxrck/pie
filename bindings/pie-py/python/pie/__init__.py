@@ -31,10 +31,9 @@
     不绕线程）。
     ⚠ 语义在 2026-10-04 调过：``aturn`` 过去是**同步**的那个 —— 旧代码 ``session.aturn("…")``
     现在会拿到一个没被 await 的 coroutine（同步版改名成了 ``turn``；旧的 ``aturn_async`` 已删）。
-  - **事件是 dict**：键名见 ``docs/python-bindings.md``
-    （``content_delta`` / ``reasoning_delta`` / ``tool_call`` / ``tool_result`` / ``message`` /
-    ``answer`` + 会话生命周期的 ``turn_start`` / ``turn_done`` / ``compacted`` / ``cleared`` /
-    ``model_changed`` / ``cwd_changed`` / ``start`` / ``close``）。
+  - **事件是 dict**：键名见 ``docs/python-bindings.md``；**事件名清单用 ``pie.event_names()`` 拿**
+    （别再往文档里手抄 —— 那就是 ``Event::NAMES`` 的投影，手抄必漂）。
+    ⚠ ``cwd_changed`` / ``start`` 目前**没有生产点**（订了也收不到，见 CHANGELOG）。
     ⚠ ``tool_result.text`` **不截断**——
     要少显示自己截；同理，一批多个 tool_call 时事件顺序是「先全部 tool_call、再按完成顺序
     tool_result」（``parallel_tools`` 只在并发度上有区别）。
@@ -67,6 +66,7 @@ from ._pie_rs import (
     Registry,
     allm,
     arun,
+    event_names,
     list_sessions,
     llm,
     session_dir,
@@ -104,6 +104,7 @@ __all__ = [
     "Pie",
     "allm",
     "arun",
+    "event_names",
     "list_sessions",
     "session_dir",
     "llm",
