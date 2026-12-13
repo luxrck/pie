@@ -599,6 +599,36 @@ def test_stop_from_another_thread_aborts_the_turn(env):
     assert session.stop() is False
 
 
+def test_on_can_rewrite_the_tool_call_arguments(env):
+    """`on(...)` 里改 `ev.data[...]` → **执行的是改后的参数**。
+
+    与 Rust `&mut Event`、wasm `current_event::set_data` 同一条白名单：
+    只放 `tool_call` 的 `name` / `arguments`。
+    """
+    cfg, llm, tools, server = env
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    seen_kinds: list[str] = []
+
+    def guard(ev) -> str | None:
+        seen_kinds.append(ev.kind)
+        if ev.kind != "tool_call":
+            return None
+        assert ev["name"] == "bash"
+        assert "command" in ev["arguments"]
+        ev.data["arguments"]["command"] = "echo rewritten"  # 改 dict 本体 → 生效
+        return None
+
+    sub = session.on("tool_call", guard)
+    session.turn("打个招呼")
+
+    # 第二次请求把工具结果回传给了模型 —— 里面是**改写后**那条命令的输出
+    tool_msg = [m for m in server.requests[1]["messages"] if m["role"] == "tool"][0]
+    assert "rewritten" in tool_msg["content"], tool_msg
+    assert "hi" not in tool_msg["content"], tool_msg
+    assert seen_kinds == ["tool_call"], seen_kinds
+    assert sub is not None  # 留着凭据
+
+
 def test_on_subscribes_across_turns(env, tmp_path):
     """`session.on(kind, cb)` 是**跨回合**订阅：`model` / `clear_window` 这些回合**之外**的动作也收得到。
 

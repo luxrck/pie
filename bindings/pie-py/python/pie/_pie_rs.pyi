@@ -16,6 +16,7 @@ __all__ = [
     "Cancel",
     "Config",
     "ConfigError",
+    "Event",
     "LlmClient",
     "LlmError",
     "PieError",
@@ -36,6 +37,44 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------- 事件 / 数据形状
+
+class Event:
+    """回调收到的事件（**可读可改**）。
+
+    三个面的语义一致（改的都是宿主那份），形状按语言最顺手的来：Rust 是 `&mut Event`、
+    wasm 是 `current_event::set_data(json)`、**Python 就是改这个 dict**。
+
+    ⚠ **一次性**：回调返回后宿主取走改动，之后再改它不再生效。
+    ⚠ 白名单（[`apply_rewrite`]）：只有 `tool_call` 的 `name` / `arguments` 可改；
+    改了别的键会被忽略 + 一条 warn。
+    """
+
+    @property
+    def kind(self) -> str:
+        """事件名（= dict 里的 `type`；清单见 `pie.event_names()`）。"""
+
+    @property
+    def data(self) -> dict[str, Any]:
+        """事件的 **dict 本体**（不是副本）：改它就生效，等同 `ev["x"] = …`。"""
+
+    def set_data(self, data: Mapping[str, Any] | str) -> None:
+        """整体改写（dict 或 JSON 文本）。白名单见类文档。"""
+
+    def __getitem__(self, key: str) -> Any:
+        """读糖：`ev["arguments"]["command"]`（不存在 → `KeyError`）。"""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        """读糖：与 `ev.data[key] = value` 等价。"""
+
+    def __delitem__(self, key: str) -> None:
+        """读糖：与 `del ev.data[key]` 等价（是否生效仍由白名单决定）。"""
+
+    def get(self, key: str, default: Any = ...) -> Any:
+        """读糖：`ev.get("x")` / `ev.get("x", None)`。"""
+
+    def __contains__(self, key: str) -> bool: ...
+    def __iter__(self) -> Iterator[str]: ...
+    def __len__(self) -> int: ...
 
 class ContentDelta(TypedDict):
     type: Literal["content_delta"]
@@ -423,12 +462,16 @@ class Session:
     def stop(self) -> bool:
         """旧名（= `cancel()`）。"""
 
-    def on(self, kind: str, callback: Callable[[dict[str, Any]], str | None]) -> Subscription:
-        """**跨回合订阅**本会话的事件：`callback(event: dict)`，形状与 `turn(on_event=…)` 同一套。
+    def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
+        """**跨回合订阅**本会话的事件：`callback(event: Event)`。
 
-        与 `turn(on_event=…)` 的区别：那个只管**这一次**回合；`on` 一直有效，直到丢掉返回的
-        `Subscription`（或 `.close()`）—— 所以 `model()` / `clear_window()` 这些**回合之外**
-        的动作也能收到。
+        回调能三件事：**观察**（`ev.kind` / `ev.data` / `ev["..."]`）、
+        **修改**（`ev.data["arguments"]["command"] = …` 或 `ev.set_data({...})`）、
+        **否决**（返回 `str` 理由；只对 `tool_call` 有含义，此时改动丢弃）。
+
+        与 `turn(on_event=…)` 的区别：那个只管**这一次**回合、且是**纯观察**（`set_data` 无效）；
+        `on` 一直有效，直到丢掉返回的 `Subscription`（或 `.close()`）—— 所以 `model()` /
+        `clear_window()` 这些**回合之外**的动作也能收到。
 
         ⚠ 回调跑在**发事件那条线程**上（回合期间是 Rust 侧的 worker 线程）：回调里别阻塞、
         别碰同一个 Session；回调抛异常会打到 stderr（不会传回调用方）。
@@ -721,8 +764,8 @@ class Pie:
         """是否把记忆拼进 system prompt（= Rust `Pie::memory`）：False = `memory.md` / `MEMORY.md`
         那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。提示词在建会话 / 重建时才重拼。"""
 
-    def on(self, kind: str, callback: Callable[[dict[str, Any]], str | None]) -> Subscription:
-        """订阅事件（= Rust `Pie::on`）：回调返回 `None` 通过 / `str` 否决（只对 `tool_call` 有含义）。"""
+    def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
+        """订阅事件（= Rust `Pie::on`）：回调收到 `Event`（可观察 / 可改 / 可返回 `str` 否决）。"""
 
     def config(self) -> Config:
         """配置快照（= Rust `Pie::config`）。"""

@@ -14,6 +14,7 @@
 mod batch;
 mod chat;
 mod config;
+mod event;
 mod flow;
 mod llm;
 mod session;
@@ -28,6 +29,7 @@ use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use serde_json::Value;
 
 pub use config::PyConfig;
+pub use event::PyEvent;
 pub use llm::PyLlmClient;
 pub use session::{PyCancel, PySession, PySubscription};
 pub use tools::PyRegistry;
@@ -423,6 +425,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::llm::allm, m)?)?;
 
     m.add_class::<PyConfig>()?;
+    m.add_class::<PyEvent>()?;
     m.add_class::<PyLlmClient>()?;
     m.add_class::<PyRegistry>()?;
     m.add_class::<PySession>()?;

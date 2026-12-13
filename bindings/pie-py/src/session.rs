@@ -405,18 +405,18 @@ impl PySession {
         self.cancel()
     }
 
-    /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 dict（形状与 `turn(on_event=…)` 同一套）。
+    /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 [`crate::event::PyEvent`]。
     ///
-    /// `kind` = **事件名**（就是 dict 里的 `type`；清单见 `pie.event_names()`，别在这里手抄），`"*"` = 全部。
-    /// 只要某几类就分别订 —— Rust 侧**根本不会为没订的事件建 dict**（尤其那两个增量）。
+    /// `kind` = **事件名**（清单见 `pie.event_names()`，别在这里手抄），`"*"` = 全部。
     ///
-    /// **回调可以否决**：返回 `None`（或什么都不返回）= 通过；返回一个字符串 = 否决，
-    /// 那个字符串就是理由（**只对 `tool_call` 有含义**：那次调用不执行，模型收到
-    /// `[策略拒绝] <理由>`）。回调抛异常 / 返回别的东西 = 当通过（打 traceback）。
+    /// **回调能三件事**（白名单只在 `tool_call` 上）：
+    ///   - **观察**：`ev.kind` / `ev.data`（dict）/ `ev["arguments"]` …；
+    ///   - **修改**：`ev.data["arguments"]["command"] = …` 或 `ev.set_data({...})`（执行的就是改后的）；
+    ///   - **否决**：返回一个字符串（理由）—— 只对 `tool_call` 有含义，改动会被丢弃（拒绝优先）。
     ///
-    /// 与 `turn(on_event=…)` 的区别：那个只在**这一次回合**有效；`on` 一直有效，直到你把返回的
-    /// [`Subscription`] 丢掉（或 `.close()`）—— 所以 `model(..)` / `clear_window()` 这些
-    /// **回合之外**的动作也能收到。
+    /// 回调抛异常 / 返回别的东西 = 当通过（打 traceback）。与 `turn(on_event=…)` 的区别：
+    /// 那个只在**这一次回合**有效，且是**纯观察**（`set_data` 无效）；`on` 一直有效，直到你把
+    /// 返回的 [`PySubscription`] 丢掉（或 `.close()`）。
     ///
     /// ⚠ **必须留着返回值**：`session.on(cb)` 的返回值被回收 = 自动退订（`session.on(cb);` 这种
     /// 丢掉写法只能收到零个事件）。
@@ -428,17 +428,19 @@ impl PySession {
         let sub = self.bus.on(kind, move |event: &mut Event| {
             // 监听者是「发事件方」调用的，所以得现取 GIL（回到 Python 才能调回调）。
             let outcome = Python::attach(|py| -> PyResult<Option<String>> {
-                let dict = event_to_py(py, event)?;
-                let reply = callback.call1(py, (dict,))?;
-                // 回话：`None` = 通过；`str` = 否决（只对「动作前」的事件有含义，即 `tool_call`）。
-                // 别的返回值算写错了（当成异常报出来，仍然当通过）。
+                let handle = crate::event::PyEvent::new(py, event, false)?;
+                let state = handle.state();
+                let obj = Py::new(py, handle)?;
+                let reply = callback.call1(py, (obj,))?;
+                // 回话：`None` = 通过（把 dict 里改的写回去）；`str` = 否决（改动丢弃，拒绝优先）。
                 if reply.is_none(py) {
+                    crate::event::apply(py, &state, event)?;
                     return Ok(None);
                 }
                 match reply.extract::<String>(py) {
                     Ok(reason) => Ok(Some(reason)),
                     Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
-                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）",
+                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）；改写请改 ev.data / 调 ev.set_data(...)",
                     )),
                 }
             });
@@ -577,7 +579,9 @@ impl PySession {
         let subscription = guard.on("*", move |event: &mut Event| {
             // 事件：只会「往 asyncio 队列里丢」，失败就当没发生（别把回合弄崩）
             let _ = Python::attach(|py| -> PyResult<()> {
-                let obj = event_to_py(py, event)?;
+                // **纯观察**：`readonly = true`（`set_data` 在这条路上无效，只 warn），
+                // 与 `on` 同一个对象形状（用户不用学两套）。
+                let obj = Py::new(py, crate::event::PyEvent::new(py, event, true)?)?;
                 sink_for_events.bind(py).call1((obj,))?;
                 Ok(())
             });
@@ -763,7 +767,8 @@ impl PySession {
                 break; // 所有 sender 已 drop = 回合结束
             };
             let Some(callback) = &on_event else { continue };
-            match event_to_py(py, &event).and_then(|obj| callback.call1(py, (obj,))) {
+            let obj = crate::event::PyEvent::new(py, &event, true).and_then(|h| Py::new(py, h));
+            match obj.and_then(|obj| callback.call1(py, (obj,))) {
                 Ok(_) => {}
                 Err(e) => {
                     // 回调自己抛了：记账后继续把回合收完（半路丢掉会写坏历史），最后再抛
@@ -804,15 +809,3 @@ fn busy_error_or(msg: &str) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(msg.to_string())
 }
 
-/// `Event` → dict（键名与 JSONL / 事件形状对齐）。
-///
-/// 回合事件手写映射（`content_delta` / `reasoning_delta` / `tool_call` / `tool_result` / `message` /
-/// `answer`）；
-/// 会话事件直接走 serde（`SessionEvent` 自带 `#[serde(tag = "type")]`，同一套扁平词表）。
-/// 事件 → Python dict：**线上形状由核心给**（[`pie::event::to_wire`] 是唯一出口——
-/// 规范形状 + `arguments` 解析成 dict + `arguments_raw`），这里只做 Value → PyObject。
-pub(crate) fn event_to_py(py: Python<'_>, event: &Event) -> PyResult<Py<PyAny>> {
-    let value = pie::event::to_wire(event)
-        .map_err(|e| PyValueError::new_err(format!("事件序列化失败: {e}")))?;
-    crate::json_to_py(py, &value)
-}

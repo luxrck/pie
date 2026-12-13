@@ -34,6 +34,36 @@ ESC 宽度 0 被丢掉，剩下的参数字节就成正文）。而且那串字�
 验收：684 lib（+9：`text::sanitize` 7 条 + `to_api` 剥除 + 工具正文上色/展开 tab）、
 694（`--features wasm`）、79 pytest、14 集成全绿；clippy 10 / fmt 干净。
 
+## 2026-12-13（Python SDK 的 `on`：回调收到 `pie.Event`，能观察 / 能改 / 能否决）
+
+旧形状是 `cb(dict) -> str | None`：dict 是 `event_to_py` 转出来的**副本**，改它不回写宿主 →
+Python 面永远不能改写。按「三面语义一致、形状按语言最顺手的来」重做：
+
+```python
+def guard(ev: pie.Event) -> str | None:
+    if ev.kind != "tool_call":
+        return None
+    ev.data["arguments"]["command"] = "ls"     # ← dict 本体，改它就生效
+    return None                                 # 否决就 return "理由"
+sub = session.on("tool_call", guard)
+```
+
+- `ev.data` 是 **dict 本体**（`Py<PyDict>`，不是每次新解析的副本）—— 改它就落到内部，
+  回调结束后宿主用 `py_to_json` 取回并过 `event::apply_rewrite`（**与 wasm / Rust 同一条白名单**）。
+- `ev["type"]` / `ev.get(...)` / `in ev` / `set(ev)` / `len(ev)` / `del ev["x"]` 全套读糖 →
+  现有用例（`got.append` / `no_rm(ev)` 里 `ev["arguments"]["command"]` / 存根对拍的 `set(ev)`）
+  **零改动**就能跑。
+- `ev.set_data(dict | str)`：整体替换（接收 dict —— Python 不跨 component model，不必跟着
+  wasm 受字符串的罪）；`turn(on_event=…)` 那条**纯观察**路径上它无效（只 warn）。
+- 三语义：**通过** = 返回 `None` 且没改；**修改** = 改 `ev.data`（或 `set_data`）；
+  **否决** = 返回 `str`（此时改动**丢弃**，拒绝优先）。
+- 改了白名单外的键（比如 `ev["id"]`）→ 不生效 + 一条 warn（不让“改了以为生效”静默发生）。
+- `ev` 是**一次性**的：回调返回后槽被 take，之后再改不再生效。实现上不存裸指针
+  （Python 把 `ev` 存起来也不会 UB）。
+
+验收：80 pytest（+1：`test_on_can_rewrite_the_tool_call_arguments`）、79 → 80 全绿；
+`docs/sdk.md` / `pie/__init__.py` / `.pyi` 同步。
+
 ## 2026-12-13（把当前事件的读写从 `host` 拆成独立的 `current-event` interface）
 
 上一版是 `host.event-kind` / `event-data` / `event-set-data` 三个自由函数，靠前缀分组。

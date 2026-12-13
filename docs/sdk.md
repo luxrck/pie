@@ -60,7 +60,14 @@ let _sub = pie.on("tool_call", |event| {
 
 白名单（`event::apply_rewrite`）：只有 `tool_call` 的 `name` / `arguments` 能改；
 `id` / `message.role` / `turn_done` 等一律只读。按注册顺序**链式**（后一个看到前一个改过的值）。
-⚠ **Python 面不能改写**：回调拿到的是 dict 副本（跨 FFI 转换的），改它不会回写宿主。
+
+**三个面形状不同、语义一致**（都是「改宿主那份」）：
+
+| 面 | 改写写法 |
+|---|---|
+| Rust | `*arguments = r#"{\"command\":\"ls\"}"#.into()`（`&mut Event` 字段） |
+| wasm | `current_event::set_data(json)` |
+| Python | `ev.data["arguments"]["command"] = "ls"`（`ev.data` 是 **dict 本体**，不是副本） |
 
 **远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
 

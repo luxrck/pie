@@ -301,23 +301,23 @@ impl PyPie {
 
     /// 订阅事件（= Rust `Pie::on`）：`kind` = `"*"` 或具体事件名（`message` / `tool_call` / `turn_done`…）。
     ///
-    /// 回调收一个 dict；返回 `None` = 通过，返回 `str` = 否决（只对 `tool_call` 这类“动作前”的事件有含义）。
-    ///
-    /// ⚠ **Python 面只能观察 + 否决，不能改写**：回调拿到的 dict 是**副本**（跨 FFI 转换出来的），
-    /// 改它不会回写到宿主的事件。改写只有 wasm 扩展（`host.event-set-data`）与 Rust 订阅者
-    /// （`&mut Event`）能做。
+    /// 回调收一个 [`crate::event::PyEvent`]：能观察、能**改**（`ev.data[...] = …` / `ev.set_data(…)`）、
+    /// 能**否决**（返回 `str`）。白名单与 `Session.on` 同一条（只有 `tool_call` 的 `name` / `arguments`）。
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
         let sub = self.inner.on(kind, move |event: &mut pie::event::Event| {
             let outcome = Python::attach(|py| -> PyResult<Option<String>> {
-                let dict = crate::session::event_to_py(py, event)?;
-                let reply = callback.call1(py, (dict,))?;
+                let handle = crate::event::PyEvent::new(py, event, false)?;
+                let state = handle.state();
+                let obj = Py::new(py, handle)?;
+                let reply = callback.call1(py, (obj,))?;
                 if reply.is_none(py) {
+                    crate::event::apply(py, &state, event)?;
                     return Ok(None);
                 }
                 match reply.extract::<String>(py) {
                     Ok(reason) => Ok(Some(reason)),
                     Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
-                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）",
+                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）；改写请改 ev.data / 调 ev.set_data(...)",
                     )),
                 }
             });

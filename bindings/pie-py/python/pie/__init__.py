@@ -41,11 +41,13 @@
     （含压缩元数据），与 CLI 写下的会话可互读。
   - **一个 Session 同一时刻只跑一个回合**：回合进行中再调 ``aturn`` / 读属性会抛
     ``RuntimeError("session 正忙")``；**事件回调里不要碰同一个 Session**。
-  - **订阅事件有两种**：``turn(on_event=cb)`` 只管这一次回合（收全部）；``session.on(kind, cb)``
-    **跨回合**、且**按事件名订**（``kind`` 就是 dict 里的 ``type``，``"*"`` = 全部）——
-    Rust 侧**不会为没订的事件建 dict**，所以只要某一两类时就分开订（尤其两个增量）。
-    回调可以**否决**：返回 ``None``（默认）= 通过，返回一个字符串 = 否决（理由），**只对
-    ``tool_call`` 有含义** —— 那次调用不执行，模型收到 ``[策略拒绝] <理由>``。
+  - **订阅事件有两种**：``turn(on_event=cb)`` 只管这一次回合（**纯观察**）；``session.on(kind, cb)``
+    **跨回合**、且**按事件名订**（``kind`` 就是 dict 里的 ``type``，``"*"`` = 全部，清单用
+    ``pie.event_names()`` 拿）—— Rust 侧**不会为没订的事件建 dict**，所以只要某一两类时就分开订。
+    回调收到一个 ``pie.Event``：**观察**用 ``ev.kind`` / ``ev.data``（dict）/ ``ev["arguments"]``；
+    **修改**用 ``ev.data[...] = …`` 或 ``ev.set_data({...})``（白名单：只有 ``tool_call`` 的
+    ``name`` / ``arguments``）；**否决**就返回一个字符串（理由，只对 ``tool_call`` 有含义，
+    此时改动丢弃 —— 拒绝优先）。
     返回的 ``Subscription`` 要留着 —— 丢掉或 ``.close()`` 就退订），于是 ``set_model()`` /
     ``clear_window()`` 这些回合之外的动作也收得到。两种的回调都跑在**发事件那条线程**上
     （回合期间是 Rust 侧的 worker），所以**别阻塞、别碰同一个 Session**。
@@ -57,6 +59,7 @@ from ._pie_rs import (
     Cancel,
     Config,
     ConfigError,
+    Event,
     LlmClient,
     LlmError,
     PieError,
@@ -88,6 +91,7 @@ __all__ = [
     "Cancel",
     "Config",
     "ConfigError",
+    "Event",
     "LlmClient",
     "LlmOptions",
     "LlmError",
