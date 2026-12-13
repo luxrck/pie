@@ -34,6 +34,29 @@ ESC 宽度 0 被丢掉，剩下的参数字节就成正文）。而且那串字�
 验收：684 lib（+9：`text::sanitize` 7 条 + `to_api` 剥除 + 工具正文上色/展开 tab）、
 694（`--features wasm`）、79 pytest、14 集成全绿；clippy 10 / fmt 干净。
 
+## 2026-12-13（Python 侧接入 `ty` 类型检查：三轮共 58 条归零）
+
+Astral 的 `ty`（Rust 写的，`uvx ty check` 零安装）。第一次跑就抓到三类真问题：
+
+- **存根 9 条**：`Awaitable` 未导入 ×3；`Chat` 的 `max_steps` / `tools` / `parallel_tools` /
+  `max_turns` / `on_turn` 声明 `-> Chat` 却缺 `...`（隐式返回 `None`）；`_tool.py` 对
+  `Callable` 取 `__name__` ×4 —— 后者是**真 bug**（`functools.partial` 没有该属性，`@tool`
+  用在它上面会 `AttributeError` 并把那个工具**静默丢掉**）。
+- **`examples/` 6 条真漂移**（用户照抄就炸）：`pie.suspend_progress` 已删（fanout ×2 + doc）、
+  `aturn` 不再收 `on_event=` / `cancel=`、`Session.resume` 不存在、`append(aturn(...))` 少 `await`。
+- **`tests/` 43 条**：fake server 的“临时挂属性”（收进 `_Server` 类 + `srv` property）、
+  回调注解还写 `list[dict]`（应变 `list[pie.Event]`）、`seen: list[tuple[int,int]]` 实际存 3 元组
+  （**真 bug**）、故意的非法值改用 `# ty: ignore[invalid-argument-type]`（ty 不认 mypy 的
+  `# type: ignore[arg-type]`）。
+
+验收现在含 `uvx ty check .`（包 + `examples/` + `tests/`，全目录）。
+
+⚠ `ty` **没有** `stubtest` 等价物（只有 `check` / `server`）——“`.pyi` 与 Rust 实现的签名
+是否一致”仍靠 `tests/test_stub_parity.py`；要更彻底得上 mypy 的
+`python -m mypy.stubtest pie`（**未做**，因为它要装整份 mypy）。
+
+验收：688 lib / 698（`--features wasm`）/ 14 集成 / 80 pytest / `ty check .` 全绿。
+
 ## 2026-12-13（Python SDK 的 `on`：回调收到 `pie.Event`，能观察 / 能改 / 能否决）
 
 旧形状是 `cb(dict) -> str | None`：dict 是 `event_to_py` 转出来的**副本**，改它不回写宿主 →
