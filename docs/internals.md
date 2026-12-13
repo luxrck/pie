@@ -294,11 +294,13 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   ToolResult{id, name, text, arguments, status}, Message{message}, Answer{text}}`
   （`content_delta` / `reasoning_delta` / … 就是线上 `type` 值）；会话侧 `SessionEvent::{TurnStart{input},
   TurnDone{answer, error, elapsed_ms}, Compacted{level, path, hash}, Cleared{archived, count},
-  ModelChanged{previous, current}, CwdChanged{to}, Start{id, resume}, Close{id}}`。
+  ModelChanged{previous, current}, CwdChanged{to}, Close{id}}`。
   **订阅按名字**：`Session::on(kind, f)` / 绑定的 `Session.on(kind, cb)`，`"*"` = 全部；
   Rust 侧不会为没订的事件建 dict。**派发一律同步**（无后台队列）：发事件那条线程挨个调监听者，
-  慢监听者拖的就是它；要异步自己在监听者里往 channel 一丢。（`cwd_changed` / `start` 两个名字
-  有词表项但**没有生产点** —— 订了收不到，待接或待删。）
+  慢监听者拖的就是它；要异步自己在监听者里往 channel 一丢。（`cwd_changed` 有这个字，
+  但**没有生产点** —— 订了收不到，待接。）
+  ⚠ 曾经的 `Start{id, resume}` 删了（2026-12-13）：它描述的是「会话构造完那一瞬」这种
+  **一次性边界**，而订阅最早也在构造返回之后 —— push 型事件对边界时刻无能为力。
   ⚠ `message`（一条完整消息组装好了）与 `close`（会话销毁，`Drop`）是后加的两个：前者与 `messages`
   里那条**一一对应**（`push_message` 是唯一写入口，user / assistant / tool / 取消与失败的收尾回执都走它）；
   后者的触发点就是 `Session` 的 `Drop`（发事件的线程＝drop 的那条）。

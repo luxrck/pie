@@ -913,7 +913,6 @@ def test_stub_event_shapes_match_the_real_events(env):
         "cleared": "ClearedEvent",
         "model_changed": "ModelChangedEvent",
         "cwd_changed": "CwdChangedEvent",
-        "start": "StartEvent",
         "close": "CloseEvent",
     }
 

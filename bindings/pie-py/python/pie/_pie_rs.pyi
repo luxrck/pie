@@ -103,12 +103,6 @@ class CwdChangedEvent(TypedDict):
     type: Literal["cwd_changed"]
     to: str
 
-class StartEvent(TypedDict):
-    type: Literal["start"]
-    id: str
-    # `True` = 从磁盘恢复的会话（`Session.load`），`False` = 新建的
-    resume: bool
-
 class CloseEvent(TypedDict):
     type: Literal["close"]
     id: str
@@ -123,7 +117,6 @@ SessionEvent = (
     | ClearedEvent
     | ModelChangedEvent
     | CwdChangedEvent
-    | StartEvent
     | CloseEvent
 )
 """会话生命周期事件。"""

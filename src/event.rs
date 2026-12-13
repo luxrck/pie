@@ -276,9 +276,12 @@ impl CompactEvent {
 /// 与绑定那套（`content_delta` / `tool_call` …）同形。
 ///
 /// ⚠ 生产点现状：`aturn` 里发 `TurnStart` / `TurnDone` / `Compacted`；`Session::clear_window` 发
-/// `Cleared`；`Session::model` 发 `ModelChanged`。**还没接的**：`CwdChanged`（`/cd` 改的是进程
-/// 工作目录，触发点在 TUI 那层）、`Start`（发生在 `Session::new` / `Session::load` 的构造期 ——
-/// 那时监听者还没注册上，发了也没人收，所以要发得由调用方在订阅之后补）。
+/// `Cleared`；`Session::model` 发 `ModelChanged`；`Session` 的 `Drop` 发 `Close`。**还没接的**：
+/// `CwdChanged`（`/cd` 改的是进程工作目录，触发点在 TUI 那层）。
+///
+/// 曾经的 `Start { id, resume }` 2026-12-13 删了：它描述的是「一次性边界」（会话构造完那一瞬），
+/// 而订阅最早发生在构造**返回之后** —— push 型事件对边界时刻天然无能为力（发了谁也接不到）。
+/// 要「这个会话是谁」用查询（`session_id()` / `Snapshot`），不要用事件。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
@@ -302,10 +305,7 @@ pub enum SessionEvent {
     ModelChanged { previous: String, current: String },
     /// 工作目录切换。
     CwdChanged { to: PathBuf },
-    /// 会话开始（构造时就定了）：`resume` = 这是**从磁盘恢复**的会话（`Session::load`），
-    /// 而不是新建的。
-    Start { id: String, resume: bool },
-    /// 会话结束（`Session` 正在销毁）——与 [`SessionEvent::Start`] 对应。
+    /// 会话结束（`Session` 正在销毁）。
     ///
     /// 发在 `Drop` 里而不是另开一个 `close()`：会话的「结束」没有别的确定时刻 ——
     /// CLI 跑完、TUI 退出、绑定的对象被回收，都是 drop。
@@ -322,7 +322,6 @@ impl SessionEvent {
             SessionEvent::Cleared { .. } => "cleared",
             SessionEvent::ModelChanged { .. } => "model_changed",
             SessionEvent::CwdChanged { .. } => "cwd_changed",
-            SessionEvent::Start { .. } => "start",
             SessionEvent::Close { .. } => "close",
         }
     }
@@ -350,7 +349,7 @@ pub enum Event {
 impl Event {
     /// 所有事件名（= 线上 `type` = 订阅用的 kind）。唯一事实来源是下面 `name()` 里那些字面量
     /// —— 这里再列一遍是给**校验**用（订阅时拼错了就告警），契约测试钉住两者一致。
-    pub const NAMES: [&'static str; 14] = [
+    pub const NAMES: [&'static str; 13] = [
         "content_delta",
         "reasoning_delta",
         "tool_call",
@@ -363,7 +362,6 @@ impl Event {
         "cleared",
         "model_changed",
         "cwd_changed",
-        "start",
         "close",
     ];
 
@@ -659,15 +657,6 @@ mod tests {
     /// 会话事件的**线上形状**（绑定的 dict 键名就靠它 —— `#[serde(tag = "type")]` 那一套）。
     #[test]
     fn session_events_serialize_with_a_type_tag() {
-        let start = serde_json::to_value(SessionEvent::Start {
-            id: "s1".into(),
-            resume: true,
-        })
-        .unwrap();
-        assert_eq!(start["type"], "start");
-        assert_eq!(start["id"], "s1");
-        assert_eq!(start["resume"], true);
-
         let cleared = serde_json::to_value(SessionEvent::Cleared {
             archived: PathBuf::from("/tmp/w"),
             count: 3,
@@ -691,9 +680,9 @@ mod tests {
                 Ok(())
             }
         });
-        bus.send(Event::Session(SessionEvent::Start {
-            id: "x".into(),
-            resume: false,
+        bus.send(Event::Session(SessionEvent::Cleared {
+            archived: PathBuf::from("/tmp/w"),
+            count: 0,
         }));
         assert_eq!(bus.listener_count(), 2);
         assert_eq!(kept.lock().unwrap().len(), 1);
@@ -790,10 +779,6 @@ mod tests {
             }),
             Event::Session(SessionEvent::CwdChanged {
                 to: PathBuf::from("/tmp"),
-            }),
-            Event::Session(SessionEvent::Start {
-                id: "s".into(),
-                resume: false,
             }),
             Event::Session(SessionEvent::Close { id: "s".into() }),
         ];

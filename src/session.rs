@@ -300,7 +300,7 @@ pub struct Session {
 }
 
 impl Drop for Session {
-    /// 会话结束（与 [`SessionEvent::Start`] 对应）：广播 [`SessionEvent::Close`]。
+    /// 会话结束（与已经删掉的 `Start` 对应）：广播 [`SessionEvent::Close`]。
     ///
     /// （以前还要删 `/tmp/pie-transcript-*` 的转录快照 —— 那套影子文件已经删了，
     ///  `exec` 直接读活的 `session.jsonl`。）

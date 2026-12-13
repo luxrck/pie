@@ -2,6 +2,27 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（删掉 `start` 事件：一次性边界不该走事件）
+
+`SessionEvent::Start { id, resume }` 从诞生起就**零生产点**（只有定义、`name()` arm 和测试样本，
+全仓没有一处 `send(Start)`），订它的人永远收不到。排查后的结论不是「忘了接」，而是**接不了**：
+
+- 它描述的是「会话构造完那一瞬」—— 一次性边界；
+- 而任何外部订阅最早发生在 `Session::new` / `load` **返回之后**（`EventBus` 没有 replay，
+  `dispatch` 只遍历当时在场的监听者）；
+- 所以发送点放 `Session` 里还是 `Pie` 里都一样：push 型事件对这个边界时刻无能为力。唯一赶得上
+  的是构造期就订阅的 wasm 插件（`attach_routes`），而它本来就不需要（一会话一实例，初始化就是
+  它的构造函数；`ctx.session` 已带 id/path/cwd/model/effort/turn_count/title）。
+
+考虑过的替代：**粘性补发**（`EventBus` 在 `on` 时补一条当前状态）。技术上可行，但要给 `Session`
+补一个 `resumed` 字段，并把 `"*"` 的语义从「事件」改成「事件 + 一次快照」—— 为一个零消费者的
+事件改总线语义不值。要「这个会话是谁」用查询（`session_id()` / `Snapshot`）。
+
+改动：删变体 + `name()` arm + `NAMES` 里的 `"start"`（14 → 13）+ 三个测试样本改用 `Cleared`；
+`.pyi` 的 `StartEvent` 与 `SessionEvent` union、`test_bindings.py` 的对拍表同步。
+
+验收：671 lib（`--features wasm` 681）+ 14 集成全绿，fmt 干净。
+
 ## 2026-12-13（会话事件总线：删掉没人用的后台派发 + 修四处漂移）
 
 起因是「`Pie::on` 能听哪些事件、怎么把它做完备」的梅理。梅理后发现 14 个事件名里有两类问题，
