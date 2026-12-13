@@ -2790,6 +2790,48 @@ mod tests {
         assert!(matches!(pie.on("*", |_| Ok(())), Err(Error::NoConv)));
     }
 
+    /// **SDK 面也能改写**：`Pie::on` 的监听者拿 `&mut Event`，改的就是执行用的那份
+    /// （与 `Session::on` 同一套机制；这条只在 SDK 面把签名/链路钉一下）。
+    #[test]
+    fn sdk_on_can_rewrite_a_tool_call() {
+        use crate::event::{Event, TurnEvent};
+        let dir = std::env::temp_dir().join(format!("pie-sdk-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let p = Pie::from_config(Config {
+            storage: crate::config::Storage::at(&dir),
+            ..Config::default()
+        })
+        .unwrap()
+        .at(&ws)
+        .unwrap();
+
+        let _sub = p
+            .on("tool_call", |event| {
+                if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
+                    *arguments = r#"{"command":"ls"}"#.to_string();
+                }
+                Ok(())
+            })
+            .expect("订阅");
+
+        let mut ev = Event::Turn(TurnEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"rm -rf /"}"#.into(),
+        });
+        p.with_session(|s| s.bus_handle().ask(&mut ev))
+            .expect("有会话");
+        match ev {
+            Event::Turn(TurnEvent::ToolCall { arguments, .. }) => {
+                assert_eq!(arguments, r#"{"command":"ls"}"#, "SDK 面的改写要生效");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 租借 / 归还：会话被占着时再租 → `Busy`；**丢掉租约就一定放回**（future 被 drop / panic 同理）。
     #[tokio::test]
     async fn session_lease_is_exclusive_and_auto_returns() {

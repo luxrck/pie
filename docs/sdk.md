@@ -18,7 +18,8 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
       ├─ llm(prompt, options) → Completion  一次无状态调用（不建会话、不进历史）
       ├─ json::<T>(..) / choose(..) / judge(..)   上面那条的三个特化
       ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）← 扇出的句柄就是它
-      ├─ on(kind, cb)                     跨回合事件订阅（回合 / 工具 / 模型变化）
+      ├─ on(kind, cb)                     跨回合事件订阅（回合 / 工具 / 模型变化）；
+      │                                  回调拿 `&mut Event` → **能改写 `tool_call`** 的参数/工具名
       └─ brief(n)            → Brief       从当前对话蒸馏经验包
 ```
 
@@ -43,6 +44,23 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 **一次调用**（无会话）：`llm(prompt, LlmOptions)` / `json::<T>` / `choose(.., choices)` / `judge(rubric, ev, opts)`
 
 **控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
+
+**改写工具调用**（SDK 面能做，与 wasm 扩展的 `event-set-data` 同一条路）：
+
+```rust
+use pie::event::{Event, TurnEvent};
+
+let _sub = pie.on("tool_call", |event| {
+    if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
+        *arguments = r#"{"command":"ls"}"#.into();   // 执行的就是这份
+    }
+    Ok(())
+})?;
+```
+
+白名单（`event::apply_rewrite`）：只有 `tool_call` 的 `name` / `arguments` 能改；
+`id` / `message.role` / `turn_done` 等一律只读。按注册顺序**链式**（后一个看到前一个改过的值）。
+⚠ **Python 面不能改写**：回调拿到的是 dict 副本（跨 FFI 转换的），改它不会回写宿主。
 
 **远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
 
@@ -208,7 +226,7 @@ while let Some(m) = writer.recv(Duration::from_secs(120)).await {
 
 `Pie` 的每次 `chat` 都落到一条 `Session` 上：`aturn(input, max_steps, parallel_tools, RequestOptions)`、
 `aturn_messages(msgs, ..)`（一批消息跑一个回合；`Chat` 的策略步与注入历史走这条）、
-`on(kind, cb)`、`compact`、`clear_window`、`save`、`history`、`usage_report`、`cancel`、`cancel_handle`、
+`on(kind, cb)`（回调拿 `&mut Event`，动作前的事件可改写）、`compact`、`clear_window`、`save`、`history`、`usage_report`、`cancel`、`cancel_handle`、
 `bus_handle`、`retry`、`tool(name) -> ToolHandle`。
 
 `RequestOptions<'a>` 是**传输层**的按次覆盖（`ChatCompletions { reasoning_effort, response_format,
