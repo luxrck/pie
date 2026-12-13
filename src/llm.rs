@@ -446,9 +446,9 @@ impl Message {
                 // ⚠ 多模态 parts 必须原样透传：`Session::settle_output` 把读到图的 tool 消息
                 // 构造成 `[{type:text}, {type:file, file_id}]`，只取 `Text` 会把它整条吞成空串 ——
                 // 图（连同那句「已读取图片…」正文）就再也到不了模型。
+                // （只清洗 `text` 那几块：颜色码是给终端看的，模型拿到只是白烧 token。）
                 "content": match &self.content {
-                    Some(Content::Text(t)) => json!(t),
-                    Some(Content::Parts(parts)) => json!(parts),
+                    Some(c) => api_content(c),
                     None => json!(""),
                 },
             });
@@ -470,8 +470,39 @@ impl Message {
                 });
             }
         }
-        json!({"role": self.role, "content": self.content})
+        json!({
+            "role": self.role,
+            "content": match &self.content {
+                Some(c) => api_content(c),
+                None => Value::Null,
+            },
+        })
     }
+}
+
+/// 发请求前的正文：**剥掉终端样式**（颜色码 / 控制字符 / `\r` 覆盖）再交给模型。
+///
+/// 历史与事件里存的是**原文**（TUI 要拿它渲染颜色，外部观察者也可能要样式），所以剥离只在
+/// 这一个出口做 —— 见 [`crate::text`]。assistant 自己的回复不过它（模型不会输出 ANSI）。
+fn api_content(content: &Content) -> Value {
+    match content {
+        Content::Text(t) => Value::String(crate::text::sanitize(t)),
+        Content::Parts(parts) => Value::Array(parts.iter().map(api_part).collect()),
+    }
+}
+
+/// 多模态 parts 里只清洗 `type == "text"` 的那几块；图 / 文档块原样透传。
+///
+/// ⚠ 图那一支一个字节都不能碰：`Content::Parts` 就是「正文 + 附件」的形状。
+fn api_part(part: &Value) -> Value {
+    let mut part = part.clone();
+    if let Some(obj) = part.as_object_mut()
+        && obj.get("type").and_then(Value::as_str) == Some("text")
+        && let Some(t) = obj.get("text").and_then(Value::as_str)
+    {
+        obj.insert("text".into(), Value::String(crate::text::sanitize(t)));
+    }
+    part
 }
 
 // ---------------------------------------------------------------- 结果与用量
@@ -2275,6 +2306,37 @@ mod tests {
         );
         assert!(Purpose::TextRecognition.is_parsed());
         assert!(!Purpose::UserData.is_parsed());
+    }
+
+    /// 发给模型前**剥掉终端样式**（颜色码 / 控制字符 / `\r` 覆盖过的中间态）：历史与事件里存的是
+    /// 原文（TUI 要拿它渲染颜色），只有 `to_api` 这一个出口清洗 —— 见 [`crate::text`]。
+    #[test]
+    fn api_content_is_stripped_of_terminal_styling() {
+        let tool = Message::tool_result(
+            "call_1",
+            "bash",
+            "\u{1b}[32m+\u{1b}[0m 新增\n进度 1\r进度 100%",
+        );
+        assert_eq!(tool.to_api()["content"], "+ 新增\n进度 100%");
+
+        // 用户粘贴的终端输出同样清洗
+        assert_eq!(
+            Message::user("\u{1b}[31m红\u{1b}[0m").to_api()["content"],
+            "红"
+        );
+
+        // 多模态：只清洗 `text` 块，附件块一个字节不动
+        let with_parts = Message {
+            role: "user".into(),
+            content: Some(Content::Parts(vec![
+                json!({"type": "text", "text": "\u{1b}[1m粗\u{1b}[0m"}),
+                json!({"type": "image_url", "image_url": {"url": "data:x"}}),
+            ])),
+            ..Default::default()
+        };
+        let api = with_parts.to_api();
+        assert_eq!(api["content"][0]["text"], "粗");
+        assert_eq!(api["content"][1]["type"], "image_url");
     }
 
     /// 附件**不挂 tool 消息**（2026-11-29 实测：tool 消息里的 `file` 块服务端只当图片，

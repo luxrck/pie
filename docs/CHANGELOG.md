@@ -2,6 +2,38 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-13（终端彩色输出：TUI 上色，模型拿到的是剥净的文本）
+
+用户报：`cargo fmt --check` 的彩色 diff 在消息流里是一堆可见的 `[31m` / `[32m`（ratatui 不解析 ANSI，
+ESC 宽度 0 被丢掉，剩下的参数字节就成正文）。而且那串字节**模型也在吃** —— `bash` 的输出原样进历史。
+
+两头分开治：
+
+**1. TUI：ANSI → 真颜色**（`pane::styled_lines`）
+
+- 新依赖 `ansi-to-tui 9`（`tui` feature 下）：它依赖 `ratatui-core 0.1`，与 ratatui 0.30 **同一棵树**，
+  不多引一份；SGR 的 named / 256 色 / truecolor 全支持。
+- **折行不用改**：`wrap_line_into` 本来就是逐字符带样式展开再重新合成 span 的（当初为 markdown 写的）。
+  复制也不用改（`row_text` 拼 span 内容，样式不进文本）。
+- 行级样式用 **muted 打底**，ANSI 显式设的颜色/修饰在 span 上盖过它 —— 没设色的部分继承原有 munt 正文色。
+- `\t` 展开（`pane::expand_tabs` 补到下一个 tab stop）：`unicode-width` 给 `\t` 的宽度是 0，不展开
+  表格 / `git diff` 会整段左移。
+- ⚠ 只解析**要显示的前 `TOOL_BODY_LINES`（200）行**：流式期间这个函数**每帧**都跑，长输出（几 MB）
+  全量解析会卡界面。行数仍按**原文**数（"已省略 N 行"的口径不变）。
+
+**2. 发模型的：剥干净**（新模块 `src/text.rs`）
+
+- `text::sanitize(&str) -> String`：剥 SGR / CSI / OSC / DCS（含超链接的 URI）、`\b` 删前字符、
+  其它 C0/C1 删、`\t` 展开、`\r` **行内覆盖**（取最后一段 —— 进度条刷 100 次只该剩最后一条）。
+  **不做终端仿真**：`ESC[2A` 之后的内容不会搬回去（那要一个屏幕缓冲，与流式输出不成比例）。
+- 接在 `Message::to_api`（**唯一发请求出口**）：tool / user 的 `Text`，以及 `Parts` 里 `type == "text"`
+  的块（图 / 文档块一个字节不动）；`context::summarize_turns` 同样过它（否则摘要里也带着颜色码）。
+- **历史与事件不做剥除**：TUI 要从同一条文本渲染颜色，Python / wasm 观察者也可能要样式。
+  代价是 `session.jsonl` 里存的是原文（ESC 由 serde 转义成 `\u001b`，合法，但可读性变差）。
+
+验收：684 lib（+9：`text::sanitize` 7 条 + `to_api` 剥除 + 工具正文上色/展开 tab）、
+694（`--features wasm`）、79 pytest、14 集成全绿；clippy 10 / fmt 干净。
+
 ## 2026-12-13（wasm 扩展能订阅事件了：`subscribe()` + `on-event`）
 
 `events` facet 之前只能收 `tool_call`（硬编码）—— `cwd_changed` / `model_changed` / `compacted`

@@ -164,6 +164,60 @@ fn tool_body_shown(
     expanded.unwrap_or(default)
 }
 
+/// 工具正文 → 带样式的显示行。
+///
+/// 工具输出常带 ANSI（`cargo` / `git diff` / `ls --color`）：`ansi-to-tui` 把颜色码变成真的
+/// `Style`，未设色的部分保持 `Style::default()`（由行级的 muted 打底盖上去）。
+/// 解析不了就退回纯文本 —— 一条工具输出不能把整帧吞了。
+///
+/// ⚠ 它把 `\r` 当**换行**（终端里是“回行首覆盖”）：所以进度条在 TUI 里是多行（忠实于字节流），
+/// 而发给模型的版本由 `crate::text::sanitize` 取**最后一段**——两边只差样式与中间态。
+fn styled_lines(body: &str) -> Vec<Line<'static>> {
+    use ansi_to_tui::IntoText as _;
+    // **只解析要显示的那几行**：工具输出可以很大（bash 全文落盘前是几 MB），而这个函数在
+    // 流式期间**每帧**都跑（body 每帧都在变）—— 全量解析会让长输出卡回界面。
+    let head: String = body
+        .lines()
+        .take(TOOL_BODY_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines: Vec<Line<'static>> = match head.as_bytes().into_text() {
+        Ok(text) => text.lines,
+        Err(_) => head.lines().map(|l| Line::from(l.to_string())).collect(),
+    };
+    lines.into_iter().map(expand_tabs).collect()
+}
+
+/// 行级样式：muted 打底，行自己带的（ANSI 设的）盖在上面。
+fn line_style(line: Style, palette: &Palette) -> Style {
+    palette.style_muted().patch(line)
+}
+
+/// `\t` 展开成空格（补到下一个 tab stop）。
+///
+/// `unicode-width` 给 `\t` 的宽度是 0 —— 不展开的话 `git diff` / 表格那种靠 tab 缩进的输出
+/// 会整段左移（而且折行算宽度时也不对）。宽度口径与 `src/text.rs` 一致（`TAB_WIDTH`）。
+fn expand_tabs(line: Line<'static>) -> Line<'static> {
+    let style = line.style;
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+    for span in line.spans {
+        let mut buf = String::new();
+        for c in span.content.chars() {
+            if c == '\t' {
+                let pad = crate::text::TAB_WIDTH - col % crate::text::TAB_WIDTH;
+                buf.extend(std::iter::repeat_n(' ', pad));
+                col += pad;
+            } else {
+                buf.push(c);
+                col += char_width(c);
+            }
+        }
+        out.push(Span::styled(buf, span.style));
+    }
+    Line::from(out).style(style)
+}
+
 impl Cell {
     /// 一条助手正文单元格。
     pub fn assistant(text: impl Into<String>) -> Self {
@@ -621,14 +675,16 @@ impl CellBlock {
                     // 要不要展开正文：【`tool_body_shown`】——默认安静（跑着也收一行），
                     // 点开了才看实时输出。
                     if tool_body_shown(*expanded, *manual, *status, lean, live) {
+                        let lines = styled_lines(body);
+                        // 行数按**原文**数（`styled_lines` 只解析要显示的那几行，见那里）
                         let total = body.lines().count();
-                        for line in body.lines().take(TOOL_BODY_LINES) {
-                            // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）
+                        for line in lines.into_iter().take(TOOL_BODY_LINES) {
+                            // 正文块统一缩进两格（不再是行首装饰，而是内容的一部分）。
+                            // 行级 muted **打底**：ANSI 自己设的颜色 / 修饰在 Span 上，会盖过它。
+                            let mut spans = vec![Span::raw("  ")];
+                            spans.extend(line.spans);
                             self.push_line(
-                                Line::from(Span::styled(
-                                    format!("  {line}"),
-                                    palette.style_muted(),
-                                )),
+                                Line::from(spans).style(line_style(line.style, palette)),
                                 0,
                                 width,
                                 None,
@@ -1701,6 +1757,35 @@ mod tests {
             text.contains("✓ bash($ pwd)") && text.contains("  [exit=0]"),
             "手动 !cmd 不吃简洁模式：{text}"
         );
+    }
+
+    /// 工具正文里的 ANSI 要变成**真的样式**（而不是可见的 `[31m`），`\t` 展开成空格。
+    ///
+    /// 用户 2026-12-13 报的：`cargo fmt --check` 的彩色 diff 在消息流里是一堆 `[31m` / `[32m`。
+    #[test]
+    fn tool_body_renders_ansi_colors_and_expands_tabs() {
+        let cells = vec![Cell::Tool {
+            name: "bash".into(),
+            summary: "fmt".into(),
+            status: Status::Ok,
+            body: Some("\u{1b}[32m+\u{1b}[0m 新增\n\t缩进".into()),
+            manual: true, // 手动命令 → 正文默认展开
+            expanded: None,
+            id: String::new(),
+        }];
+        let pane = laid_out(&cells, 40);
+        let rows = flat(&pane);
+        // rows[0] = 摘要行（`✓ bash(fmt)`）
+        assert_eq!(row_text(rows[1]), "  + 新增");
+        assert!(
+            rows[1].line.spans.iter().any(|s| {
+                s.style.fg == Some(ratatui::style::Color::Green) && s.content.contains('+')
+            }),
+            "颜色码要变成 Style：{:?}",
+            rows[1].line.spans
+        );
+        // `\t` 补到下一个 tab stop（行首 0 列 → 4 空格），再加正文那两格缩进
+        assert_eq!(row_text(rows[2]), "      缩进");
     }
 
     /// `!!cmd` 的收尾：退出码并进**标题行**，不留正文（输出在终端上，会话里只留一行）。

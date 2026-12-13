@@ -98,7 +98,8 @@ pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
             if text.is_empty() {
                 "[图片输入]".to_string()
             } else {
-                text
+                // 摘要也是要去看的正文：颜色码 / `\r` 覆盖过的中间态一律剔掉
+                crate::text::sanitize(&text)
             }
         };
         if role == "user" && !synthetic {
@@ -109,9 +110,11 @@ pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
         } else if role == "assistant" && q.is_some() && d.get("tool_calls").is_none() {
             let content = d.get("content").cloned().unwrap_or(Value::Null);
             if !content.is_null() {
-                final_text = Content::from_value(content)
-                    .map(|c| c.text())
-                    .unwrap_or_default();
+                final_text = crate::text::sanitize(
+                    &Content::from_value(content)
+                        .map(|c| c.text())
+                        .unwrap_or_default(),
+                );
             }
         }
     }

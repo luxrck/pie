@@ -71,6 +71,8 @@ pub(crate) mod state;
 pub(crate) mod storage;
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
 pub(crate) mod sync;
+/// 终端输出 → 给模型看的纯文本（剥 ANSI / 控制字符；**发请求前**才用，历史存原文）。
+pub mod text;
 pub mod tools;
 /// **内部模块**（`pub(crate)`）：会话目录树（`IDLE_MARKER` 等）；对外经 `tools::task` 再用。
 pub(crate) mod tree;
