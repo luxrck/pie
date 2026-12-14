@@ -569,6 +569,16 @@ pub struct LlmResult {
     pub reasoning_content: Option<String>,
 }
 
+impl LlmResult {
+    /// 「空回复」：既没正文也没 `tool_calls`（只有思考内容不算答案）。
+    ///
+    /// 不能当成功交出去 —— 写进历史后服务端回放会判 `content or tool_calls must be set`（400），
+    /// 之后每一轮都失败（同一个判据的另一处见 [`Message::is_empty_assistant`]）。
+    pub fn is_empty(&self) -> bool {
+        self.content.as_deref().is_none_or(|c| c.trim().is_empty()) && self.tool_calls.is_empty()
+    }
+}
+
 /// 流式增量（定义已搬去 [`crate::event`]；这里再导出，`crate::llm::ChunkEvent` 路径不变）。
 pub use crate::event::ChunkEvent;
 
@@ -631,8 +641,13 @@ pub enum LlmError {
     /// （有时只有一句 thinking）被写进历史——而 assistant 既无 `content` 也无 `tool_calls` 时，
     /// 服务端会拒 `content or tool_calls must be set`（400），**之后每一轮都失败**，整个会话报废。
     ///
-    /// `retryable()` 为真：一个增量都没吐时重发是安全的（`stream_once` 的判定闭包会在
-    /// "已经吐过增量"时直接 `Retry::Give`，不会重复内容）。
+    /// `retryable()` 为真：还没吐出过**答复**增量（正文 / `tool_calls`）时重发是安全的
+    /// （`stream_once` 的判定闭包会在"已经吐过正文"时直接 `Retry::Give`，不会重复内容；
+    /// 只吐过思考不算 —— 思考不进消息流，重来不会重复）。
+    ///
+    /// **服务端返回了空回复**（思考完就 `finish_reason`、既没正文也没 `tool_calls`）也走这一支：
+    /// 两个成功出口（[`StreamState::into_result`] / `complete_once`）就地判它失败，于是进
+    /// `with_retry` 的退避重试（见 [`empty_reply`]）。
     Incomplete { what: String },
 }
 
@@ -749,6 +764,19 @@ impl LlmError {
             LlmError::Transport(e) => format!("{}: {}", type_prefix(e), chain(e)),
             other => one_line(&other.to_string()),
         }
+    }
+}
+
+/// 「服务端返回了空回复」那句话（`Incomplete` 的一支，`retryable()` 为真 → 进 `with_retry`）。
+///
+/// 两个成功出口共用它：流式 [`StreamState::into_result`] 与非流式 `complete_once` ——
+/// 服务端偶尔「思考完就 finish」，思考内容不算答复，那种回复写进历史会让之后每一轮 400。
+fn empty_reply(reasoning: Option<&str>) -> LlmError {
+    LlmError::Incomplete {
+        what: format!(
+            "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
+            reasoning.unwrap_or("").chars().count()
+        ),
     }
 }
 
@@ -1286,12 +1314,17 @@ impl LlmClient {
                     .into_iter()
                     .next()
                     .ok_or_else(|| LlmError::Protocol("响应里没有 choices".into()))?;
-                Ok(LlmResult {
+                let result = LlmResult {
                     content: choice.message.content,
                     tool_calls: choice.message.tool_calls.unwrap_or_default(),
                     usage: parsed.usage.unwrap_or_default(),
                     reasoning_content: choice.message.reasoning_content,
-                })
+                };
+                // 空回复当失败（否则交上去就是一条写不进历史的回复）→ 交给 `with_retry`
+                if result.is_empty() {
+                    return Err(empty_reply(result.reasoning_content.as_deref()));
+                }
+                Ok(result)
             },
             |attempt, e| default_retry(self.max_retries, attempt, e),
         )
@@ -1321,15 +1354,17 @@ impl LlmClient {
         //（它们不是 Sync），一旦这个 future 被 `tokio::spawn`（TUI 就是这么干的）就会
         // “future is not Send”。`AtomicBool`（Sync）+ `Mutex`（Sync）才是能在闭包间共享的。
         let with_usage = AtomicBool::new(true);
-        let emitted = AtomicBool::new(false);
+        // 「答复增量已吐出过」：只有正文 / `tool_calls` 算 —— 重试会重复的正是它们。
+        // 只吐过思考**不算**（思考不进消息流，重来一遂不会重复；空回复正是这种形状）。
+        let answered = AtomicBool::new(false);
         let on_chunk = std::sync::Mutex::new(on_chunk);
         self.with_retry(
             "流式请求",
             || {
-                emitted.store(false, Ordering::Relaxed); // 每次尝试一份干净的累积状态
+                answered.store(false, Ordering::Relaxed); // 每次尝试一份干净的累积状态
                 let mut state = StreamState::default();
                 let with_usage = with_usage.load(Ordering::Relaxed);
-                let (on_chunk, emitted) = (&on_chunk, &emitted);
+                let (on_chunk, answered) = (&on_chunk, &answered);
                 async move {
                     let body =
                         self.request_body(messages, tools, true, with_usage, request_options);
@@ -1363,10 +1398,10 @@ impl LlmClient {
                             }
                             let line = String::from_utf8_lossy(&line);
                             let mut on_chunk = on_chunk.lock().unwrap();
-                            if feed_sse_line(&line, &mut state, &mut *on_chunk, emitted)? {
+                            if feed_sse_line(&line, &mut state, &mut *on_chunk, answered)? {
                                 // 直接 return 是安全的：reqwest 的 body 被 drop 即关连接，
                                 // 不存在挂起的异步生成器收尾问题。
-                                return Ok(state.finish());
+                                return state.into_result();
                             }
                         }
                     }
@@ -1374,24 +1409,24 @@ impl LlmClient {
                     if !buf.is_empty() {
                         let line = String::from_utf8_lossy(&buf);
                         let mut on_chunk = on_chunk.lock().unwrap();
-                        if feed_sse_line(&line, &mut state, &mut *on_chunk, emitted)? {
-                            return Ok(state.finish());
+                        if feed_sse_line(&line, &mut state, &mut *on_chunk, answered)? {
+                            return state.into_result();
                         }
                     }
                     // **EOF 不是「回复说完了」**：没 `[DONE]`、也没 `finish_reason` → 就是被截断了。
                     // 旧行为在这里把半个回复当成功返回，于是"只有一句 thinking"的 assistant 被写进
                     // 历史，之后每一轮请求都被服务端 400 拒（`content or tool_calls must be set`）。
-                    // 注意不能用 `emitted` 代替：只收了几块思考也算吐过增量，但那不是答复。
+                    // 注意不能用 `answered` 代替：收到过正文也可能是半句（还没到终态），不算说完。
                     if state.finished {
-                        return Ok(state.finish());
+                        return state.into_result();
                     }
                     Err(state
                         .broken("连接在结束标记之前就关了（没有 [DONE]、也没有 finish_reason）"))
                 }
             },
             |attempt, e| {
-                if emitted.load(Ordering::Relaxed) {
-                    Retry::Give // 已吐过增量 → 重来会重复内容，原样往上抛
+                if answered.load(Ordering::Relaxed) {
+                    Retry::Give // 已吐过正文 / 工具调用 → 重来会重复内容，原样往上抛
                 } else if with_usage.load(Ordering::Relaxed) && e.status() == Some(400) {
                     with_usage.store(false, Ordering::Relaxed); // 摘掉 stream_options 重来，不占重试额度
                     Retry::Now
@@ -1727,7 +1762,7 @@ impl StreamState {
         &mut self,
         chunk: StreamChunkWire,
         on_chunk: &mut F,
-        emitted: &AtomicBool,
+        answered: &AtomicBool,
     ) -> Result<(), LlmError>
     where
         F: FnMut(ChunkEvent) + ?Sized,
@@ -1748,12 +1783,12 @@ impl StreamState {
         let delta = choice.delta;
         if let Some(r) = delta.reasoning_content.filter(|s| !s.is_empty()) {
             self.reasoning.push_str(&r);
-            emitted.store(true, Ordering::Relaxed);
+            // 思考不算「答复已吐出」：它不进消息流，重发不会重复（空回复就靠这一条才能重试）
             on_chunk(ChunkEvent::ReasoningDelta(r));
         }
         if let Some(c) = delta.content.filter(|s| !s.is_empty()) {
             self.content.push_str(&c);
-            emitted.store(true, Ordering::Relaxed);
+            answered.store(true, Ordering::Relaxed);
             on_chunk(ChunkEvent::ContentDelta(c));
         }
         for tc in delta.tool_calls.unwrap_or_default() {
@@ -1770,7 +1805,7 @@ impl StreamState {
                 slot.function.name = name;
             }
             slot.function.arguments.push_str(&arguments);
-            emitted.store(true, Ordering::Relaxed);
+            answered.store(true, Ordering::Relaxed);
             on_chunk(ChunkEvent::ToolCallDelta {
                 index,
                 id: slot.id.clone(),
@@ -1791,6 +1826,17 @@ impl StreamState {
                 self.tool_calls.len()
             ),
         }
+    }
+
+    /// 收工：**空回复当失败**（`Incomplete` → 可重试），否则组装成 [`LlmResult`]。
+    ///
+    /// 服务端偶尔「思考完就 `finish_reason`」—— 既没正文也没 `tool_calls` 的 assistant
+    /// 写进历史就会被服务端判 400（`content or tool_calls must be set`），所以宁可当失败重发。
+    fn into_result(self) -> Result<LlmResult, LlmError> {
+        if self.content.trim().is_empty() && self.tool_calls.is_empty() {
+            return Err(empty_reply(Some(&self.reasoning)));
+        }
+        Ok(self.finish())
     }
 
     fn finish(mut self) -> LlmResult {
@@ -1816,7 +1862,7 @@ fn feed_sse_line<F>(
     line: &str,
     state: &mut StreamState,
     on_chunk: &mut F,
-    emitted: &AtomicBool,
+    answered: &AtomicBool,
 ) -> Result<bool, LlmError>
 where
     F: FnMut(ChunkEvent) + ?Sized,
@@ -1834,7 +1880,7 @@ where
     }
     let chunk: StreamChunkWire = serde_json::from_str(payload)
         .map_err(|e| LlmError::Protocol(format!("流式块解析失败: {e} — {payload}")))?;
-    state.absorb(chunk, on_chunk, emitted)?;
+    state.absorb(chunk, on_chunk, answered)?;
     Ok(false)
 }
 
@@ -2004,43 +2050,51 @@ mod tests {
     // 单线程的测试里用 `Cell` 计数就行（`Send` 约束只对 spawn 出去的 future 有意义）
     use std::cell::Cell;
 
-    /// 本地假装一个 OpenAI 兼容端：回一段**固定**的 SSE 响应就关连接（不返回 `[DONE]`
-    /// 就是"被截断的流"）。返回 `base_url`。
-    fn fake_sse_endpoint(body: &'static str) -> String {
+    /// 本地假装一个 OpenAI 兼容端：按顺序**每个连接**回一段固定响应（列表用完就关监听）。
+    /// 不返回 `[DONE]` 就是"被截断的流"。返回 `base_url`。
+    ///
+    /// 多条是给重试用例的（第一次失败、第二次成功）；`max_retries = 0` 的用例只要一条。
+    fn fake_sse_endpoint_seq(bodies: Vec<&'static str>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
-            // 只服务一次：用例里 `max_retries = 0`，一次请求一条连接
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            // 先把**整个请求**（头 + `Content-Length` 字节的 body）读干净：留着未读的入站数据
-            // 就 close，内核会回 RST，客户端看到的是"连接被重置"而不是**干净的 EOF**。
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while stream.read(&mut byte).unwrap_or(0) == 1 {
-                head.push(byte[0]);
-                if head.ends_with(b"\r\n\r\n") {
-                    break;
+            for body in bodies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // 先把**整个请求**（头 + `Content-Length` 字节的 body）读干净：留着未读的入站数据
+                // 就 close，内核会回 RST，客户端看到的是"连接被重置"而不是**干净的 EOF**。
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
                 }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let len: usize = head
+                    .split("content-length:")
+                    .nth(1)
+                    .and_then(|s| s.split("\r\n").next())
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; len];
+                let _ = stream.read_exact(&mut body_buf);
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+                // 写完就半关：客户端读到 EOF，但不会收到 RST
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             }
-            let head = String::from_utf8_lossy(&head).to_lowercase();
-            let len: usize = head
-                .split("content-length:")
-                .nth(1)
-                .and_then(|s| s.split("\r\n").next())
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0);
-            let mut body_buf = vec![0u8; len];
-            let _ = stream.read_exact(&mut body_buf);
-            let _ = stream.write_all(body.as_bytes());
-            let _ = stream.flush();
-            // 写完就半关：客户端读到 EOF，但不会收到 RST
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            let _ = std::io::copy(&mut stream, &mut std::io::sink());
         });
         format!("http://{addr}")
+    }
+
+    /// 只服务一次：`max_retries = 0` 的用例一次请求一条连接。
+    fn fake_sse_endpoint(body: &'static str) -> String {
+        fake_sse_endpoint_seq(vec![body])
     }
 
     fn sse_client(base_url: &str) -> LlmClient {
@@ -2103,6 +2157,122 @@ mod tests {
             .await
             .expect("见了 finish_reason 就算说完");
         assert_eq!(out.content.as_deref(), Some("好了"));
+    }
+
+    /// 服务端「思考完就 finish_reason」的空回复：有终态、也没断流，但没正文也没 `tool_calls`。
+    ///
+    /// 它也必须是**错**（`Incomplete`，且 `retryable()`）—— 既不能当成功交出去（写进历史就 400），
+    /// 也要能进 `with_retry` 的退避重试。
+    #[tokio::test]
+    async fn an_empty_reply_is_an_incomplete_error() {
+        let url = fake_sse_endpoint(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        let err = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect_err("空回复不能当成功");
+        let text = err.to_string();
+        assert!(matches!(err, LlmError::Incomplete { .. }), "{text}");
+        assert!(text.contains("空回复"), "{text}");
+        assert!(text.contains("思考 3 字"), "{text}");
+        assert!(err.retryable(), "空回复要能进重试：{text}");
+    }
+
+    /// 非流式同一口径：`content` 空且没 `tool_calls` 也算空回复。
+    #[tokio::test]
+    async fn an_empty_non_stream_reply_is_an_incomplete_error() {
+        let json = r#"{"choices":[{"message":{"content":"","reasoning_content":"The"}}]}"#;
+        let body: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            )
+            .into_boxed_str(),
+        );
+        let url = fake_sse_endpoint(body);
+        let err = sse_client(&url)
+            .complete(
+                &[],
+                &[],
+                RequestOptions::default().with_stream(Some(false)),
+                |_| {},
+            )
+            .await
+            .expect_err("非流式的空回复也不能当成功");
+        let text = err.to_string();
+        assert!(matches!(err, LlmError::Incomplete { .. }), "{text}");
+        assert!(
+            text.contains("空回复") && text.contains("思考 3 字"),
+            "{text}"
+        );
+    }
+
+    /// 空回复进**同一个退避重试**：上一次只吐了思考（不画进消息流），重发安全 → 第二次拿到真答复。
+    #[tokio::test]
+    async fn an_empty_reply_is_retried() {
+        let url = fake_sse_endpoint_seq(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ]);
+        let config = Config {
+            model: "m".into(),
+            base_url: url,
+            api_key: "k".into(),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let out = LlmClient::new(&config)
+            .expect("client")
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect("空回复该被重试掉");
+        assert_eq!(out.content.as_deref(), Some("好了"));
+    }
+
+    /// 对照：**吐过正文**再断的不能重试（重来会把那半句说两遍）。
+    ///
+    /// 端点第二次能给出完整答复 —— 真重试了就不会报错，所以 `expect_err` 就是"没重试"的证明。
+    #[tokio::test]
+    async fn a_cut_stream_after_content_is_not_retried() {
+        let url = fake_sse_endpoint_seq(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"半句\"}}]}\n\n",
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ]);
+        let config = Config {
+            model: "m".into(),
+            base_url: url,
+            api_key: "k".into(),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let err = LlmClient::new(&config)
+            .expect("client")
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect_err("吐过正文就不能重发");
+        assert!(matches!(err, LlmError::Incomplete { .. }), "{err}");
     }
 
     /// `model` / `effort`：**只进会话文件**，绝不进请求体（服务端不认这两个键）。
@@ -2757,23 +2927,23 @@ mod tests {
         assert_eq!(u.reasoning_tokens(), Some(7));
     }
 
-    /// 扫一块流：`(state, chunk_json, 收到的增量, emitted)`。
+    /// 扫一块流：`(state, chunk_json, 收到的增量, answered)`。
     fn absorb_json(
         state: &mut StreamState,
         v: Value,
         seen: &mut Vec<ChunkEvent>,
-        emitted: &AtomicBool,
+        answered: &AtomicBool,
     ) -> Result<(), LlmError> {
         let chunk: StreamChunkWire = serde_json::from_value(v).unwrap();
-        state.absorb(chunk, &mut |c| seen.push(c), emitted)
+        state.absorb(chunk, &mut |c| seen.push(c), answered)
     }
 
     #[test]
     fn stream_state_merges_tool_call_deltas_by_index() {
         let mut state = StreamState::default();
-        let emitted = AtomicBool::new(false);
+        let answered = AtomicBool::new(false);
         let mut seen = Vec::new();
-        let mut feed = |v: Value| absorb_json(&mut state, v, &mut seen, &emitted);
+        let mut feed = |v: Value| absorb_json(&mut state, v, &mut seen, &answered);
         feed(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"pa"}}]}}]}),
         )
@@ -2797,7 +2967,7 @@ mod tests {
         assert_eq!(result.tool_calls[0].kind, "function");
         assert_eq!(result.content.as_deref(), Some("done"));
         assert_eq!(result.usage.prompt_tokens, Some(1));
-        assert!(emitted.load(Ordering::Relaxed));
+        assert!(answered.load(Ordering::Relaxed));
         assert_eq!(seen.len(), 3);
     }
 
@@ -2806,13 +2976,13 @@ mod tests {
     #[test]
     fn stream_state_reports_an_inline_error_chunk() {
         let mut state = StreamState::default();
-        let emitted = AtomicBool::new(false);
+        let answered = AtomicBool::new(false);
         let mut seen = Vec::new();
         absorb_json(
             &mut state,
             json!({"choices":[{"delta":{"reasoning_content":"The"}}]}),
             &mut seen,
-            &emitted,
+            &answered,
         )
         .expect("增量块本身没问题");
         assert!(!state.finished);
@@ -2820,7 +2990,7 @@ mod tests {
             &mut state,
             json!({"error":{"message":"upstream closed","type":"server_error"}}),
             &mut seen,
-            &emitted,
+            &answered,
         )
         .expect_err("流里的 error 块该变成错误");
         let text = err.to_string();
@@ -2834,16 +3004,16 @@ mod tests {
     #[test]
     fn sse_lines_ignore_keepalives_and_stop_at_done() {
         let mut state = StreamState::default();
-        let emitted = AtomicBool::new(false);
+        let answered = AtomicBool::new(false);
         let mut chunks = Vec::new();
         for line in ["", ": keepalive", "event: finish", "data: {\"choices\":[]}"] {
             assert!(
-                !feed_sse_line(line, &mut state, &mut |c| chunks.push(c), &emitted).unwrap(),
+                !feed_sse_line(line, &mut state, &mut |c| chunks.push(c), &answered).unwrap(),
                 "{line:?} 不该收工"
             );
         }
         assert!(chunks.is_empty());
-        assert!(feed_sse_line("data: [DONE]", &mut state, &mut |_| {}, &emitted).unwrap());
+        assert!(feed_sse_line("data: [DONE]", &mut state, &mut |_| {}, &answered).unwrap());
     }
 
     /// `error_text` 是流里 `{"error":…}` 块的**唯一用户可见翻译**：三层优先级

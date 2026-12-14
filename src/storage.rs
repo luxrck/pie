@@ -122,7 +122,10 @@ pub struct PromptFile {
 
 // ---------------------------------------------------------------- 落盘原语
 
-/// **原子写**：同目录临时件 → `sync_all` → `rename` 覆盖到目标。
+/// **原子写（+ 持久）**：同目录临时件 → `sync_all` → `rename` 覆盖到目标。
+///
+/// ⚠ 只给**用户数据**用（源码 / 配置 / 图片 —— `edit` / `writ` / `Storage::store`）。
+/// 写**可再生缓存**请用 [`write_swap`]：它同样原子，但不付 `sync_all` 那笔钱。
 ///
 /// 为什么不直接用 `fs::write`：那是**就地截断重写**。写到一半崩 / 被 OOM 杀 / 盘满，
 /// 目标就变成一个半截的文件 —— `edit` / `writ` 改的是用户的源码，那就是直接丢数据。
@@ -141,14 +144,27 @@ pub struct PromptFile {
 /// 要 CAS / 文件锁才行。原子写只管「单次写不半截」，不管「谁赢」。
 /// 另外只 fsync 了文件本身、没 fsync 目录：断电后 rename 这一步本身仍可能丢（但不会半截）。
 pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    write_atomic_mode(path, body, None)
+    write_tmp(path, body, None, true)
 }
 
-/// [`write_atomic`] 的本体：`mode` = 临时件的权限（`None` = 沿用目标已有的 mode）。
+/// **只原子、不持久**的写：同目录临时件 → `rename`，**不 `fsync`**。
 ///
-/// 分出这个参数是因为存储层把图片副本这类用户数据强制成 `0o600`，而工具改源码要**保留**
-/// 原来的权限 —— 两种都走同一套「临时件 + fsync + rename」，不各写一份。
-fn write_atomic_mode(path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+/// 给**可再生缓存**用（`.runtime` 快照这类：读不到 / 读坏了就退回重算，丢了无所谓）。
+/// 省掉的正是 [`write_atomic`] 里那次 `sync_all` —— 实测 1.65 ms/次（ext4）：
+/// 批量写 6000 个子会话就是 10 s（而作为真相的会话日志本身也不 fsync，见 `entry::rewrite`）。
+/// 承诺的那一半照旧保证：原子替换，读方不会看到半截文件。
+///
+/// ⚠ 别拿它写用户数据（源码 / 配置 / 图片）：崩溃后可能留下「名字对、内容空」的文件。
+pub(crate) fn write_swap(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_tmp(path, body, None, false)
+}
+
+/// [`write_atomic`] / [`write_swap`] 的本体：`mode` = 临时件的权限（`None` = 沿用目标已有的
+/// mode），`sync` = 要不要 `sync_all`。
+///
+/// 分出 `mode` 是因为存储层把图片副本这类用户数据强制成 `0o600`，而工具改源码要**保留**
+/// 原来的权限 —— 两种都走同一套「临时件 + rename」，不各写一份。
+fn write_tmp(path: &Path, body: &[u8], mode: Option<u32>, sync: bool) -> std::io::Result<()> {
     use std::io::Write;
 
     let dir = match path.parent() {
@@ -167,7 +183,9 @@ fn write_atomic_mode(path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Re
     let res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(body)?;
-        file.sync_all()?; // 吞了它 = 可能 rename 上去一个空文件
+        if sync {
+            file.sync_all()?; // 吞了它 = 可能 rename 上去一个空文件
+        }
         drop(file);
         #[cfg(unix)]
         {
@@ -485,7 +503,7 @@ impl Storage {
         self.write_bytes(path, body, mode)
     }
 
-    /// 存储层的原子写：建目录 + 给错误补路径上下文，落盘本身交给 [`write_atomic_mode`]
+    /// 存储层的原子写：建目录 + 给错误补路径上下文，落盘本身交给 [`write_tmp`]
     /// （同一套「临时件 + fsync + rename」，`edit` / `writ` 也走它）。
     ///
     /// 目录从 `path` 推（调用方已经 join 好了），所以不用单独传。
@@ -497,7 +515,7 @@ impl Storage {
         }
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(dir).map_err(|e| with_path(dir, e))?;
-        write_atomic_mode(path, body, mode).map_err(|e| with_path(path, e))
+        write_tmp(path, body, mode, true).map_err(|e| with_path(path, e))
     }
 
     // ---------------------------------------------------------------- 缺省件（`pie setup`）
@@ -1446,6 +1464,25 @@ mod tests {
         assert!(write_atomic(&path, b"hi").is_err(), "父目录不存在要报错");
         assert!(!path.exists(), "不能留下半截文件");
         assert!(entries(&dir).is_empty(), "临时件也不能留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `write_swap`（缓存用的、不 fsync 的那份）：照样是「临时件 + rename」——
+    /// 新文件内容对、覆盖旧文件生效、临时件不留。
+    #[test]
+    fn write_swap_replaces_atomically_without_leftovers() {
+        let dir = atomic_dir("swap");
+        let path = dir.join(".runtime");
+        write_swap(&path, b"{\"pid\":1}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"pid\":1}");
+        assert_eq!(entries(&dir), vec![".runtime".to_string()], "临时件不能留");
+        // 覆盖已有文件
+        write_swap(&path, b"{\"pid\":2}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"pid\":2}");
+        assert_eq!(entries(&dir), vec![".runtime".to_string()]);
+        // 失败路径与 `write_atomic` 同口径：不建父目录、不留半截
+        assert!(write_swap(&dir.join("missing/sub/x"), b"hi").is_err());
+        assert!(entries(&dir).iter().all(|n| n == ".runtime"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

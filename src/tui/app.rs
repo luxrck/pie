@@ -87,12 +87,27 @@ pub enum UiEvent {
     RetryDone {
         key: String,
     },
+    /// 后台扫完一次任务账本（[`App::refresh_task_hint`] 派的活）
+    Tasks(TaskScan),
     /// **流式输出**（`crate::ui::stream`）：把 `chunk` 追加到那条**正在跑**的工具行正文里。
     /// `key` = 工具名（与 `Cell::finish_tool` 同一个匹配口径）。
     ToolStream {
         key: String,
         chunk: String,
     },
+}
+
+/// 一次账本扫描的结果（**阻塞地扫磁盘**，所以只能后台算）。
+///
+/// 三个消费者：状态栏那段 `2 running`、`/task` 面板开着时的正文、以及**子会话树**
+///（`/info ` `/send ` `/tab ` 的补全每帧都要它）。
+pub struct TaskScan {
+    /// 状态栏那段（`None` = 没有在跑 / 排队的）
+    pub hint: Option<String>,
+    /// `/task` 面板的正文（面板没开 = `None`，不必白算）
+    pub body: Option<Vec<(String, u8)>>,
+    /// 子会话树（[`crate::tui::agents::tree`]）：补全 / agent 命令用
+    pub agents: Vec<crate::tui::agents::AgentRef>,
 }
 
 /// tick 间隔（约 15fps）：思考计时的秒数要跟着走，但不必更高。
@@ -243,6 +258,11 @@ pub struct App {
     pub(crate) startup: Option<(Instant, Vec<(&'static str, u128)>, bool)>,
     /// `/task` 计数上次刷新的时刻（状态栏那段每秒刷一次，别每帧扫磁盘）。
     task_hint_at: Option<Instant>,
+    /// 后台正在扫一次账本（防重叠：扫 6000 个子会话要 100+ ms，没完就不要又派一个）
+    task_scanning: bool,
+    /// 子会话树的**轮询缓存**（见 [`Self::agents_tree`]）：扫 6000 个子会话一次 100+ ms，
+    /// 而补全（`/info ` `/send ` `/tab `）每帧都问一次 —— 不缓存就把界面卡死。
+    agents_cache: Option<(Instant, Arc<Vec<crate::tui::agents::AgentRef>>)>,
     /// **叠在输入框上方的内容实例**（栈：`Info` 在下、`Ask` 在上）。
     ///
     /// 关掉栈顶，下面那个自动回到可见（`/task` 列表被 `ui.ask` 盖住 → 答完又回来，
@@ -462,6 +482,8 @@ impl App {
             task_children,
             startup: None,
             task_hint_at: None,
+            task_scanning: false,
+            agents_cache: None,
             popovers: popover::Popovers::default(),
             popover_area: Rect::default(),
             tabs: Tabs::new(),
@@ -940,7 +962,10 @@ impl App {
     /// 回合事件**总入口**：只做分派，每类的处理细节都在各自的 `on_xxx` 里 ——
     /// 一个方法塞下全部事件，改一类事件时得先在几百行里找到它。
     fn on_turn_event(&mut self, event: UiEvent) {
-        self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
+        // 后台账本扫描自己按“变没变”置 `needs_draw`：它每秒回来一次，不该无脑拍一帧
+        if !matches!(event, UiEvent::Tasks(_)) {
+            self.needs_draw = true; // 回合事件一定改消息流 / 状态栏
+        }
         match event {
             // 回合之外的旁路结果：后台取回的数据（模型列表 / 思考档位 / 索引 / 余额），只改字段
             UiEvent::Models(models) => {
@@ -961,6 +986,7 @@ impl App {
             UiEvent::Turn(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
             UiEvent::TurnDone(result, snapshot) => self.on_turn_done(result, snapshot),
+            UiEvent::Tasks(scan) => self.on_task_scan(scan),
         }
     }
 
@@ -1458,27 +1484,18 @@ impl App {
         children: &std::path::Path,
         running_only: bool,
     ) -> Vec<(String, u8)> {
-        let raw = crate::tools::task::snapshot_rows(tasks, children, running_only, usize::MAX);
-        let width = self.width as usize;
-        let mut lines: Vec<(String, u8)> = Vec::new();
-        for (text, style) in raw {
-            lines.extend(wrap_line(&text, width, style));
-        }
-        const MAX: usize = 20;
-        if lines.len() > MAX {
-            let total = lines.len();
-            lines.truncate(MAX);
-            lines.push((format!("…（共 {total} 行；`/info <id>` 看单个）"), 1));
-        }
-        lines
+        task_rows_at(tasks, children, self.width as usize, running_only)
     }
 
-    /// 每秒一次的「跟着文件」：状态栏那段 `2 running`（`counts` 只做锁探测，不读轨迹），
-    /// 以及 `/task` 面板开着时把它重算一遍。
+    /// 每秒一次的「跟着文件」：状态栏那段 `2 running`，以及 `/task` 面板开着时把它重算一遍。
     ///
     /// 为什么面板要跟着刷：它看的是“**现在**在干什么”（在跑 / 跑到哪一步 / 花了多久），
-    /// 一次快照到关掉为止就不叫监控了。以前这件事靠“TTL 内沿用旧表 + 过期后一次模型调用”，
-    /// 现在只是一次账本扫描（而 `counts` 每秒本来就在扫同一棵树）。
+    /// 一次快照到关掉为止就不叫监控了。
+    ///
+    /// ⚠ **不能在这里直接扫**：扫一次要把账本整棵树摸一遍（锁探测 + `runtime` 快照），
+    /// 实测 6000 个子会话要 100+ ms（旧会话没 `.runtime` 时更慢）—— 守在渲染线程上就是每秒
+    /// 卡一下、按键都进不来。所以丢给 blocking 池，结果走 [`UiEvent::Tasks`] 回来，
+    /// 由 [`Self::on_task_scan`] 换上去（变了才重画）。
     ///
     /// 只刷**在跑视图**（`is_tasks`）：`/task all` 是历史列表，不需要每秒变；
     /// 滚到哪由 `info.scroll` 自己记着（这里不碰它）。
@@ -1491,41 +1508,85 @@ impl App {
             return;
         }
         self.task_hint_at = Some(now);
+        self.spawn_task_scan();
+    }
+
+    /// 派一次后台扫（账本计数 + 面板正文 + 子会话树）；**已经在扫就不重复派**。
+    ///
+    /// 回来走 [`UiEvent::Tasks`] → [`Self::on_task_scan`]。两个派发点：
+    /// 每秒一次的 [`Self::refresh_task_hint`]，以及 [`Self::agents_tree`] 尚无快照时的首发。
+    fn spawn_task_scan(&mut self) {
+        if self.task_scanning {
+            return;
+        }
+        self.task_scanning = true;
         let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
-        // 只显示**在跑**的：全是 ended 的账本在状态栏上纯占地方（要看全量敲 `/task`）。
-        let (_, running, queued) = crate::tools::task::counts(&tasks, &self.task_children);
-        let text = (running > 0 || queued > 0).then(|| {
-            if queued > 0 {
-                // 队列不能隐形成“怎么还没起”：池子上限是用户配的，得看得见
-                format!("{running} running · {queued} queued")
-            } else {
-                format!("{running} running")
-            }
+        let children = self.task_children.clone();
+        let sessions = self.storage.sessions();
+        let root = self.agents_root();
+        // 面板开着才顺带重算正文（`/task all` 那种历史列表不跟）
+        let panel = self.popovers.info_mut().is_some_and(|i| i.is_tasks);
+        let width = self.width as usize;
+        let tx = self.tx.clone();
+        // 开一个短命线程扫（不用 `tokio::spawn`：渲染也可能在**没有 runtime** 的上下文里跑，
+        // 如 `render_to_string` 的测试；扫盘本来就是阻塞活，本就不该占 tokio 的工作线程）
+        std::thread::spawn(move || {
+            let scan = scan_tasks(&tasks, &children, &sessions, &root, width, panel);
+            let _ = tx.send(UiEvent::Tasks(scan));
         });
-        match text {
+    }
+
+    /// 后台那次账本扫描回来了：换状态栏 / 面板正文（**变了才重画** —— 它每秒回来一次）。
+    fn on_task_scan(&mut self, scan: TaskScan) {
+        self.task_scanning = false;
+        let changed = match &scan.hint {
+            // 只显示**在跑**的：全是 ended 的账本在状态栏上纯占地方（要看全量敲 `/task`）
             Some(t) => {
-                self.status_extra.insert("tasks".to_string(), t);
+                if self.status_extra.get("tasks") == Some(t) {
+                    false
+                } else {
+                    self.status_extra.insert("tasks".to_string(), t.clone());
+                    true
+                }
             }
-            None => {
-                self.status_extra.remove("tasks");
-            }
+            None => self.status_extra.remove("tasks").is_some(),
+        };
+        if changed {
+            self.needs_draw = true;
         }
         // 面板开着 → 内容换新（**不经过 `show_info`**：那会把 `scroll` / `for_input` 重置）
-        if self.popovers.info_mut().is_some_and(|i| i.is_tasks) {
-            let body = self.task_body(&tasks, &self.task_children, true);
-            let changed = if let Some(info) = self.popovers.info_mut()
-                && info.body != body
-            {
-                info.body = body;
-                true
-            } else {
-                false
-            };
-            if changed {
-                self.needs_draw = true;
-            }
+        if let Some(body) = scan.body
+            && let Some(info) = self.popovers.info_mut()
+            && info.is_tasks
+            && info.body != body
+        {
+            info.body = body;
+            self.needs_draw = true;
         }
+        // 子会话树也顺手换新（补全读它）。平时不置 `needs_draw`（面板就摆在那儿，
+        // 敲下一个键时自然读得到新的）；**只有第一次落地**要补一帧 —— 首帧那份是空的
+        //（见 `agents_tree`：它不在渲染线程上扫），不补的话 `/tab ` 面板得等到下一次按键才出东西。
+        let first = self.agents_cache.is_none();
+        self.agents_cache = Some((Instant::now(), std::sync::Arc::new(scan.agents)));
+        if first {
+            self.needs_draw = true;
+        }
+    }
+
+    /// 测试里的同步版：直接扫一遍 + 折进状态（生产走的是后台那条：`refresh_task_hint`
+    /// 派 blocking 任务 → [`UiEvent::Tasks`] → `on_task_scan`）。
+    #[cfg(test)]
+    fn refresh_task_hint_now(&mut self) {
+        let tasks: std::sync::Arc<crate::tools::task::Tasks> =
+            self.task_state.get_or_init(Default::default);
+        let children = self.task_children.clone();
+        let sessions = self.storage.sessions();
+        let root = self.agents_root();
+        let panel = self.popovers.info_mut().is_some_and(|i| i.is_tasks);
+        let width = self.width as usize;
+        let scan = scan_tasks(&tasks, &children, &sessions, &root, width, panel);
+        self.on_task_scan(scan);
     }
 
     /// 命令**总入口**：只做分派 —— 一组命令一个 `cmd_xxx`，各自返回「这一组认不认这个名字」。
@@ -2106,28 +2167,57 @@ impl App {
     // `main` / 绝对 `/会话/…` / 相对（当前 tab 的 agent）/ glob。
 
     /// 当前 tab 对应的 **agent 全名**；tab 是扩展推的行（`<owner>/<id>`）→ `None`。
-    fn active_agent(&self) -> Option<String> {
+    fn active_agent(&mut self) -> Option<String> {
         let key = self.tabs.active_key()?.to_string();
-        let sessions = self.storage.sessions();
-        let root = self
-            .task_children
+        let tree = self.agents_tree();
+        tree.iter()
+            .find(|r| r.display() == key)
+            .map(|r| r.full.clone())
+    }
+
+    /// 子会话树（[`crate::tui::agents::tree`]）的**缓存**：
+    ///
+    /// 扫一次要把整棵树摸一遍（锁探测 + `runtime` 快照）—— 实测 6000 个子会话 ≈ 100+ ms，
+    /// 而 `completions()`（`/info ` `/send ` `/tab `）**每帧**都要问一次（`popover_view` 里）——
+    /// 不缓存就是“敲一个字卡 100 ms × 每帧”。
+    ///
+    /// 新鲜的那份由后台账本扫描（[`Self::refresh_task_hint`] → [`TaskScan::agents`]）每秒换新；
+    /// 这里**不等**它：有旧快照就用旧的（最多旧 1s）；**一份都没有时也不在渲染线程上扫**
+    ///（6000 个子会话 ≈ 100 ms，老会话首擦还要读日志）——派一次后台扫描，这一帧先给空，
+    /// 下一次（下一个键 / 下一帧）就有。
+    fn agents_tree(&mut self) -> Arc<Vec<crate::tui::agents::AgentRef>> {
+        if let Some((_, refs)) = &self.agents_cache {
+            return Arc::clone(refs);
+        }
+        #[cfg(not(test))]
+        {
+            self.spawn_task_scan();
+            Arc::new(Vec::new())
+        }
+        // 测试里没有后台线程来回跑（`refresh_task_hint_now` 是同步版）→ 直接扫，
+        // 用例才能“造一批子会话 → 立即问补全”
+        #[cfg(test)]
+        {
+            let sessions = self.storage.sessions();
+            let root = self.agents_root();
+            let refs = Arc::new(crate::tui::agents::tree(&sessions, &root));
+            self.agents_cache = Some((Instant::now(), Arc::clone(&refs)));
+            refs
+        }
+    }
+
+    /// 树根 = 会话目录（`task_children` 是 `<会话目录>/children`）。
+    fn agents_root(&self) -> PathBuf {
+        self.task_children
             .parent()
             .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| self.task_children.clone());
-        crate::tui::agents::tree(&sessions, &root)
-            .into_iter()
-            .find(|r| r.display() == key)
-            .map(|r| r.full)
+            .unwrap_or_else(|| self.task_children.clone())
     }
 
     /// 解析用的三个东西：`(sessions 根, 树根会话目录, 当前 agent 的逻辑全名)`。
-    fn agents_ctx(&self) -> (PathBuf, PathBuf, String) {
+    fn agents_ctx(&mut self) -> (PathBuf, PathBuf, String) {
         let sessions = self.storage.sessions();
-        let root = self
-            .task_children
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| self.task_children.clone());
+        let root = self.agents_root();
         let root_full = crate::tools::task::logical_id(&sessions, &root);
         // 当前 tab 是某个 agent（key = 它的全名）→ 就是它；否则主会话
         let me = self.active_agent().unwrap_or_else(|| root_full.clone());
@@ -2234,13 +2324,12 @@ impl App {
                     }
                 }
             }
-            // 它的直接子（靠 `parent` 认，磁盘是扁平的）
-            let (sessions, root, _) = self.agents_ctx();
-            let kids: Vec<crate::tui::agents::AgentRef> =
-                crate::tui::agents::tree(&sessions, &root)
-                    .into_iter()
-                    .filter(|x| x.parent == r.full && !x.is_main)
-                    .collect();
+            // 它的直接子（靠 `parent` 认，磁盘是扁平的）—— 用缓存的树
+            let tree = self.agents_tree();
+            let kids: Vec<&crate::tui::agents::AgentRef> = tree
+                .iter()
+                .filter(|x| x.parent == r.full && !x.is_main)
+                .collect();
             if !kids.is_empty() {
                 lines.push((format!("  子 agent（{}）", kids.len()), 2));
                 for k in kids {
@@ -2574,7 +2663,7 @@ impl App {
     /// 两条纪律：
     /// - **通配字符一出现就停**（`*` `?` `[` `]`）：用户已经在写 pattern，候选只会碍事；
     /// - `/send` 一旦进了正文（token 后面有空格）也停。
-    fn agent_arg_completions(&self) -> Option<Vec<(String, String)>> {
+    fn agent_arg_completions(&mut self) -> Option<Vec<(String, String)>> {
         let text = self.input.text();
         let (cmd, rest) = text.split_once(' ')?;
         if !matches!(cmd, "/info" | "/cancel" | "/exit" | "/send") {
@@ -2595,8 +2684,9 @@ impl App {
         }
         // **在跑的排前面**（`rank`）：`/cancel` `/exit` 只对活着的做得了事，
         // `/info` `/send` 日常也是先看活的 —— 不能按目录顺序列。
-        let (sessions, root, _) = self.agents_ctx();
-        let mut refs = crate::tui::agents::tree(&sessions, &root);
+        // ⚠ 用缓存的树（`agents_tree`）：这一函数每帧都被 `completions()` 调一遍
+        let tree = self.agents_tree();
+        let mut refs: Vec<&crate::tui::agents::AgentRef> = tree.iter().collect();
         refs.sort_by_key(|r| r.rank());
         for r in &refs {
             if r.is_main {
@@ -2626,7 +2716,7 @@ impl App {
     ///
     /// 只补 `/tab`：agent id 是枚举、不是自由文本；`/info` `/cancel` `/send` 那些
     /// 要手写名字（通配 `*`/`**` 也会被补全搅乱）。
-    fn tab_completions(&self) -> Option<Vec<(String, String)>> {
+    fn tab_completions(&mut self) -> Option<Vec<(String, String)>> {
         let text = self.input.text();
         let rest = text.strip_prefix("/tab ")?;
         // 已经在写通配了（`c0*` / `c0?` / `c0[0-9]`）→ 不插手，让它当字面量
@@ -2647,9 +2737,10 @@ impl App {
             items.push((format!("/tab {key}"), format!("已打开（{label}）")));
         }
         // 树里的 agent（按短名/全名都能匹配）—— **在跑的排前面**（同上：`/tab` 最常跟的是
-        // 刚派出去、正在跑的那个），已打开的那些还是先在前面（切过去最快）
-        let (sessions, root, _) = self.agents_ctx();
-        let mut refs = crate::tui::agents::tree(&sessions, &root);
+        // 刚派出去、正在跑的那个），已打开的那些还是先在前面（切过去最快）。
+        // ⚠ 用缓存的树（`agents_tree`）：这一函数每帧都被 `completions()` 调一遍
+        let tree = self.agents_tree();
+        let mut refs: Vec<&crate::tui::agents::AgentRef> = tree.iter().collect();
         refs.sort_by_key(|r| r.rank());
         for r in &refs {
             if r.is_main {
@@ -2668,7 +2759,7 @@ impl App {
         Some(items)
     }
 
-    fn completions(&self) -> Completions {
+    fn completions(&mut self) -> Completions {
         if let Some((from, fragment)) = self.file_token() {
             // `..` / `/` / `~/` 三档实时列目录（不依赖索引），其余走索引
             let items = files::matches(
@@ -2775,7 +2866,7 @@ impl App {
     }
 
     /// 面板此刻是否可见（有候选，且没被 `Esc` 收起）。
-    fn palette_visible(&self) -> bool {
+    fn palette_visible(&mut self) -> bool {
         !self.palette_hidden && !self.completions().0.is_empty()
     }
 
@@ -2808,7 +2899,7 @@ impl App {
     ///   - `/` 命令：半截命令先补全再发；
     ///   - `@` 文件：**只接受文件候选**（顺手吃掉 `@`）——目录候选不动（那是 Tab 的活），
     ///     免得正文里随手打的 `@词` 被改成 `词/`。
-    fn enter_accepts_candidate(&self) -> bool {
+    fn enter_accepts_candidate(&mut self) -> bool {
         if !self.palette_visible() {
             return false;
         }
@@ -3633,6 +3724,57 @@ fn wrap_line(text: &str, width: usize, style: u8) -> Vec<(String, u8)> {
         out.push((cur, style));
     }
     out
+}
+
+/// 账本表的一份正文（**不依赖 `App`**：后台线程也要算，见 [`scan_tasks`]）。
+///
+/// `running_only` = 只列在跑的。超过 20 行折叠 + 提示；`width` 用来折行（见 [`wrap_line`]）。
+fn task_rows_at(
+    tasks: &crate::tools::task::Tasks,
+    children: &std::path::Path,
+    width: usize,
+    running_only: bool,
+) -> Vec<(String, u8)> {
+    let raw = crate::tools::task::snapshot_rows(tasks, children, running_only, usize::MAX);
+    let mut lines: Vec<(String, u8)> = Vec::new();
+    for (text, style) in raw {
+        lines.extend(wrap_line(&text, width, style));
+    }
+    const MAX: usize = 20;
+    if lines.len() > MAX {
+        let total = lines.len();
+        lines.truncate(MAX);
+        lines.push((format!("…（共 {total} 行；`/info <id>` 看单个）"), 1));
+    }
+    lines
+}
+
+/// 扫一次账本 + 子会话树：状态栏那段 +（面板开着时）面板正文 + agent 列表。
+///
+/// **阻塞**（6000 个子会话 ≈ 100 ms 量级的多次扫盘），所以只能丢给线程跑
+///（见 [`App::refresh_task_hint`]）。
+fn scan_tasks(
+    tasks: &crate::tools::task::Tasks,
+    children: &std::path::Path,
+    sessions: &std::path::Path,
+    root: &std::path::Path,
+    width: usize,
+    panel: bool,
+) -> TaskScan {
+    let (_, running, queued) = crate::tools::task::counts(tasks, children);
+    let hint = (running > 0 || queued > 0).then(|| {
+        if queued > 0 {
+            // 队列不能隐形成“怎么还没起”：池子上限是用户配的，得看得见
+            format!("{running} running · {queued} queued")
+        } else {
+            format!("{running} running")
+        }
+    });
+    TaskScan {
+        hint,
+        body: panel.then(|| task_rows_at(tasks, children, width, true)),
+        agents: crate::tui::agents::tree(sessions, root),
+    }
 }
 
 #[cfg(test)]
@@ -6426,7 +6568,7 @@ mod tests {
 
         // 一秒后那次 tick（面板没关、也没重敲命令）
         app.task_hint_at = None;
-        app.refresh_task_hint(Instant::now());
+        app.refresh_task_hint_now();
         assert!(
             popover_text(&mut app).contains("t-late"),
             "面板该自己刷新出新起的 task"
@@ -6436,7 +6578,7 @@ mod tests {
         app.popover_scroll_by(3);
         let scrolled = app.popovers.scroll();
         app.task_hint_at = None;
-        app.refresh_task_hint(Instant::now());
+        app.refresh_task_hint_now();
         assert_eq!(
             app.popovers.scroll(),
             scrolled,
@@ -7325,7 +7467,7 @@ mod tests {
     #[test]
     fn task_hint_counts_and_clears() {
         let mut app = durable_app();
-        app.refresh_task_hint(std::time::Instant::now());
+        app.refresh_task_hint_now();
         assert!(!app.status_extra.contains_key("tasks"), "没 task 就不占位");
 
         // 磁盘上放一条“已结束”的记录 → scan 认它（`.running` 没人持锁 = ended）
@@ -7341,7 +7483,7 @@ mod tests {
 
         // 已结束的不占状态栏（只显示在跑的）
         app.task_hint_at = None;
-        app.refresh_task_hint(std::time::Instant::now());
+        app.refresh_task_hint_now();
         assert!(
             !app.status_extra.contains_key("tasks"),
             "ended 的不该上状态栏"
@@ -7354,7 +7496,7 @@ mod tests {
             .unwrap();
         lease.lock().unwrap();
         app.task_hint_at = None;
-        app.refresh_task_hint(std::time::Instant::now());
+        app.refresh_task_hint_now();
         assert_eq!(
             app.status_extra.get("tasks").map(String::as_str),
             Some("1 running")
@@ -7364,7 +7506,7 @@ mod tests {
         // 清掉 → 段摘掉
         std::fs::remove_dir_all(&d).unwrap();
         app.task_hint_at = None;
-        app.refresh_task_hint(std::time::Instant::now());
+        app.refresh_task_hint_now();
         assert!(!app.status_extra.contains_key("tasks"));
     }
 
@@ -7565,6 +7707,15 @@ mod tests {
         panic!("没等到 TurnDone");
     }
 
+    /// 等一次 `ShellDone`（沿途的旁路事件——比如后台任务账本扫描的 `Tasks`——直接吃掉）。
+    async fn recv_shell_done(rx: &mut UnboundedReceiver<UiEvent>) -> UiEvent {
+        loop {
+            if let e @ UiEvent::ShellDone(..) = rx.recv().await.expect("ShellDone 事件") {
+                return e;
+            }
+        }
+    }
+
     /// `!!` 是「让出终端」的入口：空命令给一句提示（这条路径**不碰 tty 判定**，用例里也能跑）。
     #[test]
     fn bang_bang_asks_for_a_command() {
@@ -7611,7 +7762,7 @@ mod tests {
         assert!(flat.contains("•bash($echohi)"), "{flat}");
         assert!(app.busy, "跑 shell 期间 busy");
 
-        let event = rx.recv().await.expect("ShellDone 事件");
+        let event = recv_shell_done(&mut rx).await;
         app.on_turn_event(event);
         let flat = squash(&app.render_to_string(80, 24));
         assert!(flat.contains("✓bash($echohi)"), "{flat}");
@@ -7633,10 +7784,9 @@ mod tests {
         app.input.insert("!sleep 30");
         app.submit();
         app.request_stop();
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let event = tokio::time::timeout(Duration::from_secs(5), recv_shell_done(&mut rx))
             .await
-            .expect("取消要立刻生效（不能等命令跑完）")
-            .expect("ShellDone 事件");
+            .expect("取消要立刻生效（不能等命令跑完）");
         app.on_turn_event(event);
         let flat = squash(&app.render_to_string(80, 24));
         assert!(flat.contains("⏹bash($sleep30)"), "{flat}");

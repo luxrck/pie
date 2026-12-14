@@ -1778,27 +1778,8 @@ impl Session {
         self.usage.record(&result.usage);
         // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
         self.compaction.watermark_stale = false;
-        // **空回复不许进历史**：既没正文也没 tool_calls 的 assistant 回放时会被判
-        // `content or tool_calls must be set`（400），一写进去就会让之后每一轮都失败。
-        if result
-            .content
-            .as_deref()
-            .is_none_or(|c| c.trim().is_empty())
-            && tool_calls.is_empty()
-        {
-            let e = LlmError::Incomplete {
-                what: format!(
-                    "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
-                    result
-                        .reasoning_content
-                        .as_deref()
-                        .map(|r| r.chars().count())
-                        .unwrap_or(0)
-                ),
-            };
-            self.push_error_turn(&e); // 留一条合法 assistant，user 不悬空
-            return Err(e);
-        }
+        // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
+        // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
         // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
         let (_stats, mut events) = self.maybe_compact_tracked();
         send_compacted(bus, &events);
@@ -3848,6 +3829,7 @@ impl Session {
                 obj.insert(key.to_string(), serde_json::Value::String(v));
             }
         }
+        let snapshot = data.to_string();
         self.record(crate::entry::Entry::Custom {
             base: crate::entry::Base::new("", None),
             custom_type: "runtime".to_string(),
@@ -3857,6 +3839,17 @@ impl Session {
         // 否则「刚起来就被杀」时父侧连 pid 都读不到。
         if let Err(e) = self.save() {
             crate::notice::warn(format!("runtime 记录落盘失败: {e}"));
+        }
+        // 顺手留一份**当前快照**（[`crate::tree::RUNTIME_MARKER`]）：扫子会话的人（TUI 每秒 /
+        // `/task` 面板 / 补全）读它就能拿到最新一条，不必把整个 `session.jsonl` 读一遍。
+        // 它只是缓存 —— 真相仍是日志里那条 `custom{runtime}`，写失败不影响上面那个；
+        // 所以走 `write_swap`（只原子、不 fsync）：SDK 批量 fork 几千个子会话时
+        // `write_atomic` 那笔 `sync_all` 要好几秒。
+        if let Err(e) = crate::storage::write_swap(
+            &self.path.join(crate::tree::RUNTIME_MARKER),
+            snapshot.as_bytes(),
+        ) {
+            crate::notice::warn(format!("runtime 快照落盘失败: {e}"));
         }
         Some(file)
     }
@@ -4409,6 +4402,16 @@ mod tests {
         );
         drop(lease);
         assert!(probe.try_lock_shared().is_ok(), "租约 drop 后锁该释放");
+
+        // 顺手写的**当前快照**（`.runtime`）：扫子会话的人读它，不必把日志读一遍
+        let snap = std::fs::read_to_string(s.path.join(crate::tree::RUNTIME_MARKER))
+            .expect("announce 该写 `.runtime` 快照");
+        assert!(
+            snap.contains(&std::process::id().to_string()),
+            "快照里该有 pid：{snap}"
+        );
+        let rt = crate::tree::runtime(&s.path).expect("快照该读得出来");
+        assert_eq!(rt.pid, std::process::id());
     }
 
     /// `task spawn` 通过环境变量把 prompt / tools / mode 传下来，账本要照收

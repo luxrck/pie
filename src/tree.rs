@@ -75,22 +75,41 @@ pub(crate) fn logical_id(sessions: &Path, dir: &Path) -> String {
 
 /// 每个全名取**最短的唯一后缀**：`["chat-1/t1","chat-1/t1/a","chat-2/t2/a"]`
 /// → `["t1","t1/a","t2/a"]`。判据是“没有任何别人的全名以它结尾”。
+///
+/// ⚠ 实现是 O(n × 深度)，**不是** O(n²)：每个候选项在全树里出现几次先数一遍（后缀只可能
+/// 从**段边界**起算，一个全名最多枚个“深度”个），判“唯一”就是查表。
+/// （原来是拿每个候选和其余所有全名比一遍：6000 个子会话时一次就 157 ms —— 而 `whole`
+/// 与 `/task` 那两路每秒都要算它。）
 pub(crate) fn shortest(fulls: &[String]) -> Vec<String> {
-    let segs: Vec<Vec<&str>> = fulls.iter().map(|f| f.split('/').collect()).collect();
-    (0..segs.len())
-        .map(|i| {
-            let n = segs[i].len();
-            for k in 1..=n {
-                let cand = &segs[i][n - k..];
-                let clash = segs
-                    .iter()
-                    .enumerate()
-                    .any(|(j, s)| j != i && s.len() >= k && s[s.len() - k..] == *cand);
-                if !clash {
-                    return cand.join("/");
+    use std::collections::HashMap;
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for full in fulls {
+        let mut start = 0usize;
+        loop {
+            *counts.entry(&full[start..]).or_insert(0) += 1;
+            match full[start..].find('/') {
+                Some(i) => start += i + 1,
+                None => break,
+            }
+        }
+    }
+    fulls
+        .iter()
+        .map(|full| {
+            // 段边界（含 0）：从**最后一段**往前找第一个只出现一次的（最短即胜）
+            let mut starts = vec![0usize];
+            for (i, b) in full.bytes().enumerate() {
+                if b == b'/' {
+                    starts.push(i + 1);
                 }
             }
-            segs[i].join("/")
+            for &start in starts.iter().rev() {
+                let cand = &full[start..];
+                if counts.get(cand).copied().unwrap_or(0) == 1 {
+                    return cand.to_string();
+                }
+            }
+            full.clone() // 全名重了：没比它更短的可分
         })
         .collect()
 }
@@ -115,6 +134,14 @@ pub(crate) fn idle(dir: &Path) -> bool {
 
 // ---------------------------------------------------------------- 账本记录
 
+/// `custom{runtime}` 的**当前快照**（`Session::announce` 顺手写的一份，最新那条）。
+///
+/// 为什么要单开一个文件：`session.jsonl` 里的 runtime 记录**不在开头也不一定在结尾**
+/// （重启一个子会话会再写一条，之后又接着往里写消息），而「列子会话」这件事每秒都在做
+/// （TUI 状态栏 / `/task` 面板 / 补全）—— 整份读 + 逐行 `serde_json` 在子会话多、轨迹大时
+/// 会把界面拖死（实测 20 × 4 MB ≈ 100 ms，而纯 `read_dir` 只要 20 µs）。读侧应 O(1)。
+pub(crate) const RUNTIME_MARKER: &str = ".runtime";
+
 /// `custom{runtime}` 里记的东西：子进程启动时自己写的，是恢复的唯一抓手。
 #[derive(Debug, Clone)]
 pub(crate) struct Runtime {
@@ -135,23 +162,39 @@ pub(crate) struct Runtime {
     pub(crate) tools: Option<String>,
 }
 
-/// 读 `custom{runtime}`（pid / started / mode / prompt / parent / inline …）。
+/// 读当前的 `custom{runtime}`（pid / started / mode / prompt / parent / inline …）。
+///
+/// 先看快照文件 [`RUNTIME_MARKER`]（`Session::announce` 写的 = 最新那一条）；
+/// 老会话 / 手造的会话目录没这个文件 → 退回扫 `session.jsonl`，**顺手把结果存成快照**
+///（自迁移）：不存的话每次扫都要把整份日志读一遍 —— 实测 6000 个子会话 = 456 MB ≈ 0.9 s/次，
+/// 而「列子会话」这件事每秒都在做。
 pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
-    let text = std::fs::read_to_string(dir.join(crate::entry::FILE)).ok()?;
-    for line in text.lines().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(Value::as_str) != Some("custom") {
-            continue;
-        }
-        if v.get("custom_type").and_then(Value::as_str) != Some("runtime") {
-            continue;
-        }
-        let data = v.get("data")?;
-        let pid = data.get("pid")?.as_u64()? as u32;
-        return Some(Runtime {
-            pid,
+    let marker = dir.join(RUNTIME_MARKER);
+    if let Some(rt) = snapshot_of(&marker) {
+        return Some(rt);
+    }
+    // 没有快照 → 扫日志（**最后一条赢**：重启一个子会话会再写一条）
+    let data = runtime_of_log(&dir.join(crate::entry::FILE))?;
+    let rt = Runtime::of(&data)?;
+    // 落不下（只读目录 / 没权限）就算了：下次再扫一遍就是了。
+    // 用 `write_swap`（只原子、**不 fsync**）：它是缓存，批量迁移 6000 个目录时
+    // `write_atomic` 那笔 `sync_all` 要 10 s。
+    let _ = crate::storage::write_swap(&marker, data.to_string().as_bytes());
+    Some(rt)
+}
+
+/// 快照文件 → `Runtime`（文件不在 / 坏了 → `None`，那就走扫日志那条路）。
+fn snapshot_of(marker: &Path) -> Option<Runtime> {
+    let text = std::fs::read_to_string(marker).ok()?;
+    let data = serde_json::from_str::<Value>(&text).ok()?;
+    Runtime::of(&data)
+}
+
+impl Runtime {
+    /// 账本的 `data` 对象 → `Runtime`（`pid` 是唯一必填项）。
+    fn of(data: &Value) -> Option<Runtime> {
+        Some(Runtime {
+            pid: data.get("pid")?.as_u64()? as u32,
             started_ms: data.get("started").and_then(Value::as_u64).unwrap_or(0),
             mode: data
                 .get("mode")
@@ -177,9 +220,41 @@ pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
                 .filter(|v| !v.is_empty())
                 .map(str::to_string),
             inline: data.get("inline").and_then(Value::as_bool).unwrap_or(false),
-        });
+        })
     }
-    None
+}
+
+/// 从 `session.jsonl` 里挑**最后一条** `custom{runtime}`（返回它的 `data`）。
+///
+/// 逐行读（不把整份读进内存）+ 先做**子串预筛**：消息行占 99.9%（一行就几千字），
+/// 不该为了找一条记录把它们全 `from_str` 一遍。这条路只给没有快照的目录用。
+fn runtime_of_log(path: &Path) -> Option<Value> {
+    use std::io::BufRead as _;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut found = None;
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !buf.contains("\"custom_type\":\"runtime\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(buf.trim_end()) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("custom") {
+            continue;
+        }
+        if let Some(data) = v.get("data")
+            && Runtime::of(data).is_some()
+        {
+            found = Some(data.clone()); // 不 break：**最后一条赢**
+        }
+    }
+    found
 }
 
 // ---------------------------------------------------------------- 节点
@@ -579,5 +654,91 @@ mod tests {
         assert!(suffix_is("chat-1", "chat-1"));
         assert!(!suffix_is("chat-1/db", "b"), "`b` 不该匹配 `db`");
         assert!(suffix_is("c1/a/b", "a/b"));
+    }
+
+    /// 写一条 `custom{runtime}` 的日志行（pid / parent 可指定）。
+    fn runtime_line(pid: u32, parent: Option<&str>) -> String {
+        serde_json::json!({
+            "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+            "custom_type": "runtime",
+            "data": {"pid": pid, "started": 1, "mode": "resident", "prompt": "", "parent": parent}
+        })
+        .to_string()
+    }
+
+    /// 最短唯一后缀：不重名取最短那段、重名退到更长的；重复的全名原样返回；
+    /// `db` 与 `b` **不是**重名（比的是段边界，不是任意子串）。
+    #[test]
+    fn shortest_picks_the_shortest_unique_suffix() {
+        let fulls: Vec<String> = [
+            "chat-1/t1",
+            "chat-1/t1/a",
+            "chat-2/t2/a",
+            "chat-1/db",
+            "x/b",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            shortest(&fulls),
+            vec!["t1", "t1/a", "t2/a", "db", "b"],
+            "`t1/a` 与 `t2/a` 的末段 `a` 撞了，得退到两段"
+        );
+        let dup: Vec<String> = ["a/b", "a/b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(shortest(&dup), vec!["a/b", "a/b"], "全名重了就没得更短");
+    }
+
+    /// 快照文件优先：日志里那条旧的（重启前）不算，最新那条（`.runtime`）才是真相。
+    ///
+    /// 这条钉住的是性能修法的**正确性**：不能为了快就去只读日志开头（重启后的 pid/started
+    /// 会错成旧进程的）。
+    #[test]
+    fn runtime_prefers_the_snapshot_over_the_log() {
+        let base = tmp("rt-marker");
+        let dir = base.join("a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::entry::FILE),
+            format!("{}\n", runtime_line(111, Some("chat-1"))),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(RUNTIME_MARKER),
+            serde_json::json!({"pid": 222, "started": 7, "mode": "once", "prompt": "活儿"})
+                .to_string(),
+        )
+        .unwrap();
+        let rt = runtime(&dir).expect("快照该读得到");
+        assert_eq!(rt.pid, 222, "快照赢过日志里那条旧的");
+        assert_eq!(rt.started_ms, 7);
+        assert_eq!(rt.what, "活儿");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 没有快照的老目录 → 退回扫日志，而且取**最后一条**（重启会再写一条），
+    /// 中间夹杂的消息行（含引用那串字的）不能被当成记录。
+    #[test]
+    fn runtime_falls_back_to_the_last_record_in_the_log() {
+        let base = tmp("rt-log");
+        let dir = base.join("a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let chatter = serde_json::json!({
+            "type": "message", "id": "m1",
+            "message": {"role": "assistant", "content": "他说 \"custom_type\":\"runtime\" 不算账本"}
+        });
+        std::fs::write(
+            dir.join(crate::entry::FILE),
+            format!(
+                "{}\n{chatter}\n{}\n",
+                runtime_line(111, Some("chat-1")),
+                runtime_line(222, Some("chat-1"))
+            ),
+        )
+        .unwrap();
+        let rt = runtime(&dir).expect("老目录也要能读出来");
+        assert_eq!(rt.pid, 222, "取最后一条（重启后的新 pid）");
+        assert_eq!(rt.parent.as_deref(), Some("chat-1"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
