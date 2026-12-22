@@ -12,7 +12,7 @@
 //!   - **会话级**（level 3）：当前轮之前的整段历史落盘成**窗口块**
 //!     （`~/.pie/context/session-<hash>`；被会话 meta 的 `compaction_events` 引用，GC 不碰。`/clear` 归档的窗口块
 //!     另在会话目录的 `windows/`，见 `Storage::session_windows`），
-//!     插一条 `[历史窗口: <path>]` 摘要 system 消息，旧窗口摘要继续留在上下文里；
+//!     插一条 `<window_summary path="…">` 摘要 system 消息，旧窗口摘要继续留在上下文里；
 //!   - 压缩级别**只升不降**；落盘按内容 hash 寻址（同内容只存一份）。
 //!
 //! 两个驱动入口：`maybe_compact`（自动，**只看 API 上报的水位**：上一次 `usage.prompt_tokens`
@@ -35,11 +35,31 @@ use crate::llm::{Compaction, Content, Message};
 //
 // 磁盘布局（`context_dir` / `windows_dir`）住 `config`——一处定义，别处只管用。
 
-/// 窗口摘要消息的开头标记（便于识别）。
-pub const WINDOW_SUMMARY_MARKER: &str = "[历史窗口:";
+/// 窗口摘要消息的开头标记（新格式 `<window_summary path="…">`，便于识别）。
+pub const WINDOW_SUMMARY_MARKER: &str = "<window_summary";
 
-/// 工具级压缩时中间省略的标记。
+/// 旧格式（`[历史窗口: <path>]`）——老会话 `session.jsonl` 里记的投影折叠摘要还是它，
+/// 载入去重必须两种都认（见 [`is_window_summary_text`]）。
+const LEGACY_WINDOW_SUMMARY_MARKER: &str = "[历史窗口:";
+
+/// 一段文本是不是窗口摘要（新旧两种格式开头都认）。
+pub fn is_window_summary_text(s: &str) -> bool {
+    let s = s.trim_start();
+    s.starts_with(WINDOW_SUMMARY_MARKER) || s.starts_with(LEGACY_WINDOW_SUMMARY_MARKER)
+}
+
+/// 工具级压缩时中间省略的标记（turn 级也用同一个，格式对齐）。
 const TOOL_GAP: &str = "...[中间省略]...";
+
+/// 落盘正文的统一头：在（原文/消息体）前面加一行 `header! { "saved": "<path>" }` + 空行。
+/// tool（头尾预览）与 turn（最终答复）共用。
+fn saved_body(path: &Path, body: &str) -> String {
+    format!(
+        "header! {{ \"saved\": {} }}\n\n{}",
+        serde_json::to_string(&path.display().to_string()).expect("路径可序列化"),
+        body
+    )
+}
 
 // ---------------------------------------------------------------- 落盘
 //
@@ -80,10 +100,9 @@ pub fn load_window_dicts(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// 规则式会话摘要：保留开头 `head` 轮 + 末尾 `tail` 轮，每轮只留「用户输入 + 模型最终回复」，
-/// 中间被省略的轮次显式标注，编号保留原始轮次序号。
-pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
-    // 先切轮次：一个非 synthetic 的 user 开启一轮，其后的无 tool_calls 的 assistant 文本是「最终输出」
+/// 把落盘的窗口块切成轮次：一个非 synthetic 的 user 开启一轮，其后的无 tool_calls 的 assistant
+/// 文本是「最终输出」。返回 `(用户输入, 最终回复)`（回复可为空）。
+fn collect_turns(dicts: &[Value]) -> Vec<(String, String)> {
     let mut turns: Vec<(String, String)> = Vec::new();
     let mut q: Option<String> = None;
     let mut final_text = String::new();
@@ -121,7 +140,26 @@ pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
     if let Some(q0) = q.take() {
         turns.push((q0, final_text));
     }
+    turns
+}
 
+/// 文本节点转义：只动 `&` / `<` / `>`（引号、换行保持原样）——防止正文里的
+/// `</user>` / `<window_summary>` 之类把 XML 边界搞坏。
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 属性值转义（在文本转义基础上把双引号也转掉）。
+fn xml_escape_attr(s: &str) -> String {
+    xml_escape_text(s).replace('"', "&quot;")
+}
+
+/// 规则式会话摘要（XML）：保留开头 `head` 轮 + 末尾 `tail` 轮，每轮只留
+/// `<user>用户输入</user>` + `<assistant>模型最终回复</assistant>`（空回复则不打 `<assistant>`），
+/// 中间被省略的轮次用 `<omitted turns="N"/>` 占位；正文做 XML 转义。
+fn render_turns_xml(turns: &[(String, String)], head: usize, tail: usize) -> String {
     let total = turns.len();
     if total == 0 {
         return String::new();
@@ -131,53 +169,57 @@ pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
     } else {
         0
     };
-    let parts: Vec<(Vec<(String, String)>, usize)> = if omitted > 0 {
-        vec![
-            (turns[..head].to_vec(), 1),
-            (turns[total - tail..].to_vec(), total - tail + 1),
-        ]
+    let parts: Vec<&[(String, String)]> = if omitted > 0 {
+        vec![&turns[..head], &turns[total - tail..]]
     } else {
-        vec![(turns.clone(), 1)]
+        vec![turns]
     };
 
     let mut lines: Vec<String> = Vec::new();
-    for (i, (part, base)) in parts.iter().enumerate() {
-        let mut prev: Option<(String, String)> = None;
-        let mut idx = *base;
-        for turn in part {
-            if prev.as_ref() == Some(turn) {
-                idx += 1; // 相邻重复合并，序号照旧推进（表示原始位置）
-                continue;
+    for (i, part) in parts.iter().enumerate() {
+        let mut prev: Option<&(String, String)> = None;
+        for turn in part.iter() {
+            if prev == Some(turn) {
+                continue; // 相邻重复合并（不影响省略轮数：按原轮数算）
             }
-            prev = Some(turn.clone());
-            lines.push(format!("{idx}. 用户: {}", turn.0));
+            prev = Some(turn);
+            lines.push(format!("<user>{}</user>", xml_escape_text(&turn.0)));
             if !turn.1.is_empty() {
-                lines.push(format!("   pie: {}", turn.1));
+                lines.push(format!(
+                    "<assistant>{}</assistant>",
+                    xml_escape_text(&turn.1)
+                ));
             }
-            idx += 1;
         }
         if omitted > 0 && i == 0 {
-            lines.push(format!("...[中间省略 {omitted} 轮]..."));
+            lines.push(format!("<omitted turns=\"{omitted}\"/>"));
         }
     }
     lines.join("\n")
 }
 
-/// 历史窗口的摘要文本：`[历史窗口: <path>]` + 规则式轮次摘要（自己读盘）。
+/// 规则式会话摘要：保留开头 `head` 轮 + 末尾 `tail` 轮，只留「用户输入 + 模型最终回复」，
+/// 中间被省略的轮次显式标注（`<omitted turns="N"/>`）。
+pub fn summarize_turns(dicts: &[Value], head: usize, tail: usize) -> String {
+    render_turns_xml(&collect_turns(dicts), head, tail)
+}
+
+/// 历史窗口的摘要文本：`<window_summary path="…">` + 规则式轮次摘要 XML（自己读盘）。
 pub fn build_window_summary(path: &Path, head: usize, tail: usize) -> String {
     let body = summarize_turns(&load_window_dicts(path), head, tail);
     window_summary_text(path, &body)
 }
 
-/// 摘要正文就绪时拼「指针 + 正文」——`build_window_summary`（自己读盘算）与归档路径
+/// 摘要正文就绪时拼「窗口摘要块」——`build_window_summary`（自己读盘算）与归档路径
 /// （digest 已经在手上，不必再读一遍盘、算一遍摘要）共用。
 fn window_summary_text(path: &Path, body: &str) -> String {
-    let pointer = format!("{WINDOW_SUMMARY_MARKER} {}]", path.display());
-    if body.is_empty() {
-        format!("{pointer}\n\n（无可摘要内容）")
+    let path = xml_escape_attr(&path.display().to_string());
+    let body = if body.is_empty() {
+        "（无可摘要内容）"
     } else {
-        format!("{pointer}\n\n{body}")
-    }
+        body
+    };
+    format!("{WINDOW_SUMMARY_MARKER} path=\"{path}\">\n{body}\n</window_summary>")
 }
 
 /// **会话级压缩（第三级，level 3）**：把当前窗口的历史（`messages[1..]`，旧窗口摘要除外）
@@ -230,10 +272,20 @@ pub fn compact_session_tracked(
     if dicts.is_empty() {
         return Ok(None);
     }
+    // 记账：被归档的是 `[1, len-1]` 这一段 —— 端点取这一段里**第一条 / 最后一条真消息**：
+    // 换过窗口之后这一段开头全是窗口摘要（`ids` 是 `None`），死取第 1 条就再也拿不到 range，
+    // 整条记账被丢掉 → 折叠只留在内存里，重开 / `-r` 就退化回全量（2026-12-12 实测事故）。
+    // 有记账表却拿不到 range（视图里全是无 entry 的消息）→ 不归档，不改视图（否则只存内存）。
+    let range = tracked
+        .as_mut()
+        .and_then(|t| t.span_real(1, messages.len().saturating_sub(1)));
+    if tracked.is_some() && range.is_none() {
+        return Ok(None);
+    }
     // 块一律 pretty JSON 数组（与存量块同格式；`load_window_dicts` 两种都读）
     let raw = pretty_indent1(&Value::Array(dicts.clone()));
     let path = storage.store(Some(session), StoreType::Window(&raw))?;
-    // 摘要直接拿手上的 dicts 算，不再读一遍盘
+    // 摘要直接拿手上的 dicts 算，不再读一遍盘（消息在内存里要带摘要；entry 不存 text）
     let digest = summarize_turns(&dicts, config.head, config.tail);
     let mut summary = Message::system(window_summary_text(&path, &digest));
     summary.compaction = Some(Compaction::session_at(
@@ -243,13 +295,6 @@ pub fn compact_session_tracked(
     ));
 
     // 重开窗口：system 不动，旧摘要留着（不入档），后面接新摘要
-    // 记账：被归档的是 `[1, len-1]` 这一段 —— 端点取这一段里**第一条 / 最后一条真消息**：
-    // 换过窗口之后这一段开头全是窗口摘要（`ids` 是 `None`），死取第 1 条就再也拿不到 range，
-    // 整条记账被丢掉 → 折叠只留在内存里，重开 / `-r` 就退化回全量（2026-12-12 实测事故）。
-    let range = tracked
-        .as_mut()
-        .and_then(|t| t.span_real(1, messages.len().saturating_sub(1)));
-    let text = summary.content.as_ref().map(|c| c.text());
     let mut rebuilt: Vec<Message> = Vec::with_capacity(2 + old_summaries.len());
     rebuilt.push(messages[0].clone());
     rebuilt.extend(old_summaries);
@@ -266,12 +311,16 @@ pub fn compact_session_tracked(
                 kind: crate::entry::CompactionKind::Session,
                 target: None,
                 range: Some(range),
-                text,
-                details: Some(crate::entry::Detail { path: path.clone() }),
+                text: None,
+                path: Some(path.clone()),
+                tool: None,
+                folded: Some(dicts.len()),
+                tokens_before,
+                legacy_details: None,
             });
         }
     }
-    let event = CompactEvent::session(&path, &digest, dicts.len());
+    let event = CompactEvent::session_at(&path, dicts.len(), tokens_before);
     Ok(Some((path, event)))
 }
 
@@ -375,27 +424,42 @@ fn compact_tools(
         ) else {
             continue;
         };
-        let mut preview: Vec<&str> = lines[..config.head.min(lines.len())].to_vec();
-        preview.push(TOOL_GAP);
+        let mut preview: Vec<String> = lines[..config.head.min(lines.len())]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        preview.push(TOOL_GAP.to_string());
         if config.tail > 0 {
-            preview.extend_from_slice(&lines[lines.len().saturating_sub(config.tail)..]);
+            preview.extend(
+                lines[lines.len().saturating_sub(config.tail)..]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
         }
-        m.content = Some(Content::Text(format!(
-            "header! {{ \"saved\": {} }}\n\n{}",
-            serde_json::to_string(&path.display().to_string()).expect("路径可序列化"),
-            preview.join("\n")
-        )));
-        m.compaction = Some(Compaction::tool(&path));
+        let preview = preview.join("\n");
         let tool = m.tool_name.clone().unwrap_or_default();
-        if let Some(t) = tracked.as_mut()
-            && let Some(target) = t.ids.get(i).cloned().flatten()
-        {
+        // 记账视图里必须能指到这条消息的 entry（否则压缩只存在内存里，重开就复原）→
+        // 有 `tracked` 却拿不到 id（如 fork 前缀 / 注入消息）时跳过不压。
+        let target = tracked
+            .as_mut()
+            .and_then(|t| t.ids.get(i).cloned().flatten());
+        if tracked.is_some() && target.is_none() {
+            continue;
+        }
+        let content = saved_body(&path, &preview);
+        m.content = Some(Content::Text(content.clone()));
+        m.compaction = Some(Compaction::tool(&path));
+        if let (Some(t), Some(target)) = (tracked.as_mut(), target) {
             t.ops.push(crate::entry::Compaction {
                 kind: crate::entry::CompactionKind::Tool,
                 target: Some(target),
                 range: None,
-                text: m.content.as_ref().map(|c| c.text()),
-                details: Some(crate::entry::Detail { path: path.clone() }),
+                text: Some(content),
+                path: Some(path.clone()),
+                tool: Some(tool.clone()),
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             });
         }
         cb(CompactEvent::tool(&tool, &path));
@@ -440,6 +504,12 @@ fn compact_turns(
             }) {
                 continue; // 已经轮次级压过
             }
+            // 有记账表、却拿不到这一段的 entry id（fork 前缀 / 注入）→ 跳过不压（否则只存内存）
+            if let Some(t) = tracked.as_ref()
+                && t.span(u + 1, end.saturating_sub(1)).is_none()
+            {
+                continue;
+            }
             victim = Some((u, end));
             break;
         }
@@ -450,13 +520,15 @@ fn compact_turns(
             .as_mut()
             .and_then(|t| t.span(u + 1, end.saturating_sub(1)));
         let new_msg = compact_turn_span(&span, storage, session, cb, tokens_before);
-        let text = new_msg.content.as_ref().map(|c| c.text());
-        let details = match &new_msg.compaction {
-            Some(Compaction::Turn { path, .. }) => path.as_ref().map(|p| crate::entry::Detail {
-                path: std::path::PathBuf::from(p),
-            }),
+        let path = match &new_msg.compaction {
+            Some(Compaction::Turn { path, .. }) => path.as_ref().map(std::path::PathBuf::from),
             _ => None,
         };
+        let folded = match &new_msg.compaction {
+            Some(Compaction::Turn { folded, .. }) => *folded,
+            _ => None,
+        };
+        let text = new_msg.content.as_ref().map(|c| c.text());
         messages.splice(u + 1..end, std::iter::once(new_msg));
         if let Some(t) = tracked.as_mut() {
             t.ids.splice(u + 1..end, std::iter::once(None));
@@ -466,7 +538,11 @@ fn compact_turns(
                     target: None,
                     range: Some(range),
                     text,
-                    details,
+                    path,
+                    tool: None,
+                    folded,
+                    tokens_before,
+                    legacy_details: None,
                 });
             }
         }
@@ -508,7 +584,7 @@ fn compact_turn_span(
         .unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     if span.len() > 1 {
-        lines.push("...[中间过程省略]...".to_string());
+        lines.push(TOOL_GAP.to_string());
     }
     lines.push(if final_text.is_empty() {
         "[该轮次无最终文本，原文已保存]".to_string()
@@ -519,14 +595,11 @@ fn compact_turn_span(
     // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对
     let folded = span.len();
     if let Some(path) = &path {
-        cb(CompactEvent::turn_at(path, &body, folded, tokens_before));
+        cb(CompactEvent::turn_at(path, folded, tokens_before));
     }
     // 落盘失败（极端情况）：只放摘要，不写假指针
     let content = match &path {
-        Some(p) => format!(
-            "header! {{ \"saved\": {} }}\n\n{body}",
-            serde_json::to_string(&p.display().to_string()).expect("路径可序列化")
-        ),
+        Some(p) => saved_body(p, &body),
         None => body,
     };
     let mut msg = Message::assistant(content);
@@ -872,7 +945,7 @@ mod tests {
         assert!(matches!(msgs[2].compaction, Some(Compaction::Turn { .. })));
         let text = msgs[2].content_text();
         assert!(text.starts_with("header! { \"saved\": "), "{text}");
-        assert!(text.contains("...[中间过程省略]..."), "{text}");
+        assert!(text.contains("...[中间省略]..."), "{text}");
         assert!(text.contains("第一轮答复"), "{text}");
         assert!(PathBuf::from(msgs[2].compaction.as_ref().unwrap().path().unwrap()).exists());
         assert_eq!(events.len(), 1);
@@ -884,9 +957,7 @@ mod tests {
         );
         assert_eq!(events[0].tokens_before(), Some(12_345));
         match &events[0] {
-            CompactEvent::Turn { summary, .. } => {
-                assert!(summary.contains("第一轮答复"), "{summary}")
-            }
+            CompactEvent::Turn { folded, .. } => assert!(folded.unwrap_or(0) >= 1, "{events:?}"),
             other => panic!("期望轮次级事件：{other:?}"),
         }
         // 已经压过 → 没有可再压的
@@ -904,7 +975,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 会话级：当前轮之前的历史落盘成窗口块，插一条 `[历史窗口: …]` 摘要 system 消息。
+    /// 会话级：当前轮之前的历史落盘成窗口块，插一条 `<window_summary path="…">` 摘要 system 消息。
     #[test]
     /// 第三级（会话级，[`compact_session`]）：整窗口落盘，当前轮**也**进归档，窗口重开成 system + 摘要。
     fn compact_session_spills_the_whole_window() {
@@ -934,6 +1005,14 @@ mod tests {
         ));
         let text = msgs[1].content_text();
         assert!(text.starts_with(WINDOW_SUMMARY_MARKER), "{text}");
+        assert!(
+            text.starts_with(&format!("<window_summary path=\"{}\">", path.display())),
+            "{text}"
+        );
+        assert!(text.ends_with("</window_summary>"), "{text}");
+        assert!(text.contains("<user>旧问题</user>"), "{text}");
+        assert!(text.contains("<assistant>旧答复</assistant>"), "{text}");
+        assert!(text.contains("<user>当前问题</user>"), "{text}");
         assert!(
             text.contains("旧问题") && text.contains("当前问题"),
             "{text}"
@@ -1127,14 +1206,45 @@ mod tests {
             })
             .collect();
         let s = summarize_turns(&dicts, 1, 1);
-        assert!(s.contains("1. 用户: 问1"), "{s}");
-        assert!(s.contains("   pie: 答1"), "{s}");
-        assert!(s.contains("...[中间省略 3 轮]..."), "{s}");
-        assert!(s.contains("5. 用户: 问5"), "{s}");
+        assert!(s.contains("<user>问1</user>"), "{s}");
+        assert!(s.contains("<assistant>答1</assistant>"), "{s}");
+        assert!(s.contains("<omitted turns=\"3\"/>"), "{s}");
+        assert!(s.contains("<user>问5</user>"), "{s}");
         assert!(!s.contains("问3"), "{s}");
         // 轮数不够时全留
         assert!(summarize_turns(&dicts, 10, 10).contains("问3"));
         assert_eq!(summarize_turns(&[], 1, 1), "");
+    }
+
+    /// 摘要正文要 XML 转义（用户/回答里可能带 `</user>` / `<window_summary>`），外层包 `<window_summary>`。
+    #[test]
+    fn window_summary_is_xml_and_escaped() {
+        let dicts = vec![
+            json!({"role": "user", "content": "a < b & </user> <window_summary>"}),
+            json!({"role": "assistant", "content": "x > y & <b>ok</b>"}),
+        ];
+        let xml = summarize_turns(&dicts, 3, 5);
+        assert!(
+            xml.contains("<user>a &lt; b &amp; &lt;/user&gt; &lt;window_summary&gt;</user>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<assistant>x &gt; y &amp; &lt;b&gt;ok&lt;/b&gt;</assistant>"),
+            "{xml}"
+        );
+        let wrapped = window_summary_text(Path::new("/tmp/w\"x"), &xml);
+        assert!(
+            wrapped.starts_with("<window_summary path=\"/tmp/w&quot;x\">"),
+            "{wrapped}"
+        );
+        assert!(wrapped.ends_with("</window_summary>"), "{wrapped}");
+        // 新旧两种摘要前缀都要认得
+        assert!(is_window_summary_text(&wrapped));
+        assert!(is_window_summary_text("[历史窗口: /x]\n\n1. …"));
+        assert!(!is_window_summary_text("普通文本"));
+        // 空块：标签里放「无可摘要内容」
+        let empty = window_summary_text(Path::new("/tmp/w"), "");
+        assert!(empty.contains("（无可摘要内容）"), "{empty}");
     }
     /// `auto = false`：**自动**压缩不触发，但**手动** `/compact` 仍按各级配置工作。
     #[test]

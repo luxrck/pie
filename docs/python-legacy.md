@@ -70,7 +70,7 @@ pie 最初是一套**纯 Python 实现**；2026-09-23 用户把整套代码重�
   唯一差异是文件名：Rust 用 `chat-<unix 秒>-<微秒>.jsonl`（没有日期库），旧版用本地时间
   `%Y%m%d-%H%M%S-%f` —— 两边都按 mtime 选最新，命名不同不影响互相恢复。
 - **窗口摘要在 resume 时重建**：`load` 丢掉文件里的旧 system（提示词会变）后，按
-  `__meta__.windows` 用 `context::build_window_summary` 重新生成 `[历史窗口: …]` 摘要——不重建
+  `__meta__.windows` 用 `context::build_window_summary` 重新生成 `<window_summary path="…">` 摘要——不重建
   模型就看不到被归档的历史（旧版同款做法）。
 - **JSONL 落盘走 `session::json_line`**：`serde_json` 只转义 C0，工具输出里的裸 C1
   （U+0080–U+009F）与 U+2028/U+2029 会原样落盘 —— `splitlines()` 那类读者会把 U+0085 当换行、

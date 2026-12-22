@@ -361,12 +361,6 @@ impl PySession {
         self.lock()?.save().map_err(pie_error)
     }
 
-    /// 清空历史（保留会话文件本身）。
-    fn reset(&self) -> PyResult<()> {
-        self.lock()?.reset();
-        Ok(())
-    }
-
     /// 手动压缩：`mode` ∈ `auto`（工具级+轮次级）/ `tools` / `turns`。返回统计 dict。
     #[pyo3(signature = (mode="auto"))]
     fn compact(&self, py: Python<'_>, mode: &str) -> PyResult<Py<PyAny>> {

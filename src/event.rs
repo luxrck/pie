@@ -5,7 +5,7 @@
 //! 词汇表 —— 从 `session` / `llm` / `context` 三处搬来的三类事件：
 //!   - [`TurnEvent`]    语义：回合 → 消费者（TUI / CLI / 绑定）
 //!   - [`ChunkEvent`]  传输增量：模型层内部（`stream()` 的增量，被翻成 `TurnEvent`）
-//!   - [`CompactEvent`] 压缩记账：随会话落盘（`compaction` 条目 + `custom{compaction_event}`）
+//!   - [`CompactEvent`] 压缩记账（内存/事件视图；落盘已合并进 `compaction` entry）
 //!
 //! **故意不在这里的东西**：
 //!   - `tui::UiEvent` —— 它引用 `LlmError` / `Balance` / `Snapshot` / `Status` / `files::Index`，
@@ -116,34 +116,23 @@ pub enum ChunkEvent {
 /// 一次压缩的记录（`Session.compaction_events` 的一条，随会话落盘）。
 ///
 /// 类型由 variant 决定，落盘写成 `kind` 标签（`#[serde(tag = "kind")]`）——不再另存冗余的
-/// `level`（要数字用 [`CompactEvent::level`]）；旧会话里多出来的 `level` 键被 serde 忽略，照读。
-///
-/// 字段名不带 `raw_` 前缀（`path` / `hash`）：事件本身已经说明这是压缩件。旧会话里叫
-/// `raw_path` / `raw_hash` → `#[serde(alias)]` 兜住。
-///
-/// `hash` 取自**文件名**里的 hash：它总是内容寻址得到的那段，
-/// 而 shell 自带落盘的内容是 stdout 原文——若拿结果文本重算就对不上了。
+/// 一次压缩的记账（level 1/2/3）：落成 [`crate::entry::Compaction`] 的 `tool` / `folded` /
+/// `tokens_before` / `path` 字段，不再有独立 entry。`hash` 由路径现算（文件名里的内容寻址 hash），
+/// `summary` / `ts` 已去掉（旧日志里的这些键被 serde 忽略）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CompactEvent {
     /// 工具级（level 1）：工具输出落盘。`tool` 是触发落盘的工具名。
     Tool {
-        ts: i64,
+        #[serde(default)]
         tool: String,
         #[serde(alias = "raw_path")]
         path: PathBuf,
-        #[serde(alias = "raw_hash")]
-        hash: String,
     },
     /// 轮次级（level 2）：已完成的轮次压成摘要。
     Turn {
-        ts: i64,
         #[serde(alias = "raw_path")]
         path: PathBuf,
-        #[serde(alias = "raw_hash")]
-        hash: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        summary: String,
         /// 折叠了原先多少条消息（`None` = 旧会话没记）。与 `Message.compaction` 的 `folded`
         /// 同口径：回滚 / 重压时拿它跟落盘件里的条数核对。
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,13 +143,8 @@ pub enum CompactEvent {
     },
     /// 会话级（level 3）：整段历史落盘成窗口块。
     Session {
-        ts: i64,
         #[serde(alias = "raw_path")]
         path: PathBuf,
-        #[serde(alias = "raw_hash")]
-        hash: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        summary: String,
         /// 同 `CompactEvent::Turn` 的 `folded`（窗口块里归档了几条）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
@@ -174,30 +158,20 @@ impl CompactEvent {
     /// 工具级事件（level 1）。
     pub fn tool(tool: &str, path: &Path) -> Self {
         Self::Tool {
-            ts: crate::config::now().as_secs() as i64,
             tool: tool.to_string(),
             path: path.to_path_buf(),
-            hash: crate::config::hash_of(path),
         }
     }
 
-    /// 轮次级事件（level 2）。摘要只留前 200 字；`folded` = 这次折掉的原文消息条数。
-    pub fn turn(path: &Path, summary: &str, folded: usize) -> Self {
-        Self::turn_at(path, summary, folded, None)
+    /// 轮次级事件（level 2）；`folded` = 这次折掉的原文消息条数。
+    pub fn turn(path: &Path, folded: usize) -> Self {
+        Self::turn_at(path, folded, None)
     }
 
     /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn turn_at(
-        path: &Path,
-        summary: &str,
-        folded: usize,
-        tokens_before: Option<usize>,
-    ) -> Self {
+    pub fn turn_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
         Self::Turn {
-            ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
-            hash: crate::config::hash_of(path),
-            summary: summary.chars().take(200).collect(),
             folded: Some(folded),
             tokens_before,
         }
@@ -213,23 +187,15 @@ impl CompactEvent {
         }
     }
 
-    /// 会话级事件（level 3）。摘要只留前 200 字；`folded` 见 [`CompactEvent::turn`]。
-    pub fn session(path: &Path, summary: &str, folded: usize) -> Self {
-        Self::session_at(path, summary, folded, None)
+    /// 会话级事件（level 3）。
+    pub fn session(path: &Path, folded: usize) -> Self {
+        Self::session_at(path, folded, None)
     }
 
     /// 同上，带"压之前的水位"。
-    pub fn session_at(
-        path: &Path,
-        summary: &str,
-        folded: usize,
-        tokens_before: Option<usize>,
-    ) -> Self {
+    pub fn session_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
         Self::Session {
-            ts: crate::config::now().as_secs() as i64,
             path: path.to_path_buf(),
-            hash: crate::config::hash_of(path),
-            summary: summary.chars().take(200).collect(),
             folded: Some(folded),
             tokens_before,
         }
@@ -259,11 +225,9 @@ impl CompactEvent {
         }
     }
 
-    /// 落盘件的 hash 段（文件名里的内容寻址 hash）。
-    pub fn hash(&self) -> &str {
-        match self {
-            Self::Tool { hash, .. } | Self::Turn { hash, .. } | Self::Session { hash, .. } => hash,
-        }
+    /// 落盘件的 hash 段（文件名里的内容寻址 hash，现算）。
+    pub fn hash(&self) -> String {
+        crate::config::hash_of(self.raw_path())
     }
 }
 

@@ -191,12 +191,6 @@ pub enum Entry {
         #[serde(flatten)]
         usage: crate::llm::UsageTracker,
     },
-    /// 压缩流水里的一条（**累积**，不是 last-wins；老会话是 `custom{compaction_event}`）。
-    CompactionEvent {
-        #[serde(flatten)]
-        base: Base,
-        event: crate::event::CompactEvent,
-    },
     /// **扩展往上下文里注入的一条消息**（对齐 pi 的 `custom_message`）：投影成一条 **user** 消息，
     /// 但 `synthetic = true`（不计轮数、不当标题），`source` 标成 `custom:<type>`（复盘看得出不是人说的）。
     ///
@@ -234,7 +228,6 @@ impl Entry {
             | Self::Compaction { base, .. }
             | Self::System { base, .. }
             | Self::Usage { base, .. }
-            | Self::CompactionEvent { base, .. }
             | Self::Custom { base, .. }
             | Self::CustomMessage { base, .. } => base,
         }
@@ -258,11 +251,16 @@ impl Entry {
     }
 }
 
-/// 压缩的四种形态。
+/// 压缩的四种形态。**视图操作与记账已合并到这一条**（不再有单独的 `compaction_event` entry）：
 ///
-/// - `tool`：**点**改写（`target` + `text`）——原文的头尾 + 指针，替换那条消息的正文；
-/// - `turn` / `session`：**区间**替换（`range` + `text`）——整段换成一条摘要，摘要插在区间起点；
-/// - `drop`：**点**剔除（`target`）——预留，让某条不进上下文。
+/// - `tool`：**点**改写（`target` + `text`）+ 账本（`path` / `tool`）；
+/// - `turn`：**区间**替换（`range` + `text`）+ 账本（`path` / `folded` / `tokens_before`）；
+/// - `session`：**区间**替换（`range`）——不再存 `text`（摘要按当前 head/tail 从 `path` 指向的
+///   窗口块重建）+ 账本（`path` / `folded` / `tokens_before`）；
+/// - `drop`：**点**剔除（`target`）——让某条不进上下文。
+///
+/// 旧日志里的 `compaction_event` 在 [`parse`] 时归一到这里的账本形态（只有 `kind` + `path` /
+/// `tool` / `folded` / `tokens_before`，没有 `range` / `target` / `text`）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Compaction {
     pub kind: CompactionKind,
@@ -272,10 +270,22 @@ pub struct Compaction {
     pub range: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// 被压掉的原文在哪儿（`context/` 或 `windows/`），给程序和 `full_history` 用；
-    /// `text` 里那份指针是给**模型**看的，两者职责不同。
+    /// 被压掉的原文在哪儿（`context/` 或 `windows/`）：给程序、`history()` 展开 / 窗口摘要重建用。
+    /// （旧的 `details:{path}` 读时归一到这里。）
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<Detail>,
+    pub path: Option<PathBuf>,
+    /// 触发落盘的工具名（仅 `tool` 级）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// 折掉了原多少条消息（`turn` / `session`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded: Option<usize>,
+    /// 压之前的水位（`prompt_tokens`；`turn` / `session`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<usize>,
+    /// 旧格式 `details: { path }` （只读，归一后不再写）。
+    #[serde(default, rename = "details", skip_serializing)]
+    pub legacy_details: Option<Detail>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,10 +311,18 @@ impl Compaction {
                 Err(format!("compaction({:?}) 缺少 {what}", self.kind))
             }
         };
+        // 旧日志归一来的「账本形态」（来自 compaction_event）：只有 kind + path（+ tool/folded/tokens_before），
+        // 没有视图操作字段。
+        let ledger_only = self.target.is_none()
+            && self.range.is_none()
+            && self.text.is_none()
+            && self.path.is_some();
         match self.kind {
             CompactionKind::Tool => {
-                has(self.target.is_some(), "target")?;
-                has(self.text.is_some(), "text")?;
+                if !ledger_only {
+                    has(self.target.is_some(), "target")?;
+                    has(self.text.is_some(), "text")?;
+                }
                 has(self.range.is_none(), "不该有的 range（工具级是点改写）")?;
             }
             CompactionKind::Drop => {
@@ -312,12 +330,17 @@ impl Compaction {
                 has(self.text.is_none(), "不该有的 text（剔除不需要新正文）")?;
             }
             CompactionKind::Turn | CompactionKind::Session => {
-                has(self.range.is_some(), "range")?;
-                has(self.text.is_some(), "text")?;
-                has(
-                    self.target.is_none(),
-                    "不该有的 target（轮次/会话级是区间）",
-                )?;
+                if !ledger_only {
+                    has(self.range.is_some(), "range")?;
+                    // session 级不再存 text（摘要从窗口块重建）；turn 仍需要
+                    if self.kind == CompactionKind::Turn {
+                        has(self.text.is_some(), "text")?;
+                    }
+                    has(
+                        self.target.is_none(),
+                        "不该有的 target（轮次/会话级是区间）",
+                    )?;
+                }
             }
         }
         Ok(())
@@ -328,6 +351,51 @@ impl Compaction {
         match self.kind {
             CompactionKind::Tool | CompactionKind::Drop => self.target.as_deref(),
             _ => None,
+        }
+    }
+
+    /// 这条压缩对应的账本事件（`drop` / 没有 `path` 的返回 `None`）。
+    pub fn event(&self) -> Option<crate::event::CompactEvent> {
+        let path = self.path.as_deref()?;
+        Some(match self.kind {
+            CompactionKind::Tool => crate::event::CompactEvent::Tool {
+                tool: self.tool.clone().unwrap_or_default(),
+                path: path.to_path_buf(),
+            },
+            CompactionKind::Turn => crate::event::CompactEvent::Turn {
+                path: path.to_path_buf(),
+                folded: self.folded,
+                tokens_before: self.tokens_before,
+            },
+            CompactionKind::Session => crate::event::CompactEvent::Session {
+                path: path.to_path_buf(),
+                folded: self.folded,
+                tokens_before: self.tokens_before,
+            },
+            CompactionKind::Drop => return None,
+        })
+    }
+
+    /// 账本事件 → 账本形态的 `Compaction`（无视图操作字段）。
+    pub fn from_event(ev: &crate::event::CompactEvent) -> Self {
+        let kind = match ev {
+            crate::event::CompactEvent::Tool { .. } => CompactionKind::Tool,
+            crate::event::CompactEvent::Turn { .. } => CompactionKind::Turn,
+            crate::event::CompactEvent::Session { .. } => CompactionKind::Session,
+        };
+        Self {
+            kind,
+            target: None,
+            range: None,
+            text: None,
+            path: Some(ev.raw_path().to_path_buf()),
+            tool: match ev {
+                crate::event::CompactEvent::Tool { tool, .. } => Some(tool.clone()),
+                _ => None,
+            },
+            folded: ev.folded(),
+            tokens_before: ev.tokens_before(),
+            legacy_details: None,
         }
     }
 }
@@ -366,7 +434,6 @@ impl Journal {
             | Entry::Compaction { base, .. }
             | Entry::System { base, .. }
             | Entry::Usage { base, .. }
-            | Entry::CompactionEvent { base, .. }
             | Entry::Custom { base, .. }
             | Entry::CustomMessage { base, .. } => base,
         };
@@ -409,7 +476,7 @@ pub fn parse(text: &str) -> Result<Journal, String> {
     }
     let mut entries = Vec::new();
     for (n, line) in lines.enumerate() {
-        match serde_json::from_str::<Entry>(line) {
+        match parse_entry_line(line) {
             Ok(entry) => {
                 entry.validate()?;
                 entries.push(upgrade_legacy_custom(entry))
@@ -425,6 +492,51 @@ pub fn parse(text: &str) -> Result<Journal, String> {
         }
     }
     Ok(Journal { header, entries })
+}
+
+/// 解析一行 entry：先把旧格式归一（`compaction_event` 变体 → 账本形态的 `compaction`；
+/// `compaction.details.path` → `compaction.path`），再反序列化成 `Entry`。
+fn parse_entry_line(line: &str) -> Result<Entry, serde_json::Error> {
+    let mut v: Value = serde_json::from_str(line)?;
+    if let Some(obj) = v.as_object_mut() {
+        match obj.get("type").and_then(Value::as_str) {
+            Some("compaction_event") => {
+                let event = obj.remove("event").unwrap_or(Value::Null);
+                let ev = event.as_object().cloned().unwrap_or_default();
+                let kind = ev
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                obj.insert("type".into(), Value::String("compaction".into()));
+                obj.insert("kind".into(), Value::String(kind));
+                for (from, to) in [
+                    ("path", "path"),
+                    ("raw_path", "path"),
+                    ("tool", "tool"),
+                    ("folded", "folded"),
+                    ("tokens_before", "tokens_before"),
+                ] {
+                    if let Some(val) = ev.get(from).cloned()
+                        && !obj.contains_key(to)
+                    {
+                        obj.insert(to.into(), val);
+                    }
+                }
+            }
+            Some("compaction") => {
+                if !obj.contains_key("path") {
+                    if let Some(p) = obj.remove("details").and_then(|d| d.get("path").cloned()) {
+                        obj.insert("path".into(), p);
+                    }
+                } else {
+                    obj.remove("details");
+                }
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_value::<Entry>(v)
 }
 
 /// 老会话（`format: 3` 早期）把 system / usage / compaction_event 也塞在 `custom` 里：
@@ -457,9 +569,9 @@ fn upgrade_legacy_custom(entry: Entry) -> Entry {
             "compaction_event" => {
                 serde_json::from_value::<crate::event::CompactEvent>(data.clone())
                     .ok()
-                    .map(|event| Entry::CompactionEvent {
+                    .map(|event| Entry::Compaction {
                         base: base.clone(),
-                        event,
+                        compaction: Compaction::from_event(&event),
                     })
             }
             _ => None, // `tool:<owner>` 等扩展状态原样留着（owner 是动态的）
@@ -515,33 +627,6 @@ fn escape_line_breaks(line: &str) -> String {
         }
     }
     out
-}
-
-/// 整份重写（**只在"发生过就地改动"时用**：压缩 / `/clear` / `/reset` 会就地改视图）。
-///
-/// 先写同目录临时件再 `rename` —— 和 `Storage::write_file` 同一套原子性保证。
-pub fn rewrite(path: &Path, log: &Journal) -> Result<(), String> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("建目录: {e}"))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("session")
-    ));
-    let mut out = String::new();
-    out.push_str(&escape_line_breaks(
-        &serde_json::to_string(&log.header).map_err(|e| e.to_string())?,
-    ));
-    out.push('\n');
-    for e in &log.entries {
-        out.push_str(&escape_line_breaks(
-            &serde_json::to_string(e).map_err(|e| e.to_string())?,
-        ));
-        out.push('\n');
-    }
-    std::fs::write(&tmp, out.as_bytes()).map_err(|e| format!("写 {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename → {}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------- 投影
@@ -626,11 +711,14 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
             .max_by_key(|(_, _, seq, _)| *seq)
         {
             if i == *a {
-                // 摘要插在区间起点（`text` 是**给模型的正文**）
-                let mut msg = Message::assistant(comp.text.clone().unwrap_or_default());
-                msg.synthetic = true; // 不构成轮次边界、不计轮数
-                out.messages.push(msg);
-                out.ids.push(None); // 摘要条没有自己的 entry（它就是那条 compaction）
+                // 摘要插在区间起点（`text` 是**给模型的正文**）。
+                // session 级不存 text（摘要按当前 head/tail 从窗口块重建）→ 这里只把区间折叠掉。
+                if let Some(text) = &comp.text {
+                    let mut msg = Message::assistant(text.clone());
+                    msg.synthetic = true; // 不构成轮次边界、不计轮数
+                    out.messages.push(msg);
+                    out.ids.push(None); // 摘要条没有自己的 entry（它就是那条 compaction）
+                }
             }
             continue; // 区间里的其它 entry（含旧的 compaction 记录）一律不进上下文
         }
@@ -686,12 +774,9 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
             }
             Entry::CwdChange { cwd, .. } => out.cwd = Some(cwd.clone()),
             Entry::Title { title, .. } => out.title = Some(title.clone()),
-            // `custom`（工具/扩展状态）与 `system` / `usage` / `compaction_event` 都**不进上下文**：
+            // `custom`（工具/扩展状态）与 `system` / `usage` 都**不进上下文**：
             // 它们是状态，由各自的消费者（`Session::replay_custom` / `cli`）直接读 entry 重放。
-            Entry::Custom { .. }
-            | Entry::System { .. }
-            | Entry::Usage { .. }
-            | Entry::CompactionEvent { .. } => {}
+            Entry::Custom { .. } | Entry::System { .. } | Entry::Usage { .. } => {}
             Entry::Compaction { .. } => {} // 已被上面的区间/点逻辑消费；它自己不产消息
         }
     }
@@ -830,16 +915,6 @@ mod tests {
             },
         })
         .unwrap();
-        log.push(Entry::CompactionEvent {
-            base: Base::new("", None),
-            event: crate::event::CompactEvent::Tool {
-                ts: 1,
-                tool: "bash".into(),
-                path: "context/a.txt".into(),
-                hash: "abc".into(),
-            },
-        })
-        .unwrap();
         log.push(Entry::Compaction {
             base: Base::new("", None),
             compaction: Compaction {
@@ -847,9 +922,11 @@ mod tests {
                 target: Some("e1".into()),
                 range: None,
                 text: Some("头…尾".into()),
-                details: Some(Detail {
-                    path: "context/x.json".into(),
-                }),
+                path: Some("context/x.json".into()),
+                tool: Some("bash".into()),
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -861,7 +938,7 @@ mod tests {
             text.push('\n');
         }
         let back = parse(&text).expect("parse");
-        assert_eq!(back.entries.len(), 9);
+        assert_eq!(back.entries.len(), 8);
         assert_eq!(back.header.id, "s1");
         // 信封平铺：第一行 entry 的 JSON 里有 parent_id/type
         let first = serde_json::to_value(&back.entries[1]).unwrap();
@@ -873,9 +950,53 @@ mod tests {
         assert_eq!(usage["type"], "usage");
         assert_eq!(usage["calls"], 3);
         assert_eq!(usage["prompt_tokens"], 10);
-        let event = serde_json::to_value(&back.entries[7]).unwrap();
-        assert_eq!(event["type"], "compaction_event");
-        assert_eq!(event["event"]["kind"], "tool");
+        // 压缩条目：视图操作（target/text）与账本（path/tool）合并在同一条
+        let comp = serde_json::to_value(&back.entries[7]).unwrap();
+        assert_eq!(comp["type"], "compaction");
+        assert_eq!(comp["kind"], "tool");
+        assert_eq!(comp["path"], "context/x.json");
+        assert_eq!(comp["tool"], "bash");
+        assert!(
+            !comp.to_string().contains("details"),
+            "details 字段已扁平化：{comp}"
+        );
+    }
+
+    /// 旧 `compaction_event` entry 在 parse 时归一到账本形态的 `compaction`。
+    #[test]
+    fn legacy_compaction_event_entry_is_upgraded_on_read() {
+        let mut text = serde_json::to_string(&header()).unwrap();
+        text.push('\n');
+        text.push_str(r#"{"type":"compaction_event","id":"e1","timestamp":"t","event":{"kind":"session","ts":1,"path":"windows/window-x","hash":"h","summary":"旧摘要","folded":3}}"#);
+        text.push('\n');
+        let log = parse(&text).expect("parse");
+        match &log.entries[0] {
+            Entry::Compaction { compaction, .. } => {
+                assert_eq!(compaction.kind, CompactionKind::Session);
+                assert_eq!(
+                    compaction.path.as_deref(),
+                    Some(std::path::Path::new("windows/window-x"))
+                );
+                assert_eq!(compaction.folded, Some(3));
+                assert!(compaction.range.is_none() && compaction.text.is_none());
+            }
+            other => panic!("应归一成 compaction：{other:?}"),
+        }
+        // 旧 `compaction` 的 details.path 也归一到顶层 path
+        let mut text2 = serde_json::to_string(&header()).unwrap();
+        text2.push('\n');
+        text2.push_str(r#"{"type":"compaction","id":"e1","timestamp":"t","kind":"turn","range":["e1","e1"],"text":"x","details":{"path":"context/turn-y"}}"#);
+        text2.push('\n');
+        let log2 = parse(&text2).expect("parse details");
+        match &log2.entries[0] {
+            Entry::Compaction { compaction, .. } => {
+                assert_eq!(
+                    compaction.path.as_deref(),
+                    Some(std::path::Path::new("context/turn-y"))
+                );
+            }
+            other => panic!("期望 compaction：{other:?}"),
+        }
     }
 
     /// 老会话把 system / usage / compaction_event 塞在 `custom` 里：**读时归一**成新变体
@@ -903,7 +1024,9 @@ mod tests {
         assert!(
             matches!(&log.entries[1], Entry::Usage { usage, .. } if usage.calls == 5 && usage.prompt_tokens == Some(9))
         );
-        assert!(matches!(&log.entries[2], Entry::CompactionEvent { .. }));
+        assert!(
+            matches!(&log.entries[2], Entry::Compaction { compaction, .. } if compaction.kind == CompactionKind::Tool)
+        );
         assert!(
             matches!(&log.entries[3], Entry::Custom { custom_type, .. } if custom_type == "tool:repl"),
             "扩展状态原样留着"
@@ -925,7 +1048,11 @@ mod tests {
                 target: Some("e3".into()),
                 range: None,
                 text: Some("头…尾".into()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -950,7 +1077,11 @@ mod tests {
                 // 只折 a1（e2）；user 保留在区间外 —— 与 `compact_turns` 的形态一致
                 range: Some(("e2".into(), "e2".into())),
                 text: Some("(a1 的摘要)".into()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -976,7 +1107,11 @@ mod tests {
                 target: None,
                 range: Some(("e2".into(), "e3".into())),
                 text: Some("(a1)".into()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -987,7 +1122,11 @@ mod tests {
                 target: None,
                 range: Some(("e1".into(), "e5".into())),
                 text: Some("[窗口]".into()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -1016,7 +1155,11 @@ mod tests {
                     target: None,
                     range: Some((from.into(), to.into())),
                     text: Some("x".into()),
-                    details: None,
+                    path: None,
+                    tool: None,
+                    folded: None,
+                    tokens_before: None,
+                    legacy_details: None,
                 },
             })
             .unwrap();
@@ -1117,7 +1260,11 @@ mod tests {
                 target: None,
                 range: Some(("e1".into(), "e99".into())),
                 text: Some("x".into()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();
@@ -1133,7 +1280,11 @@ mod tests {
             target: Some("e1".into()), // 轮次不该有 target
             range: Some(("e1".into(), "e2".into())),
             text: Some("x".into()),
-            details: None,
+            path: None,
+            tool: None,
+            folded: None,
+            tokens_before: None,
+            legacy_details: None,
         };
         assert!(bad.validate().is_err());
         let ok = Compaction {
@@ -1141,7 +1292,11 @@ mod tests {
             target: Some("e1".into()),
             range: None,
             text: Some("x".into()),
-            details: None,
+            path: None,
+            tool: None,
+            folded: None,
+            tokens_before: None,
+            legacy_details: None,
         };
         assert!(ok.validate().is_ok());
     }
@@ -1180,7 +1335,11 @@ mod tests {
                 target: None,
                 range: Some((u1.clone(), a1.clone())),
                 text: Some("（摘要）".to_string()),
-                details: None,
+                path: None,
+                tool: None,
+                folded: None,
+                tokens_before: None,
+                legacy_details: None,
             },
         })
         .unwrap();

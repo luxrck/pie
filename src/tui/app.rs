@@ -217,7 +217,7 @@ pub struct App {
     ///
     /// 两处置位：回合失败（`TurnDone(Err)`）→ [`status::Pending::Retry`]；`-r` 载入时历史末尾
     /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`Session::has_pending_turn`]）。
-    /// 一开新回合（不管有没有文字）就清掉；`/clear`、`/reset` 也清。
+    /// 一开新回合（不管有没有文字）就清掉；`/clear` 也清。
     pending: status::Pending,
     should_quit: bool,
     /// 简洁模式（`[tui] lean`）：成功的工具结果只留一行，失败/取消才带正文
@@ -1072,9 +1072,25 @@ impl App {
     fn on_tool_result(&mut self, id: &str, name: &str, text: &str, status: crate::tools::Status) {
         let status = pane::tool_status_flagged(status);
         Cell::finish_tool(&mut self.transcript.cells, id, name, status, text);
-        self.activity = Activity::Tool {
-            since: Instant::now(),
-        };
+        // 还有别的工具在跑 → 仍是 `Tool`（并行批里第一个回来时）；都跑完了 → 回到 `Waiting`
+        // （等模型下一步响应）。不能一律设成 `Tool`：模型慢的时候状态栏会一直挂着
+        // “Running tool…”，可工具早就结束了（这是「工具完了但右下角还在跑」的根因）。
+        let still_running = self
+            .transcript
+            .cells
+            .iter()
+            .any(|c| matches!(c, Cell::Tool { status: Status::Running, .. }));
+        if still_running {
+            if !matches!(self.activity, Activity::Tool { .. }) {
+                self.activity = Activity::Tool {
+                    since: Instant::now(),
+                };
+            }
+        } else {
+            self.activity = Activity::Waiting {
+                since: Instant::now(),
+            };
+        }
     }
 
     /// 手动 `!cmd` 跑完：收掉忙状态、结算那一行 `bash`。
@@ -1710,16 +1726,6 @@ impl App {
                     }
                     Err(e) => format!("切换窗口失败：{e}"),
                 })
-            }
-            "reset" => {
-                self.transcript.cells.clear();
-                self.body_mut().scroll_to_bottom();
-                self.pending = status::Pending::None; // 历史都清了，没东西可接
-                self.with_session_mut("清空历史", |s| {
-                    s.reset();
-                    let _ = s.save();
-                    "已清空对话历史（保留 system prompt 与记忆）".to_string()
-                });
             }
             "save" => self.with_session_mut("保存", |s| match s.save() {
                 Ok(()) => format!("已保存 {}", s.path.display()),
@@ -3617,7 +3623,7 @@ impl Snapshot {
             //（`config.rs` 里那句“别再各自 `current_dir()`”说的就是这种地方）；将来若 `/cd` 改成
             // 不碰进程 cwd（会话级 cwd），状态栏会自动跟上。
             cwd: cwd_short(&session.effective_cwd()),
-            prompt_tokens: session.usage.prompt_tokens,
+            prompt_tokens: session.context_tokens(),
             budget: session.config.context_budget(),
             calls: session.usage.calls,
             busy: false,
@@ -7510,13 +7516,13 @@ mod tests {
         assert!(!app.status_extra.contains_key("tasks"));
     }
 
-    /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻），
-    /// `/reset` 只清历史（消息流也清）。
+    /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻）
+    /// （`/reset` 已取消：session.jsonl 纯追加，不再截断历史）。
     ///
     /// ⚠ 走 `PIE_HOME` 临时目录：会话（含它下面的 `windows/`）与配置都写在那下面，
     /// 不重定向就落到用户真实的 `~/.pie/`。
     #[test]
-    fn clear_archives_window_and_reset_wipes_history() {
+    fn clear_archives_window_keeps_history_view() {
         let _g = crate::config::ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7559,21 +7565,37 @@ mod tests {
             assert_eq!(guard.compaction.windows.len(), 1, "会话手上多了一个窗口块");
             assert_eq!(guard.messages.len(), 2, "system + 窗口摘要");
         }
+    }
 
-        app.command("reset");
+    /// `/clear` 后状态栏的上下文环要**立即**更新（旧 API 上报已过时 → 环降成空），
+    /// 不必等下一回合模型返回才变。
+    #[test]
+    fn clear_drops_stale_context_ring_immediately() {
+        let _g = crate::config::ENV_LOCK.lock_ok();
+        let dir = std::env::temp_dir().join(format!("pie-tui-clear-ring-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::config::set_env("PIE_HOME", &dir);
+
+        let mut app = durable_app();
+        let snap = {
+            let mut s = app.session.try_lock().expect("空闲");
+            s.usage.prompt_tokens = Some(100_000);
+            s.usage.calls = 1;
+            s.push_user("旧问题");
+            Snapshot::capture(&s)
+        };
+        app.snapshot = snap;
+        assert_eq!(app.snapshot.prompt_tokens, Some(100_000));
+
+        app.command("clear");
         assert!(
-            !app.transcript
-                .cells
-                .iter()
-                .any(|c| matches!(c, Cell::User(_))),
-            "reset 清屏（只剩命令反馈那条 Notice）"
+            app.snapshot.prompt_tokens.is_none(),
+            "`/clear` 后旧上报作废：环要立即降成空，而不是等下一次模型答复：{:?}",
+            app.snapshot.prompt_tokens
         );
-        assert!(
-            last_notice(&app).contains("已清空"),
-            "{}",
-            last_notice(&app)
-        );
-        assert_eq!(app.session.try_lock().expect("空闲").messages.len(), 1);
+        // `command` 已经顺手重生过快照（`/clear` 不走下一回合）
+        let s = app.session.try_lock().expect("空闲");
+        assert!(s.usage_report().contains("待下一次 API 上报"));
     }
 
     #[test]
@@ -7838,6 +7860,60 @@ mod tests {
         );
         // 队列空着时不吃任何东西
         assert_eq!(app.drain_turn_events(&mut rx), 0);
+    }
+
+    /// 工具结果回来且没有其它工具在跑 → 状态栏从 `Running tool` 回到 `Waiting`（等模型下一步），
+    /// 不能继续挂着 `Running tool…`（模型慢时会误导成“工具还在执行”）。
+    #[test]
+    fn tool_results_leave_waiting_not_running_tool() {
+        let (mut app, mut rx) = app_with_rx();
+        for id in ["c1", "c2"] {
+            app.tx
+                .send(UiEvent::Turn(TurnEvent::ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo hi"}"#.into(),
+                }))
+                .expect("send");
+        }
+        app.drain_turn_events(&mut rx);
+        assert!(
+            matches!(app.activity, Activity::Tool { .. }),
+            "两个工具都在跑 → Tool"
+        );
+
+        // 并行批：第一个回来时另一个还在跑 → 保持 Tool
+        app.tx
+            .send(UiEvent::Turn(TurnEvent::ToolResult {
+                id: "c1".into(),
+                name: "bash".into(),
+                text: "hi".into(),
+                arguments: r#"{"command":"echo hi"}"#.into(),
+                status: crate::tools::Status::Success,
+            }))
+            .expect("send");
+        app.drain_turn_events(&mut rx);
+        assert!(
+            matches!(app.activity, Activity::Tool { .. }),
+            "还有 c2 在跑 → 仍为 Tool"
+        );
+
+        // 最后一个回来、没有工具在跑 → 等模型下一步（Waiting），不是 Running tool
+        app.tx
+            .send(UiEvent::Turn(TurnEvent::ToolResult {
+                id: "c2".into(),
+                name: "bash".into(),
+                text: "hi".into(),
+                arguments: r#"{"command":"echo hi"}"#.into(),
+                status: crate::tools::Status::Success,
+            }))
+            .expect("send");
+        app.drain_turn_events(&mut rx);
+        assert!(
+            matches!(app.activity, Activity::Waiting { .. }),
+            "工具都跑完了 → Waiting（不能还是 Running tool）：{:?}",
+            app.activity
+        );
     }
 
     /// per-cell 缓存的直接收益：**同一帧再画一次不重排任何 cell**（tick / 打字 / 滚轮 / 框选那些帧）。

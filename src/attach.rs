@@ -143,14 +143,11 @@ fn open_dir(
             dir.display()
         ));
     }
-    let mut session = Session::open(dir, config, llm, registry)?;
-    // **接管**：显式打开的如果是工具开的子会话，就把它变回普通会话 —— 否则用户接着聊的
-    // 这条永远进不了 `-r`（`latest_session` 跳过有 `parent` 的）。
-    // ⚠ 真相是 **header**（不是内存里一份副本）：清掉它并置 `dirty`，下次 `save` 重写 header
-    // 时才真生效（以前只清内存那份，`-r` 照样跳过 —— 看着提示了其实没接管）。
-    if session.journal.header.parent.take().is_some() {
-        session.mark_dirty();
-        crate::notice::warn("这是工具开的子会话：已接管，从现在起按普通会话保存");
+    let session = Session::open(dir, config, llm, registry)?;
+    // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
+    // 它当主会话），用户自己记得用 `-s <路径>` 回来。
+    if session.journal.header.parent.is_some() {
+        crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
     }
     Ok(session)
 }
