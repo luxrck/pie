@@ -189,6 +189,12 @@ pub struct App {
     retry_key: Option<String>,
     /// 思考起点（首个 reasoning 增量时记）
     thought_started: Option<Instant>,
+    /// 这一步的思考正文（`Message` 事件先到、思考行 `settle_thought` 后建时先存这儿）。
+    ///
+    /// 工具调用步骤里 `Message` **早于** `ToolCall`（`session::step` 先 `push_message`，
+    /// 再 `run_tool_batch` 发 `ToolCall`）→ 那时思考行还没建，直接挂正文会挂到*上一步*那条
+    /// 空行上（表现为思考正文整体错位一格）。所以先存着，`settle_thought` 建行时直接带上。
+    thought_text: Option<String>,
     /// 上一帧的正文**文本区**（鼠标坐标 → 显示行/列；**不含**右缘那列滚动条）
     body: Rect,
     /// 上一帧的滚动条那一列（`body` 右边相邻的 1 格；宽度为 0 = 没留）。
@@ -446,6 +452,7 @@ impl App {
             activity: Activity::Idle,
             retry_key: None,
             thought_started: None,
+            thought_text: None,
             body: Rect::default(),
             bar: Rect::default(),
             width: 80,
@@ -1235,10 +1242,13 @@ impl App {
             return;
         };
         let elapsed = Instant::now().saturating_duration_since(start);
+        // 正文可能已经在 `Message` 里先到了（`on_message_thought` 存进 `thought_text`）：
+        // 建行时直接带上；太短的思考不留行，正文一并丢掉。
+        let text = self.thought_text.take();
         if elapsed >= THOUGHT_TRACE_MIN {
             self.transcript.cells.push(Cell::Thought {
                 ms: elapsed,
-                text: None,
+                text,
                 expanded: None,
             });
         }
@@ -1254,6 +1264,15 @@ impl App {
         let Some(text) = message.reasoning_content.as_deref() else {
             return;
         };
+        if text.trim().is_empty() {
+            return;
+        }
+        // 思考行还没结算（工具调用步骤：`Message` 先于 `ToolCall` 到）→ 先存着，
+        // 由 `settle_thought` 建行时带上；此时若去挂，只能挂到上一步那条空行上。
+        if self.thought_started.is_some() {
+            self.thought_text = Some(text.to_string());
+            return;
+        }
         if Cell::attach_thought_text(&mut self.transcript.cells, text) {
             self.needs_draw = true;
         }
@@ -1910,6 +1929,7 @@ impl App {
         // 不管走哪条路，这一回合都已经起手了：「继续 / 重试」提示该收掉
         self.pending = status::Pending::None;
         self.thought_started = None;
+        self.thought_text = None;
         self.activity = Activity::Waiting {
             since: Instant::now(),
         };
@@ -5277,6 +5297,60 @@ mod tests {
         app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(!flat.contains("先看A"), "再点该收起：{flat}");
+    }
+
+    /// 工具调用步骤里 `Message` **早于** `ToolCall` 到：思考正文必须落到本步那条行上，
+    /// 不能错位到上一步（否则每条思考行显示的都是下一步的正文）。
+    #[test]
+    fn thought_text_lands_on_its_own_step_not_the_previous_one() {
+        let mut app = test_app();
+        let step = |app: &mut App, i: usize, rc: &str| {
+            app.on_turn_event(UiEvent::Turn(TurnEvent::ReasoningDelta {
+                text: "…".into(),
+            }));
+            // 伪造思考已持续一会儿（真实路径靠跑够 300ms）
+            app.thought_started = Some(Instant::now() - Duration::from_millis(1500));
+            // `session::step` 的顺序：先 `Message`（带 reasoning_content），后 `ToolCall`
+            app.on_turn_event(UiEvent::Turn(TurnEvent::Message {
+                message: crate::llm::Message {
+                    role: "assistant".into(),
+                    reasoning_content: Some(rc.into()),
+                    ..Default::default()
+                },
+            }));
+            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
+                id: format!("c{i}"),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }));
+            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
+                id: format!("c{i}"),
+                name: "bash".into(),
+                text: "ok".into(),
+                arguments: "{}".into(),
+                status: crate::tools::Status::Success,
+            }));
+        };
+        step(&mut app, 0, "第一步的思考");
+        step(&mut app, 1, "第二步的思考");
+
+        let thoughts: Vec<Option<String>> = app
+            .transcript
+            .cells
+            .iter()
+            .filter_map(|c| match c {
+                Cell::Thought { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thoughts,
+            vec![Some("第一步的思考".into()), Some("第二步的思考".into())],
+            "每条思考行只挂自己那一步的正文：{thoughts:?}"
+        );
+        // 行序：思考行在它自己的工具行前面
+        let flat = squash(&app.render_to_string(60, 30));
+        assert!(flat.contains("Thoughtfor1.5s"), "{flat}");
     }
 
     #[test]
