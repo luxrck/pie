@@ -23,7 +23,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/status", "查看 token 用量"),
     ("/thinking", "查看思考深度；/thinking <level> 切换"),
     ("/model", "查看模型；/model <id> 切换"),
-    ("/balance", "查一次账号余额（也显示在状态栏右下角）"),
+    ("/balance", "查一次账号余额"),
     (
         "/compact",
         "工具级 + 轮次级压缩（/compact [tools|turns|auto]）",
@@ -45,7 +45,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/send", "给 agent 递一句话（/send <id> <text>）"),
     ("/save", "保存会话"),
-    ("/reset", "清空对话历史"),
     ("/exit", "退出 pie；/exit <id> 结束那些 agent（支持 glob）"),
 ];
 
@@ -54,6 +53,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// 「`/` 开头但不是已知命令」的输入本来是按普通消息发出去的（为了保护粘进来的绝对路径），
 /// 但把 `/quit` 当成情给模型就很困惑了 —— 这几个名字拦一下，告诉用户改用什么。
 pub const REMOVED: &[(&str, &str)] = &[
+    (
+        "reset",
+        "/reset 已移除：历史是纯追加的（不再截断）；要开新窗口用 /clear",
+    ),
     ("stop", "/stop 已移除：按 Esc 停止本回合"),
     (
         "paste",
@@ -61,6 +64,21 @@ pub const REMOVED: &[(&str, &str)] = &[
     ),
     ("quit", "/quit 已移除：用 /exit，或 Ctrl+C"),
 ];
+
+/// 这看起来像一条命令（`/model`、`/tab`），而不是贴进来的路径（`/home/u/x.py`）。
+///
+/// 判据：第一个 token 去拄 `/` 后只由 `[A-Za-z0-9_-]` 组成且以字母开头 —— 一旦出现第二个 `/`
+///（`/home/...`）或 `~`，那就是路径，照旧当普通文本发给模型（保护粘贴路径的口径）。
+pub fn looks_like_command(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or("");
+    let Some(name) = word.strip_prefix('/') else {
+        return false;
+    };
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
 
 /// `/help` 的**底部一行**：不住在候选表里的那几个入口（它们不是 `/` 命令，面板列不出来）。
 ///
@@ -151,8 +169,8 @@ pub fn matches(
 
 /// 这条命令在**回合进行中**能不能用。
 ///
-/// 判据只有一个：它要不要拿会话锁。`/task`（读账本）、`/help`、`/tab`、`/exit`、`/balance`
-/// 都不拿 —— 回合跑着时照样能用，而"看 task 跑到哪了"恰恰那时最需要。
+/// 判据只有一个：它要不要拿会话锁。`/task`（读账本）、`/help`、`/tab`、`/info`、`/exit`、
+/// `/cancel`、`/send` 都不拿 —— 回合跑着时照样能用，而"看 task 跑到哪了"恰恰那时最需要。
 pub fn allowed_while_busy(text: &str) -> bool {
     let name = text.split_whitespace().next().unwrap_or("");
     !BUSY_BLOCKED
@@ -162,8 +180,11 @@ pub fn allowed_while_busy(text: &str) -> bool {
 
 /// **回合进行中**（会话锁被那一轮占着）用不了的命令。
 ///
-/// 它们都会走 `with_session*`，那时候只会回一句「此刻不可用」—— 面板干脆不列，省得用户选了
-/// 又被拒。（`/help` `/balance` `/tab` `/repl` `/exit` 不需要锁，照常可用。）
+/// 它们都要拿会话锁（`with_session*` / `session.lock().await`）—— 那时候只会回一句
+/// 「此刻不可用」，面板干脆不列，省得用户选了又被拒。
+///
+/// `/balance` 也在里面：它要 `session.lock().await` 取 `llm`（`spawn_fetch_balance`），
+/// 回合期间会一直等到回合结束才发出去 —— 与其"点了没反应"，不如当忙时不可用。
 const BUSY_BLOCKED: &[&str] = &[
     "/status",
     "/thinking",
@@ -172,7 +193,7 @@ const BUSY_BLOCKED: &[&str] = &[
     "/clear",
     "/cd",
     "/save",
-    "/reset",
+    "/balance",
 ];
 
 /// 这条命令此刻能不能用（`busy` = 有回合在跑）。
@@ -316,12 +337,13 @@ mod tests {
             "/clear",
             "/cd",
             "/save",
-            "/reset",
+            // 它要 `session.lock().await` 取 llm → 忙时也算不可用
+            "/balance",
         ] {
             assert!(idle.iter().any(|c| c == gone), "{gone} 空闲时该在");
             assert!(!busy.iter().any(|c| c == gone), "{gone} 回合中不该出现");
         }
-        for kept in ["/help", "/balance", "/exit"] {
+        for kept in ["/help", "/info", "/task", "/exit"] {
             assert!(busy.iter().any(|c| c == kept), "{kept} 不要会话锁，该留着");
         }
         // 多词命令跟着它的基名一起藏

@@ -1005,15 +1005,30 @@ async fn send_appends_to_the_target_inbox() {
     // `me` = 父会话目录（`children/` 的父），发送方名就是它
     let me = dir.join("lead");
     std::fs::create_dir_all(&me).unwrap();
-    let msg = send_to("t-1", "别改 tests", &me, None, &tasks, &children).unwrap();
+    let storage = crate::config::Storage::at(&dir);
+    let host = Host {
+        storage: &storage,
+        config: None,
+    };
+    let msg = send_to(
+        "t-1",
+        "别改 tests",
+        &me,
+        host,
+        &tasks,
+        &children,
+        false,
+        None,
+    )
+    .unwrap();
     assert!(msg.message.contains("queued"), "{}", msg.message);
     let raw = std::fs::read_to_string(children.join("t-1").join("inbox.jsonl")).unwrap();
     assert!(raw.contains("别改 tests"), "{raw}");
     assert!(raw.contains("\"lead\""), "{raw}");
 
     // 找不到 id / 空正文：明确报错，不 panic
-    assert!(send_to("nope", "x", &me, None, &tasks, &children).is_err());
-    assert!(send_to("t-1", "  ", &me, None, &tasks, &children).is_err());
+    assert!(send_to("nope", "x", &me, host, &tasks, &children, false, None).is_err());
+    assert!(send_to("t-1", "  ", &me, host, &tasks, &children, false, None).is_err());
 }
 
 /// **嵌套派活**：子 agent 再 spawn，账本里的 `parent` 是**它自己**（不是根）。
@@ -1066,16 +1081,26 @@ async fn a_nested_spawn_records_its_real_parent() {
     );
 }
 
-/// 造一个“跑完了”的 agent，账本里带角色 / 工具 / 重启次数（重启要还原同一个人）。
+/// 造一个“跑完了”的 agent，账本里带角色 / 工具 / `mode`（重启要还原同一个人）。
 fn finished_agent(children: &Path, name: &str, agent: &str) {
+    finished_agent_mode(children, name, Some(agent), "once")
+}
+
+/// 同上；`agent: None` = 没有角色类型（旧记录 / 不指定 agent 的），`mode` 可指定。
+fn finished_agent_mode(children: &Path, name: &str, agent: Option<&str>, mode: &str) {
     let d = children.join(name);
     std::fs::create_dir_all(&d).unwrap();
+    let mut data = serde_json::json!({
+        "pid": 1, "started": 1_700_000_000_000u64, "mode": mode,
+        "prompt": "修 case", "tools": "read,bash", "parent": "chat-1"
+    });
+    if let Some(a) = agent {
+        data["agent"] = serde_json::json!(a);
+    }
     let rt = serde_json::json!({
         "type": "custom", "id": "e1", "timestamp": "2026-12-10T10:00:00",
         "custom_type": "runtime",
-        "data": {"pid": 1, "started": 1_700_000_000_000u64, "mode": "once",
-                 "prompt": "修 case", "agent": agent, "tools": "read,bash",
-                 "parent": "chat-1"}
+        "data": data
     });
     let old = serde_json::json!({
         "type": "message", "id": "e2",
@@ -1084,7 +1109,8 @@ fn finished_agent(children: &Path, name: &str, agent: &str) {
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{old}\n")).unwrap();
 }
 
-/// 给**已经结束**的 agent 递话：模型那条路拒；人那条路重启它，**历史不丢**。
+/// 给**已经结束**的 agent 递话：模型那条路拒；人那条路重启它，**历史不丢**，
+/// 而且重启走的是**正常的 `task::spawn`**：角色定义（正文 + frontmatter）重新解析。
 #[tokio::test]
 async fn resuming_a_finished_agent_keeps_its_history() {
     let dir = tmp("resume");
@@ -1092,21 +1118,42 @@ async fn resuming_a_finished_agent_keeps_its_history() {
     let c = ctx(&dir);
     let children = children_for(&c);
     finished_agent(&children, "c03", "case-fixer");
+    // 角色定义（重启要能还原它：正文进 system prompt；frontmatter 是配置覆盖）
+    std::fs::create_dir_all(c.storage.root.join("agents")).unwrap();
+    std::fs::write(
+        c.storage.root.join("agents/case-fixer.md"),
+        "---\ndescription = \"修一条 case\"\nmodel = \"fast-1\"\n---\n你是 case 修复者。\n",
+    )
+    .unwrap();
     let tasks: std::sync::Arc<Tasks> = Default::default();
     let me = dir.join("me");
     std::fs::create_dir_all(&me).unwrap();
+    let host = Host {
+        storage: &c.storage,
+        config: None,
+    };
 
     // ① 模型（`task send`）：拒绝，并指出人可以怎么用
-    let err = send_to("c03", "接着看 c04", &me, None, &tasks, &children).unwrap_err();
+    let err = send_to(
+        "c03",
+        "接着看 c04",
+        &me,
+        host,
+        &tasks,
+        &children,
+        false,
+        None,
+    )
+    .unwrap_err();
     assert!(err.contains("已经结束"), "{err}");
     assert!(err.contains("/send"), "要告诉模型人是怎么做的：{err}");
 
     // ② 人（TUI `/send`、tab 里回车）：重启它，这一句就是新一轮的第一句
-    let ok = send_ext(
+    let ok = send_to(
         "c03",
         "接着看 c04",
         &me,
-        None,
+        host,
         &tasks,
         &children,
         true,
@@ -1127,11 +1174,55 @@ async fn resuming_a_finished_agent_keeps_its_history() {
         "新的一句要变成它的输入：{argv}"
     );
     assert!(argv.contains("--tools"), "工具集沿用账本：{argv}");
+    // **重启走 spawn**：角色正文重新落成文件并传给子进程（绕过 spawn 的旧写法丢这个）
+    assert!(
+        argv.contains("--append-system-prompt"),
+        "角色定义要重新解析：{argv}"
+    );
+    // 配置继承（父配置 + frontmatter 覆盖）也回来了 → `-c <dir>/config.toml`
+    let cfg_path = children.join("c03").join("config.toml");
+    assert!(argv.contains(&cfg_path.display().to_string()), "{argv}");
 
     // 历史还在（同名 = 同一个 agent，`-s <dir>` 会载入它）
     let log = std::fs::read_to_string(children.join("c03").join(crate::entry::FILE)).unwrap();
     assert!(log.contains("上一轮的结论"), "重启不能清历史：{log}");
     assert_eq!(argv.matches("--mode").count(), 1, "只该被拉起一次：{argv}");
+}
+
+/// 重启不把 `resident` 退化成 `once`（账本里记的是哪种，就还按哪种起）。
+#[tokio::test]
+async fn resuming_a_resident_agent_keeps_its_mode() {
+    let dir = tmp("resume-resident");
+    let (pie, argv_file) = fake_pie_argv(&dir);
+    let c = ctx(&dir);
+    let children = children_for(&c);
+    finished_agent_mode(&children, "c04", None, "resident");
+    let tasks: std::sync::Arc<Tasks> = Default::default();
+    let me = dir.join("me");
+    std::fs::create_dir_all(&me).unwrap();
+    let host = Host {
+        storage: &c.storage,
+        config: None,
+    };
+    send_to(
+        "c04",
+        "再来一轮",
+        &me,
+        host,
+        &tasks,
+        &children,
+        true,
+        Some(&pie),
+    )
+    .unwrap();
+    for _ in 0..100 {
+        if argv_file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
+    assert!(argv.contains("--resident"), "常驻的要还是常驻：{argv}");
 }
 
 /// `send` 的 `id` 不再只认“我手下的 task”：`lead`（父会话）、兄弟名、路径都认。

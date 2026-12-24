@@ -70,14 +70,20 @@ fn each_of(ids: &[String], mut one: impl FnMut(&str) -> ToolResult) -> ToolResul
 /// 现在只有一份：[`crate::inbox::send`]。
 fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     let text = text.to_string();
-    let sessions = ctx.storage.sessions();
     match send_to(
         id,
         &text,
         &ctx.session.path,
-        Some(&sessions),
+        Host {
+            storage: &ctx.storage,
+            config: ctx.config.as_deref(),
+        },
         tasks,
         children,
+        // **模型不重启**：一条 `send` 触发一个完整回合（还要重放整份历史），代价远大于“递句话”，
+        // 不把这么个开关交给运气（要接着干就显式 `spawn`）
+        false,
+        None,
     ) {
         Ok(sent) => Ok(ToolOutput::text(sent.message)),
         Err(e) => Ok(ToolOutput::failure(e)),
@@ -98,7 +104,6 @@ pub(crate) fn send_many(
     each_of(ids, |id| send_one(id, text, ctx, tasks, children))
 }
 
-/// **TUI 用的入口**：`/task send <id> <text>`。
 /// 一次投递的结果：给人看的那句话 + 它是不是“把已结束的 agent 重新启动”了。
 ///
 /// `resumed` 现在**生产路径不读**了（TUI 递成功不再发 toast，队列那行就是回执），
@@ -110,27 +115,31 @@ pub(crate) struct Sent {
     pub(crate) resumed: bool,
 }
 
+/// 递话 / 重启要的**宿主侧**两样东西。
+///
+/// 为什么需要它们（工具跟 TUI 都得给）：重启一个已结束的 agent 要走 [`spawn`]（与 `task spawn`
+/// 同一条路）—— 那一步要数据根（agent 定义住 `<作用域根>/agents/`）与父会话的生效配置
+///（子进程的 `-c` 文件 = 父配置打底 + agent frontmatter 覆盖）。
+#[derive(Clone, Copy)]
+pub(crate) struct Host<'a> {
+    pub(crate) storage: &'a crate::config::Storage,
+    /// 父会话的生效配置（`None` = 拿不到，子进程自己按环境找）
+    pub(crate) config: Option<&'a crate::config::Config>,
+}
+
+/// `send` 的**唯一入口**（工具 `task send` 与 TUI 的 `/send` / tab 里回车共用）。
+///
+/// `resume` = 对**已经结束**的目标要不要重启它（走 [`spawn`]，与 `task spawn` 同一套口径）：
+/// - **人**（TUI `/send`、在 agent tab 里回车）传 `true`：同名 = 同一份历史（`-s <dir>`），
+///   角色定义（`system` + frontmatter 的 `tools`/配置覆盖）、`mode`、`parent` 都按账本还原；
+/// - **模型**（`task send`）传 `false`：报错并指路（人可以 `/send`，模型用 `spawn`）—— 一条
+///   `send` 触发一个完整回合（重放整份历史），这个开关不该由模型随手按。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_to(
     id: &str,
     text: &str,
     me: &Path,
-    sessions: Option<&Path>,
-    tasks: &Arc<Tasks>,
-    children: &Path,
-) -> Result<Sent, String> {
-    send_ext(id, text, me, sessions, tasks, children, false, None)
-}
-
-/// 同上，但**已经结束的**可以重启（`resume`）—— 只有人（TUI 的 `/send`、tab 里回车）这么用。
-///
-/// 模型不行：一条 `send` 触发一个完整回合（还要重放整份历史），代价远大于“递句话”，
-/// 让它默认就能这么干，等于把成本开关交给运气。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn send_ext(
-    id: &str,
-    text: &str,
-    me: &Path,
-    sessions: Option<&Path>,
+    host: Host<'_>,
     tasks: &Arc<Tasks>,
     children: &Path,
     resume: bool,
@@ -164,8 +173,33 @@ pub(crate) fn send_ext(
         };
         if finished == Some(true) || (finished.is_none() && !alive(&dir)) {
             if resume {
-                return resume_agent(&dir, id, text, tasks, children, pie).map(|m| Sent {
-                    message: m,
+                // **重启它**：把 `text` 当新一轮的第一句，走**正常的 `spawn`**（同名 = 同一份历史，
+                // `-s <dir>` 载入全部上下文）—— 要的就是它那条路上的**角色还原**：agent 定义的
+                // 正文重新进 system prompt、frontmatter 的 `tools`/配置覆盖重新叠到父配置上；
+                // `mode` 也按账本里记的还原（`resident` 不该被重启成 `once`）。
+                let found = walk(children)
+                    .into_iter()
+                    .find(|f| f.session_dir == dir)
+                    .ok_or_else(|| format!("{id} 的账本读不出来（{}）", dir.display()))?;
+                // `.idle` 是“被 cancel 之后在等消息”的标记：重启了就不再是那个状态
+                let _ = std::fs::remove_file(dir.join(IDLE_MARKER));
+                let spec = Spawn {
+                    text: text.to_string(),
+                    name: Some(id.to_string()),
+                    tools: found.tools.clone(),
+                    workspace: None,
+                    agent: found.agent.clone(),
+                    mode: found.mode.clone(),
+                    pie: pie.map(str::to_string),
+                    max_workers: None,
+                    // 这两项由 `spawn`（agent 定义）填
+                    system: None,
+                    config: None,
+                    parent: found.parent.clone().unwrap_or_default(),
+                };
+                let out = spawn(host.storage, host.config, tasks, children, spec)?;
+                return Ok(Sent {
+                    message: format!("{id} 已结束 → 已按同一身份重新启动（沿用原有上下文）\n{out}"),
                     resumed: true,
                 });
             }
@@ -182,7 +216,8 @@ pub(crate) fn send_ext(
         });
     }
     // ② 别名：`lead` / 兄弟 / 其它会话 id / 路径 → 同一份寻址（不判活）
-    match crate::inbox::send(me, id, &from, &messages, sessions) {
+    let sessions = host.storage.sessions();
+    match crate::inbox::send(me, id, &from, &messages, Some(&sessions)) {
         Ok(crate::inbox::Delivered::Memory(_)) => Ok(Sent {
             message: format!("已递给 {id}（同一进程，下一步生效）"),
             resumed: false,
@@ -199,44 +234,6 @@ pub(crate) fn send_ext(
         )),
         Err(e) => Err(e.to_string()),
     }
-}
-
-/// **重启一个已经结束的 agent**，把 `text` 当成新一轮的第一句话。
-///
-/// 名字 = 身份：目录还在 → `enqueue` 走“接续历史”那条路（`-s <dir>` 会载入全部上下文），
-/// 所以它接着原来那件事往下干，而不是从零开始。角色（`agent`）、工具集、重启次数都从账本里恢复
-/// —— 少了角色就等于换了个人（tools / 配置覆盖都写在 `.pie/agents/<类型>.md` 里）。
-fn resume_agent(
-    dir: &Path,
-    id: &str,
-    text: &str,
-    tasks: &Arc<Tasks>,
-    children: &Path,
-    pie: Option<&str>,
-) -> Result<String, String> {
-    let found = walk(children)
-        .into_iter()
-        .find(|f| f.session_dir == dir)
-        .ok_or_else(|| format!("{id} 的账本读不出来（{}）", dir.display()))?;
-    // `.idle` 是“被 cancel 之后在等消息”的标记：重启了就不再是那个状态
-    let _ = std::fs::remove_file(dir.join(IDLE_MARKER));
-    let spec = Spawn {
-        text: text.to_string(),
-        name: Some(id.to_string()),
-        tools: found.tools.clone(),
-        workspace: None,
-        agent: found.agent.clone(),
-        mode: "once".to_string(),
-        pie: pie.map(str::to_string),
-        max_workers: None,
-        system: None,
-        config: None,
-        parent: found.parent.clone().unwrap_or_default(),
-    };
-    let out = enqueue(spec, tasks, children)?;
-    Ok(format!(
-        "{id} 已结束 → 已按同一身份重新启动（沿用原有上下文）\n{out}"
-    ))
 }
 
 /// `wait` 的入口：按目标数量分派。

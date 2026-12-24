@@ -69,6 +69,8 @@ pub enum UiEvent {
     FilesIndex(Option<Arc<files::Index>>),
     /// 余额查询结果（启动时 / 每回合结束后 / `/balance`）
     Balance(Result<crate::llm::Balance, LlmError>),
+    /// 异步算出来的一段**信息面板**（`/balance` 的结果这种）：进面板区，不进消息流
+    Info(Vec<(String, u8)>),
     /// 进程级通知（压缩 / 图片…，见 `crate::notice`）：**不能写 stderr**，进消息流
     Notice(String),
     /// 扩展的 UI 消息（`ui.*`，见 `crate::ui`）：tab / 状态段 / 对话框。
@@ -249,8 +251,6 @@ pub struct App {
     /// 上次建好的时刻（配合 [`FILE_INDEX_TTL`]）
     index_built: Option<Instant>,
     /// 截断提示只提一次（回合结束就会重建，每次重建都提就把消息流刷屏了）
-    /// `/help` 打开的面板：底部多一行「非 `/` 入口」的脚注
-    help_panel: bool,
     /// 索引以哪个目录为根（= 会话 cwd，与 `read` 解析相对路径的口径一致）
     index_root: PathBuf,
     /// 补全面板的高亮下标
@@ -482,7 +482,6 @@ impl App {
             index_building: false,
             index_stale: false,
             index_built: None,
-            help_panel: false,
             index_root,
             status_extra: std::collections::BTreeMap::new(),
             task_state,
@@ -983,6 +982,7 @@ impl App {
             UiEvent::ThinkingLevels(levels) => self.on_thinking_levels(levels),
             UiEvent::FilesIndex(result) => self.on_files_index(result),
             UiEvent::Balance(result) => self.on_balance(result),
+            UiEvent::Info(body) => self.show_info(body),
             // 扩展 / 面板推来的消息：本来就是一行转手，就地转给管它们的那块
             UiEvent::Notice(text) => self.push_notice(&text),
             UiEvent::Ui(msg) => self.on_ui(msg),
@@ -1308,19 +1308,40 @@ impl App {
             // 那时最需要，它们不拿会话锁）。其余照旧挡回去（唯一的停止入口仍是 `Esc`）。
             // 走 toast 而不是消息流：这是**一次按键没有效果**的即时反馈，不该变成历史里的一行。
             if self.busy && !commands::allowed_while_busy(trimmed) {
-                self.toast("回合进行中（按 Esc 停止）", false);
+                // **不吞**：只弹一句泛泛的 toast 把命令丢了 → 现在点名是哪条、并把文本还回输入框
+                //（回合结束后回车就能发）。
+                let name = cmd.split_whitespace().next().unwrap_or(cmd);
+                self.input.set_text(&text);
+                self.toast(
+                    format!("回合进行中：/{name} 此刻不可用（按 Esc 停，或等回合结束再回车）"),
+                    false,
+                );
                 return;
             }
             self.command(cmd);
             return;
         }
-        // 已移除的旧命令（`/stop` `/paste` `/quit`）别当消息发给模型（也别递给孩子 agent），
+        // 已移除的旧命令（`/stop` `/paste` `/quit` `/reset`）别当消息发给模型（也别递给孩子 agent），
         // 只提一句改用什么；回合进行中仍旧先挡（一次性反馈走 toast，与其它输入同一个口径）。
         if let Some(hint) = commands::removed_hint(trimmed) {
             if self.busy {
+                self.input.set_text(&text);
                 self.toast("回合进行中（按 Esc 停止）", false);
             } else {
                 self.push_notice(hint);
+            }
+            return;
+        }
+        // 像命令但不在表里（`/foo`）：**明说不知道**（toast），别当普通文本发给模型。
+        // 贴进来的绝对路径（`/home/u/x.py`）形状不像命令（里面有第二个 `/`）→ 照旧当文本。
+        if commands::looks_like_command(trimmed) {
+            let name = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            let hint = format!("未知命令：{name}（/help 看列表）");
+            if self.busy {
+                self.input.set_text(&text);
+                self.toast(format!("{hint}回合进行中，先按 Esc 停"), false);
+            } else {
+                self.toast(hint, false);
             }
             return;
         }
@@ -1329,12 +1350,14 @@ impl App {
         // 走到这里的 `/` 开头就是**普通消息**（粘进来的绝对路径最常见）。
         if let Some(full) = self.active_agent() {
             // tab key = 全名（带前导 `/`）
-            self.send_to_tab(&format!("/{full}"), &text);
+            self.send_to_tab(&format!("/{full}"), &text, false);
             return;
         }
         if self.busy {
-            // 剩下的就是真·输入：回合进行中一律挡回去（唯一的停止入口仍是 `Esc`）。
-            self.toast("回合进行中（按 Esc 停止）", false);
+            // 剩下的就是真·输入：回合进行中发不出去 —— **不吞**：文本还回输入框，
+            // 回合结束后回车就能发（唯一的停止入口仍是 `Esc`）。
+            self.input.set_text(&text);
+            self.toast("回合进行中（按 Esc 停止；这句已留在输入框）", false);
             return;
         }
         // `!!cmd` 先判：让出终端跑（交互式命令的唯一出路）。`!cmd` 仍是捕获输出那把。
@@ -1350,21 +1373,20 @@ impl App {
         self.start_turn(Some(text));
     }
 
-    /// **在某个 agent 的 tab 里回车**：给那个 agent 递一句话（`agent` = 它的全名）。
+    /// **给某个 agent 递一句话**：`/send <id> <text>` 与“在它的 tab 里回车”共这一条。
     ///
+    /// `agent` 是 tab key（全名），`id` 取最后一段（`send_to` 认名字）。
     /// 语义与 `task send` 完全一致（同一个 `send_to`）：池子/账本里的 agent 做存活检查，
-    /// 其余别名（`lead` / 兄弟 / 会话 id / 路径）只投递。区别只是这里的 id 已由 tab 给定。
+    /// 其余别名（`lead` / 兄弟 / 会话 id / 路径）只投递；**人**发的所以已结束的会重启
+    ///（`resume = true`，走 `task::spawn` 同一套口径）。
+    ///
+    /// `announce` = 这是 `/send` 发的：消息流里留一行 `send <MSG> -> <id>`（命令行看不见队列，
+    /// 得有个回执）；tab 里回车不用（那行已经画在面板区的出站队列里）。
     ///
     /// 投出去的这句话**不马上画进正文区**（那会等它真读到又出现一次）——它先进 `App.outbox`
     /// 的出站队列，画在**面板区**（`› ` + 与用户消息同样的样式）；它读到（轨迹里出现同文本的
     /// user 消息）就从队列里摸掉。
-    fn send_to_tab(&mut self, agent: &str, text: &str) {
-        self.send_to_tab_from(agent, text, false);
-    }
-
-    /// `announce` = 这是 `/send` 发的：消息流里留一行 `send <MSG> -> <id>`（命令行看不见队列，
-    /// 得有个回执）；tab 里回车不用（那行已经画在面板区的出站队列里）。
-    fn send_to_tab_from(&mut self, agent: &str, text: &str, announce: bool) {
+    fn send_to_tab(&mut self, agent: &str, text: &str, announce: bool) {
         // `send_to` 认名字（最后一段）；tab key 是全名（跨会话时不撞）
         let id = agent.rsplit('/').next().unwrap_or(agent).to_string();
         let id = id.as_str();
@@ -1376,15 +1398,19 @@ impl App {
             self.toast("没有会话目录，递不了话", false);
             return;
         };
-        let sessions = self.storage.sessions();
         let tasks: std::sync::Arc<crate::tools::task::Tasks> =
             self.task_state.get_or_init(Default::default);
-        // **人**发的：已结束的会重启（`/send`、tab 里回车都是人在键盘上敲的）
-        match crate::tools::task::send_ext(
+        // **人**发的：已结束的会重启（`/send`、tab 里回车都是人在键盘上敲的），
+        // 重启走正常的 `task::spawn`（角色定义 / 配置继承 / `mode` 跟 `task spawn` 同一套口径）
+        match crate::tools::task::send_to(
             id,
             text,
             &me,
-            Some(&sessions),
+            crate::tools::task::Host {
+                storage: &self.storage,
+                // TUI 拿不到父会话的 `Config` 引用（同 `spawn_task`）：子进程自己按环境解析
+                config: None,
+            },
             &tasks,
             &self.task_children,
             true,
@@ -1470,6 +1496,19 @@ impl App {
         let label = self.tabs.get(key).map(|v| v.label()).unwrap_or_default();
         self.status_extra
             .insert("ui:tab".to_string(), format!("[{label}]"));
+    }
+
+    /// 把一段内容显示在**面板区**（`/info` `/task` `/help` `/status` `/balance` 共用这一套）。
+    ///
+    /// `for_input` = **当时**输入框的文本：输入一变就收（`popovers.on_input`）——“看一眼就走”
+    /// 的信息就这个命，也是它跟“写进消息流”那条路的分界。
+    fn show_info(&mut self, body: Vec<(String, u8)>) {
+        self.popovers.show_info(popover::InfoState {
+            for_input: self.input.text().to_string(),
+            body,
+            is_tasks: false,
+            scroll: 0,
+        });
     }
 
     /// `/task` 的面板内容：**直接列账本**（代码渲染，不经模型）。
@@ -1638,7 +1677,7 @@ impl App {
             || self.cmd_session(name)
             || self.cmd_task(name, arg);
         if !handled {
-            self.push_notice(&format!("未知命令：/{name}（/help 看列表）"));
+            self.toast(format!("未知命令：/{name}（/help 看列表）"), false);
         }
     }
 
@@ -1646,10 +1685,18 @@ impl App {
     fn cmd_view(&mut self, name: &str, arg: &str) -> bool {
         match name {
             "help" => {
-                // 帮助走**面板**（不进消息流）：把输入框变成 `/`，面板就把所有命令连同说明列出来
-                // （↑/↓ 翻、Tab 补全、Esc 收起）；非 `/` 的那几个入口作为面板底部一行。
-                self.input.set_text("/");
-                self.help_panel = true;
+                // 帮助走**面板**（不进消息流）：命令表由 `COMMANDS` 生成（唯一事实来源），
+                // 末行是非 `/` 入口的脚注。
+                // ⚠ 不再把输入框改成 `/`：那会把用户正打的东西换掉（而且面板里不能滚）。
+                let width = self.width as usize;
+                let mut body: Vec<(String, u8)> = Vec::new();
+                for (cmd, desc) in commands::COMMANDS {
+                    let line = format!("{cmd} — {desc}");
+                    body.extend(wrap_line(&line, width, 1));
+                }
+                body.push((String::new(), 0));
+                body.extend(wrap_line(commands::HELP_FOOTER, width, 0));
+                self.show_info(body);
             }
             "cd" => self.change_dir(arg),
             "tab" => self.switch_tab(arg.trim()),
@@ -1729,10 +1776,10 @@ impl App {
         true
     }
 
-    /// 会话自身：报告 / 换窗口 / 清历史 / 落盘 / 余额。
+    /// 会话自身：报告 / 换窗口 / 落盘 / 余额。
     fn cmd_session(&mut self, name: &str) -> bool {
         match name {
-            "status" => self.with_session("状态", |s| s.usage_report()),
+            "status" => self.status_panel(),
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
                 self.pending = status::Pending::None;
@@ -1879,6 +1926,31 @@ impl App {
         // `@` 补全的索引与补全会话都是按旧 cwd 建的 → 作废，下次用会在新目录重建
         self.file_index = None;
         self.path_session = None;
+    }
+
+    /// `/status`：用量报告进**面板**（只读快照，不进消息流）。
+    ///
+    /// `usage_report()` 要 `&Session` —— 回合进行中锁被那一轮持着（`try_lock` 拿不到）
+    /// → 跟其它要锁的命令一样：忙时不可用（toast，不吐默）。
+    fn status_panel(&mut self) {
+        let text = match self.session.try_lock() {
+            Ok(guard) => Some(guard.usage_report()),
+            Err(_) => None,
+        };
+        match text {
+            Some(text) => {
+                // 样式：「XXX：」这种节标题用 2（accent），其余 0（faint）
+                let body: Vec<(String, u8)> = text
+                    .lines()
+                    .map(|l| {
+                        let style = u8::from(l.ends_with('：'));
+                        (l.to_string(), style * 2)
+                    })
+                    .collect();
+                self.show_info(body);
+            }
+            None => self.toast("回合进行中：/status 此刻不可用（先按 Esc 停）", false),
+        }
     }
 
     /// 回合进行中要读会话：锁被任务占着就提示，别卡住界面。
@@ -2489,7 +2561,7 @@ impl App {
             self.submit();
             return;
         }
-        self.send_to_tab_from(&refs[0].display(), text, true);
+        self.send_to_tab(&refs[0].display(), text, true);
     }
 
     /// 请求停止本回合（`Esc` 触发——这是唯一的停止入口）。
@@ -2974,15 +3046,23 @@ impl App {
             let llm = session.lock().await.llm.clone();
             let result = llm.fetch_balance().await;
             if report {
-                let text = match &result {
-                    Ok(balance) => match status::balance_text(balance) {
-                        // 第一行给一行摘要，明细在下面
-                        Some(one) => format!("余额：{one}\n{}", status::balance_detail(balance)),
-                        None => format!("余额：\n{}", status::balance_detail(balance)),
-                    },
-                    Err(e) => format!("余额查询失败：{e}"),
+                // 结果进**面板区**（与 `/info` `/status` 同一套）：不进消息流，输入一变就收。
+                // 样式：摘要 2（accent）/ 明细 0 / 失败 3（warn）
+                let body: Vec<(String, u8)> = match &result {
+                    Ok(balance) => {
+                        let mut v: Vec<(String, u8)> = Vec::new();
+                        match status::balance_text(balance) {
+                            Some(one) => v.push((format!("余额：{one}"), 2)),
+                            None => v.push(("余额：".to_string(), 2)),
+                        }
+                        for line in status::balance_detail(balance).lines() {
+                            v.push((line.to_string(), 0));
+                        }
+                        v
+                    }
+                    Err(e) => vec![(format!("余额查询失败：{e}"), 3)],
                 };
-                let _ = tx.send(UiEvent::Notice(text));
+                let _ = tx.send(UiEvent::Info(body));
             }
             // 余额本身交给状态栏（右下角）
             let _ = tx.send(UiEvent::Balance(result));
@@ -3262,19 +3342,9 @@ impl App {
         }
     }
 
-    /// 面板的**补充行**：`/help` 脚注 / 出站队列 / 文件补全的降级说明（优先级依次降低，
-    /// 所以后两条只在面板还空着时才顶上去）。
+    /// 面板的**补充行**：出站队列 / 文件补全的降级说明（优先级依次降低，
+    /// 所以后一条只在面板还空着时才顶上去）。
     fn popover_fill(&mut self, panel: &mut Vec<ratatui::text::Line<'static>>) {
-        // `/help` 的脚注：非 `/` 的入口（`@path` / `!cmd` / `!!cmd` / Esc / Ctrl+G）
-        if self.help_panel && !self.popovers.asking() && !self.palette_hidden && !panel.is_empty() {
-            panel.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                commands::HELP_FOOTER,
-                self.palette.style_faint(),
-            )));
-        }
-        if !self.input.text().starts_with('/') {
-            self.help_panel = false; // 输入框里没有 `/` 了 → 帮助面板的脚注该收
-        }
         // **出站队列**（agent tab 里递出去、还没被它读到的话）：面板空着时占这块。
         // 优先级最低 —— 对话补全 / `@` 文件 / `/task` 面板 / 对话框都比它紧急。
         if panel.is_empty()
@@ -4458,7 +4528,8 @@ mod tests {
                 .all(|c| !matches!(c, Cell::User(_))),
             "半截命令不应作为消息发出去"
         );
-        assert!(matches!(app.transcript.cells.last(), Some(Cell::Notice(_))));
+        // 补全成 `/status` 并立刻跑了（只读快照 → 面板，不进消息流）
+        assert!(!app.popovers.is_empty(), "补全后的 /status 该出面板");
     }
 
     // ---------------------------------------------------------- `@` 文件路径补全
@@ -6427,7 +6498,7 @@ mod tests {
         assert!(toast.text.contains("Esc"), "{}", toast.text);
     }
 
-    /// `/help` 走**面板**而不是消息流：输入框变成 `/`（面板列全部命令），底下一行非 `/` 的入口。
+    /// `/help` 走**面板**而不是消息流，而且**不再篡改输入框**（原先把输入改成 `/`）。
     #[test]
     fn help_opens_the_panel_instead_of_writing_a_message() {
         let (mut app, _rx) = app_with_rx();
@@ -6440,13 +6511,57 @@ mod tests {
                 .any(|c| matches!(c, Cell::Notice(_))),
             "帮助不该再进消息流"
         );
-        assert_eq!(
-            app.input.text(),
-            "/",
-            "输入框变成 `/`，面板自然列出全部命令"
+        assert_eq!(app.input.text(), "", "输入框不被改写（只清空已提交的那句）");
+        assert!(!app.popovers.is_empty(), "帮助要在面板里摆出来");
+        // 面板里确实有命令表与非 `/` 入口脚注
+        let text = popover_text(&mut app);
+        assert!(text.contains("/help"), "{text}");
+        assert!(text.contains("@path"), "脚注也在：{text}");
+    }
+
+    /// `/status` 进面板（不进消息流）；`/balance` 拿不到锁时也算忙时不可用。
+    #[test]
+    fn status_shows_in_the_panel_not_the_stream() {
+        let mut app = test_app();
+        app.command("status");
+        assert!(
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::Notice(_))),
+            "`/status` 不该再进消息流"
         );
-        assert!(app.help_panel, "底部的非 `/` 入口脚注要挂上");
-        assert!(app.palette_visible());
+        let text = popover_text(&mut app);
+        assert!(!text.is_empty(), "该有面板内容");
+        assert!(text.contains("上下文") || text.contains("用量"), "{text}");
+    }
+
+    /// 像命令的未知词 → toast（不当成普通文本发给模型）；但贴进来的绝对路径还是文本。
+    #[tokio::test]
+    async fn unknown_command_gets_a_toast_but_paths_stay_text() {
+        let (mut app, _rx) = app_with_rx();
+        app.input.set_text("/frobnicate");
+        app.submit();
+        let toast = app.toast.as_ref().expect("未知命令该有 toast");
+        assert!(
+            toast.text.contains("未知命令") && toast.text.contains("/frobnicate"),
+            "{}",
+            toast.text
+        );
+        assert!(!app.busy, "未知命令不该开回合");
+        assert!(
+            !app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c, Cell::User(_))),
+            "未知命令不该当提问发出去"
+        );
+
+        // 贴进来的绝对路径：形状不像命令 → 照旧当普通文本发（保护粘贴路径）
+        let (mut app, _rx) = app_with_rx();
+        app.input.set_text("/home/ma-user/work/x.py 看看这个");
+        app.submit();
+        assert!(app.busy, "路径开头的还是普通提问");
     }
 
     /// Esc 停下时**不发 toast、不进消息流**：状态栏已经是 `Stopping`，收尾还有一条「已停止」。
