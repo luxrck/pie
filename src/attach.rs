@@ -88,7 +88,11 @@ pub(crate) fn resolve(
             if id.trim().is_empty() {
                 return Err("Attach::Id 需要非空的会话名字".to_string());
             }
-            if id.contains('/') || id.contains('\\') || Path::new(id).is_absolute() {
+            if matches!(id.as_str(), "." | "..")
+                || id.contains('/')
+                || id.contains('\\')
+                || Path::new(id).is_absolute()
+            {
                 return Err(format!(
                     "Attach::Id 只接受纯名字（{id:?} 看起来像路径）：要按路径打开请用 Attach::Dir"
                 ));

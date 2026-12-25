@@ -273,7 +273,7 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
     if let Some((state, mode, dir)) = live {
         if mode == "resident" {
             let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
-            return Ok(wait_next_reply(id, &dir, deadline, secs).await);
+            return Ok(wait_next_reply(id, &dir, deadline, secs, Some(&state)).await);
         }
         let deadline = deadline_of(secs, 0);
         loop {
@@ -303,11 +303,11 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
             )));
         }
         let deadline = deadline_of(secs, RESIDENT_WAIT_SECS);
-        return Ok(wait_next_reply(id, &f.session_dir, deadline, secs).await);
+        return Ok(wait_next_reply(id, &f.session_dir, deadline, secs, None).await);
     }
     let deadline = deadline_of(secs, 0);
     loop {
-        if f.idle {
+        if f.alive() && idle_marker(&f.session_dir) {
             return Ok(cancelled_idle(id));
         }
         if !f.alive() {
@@ -466,7 +466,9 @@ pub(crate) fn signal(
 ) -> Result<String, String> {
     let live = {
         let map = tasks.map.lock_ok();
-        map.get(id).map(|h| (h.pid, h.session_dir.clone()))
+        map.get(id)
+            .filter(|h| !h.state.lock_ok().finished())
+            .map(|h| (h.pid, h.session_dir.clone()))
     };
     let (pid, dir, inline) = match live {
         Some((pid, dir)) => (pid, dir, false),
@@ -531,14 +533,23 @@ pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutp
 /// 算 deadline：`secs == 0` = “没给”→ 用 `default`（`default == 0` 则真不限时）。
 pub(crate) fn deadline_of(secs: u64, default: u64) -> Option<Instant> {
     let secs = if secs == 0 { default } else { secs };
-    (secs > 0).then(|| Instant::now() + Duration::from_secs(secs))
+    if secs == 0 {
+        return None;
+    }
+    Instant::now().checked_add(Duration::from_secs(secs))
 }
 
 /// **常驻 agent 的 `wait`**：等它产出一条**新的** assistant（= 答了一轮）。
 ///
 /// 基线是调用那一刻轨迹里最后一条 assistant —— 所以 `task send` 后 `wait` 拿到的就是
 /// 它对这一句的回复；没新回复就等到超时（报“现在 idle”）。
-async fn wait_next_reply(id: &str, dir: &Path, deadline: Option<Instant>, secs: u64) -> ToolOutput {
+async fn wait_next_reply(
+    id: &str,
+    dir: &Path,
+    deadline: Option<Instant>,
+    secs: u64,
+    state: Option<&std::sync::Mutex<State>>,
+) -> ToolOutput {
     let baseline = last_assistant(dir).map(|(eid, _, _)| eid);
     let secs = secs.max(1);
     loop {
@@ -551,7 +562,12 @@ async fn wait_next_reply(id: &str, dir: &Path, deadline: Option<Instant>, secs: 
             ));
         }
         // 进程没了 → 先说清楚，别让人以为它还会答（判活只看租约，不看 pid）
-        if !alive(dir) {
+        if let Some(state) = state {
+            let current = state.lock_ok();
+            if current.finished() {
+                return render(id, &current);
+            }
+        } else if !alive(dir) {
             return ToolOutput::failure(format!(
                 "{id} 是常驻 agent，但它的进程已经不在了（看 `task info id={id}` 拿最后的轨迹）"
             ));
@@ -631,16 +647,21 @@ fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> Too
 ///
 /// 多目标见 [`cancel_many`]。
 fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    let schedule = tasks.schedule.lock_ok();
     let live = {
         let map = tasks.map.lock_ok();
         map.get(id)
             .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
     if let Some((pid, state, ended)) = live {
+        if state.lock_ok().finished() {
+            return Ok(ToolOutput::text(format!("{id} 已经结束")));
+        }
         // **还在排队：pid 是 0**。`killpg(0, …)` 杀的是“我所在的进程组” —— 会把自己带走。
         if pid == 0 {
             *state.lock_ok() = State::Cancelled;
             *ended.lock_ok() = Some(Instant::now());
+            drop(schedule);
             pump(tasks, children);
             return Ok(ToolOutput::text(format!(
                 "{id} 已出队（它还没起，没花过 token）"
@@ -657,6 +678,11 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
     // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比"没杀成"糟得多。
+    if f.inline {
+        return Ok(ToolOutput::failure(format!(
+            "{id} 是进程内子 agent，不能向宿主发送信号"
+        )));
+    }
     if !f.alive() {
         return Ok(ToolOutput::text(format!(
             "{id} 已经结束了（.running 没人持锁）：没有可杀的进程"
@@ -680,22 +706,28 @@ pub(crate) fn cancel_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -
 ///
 /// 与 [`cancel_one`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
 fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+    let schedule = tasks.schedule.lock_ok();
     let live = {
         let map = tasks.map.lock_ok();
         map.get(id)
             .map(|h| (h.pid, Arc::clone(&h.state), Arc::clone(&h.ended)))
     };
     if let Some((pid, state, ended)) = live {
+        if state.lock_ok().finished() {
+            return Ok(ToolOutput::text(format!("{id} 已经结束")));
+        }
         if pid == 0 {
             *state.lock_ok() = State::Cancelled;
             *ended.lock_ok() = Some(Instant::now());
             tasks.map.lock_ok().remove(id);
+            drop(schedule);
             pump(tasks, children);
             return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
         crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
         *state.lock_ok() = State::Cancelled;
         *ended.lock_ok() = Some(Instant::now());
+        drop(schedule);
         pump(tasks, children);
         return Ok(ToolOutput::text(format!(
             "{id} 已结束（SIGKILL，pid {pid}）"
@@ -705,6 +737,11 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
     };
     // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比“没杀成”糟得多。
+    if f.inline {
+        return Ok(ToolOutput::failure(format!(
+            "{id} 是进程内子 agent，不能向宿主发送信号"
+        )));
+    }
     if !f.alive() {
         return Ok(ToolOutput::text(format!(
             "{id} 已经结束了（没有可杀的进程）"

@@ -29,8 +29,6 @@ pub(crate) struct Found {
     pub(crate) parent: Option<String>,
     /// 跑完的那一刻（`session.jsonl` 的 mtime；`None` = 还在跑 / 文件没了）。
     pub(crate) ended_ms: Option<u64>,
-    /// **被 cancel 之后在等消息**（`.idle` 标记存在）。这时它活着、但这一轮已经作废。
-    pub(crate) idle: bool,
     /// 角色类型（`.pie/agents/<类型>.md`）：重启时还原同一个人
     pub(crate) agent: Option<String>,
     /// 它当时用的工具集（重启沿用）
@@ -44,13 +42,7 @@ pub(crate) struct Found {
 impl Found {
     /// 树上扫出来的节点 → 一条从磁盘恢复的 task。
     fn of(node: crate::tree::Node) -> Found {
-        let crate::tree::Node {
-            name,
-            dir,
-            rt,
-            idle,
-            ..
-        } = node;
+        let crate::tree::Node { name, dir, rt, .. } = node;
         Found {
             ended_ms: mtime_ms(&dir.join(crate::entry::FILE)),
             name,
@@ -60,7 +52,6 @@ impl Found {
             mode: rt.mode,
             what: rt.what,
             parent: rt.parent,
-            idle,
             agent: rt.agent,
             tools: rt.tools,
             inline: rt.inline,

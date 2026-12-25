@@ -639,7 +639,9 @@ async fn spawn_passes_the_prompt_as_a_positional_arg() {
     // 假 pie：把 argv 写成文件（stdout 是 `--mode json` 的通道，不能混）。
     let (pie, argv_file) = fake_pie_argv(&dir);
     let c = ctx(&dir);
-    spawn_task(&pie, "argv").call(c.clone()).await.unwrap();
+    let mut task = spawn_task(&pie, "argv");
+    task.text = Some("--help".into());
+    task.call(c.clone()).await.unwrap();
 
     for _ in 0..200 {
         if argv_file.exists() {
@@ -650,7 +652,7 @@ async fn spawn_passes_the_prompt_as_a_positional_arg() {
     let argv = std::fs::read_to_string(&argv_file).unwrap_or_default();
     assert!(!argv.lines().any(|l| l == "-p"), "不该有 `-p`：{argv}");
     assert!(
-        argv.lines().any(|l| l == "干活"),
+        argv.ends_with("--\n--help\n"),
         "prompt 该是位置参数：{argv}"
     );
     assert!(argv.lines().any(|l| l == "-s"), "该有 `-s <目录>`：{argv}");
@@ -2067,4 +2069,78 @@ async fn send_reaches_every_target() {
     assert!(out.body.content.contains("找不到"), "{}", out.body.content);
     let raw = std::fs::read_to_string(children.join("a").join("inbox.jsonl")).unwrap();
     assert!(raw.contains("第二句"), "{raw}");
+}
+
+#[tokio::test]
+async fn task_drains_large_stderr_while_stdout_is_still_open() {
+    let dir = tmp("drain-both");
+    let pie = fake_pie(
+        &dir,
+        r#"dd if=/dev/zero bs=65536 count=32 >&2 || exit 1
+echo '{"answer":"drained"}'"#,
+    );
+    let c = ctx(&dir);
+    spawn_task(&pie, "noisy").call(c.clone()).await.unwrap();
+    let mut wait = base_task(Action::Wait);
+    wait.ids = vec!["noisy".into()];
+    wait.timeout_seconds = Some(5);
+    let out = wait.call(c).await.unwrap();
+    assert!(out.body.content.contains("drained"), "{}", out.body.content);
+}
+
+#[test]
+fn task_names_are_single_directory_components() {
+    for name in ["", ".", "..", "a/b", "a\\b", " name"] {
+        assert!(reserve_name(Some(name), "x", None, &Tasks::default()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn task_stop_rejects_inline_workers() {
+    let dir = tmp("stop-inline");
+    let child = dir.join("children/sdk");
+    std::fs::create_dir_all(&child).unwrap();
+    let lease = std::fs::File::create(child.join(".running")).unwrap();
+    lease.lock().unwrap();
+    let runtime =
+        serde_json::json!({"type":"custom","custom_type":"runtime","data":{"pid":0,"inline":true}});
+    std::fs::write(child.join(crate::entry::FILE), runtime.to_string()).unwrap();
+    for action in [Action::Cancel, Action::Exit] {
+        let mut task = base_task(action);
+        task.ids = vec!["sdk".into()];
+        let out = task.call(ctx(&dir)).await.unwrap();
+        assert_eq!(out.status, Status::Failed, "{}", out.body.content);
+        assert!(out.body.content.contains("进程内"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_spawn_cannot_overbook_one_slot() {
+    let dir = tmp("parallel-schedule");
+    let exe = fake_pie(&dir, "sleep 3");
+    let c = ctx(&dir);
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut jobs = Vec::new();
+    for n in 0..8 {
+        let mut task = spawn_task(&exe, &format!("w{n}"));
+        task._max_workers = Some(1);
+        let c = c.clone();
+        let start = start.clone();
+        jobs.push(tokio::spawn(async move {
+            start.wait().await;
+            task.call(c).await.unwrap()
+        }));
+    }
+    let mut running = 0;
+    for job in jobs {
+        let out = job.await.unwrap();
+        assert_eq!(out.status, Status::Success);
+        running += usize::from(out.body.content.contains(" started"));
+    }
+    assert_eq!(running, 1);
+    let tasks = c.state.get_or_init(Tasks::default);
+    assert_eq!(tasks.queued_count(), 7);
+    let mut stop = base_task(Action::Exit);
+    stop.ids = (0..8).map(|i| format!("w{i}")).collect();
+    stop.call(c).await.unwrap();
 }

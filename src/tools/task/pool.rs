@@ -83,9 +83,8 @@ pub(crate) struct Tasks {
     pub(crate) order: AtomicU64,
     /// 池子上限；0 = 还没定（用 [`DEFAULT_MAX_WORKERS`]）。
     pub(crate) max: AtomicUsize,
-    /// **正在起**的条数（`spawn` 到 `insert` 之间那一小段）：算槽位时必须算上，
-    /// 否则两次并发 `pump` 会各自看到“还有位置”，一起超卖。
-    pub(crate) starting: AtomicU64,
+    /// 串行化选名、占槽、启动和取消。持锁时可以拿 map；反向不行。
+    pub(crate) schedule: Mutex<()>,
 }
 
 impl Tasks {
@@ -102,21 +101,16 @@ impl Tasks {
             n => n,
         }
     }
-    /// 占着槽位的条数 = **在跑**的句柄 + 正在起的。
-    ///
-    /// ⚠ 排队的不算：它们没占任何资源；若算进去，`pump` 就会得出“已经满了”，
-    /// 队列永远动不了（踩过一次：w1 取消后 w2 一直坐着）。
+    /// 只数已启动且未结束的句柄。调度期间没有第二个启动者。
     pub(crate) fn busy(&self) -> usize {
-        let live = {
-            let map = self.map.lock_ok();
-            map.values()
-                .filter(|h| {
-                    let s = h.state.lock_ok();
-                    !s.finished() && !s.queued()
-                })
-                .count()
-        };
-        live + self.starting.load(Ordering::Relaxed) as usize
+        self.map
+            .lock_ok()
+            .values()
+            .filter(|h| {
+                let state = h.state.lock_ok();
+                !state.finished() && !state.queued()
+            })
+            .count()
     }
     pub(crate) fn queued_count(&self) -> usize {
         let map = self.map.lock_ok();
@@ -154,6 +148,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     if mode != "once" && mode != "resident" {
         return Err(format!("mode 只能是 once / resident（收到 {mode:?}）"));
     }
+    let schedule = tasks.schedule.lock_ok();
     let name = reserve_name(
         spawn.name.as_deref(),
         &spawn.text,
@@ -161,57 +156,49 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
         tasks,
     )?;
     let max = tasks.max(spawn.max_workers);
-    if tasks.busy() < max {
-        // **先占位再起**：工具是并发执行的（`parallel_tools` 默认开），同一批里两条 `spawn`
-        // 会同时读到“还有位置”，两个都起就超卖了。`starting` 就是这个窗口里的占位，
-        // 包含下面所有提前返回的路径 —— 漏一处就会“槽位永久占着”，队列再也不动。
-        tasks.starting.fetch_add(1, Ordering::Relaxed);
-        let started = (|| {
-            let dir = children.join(&name);
-            if alive(&dir) {
-                return Err(format!(
-                    "{} 已经有一个活着的进程（.running 被持有）：换个 name",
-                    dir.display()
-                ));
-            }
-            // 同名 = **同一个 agent**：不归档、不新建目录，直接接着那份历史跑（`-s <dir>` 会载入它）。
-            // 名字是身份（像文件名一样），想要新的就换个名字。
-            let state = Arc::new(Mutex::new(State::Queued));
-            let ended = Arc::new(Mutex::new(None));
-            let pid = launch(
-                &name,
-                &dir,
-                &spawn,
-                Arc::clone(&state),
-                Arc::clone(&ended),
-                tasks,
-                children,
-            )?;
-            tasks.map.lock_ok().insert(
-                name.clone(),
-                Handle {
-                    id: name.clone(),
-                    session_dir: dir.clone(),
-                    pid,
-                    started: Instant::now(),
-                    order: tasks.next_order(),
-                    pending: None,
-                    mode: spawn.mode.clone(),
-                    what: spawn.text.clone(),
-                    ended,
-                    state,
-                },
-            );
-            // 同名的旧会话（已结束）会被**接着用**：明确告它一句，免得以为开了新的
-            let reused = dir.join(crate::entry::FILE).exists();
-            let mut message = started_message(&name, pid, &spawn.mode, &dir, tasks);
-            if reused {
-                message.push_str("\n（同名 = 同一个 agent：接着它原来的历史跑）");
-            }
-            Ok(message)
-        })();
-        tasks.starting.fetch_sub(1, Ordering::Relaxed);
-        return started;
+    if tasks.busy() < max && tasks.queued_count() == 0 {
+        let dir = children.join(&name);
+        if alive(&dir) {
+            return Err(format!(
+                "{} 已经有一个活着的进程（.running 被持有）：换个 name",
+                dir.display()
+            ));
+        }
+        // 同名 = **同一个 agent**：不归档、不新建目录，直接接着那份历史跑（`-s <dir>` 会载入它）。
+        // 名字是身份（像文件名一样），想要新的就换个名字。
+        let reused = dir.join(crate::entry::FILE).exists();
+        let state = Arc::new(Mutex::new(State::Queued));
+        let ended = Arc::new(Mutex::new(None));
+        let pid = launch(
+            &name,
+            &dir,
+            &spawn,
+            Arc::clone(&state),
+            Arc::clone(&ended),
+            tasks,
+            children,
+        )?;
+        tasks.map.lock_ok().insert(
+            name.clone(),
+            Handle {
+                id: name.clone(),
+                session_dir: dir.clone(),
+                pid,
+                started: Instant::now(),
+                order: tasks.next_order(),
+                pending: None,
+                mode: spawn.mode.clone(),
+                what: spawn.text.clone(),
+                ended,
+                state,
+            },
+        );
+        // 同名的旧会话（已结束）会被**接着用**：明确告它一句，免得以为开了新的
+        let mut message = started_message(&name, pid, &spawn.mode, &dir, tasks);
+        if reused {
+            message.push_str("\n（同名 = 同一个 agent：接着它原来的历史跑）");
+        }
+        return Ok(message);
     }
     // 满了 → 排队。**不建目录、不花钱**：写进账本会留下半个 runtime 记录，列表就开始骗人。
     let id = name;
@@ -235,6 +222,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
             },
         );
     }
+    drop(schedule);
     // 排完**再 pump 一次**：`busy()` 与插入之间可能刚好有人跑完（那一轮 pump 还没看到我），
     // 不补这一下，这条会一直坐着等下一个事件。
     pump(tasks, children);
@@ -270,6 +258,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
 
 /// 有空槽就按**入队顺序**起下一条。三个地方调：一条跑完（watcher）、`cancel` 完、`spawn` 之后。
 pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
+    let _schedule = tasks.schedule.lock_ok();
     loop {
         if tasks.busy() >= tasks.max(None) {
             return;
@@ -285,9 +274,7 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
         let Some(id) = next else {
             return;
         };
-        tasks.starting.fetch_add(1, Ordering::Relaxed);
         let got = start_queued(&id, tasks, children);
-        tasks.starting.fetch_sub(1, Ordering::Relaxed);
         if let Err(e) = got {
             // 起不来就标失败：留在队列里会无限重试，而且看着像“马上就起”
             let map = tasks.map.lock_ok();
@@ -316,6 +303,9 @@ fn start_queued(id: &str, tasks: &Arc<Tasks>, children: &Path) -> Result<(), Str
             Arc::clone(&h.ended),
         )
     };
+    if alive(&dir) {
+        return Err(format!("{} 已经有一个活着的进程", dir.display()));
+    }
     let pid = launch(id, &dir, &spec, state, ended, tasks, children)?;
     let mut map = tasks.map.lock_ok();
     if let Some(h) = map.get_mut(id) {

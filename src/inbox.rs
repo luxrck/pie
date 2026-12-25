@@ -277,10 +277,7 @@ pub fn route(dir: &std::path::Path, inbox: Inbox) {
 pub fn unroute(dir: &std::path::Path, inbox: &Inbox, moved_to: Option<&std::path::Path>) {
     let mut table = routes();
     let key = normalize(dir);
-    if table
-        .get(&key)
-        .is_some_and(|old| Arc::ptr_eq(&old.inner, &inbox.inner))
-    {
+    if table.get(&key).is_some_and(|old| old.same_as(inbox)) {
         table.remove(&key);
     }
     if let Some(target) = moved_to {

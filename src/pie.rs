@@ -692,7 +692,14 @@ impl Pie {
             Name::Auto => auto_key(),
             Name::Id(id) => {
                 let key = crate::pie::sanitize_key(id);
-                if key.is_empty() || key.len() > 64 || key != id {
+                if key.is_empty()
+                    || key.len() > 64
+                    || key != id
+                    || matches!(id, "." | "..")
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
                     return Err(Error::Args(format!(
                         "子会话名字 {id:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
                     )));

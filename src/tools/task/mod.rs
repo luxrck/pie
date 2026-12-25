@@ -6,7 +6,7 @@
 //!
 //! | action | 干什么 |
 //! | --- | --- |
-//! | `spawn` | 起一个 `pie <prompt> -s <dir> --mode json` 子进程，**立刻返回 id**（不阻塞） |
+//! | `spawn` | 起一个 `pie -s <dir> --mode json -- <prompt>` 子进程，**立刻返回 id**（不阻塞） |
 //! | `list` | 手上所有 task：状态 / 耗时 / 来源 / 任务摘要（含排队数与池子上限） |
 //! | `info` | 读它的轨迹尾巴：最近调了什么工具、说了什么（**被动观测**，不打扰它） |
 //! | `send` | 往它的 `inbox.jsonl` 递一句话（下一个回合边界变成一条 user 消息）；`ids` 多个 = **每个都递一份** |
@@ -118,7 +118,7 @@ const DEFAULT_MAX_WORKERS: usize = 8;
 pub struct Task {
     /// 要做什么（见 [`Action`]；schema 里是**七个**值之一）
     pub action: Action,
-    /// `spawn`：子会话名（决定目录名，默认 `task-<序号>`）
+    /// `spawn`：子会话名（单个目录名，默认由角色和任务正文的哈希生成）
     #[serde(default)]
     pub name: Option<String>,
     /// `spawn`：工具集（`--tools` 同一套说明，如 `"read,edit,bash"`）

@@ -78,13 +78,12 @@ impl Cancel {
 
     /// 等到取消触发（已经取消了就立刻返回）。
     ///
-    /// ⚠️ `notify_waiters` 只唤醒**当时**正在等的人，所以这里必须先查一次标志位，
-    /// 否则「先 cancel 后 await」会永远等下去。
+    /// 先创建等待者再读标志，避免检查和订阅之间漏掉 notify_waiters。
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
+        let notified = self.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
         }
-        self.notify.notified().await;
     }
 }
 

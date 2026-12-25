@@ -316,3 +316,28 @@ fn exec_is_a_tool_not_a_subcommand() {
     );
     assert!(!sandbox.sessions().exists(), "不该建出会话（更不该发请求）");
 }
+
+#[test]
+fn resident_without_a_prompt_waits_for_mail() {
+    let sandbox = Sandbox::new("empty-resident");
+    let mut child = sandbox
+        .pie(&["--resident", "-s", "resident"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let path = sandbox.session_file("resident");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.is_file() && std::time::Instant::now() < until {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(path.is_file() && running);
+    assert!(!read(&path).contains(r#""role":"user""#));
+}

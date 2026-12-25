@@ -219,7 +219,11 @@ fn main() {
 ///
 /// 两个 `init_*` 共用这一条判据：TUI 形态下 stderr 是画布，库/CLI 都不能往里写字节。
 fn is_tui(cli: &Cli) -> bool {
-    cli.task.is_empty() && cli.command.is_none() && !cli.models && std::io::stdin().is_terminal()
+    cli.task.iter().all(|s| s.trim().is_empty())
+        && cli.command.is_none()
+        && !cli.models
+        && !cli.resident
+        && std::io::stdin().is_terminal()
 }
 
 /// CLI 的**叙事出口**：把库递出来的 `Notice`（进度 / 流式 / 重试）画到 stderr。
@@ -488,7 +492,7 @@ async fn run(cli: Cli) -> i32 {
     let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
     let registry = tools_from_spec(cli.tools.as_deref(), registry);
 
-    let interactive = task.trim().is_empty() && std::io::stdin().is_terminal();
+    let interactive = is_tui(&cli);
     if task.trim().is_empty() && !interactive && !session_mode {
         // 非 TTY 且没给任务：一行到 stderr + 退出码 2，别污染 stdout 管道
         eprintln!(
@@ -584,7 +588,7 @@ async fn run(cli: Cli) -> i32 {
                 cancel_handle.cancel();
             }
         });
-        if task.trim().is_empty() {
+        if !cli.resident && task.trim().is_empty() {
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
             eprintln!(
                 "[session] {}（{}）",
@@ -603,12 +607,13 @@ async fn run(cli: Cli) -> i32 {
             };
         }
         // 事件出口：只订两类（`print_event` 只写 stdout，不阻塞回合）
+        let output_mode = if cli.resident { Mode::Json } else { mode };
         let _deltas = session.on("content_delta", move |ev| {
-            print_event(ev, mode);
+            print_event(ev, output_mode);
             Ok(())
         });
         let _answers = session.on("answer", move |ev| {
-            print_event(ev, mode);
+            print_event(ev, output_mode);
             Ok(())
         });
         // 一轮：跑 `input`（空串跳过 —— 常驻模式可能只建会话等消息）
@@ -654,7 +659,9 @@ async fn run(cli: Cli) -> i32 {
                     }
                 }
             }
-            if !cli.resident {
+            // 取消信号只属于刚结束的回合。等信时保留它会让 next_inbox 一直立即返回。
+            session.cancel_handle().reset();
+            if !cli.resident && !input.trim().is_empty() {
                 if !cancelled {
                     return 0;
                 }
@@ -1270,7 +1277,9 @@ fn open_session(
         ));
     }
     // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Session::open` 里（它会先查撞车）。
-    let session = Session::open(path, config, llm, registry)?;
+    // TUI 的 /cd 会改变进程 cwd，日志和租约必须始终指向打开时的目录。
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let session = Session::open(&path, config, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
     if session.journal.header.parent.is_some() {

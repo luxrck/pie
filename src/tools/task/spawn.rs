@@ -191,6 +191,15 @@ pub(crate) fn reserve_name(
     };
     // 同名不能有两条**没结束的**（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的 task 上；
     // 排队的也一样，它的参数还在句柄里）；**已结束**的可以复用（重跑一个失败/结束的是常见用法）。
+    if name.trim() != name
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!("task name 必须是单个非空目录名：{name:?}"));
+    }
     if tasks.taken(&name) {
         return Err(format!(
             "已经有个叫 {name} 的 task 在跑（或还在排队）：换个 name，或者先 wait / cancel 它"
@@ -259,10 +268,7 @@ pub(crate) fn launch(
 
     let mode = spec.mode.as_str();
     let mut cmd = tokio::process::Command::new(&exe);
-    cmd
-        // 任务描述是**位置参数**（`pie [OPTIONS] [TASK]...`）—— **没有** `-p`。
-        .arg(&spec.text)
-        .arg("-s")
+    cmd.arg("-s")
         .arg(dir)
         .arg("--mode")
         .arg("json")
@@ -313,6 +319,8 @@ pub(crate) fn launch(
         cmd.as_std_mut().process_group(0);
     }
 
+    // 任意任务正文（包括以 - 开头的列表）都作为一个位置参数。
+    cmd.arg("--").arg(&spec.text);
     let mut child = cmd.spawn().map_err(|e| {
         format!("起不了 subagent（{exe}）: {e}；`[tools.task] _pie` 可以指到 pie 的路径")
     })?;
@@ -329,9 +337,7 @@ pub(crate) fn launch(
     let children_for_watch = children.to_path_buf();
     // 后台读输出 + 等退出：不读会把管道的 64 KiB 写满，子进程直接卡死。
     tokio::spawn(async move {
-        let out = drain(stdout).await;
-        let err = drain(stderr).await;
-        let status = child.wait().await;
+        let (out, err, status) = tokio::join!(drain(stdout), drain(stderr), child.wait());
         // 先记结束时刻（耗时口径：`ended - started`），再改状态
         *ended_for_watch.lock_ok() = Some(Instant::now());
         {
@@ -396,6 +402,10 @@ pub(crate) async fn drain<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) ->
     let mut buf = Vec::new();
     // 上限：`--mode json` 只有一行，stderr 才可能啰嗦；1 MiB 足够且防爆内存。
     let _ = (&mut reader).take(1024 * 1024).read_to_end(&mut buf).await;
+    // 达到保留上限后继续排空管道，避免长活进程下一次输出收到 broken pipe。
+    if buf.len() == 1024 * 1024 {
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
