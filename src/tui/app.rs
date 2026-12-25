@@ -1082,11 +1082,15 @@ impl App {
         // 还有别的工具在跑 → 仍是 `Tool`（并行批里第一个回来时）；都跑完了 → 回到 `Waiting`
         // （等模型下一步响应）。不能一律设成 `Tool`：模型慢的时候状态栏会一直挂着
         // “Running tool…”，可工具早就结束了（这是「工具完了但右下角还在跑」的根因）。
-        let still_running = self
-            .transcript
-            .cells
-            .iter()
-            .any(|c| matches!(c, Cell::Tool { status: Status::Running, .. }));
+        let still_running = self.transcript.cells.iter().any(|c| {
+            matches!(
+                c,
+                Cell::Tool {
+                    status: Status::Running,
+                    ..
+                }
+            )
+        });
         if still_running {
             if !matches!(self.activity, Activity::Tool { .. }) {
                 self.activity = Activity::Tool {

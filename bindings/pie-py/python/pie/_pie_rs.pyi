@@ -434,8 +434,6 @@ class Session:
         """本会话的压缩事件流水（= Rust `Session::compaction_events`）。"""
         ...
     def save(self) -> None: ...
-    def reset(self) -> None:
-        """清历史（保留 system prompt 与记忆）。"""
 
     def push_user(self, text: str) -> None:
         """补一条 user 消息（= Rust `Session::push_user`），不触发请求。"""

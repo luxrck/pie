@@ -96,7 +96,7 @@ async with pie.Session.new(cfg, llm, tools) as s:
 
 print(s.messages[-1]["content"])     # 历史是 dict 列表（字段名 = JSONL 字段名）
 print(s.usage_report())              # /stat 那段文本
-s.compact("tools"); s.reset(); s.save()
+s.compact("tools"); s.save()
 
 # —— 取消 ——
 tok = pie.Cancel()
