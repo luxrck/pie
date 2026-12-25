@@ -16,7 +16,7 @@
 //! （主键压掉）；`_prov` 是普通字段，随行一起存 —— 不为它单独造一套元数据。
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -39,8 +39,6 @@ pub struct Ledger {
     rows: Vec<Value>,
     /// 主键 → `rows` 下标。
     index: HashMap<String, usize>,
-    /// 已经落盘的行数（只追加的游标）。
-    written: usize,
     /// 还没落盘的行（**原始追加顺序**：更新也要写一条新行，载入时后者胜出）。
     pending: Vec<Value>,
 }
@@ -55,18 +53,22 @@ impl Ledger {
             key,
             rows: Vec::new(),
             index: HashMap::new(),
-            written: 0,
             pending: Vec::new(),
         };
-        let Ok(text) = std::fs::read_to_string(&ledger.path) else {
-            return Ok(ledger); // 还没有文件
+        let read_err = |e| format!("读 {}: {e}", ledger.path.display());
+        let file = match std::fs::File::open(&ledger.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ledger),
+            Err(e) => return Err(read_err(e)),
         };
-        for (n, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
+        file.lock_shared().map_err(read_err)?;
+        // 逐行解码，崩溃留下的半个 UTF-8 字符只影响所在行。
+        for (n, line) in BufReader::new(file).split(b'\n').enumerate() {
+            let line = line.map_err(|e| format!("读 {}: {e}", ledger.path.display()))?;
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            // 容错：崩溃可能留下半截末行；单行坏只丢那一行，不让整份数据集打不开
-            let Ok(row) = serde_json::from_str::<Value>(line) else {
+            let Ok(row) = serde_json::from_slice::<Value>(&line) else {
                 crate::notice::warn(format!(
                     "{} 第 {} 行不是合法 JSON，已跳过",
                     ledger.path.display(),
@@ -74,12 +76,14 @@ impl Ledger {
                 ));
                 continue;
             };
-            ledger.apply(row);
+            if let Err(e) = ledger.apply(row) {
+                crate::notice::warn(format!(
+                    "{} 第 {} 行已跳过: {e}",
+                    ledger.path.display(),
+                    n + 1
+                ));
+            }
         }
-        ledger.written = ledger.rows.len();
-        // ⚠ 载入的那些行**不是**待落盘的：`apply` 会把每一行压进 `pending`，不清掉就会在
-        // 第一次 `flush` 时把整个文件重写一遍（重跑一次翻一倍）。
-        ledger.pending.clear();
         Ok(ledger)
     }
 
@@ -115,13 +119,8 @@ impl Ledger {
     /// 写一条（同主键 = 更新）。**不立刻落盘**——批量写完调 [`Ledger::flush`]；
     /// 也可以每写一条就 flush（代价是一次 `write_all` + `sync_data`，几 KB 级别可以忽略）。
     pub fn upsert(&mut self, row: Value) -> Result<Upsert, String> {
-        let key = self.key_of(&row)?;
-        let outcome = if self.index.contains_key(&key) {
-            Upsert::Updated
-        } else {
-            Upsert::Inserted
-        };
-        self.apply(row);
+        let outcome = self.apply(row.clone())?;
+        self.pending.push(row);
         Ok(outcome)
     }
 
@@ -137,10 +136,7 @@ impl Ledger {
 
     /// 只把**新的**那几行追加到文件（`sync_data`；崩溃最多丢最后半行）。
     pub fn flush(&mut self) -> Result<(), String> {
-        // 视图里的行序 ≠ 追加顺序（更新会覆盖原位置），所以按“上次 written 之后新增的行”写：
-        // 这里记录的是**原始追加序列**，见 `pendings`。
-        let pending: Vec<Value> = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
+        if self.pending.is_empty() {
             return Ok(());
         }
         if let Some(dir) = self.path.parent() {
@@ -148,19 +144,36 @@ impl Ledger {
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("打开 {}: {e}", self.path.display()))?;
-        for row in &pending {
-            let line = serde_json::to_string(row).map_err(|e| e.to_string())?;
-            let line = escape_line_breaks(&line);
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.write_all(b"\n"))
-                .map_err(|e| format!("写 {}: {e}", self.path.display()))?;
+        // 锁住整批追加，包括检查行尾和失败时截掉本批的残留。
+        let err = |e| format!("写 {}: {e}", self.path.display());
+        file.lock().map_err(err)?;
+        let start = file.metadata().map_err(err)?.len();
+        let append = (|| -> std::io::Result<()> {
+            if start > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                let mut last = [0];
+                file.read_exact(&mut last)?;
+                if last != *b"\n" {
+                    file.write_all(b"\n")?;
+                }
+            }
+            for row in &self.pending {
+                let line = escape_line_breaks(&serde_json::to_string(row)?);
+                writeln!(file, "{line}")?;
+            }
+            file.sync_data()
+        })();
+        if let Err(e) = append {
+            let cause = err(e);
+            file.set_len(start)
+                .map_err(|rollback| format!("{cause}，回滚失败: {rollback}"))?;
+            return Err(cause);
         }
-        file.sync_data()
-            .map_err(|e| format!("sync {}: {e}", self.path.display()))?;
-        self.written += pending.len();
+        self.pending.clear();
         Ok(())
     }
 
@@ -169,25 +182,22 @@ impl Ledger {
         match row.get(&self.key) {
             Some(Value::String(s)) => Ok(s.clone()),
             Some(Value::Number(n)) => Ok(n.to_string()),
-            Some(other) => Ok(other.to_string()),
+            Some(Value::Bool(b)) => Ok(b.to_string()),
+            Some(_) => Err(format!("主键 `{}` 必须是字符串、数字或布尔值", self.key)),
             None => Err(format!("这一行缺主键 `{}`：{row}", self.key)),
         }
     }
 
-    /// 写进视图 + 记进待落盘队列。
-    fn apply(&mut self, row: Value) {
-        let Ok(key) = self.key_of(&row) else {
-            crate::notice::warn(format!("跳过一个缺主键 `{}` 的行：{row}", self.key));
-            return;
-        };
-        match self.index.get(&key) {
-            Some(i) => self.rows[*i] = row.clone(),
-            None => {
-                self.index.insert(key, self.rows.len());
-                self.rows.push(row.clone());
-            }
+    fn apply(&mut self, row: Value) -> Result<Upsert, String> {
+        let key = self.key_of(&row)?;
+        if let Some(i) = self.index.get(&key) {
+            self.rows[*i] = row;
+            Ok(Upsert::Updated)
+        } else {
+            self.index.insert(key, self.rows.len());
+            self.rows.push(row);
+            Ok(Upsert::Inserted)
         }
-        self.pending.push(row);
     }
 }
 
@@ -295,6 +305,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_flush_can_be_retried() {
+        let path = tmp("retry");
+        let mut l = Ledger::open(&path, "id").unwrap();
+        l.upsert(json!({"id": "ok"})).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(Ledger::open(&path, "id").is_err());
+        assert!(l.flush().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        l.flush().unwrap();
+        assert_eq!(Ledger::open(&path, "id").unwrap().all(), l.all());
+    }
+
+    #[test]
+    fn append_after_unterminated_or_torn_line() {
+        let path = tmp("torn");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for prefix in [b"{\"id\":1}".as_slice(), b"{\"id\":1}\n{\"id\":\"\xe4"] {
+            std::fs::write(&path, prefix).unwrap();
+            let mut l = Ledger::open(&path, "id").unwrap();
+            assert!(l.get("1").is_some());
+            l.upsert(json!({"id": 2})).unwrap();
+            l.flush().unwrap();
+            assert_eq!(Ledger::open(&path, "id").unwrap().all(), l.all());
+        }
+    }
+
+    #[test]
+    fn concurrent_append_keeps_every_row() {
+        let path = tmp("concurrent");
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut l = Ledger::open(path, "id").unwrap();
+                    for n in 0..50 {
+                        l.upsert(json!({"id": worker * 50 + n})).unwrap();
+                    }
+                    l.flush().unwrap();
+                });
+            }
+        });
+        assert_eq!(Ledger::open(path, "id").unwrap().len(), 200);
+    }
+
+    #[test]
     fn provenance_is_injected_once() {
         let path = tmp("prov");
         let mut l = Ledger::open(&path, "id").unwrap();
@@ -326,6 +381,9 @@ mod tests {
         assert_eq!(l.len(), 2, "半截末行丢掉，其余照读");
 
         let mut l = l;
+        for id in [json!([]), json!({}), Value::Null] {
+            assert!(l.upsert(json!({"id": id})).is_err());
+        }
         assert!(l.upsert(json!({"t": 1})).is_err(), "缺主键要报错");
     }
 }

@@ -164,7 +164,12 @@ pub(crate) fn write_swap(path: &Path, body: &[u8]) -> std::io::Result<()> {
 ///
 /// 分出 `mode` 是因为存储层把图片副本这类用户数据强制成 `0o600`，而工具改源码要**保留**
 /// 原来的权限 —— 两种都走同一套「临时件 + rename」，不各写一份。
-fn write_tmp(path: &Path, body: &[u8], mode: Option<u32>, sync: bool) -> std::io::Result<()> {
+pub(crate) fn write_tmp(
+    path: &Path,
+    body: &[u8],
+    mode: Option<u32>,
+    sync: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
 
     let dir = match path.parent() {
@@ -173,35 +178,50 @@ fn write_tmp(path: &Path, body: &[u8], mode: Option<u32>, sync: bool) -> std::io
     };
     // pid 区分进程，序号区分同一进程里的并发写：撞名会让两份内容写进同一个临时件。
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{seq}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let want = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let want = mode.or_else(|| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o7777)
+        });
+        if want.is_some() {
+            options.mode(0o600);
+        }
+        want
+    };
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    // 独占创建，撞到遗留的临时件就换名，清理时也只删自己建的文件。
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".{}.tmp-{}-{seq}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
 
     let res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(body)?;
+        #[cfg(unix)]
+        if let Some(want) = want {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(want))?;
+        }
         if sync {
-            file.sync_all()?; // 吞了它 = 可能 rename 上去一个空文件
+            file.sync_all()?;
         }
         drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // 目标已存在 → 沿它的 mode（`0o7777` 之外的位对 set_permissions 没意义）
-            let want = mode.or_else(|| {
-                std::fs::metadata(path)
-                    .ok()
-                    .map(|m| m.permissions().mode() & 0o7777)
-            });
-            if let Some(want) = want {
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(want))?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
         rename_over(&tmp, path)
     })();
     if res.is_err() {

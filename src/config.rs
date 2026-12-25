@@ -1046,11 +1046,15 @@ impl Config {
             .config_file
             .clone()
             .unwrap_or_else(|| self.storage.resolve_config_file(None));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ConfigError::Io(parent.to_path_buf(), e.to_string()))?;
-        }
-        std::fs::write(&path, self.render())
+        // 原子替换时保留用户指向共享配置的符号链接。
+        let target = if path.is_symlink() {
+            path.canonicalize()
+                .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?
+        } else {
+            path.clone()
+        };
+        self.storage
+            .write_file(&target, self.render().as_bytes())
             .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
         Ok(path)
     }
@@ -2033,6 +2037,21 @@ lean = true
             ..Default::default()
         };
         config.save().expect("save");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let alias = dir.join("alias.toml");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            let mut via_link = config.clone();
+            via_link.config_file = Some(alias.clone());
+            via_link.save().unwrap();
+            assert!(alias.is_symlink());
+        }
 
         let back = Config::load(Some(&path)).expect("load");
         let tool = back

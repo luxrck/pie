@@ -232,13 +232,8 @@ fn pass_secret_file(
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
         return Ok(());
     };
-    std::fs::write(path, text).map_err(|e| format!("写不进 {}：{e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("写不进 {}：{e}", path.display()))?;
-    }
+    crate::storage::write_tmp(path, text.as_bytes(), Some(0o600), true)
+        .map_err(|e| format!("写不进 {}：{e}", path.display()))?;
     cmd.arg(flag).arg(path);
     Ok(())
 }
