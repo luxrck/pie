@@ -520,7 +520,7 @@ impl Pie {
             Slot::Empty => {
                 // 懒建：有计则按计建（`p.spawn` 的每条），否则现建一条暂存会话（视图）
                 let session = match self.inner.pending.clone() {
-                    Some(plan) => Self::build_child(&self.inner, &plan),
+                    Some(plan) => Self::build_child(&self.inner, &plan)?,
                     None => self.build_staging(),
                 };
                 *slot = Slot::Live(Box::new(session));
@@ -805,65 +805,66 @@ impl Pie {
         ))
     }
 
-    /// 算「子会话怎么建」——**不做任何 I/O**（eager 与懒建走同一份）。
+    /// 在同一次借用中取得父历史和持久化端点，避免中间插入新回合。
     fn fork_plan(&self, how: &OwnedInherit, key: &str) -> Result<ForkPlan> {
         let brief = match how {
             OwnedInherit::Brief(t) => Some(t.clone()),
             _ => None,
         };
-
-        // 上下文：只有 `Forked` 复制历史。
-        // 父**还没有会话** = 没历史可继承（空，不算错）；父正忙 → 明确报错（不静默退化成空历史）
-        let seeded = match how {
-            OwnedInherit::Forked => match self.try_history() {
-                Ok(h) => h,
-                Err(Error::NoConv) => Vec::new(),
-                Err(e) => return Err(e),
-            },
-            _ => Vec::new(),
-        };
-
-        // fork-delta：子会话**不复制**父的 entry，只记"我从父的哪个点长出来"。
-        // 前提是父真有落盘目录（临时父没文件可指 → 退化成内联复制）。
-        let fork_point = match how {
-            OwnedInherit::Forked if !seeded.is_empty() && self.session_dir().is_some() => self
-                .with_session(|s| s.journal.entries.last().map(|e| e.id().to_string()))
-                .flatten()
-                .map(|leaf| {
-                    (
-                        crate::entry::Fork {
-                            session: self.session_id().unwrap_or_default(),
-                            path: "../..".to_string(), // 子会话固定住在 <父>/children/<key>
-                            entry: leaf,
-                        },
-                        self.session_id(),
-                    )
-                }),
+        let forked = matches!(how, OwnedInherit::Forked);
+        let mut slot = self.inner.session.lock_ok();
+        let session = match &mut *slot {
+            Slot::Live(s) => Some(s.as_mut()),
+            Slot::Busy if forked => return Err(Error::Busy),
             _ => None,
         };
-
-        // 落点：父**真有落点**时 → `<父目录>/children/<key>`。临时会话 → 子会话也临时。
-        let dir = self
-            .session_dir()
-            .map(|parent| parent.join("children").join(sanitize_key(key)));
-
+        let parent = session.as_ref().map(|s| s.journal.header.id.clone());
+        let dir = session
+            .as_ref()
+            .filter(|s| s.is_durable())
+            .map(|s| s.path.join("children").join(sanitize_key(key)));
+        let parent_sys = session
+            .as_ref()
+            .and_then(|s| s.messages.first().map(Message::content_text));
+        let mut seed = Vec::new();
+        let mut fork = None;
+        if forked && let Some(s) = session {
+            seed = s.history();
+            // 空父会话只有 system，子会话无需在重载时依赖它。
+            if seed.len() > 1 {
+                fork = s
+                    .fork_point()
+                    .map_err(Error::Args)?
+                    .map(|point| (point, parent.clone()));
+            }
+        }
         Ok(ForkPlan {
             dir,
-            seed: Arc::new(seeded),
-            fork: fork_point,
-            parent: self.session_id(),
-            parent_sys: self
-                .with_session(|s| s.messages.first().map(|m| m.content_text()))
-                .flatten(),
+            seed: Arc::new(seed),
+            fork,
+            parent,
+            parent_sys,
             brief,
-            forked: matches!(how, OwnedInherit::Forked),
+            forked,
         })
     }
 
     /// 按计划**真建**一条子会话（写 brief 快照 / `fork_delta` / 前缀一致性检查都在这里）。
     ///
     /// 用的是传进来的 `inner`：它的 `config` 已经把 brief 拼进 `append_system_prompt` 了。
-    fn build_child(inner: &Inner, plan: &ForkPlan) -> Session {
+    fn build_child(inner: &Inner, plan: &ForkPlan) -> Result<Session> {
+        let lease = plan
+            .dir
+            .as_deref()
+            .map(Session::acquire_lease)
+            .transpose()
+            .map_err(Error::Args)?;
+        // 名字预检与真正持锁之间，另一进程可能已经建好会话并退出。
+        if let Some(dir) = &plan.dir
+            && dir.join(crate::entry::FILE).exists()
+        {
+            return Err(Error::Args(format!("{} 已经有会话了", dir.display())));
+        }
         let tools = inner
             .tools
             .clone()
@@ -918,10 +919,10 @@ impl Pie {
         // **让这个子会话在账本里出现**（2026-12-09）：写 `custom{runtime}` + 持 `.running` 租约。
         // 没有它，`/task`、`/tab`、`/info` 里根本看不到 SDK 建出来的子 agent（`found_of` 的硬判据）。
         // 只有**有落点**的子会话才宣告（暂存会话没目录，宣告也没人扫得到）。
-        if plan.dir.is_some() {
-            session.announce_inline();
+        if let Some(lease) = lease {
+            session.announce_child(lease).map_err(Error::Args)?;
         }
-        session
+        Ok(session)
     }
 
     /// 造子 `Inner`：brief 拼进 `append_system_prompt`，`persist_id` 从 `plan.dir` 推。
@@ -945,7 +946,7 @@ impl Pie {
     fn fork_owned(&self, how: &OwnedInherit, key: &str) -> Result<Self> {
         let plan = self.fork_plan(how, key)?;
         let mut inner = self.child_inner(&plan);
-        let session = Self::build_child(&inner, &plan);
+        let session = Self::build_child(&inner, &plan)?;
         inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
         let (halt, upstream) = inner.fork_halt();
         inner.halt = halt;
@@ -1755,7 +1756,7 @@ enum OwnedInherit {
     Forked,
 }
 
-/// 「子会话怎么建」的全部决定（**不做任何 I/O**）。
+/// 子会话的创建计划，包含已经确认写入的父会话端点。
 ///
 /// eager（[`Pie::fork_owned`]）与懒建（[`Pie::lazy_child`]）走同一份；
 /// 懒建时它就存在 `Inner::pending` 里，等第一次 `chat` 才拿来真建会话。

@@ -774,6 +774,36 @@ pub(crate) fn fork_history(log: &Journal, leaf: &str) -> Result<Vec<Message>, St
     project_inner(log, Some(leaf), false).map(|projection| projection.messages)
 }
 
+/// 归档缺失时只取这一次 /clear 的原始消息，保留当时已经生效的逻辑删除。
+pub(crate) fn window_history(log: &Journal, block: &Path) -> Result<Option<Vec<Message>>, String> {
+    // 内容寻址，重复出现的路径可以共享首次恢复的结果。
+    let Some((leaf, (from, to))) = log.entries.iter().find_map(|entry| {
+        let Entry::Compaction { compaction, .. } = entry else {
+            return None;
+        };
+        if compaction.kind != CompactionKind::Session || compaction.path.as_deref() != Some(block) {
+            return None;
+        }
+        Some((entry.id(), compaction.range.as_ref()?))
+    }) else {
+        return Ok(None);
+    };
+    let raw = project_inner(log, Some(leaf), false)?;
+    let index = |id: &str| {
+        raw.ids
+            .iter()
+            .position(|v| v.as_deref() == Some(id))
+            .ok_or_else(|| format!("无法恢复窗口 {from}..{to}，找不到消息 {id}"))
+    };
+    let (start, end) = (index(from)?, index(to)?);
+    if start > end {
+        return Err(format!("窗口范围反向 {from}..{to}"));
+    }
+    Ok(Some(
+        raw.messages.into_iter().take(end + 1).skip(start).collect(),
+    ))
+}
+
 fn project_inner(log: &Journal, leaf: Option<&str>, compact: bool) -> Result<Projection, String> {
     let path = walk(log, leaf)?;
     let idx: HashMap<&str, usize> = path.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();

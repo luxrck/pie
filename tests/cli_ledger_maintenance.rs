@@ -99,6 +99,73 @@ fn session_flag_writes_a_ledger_with_runtime_and_usage() {
 }
 
 #[test]
+fn another_cli_cannot_write_a_leased_session() {
+    let sandbox = Sandbox::new("ledger-lease");
+    let path = sandbox.write_session("shared", &sandbox.cwd(), "first");
+    let before = read(&path);
+    let lease = std::fs::File::create(path.with_file_name(".running")).unwrap();
+    lease.lock().unwrap();
+    let out = sandbox.run(&["-s", "shared"]);
+    assert_ne!(out.code, 0, "{}", out.detail());
+    assert_eq!(read(&path), before);
+    drop(lease);
+    sandbox
+        .run(&["-s", "shared"])
+        .assert_quiet_ok("释放租约后可恢复");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn interactive_resume_checks_the_lease_before_entering_the_tui() {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    let sandbox = Sandbox::new("tty-lease");
+    let path = sandbox.write_session("shared", &sandbox.cwd(), "first");
+    let before = read(&path);
+    let lease = File::create(path.with_file_name(".running")).unwrap();
+    lease.lock().unwrap();
+    for args in [&["-r"][..], &["-s", "shared"]] {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty 写入两个有效的 fd 输出槽。只在成功后各接管一次。
+        let (_master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        let mut child = sandbox
+            .pie(args)
+            .stdin(slave)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("租约被占时不应进入 TUI");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("无法独占写入会话"), "{err}");
+        assert_eq!(read(&path), before);
+    }
+}
+
+#[test]
 fn resume_appends_to_the_existing_ledger_without_growing_the_session_set() {
     let sandbox = Sandbox::new("ledger-append");
     let path = sandbox.session_file("ledger");

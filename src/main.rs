@@ -488,35 +488,8 @@ async fn run(cli: Cli) -> i32 {
     let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
     let registry = tools_from_spec(cli.tools.as_deref(), registry);
 
-    // TTY 且没有任务 → 进 TUI（`-r` / `-s` 就接着那个会话聊）；非 TTY 保持原来的行为
-    if task.trim().is_empty() && std::io::stdin().is_terminal() {
-        let session = if session_mode {
-            match open_session(
-                &config,
-                cli.resume,
-                cli.session.as_deref(),
-                client,
-                registry,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 1;
-                }
-            }
-        } else {
-            Session::new(&config, None, client, registry)
-        };
-        return match pie::run_tui(session, max_steps, stream).await {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("TUI 启动失败: {e}");
-                1
-            }
-        };
-    }
-
-    if task.trim().is_empty() && !session_mode {
+    let interactive = task.trim().is_empty() && std::io::stdin().is_terminal();
+    if task.trim().is_empty() && !interactive && !session_mode {
         // 非 TTY 且没给任务：一行到 stderr + 退出码 2，别污染 stdout 管道
         eprintln!(
             "pie {}（配置 {}）",
@@ -565,7 +538,7 @@ async fn run(cli: Cli) -> i32 {
     }
 
     // 会话模式（--resume / --session）：读写 `~/.pie/sessions/`，跑完落盘；一次性模式不碰磁盘。
-    if session_mode {
+    if session_mode || interactive {
         let mut session = match open_session(
             &config,
             cli.resume,
@@ -581,7 +554,23 @@ async fn run(cli: Cli) -> i32 {
         };
         // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
         // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
-        let _lease = session.announce_running();
+        let Some(_lease) = session.announce_running() else {
+            eprintln!(
+                "[session] 无法独占写入会话 {}，已停止",
+                session.path.display()
+            );
+            return 1;
+        };
+        // 进入终端前持锁，整个交互期间（包括 /clear、/save 和退出保存）都不能释放。
+        if interactive {
+            return match pie::run_tui(session, max_steps, stream).await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("TUI 启动失败: {e}");
+                    1
+                }
+            };
+        }
         // **SIGINT = 取消当前回合，不退出**（`/cancel` 就是往这儿发信号）。
         // 没有这一段时 SIGINT 就是“进程直接死”，跟 SIGKILL 没区别 —— 那样 `/cancel` 就没意义了。
         // TUI 不走这条分支（raw mode 下 Ctrl-C 是按键，不是信号）。

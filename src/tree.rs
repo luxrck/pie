@@ -302,7 +302,7 @@ impl Node {
         })
     }
 
-    /// 还活着吗？根**恒真**（它就在本进程里，也没有 `.running` 租约），其余只看租约。
+    /// 还活着吗？根**恒真**（它就在本进程里），其余只看租约。
     pub(crate) fn alive(&self) -> bool {
         self.is_root || alive(&self.dir)
     }
@@ -372,7 +372,7 @@ pub(crate) fn whole(sessions: &Path, root: &Path) -> Vec<Node> {
         full: root_full.clone(),
         parent: None,
         dir: root.to_path_buf(),
-        // 根没有账本记录（TUI 的主会话不发 `.running` 租约），字段只为了让形状统一
+        // 树根直接用当前会话，字段只为了让形状统一
         rt: Runtime {
             pid: std::process::id(),
             started_ms: 0,

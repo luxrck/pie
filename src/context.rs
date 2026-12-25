@@ -61,6 +61,18 @@ fn saved_body(path: &Path, body: &str) -> String {
     )
 }
 
+/// 只重建由本模块写出的头区，保留摘要正文和用户文本。
+pub(crate) fn rebase_summary(text: &mut String, old: &Path, new: &Path) {
+    if old == new {
+        return;
+    }
+    if let Some(body) = text.strip_prefix(&saved_body(old, "")) {
+        *text = saved_body(new, body);
+    } else if let Some(body) = text.strip_prefix(&window_header(old)) {
+        *text = window_header(new) + body;
+    }
+}
+
 // ---------------------------------------------------------------- 落盘
 //
 // 落盘本身住 `config::Storage`（`store()`：内容寻址 + 原子写都在那儿）——这里只管
@@ -129,11 +141,20 @@ fn collect_turns(dicts: &[Value]) -> Vec<(String, String)> {
         } else if role == "assistant" && q.is_some() && d.get("tool_calls").is_none() {
             let content = d.get("content").cloned().unwrap_or(Value::Null);
             if !content.is_null() {
-                final_text = crate::text::sanitize(
-                    &Content::from_value(content)
-                        .map(|c| c.text())
-                        .unwrap_or_default(),
-                );
+                let text = Content::from_value(content)
+                    .map(|c| c.text())
+                    .unwrap_or_default();
+                // 窗口摘要已有自己的归档路径，只摘录轮次的回复，不复制内部指针。
+                let answer =
+                    if d.pointer("/compaction/kind").and_then(Value::as_str) == Some("turn") {
+                        let body = crate::header::strip_headers(&text);
+                        body.strip_prefix(TOOL_GAP)
+                            .and_then(|s| s.strip_prefix('\n'))
+                            .unwrap_or(body)
+                    } else {
+                        &text
+                    };
+                final_text = crate::text::sanitize(answer);
             }
         }
     }
@@ -210,16 +231,27 @@ pub fn build_window_summary(path: &Path, head: usize, tail: usize) -> String {
     window_summary_text(path, &body)
 }
 
-/// 摘要正文就绪时拼「窗口摘要块」——`build_window_summary`（自己读盘算）与归档路径
-/// （digest 已经在手上，不必再读一遍盘、算一遍摘要）共用。
-fn window_summary_text(path: &Path, body: &str) -> String {
+fn window_header(path: &Path) -> String {
     let path = xml_escape_attr(&path.display().to_string());
+    format!("{WINDOW_SUMMARY_MARKER} path=\"{path}\">")
+}
+
+/// 归档和重建窗口摘要共用同一格式。
+pub(crate) fn window_summary_text(path: &Path, body: &str) -> String {
+    render_window(window_header(path), body)
+}
+
+pub(crate) fn recovered_window_summary(body: &str) -> String {
+    render_window(format!("{WINDOW_SUMMARY_MARKER}>"), body)
+}
+
+fn render_window(header: String, body: &str) -> String {
     let body = if body.is_empty() {
         "（无可摘要内容）"
     } else {
         body
     };
-    format!("{WINDOW_SUMMARY_MARKER} path=\"{path}\">\n{body}\n</window_summary>")
+    format!("{header}\n{body}\n</window_summary>")
 }
 
 /// **会话级压缩（第三级，level 3）**：把当前窗口的历史（`messages[1..]`，旧窗口摘要除外）

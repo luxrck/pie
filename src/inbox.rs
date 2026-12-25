@@ -273,9 +273,19 @@ pub fn route(dir: &std::path::Path, inbox: Inbox) {
     routes().insert(normalize(dir), inbox);
 }
 
-/// 注销（`Session::drop` 调）。
-pub fn unroute(dir: &std::path::Path) {
-    routes().remove(&normalize(dir));
+/// 只移除当前句柄自己的路由。提升时在同一把锁内换到新目录。
+pub fn unroute(dir: &std::path::Path, inbox: &Inbox, moved_to: Option<&std::path::Path>) {
+    let mut table = routes();
+    let key = normalize(dir);
+    if table
+        .get(&key)
+        .is_some_and(|old| Arc::ptr_eq(&old.inner, &inbox.inner))
+    {
+        table.remove(&key);
+    }
+    if let Some(target) = moved_to {
+        table.insert(normalize(target), inbox.clone());
+    }
 }
 
 /// 按会话目录取收件箱（`None` = 这个进程里没有这条会话，或者它已经结束）。
