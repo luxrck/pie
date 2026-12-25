@@ -92,8 +92,8 @@ pub struct Ctx {
     pub cancel: Option<Cancel>,
     pub state: Arc<SessionState>,   // 会话级槽（按名字 key）
     pub storage: Storage,
-    pub transcript: Option<PathBuf>,
     pub session_dir: Option<PathBuf>,
+    // 注：会话文件（`PIE_TRANSCRIPT`）不存字段，由 `Ctx::transcript()` 从 `session_dir` 派生
     // 会话投影（只读快照）            ← pi: cwd / model / mode / sessionManager
     pub session: SessionView,       // id / path / cwd / model / effort / turn_count / title
     // 会话动作（排队到 apply point）   ← pi: compact() / abort()
@@ -681,7 +681,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 `src/repl/` 整目录 `#[cfg(feature = "repl")]`，`--tools repl` 在没编时告警并忽略（不静默变少一个工具）。
 这样宿主传输 + Python 驱动那整套就不会默认进构建（现在它们都在 `src/repl/` 下、同一个 feature 门控）。
 
-**repl 验的是插件的 `Ctx` 能力面**：它需要的 `state` 槽 / `cancel` / `session_dir` / `transcript` /
+**repl 验的是插件的 `Ctx` 能力面**：它需要的 `state` 槽 / `cancel` / `session_dir` / 会话文件路径（`Ctx::transcript()`）/
 附件 / `ToolBody::fit` —— `Ctx` 里**全都有，一个都不用新加**。这正面验证了 §3 的形状。
 
 ### 8.2 其余

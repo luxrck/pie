@@ -1367,8 +1367,7 @@ impl Session {
             self.state.clone(),
         )
         .with_config(self.config.clone())
-        .with_transcript(self.transcript_for_tools())
-        .in_session_opt(Some(self.path.as_path()))
+        .in_session(&self.path)
         .with_session(self.view())
         .with_actions(self.actions.clone())
         .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
@@ -2297,8 +2296,7 @@ impl Session {
                                 self.state.clone(),
                             )
                             .with_config(self.config.clone())
-                            .with_transcript(self.transcript_for_tools())
-                            .in_session_opt(Some(self.path.as_path()))
+                            .in_session(&self.path)
                             .with_session(view)
                             .with_actions(actions)
                             .with_tools(tools)
@@ -3203,23 +3201,6 @@ impl Session {
             });
             self.custom_written.insert("usage".to_string(), usage);
         }
-    }
-
-    /// 转录快照的路径：**临时目录** + 会话路径的 hash。
-    ///
-    /// 放临时目录是为了不占数据目录（一次性子 agent 也会写它，不该在 `sessions/` 里留垃圾）；
-    /// 交给工具（`exec` 的 `PIE_TRANSCRIPT`）的路径 = **活的会话文件**。
-    ///
-    /// 2026-11-24 起 `session.jsonl` 每事件落盘，它本身就是"当前转录"：一份文件、一个真相。
-    /// 原来那套 `/tmp/pie-transcript-<hash>.jsonl` 影子文件（每轮全量重写、`Drop` 时删）
-    /// 已经删掉 —— 它存在只是因为当年会话文件要退出才写。
-    ///
-    /// 两种会话没有它：**临时会话**（压根不落盘）与**还没写过消息的会话**（文件还没建），
-    /// 那时解释器里的 `history()` 读到空列表。**fork 子会话**给的是它自己的增量文件
-    /// （父前缀在父文件里、`header.fork` 指过去，`history()` 不会替你拼回去）。
-    fn transcript_for_tools(&self) -> Option<PathBuf> {
-        let live = self.path.join(crate::entry::FILE);
-        live.exists().then_some(live)
     }
 
     /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
@@ -5979,14 +5960,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 转录快照：每轮**重写**（不是追加），解释器的 `history()` 读它。
+    /// 解释器的 `PIE_TRANSCRIPT` 就是**活的会话文件**（`Ctx::transcript()` 从会话目录派生）：
+    /// 每有条消息就 append，所以“写过消息”就有；“一份文件、一个真相”。
     ///
-    /// `exec` 的 `PIE_TRANSCRIPT` 就是**活的会话文件**（快照那套已删）。
-    ///
-    /// - 普通（durable）会话：`Some(<会话目录>/session.jsonl)`，而且每事件落盘 → 随时能读到；
-    /// - 临时会话 / 还没写过消息的会话：`None`（解释器里 `history()` 空）。
+    /// - 普通（durable）会话：`Some(<会话目录>/session.jsonl)`；
+    /// - 还没写过消息 / 暂存会话（没 `save` 就没文件）：`None`（解释器里 `history()` 空）。
     #[test]
     fn repl_transcript_is_the_live_session_file() {
+        use crate::tools::Ctx;
         let dir = std::env::temp_dir().join(format!("pie-live-transcript-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = Config {
@@ -5994,18 +5975,19 @@ mod tests {
             ..Config::default()
         };
         let mut s = Session::at(dir.join("s1"), &config, llm(), registry());
-        assert_eq!(s.transcript_for_tools(), None, "还没写过消息 → 文件都没有");
+        let ctx = Ctx::default().in_session(&s.path);
+        assert_eq!(ctx.transcript(), None, "还没写过消息 → 文件都没有");
 
         s.push_user("第一问");
-        let got = s.transcript_for_tools().expect("该有会话文件");
+        let got = ctx.transcript().expect("该有会话文件");
         assert_eq!(got, dir.join("s1").join(crate::entry::FILE));
         let body = std::fs::read_to_string(&got).unwrap();
         assert!(body.contains("第一问"), "{body:?}");
 
-        // 临时会话：不落盘 → 没有转录文件
+        // 暂存会话：没 save（没提升）就没文件 → 也没有转录
         let mut e = Session::staging(&config, llm(), registry());
         e.push_user("hi");
-        assert_eq!(e.transcript_for_tools(), None);
+        assert_eq!(Ctx::default().in_session(&e.path).transcript(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

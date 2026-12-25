@@ -42,7 +42,7 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 // `history()` 的来龙去脉见 `docs/repl-tool.md`。
 #[derive(Deserialize, JsonSchema)]
 #[schemars(
-    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n- 跑得久就给界面报进度：`progress(...)`（就地刷新一行，不进消息流）；`print` 的输出会**实时**出现在工具行正文里。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
+    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 工作目录就是本会话的 cwd（相对路径直接可用）；包导入用 `sys.path.insert(0, \"<仓根>\")` 然后 `from x.y import …`（不能按文件路径当模块导：相对导入会失败）；\n- 装了 pie 的 Python 绑定就能直接 `import pie` 在这个解释器里写编排（本工具**不预置**任何东西，就是个标准 Python REPL）；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n- `print` 的输出会**实时**出现在工具行正文里；跑得久就把它当进度用。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
 )]
 pub struct Exec {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
@@ -110,24 +110,24 @@ impl Tool for Exec {
             &_driver.unwrap_or_else(|| DRIVER.to_string()),
         );
         spec.cwd = Some(ctx.session.cwd.clone());
-        if let Some(path) = &ctx.transcript {
-            // 解释器的 `history()` 读这份转录快照（每轮开头由 `Session` 重写）
+        if let Some(path) = ctx.transcript() {
+            // 解释器的 `history()` 读活的 `session.jsonl`（`Ctx::transcript()` 从会话目录派生）
             spec.env
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
-        // **给内核里的 `p` 用的两个路标**（driver 用它 `Pie.open(ws, dir=…)` 把自己挂成
-        // 当前会话的一个子会话：`<宿主会话>/children/exec`）：
+        // **账本里的这个节点**（`<宿主会话>/children/exec`）：`/tab exec`、`/info`、`/task`
+        // 靠的是这个目录里有一条 `custom{runtime}`（driver 写）：
         //   - `PIE_RUN_DIR`：那个目录。固定名字 `exec` —— 父目录本身唯一，重启接回同一个节点；
-        //   - `PIE_WORKSPACE`：宿主 workspace（`Pie.open` 要它来读同一份配置）。
+        //   - `PIE_PARENT`：宿主会话的逻辑全名（树靠它拼层级）。
         if let Some(dir) = &ctx.session_dir {
             spec.env.push((
                 "PIE_RUN_DIR".to_string(),
                 dir.join("children").join("exec").display().to_string(),
             ));
-        }
-        if let Some(ws) = ctx.config.as_ref().and_then(|c| c.workspace.as_ref()) {
-            spec.env
-                .push(("PIE_WORKSPACE".to_string(), ws.display().to_string()));
+            spec.env.push((
+                "PIE_PARENT".to_string(),
+                crate::tools::task::logical_id(&ctx.storage.sessions(), dir),
+            ));
         }
         let payload = json!({"code": code});
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
@@ -162,26 +162,17 @@ impl Tool for Exec {
                     }
                 },
             };
-            // **事件出口**：进度 → 消息流里就地刷新的那一块；流式输出 → 工具行正文。
+            // **流式输出** → 工具行正文（没有 `progress()` 了：要报进度就 `print`）。
             // 每次调用重装一遍：`key` 钉住**这次调用**（call id），同名并行也分得开
             //（没有 id 的路径退回工具名）。
             let key = ctx.stream_key().to_string();
             let sink_key = key.clone();
             host.on_event(Arc::new(move |value: &serde_json::Value| {
                 let key = &sink_key;
-                match value.get("event").and_then(serde_json::Value::as_str) {
-                    Some("progress") => {
-                        if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
-                            crate::ui::progress(key, Some(text));
-                        }
-                    }
-                    Some("stream") => {
-                        if let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
-                        {
-                            crate::ui::stream(key, chunk);
-                        }
-                    }
-                    _ => {}
+                if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
+                    && let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
+                {
+                    crate::ui::stream(key, chunk);
                 }
             }));
             let outcome = match host
@@ -209,8 +200,6 @@ impl Tool for Exec {
                     continue;
                 }
             };
-            // 一次调用结束时把「进度块」撤掉（`progress()` 报的那行是**临时**的）。
-            crate::ui::progress(&key, None);
             return outcome;
         }
         Err(ToolError(
@@ -323,9 +312,8 @@ while True:
     elif code == "error":
         payload = {"stdout": "", "stderr": "", "error": "ValueError: boom"}
     elif code.startswith("events:"):
-        # 先发事件帧（不带 id），再回那一帧应答：验证事件不会打乱 id 配对
+        # 先发一帧不带 id 的 stream 事件，再回那一帧带 id 的应答：验证事件不会打乱 id 配对
         payload = {"stdout": "done\n", "stderr": "", "error": None}
-        out.write(json.dumps({"event": "progress", "text": "1/1"}) + "\n")
         out.write(json.dumps({"event": "stream", "stream": "stdout", "chunk": "tick\n"}) + "\n")
         out.flush()
     elif code.startswith("ns:"):
@@ -389,7 +377,6 @@ while True:
             cancel: None,
             storage: Storage::at(tmp.to_path_buf()),
             config: None,
-            transcript: None,
             state: Arc::new(crate::state::SessionState::default()),
             name: "exec".to_string(),
             call_id: String::new(),
@@ -444,7 +431,7 @@ while True:
         // 异常是 REPL 的正常输出，不是工具失败（dispatch 返回 Ok）
     }
 
-    /// **事件帧不影响应答**：驱动先发 `progress` / `stream` 两帧，再回那一帧带 `id` 的应答 ——
+    /// **事件帧不影响应答**：驱动先发一帧 `stream`（不带 `id`），再回那一帧带 `id` 的应答 ——
     /// `request` 必须照旧拿到自己的应答（事件走的是另一条路，不参与 `id` 配对）。
     #[tokio::test]
     async fn event_frames_do_not_disturb_the_reply() {
@@ -546,10 +533,11 @@ while True:
             .unwrap(),
         )
         .unwrap();
-        // 会话文件（真跑时 `ctx.transcript` 就是活的 `session.jsonl`；这里是手造的一份）
-        let snapshot = tmp.join("transcript.jsonl");
+        // 会话文件（真跑时 `ctx.transcript()` 就是活的 `session.jsonl`；这里是手造的一份）
+        let session_dir = tmp.join("session");
+        std::fs::create_dir_all(&session_dir).unwrap();
         std::fs::write(
-            &snapshot,
+            session_dir.join(crate::entry::FILE),
             [
                 json!({"role": "user", "content": "第一问"}).to_string(),
                 json!({"role": "assistant", "content": "[轮次原文已保存: …]\n\n...[中间过程省略]...",
@@ -566,10 +554,7 @@ while True:
         .unwrap();
 
         let reg = registry();
-        let ctx = Ctx {
-            transcript: Some(snapshot),
-            ..ctx_at(&tmp)
-        };
+        let ctx = ctx_at(&tmp);
         let out = run_code_real(
             &reg,
             &ctx,
@@ -598,6 +583,40 @@ while True:
         assert!(
             out.to_text().contains("/tmp/全文.txt"),
             "落盘全文的路径要带出来：{out:?}"
+        );
+    }
+
+    /// 解释器里**不预置任何东西**（没有 `p`、没有 `progress`）：就是一个标准 Python REPL。
+    /// 但 `<会话>/children/exec` 仍要在账本里（`/tab exec`、`/info`、`/task` 看得见）：
+    /// 由驱动自己写一条 `custom{runtime}`（不依赖 pie 绑定）。
+    #[tokio::test]
+    async fn a_plain_repl_without_injected_p_but_still_in_the_ledger() {
+        let Some(py) = python_with_ipython() else {
+            return;
+        };
+        let tmp = tempdir("announce");
+        let reg = registry();
+        let ctx = ctx_at(&tmp);
+        let out = run_code_real(
+            &reg,
+            &ctx,
+            &py,
+            "print('p' in globals(), 'progress' in globals())",
+        )
+        .await;
+        assert!(
+            out.to_text().contains("False False"),
+            "不该往命名空间里塞东西：{out:?}"
+        );
+
+        // 账本里的那个节点：`children/exec` 下有一条 runtime 记录（pid = 解释器进程）
+        let exec_dir = tmp.join("session").join("children").join("exec");
+        let rt = crate::tree::runtime(&exec_dir).expect("该写出 custom{{runtime}}");
+        assert!(rt.pid > 0, "pid = 解释器进程：{rt:?}");
+        assert!(rt.inline, "不是能用 killpg 调度的 task：{rt:?}");
+        assert!(
+            rt.parent.is_some(),
+            "parent = 宿主会话的逻辑全名（树靠它拼层级）：{rt:?}"
         );
     }
 

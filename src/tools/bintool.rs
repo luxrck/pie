@@ -698,10 +698,7 @@ cat >/dev/null
 printf '{"body":"第一行\\n第二行\\n","limits":{"lines":0}}'
 "#,
         );
-        let ctx = Ctx {
-            name: "spiller".to_string(),
-            ..Ctx::default()
-        };
+        let ctx = Ctx::default().in_session(&dir).named("spiller");
         let registry = BinTool::load(&path)
             .unwrap()
             .install(Registry::empty(Default::default()))

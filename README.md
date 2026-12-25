@@ -74,14 +74,14 @@ df.plot()                              # 图存成 PNG，路径写在结果末�
 - **结果就是输出**：没有头区、没有状态行（`2026-12-09` 删了 `exec`/`defined`/`new` 那三行——
   模型自己写的代码，它知道里面有什么；那三行反而每次调用都吃一段上下文）。
   想看命名空间就在单元格里敲 `%who`（IPython 自带），或者 `history()` 查本会话跑过的代码。
-- **内核里有 `p`**（2026-12-09 起）：一个**已经初始化好**的 `pie.Pie`，挂在
-  `<当前会话>/children/exec` —— 它就是「当前会话的一个子 agent」。所以 `p.fork(name=…)`
-  起的子 agent 都落在那棵树下，TUI 的 `/task`、`/tab exec`、`/info` 都看得见（树是递归扫的）。
-  要 `pip install -e <仓库>/bindings/pie-py` 到 `exec` 用的解释器里；没装就 `p` 是个会说话的占位
-  （用到时报清楚原因，纯 Python 照常可用）。
-- **跑着就能看见**（2026-12-09 起）：`print` 的输出**实时**追加到工具行正文（`ui::stream`）；
-  想让界面显示"跑到第几步"，在代码里调一行 `progress("3/8 已审")` —— 它进消息流里**就地刷新**的一行，
-  跑完自动撤掉（不进历史）。协议上是 `{"event":"progress"|"stream"}` 帧，与应答的 `id` 配对互不干扰。
+- **就是个标准 Python REPL**（2026-12-22 起）：**不往命名空间里预置任何东西**（没有 `p`、没有 `progress`）。
+  要写 agent 编排就自己 `import pie`（把 `pip install -e <仓库>/bindings/pie-py` 装进 `exec` 用的那个
+  解释器）；要加载本地模块先 `sys.path.insert(0, "<仓根>")` 再 `from x.y import …`（cwd 就是本会话 cwd，
+  但不能按**文件路径**当模块导 —— 相对导入会失败）。
+  `<当前会话>/children/exec` 仍会在账本里（driver 自己写一条 `custom{runtime}`，不依赖 pie 绑定）：
+  TUI 的 `/tab exec`、`/info`、`/task` 都看得见（树是递归扫的）。
+- **跑着就能看见**：`print` 的输出**实时**追加到工具行正文（`ui::stream`）；跑得久就把它当进度用
+  （没有单独的进度 API 了）。流帧是 `{"event":"stream"}`，与应答的 `id` 配对互不干扰。
 - **`history()`**：解释器里能拿到**本会话的完整转录**（压缩指针已展开，逐条含角色 / 内容 / 代码 / 落盘全文的路径）
   —— 记不清早先写过什么、跑过什么就查它。
 - **图画完能找回来**：matplotlib 的 figure 会存成 PNG（`files/file-<hash>.png`），**路径写在结果正文末尾**

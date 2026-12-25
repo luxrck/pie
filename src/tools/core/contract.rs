@@ -162,7 +162,7 @@ impl ToolBody {
         let mut content = head;
         if spill.is_none() {
             content.push_str(if ctx.session_dir.is_none() {
-                "\n…（输出超过上限，已截断；临时会话不落盘，全文不保存）"
+                "\n…（输出超过上限，已截断；本次调用没有会话目录，全文不保存）"
             } else {
                 "\n…（输出超过上限，已截断；全文落盘失败，内容不可恢复）"
             });
@@ -487,9 +487,6 @@ pub struct Ctx {
     /// 本会话的**生效配置**（`Arc` 省克隆）：`task spawn` 要把它交给子 agent（继承），
     /// 子 agent 的 frontmatter 再在上面做覆盖。`None` = 没有会话语境（单测）。
     pub config: Option<Arc<crate::config::Config>>,
-    /// 本会话的**会话文件**路径（活的 `session.jsonl`，每事件落盘）；临时会话 / 还没写过消息 → `None`。
-    /// `exec` 把它交给解释器（`PIE_TRANSCRIPT`），于是 `history()` 能把历史当数据查。
-    pub transcript: Option<PathBuf>,
     /// 会话级工具状态槽（有状态的工具用它存长活对象；调用方每轮把它 clone 进 ctx）。
     pub state: Arc<SessionState>,
     /// **这次调用的工具名**（注册名）——落盘文件名前缀（`context/<名字>-<hash>`）取它。
@@ -498,11 +495,12 @@ pub struct Ctx {
     /// **这次调用的 id**（模型给的 `tool_calls[].id`）：流式输出 / 结果靠它配回界面那次
     /// （同一批里两个 `bash` 并行时，名字区分不开）。空串 = 没有（单测 / `ToolInvoker`）。
     pub call_id: String,
-    /// **会话目录**（`<root>/sessions/<id>/`）：工具输出落盘进它下面的 `context/`。
-    /// 分发时由 `Session` 填（[`Ctx::in_session`]）。
+    /// **会话目录**（`<root>/sessions/<id>/`）：工具输出落盘进它下面的 `context/`，
+    /// [`Ctx::transcript`] 也从它派生。分发时由 `Session` 填（[`Ctx::in_session`]）。
     ///
-    /// `None` = 没有会话语境（单测里 `Ctx::default()`），[`ToolBody::fit`] 就落临时目录
-    /// —— 不落盘等于把不可再生的输出**丢掉**，比落到一个没人清理的临时目录更糟。
+    /// `None` = 没有会话语境（`Ctx::default()` / `with_cancel` 之后没调 `in_session`）：
+    /// 那时 [`ToolBody::fit`] 只能截断（并如实告诉模型全文没保存）
+    /// —— 不落盘等于把不可再生的输出**丢掉**。
     pub session_dir: Option<PathBuf>,
     /// 会话的**只读投影**：工具 / 扩展读事实，**不持有 `Session`**。
     ///
@@ -637,11 +635,10 @@ impl Default for Ctx {
             cancel: None,
             storage: crate::config::Storage::default(),
             config: None,
-            transcript: None,
             state: Arc::new(SessionState::default()),
             name: String::new(),
             call_id: String::new(),
-            session_dir: Some(std::env::temp_dir().join("pie-toolctx")),
+            session_dir: None,
             session: SessionView::default(),
             actions: None,
             tools: None,
@@ -674,7 +671,6 @@ impl Ctx {
             cancel: Some(cancel),
             storage,
             config: None,
-            transcript: None,
             state,
             name: String::new(),
             call_id: String::new(),
@@ -718,14 +714,11 @@ impl Ctx {
     }
 
     /// 带上会话目录（`Session` 分发时调）：`Raw` 落盘进 `<dir>/context/`。
+    ///
+    /// 只有一个形态（`&Path`）：`Session` 的目录不是 `Option`，所以“没有会话语境”由
+    /// `Ctx::default()` / `with_cancel` 的初值表达，不需要第二个 builder。
     pub fn in_session(mut self, dir: &Path) -> Self {
         self.session_dir = Some(dir.to_path_buf());
-        self
-    }
-
-    /// 同上，但目录可能是 `None`（**临时会话**）：那时工具输出超限只能截断，不落盘。
-    pub fn in_session_opt(mut self, dir: Option<&Path>) -> Self {
-        self.session_dir = dir.map(Path::to_path_buf);
         self
     }
 
@@ -750,11 +743,13 @@ impl Ctx {
         }
     }
 
-    /// 带上转录快照路径（`exec` 的 `history()` 读它）。
-    /// 本会话的**会话文件**（= 转录；`exec` 把它当 `PIE_TRANSCRIPT`）。`None` = 没有（临时会话）。
-    pub fn with_transcript(mut self, path: Option<PathBuf>) -> Self {
-        self.transcript = path;
-        self
+    /// 本会话的**会话文件**（= 转录；`exec` 把它当 `PIE_TRANSCRIPT`）。
+    ///
+    /// 从 [`Ctx::session_dir`] **派生**（`<会话目录>/session.jsonl`，存在才算）：
+    /// 不再单独存一个字段 —— 两份状态只会对不上。还没写过消息 / 没有会话语境 → `None`。
+    pub fn transcript(&self) -> Option<PathBuf> {
+        let path = self.session_dir.as_ref()?.join(crate::entry::FILE);
+        path.exists().then_some(path)
     }
 }
 
@@ -1077,6 +1072,7 @@ mod tests {
             storage: crate::config::Storage::at(tmp.join("storage")),
             ..Ctx::default()
         }
+        .in_session(&tmp)
         .named("bash");
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
 
@@ -1114,7 +1110,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 临时会话（`ctx.session_dir == None`）：超限只能**截断**，不落盘，但必须把“全文没保存”说出来。
+    /// 没有会话目录（`Ctx::default()` / 未调 `in_session`）：超限只能**截断**，不落盘，
+    /// 但必须把“全文没保存”说出来。
     #[test]
     fn fit_truncates_without_a_session_dir_and_says_so() {
         let ctx = Ctx {
@@ -1123,7 +1120,6 @@ mod tests {
             ..Ctx::default()
         }
         .named("bash");
-        // 临时会话的路：`Session` 分发时 `in_session_opt(None)` 就是这个状态
         assert!(ctx.session_dir.is_none());
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
         let cut = ToolBody::fit(
@@ -1137,7 +1133,7 @@ mod tests {
         assert!(cut.spill.is_none(), "没目录就不落盘");
         assert!(!cut.content.contains("line50"), "只留开头");
         assert!(
-            cut.content.contains("临时会话不落盘"),
+            cut.content.contains("没有会话目录"),
             "截断了就要告诉模型全文不可恢复：{}",
             cut.content
         );
@@ -2548,11 +2544,14 @@ mod tests {
 
     #[tokio::test]
     async fn shell_truncates_head_and_spills_full_output() {
+        // 超限要落盘，所以得有一个会话目录（`Ctx::default()` 没有）
+        let sess = tmp("shell-spill");
+        let ctx = Ctx::default().in_session(&sess);
         let out = builtin()
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 200", "_max_lines": 5}),
-                Ctx::default(),
+                ctx,
             )
             .await
             .unwrap();
@@ -2570,6 +2569,7 @@ mod tests {
             full.starts_with("1\n") && full.contains("200\n"),
             "落盘内容不完整"
         );
+        let _ = std::fs::remove_dir_all(&sess);
     }
 
     /// 未超限不动原文、也不落盘；字节预算与 `read` 同一套口径。
@@ -2577,12 +2577,14 @@ mod tests {
     #[tokio::test]
     async fn shell_truncation_uses_line_and_byte_budgets() {
         let reg = builtin();
+        let sess = tmp("shell-budget");
+        let ctx = Ctx::default().in_session(&sess);
         // 未超限 → 原文照回，没有落盘指针
         let out = reg
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 5", "_max_lines": 100}),
-                Ctx::default(),
+                ctx.clone(),
             )
             .await
             .unwrap();
@@ -2597,7 +2599,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 100", "_max_bytes": 6}),
-                Ctx::default(),
+                ctx,
             )
             .await
             .unwrap();
@@ -2607,6 +2609,7 @@ mod tests {
             "1\n2\n3\n",
             "{out}"
         );
+        let _ = std::fs::remove_dir_all(&sess);
     }
 
     /// `[tools.bash]` **没配**时也要有兜底（否则一条几十 MB 的工具结果会把请求体撑到网关 413）。
@@ -2618,10 +2621,12 @@ mod tests {
         // （并发的 spawn 用例就报 `getcwd: cannot access parent directories`，见 `cwd_guard`）
         let _cwd = crate::config::cwd_guard();
         let reg = builtin();
+        let sess = tmp("bash-budget");
+        let ctx = Ctx::default().in_session(&sess);
 
         // 行数：1001 行超了 1000 行的兜底 → 只留前 1000 行 + 落盘
         let out = reg
-            .dispatch("bash", &json!({"command": "seq 1 1001"}), Ctx::default())
+            .dispatch("bash", &json!({"command": "seq 1 1001"}), ctx.clone())
             .await
             .unwrap();
         assert!(out.to_text().contains("\"saved\""), "{out}");
@@ -2638,7 +2643,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": r#"for n in 1 2 3; do head -c 60000 /dev/zero | tr '\0' "$n"; echo; done"#}),
-                Ctx::default(),
+                ctx.clone(),
             )
             .await
             .unwrap();
@@ -2650,7 +2655,7 @@ mod tests {
 
         // 未超兜底 → 原文照回，没有落盘指针
         let out = reg
-            .dispatch("bash", &json!({"command": "seq 1 5"}), Ctx::default())
+            .dispatch("bash", &json!({"command": "seq 1 5"}), ctx.clone())
             .await
             .unwrap();
         assert_eq!(out.to_text(), "1\n2\n3\n4\n5\n", "{out}");
@@ -2660,7 +2665,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": "seq 1 5", "_max_lines": 0}),
-                Ctx::default(),
+                ctx.clone(),
             )
             .await
             .unwrap();
@@ -2672,7 +2677,7 @@ mod tests {
             .dispatch(
                 "bash",
                 &json!({"command": r#"head -c 320000 /dev/zero | tr '\0' x"#}),
-                Ctx::default(),
+                ctx,
             )
             .await
             .unwrap();
@@ -2688,6 +2693,7 @@ mod tests {
             320_000,
             "落盘的是全文（一个字都不少）"
         );
+        let _ = std::fs::remove_dir_all(&sess);
     }
 
     /// 字节预算**对第一行也生效**：一行都装不下时在行内切，且切点落在字符边界。

@@ -137,7 +137,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
 - **`Ctx` 是工具 / 扩展共用的执行上下文**（`tools/core.rs`）：一个类型、能力用 `Option` 表达（**不是权限**：
   `ui` 为 `None` 只因为 `-p` 一次性模式没有 TUI）。字段分四类：身份与落地（`name` / `cancel` /
-  `storage` / `transcript` / `session_dir` / `state`）、会话只读投影（`session: SessionView`）、
+  `storage` / `session_dir` / `state`）、会话只读投影（`session: SessionView`）、
   排队动作（`actions`）、未来扩展面（`tools` / `ui`）。**不持有 `Session`/`Pie` 引用** —— 跨 wasm
   边界传不了，in-tree 里回合中也借不出去（`docs/wasm-extension.md §3.3`）；要写会话走 `actions` 的
   立即/排队两档。旧名 `ToolCtx` 已改（2026-12，纯改名 + `SessionView`/`actions` 两个字段）。
@@ -150,12 +150,15 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   → 状态会串台。目前两个用户：`exec` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
   （会话级 read 快照：路径 → 整文件 hash + **读过的行区间**（多次局部 read 合并、文件一变就重置），
   用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
-- **`exec` 内核注入 `p`**（2026-12-09）：`Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）
-  与 `PIE_WORKSPACE`；driver 里 `pie.Pie().open(ws, dir=run_dir)`（= `Attach::Dir`）——
-  于是这个解释器在账本上就是当前会话的一个子会话（`inline: true` + `parent` 逻辑全名）。
+- **`exec` 在账本里是一个节点，但不注入 `p`**（2026-12-09；2026-12-22 改）：
+  `Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）与 `PIE_PARENT`（宿主会话逻辑全名）；
+  driver 自己写一条 `custom{runtime}`（不依赖 pie 绑定）——于是 `/tab exec`、`/info`、`/task` 看得见它。
+  `pid` = 解释器进程，`inline: true`（不是能用 `killpg` 调度的 task）。
+  **不预置 `p`**（也没有 `progress()`）：命名空间里只有 IPython 自己的东西 + `history()`；
+  要写编排就自己 `import pie`（标准 SDK）。
   **地基**：`Pie::fork` / `attach` 建出的会话都会 `announce_inline()`（写
   `custom{runtime}` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
-  ⚠ `inline` 的 `pid` 是**宿主**的 —— `signal()` 认到它**拒绝** `killpg`（否则会把 TUI 打死）。
+  ⚠ `inline` 的节点 `signal()` **拒绝** `killpg`（否则会把宿主打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有
   `[tools.exec] _python` → `[python] interpreter` → `python3` 三档。缺库就把真实报错回给模型。
 - **`exec` 不带头区**（2026-12-09 改）：以前每次调用都拼 `exec` / `defined` / `new` 三行
@@ -167,7 +170,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   往「什么时候该用 exec」的方向写（多段 Python / 贵的准备 / 画图 → exec；一次性命令 → bash）。
 - **进度 / 流式输出**（2026-12-09；2026-12-13 补上 `bash` + 改成按 call id 配）：
   - `exec`：driver 在 `capture_output()` 里再包一层 tee（`_Tee`），把 `stdout`/`stderr` 的增量
-    按 80ms / 4KB 节流发 `{"event":"stream"}` 帧；`progress(text)` 发 `{"event":"progress"}`。
+    按 80ms / 4KB 节流发 `{"event":"stream"}` 帧（**只有** stream 帧：没有 progress API，
+    跑得久就 `print`）。
   - `bash`：`collect()` 边读边推（`Streamer`：≥100ms 或 ≥8 KiB 发一次，总量封顶 256 KiB），
     两个 reader（stdout/stderr）各一个 `Streamer`（不抢 `&mut`、不加锁）。
   - 两者的 key 都是 **`ctx.stream_key()`**：优先 `tool_calls[].id`（`Ctx.call_id`，由 `Session` 分发时填），
@@ -176,13 +180,15 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     工具**结果**也按 id 配回那一行（`Cell::finish_tool`，同名并行以前会配错）。
   - 非 TUI 形态：流式输出**丢掉**（不是日志），进度照旧走 stderr 的就地刷新。
   - `!cmd`（手动 shell）不推流：它的输出直接写到终端上（不捕获），再推一份到消息流是重复。
-- **解释器里有 `history()`（历史即数据）**：读的是 `Session::write_transcript` **每轮开头**
-  重写的转录快照（临时目录 + 会话路径 hash，经 `PIE_TRANSCRIPT` 交给 driver）。
+- **解释器里有 `history()`（历史即数据）**：读的是**活的会话文件** `<会话目录>/session.jsonl`
+  （每来一条消息就 append 落盘），路径经 `PIE_TRANSCRIPT` 交给 driver。
   ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在 `%who` 里
   （发现渠道是工具描述）；⚠ 只管**显示**，`history = 5` 照样盖掉它。
-  为什么不直接读会话文件：
-  它**只在退出 / `/save` 时**落盘，会话进行中根本不存在（一次性会话更是永远不落盘）。
-  压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 JSONL 与 JSON 数组两种形状）；
+  路径**不存字段**：`Ctx::transcript()` 从 `Ctx::session_dir` 派生（`<会话目录>/session.jsonl`，存在才算）——
+  一份文件、一个真相，两份状态只会对不上。没有会话语境 / 还没写过消息（含未 `save` 的暂存会话）→ `None`
+  （不传 `PIE_TRANSCRIPT`，`history()` 返回 `[]`）；fork 子会话给的是它自己的增量文件
+  （父前缀在父文件里、`header.fork` 指过去，不替你拼回去）。
+  压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 v3 日志 / 裸消息 JSONL / JSON 数组三种形状）；
   工具输出只给 `full_output_path`、**不**把全文塞回来（那正是它当初落盘的原因）。
   为什么值得做：我们的压缩本来就**无损**（原文都在盘上），缺的是**可达性** ——
   `[轮次原文已保存: path]` 是散文里的一个路径，要模型记得去 `read`；`history()` 把引用变成**可编程遍历的数据**。

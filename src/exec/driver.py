@@ -260,12 +260,6 @@ def _log_cell(code, stdout, error, ms):
     except Exception:
         pass
 
-
-def progress(text):
-    """给界面报一行**进度**（就地刷新，不进消息流）。脚本里直接 `progress("3/8")`。"""
-    _emit("progress", text=str(text))
-
-
 # 流式输出：把 cell 期间的 stdout/stderr **边跑边**发（节流：>=80ms 或 >=4KB 才发一帧）。
 # `capture_output()` 已经把 `sys.stdout` 换成它自己的 StringIO；我们把那层再包一个 tee：
 #   写的时候既转给原来的捕获器（最终 payload 仍然是完整文本），又发一帧增量给界面。
@@ -313,58 +307,49 @@ class _Tee:
         return getattr(self._inner, name)
 
 
+# ---------------------------------------------------------------- 账本里的这个节点
+#
+# 这里**不注入 `p`**（不预建 `pie.Pie`）：要写编排就自己 `import pie`，那是标准 Python SDK。
+# 但 `<宿主会话>/children/exec` 仍要能被 `/tab exec`、`/info`、`/task` 认出来 —— 那棵树看的是
+# `custom{runtime}` 记录（见 `crate::tree::runtime`），所以由驱动自己写一条（不依赖 pie 绑定）：
+#   - `pid` = 本驱动进程；`inline: true` = 不是能用 `killpg` 调度的 task（`signal()` 会拒）；
+#   - `parent` = 宿主会话的逻辑全名（Rust 侧用 `PIE_PARENT` 传进来，树靠它拼层级）。
+def _announce():
+    run_dir = os.environ.get("PIE_RUN_DIR")
+    if not run_dir:
+        return
+    try:
+        os.makedirs(run_dir, exist_ok=True)
+        now = int(time.time() * 1000)
+        data = {
+            "pid": os.getpid(),
+            "started": now,
+            "mode": "once",
+            "prompt": "exec（Python REPL）",
+            "inline": True,
+        }
+        parent = os.environ.get("PIE_PARENT")
+        if parent:
+            data["parent"] = parent
+        record = {
+            "type": "custom",
+            "id": f"exec-rt-{os.getpid()}-{now}",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "custom_type": "runtime",
+            "data": data,
+        }
+        with open(os.path.join(run_dir, "session.jsonl"), "a", encoding="utf-8") as fh:
+            # 紧凑 JSON（无空格）：`tree::runtime` 扫日志时先做子串预筛 `"custom_type":"runtime"`
+            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
+_announce()
+
 # 首行清单放在**准备工作全做完之后**：对端在启动期等它，等不到就把「驱动起不来」
 # （缺 IPython / import 报错）当成启动失败 —— 比「起来了但一调就死」清楚得多
 # （所以这一行不能摆在文件开头）。
-# ---------------------------------------------------------------- 注入 p（当前会话的子会话）
-#
-# `p` = 一个**已经初始化好**的 `pie.Pie`，挂在 `<宿主会话>/children/exec`（路标走环境变量）：
-# 于是 `p.fork()/spawn()` 出来的子 agent 都落在那棵树下，`/task`、`/tab`、`/info` 看得见。
-# 拿不到就给一个**会说话的**占位对象（在用的地方报清楚原因），而不是让 `p.spawn` 抛 AttributeError。
-_p_err = ""
-try:
-    import pie as _pie
-
-    _run_dir = os.environ.get("PIE_RUN_DIR")
-    _ws = os.environ.get("PIE_WORKSPACE") or os.getcwd()
-    if _run_dir:
-        # `open(cwd, dir=会话目录)`：第一个参数是**工具的工作目录**（`Pie::open` 的语义），
-        # 项目根从它推导；这里用宿主 ws（没有就进程 cwd）—— 内核里的相对路径跟宿主同一处。
-        p = _pie.Pie().open(_ws, dir=_run_dir)
-        # `open` 是懒建的（不写就一个目录都不建）→ 显式宣告，账本里才有 `exec` 这个子会话：
-        # `/task` / `/tab exec` / `/info` 都靠它。
-        p.announce()
-    else:
-        p = None
-        _p_err = "没有 PIE_RUN_DIR（不是从 pie 的 exec 工具起的？）"
-except ImportError:
-    p = None
-    _p_err = "没装 pie 的 Python 绑定（pip install -e <仓库>/bindings/pie-py）"
-except Exception as _e:  # attach 失败（目录没权限 / ws 解析不出来…）也别把内核带崩
-    p = None
-    _p_err = repr(_e)
-
-if p is None:
-    class _NoPie:
-        """`p` 不可用时的占位：任何属性访问都报**为什么**。"""
-        def __getattr__(self, name):
-            raise RuntimeError(f"Pie 不可用：{_p_err}")
-
-        def __repr__(self):
-            return f"<pie 不可用: {_p_err}>"
-
-        def __bool__(self):
-            return False
-
-    p = _NoPie()
-
-shell.user_ns["p"] = p
-shell.user_ns_hidden["p"] = p
-
-# `progress()` 注入得晚一点：它的实现（`_emit`）在下面才定义
-shell.user_ns["progress"] = progress
-shell.user_ns_hidden["progress"] = progress
-
 _send({"ready": True})
 
 
