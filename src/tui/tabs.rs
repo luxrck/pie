@@ -128,8 +128,8 @@ impl Transcript {
         }
     }
 
-    /// 距底滚动偏移（0 = 贴底）——测试与「有没有滚走」的判断用。
-    #[cfg(test)]
+    /// 距底滚动偏移（0 = 贴底）——测试、`App::on_escape` 的「回底」分支、
+    /// 底部那条 `↓ 还有 N 行 · esc` 提示条都读它。
     pub(crate) fn scroll_value(&self) -> u16 {
         self.scroll
     }

@@ -150,6 +150,8 @@ enum Surface {
     Input,
     /// 消息流 / REPL 画布右缘的滚动条（当前视图一份；只跳/滚当前视图，不产生选区）
     Scrollbar,
+    /// 「回到底部」提示条（盖在正文最后一行的正中）—— 点它 = 回底
+    BackToBottom,
     /// 叠在输入框上方那块区域（`/task` 快照 / 扩展提问）—— 它比可用高度高时能滚。
     Popover,
 }
@@ -215,6 +217,10 @@ pub struct App {
     drag: Option<Surface>,
     /// 右下的临时提示（复制完弹一条，`TOAST_TTL` 后自消）
     toast: Option<Toast>,
+    /// 上一帧那条「回到底部」提示条的矩形（点击命中用；`Rect::default()` = 这帧没画）
+    back_to_bottom: Rect,
+    /// 鼠标正悬在提示条上（像 button 的 hover 那样亮起来；每帧渲染时没画就归零）
+    hover_back_to_bottom: bool,
     /// 系统剪贴板写入句柄（**长活**：见 `clipboard::Copier`——写完就 drop 会把屏幕砸花）
     copier: clipboard::Copier,
     frame: u64,
@@ -459,6 +465,8 @@ impl App {
             caret: None,
             drag: None,
             toast: None,
+            back_to_bottom: Rect::default(),
+            hover_back_to_bottom: false,
             copier: clipboard::Copier::with_mode(clipboard_mode),
             frame: 0,
             needs_draw: true,
@@ -676,6 +684,10 @@ impl App {
             // 事件名跟「画面往哪动」不是一回事（各终端 / 系统设置不一样），别凭名字直觉改反。
             MouseEventKind::ScrollUp => self.wheel(mouse, -3),
             MouseEventKind::ScrollDown => self.wheel(mouse, 3),
+            // 悬停：只关心「回到底部」那条（要像 button 那样亮起来）—— 别的面没有 hover 态
+            MouseEventKind::Moved => {
+                self.hover_back_to_bottom = inside(self.back_to_bottom, mouse.column, mouse.row);
+            }
             // 没按在任何一个面上（底栏 / 空白）就不起选区
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
@@ -703,6 +715,12 @@ impl App {
                         self.input.clear_selection();
                         self.transcript.selection = None;
                     }
+                    // 「回到底部」提示条：按下即回底（不产生选区，也不进 `drag`——它没有「拖」这个动作）
+                    Some(Surface::BackToBottom) => {
+                        self.input.clear_selection();
+                        self.transcript.selection = None;
+                        self.body_mut().scroll_to_bottom();
+                    }
                     None => self.transcript.selection = None,
                 }
             }
@@ -716,7 +734,7 @@ impl App {
                     }
                 }
                 Some(Surface::Scrollbar) => self.scrollbar_jump(mouse.row),
-                Some(Surface::Popover) => {}
+                Some(Surface::Popover | Surface::BackToBottom) => {}
                 None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
@@ -794,6 +812,9 @@ impl App {
             Some(Surface::Input)
         } else if inside(self.bar, column, row) {
             Some(Surface::Scrollbar)
+        } else if inside(self.back_to_bottom, column, row) {
+            // 提示条盖在正文最后一行上 → 必须排在 `Log` 之前（否则点它会被当成点那条 cell）
+            Some(Surface::BackToBottom)
         } else if inside(self.body, column, row) {
             Some(Surface::Log)
         } else if inside(self.popover_area, column, row) {
@@ -847,8 +868,8 @@ impl App {
         let text = match target {
             Surface::Log => self.body_mut().take_selection_text(),
             Surface::Input => self.input.take_selection(),
-            // 滚动条 / 信息面板上没有文本可取（松开就是结束拖动了）
-            Surface::Scrollbar | Surface::Popover => None,
+            // 滚动条 / 信息面板 / 回底提示条上没有文本可取（松开就是结束拖动了）
+            Surface::Scrollbar | Surface::Popover | Surface::BackToBottom => None,
         };
         let Some(text) = text else {
             return;
@@ -869,6 +890,48 @@ impl App {
             ok,
             until: Instant::now() + TOAST_TTL,
         });
+    }
+
+    /// 滚上去了（没贴底）就在正文最后一行正中浮一条 `↓ 回到底部 · esc`（**点它也能回底**）。
+    ///
+    /// 为什么要这条：右缘的滚动条 thumb 只说得出「不在底部」——不说哪个键能回去。
+    /// 判据是 `Transcript::scroll`（距底行数，0 = 贴底跟随）；**不报行数**——
+    /// 工具调用一直在跑，那个数字每帧都在跳，只会碍眼。
+    ///
+    /// **面板/对话框开着时不画**：那时候顶层是面板（`Esc` 先去收它、不先回底，见
+    /// [`Self::on_escape`]）——屏幕上还挂着一条写着 `esc` 的字就与行为不符了。
+    /// tab 里照写 `esc`：那儿的 `esc` 也是先回底（滚上去时）、贴底才退出 tab。
+    ///
+    /// 矩形记进 `back_to_bottom`（[`Self::surface_at`] 拿它判点击）。
+    fn paint_back_to_bottom(&mut self, frame: &mut Frame, body: Rect, panel_open: bool) {
+        self.back_to_bottom = Rect::default();
+        let back = self.body().scroll_value();
+        if panel_open || back == 0 || body.width == 0 || body.height == 0 {
+            // 没画出来就没有可悬停的东西（提示条一消失， hover 态跟着清）
+            self.hover_back_to_bottom = false;
+            return;
+        }
+        let text = " ↓ 回到底部 · esc ";
+        // 窗口极窄时宽度夹到正文宽（`Paragraph` 自己会截断）
+        let width = (Line::from(text).width() as u16).min(body.width);
+        let rect = Rect {
+            x: body.x + (body.width - width) / 2,
+            y: body.y + body.height - 1,
+            width,
+            height: 1,
+        };
+        let style = if self.hover_back_to_bottom {
+            // 悬停 = 像 button 那样亮起来（accent 底 + accent_text 字，与选区同一对色）
+            self.palette.style_selection()
+        } else {
+            // 常态：实底（`code_bg` = base）盖住底下那行字，像 codex 那个提示条
+            Style::default()
+                .fg(self.palette.accent)
+                .bg(self.palette.code_bg)
+        };
+        self.back_to_bottom = rect;
+        frame.render_widget(Clear, rect);
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
     }
 
     /// 右下角浮一条临时提示：`Clear` 先把底下的内容擦掉，再画一个小盒子。
@@ -2227,13 +2290,20 @@ impl App {
 
     /// `Esc`（对话视图）：按优先级依次收面板 / 停回合 / 收选区 / 清输入。
     fn on_escape(&mut self) {
-        // 在某个 tab 里：`Esc` **只有一个意思 —— 退出**（回对话）。
+        // 在某个 tab 里：`Esc` 是**逐层退**——先回底（如果滚上去了），再退出 tab。
         //
         // tab 是**只读窗口**（见 [`Self::close_active_tab`]）：收掉它不丢任何东西，所以退出
         // 不该以“打断里面那个 agent 这一轮”为代价 —— 那是不可逆的，也不是导航该干的事。
         // 停 agent 走别的入口：`/cancel`（空参 = 当前 tab 的那个）。
+        //
+        // 回底优先：那一下是可见的反馈（屏幕直接跳到最新），且和提示条上写的 `esc` 一致
+        // （tab 里也写 `esc`，见 [`Self::paint_back_to_bottom`]）。贴底时这一发才轮到退出。
         if self.tabs.active_key().is_some() {
-            self.close_active_tab();
+            if self.body().scroll_value() > 0 {
+                self.body_mut().scroll_to_bottom();
+            } else {
+                self.close_active_tab();
+            }
             return;
         }
         // 叠着的东西（`/task` 快照 / 扩展提问）：`Esc` 收**栈顶**那一层。
@@ -2258,6 +2328,14 @@ impl App {
         } else if self.input.has_selection() {
             // 输入框里的选区同理（先收选区，再轮到面板 / 停回合）
             self.input.clear_selection();
+        } else if self.transcript.scroll_value() > 0 {
+            // 滚在历史里：这一下 Esc = 回底（屏幕直接跳到最新，看得见的反馈）。
+            // 位置是刻意的：
+            //   - **排在 `busy`（停回合）之后** → 回合在跑时第一下仍然是停，唯一停止键不变钝；
+            //     滚上去看历史时想停 = 按两下（同「面板开着要两下」那个既有的逐层退）。
+            //   - **排在「清输入」之前** → 按提示条上写的 `esc` 不会把输入框里的草稿吃掉（不可逆）。
+            //   - 排在两个选区之后：选区是屏幕上看得见的高亮，既有原则就是先收它。
+            self.transcript.scroll_to_bottom();
         } else if !self.input.is_empty() {
             self.input.clear();
         }
@@ -3303,8 +3381,13 @@ impl App {
 
         let now = Instant::now();
         self.sync_tabs(now);
+        // 先算好（下面的 `Paragraph::new(rows)` 会把 `rows` move 走）：「面板开着」是
+        // 回底提示条不画的条件之一（见 `paint_back_to_bottom`）。
+        let panel_open = !rows.is_empty();
         self.render_body(frame, body);
-        if !rows.is_empty() {
+        let body_rect = self.body;
+        self.paint_back_to_bottom(frame, body_rect, panel_open);
+        if panel_open {
             frame.render_widget(Paragraph::new(rows), popover);
         }
         self.render_input(frame, input);
@@ -5977,6 +6060,195 @@ mod tests {
         // 裸 ↑/↓ （无 Alt）仍然是输入框的历史 / 光标，不能误伤
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.transcript.scroll_value(), 0, "不加 Alt 不该滚历史区");
+    }
+
+    /// 「回到底部」提示条：没贴底才画，贴底就没了（不报行数 —— 工具调用一直在跑，
+    /// 那个数字每帧都在跳）。
+    #[test]
+    fn back_to_bottom_hint_follows_the_scroll_offset() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.transcript.cells.push(Cell::User(long));
+
+        let text = app.render_to_string(60, 12);
+        assert!(app.transcript.max_scroll() > 8, "内容得比可视区高");
+        assert!(text.contains("第 39 行"), "贴底看的是最新那段：{text}");
+        assert!(!text.contains("回到底部"), "贴底不该有提示：{text}");
+
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.transcript.scroll_value(), 8);
+        let text = app.render_to_string(60, 12);
+        assert!(text.contains("↓ 回到底部 · esc"), "滚上去该有提示：{text}");
+        assert!(!text.contains("还有"), "提示里不该带行数：{text}");
+
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let text = app.render_to_string(60, 12);
+        assert!(!text.contains("回到底部"), "回到底部提示该跟着消失：{text}");
+    }
+
+    /// tab 里的 `Esc` 是**逐层退**：滚上去时第一下先回底（提示条上也写着 `esc`），
+    /// 贴底了第二下才退出 tab（= 回对话）。
+    #[test]
+    fn esc_in_a_tab_scrolls_to_bottom_before_closing_the_tab() {
+        use crate::ui::{Msg, TabLine, TabOp};
+
+        let mut app = test_app();
+        let lines: Vec<TabLine> = (0..40)
+            .map(|i| TabLine {
+                text: format!("第 {i} 行"),
+                style: crate::ui::TabStyle::Plain,
+            })
+            .collect();
+        app.on_ui(Msg::Tab {
+            key: "board:B".into(),
+            op: TabOp::Open { label: "B".into() },
+        });
+        app.on_ui(Msg::Tab {
+            key: "board:B".into(),
+            op: TabOp::Push { lines },
+        });
+        app.command("tab board:B");
+        assert_eq!(app.tabs.active_key(), Some("board:B"));
+
+        // 先排版一帧，再滚上去
+        app.render_to_string(80, 12);
+        assert!(app.body().max_scroll() > 4, "tab 正文得比可视区高");
+        app.body_mut().scroll(5);
+        let text = app.render_to_string(80, 12);
+        assert!(
+            text.contains("↓ 回到底部 · esc"),
+            "tab 里也写 esc（那一发先回底）：{text}"
+        );
+
+        // 第一发 Esc：回底，**不**退 tab
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.tabs.active_key(), Some("board:B"), "第一发不该退 tab");
+        assert_eq!(app.body().scroll_value(), 0, "Esc 该回底");
+
+        // 第二发（已贴底）：退出 tab，回对话
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tabs.active_key().is_none(), "贴底后 Esc 该退出 tab");
+    }
+
+    /// 提示条是**可点的**（同 codex）：点它 = 回底；不产生选区。
+    #[test]
+    fn clicking_the_back_to_bottom_hint_scrolls_back() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.transcript.cells.push(Cell::User(long));
+        app.render_to_string(60, 12);
+        app.transcript.scroll(8);
+        app.render_to_string(60, 12); // 让提示条的矩形落进 `App`
+
+        let hint = app.back_to_bottom;
+        assert!(hint.width > 0 && hint.height == 1, "滚上去该画出提示条");
+        assert_eq!(
+            app.surface_at(hint.x, hint.y),
+            Some(Surface::BackToBottom),
+            "提示条压在正文最后一行上，得在 `Log` 之前命中"
+        );
+
+        // 点一下（按下 + 松开）→ 回底、不留选区
+        let (x, y) = (hint.x + 1, hint.y);
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(app.transcript.scroll_value(), 0, "点提示条该回底");
+        assert!(app.transcript.selection.is_none(), "回底不该起选区");
+
+        // 贴底之后那一格回到正常的「消息流」命中
+        app.render_to_string(60, 12);
+        assert_eq!(app.surface_at(x, y), Some(Surface::Log));
+    }
+
+    /// 鼠标悬停在提示条上要像按钮那样亮起来（accent 底），移开就恢复。
+    #[test]
+    fn hovering_the_back_to_bottom_hint_highlights_it() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.transcript.cells.push(Cell::User(long));
+        app.render_to_string(60, 12);
+        app.transcript.scroll(8);
+        let buf = render_buffer(&mut app, 60, 12);
+
+        let hint = app.back_to_bottom;
+        assert!(hint.width > 0, "滚上去该画出提示条");
+        assert_ne!(
+            buf[(hint.x, hint.y)].style().bg,
+            Some(app.palette.accent),
+            "没悬停时不是按钮态"
+        );
+
+        // 鼠标移到提示条上 → 亮起来（同选中高亮那一对色）
+        app.on_mouse(mouse(MouseEventKind::Moved, hint.x + 1, hint.y));
+        let buf = render_buffer(&mut app, 60, 12);
+        assert_eq!(
+            buf[(hint.x, hint.y)].style().bg,
+            Some(app.palette.accent),
+            "悬停该高亮"
+        );
+        assert_eq!(
+            buf[(hint.x, hint.y)].style().fg,
+            Some(app.palette.accent_text),
+            "hover 的文字色 = accent_text（accent 底上的）"
+        );
+
+        // 鼠标移开 → 恢复常态
+        app.on_mouse(mouse(MouseEventKind::Moved, 0, 0));
+        let buf = render_buffer(&mut app, 60, 12);
+        assert_ne!(
+            buf[(hint.x, hint.y)].style().bg,
+            Some(app.palette.accent),
+            "移开该恢复"
+        );
+    }
+
+    /// Esc 的「回底」排在 `busy`（停回合）之后、「清输入」之前：
+    /// 滚上去时那一下 = 回底（不碰草稿），贴底之后才轮到清输入。
+    #[test]
+    fn escape_scrolls_back_before_clearing_the_draft() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.transcript.cells.push(Cell::User(long));
+        app.render_to_string(60, 12);
+        app.input.set_text("半句草稿");
+
+        app.transcript.scroll(8);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.transcript.scroll_value(), 0, "第一下 Esc 回底");
+        assert_eq!(app.input.text(), "半句草稿", "回底不该顺手把草稿清了");
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.input.is_empty(), "贴底之后 Esc 才轮到清输入");
+    }
+
+    /// 面板开着时不画那条提示（那时顶层是面板，Esc 先收它）——
+    /// 否则屏幕上挂着一条写着 `esc` 的字，按下去却是另一个意思。
+    #[test]
+    fn back_to_bottom_hint_hides_while_a_panel_is_open() {
+        let mut app = test_app();
+        let long: String = (0..40).map(|i| format!("第 {i} 行\n")).collect();
+        app.transcript.cells.push(Cell::User(long));
+        app.render_to_string(60, 20);
+        app.transcript.scroll(8);
+        assert!(
+            app.render_to_string(60, 20).contains("回到底部"),
+            "先滚上去：提示条在"
+        );
+
+        // 面板要跟着输入框的文本走（输入一变就收，见 `popover::Popovers::on_input`）
+        app.input.set_text("/task");
+        app.popovers.show_info(popover::InfoState {
+            for_input: "/task".to_string(),
+            body: vec![("row-0".to_string(), 0)],
+            is_tasks: false,
+            scroll: 0,
+        });
+        let text = app.render_to_string(60, 20);
+        assert!(!text.contains("回到底部"), "面板开着不该有回底提示：{text}");
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.popovers.is_empty(), "Esc 先去收面板");
+        assert_eq!(app.transcript.scroll_value(), 8, "收面板这一下不该顺手回底");
     }
 
     /// 内容变短（工具行结算、`/clear` 之类）时，旧的偏移也得跟着夹回去——
