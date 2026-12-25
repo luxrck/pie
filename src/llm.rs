@@ -1788,8 +1788,13 @@ impl StreamState {
         }
         if let Some(c) = delta.content.filter(|s| !s.is_empty()) {
             self.content.push_str(&c);
-            answered.store(true, Ordering::Relaxed);
-            on_chunk(ChunkEvent::ContentDelta(c));
+            // 首段有效正文前的空白留在本次尝试里。重试时丢弃，成功时连同缩进一起发出。
+            if answered.load(Ordering::Relaxed) {
+                on_chunk(ChunkEvent::ContentDelta(c));
+            } else if !c.trim().is_empty() {
+                answered.store(true, Ordering::Relaxed);
+                on_chunk(ChunkEvent::ContentDelta(self.content.clone()));
+            }
         }
         for tc in delta.tool_calls.unwrap_or_default() {
             let index = tc.index.unwrap_or(0) as usize;
@@ -1805,7 +1810,9 @@ impl StreamState {
                 slot.function.name = name;
             }
             slot.function.arguments.push_str(&arguments);
-            answered.store(true, Ordering::Relaxed);
+            if !answered.swap(true, Ordering::Relaxed) && !self.content.is_empty() {
+                on_chunk(ChunkEvent::ContentDelta(self.content.clone()));
+            }
             on_chunk(ChunkEvent::ToolCallDelta {
                 index,
                 id: slot.id.clone(),
@@ -2241,6 +2248,73 @@ mod tests {
             .await
             .expect("空回复该被重试掉");
         assert_eq!(out.content.as_deref(), Some("好了"));
+    }
+
+    #[tokio::test]
+    async fn audit_whitespace() {
+        let url = fake_sse_endpoint_seq(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ]);
+        let config = Config {
+            model: "m".into(),
+            base_url: url,
+            api_key: "k".into(),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let out = LlmClient::new(&config)
+            .expect("client")
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .expect("空回复该被重试掉");
+        assert_eq!(out.content.as_deref(), Some("好了"));
+    }
+
+    #[tokio::test]
+    async fn recheck_whitespace_stream() {
+        let url = fake_sse_endpoint_seq(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ]);
+        let config = Config {
+            model: "m".into(),
+            base_url: url,
+            api_key: "k".into(),
+            max_retries: 1,
+            ..Default::default()
+        };
+        let mut emitted = String::new();
+        let out = LlmClient::new(&config)
+            .expect("client")
+            .complete(&[], &[], RequestOptions::default(), |ev| {
+                if let ChunkEvent::ContentDelta(text) = ev {
+                    emitted.push_str(&text);
+                }
+            })
+            .await
+            .expect("空回复该被重试掉");
+        assert_eq!(emitted, out.content.unwrap());
     }
 
     /// 对照：**吐过正文**再断的不能重试（重来会把那半句说两遍）。
@@ -2936,6 +3010,34 @@ mod tests {
     ) -> Result<(), LlmError> {
         let chunk: StreamChunkWire = serde_json::from_value(v).unwrap();
         state.absorb(chunk, &mut |c| seen.push(c), answered)
+    }
+
+    #[test]
+    fn stream_keeps_indentation_once_the_answer_starts() {
+        let mut state = StreamState::default();
+        let answered = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        for part in ["  ", "\n  ", "code", " "] {
+            absorb_json(
+                &mut state,
+                json!({"choices":[{"delta":{"content":part}}]}),
+                &mut seen,
+                &answered,
+            )
+            .unwrap();
+            if !answered.load(Ordering::Relaxed) {
+                assert!(seen.is_empty());
+            }
+        }
+        let emitted: String = seen
+            .into_iter()
+            .filter_map(|ev| match ev {
+                ChunkEvent::ContentDelta(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, "  \n  code ");
+        assert_eq!(state.into_result().unwrap().content.unwrap(), emitted);
     }
 
     #[test]

@@ -167,8 +167,9 @@ struct Persist {
     /// 每来一条消息就追加进 `session.jsonl`？（普通会话 `true`；**暂存会话 `false`** ——
     /// 它攒着，直到 `save()` 提升时一次写清。写盘就只在 [`Session::flush_append`] 一处判。）
     autosave: bool,
-    /// 已经落盘的 entry 条数（只追加的游标）。
-    saved: std::sync::atomic::AtomicUsize,
+    /// 只有整批同步成功才推进这两个游标。None 表示必须排他创建日志。
+    saved: usize,
+    cursor: Option<crate::entry::Cursor>,
 }
 
 /// 附件登记：会话内副本的 `file_id` 缓存 + 文档预算流水。
@@ -212,7 +213,7 @@ pub struct Session {
     /// 写法**一模一样**（压缩 / spill / 租约 / 收件箱全照常），只是 `durable == false`：
     /// `save()` 会把它 `rename` 到 `<sessions>/<id>/`（“提升”），而 `Drop` 时没提升的会被删。
     pub path: PathBuf,
-    /// 落盘状态：能不能丢 / 要不要自动写 / 要不要整份重写 / 写到第几条。
+    /// 落盘状态：生命周期、自动保存与日志游标。
     persist: Persist,
     /// 配置快照（压缩水位 / 压缩参数（含保护窗口）/ 数据目录都从它取）。
     pub config: Config,
@@ -550,7 +551,7 @@ impl Session {
     /// **打开一个会话目录**：已经有会话就 [`Session::load`]，没有就 [`Session::new`]（空会话）。
     ///
     /// 这是“不关心第一次还是第 N 次”的入口；要断言状态就用 `load`（必须在）/ `new`
-    /// （必须空）。注意裸 `new` **不查撞车**（同目录再 new 会把两条 header 追进同一个文件），
+    /// （必须空）。裸 `new` 到首次写入时才会检查冲突，
     /// 所以“按目录打开”一律走这条。
     pub fn open(
         dir: &Path,
@@ -607,14 +608,41 @@ impl Session {
     ///
     /// 父的原文不进本会话文件（`header.fork` 只是指针），所以每次载入都要去父文件投影一次。
     /// 失败给的是**可操作**的错（"改用 Inherit::Brief"），因为 fork 点被父的压缩/压实毁掉是常态。
-    fn materialize_fork(
-        &mut self,
-        dir: &Path,
-        prefix_ids: &mut Vec<Option<String>>,
-    ) -> Result<(), String> {
-        let Some(fork) = self.journal.header.fork.clone() else {
+    fn materialize_fork(&mut self, dir: &Path) -> Result<(), String> {
+        let Some(fork) = &self.journal.header.fork else {
             return Ok(());
         };
+        // 子会话第一次 /clear 已将前缀一起收进窗口，不能再插一遍。
+        if self.journal.entries.iter().any(|e| {
+            matches!(e,
+                crate::entry::Entry::Compaction { compaction, .. }
+                    if compaction.kind == crate::entry::CompactionKind::Session
+                        && compaction.range.is_some()
+                        && compaction.path.as_deref().is_some_and(Path::is_file)
+            )
+        }) {
+            return Ok(());
+        }
+        let prefix = Self::fork_prefix(dir, fork, 0)?;
+        self.prefix_len = prefix.len();
+        self.messages.splice(1..1, prefix);
+        Ok(())
+    }
+
+    /// 把「这个 fork 点之前的全部历史」物化出来。**递归**：父自己可能也是 fork 出来的
+    /// （孙会话），它的前缀住在祖父文件里 —— 只读父文件拿到的只有父自己那几句。
+    fn fork_prefix(
+        dir: &Path,
+        fork: &crate::entry::Fork,
+        depth: usize,
+    ) -> Result<Vec<Message>, String> {
+        // 深度上限：防手改出环（A → B → A）把栈打穿
+        if depth >= 16 {
+            return Err(format!(
+                "fork 链太深（第 {depth} 层还指向 {}），可能成环了",
+                fork.session
+            ));
+        }
         let parent_dir = dir.join(&fork.path);
         let parent_log = crate::entry::read(&parent_dir.join(crate::entry::FILE)).map_err(|e| {
             format!(
@@ -623,24 +651,15 @@ impl Session {
                 parent_dir.display()
             )
         })?;
-        let parent_proj =
-            crate::entry::project(&parent_log, Some(&fork.entry)).map_err(|e| {
-                format!(
-                    "fork 点 {} 已不在父会话里（父可能被压缩/压实过）：{e} \n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话",
-                    fork.entry
-                )
-            })?;
-        let mut prefix: Vec<Message> = Vec::new();
-        for (m, id) in parent_proj.messages.into_iter().zip(parent_proj.ids) {
-            if m.role == "system" {
-                continue;
-            }
-            prefix.push(m);
-            prefix_ids.push(id);
-        }
-        self.prefix_len = prefix.len();
-        self.messages.splice(1..1, prefix);
-        Ok(())
+        let mut prefix = match &parent_log.header.fork {
+            Some(up) => Self::fork_prefix(&parent_dir, up, depth + 1)?,
+            None => Vec::new(),
+        };
+        let history = crate::entry::fork_history(&parent_log, &fork.entry).map_err(|e| {
+            format!("无法恢复父会话的 fork 点 {}：{e}\n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话", fork.entry)
+        })?;
+        prefix.extend(Self::fork_messages(&history));
+        Ok(prefix)
     }
 
     /// 从会话目录恢复：主路是 `session.jsonl`（header + entry 投影），老会话回退
@@ -658,15 +677,12 @@ impl Session {
         let log_path = dir.join(crate::entry::FILE);
         let mut restored: Vec<Message> = Vec::new();
         let mut restored_ids: Vec<Option<String>> = Vec::new();
-        let mut prefix_ids: Vec<Option<String>> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         if log_path.exists() {
-            let journal = crate::entry::read(&log_path)?;
+            let (journal, cursor) = crate::entry::read_snapshot(&log_path)?;
             let proj = crate::entry::project(&journal, None)?;
-            session
-                .persist
-                .saved
-                .store(journal.entries.len(), std::sync::atomic::Ordering::Relaxed);
+            session.persist.saved = journal.entries.len();
+            session.persist.cursor = Some(cursor);
             if session.title.is_none() {
                 session.title = proj.title.clone();
             }
@@ -696,7 +712,7 @@ impl Session {
             }
             restored = msgs;
             // fork-delta：父前缀住在**父会话文件**里 → 按 header.fork 物化到那个点
-            session.materialize_fork(dir, &mut prefix_ids)?;
+            session.materialize_fork(dir)?;
         } else {
             let messages_path = dir.join(MESSAGES_FILE);
             // **按字节读、逐行容错**：一行坏就整份会话打不开（`-r` 直接报错）比丢那一行差得多。
@@ -830,7 +846,8 @@ impl Session {
         // 视图的 entry id 表（压缩记账要用）：system + 父前缀 + 窗口摘要（None）+ 自己的
         let mut ids: Vec<Option<String>> = Vec::with_capacity(session.messages.len());
         ids.push(session.journal.entries.first().map(|e| e.id().to_string()));
-        ids.extend(prefix_ids);
+        // 父级 id 只在父日志内有效，不能成为本会话压缩操作的端点。
+        ids.extend(std::iter::repeat_n(None, session.prefix_len));
         ids.extend(std::iter::repeat_n(None, window_count));
         ids.extend(restored_ids);
         ids.resize(session.messages.len(), None); // 老格式（v1）没有 id → 补 None
@@ -1093,19 +1110,8 @@ impl Session {
         }
     }
 
-    /// 把父的**前缀**装进来（`Pie::fork` 的内部实现，**不对外**）。
-    ///
-    /// - `fork = Some((点, 父 id))`：fork-delta —— 只记"我从父的哪个 entry 长出来"，父历史留在父文件里；
-    /// - `fork = None`：内联复制（父没有落盘文件可指）—— 前缀写成自己的 `message` entries（纯追加）。
-    ///
-    /// 只收 `user` / `assistant` 的**文本**：`system` 是会话自己的（不能有两条），
-    /// 工具消息丢掉（前缀里没有配对的 `tool_calls`，原样回传会被服务端 400）。
-    /// 插在现有 system 之后、其余消息之前；`turn_count` 按 user 条数累加。
-    pub(crate) fn fork_delta(
-        &mut self,
-        history: &[Message],
-        fork: Option<(crate::entry::Fork, Option<String>)>,
-    ) {
+    /// 创建和重载 fork 都只继承用户与助手的文本。
+    fn fork_messages(history: &[Message]) -> Vec<Message> {
         let mut seeded: Vec<Message> = Vec::new();
         for m in history {
             if m.compaction.is_some() || m.role == "system" {
@@ -1124,6 +1130,23 @@ impl Session {
                 Message::user(text)
             });
         }
+        seeded
+    }
+
+    /// 把父的**前缀**装进来（`Pie::fork` 的内部实现，**不对外**）。
+    ///
+    /// - `fork = Some((点, 父 id))`：fork-delta —— 只记"我从父的哪个 entry 长出来"，父历史留在父文件里；
+    /// - `fork = None`：内联复制（父没有落盘文件可指）—— 前缀写成自己的 `message` entries（纯追加）。
+    ///
+    /// 只收 `user` / `assistant` 的**文本**：`system` 是会话自己的（不能有两条），
+    /// 工具消息丢掉（前缀里没有配对的 `tool_calls`，原样回传会被服务端 400）。
+    /// 插在现有 system 之后、其余消息之前；`turn_count` 按 user 条数累加。
+    pub(crate) fn fork_delta(
+        &mut self,
+        history: &[Message],
+        fork: Option<(crate::entry::Fork, Option<String>)>,
+    ) {
+        let seeded = Self::fork_messages(history);
         if seeded.is_empty() && fork.is_none() {
             return;
         }
@@ -2595,18 +2618,8 @@ impl Session {
         if !self.persist.durable {
             self.promote()?;
         }
-        let dir = self.path.clone();
-        fs::create_dir_all(&dir).map_err(|e| format!("创建会话目录失败 {}: {e}", dir.display()))?;
-        // **meta.json 已退场**：会话的全部真相（消息 / 标题 / 模型选择 / cwd / 压缩流水 /
-        // 工具状态 / 用量 / 窗口块）都在 `session.jsonl` 里 —— 目录里不再有第二份可变元数据。
-        // 老会话留下的 meta.json 不去动它（`load` 只当 fallback 读）。
-
         // 手改状态（或没走完整回合）也要落：只在真变了时才会多写条目
         self.flush_custom_state();
-        // ---- 真相层：`session.jsonl` —— **纯追加** ----
-        // 首次写（文件不存在）：`create` 写 header + 追加全部 entries；
-        // 之后只把 `saved..` 的新 entry 追加到尾巴，旧行逐字节不动。
-        let log_path = dir.join(crate::entry::FILE);
         // 会话 cwd 变了就补一条 `cwd_change`。口径是**会话的** cwd（`effective_cwd`：
         // `config.cwd` > 进程 cwd）：SDK 的 `Pie::open(dir)` 不 chdir，写进程 cwd 会把
         // “这条会话在 dir 里干活”记成别处，`-r` 之后就对不上了。
@@ -2627,29 +2640,12 @@ impl Session {
                 cwd,
             });
         }
-        let mut saved = self
-            .persist
-            .saved
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if !log_path.exists() {
-            crate::entry::create(&log_path, &self.journal.header)?;
-            saved = 0;
-        }
-        if saved < self.journal.entries.len() {
-            for entry in self.journal.entries.iter().skip(saved) {
-                crate::entry::append(&log_path, entry)?;
-            }
-            self.persist.saved.store(
-                self.journal.entries.len(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        Ok(())
+        self.commit_entries()
     }
 
     /// **提升**：`<sessions>/.staging/<id>/` → `<sessions>/<id>/`。
     ///
-    /// - 目录已经写过（`flush_append` 建过）→ `rename`，同 FS 零拷贝；
+    /// - 目录已经写过（压缩原文或附件）→ `rename`，同 FS 零拷贝；
     /// - 还没写过 → 只改 `path`，后面的 `create_dir_all` 会建在最终位置；
     /// - 目标已存在 → **报错**，不覆盖别人的会话（名字即身份）。
     ///
@@ -2667,7 +2663,9 @@ impl Session {
                 target.display()
             ));
         }
-        if self.path.exists() {
+        let from = self.path.clone();
+        let renamed = self.path.exists();
+        if renamed {
             if let Some(parent) = target.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)
             {
@@ -2676,14 +2674,79 @@ impl Session {
             std::fs::rename(&self.path, &target).map_err(|e| {
                 format!(
                     "提升会话失败（{} → {}）：{e}",
-                    self.path.display(),
+                    from.display(),
                     target.display()
                 )
             })?;
         }
         self.path = target;
         self.persist.durable = true;
+        self.persist.autosave = true;
+        if renamed {
+            // 目录换了地方 → 账本 / 视图里记的**旧绝对路径**（压缩原文、窗口块）全部作废：
+            // `/clear` 归档的窗口块指向 `.staging/…`（rename 后不存在了）→ 窗口摘要重建不出来，
+            // `history()` 也展不开。趁着刚搬完赶紧改过来。
+            self.rebase_paths(&from);
+        }
         Ok(())
+    }
+
+    /// 会话目录搬家后：把账本 / 视图里的旧绝对路径换到当前目录下（只换带旧前缀的）。
+    fn rebase_paths(&mut self, from: &Path) {
+        let to = self.path.clone();
+        let fix = |p: &Path| -> PathBuf {
+            match p.strip_prefix(from) {
+                Ok(rest) => to.join(rest),
+                Err(_) => p.to_path_buf(),
+            }
+        };
+
+        for w in &mut self.compaction.windows {
+            *w = fix(w);
+        }
+        for e in &mut self.compaction.events {
+            match e {
+                crate::event::CompactEvent::Tool { path, .. }
+                | crate::event::CompactEvent::Turn { path, .. }
+                | crate::event::CompactEvent::Session { path, .. } => *path = fix(path),
+            }
+        }
+        // 暂存阶段没有写过日志，第一次提交前更新结构化路径和给模型看的头区。
+        // 只改由压缩器生成的路径，不替换用户正文中恰好相同的字符串。
+        for m in &mut self.messages {
+            Self::rebase_message(m, &fix);
+        }
+        for e in &mut self.journal.entries {
+            if let crate::entry::Entry::Compaction { compaction, .. } = e
+                && let Some(p) = &mut compaction.path
+            {
+                let new = fix(p);
+                if let Some(text) = &mut compaction.text {
+                    context::rebase_summary(text, p, &new);
+                }
+                *p = new;
+            }
+        }
+        self.view_rev += 1;
+    }
+
+    fn rebase_message(m: &mut Message, fix: &impl Fn(&Path) -> PathBuf) {
+        let Some(compaction) = &mut m.compaction else {
+            return;
+        };
+        let path = match compaction {
+            Compaction::Tool { path }
+            | Compaction::Turn {
+                path: Some(path), ..
+            }
+            | Compaction::Session { path, .. } => path,
+            Compaction::Turn { path: None, .. } => return,
+        };
+        let new = fix(Path::new(path));
+        if let Some(Content::Text(text)) = &mut m.content {
+            context::rebase_summary(text, Path::new(path), &new);
+        }
+        *path = new.display().to_string();
     }
 
     /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
@@ -2713,44 +2776,25 @@ impl Session {
         id
     }
 
-    /// 把还没落盘的 entry 追加进 `session.jsonl`（失败只警告，不炸回合）。
-    ///
-    /// - 第一次写：先建目录 + 写 header（`entry::create`），之后一律追加。
+    /// 手动保存和消息自动落盘共用同一份游标和写锁。
+    fn commit_entries(&mut self) -> Result<(), String> {
+        let cursor = crate::entry::commit(
+            &self.path.join(crate::entry::FILE),
+            self.persist.cursor,
+            &self.journal.header,
+            &self.journal.entries[self.persist.saved..],
+        )?;
+        self.persist.cursor = Some(cursor);
+        self.persist.saved = self.journal.entries.len();
+        Ok(())
+    }
+
     fn flush_append(&mut self) {
-        if !self.persist.autosave {
-            return;
+        if self.persist.autosave
+            && let Err(e) = self.commit_entries()
+        {
+            crate::notice::warn(format!("会话落盘失败: {e}"));
         }
-        let saved = self
-            .persist
-            .saved
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if saved >= self.journal.entries.len() {
-            return;
-        }
-        let path = self.path.join(crate::entry::FILE);
-        if !path.exists() {
-            if let Err(e) = std::fs::create_dir_all(&self.path) {
-                crate::notice::warn(format!("会话目录建不出来 {}: {e}", self.path.display()));
-                return;
-            }
-            if let Err(e) = crate::entry::create(&path, &self.journal.header) {
-                crate::notice::warn(format!("会话文件建不出来 {}: {e}", path.display()));
-                return;
-            }
-        }
-        for entry in self.journal.entries.iter().skip(saved) {
-            if let Err(e) = crate::entry::append(&path, entry) {
-                crate::notice::warn(format!("会话落盘失败 {}: {e}", path.display()));
-                return; // 记着 `saved` 没动，下次事件再试
-            }
-            self.persist
-                .saved
-                .store(saved + 1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.persist.saved.store(
-            self.journal.entries.len(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     /// 记一条 `llm_change`（模型 + 思考深度的**当前值**）。
@@ -2954,7 +2998,13 @@ impl Session {
     /// 真正干活的那版（`history_arc` 唯一的慢路径）。
     fn expand_history(&self) -> Vec<Message> {
         let mut out: Vec<Message> = Vec::new();
-        for m in &self.messages {
+        self.expand_into(&self.messages, &mut out, 0);
+        out
+    }
+
+    // 窗口可包含轮次摘要，轮次又可包含工具预览。最多向下展开这两层。
+    fn expand_into(&self, messages: &[Message], out: &mut Vec<Message>, depth: usize) {
+        for m in messages {
             let raw = m
                 .compaction
                 .as_ref()
@@ -2973,7 +3023,24 @@ impl Session {
                     {
                         raws.remove(0); // 轮次级：user 留在外层，落盘的是它后面的过程
                     }
-                    out.extend(raws);
+                    if depth >= 2 || raws.is_empty() {
+                        out.push(m.clone());
+                        continue;
+                    }
+                    // 归档按内容寻址，不改写文件本身。嵌套指针在展开时迁移。
+                    if self.persist.durable
+                        && let Some(name) = self.path.file_name()
+                    {
+                        let from = self.config.storage.sessions().join(STAGING_DIR).join(name);
+                        for raw in &mut raws {
+                            Self::rebase_message(raw, &|p| {
+                                p.strip_prefix(&from)
+                                    .map(|rel| self.path.join(rel))
+                                    .unwrap_or_else(|_| p.to_owned())
+                            });
+                        }
+                    }
+                    self.expand_into(&raws, out, depth + 1);
                 }
                 // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）。
                 //
@@ -3010,7 +3077,6 @@ impl Session {
                 _ => out.push(m.clone()),
             }
         }
-        out
     }
 
     // `messages[0]` 的两件维护工作：这里的「运行时状态」与下面的 `/clear` 重建。
@@ -3061,6 +3127,7 @@ impl Session {
                             let path = ev.raw_path().to_path_buf();
                             if !self.compaction.windows.contains(&path) {
                                 self.compaction.windows.push(path);
+                                self.prefix_len = 0;
                             }
                         }
                         // 同一落盘件只留一条（旧日志里 compaction + compaction_event 各一份，
@@ -3418,7 +3485,8 @@ impl Session {
             persist: Persist {
                 durable,
                 autosave: durable,
-                saved: std::sync::atomic::AtomicUsize::new(0),
+                saved: 0,
+                cursor: None,
             },
             config: config.clone(),
             llm,
@@ -3618,8 +3686,7 @@ impl Session {
             ));
             return None;
         }
-        // ⚠ 顺序重要：**先把会话骨架落盘**。第一次 `save` 走「重建」分支，而重建只认
-        // `messages` / 工具状态 / 用量那些 —— `custom{runtime}` 不在它的视野里，反过来写就会被丢。
+        // 持有租约后先确认本会话的写入游标仍有效。
         if let Err(e) = self.save() {
             crate::notice::warn(format!("会话落盘失败（runtime 记录跳过）: {e}"));
             return None;
@@ -3677,6 +3744,7 @@ impl Session {
         // 否则「刚起来就被杀」时父侧连 pid 都读不到。
         if let Err(e) = self.save() {
             crate::notice::warn(format!("runtime 记录落盘失败: {e}"));
+            return None;
         }
         // 顺手留一份**当前快照**（[`crate::tree::RUNTIME_MARKER`]）：扫子会话的人（TUI 每秒 /
         // `/task` 面板 / 补全）读它就能拿到最新一条，不必把整个 `session.jsonl` 读一遍。
@@ -7409,5 +7477,407 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+}
+
+#[cfg(test)]
+mod audit_replay {
+    use super::*;
+    use std::io::Write;
+
+    struct Case(Config);
+    impl Case {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "pie-audit-{}-{}-{name}",
+                std::process::id(),
+                timestamp()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(Config {
+                storage: config::Storage::at(root),
+                compaction: Some(config::CompactionConfig::default()),
+                ..Default::default()
+            })
+        }
+        fn open(&self, path: &Path) -> Session {
+            Session::load(
+                path,
+                &self.0,
+                LlmClient::new(&self.0).unwrap(),
+                Registry::new(Default::default()),
+            )
+            .unwrap()
+        }
+        fn make(&self, name: &str) -> Session {
+            Session::new(
+                &self.0,
+                Some(&self.0.storage.root.join(name)),
+                LlmClient::new(&self.0).unwrap(),
+                Registry::new(Default::default()),
+            )
+        }
+        fn roundtrip(&self, mut session: Session) {
+            let path = session.path.clone();
+            session.save().unwrap();
+            let before = hist(&session);
+            drop(session);
+            assert_eq!(before, hist(&self.open(&path)));
+        }
+    }
+    impl Drop for Case {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.storage.root);
+        }
+    }
+    fn hist(s: &Session) -> Vec<String> {
+        s.history()
+            .iter()
+            .skip(1)
+            .map(Message::content_text)
+            .collect()
+    }
+    #[test]
+    fn staging_archive_survives_promotion() {
+        let c = Case::new("promotion");
+        let mut s = Session::staging(
+            &c.0,
+            LlmClient::new(&c.0).unwrap(),
+            Registry::new(Default::default()),
+        );
+        s.push_user("before clear");
+        s.clear_window().unwrap();
+        let before = hist(&s);
+        s.save().unwrap();
+        let d = s.path.clone();
+        drop(s);
+        assert_eq!(before, hist(&c.open(&d)));
+    }
+    #[test]
+    fn partial_tail_survives_next_append() {
+        let c = Case::new("partial");
+        let mut s = c.make("main");
+        s.push_user("ok");
+        s.save().unwrap();
+        let d = s.path.clone();
+        drop(s);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(crate::entry::FILE))
+            .unwrap()
+            .write_all(br#"{"type":"mess"#)
+            .unwrap();
+        let mut s = c.open(&d);
+        s.push_user("after crash");
+        c.roundtrip(s);
+    }
+    #[test]
+    fn stale_writer_cannot_hide_saved_messages() {
+        let c = Case::new("writers");
+        let mut a = c.make("main");
+        a.push_user("start");
+        a.save().unwrap();
+        let d = a.path.clone();
+        let guard = a.announce_running().unwrap();
+        let mut b = c.open(&d);
+        assert!(b.announce_running().is_none());
+        a.push_user("writer A");
+        a.save().unwrap();
+        b.push_user("writer B");
+        let _ = b.save();
+        drop(a);
+        drop(b);
+        drop(guard);
+        let back = hist(&c.open(&d));
+        assert!(back.iter().any(|m| m == "writer A"), "{back:?}");
+    }
+    #[test]
+    fn compacted_turn_keeps_tool_history() {
+        let c = Case::new("compact");
+        let mut s = c.make("main");
+        s.push_user("Q1");
+        s.push_message(Message {
+            role: "assistant".into(),
+            reasoning_content: Some(String::new()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: "t1".into(),
+                kind: "function".into(),
+                function: crate::llm::FunctionCall {
+                    name: "read".into(),
+                    arguments: r#"{"path":"x"}"#.into(),
+                },
+            }]),
+            ..Default::default()
+        });
+        s.push_message(Message::tool_result("t1", "read", "result"));
+        s.push_message(Message::assistant("answer"));
+        s.push_user("Q2");
+        assert_eq!(s.compact(context::CompactMode::Turns).turns, 1);
+        c.roundtrip(s);
+    }
+    #[test]
+    fn nested_fork_restores_grandparent() {
+        let c = Case::new("nested");
+        let mut p = c.make("parent");
+        p.push_user("parent-q");
+        p.push_message(Message::assistant("parent-a"));
+        p.save().unwrap();
+        let fork = |s: &Session, dir: &str| {
+            let mut child = c.make(dir);
+            let name = config::name_of(&s.path);
+            child.fork_delta(
+                &s.history(),
+                Some((
+                    crate::entry::Fork {
+                        session: name.clone(),
+                        path: "../..".into(),
+                        entry: s.journal.leaf().unwrap().into(),
+                    },
+                    Some(name),
+                )),
+            );
+            child
+        };
+        let mut ch = fork(&p, "parent/children/a");
+        ch.push_user("child-q");
+        ch.save().unwrap();
+        let mut gr = fork(&ch, "parent/children/a/children/b");
+        gr.push_user("grandchild-q");
+        c.roundtrip(gr);
+    }
+    #[test]
+    fn recheck_two_open_before_first_write() {
+        let c = Case::new("new");
+        let path = c.0.storage.root.join("shared");
+        let open = || {
+            Session::open(
+                &path,
+                &c.0,
+                LlmClient::new(&c.0).unwrap(),
+                Registry::new(Default::default()),
+            )
+            .unwrap()
+        };
+        let mut a = open();
+        let mut b = open();
+        a.push_user("A");
+        a.save().unwrap();
+        b.push_user("B");
+        let result = b.save();
+        assert!(result.is_err(), "第二个写入者必须重新加载");
+        let after = hist(&c.open(&path));
+        assert!(
+            after.iter().any(|m| m == "A"),
+            "after={after:?}, second save={result:?}"
+        );
+    }
+    fn tail_check(tag: &str, tail: &[u8]) {
+        let c = Case::new(tag);
+        let mut s = c.make("main");
+        s.push_user("ok");
+        s.save().unwrap();
+        let d = s.path.clone();
+        drop(s);
+        let path = d.join(crate::entry::FILE);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        if tail.is_empty() {
+            f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+        } else {
+            f.write_all(tail).unwrap();
+        }
+        drop(f);
+        let mut s = c.open(&d);
+        s.push_user("new");
+        c.roundtrip(s);
+    }
+    #[test]
+    fn recheck_no_newline() {
+        tail_check("no-eol", b"");
+    }
+    #[test]
+    fn recheck_partial_utf8() {
+        tail_check("utf8", b"{\"content\":\"\xe4\xb8");
+    }
+    #[test]
+    fn recheck_nested_tail() {
+        tail_check(
+            "nested-eof",
+            br#"{"type":"message","message":{"role":"user","content":"end"}"#,
+        );
+    }
+    fn add_step(s: &mut Session, id: &str, body: &str) {
+        s.push_message(Message {
+            role: "assistant".into(),
+            reasoning_content: Some(String::new()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: crate::llm::FunctionCall {
+                    name: "read".into(),
+                    arguments: r#"{"path":"x"}"#.into(),
+                },
+            }]),
+            ..Default::default()
+        });
+        s.push_message(Message::tool_result(id, "read", body));
+    }
+    #[test]
+    fn recheck_tool_only() {
+        let mut c = Case::new("tool");
+        c.0.compaction.as_mut().unwrap().tool = Some(config::ToolCompaction {
+            head: 1,
+            tail: 1,
+            keep_last_steps: 1,
+        });
+        let mut s = c.make("main");
+        s.push_user("Q");
+        add_step(&mut s, "t1", "abc\nsecret middle\nxyz");
+        add_step(&mut s, "t2", "done");
+        s.push_message(Message::assistant("A"));
+        assert_eq!(s.compact(context::CompactMode::Tools).tools, 1);
+        c.roundtrip(s);
+    }
+    #[test]
+    fn recheck_staging_model_text() {
+        let c = Case::new("promote");
+        let mut s = Session::staging(
+            &c.0,
+            LlmClient::new(&c.0).unwrap(),
+            Registry::new(Default::default()),
+        );
+        s.push_user("Q");
+        s.push_message(Message::assistant("reply"));
+        s.push_user("Q2");
+        assert_eq!(s.compact(context::CompactMode::Turns).turns, 1);
+        s.save().unwrap();
+        let back = c.open(&s.path);
+        let msg = &back.messages[2];
+        let path = msg.compaction.as_ref().unwrap().path().unwrap();
+        assert!(Path::new(path).exists());
+        assert!(
+            msg.content_text().contains(path),
+            "text={:?}, expected path={path}",
+            msg.content_text()
+        );
+    }
+    fn make_fork(c: &Case, p: &Session) -> Session {
+        let mut ch = c.make("parent/children/a");
+        ch.fork_delta(
+            &p.history(),
+            Some((
+                crate::entry::Fork {
+                    session: "parent".into(),
+                    path: "../..".into(),
+                    entry: p.journal.leaf().unwrap().into(),
+                },
+                Some("parent".into()),
+            )),
+        );
+        ch.push_user("child-q");
+        ch
+    }
+    #[test]
+    fn recheck_fork_tool() {
+        let c = Case::new("fork-tool");
+        let mut p = c.make("parent");
+        p.push_user("parent-q");
+        add_step(&mut p, "t1", "parent-tool");
+        p.push_message(Message::assistant("parent-a"));
+        p.save().unwrap();
+        c.roundtrip(make_fork(&c, &p));
+    }
+    #[test]
+    fn recheck_fork_archived() {
+        let c = Case::new("fork-archive");
+        let mut p = c.make("parent");
+        p.push_user("parent-q");
+        p.push_message(Message::assistant("parent-a"));
+        p.clear_window().unwrap();
+        p.save().unwrap();
+        c.roundtrip(make_fork(&c, &p));
+    }
+    #[test]
+    fn recheck_reader_does_not_truncate_live_writer() {
+        let c = Case::new("live-writer");
+        let mut s = c.make("main");
+        s.push_user("ok");
+        let _lease = s.announce_running().unwrap();
+        let path = s.path.join(crate::entry::FILE);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(br#"{"type":"mess"#).unwrap();
+        let before = fs::read(&path).unwrap();
+        let _ = crate::entry::read(&path);
+        assert_eq!(fs::metadata(&path).unwrap().len(), before.len() as u64);
+    }
+
+    #[test]
+    fn simultaneous_saves_have_exactly_one_winner() {
+        let c = Case::new("race");
+        let mut first = c.make("main");
+        first.push_user("start");
+        first.save().unwrap();
+        let path = first.path.clone();
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = (c.open(&path), c.open(&path));
+        let write = |mut s: Session, text: &str| {
+            // 先在两个独立快照上生成同一编号，再同时提交。
+            s.persist.autosave = false;
+            s.push_user(text);
+            barrier.wait();
+            s.save().is_ok()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| write(a, "A"));
+            let right = scope.spawn(|| write(b, "B"));
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(hist(&c.open(&path)), ["start", if a { "A" } else { "B" }]);
+    }
+
+    #[test]
+    fn promoted_nested_history_remains_expandable() {
+        let mut c = Case::new("nested-archive");
+        c.0.compaction.as_mut().unwrap().tool = Some(config::ToolCompaction {
+            head: 1,
+            tail: 1,
+            keep_last_steps: 1,
+        });
+        let mut s = Session::staging(
+            &c.0,
+            LlmClient::new(&c.0).unwrap(),
+            Registry::new(Default::default()),
+        );
+        s.push_user("Q1");
+        add_step(&mut s, "t1", "first\noriginal\nlast");
+        add_step(&mut s, "t2", "second");
+        s.push_message(Message::assistant("A1"));
+        s.push_user("Q2");
+        let stats = s.compact(context::CompactMode::Auto);
+        assert_eq!((stats.tools, stats.turns), (1, 1));
+        s.clear_window().unwrap();
+        s.save().unwrap();
+        let back = c.open(&s.path);
+        let history = hist(&back).join("\n");
+        assert!(history.contains("original"), "{history}");
+        assert!(!history.contains(".staging"), "{history}");
+        assert!(!back.messages[1].content_text().contains(".staging"));
+    }
+
+    #[test]
+    fn fork_point_is_stable_across_parent_and_child_clear() {
+        let c = Case::new("fork-clear");
+        let mut parent = c.make("parent");
+        parent.push_user("before");
+        parent.save().unwrap();
+        let mut child = make_fork(&c, &parent);
+        child.save().unwrap();
+        parent.push_user("after");
+        parent.clear_window().unwrap();
+        parent.save().unwrap();
+        let mut child = c.open(&child.path);
+        assert_eq!(hist(&child), ["before", "child-q"]);
+        child.clear_window().unwrap();
+        c.roundtrip(child);
     }
 }

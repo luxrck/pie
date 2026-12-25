@@ -22,7 +22,7 @@
 //! `title` / `compaction` / `custom`。
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -458,40 +458,82 @@ pub fn read_header(path: &Path) -> Option<Header> {
     (header.kind == "session").then_some(header)
 }
 
-/// 读一个会话文件。**半截行容错**：最后一行可能因为崩溃是残的 → 丢掉它。
+/// 只读快照。读者（包括 fork 子会话）不能修剪父日志。
 pub fn read(path: &Path) -> Result<Journal, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    read_snapshot(path).map(|(journal, _)| journal)
 }
 
-/// 解析文本（`read` 的内核，测试直接用它）。
-pub fn parse(text: &str) -> Result<Journal, String> {
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let head = lines
-        .next()
-        .ok_or_else(|| "空文件（缺 header）".to_string())?;
-    let header: Header = serde_json::from_str(head).map_err(|e| format!("header 解析失败: {e}"))?;
-    if header.kind != "session" {
-        return Err(format!("第 1 行不是 header（type={}）", header.kind));
+/// 长度、有效边界和分隔符来自同一次读取，不能在解析完后再 stat。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cursor {
+    len: u64,
+    valid: u64,
+    needs_lf: bool,
+}
+
+pub(crate) fn read_snapshot(path: &Path) -> Result<(Journal, Cursor), String> {
+    let mut bytes = Vec::new();
+    {
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("读 {}: {e}", path.display()))?;
+        file.lock_shared()
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map_err(|e| format!("读 {}: {e}", path.display()))?;
     }
+    let (journal, valid) = parse_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((
+        journal,
+        Cursor {
+            len: bytes.len() as u64,
+            valid: valid as u64,
+            needs_lf: !bytes[..valid].ends_with(b"\n"),
+        },
+    ))
+}
+
+pub fn parse(text: &str) -> Result<Journal, String> {
+    parse_prefix(text).map(|(journal, _)| journal)
+}
+
+/// 返回完整记录及其字节边界。只有未换行的末条记录允许因 EOF 不完整。
+pub fn parse_prefix(text: &str) -> Result<(Journal, usize), String> {
+    parse_bytes(text.as_bytes())
+}
+
+fn parse_bytes(bytes: &[u8]) -> Result<(Journal, usize), String> {
+    let mut header = None;
     let mut entries = Vec::new();
-    for (n, line) in lines.enumerate() {
-        match parse_entry_line(line) {
-            Ok(entry) => {
-                entry.validate()?;
-                entries.push(upgrade_legacy_custom(entry))
-            }
-            // 半截行（崩溃时最后一行没写完）：丢掉；中间的坏行也丢，但报出来
-            Err(e) => {
-                let last = n + 2 == text.lines().filter(|l| !l.trim().is_empty()).count();
-                if last && !line.trim_end().ends_with('}') {
-                    break;
+    let mut valid = 0;
+    for (n, piece) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        let tail = !piece.ends_with(b"\n");
+        let line = match std::str::from_utf8(piece) {
+            Ok(s) => s.trim(),
+            Err(e) if tail && e.error_len().is_none() => break,
+            Err(e) => return Err(format!("第 {} 行 UTF-8 无效: {e}", n + 1)),
+        };
+        if !line.is_empty() {
+            if header.is_none() {
+                let h: Header =
+                    serde_json::from_str(line).map_err(|e| format!("header 解析失败: {e}"))?;
+                if h.kind != "session" {
+                    return Err(format!("第 1 行不是 header（type={}）", h.kind));
                 }
-                return Err(format!("第 {} 行解析失败: {e}", n + 2));
+                header = Some(h);
+            } else {
+                match parse_entry_line(line) {
+                    Ok(entry) => {
+                        entry.validate()?;
+                        entries.push(upgrade_legacy_custom(entry));
+                    }
+                    Err(e) if tail && e.is_eof() => break,
+                    Err(e) => return Err(format!("第 {} 行解析失败: {e}", n + 1)),
+                }
             }
         }
+        valid += piece.len();
     }
-    Ok(Journal { header, entries })
+    let header = header.ok_or_else(|| "空文件或不完整的 header".to_string())?;
+    Ok((Journal { header, entries }, valid))
 }
 
 /// 解析一行 entry：先把旧格式归一（`compaction_event` 变体 → 账本形态的 `compaction`；
@@ -581,35 +623,108 @@ fn upgrade_legacy_custom(entry: Entry) -> Entry {
     upgraded.unwrap_or(entry)
 }
 
-/// 追写一条并落盘（`sync_data`；崩溃最多丢最后半行，读侧会忽略）。
+/// 直接操作日志的调用方也走相同的写入协议。Session 持有游标，无需逐条重读。
 pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
-    let line = escape_line_breaks(&serde_json::to_string(entry).map_err(|e| e.to_string())?);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("打开 {}: {e}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_data())
-        .map_err(|e| format!("写 {}: {e}", path.display()))
+    let (journal, cursor) = read_snapshot(path)?;
+    if journal.entries.iter().any(|e| e.id() == entry.id()) {
+        return Err(format!("重复的 entry id: {}", entry.id()));
+    }
+    commit(
+        path,
+        Some(cursor),
+        &journal.header,
+        std::slice::from_ref(entry),
+    )
+    .map(|_| ())
 }
 
-/// 新建文件：先写 header（**只此一次**，之后一切追加）。
 pub fn create(path: &Path, header: &Header) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("建目录: {e}"))?;
+    commit(path, None, header, &[]).map(|_| ())
+}
+
+/// 一次提交一批。首次创建必须排他，续写时在同一文件锁内检查长度、修复尾部并落盘。
+/// 这把短锁与进程存活租约 .running 分开，SDK 和自动保存也受保护。
+pub(crate) fn commit(
+    path: &Path,
+    cursor: Option<Cursor>,
+    header: &Header,
+    entries: &[Entry],
+) -> Result<Cursor, String> {
+    fn encode(out: &mut String, item: &impl Serialize) -> Result<(), String> {
+        let line = serde_json::to_string(item).map_err(|e| e.to_string())?;
+        out.push_str(&escape_line_breaks(&line));
+        out.push('\n');
+        Ok(())
     }
-    let line = escape_line_breaks(&serde_json::to_string(header).map_err(|e| e.to_string())?);
+    let mut batch = String::new();
+    match cursor {
+        None => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("建目录: {e}"))?;
+            }
+            encode(&mut batch, header)?;
+        }
+        Some(c) if c.needs_lf => batch.push('\n'),
+        Some(_) => {}
+    }
+    for entry in entries {
+        encode(&mut batch, entry)?;
+    }
+    let io_err = |e| format!("写入会话 {}: {e}", path.display());
     let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
+        .read(true)
         .write(true)
+        .create_new(cursor.is_none())
         .open(path)
-        .map_err(|e| format!("创建 {}: {e}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
+        .map_err(io_err)?;
+    file.lock().map_err(io_err)?;
+    let start = if let Some(c) = cursor {
+        let len = file.metadata().map_err(io_err)?.len();
+        if len != c.len {
+            return Err(format!(
+                "会话 {} 已被另一个写入者改过（{} → {len} 字节），请重新打开会话",
+                path.display(),
+                c.len
+            ));
+        }
+        if c.valid < len {
+            // 另一写入者可能刚好用等长的完整记录取代了残行。
+            file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+            let mut last = [0];
+            file.read_exact(&mut last).map_err(io_err)?;
+            if last[0] == b'\n' {
+                return Err(format!(
+                    "会话 {} 的残行已修复，请重新打开会话",
+                    path.display()
+                ));
+            }
+            file.set_len(c.valid).map_err(io_err)?;
+        }
+        if batch.is_empty() && c.valid == len {
+            return Ok(c);
+        }
+        file.seek(SeekFrom::Start(c.valid)).map_err(io_err)?;
+        c.valid
+    } else {
+        0
+    };
+    if let Err(e) = file
+        .write_all(batch.as_bytes())
         .and_then(|_| file.sync_data())
-        .map_err(|e| format!("写 {}: {e}", path.display()))
+    {
+        // 本批未确认，避免重试时重复写入其中已成功的几条。
+        let _ = file.set_len(start);
+        if cursor.is_none() {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(io_err(e));
+    }
+    let len = start + batch.len() as u64;
+    Ok(Cursor {
+        len,
+        valid: len,
+        needs_lf: false,
+    })
 }
 
 /// 把会**断行**的字符转成 `\uXXXX`（`splitlines` / `lines()` 类读者切不开）。
@@ -651,6 +766,15 @@ pub struct Projection {
 
 /// 投影一遍。`leaf = None` → 用最后一条 entry。
 pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> {
+    project_inner(log, leaf, true)
+}
+
+/// fork 取指定时点的原始消息。原始 entry 仍在链上，无需依赖后来创建的摘要或归档文件。
+pub(crate) fn fork_history(log: &Journal, leaf: &str) -> Result<Vec<Message>, String> {
+    project_inner(log, Some(leaf), false).map(|projection| projection.messages)
+}
+
+fn project_inner(log: &Journal, leaf: Option<&str>, compact: bool) -> Result<Projection, String> {
     let path = walk(log, leaf)?;
     let idx: HashMap<&str, usize> = path.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
 
@@ -661,6 +785,10 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
         let Entry::Compaction { base, compaction } = entry else {
             continue;
         };
+        // Drop 表示逻辑删除，完整历史也必须遵守。
+        if !compact && compaction.kind != CompactionKind::Drop {
+            continue;
+        }
         if let Some(target) = compaction.point() {
             let Some(&at) = idx.get(target) else { continue };
             // 同一个 target 多条 → 最新那条说了算
@@ -716,6 +844,23 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
                 if let Some(text) = &comp.text {
                     let mut msg = Message::assistant(text.clone());
                     msg.synthetic = true; // 不构成轮次边界、不计轮数
+                    // 摘要要**带着指针**走：`history()` 靠它把原文展开回来（不然 reload 之后
+                    // 这一轮的过程——工具调用 / 工具结果——就只剩一行摘要了）
+                    msg.compaction = Some(match comp.kind {
+                        CompactionKind::Turn => crate::llm::Compaction::turn_at(
+                            comp.path.as_deref(),
+                            comp.folded,
+                            comp.tokens_before,
+                        ),
+                        CompactionKind::Session => crate::llm::Compaction::session_at(
+                            comp.path.as_deref().unwrap_or(Path::new("")),
+                            comp.folded,
+                            comp.tokens_before,
+                        ),
+                        CompactionKind::Tool | CompactionKind::Drop => {
+                            crate::llm::Compaction::turn_at(None, comp.folded, comp.tokens_before)
+                        }
+                    });
                     out.messages.push(msg);
                     out.ids.push(None); // 摘要条没有自己的 entry（它就是那条 compaction）
                 }
@@ -729,6 +874,9 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
                 if let Some((_, comp)) = points.get(&i) {
                     match comp.kind {
                         CompactionKind::Tool => {
+                            if let Some(path) = &comp.path {
+                                message.compaction = Some(crate::llm::Compaction::tool(path));
+                            }
                             message.content = comp
                                 .text
                                 .clone()
@@ -789,6 +937,9 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
 /// 从 leaf 回溯出时间正序的 path。
 fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
     let by_id: HashMap<&str, &Entry> = log.entries.iter().map(|e| (e.id(), e)).collect();
+    if by_id.len() != log.entries.len() {
+        return Err("会话日志包含重复的 entry id".into());
+    }
     let leaf = match leaf {
         Some(id) => id,
         None => match log.entries.last() {
@@ -802,6 +953,9 @@ fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, Stri
     let mut out = Vec::new();
     let mut cur = Some(leaf.to_string());
     while let Some(id) = cur {
+        if out.len() >= by_id.len() {
+            return Err(format!("会话日志的 parent_id 成环: {id}"));
+        }
         let entry = by_id
             .get(id.as_str())
             .ok_or_else(|| format!("parent_id 指向不存在的 entry: {id}"))?;
