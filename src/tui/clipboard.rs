@@ -30,19 +30,120 @@ const IMAGE_SUFFIXES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "t
 ///
 /// 返回的路径插进输入框，回车即普通 `read`：位图是新落盘的副本，文件列表是磁盘上原文件。
 pub fn paste_image(storage: &crate::config::Storage, session_dir: Option<&Path>) -> Option<String> {
-    let mut clipboard = Clipboard::new().ok()?;
-    if let Ok(image) = clipboard.get_image()
-        && let Some(path) = store_image(storage, session_dir, &image)
+    if let Ok(mut clipboard) = Clipboard::new() {
+        if let Ok(image) = clipboard.get_image()
+            && let Some(path) = store_image(storage, session_dir, &image)
+        {
+            return Some(path);
+        }
+        // 没有位图：macOS 的 furl / Windows 的 CF_HDROP / Linux 的 URI 列表都从这里出来。
+        if let Ok(files) = clipboard.get().file_list()
+            && let Some(path) = image_from_paths(&files)
+        {
+            return Some(path.display().to_string());
+        }
+    }
+    // Linux 兜底：`arboard` 那两条都不灵时（WSLg），找 wl-paste / xclip 要图片。
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = linux_cli_image()
+        && let Some(path) = store_encoded(storage, session_dir, &bytes)
     {
         return Some(path);
     }
-    // 没有位图：macOS 的 furl / Windows 的 CF_HDROP / Linux 的 URI 列表都从这里出来。
-    if let Ok(storage) = clipboard.get().file_list()
-        && let Some(path) = image_from_paths(&storage)
-    {
-        return Some(path.display().to_string());
+    None
+}
+
+/// Linux：`arboard` 拿不到图片时的后路。
+///
+/// 为什么需要它（WSLg 实测，2026-12）：
+///   - WSLg 的 **XWayland** 剪贴板不桥接图片（`xclip -t TARGETS` 只有文本），而 `arboard` 没开
+///     `wayland-data-control` feature → 它只走 X11 → 永远拿不到图；
+///   - 就算开 Wayland，`arboard::get_image()` 写死了要 `image/png`，而 Windows 截图经 WSLg
+///     过来只声明 `image/bmp` → 照样拿不到。
+///
+/// 所以这里按剪贴板**实际声明的 MIME** 取：`wl-paste`（Wayland）/ `xclip`（X11）谁在就用谁。
+#[cfg(target_os = "linux")]
+fn linux_cli_image() -> Option<Vec<u8>> {
+    /// 我们真能解码的 MIME —— 与 Cargo.toml 里 `image` 开的那五个格式对齐（没有 tiff）。
+    const MIMES: &[&str] = &[
+        "image/png",
+        "image/bmp",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+    ];
+    // 两条来源：Wayland 的 wl-paste、X11 的 xclip。谁是活的就先成先得。
+    let probes: [(&str, &[&str], &[&str]); 2] = [
+        ("wl-paste", &["--list-types"], &["--type"]),
+        (
+            "xclip",
+            &["-o", "-selection", "clipboard", "-t", "TARGETS"],
+            &["-o", "-selection", "clipboard", "-t"],
+        ),
+    ];
+    for (prog, list_args, get_args) in probes {
+        let Some(types) = run_cli(prog, list_args) else {
+            continue;
+        };
+        let listed = String::from_utf8_lossy(&types);
+        let offered = |m: &str| listed.lines().any(|l| l.trim().eq_ignore_ascii_case(m));
+        if let Some(mime) = MIMES.iter().find(|m| offered(m)) {
+            let mut args = get_args.to_vec();
+            args.push(mime);
+            if let Some(bytes) = run_cli(prog, &args) {
+                return Some(bytes);
+            }
+        }
     }
     None
+}
+
+/// 跑一个剪贴板工具、把 stdout 收回来（stderr 吞掉 —— TUI 期间任何一行字节都会砸屏）。
+///
+/// 带 2s 看门狗：剪贴板持有者不答话时 `wl-paste` 会一直等，不能把 TUI 卡死。
+#[cfg(target_os = "linux")]
+fn run_cli(prog: &str, args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // 读端放线程里：子进程不退出时阻塞在 read，主线程照旧能看门。
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    let buf = rx.recv_timeout(Duration::from_secs(1)).ok()?;
+    if buf.is_empty() { None } else { Some(buf) }
 }
 
 /// 系统剪贴板的**长活**写入句柄（由 `App` 持有）。
@@ -223,11 +324,37 @@ fn store_image(
     session_dir: Option<&Path>,
     image: &arboard::ImageData<'_>,
 ) -> Option<String> {
-    let rgba = image::RgbaImage::from_raw(
+    store_rgba(
+        storage,
+        session_dir,
         u32::try_from(image.width).ok()?,
         u32::try_from(image.height).ok()?,
-        image.bytes.to_vec(),
-    )?;
+        &image.bytes,
+    )
+}
+
+/// 已编码的图片字节（PNG / BMP / JPEG / GIF / WebP）→ 解码成 RGBA → PNG 落盘。
+///
+/// 给 Linux 那条 `wl-paste` / `xclip` 后路用：它们给的是原始文件字节（如 `image/bmp`）。
+fn store_encoded(
+    storage: &crate::config::Storage,
+    session_dir: Option<&Path>,
+    bytes: &[u8],
+) -> Option<String> {
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    store_rgba(storage, session_dir, width, height, &decoded)
+}
+
+/// RGBA 位图 → PNG 字节 → 内容寻址落盘（`store_image` / `store_encoded` 共用）。
+fn store_rgba(
+    storage: &crate::config::Storage,
+    session_dir: Option<&Path>,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Option<String> {
+    let rgba = image::RgbaImage::from_raw(width, height, bytes.to_vec())?;
     let mut png = std::io::Cursor::new(Vec::new());
     rgba.write_to(&mut png, image::ImageFormat::Png).ok()?;
     let path = storage
@@ -269,6 +396,32 @@ mod tests {
         // 同内容再来一次 → 同一份副本（内容寻址）
         let again = store_image(&crate::config::Storage::default(), None, &data).expect("再来一次");
         assert_eq!(path, again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux 后路拿到的**已编码字节**（不是 RGBA）也能解：BMP 3×2 → RGBA → PNG 落盘。
+    /// （WSLg 的 Windows 截图就只给 `image/bmp`）
+    #[test]
+    fn encoded_bmp_bytes_are_decoded_and_stored_as_png() {
+        let _g = crate::config::ENV_LOCK.lock_ok();
+        let dir = std::env::temp_dir().join(format!("pie-paste-bmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::config::set_env("PIE_HOME", &dir);
+
+        let bmp = image::RgbImage::from_pixel(3, 2, image::Rgb([10, 200, 30]));
+        let mut raw = std::io::Cursor::new(Vec::new());
+        bmp.write_to(&mut raw, image::ImageFormat::Bmp).unwrap();
+        let path = store_encoded(&crate::config::Storage::default(), None, raw.get_ref())
+            .expect("BMP 解码 + 落盘");
+        assert!(path.contains("file-"), "{path}");
+        // 落盘的是 PNG（不是原样的 BMP）
+        let stored = std::fs::read(&path).unwrap();
+        assert_eq!(
+            image::guess_format(&stored).unwrap(),
+            image::ImageFormat::Png
+        );
+        // 垃圾字节 → None（不 panic）
+        assert!(store_encoded(&crate::config::Storage::default(), None, b"not an image").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
