@@ -244,7 +244,7 @@ impl Input {
     /// ——与控件同规则，所以是精确的（含 tab 的行会略偏，控件自带内部滚动兜底）。
     pub fn desired_height(&self, width: u16) -> u16 {
         let rows = self.screen_rows(width.max(1) as usize).len();
-        (rows as u16 + 1).clamp(MIN_H, MAX_H)
+        rows.saturating_add(1).clamp(MIN_H as usize, MAX_H as usize) as u16
     }
 
     /// ↑：翻到更早的历史（在翻历史或输入为空时生效）。
@@ -769,6 +769,8 @@ mod tests {
             input.newline();
         }
         assert_eq!(input.desired_height(80), MAX_H, "最多 9 行文本");
+        input.set_text(&"a".repeat(u16::MAX as usize));
+        assert_eq!(input.desired_height(1), MAX_H);
     }
 
     /// `screen_rows` 是**复刻**控件折行的（鼠标命中 / 框高 / 视口滚动都用它）→ 必须与控件真渲染

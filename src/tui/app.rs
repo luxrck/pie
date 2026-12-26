@@ -1852,7 +1852,9 @@ impl App {
                 self.pending = status::Pending::None;
                 self.with_session_mut("切换窗口", |s| match s.clear_window() {
                     Ok(n) => {
-                        let _ = s.save();
+                        if let Err(e) = s.save() {
+                            return format!("窗口已切换，但会话保存失败，请用 /save 重试：{e}");
+                        }
                         // 消息流**不动**（刚归档的东西还能往上翻着看）
                         // 一句就够：窗口块在哪（会话目录的 `windows/`）文档里有，提示不重复
                         format!("已切换新窗口（现有 {n} 个历史窗口块）")
@@ -7979,6 +7981,28 @@ mod tests {
         app.task_hint_at = None;
         app.refresh_task_hint_now();
         assert!(!app.status_extra.contains_key("tasks"));
+    }
+
+    #[test]
+    fn clear_reports_session_save_failure() {
+        let dir = files_tmp("clear-failure");
+        let mut app = durable_app_at(&dir);
+        let path = {
+            let mut s = app.session.try_lock().unwrap();
+            s.push_user("待归档");
+            s.path.join("session.jsonl")
+        };
+        let saved = dir.join("before.jsonl");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.command("clear");
+        let notice = last_notice(&app);
+        assert!(notice.contains("保存失败"), "{notice}");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        let before = path.metadata().unwrap().len();
+        app.command("save");
+        assert!(path.metadata().unwrap().len() > before);
     }
 
     /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻）

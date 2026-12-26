@@ -185,11 +185,7 @@ fn render_turns_xml(turns: &[(String, String)], head: usize, tail: usize) -> Str
     if total == 0 {
         return String::new();
     }
-    let omitted = if tail > 0 && head + tail < total {
-        total - head - tail
-    } else {
-        0
-    };
+    let omitted = total.saturating_sub(head.saturating_add(tail));
     let parts: Vec<&[(String, String)]> = if omitted > 0 {
         vec![&turns[..head], &turns[total - tail..]]
     } else {
@@ -443,7 +439,7 @@ fn compact_tools(
         };
         let content = content.clone();
         let lines: Vec<&str> = content.lines().collect();
-        if lines.len() <= config.head + config.tail {
+        if lines.len() <= config.head.saturating_add(config.tail) {
             continue;
         }
         let prefix = m.tool_name.clone().unwrap_or_else(|| "tool".to_string());
@@ -1246,6 +1242,10 @@ mod tests {
         // 轮数不够时全留
         assert!(summarize_turns(&dicts, 10, 10).contains("问3"));
         assert_eq!(summarize_turns(&[], 1, 1), "");
+        let first = summarize_turns(&dicts, 1, 0);
+        assert!(first.contains("问1") && !first.contains("问2"), "{first}");
+        assert_eq!(summarize_turns(&dicts, 0, 0), "<omitted turns=\"5\"/>");
+        assert!(summarize_turns(&dicts, usize::MAX, 2).contains("问3"));
     }
 
     /// 摘要正文要 XML 转义（用户/回答里可能带 `</user>` / `<window_summary>`），外层包 `<window_summary>`。
