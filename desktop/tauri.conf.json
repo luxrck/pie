@@ -33,5 +33,8 @@
       "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-src 'none'"
     }
   },
-  "bundle": { "active": true }
+  "bundle": {
+    "active": true,
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"]
+  }
 }
