@@ -507,7 +507,23 @@ async fn run(cli: Cli) -> i32 {
     let registry = Registry::new(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
     let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
-    let registry = tools_from_spec(cli.tools.as_deref(), registry);
+    // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
+    let spec = effective_spec(cli.tools.as_deref(), &config);
+    // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
+    // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
+    if cli.tools.is_none()
+        && let Some(tokens) = config.tools.spec.as_deref()
+    {
+        let unknown = pie::tools::unknown_spec_tokens(tokens, &registry);
+        if !unknown.is_empty() {
+            pie::notice::warn(format!(
+                "配置里的 `[tools] spec` 有认不出的名字：{}（按 shell 子命令白名单处理；\
+                 拼错了就改掉，只想用默认那几件就写 `core`）",
+                unknown.join(", ")
+            ));
+        }
+    }
+    let registry = tools_from_spec(spec.as_deref(), registry);
 
     let interactive = is_tui(&cli);
     if task.trim().is_empty() && !interactive && !session_mode {
@@ -873,6 +889,16 @@ fn resolve_workspace(cli: &Cli) -> Result<Option<std::path::PathBuf>, String> {
         return Ok(Some(dir));
     }
     Ok(None)
+}
+
+/// 生效的工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 都不给（`None` = 默认集）。
+///
+/// `Some("")`（配置里 `spec = []`）是「一个工具都不装」，不能被当成「没写」。
+fn effective_spec(cli_tools: Option<&str>, config: &config::Config) -> Option<String> {
+    match cli_tools {
+        Some(spec) => Some(spec.to_string()),
+        None => config.tools.spec_joined(),
+    }
 }
 
 fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String> {
@@ -1346,6 +1372,36 @@ mod tests {
         assert_eq!(config.compaction.unwrap().soft_ratio, 0.71);
         assert!(Cli::try_parse_from(["pie", "--compaction", "--no-compaction"]).is_err());
         assert!(Cli::try_parse_from(["pie", "--memory", "--no-memory"]).is_err());
+    }
+
+    /// 工具清单的优先级：`--tools` > 配置 `[tools] spec` > 默认集（都不给）；
+    /// `spec = []` 是「一个都不装」，与「不写」不是一回事。
+    #[test]
+    fn tool_spec_prefers_cli_then_config() {
+        let config: config::Config =
+            toml::from_str("[tools]\nspec = [\"core\", \"task\"]\n").unwrap();
+        assert_eq!(
+            effective_spec(Some("read"), &config).as_deref(),
+            Some("read"),
+            "命令行 `--tools` 覆盖配置"
+        );
+        assert_eq!(
+            effective_spec(None, &config).as_deref(),
+            Some("core,task"),
+            "没给 `--tools` 就听配置"
+        );
+        assert_eq!(
+            effective_spec(None, &config::Config::default()),
+            None,
+            "都不给 = 默认集"
+        );
+
+        let empty: config::Config = toml::from_str("[tools]\nspec = []\n").unwrap();
+        assert_eq!(
+            effective_spec(None, &empty).as_deref(),
+            Some(""),
+            "`spec = []` = 一个都不装"
+        );
     }
 
     /// `-t off` 归一成配置口径的 `none`，其余值原样透传。

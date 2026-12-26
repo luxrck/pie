@@ -361,7 +361,7 @@ max_retries = 3
 compaction.auto = false
 model = "fast-1"
 
-[config.tools.task]
+[config.tools.defaults.task]
 _max_workers = 2
 ---
 正文
@@ -379,6 +379,7 @@ _max_workers = 2
         assert!(!cfg.compaction.expect("compaction.auto 该生效").auto);
         assert_eq!(
             cfg.tools
+                .defaults
                 .get("task")
                 .and_then(|v| v.get("_max_workers"))
                 .and_then(|v| v.as_integer()),

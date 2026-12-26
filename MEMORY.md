@@ -105,7 +105,7 @@
   ⚠ 以后别再为了“好看”把展示层接到模型上：先把形态定成代码能排的，排不了再说。
 - **`task` 工具（2026-12-05）**：派 subagent = 起一个**独立的 `pie` 子进程**
   （`pie <prompt> -s <父会话>/children/<name> --mode json`，**任务描述是位置参数，没有 `-p`**），七个 action：`spawn`（立刻返回 id，可带 `mode=once|resident`；**池子满了排队**，不失败）/ `list`（首行池子，下面 `id/state/time/src/最近/what`）/ **`info`**（读痕迹尾巴：最近调了什么工具；叫 `info` 不叫 `status` —— TUI 里 `/status` 是**本会话**的用量，`/info` 才是看 agent 的）/ `send`（递话；排队中的拒收）/ `wait`（**不给 id = 等任意一条**到下一步；默认不限时；`0` 同义）/ **`cancel` = 打断当前回合（SIGINT，进程不退，可继续 `send`）** / **`exit` = 结束进程（SIGKILL）**；排队中的两者都是出队。
-  **worker pool（2026-12-06）**：`[tools.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），
+  **worker pool（2026-12-06）**：`[tools.defaults.task] _max_workers`（默认 8），满了入**内存队列**（不建目录、不花 token、父重启就没了 —— 写进账本会留下半个 runtime 记录，`scan()` 会当 ended），
   一条跑完/被 cancel 时 `pump()` 按入队序号 FIFO 起下一条；`resident` **也占槽位**。
   ⚠ 池子是**每个 agent 进程一份**（`Tasks` 住 `SessionState`），账本却是整棵树一个 `children/` —— 子 agent 的 fan-out 不受父的上限约束，但 `/task` 看得到别人的 task。
   ⚠ 排队句柄 `pid = 0`，**任何 `killpg(pid)` 前必须判 0**（`killpg(0, …)` 杀自己这一组）。
@@ -145,7 +145,7 @@
   （`Config` 没有 `deny_unknown_fields`）。**frontmatter 就是 TOML**（不是 YAML）；
   **类型 = 文件名主干**（`agents/case-fixer.md` → `agent="case-fixer"`；写 `name` 会被忽略+告警）；
   保留键只剩 `description`（可选，报错列可选项时用）/ `tools`（只能字符串或数组；
-  `[tools.<name>]` 这类写进 `[config.tools.<name>]`），其余键 = 配置覆盖。
+  `[tools.defaults.<name>]` 这类写进 `[config.tools.defaults.<name>]`），其余键 = 配置覆盖。
   查找是**按路径直取**（`<root>/agents/<类型>.md` → `<global>/agents/<类型>.md`），不扫目录
   （类型 = 文件名，扫一遍反而每个文件都解析一次）；`Lookup::{Found, Missing{available,problems}}`
   让“找不到”和“文件写坏了”都能进 spawn 的报错。
@@ -174,6 +174,12 @@
   **`config.toml` 是覆盖式（2026-12-07）**：`<全局根>/config.toml` 打底 → `<作用域根>/config.toml` 盖上去
   （同一个 key 后层赢，嵌套表**递归**合并、数组整体替换 —— 所以「全局配端点 / 仓库只改 model」成立）；
   `-c` 是显式指定，仍只读那一个文件（不合并）。回写落点 = **最后一层**（层都没有 → 全局根）。
+  **`[tools]` 段（2026-12-26）**：`spec`（装哪些工具，`--tools` 同语法；优先级 `--tools` > 配置 > 默认集；
+  `[]` = 一个都不装）/ `parallel`（同批 `tool_calls` 是否并发，缺省 `true`，读 `Config::parallel_tools()`）/
+  `defaults.<工具名>`（每工具的默认参数，落盘是**行内表** `defaults = { bash = { _max_lines = 200 } }`）；
+  `tools = ["core","task"]` 是数组简写（= 只给 `spec`），内存与落盘一律表形态。老 `[tools.<name>]` /
+  顶层 `parallel_tools` 在 load 时搬到新位置 + warn（`migrate_legacy_tools`），新键优先；配置 `spec` 里认不出的
+  token 发 warn（否则静默变成 shell 子命令白名单）。
   其余**仍是“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`memory.md`、`-s <纯名字>` / `-r`
   （都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
   `sessions/` / `files/` / `envs/` 全跟作用域根；`process` 不共享会话。
@@ -202,11 +208,11 @@
   新加字段一律照这个来，别混进请求体。
 - 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
 - **超时 = 公开参数 `timeout_seconds`**（2026-12-04）：四个执行器（bash / exec / bin / wasm）都有，
-  `tools::effective_timeout(param, manifest)` 一处解析 —— 参数（模型给的 / `[tools.<name>] timeout_seconds`
+  `tools::effective_timeout(param, manifest)` 一处解析 —— 参数（模型给的 / `[tools.defaults.<name>] timeout_seconds`
   注入的默认值）> 工具自报的 manifest `timeout_seconds` > 120s；`0` / 负数 = 不限时。动态工具的
   `timeout_seconds` 由宿主加进 schema、**不进工具**（`take_timeout_param` 摘掉）。私有 `_timeout` 已删。
   ⚠ wasm 的「不限时」落到 24h：epoch 是唯一能打死死循环 guest 的手段。
-- **配置注入 = 参数默认值**（2026-12-04）：`[tools.<name>]` 的键按**参数名**注入 `args`（模型显式给的优先），
+- **配置注入 = 参数默认值**（2026-12-04）：`[tools.defaults.<name>]` 的键按**参数名**注入 `args`（模型显式给的优先），
   但只注入 schema 里真有的参数；`_` 开头是私有参数（不进 schema、一律注入，内置工具用私有字段接）。
   动态工具的 `_` 键注入后又被摘掉（等于没写），站点配置走载荷里的 `config`。
 - **工具正文有天花板**（2026-12-04）：`bash` 1000 行 / `read` 2000 行（= `DYNAMIC_LIMITS`）/ bin·wasm 工具 2000 行，
@@ -381,7 +387,7 @@
   超时/取消/杀进程组复用 `tools::collect`（`stdout`/`stderr` 分开给），正文落盘复用 `ToolBody::fit`
   （动态工具兜底 = 2000 行 / 128 KB，`tools::DYNAMIC_LIMITS`）。
   **L2（`@schema`）已废弃**：自己写的工具一律 L1，只有外部现成 CLI 走 `--help` 推导（L3，未接）。
-  `[tools.<name>]` 原样进 `config`（私有参数**不再需要 `_` 前缀**）；宿主自己只消费 `timeout_seconds`
+  `[tools.defaults.<name>]` 原样进 `config`（私有参数**不再需要 `_` 前缀**）；宿主自己只消费 `timeout_seconds`
   （它同时是公开参数，见上面的红线）。
   顺手修了 **`state` 头区从没被消费**（wasm 的 state 往返其实一直没生效）：现在 `settle_output` 里收进会话槽。
   **`examples/computer_use.py` 已迁**成 L1（`--schema` 一行 JSON、stdin 载荷、stdout 一份 JSON 出参、

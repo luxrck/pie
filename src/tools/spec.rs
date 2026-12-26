@@ -233,6 +233,36 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     apply_spec(parse_spec(spec, &plugins), registry)
 }
 
+/// 配置里 `tools.spec` 的**未知 token**（拼错的工具名）。
+///
+/// `--tools` 的语法里，不认识的名字 = shell 子命令白名单（隐式启用受限 bash）—— 那是交互
+/// 写命令行时的本意；可配置却是**静态**的：`["core","tsak"]` 静默变成「只有受限 bash、只许
+/// tsak」没人查得出来。这里只把「谁都不认识」的捞出来，告警与否交给调用方。
+///
+/// 认得的：组名（`core` / 旧名 `builtin`；`hub` / `board` 是已删名字，有自己的 warn）、
+/// 内置五件、可选工具（`task`）、注册表里已有的动态工具名。
+pub fn unknown_spec_tokens(tokens: &[String], registry: &Registry) -> Vec<String> {
+    let plugins: Vec<&str> = registry
+        .names()
+        .into_iter()
+        .filter(|n| !BUILTINS.contains(n) && !EXTRAS.contains(n))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for token in tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let known = token == "core"
+            || token == "builtin"
+            || token == "hub"
+            || token == "board"
+            || BUILTINS.contains(&token)
+            || EXTRAS.contains(&token)
+            || plugins.contains(&token);
+        if !known && !out.iter().any(|seen| seen == token) {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn toml_to_json(v: &toml::Value) -> Value {
     match v {
         toml::Value::Integer(i) => json!(i),
@@ -409,6 +439,47 @@ mod tests {
             shell["function"]["parameters"]["properties"]
                 .get("_allow_cmds")
                 .is_none()
+        );
+    }
+
+    /// 配置里 `tools.spec` 的未知 token：认识的名字不报，认不出的挤出来（按出现顺序、去重）。
+    /// `--tools` 的语法会把不认识的名字当成 shell 子命令白名单 —— 配置里拼错就是静默变受限。
+    #[test]
+    fn unknown_spec_tokens_flags_typos_only() {
+        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
+        let reg = builtin().with_dynamic(
+            "word_count",
+            "数词",
+            json!({"type": "object", "properties": {}}),
+            call,
+        );
+        // 组名 / 内置 / 可选 / 动态工具都算认识（老名 hub / board 有自己的 warn，不归这里）
+        let all_known = vec![
+            "core",
+            "builtin",
+            "hub",
+            "board",
+            "read",
+            "edit",
+            "writ",
+            "bash",
+            "exec",
+            "task",
+            "word_count",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert!(unknown_spec_tokens(&all_known, &reg).is_empty());
+
+        let tokens = vec!["core", "tsak", " tsak ", "", "ls", "ls"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unknown_spec_tokens(&tokens, &reg),
+            vec!["tsak".to_string(), "ls".to_string()],
+            "拼错的名字（含会掉进 shell 白名单的）按出现顺序去重报出来"
         );
     }
 

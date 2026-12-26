@@ -753,8 +753,8 @@ const OVERLAY_TEMPLATE: &str = r#"# 仓库这一层的配置覆盖（`pie setup`
 # [compaction]           # 这个仓库里允许自动压缩
 # auto = true
 #
-# [tools.task]           # 这个仓库的 subagent 池子上限
-# _max_workers = 4
+# [tools]                # 这个仓库的 subagent 池子上限（每工具的默认参数在 defaults 下）
+# defaults = { task = { _max_workers = 4 } }
 "#;
 
 /// `pie setup` 的结果：四样各自成 / 败（落点与成败都在这儿定，打印归 CLI）。

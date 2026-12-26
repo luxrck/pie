@@ -323,11 +323,12 @@ impl Pie {
 
     // ---------------------------------------------------------------- 派生
 
-    /// **内置**工具集（`read` / `edit` / `writ` / `bash` / `exec`），私有参数从配置注入。
+    /// **默认**工具集（`read` / `edit` / `writ` / `bash` / `exec`），私有参数从配置注入，
+    /// 再按配置的 `[tools] spec` 裁一刀（不写 `spec` = 默认那四件）。
     ///
     /// 这就是 `session()` / `agent()` 的默认工具集；要裁剪就用 [`Pie::tools`]。
     pub fn builtin_tools(&self) -> Registry {
-        Registry::new(self.inner.config.tool_defaults())
+        configured_tools(&self.inner.config)
     }
 
     /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` / `fork` 都用它）。
@@ -422,7 +423,7 @@ impl Pie {
         self.inner
             .tools
             .clone()
-            .unwrap_or_else(|| Registry::new(self.inner.config.tool_defaults()))
+            .unwrap_or_else(|| configured_tools(&self.inner.config))
     }
 
     pub fn config(&self) -> &Config {
@@ -874,7 +875,7 @@ impl Pie {
         let tools = inner
             .tools
             .clone()
-            .unwrap_or_else(|| Registry::new(inner.config.tool_defaults()));
+            .unwrap_or_else(|| configured_tools(&inner.config));
         let mut session = match &plan.dir {
             Some(dir) => Session::new(
                 &inner.config,
@@ -1643,6 +1644,18 @@ impl Inner {
             .map(str::to_string)
             .unwrap_or_else(|| self.config.model.clone())
     }
+}
+
+/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[tools] spec` 裁一刀。
+///
+/// `spec` 不写 = 不裁（默认集 `read`/`edit`/`writ`/`bash`）；写了就按 `--tools` 的语法来
+/// （见 [`crate::tools::spec`]），`spec = []` = 一个都不装。
+///
+/// 先装表、再裁：上面那条“内置那几件”的默认值（`read` 的 `_max_image_bytes` 等）
+/// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
+fn configured_tools(config: &Config) -> Registry {
+    let registry = Registry::new(config.tool_defaults());
+    crate::tools::tools_from_spec(config.tools.spec_joined().as_deref(), registry)
 }
 
 /// [`Pie::tools`] 的输入：一个 `--tools` 风格的说明，或一张现成的 [`Registry`]。

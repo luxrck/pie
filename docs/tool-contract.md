@@ -110,10 +110,10 @@
 ```
 
 超时的优先级（从高到低）：**调用参数 `timeout_seconds`**（宿主给每个动态工具的 schema 里加了这个参数，
-模型能给、也能被配置注入默认值）> **`[tools.<name>] timeout_seconds`**（注入进 args）> **manifest 里
+模型能给、也能被配置注入默认值）> **`[tools.defaults.<name>] timeout_seconds`**（注入进 args）> **manifest 里
 自报的这个数** > **120s**。工具**收不到**这个参数：宿主算完超时就从 `args` 里摘掉（§7.4）。
 
-其余工具级配置（私有参数取值 / 站点配置）**继续走 `[tools.<name>]`**，而且**不进 `args` 的私有通道**——
+其余工具级配置（私有参数取值 / 站点配置）**继续走 `[tools.defaults.<name>]`**，而且**不进 `args` 的私有通道**——
 整张表原样进调用载荷的 `config`（见 §7.4）。
 
 ---
@@ -205,7 +205,7 @@ spawn，所以 clap 侧天然安全。
   否则「子进程写满管道 → 等父进程读」互等。
 - **`setsid` 但**不** `dup2(1,2)`**（与 `tools::grouped` 的差别）：`kill_group` 要独立进程组，
   而头区必须留在 **stdout 最开头** —— stderr 混进去会把帧顶掉。
-- **`[tools.<name>]` 原样进 `config`**：私有参数不再需要 `_` 前缀（§7.4）。
+- **`[tools.defaults.<name>]` 原样进 `config`**：私有参数不再需要 `_` 前缀（§7.4）。
 
 ---
 
@@ -248,7 +248,7 @@ echo '{"args":{…},"config":{…},"state":{…},"tool":"disk_usage"}' | <exec>
 | 键 | 内容 |
 | --- | --- |
 | `args` | **模型给的参数**（就是 `tool_call.arguments`，原样；`_` 开头的键会被摘掉，见 §7.4） |
-| `config` | `[tools.<name>]` 那张表**原样**（站点级配置：路径 / 设备号 / 上限…） |
+| `config` | `[tools.defaults.<name>]` 那张表**原样**（站点级配置：路径 / 设备号 / 上限…） |
 | `state` | 本会话里这个工具上次交回的状态（没有就是 `{}`，见 §8.2） |
 | `tool` | 注册名（一个二进制也可以按名字分支） |
 
@@ -275,20 +275,23 @@ echo '{"args":{…},"config":{…},"state":{…},"tool":"disk_usage"}' | <exec>
 L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）。L3 表达不了 ——
 外部 CLI 的参数本来也没有那个形状；要就写个 L1 wrapper（见 §11.4）。
 
-### 7.4 工具级配置 `[tools.<name>]`：两条路，别混
+### 7.4 工具级配置 `[tools.defaults.<name>]`：两条路，别混
+
+> 每工具的默认参数住在 `config.toml` 的 **`[tools]`** 段的 `defaults` 下（同段还有 `spec` = 装哪些工具、
+> `parallel` = 同批是否并发）。老写法 `[tools.<name>]` 仍认：加载时搬到 `defaults` 下并发一条 warn。
 
 **① 参数默认值（注入进 `args`）** —— 所有工具都吃这一条，包括动态工具：
 
 - 键名 = **参数名**。模型显式给了就听模型的，没给就用配置里的（`inject_arg_defaults`）；
 - 只注入**schema 里真有的参数**（写错键名不会悄悄变成参数）—— 动态工具因为宿主给 schema 加了
-  `timeout_seconds`，所以 `[tools.my_tool] timeout_seconds = 600` 是有效的（盖掉 manifest 的数）；
+  `timeout_seconds`，所以 `[tools.defaults.my_tool] timeout_seconds = 600` 是有效的（盖掉 manifest 的数）；
 - `_` 开头 = **私有参数**：不进 `parameters`（模型看不见）、但一律注入，由工具的私有字段接住
   （内置工具用的就是这条：`_max_lines` / `_max_bytes` / `_allow_cmds` / `_python` …）。动态工具没有
   「私有字段」这回事，所以它们的 `_` 键注入到 `args` 后会被宿主**再摘掉**，等于没写 —— 站点配置请走 ②。
 
 **② 站点配置（进调用载荷的 `config`）** —— 只服务 L1（bin / wasm）工具：
 
-`[tools.<name>]` 整张表原样进 `config`，工具自己读（`hdc` / 设备号 / 路径…）。宿主**自己只消费一个键**：
+`[tools.defaults.<name>]` 整张表原样进 `config`，工具自己读（`hdc` / 设备号 / 路径…）。宿主**自己只消费一个键**：
 `timeout_seconds`（而且只用来算超时，不从 `config` 里删——工具读到它也没关系）。
 
 ### 7.5 环境
@@ -394,7 +397,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 | --- | --- | --- | --- | --- |
 | L1 `--schema` | ✅ 全套 | ✅ 可含 | ✅ 可含 | ✅ |
 | L3 推导 + 标记 | 只管结构 + 类型 | ❌ | ❌ | ❌ |
-| `[tools.<name>]` 配置 | ❌ | ❌ | ✅（现有机制） | ❌ |
+| `[tools.defaults.<name>]` 配置 | ❌ | ❌ | ✅（现有机制） | ❌ |
 
 ---
 
@@ -451,7 +454,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 **复用（不改）**：`header.rs`（宿主侧的渲染 / `take`）、`tools/core.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
 `session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `tool_specs`）、`config` 的
-`[tools.<name>]`。
+`[tools.defaults.<name>]`。
 
 **新增**：`src/binhelp.rs`（解析 + manifest 合并）、`src/tools/bintool.rs`（`impl Tool` 的执行器）。
 

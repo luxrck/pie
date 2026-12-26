@@ -136,7 +136,7 @@ pie "..." --tools "task"         # 只要它
 | `ids: ["x","y"]` | 这**几个里**先到的那一条（已经到位的立即返回） | 一个都不存在就报“没有这些 task”；全没过就逐条带进度 |
 | `ids: […]` + `all: true` | **全部**到齐 | **不是失败**：返回“已完成 N/M + 还没到”两段，可以接着 `wait` 剩下那几条 |
 
-### 5.0 池子：`[tools.task] _max_workers`（默认 8）
+### 5.0 池子：`[tools.defaults.task] _max_workers`（默认 8）
 满了**排队，不失败**：对调用方（多半是模型）来说，排队的代价是时间（而且能取消），失败的代价是
 **一个回合**去参悟“我是不是该重试” —— 资源保护不该变成 prompt 里的调度逻辑。
 
@@ -217,7 +217,7 @@ max_retries = 2
 [compaction]                 # 表 / 点号都是 TOML 原生写法
 auto = false
 
-[config.tools.task]          # 键名跟保留键 `tools` 撞了 → 写进 [config]
+[config.tools.defaults.task]          # 键名跟保留键 `tools` 撞了 → 写进 [config]
 _max_workers = 2
 ---
 ```
@@ -229,7 +229,7 @@ _max_workers = 2
    **类型 = 文件名主干**（`agents/case-fixer.md` → `agent = "case-fixer"`）：文件里写 `name` 会被
    **忽略并告警**（一处真相；要换名字就改文件名）。保留键只剩两个：`description`（可选，纯说明，
    唯一用途是写错名字时报错里列出它）/ `tools`（工具装载表，只能是字符串或字符串数组）——
-   要配 `[tools.<name>]` 就写 `[config.tools.<name>]`（`[config]` 是显式覆盖表，同名时顶层优先）。
+   要配 `[tools.defaults.<name>]` 就写 `[config.tools.defaults.<name>]`（`[config]` 是显式覆盖表，同名时顶层优先）。
 2. **写错的键不会静默失效**：合并后先反序列化一次（类型不对 → `spawn` 直接失败，报
    “agent 定义的配置覆盖不合法”），再跟“反序列化回去的生效配置”比对 —— 对不上的键
    （`Config` 没有 `deny_unknown_fields`）报警。

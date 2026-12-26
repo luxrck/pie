@@ -460,6 +460,126 @@ pub struct PythonConfig {
     pub interpreter: Option<String>,
 }
 
+/// `[tools]` 段：**装哪些工具**（`spec`）+ **同批是否并发**（`parallel`）+ **每工具默认参数**
+/// （`defaults`）。
+///
+/// 两种拼法都认（语义等价）：
+///
+/// ```toml
+/// tools = ["core", "task"]          # 数组简写：只给清单
+/// ```
+///
+/// ```toml
+/// [tools]
+/// spec = ["core", "task"]
+/// parallel = false
+/// defaults = { bash = { _max_lines = 200 } }
+/// ```
+///
+/// 保留键只有三个（`spec` / `parallel` / `defaults`），工具名都住在 `defaults` 下面 ——
+/// 不会和保留键抢命名空间。**内存与落盘一律是表形态**：数组简写读进来也折成
+/// `spec = [...]`（`to_toml()` / `render()` 写得回来的那一份）。
+#[derive(Clone, Debug, Default)]
+pub struct ToolsConfig {
+    /// 装哪些工具（`--tools` 同语法，见 [`crate::tools::spec`]）。
+    /// `None` = 没配（默认集 `read`/`edit`/`writ`/`bash`）；`Some([])` = 一个都不装。
+    pub spec: Option<Vec<String>>,
+    /// 同一批 `tool_calls` 是否并发。`None` = 没配 → 默认 `true`（见 [`Config::parallel_tools`]）。
+    pub parallel: Option<bool>,
+    /// 每工具的默认参数（= 老的 `[tools.<name>]`）：`_` 开头的私有键一律注入，其余要 schema 里
+    /// 真有这个参数名才注入（见 `inject_arg_defaults`）。
+    pub defaults: HashMap<String, toml::Table>,
+}
+
+impl ToolsConfig {
+    /// `spec` 拼成 `--tools` 的口径（逗号串）。
+    ///
+    /// **空与不给是两回事**：`None`（没配）→ 不裁；`Some(vec![])` → `Some("")` = 一个都不装。
+    pub fn spec_joined(&self) -> Option<String> {
+        self.spec.as_ref().map(|tokens| tokens.join(","))
+    }
+}
+
+/// 读数形态：`tools = [...]`（数组简写）或 `[tools] ...`（表）。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ToolsRaw {
+    List(Vec<String>),
+    Table(ToolsTable),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ToolsTable {
+    #[serde(deserialize_with = "de_tool_spec")]
+    spec: Option<Vec<String>>,
+    parallel: Option<bool>,
+    defaults: HashMap<String, toml::Table>,
+}
+
+impl<'de> Deserialize<'de> for ToolsConfig {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match ToolsRaw::deserialize(d)? {
+            ToolsRaw::List(spec) => Self {
+                spec: Some(normalize_spec(&spec)),
+                ..Self::default()
+            },
+            ToolsRaw::Table(t) => Self {
+                spec: t.spec,
+                parallel: t.parallel,
+                defaults: t.defaults,
+            },
+        })
+    }
+}
+
+impl Serialize for ToolsConfig {
+    /// 一律写**表形态**（`spec` / `parallel` / `defaults`）：数组简写读进来已经折进 `spec`，
+    /// 落盘与子 agent 继承写的是同一份（形状只有一个）。
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let len = 1 + usize::from(self.spec.is_some()) + usize::from(!self.defaults.is_empty());
+        let mut map = s.serialize_map(Some(len))?;
+        if let Some(spec) = &self.spec {
+            map.serialize_entry("spec", spec)?;
+        }
+        map.serialize_entry("parallel", &self.parallel.unwrap_or(true))?;
+        if !self.defaults.is_empty() {
+            map.serialize_entry("defaults", &self.defaults)?;
+        }
+        map.end()
+    }
+}
+
+/// `tools.spec` 收两种写法：数组（`["core", "task"]`）或逗号串（`"core,task"`）。
+fn de_tool_spec<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        List(Vec<String>),
+        Str(String),
+    }
+    Ok(Option::<Raw>::deserialize(d)?.map(|raw| match raw {
+        Raw::List(tokens) => normalize_spec(&tokens),
+        Raw::Str(text) => normalize_spec(&[text]),
+    }))
+}
+
+/// token 清单归一：每个元素还能再按逗号拆（`["core,task"]` 与 `["core","task"]` 等价），
+/// trim 后丢掉空 token。
+fn normalize_spec(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .flat_map(|token| token.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// `[tui]` 段（TUI 还没移植，先把配置形状收着，保证老配置文件能读进来）。
 #[derive(Deserialize, Clone, Debug, Serialize)]
 #[serde(default)]
@@ -622,6 +742,113 @@ fn migrate_legacy_files(raw: &mut toml::Table) {
     }
 }
 
+/// 老配置搬家（`tools` 段）：
+///   - 顶层 `parallel_tools` → `[tools] parallel`
+///   - `[tools.<name>]`（每工具默认参数）→ `[tools] defaults.<name>`
+///
+/// 在**反序列化之前**改 raw TOML：`tools` 现在是「保留键 `spec` / `parallel` / `defaults`，
+/// 工具名住在 `defaults` 下」的表 —— 老写法 `[tools.bash]` 落到 serde 那儿就是个谁也不
+/// 认识的未知键（静默忽略），不搬就是把用户配的值丢掉。**新键优先**（两边都写就听新的）。
+fn migrate_legacy_tools(raw: &mut toml::Table) {
+    let old_parallel = raw.remove("parallel_tools");
+
+    // `tools = ["core","task"]`（数组简写）先摊成表形态：接得住 `parallel`，也和下面同一条路
+    if let Some(toml::Value::Array(spec)) = raw.get("tools").cloned() {
+        let mut table = toml::map::Map::new();
+        table.insert("spec".to_string(), toml::Value::Array(spec));
+        raw.insert("tools".to_string(), toml::Value::Table(table));
+    }
+    if old_parallel.is_some() && raw.get("tools").is_none() {
+        raw.insert(
+            "tools".to_string(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+    }
+    // `tools` 写成了非表（`tools = 1`）：原样交回给反序列化去报错，别吞值
+    if raw.get("tools").is_some_and(|v| !v.is_table()) {
+        if let Some(value) = old_parallel {
+            raw.insert("parallel_tools".to_string(), value);
+        }
+        return;
+    }
+    let Some(tools) = raw.get_mut("tools").and_then(|v| v.as_table_mut()) else {
+        if let Some(value) = old_parallel {
+            raw.insert("parallel_tools".to_string(), value);
+        }
+        return;
+    };
+
+    // ① 顶层 `parallel_tools` → `tools.parallel`
+    if let Some(value) = old_parallel {
+        if tools.contains_key("parallel") {
+            crate::notice::warn(
+                "配置里同时写了 `parallel_tools` 与 `[tools] parallel`：听后者（前者已废弃，请删掉）",
+            );
+        } else {
+            tools.insert("parallel".to_string(), value);
+            crate::notice::warn(
+                "配置里的 `parallel_tools` 已搬到 `[tools] parallel`（这次仍按它生效；请改配置）",
+            );
+        }
+    }
+
+    // ② `[tools.<name>]` → `tools.defaults.<name>`
+    const RESERVED: [&str; 3] = ["spec", "parallel", "defaults"];
+    let legacy: Vec<String> = tools
+        .keys()
+        .filter(|key| !RESERVED.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if legacy.is_empty() {
+        return;
+    }
+    // `defaults` 写成了非表（`defaults = 1`）：同样交回给反序列化报错
+    if tools.get("defaults").is_some_and(|v| !v.is_table()) {
+        return;
+    }
+    let mut carried: Vec<(String, toml::Value)> = Vec::new();
+    for name in legacy {
+        if let Some(value) = tools.remove(&name) {
+            carried.push((name, value));
+        }
+    }
+    let Some(defaults) = tools
+        .entry("defaults".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+    else {
+        return;
+    };
+    let mut moved: Vec<String> = Vec::new();
+    for (name, value) in carried {
+        if defaults.contains_key(&name) {
+            // 两边都写了：听 `defaults` 里的（新写法）
+            crate::notice::warn(format!(
+                "`[tools.{name}]` 与 `tools.defaults.{name}` 都写了：听后者（老写法已废弃，请删掉）"
+            ));
+            continue;
+        }
+        if value.is_table() {
+            defaults.insert(name.clone(), value);
+            moved.push(name);
+        } else {
+            crate::notice::warn(format!(
+                "`[tools.{name}]` 不是一张表：忽略（工具参数写成 `defaults.{name} = {{ … }}`）"
+            ));
+        }
+    }
+    if !moved.is_empty() {
+        crate::notice::warn(format!(
+            "配置里的 {} 已搬到 `[tools] defaults` 下（这次仍按它生效；请改配置）",
+            moved
+                .iter()
+                .map(|name| format!("`[tools.{name}]`"))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ));
+    }
+}
+
 // ---------------------------------------------------------------- Config
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -649,15 +876,13 @@ pub struct Config {
     pub max_retries: usize,
     pub max_retry_delay_seconds: f64,
     pub theme: String,
-    /// 按工具名设默认私有参数（下划线开头，不进 schema）。
-    pub tools: HashMap<String, toml::Value>,
+    /// `[tools]` 段：装哪些工具（`spec`）+ 同批是否并行（`parallel`）+ 每工具默认参数（`defaults`）。
+    pub tools: ToolsConfig,
     /// `[python]`：解释器（现在只有 `exec` 用它）。
     pub python: PythonConfig,
     pub tui: TuiConfig,
     /// `[files]`：Files API（图片 + 文档上传）的全部配置。
     pub files: FilesConfig,
-    /// 同一批 tool_calls 是否并发执行。
-    pub parallel_tools: bool,
     /// 是否把**记忆**拼进 system prompt（默认 `false`）。
     ///
     /// 默认整节跳过：全局 `<数据根>/memory.md` 与项目 `MEMORY.md` 都不读（`AGENTS.md` /
@@ -731,11 +956,10 @@ impl Default for Config {
             max_retries: 5,
             max_retry_delay_seconds: 10.0,
             theme: "catppuccin".to_string(),
-            tools: HashMap::new(),
+            tools: ToolsConfig::default(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
-            parallel_tools: true,
             // 默认**不注入记忆**：全局 `memory.md` + 项目 `MEMORY.md` 要的人写 `memory = true`。
             memory: false,
             resolved_context_window: None,
@@ -871,9 +1095,11 @@ impl Config {
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
             let mut raw: toml::Table = toml::from_str(&text)
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
-            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），再反序列化：
-            // serde 会静默忽略未知顶层键，不搬就等于把用户配的值丢掉。
+            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`；`parallel_tools` /
+            // `[tools.<name>]` → `[tools]`），再反序列化：serde 会静默忽略未知顶层键，
+            // 不搬就等于把用户配的值丢掉。
             migrate_legacy_files(&mut raw);
+            migrate_legacy_tools(&mut raw);
             toml::Value::Table(raw)
                 .try_into()
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?
@@ -932,8 +1158,10 @@ impl Config {
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
             let mut raw: toml::Table = toml::from_str(&text)
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
-            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`），否则会被静默忽略
+            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`；`parallel_tools` /
+            // `[tools.<name>]` → `[tools]`），否则会被静默忽略
             migrate_legacy_files(&mut raw);
+            migrate_legacy_tools(&mut raw);
             merge_tables(&mut merged, &raw);
         }
         toml::Value::Table(merged)
@@ -982,14 +1210,11 @@ impl Config {
         (((self.context_budget() as f64) * self.soft_ratio()).max(1.0)) as usize
     }
 
-    /// 工具私有默认参数（下划线开头，由 dispatch 注入）。
+    /// 工具默认参数（`[tools] defaults.<name>`）：`_` 开头的私有键一律注入，
+    /// 其余要 schema 里真有这个参数名才注入（`inject_arg_defaults`）。
     /// 派生默认：`read` 的 `_max_image_bytes`（内联 32 MiB / Files API 64 MiB）。
     pub fn tool_defaults(&self) -> HashMap<String, toml::Table> {
-        let mut out: HashMap<String, toml::Table> = self
-            .tools
-            .iter()
-            .filter_map(|(k, v)| v.as_table().cloned().map(|t| (k.clone(), t)))
-            .collect();
+        let mut out: HashMap<String, toml::Table> = self.tools.defaults.clone();
         // 图片字节上限：能上报件就是单图 64 MiB；否则只能内联（32 MiB）
         let image_cap = if self.files.api {
             FILES_API_IMAGE_MAX
@@ -1020,6 +1245,19 @@ impl Config {
                 .or_insert(toml::Value::String(interpreter));
         }
         out
+    }
+
+    /// 同一批 `tool_calls` 是否并发：`[tools] parallel`，缺省 `true`（并发）。
+    ///
+    /// 老配置的顶层 `parallel_tools` 在加载时已经搬进来（`migrate_legacy_tools`）；
+    /// SDK 的 `Pie::parallel_tools(..)` 是运行时覆盖，不经过它。
+    pub fn parallel_tools(&self) -> bool {
+        self.tools.parallel.unwrap_or(true)
+    }
+
+    /// 设同批是否并发（写回 `[tools] parallel`，`save()` 落盘的就是它）。
+    pub fn set_parallel_tools(&mut self, on: bool) {
+        self.tools.parallel = Some(on);
     }
 
     /// 归一化后的思考深度：`none` → `None`（不发送 `reasoning_effort`）。
@@ -1183,15 +1421,28 @@ impl Config {
             V::Float(self.max_retry_delay_seconds),
         );
         put("theme", V::String(self.theme.clone()));
-        put(
-            "tools",
-            V::Table(
-                self.tools
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ),
-        );
+        // `[tools]`：`spec`（没配就不写 = 默认集）/ `parallel` / `defaults`（空就不写，占版面）
+        let mut tools = toml::map::Map::new();
+        if let Some(spec) = &self.tools.spec {
+            tools.insert(
+                "spec".to_string(),
+                V::Array(spec.iter().map(|t| V::String(t.clone())).collect()),
+            );
+        }
+        tools.insert("parallel".to_string(), V::Boolean(self.parallel_tools()));
+        if !self.tools.defaults.is_empty() {
+            tools.insert(
+                "defaults".to_string(),
+                V::Table(
+                    self.tools
+                        .defaults
+                        .iter()
+                        .map(|(name, table)| (name.clone(), V::Table(table.clone())))
+                        .collect(),
+                ),
+            );
+        }
+        put("tools", V::Table(tools));
         let mut python = toml::map::Map::new();
         if let Some(interpreter) = &self.python.interpreter {
             python.insert("interpreter".to_string(), V::String(interpreter.clone()));
@@ -1224,7 +1475,6 @@ impl Config {
             V::Boolean(self.files.image_fallback),
         );
         put("files", V::Table(files));
-        put("parallel_tools", V::Boolean(self.parallel_tools));
         put("memory", V::Boolean(self.memory));
         // 以前漏了这一项：`save()` 一次就把「`[]` = 不自动找项目根」这类配置洗回默认值
         put(
@@ -1244,7 +1494,8 @@ impl Config {
 //
 // [`Config::render`] 用：值来自 `to_toml()`，这里只有「写成人能读的样子」这一层。
 
-/// 配置文件里的键序（和 `to_toml()` 的字典序无关）：先连接身份，再行为，然后三张表。
+/// 配置文件里的键序（和 `to_toml()` 的字典序无关）：先连接身份，再行为，然后是几张表
+///（`compaction` / `files` / `tui` / `python` / `tools`）。
 const CONFIG_KEY_ORDER: &[&str] = &[
     "model",
     "base_url",
@@ -1256,7 +1507,6 @@ const CONFIG_KEY_ORDER: &[&str] = &[
     "max_retries",
     "max_retry_delay_seconds",
     "theme",
-    "parallel_tools",
     "memory",
     // 项目根的判定（空数组 = 不自动找，全靠 `-w` / `Pie::at`），跟身份那几行连着
     "project_root_markers",
@@ -1296,7 +1546,9 @@ fn config_item(value: &toml::Value) -> Option<toml_edit::Item> {
     let mut entries: Vec<(&String, &toml::Value)> = table.iter().collect();
     entries.sort_by_key(|(key, value)| (matches!(value, toml::Value::Table(_)), key.as_str()));
     for (key, value) in entries {
-        let inline = matches!(key.as_str(), "tool" | "session");
+        // 行内表：`compaction` 的两个子级（`tool` / `session`）与 `[tools]` 的 `defaults`
+        //（= `{ bash = { _max_lines = 200 } }`）—— 分节写法要占好几行。
+        let inline = matches!(key.as_str(), "tool" | "session" | "defaults");
         let item = if inline {
             config_inline_table(value)?
         } else {
@@ -1307,18 +1559,22 @@ fn config_item(value: &toml::Value) -> Option<toml_edit::Item> {
     Some(toml_edit::Item::Table(out))
 }
 
-/// 一张表 → 行内表（`{ head = 30, tail = 50 }`）。只服务 `tool` / `session` 这种扁平小表，
-/// 里面再套表就放弃（配置里没有，TOML 的行内表也不该这么写）。
+/// 一张表 → 行内表（`{ head = 30, tail = 50 }`）。里面再套表照样折（`tools.defaults` 就是
+/// 两层：`{ bash = { _max_lines = 200 } }`）；`tool = false` 那种布尔值照旧当标量写。
 fn config_inline_table(value: &toml::Value) -> Option<toml_edit::Item> {
+    Some(toml_edit::Item::Value(inline_value(value)?))
+}
+
+/// [`config_inline_table`] 的值的那一半（自带递归：表 → 行内表）。
+fn inline_value(value: &toml::Value) -> Option<toml_edit::Value> {
     let toml::Value::Table(table) = value else {
-        // 该级关掉时是布尔（`tool = false`），照旧当标量写
-        return config_value(value).map(toml_edit::Item::Value);
+        return config_value(value);
     };
     let mut out = toml_edit::InlineTable::new();
     for (key, value) in table {
-        out.insert(key, config_value(value)?);
+        out.insert(key, inline_value(value)?);
     }
-    Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(out)))
+    Some(toml_edit::Value::InlineTable(out))
 }
 
 /// 标量 / 数组 → `toml_edit` 的值（表不在这儿：它要先决定分节还是行内，见 [`config_item`]）。
@@ -1612,6 +1868,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// `[tools]` 的层叠合并：全局的 `defaults.bash` + 项目层面的 `defaults.read` 两者都在
+    ///（`merge_tables` 递归合并表）；老写法 `[tools.<name>]` / `parallel_tools` 在**读文件**那条
+    /// 路上就被搬进新位置（`load_overlay` → `from_layers`）。
+    #[test]
+    fn tools_defaults_merge_across_layers_and_legacy_keys_migrate_on_load() {
+        let base = std::env::temp_dir().join(format!("pie-config-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("global");
+        let scope = base.join("ws");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            global.join("config.toml"),
+            "parallel_tools = false\n\n[tools.bash]\n_max_lines = 7\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scope.join("config.toml"),
+            "[tools.defaults.read]\n_max_image_bytes = 321\n",
+        )
+        .unwrap();
+
+        let config = Config::load_overlay(&Storage::at_split(&scope, &global)).expect("该加载出来");
+        let defaults = config.tool_defaults();
+        assert_eq!(
+            defaults["bash"]["_max_lines"].as_integer(),
+            Some(7),
+            "全局那份（老写法）搬家后还在"
+        );
+        assert_eq!(
+            defaults["read"]["_max_image_bytes"].as_integer(),
+            Some(321),
+            "作用域那份与全局那份合并，不是谁顶掉谁"
+        );
+        assert!(
+            !config.parallel_tools(),
+            "老 `parallel_tools` 在加载时被搬进 `[tools] parallel`"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// `to_table()` 是子 agent 继承父配置的底座：必须**能原样读回来**，
     /// 而且里面不能有 null（TOML 没有那个值 —— 这就是先过 JSON 剪 null 的原因）。
     #[test]
@@ -1624,7 +1921,8 @@ mod tests {
         config.compaction = Some(CompactionConfig::default());
         config
             .tools
-            .insert("task".to_string(), toml::Value::Table(toml::Table::new()));
+            .defaults
+            .insert("task".to_string(), toml::Table::new());
 
         let table = config.to_table().expect("该能转成 TOML");
         let text = toml::to_string(&toml::Value::Table(table.clone())).expect("该能写成文本");
@@ -1635,7 +1933,7 @@ mod tests {
         assert_eq!(back.timeout_seconds, 600.0);
         assert_eq!(back.max_retries, 3);
         assert!(back.compaction.is_some(), "Some 该原样写出去");
-        assert!(back.tools.contains_key("task"));
+        assert!(back.tools.defaults.contains_key("task"));
         // 运行时字段不进文件（否则子进程会被父的存储路径带跑）
         assert!(!text.contains("config_file"), "{text}");
         assert!(!text.contains("system_prompt"), "{text}");
@@ -1896,6 +2194,122 @@ lean = true
         assert!(!raw.contains_key("files"), "{raw:?}");
     }
 
+    /// `[tools]` 段：数组简写 / 表形态 / 逗号串三种写法都收，语义同一条；
+    /// 不写 = 默认集（`None`），`[]` = 一个都不装（`Some("")`）。
+    #[test]
+    fn tools_section_takes_a_list_or_a_table() {
+        // ① 数组简写：只给清单
+        let list: Config = toml::from_str("tools = [\"core\", \"task\"]\n").unwrap();
+        assert_eq!(list.tools.spec_joined().as_deref(), Some("core,task"));
+        assert!(list.tools.defaults.is_empty());
+        assert!(list.parallel_tools(), "`parallel` 没写 = 默认并发");
+
+        // ② 表形态：清单 + 开关 + 每工具默认参数
+        let table: Config = toml::from_str(
+            r#"
+[tools]
+spec = ["core", "task"]
+parallel = false
+
+[tools.defaults.bash]
+_max_lines = 200
+"#,
+        )
+        .unwrap();
+        assert_eq!(table.tools.spec_joined().as_deref(), Some("core,task"));
+        assert!(!table.parallel_tools());
+        assert_eq!(
+            table.tool_defaults()["bash"]["_max_lines"].as_integer(),
+            Some(200)
+        );
+
+        // ③ `spec` 写逗号串也行（数组的等价写法，token 顺手 trim）
+        let joined: Config = toml::from_str("[tools]\nspec = \"core, task\"\n").unwrap();
+        assert_eq!(joined.tools.spec_joined().as_deref(), Some("core,task"));
+
+        // ④ 不写 = 默认集；`[]` = 一个都不装（与 `--tools ""` 同一条路）
+        assert_eq!(Config::default().tools.spec, None);
+        assert_eq!(Config::default().tools.spec_joined(), None);
+        let none: Config = toml::from_str("tools = []\n").unwrap();
+        assert_eq!(none.tools.spec_joined().as_deref(), Some(""));
+    }
+
+    /// 老配置搬家：`[tools.<name>]` → `tools.defaults.<name>`、顶层 `parallel_tools` →
+    /// `[tools] parallel`；**新键优先**（两边都写就听新的）。
+    #[test]
+    fn legacy_tools_fold_into_the_tools_section() {
+        let mut raw: toml::Table =
+            toml::from_str("parallel_tools = false\n\n[tools.bash]\n_max_lines = 7\n").unwrap();
+        migrate_legacy_tools(&mut raw);
+        let c: Config = toml::Value::Table(raw).try_into().unwrap();
+        assert!(
+            !c.parallel_tools(),
+            "顶层 `parallel_tools` 要搬进 `[tools] parallel`"
+        );
+        assert_eq!(
+            c.tool_defaults()["bash"]["_max_lines"].as_integer(),
+            Some(7),
+            "`[tools.bash]` 要搬进 `tools.defaults.bash`"
+        );
+
+        // 新写法优先：`[tools] parallel` / `tools.defaults.bash` 都在时听新的
+        let mut raw: toml::Table = toml::from_str(
+            "parallel_tools = false\n\n[tools]\nparallel = true\n\n[tools.bash]\n_max_lines = 7\n\n[tools.defaults.bash]\n_max_lines = 9\n",
+        )
+        .unwrap();
+        migrate_legacy_tools(&mut raw);
+        let c: Config = toml::Value::Table(raw).try_into().unwrap();
+        assert!(c.parallel_tools(), "新键 `[tools] parallel` 优先");
+        assert_eq!(
+            c.tool_defaults()["bash"]["_max_lines"].as_integer(),
+            Some(9)
+        );
+
+        // 数组简写 + 老的 `parallel_tools`：简写得先摊成表形态才接得住 `parallel`
+        let mut raw: toml::Table =
+            toml::from_str("tools = [\"core\"]\nparallel_tools = false\n").unwrap();
+        migrate_legacy_tools(&mut raw);
+        let c: Config = toml::Value::Table(raw).try_into().unwrap();
+        assert_eq!(c.tools.spec_joined().as_deref(), Some("core"));
+        assert!(!c.parallel_tools());
+
+        // 一个老键都没写 → 什么都不动
+        let mut raw: toml::Table = toml::from_str("model = \"x\"\n").unwrap();
+        migrate_legacy_tools(&mut raw);
+        assert!(!raw.contains_key("tools"), "{raw:?}");
+    }
+
+    /// `[tools]` 落盘：`defaults` 折成**行内表**（一行），`spec` 写数组；读回来还是同一份。
+    #[test]
+    fn tools_defaults_render_inline_and_round_trip() {
+        let c: Config = toml::from_str(
+            "[tools]\nspec = [\"core\", \"task\"]\nparallel = false\n\n[tools.defaults.bash]\n_max_lines = 200\n\n[tools.defaults.read]\n_max_image_bytes = 123\n",
+        )
+        .unwrap();
+        let text = c.render();
+        assert!(
+            text.contains(
+                "defaults = { bash = { _max_lines = 200 }, read = { _max_image_bytes = 123 } }"
+            ),
+            "defaults 该是一行行内表：\n{text}"
+        );
+        assert!(text.contains("spec = [\"core\", \"task\"]"), "\n{text}");
+        assert!(text.contains("parallel = false"), "\n{text}");
+        assert!(!text.contains("[tools.defaults"), "别摊成分节：\n{text}");
+
+        // 用户写了的键优先：`read` 的派生素默认不该把它盖掉
+        assert_eq!(
+            c.tool_defaults()["read"]["_max_image_bytes"].as_integer(),
+            Some(123)
+        );
+
+        let back: Config = toml::from_str(&text).expect("默认配置要能读回");
+        assert_eq!(back.tools.spec, c.tools.spec);
+        assert_eq!(back.parallel_tools(), c.parallel_tools());
+        assert_eq!(back.tools.defaults, c.tools.defaults);
+        assert_eq!(back.to_toml(), c.to_toml(), "排版不能改语义：\n{text}");
+    }
+
     /// `files/` 副本的扩展名白名单：认不出的落 `.bin`。    ///
     /// 扩展名会拼进文件名（用户数据），而它来自源文件名 / 模型的 `read` 路径 —— 不能让它把
     /// 任意字符串写进 `files/` 下。
@@ -2003,9 +2417,7 @@ lean = true
         // 工具级 `_python` 仍然最高（用户显式写的那层）
         let mut table = toml::Table::new();
         table.insert("_python".to_string(), toml::Value::String("python3".into()));
-        config
-            .tools
-            .insert("exec".to_string(), toml::Value::Table(table));
+        config.tools.defaults.insert("exec".to_string(), table);
         assert_eq!(repl_python(&config), Some("python3".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2143,9 +2555,12 @@ lean = true
             text.contains("project_root_markers = [\".git\"]"),
             "\n{text}"
         );
-        // ③ 空表不占版面；键序是「身份 → 行为 → 三张表」，不是字典序
+        // ③ 空表不占版面；键序是「身份 → 行为 → 四张表」，不是字典序
         assert!(!text.contains("[python]"), "\n{text}");
-        assert!(!text.contains("[tools]"), "\n{text}");
+        // `[tools]` 一定有（`parallel` 是总写出来的默认值），但空的 `spec` / `defaults` 不占版面
+        assert!(text.contains("[tools]\nparallel = true"), "\n{text}");
+        assert!(!text.contains("defaults"), "空 defaults 不该落盘：\n{text}");
+        assert!(!text.contains("spec"), "没配 spec 就不写：\n{text}");
         let at = |key: &str| text.find(&format!("\n{key} =")).unwrap_or(usize::MAX);
         assert!(at("model") < at("base_url"), "\n{text}");
         assert!(at("base_url") < at("reasoning_effort"), "\n{text}");

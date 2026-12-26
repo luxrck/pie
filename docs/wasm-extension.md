@@ -182,7 +182,7 @@ pyplugin 的 `S.state` 里还要按 session key 手工隔离状态，也是同�
 pub struct Registry {                        // 进程级、Clone（bindings 也在用）
     tools: Vec<ToolDef>,                     // 内置 + SDK 注册 + 扩展贡献的
     providers: Vec<Arc<dyn Provider>>,        // 能产出「每会话一份实例」的东西
-    defaults: HashMap<String, toml::Table>,  // 私有参数取值（`[tools.<name>]`）
+    defaults: HashMap<String, toml::Table>,  // 私有参数取值（`[tools.defaults.<name>]`）
 }
 
 pub struct ToolDef {                         // ✅ 已改名（旧名 `Plugin`）

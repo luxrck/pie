@@ -1498,7 +1498,7 @@ impl Session {
     ///   - `max_steps`：单回合最多问几次模型；`None` = 不限。
     ///   - `stream`：`None` = 默认（客户端都实现了 `stream()` → 流式）；`Some(false)` 强制一次性
     ///     `complete()`（事件里不再有增量，只推一次 `Answer`）。
-    ///   - `parallel_tools`：同一批 `tool_calls` 是否**并发**执行；`None` = 跟随 `config.parallel_tools`
+    ///   - `parallel_tools`：同一批 `tool_calls` 是否**并发**执行；`None` = 跟随 `config.parallel_tools()`
     ///     （默认 true）。工具共享可变状态时必须 `Some(false)`（改为按模型返回顺序串行）。
     ///   - `request_options`：本回合模型请求的**按次覆盖**（见 [`RequestOptions`]）——思考深度
     ///     （`None` = 用客户端自身的 / 配置值；空串 / `none` = 关闭思考）与 `response_format`
@@ -1640,8 +1640,8 @@ impl Session {
         // 流式与否是**请求的属性**（`RequestOptions::stream()`：`None` = 客户端默认，即流式）——
         // 这里只问它一次，用来决定「非流式时要不要补一条 `Answer` 事件」。
         let use_stream = request_options.stream();
-        // `parallel_tools: None` = 跟随配置
-        let use_parallel = parallel_tools.unwrap_or(self.config.parallel_tools);
+        // `parallel_tools: None` = 跟随配置（`[tools] parallel`）
+        let use_parallel = parallel_tools.unwrap_or_else(|| self.config.parallel_tools());
         // 本回合的思考深度：**只用于给 assistant 消息留痕**（真正决定请求体的是 `request_options`
         // + 客户端自身）。按次覆盖优先，其次配置；`None` = 这次没开思考。
         let effort: Option<String> = match &request_options {

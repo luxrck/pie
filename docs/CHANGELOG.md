@@ -2,6 +2,45 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-26（`config.toml` 的 `[tools]` 段：清单 + parallel + 每工具默认参数）
+
+把散在三个地方的「工具怎么配」收到一段：**装哪些工具** / **同批是否并发** / **每工具默认参数**。
+
+**形状**（`#[serde(untagged)]`：数组简写 或 表）：
+
+```toml
+tools = ["core", "task"]          # ① 数组简写：只给清单
+
+# ② 表形态：清单 + 开关 + 每工具默认参数
+[tools]
+spec = ["core", "task"]
+parallel = false
+defaults = { bash = { _max_lines = 200 } }
+```
+
+- 保留键只三个（`spec` / `parallel` / `defaults`），工具名全住在 `defaults` 下 —— 不抢命名空间；
+  表形态能被 `merge_tables()` 递归合并（全局配 `defaults.bash` + 项目只改 `defaults.read` → 两者都在）。
+- **内存与落盘一律表形态**：数组简写读进来也折成 `spec = [...]`；落盘时 `defaults` 是**行内表**
+  （`config/render` 的 `inline` 名单多了 `defaults`，`config_inline_table` 带上递归：两层 `{ bash = { … } }`）。
+  `spec` 没配不写（= 默认集）、`defaults` 空不写，`parallel` 总写（缺省值也让人知道有这个键）。
+- `spec` 收数组或逗号串（两边都 trim / 拆 comma / 丢空 token）；`None` = 默认集、`Some([])` = **一个都不装**
+  （与 `--tools ""` 同一条路）。优先级：**`--tools` > 配置 `spec` > 默认集**（`main.rs::effective_spec`），
+  SDK 侧 `Pie` 的默认工具集也走同一份（`pie.rs::configured_tools`，`Pie::tools(..)` 显式给的仍盖它）。
+- **拼错保护**：配置是静态的，`--tools` 的语法会把不认识的名字落进 shell 子命令白名单
+  （`["core","tsak"]` 静默变「只有受限 bash」）→ `unknown_spec_tokens` + `notice::warn`（CLI 启动时一次）。
+- **搬家**（`migrate_legacy_tools`，与 `migrate_legacy_files` 同一层、反序列化之前跑）：
+  顶层 `parallel_tools` → `[tools] parallel`；`[tools.<name>]` → `tools.defaults.<name>`；
+  数组简写遇到 `parallel_tools` 先摊成表形态。**新键优先**（两边都写就听新的，并 warn）；
+  老键生效中也会 warn 一句「请改配置」。
+- `Config.parallel_tools` **字段没了** → `Config::parallel_tools()` / `set_parallel_tools()`（唯一来源在 `tools.parallel`）；
+  `session.rs` 与 Python 绑定的 getter/setter 跟着换；`Config.tools`：`HashMap<String, toml::Value>` → `ToolsConfig`。
+- 落盘/继承（`to_toml()` / `Serialize`）同形：`[tools]` 恒有 `parallel`，`spec` / `defaults` 按需。
+
+验收：`cargo test` 797 lib / 9（main）/ 17 集成 / 3 doc-test（3 ignored）/ 95 pytest 全绿；
+`cargo clippy --all-targets` 与改动前同数（6 lib / 10 test）；`cargo fmt --check` 干净。
+新增用例：数组/表/逗号串三形态、`[]` vs 不写、层叠合并 + 读文件路径上的搬家、
+老键与 `parallel_tools` 的优先、`defaults` 行内表落盘与往返、`spec` 优先级、未知 token。
+
 ## 2026-12-13（终端彩色输出：TUI 上色，模型拿到的是剥净的文本）
 
 用户报：`cargo fmt --check` 的彩色 diff 在消息流里是一堆可见的 `[31m` / `[32m`（ratatui 不解析 ANSI，

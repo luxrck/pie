@@ -328,7 +328,7 @@ sessions/<parent>/agents/<tool-name>/{meta.json, messages.jsonl, context/, state
 3. **事件不刷屏**：子会话的 `TurnEvent`（增量、reasoning）**不进**父的消息流，父这边只留一条
    `ui::progress`（`subagent 第 3 步`）+ 那个 spinner。
 4. **工具集防递归**：子 `Registry` 不能含 `subagent` 自己（否则无限套娃）；用父的 registry 减掉自己，
-   或在 `[tools.subagent]` 里给白名单。
+   或在 `[tools.defaults.subagent]` 里给白名单。
 
 其余约定：子会话的压缩参数沿用父的 `Config` 快照（不另开一套 `[compaction]`）；子会话 `context/`
 里 spill 的原文跟父的一起被 `rm` 带走，不需要单独回收；一个工具要并存多份记忆时，用

@@ -182,7 +182,7 @@ impl PyConfig {
         self.inner.soft_limit()
     }
 
-    /// 工具默认私有参数（`[tools.<name>]` 段），如 `{"read": {"_max_lines": 200}}`。
+    /// 工具默认参数（`[tools] defaults.<name>`），如 `{"read": {"_max_lines": 200}}`。
     fn tool_defaults(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
         for (name, table) in self.inner.tool_defaults() {
@@ -213,13 +213,14 @@ impl PyConfig {
     }
 
     /// 同一批 `tool_calls` 是否并发执行（工具共享可变状态时必须设 False）。
+    /// 读写的是配置里的 `[tools] parallel`（缺省 True）。
     #[getter]
     fn parallel_tools(&self) -> bool {
-        self.inner.parallel_tools
+        self.inner.parallel_tools()
     }
     #[setter]
     fn set_parallel_tools(&mut self, value: bool) {
-        self.inner.parallel_tools = value;
+        self.inner.set_parallel_tools(value);
     }
 
     /// 是否把全局 `memory.md` + 项目 `MEMORY.md` 拼进 system prompt（默认 `False`）。

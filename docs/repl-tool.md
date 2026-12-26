@@ -420,10 +420,10 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 - **工具白名单**：`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；`ToolRegistry::new` 加
   `.with_tool::<Repl>("repl")`。同步更新 `builtin_tool_names` 等固化名字的用例（§11）。
 - **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout_seconds`（秒，`0` = 不限时；
-  缺省与 `bash` 同一个数 = 120s），其余是私有参数（`[tools.repl]` 注入，与 `[tools.bash]` 同款）：
+  缺省与 `bash` 同一个数 = 120s），其余是私有参数（`[tools.defaults.repl]` 注入，与 `[tools.defaults.bash]` 同款）：
 
   ```toml
-  [tools.repl]
+  [tools.defaults.repl]
   _python = "python3"     # 解释器；开头 `~` 会展开成 $HOME（可指向 venv 里的 python）
   timeout_seconds = 600  # 缺省超时（秒，0 = 不限时）；不写就用 120s（这是**公开参数**的默认值）
   _max_lines = 200       # 输出行上限（超限只留开头 + 落盘全文）
@@ -433,7 +433,7 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
   （`_driver` 也是私有参数：覆盖驱动脚本正文，只给测试用假驱动。）
 
 - **IPython 从哪来**：优先用 `_python` 指定的解释器里 `import IPython`；缺失 → 工具**返回一句清晰错误**
-  （「该解释器没装 IPython，`pip install ipython` 或把 `[tools.repl] _python` 指向装了 IPython 的 venv」），
+  （「该解释器没装 IPython，`pip install ipython` 或把 `[tools.defaults.repl] _python` 指向装了 IPython 的 venv」），
   **不 panic、不影响其它工具**。
 - **默认开/关**：建议**默认开启**（与 `bash` 一致，符合「打开 ipython 就写」的直觉），
   因为缺 IPython 时它只是「一个会报错但无害的工具」。想关就 `--tools read,edit,writ,bash`。
