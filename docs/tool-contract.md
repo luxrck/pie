@@ -286,8 +286,11 @@ L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）�
 - 只注入**schema 里真有的参数**（写错键名不会悄悄变成参数）—— 动态工具因为宿主给 schema 加了
   `timeout_seconds`，所以 `[tools.defaults.my_tool] timeout_seconds = 600` 是有效的（盖掉 manifest 的数）；
 - `_` 开头 = **私有参数**：不进 `parameters`（模型看不见）、但一律注入，由工具的私有字段接住
-  （内置工具用的就是这条：`_max_lines` / `_max_bytes` / `_allow_cmds` / `_python` …）。动态工具没有
+  （内置工具用的就是这条：`_max_lines` / `_max_bytes` / `_allow_cmds` / `_shells` / `_python` …）。动态工具没有
   「私有字段」这回事，所以它们的 `_` 键注入到 `args` 后会被宿主**再摘掉**，等于没写 —— 站点配置请走 ②。
+- `bash` 的 `_shells = ["pwsh", "cmd"]`：**候选 shell 名**（按优先级，起不来就换下一个），
+  认得的名字见 `Shell::by_name`（`bash`/`sh`/`zsh`/`cmd`/`powershell`/`pwsh`）；不配 = 平台默认
+  （Unix `bash→sh`，Windows `pwsh→powershell→cmd`）。
 
 **② 站点配置（进调用载荷的 `config`）** —— 只服务 L1（bin / wasm）工具：
 

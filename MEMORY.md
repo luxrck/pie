@@ -180,6 +180,13 @@
   `tools = ["core","task"]` 是数组简写（= 只给 `spec`），内存与落盘一律表形态。老 `[tools.<name>]` /
   顶层 `parallel_tools` 在 load 时搬到新位置 + warn（`migrate_legacy_tools`），新键优先；配置 `spec` 里认不出的
   token 发 warn（否则静默变成 shell 子命令白名单）。
+  **bash 的 shell 候选（2026-12-26）**：Windows 默认换成 PowerShell（`pwsh → powershell → cmd`），
+  Unix 仍 `bash → sh`；名字 → 参数只有 `Shell::by_name` 一份（`powershell`/`pwsh` 带
+  `-NoProfile -NonInteractive -Command`），可用 `[tools] defaults.bash._shells = ["pwsh", "cmd"]` 改
+  （`resolve_shells`：认不出的名字 warn + 跳过，全认不出/没配 → 平台默认）。`!cmd` / `!!cmd` 也吃同一份。
+  PowerShell 的输出编码：中文 Windows 重定向出来是 GBK（pwsh 7 也一样）→ 控制台 CP 不是 65001 时
+  命令前拼 `[Console]::OutputEncoding=[Text.Encoding]::UTF8; `（探针看 `GetConsoleOutputCP()` /
+  `GetOEMCP()`）；`-Command` 退出码只到 0/1（`exit N` 除外）。
   其余**仍是“先找到先用”（不合并）**，顺序 = 作用域根 → 全局根：`memory.md`、`-s <纯名字>` / `-r`
   （都没有才新建，且建在作用域根）；`extensions/` 两处都扫、**同名以作用域根为准**。
   `sessions/` / `files/` / `envs/` 全跟作用域根；`process` 不共享会话。

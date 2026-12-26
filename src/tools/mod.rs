@@ -14,7 +14,8 @@ pub mod spec;
 pub mod task;
 
 pub use self::core::bash::{
-    Bash, Ended, ShellMode, collect, exit_code, foreground, grouped, spawn_shell, tail_lines,
+    Bash, Ended, SHELL_NAMES, Shell, ShellMode, collect, exit_code, foreground, grouped,
+    resolve_shells, spawn_shell, tail_lines,
 };
 pub use self::core::edit::{Edit, EditOp};
 pub use self::core::read::Read;

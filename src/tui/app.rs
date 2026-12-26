@@ -178,6 +178,9 @@ pub struct App {
     /// 数据目录（`Ctrl+G` 粘图要落盘；从 `session.config.storage` 拄一份，
     /// 免得为一个同步路径去异步锁会话）。
     storage: crate::config::Storage,
+    /// 候选 shell（`[tools.defaults.bash] _shells` 或平台默认，见 [`crate::tools::resolve_shells`]）：
+    /// 手动的 `!cmd` / `!!cmd` 与 `bash` 工具用同一套。
+    shells: Vec<crate::tools::Shell>,
     tx: UnboundedSender<UiEvent>,
     /// **主界面**那块正文（每个 tab 各有一块自己的，见 [`tabs::Tab`]）。
     /// 消息流、滚动、拖选、滚动条都在它里面 —— 与 tab 同一份实现。
@@ -419,6 +422,8 @@ impl App {
         let lean = session.config.tui.lean;
         let live_output = session.config.tui.live_output;
         let storage = session.config.storage.clone();
+        // 手动 `!cmd` / `!!cmd` 的候选 shell：跟 `bash` 工具读同一个键（`_shells`）
+        let shells = crate::tools::resolve_shells(session.config.bash_shells().as_deref());
         let snapshot = Snapshot::capture(&session);
         // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
@@ -448,6 +453,7 @@ impl App {
             _session_events: session_events,
             cancel,
             storage,
+            shells,
             tx,
             transcript: Transcript::with_cells(cells),
             input,
@@ -583,7 +589,7 @@ impl App {
                 // ② 让出终端（关三个 mode + 恢复 raw/备用屏）
                 crate::tui::suspend_terminal();
                 // ③ 等它跑完（输出直接上屏幕，不捕获；termios / 前台组由它自己存回）
-                let outcome = run_foreground(&cmd).await;
+                let outcome = run_foreground(&cmd, &self.shells).await;
                 // ④ 收回终端。**不调 `Terminal::clear()`**：它内部要发一次 DSR（`ESC[6n`）
                 //    问光标位置并等回应——慢终端 / 不该答的终端上会超时变成一个错误。
                 //    而 `resume_terminal()` 给的是**全新的** `Terminal`（back buffer 空的），
@@ -2125,8 +2131,9 @@ impl App {
         let cmd = cmd.to_string();
         self.last_bang = Some(cmd.clone());
         let tx = self.tx.clone();
+        let shells = self.shells.clone();
         tokio::spawn(async move {
-            let (status, body) = exec_shell(&cmd, &cancel).await;
+            let (status, body) = exec_shell(&cmd, &cancel, &shells).await;
             let _ = tx.send(UiEvent::ShellDone(status, body));
         });
     }
@@ -3608,8 +3615,12 @@ impl App {
 /// 起进程与收输出都走工具层的同一个出口（[`crate::tools::spawn_shell`] + [`crate::tools::collect`]）：
 /// 候选 shell、独立进程组、stderr 归并（`2>&1`）、超时/取消杀组全在那儿。
 /// 正文就是命令输出（取消时在后面补一行 `[用户手动终止]`），**不再带 `[exit=…]` 文本**。
-async fn exec_shell(cmd: &str, cancel: &Cancel) -> (Status, String) {
-    let child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Piped, None) {
+async fn exec_shell(
+    cmd: &str,
+    cancel: &Cancel,
+    shells: &[crate::tools::Shell],
+) -> (Status, String) {
+    let child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Piped, None, shells) {
         Ok(child) => child,
         Err(e) => return (Status::Fail, format!("启动失败: {e}")),
     };
@@ -3680,7 +3691,7 @@ fn looks_like_needs_tty(text: &str) -> bool {
 ///     跑完再换回来（自己对 `tcsetpgrp` 的 `SIGTTOU` 先忽略，否则一调用就把自己停了）。
 ///
 /// 输出**不捕获**（孩子直接写屏幕）；返回退出码，被信号杀掉按 `128+N` 报（同 shell 口径）。
-async fn run_foreground(cmd: &str) -> Result<i32, String> {
+async fn run_foreground(cmd: &str, shells: &[crate::tools::Shell]) -> Result<i32, String> {
     #[cfg(unix)]
     let tty = std::os::unix::io::AsRawFd::as_raw_fd(&std::io::stdin());
 
@@ -3695,11 +3706,11 @@ async fn run_foreground(cmd: &str) -> Result<i32, String> {
         }
     };
 
-    let mut child = match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Foreground, None)
-    {
-        Ok(child) => child,
-        Err(e) => return Err(format!("启动失败: {e}")),
-    };
+    let mut child =
+        match crate::tools::spawn_shell(cmd, crate::tools::ShellMode::Foreground, None, shells) {
+            Ok(child) => child,
+            Err(e) => return Err(format!("启动失败: {e}")),
+        };
 
     // 把子进程提成前台组。`setpgid` 父子两边都设是标准做法（谁先跑都不会错）：
     // 子进程在 `pre_exec` 里已经 `setpgid(0, 0)`，父这边再补一次只为了避开

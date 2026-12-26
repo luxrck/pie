@@ -2,6 +2,35 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-26（Windows 的 bash 工具默认改 PowerShell；候选 shell 可配 `_shells`）
+
+- Windows 默认候选：`pwsh`（7）→ `powershell`（5.1）→ `cmd`（保底）；Unix 仍 `bash` → `sh`。
+- 名字 → 起法只有一张表 `Shell::by_name`：`bash`/`sh`/`zsh` → `-c`；`cmd` → `/C`；
+  `powershell`/`pwsh` → `-NoProfile -NonInteractive -Command`（`-NonInteractive` 不是装饰：
+  `Piped` 的 stdin 是空的，交互式提示会一直卡到超时）。
+- `spawn_shell(command, mode, cwd, shells)`：候选表由调用方传（`resolve_shells`）——`Bash::call`
+  用注入的 `_shells`，TUI 的 `!cmd` / `!!cmd` 用 `App.shells`（构造时从 `Config::bash_shells()` 算），
+  两处共用同一份（`bash` 工具与人的手动命令不听成两套）。
+- `Bash` 加私有参数 `_shells: Option<Vec<String>>`（`[tools] defaults.bash._shells = [...]`，
+  不进 schema）：按给的顺序、去重；认不出的名字 warn + 跳过；一个都不剩 → 平台默认候选。
+- 真机实测（中文代码页 936：`powershell` 5.1.26100 + `pwsh` 7.7.1）：
+  - **引号**：Rust `.arg()` 的 MSVC 转义（`-Command "Write-Output \"a b\""`）在 5.1 / 7 都对（得到 `a b`）→ 不用换 `-EncodedCommand`；
+  - **退出码**：`exit 3` → 3；`cmd /c exit 3` → **1**（不是 3）；cmdlet 失败 → 1 —— 失败判得出，精确码拿不到
+    （没包 `exit $LASTEXITCODE`，要精确码再说）；
+  - **输出编码**：两边重定向出来**都是 GBK**（`d6d0cec4`）——pwsh 7 的 UTF-8 默认只管 `$OutputEncoding`，
+    不管重定向；`[Console]::OutputEncoding` 跟**控制台输出代码页**走（`chcp 65001` 之后它跟着变 65001，实测）。
+    加 `[Console]::OutputEncoding=[Text.Encoding]::UTF8;` 前缀后变 `e4b8ade69687`（UTF-8），原生命令也跟着变。
+- **输出编码修正**（`PS_UTF8_PREFIX` + `shell_command`）：PowerShell 系的命令前面拼那一句（**只在控制台
+  代码页不是 65001 时**）。探针 `output_is_utf8()`：挂了控制台看 `GetConsoleOutputCP()`，没挂看 `GetOEMCP()`
+  （系统级「Beta: Unicode UTF-8」打开时 ACP / OEMCP 一起变 65001）；非 Windows 恒 `true`（Linux 上 pwsh 本来就 UTF-8）。
+  这台机器现在是 936（全局 UTF-8 没开）→ 会拼；开了之后自动不拼。
+
+验收：`cargo test` 803 lib / 9（main）/ 17 集成 / 3 doc-test（3 ignored）全绿；
+`cargo clippy --all-targets` 与改动前同数（6 lib / 10 test）；`cargo fmt --check` 干净。
+新增用例：名字→参数对照表、`_shells` 解析/去重/回退、候选链回退（`ENOENT` 换下一个 + 报错带名字）、
+`[tools] defaults.bash._shells` 注入进 bash 且不进 schema、`Config::bash_shells()`、
+UTF-8 前缀只在（PowerShell 系 × 控制台非 UTF-8）时拼。
+
 ## 2026-12-26（`config.toml` 的 `[tools]` 段：清单 + parallel + 每工具默认参数）
 
 把散在三个地方的「工具怎么配」收到一段：**装哪些工具** / **同批是否并发** / **每工具默认参数**。

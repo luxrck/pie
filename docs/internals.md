@@ -235,8 +235,17 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - bash 起进程必须独立进程组（`process_group(0)`）+ 取消/超时按组杀：只杀 `bash` 会让
   孙进程变孤儿并持有管道写端，等待被卡到子孙自然退出。**原语只有一份**：
   `cancel::kill_group(pid, sig)` + `cancel::{SIGINT, SIGKILL}`（bash / `exec::host` 都调它）。
-  shell 名/选项只住 `impl Bash` 的 `const SHELLS` / `SHELL_FLAG`（Unix `["bash", "sh"]` + `-c`；否则 `["cmd"]` + `/C`），
-  起进程一律走 `tools::spawn_shell`（`bash` 工具与 TUI 的 `!cmd` 共用），别在别处再写字面量。
+  shell 名字 → 起法只有一份：`tools::core::bash::Shell::by_name`（`bash`/`sh`/`zsh` → `-c`；`cmd` → `/C`；
+  `powershell`/`pwsh` → `-NoProfile -NonInteractive -Command`）；候选表默认值在 `Bash::DEFAULT_SHELLS`
+  （Unix `["bash", "sh"]`；Windows `["pwsh", "powershell", "cmd"]`），可由配置 `_shells` 覆盖
+  （`resolve_shells`，见 `[tools] defaults.bash._shells`）。
+  起进程一律走 `tools::spawn_shell`（`bash` 工具与 TUI 的 `!cmd` / `!!cmd` 共用，候选表作参数传进去），
+  别在别处再写字面量。
+  PowerShell 系的输出编码：`[Console]::OutputEncoding` 跟控制台输出代码页走（中文 Windows = 936 = GBK，
+  重定向出来的字节就是 GBK）→ `shell_command` 在**控制台代码页不是 65001 时**给命令拼上
+  `[Console]::OutputEncoding=[Text.Encoding]::UTF8; `（探针 `output_is_utf8`：挂控制台看
+  `GetConsoleOutputCP()`、没挂看 `GetOEMCP()`；全局「Beta: Unicode UTF-8」开了就不拼）。
+  ⚠ `-Command` 的退出码只到 0/1（`exit N` 除外）；`pwsh` 7 的 UTF-8 默认只管 `$OutputEncoding`，不管重定向。
   ⚠ 候选要逐个试：**没有 bash 的系统（OHOS / busybox / alpine）上 `execvp("bash")` 报的是
   `EACCES` 而不是 `ENOENT`**（PATH 里那个目录不可读）→ 两种错都得换下一个候选，否则模型一跑
   `bash` 工具就只得到一句 `Permission denied`。

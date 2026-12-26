@@ -1221,7 +1221,7 @@ impl Config {
         } else {
             INLINE_IMAGE_MAX
         };
-        // `read` 的私有参数：用户在 `[tools.read]` 里显式写了就听用户的 → 一律 `or_insert`
+        // `read` 的私有参数：用户在 `[tools] defaults.read` 里显式写了就听用户的 → 一律 `or_insert`
         let read = out.entry("read".to_string()).or_default();
         read.entry("_max_image_bytes".to_string())
             .or_insert(toml::Value::Integer(image_cap));
@@ -1237,7 +1237,7 @@ impl Config {
         read.entry("_max_data_bytes".to_string())
             .or_insert(toml::Value::Integer(DOC_DATA_MAX));
         // `[python] interpreter`（没写就不给）→ `exec` 的 `_python` 默认值。
-        // 用户在 `[tools.exec] _python` 里显式写了就听用户的。
+        // 用户在 `[tools] defaults.exec._python` 里显式写了就听用户的。
         if let Some(interpreter) = self.python_interpreter() {
             out.entry("exec".to_string())
                 .or_default()
@@ -1260,6 +1260,25 @@ impl Config {
         self.tools.parallel = Some(on);
     }
 
+    /// `[tools] defaults.bash._shells`：候选 shell 的名字（按优先级）。
+    ///
+    /// 就是 `bash` 工具吃的那个私有参数（`_shells`），这里给**不经工具调用**的消费者看：
+    /// TUI 的 `!cmd` / `!!cmd` 也要用同一套候选（见 `tools::resolve_shells`）。
+    /// `None` = 没配（用平台默认候选）。
+    pub fn bash_shells(&self) -> Option<Vec<String>> {
+        self.tools
+            .defaults
+            .get("bash")
+            .and_then(|table| table.get("_shells"))
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+    }
+
     /// 归一化后的思考深度：`none` → `None`（不发送 `reasoning_effort`）。
     pub fn normalized_reasoning_effort(&self) -> Option<&str> {
         normalize_reasoning_effort(&self.reasoning_effort)
@@ -1269,7 +1288,7 @@ impl Config {
     ///
     /// **不再预设 venv**（2026-12-09 改）：`pie setup` 不建 `envs/base`，环境由用户自己装
     /// （`pip install ipython` / 要跑 SDK 就 `pip install -e bindings/pie-py`）。要指到某个
-    /// venv 就在 `[python] interpreter` 或 `[tools.exec] _python` 里写死。
+    /// venv 就在 `[python] interpreter` 或 `[tools] defaults.exec._python` 里写死。
     pub fn python_interpreter(&self) -> Option<String> {
         self.python.interpreter.clone()
     }
@@ -2277,6 +2296,24 @@ _max_lines = 200
         let mut raw: toml::Table = toml::from_str("model = \"x\"\n").unwrap();
         migrate_legacy_tools(&mut raw);
         assert!(!raw.contains_key("tools"), "{raw:?}");
+    }
+
+    /// `[tools] defaults.bash._shells`（候选 shell 名）——`bash_shells()` 把它给不经工具调用的
+    /// 消费者（TUI 的 `!cmd`）看，与 `bash` 工具吃的那个私有参数是同一个键。
+    #[test]
+    fn bash_shells_come_from_tools_defaults() {
+        let c: Config =
+            toml::from_str("[tools]\ndefaults = { bash = { _shells = [\"pwsh\", \"cmd\"] } }\n")
+                .unwrap();
+        assert_eq!(
+            c.bash_shells().as_deref(),
+            Some(&["pwsh".to_string(), "cmd".to_string()][..])
+        );
+        assert_eq!(
+            Config::default().bash_shells(),
+            None,
+            "没配 = 用平台默认候选"
+        );
     }
 
     /// `[tools]` 落盘：`defaults` 折成**行内表**（一行），`spec` 写数组；读回来还是同一份。

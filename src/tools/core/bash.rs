@@ -27,28 +27,150 @@ pub struct Bash {
     /// 私有参数：受限模式（`--tools` 给了子命令白名单）时注入，command 首词必须命中
     #[schemars(skip)]
     pub _allow_cmds: Option<Vec<String>>,
+    /// 私有参数：候选 shell 的名字（按优先级），`[tools.defaults.bash] _shells = ["pwsh", "cmd"]`。
+    /// 不配 = 平台默认候选（[`Bash::DEFAULT_SHELLS`]）；认得的名字见 [`Shell::by_name`]。
+    #[schemars(skip)]
+    pub _shells: Option<Vec<String>>,
+}
+
+/// 一个 shell 候选：**程序名** + 命令前面那几个参数（命令本身跟最后）。
+///
+/// 名字 → 参数的对照表只有 [`Shell::by_name`] 一份：
+///
+/// | 名字 | 起法 |
+/// |---|---|
+/// | `bash` / `sh` / `zsh` | `<shell> -c <命令>` |
+/// | `cmd` | `cmd /C <命令>` |
+/// | `powershell` / `pwsh` | `… -NoProfile -NonInteractive -Command <命令>` |
+///
+/// PowerShell 那两个前导参数不是装饰：`-NoProfile` 省掉启动开销、也不让用户 profile 改输出；
+/// `-NonInteractive` 是必需的——`Piped` 模式 stdin 是空的，交互式提示（`-Confirm` 类）会一直
+/// 卡到超时。
+///
+/// 可执行名不带 `.exe`：Windows 上 `std::process::Command` 会自己按 PATHEXT 补（`cmd` 一直这么用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shell {
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+}
+
+/// 认得的 shell 名字（告警里列给用户看）。
+pub const SHELL_NAMES: [&str; 6] = ["bash", "sh", "zsh", "cmd", "powershell", "pwsh"];
+
+impl Shell {
+    /// 按名字认 shell（大小写不敏感、两头空白忽略）。认不出来 → `None`。
+    pub fn by_name(name: &str) -> Option<Self> {
+        let shell = match name.trim().to_ascii_lowercase().as_str() {
+            "bash" => ("bash", &["-c"][..]),
+            "sh" => ("sh", &["-c"][..]),
+            "zsh" => ("zsh", &["-c"][..]),
+            "cmd" => ("cmd", &["/C"][..]),
+            "powershell" => (
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command"][..],
+            ),
+            "pwsh" => ("pwsh", &["-NoProfile", "-NonInteractive", "-Command"][..]),
+            _ => return None,
+        };
+        Some(Self {
+            program: shell.0,
+            args: shell.1,
+        })
+    }
+
+    /// 是不是 PowerShell 系（`powershell` / `pwsh`）：输出编码那条修正只对它们。
+    pub fn is_powershell(&self) -> bool {
+        matches!(self.program, "powershell" | "pwsh")
+    }
+}
+
+/// PowerShell 的**输出编码修正**（拼在命令前面）。
+///
+/// 为什么需要：`[Console]::OutputEncoding` 默认跟**控制台输出代码页**走（中文 Windows 是
+/// 936/GBK），重定向时 PowerShell 写出来的就是 GBK 字节 → 我们按 UTF-8 解（`from_utf8_lossy`）
+/// 就乱码。设成 UTF-8 后它自己的输出、连同命令里调的原生命令（`cmd /c …`，跟着改的控制台 CP）
+/// 都是 UTF-8。
+///
+/// ⚠ 只在这个进程的输出**不是** UTF-8 时才拼（见 [`output_is_utf8`]）：系统级「Beta: Unicode
+/// UTF-8」或控制台 `chcp 65001` 已经把代码页设成 65001 的机器上，这句子是多余的。
+const PS_UTF8_PREFIX: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ";
+
+/// 子进程的输出**已经**是 UTF-8 吗（是就不拼 [`PS_UTF8_PREFIX`]）？
+///
+/// - 非 Windows：`pwsh` 在 Linux / macOS 上本来就用 UTF-8 → `true`；
+/// - Windows：看**控制台输出代码页**（PowerShell 自己看的也是这一份，实测过 `chcp 65001`
+///   之后它的 `[Console]::OutputEncoding.CodePage` 跟着变）：
+///   - 挂了控制台 → `GetConsoleOutputCP()`；
+///   - 没挂（返回 0）→ `GetOEMCP()`（系统级「Beta: Unicode UTF-8」打开时 ACP / OEMCP 一起变 65001）。
+#[cfg(windows)]
+fn output_is_utf8() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn GetOEMCP() -> u32;
+    }
+    let cp = unsafe { GetConsoleOutputCP() };
+    let cp = if cp == 0 { unsafe { GetOEMCP() } } else { cp };
+    cp == 65001
+}
+
+#[cfg(not(windows))]
+fn output_is_utf8() -> bool {
+    true
+}
+
+/// 真正交给 shell 的那个命令行：PowerShell 系 **且**输出不是 UTF-8 → 前面拼上设定编码那一句；
+/// 其他 shell（`bash` / `sh` / `zsh` / `cmd`）原样给（它们不吃 PowerShell 的表达式）。
+fn shell_command(command: &str, shell: &Shell, output_is_utf8: bool) -> String {
+    if shell.is_powershell() && !output_is_utf8 {
+        format!("{PS_UTF8_PREFIX}{command}")
+    } else {
+        command.to_string()
+    }
+}
+
+/// 配置里的候选名字（`_shells`）→ 候选表：按给的顺序，认不出的名字发一条 warn 并跳过；
+/// 一个都不剩（没配 / 全认不出）→ 平台默认候选（[`Bash::DEFAULT_SHELLS`]）。
+///
+/// 返回值**永远非空**（[`spawn_shell`] 就靠它）。
+pub fn resolve_shells(names: Option<&[String]>) -> Vec<Shell> {
+    let mut out: Vec<Shell> = Vec::new();
+    for name in names.unwrap_or_default() {
+        match Shell::by_name(name) {
+            Some(shell) if !out.contains(&shell) => out.push(shell),
+            Some(_) => {} // 重复写的跳过（候选表是有序集合）
+            None => crate::notice::warn(format!(
+                "未知的 shell 名：{name}（认这些：{}）",
+                SHELL_NAMES.join(" / ")
+            )),
+        }
+    }
+    if out.is_empty() {
+        out = Bash::DEFAULT_SHELLS
+            .iter()
+            .map(|name| Shell::by_name(name).expect("默认候选名都得认得"))
+            .collect();
+    }
+    out
 }
 
 impl Bash {
-    /// 起 shell 的**候选**（按优先级）：Unix 先 `bash`（模型写的多半是 bash 语法），起不来再退 `sh`。
+    /// 起 shell 的**默认候选**（按优先级；`[tools.defaults.bash] _shells` 没配时用它）：
     ///
-    /// 为什么要有退路：OHOS / busybox / alpine 这类系统**根本没有 bash**，而 `execvp` 找 `bash`
-    /// 时会把 PATH 里那些不可读目录下的同名文件算成 **EACCES 而不是 ENOENT**（OHOS 实测：
-    /// `PATH=/usr/local/bin:/bin:/usr/bin`，`/usr/bin/bash` 所在目录不可读 → `Os { code: 13 }`），
-    /// 所以两种错都得换下一个候选。
+    ///   - Unix：先 `bash`（模型写的多半是 bash 语法），起不来再退 `sh`。为什么要有退路：
+    ///     OHOS / busybox / alpine 这类系统**根本没有 bash**，而 `execvp` 找 `bash` 时会把 PATH
+    ///     里那些不可读目录下的同名文件算成 **EACCES 而不是 ENOENT**（OHOS 实测：
+    ///     `PATH=/usr/local/bin:/bin:/usr/bin`，`/usr/bin/bash` 所在目录不可读 → `Os { code: 13 }`），
+    ///     所以两种错都得换下一个候选。
+    ///   - Windows：先 `pwsh`（PowerShell 7，同一套语法，输出默认 UTF-8），退 `powershell`（5.1，
+    ///     任何机器都有），最后 `cmd` 保底（前两个都起不来时不至于没 shell 可用）。
     ///
     /// ⚠ **单一事实来源**：起进程一律走 [`spawn_shell`]（`bash` 工具与 TUI 的 `!cmd` 共用），
-    /// 别在别处再写 `bash` / `sh` / `-c` 的字面量。
+    /// 别在别处再写 shell 名 / 参数的字面量。
     #[cfg(unix)]
-    const SHELLS: [&'static str; 2] = ["bash", "sh"];
+    const DEFAULT_SHELLS: [&'static str; 2] = ["bash", "sh"];
     #[cfg(not(unix))]
-    const SHELLS: [&'static str; 1] = ["cmd"];
-
-    /// 运行 shell 时传的选项：`bash -c <cmd>` / `sh -c <cmd>` / `cmd /C <cmd>`。
-    #[cfg(unix)]
-    const SHELL_FLAG: &'static str = "-c";
-    #[cfg(not(unix))]
-    const SHELL_FLAG: &'static str = "/C";
+    const DEFAULT_SHELLS: [&'static str; 3] = ["pwsh", "powershell", "cmd"];
 
     /// 输出行数的**兜底上限**：`[tools.bash] _max_lines` 没配时用它。
     ///
@@ -94,9 +216,10 @@ pub enum ShellMode {
 /// Windows 上没有 `pre_exec` / dup2 → stderr 是**另一根**管道，调用方必须也读它（[`drain_lines`]），
 /// 否则命令往 stderr 写满管道缓冲（约 64KB）就会把自己卡死，而那些字也一个都看不到。
 ///
-/// 候选与选项见 `Bash::SHELLS` / `Bash::SHELL_FLAG`：逐个试，`ENOENT`（没这个件）与
+/// 候选怎么起看 [`Shell`]（名字 → 参数的对照表只有 [`Shell::by_name`] 一份），候选表由调用方
+/// 给（[`resolve_shells`]：配置的 `_shells` 或平台默认）：逐个试，`ENOENT`（没这个件）与
 /// `EACCES`（PATH 里那个目录不可读）都算「这个候选不行」，换下一个；其余错（以及全部候选
-/// 都起不来）带上 shell 名直接抛出去。
+/// 都起不来）带上 shell 名直接抛出去。`shells` 为空是调用方的错（[`resolve_shells`] 不交空表）。
 ///
 /// 独立进程组与「stderr 进 stdout」也在这儿：**只杀 shell 本体**会让它起的子孙变孤儿、
 /// 一直抱着管道写端，取消/超时就会卡到子孙自然退出（`cancel::kill_group` 靠的就是这个进程组）。
@@ -108,11 +231,17 @@ pub fn spawn_shell(
     command: &str,
     mode: ShellMode,
     cwd: Option<&std::path::Path>,
+    shells: &[Shell],
 ) -> std::io::Result<tokio::process::Child> {
     let mut last: Option<(&'static str, std::io::Error)> = None;
-    for shell in Bash::SHELLS {
-        let mut cmd = tokio::process::Command::new(shell);
-        cmd.arg(Bash::SHELL_FLAG).arg(command);
+    // 输出已经是 UTF-8 就不拼修正前缀（探一次，这次 spawn 的所有候选共用）
+    let utf8 = output_is_utf8();
+    for shell in shells {
+        let mut cmd = tokio::process::Command::new(shell.program);
+        for arg in shell.args {
+            cmd.arg(arg);
+        }
+        cmd.arg(shell_command(command, shell, utf8));
         // 会话级 cwd（`Pie::open(dir)` 设的）：不给就继承进程 cwd（CLI / TUI 的 `!` 命令）
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -139,14 +268,14 @@ pub fn spawn_shell(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                last = Some((shell, e));
+                last = Some((shell.program, e));
             }
-            Err(e) => return Err(with_shell(e, shell)),
+            Err(e) => return Err(with_shell(e, shell.program)),
         }
     }
     // 所有候选都起不来：报**最后一个**的错（带上它的名字——不然一句 “Permission denied”
     // 看不出是哪个 shell）
-    let (shell, e) = last.expect("SHELLS 非空");
+    let (shell, e) = last.expect("候选非空");
     Err(with_shell(e, shell))
 }
 
@@ -472,6 +601,7 @@ impl Tool for Bash {
             _max_lines,
             _max_bytes,
             _allow_cmds,
+            _shells,
         } = self;
         // 受限模式（`--tools` 给了子命令白名单）：首词不在白名单里就直接回错，不启动进程
         if let Some(allow) = &_allow_cmds {
@@ -490,9 +620,11 @@ impl Tool for Bash {
                 ));
             }
         }
-        // 命令交给 shell（`bash -c`，没有 bash 就 `sh -c`；Windows 是 `cmd /C`）——候选、选项、
-        // 进程组与管道只在 [`spawn_shell`] 一处。
-        let child = match spawn_shell(&command, ShellMode::Piped, Some(&ctx.session.cwd)) {
+        // 命令交给 shell（`bash -c` / `sh -c`；Windows 默认 `pwsh -NoProfile -NonInteractive -Command`，
+        // 退 `powershell` / `cmd`）——候选、参数、进程组与管道只在 [`spawn_shell`] 一处。
+        // 候选表：`[tools.defaults.bash] _shells` 配了听配的，没配用平台默认。
+        let shells = resolve_shells(_shells.as_deref());
+        let child = match spawn_shell(&command, ShellMode::Piped, Some(&ctx.session.cwd), &shells) {
             Ok(child) => child,
             Err(e) => return err(format!("启动失败: {e}")),
         };
@@ -665,5 +797,156 @@ mod tests {
             .collect();
         let joined = mine.concat();
         assert_eq!(joined, "a\nb\n", "流式那一份也得一字不差：{seen:?}");
+    }
+
+    /// shell 名字 → 起法（程序 + 前导参数）。PowerShell 那两个前导参数不是装饰：`-NonInteractive`
+    /// 尤其不能少（`Piped` 的 stdin 是空的，交互式提示会一直卡到超时）。
+    #[test]
+    fn shell_names_map_to_program_and_flags() {
+        assert_eq!(
+            Shell::by_name("bash"),
+            Some(Shell {
+                program: "bash",
+                args: &["-c"]
+            })
+        );
+        assert_eq!(
+            Shell::by_name(" sh "),
+            Some(Shell {
+                program: "sh",
+                args: &["-c"]
+            }),
+            "两头空白忽略"
+        );
+        assert_eq!(
+            Shell::by_name("zsh"),
+            Some(Shell {
+                program: "zsh",
+                args: &["-c"]
+            })
+        );
+        assert_eq!(
+            Shell::by_name("CMD"),
+            Some(Shell {
+                program: "cmd",
+                args: &["/C"]
+            }),
+            "大小写不敏感"
+        );
+        assert_eq!(
+            Shell::by_name("powershell"),
+            Some(Shell {
+                program: "powershell",
+                args: &["-NoProfile", "-NonInteractive", "-Command"]
+            })
+        );
+        assert_eq!(
+            Shell::by_name("pwsh"),
+            Some(Shell {
+                program: "pwsh",
+                args: &["-NoProfile", "-NonInteractive", "-Command"]
+            })
+        );
+        // 认不出来 → None（不猜参数：宁可不认，也不瞎传 flag）
+        assert_eq!(Shell::by_name("nu"), None);
+        assert_eq!(Shell::by_name(""), None);
+
+        // 平台默认候选里写的名字必须都认得（手滑写错会在这条上炸）
+        for name in Bash::DEFAULT_SHELLS {
+            assert!(Shell::by_name(name).is_some(), "默认候选 {name} 得认得");
+        }
+        // Windows 默认：先 PowerShell 7，退 5.1，最后 cmd 保底
+        #[cfg(not(unix))]
+        assert_eq!(Bash::DEFAULT_SHELLS, ["pwsh", "powershell", "cmd"]);
+    }
+
+    /// 配置里的 `_shells` → 候选表：按给的顺序、去重；认不出的名字跳过（发 warn）；
+    /// 一个都不剩（没配 / 全认不出）→ 平台默认候选。
+    #[test]
+    fn resolve_shells_honors_config_and_falls_back() {
+        let names: Vec<String> = ["cmd", "sh", "cmd", "nu"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let got = resolve_shells(Some(&names));
+        assert_eq!(
+            got.iter().map(|s| s.program).collect::<Vec<_>>(),
+            ["cmd", "sh"],
+            "按配置顺序、去重；认不出的（nu）跳过"
+        );
+
+        // 没配 → 平台默认
+        let default = resolve_shells(None);
+        assert_eq!(
+            default.iter().map(|s| s.program).collect::<Vec<_>>(),
+            Bash::DEFAULT_SHELLS.to_vec()
+        );
+        // 全认不出 → 也回退平台默认（不至于没 shell 可用）
+        let bogus = vec!["nope".to_string()];
+        assert_eq!(resolve_shells(Some(&bogus)), default);
+    }
+
+    /// PowerShell 的输出编码修正只拼在 PowerShell 系、**且控制台不是 UTF-8** 时；
+    /// 已经是 UTF-8（或别的 shell）就原样给命令。
+    #[test]
+    fn powershell_utf8_prefix_only_when_needed() {
+        let pwsh = Shell::by_name("pwsh").expect("pwsh");
+        let ps = Shell::by_name("powershell").expect("powershell");
+        let bash = Shell::by_name("bash").expect("bash");
+        let cmd = Shell::by_name("cmd").expect("cmd");
+
+        assert!(pwsh.is_powershell() && ps.is_powershell());
+        assert!(!bash.is_powershell() && !cmd.is_powershell());
+
+        // 控制台不是 UTF-8（中文 Windows 默认 936）→ PowerShell 系拼上设定编码那一句
+        assert_eq!(
+            shell_command("Write-Output '中文'", &pwsh, false),
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Write-Output '中文'"
+        );
+        assert_eq!(
+            shell_command("echo hi", &ps, false),
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; echo hi"
+        );
+        // 已经是 UTF-8（全局 Beta UTF-8 / chcp 65001）→ 不拼
+        assert_eq!(
+            shell_command("Write-Output '中文'", &pwsh, true),
+            "Write-Output '中文'"
+        );
+        // 其他 shell 永遠不动
+        for shell in [bash, cmd] {
+            assert_eq!(
+                shell_command("echo hi", &shell, false),
+                "echo hi",
+                "{} 不吃 PowerShell 的表达式",
+                shell.program
+            );
+        }
+    }
+
+    /// 候选链：第一个起不来（`ENOENT`）就换下一个，命令照样跑出来；全起不来报**带名字**的错。
+    #[tokio::test]
+    async fn spawn_shell_falls_back_to_the_next_candidate() {
+        let missing = Shell {
+            program: "pie-no-such-shell",
+            args: &["-c"],
+        };
+        let good = Shell::by_name("sh").expect("sh 认得");
+        let child =
+            spawn_shell("echo hi", ShellMode::Piped, None, &[missing, good]).expect("该退到 sh");
+        match collect(child, None, None, None).await.expect("收完") {
+            Ended::Done { stdout, code, .. } => {
+                assert_eq!(code, 0);
+                assert_eq!(stdout.trim(), "hi");
+            }
+            other => panic!("该正常结束：{other:?}"),
+        }
+
+        match spawn_shell("echo hi", ShellMode::Piped, None, &[missing]) {
+            Ok(_) => panic!("该起不来"),
+            Err(e) => assert!(
+                e.to_string().contains("pie-no-such-shell"),
+                "报错要带上是哪个 shell：{e}"
+            ),
+        }
     }
 }

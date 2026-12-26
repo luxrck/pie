@@ -482,6 +482,44 @@ mod tests {
         );
     }
 
+    /// `[tools] defaults.bash._shells`（候选 shell）：走私有参数注入进 `bash`（`_` 开头→
+    /// 一律注入、不进 schema）；配置成只用一个**认得的、但装不上的** shell 时，启动报错里
+    /// 能看出用的是它，而不是平台默认候选（证明真注入进去了）。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // cwd 串行锁必须覆盖 bash 的 await（见 `cwd_guard`）
+    async fn bash_shells_can_come_from_config() {
+        let _cwd = crate::config::cwd_guard();
+        let mut defaults: HashMap<String, toml::Table> = HashMap::new();
+        let mut table = toml::Table::new();
+        table.insert(
+            "_shells".into(),
+            toml::Value::Array(vec![toml::Value::String("cmd".into())]),
+        );
+        defaults.insert("bash".into(), table);
+        let reg = Registry::new(defaults);
+
+        // 模型看到的 schema 里没有 `_shells`
+        let spec = reg
+            .tool_specs()
+            .into_iter()
+            .find(|s| s["function"]["name"] == "bash")
+            .expect("有 bash");
+        assert!(
+            spec["function"]["parameters"]["properties"]
+                .get("_shells")
+                .is_none(),
+            "私有参数不进 schema"
+        );
+
+        // `cmd` 在 unix 上起不来 → 报错带上它的名字（配置生效了，没回退到平台默认的 bash）
+        let e = reg
+            .dispatch("bash", &json!({"command": "echo hi"}), Ctx::default())
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("cmd"), "配置的 `_shells` 该生效：{e}");
+    }
+
     /// 注入 = **给参数一个默认值**：`_` 开头的私有参数永远注入（不进 schema），其余只在 schema
     /// 真声明了这个参数时注入；模型显式给的永远优先。
     #[test]
