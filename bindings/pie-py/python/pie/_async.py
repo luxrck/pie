@@ -36,6 +36,9 @@ class _Events:
     async def __anext__(self) -> Any:
         item = await self._queue.get()
         if item is _DONE:
+            # 同一个队列可能再次经 events() 取迭代器，也要立即结束。
+            self._queue.put_nowait(_DONE)
+            self._queue.task_done()
             raise StopAsyncIteration
         return item
 
@@ -54,22 +57,33 @@ async def aturn(
     """`Session.aturn` 的实现体（Rust 侧只负责建队列 + 转交到这儿）。"""
     loop = asyncio.get_running_loop()
 
-    def sink(payload: Any) -> None:
-        # 从 tokio 线程被调用：只做「丢进队列」这一件事（队列本身线程不安全）
-        loop.call_soon_threadsafe(queue.put_nowait, _DONE if payload is None else payload)
+    ended = False
 
-    fut = session.turn_future(
-        input,
-        sink,
-        max_steps,
-        stream,
-        parallel_tools,
-        reasoning_effort,
-        response_format,
-    )
+    def publish(payload: Any) -> None:
+        nonlocal ended
+        if not ended:
+            ended = payload is None
+            queue.put_nowait(_DONE if ended else payload)
+
+    def sink(payload: Any) -> None:
+        loop.call_soon_threadsafe(publish, payload)
+
     try:
-        return await fut
-    except asyncio.CancelledError:
-        # ⚠ 见模块 docstring 第 2 条：不 stop 的话 Rust 侧会继续烧 token
-        session.stop()
-        raise
+        fut = session.turn_future(
+            input,
+            sink,
+            max_steps,
+            stream,
+            parallel_tools,
+            reasoning_effort,
+            response_format,
+        )
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            session.stop()
+            raise
+    finally:
+        # 参数校验失败或 future 被取消时，Rust 可能没机会发结束事件。
+        # 与已排队的事件保持顺序，正常完成时重复关闭也安全。
+        loop.call_soon(publish, None)

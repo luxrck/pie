@@ -464,9 +464,12 @@ impl PyPie {
     #[pyo3(signature = (timeout=120.0))]
     fn recv(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
         let inner = self.inner.clone();
-        let secs = timeout.max(0.0);
+        let duration = std::time::Duration::try_from_secs_f64(timeout.max(0.0))
+            .ok()
+            .filter(|d| timeout.is_finite() && std::time::Instant::now().checked_add(*d).is_some())
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("timeout 超出有效范围"))?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let got = inner.recv(std::time::Duration::from_secs_f64(secs)).await;
+            let got = inner.recv(duration).await;
             Python::attach(|py| match got {
                 None => Ok(py.None()),
                 Some(msg) => {

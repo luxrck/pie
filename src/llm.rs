@@ -1046,13 +1046,21 @@ impl LlmClient {
         // 所以就地 allow —— 不要因为这条 warning 就真去改 provider。
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let duration = |name: &str, secs: f64| {
+            Duration::try_from_secs_f64(secs.max(1.0))
+                .ok()
+                .filter(|d| secs.is_finite() && std::time::Instant::now().checked_add(*d).is_some())
+                .ok_or_else(|| LlmError::Protocol(format!("{name} 超出有效范围: {secs}")))
+        };
+        let timeout = duration("timeout_seconds", config.timeout_seconds)?;
+        duration("max_retry_delay_seconds", config.max_retry_delay_seconds)?;
         let timeout_secs = config.timeout_seconds.max(1.0);
         let http = reqwest::Client::builder()
             // ⚠ **不**设 client 级 `.timeout()`：那作用在**整个请求（含 body）**上，流式长回答
             // （尤其 high 思考 + 大上下文）超过了就被砍，而且 reqwest 会把它归成 Decode，
             // 报成误导的「error decoding response body」。这里只限建连，其余等待点各自限时：
             // 非流式 `send_json` 整体限时，流式 `send` 限响应头、`stream_once` 按**静默期**限数据块。
-            .connect_timeout(Duration::from_secs_f64(timeout_secs))
+            .connect_timeout(timeout)
             .user_agent(concat!("pie/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(LlmError::Transport)?;
@@ -1065,7 +1073,7 @@ impl LlmClient {
             max_tokens: config.reserved_tokens.map(|n| n as i64),
             max_retries: config.max_retries as u32,
             max_retry_delay: config.max_retry_delay_seconds,
-            timeout: Duration::from_secs_f64(timeout_secs),
+            timeout,
             timeout_secs,
             max_output_limit: None,
         })
@@ -2689,6 +2697,28 @@ mod tests {
         assert!(s.contains("下一个数据块") && s.contains("60"), "{s}");
         assert!(e.retryable(), "超时是外部因素，该重试");
         assert_eq!(e.status(), None);
+    }
+
+    #[test]
+    fn invalid_time_limits_fail_before_making_requests() {
+        for value in [f64::NAN, f64::INFINITY, f64::MAX] {
+            let config = Config {
+                timeout_seconds: value,
+                ..Default::default()
+            };
+            assert!(matches!(
+                LlmClient::new(&config),
+                Err(LlmError::Protocol(_))
+            ));
+            let config = Config {
+                max_retry_delay_seconds: value,
+                ..Default::default()
+            };
+            assert!(matches!(
+                LlmClient::new(&config),
+                Err(LlmError::Protocol(_))
+            ));
+        }
     }
 
     #[test]

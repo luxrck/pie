@@ -1163,6 +1163,24 @@ def test_arun_is_the_async_run(env, tmp_path):
     assert not sessions_dir.exists() or not any(sessions_dir.iterdir())
 
 
+def test_aturn_invalid_options_close_events(env):
+    import asyncio
+
+    cfg, llm, tools, _ = env
+    session = pie.Session.ephemeral(cfg, llm, tools)
+
+    async def run():
+        turn = session.aturn("你好", response_format="bad")
+        events = session.events()
+        with pytest.raises(pie.PieError, match="response_format"):
+            await turn
+        for it in (events, events, session.events()):
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(it.__anext__(), timeout=1)
+
+    asyncio.run(run())
+
+
 def test_aturn_streams_events_and_returns_answer(env):
     """`await session.aturn(...)` + `async for ev in session.events()`（事件按序、含结束）。"""
     import asyncio
@@ -1233,6 +1251,11 @@ def test_aturn_cancel_really_stops_the_turn(env):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        async def drain():
+            async for _ in session.events():
+                pass
+
+        await asyncio.wait_for(drain(), timeout=1)
         return _time.monotonic() - started
 
     elapsed = asyncio.run(run())
@@ -1744,6 +1767,9 @@ def test_fork_named_and_recv(env, tmp_path):
         lead.fork(name="writer")
 
     async def flow():
+        for timeout in (float("inf"), float("nan"), 1e100):
+            with pytest.raises(ValueError, match="timeout"):
+                await writer.recv(timeout=timeout)
         assert await writer.recv(timeout=0.1) is None   # 空收件箱 → 超时
         await lead.send("writer", "写开头")
         got = await writer.recv(timeout=2.0)

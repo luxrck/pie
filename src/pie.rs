@@ -729,8 +729,7 @@ impl Pie {
     /// 会话内部那条路不同：`aturn` 开头的 `drain_inbox` 会**自动**把收件箱转成 user 消息。
     pub async fn recv(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
         let inbox = self.with_session(|s| s.inbox_handle())?;
-        inbox.wait(timeout).await?;
-        inbox.take()
+        inbox.recv(timeout).await
     }
 
     /// 当前会话**自己**的用量（没会话 → `None`）。

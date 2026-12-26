@@ -495,21 +495,32 @@ impl Inbox {
     /// 给常驻的 member 用（`while let Some(m) = inbox.wait(..) { … }`）。刻意不在这里消费：
     /// 消费必须在**持有会话锁**的那一侧发生（转成历史消息），否则会出现"取走了但没入历史"。
     pub async fn wait(&self, timeout: Duration) -> Option<InboxMsg> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        self.wait_for(timeout, || self.lock().front().cloned())
+            .await
+    }
+
+    /// 多个接收者同时醒来时，没抢到消息的继续等到自己的超时。
+    pub(crate) async fn recv(&self, timeout: Duration) -> Option<InboxMsg> {
+        self.wait_for(timeout, || self.take()).await
+    }
+
+    async fn wait_for(
+        &self,
+        timeout: Duration,
+        read: impl Fn() -> Option<InboxMsg>,
+    ) -> Option<InboxMsg> {
+        let started = tokio::time::Instant::now();
         loop {
-            if let Some(first) = self.lock().front() {
-                return Some(first.clone());
-            }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            // 先注册再查一次：`notify_waiters` 不会留permits，所以"注册后复查"是必须的
+            // 先注册再读，确保检查空队列到开始等待之间不会丢通知。
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.is_empty() {
-                continue;
+            if let Some(msg) = read() {
+                return Some(msg);
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return None;
             }
             if tokio::time::timeout(left, notified).await.is_err() {
                 return None;
@@ -651,6 +662,24 @@ mod tests {
         assert_eq!(b.len(), 1, "`wait` 只看不动 —— 消费仍走 drain");
         producer.await.unwrap();
     }
+    #[tokio::test]
+    async fn concurrent_recv_consumes_distinct_messages() {
+        let b = inbox();
+        let producer = async {
+            tokio::task::yield_now().await;
+            b.push(src(), say("a")).unwrap();
+            tokio::task::yield_now().await;
+            b.push(src(), say("b")).unwrap();
+        };
+        let (a, c, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(b.recv(Duration::MAX), b.recv(Duration::MAX), producer)
+        })
+        .await
+        .unwrap();
+        assert_ne!(a.unwrap().id, c.unwrap().id);
+        assert!(b.recv(Duration::ZERO).await.is_none());
+    }
+
     /// 寻址：`lead` → 树根；兄弟名 → `<树根>/children/<名>`；纯名字 → 全局会话目录；
     /// **纯名字绝不被当成相对路径**（曾经把消息投进 `<repo>/target/inbox.jsonl`，因为 cwd 里
     /// 恰好有个同名目录 —— 这是静默误投，必须钉住）。

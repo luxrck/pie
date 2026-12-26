@@ -3921,7 +3921,7 @@ impl Session {
     /// 返回拼好的文本（多条用空行连）；超时 / 取消 → `None`。**不**推进历史
     /// （调用方把它当成新一轮的输入交给 `aturn`）。
     pub async fn next_inbox(&mut self, timeout: std::time::Duration) -> Option<String> {
-        let deadline = std::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
         loop {
             let mut msgs: Vec<Message> = Vec::new();
             for msg in self.inbox.drain() {
@@ -3939,10 +3939,11 @@ impl Session {
                         .join("\n\n"),
                 );
             }
-            if self.cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+            let left = timeout.saturating_sub(started.elapsed());
+            if self.cancel.is_cancelled() || left.is_zero() {
                 return None;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(left.min(std::time::Duration::from_millis(50))).await;
         }
     }
 
