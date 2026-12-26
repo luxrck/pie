@@ -8,8 +8,8 @@
     .venv/bin/python examples/quickstart.py
 
 模型 / 地址 / key 走 ``~/.pie/config.toml``（也可用 ``OPENAI_BASE_URL`` / ``OPENAI_API_KEY``
-覆盖，与 CLI 同口径）。⚠ 配置缺省时 ``Config()`` 的 ``api_key`` 是本部署写死的真实 key，
-下面第 1 段就真的会出网——不想联网就把 base_url 指向本地假端点（见 ``tests/test_bindings.py``）。
+覆盖，与 CLI 同口径）。本示例会请求模型。离线测试时请把 base_url 指向本地假端点
+（见 ``tests/test_bindings.py``）。
 
 本脚本与 ``pie`` CLI 共用同一份 ``~/.pie/``：会话 JSONL / 压缩记录 / 图片副本两边都能互读。
 """
@@ -91,7 +91,7 @@ def with_python_tool() -> None:
     )
 
     session = pie.Session.ephemeral(cfg, llm, tools)   # 临时会话：不落盘
-    print("[tool]", session.aturn("用 word_count 数一下 '你好世界' 有几个字符"))
+    print("[tool]", session.turn("用 word_count 数一下 '你好世界' 有几个字符"))
 
 
 # ---------------------------------------------------------------- 4. 从别的线程取消
