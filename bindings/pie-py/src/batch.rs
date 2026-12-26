@@ -10,8 +10,9 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use pie::{Attach, Evidence, JudgeOptions, LlmOptions, Pie, Rubric};
+use pie::{Attach, Evidence, JudgeOptions, Pie, Rubric};
 
+#[cfg(feature = "asyncio")]
 use crate::chat::PyChat;
 use crate::pie_error;
 
@@ -52,10 +53,11 @@ impl PyPie {
             Some(c) => Pie::from_config(c.inner.clone()),
             None => Pie::new(),
         }
-        .map_err(|e| pie_error(e))?;
+        .map_err(pie_error)?;
         Ok(Self { inner })
     }
 
+    #[cfg(feature = "asyncio")]
     /// 按评分表给证据打分（返回可 await 的 `pie.Judgement`）。
     ///
     /// `spec` 吃 `dict` / `list`（评分项）或文件路径（`.json` / Harbor `judge.toml`）；
@@ -174,6 +176,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
+    #[cfg(feature = "asyncio")]
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
     ///
     /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积），`p.clone()` 是同一段对话的另一个入口。
@@ -487,6 +490,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
+    #[cfg(feature = "asyncio")]
     /// 从当前对话**蒸馏经验包**（`await p.brief(3000)` → `str`）。空对话 → 抛错。
     fn brief(&self, py: Python<'_>, max_chars: usize) -> PyResult<Py<PyAny>> {
         let pie = self.inner.clone();
@@ -513,6 +517,7 @@ impl PyPie {
         Ok(Self::wrap(self.inner.clone().tools(reg)))
     }
 
+    #[cfg(feature = "asyncio")]
     /// 一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
     ///
     /// 它就是 `p.chat(task)` 拿 `.text`；模块级 `pie.run(..)` 是「建一个默认 `Pie` 再调它」的糖。
@@ -529,6 +534,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
+    #[cfg(feature = "asyncio")]
     /// **一次调用**（无会话、不发 system prompt、不跑工具循环）：`await p.llm("…")`。
     ///
     /// `messages` 吃 `str`（= 一条 user 消息）或 `[{role, content}, …]`；
@@ -553,6 +559,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
+    #[cfg(feature = "asyncio")]
     /// **结构化输出**（要 `json_object`，解析失败重问一次）：`await p.json::<T>(…)` 的 Python 版。
     #[pyo3(signature = (messages, options=None))]
     fn json(
@@ -574,6 +581,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
+    #[cfg(feature = "asyncio")]
     /// **多选一**：给若干候选，返回选中的**下标**（0 起）。
     #[pyo3(signature = (messages, choices, options=None))]
     fn choose(
@@ -745,16 +753,16 @@ impl PyLlmOptions {
     }
 }
 
+#[cfg(feature = "asyncio")]
 impl PyLlmOptions {
     /// Python 的 `pie.LlmOptions` → 核心库的 `pie::LlmOptions`（按次参数）。
-    fn to_options(&self) -> LlmOptions {
-        LlmOptions {
+    fn to_options(&self) -> pie::LlmOptions {
+        pie::LlmOptions {
             model: self.model.clone(),
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             response_format: self.response_format.unwrap_or_default(),
-            ..Default::default()
         }
     }
 }
@@ -802,6 +810,7 @@ impl PyCompletion {
     }
 }
 
+#[cfg(feature = "asyncio")]
 impl PyCompletion {
     fn wrap(py: Python<'_>, got: pie::Completion) -> PyResult<Self> {
         let calls = crate::to_py(
@@ -903,10 +912,6 @@ impl PyJudgement {
 
 // ---------------------------------------------------------------- 参数转换
 
-/// `spec`：字符串 / `os.PathLike` → 当文件路径读（`.json` / `.toml`）；其余 → 当 JSON 值。
-///
-/// 返回 `Err(String)` 而不是 `PyErr`：“评分表不合法”是**调用方的输入问题**，按契约要进
-/// `Judgement.error`（不抛异常），否则 rewardkit criterion 会因一条错 rubric 整份崩掉。
 /// `llm(messages, ..)` / `chat(..)` 的入参：`str`（一条 user 消息）或 `[{role, content}, …]`。
 pub(crate) fn messages_from_py(value: &Bound<'_, PyAny>) -> PyResult<Vec<pie::llm::Message>> {
     if let Ok(text) = value.extract::<String>() {
@@ -920,6 +925,10 @@ pub(crate) fn messages_from_py(value: &Bound<'_, PyAny>) -> PyResult<Vec<pie::ll
     })
 }
 
+/// `spec`：字符串 / `os.PathLike` → 当文件路径读（`.json` / `.toml`）；其余 → 当 JSON 值。
+///
+/// 返回 `Err(String)` 而不是 `PyErr`：“评分表不合法”是**调用方的输入问题**，按契约要进
+/// `Judgement.error`（不抛异常），否则 rewardkit criterion 会因一条错 rubric 整份崩掉。
 fn rubric_from_py(spec: &Bound<'_, PyAny>) -> std::result::Result<Rubric, String> {
     if let Some(path) = spec_path(spec) {
         return Rubric::load(std::path::Path::new(&path)).map_err(|e| e.to_string());
@@ -933,14 +942,7 @@ fn spec_path(spec: &Bound<'_, PyAny>) -> Option<String> {
     if let Ok(text) = spec.extract::<String>() {
         return Some(text);
     }
-    if spec.hasattr("__fspath__").unwrap_or(false) {
-        if let Ok(value) = spec.call_method0("__fspath__") {
-            if let Ok(text) = value.extract::<String>() {
-                return Some(text);
-            }
-        }
-    }
-    None
+    spec.call_method0("__fspath__").ok()?.extract().ok()
 }
 
 /// `evidence`：字符串 → 回答正文；对象 → 按字段解析。
@@ -955,7 +957,8 @@ fn evidence_from_py(evidence: &Bound<'_, PyAny>) -> PyResult<Evidence> {
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPie>()?;
-    m.add_class::<crate::chat::PyChat>()?;
+    #[cfg(feature = "asyncio")]
+    m.add_class::<PyChat>()?;
     m.add_class::<PyLlmOptions>()?;
     m.add_class::<PyCompletion>()?;
     m.add_class::<PyJudgement>()?;

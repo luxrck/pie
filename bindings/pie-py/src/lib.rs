@@ -12,6 +12,7 @@
 //!      → 抛 `RuntimeError("session 正忙")`，避免回调里回头调同一个 session 造成死锁。
 
 mod batch;
+#[cfg(feature = "asyncio")]
 mod chat;
 mod config;
 mod event;

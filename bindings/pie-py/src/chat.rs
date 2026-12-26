@@ -100,8 +100,7 @@ impl PyChat {
                     async move {
                         // 在 tokio 任务里：先从 task-local 拿 loop，拿不到再问当前线程
                         let locals =
-                            Python::attach(|py| pyo3_async_runtimes::tokio::get_current_locals(py))
-                                .ok()?;
+                            Python::attach(pyo3_async_runtimes::tokio::get_current_locals).ok()?;
                         pyo3_async_runtimes::tokio::scope(locals, async move {
                             let got = Python::attach(|py| -> Option<Py<PyAny>> {
                                 let msgs = match crate::to_py(py, &r.messages) {

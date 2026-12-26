@@ -55,6 +55,8 @@
 
 from typing import TYPE_CHECKING
 
+from . import _pie_rs
+
 from ._pie_rs import (
     Cancel,
     Config,
@@ -67,8 +69,6 @@ from ._pie_rs import (
     Subscription,
     ToolError,
     Registry,
-    allm,
-    arun,
     event_names,
     list_sessions,
     llm,
@@ -78,7 +78,6 @@ from ._pie_rs import (
 )
 
 from ._pie_rs import (
-    Chat,
     Completion,
     Judgement,
     Ledger,
@@ -101,13 +100,10 @@ __all__ = [
     "ToolError",
     "Registry",
     "Tool",
-    "Chat",
     "Completion",
     "Judgement",
     "Ledger",
     "Pie",
-    "allm",
-    "arun",
     "event_names",
     "list_sessions",
     "session_dir",
@@ -116,6 +112,12 @@ __all__ = [
     "tool",
     "version",
 ]
+
+# 禁用 asyncio 的精简构建只导出同步接口。
+if TYPE_CHECKING or hasattr(_pie_rs, "arun"):
+    from ._pie_rs import Chat, allm, arun
+
+    __all__ += ["Chat", "allm", "arun"]
 
 # 类型专用的名字（只在 `.pyi` 里存在，运行时没有）——放进 `__all__` 会让 `import *` 炸，
 # 所以只给类型检查器看：`if TYPE_CHECKING` 块里头导进来即可。
