@@ -78,7 +78,7 @@ fn placeholder_assistant() -> Message {
 /// 清掉重发——否则重试会把同一句话再说一遍，模型看到的是“用户又催了一次”。
 #[derive(Clone, Debug)]
 enum TurnInput<'a> {
-    User(&'a str),
+    User(&'a str, Vec<InputFile>),
     /// **原样追加**一批消息（`Chat::chat(Prompt::Messages([..]))` 与"注入历史"用）。
     /// 只校验过"内部自洽"（见 `pie::validate_batch`）：尾部挂着未回应的 `tool_calls` 是合法的，
     /// agent loop 会先把那批工具跑完再继续。
@@ -86,11 +86,18 @@ enum TurnInput<'a> {
     Retry,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct InputFile {
+    pub name: String,
+    // None denotes a workspace reference. Only the model's read tool opens it.
+    pub data: Option<Vec<u8>>,
+}
+
 impl TurnInput<'_> {
     /// `turn_start` 事件里的 `input`（重试没有新的用户输入 → 空串，不编一个假的提问）。
     fn event_input(&self) -> String {
         match self {
-            Self::User(text) => text.to_string(),
+            Self::User(text, _) => text.to_string(),
             Self::Messages(msgs) => msgs
                 .iter()
                 .rev()
@@ -207,6 +214,9 @@ struct HistoryKey {
     revisions: u64,
 }
 
+/// 同一端点的会话共享启动时的请求。尚未返回时先用本地默认值，不阻塞打开会话。
+pub(crate) type ModelCatalog = std::sync::Arc<std::sync::OnceLock<Vec<crate::llm::ModelInfo>>>;
+
 #[derive(Debug)]
 pub struct Session {
     /// 会话**目录**（`<root>/sessions/<id>/`）：真相 `session.jsonl` 住在它下面，
@@ -282,7 +292,7 @@ pub struct Session {
     /// 用户消息条数（载入时按历史重算）。
     pub turn_count: usize,
     /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
-    model_infos: Option<Vec<crate::llm::ModelInfo>>,
+    model_infos: Option<ModelCatalog>,
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
     model_info_resolved: bool,
     /// 事件出口（订阅 / 广播）。**私有**：对外只经 [`Session::on`] 订阅（内部 `aturn` 自己 emit）。
@@ -423,16 +433,33 @@ pub(crate) fn visible_message(m: &Message) -> Option<Value> {
     if m.hidden || m.synthetic || m.role == "system" {
         return None;
     }
-    let text = m.content_text();
+    let text = match &m.content {
+        Some(Content::Parts(parts)) if !m.attachments.is_empty() => parts
+            .first()
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => m.content_text(),
+    };
     let text = if m.role == "tool" {
         crate::header::strip_headers(&text)
     } else {
         &text
     };
-    Some(
-        json!({"role":m.role,"text":text,"call_id":m.tool_call_id,"tool_calls":m.tool_calls,
-        "status":m.effective_status(),"model":m.model,"thought_ms":m.thought_ms,"source":m.source}),
-    )
+    // 摘要仅用于展示，模型请求和持久化的 ToolCall 保留原始参数。
+    let mut calls = json!(m.tool_calls);
+    if let Some(items) = calls.as_array_mut() {
+        for call in items {
+            if let Some(args) = call["function"]["arguments"].as_str() {
+                call["summary"] = json!(crate::tools::tool_summary(args));
+            }
+        }
+    }
+    Some(json!({
+        "role":m.role,"text":text,"attachments":m.attachments,"call_id":m.tool_call_id,
+        "tool_calls":calls,"status":m.effective_status(),"model":m.model,
+        "thought_ms":m.thought_ms,"source":m.source,
+    }))
 }
 
 impl ThoughtClock {
@@ -507,15 +534,25 @@ impl Session {
     #[allow(dead_code)]
     pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
         let infos = self.llm.fetch_models().await?;
-        self.model_infos = Some(infos); // 顺手把能力信息留下（窗口 / 输出上限 / 思考档位）
-        self.apply_model_info();
+        self.set_model_catalog(std::sync::Arc::new(infos.into()));
         Ok(self.model_ids().unwrap_or_default())
+    }
+
+    pub(crate) fn set_model_catalog(&mut self, catalog: ModelCatalog) {
+        self.model_info_resolved = catalog.get().is_some();
+        self.model_infos = Some(catalog);
+        if self.model_info_resolved {
+            self.apply_model_info();
+        }
+    }
+
+    fn model_entries(&self) -> Option<&[crate::llm::ModelInfo]> {
+        self.model_infos.as_ref()?.get().map(Vec::as_slice)
     }
 
     /// 可用模型 id（`/model` 的候选）：从 `model_infos` **派生**，不再单独存一份。
     pub fn model_ids(&self) -> Option<Vec<String>> {
-        self.model_infos
-            .as_ref()
+        self.model_entries()
             .map(|infos| infos.iter().map(|m| m.id.clone()).collect())
     }
 
@@ -543,7 +580,10 @@ impl Session {
                 ));
             }
         } else if self.model_infos.is_some() {
-            // 新拉取的能力已由 models() 应用，这里只处理已有缓存。
+            if self.model_entries().is_none() {
+                // 启动时的请求仍在进行，下一轮再应用结果。
+                return;
+            }
             self.apply_model_info();
         }
         self.model_info_resolved = true;
@@ -555,8 +595,7 @@ impl Session {
     fn apply_model_info(&mut self) {
         let model = self.llm.model.clone();
         let Some(info) = self
-            .model_infos
-            .as_ref()
+            .model_entries()
             .and_then(|infos| infos.iter().find(|m| m.id == model))
             .cloned()
         else {
@@ -587,8 +626,7 @@ impl Session {
     /// `thinking: {type: disabled}`），不属于服务端的 effort 档位。
     pub fn thinking_levels(&self) -> Vec<String> {
         let supported = self
-            .model_infos
-            .as_ref()
+            .model_entries()
             .and_then(|infos| infos.iter().find(|m| m.id == self.llm.model))
             .and_then(|m| m.effort.as_ref())
             .map(|e| e.supported_levels.clone())
@@ -959,6 +997,15 @@ impl Session {
         // 这里只建内存账本，不能逐条 record 触发自动落盘，留下只迁了一半的会话。
         if session.persist.cursor.is_none() {
             use crate::entry::{Base, Entry};
+            // 旧格式没有逐条时间。首次恢复时保留原消息文件的时间，避免迁移把旧会话排到今天。
+            let legacy_time = fs::metadata(dir.join(MESSAGES_FILE))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(crate::entry::local_timestamp);
+            if let Some(time) = &legacy_time {
+                session.journal.header.timestamp.clone_from(time);
+            }
             if let Some(title) = &session.title {
                 session.journal.push(Entry::Title {
                     base: Base::new("", None),
@@ -1000,6 +1047,11 @@ impl Session {
                     },
                     0,
                 )?;
+                if let Some(time) = &legacy_time
+                    && let Some(Entry::Message { base, .. }) = session.journal.entries.last_mut()
+                {
+                    base.timestamp.clone_from(time);
+                }
                 restored_ids.push(session.journal.leaf().map(str::to_owned));
             }
         }
@@ -1705,12 +1757,141 @@ impl Session {
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
         self.run_turn(
-            TurnInput::User(input),
+            TurnInput::User(input, Vec::new()),
             max_steps,
             parallel_tools,
             request_options,
         )
         .await
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) async fn turn_with_files(
+        &mut self,
+        text: &str,
+        files: Vec<InputFile>,
+        steps: Option<usize>,
+        options: RequestOptions<'_>,
+    ) -> Result<String, LlmError> {
+        self.run_turn(TurnInput::User(text, files), steps, None, options)
+            .await
+    }
+
+    // Unlike tool output, a user-selected attachment must never be silently dropped.
+    async fn input_message(
+        &mut self,
+        text: &str,
+        files: Vec<InputFile>,
+    ) -> Result<Message, LlmError> {
+        let mut parts = vec![json!({"type":"text","text":text})];
+        let mut metadata = Vec::new();
+        for InputFile { name, data } in files {
+            let Some(data) = data else {
+                let path = self.effective_cwd().join(&name);
+                if !path.is_file()
+                    || !path.canonicalize().is_ok_and(|p| {
+                        self.effective_cwd()
+                            .canonicalize()
+                            .is_ok_and(|cwd| p.starts_with(cwd))
+                    })
+                {
+                    return Err(LlmError::Protocol(format!("工作区文件已失效：{name}")));
+                }
+                let reference = format!("工作区文件（需要时使用 read 读取）：{name:?}");
+                parts.push(json!({"type":"text","text":reference}));
+                metadata.push(crate::llm::InputAttachment {
+                    id: String::new(),
+                    name,
+                    mime: "workspace".into(),
+                    size: 0,
+                });
+                continue;
+            };
+            let ext = Path::new(&name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| format!(".{}", s.to_lowercase()))
+                .unwrap_or_default();
+            let mut mime = config::mime_of_ext(&ext).unwrap_or("text/plain");
+            let size = data.len();
+            let hash = config::hash_id(&data);
+            let fail = |why: &str| LlmError::Protocol(format!("{name}：{why}"));
+            let (suffix, delivered) = if config::is_image_ext(&ext) {
+                let reader = image::ImageReader::new(std::io::Cursor::new(&data))
+                    .with_guessed_format()
+                    .map_err(|_| fail("图片格式无效"))?;
+                if reader.format().map(|f| f.to_mime_type()) != Some(mime)
+                    || reader.into_dimensions().is_err()
+                {
+                    return Err(fail("图片损坏或格式与扩展名不符"));
+                }
+                let suffix = config::image_ext(mime);
+                let upload = if self.config.files.api {
+                    self.ensure_image_file(&data, mime).await
+                } else {
+                    None
+                };
+                let part = if let Some(file_id) = upload {
+                    Delivered::Uploaded { file_id }
+                } else if self.config.files.image_fallback && size <= INLINE_MAX_BYTES {
+                    self.store_copy(&data, suffix)
+                        .ok_or_else(|| fail("保存图片失败"))?;
+                    Delivered::Inline {
+                        mime: mime.into(),
+                        data,
+                    }
+                } else {
+                    return Err(fail(
+                        "图片上传失败或未启用，内联图片需开启 files.image_fallback 且不超过 8 MiB",
+                    ));
+                };
+                (suffix, Some(part))
+            } else if let Some(kind) = config::doc_kind(&ext) {
+                if !self.config.files.api || self.config.files.purpose == config::DocPurpose::Off {
+                    return Err(fail("文档需要启用 [files] api 和文档解析"));
+                }
+                let purpose = if kind == config::DocKind::Data {
+                    Purpose::UserData
+                } else {
+                    Purpose::from_doc(self.config.files.purpose)
+                        .ok_or_else(|| fail("未启用文档解析"))?
+                };
+                let file_id = self
+                    .ensure_file(&data, mime, &ext, purpose)
+                    .await
+                    .ok_or_else(|| fail("文档上传失败"))?;
+                (
+                    config::safe_ext(&ext),
+                    Some(Delivered::Uploaded { file_id }),
+                )
+            } else {
+                if size > 256 * 1024 {
+                    return Err(fail("文本附件上限 256 KiB，项目内的大文件请使用工作区引用"));
+                }
+                let body = std::str::from_utf8(&data)
+                    .ok()
+                    .filter(|t| !t.contains('\0'))
+                    .ok_or_else(|| fail("不支持此文件类型"))?;
+                mime = "text/plain";
+                parts.push(json!({"type":"text","text":format!("文件 {name:?} 的内容：\n{body}")}));
+                (".txt", None)
+            };
+            if let Some(part) = delivered {
+                parts.extend(Message::attachment_parts(&[part]));
+            }
+            metadata.push(crate::llm::InputAttachment {
+                id: format!("file-{hash}{suffix}"),
+                name,
+                mime: mime.into(),
+                size,
+            });
+        }
+        Ok(Message {
+            role: "user".into(),
+            content: Some(Content::Parts(parts)),
+            attachments: metadata,
+            ..Default::default()
+        })
     }
 
     /// 追加一批消息后跑一个回合（SDK 的 `Chat` 用它投递策略步算出来的输入）。
@@ -1764,12 +1945,12 @@ impl Session {
         self.cancel.reset();
         let mut text;
         let input = match input {
-            TurnInput::User(t) => {
+            TurnInput::User(t, files) => {
                 text = t.to_owned();
                 self.bus
                     .check(Hook::Turn { input: &mut text })
                     .map_err(LlmError::Protocol)?;
-                TurnInput::User(&text)
+                TurnInput::User(&text, files)
             }
             other => other,
         };
@@ -1847,7 +2028,21 @@ impl Session {
         // 出错的那条已经由 `push_error_turn` 补上了，所以这里只是把残留清掉。
         self.sanitize_history();
         match input {
-            TurnInput::User(text) => self.push_user(text),
+            TurnInput::User(text, files) if files.is_empty() => self.push_user(text),
+            TurnInput::User(text, files) => {
+                let msg = tokio::select! {
+                    biased;
+                    _=cancel.cancelled()=>{progress.status=TurnStatus::Cancelled;return Ok(String::new())}
+                    result=self.input_message(text,files)=>result?
+                };
+                self.take_title(if text.trim().is_empty() {
+                    &msg.attachments[0].name
+                } else {
+                    text
+                });
+                self.push_message(msg);
+                self.turn_count += 1;
+            }
             TurnInput::Messages(msgs) => self.push_messages(msgs),
             TurnInput::Retry => {
                 // 重试：**不新增提问**。失败留下的 `[请求失败] …` 已经由上面的
@@ -5357,6 +5552,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn visible_tool_calls_use_the_tui_summary_without_changing_arguments() {
+        let mut m = Message::assistant("");
+        m.tool_calls = Some(vec![shell_call("c1", "echo hello")]);
+        let view = visible_message(&m).unwrap();
+        assert_eq!(view["tool_calls"][0]["summary"], "echo hello");
+        let original = json!(m.tool_calls);
+        assert_eq!(view["tool_calls"][0]["function"], original[0]["function"]);
+        assert!(original[0].get("summary").is_none());
+    }
+
     /// `tool_call` 的结果 → 可断言的文本（`None` = 被取消）。
     fn texts(outcomes: &[Option<ToolOutput>]) -> Vec<String> {
         outcomes
@@ -6075,14 +6281,19 @@ mod tests {
         );
 
         s.llm.model = "m1".into();
-        s.model_infos = Some(vec![crate::llm::ModelInfo {
-            id: "m1".into(),
-            effort: Some(crate::llm::ModelEffort {
-                supported_levels: vec!["low".into(), "max".into()],
-                default_level: Some("low".into()),
-            }),
-            ..Default::default()
-        }]);
+        let catalog = ModelCatalog::default();
+        s.set_model_catalog(catalog.clone());
+        assert!(s.model_ids().is_none());
+        catalog
+            .set(vec![crate::llm::ModelInfo {
+                id: "m1".into(),
+                effort: Some(crate::llm::ModelEffort {
+                    supported_levels: vec!["low".into(), "max".into()],
+                    default_level: Some("low".into()),
+                }),
+                ..Default::default()
+            }])
+            .unwrap();
         assert_eq!(s.thinking_levels(), ["none", "low", "max"], "服务端说了算");
 
         // 别的模型 / 没有 effort 字段 → 回退

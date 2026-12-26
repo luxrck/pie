@@ -211,6 +211,9 @@ impl Compaction {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Message {
+    /// Local display metadata. Never included in the model request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<InputAttachment>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
@@ -279,6 +282,14 @@ pub struct Message {
     /// 但 `-r` 复盘时能回答"这句是哪个 agent 说的"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::inbox::Source>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InputAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
 }
 
 impl Message {
@@ -391,7 +402,7 @@ impl Message {
     }
 
     /// 附件 → 协议 content parts（`file` / `image_url`）。**唯一**的构造处。
-    fn attachment_parts(attachments: &[Delivered]) -> Vec<Value> {
+    pub(crate) fn attachment_parts(attachments: &[Delivered]) -> Vec<Value> {
         // 标准 base64（RFC 4648）：内联图用。没有第二个消费者，所以是嵌套 fn。
         fn b64(data: &[u8]) -> String {
             const TABLE: &[u8; 64] =
@@ -473,6 +484,11 @@ impl Message {
         json!({
             "role": self.role,
             "content": match &self.content {
+                // A file-only turn has an empty prompt in the journal. Some
+                // providers reject empty text parts, so omit that part on the wire.
+                Some(Content::Parts(parts)) if !self.attachments.is_empty()
+                    && parts.len()>1 && parts[0]["text"]=="" =>
+                    Value::Array(parts[1..].iter().map(api_part).collect()),
                 Some(c) => api_content(c),
                 None => Value::Null,
             },
@@ -2050,7 +2066,7 @@ struct ModelsResponse {
 ///
 /// 服务端把金额写成**字符串**（`"110.00"`，避免浮点误差）——这里也不动它，
 /// 要算要说都交给展示层。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct Balance {
     /// 当前账户是否有余额可供 API 调用
     #[serde(default)]
@@ -2060,7 +2076,7 @@ pub struct Balance {
 }
 
 /// 一个币种的余额明细。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct BalanceInfo {
     /// `CNY` / `USD`
     pub currency: String,

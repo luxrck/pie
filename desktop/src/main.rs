@@ -81,10 +81,22 @@ fn send(server: State<'_, Server>, message: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn choose_directory(app: tauri::AppHandle, cwd: PathBuf) -> Result<Option<PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .set_directory(cwd)
+        .blocking_pick_folder()
+        .map(|path| path.into_path().map_err(|e| e.to_string()))
+        .transpose()
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(Server::default())
-        .invoke_handler(tauri::generate_handler![connect, send])
+        .invoke_handler(tauri::generate_handler![connect, send, choose_directory])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 window.state::<Server>().0.lock().unwrap().take();

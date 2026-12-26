@@ -25,6 +25,7 @@ cargo run --features web -- server --listen 127.0.0.1:0
 
 每行一个 JSON-RPC 2.0 对象，请求带字符串或数字 `id`。使用命名参数，暂不支持批请求。
 先发 `initialize`。结果包含版本、服务名、可订阅的事件列表和实际能力。
+`defaults` 给出启动配置的 `model`、`cwd`、`thinking_levels` 和 `thinking`（关闭时为 `null`），客户端无需新建会话就能显示默认值。打开会话后以会话快照为准。
 未声明 `ui` 时立即释放问题回执。未声明 `reasoning` 时不发送思考正文，也不在快照中保留它。
 
 ```jsonl
@@ -50,37 +51,68 @@ cargo run --features web -- server --listen 127.0.0.1:0
 
 ## 方法
 
-除初始化、列出会话、新建会话、列出模型外，均传 `session_id`。
+除初始化、列出会话、新建会话、列出模型和命令目录外，均传 `session_id`。工作区文件补全也可省略该字段，使用启动目录。
 
 | 方法 | 额外参数与结果 |
 | --- | --- |
-| `session/list` | 返回 `sessions`，每项含 `session_id`、`title`、`mtime`、`turns`、`open` |
+| `command/list` | 返回 `commands` 和 `removed`。每条命令有 `name`、`description`、`completion`、`allow_busy` |
+| `account/balance` | 查询当前端点余额，返回 `is_available` 和 `balance_infos` |
+| `session/usage` | 返回与 TUI 一致的用量报告 `report` |
+| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`turns`、`open`、`pinned`。默认排除废纸篓，传 `trashed: true` 仅列废纸篓 |
+| `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
+| `session/delete`、`session/restore` | 通过 `.trashed` 标记移入废纸篓或恢复。删除当前打开的空闲会话会先保存，成功后释放租约。不会物理删除历史或云端文件 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
-| `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照 |
-| `session/rename`、`session/save` | 重命名传 `title`。显式保存成功才发 `session/saved` |
+| `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。父会话可以未打开，派生后仍保持关闭 |
+| `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
 | `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
-| `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、可选调用信息等。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
-| `turn/start`、`turn/retry` | 开始传 `input`，重试沿用已有问题。各返回新的 `turn_id` |
+| `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
+| `turn/start`、`turn/retry` | 开始传 `input` 和可选的 `attachments`、`workspace_files`，重试沿用已有问题。各返回新的 `turn_id` |
 | `turn/cancel` | 传 `turn_id`。取消受理后以 `turn/completed` 为准 |
 | `event/subscribe` | `events` 数组整体替换当前过滤器。默认全量，空数组关闭领域通知。可设 `coalesce_ms` 为 0–1000，默认 35 |
 | `event/unsubscribe` | 从当前范围减去 `events` 匹配的事件，包括从通配符中排除单个事件 |
-| `model/list`、`tool/list` | 前者请求已配置端点并返回 `models`，后者返回本会话的工具名数组 |
+| `model/list`、`tool/list` | 前者请求已配置端点，返回模型 ID 数组 `models` 和按 ID 索引的 `thinking_levels`。仅包含端点声明的非空档位列表。后者返回本会话的工具名数组 |
 | `model/set`、`thinking/set`、`cwd/set` | 分别传 `model`、`thinking`、`cwd`。仅修改当前会话，恢复时沿用 CLI 的加载规则，包括启动配置中的模型 |
-| `context/compact`、`context/clear` | 手动压缩或归档当前上下文，返回更新后的快照 |
-| `task/list`、`task/cancel`、`task/exit` | 列表返回 `tasks`。操作传直属 `task_id`。打断当前回合与结束进程的区别见 [任务](task.md) |
-| `inbox/send` | 传 `input`，投递给该会话。返回收件 ID，在安全边界取走，不自动开启回合 |
+| `context/compact`、`context/clear` | 压缩可传 `mode` 为 `tools`、`turns` 或默认的 `auto`。清空会归档并保存，返回更新后的快照 |
+| `task/list`、`task/cancel`、`task/exit` | 列表返回 `tasks`。操作传直属 `task_id` 或本树的 `target`，支持通配。打断当前回合与结束进程的区别见 [任务](task.md) |
+| `task/create` | 传 `input` 和可选 `name`、`agent`、`tools`、`mode`，或传 `arguments` 复用 TUI 的任务参数解析。返回 `text` 和 `unrecognized_option` |
+| `task/info` | 返回 `agents`，默认整棵树，传 `target` 可按名称或通配符过滤 |
+| `task/history` | `target` 指向一个子任务，返回 `full`、`messages`、`alive`、`version`。带上次 `version` 且日志未追加时省略 `messages` |
+| `inbox/send` | 传 `input` 投递给该会话，返回收件 ID，不自动开启回合。指定单个子任务 `target` 时返回 `text` 和 `resumed`，已结束的直属任务可重启 |
+
+带 `target` 的任务操作限定在当前会话树内。`relative_to` 可设为当前 Agent 全名，用于解析相对路径。主会话的中止和关闭仍使用 `turn/cancel` 与 `session/close`。
+
+`activity_at` 使用日志的本地 ISO 时间，取最后一条可见、非合成、非收件箱的用户消息。没有用户输入时取会话创建时间，旧版 `messages.jsonl` 缺少逐条时间，取其文件修改时间并在迁移时保留。`mtime` 仍是日志文件的 Unix 修改时间（秒）。
 
 会话忙时仍可读取状态和历史、取消、处理交互、投递和查看任务。需要独占会话的修改直接返回忙。
 错误码包括 `-32700` 解析失败、`-32600` 无效请求、`-32601` 未知方法、`-32602` 参数错误、
 `-32000` 未初始化、`-32001` 忙或租约冲突、`-32002` 未打开、`-32003` 过期回合、
 `-32004` 未能启动回合、`-32005` 保存或远端请求出错。
 
+## 用户附件
+
+文件选择、粘贴和拖放阶段由客户端保留原件。发送时，客户端通过当前连接向已打开的会话传送分块。
+`attachment/upload` 首块传 `session_id`、`name`、`size`、`offset: 0`、`data`，后续传 `session_id`、`attachment_id`、`offset`、`data`。
+每块独立编码为标准 Base64，原始字节不超过 384 KiB。`offset` 和 `size` 均以原始字节计。每次响应给出 `attachment_id`、下一块的 `offset` 及 `complete`。不允许空文件、乱序或重复分块。
+
+```jsonl
+{"jsonrpc":"2.0","id":6,"method":"attachment/upload","params":{"session_id":"s1","name":"demo.txt","size":3,"offset":0,"data":"YWJj"}}
+{"jsonrpc":"2.0","id":6,"result":{"attachment_id":"att_1","offset":3,"complete":true}}
+{"jsonrpc":"2.0","id":7,"method":"turn/start","params":{"session_id":"s1","input":"解释这个文件","attachments":["att_1"]}}
+```
+
+- 每连接最多暂存 12 个文件、合计 32 MiB。每条消息的上传件和工作区引用合计不超过 12 个。有附件时允许 `input: ""`。
+- `workspace/files` 返回会话当前目录下的 `files` 相对路径和 `truncated`，遵守忽略规则，最多 20,000 项。将所选路径放进 `turn/start` 的 `workspace_files` 数组。引用只传路径，读内容仍由模型调用工具。
+- `attachment/remove` 传 `session_id` 和 `attachment_id`，释放未发送的暂存件。关闭会话或断连也会释放。启动回合会消费暂存 ID，失败后再次发送需重新分块。客户端等收到用户的 `message/completed` 再清除草稿。
+- `turn/before` 检查用户正文后才投递附件。真实用户消息的 `attachments` 包含 `id`、`name`、`mime`、`size`。工作区引用以 `mime: "workspace"` 表示。原始字节不随历史快照返回。
+- `attachment/preview` 传 `session_id`、`attachment_id`、可选的 `offset`，使用传完的临时 ID 或历史中的图片 ID。响应含 `mime`、`size`、下一次的 `offset` 和 Base64 `data`，读取至 `offset == size`。
+
 ## 通知与反向请求
 
 领域事件名直接作为 `method`，见 [完整词表](events.md#3-事件词表)。`seq` 在本次打开期间递增。
 可合并同会话、回合、步骤、消息或调用、尝试的连续增量，保留最后的序号。过滤和合并会产生跳号。
 先订阅再取带历史的快照，舍弃序号不大于快照的缓存事件。收到 `history/changed` 时重新同步。
+对未打开会话的重命名、派生、置顶、取消置顶、删除和恢复只通知发起连接，使用 `seq: 0`，不参与打开期间的序号比较。
 出站队列有界，积压过多会断开慢连接。重新连接要再次初始化、恢复并取快照，没有按序号补发。
 
 `ui/notice`、`ui/progress`、`ui/status` 和 `tab/opened`、`tab/updated`、`tab/focused`、`tab/closed`

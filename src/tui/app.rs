@@ -40,6 +40,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::cancel::{CANCEL_TEXT, Cancel};
+use crate::commands::{expand_tilde, split_knobs};
 use crate::event::Subscription;
 use crate::llm::{LlmError, Message};
 use crate::session::{Session, TurnEvent};
@@ -348,44 +349,6 @@ fn user_prompts(history: &[Message]) -> Vec<String> {
         .map(Message::content_text)
         .filter(|text| !text.trim().is_empty())
         .collect()
-}
-
-/// `/task` 裸文本里的前置旋钮：`agent=case-fixer tools=core 修 xxx` → (`{agent, tools}`, `修 xxx`)。
-///
-/// 只吃**开头连续**的 `key=value`，且 key 在白名单里；遇到第一个不认识的 token 就停，
-/// 剩下的整段都是任务描述（正文里出现 `=` 不会被吃掉）。
-///
-/// 第三个返回值：**看起来像旋钮但没接受**的第一个 token（`per=8`）—— 它留在正文里，
-/// 但调用方要吭一声（悄悄塞进 prompt 是最难查的一类）。
-fn split_knobs(
-    arg: &str,
-) -> (
-    std::collections::HashMap<String, String>,
-    &str,
-    Option<String>,
-) {
-    const KNOBS: [&str; 4] = ["agent", "tools", "name", "mode"];
-    let mut map = std::collections::HashMap::new();
-    let mut rejected: Option<String> = None;
-    let mut rest = arg.trim_start();
-    loop {
-        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..token_end];
-        let Some((key, value)) = token.split_once('=') else {
-            break;
-        };
-        if !KNOBS.contains(&key) {
-            // 打错的旋钮（`per=8`）：不当旋钮，但记下来让调用方提示
-            rejected.get_or_insert_with(|| token.to_string());
-            break;
-        }
-        if value.is_empty() {
-            break;
-        }
-        map.insert(key.to_string(), value.to_string());
-        rest = rest[token_end..].trim_start();
-    }
-    (map, rest, rejected)
 }
 
 impl App {
@@ -1370,6 +1333,12 @@ impl App {
                 self.start_turn(None);
             }
             return;
+        }
+        // 输入历史只留**真提问**：`/` 开头被 TUI 自己吃掉的那几类（已知命令 / 已移除 /
+        // 长得像命令）不进 —— 它们不进会话，`-r` 回填的历史里本来也没有；留着只会在
+        // 翻历史时弹出补全面板，而面板开着时 `↑`/`↓` 归它（见 `on_key`），历史就卡在那儿了。
+        if !commands::is_local_command(trimmed) {
+            self.input.remember(&text);
         }
         // **命令永远先认**：在 agent 的 tab 里回车是「给那个 agent 递话」，但斜杠命令
         // 是**给 pie 的**，不是话 —— 先递话的话 `/info` / `/send` / `/exit` / `/tab`
@@ -3663,17 +3632,6 @@ async fn exec_shell(
     }
 }
 
-/// `/cd` 的 `~` 展开：`~` / `~/x` → 主目录下；其余原样（相对路径按当前 cwd 解析）。
-fn expand_tilde(arg: &str) -> PathBuf {
-    if arg == "~" {
-        return crate::config::home_dir();
-    }
-    match arg.strip_prefix("~/") {
-        Some(rest) => crate::config::home_dir().join(rest),
-        None => PathBuf::from(arg),
-    }
-}
-
 /// 管道下的 `!cmd` 失败时，靠这几句认出「它其实需要终端」→ 提示改用 `!!`。
 ///
 /// 只收**明确指认终端**的话（不猜语义）：`vim` 的 "Input is not from a terminal"、
@@ -5030,6 +4988,28 @@ mod tests {
         // 已经不在翻历史了 → PgUp/PgDn 恢复「滚消息流」的老语义
         app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         assert_eq!(app.transcript.scroll_value(), 0, "贴底时 PgDn 夹在 0");
+    }
+
+    /// TUI 层的输入（`/` 开头那几类：已知命令 / 半截补全 / 已移除 / 未知）**不进输入历史**。
+    ///
+    /// 它们不进会话（`-r` 回填的历史也没有这一条），留在历史里只会在翻历史时弹出补全面板
+    /// —— 那时候 `↑`/`↓` 归面板，历史就停在那儿了。真提问照旧记。
+    #[test]
+    fn tui_commands_stay_out_of_the_input_history() {
+        let mut app = test_app();
+        app.busy = true; // 普通输入发不出去（toast），这里只看「记不记历史」
+
+        for text in ["/help", "/hel", "/stop", "/foo"] {
+            app.input.set_text(text);
+            app.submit();
+            assert!(!app.input.has_history(), "`{text}` 不该进历史");
+        }
+
+        app.input.set_text("一句话");
+        app.submit();
+        assert!(app.input.has_history(), "真提问照旧记");
+        app.input.history_prev();
+        assert_eq!(app.input.text(), "一句话");
     }
 
     #[test]

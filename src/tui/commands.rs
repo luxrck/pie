@@ -11,59 +11,7 @@
 //!   2. `/thinking ` 前缀 → 思考级别（`config::reasoning_levels()`，同上标注）；
 //!   3. 其它以 `/` 开头 → 候选表里**前缀命中**的项（完整命令也在内，所以刚打完就还留着面板）。
 
-/// 命令补全候选：(命令, 说明)。
-///
-/// 多词命令（`/compact tools`）照样进表：前缀匹配天然支持「打 `/c` 看到 `/compact` 和
-/// `/compact tools`」；`is_complete_command` 也认它们。
-///
-/// ⚠ 说明是**纯文本**：面板不解析 markdown，写 `**` / 反引号会原样显示成噪声。
-/// 也别写太长 —— 超宽的会按显示宽度折行（续行缩进对齐），但折多了面板一样挤。
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "显示帮助"),
-    ("/status", "查看 token 用量"),
-    ("/thinking", "查看思考深度；/thinking <level> 切换"),
-    ("/model", "查看模型；/model <id> 切换"),
-    ("/balance", "查一次账号余额"),
-    (
-        "/compact",
-        "工具级 + 轮次级压缩（/compact [tools|turns|auto]）",
-    ),
-    ("/clear", "归档当前窗口，开新窗口"),
-    ("/cd", "切换工作目录（只换 cwd：数据目录、提示词都不变）"),
-    (
-        "/tab",
-        "切正文视图：无参列出，/tab <id> 看它的轨迹；Esc 退出",
-    ),
-    (
-        "/task",
-        "起一个 subagent：/task [agent=… tools=… name=… mode=…] <描述>；无参 = 列出",
-    ),
-    ("/info", "看 agent 详情：无参 = 当前 tab，含它的子 agent"),
-    (
-        "/cancel",
-        "打断当前回合（无参 = 当前 tab；支持 glob）；进程不退，可继续 /send",
-    ),
-    ("/send", "给 agent 递一句话（/send <id> <text>）"),
-    ("/save", "保存会话"),
-    ("/exit", "退出 pie；/exit <id> 结束那些 agent（支持 glob）"),
-];
-
-/// 已移除的旧命令 → 现在该用什么。
-///
-/// 「`/` 开头但不是已知命令」的输入本来是按普通消息发出去的（为了保护粘进来的绝对路径），
-/// 但把 `/quit` 当成情给模型就很困惑了 —— 这几个名字拦一下，告诉用户改用什么。
-pub const REMOVED: &[(&str, &str)] = &[
-    (
-        "reset",
-        "/reset 已移除：历史是纯追加的（不再截断）；要开新窗口用 /clear",
-    ),
-    ("stop", "/stop 已移除：按 Esc 停止本回合"),
-    (
-        "paste",
-        "/paste 已移除：按 Ctrl+G 把剪贴板图片路径插进输入框",
-    ),
-    ("quit", "/quit 已移除：用 /exit，或 Ctrl+C"),
-];
+pub use crate::commands::*;
 
 /// 这看起来像一条命令（`/model`、`/tab`），而不是贴进来的路径（`/home/u/x.py`）。
 ///
@@ -94,6 +42,17 @@ pub fn removed_hint(text: &str) -> Option<&'static str> {
         .iter()
         .find(|(cmd, _)| *cmd == name)
         .map(|(_, hint)| *hint)
+}
+
+/// 这段输入会被 TUI **自己吃掉**吗（不给模型发消息）？
+///
+/// 三种都算：已知命令（[`is_known_command`]）、已移除的旧命令（[`removed_hint`]）、
+/// 长得像命令但不在表里（[`looks_like_command`]）—— 正好是 `App::submit` 里那三条
+/// `return` 分支。**它们不进会话**，所以也不该进输入历史（见 [`crate::tui::input::Input::remember`]）：
+/// `-r` 回填的历史里本来就没有它们，混进来只会在翻历史时弹出补全面板、把 `↑`/`↓` 从历史手里抢走。
+pub fn is_local_command(text: &str) -> bool {
+    let text = text.trim();
+    is_known_command(text) || removed_hint(text).is_some() || looks_like_command(text)
 }
 
 /// 输入值对应的补全候选（空 `Vec` = 不显示面板）。
@@ -167,41 +126,9 @@ pub fn matches(
         .collect()
 }
 
-/// 这条命令在**回合进行中**能不能用。
-///
-/// 判据只有一个：它要不要拿会话锁。`/task`（读账本）、`/help`、`/tab`、`/info`、`/exit`、
-/// `/cancel`、`/send` 都不拿 —— 回合跑着时照样能用，而"看 task 跑到哪了"恰恰那时最需要。
-pub fn allowed_while_busy(text: &str) -> bool {
-    let name = text.split_whitespace().next().unwrap_or("");
-    !BUSY_BLOCKED
-        .iter()
-        .any(|b| b.split_whitespace().next() == Some(name))
-}
-
-/// **回合进行中**（会话锁被那一轮占着）用不了的命令。
-///
-/// 它们都要拿会话锁（`with_session*` / `session.lock().await`）—— 那时候只会回一句
-/// 「此刻不可用」，面板干脆不列，省得用户选了又被拒。
-///
-/// `/balance` 也在里面：它要 `session.lock().await` 取 `llm`（`spawn_fetch_balance`），
-/// 回合期间会一直等到回合结束才发出去 —— 与其"点了没反应"，不如当忙时不可用。
-const BUSY_BLOCKED: &[&str] = &[
-    "/status",
-    "/thinking",
-    "/model",
-    "/compact",
-    "/clear",
-    "/cd",
-    "/save",
-    "/balance",
-];
-
 /// 这条命令此刻能不能用（`busy` = 有回合在跑）。
 fn allowed(cmd: &str, busy: bool) -> bool {
-    !busy
-        || !BUSY_BLOCKED
-            .iter()
-            .any(|blocked| cmd == *blocked || cmd.starts_with(&format!("{blocked} ")))
+    !busy || allowed_while_busy(cmd)
 }
 
 /// 输入值是否已经是完整命令（此时回车直接提交，不再替换成候选）。

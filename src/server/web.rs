@@ -38,7 +38,7 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
     let token = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     eprintln!("Pie Web  http://{authority}/#{token}");
     let csp = format!(
-        "default-src 'self'; connect-src ws://{authority}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+        "default-src 'self'; img-src 'self' blob: data:; connect-src ws://{authority}; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     );
     let halt = crate::cancel::Cancel::new();
     let (active, mut done) = tokio::sync::mpsc::channel::<()>(1);
@@ -61,6 +61,15 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
                         (header::CACHE_CONTROL, "no-store".into()),
                     ],
                     axum::response::Html(include_str!("../../web/index.html")),
+                )
+            }),
+        )
+        .route(
+            "/commands.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/commands.js"),
                 )
             }),
         )

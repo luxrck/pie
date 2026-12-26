@@ -23,6 +23,8 @@ pub struct SessionInfo {
     pub path: PathBuf,
     /// 真相文件的 mtime（unix 秒）——列表按它降序。
     pub mtime: i64,
+    /// 最后一次可见用户输入的本地日志时间。空会话用创建时间，旧格式用消息文件时间。
+    pub activity_at: String,
     pub size: u64,
     /// 真实用户消息数（`synthetic` 的图片消息不算）。
     pub turns: usize,
@@ -80,7 +82,7 @@ pub fn latest_session(
                 p.file_name()
                     .is_some_and(|n| n != crate::session::STAGING_DIR)
             })
-            .filter(|p| session_parent(p).is_none())
+            .filter(|p| !p.join(".trashed").exists() && session_parent(p).is_none())
             .filter_map(|session| {
                 let file = [crate::entry::FILE, "messages.jsonl"]
                     .iter()
@@ -140,6 +142,15 @@ pub fn list_sessions(
     limit: Option<usize>,
     include_children: bool,
 ) -> Vec<SessionInfo> {
+    session_catalog(storage, limit, include_children, false)
+}
+
+pub(crate) fn session_catalog(
+    storage: &config::Storage,
+    limit: Option<usize>,
+    include_children: bool,
+    trashed: bool,
+) -> Vec<SessionInfo> {
     // 作用域根 → 全局根（**两处都列**；同名以作用域根为准 —— 那才是 `-s` 会打开的那条）
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut all: Vec<PathBuf> = Vec::new();
@@ -159,6 +170,7 @@ pub fn list_sessions(
     let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = all
         .into_iter()
         // 子会话（header 里 `parent` 非空 = 某个工具开的）默认不列：它们不是"跟用户的对话"
+        .filter(|p| p.join(".trashed").exists() == trashed)
         .filter(|p| include_children || session_parent(p).is_none())
         .filter_map(|dir| {
             // 新格式是 `session.jsonl`；老会话回退到 `messages.jsonl`
@@ -177,10 +189,11 @@ pub fn list_sessions(
     }
     dirs.into_iter()
         .map(|(mtime, dir, size)| {
-            let mtime = mtime
+            let modified = mtime
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+                .unwrap_or_default();
+            let mtime = modified.as_secs() as i64;
+            let mut activity_at = crate::entry::local_timestamp(modified);
             let mut turns = 0usize;
             let mut api_calls = 0i64;
             let mut first_query = String::new();
@@ -189,12 +202,17 @@ pub fn list_sessions(
             if let Ok(text) = std::fs::read_to_string(&log_path)
                 && let Ok(log) = crate::entry::parse(&text)
             {
+                let mut activity = &log.header.timestamp;
                 for entry in &log.entries {
                     match entry {
+                        crate::entry::Entry::Usage { usage, .. } => api_calls = usage.calls,
                         crate::entry::Entry::Title { title, .. } => first_query = title.clone(),
-                        crate::entry::Entry::Message { message, .. }
+                        crate::entry::Entry::Message { base, message }
                             if message.role == "user" && !message.synthetic =>
                         {
+                            if !message.hidden && message.source.is_none() {
+                                activity = &base.timestamp;
+                            }
                             turns += 1;
                             if first_query.is_empty() {
                                 first_query = message.content_text().trim().to_string();
@@ -203,16 +221,7 @@ pub fn list_sessions(
                         _ => {}
                     }
                 }
-            }
-            // 用量在 `usage` 条目里（最后一条胜出）
-            if let Ok(text) = std::fs::read_to_string(&log_path)
-                && let Ok(log) = crate::entry::parse(&text)
-            {
-                for entry in &log.entries {
-                    if let crate::entry::Entry::Usage { usage, .. } = entry {
-                        api_calls = usage.calls;
-                    }
-                }
+                activity_at.clone_from(activity);
             }
             // 老会话（只有 meta + messages.jsonl）的 fallback
             if turns == 0
@@ -254,6 +263,7 @@ pub fn list_sessions(
                 id: name_of(&dir),
                 path: dir,
                 mtime,
+                activity_at,
                 size,
                 turns,
                 api_calls,

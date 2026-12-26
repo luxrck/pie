@@ -15,6 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 pub(super) struct Live {
     session: Arc<AsyncMutex<Session>>,
+    pub path: PathBuf,
     pub view: Arc<Mutex<View>>,
     pub cancel: Cancel,
     pub inbox: crate::inbox::Inbox,
@@ -81,6 +82,7 @@ impl Live {
             inbox: s.inbox_handle(),
             tasks,
             children: task::ledger_root(&path),
+            path,
             session: Arc::new(AsyncMutex::new(s)),
             _subscription: sub,
         })
@@ -95,6 +97,7 @@ impl Live {
         &self,
         id: Value,
         input: Option<String>,
+        files: Vec<crate::session::InputFile>,
         steps: Option<usize>,
         stream: bool,
     ) -> Result<(), String> {
@@ -106,7 +109,7 @@ impl Live {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     match input {
-                        Some(t) => s.aturn(&t, steps, None, options).await,
+                        Some(t) => s.turn_with_files(&t, files, steps, options).await,
                         None => s.retry(steps, None, options).await,
                     }
                 })
@@ -146,6 +149,198 @@ impl Live {
         result
             .map(|r| json!({"text":r.body.content,"status":r.status.label()}))
             .map_err(|e| e.to_string())
+    }
+
+    pub fn create_task(&self, config: &crate::config::Config, p: &Value) -> Result<Value, String> {
+        let (args, text, rejected) =
+            crate::commands::split_knobs(p["arguments"].as_str().unwrap_or(""));
+        let option = |key: &str| {
+            p[key]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| args.get(key).cloned())
+        };
+        let mode = option("mode").unwrap_or_else(|| "once".into());
+        let spec = task::Spawn {
+            text: p["input"].as_str().unwrap_or(text).to_owned(),
+            name: option("name"),
+            tools: option("tools"),
+            agent: option("agent"),
+            mode,
+            workspace: self.view.lock_ok().snapshot()["cwd"]
+                .as_str()
+                .map(str::to_owned),
+            pie: None,
+            max_workers: None,
+            system: None,
+            config: None,
+            parent: String::new(),
+        };
+        let result = task::spawn(
+            &config.storage,
+            Some(config),
+            &self.tasks,
+            &self.children,
+            spec,
+        )?;
+        Ok(json!({"text":result,"unrecognized_option":rejected}))
+    }
+
+    // RPC targets are scoped to the open session, even for absolute names and globs.
+    fn targets(
+        path: &std::path::Path,
+        p: &Value,
+        target: &str,
+    ) -> Result<Vec<crate::tree::Node>, String> {
+        use crate::tree;
+        let sessions = path.parent().ok_or("无效会话目录")?;
+        let nodes = tree::whole(sessions, path);
+        let root = tree::logical_id(sessions, path);
+        let me = p["relative_to"].as_str().unwrap_or(&root);
+        if !nodes.iter().any(|n| n.full == me) {
+            return Err("当前 agent 已不存在".into());
+        }
+        if let Some(path) = target.trim().strip_prefix('/') {
+            let first = path.split('/').next().unwrap_or_default();
+            if !first.is_empty() && first != "main" && first != root {
+                return Err("只能操作本会话的 agent".into());
+            }
+        }
+        let hits = if target.trim().is_empty() {
+            nodes
+        } else {
+            tree::resolve(&nodes, sessions, me, target)?
+        };
+        let root = path.canonicalize().map_err(|e| e.to_string())?;
+        for n in &hits {
+            if !n.is_root
+                && !n
+                    .dir
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .starts_with(&root)
+            {
+                return Err("无效 agent 目录".into());
+            }
+        }
+        Ok(hits)
+    }
+
+    pub fn inspect(path: &std::path::Path, history: bool, p: &Value) -> Result<Value, String> {
+        let hits = Self::targets(path, p, p["target"].as_str().unwrap_or(""))?;
+        if history {
+            let [agent] = hits.as_slice() else {
+                return Err("请选择一个 agent".into());
+            };
+            if agent.is_root {
+                return Err("主会话请使用 session/history".into());
+            }
+            let path = agent.dir.join(crate::entry::FILE);
+            // Session journals are append-only. Don't replay or transfer an unchanged trace.
+            let len = path.metadata().map_err(|e| e.to_string())?.len();
+            if p["version"].as_u64() == Some(len) {
+                return Ok(json!({"full":agent.full,"version":len,"alive":agent.alive()}));
+            }
+            let log = crate::entry::read(&path)?;
+            let messages: Vec<_> = crate::entry::project(&log, None)?
+                .messages
+                .iter()
+                .filter_map(crate::session::visible_message)
+                .collect();
+            return Ok(
+                json!({"full":agent.full,"version":len,"messages":messages,"alive":agent.alive()}),
+            );
+        }
+        let agents: Vec<_> = hits
+            .iter()
+            .map(|n| {
+                json!({
+                    "id":if n.is_root {"main"} else {&n.short},"full":n.full,"parent":n.parent,
+                    "mode":n.rt.mode,"what":n.rt.what,"alive":n.alive(),"idle":n.idle,
+                    "agent":n.rt.agent,"tools":n.rt.tools,"started_ms":n.rt.started_ms,
+                })
+            })
+            .collect();
+        Ok(json!({"agents":agents}))
+    }
+
+    // A grandchild may have the same name as a direct child. Only use the in-memory
+    // pool for direct children. For descendants address their exact parent's ledger.
+    fn pool(&self, n: &crate::tree::Node) -> Result<(Arc<task::Tasks>, PathBuf), String> {
+        let parent = n.dir.parent().ok_or("无效 agent 目录")?;
+        if n.is_root || parent.file_name().and_then(|v| v.to_str()) != Some("children") {
+            return Err("请选择子 agent".into());
+        }
+        let tasks = if parent == self.children {
+            self.tasks.clone()
+        } else {
+            Arc::default()
+        };
+        Ok((tasks, parent.to_owned()))
+    }
+
+    pub fn control(&self, method: &str, p: &Value, target: &str) -> Result<Value, String> {
+        // Queued children don't have a journal yet. Direct ids can still leave the queue.
+        if !target.contains(['/', '*', '?'])
+            && target != "main"
+            && p["relative_to"].is_null()
+            && self.tasks.taken(target)
+        {
+            return self.task(method, Some(target));
+        }
+        let hits = Self::targets(&self.path, p, target)?;
+        if hits.iter().any(|n| n.is_root) {
+            return Err("主会话请使用 turn/cancel 或 session/close".into());
+        }
+        let mut lines = Vec::new();
+        let mut status = "success";
+        for n in hits {
+            let (tasks, children) = self.pool(&n)?;
+            let ids = [n.name];
+            let result = if method == "task/cancel" {
+                task::cancel_many(&ids, &tasks, &children)
+            } else {
+                task::exit_many(&ids, &tasks, &children)
+            }
+            .map_err(|e| e.to_string())?;
+            if result.status.label() != "success" {
+                status = "failed";
+            }
+            lines.push(result.body.content);
+        }
+        Ok(json!({"text":lines.join("\n"),"status":status}))
+    }
+
+    pub fn deliver(
+        &self,
+        config: &crate::config::Config,
+        p: &Value,
+        target: &str,
+        input: &str,
+    ) -> Result<Value, String> {
+        let hits = Self::targets(&self.path, p, target)?;
+        let [n] = hits.as_slice() else {
+            return Err("只能向一个 agent 递话".into());
+        };
+        let (tasks, children) = self.pool(n)?;
+        if children != self.children && !n.alive() {
+            return Err("已结束的下级任务需要由直属父 agent 重启".into());
+        }
+        let host = task::Host {
+            storage: &config.storage,
+            config: Some(config),
+        };
+        let sent = task::send_to(
+            &n.name,
+            input,
+            &self.path,
+            host,
+            &tasks,
+            &children,
+            children == self.children,
+            None,
+        )?;
+        Ok(json!({"text":sent.message,"resumed":sent.resumed}))
     }
 
     pub fn stop(&self) {

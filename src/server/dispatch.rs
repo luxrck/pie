@@ -6,6 +6,8 @@ pub(super) struct Connection {
     options: Arc<Options>,
     pub output: Output,
     sessions: BTreeMap<String, Live>,
+    uploads: super::attachments::Uploads,
+    models: Option<crate::session::ModelCatalog>,
     closing: tokio::task::JoinSet<()>,
     initialized: bool,
     interactive: bool,
@@ -25,6 +27,8 @@ impl Connection {
             options,
             output,
             sessions: BTreeMap::new(),
+            uploads: Default::default(),
+            models: Default::default(),
             closing: Default::default(),
             initialized: false,
             interactive: false,
@@ -104,25 +108,108 @@ impl Connection {
                 self.reasoning = p["capabilities"]["reasoning"].as_bool().unwrap_or(false);
                 return Ok(Some(json!({
                     "protocol_version":1,"server":"pie","version":env!("CARGO_PKG_VERSION"),
+                    "defaults":{
+                        "model":opts.config.model,"cwd":opts.config.effective_cwd().to_string_lossy(),
+                        "thinking":opts.config.normalized_reasoning_effort(),
+                        "thinking_levels":crate::config::reasoning_levels().collect::<Vec<_>>()
+                    },
                     "events":Topic::ALL,"capabilities":{
                         "ui":self.interactive,"reasoning":self.reasoning,"multi_session":true
                     }
                 })));
             }
             _ if !self.initialized => return Err("请先 initialize".into()),
+            "command/list" => return Ok(Some(crate::commands::catalog())),
             "session/list" => {
-                let sessions = crate::cli::list_sessions(store, None, false)
-                    .into_iter()
+                // Opening a session appends runtime metadata. Neither that nor a title
+                // change should move the conversation, even if timestamps tie.
+                let mut rows =
+                    crate::cli::session_catalog(store, None, false, p["trashed"] == true);
+                rows.sort_by(|a, b| {
+                    b.activity_at
+                        .cmp(&a.activity_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                let sessions = rows.into_iter()
                     .map(|r| {
-                        json!({"session_id":r.id,"title":r.first_query,"mtime":r.mtime,
-                        "turns":r.turns,"open":self.sessions.contains_key(&r.id)})
+                        json!({"session_id":r.id,"title":r.first_query,"mtime":r.mtime,"activity_at":r.activity_at,
+                        "turns":r.turns,"pinned":r.path.join(".pinned").exists(),"open":self.sessions.contains_key(&r.id)})
                     })
                     .collect::<Vec<_>>();
                 return Ok(Some(json!({"sessions":sessions})));
             }
+            "session/pin" | "session/unpin" | "session/delete" | "session/restore" => {
+                let sid = required(p, "session_id")?;
+                let row =
+                    crate::cli::session_catalog(store, None, false, method == "session/restore")
+                        .into_iter()
+                        .find(|r| r.id == sid)
+                        .ok_or("会话不存在")?;
+                let (marker, set, topic) = match method {
+                    "session/pin" => (".pinned", true, Topic::Pinned),
+                    "session/unpin" => (".pinned", false, Topic::Unpinned),
+                    "session/delete" => (".trashed", true, Topic::Deleted),
+                    _ => (".trashed", false, Topic::Restored),
+                };
+                // Keep the journal and paths intact: forks can still refer to this session.
+                let live = self.sessions.get(sid);
+                let _lease = if live.is_none() {
+                    Some(crate::session::Session::acquire_lease(&row.path)?)
+                } else {
+                    None
+                };
+                if topic == Topic::Deleted
+                    && let Some(live) = live
+                {
+                    live.idle()?.save()?;
+                }
+                let path = row.path.join(marker);
+                if set {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|e| e.to_string())?;
+                } else if let Err(e) = std::fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.to_string());
+                }
+                if let Some(live) = live {
+                    live.view.lock_ok().notify(topic, json!({}));
+                } else {
+                    self.notify_stored(sid, topic, json!({}));
+                }
+                if topic == Topic::Deleted {
+                    self.uploads.clear(sid);
+                    self.sessions.remove(sid);
+                }
+                return Ok(Some(json!({})));
+            }
+            "session/rename" if !self.sessions.contains_key(required(p, "session_id")?) => {
+                let sid = required(p, "session_id")?;
+                let title = required(p, "title")?;
+                let (mut s, _lease) = self.load_stored(sid)?;
+                let before = s.title.clone();
+                s.rename(title)?;
+                if s.title != before {
+                    s.save()?;
+                    self.notify_stored(sid, Topic::Renamed, json!({"title":s.title,"auto":false}));
+                }
+                return Ok(Some(json!({"session_id":sid,"title":s.title})));
+            }
             "session/new" | "session/resume" | "session/fork" => {
+                let mut stored = None;
+                let mut guard;
                 let parent = if method == "session/fork" {
-                    Some(self.live(p)?.idle()?)
+                    let sid = required(p, "session_id")?;
+                    if let Some(live) = self.sessions.get(sid) {
+                        guard = live.idle()?;
+                        Some(&mut *guard)
+                    } else {
+                        stored = Some(self.load_stored(sid)?);
+                        stored.as_mut().map(|(source, _)| source)
+                    }
                 } else {
                     None
                 };
@@ -131,11 +218,7 @@ impl Connection {
                     if let Some(live) = self.sessions.get(sid) {
                         return Ok(Some(live.view.lock_ok().snapshot()));
                     }
-                    let row = crate::cli::list_sessions(store, None, false)
-                        .into_iter()
-                        .find(|r| r.id == sid)
-                        .ok_or("会话不存在")?;
-                    ("resume", row.path)
+                    ("resume", self.stored_path(sid)?)
                 } else {
                     let root = store.sessions();
                     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -149,7 +232,6 @@ impl Connection {
                     };
                     (if parent.is_some() { "fork" } else { "new" }, path)
                 };
-                let mut parent = parent;
                 let live = Live::open(
                     opts,
                     self.output.clone(),
@@ -157,14 +239,64 @@ impl Connection {
                     mode,
                     self.interactive,
                     self.reasoning,
-                    parent.as_deref_mut(),
+                    parent,
                 )?;
+                if let Some(catalog) = &self.models {
+                    let mut s = live.idle()?;
+                    s.set_model_catalog(catalog.clone());
+                    live.view.lock_ok().refresh(&s);
+                }
                 let state = live.view.lock_ok().snapshot();
+                if stored.is_some() {
+                    self.notify_stored(
+                        required(p, "session_id")?,
+                        Topic::Forked,
+                        json!({"child_id":state["session_id"]}),
+                    );
+                }
                 self.sessions
                     .insert(state["session_id"].as_str().unwrap().into(), live);
                 return Ok(Some(state));
             }
+            "workspace/files" => {
+                let root = if p.get("session_id").is_some() {
+                    self.live(p)?.idle()?.effective_cwd()
+                } else {
+                    opts.config.effective_cwd()
+                };
+                let out = self.output.clone();
+                let id = id.clone();
+                self.closing
+                    .spawn_blocking(move || out.ok(id, super::attachments::workspace(&root)));
+                return Ok(None);
+            }
+            "attachment/upload" | "attachment/remove" | "attachment/preview" => {
+                let sid = required(p, "session_id")?;
+                let live = self.sessions.get(sid).ok_or("会话未打开")?;
+                let value = match method {
+                    "attachment/upload" => self.uploads.upload(sid, p)?,
+                    "attachment/remove" => {
+                        self.uploads.remove(sid, required(p, "attachment_id")?)?;
+                        json!({})
+                    }
+                    "attachment/preview" => {
+                        let id = required(p, "attachment_id")?;
+                        if !id.starts_with("att_") && !live.view.lock_ok().has_attachment(id) {
+                            return Err("当前会话没有该附件".into());
+                        }
+                        self.uploads.preview(
+                            sid,
+                            &store.session_files(&live.path),
+                            id,
+                            p["offset"].as_u64().unwrap_or(0),
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(Some(value));
+            }
             "session/close" => {
+                self.uploads.clear(required(p, "session_id")?);
                 let live = self
                     .sessions
                     .remove(required(p, "session_id")?)
@@ -180,19 +312,69 @@ impl Connection {
                 });
                 return Ok(None);
             }
+            "account/balance" => {
+                let client = self.live(p)?.idle()?.llm.clone();
+                let out = self.output.clone();
+                let id = id.clone();
+                self.closing.spawn(async move {
+                    tokio::select! {
+                        _ = out.stop.cancelled() => {},
+                        result = client.fetch_balance() => match result {
+                            Ok(balance) => out.ok(id,json!(balance)),
+                            Err(e) => out.error(id,-32005,e.to_string()),
+                        }
+                    }
+                });
+                return Ok(None);
+            }
             "model/list" => {
                 let client = crate::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
                 let out = self.output.clone();
                 let id = id.clone();
-                let stop = out.stop.clone();
-                self.closing.spawn(async move{
-                    tokio::select!{_=stop.cancelled()=>{},result=client.list_models()=>match result{
-                        Ok(models)=>out.ok(id,json!({"models":models})),Err(e)=>out.error(id,-32005,e)
-                    }}
+                let cache = crate::session::ModelCatalog::default();
+                self.models = Some(cache.clone());
+                self.closing.spawn(async move {
+                    tokio::select! {
+                        _ = out.stop.cancelled() => {},
+                        result = client.fetch_models() => match result {
+                            Ok(infos) => {
+                                let mut ids: Vec<_> = infos.iter().map(|m| m.id.clone()).collect();
+                                ids.sort();
+                                let levels: BTreeMap<_,_> = infos.iter().filter_map(|m| {
+                                    let supported = &m.effort.as_ref()?.supported_levels;
+                                    (!supported.is_empty()).then(|| (m.id.clone(), supported.clone()))
+                                }).collect();
+                                let _ = cache.set(infos);
+                                out.ok(id,json!({"models":ids,"thinking_levels":levels}));
+                            }
+                            Err(e) => {
+                                let _ = cache.set(Vec::new());
+                                out.error(id,-32005,e)
+                            }
+                        }
+                    }
                 });
                 return Ok(None);
             }
             _ => {}
+        }
+        if method == "turn/start" {
+            let sid = required(p, "session_id")?;
+            let live = self.sessions.get(sid).ok_or("会话未打开")?;
+            let text = p["input"].as_str().ok_or("需要 input")?;
+            drop(live.idle()?);
+            let files = self.uploads.take(sid, p)?;
+            if files.is_empty() && text.trim().is_empty() {
+                return Err("缺少输入或附件".into());
+            }
+            live.start(
+                id.clone(),
+                Some(text.to_owned()),
+                files,
+                opts.max_steps,
+                opts.stream,
+            )?;
+            return Ok(None);
         }
         let live = || self.live(p);
         let value = match method {
@@ -237,13 +419,8 @@ impl Connection {
                 }
                 json!({"seq":v.seq,"events":v.filters,"coalesce_ms":v.window})
             }
-            "turn/start" | "turn/retry" => {
-                let input = if method == "turn/start" {
-                    Some(required(p, "input")?.to_string())
-                } else {
-                    None
-                };
-                live()?.start(id.clone(), input, opts.max_steps, opts.stream)?;
+            "turn/retry" => {
+                live()?.start(id.clone(), None, Vec::new(), opts.max_steps, opts.stream)?;
                 return Ok(None);
             }
             "turn/cancel" => {
@@ -255,6 +432,31 @@ impl Connection {
                 v.dismiss();
                 json!({"accepted":true})
             }
+            "session/usage" => json!({"report": live()?.idle()?.usage_report()}),
+            "task/create" => live()?.create_task(&opts.config, p)?,
+            "task/info" | "task/history" => {
+                let path = live()?.path.clone();
+                let history = method == "task/history";
+                if history {
+                    required(p, "target")?;
+                }
+                let (out, id, params) = (self.output.clone(), id.clone(), p.clone());
+                self.closing
+                    .spawn_blocking(move || match Live::inspect(&path, history, &params) {
+                        Ok(data) => out.ok(id, data),
+                        Err(e) => out.error(id, -32602, e),
+                    });
+                return Ok(None);
+            }
+            "task/cancel" | "task/exit" if p.get("target").is_some() => {
+                live()?.control(method, p, required(p, "target")?)?
+            }
+            "inbox/send" if p.get("target").is_some() => live()?.deliver(
+                &opts.config,
+                p,
+                required(p, "target")?,
+                required(p, "input")?,
+            )?,
             "task/list" | "task/exit" | "task/cancel" => {
                 live()?.task(method, p["task_id"].as_str())?
             }
@@ -272,7 +474,12 @@ impl Connection {
                 match method {
                     "session/rename" => s.rename(required(p, "title")?)?,
                     "session/save" => s.save()?,
-                    "model/set" => s.model(required(p, "model")?),
+                    "model/set" => {
+                        s.model(required(p, "model")?);
+                        if let Some(catalog) = &self.models {
+                            s.set_model_catalog(catalog.clone());
+                        }
+                    }
                     "thinking/set" => {
                         let level = required(p, "thinking")?;
                         if !s.thinking_levels().iter().any(|x| x == level) && level != "none" {
@@ -281,17 +488,32 @@ impl Connection {
                         s.reasoning_effort(level)
                     }
                     "cwd/set" => {
-                        let dir = s.effective_cwd().join(required(p, "cwd")?);
+                        let dir = s
+                            .effective_cwd()
+                            .join(crate::commands::expand_tilde(required(p, "cwd")?));
                         if !dir.is_dir() {
                             return Err("目录不存在".into());
                         }
                         s.set_cwd(&dir)
                     }
                     "context/compact" => {
-                        s.compact(CompactMode::Auto);
+                        s.compact(
+                            match p
+                                .get("mode")
+                                .map(|_| required(p, "mode"))
+                                .transpose()?
+                                .unwrap_or("auto")
+                            {
+                                "auto" => CompactMode::Auto,
+                                "tools" => CompactMode::Tools,
+                                "turns" => CompactMode::Turns,
+                                _ => return Err("压缩模式应为 auto、tools 或 turns".into()),
+                            },
+                        );
                     }
                     _ => {
                         s.clear_window().map_err(|e| e.to_string())?;
+                        s.save()?;
                     }
                 }
                 let mut v = live()?.view.lock_ok();
@@ -302,6 +524,32 @@ impl Connection {
         };
         Ok(Some(value))
     }
+    fn notify_stored(&self, sid: &str, topic: Topic, mut params: Value) {
+        params["session_id"] = json!(sid);
+        params["seq"] = json!(0);
+        self.output
+            .send(json!({"jsonrpc":"2.0","method":topic.name(),"params":params}));
+    }
+
+    fn stored_path(&self, sid: &str) -> Result<std::path::PathBuf, String> {
+        crate::cli::list_sessions(&self.options.config.storage, None, false)
+            .into_iter()
+            .find(|row| row.id == sid)
+            .map(|row| row.path)
+            .ok_or_else(|| "会话不存在".to_owned())
+    }
+
+    // Sidebar actions need a consistent journal, without publishing a running
+    // session or holding its lease after the action completes.
+    fn load_stored(&self, sid: &str) -> Result<(crate::session::Session, std::fs::File), String> {
+        let path = self.stored_path(sid)?;
+        let lease = crate::session::Session::acquire_lease(&path)?;
+        let opts = &self.options;
+        let llm = crate::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
+        let s = crate::session::Session::load(&path, &opts.config, llm, opts.registry.clone())?;
+        Ok((s, lease))
+    }
+
     fn live(&self, p: &Value) -> Result<&Live, String> {
         self.sessions
             .get(required(p, "session_id")?)

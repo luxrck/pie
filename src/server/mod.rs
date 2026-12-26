@@ -1,4 +1,5 @@
 //! Transport-independent JSON-RPC service. Only the connection owns live sessions.
+mod attachments;
 mod dispatch;
 mod events;
 mod manager;

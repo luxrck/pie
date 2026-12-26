@@ -40,6 +40,8 @@ pub(crate) mod attach;
 /// **取消信号**（TUI 的 Esc）：绑定按 `pie::cancel::Cancel` 用、CLI 要 `CANCEL_TEXT` → 公开。
 pub mod cancel;
 pub mod cli;
+#[cfg(any(feature = "cli", feature = "tui"))]
+pub(crate) mod commands;
 pub mod config;
 pub mod context;
 pub mod entry;

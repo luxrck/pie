@@ -374,7 +374,10 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   工具契约、历史修复这类诊断 → `notice::debug`（默认关；`PIE_LOG=pie::debug=debug` 才落盘/上屏）。
   通知的正文不带 `[warn] ` 前缀（来源标记保留）。
 - 输入历史（`↑` / `PgUp`）住内存：`[tui] histsize`（默认 **65536**，`0` = 不留）既是 `-r` 回填的上限、
-  也是本会话新敲的上限，超了丢最旧的（`Input::with_history_size`）。
+  也是本会话新敲的上限，超了丢最旧的（`Input::with_history_size`）。**只收真提问**（2026-12-27）：
+  `Input::take` 自己不再记历史，由 `App::submit` 确认不是 TUI 层输入后再 `Input::remember`
+  —— `/` 开头被 TUI 吃掉的那几类（`commands::is_local_command` = 已知命令 / 已移除 / 长得像命令）
+  不进：它们不进会话（`-r` 回填的历史里本来也没有），留着会在翻历史时弹出补全面板。
 - lean 模式（`[tui] lean`，默认 true）只压工具活动那一行（失败/取消/超时才跟正文块，`TOOL_BODY_LINES=200` 截断；2026-12-13 从 24 抬上来的：24 行看不下一次 `ls -l`，而再往上放开只会让最长那条吃掉整屏）；`!cmd` 手动 shell **不吃** lean。**单条可点开**（2026-12-13）：点一下带正文的工具行就展/收；默认看 `tool_body_shown`（`manual || !lean || 失败/取消/超时 || (live_output && 在跑)`）—— 默认（`live_output = false`）时**跑着的行也收成一行**，实时输出要**点开**才看（用户要求：默认不刷屏）；`[tui] live_output = true` 则跑时就展开。三态 `Cell::Tool.expanded: Option<bool>`（`None` = 跟默认，`Some` = 用户明确要开/关；切换看的是当前**实际可见性**取反）；思考行同理（`None` = 收起）。重排后把那一行钉在原位（贴底时则继续贴底）；裸点一下不当“选中 1 个字符”复制（**判据是“选区还是个单点”**，不是按下/松开坐标相等 —— 真终端手抖 1 格很常见）。多行粘贴必须自己 `EnableBracketedPaste`（`ratatui::init()` 不开）。
 - Markdown 表格的宽度预算交给上游（`tui-markdown 0.3.10` 的 `Options::table_width`，含边框/内边距/外层引用前缀；pie 自写的 `fit_tables` 已删）；`MarkdownCache` 的缓存键**要带宽度**（表的折行结果依赖宽度）；`markdown.rs` 截断/指纹类字符串操作必须先退到字符边界（`floor_char_boundary`，裸切片遇中文会 panic 崩整屏）；`Line`/`Span` 里的 `\n` **不是换行**（会被挤掉）→ 多行提示要按 `text.lines()` 逐行 push。
 - **工具正文的 ANSI 在 TUI 里是真的颜色**（`pane::styled_lines` → `ansi-to-tui::IntoText`）：`cargo fmt --check` / `git diff` 那种彩色输出不再是一堆可见的 `[31m`。行级样式用 **muted 打底**（`Line::style`）→ ANSI 显式设的颜色 / 修饰盖在上面；`\t` 由 `pane::expand_tabs` 补到下一个 tab stop（`unicode-width` 给 `\t` 的宽度是 0）。折行不用改：`wrap_line_into` 本来就是**逐字符带样式**展开再重新合成 span 的。⚠ 只解析**要显示的前 `TOOL_BODY_LINES` 行**（流式期间这个函数每帧都跑），行数仍按原文数（省略提示不变）；`ansi-to-tui` 把 `\r` 当**换行**（终端里是回行首覆盖）→ 进度条在 TUI 里占多行，而发给模型的版本由 `text::sanitize` 取**最后一段**。

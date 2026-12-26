@@ -115,6 +115,13 @@ impl View {
         state["messages"] = json!(self.messages);
         state
     }
+    pub fn has_attachment(&self, id: &str) -> bool {
+        self.messages.iter().rev().any(|m| {
+            m["attachments"]
+                .as_array()
+                .is_some_and(|files| files.iter().any(|file| file["id"] == id))
+        })
+    }
     pub fn history(&self) -> Value {
         json!({"session_id":self.session_id,"seq":self.seq,"messages":self.messages})
     }
@@ -131,7 +138,7 @@ impl View {
             if delta { self.window } else { 0 },
         );
     }
-    fn notify(&mut self, t: Topic, p: Value) {
+    pub(super) fn notify(&mut self, t: Topic, p: Value) {
         if self.filters.iter().any(|f| t.matches(f)) {
             self.publish(
                 t.name(),
@@ -185,7 +192,16 @@ impl View {
                 }
             }
             ToolStarted | ToolRequested => {
-                self.calls.insert(key.into(), p.clone());
+                // Requested carries the original JSON string, Started the public argument object.
+                let mut call = p.clone();
+                let args = &call["arguments"];
+                let summary = match args.as_str() {
+                    Some(raw) => crate::tools::tool_summary(raw),
+                    None => crate::tools::tool_summary(&args.to_string()),
+                };
+                call["summary"] = json!(summary);
+                self.calls.insert(key.into(), call.clone());
+                return self.notify(f.topic, call);
             }
             ToolDelta => {
                 if let Some(call) = self.calls.get_mut(key) {
@@ -343,6 +359,24 @@ mod tests {
         );
         v.turn = Some("t".into());
         (v, rx)
+    }
+
+    #[test]
+    fn tool_events_and_snapshots_show_the_same_argument_summary() {
+        let (mut v, mut rx) = setup();
+        let args = json!({"path":"src/app.rs","content":"long body"});
+        for (topic, arguments) in [
+            (Topic::ToolRequested, json!(args.to_string())),
+            (Topic::ToolStarted, args),
+        ] {
+            v.fact(&Fact {
+                topic,
+                data: json!({"call_id":"a","arguments":arguments}),
+            });
+            let event = rx.try_recv().unwrap().0;
+            assert_eq!(event["params"]["summary"], "src/app.rs");
+            assert_eq!(v.snapshot()["calls"]["a"]["summary"], "src/app.rs");
+        }
     }
 
     #[test]

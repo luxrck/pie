@@ -2,6 +2,24 @@
 
 本文件按时间倒序记录 pie 的关键设计决策与实现变更。决策的「当前状态」摘要保留在仓库根目录 `MEMORY.md`。
 
+## 2026-12-27（TUI 命令不进输入历史）
+
+`↑` / `PgUp` 翻出来的输入历史里混着 `/help` 这类 TUI 命令：提到一条就会弹出补全面板，
+而面板开着时 `↑`/`↓` 归面板（`palette_move`）→ 历史就停在那儿（实测：`PgUp`/`PgDn` 靠
+`popovers.is_empty()` 那条守卫其实仍能翻，卡住的是 `↑`/`↓`；但面板抹在屏幕中间、又把
+方向键抢走，一样该治）—— 而且这些命令根本不进会话，`-r` 回填的（`user_prompts` 只收 user
+消息）历史里本来就没有，两边口径不一致。
+
+- 记历史的动作从 `Input::take` 搬到 `App::submit`：`take` 只取走文本（不记），
+  `Input::remember` 才记（受 `histsize` 约束、空白不记）。`submit` 在三条「TUI 自己吃掉」的
+  分支前判一次 `commands::is_local_command(trimmed)`（已知命令 / 已移除 / 长得像命令），是就不记。
+- 没动的：`!cmd` / `!!cmd` 照旧进历史；`↑`/`↓` 被面板抢键那条也照旧（历史里不再有 `/` 命令，
+  走路时就不会再碰上）。要说一并筛掉 `!cmd`，吭一声。
+
+验收：`cargo test` 804 lib / 9 main / 17 集成 / 3 doc-test（3 ignored）全绿；`cargo fmt --check` 干净；
+clippy 与改动前同数（6 lib / 10 test）。新增用例：`tui_commands_stay_out_of_the_input_history`；
+`tui::input` 那边把 `take` / `remember` 拆开验。
+
 ## 2026-12-26（Windows 的 bash 工具默认改 PowerShell；候选 shell 可配 `_shells`）
 
 - Windows 默认候选：`pwsh`（7）→ `powershell`（5.1）→ `cmd`（保底）；Unix 仍 `bash` → `sh`。

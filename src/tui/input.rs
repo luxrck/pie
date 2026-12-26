@@ -166,15 +166,22 @@ impl Input {
         }
     }
 
-    /// 取走当前内容（回车提交）；内容进历史（同样受 `[tui] histsize` 约束）。
+    /// 取走当前内容（回车提交）—— **不记历史**：记不记得由调用方定（[`Input::remember`]）。
+    ///
+    /// 只有「真发给模型的提问」才进历史：TUI 层的 `/` 命令也不进（它们不进会话，
+    /// `-r` 回填时本来也没有）；见 `App::submit`。
     pub fn take(&mut self) -> String {
         let text = self.text();
-        if !text.trim().is_empty() && self.history_cap > 0 {
-            self.history.push(text.clone());
-            self.trim_history();
-        }
         self.reset();
         text
+    }
+
+    /// 把一句话记进输入历史（受 `[tui] histsize` 约束；空白不记）。
+    pub fn remember(&mut self, text: &str) {
+        if !text.trim().is_empty() && self.history_cap > 0 {
+            self.history.push(text.to_string());
+            self.trim_history();
+        }
     }
 
     /// 清空（不记历史）。
@@ -691,17 +698,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn take_moves_content_to_history() {
+    fn take_takes_and_remember_moves_content_to_history() {
         let mut input = Input::new();
         input.insert("你好");
         assert_eq!(input.take(), "你好");
         assert!(input.is_empty());
+        assert!(
+            !input.has_history(),
+            "take 自己不记历史（取舍在 App::submit）"
+        );
+        input.remember("你好");
         // 历史里有了：↑ 能翻回来
         input.history_prev();
         assert_eq!(input.text(), "你好");
         // ↓ 回到（空的）草稿
         input.history_next();
         assert_eq!(input.text(), "");
+        // 空白不记
+        input.remember("   ");
+        assert_eq!(input.text(), "", "空白没被记进来");
     }
 
     #[test]
@@ -731,19 +746,21 @@ mod tests {
         }
         assert_eq!(input.text(), "第10句", "最老的那 10 条被丢了");
 
-        // `histsize = 0` = 不留历史（连回车提交的也不记）
+        // `histsize = 0` = 不留历史（连 `remember` 也不记）
         let mut input = Input::with_history_size(0);
         input.seed_history(["旧问题".to_string()]);
         input.set_text("新问题");
-        let _ = input.take();
+        let text = input.take();
+        input.remember(&text);
         input.history_prev();
         assert_eq!(input.text(), "", "0 = 不留历史");
 
-        // 回车提交也受上限约束（不只是回填那条路）
+        // 记历史也受上限约束（不只是回填那条路）
         let mut input = Input::with_history_size(2);
         for q in ["一", "二", "三"] {
             input.set_text(q);
-            let _ = input.take();
+            let text = input.take();
+            input.remember(&text);
         }
         input.history_prev();
         assert_eq!(input.text(), "三");

@@ -1025,7 +1025,10 @@ fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, Stri
 
 /// `YYYY-MM-DDTHH:MM:SS.mmm`（本地时间，可字典序排、可读）。
 pub fn now() -> String {
-    let d = crate::config::now();
+    local_timestamp(crate::config::now())
+}
+
+pub(crate) fn local_timestamp(d: std::time::Duration) -> String {
     let stamp = crate::config::fmt_local_stamp(d.as_secs() as i64); // 20261120-115006
     let (date, time) = stamp.split_at(8);
     format!(

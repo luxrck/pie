@@ -5,8 +5,33 @@
   "build": { "frontendDist": "../web" },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{"title":"Pie","width":1120,"height":760,"minWidth":720,"minHeight":480}],
-    "security": {"csp":"default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'"}
+    "windows": [
+      {
+        "title": "Pie",
+        "width": 1120,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 480,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "dragDropEnabled": false,
+        "trafficLightPosition": { "x": 16, "y": 24 }
+      }
+    ],
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "mac-titlebar",
+          "platforms": ["macOS"],
+          "windows": ["main"],
+          "permissions": [
+            "core:window:allow-start-dragging",
+            "core:window:allow-internal-toggle-maximize"
+          ]
+        }
+      ],
+      "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-src 'none'"
+    }
   },
-  "bundle": {"active": true}
+  "bundle": { "active": true }
 }

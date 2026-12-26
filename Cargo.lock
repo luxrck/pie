@@ -2475,6 +2475,7 @@ dependencies = [
  "ansi-to-tui 9.0.0",
  "arboard",
  "axum",
+ "base64 0.22.1",
  "catppuccin",
  "clap",
  "crossterm",

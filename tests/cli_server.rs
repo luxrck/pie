@@ -49,7 +49,10 @@ impl Client {
             json!({"capabilities":{"ui":true,"reasoning":true}}),
         );
         assert_eq!(init["protocol_version"], 1);
-        assert_eq!(init["events"].as_array().unwrap().len(), 35);
+        assert!(init["defaults"]["cwd"].is_string());
+        assert!(init["defaults"]["model"].is_string());
+        assert!(init["defaults"].get("thinking").is_some());
+        assert_eq!(init["events"].as_array().unwrap().len(), 39);
         c
     }
     fn recv(&self) -> Value {
@@ -341,4 +344,368 @@ fn guest_confirmation_works_during_a_turn() {
     assert!(c.events.iter().any(|e| e["method"] == "tool/started"
         && e["params"]["parent_call_id"] == "parent"
         && e["params"]["call_id"] != "parent"));
+}
+
+#[test]
+fn attachment_chunks_are_scoped_and_roundtrip_in_real_user_history() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let s = Sandbox::new("rpc-files");
+    std::fs::write(s.work.join("lib.rs"), "// only referenced").unwrap();
+    std::fs::write(s.work.join(".env"), "not listed").unwrap();
+    let (url, _) = model(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ]);
+    let mut c = Client::start(&s, &url);
+    let sid = c.call("session/new", json!({}))["session_id"].clone();
+    let other = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":sid});
+    assert_eq!(
+        c.call("workspace/files", key.clone())["files"],
+        json!(["lib.rs"])
+    );
+    let image = include_bytes!("../desktop/icons/icon.png");
+    let first=c.call("attachment/upload",json!({"session_id":sid,"name":"screenshot.png","offset":0,"size":image.len(),"data":STANDARD.encode(&image[..24])}));
+    let id = &first["attachment_id"];
+    assert_eq!(first["complete"], false);
+    for invalid in [
+        json!({"session_id":sid,"name":"../bad","size":1,"data":"YQ==","offset":0}),
+        json!({"session_id":sid,"attachment_id":id,"offset":23,"data":"YQ=="}),
+        json!({"session_id":other,"attachment_id":id,"offset":24,"data":"YQ=="}),
+    ] {
+        assert!(c.request("attachment/upload", invalid)["error"].is_object())
+    }
+    assert!(
+        c.request(
+            "turn/start",
+            json!({"session_id":sid,"input":"","attachments":[id]})
+        )["error"]
+            .is_object()
+    );
+    let done=c.call("attachment/upload",json!({"session_id":sid,"attachment_id":id,"offset":24,"data":STANDARD.encode(&image[24..])}));
+    assert_eq!(done["complete"], true);
+    let preview = json!({"session_id":sid,"attachment_id":id});
+    assert_eq!(
+        c.call("attachment/preview", preview.clone())["data"],
+        STANDARD.encode(image)
+    );
+    assert!(
+        c.request(
+            "turn/start",
+            json!({"session_id":other,"input":"","attachments":[id]})
+        )["error"]
+            .is_object()
+    );
+    assert!(
+        c.request(
+            "turn/start",
+            json!({"session_id":sid,"input":"","workspace_files":["../bad"]})
+        )["error"]
+            .is_object()
+    );
+    let text = c.call(
+        "attachment/upload",
+        json!({"session_id":sid,"name":"file.txt","offset":0,"size":3,"data":"YWJj"}),
+    );
+    c.call("turn/start",json!({"session_id":sid,"input":"检查附件","attachments":[id,text["attachment_id"]],"workspace_files":["lib.rs"]}));
+    assert_eq!(c.until("turn/completed")["status"], "completed");
+    assert!(c.request("attachment/preview", preview)["error"].is_object());
+    c.call("session/close", key.clone());
+    c.call("session/resume", key.clone());
+    let history = c.call("session/history", key);
+    let user = &history["messages"][0];
+    assert_eq!(user["role"], "user");
+    assert_eq!(user["text"], "检查附件");
+    assert!(!user.to_string().contains("base64"));
+    let files = user["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[2]["mime"], "workspace");
+    assert_eq!(
+        c.call(
+            "attachment/preview",
+            json!({"session_id":sid,"attachment_id":files[0]["id"]})
+        )["data"],
+        STANDARD.encode(image)
+    );
+    assert!(
+        c.request(
+            "attachment/preview",
+            json!({"session_id":other,"attachment_id":files[0]["id"]})
+        )["error"]
+            .is_object()
+    );
+}
+
+#[test]
+fn trash_is_reversible_and_respects_session_leases() {
+    let s = Sandbox::new("rpc-trash");
+    let mut owner = Client::start(&s, "http://127.0.0.1:1");
+    let mut peer = Client::start(&s, "http://127.0.0.1:1");
+    let id = owner.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":id});
+    owner.call("session/rename", json!({"session_id":id,"title":"Keep me"}));
+    owner.call("session/pin", key.clone());
+    assert_eq!(
+        peer.call("session/list", json!({}))["sessions"][0]["pinned"],
+        true
+    );
+    assert_eq!(
+        peer.request("session/delete", key.clone())["error"]["code"],
+        -32001
+    );
+    owner.call("session/delete", key.clone());
+    assert_eq!(peer.call("session/list", json!({}))["sessions"], json!([]));
+    assert_eq!(
+        peer.call("session/list", json!({"trashed":true}))["sessions"][0]["session_id"],
+        id
+    );
+    assert!(peer.request("session/resume", key.clone())["error"].is_object());
+    peer.call("session/restore", key.clone());
+    peer.call("session/unpin", key.clone());
+    assert_eq!(peer.call("session/resume", key)["title"], "Keep me");
+    assert_eq!(
+        owner.call("session/list", json!({}))["sessions"][0]["pinned"],
+        false
+    );
+    assert!(
+        owner
+            .events
+            .iter()
+            .any(|e| e["method"] == "session/deleted")
+    );
+}
+
+#[test]
+fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
+    let sandbox = Sandbox::new("rpc-commands");
+    let mut c = Client::start(&sandbox, "http://127.0.0.1:1");
+    let catalog = c.call("command/list", json!({}));
+    let commands = catalog["commands"].as_array().unwrap();
+    let cmd = |name: &str| commands.iter().find(|v| v["name"] == name).unwrap();
+    assert_eq!(cmd("/thinking")["completion"], "level");
+    assert_eq!(cmd("/model")["allow_busy"], false);
+    assert_eq!(cmd("/task")["allow_busy"], true);
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":id});
+    assert!(c.call("session/usage", key.clone())["report"].is_string());
+    let info = c.call("task/info", key.clone());
+    assert_eq!(info["agents"][0]["id"], "main");
+    for mode in ["tools", "turns", "auto"] {
+        c.call("context/compact", json!({"session_id":id,"mode":mode}));
+    }
+    for (method, params) in [
+        ("context/compact", json!({"session_id":id,"mode":"invalid"})),
+        (
+            "task/create",
+            json!({"session_id":id,"arguments":"mode=invalid job"}),
+        ),
+        ("task/exit", json!({"session_id":id,"target":"main"})),
+        ("task/history", json!({"session_id":id,"target":"/../x"})),
+        (
+            "inbox/send",
+            json!({"session_id":id,"target":"/other/x","input":"test"}),
+        ),
+    ] {
+        assert_eq!(
+            c.request(method, params)["error"]["code"],
+            -32602,
+            "{method}"
+        );
+    }
+    assert!(
+        c.call("session/history", key)["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn desktop_can_start_follow_and_resume_an_agent_without_a_parent_turn() {
+    let sandbox = Sandbox::new("rpc-agent");
+    let answer = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (url, _) = model(vec![answer, answer]);
+    let mut c = Client::start(&sandbox, &url);
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":id});
+    c.call(
+        "task/create",
+        json!({"session_id":id,"arguments":"name=review mode=once initial"}),
+    );
+    c.until("task/completed");
+    let info = c.call("task/info", json!({"session_id":id,"target":"rev*"}));
+    assert_eq!(info["agents"][0]["id"], "review");
+    let target = json!({"session_id":id,"target":"review"});
+    let trace = c.call("task/history", target.clone());
+    assert_eq!(trace["messages"][0]["text"], "initial");
+    let cached = c.call(
+        "task/history",
+        json!({"session_id":id,"target":"review","version":trace["version"]}),
+    );
+    assert!(cached.get("messages").is_none());
+    let sent = c.call(
+        "inbox/send",
+        json!({"session_id":id,"target":"review","input":"continue"}),
+    );
+    assert_eq!(sent["resumed"], true);
+    c.until("task/completed");
+    let trace = c.call("task/history", target);
+    assert!(
+        trace["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["text"] == "continue")
+    );
+    assert_eq!(c.call("session/history", key)["messages"], json!([]));
+}
+
+#[test]
+fn sidebar_actions_on_stored_sessions_do_not_open_the_parent() {
+    let sandbox = Sandbox::new("rpc-sidebar");
+    let dir = sandbox.home.join("sessions/parent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let date = "2021-04-01T00:00:00.000";
+    let header =
+        json!({"type":"session","format":3,"id":"parent","timestamp":date,"cwd":sandbox.work});
+    let message = json!({"type":"message","id":"e1","timestamp":date,
+        "message":{"role":"user","content":"original question"}});
+    let log = dir.join("session.jsonl");
+    std::fs::write(&log, format!("{header}\n{message}\n")).unwrap();
+    let (url, _) = model(vec![]);
+    let mut c = Client::start(&sandbox, &url);
+    let key = json!({"session_id":"parent"});
+    c.call(
+        "session/rename",
+        json!({"session_id":"parent","title":"Saved title"}),
+    );
+    let before = std::fs::read(&log).unwrap();
+    let child = c.call("session/fork", key.clone())["session_id"].clone();
+    assert_ne!(child, "parent");
+    for (method, key, value) in [
+        ("session/renamed", "title", json!("Saved title")),
+        ("session/forked", "child_id", child.clone()),
+    ] {
+        assert!(c.events.iter().any(|e| e["method"] == method
+            && e["params"]["session_id"] == "parent"
+            && e["params"]["seq"] == 0
+            && e["params"][key] == value));
+    }
+    assert_eq!(std::fs::read(&log).unwrap(), before);
+    let history = c.call("session/history", json!({"session_id":child}));
+    assert_eq!(history["messages"][0]["text"], "original question");
+    let list = c.call("session/list", json!({}));
+    let parent = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_id"] == "parent")
+        .unwrap();
+    assert_eq!(parent["open"], false);
+    assert_eq!(parent["title"], "Saved title");
+    assert_eq!(parent["activity_at"], date);
+    let mut peer = Client::start(&sandbox, &url);
+    assert_eq!(
+        peer.call("session/resume", key.clone())["title"],
+        "Saved title"
+    );
+    assert!(c.request("session/fork", key)["error"].is_object());
+    assert!(
+        c.request(
+            "session/rename",
+            json!({"session_id":"parent","title":"No"})
+        )["error"]
+            .is_object()
+    );
+}
+
+#[test]
+fn session_list_tracks_prompts_not_journal_writes() {
+    let sandbox = Sandbox::new("rpc-activity");
+    let (url, _tx) = model(vec!["hold"]);
+    let mut c = Client::start(&sandbox, &url);
+    let create = |id: &str, date: &str| {
+        let dir = sandbox.home.join("sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec![
+            json!({"type":"session","format":3,"id":id,"timestamp":date,"cwd":sandbox.work})
+                .to_string(),
+        ];
+        for (i, message) in [
+            json!({"role":"user","content":"old question"}),
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"internal","hidden":true}),
+            json!({"role":"user","content":"attachment","synthetic":true}),
+            json!({"role":"user","content":"mail","source":{"session":"other"}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lines.push(
+                json!({"type":"message","id":format!("e{}",i+1),
+                "parent_id":(i>0).then(||format!("e{i}")),
+                "timestamp": if i==0 {date} else {"2022-05-01T00:00:00.000"},
+                "message":message})
+                .to_string(),
+            );
+        }
+        std::fs::write(dir.join("session.jsonl"), lines.join("\n") + "\n").unwrap();
+    };
+    create("recent", "2021-04-01T00:00:00.000");
+    let old_time = "2020-03-01T00:00:00.000";
+    create("old", old_time);
+    let key = json!({"session_id":"old"});
+    let check = |c: &mut Client| {
+        let rows = c.call("session/list", json!({}));
+        assert_eq!(rows["sessions"][0]["session_id"], "recent");
+        assert_eq!(rows["sessions"][1]["activity_at"], old_time);
+    };
+    check(&mut c);
+    c.call("session/resume", key.clone());
+    c.call(
+        "session/rename",
+        json!({"session_id":"old","title":"changed"}),
+    );
+    c.call("session/save", key.clone());
+    check(&mut c);
+    c.call("session/close", key.clone());
+    check(&mut c);
+    c.call("session/resume", key);
+    let turn = c.call(
+        "turn/start",
+        json!({"session_id":"old","input":"new prompt"}),
+    );
+    c.until("message/completed");
+    let rows = c.call("session/list", json!({}));
+    assert_eq!(rows["sessions"][0]["session_id"], "old");
+    assert_ne!(rows["sessions"][0]["activity_at"], old_time);
+    c.call(
+        "turn/cancel",
+        json!({"session_id":"old","turn_id":turn["turn_id"]}),
+    );
+    c.until("turn/completed");
+}
+
+#[test]
+fn migrating_legacy_history_keeps_its_activity_date() {
+    let sandbox = Sandbox::new("rpc-legacy-date");
+    let dir = sandbox.home.join("sessions/legacy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("messages.jsonl");
+    std::fs::write(&path, "{\"role\":\"user\",\"content\":\"old\"}\n").unwrap();
+    std::fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    let mut c = Client::start(&sandbox, "http://127.0.0.1:1");
+    let before = c.call("session/list", json!({}))["sessions"][0]["activity_at"].clone();
+    assert!(before.as_str().unwrap().starts_with("2020-"));
+    c.call("session/resume", json!({"session_id":"legacy"}));
+    c.call("session/close", json!({"session_id":"legacy"}));
+    assert_eq!(
+        c.call("session/list", json!({}))["sessions"][0]["activity_at"],
+        before
+    );
 }
