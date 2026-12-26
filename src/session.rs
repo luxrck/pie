@@ -335,22 +335,10 @@ impl Drop for Session {
     }
 }
 
-/// 「思考」计时：实时视图里那行 `• Thought for 3.4s` 的来源。
-///
-/// 口径与 TUI 的 `settle_thought` **一致**：**首个 reasoning 增量**起算、**首个正文增量**停下
-/// （中途插进来的工具调用不算停）。量到的毫秒数写进本回合的 assistant 消息（`thought_ms`，
-/// 只进会话文件），退出再 `pie -r` 回来才还原得出这一行——`reasoning_content` 只说"思考过"，
-/// 没说是多久。非流式没有增量事件 → 量不到（实时视图那边同样不显示这行）。
 /// 「问一次模型」的产物：答复正文 + 这一批工具调用（`run_turn` 只用这两样）。
 struct StepResult {
     answer: Option<String>,
     tool_calls: Vec<ToolCall>,
-}
-
-#[derive(Default)]
-struct ThoughtClock {
-    started: Option<std::time::Instant>,
-    ms: Option<u64>,
 }
 
 use crate::event::{Fact, Hook, Topic, TurnStatus};
@@ -373,16 +361,25 @@ impl Progress {
 struct Draft {
     id: Option<String>,
     thought: Option<std::time::Instant>,
+    // 首段思考从首个 reasoning 增量算到首个正文增量，纯工具调用在请求结束时结算。
+    // 和草稿共用生命周期，重试时丢弃，避免把退避时间或上一步的工具执行时间算进去。
+    thought_ms: Option<u64>,
     attempt: usize,
 }
 impl Draft {
     fn end_thought(&mut self, bus: &EventBus) {
         if let Some(start) = self.thought.take() {
-            bus.emit(Topic::ReasoningCompleted,||json!({"message_id":self.id,"attempt":self.attempt,"elapsed_ms":start.elapsed().as_millis()}));
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            self.thought_ms.get_or_insert(elapsed_ms);
+            bus.emit(
+                Topic::ReasoningCompleted,
+                || json!({"message_id":self.id,"attempt":self.attempt,"elapsed_ms":elapsed_ms}),
+            );
         }
     }
     fn discard(&mut self, bus: &EventBus, status: &str) {
         self.end_thought(bus);
+        self.thought_ms = None;
         if let Some(id) = self.id.take() {
             bus.emit(
                 Topic::MessageCompleted,
@@ -460,27 +457,6 @@ pub(crate) fn visible_message(m: &Message) -> Option<Value> {
         "call_id":m.tool_call_id,"tool_calls":calls,"status":m.effective_status(),"model":m.model,
         "thought_ms":m.thought_ms,"source":m.source,
     }))
-}
-
-impl ThoughtClock {
-    fn on(&mut self, ev: &TurnEvent) {
-        match ev {
-            TurnEvent::ReasoningDelta { .. } => {
-                self.started.get_or_insert_with(std::time::Instant::now);
-            }
-            TurnEvent::ContentDelta { .. } => {
-                if let Some(start) = self.started.take() {
-                    self.ms = Some(start.elapsed().as_millis() as u64);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// 取走本次量到的时长（写完那条 assistant 消息后就清空，下一个 model call 重新量）。
-    fn take_ms(&mut self) -> Option<u64> {
-        self.ms.take()
-    }
 }
 
 impl Session {
@@ -2078,8 +2054,6 @@ impl Session {
         let mut steps = 0usize;
         let mut answer: Option<String> = None;
         let mut done = false;
-        // 「思考」计时：见 [`ThoughtClock`]（量到的毫秒数会写进本回合的 assistant 消息）
-        let mut clock = ThoughtClock::default();
         let mut cancelled = false;
         loop {
             progress.finish_step(&bus);
@@ -2143,10 +2117,7 @@ impl Session {
                 || json!({"turn_id":progress.id,"step":progress.steps}),
             );
             // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
-            let step = match self
-                .model_step(&mut clock, request_options, &bus, &effort)
-                .await
-            {
+            let step = match self.model_step(request_options, &bus, &effort).await {
                 Ok(Some(step)) => step,
                 Ok(None) => {
                     cancelled = true; // 模型请求被取消：不 push 任何消息
@@ -2205,13 +2176,12 @@ impl Session {
     /// ③ 上下文超限 → 无视水位强压一次再试（都只试一次，失败就抛）。
     async fn model_step(
         &mut self,
-        clock: &mut ThoughtClock,
         request_options: RequestOptions<'_>,
         bus: &EventBus,
         effort: &Option<String>,
     ) -> Result<Option<StepResult>, LlmError> {
         let specs = self.registry.tool_specs();
-        let called = match self.model_call(&specs, clock, request_options).await {
+        let called = match self.model_call(&specs, request_options).await {
             Ok(option) => option,
             Err(e) => {
                 // file_id 失效（服务端删了 / 中途换了 key）：把历史里的图片块降级成文本占位、
@@ -2220,7 +2190,7 @@ impl Session {
                     crate::notice::warn(format!(
                         "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
                     ));
-                    match self.model_call(&specs, clock, request_options).await {
+                    match self.model_call(&specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2233,7 +2203,7 @@ impl Session {
                     crate::notice::warn(format!(
                         "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
                     ));
-                    match self.model_call(&specs, clock, request_options).await {
+                    match self.model_call(&specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2260,7 +2230,7 @@ impl Session {
                         "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
                         stats.tools, stats.turns
                     ));
-                    match self.model_call(&specs, clock, request_options).await {
+                    match self.model_call(&specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2274,7 +2244,7 @@ impl Session {
                 }
             }
         };
-        let Some(result) = called else {
+        let Some((result, thought_ms)) = called else {
             return Ok(None);
         };
 
@@ -2303,7 +2273,7 @@ impl Session {
                 .map(|c| Content::Text(c.to_string())),
             tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
             reasoning_content: result.reasoning_content.clone(),
-            thought_ms: clock.take_ms(), // 本次「思考」时长（None = 这轮模型没给 reasoning）
+            thought_ms,
             // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
             model: Some(self.llm.model.clone()),
             effort: effort.clone(),
@@ -2322,9 +2292,8 @@ impl Session {
     async fn model_call(
         &mut self,
         specs: &[Value],
-        clock: &mut ThoughtClock,
         request_options: RequestOptions<'_>,
-    ) -> Result<Option<LlmResult>, LlmError> {
+    ) -> Result<Option<(LlmResult, Option<u64>)>, LlmError> {
         // 取消信号住在 `self`：先 clone 出来（`Arc`），后面就不必再借 `self`。
         let cancel = self.cancel.clone();
         if cancel.is_cancelled() {
@@ -2354,17 +2323,14 @@ impl Session {
             specs,
             request_options,
             |chunk| match chunk {
-                // 先喂计时器（它是 `thought_ms` 的唯一来源），再交给调用方
                 ChunkEvent::ContentDelta(d) => {
                     draft.lock_ok().delta(&bus, false, &d);
                     let ev = TurnEvent::ContentDelta { text: d };
-                    clock.on(&ev);
                     bus.send(ev.into());
                 }
                 ChunkEvent::ReasoningDelta(d) => {
                     draft.lock_ok().delta(&bus, true, &d);
                     let ev = TurnEvent::ReasoningDelta { text: d };
-                    clock.on(&ev);
                     bus.send(ev.into());
                 }
                 ChunkEvent::ToolCallDelta { .. } => {
@@ -2390,7 +2356,7 @@ impl Session {
                 },
             );
         }
-        outcome
+        outcome.map(|result| result.map(|reply| (reply, d.thought_ms)))
     }
 
     /// 执行**一批** `tool_calls` 并把结果回填进历史（模型要的、或历史里悬空的，都走这条）。
@@ -4773,6 +4739,32 @@ mod tests {
     use crate::llm::{FunctionCall, Usage};
     use crate::sync::LockExt;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn thought_duration_belongs_to_the_first_segment_of_one_attempt() {
+        let bus = EventBus::new();
+        let mut draft = Draft::default();
+        draft.delta(&bus, true, "第一段");
+        draft.delta(&bus, false, "正文");
+        let first = draft.thought_ms.unwrap();
+        draft.delta(&bus, true, "第二段");
+        draft.thought =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(first + 100));
+        draft.end_thought(&bus);
+        assert_eq!(draft.thought_ms, Some(first));
+        assert!(draft.thought.is_none());
+
+        draft.discard(&bus, "failed");
+        draft.delta(&bus, true, "重试前中断");
+        draft.discard(&bus, "failed");
+        draft.delta(&bus, false, "直接回复");
+        assert_eq!(draft.thought_ms, None);
+
+        let mut tool = Draft::default();
+        tool.delta(&bus, true, "直接调用工具");
+        tool.end_thought(&bus);
+        assert!(tool.thought_ms.is_some());
+    }
 
     /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
     fn storage() -> config::Storage {

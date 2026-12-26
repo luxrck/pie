@@ -93,6 +93,20 @@ impl Live {
             .try_lock_owned()
             .map_err(|_| "busy".to_owned())
     }
+    pub fn idle_for_delete(&self) -> Result<OwnedMutexGuard<Session>, String> {
+        let guard = self.idle()?;
+        // 排队中和刚启动的任务可能还没在磁盘上登记。
+        if self
+            .tasks
+            .map
+            .lock_ok()
+            .values()
+            .any(|h| !h.state.lock_ok().finished())
+        {
+            return Err("busy".into());
+        }
+        Ok(guard)
+    }
     pub fn start(
         &self,
         id: Value,

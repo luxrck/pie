@@ -82,7 +82,8 @@ pub fn latest_session(
                 p.file_name()
                     .is_some_and(|n| n != crate::session::STAGING_DIR)
             })
-            .filter(|p| session_parent(p).is_none())
+            // 旧版本移到废纸篓的会话仍在磁盘上，不能被 -r 恢复。
+            .filter(|p| !p.join(".trashed").exists() && session_parent(p).is_none())
             .filter_map(|session| {
                 let file = [crate::entry::FILE, "messages.jsonl"]
                     .iter()
@@ -168,6 +169,7 @@ pub(crate) fn session_catalog(
     // 排序用 `SystemTime`（**不是秒**：同一秒里连开两个会话，秒级排序会任意选）
     let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = all
         .into_iter()
+        .filter(|p| !p.join(".trashed").exists())
         // 子会话（header 里 `parent` 非空 = 某个工具开的）默认不列：它们不是"跟用户的对话"
         .filter(|p| include_children || session_parent(p).is_none())
         .filter_map(|dir| {

@@ -17,7 +17,8 @@ let serial = 0,
   sessions = [],
   connecting = true,
   toastTimer,
-  frame;
+  frame,
+  sideScroll;
 const desktop = window.__TAURI__?.core;
 
 const paths = {
@@ -30,7 +31,9 @@ const paths = {
   stop: 'M6 5H18Q19 5 19 6V18Q19 19 18 19H6Q5 19 5 18V6Q5 5 6 5',
   close: 'M6 6L18 18M6 18L18 6',
   check: 'M4 12L10 18L20 6',
-  sidebar: 'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM8 8V16',
+  // 侧栏开关：展开时竖线在 1/3 处通到上下（同 Lucide `panel-left`），折叠时回到左侧短竖线
+  sidebar: 'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM9 4V20',
+  sidebarClosed: 'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM8 8V16',
   fork: 'M8 5A2.5 2.5 0 1 1 3 5A2.5 2.5 0 1 1 8 5ZM21 5A2.5 2.5 0 1 1 16 5A2.5 2.5 0 1 1 21 5ZM14.5 19A2.5 2.5 0 1 1 9.5 19A2.5 2.5 0 1 1 14.5 19ZM5.5 7.5V9Q5.5 12 8.5 12H15.5Q18.5 12 18.5 9V7.5M12 12V16.5',
   write: 'M11 4H5Q3 4 3 6V19Q3 21 5 21H18Q20 21 20 19V12M11 15L8 16L9 13L19 3Q21 1 22 4Z',
   search: 'M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21',
@@ -47,6 +50,9 @@ const paths = {
   terminal: 'M4 5L11 12L4 19M12 19H21',
   plus: 'M12 4V20M4 12H20',
   send: 'M12 20V4M5 11L12 4L19 11',
+  // 新建会话：Lucide `message-circle-plus`（ISC）—— 带加号的对话气泡
+  newchat:
+    'M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719M8 12h8M12 8v8',
   spinner: 'M21 12A9 9 0 1 1 12 3',
 };
 function icon(name) {
@@ -231,6 +237,10 @@ function receive(msg) {
     case 'message/started':
       s.draft = { message_id: p.message_id };
       break;
+    case 'reasoning/completed':
+      // 使用服务端计时，避免合并增量和网络延时影响卡片上的数字。
+      if (s.draft?.message_id === p.message_id) s.draft.thoughtMs ??= p.elapsed_ms;
+      break;
     case 'message/delta':
     case 'reasoning/delta': {
       if (s.draft?.message_id !== p.message_id) return;
@@ -241,9 +251,11 @@ function receive(msg) {
     }
     case 'message/completed':
       if (s.draft?.message_id === p.message_id) {
-        // 草稿那张「思考过程」是否展开着：结算后换成同一条消息里的成品卡，状态得跟过去
-        if (p.message && s.draft.reasoning)
-          p.message.thinkingOpen = !!$('live').firstElementChild?.open;
+        // 结算和 session/state 可能在同一帧，快照会替换消息对象。让下一次 render
+        // 直接从当前草稿卡接管展开状态，失败或后台会话的草稿不参与。
+        const details = s === current && $('live').querySelector('details');
+        if (p.message?.reasoning && details && details.dataset.id === p.message_id)
+          details.dataset.completed = '';
         s.draft = null;
       }
       if (p.message) {
@@ -397,7 +409,12 @@ async function pin(entry) {
 async function removeSession(entry) {
   const session_id = entry.session_id;
   if (opened.get(session_id)?.sending) throw new Error('正在提交，请稍后再删除');
-  await rpc('session/delete', { session_id });
+  try {
+    await rpc('session/delete', { session_id });
+  } catch (error) {
+    if (error.message === 'busy') throw new Error('请先结束当前回合和子任务，再删除会话');
+    throw error;
+  }
   opened.delete(session_id);
   if (current?.session_id === session_id) select(null);
   await list(true);
@@ -501,6 +518,7 @@ function sidebar(animate = false) {
           easing: 'ease-out',
         });
     }
+  updateSideThumb();
 }
 async function sync(s) {
   const state = await rpc('session/state', { session_id: s.session_id, include_history: true });
@@ -887,15 +905,23 @@ function cells(line) {
   const out = [];
   let cur = '',
     code = false;
-  for (const ch of line.trim().replace(/^\|/, '').replace(/\|$/, '')) {
+  const row = line.trim().replace(/^\|/, '');
+  for (let i = 0; i < row.length; i++) {
+    const ch = row[i];
+    if (ch === '\\' && (row[i + 1] === '|' || row[i + 1] === '\\')) {
+      const next = row[++i];
+      cur += next === '|' ? next : ch + next;
+      continue;
+    }
     if (ch === '`') code = !code;
     if (ch === '|' && !code) {
-      out.push(cur);
+      out.push(cur.trim());
       cur = '';
+      if (i === row.length - 1) return out;
     } else cur += ch;
   }
-  out.push(cur);
-  return out.map((c) => c.trim());
+  out.push(cur.trim());
+  return out;
 }
 function table(lines) {
   const wrap = node('div', null, 'table');
@@ -923,7 +949,7 @@ function table(lines) {
   for (const line of lines.slice(2)) {
     const row = cells(line);
     const tr = node('tr');
-    for (let i = 0; i < Math.max(head.length, row.length); i++) put(tr, 'td', i, row[i]);
+    for (let i = 0; i < head.length; i++) put(tr, 'td', i, row[i]);
     tbody.append(tr);
   }
   el.append(thead, tbody);
@@ -1061,14 +1087,21 @@ function updateDraft() {
 function renderDraft() {
   const draft = current?.draft;
   const live = $('live');
-  const expanded = live.firstChild?.open;
-  live.replaceChildren();
-  if (draft?.reasoning) {
-    const details = card('思考过程', draft.reasoning);
-    details.open = !!expanded;
-    live.append(details);
-  }
-  if (draft?.text) live.append(prose(draft.text));
+  // 正文流式更新时保留同一张思考卡，避免丢失滚动位置和选区。
+  const details = live.querySelector('details');
+  if (draft?.reasoning && draft.text) {
+    if (details?.dataset.id !== draft.message_id) {
+      const thought = card(thoughtTitle(draft.thoughtMs), draft.reasoning);
+      thought.dataset.id = draft.message_id;
+      live.replaceChildren(thought);
+    } else if (details.lastChild.textContent !== draft.reasoning) {
+      details.lastChild.textContent = draft.reasoning;
+    }
+  } else details?.remove();
+  const body = live.querySelector('article');
+  if (!draft?.text) body?.remove();
+  else if (body) body.replaceWith(prose(draft.text));
+  else live.append(prose(draft.text));
   if (live.childElementCount) $('welcome').hidden = true;
 }
 let renderedPrefix;
@@ -1077,7 +1110,11 @@ function render(force = false) {
     scroll = $('scroll'),
     feed = $('feed');
   const follow = force || nearBottom(scroll);
-  const expanded = force ? [] : Array.from(feed.querySelectorAll('details'), (d) => d.open);
+  const expanded = force
+    ? []
+    : Array.from(scroll.querySelectorAll('#feed details, #live details[data-completed]'), (d) =>
+        d.open ? d.querySelector('pre').scrollTop : null,
+      );
   // During tool updates the prefix through the last user input is immutable.
   // Preserve its DOM, image observers, scroll position and text selection.
   const messages = s?.messages || [];
@@ -1107,9 +1144,7 @@ function render(force = false) {
       continue;
     }
     if (m.reasoning) {
-      const details = card('思考过程', m.reasoning);
-      if (m.thinkingOpen) details.open = true;
-      content.append(details);
+      content.append(card(thoughtTitle(m.thought_ms), m.reasoning));
     }
     if (m.text || m.attachments?.length) {
       if (m.role === 'user') {
@@ -1154,7 +1189,9 @@ function render(force = false) {
   }
   renderDraft();
   feed.querySelectorAll('details').forEach((d, i) => {
-    if (i < expanded.length) d.open = expanded[i];
+    if (i >= expanded.length) return;
+    d.open = expanded[i] != null;
+    if (d.open) d.querySelector('pre').scrollTop = expanded[i];
   });
   controls();
   if (follow) scroll.scrollTop = scroll.scrollHeight;
@@ -1204,6 +1241,8 @@ function elapsed(ms) {
     ? secs.toFixed(1) + 's'
     : Math.floor(secs / 60) + 'm' + String(Math.floor(secs % 60)).padStart(2, '0') + 's';
 }
+// 同 TUI 的思考行标题：`Thought for 3.4s`（拿不到耗时就不写数字）。
+const thoughtTitle = (ms) => (ms == null ? 'Thought' : 'Thought for ' + elapsed(ms));
 // 底部活动行：跑着就转起来并计时（`正在思考… 3.4s`，同 TUI 右下角）；空闲时只剩文字。
 function updateActivity() {
   const s = current || defaults,
@@ -1633,6 +1672,50 @@ $('add').onclick = () =>
   ]);
 $('new').onclick = action(() => openSession());
 $('scroll').onscroll = updateBottom;
+// 展开卡片、图片加载和输入框增高都可能改变距底部的距离，却不触发 scroll。
+const bottomObserver = new ResizeObserver(updateBottom);
+for (const id of ['scroll', 'feed', 'live']) bottomObserver.observe($(id));
+// 侧栏滚动条自己画（原生那条藏了）：滚动时淡入，停下淡出；`sidebar()` 重排后也要重算高度。
+const sideThumb = node('div');
+sideThumb.id = 'side-thumb';
+$('history').append(sideThumb);
+function updateSideThumb() {
+  const nav = $('sessions');
+  const box = nav.getBoundingClientRect();
+  const host = $('history').getBoundingClientRect();
+  const max = nav.scrollHeight - nav.clientHeight;
+  sideThumb.hidden = max <= 0;
+  if (max <= 0) return;
+  const h = Math.min(nav.clientHeight, Math.max(28, nav.clientHeight ** 2 / nav.scrollHeight));
+  const top = box.top - host.top + ((nav.clientHeight - h) * nav.scrollTop) / max;
+  sideThumb.style.height = h + 'px';
+  sideThumb.style.transform = 'translateY(' + top + 'px)';
+}
+sideThumb.onpointerdown = (event) => {
+  if (event.button !== 0 || !event.isPrimary) return;
+  const nav = $('sessions');
+  const travel = nav.clientHeight - sideThumb.getBoundingClientRect().height;
+  if (travel <= 0) return;
+  event.preventDefault();
+  sideThumb.setPointerCapture(event.pointerId);
+  sideThumb.classList.add('dragging');
+  const start = nav.scrollTop;
+  const scale = (nav.scrollHeight - nav.clientHeight) / travel;
+  sideThumb.onpointermove = (move) => {
+    if (move.pointerId === event.pointerId)
+      nav.scrollTop = start + (move.clientY - event.clientY) * scale;
+  };
+};
+sideThumb.onlostpointercapture = () => {
+  sideThumb.onpointermove = null;
+  sideThumb.classList.remove('dragging');
+};
+$('sessions').onscroll = () => {
+  updateSideThumb();
+  sideThumb.classList.add('visible');
+  clearTimeout(sideScroll);
+  sideScroll = setTimeout(() => sideThumb.classList.remove('visible'), 700);
+};
 $('bottom').onclick = () => {
   const scroll = $('scroll');
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
@@ -1650,6 +1733,7 @@ function fold(hidden) {
   toggle.title = hidden ? '展开侧栏' : '收起侧栏';
   toggle.setAttribute('aria-label', toggle.title);
   toggle.setAttribute('aria-expanded', String(!hidden));
+  toggle.replaceChildren(icon(hidden ? 'sidebarClosed' : 'sidebar'));
   document.querySelector('main').inert = compact.matches && !hidden;
 }
 compact.onchange = () => fold(compact.matches);
@@ -1663,6 +1747,7 @@ $('input').oninput = (event) => {
 window.addEventListener('resize', () => {
   resizeInput();
   updateBottom();
+  updateSideThumb();
   if (p.classList.contains('menu')) p.close();
 });
 $('composer').onsubmit = (e) => {

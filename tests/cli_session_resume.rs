@@ -91,6 +91,21 @@ fn handmade_session_is_listed_by_sessions_and_json() {
 }
 
 #[test]
+fn legacy_trashed_sessions_stay_out_of_the_catalog_and_resume() {
+    let s = Sandbox::new("legacy-trashed");
+    let file = s.write_session("old-hidden", &s.cwd(), "removed");
+    let before = read(&file);
+    std::fs::write(file.parent().unwrap().join(".trashed"), "").unwrap();
+    let list = s.run(&["sessions", "--json"]);
+    assert_eq!(list.code, 0, "{}", list.detail());
+    assert!(!list.stdout.contains("old-hidden"));
+    let resume = s.run(&["-r"]);
+    assert_eq!(resume.code, 0, "{}", resume.detail());
+    assert!(!resume.stderr.contains("old-hidden"));
+    assert_eq!(read(&file), before);
+}
+
+#[test]
 fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
     let sandbox = Sandbox::new("resume-hit");
     let path = sandbox.write_session("hand-made", &sandbox.cwd(), "接着上次那条");

@@ -58,6 +58,36 @@
     scrollbar-color: color-mix(in srgb, var(--sub) 35%, transparent) transparent;
   }
 }
+/* 侧栏的滚动条自己做（原生那条藏起来）：伪元素不能过渡、各引擎也不一样。
+   滚动时才淡入（`.visible` 由 app.js 挂），停下淡出；位置/高度由 `updateSideThumb` 算。 */
+#sessions {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+#sessions::-webkit-scrollbar {
+  display: none;
+}
+#side-thumb {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  width: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--sub) 36%, transparent);
+  opacity: 0;
+  transition: opacity 240ms ease;
+  touch-action: none;
+}
+#side-thumb.visible,
+#side-thumb:hover,
+#side-thumb.dragging {
+  opacity: 1;
+}
+#side-thumb:hover,
+#side-thumb.dragging {
+  background: color-mix(in srgb, var(--sub) 64%, transparent);
+}
 body {
   --titlebar-height: 44px;
   --toolbar-start: 10px;
@@ -203,6 +233,7 @@ summary span {
   text-overflow: ellipsis;
 }
 aside {
+  position: relative;
   width: 245px;
   transition: margin-left 210ms ease;
   flex: none;

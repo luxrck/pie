@@ -1,6 +1,61 @@
 use super::{Options, Output, Value, json, manager::Live};
 use crate::{context::CompactMode, event::Topic, sync::LockExt, ui::Answer};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+
+// 删除前检查整棵目录，避免删到一半才遇到只读子目录。只沿真实目录走，不跟随链接。
+// 父会话关闭后子进程仍可能活着；直接检查租约也能覆盖还没发布 runtime 的后代。
+fn prepare_delete(path: &Path) -> Result<Vec<fs::File>, String> {
+    let mut locks = Vec::new();
+    let mut pending = vec![path.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let meta = dir.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.permissions().readonly() {
+            return Err(format!("无法删除会话目录 {}", dir.display()));
+        }
+        let child = dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "children");
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if child && kind.is_file() && entry.file_name() == ".running" {
+                let file = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+                file.try_lock_shared().map_err(|_| "busy".to_owned())?;
+                locks.push(file);
+            }
+        }
+    }
+    Ok(locks)
+}
+
+// 持租约把会话原子移出目录索引，避免递归删除中途 .running 被移除后又有人打开会话。
+fn delete_session(path: &Path) -> Result<(), String> {
+    let _locks = prepare_delete(path)?;
+    let staging = path
+        .parent()
+        .ok_or("无效会话目录")?
+        .join(crate::session::STAGING_DIR);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let removed = staging.join(format!(
+        "delete-{}-{}",
+        std::process::id(),
+        crate::session::timestamp()
+    ));
+    fs::rename(path, &removed).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::remove_dir_all(&removed) {
+        fs::rename(&removed, path).map_err(|restore| {
+            format!(
+                "删除失败：{e}，恢复目录失败：{restore}，剩余文件在 {}",
+                removed.display()
+            )
+        })?;
+        return Err(e.to_string());
+    }
+    Ok(())
+}
 
 pub(super) struct Connection {
     options: Arc<Options>,
@@ -144,23 +199,25 @@ impl Connection {
                     .find(|r| r.id == sid)
                     .ok_or("会话不存在")?;
                 let live = self.sessions.get(sid);
-                let lease = if live.is_none() {
+                if live.is_some_and(|s| s.path != row.path) {
+                    return Err("会话目录已改变".into());
+                }
+                let _lease = if live.is_none() {
                     Some(crate::session::Session::acquire_lease(&row.path)?)
                 } else {
                     None
                 };
                 if method == "session/delete" {
-                    // **删了就是删了**：没有废纸篓、没有撤销 —— 会话目录一起下去。
+                    let guard = live.map(Live::idle_for_delete).transpose()?;
+                    delete_session(&row.path)?;
+                    drop(guard);
                     if let Some(live) = live {
-                        drop(live.idle()?); // 有回合在跑就 `busy`，不给删
                         live.view.lock_ok().notify(Topic::Deleted, json!({}));
                         self.sessions.remove(sid);
                     } else {
                         self.notify_stored(sid, Topic::Deleted, json!({}));
                     }
                     self.uploads.clear(sid);
-                    drop(lease);
-                    std::fs::remove_dir_all(&row.path).map_err(|e| e.to_string())?;
                     return Ok(Some(json!({})));
                 }
                 let (marker, set, topic) = match method {

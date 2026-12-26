@@ -7,13 +7,15 @@
 
 ```sh
 cargo run -- server
-cargo run --features web -- server --listen 127.0.0.1:0
+cargo run --features web -- server 0
 ```
 
 第一条命令只在 stdin/stdout 上收发 UTF-8 JSONL，支持 CRLF。诊断写到 stderr。
 全局选项写在子命令前，如 `pie --tools core,exec --max-steps 6 server`。
-第二条增加本机 HTTP 页面和 WebSocket，端口为 0 时由系统分配。打开 stderr 输出的完整链接。
-使用 `web` 构建的二进制仍须显式指定 `--listen` 才会监听。
+第二条启动本机 HTTP 页面和 WebSocket。打开 stderr 输出的完整链接。
+`pie server [host:][port]` 无参数时始终走 stdio。使用 `web` 构建后可指定端口或回环地址。
+`pie server 8080` 默认绑定 `127.0.0.1`，也可写 `pie server localhost:8080` 或 `pie server '[::1]:8080'`。
+`pie server 0` 和 `pie server 127.0.0.1:` 都由系统分配端口。
 
 每条连接可以打开多个会话。一个进程沿用启动时的配置和工作区，列表遵守 CLI 的同名覆盖规则。
 跨项目使用不同的 `pie -w <目录> server` 进程。恢复只接受 `session/list` 返回的 ID。
@@ -61,7 +63,7 @@ cargo run --features web -- server --listen 127.0.0.1:0
 | `session/usage` | 返回与 TUI 一致的用量报告 `report` |
 | `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`turns`、`open`、`pinned` |
 | `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
-| `session/delete` | 直接删掉会话目录（没有废纸篓，不可恢复）。会话开着时要求回合空闲，成功后释放租约；忙着的回合拒绝删除 |
+| `session/delete` | 永久删除会话目录。回合执行中、有排队任务或后代持有运行租约时返回 `busy`。删除成功后才发送 `session/deleted` 并关闭会话 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
 | `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |

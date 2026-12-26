@@ -302,6 +302,10 @@ fn automatic_retry_closes_the_first_draft() {
     assert!(c.events.iter().any(|e| e["method"] == "message/completed"
         && e["params"]["message_id"] == *first
         && e["params"]["status"] == "failed"));
+    let history = c.call("session/history", json!({"session_id":sid}));
+    let answer = history["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["text"], "ok");
+    assert!(answer["thought_ms"].is_null());
     for method in [
         "retry/scheduled",
         "retry/started",
@@ -467,6 +471,73 @@ fn delete_removes_the_session_and_respects_leases() {
             .iter()
             .any(|e| e["method"] == "session/deleted")
     );
+}
+
+#[test]
+fn delete_rejects_active_tasks_even_when_the_parent_is_idle() {
+    let s = Sandbox::new("rpc-delete-active");
+    let (url, _hold) = model(vec!["hold"]);
+    let mut c = Client::start(&s, &url);
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":id});
+    c.call(
+        "task/create",
+        json!({"session_id":id,"arguments":"name=review mode=once wait"}),
+    );
+    assert_eq!(c.call("session/state", key.clone())["status"], "idle");
+    assert_eq!(
+        c.request("session/delete", key.clone())["error"]["code"],
+        -32001
+    );
+    c.call("task/exit", json!({"session_id":id,"target":"review"}));
+    assert!(!c.events.iter().any(|e| e["method"] == "session/deleted"));
+}
+
+#[test]
+fn stored_session_delete_checks_nested_leases_before_removing_files() {
+    let s = Sandbox::new("rpc-delete-stored");
+    let journal = s.write_session("stored", &s.cwd(), "keep");
+    let child = journal.parent().unwrap().join("children/a/children/b");
+    std::fs::create_dir_all(&child).unwrap();
+    let lease = std::fs::File::create(child.join(".running")).unwrap();
+    lease.lock().unwrap();
+    let mut c = Client::start(&s, "http://127.0.0.1:1");
+    let key = json!({"session_id":"stored"});
+    assert_eq!(
+        c.request("session/delete", key.clone())["error"]["code"],
+        -32001
+    );
+    assert!(journal.exists());
+    drop(lease);
+    let original = child.metadata().unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&child, readonly).unwrap();
+    let failed = c.request("session/delete", key.clone());
+    std::fs::set_permissions(&child, original).unwrap();
+    assert!(failed["error"].is_object());
+    assert!(journal.exists());
+    c.call("session/delete", key);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn failed_delete_keeps_the_session_open_and_emits_no_deletion() {
+    let s = Sandbox::new("rpc-delete-failure");
+    let mut c = Client::start(&s, "http://127.0.0.1:1");
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":id});
+    // 让移出目录失败，避免依赖 chmod（root 也能运行这个测试）。
+    let blocker = s.home.join("sessions/.staging");
+    std::fs::write(&blocker, "").unwrap();
+    assert!(c.request("session/delete", key.clone())["error"].is_object());
+    assert_eq!(c.call("session/state", key.clone())["status"], "idle");
+    assert!(!c.events.iter().any(|e| matches!(
+        e["method"].as_str(),
+        Some("session/deleted" | "session/closed")
+    )));
+    std::fs::remove_file(blocker).unwrap();
+    c.call("session/delete", key);
 }
 
 #[test]

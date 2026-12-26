@@ -6,6 +6,7 @@
 // 这里换成对 lib 的引用（核心层已提成 `pie` 库，CLI 只是它的一个消费者）。
 // ⚠ 模块声明在 `src/lib.rs`，别在这里再写 `mod xxx;`——那会变成两份独立的编译单元。
 use std::io::{IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 
 use clap::{Parser, Subcommand};
@@ -148,13 +149,35 @@ struct Cli {
     command: Option<Cmd>,
 }
 
+fn server_addr(value: &str) -> Result<SocketAddr, &'static str> {
+    let (host, port) = value.rsplit_once(':').unwrap_or(("", value));
+    if host.is_empty() && port.is_empty() {
+        return Err("请指定端口或本机地址");
+    }
+    let host = match host {
+        "" | "localhost" => "127.0.0.1",
+        host => host,
+    };
+    let port = if port.is_empty() { "0" } else { port };
+    format!("{host}:{port}")
+        .parse()
+        .map_err(|_| "请使用端口或本机地址，如 8080、127.0.0.1:8080 或 [::1]:8080")
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// 启动 JSON-RPC 服务，默认走 stdio
+    /// 启动 pie-desktop，后续参数原样传给桌面端（如 --tools core,exec,task）
+    #[command(disable_help_flag = true)]
+    Desktop {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// 启动 JSON-RPC 服务，默认走 stdio，指定端口时启动本机 Web 服务
+    #[command(override_usage = "pie server [host:][port]")]
     Server {
-        /// 仅本机 Web UI 和 WebSocket（需要 web feature）
-        #[arg(long)]
-        listen: Option<std::net::SocketAddr>,
+        /// 端口或本机地址（需要 web feature）。默认主机为 127.0.0.1，端口为 0 或省略时由系统分配
+        #[arg(value_name = "host:port", value_parser = server_addr)]
+        address: Option<SocketAddr>,
     },
     /// 生成默认配置文件与全局记忆（已存在则原样保留）
     ///
@@ -207,11 +230,57 @@ enum FilesAction {
     },
 }
 
+// Unix 直接替换进程，终端信号和退出状态都交给桌面端。
+fn launch_desktop(tools: Option<&str>, args: &[std::ffi::OsString]) -> std::io::Result<i32> {
+    let pie = std::env::current_exe()?;
+    let name = format!("pie-desktop{}", std::env::consts::EXE_SUFFIX);
+    let launch = |path: &Path| {
+        let mut cmd = std::process::Command::new(path);
+        if std::env::var_os("PIE_BIN").is_none() {
+            cmd.env("PIE_BIN", &pie);
+        }
+        if let Some(spec) = tools {
+            cmd.arg("--tools").arg(spec);
+        }
+        cmd.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            Err(cmd.exec())
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.status().map(|status| status.code().unwrap_or(1))
+        }
+    };
+    let sibling = pie.with_file_name(&name);
+    if sibling.is_file() {
+        return launch(&sibling);
+    }
+    let result = launch(Path::new(&name));
+    #[cfg(debug_assertions)]
+    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dev = repo.join("desktop/target/debug").join(name);
+        if pie.starts_with(repo.join("target/debug")) && dev.is_file() {
+            return launch(&dev);
+        }
+    }
+    result
+}
+
 fn main() {
     // OHOS 的 `getsockopt` 兜底不需要在这里装：`pie::arch::ohos::net` 是**同名符号定义**，
     // 链接期就把 tokio 那句调用接过去了（见该模块注释），没有初始化步骤、也没有顺序要求。
 
     let cli = Cli::parse();
+    if let Some(Cmd::Desktop { args }) = &cli.command {
+        let code = launch_desktop(cli.tools.as_deref(), args).unwrap_or_else(|e| {
+            eprintln!("无法启动 pie-desktop，请检查它是否位于 pie 同目录或 PATH 中。{e}");
+            1
+        });
+        std::process::exit(code);
+    }
     init_tracing(&cli);
     // CLI **自己**装叙事的出口（进度 / 流式 / 重试）：库只把 `Notice` 递出来，画是前端的事。
     // TUI 形态下由 TUI 自己装（它要画进 alternate screen），所以这里跳过 —— 判据同 `init_tracing`。
@@ -496,12 +565,13 @@ async fn run(cli: Cli) -> i32 {
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
         return match cmd {
+            Cmd::Desktop { .. } => unreachable!("桌面端在初始化运行时前已启动"),
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),
-            Cmd::Server { listen } => {
+            Cmd::Server { address } => {
                 let registry = build_registry(&config, &cli);
-                match pie::server::run(config, registry, cli.max_steps, !cli.no_stream, *listen)
+                match pie::server::run(config, registry, cli.max_steps, !cli.no_stream, *address)
                     .await
                 {
                     Ok(()) => 0,
@@ -1387,6 +1457,31 @@ mod tests {
 
     fn cli(args: &[&str]) -> Cli {
         Cli::parse_from(std::iter::once("pie").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn server_accepts_an_optional_positional_address() {
+        assert!(matches!(
+            cli(&["server"]).command,
+            Some(Cmd::Server { address: None })
+        ));
+        for (input, expected) in [
+            ("0", "127.0.0.1:0"),
+            ("8080", "127.0.0.1:8080"),
+            ("localhost:8080", "127.0.0.1:8080"),
+            ("127.0.0.1:", "127.0.0.1:0"),
+            ("127.0.0.1:9000", "127.0.0.1:9000"),
+            ("[::1]:8080", "[::1]:8080"),
+        ] {
+            let Some(Cmd::Server { address }) = cli(&["server", input]).command else {
+                panic!("expected server");
+            };
+            assert_eq!(address, Some(expected.parse().unwrap()), "{input}");
+        }
+        for invalid in [":", "65536", "localhost:abc", "127.0.0.1:65536"] {
+            assert!(Cli::try_parse_from(["pie", "server", invalid]).is_err());
+        }
+        assert!(Cli::try_parse_from(["pie", "server", "--listen", "127.0.0.1:0"]).is_err());
     }
 
     #[test]

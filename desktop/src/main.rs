@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use clap::Parser;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -8,6 +9,25 @@ use std::{
     sync::{Mutex, mpsc},
 };
 use tauri::{Manager, State, ipc::Channel};
+
+#[derive(Parser)]
+#[command(name = "pie-desktop", version, about = "启动 Pie 桌面端")]
+struct Args {
+    /// 本次启动使用的工具（如 core,exec,task）。空串禁用全部工具，省略则沿用 Pie 配置
+    #[arg(long)]
+    tools: Option<String>,
+}
+
+impl Args {
+    fn server_command(&self, pie: PathBuf) -> Command {
+        let mut cmd = Command::new(pie);
+        if let Some(tools) = &self.tools {
+            cmd.arg("--tools").arg(tools);
+        }
+        cmd.arg("server");
+        cmd
+    }
+}
 
 #[derive(Default)]
 struct Server(Mutex<Option<mpsc::SyncSender<String>>>);
@@ -35,12 +55,16 @@ fn executable() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn connect(server: State<'_, Server>, events: Channel<Value>) -> Result<(), String> {
+fn connect(
+    server: State<'_, Server>,
+    args: State<'_, Args>,
+    events: Channel<Value>,
+) -> Result<(), String> {
     let mut slot = server.0.lock().map_err(|e| e.to_string())?;
     // A webview reload gets a fresh channel and closes the previous child's stdin.
     slot.take();
-    let mut child = Command::new(executable()?)
-        .arg("server")
+    let mut child = args
+        .server_command(executable()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -93,7 +117,9 @@ async fn choose_directory(app: tauri::AppHandle, cwd: PathBuf) -> Result<Option<
 }
 
 fn main() {
+    let args = Args::parse();
     tauri::Builder::default()
+        .manage(args)
         .plugin(tauri_plugin_dialog::init())
         .manage(Server::default())
         .invoke_handler(tauri::generate_handler![connect, send, choose_directory])
@@ -104,4 +130,30 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("启动 Pie");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_forwards_tools_before_server_on_every_connect() {
+        for (args, expected) in [
+            (vec![], vec!["server"]),
+            (
+                vec!["--tools", "core,exec,task"],
+                vec!["--tools", "core,exec,task", "server"],
+            ),
+            (
+                vec!["--tools=read,edit"],
+                vec!["--tools", "read,edit", "server"],
+            ),
+            (vec!["--tools", ""], vec!["--tools", "", "server"]),
+        ] {
+            let cli = Args::try_parse_from(std::iter::once("pie-desktop").chain(args)).unwrap();
+            let cmd = cli.server_command("pie".into());
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
+        }
+        assert!(Args::try_parse_from(["pie-desktop", "--tools"]).is_err());
+    }
 }

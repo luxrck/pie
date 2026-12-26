@@ -57,6 +57,7 @@ fn help_lists_the_subcommands_and_the_main_flags() {
         "setup",
         "files",
         "sessions",
+        "  desktop ",
         "  server ",
         "-r, --resume",
         "-s, --session",
@@ -88,6 +89,60 @@ fn help_lists_the_subcommands_and_the_main_flags() {
         "`pie help` 该打印顶层帮助：{}",
         bare.detail()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_resolves_sibling_then_path_and_forwards_arguments() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let sandbox = Sandbox::new("desktop");
+    let root = sandbox.root.canonicalize().unwrap();
+    let pie = root.join("pie");
+    if fs::hard_link(common::BIN, &pie).is_err() {
+        fs::copy(common::BIN, &pie).unwrap();
+    }
+    let run = || {
+        let mut cmd = Command::new(&pie);
+        cmd.current_dir(&sandbox.work)
+            .env("PATH", &sandbox.work)
+            .env("PIE_HOME", &sandbox.home)
+            .env_remove("PIE_BIN");
+        cmd
+    };
+    let missing = run().arg("desktop").output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("pie-desktop"));
+
+    let install = |dir: &std::path::Path, label: &str| {
+        let stub = dir.join("pie-desktop");
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf '%s\\n' {label} \"$PIE_BIN\" \"$#\" \"$@\"\nexit 42\n"),
+        )
+        .unwrap();
+        fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    install(&sandbox.work, "path");
+    let out = run().args(["desktop", "--tools", ""]).output().unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("path\n{}\n2\n--tools\n\n", pie.display())
+    );
+
+    install(&root, "sibling");
+    let out = run()
+        .env("PIE_BIN", "/custom/pie")
+        .args(["--tools", "core,task", "desktop", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(
+        out.stdout,
+        b"sibling\n/custom/pie\n3\n--tools\ncore,task\n--help\n"
+    );
+    assert!(!sandbox.home.exists());
 }
 
 #[test]
