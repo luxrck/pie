@@ -302,6 +302,26 @@ impl PyPie {
         crate::to_py(py, &got)
     }
 
+    fn observe(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+        let sub = self
+            .inner
+            .observe(kind, crate::event::observer(callback))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(crate::session::PySubscription {
+            inner: std::sync::Mutex::new(Some(sub)),
+        })
+    }
+
+    fn hook(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+        let sub = self
+            .inner
+            .hook(kind, crate::event::hook(callback))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(crate::session::PySubscription {
+            inner: std::sync::Mutex::new(Some(sub)),
+        })
+    }
+
     /// 订阅事件（= Rust `Pie::on`）：`kind` = `"*"` 或具体事件名（`message` / `tool_call` / `turn_done`…）。
     ///
     /// 回调收一个 [`crate::event::PyEvent`]：能观察、能**改**（`ev.data[...] = …` / `ev.set_data(…)`）、

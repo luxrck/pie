@@ -662,6 +662,7 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             *state.lock_ok() = State::Cancelled;
             *ended.lock_ok() = Some(Instant::now());
             drop(schedule);
+            tasks.report(id, "cancelled");
             pump(tasks, children);
             return Ok(ToolOutput::text(format!(
                 "{id} 已出队（它还没起，没花过 token）"
@@ -721,6 +722,7 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             *ended.lock_ok() = Some(Instant::now());
             tasks.map.lock_ok().remove(id);
             drop(schedule);
+            tasks.report(id, "cancelled");
             pump(tasks, children);
             return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
@@ -728,6 +730,7 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         *state.lock_ok() = State::Cancelled;
         *ended.lock_ok() = Some(Instant::now());
         drop(schedule);
+        tasks.report(id, "cancelled");
         pump(tasks, children);
         return Ok(ToolOutput::text(format!(
             "{id} 已结束（SIGKILL，pid {pid}）"

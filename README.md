@@ -8,6 +8,23 @@ agent harness —— 内置 read / edit / **writ** / **bash** 四个工具（`ex
 `exec` 不是「跑一段 Python 就完」的沙箱，而是**本会话的一台长活解释器**（见下面那节）。它是**基础能力**：
 默认构建就编进去，运行时缺 IPython 才报错；wasm 扩展执行器仍是 cargo feature（`--features wasm`）。
 
+## 桌面、浏览器与 Server
+
+```sh
+# 桌面使用本地 pie 子进程
+cargo build
+cargo run --manifest-path desktop/Cargo.toml
+
+# Web 使用终端打印的本机链接
+cargo run --features web -- server --listen 127.0.0.1:0
+
+# 编辑器等宿主通过 stdin/stdout 交换 JSONL
+cargo run -- server
+```
+
+内置 TUI 直接调用 Rust。各前端沿用同一会话目录与独占锁。启动链接可以控制本机工具，请勿分享。
+详见 [GUI](docs/gui.md)、[JSON-RPC](docs/rpc.md)、[事件与 Hook](docs/events.md)。
+
 ## 命令行
 
 ```
@@ -382,7 +399,7 @@ VIRTUAL_ENV=~/.pie/envs/base .venv/bin/maturin develop
 - `docs/wasm-extension.md` —— wasm 扩展：`Ctx` / WIT / host 能力面 / UI / 取消与 epoch / 实测记录
 - `docs/tool-contract.md` —— 工具契约（bin 工具的 `--schema` / stdin / 出参 JSON）
 - `docs/sdk.md` —— `Pie` / `Chat` 的 API 面与设计原则（SDK 侧）
-- `docs/rpc.md` —— 对外 RPC（多前端：web / 手机）的协议设计，**未实现**
+- [docs/rpc.md](docs/rpc.md) —— Server 接口、传输与交互回执
 - `docs/build.md` —— 构建、工具链、代理与 rustls、OHOS 交叉编译与 TUI、踩坑记录
 - `docs/CHANGELOG.md` —— 历史决策与变更
 - `wit/pie-v1.wit` —— 扩展接口的唯一事实来源（两个 world：`tool` / `extension`）

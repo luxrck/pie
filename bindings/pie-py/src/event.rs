@@ -242,3 +242,38 @@ impl PyEvent {
         Ok(format!("<pie.Event {kind}>"))
     }
 }
+
+pub(crate) fn observer(callback: Py<PyAny>) -> impl Fn(&pie::event::Fact) + Send + Sync {
+    move |fact| {
+        Python::attach(|py| {
+            let result = crate::json_to_py(py, &serde_json::json!(fact))
+                .and_then(|data| callback.call1(py, (data,)));
+            if let Err(err) = result {
+                err.print(py)
+            }
+        })
+    }
+}
+pub(crate) fn hook(
+    callback: Py<PyAny>,
+) -> impl Fn(&mut pie::event::Hook<'_>) -> Result<(), String> + Send + Sync {
+    move |hook| {
+        let outcome = Python::attach(|py| -> PyResult<Option<String>> {
+            let data = crate::json_to_py(py, &serde_json::json!(&*hook))?;
+            let reply = callback.call1(py, (data.bind(py),))?;
+            if !reply.is_none(py) {
+                return reply.extract::<String>(py).map(Some);
+            }
+            hook.apply(&crate::py_to_json(data.bind(py))?);
+            Ok(None)
+        });
+        match outcome {
+            Ok(Some(reason)) => Err(reason),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                Python::attach(|py| e.print(py));
+                Ok(())
+            }
+        }
+    }
+}

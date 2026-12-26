@@ -28,21 +28,22 @@ pie/
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
 │   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`，模块根）
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
+│   │   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
+│   │   │   ├── mod.rs    #   工具本体
+│   │   │   ├── host.rs   #   长活宿主传输 + 进程生命周期（一行一 JSON、id 配对、懒重启、按进程组杀）
+│   │   │   └── driver.py #   嵌进二进制的驱动（`include_str!`）
 │   │   ├── task/    #   派生 subagent（独立 `pie` 子进程）并管它（**默认不装**）
 │   │   │            #   pool（句柄/池子）/ spawn / scan（读盘）/ ops（四个动作）/ render / agents
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
-│   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
-│   │   ├── mod.rs    #   工具本体
-│   │   ├── host.rs   #   长活宿主传输 + 进程生命周期（一行一 JSON、id 配对、懒重启、按进程组杀）
-│   │   └── driver.py #   嵌进二进制的驱动（`include_str!`）
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
 │   ├── session.rs    # 会话 JSONL + resume + 回合循环（Session::aturn）+ 附件投递（Files API / 内联 base64）
 │   ├── entry.rs      # 会话文件（format 3）：append-only 的 entry 树（第 1 行 header，其余带 id / parent_id）；
 │   │                 #   9 种 entry：message / llm_change / cwd_change / title / compaction / system / usage / compaction_event / custom / custom_message
 │   │                 #   （`custom` 只剩动态的 `tool:<owner>`；`custom_message` 是扩展注入的上下文；老文件读时归一）
 │   │                 #   消息上的本地字段（只进文件、不进 API）：usage / model / effort / thought_ms / source / sections / hidden / synthetic / compaction
-│   ├── event.rs      # 事件词汇表（TurnEvent / CompactEvent / SessionEvent…）+ 观察信封 Event + 事件总线
+│   ├── event.rs      # Topic / Fact、Hook、原有 Event 和会话总线
+│   ├── server/       # server 的 stdio / WebSocket、方法分派、会话租约与投影
 │   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
 │   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat；无状态调用是 `Pie::llm`
 │   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
@@ -256,7 +257,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   —— `Bash::call` / shell 插件 / TUI 的 `!cmd` 共用这一份；Windows 上按「stdout 之后接 stderr」
   拼（顺序不保证，但字不丢、不卡）。
 - ~~**Python 插件 / shell 插件**~~ **已于 2026-12 退役**（`pyplugin.rs` / `shplugin.rs` / `docs/sh-plugins.md`
-  全部删除；宿主传输只剩 `exec` 用，搬进 **`src/exec/host.rs`**、随 `exec` feature 门控）。
+  全部删除；宿主传输只剩 `exec` 用，搬进 **`src/tools/exec/host.rs`**，默认构建包含该工具）。
   替代品是两份设计稿：**bin tool**（`docs/tool-contract.md`）与 **wasm 扩展**（`docs/wasm-extension.md`）。
   下面几条是它们还在时的约定，保留作为「为什么那么设计」的脉络：
   - 事件订阅曾经走 `Registry.extensions`（`ExtensionHook`）+ `Session::attach_extensions`；动作曾经走

@@ -170,11 +170,12 @@ impl Tool for Exec {
         };
         let host = guard.as_ref().expect("已启动解释器");
         let key = ctx.stream_key().to_string();
+        let ui = ctx.state.ui.clone();
         host.on_event(Arc::new(move |value: &serde_json::Value| {
             if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
                 && let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
             {
-                crate::ui::stream(&key, chunk);
+                ui.stream(&key, chunk.to_owned());
             }
         }));
         let outcome = host

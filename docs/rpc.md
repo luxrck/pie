@@ -1,11 +1,111 @@
-# pie：RPC（对外协议）—— 设计讨论稿
+# Pie Server 与 JSON-RPC
 
-> **状态**：**只到讨论结论，未实现**。
-> 目标场景：**多 UI 前端**（TUI / web / Android / iOS）—— 同一个 pie 会话能被不同前端驱动。
-> 相关：`docs/wasm-extension.md`（扩展面 = WIT）、`docs/tool-contract.md`（工具面）、
-> `docs/sdk.md`（进程内嵌入）、`MEMORY.md`（当前状态）。
+内置 TUI、CLI、Rust 和 Python 继续直调 Session。桌面宿主和浏览器通过同一套 RPC 使用它。
+[事件与 Hook](events.md) 说明领域词表和进程内扩展接口。[桌面 GUI](gui.md) 说明运行方法。
 
----
+## 运行方式
+
+```sh
+cargo run -- server
+cargo run --features web -- server --listen 127.0.0.1:0
+```
+
+第一条命令只在 stdin/stdout 上收发 UTF-8 JSONL，支持 CRLF。诊断写到 stderr。
+全局选项写在子命令前，如 `pie --tools core,exec --max-steps 6 server`。
+第二条增加本机 HTTP 页面和 WebSocket，端口为 0 时由系统分配。打开 stderr 输出的完整链接。
+使用 `web` 构建的二进制仍须显式指定 `--listen` 才会监听。
+
+每条连接可以打开多个会话。一个进程沿用启动时的配置和工作区，列表遵守 CLI 的同名覆盖规则。
+跨项目使用不同的 `pie -w <目录> server` 进程。恢复只接受 `session/list` 返回的 ID。
+服务端在加载前获取 `.running` 租约，并使用 inline 标记保护多会话宿主进程。
+同一连接重复恢复返回当前快照。另一个 Server、TUI 或浏览器标签不能同时接管。
+连接断开会取消正在运行的回合，撤销问题、保存并关闭本连接的会话。子进程任务仍按原有生命周期运行。
+
+## 协议版本 1
+
+每行一个 JSON-RPC 2.0 对象，请求带字符串或数字 `id`。使用命名参数，暂不支持批请求。
+先发 `initialize`。结果包含版本、服务名、可订阅的事件列表和实际能力。
+未声明 `ui` 时立即释放问题回执。未声明 `reasoning` 时不发送思考正文，也不在快照中保留它。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"capabilities":{"ui":true,"reasoning":false}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new"}
+```
+
+以下用 `s1` 代替新建响应中的 `result.session_id`。通知可以先于发起操作的响应到达，客户端要按 ID 配对。
+
+```jsonl
+{"jsonrpc":"2.0","id":3,"method":"event/subscribe","params":{"session_id":"s1","events":["turn/*","message/*","tool/*"],"coalesce_ms":35}}
+{"jsonrpc":"2.0","id":4,"method":"session/state","params":{"session_id":"s1","include_history":true}}
+{"jsonrpc":"2.0","id":5,"method":"turn/start","params":{"session_id":"s1","input":"介绍这个项目"}}
+```
+
+受理响应在取消信号重置后送出，随后是一条启动通知。若 `turn/before` 拒绝，则只返回错误。
+
+```jsonl
+{"jsonrpc":"2.0","id":5,"result":{"turn_id":"t1"}}
+{"jsonrpc":"2.0","method":"turn/started","params":{"session_id":"s1","turn_id":"t1","seq":2,"step":0,"retry":false}}
+{"jsonrpc":"2.0","id":6,"method":"turn/cancel","params":{"session_id":"s1","turn_id":"t1"}}
+```
+
+## 方法
+
+除初始化、列出会话、新建会话、列出模型外，均传 `session_id`。
+
+| 方法 | 额外参数与结果 |
+| --- | --- |
+| `session/list` | 返回 `sessions`，每项含 `session_id`、`title`、`mtime`、`turns`、`open` |
+| `session/new`、`session/resume` | 打开并返回状态快照 |
+| `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照 |
+| `session/rename`、`session/save` | 重命名传 `title`。显式保存成功才发 `session/saved` |
+| `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
+| `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
+| `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、可选调用信息等。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
+| `turn/start`、`turn/retry` | 开始传 `input`，重试沿用已有问题。各返回新的 `turn_id` |
+| `turn/cancel` | 传 `turn_id`。取消受理后以 `turn/completed` 为准 |
+| `event/subscribe` | `events` 数组整体替换当前过滤器。默认全量，空数组关闭领域通知。可设 `coalesce_ms` 为 0–1000，默认 35 |
+| `event/unsubscribe` | 从当前范围减去 `events` 匹配的事件，包括从通配符中排除单个事件 |
+| `model/list`、`tool/list` | 前者请求已配置端点并返回 `models`，后者返回本会话的工具名数组 |
+| `model/set`、`thinking/set`、`cwd/set` | 分别传 `model`、`thinking`、`cwd`。仅修改当前会话，恢复时沿用 CLI 的加载规则，包括启动配置中的模型 |
+| `context/compact`、`context/clear` | 手动压缩或归档当前上下文，返回更新后的快照 |
+| `task/list`、`task/cancel`、`task/exit` | 列表返回 `tasks`。操作传直属 `task_id`。打断当前回合与结束进程的区别见 [任务](task.md) |
+| `inbox/send` | 传 `input`，投递给该会话。返回收件 ID，在安全边界取走，不自动开启回合 |
+
+会话忙时仍可读取状态和历史、取消、处理交互、投递和查看任务。需要独占会话的修改直接返回忙。
+错误码包括 `-32700` 解析失败、`-32600` 无效请求、`-32601` 未知方法、`-32602` 参数错误、
+`-32000` 未初始化、`-32001` 忙或租约冲突、`-32002` 未打开、`-32003` 过期回合、
+`-32004` 未能启动回合、`-32005` 保存或远端请求出错。
+
+## 通知与反向请求
+
+领域事件名直接作为 `method`，见 [完整词表](events.md#3-事件词表)。`seq` 在本次打开期间递增。
+可合并同会话、回合、步骤、消息或调用、尝试的连续增量，保留最后的序号。过滤和合并会产生跳号。
+先订阅再取带历史的快照，舍弃序号不大于快照的缓存事件。收到 `history/changed` 时重新同步。
+出站队列有界，积压过多会断开慢连接。重新连接要再次初始化、恢复并取快照，没有按序号补发。
+
+`ui/notice`、`ui/progress`、`ui/status` 和 `tab/opened`、`tab/updated`、`tab/focused`、`tab/closed`
+走前端通道。交互回合中的 `ui/select`、`ui/confirm`、`ui/input` 带服务端分配的请求 ID。
+客户端按顺序显示，用同一 ID 回答。选择传选项值，确认传布尔值，输入传字符串，放弃传 null。
+
+```jsonl
+{"jsonrpc":"2.0","id":"ask:1","result":true}
+```
+
+`ui/dismissed` 的 `request_id` 标识要关闭的弹窗。回答只交给对应请求，重复或迟到的回答会被忽略。
+秘密输入不进入快照或通知。RPC 不开放注册工具、Hook、否决或改写调用的接口。
+
+## 本机浏览器
+
+浏览器连接同源 `/ws`，以第一条文本帧提交 URL 片段中的随机令牌，之后每帧一个 JSON 对象。
+服务端检查 Host 和 Origin，验证超时为 5 秒。页面把令牌移至当前标签的 sessionStorage。
+启动链接持有者可以让 Pie 在本机执行工具，须保密。仅供可信本机客户端使用，不要转发端口。
+
+## 历史方案存档
+
+以下保留此前的多端方案比较和 pyplugin 经验。旧稿的 A′ 建议、会话锁现状、方法名和实施顺序已由上文更新。
+
+<details>
+<summary>展开旧版 RPC 讨论稿</summary>
 
 ## 0. 一句话
 
@@ -203,3 +303,5 @@ pie 是 YOLO（无沙箱、`bash` 全权）。一旦监听 TCP/WebSocket，能�
 3. 方法集清单（先按 §2.3 的四组给，逐条过红线 2）。
 4. 事件降采样的默认粒度（`coalesceMs` 默认值 / 哪些事件默认不推）。
 5. `clear_queue` 需要先给 `inbox` 加「取回待发消息」的能力（见 §3）。
+
+</details>

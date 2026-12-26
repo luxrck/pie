@@ -391,6 +391,15 @@ pub fn foreground(cmd: &mut std::process::Command) {
 /// `stream = Some(key)` 时**边读边发**（`crate::ui::stream`）：TUI 那条工具行能实时看到输出；
 /// `None` = 不推（一次性模式 / 「只想要最后结果」的调用方）。
 pub async fn collect(
+    child: tokio::process::Child,
+    timeout: Option<std::time::Duration>,
+    cancel: Option<crate::cancel::Cancel>,
+    stream: Option<&str>,
+) -> std::io::Result<Ended> {
+    collect_on(&crate::ui::Port::default(), child, timeout, cancel, stream).await
+}
+async fn collect_on(
+    port: &crate::ui::Port,
     mut child: tokio::process::Child,
     timeout: Option<std::time::Duration>,
     cancel: Option<crate::cancel::Cancel>,
@@ -432,6 +441,8 @@ pub async fn collect(
     // 最终正文仍是“先 stdout 后 stderr”（那是两个 consumer，不必一致）。
     let mut out_sink = Streamer::new(stream);
     let mut err_sink = Streamer::new(stream);
+    out_sink.port = port.clone();
+    err_sink.port = port.clone();
     let mut reading = Box::pin(async {
         let (_, _, status) = tokio::join!(
             read_all(stdout, &mut out, &mut out_sink),
@@ -511,6 +522,7 @@ pub async fn collect(
 /// 一条 `yes` / 一个几 MB 的 dump 一帧能发上千个事件，而界面只留尾部 8 KiB —— 多发一个
 /// 字节都是白花的 CPU 与队列内存。收尾 `finish()` 保证“最后那点”不丢。
 struct Streamer {
+    port: crate::ui::Port,
     /// `None` = 不推（一次性模式 / 不需要实时输出的调用方）
     key: Option<String>,
     /// 攒着还没发的（节流窗口内的字节）
@@ -529,6 +541,7 @@ impl Streamer {
     fn new(key: Option<&str>) -> Self {
         Self {
             key: key.map(str::to_string),
+            port: Default::default(),
             pending: String::new(),
             last: std::time::Instant::now(),
             sent: 0,
@@ -559,7 +572,7 @@ impl Streamer {
             let rest = self.pending.split_off(cut);
             let chunk = std::mem::replace(&mut self.pending, rest);
             self.sent += chunk.len();
-            crate::ui::stream(&key, chunk);
+            self.port.stream(&key, chunk);
         }
         self.last = std::time::Instant::now();
     }
@@ -635,10 +648,11 @@ impl Tool for Bash {
         // 实时把输出推给界面（`ui::stream`，key = 这次调用的 call id；没有 id 就退回工具名）。
         // 一次性模式没人订阅 → `ui::stream` 自己丢掉，零渲染开销。
         let key = ctx.stream_key().to_string();
-        let ended = match collect(child, limit, ctx.cancel.clone(), Some(&key)).await {
-            Ok(ended) => ended,
-            Err(e) => return err(format!("等待子进程失败: {e}")),
-        };
+        let ended =
+            match collect_on(&ctx.state.ui, child, limit, ctx.cancel.clone(), Some(&key)).await {
+                Ok(ended) => ended,
+                Err(e) => return err(format!("等待子进程失败: {e}")),
+            };
         let (out, status) = match ended {
             Ended::Done {
                 stdout,

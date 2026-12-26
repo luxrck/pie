@@ -2066,3 +2066,30 @@ def test_fanout_is_the_callers_job(env, tmp_path: Path) -> None:
         dirs.append(Path(d))
     assert [d.name for d in dirs] == ["case-0", "case-1", "case-2"], dirs
     assert all(d.parent.name == "children" for d in dirs), dirs
+
+
+def test_observe_and_hook_domains(env):
+    cfg, llm, tools, server = env
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    facts = []
+    old = []
+    subscriptions = [
+        session.observe("tool/*", facts.append),
+        session.on("*", lambda e: old.append(e.kind)),
+        session.hook("turn/before", lambda e: e.update(input="changed")),
+        session.hook("tool/before", lambda e: e.update(arguments={"command": "echo replaced"})),
+        session.hook("tool/after", lambda e: e.update(text="edited output")),
+    ]
+    session.turn("original")
+    assert server.requests[0]["messages"][-1]["content"] == "changed"
+    assert facts[0]["type"] == "tool/requested"
+    assert facts[1]["type"] == "tool/started"
+    assert facts[1]["arguments"]["command"] == "echo replaced"
+    assert facts[-1]["type"] == "tool/completed"
+    assert facts[-1]["text"] == "edited output"
+    assert "edited output" in server.requests[1]["messages"][-1]["content"]
+    assert all("/" not in k for k in old)
+    for sub in subscriptions:
+        sub.close()
+    with pytest.raises(ValueError):
+        session.observe("unknown/*", facts.append)

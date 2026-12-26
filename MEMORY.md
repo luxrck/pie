@@ -163,7 +163,7 @@
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
-  宿主传输保留、只服务 `exec`，住在 **`src/exec/host.rs`**（与驱动 `driver.py` 一起）。
+  宿主传输保留、只服务 `exec`，住在 **`src/tools/exec/host.rs`**（与驱动 `driver.py` 一起）。
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
@@ -349,7 +349,7 @@
   ⑦ `sleep` 接上（**sync、有界**，取消提前返回）；⚠ async ABI **故意不用**：带 async 函数的接口会
   把 host trait 换成 `HostWithStore` + `&Accessor`（还要 host 实现类型自己 `HasData`），导出调用
   也全变 async；而且「无界等取消」会让 epoch 打不死。理由见 `docs/wasm-extension.md §5.1.1`。
-  ⑧ **`exec` 相关的三块都住 `src/exec/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
+  ⑧ **`exec` 相关的三块都住 `src/tools/exec/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
   顺手删掉 pyplugin 时代的死代码：`Interrupt::Kill`、`CallHandler`/`on_call`、`PyHost::notify`/`label`）；
   `repl` 的驱动落文件 bug 修了（macOS 系统 Python 3.9 的 tokenizer 边界 bug → 补 coding cookie）。
   ⑨ `call-tool` 接上（`Ctx.tools: Option<Arc<ToolInvoker>>` + `Ctx.depth` + `MAX_TOOL_DEPTH=4`）；
@@ -406,10 +406,9 @@
   `host.confirm` 问用户；**问不到就不执行**（没有 UI / Esc / 取消都算「不问就跑」的反面）；
   转发 bash 输出时摘掉它自己的 `header!`、只把 `saved` 指针附在末尾。
   同时演示 `confirm` + `call_tool` 两样 host 能力（`docs/wasm-extension.md §10.1`）。
-  ⏭ 下一步：**RPC 讨论已落盘 `docs/rpc.md`（未实现）**。结论：RPC = 前端通道，不是第二种扩展机制；
-  信封用 JSON-RPC 2.0（别抄 pi 的 `type` 判别）、方法集自造、传输无关（stdio/unix/WS）；
-  架构先做 A′（broker 在 TUI 进程里，~150 行）验证 web/手机，再决定升 A（TUI 改 ~10%，
-  TUI 外 ~900–1250 行）。三条红线见那篇 §2.3。之后才是 bin tool（`--help` / `@schema` / `--schema`）。
+  **Server** 已在 `src/server/` 实现。TUI 仍直调 Rust，Tauri 桌面宿主（`desktop/`）启动
+  `pie server` 子进程，以 stdio JSONL 通信。可选 `web` feature 提供本机 WebSocket，复用 `web/`。
+  领域事件走 `observe`，同步策略走 `hook`，旧 `on` 词表保持兼容。见 `docs/events.md`、`docs/rpc.md`、`docs/gui.md`。
   ⚠ 工具链事实：wasmtime v51 的 `component-model-async` 是**默认 feature**（guest 可 async/await、
   有 `future`/`stream`），wit-bindgen v0.63 有 `Task` 句柄；`stackful` 明确「very incomplete」，别碰。
   OHOS：听说 wasmtime 只能用**解释器模式**（Pulley），未实测；没验之前 `.wasm` 在 `target_env = "ohos"` 上视为不可用。
@@ -453,7 +452,7 @@
 | 扩展（`S` 代理 / 事件订阅 / 动作通道） | `docs/extension.md` |
 | 工具契约（bin / wasm tool） | `docs/tool-contract.md` |
 | wasm 扩展（`Ctx` / WIT / UI / 取消） | `docs/wasm-extension.md` |
-| 对外协议 / 多前端（RPC，未实现） | `docs/rpc.md` |
+| Server / 领域事件 / 桌面和浏览器 | `docs/rpc.md`、`docs/events.md`、`docs/gui.md` |
 | `exec` 工具（长活 IPython / history / 图存盘） | `docs/repl-tool.md`（设计脉络；工具已改名 `exec`） |
 | 会话级状态（`meta["state"]` / `SessionState`） | `docs/session-state.md` |
 | SDK（`Pie` / `Chat`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |

@@ -2132,8 +2132,22 @@ impl App {
         self.last_bang = Some(cmd.clone());
         let tx = self.tx.clone();
         let shells = self.shells.clone();
+        let session = self.session.clone();
         tokio::spawn(async move {
+            use crate::event::Topic;
+            let bus = session.lock().await.bus_handle();
+            let id = bus.id("c");
+            for topic in [Topic::ToolRequested, Topic::ToolStarted] {
+                bus.emit(topic,||serde_json::json!({"origin":"manual","call_id":id,"name":"bash","arguments":{"cmd":cmd}}));
+            }
             let (status, body) = exec_shell(&cmd, &cancel, &shells).await;
+            let outcome = match status {
+                Status::Ok => "success",
+                Status::Cancelled => "cancelled",
+                Status::Timeout => "timeout",
+                _ => "failed",
+            };
+            bus.emit(Topic::ToolCompleted,||serde_json::json!({"origin":"manual","call_id":id,"name":"bash","text":body,"status":outcome}));
             let _ = tx.send(UiEvent::ShellDone(status, body));
         });
     }

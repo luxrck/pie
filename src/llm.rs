@@ -988,6 +988,7 @@ impl Default for RequestOptions<'_> {
 
 #[derive(Clone, Debug)]
 pub struct LlmClient {
+    pub(crate) ui: crate::ui::Port,
     http: reqwest::Client,
     api_key: String,
     base_url: String,
@@ -1086,6 +1087,7 @@ impl LlmClient {
             .map_err(LlmError::Transport)?;
         Ok(Self {
             http,
+            ui: Default::default(),
             api_key: config.api_key.clone(),
             base_url: config.base_url.trim_end_matches('/').to_string(),
             model: config.model.clone(),
@@ -1293,22 +1295,66 @@ impl LlmClient {
         Fut: std::future::Future<Output = Result<T, LlmError>>,
         D: FnMut(u32, &LlmError) -> Retry,
     {
+        use crate::event::Topic;
         let mut attempt = 0u32;
+        struct RetryProgress<'a> {
+            port: &'a crate::ui::Port,
+            what: &'a str,
+            tries: u32,
+            success: Option<bool>,
+        }
+        impl Drop for RetryProgress<'_> {
+            fn drop(&mut self) {
+                if self.tries > 1 {
+                    self.port.bus.emit(Topic::RetryCompleted,||serde_json::json!({
+                        "what":self.what,"attempt":self.tries,"success":self.success.unwrap_or(false),
+                        "cancelled":self.success.is_none()
+                    }));
+                    self.port
+                        .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
+                            key: self.what.into(),
+                            text: None,
+                            retry: None,
+                        }));
+                }
+            }
+        }
+        let mut progress = RetryProgress {
+            port: &self.ui,
+            what,
+            tries: 1,
+            success: None,
+        };
         let result = loop {
+            let tries = progress.tries;
+            if tries > 1 {
+                self.ui.bus.emit(
+                    Topic::RetryStarted,
+                    || serde_json::json!({"what":what,"attempt":tries}),
+                );
+            }
             match op().await {
                 Ok(v) => break Ok(v),
                 Err(e) => match decide(attempt, &e) {
                     Retry::Give => break Err(e),
-                    Retry::Now => {}
+                    Retry::Now => {
+                        progress.tries += 1;
+                        let tries = progress.tries;
+                        self.ui.bus.emit(
+                            Topic::RetryScheduled,
+                            || serde_json::json!({"what":what,"attempt":tries,"delay":0}),
+                        );
+                    }
                     Retry::Backoff => {
                         attempt += 1;
-                        self.sleep_before_retry(attempt, what, &e).await;
+                        progress.tries += 1;
+                        let tries = progress.tries;
+                        self.sleep_before_retry(attempt, tries, what, &e).await;
                     }
                 },
             }
         };
-        // 这串重试结束了（成功或放弃）：让界面把那个进度块撤掉（没重试过就是空操作）
-        crate::ui::progress(what, None);
+        progress.success = Some(result.is_ok());
         result
     }
 
@@ -1537,23 +1583,28 @@ impl LlmClient {
         .await
     }
 
-    async fn sleep_before_retry(&self, attempt: u32, what: &str, e: &LlmError) {
+    async fn sleep_before_retry(&self, attempt: u32, tries: u32, what: &str, e: &LlmError) {
         let delay = retry_delay(self.max_retry_delay, e.retry_after());
         // 退避重试：**结构化**交出去（第几次 / 共几次 / 等多久），TUI 侧把它显示在状态栏
         // 右下角（`Retry 1/5 after 2.1s`，带倒计时），不进消息流。
-        crate::ui::retry(
-            what,
-            crate::ui::Retry {
-                attempt,
-                total: self.max_retries,
-                delay,
-            },
-            format!(
-                "[retry] {what}失败（{}），{delay:.1}s 后第 {attempt}/{} 次重试",
-                e.brief(),
-                self.max_retries
-            ),
+        self.ui.bus.emit(
+            crate::event::Topic::RetryScheduled,
+            || serde_json::json!({"what":what,"attempt":tries,"delay":delay}),
         );
+        self.ui
+            .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
+                key: what.into(),
+                retry: Some(crate::ui::Retry {
+                    attempt,
+                    total: self.max_retries,
+                    delay,
+                }),
+                text: Some(format!(
+                    "[retry] {what}失败（{}），{delay:.1}s 后第 {attempt}/{} 次重试",
+                    e.brief(),
+                    self.max_retries
+                )),
+            }));
         tokio::time::sleep(Duration::from_secs_f64(delay)).await;
     }
 }

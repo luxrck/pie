@@ -10,6 +10,8 @@
 
 pub mod bintool;
 pub mod core;
+/// 会话内持久的 IPython 解释器及子进程传输。
+pub(crate) mod exec;
 pub mod spec;
 pub mod task;
 

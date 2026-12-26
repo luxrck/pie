@@ -219,6 +219,17 @@ pub enum Status {
     },
 }
 
+impl Status {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Timeout { .. } => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// 工具执行的产出：**头区**（`header! { … }` 块）+ 正文 + 产出的图 + 结局。
 ///
 /// 序列化只有 [`ToolOutput::to_text`] 一个出口（头区 → 落盘指针 → 正文），消息层 / 事件层 /
@@ -616,10 +627,18 @@ impl ToolInvoker {
                 "`{name}` 就是当前工具自己：`call-tool` 不许直接自调用（会无限递归）"
             ));
         }
-        let child = ctx.clone().nested();
+        let mut child = ctx.clone().nested();
+        let trace = Invocation::new(&mut child, name, &args, "extension");
+        let mut args = args;
+        if self.registry.get(name).is_some() {
+            self.registry.inject_defaults(name, &mut args);
+            trace.started(&args);
+        }
         // `Err` 也文本化：嵌套调用的失败对 guest 来说就是「一段文本」，
         // 它自己能决定是把这个错误塞进 body 还是直接抛。
-        Ok(match self.registry.dispatch(name, &args, child).await {
+        let result = self.registry.dispatch_prepared(name, args, child).await;
+        trace.finish(&result);
+        Ok(match result {
             Ok(out) => out.to_text(),
             Err(e) => format!("[工具错误] {e}"),
         })
@@ -947,9 +966,69 @@ impl ToolHandle {
     /// 调一次这个工具（与 [`Registry::dispatch`] 同一条路：参数默认值先注入，
     /// 结果照旧带截断 / 落盘 / 头区）。
     pub async fn call(&self, args: Value) -> ToolResult {
+        let mut ctx = self.ctx.clone();
+        let trace = Invocation::new(&mut ctx, &self.name, &args, "sdk");
         let mut args = args;
         inject_arg_defaults(&self.name, &self.defaults, &self.parameters, &mut args);
-        super::registry::catch_tool_panic(&self.name, &self.call, args, self.ctx.clone()).await
+        trace.started(&args);
+        let result = super::registry::catch_tool_panic(&self.name, &self.call, args, ctx).await;
+        trace.finish(&result);
+        result
+    }
+}
+
+// 显式句柄和 guest 嵌套调用不重入模型策略钩子。
+struct Invocation<'a> {
+    bus: crate::event::WeakBus,
+    origin: &'static str,
+    name: &'a str,
+    id: String,
+    parent: Option<String>,
+}
+impl<'a> Invocation<'a> {
+    fn new(ctx: &mut Ctx, name: &'a str, args: &Value, origin: &'static str) -> Self {
+        let bus = ctx.state.ui.bus.clone();
+        let parent = (!ctx.call_id.is_empty()).then(|| ctx.call_id.clone());
+        if let Some(b) = bus.get() {
+            ctx.call_id = b.id("c")
+        }
+        let trace = Self {
+            bus,
+            origin,
+            name,
+            id: ctx.call_id.clone(),
+            parent,
+        };
+        trace.emit(
+            crate::event::Topic::ToolRequested,
+            || serde_json::json!({"arguments":args.to_string()}),
+        );
+        trace
+    }
+    fn emit(&self, topic: crate::event::Topic, fields: impl FnOnce() -> Value) {
+        self.bus.emit(topic, || {
+            let mut v = fields();
+            v["call_id"] = serde_json::json!(self.id);
+            v["parent_call_id"] = serde_json::json!(self.parent);
+            v["origin"] = serde_json::json!(self.origin);
+            v["name"] = serde_json::json!(self.name);
+            v
+        });
+    }
+    fn started(&self, args: &Value) {
+        self.emit(crate::event::Topic::ToolStarted, || {
+            let mut public = args.clone();
+            if let Some(obj) = public.as_object_mut() {
+                obj.retain(|k, _| !k.starts_with('_'));
+            }
+            serde_json::json!({"arguments":public})
+        })
+    }
+    fn finish(&self, out: &ToolResult) {
+        self.emit(crate::event::Topic::ToolCompleted, || match out {
+            Ok(r) => serde_json::json!({"text":r.body.content,"status":r.status.label()}),
+            Err(e) => serde_json::json!({"text":e.to_string(),"status":"failed"}),
+        })
     }
 }
 

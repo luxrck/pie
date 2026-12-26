@@ -484,6 +484,8 @@ type Listener = (
 
 #[derive(Default)]
 struct BusInner {
+    observers: CallbackList<Observer>,
+    hooks: CallbackList<Check>,
     next_id: AtomicU64,
     /// 监听者表（派发时先快照再调，见 [`EventBus::dispatch`]）。
     listeners: RwLock<Vec<Listener>>,
@@ -541,6 +543,20 @@ impl Subscription {
                 .position(|(id, _, _)| *id == self.id)
                 .map(|i| listeners.remove(i))
         };
+        if removed.is_none() {
+            fn remove<F: ?Sized>(list: &CallbackList<F>, id: u64) {
+                let removed = {
+                    let mut listeners = list.write_ok();
+                    listeners
+                        .iter()
+                        .position(|l| l.0 == id)
+                        .map(|i| listeners.remove(i))
+                };
+                drop(removed);
+            }
+            remove(&bus.observers, self.id);
+            remove(&bus.hooks, self.id);
+        }
         drop(removed);
     }
 }
@@ -653,6 +669,248 @@ impl EventBus {
     /// 当前监听者数量（测试 / 诊断）。
     pub fn listener_count(&self) -> usize {
         self.inner.listeners.read_ok().len()
+    }
+}
+
+// ---------------------------------------------------------------- 按域订阅的只读事件
+
+// 旧 Event::NAMES 是 SDK 和 WIT v1 的契约，不向它追加别名。
+// 新接口的订阅、序列化和协议都用同一份名字。
+macro_rules! topics {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+        pub enum Topic { $(#[serde(rename=$name)] $variant),+ }
+        impl Topic {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub fn name(self) -> &'static str { match self { $(Self::$variant => $name),+ } }
+        }
+    }
+}
+topics! {
+    Opened => "session/opened", Closed => "session/closed", Renamed => "session/renamed",
+    Forked => "session/forked", Saved => "session/saved",
+    TurnStarted => "turn/started", TurnCompleted => "turn/completed",
+    StepStarted => "step/started", StepCompleted => "step/completed",
+    MessageStarted => "message/started", MessageDelta => "message/delta", MessageCompleted => "message/completed",
+    ReasoningStarted => "reasoning/started", ReasoningDelta => "reasoning/delta", ReasoningCompleted => "reasoning/completed",
+    ToolRequested => "tool/requested", ToolStarted => "tool/started", ToolDelta => "tool/delta", ToolCompleted => "tool/completed",
+    ModelChanged => "model/changed", ThinkingChanged => "thinking/changed", CwdChanged => "cwd/changed",
+    Compacted => "context/compacted", Cleared => "context/cleared", HistoryChanged => "history/changed",
+    UsageUpdated => "usage/updated",
+    RetryScheduled => "retry/scheduled", RetryStarted => "retry/started", RetryCompleted => "retry/completed",
+    TaskQueued => "task/queued", TaskStarted => "task/started", TaskChanged => "task/changed", TaskCompleted => "task/completed",
+    InboxReceived => "inbox/received", InboxConsumed => "inbox/consumed",
+}
+impl Topic {
+    pub fn matches(self, filter: &str) -> bool {
+        filter == "*"
+            || filter == self.name()
+            || filter
+                .strip_suffix("/*")
+                .is_some_and(|d| self.name().split_once('/').unwrap().0 == d)
+    }
+    pub fn valid(filter: &str) -> bool {
+        Self::ALL.iter().any(|t| t.matches(filter))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Fact {
+    #[serde(rename = "type")]
+    pub topic: Topic,
+    #[serde(flatten)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Completed,
+    Cancelled,
+    Failed,
+    MaxStepsReached,
+}
+
+/// Hook 只交出可变字段，身份、结局等不会被写回。工具参数沿用原始 JSON 字符串。
+#[derive(Debug, Serialize)]
+#[serde(tag = "type")]
+pub enum Hook<'a> {
+    #[serde(rename = "turn/before")]
+    Turn { input: &'a mut String },
+    #[serde(rename = "tool/before")]
+    Tool {
+        call_id: &'a str,
+        name: &'a mut String,
+        arguments: &'a mut String,
+    },
+    #[serde(rename = "tool/after")]
+    Output {
+        call_id: &'a str,
+        name: &'a str,
+        text: &'a mut String,
+    },
+}
+impl Hook<'_> {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Turn { .. } => "turn/before",
+            Self::Tool { .. } => "tool/before",
+            Self::Output { .. } => "tool/after",
+        }
+    }
+    pub fn apply(&mut self, value: &serde_json::Value) {
+        let field = |key: &str| value.get(key).and_then(|v| v.as_str());
+        match self {
+            Self::Turn { input } => {
+                if let Some(s) = field("input") {
+                    **input = s.to_owned();
+                }
+            }
+            Self::Output { text, .. } => {
+                if let Some(s) = field("text") {
+                    **text = s.to_owned();
+                }
+            }
+            Self::Tool {
+                name, arguments, ..
+            } => {
+                if let Some(s) = field("name").filter(|s| !s.is_empty()) {
+                    **name = s.to_owned();
+                }
+                if let Some(v) = value.get("arguments") {
+                    **arguments = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        v => v.to_string(),
+                    };
+                }
+            }
+        }
+    }
+}
+
+type Check = dyn Fn(&mut Hook<'_>) -> Result<(), String> + Send + Sync;
+type Observer = dyn Fn(&Fact) + Send + Sync;
+type CallbackList<F> = RwLock<Vec<(u64, String, Arc<F>)>>;
+
+#[derive(Default, Clone, Debug)]
+pub(crate) struct WeakBus(Weak<BusInner>);
+impl WeakBus {
+    pub(crate) fn get(&self) -> Option<EventBus> {
+        self.0.upgrade().map(|inner| EventBus { inner })
+    }
+    pub(crate) fn emit(&self, topic: Topic, data: impl FnOnce() -> serde_json::Value) {
+        if let Some(bus) = self.get() {
+            bus.emit(topic, data)
+        }
+    }
+}
+
+impl EventBus {
+    pub(crate) fn weak(&self) -> WeakBus {
+        WeakBus(Arc::downgrade(&self.inner))
+    }
+    pub(crate) fn id(&self, prefix: &str) -> String {
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        format!("{prefix}{}", SERIAL.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn register<F: ?Sized>(&self, list: &CallbackList<F>, name: &str, f: Arc<F>) -> Subscription {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        list.write_ok().push((id, name.into(), f));
+        Subscription {
+            bus: Arc::downgrade(&self.inner),
+            id,
+            owns: true,
+        }
+    }
+
+    pub fn observe(
+        &self,
+        name: &str,
+        f: impl Fn(&Fact) + Send + Sync + 'static,
+    ) -> Result<Subscription, String> {
+        if !Topic::valid(name) {
+            return Err(format!("未知事件 {name}"));
+        }
+        Ok(self.register(&self.inner.observers, name, Arc::new(f)))
+    }
+    pub fn hook(
+        &self,
+        name: &str,
+        f: impl Fn(&mut Hook<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<Subscription, String> {
+        match name {
+            // 复用旧有序链，避免两个改写阶段相互覆盖。
+            "tool/before" => Ok(self.on("tool_call", move |event| {
+                if let Event::Turn(TurnEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }) = event
+                {
+                    f(&mut Hook::Tool {
+                        call_id: id,
+                        name,
+                        arguments,
+                    })?;
+                }
+                Ok(())
+            })),
+            "turn/before" | "tool/after" => Ok(self.register(&self.inner.hooks, name, Arc::new(f))),
+            _ => Err(format!("未知 Hook {name}")),
+        }
+    }
+
+    pub(crate) fn check(&self, mut hook: Hook<'_>) -> Result<(), String> {
+        let callbacks: Vec<_> = self
+            .inner
+            .hooks
+            .read_ok()
+            .iter()
+            .filter(|(_, name, _)| name == hook.name())
+            .map(|(_, _, f)| f.clone())
+            .collect();
+        let mut reasons = Vec::new();
+        for f in callbacks {
+            let saved = serde_json::to_value(&hook).expect("hook");
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut hook))) {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) if matches!(hook, Hook::Turn { .. }) => reasons.push(reason),
+                _ => {
+                    hook.apply(&saved);
+                    crate::notice::warn(format!("{} 回调失败，已撤销其改动", hook.name()));
+                }
+            }
+        }
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(reasons.join("；"))
+        }
+    }
+
+    /// 延迟构造数据。没有订阅的进程不序列化消息和工具输出。
+    pub(crate) fn emit(&self, topic: Topic, data: impl FnOnce() -> serde_json::Value) {
+        let targets: Vec<_> = self
+            .inner
+            .observers
+            .read_ok()
+            .iter()
+            .filter(|(_, name, _)| topic.matches(name))
+            .map(|(_, _, f)| f.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let fact = Fact {
+            topic,
+            data: data(),
+        };
+        for f in targets {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&fact))).is_err() {
+                crate::notice::warn(format!("{} 观察者 panic，已跳过", topic.name()));
+            }
+        }
     }
 }
 

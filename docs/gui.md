@@ -1,0 +1,305 @@
+# Pie 桌面与浏览器
+
+```text
+桌面窗口 → Tauri → 子进程 stdio ─┐
+浏览器   → 本机 WebSocket ───────┴→ pie server → Session
+内置 TUI ──────────────────────── 直接调用 Rust ──→ Session
+```
+
+[前端](../web/index.html) 使用原生 HTML、CSS 和 JavaScript，无需 Node 构建。
+[桌面宿主](../desktop/src/main.rs) 只管理窗口和子进程，页面通过 Tauri Channel 收取事件。模型配置、工具、
+历史和租约均由 [Server](rpc.md) 管理。常规 `cargo build` 不构建 Tauri，也不开网络监听。
+
+## 桌面启动
+
+在仓库根运行，按目标平台准备好 Tauri 2 的系统依赖。
+
+```sh
+cargo build
+cargo run --manifest-path desktop/Cargo.toml
+```
+
+可设 `PIE_BIN` 指向已构建的 pie 绝对路径。否则优先找桌面程序旁边的 pie，
+调试构建还会查找仓库的 `target/debug/pie`，最后通过 PATH 查找。
+桌面发行时需要一并提供 pie。当前仓库提供源码构建入口，未包含签名安装包。
+使用 WASM 扩展时先用 `cargo build --features wasm` 构建服务端。
+
+## 浏览器启动
+
+```sh
+cargo run --features web -- server --listen 127.0.0.1:0
+```
+
+打开终端打印的本机链接。需要 WASM 时用 `--features web,wasm`。浏览器资源在编译时嵌入，
+修改前端后重新构建。浏览器和桌面各自拥有会话，切换客户端前先关闭原会话。
+
+## 使用与验证
+
+- 左侧新建、搜索、恢复和切换会话。输入后按 Enter 发送，Shift+Enter 换行。停止按钮或 Esc 取消当前回合。
+- 工具卡片可展开。生成期间可看思考和工具输出。完整消息结算后用成品替换草稿。
+- 底部选择模型、思考深度和工作目录。右上角管理子任务、扩展面板、保存、重命名、派生、压缩和归档。
+- 扩展提问会显示来源和所属会话。问题按到达顺序展示，关闭或取消后撤销。
+- `cargo test --all-features --test cli_server` 用回环模拟端点和隔离目录验证真实二进制。
+  如需覆盖 WASM 弹窗，先构建 [safe_bash](../examples/wasm-safe-bash)，再用环境变量
+  `PIE_WASM_SAFE_BASH` 指定组件路径。该测试用 `echo rm` 触发示例的词匹配。
+
+## 历史方案存档
+
+以下 §0–§11 保留早期 **Tauri 进程内持有 Session** 的讨论，便于查阅终端与桌面的行为差异。
+其中关于跳过 RPC、全局改造 `ask`、构建入口和工期的结论仅适用于旧方案。当前实施顺序见 [事件设计 §8](events.md#8-文件布局与实施顺序)。
+
+<details>
+<summary>展开旧版 Tauri 进程内方案</summary>
+
+## 0. 一句话
+
+**Tauri 比「浏览器 + 协议」省一层（传输 + 安全 + 守护进程），但最贵的两层（无头控制器 + 前端）
+一个也少不了。** 收敛点：**接口已经存在**（`ui::Msg` 那份数据契约，现有 TUI / CLI 两个实现），
+要做的不是引进 trait，而是把 `ask` 的回执从 `Msg` 里拆出去，并补上方向相反的「前端 → 库」契约。
+
+成本：**1–1.5 周**到能日常用（不含打包分发）；对齐 TUI 细节再一周。
+
+---
+
+## 1. 为什么 Tauri，不是 Electron
+
+| | Tauri | Electron |
+| --- | --- | --- |
+| 后端 | **pie 自己那个进程**（`Session` 直接进程内用） | 要么**走 sidecar**（＝把省掉的协议层加回来），要么重写 |
+| 运行时 | 系统 webview（WKWebView / WebView2 / WebKitGTK） | 带 node（包体 150 MB+） |
+| 唯一优势 | — | webview 版本统一（固定 Chromium） |
+
+Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只能重新引入一层进程间协议。放弃。
+
+---
+
+## 2. 相比「浏览器 + 协议」方案，Tauri 省掉了什么
+
+| web / RPC 方案要做的 | Tauri 下 |
+| --- | --- |
+| HTTP + WS 服务端（新引 axum / tungstenite） | **不需要**，Tauri 自带 IPC |
+| 绑定 localhost + token + 远程访问策略 | **不需要**（没有端口） |
+| daemon 化 / `docs/rpc.md §5` 的 A vs A′ 之争 | **不需要**，`Session` 进程内 |
+| 跨进程状态回执、缓存一致性 | **不需要**，读同一份内存 |
+
+`docs/rpc.md` 最纠结的三节（§5 会话归谁、§7 安全、§4 传输无关）在桌面 GUI 这条路**整节作废**。
+
+---
+
+## 3. 工作量分解
+
+| 层 | 量 | 说明 |
+| --- | --- | --- |
+| **无头控制器**（Rust） | 600–1200 行（MVP）/ 1500+（对齐 TUI） | **主要成本**，Tauri 一行都不帮 |
+| **命令集 + 事件通道**（Rust） | 200–400 行 | `#[tauri::command]` + `Channel`/`emit` |
+| **前端**（web 技术） | 800–1500 行（MVP）/ ~3000（对齐） | markdown / ANSI→HTML / 高亮都有现成库 |
+| 打包分发 | +1–3 天 | `cargo tauri build` + macOS 签名/notarize + Linux 依赖说明 |
+
+控制器为什么这么贵：`src/tui/app.rs` **总计 8604 行、非测试约 3980 行、267 个方法**，其中渲染
+（`render*`，`app.rs:3337`→`3582`）只占 ~250 行，其余全是状态机——回合怎么起、`TurnEvent` 怎么应用到
+消息流、`Snapshot` 怎么刷、**15 条 `/` 命令**（`src/tui/commands.rs:21`）、子 agent 与 tab
+（`tabs.rs` / `agents.rs`）、`@` 文件索引、模型与思考档、ask 弹窗。**抽出来或照写一份精简版，
+两条路都得走一遍。**
+
+---
+
+## 4. 「和 Rust 紧密嵌合」要打三折
+
+1. **JS ↔ Rust 仍是一条 JSON 序列化边界**。`content_delta` 是**每 token 一条**，Tauri 的 channel
+   也是序列化 + webview postMessage，照样痛 → **增量合并必须在 Rust 侧做**（每 ~50 ms 一批）。
+   这与 `docs/rpc.md §4` 的 `coalesceMs` 是同一件事，别因为「进程内」就省掉。
+2. **别把渲染搬回 Rust**。`tui-markdown → ratatui Text` 是终端约束的产物；GUI 侧该让 JS 做
+   markdown / 高亮，「贴 Rust」在这层收益是负的。
+3. 真正的好处只有一条但很值：**类型与状态同源**——命令集错了编译器报、事件名复用
+   `TurnEvent::name()`（`src/event.rs:82`）、`Ask` / `Answer` 直接序列化，不用手写两份。
+
+---
+
+## 5. Tauri 特有的坑（按会先撞上的顺序）
+
+1. **运行时冲突（第一小时就撞）**：`main()` 现在是 `let rt = Runtime::new(); rt.block_on(run(cli))`
+   （`src/main.rs:213-214`），而 Tauri 自己跑 tokio。在 Tauri 的异步命令里再 `block_on` 一个新
+   runtime 会 panic（*cannot start a runtime from within a runtime*）。解法：GUI 分支**别建自己的
+   runtime**，反过来把我们的 handle 注入 Tauri（`tauri::async_runtime::set(rt.handle().clone())`），
+   `main` 线程上只 `Builder::run`（macOS 要求主线程跑事件循环）。
+2. **`ui::ask` 是阻塞的**：`std::sync::mpsc::recv_timeout`（`src/ui.rs:277`），从 `src/wasm.rs:486`
+   的阻塞线程上调。GUI 里**不能落在 tokio worker 上**（默认 4–8 个，几个弹窗就占满）→ 专用线程或
+   `spawn_blocking`。
+3. **`!!cmd` 的「让出终端」不存在**：`App::run` 里 `pending_foreground` / `suspend_terminal`
+   （`src/tui/app.rs:583`、`:590`）在 GUI 没有对应物 → GUI 下 `!` / `!!` 改成**捕获输出 + 面板流式**。
+   这是一处真实的行为分叉，要提前定。
+4. **`ui::install` 是进程级单例**（`OnceLock`，`src/ui.rs:225`）：一个进程只装一个前端出口。单窗口
+   没问题；多窗口共享一条会话要先把 sink 改成扇出（~50 行 + `Msg` 全量 `Clone`）。
+5. **依赖与 feature 门控**：仓库现在**零系统 C 依赖**（`docs/build.md:13` 专门强调）、**没有
+   `build.rs`**。Tauri 要新增 `build.rs` + `tauri.conf.json` + `frontendDist`，且 `ui` feature
+   **不能默认开**（否则所有 CLI 用户背编译时间与体积）、**绝不能进 Python 绑定**（照 `tui` 的
+   `default-features = false` 隔离，`src/lib.rs:108,112`）。`Cargo.toml:24`
+   `required-features = ["cli", "tui"]` 要改，否则 `--features ui` 建不出 bin。
+6. **前端资产可以零构建**：`dist/` 放原生 HTML+JS，`withGlobalTauri` 拿
+   `window.__TAURI__.core.invoke`，**不需要 node/npm**。上 Svelte/React 才要工具链。这个决定
+   最好在 M0 就定。
+7. **OHOS 直接不可用**：Tauri 不支持。`ui` feature 在 `target_env = "ohos"` 要像 `wasm` 那样显式
+   挡掉（`docs/build.md:24` 那条 TUI 路继续保留）。
+8. **GUI 没有 `render_to_string` 那样的快照测试**：TUI 有 `app.rs:3582` 的 buffer 快照兜底，
+   webview 不可测 → **前端逻辑尽量拆纯函数**，否则只能手工验收。
+9. **Tauri 2 的 capabilities / ACL** 与插件（文件对话框、剪贴板都要换掉现在的 `arboard`）——
+   具体行为**未实测**，M0 开空窗口那一步验证。
+
+---
+
+## 6. 接口抽象：`ui::` **已经**是接口（而且是数据，不是 trait）
+
+```rust
+type Sink = Box<dyn Fn(Msg) + Send>;                    // src/ui.rs:223
+pub fn install(sink: impl Fn(Msg) + Send + 'static) -> Guard;   // src/ui.rs:237
+pub enum Msg { Tab, Status, Ask, Notice }               // src/ui.rs:184（四个子域）
+```
+
+`sink` 是 `Fn(Msg)` 的 trait object（动态分发已经有了），`Msg` 是**数据契约**。装 sink 的地方
+现在就有**两个产品前端**：
+
+| 实现 | 位置 | 说明 |
+| --- | --- | --- |
+| TUI | `src/tui/app.rs:544` | 闭包把 `Msg` 转成 `UiEvent` 塞主循环 |
+| CLI（无界面） | `src/main.rs:240` | 只认 `Notice`，往 stderr 打 `\r\x1b[K` |
+
+**CLI 那个就是「另一个实现」，它证明了这条接口形状够用**（~60 行闭包，库一行没改）。
+GUI 要做的只是第三个同形状的闭包：`Fn(Msg)` → 序列化 → webview。
+
+⚠ 别混层：guest 扩展看到的那层是 **WIT**（`wit/pie-v1.wit:82-126`，`tab-open/tab-push/status/
+notify/select/confirm/input` 已是同步强类型契约）。GUI 只动 `ui::` 这层，WIT 一个字不改。
+
+### 6.1 为什么**不该**改成 `trait Frontend`
+
+1. trait 是语言内、同进程的；GUI 的边界在 JS 那边，trait 过不去，最后还是要序列化成数据。
+2. trait 是**静态形状**：加一个 UI 能力 = 改 trait + 改 N 个 impl，**没有一处会因漏改而报错**
+   ——正是 `docs/rpc.md §2.1` 记的 pyplugin 死法之二。
+3. TUI 的「实现」本质上就是一个闭包（`app.rs:544` 只做一个 `tx.send`），trait 只是多套一层。
+
+**判据：跨边界的东西只能是数据。** 要的是可序列化、可广播、能写 golden JSON 测的契约 → `Msg` 这类
+数据，不是 `trait`。
+
+---
+
+## 7. `ask` 是唯一的破口
+
+四个分支里三个是 fire-and-forget（`Tab` / `Status` / `Notice`）。`Ask` 是唯一的**同步反向等**，
+于是把一条回执通道塞进了 `Msg`：
+
+```rust
+Ask { ask: Ask, reply: Sender<Answer> },   // src/ui.rs:184
+```
+
+| 后果 | 证据 |
+| --- | --- |
+| **`Msg` 不可 `Clone` / 不可 `Serialize`** | `src/ui.rs:183` 注释明写「没有 `Clone`/`PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**」 |
+| **不能广播、不能多前端** | `install` 是覆盖式单槽（`OnceLock`，`src/ui.rs:225`） |
+| **把「前端必须能同步回答」写进契约** | `ask()` 用 `mpsc::recv_timeout(100ms)` 分片阻塞（`src/ui.rs:277`、`ASK_SLICE` `:268`）——这是**调用方**（wasm 宿主线程，`src/wasm.rs:486`）的性质 |
+
+第三条最要命：一旦抽成 `trait Frontend { fn ask(&self, …) -> Answer }`，就等于**强迫所有实现同步
+阻塞**，而 webview 天生事件驱动。
+
+### 7.1 正确的抽象：把回执挪出 `Msg`
+
+```rust
+// 下行（库 → 前端）：可 Clone + Serialize 了
+enum Msg {
+    Tab { key: String, op: TabOp },
+    Status { key: String, text: Option<String> },
+    Notice(Notice),
+    Ask { id: AskId, ask: Ask },        // ← 只带 id
+}
+
+// 上行（前端 → 库）：对称的新入口
+pub fn answer(id: AskId, ans: Answer);
+```
+
+`ask()` 内部改成 `HashMap<AskId, Sender<Answer>>`（现在那个 tx 随 `Msg` 走）。**约 100–150 行**。
+
+为什么是正确抽象而不只是语法修补：**`ask` 的回答在方向上属于「前端 → 库」**，寄居在「库 → 前端」
+的 `Msg` 里是方向归错了。
+
+改完的效果：
+- `Msg` 全部可 `Clone + Serialize`（`Ask` / `AskKind` / `Choice` / `Notice` 已经都是
+  `derive(Clone, PartialEq)`，只有那条 `Sender` 卡着）。
+- **TUI 的实现只需改一行**（从 `Msg` 读 `id`）；**CLI 那个实现一行不改**（本来不看 `Ask`）。
+- **GUI 的实现形状自然浮现**：`Fn(Msg)` → webview（Tauri channel）；`answer` 从
+  `#[tauri::command]` 进来。
+
+⚠ **重构时别把有界等待改成无界**：`ask()` 那 100 ms 分片 + 查 `cancel` 是给 wasm epoch 用的
+（配合 `Ctx::awaiting_user` 旗标，见 `src/ui.rs:275` 的注释）——无界阻塞会让 epoch 心跳白白烧掉
+工具的预算。
+
+---
+
+## 8. 真正缺的抽象在**另一个方向**
+
+`ui::` 管「**库 → 前端**」。GUI 还需要「**前端 → 库**」（用户能做的事）：
+
+- 这一层**目前没有接口**：TUI 是直接 `Arc<Mutex<Session>>` + `app.rs` 里 15 条 `/` 命令的私有方法。
+- 但形状已经有了：`Actions`（`src/action.rs`）就是 `submit(method, args) -> Value`，还分
+  **立即档 / 排队档**（`IMMEDIATE` / `QUEUED`）——因为要 `&mut Session` 的方法只能在 apply point
+  执行。这正是现成的样板。
+
+所以整套抽象是**两份方向相反的数据契约**：
+
+| 方向 | 契约 | 现状 |
+| --- | --- | --- |
+| 库 → 前端 | `ui::Msg`（4 分支） | **已有**，只需把 ask 回执拆出去（§7.1） |
+| 前端 → 库 | `Request`（prompt / cancel / set_model / switch_session / compact …） | **缺**；`Actions` 是一半样板 |
+
+`ask` 的回答在方向上属于第二份——这从另一角度印证了「它不该待在 `Msg` 里」。
+
+已有的可用接缝（GUI 的 `Request` 直接投影这几样，不另造 API）：
+
+| 接口 | 位置 |
+| --- | --- |
+| `Session::on(name, f)` 事件订阅 | `src/session.rs:1419` |
+| `Session::cancel_handle()` 回合中也能停 | `src/session.rs:1455` |
+| `Session::bus_handle()` 拿不到 `&Session` 时订阅 | `src/session.rs:1462` |
+| `Session::aturn(..)` 跑回合（要 `&mut Session`） | `src/session.rs:1513` |
+| `Pie` / `Chat`（进程内 SDK） | `src/pie.rs` |
+
+---
+
+## 9. 明确**不要**抽象的两样
+
+1. **不要抽象「渲染」**。TUI 是 ratatui 逐帧重绘 + `pane::layout` 自己折行（`pane.rs`，2124 行）；
+   GUI 是 DOM diff。**两者之间没有可共享的渲染抽象**，可共享的只有数据契约。
+   （`docs/rpc.md §6` 说的「渲染零改动」只对**TUI 自己**成立，对 GUI 不成立。）
+2. **不要把等待策略塞进契约**。`ask` 的分片间隔、超时、取消语义是**调用方**的事，不是前端的事；
+   前端只负责「显示一问、收集一答」。
+
+---
+
+## 10. 落地顺序
+
+| 步 | 内容 | 量 |
+| --- | --- | --- |
+| **M0**（半天） | `--bundle tui\|ui` + `ui` feature + 空窗口 + 一条 `invoke("ping")` 通；同时验证 runtime 注入与 ACL | ~150 行 |
+| **M1**（2–3 天） | 控制器最小面 + `prompt`/`cancel` + 事件流（增量合并）+ 消息流 UI | ~600 Rust + ~400 JS |
+| **M2**（2–3 天） | 工具卡片、markdown、模型/思考档、会话列表/切换、ask 弹窗 | ~400 + ~600 |
+| **M3**（1 周） | 对齐 TUI：`/` 命令面板、`@` 补全、图片粘贴、tab / 子 agent、任务面板、`!` 面板化 | ~800 + ~1500 |
+| **M4** | 打包分发：`cargo tauri build`、macOS 签名/notarize、Linux webkit2gtk 说明 | 工程活，非功能 |
+
+**前置项（可先做，对 TUI / CLI 零行为变化）**：§7.1 拆 `ask` 回执（~100–150 行，单独一个提交）。
+
+CLI 侧的改动点（M0 全部落在这几处）：
+
+- `src/main.rs:33` `struct Cli` —— 加 `--bundle <tui|ui>`（`ValueEnum`，缺省 `tui`）
+- `src/main.rs:221` `is_tui(cli)` —— 判据同时决定「要不要往 stderr 画」（`:240` `init_progress_sink`）
+  与 `interactive`（`:528`）；`ui` 形态也要一并纳进来
+- `src/main.rs:603` `pie::run_tui(...)` —— 前面加一层分发
+- `Cargo.toml:24` + `src/lib.rs:108,112` —— 新 `ui` feature 的隔离
+
+---
+
+## 11. 待定
+
+1. **前端技术选型**：零构建原生 JS（最快、不引 node）vs Svelte/React（长期体验好，要 node）
+   ——决定 `dist/` 的组织方式，越早定越好。
+2. **功能终点**：轻量控制台（M1–M2 就收）vs 复刻 TUI 的 tab / 子 agent / 任务面板（M3 那周）。
+3. **多窗口 / 多会话**：一窗口一条会话（`Arc<Mutex<Session>>`，最简单）vs 多窗口共享或并发多条
+   （要动 `ui::install` 单例 + tab 那套模型）。
+
+</details>

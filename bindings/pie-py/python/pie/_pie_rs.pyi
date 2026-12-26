@@ -469,6 +469,8 @@ class Session:
     def stop(self) -> bool:
         """旧名（= `cancel()`）。"""
 
+    def observe(self, kind: str, callback: Callable[[dict[str, object]], object]) -> Subscription: ...
+    def hook(self, kind: str, callback: Callable[[dict[str, object]], str | None]) -> Subscription: ...
     def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
         """**跨回合订阅**本会话的事件：`callback(event: Event)`。
 
@@ -775,6 +777,8 @@ class Pie:
         """是否把记忆拼进 system prompt（= Rust `Pie::memory`）：False = `memory.md` / `MEMORY.md`
         那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。提示词在建会话 / 重建时才重拼。"""
 
+    def observe(self, kind: str, callback: Callable[[dict[str, object]], object]) -> Subscription: ...
+    def hook(self, kind: str, callback: Callable[[dict[str, object]], str | None]) -> Subscription: ...
     def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
         """订阅当前会话事件。尚无会话时抛出 PieError。调用返回句柄的 close() 退订。
 

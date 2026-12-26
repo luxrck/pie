@@ -401,6 +401,26 @@ impl PySession {
         self.cancel()
     }
 
+    fn observe(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+        let sub = self
+            .bus
+            .observe(kind, crate::event::observer(callback))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(crate::session::PySubscription {
+            inner: std::sync::Mutex::new(Some(sub)),
+        })
+    }
+
+    fn hook(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+        let sub = self
+            .bus
+            .hook(kind, crate::event::hook(callback))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(crate::session::PySubscription {
+            inner: std::sync::Mutex::new(Some(sub)),
+        })
+    }
+
     /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 [`crate::event::PyEvent`]。
     ///
     /// `kind` = **事件名**（清单见 `pie.event_names()`，别在这里手抄），`"*"` = 全部。

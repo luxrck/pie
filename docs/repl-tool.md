@@ -8,7 +8,7 @@
 >
 > ⚠ **部分内容已过时**（本文保留作为决策脉络，不再逐句维护）。现在的事实以代码为准：
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
- > - **传输层在 `src/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
+ > - **传输层在 `src/tools/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
 >   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
 > - 会话级状态槽现在住 **`src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
 

@@ -1,0 +1,13 @@
+[package]
+name = "pie-desktop"
+edition = "2024"
+version = "2.0.0"
+publish = false
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json = "1"

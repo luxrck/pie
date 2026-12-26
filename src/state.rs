@@ -30,6 +30,7 @@ use crate::sync::LockExt;
 /// 会话级状态：**工具/插件状态**（内联，热路径）+ 类型化槽（懒建：读快照 / `exec` 宿主）。
 #[derive(Default)]
 pub struct SessionState {
+    pub(crate) ui: crate::ui::Port,
     /// 工具 / 插件的裸 JSON（键 = 工具名 / 插件名）；每次工具调用都要取，所以不做成槽。
     tools: ToolStates,
     /// 按类型懒建的槽：现在两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`
@@ -38,6 +39,12 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn with_ui(ui: crate::ui::Port) -> Self {
+        Self {
+            ui,
+            ..Self::default()
+        }
+    }
     /// 取本会话里类型 `T` 的共享状态；没有就用 `init` 建一个（**仅第一次**）。
     pub fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
         let mut slots = self.slots.lock_ok();
@@ -47,6 +54,16 @@ impl SessionState {
             .downcast_ref::<Arc<T>>()
             .expect("会话状态槽的类型不一致")
             .clone()
+    }
+
+    #[cfg(feature = "wasm")]
+    pub(crate) fn detach_extensions(&self) {
+        // StoreData 持有 Ctx.state，Session 释放时打断这个环，在槽锁外析构。
+        let extensions = self
+            .slots
+            .lock_ok()
+            .remove(&TypeId::of::<crate::wasm::WasmExtensions>());
+        drop(extensions);
     }
 
     /// 工具 / 插件的裸 JSON：形状由工具自己定，Rust 只存取（借用，不再经 `Arc`）。

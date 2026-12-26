@@ -150,6 +150,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// 启动 JSON-RPC 服务，默认走 stdio
+    Server {
+        /// 仅本机 Web UI 和 WebSocket（需要 web feature）
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+    },
     /// 生成默认配置文件与全局记忆（已存在则原样保留）
     ///
     /// 落点跟配置层级同一条优先级：有 workspace（或 cwd 有 `.pie`）就写**作用域根**
@@ -209,7 +215,11 @@ fn main() {
     init_tracing(&cli);
     // CLI **自己**装叙事的出口（进度 / 流式 / 重试）：库只把 `Notice` 递出来，画是前端的事。
     // TUI 形态下由 TUI 自己装（它要画进 alternate screen），所以这里跳过 —— 判据同 `init_tracing`。
-    let _progress_sink = init_progress_sink(&cli);
+    let _progress_sink = if matches!(cli.command, Some(Cmd::Server { .. })) {
+        None
+    } else {
+        init_progress_sink(&cli)
+    };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = rt.block_on(run(cli));
     std::process::exit(code);
@@ -378,6 +388,40 @@ fn next_resident_input(current: &mut String, got: Option<String>) {
     }
 }
 
+fn build_registry(config: &config::Config, cli: &Cli) -> Registry {
+    // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
+    //
+    // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
+    //
+    // 插件系统（Python 长活宿主 / shell 脚本）已于 2026-12 退役，换 bin tool 与 wasm 扩展
+    // （`docs/tool-contract.md` / `docs/wasm-extension.md`）。目录是**混装**的：一个 artifact
+    // 是工具还是扩展由它自己导出的 facet 决定（`crate::extensions`）。bin 工具的执行器还没接，
+    // 扫描时会明确告警「可执行但没接」而不是静默忽略。
+    //
+    // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
+    // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
+    let registry = Registry::new(config.tool_defaults());
+    // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
+    let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
+    // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
+    let spec = effective_spec(cli.tools.as_deref(), config);
+    // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
+    // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
+    if cli.tools.is_none()
+        && let Some(tokens) = config.tools.spec.as_deref()
+    {
+        let unknown = pie::tools::unknown_spec_tokens(tokens, &registry);
+        if !unknown.is_empty() {
+            pie::notice::warn(format!(
+                "配置里的 `[tools] spec` 有认不出的名字：{}（按 shell 子命令白名单处理；\
+                 拼错了就改掉，只想用默认那几件就写 `core`）",
+                unknown.join(", ")
+            ));
+        }
+    }
+    tools_from_spec(spec.as_deref(), registry)
+}
+
 async fn run(cli: Cli) -> i32 {
     // `--cwd` 已移除（2026-11-30）：cwd 就是进程 cwd（`$PWD`），由 shell 的 `cd` 决定；
     // 「在别的目录干活」拆成两件事 —— 项目根用 `-w`，数据根用 `PIE_HOME` / `-c`。
@@ -455,6 +499,18 @@ async fn run(cli: Cli) -> i32 {
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),
+            Cmd::Server { listen } => {
+                let registry = build_registry(&config, &cli);
+                match pie::server::run(config, registry, cli.max_steps, !cli.no_stream, *listen)
+                    .await
+                {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                }
+            }
             Cmd::Files { action } => files_main(&config, action).await,
             Cmd::Sessions { limit, all, json } => sessions_main(
                 &config.storage,
@@ -493,38 +549,7 @@ async fn run(cli: Cli) -> i32 {
             return 1;
         }
     };
-    // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
-    //
-    // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
-    //
-    // 插件系统（Python 长活宿主 / shell 脚本）已于 2026-12 退役，换 bin tool 与 wasm 扩展
-    // （`docs/tool-contract.md` / `docs/wasm-extension.md`）。目录是**混装**的：一个 artifact
-    // 是工具还是扩展由它自己导出的 facet 决定（`crate::extensions`）。bin 工具的执行器还没接，
-    // 扫描时会明确告警「可执行但没接」而不是静默忽略。
-    //
-    // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
-    // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
-    let registry = Registry::new(config.tool_defaults());
-    // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
-    let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
-    // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
-    let spec = effective_spec(cli.tools.as_deref(), &config);
-    // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
-    // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
-    if cli.tools.is_none()
-        && let Some(tokens) = config.tools.spec.as_deref()
-    {
-        let unknown = pie::tools::unknown_spec_tokens(tokens, &registry);
-        if !unknown.is_empty() {
-            pie::notice::warn(format!(
-                "配置里的 `[tools] spec` 有认不出的名字：{}（按 shell 子命令白名单处理；\
-                 拼错了就改掉，只想用默认那几件就写 `core`）",
-                unknown.join(", ")
-            ));
-        }
-    }
-    let registry = tools_from_spec(spec.as_deref(), registry);
-
+    let registry = build_registry(&config, &cli);
     let interactive = is_tui(&cli);
     if task.trim().is_empty() && !interactive && !session_mode {
         // 非 TTY 且没给任务：一行到 stderr + 退出码 2，别污染 stdout 管道

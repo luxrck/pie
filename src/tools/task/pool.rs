@@ -78,6 +78,7 @@ pub(crate) struct Handle {
 /// 本会话手上的 task（`SessionState` 槽：会话级，跨回合活着）。
 #[derive(Default)]
 pub(crate) struct Tasks {
+    pub(crate) bus: crate::event::WeakBus,
     pub(crate) map: Mutex<BTreeMap<String, Handle>>,
     /// 入队序号（`pump` 按它 FIFO；不用 id 字典序 —— `task-10` < `task-9`）。
     pub(crate) order: AtomicU64,
@@ -88,6 +89,18 @@ pub(crate) struct Tasks {
 }
 
 impl Tasks {
+    pub(crate) fn report(&self, id: &str, state: &str) {
+        use crate::event::Topic;
+        let topic = match state {
+            "queued" => Topic::TaskQueued,
+            "started" => Topic::TaskStarted,
+            "idle" | "running" => Topic::TaskChanged,
+            _ => Topic::TaskCompleted,
+        };
+        self.bus
+            .emit(topic, || serde_json::json!({"task_id":id,"state":state}));
+    }
+
     pub(crate) fn next_order(&self) -> u64 {
         self.order.fetch_add(1, Ordering::Relaxed)
     }
@@ -198,6 +211,8 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
         if reused {
             message.push_str("\n（同名 = 同一个 agent：接着它原来的历史跑）");
         }
+        drop(schedule);
+        tasks.report(&name, "started");
         return Ok(message);
     }
     // 满了 → 排队。**不建目录、不花钱**：写进账本会留下半个 runtime 记录，列表就开始骗人。
@@ -223,6 +238,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
         );
     }
     drop(schedule);
+    tasks.report(&id, "queued");
     // 排完**再 pump 一次**：`busy()` 与插入之间可能刚好有人跑完（那一轮 pump 还没看到我），
     // 不补这一下，这条会一直坐着等下一个事件。
     pump(tasks, children);
@@ -258,8 +274,8 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
 
 /// 有空槽就按**入队顺序**起下一条。三个地方调：一条跑完（watcher）、`cancel` 完、`spawn` 之后。
 pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
-    let _schedule = tasks.schedule.lock_ok();
     loop {
+        let schedule = tasks.schedule.lock_ok();
         if tasks.busy() >= tasks.max(None) {
             return;
         }
@@ -282,6 +298,12 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
                 *h.state.lock_ok() = State::Failed { reason: e };
                 *h.ended.lock_ok() = Some(Instant::now());
             }
+            drop(map);
+            drop(schedule);
+            tasks.report(&id, "failed");
+        } else {
+            drop(schedule);
+            tasks.report(&id, "started");
         }
     }
 }

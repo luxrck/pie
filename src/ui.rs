@@ -20,7 +20,8 @@ use crate::sync::LockExt;
 // ================================================================ 一、结构化消息
 
 /// 扩展 tab 里一行的**样式档**（跨 wasm 边界仍是 `u8`，进来时转成这个 enum）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TabStyle {
     /// 正文（无装饰）。
     #[default]
@@ -52,14 +53,16 @@ impl TryFrom<u8> for TabStyle {
 }
 
 /// 扩展 tab 的一行：**原样**显示（不解析 markdown）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct TabLine {
     pub text: String,
     pub style: TabStyle,
 }
 
 /// 一个可选项（`select` 的一行；`confirm` 的两个按钮是它现造的）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct Choice {
     /// 回给调用方的标识（不是下标：调用方不用跟数组对齐，将来做模糊过滤也不会错位）。
     pub value: String,
@@ -81,6 +84,7 @@ pub enum Answer {
 /// 一次「问用户」：**公共部分**（谁问、问什么话、灰色详情）+ [`AskKind`]。
 ///
 /// 不掺任何 wasm 概念：将来 RPC 前端拿到的也是这一份。回执通道在 [`Msg::Ask`] 那侧。
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Ask {
     /// 谁在问（扩展名）：显示在标题上，让用户知道是哪个东西在弹窗。
     pub from: String,
@@ -94,7 +98,8 @@ pub struct Ask {
 }
 
 /// 「问什么」的三档。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AskKind {
     /// 从若干选项里挑一个。
     Select { options: Vec<Choice> },
@@ -194,7 +199,8 @@ pub enum Msg {
 }
 
 /// 对扩展 tab 的**一个动作**（`key` 在 [`Msg::Tab`] 那层，不在这里重复）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TabOp {
     /// 打开（或只更新 label，内容等 [`TabOp::Push`]）。
     Open { label: String },
@@ -220,6 +226,50 @@ pub fn status_key(owner: &str, id: &str) -> String {
     format!("{owner}:{id}")
 }
 
+/// 会话显式持有，克隆传到 LLM、WASM 和后台读线程。未安装时沿用 CLI/TUI 出口。
+type Receiver = dyn Fn(Msg) + Send + Sync;
+#[derive(Clone, Default)]
+pub(crate) struct Port {
+    sink: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<Receiver>>>>,
+    pub(crate) bus: crate::event::WeakBus,
+}
+impl std::fmt::Debug for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Port")
+    }
+}
+impl Port {
+    pub(crate) fn new(bus: &crate::event::EventBus) -> Self {
+        Self {
+            bus: bus.weak(),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn install(&self, f: impl Fn(Msg) + Send + Sync + 'static) {
+        use crate::sync::WriteExt;
+        *self.sink.write_ok() = Some(std::sync::Arc::new(f));
+    }
+    pub(crate) fn send(&self, msg: Msg) -> bool {
+        use crate::sync::ReadExt;
+        let receiver = self.sink.read_ok().clone();
+        if let Some(f) = receiver {
+            f(msg);
+            true
+        } else {
+            send(msg)
+        }
+    }
+    pub(crate) fn stream(&self, key: &str, chunk: String) {
+        self.bus.emit(
+            crate::event::Topic::ToolDelta,
+            || serde_json::json!({"call_id":key,"delta":chunk}),
+        );
+        self.send(Msg::Notice(Notice::Stream {
+            key: key.into(),
+            chunk,
+        }));
+    }
+}
 type Sink = Box<dyn Fn(Msg) + Send>;
 
 fn slot() -> &'static Mutex<Option<Sink>> {
@@ -275,8 +325,16 @@ const ASK_SLICE: Duration = Duration::from_millis(100);
 /// ⚠ 调用方在等之前要把「我在等用户」的旗标立起来（`Ctx::awaiting_user`）—— epoch 的
 /// deadline 回调靠它判断「这段等待不该计入硬超时」。见 `src/wasm.rs`。
 pub fn ask(req: Ask, cancel: Option<&crate::cancel::Cancel>) -> Result<String, AskError> {
+    ask_on(&Port::default(), req, cancel)
+}
+
+pub(crate) fn ask_on(
+    port: &Port,
+    req: Ask,
+    cancel: Option<&crate::cancel::Cancel>,
+) -> Result<String, AskError> {
     let (tx, rx) = std::sync::mpsc::channel::<Answer>();
-    if !send(Msg::Ask {
+    if !port.send(Msg::Ask {
         ask: req,
         reply: tx,
     }) {
@@ -343,7 +401,8 @@ pub enum Notice {
 }
 
 /// 一次退避重试的结构化信息（TUI 拼成 `Retry 1/5 after 2.1s`）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub struct Retry {
     /// 这是第几次重试（1 起）
     pub attempt: u32,

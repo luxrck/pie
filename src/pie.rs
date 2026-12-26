@@ -954,6 +954,16 @@ impl Pie {
         let plan = self.fork_plan(how, key)?;
         let mut inner = self.child_inner(&plan);
         let session = Self::build_child(&inner, &plan)?;
+        if let Some(bus) = self.with_session(|s| s.bus_handle()) {
+            bus.emit(
+                crate::event::Topic::Forked,
+                || serde_json::json!({"child_id":key}),
+            );
+        }
+        session.bus_handle().emit(
+            crate::event::Topic::Opened,
+            || serde_json::json!({"mode":"fork"}),
+        );
         inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
         let (halt, upstream) = inner.fork_halt();
         inner.halt = halt;
@@ -1156,6 +1166,28 @@ impl Pie {
         let handle = owning.keep_alive();
         self.inner.subs.lock_ok().push(owning);
         Ok(handle)
+    }
+
+    pub fn observe(
+        &self,
+        name: &str,
+        f: impl Fn(&crate::event::Fact) + Send + Sync + 'static,
+    ) -> Result<crate::event::Subscription> {
+        self.with_session(|s| s.observe(name, f))
+            .ok_or(Error::NoConv)?
+            .map_err(Error::Args)
+    }
+    pub fn hook(
+        &self,
+        name: &str,
+        f: impl Fn(&mut crate::event::Hook<'_>) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<crate::event::Subscription> {
+        self.with_session(|s| s.hook(name, f))
+            .ok_or(Error::NoConv)?
+            .map_err(Error::Args)
     }
 }
 

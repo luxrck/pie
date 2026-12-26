@@ -57,6 +57,7 @@ fn help_lists_the_subcommands_and_the_main_flags() {
         "setup",
         "files",
         "sessions",
+        "  server ",
         "-r, --resume",
         "-s, --session",
         "-V, --version",

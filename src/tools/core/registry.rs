@@ -188,14 +188,17 @@ impl Registry {
     /// 工具实现炸掉不该把整个 `aturn` / TUI 回合带走 —— 那会让历史里缺一条配对的 tool 消息，
     /// 模型下一次请求直接 400。
     pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> ToolResult {
+        let mut args = args.clone();
+        self.inject_defaults(name, &mut args);
+        self.dispatch_prepared(name, args, ctx).await
+    }
+
+    /// 观察者看到的已补齐参数直接移交工具，避免重复注入。
+    pub(crate) async fn dispatch_prepared(&self, name: &str, args: Value, ctx: Ctx) -> ToolResult {
         let Some(plugin) = self.tools.iter().find(|p| p.name.as_str() == name) else {
             let names: Vec<&str> = self.tools.iter().map(|p| p.name.as_str()).collect();
             return err(format!("未知工具: {name}（可用: {}）", names.join(", ")));
         };
-        let mut args = args.clone();
-        if let Some(values) = self.defaults.get(name) {
-            inject_arg_defaults(name, values, &plugin.parameters, &mut args);
-        }
         catch_tool_panic(name, &plugin.call, args, ctx.named(name)).await
     }
 }
@@ -332,7 +335,7 @@ pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
         "read" => reg.with_tool::<Read>("read"),
         "edit" => reg.with_tool::<Edit>("edit"),
         "writ" => reg.with_tool::<Writ>("writ"),
-        "exec" => reg.with_tool::<crate::exec::Exec>("exec"),
+        "exec" => reg.with_tool::<crate::tools::exec::Exec>("exec"),
         _ => reg.with_tool::<Bash>("bash"),
     }
 }

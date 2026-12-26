@@ -1,0 +1,95 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Mutex, mpsc},
+};
+use tauri::{Manager, State, ipc::Channel};
+
+#[derive(Default)]
+struct Server(Mutex<Option<mpsc::SyncSender<String>>>);
+
+fn executable() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("PIE_BIN") {
+        return Ok(path.into());
+    }
+    let name = format!("pie{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(&name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    if cfg!(debug_assertions) {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/debug")
+            .join(&name);
+        if dev.is_file() {
+            return Ok(dev);
+        }
+    }
+    Ok(name.into())
+}
+
+#[tauri::command]
+fn connect(server: State<'_, Server>, events: Channel<Value>) -> Result<(), String> {
+    let mut slot = server.0.lock().map_err(|e| e.to_string())?;
+    // A webview reload gets a fresh channel and closes the previous child's stdin.
+    slot.take();
+    let mut child = Command::new(executable()?)
+        .arg("server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动 pie server，请检查 PIE_BIN。{e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel::<String>(128);
+    *slot = Some(tx);
+    std::thread::spawn(move || {
+        for line in rx {
+            if writeln!(input, "{line}").is_err() {
+                break;
+            }
+        }
+        // EOF asks the server to cancel work, save and release leases.
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if let Ok(msg) = serde_json::from_str(&line) {
+                let _ = events.send(msg);
+            }
+        }
+        let _ = child.wait();
+        let _ = events.send(json!({"method":"server/disconnected"}));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn send(server: State<'_, Server>, message: Value) -> Result<(), String> {
+    server
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("尚未连接")?
+        .try_send(message.to_string())
+        .map_err(|e| e.to_string())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(Server::default())
+        .invoke_handler(tauri::generate_handler![connect, send])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                window.state::<Server>().0.lock().unwrap().take();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("启动 Pie");
+}

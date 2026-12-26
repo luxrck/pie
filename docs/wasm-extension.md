@@ -1,6 +1,6 @@
 # pie：wasm 扩展（设计稿）
 
-> **状态**：设计已定（**未实现**）。本文定的是「扩展 = 一个 `.wasm` 组件」，以及它跟 pie 核心之间的
+> **状态**：`wasm` feature 可用。按域观察和三个 Hook 的现行接口见 [事件与 Hook](events.md)。本文定的是「扩展 = 一个 `.wasm` 组件」，以及它跟 pie 核心之间的
 > `Ctx` / Registry / WIT 面。落地后取代 `docs/extension.md` 里的 pyplugin 那套（`S` 代理、json 行协议、
 > 长活 Python 宿主）。
 > 工具契约（`--help` / `--schema` / `@schema` / argv / 输出帧）见 **`docs/tool-contract.md`**，
@@ -576,7 +576,7 @@ on-key: func(key: key) -> bool;        // true = 消费掉（输入框收不到�
 
 1. **停止/退出通道永不经过 guest**：`ctrl+c` / `ctrl+d` / `esc` 在 `hotkey_input()` 里就被挡掉
    （`tui/app.rs`）。pi 里扩展**能**吞掉 `ctrl+c`（它走 keybinding 层，在 input listener 之后）——
-   那是因为它假设还有 RPC/JSON 客户端这条第二通道；pie 的唯一前端就是 TUI。
+   pie 的 TUI 独立持有会话，其他客户端无法接管它的停止键。
 2. **只喂「可能是快捷键」的**：带 `ctrl`/`alt` 的组合、`F1..F12`。普通打字、方向键、退格都不喂
    —— 按键是高频路径（人手快时 20 次/秒），每个字符过一次 wasm 就是可感的输入延迟。
 
@@ -786,8 +786,7 @@ cp target/wasm32-wasip2/release/wasm_safe_bash.wasm ~/.pie/extensions/safe_bash.
 
 ## 12. 待实测 / 待定
 
-> 多 UI 前端（web / 手机）要不要一条**对外协议**（RPC）？结论与代价都在 **`docs/rpc.md`**
-> （只到讨论，未实现；三条红线：RPC 是前端通道、不是第二种扩展机制）。
+> [Server](rpc.md) 负责前端通信，扩展注册与改写只在进程内执行。
 
 1. **`wasmtime` 在 `aarch64-unknown-linux-ohos` 上能不能跑**（内嵌需要 JIT 可执行内存或退 `pulley`；
    `target_env = "ohos"` 没人验过）。退路：OHOS 版不带 `wasm` feature（只有 bin 工具）。

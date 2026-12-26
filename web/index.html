@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pie</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <span class="mark"></span>Pie<button id="collapse" class="icon" aria-label="收起侧栏">
+          ⇤
+        </button>
+      </div>
+      <button id="new"><span>＋</span>新建会话<kbd>⌘ N</kbd></button>
+      <input id="filter" type="search" placeholder="搜索会话" aria-label="搜索会话" />
+      <div class="eyebrow">
+        会话记录<button id="refresh" class="icon" aria-label="刷新">↻</button>
+      </div>
+      <nav id="sessions"></nav>
+      <footer><i></i><span id="connection">正在连接</span><span id="transport"></span></footer>
+    </aside>
+    <main>
+      <header>
+        <button class="icon" id="expand" aria-label="展开侧栏">⇥</button>
+        <strong id="title">新会话</strong>
+        <span id="usage"></span>
+        <button id="tasks">任务</button>
+        <button id="extras">面板</button>
+        <button id="settings" title="会话设置" aria-label="会话设置">•••</button>
+      </header>
+      <section id="scroll">
+        <div id="welcome">
+          <span class="mark"></span>
+          <h1>从哪里开始？</h1>
+          <p>在当前工作目录里，和 Pie 一起读代码、改项目。</p>
+          <div class="suggestions">
+            <button>介绍这个项目的结构</button><button>检查未提交的改动</button
+            ><button>分析测试覆盖情况</button>
+          </div>
+        </div>
+        <div id="feed"></div>
+        <div id="live"></div>
+      </section>
+      <div class="dock">
+        <div id="activity" role="status"></div>
+        <form id="composer">
+          <textarea
+            id="input"
+            placeholder="描述你想完成的任务…"
+            rows="2"
+            aria-label="发送消息"
+            required
+          ></textarea>
+          <div class="controls">
+            <button type="button" id="model">默认模型</button>
+            <select id="thinking" aria-label="思考深度"></select>
+            <button type="button" id="retry">重试</button>
+            <button id="send" aria-label="发送" disabled>↑</button>
+          </div>
+        </form>
+        <div class="meta"><button id="cwd">工作目录</button><span id="status"></span></div>
+      </div>
+    </main>
+    <dialog id="panel">
+      <div class="heading">
+        <h2></h2>
+        <button class="icon" aria-label="关闭">×</button>
+      </div>
+      <div id="details"></div>
+    </dialog>
+    <dialog id="question">
+      <form id="reply">
+        <small></small>
+        <h2></h2>
+        <p></p>
+        <div id="choices"></div>
+        <button type="button" id="dismiss">跳过</button>
+      </form>
+    </dialog>
+    <output id="toast" role="alert" hidden></output>
+  </body>
+</html>

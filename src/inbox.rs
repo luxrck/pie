@@ -135,6 +135,7 @@ struct Inner {
 /// 会话的收件箱（`Clone` 是**共享**语义：内部是 `Arc`）。
 #[derive(Clone)]
 pub struct Inbox {
+    pub(crate) bus: crate::event::WeakBus,
     inner: Arc<Inner>,
 }
 
@@ -415,6 +416,7 @@ pub(crate) fn normalize(dir: &std::path::Path) -> std::path::PathBuf {
 impl Inbox {
     pub fn new(max: usize) -> Self {
         Self {
+            bus: Default::default(),
             inner: Arc::new(Inner {
                 queue: Mutex::new(VecDeque::new()),
                 notify: tokio::sync::Notify::new(),
@@ -455,14 +457,21 @@ impl Inbox {
         };
         // 锁外唤醒：`notify_waiters` 只叫醒"此刻已在等"的人，正是我们要的语义
         //（没人等就什么都不做；等的人醒来会自己再查一次队列）。
+        self.bus.emit(
+            crate::event::Topic::InboxReceived,
+            || serde_json::json!({"id":id,"source":"memory"}),
+        );
         self.inner.notify.notify_waiters();
         Ok(id)
     }
 
     /// 回合边界一次性取走（FIFO 顺序）。
     pub fn drain(&self) -> Vec<InboxMsg> {
-        let mut queue = self.lock();
-        queue.drain(..).collect()
+        let batch: Vec<_> = self.lock().drain(..).collect();
+        for msg in &batch {
+            self.consumed(msg)
+        }
+        batch
     }
 
     /// 取走一条（FIFO，**消费**）。
@@ -470,7 +479,16 @@ impl Inbox {
     /// 给"成员自己等活、拿到后当作这一轮的提问"的常驻循环用（[`Pie::recv`]）；
     /// 会话内部那条路走 [`Inbox::drain`]（一次性取空、转成历史消息）。
     pub fn take(&self) -> Option<InboxMsg> {
-        self.lock().pop_front()
+        let msg = self.lock().pop_front()?;
+        self.consumed(&msg);
+        Some(msg)
+    }
+
+    fn consumed(&self, msg: &InboxMsg) {
+        self.bus.emit(
+            crate::event::Topic::InboxConsumed,
+            || serde_json::json!({"id":msg.id,"source":"memory","from":msg.from}),
+        );
     }
 
     /// 是不是同一个收件箱（`send` 给自己要拒）。

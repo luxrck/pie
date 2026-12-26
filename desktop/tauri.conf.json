@@ -1,0 +1,12 @@
+{
+  "productName": "Pie",
+  "version": "2.0.0",
+  "identifier": "dev.pie.desktop",
+  "build": { "frontendDist": "../web" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{"title":"Pie","width":1120,"height":760,"minWidth":720,"minHeight":480}],
+    "security": {"csp":"default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'"}
+  },
+  "bundle": {"active": true}
+}

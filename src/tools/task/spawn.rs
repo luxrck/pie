@@ -326,6 +326,9 @@ pub(crate) fn launch(
     // （watcher 先把它设成 Done）会被调用方的“Running”盖回去。
     *state.lock_ok() = State::Running;
 
+    let watch_id = id.to_string();
+    let watch_dir = dir.to_path_buf();
+    let resident = spec.mode == "resident";
     let state_for_watch = Arc::clone(&state);
     let ended_for_watch = Arc::clone(&ended);
     let tasks_for_watch = Arc::clone(tasks);
@@ -338,7 +341,19 @@ pub(crate) fn launch(
                 tokio::join!(drain(stdout, &mut out), drain(stderr, &mut err));
             };
             tokio::pin!(pipes);
+            let activity = async {
+                let mut idle = false;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let next = idle_marker(&watch_dir);
+                    if next != idle {
+                        idle = next;
+                        tasks_for_watch.report(&watch_id, if idle { "idle" } else { "running" });
+                    }
+                }
+            };
             tokio::select! {
+                _=activity,if resident=>unreachable!(),
                 _ = &mut pipes => child.wait().await,
                 status = child.wait() => {
                     // 孙进程可能还持有写端。保留已读结果，不能让已退出的任务一直占槽。
@@ -375,11 +390,12 @@ pub(crate) fn launch(
                 },
             };
         } // ← 状态锁先放开再 pump（锁序是 map → state，别的路径也这么拿）
+        let label = state_for_watch.lock_ok().label();
+        tasks_for_watch.report(&watch_id, label);
         // 空出一个槽位 → 按队列顺序起下一条
         pump(&tasks_for_watch, &children_for_watch);
     });
 
-    let _ = id;
     Ok(pid)
 }
 

@@ -287,6 +287,8 @@ pub struct Session {
     model_info_resolved: bool,
     /// 事件出口（订阅 / 广播）。**私有**：对外只经 [`Session::on`] 订阅（内部 `aturn` 自己 emit）。
     bus: EventBus,
+    draft: Option<(String, usize)>,
+    resumed: bool,
     /// 当前回合的取消信号。**私有**：对外只经 [`Session::cancel`]（就地取消）与
     /// [`Session::cancel_handle`]（回合外先留个句柄）。`aturn` 开头会 `reset()`。
     cancel: Cancel,
@@ -311,9 +313,15 @@ impl Drop for Session {
         if !self.persist.durable && self.path.exists() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+        self.bus.emit(
+            Topic::Closed,
+            || json!({"session_id":config::name_of(&self.path)}),
+        );
         self.bus.send(Event::Session(SessionEvent::Close {
             id: config::name_of(&self.path),
         }));
+        #[cfg(feature = "wasm")]
+        self.state.detach_extensions();
     }
 }
 
@@ -333,6 +341,98 @@ struct StepResult {
 struct ThoughtClock {
     started: Option<std::time::Instant>,
     ms: Option<u64>,
+}
+
+use crate::event::{Fact, Hook, Topic, TurnStatus};
+
+struct Progress {
+    id: String,
+    steps: usize,
+    status: TurnStatus,
+    step: Option<std::time::Instant>,
+}
+impl Progress {
+    fn finish_step(&mut self, bus: &EventBus) {
+        if let Some(start) = self.step.take() {
+            bus.emit(Topic::StepCompleted,||json!({"turn_id":self.id,"step":self.steps,"status":self.status,"elapsed_ms":start.elapsed().as_millis()}));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Draft {
+    id: Option<String>,
+    thought: Option<std::time::Instant>,
+    attempt: usize,
+}
+impl Draft {
+    fn end_thought(&mut self, bus: &EventBus) {
+        if let Some(start) = self.thought.take() {
+            bus.emit(Topic::ReasoningCompleted,||json!({"message_id":self.id,"attempt":self.attempt,"elapsed_ms":start.elapsed().as_millis()}));
+        }
+    }
+    fn discard(&mut self, bus: &EventBus, status: &str) {
+        self.end_thought(bus);
+        if let Some(id) = self.id.take() {
+            bus.emit(
+                Topic::MessageCompleted,
+                || json!({"message_id":id,"attempt":self.attempt,"status":status,"message":null}),
+            );
+        }
+    }
+    fn start(&mut self, bus: &EventBus) -> String {
+        let attempt = self.attempt;
+        self.id
+            .get_or_insert_with(|| {
+                let id = bus.id("m");
+                bus.emit(
+                    Topic::MessageStarted,
+                    || json!({"message_id":id,"attempt":attempt,"role":"assistant"}),
+                );
+                id
+            })
+            .clone()
+    }
+    fn delta(&mut self, bus: &EventBus, reasoning: bool, text: &str) {
+        let attempt = self.attempt;
+        let id = self.start(bus);
+        if reasoning {
+            if self.thought.is_none() {
+                self.thought = Some(std::time::Instant::now());
+                bus.emit(
+                    Topic::ReasoningStarted,
+                    || json!({"message_id":id,"attempt":attempt}),
+                );
+            }
+        } else {
+            self.end_thought(bus);
+        }
+        bus.emit(
+            if reasoning {
+                Topic::ReasoningDelta
+            } else {
+                Topic::MessageDelta
+            },
+            || json!({"message_id":id,"attempt":attempt,"delta":text}),
+        );
+    }
+}
+
+/// UI 只取可展示字段，不转发 system、隐藏注入和附件的原始数据。
+pub(crate) fn visible_message(m: &Message) -> Option<Value> {
+    if m.hidden || m.synthetic || m.role == "system" {
+        return None;
+    }
+    let text = m.content_text();
+    let text = if m.role == "tool" {
+        crate::header::strip_headers(&text)
+    } else {
+        &text
+    };
+    Some(
+        json!({"role":m.role,"text":text,"call_id":m.tool_call_id,"tool_calls":m.tool_calls,
+        "status":m.effective_status(),"model":m.model,"thought_ms":m.thought_ms,"source":m.source}),
+    )
 }
 
 impl ThoughtClock {
@@ -528,6 +628,10 @@ impl Session {
         self.llm.set_max_output_limit(None);
         if previous != name {
             self.log_llm_change();
+            self.bus.emit(
+                Topic::ModelChanged,
+                || json!({"previous":previous,"current":name}),
+            );
             self.bus.send(Event::Session(SessionEvent::ModelChanged {
                 previous,
                 current: name.to_string(),
@@ -549,6 +653,10 @@ impl Session {
             .map(str::to_string);
         self.llm.set_reasoning_effort(now.as_deref());
         if previous != now {
+            self.bus.emit(
+                Topic::ThinkingChanged,
+                || json!({"previous":previous,"current":now}),
+            );
             self.log_llm_change();
         }
     }
@@ -676,6 +784,7 @@ impl Session {
         registry: Registry,
     ) -> Result<Self, String> {
         let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
+        session.resumed = true;
         session.load_legacy_meta(dir);
         // 消息来源：**v3 走 entry 流**（`session.jsonl`）；老会话（`messages.jsonl`）兜底读，
         // 下一次 `save` 就会把真相层重建成 entry 流。
@@ -1040,12 +1149,19 @@ impl Session {
     /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
     pub fn set_cwd(&mut self, dir: &Path) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let previous = self.effective_cwd();
         let changed = self.config.cwd.as_deref() != Some(dir.as_path());
         self.config.cwd = Some(dir.clone());
         if !self.system.prompt.is_verbatim() {
             self.sync_system(SystemSync::Full);
         }
         if changed {
+            if previous != dir {
+                self.bus.emit(
+                    Topic::CwdChanged,
+                    || json!({"previous":previous,"current":dir}),
+                );
+            }
             self.bus
                 .send(Event::Session(SessionEvent::CwdChanged { to: dir }));
         }
@@ -1078,9 +1194,16 @@ impl Session {
     /// 会跟其他并行用例抢 cwd）。
     fn adopt_cwd(&mut self, dir: &Path) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let previous = self.effective_cwd();
         let changed = self.config.cwd.as_deref() != Some(dir.as_path());
         self.config.cwd = Some(dir.clone());
         if changed {
+            if previous != dir {
+                self.bus.emit(
+                    Topic::CwdChanged,
+                    || json!({"previous":previous,"current":dir}),
+                );
+            }
             self.bus
                 .send(Event::Session(SessionEvent::CwdChanged { to: dir }));
         }
@@ -1178,12 +1301,30 @@ impl Session {
     }
 
     /// 还没有标题时，用这句话的第一行命名（自动命名也留痕，`-r` 的列表里名字才不会漂）。
+    pub fn rename(&mut self, title: &str) -> Result<(), String> {
+        let title = first_line(title).ok_or("标题不能为空")?;
+        if self.title.as_ref() == Some(&title) {
+            return Ok(());
+        }
+        self.title = Some(title.clone());
+        self.record(crate::entry::Entry::Title {
+            base: crate::entry::Base::new("", None),
+            title: title.clone(),
+            auto: false,
+        });
+        self.bus
+            .emit(Topic::Renamed, || json!({"title":title,"auto":false}));
+        Ok(())
+    }
+
     fn take_title(&mut self, text: &str) {
         if self.title.is_some() {
             return;
         }
         self.title = first_line(text);
         if let Some(t) = self.title.clone() {
+            self.bus
+                .emit(Topic::Renamed, || json!({"title":t,"auto":true}));
             self.record(crate::entry::Entry::Title {
                 base: crate::entry::Base::new("", None),
                 title: t,
@@ -1367,6 +1508,10 @@ impl Session {
         // 不该当模型的话回传。用户失败后**不重试、直接发新消息**时靠这条把它带走。
         let dropped = self.drop_error_turns();
         if patched + dropped > 0 {
+            self.bus.emit(
+                Topic::HistoryChanged,
+                || json!({"reason":"sanitize","dropped":dropped,"patched":patched}),
+            );
             crate::notice::debug(format!(
                 "历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
                 patched + dropped
@@ -1402,9 +1547,41 @@ impl Session {
         let event = TurnEvent::Message {
             message: message.clone(),
         };
+        let draft = if message.role == "assistant" {
+            self.draft.take()
+        } else {
+            None
+        };
         self.messages.push(message);
         self.ids.push(id);
+        let message = self.messages.last().unwrap();
+        let id = self.ids.last().unwrap();
+        if !message.hidden && !message.synthetic && message.role != "system" {
+            self.bus.emit(Topic::MessageCompleted,||{
+                let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
+                json!({"message_id":message_id,"attempt":attempt,"entry_id":id,"status":"completed","message":visible_message(message)})
+            });
+        }
         self.bus.send(Event::Turn(event));
+    }
+
+    /// 订阅只读事件。支持精确路径、域通配和 *。凭据 drop 时退订。
+    pub fn observe(
+        &self,
+        name: &str,
+        f: impl Fn(&Fact) + Send + Sync + 'static,
+    ) -> Result<Subscription, String> {
+        self.bus.observe(name, f)
+    }
+    pub fn hook(
+        &self,
+        name: &str,
+        f: impl Fn(&mut Hook<'_>) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<Subscription, String> {
+        self.bus.hook(name, f)
+    }
+    pub fn install_ui(&self, f: impl Fn(crate::ui::Msg) + Send + Sync + 'static) {
+        self.state.ui.install(f)
     }
 
     /// 订阅本会话的事件（`name`：`"*"` = 全部，其余 = 只要这一类，见 [`Event::name`]）。
@@ -1432,6 +1609,16 @@ impl Session {
     /// 不会污染下一回合。
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// 有上报的请求累计值。旧历史缺上报时不推算、不填零。
+    pub(crate) fn reported_total(&self) -> Option<i64> {
+        let mut totals = self.journal.entries.iter().filter_map(|entry| match entry {
+            crate::entry::Entry::Message { message, .. } => message.usage.as_ref()?.total_tokens,
+            _ => None,
+        });
+        let first = totals.next()?;
+        Some(totals.fold(first, i64::saturating_add))
     }
 
     /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `tool_specs` / `dispatch` 读它）。
@@ -1573,8 +1760,29 @@ impl Session {
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
         let started = std::time::Instant::now();
-        // 首次查询模型能力也属于本回合，必须在任何 await 之前清掉上一轮的取消信号。
+        // turn/before 也能等待用户，不能继承上一轮的取消标志。
         self.cancel.reset();
+        let mut text;
+        let input = match input {
+            TurnInput::User(t) => {
+                text = t.to_owned();
+                self.bus
+                    .check(Hook::Turn { input: &mut text })
+                    .map_err(LlmError::Protocol)?;
+                TurnInput::User(&text)
+            }
+            other => other,
+        };
+        let mut progress = Progress {
+            id: self.bus.id("t"),
+            steps: 0,
+            status: TurnStatus::Completed,
+            step: None,
+        };
+        self.bus.emit(
+            Topic::TurnStarted,
+            || json!({"turn_id":progress.id,"retry":matches!(input,TurnInput::Retry)}),
+        );
         // 当前模型的能力信息（窗口 / 输出上限 / 思考档位）：一次会话解析一次，
         // 放在 TurnStart 之前 —— 压缩水位与 `max_tokens` 都要用它。
         self.resolve_model_info().await;
@@ -1584,8 +1792,18 @@ impl Session {
             input: input.event_input(),
         }));
         let result = self
-            .aturn_inner(input, max_steps, parallel_tools, request_options)
+            .aturn_inner(
+                input,
+                max_steps,
+                parallel_tools,
+                request_options,
+                &mut progress,
+            )
             .await;
+        if result.is_err() {
+            progress.status = TurnStatus::Failed
+        }
+        progress.finish_step(&self.bus);
         // 回合收尾：把本轮新增的工具状态（exec 代码块 / 画布图 / 插件 state）写进日志。
         // 成功失败都做 —— 工具跑过就有状态，不能因为这一轮报错就丢。
         self.flush_custom_state();
@@ -1595,9 +1813,15 @@ impl Session {
         };
         bus.send(Event::Session(SessionEvent::TurnDone {
             answer,
-            error,
+            error: error.clone(),
             elapsed_ms: started.elapsed().as_millis() as u64,
         }));
+        bus.emit(Topic::TurnCompleted, || {
+            json!({
+                "turn_id":progress.id,"status":progress.status,"steps":progress.steps,
+                "error":error,"elapsed_ms":started.elapsed().as_millis()
+            })
+        });
         result
     }
 
@@ -1609,6 +1833,7 @@ impl Session {
         max_steps: Option<usize>,
         parallel_tools: Option<bool>,
         request_options: RequestOptions<'_>,
+        progress: &mut Progress,
     ) -> Result<String, LlmError> {
         // 事件出口：后面 `self.messages` 要被 `&mut` 借出去（压缩就地改写它）——先 clone 出来，
         // 整轮就不再借 `self` 了（`EventBus` 内部是 `Arc`）；取消信号同理。
@@ -1662,6 +1887,7 @@ impl Session {
         let mut clock = ThoughtClock::default();
         let mut cancelled = false;
         loop {
+            progress.finish_step(&bus);
             // 取消检查点（每步开头；请求/工具内部的 race 另算）
             if cancel.is_cancelled() {
                 cancelled = true;
@@ -1677,6 +1903,7 @@ impl Session {
             if let Some(max) = max_steps
                 && steps >= max
             {
+                progress.status = TurnStatus::MaxStepsReached;
                 // 达到步数上限：不再问模型，把历史里最后一段非空 assistant 文本当最终答复
                 answer = self.messages.iter().rev().find_map(|m| match &m.content {
                     Some(Content::Text(t)) if m.role == "assistant" && !t.trim().is_empty() => {
@@ -1696,7 +1923,7 @@ impl Session {
 
             // 请求前：拿上一次 API 上报的水位判一次（本次会话还没发过请求 → 不压）
             let (_stats, events) = self.maybe_compact_tracked();
-            send_compacted(&bus, &events);
+            send_compacted(&bus, &events, "automatic");
 
             // 历史尾巴挂着**悬空的 tool_calls**（`-r` 断在工具执行中途 / 调用方注入的历史）
             // → 先把这批工具跑完再问模型。不补的话下一个请求必 400（实测：
@@ -1707,13 +1934,19 @@ impl Session {
                     "历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
                     calls.len()
                 ));
-                if self.run_tool_batch(&calls, use_parallel).await {
+                if self.run_tool_batch(&calls, use_parallel, "recovery").await {
                     cancelled = true;
                     break;
                 }
                 continue; // 回到顶部重新判水位 / 步数
             }
 
+            progress.steps += 1;
+            progress.step = Some(std::time::Instant::now());
+            bus.emit(
+                Topic::StepStarted,
+                || json!({"turn_id":progress.id,"step":progress.steps}),
+            );
             // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
             let step = match self
                 .model_step(&mut clock, request_options, &bus, &effort)
@@ -1739,13 +1972,17 @@ impl Session {
             }
 
             // —— 一批工具调用：并发（默认）或按模型返回顺序串行
-            if self.run_tool_batch(&step.tool_calls, use_parallel).await {
+            if self
+                .run_tool_batch(&step.tool_calls, use_parallel, "model")
+                .await
+            {
                 cancelled = true;
                 break;
             }
         }
 
         if cancelled {
+            progress.status = TurnStatus::Cancelled;
             // 历史里留一条终止消息，并把它当本轮答复
             self.push_message(Message::assistant(CANCEL_TEXT));
             if !use_stream {
@@ -1814,7 +2051,7 @@ impl Session {
                     // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
                     // 无视水位强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
                     let (stats, events) = self.compact_inner(context::CompactMode::Auto);
-                    send_compacted(bus, &events);
+                    send_compacted(bus, &events, "overflow");
                     if stats.tools == 0 && stats.turns == 0 {
                         // 工具级 / 轮次级都压不动了 → 不自动归档：换窗口是用户的动作，
                         // 自动做会让模型在回合中途莫名「失忆」
@@ -1848,13 +2085,21 @@ impl Session {
 
         let tool_calls = result.tool_calls.clone();
         self.usage.record(&result.usage);
+        bus.emit(Topic::UsageUpdated, || {
+            let current = result.usage.total_tokens;
+            let total = match (self.reported_total(), current) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (previous, new) => previous.or(new),
+            };
+            json!({"usage":result.usage,"calls":self.usage.calls,"reported_total_tokens":total})
+        });
         // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
         self.compaction.watermark_stale = false;
         // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
         // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
         // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
         let (_stats, events) = self.maybe_compact_tracked();
-        send_compacted(bus, &events);
+        send_compacted(bus, &events, "automatic");
         self.push_message(Message {
             role: "assistant".into(),
             content: result
@@ -1880,7 +2125,7 @@ impl Session {
     /// 一次模型调用（流式 / 非流式两条路）；`Ok(None)` = 请求期间被取消（不 push 任何消息，
     /// 收尾由 `aturn` 统一做）。增量经本会话的 [`EventBus`] 推。
     async fn model_call(
-        &self,
+        &mut self,
         specs: &[Value],
         clock: &mut ThoughtClock,
         request_options: RequestOptions<'_>,
@@ -1893,6 +2138,22 @@ impl Session {
         let bus = self.bus.clone();
         // 流式与否交给 `complete` 自己定（它看 `request_options`）——这里只管把增量翻成事件；
         // 非流式时这个闭包压根不会被调用。
+        use crate::sync::LockExt;
+        let draft = std::sync::Arc::new(std::sync::Mutex::new(Draft {
+            attempt: 1,
+            ..Default::default()
+        }));
+        let retry = draft.clone();
+        let weak = bus.weak();
+        let _guard = bus
+            .observe("retry/scheduled", move |_| {
+                if let Some(bus) = weak.get() {
+                    let mut d = retry.lock_ok();
+                    d.discard(&bus, "failed");
+                    d.attempt += 1;
+                }
+            })
+            .expect("retry topic");
         let call = self.llm.complete(
             &self.messages,
             specs,
@@ -1900,23 +2161,41 @@ impl Session {
             |chunk| match chunk {
                 // 先喂计时器（它是 `thought_ms` 的唯一来源），再交给调用方
                 ChunkEvent::ContentDelta(d) => {
+                    draft.lock_ok().delta(&bus, false, &d);
                     let ev = TurnEvent::ContentDelta { text: d };
                     clock.on(&ev);
                     bus.send(ev.into());
                 }
                 ChunkEvent::ReasoningDelta(d) => {
+                    draft.lock_ok().delta(&bus, true, &d);
                     let ev = TurnEvent::ReasoningDelta { text: d };
                     clock.on(&ev);
                     bus.send(ev.into());
                 }
-                ChunkEvent::ToolCallDelta { .. } => {}
+                ChunkEvent::ToolCallDelta { .. } => {
+                    draft.lock_ok().start(&bus);
+                }
             },
         );
         let outcome = tokio::select! {
-            result = call => result,
-            _ = cancel.cancelled() => return Ok(None),
+            result = call => result.map(Some),
+            _ = cancel.cancelled() => Ok(None),
         };
-        outcome.map(Some)
+        let mut d = draft.lock_ok();
+        d.end_thought(&bus);
+        if matches!(&outcome, Ok(Some(_))) {
+            self.draft = d.id.take().map(|id| (id, d.attempt));
+        } else {
+            d.discard(
+                &bus,
+                if outcome.is_err() {
+                    "failed"
+                } else {
+                    "cancelled"
+                },
+            );
+        }
+        outcome
     }
 
     /// 执行**一批** `tool_calls` 并把结果回填进历史（模型要的、或历史里悬空的，都走这条）。
@@ -1926,8 +2205,13 @@ impl Session {
     /// 抽出来的理由：除了"模型刚返回的那批"，`aturn` 开头还要处理**历史里悬空的**那批
     /// （`-r` 断在工具执行中途 / `Chat::chat(Prompt::Messages([.. assistant(tool_calls)]))` 注入的）——
     /// 不补执行的话，下一个请求必 400（实测：`insufficient tool messages following…`）。
-    async fn run_tool_batch(&mut self, tool_calls: &[ToolCall], use_parallel: bool) -> bool {
-        let outcomes = self.tool_call(tool_calls, use_parallel).await;
+    async fn run_tool_batch(
+        &mut self,
+        tool_calls: &[ToolCall],
+        use_parallel: bool,
+        origin: &str,
+    ) -> bool {
+        let outcomes = self.dispatch_calls(tool_calls, use_parallel, origin).await;
         // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
         // compaction 的 step 批次 / keep_last_steps 认定不受影响）
         let mut interrupted = false;
@@ -2314,7 +2598,17 @@ impl Session {
     ///
     /// 参数非法 JSON **不执行工具**、只把原文回给模型；单个工具失败文本化后照常返回，
     /// 不拖累同批其他工具。
+    #[cfg(test)]
     async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Option<ToolOutput>> {
+        self.dispatch_calls(calls, parallel, "model").await
+    }
+
+    async fn dispatch_calls(
+        &self,
+        calls: &[ToolCall],
+        parallel: bool,
+        origin: &str,
+    ) -> Vec<Option<ToolOutput>> {
         // 出口与取消信号先 clone 出来：都是 `Arc`，能进 future（旧版按次传 `&mut dyn FnMut`
         // 进不去，所以事件只能在「完成的当下」由外面推）。
         let bus = self.bus.clone();
@@ -2330,6 +2624,7 @@ impl Session {
         // （`id` 不在白名单里：它得和 `tool_calls[].id` 对得上，否则历史就不合法了。）
         let mut effective: Vec<(String, String)> = Vec::with_capacity(calls.len());
         for call in calls {
+            bus.emit(Topic::ToolRequested,||json!({"origin":origin,"call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
             let mut event = Event::Turn(TurnEvent::ToolCall {
                 id: call.id.clone(),
                 name: call.function.name.clone(),
@@ -2369,6 +2664,7 @@ impl Session {
         for (index, call) in calls.iter().enumerate() {
             // 每个 future 各拿一份（`Cancel` 内部是 `Arc`，克隆即共享）
             let cancel = cancel.clone();
+            let bus = bus.clone();
             let denial = denied[index].clone();
             let view = view.clone();
             let actions = actions.clone();
@@ -2388,11 +2684,23 @@ impl Session {
                 } else {
                     match serde_json::from_str::<Value>(&arguments) {
                         // 比 serde 的英文报错有用：把原文回给模型（上限 500 字）
-                        Err(_) => Some(ToolOutput::text(format!(
+                        Err(_) => Some(ToolOutput::failure(format!(
                             "[参数解析失败] 模型返回了非法 JSON: {}",
                             arguments.chars().take(500).collect::<String>()
                         ))),
-                        Ok(args) => {
+                        Ok(args) if !args.is_object() => Some(ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")),
+                        Ok(mut args) => {
+                            registry.inject_defaults(&name, &mut args);
+                            let known = registry.get(&name).is_some();
+                            if known {
+                                bus.emit(Topic::ToolStarted, || {
+                                    let mut public = args.clone();
+                                    if let Some(obj) = public.as_object_mut() {
+                                        obj.retain(|k,_| !k.starts_with('_'));
+                                    }
+                                    json!({"origin":origin,"name":name,"call_id":call_id,"arguments":public})
+                                });
+                            }
                             // 取消信号与数据目录随 ctx 进工具层（shell 会在等待时 race 它、
                             // 也可能要把 stdout 落盘）；**单个工具失败不拖累其他工具**——
                             // 任何异常都文本化后回传模型，让它自己修。
@@ -2410,10 +2718,15 @@ impl Session {
                             // call id → 流式输出的 key（同名并行时靠它区分哪一行）
                             .named(&name)
                             .with_call_id(&call_id);
-                            let out = match registry.dispatch(&name, &args, ctx).await {
+                            let mut out = match registry.dispatch_prepared(&name, args, ctx).await {
                                 Ok(out) => out,
                                 Err(e) => ToolOutput::failure(format!("[工具错误] {e}")),
                             };
+                            if known {
+                                let _ = bus.check(Hook::Output {
+                                    call_id: &call_id, name: &name, text: &mut out.body.content,
+                                });
+                            }
                             // shell 被杀 → 工具自己把状态标成 `Cancelled`（不再比哨兵文本）
                             (out.status != Status::Cancelled).then_some(out)
                         }
@@ -2434,6 +2747,10 @@ impl Session {
             let finished = outcome
                 .clone()
                 .unwrap_or_else(|| ToolOutput::text(CANCEL_TEXT).cancelled());
+            bus.emit(Topic::ToolCompleted,||{
+                let status=if denied[index].is_some(){"denied"}else{finished.status.label()};
+                json!({"call_id":calls[index].id,"origin":origin,"name":effective[index].0,"status":status,"text":finished.body.content})
+            });
             bus.send(Event::Turn(TurnEvent::ToolResult {
                 id: calls[index].id.clone(),
                 // **实际执行**的名字/参数（可能被扩展改过）—— 界面看到的才是真跑的
@@ -2475,6 +2792,8 @@ impl Session {
         if changed {
             // 把 `file` 块就地换成文本占位也是**就地改视图**（无新 entry）→ 锚点跟着变
             self.view_rev += 1;
+            self.bus
+                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
             for id in &stale_ids {
                 self.invalidate_file(id);
             }
@@ -2532,6 +2851,8 @@ impl Session {
         if changed > 0 {
             // 就地降级（无新 entry）→ 让 `history` 的缓存锚点看见
             self.view_rev += 1;
+            self.bus
+                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
             crate::notice::warn(format!(
                 "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
             ));
@@ -2726,7 +3047,9 @@ impl Session {
                 cwd,
             });
         }
-        self.commit_entries()
+        self.commit_entries()?;
+        self.bus.emit(Topic::Saved, || json!({}));
+        Ok(())
     }
 
     /// **提升**：`<sessions>/.staging/<id>/` → `<sessions>/<id>/`。
@@ -3034,13 +3357,7 @@ impl Session {
     /// **不含会话级**（整窗口归档是 `/clear` 的事）。
     pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
         let (stats, events) = self.compact_inner(mode);
-        for e in &events {
-            self.bus.send(Event::Session(SessionEvent::Compacted {
-                level: e.level(),
-                path: e.raw_path().to_path_buf(),
-                hash: e.hash().to_string(),
-            }));
-        }
+        send_compacted(&self.bus, &events, "manual");
         stats
     }
 
@@ -3456,6 +3773,7 @@ impl Session {
             // `/clear` 把整个窗口归档成一页摘要 → 实上下文大降，旧水位作废
             self.compaction.watermark_stale = true;
             self.compaction.events.push(event);
+            self.bus.emit(Topic::Cleared, || json!({"count":before}));
             self.bus.send(Event::Session(SessionEvent::Cleared {
                 archived: path.clone(),
                 count: before,
@@ -3589,7 +3907,14 @@ impl Session {
         // 取消信号与动作入口共享同一个 `Cancel`（立即档的 `cancel()` 与 TUI 的 Esc 一个语义）
         let cancel = Cancel::new();
         // 会话状态与动作入口共享同一个 `Arc`（`set_hook_state` 是立即档，要能当场写）
-        let state = std::sync::Arc::new(SessionState::default());
+        let bus = EventBus::new();
+        let mut llm = llm;
+        llm.ui = crate::ui::Port::new(&bus);
+        let state = std::sync::Arc::new(SessionState::with_ui(llm.ui.clone()));
+        state.get_or_init(|| tools::task::Tasks {
+            bus: bus.weak(),
+            ..Default::default()
+        });
         let name_hint = path_name_hint(&path);
         let system = crate::config::SystemPrompt::build(config);
         let mut session = Self {
@@ -3606,7 +3931,11 @@ impl Session {
             registry,
             state: state.clone(),
             lease: None,
-            inbox: crate::inbox::Inbox::default(),
+            inbox: {
+                let mut inbox = crate::inbox::Inbox::default();
+                inbox.bus = bus.weak();
+                inbox
+            },
             compaction: CompactionState {
                 events: Vec::new(),
                 ..Default::default()
@@ -3643,7 +3972,9 @@ impl Session {
             turn_count: 0,
             model_infos: None,
             model_info_resolved: false,
-            bus: EventBus::new(),
+            bus,
+            draft: None,
+            resumed: false,
             actions: Actions::new(cancel.clone(), &state),
             cancel,
         };
@@ -3729,6 +4060,31 @@ impl Session {
                     // 拿去执行（`apply_rewrite` 的白名单：`tool_call` 的 `name` / `arguments`）。
                     for kind in loaded.subscribe() {
                         let for_ev = std::sync::Arc::clone(&loaded);
+                        if kind.contains('/') {
+                            if Topic::valid(&kind) {
+                                subs.push(
+                                    bus.observe(&kind, move |f| {
+                                        for_ev.on_fact(f.topic.name(), &mut f.data.clone(), false);
+                                    })
+                                    .expect("已校验事件名"),
+                                );
+                            } else {
+                                subs.push(
+                                    bus.hook(&kind, move |h| {
+                                        let mut data = serde_json::to_value(&*h).expect("hook");
+                                        if let Some(reason) =
+                                            for_ev.on_fact(h.name(), &mut data, true)
+                                        {
+                                            return Err(reason);
+                                        }
+                                        h.apply(&data);
+                                        Ok(())
+                                    })
+                                    .expect("已校验 Hook"),
+                                );
+                            }
+                            continue;
+                        }
                         subs.push(bus.on(&kind, move |event| match for_ev.on_event(event) {
                             Some(reason) => Err(reason),
                             None => Ok(()),
@@ -3773,7 +4129,14 @@ impl Session {
     fn announce(&mut self, inline: bool) -> Option<std::fs::File> {
         let result =
             Self::acquire_lease(&self.path).and_then(|file| self.publish_runtime(file, inline));
-        result.inspect_err(|e| crate::notice::warn(e.clone())).ok()
+        let lease = result
+            .inspect_err(|e| crate::notice::warn(e.clone()))
+            .ok()?;
+        self.bus.emit(
+            Topic::Opened,
+            || json!({"mode":if self.resumed{"resume"}else{"new"}}),
+        );
+        Some(lease)
     }
 
     // SDK 子会话必须在注册路由、写 brief 或追加消息之前取得租约。
@@ -3953,6 +4316,11 @@ impl Session {
                 .get("from")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("external");
+            let id = self.bus.id("i");
+            for topic in [Topic::InboxReceived, Topic::InboxConsumed] {
+                self.bus
+                    .emit(topic, || json!({"id":id,"source":"file","from":from}));
+            }
             let mut m = Message::user(text.to_string());
             m.source = Some(crate::inbox::Source {
                 session: from.to_string(),
@@ -4100,8 +4468,9 @@ impl Session {
 }
 
 /// 把压缩事件推给订阅者（TUI 的进度提示靠它）。
-fn send_compacted(bus: &EventBus, events: &[context::CompactEvent]) {
+fn send_compacted(bus: &EventBus, events: &[context::CompactEvent], trigger: &str) {
     for e in events {
+        bus.emit(Topic::Compacted,||json!({"level":e.level(),"folded":e.folded(),"tokens_before":e.tokens_before(),"trigger":trigger}));
         bus.send(Event::Session(SessionEvent::Compacted {
             level: e.level(),
             path: e.raw_path().to_path_buf(),
@@ -5353,6 +5722,102 @@ mod tests {
                 other => panic!("第 2 个事件该是结果：{other:?}"),
             }
         });
+    }
+
+    #[tokio::test]
+    async fn domain_events_pair_denied_invalid_and_valid_calls() {
+        let s = session();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = events.clone();
+        let _events = s
+            .observe("tool/*", move |f| capture.lock().unwrap().push(f.clone()))
+            .unwrap();
+        let _policy = s
+            .hook("tool/before", |h| {
+                if let Hook::Tool {
+                    call_id: "deny", ..
+                } = h
+                {
+                    return Err("blocked".into());
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut broken = shell_call("bad", "never");
+        broken.function.arguments = "{".to_string();
+        let calls = [
+            shell_call("deny", "echo never"),
+            broken,
+            shell_call("good", "echo ok"),
+        ];
+        let out = s.tool_call(&calls, true).await;
+        assert_eq!(out[1].as_ref().unwrap().status, Status::Failed);
+        let events = events.lock().unwrap();
+        for (id, status) in [("bad", "failed"), ("deny", "denied"), ("good", "success")] {
+            let got: Vec<_> = events.iter().filter(|e| e.data["call_id"] == id).collect();
+            assert_eq!(got.first().unwrap().topic, Topic::ToolRequested);
+            assert_eq!(got.last().unwrap().topic, Topic::ToolCompleted);
+            assert_eq!(got.last().unwrap().data["status"], status);
+            assert_eq!(
+                got.iter().filter(|e| e.topic == Topic::ToolStarted).count(),
+                usize::from(id == "good")
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(|e| e.topic == Topic::ToolCompleted)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_prompt_does_not_start_or_write_a_turn() {
+        let mut s = session();
+        let _policy = s.hook("turn/before", |_| Err("blocked".into())).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _events = s.observe("*", move |f| tx.send(f.topic).unwrap()).unwrap();
+        let before = s.messages.len();
+        let result = s
+            .aturn("no", Some(0), None, RequestOptions::default())
+            .await;
+        assert!(result.is_err());
+        assert_eq!(s.messages.len(), before);
+        assert!(rx.try_recv().is_err());
+        _policy.close();
+        let answer = s
+            .aturn("ok", Some(0), None, RequestOptions::default())
+            .await;
+        assert!(answer.is_ok());
+        assert_eq!(rx.try_iter().last(), Some(Topic::TurnCompleted));
+    }
+
+    #[test]
+    fn ui_and_inbox_are_scoped_to_one_session() {
+        let a = session();
+        let b = session();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _a = a.observe("*", move |f| tx.send(f.topic).unwrap()).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        a.install_ui(move |_| send.send(()).unwrap());
+        b.install_ui(|_| {});
+        b.state.ui.stream("same", "b".into());
+        a.state.ui.stream("same", "a".into());
+        assert_eq!(recv.try_iter().count(), 1);
+        a.inbox
+            .push(
+                crate::inbox::Source {
+                    session: "test".into(),
+                    name: None,
+                },
+                vec![Message::user("hi")],
+            )
+            .unwrap();
+        a.inbox.drain();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Topic::ToolDelta, Topic::InboxReceived, Topic::InboxConsumed]
+        );
     }
 
     /// **扩展改参数**：`tool_call` 的监听者拿 `&mut Event` 改 `arguments`，**执行的就是改后的**
