@@ -138,16 +138,19 @@ def _read_records(path):
     - **快照**（fork 子会话 / 临时会话才写）：一行一条裸消息；
     - pretty JSON 数组（更老的形状）。
     """
-    with open(path, encoding="utf-8") as fh:
+    with open(path, "rb") as fh:
         text = fh.read()
-    if text.lstrip().startswith("["):
+    if text.lstrip().startswith(b"["):
         return json.loads(text)
     out = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    # JSONL 只按 LF 分行。活日志末行可能尚未写完，不能因此丢掉前面的记录。
+    for line in text.split(b"\n"):
+        if not line.strip():
             continue
-        obj = json.loads(line)
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
         if not isinstance(obj, dict):
             continue
         if obj.get("__meta__"):
@@ -201,7 +204,11 @@ def history(expand=True, turn=None):
             except Exception:
                 archived = []
             if archived:
-                out.extend(_annotate(raw, current) for raw in archived if isinstance(raw, dict))
+                for raw in archived:
+                    if isinstance(raw, dict):
+                        if raw.get("role") == "user":
+                            current += 1
+                        out.append(_annotate(raw, current))
                 continue
         out.append(_annotate(msg, current))
     return out if turn is None else [e for e in out if e["turn"] == turn]

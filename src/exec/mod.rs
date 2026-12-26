@@ -8,7 +8,7 @@
 //!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`host`]（`exec/host.rs`）
 //!     （一行一条 JSON、`id` 配对、读线程不受取消影响）；
 //!   - 同一会话内的 `exec` 调用用 `tokio::sync::Mutex` 串行化（状态共享，不能并发跑）；
-//!   - 取消 / 超时：给**子进程组**发 `SIGINT`（保状态），超时路径再等 [`INTERRUPT_GRACE`]
+//!   - 取消 / 超时：给**子进程组**发 `SIGINT`（保状态），再等 [`INTERRUPT_GRACE`]
 //!     看它能不能自己停下来，停不住才 `SIGKILL`（丢状态，下次调用重启）。
 //!
 //! 协议见 `driver.py`（一行一条 JSON，**首行是清单** `{}`；见 [`host`] 的模块头）。
@@ -143,68 +143,41 @@ impl Tool for Exec {
         let session = ctx.state.get_or_init(ExecSession::default);
         let mut guard = session.host.lock().await;
 
-        // 启动 / 断线重启；最多试两次（第一次失败多半是子进程刚自己退了）。
-        let mut last: Option<String> = None;
-        for attempt in 0..2 {
-            let host = match guard.clone() {
-                Some(host) => host,
-                None => match PyHost::start(&spec).await {
-                    Ok((host, _manifest)) => {
-                        *guard = Some(Arc::clone(&host));
-                        host
-                    }
-                    Err(e) => {
-                        last = Some(e);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        break;
-                    }
-                },
-            };
-            // **流式输出** → 工具行正文（没有 `progress()` 了：要报进度就 `print`）。
-            // 每次调用重装一遍：`key` 钉住**这次调用**（call id），同名并行也分得开
-            //（没有 id 的路径退回工具名）。
-            let key = ctx.stream_key().to_string();
-            let sink_key = key.clone();
-            host.on_event(Arc::new(move |value: &serde_json::Value| {
-                let key = &sink_key;
-                if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
-                    && let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
-                {
-                    crate::ui::stream(key, chunk);
-                }
-            }));
-            let outcome = match host
-                .request(payload.clone(), ctx.cancel.as_ref(), deadline, interrupt)
-                .await
-            {
-                Ok(Outcome::Reply(value)) => match serde_json::from_value::<Reply>(value) {
-                    Ok(reply) => Ok(format_reply(reply, &ctx, _max_lines, _max_bytes)),
-                    Err(e) => {
-                        last = Some(format!("[exec] 解释器返回了非法 JSON: {e}"));
-                        continue;
-                    }
-                },
-                Ok(Outcome::Cancelled) => Ok(ToolOutput::text(CANCEL_TEXT)),
-                Ok(Outcome::TimedOut) => {
-                    // 宽限期内没停住 → 已杀进程组；下次调用会重启（状态丢失）。
-                    Ok(ToolOutput::text(format!(
-                        "[exec] 执行超过 {}s 仍未停下，解释器已重启（之前的变量丢失）",
-                        crate::tools::effective_timeout(timeout_seconds, None)
-                            .map_or(0, |d| d.as_secs())
-                    )))
-                }
-                Err(e) => {
-                    last = Some(e);
-                    continue;
-                }
-            };
-            return outcome;
+        if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Ok(ToolOutput::text(CANCEL_TEXT));
         }
-        Err(ToolError(
-            last.unwrap_or_else(|| "[exec] 解释器不可用".to_string()),
-        ))
+        // 只有下一次调用才允许重启。应答丢失时，当前代码可能已产生不可撤销的副作用。
+        let host = match guard.as_ref() {
+            Some(host) => host,
+            None => {
+                let (host, _) = PyHost::start(&spec).await.map_err(ToolError)?;
+                guard.insert(host)
+            }
+        };
+        let key = ctx.stream_key().to_string();
+        host.on_event(Arc::new(move |value: &serde_json::Value| {
+            if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
+                && let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
+            {
+                crate::ui::stream(&key, chunk);
+            }
+        }));
+        match host
+            .request(payload, ctx.cancel.as_ref(), deadline, interrupt)
+            .await
+            .map_err(ToolError)?
+        {
+            Outcome::Reply(value) => {
+                let reply = serde_json::from_value::<Reply>(value)
+                    .map_err(|e| ToolError(format!("[exec] 解释器返回了非法回执: {e}")))?;
+                Ok(format_reply(reply, &ctx, _max_lines, _max_bytes))
+            }
+            Outcome::Cancelled => Ok(ToolOutput::text(CANCEL_TEXT)),
+            Outcome::TimedOut => Ok(ToolOutput::text(format!(
+                "[exec] 执行超过 {}s 仍未停下，解释器已结束（之前的变量丢失）",
+                deadline.map_or(0, |d| d.as_secs())
+            ))),
+        }
     }
 }
 
@@ -543,7 +516,7 @@ while True:
                 json!({"role": "assistant", "content": "[轮次原文已保存: …]\n\n...[中间过程省略]...",
                        "compaction": {"kind": "turn", "path": archive}})
                 .to_string(),
-                json!({"role": "user", "content": "第二问"}).to_string(),
+                json!({"role": "user", "content": "第二\u{2028}问"}).to_string(),
                 json!({"role": "tool", "tool_name": "bash", "content": "<head>",
                        "compaction": {"kind": "tool", "path": "/tmp/全文.txt"}})
                 .to_string(),
@@ -553,6 +526,13 @@ while True:
         )
         .unwrap();
 
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(session_dir.join(crate::entry::FILE))
+            .unwrap()
+            .write_all(b"{\"type\":\"message\",\"message\":\"\xe4")
+            .unwrap();
         let reg = registry();
         let ctx = ctx_at(&tmp);
         let out = run_code_real(
@@ -653,6 +633,27 @@ while True:
         let args = json!({"code": "1", "_python": "definitely-not-an-interpreter-xyz"});
         let e = reg.dispatch("exec", &args, ctx).await.unwrap_err();
         assert!(e.0.contains("启动解释器失败"), "{:?}", e.0);
+    }
+
+    #[tokio::test]
+    async fn lost_reply_never_replays_a_cell() {
+        let Some(py) = python3() else { return };
+        let tmp = tempdir("no-replay");
+        let mark = tmp.join("calls");
+        let driver = r#"
+import json, sys
+print("{}", flush=True)
+msg = json.loads(sys.stdin.readline())
+with open(msg["code"], "a") as log:
+    log.write("ran\n")
+"#;
+        let args = json!({"code": mark, "_python": py, "_driver": driver});
+        let err = registry()
+            .dispatch("exec", &args, ctx_at(&tmp))
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("没有应答"), "{err:?}");
+        assert_eq!(std::fs::read_to_string(mark).unwrap(), "ran\n");
     }
 
     #[tokio::test]

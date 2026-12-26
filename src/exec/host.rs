@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -128,9 +128,7 @@ pub struct PyHost {
     /// （那两个方向共用这根管道）。
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     /// 当前进程的 pid（0 = 没有）——信号路径**只读它，不碰锁**（取消要能立刻发出去）。
-    pid: AtomicU32,
-    /// 当前进程还活着吗（读线程 EOF / 被杀时置 false）→ 下次请求懒重启。
-    alive: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
     pending: Pending,
     next_id: AtomicU64,
     generation: AtomicU64,
@@ -162,7 +160,7 @@ impl PyHost {
             let mut body = String::with_capacity(spec.driver.len() + 24);
             body.push_str("# -*- coding: utf-8 -*-\n");
             body.push_str(&spec.driver);
-            std::fs::write(&path, &body).map_err(|e| {
+            crate::storage::write_tmp(&path, body.as_bytes(), Some(0o600), false).map_err(|e| {
                 format!("[{}] 写驱动文件失败（{}）: {e}", spec.label, path.display())
             })?;
             Some(path)
@@ -173,8 +171,7 @@ impl PyHost {
             spec: spec.clone(),
             driver_file,
             stdin: Arc::new(AsyncMutex::new(None)),
-            pid: AtomicU32::new(0),
-            alive: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(AtomicU32::new(0)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -232,8 +229,6 @@ impl PyHost {
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        self.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
-        self.alive.store(true, Ordering::SeqCst);
 
         let stderr_task = tokio::spawn(stderr_loop(
             stderr,
@@ -274,13 +269,15 @@ impl PyHost {
             },
         };
         // 清单读完了才交棒：读线程接着用同一个 `BufReader`（它可能已经把后续字节缓冲进去了）。
+        self.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         tokio::spawn(reader_loop(
             reader,
             child,
-            Arc::clone(&self.stdin),
+            // 读线程不能持有写端，否则最后一个宿主释放后双方都还在等对方关闭。
+            Arc::downgrade(&self.stdin),
             Arc::clone(&self.pending),
-            Arc::clone(&self.alive),
+            Arc::clone(&self.pid),
             generation,
             spec.label.clone(),
             Arc::clone(&self.events),
@@ -291,7 +288,7 @@ impl PyHost {
     /// 确保有一个活着的进程（懒重启；重启时清单丢掉——调用方早就用过了）。
     async fn ensure(&self) -> Result<(), String> {
         let mut guard = self.stdin.lock().await;
-        if guard.is_none() || !self.alive.load(Ordering::SeqCst) {
+        if guard.is_none() || self.pid.load(Ordering::SeqCst) == 0 {
             *guard = None;
             let (_, stdin) = self.spawn().await?;
             *guard = Some(stdin);
@@ -309,6 +306,9 @@ impl PyHost {
         if !payload.is_object() {
             return Err(format!("[{}] 请求体必须是 JSON 对象", self.spec.label));
         }
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Ok(Outcome::Cancelled);
+        }
         self.ensure().await?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -319,6 +319,7 @@ impl PyHost {
         line.push('\n');
 
         let (tx, mut rx) = oneshot::channel();
+        let pid;
         {
             // 锁只护「挂上应答通道 + 写一行」，不等应答：应答可以乱序回来。
             let mut guard = self.stdin.lock().await;
@@ -326,7 +327,14 @@ impl PyHost {
                 return Err(format!("[{}] 宿主没起来", self.spec.label));
             };
             let generation = self.generation.load(Ordering::SeqCst);
-            self.pending.lock_ok().insert(id, (generation, tx));
+            {
+                let mut pending = self.pending.lock_ok();
+                pid = self.pid.load(Ordering::SeqCst);
+                if pid == 0 {
+                    return Err(format!("[{}] 宿主已退出，下次调用会重启", self.spec.label));
+                }
+                pending.insert(id, (generation, tx));
+            }
             let written = async {
                 stdin.write_all(line.as_bytes()).await?;
                 stdin.flush().await
@@ -334,7 +342,7 @@ impl PyHost {
             .await;
             if let Err(e) = written {
                 // 写不进去 = 管道断了（进程刚死）→ 标记待重启，本次调用算失败
-                self.alive.store(false, Ordering::SeqCst);
+                self.terminate(pid);
                 self.pending.lock_ok().remove(&id);
                 return Err(format!(
                     "[{}] 写请求失败: {e}{}",
@@ -368,22 +376,11 @@ impl PyHost {
                 )),
             },
             _ = &mut cancel_wait => {
-                self.kill_group(interrupt.sig);
+                self.interrupt(pid, interrupt, &mut rx).await;
                 Ok(Outcome::Cancelled)
             }
             _ = &mut timeout_wait => {
-                {
-                    {
-                        self.kill_group(interrupt.sig); // 先商量（尽量保住状态）
-                        match tokio::time::timeout(interrupt.grace, &mut rx).await {
-                            Ok(Ok(value)) => Ok(Outcome::Reply(value)),
-                            _ => {
-                                self.kill_and_mark();
-                                Ok(Outcome::TimedOut)
-                            }
-                        }
-                    }
-                }
+                Ok(self.interrupt(pid, interrupt, &mut rx).await.map_or(Outcome::TimedOut, Outcome::Reply))
             }
         };
         // 这一条到此为止：迟到的应答（或根本没有）都由读线程丢掉。
@@ -391,15 +388,33 @@ impl PyHost {
         outcome
     }
 
-    /// 给当前进程**组**发信号（不碰锁：pid 是原子量，取消要能立刻发出去）。
-    pub fn kill_group(&self, sig: i32) {
-        cancel::kill_group(self.pid.load(Ordering::SeqCst), sig);
+    async fn interrupt(
+        &self,
+        pid: u32,
+        interrupt: Interrupt,
+        rx: &mut oneshot::Receiver<Value>,
+    ) -> Option<Value> {
+        if self.pid.load(Ordering::SeqCst) != pid {
+            return None;
+        }
+        cancel::kill_group(pid, interrupt.sig);
+        match tokio::time::timeout(interrupt.grace, rx).await {
+            Ok(Ok(reply)) => Some(reply),
+            _ => {
+                self.terminate(pid);
+                None
+            }
+        }
     }
 
-    /// 杀掉 + 标记待重启：本次调用照旧返回「取消 / 超时」，下次调用会懒重启。
-    fn kill_and_mark(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.kill_group(cancel::SIGKILL);
+    fn terminate(&self, pid: u32) {
+        if self
+            .pid
+            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            cancel::kill_group(pid, cancel::SIGKILL);
+        }
     }
 
     /// 给 stderr 读线程一点时间把尾巴收干净（子进程刚退出时它还在读），再拼成一句后缀。
@@ -428,15 +443,19 @@ impl PyHost {
 async fn reader_loop(
     reader: BufReader<ChildStdout>,
     child: Child,
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    stdin: std::sync::Weak<AsyncMutex<Option<ChildStdin>>>,
     pending: Pending,
-    alive: Arc<AtomicBool>,
+    active_pid: Arc<AtomicU32>,
     generation: u64,
     label: String,
     events: EventSink,
 ) {
+    let pid = child.id().unwrap_or(0);
     let mut lines = reader.lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        if active_pid.load(Ordering::SeqCst) != pid {
+            break;
+        }
         let value = match serde_json::from_str::<Value>(&line) {
             Ok(value) => value,
             Err(e) => {
@@ -449,13 +468,17 @@ async fn reader_loop(
         if let Some(call_id) = value.get("call").and_then(Value::as_u64) {
             let result = json!({"ok": false, "error": "这个宿主没有动作处理器"});
             let reply = json!({"call_reply": call_id, "result": result}).to_string() + "\n";
+            let Some(stdin) = stdin.upgrade() else { break };
             let mut guard = stdin.lock().await;
+            if active_pid.load(Ordering::SeqCst) != pid {
+                break;
+            }
             let Some(child_stdin) = guard.as_mut() else {
                 continue;
             };
             if let Err(e) = child_stdin.write_all(reply.as_bytes()).await {
                 crate::notice::warn(format!("[{label}] 写动作回执失败: {e}"));
-                alive.store(false, Ordering::SeqCst);
+                break;
             } else {
                 let _ = child_stdin.flush().await;
             }
@@ -483,7 +506,8 @@ async fn reader_loop(
         }
     }
     // 进程没了：把自己这一代还挂着的应答通道丢掉（丢弃 = 调用方拿到「没有应答」）。
-    alive.store(false, Ordering::SeqCst);
+    // 已经启动下一代时，旧进程迟到的 EOF 不能把新进程标死。
+    let _ = active_pid.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     pending
         .lock_ok()
         .retain(|_, (gen_of, _)| *gen_of != generation);
@@ -688,6 +712,22 @@ while True:
         assert_eq!(echo(fast), "fast");
     }
 
+    #[tokio::test]
+    async fn dropping_host_closes_stdin_and_releases_child() {
+        let Some(_py) = python3() else { return };
+        let host = start(ECHO).await;
+        let pid = host.pid.clone();
+        assert_ne!(pid.load(Ordering::SeqCst), 0);
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pid.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("写端应随着宿主关闭");
+    }
+
     /// 进程没了 → 下次请求**懒重启**（新 pid），不用调用方操心。
     #[tokio::test]
     async fn a_dead_host_restarts_lazily() {
@@ -700,7 +740,7 @@ while True:
         };
         let first_pid = pid(&first);
 
-        host.kill_group(crate::cancel::SIGKILL);
+        crate::cancel::kill_group(first_pid as u32, crate::cancel::SIGKILL);
         // 读线程要看到 EOF 才会把"宿主已死"标上；并行跑测试时 200ms 不一定够（以前这里
         // 固定 sleep 200ms → 偶发“宿主没有应答”）。改成：反复试，直到它自己重启（带上限）。
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
