@@ -898,15 +898,15 @@ impl App {
         });
     }
 
-    /// 滚上去了（没贴底）就在正文最后一行正中浮一条 `↓ 回到底部 · esc`（**点它也能回底**）。
+    /// 滚上去了（没贴底）就在正文最后一行正中浮一条 `↓ 回到底部 · Esc`（**点它也能回底**）。
     ///
     /// 为什么要这条：右缘的滚动条 thumb 只说得出「不在底部」——不说哪个键能回去。
     /// 判据是 `Transcript::scroll`（距底行数，0 = 贴底跟随）；**不报行数**——
     /// 工具调用一直在跑，那个数字每帧都在跳，只会碍眼。
     ///
     /// **面板/对话框开着时不画**：那时候顶层是面板（`Esc` 先去收它、不先回底，见
-    /// [`Self::on_escape`]）——屏幕上还挂着一条写着 `esc` 的字就与行为不符了。
-    /// tab 里照写 `esc`：那儿的 `esc` 也是先回底（滚上去时）、贴底才退出 tab。
+    /// [`Self::on_escape`]）——屏幕上还挂着一条写着 `Esc` 的字就与行为不符了。
+    /// tab 里照写 `Esc`：那儿的 `esc` 也是先回底（滚上去时）、贴底才退出 tab。
     ///
     /// 矩形记进 `back_to_bottom`（[`Self::surface_at`] 拿它判点击）。
     fn paint_back_to_bottom(&mut self, frame: &mut Frame, body: Rect, panel_open: bool) {
@@ -917,7 +917,7 @@ impl App {
             self.hover_back_to_bottom = false;
             return;
         }
-        let text = " ↓ 回到底部 · esc ";
+        let text = " ↓ 回到底部 · Esc ";
         // 窗口极窄时宽度夹到正文宽（`Paragraph` 自己会截断）
         let width = (Line::from(text).width() as u16).min(body.width);
         let rect = Rect {
@@ -6105,7 +6105,7 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
         assert_eq!(app.transcript.scroll_value(), 8);
         let text = app.render_to_string(60, 12);
-        assert!(text.contains("↓ 回到底部 · esc"), "滚上去该有提示：{text}");
+        assert!(text.contains("↓ 回到底部 · Esc"), "滚上去该有提示：{text}");
         assert!(!text.contains("还有"), "提示里不该带行数：{text}");
 
         app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
@@ -6143,7 +6143,7 @@ mod tests {
         app.body_mut().scroll(5);
         let text = app.render_to_string(80, 12);
         assert!(
-            text.contains("↓ 回到底部 · esc"),
+            text.contains("↓ 回到底部 · Esc"),
             "tab 里也写 esc（那一发先回底）：{text}"
         );
 
