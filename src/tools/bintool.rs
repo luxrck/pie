@@ -114,7 +114,7 @@ impl BinTool {
     /// 失败就是**跳过这个工具**（不降级到 `--help` 推导 —— L3 是另一条路，见
     /// `docs/tool-contract.md §2`）。
     pub fn load(path: &Path) -> Result<Self, String> {
-        let out = probe(path, "--schema")?;
+        let out = probe(path, PROBE_LIMIT)?;
         if !out.status.success() {
             return Err(format!(
                 "`--schema` 退出码 {}（这不是一个 L1 工具）{}",
@@ -340,10 +340,11 @@ async fn spawn_async(cmd: &mut tokio::process::Command) -> std::io::Result<tokio
     }
 }
 
-/// 跑 `<exec> <arg>` 并收输出；超时就杀掉。
+/// 跑 `<exec> --schema` 并收输出；超时就杀掉整个进程组。
 ///
 /// 用**同步**进程 + 轮询等：它跑在启动路径上（没有 tokio 可用），而且 `--schema` 本来就该立刻返回。
-fn probe(path: &Path, arg: &str) -> Result<std::process::Output, String> {
+fn probe(path: &Path, limit: Duration) -> Result<std::process::Output, String> {
+    let arg = "--schema";
     let mut cmd = std::process::Command::new(path);
     cmd.arg(arg)
         .stdin(Stdio::null())
@@ -375,18 +376,23 @@ fn probe(path: &Path, arg: &str) -> Result<std::process::Output, String> {
 
     let started = std::time::Instant::now();
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => return Err(format!("等 {} {arg} 失败: {e}", path.display())),
+        // 后台子孙也可能持有管道。先等两条管道读完再回收组长，避免 join 卡死，
+        // 也保证超时时组长的 PID 还没有被复用。
+        if out_reader.is_finished() && err_reader.is_finished() {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(format!("等 {} {arg} 失败: {e}", path.display())),
+            }
         }
-        if started.elapsed() > PROBE_LIMIT {
+        if started.elapsed() >= limit {
+            crate::cancel::kill_group(child.id(), crate::cancel::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
                 "{} {arg} 超过 {}s 没返回（已杀）",
                 path.display(),
-                PROBE_LIMIT.as_secs()
+                limit.as_secs_f64()
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -464,6 +470,18 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_includes_inherited_pipes() {
+        let dir = tmpdir("probe-pipes");
+        let path = script(&dir, "linger", "#!/bin/sh\nsleep 4 &\nexit 0\n");
+        let start = std::time::Instant::now();
+        let err = probe(&path, Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("超过"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// **`ETXTBSY` 要重试**：工具是“刚写出来的脚本 + 立刻 exec”，而同进程别的线程可能正在
