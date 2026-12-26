@@ -20,7 +20,10 @@ pub struct Writ {
 impl Tool for Writ {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self { path, content } = self;
-        let p = super::resolve_path(&ctx, &path);
+        let p = match super::text::write_target(super::resolve_path(&ctx, &path)) {
+            Ok(p) => p,
+            Err(e) => return err(format!("写入失败 {path}: {e}")),
+        };
         // 与 `edit` 共用同一把按路径的锁：一批工具并发时，「写完再改」不能交错。
         let _lock = file_lock(&p).lock_owned().await;
         if let Some(parent) = p.parent()

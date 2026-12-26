@@ -482,6 +482,9 @@ impl Storage {
                 let Some(session) = session else {
                     return Err(scope_err("Raw（压缩原文）必须给会话目录"));
                 };
+                if prefix.contains(['/', '\\', ':']) {
+                    return Err(scope_err("Raw 前缀不能包含路径分隔符或盘符"));
+                }
                 (
                     session.join("context"),
                     format!("{prefix}-{}", hash_id(body.as_bytes())),
@@ -515,12 +518,32 @@ impl Storage {
         self.write_bytes(path, body, Some(0o600))
     }
 
-    /// 内容寻址落盘用：**已存在则不动**（同名 ⇒ 同内容）。`mode` 只在 unix 生效（图片副本是用户数据 → 0o600）。
+    /// 只有内容相同才复用，损坏的旧文件不能作为新一轮压缩成功的凭据。
     fn write_atomic(&self, path: &Path, body: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-        if path.exists() {
-            return Ok(());
+        use std::io::{Error, ErrorKind, Read};
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return self.write_bytes(path, body, mode),
+            Err(e) => return Err(e),
+        };
+        let mismatch = || {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!("存储文件与预期内容不符: {}", path.display()),
+            )
+        };
+        if !meta.is_file() || meta.len() != body.len() as u64 {
+            return Err(mismatch());
         }
-        self.write_bytes(path, body, mode)
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = [0; 8192];
+        for chunk in body.chunks(buf.len()) {
+            file.read_exact(&mut buf[..chunk.len()])?;
+            if &buf[..chunk.len()] != chunk {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
     }
 
     /// 存储层的原子写：建目录 + 给错误补路径上下文，落盘本身交给 [`write_tmp`]
@@ -1426,6 +1449,39 @@ mod tests {
         assert_eq!(blob, again, "同内容 → 同路径（已存在就不动）");
         assert_eq!(std::fs::read(&again).unwrap(), b"same");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_store_rejects_path_prefixes() {
+        let dir = atomic_dir("raw-prefix");
+        let storage = Storage::at(&dir);
+        for prefix in ["../outside", r"..\outside", "sub/dir", "C:relative"] {
+            assert!(
+                storage
+                    .store(
+                        Some(&dir),
+                        StoreType::Raw {
+                            prefix,
+                            body: "body"
+                        }
+                    )
+                    .is_err()
+            );
+        }
+        assert!(entries(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_does_not_reuse_damaged_content() {
+        let dir = atomic_dir("damaged");
+        let storage = Storage::at(&dir);
+        let store = || storage.store(Some(&dir), StoreType::Window("good"));
+        let path = store().unwrap();
+        std::fs::write(&path, b"oops").unwrap();
+        assert!(store().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"oops");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 一个空目录（用例自己清）：`<tmp>/pie-atomic-<name>-<pid>`。

@@ -420,11 +420,30 @@ impl Journal {
 
     /// 下一条 entry 的 id（`e1`、`e2`… 单调递增；单写者 + 文件锁保证唯一）。
     pub fn next_id(&self) -> String {
-        format!("e{}", self.entries.len() + 1)
+        format!("e{}", self.entries.len() + self.id_offset() + 1)
+    }
+
+    /// 导入的日志可能跳号。Session 加载时计算一次，后续按长度递增。
+    pub(crate) fn id_offset(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|e| e.id().strip_prefix('e')?.parse::<usize>().ok())
+            .filter(|&n| n <= isize::MAX as usize)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(self.entries.len())
     }
 
     /// 追加一条：`parent_id` / `id` 自动补齐（只按"最后一条"续链）。
-    pub fn push(&mut self, mut entry: Entry) -> Result<(), String> {
+    pub fn push(&mut self, entry: Entry) -> Result<(), String> {
+        self.push_with_offset(entry, self.id_offset())
+    }
+
+    pub(crate) fn push_with_offset(
+        &mut self,
+        mut entry: Entry,
+        offset: usize,
+    ) -> Result<(), String> {
         entry.validate()?;
         let base = match &mut entry {
             Entry::Message { base, .. }
@@ -437,7 +456,7 @@ impl Journal {
             | Entry::Custom { base, .. }
             | Entry::CustomMessage { base, .. } => base,
         };
-        base.id = self.next_id();
+        base.id = format!("e{}", self.entries.len() + offset + 1);
         base.parent_id = self.leaf().map(str::to_string);
         base.timestamp = now();
         self.entries.push(entry);
@@ -625,9 +644,15 @@ fn upgrade_legacy_custom(entry: Entry) -> Entry {
 
 /// 直接操作日志的调用方也走相同的写入协议。Session 持有游标，无需逐条重读。
 pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
+    entry.validate()?;
     let (journal, cursor) = read_snapshot(path)?;
     if journal.entries.iter().any(|e| e.id() == entry.id()) {
         return Err(format!("重复的 entry id: {}", entry.id()));
+    }
+    if let Some(parent) = &entry.base().parent_id
+        && !journal.entries.iter().any(|e| e.id() == parent)
+    {
+        return Err(format!("parent_id 指向不存在的 entry: {parent}"));
     }
     commit(
         path,
@@ -1539,6 +1564,20 @@ mod tests {
             "{:?}",
             proj.messages[1]
         );
+    }
+
+    #[test]
+    fn invalid_append_leaves_log_readable() {
+        let dir = std::env::temp_dir().join(format!("pie-bad-entry-{}", std::process::id()));
+        let path = dir.join(FILE);
+        create(&path, &header()).unwrap();
+        let mut entry = msg("user", "hi");
+        if let Entry::Message { base, .. } = &mut entry {
+            *base = Base::new("e1", Some("missing".into()));
+        }
+        assert!(append(&path, &entry).is_err());
+        assert!(read(&path).unwrap().entries.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 落盘 → 读回（含 header 只写一次、append 追加）。

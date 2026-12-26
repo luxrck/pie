@@ -172,6 +172,7 @@ struct Persist {
     /// 只有整批同步成功才推进这两个游标。None 表示必须排他创建日志。
     saved: usize,
     cursor: Option<crate::entry::Cursor>,
+    id_offset: usize,
 }
 
 /// 附件登记：会话内副本的 `file_id` 缓存 + 文档预算流水。
@@ -426,24 +427,26 @@ impl Session {
         if self.model_info_resolved {
             return;
         }
-        self.model_info_resolved = true;
         // **显式配了 `context_window` 就不为它多发一次请求**（省一次往返，也让测试里的
         // 假端点不用多伺候一个连接）。`auto` 才问服务端；其能力信息一旦到手（比如 TUI
         // 启动时 `/model ` 候选已经拉过）就顺手用上。
         if self.config.context_window.is_none() && self.model_infos.is_none() {
             // 走**同一条**拉取路径（`models()` 顺便 `apply_model_info`），别两份实现
-            if let Err(e) = self.models().await {
+            let cancel = self.cancel.clone();
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return, // 没查完，下次回合仍可再查
+                result = self.models() => result,
+            };
+            if let Err(e) = result {
                 crate::notice::warn(format!(
                     "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
                 ));
-                return;
             }
-        }
-        // 有信息才应用：显式配了 `context_window` 且从没拉过 → 什么也不做（也不再告警，
-        // 否则每次启动都会说“端点没列出模型”，而它是我们根本没问）
-        if self.model_infos.is_some() {
+        } else if self.model_infos.is_some() {
+            // 新拉取的能力已由 models() 应用，这里只处理已有缓存。
             self.apply_model_info();
         }
+        self.model_info_resolved = true;
     }
 
     /// 把已拉到的 `GET /models` 条目应用到当前模型（窗口 / 输出上限 / 告警）。
@@ -684,9 +687,10 @@ impl Session {
             let (journal, cursor) = crate::entry::read_snapshot(&log_path)?;
             let proj = crate::entry::project(&journal, None)?;
             session.persist.saved = journal.entries.len();
+            session.persist.id_offset = journal.id_offset();
             session.persist.cursor = Some(cursor);
-            if session.title.is_none() {
-                session.title = proj.title.clone();
+            if proj.title.is_some() {
+                session.title = proj.title;
             }
             session.journal = journal;
             // 水位在 `-r` 回来之后还算不算数：日志里“压缩”出现在**最后一次用量上报之后**
@@ -705,9 +709,10 @@ impl Session {
             );
             // system prompt 一律按当前配置重建（历史里那份会过时，见 `save` 的注释）
             let mut msgs = Vec::with_capacity(proj.messages.len());
+            let prompt_id = session.journal.entries.first().map(|e| e.id());
             for (m, id) in proj.messages.into_iter().zip(proj.ids) {
-                if m.role == "system" {
-                    continue; // system 按当前配置重建，不沿用旧的
+                if m.role == "system" && id.as_deref() == prompt_id {
+                    continue; // 只重建开头的提示词，中途插入的 system 属于对话
                 }
                 msgs.push(m);
                 restored_ids.push(id);
@@ -841,6 +846,54 @@ impl Session {
                 }
             }
         }
+        // 旧格式首次保存或自动追加时，整段历史必须与新消息一起提交。
+        // 这里只建内存账本，不能逐条 record 触发自动落盘，留下只迁了一半的会话。
+        if session.persist.cursor.is_none() {
+            use crate::entry::{Base, Entry};
+            if let Some(title) = &session.title {
+                session.journal.push(Entry::Title {
+                    base: Base::new("", None),
+                    title: title.clone(),
+                    auto: true,
+                })?;
+            }
+            for event in &session.compaction.events {
+                session.journal.push(Entry::Compaction {
+                    base: Base::new("", None),
+                    compaction: crate::entry::Compaction::from_event(event),
+                })?;
+            }
+            for path in &session.compaction.windows {
+                if !session
+                    .compaction
+                    .events
+                    .iter()
+                    .any(|ev| ev.raw_path() == path)
+                {
+                    session.journal.push(Entry::Compaction {
+                        base: Base::new("", None),
+                        compaction: crate::entry::Compaction::from_event(
+                            &context::CompactEvent::Session {
+                                path: path.clone(),
+                                folded: None,
+                                tokens_before: None,
+                            },
+                        ),
+                    })?;
+                }
+            }
+            session.flush_usage();
+            for message in &restored {
+                session.journal.push_with_offset(
+                    Entry::Message {
+                        base: Base::new("", None),
+                        message: message.clone(),
+                    },
+                    0,
+                )?;
+                restored_ids.push(session.journal.leaf().map(str::to_owned));
+            }
+        }
         let window_count = window_summaries.len();
         session.messages.extend(window_summaries);
         session.messages.extend(restored);
@@ -851,7 +904,7 @@ impl Session {
         ids.extend(std::iter::repeat_n(None, session.prefix_len));
         ids.extend(std::iter::repeat_n(None, window_count));
         ids.extend(restored_ids);
-        ids.resize(session.messages.len(), None); // 老格式（v1）没有 id → 补 None
+        debug_assert_eq!(ids.len(), session.messages.len());
         session.ids = ids;
         // 工具 / 扩展状态：从 `custom` 条目重放（exec 追加聚合、`tool:*` 覆盖）
         // 重放出来的是"日志里那份"（`system` patch 折叠的结果）→ 它就是基线：
@@ -1520,11 +1573,11 @@ impl Session {
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
         let started = std::time::Instant::now();
+        // 首次查询模型能力也属于本回合，必须在任何 await 之前清掉上一轮的取消信号。
+        self.cancel.reset();
         // 当前模型的能力信息（窗口 / 输出上限 / 思考档位）：一次会话解析一次，
         // 放在 TurnStart 之前 —— 压缩水位与 `max_tokens` 都要用它。
         self.resolve_model_info().await;
-        // 取消信号是**会话级**的（不是形参）：新回合从「未取消」开始。
-        self.cancel.reset();
         // 先把出口 clone 出来（`EventBus` 内部是 `Arc`）：之后就不必再借 `self`。
         let bus = self.bus.clone();
         bus.send(Event::Session(SessionEvent::TurnStart {
@@ -1582,8 +1635,6 @@ impl Session {
                 }
             }
         }
-        // 压缩事件先攒在本地（`self.messages` 这会儿正被借出去跑回合）→ 回合末并进字段
-        let mut compacted: Vec<context::CompactEvent> = Vec::new();
 
         // 配置值拷出来（不长期借 `self.config`：后面还要 `&mut self` 做注入/降级）
         // 流式与否是**请求的属性**（`RequestOptions::stream()`：`None` = 客户端默认，即流式）——
@@ -1644,9 +1695,8 @@ impl Session {
             steps += 1;
 
             // 请求前：拿上一次 API 上报的水位判一次（本次会话还没发过请求 → 不压）
-            let (_stats, mut events) = self.maybe_compact_tracked();
+            let (_stats, events) = self.maybe_compact_tracked();
             send_compacted(&bus, &events);
-            compacted.append(&mut events);
 
             // 历史尾巴挂着**悬空的 tool_calls**（`-r` 断在工具执行中途 / 调用方注入的历史）
             // → 先把这批工具跑完再问模型。不补的话下一个请求必 400（实测：
@@ -1657,10 +1707,7 @@ impl Session {
                     "历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
                     calls.len()
                 ));
-                if self
-                    .run_tool_batch(&calls, use_parallel, &mut compacted)
-                    .await
-                {
+                if self.run_tool_batch(&calls, use_parallel).await {
                     cancelled = true;
                     break;
                 }
@@ -1669,7 +1716,7 @@ impl Session {
 
             // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
             let step = match self
-                .model_step(&mut clock, request_options, &bus, &mut compacted, &effort)
+                .model_step(&mut clock, request_options, &bus, &effort)
                 .await
             {
                 Ok(Some(step)) => step,
@@ -1692,23 +1739,11 @@ impl Session {
             }
 
             // —— 一批工具调用：并发（默认）或按模型返回顺序串行
-            if self
-                .run_tool_batch(&step.tool_calls, use_parallel, &mut compacted)
-                .await
-            {
+            if self.run_tool_batch(&step.tool_calls, use_parallel).await {
                 cancelled = true;
                 break;
             }
         }
-
-        // 会话级压缩（level 3）产出的窗口块 → 登记进 `self.compaction.windows`
-        self.compaction
-            .windows
-            .extend(compacted.iter().filter_map(|e| match e {
-                context::CompactEvent::Session { path, .. } => Some(path.clone()),
-                _ => None,
-            }));
-        self.compaction.events.append(&mut compacted);
 
         if cancelled {
             // 历史里留一条终止消息，并把它当本轮答复
@@ -1741,7 +1776,6 @@ impl Session {
         clock: &mut ThoughtClock,
         request_options: RequestOptions<'_>,
         bus: &EventBus,
-        compacted: &mut Vec<context::CompactEvent>,
         effort: &Option<String>,
     ) -> Result<Option<StepResult>, LlmError> {
         let specs = self.registry.tool_specs();
@@ -1774,7 +1808,9 @@ impl Session {
                             return Err(e);
                         }
                     }
-                } else if e.is_context_overflow() {
+                } else if e.is_context_overflow()
+                    && self.config.compaction.as_ref().is_some_and(|c| c.auto)
+                {
                     // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
                     // 无视水位强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
                     let (stats, events) = self.compact_inner(context::CompactMode::Auto);
@@ -1817,9 +1853,8 @@ impl Session {
         // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
         // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
         // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
-        let (_stats, mut events) = self.maybe_compact_tracked();
+        let (_stats, events) = self.maybe_compact_tracked();
         send_compacted(bus, &events);
-        compacted.append(&mut events);
         self.push_message(Message {
             role: "assistant".into(),
             content: result
@@ -1891,12 +1926,7 @@ impl Session {
     /// 抽出来的理由：除了"模型刚返回的那批"，`aturn` 开头还要处理**历史里悬空的**那批
     /// （`-r` 断在工具执行中途 / `Chat::chat(Prompt::Messages([.. assistant(tool_calls)]))` 注入的）——
     /// 不补执行的话，下一个请求必 400（实测：`insufficient tool messages following…`）。
-    async fn run_tool_batch(
-        &mut self,
-        tool_calls: &[ToolCall],
-        use_parallel: bool,
-        compacted: &mut Vec<context::CompactEvent>,
-    ) -> bool {
+    async fn run_tool_batch(&mut self, tool_calls: &[ToolCall], use_parallel: bool) -> bool {
         let outcomes = self.tool_call(tool_calls, use_parallel).await;
         // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
         // compaction 的 step 批次 / keep_last_steps 认定不受影响）
@@ -1936,7 +1966,9 @@ impl Session {
             msg.status = Some(out.status);
             let spill = out.body.spill.clone();
             if let Some(path) = &spill {
-                compacted.push(context::CompactEvent::tool(name, path));
+                self.compaction
+                    .events
+                    .push(context::CompactEvent::tool(name, path));
                 msg.compaction = Some(Compaction::tool(path));
             }
             self.push_message(msg);
@@ -2013,8 +2045,13 @@ impl Session {
         // 三块：① 头区声明的路径先变成附件；② 与工具自己造的附件汇成一批；③ 逐个投递。
         let declared = self.take_declared_attachments(call, out);
         let mut delivered = Vec::new();
+        let cancel = self.cancel.clone();
         for att in out.attachments.iter().chain(&declared) {
-            self.deliver_attachment(att, &mut delivered).await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = self.deliver_attachment(att, &mut delivered) => {}
+            }
         }
         delivered
     }
@@ -2071,11 +2108,12 @@ impl Session {
         purpose: Option<&str>,
     ) -> Option<Attachment> {
         let path = Path::new(raw);
+        // 与 read 一样保留原始路径，校验和投递都相对会话 cwd。
         let ext = path
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
             .unwrap_or_default();
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok(meta) = std::fs::metadata(self.effective_cwd().join(path)) else {
             crate::notice::debug(format!(
                 "{name}: attachments 里的 {} 不在了，跳过",
                 path.display()
@@ -2141,7 +2179,9 @@ impl Session {
                 return None;
             }
         };
-        let purpose = if configured == config::DocPurpose::Off {
+        let purpose = if self.config.files.purpose == config::DocPurpose::Off
+            || configured == config::DocPurpose::Off
+        {
             None
         } else if kind == config::DocKind::Data {
             Some(Purpose::UserData)
@@ -2165,10 +2205,14 @@ impl Session {
 
     /// 一条附件怎么**投递**（能不能让模型看到）：图有「上传 / 内联」两条路，文档只有上传。
     async fn deliver_attachment(&mut self, att: &Attachment, delivered: &mut Vec<Delivered>) {
+        let cwd = self.effective_cwd();
         match att {
             Attachment::Image {
                 path, mime, size, ..
-            } => self.deliver_image(path, mime, *size, delivered).await,
+            } => {
+                self.deliver_image(&cwd.join(path), mime, *size, delivered)
+                    .await
+            }
             // 文档（PDF / Office / 表格 / 电子书）：**只有上传这一条路** —— 协议不认内联的文档，
             // 所以拿不到 `file_id` 就这次不送（`read` 正文那句「看不到说明这次没能投递」兜住）。
             Attachment::File {
@@ -2177,7 +2221,10 @@ impl Session {
                 size,
                 purpose,
             } => {
-                self.deliver_file(path, mime, *size, *purpose, delivered)
+                if self.config.files.purpose == config::DocPurpose::Off {
+                    return;
+                }
+                self.deliver_file(&cwd.join(path), mime, *size, *purpose, delivered)
                     .await
             }
         }
@@ -2595,8 +2642,9 @@ impl Session {
         if self.attachments.synced {
             return;
         }
+        let result = self.llm.list_files(None).await;
         self.attachments.synced = true;
-        let items = match self.llm.list_files(None).await {
+        let items = match result {
             Ok(items) => items,
             Err(e) => {
                 crate::notice::warn(format!("附件缓存同步失败（用本地缓存继续）: {e}"));
@@ -2622,14 +2670,16 @@ impl Session {
             let kind = FileKind::of_ext(&format!(".{}", _ext.to_ascii_lowercase()));
             // 缓存键带 purpose（与 `ensure_file` 一致）。缺字段的老件/图片当 `user_data`。
             let purpose = item.purpose.as_deref().unwrap_or("user_data");
-            self.attachments.files.insert(
-                format!("{id}#{purpose}"),
-                FileEntry {
-                    file_id: item.id,
-                    expires_at: item.expires_at,
-                    kind,
-                },
-            );
+            let entry = FileEntry {
+                file_id: item.id,
+                expires_at: item.expires_at,
+                kind,
+            };
+            if entry.usable() && !entry.file_id.is_empty() {
+                self.attachments
+                    .files
+                    .insert(format!("{id}#{purpose}"), entry);
+            }
         }
     }
 
@@ -2797,7 +2847,7 @@ impl Session {
         // 第一条真正的消息会把 header + system 一起写下去（`flush_append` 从 `saved` 追加）。
         let is_message = entry.is_context_message()
             && !matches!(&entry, crate::entry::Entry::Message { message, .. } if message.role == "system");
-        let id = match self.journal.push(entry) {
+        let id = match self.journal.push_with_offset(entry, self.persist.id_offset) {
             Ok(()) => self.journal.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
                 crate::notice::warn(format!("entry 未写入（{e}）"));
@@ -2968,6 +3018,10 @@ impl Session {
 
     /// 把压缩条目逐条追加进日志（`parent_id` 自动续）。
     fn push_compaction_ops(&mut self, ops: Vec<crate::entry::Compaction>) {
+        // 重开时靠 usage 和 compaction 的先后判断水位是否过时。
+        if !ops.is_empty() && self.compaction.watermark_stale {
+            self.flush_usage();
+        }
         for compaction in ops {
             self.record(crate::entry::Entry::Compaction {
                 base: crate::entry::Base::new("", None),
@@ -3214,6 +3268,8 @@ impl Session {
             self.system.logged = Some(system_state(&self.system.prompt));
         }
         if let Some(usage) = usage {
+            self.custom_written
+                .insert("usage".into(), serde_json::to_value(&usage).unwrap());
             self.usage = usage;
         }
         for (custom_type, data) in tools {
@@ -3303,22 +3359,20 @@ impl Session {
                 tools.push((key, data));
             }
         }
-        // ② 累计用量（**覆盖**语义：token = 最近一次上报、calls 累加）→ 变了才写一条
-        let usage = serde_json::to_value(&self.usage).ok().filter(|usage| {
-            let empty = serde_json::Map::new();
-            self.custom_written
-                .get("usage")
-                .and_then(Value::as_object)
-                .unwrap_or(&empty)
-                != usage.as_object().unwrap_or(&empty)
-        });
         // 应用（先收集再写：`grouped_tool_states` 借过 `self`）
         for (key, data) in tools {
             let owner = key.trim_start_matches("tool:").to_string();
             self.push_custom(&format!("tool:{owner}"), data.clone());
             self.custom_written.insert(key, data);
         }
-        if let Some(usage) = usage {
+        self.flush_usage();
+    }
+
+    fn flush_usage(&mut self) {
+        if let Ok(usage) = serde_json::to_value(&self.usage)
+            && self.custom_written.get("usage") != Some(&usage)
+            && usage.as_object().is_some_and(|obj| !obj.is_empty())
+        {
             self.record(crate::entry::Entry::Usage {
                 base: crate::entry::Base::new("", None),
                 usage: self.usage.clone(),
@@ -3545,6 +3599,7 @@ impl Session {
                 autosave: durable,
                 saved: 0,
                 cursor: None,
+                id_offset: 0,
             },
             config: config.clone(),
             llm,
@@ -5687,7 +5742,9 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
 
         let config = Config {
+            cwd: Some(dir.clone()),
             files: config::FilesConfig {
+                purpose: config::DocPurpose::Off,
                 api: false,
                 // 内联那条路开着：能拿到 `Inline` 就证明这张图**真被解析成附件**了
                 image_fallback: true,
@@ -5701,7 +5758,7 @@ mod tests {
         out.headers.push((
             "attachments".into(),
             json!([
-                png.display().to_string(),
+                "x.png",
                 dir.join("missing.png").display().to_string(),
                 txt.display().to_string(),
                 {"path": pdf.display().to_string(), "purpose": "不是一档"},
@@ -5717,6 +5774,15 @@ mod tests {
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let delivered = rt.block_on(s.settle_output(&call, &mut out));
+        assert!(
+            s.declared_attachment(
+                "shot",
+                &json!({
+                    "path": "a.pdf", "purpose": "rich_layout_recognition"
+                })
+            )
+            .is_none()
+        );
 
         assert!(
             matches!(&delivered[..], [Delivered::Inline { .. }]),
@@ -5903,7 +5969,7 @@ mod tests {
             compaction: Some(config::CompactionConfig::default()),
             ..Config::default()
         };
-        let s = Session::load(&path, &config, llm(), registry()).expect("load");
+        let mut s = Session::load(&path, &config, llm(), registry()).expect("load");
         assert_eq!(s.messages.len(), 3, "system prompt + 窗口摘要 + 真实消息");
         assert_eq!(s.messages[0].role, "system");
         assert!(s.messages[0].compaction.is_none(), "第一条是当前提示词");
@@ -5923,6 +5989,12 @@ mod tests {
         assert!(text.contains("旧问题") && text.contains("旧答复"), "{text}");
         assert_eq!(s.messages[2].role, "user");
         assert_eq!(s.turn_count, 1, "window 摘要不是轮次");
+        s.save().unwrap();
+        fs::remove_file(path.join(META_FILE)).unwrap();
+        let back = Session::load(&path, &config, llm(), registry()).unwrap();
+        assert_eq!(back.compaction.windows, vec![block]);
+        assert_eq!(back.messages[1].content_text(), text);
+        assert_eq!(back.messages[2].content_text(), "当前问题");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7142,6 +7214,41 @@ mod tests {
         assert!(json.contains(r#""prompt_tokens":30"#), "{json}");
     }
 
+    #[test]
+    fn legacy_history_survives_first_save_and_autosave() {
+        let config = Config::default();
+        for autosave in [false, true] {
+            let dir = tmp(&format!("legacy-migration-{autosave}"));
+            write_session(
+                &dir,
+                json!({"title":"旧标题", "usage":{"calls":3}}),
+                &[
+                    json!({"role":"user","content":"旧问题"}),
+                    json!({"role":"assistant","content":"旧回复"}),
+                ],
+            );
+            let open = || Session::load(&dir, &config, llm(), registry()).unwrap();
+            let mut s = open();
+            assert!(!dir.join(crate::entry::FILE).exists());
+            if autosave {
+                s.push_user("新问题");
+            } else {
+                s.save().unwrap();
+            }
+            drop(s);
+            fs::remove_file(dir.join(META_FILE)).unwrap();
+            let mut back = open();
+            assert_eq!(back.turn_count, 1 + usize::from(autosave));
+            assert_eq!(back.messages[1].content_text(), "旧问题");
+            assert_eq!(back.messages[2].content_text(), "旧回复");
+            assert_eq!(back.title.as_deref(), Some("旧标题"));
+            assert_eq!(back.usage.calls, 3);
+            back.save().unwrap();
+            assert_eq!(open().messages.len(), back.messages.len());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// **向后兼容**：旧版写下的会话（含未知字段 / 旧 system / null token）必须能读。
     #[test]
     fn load_drops_stale_system_and_fills_reasoning() {
@@ -7597,6 +7704,61 @@ mod audit_replay {
             let _ = fs::remove_dir_all(&self.0.storage.root);
         }
     }
+    #[tokio::test]
+    async fn auto_compaction_records_each_event_once() {
+        let mut c = Case::new("auto-event");
+        c.0.base_url = crate::llm::tests::fake_sse_endpoint(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":5000}}",
+        );
+        c.0.auto_compact_threshold = Some(1000);
+        c.0.max_retries = 0;
+        let mut s = c.make("s");
+        s.model_info_resolved = true;
+        s.push_user("one");
+        s.push_message(Message::assistant("first"));
+        s.aturn(
+            "two",
+            None,
+            None,
+            RequestOptions::default().with_stream(Some(false)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.compaction.events.len(), 1);
+        assert_eq!(s.context_tokens(), None);
+        s.save().unwrap();
+        let mut back = c.open(&s.path);
+        assert_eq!(back.context_tokens(), None);
+        back.save().unwrap();
+        assert_eq!(c.open(&s.path).context_tokens(), None);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_disabled_respects_overflow() {
+        let mut c = Case::new("auto-off");
+        c.0.base_url = crate::llm::tests::fake_sse_endpoint(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ncontext_length_exceeded",
+        );
+        c.0.compaction.as_mut().unwrap().auto = false;
+        c.0.max_retries = 0;
+        let mut s = c.make("s");
+        s.model_info_resolved = true;
+        s.push_user("one");
+        s.push_message(Message::assistant("first"));
+        let err = s
+            .aturn(
+                "two",
+                None,
+                None,
+                RequestOptions::default().with_stream(Some(false)),
+            )
+            .await
+            .unwrap_err();
+        assert!(s.compaction.events.is_empty());
+        assert!(err.to_string().contains("context_length_exceeded"));
+        assert_eq!(s.compact(context::CompactMode::Turns).turns, 1);
+    }
+
     fn hist(s: &Session) -> Vec<String> {
         s.history()
             .iter()
@@ -7804,6 +7966,39 @@ mod audit_replay {
         drop(s);
         assert_eq!(before, hist(&c.open(&d)));
     }
+    #[test]
+    fn sparse_entry_ids_survive_new_messages() {
+        let c = Case::new("sparse");
+        let s = c.make("main");
+        let path = s.path.join(crate::entry::FILE);
+        crate::entry::create(&path, &s.journal.header).unwrap();
+        crate::entry::append(
+            &path,
+            &crate::entry::Entry::Message {
+                base: crate::entry::Base::new("e2", None),
+                message: Message::user("one"),
+            },
+        )
+        .unwrap();
+        let mut back = c.open(&s.path);
+        assert_eq!(back.journal.next_id(), "e3");
+        back.push_user("two");
+        back.push_message(Message::assistant("answer"));
+        c.roundtrip(back);
+    }
+
+    #[test]
+    fn mid_history_system_message_survives_reload() {
+        let c = Case::new("mid-system");
+        let mut s = c.make("main");
+        s.push_messages(vec![
+            Message::user("question"),
+            Message::system("note"),
+            Message::assistant("answer"),
+        ]);
+        c.roundtrip(s);
+    }
+
     #[test]
     fn partial_tail_survives_next_append() {
         let c = Case::new("partial");

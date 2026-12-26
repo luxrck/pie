@@ -906,18 +906,20 @@ impl LoadedExtension {
         slot.stack.lock_ok().push(event.clone());
         // 常驻 store 的 deadline 是**每次回调重装**的：不装的话第一次心跳就过期（见 `arm`）。
         arm(&mut store, EXT_EVENT_LIMIT);
-        let verdict = match self.instance.pie_ext_events().call_on_event(&mut *store) {
-            Ok(verdict) => verdict,
+        let result = self.instance.pie_ext_events().call_on_event(&mut *store);
+        let changed = slot.stack.lock_ok().pop();
+        match result {
+            Ok(verdict) => {
+                if let Some(changed) = changed {
+                    *event = changed;
+                }
+                verdict
+            }
             Err(e) => {
                 crate::notice::warn(format!("[wasm:{}] on-event 失败（放行）：{e}", self.name));
                 None
             }
-        };
-        // 取出栈顶（guest 可能改过）→ 写回调用方那份
-        if let Some(changed) = slot.stack.lock_ok().pop() {
-            *event = changed;
         }
-        verdict
     }
 
     /// 这个扩展要收哪些事件名（guest 自报；自报失败 = 空名单，什么也收不到）。

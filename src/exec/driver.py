@@ -25,6 +25,10 @@ import traceback
 # 得到 EOF，而不是把协议字节吃掉。
 proto_in = os.fdopen(os.dup(sys.stdin.fileno()), "r", encoding="utf-8", buffering=1)
 proto_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
+# 原生扩展和子进程直接读写 fd 0/1，不能让它们抢读请求或把输出混进 JSON 帧。
+with open(os.devnull, "rb") as _null:
+    os.dup2(_null.fileno(), 0)
+os.dup2(2, 1)
 sys.stdin = io.StringIO("")
 
 
@@ -194,7 +198,7 @@ def history(expand=True, turn=None):
     for msg in records:
         if not isinstance(msg, dict):
             continue
-        if msg.get("role") == "user":
+        if msg.get("role") == "user" and not msg.get("synthetic"):
             current += 1
         comp = msg.get("compaction") or {}
         kind, path = comp.get("kind"), comp.get("path")
@@ -206,7 +210,7 @@ def history(expand=True, turn=None):
             if archived:
                 for raw in archived:
                     if isinstance(raw, dict):
-                        if raw.get("role") == "user":
+                        if raw.get("role") == "user" and not raw.get("synthetic"):
                             current += 1
                         out.append(_annotate(raw, current))
                 continue
@@ -376,6 +380,10 @@ while True:
     except Exception:
         continue  # 不是给我们的行（理论上不会发生）
     rid = request.get("id")
+    if "transcript" in request:
+        _TRANSCRIPT = request["transcript"] or ""
+    if "run_dir" in request:
+        os.environ["PIE_RUN_DIR"] = request["run_dir"] or ""
     code = request.get("code", "")
     if not isinstance(code, str):
         code = str(code)

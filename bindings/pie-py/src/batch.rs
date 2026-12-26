@@ -337,9 +337,9 @@ impl PyPie {
                 }
             }
         });
-        let sub = sub.map_err(pie_error).ok();
+        let sub = sub.map_err(pie_error)?;
         Ok(crate::session::PySubscription {
-            inner: std::sync::Mutex::new(sub),
+            inner: std::sync::Mutex::new(Some(sub)),
         })
     }
 

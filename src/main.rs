@@ -96,15 +96,15 @@ struct Cli {
     no_memory: bool,
 
     /// 强制打开记忆（覆盖配置 `memory = false`）
-    #[arg(long = "memory")]
+    #[arg(long = "memory", conflicts_with = "no_memory")]
     memory: bool,
 
     /// **整份不压缩**（覆盖配置 `[compaction]`）。
     #[arg(long = "no-compaction")]
     no_compaction: bool,
 
-    /// 用默认参数打开压缩（覆盖“配置里没写 `[compaction]`”的默认关）
-    #[arg(long = "compaction")]
+    /// 打开压缩，未配置 `[compaction]` 时使用默认参数
+    #[arg(long = "compaction", conflicts_with = "no_compaction")]
     compaction: bool,
 
     /// 列出端点可用的模型 id
@@ -391,16 +391,32 @@ async fn run(cli: Cli) -> i32 {
         return 2;
     }
 
+    let workspace = match resolve_workspace(&cli) {
+        Ok(ws) => ws,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     // `pie setup`：只补缺的默认件，**不读也不改**已有配置（配置缺失/坏掉正是它要处理的情形），
     // 所以要在 `Config::load` 之前、也在启动时那发记忆种子之前接住它。
     if let Some(Cmd::Setup { global }) = cli.command.as_ref() {
         // ⚠ `Storage::from_env()` 会顺手建作用域根目录（`<ws>/.pie`）—— 任何一次 pie 启动都如此，
         // 与 setup 无关。`--global` 只影响**写什么**（配置 / 目录 / 记忆全落全局根），
         // 那个空目录仍会出现（里面不会有 config.toml）。
-        return setup_main(&config::Storage::from_env(), cli.config.as_deref(), *global);
+        let mut storage = config::Storage::from_env();
+        if workspace.is_some() {
+            storage.resync_scope(workspace.as_deref());
+        }
+        return setup_main(&storage, cli.config.as_deref(), *global);
     }
 
-    let mut config = match config::Config::load(cli.config.as_deref()) {
+    let explicit = cli.config.as_deref().filter(|p| !p.as_os_str().is_empty());
+    let loaded = match (explicit, workspace.as_deref()) {
+        (None, Some(ws)) => config::Config::load_for(ws),
+        _ => config::Config::load(explicit),
+    };
+    let mut config = match loaded {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
@@ -425,12 +441,13 @@ async fn run(cli: Cli) -> i32 {
     }
     // **workspace（项目根）**：`-w` 显式给 > 自动从 cwd 往上找（`project_root_markers`，默认 `.git`）。
     // 找不到就是 `None`：此时只靠 cwd 层 + 全局记忆，不再有“别的目录冒充项目”这回事。
-    if config.workspace.is_none() {
-        config.workspace = config::project_root_at(&cwd, &config.project_root_markers);
-    }
+    config.workspace =
+        workspace.or_else(|| config::project_root_at(&cwd, &config.project_root_markers));
     // workspace 定了 → **重新定作用域根**（有 workspace 就 `<ws>/.pie`，否则按 cwd/全局）。
     // `Storage::from_env` 那会儿只能按默认 markers 猜一次（配置还没读出来）。
-    config.storage.resync_scope(config.workspace.as_deref());
+    if !explicit.is_some_and(|p| p.is_dir()) {
+        config.storage.resync_scope(config.workspace.as_deref());
+    }
 
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
@@ -844,10 +861,7 @@ fn dump_result(session: &Session, answer: &str, mode: Mode, stat: bool, stream: 
     }
 }
 
-fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String> {
-    if let Some(m) = &cli.model {
-        config.model = m.clone();
-    }
+fn resolve_workspace(cli: &Cli) -> Result<Option<std::path::PathBuf>, String> {
     // `-w`：显式项目根（相对路径按进程 cwd 解析）。给不存在的目录直接报错，别静默退化成自动查找。
     if let Some(ws) = &cli.workspace {
         let dir = ws
@@ -856,8 +870,14 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
         if !dir.is_dir() {
             return Err(format!("--workspace {} 不是目录", dir.display()));
         }
-        config.workspace = Some(dir);
-        config.storage.resync_scope(config.workspace.as_deref());
+        return Ok(Some(dir));
+    }
+    Ok(None)
+}
+
+fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String> {
+    if let Some(m) = &cli.model {
+        config.model = m.clone();
     }
     if let Some(t) = &cli.thinking {
         // `-t off` 是给人看的写法 → 归一到配置口径 `none`
@@ -903,7 +923,7 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
         config.compaction = None;
     }
     if cli.compaction {
-        config.compaction = Some(Default::default());
+        config.compaction.get_or_insert_default();
     }
     Ok(())
 }
@@ -1318,6 +1338,16 @@ mod tests {
         Cli::parse_from(std::iter::once("pie").chain(args.iter().copied()))
     }
 
+    #[test]
+    fn enable_preserves_compaction_settings_and_flags_conflict() {
+        let mut config = config::Config::default();
+        config.compaction.get_or_insert_default().soft_ratio = 0.71;
+        apply_overrides(&mut config, &cli(&["--compaction"])).unwrap();
+        assert_eq!(config.compaction.unwrap().soft_ratio, 0.71);
+        assert!(Cli::try_parse_from(["pie", "--compaction", "--no-compaction"]).is_err());
+        assert!(Cli::try_parse_from(["pie", "--memory", "--no-memory"]).is_err());
+    }
+
     /// `-t off` 归一成配置口径的 `none`，其余值原样透传。
     #[test]
     fn thinking_off_is_normalized_to_none() {
@@ -1345,12 +1375,9 @@ mod tests {
     /// `-w` 给的是**目录**（相对路径按 cwd 解析），不存在的直接报错；`--cwd` 已移除但报错要有人话。
     #[test]
     fn workspace_flag_sets_project_root_and_cwd_is_rejected() {
-        let mut config = config::Config::default();
-        apply_overrides(&mut config, &cli(&["-w", "."])).expect("`.` 是存在的目录");
-        assert!(config.workspace.is_some());
+        assert!(resolve_workspace(&cli(&["-w", "."])).unwrap().is_some());
 
-        let mut config = config::Config::default();
-        let err = apply_overrides(&mut config, &cli(&["-w", "/definitely/not/here"]))
+        let err = resolve_workspace(&cli(&["-w", "/definitely/not/here"]))
             .expect_err("不存在的目录要报错");
         assert!(err.contains("--workspace"), "{err}");
 

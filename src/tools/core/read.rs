@@ -265,7 +265,10 @@ impl TextScan {
         } else if self.store && self.lines.is_empty() {
             // 第一行本身就超预算 → 行内切到预算处（退到字符边界）
             let text = self.decode(self.max_bytes.min(len));
-            self.cut = Some((text.len(), len));
+            // 行尾预留的一个字节装不下，但正文恰好完整时不要误报截断。
+            if text.len() < len {
+                self.cut = Some((text.len(), len));
+            }
             self.lines.push(text);
             self.full = true;
         } else if self.store {
@@ -311,6 +314,9 @@ impl Tool for Read {
         let p = super::resolve_path(&ctx, &path);
         if !p.exists() {
             return err(format!("文件不存在: {path}"));
+        }
+        if !p.is_file() {
+            return err(format!("无法读取 {path}: 不是普通文件"));
         }
         let head = match std::fs::File::open(&p).and_then(|mut f| {
             use std::io::Read;

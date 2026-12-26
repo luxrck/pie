@@ -806,7 +806,13 @@ impl Config {
     pub fn load_for(ws: &Path) -> Result<Self, ConfigError> {
         let mut storage = Storage::from_env();
         storage.resync_scope(Some(ws));
-        let mut config = Self::load_overlay(&storage)?;
+        let mut config = if storage.explicit_config_file(None).is_some() {
+            let mut config = Self::load(None)?;
+            config.storage = storage;
+            config
+        } else {
+            Self::load_overlay(&storage)?
+        };
         config.workspace = Some(ws.to_path_buf());
         Ok(config)
     }
@@ -840,24 +846,27 @@ impl Config {
             },
             // `PIE_CONFIG_FILE` 指了文件 → 只读那一份（与「显式给文件」同一条路）。
             // 没指 → 走**覆盖式**两层（全局根 → 作用域根），这是 CLI 的常规口径。
-            None => match Storage::from_env().explicit_config_file(None) {
-                Some(file) => match std::fs::metadata(&file) {
-                    Ok(meta) if meta.is_file() => (file, Storage::from_env()),
-                    Ok(_) => {
-                        return Err(ConfigError::Io(
-                            file,
-                            "PIE_CONFIG_FILE 既不是目录也不是普通文件".to_string(),
-                        ));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(ConfigError::Missing(file));
-                    }
-                    Err(e) => return Err(ConfigError::Io(file, e.to_string())),
-                },
-                None => return Self::load_overlay(&Storage::from_env()),
-            },
+            None => {
+                let storage = Storage::from_env();
+                match storage.explicit_config_file(None) {
+                    Some(file) => match std::fs::metadata(&file) {
+                        Ok(meta) if meta.is_file() => (file, storage),
+                        Ok(_) => {
+                            return Err(ConfigError::Io(
+                                file,
+                                "PIE_CONFIG_FILE 必须指向普通文件".to_string(),
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(ConfigError::Missing(file));
+                        }
+                        Err(e) => return Err(ConfigError::Io(file, e.to_string())),
+                    },
+                    None => return Self::load_overlay(&storage),
+                }
+            }
         };
-        let mut config = if path.exists() {
+        let mut config: Config = {
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
             let mut raw: toml::Table = toml::from_str(&text)
@@ -868,8 +877,6 @@ impl Config {
             toml::Value::Table(raw)
                 .try_into()
                 .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?
-        } else {
-            Config::default()
         };
         // **环境变量优先**：`OPENAI_*` 一设就盖掉配置文件里的值（换 key / 换端点
         // 不该非去改文件）；空串 / 全空白仍然算没设（见 `non_empty_var`）。
@@ -1519,6 +1526,29 @@ pub(crate) fn value_at<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_load_honors_explicit_env_file() {
+        let _g = ENV_LOCK.lock_ok();
+        let old = std::env::var_os("PIE_CONFIG_FILE");
+        let dir = std::env::temp_dir().join(format!("pie-load-for-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("override.toml");
+        std::fs::write(&file, "model = 'override'").unwrap();
+        set_env("PIE_CONFIG_FILE", &file);
+        let result = Config::load_for(&dir);
+        std::fs::remove_file(&file).unwrap();
+        let missing = Config::load_for(&dir);
+        match old {
+            Some(v) => set_env("PIE_CONFIG_FILE", v),
+            None => unset_env("PIE_CONFIG_FILE"),
+        }
+        let config = result.unwrap();
+        assert_eq!(config.model, "override");
+        assert_eq!(config.workspace.as_ref(), Some(&dir));
+        assert!(matches!(missing, Err(ConfigError::Missing(p)) if p == file));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// 覆盖式加载：**全局打底，作用域根赢**；嵌套表递归合并，数组整体替换。
     #[test]
