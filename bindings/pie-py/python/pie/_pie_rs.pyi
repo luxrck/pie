@@ -16,7 +16,7 @@ from collections.abc import (
     Sequence,
 )
 
-from ._tool import Tool
+from ._tool import Tool, _Handler
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -353,11 +353,11 @@ class Registry:
         name: str | None = ...,
         description: str | None = ...,
         parameters: Mapping[str, Any] | None = ...,
-        handler: Callable[..., str] | None = ...,
+        handler: _Handler | None = ...,
     ) -> None:
         """注册一个 Python 函数当工具（`@pie.tool` 的封装，或直接给零件）。
 
-        handler 返回值当工具结果文本；抛异常会被文本化回给模型；**必须是同步函数**。
+        支持同步和异步 handler，返回 str 或 dict。抛异常会被文本化回给模型。
         """
 
 # ---------------------------------------------------------------- 会话

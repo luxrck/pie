@@ -1067,9 +1067,7 @@ def test_tool_schema_shape_is_stable():
     async def a(x: str) -> str:
         return x
 
-    # async 现在**能**装饰（pyplugin 宿主有后台 loop，会跑协程）；**绑定跑不了** → 在
-    # `register(...)` 那一步拦（见 test_register_validates_name_duplicate_and_async）
-    assert pie.tool(cast("Any", a)).handler is a
+    assert pie.tool(a).handler is a
 
 
 def test_register_python_tool_end_to_end(env):
@@ -1117,8 +1115,8 @@ def test_python_tool_exception_is_textualized(env):
     assert "[工具错误]" in result["text"] and "炸了" in result["text"], result
 
 
-def test_register_validates_name_duplicate_and_async(env):
-    """注册期的三类错都在注册时拒掉：名字不合法 / 重名 / async handler。"""
+def test_register_validates_name_and_duplicate(env):
+    """注册时拒绝非法工具名和重名。"""
     cfg, llm, tools, _ = env
     with pytest.raises(ValueError, match="非法的工具名"):
         tools.register(name="bad name!", handler=lambda: "x")
@@ -1126,15 +1124,112 @@ def test_register_validates_name_duplicate_and_async(env):
     with pytest.raises(ValueError, match="工具已存在"):
         tools.register(name="ok", handler=lambda: "y")
 
-    async def a(x: str) -> str:
+
+@pytest.mark.parametrize("async_turn", [False, True])
+@pytest.mark.parametrize("kind", ["function", "object", "decorated_object"])
+def test_async_python_tools(env, async_turn, kind):
+    cfg, llm, tools, server = env
+    loops = []
+
+    async def fetch(query: str) -> str:
+        loops.append(asyncio.get_running_loop())
+        await asyncio.sleep(0)
+        return "found " + query
+
+    class Search:
+        async def __call__(self, query: str) -> dict:
+            return {"body": await fetch(query)}
+
+    if kind == "object":
+        tools.register(name="search", handler=Search())
+    elif kind == "decorated_object":
+        tool = pie.tool(name="search")(Search())
+        assert tool.parameters["properties"]["query"] == {"type": "string"}
+        tools.register(tool)
+    else:
+        tools.register(pie.tool(name="search")(fetch))
+    server.tool_name = "search"
+    server.tool_arguments = '{"query":"abc"}'
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    events = []
+
+    async def run():
+        answer = await session.aturn("search")
+        events.extend([ev async for ev in session.events()])
+        assert loops == [asyncio.get_running_loop()]
+        return answer
+
+    answer = asyncio.run(run()) if async_turn else session.turn("search", on_event=events.append)
+    assert answer == "搞定了"
+    assert len(loops) == 1
+    assert "found abc" in next(ev["text"] for ev in events if ev["type"] == "tool_result")
+
+
+def test_async_tool_exception(env):
+    cfg, llm, tools, server = env
+
+    async def boom() -> str:
+        await asyncio.sleep(0)
+        raise ValueError("async failure")
+
+    tools.register(name="boom", handler=boom)
+    server.tool_name, server.tool_arguments = "boom", "{}"
+    events = []
+    pie.Session.ephemeral(cfg, llm, tools).turn("boom", on_event=events.append)
+    result = next(ev["text"] for ev in events if ev["type"] == "tool_result")
+    assert "[工具错误]" in result and "async failure" in result
+
+
+def test_async_tool_stop(env):
+    cfg, llm, tools, server = env
+
+    async def run():
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def wait() -> str:
+            started.set()
+            try:
+                await asyncio.sleep(30)
+                return "late"
+            finally:
+                stopped.set()
+
+        tools.register(name="wait", handler=wait)
+        server.tool_name, server.tool_arguments = "wait", "{}"
+        session = pie.Session.ephemeral(cfg, llm, tools)
+        task = asyncio.create_task(session.aturn("wait"))
+        await asyncio.wait_for(started.wait(), 3)
+        assert session.stop()
+        await asyncio.wait_for(stopped.wait(), 3)
+        assert await asyncio.wait_for(task, 3) == "用户手动终止"
+
+    asyncio.run(run())
+
+
+def test_register_checks_both_handler_forms():
+    tools = pie.Registry()
+
+    def needs_proxy(S: pie.SessionProxy) -> str:
+        return "ok"
+
+    def positional(x: str, /) -> str:
         return x
 
-    with pytest.raises(ValueError, match="async"):
-        tools.register(name="a", handler=a)
-    # 装饰器现在**收** async（pyplugin 宿主有后台 loop 能跑协程）；绑定跑不了 → 注册那一步拦
-    decorated = pie.tool(cast("Any", a))
-    with pytest.raises(ValueError, match="async"):
-        tools.register(decorated)
+    for handler, reason in [(needs_proxy, "SessionProxy"), (positional, "只能按位置")]:
+        with pytest.raises(ValueError, match=reason):
+            tools.register(name="test", handler=cast("Any", handler))
+        with pytest.raises(ValueError, match=reason):
+            tools.register(pie.tool(name="test")(cast("Any", handler)))
+
+    with pytest.raises(TypeError, match="可调用"):
+        tools.register(name="test", handler=cast("Any", 42))
+
+    def valid(prefix: str = "", /, *, text: str) -> str:
+        """   """
+        return prefix + text
+
+    tools.register(name="test", handler=valid)
+    assert pie.tool(valid).description == "valid"
 
 
 # ---------------------------------------------------------------- M5：asyncio 入口

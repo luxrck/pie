@@ -802,4 +802,3 @@ impl PySession {
 fn busy_error_or(msg: &str) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(msg.to_string())
 }
-

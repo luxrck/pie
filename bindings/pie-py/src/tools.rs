@@ -33,6 +33,17 @@ fn check_tool_name(name: &str) -> PyResult<()> {
     }
 }
 
+/// 外层 future 被取消时，pyo3 的接收端会被丢弃，Python 任务仍需显式取消。
+struct PendingTool(Py<PyAny>);
+
+impl Drop for PendingTool {
+    fn drop(&mut self) {
+        Python::attach(|py| {
+            let _ = self.0.call_method0(py, "cancel");
+        });
+    }
+}
+
 /// Python 工具返回值 → `ToolOutput`。
 ///
 /// 与 `pyplugin` 宿主**同一套契约**（`docs/extension.md`「工具返回值」）：
@@ -188,14 +199,10 @@ impl PyRegistry {
     ///     `.name` / `.description` / `.parameters` / `.handler`）；
     ///   - `reg.register(name="x", handler=fn, description="…", parameters={...})`：直接给零件。
     ///
-    /// 注册语义：重名报 `ValueError`；handler 的返回
-    /// 值当工具结果文本（必须是 `str`）；**抛异常会被文本化**回给模型（`[工具错误] …`），
-    /// 不打断整个回合。
-    ///
-    /// ⚠ 三条纪律：
-    ///   1. handler 得是**同步**函数（绑定这条链是同步调用它；`async def` 只有 pyplugin 宿主能跑）；
-    ///   2. 它跑在 runtime 的 worker 线程上、期间持有 GIL —— 别在里面等别的线程；
-    ///   3. **别在 handler 里碰同一个 Session**（会拿到「session 正忙」，那是防死锁）。
+    /// handler 可以是同步或异步的可调用对象，按关键字传参，最终返回 str 或 dict。
+    /// 异步回合复用调用方的 asyncio 循环，同步回合为每次异步调用单独运行循环。
+    /// 重名报 ValueError。工具异常以 [工具错误] 回给模型，回合继续。
+    /// handler 里访问正在执行的同一个 Session 会报「session 正忙」。
     #[pyo3(signature = (tool=None, *, name=None, description=None, parameters=None, handler=None))]
     fn register(
         &mut self,
@@ -208,31 +215,12 @@ impl PyRegistry {
     ) -> PyResult<()> {
         // ① 解析出四个零件（两种用法都收敛到这儿）
         let (name, description, parameters, handler) = match tool {
-            Some(t) => {
-                // 注入参数 `S: SessionProxy`（会话代理）只能由 pyplugin 宿主给：绑定是**同步直调 handler** 的，
-                // 没有 `S` 可给 —— 到这里就报清楚，别等到调用时一个缺参数的 TypeError。
-                let handler = t.getattr("handler")?;
-                let takes_s: bool = py
-                    .import("pie._tool")?
-                    .getattr("_wants_proxy")?
-                    .call1((&handler,))?
-                    .extract()
-                    .unwrap_or(false);
-                if takes_s {
-                    let name: String = t.getattr("name")?.extract()?;
-                    return Err(PyValueError::new_err(format!(
-                        "工具 {name:?} 声明了会话代理 `S: SessionProxy`：它只能交给 `pie` 的 \
-                         pyplugin 宿主（`~/.pie/plugins/`）跑 —— 绑定是直接调 handler 的，没有 \
-                         会话代理可给。去掉那个参数，或把这份工具放进插件目录。"
-                    )));
-                }
-                (
-                    t.getattr("name")?.extract::<String>()?,
-                    t.getattr("description")?.extract::<String>()?,
-                    t.getattr("parameters")?,
-                    handler.unbind(),
-                )
-            }
+            Some(t) => (
+                t.getattr("name")?.extract::<String>()?,
+                t.getattr("description")?.extract::<String>()?,
+                t.getattr("parameters")?,
+                t.getattr("handler")?.unbind(),
+            ),
             None => {
                 let name = name.ok_or_else(|| {
                     PyValueError::new_err("register() 要么给 tool=，要么给 name= 与 handler=")
@@ -252,19 +240,10 @@ impl PyRegistry {
         if self.inner.names().contains(&name.as_str()) {
             return Err(PyValueError::new_err(format!("工具已存在: {name}")));
         }
-        // ② 同步 handler 才收（async 的要等 M5 的 async 入口，不然只能在一个跑着的 loop 上 await）
-        let is_async = py
-            .import("inspect")?
-            .getattr("iscoroutinefunction")?
-            .call1((handler.bind(py),))?
-            .is_truthy()?;
-        if is_async {
-            return Err(PyValueError::new_err(
-                format!(
-                    "工具 {name:?} 是 async 函数：绑定是同步调用 handler 的（拿到的会是个没 await 的协程）"
-                ) + "——写成同步函数，或把工具文件交给 `pie` 二进制的 pyplugin（`~/.pie/plugins/`）跑",
-            ));
-        }
+        // ② 两种注册方式最终都按 handler(**kwargs) 调用。
+        py.import("pie._tool")?
+            .getattr("_validate_handler")?
+            .call1((&name, handler.bind(py)))?;
         let parameters_json = crate::py_to_json(&parameters)?;
 
         // ③ 调用体：tokio 线程上 attach 回 GIL 调 Python（handler 按**关键字**传参）
@@ -274,21 +253,80 @@ impl PyRegistry {
             let handler = Python::attach(|py| handler_for_call.clone_ref(py));
             let tool_name = tool_name.clone();
             Box::pin(async move {
-                Python::attach(|py| -> tools::ToolResult {
-                    let out = (|| -> PyResult<tools::ToolOutput> {
-                        let kwargs = PyDict::new(py);
-                        if let Some(map) = args.as_object() {
-                            for (key, value) in map {
-                                kwargs.set_item(key, crate::json_to_py(py, value)?)?;
-                            }
-                        } else {
-                            return Err(PyValueError::new_err("工具参数必须是 JSON 对象"));
-                        }
-                        let raw = handler.bind(py).call((), Some(&kwargs))?;
-                        result_of(&raw, &tool_name, &ctx)
-                    })();
-                    out.map_err(|e| ToolError(format!("{e}")))
+                let error = |e: PyErr| ToolError(e.to_string());
+                let (raw, awaitable) = Python::attach(|py| -> PyResult<_> {
+                    let kwargs = PyDict::new(py);
+                    let map = args
+                        .as_object()
+                        .ok_or_else(|| PyValueError::new_err("工具参数必须是 JSON 对象"))?;
+                    for (key, value) in map {
+                        kwargs.set_item(key, crate::json_to_py(py, value)?)?;
+                    }
+                    let raw = handler.bind(py).call((), Some(&kwargs))?;
+                    // 按实际返回值判断，兼容异步 __call__ 和返回协程的普通包装函数。
+                    let awaitable = !raw.is_instance_of::<pyo3::types::PyString>()
+                        && !raw.is_instance_of::<PyDict>()
+                        && py
+                            .import("inspect")?
+                            .call_method1("isawaitable", (&raw,))?
+                            .is_truthy()?;
+                    Ok((raw.unbind(), awaitable))
                 })
+                .map_err(error)?;
+                let value = if awaitable {
+                    let (pending, coro) = Python::attach(|py| -> PyResult<_> {
+                        let call = py
+                            .import("pie._tool")?
+                            .getattr("_ToolCall")?
+                            .call1((raw,))?;
+                        let coro = call.call_method0("run")?.unbind();
+                        Ok((PendingTool(call.unbind()), coro))
+                    })
+                    .map_err(error)?;
+                    let run = async move {
+                        #[cfg(feature = "asyncio")]
+                        if let Ok(locals) =
+                            Python::attach(pyo3_async_runtimes::tokio::get_current_locals)
+                        {
+                            let fut = Python::attach(|py| {
+                                pyo3_async_runtimes::into_future_with_locals(
+                                    &locals,
+                                    coro.into_bound(py),
+                                )
+                            })
+                            .map_err(error)?;
+                            return fut.await.map_err(error);
+                        }
+                        // turn() 没有调用方循环。不能在 Tokio 的工作线程上阻塞跑 asyncio。
+                        tokio::task::spawn_blocking(move || {
+                            Python::attach(|py| {
+                                py.import("asyncio")?
+                                    .call_method1("run", (coro,))
+                                    .map(Bound::unbind)
+                            })
+                        })
+                        .await
+                        .map_err(|e| ToolError(e.to_string()))?
+                        .map_err(error)
+                    };
+                    let value = if let Some(cancel) = &ctx.cancel {
+                        tokio::select! {
+                            // 先提交协程，即使取消已就绪也由 PendingTool 通知任务清理。
+                            biased;
+                            result = run => result?,
+                            _ = cancel.cancelled() => {
+                                return Ok(tools::ToolOutput::text(pie::cancel::CANCEL_TEXT).cancelled());
+                            }
+                        }
+                    } else {
+                        run.await?
+                    };
+                    drop(pending);
+                    value
+                } else {
+                    raw
+                };
+                Python::attach(|py| result_of(value.bind(py), &tool_name, &ctx)).map_err(error)
             })
         });
 

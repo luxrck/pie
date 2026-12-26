@@ -531,13 +531,16 @@ answer = await task
 - **schema 在 Python 侧算**（`pie/_tool.py` 的 `tool()` / `_type_to_schema`，与旧纯 Python 版**逐字同款**）：
   实测同一批签名两边产出的 `definition()` **逐字相同**（`str/int/float/bool/list/dict/Optional`；
   下划线参数不进 schema；描述取 `description` → docstring 首行 → 函数名）。
-- **注册口是 `ToolRegistry.register(...)`**（写在 Rust 侧，因为原生类不能从 Python 加方法）：
+- **注册口是 `Registry.register(...)`**：
   两种用法 `register(pie.tool()(fn))` / `register(name=…, handler=…, description=…, parameters=…)`。
-  注册期就拦三类错：**名字不合法**（API 要求 `[A-Za-z0-9_-]{1,64}`）、**重名**、**async handler**（要等 M5）。
-- **调用体**：tokio worker 上 `Python::attach` 回 GIL → 参数按**关键字**传给 handler → 返回值
-  必须 `str` → 抛异常变成 `ToolError`（核心的 `dispatch_tool` 文本化成 `[工具错误] …`，回合照跑）。
-  三条纪律（**写进 docstring**）：同步函数、别在 handler 里等别的线程、**别碰同一个 Session**。
-- 回归：schema 对拍 + 端到端（模型调起来它、参数解析、结果回传）+ 异常文本化 + 三类注册期校验。
+  支持同步函数、`async def` 和实现了同步或异步 `__call__` 的对象。工具名须符合
+  `[A-Za-z0-9_-]{1,64}` 且不能重复。绑定按关键字传参，无法注入 `SessionProxy`。
+- **调用**时若 handler 返回可等待对象，绑定会等待它完成。最终结果须为 `str` 或 `dict`。
+  抛出的异常以 `[工具错误] …` 回给模型，回合继续。工具中不要操作正在执行的同一个 Session。
+- **事件循环**由调用方式决定。`await session.aturn(...)` 在调用方的 asyncio 循环运行协程，
+  适合复用绑定到该循环的异步客户端。`session.turn(...)` 在后台线程为每次异步工具调用
+  单独执行 `asyncio.run`，不要跨次复用绑定到旧循环的连接。`session.stop()` 会请求取消
+  正在运行的协程，工具可以在 `finally` 中释放资源。
 
 ### M2 补齐 + 类型存根（2026-09-23）
 

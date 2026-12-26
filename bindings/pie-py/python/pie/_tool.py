@@ -9,18 +9,22 @@
 `[tools.<名字>]` 配置塞进来），以及标注成 [`SessionProxy`] 的**第一个位置参数** `S`（会话代理）。
 标注本身就是判据 —— 没有另外的开关字段（曾有 `Tool.wants_s`，2026-11-30 删）。
 
-`async def` 也**能**装饰：`pyplugin` 宿主有后台 loop，会跑协程（同步 handler 仍走线程池）。
-**绑定**跑不了协程，所以它那边的 `Registry.register(...)` 会在注册那一步拦。
+绑定支持同步函数、异步函数和可调用对象。协程执行完后按普通工具结果处理。
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import types
 from dataclasses import dataclass
-from typing import Any, Callable, Union, get_args, get_origin, get_type_hints, overload
+from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints, overload
 
 __all__ = ["SessionProxy", "Tool", "tool"]
+
+
+_Result = Union[str, dict[str, Any]]
+_Handler = Callable[..., Union[_Result, Awaitable[_Result]]]
 
 
 class SessionProxy:
@@ -44,6 +48,14 @@ class SessionProxy:
     """
 
 
+def _handler_hints(fn: Callable[..., Any]) -> dict[str, Any]:
+    # get_type_hints 不接受普通可调用实例，注解在其绑定方法上。
+    try:
+        return get_type_hints(fn if inspect.isroutine(fn) or inspect.isclass(fn) else fn.__call__)
+    except Exception:
+        return {}
+
+
 def _wants_proxy(fn) -> bool:
     """第一个位置参数标注成 `SessionProxy` 吗（宿主 / 绑定据此决定要不要递 `S`）。
 
@@ -62,10 +74,7 @@ def _wants_proxy(fn) -> bool:
     ):
         return False
     first = params[0]
-    try:
-        anno = get_type_hints(fn).get(first.name, first.annotation)
-    except Exception:  # 解不开（环形引用 / 怪注解）→ 用原始注解
-        anno = first.annotation
+    anno = _handler_hints(fn).get(first.name, first.annotation)
     # 三种都算：同一个类 / `from __future__ import annotations` 下没解开的字符串 /
     # **另一份实现**的 `SessionProxy`（插件 `from pie import SessionProxy` 拿到的是绑定包里那个
     # 类，而宿主可能用的是内嵌那份 —— 两个类不是同一个对象）。按名字认就够了：它本来就是个
@@ -77,6 +86,48 @@ def _wants_proxy(fn) -> bool:
     )
 
 
+def _validate_handler(name: str, handler: Any) -> None:
+    """绑定按关键字调用，装饰器和直接注册共用这套检查。"""
+    if not callable(handler):
+        raise TypeError(f"工具 {name!r} 的 handler 必须可调用")
+    if _wants_proxy(handler):
+        raise ValueError(f"工具 {name!r} 需要 SessionProxy，只有 pyplugin 宿主能提供会话代理")
+    for fn in (handler, getattr(handler, "__call__", None)):
+        if inspect.isasyncgenfunction(fn):
+            raise ValueError(f"工具 {name!r} 是异步生成器，请直接返回 str 或 dict")
+    try:
+        sig = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return  # 部分内建函数没有可检查的签名
+    for arg in sig.parameters.values():
+        if arg.kind == inspect.Parameter.POSITIONAL_ONLY and arg.default is inspect.Parameter.empty:
+            raise ValueError(f"工具 {name!r} 的必填参数 {arg.name!r} 只能按位置传入，绑定按关键字调用")
+
+
+class _ToolCall:
+    """一次异步调用。Rust 放弃等待时，从工作线程取消对应的 asyncio 任务。"""
+
+    def __init__(self, value: Awaitable[_Result]) -> None:
+        self.value = value
+        self.task: asyncio.Task[Any] | None = None
+        self.cancelled = False
+
+    async def run(self) -> _Result:
+        self.task = asyncio.current_task()
+        try:
+            if self.cancelled:
+                if inspect.iscoroutine(self.value):
+                    self.value.close()
+                raise asyncio.CancelledError
+            return await self.value
+        finally:
+            self.task = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        task = self.task
+        if task is not None:
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 @dataclass
@@ -88,7 +139,7 @@ class Tool:
     parameters: dict[str, Any]
     #: 返回 `str`（原样当工具输出）或 `dict`（`{"body", "header", "state"}` —— 结构化结果，
     #: 头区由宿主渲染）。见 `docs/extension.md`「工具返回值」。
-    handler: Callable[..., str | dict[str, Any]]
+    handler: _Handler
 
     def definition(self) -> dict[str, Any]:
         """OpenAI 线上形状的工具定义（与 `Registry.tool_specs()` 里那条同形）。"""
@@ -118,7 +169,7 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
         return {"type": "array", "items": _type_to_schema(args[0] if args else str)}
     if annotation is dict or origin is dict:
         return {"type": "object"}
-    if origin is Union or origin is types.UnionType:  # typing.Union 与 PEP 604 的 `str | None`
+    if origin is Union or (origin is not None and origin is getattr(types, "UnionType", None)):
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
             return _type_to_schema(non_none[0])
@@ -128,7 +179,7 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
 
 
 @overload
-def tool(name: Callable[..., str | dict[str, Any]]) -> Tool: ...
+def tool(name: _Handler) -> Tool: ...
 
 
 @overload
@@ -136,11 +187,11 @@ def tool(
     name: str | None = None,
     description: str | None = None,
     parameters: dict[str, dict[str, Any]] | None = None,
-) -> Callable[[Callable[..., str | dict[str, Any]]], Tool]: ...
+) -> Callable[[_Handler], Tool]: ...
 
 
 def tool(
-    name: str | Callable[..., str | dict[str, Any]] | None = None,
+    name: str | _Handler | None = None,
     description: str | None = None,
     parameters: dict[str, dict[str, Any]] | None = None,
 ):
@@ -152,21 +203,18 @@ def tool(
 
     # `@tool` 裸用（不带括号）时 Python 把被装饰的函数当**第一个位置参数**递进来。
     # 不认这一种会返回 `decorate` 而不是 `Tool`：调用方（pyplugin 宿主 / 绑定）只挑 `Tool` 实例，
-    # 于是那个工具**静默消失**（连一条告警都没有），而且裸用还顺带跳过了下面那道 async 检查。
+    # 于是那个工具**静默消失**（连一条告警都没有），装饰器必须兼容裸用。
     # 真踩过 —— 所以裸用必须认。
     direct = name if name is not None and not isinstance(name, str) else None
     tool_name = name if isinstance(name, str) else None
 
-    def decorate(fn: Callable[..., str | dict[str, Any]]) -> Tool:
+    def decorate(fn: _Handler) -> Tool:
         # `__name__` 不是所有 callable 都有（`functools.partial` / 自定义对象）——
         # 以前直接 `fn.__name__` 会在那种写法上 AttributeError（静默丢掉那个工具），
         # 而且它也是类型上的错（`Callable` 不保证这个属性）。
         fname = getattr(fn, "__name__", "tool")
         sig = inspect.signature(fn)
-        try:
-            hints = get_type_hints(fn)  # 处理 `from __future__ import annotations` 的字符串注解
-        except Exception:
-            hints = {}
+        hints = _handler_hints(fn)
         props: dict[str, Any] = {}
         required: list[str] = []
         for index, (pname, param) in enumerate(sig.parameters.items(), 1):
@@ -201,7 +249,7 @@ def tool(
             props[pname] = schema
             if param.default is inspect.Parameter.empty:
                 required.append(pname)
-        desc = description or (fn.__doc__ or fname).strip().splitlines()[0]
+        desc = description or ((fn.__doc__ or "").strip() or fname).splitlines()[0]
         return Tool(
             name=tool_name or fname,
             description=desc,

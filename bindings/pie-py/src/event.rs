@@ -51,7 +51,12 @@ pub(crate) fn apply(
         let st = state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("事件状态被毒化了"))?;
-        (st.baseline.clone(), st.view.clone_ref(py), st.readonly, st.kind)
+        (
+            st.baseline.clone(),
+            st.view.clone_ref(py),
+            st.readonly,
+            st.kind,
+        )
     };
     if readonly {
         return Ok((false, false));
@@ -208,9 +213,7 @@ impl PyEvent {
         let got = self.with_view(py, |v| v.get_item(key))??;
         match got {
             Some(v) => Ok(v.unbind()),
-            None => Ok(default
-                .map(|d| d.unbind())
-                .unwrap_or_else(|| py.None())),
+            None => Ok(default.map(|d| d.unbind()).unwrap_or_else(|| py.None())),
         }
     }
 
