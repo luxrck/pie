@@ -17,7 +17,6 @@ let serial = 0,
   sessions = [],
   connecting = true,
   toastTimer,
-  undoTimer,
   frame;
 const desktop = window.__TAURI__?.core;
 
@@ -381,43 +380,13 @@ async function pin(entry) {
   await rpc(entry.pinned ? 'session/unpin' : 'session/pin', { session_id: entry.session_id });
   await list(true);
 }
-async function trash(entry) {
+async function removeSession(entry) {
   const session_id = entry.session_id;
   if (opened.get(session_id)?.sending) throw new Error('正在提交，请稍后再删除');
   await rpc('session/delete', { session_id });
   opened.delete(session_id);
   if (current?.session_id === session_id) select(null);
   await list(true);
-  clearTimeout(undoTimer);
-  const undo = $('undo');
-  undo.dataset.id = session_id;
-  undo.hidden = false;
-  undoTimer = setTimeout(() => (undo.hidden = true), 5500);
-  undo.replaceChildren(
-    '已移到废纸篓',
-    button('撤销', async () => {
-      await rpc('session/restore', { session_id });
-      if (undo.dataset.id === session_id) undo.hidden = true;
-      await list(true);
-    }),
-  );
-}
-async function trashList() {
-  const box = panel('废纸篓');
-  const result = await rpc('session/list', { trashed: true });
-  if (!result.sessions.length) box.append(node('small', '废纸篓为空'));
-  for (const { session_id, title } of result.sessions) {
-    const row = node('div', null, 'row');
-    row.append(
-      node('span', title || '新会话'),
-      button('恢复', async () => {
-        await rpc('session/restore', { session_id });
-        await list();
-        await trashList();
-      }),
-    );
-    box.append(row);
-  }
 }
 
 async function list(animate = false) {
@@ -495,7 +464,7 @@ function sidebar(animate = false) {
         fork.disabled = false;
       }
     });
-    const del = iconButton('trash', '删除', () => trash(entry));
+    const del = iconButton('trash', '删除', () => removeSession(entry));
     fork.disabled = del.disabled = busy;
     row.append(
       b,
@@ -1147,7 +1116,7 @@ function controls() {
     (!running && (s?.sending || s?.pendingInput || (!staged().length && !$('input').value.trim())));
   for (const key of ['cwd', 'model'])
     $(key).disabled = busy || !!s?.sending || connecting || commands.inAgent();
-  for (const key of ['new', 'search', 'tasks', 'trash-list']) $(key).disabled = connecting;
+  for (const key of ['new', 'search', 'tasks']) $(key).disabled = connecting;
   $('add').disabled = connecting || commands.inAgent();
 }
 function resizeInput() {
@@ -1460,7 +1429,6 @@ p.onclick = (e) => {
     p.close();
 };
 
-$('trash-list').onclick = action(trashList);
 $('search').onclick = () => {
   const anchor = $('search'),
     box = panel('搜索会话', anchor),
@@ -1533,7 +1501,6 @@ $('new').onclick = action(() => openSession());
 const compact = matchMedia('(max-width:740px)');
 function fold(hidden) {
   document.body.classList.toggle('fold', hidden);
-  (hidden ? $('dock') : document.querySelector('aside footer')).append($('undo'));
   $('history').inert = hidden;
   const toggle = $('sidebar');
   toggle.title = hidden ? '展开侧栏' : '收起侧栏';

@@ -689,7 +689,7 @@ macro_rules! topics {
 topics! {
     Opened => "session/opened", Closed => "session/closed", Renamed => "session/renamed",
     Pinned => "session/pinned", Unpinned => "session/unpinned",
-    Deleted => "session/deleted", Restored => "session/restored",
+    Deleted => "session/deleted",
     Forked => "session/forked", Saved => "session/saved",
     TurnStarted => "turn/started", TurnCompleted => "turn/completed",
     StepStarted => "step/started", StepCompleted => "step/completed",

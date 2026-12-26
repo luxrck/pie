@@ -58,9 +58,9 @@ cargo run --features web -- server --listen 127.0.0.1:0
 | `command/list` | 返回 `commands` 和 `removed`。每条命令有 `name`、`description`、`completion`、`allow_busy` |
 | `account/balance` | 查询当前端点余额，返回 `is_available` 和 `balance_infos` |
 | `session/usage` | 返回与 TUI 一致的用量报告 `report` |
-| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`turns`、`open`、`pinned`。默认排除废纸篓，传 `trashed: true` 仅列废纸篓 |
+| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`turns`、`open`、`pinned` |
 | `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
-| `session/delete`、`session/restore` | 通过 `.trashed` 标记移入废纸篓或恢复。删除当前打开的空闲会话会先保存，成功后释放租约。不会物理删除历史或云端文件 |
+| `session/delete` | 直接删掉会话目录（没有废纸篓，不可恢复）。会话开着时要求回合空闲，成功后释放租约；忙着的回合拒绝删除 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
 | `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |

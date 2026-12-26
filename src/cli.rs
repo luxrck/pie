@@ -82,7 +82,7 @@ pub fn latest_session(
                 p.file_name()
                     .is_some_and(|n| n != crate::session::STAGING_DIR)
             })
-            .filter(|p| !p.join(".trashed").exists() && session_parent(p).is_none())
+            .filter(|p| session_parent(p).is_none())
             .filter_map(|session| {
                 let file = [crate::entry::FILE, "messages.jsonl"]
                     .iter()
@@ -142,14 +142,13 @@ pub fn list_sessions(
     limit: Option<usize>,
     include_children: bool,
 ) -> Vec<SessionInfo> {
-    session_catalog(storage, limit, include_children, false)
+    session_catalog(storage, limit, include_children)
 }
 
 pub(crate) fn session_catalog(
     storage: &config::Storage,
     limit: Option<usize>,
     include_children: bool,
-    trashed: bool,
 ) -> Vec<SessionInfo> {
     // 作用域根 → 全局根（**两处都列**；同名以作用域根为准 —— 那才是 `-s` 会打开的那条）
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -170,7 +169,6 @@ pub(crate) fn session_catalog(
     let mut dirs: Vec<(std::time::SystemTime, PathBuf, u64)> = all
         .into_iter()
         // 子会话（header 里 `parent` 非空 = 某个工具开的）默认不列：它们不是"跟用户的对话"
-        .filter(|p| p.join(".trashed").exists() == trashed)
         .filter(|p| include_children || session_parent(p).is_none())
         .filter_map(|dir| {
             // 新格式是 `session.jsonl`；老会话回退到 `messages.jsonl`

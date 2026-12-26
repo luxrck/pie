@@ -52,7 +52,7 @@ impl Client {
         assert!(init["defaults"]["cwd"].is_string());
         assert!(init["defaults"]["model"].is_string());
         assert!(init["defaults"].get("thinking").is_some());
-        assert_eq!(init["events"].as_array().unwrap().len(), 39);
+        assert_eq!(init["events"].as_array().unwrap().len(), 38);
         c
     }
     fn recv(&self) -> Value {
@@ -436,8 +436,8 @@ fn attachment_chunks_are_scoped_and_roundtrip_in_real_user_history() {
 }
 
 #[test]
-fn trash_is_reversible_and_respects_session_leases() {
-    let s = Sandbox::new("rpc-trash");
+fn delete_removes_the_session_and_respects_leases() {
+    let s = Sandbox::new("rpc-delete");
     let mut owner = Client::start(&s, "http://127.0.0.1:1");
     let mut peer = Client::start(&s, "http://127.0.0.1:1");
     let id = owner.call("session/new", json!({}))["session_id"].clone();
@@ -448,24 +448,17 @@ fn trash_is_reversible_and_respects_session_leases() {
         peer.call("session/list", json!({}))["sessions"][0]["pinned"],
         true
     );
+    // 会话开着时别的连接删不得（租约）
     assert_eq!(
         peer.request("session/delete", key.clone())["error"]["code"],
         -32001
     );
+    // 删了就是删了：没有废纸篓，也恢复不了
     owner.call("session/delete", key.clone());
     assert_eq!(peer.call("session/list", json!({}))["sessions"], json!([]));
-    assert_eq!(
-        peer.call("session/list", json!({"trashed":true}))["sessions"][0]["session_id"],
-        id
-    );
+    assert!(!s.home.join("sessions").join(id.as_str().unwrap()).exists());
     assert!(peer.request("session/resume", key.clone())["error"].is_object());
-    peer.call("session/restore", key.clone());
-    peer.call("session/unpin", key.clone());
-    assert_eq!(peer.call("session/resume", key)["title"], "Keep me");
-    assert_eq!(
-        owner.call("session/list", json!({}))["sessions"][0]["pinned"],
-        false
-    );
+    assert!(peer.request("session/restore", key.clone())["error"].is_object());
     assert!(
         owner
             .events

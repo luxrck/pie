@@ -123,8 +123,7 @@ impl Connection {
             "session/list" => {
                 // Opening a session appends runtime metadata. Neither that nor a title
                 // change should move the conversation, even if timestamps tie.
-                let mut rows =
-                    crate::cli::session_catalog(store, None, false, p["trashed"] == true);
+                let mut rows = crate::cli::session_catalog(store, None, false);
                 rows.sort_by(|a, b| {
                     b.activity_at
                         .cmp(&a.activity_at)
@@ -138,31 +137,36 @@ impl Connection {
                     .collect::<Vec<_>>();
                 return Ok(Some(json!({"sessions":sessions})));
             }
-            "session/pin" | "session/unpin" | "session/delete" | "session/restore" => {
+            "session/pin" | "session/unpin" | "session/delete" => {
                 let sid = required(p, "session_id")?;
-                let row =
-                    crate::cli::session_catalog(store, None, false, method == "session/restore")
-                        .into_iter()
-                        .find(|r| r.id == sid)
-                        .ok_or("会话不存在")?;
-                let (marker, set, topic) = match method {
-                    "session/pin" => (".pinned", true, Topic::Pinned),
-                    "session/unpin" => (".pinned", false, Topic::Unpinned),
-                    "session/delete" => (".trashed", true, Topic::Deleted),
-                    _ => (".trashed", false, Topic::Restored),
-                };
-                // Keep the journal and paths intact: forks can still refer to this session.
+                let row = crate::cli::session_catalog(store, None, false)
+                    .into_iter()
+                    .find(|r| r.id == sid)
+                    .ok_or("会话不存在")?;
                 let live = self.sessions.get(sid);
-                let _lease = if live.is_none() {
+                let lease = if live.is_none() {
                     Some(crate::session::Session::acquire_lease(&row.path)?)
                 } else {
                     None
                 };
-                if topic == Topic::Deleted
-                    && let Some(live) = live
-                {
-                    live.idle()?.save()?;
+                if method == "session/delete" {
+                    // **删了就是删了**：没有废纸篓、没有撤销 —— 会话目录一起下去。
+                    if let Some(live) = live {
+                        drop(live.idle()?); // 有回合在跑就 `busy`，不给删
+                        live.view.lock_ok().notify(Topic::Deleted, json!({}));
+                        self.sessions.remove(sid);
+                    } else {
+                        self.notify_stored(sid, Topic::Deleted, json!({}));
+                    }
+                    self.uploads.clear(sid);
+                    drop(lease);
+                    std::fs::remove_dir_all(&row.path).map_err(|e| e.to_string())?;
+                    return Ok(Some(json!({})));
                 }
+                let (marker, set, topic) = match method {
+                    "session/pin" => (".pinned", true, Topic::Pinned),
+                    _ => (".pinned", false, Topic::Unpinned),
+                };
                 let path = row.path.join(marker);
                 if set {
                     std::fs::OpenOptions::new()
@@ -179,10 +183,6 @@ impl Connection {
                     live.view.lock_ok().notify(topic, json!({}));
                 } else {
                     self.notify_stored(sid, topic, json!({}));
-                }
-                if topic == Topic::Deleted {
-                    self.uploads.clear(sid);
-                    self.sessions.remove(sid);
                 }
                 return Ok(Some(json!({})));
             }

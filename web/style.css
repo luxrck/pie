@@ -215,7 +215,7 @@ aside {
 #shade {
   display: none;
 }
-#trash-list,
+#theme,
 .heading button,
 .group button {
   margin-left: auto;
@@ -707,7 +707,6 @@ aside footer,
 .dock {
   position: relative;
 }
-#undo,
 #toast {
   position: absolute;
   left: 50%;
@@ -725,17 +724,6 @@ aside footer,
   font-size: 13px;
   border-radius: 12px;
   overflow-wrap: anywhere;
-}
-#undo {
-  white-space: nowrap;
-}
-#undo button {
-  display: inline;
-  margin-left: 14px;
-  text-decoration: underline;
-}
-#undo button:hover {
-  color: inherit;
 }
 #rename {
   width: min(440px, 100%);
@@ -1243,9 +1231,6 @@ details[open] pre {
 }
 #panel.menu button:not(.icon) {
   text-align: left;
-}
-#dock:has(#undo:not([hidden])) #toast {
-  bottom: calc(100% + 60px);
 }
 body:has(#completions:not([hidden])) #toast {
   visibility: hidden;

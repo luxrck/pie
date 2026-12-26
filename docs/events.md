@@ -57,7 +57,7 @@ Server 自己排队、合并和写出，核心层不增加后台派发线程。
 | 事件域 | 事件 | 触发条件和用途 |
 | --- | --- | --- |
 | 会话 | `session/opened`、`session/closed` | 注册、订阅和租约就绪后报告打开，附 `mode = new / resume / fork`。关闭前完成收尾，避免和旧 `close` 重复 |
-| 会话列表 | `session/pinned`、`session/unpinned`、`session/deleted`、`session/restored` | Server 修改置顶或废纸篓状态后发出。未打开会话的通知见 [RPC](rpc.md#通知与反向请求) |
+| 会话列表 | `session/pinned`、`session/unpinned`、`session/deleted` | Server 修改置顶或删除会话后发出。未打开会话的通知见 [RPC](rpc.md#通知与反向请求) |
 | 会话属性 | `session/renamed`、`session/forked`、`session/saved` | 含首次自动命名。派生通知发给父会话，子会话收到 opened。显式保存成功才发 saved |
 | 回合 | `turn/started`、`turn/completed` | 一次用户提交、重试或 SDK 回合。终态带状态、步数、耗时和错误信息 |
 | 步骤 | `step/started`、`step/completed` | 一次逻辑模型决策及它产生的工具批次。网络重试沿用同一步 |
