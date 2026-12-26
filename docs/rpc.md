@@ -26,7 +26,8 @@ cargo run --features web -- server --listen 127.0.0.1:0
 每行一个 JSON-RPC 2.0 对象，请求带字符串或数字 `id`。使用命名参数，暂不支持批请求。
 先发 `initialize`。结果包含版本、服务名、可订阅的事件列表和实际能力。
 `defaults` 给出启动配置的 `model`、`cwd`、`thinking_levels` 和 `thinking`（关闭时为 `null`），客户端无需新建会话就能显示默认值。打开会话后以会话快照为准。
-未声明 `ui` 时立即释放问题回执。未声明 `reasoning` 时不发送思考正文，也不在快照中保留它。
+未声明 `ui` 时立即释放问题回执。未声明 `reasoning` 时不发送思考正文，也不在快照和历史里保留它
+（`message/completed`、`session/history`、`task/history` 的 `messages[].reasoning` 同一口径）。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"capabilities":{"ui":true,"reasoning":false}}}
@@ -66,7 +67,7 @@ cargo run --features web -- server --listen 127.0.0.1:0
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
 | `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
-| `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
+| `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、`reasoning`（仅声明 `reasoning` 能力时）、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
 | `turn/start`、`turn/retry` | 开始传 `input` 和可选的 `attachments`、`workspace_files`，重试沿用已有问题。各返回新的 `turn_id` |
 | `turn/cancel` | 传 `turn_id`。取消受理后以 `turn/completed` 为准 |
 | `event/subscribe` | `events` 数组整体替换当前过滤器。默认全量，空数组关闭领域通知。可设 `coalesce_ms` 为 0–1000，默认 35 |

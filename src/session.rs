@@ -456,8 +456,8 @@ pub(crate) fn visible_message(m: &Message) -> Option<Value> {
         }
     }
     Some(json!({
-        "role":m.role,"text":text,"attachments":m.attachments,"call_id":m.tool_call_id,
-        "tool_calls":calls,"status":m.effective_status(),"model":m.model,
+        "role":m.role,"text":text,"reasoning":m.reasoning_content,"attachments":m.attachments,
+        "call_id":m.tool_call_id,"tool_calls":calls,"status":m.effective_status(),"model":m.model,
         "thought_ms":m.thought_ms,"source":m.source,
     }))
 }

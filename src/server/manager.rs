@@ -226,7 +226,12 @@ impl Live {
         Ok(hits)
     }
 
-    pub fn inspect(path: &std::path::Path, history: bool, p: &Value) -> Result<Value, String> {
+    pub fn inspect(
+        path: &std::path::Path,
+        history: bool,
+        p: &Value,
+        reasoning: bool,
+    ) -> Result<Value, String> {
         let hits = Self::targets(path, p, p["target"].as_str().unwrap_or(""))?;
         if history {
             let [agent] = hits.as_slice() else {
@@ -246,6 +251,10 @@ impl Live {
                 .messages
                 .iter()
                 .filter_map(crate::session::visible_message)
+                .map(|mut m| {
+                    super::events::gate_reasoning(reasoning, &mut m);
+                    m
+                })
                 .collect();
             return Ok(
                 json!({"full":agent.full,"version":len,"messages":messages,"alive":agent.alive()}),

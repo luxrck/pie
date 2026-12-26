@@ -47,6 +47,7 @@ const paths = {
   terminal: 'M4 5L11 12L4 19M12 19H21',
   plus: 'M12 4V20M4 12H20',
   send: 'M12 20V4M5 11L12 4L19 11',
+  spinner: 'M21 12A9 9 0 1 1 12 3',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -184,6 +185,12 @@ async function connect() {
   controls();
 }
 
+// 活动行换文案的时刻：底部的耗时（`⠹ 正在思考… 3.4s`）从这儿算，口径与 TUI 右下角一致。
+function setInfo(s, text) {
+  if (s.info === text) return;
+  s.info = text;
+  s.infoSince = Date.now();
+}
 function receive(msg) {
   if (!msg.method) {
     const pair = pending.get(msg.id);
@@ -215,11 +222,11 @@ function receive(msg) {
     case 'turn/started':
       s.status = 'running';
       s.turn_id = p.turn_id;
-      s.info = '正在思考…';
+      setInfo(s, '正在思考…');
       break;
     case 'step/started':
       s.step = p.step;
-      s.info = '正在思考…';
+      setInfo(s, '正在思考…');
       break;
     case 'message/started':
       s.draft = { message_id: p.message_id };
@@ -229,11 +236,16 @@ function receive(msg) {
       if (s.draft?.message_id !== p.message_id) return;
       const field = msg.method === 'message/delta' ? 'text' : 'reasoning';
       s.draft[field] = (s.draft[field] || '') + p.delta;
-      s.info = field === 'text' ? '正在回复…' : '正在思考…';
+      setInfo(s, field === 'text' ? '正在回复…' : '正在思考…');
       break;
     }
     case 'message/completed':
-      if (s.draft?.message_id === p.message_id) s.draft = null;
+      if (s.draft?.message_id === p.message_id) {
+        // 草稿那张「思考过程」是否展开着：结算后换成同一条消息里的成品卡，状态得跟过去
+        if (p.message && s.draft.reasoning)
+          p.message.thinkingOpen = !!$('live').firstElementChild?.open;
+        s.draft = null;
+      }
       if (p.message) {
         if (p.message.role === 'user') {
           s.newInput = p.message;
@@ -250,7 +262,7 @@ function receive(msg) {
     case 'tool/started': {
       const waiting = msg.method === 'tool/requested';
       s.calls[key] = { ...p, status: waiting ? 'pending' : 'running' };
-      s.info = (waiting ? '等待执行 ' : '正在调用 ') + p.name;
+      setInfo(s, (waiting ? '等待执行 ' : '正在调用 ') + p.name);
       break;
     }
     case 'tool/delta': {
@@ -261,7 +273,7 @@ function receive(msg) {
     case 'tool/completed':
       s.calls[key] = { ...s.calls[key], ...p };
       if (p.status === 'denied') s.denials.set(key, p.text);
-      s.info = '';
+      setInfo(s, '');
       break;
     case 'turn/completed':
       s.pendingInput = null;
@@ -269,10 +281,12 @@ function receive(msg) {
       s.turn_id = null;
       s.draft = null;
       s.calls = Object.create(null);
-      s.info =
+      setInfo(
+        s,
         { failed: '请求失败', cancelled: '已停止', max_steps_reached: '已达到步数上限' }[
           p.status
-        ] || '';
+        ] || '',
+      );
       if (p.error) warn(p.error);
       sync(s).then(list).catch(warn);
       break;
@@ -298,7 +312,7 @@ function receive(msg) {
       warn(p.text);
       break;
     case 'ui/progress':
-      if (p.text) s.info = p.text;
+      if (p.text) setInfo(s, p.text);
       break;
     case 'ui/status':
       s.statuses[p.key] = p.text;
@@ -781,7 +795,7 @@ async function submit(retry = false, message) {
     workspace_files = [];
   let accepted = false;
   try {
-    s.info = '正在提交…';
+    setInfo(s, '正在提交…');
     controls();
     for (const f of items) {
       if (f.workspace) {
@@ -791,7 +805,7 @@ async function submit(retry = false, message) {
       }
       let attachment_id;
       for (let offset = 0; offset < f.size;) {
-        s.info = '正在传输 ' + f.name + ' · ' + Math.floor((offset / f.size) * 100) + '%';
+        setInfo(s, '正在传输 ' + f.name + ' · ' + Math.floor((offset / f.size) * 100) + '%');
         controls();
         const data = await base64(f.file.slice(offset, offset + chunkSize));
         const part = await rpc('attachment/upload', {
@@ -810,7 +824,7 @@ async function submit(retry = false, message) {
       }
     }
     if (!retry) s.pendingInput = { text };
-    s.info = '正在提交…';
+    setInfo(s, '正在提交…');
     controls();
     await rpc(retry ? 'turn/retry' : 'turn/start', {
       session_id,
@@ -822,12 +836,12 @@ async function submit(retry = false, message) {
   } finally {
     if (!accepted) {
       s.pendingInput = null;
-      s.info = '';
+      setInfo(s, '');
       for (const attachment_id of attachments)
         rpc('attachment/remove', { session_id, attachment_id }).catch(() => {});
     }
     s.sending = false;
-    if (s.info === '正在提交…') s.info = '';
+    if (s.info === '正在提交…') setInfo(s, '');
     controls();
   }
 }
@@ -848,6 +862,74 @@ function copyButton(text, label = false) {
   }
   return b;
 }
+// Inline spans inside a paragraph or a table cell: `code` and **bold**.
+function inline(el, text) {
+  for (const token of text.split(/(\x60[^\x60\n]+\x60|\*\*[^*]+\*\*)/g)) {
+    if (token.startsWith('`') && token.endsWith('`'))
+      el.append(node('code', token.slice(1, -1)));
+    else if (token.startsWith('**') && token.endsWith('**'))
+      el.append(node('strong', token.slice(2, -2)));
+    else el.append(token);
+  }
+  return el;
+}
+// A markdown table starts at a `| a | b |` line followed by a `|---|:--:|` divider.
+function tableAt(lines, j) {
+  const divider = lines[j + 1];
+  return (
+    !!lines[j]?.includes('|') &&
+    !!divider?.includes('|') &&
+    /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(divider.trim())
+  );
+}
+// Split one row into cells; a `|` inside a `code` span is content, not a separator.
+function cells(line) {
+  const out = [];
+  let cur = '',
+    code = false;
+  for (const ch of line.trim().replace(/^\|/, '').replace(/\|$/, '')) {
+    if (ch === '`') code = !code;
+    if (ch === '|' && !code) {
+      out.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  out.push(cur);
+  return out.map((c) => c.trim());
+}
+function table(lines) {
+  const wrap = node('div', null, 'table');
+  const el = node('table');
+  const align = cells(lines[1]).map((c) =>
+    c.startsWith(':') && c.endsWith(':')
+      ? 'center'
+      : c.endsWith(':')
+        ? 'right'
+        : c.startsWith(':')
+          ? 'left'
+          : '',
+  );
+  const put = (tr, tag, i, text) => {
+    const cell = node(tag);
+    if (align[i]) cell.style.textAlign = align[i];
+    tr.append(inline(cell, text ?? ''));
+  };
+  const head = cells(lines[0]);
+  const thead = node('thead');
+  const htr = node('tr');
+  head.forEach((text, i) => put(htr, 'th', i, text));
+  thead.append(htr);
+  const tbody = node('tbody');
+  for (const line of lines.slice(2)) {
+    const row = cells(line);
+    const tr = node('tr');
+    for (let i = 0; i < Math.max(head.length, row.length); i++) put(tr, 'td', i, row[i]);
+    tbody.append(tr);
+  }
+  el.append(thead, tbody);
+  wrap.append(el);
+  return wrap;
+}
 function prose(text) {
   const el = node('article', null, 'assistant');
   // Model output stays text, including inside code blocks.
@@ -862,23 +944,34 @@ function prose(text) {
       el.append(block);
       continue;
     }
-    for (const paragraph of part
+    for (const chunk of part
       .trim()
       .replace(/^(#{1,6} .+)$/gm, '$1\n')
       .split(/\n\s*\n|\n(?=#{1,6} )/)) {
-      if (!paragraph) continue;
-      const heading = paragraph.match(/^(#{1,6}) +/);
-      const section = node(heading ? 'h' + Math.min(4, heading[1].length + 1) : 'p');
-      for (const token of paragraph
-        .slice(heading?.[0].length || 0)
-        .split(/(\x60[^\x60\n]+\x60|\*\*[^*]+\*\*)/g)) {
-        if (token.startsWith('`') && token.endsWith('`'))
-          section.append(node('code', token.slice(1, -1)));
-        else if (token.startsWith('**') && token.endsWith('**'))
-          section.append(node('strong', token.slice(2, -2)));
-        else section.append(token);
+      if (!chunk) continue;
+      const lines = chunk.split('\n');
+      let para = [];
+      const flush = () => {
+        if (!para.length) return;
+        const body = para.join('\n');
+        para = [];
+        const heading = body.match(/^(#{1,6}) +/);
+        const section = node(heading ? 'h' + Math.min(4, heading[1].length + 1) : 'p');
+        inline(section, body.slice(heading?.[0].length || 0));
+        el.append(section);
+      };
+      for (let j = 0; j < lines.length; j++) {
+        if (!tableAt(lines, j)) {
+          para.push(lines[j]);
+          continue;
+        }
+        flush();
+        let end = j + 2;
+        while (end < lines.length && lines[end].includes('|')) end++;
+        el.append(table(lines.slice(j, end)));
+        j = end - 1;
       }
-      el.append(section);
+      flush();
     }
   }
   return el;
@@ -945,15 +1038,24 @@ function toolCard(c) {
 }
 
 // During token streaming only the current draft changes. Keep scroll and expanded cards intact.
+// 离底多远以内算「贴底」：跟随新消息与「回到底部」按钮的显隐共用这一条阈值。
+const nearBottom = (scroll) =>
+  scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+// 滚上去了就把那枚圆形按钮浮出来；轨迹视图里不显示。
+function updateBottom() {
+  const scroll = $('scroll');
+  $('bottom').hidden = scroll.hidden || nearBottom(scroll);
+}
 function updateDraft() {
   if (frame) return;
   frame = requestAnimationFrame(() => {
     frame = null;
     const scroll = $('scroll');
-    const follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+    const follow = nearBottom(scroll);
     renderDraft();
     if (follow) scroll.scrollTop = scroll.scrollHeight;
     controls();
+    updateBottom();
   });
 }
 function renderDraft() {
@@ -974,7 +1076,7 @@ function render(force = false) {
   const s = current,
     scroll = $('scroll'),
     feed = $('feed');
-  const follow = force || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+  const follow = force || nearBottom(scroll);
   const expanded = force ? [] : Array.from(feed.querySelectorAll('details'), (d) => d.open);
   // During tool updates the prefix through the last user input is immutable.
   // Preserve its DOM, image observers, scroll position and text selection.
@@ -1003,6 +1105,11 @@ function render(force = false) {
       else content.append(view);
       calls.delete(m.call_id);
       continue;
+    }
+    if (m.reasoning) {
+      const details = card('思考过程', m.reasoning);
+      if (m.thinkingOpen) details.open = true;
+      content.append(details);
     }
     if (m.text || m.attachments?.length) {
       if (m.role === 'user') {
@@ -1046,9 +1153,12 @@ function render(force = false) {
     );
   }
   renderDraft();
-  feed.querySelectorAll('details').forEach((d, i) => (d.open = !!expanded[i]));
+  feed.querySelectorAll('details').forEach((d, i) => {
+    if (i < expanded.length) d.open = expanded[i];
+  });
   controls();
   if (follow) scroll.scrollTop = scroll.scrollHeight;
+  updateBottom();
 }
 function schedule() {
   if (frame) cancelAnimationFrame(frame);
@@ -1087,6 +1197,35 @@ const effort = {
   max: '最高',
 };
 const effortLabel = (level) => effort[level || 'none'] || level;
+// 耗时口径同 TUI：`3.4s` / `1m03s`。
+function elapsed(ms) {
+  const secs = ms / 1000;
+  return secs < 60
+    ? secs.toFixed(1) + 's'
+    : Math.floor(secs / 60) + 'm' + String(Math.floor(secs % 60)).padStart(2, '0') + 's';
+}
+// 底部活动行：跑着就转起来并计时（`正在思考… 3.4s`，同 TUI 右下角）；空闲时只剩文字。
+function updateActivity() {
+  const s = current || defaults,
+    el = $('activity');
+  const text = [connecting ? connection : s?.info, ...Object.values(s?.statuses || {})]
+    .filter(Boolean)
+    .join(' · ');
+  if (connecting || !(s?.turn_id || s?.sending)) {
+    el.classList.remove('running');
+    if (el.textContent !== text) el.textContent = text;
+    return;
+  }
+  if (!el.classList.contains('running')) {
+    el.classList.add('running');
+    el.replaceChildren(icon('spinner'), node('span', null, 'label'), node('span', null, 'elapsed'));
+    el.querySelector('.elapsed').setAttribute('aria-hidden', 'true');
+  }
+  const label = el.querySelector('.label');
+  if (label.textContent !== text) label.textContent = text;
+  const since = (s.infoSince ||= Date.now());
+  el.querySelector('.elapsed').textContent = elapsed(Date.now() - since);
+}
 function controls() {
   const s = current || defaults,
     busy = !!s?.turn_id;
@@ -1094,12 +1233,7 @@ function controls() {
   if ($('title').textContent !== title) $('title').textContent = title;
   $('title').title = title + (current && !busy ? ' · 双击重命名' : '');
   document.title = title + ' · Pie';
-  $('activity').textContent = [
-    connecting ? connection : s?.info,
-    ...Object.values(s?.statuses || {}),
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  updateActivity();
   $('model').firstElementChild.textContent = modelName(s?.model) || '默认模型';
   $('thinking').textContent = effortLabel(s?.thinking);
   $('model').title = (s?.model || '选择模型') + ' · 思考强度 ' + effortLabel(s?.thinking);
@@ -1498,6 +1632,16 @@ $('add').onclick = () =>
     ],
   ]);
 $('new').onclick = action(() => openSession());
+$('scroll').onscroll = updateBottom;
+$('bottom').onclick = () => {
+  const scroll = $('scroll');
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  scroll.scrollTo({ top: scroll.scrollHeight, behavior });
+};
+// 活动行的耗时：转圈是 CSS 动画，这里只每 200ms 刷一次秒数。
+setInterval(() => {
+  if ($('activity').classList.contains('running')) updateActivity();
+}, 200);
 const compact = matchMedia('(max-width:740px)');
 function fold(hidden) {
   document.body.classList.toggle('fold', hidden);
@@ -1518,6 +1662,7 @@ $('input').oninput = (event) => {
 };
 window.addEventListener('resize', () => {
   resizeInput();
+  updateBottom();
   if (p.classList.contains('menu')) p.close();
 });
 $('composer').onsubmit = (e) => {

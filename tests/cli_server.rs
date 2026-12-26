@@ -259,6 +259,8 @@ fn stream_finishes_once_and_retry_does_not_duplicate_the_user() {
         delta["params"]["message_id"]
     );
     assert_eq!(complete["params"]["message"]["text"], "hello");
+    // 声明了 reasoning 能力的客户端能拿到思考正文（消费端靠它把「思考过程」挂在消息上）
+    assert_eq!(complete["params"]["message"]["reasoning"], "think");
     assert_ne!(
         first["turn_id"],
         c.call("turn/retry", key.clone())["turn_id"]

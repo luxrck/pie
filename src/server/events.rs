@@ -83,7 +83,16 @@ impl View {
         }
     }
     pub fn refresh(&mut self, s: &Session) {
-        self.messages = s.history_arc().iter().filter_map(visible_message).collect();
+        let reasoning = self.reasoning;
+        self.messages = s
+            .history_arc()
+            .iter()
+            .filter_map(visible_message)
+            .map(|mut m| {
+                gate_reasoning(reasoning, &mut m);
+                m
+            })
+            .collect();
         self.state = json!({
             "title":s.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
             "thinking_levels":s.thinking_levels(),"cwd":s.effective_cwd(),"usage":s.usage,
@@ -187,9 +196,12 @@ impl View {
                 if self.draft["message_id"] == p["message_id"] {
                     self.draft = Value::Null
                 }
-                if !p["message"].is_null() {
-                    self.messages.push(p["message"].clone());
+                let mut data = p.clone();
+                gate_reasoning(self.reasoning, &mut data["message"]);
+                if !data["message"].is_null() {
+                    self.messages.push(data["message"].clone());
                 }
+                return self.notify(f.topic, data);
             }
             ToolStarted | ToolRequested => {
                 // Requested carries the original JSON string, Started the public argument object.
@@ -328,6 +340,15 @@ impl View {
     }
 }
 
+/// 思考正文按订阅者能力（`initialize` 的 `capabilities.reasoning`）决定去留：
+/// 没声明就一个字不发 —— 快照、`message/completed` 和 `task/history` 里都不留它
+/// （见 `docs/rpc.md`）。
+pub(super) fn gate_reasoning(reasoning: bool, message: &mut Value) {
+    if !reasoning && let Some(fields) = message.as_object_mut() {
+        fields.remove("reasoning");
+    }
+}
+
 fn append(target: &mut Value, key: &str, p: &Value, limit: bool) {
     if !target[key].is_string() {
         target[key] = json!("")
@@ -446,5 +467,39 @@ mod tests {
             v.notify(Topic::StepStarted, json!({}))
         }
         assert!(v.out.stop.is_cancelled());
+    }
+
+    /// 消息里的思考正文同样按 `capabilities.reasoning` 取舍：没声明就一个字都不发，
+    /// 不管是 `message/completed` 还是快照/历史。
+    #[test]
+    fn message_reasoning_is_opt_in() {
+        let (mut v, mut rx) = setup();
+        v.fact(&Fact {
+            topic: Topic::MessageCompleted,
+            data: json!({"message_id":"m1","message":{"role":"assistant","text":"hi","reasoning":"secret"}}),
+        });
+        assert!(
+            rx.try_recv().unwrap().0["params"]["message"]
+                .get("reasoning")
+                .is_none()
+        );
+        assert!(
+            v.snapshot_with_history()["messages"][0]
+                .get("reasoning")
+                .is_none()
+        );
+        v.reasoning = true;
+        v.fact(&Fact {
+            topic: Topic::MessageCompleted,
+            data: json!({"message_id":"m2","message":{"role":"assistant","text":"hi","reasoning":"shown"}}),
+        });
+        assert_eq!(
+            rx.try_recv().unwrap().0["params"]["message"]["reasoning"],
+            "shown"
+        );
+        assert_eq!(
+            v.snapshot_with_history()["messages"][1]["reasoning"],
+            "shown"
+        );
     }
 }

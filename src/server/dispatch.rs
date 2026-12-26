@@ -440,12 +440,14 @@ impl Connection {
                 if history {
                     required(p, "target")?;
                 }
-                let (out, id, params) = (self.output.clone(), id.clone(), p.clone());
-                self.closing
-                    .spawn_blocking(move || match Live::inspect(&path, history, &params) {
+                let (out, id, params, reasoning) =
+                    (self.output.clone(), id.clone(), p.clone(), self.reasoning);
+                self.closing.spawn_blocking(move || {
+                    match Live::inspect(&path, history, &params, reasoning) {
                         Ok(data) => out.ok(id, data),
                         Err(e) => out.error(id, -32602, e),
-                    });
+                    }
+                });
                 return Ok(None);
             }
             "task/cancel" | "task/exit" if p.get("target").is_some() => {

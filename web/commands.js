@@ -187,6 +187,7 @@ const commands = (() => {
     $('scroll').hidden = false;
     input().placeholder = '给 Pie 发消息';
     controls();
+    updateBottom();
     return true;
   }
   function showTrace(title) {
@@ -195,6 +196,7 @@ const commands = (() => {
     $('trace').querySelector('strong').textContent = title;
     input().placeholder = agent ? '给 ' + title + ' 递话' : '给 Pie 发消息';
     controls();
+    updateBottom();
   }
   function renderTab() {
     if (!viewKey) return;
