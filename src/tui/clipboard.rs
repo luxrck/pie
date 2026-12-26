@@ -336,6 +336,7 @@ fn store_image(
 /// 已编码的图片字节（PNG / BMP / JPEG / GIF / WebP）→ 解码成 RGBA → PNG 落盘。
 ///
 /// 给 Linux 那条 `wl-paste` / `xclip` 后路用：它们给的是原始文件字节（如 `image/bmp`）。
+#[cfg(any(target_os = "linux", test))]
 fn store_encoded(
     storage: &crate::config::Storage,
     session_dir: Option<&Path>,
