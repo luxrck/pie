@@ -108,20 +108,22 @@ pub(crate) fn merge_compatible(
                 }
                 let a = changed_span(content, &replacements[i]);
                 let b = changed_span(content, &replacements[j]);
-                if a.0 < b.1 && b.0 < a.1 {
+                let insertion = |(s, e, text): &(usize, usize, String)| s == e && !text.is_empty();
+                let conflicting_inserts =
+                    insertion(&a) && insertion(&b) && a.0 == b.0 && a.2 != b.2;
+                if (a.0 < b.1 && b.0 < a.1) || conflicting_inserts {
                     // 改动区间相交 → 冲突（这里不 push，交给外层统一报，避免重复）
                     continue;
                 }
                 // 兼容：按改动位置把并集区间重建
                 let (start, end) = (si.min(sj), ei.max(ej));
                 let mut chunks = vec![a, b];
-                chunks.sort_by_key(|c| c.0);
+                // 同一起点先插入再替换。两个锚点要求相同的插入时只应用一次。
+                chunks.sort_by_key(|c| (c.0, c.1));
+                chunks.dedup();
                 let mut out = String::with_capacity(end - start);
                 let mut pos = start;
                 for (cs, ce, text) in chunks {
-                    if ce <= cs {
-                        continue; // 纯插入/删除的退化情况交给下面的兜底
-                    }
                     out.push_str(&content[pos..cs]);
                     out.push_str(&text);
                     pos = ce;
@@ -414,7 +416,10 @@ pub(crate) fn diff_span(start: usize, len: usize) -> String {
 impl Tool for Edit {
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self { path, edits } = self;
-        let p = super::resolve_path(&ctx, &path);
+        let p = match super::text::write_target(super::resolve_path(&ctx, &path)) {
+            Ok(p) => p,
+            Err(e) => return err(format!("无法编辑 {path}: {e}")),
+        };
         // 读-改-写整段持锁：同一文件的另一条 edit 会在这儿等（`parallel_tools` 下并发是常态，
         // 不加锁会各读一份原文、后写的覆盖先写的）。不同文件照样并行。
         let _lock = file_lock(&p).lock_owned().await;
@@ -478,8 +483,21 @@ impl Tool for Edit {
                 return String::new();
             }
             let mut best: Option<(usize, f64)> = None;
+            // 字符级比对也要有预算，避免一行压缩后的源码让失败诊断卡住工具。
+            let mut remaining = DIFF_MAX_CELLS;
             for (i, line) in c_lines.iter().enumerate() {
-                let cand: Vec<char> = line.trim().chars().collect();
+                let line = line.trim();
+                let len = line.chars().count();
+                // 长度差距过大时，即使较短的一行全部匹配，相似度也达不到 50%。
+                if len.min(anchor.len()).saturating_mul(3) < len.max(anchor.len()) {
+                    continue;
+                }
+                let cells = len.saturating_mul(anchor.len());
+                if cells > remaining {
+                    return String::new();
+                }
+                remaining -= cells;
+                let cand: Vec<char> = line.chars().collect();
                 let total = anchor.len() + cand.len();
                 let r = if total == 0 {
                     1.0
@@ -501,7 +519,10 @@ impl Tool for Edit {
             // 附近开窗口 —— 窗口 = oldText 行长 + **前端** `DIFF_CONTEXT` 行上下文，再受
             // [`DIFF_MAX_CELLS`] 约束（窗口尾部不外扩：那只会多出一堆「原文多出来的 `+`」）。
             let window = (old_lines.len() + DIFF_CONTEXT)
-                .min((DIFF_MAX_CELLS / old_lines.len().max(1)).max(8));
+                .min((DIFF_MAX_CELLS / (old_lines.len() + 1)).saturating_sub(1));
+            if window == 0 {
+                return String::new();
+            }
             let (from, to) = if c_lines.len() <= window {
                 (0, c_lines.len())
             } else {
@@ -529,12 +550,11 @@ impl Tool for Edit {
         // 「oldText 太短」，见 stats：9 次里含 `}` 这种一字符的）。
         const MAX_SHOWN: usize = 6;
         const CTX_LINES: usize = 2;
-        let occurrences = |content: &str, old: &str| -> String {
+        let occurrences = |hits: &[(usize, usize, String)], matched: usize| -> String {
             let lines: Vec<&str> = content.lines().collect();
-            let span = old.lines().count().max(1);
-            let starts: Vec<usize> = content.match_indices(old).map(|(i, _)| i).collect();
-            let mut out = vec![format!("    出现在 {} 处：", starts.len())];
-            for (k, &byte) in starts.iter().take(MAX_SHOWN).enumerate() {
+            let mut out = vec![format!("    出现在 {matched} 处：")];
+            for (k, &(byte, end, _)) in hits.iter().take(MAX_SHOWN).enumerate() {
+                let span = content[byte..end].lines().count().max(1);
                 let first = content[..byte].matches('\n').count() + 1; // 起始行（1 起）
                 let from = first.saturating_sub(1 + CTX_LINES);
                 let to = (first - 1 + span + CTX_LINES).min(lines.len());
@@ -554,12 +574,8 @@ impl Tool for Edit {
                     out.push(format!("      {mark}{n:>5}| {line}"));
                 }
             }
-            if starts.len() > MAX_SHOWN {
-                out.push(format!(
-                    "      …（超过 {} 处，只列前 {} 处）",
-                    starts.len(),
-                    MAX_SHOWN
-                ));
+            if matched > MAX_SHOWN {
+                out.push(format!("      …（共 {matched} 处，只列前 {MAX_SHOWN} 处）"));
             }
             out.join("\n")
         };
@@ -582,7 +598,15 @@ impl Tool for Edit {
                 continue;
             }
             // ① 找命中：字面用 `match_indices`；正则用 `captures_iter`（零宽直接拒）
-            let hits: Vec<(usize, usize, String)> = if e.regex {
+            // 先限制保留的命中数，避免宽匹配在检查上限之前复制数百万份 newText。
+            let mut matched = 0;
+            let mut hits = Vec::new();
+            let keep = if e.all {
+                MAX_ALL_REPLACEMENTS
+            } else {
+                MAX_SHOWN
+            };
+            if e.regex {
                 // 统一用回溯引擎（fancy-regex）：支持环视 / 反向引用；不需要回溯时它自己委托给
                 // `regex`（线性）。步数上限把它关在笼子里 —— 模型写错模式也不会把 `edit` 挂死。
                 let re = match fancy_regex::RegexBuilder::new(old)
@@ -597,7 +621,6 @@ impl Tool for Edit {
                         continue;
                     }
                 };
-                let mut hits = Vec::new();
                 let mut failure = None;
                 for caps in re.captures_iter(content) {
                     let caps = match caps {
@@ -622,20 +645,33 @@ impl Tool for Edit {
                         ));
                         break;
                     }
-                    hits.push((m.start(), m.end(), expand_groups(&caps, new)));
+                    matched += 1;
+                    if matched <= keep {
+                        let text = if e.all || matched == 1 {
+                            expand_groups(&caps, new)
+                        } else {
+                            String::new()
+                        };
+                        hits.push((m.start(), m.end(), text));
+                    }
                 }
                 if let Some(why) = failure {
                     hard.push(format!("edits[{i}].oldText 在 {path} 里：{why}"));
                     continue;
                 }
-                hits
             } else {
-                content
-                    .match_indices(old)
-                    .map(|(start, piece)| (start, start + piece.len(), new.to_string()))
-                    .collect()
-            };
-            let matched = hits.len();
+                for (start, piece) in content.match_indices(old) {
+                    matched += 1;
+                    if matched <= keep {
+                        let text = if e.all || matched == 1 {
+                            new.to_string()
+                        } else {
+                            String::new()
+                        };
+                        hits.push((start, start + piece.len(), text));
+                    }
+                }
+            }
             if matched == 0 {
                 if e.regex {
                     problems.push(format!(
@@ -683,7 +719,7 @@ impl Tool for Edit {
                 // 前者得重新 read（整个文件都可能旧了），后者只是「别凭记忆写」（不点破的话
                 // 模型会去猜缩进，白白多绕一两轮）。
                 let hash =
-                    current_hash.get_or_insert_with(|| crate::config::hash_id(content.as_bytes()));
+                    current_hash.get_or_insert_with(|| crate::config::hash_id(raw.as_bytes()));
                 // 读过的行区间：「文件没变、但**你压根没读过这一段**」是最难自查的情形，要直接点破。
                 let ranges = |mark: &ReadMark| -> String {
                     if mark.ranges.is_empty() {
@@ -720,7 +756,7 @@ impl Tool for Edit {
                     "edits[{i}].oldText 在 {path} 中出现 {matched} 次，必须唯一：{:?}",
                     clip(old)
                 )];
-                msg.push(occurrences(content, old));
+                msg.push(occurrences(&hits, matched));
                 msg.push(
                     "    提示：把 oldText 加长到能唯一确定位置（多带几行上下文），与相邻改动合并成一个 edit，\
                      或者——**确实要全量替换**时——给这条加 `\"all\": true`。"

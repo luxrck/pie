@@ -95,8 +95,10 @@ pub struct PySubscription {
 impl PySubscription {
     /// 退订（幂等）。之后不再收到任何事件。
     fn close(&self) {
-        if let Ok(mut slot) = self.inner.lock() {
-            *slot = None;
+        // Pie.on 返回非拥有句柄，单独 drop 它不会解绑。
+        let sub = self.inner.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(sub) = sub {
+            sub.close();
         }
     }
 
@@ -504,22 +506,16 @@ impl PySession {
     /// 重试**上一回合**（上一轮以错误收场时用）：不新增提问，拿同一份历史再问一次。
     ///
     /// 与 `turn` 一样是阻塞的；历史里没有用户输入 → 返回空串（什么也没做）。
-    fn retry(&self) -> PyResult<String> {
-        let guard = self
-            .inner
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| busy_error())?;
-        let mut session = guard;
-        let out = crate::runtime().block_on(async move {
-            session
-                .retry(None, None, pie::llm::RequestOptions::default())
-                .await
-        });
-        Python::attach(|py| match out {
-            Ok(text) => Ok(text),
-            Err(e) => Err(llm_error(py, e)),
+    fn retry(&self, py: Python<'_>) -> PyResult<String> {
+        let mut session = self.lock()?;
+        py.detach(|| {
+            crate::runtime().block_on(session.retry(
+                None,
+                None,
+                pie::llm::RequestOptions::default(),
+            ))
         })
+        .map_err(|e| llm_error(py, e))
     }
 
     /// `/thinking` 的候选档位：服务端给了 `effort.supported_levels` 就用它，
@@ -535,7 +531,7 @@ impl PySession {
     //   ① 事件 → `asyncio.Queue`（从 tokio 线程 `loop.call_soon_threadsafe(queue.put_nowait, ev)`
     //      —— 这一步由 Python 侧组的 `sink` 干，本模块只负责「在 tokio 线程上叫它」）；
     //   ② `task.cancel()` → Python 侧那层 glue 捕获 `CancelledError` 后调 `s.stop()`
-    //      （见 `pie/_async.py`；tokio 任务不会因为 Python 侧取消而自己停）；
+    //      （见 `pie/_async.py`；shield 让 Rust 有机会写完历史并发出结束事件）；
     //   ③ runtime 用 `pyo3_async_runtimes::tokio` 的**进程级** runtime，不随 loop 生死。
 
     /// 异步回合的底层口：把回合扔到 runtime 上跑，返回可 await 的对象。

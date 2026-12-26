@@ -332,7 +332,23 @@ pub(crate) fn launch(
     let children_for_watch = children.to_path_buf();
     // 后台读输出 + 等退出：不读会把管道的 64 KiB 写满，子进程直接卡死。
     tokio::spawn(async move {
-        let (out, err, status) = tokio::join!(drain(stdout), drain(stderr), child.wait());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = {
+            let pipes = async {
+                tokio::join!(drain(stdout, &mut out), drain(stderr, &mut err));
+            };
+            tokio::pin!(pipes);
+            tokio::select! {
+                _ = &mut pipes => child.wait().await,
+                status = child.wait() => {
+                    // 孙进程可能还持有写端。保留已读结果，不能让已退出的任务一直占槽。
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), pipes).await;
+                    status
+                }
+            }
+        };
+        let out = String::from_utf8_lossy(&out);
+        let err = String::from_utf8_lossy(&err);
         // 先记结束时刻（耗时口径：`ended - started`），再改状态
         *ended_for_watch.lock_ok() = Some(Instant::now());
         {
@@ -389,19 +405,17 @@ pub(crate) fn started_message(id: &str, pid: u32, mode: &str, dir: &Path, tasks:
 }
 
 /// 读一个管道到 EOF（`None` = 没开这个管道）。
-pub(crate) async fn drain<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) -> String {
+async fn drain<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, buf: &mut Vec<u8>) {
     let Some(mut reader) = reader else {
-        return String::new();
+        return;
     };
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
     // 上限：`--mode json` 只有一行，stderr 才可能啰嗦；1 MiB 足够且防爆内存。
-    let _ = (&mut reader).take(1024 * 1024).read_to_end(&mut buf).await;
+    let _ = (&mut reader).take(1024 * 1024).read_to_end(buf).await;
     // 达到保留上限后继续排空管道，避免长活进程下一次输出收到 broken pipe。
     if buf.len() == 1024 * 1024 {
         let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
     }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// `--mode json` 的那一行 → `(answer, usage)`。

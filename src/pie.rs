@@ -1134,7 +1134,7 @@ impl Pie {
     ///
     /// 回调拿的是 **`&mut Event`**：动作前的事件（`tool_call`）可以在里面**改写**
     /// （`name` / `arguments`，白名单见 [`crate::event::apply_rewrite`]）。
-    /// 返回的 [`crate::event::Subscription`] **丢掉就退订**，所以留着它；
+    /// 丢掉返回的句柄仍保持订阅，调用 [`crate::event::Subscription::close`] 可提前退订。
     /// 还没会话时返回 [`Error::NoConv`]（先 `chat` 或 `persist`）。
     pub fn on(
         &self,
@@ -1351,15 +1351,14 @@ impl<'a> Chat<'a> {
         }
         // 可变持有：`.tools(..)` 那一步要换掉 `Pie` 的默认（`Inner::turn` 每回合会把它同步进会话）
         let mut pie = self.pie.clone();
-        // 不粘滞：每次新的 `chat` 都从“未停”开始
+        // 先取得会话，避免返回 Busy 的调用清掉在跑回合的取消信号。
+        let mut lease = self.pie.lease()?;
         pie.inner.halt.reset();
         if pie.inner.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let inner = &self.pie.inner; // 只用来读步数/并发这些**不随步骤变**的默认
 
-        let mut lease = self.pie.lease()?;
-        let before = lease.session().usage.clone();
         let mut texts: Vec<String> = Vec::new();
         let mut last = String::new();
         // 上一轮**新增**的消息：`then` 的回调要能看到"模型刚才干了什么"（`on_turn` 用的是当轮那份）
@@ -1419,7 +1418,7 @@ impl<'a> Chat<'a> {
                             break; // 这一段跑完了 → 下一步
                         };
                         let (text, used, delta) = run_one(
-                            inner,
+                            &pie.inner,
                             lease.session(),
                             vec![Message::user(input)],
                             max_steps,
@@ -1445,9 +1444,6 @@ impl<'a> Chat<'a> {
             }
         }
 
-        let after = &lease.session().usage;
-        let calls = inner.turn_calls(before.calls, after.calls);
-        inner.record_session_usage(calls, after);
         Ok(ChatOutcome {
             texts,
             text: last,
@@ -1582,6 +1578,11 @@ impl Inner {
                 }
             }
         };
+        // 逐回合记账，后续步骤失败或取消时不能丢掉已完成请求的用量。
+        let calls = self.turn_calls(calls_before, sess.usage.calls);
+        if calls > 0 {
+            self.record_session_usage(calls, &sess.usage);
+        }
         let got = outcome?;
         let used = (sess.usage.calls - calls_before).max(0) as usize;
         // `aturn` 用「返回 `CANCEL_TEXT`」表示这一轮被取消 → 抬成错误，调用方好分支
@@ -2130,7 +2131,7 @@ async fn run_one(
     max_steps: Option<usize>,
     parallel_tools: Option<bool>,
 ) -> Result<(String, usize, Vec<Message>)> {
-    let len_before = session.messages.len();
+    let entries_before = session.journal.entries.len();
     let started = std::time::Instant::now();
     let (text, used) = inner
         .turn(session, messages, max_steps, parallel_tools, None)
@@ -2143,11 +2144,18 @@ async fn run_one(
         chars = text.chars().count(),
         "回合完成"
     );
+    // 自动压缩会缩短历史前缀，旧长度已经不能定位本轮消息。
+    let added: std::collections::HashSet<_> = session.journal.entries[entries_before..]
+        .iter()
+        .map(|e| e.id())
+        .collect();
     let delta = session
-        .messages
-        .get(len_before..)
-        .map(|s| s.to_vec())
-        .unwrap_or_default();
+        .ids
+        .iter()
+        .zip(&session.messages)
+        .filter(|(id, _)| id.as_deref().is_some_and(|id| added.contains(id)))
+        .map(|(_, m)| m.clone())
+        .collect();
     Ok((text, used, delta))
 }
 
@@ -2956,6 +2964,42 @@ mod tests {
         assert_eq!(p2.history().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[tokio::test]
+    async fn round_after_compaction_keeps_new_messages_and_stage_tools() {
+        let (url, _) = seq_endpoint(&["A", "B"]);
+        let dir = std::env::temp_dir().join(format!("pie-round-delta-{}", std::process::id()));
+        let p = pie_at(&url, &dir).tools("bash");
+        p.chat(vec![
+            Message::user("a"),
+            Message::assistant("prior"),
+            Message::assistant("more"),
+        ])
+        .await
+        .unwrap();
+        p.with_session_mut(|s| {
+            s.config.compaction = Some(crate::config::CompactionConfig::default());
+            s.config.auto_compact_threshold = Some(1);
+        });
+        let mut rounds = vec![];
+        p.chat("b")
+            .tools("read")
+            .then(|_, _| async { Some("c".into()) })
+            .max_turns(2)
+            .on_turn(|r| {
+                rounds.push(
+                    r.messages
+                        .iter()
+                        .map(Message::content_text)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(rounds[0], ["b", "B"]);
+        assert_eq!(rounds[1], ["c", "B"]);
+        assert!(p.with_session(|s| s.registry.names() == ["read"]).unwrap());
+    }
+
     /// `then` 是**循环体**：返回 `Some` 就注入一条 user 再跑一轮，`None` 结束这一段。
     #[tokio::test]
     async fn chat_then_stage_loops_until_none() {

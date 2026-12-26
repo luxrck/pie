@@ -58,6 +58,14 @@ pub async fn run(
     let watch = std::env::var_os("PIE_STARTUP").is_some();
     let mut marks: Vec<(&'static str, u128)> = Vec::new();
     let mut terminal = init_terminal()?;
+    // run 的 future 也可能被宿主直接丢弃，此时不会走到 await 后的清理。
+    struct TerminalGuard;
+    impl Drop for TerminalGuard {
+        fn drop(&mut self) {
+            suspend_terminal();
+        }
+    }
+    let guard = TerminalGuard;
     marks.push(("terminal", t0.elapsed().as_millis()));
     enable_modes();
 
@@ -66,7 +74,7 @@ pub async fn run(
     app.startup = Some((t0, marks, watch));
     let outcome = app.run(&mut terminal, rx).await;
 
-    suspend_terminal();
+    drop(guard);
     // 退出时的提示（保存失败…）留到终端恢复后再写
     match outcome {
         Ok(warning) => {

@@ -776,7 +776,10 @@ class Pie:
         那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。提示词在建会话 / 重建时才重拼。"""
 
     def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
-        """订阅事件（= Rust `Pie::on`）：回调收到 `Event`（可观察 / 可改 / 可返回 `str` 否决）。"""
+        """订阅当前会话事件。尚无会话时抛出 PieError。调用返回句柄的 close() 退订。
+
+        回调收到 Event，可观察、改写或返回 str 否决。
+        """
 
     def config(self) -> Config:
         """配置快照（= Rust `Pie::config`）。"""

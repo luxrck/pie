@@ -196,15 +196,14 @@ impl Registry {
         if let Some(values) = self.defaults.get(name) {
             inject_arg_defaults(name, values, &plugin.parameters, &mut args);
         }
-        catch_tool_panic(name, (plugin.call)(args, ctx)).await
+        catch_tool_panic(name, &plugin.call, args, ctx.named(name)).await
     }
 }
 
 /// 把一次工具调用**兜成 `Err`**：panic 不再沿 future 往上冒，而是变成一条普通的工具错误
 /// （调用方 `session` 那边和 `Err(e)` 走同一条路 → 文本化回给模型）。
 ///
-/// 为什么收口在这里：`Registry::dispatch` 是模型发起调用的唯一出口（`ToolHandle::call` 自己
-/// 直连 `CallFn`，不经过这里 —— 扩展里包装工具那条路暂时还没这层保护）。
+/// 注册表分发和扩展持有的工具句柄共用同一层保护。
 /// 内置工具（read/edit/writ/bash）、bin 工具、wasm host 回调的 panic 都从这一处过。
 ///
 /// `AssertUnwindSafe` 是必须的：`CallFn` 的捕获状态（`Arc` 共享的东西）本来就不是 `UnwindSafe`，
@@ -213,8 +212,14 @@ impl Registry {
 /// ⚠ 已知限制：`.cargo/config.toml` 的 `[unstable] build-std = ["std", "panic_abort"]` 只对
 /// **非宿主** target（ohos）生效，那里 panic 直接 abort → `catch_unwind` 兜不住；宿主构建是
 /// 正常 unwinding，行为如上。
-async fn catch_tool_panic(name: &str, fut: super::contract::BoxFuture<ToolResult>) -> ToolResult {
-    let fut = std::panic::AssertUnwindSafe(fut);
+pub(super) async fn catch_tool_panic(
+    name: &str,
+    call: &CallFn,
+    args: Value,
+    ctx: Ctx,
+) -> ToolResult {
+    // 闭包构造 Future 时也可能 panic。
+    let fut = std::panic::AssertUnwindSafe(async move { call(args, ctx).await });
     match fut.catch_unwind().await {
         Ok(result) => result,
         Err(payload) => err(format!(
@@ -519,6 +524,47 @@ mod tests {
 
     /// 工具 panic → `Err`（不是把回合炸掉）：文本里带工具名（日志里能看出是谁炸的）与 payload，
     /// 而测试自己不崩就说明 future 上的 panic 真被兜住了。
+    #[tokio::test]
+    async fn both_call_paths_catch_panics_before_polling() {
+        let reg = panicking("later").with_dynamic(
+            "early",
+            "",
+            json!({}),
+            Arc::new(|_, _| panic!("before poll")),
+        );
+        let ctx = Ctx::default();
+        let e = reg
+            .dispatch("early", &json!({}), ctx.clone())
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("before poll"));
+        for name in ["early", "later"] {
+            let handle = reg.handle(name, ctx.clone()).unwrap();
+            assert!(handle.call(json!({})).await.unwrap_err().0.contains(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_tool_sees_its_own_name() {
+        let reg = Registry::empty(HashMap::new()).with_dynamic(
+            "inner",
+            "",
+            json!({}),
+            Arc::new(|_, ctx| {
+                Box::pin(async move { Ok(crate::tools::ToolOutput::text(ctx.name)) })
+            }),
+        );
+        let ctx = Ctx::default().named("outer");
+        assert_eq!(
+            reg.dispatch("inner", &json!({}), ctx)
+                .await
+                .unwrap()
+                .body
+                .content,
+            "inner"
+        );
+    }
+
     #[tokio::test]
     async fn dispatch_turns_tool_panic_into_error() {
         let e = panicking("exploder")

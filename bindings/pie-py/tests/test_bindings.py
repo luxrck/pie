@@ -76,6 +76,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802（http.server 的命名）
         """`GET /user/balance`（查余额）；其余路径 404。"""
+        if self.path.endswith("/models") and hasattr(self.server, "models_started"):
+            self.server.models_started.set()
+            self.server.models_release.wait(5)
+            self.close_connection = True
+            return
         if not self.path.endswith("/user/balance"):
             self.send_error(404)
             return
@@ -484,6 +489,21 @@ def test_ephemeral_session_never_touches_disk(env, tmp_path):
     reopened = pie.Session.load(saved.path, cfg, llm, tools)
     assert reopened.turn_count == 1
     assert reopened.messages[-1]["content"] == "搞定了"
+
+
+def test_legacy_session_preserves_history_when_saved(env, tmp_path):
+    cfg, llm, tools, _ = env
+    path = tmp_path / "legacy"
+    path.mkdir()
+    (path / "messages.jsonl").write_text(
+        '{"role":"user","content":"旧问题"}\n{"role":"assistant","content":"旧回复"}\n',
+        encoding="utf-8",
+    )
+    session = pie.Session.load(str(path), cfg, llm, tools)
+    assert not (path / "session.jsonl").exists()
+    session.save()
+    reopened = pie.Session.load(str(path), cfg, llm, tools)
+    assert [m["content"] for m in reopened.messages[1:]] == ["旧问题", "旧回复"]
 
 
 def test_callback_may_not_reenter_the_session(env):
@@ -1180,7 +1200,8 @@ def test_async_tool_exception(env):
     assert "[工具错误]" in result and "async failure" in result
 
 
-def test_async_tool_stop(env):
+@pytest.mark.parametrize("cancel_task", [False, True])
+def test_async_tool_stop(env, cancel_task):
     cfg, llm, tools, server = env
 
     async def run():
@@ -1199,9 +1220,21 @@ def test_async_tool_stop(env):
         session = pie.Session.ephemeral(cfg, llm, tools)
         task = asyncio.create_task(session.aturn("wait"))
         await asyncio.wait_for(started.wait(), 3)
-        assert session.stop()
+        if cancel_task:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        else:
+            assert session.stop()
+            assert await asyncio.wait_for(task, 3) == "用户手动终止"
         await asyncio.wait_for(stopped.wait(), 3)
-        assert await asyncio.wait_for(task, 3) == "用户手动终止"
+        call, result, end = session.messages[-3:]
+        assert result["role"] == "tool"
+        assert result["tool_call_id"] == call["tool_calls"][0]["id"]
+        assert result["status"] == "cancelled"
+        assert end["content"] == "用户手动终止"
+        server.answer = "继续"
+        assert await session.aturn("下一轮") == "继续"
 
     asyncio.run(run())
 
@@ -1326,11 +1359,42 @@ def test_aturn_forwards_per_call_knobs(env):
     assert body["response_format"] == {"type": "json_object"}
 
 
+def test_retry_releases_gil(env):
+    cfg, _, tools, server = env
+    cfg.timeout_seconds = 1.5
+    cfg.max_retries = 0
+    server.answer = "retry ok"
+    session = pie.Session.ephemeral(cfg, pie.LlmClient(cfg), tools)
+    session.push_user("重试这条")
+    # 假服务也需要 GIL 才能处理请求。
+    assert session.retry() == "retry ok"
+    assert [m["content"] for m in session.messages if m["role"] == "user"] == ["重试这条"]
+
+
+def test_stop_during_model_lookup(env):
+    cfg, llm, tools, server = env
+    cfg.context_window = None
+    server.models_started = threading.Event()
+    server.models_release = threading.Event()
+    session = pie.Session.ephemeral(cfg, llm, tools)
+
+    async def run():
+        task = asyncio.create_task(session.aturn("取消"))
+        try:
+            assert await asyncio.to_thread(server.models_started.wait, 3)
+            assert session.stop()
+            assert await asyncio.wait_for(task, 1) == "用户手动终止"
+            assert not server.requests
+        finally:
+            server.models_release.set()
+
+    asyncio.run(run())
+
+
 def test_aturn_cancel_really_stops_the_turn(env):
     """`task.cancel()` → 真的停住（模型请求还挂着也要立刻返回），之后会话仍可用。
 
-    这是 M5 三个坑里最要命的那个：tokio 任务不会因为 Python 侧取消而自己停，
-    所以 `pie/_async.py` 捕 `CancelledError` 后要调 `session.stop()`。
+    Python 侧调 session.stop() 后要等 Rust 写完历史并发出 turn_done。
     """
     import asyncio
     import time as _time
@@ -1346,11 +1410,13 @@ def test_aturn_cancel_really_stops_the_turn(env):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        async def drain():
-            async for _ in session.events():
-                pass
 
-        await asyncio.wait_for(drain(), timeout=1)
+        async def drain():
+            return [ev["type"] async for ev in session.events()]
+
+        events = await asyncio.wait_for(drain(), timeout=1)
+        assert events[-1] == "turn_done"
+        assert session.messages[-1]["content"] == "用户手动终止"
         return _time.monotonic() - started
 
     elapsed = asyncio.run(run())
@@ -1358,16 +1424,7 @@ def test_aturn_cancel_really_stops_the_turn(env):
 
     # 锁已释放、历史合法 → 还能接着聊（取消没把会话弄坏）
     server.delay = 0.0
-    for _ in range(20):  # 等 Rust 侧收尾（正常几毫秒）
-        try:
-            assert session.turn("再来一次") == "搞定了"
-            break
-        except RuntimeError:
-            import time as __time
-
-            __time.sleep(0.05)
-    else:
-        pytest.fail("取消之后会话一直锁着")
+    assert session.turn("再来一次") == "搞定了"
 
 
 def test_registered_tool_can_return_a_dict(env):
@@ -1874,6 +1931,24 @@ def test_fork_named_and_recv(env, tmp_path):
         return await writer.chat("写开头")
 
     assert asyncio.run(flow())["text"]
+
+
+def test_pie_subscription_close_unsubscribes(env, tmp_path):
+    cfg, _, _, _ = env
+    p = pie.Pie(config=cfg)
+    seen = []
+    with pytest.raises(pie.PieError, match="没有会话"):
+        p.on("*", seen.append)
+    p = p.at(tmp_path / "sub")
+    sub = p.on("message", seen.append)
+    p.inject("test", "first", True)
+    assert seen
+    sub.close()
+    sub.close()
+    assert sub.closed
+    seen.clear()
+    p.inject("test", "second", True)
+    assert not seen
 
 
 def test_chat_then_accepts_an_async_callback(env, tmp_path):

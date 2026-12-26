@@ -577,6 +577,40 @@ impl LlmResult {
     pub fn is_empty(&self) -> bool {
         self.content.as_deref().is_none_or(|c| c.trim().is_empty()) && self.tool_calls.is_empty()
     }
+
+    /// 两条响应路径都在组装完毕后检查。工具参数仍由 agent 解析，但缺少配对信息
+    /// 的调用不能进入历史，否则下一轮无法把工具结果对应到唯一的调用。
+    fn checked(mut self) -> Result<Self, LlmError> {
+        if self.is_empty() {
+            return Err(LlmError::Incomplete {
+                what: format!(
+                    "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
+                    self.reasoning_content
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .count()
+                ),
+            });
+        }
+        let mut ids = std::collections::HashSet::new();
+        for (i, call) in self.tool_calls.iter_mut().enumerate() {
+            if call.id.trim().is_empty() || call.function.name.trim().is_empty() {
+                return Err(LlmError::Incomplete {
+                    what: format!("第 {} 个工具调用缺少 id 或函数名", i + 1),
+                });
+            }
+            if !ids.insert(&call.id) {
+                return Err(LlmError::Incomplete {
+                    what: format!("第 {} 个工具调用的 id 重复", i + 1),
+                });
+            }
+            if call.kind.is_empty() {
+                call.kind = "function".into();
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// 流式增量（定义已搬去 [`crate::event`]；这里再导出，`crate::llm::ChunkEvent` 路径不变）。
@@ -646,8 +680,7 @@ pub enum LlmError {
     /// 只吐过思考不算 —— 思考不进消息流，重来不会重复）。
     ///
     /// **服务端返回了空回复**（思考完就 `finish_reason`、既没正文也没 `tool_calls`）也走这一支：
-    /// 两个成功出口（[`StreamState::into_result`] / `complete_once`）就地判它失败，于是进
-    /// `with_retry` 的退避重试（见 [`empty_reply`]）。
+    /// 两个成功出口都由 `LlmResult::checked` 判它失败，于是进 `with_retry` 的退避重试。
     Incomplete { what: String },
 }
 
@@ -764,19 +797,6 @@ impl LlmError {
             LlmError::Transport(e) => format!("{}: {}", type_prefix(e), chain(e)),
             other => one_line(&other.to_string()),
         }
-    }
-}
-
-/// 「服务端返回了空回复」那句话（`Incomplete` 的一支，`retryable()` 为真 → 进 `with_retry`）。
-///
-/// 两个成功出口共用它：流式 [`StreamState::into_result`] 与非流式 `complete_once` ——
-/// 服务端偶尔「思考完就 finish」，思考内容不算答复，那种回复写进历史会让之后每一轮 400。
-fn empty_reply(reasoning: Option<&str>) -> LlmError {
-    LlmError::Incomplete {
-        what: format!(
-            "服务端返回了空回复（没有正文也没有工具调用，思考 {} 字）",
-            reasoning.unwrap_or("").chars().count()
-        ),
     }
 }
 
@@ -1059,7 +1079,7 @@ impl LlmClient {
             // ⚠ **不**设 client 级 `.timeout()`：那作用在**整个请求（含 body）**上，流式长回答
             // （尤其 high 思考 + 大上下文）超过了就被砍，而且 reqwest 会把它归成 Decode，
             // 报成误导的「error decoding response body」。这里只限建连，其余等待点各自限时：
-            // 非流式 `send_json` 整体限时，流式 `send` 限响应头、`stream_once` 按**静默期**限数据块。
+            // `send` 限响应头和错误体，成功响应的流式和非流式都按**静默期**限数据块。
             .connect_timeout(timeout)
             .user_agent(concat!("pie/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -1127,14 +1147,31 @@ impl LlmClient {
 
     /// 发请求 + 检查状态码：**等响应头**（含读错误体）这一段受 `timeout` 限制。
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, LlmError> {
-        let fut = async {
-            let resp = req.send().await.map_err(LlmError::Transport)?;
-            check_status(resp).await
-        };
-        match tokio::time::timeout(self.timeout, fut).await {
-            Ok(r) => r,
-            Err(_) => Err(self.timeout_error("响应头")),
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let resp = tokio::time::timeout_at(deadline, req.send())
+            .await
+            .map_err(|_| self.timeout_error("响应头"))?
+            .map_err(LlmError::Transport)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
         }
+        // 读错误体沿用原截止时间。即便读不完，也要按已收到的状态码决定是否重试。
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        let body = match tokio::time::timeout_at(deadline, resp.text()).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(e)) => format!("读取错误响应失败: {e}"),
+            Err(_) => "读取错误响应超时".into(),
+        };
+        Err(LlmError::Api {
+            status: status.as_u16(),
+            body,
+            retry_after,
+        })
     }
 
     /// 非流式的一次完整往返：发请求 → 读完整 JSON。
@@ -1328,11 +1365,7 @@ impl LlmClient {
                     usage: parsed.usage.unwrap_or_default(),
                     reasoning_content: choice.message.reasoning_content,
                 };
-                // 空回复当失败（否则交上去就是一条写不进历史的回复）→ 交给 `with_retry`
-                if result.is_empty() {
-                    return Err(empty_reply(result.reasoning_content.as_deref()));
-                }
-                Ok(result)
+                result.checked()
             },
             |attempt, e| default_retry(self.max_retries, attempt, e),
         )
@@ -1435,7 +1468,15 @@ impl LlmClient {
             |attempt, e| {
                 if answered.load(Ordering::Relaxed) {
                     Retry::Give // 已吐过正文 / 工具调用 → 重来会重复内容，原样往上抛
-                } else if with_usage.load(Ordering::Relaxed) && e.status() == Some(400) {
+                } else if with_usage.load(Ordering::Relaxed)
+                    && let LlmError::Api {
+                        status: 400, body, ..
+                    } = e
+                    && {
+                        let msg = body.to_ascii_lowercase();
+                        msg.contains("stream_options") || msg.contains("include_usage")
+                    }
+                {
                     with_usage.store(false, Ordering::Relaxed); // 摘掉 stream_options 重来，不占重试额度
                     Retry::Now
                 } else {
@@ -1715,25 +1756,6 @@ impl LlmError {
     }
 }
 
-/// 非 2xx → `LlmError::Api`（带上 status / 原文 / `Retry-After`）。
-async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, LlmError> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    let retry_after = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<f64>().ok());
-    let body = resp.text().await.unwrap_or_default();
-    Err(LlmError::Api {
-        status: status.as_u16(),
-        body,
-        retry_after,
-    })
-}
-
 /// 本次重试前等待的秒数：**优先服务端 `Retry-After`**，否则 `max(1.0, random(0, max_delay))`。
 ///
 /// 429/503 常带 `Retry-After`（服务端说多久后再来，比瞎退避准），夹在 `[1.0, 60.0]`：
@@ -1764,7 +1786,7 @@ struct StreamState {
 impl StreamState {
     /// 吞一个流式块。
     ///
-    /// 返回 `Err` 只有一种情形：**流里带了 `{"error": …}` 块**。这种块没有 `choices`，
+    /// 流内错误和无法归并的调用都要中止。**流里带了 `{"error": …}` 块**时没有 `choices`，
     /// 不特地认出来就会被"choices 为空 → 忽略"吞掉，最后只剩前面那点增量。
     fn absorb<F>(
         &mut self,
@@ -1805,13 +1827,16 @@ impl StreamState {
             }
         }
         for tc in delta.tool_calls.unwrap_or_default() {
-            let index = tc.index.unwrap_or(0) as usize;
+            let index = tc.index.unwrap_or(0);
             let (name, arguments) = match tc.function {
                 Some(f) => (f.name.unwrap_or_default(), f.arguments.unwrap_or_default()),
                 None => (String::new(), String::new()),
             };
             let slot = self.tool_calls.entry(index).or_default();
             if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                if !slot.id.is_empty() && slot.id != id {
+                    return Err(self.broken(&format!("工具调用 index {index} 对应多个 id")));
+                }
                 slot.id = id;
             }
             if !name.is_empty() {
@@ -1848,24 +1873,13 @@ impl StreamState {
     /// 服务端偶尔「思考完就 `finish_reason`」—— 既没正文也没 `tool_calls` 的 assistant
     /// 写进历史就会被服务端判 400（`content or tool_calls must be set`），所以宁可当失败重发。
     fn into_result(self) -> Result<LlmResult, LlmError> {
-        if self.content.trim().is_empty() && self.tool_calls.is_empty() {
-            return Err(empty_reply(Some(&self.reasoning)));
-        }
-        Ok(self.finish())
-    }
-
-    fn finish(mut self) -> LlmResult {
-        for slot in self.tool_calls.values_mut() {
-            if slot.kind.is_empty() {
-                slot.kind = "function".into();
-            }
-        }
         LlmResult {
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
             tool_calls: self.tool_calls.into_values().collect(),
             usage: self.usage,
         }
+        .checked()
     }
 }
 
@@ -1963,7 +1977,7 @@ struct StreamDelta {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct StreamToolCall {
-    index: Option<i64>,
+    index: Option<usize>,
     id: Option<String>,
     function: Option<StreamFunction>,
 }
@@ -2060,7 +2074,7 @@ fn wrong_json_message(status: u16, ctype: &str, body: &[u8], err: &serde_json::E
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     // 单线程的测试里用 `Cell` 计数就行（`Send` 约束只对 spawn 出去的 future 有意义）
     use std::cell::Cell;
@@ -2108,7 +2122,7 @@ mod tests {
     }
 
     /// 只服务一次：`max_retries = 0` 的用例一次请求一条连接。
-    fn fake_sse_endpoint(body: &'static str) -> String {
+    pub(crate) fn fake_sse_endpoint(body: &'static str) -> String {
         fake_sse_endpoint_seq(vec![body])
     }
 
@@ -2121,6 +2135,84 @@ mod tests {
             ..Default::default()
         };
         LlmClient::new(&config).expect("client")
+    }
+
+    #[tokio::test]
+    async fn stalled_error_body_keeps_http_status() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
+            // 只回响应头，等客户端自己断开。
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        });
+        let mut client = sse_client(&url);
+        client.timeout = Duration::from_millis(500);
+        let err = client.fetch_models().await.unwrap_err();
+        assert_eq!(err.status(), Some(401), "{err}");
+        assert!(!err.retryable());
+    }
+
+    #[tokio::test]
+    async fn stream_400_preserves_context_errors() {
+        let url = fake_sse_endpoint(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ncontext_length_exceeded",
+        );
+        let err = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.is_context_overflow(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stream_400_unsupported_usage_still_falls_back() {
+        let url = fake_sse_endpoint_seq(vec![
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nUnknown parameter: stream_options",
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\ndata: [DONE]",
+            ),
+        ]);
+        let out = sse_client(&url)
+            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out.content.as_deref(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_tool_calls_never_reach_dispatch() {
+        let streamed = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let plain = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            r#"{"choices":[{"message":{"content":"ok","tool_calls":[{"id":"a","function":{}}]}}]}"#,
+        );
+        for (stream, response) in [(true, streamed), (false, plain)] {
+            let err = sse_client(&fake_sse_endpoint(response))
+                .complete(
+                    &[],
+                    &[],
+                    RequestOptions::default().with_stream(Some(stream)),
+                    |_| {},
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, LlmError::Incomplete { .. }), "{err}");
+        }
     }
 
     /// **本文件里最重要的一条回归**：流在结束标记之前断掉，绝不能当成功。
@@ -3071,6 +3163,41 @@ mod tests {
     }
 
     #[test]
+    fn stream_does_not_merge_different_calls_into_one_slot() {
+        let mut state = StreamState::default();
+        let err = absorb_json(
+            &mut state,
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"id":"a","function":{"name":"read"}},
+                {"id":"b","function":{"name":"bash"}}
+            ]}}]}),
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Incomplete { .. }));
+    }
+
+    #[test]
+    fn stream_rejects_duplicate_tool_ids() {
+        let mut state = StreamState::default();
+        absorb_json(
+            &mut state,
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"a","function":{"name":"read"}},
+                {"index":1,"id":"a","function":{"name":"bash"}}
+            ]}}]}),
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(matches!(
+            state.into_result(),
+            Err(LlmError::Incomplete { .. })
+        ));
+    }
+
+    #[test]
     fn stream_state_merges_tool_call_deltas_by_index() {
         let mut state = StreamState::default();
         let answered = AtomicBool::new(false);
@@ -3092,7 +3219,7 @@ mod tests {
             state.finished,
             "`finish_reason` 该把终态标志置上（只置标志、不提前收工）"
         );
-        let result = state.finish();
+        let result = state.into_result().unwrap();
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].function.name, "read");
         assert_eq!(result.tool_calls[0].function.arguments, r#"{"path":"a"}"#);

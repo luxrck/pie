@@ -213,7 +213,7 @@ fn aturn_async(
 | # | 问题 | 说明 | 做法 |
 |---|---|---|---|
 | ① | 事件流怎么给 | `on_event` 回调会在 tokio 线程上跑 → 又回到 §5.1 里被否掉的「跨线程 attach GIL 调 Python」，且回调抛异常要跨 FFI 边界处理 | 事件推给一个 Python `asyncio.Queue`（从 tokio 线程 `loop.call_soon_threadsafe(queue.put_nowait, ev)`），Python 侧 `async for ev in s.events()` —— **channel 的 async 版**，用户代码仍不在 tokio 线程里跑 |
-| ② | 取消语义 | **`task.cancel()` 不会停 Rust 侧的 future**（tokio 任务照跑到结束）→ 用户以为停了、模型还在烧 token | 显式桥接：`tokio::select!` 监听 `Cancel`；另给 `s.stop()`，并让 `aturn_async` 的 awaitable 在收到 `CancelledError` 时触发同一个 `Cancel`（需要一层自定义 awaitable / `__del__`，是这块最容易错的地方） |
+| ② | 取消语义 | 直接取消底层 future 可能跳过历史回填和结束事件 | `Session.aturn` 用 `asyncio.shield` 保护底层 future，收到取消后调用 `session.stop()` 并等待 Rust 收尾 |
 | ③ | loop / runtime 生命周期 | `future_into_py` 要求调用时处于运行中的 asyncio loop；同一进程两个 loop、或 `asyncio.run()` 跑两次 → runtime 与 loop 配对、退出时残留任务（`coroutine was never awaited` / loop closed 后才 resolve）都是常见故障 | 用 `pyo3_async_runtimes::tokio::get_runtime()`（**进程级** runtime，不随 loop 生死），而不是每个 loop 建一个；并文档化「一个进程一个 loop 最稳」 |
 
 **为什么示例默认写同步**（不是因为做不到）：
@@ -496,8 +496,9 @@ answer = await task
   1. **事件怎么给**：`sink` 从 tokio 线程被调用，只做 `loop.call_soon_threadsafe(queue.put_nowait, ev)`
      （`asyncio.Queue` 不是线程安全的）；回合结束时推一个 `None` → 胶水换成哨兵 → `async for` 自然结束。
      用户代码**仍然不在 tokio 线程上跑**。
-  2. **取消**：`task.cancel()` 不会停 tokio 任务 → 胶水捕 `CancelledError` 后调 `session.stop()`。
-     实测：模型请求挂着 3s，`task.cancel()` 后 **0.30s** 返回，且会话立刻还能用（取消没弄坏历史）。
+  2. **取消**：对正在执行的 `Session.aturn` 调用 `task.cancel()` 后，等待该任务会收到
+     `CancelledError`。此时 Rust 已完成工具消息配对、历史写入和 `turn_done` 事件派发，
+     可以立即复用会话。同步工具如果仍在阻塞，取消也要等待它返回。
   3. **loop / runtime 生命周期**：runtime 是进程级的，不随 loop 生死；**一个进程一个 loop 最稳**
      （写进模块 docstring）。
 - 依赖：`pyo3-async-runtimes 0.29`（feature 名是 **`tokio-runtime`**，不是 `tokio`）+ optional，

@@ -4,8 +4,8 @@
 
 1. **事件怎么给**：Rust 侧从 tokio 线程回调，只能经 `loop.call_soon_threadsafe(queue.put_nowait, ev)`
    ——`asyncio.Queue` 不是线程安全的。用户代码仍然不在 tokio 线程上跑。
-2. **取消语义**：`task.cancel()` **不会**停 Rust 侧的 future（tokio 任务照跑到结束）→ 这里捕
-   `CancelledError` 后调 `session.stop()`，才真能停住模型请求与 shell 子进程。
+2. **取消语义**：用 `shield` 保护 Rust 回合，收到取消后调 `session.stop()`，
+   让 Rust 中断请求、回填工具结果并发完结束事件，再向调用方抛出 `CancelledError`。
 3. **loop / runtime 生命周期**：Rust 侧用的是**进程级** runtime（`pyo3_async_runtimes::tokio`），
    不随 asyncio loop 生死；但事件队列是按 loop 的 —— **一个进程一个 loop 最稳**
    （`asyncio.run()` 跑两次：第二次的事件队列是新 loop 的，没问题；跨线程同时用两个 loop 才要小心）。
@@ -79,9 +79,21 @@ async def aturn(
             response_format,
         )
         try:
-            return await fut
+            return await asyncio.shield(fut)
         except asyncio.CancelledError:
-            session.stop()
+            if not fut.done():
+                session.stop()
+            # 不能直接取消底层 future，否则 Rust 没机会写完历史或发 turn_done。
+            # 收尾期间再次 cancel 也不能打断它，调用者仍然收到最初的取消。
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not fut.cancelled():
+                fut.exception()
             raise
     finally:
         # 参数校验失败或 future 被取消时，Rust 可能没机会发结束事件。
