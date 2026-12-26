@@ -86,7 +86,7 @@ impl Spec {
 }
 
 /// 取消 / 超时怎么打断这次请求：给进程组发 `sig`（**尽量保住状态**），
-/// 再等 `grace` 里驱动自己回帧；及时回就算成功，否则按组 `SIGKILL`（丢状态，下次懒重启）。
+/// 再等 `grace` 里驱动自己回帧；及时回就保留解释器，否则按组 `SIGKILL`。
 ///
 /// （以前还有个「直接 kill、不商量」的变体，只服务 pyplugin 的取消；repl 只用协商式，删了。）
 #[derive(Clone, Copy, Debug)]
@@ -100,11 +100,60 @@ pub struct Interrupt {
 pub enum Outcome {
     Reply(Value),
     Cancelled,
-    TimedOut,
+    NotStarted,
+    TimedOut(Option<Value>),
+}
+
+/// 排队、启动、写入和等应答共用同一个截止时间。
+pub async fn stopped(cancel: Option<&Cancel>, deadline: Option<tokio::time::Instant>) -> Outcome {
+    tokio::select! {
+        _ = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Outcome::Cancelled,
+        _ = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        } => Outcome::NotStarted,
+    }
+}
+
+// Future 被调用方丢弃时也不能留下半帧或仍在运行的单元格。
+struct InFlight<'a> {
+    host: &'a PyHost,
+    id: u64,
+    pid: u32,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.host.pending.lock_ok().remove(&self.id).is_some() {
+            self.host.terminate(self.pid);
+        }
+    }
 }
 
 /// `id` →（**进程代**，应答通道）。见模块头「应答路由带进程代」。
 type Pending = Arc<Mutex<HashMap<u64, (u64, oneshot::Sender<Value>)>>>;
+
+/// 握手也可能被取消。子进程、同组后代及 stderr 读取任务共用同一个生命周期。
+struct HostProcess {
+    child: Child,
+    stderr: tokio::task::AbortHandle,
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        self.stderr.abort();
+        if let Some(pid) = self.child.id() {
+            cancel::kill_group(pid, cancel::SIGKILL);
+        }
+    }
+}
 
 /// 驱动正文超过这么多字节就**落临时文件**，不用 `-c` 传。
 ///
@@ -129,6 +178,7 @@ pub struct PyHost {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     /// 当前进程的 pid（0 = 没有）——信号路径**只读它，不碰锁**（取消要能立刻发出去）。
     pid: Arc<AtomicU32>,
+    shutdown: Mutex<Option<(u32, Cancel)>>,
     pending: Pending,
     next_id: AtomicU64,
     generation: AtomicU64,
@@ -172,6 +222,7 @@ impl PyHost {
             driver_file,
             stdin: Arc::new(AsyncMutex::new(None)),
             pid: Arc::new(AtomicU32::new(0)),
+            shutdown: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -230,11 +281,16 @@ impl PyHost {
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
 
+        self.stderr_tail.lock_ok().clear();
         let stderr_task = tokio::spawn(stderr_loop(
             stderr,
             Arc::clone(&self.stderr_tail),
             spec.stderr_prefix.clone(),
         ));
+        let process = HostProcess {
+            child,
+            stderr: stderr_task.abort_handle(),
+        };
 
         let mut reader = BufReader::new(stdout);
         let mut first = String::new();
@@ -269,11 +325,15 @@ impl PyHost {
             },
         };
         // 清单读完了才交棒：读线程接着用同一个 `BufReader`（它可能已经把后续字节缓冲进去了）。
-        self.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
+        let pid = process.child.id().unwrap_or(0);
+        let shutdown = Cancel::new();
+        *self.shutdown.lock_ok() = Some((pid, shutdown.clone()));
+        self.pid.store(pid, Ordering::SeqCst);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         tokio::spawn(reader_loop(
             reader,
-            child,
+            process,
+            shutdown,
             // 读线程不能持有写端，否则最后一个宿主释放后双方都还在等对方关闭。
             Arc::downgrade(&self.stdin),
             Arc::clone(&self.pending),
@@ -286,31 +346,28 @@ impl PyHost {
     }
 
     /// 确保有一个活着的进程（懒重启；重启时清单丢掉——调用方早就用过了）。
-    async fn ensure(&self) -> Result<(), String> {
+    async fn ensure(&self) -> Result<tokio::sync::MutexGuard<'_, Option<ChildStdin>>, String> {
         let mut guard = self.stdin.lock().await;
         if guard.is_none() || self.pid.load(Ordering::SeqCst) == 0 {
             *guard = None;
             let (_, stdin) = self.spawn().await?;
             *guard = Some(stdin);
         }
-        Ok(())
+        Ok(guard)
     }
 
     pub async fn request(
         &self,
         payload: Value,
         cancel: Option<&Cancel>,
-        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
         interrupt: Interrupt,
     ) -> Result<Outcome, String> {
         if !payload.is_object() {
             return Err(format!("[{}] 请求体必须是 JSON 对象", self.spec.label));
         }
-        if cancel.is_some_and(Cancel::is_cancelled) {
-            return Ok(Outcome::Cancelled);
-        }
-        self.ensure().await?;
-
+        let stop = stopped(cancel, deadline);
+        tokio::pin!(stop);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = payload;
         msg["id"] = json!(id); // 上面查过是对象
@@ -320,9 +377,14 @@ impl PyHost {
 
         let (tx, mut rx) = oneshot::channel();
         let pid;
+        let _in_flight;
         {
             // 锁只护「挂上应答通道 + 写一行」，不等应答：应答可以乱序回来。
-            let mut guard = self.stdin.lock().await;
+            let mut guard = tokio::select! {
+                biased;
+                reason = &mut stop => return Ok(reason),
+                ready = self.ensure() => ready?,
+            };
             let Some(stdin) = guard.as_mut() else {
                 return Err(format!("[{}] 宿主没起来", self.spec.label));
             };
@@ -335,15 +397,23 @@ impl PyHost {
                 }
                 pending.insert(id, (generation, tx));
             }
-            let written = async {
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await
-            }
-            .await;
+            _in_flight = InFlight {
+                host: self,
+                id,
+                pid,
+            };
+            let written = tokio::select! {
+                reason = &mut stop => return Ok(match reason {
+                    Outcome::Cancelled => Outcome::Cancelled,
+                    _ => Outcome::TimedOut(None),
+                }),
+                result = async {
+                    stdin.write_all(line.as_bytes()).await?;
+                    stdin.flush().await
+                } => result,
+            };
             if let Err(e) = written {
                 // 写不进去 = 管道断了（进程刚死）→ 标记待重启，本次调用算失败
-                self.terminate(pid);
-                self.pending.lock_ok().remove(&id);
                 return Err(format!(
                     "[{}] 写请求失败: {e}{}",
                     self.spec.label,
@@ -352,22 +422,7 @@ impl PyHost {
             }
         }
 
-        let cancel_wait = async {
-            match cancel {
-                Some(cancel) => cancel.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(cancel_wait);
-        let timeout_wait = async {
-            match timeout {
-                Some(t) if !t.is_zero() => tokio::time::sleep(t).await,
-                _ => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(timeout_wait);
-
-        let outcome = tokio::select! {
+        tokio::select! {
             reply = &mut rx => match reply {
                 Ok(value) => Ok(Outcome::Reply(value)),
                 Err(_) => Err(format!(
@@ -375,17 +430,14 @@ impl PyHost {
                     self.spec.label
                 )),
             },
-            _ = &mut cancel_wait => {
-                self.interrupt(pid, interrupt, &mut rx).await;
-                Ok(Outcome::Cancelled)
+            reason = &mut stop => {
+                let reply = self.interrupt(pid, interrupt, &mut rx).await;
+                Ok(match reason {
+                    Outcome::Cancelled => Outcome::Cancelled,
+                    _ => Outcome::TimedOut(reply),
+                })
             }
-            _ = &mut timeout_wait => {
-                Ok(self.interrupt(pid, interrupt, &mut rx).await.map_or(Outcome::TimedOut, Outcome::Reply))
-            }
-        };
-        // 这一条到此为止：迟到的应答（或根本没有）都由读线程丢掉。
-        self.pending.lock_ok().remove(&id);
-        outcome
+        }
     }
 
     async fn interrupt(
@@ -414,6 +466,11 @@ impl PyHost {
             .is_ok()
         {
             cancel::kill_group(pid, cancel::SIGKILL);
+            if let Some((active, shutdown)) = self.shutdown.lock_ok().as_ref()
+                && *active == pid
+            {
+                shutdown.cancel();
+            }
         }
     }
 
@@ -442,7 +499,8 @@ impl PyHost {
 #[allow(clippy::too_many_arguments)] // 都是长活任务的必要句柄，包成结构体只是换个地方列
 async fn reader_loop(
     reader: BufReader<ChildStdout>,
-    child: Child,
+    mut process: HostProcess,
+    shutdown: Cancel,
     stdin: std::sync::Weak<AsyncMutex<Option<ChildStdin>>>,
     pending: Pending,
     active_pid: Arc<AtomicU32>,
@@ -450,9 +508,22 @@ async fn reader_loop(
     label: String,
     events: EventSink,
 ) {
-    let pid = child.id().unwrap_or(0);
+    let pid = process.child.id().unwrap_or(0);
     let mut lines = reader.lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = tokio::select! {
+            _ = shutdown.cancelled() => {
+                // 正常释放先让解释器读到 EOF 并执行退出清理。强制终止无须再等。
+                if active_pid.load(Ordering::SeqCst) == pid {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), process.child.wait()).await;
+                }
+                break;
+            },
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                _ => break,
+            },
+        };
         if active_pid.load(Ordering::SeqCst) != pid {
             break;
         }
@@ -511,7 +582,6 @@ async fn reader_loop(
     pending
         .lock_ok()
         .retain(|_, (gen_of, _)| *gen_of != generation);
-    drop(child); // 回收（`kill_on_drop` 也在这里兜底杀掉）
 }
 
 /// stderr 读线程：留尾巴 + （可选）逐行转成告警。
@@ -534,6 +604,9 @@ async fn stderr_loop(stderr: ChildStderr, tail: Arc<Mutex<Vec<String>>>, prefix:
 
 impl Drop for PyHost {
     fn drop(&mut self) {
+        if let Some((_, shutdown)) = self.shutdown.lock_ok().take() {
+            shutdown.cancel();
+        }
         if let Some(path) = self.driver_file.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -613,7 +686,7 @@ while True:
             .expect("回帧");
         let value = match out {
             Outcome::Reply(value) => value,
-            Outcome::Cancelled | Outcome::TimedOut => panic!("不该被取消/超时"),
+            _ => panic!("不该被取消/超时"),
         };
         assert_eq!(value["stdout"], "done", "应答照旧按 id 配对");
 
@@ -710,6 +783,35 @@ while True:
         };
         assert_eq!(echo(slow), "slow");
         assert_eq!(echo(fast), "fast");
+    }
+
+    #[tokio::test]
+    async fn abandoned_request_releases_its_slot_and_restarts() {
+        let Some(_py) = python3() else { return };
+        let host = start(ECHO).await;
+        let old = host.pid.load(Ordering::SeqCst);
+        let task_host = host.clone();
+        let task = tokio::spawn(async move {
+            task_host
+                .request(json!({"delay":10000}), None, None, no_interrupt())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.pending.lock_ok().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(host.pending.lock_ok().is_empty());
+        let reply = host
+            .request(json!({}), None, None, no_interrupt())
+            .await
+            .unwrap();
+        assert!(matches!(reply, Outcome::Reply(_)));
+        assert_ne!(host.pid.load(Ordering::SeqCst), old);
     }
 
     #[tokio::test]

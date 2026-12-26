@@ -922,6 +922,52 @@ async fn wait_on_a_resident_returns_the_next_reply() {
     assert!(out.body.content.contains("3 calls"), "{}", out.body.content);
 }
 
+#[tokio::test]
+async fn cancelling_wait_leaves_resident_running() {
+    let dir = tmp("cancel-wait");
+    let children = dir.join("children");
+    fake_child_mode(&children, "r-1", 999_999, "old", "resident");
+    let _lease = hold_lease(&children.join("r-1"));
+    let mut c = ctx(&dir);
+    let cancel = crate::cancel::Cancel::new();
+    c.cancel = Some(cancel.clone());
+    let mut t = base_task(Action::Wait);
+    t.ids = vec!["r-1".into()];
+    let mut waiting = std::pin::pin!(t.call(c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status, Status::Cancelled);
+    assert!(alive(&children.join("r-1")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finished_worker_does_not_wait_for_inherited_pipes() {
+    let dir = tmp("inherited");
+    let pie = fake_pie(
+        &dir,
+        r#"sleep 3 &
+echo '{"answer":"complete"}'"#,
+    );
+    let c = ctx(&dir);
+    spawn_task(&pie, "one").call(c.clone()).await.unwrap();
+    let mut t = base_task(Action::Wait);
+    t.ids = vec!["one".into()];
+    let out = tokio::time::timeout(Duration::from_secs(2), t.call(c))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.body.content.contains("complete"), "{out:?}");
+}
+
 /// 常驻 agent 没新回答 → 超时回“现在 idle”（带进度），**不能**挂死也不能报错。
 #[tokio::test]
 async fn wait_on_an_idle_resident_times_out_with_progress() {

@@ -949,7 +949,7 @@ impl ToolHandle {
     pub async fn call(&self, args: Value) -> ToolResult {
         let mut args = args;
         inject_arg_defaults(&self.name, &self.defaults, &self.parameters, &mut args);
-        (self.call)(args, self.ctx.clone()).await
+        super::registry::catch_tool_panic(&self.name, &self.call, args, self.ctx.clone()).await
     }
 }
 
@@ -978,6 +978,162 @@ mod tests {
         let p = std::env::temp_dir().join(format!("pie-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    #[tokio::test]
+    async fn overlapping_inserts_are_preserved_or_rejected() {
+        let reg = builtin();
+        let p = tmp("merge-inserts");
+        for (other, expected) in [
+            ("Bc", "a+Bc"),
+            ("b!c", "a+b!c"),
+            ("+bc", "a+bc"),
+            ("!bc", "abc"),
+        ] {
+            std::fs::write(&p, "abc").unwrap();
+            let out = reg
+                .dispatch(
+                    "edit",
+                    &json!({"path": p, "edits":[
+                        {"oldText":"bc","newText":other}, {"oldText":"ab","newText":"a+b"}
+                    ]}),
+                    Ctx::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), expected, "{out}");
+            if other == "!bc" {
+                assert_eq!(headers_of(&out)["applied"], false);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn crlf_snapshot_and_replacement_use_original_bytes() {
+        let p = tmp("snapshot-crlf");
+        std::fs::write(&p, "\u{feff}a\r\nb\r\n").unwrap();
+        let reg = builtin();
+        let ctx = Ctx::default();
+        reg.dispatch("read", &json!({"path":p}), ctx.clone())
+            .await
+            .unwrap();
+        let miss = reg
+            .dispatch(
+                "edit",
+                &json!({"path":p,"edits":[{"oldText":"missing","newText":"x"}]}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(miss.body.content.contains("完全一致"), "{miss}");
+        reg.dispatch(
+            "edit",
+            &json!({"path":p,"edits":[{"oldText":"a","newText":"A\r\nB"}]}),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "\u{feff}A\r\nB\r\nb\r\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edits_and_writes_keep_symlinks() {
+        let p = tmp("link-target");
+        let link = tmp("link");
+        std::fs::write(&p, "a").unwrap();
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        let reg = builtin();
+        reg.dispatch(
+            "edit",
+            &json!({"path": link,"edits":[{"oldText":"a","newText":"b"}]}),
+            Ctx::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+        reg.dispatch(
+            "writ",
+            &json!({"path": link, "content":"c"}),
+            Ctx::default(),
+        )
+        .await
+        .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "c");
+        std::fs::remove_file(&p).unwrap();
+        assert!(
+            reg.dispatch("writ", &json!({"path":link,"content":"d"}), Ctx::default())
+                .await
+                .is_err()
+        );
+        assert!(link.is_symlink());
+        std::fs::remove_file(link).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edit_skips_quadratic_hint_for_oversized_lines() {
+        let p = tmp("large-anchor");
+        let body = "a".repeat(4096);
+        std::fs::write(&p, &body).unwrap();
+        let out = builtin()
+            .dispatch(
+                "edit",
+                &json!({"path":p, "edits":[{"oldText":format!("{body}b"), "newText":"x"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(headers_of(&out)["applied"], false);
+        assert!(!out.body.content.contains("锚行相似度"));
+        assert_eq!(std::fs::read_to_string(p).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn regex_ambiguity_shows_real_matches() {
+        let p = tmp("regex-occurrences");
+        std::fs::write(&p, "a1\na2\n").unwrap();
+        let out = builtin()
+            .dispatch(
+                "edit",
+                &json!({"path":p,"edits":[{"regex":true,"oldText":"a[0-9]","newText":"x"}]}),
+                Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.body.content.contains("#2 第 2-2 行"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn read_exact_byte_budget_is_not_truncated() {
+        let p = tmp("read-exact");
+        std::fs::write(&p, "中文").unwrap();
+        let out = builtin()
+            .dispatch("read", &json!({"path":p,"_max_bytes":6}), Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(out.body.content, "中文");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_timeout_respects_byte_budget() {
+        let sess = tmp("timeout-budget");
+        let out = builtin().dispatch(
+            "bash",
+            &json!({"command":"printf '%4096s' x; sleep 10","timeout_seconds":1,"_max_bytes":512}),
+            Ctx::default().in_session(&sess),
+        ).await.unwrap();
+        assert_eq!(out.status, Status::Timeout { secs: 1 });
+        assert!(out.body.content.len() <= 512);
+        assert!(
+            std::fs::read_to_string(out.body.spill.unwrap())
+                .unwrap()
+                .ends_with('x')
+        );
     }
 
     /// `call-tool` 的两条防线：**不许自调用**、**嵌套深度上限**；不存在的工具文本化（不是 `Err`）。

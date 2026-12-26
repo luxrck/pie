@@ -665,7 +665,11 @@ fn merge(rubric: &Rubric, replies: &[Reply], threshold: f64) -> Judgement {
         let scores: Vec<(f64, &CriterionReply)> = votes
             .into_iter()
             .flatten()
-            .filter_map(|r| c.score_of(r).map(|s| (s, *r)))
+            // 每次采样独立核对引用，不能借另一票的证据给分。
+            .filter_map(|r| {
+                c.score_of(r)
+                    .map(|s| (if r.quote.trim().is_empty() { 0.0 } else { s }, *r))
+            })
             .collect();
         if scores.is_empty() {
             unjudged.push(c.id.clone());
@@ -686,12 +690,7 @@ fn merge(rubric: &Rubric, replies: &[Reply], threshold: f64) -> Judgement {
             .map(|(_, r)| r.quote.trim().to_string())
             .unwrap_or_default();
 
-        // 硬规则：给分却没引用 → 按没做到算
-        let (score, quote) = if mean > 0.0 && quote.is_empty() {
-            (0.0, String::new())
-        } else {
-            (mean, quote)
-        };
+        let score = mean;
         let value = scores.iter().filter_map(|(_, r)| r.value).next();
 
         criteria.push(CriterionResult {
@@ -908,6 +907,9 @@ type = "likert"
                 quote: "q".into(),
             }],
         };
+        let mut unsupported = yes.clone();
+        unsupported.criteria[0].quote.clear();
+        assert_eq!(merge(&r, &[unsupported, no.clone()], 0.5).score, 0.0);
         let j = merge(&r, &[yes.clone(), yes.clone(), no], 0.5);
         assert!((j.score - 2.0 / 3.0).abs() < 1e-9);
     }

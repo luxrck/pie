@@ -129,10 +129,17 @@ impl Tool for Exec {
                 crate::tools::task::logical_id(&ctx.storage.sessions(), dir),
             ));
         }
-        let payload = json!({"code": code});
+        // 暂存会话首次保存后目录会变，不能一直沿用解释器启动时的路径。
+        let payload = json!({
+            "code": code,
+            "transcript": ctx.transcript().map(|p| p.display().to_string()),
+            "run_dir": ctx.session_dir.as_ref().map(|dir| dir.join("children").join("exec").display().to_string()),
+        });
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
         // `0` / 负数 = 不限时。
-        let deadline = crate::tools::effective_timeout(timeout_seconds, None);
+        let timeout = crate::tools::effective_timeout(timeout_seconds, None);
+        let secs = timeout.map_or(0, |t| t.as_secs() as i64);
+        let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
         // 取消/超时都先 `SIGINT`：解释器能把 `KeyboardInterrupt` 变成一帧回执，状态保住。
         let interrupt = Interrupt {
             sig: SIGINT,
@@ -141,19 +148,27 @@ impl Tool for Exec {
 
         // 取本会话的解释器槽；锁住整段交互（同一会话的 exec 调用串行）。
         let session = ctx.state.get_or_init(ExecSession::default);
-        let mut guard = session.host.lock().await;
-
-        if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Ok(ToolOutput::text(CANCEL_TEXT));
-        }
-        // 只有下一次调用才允许重启。应答丢失时，当前代码可能已产生不可撤销的副作用。
-        let host = match guard.as_ref() {
-            Some(host) => host,
-            None => {
-                let (host, _) = PyHost::start(&spec).await.map_err(ToolError)?;
-                guard.insert(host)
-            }
+        let not_started = || {
+            ToolOutput::text(format!("[exec] 等待解释器超过 {secs}s，代码未执行"))
+                .with_status(Status::Timeout { secs })
         };
+        let cancelled = || ToolOutput::text(CANCEL_TEXT).cancelled();
+        let guard = tokio::select! {
+            biased;
+            reason = host::stopped(ctx.cancel.as_ref(), deadline) => return Ok(match reason {
+                Outcome::Cancelled => cancelled(),
+                _ => not_started(),
+            }),
+            ready = async {
+                let mut guard = session.host.lock().await;
+                if guard.is_none() {
+                    let (host, _) = PyHost::start(&spec).await.map_err(ToolError)?;
+                    *guard = Some(host);
+                }
+                Ok::<_, ToolError>(guard)
+            } => ready?,
+        };
+        let host = guard.as_ref().expect("已启动解释器");
         let key = ctx.stream_key().to_string();
         host.on_event(Arc::new(move |value: &serde_json::Value| {
             if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
@@ -162,21 +177,28 @@ impl Tool for Exec {
                 crate::ui::stream(&key, chunk);
             }
         }));
-        match host
+        let outcome = host
             .request(payload, ctx.cancel.as_ref(), deadline, interrupt)
             .await
-            .map_err(ToolError)?
-        {
-            Outcome::Reply(value) => {
-                let reply = serde_json::from_value::<Reply>(value)
-                    .map_err(|e| ToolError(format!("[exec] 解释器返回了非法回执: {e}")))?;
-                Ok(format_reply(reply, &ctx, _max_lines, _max_bytes))
+            .map_err(ToolError)?;
+        let render = |value| {
+            let reply = serde_json::from_value::<Reply>(value)
+                .map_err(|e| ToolError(format!("[exec] 解释器返回了非法回执: {e}")))?;
+            Ok::<_, ToolError>(format_reply(reply, &ctx, _max_lines, _max_bytes))
+        };
+        match outcome {
+            Outcome::Reply(value) => render(value),
+            Outcome::Cancelled => Ok(cancelled()),
+            Outcome::NotStarted => Ok(not_started()),
+            Outcome::TimedOut(reply) => {
+                let out = match reply {
+                    Some(value) => render(value)?,
+                    None => ToolOutput::text(format!(
+                        "[exec] 执行超过 {secs}s 仍未停下，解释器已结束（之前的变量丢失）"
+                    )),
+                };
+                Ok(out.with_status(Status::Timeout { secs }))
             }
-            Outcome::Cancelled => Ok(ToolOutput::text(CANCEL_TEXT)),
-            Outcome::TimedOut => Ok(ToolOutput::text(format!(
-                "[exec] 执行超过 {}s 仍未停下，解释器已结束（之前的变量丢失）",
-                deadline.map_or(0, |d| d.as_secs())
-            ))),
         }
     }
 }
@@ -681,7 +703,8 @@ with open(msg["code"], "a") as log:
         });
         let args = json!({"code": "stall", "_python": py, "_driver": FAKE});
         let out = reg.dispatch("exec", &args, ctx).await.unwrap();
-        assert_eq!(out.to_text(), CANCEL_TEXT);
+        assert_eq!(out.body.content, CANCEL_TEXT);
+        assert_eq!(out.status, Status::Cancelled);
     }
 
     #[tokio::test]
@@ -692,6 +715,118 @@ with open(msg["code"], "a") as log:
         let args = json!({"code": "stall", "_python": py, "_driver": FAKE, "timeout_seconds": 1});
         let out = reg.dispatch("exec", &args, ctx).await.unwrap();
         assert!(out.to_text().contains("超过 1s"), "{out:?}");
+        assert_eq!(out.status, Status::Timeout { secs: 1 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cooperative_timeout_keeps_output_and_interpreter() {
+        let Some(py) = python3() else { return };
+        let reg = registry();
+        let ctx = ctx_at(&tempdir("cooperative"));
+        let driver = r#"
+import json, sys, time
+print("{}", flush=True)
+for i, line in enumerate(sys.stdin):
+    msg = json.loads(line)
+    try:
+        if i == 0:
+            time.sleep(10)
+    except KeyboardInterrupt:
+        pass
+    print(json.dumps({"id": msg["id"], "stdout": str(i)}), flush=True)
+"#;
+        let args = json!({"code":"run", "_python":py, "_driver":driver, "timeout_seconds":1});
+        let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
+        assert_eq!(out.status, Status::Timeout { secs: 1 });
+        assert_eq!(out.body.content, "0");
+        let next = reg.dispatch("exec", &args, ctx).await.unwrap();
+        assert_eq!(next.status, Status::Success);
+        assert_eq!(next.body.content, "1");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_handshake_does_not_wait_for_ready() {
+        let Some(py) = python3() else { return };
+        let reg = registry();
+        let mut ctx = ctx_at(&tempdir("cancel-start"));
+        let cancel = Cancel::new();
+        ctx.cancel = Some(cancel.clone());
+        let args = json!({"code":"run", "_python":py, "_driver":"import time; time.sleep(10)"});
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel.cancel();
+        });
+        let out = tokio::time::timeout(Duration::from_secs(2), reg.dispatch("exec", &args, ctx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status, Status::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn real_driver_keeps_protocol_and_history_after_promotion() {
+        let Some(py) = python_with_ipython() else {
+            return;
+        };
+        let tmp = tempdir("promotion");
+        let reg = registry();
+        let mut ctx = ctx_at(&tmp);
+        let args = json!({
+            "code":"import os\nn = 42\nassert os.read(0, 1) == b''\n_ = os.write(1, b'noise')",
+            "_python":py, "timeout_seconds":5
+        });
+        let first = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
+        assert_eq!(first.status, Status::Success, "{first:?}");
+        let dir = tmp.join("saved");
+        std::fs::rename(ctx.session_dir.as_ref().unwrap(), &dir).unwrap();
+        std::fs::write(
+            dir.join(crate::entry::FILE),
+            concat!(
+                "{\"role\":\"user\",\"content\":\"one\"}\n",
+                "{\"role\":\"user\",\"synthetic\":true,\"content\":\"image\"}\n",
+                "{\"role\":\"user\",\"content\":\"two\"}\n"
+            ),
+        )
+        .unwrap();
+        ctx.session_dir = Some(dir.clone());
+        let out = run_code_real(&reg, &ctx, &py, "print(n, [m['turn'] for m in history()])").await;
+        assert!(out.body.content.contains("42 [0, 0, 1]"), "{out:?}");
+        assert!(!tmp.join("session").exists());
+        assert!(
+            std::fs::read_to_string(dir.join("children/exec/session.jsonl"))
+                .unwrap()
+                .contains("print(n,")
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_stdin_is_bounded_and_restarts_cleanly() {
+        let Some(py) = python3() else { return };
+        let reg = registry();
+        let ctx = ctx_at(&tempdir("blocked-stdin"));
+        let driver = r#"
+import json, os, sys, time
+path = os.environ['PIE_RUN_DIR']
+print('{}', flush=True)
+if not os.path.isdir(path):
+    os.makedirs(path)
+    time.sleep(12)
+msg = json.loads(sys.stdin.readline())
+print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
+"#;
+        let mut args = json!({"code":"x".repeat(2_000_000), "_python":py, "_driver":driver, "timeout_seconds":1});
+        let out = tokio::time::timeout(
+            Duration::from_secs(4),
+            reg.dispatch("exec", &args, ctx.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.status, Status::Timeout { secs: 1 });
+        args["code"] = json!("fresh");
+        let next = reg.dispatch("exec", &args, ctx).await.unwrap();
+        assert_eq!(next.body.content, "fresh");
     }
 
     /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`，并把**路径写进正文**

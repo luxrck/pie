@@ -379,7 +379,18 @@ impl Tool for Task {
                 ids,
                 all,
                 timeout_seconds,
-            } => wait(&ids, all, timeout_seconds, &tasks, &children).await,
+            } => {
+                let waiting = wait(&ids, all, timeout_seconds, &tasks, &children);
+                if let Some(cancel) = &ctx.cancel {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Ok(ToolOutput::text(crate::cancel::CANCEL_TEXT).cancelled()),
+                        out = waiting => out,
+                    }
+                } else {
+                    waiting.await
+                }
+            }
             TaskOp::Cancel { ids } => cancel_many(&ids, &tasks, &children),
             TaskOp::Exit { ids } => exit_many(&ids, &tasks, &children),
         }

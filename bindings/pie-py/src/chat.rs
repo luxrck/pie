@@ -152,7 +152,9 @@ impl PyChat {
                 // `on_turn(index, stage_index, answer)`
                 Step::OnTurn(cb) => chat.on_turn(move |r: &pie::Round| {
                     Python::attach(|py| {
-                        let _ = cb.call1(py, (r.index, r.stage_index, r.answer.clone()));
+                        if let Err(e) = cb.call1(py, (r.index, r.stage_index, r.answer.clone())) {
+                            e.print(py);
+                        }
                     });
                 }),
             };

@@ -357,12 +357,12 @@ pub async fn collect(
 
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let stderr = String::from_utf8_lossy(&err).into_owned();
-    let mut output = stdout.clone();
-    output.push_str(&stderr);
-    if cancelled {
-        return Ok(Ended::Cancelled { output });
-    }
-    if timed_out {
+    if timed_out || cancelled {
+        let mut output = stdout;
+        output.push_str(&stderr);
+        if cancelled {
+            return Ok(Ended::Cancelled { output });
+        }
         let secs = timeout.map(|d| d.as_secs() as i64).unwrap_or(0);
         return Ok(Ended::TimedOut { output, secs });
     }
@@ -443,9 +443,9 @@ impl Streamer {
 
 /// 取一段文本的**尾部** `n` 行（超时/取消时附在正文后面用）。
 pub fn tail_lines(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    lines[start..].join("\n")
+    let mut lines: Vec<&str> = text.lines().rev().take(n).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// 进程退出码，**按 shell 的口径**：正常退出用它的 `code`；被信号杀掉记 `128 + 信号号`
@@ -540,7 +540,7 @@ impl Tool for Bash {
                     text.push_str("\n\n");
                     text.push_str(&tail);
                 }
-                return Ok(ToolOutput::text(text).with_status(Status::Timeout { secs }));
+                (text, Status::Timeout { secs })
             }
             Ended::Cancelled { .. } => {
                 return Ok(ToolOutput::text(crate::cancel::CANCEL_TEXT).cancelled());

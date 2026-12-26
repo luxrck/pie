@@ -533,8 +533,15 @@ impl Subscription {
         let Some(bus) = self.bus.upgrade() else {
             return;
         };
-        let mut listeners = bus.listeners.write_ok();
-        listeners.retain(|(id, _, _)| *id != self.id);
+        // 监听者可能持有同一总线的其他订阅，在锁外析构，避免递归获取写锁。
+        let removed = {
+            let mut listeners = bus.listeners.write_ok();
+            listeners
+                .iter()
+                .position(|(id, _, _)| *id == self.id)
+                .map(|i| listeners.remove(i))
+        };
+        drop(removed);
     }
 }
 
@@ -543,11 +550,7 @@ impl Drop for Subscription {
         if !self.owns {
             return; // 非拥有句柄：退订由 owning 那份负责
         }
-        let Some(bus) = self.bus.upgrade() else {
-            return; // 总线已经没人持有了，本来就该一起没
-        };
-        let mut listeners = bus.listeners.write_ok();
-        listeners.retain(|(id, _, _)| *id != self.id);
+        self.close();
     }
 }
 
@@ -631,8 +634,17 @@ impl EventBus {
             .collect();
         let mut denials = Vec::new();
         for listener in listeners {
-            if let Err(reason) = listener(event) {
-                denials.push(reason);
+            let before =
+                matches!(event, Event::Turn(TurnEvent::ToolCall { .. })).then(|| event.clone());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(event))) {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => denials.push(reason),
+                Err(_) => {
+                    if let Some(original) = before {
+                        *event = original;
+                    }
+                    crate::notice::warn(format!("{name} 事件监听者 panic，已跳过"));
+                }
             }
         }
         denials
@@ -649,6 +661,35 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn panicking_listener_cannot_leave_a_partial_rewrite() {
+        let bus = EventBus::new();
+        let _bad = bus.on("*", |event| {
+            apply_rewrite(event, &serde_json::json!({"name":"changed"}));
+            panic!("broken listener")
+        });
+        let _other = bus.on("*", |_| Err("denied".into()));
+        let mut event = Event::Turn(TurnEvent::ToolCall {
+            id: "1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        });
+        assert_eq!(bus.ask(&mut event), ["denied"]);
+        assert!(matches!(event, Event::Turn(TurnEvent::ToolCall { name, .. }) if name == "read"));
+    }
+
+    #[test]
+    fn listener_can_own_another_subscription() {
+        let bus = EventBus::new();
+        let child = bus.on("*", |_| Ok(()));
+        let outer = bus.on("*", move |_| {
+            let _ = &child;
+            Ok(())
+        });
+        outer.close();
+        assert_eq!(bus.listener_count(), 0);
+    }
 
     /// 扇出：多个监听者都收到；`Subscription` drop 掉就退订。
     #[test]

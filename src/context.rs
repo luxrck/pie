@@ -278,6 +278,9 @@ pub fn compact_session_tracked(
     session: &Path,
     tokens_before: Option<usize>,
 ) -> std::io::Result<Option<(PathBuf, CompactEvent)>> {
+    if messages.len() <= 1 {
+        return Ok(None);
+    }
     // 先算成 owned（下面要整体改写 messages，不能再借它）
     let (dicts, old_summaries): (Vec<Value>, Vec<Message>) = {
         let span = &messages[1..];
@@ -547,7 +550,13 @@ fn compact_turns(
         let ids = tracked
             .as_mut()
             .and_then(|t| t.span(u + 1, end.saturating_sub(1)));
-        let new_msg = compact_turn_span(&span, storage, session, cb, tokens_before);
+        let new_msg = match compact_turn_span(&span, storage, session, cb, tokens_before) {
+            Ok(msg) => msg,
+            Err(err) => {
+                crate::notice::warn(format!("轮次原文保存失败，保留原消息：{err}"));
+                break;
+            }
+        };
         let path = match &new_msg.compaction {
             Some(Compaction::Turn { path, .. }) => path.as_ref().map(std::path::PathBuf::from),
             _ => None,
@@ -586,21 +595,19 @@ fn compact_turn_span(
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
     tokens_before: Option<usize>,
-) -> Message {
+) -> std::io::Result<Message> {
     let raw = pretty_indent1(&Value::Array(
         span.iter()
             .filter_map(|m| serde_json::to_value(m).ok())
             .collect(),
     ));
-    let path = storage
-        .store(
-            Some(session),
-            StoreType::Raw {
-                prefix: "turn",
-                body: &raw,
-            },
-        )
-        .ok();
+    let path = storage.store(
+        Some(session),
+        StoreType::Raw {
+            prefix: "turn",
+            body: &raw,
+        },
+    )?;
     let final_text = span
         .iter()
         .filter(|m| m.role == "assistant")
@@ -622,21 +629,14 @@ fn compact_turn_span(
     let body = lines.join("\n");
     // `folded` = 被折进这条摘要的原文条数：回滚 / 重压时拿它跟落盘件核对
     let folded = span.len();
-    if let Some(path) = &path {
-        cb(CompactEvent::turn_at(path, folded, tokens_before));
-    }
-    // 落盘失败（极端情况）：只放摘要，不写假指针
-    let content = match &path {
-        Some(p) => saved_body(p, &body),
-        None => body,
-    };
-    let mut msg = Message::assistant(content);
+    cb(CompactEvent::turn_at(&path, folded, tokens_before));
+    let mut msg = Message::assistant(saved_body(&path, &body));
     msg.compaction = Some(Compaction::turn_at(
-        path.as_deref(),
+        Some(&path),
         Some(folded),
         tokens_before,
     ));
-    msg
+    Ok(msg)
 }
 
 // ---------------------------------------------------------------- 驱动
@@ -942,6 +942,36 @@ mod tests {
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_window_has_nothing_to_archive() {
+        assert!(
+            compact_session(&mut vec![], &Default::default(), &storage(), Path::new("."))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_turn_compaction_keeps_tool_pair() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user("one"),
+            assistant_calls("c1", "bash"),
+            Message::tool_result("c1", "bash", "out"),
+            Message::user("two"),
+        ];
+        let before = json!(msgs);
+        let blocker = std::env::current_exe().unwrap();
+        let config = Config {
+            compaction: Some(Default::default()),
+            ..Default::default()
+        };
+        let (stats, events) = compact(&mut msgs, &config, &blocker, CompactMode::Turns);
+        assert_eq!(json!(msgs), before);
+        assert_eq!(stats.turns, 0);
+        assert!(events.is_empty());
     }
 
     /// 轮次级：user 保留、叶子压成一条摘要 assistant（带指针 + 最终输出）。

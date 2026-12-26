@@ -140,7 +140,7 @@ pub(crate) fn splice_text(
         push(&mut out, &original[pos..start], &mut ends_with_cr);
         let text = match line_ending_at(original, start) {
             "\n" => new.clone(),
-            ending => new.replace('\n', ending),
+            ending => normalize_to_lf(new).replace('\n', ending),
         };
         push(&mut out, &text, &mut ends_with_cr);
         pos = end;
@@ -163,6 +163,20 @@ pub(crate) fn line_ending_at(s: &str, offset: usize) -> &'static str {
         None if s[..offset].contains("\r\n") => "\r\n",
         None => "\n",
     }
+}
+
+/// 原子替换必须落在目标文件上，直接 rename 到链接会把链接本身替换掉。
+pub(crate) fn write_target(path: PathBuf) -> std::io::Result<PathBuf> {
+    let target = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_symlink() => std::fs::canonicalize(&path)?,
+        Ok(_) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(e),
+    };
+    if !std::fs::metadata(&target)?.is_file() {
+        return Err(std::io::Error::other("目标不是普通文件"));
+    }
+    Ok(target)
 }
 
 /// 按**真实路径**串行化「读-改-写」。
