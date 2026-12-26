@@ -1248,9 +1248,9 @@ mod tests {
 
     /// sink（`ui::install`）是**进程级**的，而 cargo 默认并行跑同一 module 的
     /// 用例 —— 不串行化的话「谁最后装谁赢」，断言会随机看别人的 sink（历史上有过这种假红）。
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock_ok()
+    async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
     }
 
     /// 端到端：装载 → 调用 → 拿回正文 + `state`。
@@ -1259,7 +1259,7 @@ mod tests {
     /// 模型名与 cwd，`state` 应该被交回成头区里的 `state` 键（宿主消费键）。
     #[tokio::test]
     async fn guest_reads_session_state_and_returns_state() {
-        let _serial = serial();
+        let _serial = serial().await;
         let Ok(guest) = std::env::var("PIE_WASM_GUEST") else {
             eprintln!("跳过：没设 PIE_WASM_GUEST（见本文件头部）");
             return;
@@ -1395,7 +1395,7 @@ mod tests {
     /// 用 `PIE_WASM_EXT` 指向一个导出 `events.on-tool-call` 的组件（见本文件头部）。
     #[tokio::test]
     async fn extension_can_veto_a_tool_call() {
-        let _serial = serial();
+        let _serial = serial().await;
         let Ok(ext) = std::env::var("PIE_WASM_EXT") else {
             eprintln!("跳过：没设 PIE_WASM_EXT（见本文件头部）");
             return;
@@ -1452,7 +1452,7 @@ mod tests {
     /// 用到 guest 里的 `spin` 分支（1 秒预算直接给 `invoke`，不经 manifest）。
     #[tokio::test]
     async fn runaway_guest_is_killed_by_epoch_deadline() {
-        let _serial = serial();
+        let _serial = serial().await;
         let Ok(guest) = std::env::var("PIE_WASM_GUEST") else {
             eprintln!("跳过：没设 PIE_WASM_GUEST（见本文件头部）");
             return;
@@ -1508,7 +1508,7 @@ mod tests {
     /// **正常跑完**（正文里 `confirmed=true`）。
     #[tokio::test]
     async fn waiting_for_the_user_does_not_burn_the_epoch_budget() {
-        let _serial = serial();
+        let _serial = serial().await;
         let Ok(guest) = std::env::var("PIE_WASM_GUEST") else {
             eprintln!("跳过：没设 PIE_WASM_GUEST（见本文件头部）");
             return;
@@ -1554,7 +1554,7 @@ mod tests {
     /// 3. `rm` + 用户答「确定」 → 执行（目录没了）。
     #[tokio::test]
     async fn safe_bash_asks_before_rm_and_honours_the_answer() {
-        let _serial = serial();
+        let _serial = serial().await;
         let Ok(guest) = std::env::var("PIE_WASM_SAFE_BASH") else {
             eprintln!("跳过：没设 PIE_WASM_SAFE_BASH（见本文件头部）");
             return;
