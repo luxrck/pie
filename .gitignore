@@ -10,8 +10,6 @@ scripts/
 # Rust 重构（pie）的构建产物
 target/
 
-# Python 绑定的构建产物（扩展模块自己的 target/）
-bindings/*/target/
 # maturin develop 会把编好的扩展模块放回 python-source 目录
 bindings/*/python/*/*.so
 
@@ -22,4 +20,4 @@ runs/
 # 项目级 pie 数据（作用域根 `<ws>/.pie/`：配置 / 会话 / 附件副本 / 扩展 / 状态）。
 # 整个目录都不进仓库（2026-12-13 用户要求）；本地想留的配置自己管。
 .pie/
-/desktop/gen/
+/crates/app/gen/

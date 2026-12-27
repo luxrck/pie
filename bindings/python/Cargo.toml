@@ -1,0 +1,38 @@
+[package]
+name = "pie-py"
+version.workspace = true
+edition.workspace = true
+description = "pie 的 Python 绑定（PyO3）：把 agent harness 暴露给 Python"
+license.workspace = true
+publish = false
+
+[lib]
+# 模块名 `pie._pie_rs`（Python 侧的外壳包是 `pie`）。
+name = "_pie_rs"
+crate-type = ["cdylib"]
+
+[features]
+# `asyncio`：`aturn_async` / `events()`（M5）。默认开着——不想带这个依赖就 `--no-default-features`。
+default = ["asyncio"]
+asyncio = ["dep:pyo3-async-runtimes"]
+
+[dependencies]
+# `abi3-py39`：走 CPython 的**稳定 ABI**（M4）—— 一条 `cp39-abi3` wheel 覆盖 3.9 及以上的所有
+# CPython（不含 free-threading 的 `cp3XXt`，那要另出）。代价：只能用 `Py_LIMITED_API` 白名单里的
+# C API，PyO3 在编译期把关。
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py39"] }
+# 只依赖核心，不引入桌面、Server 和 TUI。
+pie = { package = "pie-core", path = "../../crates/core" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "net", "time"] }
+# M5：`future_into_py` 把 tokio future 变成 Python 侧可 await 的对象（配 pyo3 0.29）。
+# 0.29 的 feature 叫 `tokio-runtime`（= 拉上 tokio 依赖），不是 `tokio`。
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"], optional = true }
+serde.workspace = true
+# 绑定自己装一个 "通知打到 stderr" 的 subscriber（库不装：当库用的人自己定去哪）
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+# `Source<Value>` 要交回 `ItemStream`（`Pin<Box<dyn Stream>>`）——手写一个太麻烦，直接用 `stream::iter`。
+futures-util.workspace = true
+
+[build-dependencies]
+pyo3-build-config = "0.29"

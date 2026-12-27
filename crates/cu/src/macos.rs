@@ -1,0 +1,964 @@
+//! macOS Accessibility, Quartz and ScreenCaptureKit APIs.
+use super::*;
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, CFTypeID, CFTypeRef, TCFType},
+    boolean::CFBoolean,
+    dictionary::CFDictionary,
+    number::CFNumber,
+    string::{CFString, CFStringRef},
+};
+use core_graphics::{
+    event::{
+        CGEvent, CGEventFlags as Flags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+        KeyCode, ScrollEventUnit,
+    },
+    event_source::{CGEventSource, CGEventSourceStateID},
+    geometry::{CGPoint, CGRect, CGSize},
+    window::*,
+};
+use std::ffi::c_void;
+
+// AX references are CF objects. Create/Copy transfer one retain; Get values are borrowed.
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(el: CFTypeRef, name: CFStringRef, out: *mut CFTypeRef) -> i32;
+    fn AXUIElementSetAttributeValue(el: CFTypeRef, name: CFStringRef, value: CFTypeRef) -> i32;
+    fn AXUIElementPerformAction(el: CFTypeRef, name: CFStringRef) -> i32;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetValue(val: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
+}
+
+fn open_command(target: OpenTarget<'_>) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    match target {
+        OpenTarget::App(name) => cmd.arg("-a").arg(name),
+        OpenTarget::Path(path) => cmd.arg("--").arg(path),
+    };
+    cmd
+}
+
+pub fn open(target: OpenTarget<'_>) -> Result<()> {
+    let output = open_command(target).output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "open_failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+pub fn status() -> Status {
+    Status {
+        platform: "macos",
+        supported: true,
+        accessibility: Some(unsafe { AXIsProcessTrusted() }),
+        input: Some(unsafe { CGPreflightPostEventAccess() }),
+        screen_capture: Some(unsafe { CGPreflightScreenCaptureAccess() }),
+        background: true,
+    }
+}
+
+fn string(v: CFType) -> Option<String> {
+    v.downcast::<CFString>().map(|s| s.to_string())
+}
+fn number(v: CFType) -> Option<i64> {
+    v.downcast::<CFNumber>()?.to_i64()
+}
+fn rect(p: CGPoint, s: CGSize) -> Rect {
+    Rect {
+        x: p.x.round() as i32,
+        y: p.y.round() as i32,
+        width: s.width.round() as i32,
+        height: s.height.round() as i32,
+    }
+}
+
+fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
+    let list = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        0,
+    )
+    .ok_or("window_list_unavailable")?;
+    // Quartz returns a front-to-back array of CFDictionary values.
+    Ok(list
+        .iter()
+        .filter_map(|entry| unsafe {
+            let d: CFDictionary = CFDictionary::wrap_under_get_rule((*entry).cast());
+            let get = |key: CFStringRef| {
+                d.find(key.cast::<c_void>())
+                    .map(|v| CFType::wrap_under_get_rule(*v))
+            };
+            if !all_layers && number(get(kCGWindowLayer)?)? != 0 {
+                return None;
+            }
+            let pid = number(get(kCGWindowOwnerPID)?)? as u32;
+            let id = number(get(kCGWindowNumber)?)?;
+            let r = CGRect::from_dict_representation(
+                &get(kCGWindowBounds)?.downcast::<CFDictionary>()?,
+            )?;
+            let title = get(kCGWindowName)
+                .and_then(string)
+                .filter(|s| !s.is_empty())
+                .or_else(|| get(kCGWindowOwnerName).and_then(string))
+                .unwrap_or_default();
+            Some(Window {
+                id: format!("{pid}:{id}"),
+                pid,
+                title,
+                bounds: rect(r.origin, r.size),
+            })
+        })
+        .collect())
+}
+
+pub fn windows() -> Result<Vec<Window>> {
+    on_screen(false)
+}
+
+fn window_number(w: &Window) -> Result<u32> {
+    w.id.split_once(':')
+        .and_then(|(_, n)| n.parse().ok())
+        .ok_or_else(|| "invalid_window".into())
+}
+
+// Keep ObjC objects in their callback and return only owned PNG bytes. A timeout
+// may leave a callback in flight, so neither block borrows from the caller.
+pub fn capture(w: &Window, (width, height): (i32, i32)) -> Result<Vec<u8>> {
+    use block2::RcBlock;
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_core_graphics::CGImage;
+    use objc2_foundation::{NSDictionary, NSError};
+    use objc2_screen_capture_kit::{
+        SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    };
+    if !objc2::available!(macos = 14.0) {
+        return Err("capture_unsupported".into());
+    }
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        return Err("screen_capture_permission_required".into());
+    }
+    let id = window_number(w)?;
+    let pid = w.pid;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SAFETY: ScreenCaptureKit supplies borrowed callback arguments. Check
+    // nullability and consume them synchronously. Both APIs copy their blocks.
+    unsafe {
+        let content = RcBlock::new(move |list: *mut SCShareableContent, error: *mut NSError| {
+            let Some(list) = list.as_ref() else {
+                let _ = tx.send(Err(format!(
+                    "shareable_content_failed: {:?}",
+                    error.as_ref().map(|e| e.code())
+                )));
+                return;
+            };
+            let windows = list.windows();
+            let Some(window) = (0..windows.count())
+                .map(|i| windows.objectAtIndex(i))
+                .find(|v| {
+                    v.windowID() == id
+                        && v.owningApplication()
+                            .is_some_and(|a| a.processID() as u32 == pid)
+                })
+            else {
+                let _ = tx.send(Err("window_not_capturable".into()));
+                return;
+            };
+            let filter = SCContentFilter::initWithDesktopIndependentWindow(
+                SCContentFilter::alloc(),
+                &window,
+            );
+            let config = SCStreamConfiguration::new();
+            config.setWidth(width as usize);
+            config.setHeight(height as usize);
+            config.setIgnoreShadowsSingleWindow(true);
+            config.setShowsCursor(false);
+            if objc2::available!(macos = 14.2) {
+                config.setIncludeChildWindows(false)
+            }
+            let tx = tx.clone();
+            let image = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+                let result = match image.as_ref() {
+                    None => Err(format!(
+                        "capture_failed: {:?}",
+                        error.as_ref().map(|e| e.code())
+                    )),
+                    Some(img)
+                        if CGImage::width(Some(img)) != width as usize
+                            || CGImage::height(Some(img)) != height as usize =>
+                    {
+                        Err("capture_size_changed".into())
+                    }
+                    Some(img) => NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), img)
+                        .representationUsingType_properties(
+                            NSBitmapImageFileType::PNG,
+                            &NSDictionary::new(),
+                        )
+                        .map(|v| v.to_vec())
+                        .ok_or_else(|| "png_encoding_failed".into()),
+                };
+                let _ = tx.send(result);
+            });
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &config,
+                Some(&image),
+            );
+        });
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            true, true, &content,
+        );
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(8))
+        .map_err(|_| "capture_timeout")?
+}
+
+pub struct Desktop {
+    background: bool,
+}
+impl Desktop {
+    pub fn background() -> Result<Self> {
+        Ok(Self { background: true })
+    }
+}
+
+pub struct Element(CFType);
+impl Element {
+    fn app(pid: u32) -> Result<Self> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err("accessibility_permission_required".into());
+        }
+        let app = unsafe { AXUIElementCreateApplication(pid as i32) };
+        if app.is_null() {
+            return Err("app_unavailable".into());
+        }
+        unsafe {
+            AXUIElementSetMessagingTimeout(app, 0.5);
+            Ok(Self(CFType::wrap_under_create_rule(app)))
+        }
+    }
+    fn checked(v: CFType) -> Option<Self> {
+        (v.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(Self(v))
+    }
+    fn copy(&self, key: &str) -> Result<Option<CFType>> {
+        let mut out = std::ptr::null();
+        let code = unsafe {
+            AXUIElementCopyAttributeValue(
+                self.0.as_CFTypeRef(),
+                CFString::new(key).as_concrete_TypeRef(),
+                &mut out,
+            )
+        };
+        // Unsupported attribute and no value are ordinary on leaf nodes.
+        if matches!(code, -25205 | -25212) {
+            return Ok(None);
+        }
+        if code != 0 || out.is_null() {
+            return Err(format!("ax_read_failed: {key} ({code})"));
+        }
+        Ok(Some(unsafe { CFType::wrap_under_create_rule(out) }))
+    }
+    fn attr(&self, key: &str) -> Option<CFType> {
+        self.copy(key).ok().flatten()
+    }
+    fn protected(&self) -> Result<bool> {
+        Ok(self.copy("AXSubrole")?.and_then(string).as_deref() == Some("AXSecureTextField"))
+    }
+    fn elements(&self, key: &str, max: usize) -> Result<Vec<Self>> {
+        let Some(values) = self.copy(key)? else {
+            return Ok(vec![]);
+        };
+        let a = values.downcast::<CFArray>().ok_or("invalid_ax_array")?;
+        a.iter()
+            .take(max)
+            .map(|ptr| {
+                Self::checked(unsafe { CFType::wrap_under_get_rule(*ptr) })
+                    .ok_or_else(|| "invalid_ax_element".into())
+            })
+            .collect()
+    }
+    fn text(&self, key: &str) -> Option<String> {
+        self.attr(key)
+            .and_then(string)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(256).collect())
+    }
+    fn flag(&self, key: &str) -> Option<bool> {
+        self.attr(key)?.downcast::<CFBoolean>().map(bool::from)
+    }
+    fn bounds(&self) -> Option<Rect> {
+        let p = self.attr("AXPosition")?;
+        let s = self.attr("AXSize")?;
+        let mut point = CGPoint::new(0., 0.);
+        let mut size = CGSize::new(0., 0.);
+        // AXValueTypeCGPoint = 1 and AXValueTypeCGSize = 2. Reject mismatched types.
+        unsafe {
+            if p.type_of() != AXValueGetTypeID()
+                || s.type_of() != AXValueGetTypeID()
+                || AXValueGetValue(p.as_CFTypeRef(), 1, (&raw mut point).cast()) == 0
+                || AXValueGetValue(s.as_CFTypeRef(), 2, (&raw mut size).cast()) == 0
+            {
+                return None;
+            }
+        }
+        Some(rect(point, size))
+    }
+    fn set(&self, key: &str, value: CFTypeRef) -> i32 {
+        unsafe {
+            AXUIElementSetAttributeValue(
+                self.0.as_CFTypeRef(),
+                CFString::new(key).as_concrete_TypeRef(),
+                value,
+            )
+        }
+    }
+}
+
+// A CG window number is not an AX identifier. Reject indistinguishable windows.
+fn locate(w: &Window, foreground: bool) -> Result<Element> {
+    let app = Element::app(w.pid)?;
+    let mut matches = app
+        .elements("AXWindows", usize::MAX)?
+        .into_iter()
+        .filter(|e| e.bounds() == Some(w.bounds));
+    let root = matches.next().ok_or("ax_window_not_found")?;
+    if matches.next().is_some() {
+        return Err("ambiguous_window".into());
+    }
+    if foreground
+        && (app.flag("AXFrontmost") != Some(true)
+            || app.attr("AXFocusedWindow").as_ref() != Some(&root.0))
+    {
+        return Err("not_foreground".into());
+    }
+    if resolve(&w.id)?.bounds != w.bounds {
+        return Err("window_changed".into());
+    }
+    Ok(root)
+}
+
+impl Backend for Desktop {
+    type Element = Element;
+    fn connect() -> Result<Self> {
+        Ok(Self { background: false })
+    }
+    fn root(&self, w: &Window) -> Result<Element> {
+        locate(w, false)
+    }
+    fn read(&self, el: &Element) -> Result<Node> {
+        let role = el.text("AXRole").ok_or("ax_role_unavailable")?;
+        let protected = el.protected()? || role == "AXSecureTextField";
+        let mut n = Node {
+            role,
+            protected,
+            bounds: el.bounds(),
+            enabled: el.flag("AXEnabled"),
+            focused: el.flag("AXFocused"),
+            ..Default::default()
+        };
+        if !protected {
+            n.native_id = el.text("AXIdentifier").unwrap_or_default();
+            n.name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+                .iter()
+                .find_map(|k| el.text(k))
+                .unwrap_or_default();
+            n.value = el.attr("AXValue").and_then(|v| {
+                if let Some(s) = v.downcast::<CFString>() {
+                    Some(s.to_string().chars().take(256).collect())
+                } else if let Some(b) = v.downcast::<CFBoolean>() {
+                    Some(bool::from(b).to_string())
+                } else {
+                    number(v).map(|v| v.to_string())
+                }
+            });
+        }
+        Ok(n)
+    }
+    fn children(&self, el: &Element, max: usize) -> Result<Vec<Element>> {
+        el.elements("AXChildren", max)
+    }
+    fn perform(&self, w: &Window, el: Option<&Element>, a: &Action) -> Result<&'static str> {
+        if let Some(el) = el {
+            let root = locate(w, !self.background)?;
+            if el.0 != root.0 && el.attr("AXWindow").as_ref() != Some(&root.0) {
+                return Err("node_window_changed".into());
+            }
+            let code = match a {
+                Action::Press { .. } => unsafe {
+                    AXUIElementPerformAction(
+                        el.0.as_CFTypeRef(),
+                        CFString::new("AXPress").as_concrete_TypeRef(),
+                    )
+                },
+                Action::Focus { .. } => el.set("AXFocused", CFBoolean::true_value().as_CFTypeRef()),
+                _ => return Err("invalid_action".into()),
+            };
+            if code != 0 {
+                return Err(format!("ax_action_failed: {code}"));
+            }
+            return Ok(if self.background {
+                "ax_background"
+            } else {
+                "ax"
+            });
+        }
+        if !unsafe { CGPreflightPostEventAccess() } {
+            return Err("input_permission_required".into());
+        }
+        let target = self.background.then_some(w);
+        let events = plan_for(a, target)?;
+        if !self.background {
+            let front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
+            if front.map(|app| app.processIdentifier()) != Some(w.pid as i32)
+                || windows()?.iter().find(|v| v.pid == w.pid) != Some(w)
+            {
+                return Err("not_foreground".into());
+            }
+        }
+        if matches!(a, Action::Key { .. } | Action::Type { .. }) {
+            checked_focus(w, self.background)?;
+        } else {
+            let mut stack = on_screen(true)?;
+            // Other applications may cover a background target. A sheet or
+            // another window of the target app must still block this point.
+            if self.background {
+                stack.retain(|v| v.pid == w.pid);
+            }
+            for (x, y) in a.points() {
+                check_point(&stack, w, x, y)?;
+            }
+        }
+        let mask = Flags::CGEventFlagCommand
+            | Flags::CGEventFlagControl
+            | Flags::CGEventFlagShift
+            | Flags::CGEventFlagAlternate;
+        if !self.background
+            && unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState as i32) }
+                & mask.bits()
+                != 0
+        {
+            return Err("modifier_held".into());
+        }
+        for e in events {
+            if self.background {
+                e.post_to_pid(w.pid as i32);
+            } else {
+                e.post(CGEventTapLocation::HID);
+            }
+            if matches!(e.get_type(), CGEventType::LeftMouseDragged) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // A one-shot CLI may otherwise exit before WindowServer drains
+        // process-directed events. This is not a delivery acknowledgement.
+        Ok(if self.background {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            "cg_event_pid"
+        } else {
+            "cg_event"
+        })
+    }
+}
+
+// Keyboard events are addressed to a PID, not a window. Never assume that
+// an arbitrary window in that process owns its keyboard focus.
+fn checked_focus(w: &Window, background: bool) -> Result<()> {
+    let app = Element::app(w.pid)?;
+    let focused = app
+        .attr("AXFocusedUIElement")
+        .and_then(Element::checked)
+        .ok_or("focus_unavailable")?;
+    if focused.protected()? || focused.text("AXRole").as_deref() == Some("AXSecureTextField") {
+        return Err("protected_node".into());
+    }
+    let window = app
+        .attr("AXFocusedWindow")
+        .and_then(Element::checked)
+        .ok_or("focus_unavailable")?;
+    if window.bounds() != Some(w.bounds) {
+        return Err("window_changed".into());
+    }
+    if background
+        && (locate(w, false)?.0 != window.0
+            || (focused.0 != window.0 && focused.attr("AXWindow").as_ref() != Some(&window.0)))
+    {
+        return Err("focus_window_mismatch".into());
+    }
+    Ok(())
+}
+
+// Include floating panels and higher layers in the hit test. A conservative
+// refusal is preferable to routing the click to a covering application.
+fn check_point(stack: &[Window], target: &Window, x: i32, y: i32) -> Result<()> {
+    match stack.iter().find(|w| w.bounds.contains(x, y)) {
+        Some(w) if w.id == target.id && w.bounds == target.bounds => Ok(()),
+        _ => Err("point_obscured".into()),
+    }
+}
+
+fn keycode(key: &str) -> Result<u16> {
+    Ok(match key {
+        "enter" => KeyCode::RETURN,
+        "escape" => KeyCode::ESCAPE,
+        "tab" => KeyCode::TAB,
+        "space" => KeyCode::SPACE,
+        "backspace" => KeyCode::DELETE,
+        "delete" => KeyCode::FORWARD_DELETE,
+        "left" => KeyCode::LEFT_ARROW,
+        "right" => KeyCode::RIGHT_ARROW,
+        "up" => KeyCode::UP_ARROW,
+        "down" => KeyCode::DOWN_ARROW,
+        "home" => KeyCode::HOME,
+        "end" => KeyCode::END,
+        "pageup" => KeyCode::PAGE_UP,
+        "pagedown" => KeyCode::PAGE_DOWN,
+        "f1" => KeyCode::F1,
+        "f2" => KeyCode::F2,
+        "f3" => KeyCode::F3,
+        "f4" => KeyCode::F4,
+        "f5" => KeyCode::F5,
+        "f6" => KeyCode::F6,
+        "f7" => KeyCode::F7,
+        "f8" => KeyCode::F8,
+        "f9" => KeyCode::F9,
+        "f10" => KeyCode::F10,
+        "f11" => KeyCode::F11,
+        "f12" => KeyCode::F12,
+        // Physical ANSI key positions. Use Type for layout-independent text.
+        _ => {
+            const ANSI: [u16; 36] = [
+                KeyCode::ANSI_A,
+                KeyCode::ANSI_B,
+                KeyCode::ANSI_C,
+                KeyCode::ANSI_D,
+                KeyCode::ANSI_E,
+                KeyCode::ANSI_F,
+                KeyCode::ANSI_G,
+                KeyCode::ANSI_H,
+                KeyCode::ANSI_I,
+                KeyCode::ANSI_J,
+                KeyCode::ANSI_K,
+                KeyCode::ANSI_L,
+                KeyCode::ANSI_M,
+                KeyCode::ANSI_N,
+                KeyCode::ANSI_O,
+                KeyCode::ANSI_P,
+                KeyCode::ANSI_Q,
+                KeyCode::ANSI_R,
+                KeyCode::ANSI_S,
+                KeyCode::ANSI_T,
+                KeyCode::ANSI_U,
+                KeyCode::ANSI_V,
+                KeyCode::ANSI_W,
+                KeyCode::ANSI_X,
+                KeyCode::ANSI_Y,
+                KeyCode::ANSI_Z,
+                KeyCode::ANSI_0,
+                KeyCode::ANSI_1,
+                KeyCode::ANSI_2,
+                KeyCode::ANSI_3,
+                KeyCode::ANSI_4,
+                KeyCode::ANSI_5,
+                KeyCode::ANSI_6,
+                KeyCode::ANSI_7,
+                KeyCode::ANSI_8,
+                KeyCode::ANSI_9,
+            ];
+            let index = "abcdefghijklmnopqrstuvwxyz0123456789"
+                .find(key)
+                .ok_or("unknown_key")?;
+            ANSI[index]
+        }
+    })
+}
+
+// Some applications track physical modifier transitions. Sending flags only
+// on the primary event can leave the modifier latched in the HID state.
+fn modifier_key(m: Modifier) -> Result<(u16, Flags)> {
+    Ok(match m {
+        Modifier::Cmd => (KeyCode::COMMAND, Flags::CGEventFlagCommand),
+        Modifier::Ctrl => (KeyCode::CONTROL, Flags::CGEventFlagControl),
+        Modifier::Shift => (KeyCode::SHIFT, Flags::CGEventFlagShift),
+        Modifier::Alt => (KeyCode::OPTION, Flags::CGEventFlagAlternate),
+        Modifier::Win => return Err("unsupported_modifier".into()),
+    })
+}
+
+// CGEventPostToPid skips WindowServer hit testing. Fields 91/92 alone
+// don't deliver AppKit clicks. Field 51 and CGEventSetWindowLocation are
+// undocumented. Resolve dynamically and fail closed before posting any event.
+fn route_pointer(event: &CGEvent, w: &Window) -> Result<()> {
+    use foreign_types::ForeignType;
+    const WINDOW_NUMBER: u32 = 51;
+    let id = i64::from(window_number(w)?);
+    let p = event.location();
+    let local = CGPoint::new(p.x - f64::from(w.bounds.x), p.y - f64::from(w.bounds.y));
+    type SetLocation = unsafe extern "C" fn(*mut c_void, CGPoint);
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr()) };
+    if symbol.is_null() {
+        return Err("background_pointer_unsupported".into());
+    }
+    // SAFETY: CoreGraphics takes a live CGEventRef and a CGPoint by value.
+    unsafe {
+        let set_location = std::mem::transmute::<*mut c_void, SetLocation>(symbol);
+        set_location(event.as_ptr().cast(), local);
+    }
+    event.set_integer_value_field(WINDOW_NUMBER, id);
+    // Quartz ignores the two mouse-only fields on scroll wheel events.
+    if !matches!(event.get_type(), CGEventType::ScrollWheel) {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, id);
+        event.set_integer_value_field(
+            EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
+            id,
+        );
+    }
+    if event.get_integer_value_field(WINDOW_NUMBER) != id {
+        return Err("background_pointer_unsupported".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn plan(a: &Action) -> Result<Vec<CGEvent>> {
+    plan_for(a, None)
+}
+
+fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
+    let src = CGEventSource::new(if target.is_some() {
+        CGEventSourceStateID::Private
+    } else {
+        CGEventSourceStateID::HIDSystemState
+    })
+    .map_err(|_| "event_source_failed")?;
+    let mut events = vec![];
+    let (mods, key) = match a {
+        Action::Key { key } => {
+            let (mods, k) = chord(key)?;
+            (mods, Some(keycode(k)?))
+        }
+        Action::Click { modifiers, .. } | Action::Drag { modifiers, .. } => {
+            (modifiers.clone(), None)
+        }
+        _ => (vec![], None),
+    };
+    let mut active = Flags::empty();
+    let mut releases = vec![];
+    for m in mods {
+        let (code, flag) = modifier_key(m)?;
+        let up = CGEvent::new_keyboard_event(src.clone(), code, false)
+            .map_err(|_| "keyboard_event_failed")?;
+        up.set_flags(active);
+        releases.push(up);
+        active |= flag;
+        let down = CGEvent::new_keyboard_event(src.clone(), code, true)
+            .map_err(|_| "keyboard_event_failed")?;
+        down.set_flags(active);
+        events.push(down);
+    }
+    let mut pair = |code, flags, text: Option<&str>| -> Result<()> {
+        for down in [true, false] {
+            let e = CGEvent::new_keyboard_event(src.clone(), code, down)
+                .map_err(|_| "keyboard_event_failed")?;
+            e.set_flags(flags);
+            if let Some(s) = text {
+                e.set_string(s);
+            }
+            events.push(e);
+        }
+        Ok(())
+    };
+    match a {
+        Action::Type { text } => {
+            // Some apps (including Blender) read only the first character of
+            // a keyboard event. Keep both UTF-16 units of a non-BMP scalar together.
+            for c in text.chars() {
+                pair(0, Flags::empty(), Some(c.encode_utf8(&mut [0; 4])))?;
+            }
+        }
+        Action::Key { key: chord, .. } => {
+            let text = match (target, chord.as_str()) {
+                (Some(_), "enter") => Some("\r"),
+                (Some(_), "tab") => Some("\t"),
+                _ => None,
+            };
+            pair(key.ok_or("unknown_key")?, active, text)?;
+        }
+        Action::Scroll { x, y, dx, dy } => {
+            // Quartz reports a positive horizontal wheel delta to the left.
+            let event = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, *dy, -*dx, 0)
+                .map_err(|_| "scroll_event_failed")?;
+            event.set_location(CGPoint::new(*x as f64, *y as f64));
+            events.push(event);
+        }
+        Action::Move { .. } | Action::Drag { .. } | Action::Click { .. } => {
+            use CGEventType::*;
+            let mut mouse = |kind, (x, y): (i32, i32), button, state| -> Result<()> {
+                let e = CGEvent::new_mouse_event(
+                    src.clone(),
+                    kind,
+                    CGPoint::new(x as f64, y as f64),
+                    button,
+                )
+                .map_err(|_| "mouse_event_failed")?;
+                e.set_flags(active);
+                e.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, state);
+                events.push(e);
+                Ok(())
+            };
+            match a {
+                Action::Move { x, y } => mouse(MouseMoved, (*x, *y), CGMouseButton::Left, 0)?,
+                Action::Click {
+                    x,
+                    y,
+                    button,
+                    count,
+                    ..
+                } => {
+                    let (b, down, up) = match button {
+                        Button::Left => (CGMouseButton::Left, LeftMouseDown, LeftMouseUp),
+                        Button::Right => (CGMouseButton::Right, RightMouseDown, RightMouseUp),
+                        Button::Middle => (CGMouseButton::Center, OtherMouseDown, OtherMouseUp),
+                    };
+                    for n in 1..=i64::from(*count) {
+                        mouse(down, (*x, *y), b, n)?;
+                        mouse(up, (*x, *y), b, n)?;
+                    }
+                }
+                Action::Drag { x1, y1, x2, y2, .. } => {
+                    mouse(LeftMouseDown, (*x1, *y1), CGMouseButton::Left, 1)?;
+                    for p in a.points().into_iter().skip(1) {
+                        mouse(LeftMouseDragged, p, CGMouseButton::Left, 1)?;
+                    }
+                    mouse(LeftMouseUp, (*x2, *y2), CGMouseButton::Left, 1)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => return Err("invalid_action".into()),
+    }
+    if let Some(w) = target {
+        for event in &events {
+            if !matches!(
+                event.get_type(),
+                CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+            ) {
+                route_pointer(event, w)?;
+            }
+        }
+    }
+    events.extend(releases.into_iter().rev());
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn window_routing_without_posting() {
+        let w = Window {
+            id: "22:123".into(),
+            pid: 22,
+            title: "Fixture".into(),
+            bounds: Rect {
+                x: -40,
+                y: 50,
+                width: 200,
+                height: 180,
+            },
+        };
+        for json in [
+            r#"{"action":"click","x":10,"y":85}"#,
+            r#"{"action":"scroll","x":10,"y":85,"dy":1}"#,
+            r#"{"action":"move","x":10,"y":85}"#,
+            r#"{"action":"drag","x1":10,"y1":85,"x2":80,"y2":101}"#,
+        ] {
+            let action = serde_json::from_str(json).unwrap();
+            let events = match plan_for(&action, Some(&w)) {
+                Err(e) if e == "background_pointer_unsupported" => return,
+                result => result.unwrap(),
+            };
+            let p = events[0].location();
+            assert_eq!((p.x, p.y), (10., 85.));
+            for e in events {
+                assert_eq!(e.get_integer_value_field(51), 123);
+                if matches!(e.get_type(), CGEventType::ScrollWheel) {
+                    continue;
+                }
+                for field in [91, 92] {
+                    assert_eq!(
+                        e.get_integer_value_field(field),
+                        123,
+                        "{json} field {field}"
+                    );
+                }
+            }
+        }
+        let keys = plan_for(
+            &Action::Key {
+                key: "shift+left".into(),
+            },
+            Some(&w),
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 4);
+        assert!(keys[3].get_flags().is_empty());
+    }
+
+    #[test]
+    fn blocked_by_a_floating_window() {
+        let target = Window {
+            id: "1:1".into(),
+            pid: 1,
+            title: String::new(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+        };
+        let panel = Window {
+            id: "1:2".into(),
+            bounds: Rect {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 30,
+            },
+            ..target.clone()
+        };
+        let stack = [panel, target.clone()];
+        assert_eq!(
+            check_point(&stack, &target, 15, 15).unwrap_err(),
+            "point_obscured"
+        );
+        check_point(&stack, &target, 12, 45).unwrap();
+    }
+
+    #[test]
+    fn open_passes_one_argument_without_a_shell() {
+        let cmd = open_command(OpenTarget::App("Activity Monitor"));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["-a", "Activity Monitor"]
+        );
+        let cmd = open_command(OpenTarget::Path("/tmp/Pie Folder".into()));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["--", "/tmp/Pie Folder"]
+        );
+    }
+
+    #[test]
+    fn pointer_sequences_without_posting() {
+        let make = |json: &str| plan(&serde_json::from_str(json).unwrap()).unwrap();
+        let moved = make(r#"{"action":"move","x":10,"y":30}"#);
+        assert!(matches!(moved[0].get_type(), CGEventType::MouseMoved));
+        let click = make(
+            r#"{"action":"click","x":0,"y":50,"button":"right","count":3,"modifiers":["cmd","shift"]}"#,
+        );
+        assert_eq!(click.len(), 10);
+        assert!(click.last().unwrap().get_flags().is_empty());
+        let click = &click[2..8];
+        for (i, pair) in click.as_chunks::<2>().0.iter().enumerate() {
+            assert!(matches!(pair[0].get_type(), CGEventType::RightMouseDown));
+            assert!(matches!(pair[1].get_type(), CGEventType::RightMouseUp));
+            for event in pair {
+                assert_eq!(
+                    event.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
+                    i as i64 + 1
+                );
+                assert!(
+                    event
+                        .get_flags()
+                        .contains(Flags::CGEventFlagCommand | Flags::CGEventFlagShift)
+                );
+            }
+        }
+        let middle = make(r#"{"action":"click","x":0,"y":50,"button":"middle"}"#);
+        assert!(matches!(middle[0].get_type(), CGEventType::OtherMouseDown));
+        assert!(matches!(middle[1].get_type(), CGEventType::OtherMouseUp));
+        let drag = make(r#"{"action":"drag","x1":-4,"y1":10,"x2":25,"y2":90,"modifiers":["alt"]}"#);
+        assert!(drag.last().unwrap().get_flags().is_empty());
+        let drag = &drag[1..drag.len() - 1];
+        assert!(matches!(drag[0].get_type(), CGEventType::LeftMouseDown));
+        assert!(matches!(drag[1].get_type(), CGEventType::LeftMouseDragged));
+        let up = drag.last().unwrap();
+        assert!(matches!(up.get_type(), CGEventType::LeftMouseUp));
+        assert_eq!((up.location().x, up.location().y), (25., 90.));
+        assert!(
+            drag.iter()
+                .all(|e| e.get_flags().contains(Flags::CGEventFlagAlternate))
+        );
+    }
+
+    #[test]
+    fn plan_without_posting() {
+        let events = plan(&Action::Key {
+            key: "cmd+shift+a".into(),
+        })
+        .unwrap();
+        assert_eq!(events.len(), 6);
+        let codes: Vec<_> = events
+            .iter()
+            .map(|e| e.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+            .collect();
+        assert_eq!(codes, [55, 56, 0, 0, 56, 55]);
+        assert!(events[5].get_flags().is_empty());
+        assert_eq!(events[4].get_flags(), Flags::CGEventFlagCommand);
+        let events = &events[2..4];
+        assert!(matches!(events[0].get_type(), CGEventType::KeyDown));
+        assert!(matches!(events[1].get_type(), CGEventType::KeyUp));
+        assert!(
+            events[0]
+                .get_flags()
+                .contains(Flags::CGEventFlagCommand | Flags::CGEventFlagShift)
+        );
+        assert_eq!(keycode("x").unwrap(), KeyCode::ANSI_X);
+        assert!(
+            plan(&Action::Key {
+                key: "win+a".into()
+            })
+            .is_err()
+        );
+        let pair =
+            plan(&serde_json::from_str(r#"{"action":"click","x":-44,"y":10}"#).unwrap()).unwrap();
+        assert_eq!(pair[0].location().x, -44.);
+        assert!(matches!(pair[1].get_type(), CGEventType::LeftMouseUp));
+        assert_eq!(
+            plan(&Action::Type {
+                text: "ab字猫🐈".repeat(10)
+            })
+            .unwrap()
+            .len(),
+            100
+        );
+        let scroll = plan(&Action::Scroll {
+            x: 50,
+            y: 40,
+            dx: 2,
+            dy: 3,
+        })
+        .unwrap();
+        assert!(matches!(scroll[0].get_type(), CGEventType::ScrollWheel));
+        assert_eq!(
+            scroll[0].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
+            3
+        );
+        assert_eq!(
+            scroll[0].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
+            -2
+        );
+        assert_eq!(keycode("f12").unwrap(), KeyCode::F12);
+        assert_eq!(keycode("pageup").unwrap(), KeyCode::PAGE_UP);
+    }
+}

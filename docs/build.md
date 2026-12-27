@@ -24,7 +24,7 @@
 - **OHOS 上跑 TUI（模拟器已实测，2026-10-22）**：crossterm 的 `enable_raw_mode` 用 `tcsetattr(TCSANOW)` → ioctl `TCSETS`，
   而 shell 域对**继承来的 pty fd** 只放行 `TCSETSW`/`TCSETSF`（`TCSETS` 回 `EACCES`）→ `ratatui::init()` 直接 panic。
   另：`hdc` 不给设备侧 pty 传窗口大小（`TIOCGWINSZ` 报 0×0、`TIOCSWINSZ` 也被拒）→ 全屏视口退成 0 行 0 列。
-  解法全在 `src/arch/ohos/tty.rs`（`cfg(target_env = "ohos")` + `tui` feature；`src/arch/ohos/` 与 `net.rs` 同住）：
+  解法全在 `crates/tui/src/ohos.rs`（`cfg(target_env = "ohos")`，网络兼容代码在 `crates/core/src/arch/ohos/net.rs`）：
   自己用 `TCSADRAIN` 进 raw 模式 + 报 0×0 时退 `Viewport::Fixed`
   （尺寸取 `COLUMNS`/`LINES`，缺省 80×24 → 设备上 `export COLUMNS=100 LINES=30` 才能对上自己的终端）。
   交互测法：`hdc shell`（**不带命令**才给设备侧 pty）+ 本机 pty 驱动，`hdc shell "cmd"` 是非 tty。

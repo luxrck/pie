@@ -7,24 +7,25 @@
 ```
 
 [前端](../web/index.html) 使用原生 HTML、CSS 和 JavaScript，无需 Node 构建。
-[桌面宿主](../desktop/src/main.rs) 管理窗口、原生目录选择和子进程，页面通过 Tauri Channel 收取事件。模型配置、工具、
+[桌面宿主](../crates/app/src/main.rs) 管理窗口、原生目录选择和子进程，页面通过 Tauri Channel 收取事件。模型配置、工具、
 历史和租约均由 [Server](rpc.md) 管理。常规 `cargo build` 不构建 Tauri，也不开网络监听。
+
+macOS 悬浮输入框与电脑操作的独立提案见 [Pie Dive 设计草案](dive.md)。
 
 ## 桌面启动
 
 按目标平台准备好 Tauri 2 的系统依赖。在仓库根目录构建两个可执行文件。
 
 ```sh
-cargo build
-cargo build --manifest-path desktop/Cargo.toml
-./target/debug/pie desktop --tools core,exec,task
+cargo build -p pie -p pie-app
+./target/debug/pie app --tools core,exec,task
 ```
 
-安装后可用 `pie desktop` 或直接运行 `pie-desktop`。两种入口都支持 `--tools`，例如 `pie desktop --tools read,edit` 启动的服务是 `pie --tools read,edit server`。省略时沿用配置文件的 `[tools] spec` 和默认值，传入 `--tools ""` 则禁用全部工具。该选项只对本次启动生效。
+安装后可用 `pie app` 或直接运行 `pie-app`。两种入口都支持 `--tools`，例如 `pie app --tools read,edit` 启动的服务是 `pie --tools read,edit server`。省略时沿用配置文件的 `[tools] spec` 和默认值，传入 `--tools ""` 则禁用全部工具。该选项只对本次启动生效。
 
-- `pie desktop` 先查找与 `pie` 同目录的 `pie-desktop`，再查找 `PATH`。仓库内的调试构建还会尝试 `desktop/target/debug/pie-desktop`。
-- 桌面端优先使用 `PIE_BIN` 指定的服务端。通过 `pie desktop` 启动时，若未设置该变量，启动器会将其设为当前 `pie` 的绝对路径。
-- 直接启动 `pie-desktop` 且未设置 `PIE_BIN` 时，依次查找同目录的 `pie`、仓库的 `target/debug/pie`（仅调试构建）和 `PATH`。
+- `pie app` 先查找与 `pie` 同目录的 `pie-app`，再查找 `PATH`。
+- 桌面端优先使用 `PIE_BIN` 指定的服务端。通过 `pie app` 启动时，若未设置该变量，启动器会将其设为当前 `pie` 的绝对路径。
+- 直接启动 `pie-app` 且未设置 `PIE_BIN` 时，先查找同目录的 `pie`，再查找 `PATH`。
 
 桌面发行时需要一并提供 `pie`。当前仓库提供源码构建入口，未包含签名安装包。使用 WASM 扩展时用 `cargo build --features wasm` 构建服务端。
 
@@ -68,7 +69,7 @@ cargo run --features web -- server 0
 - 在子对话里输入文字可直接递话，也可以用 `/send review 先看集成测试` 指定目标。已结束的直属任务会沿用其历史重启。附件、工作目录、模型选择和重试只在主对话提供。
 - `/cancel` 打断当前视图对应的回合，`/exit review` 结束指定子任务。两者可用 `review*` 等模式选择本会话内的子任务。`/exit` 保存并关闭当前会话，桌面应用继续运行。
 
-命令目录来自 [Rust 共享定义](../src/commands.rs)，由 [Web 命令入口](../web/commands.js) 映射到菜单和领域 RPC。命令本身不写进聊天记录。创建任务和递话可能触发模型调用。终端专用的 `!cmd`、`!!cmd` 不在桌面命令表中。
+命令目录来自 [Rust 共享定义](../crates/core/src/commands.rs)，由 [Web 命令入口](../web/commands.js) 映射到菜单和领域 RPC。命令本身不写进聊天记录。创建任务和递话可能触发模型调用。终端专用的 `!cmd`、`!!cmd` 不在桌面命令表中。
 
 ## 输入附件
 
@@ -147,9 +148,9 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
 | **前端**（web 技术） | 800–1500 行（MVP）/ ~3000（对齐） | markdown / ANSI→HTML / 高亮都有现成库 |
 | 打包分发 | +1–3 天 | `cargo tauri build` + macOS 签名/notarize + Linux 依赖说明 |
 
-控制器为什么这么贵：`src/tui/app.rs` **总计 8604 行、非测试约 3980 行、267 个方法**，其中渲染
+控制器为什么这么贵：`crates/tui/src/app.rs` **总计 8604 行、非测试约 3980 行、267 个方法**，其中渲染
 （`render*`，`app.rs:3337`→`3582`）只占 ~250 行，其余全是状态机——回合怎么起、`TurnEvent` 怎么应用到
-消息流、`Snapshot` 怎么刷、**15 条 `/` 命令**（`src/tui/commands.rs:21`）、子 agent 与 tab
+消息流、`Snapshot` 怎么刷、**15 条 `/` 命令**（`crates/tui/src/commands.rs:21`）、子 agent 与 tab
 （`tabs.rs` / `agents.rs`）、`@` 文件索引、模型与思考档、ask 弹窗。**抽出来或照写一份精简版，
 两条路都得走一遍。**
 
@@ -163,7 +164,7 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
 2. **别把渲染搬回 Rust**。`tui-markdown → ratatui Text` 是终端约束的产物；GUI 侧该让 JS 做
    markdown / 高亮，「贴 Rust」在这层收益是负的。
 3. 真正的好处只有一条但很值：**类型与状态同源**——命令集错了编译器报、事件名复用
-   `TurnEvent::name()`（`src/event.rs:82`）、`Ask` / `Answer` 直接序列化，不用手写两份。
+   `TurnEvent::name()`（`crates/core/src/event.rs:82`）、`Ask` / `Answer` 直接序列化，不用手写两份。
 
 ---
 
@@ -174,13 +175,13 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
    runtime 会 panic（*cannot start a runtime from within a runtime*）。解法：GUI 分支**别建自己的
    runtime**，反过来把我们的 handle 注入 Tauri（`tauri::async_runtime::set(rt.handle().clone())`），
    `main` 线程上只 `Builder::run`（macOS 要求主线程跑事件循环）。
-2. **`ui::ask` 是阻塞的**：`std::sync::mpsc::recv_timeout`（`src/ui.rs:277`），从 `src/wasm.rs:486`
+2. **`ui::ask` 是阻塞的**：`std::sync::mpsc::recv_timeout`（`crates/core/src/ui.rs:277`），从 `crates/core/src/wasm.rs:486`
    的阻塞线程上调。GUI 里**不能落在 tokio worker 上**（默认 4–8 个，几个弹窗就占满）→ 专用线程或
    `spawn_blocking`。
 3. **`!!cmd` 的「让出终端」不存在**：`App::run` 里 `pending_foreground` / `suspend_terminal`
-   （`src/tui/app.rs:583`、`:590`）在 GUI 没有对应物 → GUI 下 `!` / `!!` 改成**捕获输出 + 面板流式**。
+   （`crates/tui/src/app.rs:583`、`:590`）在 GUI 没有对应物 → GUI 下 `!` / `!!` 改成**捕获输出 + 面板流式**。
    这是一处真实的行为分叉，要提前定。
-4. **`ui::install` 是进程级单例**（`OnceLock`，`src/ui.rs:225`）：一个进程只装一个前端出口。单窗口
+4. **`ui::install` 是进程级单例**（`OnceLock`，`crates/core/src/ui.rs:225`）：一个进程只装一个前端出口。单窗口
    没问题；多窗口共享一条会话要先把 sink 改成扇出（~50 行 + `Msg` 全量 `Clone`）。
 5. **依赖与 feature 门控**：仓库现在**零系统 C 依赖**（`docs/build.md:13` 专门强调）、**没有
    `build.rs`**。Tauri 要新增 `build.rs` + `tauri.conf.json` + `frontendDist`，且 `ui` feature
@@ -202,9 +203,9 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
 ## 6. 接口抽象：`ui::` **已经**是接口（而且是数据，不是 trait）
 
 ```rust
-type Sink = Box<dyn Fn(Msg) + Send>;                    // src/ui.rs:223
-pub fn install(sink: impl Fn(Msg) + Send + 'static) -> Guard;   // src/ui.rs:237
-pub enum Msg { Tab, Status, Ask, Notice }               // src/ui.rs:184（四个子域）
+type Sink = Box<dyn Fn(Msg) + Send>;                    // crates/core/src/ui.rs:223
+pub fn install(sink: impl Fn(Msg) + Send + 'static) -> Guard;   // crates/core/src/ui.rs:237
+pub enum Msg { Tab, Status, Ask, Notice }               // crates/core/src/ui.rs:184（四个子域）
 ```
 
 `sink` 是 `Fn(Msg)` 的 trait object（动态分发已经有了），`Msg` 是**数据契约**。装 sink 的地方
@@ -212,7 +213,7 @@ pub enum Msg { Tab, Status, Ask, Notice }               // src/ui.rs:184（四�
 
 | 实现 | 位置 | 说明 |
 | --- | --- | --- |
-| TUI | `src/tui/app.rs:544` | 闭包把 `Msg` 转成 `UiEvent` 塞主循环 |
+| TUI | `crates/tui/src/app.rs:544` | 闭包把 `Msg` 转成 `UiEvent` 塞主循环 |
 | CLI（无界面） | `src/main.rs:240` | 只认 `Notice`，往 stderr 打 `\r\x1b[K` |
 
 **CLI 那个就是「另一个实现」，它证明了这条接口形状够用**（~60 行闭包，库一行没改）。
@@ -239,14 +240,14 @@ notify/select/confirm/input` 已是同步强类型契约）。GUI 只动 `ui::` 
 于是把一条回执通道塞进了 `Msg`：
 
 ```rust
-Ask { ask: Ask, reply: Sender<Answer> },   // src/ui.rs:184
+Ask { ask: Ask, reply: Sender<Answer> },   // crates/core/src/ui.rs:184
 ```
 
 | 后果 | 证据 |
 | --- | --- |
-| **`Msg` 不可 `Clone` / 不可 `Serialize`** | `src/ui.rs:183` 注释明写「没有 `Clone`/`PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**」 |
-| **不能广播、不能多前端** | `install` 是覆盖式单槽（`OnceLock`，`src/ui.rs:225`） |
-| **把「前端必须能同步回答」写进契约** | `ask()` 用 `mpsc::recv_timeout(100ms)` 分片阻塞（`src/ui.rs:277`、`ASK_SLICE` `:268`）——这是**调用方**（wasm 宿主线程，`src/wasm.rs:486`）的性质 |
+| **`Msg` 不可 `Clone` / 不可 `Serialize`** | `crates/core/src/ui.rs:183` 注释明写「没有 `Clone`/`PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**」 |
+| **不能广播、不能多前端** | `install` 是覆盖式单槽（`OnceLock`，`crates/core/src/ui.rs:225`） |
+| **把「前端必须能同步回答」写进契约** | `ask()` 用 `mpsc::recv_timeout(100ms)` 分片阻塞（`crates/core/src/ui.rs:277`、`ASK_SLICE` `:268`）——这是**调用方**（wasm 宿主线程，`crates/core/src/wasm.rs:486`）的性质 |
 
 第三条最要命：一旦抽成 `trait Frontend { fn ask(&self, …) -> Answer }`，就等于**强迫所有实现同步
 阻塞**，而 webview 天生事件驱动。
@@ -279,7 +280,7 @@ pub fn answer(id: AskId, ans: Answer);
   `#[tauri::command]` 进来。
 
 ⚠ **重构时别把有界等待改成无界**：`ask()` 那 100 ms 分片 + 查 `cancel` 是给 wasm epoch 用的
-（配合 `Ctx::awaiting_user` 旗标，见 `src/ui.rs:275` 的注释）——无界阻塞会让 epoch 心跳白白烧掉
+（配合 `Ctx::awaiting_user` 旗标，见 `crates/core/src/ui.rs:275` 的注释）——无界阻塞会让 epoch 心跳白白烧掉
 工具的预算。
 
 ---
@@ -289,7 +290,7 @@ pub fn answer(id: AskId, ans: Answer);
 `ui::` 管「**库 → 前端**」。GUI 还需要「**前端 → 库**」（用户能做的事）：
 
 - 这一层**目前没有接口**：TUI 是直接 `Arc<Mutex<Session>>` + `app.rs` 里 15 条 `/` 命令的私有方法。
-- 但形状已经有了：`Actions`（`src/action.rs`）就是 `submit(method, args) -> Value`，还分
+- 但形状已经有了：`Actions`（`crates/core/src/action.rs`）就是 `submit(method, args) -> Value`，还分
   **立即档 / 排队档**（`IMMEDIATE` / `QUEUED`）——因为要 `&mut Session` 的方法只能在 apply point
   执行。这正是现成的样板。
 
@@ -306,11 +307,11 @@ pub fn answer(id: AskId, ans: Answer);
 
 | 接口 | 位置 |
 | --- | --- |
-| `Session::on(name, f)` 事件订阅 | `src/session.rs:1419` |
-| `Session::cancel_handle()` 回合中也能停 | `src/session.rs:1455` |
-| `Session::bus_handle()` 拿不到 `&Session` 时订阅 | `src/session.rs:1462` |
-| `Session::aturn(..)` 跑回合（要 `&mut Session`） | `src/session.rs:1513` |
-| `Pie` / `Chat`（进程内 SDK） | `src/pie.rs` |
+| `Session::on(name, f)` 事件订阅 | `crates/core/src/session.rs:1419` |
+| `Session::cancel_handle()` 回合中也能停 | `crates/core/src/session.rs:1455` |
+| `Session::bus_handle()` 拿不到 `&Session` 时订阅 | `crates/core/src/session.rs:1462` |
+| `Session::aturn(..)` 跑回合（要 `&mut Session`） | `crates/core/src/session.rs:1513` |
+| `Pie` / `Chat`（进程内 SDK） | `crates/core/src/pie.rs` |
 
 ---
 

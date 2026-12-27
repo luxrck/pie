@@ -57,7 +57,8 @@ fn help_lists_the_subcommands_and_the_main_flags() {
         "setup",
         "files",
         "sessions",
-        "  desktop ",
+        "  app ",
+        "  cu ",
         "  server ",
         "-r, --resume",
         "-s, --session",
@@ -93,10 +94,10 @@ fn help_lists_the_subcommands_and_the_main_flags() {
 
 #[cfg(unix)]
 #[test]
-fn desktop_resolves_sibling_then_path_and_forwards_arguments() {
+fn app_resolves_sibling_then_path_and_forwards_arguments() {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
-    let sandbox = Sandbox::new("desktop");
+    let sandbox = Sandbox::new("app");
     let root = sandbox.root.canonicalize().unwrap();
     let pie = root.join("pie");
     if fs::hard_link(common::BIN, &pie).is_err() {
@@ -110,12 +111,12 @@ fn desktop_resolves_sibling_then_path_and_forwards_arguments() {
             .env_remove("PIE_BIN");
         cmd
     };
-    let missing = run().arg("desktop").output().unwrap();
+    let missing = run().arg("app").output().unwrap();
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("pie-desktop"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("pie-app"));
 
-    let install = |dir: &std::path::Path, label: &str| {
-        let stub = dir.join("pie-desktop");
+    let install = |dir: &std::path::Path, name: &str, label: &str| {
+        let stub = dir.join(name);
         fs::write(
             &stub,
             format!("#!/bin/sh\nprintf '%s\\n' {label} \"$PIE_BIN\" \"$#\" \"$@\"\nexit 42\n"),
@@ -123,18 +124,33 @@ fn desktop_resolves_sibling_then_path_and_forwards_arguments() {
         .unwrap();
         fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
     };
-    install(&sandbox.work, "path");
-    let out = run().args(["desktop", "--tools", ""]).output().unwrap();
+    install(&sandbox.work, "pie-app", "path");
+    let out = run().args(["app", "--tools", ""]).output().unwrap();
     assert_eq!(out.status.code(), Some(42));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         format!("path\n{}\n2\n--tools\n\n", pie.display())
     );
 
-    install(&root, "sibling");
+    assert_eq!(
+        run().arg("desktop").output().unwrap().status.code(),
+        Some(42)
+    );
+    install(&root, "pie-cu", "cu");
+    let out = run()
+        .args(["--tools", "core", "cu", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("cu\n{}\n1\n--help\n", pie.display())
+    );
+
+    install(&root, "pie-app", "sibling");
     let out = run()
         .env("PIE_BIN", "/custom/pie")
-        .args(["--tools", "core,task", "desktop", "--help"])
+        .args(["--tools", "core,task", "app", "--help"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(42));

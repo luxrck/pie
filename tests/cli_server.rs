@@ -369,7 +369,7 @@ fn attachment_chunks_are_scoped_and_roundtrip_in_real_user_history() {
         c.call("workspace/files", key.clone())["files"],
         json!(["lib.rs"])
     );
-    let image = include_bytes!("../desktop/icons/icon.png");
+    let image = include_bytes!("../crates/app/icons/icon.png");
     let first=c.call("attachment/upload",json!({"session_id":sid,"name":"screenshot.png","offset":0,"size":image.len(),"data":STANDARD.encode(&image[..24])}));
     let id = &first["attachment_id"];
     assert_eq!(first["complete"], false);

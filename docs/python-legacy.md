@@ -5,7 +5,7 @@ pie 最初是一套**纯 Python 实现**；2026-09-23 用户把整套代码重�
 「现行实现与旧版的逐条差异」用。**当前行为一律以 Rust 源码 + `docs/internals.md` / `MEMORY.md` 为准**
 ——本文件只是历史与对照，不再随代码更新（除非有人刻意回来补）。
 
-> ⚠ 别和 [`docs/python-bindings.md`](python-bindings.md) 搞混：那份讲的是 `bindings/pie-py`
+> ⚠ 别和 [`docs/python-bindings.md`](python-bindings.md) 搞混：那份讲的是 `bindings/python`
 > ——Rust 核心的 **Python 原生绑定**（`import pie`，PyO3 + maturin），**仍然存在、仍在维护**；
 > 本文件讲的「Python 版」是被删掉的**旧纯 Python 实现**。
 

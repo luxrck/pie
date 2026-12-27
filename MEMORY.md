@@ -7,7 +7,7 @@
 - 信奉 YOLO：不要权限确认、不要沙箱，工具直接执行。
 - 极简、可扩展；能不引依赖就不引（自写 SSE / `Cancel` / 折行；除 TUI 高亮那条外零 C 依赖）。
   **例外（2026-12-13）**：TUI 的 ANSI 解析用现成的 `ansi-to-tui`（终端转义序列自己写容易漏形状，
-  而它已经在 ratatui 组织下、依赖树跟 ratatui 0.30 同源）；核心侧（发模型前的剥离）仍是手写（`src/text.rs`）。
+  而它已经在 ratatui 组织下、依赖树跟 ratatui 0.30 同源）；核心侧（发模型前的剥离）仍是手写（`crates/core/src/text.rs`）。
 - **有成熟生态就先看它，不要什么都自己造**（2026-12 强调）：先问「有没有接受度高、维护良好的现成实现」→ 有就用；
   只有「生态真没有」或「引它比自己写还贵」才手写。**先例**：手写 `LlmClient` 是因为 **Rust 没有成熟的类
   Python `openai` 库**，不是「不想引依赖」。这条与上一条不冲突 —— 后者是成本偏好，前者是先问一句「轮子存在吗」。
@@ -28,15 +28,15 @@
 
 ## 项目现状（一句话版）
 
-- 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：bin `pie` + lib `pie` + `bindings/pie-py`（独立 workspace）；
-  两个 `Cargo.toml` 都是 edition 2024。本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
+- 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：根包 `pie` 提供 CLI 和 SDK，`crates/{core,tui,server,app,cu}` 与 `bindings/python` 共用一个 edition 2024 的 Cargo workspace。
+  本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
 - 内置 5 个工具（read / edit / writ / bash / exec；**默认集只有前 4 个**）。`exec`（会话内持久的
   Python/IPython 解释器，原名叫 `repl`）**2026-12-09 起是基础能力**：没有 cargo feature 门，
   默认构建就编（运行时缺 IPython 才报错）；要装进工具集得显式点名 `--tools core,exec`。
   同一天**REPL 画布整个删了**：`Tab::Repl` / `src/tui/repl.rs` / `/repl` / `pick_terminal_protocol` /
   `ratatui-image` / `Attachment::Canvas` / `state.*.images` 全消失 —— 图现在存成 PNG，
   路径写进工具结果正文（模型和人都能 `read`）。
-- **`task`（唯一的协作工具，2026-12-08 收口）**：`src/tools/task/`（2026-12-13 从 `tools/hub/task/`
+- **`task`（唯一的协作工具，2026-12-08 收口）**：`crates/core/src/tools/task/`（2026-12-13 从 `tools/hub/task/`
   搬出来）。⚠ **同一天 `board`（共享黑板）+ `redb` 依赖一起删了**：实测全仓只被调过 3 次
   （全是人工记“worktree 分派表”），它跟面板之间的 `status.<id>` 热线**从没被写过**，而
   `task list` 本来就硬编码传空表（写了模型也看不到）。那块“到哪一步了”现在**读轨迹**
@@ -61,7 +61,7 @@
   ~~`info` / `send` / `cancel` / `follow`~~ 四个子命令**已删**，分别改走 `/info` `/send` `/cancel` `/tab task:<id>`。状态栏只显示在跑的（`2 running`）；回合进行中这些只读命令照常可用
   （`palette::allowed_while_busy`）。
   **agent 级命令（2026-12-09）**：`/info [id]` / `/cancel [id]` / `/exit [id]` / `/send <id> <text>`，
-  四条共用一份解析 `src/tui/agents.rs`（`main` / 绝对 `/会话/a1` / 相对当前 tab / `*` `?` `**`）。
+  四条共用一份解析 `crates/tui/src/agents.rs`（`main` / 绝对 `/会话/a1` / 相对当前 tab / `*` `?` `**`）。
   **参数补全按 `AgentRef::rank()` 排**（2026-12-13）：running → idle → 已结束，`main` 永远第一；
   **`/cancel` 只列 running**（idle 没回合可打断、已结束的连进程都没了），`/exit` 留 idle
   （还能收摊），`/info` `/send` 不筛（看结果 / 重启一个结束的都是正常用法）。
@@ -81,7 +81,7 @@
   被 cancel 的 `once` 也不退出（写 `.idle`，转等消息），`wait` 见到 `.idle` **立刻返回**。
   `pie` 现在装了 SIGINT 处理器（`tokio::signal::ctrl_c` → `session.cancel()`，不退出）——
   没有它 SIGINT 就是直接死，`/cancel` 与 `/exit` 没区别。
-  **TUI 视图只有两块东西**（2026-12-09，`src/tui/tabs.rs`）：`Transcript`（正文的唯一实现：
+  **TUI 视图只有两块东西**（2026-12-09，`crates/tui/src/tabs.rs`）：`Transcript`（正文的唯一实现：
   `cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条——**主界面持一个、每个 tab 也持一个**）
   与 `Tab { label, body: Transcript, follow: Option<Follow> }`；`active == None` 就是对话。
   `follow = Some`（`task:<id>`，200ms 增量读 `session.jsonl`）与 `None`（`ext:<owner>:<id>`，
@@ -163,7 +163,7 @@
 - **插件系统已退役（2026-12）**：`pyplugin` / `shplugin` / `pyhost` 的插件那一半 / `docs/sh-plugins.md`
   全部删除，json 行协议在**工具与扩展**这两条路上不再使用。替代品：`docs/tool-contract.md`（bin tool，
   **未实现**）与 `docs/wasm-extension.md`（wasm 扩展，**执行器骨架已落地**）。
-  宿主传输保留、只服务 `exec`，住在 **`src/tools/exec/host.rs`**（与驱动 `driver.py` 一起）。
+  宿主传输保留、只服务 `exec`，住在 **`crates/core/src/tools/exec/host.rs`**（与驱动 `driver.py` 一起）。
 - 会话 = 一个目录（`session.jsonl` 条目流，首行是 `__meta__`；旧 `sessions/*.jsonl` 不再读）；`-r` 无历史时新开一个。
 - **目录三兄弟互不相等**（2026-11-30，照 Codex 重做）：`cwd` = 进程 cwd（`$PWD`，**没有 `--cwd` 了**）；
   项目根 = `-w/--workspace` 或从 cwd 往上找 `project_root_markers`（默认 `[".git"]`，**`.pie` 不再算边界**）；
@@ -349,7 +349,7 @@
   ⑦ `sleep` 接上（**sync、有界**，取消提前返回）；⚠ async ABI **故意不用**：带 async 函数的接口会
   把 host trait 换成 `HostWithStore` + `&Accessor`（还要 host 实现类型自己 `HasData`），导出调用
   也全变 async；而且「无界等取消」会让 epoch 打不死。理由见 `docs/wasm-extension.md §5.1.1`。
-  ⑧ **`exec` 相关的三块都住 `src/tools/exec/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
+  ⑧ **`exec` 相关的三块都住 `crates/core/src/tools/exec/`**（`mod.rs` / `host.rs` / `driver.py`，`pub mod pyhost` 没了；
   顺手删掉 pyplugin 时代的死代码：`Interrupt::Kill`、`CallHandler`/`on_call`、`PyHost::notify`/`label`）；
   `repl` 的驱动落文件 bug 修了（macOS 系统 Python 3.9 的 tokenizer 边界 bug → 补 coding cookie）。
   ⑨ `call-tool` 接上（`Ctx.tools: Option<Arc<ToolInvoker>>` + `Ctx.depth` + `MAX_TOOL_DEPTH=4`）；
@@ -387,7 +387,7 @@
   ⚠ wasm 工具的 manifest **不再是旁边的 `<stem>.json`**（2026-12 删）：组件自己 `export manifest`，
   返回 `{"contract":1,"tools":[…]}` —— 信封是**列表**（一个组件可报多个工具，`run` 按入参 `tool`
   分派），单条形状与 `--schema` 共用 `bintool::Schema`。启动时探一次（2s + epoch）。
-  ⑬c **bin 工具（L1）落地**（`src/tools/bintool.rs`）：`<exec> --schema` 自报 manifest；**入参只走 stdin**
+  ⑬c **bin 工具（L1）落地**（`crates/core/src/tools/bintool.rs`）：`<exec> --schema` 自报 manifest；**入参只走 stdin**
   （`{"args","config","state","tool"}`，所以「JSON → argv」那整层转译规则不存在）；出参 = stdout 一份 **JSON**
   （`{"body","limits","state","attachments","meta"}`，`tools::Reply` —— **与 wasm 同一份**；
   `header!` 块与 `saved` 指针只由宿主渲染，`limits.lines: 0` = 全文落盘 + 正文空）+ **exit code 定成败**；
@@ -406,7 +406,7 @@
   `host.confirm` 问用户；**问不到就不执行**（没有 UI / Esc / 取消都算「不问就跑」的反面）；
   转发 bash 输出时摘掉它自己的 `header!`、只把 `saved` 指针附在末尾。
   同时演示 `confirm` + `call_tool` 两样 host 能力（`docs/wasm-extension.md §10.1`）。
-  **Server** 已在 `src/server/` 实现。TUI 仍直调 Rust，Tauri 桌面宿主（`desktop/`）启动
+  **Server** 已在 `crates/server/src/` 实现。TUI 仍直调 Rust，Tauri 桌面宿主（`crates/app/`）启动
   `pie server` 子进程，以 stdio JSONL 通信。可选 `web` feature 提供本机 WebSocket，复用 `web/`。
   领域事件走 `observe`，同步策略走 `hook`，旧 `on` 词表保持兼容。见 `docs/events.md`、`docs/rpc.md`、`docs/gui.md`。
   ⚠ 工具链事实：wasmtime v51 的 `component-model-async` 是**默认 feature**（guest 可 async/await、

@@ -157,7 +157,7 @@ while let Some(done) = set.join_next().await {
 }
 ```
 
-Python 侧的等价写法见 `bindings/pie-py/examples/fanout.py`（~20 行）。
+Python 侧的等价写法见 `bindings/python/examples/fanout.py`（~20 行）。
 
 ### 4. 一次调用（无会话）：`Pie::llm` / `json` / `choose` / `judge`
 
@@ -304,7 +304,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 - **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` / `_batch.py` 均已删）：
   - **扇出不在两边**（2026-12-11）：`pie.Batch` / `Sample` / `Stats` / `ProgressBar` / 去重器全删，
     `p.batch` / `p.spawn` 也没了 —— 每个样本 `p.fork(mode="none", name=<id>)` + `asyncio.gather`，
-    示例：`bindings/pie-py/examples/fanout.py`。测试钉着 `not hasattr(pie, "Batch")`。
+    示例：`bindings/python/examples/fanout.py`。测试钉着 `not hasattr(pie, "Batch")`。
   - `pie.Ledger` = `pie::ledger::Ledger`（`extend` 删了：核心库没有）；`pie.Chat` 已导出。
   - **绑定不提供“核心库没有的小工具”**（2026-11-22 再删一批）：`pie.read_jsonl` / `read_ids` /
     `write_jsonl` / `simhash` 都没了 —— 它们就是“整份读 + 逐行 serde_json + 转 Python”，读一个 jsonl 用
@@ -398,12 +398,12 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 | 删 | 原因 |
 |---|---|
 | **`Batch` / `Sample` / `Stats` / `ProgressBar` / `ProgressState` / `ErrorPolicy` / `Source`/`Json` / `iter` / `ok` / `Collected` / `FromBatch` / `resume`**（2026-12-11） | “批处理”是 tokio / asyncio 的事，写成库 API 就得自己再实现并发窗口 / 背压 / 续跑 / 进度 / 失败策略，还得在两边各写一份（`_batch.py` 漂移过一次）。净增量只有“续跑 + 落盘 + 笔口径”，而这十几个在调用方是一共 ~40 行。**留下的只有句柄**：`fork(Inherit, Name)` / `ephemeral()` |
-| **`Pie::spawn` / `pie.Batch` / `pie.Sample` / `pie.Stats` / `pie.ProgressBar` / 去重器（`Exact`/`Simhash`/`Minhash`）**（同日） | `spawn` 就是 `batch(..).sessions()` 的别名；去重器唯一消费者是 `Batch::dedup`（`src/dedup.rs` 630 行随之删掉）。Python 扇出的标准写法改看 `bindings/pie-py/examples/fanout.py` |
+| **`Pie::spawn` / `pie.Batch` / `pie.Sample` / `pie.Stats` / `pie.ProgressBar` / 去重器（`Exact`/`Simhash`/`Minhash`）**（同日） | `spawn` 就是 `batch(..).sessions()` 的别名；去重器唯一消费者是 `Batch::dedup`（`src/dedup.rs` 630 行随之删掉）。Python 扇出的标准写法改看 `bindings/python/examples/fanout.py` |
 | `Spawn` / `Ctx` | 与 `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
 | `Batch::inherit(Inherit)` | 批上当时只留无参 `.inherit()` + `.brief(text)`（整个 `Batch` 后来也删了） |
 | `ChatRequest` | 与“句柄旋钮”有 4 个字段重复；payload 归参数、旋钮归值类型 |
 | `Llm` 句柄（与 `LlmOptions`） | 2026-11-29 用户拍板：“无状态调用就是一个方法”。现在就是 `Pie::llm(prompt, LlmOptions)`；`Llm::text/chat/complete` 收成 `llm` 的返回值、`json`/`choose`/`judge` 成 `Pie` 的方法；`yes` 直接删（零消费者） |
-| `tape` / `recording` / `Cache` / `Hits` | 同一个拍板：回放/缓存两套设施与请求路径上的中间层（`ChatIntercept` / `ModelCall`）一并删 —— 指纹（`tape_key`）随之消失。代价：测试不再能“录一次回放”，改用按顺序回话的假端点（`seq_endpoint`，只在 `src/pie.rs` 的测试里） |
+| `tape` / `recording` / `Cache` / `Hits` | 同一个拍板：回放/缓存两套设施与请求路径上的中间层（`ChatIntercept` / `ModelCall`）一并删 —— 指纹（`tape_key`）随之消失。代价：测试不再能“录一次回放”，改用按顺序回话的假端点（`seq_endpoint`，只在 `crates/core/src/pie.rs` 的测试里） |
 | `Chat::{until, json}` / `Verdict` / `IntoUntil` | `then` 自己就能判停（`None` = 本段结束），不需要第二套判据词表；“每回合要 JSON”的需求极窄，删掉后要用就传 `RequestOptions`（低层） |
 | `BadLine` | 与 `ErrorPolicy` 是同一条轴（“遇到坏的怎么办”），合并 |
 | `pie.batch`（全局函数） | 纯别名 + 一次 Rust→Python→Rust 往返；后来连 `p.batch` 也删了（见上） |
@@ -438,10 +438,10 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 ### 开发环境（踩过一次）
 
-- `bindings/pie-py/.venv` 会消失（本机现在就是重建的），重建设：
+- `bindings/python/.venv` 会消失（本机现在就是重建的），重建设：
   `python3 -m venv .venv && .venv/bin/pip install maturin pytest pytest-xdist && .venv/bin/maturin develop -j 16 --release`
   （`maturin develop` 顺带把 `python/pie/_pie_rs.abi3.so` 刷新；pyplugin 的 `host_python()` 优先用它）。
-- 打 wheel（产物在 `bindings/pie-py/target/wheels/`）：
+- 打 wheel（产物在 `target/wheels/`）：
   `maturin build -j 16 --release --out target/wheels` +
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
   （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。

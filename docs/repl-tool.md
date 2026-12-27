@@ -2,15 +2,15 @@
 
 > ⚠ **2026-12-09 的两处变更**（本文其余部分是当初的调研脉络，保留作决策依据）：
 > - 工具**改名 `exec`**，且从 cargo feature 变成**基础能力**（默认构建就带，`--tools core,exec` 才会装进工具集）；
-> - **REPL 画布整个删了**：`src/tui/repl.rs` / `/repl` / `ratatui-image` / `Attachment::Canvas` /
+> - **REPL 画布整个删了**：`crates/tui/src/repl.rs` / `/repl` / `ratatui-image` / `Attachment::Canvas` /
 >   `state.images` 全部消失；matplotlib 的图现在存成 PNG，**路径写进工具结果正文**。
 >   下文提到「画布」「Attachment::Canvas」「显示图片」的段落均为历史。
 >
 > ⚠ **部分内容已过时**（本文保留作为决策脉络，不再逐句维护）。现在的事实以代码为准：
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
- > - **传输层在 `src/tools/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
+ > - **传输层在 `crates/core/src/tools/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
 >   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
-> - 会话级状态槽现在住 **`src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
+> - 会话级状态槽现在住 **`crates/core/src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
 
 > 状态：**路线 B 已实现**（2026-10-01）。落地记录见 `docs/CHANGELOG.md`；本文档转为「设计依据」保留。
 > 实现即本档的 §4（B）：`src/repl/mod.rs` + `src/repl/driver.py`；§4A（路线 A）作为未选方案/将来逃生舱保留。
@@ -58,7 +58,7 @@
 
 ### 2.1 工具是「无状态函数指针」
 
-`src/tools/core.rs`：
+`crates/core/src/tools/core/contract.rs`：
 
 ```rust
 pub type CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<ToolResult> + Send + Sync>;
@@ -80,7 +80,7 @@ pub struct ToolCtx {
 }
 ```
 
-构造点只在 `Session::tool_call` 一处（`src/session.rs`）：
+构造点只在 `Session::tool_call` 一处（`crates/core/src/session.rs`）：
 
 ```rust
 let ctx = tools::ToolCtx::with_cancel(cancel.clone(), self.config.storage.clone());
@@ -546,15 +546,15 @@ while True:
 
 | 文件 | 改动 |
 |------|------|
-| `src/tools/core.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.with_tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
-| `src/session.rs` | `Session` 加 `tool_state: Arc<SessionState>`；`Session::at` 初始化；`tool_call` 构造 `ToolCtx` 时带上 |
-| `src/tools/repl_driver.py` | 新增（数据文件，不进构建） |
+| `crates/core/src/tools/core/contract.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.with_tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
+| `crates/core/src/session.rs` | `Session` 加 `tool_state: Arc<SessionState>`；`Session::at` 初始化；`tool_call` 构造 `ToolCtx` 时带上 |
+| `crates/core/src/tools/repl_driver.py` | 新增（数据文件，不进构建） |
 | `AGENTS.md` / `MEMORY.md` | 记录 `repl` 工具与「会话级状态槽」这个新概念 |
 | 测试 | `builtin_tool_names`、`tools_from_spec` 期望更新；新增 repl 用例（状态/取消/超时/落盘/降级） |
 
 > 若走**路线 A**：`ToolCtx` / `Session` 的改动**一字不变**（状态仍挂 Session）；
 > 变的只是 `Repl` 内部（换成 kernel 客户端 / 起代理）；A1 额外加 ZMQ 依赖，
-> `src/tools/repl_driver.py` 换成 `src/tools/repl_proxy.py`（A2）或去掉（A1）。
+> `crates/core/src/tools/repl_driver.py` 换成 `crates/core/src/tools/repl_proxy.py`（A2）或去掉（A1）。
 
 ---
 

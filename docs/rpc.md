@@ -164,7 +164,7 @@ cargo run --features web -- server 0
 | --- | --- | --- |
 | **TUI** | 进程内（现状） | ratatui 直接画 |
 | **web（浏览器）** | **只能协议** | 浏览器跑不了 pie（要 shell / 文件 / 子进程；编成 wasm 等于把这些全废）。必然「pie 在服务端 + 前端连上来」 |
-| **Android / iOS** | ① FFI 嵌入（`uniffi`，像 `bindings/pie-py` 那样）<br>② 连你电脑上的 pie（daemon + 协议） | 个人助理场景②更自然：手机只是遥控器，shell / 文件 / key 都在电脑上 |
+| **Android / iOS** | ① FFI 嵌入（`uniffi`，像 `bindings/python` 那样）<br>② 连你电脑上的 pie（daemon + 协议） | 个人助理场景②更自然：手机只是遥控器，shell / 文件 / key 都在电脑上 |
 | 编辑器插件 | 协议（stdio） | 与 pi 同 |
 
 **所以协议至少要为 web 存在**；移动端取决于选「App 内嵌」还是「远程连」。

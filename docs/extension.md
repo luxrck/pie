@@ -20,7 +20,7 @@ session.on("tool_call", lambda event, S: S.cancel())
 
 - `session.on(kind, fn)` —— **唯一注册面**；回调**可以表态**：`None` = 通过，一句理由 = 否决
   （只对 `tool_call` 这类「动作前」的事件有含义）；
-- `event` —— 值的字典（事件词汇表见 `src/event.rs`）；
+- `event` —— 值的字典（事件词汇表见 `crates/core/src/event.rs`）；
 - `S` —— **当前会话的代理**：**属性 = 事实（读）**、**方法 = 已有的 `Session` 方法（改）**；
 - 「改」要么**立即**（方法只需 `&self`），要么**排队到 apply point**（方法要 `&mut self`）——**规则就这一条**；
 - 「拦」只有一条通道：**同步订阅的回调返回值**（`Err(理由)`），且只有 `tool_call` 会被真正拦下。
@@ -117,7 +117,7 @@ Rust 侧按 `session → Actions` 路由（`Registry.actions_handle()`）。
 ```
 
 **插件不需要装任何包**（包括 pie 绑定）。宿主启动时先试真绑定，装了就用它；没装就把编译期
-嵌进来的 `_tool.py`（12 KB 纯 Python，与 `bindings/pie-py` 里那份**同一个源文件**）`exec` 成
+嵌进来的 `_tool.py`（12 KB 纯 Python，与 `bindings/python` 里那份**同一个源文件**）`exec` 成
 `sys.modules['pie']` 垫片 —— 于是插件里 `from pie import tool` 照常能写，那个解释器里却一个包
 都没有。垫片只提供糖（`tool` / `Tool` / `SessionProxy`）；想用 `pie.llm()` / `pie.Session` 的
 插件才自己把完整绑定装进它的解释器（那时 `@tool` 就是绑定里那个类，宿主按**形状**认它，

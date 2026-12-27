@@ -1,6 +1,6 @@
 # `task`：派 subagent（+ 跨 agent 递话）
 
-> **状态**：只有一个工具（`src/tools/task/`）。2026-12-13 从 `tools/hub/task/` 搬到 `tools/task/`，
+> **状态**：只有一个工具（`crates/core/src/tools/task/`）。2026-12-13 从 `tools/hub/task/` 搬到 `tools/task/`，
 > 同一天把 `board`（共享黑板）+ `redb` 依赖一起删了（理由见 §2）。
 
 ## 0. 一句话
@@ -304,7 +304,7 @@ _max_workers = 2
 
 `/task` 是热键，**不经过主 agent 的回合**（所以回合跑着的时候照样能用）：
 
-**agent 级四条命令**（`src/tui/agents.rs` 一份解析：`main` / 绝对 `/会话/a1` / 相对当前 tab / glob）：
+**agent 级四条命令**（`crates/tui/src/agents.rs` 一份解析：`main` / 绝对 `/会话/a1` / 相对当前 tab / glob）：
 
 | 命令 | 内容 |
 | --- | --- |

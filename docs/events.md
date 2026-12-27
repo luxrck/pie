@@ -1,6 +1,6 @@
 # Pie 事件、Hook 与 Server
 
-[事件定义](../src/event.rs) · [Session](../src/session.rs) · [RPC 使用手册](rpc.md) · [桌面与浏览器](gui.md)
+[事件定义](../crates/core/src/event.rs) · [Session](../crates/core/src/session.rs) · [RPC 使用手册](rpc.md) · [桌面与浏览器](gui.md)
 
 ## 1. 谁控制会话，谁观察会话
 
@@ -15,7 +15,7 @@ Rust / Python SDK ────────────────────�
 ```
 
 图中各入口复用同一份 Rust 实现。TUI 和独立启动的 Server 各自拥有打开的会话，
-同一目录沿用 [`Session::announce_running`](../src/session.rs) 的 `.running` 独占锁。
+同一目录沿用 [`Session::announce_running`](../crates/core/src/session.rs) 的 `.running` 独占锁。
 桌面宿主可启动 `pie server` 子进程，桌面连接只读写标准流。共享正在运行的 TUI 会话需要另外设计连接方式。
 
 | 能力 | 谁使用 | 约束 |
@@ -26,7 +26,7 @@ Rust / Python SDK ────────────────────�
 | UI | 当前交互前端 | 通知、面板、用户问答。回答只交给发起该问题的调用方 |
 
 RPC 客户端可以观察工具、提交用户操作、回答分配给它的问题。注册工具、改写调用、否决执行属于扩展能力。
-诊断继续走 [`tracing`](../src/notice.rs)。对用户有用的通知按会话送到前端，调试日志留在服务端。
+诊断继续走 [`tracing`](../crates/core/src/notice.rs)。对用户有用的通知按会话送到前端，调试日志留在服务端。
 
 ## 2. 命名和订阅
 
@@ -175,14 +175,14 @@ turn/completed              status=completed
 
 | 文件 | 职责 |
 | --- | --- |
-| [event.rs](../src/event.rs)、[session.rs](../src/session.rs) | 订阅、Hook、生命周期与兼容层 |
-| [ui.rs](../src/ui.rs)、[state.rs](../src/state.rs)、[wasm.rs](../src/wasm.rs) | 会话出口、状态与扩展 |
-| [tools/exec/](../src/tools/exec/) | IPython 工具、长活宿主和驱动 |
-| [server/mod.rs](../src/server/mod.rs)、[web.rs](../src/server/web.rs) | stdio、输出队列、可选本机 WebSocket |
-| [dispatch.rs](../src/server/dispatch.rs)、[manager.rs](../src/server/manager.rs)、[events.rs](../src/server/events.rs) | 方法与回执、会话所有权、事件投影 |
-| [desktop/](../desktop/)、[web/](../web/) | Tauri 宿主与共用界面 |
+| [event.rs](../crates/core/src/event.rs)、[session.rs](../crates/core/src/session.rs) | 订阅、Hook、生命周期与兼容层 |
+| [ui.rs](../crates/core/src/ui.rs)、[state.rs](../crates/core/src/state.rs)、[wasm.rs](../crates/core/src/wasm.rs) | 会话出口、状态与扩展 |
+| [tools/exec/](../crates/core/src/tools/exec/) | IPython 工具、长活宿主和驱动 |
+| [server/src/lib.rs](../crates/server/src/lib.rs)、[web.rs](../crates/server/src/web.rs) | stdio、输出队列、可选本机 WebSocket |
+| [dispatch.rs](../crates/server/src/dispatch.rs)、[manager.rs](../crates/server/src/manager.rs)、[events.rs](../crates/server/src/events.rs) | 方法与回执、会话所有权、事件投影 |
+| [crates/app/](../crates/app/)、[web/](../web/) | Tauri 宿主与共用界面 |
 
-回归测试见 [CLI 端到端测试](../tests/cli_server.rs)、[Python 绑定](../bindings/pie-py/tests/test_bindings.py)
+回归测试见 [CLI 端到端测试](../tests/cli_server.rs)、[Python 绑定](../bindings/python/tests/test_bindings.py)
 和各模块单元测试。原先的实施阶段与风险分析保留在下方，实际接口以上文为准。
 
 <details>
@@ -217,21 +217,21 @@ turn/completed              status=completed
 ```
 
 - **回合。** `turn/start` 的响应只表示受理。为每次执行分配新 `turn_id`，包括手动重试。
-  [`run_turn`](../src/session.rs#L1568) 会重置取消信号、查询模型能力，之后才发旧 `TurnStart`。
+  [`run_turn`](../crates/core/src/session.rs#L1568) 会重置取消信号、查询模型能力，之后才发旧 `TurnStart`。
   受理后立即取消不能被重置吞掉。建议先登记执行 ID 和待取消状态，在启动处检查，拒绝过期 ID。
   每个已开始的回合恰有一个 `turn/completed`，状态为 `completed`、`cancelled`、`failed` 或 `max_steps_reached`。
   在核心分支保留真实结局，旧 SDK 在返回时转换成原有字符串。别从答复是否等于 `CANCEL_TEXT` 推断取消。
-- **步骤。** [回合循环](../src/session.rs#L1664) 还会补跑旧历史中悬空的工具。
+- **步骤。** [回合循环](../crates/core/src/session.rs#L1664) 还会补跑旧历史中悬空的工具。
   用 `origin = recovery` 标记这批调用，单独记录恢复工作，不增加模型调用统计。
   自动网络重试递增 `attempt`。用户主动 `turn/retry` 开新回合并复用原问题。
-- **消息。** 生成前分配 `message_id`，完成时与 [`push_view`](../src/session.rs#L1401) 收到的可选 entry ID 关联。
+- **消息。** 生成前分配 `message_id`，完成时与 [`push_view`](../crates/core/src/session.rs#L1401) 收到的可选 entry ID 关联。
   同一条消息的增量和成品用同一个 ID。失败、断流、取消也要关闭已开始的临时消息，带终态，避免留下正在生成的气泡。
   历史里的错误回执和取消回执按其用途展示。收到回合终态时不再插入答复。
-- **思考与重试。** [流式请求](../src/llm.rs#L1382) 允许只收到思考内容后重试。
+- **思考与重试。** [流式请求](../crates/core/src/llm.rs#L1382) 允许只收到思考内容后重试。
   失败尝试的思考块要结束或撤销，下一次尝试不能把新内容续在旧块后面。
-- **历史与用量。** [`sanitize_history`](../src/session.rs#L1352) 会修补消息、移除上轮失败回执，附件降级也会改旧消息。
-  仅靠追加事件无法恢复完整视图。用 `history/changed` 通知刷新，结合 [`history_arc`](../src/session.rs#L3068) 取回历史。
-  [`UsageTracker::record`](../src/llm.rs#L551) 覆盖最近一次 Token 数并累加调用次数。累计 Token 需要另算，未知水位用 `null`。
+- **历史与用量。** [`sanitize_history`](../crates/core/src/session.rs#L1352) 会修补消息、移除上轮失败回执，附件降级也会改旧消息。
+  仅靠追加事件无法恢复完整视图。用 `history/changed` 通知刷新，结合 [`history_arc`](../crates/core/src/session.rs#L3068) 取回历史。
+  [`UsageTracker::record`](../crates/core/src/llm.rs#L551) 覆盖最近一次 Token 数并累加调用次数。累计 Token 需要另算，未知水位用 `null`。
 
 ## 5. 工具和 Hook
 
@@ -246,7 +246,7 @@ turn/completed              status=completed
 暂缓模型请求、模型原始输出、历史改写和压缩策略 Hook。现有 WASM `on-key` 留在前端输入路径，
 保留 Esc 等停止键的护栏。纯观察需求优先用 Event，需要改变后续状态时使用 Action。
 
-当前 [`EventBus::dispatch`](../src/event.rs#L625) 按注册顺序把同一份可变事件交给订阅者。
+当前 [`EventBus::dispatch`](../crates/core/src/event.rs#L625) 按注册顺序把同一份可变事件交给订阅者。
 观察者提前注册就可能看到尚未改写的参数。新接口应在明确的阶段发布只读数据。
 执行前的旧回调与新 Hook 共享有序改写链，每个注册只执行一次。保留收集所有否决理由和 panic 回滚的语义。
 最终工具名、参数经校验和默认值补齐后，再发布实际执行信息。
@@ -265,40 +265,40 @@ turn/completed              status=completed
 
 | 位置 | 当前行为 | 设计约束 |
 | --- | --- | --- |
-| [`Session::tool_call`](../src/session.rs#L2317) | 整批先 `bus.ask`，再串行或并发执行 | requested 可整批发布。started 应紧贴实际分发，串行等待中的调用不能显示为运行中 |
-| [非法 JSON 分支](../src/session.rs#L2391) | 构造 `ToolOutput::text`，其[默认状态](../src/tools/core/contract.rs#L243)为成功 | 待修正为失败并保留错误信息，增加回归测试 |
-| [`ToolInvoker::call`](../src/tools/core/contract.rs#L607) | WASM 嵌套调用直接进 Registry，继承父调用的输出键 | 给子调用独立 ID 和 `parent_call_id`。明确重入规则后再开放嵌套 Hook |
-| [`ToolHandle::call`](../src/tools/core/contract.rs#L949) 与 [手动 shell](../src/tui/app.rs#L2114) | SDK 句柄、TUI 手动命令各有执行入口 | 分别标识 `sdk`、`manual`。现有模型 Hook 不覆盖这些路径，手动命令保持原有历史语义 |
-| [`run_tool_batch`](../src/session.rs#L1929) | 旧 result 发出后才提取附件和宿主状态 | 对外筛选可展示字段，保留实际执行参数和结果，收起内部状态。已发送的 delta 无法靠 after 撤回 |
+| [`Session::tool_call`](../crates/core/src/session.rs#L2317) | 整批先 `bus.ask`，再串行或并发执行 | requested 可整批发布。started 应紧贴实际分发，串行等待中的调用不能显示为运行中 |
+| [非法 JSON 分支](../crates/core/src/session.rs#L2391) | 构造 `ToolOutput::text`，其[默认状态](../crates/core/src/tools/core/contract.rs#L243)为成功 | 待修正为失败并保留错误信息，增加回归测试 |
+| [`ToolInvoker::call`](../crates/core/src/tools/core/contract.rs#L607) | WASM 嵌套调用直接进 Registry，继承父调用的输出键 | 给子调用独立 ID 和 `parent_call_id`。明确重入规则后再开放嵌套 Hook |
+| [`ToolHandle::call`](../crates/core/src/tools/core/contract.rs#L949) 与 [手动 shell](../crates/tui/src/app.rs#L2114) | SDK 句柄、TUI 手动命令各有执行入口 | 分别标识 `sdk`、`manual`。现有模型 Hook 不覆盖这些路径，手动命令保持原有历史语义 |
+| [`run_tool_batch`](../crates/core/src/session.rs#L1929) | 旧 result 发出后才提取附件和宿主状态 | 对外筛选可展示字段，保留实际执行参数和结果，收起内部状态。已发送的 delta 无法靠 after 撤回 |
 
 来源建议为 `model`、`recovery`、`extension`、`manual`、`sdk`。
-[模型返回值检查](../src/llm.rs#L595) 只保证同一批 ID 不重复。跨批次要结合会话、回合和步骤定位，
+[模型返回值检查](../crates/core/src/llm.rs#L595) 只保证同一批 ID 不重复。跨批次要结合会话、回合和步骤定位，
 或独立生成执行 ID 并保留原始调用 ID。嵌套调度时避免再次同步进入仍持锁的同一 WASM 实例。
 
 ## 6. Action、任务和交互
 
 ### 6.1 受理与生效
 
-[`Actions::submit`](../src/action.rs#L87) 已区分 `now` 和 `next_step`。
-[`drain_actions`](../src/session.rs#L4018) 在工具回填后的安全位置修改会话，部分错误只发告警。
+[`Actions::submit`](../crates/core/src/action.rs#L87) 已区分 `now` 和 `next_step`。
+[`drain_actions`](../crates/core/src/session.rs#L4018) 在工具回填后的安全位置修改会话，部分错误只发告警。
 新 RPC 首版可让需要独占会话的设置操作在忙时返回 `busy`。若向客户端承诺排队，必须给 `action_id`，
 并在生效、失败或取消时回报最终结果，包括回合提前结束时仍在队列里的动作。可选的 `action/completed` 待有排队需求再加。
 
-- [模型切换](../src/session.rs#L521) 已通知，思考档位目前只写变更记录。
-  [自动命名](../src/session.rs#L1181) 只记 title entry。新事件都应从真正生效的位置发，覆盖命令和扩展两条路径。
-- [自动落盘](../src/session.rs#L2892) 失败会告警。消息已在内存生成与显式保存成功是两件事，
+- [模型切换](../crates/core/src/session.rs#L521) 已通知，思考档位目前只写变更记录。
+  [自动命名](../crates/core/src/session.rs#L1181) 只记 title entry。新事件都应从真正生效的位置发，覆盖命令和扩展两条路径。
+- [自动落盘](../crates/core/src/session.rs#L2892) 失败会告警。消息已在内存生成与显式保存成功是两件事，
   保存失败要让调用者看到，不能误发 `session/saved`。
 
 ### 6.2 子任务和递话
 
-[`Tasks`](../src/tools/task/pool.rs) 的排队项只在内存里，进程启动和退出由 [spawn/watcher](../src/tools/task/spawn.rs#L327) 掌握。
-[取消运行中的任务](../src/tools/task/ops.rs#L649) 只打断当前回合，常驻进程可以继续收信。
+[`Tasks`](../crates/core/src/tools/task/pool.rs) 的排队项只在内存里，进程启动和退出由 [spawn/watcher](../crates/core/src/tools/task/spawn.rs#L327) 掌握。
+[取消运行中的任务](../crates/core/src/tools/task/ops.rs#L649) 只打断当前回合，常驻进程可以继续收信。
 排队中取消则直接出队并结束。按现有命令名区分 `task/cancel` 和 `task/exit`。
 任务可能跨过父回合甚至父进程存活，不能用父回合的 completed 推断子任务结束。
 
 父进程先用任务池和账本扫描同步状态。子进程的逐字输出需要额外通道。
-[内存 Inbox](../src/inbox.rs#L434) 可以在入队时知道 received，
-[跨进程收件箱](../src/session.rs#L3878) 要到接收方读取完整记录才能确认。
+[内存 Inbox](../crates/core/src/inbox.rs#L434) 可以在入队时知道 received，
+[跨进程收件箱](../crates/core/src/session.rs#L3878) 要到接收方读取完整记录才能确认。
 如果发现和消费发生在同一处，可以连续发两条。consumed 只保证取走，模型是否已回复另看回合结果。
 
 ### 6.3 UI 和用户回执
@@ -309,12 +309,12 @@ turn/completed              status=completed
   仅发给有交互权的连接。多个问题排队，每个请求最多接收一次回答。秘密输入不进入事件广播、日志或快照。
 - 回合取消、问题过期或关闭会话时清除待答项，对仍连接的前端发 `ui/dismissed`，附原请求 ID。
   断线时释放该连接的所有回执，拒绝迟到或来自其他连接的回答。
-- [`ui::ask`](../src/ui.rs#L277) 的 `Sender<Answer>` 留在 Rust，Server 适配层保管待答映射。
+- [`ui::ask`](../crates/core/src/ui.rs#L277) 的 `Sender<Answer>` 留在 Rust，Server 适配层保管待答映射。
   继续保留无 UI 立即失败、前端丢弃问题时的 `FrontendGone`、100 ms 分片查取消和 WASM 等待期间的计时保护。
-  不支持弹窗的客户端必须立即释放回执，参见[现有测试](../src/ui.rs#L526)。
-- [WASM 的 on-event](../src/wasm.rs#L902) 会同步调用 guest。可能等待用户的路径必须隔离阻塞，
+  不支持弹窗的客户端必须立即释放回执，参见[现有测试](../crates/core/src/ui.rs#L526)。
+- [WASM 的 on-event](../crates/core/src/wasm.rs#L902) 会同步调用 guest。可能等待用户的路径必须隔离阻塞，
   RPC 读循环、取消和答复不能等待 `Session` 锁或排在正在执行的回合后面。
-- 多会话前，把 [`ui::install`](../src/ui.rs#L237) 的全局单槽补成显式的会话级出口。
+- 多会话前，把 [`ui::install`](../crates/core/src/ui.rs#L237) 的全局单槽补成显式的会话级出口。
   通过工具 Ctx、LLM 请求和 WASM 实例传递，覆盖后台输出线程。不能靠当前选中的窗口猜会话。
   CLI、TUI 保留兼容入口。工具流和重试迁到结构化事件后，同一前端只消费一份。
 

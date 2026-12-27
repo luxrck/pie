@@ -1,0 +1,61 @@
+[package]
+name = "pie-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
+[dependencies]
+# `edit` 的 `regex: true` 走 fancy-regex（环视/反向引用；不需要回溯时它自己委托给 `regex`，线性）
+fancy-regex = "0.20"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "time", "signal", "sync"] }
+# TLS 用 rustls（provider = ring），不用 native-tls/OpenSSL：
+#   - 不依赖系统的 libssl-dev / pkg-config，跨平台行为一致；
+#   - 0.13 起 `rustls-tls` 改名 `rustls`，而 `rustls` 默认带 aws-lc-rs（一大坨 C 构建，跨平台要 cmake/NASM）
+#     → 我们走 `rustls-no-provider`，自己把 provider 钉回 ring（见下面那行 rustls + llm.rs 的 install_default）；
+#   - 信任根走 0.13 默认的 rustls-platform-verifier（macOS = Keychain，认系统里装的企业 CA）；
+#     ⚠ 0.12 的 native-roots 那条路（认 `SSL_CERT_FILE` / `SSL_CERT_DIR`）不再生效——要它得自己 tls_certs_only。
+#   - `query` 在 0.13 里变成默认关闭的 feature（`.query()` 要用到）。
+# default-features = false 很关键：否则会同时拉进 native-tls(OpenSSL)。
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "multipart",
+    "query",
+    "rustls-no-provider",
+] }
+# 只为把 crypto provider 钉成 ring（reqwest 0.13 默认 aws-lc-rs）；装它的那一行在 `llm.rs::LlmClient::new`。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+# 结构化日志：**必带**（没有 subscriber 时事件是空操作，代价≈0；库只发事件，装 subscriber 是应用的事）
+tracing.workspace = true
+serde_json.workspace = true
+# 工具的参数 schema 由结构体 + doc 注释自动派生（替代之前那个手写 JSON / 自己写 derive 的方案）。
+# 1.x：`SchemaSettings` 搬进了 `schemars::generate`，且不再有 `option_add_null_type` 开关
+# （`Option<T>` 一律写成 `"type": [.., "null"]`）→ 归一那步见 `tools.rs::strip_schema_noise`。
+schemars = "1"
+image.workspace = true
+toml.workspace = true
+# 只用于**写**配置文件（`config::Config::render`）：行内表（`tool = { head = 30, tail = 50 }`）在
+# toml_edit 那儿是一等值类型，`toml::Value` 没有这个变体（它内部的 `Map::set_inline` 是
+# `pub(crate)`，往返也丢）→ 默认配置落盘会摊成 `[compaction.tool]` 那种占 8 行的分节。
+# Cargo 自己编辑 Cargo.toml 用的就是它（格式保真，只改要改的那行）。
+toml_edit = "0.25.21"
+futures-util.workspace = true
+# shell 工具要 dup2 合并 stderr + killpg 杀进程组（std 不暴露这两个）
+libc.workspace = true
+sha2 = "0.11"
+hex = "0.4"
+# wasm 扩展：官方 SDK。默认特性已含 `async` / `component-model` / `component-model-async`
+# （v51 起）→ guest 可以 `async`/`await`、有 `future<T>`/`stream<T>`。它是**纯 Rust**（没有 C 依赖，
+# 不破「零 C 依赖」那条），代价是编译时间与体积。
+wasmtime = { version = "51", optional = true }
+# guest 侧是 `wasm32-wasip2`（带 std）→ 任何真 guest 都要 WASI 的 import（`wasi:io/poll`、`wasi:cli`…）。
+# 没有它，组件连实例化都过不去。特性面（preopen / 网络 / env）由我们给，见 `src/wasm.rs`。
+wasmtime-wasi = { version = "51", optional = true }
+
+[dev-dependencies]
+# 只给 `chat_emits_tracing_events` 用：把事件抓进内存里断言（库本身不装 subscriber）
+tracing-subscriber.workspace = true

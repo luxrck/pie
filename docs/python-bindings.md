@@ -38,7 +38,7 @@
 
 ### 非目标
 
-- **TUI 不进绑定**：`src/tui/`（ratatui / crossterm / tui-markdown / arboard）不暴露、不依赖。
+- **TUI 不进绑定**：`crates/tui/src/`（ratatui / crossterm / tui-markdown / arboard）不暴露、不依赖。
   交互界面继续走 `pie` 二进制。
 - 不追求 1:1 覆盖旧 Python 版 `__all__`（31 项）；先覆盖「跑 agent」这条主链，其余按需补。
 - 不保证与旧 Python 版**行为逐字一致**——Rust 版已有几处有意差异（不回退内联 base64、shell 超限保留头部、
@@ -149,11 +149,11 @@ pie/
 ├── src/lib.rs          # 新增：pub mod config/llm/tools/session/context/cancel/log
 │                       #        #[cfg(feature = "tui")] pub mod tui;
 ├── src/main.rs         # 变薄：use pie::{...}（lib 名 `pie`，bin 名仍是 `pie`）
-├── bindings/pie-py/    # 独立 crate：cdylib，path 依赖 pie，default-features = false
+├── bindings/python/    # 独立 crate：cdylib，path 依赖 pie，default-features = false
 └── python/             # pie 外壳包（__init__.py / .pyi / pyproject.toml / tests）
 ```
 
-- `Cargo.toml`：`default = ["tui"]`，`tui = []`；`bindings/pie-py` 用 `default-features = false`。
+- `Cargo.toml`：`default = ["tui"]`，`tui = []`；`bindings/python` 用 `default-features = false`。
 - 优点：改动小（半天），`cargo test` / CLI 行为零变化；TUI 只在绑定时不编译。
 - 缺点：TUI 那几个依赖（ratatui / crossterm / ratatui-textarea / tui-markdown / arboard）必须一并改成**可选依赖**（`tui = [...]`，`default = ["tui"]`），否则 `default-features = false` 也照样会把它们解析进依赖图。
 
@@ -305,13 +305,14 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 - 构建后端 **maturin**（`pyproject.toml` + `[tool.maturin] module-name = "pie._pie_rs", features = ["pyo3/extension-module"]`）。
 - **abi3**（`pyo3/abi3-py39`，**2026-10-27 已开**）：`maturin build --release` 出 `pie-<ver>-cp39-abi3-<platform>.whl`，一条覆盖 3.9+（实测同一份文件在 3.12 与 3.14 上均通过 39 例 pytest）；若要 free-threading 支持需另出 `cp313t` wheel。
-  ⚠ 非 abi3 的直接 `cargo build` 会报一堆 Python 符号 undefined —— 必须走 `maturin build`；abi3 下同理（链接仍由 maturin 驱动）。
 - 平台：macOS arm64/x86_64（本机）、Linux manylinux（rustls + ring，**无 C 依赖**，天然友好）、Windows msvc。
 - 开发环：
   ```bash
-  uv venv && uv pip install maturin
-  cd pie/bindings/pie-py && maturin develop --release      # 装进当前 venv
-  uvx maturin build --release                                  # 出 wheel 到 target/wheels
+  cd bindings/python
+  uv venv && source .venv/bin/activate
+  uv pip install maturin pytest
+  maturin develop --release      # 装进当前 venv
+  maturin build --release        # wheel 在工作区根目录的 target/wheels
   ```
 - 本机注意（沿用 `README.md` 的环境备忘）：cargo 不在 PATH（用 `~/.cargo/bin`）；
   crates.io 走公司代理 MITM → `~/.cargo/config.toml` 的 `http.cainfo` / `http.proxy` 已配好，构建时置
@@ -339,7 +340,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 | 里程碑 | 内容 | 验收 | 估时 |
 |---|---|---|---|
-| **M0 结构准备** | `src/lib.rs` + `tui` feature；`main.rs` 改薄（`use pie::…`）；`bindings/pie-py` 骨架 + `#[pymodule]` 空模块 | `cargo test` 全绿、CLI 行为不变、`import pie` 成功 | 0.5d |
+| **M0 结构准备** | `src/lib.rs` + `tui` feature；`main.rs` 改薄（`use pie::…`）；`bindings/python` 骨架 + `#[pymodule]` 空模块 | `cargo test` 全绿、CLI 行为不变、`import pie` 成功 | 0.5d |
 | **M1 最小闭环** | `Config` + `LlmClient` + `ToolRegistry::builtins` + `Session`（`new`/`load`/`resume`/`ephemeral`/`aturn`/`save`）+ 事件回调 + 错误层级 | 一段 Python 脚本跑通「提问 → 模型调 `read` → 打印答复」；pytest 走假服务器 | 2–3d |
 | **M2 API 补齐** | `run()`、`Cancel`、`compact`/`compression_history`/`full_history`/`usage_report`/`reset`、`list_sessions`、`Config` 属性 + `to_dict`/`update`、`PIE_HOME` 支持 | 能力对齐 CLI；上述对象都有回归用例 | 1–2d |
 | **M3 Python 工具** ✅ | `Entry` 动态变体 + `register()` + `@tool`（签名→schema）+ 返回值/异常桥接 + 线程语义文档 | Python 工具被模型调用、结果回传、异常文本化；与内置工具同列表 | 2d |
@@ -387,16 +388,9 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 ### 结构（方案 A 落地）
 
-- `Cargo.toml`：`[lib] name = "pie"`（2026-09-23 由 `pie_rs` 改名）；`[[bin]] required-features = ["cli", "tui"]`；
-  `default = ["cli", "tui"]`。`cli` = `dep:clap`（只有 bin 用）；`tui` = ratatui / crossterm /
-  ratatui-textarea / tui-markdown / arboard / unicode-width 这 6 个 **optional** 依赖。
-- **TUI 依赖必须一起转 optional**（光 gate 模块不够：依赖仍会进解析图）→ 验收方式：
-  `cargo build --no-default-features` 后 `cargo tree -e normal` 里搜不到 ratatui / crossterm / arboard / tui-markdown。
-- `main.rs` 改成 `use pie::{…}`（**别再写 `mod xxx;`** —— 那会变成第二份独立的编译单元，
-  两边的类型不兼容）。
-- `bindings/pie-py`：自己的 workspace，被父级 `exclude = ["bindings"]` 排除；
-  cdylib、`[lib] name = "_pie_rs"`（maturin 的 `module-name = "pie._pie_rs"`），
-  `pie = { path = "../..", default-features = false }`。
+- 根包 `pie` 是 SDK 和 CLI 入口，`pie-tui` 与 `pie-server` 是可选依赖。用 `cargo tree -p pie --no-default-features` 验证无界面依赖图。
+- `bindings/python` 是 workspace 成员 `pie-py`，直接依赖 `pie-core`，只在绑定内部将其命名为 `pie`。
+  原生模块为 `_pie_rs`，maturin 的 `module-name` 为 `pie._pie_rs`。
 - 核心为绑定加的两处：`tools::Entry` / `tools::ToolRegistry` 加 `#[derive(Clone)]`
   （绑定要拿副本建会话；`LlmClient` / `Config` 本来就 Clone）。
 
@@ -411,8 +405,8 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
    再 `.into_any().unbind()`；`i64` / `f64` / `&str` 直接给 `Bound`。
 4. 给异常实例挂属性（如 `.status`）：`PyErr::new_err` **拿不到实例** → 用
    `py.get_type::<LlmError>().call1((msg,))` 造实例 → `setattr` → `PyErr::from_value(inst)`。
-5. **`cargo build` 直接编 cdylib 在 macOS 会报一堆 `_PyBaseObject_Type` undefined**（扩展模块本来就该
-   留着符号不解析）→ 用 `maturin develop` / `maturin build`，别手搓 cargo 产物去当扩展模块。
+5. macOS 的扩展模块由 Python 宿主解析符号。`bindings/python/build.rs` 调用
+   `pyo3_build_config::add_extension_module_link_args()`，使 `cargo build --workspace` 同样支持这个链接方式。
 
 ### 回合 pump 的形状（§5.1 的落地）
 
@@ -435,7 +429,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 - 绑定回归 = pytest + **本地假 SSE 端点**（`http.server`，按 `messages[-1].role` 决定回工具调用还是最终答复）；
   一条不联网。`PIE_HOME` 指到 tmp 目录 → 不碰真实 `~/.pie`（`ephemeral` 不落盘另有断言）。
 - `.gitignore` 加了 `pie/bindings/*/target/`（这个 crate 有自己的 target/）。
-- 绑定侧 dev 环境：`bindings/pie-py/.venv`（maturin + pytest）。
+- 绑定侧 dev 环境：`bindings/python/.venv`（maturin + pytest）。
 - **类型检查：`uvx ty check .`**（2026-12-13 起，**整个绑定目录、含 tests**）。Astral 的 `ty`
   （Rust，极快，零安装 —— `uvx` 直接拉）：包（含手写的 `.pyi`）、`examples/`、`tests/` 全查，**已归零**。
   第一次跑就抓到三类真问题：

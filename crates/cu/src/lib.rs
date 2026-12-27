@@ -1,0 +1,767 @@
+//! Local desktop observation and input. Each call resolves its target afresh.
+//! Pointer coordinates default to desktop units. Pass a Frame to use screenshot pixels.
+use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, Copy, Serialize, Hash, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Rect {
+    fn contains(self, x: i32, y: i32) -> bool {
+        (self.x..self.x.saturating_add(self.width)).contains(&x)
+            && (self.y..self.y.saturating_add(self.height)).contains(&y)
+    }
+}
+
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// Opaque process + native window identifier.
+    pub id: String,
+    pub pid: u32,
+    pub title: String,
+    pub bounds: Rect,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Node {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub depth: usize,
+    pub role: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub bounds: Option<Rect>,
+    pub enabled: Option<bool>,
+    pub focused: Option<bool>,
+    pub protected: bool,
+    #[serde(skip)]
+    native_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Tree {
+    pub window: Window,
+    pub nodes: Vec<Node>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Cmd,
+    Win,
+}
+
+fn single_click() -> u8 {
+    1
+}
+
+/// A self-contained action. Modifiers never carry over to the next call.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Press {
+        node: String,
+    },
+    Focus {
+        node: String,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Button,
+        #[serde(default = "single_click")]
+        count: u8,
+        #[serde(default)]
+        modifiers: Vec<Modifier>,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[serde(default)]
+        modifiers: Vec<Modifier>,
+    },
+    /// Line units. Positive dx scrolls right and positive dy scrolls up.
+    Scroll {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        dx: i32,
+        #[serde(default, alias = "lines")]
+        dy: i32,
+    },
+    Key {
+        key: String,
+    },
+    Type {
+        text: String,
+    },
+    Open {
+        target: String,
+    },
+    Wait {
+        ms: u64,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Receipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub via: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub platform: &'static str,
+    pub supported: bool,
+    /// None means permissions are evaluated per target.
+    pub accessibility: Option<bool>,
+    pub input: Option<bool>,
+    pub screen_capture: Option<bool>,
+    pub background: bool,
+}
+
+pub fn status() -> Status {
+    platform::status()
+}
+
+pub fn windows() -> Result<Vec<Window>> {
+    platform::windows()
+}
+
+fn resolve(id: &str) -> Result<Window> {
+    windows()?
+        .into_iter()
+        .find(|w| w.id == id)
+        .ok_or_else(|| "window_not_found".into())
+}
+
+/// Geometry bound to one window. Its token is a freshness check, not a credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    window: String,
+    size: (i32, i32),
+    pixels: (i32, i32),
+}
+
+impl std::fmt::Display for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{}x{}/{}x{}",
+            self.window, self.size.0, self.size.1, self.pixels.0, self.pixels.1
+        )
+    }
+}
+
+impl std::str::FromStr for Frame {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self> {
+        fn pair(s: &str) -> Option<(i32, i32)> {
+            let (x, y) = s.split_once('x')?;
+            let (x, y) = (x.parse().ok()?, y.parse().ok()?);
+            (x > 0 && y > 0).then_some((x, y))
+        }
+        let (window, rest) = s
+            .split_once('/')
+            .filter(|(id, _)| !id.is_empty())
+            .ok_or("invalid_frame")?;
+        let (size, pixels) = rest.split_once('/').ok_or("invalid_frame")?;
+        Ok(Self {
+            window: window.to_owned(),
+            size: pair(size).ok_or("invalid_frame")?,
+            pixels: pair(pixels).ok_or("invalid_frame")?,
+        })
+    }
+}
+
+impl Frame {
+    fn map(&self, bounds: Rect, a: &Action) -> Result<Action> {
+        if self.size != (bounds.width, bounds.height) {
+            return Err("stale_frame".into());
+        }
+        let axis = |v: i32, pixels: i32, units: i32, origin: i32| {
+            if !(0..pixels).contains(&v) {
+                return Err("outside_frame");
+            }
+            origin
+                .checked_add((i64::from(v) * i64::from(units) / i64::from(pixels)) as i32)
+                .ok_or("outside_window")
+        };
+        let point = |x: &mut i32, y: &mut i32| -> Result<()> {
+            *x = axis(*x, self.pixels.0, self.size.0, bounds.x)?;
+            *y = axis(*y, self.pixels.1, self.size.1, bounds.y)?;
+            Ok(())
+        };
+        let mut out = a.clone();
+        match &mut out {
+            Action::Move { x, y } | Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
+                point(x, y)?
+            }
+            Action::Drag { x1, y1, x2, y2, .. } => {
+                point(x1, y1)?;
+                point(x2, y2)?;
+                if x1 == x2 && y1 == y2 {
+                    return Err("empty_drag".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug)]
+pub struct Screenshot {
+    pub window: Window,
+    pub frame: Frame,
+    pub width: i32,
+    pub height: i32,
+    pub png: Vec<u8>,
+}
+
+fn dimensions(bounds: Rect, width: Option<i32>) -> Result<(i32, i32)> {
+    let w = width.unwrap_or(bounds.width);
+    if !(1..=16384).contains(&w) || bounds.width <= 0 || bounds.height <= 0 {
+        return Err("invalid_capture_size".into());
+    }
+    let h = ((i64::from(w) * i64::from(bounds.height) + i64::from(bounds.width) / 2)
+        / i64::from(bounds.width))
+    .max(1);
+    if h > 16384 || h * i64::from(w) > 32_000_000 {
+        return Err("invalid_capture_size".into());
+    }
+    Ok((w, h as i32))
+}
+
+/// Capture just the selected window. Defaults to one pixel per desktop unit.
+pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
+    let w = resolve(window)?;
+    let pixels = dimensions(w.bounds, width)?;
+    let png = platform::capture(&w, pixels)?;
+    if resolve(window)?.bounds != w.bounds {
+        return Err("window_changed".into());
+    }
+    let frame = Frame {
+        window: w.id.clone(),
+        size: (w.bounds.width, w.bounds.height),
+        pixels,
+    };
+    Ok(Screenshot {
+        window: w,
+        frame,
+        width: pixels.0,
+        height: pixels.1,
+        png,
+    })
+}
+
+pub const MAX_DEPTH: usize = 32;
+const MAX_NODES: usize = 512;
+
+trait Backend: Sized {
+    type Element;
+    fn connect() -> Result<Self>;
+    fn root(&self, w: &Window) -> Result<Self::Element>;
+    fn read(&self, el: &Self::Element) -> Result<Node>;
+    fn children(&self, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>>;
+    fn perform(
+        &self,
+        w: &Window,
+        el: Option<&Self::Element>,
+        action: &Action,
+    ) -> Result<&'static str>;
+}
+
+// The numeric path lets a second process resolve the node in O(depth) reads.
+// A fingerprint also covers the window and every ancestor. It is a freshness
+// check, not an authorization token or a persistent OS identifier.
+fn describe(
+    mut node: Node,
+    w: &Window,
+    parent: Option<String>,
+    level: usize,
+    index: usize,
+) -> Node {
+    if node.protected {
+        node.name.clear();
+        node.value = None;
+    }
+    let mut hash = DefaultHasher::new();
+    (
+        &w.id,
+        &parent,
+        index,
+        &node.native_id,
+        &node.role,
+        &node.name,
+        node.bounds,
+    )
+        .hash(&mut hash);
+    let path = match parent.as_deref().and_then(|id| id.split_once(':')) {
+        None => "0".to_string(),
+        Some((path, _)) => format!("{path}.{index}"),
+    };
+    node.id = format!("{path}:{:016x}", hash.finish());
+    node.parent = parent;
+    node.depth = level;
+    node
+}
+
+fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<B::Element> {
+    let (path, _) = id.split_once(':').ok_or("invalid_node")?;
+    let mut parts = path.split('.');
+    if parts.next() != Some("0") || path.len() > MAX_DEPTH * 4 + 1 {
+        return Err("invalid_node".into());
+    }
+    let mut el = b.root(w)?;
+    let mut node = describe(b.read(&el)?, w, None, 0, 0);
+    for part in parts {
+        if node.protected {
+            return Err("protected_node".into());
+        }
+        let i = part.parse::<usize>().map_err(|_| "invalid_node")?;
+        if i >= MAX_NODES || node.depth >= MAX_DEPTH {
+            return Err("invalid_node".into());
+        }
+        el = b
+            .children(&el, i + 1)?
+            .into_iter()
+            .nth(i)
+            .ok_or("stale_node")?;
+        node = describe(b.read(&el)?, w, Some(node.id), node.depth + 1, i);
+    }
+    if node.id != id {
+        return Err("stale_node".into());
+    }
+    if node.protected {
+        return Err("protected_node".into());
+    }
+    if node.enabled == Some(false) {
+        return Err("disabled_node".into());
+    }
+    Ok(el)
+}
+
+fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
+    if depth > MAX_DEPTH {
+        return Err(format!("depth must be at most {MAX_DEPTH}"));
+    }
+    let mut tree = Tree {
+        window: w.clone(),
+        nodes: vec![],
+        truncated: false,
+    };
+    let mut stack = vec![(backend.root(w)?, None::<String>, 0, 0usize)];
+    while let Some((el, parent, level, index)) = stack.pop() {
+        let node = describe(backend.read(&el)?, w, parent, level, index);
+        if !node.protected {
+            let remaining = if level < depth {
+                MAX_NODES - tree.nodes.len() - stack.len() - 1
+            } else {
+                0
+            };
+            let mut children = backend.children(&el, remaining + 1)?;
+            if children.len() > remaining {
+                tree.truncated = true;
+                children.truncate(remaining);
+            }
+            for (i, child) in children.into_iter().enumerate().rev() {
+                stack.push((child, Some(node.id.clone()), level + 1, i));
+            }
+        }
+        tree.nodes.push(node);
+    }
+    Ok(tree)
+}
+
+/// Depth zero returns the window itself. Password subtrees are skipped.
+pub fn tree(window: &str, depth: usize) -> Result<Tree> {
+    let w = resolve(window)?;
+    scan(&platform::Desktop::connect()?, &w, depth)
+}
+
+pub const MAX_WAIT_MS: u64 = 10_000;
+
+impl Action {
+    fn target(&self) -> Option<&str> {
+        match self {
+            Self::Press { node } | Self::Focus { node } => Some(node),
+            _ => None,
+        }
+    }
+
+    // Both platforms hit-test the same path that they send. Interpolate in i64
+    // so even signed coordinates on opposite sides of the desktop are safe.
+    fn points(&self) -> Vec<(i32, i32)> {
+        match *self {
+            Self::Move { x, y } | Self::Click { x, y, .. } | Self::Scroll { x, y, .. } => {
+                vec![(x, y)]
+            }
+            Self::Drag { x1, y1, x2, y2, .. } => {
+                let steps = i64::from(x1.abs_diff(x2).max(y1.abs_diff(y2))).clamp(1, 32);
+                let axis = |a: i32, b: i32, t: i64| {
+                    (i64::from(a) + (i64::from(b) - i64::from(a)) * t / steps) as i32
+                };
+                (0..=steps)
+                    .map(|i| (axis(x1, x2, i), axis(y1, y2, i)))
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    fn validate(&self, window: Option<&str>) -> Result<()> {
+        match self {
+            Self::Open { target } => return open_target(target).map(|_| ()),
+            Self::Wait { ms } => {
+                return if *ms <= MAX_WAIT_MS {
+                    Ok(())
+                } else {
+                    Err("invalid_wait".into())
+                };
+            }
+            Self::Click { count, .. } if !(1..=3).contains(count) => {
+                return Err("invalid_click_count".into());
+            }
+            Self::Drag { x1, y1, x2, y2, .. } if x1 == x2 && y1 == y2 => {
+                return Err("empty_drag".into());
+            }
+            Self::Click { modifiers, .. } | Self::Drag { modifiers, .. } => {
+                validate_modifiers(modifiers)?
+            }
+            Self::Scroll { dx, dy, .. }
+                if (*dx == 0 && *dy == 0) || dx.unsigned_abs().max(dy.unsigned_abs()) > 100 =>
+            {
+                return Err("invalid_scroll".into());
+            }
+            Self::Type { text } if text.len() > 4096 || text.contains('\0') => {
+                return Err("invalid_text".into());
+            }
+            Self::Type { text } if text.is_empty() => return Err("empty_text".into()),
+            Self::Key { key } => {
+                chord(key)?;
+            }
+            _ => {}
+        }
+        if window.is_none_or(str::is_empty) {
+            return Err("window_required".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum OpenTarget<'a> {
+    App(&'a str),
+    Path(std::path::PathBuf),
+}
+
+// Permit a single application name or an existing directory/application path.
+// Never interpret the target as a shell command, URI or list of arguments.
+fn open_target(target: &str) -> Result<OpenTarget<'_>> {
+    let name = target.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.chars().any(char::is_control)
+        || name.contains("://")
+    {
+        return Err("invalid_open_target".into());
+    }
+    let path = std::path::Path::new(name);
+    if path.is_dir()
+        || (cfg!(windows)
+            && path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+    {
+        return Ok(OpenTarget::Path(
+            std::path::absolute(path).map_err(|e| e.to_string())?,
+        ));
+    }
+    if name.contains(['/', '\\', ':', '"']) || path.exists() {
+        return Err("invalid_open_target".into());
+    }
+    Ok(OpenTarget::App(name))
+}
+
+fn execute<B: Backend>(backend: &B, w: &Window, action: &Action) -> Result<Receipt> {
+    if action
+        .points()
+        .iter()
+        .any(|&(x, y)| !w.bounds.contains(x, y))
+    {
+        return Err("outside_window".into());
+    }
+    let element = action
+        .target()
+        .map(|id| lookup(backend, w, id))
+        .transpose()?;
+    let via = backend.perform(w, element.as_ref(), action)?;
+    Ok(Receipt {
+        window: Some(w.id.clone()),
+        via,
+    })
+}
+
+/// Explicit opt-in. Background operations never retry through global HID input.
+#[derive(Debug, Default)]
+pub struct Control {
+    pub background: bool,
+    pub frame: Option<Frame>,
+}
+
+impl Control {
+    fn validate(&self, window: Option<&str>, action: &Action) -> Result<()> {
+        action.validate(window)?;
+        if self.background && matches!(action, Action::Open { .. }) {
+            return Err("background_open_unsupported".into());
+        }
+        if self.background && !cfg!(target_os = "macos") {
+            return Err("background_unsupported".into());
+        }
+        if let Some(frame) = &self.frame {
+            if window != Some(frame.window.as_str()) {
+                return Err("frame_window_mismatch".into());
+            }
+            if matches!(action, Action::Open { .. }) {
+                return Err("invalid_frame_action".into());
+            }
+            // Check the whole batch before posting its first event.
+            frame.map(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: frame.size.0,
+                    height: frame.size.1,
+                },
+                action,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn act(&self, window: Option<&str>, action: &Action) -> Result<Receipt> {
+        self.validate(window, action)?;
+        self.dispatch(window, action)
+    }
+
+    fn dispatch(&self, window: Option<&str>, action: &Action) -> Result<Receipt> {
+        match action {
+            Action::Wait { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(*ms));
+                Ok(Receipt {
+                    window: None,
+                    via: "wait",
+                })
+            }
+            Action::Open { target } => {
+                platform::open(open_target(target)?)?;
+                Ok(Receipt {
+                    window: None,
+                    via: "open",
+                })
+            }
+            _ => {
+                let w = resolve(window.ok_or("window_required")?)?;
+                let mapped;
+                let action = if let Some(frame) = &self.frame {
+                    mapped = frame.map(w.bounds, action)?;
+                    &mapped
+                } else {
+                    action
+                };
+                let backend = if self.background {
+                    platform::Desktop::background()?
+                } else {
+                    platform::Desktop::connect()?
+                };
+                execute(&backend, &w, action)
+            }
+        }
+    }
+
+    pub fn act_many(&self, window: Option<&str>, actions: &[Action]) -> Result<Vec<Receipt>> {
+        if actions.is_empty() {
+            return Err("empty_actions".into());
+        }
+        for (i, a) in actions.iter().enumerate() {
+            self.validate(window, a)
+                .map_err(|e| format!("action[{i}]: {e}"))?;
+        }
+        actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                self.dispatch(window, a)
+                    .map_err(|e| format!("action[{i}]: {e}"))
+            })
+            .collect()
+    }
+}
+
+/// Successful dispatch is not proof of a UI change. Read another tree or frame to verify.
+pub fn act<'a>(window: impl Into<Option<&'a str>>, action: &Action) -> Result<Receipt> {
+    Control::default().act(window.into(), action)
+}
+
+pub fn act_many(window: Option<&str>, actions: &[Action]) -> Result<Vec<Receipt>> {
+    Control::default().act_many(window, actions)
+}
+
+fn validate_modifiers(mods: &[Modifier]) -> Result<()> {
+    for (i, m) in mods.iter().enumerate() {
+        if mods[..i].contains(m) {
+            return Err("duplicate_modifier".into());
+        }
+        if (cfg!(target_os = "macos") && *m == Modifier::Win)
+            || (cfg!(windows) && *m == Modifier::Cmd)
+        {
+            return Err("unsupported_modifier".into());
+        }
+    }
+    Ok(())
+}
+
+fn chord(key: &str) -> Result<(Vec<Modifier>, &str)> {
+    let mut parts = key.split('+');
+    let key = parts.next_back().unwrap();
+    let alnum = key.len() == 1
+        && (key.as_bytes()[0].is_ascii_lowercase() || key.as_bytes()[0].is_ascii_digit());
+    if !alnum
+        && !matches!(
+            key,
+            "enter"
+                | "tab"
+                | "space"
+                | "escape"
+                | "backspace"
+                | "delete"
+                | "left"
+                | "right"
+                | "up"
+                | "down"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        )
+    {
+        return Err("unknown_key".into());
+    }
+    let mods = parts
+        .map(|part| match part {
+            "ctrl" => Ok(Modifier::Ctrl),
+            "shift" => Ok(Modifier::Shift),
+            "alt" => Ok(Modifier::Alt),
+            "cmd" => Ok(Modifier::Cmd),
+            "win" => Ok(Modifier::Win),
+            _ => Err("invalid_modifier"),
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    validate_modifiers(&mods)?;
+    Ok((mods, key))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod platform {
+    use super::*;
+    pub struct Desktop;
+    pub fn capture(_: &Window, _: (i32, i32)) -> Result<Vec<u8>> {
+        unsupported()
+    }
+    impl Desktop {
+        pub fn background() -> Result<Self> {
+            unsupported()
+        }
+    }
+    pub fn status() -> Status {
+        Status {
+            platform: std::env::consts::OS,
+            supported: false,
+            accessibility: None,
+            input: None,
+            screen_capture: None,
+            background: false,
+        }
+    }
+    fn unsupported<T>() -> Result<T> {
+        Err("unsupported_platform".into())
+    }
+    pub fn open(_: OpenTarget<'_>) -> Result<()> {
+        unsupported()
+    }
+    pub fn windows() -> Result<Vec<Window>> {
+        unsupported()
+    }
+    impl Backend for Desktop {
+        type Element = ();
+        fn connect() -> Result<Self> {
+            unsupported()
+        }
+        fn root(&self, _: &Window) -> Result<()> {
+            unsupported()
+        }
+        fn read(&self, _: &()) -> Result<Node> {
+            unsupported()
+        }
+        fn children(&self, _: &(), _: usize) -> Result<Vec<()>> {
+            unsupported()
+        }
+        fn perform(&self, _: &Window, _: Option<&()>, _: &Action) -> Result<&'static str> {
+            unsupported()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

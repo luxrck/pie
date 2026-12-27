@@ -166,9 +166,15 @@ fn server_addr(value: &str) -> Result<SocketAddr, &'static str> {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// 启动 pie-desktop，后续参数原样传给桌面端（如 --tools core,exec,task）
+    /// 启动 pie-app，后续参数原样传给桌面端（如 --tools core,exec,task）
+    #[command(alias = "desktop", disable_help_flag = true)]
+    App {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// 启动 pie-cu，后续参数原样传给 Computer Use
     #[command(disable_help_flag = true)]
-    Desktop {
+    Cu {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
@@ -230,10 +236,14 @@ enum FilesAction {
     },
 }
 
-// Unix 直接替换进程，终端信号和退出状态都交给桌面端。
-fn launch_desktop(tools: Option<&str>, args: &[std::ffi::OsString]) -> std::io::Result<i32> {
+// Unix 直接替换进程，终端信号和退出状态都交给子程序。
+fn launch_companion(
+    binary: &str,
+    tools: Option<&str>,
+    args: &[std::ffi::OsString],
+) -> std::io::Result<i32> {
     let pie = std::env::current_exe()?;
-    let name = format!("pie-desktop{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
     let launch = |path: &Path| {
         let mut cmd = std::process::Command::new(path);
         if std::env::var_os("PIE_BIN").is_none() {
@@ -257,16 +267,7 @@ fn launch_desktop(tools: Option<&str>, args: &[std::ffi::OsString]) -> std::io::
     if sibling.is_file() {
         return launch(&sibling);
     }
-    let result = launch(Path::new(&name));
-    #[cfg(debug_assertions)]
-    if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dev = repo.join("desktop/target/debug").join(name);
-        if pie.starts_with(repo.join("target/debug")) && dev.is_file() {
-            return launch(&dev);
-        }
-    }
-    result
+    launch(Path::new(&name))
 }
 
 fn main() {
@@ -274,9 +275,14 @@ fn main() {
     // 链接期就把 tokio 那句调用接过去了（见该模块注释），没有初始化步骤、也没有顺序要求。
 
     let cli = Cli::parse();
-    if let Some(Cmd::Desktop { args }) = &cli.command {
-        let code = launch_desktop(cli.tools.as_deref(), args).unwrap_or_else(|e| {
-            eprintln!("无法启动 pie-desktop，请检查它是否位于 pie 同目录或 PATH 中。{e}");
+    let companion = match &cli.command {
+        Some(Cmd::App { args }) => Some(("pie-app", cli.tools.as_deref(), args)),
+        Some(Cmd::Cu { args }) => Some(("pie-cu", None, args)),
+        _ => None,
+    };
+    if let Some((binary, tools, args)) = companion {
+        let code = launch_companion(binary, tools, args).unwrap_or_else(|e| {
+            eprintln!("无法启动 {binary}，请检查它是否位于 pie 同目录或 PATH 中。{e}");
             1
         });
         std::process::exit(code);
@@ -565,7 +571,7 @@ async fn run(cli: Cli) -> i32 {
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
         return match cmd {
-            Cmd::Desktop { .. } => unreachable!("桌面端在初始化运行时前已启动"),
+            Cmd::App { .. } | Cmd::Cu { .. } => unreachable!("子程序在初始化运行时前已启动"),
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),

@@ -9,16 +9,20 @@ pie 是一个极简的 agent harness，**纯 Rust 实现**（[`pi`](https://gith
 内置 read / edit / **writ** / **bash** 四个工具（`exec` 是第五个：基础能力、默认集不含它，要 `--tools core,exec`）、YOLO 模式（无权限确认、
 不做沙箱）、模型走 OpenAI 兼容接口（DeepSeek / Qwen / vLLM / Ollama…）。
 
-本仓库对外有三样东西：可执行文件 `pie`（CLI + TUI）、库 `pie`（核心层，lib 名 `pie`）、
-Python 绑定的原生产物（`bindings/pie-py`，`import pie`）。**TUI 与 CLI 参数结构不算对外 API。**
+根包 `pie` 提供 CLI 和 Rust SDK。外部代码继续通过 `pie::Pie`、`pie::session` 等路径使用 SDK。
+TUI 和 Server 直接依赖 `pie-core`。桌面端通过子进程运行 `pie server`，使用 stdio JSON-RPC。
+Python 绑定直接依赖 `pie-core`，导入名仍为 `pie`。
 
 ## 目录结构
 
 ```text
 pie/
+├── Cargo.toml        # Rust workspace 与根包 pie，共用 Cargo.lock 和 target/
 ├── src/
-│   ├── lib.rs        # 核心库入口（模块边界在这里声明）
-│   ├── main.rs       # CLI：一次性（子 agent）/ TUI 入口 + sessions/context/files 子命令
+│   ├── lib.rs        # 对外重导出核心 SDK，按 feature 提供 tui、server、cu
+│   └── main.rs       # pie 命令入口，负责配置、子命令与启动外部程序
+├── crates/core/src/  # pie-core
+│   ├── lib.rs        # 核心库入口
 │   ├── config.rs     # ~/.pie/config.toml + 数据存储（Storage：目录 + 落盘）+ **system prompt 的分节组装**
 │   │                 #   （`SystemPrompt`：preamble / project_context / memory / addendum / runtime）
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
@@ -26,7 +30,7 @@ pie/
 │   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
 │   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
-│   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `src/tools.rs`，模块根）
+│   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `crates/core/src/tools.rs`，模块根）
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
 │   │   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
 │   │   │   ├── mod.rs    #   工具本体
@@ -55,9 +59,8 @@ pie/
 │   ├── notice.rs     # 一行文本通知/诊断：`warn` / `debug` / `line` —— 出口是 `tracing`（`pie::notice` / `pie::debug`）
 │   ├── ui.rs         # **前端才需要**的东西（没前端就退化/丢弃）：结构化消息（tab/状态段/ask）
 │   │                 #   + 叙事（进度块/流式输出/重试）—— **只交给装了 sink 的前端**，没装就丢（CLI 在 main.rs 画）
-│   ├── arch/         # 平台专场（SELinux/内核拒 syscall 时的兜底；按 target_env 分，目前只有 ohos）
-│   │   └── ohos/     #   net.rs（getsockopt(SO_ERROR) 同名定义）/ tty.rs（raw 模式 + 窗口大小，要 tui feature）
-│   └── tui/          # ratatui 界面（模块划分见 src/tui/mod.rs 顶部注释）
+│   └── arch/ohos/    # getsockopt(SO_ERROR) 兜底
+├── crates/tui/src/   # pie-tui，ratatui 界面与 OHOS 终端兼容
 │       ├── app.rs        # 状态机 + 事件循环 + 全部渲染（最大的文件）
 │       ├── pane.rs       # 消息流面板：每消息一条 Cell + **自己折行** + 选区切片
 │       ├── tabs.rs       # 正文区的标签页（`Transcript` 唯一实现 + `Tab`）+ agent tab / 扩展 tab
@@ -69,8 +72,12 @@ pie/
 │       ├── status.rs     # 底部状态栏 + 输入框 placeholder 文案
 │       ├── theme.rs      # 语义色板 / 图标 / spinner 帧
 │       └── clipboard.rs  # 读剪贴板图片 + 写剪贴板（长活 Copier）
+├── crates/server/    # pie-server，stdio JSON-RPC 和可选的 HTTP / WebSocket
+├── crates/app/       # pie-app，Tauri 桌面程序
+├── crates/cu/        # pie-cu，库 pie_cu 和同名命令行程序
+├── web/              # 浏览器与桌面共用页面
 ├── prompts/          # 内置提示词正文（**小写文件名**，`include_str!` 编译期嵌入）
-├── bindings/pie-py/  # PyO3 绑定（**自己的 Cargo workspace**，被根 workspace exclude）
+├── bindings/python/  # PyO3 绑定（pie-py，使用 maturin 构建）
 ├── docs/             # 长文：internals.md（本文件）/ build.md（构建·环境·踩坑）/ CHANGELOG.md（历史决策）
 │                     #   + extension.md / tool-contract.md / wasm-extension.md / rpc.md
 │                     #   + python-bindings.md / exec-tool.md / session-state.md / sdk.md
@@ -83,7 +90,8 @@ pie/
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"                  # 本机 cargo 不在默认 PATH
 export CARGO_TARGET_DIR=$HOME/.cache/pie-target       # 可选：产物放大盘（源码在 9p 盘时才必要）
-cargo test                                            # 552 例（lib 533 + bin 5 + 集成 14），不联网
+cargo test                                            # 默认测试 pie、pie-core、pie-tui、pie-server
+cargo test --workspace --all-features                   # 含桌面、CU 和绑定，需要对应的开发环境
 cargo build && cargo run -- --models                  # 端点可用模型
 cargo run                                             # 真 TTY + 无任务 → 进 TUI
 cargo run -- "任务"                                   # 一次性（子 agent；不落盘、stderr 静音）
@@ -91,7 +99,7 @@ cargo run -- -r "接着聊"                              # 恢复最近会话；
 cargo run -- setup                                    # 补齐默认配置文件 + 全局记忆（缺什么写什么）
 cargo run -- sessions -l 5 | files list                  # 维护类子命令（另有 files rm / upload）
 
-cd bindings/pie-py                                    # Python 绑定（不联网测试，本地假 SSE 端点）
+cd bindings/python                                    # Python 绑定（不联网测试，本地假 SSE 端点）
 VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest tests -q
 ```
 
@@ -99,21 +107,20 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### 语言与格式（edition 2024）
 
-- 两个 `Cargo.toml`（根 + `bindings/pie-py`）都是 **edition 2024**（2026-10-07 从 2021 升上来）。
+- 各包从根 workspace 继承 Rust **edition 2024**。
 - **条件连写用 let chains**（2024 才解锁）：`if let Some(x) = a && cond { … }`，别写两层嵌套 `if`
   —— clippy 的 `collapsible_if` 会直接指出来。
 - 测试里改进程级 env 一律走 `config::set_env` / `config::unset_env`（持 `ENV_LOCK`）：2024 起
   `std::env::set_var` / `remove_var` 是 `unsafe`，直接调**编译不过**（unsafe 那层收在 helper 里）。
 - **rustfmt：改完代码顺手 `cargo fmt`**。⚠ 它的 **style edition 默认跟随 crate edition**（现在是 2024）
-  → 换 edition 会带来一次全仓格式 diff；仓库保持 `cargo fmt --all --check`（根与绑定各一遍）干净。
+  → 换 edition 会带来一次全仓格式 diff；仓库保持 `cargo fmt --all --check`干净。
 
 ### 分层与 feature
 
-- 核心层（`config` / `llm` / `tools` / `session` / `context` / `cli` / `cancel` / `log`）放 lib；
-  `src/tui/` 在 `tui` feature 后面，clap 在 `cli` feature 后面。绑定侧用 `default-features = false`
-  依赖本库 → TUI 那堆依赖**真的**不进依赖图。
-- `main.rs` 只 `use pie::…`，**不要**再写 `mod xxx;`（那会变成第二份编译单元）。模块声明只住 `src/lib.rs`。
-- TUI / CLI 参数结构不进 lib 的对外承诺；lib 目前**全 pub**（M0 的临时状态，收紧要等绑定 API 稳定）。
+- `pie-core` 负责会话、模型、工具、配置与事件。TUI、Server 和 Python 绑定分别依赖它。
+- 根包的 `cli` 启用命令行和 stdio 服务，`web` 增加 HTTP / WebSocket，`tui` 启用终端界面。构建 `pie` 可执行文件需要 `cli` 和 `tui`，默认均已开启。
+- `cargo check -p pie --no-default-features` 检查纯 SDK。库使用方可以单独开启 `server`、`tui`、`wasm` 或 `cu`。
+- `src/main.rs` 通过 `pie::…` 使用库。模块声明在各包的 `src/lib.rs`。
 - **命名**：拿 `Config` 当参数 / 变量就叫 `config`（**不要 `cfg`**）；绑定内部从 `PyConfig` 里取出的核心配置叫 `core_config`。
 
 ### 工具层
@@ -209,7 +216,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **输出协议**（模型看到的那一侧，**只由宿主生成**）：`header! { … }` 块（可选）+ 空行 + 正文。
   动态工具（bin / wasm）交回来的是 JSON（`tools::Reply`，`docs/tool-contract.md §8`），
   `header!` 由 `ToolOutput::to_text()` 渲染。头区的语法与解析只有一处定义
-  `src/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
+  `crates/core/src/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
   `strip_headers`）—— 它是**给模型与程序的元数据**（`lines/total/next` / `replaced` / `wrote` /
   `saved` / `exec` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
   （`state` / `attachments`）用 `header::take` 在读的那一头就摘掉 —— 它们不是给模型看的。
@@ -257,7 +264,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   —— `Bash::call` / shell 插件 / TUI 的 `!cmd` 共用这一份；Windows 上按「stdout 之后接 stderr」
   拼（顺序不保证，但字不丢、不卡）。
 - ~~**Python 插件 / shell 插件**~~ **已于 2026-12 退役**（`pyplugin.rs` / `shplugin.rs` / `docs/sh-plugins.md`
-  全部删除；宿主传输只剩 `exec` 用，搬进 **`src/tools/exec/host.rs`**，默认构建包含该工具）。
+  全部删除；宿主传输只剩 `exec` 用，搬进 **`crates/core/src/tools/exec/host.rs`**，默认构建包含该工具）。
   替代品是两份设计稿：**bin tool**（`docs/tool-contract.md`）与 **wasm 扩展**（`docs/wasm-extension.md`）。
   下面几条是它们还在时的约定，保留作为「为什么那么设计」的脉络：
   - 事件订阅曾经走 `Registry.extensions`（`ExtensionHook`）+ `Session::attach_extensions`；动作曾经走
@@ -357,7 +364,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   ⚠ **没有 `context info|verify|gc`，也没有 `files gc`**：引用追踪那一层已退场（`docs/session-state.md §6`），
   `context/` / `windows/` 的落盘原文不过期、不回收（要清理只能手工删目录）。
 
-### TUI（src/tui/）
+### TUI（crates/tui/src/）
 
 - 依赖：`ratatui 0.30` + `crossterm 0.29`（`event-stream`）+ `ratatui-textarea 0.9`（多行 + 软换行）+ `tui-markdown 0.3.10`（默认特性 `highlight-code` 开着 = syntect 高亮，代价是 oniguruma/`cc`；**表格折行交上游** `Options::table_width(w)`，默认 `None` = 自然宽度）+ **`ansi-to-tui 9`（工具正文里的 ANSI → 带样式的 `Text`；依赖 `ratatui-core 0.1`，与 ratatui 0.30 同一棵树）** + `catppuccin 2.8`（开 `ratatui` feature）+ `arboard` + `ignore`（`@` 索引）+ `unicode-width`（显示宽度）+ `unicode-segmentation`（**词级折行**的词边界：只给 `WrapMode::WordOrGlyph` 档用）。全在 `tui` feature 下。（`ratatui-image` 已随 REPL 画布于 2026-12-09 删除。）
 - 状态栏在**最下方**：左侧常驻 `<模型> · <思考深度> · <目录名> │ 用量 │ 余额`（千分位 + 百分比、不带 `tok`），右侧只有活动指示（spinner + 计时）贴右缘。**目录只显示 basename**（2026-12-13；全路径 `/Users/…/pie` 占 27 列，而状态栏宽度固定 —— 要看全路径用 `/cd` 空参或 `/status`），而且取的是**会话的** `effective_cwd()`（`config.cwd` > 进程 cwd）—— 与工具解析相对路径读的 `SessionView.cwd` 同一个口径（以前这里裸用 `std::env::current_dir()`，SDK `Pie::open(dir)` 下会跟工具不一致）。**退避重试也画在那里**（`⠹ Retry 1/5 after 2.1s`，倒计时；`Activity::Retry`）：它不属于消息流，而属于“这一回合在等”；倒计时归零就退回 `Waiting…`。余额查不到（非 DeepSeek 端点常见 404）就不显示且不再每回合白试。快照结构 `Snapshot::capture(&Session)` 是字段唯一来源。
@@ -393,14 +400,14 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   而 `messages[0]` 那条消息自己带 `sections`（`Message::sections`，**只进会话文件、不进 API**，对齐 pi 的 `SystemMessage.sections`）：`content` 是渲染后的文本（发出去的就是它），`sections` 让复盘能答"模型当时看到的是哪几节、各是什么"。`Config.system_prompt` 仍是「进程级默认」，只在不传 `system` 时生效。
 - **时间只有一个时钟出口**（`config.rs`）：`config::now() -> Duration` 是唯一碰 `SystemTime` 的地方，其余是**纯函数**——`fmt_local`（展示，本地偏移走 `localtime_r`）、`civil`（Hinnant 的 civil_from_days，私有）。**落盘统一 unix 秒数字**（压缩事件的 `ts` / `uploaded_at`），显示层才格式化；旧会话里的 ISO `ts` 只被原样打印，不解析。
 
-### Python 绑定（bindings/pie-py）
+### Python 绑定（bindings/python）
 
 - PyO3 0.29 + maturin，包名 **`pie`**（`import pie`；扩展模块 `pie._pie_rs`），TUI 不进绑定；规划/进度见 `docs/python-bindings.md`。
 - 已落地 M0–M3 + M5：`Config` / `LlmClient` / `Registry`（含 `@pie.tool` 注册 Python 工具）/ `Session` / `Cancel` / `run()` / `arun()` / `list_sessions()` + 事件回调 + 异常层级 + 类型存根（`mypy --strict` 干净）+ `events()`。**M4 部分**：abi3 已开（`pyo3/abi3-py39`，2026-10-27）→ 一条 `cp39-abi3` wheel 覆盖 3.9+（实测 3.12 / 3.14 同一份文件均过 39 例 pytest）；还差 README 示例与 CI / manylinux。
-  ⚠ `cargo build` 直接编 cdylib 必报 Python 符号 undefined（abi3 也一样）→ 一律走 `maturin build --release --interpreter <目标 python>`；把轮子装进某个 venv 用 `uv pip install --python <venv>/bin/python --no-deps <wheel>`（uv 建的 venv 没 pip）。
+  `bindings/python/build.rs` 用 PyO3 配置链接参数，支持直接构建 workspace。安装扩展用 `maturin develop`，打包用 `maturin build --release`。
 - **命名：同步 / 异步两套**（2026-10-04 对齐）：`Session.turn` / `pie.run` 阻塞（期间**释放 GIL**，要并发也可以 `asyncio.to_thread`）；`Session.aturn` / `pie.arun` 返回可 await 的对象（真异步：`future_into_py` + 进程级 runtime，不绕线程）。旧名 `Session.aturn_async` **已删**（不留别名）；**旧的同步 `aturn` 改名叫 `turn`**（同名反向，无法兼容 —— docstring 里写明了）。
 - 另外两条约定：**一个 Session 同时只跑一个回合**（事件回调里别碰同一个 Session，要停就另线程 `stop()`）；`messages` / 事件都是 dict，字段名与 JSONL 一致。
-- 构建/测试：`maturin develop`（`cargo build` 直接编 cdylib 会报一堆 Python 符号 undefined）+ `pytest tests`（本地假 SSE 端点，不联网；当前 30 例全绿）。asyncio 胶水在 `pie/_async.py`（事件从 tokio 线程经 `call_soon_threadsafe` 入队；`task.cancel()` 后要调 `session.stop()`）。
-- ✅ 本机 `bindings/pie-py/.venv` 已用 uv 重建可用（CPython 3.12 + maturin/pytest，editable 安装）——直接 `.venv/bin/python -m pytest tests -q`（27 例全绿）。重建法：`uv venv --python 3.12 .venv` → `VIRTUAL_ENV=$PWD/.venv uv pip install maturin pytest` → `VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop`。改 Python 外壳（`python/pie/*.py`）即时生效，改 Rust 要重跑 `maturin develop`（默认 debug；要快就 `--release`）。
+- 在 `bindings/python` 中运行 `maturin develop` 和 `python -m pytest tests -q`。asyncio 胶水在 `pie/_async.py`（事件从 tokio 线程经 `call_soon_threadsafe` 入队；`task.cancel()` 后要调 `session.stop()`）。
+- ✅ 本机 `bindings/python/.venv` 已用 uv 重建可用（CPython 3.12 + maturin/pytest，editable 安装）——直接 `.venv/bin/python -m pytest tests -q`。重建法：`uv venv --python 3.12 .venv` → `VIRTUAL_ENV=$PWD/.venv uv pip install maturin pytest` → `VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop`。改 Python 外壳（`python/pie/*.py`）即时生效，改 Rust 要重跑 `maturin develop`（默认 debug；要快就 `--release`）。
 - 陈旧残留：`python/pie_rs/`（无 `__init__.py`）是旧 module-name 时期的未跟踪 `.so`，被当 namespace package 收进来，`import pie_rs._pie_rs` 会加载过期二进制——与本包无关，别被它误导。
 

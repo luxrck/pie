@@ -1,6 +1,6 @@
 # pie：工具契约（bin tool / wasm tool）—— 设计稿
 
-> **状态**：L1（`--schema`）**已实现**（`src/tools/bintool.rs`）；L3（从 `--help` 推导）**未实现**。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
+> **状态**：L1（`--schema`）**已实现**（`crates/core/src/tools/bintool.rs`）；L3（从 `--help` 推导）**未实现**。本稿定了「工具怎么向 pie 自我介绍、怎么接参数、怎么交结果」。
 > ✅ `shplugin` / `pyplugin` 已于 2026-12 删除（`docs/sh-plugins.md` 一并删），本稿是它们的替代品之一
 > （另一半是 `docs/wasm-extension.md`）。
 > 相关：`docs/internals.md`（代码约定）、`docs/extension.md`（事件 / `S` 代理，仍有效）、`MEMORY.md`。
@@ -25,7 +25,7 @@
 `.sh` 插件、`.py` 插件、`dylib`、JSON-lines 长活宿主都不在这条路上。
 
 **放哪儿**：`<数据根>/extensions/`，**与 wasm 扩展混装**。一个目录、按 artifact 自己声明的
-能力分派（`src/extensions.rs`）：`.wasm` 看导出的 facet（`manifest` = 工具 → 一个组件可以报**多个** /
+能力分派（`crates/core/src/extensions.rs`）：`.wasm` 看导出的 facet（`manifest` = 工具 → 一个组件可以报**多个** /
 `pie:ext/events` = 扩展），native 可执行文件（`--schema`）就是一个 bin 工具。不按目录分 ——
 放错目录的失败最难查，而 artifact 明明能自报。
 
@@ -200,7 +200,7 @@ spawn，所以 clap 侧天然安全。
 
 ### 5.4 已落地（2026-12）
 
-`src/tools/bintool.rs`。三条值得记：
+`crates/core/src/tools/bintool.rs`。三条值得记：
 - **探测有上限**（5s）：它跑在启动路径上，卡住的工具不能把 pie 拖死；读管道用线程先读空，
   否则「子进程写满管道 → 等父进程读」互等。
 - **`setsid` 但**不** `dup2(1,2)`**（与 `tools::grouped` 的差别）：`kill_group` 要独立进程组，
@@ -345,7 +345,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 以前工具自己在 stdout 拼 `header! { … }` 块。三个问题：
 
 1. **工具得复刻宿主的渲染器**：`examples/computer_use.py` 手写了 30 行 `render_header()`，注释还是
-   「与 `src/header.rs::render` 逐字同一形状」—— 两边一漂，模型看到的就是错的东西。
+   「与 `crates/core/src/header.rs::render` 逐字同一形状」—— 两边一漂，模型看到的就是错的东西。
 2. **正文可能被误当头区**：工具输出用户数据，恰好以 `header! {` 开头就被剥掉。
 3. **同一份元数据渲染两遍**：工具渲染一次 → 宿主解析成 `Header` → 宿主再渲染一次。
 
@@ -445,9 +445,9 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
-| 1 | ✅ **L1 执行器**（`src/tools/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`ToolBody::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
+| 1 | ✅ **L1 执行器**（`crates/core/src/tools/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`ToolBody::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
 | 2 | ✅ **`state` 收口**：`state` 头区是宿主消费键 → `Session` 在 `settle_output` 里收进会话槽（顺带修掉「wasm 的 state 从没真正往返」） | 单测经 `bintool` 往返 |
-| 3 | ✅ **加载入口**：`src/extensions.rs` 一个目录按 facet 分派（见 `docs/wasm-extension.md §10`） | ✅ 单测（可执行文件装成 bin 工具） |
+| 3 | ✅ **加载入口**：`crates/core/src/extensions.rs` 一个目录按 facet 分派（见 `docs/wasm-extension.md §10`） | ✅ 单测（可执行文件装成 bin 工具） |
 | 4 | ⬜ **L3**（`src/binhelp.rs`）：clap 方言解析（5 种排版）+ `[int]`/`[T[]]` 标记 + 告警 + 覆盖报告 | 6 份 fixture：`pie --help` / `pie files --help` / 列表枚举 / 裸 flag+`default:true` 告警 / 非 clap 排版跳过 / 混合 |
 | 5 | ✅ `examples/computer_use.py` 迁移成 L1（`--schema` 带 20 个 `oneOf` 变体 / stdin 载荷 / 出参 JSON / `meta` + `attachments`） | ✅ 与契约对拍的单测 `bintool::tests::the_computer_use_example_speaks_the_contract`（假 `hdc`：正常批 / 失败 exit code / 截图附件）；⬜ 真设备手工跑一次 |
 
@@ -459,7 +459,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 `session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `tool_specs`）、`config` 的
 `[tools.defaults.<name>]`。
 
-**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`src/tools/bintool.rs`（`impl Tool` 的执行器）。
+**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`crates/core/src/tools/bintool.rs`（`impl Tool` 的执行器）。
 
 **删除（最后一步）**：`src/pyplugin.rs`、`src/pyhost.rs`、`src/shplugin.rs`、`[python]` 配置项、
 `_tool.py` 的宿主注入路径（绑定里那份保留给 SDK 用）。

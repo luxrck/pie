@@ -1,0 +1,347 @@
+use super::*;
+use std::cell::Cell;
+
+struct Fake {
+    label: Cell<&'static str>,
+    disabled: Cell<bool>,
+    calls: Cell<usize>,
+}
+fn window() -> Window {
+    Window {
+        id: "42:9".into(),
+        pid: 42,
+        title: "Fixture".into(),
+        bounds: Rect {
+            x: -100,
+            y: 10,
+            width: 200,
+            height: 90,
+        },
+    }
+}
+impl Backend for Fake {
+    type Element = usize;
+    fn connect() -> Result<Self> {
+        Ok(Self {
+            label: Cell::new("Accept"),
+            disabled: Cell::new(false),
+            calls: Cell::new(0),
+        })
+    }
+    fn root(&self, _: &Window) -> Result<usize> {
+        Ok(0)
+    }
+    fn read(&self, e: &usize) -> Result<Node> {
+        Ok(match *e {
+            0 => Node {
+                role: "window".into(),
+                ..Default::default()
+            },
+            1 => Node {
+                role: "button".into(),
+                name: self.label.get().into(),
+                enabled: Some(!self.disabled.get()),
+                ..Default::default()
+            },
+            2 => Node {
+                protected: true,
+                name: "secret".into(),
+                value: Some("secret".into()),
+                ..Default::default()
+            },
+            _ => Node {
+                role: "label".into(),
+                ..Default::default()
+            },
+        })
+    }
+    fn children(&self, e: &usize, max: usize) -> Result<Vec<usize>> {
+        match *e {
+            0 => Ok(vec![1, 2].into_iter().take(max).collect()),
+            1 => Ok((3..1000).take(max).collect()),
+            2 => panic!("protected children must not be read"),
+            _ => Ok(vec![]),
+        }
+    }
+    fn perform(&self, _: &Window, el: Option<&usize>, a: &Action) -> Result<&'static str> {
+        if a.target().is_some() {
+            assert_eq!(el, Some(&1));
+        }
+        self.calls.set(self.calls.get() + 1);
+        Ok("mock")
+    }
+}
+#[test]
+fn bounded_and_redacted() {
+    let b = Fake::connect().unwrap();
+    let t = scan(&b, &window(), MAX_DEPTH).unwrap();
+    assert_eq!(t.nodes.len(), MAX_NODES);
+    assert!(t.truncated);
+    assert!(!serde_json::to_string(&t).unwrap().contains("secret"));
+    let root = scan(&b, &window(), 0).unwrap();
+    assert_eq!(root.nodes.len(), 1);
+    assert!(root.truncated);
+    assert!(scan(&b, &window(), MAX_DEPTH + 1).is_err());
+    let protected = t.nodes.last().unwrap();
+    assert_eq!(protected.parent.as_deref(), Some(t.nodes[0].id.as_str()));
+    let a = Action::Focus {
+        node: protected.id.clone(),
+    };
+    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "protected_node");
+    assert_eq!(b.calls.get(), 0);
+}
+#[test]
+fn revalidate_across_independent_calls() {
+    let t = scan(&Fake::connect().unwrap(), &window(), 1).unwrap();
+    let a = Action::Press {
+        node: t.nodes[1].id.clone(),
+    };
+    let b = Fake::connect().unwrap();
+    execute(&b, &window(), &a).unwrap();
+    b.disabled.set(true);
+    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "disabled_node");
+    b.label.set("Different");
+    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "stale_node");
+    b.label.set("Accept");
+    let mut other = window();
+    other.id = "42:10".into();
+    assert_eq!(execute(&b, &other, &a).unwrap_err(), "stale_node");
+    assert_eq!(b.calls.get(), 1);
+}
+fn parse(json: &str) -> Action {
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+fn ten_actions_round_trip() {
+    let request = r#"[
+        {"action":"press","node":"abc"},
+        {"action":"focus","node":"abc"},
+        {"action":"move","x":-100,"y":10},
+        {"action":"click","x":0,"y":10},
+        {"action":"drag","x1":-1,"y1":10,"x2":50,"y2":50,"modifiers":["alt"]},
+        {"action":"scroll","x":2,"y":10,"dx":3,"dy":-2},
+        {"action":"key","key":"shift+f12"},
+        {"action":"type","text":"你好"},
+        {"action":"open","target":"Safari"},
+        {"action":"wait","ms":10000}
+    ]"#;
+    let actions: Vec<Action> = serde_json::from_str(request).unwrap();
+    assert_eq!(actions.len(), 10);
+    for (i, a) in actions.iter().enumerate() {
+        let wire = serde_json::to_string(a).unwrap();
+        assert_eq!(serde_json::to_string(&parse(&wire)).unwrap(), wire);
+        a.validate(Some("42:9")).unwrap();
+        assert_eq!(a.validate(None).is_ok(), i >= 8);
+    }
+    assert!(
+        matches!(&actions[3],Action::Click{button:Button::Left,count:1,modifiers,..} if modifiers.is_empty())
+    );
+    assert!(matches!(
+        parse(r#"{"action":"scroll","x":10,"y":10,"lines":-1}"#),
+        Action::Scroll { dx: 0, dy: -1, .. }
+    ));
+}
+
+#[test]
+fn path_and_bounds() {
+    let b = Fake::connect().unwrap();
+    let drag = parse(r#"{"action":"drag","x1":-100,"y1":10,"x2":99,"y2":55}"#);
+    assert_eq!(drag.points().first(), Some(&(-100, 10)));
+    assert_eq!(drag.points().last(), Some(&(99, 55)));
+    assert!(drag.points().len() > 2);
+    execute(&b, &window(), &drag).unwrap();
+    for a in [
+        r#"{"action":"click","x":100,"y":30}"#,
+        r#"{"action":"move","x":-101,"y":30}"#,
+        r#"{"action":"drag","x1":-100,"y1":10,"x2":101,"y2":30}"#,
+        r#"{"action":"drag","x1":-2147483648,"y1":10,"x2":2147483647,"y2":30}"#,
+        r#"{"action":"scroll","x":0,"y":100,"dy":1}"#,
+        r#"{"action":"press","node":"0.100000:bad"}"#,
+    ] {
+        assert!(execute(&b, &window(), &parse(a)).is_err());
+    }
+    assert_eq!(b.calls.get(), 1);
+}
+
+#[test]
+fn invalid_payloads_are_rejected() {
+    for bad in [
+        r#"{"action":"press","node":"x","x":123}"#,
+        r#"{"action":"click","x":42}"#,
+        r#"{"action":"set_value","node":"n","value":"s"}"#,
+        r#"{"action":"click","x":0,"y":0,"button":"back"}"#,
+        r#"{"action":"wait","ms":-1}"#,
+        r#"{"action":"click","x":0,"y":0,"modifiers":["other"]}"#,
+    ] {
+        assert!(serde_json::from_str::<Action>(bad).is_err());
+    }
+    for bad in [
+        r#"{"action":"scroll","x":0,"y":10,"dx":-2147483648}"#,
+        r#"{"action":"scroll","x":0,"y":10,"dy":0}"#,
+        r#"{"action":"click","x":0,"y":10,"count":4}"#,
+        r#"{"action":"click","x":0,"y":10,"count":0}"#,
+        r#"{"action":"drag","x1":2,"y1":2,"x2":2,"y2":2}"#,
+        r#"{"action":"drag","x1":2,"y1":2,"x2":5,"y2":5,"modifiers":["alt","alt"]}"#,
+        r#"{"action":"type","text":"\u0000"}"#,
+        r#"{"action":"wait","ms":10001}"#,
+    ] {
+        assert!(parse(bad).validate(Some("42:9")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn shortcuts() {
+    assert_eq!(
+        chord("ctrl+shift+a").unwrap(),
+        (vec![Modifier::Ctrl, Modifier::Shift], "a")
+    );
+    for key in ["home", "end", "pageup", "pagedown", "alt+f4", "f1", "f12"] {
+        assert!(chord(key).is_ok());
+    }
+    for key in [
+        "",
+        "cmd+",
+        "ctrl+ctrl+x",
+        "a+b",
+        "shift+abc",
+        "f0",
+        "f13",
+        "f01",
+    ] {
+        assert!(chord(key).is_err());
+    }
+}
+
+#[test]
+fn wait_and_batch_preflight() {
+    let start = std::time::Instant::now();
+    let receipts = act_many(None, &[Action::Wait { ms: 1 }, Action::Wait { ms: 5 }]).unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(6));
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].window, None);
+    assert!(act_many(None, &[]).is_err());
+    let actions = [Action::Move { x: 0, y: 0 }, Action::Wait { ms: 10001 }];
+    assert_eq!(
+        act_many(Some("missing"), &actions).unwrap_err(),
+        "action[1]: invalid_wait"
+    );
+    assert_eq!(act(None, &actions[0]).unwrap_err(), "window_required");
+}
+#[test]
+fn open_accepts_only_app_names_and_paths() {
+    assert_eq!(
+        open_target("TextEdit").unwrap(),
+        OpenTarget::App("TextEdit")
+    );
+    assert!(matches!(open_target(".").unwrap(),OpenTarget::Path(p) if p.is_absolute()));
+    for target in [
+        "",
+        "--args",
+        "https://example.org",
+        "./missing/name",
+        "Cargo.toml",
+        "x\0y",
+    ] {
+        assert!(open_target(target).is_err(), "{target}");
+    }
+}
+
+#[test]
+fn frame_maps_pixels_after_move_and_rejects_resize() {
+    let frame: Frame = "42:9/200x90/400x180".parse().unwrap();
+    assert_eq!(frame.to_string(), "42:9/200x90/400x180");
+    let mut b = window().bounds;
+    for json in [
+        r#"{"action":"click","x":200,"y":90}"#,
+        r#"{"action":"move","x":200,"y":90}"#,
+        r#"{"action":"scroll","x":200,"y":90,"dy":1}"#,
+    ] {
+        assert_eq!(frame.map(b, &parse(json)).unwrap().points(), [(0, 55)]);
+    }
+    b.x = 500;
+    let drag = parse(r#"{"action":"drag","x1":0,"y1":0,"x2":399,"y2":179}"#);
+    let points = frame.map(b, &drag).unwrap().points();
+    assert_eq!(points.first(), Some(&(500, 10)));
+    assert_eq!(points.last(), Some(&(699, 99)));
+    b.width += 1;
+    assert_eq!(frame.map(b, &drag).unwrap_err(), "stale_frame");
+}
+
+#[test]
+fn frame_batch_fails_before_dispatch() {
+    let control = Control {
+        background: false,
+        frame: Some("42:9/200x90/400x180".parse().unwrap()),
+    };
+    let w = Some("42:9");
+    let first = Action::Move { x: 1, y: 2 };
+    assert_eq!(
+        control.validate(Some("42:8"), &first).unwrap_err(),
+        "frame_window_mismatch"
+    );
+    let second = Action::Move { x: 400, y: 3 };
+    assert_eq!(
+        control.act_many(w, &[first, second]).unwrap_err(),
+        "action[1]: outside_frame"
+    );
+    assert_eq!(
+        control
+            .validate(w, &Action::Move { x: -1, y: 0 })
+            .unwrap_err(),
+        "outside_frame"
+    );
+    let drag = parse(r#"{"action":"drag","x1":0,"y1":0,"x2":1,"y2":0}"#);
+    assert_eq!(control.validate(w, &drag).unwrap_err(), "empty_drag");
+}
+
+#[test]
+fn background_never_launches_or_activates_an_app() {
+    let control = Control {
+        background: true,
+        frame: None,
+    };
+    let open = Action::Open {
+        target: "PieCUFixture".into(),
+    };
+    assert_eq!(
+        control.validate(Some("42:9"), &open).unwrap_err(),
+        "background_open_unsupported"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        control
+            .validate(Some("42:9"), &Action::Move { x: 0, y: 0 })
+            .unwrap_err(),
+        "background_unsupported"
+    );
+}
+
+#[test]
+fn capture_size_and_frame_validation() {
+    let b = window().bounds;
+    assert_eq!(dimensions(b, None).unwrap(), (200, 90));
+    assert_eq!(dimensions(b, Some(101)).unwrap(), (101, 45));
+    for bad in [0, -1, 16385, i32::MAX] {
+        assert!(dimensions(b, Some(bad)).is_err());
+    }
+    assert!(
+        dimensions(
+            Rect {
+                height: i32::MAX,
+                ..b
+            },
+            Some(16384)
+        )
+        .is_err()
+    );
+    for bad in [
+        "",
+        "/1x1/1x1",
+        "42:9/1x1/0x1",
+        "42:9/-1x1/1x1",
+        "42:9/1x1/1x1/2",
+    ] {
+        assert!(bad.parse::<Frame>().is_err());
+    }
+}

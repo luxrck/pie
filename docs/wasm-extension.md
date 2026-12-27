@@ -82,7 +82,7 @@ events/ui    ── 建会话时 instantiate，随会话存亡              （�
 
 ## 3. `Ctx`：一个类型，运行时能力检查
 
-`ToolCtx` → **`Ctx`**（`src/tools/core.rs:342` 现在 6 个字段，改名 110 处 / 7 文件）。
+`ToolCtx` → **`Ctx`**（`crates/core/src/tools/core/contract.rs:342` 现在 6 个字段，改名 110 处 / 7 文件）。
 
 ```rust
 #[derive(Clone)]
@@ -161,7 +161,7 @@ WIT 的 `resource` 句柄天然满足这条。bin tool 那条路不需要（它�
 
 ## 4. Registry：静态注册表 + 每会话实例
 
-### 4.1 现在为什么这么胖（`src/tools/core.rs:2160`）
+### 4.1 现在为什么这么胖（`crates/core/src/tools/core/contract.rs:2160`）
 
 ```rust
 pub struct Registry {
@@ -236,7 +236,7 @@ session key 手工隔离 —— 每加一个状态就得记得加一层 key。�
 
 ### 5.0 落地分两档：**先 tool facet 的 JSON 边界，再类型化面**
 
-✅ **已落地（2026-12，step 4 的一半）**：`src/wasm.rs` + `wit/pie-v1.wit`。
+✅ **已落地（2026-12，step 4 的一半）**：`crates/core/src/wasm.rs` + `wit/pie-v1.wit`。
 
 ```wit
 world tool { export manifest: func() -> string; export run: func(input: string) -> string; }
@@ -378,7 +378,7 @@ on-key: func(key: key) -> bool;
 
 #### 5.0.1 冒烟测试（已验证端到端）
 
-`src/wasm.rs` 末尾的 `mod tests`（**内联**，与仓库其它 500+ 条同一处风格），需要一个手工编的 guest（**没设 env 就自动跳过**，默认 `cargo test` 不受影响）：
+`crates/core/src/wasm.rs` 末尾的 `mod tests`（**内联**，与仓库其它 500+ 条同一处风格），需要一个手工编的 guest（**没设 env 就自动跳过**，默认 `cargo test` 不受影响）：
 
 ```sh
 rustup target add wasm32-wasip2
@@ -544,7 +544,7 @@ App ： 每帧从自己的缓冲区渲染（pane 折行 + 滚动条 + pageup/alt
 - **WIT**：`tab-open / tab-push / tab-focus / tab-close` + `record tab-line { text, style }`
   （`style`：0 plain / 1 dim / 2 accent / 3 warn / 4 error）。`id` 只在本扩展内唯一 ——
   宿主用 `ui::tab_key(扩展名, id)` 加前缀（状态段用 `ui::status_key`，`:` 分隔），两个扩展撞不到。
-- **传输**：`src/ui.rs`（`install` / `send` / `Guard`；没装出口 = 静默丢弃）。
+- **传输**：`crates/core/src/ui.rs`（`install` / `send` / `Guard`；没装出口 = 静默丢弃）。
   **为什么不复用 `log`**：`Notice` 只带一个字符串，而 tab 要「一堆带样式的行」，`ask` 还要回执。
 - **App 侧**：扩展推的行变成 `Cell::Plain { text, style }`，进与消息流**同一块**
   [`Transcript`](tabs.rs)（`cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条）。
@@ -588,7 +588,7 @@ on-key: func(key: key) -> bool;        // true = 消费掉（输入框收不到�
 
 ### 6.5 对话框（= 早期口头说的 `ask_user`，✅ 已落地）
 
-对外三个函数、对内**一套** `Ask`（`src/ui.rs`）：
+对外三个函数、对内**一套** `Ask`（`crates/core/src/ui.rs`）：
 
 ```wit
 select:  func(prompt: string, options: list<ask-option>) -> result<string, string>
@@ -666,7 +666,7 @@ Python 绑定 `p.cancelled()` 同步改为 `p.is_cancelled()`（`examples/goal_d
 
 ### 8.1 `repl` 不做 wasm 插件（但它是边界用例）
 
-读了 `src/repl/mod.rs`(723) + `src/repl/driver.py`(293) + `src/tui/repl.rs`(1075)：**三个语义硬阻断**。
+读了 `src/repl/mod.rs`(723) + `src/repl/driver.py`(293) + `crates/tui/src/repl.rs`(1075)：**三个语义硬阻断**。
 
 | 阻断 | 说明 |
 | --- | --- |
@@ -718,8 +718,8 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 | 6 | ✅ **v1 的 UI 面全齐**：`events` facet（`on-tool-call` 否决 + `on-key` 含护栏 + 2026-12-13 的 `subscribe()` / `on-event`）+ `notify` / `status` / `progress` / `tab_panel` | ✅ 冒烟：扩展否决 `rm`、`ctrl+t` 被消费；`status`/`progress`/`tab` 到达 sink |
 | 7 | ✅ 删 `pyplugin` / `shplugin`（宿主传输只留 repl 那一半，已搬进 `src/repl/`） | ✅ 全绿 |
 | 8 | ✅ `tab_panel`（`ui.tab-*` + `/tab` + `Esc`；`Tab` 枚举没动，用 `active_ext` 叠加） | ✅ App 单测 2 条 + 冒烟 1 条 |
-| 9 | ✅ `ui.select` / `confirm` / `input`（= 早期口头说的 `ask_user`）：`src/ui.rs` 的 `Ask` + `App` 的模态队列 + epoch 记账（§5.1.2 / §6.5） | ✅ App 单测 4 条（选择 / 排队 / `Esc` 只取消当前 / `Ctrl+C` 清全部 / `secret` 掩码）+ 冒烟 1 条（三种对话框的回执都到 guest）+ 1 条（等用户不烧预算） |
-| 10 | ✅ **加载入口（一个目录）**：`src/extensions.rs` 扫 `<数据根>/extensions/`，按 artifact 自己导出的 facet 分派 —— `.wasm` 有 `run` → 工具（`main` 装注册表）、有 `pie:ext/events` → 每会话一份常驻实例、两个都有 → **两样都注册**；可执行文件 → 工具（⚠ 执行器未接，明确告警不静默）；其它 → 忽略 | ✅ 单测 4 条（混装分类 / 侧车名装进注册表 / 坏组件跳过 / README 忽略） |
+| 9 | ✅ `ui.select` / `confirm` / `input`（= 早期口头说的 `ask_user`）：`crates/core/src/ui.rs` 的 `Ask` + `App` 的模态队列 + epoch 记账（§5.1.2 / §6.5） | ✅ App 单测 4 条（选择 / 排队 / `Esc` 只取消当前 / `Ctrl+C` 清全部 / `secret` 掩码）+ 冒烟 1 条（三种对话框的回执都到 guest）+ 1 条（等用户不烧预算） |
+| 10 | ✅ **加载入口（一个目录）**：`crates/core/src/extensions.rs` 扫 `<数据根>/extensions/`，按 artifact 自己导出的 facet 分派 —— `.wasm` 有 `run` → 工具（`main` 装注册表）、有 `pie:ext/events` → 每会话一份常驻实例、两个都有 → **两样都注册**；可执行文件 → 工具（⚠ 执行器未接，明确告警不静默）；其它 → 忽略 | ✅ 单测 4 条（混装分类 / 侧车名装进注册表 / 坏组件跳过 / README 忽略） |
 
 ---
 
@@ -747,7 +747,7 @@ cp target/wasm32-wasip2/release/wasm_safe_bash.wasm ~/.pie/extensions/safe_bash.
 # 没有 sidecar：manifest 由组件自己 `export manifest` 报（2026-12 改，见 §4）
 ```
 
-测试：`wasm::tests::safe_bash_asks_before_rm_and_honours_the_answer`（内联在 `src/wasm.rs` 末尾）
+测试：`wasm::tests::safe_bash_asks_before_rm_and_honours_the_answer`（内联在 `crates/core/src/wasm.rs` 末尾）
 （`PIE_WASM_SAFE_BASH=…/wasm_safe_bash.wasm`）。三条断言：普通命令**不问**、带 `rm` 时用户**拒绝 → 目录还在**、**同意 → 目录没了**。
 
 ---
