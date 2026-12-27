@@ -234,7 +234,7 @@ summary span {
 }
 aside {
   position: relative;
-  width: 245px;
+  width: var(--side-width, 245px);
   transition: margin-left 210ms ease;
   flex: none;
   display: flex;
@@ -254,14 +254,18 @@ aside {
 ::placeholder {
   color: var(--weak);
 }
-aside button,
+/* 与 ChatGPT 侧栏实测对齐：字号 14px、字重 500（笔画粗细一致）。 */
+aside button {
+  font-size: 14px;
+  font-weight: 500;
+}
 .controls button {
   font-size: 13px;
 }
 .session {
   height: 32px;
   flex: none;
-  font-size: 13px;
+  font-size: 14px;
   border-radius: 7px;
   gap: 9px;
   padding: 0 10px;
@@ -275,7 +279,7 @@ nav {
 }
 .group {
   margin: 11px 5px 3px 10px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--weak);
   font-weight: 600;
   height: 23px;
@@ -296,7 +300,7 @@ nav {
 }
 .session.selected {
   background: var(--focus);
-  font-weight: 500;
+  font-weight: 600;
 }
 .session button:first-child {
   flex: 1;
@@ -385,8 +389,40 @@ main header {
   font-size: 14px;
   padding: 4px 8px;
 }
+#breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-size: 14px;
+}
+#breadcrumbs button,
+#breadcrumbs strong {
+  display: block;
+  flex: none;
+  max-width: min(38vw, 240px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+#breadcrumbs button:hover {
+  background: var(--chip);
+  color: var(--ink);
+}
+#breadcrumbs strong {
+  color: var(--ink);
+}
+#breadcrumbs svg {
+  flex: none;
+  width: 12px;
+  color: var(--weak);
+}
 .fold aside {
-  margin-left: -245px;
+  margin-left: calc(var(--side-width, 245px) * -1);
 }
 #scroll {
   overflow: auto;
@@ -653,6 +689,9 @@ dialog pre {
   color: var(--sub);
   margin-left: -6px;
 }
+.controls:has(#model[hidden]) {
+  justify-content: flex-end;
+}
 .controls button:not(.icon, #send) {
   padding: 0 6px;
   height: 28px;
@@ -780,7 +819,8 @@ dialog p {
 :root:not(.dark) aside {
   --divider: #0000000d;
   --weak: #88888e;
-  color: #303030;
+  /* ChatGPT 侧栏浅色文字实测为 #484848，比正文浅。 */
+  color: #484848;
 }
 :root:not(.dark) .session:hover:not(.selected) {
   background: #efeff1;
@@ -788,6 +828,34 @@ dialog p {
 aside footer,
 .dock {
   position: relative;
+}
+/* 侧栏右边界：按住左右拖动改变宽度，悬停或拖动时显示一道细线。 */
+#resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 2;
+}
+#resizer::after {
+  content: '';
+  position: absolute;
+  inset: 0 4px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+#resizer:hover::after,
+body.resizing #resizer::after {
+  opacity: 1;
+}
+body.resizing {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
 }
 #bottom {
   position: absolute;
@@ -846,7 +914,7 @@ aside footer,
   margin: 0 3px;
   padding: 0 7px;
   background: var(--canvas);
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
 }
 .session:has(#rename) .icon {
@@ -877,8 +945,30 @@ aside footer,
 .menu .check {
   color: var(--accent);
 }
-#model {
+#context {
   margin-left: auto;
+  width: 26px;
+  height: 28px;
+  border-radius: 50%;
+  color: #34c759;
+}
+#context.warning {
+  color: #ffcc00;
+}
+#context svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: butt;
+}
+#context circle:first-child {
+  stroke: var(--divider);
+}
+#context circle:last-child {
+  transition: stroke-dashoffset 220ms ease-out;
+}
+#model {
   border-radius: 14px;
   color: var(--ink);
   font-weight: 400;
@@ -1062,19 +1152,15 @@ aside footer,
 #trajectory pre {
   white-space: pre-wrap;
 }
-#trajectory article {
-  margin: 0 0 20px;
-}
-#trajectory article strong {
-  font-size: 12px;
-  color: var(--sub);
-}
 
 @media (max-width: 740px) {
   aside {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 2;
+  }
+  #resizer {
+    display: none;
   }
   body:not(.fold) aside {
     box-shadow: 4px 0 36px #0002;
@@ -1326,6 +1412,82 @@ details[open] pre {
 }
 .search-results button span {
   white-space: nowrap;
+}
+#panel.task-search .task-query {
+  display: flex;
+  align-items: center;
+  padding: 2px 8px;
+}
+#panel.task-search .task-query input {
+  font-size: 14px;
+  padding-inline: 8px;
+}
+.task-row {
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+}
+.task-row.selected,
+.task-row:focus-within {
+  background: var(--chip);
+}
+#panel .task-open {
+  flex: 1;
+  padding: 9px 12px;
+  background: transparent;
+}
+.task-open::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--weak);
+  opacity: 0.5;
+}
+[data-state='running'] .task-open::before {
+  background: #34c759;
+  opacity: 1;
+}
+[data-state='failed'] .task-open::before {
+  background: #ff453a;
+  opacity: 1;
+}
+.task-open strong,
+.task-open span small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#panel .task-open strong {
+  font-weight: 550;
+}
+.task-state {
+  white-space: nowrap;
+}
+.task-actions {
+  display: none;
+  padding-right: 6px;
+}
+.task-row:is(:hover, :focus-within) .task-actions {
+  display: flex;
+}
+.task-row:is(:hover, :focus-within):has(.task-actions) .task-state {
+  display: none;
+}
+#panel .task-actions button {
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--sub);
+}
+#panel .task-actions button:hover {
+  background: var(--focus);
+  color: var(--ink);
+}
+#panel .task-actions button:last-child:hover {
+  color: #ff453a;
 }
 .search-results .caption {
   display: block;

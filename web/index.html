@@ -36,14 +36,21 @@
     <aside id="history">
       <nav id="sessions" aria-label="会话记录"></nav>
       <footer>
-        <button id="tasks"><i data-icon="tasks"></i>子任务</button>
+        <button id="tasks" aria-haspopup="dialog"><i data-icon="tasks"></i>子任务</button>
         <button class="icon" id="theme" aria-label="切换深色模式"></button>
       </footer>
+      <div
+        id="resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整侧栏宽度"
+      ></div>
     </aside>
     <div id="shade"></div>
     <main>
       <header>
-        <button id="title" title="双击重命名">新对话</button>
+        <button id="title" title="单击查找子任务 · 双击重命名" aria-haspopup="dialog">新对话</button>
+        <div id="breadcrumbs" role="navigation" aria-label="子任务路径" hidden></div>
         <input id="rename" aria-label="会话标题" hidden />
       </header>
       <section id="scroll" aria-label="对话">
@@ -95,6 +102,13 @@
             ></button>
             <button type="button" id="cwd" aria-label="工作目录">
               <i data-icon="folder"></i><span>工作目录</span><i data-icon="down"></i>
+            </button>
+            <button type="button" id="context" class="icon" aria-haspopup="dialog" aria-label="上下文用量">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="8" cy="8" r="7" />
+                <circle cx="8" cy="8" r="7" pathLength="100" stroke-dasharray="100"
+                  stroke-dashoffset="100" transform="rotate(-90 8 8)" />
+              </svg>
             </button>
             <button type="button" id="model" aria-label="模型与思考强度" aria-haspopup="dialog">
               <span>默认模型</span><small id="thinking"></small>

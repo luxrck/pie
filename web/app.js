@@ -316,6 +316,11 @@ function receive(msg) {
       break;
     case 'usage/updated':
       s.usage = p.usage;
+      s.context_tokens = p.usage.prompt_tokens;
+      break;
+    case 'context/compacted':
+    case 'context/cleared':
+      s.context_tokens = null;
       break;
     case 'history/changed':
       sync(s).catch(warn);
@@ -337,17 +342,12 @@ function receive(msg) {
       delete s.tabs[p.key];
       break;
     case 'tab/focused':
-      if (s === current) action(() => commands.tab(s, p.key))();
+      if (s === current && !commands.inAgent()) action(() => commands.tab(s, p.key))();
       break;
   }
   if (current === s) {
-    if (
-      msg.method.startsWith('task/') &&
-      $('panel').open &&
-      $('panel').querySelector('h2').textContent === '子任务'
-    )
-      tasks($('details').dataset.all !== 'false').catch(warn);
-    if (msg.method.startsWith('turn/')) commands.hide();
+    if (msg.method.startsWith('task/') && taskSearchOpen()) refreshTaskSearch();
+    if (!commands.inAgent() && msg.method.startsWith('turn/')) commands.hide();
     if (msg.method.startsWith('tab/')) commands.renderTab();
     if (msg.method === 'message/delta' || msg.method === 'reasoning/delta') updateDraft();
     else schedule();
@@ -528,23 +528,57 @@ async function sync(s) {
   }
   if (s === current) schedule();
 }
-function select(s) {
-  if (current === s && !compact.matches && !$('scroll').hidden) return;
+// 主会话保持订阅，切换子任务只替换正在显示的对话。
+const conversationKey = () => commands.agentPath() || current?.session_id;
+function saveConversation() {
   if (frame) cancelAnimationFrame(frame);
   frame = null;
-  commands.reset();
   endRename();
+  const key = conversationKey();
+  drafts.set(key, $('input').value);
+  if (current && !$('scroll').hidden) {
+    current.positions ??= new Map();
+    current.positions.set(key, capturePosition(true));
+  }
+}
+function showConversation(data) {
+  const path = commands.agentPath();
+  const crumbs = $('breadcrumbs');
+  crumbs.hidden = !path;
+  $('title').hidden = !!path;
+  crumbs.replaceChildren();
+  if (path) {
+    crumbs.append(button('主对话', commands.back));
+    const parts = path.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const target = '/' + parts.slice(0, i + 1).join('/');
+      const item =
+        i === parts.length - 1
+          ? node('strong', parts[i])
+          : button(parts[i], () => commands.tab(current, target));
+      crumbs.append(icon('right'), item);
+    }
+    crumbs.lastElementChild.setAttribute('aria-current', 'page');
+  }
+  for (const id of ['add', 'cwd', 'context', 'model', 'activity']) $(id).hidden = !!path;
+  $('input').placeholder = path ? '给 ' + path.split('/').pop() + ' 发消息' : '给 Pie 发消息';
+  $('input').value = drafts.get(conversationKey()) || '';
+  renderFiles();
+  resizeInput();
+  $('live').replaceChildren();
+  renderMessages(data, true);
+  if (path) crumbs.scrollLeft = crumbs.scrollWidth;
+}
+function select(s) {
+  if (current === s && !compact.matches && !$('scroll').hidden && !commands.inAgent()) return;
+  saveConversation();
+  commands.reset();
   if ($('panel').open) $('panel').close();
-  drafts.set(current?.session_id, $('input').value);
   current = s;
   resetPreviews();
-  renderFiles();
-  $('input').value = drafts.get(s?.session_id) || '';
-  resizeInput();
   if (compact.matches) fold(true);
   sidebar();
-  $('live').replaceChildren();
-  render(true);
+  showConversation(s);
 }
 async function openSession(id, fork = false) {
   clearTimeout(selectionTimer);
@@ -580,7 +614,7 @@ async function active() {
 }
 // Selected files stay in the WebView until submit. Workspace entries only carry a path.
 const fileDrafts = new Map();
-const staged = () => fileDrafts.get(current?.session_id) || [];
+const staged = () => (commands.inAgent() ? [] : fileDrafts.get(current?.session_id) || []);
 const chunkSize = 384 * 1024;
 const imageName = /\.(png|jpe?g|gif|webp|bmp)$/i;
 function attach(items) {
@@ -727,7 +761,7 @@ function attachmentRow(items, editable) {
   for (const item of items) {
     const tile = node('div', null, 'attachment');
     tile.title = item.name;
-    if (item.url || item.mime?.startsWith('image/')) {
+    if (item.url || (!commands.inAgent() && item.mime?.startsWith('image/'))) {
       tile.classList.add('picture');
       const img = node('img');
       img.alt = item.name;
@@ -790,7 +824,7 @@ function commitInput(s) {
   if (drafts.get(id) === input.text) drafts.delete(id);
   clearFiles(id);
   s.pendingInput = null;
-  if (s === current) {
+  if (s === current && !commands.inAgent()) {
     if ($('input').value === input.text) $('input').value = '';
     renderFiles();
     resizeInput();
@@ -841,7 +875,8 @@ async function submit(retry = false, message) {
         offset = part.offset;
       }
     }
-    if (!retry) s.pendingInput = { text };
+    // 子任务里的 /send main 只发送命令参数，不能清空主对话的草稿和附件。
+    if (!retry && message == null) s.pendingInput = { text };
     setInfo(s, '正在提交…');
     controls();
     await rpc(retry ? 'turn/retry' : 'turn/start', {
@@ -1073,7 +1108,7 @@ function updateBottom() {
   $('bottom').hidden = scroll.hidden || nearBottom(scroll);
 }
 function updateDraft() {
-  if (frame) return;
+  if (frame || commands.inAgent() || $('scroll').hidden) return;
   frame = requestAnimationFrame(() => {
     frame = null;
     const scroll = $('scroll');
@@ -1104,17 +1139,23 @@ function renderDraft() {
   else live.append(prose(draft.text));
   if (live.childElementCount) $('welcome').hidden = true;
 }
+function capturePosition(switching = false) {
+  const scroll = $('scroll');
+  const cards = switching ? 'details' : '#feed details, #live details[data-completed]';
+  return {
+    follow: nearBottom(scroll),
+    top: scroll.scrollTop,
+    expanded: Array.from(scroll.querySelectorAll(cards), (d) =>
+      d.open ? d.querySelector('pre').scrollTop : null,
+    ),
+  };
+}
 let renderedPrefix;
-function render(force = false) {
-  const s = current,
+function renderMessages(s, force = false) {
+  const main = !commands.inAgent(),
     scroll = $('scroll'),
     feed = $('feed');
-  const follow = force || nearBottom(scroll);
-  const expanded = force
-    ? []
-    : Array.from(scroll.querySelectorAll('#feed details, #live details[data-completed]'), (d) =>
-        d.open ? d.querySelector('pre').scrollTop : null,
-      );
+  const position = force ? current?.positions?.get(conversationKey()) : capturePosition();
   // During tool updates the prefix through the last user input is immutable.
   // Preserve its DOM, image observers, scroll position and text selection.
   const messages = s?.messages || [];
@@ -1125,14 +1166,14 @@ function render(force = false) {
 
   const content = document.createDocumentFragment();
   const calls = new Map();
-  const last = s?.messages.at(-1);
+  const last = messages.at(-1);
   for (let i = keep?.count || 0; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === 'tool') {
       const prev = calls.get(m.call_id);
       // The persisted tool result folds denials into failures. Keep the more
       // specific completion event when we observed it in this session.
-      const denied = m.status === 'failed' && s.denials.get(m.call_id) === m.text;
+      const denied = m.status === 'failed' && s.denials?.get(m.call_id) === m.text;
       const view = toolCard({
         ...prev?.fn,
         text: m.text,
@@ -1156,22 +1197,28 @@ function render(force = false) {
         if (s.newInput === m) entered = bubble;
       } else content.append(prose(m.text));
       if (m.role === 'assistant' && !m.tool_calls?.length) {
-        content.append(messageActions(m, last === m));
+        content.append(messageActions(m, main && last === m));
       }
     }
     for (const c of m.tool_calls || []) {
       const fn = { ...c.function, summary: c.summary };
-      const view = toolCard({ ...fn, ...s.calls[c.id] });
+      const view = toolCard({ ...fn, ...s.calls?.[c.id] });
       content.append(view);
       calls.set(c.id, { view, fn });
     }
   }
   for (const [id, c] of Object.entries(s?.calls || {}))
     if (!calls.has(id)) content.append(toolCard(c));
-  if (last && (!last.text || last.role !== 'assistant' || last.tool_calls?.length) && !s.turn_id) {
+  if (
+    main &&
+    last &&
+    (!last.text || last.role !== 'assistant' || last.tool_calls?.length) &&
+    !s.turn_id
+  ) {
     content.append(messageActions(null, true));
   }
-  if (s) s.newInput = null;
+  if (main && s) s.newInput = null;
+  if (!main && !messages.length) content.append(node('p', '暂无消息', 'caption'));
   if (keep) {
     while (keep.end.nextSibling) keep.end.nextSibling.remove();
     feed.append(content);
@@ -1187,21 +1234,27 @@ function render(force = false) {
       { duration: 170, easing: 'ease-out' },
     );
   }
-  renderDraft();
-  feed.querySelectorAll('details').forEach((d, i) => {
-    if (i >= expanded.length) return;
-    d.open = expanded[i] != null;
-    if (d.open) d.querySelector('pre').scrollTop = expanded[i];
-  });
+  if (main) renderDraft();
+  if (position) {
+    scroll.querySelectorAll('details').forEach((d, i) => {
+      const top = position.expanded[i];
+      if (top == null || d.open) return;
+      d.open = true;
+      d.ontoggle?.();
+      d.querySelector('pre').scrollTop = top;
+    });
+  }
   controls();
-  if (follow) scroll.scrollTop = scroll.scrollHeight;
+  scroll.scrollTop = position && !position.follow ? position.top : scroll.scrollHeight;
   updateBottom();
 }
 function schedule() {
+  if (commands.inAgent()) return;
+  if ($('scroll').hidden) return controls();
   if (frame) cancelAnimationFrame(frame);
   frame = requestAnimationFrame(() => {
     frame = null;
-    render();
+    renderMessages(current);
   });
 }
 function messageActions(m, latest) {
@@ -1245,6 +1298,7 @@ function elapsed(ms) {
 const thoughtTitle = (ms) => (ms == null ? 'Thought' : 'Thought for ' + elapsed(ms));
 // 底部活动行：跑着就转起来并计时（`正在思考… 3.4s`，同 TUI 右下角）；空闲时只剩文字。
 function updateActivity() {
+  if (commands.inAgent()) return;
   const s = current || defaults,
     el = $('activity');
   const text = [connecting ? connection : s?.info, ...Object.values(s?.statuses || {})]
@@ -1265,28 +1319,63 @@ function updateActivity() {
   const since = (s.infoSince ||= Date.now());
   el.querySelector('.elapsed').textContent = elapsed(Date.now() - since);
 }
+// 上下文只取最近一次有效的输入用量，按模型总窗口计算。
+function updateContext(s) {
+  const ring = $('context');
+  const used = s?.context_tokens,
+    limit = s?.context_window;
+  const known = used != null && used >= 0 && limit > 0;
+  const pct = known ? Math.min(100, (used / limit) * 100) : 0;
+  const key = known ? used + '/' + limit : 'unknown';
+  if (ring.dataset.usage === key) return;
+  ring.dataset.usage = key;
+  const percent = (Math.floor(pct * 10) / 10).toFixed(1);
+  const label = known
+    ? `上下文用量 ${percent}% · ${used.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens`
+    : '上下文用量 · 暂无上报';
+  ring.title = label;
+  ring.setAttribute('aria-label', label);
+  ring.classList.toggle('warning', pct >= 75);
+  ring.querySelector('circle:last-child').setAttribute('stroke-dashoffset', 100 - pct);
+}
+$('context').onclick = action(() => {
+  if (current && !current.turn_id && !current.sending) return commands.status(current);
+  // 回合进行中 session/usage 会返回 busy，显示最近一次上报的快照。
+  const box = panel('上下文与用量');
+  box.append(node('p', $('context').title));
+  if (current?.turn_id || current?.sending) box.append(node('small', '回合结束后可查看完整报告'));
+});
 function controls() {
   const s = current || defaults,
     busy = !!s?.turn_id;
   const title = s?.title || sessions.find((e) => e.session_id === s?.session_id)?.title || '新对话';
   if ($('title').textContent !== title) $('title').textContent = title;
-  $('title').title = title + (current && !busy ? ' · 双击重命名' : '');
-  document.title = title + ' · Pie';
+  $('title').title =
+    title + ' · 单击查找子任务' + (current && !busy ? ' · 双击重命名' : '');
+  const path = commands.agentPath();
+  if (path) {
+    const root = $('breadcrumbs').firstElementChild;
+    if (root.textContent !== title) root.textContent = title;
+    root.title = '返回主对话 · ' + title;
+  }
+  document.title = (path ? path.split('/').pop() + ' · ' : '') + title + ' · Pie';
   updateActivity();
+  if (!path) updateContext(s);
   $('model').firstElementChild.textContent = modelName(s?.model) || '默认模型';
   $('thinking').textContent = effortLabel(s?.thinking);
   $('model').title = (s?.model || '选择模型') + ' · 思考强度 ' + effortLabel(s?.thinking);
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
-  const running = busy && !commands.isCommand() && !commands.inAgent();
+  const running = busy && !commands.isCommand() && !path;
   $('send').classList.toggle('stop', running);
   $('send').setAttribute('aria-label', running ? '停止' : '发送');
 
-  $('input').required = !busy && !staged().length;
+  $('input').required = !!path || (!busy && !staged().length);
   $('send').disabled =
     connecting ||
-    (!running && (s?.sending || s?.pendingInput || (!staged().length && !$('input').value.trim())));
+    (!path && (s?.sending || s?.pendingInput)) ||
+    (!running && !staged().length && !$('input').value.trim());
   for (const key of ['cwd', 'model'])
     $(key).disabled = busy || !!s?.sending || connecting || commands.inAgent();
   for (const key of ['new', 'search', 'tasks']) $(key).disabled = connecting;
@@ -1302,7 +1391,7 @@ function panel(label, anchor) {
   commands.hide();
   $('toast').hidden = true;
   p.className = '';
-  p.style.left = p.style.top = p.style.maxHeight = '';
+  p.style.left = p.style.top = p.style.maxHeight = p.style.width = '';
   p.classList.toggle('menu', !!anchor);
   p.setAttribute('aria-label', label);
   p.querySelector('h2').textContent = label;
@@ -1478,7 +1567,7 @@ async function chooseDirectory() {
   field.value = cwd;
   field.setAttribute('aria-label', '工作目录');
   field.onkeydown = action((e) => {
-    if (!e.isComposing && e.key === 'Enter' && field.value.trim()) {
+    if (!imeBusy(e) && e.key === 'Enter' && field.value.trim()) {
       $('panel').close();
       return pick(field.value.trim());
     }
@@ -1496,42 +1585,6 @@ async function change(s, method, data = {}) {
   await rpc(method, { session_id: s.session_id, ...data });
   await sync(s);
   $('panel').close();
-}
-async function tasks(all = true) {
-  const s = await active();
-  const result = await rpc('task/list', { session_id: s.session_id });
-  const rows = all ? result.tasks : result.tasks.filter((r) => r.state === 'running');
-  if (current !== s) return;
-  const box = panel('子任务');
-  box.dataset.all = String(!!all);
-  if (!rows.length) box.append(node('p', '当前会话暂无子任务'));
-  for (const r of rows) {
-    const target = r.full.startsWith(s.session_id + '/') ? '/' + r.full : r.id;
-    box.append(
-      button(r.id + ' · ' + r.state, () => {
-        $('panel').close();
-        return commands.tab(s, target);
-      }),
-      node('p', r.what),
-    );
-    if (['running', 'queued', 'idle'].includes(r.state)) {
-      for (const [method, label] of [
-        ['cancel', '打断'],
-        ['exit', '结束'],
-      ])
-        box.append(
-          button(label, async () => {
-            const res = await rpc('task/' + method, {
-              session_id: s.session_id,
-              ...(r.source === 'mem' ? { task_id: r.id } : { target }),
-            });
-            if (res.status !== 'success') warn(res.text);
-            await tasks(all);
-          }),
-        );
-    }
-  }
-  box.append(button('刷新', () => tasks(all)));
 }
 function endRename() {
   const field = $('rename');
@@ -1559,7 +1612,7 @@ function rename(id, label) {
   field.select();
   field.onblur = endRename;
   field.onkeydown = action(async (e) => {
-    if (e.isComposing) return;
+    if (imeBusy(e)) return;
     if (e.key === 'Escape') return endRename();
     if (e.key !== 'Enter' || !field.value.trim()) return;
     const title = field.value.trim();
@@ -1602,6 +1655,147 @@ p.onclick = (e) => {
     p.close();
 };
 
+const taskStates = {
+  running: '运行中',
+  queued: '排队中',
+  idle: '等待消息',
+  ended: '已结束',
+  done: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
+let refreshTaskSearch;
+function taskSearchOpen() {
+  return p.open && p.classList.contains('task-search');
+}
+function agentSearch(all = true) {
+  const s = current;
+  const anchor = commands.inAgent() ? $('breadcrumbs') : $('title');
+  const box = panel('查找子任务', anchor),
+    field = node('input'),
+    results = node('div', null, 'search-results');
+  p.classList.add('session-search', 'task-search');
+  field.type = 'search';
+  field.placeholder = all ? '查找子任务' : '查找运行中的子任务';
+  field.setAttribute('aria-label', field.placeholder);
+  const search = node('div', null, 'task-query');
+  search.append(icon('search'), field);
+  box.append(search, results);
+
+  let list = [],
+    selected,
+    request = 0;
+  function selectRow(row) {
+    if (row === selected) return;
+    selected?.classList.remove('selected');
+    selected = row;
+    selected?.classList.add('selected');
+  }
+  function render(reset = false) {
+    const query = field.value.trim().toLowerCase();
+    const previous = reset ? null : selected?.dataset.full;
+    const rows = document.createDocumentFragment();
+    let match;
+    for (const task of list) {
+      const state = taskStates[task.state] || task.state;
+      const what = (task.what || '').replace(/\s+/g, ' ').trim();
+      const fields = [task.full, task.id, state, task.state, what];
+      if (!fields.some((v) => v.toLowerCase().includes(query))) continue;
+      const target = task.full.startsWith(s.session_id + '/') ? '/' + task.full : task.id;
+      const row = node('div', null, 'task-row');
+      row.dataset.full = task.full;
+      row.dataset.state = task.state;
+      if (previous === task.full) match = row;
+      const open = button('', () => {
+        p.close();
+        if (compact.matches) fold(true);
+        return commands.tab(s, target);
+      });
+      open.className = 'task-open';
+      const text = node('span');
+      text.append(node('strong', task.id));
+      if (what) text.append(node('small', what));
+      open.append(text, node('small', state, 'task-state'));
+      open.title = task.full;
+      row.append(open);
+      row.onpointermove = () => selectRow(row);
+      row.addEventListener('focusin', () => selectRow(row));
+      if (['running', 'queued', 'idle'].includes(task.state)) {
+        const actions = node('div', null, 'task-actions');
+        for (const [method, label] of [
+          ['cancel', '打断'],
+          ['exit', '结束'],
+        ]) {
+          const control = button(label, async () => {
+            const res = await rpc('task/' + method, {
+              session_id: s.session_id,
+              ...(task.source === 'mem' ? { task_id: task.full.split('/').pop() } : { target }),
+            });
+            if (res.status !== 'success') throw new Error(res.text);
+            if (results.isConnected && p.open) await refresh();
+          });
+          control.setAttribute('aria-label', label + ' ' + task.id);
+          actions.append(control);
+        }
+        row.append(actions);
+      }
+      rows.append(row);
+    }
+    const first = rows.firstElementChild;
+    if (!first) {
+      const empty = all ? '当前会话暂无子任务' : '暂无运行中的子任务';
+      rows.append(node('small', query ? '没有匹配的子任务' : empty, 'caption'));
+    }
+    results.replaceChildren(rows);
+    selectRow(match || first);
+    if (reset) results.scrollTop = 0;
+  }
+  const refresh = action(async () => {
+    const version = ++request;
+    const data = s ? await rpc('task/list', { session_id: s.session_id }) : { tasks: [] };
+    if (version !== request || current !== s || !p.open || !results.isConnected) return;
+    list = data.tasks.filter((task) => all || task.state === 'running');
+    list.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running'));
+    render();
+  });
+  refreshTaskSearch = refresh;
+  p.addEventListener(
+    'close',
+    () => {
+      if (!p.open && refreshTaskSearch === refresh) refreshTaskSearch = null;
+    },
+    { once: true },
+  );
+  field.oninput = () => render(true);
+  field.onkeydown = (e) => {
+    if (imeBusy(e)) return;
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!selected) return;
+      const next =
+        e.key === 'ArrowDown'
+          ? selected.nextElementSibling || results.firstElementChild
+          : selected.previousElementSibling || results.lastElementChild;
+      selectRow(next);
+      next.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      selected?.querySelector('.task-open').click();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      p.close();
+    }
+  };
+  const composer = $('composer').getBoundingClientRect(),
+    top = anchor.getBoundingClientRect().bottom + 8;
+  p.style.width = composer.width + 'px';
+  p.style.left = composer.left + 'px';
+  p.style.top = top + 'px';
+  p.style.maxHeight = Math.min(innerHeight * 0.8, innerHeight - top - 16) + 'px';
+  p.style.transformOrigin = 'top center';
+  field.focus({ preventScroll: true });
+  return refresh();
+}
 $('search').onclick = () => {
   const anchor = $('search'),
     box = panel('搜索会话', anchor),
@@ -1633,7 +1827,7 @@ $('search').onclick = () => {
     results.scrollTop = 0;
   };
   field.onkeydown = (e) => {
-    if (e.isComposing) return;
+    if (imeBusy(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       results.querySelector('button')?.click();
@@ -1647,10 +1841,14 @@ $('search').onclick = () => {
   placeMenu(anchor);
   field.focus({ preventScroll: true });
 };
-$('tasks').onclick = action(() => tasks());
+$('tasks').onclick = () => agentSearch();
+$('title').onclick = action((e) => {
+  if (!e.detail || e.pointerType === 'touch') return agentSearch();
+  if (e.detail === 1) selectionTimer = setTimeout(() => agentSearch().catch(warn), 240);
+});
 $('title').ondblclick = () => rename(current?.session_id, $('title'));
 $('title').onkeydown = (e) => {
-  if (e.key === 'Enter' || e.key === 'F2') rename(current?.session_id, $('title'));
+  if (e.key === 'F2') rename(current?.session_id, $('title'));
 };
 $('add').onclick = () =>
   menu($('add'), [
@@ -1716,6 +1914,39 @@ $('sessions').onscroll = () => {
   clearTimeout(sideScroll);
   sideScroll = setTimeout(() => sideThumb.classList.remove('visible'), 700);
 };
+// 侧栏宽度：拖右边界调整，结果记住；窄窗口的浮层侧栏不出拖拽条。
+const SIDE_WIDTH = { min: 190, max: 460, gap: 320, fallback: 245 };
+let sideWidth = Number(localStorage.getItem('sidebar-width')) || SIDE_WIDTH.fallback;
+function applySideWidth(width, save = false) {
+  // 窄窗口的侧栏是浮层，不用给主区留位置。
+  const room = innerWidth <= 740 ? innerWidth - 40 : innerWidth - SIDE_WIDTH.gap;
+  const limit = Math.max(SIDE_WIDTH.min, Math.min(SIDE_WIDTH.max, room));
+  const clamped = Math.round(Math.min(limit, Math.max(SIDE_WIDTH.min, width)));
+  document.body.style.setProperty('--side-width', clamped + 'px');
+  if (save) localStorage.setItem('sidebar-width', (sideWidth = clamped));
+  updateSideThumb();
+  return clamped;
+}
+applySideWidth(sideWidth);
+const resizer = $('resizer');
+resizer.onpointerdown = (event) => {
+  if (event.button !== 0 || !event.isPrimary) return;
+  event.preventDefault();
+  resizer.setPointerCapture(event.pointerId);
+  document.body.classList.add('resizing');
+  const startX = event.clientX;
+  const start = $('history').getBoundingClientRect().width;
+  let width = applySideWidth(start);
+  resizer.onpointermove = (move) => {
+    if (move.pointerId === event.pointerId)
+      width = applySideWidth(start + move.clientX - startX);
+  };
+  resizer.onlostpointercapture = () => {
+    resizer.onpointermove = resizer.onlostpointercapture = null;
+    document.body.classList.remove('resizing');
+    applySideWidth(width, true);
+  };
+};
 $('bottom').onclick = () => {
   const scroll = $('scroll');
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
@@ -1747,16 +1978,22 @@ $('input').oninput = (event) => {
 window.addEventListener('resize', () => {
   resizeInput();
   updateBottom();
-  updateSideThumb();
+  applySideWidth(sideWidth);
   if (p.classList.contains('menu')) p.close();
 });
+// 输入法合成期间不响应快捷键。Safari 与部分 IME 先发 compositionend 再发提交键的 keydown
+// （那时 isComposing 已经是 false），所以还要看“刚刚结束合成”。
+let composedAt = 0;
+document.addEventListener('compositionstart', () => (composedAt = Infinity));
+document.addEventListener('compositionend', () => (composedAt = Date.now()));
+const imeBusy = (e) => e.isComposing || e.keyCode === 229 || Date.now() - composedAt < 50;
 $('composer').onsubmit = (e) => {
   e.preventDefault();
   if (commands.isCommand() || commands.inAgent()) action(commands.run)();
   else action(submit)();
 };
 $('input').onkeydown = (e) => {
-  if (e.isComposing || commands.key(e)) return;
+  if (imeBusy(e) || commands.key(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     if (!current?.turn_id || commands.isCommand() || commands.inAgent())
@@ -1768,12 +2005,14 @@ document.onkeydown = (e) => {
   if (
     p.open &&
     e.target.type !== 'range' &&
-    !e.isComposing &&
+    !imeBusy(e) &&
     p.classList.contains('menu') &&
     ['ArrowDown', 'ArrowUp'].includes(e.key)
   ) {
     e.preventDefault();
-    const buttons = Array.from($('details').querySelectorAll('button:enabled'));
+    const buttons = Array.from(
+      $('details').querySelectorAll(taskSearchOpen() ? '.task-open' : 'button:enabled'),
+    );
     if (!buttons.length) return;
     const active = buttons.indexOf(document.activeElement);
     const step = e.key === 'ArrowDown' ? 1 : -1;
@@ -1781,7 +2020,7 @@ document.onkeydown = (e) => {
     buttons[(start + step + buttons.length) % buttons.length].focus();
     return;
   }
-  if (e.isComposing || document.querySelector('dialog[open]')) return;
+  if (imeBusy(e) || document.querySelector('dialog[open]')) return;
   if (e.key === 'Escape' && commands.back()) return;
   if (e.key === 'Escape' && compact.matches && !document.body.classList.contains('fold'))
     return fold(true);

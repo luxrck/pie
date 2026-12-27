@@ -4,12 +4,14 @@ Pie 是用 Rust 实现的编程助手，源自 [pi](https://github.com/earendil-
 
 ## 快速开始
 
-在仓库根目录安装 CLI，生成全局配置。
+在仓库根目录运行 `make install`，将 `pie` 和 `pie-desktop` 安装到 `~/.cargo/bin/`。桌面端需要 Tauri 2 构建环境。
 
 ```sh
-cargo install --path . --features web
+make install
 pie setup --global
 ```
+
+只安装命令行和 Web 端可用 `cargo install --path . --features web`。
 
 默认使用 DeepSeek。在 `~/.pie/config.toml` 中填写 `api_key`，或设置环境变量 `OPENAI_API_KEY`。接入其他兼容服务时，修改 `base_url` 和 `model`。
 
@@ -24,7 +26,6 @@ pie --help                  # 查看全部选项
 ## 桌面与浏览器
 
 ```sh
-cargo install --path desktop    # 可选，需 Tauri 2 构建环境
 pie desktop                     # 等同于 pie-desktop
 pie server 0                    # 用浏览器打开终端打印的链接
 pie server 8080                 # 固定本机端口

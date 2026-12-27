@@ -11,7 +11,9 @@ const commands = (() => {
     fileRequest;
   let agent,
     viewKey,
+    refreshAgent,
     timer,
+    navigation = 0,
     executing = false;
   const agentCommands = ['/tab', '/help', '/info', '/send', '/cancel', '/exit', '/task'];
   const input = () => $('input'),
@@ -179,24 +181,20 @@ const commands = (() => {
     }
     el.append(node('small', '@ 补全文件路径 · Tab 补全 · Esc 返回或停止回合'));
   }
-  function back() {
-    if ($('trace').hidden) return false;
+  function reset() {
+    navigation++;
     clearTimeout(timer);
-    agent = viewKey = undefined;
+    agent = viewKey = refreshAgent = fileRequest = undefined;
     $('trace').hidden = true;
     $('scroll').hidden = false;
-    input().placeholder = '给 Pie 发消息';
-    controls();
-    updateBottom();
-    return true;
+    hide();
   }
-  function showTrace(title) {
-    $('trace').hidden = false;
-    $('scroll').hidden = true;
-    $('trace').querySelector('strong').textContent = title;
-    input().placeholder = agent ? '给 ' + title + ' 递话' : '给 Pie 发消息';
-    controls();
-    updateBottom();
+  function back() {
+    if (!agent && !viewKey) return false;
+    saveConversation();
+    reset();
+    showConversation(current);
+    return true;
   }
   function renderTab() {
     if (!viewKey) return;
@@ -205,13 +203,14 @@ const commands = (() => {
     $('trajectory').replaceChildren(node('pre', (tab.lines || []).map((l) => l.text).join('\n')));
   }
   async function tab(s, target) {
+    const request = ++navigation;
     if (target === 'main') {
       back();
       return;
     }
     if (!target) {
       const { agents } = await rpc('task/info', params(s));
-      if (s !== current) return;
+      if (s !== current || request !== navigation) return;
       const box = panel('切换视图');
       for (const [id, label] of [
         ...agents.map((a) => (a.id === 'main' ? ['main', '主对话'] : ['/' + a.full, a.id])),
@@ -227,52 +226,43 @@ const commands = (() => {
     }
     if (Object.hasOwn(s.tabs, target)) {
       back();
+      saveConversation();
       viewKey = target;
-      showTrace(s.tabs[target].label || target);
+      $('trace').hidden = false;
+      $('scroll').hidden = true;
+      $('trace').querySelector('strong').textContent = s.tabs[target].label || target;
       renderTab();
+      updateBottom();
       return;
     }
     const data = await rpc('task/history', { ...params(s), target });
-    if (current !== s) return;
-    back();
+    if (current !== s || request !== navigation) return;
+    saveConversation();
+    reset();
     agent = data.full;
-    showTrace(agent.split('/').slice(1).join('/'));
-    const log = $('trajectory');
-    let previous;
-    async function update(result) {
-      if (current !== s || agent !== data.full) return;
-      const messages = result.messages;
-      if (messages) {
-        const follow = !previous || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-        previous = result.version;
-        log.replaceChildren();
-        for (const m of messages) {
-          const row = node('article');
-          row.append(
-            node('strong', { user: '你', assistant: '助手', tool: '工具' }[m.role] || m.role),
-            prose(m.text || JSON.stringify(m.tool_calls || [])),
-          );
-          log.append(row);
-        }
-        if (!messages.length) log.textContent = '暂无消息';
-        if (follow) log.scrollTop = log.scrollHeight;
+    showConversation(data);
+    // 每次打开都有独立的轮询周期。即使离开又回到同一路径，也丢弃旧请求。
+    let version = data.version,
+      sequence = 0;
+    const refresh = action(async (resumed = false) => {
+      if (refreshAgent !== refresh) return;
+      const serial = ++sequence;
+      clearTimeout(timer);
+      const result = await rpc('task/history', {
+        session_id: s.session_id,
+        target: '/' + data.full,
+        version,
+      });
+      if (refreshAgent !== refresh || serial !== sequence) return;
+      if (result.messages) {
+        version = result.version;
+        renderMessages(result);
       }
-      if (result.alive)
-        timer = setTimeout(
-          action(async () => {
-            if (current === s && agent === data.full)
-              await update(
-                await rpc('task/history', {
-                  session_id: s.session_id,
-                  target: '/' + agent,
-                  version: previous,
-                }),
-              );
-          }),
-          1500,
-        );
-    }
-    await update(data);
+      // inbox/send 可能先于子进程获取运行锁返回，重启后至少再检查一次。
+      if (result.alive || resumed) timer = setTimeout(refresh, 1500);
+    });
+    refreshAgent = refresh;
+    if (data.alive) timer = setTimeout(refresh, 1500);
   }
   async function execute(name, arg, s) {
     const key = params(s);
@@ -325,7 +315,7 @@ const commands = (() => {
       case '/save':
         return sessionAction(s, 'session/save');
       case '/task': {
-        if (!arg || arg === 'all') return tasks(!!arg);
+        if (!arg || arg === 'all') return agentSearch(!!arg);
         const result = await rpc('task/create', { ...key, arguments: arg });
         warn(
           (result.unrecognized_option
@@ -378,20 +368,21 @@ const commands = (() => {
     warn(result.text);
   }
   async function deliver(s, target, text) {
+    const origin = refreshAgent;
     const result = await rpc('inbox/send', { ...params(s), target, input: text });
     warn(result.resumed ? '已重新启动子任务并发送消息' : '消息已送达');
-    if (result.resumed && current === s && agent) await tab(s, '/' + agent);
+    if (result.resumed && origin === refreshAgent) await origin?.(true);
   }
   async function run() {
     if (executing || connecting) return;
     executing = true;
     hide();
-    const text = input().value;
+    const text = input().value,
+      origin = agent;
     let s = current;
     try {
       if (!isCommand()) {
-        if (staged().length) throw new Error('子任务递话只支持文本，请移除附件或返回主对话');
-        await deliver(s, '/' + agent, text);
+        if (text.trim()) await deliver(s, '/' + agent, text);
       } else {
         const name = text.trim().split(/\s/)[0],
           arg = text.trim().slice(name.length).trim();
@@ -415,11 +406,12 @@ const commands = (() => {
           await execute(name, arg, s);
         }
       }
-      if (s === current && input().value === text) {
+      const key = origin || s?.session_id;
+      if (s === current && origin === agent && input().value === text) {
         input().value = '';
         resizeInput();
         controls();
-      } else if (drafts.get(s?.session_id) === text) drafts.delete(s?.session_id);
+      } else if (drafts.get(key) === text) drafts.delete(key);
     } finally {
       executing = false;
     }
@@ -436,11 +428,9 @@ const commands = (() => {
     renderTab,
     isCommand,
     inAgent: () => !!agent,
+    agentPath: () => agent,
+    status: (s) => execute('/status', '', s),
     invalidateFiles: () => (fileRequest = null),
-    reset() {
-      hide();
-      back();
-      fileRequest = null;
-    },
+    reset,
   };
 })();
