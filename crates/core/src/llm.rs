@@ -237,11 +237,6 @@ pub struct Message {
     /// 不进 API（`to_api` 的 tool 分支只取 `content`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
-    /// 旧会话里的布尔字段（**只读兼容**：`true` → `Failed`、`false` → `Success`）。
-    ///
-    /// 新数据只写 `status`；这个字段靠 [`Message::effective_status`] 归一。
-    #[serde(default, rename = "failed", skip_serializing)]
-    pub legacy_failed: Option<bool>,
     /// 这条 assistant 回复前「思考」了多久（毫秒）：**只进会话文件、不进 API**（`to_api` 不带上它）。
     ///
     /// 实时视图里它是 TUI 现算的一行 `• Thought for 3.4s`；不落盘的话，退出再 `pie -r`
@@ -257,7 +252,7 @@ pub struct Message {
     /// 产生这条回复的**思考深度**：同上，只进会话文件。`None` = 这次请求没开思考。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// 界面要不要画这条消息（`custom_message` 的 `display = false`）：**只影响渲染**，
+    /// 界面要不要画这条消息（`message/context` 的 `display = false`）：**只影响渲染**，
     /// 模型照样看得到（`to_api` 不看它）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
@@ -298,10 +293,17 @@ pub struct InputAttachment {
 }
 
 impl Message {
+    pub fn visible(&self) -> bool {
+        !self.hidden
+            && self.role != "system"
+            && (!self.synthetic
+                || self
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.session.starts_with("context:")))
+    }
     pub fn starts_turn(&self) -> bool {
-        self.role == "user"
-            && !self.synthetic
-            && self.follow_up != Some(crate::config::FollowUpMode::Steer)
+        self.role == "user" && !self.synthetic
     }
 
     /// 「半条回复」：assistant 既没正文也没 `tool_calls`（只有思考内容不算答案）。
@@ -316,19 +318,6 @@ impl Message {
             && self.content_text().trim().is_empty()
     }
 
-    /// 有效的结局：新字段优先；旧会话只有布尔 `failed`；都没有 → `None`
-    /// （由回放层退回文本嗅探，见 `tui::pane::tool_status`）。
-    pub fn effective_status(&self) -> Option<Status> {
-        self.status.or(self.legacy_failed.map(|failed| {
-            if failed {
-                Status::Failed
-            } else {
-                Status::Success
-            }
-        }))
-    }
-
-    /// 一条 system 消息（不带分节：`chat(messages)` 的整份照抄走这条）。
     pub fn system(text: impl Into<String>) -> Self {
         Self {
             role: "system".into(),
@@ -560,8 +549,8 @@ impl Usage {
 /// 会话级用量：token 字段是**最近一次** API 上报的值（**不累计求和**——
 /// 上下文是累积的，最近一次的 `prompt_tokens` 就是当前上下文大小），只有 `calls` 累加。
 ///
-/// 字段名即 `usage` 条目（以及老会话 `meta.json` 的 `usage` / 早期 `custom{usage}`）的形状。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// 字段直接落在 session/usage。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageTracker {
     pub prompt_tokens: Option<i64>,

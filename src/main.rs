@@ -1380,13 +1380,13 @@ fn open_session(
             }),
         }
     }
-    // `-s` 的解析（CLI 的规则，文档见 `docs/session-storage.md`）：
-    //   `<……>/messages.jsonl` → 取父目录（方便从目录里点文件）
+    // `-s` 的解析（CLI 的规则，文档见 `docs/session-state.md`）：
+    //   `<……>/session.jsonl` → 取父目录（方便从目录里点文件）
     //   已存在的路径 / 绝对路径 / 带分隔符 → 原样
     //   其他（纯名字） → `<数据根>/sessions/<名字>`
     let dir = raw.map(|raw| {
         let p = std::path::Path::new(raw);
-        if p.file_name().is_some_and(|n| n == "messages.jsonl") {
+        if p.file_name().is_some_and(|n| n == pie::entry::FILE) {
             return p
                 .parent()
                 .map(std::path::Path::to_path_buf)

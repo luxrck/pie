@@ -1,25 +1,6 @@
-//! 会话文件（`format: 3`）：**append-only 的 entry 流 + 树**。
-//!
-//! 一个会话 = `<会话目录>/session.jsonl`：**第 1 行是 header，之后每行一条 entry**，
-//! 每条都带 `id` / `parent_id` / `timestamp` —— 于是历史是一棵（今天仍是单链的）树，
-//! 而"当前视图"是**投影**出来的：从 leaf 回溯取 path，再按压缩记录算出进上下文的那一串消息。
-//!
-//! 为什么是这个形状（以及和 pi 的差别）：
-//!
-//!   - **只追加**：一条 entry 写下去就不再改。压缩不是改原消息，而是**追加一条覆盖记录**
-//!     （`kind: tool` 换一条的正文、`kind: turn|session` 把一段换成一条摘要）；
-//!     原消息永远在文件里 → 可审计、可重放、fork 点可稳定引用。
-//!   - **区间而不是保留点**：pi 用 `firstKeptEntryId`（"更早的全折进摘要"，只留最新一条）。
-//!     我们的三级压缩是**规则式、逐轮、就地替换、多条摘要并存**（见 `context.rs`），
-//!     天然是**区间**语义 → `range: [from, to]`。允许嵌套（`/clear` 必然跨过轮次摘要，
-//!     以最新者为准、连同被嵌套的 compaction entry 一起吞掉），**部分交叉报错**
-//!     （一定意味着写错了，静态忽略会让上下文静默错位）。
-//!   - **`model`/`effort` 不在每条 entry 上重复记**：每条 assistant 消息自带 `model` /
-//!     `effort` / `usage`；`llm_change` 只记"用户的选择变了"（一次会话 0~几次），
-//!     用来恢复"上一次选的模型"，也顺手补上"切了还没发请求就退出"那个窗口。
-//!
-//! entry 一共 7 种（含 header）：`session` / `message` / `llm_change` / `cwd_change` /
-//! `title` / `compaction` / `custom`。
+//! V4 会话日志。首行 session/header，后续记录通过 parent_id 组成只追加的树。
+//! 压缩记录保存最终正文和有效区间，重放不运行压缩器，也不依赖归档文件。
+//! history 保留被压缩的原文，project 按顺序替换上下文，二者都应用 message/drop。
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -28,10 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::llm::Message;
+use crate::llm::{Compaction, Content, InputAttachment, Message};
 
 /// 当前文件格式版本。
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 /// 文件名（与旧的 `messages.jsonl` 分开：旧 reader 不可能误读新格式）。
 pub const FILE: &str = "session.jsonl";
@@ -41,13 +22,13 @@ pub const FILE: &str = "session.jsonl";
 /// 第 1 行：这个会话是谁、从哪儿开始、从哪儿派生。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
-    /// 固定 `"session"`（与 entry 的 `type` 同一个判别位）。
-    #[serde(rename = "type", default = "session_tag")]
+    /// 固定 `"session/header"`（与 entry 的 `type` 同一个判别位）。
+    #[serde(rename = "type")]
     pub kind: String,
     pub format: u32,
     pub id: String,
     pub timestamp: String,
-    /// 初始工作目录（之后的 `/cd` 走 `cwd_change`）。
+    /// 初始工作目录（之后的 `/cd` 走 `session/cwd`）。
     pub cwd: String,
     /// 父会话（子会话才有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,7 +42,7 @@ pub struct Header {
 }
 
 fn session_tag() -> String {
-    "session".to_string()
+    "session/header".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,284 +104,305 @@ impl Base {
     }
 }
 
-/// 一行 entry。`type` 是判别位，其余字段平铺。
+/// 日志信封由 Journal 分配，正文的字段取决于 type。
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Entry {
-    /// 一条消息（**唯一进上下文的内容**）。
-    Message {
-        #[serde(flatten)]
-        base: Base,
-        message: Message,
-    },
-    /// 用户换了模型 / 思考深度（值真的变了才写；两个字段都带**当前值**）。
-    LlmChange {
-        #[serde(flatten)]
-        base: Base,
+pub struct Entry {
+    #[serde(flatten)]
+    pub base: Base,
+    #[serde(flatten)]
+    pub data: EntryData,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RangeCompaction {
+    pub range: (String, String),
+    pub text: String,
+    pub path: PathBuf,
+    pub folded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum EntryData {
+    #[serde(rename = "session/model")]
+    Model {
         model: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
-    /// `/cd`。
-    CwdChange {
-        #[serde(flatten)]
-        base: Base,
-        cwd: String,
-    },
-    /// 会话展示名（自动生成 / 人工改名）。
+    #[serde(rename = "session/cwd")]
+    Cwd { cwd: String },
+    #[serde(rename = "session/title")]
     Title {
-        #[serde(flatten)]
-        base: Base,
         title: String,
-        /// `true` = 从首条用户消息摘的（不是人改的）。
         #[serde(default)]
         auto: bool,
     },
-    /// 压缩：工具级（点改写）/ 轮次·会话级（区间替换）/ 预留的剔除。
-    Compaction {
-        #[serde(flatten)]
-        base: Base,
-        #[serde(flatten)]
-        compaction: Compaction,
-    },
-    /// **system prompt 的快照**：分节（`sections`）或整份照抄（`verbatim`），last-wins。
-    ///
-    /// 两条来源：`chat(messages)` 里给的 `system`（`verbatim: true`，节只有一个 `preamble`），
-    /// 以及提示词变了之后的自动快照（`/cd`、`/clear`、`-r` 按配置重建时；`verbatim: false`）。
-    /// 每次只记**变了的那次**，重放时按 `name` 合并（与 pi 的 section patch 同义）。
-    ///
-    /// 老会话里是 `custom{custom_type:"system", data:{"text":…}}` 或 `{"type":"system","text":…}`
-    /// —— `entry::parse` 读时归一成 `verbatim: true` + 一个 `preamble` 节。
+    #[serde(rename = "session/system")]
     System {
-        #[serde(flatten)]
-        base: Base,
-        /// `true` = 整份照抄（`chat(messages)` 给的 system），别再往上叠任何节。
-        #[serde(default)]
         verbatim: bool,
-        /// 分节快照（顺序即渲染顺序）。
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sections: Vec<crate::config::Section>,
-        /// 老格式（2026-11-30 之前）只有一个 `text` —— 只读兼容，不再写。
-        #[serde(default, skip_serializing)]
-        text: Option<String>,
     },
-    /// 会话级用量：token 是**最近一次**上报值、`calls` 累计（last-wins；老会话是 `custom{usage}`）。
+    #[serde(rename = "session/usage")]
     Usage {
-        #[serde(flatten)]
-        base: Base,
         #[serde(flatten)]
         usage: crate::llm::UsageTracker,
     },
-    /// **扩展往上下文里注入的一条消息**（对齐 pi 的 `custom_message`）：投影成一条 **user** 消息，
-    /// 但 `synthetic = true`（不计轮数、不当标题），`source` 标成 `custom:<type>`（复盘看得出不是人说的）。
-    ///
-    /// 与 [`Entry::Custom`] 的区别：`custom` 是**状态**（不进上下文），这条**进上下文**。
-    /// `display = false` 表示"给模型看、但界面不画"（pi 同名字段）。
-    CustomMessage {
-        #[serde(flatten)]
-        base: Base,
-        /// 谁的（扩展 / 工具名）；投影后进 `Message.source`。
-        custom_type: String,
-        /// 正文（纯文本；多模态走 `custom` 状态或工具的附件通道）。
-        content: String,
-        /// 界面要不要画出来。
-        #[serde(default)]
+    #[serde(rename = "session/state")]
+    State { owner: String, data: Value },
+    #[serde(rename = "message/user")]
+    User {
+        content: Option<Content>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<InputAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::inbox::Source>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_up: Option<crate::config::FollowUpMode>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        synthetic: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
+    },
+    #[serde(rename = "message/assistant")]
+    Assistant {
+        content: Option<Content>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<Vec<crate::llm::ToolCall>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<crate::llm::Usage>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        synthetic: bool,
+    },
+    #[serde(rename = "message/tool")]
+    Tool {
+        call_id: String,
+        name: String,
+        content: Option<Content>,
+        status: Option<crate::tools::Status>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<InputAttachment>,
+        // 工具自己截断输出时，原文指针必须和结果在同一行提交。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spill: Option<PathBuf>,
+    },
+    #[serde(rename = "message/system")]
+    SystemMessage {
+        content: Option<Content>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<Vec<crate::config::Section>>,
+    },
+    #[serde(rename = "message/context")]
+    Context {
+        source: String,
+        text: String,
         display: bool,
     },
-    /// 工具 / 扩展的状态槽（`custom_type` 维度的 last-wins，不进上下文）。
-    ///
-    /// 今天只剩 `tool:<owner>`：owner 是**动态**的（插件 / 工具名），所以这条通道留着。
-    Custom {
-        #[serde(flatten)]
-        base: Base,
-        custom_type: String,
-        data: Value,
+    #[serde(rename = "message/drop")]
+    Drop { target: String },
+    #[serde(rename = "compaction/tool")]
+    ToolCompaction {
+        target: String,
+        text: String,
+        path: PathBuf,
+        tool: String,
     },
+    #[serde(rename = "compaction/turn")]
+    TurnCompaction(RangeCompaction),
+    #[serde(rename = "compaction/session")]
+    SessionCompaction(RangeCompaction),
 }
 
 impl Entry {
     pub fn base(&self) -> &Base {
-        match self {
-            Self::Message { base, .. }
-            | Self::LlmChange { base, .. }
-            | Self::CwdChange { base, .. }
-            | Self::Title { base, .. }
-            | Self::Compaction { base, .. }
-            | Self::System { base, .. }
-            | Self::Usage { base, .. }
-            | Self::Custom { base, .. }
-            | Self::CustomMessage { base, .. } => base,
-        }
+        &self.base
     }
-
     pub fn id(&self) -> &str {
-        &self.base().id
+        &self.base.id
     }
-
-    /// 这条 entry 进不进模型上下文（只有 `message` 进；压缩/状态都是"视图标注"）。
-    pub fn is_context_message(&self) -> bool {
-        matches!(self, Self::Message { .. } | Self::CustomMessage { .. })
-    }
-
-    /// 自检（写盘前 / 载入后都能跑）：`compaction` 的形态必须和 `kind` 对得上。
     pub fn validate(&self) -> Result<(), String> {
-        if let Self::Compaction { compaction, .. } = self {
-            compaction.validate()?;
+        if self.id().is_empty() {
+            return Err("entry 缺少 id".into());
+        }
+        match &self.data {
+            EntryData::ToolCompaction { target, .. } | EntryData::Drop { target }
+                if target.is_empty() =>
+            {
+                return Err("缺少目标 id".into());
+            }
+            EntryData::SessionCompaction(c) | EntryData::TurnCompaction(c)
+                if c.range.0.is_empty() || c.range.1.is_empty() || c.folded == 0 =>
+            {
+                return Err("压缩区间无效".into());
+            }
+            _ => {}
         }
         Ok(())
     }
 }
 
-/// 压缩的四种形态。**视图操作与记账已合并到这一条**（不再有单独的 `compaction_event` entry）：
-///
-/// - `tool`：**点**改写（`target` + `text`）+ 账本（`path` / `tool`）；
-/// - `turn`：**区间**替换（`range` + `text`）+ 账本（`path` / `folded` / `tokens_before`）；
-/// - `session`：**区间**替换（`range`）——不再存 `text`（摘要按当前 head/tail 从 `path` 指向的
-///   窗口块重建）+ 账本（`path` / `folded` / `tokens_before`）；
-/// - `drop`：**点**剔除（`target`）——让某条不进上下文。
-///
-/// 旧日志里的 `compaction_event` 在 [`parse`] 时归一到这里的账本形态（只有 `kind` + `path` /
-/// `tool` / `folded` / `tokens_before`，没有 `range` / `target` / `text`）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Compaction {
-    pub kind: CompactionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub range: Option<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    /// 被压掉的原文在哪儿（`context/` 或 `windows/`）：给程序、`history()` 展开 / 窗口摘要重建用。
-    /// （旧的 `details:{path}` 读时归一到这里。）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    /// 触发落盘的工具名（仅 `tool` 级）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool: Option<String>,
-    /// 折掉了原多少条消息（`turn` / `session`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folded: Option<usize>,
-    /// 压之前的水位（`prompt_tokens`；`turn` / `session`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens_before: Option<usize>,
-    /// 旧格式 `details: { path }` （只读，归一后不再写）。
-    #[serde(default, rename = "details", skip_serializing)]
-    pub legacy_details: Option<Detail>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionKind {
-    Tool,
-    Turn,
-    Session,
-    Drop,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Detail {
-    pub path: PathBuf,
-}
-
-impl Compaction {
-    pub fn validate(&self) -> Result<(), String> {
-        let has = |b: bool, what: &str| -> Result<(), String> {
-            if b {
-                Ok(())
-            } else {
-                Err(format!("compaction({:?}) 缺少 {what}", self.kind))
-            }
-        };
-        // 旧日志归一来的「账本形态」（来自 compaction_event）：只有 kind + path（+ tool/folded/tokens_before），
-        // 没有视图操作字段。
-        let ledger_only = self.target.is_none()
-            && self.range.is_none()
-            && self.text.is_none()
-            && self.path.is_some();
-        match self.kind {
-            CompactionKind::Tool => {
-                if !ledger_only {
-                    has(self.target.is_some(), "target")?;
-                    has(self.text.is_some(), "text")?;
-                }
-                has(self.range.is_none(), "不该有的 range（工具级是点改写）")?;
-            }
-            CompactionKind::Drop => {
-                has(self.target.is_some(), "target")?;
-                has(self.text.is_none(), "不该有的 text（剔除不需要新正文）")?;
-            }
-            CompactionKind::Turn | CompactionKind::Session => {
-                if !ledger_only {
-                    has(self.range.is_some(), "range")?;
-                    // session 级不再存 text（摘要从窗口块重建）；turn 仍需要
-                    if self.kind == CompactionKind::Turn {
-                        has(self.text.is_some(), "text")?;
-                    }
-                    has(
-                        self.target.is_none(),
-                        "不该有的 target（轮次/会话级是区间）",
-                    )?;
-                }
-            }
+impl EntryData {
+    pub(crate) fn from_message(m: Message) -> Self {
+        if m.synthetic
+            && m.role == "user"
+            && let Some(source) = m
+                .source
+                .as_ref()
+                .and_then(|s| s.session.strip_prefix("context:"))
+        {
+            return Self::Context {
+                source: source.into(),
+                text: m.content_text(),
+                display: !m.hidden,
+            };
         }
-        Ok(())
-    }
-
-    /// 点形态的 target（`tool` / `drop`）。
-    pub fn point(&self) -> Option<&str> {
-        match self.kind {
-            CompactionKind::Tool | CompactionKind::Drop => self.target.as_deref(),
-            _ => None,
+        match m.role.as_str() {
+            "user" => Self::User {
+                content: m.content,
+                attachments: m.attachments,
+                source: m.source,
+                input_id: m.input_id,
+                follow_up: m.follow_up,
+                synthetic: m.synthetic,
+                hidden: m.hidden,
+            },
+            "assistant" => Self::Assistant {
+                content: m.content,
+                tool_calls: m.tool_calls,
+                reasoning_content: m.reasoning_content,
+                thought_ms: m.thought_ms,
+                model: m.model,
+                effort: m.effort,
+                usage: m.usage,
+                synthetic: m.synthetic,
+            },
+            "tool" => Self::Tool {
+                call_id: m.tool_call_id.unwrap_or_default(),
+                name: m.tool_name.unwrap_or_default(),
+                content: m.content,
+                status: m.status,
+                attachments: m.attachments,
+                spill: m
+                    .compaction
+                    .as_ref()
+                    .and_then(Compaction::path)
+                    .map(PathBuf::from),
+            },
+            "system" => Self::SystemMessage {
+                content: m.content,
+                sections: m.sections,
+            },
+            other => panic!("未知消息角色 {other}"),
         }
     }
+    pub fn message(&self) -> Option<Message> {
+        let mut m = Message::default();
+        match self {
+            Self::User {
+                content,
+                attachments,
+                source,
+                input_id,
+                follow_up,
+                synthetic,
+                hidden,
+            } => {
+                m.role = "user".into();
+                m.content = content.clone();
+                m.attachments = attachments.clone();
+                m.source = source.clone();
+                m.input_id = input_id.clone();
+                m.follow_up = *follow_up;
+                m.synthetic = *synthetic;
+                m.hidden = *hidden;
+            }
+            Self::Assistant {
+                content,
+                tool_calls,
+                reasoning_content,
+                thought_ms,
+                model,
+                effort,
+                usage,
+                synthetic,
+            } => {
+                m.role = "assistant".into();
+                m.content = content.clone();
+                m.tool_calls = tool_calls.clone();
+                m.reasoning_content = reasoning_content.clone();
+                m.thought_ms = *thought_ms;
+                m.model = model.clone();
+                m.effort = effort.clone();
+                m.usage = usage.clone();
+                m.synthetic = *synthetic;
+            }
+            Self::Tool {
+                call_id,
+                name,
+                content,
+                status,
+                attachments,
+                spill,
+            } => {
+                m.role = "tool".into();
+                m.tool_call_id = Some(call_id.clone());
+                m.tool_name = Some(name.clone());
+                m.content = content.clone();
+                m.status = *status;
+                m.attachments = attachments.clone();
+                m.compaction = spill.as_deref().map(Compaction::tool);
+            }
+            Self::SystemMessage { content, sections } => {
+                m.role = "system".into();
+                m.content = content.clone();
+                m.sections = sections.clone();
+            }
+            Self::Context {
+                source,
+                text,
+                display,
+            } => {
+                m = Message::user(text.clone());
+                m.synthetic = true;
+                m.hidden = !*display;
+                m.source = Some(crate::inbox::Source {
+                    session: format!("context:{source}"),
+                    name: None,
+                });
+            }
+            _ => return None,
+        }
+        Some(m)
+    }
 
-    /// 这条压缩对应的账本事件（`drop` / 没有 `path` 的返回 `None`）。
     pub fn event(&self) -> Option<crate::event::CompactEvent> {
-        let path = self.path.as_deref()?;
-        Some(match self.kind {
-            CompactionKind::Tool => crate::event::CompactEvent::Tool {
-                tool: self.tool.clone().unwrap_or_default(),
-                path: path.to_path_buf(),
-            },
-            CompactionKind::Turn => crate::event::CompactEvent::Turn {
-                path: path.to_path_buf(),
-                folded: self.folded,
-                tokens_before: self.tokens_before,
-            },
-            CompactionKind::Session => crate::event::CompactEvent::Session {
-                path: path.to_path_buf(),
-                folded: self.folded,
-                tokens_before: self.tokens_before,
-            },
-            CompactionKind::Drop => return None,
+        use crate::event::CompactEvent;
+        Some(match self {
+            Self::Tool {
+                spill: Some(path),
+                name,
+                ..
+            } => CompactEvent::tool(name, path),
+            Self::ToolCompaction { tool, path, .. } => CompactEvent::tool(tool, path),
+            Self::TurnCompaction(c) => CompactEvent::turn_at(&c.path, c.folded, c.tokens_before),
+            Self::SessionCompaction(c) => {
+                CompactEvent::session_at(&c.path, c.folded, c.tokens_before)
+            }
+            _ => return None,
         })
     }
-
-    /// 账本事件 → 账本形态的 `Compaction`（无视图操作字段）。
-    pub fn from_event(ev: &crate::event::CompactEvent) -> Self {
-        let kind = match ev {
-            crate::event::CompactEvent::Tool { .. } => CompactionKind::Tool,
-            crate::event::CompactEvent::Turn { .. } => CompactionKind::Turn,
-            crate::event::CompactEvent::Session { .. } => CompactionKind::Session,
-        };
-        Self {
-            kind,
-            target: None,
-            range: None,
-            text: None,
-            path: Some(ev.raw_path().to_path_buf()),
-            tool: match ev {
-                crate::event::CompactEvent::Tool { tool, .. } => Some(tool.clone()),
-                _ => None,
-            },
-            folded: ev.folded(),
-            tokens_before: ev.tokens_before(),
-            legacy_details: None,
-        }
-    }
 }
-
-// ---------------------------------------------------------------- 会话流水（读 / 写）
 
 /// **一整个会话文件**：header + 按写入顺序的 entries（`session.jsonl` 的内存形态）。
 ///
@@ -435,30 +437,21 @@ impl Journal {
     }
 
     /// 追加一条：`parent_id` / `id` 自动补齐（只按"最后一条"续链）。
-    pub fn push(&mut self, entry: Entry) -> Result<(), String> {
-        self.push_with_offset(entry, self.id_offset())
+    pub fn push(&mut self, data: EntryData) -> Result<(), String> {
+        self.push_with_offset(data, self.id_offset())
     }
 
     pub(crate) fn push_with_offset(
         &mut self,
-        mut entry: Entry,
+        data: EntryData,
         offset: usize,
     ) -> Result<(), String> {
+        let base = Base::new(
+            format!("e{}", self.entries.len() + offset + 1),
+            self.leaf().map(str::to_owned),
+        );
+        let entry = Entry { base, data };
         entry.validate()?;
-        let base = match &mut entry {
-            Entry::Message { base, .. }
-            | Entry::LlmChange { base, .. }
-            | Entry::CwdChange { base, .. }
-            | Entry::Title { base, .. }
-            | Entry::Compaction { base, .. }
-            | Entry::System { base, .. }
-            | Entry::Usage { base, .. }
-            | Entry::Custom { base, .. }
-            | Entry::CustomMessage { base, .. } => base,
-        };
-        base.id = format!("e{}", self.entries.len() + offset + 1);
-        base.parent_id = self.leaf().map(str::to_string);
-        base.timestamp = now();
         self.entries.push(entry);
         Ok(())
     }
@@ -474,7 +467,7 @@ pub fn read_header(path: &Path) -> Option<Header> {
     let mut line = String::new();
     std::io::BufReader::new(file).read_line(&mut line).ok()?;
     let header: Header = serde_json::from_str(line.trim()).ok()?;
-    (header.kind == "session").then_some(header)
+    (header.kind == "session/header" && header.format == FORMAT).then_some(header)
 }
 
 /// 只读快照。读者（包括 fork 子会话）不能修剪父日志。
@@ -534,15 +527,18 @@ fn parse_bytes(bytes: &[u8]) -> Result<(Journal, usize), String> {
             if header.is_none() {
                 let h: Header =
                     serde_json::from_str(line).map_err(|e| format!("header 解析失败: {e}"))?;
-                if h.kind != "session" {
+                if h.format != FORMAT {
+                    return Err(format!("不支持的会话格式 v{}，需要 v{FORMAT}", h.format));
+                }
+                if h.kind != "session/header" {
                     return Err(format!("第 1 行不是 header（type={}）", h.kind));
                 }
                 header = Some(h);
             } else {
-                match parse_entry_line(line) {
+                match serde_json::from_str::<Entry>(line) {
                     Ok(entry) => {
                         entry.validate()?;
-                        entries.push(upgrade_legacy_custom(entry));
+                        entries.push(entry);
                     }
                     Err(e) if tail && e.is_eof() => break,
                     Err(e) => return Err(format!("第 {} 行解析失败: {e}", n + 1)),
@@ -553,93 +549,6 @@ fn parse_bytes(bytes: &[u8]) -> Result<(Journal, usize), String> {
     }
     let header = header.ok_or_else(|| "空文件或不完整的 header".to_string())?;
     Ok((Journal { header, entries }, valid))
-}
-
-/// 解析一行 entry：先把旧格式归一（`compaction_event` 变体 → 账本形态的 `compaction`；
-/// `compaction.details.path` → `compaction.path`），再反序列化成 `Entry`。
-fn parse_entry_line(line: &str) -> Result<Entry, serde_json::Error> {
-    let mut v: Value = serde_json::from_str(line)?;
-    if let Some(obj) = v.as_object_mut() {
-        match obj.get("type").and_then(Value::as_str) {
-            Some("compaction_event") => {
-                let event = obj.remove("event").unwrap_or(Value::Null);
-                let ev = event.as_object().cloned().unwrap_or_default();
-                let kind = ev
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                obj.insert("type".into(), Value::String("compaction".into()));
-                obj.insert("kind".into(), Value::String(kind));
-                for (from, to) in [
-                    ("path", "path"),
-                    ("raw_path", "path"),
-                    ("tool", "tool"),
-                    ("folded", "folded"),
-                    ("tokens_before", "tokens_before"),
-                ] {
-                    if let Some(val) = ev.get(from).cloned()
-                        && !obj.contains_key(to)
-                    {
-                        obj.insert(to.into(), val);
-                    }
-                }
-            }
-            Some("compaction") => {
-                if !obj.contains_key("path") {
-                    if let Some(p) = obj.remove("details").and_then(|d| d.get("path").cloned()) {
-                        obj.insert("path".into(), p);
-                    }
-                } else {
-                    obj.remove("details");
-                }
-            }
-            _ => {}
-        }
-    }
-    serde_json::from_value::<Entry>(v)
-}
-
-/// 老会话（`format: 3` 早期）把 system / usage / compaction_event 也塞在 `custom` 里：
-/// 读的时候**就地归一**（文件不动、不重写，append-only）→ 下游只有一套处理。
-fn upgrade_legacy_custom(entry: Entry) -> Entry {
-    let upgraded = match &entry {
-        Entry::Custom {
-            base,
-            custom_type,
-            data,
-        } => match custom_type.as_str() {
-            "system" => {
-                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
-                Some(Entry::System {
-                    base: base.clone(),
-                    verbatim: true,
-                    sections: vec![crate::config::Section {
-                        name: crate::config::PREAMBLE.to_string(),
-                        text: text.to_string(),
-                    }],
-                    text: None,
-                })
-            }
-            "usage" => serde_json::from_value::<crate::llm::UsageTracker>(data.clone())
-                .ok()
-                .map(|usage| Entry::Usage {
-                    base: base.clone(),
-                    usage,
-                }),
-            "compaction_event" => {
-                serde_json::from_value::<crate::event::CompactEvent>(data.clone())
-                    .ok()
-                    .map(|event| Entry::Compaction {
-                        base: base.clone(),
-                        compaction: Compaction::from_event(&event),
-                    })
-            }
-            _ => None, // `tool:<owner>` 等扩展状态原样留着（owner 是动态的）
-        },
-        _ => None,
-    };
-    upgraded.unwrap_or(entry)
 }
 
 /// 直接操作日志的调用方也走相同的写入协议。Session 持有游标，无需逐条重读。
@@ -681,6 +590,9 @@ pub(crate) fn commit(
         out.push('\n');
         Ok(())
     }
+    if header.format != FORMAT || header.kind != "session/header" {
+        return Err(format!("需要 v{FORMAT} session/header"));
+    }
     let mut batch = String::new();
     match cursor {
         None => {
@@ -693,6 +605,7 @@ pub(crate) fn commit(
         Some(_) => {}
     }
     for entry in entries {
+        entry.validate()?;
         encode(&mut batch, entry)?;
     }
     let io_err = |e| format!("写入会话 {}: {e}", path.display());
@@ -776,15 +689,17 @@ fn escape_line_breaks(line: &str) -> String {
 pub struct Projection {
     /// 进上下文的消息（**就地**应用过压缩：区间换成摘要、点改写换正文）。
     pub messages: Vec<Message>,
-    /// 与 `messages` **一一对应**的 entry id（`None` = 压缩摘要条，没有自己的 entry）。
+    /// 全链上未删除的非合成用户输入数，窗口压缩不清零。
+    pub prompts: usize,
+    /// 与 `messages` **一一对应**的 entry id（`None` 仅用于跨会话继承，摘要使用压缩记录的 id）。
     ///
     /// 压缩要写成 `compaction{range:[from,to]}` 就得知道"这段视图对应日志里的哪两条"——
     /// 这个平行数组就是那个映射。
     pub ids: Vec<Option<String>>,
-    /// 当前模型 / 思考深度（`llm_change` > 最后一条 assistant > header/配置默认）。
+    /// 当前模型 / 思考深度（`session/model` > 最后一条 assistant > header/配置默认）。
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// 当前工作目录（最后一条 `cwd_change` > header.cwd）。
+    /// 当前工作目录（最后一条 `session/cwd` > header.cwd）。
     pub cwd: Option<String>,
     pub title: Option<String>,
 }
@@ -794,203 +709,93 @@ pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> 
     project_inner(log, leaf, true)
 }
 
-/// fork 取指定时点的原始消息。原始 entry 仍在链上，无需依赖后来创建的摘要或归档文件。
+/// 未压缩的消息序列。逻辑删除对历史和上下文都生效。
+pub fn history(log: &Journal, leaf: Option<&str>) -> Result<Vec<Message>, String> {
+    project_inner(log, leaf, false).map(|p| p.messages)
+}
 pub(crate) fn fork_history(log: &Journal, leaf: &str) -> Result<Vec<Message>, String> {
-    project_inner(log, Some(leaf), false).map(|projection| projection.messages)
+    history(log, Some(leaf))
 }
 
-/// 归档缺失时只取这一次 /clear 的原始消息，保留当时已经生效的逻辑删除。
-pub(crate) fn window_history(log: &Journal, block: &Path) -> Result<Option<Vec<Message>>, String> {
-    // 内容寻址，重复出现的路径可以共享首次恢复的结果。
-    let Some((leaf, (from, to))) = log.entries.iter().find_map(|entry| {
-        let Entry::Compaction { compaction, .. } = entry else {
-            return None;
-        };
-        if compaction.kind != CompactionKind::Session || compaction.path.as_deref() != Some(block) {
-            return None;
-        }
-        Some((entry.id(), compaction.range.as_ref()?))
-    }) else {
-        return Ok(None);
-    };
-    let raw = project_inner(log, Some(leaf), false)?;
-    let index = |id: &str| {
-        raw.ids
-            .iter()
-            .position(|v| v.as_deref() == Some(id))
-            .ok_or_else(|| format!("无法恢复窗口 {from}..{to}，找不到消息 {id}"))
-    };
-    let (start, end) = (index(from)?, index(to)?);
-    if start > end {
-        return Err(format!("窗口范围反向 {from}..{to}"));
-    }
-    Ok(Some(
-        raw.messages.into_iter().take(end + 1).skip(start).collect(),
-    ))
-}
-
+/// 在当前有效消息序列上按追加顺序执行。区间端点可以是较早的压缩结果。
 fn project_inner(log: &Journal, leaf: Option<&str>, compact: bool) -> Result<Projection, String> {
-    let path = walk(log, leaf)?;
-    let idx: HashMap<&str, usize> = path.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
-
-    // ① 收集生效的压缩：端点必须都在 path 上（否则整条忽略 —— 那是别的分支的）
-    let mut spans: Vec<(usize, usize, usize, &Compaction)> = Vec::new(); // (from, to, seq, 记录)
-    let mut points: HashMap<usize, (usize, &Compaction)> = HashMap::new(); // (seq, 记录)
-    for (seq, entry) in path.iter().enumerate() {
-        let Entry::Compaction { base, compaction } = entry else {
-            continue;
+    use EntryData::*;
+    let mut out = Projection {
+        cwd: Some(log.header.cwd.clone()),
+        ..Default::default()
+    };
+    for e in walk(log, leaf)? {
+        let position = |id: &str| {
+            out.ids
+                .iter()
+                .position(|v| v.as_deref() == Some(id))
+                .ok_or_else(|| format!("{} 引用不在当前上下文的 entry {id}", e.id()))
         };
-        // Drop 表示逻辑删除，完整历史也必须遵守。
-        if !compact && compaction.kind != CompactionKind::Drop {
-            continue;
-        }
-        if let Some(target) = compaction.point() {
-            let Some(&at) = idx.get(target) else { continue };
-            // 同一个 target 多条 → 最新那条说了算
-            if points.get(&at).is_none_or(|(prev, _)| *prev < seq) {
-                points.insert(at, (seq, compaction));
-            }
-            continue;
-        }
-        let Some((from, to)) = &compaction.range else {
-            continue;
-        };
-        let (Some(&a), Some(&b)) = (idx.get(from.as_str()), idx.get(to.as_str())) else {
-            // 端点在 path 外（rewind / 别的分支）→ 整条忽略，不能"部分生效"
-            crate::notice::warn(format!(
-                "compaction {} 的 range {from}..{to} 不在当前链上，已忽略",
-                base.id
-            ));
-            continue;
-        };
-        if a > b {
-            return Err(format!(
-                "compaction {} 的 range 反了（{from}..{to}）",
-                base.id
-            ));
-        }
-        spans.push((a, b, seq, compaction));
-    }
-    // 部分交叉 = 写错了（嵌套是正常：/clear 必然跨过轮次摘要）
-    for (i, (a1, b1, _, _)) in spans.iter().enumerate() {
-        for (a2, b2, _, _) in spans.iter().skip(i + 1) {
-            let overlap = a1.max(a2) <= b1.min(b2);
-            let nested = (a1 <= a2 && b2 <= b1) || (a2 <= a1 && b1 <= b2);
-            if overlap && !nested {
-                return Err(format!(
-                    "compaction 区间部分交叉（{a1}..{b1} 与 {a2}..{b2}）：只允许嵌套"
-                ));
-            }
-        }
-    }
-
-    // ② 投影
-    let mut out = Projection::default();
-    for (i, entry) in path.iter().enumerate() {
-        // 区间：取覆盖 i 的、seq 最大的那条
-        if let Some((a, _, _, comp)) = spans
-            .iter()
-            .filter(|(a, b, _, _)| *a <= i && i <= *b)
-            .max_by_key(|(_, _, seq, _)| *seq)
-        {
-            if i == *a {
-                // 摘要插在区间起点（`text` 是**给模型的正文**）。
-                // session 级不存 text（摘要按当前 head/tail 从窗口块重建）→ 这里只把区间折叠掉。
-                if let Some(text) = &comp.text {
-                    let mut msg = Message::assistant(text.clone());
-                    msg.synthetic = true; // 不构成轮次边界、不计轮数
-                    // 摘要要**带着指针**走：`history()` 靠它把原文展开回来（不然 reload 之后
-                    // 这一轮的过程——工具调用 / 工具结果——就只剩一行摘要了）
-                    msg.compaction = Some(match comp.kind {
-                        CompactionKind::Turn => crate::llm::Compaction::turn_at(
-                            comp.path.as_deref(),
-                            comp.folded,
-                            comp.tokens_before,
-                        ),
-                        CompactionKind::Session => crate::llm::Compaction::session_at(
-                            comp.path.as_deref().unwrap_or(Path::new("")),
-                            comp.folded,
-                            comp.tokens_before,
-                        ),
-                        CompactionKind::Tool | CompactionKind::Drop => {
-                            crate::llm::Compaction::turn_at(None, comp.folded, comp.tokens_before)
-                        }
-                    });
-                    out.messages.push(msg);
-                    out.ids.push(None); // 摘要条没有自己的 entry（它就是那条 compaction）
-                }
-            }
-            continue; // 区间里的其它 entry（含旧的 compaction 记录）一律不进上下文
-        }
-        match entry {
-            Entry::Message { message, .. } => {
-                let mut message = message.clone();
-                // 点改写（tool：换正文；drop：不进上下文）
-                if let Some((_, comp)) = points.get(&i) {
-                    match comp.kind {
-                        CompactionKind::Tool => {
-                            if let Some(path) = &comp.path {
-                                message.compaction = Some(crate::llm::Compaction::tool(path));
-                            }
-                            message.content = comp
-                                .text
-                                .clone()
-                                .map(crate::llm::Content::Text)
-                                .or(message.content);
-                        }
-                        CompactionKind::Drop => continue,
-                        _ => {}
-                    }
-                }
-                if let Some(m) = &message.model {
-                    out.model = Some(m.clone());
-                }
-                if message.effort.is_some() {
-                    out.effort = message.effort.clone();
-                }
-                let id = entry.id().to_string();
-                out.messages.push(message);
-                out.ids.push(Some(id));
-            }
-            Entry::LlmChange { model, effort, .. } => {
+        match &e.data {
+            Title { title, .. } => out.title = Some(title.clone()),
+            Cwd { cwd } => out.cwd = Some(cwd.clone()),
+            Model { model, effort } => {
                 out.model = Some(model.clone());
                 out.effort = effort.clone();
             }
-            Entry::CustomMessage {
-                custom_type,
-                content,
-                display,
-                ..
-            } => {
-                // 进上下文的一条 user 消息：`synthetic`（不计轮数、不当标题）+ `source` 标明出处；
-                // `display = false` → 界面不画（`hidden`），但模型照样看得到。
-                let mut msg = Message::user(content.clone());
-                msg.synthetic = true;
-                msg.hidden = !*display;
-                msg.source = Some(crate::inbox::Source {
-                    session: format!("custom:{custom_type}"),
-                    name: None,
-                });
-                let id = entry.id().to_string();
-                out.messages.push(msg);
-                out.ids.push(Some(id));
+            Drop { target } => {
+                let i = position(target)?;
+                if out.messages.remove(i).starts_turn() {
+                    out.prompts -= 1;
+                }
+                out.ids.remove(i);
             }
-            Entry::CwdChange { cwd, .. } => out.cwd = Some(cwd.clone()),
-            Entry::Title { title, .. } => out.title = Some(title.clone()),
-            // `custom`（工具/扩展状态）与 `system` / `usage` 都**不进上下文**：
-            // 它们是状态，由各自的消费者（`Session::replay_custom` / `cli`）直接读 entry 重放。
-            Entry::Custom { .. } | Entry::System { .. } | Entry::Usage { .. } => {}
-            Entry::Compaction { .. } => {} // 已被上面的区间/点逻辑消费；它自己不产消息
+            ToolCompaction {
+                target, text, path, ..
+            } if compact => {
+                let i = position(target)?;
+                let m = &mut out.messages[i];
+                if m.role != "tool" {
+                    return Err(format!("{target} 不是工具消息"));
+                }
+                m.content = Some(Content::Text(text.clone()));
+                m.compaction = Some(Compaction::tool(path));
+                out.ids[i] = Some(e.id().to_owned());
+            }
+            TurnCompaction(c) | SessionCompaction(c) if compact => {
+                let (start, end) = (position(&c.range.0)?, position(&c.range.1)?);
+                if start > end {
+                    return Err(format!("{} 压缩区间反向", e.id()));
+                }
+                let (mut m, meta) = match &e.data {
+                    TurnCompaction(_) => (
+                        Message::assistant(c.text.clone()),
+                        Compaction::turn_at(Some(&c.path), Some(c.folded), c.tokens_before),
+                    ),
+                    _ => (
+                        Message::system(c.text.clone()),
+                        Compaction::session_at(&c.path, Some(c.folded), c.tokens_before),
+                    ),
+                };
+                m.compaction = Some(meta);
+                out.messages.splice(start..=end, [m]);
+                out.ids.splice(start..=end, [Some(e.id().to_owned())]);
+            }
+            _ => {
+                if let Some(m) = e.data.message() {
+                    if m.starts_turn() {
+                        out.prompts += 1;
+                    }
+                    if m.model.is_some() {
+                        out.model = m.model.clone();
+                        out.effort = m.effort.clone();
+                    }
+                    out.messages.push(m);
+                    out.ids.push(Some(e.id().to_owned()));
+                }
+            }
         }
-    }
-    if out.cwd.is_none() {
-        out.cwd = Some(log.header.cwd.clone());
     }
     Ok(out)
 }
 
 /// 从 leaf 回溯出时间正序的 path。
-fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
+pub(crate) fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
     let by_id: HashMap<&str, &Entry> = log.entries.iter().map(|e| (e.id(), e)).collect();
     if by_id.len() != log.entries.len() {
         return Err("会话日志包含重复的 entry id".into());
@@ -1006,16 +811,16 @@ fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, Stri
         return Err(format!("leaf {leaf} 不在日志里"));
     }
     let mut out = Vec::new();
-    let mut cur = Some(leaf.to_string());
+    let mut cur = Some(leaf);
     while let Some(id) = cur {
         if out.len() >= by_id.len() {
             return Err(format!("会话日志的 parent_id 成环: {id}"));
         }
         let entry = by_id
-            .get(id.as_str())
+            .get(id)
             .ok_or_else(|| format!("parent_id 指向不存在的 entry: {id}"))?;
         out.push(*entry);
-        cur = entry.base().parent_id.clone();
+        cur = entry.base().parent_id.as_deref();
     }
     out.reverse();
     Ok(out)
@@ -1051,567 +856,191 @@ mod tests {
         Header::new("s1", "/tmp")
     }
 
-    fn msg(role: &str, text: &str) -> Entry {
-        Entry::Message {
-            base: Base::new("", None),
-            message: if role == "user" {
-                Message::user(text)
-            } else {
-                Message::assistant(text)
-            },
-        }
-    }
-
-    fn log_with(entries: Vec<Entry>) -> Journal {
+    fn log(items: Vec<EntryData>) -> Journal {
         let mut log = Journal {
             header: header(),
-            entries: Vec::new(),
+            entries: vec![],
         };
-        for e in entries {
-            log.push(e).expect("push");
+        for data in items {
+            log.push(data).unwrap();
         }
         log
     }
-
-    fn texts(p: &Projection) -> Vec<String> {
-        p.messages.iter().map(|m| m.content_text()).collect()
+    fn user(text: &str) -> EntryData {
+        EntryData::from_message(Message::user(text))
     }
-
-    /// 所有 entry 都能序列化 → 解析回来（信封印在顶层、`type` 是判别位）。
+    fn range(from: &str, to: &str, text: &str) -> RangeCompaction {
+        RangeCompaction {
+            range: (from.into(), to.into()),
+            text: text.into(),
+            path: "windows/missing".into(),
+            folded: 2,
+            tokens_before: Some(50),
+        }
+    }
+    fn encode(j: &Journal) -> String {
+        let mut text = serde_json::to_string(&j.header).unwrap();
+        for e in &j.entries {
+            text.push('\n');
+            text.push_str(&serde_json::to_string(e).unwrap());
+        }
+        text
+    }
     #[test]
     fn entry_round_trip() {
-        let mut log = Journal {
-            header: header(),
-            entries: Vec::new(),
-        };
-        log.push(msg("user", "你好")).unwrap();
-        log.push(Entry::LlmChange {
-            base: Base::new("", None),
-            model: "deepseek-flash".into(),
-            effort: Some("high".into()),
-        })
-        .unwrap();
-        log.push(Entry::CwdChange {
-            base: Base::new("", None),
-            cwd: "/tmp/x".into(),
-        })
-        .unwrap();
-        log.push(Entry::Title {
-            base: Base::new("", None),
-            title: "修代理".into(),
-            auto: true,
-        })
-        .unwrap();
-        log.push(Entry::Custom {
-            base: Base::new("", None),
-            custom_type: "tool:repl".into(),
-            data: serde_json::json!({"cells": 1}),
-        })
-        .unwrap();
-        log.push(Entry::System {
-            base: Base::new("", None),
-            verbatim: true,
-            sections: vec![crate::config::Section {
-                name: crate::config::PREAMBLE.to_string(),
-                text: "你是评审".into(),
-            }],
-            text: None,
-        })
-        .unwrap();
-        log.push(Entry::Usage {
-            base: Base::new("", None),
-            usage: crate::llm::UsageTracker {
-                calls: 3,
-                prompt_tokens: Some(10),
-                ..Default::default()
+        use EntryData::*;
+        let log = log(vec![
+            user("q"),
+            Title {
+                title: "saved".into(),
+                auto: false,
             },
-        })
-        .unwrap();
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Tool,
-                target: Some("e1".into()),
-                range: None,
-                text: Some("头…尾".into()),
-                path: Some("context/x.json".into()),
-                tool: Some("bash".into()),
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
+            Cwd {
+                cwd: "/tmp/dir".into(),
             },
-        })
-        .unwrap();
-
-        let mut text = serde_json::to_string(&log.header).unwrap();
-        text.push('\n');
-        for e in &log.entries {
-            text.push_str(&serde_json::to_string(e).unwrap());
-            text.push('\n');
-        }
-        let back = parse(&text).expect("parse");
-        assert_eq!(back.entries.len(), 8);
-        assert_eq!(back.header.id, "s1");
-        // 信封平铺：第一行 entry 的 JSON 里有 parent_id/type
-        let first = serde_json::to_value(&back.entries[1]).unwrap();
-        assert_eq!(first["type"], "llm_change");
-        assert_eq!(first["parent_id"], "e1");
-        assert_eq!(first["model"], "deepseek-flash");
-        // 新变体的形状：字段平铺在顶层（`usage` 不带 `usage` 这个键）
-        let usage = serde_json::to_value(&back.entries[6]).unwrap();
-        assert_eq!(usage["type"], "usage");
-        assert_eq!(usage["calls"], 3);
-        assert_eq!(usage["prompt_tokens"], 10);
-        // 压缩条目：视图操作（target/text）与账本（path/tool）合并在同一条
-        let comp = serde_json::to_value(&back.entries[7]).unwrap();
-        assert_eq!(comp["type"], "compaction");
-        assert_eq!(comp["kind"], "tool");
-        assert_eq!(comp["path"], "context/x.json");
-        assert_eq!(comp["tool"], "bash");
-        assert!(
-            !comp.to_string().contains("details"),
-            "details 字段已扁平化：{comp}"
-        );
+            Model {
+                model: "llm".into(),
+                effort: Some("high".into()),
+            },
+            System {
+                verbatim: false,
+                sections: vec![],
+            },
+            Usage {
+                usage: Default::default(),
+            },
+            State {
+                owner: "gh".into(),
+                data: serde_json::json!({"tools":{}}),
+            },
+            Context {
+                source: "ci".into(),
+                text: "passed".into(),
+                display: true,
+            },
+            EntryData::from_message(Message::assistant("a")),
+            EntryData::from_message(Message::tool_result("c", "read", "file")),
+            EntryData::from_message(Message::system("extra")),
+        ]);
+        let raw = encode(&log);
+        let back = parse(&raw).unwrap();
+        assert_eq!(encode(&back), raw);
+        assert!(raw.contains("message/context") && !raw.contains("\"role\""));
+        let p = project(&back, None).unwrap();
+        assert_eq!(p.title.as_deref(), Some("saved"));
+        assert_eq!(p.cwd.as_deref(), Some("/tmp/dir"));
+        assert_eq!(p.model.as_deref(), Some("llm"));
+        assert_eq!(p.messages.len(), 5);
+        assert!(p.messages[1].synthetic && !p.messages[1].hidden);
+        assert_eq!(p.messages[1].content_text(), "passed");
     }
-
-    /// 旧 `compaction_event` entry 在 parse 时归一到账本形态的 `compaction`。
     #[test]
-    fn legacy_compaction_event_entry_is_upgraded_on_read() {
-        let mut text = serde_json::to_string(&header()).unwrap();
-        text.push('\n');
-        text.push_str(r#"{"type":"compaction_event","id":"e1","timestamp":"t","event":{"kind":"session","ts":1,"path":"windows/window-x","hash":"h","summary":"旧摘要","folded":3}}"#);
-        text.push('\n');
-        let log = parse(&text).expect("parse");
-        match &log.entries[0] {
-            Entry::Compaction { compaction, .. } => {
-                assert_eq!(compaction.kind, CompactionKind::Session);
-                assert_eq!(
-                    compaction.path.as_deref(),
-                    Some(std::path::Path::new("windows/window-x"))
-                );
-                assert_eq!(compaction.folded, Some(3));
-                assert!(compaction.range.is_none() && compaction.text.is_none());
-            }
-            other => panic!("应归一成 compaction：{other:?}"),
-        }
-        // 旧 `compaction` 的 details.path 也归一到顶层 path
-        let mut text2 = serde_json::to_string(&header()).unwrap();
-        text2.push('\n');
-        text2.push_str(r#"{"type":"compaction","id":"e1","timestamp":"t","kind":"turn","range":["e1","e1"],"text":"x","details":{"path":"context/turn-y"}}"#);
-        text2.push('\n');
-        let log2 = parse(&text2).expect("parse details");
-        match &log2.entries[0] {
-            Entry::Compaction { compaction, .. } => {
-                assert_eq!(
-                    compaction.path.as_deref(),
-                    Some(std::path::Path::new("context/turn-y"))
-                );
-            }
-            other => panic!("期望 compaction：{other:?}"),
+    fn nested_folds_use_live_ids_and_preserve_state_and_originals() {
+        use EntryData::*;
+        let log = log(vec![
+            user("q"),
+            EntryData::from_message(Message::tool_result("call", "read", "raw")),
+            Title {
+                title: "keep".into(),
+                auto: false,
+            },
+            EntryData::from_message(Message::assistant("a")),
+            ToolCompaction {
+                target: "e2".into(),
+                text: "short".into(),
+                path: "context/x".into(),
+                tool: "read".into(),
+            },
+            TurnCompaction(range("e5", "e4", "turn")),
+            SessionCompaction(range("e1", "e6", "session")),
+            user("drop"),
+            Drop {
+                target: "e8".into(),
+            },
+        ]);
+        let log = parse(&encode(&log)).unwrap();
+        let tool = project(&log, Some("e5")).unwrap();
+        assert_eq!(tool.messages[1].content_text(), "short");
+        assert_eq!(tool.messages[1].tool_call_id.as_deref(), Some("call"));
+        let turn = project(&log, Some("e6")).unwrap();
+        assert_eq!(turn.messages[1].content_text(), "turn");
+        assert_eq!(turn.ids[1].as_deref(), Some("e6"));
+        let p = project(&log, None).unwrap();
+        assert_eq!(p.title.as_deref(), Some("keep"));
+        assert_eq!(p.ids, vec![Some("e7".into())]);
+        assert_eq!(p.messages[0].content_text(), "session");
+        assert_eq!(p.messages[0].role, "system");
+        assert_eq!(p.prompts, 1);
+        let raw = history(&log, None).unwrap();
+        assert_eq!(raw.len(), 3);
+        assert_eq!(raw[1].content_text(), "raw");
+    }
+    #[test]
+    fn invalid_ranges_and_stale_targets_fail() {
+        for (from, to) in [("e1", "e2"), ("e2", "e3"), ("e3", "unknown")] {
+            let j = log(vec![
+                user("1"),
+                user("2"),
+                EntryData::TurnCompaction(range("e1", "e1", "x")),
+                EntryData::SessionCompaction(range(from, to, "bad")),
+            ]);
+            assert!(project(&j, None).is_err());
         }
     }
-
-    /// 老会话把 system / usage / compaction_event 塞在 `custom` 里：**读时归一**成新变体
-    /// （文件不动、不重写；`tool:<owner>` 保持原样）。
     #[test]
-    fn legacy_custom_entries_are_upgraded_on_read() {
-        let mut text = serde_json::to_string(&header()).unwrap();
-        text.push('\n');
-        for line in [
-            r#"{"type":"custom","id":"e1","timestamp":"t","custom_type":"system","data":{"text":"你是评审"}}"#,
-            r#"{"type":"custom","id":"e2","parent_id":"e1","timestamp":"t","custom_type":"usage","data":{"calls":5,"prompt_tokens":9}}"#,
-            r#"{"type":"custom","id":"e3","parent_id":"e2","timestamp":"t","custom_type":"compaction_event","data":{"kind":"tool","ts":1,"tool":"bash","path":"context/a.txt","hash":"h"}}"#,
-            r#"{"type":"custom","id":"e4","parent_id":"e3","timestamp":"t","custom_type":"tool:repl","data":{"cells":2}}"#,
-        ] {
-            text.push_str(line);
-            text.push('\n');
-        }
-        let log = parse(&text).expect("parse");
-        // 老格式（只有 `text`）读进来归一成 `verbatim: true` + 一个 preamble 节
-        assert!(matches!(
-            &log.entries[0],
-            Entry::System { verbatim: true, sections, .. }
-                if sections.len() == 1 && sections[0].name == "preamble" && sections[0].text == "你是评审"
+    fn append_rejects_invalid_targets_and_leaves_the_log_unchanged() {
+        let path = std::env::temp_dir().join(format!(
+            "pie-invalid-{}-{}",
+            std::process::id(),
+            crate::session::timestamp()
         ));
-        assert!(
-            matches!(&log.entries[1], Entry::Usage { usage, .. } if usage.calls == 5 && usage.prompt_tokens == Some(9))
-        );
-        assert!(
-            matches!(&log.entries[2], Entry::Compaction { compaction, .. } if compaction.kind == CompactionKind::Tool)
-        );
-        assert!(
-            matches!(&log.entries[3], Entry::Custom { custom_type, .. } if custom_type == "tool:repl"),
-            "扩展状态原样留着"
-        );
-    }
-
-    /// 工具级：点改写（原文还在，只换正文）。
-    #[test]
-    fn projection_rewrites_one_message() {
-        let mut log = log_with(vec![
-            msg("user", "跑一下"),
-            msg("assistant", "好"),
-            msg("assistant", "很长"),
-        ]);
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Tool,
-                target: Some("e3".into()),
-                range: None,
-                text: Some("头…尾".into()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-        let p = project(&log, None).unwrap();
-        assert_eq!(texts(&p), vec!["跑一下", "好", "头…尾"]);
-    }
-
-    /// 轮次级：区间换一条摘要，插在**区间起点**（不是挪到最前）。
-    #[test]
-    fn projection_folds_a_range_in_place() {
-        let mut log = log_with(vec![
-            msg("user", "t1"),
-            msg("assistant", "a1"),
-            msg("user", "t2"),
-            msg("assistant", "a2"),
-        ]);
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Turn,
-                target: None,
-                // 只折 a1（e2）；user 保留在区间外 —— 与 `compact_turns` 的形态一致
-                range: Some(("e2".into(), "e2".into())),
-                text: Some("(a1 的摘要)".into()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-        let p = project(&log, None).unwrap();
-        assert_eq!(texts(&p), vec!["t1", "(a1 的摘要)", "t2", "a2"]);
-    }
-
-    /// 嵌套：会话级吞掉轮次级（连它的 compaction entry 一起）。
-    #[test]
-    fn projection_lets_a_nested_session_fold_swallow_turn_folds() {
-        let mut log = log_with(vec![
-            msg("user", "t1"),
-            msg("assistant", "a1"),
-            msg("user", "t2"),
-            msg("assistant", "a2"),
-            msg("user", "t3"),
-            msg("assistant", "a3"),
-        ]);
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Turn,
-                target: None,
-                range: Some(("e2".into(), "e3".into())),
-                text: Some("(a1)".into()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Session,
-                target: None,
-                range: Some(("e1".into(), "e5".into())),
-                text: Some("[窗口]".into()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-        let p = project(&log, None).unwrap();
-        assert_eq!(
-            texts(&p),
-            vec!["[窗口]", "a3"],
-            "旧轮次摘要应当被窗口摘要吞掉"
-        );
-    }
-
-    /// 部分交叉 → 报错（嵌套才允许）。
-    #[test]
-    fn partial_overlap_is_an_error() {
-        let mut log = log_with(vec![
-            msg("user", "1"),
-            msg("assistant", "2"),
-            msg("user", "3"),
-            msg("assistant", "4"),
-        ]);
-        for (from, to) in [("e1", "e3"), ("e2", "e4")] {
-            log.push(Entry::Compaction {
-                base: Base::new("", None),
-                compaction: Compaction {
-                    kind: CompactionKind::Turn,
-                    target: None,
-                    range: Some((from.into(), to.into())),
-                    text: Some("x".into()),
-                    path: None,
-                    tool: None,
-                    folded: None,
-                    tokens_before: None,
-                    legacy_details: None,
-                },
-            })
-            .unwrap();
-        }
-        assert!(project(&log, None).unwrap_err().contains("部分交叉"));
-    }
-
-    /// 半截行（崩溃残留）→ 丢掉最后一行，前面照读。
-    #[test]
-    fn truncated_last_line_is_ignored() {
-        let mut log = log_with(vec![msg("user", "hi")]);
-        log.push(msg("assistant", "ok")).unwrap();
-        let mut text = serde_json::to_string(&log.header).unwrap();
-        text.push('\n');
-        for e in &log.entries {
-            text.push_str(&serde_json::to_string(e).unwrap());
-            text.push('\n');
-        }
-        text.push_str("{\"type\":\"message\",\"id\":\"e9\",\"paren"); // 半截
-        let back = parse(&text).expect("半截行应当被忽略");
-        assert_eq!(back.entries.len(), 2);
-    }
-
-    /// last-wins：`llm_change` / `cwd_change` / `title` / `custom`。
-    #[test]
-    fn later_entries_win_for_state_entries() {
-        let mut log = log_with(vec![msg("user", "hi")]);
-        for (model, effort) in [("m1", Some("low")), ("m2", Some("high"))] {
-            log.push(Entry::LlmChange {
-                base: Base::new("", None),
-                model: model.into(),
-                effort: effort.map(str::to_string),
-            })
-            .unwrap();
-        }
-        log.push(Entry::CwdChange {
-            base: Base::new("", None),
-            cwd: "/a".into(),
-        })
-        .unwrap();
-        log.push(Entry::CwdChange {
-            base: Base::new("", None),
-            cwd: "/b".into(),
-        })
-        .unwrap();
-        for (t, auto) in [("自动名", true), ("改过的名", false)] {
-            log.push(Entry::Title {
-                base: Base::new("", None),
-                title: t.into(),
-                auto,
-            })
-            .unwrap();
-        }
-        // 状态条目（`system` / `usage` / `compaction_event` / `custom`）都**不进上下文**：
-        // 消息条数只由 `message` 决定
-        log.push(Entry::System {
-            base: Base::new("", None),
-            verbatim: true,
-            sections: vec![crate::config::Section {
-                name: crate::config::PREAMBLE.to_string(),
-                text: "你是评审".into(),
-            }],
-            text: None,
-        })
-        .unwrap();
-        log.push(Entry::Usage {
-            base: Base::new("", None),
-            usage: crate::llm::UsageTracker {
-                calls: 7,
-                ..Default::default()
-            },
-        })
-        .unwrap();
-        log.push(Entry::Custom {
-            base: Base::new("", None),
-            custom_type: "tool:repl".into(),
-            data: serde_json::json!({"tools": {"repl": {"v": 2}}}),
-        })
-        .unwrap();
-
-        let p = project(&log, None).unwrap();
-        assert_eq!(p.model.as_deref(), Some("m2"));
-        assert_eq!(p.effort.as_deref(), Some("high"));
-        assert_eq!(p.cwd.as_deref(), Some("/b"));
-        assert_eq!(p.title.as_deref(), Some("改过的名"));
-        assert_eq!(p.messages.len(), 1, "只有那条 user 消息进上下文");
-        assert_eq!(p.messages[0].content_text(), "hi");
-    }
-
-    /// 端点在 path 外（rewind / 别的分支）→ 整条忽略，不报错、不部分生效。
-    #[test]
-    fn range_outside_the_chain_is_ignored() {
-        let mut log = log_with(vec![msg("user", "a"), msg("assistant", "b")]);
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Turn,
-                target: None,
-                range: Some(("e1".into(), "e99".into())),
-                text: Some("x".into()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-        let p = project(&log, None).unwrap();
-        assert_eq!(texts(&p), vec!["a", "b"], "两条消息都在");
-    }
-
-    /// `validate()`：形态和 kind 对不上就报错。
-    #[test]
-    fn compaction_shape_is_validated() {
-        let bad = Compaction {
-            kind: CompactionKind::Turn,
-            target: Some("e1".into()), // 轮次不该有 target
-            range: Some(("e1".into(), "e2".into())),
-            text: Some("x".into()),
-            path: None,
-            tool: None,
-            folded: None,
-            tokens_before: None,
-            legacy_details: None,
-        };
-        assert!(bad.validate().is_err());
-        let ok = Compaction {
-            kind: CompactionKind::Tool,
-            target: Some("e1".into()),
-            range: None,
-            text: Some("x".into()),
-            path: None,
-            tool: None,
-            folded: None,
-            tokens_before: None,
-            legacy_details: None,
-        };
-        assert!(ok.validate().is_ok());
-    }
-
-    /// 投影返回的 `ids` 与 `messages` 一一对应（摘要条是 `None`）—— 压缩要写成
-    /// `compaction{range:[from,to]}` 时，靠它把"视图里的第几条"翻译成"日志里的哪条 entry"。
-    #[test]
-    fn projection_ids_line_up_with_messages() {
-        let mut log = Journal {
-            header: header(),
-            entries: Vec::new(),
-        };
-        for (role, text) in [
-            ("system", "sys"),
-            ("user", "问"),
-            ("assistant", "答"),
-            ("user", "再问"),
-        ] {
-            log.push(Entry::Message {
-                base: Base::new("", None),
-                message: Message {
-                    role: role.to_string(),
-                    content: Some(crate::llm::Content::Text(text.to_string())),
-                    ..Message::user(text)
-                },
-            })
-            .unwrap();
-        }
-        let u1 = log.entries[1].id().to_string();
-        let a1 = log.entries[2].id().to_string();
-        // 把「问 + 答」折成一条摘要（区间 = e2..e3）
-        log.push(Entry::Compaction {
-            base: Base::new("", None),
-            compaction: Compaction {
-                kind: CompactionKind::Turn,
-                target: None,
-                range: Some((u1.clone(), a1.clone())),
-                text: Some("（摘要）".to_string()),
-                path: None,
-                tool: None,
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
-            },
-        })
-        .unwrap();
-
-        let proj = project(&log, None).expect("投影");
-        assert_eq!(proj.messages.len(), 3, "{:?}", proj.messages);
-        assert_eq!(proj.ids.len(), proj.messages.len());
-        assert!(proj.ids[0].is_some(), "system 有 entry");
-        assert_eq!(proj.ids[1], None, "摘要条没有自己的 entry");
-        assert!(proj.ids[2].is_some(), "最后那条 user 有 entry");
-        assert!(
-            proj.messages[1].content_text().contains("摘要"),
-            "{:?}",
-            proj.messages[1]
-        );
-    }
-
-    #[test]
-    fn invalid_append_leaves_log_readable() {
-        let dir = std::env::temp_dir().join(format!("pie-bad-entry-{}", std::process::id()));
-        let path = dir.join(FILE);
         create(&path, &header()).unwrap();
-        let mut entry = msg("user", "hi");
-        if let Entry::Message { base, .. } = &mut entry {
-            *base = Base::new("e1", Some("missing".into()));
-        }
-        assert!(append(&path, &entry).is_err());
-        assert!(read(&path).unwrap().entries.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+        let row = Entry {
+            base: Base::new("e1", None),
+            data: user("ok"),
+        };
+        append(&path, &row).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let invalid = Entry {
+            base: Base::new("e2", Some("e1".into())),
+            data: EntryData::Drop {
+                target: String::new(),
+            },
+        };
+        assert!(append(&path, &invalid).is_err());
+        assert!(append(&path, &row).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
     }
 
-    /// 落盘 → 读回（含 header 只写一次、append 追加）。
+    #[test]
+    fn version_and_truncated_tail() {
+        let raw = encode(&log(vec![user("q")]));
+        assert!(
+            parse(&raw.replace("\"format\":4", "\"format\":3"))
+                .unwrap_err()
+                .contains("v3")
+        );
+        assert_eq!(parse(&(raw + "\n{\"id\":")).unwrap().entries.len(), 1);
+        assert!(serde_json::from_str::<Entry>(r#"{"type":"compaction/session","id":"e1","timestamp":"x","range":["a","b"],"folded":2,"path":"x"}"#).is_err());
+    }
     #[test]
     fn create_append_read_round_trip() {
         let dir = std::env::temp_dir().join(format!("pie-entry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(FILE);
-        create(&path, &header()).expect("create");
-        let e = Entry::Message {
-            base: Base::new("e1", None),
-            message: Message::user("hi"),
+        create(&path, &header()).unwrap();
+        let mut e = Entry {
+            base: Base::new("e1", Some("bad".into())),
+            data: user("hi"),
         };
-        append(&path, &e).expect("append");
-        append(
-            &path,
-            &Entry::Title {
-                base: Base::new("e2", Some("e1".into())),
-                title: "t".into(),
-                auto: true,
-            },
-        )
-        .expect("append2");
-        let back = read(&path).expect("read");
-        assert_eq!(back.entries.len(), 2);
-        assert_eq!(back.leaf(), Some("e2"));
-        assert_eq!(back.next_id(), "e3");
-        let p = project(&back, None).unwrap();
-        assert_eq!(texts(&p), vec!["hi"]);
-        assert_eq!(p.title.as_deref(), Some("t"));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(append(&path, &e).is_err());
+        assert!(read(&path).unwrap().entries.is_empty());
+        e.base.parent_id = None;
+        append(&path, &e).unwrap();
+        assert!(append(&path, &e).is_err());
+        assert_eq!(read(&path).unwrap().next_id(), "e2");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 时间戳形如 `YYYY-MM-DDTHH:MM:SS.mmm` 且可字典序排。

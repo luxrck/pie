@@ -42,10 +42,9 @@ pie/
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
 │   ├── session.rs    # 会话 JSONL + resume + 回合循环（Session::aturn）+ 附件投递（Files API / 内联 base64）
-│   ├── entry.rs      # 会话文件（format 3）：append-only 的 entry 树（第 1 行 header，其余带 id / parent_id）；
-│   │                 #   9 种 entry：message / llm_change / cwd_change / title / compaction / system / usage / compaction_event / custom / custom_message
-│   │                 #   （`custom` 只剩动态的 `tool:<owner>`；`custom_message` 是扩展注入的上下文；老文件读时归一）
-│   │                 #   消息上的本地字段（只进文件、不进 API）：usage / model / effort / thought_ms / source / sections / hidden / synthetic / compaction
+│   ├── entry.rs      # V4 session.jsonl，首行 session/header，后续记录用 id / parent_id 串联
+│   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存三级压缩结果
+│   │                 #   project 恢复模型上下文，history 还原未压缩历史。详见 docs/session-state.md
 │   ├── event.rs      # Topic / Fact、Hook、原有 Event 和会话总线
 │   ├── server/       # server 的 stdio / WebSocket、方法分派、会话租约与投影
 │   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
@@ -160,12 +159,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
 - **`exec` 在账本里是一个节点，但不注入 `p`**（2026-12-09；2026-12-22 改）：
   `Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）与 `PIE_PARENT`（宿主会话逻辑全名）；
-  driver 自己写一条 `custom{runtime}`（不依赖 pie 绑定）——于是 `/tab exec`、`/info`、`/task` 看得见它。
+  driver 自己写一条 `session/state (runtime)`（不依赖 pie 绑定）——于是 `/tab exec`、`/info`、`/task` 看得见它。
   `pid` = 解释器进程，`inline: true`（不是能用 `killpg` 调度的 task）。
   **不预置 `p`**（也没有 `progress()`）：命名空间里只有 IPython 自己的东西 + `history()`；
   要写编排就自己 `import pie`（标准 SDK）。
   **地基**：`Pie::fork` / `attach` 建出的会话都会 `announce_inline()`（写
-  `custom{runtime}` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
+  `session/state (runtime)` + 持 `.running` 租约，租约挂在 `Session` 上），`walk`/`tree` 才看得见它们。
   ⚠ `inline` 的节点 `signal()` **拒绝** `killpg`（否则会把宿主打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有
   `[tools.defaults.exec] _python` → `[python] interpreter` → `python3` 三档。缺库就把真实报错回给模型。
@@ -196,7 +195,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   一份文件、一个真相，两份状态只会对不上。没有会话语境 / 还没写过消息（含未 `save` 的暂存会话）→ `None`
   （不传 `PIE_TRANSCRIPT`，`history()` 返回 `[]`）；fork 子会话给的是它自己的增量文件
   （父前缀在父文件里、`header.fork` 指过去，不替你拼回去）。
-  压缩指针（`turn` / `session`）在 **Python 侧展开**（`_read_records` 认 v3 日志 / 裸消息 JSONL / JSON 数组三种形状）；
+  解释器按父链读取 V4 日志，默认保留原始消息。传 `expand=False` 时应用压缩记录。
   工具输出只给 `full_output_path`、**不**把全文塞回来（那正是它当初落盘的原因）。
   为什么值得做：我们的压缩本来就**无损**（原文都在盘上），缺的是**可达性** ——
   `[轮次原文已保存: path]` 是散文里的一个路径，要模型记得去 `read`；`history()` 把引用变成**可编程遍历的数据**。

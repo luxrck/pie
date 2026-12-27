@@ -729,7 +729,7 @@ class Pie:
         `None` = 超时（没人给你发东西）。
         """
     def inject(self, custom_type: str, text: str, display: bool = True) -> None:
-        """**注入一条上下文**（对齐 pi 的 `custom_message`）：模型看得到、用户没说过。
+        """**注入一条上下文**（落盘为 `message/context`）：模型看得到、用户没说过。
 
         投影成一条 `synthetic` user 消息（不计轮数、不当标题），`-r` 之后还在；
         `display=False` → 界面不画（请求里照样带着）。只在**回合边界**用。
@@ -804,7 +804,7 @@ class Pie:
         `p.batch(..)` 的每条 item 拿到的就是它；要可复盘的子会话用 `p.spawn(..)`。
         """
     def announce(self) -> bool:
-        """**宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `custom{runtime}`
+        """**宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
         （`inline: true`）+ 持 `.running` 租约 → TUI 的 `/task` / `/tab` / `/info` 看得见它。
 
         不是自动的：`at` / `load` / `open` 保持懒建。返回 `False` = 拿不到租约 / 没落点。

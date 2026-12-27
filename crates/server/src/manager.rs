@@ -292,8 +292,7 @@ impl Live {
                 return Ok(json!({"full":agent.full,"version":len,"alive":agent.alive()}));
             }
             let log = pie_core::entry::read(&path)?;
-            let messages: Vec<_> = pie_core::entry::project(&log, None)?
-                .messages
+            let messages: Vec<_> = pie_core::session::Session::history_from_log(&agent.dir, &log)?
                 .iter()
                 .filter_map(pie_core::session::visible_message)
                 .map(|mut m| {

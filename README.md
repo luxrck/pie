@@ -25,6 +25,8 @@ pie --help                  # 查看全部选项
 
 回合运行时，按 Enter 追加消息，默认在下一次模型请求前引导当前任务。在 `~/.pie/config.toml` 顶层设置 `follow_up = "queue"` 可改为排队，默认值是 `"steer"`。单条消息可用 ⌘ Enter（其他平台 Ctrl Enter，终端 Alt Enter）切换到另一种方式。
 
+会话使用 [V4 日志](docs/session-state.md)。旧版会话无法直接恢复，Pie 不会自动迁移或改写它们。
+
 ## 桌面与浏览器
 
 ```sh

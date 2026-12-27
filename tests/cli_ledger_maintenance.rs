@@ -5,7 +5,7 @@
 //! 子命令（`exec` 是给模型用的**工具**，见 `src/tools/exec/`，要真 Python 解释器），也没有
 //! `context` 维护命令 —— `Cmds` 只有 `setup` / `files` / `sessions` 三个。所以换成了
 //! 同一件事的**可离线那一半**：空任务的 `-s` 会真的把会话骨架写进 `session.jsonl`
-//! （system 消息 / usage / custom{runtime} 带 pid），但**一个请求都不发**；
+//! （system 消息 / usage / session/state (runtime) 带 pid），但**一个请求都不发**；
 //! 于是「起会话 → 账本可见」这一整段（建目录、写账本、`sessions` 读回来）都被覆盖。
 
 mod common;
@@ -43,9 +43,9 @@ fn session_flag_writes_a_ledger_with_runtime_and_usage() {
     let path = sandbox.session_file("ledger");
     let text = read(&path);
     let header = text.lines().next().unwrap_or_default();
-    // 第 1 行是 header：`type` 判别位 + `format: 3` + id + **cwd 就是进程 cwd**。
+    // 第 1 行是 header：`type` 判别位 + `format: 4` + id + **cwd 就是进程 cwd**。
     assert!(
-        header.contains("\"type\":\"session\"") && header.contains("\"format\":3"),
+        header.contains("\"type\":\"session/header\"") && header.contains("\"format\":4"),
         "第 1 行该是 header：{header}"
     );
     assert!(
@@ -58,12 +58,12 @@ fn session_flag_writes_a_ledger_with_runtime_and_usage() {
         sandbox.cwd()
     );
 
-    // 账本里该看得见这次「起会话」：system 消息 + usage + custom{runtime}（带 pid）。
+    // 账本里该看得见这次「起会话」：system 消息 + usage + session/state (runtime)（带 pid）。
     // （`llm_change` 只在 `/model` / `/thinking` 真切换时才写，不再在建会话时写一条默认值。）
     for needle in [
-        "\"role\":\"system\"",
-        "\"type\":\"usage\"",
-        "\"custom_type\":\"runtime\"",
+        "\"type\":\"message/system\"",
+        "\"type\":\"session/usage\"",
+        "\"owner\":\"runtime\"",
     ] {
         assert!(text.contains(needle), "账本该有 `{needle}`：\n{text}");
     }

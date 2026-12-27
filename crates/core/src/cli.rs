@@ -12,8 +12,6 @@
 
 use std::path::PathBuf;
 
-use serde_json::Value;
-
 use crate::config::{self, name_of};
 
 /// 历史会话概览（`pie sessions` 用）。
@@ -23,28 +21,15 @@ pub struct SessionInfo {
     pub path: PathBuf,
     /// 真相文件的 mtime（unix 秒）——列表按它降序。
     pub mtime: i64,
-    /// 最后一次可见用户输入的本地日志时间。空会话用创建时间，旧格式用消息文件时间。
+    /// 最后一次可见用户输入的本地日志时间。空会话用创建时间。
     pub activity_at: String,
     pub size: u64,
     /// 真实用户消息数（`synthetic` 的图片消息不算）。
     pub turns: usize,
-    /// 累计 API 请求数（`custom{usage}.calls`；老会话回退 `meta.json` 的 `usage.calls`）。
+    /// 累计 API 请求数（`session/usage.calls`）。
     pub api_calls: i64,
-    /// 标题（`title` 条目），没有就用首个用户消息；老会话回退 `meta.json` 的 `title`。
+    /// 标题（`title` 条目），没有就用首个用户消息。
     pub first_query: String,
-}
-
-/// 读会话的 `parent`（`None` = 主会话 / 读不出来）：**先看 header**（新格式），老会话回退 `meta.json`。
-fn session_parent(dir: &std::path::Path) -> Option<String> {
-    if let Some(header) = crate::entry::read_header(&dir.join(crate::entry::FILE)) {
-        return header.parent.map(|p| p.session);
-    }
-    let text = std::fs::read_to_string(dir.join("meta.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("parent")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
 }
 
 /// 目录里**该给 `-r` 的那条**会话：先看 cwd，再看 workspace。
@@ -60,7 +45,7 @@ fn session_parent(dir: &std::path::Path) -> Option<String> {
 /// 那些会话都是同一个项目的上下文；而**项目之外**的旧对话不是「上次」，不拿来凑数
 /// （要跨项目接旧会话用 `-s`）。跨项目以前靠「全局最新」兜底，那会把别人的对话接进来。
 ///
-/// **按 `session.jsonl` 的 mtime 排**（老会话回退 `messages.jsonl`），不能按目录 mtime：
+/// **按 `session.jsonl` 的 mtime 排**，不能按目录 mtime：
 /// 目录只在增删条目时变，改文件内容不动它 —— 那样「最近的会话」会选错。
 /// 子会话（header 里有 `parent`）不参与：它一跑就会抢走 `-r`。
 ///
@@ -83,15 +68,15 @@ pub fn latest_session(
                     .is_some_and(|n| n != crate::session::STAGING_DIR)
             })
             // 旧版本移到废纸篓的会话仍在磁盘上，不能被 -r 恢复。
-            .filter(|p| !p.join(".trashed").exists() && session_parent(p).is_none())
+            .filter(|p| !p.join(".trashed").exists())
             .filter_map(|session| {
-                let file = [crate::entry::FILE, "messages.jsonl"]
-                    .iter()
-                    .map(|name| session.join(name))
-                    .find(|p| p.exists())?;
+                let file = session.join(crate::entry::FILE);
+                let header = crate::entry::read_header(&file)?;
+                if header.parent.is_some() {
+                    return None;
+                }
                 let mtime = file.metadata().ok()?.modified().ok()?;
-                // cwd 顺手读好（下面两级都要用，别每次重读 header）
-                let cwd = session_cwd(&session);
+                let cwd = Some(header.cwd);
                 Some((mtime, session, cwd))
             })
             .collect();
@@ -121,20 +106,7 @@ fn under(cwd: &str, workspace: &str) -> bool {
     std::path::Path::new(cwd).starts_with(workspace)
 }
 
-/// 会话的工作目录：**先看 header**（新格式），老会话回退 `meta.json`。
-fn session_cwd(dir: &std::path::Path) -> Option<String> {
-    if let Some(header) = crate::entry::read_header(&dir.join(crate::entry::FILE)) {
-        return Some(header.cwd);
-    }
-    let text = std::fs::read_to_string(dir.join("meta.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
-/// 列出历史会话（按真相文件 `session.jsonl` 的 mtime 降序；老会话回退 `messages.jsonl`）。
+/// 列出历史会话（按真相文件 `session.jsonl` 的 mtime 降序）。
 ///
 /// ⚠ **mtime 取那个文件**，不能取会话目录：目录只在增删条目时变，改文件内容不动它。
 /// 两个文件都没有的目录跳过（`save` 写到一半崩掉的残留）。
@@ -171,13 +143,12 @@ pub(crate) fn session_catalog(
         .into_iter()
         .filter(|p| !p.join(".trashed").exists())
         // 子会话（header 里 `parent` 非空 = 某个工具开的）默认不列：它们不是"跟用户的对话"
-        .filter(|p| include_children || session_parent(p).is_none())
         .filter_map(|dir| {
-            // 新格式是 `session.jsonl`；老会话回退到 `messages.jsonl`
-            let file = [crate::entry::FILE, "messages.jsonl"]
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|p| p.exists())?;
+            let file = dir.join(crate::entry::FILE);
+            let header = crate::entry::read_header(&file)?;
+            if !include_children && header.parent.is_some() {
+                return None;
+            }
             let meta = file.metadata().ok()?;
             let mtime = meta.modified().ok()?;
             Some((mtime, dir, meta.len()))
@@ -197,67 +168,37 @@ pub(crate) fn session_catalog(
             let mut turns = 0usize;
             let mut api_calls = 0i64;
             let mut first_query = String::new();
-            // 新格式：标题 / 用量 / 用户消息都在日志里；老会话回退到 meta + messages.jsonl
+            // 新格式：标题 / 用量 / 用户消息都在日志里
             let log_path = dir.join(crate::entry::FILE);
             if let Ok(text) = std::fs::read_to_string(&log_path)
                 && let Ok(log) = crate::entry::parse(&text)
             {
                 let mut activity = &log.header.timestamp;
-                for entry in &log.entries {
-                    match entry {
-                        crate::entry::Entry::Usage { usage, .. } => api_calls = usage.calls,
-                        crate::entry::Entry::Title { title, .. } => first_query = title.clone(),
-                        crate::entry::Entry::Message { base, message }
-                            if message.role == "user" && !message.synthetic =>
-                        {
-                            if !message.hidden && message.source.is_none() {
-                                activity = &base.timestamp;
+                for entry in crate::entry::walk(&log, None).unwrap_or_default() {
+                    use crate::entry::EntryData;
+                    match &entry.data {
+                        EntryData::Usage { usage } => api_calls = usage.calls,
+                        EntryData::Title { title, .. } => first_query = title.clone(),
+                        EntryData::User {
+                            synthetic: false,
+                            hidden,
+                            source,
+                            ..
+                        } => {
+                            if !hidden && source.is_none() {
+                                activity = &entry.base.timestamp;
                             }
-                            turns += usize::from(message.starts_turn());
-                            if first_query.is_empty() {
-                                first_query = message.content_text().trim().to_string();
+                            turns += 1;
+                            if first_query.is_empty()
+                                && let Some(msg) = entry.data.message()
+                            {
+                                first_query = msg.content_text().trim().to_owned();
                             }
                         }
                         _ => {}
                     }
                 }
                 activity_at.clone_from(activity);
-            }
-            // 老会话（只有 meta + messages.jsonl）的 fallback
-            if turns == 0
-                && let Ok(text) = std::fs::read_to_string(dir.join("meta.json"))
-                && let Ok(meta) = serde_json::from_str::<Value>(&text)
-            {
-                api_calls = api_calls.max(
-                    meta.get("usage")
-                        .and_then(|u| u.get("calls"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                );
-                if first_query.is_empty()
-                    && let Some(t) = meta.get("title").and_then(Value::as_str)
-                {
-                    first_query = t.to_string();
-                }
-            }
-            if turns == 0
-                && let Ok(text) = std::fs::read_to_string(dir.join("messages.jsonl"))
-            {
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
-                        continue;
-                    };
-                    if v.get("role").and_then(Value::as_str) == Some("user")
-                        && !v.get("synthetic").and_then(Value::as_bool).unwrap_or(false)
-                    {
-                        turns += 1;
-                        if first_query.is_empty()
-                            && let Some(c) = v.get("content").and_then(Value::as_str)
-                        {
-                            first_query = c.trim().to_string();
-                        }
-                    }
-                }
             }
             SessionInfo {
                 id: name_of(&dir),
@@ -278,7 +219,7 @@ mod tests {
     use super::*;
     use crate::config::Storage;
 
-    /// `sessions -l` 的数据源：一个会话 = 一个目录，`id` = 目录名；列表按 **`messages.jsonl`
+    /// `sessions -l` 的数据源：一个会话 = 一个目录，`id` = 目录名；列表按 **`session.jsonl`
     /// 的 mtime** 排（目录 mtime 只在增删条目时变，改内容不动它）。
     #[test]
     fn sessions_are_directories_sorted_by_messages_mtime() {
@@ -288,22 +229,32 @@ mod tests {
         let write = |id: &str, title: &str| {
             let session = storage.session_dir(id);
             std::fs::create_dir_all(&session).unwrap();
-            std::fs::write(
-                session.join("meta.json"),
-                serde_json::json!({"usage": {"calls": 2}, "title": title}).to_string(),
-            )
+            use crate::entry::{EntryData, FILE, Header, Journal};
+            let mut log = Journal {
+                header: Header::new(id, "/"),
+                entries: vec![],
+            };
+            log.push(EntryData::from_message(crate::llm::Message::user("hi")))
+                .unwrap();
+            log.push(EntryData::Title {
+                title: title.into(),
+                auto: false,
+            })
             .unwrap();
-            std::fs::write(
-                session.join("messages.jsonl"),
-                "{\"role\":\"user\",\"content\":\"hi\"}\n",
-            )
+            log.push(EntryData::Usage {
+                usage: crate::llm::UsageTracker {
+                    calls: 2,
+                    ..Default::default()
+                },
+            })
             .unwrap();
+            crate::entry::commit(&session.join(FILE), None, &log.header, &log.entries).unwrap();
             session
         };
         write("a", "先的");
         std::thread::sleep(std::time::Duration::from_millis(20));
         write("b", "后的");
-        // 没有 messages.jsonl 的目录 = 崩溃残留 → 跳过
+        // 没有 session.jsonl 的目录 = 崩溃残留 → 跳过
         std::fs::create_dir_all(storage.session_dir("half-saved")).unwrap();
 
         let rows = list_sessions(&storage, None, false);

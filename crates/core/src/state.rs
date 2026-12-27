@@ -11,8 +11,8 @@
 //! | 少数**类型化缓存 / 长活句柄**（`read` 的读快照、`exec` 的宿主句柄） | 按 `TypeId` 懒建的槽表 | 偶尔才用 / 每会话一个；加一样不必动 `Session` 的字段列表 |
 //!
 //! **工具状态只有一格**（`ToolStates`）：插件的裸 JSON、`exec` 的画布图索引都在这儿 —— 落盘成
-//! `custom{custom_type:"tool:<名字>"}`（`custom` 现在只剩这类动态状态；
-//! `system` / `usage` / `compaction_event` 已是一等 entry 类型）。框架**不认识任何具体工具名**：画布图由 `settle_output` 用
+//! session/state。data.tools 按工具名保存状态，data.hooks 单独保存插件状态。画布图由
+//! settle_output 用
 //! `call.function.name` 并进去，读它的是 TUI（自己解析）。
 //!
 //! 容器身份就是那个 `Arc<SessionState>`（共享就 clone 它，没有 `Clone` 实现）。
@@ -84,8 +84,8 @@ impl std::fmt::Debug for SessionState {
 ///
 /// | 命名空间 | 键 | 谁写 | 落盘 |
 /// |---|---|---|---|
-/// | **工具状态** | 工具名 | 工具调用结束时交回的 `state`（`exec` 的画布图索引也在这） | `tool:<owner>` 的 `data.tools` |
-/// | **插件状态** | 插件名 | 钩子的 `S.state`（handler 返回时交回；工具也能写自己插件那份） | `tool:<owner>` 的 `data.hooks` |
+/// | **工具状态** | 工具名 | 工具调用结束时交回的 `state`（`exec` 的画布图索引也在这） | `session/state` 的 `data.tools` |
+/// | **插件状态** | 插件名 | 钩子的 `S.state`（handler 返回时交回；工具也能写自己插件那份） | `session/state` 的 `data.hooks` |
 ///
 /// 为什么分两格：工具状态是「这次调用交回来的整份」，插件状态是「跨事件的一本小账」；
 /// 同名（工具叫 `gh`、插件也叫 `gh`）时也不会互相踩。

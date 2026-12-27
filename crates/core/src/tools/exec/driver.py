@@ -132,40 +132,66 @@ except Exception:
 _TRANSCRIPT = os.environ.get("PIE_TRANSCRIPT") or ""
 
 
-def _read_records(path):
-    """读一份会话文件/快照 → `list[dict]`（每条消息）。
-
-    三种形状都认：
-    - **会话日志**（`session.jsonl`，v3）：一行一条 entry，`{"type": "message", "message": {...}}`
-      —— 取里面的 `message`（`compaction` / `custom` / header 那些行跳过）。2026-11-24 起它就是
-      活的（每事件落盘），所以 `repl` 直接读它，不再需要 `/tmp` 里的快照；
-    - **快照**（fork 子会话 / 临时会话才写）：一行一条裸消息；
-    - pretty JSON 数组（更老的形状）。
-    """
+def _read_records(path, expand=True):
+    """V4 日志按父链回放。快照和归档存的是裸消息。"""
     with open(path, "rb") as fh:
         text = fh.read()
     if text.lstrip().startswith(b"["):
         return json.loads(text)
-    out = []
-    # JSONL 只按 LF 分行。活日志末行可能尚未写完，不能因此丢掉前面的记录。
+    rows = []
     for line in text.split(b"\n"):
         if not line.strip():
             continue
         try:
-            obj = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if obj.get("__meta__"):
-            continue  # 旧版会话文件的首行元信息
-        kind = obj.get("type")
-        if kind is not None:  # 会话日志的 entry 行
-            if kind == "message" and isinstance(obj.get("message"), dict):
-                out.append(obj["message"])
-            continue
-        out.append(obj)
-    return out
+            if text.endswith(line):
+                break  # 活日志尚未写完的尾行
+            raise
+    if not rows or "role" in rows[0]:
+        return rows
+    if rows[0].get("type") != "session/header" or rows[0].get("format") != 4:
+        raise ValueError("需要 v4 session.jsonl")
+    by_id = {e["id"]: e for e in rows[1:]}
+    chain = []
+    leaf = rows[-1]["id"] if by_id else None
+    while leaf is not None:
+        entry = by_id.pop(leaf)
+        chain.append(entry)
+        leaf = entry.get("parent_id")
+    messages = {}
+    for entry in reversed(chain):
+        kind = entry["type"]
+        if kind == "message/drop":
+            del messages[entry["target"]]
+        elif kind.startswith("message/"):
+            msg = {k: v for k, v in entry.items() if k not in ("id", "parent_id", "timestamp", "type")}
+            role = kind.split("/")[1]
+            if role == "context":
+                msg = dict(role="user", synthetic=True, hidden=not msg["display"],
+                           source={"session": "context:" + msg["source"]}, content=msg["text"])
+            else:
+                msg["role"] = role
+                if role == "tool":
+                    msg["tool_name"] = msg.pop("name")
+                    msg["tool_call_id"] = msg.pop("call_id")
+                    if msg.get("spill"):
+                        msg["compaction"] = dict(kind="tool", path=msg.pop("spill"))
+            messages[entry["id"]] = msg
+        elif not expand and kind.startswith("compaction/"):
+            level = kind.split("/")[1]
+            keys = list(messages)
+            if level == "tool":
+                first = last = keys.index(entry["target"])
+                msg = messages[entry["target"]].copy()
+            else:
+                first, last = map(keys.index, entry["range"])
+                msg = dict(role="assistant" if level == "turn" else "system")
+            msg.update(content=entry["text"], compaction=dict(kind=level, path=entry["path"]))
+            items = list(messages.items())
+            items[first:last + 1] = [(entry["id"], msg)]
+            messages = dict(items)
+    return list(messages.values())
 
 
 def _annotate(msg, turn):
@@ -190,7 +216,7 @@ def history(expand=True, turn=None):
     if not _TRANSCRIPT or not os.path.isfile(_TRANSCRIPT):
         return []
     try:
-        records = _read_records(_TRANSCRIPT)
+        records = _read_records(_TRANSCRIPT, expand)
     except Exception:
         return []
     out = []
@@ -243,9 +269,35 @@ def _emit(event, **fields):
 
 # ---------------------------------------------------------------- 每格落一条账
 #
-# 与 `custom{runtime}` 同一档：**不进 messages**（不会被发给模型），只是“这台解释器跑过
-# 什么”的流水 —— `/tab exec` 读它（`Tab::read_new` 认 `custom_type == "exec"`），`-r` 复盘
+# 与 `session/state (runtime)` 同一档：**不进 messages**（不会被发给模型），只是“这台解释器跑过
+# 什么”的流水 —— `/tab exec` 读它（`Tab::read_new` 认 `owner == "exec"`），`-r` 复盘
 # 也能看。写失败就当没写（tab 少几行而已，不该影响执行）。
+_last_entry = None
+
+
+def _append_state(run_dir, record):
+    global _last_entry
+    path = os.path.join(run_dir, "session.jsonl")
+    with open(path, "a+", encoding="utf-8") as fh:
+        if not fh.tell():
+            header = dict(type="session/header", format=4, id=os.path.basename(run_dir),
+                          timestamp=record["timestamp"], cwd=os.getcwd())
+            if os.environ.get("PIE_PARENT"):
+                header["parent"] = {"session": os.environ["PIE_PARENT"]}
+            fh.write(json.dumps(header, ensure_ascii=False) + "\n")
+        elif _last_entry is None:
+            fh.seek(0)
+            header = json.loads(next(fh))
+            if header.get("type") != "session/header" or header.get("format") != 4:
+                raise ValueError("需要 v4 session.jsonl")
+            for line in fh:
+                _last_entry = json.loads(line)["id"]
+        if _last_entry is not None:
+            record["parent_id"] = _last_entry
+        fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    _last_entry = record["id"]
+
+
 def _log_cell(code, stdout, error, ms):
     run_dir = os.environ.get("PIE_RUN_DIR")
     if not run_dir:
@@ -253,10 +305,10 @@ def _log_cell(code, stdout, error, ms):
     try:
         os.makedirs(run_dir, exist_ok=True)
         record = {
-            "type": "custom",
-            "id": f"exec-{int(time.time() * 1000)}-{os.getpid()}",
+            "type": "session/state",
+            "id": f"exec-{time.time_ns()}-{os.getpid()}",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "custom_type": "exec",
+            "owner": "exec",
             "data": {
                 # 给 `/tab exec` 的渲染留够：200 行代码（含长行）/ 尾巴 50 行输出
                 "code": code[:20000],
@@ -266,8 +318,7 @@ def _log_cell(code, stdout, error, ms):
                 "ms": ms,
             },
         }
-        with open(os.path.join(run_dir, "session.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        _append_state(run_dir, record)
     except Exception:
         pass
 
@@ -322,7 +373,7 @@ class _Tee:
 #
 # 这里**不注入 `p`**（不预建 `pie.Pie`）：要写编排就自己 `import pie`，那是标准 Python SDK。
 # 但 `<宿主会话>/children/exec` 仍要能被 `/tab exec`、`/info`、`/task` 认出来 —— 那棵树看的是
-# `custom{runtime}` 记录（见 `crate::tree::runtime`），所以由驱动自己写一条（不依赖 pie 绑定）：
+# `session/state (runtime)` 记录（见 `crate::tree::runtime`），所以由驱动自己写一条（不依赖 pie 绑定）：
 #   - `pid` = 本驱动进程；`inline: true` = 不是能用 `killpg` 调度的 task（`signal()` 会拒）；
 #   - `parent` = 宿主会话的逻辑全名（Rust 侧用 `PIE_PARENT` 传进来，树靠它拼层级）。
 def _announce():
@@ -343,15 +394,13 @@ def _announce():
         if parent:
             data["parent"] = parent
         record = {
-            "type": "custom",
+            "type": "session/state",
             "id": f"exec-rt-{os.getpid()}-{now}",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "custom_type": "runtime",
+            "owner": "runtime",
             "data": data,
         }
-        with open(os.path.join(run_dir, "session.jsonl"), "a", encoding="utf-8") as fh:
-            # 紧凑 JSON（无空格）：`tree::runtime` 扫日志时先做子串预筛 `"custom_type":"runtime"`
-            fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        _append_state(run_dir, record)
     except Exception:
         pass
 

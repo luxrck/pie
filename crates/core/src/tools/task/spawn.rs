@@ -273,7 +273,7 @@ pub(crate) fn launch(
     if mode == "resident" {
         cmd.arg("--resident");
     }
-    // 让子进程自己把这几样写进它的账本（`custom{runtime}`）—— 父不写子目录。
+    // 让子进程自己把这几样写进它的账本（`session/state (runtime)`）—— 父不写子目录。
     cmd.env("PIE_TASK_PROMPT", &spec.text)
         // 重启要能还原**同一个角色**（`.pie/agents/<类型>.md` 带 tools + 配置覆盖），
         // 所以类型名也由子进程自己记进账本

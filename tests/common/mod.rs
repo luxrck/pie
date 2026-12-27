@@ -92,17 +92,17 @@ impl Sandbox {
         std::fs::create_dir_all(path.parent().expect("会话目录")).expect("建会话目录");
         // 逐段推，别用嵌套 `format!`：转义括号数一遍就容易错一位。
         let mut text = String::new();
-        text.push_str("{\"type\":\"session\",\"format\":3,\"id\":");
+        text.push_str("{\"type\":\"session/header\",\"format\":4,\"id\":");
         text.push_str(&json_str(name));
         text.push_str(",\"timestamp\":\"2026-12-11T10:00:00.000\",\"cwd\":");
         text.push_str(&json_str(cwd));
         text.push_str("}\n");
         text.push_str(
-            "{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-12-11T10:00:01.000\",\
-             \"message\":{\"role\":\"user\",\"content\":",
+            "{\"type\":\"message/user\",\"id\":\"e1\",\"timestamp\":\"2026-12-11T10:00:01.000\",\
+             \"content\":",
         );
         text.push_str(&json_str(user_msg));
-        text.push_str("}}\n");
+        text.push_str("}\n");
         std::fs::write(&path, text).expect("写会话文件");
         path
     }

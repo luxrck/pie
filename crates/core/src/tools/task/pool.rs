@@ -1,7 +1,7 @@
 //! 句柄表与池子：谁在跑、谁在排队、下一个该起谁。
 //!
 //! 一条纪律：**排队项只在内存里**（不建目录、不花 token）。写进账本会留下一个只有半个
-//! `custom{runtime}` 的目录，`scan()` 会把它当 ended，列表从此骗人。
+//! `session/state (runtime)` 的目录，`scan()` 会把它当 ended，列表从此骗人。
 
 use super::*;
 

@@ -334,7 +334,7 @@ pub fn detail(tasks: &Tasks, children: &Path, id: &str, show_usage: bool) -> Opt
 }
 
 /// 任务描述：**不压成一行**（多行任务照原样），只缩进 —— 压扁会丢结构（步骤列表看不出是列表）。
-/// 超长仍走 [`clip_block`]（任务描述原文就在 `custom{runtime}` 里，指路指向同一个会话文件）。
+/// 超长仍走 [`clip_block`]（任务描述原文就在 `session/state (runtime)` 里，指路指向同一个会话文件）。
 fn task_text(what: &str, dir: &Path) -> String {
     indent(&clip_block(what.trim(), dir), "  ")
 }

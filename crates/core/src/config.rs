@@ -321,7 +321,7 @@ pub fn fmt_local(secs: i64) -> String {
 ///
 /// 与 [`fmt_local`] 同一份换算，只是不要分隔符、要带秒；时区不变时字典序等于时间序。
 /// ⚠ 名字里的秒只用来「让人看得懂」：**唯一性靠后面那截微秒**，**排序与「最新会话」一律看
-/// `messages.jsonl` 的 mtime**（`session::latest_in`）—— 所以 DST 回拨 / 改时区导致的名字
+/// `session.jsonl` 的 mtime**（`session::latest_in`）—— 所以 DST 回拨 / 改时区导致的名字
 /// 顺序抖动不影响任何行为。
 pub fn fmt_local_stamp(secs: i64) -> String {
     let (y, m, d, hh, mm, ss) = local_fields(secs);

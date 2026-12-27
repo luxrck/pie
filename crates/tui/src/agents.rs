@@ -7,7 +7,7 @@
 //! 两条事实决定了这里的形状：
 //!
 //! 1. **谁是谁的子只看账本**：子会话落在 `<父>/children/<名字>/`，但层级由 `parent`
-//!    （`custom{runtime}.parent`，spawn 时写）说了算 —— 扫目录只能说明“落在哪儿”。
+//!    （`session/state (runtime).parent`，spawn 时写）说了算 —— 扫目录只能说明“落在哪儿”。
 //! 2. **名字树内唯一**（同名 = 同一个 agent，不归档），所以纯名字一般**够用**；
 //!    带 `/` 的全名只在跨会话、写脚本时才需要。
 //!
@@ -149,8 +149,8 @@ mod tests {
             };
             std::fs::create_dir_all(&dir).unwrap();
             let line = serde_json::json!({
-                "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-                "custom_type": "runtime",
+                "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+                "owner": "runtime",
                 "data": {"pid": 1, "started": 1, "mode": "resident", "prompt": "", "parent": parent}
             });
             std::fs::write(dir.join(pie_core::entry::FILE), format!("{line}\n")).unwrap();

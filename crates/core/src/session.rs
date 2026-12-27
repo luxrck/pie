@@ -7,22 +7,21 @@
 //!
 //! **持久化契约**：一个会话 = **一个目录** `~/.pie/sessions/chat-<YYYYMMDD-HHMMSS>_<微秒>/`
 //!
-//!   - `session.jsonl`：**唯一真相** —— 首行 `header`（format / id / timestamp / cwd / parent / fork / brief）
-//!     + 6 类 `entry`（`message` / `title` / `llm_change` / `cwd_change` / `compaction` / `custom`）；
+//!   - session.jsonl 首行 session/header，后续按 session、message、compaction 分域；
 //!   - `context/`（压缩原文）与 `windows/`（`/clear` 归档）：跟着会话走，删目录即回收；
-//!   - 首次 `save` 才建目录；**只追加**（`saved` 游标），永不重写（压实路径已删）；
-//!   - 恢复时**丢弃文件里的 system 消息**，按当前 SYSTEM.md / AGENTS.md / MEMORY.md 重建
-//!     （提示词会变，历史里那份旧 system 没有意义）；
+//!   - 消息自动追加，暂存会话首次保存时一起写入；
+//!   - 恢复时重建首条系统提示词，压缩摘要按原文回放；
 //!   - resume 的阶梯：**同 cwd → 同 workspace（项目根，含子目录）→ 没找到（新建）**，
 //!     每级都按 `session.jsonl` 的 mtime 取最新；不拿别的项目 / 别的目录的会话凑数（跨处用 `-s`）；
 //!     子会话（`parent` 非空）不参与；未知字段 serde 直接忽略；
-//!   - **老会话**（`meta.json` + `messages.jsonl`）只当 **fallback** 读（不在新会话里再写）。
+//!   - 仅支持 V4，旧文件不会原地迁移。
 //!
 //! 目录名用 `chat-<本地时间 YYYYMMDD-HHMMSS>_<微秒>`（`config::fmt_local_stamp`）：看得懂时间，
-//! 又仍然「可排序 + 微秒级不撞车」。排序与「最新会话」一律看 `messages.jsonl` 的 mtime，
+//! 又仍然「可排序 + 微秒级不撞车」。排序与「最新会话」一律看 `session.jsonl` 的 mtime，
 //! 名字只负责不重复（所以本地时区/DST 挪一下也不影响任何行为）。
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +33,7 @@ use crate::action::{Actions, MethodCall};
 use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, Config, FollowUpMode};
 use crate::context;
+use crate::entry::EntryData;
 use crate::llm::{
     ChunkEvent, Compaction, Content, Delivered, InputAttachment, LlmClient, LlmError, LlmResult,
     Message, Purpose, RequestOptions, ToolCall, UsageTracker,
@@ -256,7 +256,6 @@ const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）
 const MAX_DOCUMENT_PARTS: usize = 20;
 
 /// 老会话的两个固定文件名（只用于 **fallback 读**；新会话的真相是 `entry::FILE`）。
-const META_FILE: &str = "meta.json";
 const MESSAGES_FILE: &str = "messages.jsonl";
 
 /// 暂存会话的目录名（`<sessions>/.staging/<id>/`）：`sessions -l` / `-r` 不扫它，
@@ -286,12 +285,10 @@ enum SystemSync {
 /// `maybe_compact_tracked` 一起改），所以住一个结构里。
 #[derive(Debug, Clone, Default)]
 pub struct CompactionState {
-    /// 已发生的压缩事件（每条落盘成 `custom{compaction_event}`；复盘 / 窗口登记靠它）。
+    /// 已发生的压缩事件（每条落盘成 `compaction/*`；复盘 / 窗口登记靠它）。
     pub events: Vec<context::CompactEvent>,
-    /// 历史窗口块（会话级压缩产出）：由 `custom{compaction_event}` 里的 `Session` 变体重建。
+    /// 历史窗口块（会话级压缩产出）：由 `compaction/*` 里的 `Session` 变体重建。
     pub windows: Vec<PathBuf>,
-    /// 缺失的窗口从日志恢复，只存在内存里。读取会话时不写回文件。
-    recovered: HashMap<PathBuf, Vec<Message>>,
     /// 水位（[`Session::usage`] 的 `prompt_tokens`）**已经过时**：自上次 API 上报以后发生过压缩。
     ///
     /// 压缩是「换表示」（轮次原文落盘 + 指针/摘要），**服务端报告的那个数不会跟着变** ——
@@ -407,10 +404,10 @@ pub struct Session {
     system: SystemState,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
     pub journal: crate::entry::Journal,
-    /// 已经写进日志的 `custom` 状态（`custom_type → data`）：用来判"这条状态变了没"，
-    /// 避免每轮都把同一份插件状态重写一遍。
-    custom_written: HashMap<String, serde_json::Value>,
-    /// 与 `messages` **一一对应**的 entry id（`None` = 压缩摘要条）。
+    /// 按 owner 去重，和用量分开，插件名可以是 usage。
+    state_written: HashMap<String, Value>,
+    usage_written: Option<UsageTracker>,
+    /// 与 `messages` **一一对应**的 entry id（`None` = 跨会话前缀或未入账的消息）。
     ///
     /// 压缩要写成 `compaction{range/target}` 落进日志，就得把"视图里的第几条"翻译成
     /// "日志里的哪条 entry" —— 这个平行数组就是翻译表（`Projection::ids` 产出、压缩时维护）。
@@ -562,7 +559,7 @@ impl Draft {
 
 /// UI 只取可展示字段，不转发 system、隐藏注入和附件的原始数据。
 pub fn visible_message(m: &Message) -> Option<Value> {
-    if m.hidden || m.synthetic || m.role == "system" {
+    if !m.visible() {
         return None;
     }
     let text = match &m.content {
@@ -600,7 +597,7 @@ pub fn visible_message(m: &Message) -> Option<Value> {
     }
     Some(json!({
         "role":m.role,"text":text,"reasoning":m.reasoning_content,"attachments":m.attachments,
-        "call_id":m.tool_call_id,"tool_calls":calls,"status":m.effective_status(),"model":m.model,
+        "call_id":m.tool_call_id,"tool_calls":calls,"status":m.status,"model":m.model,
         "thought_ms":m.thought_ms,"source":m.source,"follow_up":m.follow_up,"input_id":m.input_id,
     }))
 }
@@ -839,66 +836,20 @@ impl Session {
         }
     }
 
-    /// 老会话的 `meta.json` 兜底（**真相层只有 `session.jsonl`**，这个文件已退场）。
-    ///
-    /// 有就读、没就跳过；日志里的值（`custom` / header）后面会盖过它 —— 这里只是"日志里没有时"的起点。
-    fn load_legacy_meta(&mut self, dir: &Path) {
-        let meta: Value = fs::read_to_string(dir.join(META_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| json!({}));
-        if let Some(u) = meta.get("usage") {
-            self.usage = serde_json::from_value(u.clone()).unwrap_or_default();
-        }
-        self.title = meta
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        self.compaction.windows = meta
-            .get("windows")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        // 压缩事件流水（与消息里的 `compaction` 指针同车落盘）
-        // 逐条解析：单条坏（手改过？）只丢那条，不让整份流水变空
-        self.compaction.events = meta
-            .get("compaction_events")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| serde_json::from_value(e.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-
-    /// 把 `header.fork` 指的那段**父会话前缀**物化进 `messages`（fork-delta）。
-    ///
-    /// 父的原文不进本会话文件（`header.fork` 只是指针），所以每次载入都要去父文件投影一次。
-    /// 失败给的是**可操作**的错（"改用 Inherit::Brief"），因为 fork 点被父的压缩/压实毁掉是常态。
     fn materialize_fork(&mut self, dir: &Path) -> Result<(), String> {
-        let Some(fork) = &self.journal.header.fork else {
-            return Ok(());
-        };
-        // 子会话第一次 /clear 已将前缀一起收进窗口，不能再插一遍。
-        if self.journal.entries.iter().any(|e| {
-            matches!(e,
-                crate::entry::Entry::Compaction { compaction, .. }
-                    if compaction.kind == crate::entry::CompactionKind::Session
-                        && compaction.range.is_some()
-                        && compaction.path.is_some()
-            )
-        }) {
-            return Ok(());
+        if let Some(fork) = &self.journal.header.fork {
+            let prefix = match Self::fork_prefix(dir, fork, 0) {
+                Ok(prefix) => prefix,
+                // 已归档的前缀完全由本地摘要表示，即使父日志离线也能继续。
+                Err(_) if !self.compaction.windows.is_empty() => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            self.turn_count = prefix.iter().filter(|m| m.starts_turn()).count();
+            if self.compaction.windows.is_empty() {
+                self.prefix_len = prefix.len();
+                self.messages.splice(1..1, prefix);
+            }
         }
-        let prefix = Self::fork_prefix(dir, fork, 0)?;
-        self.prefix_len = prefix.len();
-        self.messages.splice(1..1, prefix);
         Ok(())
     }
 
@@ -935,8 +886,7 @@ impl Session {
         Ok(prefix)
     }
 
-    /// 从会话目录恢复：主路是 `session.jsonl`（header + entry 投影），老会话回退
-    /// `meta.json` + `messages.jsonl`。
+    /// 从 V4 日志恢复压缩后的模型上下文。
     pub fn load(
         dir: &Path,
         config: &Config,
@@ -945,83 +895,31 @@ impl Session {
     ) -> Result<Self, String> {
         let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
         session.resumed = true;
-        session.load_legacy_meta(dir);
-        // 消息来源：**v3 走 entry 流**（`session.jsonl`）；老会话（`messages.jsonl`）兜底读，
-        // 下一次 `save` 就会把真相层重建成 entry 流。
-        let log_path = dir.join(crate::entry::FILE);
-        let mut restored: Vec<Message> = Vec::new();
-        let mut restored_ids: Vec<Option<String>> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-        if log_path.exists() {
-            let (journal, cursor) = crate::entry::read_snapshot(&log_path)?;
-            let proj = crate::entry::project(&journal, None)?;
-            session.persist.saved = journal.entries.len();
-            session.persist.id_offset = journal.id_offset();
-            session.persist.cursor = Some(cursor);
-            if proj.title.is_some() {
-                session.title = proj.title;
-            }
-            session.journal = journal;
-            // 水位在 `-r` 回来之后还算不算数：日志里“压缩”出现在**最后一次用量上报之后**
-            // → 那个上报数是压缩前量的，拿它判水位会一 resume 就再压一次。
-            let (mut last_usage, mut last_compact) = (None, None);
-            for (i, e) in session.journal.entries.iter().enumerate() {
-                match e {
-                    crate::entry::Entry::Usage { .. } => last_usage = Some(i),
-                    crate::entry::Entry::Compaction { .. } => last_compact = Some(i),
-                    _ => {}
-                }
-            }
-            session.compaction.watermark_stale = matches!(
-                (last_compact, last_usage),
-                (Some(c), Some(u)) if c > u
-            );
-            // system prompt 一律按当前配置重建（历史里那份会过时，见 `save` 的注释）
-            let mut msgs = Vec::with_capacity(proj.messages.len());
-            let prompt_id = session.journal.entries.first().map(|e| e.id());
-            for (m, id) in proj.messages.into_iter().zip(proj.ids) {
-                if m.role == "system" && id.as_deref() == prompt_id {
-                    continue; // 只重建开头的提示词，中途插入的 system 属于对话
-                }
-                msgs.push(m);
-                restored_ids.push(id);
-            }
-            restored = msgs;
-            // fork-delta：父前缀住在**父会话文件**里 → 按 header.fork 物化到那个点
-            session.materialize_fork(dir)?;
-        } else {
-            let messages_path = dir.join(MESSAGES_FILE);
-            // **按字节读、逐行容错**：一行坏就整份会话打不开（`-r` 直接报错）比丢那一行差得多。
-            // 两种坏法都得忍：写了一半的残行（对端断死之前 / 手改过的文件），以及被砍在
-            // 多字节字符中间的 UTF-8（`from_utf8_lossy` 会变成 U+FFFD → 那行 JSON 解析失败 → 跳过）。
-            let bytes = fs::read(&messages_path)
-                .map_err(|e| format!("读取会话消息失败 {}: {e}", messages_path.display()))?;
-            let text = String::from_utf8_lossy(&bytes);
-            for (n, line) in text.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<Value>(line) else {
-                    skipped.push(format!("第 {} 行不是合法 JSON", n + 1));
-                    continue;
-                };
-                // 旧 system（提示词 / 窗口摘要）丢掉：按当前提示词重建
-                if value.get("role").and_then(Value::as_str) == Some("system") {
-                    continue;
-                }
-                match serde_json::from_value::<Message>(value) {
-                    Ok(msg) => restored.push(msg),
-                    Err(e) => skipped.push(format!("第 {} 行不是合法消息: {e}", n + 1)),
-                }
-            }
+        if !dir.join(crate::entry::FILE).exists() && dir.join(MESSAGES_FILE).exists() {
+            return Err("不支持旧版 messages.jsonl，需要 v4 session.jsonl".into());
         }
-        if !skipped.is_empty() {
-            // 不静默：丢了什么、丢了几行说清楚（下一次 `save` 就会把这行去掉）
-            crate::notice::warn(format!(
-                "会话消息有 {} 行读不出来，已跳过：{}",
-                skipped.len(),
-                skipped.join(" / ")
-            ));
+        let (journal, cursor) = crate::entry::read_snapshot(&dir.join(crate::entry::FILE))?;
+        let proj = crate::entry::project(&journal, None)?;
+        session.persist.saved = journal.entries.len();
+        session.persist.id_offset = journal.id_offset();
+        session.persist.cursor = Some(cursor);
+        session.title = proj.title;
+        session.journal = journal;
+        session.replay_state()?;
+        session.materialize_fork(dir)?;
+        let initial_system = session
+            .journal
+            .entries
+            .first()
+            .filter(|e| matches!(e.data, EntryData::SystemMessage { .. }))
+            .map(|e| e.id().to_owned());
+        let mut restored = proj.messages;
+        let mut restored_ids = proj.ids;
+        if restored.first().is_some_and(|m| m.role == "system")
+            && restored_ids.first() == Some(&initial_system)
+        {
+            restored.remove(0);
+            restored_ids.remove(0);
         }
         // 防御一：带 tool_calls 却没有 reasoning_content 的 assistant 消息补空串
         // （thinking 模式回放这种历史会被 DeepSeek 判 400）
@@ -1070,17 +968,9 @@ impl Session {
                 "历史里有 {failed_kept} 条「请求失败」记账（不是模型说的话），已标注保留；后面的对话不受影响"
             ));
         }
-        // 视图之外的状态（`system` / `usage` / 压缩流水 / 工具状态）先重放：**必须在下面
-        // 「按 `windows` 重建窗口摘要」之前** —— 那份列表就是从 `compaction_event` 条目补出来的，
-        // 晚于它重建就是空跑（v3 会话从此只剩 `project()` 投影那一份摘要）。
-        session.replay_custom();
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
         // fork 前缀里的也算（它同样是这段对话的"问过几句"）
-        session.turn_count = restored.iter().filter(|m| m.starts_turn()).count()
-            + session.messages[1..1 + session.prefix_len]
-                .iter()
-                .filter(|m| m.starts_turn())
-                .count();
+        session.turn_count += proj.prompts;
         if session.title.is_none() {
             // 旧文件没有 title：从首个用户消息补（不立刻写回，下次 save 就带上了）
             session.title = restored
@@ -1091,172 +981,22 @@ impl Session {
                     _ => None,
                 });
         }
-        // 文件里的旧 system（提示词 / 窗口摘要）都已丢掉 → 按 `windows` 列表**重建**窗口摘要：
-        // 摘要文本随 `head/tail` 配置与提示词变化，重建比留着旧的更准。
-        let window_summaries = session.window_summary_messages()?;
-        // 去重：账本里那条折叠（`compaction{kind:session}`）被 `project()` 投影成一条 assistant
-        // 摘要，而下面又按 `windows` 重建一份 system 摘要 —— 同一块出现两遍（实测：一块窗口的
-        // 头一条就是这份重复体，而且它会被下一次 `/clear` 当成普通消息归档进新块）。
-        // 重建那份才是唯一来源（跟着 `head/tail` 配置走）；`windows` 一份都没有
-        // （`[compaction.session]` 关掉 / 块被删）时才留着投影那份，否则就什么都没了。
-        if !window_summaries.is_empty() {
-            let mut i = 0;
-            while i < restored.len() {
-                if Self::is_fold_summary(&restored[i]) {
-                    restored.remove(i);
-                    if i < restored_ids.len() {
-                        restored_ids.remove(i);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        // 旧格式首次保存或自动追加时，整段历史必须与新消息一起提交。
-        // 这里只建内存账本，不能逐条 record 触发自动落盘，留下只迁了一半的会话。
-        if session.persist.cursor.is_none() {
-            use crate::entry::{Base, Entry};
-            // 旧格式没有逐条时间。首次恢复时保留原消息文件的时间，避免迁移把旧会话排到今天。
-            let legacy_time = fs::metadata(dir.join(MESSAGES_FILE))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(crate::entry::local_timestamp);
-            if let Some(time) = &legacy_time {
-                session.journal.header.timestamp.clone_from(time);
-            }
-            if let Some(title) = &session.title {
-                session.journal.push(Entry::Title {
-                    base: Base::new("", None),
-                    title: title.clone(),
-                    auto: true,
-                })?;
-            }
-            for event in &session.compaction.events {
-                session.journal.push(Entry::Compaction {
-                    base: Base::new("", None),
-                    compaction: crate::entry::Compaction::from_event(event),
-                })?;
-            }
-            for path in &session.compaction.windows {
-                if !session
-                    .compaction
-                    .events
-                    .iter()
-                    .any(|ev| ev.raw_path() == path)
-                {
-                    session.journal.push(Entry::Compaction {
-                        base: Base::new("", None),
-                        compaction: crate::entry::Compaction::from_event(
-                            &context::CompactEvent::Session {
-                                path: path.clone(),
-                                folded: None,
-                                tokens_before: None,
-                            },
-                        ),
-                    })?;
-                }
-            }
-            session.flush_usage();
-            for message in &restored {
-                session.journal.push_with_offset(
-                    Entry::Message {
-                        base: Base::new("", None),
-                        message: message.clone(),
-                    },
-                    0,
-                )?;
-                if let Some(time) = &legacy_time
-                    && let Some(Entry::Message { base, .. }) = session.journal.entries.last_mut()
-                {
-                    base.timestamp.clone_from(time);
-                }
-                restored_ids.push(session.journal.leaf().map(str::to_owned));
-            }
-        }
-        let window_count = window_summaries.len();
-        session.messages.extend(window_summaries);
         session.messages.extend(restored);
-        // 视图的 entry id 表（压缩记账要用）：system + 父前缀 + 窗口摘要（None）+ 自己的
+        // 视图的 entry id 表（压缩记账要用）：system + 父前缀 + 窗口摘要+ 自己的
         let mut ids: Vec<Option<String>> = Vec::with_capacity(session.messages.len());
-        ids.push(session.journal.entries.first().map(|e| e.id().to_string()));
+        ids.push(initial_system);
         // 父级 id 只在父日志内有效，不能成为本会话压缩操作的端点。
         ids.extend(std::iter::repeat_n(None, session.prefix_len));
-        ids.extend(std::iter::repeat_n(None, window_count));
+
         ids.extend(restored_ids);
         debug_assert_eq!(ids.len(), session.messages.len());
         session.ids = ids;
-        // 工具 / 扩展状态：从 `custom` 条目重放（exec 追加聚合、`tool:*` 覆盖）
         // 重放出来的是"日志里那份"（`system` patch 折叠的结果）→ 它就是基线：
         // 下面按配置重建时，两者的差别会被记成一条新 patch（对齐 pi：转录记它有的，配置是期望值，
         // 差别追加成 patch）。
         session.system.logged = Some(system_state(&session.system.prompt));
         session.sync_system(SystemSync::Full);
         Ok(session)
-    }
-
-    /// 账本里的折叠（`compaction{kind:session}`）被投影成的那条消息 —— 正文就是窗口摘要本身
-    /// （`project()` 给的是 `assistant` + `synthetic`，前缀标记与 [`context::window_summary_text`] 共一个）。
-    ///
-    /// 载入时要认得它：`window_summary_messages()` 会按 `compaction.windows` **重建**同一份摘要，
-    /// 投影那份留着就是同一段历史出现两遍，而且它会被下一次 `/clear` 当成普通消息归档进新块。
-    fn is_fold_summary(m: &Message) -> bool {
-        m.synthetic && context::is_window_summary_text(&m.content_text())
-    }
-
-    /// 依次重建窗口摘要。读不到归档时保留日志恢复的原文，供 history 展开。
-    fn window_summary_messages(&mut self) -> Result<Vec<Message>, String> {
-        // 不看 `compaction` 总开关：`/clear` 归档出的窗口块就是要说的历史，启动时一律按
-        // 当前配置的 head/tail（没配 `[compaction.session]` 就用默认 3/5）重算摘要。
-        let session_config = self
-            .config
-            .compaction
-            .as_ref()
-            .and_then(|c| c.session.clone())
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        for (i, block) in self.compaction.windows.iter().enumerate() {
-            let mut dicts = context::load_window_dicts(block);
-            let recovered = dicts.is_empty();
-            if recovered {
-                let messages = match self.compaction.recovered.entry(block.clone()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let Some(mut messages) =
-                            crate::entry::window_history(&self.journal, block)?
-                        else {
-                            continue; // 只有路径、没有范围的旧记录无法恢复。
-                        };
-                        // 第一次 /clear 也收进了不占本地 entry 的父前缀。
-                        if i == 0
-                            && let Some(fork) = &self.journal.header.fork
-                        {
-                            messages.splice(0..0, Self::fork_prefix(&self.path, fork, 0)?);
-                        }
-                        crate::notice::warn(format!(
-                            "窗口归档 {} 无法读取，已从会话日志恢复",
-                            block.display()
-                        ));
-                        e.insert(messages)
-                    }
-                };
-                dicts = messages
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-            }
-            let body = context::summarize_turns(&dicts, session_config.head, session_config.tail);
-            let text = if recovered {
-                context::recovered_window_summary(&body)
-            } else {
-                context::window_summary_text(block, &body)
-            };
-            let mut msg = Message::system(text);
-            msg.compaction = Some(Compaction::session(block.as_path(), None));
-            out.push(msg);
-        }
-        Ok(out)
     }
 
     /// 追加一条用户消息（不含模型调用）。
@@ -1295,7 +1035,7 @@ impl Session {
 
     /// 换掉**整份** system prompt：照抄，给什么就是什么（不拼任何层）。
     ///
-    /// 落成 `custom{system}`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
+    /// 落成 `session/system`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn set_system_override(&mut self, text: String) {
         if self.system.prompt.get(crate::config::PREAMBLE) == Some(text.as_str()) {
@@ -1413,11 +1153,9 @@ impl Session {
         if delta.is_empty() {
             return;
         }
-        self.record(crate::entry::Entry::System {
-            base: crate::entry::Base::new("", None),
+        self.record(EntryData::System {
             verbatim: *verbatim,
             sections: delta,
-            text: None,
         });
         self.system.logged = Some(current);
     }
@@ -1478,8 +1216,7 @@ impl Session {
             return Ok(());
         }
         self.title = Some(title.clone());
-        self.record(crate::entry::Entry::Title {
-            base: crate::entry::Base::new("", None),
+        self.record(EntryData::Title {
             title: title.clone(),
             auto: false,
         });
@@ -1496,8 +1233,7 @@ impl Session {
         if let Some(t) = self.title.clone() {
             self.bus
                 .emit(Topic::Renamed, || json!({"title":t,"auto":true}));
-            self.record(crate::entry::Entry::Title {
-                base: crate::entry::Base::new("", None),
+            self.record(EntryData::Title {
                 title: t,
                 auto: true,
             });
@@ -1568,10 +1304,7 @@ impl Session {
                 // 所以一条条 record 落进日志的顺序就是视图顺序。
                 debug_assert!(self.messages.len() == 1, "内联 fork 只应发生在新会话上");
                 for m in seeded {
-                    let id = self.record(crate::entry::Entry::Message {
-                        base: crate::entry::Base::new("", None),
-                        message: m.clone(),
-                    });
+                    let id = self.record(EntryData::from_message(m.clone()));
                     self.messages.push(m);
                     self.ids.push(id);
                 }
@@ -1579,10 +1312,10 @@ impl Session {
         }
     }
 
-    /// **注入一条上下文消息**（对齐 pi 的 `custom_message`）：模型看得到，用户没说过。
+    /// **注入一条上下文消息**（落盘为 `message/context`）：模型看得到，用户没说过。
     ///
     /// - 投影成一条 **user** 消息，但 `synthetic = true`：**不计轮数、不当标题**；
-    /// - `source = custom:<custom_type>`：`-r` 复盘能看出"这不是人说的"；
+    /// - `source = context:<source>`：`-r` 复盘能看出"这不是人说的"；
     /// - `display = false` → 界面不画（`Message::hidden`），但请求里照样带着。
     ///
     /// 谁用：插件 / 嵌入方要把"外部事实"（测试结果、外部事件、别的 agent 的结论）塞给模型。
@@ -1592,22 +1325,14 @@ impl Session {
         if text.is_empty() {
             return;
         }
-        let id = self.record(crate::entry::Entry::CustomMessage {
-            base: crate::entry::Base::new("", None),
-            custom_type: custom_type.to_string(),
-            content: text.to_string(),
+        let data = EntryData::Context {
+            source: custom_type.into(),
+            text: text.into(),
             display,
-        });
-        let mut msg = Message::user(text);
-        msg.synthetic = true;
-        msg.hidden = !display;
-        msg.source = Some(crate::inbox::Source {
-            session: format!("custom:{custom_type}"),
-            name: None,
-        });
-        // ⚠ 真相层已经写过 `CustomMessage` 了 → 这里**别再写一条 `Message`**，
-        // 否则 `-r` 时 `project()` 会把同一条注入投影成两遍。
-        self.push_injected(msg, id);
+        };
+        let msg = data.message().expect("context 本身是消息");
+        let id = self.record(data);
+        self.push_view(msg, id);
     }
 
     /// 模型请求失败（外部因素：网络 / 服务端错 / 协议错）→ 往历史里补一条 assistant 消息
@@ -1636,17 +1361,7 @@ impl Session {
             self.messages.pop();
             let id = self.ids.pop().flatten();
             if let Some(id) = id {
-                self.push_compaction_ops(vec![crate::entry::Compaction {
-                    kind: crate::entry::CompactionKind::Drop,
-                    target: Some(id),
-                    range: None,
-                    text: None,
-                    path: None,
-                    tool: None,
-                    folded: None,
-                    tokens_before: None,
-                    legacy_details: None,
-                }]);
+                self.record(EntryData::Drop { target: id });
             }
             dropped += 1;
         }
@@ -1695,19 +1410,7 @@ impl Session {
     /// 因此与 `messages` 里那条**一一对应、同序** —— 消费者拿它就能重建对话，不必自己拼增量。
     fn push_message(&mut self, message: Message) {
         // 真相层：一条消息 = 一条 entry（压缩以外的路径**只追加**）
-        let id = self.record(crate::entry::Entry::Message {
-            base: crate::entry::Base::new("", None),
-            message: message.clone(),
-        });
-        self.push_view(message, id);
-    }
-
-    /// [`Session::inject`] 专用：真相层**已经**写过 `Entry::CustomMessage` 了。
-    ///
-    /// 那条 `CustomMessage` 是这条消息的**唯一**真相（`project()` 会把它投影回一条 `synthetic`
-    /// user 消息），所以这里**不再**写 `Entry::Message`，只补内存视图 + 广播事件 ——
-    /// 要是两条都写，`-r` 之后 `project()` 会把同一条注入投影成**两遍**（踩过）。
-    fn push_injected(&mut self, message: Message, id: Option<String>) {
+        let id = self.record(EntryData::from_message(message.clone()));
         self.push_view(message, id);
     }
 
@@ -1725,7 +1428,7 @@ impl Session {
         self.ids.push(id);
         let message = self.messages.last().unwrap();
         let id = self.ids.last().unwrap();
-        if !message.hidden && !message.synthetic && message.role != "system" {
+        if message.visible() {
             self.bus.emit(Topic::MessageCompleted,||{
                 let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
                 json!({"message_id":message_id,"attempt":attempt,"entry_id":id,"status":"completed","message":visible_message(message)})
@@ -1790,10 +1493,14 @@ impl Session {
 
     /// 有上报的请求累计值。旧历史缺上报时不推算、不填零。
     pub fn reported_total(&self) -> Option<i64> {
-        let mut totals = self.journal.entries.iter().filter_map(|entry| match entry {
-            crate::entry::Entry::Message { message, .. } => message.usage.as_ref()?.total_tokens,
-            _ => None,
-        });
+        let mut totals = self
+            .journal
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.data {
+                EntryData::Assistant { usage, .. } => usage.as_ref()?.total_tokens,
+                _ => None,
+            });
         let first = totals.next()?;
         Some(totals.fold(first, i64::saturating_add))
     }
@@ -2181,7 +1888,7 @@ impl Session {
         progress.finish_step(&self.bus);
         // 回合收尾：把本轮新增的工具状态（exec 代码块 / 画布图 / 插件 state）写进日志。
         // 成功失败都做 —— 工具跑过就有状态，不能因为这一轮报错就丢。
-        self.flush_custom_state();
+        self.flush_state();
         let (answer, error) = match &result {
             Ok(answer) => (answer.clone(), None),
             Err(e) => (String::new(), Some(e.to_string())),
@@ -2232,7 +1939,15 @@ impl Session {
                     return Err(e);
                 }
             }
-            TurnInput::Messages(msgs) => self.push_messages(msgs),
+            TurnInput::Messages(msgs) => {
+                if let Some(m) = msgs
+                    .iter()
+                    .find(|m| !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool"))
+                {
+                    return Err(LlmError::Protocol(format!("不支持的消息角色 {}", m.role)));
+                }
+                self.push_messages(msgs);
+            }
             TurnInput::Retry => {
                 // 重试：**不新增提问**。失败留下的 `[请求失败] …` 已经由上面的
                 // `sanitize_history` 清掉了（它每轮都清尾部的本地记账消息）。
@@ -2689,21 +2404,6 @@ impl Session {
                 msg.compaction = Some(Compaction::tool(path));
             }
             self.push_message(msg);
-            // 工具自带落盘（消息里已带指针）→ 也写一条账本形态的 `compaction` entry
-            // （`target`/`text` 无需：消息正文就是最终内容；只要账本信息供 `/stat` / 重开时重建事件）
-            if let Some(path) = spill {
-                self.push_compaction_ops(vec![crate::entry::Compaction {
-                    kind: crate::entry::CompactionKind::Tool,
-                    target: None,
-                    range: None,
-                    text: None,
-                    path: Some(path),
-                    tool: Some(name.to_string()),
-                    folded: None,
-                    tokens_before: None,
-                    legacy_details: None,
-                }]);
-            }
         }
         if !delivered.is_empty() {
             // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
@@ -3460,8 +3160,8 @@ impl Session {
             self.promote()?;
         }
         // 手改状态（或没走完整回合）也要落：只在真变了时才会多写条目
-        self.flush_custom_state();
-        // 会话 cwd 变了就补一条 `cwd_change`。口径是**会话的** cwd（`effective_cwd`：
+        self.flush_state();
+        // 会话 cwd 变了就补一条 `session/cwd`。口径是**会话的** cwd（`effective_cwd`：
         // `config.cwd` > 进程 cwd）：SDK 的 `Pie::open(dir)` 不 chdir，写进程 cwd 会把
         // “这条会话在 dir 里干活”记成别处，`-r` 之后就对不上了。
         let cwd = self.effective_cwd().display().to_string();
@@ -3470,16 +3170,13 @@ impl Session {
             .entries
             .iter()
             .rev()
-            .find_map(|e| match e {
-                crate::entry::Entry::CwdChange { cwd, .. } => Some(cwd.clone()),
+            .find_map(|e| match &e.data {
+                EntryData::Cwd { cwd, .. } => Some(cwd.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| self.journal.header.cwd.clone());
         if cwd != last {
-            self.record(crate::entry::Entry::CwdChange {
-                base: crate::entry::Base::new("", None),
-                cwd,
-            });
+            self.record(EntryData::Cwd { cwd });
         }
         self.commit_entries()?;
         self.bus.emit(Topic::Saved, || json!({}));
@@ -3561,15 +3258,21 @@ impl Session {
             Self::rebase_message(m, &fix);
         }
         for e in &mut self.journal.entries {
-            if let crate::entry::Entry::Compaction { compaction, .. } = e
-                && let Some(p) = &mut compaction.path
-            {
-                let new = fix(p);
-                if let Some(text) = &mut compaction.text {
-                    context::rebase_summary(text, p, &new);
+            let (p, text) = match &mut e.data {
+                EntryData::TurnCompaction(c) | EntryData::SessionCompaction(c) => {
+                    (&mut c.path, &mut c.text)
                 }
-                *p = new;
-            }
+                EntryData::ToolCompaction { path, text, .. } => (path, text),
+                EntryData::Tool {
+                    spill: Some(path),
+                    content: Some(Content::Text(text)),
+                    ..
+                } => (path, text),
+                _ => continue,
+            };
+            let new = fix(p);
+            context::rebase_summary(text, p, &new);
+            *p = new;
         }
         self.view_rev += 1;
     }
@@ -3594,16 +3297,15 @@ impl Session {
     }
 
     /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
-    fn record(&mut self, entry: crate::entry::Entry) -> Option<String> {
-        // 只有**消息**才触发“立即落盘”：用户输入 / 模型回复 / 工具结果。
-        // 记账类 entry（`usage` / `custom` 状态 / `llm_change` / `cwd_change` / 压缩记录）
-        // 走原来的时机（`save`）—— 它们不是“事件”，让每次载入/记账都去碰文件只是噪声。
-        // **system prompt 不算“事件”**：它是 header 的一部分，构造时就会推一条。
-        // 让它触发落盘的话，文件会在 `fork_delta` 写 `header.parent/fork` **之前**就建出来
-        // （header 缺 parent），`load` 也会因为看见 v3 文件而绕开老会话的 `messages.jsonl`。
-        // 第一条真正的消息会把 header + system 一起写下去（`flush_append` 从 `saved` 追加）。
-        let is_message = entry.is_context_message()
-            && !matches!(&entry, crate::entry::Entry::Message { message, .. } if message.role == "system");
+    fn record(&mut self, entry: EntryData) -> Option<String> {
+        // 初始 system 在 fork 头确定前构造，随第一条真实消息一起提交。
+        let is_message = matches!(
+            entry,
+            EntryData::User { .. }
+                | EntryData::Assistant { .. }
+                | EntryData::Tool { .. }
+                | EntryData::Context { .. }
+        );
         let id = match self.journal.push_with_offset(entry, self.persist.id_offset) {
             Ok(()) => self.journal.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
@@ -3654,10 +3356,9 @@ impl Session {
         }
     }
 
-    /// 记一条 `llm_change`（模型 + 思考深度的**当前值**）。
+    /// 记一条 `session/model`（模型 + 思考深度的**当前值**）。
     fn log_llm_change(&mut self) {
-        self.record(crate::entry::Entry::LlmChange {
-            base: crate::entry::Base::new("", None),
+        self.record(EntryData::Model {
             model: self.config.model.clone(),
             effort: self
                 .config
@@ -3721,7 +3422,10 @@ impl Session {
     /// 压缩=entry 之后，**不再需要整份重写**：日志里多一条"这段被摘要替代"的记录即可，
     /// 而原文（`context/` / `windows/`）与历史 entry 都还在 —— 于是 fork 点也不会因为压缩而失效。
     fn maybe_compact_tracked(&mut self) -> (context::CompactStats, Vec<context::CompactEvent>) {
+        self.flush_usage();
         let mut tracked = context::Tracked {
+            protect_active: self.follow_up.state.lock_ok().turn.is_some(),
+            next_id: self.journal.entries.len() + self.persist.id_offset + 1,
             ids: &mut self.ids,
             ops: Vec::new(),
         };
@@ -3752,7 +3456,10 @@ impl Session {
         &mut self,
         mode: context::CompactMode,
     ) -> (context::CompactStats, Vec<context::CompactEvent>) {
+        self.flush_usage();
         let mut tracked = context::Tracked {
+            protect_active: false,
+            next_id: self.journal.entries.len() + self.persist.id_offset + 1,
             ids: &mut self.ids,
             ops: Vec::new(),
         };
@@ -3774,16 +3481,9 @@ impl Session {
     }
 
     /// 把压缩条目逐条追加进日志（`parent_id` 自动续）。
-    fn push_compaction_ops(&mut self, ops: Vec<crate::entry::Compaction>) {
-        // 重开时靠 usage 和 compaction 的先后判断水位是否过时。
-        if !ops.is_empty() && self.compaction.watermark_stale {
-            self.flush_usage();
-        }
-        for compaction in ops {
-            self.record(crate::entry::Entry::Compaction {
-                base: crate::entry::Base::new("", None),
-                compaction,
-            });
+    fn push_compaction_ops(&mut self, ops: Vec<EntryData>) {
+        for op in ops {
+            self.record(op);
         }
     }
 
@@ -3850,22 +3550,40 @@ impl Session {
         self.history_cache.lock_ok()
     }
 
-    /// 真正干活的那版（`history_arc` 唯一的慢路径）。
+    /// 从日志还原原始对话。归档用于模型按需读取，不参与摘要重建。
+    pub fn history_from_log(
+        dir: &Path,
+        log: &crate::entry::Journal,
+    ) -> Result<Vec<Message>, String> {
+        let mut messages = crate::entry::history(log, None)?;
+        if let Some(fork) = &log.header.fork {
+            let i = usize::from(messages.first().is_some_and(|m| m.role == "system"));
+            messages.splice(i..i, Self::fork_prefix(dir, fork, 0)?);
+        }
+        let mut out = Vec::with_capacity(messages.len());
+        Self::expand_into(dir, &messages, &mut out, 0);
+        Ok(out)
+    }
+
     fn expand_history(&self) -> Vec<Message> {
-        let mut out: Vec<Message> = Vec::new();
-        self.expand_into(&self.messages, &mut out, 0);
+        if !self.compaction.events.is_empty()
+            && let Ok(mut history) = Self::history_from_log(&self.path, &self.journal)
+        {
+            if let (Some(first), Some(system)) = (history.first_mut(), self.messages.first())
+                && first.role == "system"
+                && system.role == "system"
+            {
+                *first = system.clone();
+            }
+            return history;
+        }
+        let mut out = Vec::new();
+        Self::expand_into(&self.path, &self.messages, &mut out, 0);
         out
     }
 
-    // 窗口可包含轮次摘要，轮次又可包含工具预览。最多向下展开这两层。
-    fn expand_into(&self, messages: &[Message], out: &mut Vec<Message>, depth: usize) {
+    fn expand_into(dir: &Path, messages: &[Message], out: &mut Vec<Message>, depth: usize) {
         for m in messages {
-            if let Some(Compaction::Session { path, .. }) = &m.compaction
-                && let Some(recovered) = self.compaction.recovered.get(Path::new(path))
-            {
-                out.extend_from_slice(recovered);
-                continue;
-            }
             let raw = m
                 .compaction
                 .as_ref()
@@ -3885,19 +3603,17 @@ impl Session {
                         continue;
                     }
                     // 归档按内容寻址，不改写文件本身。嵌套指针在展开时迁移。
-                    if self.persist.durable
-                        && let Some(name) = self.path.file_name()
-                    {
-                        let from = self.config.storage.sessions().join(STAGING_DIR).join(name);
+                    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+                        let from = parent.join(STAGING_DIR).join(name);
                         for raw in &mut raws {
                             Self::rebase_message(raw, &|p| {
                                 p.strip_prefix(&from)
-                                    .map(|rel| self.path.join(rel))
+                                    .map(|rel| dir.join(rel))
                                     .unwrap_or_else(|_| p.to_owned())
                             });
                         }
                     }
-                    self.expand_into(&raws, out, depth + 1);
+                    Self::expand_into(dir, &raws, out, depth + 1);
                 }
                 // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）。
                 //
@@ -3923,7 +3639,7 @@ impl Session {
                     };
                     out.push(Message {
                         status: m.status,
-                        legacy_failed: m.legacy_failed,
+                        attachments: m.attachments.clone(),
                         ..Message::tool_result(
                             m.tool_call_id.clone().unwrap_or_default(),
                             m.tool_name.clone().unwrap_or_default(),
@@ -3938,31 +3654,30 @@ impl Session {
 
     // `messages[0]` 的两件维护工作：这里的「运行时状态」与下面的 `/clear` 重建。
 
-    /// 从日志里重放「视图之外的状态」（`load` 用）：`system` / `usage` / `compaction_event`
-    /// （各自 last-wins 或累积）与 `custom{tool:<owner>}`（工具 / 插件状态）。
-    ///
-    /// 先扫一遍把要的东西取出来、再应用：`entries` 是借来的，边扫边改 `self` 借不过。
-    fn replay_custom(&mut self) {
+    /// 在同一条父链上恢复提示词、用量、压缩事件和每个 owner 的最新快照。
+    fn replay_state(&mut self) -> Result<(), String> {
         let mut system: Option<crate::config::SystemPrompt> = None;
         let mut usage: Option<UsageTracker> = None;
-        let mut tools: Vec<(String, Value)> = Vec::new();
-        for entry in &self.journal.entries {
-            match entry {
-                crate::entry::Entry::System {
-                    verbatim,
-                    sections,
-                    text,
-                    ..
-                } => {
-                    if *verbatim || sections.is_empty() {
-                        // 整份照抄（老格式只有 `text` 时也走这条）：替换掉之前的一切
-                        let one = text.clone().unwrap_or_else(|| {
-                            sections
-                                .iter()
-                                .find(|s| s.name == crate::config::PREAMBLE)
-                                .map(|s| s.text.clone())
-                                .unwrap_or_default()
-                        });
+        let mut tools = std::collections::BTreeMap::new();
+        for entry in crate::entry::walk(&self.journal, None)? {
+            if let Some(ev) = entry.data.event() {
+                if let EntryData::SessionCompaction(c) = &entry.data {
+                    self.compaction.windows.push(c.path.clone());
+                }
+                self.compaction.events.push(ev);
+                // 工具首次返回的截断预览没有改写已有上下文。
+                if !matches!(entry.data, EntryData::Tool { .. }) {
+                    self.compaction.watermark_stale = true;
+                }
+            }
+            match &entry.data {
+                EntryData::System { verbatim, sections } => {
+                    if *verbatim {
+                        let one = sections
+                            .iter()
+                            .find(|s| s.name == crate::config::PREAMBLE)
+                            .map(|s| s.text.clone())
+                            .unwrap_or_default();
                         system = Some(crate::config::SystemPrompt::verbatim(one));
                     } else {
                         // 分节 patch：**按 name 折叠**到"配置基线"那份上（对齐 pi 的重放语义）。
@@ -3977,40 +3692,16 @@ impl Session {
                         system = Some(base);
                     }
                 }
-                crate::entry::Entry::Usage { usage: u, .. } => usage = Some(u.clone()),
-                crate::entry::Entry::Compaction { compaction, .. } => {
-                    if let Some(ev) = compaction.event() {
-                        if matches!(ev, crate::event::CompactEvent::Session { .. }) {
-                            let path = ev.raw_path().to_path_buf();
-                            // 相同内容复用同一个文件，每次 /clear 仍是独立的历史事件。
-                            if compaction.range.is_some() {
-                                self.compaction.windows.push(path);
-                                self.compaction.events.push(ev);
-                                continue;
-                            }
-                            if !self.compaction.windows.contains(&path) {
-                                self.compaction.windows.push(path);
-                            }
-                        }
-                        // 同一落盘件只留一条（旧日志里 compaction + compaction_event 各一份，
-                        // 归一后会变两条；后者的 folded 更全 → 有就补上）
-                        if let Some(old) = self
-                            .compaction
-                            .events
-                            .iter_mut()
-                            .find(|e| e.raw_path() == ev.raw_path())
-                        {
-                            if old.folded().is_none() && ev.folded().is_some() {
-                                *old = ev;
-                            }
-                        } else {
-                            self.compaction.events.push(ev);
-                        }
-                    }
+                EntryData::Usage { usage: u } => {
+                    usage = Some(u.clone());
+                    self.compaction.watermark_stale = false;
                 }
-                crate::entry::Entry::Custom {
-                    custom_type, data, ..
-                } => tools.push((custom_type.clone(), data.clone())),
+                EntryData::State { owner, data }
+                    if data.get("tools").is_some_and(Value::is_object)
+                        || data.get("hooks").is_some() =>
+                {
+                    tools.insert(owner.clone(), data.clone());
+                }
                 _ => {}
             }
         }
@@ -4019,27 +3710,18 @@ impl Session {
             self.system.logged = Some(system_state(&self.system.prompt));
         }
         if let Some(usage) = usage {
-            self.custom_written
-                .insert("usage".into(), serde_json::to_value(&usage).unwrap());
+            self.usage_written = Some(usage.clone());
             self.usage = usage;
         }
-        for (custom_type, data) in tools {
-            self.replay_tool_state(&custom_type, &data);
+        for (owner, data) in tools {
+            self.replay_tool_state(&owner, &data);
         }
+        Ok(())
     }
 
-    /// 一个 `custom{tool:<owner>}`：**覆盖**（后来者胜）。插件/工具的形状自己定。
-    fn replay_tool_state(&mut self, custom_type: &str, data: &Value) {
-        let Some(owner) = custom_type.strip_prefix("tool:") else {
-            return;
-        };
-        // 新形状：`{"tools": {<工具名>: state}, "hooks": <插件状态>}`（两个键可以只有其一）；
-        // 老数据（`data` 直接就是工具状态）→ 整份当 owner 的
+    fn replay_tool_state(&mut self, owner: &str, data: &Value) {
         let tools = data.get("tools").and_then(Value::as_object);
         let hooks = data.get("hooks");
-        if tools.is_none() && hooks.is_none() {
-            self.state.tool_states().commit(owner, data.clone());
-        }
         if let Some(tools) = tools {
             for (tool, value) in tools {
                 self.state.tool_states().commit(tool, value.clone());
@@ -4048,8 +3730,7 @@ impl Session {
         if let Some(hooks) = hooks {
             self.set_hook_state(owner, hooks.clone());
         }
-        self.custom_written
-            .insert(format!("tool:{owner}"), data.clone());
+        self.state_written.insert(owner.to_owned(), data.clone());
     }
 
     /// 把工具 / 插件状态按**归属**分组：一个插件脚本注册多个工具时共用一份 entry。
@@ -4059,76 +3740,37 @@ impl Session {
     /// 没有 owner 的内置工具（如 `exec`）→ owner = 工具自己的名字。
     fn grouped_tool_states(&self) -> Vec<(String, serde_json::Value)> {
         let owners = self.registry.owners();
-        let mut grouped: std::collections::BTreeMap<String, serde_json::Map<String, Value>> =
-            std::collections::BTreeMap::new();
+        let mut grouped = std::collections::BTreeMap::<String, Value>::new();
         for (tool, value) in self.state.tool_states().snapshot() {
-            let owner = owners.get(&tool).cloned().unwrap_or_else(|| tool.clone());
-            grouped.entry(owner).or_default().insert(tool, value);
+            let owner = owners.get(&tool).unwrap_or(&tool).clone();
+            grouped.entry(owner).or_default()["tools"][tool] = value;
         }
-        // 插件级状态（`set_hook_state` 写的）：同一个归属就跟它的工具共用一条 entry
-        for (owner, data) in self.state.tool_states().hooks_snapshot() {
-            let entry = grouped.entry(owner).or_default();
-            entry.insert("hooks".to_string(), data);
+        for (owner, value) in self.state.tool_states().hooks_snapshot() {
+            grouped.entry(owner).or_default()["hooks"] = value;
         }
-        grouped
-            .into_iter()
-            .map(|(owner, mut data)| {
-                // `"hooks"` 是**保留键**（只有插件状态用它）：工具状态统一包在 `"tools"` 里，
-                // 所以工具叫什么都不可能与它撞
-                let hooks = data.remove("hooks");
-                let mut out = serde_json::Map::new();
-                if !data.is_empty() {
-                    out.insert("tools".to_string(), Value::Object(data));
-                }
-                if let Some(hooks) = hooks {
-                    out.insert("hooks".to_string(), hooks);
-                }
-                (owner, Value::Object(out))
-            })
-            .collect()
+        grouped.into_iter().collect()
     }
 
-    /// 往真相层追加一条 `custom`（工具 / 扩展的状态）。
-    fn push_custom(&mut self, custom_type: &str, data: serde_json::Value) {
-        self.record(crate::entry::Entry::Custom {
-            base: crate::entry::Base::new("", None),
-            custom_type: custom_type.to_string(),
-            data,
-        });
-    }
-
-    /// 把**新增**的状态写进日志：工具状态（`custom{tool:<名字>}`）/ 用量 / 压缩流水。
-    ///
-    /// 判"新增"用内存快照 `custom_written`：工具每次 commit 都是整份覆盖，所以只有**值变了**
-    /// 才写一条 —— 否则每轮都写，日志随调用次数线性膨胀而信息量为零。
-    fn flush_custom_state(&mut self) {
-        // ① 工具状态（`tool:<owner>`，覆盖语义）
-        let mut tools: Vec<(String, serde_json::Value)> = Vec::new();
+    /// 每个 owner 只在快照变化时追加一条 session/state。
+    fn flush_state(&mut self) {
         for (owner, data) in self.grouped_tool_states() {
-            let key = format!("tool:{owner}");
-            if self.custom_written.get(&key) != Some(&data) {
-                tools.push((key, data));
+            if self.state_written.get(&owner) != Some(&data) {
+                self.record(EntryData::State {
+                    owner: owner.clone(),
+                    data: data.clone(),
+                });
+                self.state_written.insert(owner, data);
             }
-        }
-        // 应用（先收集再写：`grouped_tool_states` 借过 `self`）
-        for (key, data) in tools {
-            let owner = key.trim_start_matches("tool:").to_string();
-            self.push_custom(&format!("tool:{owner}"), data.clone());
-            self.custom_written.insert(key, data);
         }
         self.flush_usage();
     }
 
     fn flush_usage(&mut self) {
-        if let Ok(usage) = serde_json::to_value(&self.usage)
-            && self.custom_written.get("usage") != Some(&usage)
-            && usage.as_object().is_some_and(|obj| !obj.is_empty())
-        {
-            self.record(crate::entry::Entry::Usage {
-                base: crate::entry::Base::new("", None),
+        if self.usage_written.as_ref() != Some(&self.usage) {
+            self.record(EntryData::Usage {
                 usage: self.usage.clone(),
             });
-            self.custom_written.insert("usage".to_string(), usage);
+            self.usage_written = Some(self.usage.clone());
         }
     }
 
@@ -4157,14 +3799,14 @@ impl Session {
         self.config.effective_cwd()
     }
 
-    /// 写一份**插件级**状态（键 = 插件名；落盘成 `custom{tool:<插件名>}` 的 `data.hooks`）。
+    /// 写一份**插件级**状态（键 = 插件名；落盘成 `session/state` 的 `data.hooks`）。
     ///
     /// 插件侧走的是动作通道（`actions.submit("set_hook_state", {"owner":…, "data":…})`，
     /// 立即档），它写的就是这一格；这里是同一件事的 Rust 入口（绑定 / 测试 / 以后的内置钩子用）。
     ///
     /// 语义与工具状态一样是**整份覆盖**（合并由插件自己定）：要增量就自己读回来改再写。
     /// **不校验形状** —— 那是插件自己的账。也不当场落盘：`save` 时与已写过的比一下，
-    /// 変了才追一条 `custom`（和工具状态同一个口径）。
+    /// 变化时才追加 `session/state`（和工具状态同一个口径）。
     pub fn set_hook_state(&self, owner: &str, data: Value) {
         self.state.tool_states().commit_hook(owner, data);
     }
@@ -4190,7 +3832,10 @@ impl Session {
             .unwrap_or_default();
         // 归档前的消息条数（`count` 就是它：本次有多少条被压进了窗口块）
         let before = self.messages.len();
+        self.flush_usage();
         let mut tracked = context::Tracked {
+            protect_active: false,
+            next_id: self.journal.entries.len() + self.persist.id_offset + 1,
             ids: &mut self.ids,
             ops: Vec::new(),
         };
@@ -4400,7 +4045,8 @@ impl Session {
             },
             prefix_len: 0,
             ids: Vec::new(),
-            custom_written: HashMap::new(),
+            state_written: HashMap::new(),
+            usage_written: None,
             usage: UsageTracker::default(),
             attachments: Attachments {
                 files: HashMap::new(),
@@ -4418,10 +4064,7 @@ impl Session {
         };
         // 视图第 0 条（system prompt）也要有对应的 entry，否则 `save` 的"只追加"判断永远不成立
         let first = session.messages[0].clone();
-        let id = session.record(crate::entry::Entry::Message {
-            base: crate::entry::Base::new("", None),
-            message: first,
-        });
+        let id = session.record(EntryData::from_message(first));
         session.ids.push(id);
         session.attach_routes();
         session
@@ -4535,7 +4178,7 @@ impl Session {
         }
     }
 
-    /// 宣告"这个**会话**正在跑"：写一条 `custom{runtime}`（pid / started），并**持有**
+    /// 宣告"这个**会话**正在跑"：写一条 `session/state (runtime)`（pid / started），并**持有**
     /// `<会话目录>/.running` 的独占锁。
     ///
     /// 返回的 `File` 必须活到进程结束（drop 即释放锁）。那个锁是"还有进程活着"的
@@ -4647,17 +4290,14 @@ impl Session {
             }
         }
         let snapshot = data.to_string();
-        self.record(crate::entry::Entry::Custom {
-            base: crate::entry::Base::new("", None),
-            custom_type: "runtime".to_string(),
+        self.record(EntryData::State {
+            owner: "runtime".into(),
             data,
         });
-        // `custom` 是记账类 entry，`record` 不会为它立即落盘 —— 手动存一次，
-        // 否则「刚起来就被杀」时父侧连 pid 都读不到。
         self.save()?;
         // 顺手留一份**当前快照**（[`crate::tree::RUNTIME_MARKER`]）：扫子会话的人（TUI 每秒 /
         // `/task` 面板 / 补全）读它就能拿到最新一条，不必把整个 `session.jsonl` 读一遍。
-        // 它只是缓存 —— 真相仍是日志里那条 `custom{runtime}`，写失败不影响上面那个；
+        // 它只是缓存 —— 真相仍是日志里那条 `session/state (runtime)`，写失败不影响上面那个；
         // 所以走 `write_swap`（只原子、不 fsync）：SDK 批量 fork 几千个子会话时
         // `write_atomic` 那笔 `sync_all` 要好几秒。
         if let Err(e) = crate::storage::write_swap(
@@ -5082,16 +4722,40 @@ mod tests {
         p
     }
 
-    /// 手写一个会话目录（`meta.json` + `messages.jsonl`）——测 `load` 用。
     fn write_session(dir: &Path, meta: Value, messages: &[Value]) {
+        use crate::entry::{FILE, Header, Journal, Parent, commit};
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
-        let mut body = String::new();
+        let mut header = Header::new(
+            dir.file_name().unwrap().to_string_lossy(),
+            meta["cwd"].as_str().unwrap_or("/tmp"),
+        );
+        header.parent = meta["parent"]
+            .as_str()
+            .map(|s| Parent { session: s.into() });
+        let mut log = Journal {
+            header,
+            entries: vec![],
+        };
         for m in messages {
-            body.push_str(&serde_json::to_string(m).unwrap());
-            body.push('\n');
+            log.push(EntryData::from_message(
+                serde_json::from_value(m.clone()).unwrap(),
+            ))
+            .unwrap();
         }
-        std::fs::write(dir.join("messages.jsonl"), body).unwrap();
+        if let Some(name) = meta["title"].as_str() {
+            log.push(EntryData::Title {
+                title: name.into(),
+                auto: false,
+            })
+            .unwrap();
+        }
+        if let Some(v) = meta.get("usage") {
+            log.push(EntryData::Usage {
+                usage: serde_json::from_value(v.clone()).unwrap(),
+            })
+            .unwrap();
+        }
+        commit(&dir.join(FILE), None, &log.header, &log.entries).unwrap();
     }
 
     fn usage(prompt: i64) -> Usage {
@@ -5217,7 +4881,7 @@ mod tests {
         assert!(s.title.is_none(), "标题也不该从 agent 的话里取");
     }
 
-    /// `announce_running`：写 `custom{runtime}`（pid 落盘）+ 持有 `.running` 的独占锁；
+    /// `announce_running`：写 `session/state (runtime)`（pid 落盘）+ 持有 `.running` 的独占锁；
     /// drop 掉租约锁就释放（`task` 判活靠的正是这个"锁在不在"）。
     #[test]
     fn announce_running_records_pid_and_holds_the_lease() {
@@ -5229,7 +4893,7 @@ mod tests {
 
         let raw = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         assert!(
-            raw.contains("\"custom_type\":\"runtime\""),
+            raw.contains("\"owner\":\"runtime\""),
             "runtime entry 该落盘：{raw}"
         );
         assert!(
@@ -5292,13 +4956,14 @@ mod tests {
         let _first = s.announce_running().expect("第一个该拿到");
         let before = std::fs::read_to_string(s.path.join(crate::entry::FILE))
             .unwrap()
-            .matches("custom_type\":\"runtime")
+            .matches("owner\":\"runtime")
             .count();
         assert!(s.announce_running().is_none(), "锁被占 → 拿不到");
         let after = std::fs::read_to_string(s.path.join(crate::entry::FILE))
             .unwrap()
-            .matches("custom_type\":\"runtime")
+            .matches("owner\":\"runtime")
             .count();
+        assert_eq!(before, 1);
         assert_eq!(after, before, "拿不到锁就不该再写一条 runtime");
     }
 
@@ -5551,7 +5216,7 @@ mod tests {
         assert_eq!(s.messages[2].content_text(), "补充一句");
     }
 
-    /// 覆盖要落盘（`custom{system}`，last-wins）：`-r` 之后还在 —— 否则注入的角色提示
+    /// 覆盖要落盘（`session/system`，last-wins）：`-r` 之后还在 —— 否则注入的角色提示
     /// 会在恢复会话时静默消失。
     #[test]
     fn system_override_survives_save_and_load() {
@@ -5601,9 +5266,7 @@ mod tests {
         // 会话文件：system 那条 message 带分节；还有一条 `system` 快照条目（同内容）
         let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
         let log = crate::entry::parse(&text).expect("parse");
-        let crate::entry::Entry::Message { message, .. } = &log.entries[0] else {
-            panic!("第一条应当是 system 消息")
-        };
+        let message = log.entries[0].data.message().unwrap();
         let names: Vec<&str> = message
             .sections
             .as_ref()
@@ -5656,7 +5319,7 @@ mod tests {
         s.save().expect("save");
         let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
         assert!(
-            !text.contains("\"type\":\"system\""),
+            !text.contains("\"type\":\"session/system\""),
             "没变化就不该有 `system` 条目：{text}"
         );
 
@@ -5670,21 +5333,18 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
         let last_sys = text
             .lines()
-            .rfind(|l| l.contains("\"type\":\"system\""))
+            .rfind(|l| l.contains("\"type\":\"session/system\""))
             .expect("有 system 条目");
         let entry: crate::entry::Entry =
             crate::entry::parse(&format!("{}\n{last_sys}\n", text.lines().next().unwrap()))
                 .expect("parse")
                 .entries
                 .first()
-                .and_then(|e| match e {
-                    crate::entry::Entry::System { .. } => Some(e.clone()),
-                    _ => None,
-                })
+                .cloned()
                 .unwrap_or_else(|| panic!("最后一条应当是 system：{last_sys}"));
-        let crate::entry::Entry::System {
+        let EntryData::System {
             sections, verbatim, ..
-        } = entry
+        } = entry.data
         else {
             unreachable!()
         };
@@ -5733,7 +5393,7 @@ mod tests {
         assert!(last.synthetic && last.hidden, "注入的：synthetic + hidden");
         assert_eq!(
             last.source.as_ref().map(|s| s.session.as_str()),
-            Some("custom:checks")
+            Some("context:checks")
         );
 
         // 父 → 子 递话：按 `children/<名字>` 解析，落进子的收件箱
@@ -5758,7 +5418,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// [`Session::inject`]（对齐 pi 的 `custom_message`）：模型看得到、用户没说过、`-r` 还在；
+    /// [`Session::inject`]（落盘为 `message/context`）：模型看得到、用户没说过、`-r` 还在；
     /// `display=false` 只是界面不画。注入的消息**不计轮数、不当标题**。
     #[test]
     fn inject_lands_in_context_without_being_a_turn() {
@@ -5778,7 +5438,7 @@ mod tests {
         assert!(last.hidden, "display=false → 界面不画");
         assert_eq!(
             last.source.as_ref().map(|x| x.session.as_str()),
-            Some("custom:checks"),
+            Some("context:checks"),
             "-r 复盘能看出出处"
         );
         // 发出去的请求里照样带着（`hidden` 只影响渲染）
@@ -6074,11 +5734,11 @@ mod tests {
         );
         assert_eq!(&path, &block);
 
-        // save → load：流水跟着日志里的 `custom` 条目往返（与消息里的指针同一趟车）
-        s.save().expect("save"); // 落盘形状：类型看 `kind` 标签，不再写冗余的 `level`
+        // save → load：压缩记录同时还原事件与消息指针
+        s.save().expect("save");
         let saved = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         let log = saved.as_str();
-        assert!(log.contains("\"kind\":\"session\""), "{log}");
+        assert!(log.contains("\"type\":\"compaction/session\""), "{log}");
         assert!(!log.contains("\"level\""), "{log}");
         let back =
             Session::load(&s.path, &s.config, s.llm.clone(), s.registry.clone()).expect("load");
@@ -6124,7 +5784,7 @@ mod tests {
 
         let log = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         assert_eq!(
-            log.matches("\"type\":\"compaction\"").count(),
+            log.matches("\"type\":\"compaction/session\"").count(),
             2,
             "两次 `/clear` 各要有一条会话级折叠：{log}"
         );
@@ -6163,7 +5823,7 @@ mod tests {
         back.save().expect("save");
         let log = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         assert_eq!(
-            log.matches("\"type\":\"compaction\"").count(),
+            log.matches("\"type\":\"compaction/session\"").count(),
             2,
             "两次 `/clear` 就两条，不该重写或重复：{log}"
         );
@@ -6469,7 +6129,7 @@ mod tests {
         assert!(!entry(Some(0)).usable(), "0 = 已被标失效");
     }
 
-    /// 插件工具的裸 JSON（`tool:<owner>` 的 `data.tools`）跟着 `session.jsonl` 往返；
+    /// 插件工具的裸 JSON（`session/state` 的 `data.tools`）跟着 `session.jsonl` 往返；
     /// `reset` 清掉、`/clear` 不动。
     #[test]
     fn tool_states_survive_save_and_load() {
@@ -6888,81 +6548,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 窗口摘要在 `load` 时要**重建**回来：文件里的旧 system 被丢掉，但 `meta.windows`
-    /// 记着窗口块，按当前 `head/tail` 重新生成摘要 system 消息。
-    /// （不重建的话 resume 后模型就看不到被归档的历史了。）
     #[test]
-    fn load_rebuilds_window_summaries() {
+    fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         let _g = env_lock();
         let dir = pie_dir_tmp("win");
-        std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
-        let block = storage()
-            .session_context("test-session")
-            .join("session-abc.txt");
-        let raw = json!([
-            {"role": "user", "content": "旧问题"},
-            {"role": "assistant", "content": "旧答复"}
-        ]);
-        std::fs::write(&block, serde_json::to_string(&raw).unwrap()).unwrap();
-        let path = dir.join("s.jsonl");
-        let meta = json!({
-            "windows": [block.display().to_string()],
-            "usage": {"calls": 1}
-        });
-        write_session(
-            &path,
-            meta,
-            &[json!({"role": "user", "content": "当前问题"})],
-        );
-
-        let config = Config {
-            compaction: Some(config::CompactionConfig::default()),
+        let path = dir.join("s");
+        let mut s = Session::at(path.clone(), &Config::default(), llm(), registry());
+        for i in 0..6 {
+            s.push_user(&format!("问题{i}"));
+            s.push_message(Message {
+                role: "assistant".into(),
+                content: Some(Content::Text(format!("答复{i}"))),
+                ..Default::default()
+            });
+        }
+        s.clear_window().unwrap();
+        s.push_user("当前问题");
+        s.save().unwrap();
+        let saved = serde_json::to_value(&s.messages[1..]).unwrap();
+        let block = s.compaction.windows[0].clone();
+        std::fs::remove_file(&block).unwrap();
+        let policy = config::CompactionConfig {
+            session: Some(config::SessionCompaction { head: 1, tail: 1 }),
+            ..Default::default()
+        };
+        let cfg = Config {
+            compaction: Some(policy),
             ..Config::default()
         };
-        let mut s = Session::load(&path, &config, llm(), registry()).expect("load");
-        assert_eq!(s.messages.len(), 3, "system prompt + 窗口摘要 + 真实消息");
-        assert_eq!(s.messages[0].role, "system");
-        assert!(s.messages[0].compaction.is_none(), "第一条是当前提示词");
-        assert!(
-            matches!(s.messages[1].compaction, Some(Compaction::Session { .. })),
-            "窗口摘要要重建回来"
-        );
-        let text = s.messages[1].content_text();
-        assert!(context::is_window_summary_text(&text), "{text}");
-        assert!(
-            text.starts_with(&format!("<window_summary path=\"{}\">", block.display())),
-            "重建的窗口摘要要是 `<window_summary path=…>`：{text}"
-        );
-        assert!(text.contains("<user>旧问题</user>"), "{text}");
-        assert!(text.contains("<assistant>旧答复</assistant>"), "{text}");
-        assert!(text.ends_with("</window_summary>"), "{text}");
-        assert!(text.contains("旧问题") && text.contains("旧答复"), "{text}");
-        assert_eq!(s.messages[2].role, "user");
-        assert_eq!(s.turn_count, 1, "window 摘要不是轮次");
-        s.save().unwrap();
-        fs::remove_file(path.join(META_FILE)).unwrap();
-        let back = Session::load(&path, &config, llm(), registry()).unwrap();
+        let back = Session::load(&path, &cfg, llm(), registry()).unwrap();
         assert_eq!(back.compaction.windows, vec![block]);
-        assert_eq!(back.messages[1].content_text(), text);
-        assert_eq!(back.messages[2].content_text(), "当前问题");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 老会话里账本投影的折叠摘要还是旧 `[历史窗口:` 文本：`is_fold_summary` 两种都要认，
-    /// 否则 load 时会和新重建的 `<window_summary>` 摘要重复一份。
-    #[test]
-    fn is_fold_summary_accepts_legacy_and_xml_formats() {
-        let mut old = Message::system("[历史窗口: /tmp/w]\n\n1. 用户: 旧问题\n   pie: 旧答复");
-        old.synthetic = true;
-        assert!(Session::is_fold_summary(&old));
-        let mut new = Message::system(
-            "<window_summary path=\"/tmp/w\">\n<user>旧问题</user>\n</window_summary>",
+        assert_eq!(back.turn_count, s.turn_count);
+        assert_eq!(serde_json::to_value(&back.messages[1..]).unwrap(), saved);
+        assert_eq!(
+            back.history().iter().filter(|m| m.role == "user").count(),
+            7
         );
-        new.synthetic = true;
-        assert!(Session::is_fold_summary(&new));
-        let mut plain = Message::system("普通 system 消息");
-        plain.synthetic = true;
-        assert!(!Session::is_fold_summary(&plain));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// TUI resume 回放用：`history()` 按消息顺序展开压缩指针。
@@ -7326,7 +6948,10 @@ mod tests {
         // ① 只追加：旧内容逐字节保留（没有压实重写）
         let after = std::fs::read_to_string(&file).unwrap();
         assert!(after.starts_with(&before), "文件被重写了：\n{after}");
-        assert!(after.contains("\"kind\":\"turn\""), "缺少压缩条目：{after}");
+        assert!(
+            after.contains("\"type\":\"compaction/turn\""),
+            "缺少压缩条目：{after}"
+        );
         // ② 旧 fork 点仍然有效（父压缩不再让子会话失效）
         let reloaded_log = crate::entry::read(&file).unwrap();
         assert!(
@@ -7534,7 +7159,7 @@ mod tests {
         });
     }
 
-    /// 一个插件脚本注册多个工具 → **一份** `tool:<owner>` entry（`data.tools` 自描述），
+    /// 一个插件脚本注册多个工具 → **一份** `session/state` entry（`data.tools` 自描述），
     /// 载入时按 `data.tools` 拆回各工具；老数据（直接是状态）仍能读。
     #[test]
     fn tool_states_are_grouped_by_owner() {
@@ -7556,8 +7181,11 @@ mod tests {
         s.save().expect("save");
 
         let text = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
-        assert!(text.contains("\"custom_type\":\"tool:gh\""), "{text}");
-        assert!(!text.contains("tool:gh_issue"), "同 owner 只写一条：{text}");
+        assert!(text.contains("\"owner\":\"gh\""), "{text}");
+        assert!(
+            !text.contains("\"owner\":\"gh_issue\""),
+            "同 owner 只写一条：{text}"
+        );
 
         let back = Session::load(&s.path, &config, llm(), registry()).expect("load");
         let states = back.state.tool_states();
@@ -7583,18 +7211,23 @@ mod tests {
         let mut s = Session::new(&config, Some(&dir.join("hook.jsonl")), llm(), reg);
         s.set_hook_state("gh", json!({"cursor": "e42"}));
         s.set_hook_state("tagbot", json!({"turns": 2}));
+        s.state.tool_states().commit("hooks", json!(1));
+        s.set_hook_state("hooks", json!(2));
         s.state
             .tool_states()
             .commit("gh_issue", json!({"repo": "o/r"}));
         s.save().expect("save");
 
         let text = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
-        assert!(text.contains("\"custom_type\":\"tool:gh\""), "{text}");
+        assert!(text.contains("\"owner\":\"gh\""), "{text}");
         assert!(
-            text.contains("\"custom_type\":\"tool:tagbot\""),
+            text.contains("\"owner\":\"tagbot\""),
             "纯钩子插件也有 entry：{text}"
         );
-        assert!(!text.contains("tool:gh_issue"), "同 owner 只写一条：{text}");
+        assert!(
+            !text.contains("\"owner\":\"gh_issue\""),
+            "同 owner 只写一条：{text}"
+        );
 
         let mut back = Session::load(&s.path, &config, llm(), registry()).expect("load");
         assert_eq!(
@@ -7605,6 +7238,8 @@ mod tests {
             back.state.tool_states().hook("tagbot"),
             Some(json!({"turns": 2}))
         );
+        assert_eq!(back.state.tool_states().get("hooks"), Some(json!(1)));
+        assert_eq!(back.state.tool_states().hook("hooks"), Some(json!(2)));
         // 同一个 owner 的工具状态与插件状态都在（两格不互踩）
         assert_eq!(
             back.state.tool_states().get("gh_issue"),
@@ -7614,7 +7249,7 @@ mod tests {
         back.save().expect("save again");
         let after = std::fs::read_to_string(s.path.join(crate::entry::FILE)).unwrap();
         assert_eq!(
-            after.matches("\"custom_type\":\"tool:tagbot\"").count(),
+            after.matches("\"owner\":\"tagbot\"").count(),
             1,
             "没变就不重写：{after}"
         );
@@ -7805,55 +7440,19 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// 压缩事件的读回：旧键名（`raw_path` / `raw_hash` / 冗余 `level`）与新键名（`path` / `hash`）
-    /// 都能读（前者靠 `#[serde(alias)]`）；类型看 `kind`，坏的那条（未知 `kind`）只丢它自己。
     #[test]
-    fn legacy_and_current_event_keys_both_load() {
-        let config = Config::default();
-        let dir = tmp("legacy-events");
-        let old_path = PathBuf::from("/tmp/pie-legacy/context/bash-0123456789abcdef");
-        let new_path = PathBuf::from("/tmp/pie-legacy/context/bash-fedcba9876543210");
-        let meta = json!({
-            "compaction_events": [
-                {"ts": 1, "level": 1, "kind": "tool", "tool": "bash",
-                 "raw_path": old_path.display().to_string(), "raw_hash": "0123456789abcdef"},
-                {"ts": 2, "level": 3, "kind": "session",
-                 "raw_path": "/tmp/pie-legacy/context/session-ff", "raw_hash": "ff", "summary": "旧摘要"},
-                {"ts": 3, "kind": "tool", "tool": "bash",
-                 "path": new_path.display().to_string(), "hash": "fedcba9876543210"},
-                {"ts": 4, "kind": "some-future-kind"},
-            ]
-        });
-        write_session(&dir, meta, &[]);
-
-        let s = Session::load(&dir, &config, llm(), registry()).expect("load");
-        assert_eq!(
-            s.compaction.events.len(),
-            3,
-            "未知 kind 只丢那条：{:?}",
-            s.compaction.events
-        );
-        assert_eq!(s.compaction.events[0].level(), 1);
-        assert_eq!(
-            s.compaction.events[0].raw_path(),
-            old_path.as_path(),
-            "旧键 raw_path"
-        );
-        match &s.compaction.events[1] {
-            context::CompactEvent::Session { path, .. } => {
-                assert_eq!(
-                    path.as_path(),
-                    std::path::Path::new("/tmp/pie-legacy/context/session-ff")
-                );
-            }
-            other => panic!("期望会话级事件：{other:?}"),
-        }
-        assert_eq!(
-            s.compaction.events[2].raw_path(),
-            new_path.as_path(),
-            "新键 path"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+    fn v3_session_is_rejected_without_rewriting() {
+        let dir = tmp("v3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::entry::FILE);
+        let raw = r#"{"type":"session","format":3,"id":"s","timestamp":"0","cwd":"/"}"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = Session::open(&dir, &Config::default(), llm(), registry())
+            .err()
+            .unwrap();
+        assert!(err.contains("v3") && err.contains("v4"), "{err}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 落盘把 C1 控制符 / U+2028 转义掉：否则按「Unicode 行边界」切行的读者（`splitlines()`）
@@ -8165,41 +7764,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_history_survives_first_save_and_autosave() {
-        let config = Config::default();
-        for autosave in [false, true] {
-            let dir = tmp(&format!("legacy-migration-{autosave}"));
-            write_session(
-                &dir,
-                json!({"title":"旧标题", "usage":{"calls":3}}),
-                &[
-                    json!({"role":"user","content":"旧问题"}),
-                    json!({"role":"assistant","content":"旧回复"}),
-                ],
-            );
-            let open = || Session::load(&dir, &config, llm(), registry()).unwrap();
-            let mut s = open();
-            assert!(!dir.join(crate::entry::FILE).exists());
-            if autosave {
-                s.push_user("新问题");
-            } else {
-                s.save().unwrap();
-            }
-            drop(s);
-            fs::remove_file(dir.join(META_FILE)).unwrap();
-            let mut back = open();
-            assert_eq!(back.turn_count, 1 + usize::from(autosave));
-            assert_eq!(back.messages[1].content_text(), "旧问题");
-            assert_eq!(back.messages[2].content_text(), "旧回复");
-            assert_eq!(back.title.as_deref(), Some("旧标题"));
-            assert_eq!(back.usage.calls, 3);
-            back.save().unwrap();
-            assert_eq!(open().messages.len(), back.messages.len());
-            fs::remove_dir_all(dir).unwrap();
-        }
+    fn legacy_messages_are_not_migrated() {
+        let dir = tmp("legacy-messages");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MESSAGES_FILE), "{}").unwrap();
+        assert!(Session::open(&dir, &Config::default(), llm(), registry()).is_err());
+        assert!(!dir.join(crate::entry::FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// **向后兼容**：旧版写下的会话（含未知字段 / 旧 system / null token）必须能读。
     #[test]
     fn load_drops_stale_system_and_fills_reasoning() {
         let config = Config::default();
@@ -8415,32 +7988,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&s.path);
     }
 
-    /// 一行坏就整份会话打不开（`-r` 报错）比丢那一行差得多：残行 / 非法 UTF-8 都要忍。
     #[test]
-    fn load_skips_unreadable_lines_instead_of_failing() {
-        let config = Config::default();
+    fn invalid_complete_lines_fail_with_line_number() {
         let dir = tmp("half-written");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("meta.json"), json!({"windows": []}).to_string()).unwrap();
-        // 1) 正常行  2) 写了一半的残行  3) 被砍在多字节字符中间的 UTF-8  4) 正常行
-        let mut body: Vec<u8> = Vec::new();
-        body.extend_from_slice(b"{\"role\":\"user\",\"content\":\"hi\"}\n");
-        body.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"\xe5\xa5\n");
-        body.extend_from_slice(b"{\"role\":\"user\",\"content\":\"\xe4\xbd");
-        body.push(b'\n');
-        body.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"ok\"}\n");
-        std::fs::write(dir.join("messages.jsonl"), body).unwrap();
-
-        let s =
-            Session::load(&dir, &config, llm(), registry()).expect("残行不该让整份会话读不出来");
-        let kept: Vec<String> = s
-            .messages
-            .iter()
-            .filter(|m| m.role == "user" || m.role == "assistant")
-            .map(|m| m.content_text())
-            .collect();
-        assert_eq!(kept, ["hi", "ok"], "好的行要留下：{kept:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        write_session(&dir, json!({}), &[json!({"role":"user","content":"hi"})]);
+        let path = dir.join(crate::entry::FILE);
+        let body = std::fs::read(&path).unwrap();
+        for bad in [b"{\n".as_slice(), b"\xe5\xa5\n"] {
+            std::fs::write(&path, [body.as_slice(), bad].concat()).unwrap();
+            let err = Session::load(&dir, &Config::default(), llm(), registry())
+                .err()
+                .unwrap();
+            assert!(err.contains("第 3 行"), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `set_cwd` 广播 `cwd_changed`：**发在 cwd 生效之后**，`to` 是 canonical 后的新目录；
@@ -8654,6 +8215,33 @@ mod audit_replay {
             let _ = fs::remove_dir_all(&self.0.storage.root);
         }
     }
+    #[test]
+    fn steer_counts_as_input_but_keeps_inflight_steps() {
+        let mut c = Case::new("steer-compaction");
+        c.0.auto_compact_threshold = Some(1000);
+        let mut s = c.make("s");
+        s.push_user("first");
+        s.push_message(Message::assistant("step"));
+        let mut steer = Message::user("correction");
+        steer.follow_up = Some(FollowUpMode::Steer);
+        s.push_messages(vec![steer]);
+        s.follow_up.state.lock_ok().turn = Some("active".into());
+        s.usage.prompt_tokens = Some(5000);
+        assert_eq!(s.maybe_compact_tracked().0.turns, 0);
+        s.follow_up.state.lock_ok().turn = None;
+        assert_eq!(s.compact(context::CompactMode::Turns).turns, 1);
+        s.save().unwrap();
+        let back = c.open(&s.path);
+        assert_eq!(back.turn_count, 2);
+        assert_eq!(
+            back.messages.last().unwrap().follow_up,
+            Some(FollowUpMode::Steer)
+        );
+        assert_eq!(
+            serde_json::to_value(&back.messages[1..]).unwrap(),
+            serde_json::to_value(&s.messages[1..]).unwrap()
+        );
+    }
     #[tokio::test]
     async fn auto_compaction_records_each_event_once() {
         let mut c = Case::new("auto-event");
@@ -8743,7 +8331,7 @@ mod audit_replay {
         let check = |m: &Message| {
             assert_eq!(m.content_text(), "hidden");
             assert!(m.hidden && m.synthetic);
-            assert_eq!(m.source.as_ref().unwrap().session, "custom:test");
+            assert_eq!(m.source.as_ref().unwrap().session, "context:test");
         };
         check(&child.history()[1]);
         let dir = child.session_dir().unwrap();
@@ -8924,9 +8512,9 @@ mod audit_replay {
         crate::entry::create(&path, &s.journal.header).unwrap();
         crate::entry::append(
             &path,
-            &crate::entry::Entry::Message {
+            &crate::entry::Entry {
                 base: crate::entry::Base::new("e2", None),
-                message: Message::user("one"),
+                data: EntryData::from_message(Message::user("one")),
             },
         )
         .unwrap();
@@ -8987,6 +8575,62 @@ mod audit_replay {
         let back = hist(&c.open(&d));
         assert!(back.iter().any(|m| m == "writer A"), "{back:?}");
     }
+    #[test]
+    fn nested_compaction_roundtrips_all_three_levels_without_archives() {
+        let mut c = Case::new("three-levels");
+        c.0.compaction.as_mut().unwrap().tool = Some(config::ToolCompaction {
+            head: 1,
+            tail: 1,
+            keep_last_steps: 1,
+        });
+        let mut s = c.make("main");
+        s.push_user("inspect");
+        let call = |id: &str| Message {
+            role: "assistant".into(),
+            reasoning_content: Some("checking".into()),
+            tool_calls: Some(vec![crate::llm::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: crate::llm::FunctionCall {
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            ..Default::default()
+        };
+        s.push_message(call("call"));
+        let mut result = Message::tool_result("call", "bash", "one\ntwo\nthree");
+        result.status = Some(crate::tools::Status::Failed);
+        s.push_message(result);
+        // 最近一批工具受保护，只压缩前一批。
+        s.push_message(call("retry"));
+        s.push_message(Message::tool_result("retry", "bash", "ok"));
+        s.push_message(Message::assistant("done"));
+        s.push_user("next");
+        let original = serde_json::to_value(&s.messages[1..]).unwrap();
+        for level in 1..=3 {
+            match level {
+                1 => assert_eq!(s.compact(context::CompactMode::Tools).tools, 1),
+                2 => assert_eq!(s.compact(context::CompactMode::Turns).turns, 1),
+                _ => assert_eq!(s.clear_window().unwrap(), 1),
+            }
+            s.save().unwrap();
+            assert_eq!(s.compaction.events.len(), level);
+            fs::remove_file(s.compaction.events.last().unwrap().raw_path()).unwrap();
+            let back = c.open(&s.path);
+            assert_eq!(s.ids, back.ids);
+            assert_eq!(
+                serde_json::to_value(&s.messages[1..]).unwrap(),
+                serde_json::to_value(&back.messages[1..]).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&back.history()[1..]).unwrap(),
+                original
+            );
+            s = back;
+        }
+    }
+
     #[test]
     fn compacted_turn_keeps_tool_history() {
         let c = Case::new("compact");

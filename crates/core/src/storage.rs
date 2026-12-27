@@ -299,15 +299,9 @@ impl Storage {
         self.sessions().join(id)
     }
 
-    /// **老会话**的元数据：`<id>/meta.json`（已退场）。新会话的用量 / 标题 / 工具状态都在
-    /// `session.jsonl` 里，这个路径只为读老会话而存在。
-    pub fn session_meta(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("meta.json")
-    }
-
-    /// **老会话**的消息文件：`<id>/messages.jsonl`（新会话一行一条 entry 在 `session.jsonl`）。
-    pub fn session_messages(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("messages.jsonl")
+    /// 会话日志文件。
+    pub fn session_log(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join(crate::entry::FILE)
     }
 
     /// 会话内的压缩原文目录：`<id>/context/`（随会话目录一起被删）。
@@ -489,7 +483,7 @@ impl Storage {
         Ok(path)
     }
 
-    /// **覆盖写**一个文件（先写同目录临时件再 rename）：会话的 `session.jsonl` 这类**可变**
+    /// **覆盖写**一个文件（先写同目录临时件再 rename）：快照这类**可变**
     /// 文件走这条。
     ///
     /// 与 [`Storage::store`] 的分界：那边是「名字代表内容 —— 同内容只落一份、已存在就不动」，
@@ -1396,14 +1390,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `write_file` 是**覆盖**语义（会话的 `session.jsonl` 走这条）；`store` 仍是内容寻址
+    /// `write_file` 是**覆盖**语义；`store` 仍是内容寻址
     /// （同名不重写）。两者共用同一个原子写实现 —— ⚠ 拿 `store` 写 `session.jsonl`，第二次保存会**静默不更新**。
     #[test]
     fn write_file_overwrites_while_store_stays_content_addressed() {
         let dir = std::env::temp_dir().join(format!("pie-write-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
-        let path = storage.session_meta("chat-1");
+        let path = storage.session_dir("chat-1").join("test-data");
         storage.write_file(&path, b"one").unwrap();
         storage.write_file(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two", "第二次要生效");
@@ -1542,17 +1536,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 一个会话 = 一个目录：五个落点全在它下面（`Storage` 是**唯一**的路径来源，没有 `SessionDirs`）。
+    /// 一个会话 = 一个目录：各个落点全在它下面（`Storage` 是**唯一**的路径来源，没有 `SessionDirs`）。
     #[test]
     fn session_paths_live_under_one_directory() {
         let storage = Storage::at("/tmp/pie-root");
         let dir = storage.session_dir("chat-1");
         assert_eq!(dir, PathBuf::from("/tmp/pie-root/sessions/chat-1"));
-        assert_eq!(storage.session_meta("chat-1"), dir.join("meta.json"));
-        assert_eq!(
-            storage.session_messages("chat-1"),
-            dir.join("messages.jsonl")
-        );
+        assert_eq!(storage.session_log("chat-1"), dir.join("session.jsonl"));
         assert_eq!(storage.session_context("chat-1"), dir.join("context"));
         assert_eq!(storage.session_windows("chat-1"), dir.join("windows"));
     }

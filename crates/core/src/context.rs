@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::{Config, Storage, StoreType};
+use crate::entry::{EntryData, RangeCompaction};
 use crate::llm::{Compaction, Content, Message};
 
 // ---------------------------------------------------------------- 目录与常量
@@ -133,14 +134,7 @@ fn collect_turns(dicts: &[Value]) -> Vec<(String, String)> {
                 crate::text::sanitize(&text)
             }
         };
-        if role == "user"
-            && !synthetic
-            && d["follow_up"] == "steer"
-            && let Some(q) = &mut q
-        {
-            q.push('\n');
-            q.push_str(&quote(d));
-        } else if role == "user" && !synthetic {
+        if role == "user" && !synthetic {
             if let Some(q0) = q.take() {
                 turns.push((q0, std::mem::take(&mut final_text)));
             }
@@ -244,10 +238,6 @@ pub(crate) fn window_summary_text(path: &Path, body: &str) -> String {
     render_window(window_header(path), body)
 }
 
-pub(crate) fn recovered_window_summary(body: &str) -> String {
-    render_window(format!("{WINDOW_SUMMARY_MARKER}>"), body)
-}
-
 fn render_window(header: String, body: &str) -> String {
     let body = if body.is_empty() {
         "（无可摘要内容）"
@@ -276,7 +266,7 @@ pub fn compact_session(
     compact_session_tracked(messages, &mut None, config, storage, session, None)
 }
 
-/// 会话级压缩（**带记账**）：把"窗口里被归档的那段"写成一条 `compaction{kind:session}`。
+/// 会话级压缩（**带记账**）：把"窗口里被归档的那段"写成一条 `compaction/session`。
 pub fn compact_session_tracked(
     messages: &mut Vec<Message>,
     tracked: &mut Option<&mut Tracked<'_>>,
@@ -310,22 +300,22 @@ pub fn compact_session_tracked(
     if dicts.is_empty() {
         return Ok(None);
     }
-    // 记账：被归档的是 `[1, len-1]` 这一段 —— 端点取这一段里**第一条 / 最后一条真消息**：
-    // 换过窗口之后这一段开头全是窗口摘要（`ids` 是 `None`），死取第 1 条就再也拿不到 range，
-    // 整条记账被丢掉 → 折叠只留在内存里，重开 / `-r` 就退化回全量（2026-12-12 实测事故）。
-    // 有记账表却拿不到 range（视图里全是无 entry 的消息）→ 不归档，不改视图（否则只存内存）。
-    let range = tracked
-        .as_mut()
-        .and_then(|t| t.span_real(1, messages.len().saturating_sub(1)));
+    // 只替换本窗口。旧窗口摘要已有自己的 id，继承的父消息没有本地 id。
+    let range = tracked.as_ref().and_then(|t| {
+        let mut ids = t.ids.iter().skip(1 + old_summaries.len()).flatten();
+        let first = ids.next()?;
+        Some((first.clone(), ids.next_back().unwrap_or(first).clone()))
+    });
     if tracked.is_some() && range.is_none() {
         return Ok(None);
     }
     // 块一律 pretty JSON 数组（与存量块同格式；`load_window_dicts` 两种都读）
     let raw = pretty_indent1(&Value::Array(dicts.clone()));
     let path = storage.store(Some(session), StoreType::Window(&raw))?;
-    // 摘要直接拿手上的 dicts 算，不再读一遍盘（消息在内存里要带摘要；entry 不存 text）
+    // 摘要直接拿手上的 dicts 算，不再读一遍盘，将最终正文连同区间保存
     let digest = summarize_turns(&dicts, config.head, config.tail);
-    let mut summary = Message::system(window_summary_text(&path, &digest));
+    let text = window_summary_text(&path, &digest);
+    let mut summary = Message::system(text.clone());
     summary.compaction = Some(Compaction::session_at(
         &path,
         Some(dicts.len()),
@@ -337,26 +327,17 @@ pub fn compact_session_tracked(
     rebuilt.push(messages[0].clone());
     rebuilt.extend(old_summaries);
     rebuilt.push(summary);
-    let rebuilt_len = rebuilt.len();
     *messages = rebuilt;
-    if let Some(t) = tracked.as_mut() {
-        // 视图：system + 旧摘要们 + 新摘要 —— 与 rebuilt 对齐
-        let mut ids: Vec<Option<String>> = vec![t.ids.first().cloned().flatten()];
-        ids.extend(std::iter::repeat_n(None, rebuilt_len - 1));
-        *t.ids = ids;
-        if let Some(range) = range {
-            t.ops.push(crate::entry::Compaction {
-                kind: crate::entry::CompactionKind::Session,
-                target: None,
-                range: Some(range),
-                text: None,
-                path: Some(path.clone()),
-                tool: None,
-                folded: Some(dicts.len()),
-                tokens_before,
-                legacy_details: None,
-            });
-        }
+    if let (Some(t), Some(range)) = (tracked.as_mut(), range) {
+        t.ids.truncate(messages.len() - 1);
+        t.ids.push(Some(t.id()));
+        t.ops.push(EntryData::SessionCompaction(RangeCompaction {
+            range,
+            text,
+            path: path.clone(),
+            folded: dicts.len(),
+            tokens_before,
+        }));
     }
     let event = CompactEvent::session_at(&path, dicts.len(), tokens_before);
     Ok(Some((path, event)))
@@ -399,29 +380,25 @@ fn protected_step_tool_indices(flat: &[Message], keep: usize) -> HashSet<usize> 
 /// 压缩时**顺带记账**的那层：视图（messages）+ 与它平行的 entry id + 产出的压缩条目。
 ///
 /// 为什么需要它：压缩要写成 `compaction{range:[from,to]}` / `{target}` 落进 `session.jsonl`，
-/// 而压缩器只知道"视图里的第几条" —— `ids` 就是那个翻译表（摘要条是 `None`）。
+/// 而压缩器只知道"视图里的第几条" —— `ids` 就是那个翻译表（父会话前缀没有本地 id）。
 pub struct Tracked<'a> {
     pub ids: &'a mut Vec<Option<String>>,
-    pub ops: Vec<crate::entry::Compaction>,
+    pub ops: Vec<EntryData>,
+    pub next_id: usize,
+    /// 自动压缩时，不能把尚在执行的工具链因 steer 拆开压缩。
+    pub protect_active: bool,
 }
 
 impl Tracked<'_> {
-    /// 视图区间 `[from, to]`（含端点）对应的 entry id：两端必须都是真消息（不是摘要条）。
+    /// 视图区间 `[from, to]`（含端点）对应的 entry id：两端可以是消息或先前的压缩记录。
     fn span(&self, from: usize, to: usize) -> Option<(String, String)> {
         let a = self.ids.get(from)?.clone()?;
         let b = self.ids.get(to)?.clone()?;
         Some((a, b))
     }
 
-    /// 同上，但端点取区间里**第一条 / 最后一条真消息**（跳过头尾的摘要条）。
-    ///
-    /// 会话级压缩（`/clear`）必须走这条：换过一次窗口之后，视图开头是窗口摘要（`ids = None`），
-    /// 死取 `from` 永远拿不到端点 → 记账被静默丢掉 → 折叠只存在于内存，重开就退化。
-    fn span_real(&self, from: usize, to: usize) -> Option<(String, String)> {
-        let span = self.ids.get(from..to.checked_add(1)?)?;
-        let first = span.iter().find_map(|id| id.clone())?;
-        let last = span.iter().rev().find_map(|id| id.clone())?;
-        Some((first, last))
+    fn id(&self) -> String {
+        format!("e{}", self.next_id + self.ops.len())
     }
 }
 
@@ -488,16 +465,12 @@ fn compact_tools(
         m.content = Some(Content::Text(content.clone()));
         m.compaction = Some(Compaction::tool(&path));
         if let (Some(t), Some(target)) = (tracked.as_mut(), target) {
-            t.ops.push(crate::entry::Compaction {
-                kind: crate::entry::CompactionKind::Tool,
-                target: Some(target),
-                range: None,
-                text: Some(content),
-                path: Some(path.clone()),
-                tool: Some(tool.clone()),
-                folded: None,
-                tokens_before: None,
-                legacy_details: None,
+            t.ids[i] = Some(t.id());
+            t.ops.push(EntryData::ToolCompaction {
+                target,
+                text: content,
+                path: path.clone(),
+                tool: tool.clone(),
             });
         }
         cb(CompactEvent::tool(&tool, &path));
@@ -530,8 +503,17 @@ fn compact_turns(
             .filter(|&(_, m)| m.starts_turn())
             .map(|(i, _)| i)
             .collect();
+        // steer 单独计数，但本次执行结束前要保留它之前的工具结果。
+        let protected_from = if tracked.as_ref().is_some_and(|t| t.protect_active) {
+            user_idxs
+                .iter()
+                .rposition(|&i| messages[i].follow_up != Some(crate::config::FollowUpMode::Steer))
+                .unwrap_or(0)
+        } else {
+            user_idxs.len().saturating_sub(1)
+        };
         let mut victim: Option<(usize, usize)> = None;
-        for k in 0..user_idxs.len().saturating_sub(1) {
+        for k in 0..protected_from {
             let (u, end) = (user_idxs[k], user_idxs[k + 1]);
             let span = &messages[u + 1..end];
             if span.is_empty() {
@@ -557,38 +539,25 @@ fn compact_turns(
         let ids = tracked
             .as_mut()
             .and_then(|t| t.span(u + 1, end.saturating_sub(1)));
-        let new_msg = match compact_turn_span(&span, storage, session, cb, tokens_before) {
+        let (new_msg, path) = match compact_turn_span(&span, storage, session, cb, tokens_before) {
             Ok(msg) => msg,
             Err(err) => {
                 crate::notice::warn(format!("轮次原文保存失败，保留原消息：{err}"));
                 break;
             }
         };
-        let path = match &new_msg.compaction {
-            Some(Compaction::Turn { path, .. }) => path.as_ref().map(std::path::PathBuf::from),
-            _ => None,
-        };
-        let folded = match &new_msg.compaction {
-            Some(Compaction::Turn { folded, .. }) => *folded,
-            _ => None,
-        };
-        let text = new_msg.content.as_ref().map(|c| c.text());
+        let text = new_msg.content_text();
         messages.splice(u + 1..end, std::iter::once(new_msg));
-        if let Some(t) = tracked.as_mut() {
-            t.ids.splice(u + 1..end, std::iter::once(None));
-            if let Some(range) = ids {
-                t.ops.push(crate::entry::Compaction {
-                    kind: crate::entry::CompactionKind::Turn,
-                    target: None,
-                    range: Some(range),
-                    text,
-                    path,
-                    tool: None,
-                    folded,
-                    tokens_before,
-                    legacy_details: None,
-                });
-            }
+        if let (Some(t), Some(range)) = (tracked.as_mut(), ids) {
+            let id = t.id();
+            t.ids.splice(u + 1..end, [Some(id)]);
+            t.ops.push(EntryData::TurnCompaction(RangeCompaction {
+                range,
+                text,
+                path,
+                folded: span.len(),
+                tokens_before,
+            }));
         }
         count += 1;
     }
@@ -602,7 +571,7 @@ fn compact_turn_span(
     session: &Path,
     cb: &mut dyn FnMut(CompactEvent),
     tokens_before: Option<usize>,
-) -> std::io::Result<Message> {
+) -> std::io::Result<(Message, PathBuf)> {
     let raw = pretty_indent1(&Value::Array(
         span.iter()
             .filter_map(|m| serde_json::to_value(m).ok())
@@ -643,7 +612,7 @@ fn compact_turn_span(
         Some(folded),
         tokens_before,
     ));
-    Ok(msg)
+    Ok((msg, path))
 }
 
 // ---------------------------------------------------------------- 驱动
@@ -682,11 +651,7 @@ pub fn maybe_compact_tracked(
     config: &Config,
     session: &Path,
     reported: Option<i64>,
-) -> (
-    CompactStats,
-    Vec<CompactEvent>,
-    Vec<crate::entry::Compaction>,
-) {
+) -> (CompactStats, Vec<CompactEvent>, Vec<EntryData>) {
     let mut stats = CompactStats::default();
     let mut events: Vec<CompactEvent> = Vec::new();
     let Some(compaction) = &config.compaction else {
@@ -773,11 +738,7 @@ pub fn compact_tracked(
     session: &Path,
     mode: CompactMode,
     tokens_before: Option<usize>,
-) -> (
-    CompactStats,
-    Vec<CompactEvent>,
-    Vec<crate::entry::Compaction>,
-) {
+) -> (CompactStats, Vec<CompactEvent>, Vec<EntryData>) {
     let mut stats = CompactStats::default();
     let mut events: Vec<CompactEvent> = Vec::new();
     let Some(compaction) = &config.compaction else {
@@ -1286,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn steer_stays_in_the_original_turn_summary() {
+    fn steer_is_a_separate_user_prompt() {
         let turns = collect_turns(&[
             serde_json::json!({"role":"user","content":"task"}),
             serde_json::json!({"role":"user","content":"constraint","follow_up":"steer"}),
@@ -1296,7 +1257,8 @@ mod tests {
         assert_eq!(
             turns,
             vec![
-                ("task\nconstraint".into(), "answer".into()),
+                ("task".into(), String::new()),
+                ("constraint".into(), "answer".into()),
                 ("next".into(), String::new())
             ]
         );

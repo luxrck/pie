@@ -275,7 +275,7 @@ fn hold_lease(dir: &Path) -> std::fs::File {
     );
 }
 
-/// 手写一个"子会话目录"：`custom{runtime}`（pid）+ 一条 assistant + 空的 `.running`。
+/// 手写一个"子会话目录"：`session/state (runtime)`（pid）+ 一条 assistant + 空的 `.running`。
 fn fake_child(children: &Path, name: &str, pid: u32, answer: &str) {
     fake_child_mode(children, name, pid, answer, "once");
 }
@@ -290,13 +290,13 @@ fn fake_child_full(children: &Path, name: &str, pid: u32, answer: &str, mode: &s
     let d = children.join(name);
     std::fs::create_dir_all(&d).unwrap();
     let rt = serde_json::json!({
-        "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
-        "custom_type": "runtime",
+        "type": "session/state", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+        "owner": "runtime",
         "data": {"pid": pid, "started": 1_700_000_000_000u64, "mode": mode, "prompt": prompt}
     });
     let msg = serde_json::json!({
-        "type": "message", "id": "e3",
-        "message": {"role": "assistant", "content": answer, "usage": {"calls": 2}}
+        "type": "message/assistant", "id": "e3",
+         "content": answer, "usage": {"calls": 2}
     });
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
     std::fs::write(d.join(".running"), "").unwrap();
@@ -316,15 +316,15 @@ async fn snapshot_shows_the_recent_tool_of_running_tasks() {
     let d = children.join("t-live");
     std::fs::create_dir_all(&d).unwrap();
     let rt = serde_json::json!({
-        "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
-        "custom_type": "runtime",
+        "type": "session/state", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+        "owner": "runtime",
         "data": {"pid": 999_998, "started": 1_700_000_000_000u64, "mode": "once", "prompt": "干活"}
     });
     let call = serde_json::json!({
-        "type": "message", "id": "e4",
-        "message": {"role": "assistant", "content": "",
+        "type": "message/assistant", "id": "e4",
+         "content": "",
             "tool_calls": [{"id": "c1", "type": "function",
-                "function": {"name": "bash", "arguments": "{}"}}]}
+                "function": {"name": "bash", "arguments": "{}"}}]
     });
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{call}\n")).unwrap();
     let lease = std::fs::File::create(d.join(".running")).unwrap();
@@ -369,8 +369,8 @@ async fn duration_freezes_for_finished_tasks() {
     let now = crate::config::now().as_millis() as u64;
     let started = now.saturating_sub(300_000); // 5 分钟前开始
     let rt = serde_json::json!({
-        "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
-        "custom_type": "runtime",
+        "type": "session/state", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+        "owner": "runtime",
         "data": {"pid": 999_999, "started": started, "mode": "once"}
     });
     let trace = d.join(crate::entry::FILE);
@@ -546,7 +546,7 @@ async fn a_subagent_spawns_into_its_own_children_and_the_root_still_sees_it() {
         "不该再落到根那一层（不搞兼容）"
     );
 
-    // 假 pie 不会自己写 `custom{runtime}`，补一条记录（真子进程由 `announce_running` 写）
+    // 假 pie 不会自己写 `session/state (runtime)`，补一条记录（真子进程由 `announce_running` 写）
     fake_child_full(&a1.join("children"), "c3", 1, "干活", "once", "修一条");
     // 从根扫：a1 与其下的 c3 都在（递归可见），层级靠 `parent` 拼
     let seen: Vec<String> = walk(&root.join("children"))
@@ -571,8 +571,8 @@ async fn a_duplicate_short_name_needs_the_full_id() {
         let d = children.join(a).join("children").join("b");
         std::fs::create_dir_all(&d).unwrap();
         let rt = serde_json::json!({
-            "type": "custom", "id": "e2", "timestamp": "2026-12-10T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e2", "timestamp": "2026-12-10T10:00:00",
+            "owner": "runtime",
             "data": {"pid": 1, "started": 1_700_000_000_000u64, "mode": "once",
                      "prompt": "干活", "parent": format!("chat-1/{a}")}
         });
@@ -901,8 +901,8 @@ async fn wait_on_a_resident_returns_the_next_reply() {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let line = serde_json::json!({
-            "type": "message", "id": "e4",
-            "message": {"role": "assistant", "content": "新回答", "usage": {"calls": 3}}
+                "type": "message/assistant", "id": "e4",
+                 "content": "新回答", "usage": {"calls": 3}
         });
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -1146,13 +1146,13 @@ fn finished_agent_mode(children: &Path, name: &str, agent: Option<&str>, mode: &
         data["agent"] = serde_json::json!(a);
     }
     let rt = serde_json::json!({
-        "type": "custom", "id": "e1", "timestamp": "2026-12-10T10:00:00",
-        "custom_type": "runtime",
+        "type": "session/state", "id": "e1", "timestamp": "2026-12-10T10:00:00",
+        "owner": "runtime",
         "data": data
     });
     let old = serde_json::json!({
-        "type": "message", "id": "e2",
-        "message": {"role": "assistant", "content": "上一轮的结论", "usage": {"calls": 2}}
+        "type": "message/assistant", "id": "e2",
+         "content": "上一轮的结论", "usage": {"calls": 2}
     });
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{old}\n")).unwrap();
 }
@@ -1451,14 +1451,13 @@ async fn spawn_wait_and_list_round_trip() {
 fn progress_reads_the_last_tool_call_and_text() {
     let dir = tmp("progress");
     let line = serde_json::json!({
-        "type": "message",
-        "message": {
-            "role": "assistant",
+        "type": "message/assistant",
+
             "content": "先跑测试",
             "tool_calls": [{
                 "function": {"name": "bash", "arguments": "{\"command\":\"pytest -q\"}"}
             }]
-        }
+
     });
     std::fs::write(dir.join(crate::entry::FILE), format!("{line}\n")).unwrap();
     let out = progress_of(&dir);
@@ -1473,12 +1472,11 @@ fn progress_reads_the_last_tool_call_and_text() {
     // 多行任务描述照原样缩进（不压成一行）
     let multi = tmp("progress-multi");
     let first = serde_json::json!({
-        "type": "message",
-        "message": {
-            "role": "assistant",
+        "type": "message/assistant",
+
             "content": "第一步完了\n接着做第二步",
             "tool_calls": []
-        }
+
     });
     std::fs::write(multi.join(crate::entry::FILE), format!("{first}\n")).unwrap();
     let out = progress_of(&multi);
@@ -2148,8 +2146,7 @@ async fn task_stop_rejects_inline_workers() {
     std::fs::create_dir_all(&child).unwrap();
     let lease = std::fs::File::create(child.join(".running")).unwrap();
     lease.lock().unwrap();
-    let runtime =
-        serde_json::json!({"type":"custom","custom_type":"runtime","data":{"pid":0,"inline":true}});
+    let runtime = serde_json::json!({"type":"session/state","owner":"runtime","data":{"pid":0,"inline":true}});
     std::fs::write(child.join(crate::entry::FILE), runtime.to_string()).unwrap();
     for action in [Action::Cancel, Action::Exit] {
         let mut task = base_task(action);

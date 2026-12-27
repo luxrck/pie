@@ -117,7 +117,7 @@ pub(crate) fn one_liner(text: &str, max: usize) -> String {
     format!("{head}…")
 }
 
-/// 扫 `children/*/` 一层：每个带 `custom{runtime}` 的子会话目录都是一条 task（按名字排）。
+/// 扫 `children/*/` 一层：每个带 `session/state (runtime)` 的子会话目录都是一条 task（按名字排）。
 pub(crate) fn scan(children: &Path) -> Vec<Found> {
     crate::tree::children(children)
         .into_iter()
@@ -153,13 +153,8 @@ pub(crate) fn last_assistant(dir: &Path) -> Option<(String, String, Value)> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(msg) = v.get("message") else {
-            continue;
-        };
-        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        let msg = &v;
+        if msg["type"] != "message/assistant" {
             continue;
         }
         let id = v
@@ -206,19 +201,14 @@ pub(crate) fn progress_of(dir: &Path) -> String {
     let mut said: Option<String> = None;
     for line in text.lines().rev() {
         // 便宜的预筛：tool 结果行可能占大半体积，`from_str` 不必为它们花时间。
-        if !line.contains("\"role\":\"assistant\"") {
+        if !line.contains("message/assistant") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(msg) = v.get("message") else {
-            continue;
-        };
-        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        let msg = &v;
+        if msg["type"] != "message/assistant" {
             continue;
         }
         if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
@@ -297,19 +287,14 @@ pub(crate) fn recent_of(dir: &Path) -> Option<String> {
     let mut tool = None;
     for line in tail.lines().rev() {
         // 与 `progress_of` 同一个预筛：tool 结果行占大半体积，不必为它们 `from_str`。
-        if !line.contains("\"role\":\"assistant\"") {
+        if !line.contains("message/assistant") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(msg) = v.get("message") else {
-            continue;
-        };
-        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        let msg = &v;
+        if msg["type"] != "message/assistant" {
             continue;
         }
         if let Some(name) = msg

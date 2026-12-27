@@ -371,17 +371,7 @@ impl Cell {
             match m.role.as_str() {
                 "system" => {}
                 "user" => {
-                    // `hidden`（`custom_message` 的 `display = false`）：给模型看、但界面不画
-                    if m.hidden {
-                        continue;
-                    }
-                    // `synthetic` 的注入消息默认跳过（图片 / 附件说明不是用户输入）；
-                    // 但**扩展注入的上下文**（`source = custom:*`）是给人看的，要画出来
-                    let injected = m
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| s.session.starts_with("custom:"));
-                    if m.synthetic && !injected {
+                    if !m.visible() {
                         continue;
                     }
                     let text = m.content_text();
@@ -425,7 +415,7 @@ impl Cell {
                 "tool" => {
                     let content = m.content_text();
                     // 新会话带结构化的 `status`；旧会话退回旧字段 `failed`，再不行才嗅文本
-                    let status = match m.effective_status() {
+                    let status = match m.status {
                         Some(status) => status.into(),
                         None => tool_status(&content),
                     };
@@ -1367,13 +1357,13 @@ mod tests {
         assert_eq!(l.slice_text(0, 0, 0, 999), "中文测试");
     }
 
-    /// 扩展注入的上下文（`custom_message`）：`display=true` 画成用户行，`display=false` 不画。
+    /// 扩展注入的上下文（`message/context`）：`display=true` 画成用户行，`display=false` 不画。
     #[test]
     fn injected_context_is_drawn_only_when_display_is_on() {
         let mut shown = Message::user("cargo test: 3 passed");
         shown.synthetic = true;
         shown.source = Some(pie_core::frontend::Source {
-            session: "custom:checks".into(),
+            session: "context:checks".into(),
             name: None,
         });
         let mut hidden = shown.clone();

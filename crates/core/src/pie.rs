@@ -665,7 +665,7 @@ impl Pie {
         Ok(())
     }
 
-    /// **显式宣告**“这条会话正在跑”：写 `custom{runtime}`（`inline: true`）+ 持 `.running` 租约。
+    /// **显式宣告**“这条会话正在跑”：写 `session/state (runtime)`（`inline: true`）+ 持 `.running` 租约。
     ///
     /// 为什么不是自动的：`attach` / `at` 必须保持“懒建”（没写过就一个目录都不建）；而有些
     /// 场景（`exec` 内核 = 宿主会话的子会话）**需要**它在账本里出现 —— 那就自己调一下。
@@ -923,7 +923,7 @@ impl Pie {
                     .to_string(),
             );
         }
-        // **让这个子会话在账本里出现**（2026-12-09）：写 `custom{runtime}` + 持 `.running` 租约。
+        // **让这个子会话在账本里出现**（2026-12-09）：写 `session/state (runtime)` + 持 `.running` 租约。
         // 没有它，`/task`、`/tab`、`/info` 里根本看不到 SDK 建出来的子 agent（`found_of` 的硬判据）。
         // 只有**有落点**的子会话才宣告（暂存会话没目录，宣告也没人扫得到）。
         if let Some(lease) = lease {
@@ -1058,7 +1058,7 @@ impl Pie {
         self.with_session(|s| s.summary()).unwrap_or_default()
     }
 
-    /// **注入一条上下文**（对齐 pi 的 `custom_message`）：见 [`Session::inject`]。
+    /// **注入一条上下文**（落盘为 `message/context`）：见 [`Session::inject`]。
     ///
     /// 只在**回合边界**用（别在工具执行中间插）。还没会话 → 报错。
     pub fn inject(&self, custom_type: &str, text: &str, display: bool) -> Result<()> {
@@ -2185,16 +2185,9 @@ async fn run_one(
         "回合完成"
     );
     // 自动压缩会缩短历史前缀，旧长度已经不能定位本轮消息。
-    let added: std::collections::HashSet<_> = session.journal.entries[entries_before..]
+    let delta = session.journal.entries[entries_before..]
         .iter()
-        .map(|e| e.id())
-        .collect();
-    let delta = session
-        .ids
-        .iter()
-        .zip(&session.messages)
-        .filter(|(id, _)| id.as_deref().is_some_and(|id| added.contains(id)))
-        .map(|(_, m)| m.clone())
+        .filter_map(|entry| entry.data.message())
         .collect();
     Ok((text, used, delta))
 }
@@ -3278,7 +3271,7 @@ mod tests {
             child_dir.display()
         );
 
-        // **账本可见性**（2026-12-09）：子会话要写 `custom{runtime}`（带 `inline` 与逻辑全名
+        // **账本可见性**（2026-12-09）：子会话要写 `session/state (runtime)`（带 `inline` 与逻辑全名
         // `parent`）并持 `.running` 租约 —— 否则 `/task`、`/tab`、`/info` 根本看不到它。
         // 租约跟着**句柄**走，所以这里另 fork 一个攥着不 drop。
         let kid = pie

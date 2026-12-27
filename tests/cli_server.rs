@@ -296,7 +296,7 @@ fn follow_ups_keep_tool_pairs_and_use_the_expected_turn() {
         assert_eq!(restored["messages"][i], messages[i]);
     }
     let list = c.call("session/list", json!({}));
-    assert_eq!(list["sessions"][0]["turns"], 2);
+    assert_eq!(list["sessions"][0]["turns"], 3);
 }
 
 #[test]
@@ -737,10 +737,9 @@ fn sidebar_actions_on_stored_sessions_do_not_open_the_parent() {
     let dir = sandbox.home.join("sessions/parent");
     std::fs::create_dir_all(&dir).unwrap();
     let date = "2021-04-01T00:00:00.000";
-    let header =
-        json!({"type":"session","format":3,"id":"parent","timestamp":date,"cwd":sandbox.work});
-    let message = json!({"type":"message","id":"e1","timestamp":date,
-        "message":{"role":"user","content":"original question"}});
+    let header = json!({"type":"session/header","format":4,"id":"parent","timestamp":date,"cwd":sandbox.work});
+    let message =
+        json!({"type":"message/user","id":"e1","timestamp":date,"content":"original question"});
     let log = dir.join("session.jsonl");
     std::fs::write(&log, format!("{header}\n{message}\n")).unwrap();
     let (url, _) = model(vec![]);
@@ -799,7 +798,7 @@ fn session_list_tracks_prompts_not_journal_writes() {
         let dir = sandbox.home.join("sessions").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let mut lines = vec![
-            json!({"type":"session","format":3,"id":id,"timestamp":date,"cwd":sandbox.work})
+            json!({"type":"session/header","format":4,"id":id,"timestamp":date,"cwd":sandbox.work})
                 .to_string(),
         ];
         for (i, message) in [
@@ -812,13 +811,17 @@ fn session_list_tracks_prompts_not_journal_writes() {
         .into_iter()
         .enumerate()
         {
-            lines.push(
-                json!({"type":"message","id":format!("e{}",i+1),
-                "parent_id":(i>0).then(||format!("e{i}")),
-                "timestamp": if i==0 {date} else {"2022-05-01T00:00:00.000"},
-                "message":message})
-                .to_string(),
-            );
+            let mut line = message;
+            let role = line.as_object_mut().unwrap().remove("role").unwrap();
+            line["type"] = json!(format!("message/{}", role.as_str().unwrap()));
+            line["id"] = json!(format!("e{}", i + 1));
+            line["parent_id"] = json!((i > 0).then(|| format!("e{i}")));
+            line["timestamp"] = json!(if i == 0 {
+                date
+            } else {
+                "2022-05-01T00:00:00.000"
+            });
+            lines.push(line.to_string());
         }
         std::fs::write(dir.join("session.jsonl"), lines.join("\n") + "\n").unwrap();
     };
@@ -858,7 +861,7 @@ fn session_list_tracks_prompts_not_journal_writes() {
 }
 
 #[test]
-fn migrating_legacy_history_keeps_its_activity_date() {
+fn legacy_history_is_not_listed_or_rewritten() {
     let sandbox = Sandbox::new("rpc-legacy-date");
     let dir = sandbox.home.join("sessions/legacy");
     std::fs::create_dir_all(&dir).unwrap();
@@ -869,12 +872,11 @@ fn migrating_legacy_history_keeps_its_activity_date() {
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
         .unwrap();
     let mut c = Client::start(&sandbox, "http://127.0.0.1:1");
-    let before = c.call("session/list", json!({}))["sessions"][0]["activity_at"].clone();
-    assert!(before.as_str().unwrap().starts_with("2020-"));
-    c.call("session/resume", json!({"session_id":"legacy"}));
-    c.call("session/close", json!({"session_id":"legacy"}));
-    assert_eq!(
-        c.call("session/list", json!({}))["sessions"][0]["activity_at"],
-        before
+    assert_eq!(c.call("session/list", json!({}))["sessions"], json!([]));
+    assert!(
+        c.request("session/resume", json!({"session_id":"legacy"}))
+            .get("error")
+            .is_some()
     );
+    assert!(!dir.join("session.jsonl").exists());
 }

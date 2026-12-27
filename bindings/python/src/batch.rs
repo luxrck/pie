@@ -190,7 +190,7 @@ impl PyPie {
         Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
     }
 
-    /// **注入一条上下文**（= Rust `Session::inject`，对齐 pi 的 `custom_message`）。
+    /// **注入一条上下文**（= Rust `Session::inject`，落盘为 `message/context`）。
     ///
     /// 模型看得到、用户没说过：投影成一条 `synthetic` user 消息（**不计轮数、不当标题**），
     /// `-r` 之后还在。`display=False` → 界面不画（请求里照样带着）。
@@ -377,7 +377,7 @@ impl PyPie {
         }
     }
 
-    /// **宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `custom{runtime}`
+    /// **宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
     /// （`inline: true`）+ 持 `.running` 租约，让 TUI 的 `/task` / `/tab` / `/info` 看得见它。
     ///
     /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。

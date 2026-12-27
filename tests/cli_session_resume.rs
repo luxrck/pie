@@ -106,6 +106,16 @@ fn legacy_trashed_sessions_stay_out_of_the_catalog_and_resume() {
 }
 
 #[test]
+fn session_flag_accepts_the_journal_path() {
+    let sandbox = Sandbox::new("session-log-path");
+    let path = sandbox.write_session("from-file", &sandbox.cwd(), "hello");
+    let out = sandbox.run(&["-s", path.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}", out.detail());
+    assert!(out.stderr.contains("from-file"), "{}", out.detail());
+    assert_eq!(read(&path).matches("\"type\":\"message/user\"").count(), 1);
+}
+
+#[test]
 fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
     let sandbox = Sandbox::new("resume-hit");
     let path = sandbox.write_session("hand-made", &sandbox.cwd(), "接着上次那条");
@@ -150,7 +160,7 @@ fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
         "session.jsonl 是 append-only，旧内容该是前缀：\n{after}"
     );
     assert!(
-        after.contains("\"type\":\"usage\""),
+        after.contains("\"type\":\"session/usage\""),
         "跑过一次该留下 usage 账：\n{after}"
     );
     assert!(
@@ -159,7 +169,7 @@ fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
     );
     // 关键：**没有新增用户消息** = 真的没走回合循环（没有联网问模型）。
     assert_eq!(
-        after.matches("\"role\":\"user\"").count(),
+        after.matches("\"type\":\"message/user\"").count(),
         1,
         "不该多出 user 消息（那就是真跑了一轮）：\n{after}"
     );

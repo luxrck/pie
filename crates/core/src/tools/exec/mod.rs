@@ -116,7 +116,7 @@ impl Tool for Exec {
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
         // **账本里的这个节点**（`<宿主会话>/children/exec`）：`/tab exec`、`/info`、`/task`
-        // 靠的是这个目录里有一条 `custom{runtime}`（driver 写）：
+        // 靠的是这个目录里有一条 `session/state (runtime)`（driver 写）：
         //   - `PIE_RUN_DIR`：那个目录。固定名字 `exec` —— 父目录本身唯一，重启接回同一个节点；
         //   - `PIE_PARENT`：宿主会话的逻辑全名（树靠它拼层级）。
         if let Some(dir) = &ctx.session_dir {
@@ -531,36 +531,31 @@ while True:
             return;
         };
         let tmp = tempdir("history");
-        // 轮次归档：被压掉的那一轮原文（整轮的代码 + 输出）
-        let archive = tmp.join("turn-abc");
-        std::fs::write(
-            &archive,
-            serde_json::to_string_pretty(&json!([
-                {"role": "assistant", "content": null,
-                 "tool_calls": [{"id": "c1", "type": "function", "function":
-                                 {"name": "exec", "arguments": "{\"code\": \"df = 42\"}"}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": "42"}
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-        // 会话文件（真跑时 `ctx.transcript()` 就是活的 `session.jsonl`；这里是手造的一份）
+        // V4 主日志保留原消息。归档缺失也能查看工具调用和全文指针。
         let session_dir = tmp.join("session");
         std::fs::create_dir_all(&session_dir).unwrap();
+        let mut lines = vec![
+            json!({"type":"session/header","format":4,"id":"s","timestamp":"0","cwd":"."})
+                .to_string(),
+        ];
+        for (i,mut row) in [
+            json!({"type":"message/user","content":"第一问"}),
+            json!({"type":"message/assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"code\": \"df = 42\"}"}}]}),
+            json!({"type":"message/tool","name":"exec","call_id":"c1","content":"42"}),
+            json!({"type":"compaction/turn","range":["e2","e3"],"text":"42","folded":2,"path":"missing"}),
+            json!({"type":"message/user","content":"第二\u{2028}问"}),
+            json!({"type":"message/tool","name":"bash","call_id":"c2","content":"<head>","spill":"/tmp/全文.txt"}),
+            json!({"type":"message/assistant","content":"error"}),
+            json!({"type":"message/drop","target":"e7"}),
+        ].into_iter().enumerate(){
+            row["id"]=json!(format!("e{}",i+1));
+            row["timestamp"]=json!("0");
+            if i>0{row["parent_id"]=json!(format!("e{i}"));}
+            lines.push(row.to_string());
+        }
         std::fs::write(
             session_dir.join(crate::entry::FILE),
-            [
-                json!({"role": "user", "content": "第一问"}).to_string(),
-                json!({"role": "assistant", "content": "[轮次原文已保存: …]\n\n...[中间过程省略]...",
-                       "compaction": {"kind": "turn", "path": archive}})
-                .to_string(),
-                json!({"role": "user", "content": "第二\u{2028}问"}).to_string(),
-                json!({"role": "tool", "tool_name": "bash", "content": "<head>",
-                       "compaction": {"kind": "tool", "path": "/tmp/全文.txt"}})
-                .to_string(),
-            ]
-            .join("\n")
-                + "\n",
+            lines.join("\n") + "\n",
         )
         .unwrap();
 
@@ -569,7 +564,7 @@ while True:
             .append(true)
             .open(session_dir.join(crate::entry::FILE))
             .unwrap()
-            .write_all(b"{\"type\":\"message\",\"message\":\"\xe4")
+            .write_all(b"{\"type\":\"message/user\",\"content\":\"\xe4")
             .unwrap();
         let reg = registry();
         let ctx = ctx_at(&tmp);
@@ -606,7 +601,7 @@ while True:
 
     /// 解释器里**不预置任何东西**（没有 `p`、没有 `progress`）：就是一个标准 Python REPL。
     /// 但 `<会话>/children/exec` 仍要在账本里（`/tab exec`、`/info`、`/task` 看得见）：
-    /// 由驱动自己写一条 `custom{runtime}`（不依赖 pie 绑定）。
+    /// 由驱动自己写一条 `session/state (runtime)`（不依赖 pie 绑定）。
     #[tokio::test]
     async fn a_plain_repl_without_injected_p_but_still_in_the_ledger() {
         let Some(py) = python_with_ipython() else {
@@ -629,7 +624,7 @@ while True:
 
         // 账本里的那个节点：`children/exec` 下有一条 runtime 记录（pid = 解释器进程）
         let exec_dir = tmp.join("session").join("children").join("exec");
-        let rt = crate::tree::runtime(&exec_dir).expect("该写出 custom{{runtime}}");
+        let rt = crate::tree::runtime(&exec_dir).expect("该写出 session/state (runtime)");
         assert!(rt.pid > 0, "pid = 解释器进程：{rt:?}");
         assert!(rt.inline, "不是能用 killpg 调度的 task：{rt:?}");
         assert!(
@@ -809,6 +804,11 @@ for i, line in enumerate(sys.stdin):
         let out = run_code_real(&reg, &ctx, &py, "print(n, [m['turn'] for m in history()])").await;
         assert!(out.body.content.contains("42 [0, 0, 1]"), "{out:?}");
         assert!(!tmp.join("session").exists());
+        let log = crate::entry::read(&dir.join("children/exec/session.jsonl")).unwrap();
+        assert_eq!(
+            crate::entry::walk(&log, None).unwrap().len(),
+            log.entries.len()
+        );
         assert!(
             std::fs::read_to_string(dir.join("children/exec/session.jsonl"))
                 .unwrap()

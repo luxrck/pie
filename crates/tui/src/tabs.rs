@@ -449,30 +449,23 @@ impl Tab {
             let Ok(entry) = serde_json::from_str::<pie_core::entry::Entry>(raw) else {
                 continue;
             };
-            match entry {
-                pie_core::entry::Entry::Message { message, .. } => {
-                    if message.role == "user" {
-                        read_user.push(message.content_text());
-                    }
-                    // 逐条也要带上跨轮 `pending`：否则 tool 结果会另起一行（摘要空）
-                    Cell::append_messages(&mut self.body.cells, &mut follow.pending, &[message]);
+            if let Some(message) = entry.data.message() {
+                if message.starts_turn() {
+                    read_user.push(message.content_text());
                 }
-                // **`exec` 的一格**（driver 每跑完一格写一条）：代码首行 + 输出尾巴。
-                // 它不进 `messages`（不污染模型上下文），所以只有这里的 tail 看得到 ——
-                // 这就是 `/tab exec` 里“这台解释器跑过什么”。
-                pie_core::entry::Entry::Custom {
-                    custom_type, data, ..
-                } if custom_type == "exec" => {
-                    // 条目之间空一行（`Cell::Plain` 自己不带尾部空行，见 `pane.rs::end_cell`）
-                    if !self.body.cells.is_empty() {
-                        self.body.cells.push(Cell::Plain {
-                            text: String::new(),
-                            style: pie_core::ui::TabStyle::Dim,
-                        });
-                    }
-                    self.body.cells.extend(exec_cells(&data));
+                Cell::append_messages(&mut self.body.cells, &mut follow.pending, &[message]);
+            } else if let pie_core::entry::EntryData::State { owner, data } = entry.data
+                && owner == "exec"
+                && data.get("code").is_some()
+            {
+                // 条目之间空一行（`Cell::Plain` 自己不带尾部空行，见 `pane.rs::end_cell`）
+                if !self.body.cells.is_empty() {
+                    self.body.cells.push(Cell::Plain {
+                        text: String::new(),
+                        style: pie_core::ui::TabStyle::Dim,
+                    });
                 }
-                _ => {}
+                self.body.cells.extend(exec_cells(&data));
             }
             while self.body.cells.len() > Self::MAX_CELLS {
                 self.body.cells.remove(0);

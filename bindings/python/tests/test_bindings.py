@@ -491,7 +491,7 @@ def test_ephemeral_session_never_touches_disk(env, tmp_path):
     assert reopened.messages[-1]["content"] == "搞定了"
 
 
-def test_legacy_session_preserves_history_when_saved(env, tmp_path):
+def test_legacy_session_rejected_without_modification(env, tmp_path):
     cfg, llm, tools, _ = env
     path = tmp_path / "legacy"
     path.mkdir()
@@ -499,11 +499,9 @@ def test_legacy_session_preserves_history_when_saved(env, tmp_path):
         '{"role":"user","content":"旧问题"}\n{"role":"assistant","content":"旧回复"}\n',
         encoding="utf-8",
     )
-    session = pie.Session.load(str(path), cfg, llm, tools)
+    with pytest.raises(Exception, match="v4"):
+        pie.Session.load(str(path), cfg, llm, tools)
     assert not (path / "session.jsonl").exists()
-    session.save()
-    reopened = pie.Session.load(str(path), cfg, llm, tools)
-    assert [m["content"] for m in reopened.messages[1:]] == ["旧问题", "旧回复"]
 
 
 def test_callback_may_not_reenter_the_session(env):
@@ -1514,7 +1512,7 @@ def test_open_with_dir_attaches_to_that_session(tmp_path):
 
     assert p.announce() is True, "显式宣告：账本里要看得见它"
     text = (run / "session.jsonl").read_text(encoding="utf-8")
-    assert '"custom_type":"runtime"' in text, "要写 runtime 记录（否则树里扫不到）"
+    assert '"owner":"runtime"' in text, "要写 runtime 记录（否则树里扫不到）"
     assert '"inline":true' in text, "进程内子会话要标 inline（`/cancel` 不许照 pid 发信号）"
     assert (run / ".running").exists(), "租约在（句柄还攥着 = 在跑）"
 
@@ -1851,7 +1849,7 @@ def test_inject_lands_in_context(env, tmp_path):
     last = p.history()[-1]
     assert last["role"] == "user"
     assert last["content"] == "cargo test: 3 passed"
-    assert last.get("source", {}).get("session") == "custom:checks"
+    assert last.get("source", {}).get("session") == "context:checks"
     assert last.get("hidden") is True, "display=False → 界面不画"
 
 

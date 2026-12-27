@@ -8,7 +8,7 @@
 //!
 //! 1. **账本是真嵌套的**：每个 agent 的工人在它自己的 `children/` 下（`task::ledger_root`），
 //!    所以“整棵树”只能**递归扫目录**（`walk`；深度上限 `MAX_DEPTH` 防一个坏账本拖垮列表）。
-//! 2. **层级看账本、不看目录**：`custom{runtime}` 里的 `parent` 才是“谁派的”，目录只说“落在哪儿”。
+//! 2. **层级看账本、不看目录**：`session/state (runtime)` 里的 `parent` 才是“谁派的”，目录只说“落在哪儿”。
 //!    老记录没这个键 → 全名只能按裸名算（`join`）；`whole` 另有“孤儿挂根”的口径，见那里。
 //! 3. **判活只看 `.running` 的独占锁**，不看 pid：进程不管怎么死内核都会释放锁，而 pid 会被复用。
 //!
@@ -134,7 +134,7 @@ pub(crate) fn idle(dir: &Path) -> bool {
 
 // ---------------------------------------------------------------- 账本记录
 
-/// `custom{runtime}` 的**当前快照**（`Session::announce` 顺手写的一份，最新那条）。
+/// `session/state (runtime)` 的**当前快照**（`Session::announce` 顺手写的一份，最新那条）。
 ///
 /// 为什么要单开一个文件：`session.jsonl` 里的 runtime 记录**不在开头也不一定在结尾**
 /// （重启一个子会话会再写一条，之后又接着往里写消息），而「列子会话」这件事每秒都在做
@@ -142,7 +142,7 @@ pub(crate) fn idle(dir: &Path) -> bool {
 /// 会把界面拖死（实测 20 × 4 MB ≈ 100 ms，而纯 `read_dir` 只要 20 µs）。读侧应 O(1)。
 pub(crate) const RUNTIME_MARKER: &str = ".runtime";
 
-/// `custom{runtime}` 里记的东西：子进程启动时自己写的，是恢复的唯一抓手。
+/// `session/state (runtime)` 里记的东西：子进程启动时自己写的，是恢复的唯一抓手。
 #[derive(Debug, Clone)]
 pub struct Runtime {
     /// 进程 pid（`inline` 时是**宿主**的）
@@ -162,7 +162,7 @@ pub struct Runtime {
     pub tools: Option<String>,
 }
 
-/// 读当前的 `custom{runtime}`（pid / started / mode / prompt / parent / inline …）。
+/// 读当前的 `session/state (runtime)`（pid / started / mode / prompt / parent / inline …）。
 ///
 /// 先看快照文件 [`RUNTIME_MARKER`]（`Session::announce` 写的 = 最新那一条）；
 /// 老会话 / 手造的会话目录没这个文件 → 退回扫 `session.jsonl`，**顺手把结果存成快照**
@@ -224,7 +224,7 @@ impl Runtime {
     }
 }
 
-/// 从 `session.jsonl` 里挑**最后一条** `custom{runtime}`（返回它的 `data`）。
+/// 从 `session.jsonl` 里挑**最后一条** `session/state (runtime)`（返回它的 `data`）。
 ///
 /// 逐行读（不把整份读进内存）+ 先做**子串预筛**：消息行占 99.9%（一行就几千字），
 /// 不该为了找一条记录把它们全 `from_str` 一遍。这条路只给没有快照的目录用。
@@ -239,13 +239,14 @@ fn runtime_of_log(path: &Path) -> Option<Value> {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if !buf.contains("\"custom_type\":\"runtime\"") {
+        if !buf.contains("session/state") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(buf.trim_end()) else {
             continue;
         };
-        if v.get("type").and_then(Value::as_str) != Some("custom") {
+        if v.get("type").and_then(Value::as_str) != Some("session/state") || v["owner"] != "runtime"
+        {
             continue;
         }
         if let Some(data) = v.get("data")
@@ -272,7 +273,7 @@ pub struct Node {
     pub parent: Option<String>,
     /// 会话目录
     pub dir: PathBuf,
-    /// 账本里 `custom{runtime}` 的其余事实（pid / 起止 / 任务描述 / inline …）
+    /// 账本里 `session/state (runtime)` 的其余事实（pid / 起止 / 任务描述 / inline …）
     pub rt: Runtime,
     /// `cancel` 之后在等消息
     pub idle: bool,
@@ -281,7 +282,7 @@ pub struct Node {
 }
 
 impl Node {
-    /// 单个目录 → 节点。不是目录 / 是 `.prev` / 没有 `custom{runtime}` 记录 → `None`
+    /// 单个目录 → 节点。不是目录 / 是 `.prev` / 没有 `session/state (runtime)` 记录 → `None`
     ///（后者 = 这还不是一个登记过的会话：刚建好、正在起）。
     pub(crate) fn at(dir: &Path) -> Option<Node> {
         let name = dir.file_name()?.to_string_lossy().into_owned();
@@ -326,7 +327,7 @@ pub(crate) fn children(dir: &Path) -> Vec<Node> {
 /// 递归扫一整棵子树（按全名排）。
 ///
 /// 关键词：**按目录往下走**，不靠“这一层有没有记录” ——
-/// 否则一个还没有 `custom{runtime}` 的中转目录（刚建好、正在起）会把整棵子树截断。
+/// 否则一个还没有 `session/state (runtime)` 的中转目录（刚建好、正在起）会把整棵子树截断。
 pub(crate) fn walk(dir: &Path) -> Vec<Node> {
     fn rec(dir: &Path, depth: usize, out: &mut Vec<Node>) {
         if depth > MAX_DEPTH {
@@ -590,8 +591,8 @@ mod tests {
     fn session(dir: &Path, parent: Option<&str>) {
         std::fs::create_dir_all(dir).unwrap();
         let line = serde_json::json!({
-            "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+            "owner": "runtime",
             "data": {"pid": 1, "started": 1, "mode": "resident", "prompt": "", "parent": parent}
         });
         std::fs::write(dir.join(crate::entry::FILE), format!("{line}\n")).unwrap();
@@ -651,11 +652,11 @@ mod tests {
         assert!(suffix_is("c1/a/b", "a/b"));
     }
 
-    /// 写一条 `custom{runtime}` 的日志行（pid / parent 可指定）。
+    /// 写一条 `session/state (runtime)` 的日志行（pid / parent 可指定）。
     fn runtime_line(pid: u32, parent: Option<&str>) -> String {
         serde_json::json!({
-            "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+            "owner": "runtime",
             "data": {"pid": pid, "started": 1, "mode": "resident", "prompt": "", "parent": parent}
         })
         .to_string()
@@ -719,8 +720,8 @@ mod tests {
         let dir = base.join("a1");
         std::fs::create_dir_all(&dir).unwrap();
         let chatter = serde_json::json!({
-            "type": "message", "id": "m1",
-            "message": {"role": "assistant", "content": "他说 \"custom_type\":\"runtime\" 不算账本"}
+                "type": "message/assistant", "id": "m1",
+                 "content": "他说 \"owner\":\"runtime\" 不算账本"
         });
         std::fs::write(
             dir.join(crate::entry::FILE),

@@ -23,19 +23,16 @@ test(
       const dir = path.join(home, 'sessions', id);
       fs.mkdirSync(dir, { recursive: true });
       const entries = [
-        { type: 'session', format: 3, id, timestamp, cwd: root },
-        { type: 'message', id: 'u', timestamp, message: { role: 'user', content: id } },
+        { type: 'session/header', format: 4, id, timestamp, cwd: root },
+        { type: 'message/user', id: 'u', timestamp, content: id },
         {
-          type: 'message',
+          type: 'message/assistant',
           id: 'a',
           parent_id: 'u',
           timestamp,
-          message: {
-            role: 'assistant',
-            reasoning_content: reasoning,
-            thought_ms: 1234,
-            content: '| A | B |\n|---|---|\n| left \\| right | ok | extra |',
-          },
+          reasoning_content: reasoning,
+          thought_ms: 1234,
+          content: '| A | B |\n|---|---|\n| left \\| right | ok | extra |',
         },
       ];
       fs.writeFileSync(
@@ -157,13 +154,14 @@ test(
       const prompt = name === 'review' ? '检查仓库状态\n' + '详细描述'.repeat(60) : '检查单元测试';
       fs.writeFileSync(path.join(dir, '.runtime'), JSON.stringify({ pid: 1, parent, prompt }));
       const entries = [
-        { type: 'session', format: 3, id: name, timestamp, cwd: root },
-        ...messages.map((message, i) => ({
-          type: 'message',
+        { type: 'session/header', format: 4, id: name, timestamp, cwd: root },
+        ...messages.map(({ role, tool_name, tool_call_id, ...fields }, i) => ({
+          type: 'message/' + role,
+          ...(role === 'tool' ? { name: tool_name || 'bash', call_id: tool_call_id } : {}),
           id: String(i + 1),
           parent_id: i ? String(i) : undefined,
           timestamp,
-          message,
+          ...fields,
         })),
       ];
       fs.writeFileSync(

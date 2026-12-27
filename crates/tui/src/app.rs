@@ -344,7 +344,7 @@ type Completions = (Vec<(String, String)>, Option<(usize, usize)>);
 /// 从会话历史里挑出「用户当初真敲进去的话」，给输入框回填历史（启动 / `-r` 时用）。
 ///
 /// 只认 `role == "user"` 且**不是**注入的（`synthetic` = 图片之类拼上去的消息、`hidden` = 扩展
-/// `custom_message` 那种不画的）；纯图片消息取不出文本 → 自然被空白过滤。
+/// `message/context` 那种不画的）；纯图片消息取不出文本 → 自然被空白过滤。
 /// 走的是 `full_history()`，所以压缩过的回合里那几句 user 也还在。
 fn user_prompts(history: &[Message]) -> Vec<String> {
     history
@@ -7077,8 +7077,8 @@ mod tests {
             let d = children.join(name);
             std::fs::create_dir_all(&d).unwrap();
             let rt = serde_json::json!({
-                "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
-                "custom_type": "runtime",
+                "type": "session/state", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+                "owner": "runtime",
                 "data": {"pid": 999_999, "started": 1_700_000_000_000u64, "mode": "once"}
             });
             std::fs::write(d.join(pie_core::entry::FILE), format!("{rt}\n")).unwrap();
@@ -7132,8 +7132,8 @@ mod tests {
         let d = app.task_children.join("t-late");
         std::fs::create_dir_all(&d).unwrap();
         let rt = serde_json::json!({
-            "type": "custom", "id": "e1", "timestamp": "2026-12-05T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e1", "timestamp": "2026-12-05T10:00:00",
+            "owner": "runtime",
             "data": {"pid": 999_999, "started": 1_700_000_000_000u64, "mode": "once"}
         });
         std::fs::write(d.join(pie_core::entry::FILE), format!("{rt}\n")).unwrap();
@@ -7274,7 +7274,7 @@ mod tests {
         let d = app.task_children.join("t-c");
         std::fs::create_dir_all(&d).unwrap();
         let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), seed).unwrap();
@@ -7316,7 +7316,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         // 只有 runtime 记录、`.running` 没人持锁 → 这个 agent 已经结束（没活可取消）
         let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), seed).unwrap();
@@ -7352,7 +7352,7 @@ mod tests {
         std::fs::write(
             d.join(pie_core::entry::FILE),
             format!(
-                "{{\"type\":\"custom\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"custom_type\":\"runtime\",\"data\":{{\"pid\":{pid}}}}}\n"
+                "{{\"type\":\"session/state\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"owner\":\"runtime\",\"data\":{{\"pid\":{pid}}}}}\n"
             ),
         )
         .unwrap();
@@ -7389,9 +7389,9 @@ mod tests {
         let d = app.task_children.join("t-y");
         std::fs::create_dir_all(&d).unwrap();
         let body = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n",
-            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:01","message":{"role":"assistant","content":"干完了"}}"#,
+            r#"{"type":"message/assistant","id":"e2","timestamp":"2026-12-05T10:00:01","content":"干完了"}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), body).unwrap();
@@ -7452,9 +7452,9 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         // `scan` 只认“有轨迹”的目录：给一条 runtime + 一条 assistant（与别的 tail 用例同形）
         let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n",
-            r#"{"type":"message","id":"e2","timestamp":"2026-12-05T10:00:01","message":{"role":"assistant","content":"在跑"}}"#,
+            r#"{"type":"message/assistant","id":"e2","timestamp":"2026-12-05T10:00:01","content":"在跑"}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), seed).unwrap();
@@ -7492,8 +7492,8 @@ mod tests {
 
         // ④ 它读到了（轨迹里冒出同文本的 user 消息）→ 队列摸空
         let line = serde_json::json!({
-            "type": "message", "id": "m1", "timestamp": "2026-12-09T10:00:00",
-            "message": {"role": "user", "content": "先别改 tests"}
+                "type": "message/user", "id": "m1", "timestamp": "2026-12-09T10:00:00",
+                 "content": "先别改 tests"
         });
         // **追加**（不是重写）：tail 按字节偏移读，重写成更短的文件会让它一直停在 EOF 之后
         use std::io::Write as _;
@@ -7525,8 +7525,8 @@ mod tests {
             let d = app.task_children.join(name);
             std::fs::create_dir_all(&d).unwrap();
             let line = serde_json::json!({
-                "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-                "custom_type": "runtime",
+                "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+                "owner": "runtime",
                 "data": {"pid": 1, "started": 1, "mode": mode, "prompt": "盯一下", "parent": parent}
             });
             std::fs::write(d.join(pie_core::entry::FILE), format!("{line}\n")).unwrap();
@@ -7581,7 +7581,7 @@ mod tests {
         std::fs::write(
             d.join(pie_core::entry::FILE),
             format!(
-                "{{\"type\":\"custom\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"custom_type\":\"runtime\",\"data\":{{\"pid\":{}}}}}\n",
+                "{{\"type\":\"session/state\",\"id\":\"e1\",\"timestamp\":\"2026-12-05T10:00:00\",\"owner\":\"runtime\",\"data\":{{\"pid\":{}}}}}\n",
                 child.id()
             ),
         )
@@ -7701,7 +7701,7 @@ mod tests {
         std::fs::write(
             d.join(pie_core::entry::FILE),
             concat!(
-                r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+                r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
                 "\n"
             ),
         )
@@ -7734,11 +7734,11 @@ mod tests {
         let d = app.task_children.join("t-x");
         std::fs::create_dir_all(&d).unwrap();
         let body = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n",
-            r#"{"type":"custom","id":"e2","timestamp":"2026-12-05T10:00:01","custom_type":"exec","data":{"code":"print(20+1)","stdout":"21\n","status":"ok","ms":3}}"#,
+            r#"{"type":"session/state","id":"e2","timestamp":"2026-12-05T10:00:01","owner":"exec","data":{"code":"print(20+1)","stdout":"21\n","status":"ok","ms":3}}"#,
             "\n",
-            r#"{"type":"custom","id":"e3","timestamp":"2026-12-05T10:00:02","custom_type":"exec","data":{"code":"1/0","stdout":"","error":"ZeroDivisionError: division by zero","status":"error","ms":1}}"#,
+            r#"{"type":"session/state","id":"e3","timestamp":"2026-12-05T10:00:02","owner":"exec","data":{"code":"1/0","stdout":"","error":"ZeroDivisionError: division by zero","status":"error","ms":1}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), body).unwrap();
@@ -7762,11 +7762,11 @@ mod tests {
         let d = app.task_children.join("t-spacing");
         std::fs::create_dir_all(&d).unwrap();
         let body = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n",
-            r#"{"type":"custom","id":"e2","timestamp":"2026-12-05T10:00:01","custom_type":"exec","data":{"code":"a = 1","stdout":"1\n2\n","status":"ok","ms":1}}"#,
+            r#"{"type":"session/state","id":"e2","timestamp":"2026-12-05T10:00:01","owner":"exec","data":{"code":"a = 1","stdout":"1\n2\n","status":"ok","ms":1}}"#,
             "\n",
-            r#"{"type":"custom","id":"e3","timestamp":"2026-12-05T10:00:02","custom_type":"exec","data":{"code":"b = 2","stdout":"3\n","status":"ok","ms":1}}"#,
+            r#"{"type":"session/state","id":"e3","timestamp":"2026-12-05T10:00:02","owner":"exec","data":{"code":"b = 2","stdout":"3\n","status":"ok","ms":1}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), body).unwrap();
@@ -7790,12 +7790,12 @@ mod tests {
         let code: String = (1..=250).map(|i| format!("code_line_{i}\n")).collect();
         let out: String = (1..=80).map(|i| format!("out_line_{i}\n")).collect();
         let entry = serde_json::json!({
-            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:01",
-            "custom_type": "exec",
+            "type": "session/state", "id": "e2", "timestamp": "2026-12-05T10:00:01",
+            "owner": "exec",
             "data": {"code": code, "stdout": out, "status": "ok", "ms": 1}
         });
         let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), format!("{seed}{entry}\n")).unwrap();
@@ -7844,7 +7844,7 @@ mod tests {
         let d = app.task_children.join("t-d");
         std::fs::create_dir_all(&d).unwrap();
         let seed = concat!(
-            r#"{"type":"custom","id":"e1","timestamp":"2026-12-05T10:00:00","custom_type":"runtime","data":{"pid":7}}"#,
+            r#"{"type":"session/state","id":"e1","timestamp":"2026-12-05T10:00:00","owner":"runtime","data":{"pid":7}}"#,
             "\n"
         );
         std::fs::write(d.join(pie_core::entry::FILE), seed).unwrap();
@@ -7864,8 +7864,8 @@ mod tests {
             let d = app.task_children.join(name);
             std::fs::create_dir_all(&d).unwrap();
             let line = serde_json::json!({
-                "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-                "custom_type": "runtime",
+                "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+                "owner": "runtime",
                 "data": {"pid": 1, "started": 1, "mode": "once", "prompt": "", "parent": ""}
             });
             std::fs::write(d.join(pie_core::entry::FILE), format!("{line}\n")).unwrap();
@@ -7921,8 +7921,8 @@ mod tests {
             let d = app.task_children.join(name);
             std::fs::create_dir_all(&d).unwrap();
             let line = serde_json::json!({
-                "type": "custom", "id": "e1", "timestamp": "2026-12-13T10:00:00",
-                "custom_type": "runtime",
+                "type": "session/state", "id": "e1", "timestamp": "2026-12-13T10:00:00",
+                "owner": "runtime",
                 "data": {"pid": 9, "started": 1, "mode": "once", "prompt": "", "parent": ""}
             });
             std::fs::write(d.join(pie_core::entry::FILE), format!("{line}\n")).unwrap();
@@ -7988,8 +7988,8 @@ mod tests {
         let d = app.task_children.join("a1");
         std::fs::create_dir_all(&d).unwrap();
         let line = serde_json::json!({
-            "type": "custom", "id": "e1", "timestamp": "2026-12-09T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e1", "timestamp": "2026-12-09T10:00:00",
+            "owner": "runtime",
             "data": {"pid": 1, "started": 1, "mode": "resident", "prompt": "", "parent": ""}
         });
         std::fs::write(d.join(pie_core::entry::FILE), format!("{line}\n")).unwrap();
@@ -8048,8 +8048,8 @@ mod tests {
         let d = app.task_children.join("t-x");
         std::fs::create_dir_all(&d).unwrap();
         let rt = serde_json::json!({
-            "type": "custom", "id": "e2", "timestamp": "2026-12-05T10:00:00",
-            "custom_type": "runtime",
+            "type": "session/state", "id": "e2", "timestamp": "2026-12-05T10:00:00",
+            "owner": "runtime",
             "data": {"pid": 999_999, "started": 1_700_000_000_000u64}
         });
         std::fs::write(d.join(pie_core::entry::FILE), format!("{rt}\n")).unwrap();
@@ -8250,10 +8250,10 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c,Cell::User(t) if t=="先看这里"))
         );
-        assert_eq!(app.session.try_lock().unwrap().turn_count, 1);
+        assert_eq!(app.session.try_lock().unwrap().turn_count, 2);
         app.submit();
         pump_until_turn_done(&mut app, &mut rx).await;
-        assert_eq!(app.session.try_lock().unwrap().turn_count, 2);
+        assert_eq!(app.session.try_lock().unwrap().turn_count, 3);
         assert!(app.follow_up.pending().is_empty());
     }
 
