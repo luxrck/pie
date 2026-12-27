@@ -239,6 +239,7 @@ pub fn deliver_to_file(
         .unwrap_or(0);
     let line = serde_json::json!({
         "id": format!("{from}-{ts}-{nanos}"),
+        "input_id": messages.first().and_then(|m| m.input_id.as_ref()),
         "from": from,
         "text": text,
         "ts": ts,

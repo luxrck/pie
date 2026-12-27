@@ -1,10 +1,14 @@
-use super::{Options, Output, Value, events::View, json};
+use super::{
+    Options, Output, Value,
+    events::{Accepting, View},
+    json,
+};
 use pie_core::{
     cancel::Cancel,
     event::{Subscription, Topic},
     frontend::LockExt,
     llm::{LlmClient, RequestOptions},
-    session::Session,
+    session::{FollowUp, InputFile, PendingInput, Session},
     tools::task,
 };
 use std::{
@@ -13,7 +17,15 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+pub(super) enum Start {
+    User(String, Vec<InputFile>),
+    Retry,
+    Resume,
+    Queued(PendingInput),
+}
+
 pub(super) struct Live {
+    pub follow_up: FollowUp,
     session: Arc<AsyncMutex<Session>>,
     pub path: PathBuf,
     pub view: Arc<Mutex<View>>,
@@ -79,6 +91,7 @@ impl Live {
             view,
             cancel,
             inbox: s.inbox_handle(),
+            follow_up: s.follow_up.clone(),
             tasks,
             children: task::ledger_root(&path),
             path,
@@ -103,32 +116,52 @@ impl Live {
     pub fn start(
         &self,
         id: Value,
-        input: Option<String>,
-        files: Vec<pie_core::session::InputFile>,
+        mut input: Start,
         steps: Option<usize>,
         stream: bool,
     ) -> Result<(), String> {
         let mut s = self.idle()?;
-        self.view.lock_ok().accepting = Some(id);
+        if matches!(input, Start::Resume) {
+            input = Start::Queued(self.follow_up.next_turn(true).ok_or("没有待处理消息")?);
+        }
+        self.view.lock_ok().accepting = Some(Accepting::Request(id));
         let view = self.view.clone();
         tokio::task::spawn_blocking(move || {
-            let options = RequestOptions::default().with_stream(Some(stream));
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    match input {
-                        Some(t) => s.turn_with_files(&t, files, steps, options).await,
-                        None => s.retry(steps, None, options).await,
-                    }
-                })
-            }));
-            let error = match result {
-                Ok(r) => r.err().map(|e| e.to_string()),
-                Err(_) => Some("回合异常终止".into()),
-            };
-            let mut v = view.lock_ok();
-            v.refresh(&s);
-            drop(s);
-            v.finish(error);
+            loop {
+                let options = RequestOptions::default().with_stream(Some(stream));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        match input {
+                            Start::User(t, files) => {
+                                s.turn_with_files(&t, files, steps, options).await
+                            }
+                            Start::Queued(item) => s.run_queued(item, steps, options).await,
+                            Start::Resume => unreachable!(),
+                            Start::Retry => s.retry(steps, None, options).await,
+                        }
+                    })
+                }));
+                let error = match result {
+                    Ok(r) => r.err().map(|e| e.to_string()),
+                    Err(_) => Some("回合异常终止".into()),
+                };
+                let mut v = view.lock_ok();
+                v.refresh(&s);
+                // 保持 Session 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
+                if !v.closing
+                    && error.is_none()
+                    && !s.cancel_handle().is_cancelled()
+                    && let Some(item) = s.follow_up.next_turn(false)
+                {
+                    v.finish(None);
+                    v.accepting = Some(Accepting::Queued);
+                    input = Start::Queued(item);
+                    continue;
+                }
+                drop(s);
+                v.finish(error);
+                break;
+            }
         });
         Ok(())
     }
@@ -238,6 +271,7 @@ impl Live {
     }
 
     pub fn inspect(
+        view: &Mutex<View>,
         path: &std::path::Path,
         history: bool,
         p: &Value,
@@ -267,6 +301,17 @@ impl Live {
                     m
                 })
                 .collect();
+            let ids = messages
+                .iter()
+                .filter_map(|m| m["attachments"].as_array())
+                .flatten()
+                .filter_map(|a| a["id"].as_str())
+                .filter(|id| id.starts_with("file-"))
+                .map(str::to_owned)
+                .collect();
+            view.lock_ok()
+                .task_images
+                .insert(agent.full.clone(), (agent.dir.clone(), ids));
             return Ok(
                 json!({"full":agent.full,"version":len,"messages":messages,"alive":agent.alive()}),
             );
@@ -363,7 +408,7 @@ impl Live {
             children == self.children,
             None,
         )?;
-        Ok(json!({"text":sent.message,"resumed":sent.resumed}))
+        Ok(json!({"text":sent.message,"resumed":sent.resumed,"input_id":sent.input_id}))
     }
 
     pub fn stop(&self) {

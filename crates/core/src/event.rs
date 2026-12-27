@@ -701,6 +701,7 @@ topics! {
     UsageUpdated => "usage/updated",
     RetryScheduled => "retry/scheduled", RetryStarted => "retry/started", RetryCompleted => "retry/completed",
     TaskQueued => "task/queued", TaskStarted => "task/started", TaskChanged => "task/changed", TaskCompleted => "task/completed",
+    InputQueued => "input/queued", InputRemoved => "input/removed", InputConsumed => "input/consumed",
     InboxReceived => "inbox/received", InboxConsumed => "inbox/consumed",
 }
 impl Topic {
@@ -737,6 +738,11 @@ pub enum TurnStatus {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum Hook<'a> {
+    #[serde(rename = "input/before")]
+    Input {
+        input: &'a mut String,
+        mode: Option<crate::config::FollowUpMode>,
+    },
     #[serde(rename = "turn/before")]
     Turn { input: &'a mut String },
     #[serde(rename = "tool/before")]
@@ -755,6 +761,7 @@ pub enum Hook<'a> {
 impl Hook<'_> {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Input { .. } => "input/before",
             Self::Turn { .. } => "turn/before",
             Self::Tool { .. } => "tool/before",
             Self::Output { .. } => "tool/after",
@@ -763,7 +770,7 @@ impl Hook<'_> {
     pub fn apply(&mut self, value: &serde_json::Value) {
         let field = |key: &str| value.get(key).and_then(|v| v.as_str());
         match self {
-            Self::Turn { input } => {
+            Self::Input { input, .. } | Self::Turn { input } => {
                 if let Some(s) = field("input") {
                     **input = s.to_owned();
                 }
@@ -891,7 +898,9 @@ impl EventBus {
                 }
                 Ok(())
             })),
-            "turn/before" | "tool/after" => Ok(self.register(&self.inner.hooks, name, Arc::new(f))),
+            "input/before" | "turn/before" | "tool/after" => {
+                Ok(self.register(&self.inner.hooks, name, Arc::new(f)))
+            }
             _ => Err(format!("未知 Hook {name}")),
         }
     }
@@ -910,7 +919,9 @@ impl EventBus {
             let saved = serde_json::to_value(&hook).expect("hook");
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut hook))) {
                 Ok(Ok(())) => {}
-                Ok(Err(reason)) if matches!(hook, Hook::Turn { .. }) => reasons.push(reason),
+                Ok(Err(reason)) if matches!(hook, Hook::Input { .. } | Hook::Turn { .. }) => {
+                    reasons.push(reason)
+                }
                 _ => {
                     hook.apply(&saved);
                     crate::notice::warn(format!("{} 回调失败，已撤销其改动", hook.name()));

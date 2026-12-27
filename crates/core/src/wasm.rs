@@ -1008,7 +1008,10 @@ impl LoadedExtension {
                     names.into_iter().partition(|n| n.contains('/'));
                 let mut out = crate::event::wanted_names(legacy);
                 for name in modern {
-                    if matches!(name.as_str(), "turn/before" | "tool/before" | "tool/after") {
+                    if matches!(
+                        name.as_str(),
+                        "input/before" | "turn/before" | "tool/before" | "tool/after"
+                    ) {
                         if !out.contains(&name) {
                             out.push(name)
                         }

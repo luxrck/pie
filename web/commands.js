@@ -354,8 +354,7 @@ const commands = (() => {
         const parts = arg.match(/^(\S+)\s+([\s\S]+)$/);
         if (!parts) throw new Error('用法：/send <id> <内容>');
         if (parts[1] === 'main') {
-          if (s.turn_id || s.sending || staged().length)
-            throw new Error('请等待当前回合结束，并移除附件后重试');
+          if (s.sending || staged().length) throw new Error('请等待提交完成，并移除附件后重试');
           return submit(false, parts[2]);
         }
         return deliver(s, parts[1], parts[2]);
@@ -369,9 +368,27 @@ const commands = (() => {
   }
   async function deliver(s, target, text) {
     const origin = refreshAgent;
-    const result = await rpc('inbox/send', { ...params(s), target, input: text });
-    warn(result.resumed ? '已重新启动子任务并发送消息' : '消息已送达');
-    if (result.resumed && origin === refreshAgent) await origin?.(true);
+    const key = agent && target === '/' + agent ? agent : null;
+    const item = { text };
+    if (key) {
+      agentOutbox.set(key, [...(agentOutbox.get(key) || []), item]);
+      renderOutbox(s);
+      $('scroll').scrollTop = $('scroll').scrollHeight;
+    }
+    try {
+      const result = await rpc('inbox/send', { ...params(s), target, input: text });
+      item.input_id = result.input_id;
+      if (!key) warn(result.resumed ? '已重新启动子任务并发送消息' : '消息已送达');
+      if (origin === refreshAgent) await origin?.(result.resumed);
+    } finally {
+      if (key && !item.input_id) {
+        agentOutbox.set(
+          key,
+          (agentOutbox.get(key) || []).filter((entry) => entry !== item),
+        );
+        if (key === agent) renderOutbox(s);
+      }
+    }
   }
   async function run() {
     if (executing || connecting) return;

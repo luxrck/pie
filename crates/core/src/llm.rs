@@ -282,9 +282,14 @@ pub struct Message {
     /// 但 `-r` 复盘时能回答"这句是哪个 agent 说的"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::inbox::Source>,
+    /// 只供历史回放、压缩和 UI 关联使用，不进入模型请求。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<crate::config::FollowUpMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputAttachment {
     pub id: String,
     pub name: String,
@@ -293,6 +298,12 @@ pub struct InputAttachment {
 }
 
 impl Message {
+    pub fn starts_turn(&self) -> bool {
+        self.role == "user"
+            && !self.synthetic
+            && self.follow_up != Some(crate::config::FollowUpMode::Steer)
+    }
+
     /// 「半条回复」：assistant 既没正文也没 `tool_calls`（只有思考内容不算答案）。
     ///
     /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`LlmError::Incomplete`]）。
@@ -454,10 +465,8 @@ impl Message {
             return json!({
                 "role": "tool",
                 "tool_call_id": self.tool_call_id.clone().unwrap_or_default(),
-                // ⚠ 多模态 parts 必须原样透传：`Session::settle_output` 把读到图的 tool 消息
-                // 构造成 `[{type:text}, {type:file, file_id}]`，只取 `Text` 会把它整条吞成空串 ——
-                // 图（连同那句「已读取图片…」正文）就再也到不了模型。
-                // （只清洗 `text` 那几块：颜色码是给终端看的，模型拿到只是白烧 token。）
+                // 仅透传原始正文（兼容旧的多模态 parts）。attachments 是本地展示信息，
+                // 本轮需要投递的附件在整批工具之后的合成 user 消息里。
                 "content": match &self.content {
                     Some(c) => api_content(c),
                     None => json!(""),

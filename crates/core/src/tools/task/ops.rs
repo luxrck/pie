@@ -110,6 +110,7 @@ pub(crate) fn send_many(
 /// 留着是因为它区分了“投给在跑的”与“重启已结束的”两种语义，`task` 的测试靠它钉住这一点。
 #[derive(Debug, Clone)]
 pub struct Sent {
+    pub input_id: Option<String>,
     pub message: String,
     #[allow(dead_code)]
     pub resumed: bool,
@@ -150,7 +151,10 @@ pub fn send_to(
     }
     // 发送方就是“当前这条会话”（目录名即会话名，与 `Pie::send` 同一个口径）
     let from = crate::config::name_of(me);
-    let messages = [crate::llm::Message::user(text)];
+    let mut messages = [crate::llm::Message::user(text)];
+    // 人发来的跨进程递话需要能与子会话中真正读到的同一条消息关联。
+    let input_id = resume.then(|| format!("{from}-{}", crate::config::now().as_nanos()));
+    messages[0].input_id = input_id.clone();
     // 排队中：它还没起来，现在递的话会在它的第一轮就冒出来（不像“下一轮”），所以干脆拒绝
     if let Some(mode) = tasks
         .map
@@ -200,6 +204,7 @@ pub fn send_to(
                 let out = spawn(host.storage, host.config, tasks, children, spec)?;
                 return Ok(Sent {
                     message: format!("{id} 已结束 → 已按同一身份重新启动（沿用原有上下文）\n{out}"),
+                    input_id: None,
                     resumed: true,
                 });
             }
@@ -212,6 +217,7 @@ pub fn send_to(
         crate::inbox::deliver(&dir, me, &from, &messages).map_err(|e| e.to_string())?;
         return Ok(Sent {
             message: format!("queued → {id}（下一个回合边界生效）"),
+            input_id,
             resumed: false,
         });
     }
@@ -220,6 +226,7 @@ pub fn send_to(
     match crate::inbox::send(me, id, &from, &messages, Some(&sessions)) {
         Ok(crate::inbox::Delivered::Memory(_)) => Ok(Sent {
             message: format!("已递给 {id}（同一进程，下一步生效）"),
+            input_id,
             resumed: false,
         }),
         Ok(crate::inbox::Delivered::File(dir)) => Ok(Sent {
@@ -227,6 +234,7 @@ pub fn send_to(
                 "已投递 → {}（对方每一步开头读 inbox；它没在跑也不丢）",
                 dir.display()
             ),
+            input_id,
             resumed: false,
         }),
         Err(crate::inbox::InboxError::NotFound { .. }) => Err(format!(

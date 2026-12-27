@@ -52,7 +52,11 @@ impl Client {
         assert!(init["defaults"]["cwd"].is_string());
         assert!(init["defaults"]["model"].is_string());
         assert!(init["defaults"].get("thinking").is_some());
-        assert_eq!(init["events"].as_array().unwrap().len(), 38);
+        let events = init["events"].as_array().unwrap();
+        assert_eq!(events.len(), 41);
+        for name in ["input/queued", "input/removed", "input/consumed"] {
+            assert!(events.contains(&json!(name)));
+        }
         c
     }
     fn recv(&self) -> Value {
@@ -177,11 +181,22 @@ fn model(responses: Vec<&'static str>) -> (String, mpsc::Sender<()>) {
             } else {
                 responses.next().expect("unexpected model request")
             };
+            let body = if let Some(reply) = body.strip_prefix("wait:") {
+                rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                reply
+            } else {
+                body
+            };
             let held = body == "hold";
             let content = if get {
                 "application/json"
             } else {
                 "text/event-stream"
+            };
+            let body = if held {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"working\"}}]}\n\n"
+            } else {
+                body
             };
             let length = if held { 5000 } else { body.len() };
             write!(stream.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: {content}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
@@ -220,6 +235,94 @@ fn prompt_cancel_and_read_while_busy() {
     assert_eq!(done["turn_id"], t);
     assert_eq!(done["status"], "cancelled");
     assert_eq!(c.call("session/state", key)["status"], "idle");
+}
+
+#[test]
+fn follow_ups_keep_tool_pairs_and_use_the_expected_turn() {
+    let s = Sandbox::new("rpc-follow-up");
+    let tools = concat!(
+        "wait:data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (url, release) = model(vec![tools, answer, answer]);
+    let mut c = Client::start(&s, &url);
+    let sid = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":sid});
+    let turn = c.call("turn/start", json!({"session_id":sid,"input":"first"}))["turn_id"].clone();
+    c.until("step/started");
+    let p = json!({"session_id":sid,"input":"same","turn_id":turn});
+    let queued = c.call("turn/queue", p.clone());
+    let steer = c.call("turn/steer", p.clone());
+    let withdrawn = c.call("turn/queue", p);
+    c.call(
+        "turn/dequeue",
+        json!({"session_id":sid,"input_id":withdrawn["input_id"]}),
+    );
+    let state = c.call("session/state", key.clone());
+    assert_eq!(state["outbox"].as_array().unwrap().len(), 2);
+    assert_eq!(state["follow_up"], "steer");
+    release.send(()).unwrap();
+    assert_eq!(c.until("turn/completed")["turn_id"], turn);
+    let second = c.until("turn/started")["turn_id"].clone();
+    assert_ne!(second, turn);
+    assert_eq!(c.until("turn/completed")["turn_id"], second);
+    let history = c.call("session/history", key.clone());
+    let messages = history["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "user",
+            "assistant",
+            "tool",
+            "user",
+            "assistant",
+            "user",
+            "assistant"
+        ]
+    );
+    assert_eq!(messages[3]["input_id"], steer["input_id"]);
+    assert_eq!(messages[3]["follow_up"], "steer");
+    assert_eq!(messages[5]["input_id"], queued["input_id"]);
+    assert_eq!(messages[5]["follow_up"], "queue");
+    assert_eq!(c.call("session/state", key.clone())["outbox"], json!([]));
+    c.call("session/close", key.clone());
+    c.call("session/resume", key.clone());
+    let restored = c.call("session/history", key);
+    for i in [0, 3, 5] {
+        assert_eq!(restored["messages"][i], messages[i]);
+    }
+    let list = c.call("session/list", json!({}));
+    assert_eq!(list["sessions"][0]["turns"], 2);
+}
+
+#[test]
+fn cancel_pauses_pending_messages_until_resumed() {
+    let s = Sandbox::new("rpc-paused");
+    let (url, release) = model(vec![
+        "hold",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ]);
+    let mut c = Client::start(&s, &url);
+    let sid = c.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":sid});
+    let turn = c.call("turn/start", json!({"session_id":sid,"input":"first"}))["turn_id"].clone();
+    c.until("message/delta");
+    let p = json!({"session_id":sid,"turn_id":turn,"input":"later"});
+    c.call("turn/queue", p.clone());
+    c.call("turn/cancel", p.clone());
+    assert_eq!(c.until("turn/completed")["status"], "cancelled");
+    assert!(c.request("turn/steer", p)["error"].is_object());
+    let state = c.call("session/state", key.clone());
+    assert_eq!(state["status"], "idle");
+    assert_eq!(state["outbox"][0]["text"], "later");
+    let _ = release.send(());
+    c.call("turn/resume", key.clone());
+    assert_eq!(c.until("turn/completed")["status"], "completed");
+    assert_eq!(c.call("session/state", key)["outbox"], json!([]));
 }
 
 #[test]

@@ -171,10 +171,12 @@ impl ToolBody {
     }
 }
 
-/// 工具产出的一张图（**本地可读文件**）。
+/// 工具产出的附件。图片和文档可以投递给模型，预览项只供界面展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attachment {
-    /// **送给模型**的一张图：`Session` 走 Files API 上传（或回退内联 base64）→ 挂进那条 tool 消息。
+    /// 仅展示已保存的本地副本或文件信息，不向模型再次投递。
+    Preview(crate::llm::InputAttachment),
+    /// 由会话上传或内联的图片，随这批工具之后的合成消息投递。
     Image {
         /// 本地文件（`read` 给的是**用户读的源文件**路径，`Session` 再转存内容寻址副本）
         path: PathBuf,
@@ -198,6 +200,22 @@ pub enum Attachment {
         /// （`read` 结合配置自己算；插件在头区交的文档由 `crate::session::Session::settle_output` 算）
         purpose: crate::llm::Purpose,
     },
+}
+
+impl Attachment {
+    /// 关闭文档投递时只展示文件名和大小，不读取正文或保存副本。
+    pub(crate) fn document_card(path: &Path, mime: &str, size: u64) -> Self {
+        Self::Preview(crate::llm::InputAttachment {
+            id: String::new(),
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            mime: mime.to_owned(),
+            size: size as usize,
+        })
+    }
 }
 
 /// 头区：`(键, JSON 值)` 的有序列表（语法见 `crate::header`）。
@@ -1552,7 +1570,10 @@ mod tests {
         for (purpose, api) in [("off", true), ("text_recognition", false)] {
             let out = read(purpose, api).call(Ctx::default()).await.unwrap();
             let text = out.to_text();
-            assert!(out.attachments.is_empty(), "{purpose}/{api}: {text}");
+            assert!(
+                matches!(&out.attachments[..], [Attachment::Preview(a)] if a.id.is_empty()),
+                "{purpose}/{api}: {text}"
+            );
             assert!(text.contains("\"purpose\": \"off\""), "{text}");
             assert!(text.contains("已读取文档"), "{text}");
         }

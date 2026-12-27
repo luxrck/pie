@@ -41,9 +41,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use pie_core::cancel::{CANCEL_TEXT, Cancel};
 use pie_core::commands::{expand_tilde, split_knobs};
+use pie_core::config::FollowUpMode;
 use pie_core::event::Subscription;
 use pie_core::llm::{LlmError, Message};
-use pie_core::session::{Session, TurnEvent};
+use pie_core::session::{FollowUp, PendingInput, Session, TurnEvent};
 
 use super::clipboard;
 use super::commands;
@@ -172,6 +173,9 @@ pub struct App {
     session: Arc<Mutex<Session>>,
     /// 会话事件的订阅凭据：**必须留着** —— 一 drop 就自动退订，UI 就再也收不到回合事件。
     _session_events: Subscription,
+    _input_errors: Subscription,
+    follow_up: FollowUp,
+    follow_mode: FollowUpMode,
     /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Session::cancel_handle`，构造时留一份）。
     /// 回合跑着时锁被那个任务握着，**拿不到 `&Session`** 去调 `session.cancel()`，所以得提前取。
     /// 手动 `!cmd` 与回合**共用它**（跑前 `reset()`）——UI 上只有一个「停」。
@@ -381,6 +385,16 @@ impl App {
             }
         });
         // 取消句柄也先留一份（同理：回合期间拿不到 `&Session`）
+        let input_errors = session
+            .observe("input/removed", {
+                let tx = tx.clone();
+                move |fact| {
+                    if let Some(error) = fact.data["error"].as_str() {
+                        let _ = tx.send(UiEvent::Notice(format!("后续消息未发送：{error}")));
+                    }
+                }
+            })
+            .expect("input/removed");
         let cancel = session.cancel_handle();
         let lean = session.config.tui.lean;
         let live_output = session.config.tui.live_output;
@@ -412,6 +426,9 @@ impl App {
         // 两边口径不一致时，补全列出来的文件 `read` 会去另一个目录找。
         let index_root = session.effective_cwd();
         let app = Self {
+            _input_errors: input_errors,
+            follow_up: session.follow_up.clone(),
+            follow_mode: session.config.follow_up,
             session: Arc::new(Mutex::new(session)),
             _session_events: session_events,
             cancel,
@@ -958,7 +975,17 @@ impl App {
             (KeyCode::Esc, _, _) => self.on_escape(),
             // ⇧⏎ 在多数终端里就是 LF（= Ctrl+J），两个都认
             (KeyCode::Enter, _, true) | (KeyCode::Char('j'), true, _) => self.input.newline(),
+            (KeyCode::Enter, _, false) if alt => self.submit_with_mode(true),
             (KeyCode::Enter, _, false) => self.submit(),
+            (KeyCode::Backspace, ..)
+                if alt && self.input.is_empty() && self.active_agent().is_none() =>
+            {
+                if let Some((id, _, text)) = self.follow_up.pending().pop()
+                    && self.follow_up.remove(&id).is_ok()
+                {
+                    self.input.set_text(&text);
+                }
+            }
             // Alt+↑/↓：不依赖鼠标的滚动（终端不上报鼠标事件时用：OHOS 模拟器 / 某些
             // Windows 控制台）。步长与滚轮一致（3 行）。
             // 正 = 往历史更早处（同 [`Self::scroll`] 的口径）：↑ 看更早、↓ 回底部。
@@ -1057,6 +1084,16 @@ impl App {
             // 完整消息：正文 / 工具调用都是**增量拼**出来的（`ContentDelta` / `ToolCall`），
             // 不再拿它重画 —— 否则同一段会显示两遍。**只借它把思考正文挂上去**：
             // `reasoning_content` 只在这条消息上一次到齐（流式期的 delta 我们故意不用）。
+            TurnEvent::Message { message }
+                if message.role == "user" && message.follow_up.is_some() =>
+            {
+                self.transcript
+                    .cells
+                    .push(Cell::User(message.content_text()));
+                self.activity = Activity::Waiting {
+                    since: Instant::now(),
+                };
+            }
             TurnEvent::Message { message } => self.on_message_thought(&message),
         }
     }
@@ -1198,6 +1235,11 @@ impl App {
         self.snapshot = snapshot;
         self.snapshot.busy = false;
         self.input.move_cursor_end();
+        if !self.cancel.is_cancelled()
+            && let Some(item) = self.follow_up.next_turn(false)
+        {
+            self.start_turn(None, Some(item));
+        }
     }
 
     /// 用户按了停止：没轮到的工具调用不会有结果事件 → 还挂着 `•` 的行结算成 ⏹。
@@ -1325,6 +1367,10 @@ impl App {
     // ---------------------------------------------------------------- 提交与命令
 
     fn submit(&mut self) {
+        self.submit_with_mode(false);
+    }
+
+    fn submit_with_mode(&mut self, opposite: bool) {
         // 面板开着时，回车先把候选落进输入框（规则见 `enter_accepts_candidate`）
         if self.enter_accepts_candidate() {
             self.palette_accept();
@@ -1337,8 +1383,13 @@ impl App {
             // 空输入 + 上一回合失败 → 回车 = **重试那一回合**（不新增提问）。
             // 输了字就另当别论：那是新的一问（"/继续" 那种手动招数就该退场了）。
             // 两个视图都认（REPL 画布里 ⏎ 也是发送）。
-            if self.pending.is_some() && !self.busy {
-                self.start_turn(None);
+            if !self.busy
+                && self.active_agent().is_none()
+                && let Some(item) = self.follow_up.next_turn(true)
+            {
+                self.start_turn(None, Some(item));
+            } else if self.pending.is_some() && !self.busy {
+                self.start_turn(None, None);
             }
             return;
         }
@@ -1404,10 +1455,20 @@ impl App {
             return;
         }
         if self.busy {
-            // 剩下的就是真·输入：回合进行中发不出去 —— **不吞**：文本还回输入框，
-            // 回合结束后回车就能发（唯一的停止入口仍是 `Esc`）。
-            self.input.set_text(&text);
-            self.toast("回合进行中（按 Esc 停止；这句已留在输入框）", false);
+            if trimmed.starts_with('!') {
+                self.input.set_text(&text);
+                self.toast("回合进行中（按 Esc 停止）", false);
+                return;
+            }
+            let mode = match (self.follow_mode, opposite) {
+                (FollowUpMode::Steer, true) => FollowUpMode::Queue,
+                (FollowUpMode::Queue, true) => FollowUpMode::Steer,
+                (mode, _) => mode,
+            };
+            if let Err(err) = self.follow_up.submit(None, mode, text.clone(), Vec::new()) {
+                self.input.set_text(&text);
+                self.toast(err, false);
+            }
             return;
         }
         // `!!cmd` 先判：让出终端跑（交互式命令的唯一出路）。`!cmd` 仍是捕获输出那把。
@@ -1420,7 +1481,7 @@ impl App {
             return;
         }
         self.transcript.cells.push(Cell::User(text.clone()));
-        self.start_turn(Some(text));
+        self.start_turn(Some(text), None);
     }
 
     /// **给某个 agent 递一句话**：`/send <id> <text>` 与“在它的 tab 里回车”共这一条。
@@ -1490,7 +1551,27 @@ impl App {
     /// 面板区的**出站队列**：已递出、还没被那个 agent 读到的话（`› ` + 与用户消息同样的样式）。
     /// 空 = 这一帧不占面板。
     fn outbox_lines(&self, key: &str) -> Vec<ratatui::text::Line<'static>> {
-        let Some(queue) = self.outbox.get(key) else {
+        let pending;
+        let queue = if key.is_empty() {
+            pending = self
+                .follow_up
+                .pending()
+                .into_iter()
+                .map(|(_, mode, text)| {
+                    let label = if !self.busy {
+                        "已暂停 · 回车继续"
+                    } else if mode == FollowUpMode::Steer {
+                        "引导中"
+                    } else {
+                        "排队中"
+                    };
+                    format!("{label}  {}", text.lines().next().unwrap_or_default())
+                })
+                .collect::<Vec<_>>();
+            &pending
+        } else if let Some(items) = self.outbox.get(key) {
+            items
+        } else {
             return Vec::new();
         };
         // 只画最近几条（多了没意义：它下一步就把它们读走了）
@@ -2047,7 +2128,7 @@ impl App {
     ///
     /// `input` = `Some(用户输入)` 是新的一问；`None` = **重试上一回合**（上一轮以失败收场时，
     /// 输入框空着回车走这条路：不新增 user 消息，只把 `[请求失败] …` 清掉重发）。
-    fn start_turn(&mut self, input: Option<String>) {
+    fn start_turn(&mut self, input: Option<String>, queued: Option<PendingInput>) {
         self.busy = true;
         self.snapshot.busy = true;
         // 不管走哪条路，这一回合都已经起手了：「继续 / 重试」提示该收掉
@@ -2067,9 +2148,10 @@ impl App {
             // `parallel_tools: None` = 跟随 `config.parallel_tools`（TUI 没有覆盖它的入口）；
             // `request_options`：思考深度跟客户端、`response_format` = text，**流式开关在这里**
             let options = pie_core::llm::RequestOptions::default().with_stream(stream);
-            let result = match input {
-                Some(text) => guard.aturn(&text, max_steps, None, options).await,
-                None => guard.retry(max_steps, None, options).await,
+            let result = match (input, queued) {
+                (_, Some(item)) => guard.run_queued(item, max_steps, options).await,
+                (Some(text), _) => guard.aturn(&text, max_steps, None, options).await,
+                (None, None) => guard.retry(max_steps, None, options).await,
             };
             let snapshot = Snapshot::capture(&guard);
             let _ = tx.send(UiEvent::TurnDone(result, snapshot));
@@ -3432,11 +3514,8 @@ impl App {
     fn popover_fill(&mut self, panel: &mut Vec<ratatui::text::Line<'static>>) {
         // **出站队列**（agent tab 里递出去、还没被它读到的话）：面板空着时占这块。
         // 优先级最低 —— 对话补全 / `@` 文件 / `/task` 面板 / 对话框都比它紧急。
-        if panel.is_empty()
-            && !self.popovers.asking()
-            && let Some(key) = self.tabs.active_key()
-        {
-            *panel = self.outbox_lines(key);
+        if panel.is_empty() && !self.popovers.asking() {
+            *panel = self.outbox_lines(self.tabs.active_key().unwrap_or_default());
         }
         // 文件补全的降级说明：只在 `@` 面板开着时补一行
         if !self.popovers.asking()
@@ -7165,17 +7244,17 @@ mod tests {
             "`/task` 不拿会话锁，回合进行中该能用（监控恰恰那时最需要）"
         );
 
-        // 普通输入照旧被挡：进 toast，不进消息流
+        // 此处只模拟了 busy，实际回合尚未建立，不能丢输入或写进历史。
         let before = app.transcript.cells.len();
         app.toast = None;
         app.input.set_text("你好");
         app.submit();
-        assert_eq!(app.transcript.cells.len(), before, "回合进行中不该发出去");
+        assert_eq!(app.transcript.cells.len(), before);
+        assert_eq!(app.input.take(), "你好");
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|t| t.text.contains("回合进行中")),
-            "该给一条 toast"
+                .is_some_and(|t| t.text.contains("未发送"))
         );
 
         // 会拿锁的命令也照旧被挡
@@ -8116,6 +8195,66 @@ mod tests {
         app.submit();
         assert!(app.transcript.cells.is_empty(), "空命令不产生行");
         assert!(!app.busy);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_up_panel_and_shortcuts_work_while_session_is_locked() {
+        let config = Config {
+            base_url: "不是地址".into(),
+            max_retries: 0,
+            follow_up: FollowUpMode::Queue,
+            ..Default::default()
+        };
+        let (mut app, mut rx) = app_with_rx_for(config);
+        // 暂停在首次模型请求前，让输入路径与持有 Session 的工作线程真实并发。
+        let (ready, wait) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let sub = app
+            .session
+            .try_lock()
+            .unwrap()
+            .observe("turn/started", move |_| {
+                ready.send(()).unwrap();
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            })
+            .unwrap();
+        app.input.set_text("原始任务");
+        app.submit();
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        app.input.set_text("稍后执行");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.input.set_text("先看这里");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        let panel = squash(&app.render_to_string(90, 24));
+        assert!(
+            panel.contains("引导中先看这里") && panel.contains("排队中稍后执行"),
+            "{panel}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(app.input.take(), "稍后执行");
+        app.input.set_text("稍后执行");
+        app.submit();
+        release.send(()).unwrap();
+        pump_until_turn_done(&mut app, &mut rx).await;
+        sub.close();
+        assert!(!app.busy);
+        assert_eq!(app.follow_up.pending().len(), 1);
+        assert!(
+            app.transcript
+                .cells
+                .iter()
+                .any(|c| matches!(c,Cell::User(t) if t=="先看这里"))
+        );
+        assert_eq!(app.session.try_lock().unwrap().turn_count, 1);
+        app.submit();
+        pump_until_turn_done(&mut app, &mut rx).await;
+        assert_eq!(app.session.try_lock().unwrap().turn_count, 2);
+        assert!(app.follow_up.pending().is_empty());
     }
 
     /// 上一回合失败（重试用完 / 网络 / 服务端错）后：**空输入回车 = 重试**，

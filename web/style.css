@@ -432,12 +432,14 @@ main header {
   overflow-wrap: anywhere;
 }
 #feed,
+#outbox,
 #live,
 .dock {
   width: min(700px, 89%);
   margin: 0 auto;
 }
 #feed,
+#outbox,
 #live {
   font-size: 15px;
   line-height: 1.72;
@@ -477,6 +479,35 @@ h1 {
   padding: 10px 17px;
   border-radius: 21px;
   white-space: pre-wrap;
+}
+.pending-message {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin: 30px 0 28px;
+  gap: 6px;
+}
+.pending-message .user {
+  margin: 0;
+}
+.pending-message .icon {
+  width: 22px;
+  height: 22px;
+  color: var(--sub);
+}
+.pending-message .icon svg {
+  width: 13px;
+  height: 13px;
+}
+@media (hover: hover) {
+  .pending-message:not(:hover, :focus-within) .icon {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+.pending-message button:not(.icon) {
+  color: var(--accent);
+  font-size: 13px;
 }
 p {
   margin: 13px 0;
@@ -1173,6 +1204,7 @@ body.resizing {
     background: #0002;
   }
   #feed,
+  #outbox,
   #live,
   .dock {
     width: 94%;
@@ -1346,6 +1378,20 @@ details[open] pre {
   width: 132px;
   height: 100px;
 }
+.tool-attachments > .attachments {
+  margin: 8px 0 0 7px;
+  padding-left: 15px;
+  border-left: 1px solid var(--divider);
+}
+.tool-attachments .picture button {
+  cursor: zoom-in;
+  padding: 0;
+}
+.tool-attachments .picture img {
+  width: 146px;
+  height: 100px;
+  object-fit: contain;
+}
 .file-list {
   display: grid;
   gap: 3px;
@@ -1389,15 +1435,13 @@ details[open] pre {
     transition: none !important;
   }
 }
-#panel.session-search {
-  width: min(340px, calc(100vw - 16px));
-}
 #panel.session-search input {
   background: transparent;
   border: none;
   box-shadow: none;
   margin: 0;
-  padding: 8px 10px;
+  padding: 8px;
+  font-size: 14px;
   caret-color: var(--accent);
 }
 .search-results {
@@ -1413,14 +1457,10 @@ details[open] pre {
 .search-results button span {
   white-space: nowrap;
 }
-#panel.task-search .task-query {
+.search-query {
   display: flex;
   align-items: center;
   padding: 2px 8px;
-}
-#panel.task-search .task-query input {
-  font-size: 14px;
-  padding-inline: 8px;
 }
 .task-row {
   display: flex;

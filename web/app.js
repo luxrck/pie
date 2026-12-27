@@ -41,6 +41,8 @@ const paths = {
   down: 'M5 9L12 16L19 9',
   right: 'M9 5L16 12L9 19',
   dots: 'M4 12H4.01M12 12H12.01M20 12H20.01',
+  image:
+    'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM3 16L9 10L15 16L18 13L21 16M15 8A1.3 1.3 0 1 0 17.6 8A1.3 1.3 0 1 0 15 8',
   doc: 'M6 2H14L19 7V20Q19 22 17 22H6Q4 22 4 20V4Q4 2 6 2ZM14 2V7H19M8 12H15M8 16H14',
   tasks: 'M3 11A9 9 0 1 0 8 4M7 12L11 16L21 5',
   moon: 'M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z',
@@ -225,6 +227,19 @@ function receive(msg) {
       s.title = p.title;
       list().catch(warn);
       break;
+    case 'input/queued':
+      (s.outbox ??= []).push(p);
+      s.outbox.sort(byDelivery);
+      if (s.posting?.mode === p.mode && s.posting.text === p.text) s.posting = null;
+      break;
+    case 'input/consumed':
+    case 'input/removed':
+      s.outbox = s.outbox?.filter((item) => item.input_id !== p.input_id);
+      if (p.error) {
+        warn(p.error);
+        if (!s.turn_id) sync(s).catch(warn);
+      }
+      break;
     case 'turn/started':
       s.status = 'running';
       s.turn_id = p.turn_id;
@@ -260,7 +275,10 @@ function receive(msg) {
       }
       if (p.message) {
         if (p.message.role === 'user') {
-          s.newInput = p.message;
+          // 同一帧把占位气泡换成历史消息，避免重复播放入场动画。
+          if (p.message.input_id) {
+            s.outbox = s.outbox?.filter((item) => item.input_id !== p.message.input_id);
+          } else if (!p.message.follow_up) s.newInput = p.message;
           if (!p.message.source && s.pendingInput) {
             commitInput(s);
             list(true).catch(warn);
@@ -289,6 +307,7 @@ function receive(msg) {
       break;
     case 'turn/completed':
       s.pendingInput = null;
+      if (p.status !== 'completed') for (const item of s.outbox || []) item.mode = 'queue';
       s.status = 'idle';
       s.turn_id = null;
       s.draft = null;
@@ -542,6 +561,7 @@ function saveConversation() {
   }
 }
 function showConversation(data) {
+  resetPreviews();
   const path = commands.agentPath();
   const crumbs = $('breadcrumbs');
   crumbs.hidden = !path;
@@ -575,7 +595,6 @@ function select(s) {
   commands.reset();
   if ($('panel').open) $('panel').close();
   current = s;
-  resetPreviews();
   if (compact.matches) fold(true);
   sidebar();
   showConversation(s);
@@ -713,6 +732,7 @@ async function workspace() {
   input.oninput();
 }
 async function historyImage(s, id) {
+  const target = commands.agentPath();
   const chunks = [];
   let offset = 0,
     mime,
@@ -721,9 +741,11 @@ async function historyImage(s, id) {
     const part = await rpc('attachment/preview', {
       session_id: s.session_id,
       attachment_id: id,
+      target: target || undefined,
       offset,
     });
-    if (part.offset <= offset || s !== current) throw new Error('图片预览已中断');
+    if (part.offset <= offset || s !== current || target !== commands.agentPath())
+      throw new Error('图片预览已中断');
     chunks.push(Uint8Array.from(atob(part.data), (c) => c.charCodeAt(0)));
     ({ offset, mime, size } = part);
   } while (offset < size);
@@ -761,7 +783,7 @@ function attachmentRow(items, editable) {
   for (const item of items) {
     const tile = node('div', null, 'attachment');
     tile.title = item.name;
-    if (item.url || (!commands.inAgent() && item.mime?.startsWith('image/'))) {
+    if (item.url || (item.id && item.mime?.startsWith('image/'))) {
       tile.classList.add('picture');
       const img = node('img');
       img.alt = item.name;
@@ -772,6 +794,7 @@ function attachmentRow(items, editable) {
       }
       const preview = button('', async () => {
         const url = img.src || (await previews.get(item.id));
+        if (!img.isConnected) return;
         if (!url) throw new Error('暂时无法预览');
         const full = node('img');
         full.src = url;
@@ -817,8 +840,7 @@ function base64(blob) {
     reader.readAsDataURL(blob);
   });
 }
-function commitInput(s) {
-  const input = s.pendingInput;
+function commitInput(s, input = s.pendingInput) {
   if (!input) return;
   const id = s.session_id;
   if (drafts.get(id) === input.text) drafts.delete(id);
@@ -831,23 +853,36 @@ function commitInput(s) {
     controls();
   }
 }
-async function submit(retry = false, message) {
-  const text = $('input').value,
-    items = retry ? [] : staged().slice();
+function followMode(s, opposite) {
+  const mode = s?.follow_up || 'steer';
+  return opposite ? (mode === 'steer' ? 'queue' : 'steer') : mode;
+}
+function cancelTurn(s) {
+  return rpc('turn/cancel', { session_id: s.session_id, turn_id: s.turn_id });
+}
+async function submit(retry = false, message, opposite = false) {
+  const text = message ?? $('input').value,
+    items = retry || message != null ? [] : staged().slice();
   if (connecting || (!retry && !text.trim() && !items.length && !current?.turn_id)) return;
   const s = await active(),
     session_id = s.session_id;
-  if (s.turn_id) {
-    if (!retry) await rpc('turn/cancel', { session_id, turn_id: s.turn_id });
-    return;
+  const turn_id = s.turn_id;
+  if (s.sending || s.pendingInput || (turn_id && retry)) return;
+  if (turn_id && !text.trim() && !items.length) return cancelTurn(s);
+  const mode = turn_id && followMode(s, opposite);
+  if (mode) {
+    s.posting = { mode, text, files: items.map((f) => f.name) };
+    if (current === s && !commands.inAgent()) {
+      renderOutbox(s);
+      $('scroll').scrollTop = $('scroll').scrollHeight;
+    }
   }
-  if (s.sending || s.pendingInput) return;
   s.sending = true;
   const attachments = [],
     workspace_files = [];
   let accepted = false;
   try {
-    setInfo(s, '正在提交…');
+    if (!mode) setInfo(s, '正在提交…');
     controls();
     for (const f of items) {
       if (f.workspace) {
@@ -857,7 +892,8 @@ async function submit(retry = false, message) {
       }
       let attachment_id;
       for (let offset = 0; offset < f.size;) {
-        setInfo(s, '正在传输 ' + f.name + ' · ' + Math.floor((offset / f.size) * 100) + '%');
+        if (!mode)
+          setInfo(s, '正在传输 ' + f.name + ' · ' + Math.floor((offset / f.size) * 100) + '%');
         controls();
         const data = await base64(f.file.slice(offset, offset + chunkSize));
         const part = await rpc('attachment/upload', {
@@ -876,25 +912,35 @@ async function submit(retry = false, message) {
       }
     }
     // 子任务里的 /send main 只发送命令参数，不能清空主对话的草稿和附件。
-    if (!retry && message == null) s.pendingInput = { text };
-    setInfo(s, '正在提交…');
+    if (!mode && !retry && message == null) s.pendingInput = { text };
+    if (!mode) setInfo(s, '正在提交…');
     controls();
-    await rpc(retry ? 'turn/retry' : 'turn/start', {
+    await rpc(mode ? 'turn/' + mode : retry ? 'turn/retry' : 'turn/start', {
       session_id,
-      input: message ?? text,
+      turn_id,
+      input: text,
       attachments,
       workspace_files,
     });
     accepted = true;
+    if (mode && message == null) commitInput(s, { text });
+  } catch (error) {
+    if (mode && error.message === '过期的 turn_id')
+      throw new Error('回合已结束，消息未发送，请重新发送');
+    throw error;
   } finally {
+    if (mode) {
+      s.posting = null;
+      if (s === current) schedule();
+    }
     if (!accepted) {
       s.pendingInput = null;
-      setInfo(s, '');
+      if (!mode) setInfo(s, '');
       for (const attachment_id of attachments)
         rpc('attachment/remove', { session_id, attachment_id }).catch(() => {});
     }
     s.sending = false;
-    if (s.info === '正在提交…') setInfo(s, '');
+    if (!mode && s.info === '正在提交…') setInfo(s, '');
     controls();
   }
 }
@@ -1087,7 +1133,13 @@ function toolCard(c) {
   const name = c.name || '工具';
   const prefix = name + ' · ';
   const brief = c.summary ?? toolArgument(c.arguments);
-  const d = card(prefix + brief, c.text || '', status, symbol);
+  const hasImage = c.attachments?.some((a) => a.mime?.startsWith('image/'));
+  const d = card(prefix + brief, c.text || '', status, hasImage ? 'image' : symbol);
+  if (c.attachments?.length) {
+    d.classList.add('tool-attachments');
+    d.append(attachmentRow(c.attachments, false));
+    d.open = true;
+  }
   const header = d.firstChild;
   header.title = label;
   header.setAttribute('aria-description', label);
@@ -1145,11 +1197,50 @@ function capturePosition(switching = false) {
   return {
     follow: nearBottom(scroll),
     top: scroll.scrollTop,
-    expanded: Array.from(scroll.querySelectorAll(cards), (d) =>
-      d.open ? d.querySelector('pre').scrollTop : null,
-    ),
+    expanded: Array.from(scroll.querySelectorAll(cards), (d) => {
+      if (d.open) return d.querySelector('pre').scrollTop;
+      // Only preserve an explicit fold once the preview has arrived.
+      return d.classList.contains('tool-attachments') ? false : null;
+    }),
   };
 }
+// 只在聊天流尾部显示未消费的输入，不参与 feed 的不可变前缀或 live 的增量更新。
+const agentOutbox = new Map();
+const byDelivery = (a, b) => Number(a.mode === 'queue') - Number(b.mode === 'queue');
+let outboxKey;
+function renderOutbox(s) {
+  const agent = commands.agentPath();
+  const items = agent ? agentOutbox.get(agent) || [] : [...(s?.outbox || [])];
+  if (!agent && s?.posting) {
+    items.push(s.posting);
+    items.sort(byDelivery);
+  }
+  const paused = !agent && !s?.turn_id && s?.status !== 'running';
+  const key = JSON.stringify([conversationKey(), paused, items]);
+  if (key === outboxKey) return;
+  outboxKey = key;
+  const box = $('outbox');
+  box.replaceChildren();
+  for (const item of items) {
+    const bubble = node('article', null, 'user');
+    if (item.files?.length) bubble.append(node('small', item.files.join(' · ') + '\n'));
+    bubble.append(item.text);
+    const row = node('div', null, 'pending-message');
+    if (!agent && item.input_id) {
+      const session_id = s.session_id;
+      if (paused && item === items[0])
+        row.append(button('继续', () => rpc('turn/resume', { session_id })));
+      row.append(
+        iconButton('close', '撤回消息', () =>
+          rpc('turn/dequeue', { session_id, input_id: item.input_id }),
+        ),
+      );
+    }
+    row.append(bubble);
+    box.append(row);
+  }
+}
+
 let renderedPrefix;
 function renderMessages(s, force = false) {
   const main = !commands.inAgent(),
@@ -1177,6 +1268,7 @@ function renderMessages(s, force = false) {
       const view = toolCard({
         ...prev?.fn,
         text: m.text,
+        attachments: m.attachments,
         status: denied ? 'denied' : m.status || 'success',
       });
       if (prev) prev.view.replaceWith(view);
@@ -1220,7 +1312,11 @@ function renderMessages(s, force = false) {
   if (main && s) s.newInput = null;
   if (!main && !messages.length) content.append(node('p', '暂无消息', 'caption'));
   if (keep) {
-    while (keep.end.nextSibling) keep.end.nextSibling.remove();
+    while (keep.end.nextSibling) {
+      const old = keep.end.nextSibling;
+      old.querySelectorAll('img[data-id]').forEach((img) => observer.unobserve(img));
+      old.remove();
+    }
     feed.append(content);
   } else feed.replaceChildren(content);
   renderedPrefix = prefix;
@@ -1235,13 +1331,26 @@ function renderMessages(s, force = false) {
     );
   }
   if (main) renderDraft();
+  else {
+    const key = commands.agentPath();
+    const pending = agentOutbox.get(key);
+    if (pending) {
+      const remaining = pending.filter(
+        (item) =>
+          !messages.some((m) => m.role === 'user' && m.input_id && m.input_id === item.input_id),
+      );
+      if (remaining.length) agentOutbox.set(key, remaining);
+      else agentOutbox.delete(key);
+    }
+  }
+  renderOutbox(s);
   if (position) {
     scroll.querySelectorAll('details').forEach((d, i) => {
       const top = position.expanded[i];
-      if (top == null || d.open) return;
-      d.open = true;
+      if (top == null) return;
+      d.open = top !== false;
       d.ontoggle?.();
-      d.querySelector('pre').scrollTop = top;
+      if (d.open) d.querySelector('pre').scrollTop = top;
     });
   }
   controls();
@@ -1367,7 +1476,15 @@ function controls() {
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
-  const running = busy && !commands.isCommand() && !path;
+  const follow = busy && !commands.isCommand() && !path;
+  const running = follow && !staged().length && !$('input').value.trim();
+  const steer = followMode(s) === 'steer';
+  const shortcut = /Mac/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+  $('send').title = running
+    ? '停止 (Esc)'
+    : !follow
+      ? '发送'
+      : (steer ? '引导 (↩) · 排队 (' : '排队 (↩) · 引导 (') + shortcut + '↩)';
   $('send').classList.toggle('stop', running);
   $('send').setAttribute('aria-label', running ? '停止' : '发送');
 
@@ -1445,7 +1562,7 @@ function placeMenu(anchor) {
   const left = anchor === $('model') ? rect.right - p.offsetWidth : rect.left;
   p.style.left = Math.max(8, Math.min(left, innerWidth - p.offsetWidth - 8)) + 'px';
   p.style.top = (below ? rect.bottom + 6 : rect.top - p.offsetHeight - 7) + 'px';
-  p.style.transformOrigin = below ? (anchor === $('search') ? 'top left' : 'top right') : 'bottom';
+  p.style.transformOrigin = below ? 'top right' : 'bottom';
 }
 function levelsFor(s) {
   return [
@@ -1668,20 +1785,33 @@ let refreshTaskSearch;
 function taskSearchOpen() {
   return p.open && p.classList.contains('task-search');
 }
-function agentSearch(all = true) {
-  const s = current;
+function searchPanel(label, placeholder = label) {
   const anchor = commands.inAgent() ? $('breadcrumbs') : $('title');
-  const box = panel('查找子任务', anchor),
+  const box = panel(label, anchor),
     field = node('input'),
     results = node('div', null, 'search-results');
-  p.classList.add('session-search', 'task-search');
+  p.classList.add('session-search');
   field.type = 'search';
-  field.placeholder = all ? '查找子任务' : '查找运行中的子任务';
-  field.setAttribute('aria-label', field.placeholder);
-  const search = node('div', null, 'task-query');
+  field.placeholder = placeholder;
+  field.setAttribute('aria-label', placeholder);
+  const search = node('div', null, 'search-query');
   search.append(icon('search'), field);
   box.append(search, results);
 
+  const composer = $('composer').getBoundingClientRect(),
+    top = anchor.getBoundingClientRect().bottom + 8;
+  p.style.width = composer.width + 'px';
+  p.style.left = composer.left + 'px';
+  p.style.top = top + 'px';
+  p.style.maxHeight = Math.min(innerHeight * 0.8, innerHeight - top - 16) + 'px';
+  p.style.transformOrigin = 'top center';
+  field.focus({ preventScroll: true });
+  return { field, results };
+}
+function agentSearch(all = true) {
+  const s = current;
+  const { field, results } = searchPanel('查找子任务', all ? '查找子任务' : '查找运行中的子任务');
+  p.classList.add('task-search');
   let list = [],
     selected,
     request = 0;
@@ -1786,25 +1916,10 @@ function agentSearch(all = true) {
       p.close();
     }
   };
-  const composer = $('composer').getBoundingClientRect(),
-    top = anchor.getBoundingClientRect().bottom + 8;
-  p.style.width = composer.width + 'px';
-  p.style.left = composer.left + 'px';
-  p.style.top = top + 'px';
-  p.style.maxHeight = Math.min(innerHeight * 0.8, innerHeight - top - 16) + 'px';
-  p.style.transformOrigin = 'top center';
-  field.focus({ preventScroll: true });
   return refresh();
 }
 $('search').onclick = () => {
-  const anchor = $('search'),
-    box = panel('搜索会话', anchor),
-    field = node('input'),
-    results = node('div', null, 'search-results');
-  p.classList.add('session-search');
-  field.type = 'search';
-  field.placeholder = '搜索会话';
-  field.setAttribute('aria-label', '搜索会话');
+  const { field, results } = searchPanel('搜索会话');
   field.oninput = () => {
     const query = field.value.trim().toLowerCase();
     const rows = document.createDocumentFragment();
@@ -1836,10 +1951,7 @@ $('search').onclick = () => {
       p.close();
     }
   };
-  box.append(field, results);
   field.oninput();
-  placeMenu(anchor);
-  field.focus({ preventScroll: true });
 };
 $('tasks').onclick = () => agentSearch();
 $('title').onclick = action((e) => {
@@ -1996,8 +2108,10 @@ $('input').onkeydown = (e) => {
   if (imeBusy(e) || commands.key(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    if (!current?.turn_id || commands.isCommand() || commands.inAgent())
-      $('composer').requestSubmit();
+    if (current?.turn_id && !commands.isCommand() && !commands.inAgent()) {
+      if ($('input').value.trim() || staged().length)
+        action(submit)(false, undefined, e.metaKey || e.ctrlKey);
+    } else $('composer').requestSubmit();
   }
 };
 document.onkeydown = (e) => {
@@ -2024,7 +2138,7 @@ document.onkeydown = (e) => {
   if (e.key === 'Escape' && commands.back()) return;
   if (e.key === 'Escape' && compact.matches && !document.body.classList.contains('fold'))
     return fold(true);
-  if (e.key === 'Escape' && current?.turn_id) action(submit)();
+  if (e.key === 'Escape' && current?.turn_id) action(cancelTurn)(current);
   if ((e.metaKey || e.ctrlKey) && ['k', 'n'].includes(e.key.toLowerCase())) {
     e.preventDefault();
     $(e.key.toLowerCase() === 'k' ? 'search' : 'new').click();

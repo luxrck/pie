@@ -12,6 +12,9 @@ use super::text::*;
 use crate::tools::core::*;
 // 每个工具**自包含**：只服务它自己的逻辑都写在各自的 `impl Tool` 里，不再往模块级抛小函数。
 
+pub(crate) const IMAGE_NOTE: &str =
+    "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
+
 /// 读取文件内容：文本按 UTF-8 全文或 offset（1 起）/ limit 分页读取。
 // 结构体即参数：doc 注释 → 参数描述，非 `Option` 即必填，`#[schemars(skip)]` 的是私有参数。
 // ⚠ 结构体 doc 的**首行**就是发给模型的工具描述（schemars 把 doc 挂到 schema 根上），
@@ -377,11 +380,10 @@ impl Tool for Read {
             // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）。
             // 投不投是 `Session::settle_output` 的事（`[files] api` / `image_fallback`）——
             // 这里只说实话：看不到内容，说明那次没能投递。
-            let note = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
             return Ok(ToolOutput {
                 headers,
                 body: ToolBody {
-                    content: note.to_string(),
+                    content: IMAGE_NOTE.to_string(),
                     spill: None,
                 },
                 attachments: vec![Attachment::Image {
@@ -449,7 +451,7 @@ impl Tool for Read {
                             .to_string(),
                         spill: None,
                     },
-                    attachments: Vec::new(),
+                    attachments: vec![Attachment::document_card(&p, mime, size)],
                     status: Status::Success,
                 });
             };

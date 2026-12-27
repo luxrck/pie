@@ -37,6 +37,12 @@ pub(super) fn merge(a: &mut Value, b: &Value) -> bool {
     true
 }
 
+// 自动续跑也要允许 input/before、turn/before 交互，但没有第二个 RPC 请求要回复。
+pub(super) enum Accepting {
+    Request(Value),
+    Queued,
+}
+
 pub(super) struct View {
     out: Output,
     session_id: String,
@@ -44,7 +50,7 @@ pub(super) struct View {
     pub filters: BTreeSet<String>,
     pub window: u64,
     pub turn: Option<String>,
-    pub accepting: Option<Value>,
+    pub accepting: Option<Accepting>,
     pub done: Option<Value>,
     pub closing: bool,
     pub interactive: bool,
@@ -55,6 +61,9 @@ pub(super) struct View {
     draft: Value,
     calls: BTreeMap<String, Value>,
     messages: Vec<Value>,
+    // 只登记 task/history 已返回给本连接的附件。分块预览不用反复解析子会话日志。
+    pub task_images: BTreeMap<String, (std::path::PathBuf, BTreeSet<String>)>,
+    outbox: Vec<Value>,
     tabs: BTreeMap<String, Value>,
     statuses: BTreeMap<String, String>,
 }
@@ -78,6 +87,8 @@ impl View {
             draft: Value::Null,
             calls: BTreeMap::new(),
             messages: Vec::new(),
+            task_images: BTreeMap::new(),
+            outbox: Vec::new(),
             tabs: BTreeMap::new(),
             statuses: BTreeMap::new(),
         }
@@ -94,7 +105,7 @@ impl View {
             })
             .collect();
         self.state = json!({
-            "title":s.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
+            "follow_up":s.config.follow_up,"title":s.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
             "thinking_levels":s.thinking_levels(),"cwd":s.effective_cwd(),"usage":s.usage,
             "reported_total_tokens":s.reported_total(),"context_tokens":s.context_tokens(),
             "context_window":s.config.effective_context_window(),"tools":s.registry.names()
@@ -112,7 +123,7 @@ impl View {
         let extra = json!({
             "session_id":self.session_id,"seq":self.seq,"status":status,"turn_id":self.turn,
             "step":self.step,"draft":self.draft,"calls":self.calls,"tabs":self.tabs,
-            "statuses":self.statuses,"pending":self.pending.values().map(|(v,_)|v).collect::<Vec<_>>()
+            "outbox":self.outbox,"statuses":self.statuses,"pending":self.pending.values().map(|(v,_)|v).collect::<Vec<_>>()
         });
         if let (Value::Object(fields), Value::Object(extra)) = (&mut state, extra) {
             fields.extend(extra);
@@ -166,10 +177,15 @@ impl View {
         let p = &f.data;
         let key = p["call_id"].as_str().unwrap_or_default();
         match f.topic {
+            InputQueued => {
+                self.outbox.push(p.clone());
+                self.outbox.sort_by_key(|item| item["mode"] == "queue");
+            }
+            InputConsumed | InputRemoved => self.outbox.retain(|i| i["input_id"] != p["input_id"]),
             TurnStarted => {
                 self.step = 0;
                 self.turn = p["turn_id"].as_str().map(str::to_owned);
-                if let Some(id) = self.accepting.take() {
+                if let Some(Accepting::Request(id)) = self.accepting.take() {
                     self.out.ok(id, json!({"turn_id":self.turn}))
                 }
             }
@@ -247,7 +263,7 @@ impl View {
         self.dismiss();
         self.draft = Value::Null;
         self.calls.clear();
-        if let Some(id) = self.accepting.take() {
+        if let Some(Accepting::Request(id)) = self.accepting.take() {
             self.out
                 .error(id, -32004, error.unwrap_or_else(|| "回合未启动".into()))
         } else if self.turn.is_some() {
@@ -257,6 +273,11 @@ impl View {
                 .unwrap_or_else(|| json!({"status":"failed","error":error}));
             if let Some(err) = done["error"].as_str() {
                 self.publish("ui/notice", json!({"level":"error","text":err}), false);
+            }
+            if done["status"] != "completed" {
+                for item in &mut self.outbox {
+                    item["mode"] = json!("queue");
+                }
             }
             self.notify(Topic::TurnCompleted, done);
         }
@@ -380,6 +401,25 @@ mod tests {
         );
         v.turn = Some("t".into());
         (v, rx)
+    }
+
+    #[test]
+    fn queued_turn_allows_interactive_hooks_without_a_second_rpc_reply() {
+        let (mut v, mut rx) = setup();
+        v.turn = None;
+        v.accepting = Some(Accepting::Queued);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        v.ui(Msg::Ask {
+            ask: Ask::confirm("host", "ok?"),
+            reply,
+        });
+        assert_eq!(rx.try_recv().unwrap().0["method"], "ui/confirm");
+        v.fact(&Fact {
+            topic: Topic::TurnStarted,
+            data: json!({"turn_id":"next"}),
+        });
+        assert_eq!(rx.try_recv().unwrap().0["method"], "turn/started");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

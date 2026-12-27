@@ -32,11 +32,11 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::action::{Actions, MethodCall};
 use crate::cancel::{CANCEL_TEXT, Cancel};
-use crate::config::{self, Config};
+use crate::config::{self, Config, FollowUpMode};
 use crate::context;
 use crate::llm::{
-    ChunkEvent, Compaction, Content, Delivered, LlmClient, LlmError, LlmResult, Message, Purpose,
-    RequestOptions, ToolCall, UsageTracker,
+    ChunkEvent, Compaction, Content, Delivered, InputAttachment, LlmClient, LlmError, LlmResult,
+    Message, Purpose, RequestOptions, ToolCall, UsageTracker,
 };
 use crate::state::SessionState;
 use crate::sync::LockExt;
@@ -78,7 +78,7 @@ fn placeholder_assistant() -> Message {
 /// 清掉重发——否则重试会把同一句话再说一遍，模型看到的是“用户又催了一次”。
 #[derive(Clone, Debug)]
 enum TurnInput<'a> {
-    User(&'a str, Vec<InputFile>),
+    User(&'a str, Vec<InputFile>, Option<String>),
     /// **原样追加**一批消息（`Chat::chat(Prompt::Messages([..]))` 与"注入历史"用）。
     /// 只校验过"内部自洽"（见 `pie::validate_batch`）：尾部挂着未回应的 `tool_calls` 是合法的，
     /// agent loop 会先把那批工具跑完再继续。
@@ -93,11 +93,145 @@ pub struct InputFile {
     pub data: Option<Vec<u8>>,
 }
 
+/// 一个会话只有一个消费者。宿主在回合持有 Session 锁时仍可投递或撤回。
+#[derive(Clone, Debug)]
+pub struct FollowUp {
+    state: std::sync::Arc<std::sync::Mutex<FollowUpState>>,
+    bus: EventBus,
+}
+
+#[derive(Default, Debug)]
+struct FollowUpState {
+    turn: Option<String>,
+    paused: bool,
+    pending: std::collections::VecDeque<PendingInput>,
+}
+
+#[derive(Debug)]
+pub struct PendingInput {
+    id: String,
+    text: String,
+    mode: FollowUpMode,
+    announced: tokio::sync::oneshot::Receiver<()>,
+    files: Vec<InputFile>,
+}
+
+impl FollowUp {
+    pub fn submit(
+        &self,
+        turn: Option<&str>,
+        mode: FollowUpMode,
+        text: String,
+        files: Vec<InputFile>,
+    ) -> Result<String, String> {
+        if text.trim().is_empty() && files.is_empty() {
+            return Err("缺少输入或附件".into());
+        }
+        // 消费者可能与投递并发。回调不能持队列锁，消费前等 queued 广播完毕。
+        let (announced, ready) = tokio::sync::oneshot::channel();
+        let id = format!("{}-{}", config::now().as_nanos(), self.bus.id("i"));
+        let names: Vec<_> = files.iter().map(|f| f.name.clone()).collect();
+        let data = json!({"input_id":id,"mode":mode,"text":text,"files":names});
+        {
+            let mut state = self.state.lock_ok();
+            if state.turn.is_none() || turn.is_some() && state.turn.as_deref() != turn {
+                return Err(if turn.is_some() {
+                    "过期的 turn_id"
+                } else {
+                    "回合已结束，消息未发送"
+                }
+                .into());
+            }
+            if state.pending.len() >= 64 {
+                return Err("待处理消息过多".into());
+            }
+            let bytes = state
+                .pending
+                .iter()
+                .flat_map(|i| &i.files)
+                .chain(&files)
+                .filter_map(|f| f.data.as_ref())
+                .map(Vec::len)
+                .sum::<usize>();
+            if bytes > 32 * 1024 * 1024 {
+                return Err("待处理附件合计超过 32 MiB".into());
+            }
+            let at = if mode == FollowUpMode::Steer {
+                state.pending.iter().take_while(|i| i.mode == mode).count()
+            } else {
+                state.pending.len()
+            };
+            state.pending.insert(
+                at,
+                PendingInput {
+                    id: id.clone(),
+                    mode,
+                    text,
+                    files,
+                    announced: ready,
+                },
+            );
+        }
+        self.bus.emit(Topic::InputQueued, || data);
+        let _ = announced.send(());
+        Ok(id)
+    }
+
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        let mut state = self.state.lock_ok();
+        let at = state
+            .pending
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or("消息已开始处理")?;
+        state.pending.remove(at);
+        if state.pending.is_empty() {
+            state.paused = false;
+        }
+        drop(state);
+        self.bus
+            .emit(Topic::InputRemoved, || json!({"input_id":id}));
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Vec<(String, FollowUpMode, String)> {
+        self.state
+            .lock_ok()
+            .pending
+            .iter()
+            .map(|i| (i.id.clone(), i.mode, i.text.clone()))
+            .collect()
+    }
+
+    /// 一次只领取一个新回合。异常结束时，须由用户主动恢复。
+    pub fn next_turn(&self, resume: bool) -> Option<PendingInput> {
+        let mut state = self.state.lock_ok();
+        if state.turn.is_some() || (!resume && state.paused) {
+            return None;
+        }
+        let item = state.pending.pop_front()?;
+        state.paused = false;
+        Some(item)
+    }
+
+    fn finish(&self, status: TurnStatus) {
+        let mut state = self.state.lock_ok();
+        state.turn = None;
+        if status != TurnStatus::Completed && !state.pending.is_empty() {
+            state.paused = true;
+        }
+        // 被停止的回合不会再有下一步。未读引导保留，恢复时作为新提问。
+        for item in &mut state.pending {
+            item.mode = FollowUpMode::Queue;
+        }
+    }
+}
+
 impl TurnInput<'_> {
     /// `turn_start` 事件里的 `input`（重试没有新的用户输入 → 空串，不编一个假的提问）。
     fn event_input(&self) -> String {
         match self {
-            Self::User(text, _) => text.to_string(),
+            Self::User(text, ..) => text.to_string(),
             Self::Messages(msgs) => msgs
                 .iter()
                 .rev()
@@ -252,6 +386,7 @@ pub struct Session {
     /// `Session::drain_inbox` 取走、变成带 `source` 的 user 消息。
     /// **和 `Cancel` 分工**：`stop` / Esc 走 `Cancel`（立即），递话走这里（回合边界）。
     pub inbox: crate::inbox::Inbox,
+    pub follow_up: FollowUp,
     /// 压缩的一切：事件流水 + 窗口块 + 水位是否过时（见 [`CompactionState`]）。
     pub compaction: CompactionState,
     /// [`Session::history_arc`] 的缓存：`(锚点, 展开好的转录)`。命中也拿 `&self` 能读 → 放锁里。
@@ -439,7 +574,18 @@ pub fn visible_message(m: &Message) -> Option<Value> {
         _ => m.content_text(),
     };
     let text = if m.role == "tool" {
-        crate::header::strip_headers(&text)
+        let body = crate::header::strip_headers(&text);
+        // 只抑制内置 read 的图片说明，插件的正文和错误仍原样保留。
+        if m.tool_name.as_deref() == Some("read")
+            && body == tools::core::read::IMAGE_NOTE
+            && m.attachments
+                .iter()
+                .any(|a| a.mime.starts_with("image/") && !a.id.is_empty())
+        {
+            ""
+        } else {
+            body
+        }
     } else {
         &text
     };
@@ -455,7 +601,7 @@ pub fn visible_message(m: &Message) -> Option<Value> {
     Some(json!({
         "role":m.role,"text":text,"reasoning":m.reasoning_content,"attachments":m.attachments,
         "call_id":m.tool_call_id,"tool_calls":calls,"status":m.effective_status(),"model":m.model,
-        "thought_ms":m.thought_ms,"source":m.source,
+        "thought_ms":m.thought_ms,"source":m.source,"follow_up":m.follow_up,"input_id":m.input_id,
     }))
 }
 
@@ -930,19 +1076,16 @@ impl Session {
         session.replay_custom();
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
         // fork 前缀里的也算（它同样是这段对话的"问过几句"）
-        session.turn_count = restored
-            .iter()
-            .filter(|m| m.role == "user" && !m.synthetic)
-            .count()
+        session.turn_count = restored.iter().filter(|m| m.starts_turn()).count()
             + session.messages[1..1 + session.prefix_len]
                 .iter()
-                .filter(|m| m.role == "user" && !m.synthetic)
+                .filter(|m| m.starts_turn())
                 .count();
         if session.title.is_none() {
             // 旧文件没有 title：从首个用户消息补（不立刻写回，下次 save 就带上了）
             session.title = restored
                 .iter()
-                .find(|m| m.role == "user" && !m.synthetic && !m.hidden)
+                .find(|m| m.starts_turn() && !m.hidden)
                 .and_then(|m| match &m.content {
                     Some(Content::Text(t)) => first_line(t),
                     _ => None,
@@ -1142,7 +1285,7 @@ impl Session {
             self.set_system_override(system.join("\n\n"));
         }
         for m in rest {
-            if m.role == "user" && !m.synthetic {
+            if m.starts_turn() {
                 self.take_title(&m.content_text());
                 self.turn_count += 1;
             }
@@ -1381,6 +1524,7 @@ impl Session {
                 _ => continue,
             };
             inherited.synthetic = m.synthetic;
+            inherited.follow_up = m.follow_up;
             inherited.hidden = m.hidden;
             inherited.source = m.source.clone();
             seeded.push(inherited);
@@ -1405,10 +1549,7 @@ impl Session {
         if seeded.is_empty() && fork.is_none() {
             return;
         }
-        self.turn_count += seeded
-            .iter()
-            .filter(|m| m.role == "user" && !m.synthetic)
-            .count();
+        self.turn_count += seeded.iter().filter(|m| m.starts_turn()).count();
         match fork {
             Some((point, parent)) => {
                 // fork-delta：前缀的真相在父文件里（`header.fork` 指过去）→ 本会话不写 entries，
@@ -1590,6 +1731,14 @@ impl Session {
                 json!({"message_id":message_id,"attempt":attempt,"entry_id":id,"status":"completed","message":visible_message(message)})
             });
         }
+        if let Some(id) = &message.input_id
+            && message.follow_up.is_some()
+        {
+            self.bus.emit(
+                Topic::InputConsumed,
+                || json!({"input_id":id,"mode":message.follow_up}),
+            );
+        }
         self.bus.send(Event::Turn(event));
     }
 
@@ -1733,7 +1882,7 @@ impl Session {
         request_options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
         self.run_turn(
-            TurnInput::User(input, Vec::new()),
+            TurnInput::User(input, Vec::new(), None),
             max_steps,
             parallel_tools,
             request_options,
@@ -1748,8 +1897,60 @@ impl Session {
         steps: Option<usize>,
         options: RequestOptions<'_>,
     ) -> Result<String, LlmError> {
-        self.run_turn(TurnInput::User(text, files), steps, None, options)
+        self.run_turn(TurnInput::User(text, files, None), steps, None, options)
             .await
+    }
+
+    pub async fn run_queued(
+        &mut self,
+        item: PendingInput,
+        steps: Option<usize>,
+        options: RequestOptions<'_>,
+    ) -> Result<String, LlmError> {
+        let _ = item.announced.await;
+        self.run_turn(
+            TurnInput::User(&item.text, item.files, Some(item.id)),
+            steps,
+            None,
+            options,
+        )
+        .await
+    }
+
+    /// 仅在用户消息真正写入历史时确认消费。附件错误不会留下空的 user。
+    async fn accept_user(
+        &mut self,
+        text: &str,
+        files: Vec<InputFile>,
+        id: Option<String>,
+        mode: Option<FollowUpMode>,
+    ) -> Result<(), LlmError> {
+        let cancel = self.cancel.clone();
+        let result = tokio::select! {
+            biased;
+            _=cancel.cancelled()=> Err(LlmError::Protocol("已停止".into())),
+            result=self.input_message(text, files)=>result,
+        };
+        let mut msg = result.inspect_err(|err| {
+            if let Some(id) = &id {
+                self.bus.emit(
+                    Topic::InputRemoved,
+                    || json!({"input_id":id,"error":err.to_string()}),
+                );
+            }
+        })?;
+        msg.follow_up = mode;
+        msg.input_id = id;
+        if msg.starts_turn() {
+            self.take_title(if text.trim().is_empty() && !msg.attachments.is_empty() {
+                &msg.attachments[0].name
+            } else {
+                text
+            });
+            self.turn_count += 1;
+        }
+        self.push_message(msg);
+        Ok(())
     }
 
     // Unlike tool output, a user-selected attachment must never be silently dropped.
@@ -1758,6 +1959,9 @@ impl Session {
         text: &str,
         files: Vec<InputFile>,
     ) -> Result<Message, LlmError> {
+        if files.is_empty() {
+            return Ok(Message::user(text));
+        }
         let mut parts = vec![json!({"type":"text","text":text})];
         let mut metadata = Vec::new();
         for InputFile { name, data } in files {
@@ -1920,12 +2124,25 @@ impl Session {
         self.cancel.reset();
         let mut text;
         let input = match input {
-            TurnInput::User(t, files) => {
+            TurnInput::User(t, files, id) => {
                 text = t.to_owned();
-                self.bus
-                    .check(Hook::Turn { input: &mut text })
-                    .map_err(LlmError::Protocol)?;
-                TurnInput::User(&text, files)
+                let mode = id.as_ref().map(|_| FollowUpMode::Queue);
+                if let Err(error) = self
+                    .bus
+                    .check(Hook::Input {
+                        input: &mut text,
+                        mode,
+                    })
+                    .and_then(|_| self.bus.check(Hook::Turn { input: &mut text }))
+                {
+                    self.follow_up.finish(TurnStatus::Failed);
+                    if let Some(id) = id {
+                        self.bus
+                            .emit(Topic::InputRemoved, || json!({"input_id":id,"error":error}));
+                    }
+                    return Err(LlmError::Protocol(error));
+                }
+                TurnInput::User(&text, files, id)
             }
             other => other,
         };
@@ -1935,6 +2152,7 @@ impl Session {
             status: TurnStatus::Completed,
             step: None,
         };
+        self.follow_up.state.lock_ok().turn = Some(progress.id.clone());
         self.bus.emit(
             Topic::TurnStarted,
             || json!({"turn_id":progress.id,"retry":matches!(input,TurnInput::Retry)}),
@@ -1959,6 +2177,7 @@ impl Session {
         if result.is_err() {
             progress.status = TurnStatus::Failed
         }
+        self.follow_up.finish(progress.status);
         progress.finish_step(&self.bus);
         // 回合收尾：把本轮新增的工具状态（exec 代码块 / 画布图 / 插件 state）写进日志。
         // 成功失败都做 —— 工具跑过就有状态，不能因为这一轮报错就丢。
@@ -2003,20 +2222,15 @@ impl Session {
         // 出错的那条已经由 `push_error_turn` 补上了，所以这里只是把残留清掉。
         self.sanitize_history();
         match input {
-            TurnInput::User(text, files) if files.is_empty() => self.push_user(text),
-            TurnInput::User(text, files) => {
-                let msg = tokio::select! {
-                    biased;
-                    _=cancel.cancelled()=>{progress.status=TurnStatus::Cancelled;return Ok(String::new())}
-                    result=self.input_message(text,files)=>result?
-                };
-                self.take_title(if text.trim().is_empty() {
-                    &msg.attachments[0].name
-                } else {
-                    text
-                });
-                self.push_message(msg);
-                self.turn_count += 1;
+            TurnInput::User(text, files, id) => {
+                let mode = id.as_ref().map(|_| FollowUpMode::Queue);
+                if let Err(e) = self.accept_user(text, files, id, mode).await {
+                    if cancel.is_cancelled() {
+                        progress.status = TurnStatus::Cancelled;
+                        return Ok(CANCEL_TEXT.to_owned());
+                    }
+                    return Err(e);
+                }
             }
             TurnInput::Messages(msgs) => self.push_messages(msgs),
             TurnInput::Retry => {
@@ -2087,6 +2301,54 @@ impl Session {
                 done = true;
                 break;
             }
+            // 只在整批工具结果到齐后插入用户消息。排队项只由下一回合领取。
+            while !cancel.is_cancelled() {
+                let item = {
+                    let mut state = self.follow_up.state.lock_ok();
+                    if !state
+                        .pending
+                        .front()
+                        .is_some_and(|i| i.mode == FollowUpMode::Steer)
+                    {
+                        // 最后一条引导被撤回或拒绝时，沿用已有答复，不再空跑一轮。
+                        if done {
+                            state.turn = None;
+                        }
+                        break;
+                    }
+                    state.pending.pop_front().unwrap()
+                };
+                let PendingInput {
+                    id,
+                    mut text,
+                    mode,
+                    files,
+                    announced,
+                } = item;
+                let _ = announced.await;
+                if let Err(error) = bus.check(Hook::Input {
+                    input: &mut text,
+                    mode: Some(mode),
+                }) {
+                    bus.emit(Topic::InputRemoved, || json!({"input_id":id,"error":error}));
+                    continue;
+                }
+                // 文件或校验失败只退回这一条，不能终止正在执行的任务。
+                if self
+                    .accept_user(&text, files, Some(id), Some(mode))
+                    .await
+                    .is_ok()
+                {
+                    done = false;
+                }
+            }
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if done {
+                break;
+            }
             steps += 1;
 
             // 请求前：拿上一次 API 上报的水位判一次（本次会话还没发过请求 → 不压）
@@ -2133,6 +2395,16 @@ impl Session {
                     }));
                 }
                 done = true;
+                // 最后一次检查和关闭投递入口必须原子完成，纯文本回答也能接住引导。
+                let mut state = self.follow_up.state.lock_ok();
+                if state
+                    .pending
+                    .front()
+                    .is_some_and(|i| i.mode == FollowUpMode::Steer)
+                {
+                    continue;
+                }
+                state.turn = None;
                 break;
             }
 
@@ -2393,8 +2665,8 @@ impl Session {
             // （`file_id`）或内联 base64。
             // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
             // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
-            let attachments = self.settle_output(call, &mut out).await;
-            delivered.extend(attachments);
+            let (attachments, parts) = self.settle_output(call, &mut out).await;
+            delivered.extend(parts);
             // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
             // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
             // 以前只有 wasm 工具会写这个键，而没有任何人取 → 「state 往返」其实从没生效过。
@@ -2408,6 +2680,7 @@ impl Session {
             let mut msg = Message::tool_result(&call.id, name, out.to_text());
             // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
             msg.status = Some(out.status);
+            msg.attachments = attachments;
             let spill = out.body.spill.clone();
             if let Some(path) = &spill {
                 self.compaction
@@ -2475,35 +2748,38 @@ impl Session {
     /// - 两条都走不通 → 这次不送图（正文那句「已读取图片…」与头区 `image` / `mime` 仍在）。
     ///
     /// 文档只有上传一条路（协议不认内联文档）。源文件被换过（大小对不上）就不送；
-    /// `Canvas`（只给界面）只登记、不投递。
+    /// `Preview`（只给界面）只登记、不投递。
     ///
     /// **头区的 `attachments` 也由这一组函数解析**（插件交附件的唯一通道）：`*.sh` / `*.py` 只会输出
     /// 文本，拿不到 [`Attachment`] 这个类型 —— 所以它们在头区里写路径（路径 / 路径数组 /
     /// `{"path", "purpose"}`），由 [`Session::take_declared_attachments`] 摘出来变成与内置工具同样的
     /// 附件，走同一条投递路。它是**宿主消费的键**：读出来就从头区删掉，模型看不到（与 `state` 同款）。
     ///
-    /// 拆开是为了读得下：头区解析（`take_declared_attachments` / `declared_attachment` /
-    /// `classify_declared` / `declared_doc`）、每一条的投递（`deliver_attachment` /
-    /// `deliver_image` / `deliver_file`）。
-    async fn settle_output(&mut self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Delivered> {
-        // 三块：① 头区声明的路径先变成附件；② 与工具自己造的附件汇成一批；③ 逐个投递。
+    /// 展示元数据跟随各自的 tool 消息。模型附件仍在整批工具回填后合并投递。
+    async fn settle_output(
+        &mut self,
+        call: &ToolCall,
+        out: &mut ToolOutput,
+    ) -> (Vec<InputAttachment>, Vec<Delivered>) {
         let declared = self.take_declared_attachments(call, out);
+        let mut previews = Vec::new();
         let mut delivered = Vec::new();
         let cancel = self.cancel.clone();
         for att in out.attachments.iter().chain(&declared) {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                _ = self.deliver_attachment(att, &mut delivered) => {}
+                preview = self.deliver_attachment(att, &mut delivered) => {
+                    if let Some(preview) = preview { previews.push(preview); }
+                }
             }
         }
-        delivered
+        (previews, delivered)
     }
 
     /// 头区 `attachments` 键 → 附件列表（**插件交附件的唯一通道**）。
     ///
-    /// 与 `read` / `exec` 直接造的那些汇成一批（同一个投递循环）。认不出的扩展名 / 文件不在 /
-    /// `[files] purpose = off` 的文档 → **只告警跳过**，不是工具错误。
+    /// 与内置工具共用投递逻辑。文件缺失和未知格式会跳过，关闭投递的文档只展示文件信息。
     /// 它是**宿主消费的键**：`header::take` 读出来就从头区删掉，模型看不到（与 `state` 同款）。
     fn take_declared_attachments(&self, call: &ToolCall, out: &mut ToolOutput) -> Vec<Attachment> {
         let name = call.function.name.as_str();
@@ -2520,7 +2796,7 @@ impl Session {
         declared
     }
 
-    /// 头区 `attachments` 的**单个条目** → 附件（`None` = 认不出 / 文件不在 / 被开关关掉，已告警）。
+    /// 头区 `attachments` 的**单个条目** → 附件（`None` = 认不出或文件不在，已告警）。
     ///
     /// 条目形状：字符串 = 路径；对象 = `{"path": …, "purpose": …}`（purpose 只给文档用）。
     fn declared_attachment(&self, name: &str, item: &Value) -> Option<Attachment> {
@@ -2637,7 +2913,7 @@ impl Session {
                 "{name}: `[files] purpose = off`，{} 不投递",
                 path.display()
             ));
-            return None;
+            return Some(Attachment::document_card(path, mime, size));
         };
         Some(Attachment::File {
             path: path.to_path_buf(),
@@ -2647,18 +2923,17 @@ impl Session {
         })
     }
 
-    /// 一条附件怎么**投递**（能不能让模型看到）：图有「上传 / 内联」两条路，文档只有上传。
-    async fn deliver_attachment(&mut self, att: &Attachment, delivered: &mut Vec<Delivered>) {
-        let cwd = self.effective_cwd();
-        match att {
+    /// UI 预览与模型投递共用这次读到的字节。源文件移动、重写后仍可回放当时的副本。
+    async fn deliver_attachment(
+        &mut self,
+        att: &Attachment,
+        delivered: &mut Vec<Delivered>,
+    ) -> Option<InputAttachment> {
+        let (path, mime, size, purpose) = match att {
+            Attachment::Preview(preview) => return Some(preview.clone()),
             Attachment::Image {
                 path, mime, size, ..
-            } => {
-                self.deliver_image(&cwd.join(path), mime, *size, delivered)
-                    .await
-            }
-            // 文档（PDF / Office / 表格 / 电子书）：**只有上传这一条路** —— 协议不认内联的文档，
-            // 所以拿不到 `file_id` 就这次不送（`read` 正文那句「看不到说明这次没能投递」兜住）。
+            } => (path, mime, *size, None),
             Attachment::File {
                 path,
                 mime,
@@ -2666,77 +2941,65 @@ impl Session {
                 purpose,
             } => {
                 if self.config.files.purpose == config::DocPurpose::Off {
-                    return;
+                    return None;
                 }
-                self.deliver_file(&cwd.join(path), mime, *size, *purpose, delivered)
-                    .await
+                (path, mime, *size, Some(*purpose))
+            }
+        };
+        let data = std::fs::read(self.effective_cwd().join(path)).ok()?;
+        if size > 0 && data.len() as u64 != size {
+            return None;
+        }
+        let ext = if purpose.is_none() {
+            config::image_ext(mime)
+        } else {
+            config::safe_ext(&format!(
+                ".{}",
+                path.extension().unwrap_or_default().to_string_lossy()
+            ))
+        };
+        let local = self.store_copy(&data, ext);
+        let preview = local.as_ref().map(|p| InputAttachment {
+            id: p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            mime: mime.clone(),
+            size: data.len(),
+        });
+        if let Some(local) = local
+            && let Some(file_id) = self
+                .upload_copy(
+                    &local,
+                    &data,
+                    mime,
+                    ext,
+                    purpose.unwrap_or(Purpose::UserData),
+                )
+                .await
+        {
+            delivered.push(Delivered::Uploaded { file_id });
+        } else if purpose.is_none() && self.config.files.image_fallback {
+            if data.len() <= INLINE_MAX_BYTES {
+                delivered.push(Delivered::Inline {
+                    mime: mime.clone(),
+                    data,
+                });
+            } else {
+                crate::notice::warn(format!(
+                    "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
+                    path.display(),
+                    data.len()
+                ));
             }
         }
-    }
-
-    /// 一张图：先上传（副本无论传不传都会落）；拿不到 `file_id` 才看 `image_fallback` 要不要内联。
-    async fn deliver_image(
-        &mut self,
-        path: &Path,
-        mime: &str,
-        size: u64,
-        delivered: &mut Vec<Delivered>,
-    ) {
-        // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
-        let Ok(data) = std::fs::read(path) else {
-            return; // 文件没了 → 正文那行说明仍在，不硬塞
-        };
-        if size > 0 && data.len() as u64 != size {
-            return;
-        }
-        // 副本一定会落（`ensure_file` 里先 store 再判断要不要传）；拿不到 id = 没传
-        if let Some(file_id) = self.ensure_image_file(&data, mime).await {
-            delivered.push(Delivered::Uploaded { file_id });
-            return;
-        }
-        // 上传这条路走不通（没配 / 关了 / 传失败）：**只有 `image_fallback` 开着才回退内联**。
-        // 默认不回退 —— base64 会永久留在历史里每轮重发，这正是 `image_fallback = false`
-        // 想避的事；read 正文那句「看不到说明这次没能投递」把语义兜住。
-        if !self.config.files.image_fallback {
-            return;
-        }
-        if data.len() <= INLINE_MAX_BYTES {
-            delivered.push(Delivered::Inline {
-                mime: mime.to_string(),
-                data,
-            });
-        } else {
-            crate::notice::warn(format!(
-                "图片 {} 有 {} 字节，超过内联上限 {INLINE_MAX_BYTES}：只留文本描述",
-                path.display(),
-                data.len()
-            ));
-        }
-    }
-
-    /// 一份文档：**只有上传这一条路**（协议不认内联的文档），拿不到 `file_id` 就这次不送。
-    async fn deliver_file(
-        &mut self,
-        path: &Path,
-        mime: &str,
-        size: u64,
-        purpose: Purpose,
-        delivered: &mut Vec<Delivered>,
-    ) {
-        // 源文件可能已被换过（`read` 只是登记了当时的快照）：大小对不上就不送
-        let Ok(data) = std::fs::read(path) else {
-            return;
-        };
-        if size > 0 && data.len() as u64 != size {
-            return;
-        }
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-            .unwrap_or_default();
-        if let Some(file_id) = self.ensure_file(&data, mime, &ext, purpose).await {
-            delivered.push(Delivered::Uploaded { file_id });
-        }
+        preview
     }
 
     /// 执行**一批** `tool_call`（`model_call` 的姊妹：那边问模型，这边跑工具）。
@@ -3057,10 +3320,21 @@ impl Session {
     ) -> Option<String> {
         // 本地副本（内容寻址：同内容只落一份；扩展名由调用方给，见 `config::safe_ext`）
         let local = self.store_copy(data, ext)?;
+        self.upload_copy(&local, data, mime, ext, purpose).await
+    }
+
+    async fn upload_copy(
+        &mut self,
+        local: &Path,
+        data: &[u8],
+        mime: &str,
+        ext: &str,
+        purpose: Purpose,
+    ) -> Option<String> {
         if !self.config.files.api {
             return None; // 副本已经在会话里了，只是不传
         }
-        let name = config::name_of(&local); // `file-<hash>`
+        let name = config::name_of(local); // `file-<hash>`
         let key = format!("{name}#{}", purpose.as_str());
         self.sync_files().await;
         if let Some(entry) = self.attachments.files.get(&key)
@@ -4091,6 +4365,10 @@ impl Session {
             registry,
             state: state.clone(),
             lease: None,
+            follow_up: FollowUp {
+                state: Default::default(),
+                bus: bus.clone(),
+            },
             inbox: {
                 let mut inbox = crate::inbox::Inbox::default();
                 inbox.bus = bus.weak();
@@ -4480,6 +4758,7 @@ impl Session {
                     .emit(topic, || json!({"id":id,"source":"file","from":from}));
             }
             let mut m = Message::user(text.to_string());
+            m.input_id = v["input_id"].as_str().map(str::to_owned);
             m.source = Some(crate::inbox::Source {
                 session: from.to_string(),
                 name: None,
@@ -6251,7 +6530,8 @@ mod tests {
             },
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let files = rt.block_on(s.settle_output(&call, &mut out));
+        let (previews, files) = rt.block_on(s.settle_output(&call, &mut out));
+        assert_eq!(previews.len(), 1, "关闭模型投递时依然保留图片预览");
         assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
         assert!(s.attachments.files.is_empty(), "也不该留上传记录");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6386,7 +6666,7 @@ mod tests {
                 arguments: "{}".into(),
             },
         };
-        let delivered = rt.block_on(s.settle_output(&call, &mut out));
+        let (_, delivered) = rt.block_on(s.settle_output(&call, &mut out));
         assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6438,16 +6718,21 @@ mod tests {
             },
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let delivered = rt.block_on(s.settle_output(&call, &mut out));
-        assert!(
-            s.declared_attachment(
-                "shot",
-                &json!({
-                    "path": "a.pdf", "purpose": "rich_layout_recognition"
-                })
-            )
-            .is_none()
-        );
+        let (previews, delivered) = rt.block_on(s.settle_output(&call, &mut out));
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].name, "x.png");
+        let mut msg = Message::tool_result("c1", "shot", out.to_text());
+        let original = msg.to_api();
+        msg.attachments = previews;
+        assert_eq!(msg.to_api(), original);
+        let replay: Message = serde_json::from_value(json!(msg)).unwrap();
+        let visible = visible_message(&replay).unwrap();
+        assert_eq!(visible["attachments"][0]["name"], "x.png");
+        assert_eq!(visible["text"], "ok");
+        assert!(matches!(
+            s.declared_attachment("shot", &json!({"path":"a.pdf", "purpose":"rich_layout_recognition"})),
+            Some(Attachment::Preview(card)) if card.name == "a.pdf" && card.id.is_empty()
+        ));
 
         assert!(
             matches!(&delivered[..], [Delivered::Inline { .. }]),
@@ -6507,7 +6792,7 @@ mod tests {
             },
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let delivered = rt.block_on(s.settle_output(&call, &mut out));
+        let (_, delivered) = rt.block_on(s.settle_output(&call, &mut out));
 
         assert_eq!(delivered.len(), 1, "没有 Files API 就该内联");
         assert!(

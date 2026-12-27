@@ -199,7 +199,7 @@ test(
     await page.keyboard.press('Escape');
     await send('/task all');
     await page.waitForSelector('.task-open');
-    const query = page.locator('.task-query input');
+    const query = page.locator('.task-search .search-query input');
     await query.fill('单元测试');
     assert.deepEqual(await page.locator('.task-open strong').allTextContents(), ['unit']);
     await query.fill('');
@@ -316,18 +316,34 @@ test(
     await page.waitForSelector('#feed article:has-text("background reply")');
     assert.equal(await page.inputValue('#input'), '');
 
+    // 两种搜索共用标题下方的位置、输入行和对话输入框的宽度。
+    async function searchLayout() {
+      return page.locator('#panel').evaluate(async (panel) => {
+        await Promise.all(panel.getAnimations().map((a) => a.finished));
+        const rect = (el) => el.getBoundingClientRect();
+        const { left, top, width } = rect(panel);
+        const field = rect(panel.querySelector('input'));
+        const composer = rect(document.getElementById('composer'));
+        return {
+          panel: [left, top, width].map(Math.round),
+          field: [field.left, field.top, field.width, field.height].map(Math.round),
+          composer: [composer.left, composer.width].map(Math.round),
+        };
+      });
+    }
+    await page.click('#search');
+    const sessionsLayout = await searchLayout();
+    await page.getByRole('searchbox', { name: '搜索会话' }).fill('demo12');
+    assert.deepEqual(await page.locator('.search-results button').allTextContents(), ['demo12']);
+    await page.keyboard.press('Escape');
+
     // 点顶部标题弹出子任务搜索：列出本会话的全部子任务，按名字筛选，回车就切过去。
     await page.click('#title');
     await page.waitForSelector('#panel .search-results button');
-    // 弹框和输入框同宽对齐。
-    const aligned = await page.evaluate(async () => {
-      const panel = document.getElementById('panel');
-      await Promise.all(panel.getAnimations().map((a) => a.finished));
-      const rect = (el) => el.getBoundingClientRect();
-      const [p, c] = [rect(panel), rect(document.getElementById('composer'))];
-      return [p.left, p.width, c.left, c.width].map(Math.round);
-    });
-    assert.deepEqual(aligned.slice(0, 2), aligned.slice(2), '弹框与输入框未对齐');
+    const tasksLayout = await searchLayout();
+    assert.deepEqual(sessionsLayout, tasksLayout, '会话搜索与子任务搜索未对齐');
+    const [left, , width] = tasksLayout.panel;
+    assert.deepEqual([left, width], tasksLayout.composer, '弹框与输入框未对齐');
     assert.deepEqual(
       (await page.locator('#panel .task-open strong').allTextContents()).sort(),
       ['review', 'unit'],
@@ -367,5 +383,175 @@ test(
     await send('/clear');
     await page.waitForSelector('#context:not(.warning) circle[stroke-dashoffset="100"]');
     assert.match(await page.getAttribute('#context', 'title'), /暂无上报/);
+
+    // 流式回复尚未结束。先排队，再引导；引导在同一回合先消费。
+    await page.locator('#files .attachment button').click();
+    await send('original');
+    await page.waitForSelector('#live article:has-text("first")');
+    const firstTurn = await page.evaluate(() => current.turn_id);
+    async function follow(text, key, mode) {
+      await page.fill('#input', text);
+      await page.press('#input', key);
+      await page.waitForFunction(
+        ({ text, mode }) =>
+          !current.sending &&
+          !$('input').value &&
+          current.outbox.some((item) => item.text === text && item.mode === mode),
+        { text, mode },
+      );
+      await page.locator('#outbox .user').filter({ hasText: text }).waitFor();
+    }
+    await follow('later', 'Meta+Enter', 'queue');
+    await follow('withdraw', 'Meta+Enter', 'queue');
+    const withdraw = page.locator('#outbox button[aria-label="撤回消息"]').last();
+    await page.mouse.move(0, 0);
+    assert.equal(await withdraw.evaluate((el) => getComputedStyle(el).opacity), '0');
+    await page.locator('#outbox .user').last().hover();
+    await withdraw.click();
+    await page.waitForFunction(() => current.outbox.length === 1);
+    await follow('correct', 'Enter', 'steer');
+    assert.deepEqual(await page.locator('#outbox .user').allTextContents(), ['correct', 'later']);
+    assert.equal(await page.textContent('#outbox'), 'correctlater');
+    assert.equal(await page.locator('#feed .user:has-text("correct")').count(), 0);
+    delta({ content: ' still streaming' });
+    await page.waitForSelector('#live article:has-text("still streaming")');
+    assert.ok(
+      await page.evaluate(
+        () => $('live').getBoundingClientRect().bottom <= $('outbox').getBoundingClientRect().top,
+      ),
+    );
+    function finish(text) {
+      delta({ content: text }, 'stop');
+      stream.end('data: [DONE]\n\n');
+    }
+    finish(' original done');
+    await page.waitForSelector('#feed .user:has-text("correct")');
+    await page.waitForSelector('#live article:has-text("first")');
+    assert.equal(await page.evaluate(() => current.turn_id), firstTurn);
+    assert.deepEqual(await page.locator('#outbox .user').allTextContents(), ['later']);
+    finish(' steered done');
+    await page.waitForSelector('#feed .user:has-text("later")');
+    await page.waitForSelector('#live article:has-text("first")');
+    assert.notEqual(await page.evaluate(() => current.turn_id), firstTurn);
+    assert.equal(await page.locator('#outbox .user').count(), 0);
+    finish(' queue done');
+    await page.waitForSelector('#feed article:has-text("queue done")');
+    assert.deepEqual((await page.locator('#feed .user').allTextContents()).slice(-3), [
+      'original',
+      'correct',
+      'later',
+    ]);
+
+    await page.waitForSelector('#retry');
+    await send('pause test');
+    await page.waitForSelector('#live article:has-text("first")');
+    await follow('queued after pause', 'Control+Enter', 'queue');
+    await page.fill('#input', 'keep my draft');
+    await page.press('#input', 'Escape');
+    await page.waitForSelector('#outbox button:text-is("继续")');
+    assert.equal(await page.inputValue('#input'), 'keep my draft');
+    await page.locator('#outbox button:text-is("继续")').click();
+    await page.waitForSelector('#feed .user:has-text("queued after pause")');
+    await page.waitForSelector('#live article:has-text("first")');
+    assert.equal(await page.inputValue('#input'), 'keep my draft');
+    finish(' resumed queue done');
+    await page.waitForSelector('#feed article:has-text("resumed queue done")');
+
+    // 同批工具各自关联附件。缩略图走会话副本，工具正文不重复显示读图说明。
+    await page.waitForSelector('#retry');
+    const png = path.join(root, 'preview.png');
+    await page.screenshot({ path: png });
+    fs.writeFileSync(path.join(root, 'paper.pdf'), '%PDF-1.4\n%%EOF');
+    await send('read attachments');
+    await page.waitForSelector('#live article:has-text("first")');
+    const calls = ['preview.png', 'paper.pdf'].map((file, index) => ({
+      id: 'read' + index,
+      type: 'function',
+      function: { name: 'read', arguments: JSON.stringify({ path: file }) },
+    }));
+    const next = once(model, 'request');
+    delta({ tool_calls: calls.map((call, index) => ({ ...call, index })) }, 'tool_calls');
+    stream.end('data: [DONE]\n\n');
+    await next;
+    const pictures = '#feed details.tool-attachments';
+    const picture = page.locator(pictures).first();
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel + ' img')?.naturalWidth > 0,
+      pictures,
+    );
+    assert.equal(await page.locator(pictures).count(), 2);
+    assert.equal(await picture.locator('summary').textContent(), 'read · preview.png');
+    assert.equal(await picture.locator('pre').textContent(), '');
+    assert.equal(
+      await page.locator(pictures).last().locator('.attachment span').textContent(),
+      'paper.pdf',
+    );
+    await picture.locator('img').click();
+    await page.waitForSelector('#details > img');
+    await page.keyboard.press('Escape');
+    await picture.locator('summary').click();
+    finish(' image done');
+    await page.waitForSelector('#retry');
+    assert.equal(await picture.evaluate((d) => d.open), false);
+    fs.unlinkSync(png);
+
+    // 子任务通过自身的历史和副本回放，不能借由其它任务访问。
+    const meta = await page.evaluate(
+      () => current.messages.find((m) => m.call_id === 'read0').attachments[0],
+    );
+    seedTask(id, 'photos', [
+      { role: 'assistant', tool_calls: [calls[0]] },
+      {
+        role: 'tool',
+        tool_call_id: 'read0',
+        tool_name: 'read',
+        content: 'output',
+        attachments: [meta],
+      },
+    ]);
+    const files = path.join(home, 'sessions', id, 'files');
+    const child = path.join(home, 'sessions', id, 'children', 'photos', 'files');
+    fs.mkdirSync(child);
+    fs.renameSync(path.join(files, meta.id), path.join(child, meta.id));
+    await send('/tab photos');
+    await page.waitForSelector('#breadcrumbs strong:has-text("photos")');
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel + ' img')?.naturalWidth > 0,
+      pictures,
+    );
+    assert.equal(await picture.locator('pre').textContent(), 'output');
+    await assert.rejects(
+      page.evaluate(
+        ({ id, meta }) =>
+          rpc('attachment/preview', {
+            session_id: id,
+            target: id + '/review',
+            attachment_id: meta.id,
+          }),
+        { id, meta },
+      ),
+      /子任务没有该附件/,
+    );
+    fs.copyFileSync(path.join(child, meta.id), path.join(files, meta.id));
+    await send('/tab main');
+    await page.waitForSelector('#breadcrumbs', { state: 'hidden' });
+    assert.equal(await picture.evaluate((d) => d.open), false);
+    await picture.locator('summary').click();
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel + ' img')?.naturalWidth > 0,
+      pictures,
+    );
+
+    // 重新连接，重新从磁盘加载历史，源图片已删除。
+    await page.reload();
+    await page
+      .locator('.session[data-id="' + id + '"] button')
+      .first()
+      .click();
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel + ' img')?.naturalWidth > 0,
+      pictures,
+    );
+    assert.equal(await picture.locator('pre').textContent(), '');
   },
 );

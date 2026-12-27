@@ -213,7 +213,7 @@ pub(crate) fn session_catalog(
                             if !message.hidden && message.source.is_none() {
                                 activity = &base.timestamp;
                             }
-                            turns += 1;
+                            turns += usize::from(message.starts_turn());
                             if first_query.is_empty() {
                                 first_query = message.content_text().trim().to_string();
                             }

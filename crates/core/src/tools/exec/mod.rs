@@ -214,6 +214,7 @@ fn format_reply(
     // 图：driver 出的是**临时** PNG（一小时后自清）→ 转存进内容寻址副本（`files/file-<hash>.png`，
     // `pie files list` 也认得）→ 把**路径写进正文**。模型和人都看同一份结果（要就把路径 `read` 进来）。
     let mut figures: Vec<String> = Vec::new();
+    let mut attachments = Vec::new();
     for src in &reply.images {
         let Ok(data) = std::fs::read(src) else {
             continue;
@@ -225,7 +226,21 @@ fn format_reply(
                 ext: ".png",
             },
         ) {
-            Ok(path) => figures.push(path.display().to_string()),
+            Ok(path) => {
+                figures.push(path.display().to_string());
+                attachments.push(crate::tools::Attachment::Preview(
+                    crate::llm::InputAttachment {
+                        id: path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        name: format!("图 {}.png", figures.len()),
+                        mime: "image/png".into(),
+                        size: data.len(),
+                    },
+                ));
+            }
             Err(e) => crate::notice::warn(format!("exec 图副本写入失败: {e}")),
         }
     }
@@ -266,7 +281,7 @@ fn format_reply(
                 bytes: max_bytes,
             },
         ),
-        attachments: Vec::new(),
+        attachments,
         // 代码抛异常（driver 给了 traceback）= 这次调用失败，界面标 ✗
         status: if reply_errored {
             Status::Failed
@@ -831,7 +846,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
     }
 
     /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`，并把**路径写进正文**
-    /// （模型和人都看同一份结果；不再有“只给界面”的附件）。
+    /// （模型仍收到路径，界面通过同一份副本预览）。
     #[tokio::test]
     async fn driver_images_land_in_the_local_store() {
         let Some(py) = python3() else { return };
@@ -846,7 +861,9 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
             "code": src.display().to_string(), "_python": py, "_driver": FAKE_IMAGES
         });
         let out = reg.dispatch("exec", &args, ctx).await.unwrap();
-        assert!(out.attachments.is_empty(), "不再走附件：{out:?}");
+        let [crate::tools::Attachment::Preview(preview)] = &out.attachments[..] else {
+            panic!("exec 图只供界面预览：{out:?}");
+        };
         let text = out.to_text();
         assert!(text.contains("图 1 已存盘"), "正文里得告诉它图在哪：{text}");
         let path = text
@@ -860,6 +877,10 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
             stored.parent().unwrap(),
             tmp.join("session").join("files"),
             "转存进会话的 files/：{stored:?}"
+        );
+        assert_eq!(
+            stored.file_name().unwrap().to_str(),
+            Some(preview.id.as_str())
         );
         assert!(stored.to_string_lossy().ends_with(".png"), "{stored:?}");
         assert_eq!(std::fs::read(&stored).unwrap(), b"fake-png-bytes");

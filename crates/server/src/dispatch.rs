@@ -165,7 +165,7 @@ impl Connection {
                     "protocol_version":1,"server":"pie","version":env!("CARGO_PKG_VERSION"),
                     "defaults":{
                         "model":opts.config.model,"cwd":opts.config.effective_cwd().to_string_lossy(),
-                        "thinking":opts.config.normalized_reasoning_effort(),
+                        "follow_up":opts.config.follow_up,"thinking":opts.config.normalized_reasoning_effort(),
                         "thinking_levels":pie_core::config::reasoning_levels().collect::<Vec<_>>()
                     },
                     "events":Topic::ALL,"capabilities":{
@@ -338,12 +338,31 @@ impl Connection {
                     }
                     "attachment/preview" => {
                         let id = required(p, "attachment_id")?;
-                        if !id.starts_with("att_") && !live.view.lock_ok().has_attachment(id) {
-                            return Err("当前会话没有该附件".into());
-                        }
+                        let dir = if p.get("target").is_some() {
+                            let target = required(p, "target")?.trim_start_matches('/');
+                            let dir = live
+                                .view
+                                .lock_ok()
+                                .task_images
+                                .get(target)
+                                .filter(|(_, ids)| ids.contains(id))
+                                .map(|(dir, _)| dir.clone())
+                                .ok_or("子任务没有该附件")?;
+                            let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+                            let root = live.path.canonicalize().map_err(|e| e.to_string())?;
+                            if !dir.starts_with(&root) || dir == root {
+                                return Err("无效 agent 目录".into());
+                            }
+                            dir
+                        } else {
+                            if !id.starts_with("att_") && !live.view.lock_ok().has_attachment(id) {
+                                return Err("当前会话没有该附件".into());
+                            }
+                            live.path.clone()
+                        };
                         self.uploads.preview(
                             sid,
-                            &store.session_files(&live.path),
+                            &store.session_files(&dir),
                             id,
                             p["offset"].as_u64().unwrap_or(0),
                         )?
@@ -416,6 +435,24 @@ impl Connection {
             }
             _ => {}
         }
+        use super::manager::Start;
+        if matches!(method, "turn/steer" | "turn/queue") {
+            use pie_core::config::FollowUpMode;
+            let sid = required(p, "session_id")?;
+            let live = self.sessions.get(sid).ok_or("会话未打开")?;
+            let turn = required(p, "turn_id")?;
+            let mode = if method == "turn/steer" {
+                FollowUpMode::Steer
+            } else {
+                FollowUpMode::Queue
+            };
+            let text = p["input"].as_str().ok_or("需要 input")?;
+            let files = self.uploads.take(sid, p)?;
+            let input_id = live
+                .follow_up
+                .submit(Some(turn), mode, text.to_owned(), files)?;
+            return Ok(Some(json!({"input_id":input_id})));
+        }
         if method == "turn/start" {
             let sid = required(p, "session_id")?;
             let live = self.sessions.get(sid).ok_or("会话未打开")?;
@@ -427,8 +464,7 @@ impl Connection {
             }
             live.start(
                 id.clone(),
-                Some(text.to_owned()),
-                files,
+                Start::User(text.to_owned(), files),
                 opts.max_steps,
                 opts.stream,
             )?;
@@ -477,8 +513,17 @@ impl Connection {
                 }
                 json!({"seq":v.seq,"events":v.filters,"coalesce_ms":v.window})
             }
-            "turn/retry" => {
-                live()?.start(id.clone(), None, Vec::new(), opts.max_steps, opts.stream)?;
+            "turn/dequeue" => {
+                live()?.follow_up.remove(required(p, "input_id")?)?;
+                json!({"removed":true})
+            }
+            "turn/retry" | "turn/resume" => {
+                let start = if method == "turn/retry" {
+                    Start::Retry
+                } else {
+                    Start::Resume
+                };
+                live()?.start(id.clone(), start, opts.max_steps, opts.stream)?;
                 return Ok(None);
             }
             "turn/cancel" => {
@@ -494,6 +539,7 @@ impl Connection {
             "task/create" => live()?.create_task(&opts.config, p)?,
             "task/info" | "task/history" => {
                 let path = live()?.path.clone();
+                let view = live()?.view.clone();
                 let history = method == "task/history";
                 if history {
                     required(p, "target")?;
@@ -501,7 +547,7 @@ impl Connection {
                 let (out, id, params, reasoning) =
                     (self.output.clone(), id.clone(), p.clone(), self.reasoning);
                 self.closing.spawn_blocking(move || {
-                    match Live::inspect(&path, history, &params, reasoning) {
+                    match Live::inspect(&view, &path, history, &params, reasoning) {
                         Ok(data) => out.ok(id, data),
                         Err(e) => out.error(id, -32602, e),
                     }

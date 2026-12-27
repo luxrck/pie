@@ -68,9 +68,12 @@ cargo run --features web -- server 0
 | `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
-| `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
+| `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`outbox`、`follow_up`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
 | `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、`reasoning`（仅声明 `reasoning` 能力时）、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
 | `turn/start`、`turn/retry` | 开始传 `input` 和可选的 `attachments`、`workspace_files`，重试沿用已有问题。各返回新的 `turn_id` |
+| `turn/steer`、`turn/queue` | 传当前 `turn_id`，其余输入和附件同 `turn/start`，返回 `input_id`。过期回合返回 −32003 |
+| `turn/dequeue` | 传 `input_id`，撤回仍在等待的引导或排队消息 |
+| `turn/resume` | 空闲时继续处理暂停的队列，返回新 `turn_id` |
 | `turn/cancel` | 传 `turn_id`。取消受理后以 `turn/completed` 为准 |
 | `event/subscribe` | `events` 数组整体替换当前过滤器。默认全量，空数组关闭领域通知。可设 `coalesce_ms` 为 0–1000，默认 35 |
 | `event/unsubscribe` | 从当前范围减去 `events` 匹配的事件，包括从通配符中排除单个事件 |
@@ -81,7 +84,7 @@ cargo run --features web -- server 0
 | `task/create` | 传 `input` 和可选 `name`、`agent`、`tools`、`mode`，或传 `arguments` 复用 TUI 的任务参数解析。返回 `text` 和 `unrecognized_option` |
 | `task/info` | 返回 `agents`，默认整棵树，传 `target` 可按名称或通配符过滤 |
 | `task/history` | `target` 指向一个子任务，返回 `full`、`messages`、`alive`、`version`。带上次 `version` 且日志未追加时省略 `messages` |
-| `inbox/send` | 传 `input` 投递给该会话，返回收件 ID，不自动开启回合。指定单个子任务 `target` 时返回 `text` 和 `resumed`，已结束的直属任务可重启 |
+| `inbox/send` | 传 `input` 投递给该会话，返回收件 ID，不自动开启回合。指定单个子任务 `target` 时返回 `text`、`resumed` 和用于关联子任务历史的 `input_id`，重启已结束的直属任务时 ID 为空 |
 
 带 `target` 的任务操作限定在当前会话树内。`relative_to` 可设为当前 Agent 全名，用于解析相对路径。主会话的中止和关闭仍使用 `turn/cancel` 与 `session/close`。
 
@@ -91,6 +94,16 @@ cargo run --features web -- server 0
 错误码包括 `-32700` 解析失败、`-32600` 无效请求、`-32601` 未知方法、`-32602` 参数错误、
 `-32000` 未初始化、`-32001` 忙或租约冲突、`-32002` 未打开、`-32003` 过期回合、
 `-32004` 未能启动回合、`-32005` 保存或远端请求出错。
+
+## 后续消息
+
+`initialize.defaults.follow_up` 和 `session/state.follow_up` 指定默认发送方式。运行中可用 `turn/steer` 或 `turn/queue` 单次覆盖。前者在工具结果全部回填后、下次模型请求前追加用户输入，沿用当前 `turn_id`。后者在正常结束后依次开启独立回合。停止、失败或达到步数上限时，尚未消费的输入留在内存，按新回合排队，需主动恢复。关闭会话或服务后不保留。
+
+订阅 `input/*` 接收 `input/queued`、`input/consumed` 和 `input/removed`。按 `input_id` 关联临时气泡和 `message/completed` 中的用户消息。撤回或输入校验失败会触发 `input/removed`，失败时附带 `error`。`session/state.outbox` 返回待处理项。只有实际进入上下文的输入才写入 `session.jsonl`，引导消息不会另计轮次。
+
+`input/before` 在消费时检查或修改用户正文，`mode` 为 `steer`、`queue` 或普通输入的 null。新回合再执行 `turn/before`。每会话最多等待 64 条，附件数据合计最多 32 MiB。
+
+App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后点击「继续」。TUI 在主会话输入框为空时用 Alt Backspace 取回最后一条待处理消息，空输入按 Enter 继续暂停的队列。子任务仍通过 `inbox/send` 递话。
 
 ## 用户附件
 
@@ -108,6 +121,8 @@ cargo run --features web -- server 0
 - `workspace/files` 返回会话当前目录下的 `files` 相对路径和 `truncated`，遵守忽略规则，最多 20,000 项。将所选路径放进 `turn/start` 的 `workspace_files` 数组。引用只传路径，读内容仍由模型调用工具。
 - `attachment/remove` 传 `session_id` 和 `attachment_id`，释放未发送的暂存件。关闭会话或断连也会释放。启动回合会消费暂存 ID，失败后再次发送需重新分块。客户端等收到用户的 `message/completed` 再清除草稿。
 - `turn/before` 检查用户正文后才投递附件。真实用户消息的 `attachments` 包含 `id`、`name`、`mime`、`size`。工作区引用以 `mime: "workspace"` 表示。原始字节不随历史快照返回。
+- 工具结果的 `attachments` 也使用这四个字段。客户端按 `call_id` 关联 `message/completed` 和历史里的工具结果。图片可按需加载，文档显示文件名和大小，空 `id` 仅代表文件信息。预览可用不代表模型已收到文件。
+- 子任务预览先调用 `task/history`，再把返回的 `full` 作为 `attachment/preview` 的 `target`，仍传主会话的 `session_id`。仅能读取该子任务可见历史中的图片。
 - `attachment/preview` 传 `session_id`、`attachment_id`、可选的 `offset`，使用传完的临时 ID 或历史中的图片 ID。响应含 `mime`、`size`、下一次的 `offset` 和 Base64 `data`，读取至 `offset == size`。
 
 ## 通知与反向请求

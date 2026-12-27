@@ -133,7 +133,14 @@ fn collect_turns(dicts: &[Value]) -> Vec<(String, String)> {
                 crate::text::sanitize(&text)
             }
         };
-        if role == "user" && !synthetic {
+        if role == "user"
+            && !synthetic
+            && d["follow_up"] == "steer"
+            && let Some(q) = &mut q
+        {
+            q.push('\n');
+            q.push_str(&quote(d));
+        } else if role == "user" && !synthetic {
             if let Some(q0) = q.take() {
                 turns.push((q0, std::mem::take(&mut final_text)));
             }
@@ -511,7 +518,7 @@ fn compact_turns(
 ) -> usize {
     let completed = messages
         .iter()
-        .filter(|m| m.role == "user" && !m.synthetic)
+        .filter(|m| m.starts_turn())
         .count()
         .saturating_sub(1);
     let mut count = 0usize;
@@ -520,7 +527,7 @@ fn compact_turns(
         let user_idxs: Vec<usize> = messages
             .iter()
             .enumerate()
-            .filter(|&(_, m)| m.role == "user" && !m.synthetic)
+            .filter(|&(_, m)| m.starts_turn())
             .map(|(i, _)| i)
             .collect();
         let mut victim: Option<(usize, usize)> = None;
@@ -1276,6 +1283,23 @@ mod tests {
         assert!(first.contains("问1") && !first.contains("问2"), "{first}");
         assert_eq!(summarize_turns(&dicts, 0, 0), "<omitted turns=\"5\"/>");
         assert!(summarize_turns(&dicts, usize::MAX, 2).contains("问3"));
+    }
+
+    #[test]
+    fn steer_stays_in_the_original_turn_summary() {
+        let turns = collect_turns(&[
+            serde_json::json!({"role":"user","content":"task"}),
+            serde_json::json!({"role":"user","content":"constraint","follow_up":"steer"}),
+            serde_json::json!({"role":"assistant","content":"answer"}),
+            serde_json::json!({"role":"user","content":"next","follow_up":"queue"}),
+        ]);
+        assert_eq!(
+            turns,
+            vec![
+                ("task\nconstraint".into(), "answer".into()),
+                ("next".into(), String::new())
+            ]
+        );
     }
 
     /// 摘要正文要 XML 转义（用户/回答里可能带 `</user>` / `<window_summary>`），外层包 `<window_summary>`。

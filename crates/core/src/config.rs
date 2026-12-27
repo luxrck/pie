@@ -851,6 +851,15 @@ fn migrate_legacy_tools(raw: &mut toml::Table) {
 
 // ---------------------------------------------------------------- Config
 
+/// How an interactive client submits another message during a turn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpMode {
+    #[default]
+    Steer,
+    Queue,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -876,6 +885,7 @@ pub struct Config {
     pub max_retries: usize,
     pub max_retry_delay_seconds: f64,
     pub theme: String,
+    pub follow_up: FollowUpMode,
     /// `[tools]` 段：装哪些工具（`spec`）+ 同批是否并行（`parallel`）+ 每工具默认参数（`defaults`）。
     pub tools: ToolsConfig,
     /// `[python]`：解释器（现在只有 `exec` 用它）。
@@ -956,6 +966,7 @@ impl Default for Config {
             max_retries: 5,
             max_retry_delay_seconds: 10.0,
             theme: "catppuccin".to_string(),
+            follow_up: FollowUpMode::default(),
             tools: ToolsConfig::default(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
