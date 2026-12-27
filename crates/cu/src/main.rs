@@ -34,6 +34,16 @@ enum Command {
         #[arg(long)]
         width: Option<i32>,
     },
+    /// 持续观察一个窗口，从 stdin 逐行接收 JSON，动作始终在后台执行
+    Attach {
+        #[arg(long)]
+        window: String,
+        #[arg(long)]
+        width: Option<i32>,
+        /// 无活动自动退出的秒数
+        #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..=3600))]
+        idle_secs: u64,
+    },
     /// 执行 JSON 动作或动作数组，省略 JSON 时从 stdin 读取
     Act {
         /// 目标窗口 ID。open 和 wait 可省略
@@ -50,6 +60,137 @@ enum Command {
     },
 }
 
+fn save(shot: pie_cu::Screenshot, output: Option<PathBuf>) -> Result<Value> {
+    let path = output.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "pie-cu-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    });
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("capture_output: {e}"))?;
+    if let Err(e) = file.write_all(&shot.png) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("capture_output: {e}"));
+    }
+    Ok(
+        json!({"window":shot.window.id,"bounds":shot.window.bounds,"width":shot.width,"height":shot.height,"path":path,"frame":shot.frame.to_string()}),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Request {
+    Screenshot {
+        output: Option<PathBuf>,
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        wait_ms: u64,
+    },
+    Tree {
+        depth: Option<usize>,
+    },
+    Close {},
+}
+
+fn request(session: &pie_cu::Session, line: &str) -> Result<Option<Value>> {
+    let input: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let response = if input.is_array() {
+        let actions: Vec<Action> = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        json!(session.act_many(&actions)?)
+    } else if input.get("op").is_some() {
+        match serde_json::from_value(input).map_err(|e| e.to_string())? {
+            Request::Close {} => return Ok(None),
+            Request::Tree { depth } => {
+                json!(session.tree_at_depth(depth.unwrap_or(pie_cu::MAX_DEPTH))?)
+            }
+            Request::Screenshot {
+                output,
+                after,
+                wait_ms,
+            } => {
+                let (seq, shot) = session.screenshot_after(after, wait_ms)?;
+                let mut result = save(shot, output)?;
+                result["seq"] = json!(seq);
+                result
+            }
+        }
+    } else {
+        let action: Action = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        json!(session.act(&action)?)
+    };
+    Ok(Some(response))
+}
+
+fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
+    use std::{
+        io::BufRead,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let session = pie_cu::Session::attach(window, width)?;
+    let send = |v: Value| -> Result<()> {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{v}")
+            .and_then(|_| out.flush())
+            .map_err(|e| e.to_string())
+    };
+    send(
+        json!({"event":"attached","window":session.window()?,"frame":session.frame().to_string()}),
+    )?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let idle = Duration::from_secs(idle_secs);
+    let mut last = Instant::now();
+    let reason = loop {
+        let timeout = idle
+            .saturating_sub(last.elapsed())
+            .min(Duration::from_millis(500));
+        match rx.recv_timeout(timeout) {
+            Ok(line) => {
+                let line = line.map_err(|e| e.to_string())?;
+                if !line.trim().is_empty() {
+                    match request(&session, &line) {
+                        Ok(Some(v)) => {
+                            send(v)?;
+                            last = Instant::now()
+                        }
+                        Ok(None) => break "close".to_string(),
+                        Err(error) => send(json!({"error":error}))?,
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break "eof".to_string(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if last.elapsed() >= idle {
+            break "idle_timeout".to_string();
+        }
+        if let Err(e) = session.window() {
+            break e;
+        }
+    };
+    drop(session);
+    Ok(json!({"event":"detached","reason":reason}))
+}
+
 fn run() -> Result<Value> {
     Ok(match Args::parse().command {
         Command::Status => json!(pie_cu::status()),
@@ -59,32 +200,12 @@ fn run() -> Result<Value> {
             window,
             output,
             width,
-        } => {
-            let shot = pie_cu::screenshot(&window, width)?;
-            let path = output.unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "pie-cu-{}-{}.png",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                ))
-            });
-            let mut options = std::fs::OpenOptions::new();
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| format!("capture_output: {e}"))?;
-            if let Err(e) = file.write_all(&shot.png) {
-                let _ = std::fs::remove_file(&path);
-                return Err(format!("capture_output: {e}"));
-            }
-            json!({"window":window,"bounds":shot.window.bounds,"width":shot.width,"height":shot.height,"path":path,"frame":shot.frame.to_string()})
-        }
+        } => return save(pie_cu::screenshot(&window, width)?, output),
+        Command::Attach {
+            window,
+            width,
+            idle_secs,
+        } => return attach(&window, width, idle_secs),
         Command::Act {
             window,
             action,
@@ -116,6 +237,50 @@ fn main() -> std::process::ExitCode {
         Err(e) => {
             eprintln!("{}", json!({"error":e}));
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_lifetime_and_request_scope() {
+        let args = Args::try_parse_from(["pie-cu", "attach", "--window", "42:1"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Attach { idle_secs: 60, .. }
+        ));
+        for invalid in ["0", "3601"] {
+            assert!(
+                Args::try_parse_from([
+                    "pie-cu",
+                    "attach",
+                    "--window",
+                    "42:1",
+                    "--idle-secs",
+                    invalid
+                ])
+                .is_err()
+            );
+        }
+        let req: Request =
+            serde_json::from_str(r#"{"op":"screenshot","after":5,"wait_ms":500}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::Screenshot {
+                after: 5,
+                wait_ms: 500,
+                output: None
+            }
+        ));
+        for invalid in [
+            r#"{"op":"screenshot","window":"another"}"#,
+            r#"{"op":"close","extra":1}"#,
+            r#"{"op":"tree","depth":-1}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(invalid).is_err());
         }
     }
 }

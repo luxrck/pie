@@ -212,6 +212,14 @@ impl std::str::FromStr for Frame {
 }
 
 impl Frame {
+    fn new(w: &Window, pixels: (i32, i32)) -> Self {
+        Self {
+            window: w.id.clone(),
+            size: (w.bounds.width, w.bounds.height),
+            pixels,
+        }
+    }
+
     fn map(&self, bounds: Rect, a: &Action) -> Result<Action> {
         if self.size != (bounds.width, bounds.height) {
             return Err("stale_frame".into());
@@ -278,11 +286,7 @@ pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
     if resolve(window)?.bounds != w.bounds {
         return Err("window_changed".into());
     }
-    let frame = Frame {
-        window: w.id.clone(),
-        size: (w.bounds.width, w.bounds.height),
-        pixels,
-    };
+    let frame = Frame::new(&w, pixels);
     Ok(Screenshot {
         window: w,
         frame,
@@ -290,6 +294,127 @@ pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
         height: pixels.1,
         png,
     })
+}
+
+/// A background-only, fixed-size capture of one macOS window.
+/// Drop the session to stop sharing. Coordinates are always screenshot pixels.
+pub struct Session {
+    #[cfg(target_os = "macos")]
+    capture: platform::Capture,
+    frame: Frame,
+}
+
+/// Attach at one pixel per desktop point.
+pub fn attach(window: &str) -> Result<Session> {
+    Session::attach(window, None)
+}
+
+impl Session {
+    pub fn attach(window: &str, width: Option<i32>) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, width);
+            Err("stream_unsupported".into())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let w = resolve(window)?;
+            let pixels = dimensions(w.bounds, width)?;
+            let capture = platform::Capture::start(&w, pixels)?;
+            let session = Self {
+                capture,
+                frame: Frame::new(&w, pixels),
+            };
+            session.window()?;
+            Ok(session)
+        }
+    }
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    /// Re-check the capture and target before using cached frame geometry.
+    pub fn window(&self) -> Result<Window> {
+        #[cfg(target_os = "macos")]
+        self.capture.check()?;
+        let w = resolve(&self.frame.window)?;
+        if self.frame.size != (w.bounds.width, w.bounds.height) {
+            return Err("stale_frame".into());
+        }
+        Ok(w)
+    }
+
+    pub fn screenshot(&self) -> Result<Screenshot> {
+        self.screenshot_after(0, 0).map(|(_, shot)| shot)
+    }
+
+    /// Read the latest complete frame newer than 'after'. Zero accepts any
+    /// frame. An unchanged window may time out without producing another one.
+    pub fn screenshot_after(&self, after: u64, wait_ms: u64) -> Result<(u64, Screenshot)> {
+        if wait_ms > MAX_WAIT_MS {
+            return Err("invalid_wait".into());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = after;
+            Err("stream_unsupported".into())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.window()?;
+            let (seq, png) = self
+                .capture
+                .screenshot(after, std::time::Duration::from_millis(wait_ms))?;
+            let window = self.window()?;
+            Ok((
+                seq,
+                Screenshot {
+                    window,
+                    frame: self.frame.clone(),
+                    width: self.frame.pixels.0,
+                    height: self.frame.pixels.1,
+                    png,
+                },
+            ))
+        }
+    }
+    pub fn tree(&self) -> Result<Tree> {
+        self.tree_at_depth(MAX_DEPTH)
+    }
+    pub fn tree_at_depth(&self, depth: usize) -> Result<Tree> {
+        scan(&platform::Desktop::connect()?, &self.window()?, depth)
+    }
+
+    fn control(&self) -> Control {
+        Control {
+            background: true,
+            frame: Some(self.frame.clone()),
+        }
+    }
+    pub fn act(&self, action: &Action) -> Result<Receipt> {
+        self.window()?;
+        self.control().act(Some(&self.frame.window), action)
+    }
+    pub fn act_many(&self, actions: &[Action]) -> Result<Vec<Receipt>> {
+        self.control().batch(Some(&self.frame.window), actions, || {
+            self.window().map(|_| ())
+        })
+    }
+    pub fn click(&self, x: i32, y: i32) -> Result<Receipt> {
+        self.act(&Action::Click {
+            x,
+            y,
+            button: Button::Left,
+            count: 1,
+            modifiers: vec![],
+        })
+    }
+    pub fn type_text(&self, text: &str) -> Result<Receipt> {
+        self.act(&Action::Type { text: text.into() })
+    }
+    pub fn key(&self, key: &str) -> Result<Receipt> {
+        self.act(&Action::Key { key: key.into() })
+    }
 }
 
 pub const MAX_DEPTH: usize = 32;
@@ -619,6 +744,14 @@ impl Control {
     }
 
     pub fn act_many(&self, window: Option<&str>, actions: &[Action]) -> Result<Vec<Receipt>> {
+        self.batch(window, actions, || Ok(()))
+    }
+    fn batch(
+        &self,
+        window: Option<&str>,
+        actions: &[Action],
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Vec<Receipt>> {
         if actions.is_empty() {
             return Err("empty_actions".into());
         }
@@ -630,7 +763,8 @@ impl Control {
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                self.dispatch(window, a)
+                check()
+                    .and_then(|_| self.dispatch(window, a))
                     .map_err(|e| format!("action[{i}]: {e}"))
             })
             .collect()

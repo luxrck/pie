@@ -57,6 +57,44 @@ fn hover(window: &str) -> Result<()> {
 }
 ```
 
+## 持续观察一个窗口（macOS 14+）
+
+`attach` 适合在同一窗口反复观察和操作。进程持续运行，macOS 可在目标窗口左上角显示紫色共享标志。用 `windows` 取得窗口 ID 后，在终端执行
+
+```sh
+pie cu attach --window "$W" --idle-secs 60
+```
+
+收到 `attached` 后，每行输入一个 JSON 请求。每次截图会返回独立的 PNG 路径。示例里的 `after` 应替换为上次截图实际返回的 `seq`。
+
+```jsonl
+{"op":"screenshot"}
+{"op":"tree","depth":5}
+{"action":"move","x":120,"y":90}
+{"op":"screenshot","after":1,"wait_ms":500}
+{"op":"close"}
+```
+
+- **输入**　支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
+- **画面**　[SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
+- **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。没有更新时返回 `frame_timeout`。窗口静止时可能没有新帧，系统动画也可能产生新帧。请检查实际内容来判断操作结果。
+- **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
+
+Rust 库由调用方管理会话生命周期，释放 `Session` 时停止采集。下面的代码使用默认窗口尺寸。需要缩放时可用 `pie_cu::Session::attach(window, Some(900))`。
+
+```rust
+fn observe(window: &str) -> pie_cu::Result<()> {
+    let session = pie_cu::attach(window)?;
+    let (seq, shot) = session.screenshot_after(0, 0)?;
+    let tree = session.tree()?;
+    println!("frame {seq}, {} bytes, {} nodes", shot.png.len(), tree.nodes.len());
+    drop(session);
+    Ok(())
+}
+```
+
+`session.screenshot()` 直接读取最新截图。`session.click(x, y)`、`session.type_text(text)`、`session.key(key)` 和 `session.act_many(&actions)` 复用现有后台执行器。
+
 ## 执行动作
 
 `pie cu act` 接收一个 JSON 对象或一个动作数组。可以把 JSON 作为最后一个参数，也可以从 stdin 读取。单个动作返回一份回执，数组按顺序执行并返回回执数组。
@@ -135,7 +173,7 @@ fn input(window: &str, node: &str) -> Result<()> {
 | 可见窗口 | Quartz 窗口列表 | EnumWindows |
 | 控件树 | AXUIElement | UI Automation Control View |
 | 控件操作 | AXPress、AXFocused | Invoke、Toggle、Select、SetFocus |
-| 单窗口截图 | ScreenCaptureKit | 暂不支持 |
+| 单窗口截图与持续观察 | SCScreenshotManager、SCStream | 暂不支持 |
 | 后台事件 | AX、CGEventPostToPid | 暂不支持 |
 | 前台事件 | Core Graphics CGEvent | Win32 SendInput |
 
@@ -151,4 +189,4 @@ Windows 通过 ShellExecuteW 打开应用和目录。权限依赖目标进程，
 
 节点 ID 包含路径和指纹，执行时沿路径复核窗口、祖先、角色、名称、原生标识和位置。目标变化时返回 `stale_node`，调用方应重新读取。指纹不能可靠识别所有同名同位置的替换控件。坐标动作会检查窗口边界和遮挡，但系统投递和检查之间仍可能发生焦点变化。控件操作失败不会自动改用坐标点击。
 
-单窗口观察使用 Apple 的 [ScreenCaptureKit](https://developer.apple.com/videos/play/wwdc2022/10155/)。后台路由参考 [Freefall 的进程定向投递](https://github.com/walidboulanouar/freefall/blob/9c899c04a16f013cac4e5ec325580dcf4c4253e4/app/Sources/FreefallClient/EventPoster.swift) 和 [winctl 的窗口命中测试](https://github.com/NSExceptional/winctl#readme)。当前仅按需截图，不持续监听或计算 Diff。接入 agent 时优先把一次观察或操作映射为一次工具调用，沿用 Pie 的回合循环和工具事件。交互动作按顺序执行，界面发生变化后重新观察。
+单窗口观察使用 Apple 的 [ScreenCaptureKit](https://developer.apple.com/videos/play/wwdc2022/10155/)。后台路由参考 [Freefall 的进程定向投递](https://github.com/walidboulanouar/freefall/blob/9c899c04a16f013cac4e5ec325580dcf4c4253e4/app/Sources/FreefallClient/EventPoster.swift) 和 [winctl 的窗口命中测试](https://github.com/NSExceptional/winctl#readme)。持续观察按需返回最新帧，不自动上传图片或计算 Diff。接入 agent 时优先把一次观察或操作映射为一次工具调用，沿用 Pie 的回合循环和工具事件。交互动作按顺序执行，界面发生变化后重新观察。

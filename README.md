@@ -49,7 +49,7 @@ pie app --tools core,exec,task         # 增加 Python 解释器和子任务
 spec = ["core", "exec", "task"]
 ```
 
-[Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。macOS 支持 `act --background` 定向操作和单窗口 `screenshot`（截图需 macOS 14+）。
+[Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。macOS 支持 `act --background` 定向操作。macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
 ## 文档
 

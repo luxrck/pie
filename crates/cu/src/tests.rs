@@ -345,3 +345,46 @@ fn capture_size_and_frame_validation() {
         assert!(bad.parse::<Frame>().is_err());
     }
 }
+
+#[test]
+fn session_checks_stream_before_each_step_and_preflights_batch() {
+    let checks = Cell::new(0);
+    let guard = || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            Err("stream_stopped".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    let control = Control::default();
+    let result = control.batch(
+        None,
+        &[
+            Action::Wait { ms: 0 },
+            Action::Wait {
+                ms: MAX_WAIT_MS + 1,
+            },
+        ],
+        guard,
+    );
+    assert_eq!(result.unwrap_err(), "action[1]: invalid_wait");
+    assert_eq!(checks.get(), 0);
+    let result = control.batch(
+        None,
+        &[
+            Action::Wait { ms: 0 },
+            Action::Wait { ms: 0 },
+            Action::Wait { ms: 0 },
+        ],
+        guard,
+    );
+    assert_eq!(result.unwrap_err(), "action[1]: stream_stopped");
+    assert_eq!(checks.get(), 2);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn stream_is_explicitly_unsupported() {
+    assert_eq!(attach("42:1").err().as_deref(), Some("stream_unsupported"));
+}

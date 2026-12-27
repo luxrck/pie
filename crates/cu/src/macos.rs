@@ -130,17 +130,28 @@ fn window_number(w: &Window) -> Result<u32> {
         .ok_or_else(|| "invalid_window".into())
 }
 
-// Keep ObjC objects in their callback and return only owned PNG bytes. A timeout
-// may leave a callback in flight, so neither block borrows from the caller.
-pub fn capture(w: &Window, (width, height): (i32, i32)) -> Result<Vec<u8>> {
-    use block2::RcBlock;
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_core_graphics::CGImage;
-    use objc2_foundation::{NSDictionary, NSError};
-    use objc2_screen_capture_kit::{
-        SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
-    };
+use block2::RcBlock;
+use objc2::{AnyThread, rc::Retained};
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{NSDictionary, NSError};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
+};
+
+#[path = "stream.rs"]
+mod stream;
+pub(crate) use stream::Capture;
+
+// SAFETY: SCWindow is immutable shareable-content metadata. Transfer one
+// retained reference from ScreenCaptureKit's callback to the calling thread.
+struct Selected(Retained<SCWindow>);
+unsafe impl Send for Selected {}
+
+fn configuration(
+    w: &Window,
+    (width, height): (i32, i32),
+) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>)> {
     if !objc2::available!(macos = 14.0) {
         return Err("capture_unsupported".into());
     }
@@ -151,7 +162,7 @@ pub fn capture(w: &Window, (width, height): (i32, i32)) -> Result<Vec<u8>> {
     let pid = w.pid;
     let (tx, rx) = std::sync::mpsc::channel();
     // SAFETY: ScreenCaptureKit supplies borrowed callback arguments. Check
-    // nullability and consume them synchronously. Both APIs copy their blocks.
+    // nullability and consume them synchronously. The API copies the block.
     unsafe {
         let content = RcBlock::new(move |list: *mut SCShareableContent, error: *mut NSError| {
             let Some(list) = list.as_ref() else {
@@ -173,49 +184,63 @@ pub fn capture(w: &Window, (width, height): (i32, i32)) -> Result<Vec<u8>> {
                 let _ = tx.send(Err("window_not_capturable".into()));
                 return;
             };
-            let filter = SCContentFilter::initWithDesktopIndependentWindow(
-                SCContentFilter::alloc(),
-                &window,
-            );
-            let config = SCStreamConfiguration::new();
-            config.setWidth(width as usize);
-            config.setHeight(height as usize);
-            config.setIgnoreShadowsSingleWindow(true);
-            config.setShowsCursor(false);
-            if objc2::available!(macos = 14.2) {
-                config.setIncludeChildWindows(false)
-            }
-            let tx = tx.clone();
-            let image = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-                let result = match image.as_ref() {
-                    None => Err(format!(
-                        "capture_failed: {:?}",
-                        error.as_ref().map(|e| e.code())
-                    )),
-                    Some(img)
-                        if CGImage::width(Some(img)) != width as usize
-                            || CGImage::height(Some(img)) != height as usize =>
-                    {
-                        Err("capture_size_changed".into())
-                    }
-                    Some(img) => NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), img)
-                        .representationUsingType_properties(
-                            NSBitmapImageFileType::PNG,
-                            &NSDictionary::new(),
-                        )
-                        .map(|v| v.to_vec())
-                        .ok_or_else(|| "png_encoding_failed".into()),
-                };
-                let _ = tx.send(result);
-            });
-            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                &filter,
-                &config,
-                Some(&image),
-            );
+            let _ = tx.send(Ok(Selected(window)));
         });
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             true, true, &content,
+        );
+        let window = rx
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .map_err(|_| "capture_timeout")??;
+        let filter =
+            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window.0);
+        let config = SCStreamConfiguration::new();
+        config.setWidth(width as usize);
+        config.setHeight(height as usize);
+        config.setScalesToFit(true);
+        config.setIgnoreShadowsSingleWindow(true);
+        config.setShowsCursor(false);
+        if objc2::available!(macos = 14.2) {
+            config.setIncludeChildWindows(false)
+        }
+        Ok((filter, config))
+    }
+}
+
+fn encode_png(img: &CGImage, (width, height): (i32, i32)) -> Result<Vec<u8>> {
+    if CGImage::width(Some(img)) != width as usize || CGImage::height(Some(img)) != height as usize
+    {
+        return Err("capture_size_changed".into());
+    }
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), img);
+    // SAFETY: The empty properties dictionary has no keys of an invalid type.
+    unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .map(|v| v.to_vec())
+    .ok_or_else(|| "png_encoding_failed".into())
+}
+
+pub fn capture(w: &Window, pixels: (i32, i32)) -> Result<Vec<u8>> {
+    let (filter, config) = configuration(w, pixels)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SAFETY: The framework copies the block. Consume the borrowed image in
+    // the callback and send owned bytes, even if the caller already timed out.
+    unsafe {
+        let image = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            let result = match image.as_ref() {
+                None => Err(format!(
+                    "capture_failed: {:?}",
+                    error.as_ref().map(|e| e.code())
+                )),
+                Some(img) => encode_png(img, pixels),
+            };
+            let _ = tx.send(result);
+        });
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+            &filter,
+            &config,
+            Some(&image),
         );
     }
     rx.recv_timeout(std::time::Duration::from_secs(8))
