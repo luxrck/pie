@@ -37,7 +37,7 @@ pub(super) fn merge(a: &mut Value, b: &Value) -> bool {
     true
 }
 
-// 自动续跑也要允许 input/before、turn/before 交互，但没有第二个 RPC 请求要回复。
+// 自动续跑也要允许 input/submitted 交互，但没有第二个 RPC 请求要回复。
 pub(super) enum Accepting {
     Request(Value),
     Queued,
@@ -324,6 +324,7 @@ impl View {
                 self.pending.insert(id, (req.clone(), reply));
                 self.out.send(req);
             }
+            Msg::Notify { text } => self.publish("ui/notice", json!({"text":text}), false),
             Msg::Status { key, text } => {
                 if let Some(t) = &text {
                     self.statuses.insert(key.clone(), t.clone());

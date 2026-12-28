@@ -1,5 +1,5 @@
 use super::{Options, Output, Value, json, manager::Live};
-use pie_core::{context::CompactMode, event::Topic, frontend::LockExt, ui::Answer};
+use pie_core::{event::Topic, frontend::LockExt, ui::Answer};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 // 删除前检查整棵目录，避免删到一半才遇到只读子目录。只沿真实目录走，不跟随链接。
@@ -181,7 +181,7 @@ impl Connection {
                         "follow_up":opts.config.follow_up,"thinking":opts.config.normalized_reasoning_effort(),
                         "thinking_levels":pie_core::config::reasoning_levels().collect::<Vec<_>>()
                     },
-                    "events":Topic::ALL,"capabilities":{
+                    "events":Topic::public().collect::<Vec<_>>(),"capabilities":{
                         "ui":self.interactive,"reasoning":self.reasoning,"multi_session":true
                     }
                 })));
@@ -536,7 +536,10 @@ impl Connection {
             "event/subscribe" | "event/unsubscribe" => {
                 let filters: Vec<String> =
                     serde_json::from_value(p["events"].clone()).map_err(|_| "需要 events 数组")?;
-                if filters.iter().any(|s| !Topic::valid(s)) {
+                if filters
+                    .iter()
+                    .any(|s| !Topic::public().any(|t| t.matches(s)))
+                {
                     return Err("未知事件名".into());
                 }
                 let mut v = live()?.view.lock_ok();
@@ -549,8 +552,7 @@ impl Connection {
                 if method == "event/subscribe" {
                     v.filters = filters.into_iter().collect()
                 } else {
-                    v.filters = Topic::ALL
-                        .iter()
+                    v.filters = Topic::public()
                         .filter(|t| {
                             v.filters.iter().any(|f| t.matches(f))
                                 && !filters.iter().any(|f| t.matches(f))
@@ -627,19 +629,6 @@ impl Connection {
                 match method {
                     "session/rename" => s.rename(required(p, "title")?)?,
                     "session/save" => s.save()?,
-                    "model/set" => {
-                        s.model(required(p, "model")?);
-                        if let Some(catalog) = &self.models {
-                            s.set_model_catalog(catalog.clone());
-                        }
-                    }
-                    "thinking/set" => {
-                        let level = required(p, "thinking")?;
-                        if !s.thinking_levels().iter().any(|x| x == level) && level != "none" {
-                            return Err("不支持该思考档位".into());
-                        }
-                        s.reasoning_effort(level)
-                    }
                     "cwd/set" => {
                         let dir = s
                             .effective_cwd()
@@ -650,24 +639,17 @@ impl Connection {
                         s.set_cwd(&dir);
                         s.save()?
                     }
-                    "context/compact" => {
-                        s.compact(
-                            match p
-                                .get("mode")
-                                .map(|_| required(p, "mode"))
-                                .transpose()?
-                                .unwrap_or("auto")
-                            {
-                                "auto" => CompactMode::Auto,
-                                "tools" => CompactMode::Tools,
-                                "turns" => CompactMode::Turns,
-                                _ => return Err("压缩模式应为 auto、tools 或 turns".into()),
-                            },
-                        );
-                    }
                     _ => {
-                        s.clear_window().map_err(|e| e.to_string())?;
-                        s.save()?;
+                        let op = pie_core::Op::parse(method, p.clone())?;
+                        s.apply_op(op)?;
+                        if method == "model/set"
+                            && let Some(catalog) = &self.models
+                        {
+                            s.set_model_catalog(catalog.clone());
+                        }
+                        if method == "context/clear" {
+                            s.save()?;
+                        }
                     }
                 }
                 let mut v = live()?.view.lock_ok();

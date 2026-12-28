@@ -710,7 +710,8 @@ pub fn maybe_compact_tracked(
 }
 
 /// 手动压缩模式（`/compact`）：`Auto` = 工具级 + 轮次级；`Tools` / `Turns` 只做对应那一级。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompactMode {
     /// 工具级 + 轮次级
     Auto,

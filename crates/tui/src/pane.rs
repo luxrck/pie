@@ -470,11 +470,6 @@ pub fn fmt_duration(d: Duration) -> String {
 /// 所以那个函数住 core）。这里再导出一篇，TUI 内部照旧 `tool_summary(..)` 直接叫。
 pub use pie_core::tools::tool_summary;
 
-/// 实时事件的工具状态：直接用事件里的结构化 `status`（不再嗅文本）。
-pub fn tool_status_flagged(status: pie_core::tools::Status) -> Status {
-    status.into()
-}
-
 /// **旧会话回放**的工具状态（`from_messages`）：那时候还没有结构化的 `status` / `failed`，
 /// 成败只写在正文里 —— `[exit=N]` 头（非 0 = 失败；`[exit=0]` 只来自更早的版本）、`[工具错误]`。
 ///

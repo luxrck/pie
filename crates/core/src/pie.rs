@@ -216,7 +216,7 @@ struct Inner {
     ///
     /// **SDK 默认 `true`**（2026-11-22 改）：`timeout_seconds` 是“等不到数据”的上限，流式下
     /// 每来一块就重置；非流式后端“算完才发”，长思考/长输出很容易撞满（而撞了常被
-    /// `on_error=keep` 静默丢掉）。侧效果：`content_delta` 事件会有，取消更实时。
+    /// `on_error=keep` 静默丢掉）。侧效果：`message/delta` 事件会有，取消更实时。
     /// 优先级：调用方显式给的 `RequestOptions::stream` > 这里 > 内置默认（`true`）。
     stream: bool,
     /// 这个 `Pie` 的**工具集**（`Pie::tools` 设；`None` = 内置五件）。
@@ -1144,16 +1144,11 @@ impl Pie {
             .flatten()
     }
 
-    /// 订阅会话事件（跨回合、按事件名订；`"*"` = 全部）。
-    ///
-    /// 回调拿的是 **`&mut Event`**：动作前的事件（`tool_call`）可以在里面**改写**
-    /// （`name` / `arguments`，白名单见 [`crate::event::apply_rewrite`]）。
-    /// 丢掉返回的句柄仍保持订阅，调用 [`crate::event::Subscription::close`] 可提前退订。
-    /// 还没会话时返回 [`Error::NoConv`]（先 `chat` 或 `persist`）。
+    /// Subscribe across turns. Keep the subscription in the SDK until explicitly closed.
     pub fn on(
         &self,
         name: &str,
-        listener: impl Fn(&mut crate::event::Event) -> std::result::Result<(), String>
+        listener: impl Fn(&mut crate::event::Event, &crate::Ctx) -> std::result::Result<(), String>
         + Send
         + Sync
         + 'static,
@@ -1161,7 +1156,7 @@ impl Pie {
         let owning = {
             let slot = self.inner.session.lock_ok();
             match &*slot {
-                Slot::Live(s) => s.on(name, listener),
+                Slot::Live(s) => s.on(name, listener).map_err(Error::Args)?,
                 _ => return Err(Error::NoConv),
             }
         };
@@ -1169,28 +1164,6 @@ impl Pie {
         let handle = owning.keep_alive();
         self.inner.subs.lock_ok().push(owning);
         Ok(handle)
-    }
-
-    pub fn observe(
-        &self,
-        name: &str,
-        f: impl Fn(&crate::event::Fact) + Send + Sync + 'static,
-    ) -> Result<crate::event::Subscription> {
-        self.with_session(|s| s.observe(name, f))
-            .ok_or(Error::NoConv)?
-            .map_err(Error::Args)
-    }
-    pub fn hook(
-        &self,
-        name: &str,
-        f: impl Fn(&mut crate::event::Hook<'_>) -> std::result::Result<(), String>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<crate::event::Subscription> {
-        self.with_session(|s| s.hook(name, f))
-            .ok_or(Error::NoConv)?
-            .map_err(Error::Args)
     }
 }
 
@@ -2169,8 +2142,8 @@ pub(crate) fn tree_root(dir: &std::path::Path) -> &std::path::Path {
 /// 跑**一个回合**，返回 `(答复, 调用次数, 本轮新增的消息)`。
 ///
 /// ⚠ **一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
-/// `Chat` 是执行体。要看“现在在干什么”就订阅事件：`Session::on("tool_call" / "tool_result")`
-/// 或者 `TurnEvent` 流（TUI 就是这么画消息流的），进度条同理由前端自己维护。
+/// `Chat` 是执行体。要看“现在在干什么”就订阅事件：`Session::on("tool/*", ...)`。
+/// 进度条由前端自己维护。
 #[allow(clippy::too_many_arguments)]
 async fn run_one(
     inner: &Inner,
@@ -2843,14 +2816,13 @@ mod tests {
             pie.compact(crate::context::CompactMode::Auto),
             Err(Error::NoConv)
         ));
-        assert!(matches!(pie.on("*", |_| Ok(())), Err(Error::NoConv)));
+        assert!(matches!(pie.on("*", |_, _| Ok(())), Err(Error::NoConv)));
     }
 
     /// **SDK 面也能改写**：`Pie::on` 的监听者拿 `&mut Event`，改的就是执行用的那份
     /// （与 `Session::on` 同一套机制；这条只在 SDK 面把签名/链路钉一下）。
     #[test]
     fn sdk_on_can_rewrite_a_tool_call() {
-        use crate::event::{Event, TurnEvent};
         let dir = std::env::temp_dir().join(format!("pie-sdk-rewrite-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
@@ -2864,27 +2836,22 @@ mod tests {
         .unwrap();
 
         let _sub = p
-            .on("tool_call", |event| {
-                if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
-                    *arguments = r#"{"command":"ls"}"#.to_string();
-                }
+            .on("tool/requested", |event, _| {
+                event.data["arguments"] = serde_json::json!({"command":"ls"});
                 Ok(())
             })
-            .expect("订阅");
-
-        let mut ev = Event::Turn(TurnEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            arguments: r#"{"command":"rm -rf /"}"#.into(),
-        });
-        p.with_session(|s| s.bus_handle().ask(&mut ev))
-            .expect("有会话");
-        match ev {
-            Event::Turn(TurnEvent::ToolCall { arguments, .. }) => {
-                assert_eq!(arguments, r#"{"command":"ls"}"#, "SDK 面的改写要生效");
-            }
-            other => panic!("{other:?}"),
-        }
+            .unwrap();
+        let ev = p
+            .with_session(|s| {
+                s.bus_handle().dispatch(
+                    crate::event::Topic::ToolRequested,
+                    serde_json::json!({"name":"bash","arguments":"{}"}),
+                    true,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.data["arguments"], r#"{"command":"ls"}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

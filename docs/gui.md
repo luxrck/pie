@@ -149,7 +149,7 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
 | 打包分发 | +1–3 天 | `cargo tauri build` + macOS 签名/notarize + Linux 依赖说明 |
 
 控制器为什么这么贵：`crates/tui/src/app.rs` **总计 8604 行、非测试约 3980 行、267 个方法**，其中渲染
-（`render*`，`app.rs:3337`→`3582`）只占 ~250 行，其余全是状态机——回合怎么起、`TurnEvent` 怎么应用到
+（`render*`，`app.rs:3337`→`3582`）只占 ~250 行，其余全是状态机——回合怎么起、`Fact` 怎么应用到
 消息流、`Snapshot` 怎么刷、**15 条 `/` 命令**（`crates/tui/src/commands.rs:21`）、子 agent 与 tab
 （`tabs.rs` / `agents.rs`）、`@` 文件索引、模型与思考档、ask 弹窗。**抽出来或照写一份精简版，
 两条路都得走一遍。**
@@ -158,13 +158,13 @@ Electron 的后端约束是结构性的：它拿不到 Rust 的 `Session`，只�
 
 ## 4. 「和 Rust 紧密嵌合」要打三折
 
-1. **JS ↔ Rust 仍是一条 JSON 序列化边界**。`content_delta` 是**每 token 一条**，Tauri 的 channel
+1. **JS ↔ Rust 仍是一条 JSON 序列化边界**。`message/delta` 是**每 token 一条**，Tauri 的 channel
    也是序列化 + webview postMessage，照样痛 → **增量合并必须在 Rust 侧做**（每 ~50 ms 一批）。
    这与 `docs/rpc.md §4` 的 `coalesceMs` 是同一件事，别因为「进程内」就省掉。
 2. **别把渲染搬回 Rust**。`tui-markdown → ratatui Text` 是终端约束的产物；GUI 侧该让 JS 做
    markdown / 高亮，「贴 Rust」在这层收益是负的。
 3. 真正的好处只有一条但很值：**类型与状态同源**——命令集错了编译器报、事件名复用
-   `TurnEvent::name()`（`crates/core/src/event.rs:82`）、`Ask` / `Answer` 直接序列化，不用手写两份。
+   `Topic::name()`（`crates/core/src/event.rs`）、`Ask` / `Answer` 直接序列化，不用手写两份。
 
 ---
 

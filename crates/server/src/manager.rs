@@ -79,7 +79,7 @@ impl Live {
         let sink = view.clone();
         let cancel = s.cancel_handle();
         let halt = cancel.clone();
-        let sub = s.observe("*", move |fact| {
+        let sub = s.bus_handle().sink("*", move |fact| {
             let mut v = sink.lock_ok();
             v.fact(fact);
             if fact.topic == Topic::TurnStarted && v.closing {

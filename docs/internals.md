@@ -43,9 +43,10 @@ pie/
 │   ├── entry.rs      # V4 session.jsonl，首行 session/header，后续记录用 id / parent_id 串联
 │   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存三级压缩结果
 │   │                 #   project 恢复模型上下文，history 还原未压缩历史。详见 docs/session-state.md
-│   ├── event.rs      # Topic / Fact、Hook、原有 Event 和会话总线
+│   ├── event.rs      # Topic / Event、Fact 和会话总线
 │   ├── server/       # server 的 stdio / WebSocket、方法分派、会话租约与投影
-│   ├── action.rs     # 扩展「改实例」的动作通道（Actions 队列 + drain_actions 这个唯一 apply point）
+│   ├── ctx.rs        # 工具和事件回调共享的 Ctx、SessionView
+│   ├── op.rs         # Op、Receipt 和 Ctx::submit
 │   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat；无状态调用是 `Pie::llm`
 │   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
@@ -140,12 +141,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
   **没有折进 `ToolDef`**：`with_owner` 有「只声明归属、工具根本没注册」的合法用法
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
-- **`Ctx` 是工具 / 扩展共用的执行上下文**（`tools/core.rs`）：一个类型、能力用 `Option` 表达（**不是权限**：
-  `ui` 为 `None` 只因为 `-p` 一次性模式没有 TUI）。字段分四类：身份与落地（`name` / `cancel` /
-  `storage` / `session_dir` / `state`）、会话只读投影（`session: SessionView`）、
-  排队动作（`actions`）、未来扩展面（`tools` / `ui`）。**不持有 `Session`/`Pie` 引用** —— 跨 wasm
-  边界传不了，in-tree 里回合中也借不出去（`docs/wasm-extension.md §3.3`）；要写会话走 `actions` 的
-  立即/排队两档。旧名 `ToolCtx` 已改（2026-12，纯改名 + `SessionView`/`actions` 两个字段）。
+- **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(Op)` 提交操作，
+  不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。
 - **会话级状态只有一处容器**：`state.rs` 的 `SessionState`（`TypeId → Arc<T>` 槽，`Ctx.state` 下发；
   `exec` 的 IPython 宿主、`read`/`edit` 的读快照、`ReplBlocks` 都住这儿）。`Session` 建一份、
   每次工具调用 clone 进去。⚠ **落盘的键仍写在 `Session::save` / `load` 里**（`meta["state"]`）：
@@ -218,7 +215,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `saved` / `exec` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
   （`state` / `attachments`）用 `header::take` 在读的那一头就摘掉 —— 它们不是给模型看的。
   **结局是结构化的**：`ToolOutput.status: Status`（`Success` / `Failed` / `Cancelled` /
-  `Timeout { secs }`）→ `TurnEvent::ToolResult.status`（界面画 ✓/✗/⏹/⏱）→ tool 消息的
+  `Timeout { secs }`）→ `tool/completed` 的 `status`（界面画 ✓/✗/⏹/⏱）→ tool 消息的
   `Message.status`（`-r` 回放用）。取消与超时**不再**靠「正文 == `CANCEL_TEXT`」或 `128+信号号`
   去猜（后者与「程序自己 exit 137」不可区分，已删）。
   唯一会自动补的头：**零输出失败**（`grep -q` / `test` / `false`）→ `status: "failed"`，
@@ -310,27 +307,11 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
   per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
   （`Session::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
-- 事件形状（**词汇表一处定义**：`event.rs` 的 serde `tag = "type"` + `rename_all = "snake_case"`，
-  `Event::name()` 与之一致、有契约测试钉住；字段以 `event.rs` 为准，本节只列形）：
-  `TurnEvent::{ContentDelta{text}, ReasoningDelta{text}, ToolCall{id, name, arguments},
-  ToolResult{id, name, text, arguments, status}, Message{message}, Answer{text}}`
-  （`content_delta` / `reasoning_delta` / … 就是线上 `type` 值）；会话侧 `SessionEvent::{TurnStart{input},
-  TurnDone{answer, error, elapsed_ms}, Compacted{level, path, hash}, Cleared{archived, count},
-  ModelChanged{previous, current}, CwdChanged{to}, Close{id}}`。
-  **订阅按名字**：`Session::on(kind, f)` / 绑定的 `Session.on(kind, cb)`，`"*"` = 全部；
-  Rust 侧不会为没订的事件建 dict。**派发一律同步**（无后台队列）：发事件那条线程挨个调监听者，
-  慢监听者拖的就是它；要异步自己在监听者里往 channel 一丢。（`cwd_changed` 由
-  `Session::set_cwd` / `adopt_process_cwd` 发；目录没变不发。）
-  **监听者拿 `&mut Event`（按注册顺序链式）**：动作前的事件可以在里面**改写**，后面注册的看到的是
-  改过的值。白名单在 `event::apply_rewrite` —— 现在只放 `tool_call` 的 `name` / `arguments`
-  （换工具、改参数），其余只读。`aturn` 的 `tool_call` 流程是「先 ask（改写 + 否决）→ 用改后的参数
-  执行 → `ToolResult.arguments` 给**实际执行**那份 → 改写时打一条 `notice::debug`」。
-  ⚠ **Python 面不能改写**（回调拿到的是 dict 副本，改不回宿主）：只能观察 + 否决。
-  ⚠ 曾经的 `Start{id, resume}` 删了（2026-12-13）：它描述的是「会话构造完那一瞬」这种
-  **一次性边界**，而订阅最早也在构造返回之后 —— push 型事件对边界时刻无能为力。
-  ⚠ `message`（一条完整消息组装好了）与 `close`（会话销毁，`Drop`）是后加的两个：前者与 `messages`
-  里那条**一一对应**（`push_message` 是唯一写入口，user / assistant / tool / 取消与失败的收尾回执都走它）；
-  后者的触发点就是 `Session` 的 `Drop`（发事件的线程＝drop 的那条）。
+- 事件由 `event.rs` 中的 `Topic` 统一命名。`Session::on` 支持单个事件、`tool/*` 这样的域和 `*`。
+  扩展按注册顺序同步处理 `(&mut Event, &Ctx)`，允许的改写和否决见[事件与操作](events.md)。
+  随后总线把公开字段作为 `Fact` 交给 CLI、TUI、Server 和 Python 单轮消费者。慢消费者应自行转到队列。
+  `tool/requested` 记录原始请求，`tool/started` 带实际参数，`tool/completed` 带最终正文和状态。
+  `message/completed` 给出可展示的完整消息。非流式请求可直接收到完成事件。
 - 取消（`cancel.rs`）：`AtomicBool` + `Notify`（**`notify_waiters` 不补发** → 先查标志再 await）。取消点：`aturn` 每步开头、模型请求 `select!` race、shell 等待时 race + `killpg`。收尾保证 API 序列合法：未执行的 `tool_call` 补 `CANCEL_TEXT` 的 tool 消息 + 历史写一条 `CANCEL_TEXT` 的 assistant。TUI 侧取消只有 `Esc`（`/stop` 已移除）。
 - **失败也要留一条 assistant**：两处 `model_call` 出错的退出路径都先 `push_error_turn`（内容 `[请求失败] <错误>`，常量 `ERROR_TURN_PREFIX`）再 `return Err` —— 不补就留下「没人应答的提问」。调用方仍拿到 `Err`。
 

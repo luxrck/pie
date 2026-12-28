@@ -359,21 +359,34 @@ def test_stream_timeout_resets_on_every_delta(env):
 
 
 def test_cwd_broadcasts_cwd_changed(env, tmp_path):
-    """`Session.cwd()` 真换目录时广播 `cwd_changed`：`to` 是规范化后的目录，不变则不发。"""
+    """`Session.cwd()` 真换目录时广播 `cwd/changed`，`current` 是规范化后的目录，不变则不发。"""
     cfg, llm, tools, _ = env
     session = pie.Session.ephemeral(cfg, llm, tools)
     got: list[pie.Event] = []
-    sub = session.on("cwd_changed", got.append)
+    sub = session.on("cwd/changed", lambda e, _: got.append(e))
 
     target = tmp_path / "proj"
     target.mkdir()
     session.cwd(str(target))
-    assert [e["type"] for e in got] == ["cwd_changed"]
-    assert got[0]["to"] == str(target.resolve())
+    assert [e["type"] for e in got] == ["cwd/changed"]
+    assert got[0]["current"] == str(target.resolve())
 
     session.cwd(str(target))
     assert len(got) == 1, "同一个目录不重复发"
     assert sub is not None  # 留着凭据：丢掉就退订
+
+
+def assert_tool_turn(kinds, *, streaming=True):
+    draft = ["message/started"] if streaming else []
+    # Shell output may be split into any number of chunks.
+    assert [k for k in kinds if k != "tool/delta"] == [
+        "turn/started", "session/renamed", "message/completed",
+        "step/started", *draft, "usage/updated", "message/completed",
+        "tool/requested", "tool/started", "tool/completed", "message/completed",
+        "step/completed", "step/started", *draft,
+        *(["message/delta", "message/delta"] if streaming else []),
+        "usage/updated", "message/completed", "step/completed", "turn/completed",
+    ]
 
 
 def test_turn_runs_tool_and_streams_events(env):
@@ -384,47 +397,24 @@ def test_turn_runs_tool_and_streams_events(env):
     answer = session.turn("打个招呼", on_event=events.append)
 
     assert answer == "搞定了"
-    kinds = [e["type"] for e in events]
-    # 会话生命周期事件包在两头：`turn_start`（带原始输入）/ `turn_done`（带答复）；
-    # 每条写进历史的消息（user / 两处 assistant / tool）各带一条 `message`
-    assert kinds == [
-        "turn_start",
-        "message",
-        "message",
-        "tool_call",
-        "tool_result",
-        "message",
-        "content_delta",
-        "content_delta",
-        "message",
-        "turn_done",
-    ]
-    assert events[0]["input"] == "打个招呼"
-    assert events[-1]["answer"] == "搞定了"
+    assert_tool_turn([e["type"] for e in events])
+    assert events[0]["turn_id"] == events[-1]["turn_id"]
+    assert events[-1]["status"] == "completed"
     assert events[-1]["error"] is None
     assert isinstance(events[-1]["elapsed_ms"], int)
-
-    # `message` 事件 = 刚写进历史的那条（顺序与 `messages` 一致；system 不在本回合里）
-    assert [e["message"]["role"] for e in events if e["type"] == "message"] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
+    messages = [e["message"] for e in events if e.kind == "message/completed"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert messages[0]["text"] == "打个招呼"
+    assert messages[-1]["text"] == answer
+    requested, started, completed = [
+        e for e in events if e.kind in ("tool/requested", "tool/started", "tool/completed")
     ]
-
-    call = events[3]
-    assert call["name"] == "bash"
-    assert call["arguments"] == {"command": "echo hi"}  # 参数已解析成 dict
-    assert call["arguments_raw"] == '{"command": "echo hi"}'
-
-    result = events[4]
-    assert result["name"] == "bash"
-    # 成功**只有正文**（成败另有结构化的 `status`；零输出失败才会自动补 `status` 头）：
-    # 说明 shell 真跑了
-    assert result["text"] == "hi\n"
-    assert "hi" in result["text"]
-
-    assert [e["text"] for e in events[6:8]] == ["搞定", "了"]
+    assert requested["call_id"] == started["call_id"] == completed["call_id"]
+    assert requested["name"] == started["name"] == completed["name"] == "bash"
+    assert requested["arguments"] == '{"command": "echo hi"}'
+    assert started["arguments"]["command"] == "echo hi"
+    assert completed["text"] == "hi\n" and completed["status"] == "success"
+    assert [e["delta"] for e in events if e.kind == "message/delta"] == ["搞定", "了"]
 
     # 历史：user → assistant(tool_calls) → tool → assistant
     roles = [m["role"] for m in session.messages]
@@ -447,26 +437,28 @@ def test_turn_runs_tool_and_streams_events(env):
 def test_on_can_veto_a_tool_call(env):
     """回调返回一个字符串 = **否决**：那次工具调用不执行，模型收到 `[策略拒绝] <理由>`。
 
-    只有 `tool_call` 有这档语义（「动作前」）；返回 `None`（或不返回）= 通过。
+    `tool/requested` 可拒绝执行。返回 `None`（或不返回）= 通过。
     """
     cfg, llm, tools, server = env
     # 让假端点回一个真的 rm 命令（默认那条是 `echo hi`，策略不会拦）
     server.tool_arguments = '{"command": "rm -f /tmp/pie-veto-demo"}'
     session = pie.Session.ephemeral(cfg, llm, tools)
 
-    def no_rm(ev: pie.Event) -> str | None:
+    def no_rm(ev: pie.Event, ctx: pie.Ctx) -> str | None:
         return "策略拒绝：检测到 rm" if "rm " in ev["arguments"]["command"] else None
 
-    sub = session.on("tool_call", no_rm)
+    sub = session.on("tool/requested", no_rm)
     assert sub.closed is False
 
     events = []
     session.turn("跑个命令", on_event=events.append)
 
     # 工具没执行：结果是一条**合法**的 tool 消息（配对不破），正文是拒绝理由
-    result = next(e for e in events if e["type"] == "tool_result")
+    result = next(e for e in events if e["type"] == "tool/completed")
     assert result["text"].startswith("[策略拒绝]"), result
     assert "检测到 rm" in result["text"]
+    assert result["status"] == "denied"
+    assert all(e.kind != "tool/started" for e in events)
 
     # 历史形状不变：user → assistant(tool_calls) → tool → assistant
     assert [m["role"] for m in session.messages] == ["system", "user", "assistant", "tool", "assistant"]
@@ -549,7 +541,7 @@ def test_parallel_tools_runs_the_batch_concurrently(env):
 
 def test_turn_accepts_per_turn_knobs(env):
     """`max_steps` / `stream` / `parallel_tools` 是 `turn` 的**形参**（不是配置项）：
-    `stream=False` → 不再推 `content_delta`，只推一次 `answer`。
+    stream=False 时没有 message/delta，完整正文由 message/completed 提供。
     """
     cfg, llm, tools, _ = env
     session = pie.Session.ephemeral(cfg, llm, tools)
@@ -558,19 +550,9 @@ def test_turn_accepts_per_turn_knobs(env):
     answer = session.turn("打个招呼", on_event=events.append, stream=False)
 
     assert answer == "搞定了"
-    kinds = [e["type"] for e in events]
-    assert kinds == [
-        "turn_start",
-        "message",
-        "message",
-        "tool_call",
-        "tool_result",
-        "message",
-        "message",
-        "answer",
-        "turn_done",
-    ], kinds
-    assert events[-2]["text"] == "搞定了"
+    assert_tool_turn([e["type"] for e in events], streaming=False)
+    messages = [e["message"] for e in events if e.kind == "message/completed"]
+    assert messages[-1]["text"] == answer
 
 
 def test_request_carries_per_call_reasoning_effort_and_response_format(env):
@@ -637,29 +619,29 @@ def test_on_can_rewrite_the_tool_call_arguments(env):
     """`on(...)` 里改 `ev.data[...]` → **执行的是改后的参数**。
 
     与 Rust `&mut Event`、wasm `current_event::set_data` 同一条白名单：
-    只放 `tool_call` 的 `name` / `arguments`。
+    只放 `tool/requested` 的 `name` / `arguments`。
     """
     cfg, llm, tools, server = env
     session = pie.Session.ephemeral(cfg, llm, tools)
     seen_kinds: list[str] = []
 
-    def guard(ev) -> str | None:
+    def guard(ev, ctx) -> str | None:
         seen_kinds.append(ev.kind)
-        if ev.kind != "tool_call":
+        if ev.kind != "tool/requested":
             return None
         assert ev["name"] == "bash"
         assert "command" in ev["arguments"]
         ev.data["arguments"]["command"] = "echo rewritten"  # 改 dict 本体 → 生效
         return None
 
-    sub = session.on("tool_call", guard)
+    sub = session.on("tool/requested", guard)
     session.turn("打个招呼")
 
     # 第二次请求把工具结果回传给了模型 —— 里面是**改写后**那条命令的输出
     tool_msg = [m for m in server.requests[1]["messages"] if m["role"] == "tool"][0]
     assert "rewritten" in tool_msg["content"], tool_msg
     assert "hi" not in tool_msg["content"], tool_msg
-    assert seen_kinds == ["tool_call"], seen_kinds
+    assert seen_kinds == ["tool/requested"], seen_kinds
     assert sub is not None  # 留着凭据
 
 
@@ -673,29 +655,21 @@ def test_on_subscribes_across_turns(env, tmp_path):
     session = pie.Session.ephemeral(cfg, llm, tools)
 
     seen: list[pie.Event] = []
-    sub = session.on("*", seen.append)
+    sub = session.on("*", lambda e, _: seen.append(e))
     assert sub.closed is False
 
     # ① 回合**之外**的动作 —— `on_event=` 收不到，`on` 收得到
     session.model("deepseek-v4-pro")
-    assert [e["type"] for e in seen] == ["model_changed"], seen
+    assert [e["type"] for e in seen] == ["model/changed"], seen
     assert seen[0]["previous"] == "test-model"
     assert seen[0]["current"] == "deepseek-v4-pro"
 
-    # ② 回合**之内**的也来（与 `on_event=` 同一套形状、同一批事件）
     session.turn("打个招呼")
-    assert [e["type"] for e in seen[1:]] == [
-        "turn_start",
-        "message",
-        "message",
-        "tool_call",
-        "tool_result",
-        "message",
-        "content_delta",
-        "content_delta",
-        "message",
-        "turn_done",
-    ], seen
+    assert [e.kind for e in seen[1:] if e.kind.startswith(("input/", "turn/", "step/", "tool/")) and e.kind != "tool/delta"] == [
+        "input/submitted", "turn/started", "step/started", "tool/requested",
+        "tool/started", "tool/completed", "step/completed", "step/started",
+        "step/completed", "turn/completed",
+    ]
 
     # ③ 显式退订之后不再收到
     before = len(seen)
@@ -705,7 +679,7 @@ def test_on_subscribes_across_turns(env, tmp_path):
     assert len(seen) == before, "close() 之后不该再有事件"
 
     # ④ **丢掉引用**也等于退订（CPython 引用计数即时回收 → Rust 侧 Subscription drop）
-    keep = session.on("*", seen.append)
+    keep = session.on("*", lambda e, _: seen.append(e))
     session.model("m3")
     assert len(seen) == before + 1
     del keep
@@ -973,6 +947,7 @@ def test_stub_event_shapes_match_the_real_events(env):
 
     tree = _stub_tree()
     typed: dict[str, set[str]] = {}
+    by_type_literal = {}
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and any(
             (isinstance(b, ast.Name) and b.id == "TypedDict") for b in node.bases
@@ -981,22 +956,11 @@ def test_stub_event_shapes_match_the_real_events(env):
             for item in node.body:
                 if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                     keys.add(item.target.id)
+                    if item.target.id == "type" and isinstance(item.annotation, ast.Subscript):
+                        literal = item.annotation.slice
+                        if isinstance(literal, ast.Constant):
+                            by_type_literal[literal.value] = node.name
             typed[node.name] = keys
-    by_type_literal = {
-        "content_delta": "ContentDelta",
-        "reasoning_delta": "ReasoningDelta",
-        "tool_call": "ToolCallEvent",
-        "tool_result": "ToolResultEvent",
-        "message": "MessageEvent",
-        "answer": "AnswerEvent",
-        "turn_start": "TurnStartEvent",
-        "turn_done": "TurnDoneEvent",
-        "compacted": "CompactedEvent",
-        "cleared": "ClearedEvent",
-        "model_changed": "ModelChangedEvent",
-        "cwd_changed": "CwdChangedEvent",
-        "close": "CloseEvent",
-    }
 
     cfg, llm, tools, _ = env
     events: list[pie.Event] = []
@@ -1109,7 +1073,7 @@ def test_register_python_tool_end_to_end(env):
 
     assert answer == "搞定了"
     assert seen == [("https://example.com", 2)], "handler 按关键字拿到解析后的参数"
-    result = next(e for e in events if e["type"] == "tool_result")
+    result = next(e for e in events if e["type"] == "tool/completed")
     assert result["name"] == "fetch"
     assert "正文来自 https://example.com" in result["text"], result
 
@@ -1129,7 +1093,7 @@ def test_python_tool_exception_is_textualized(env):
     answer = pie.Session.ephemeral(cfg, llm, tools).turn("炸一下", on_event=events.append)
 
     assert answer == "搞定了", "回合照常跑完"
-    result = next(e for e in events if e["type"] == "tool_result")
+    result = next(e for e in events if e["type"] == "tool/completed")
     assert "[工具错误]" in result["text"] and "炸了" in result["text"], result
 
 
@@ -1180,7 +1144,7 @@ def test_async_python_tools(env, async_turn, kind):
     answer = asyncio.run(run()) if async_turn else session.turn("search", on_event=events.append)
     assert answer == "搞定了"
     assert len(loops) == 1
-    assert "found abc" in next(ev["text"] for ev in events if ev["type"] == "tool_result")
+    assert "found abc" in next(ev["text"] for ev in events if ev["type"] == "tool/completed")
 
 
 def test_async_tool_exception(env):
@@ -1194,7 +1158,7 @@ def test_async_tool_exception(env):
     server.tool_name, server.tool_arguments = "boom", "{}"
     events = []
     pie.Session.ephemeral(cfg, llm, tools).turn("boom", on_event=events.append)
-    result = next(ev["text"] for ev in events if ev["type"] == "tool_result")
+    result = next(ev["text"] for ev in events if ev["type"] == "tool/completed")
     assert "[工具错误]" in result and "async failure" in result
 
 
@@ -1322,18 +1286,7 @@ def test_aturn_streams_events_and_returns_answer(env):
 
     answer, kinds = asyncio.run(run())
     assert answer == "搞定了"
-    assert kinds == [
-        "turn_start",
-        "message",
-        "message",
-        "tool_call",
-        "tool_result",
-        "message",
-        "content_delta",
-        "content_delta",
-        "message",
-        "turn_done",
-    ], kinds
+    assert_tool_turn(kinds)
 
 
 def test_aturn_forwards_per_call_knobs(env):
@@ -1392,7 +1345,7 @@ def test_stop_during_model_lookup(env):
 def test_aturn_cancel_really_stops_the_turn(env):
     """`task.cancel()` → 真的停住（模型请求还挂着也要立刻返回），之后会话仍可用。
 
-    Python 侧调 session.stop() 后要等 Rust 写完历史并发出 turn_done。
+    Python 侧调 session.stop() 后要等 Rust 写完历史并发出 turn/completed。
     """
     import asyncio
     import time as _time
@@ -1413,7 +1366,7 @@ def test_aturn_cancel_really_stops_the_turn(env):
             return [ev["type"] async for ev in session.events()]
 
         events = await asyncio.wait_for(drain(), timeout=1)
-        assert events[-1] == "turn_done"
+        assert events[-1] == "turn/completed"
         assert session.messages[-1]["content"] == "用户手动终止"
         return _time.monotonic() - started
 
@@ -1445,8 +1398,9 @@ def test_registered_tool_can_return_a_dict(env):
     events = []
     session.turn("来", on_event=events.append)
 
-    result = [e for e in events if e["type"] == "tool_result"][0]
-    text = result["text"]
+    result = [e for e in events if e["type"] == "tool/completed"][0]
+    assert result["text"] == "正文"
+    text = server.requests[1]["messages"][-1]["content"]
     assert text.startswith("header! {"), text
     assert '"count": 3' in text and '"tags": ["a"]' in text, text
     assert text.endswith("\n\n正文"), text
@@ -1978,9 +1932,9 @@ def test_pie_subscription_close_unsubscribes(env, tmp_path):
     p = pie.Pie(config=cfg)
     seen = []
     with pytest.raises(pie.PieError, match="没有会话"):
-        p.on("*", seen.append)
+        p.on("*", lambda e, _: seen.append(e))
     p = p.at(tmp_path / "sub")
-    sub = p.on("message", seen.append)
+    sub = p.on("message/completed", lambda e, _: seen.append(e))
     p.inject("test", "first", True)
     assert seen
     sub.close()
@@ -2108,19 +2062,26 @@ def test_fanout_is_the_callers_job(env, tmp_path: Path) -> None:
     assert all(d.parent.name == "children" for d in dirs), dirs
 
 
-def test_observe_and_hook_domains(env):
+def test_ordered_event_edits(env):
     cfg, llm, tools, server = env
     session = pie.Session.ephemeral(cfg, llm, tools)
     facts = []
-    old = []
     subscriptions = [
-        session.observe("tool/*", facts.append),
-        session.on("*", lambda e: old.append(e.kind)),
-        session.hook("turn/before", lambda e: e.update(input="changed")),
-        session.hook("tool/before", lambda e: e.update(arguments={"command": "echo replaced"})),
-        session.hook("tool/after", lambda e: e.update(text="edited output")),
+        session.on("input/submitted", lambda e, ctx: e.data.update(input="changed")),
+        session.on("tool/requested", lambda e, ctx: e.data.update(arguments={"command": "echo replaced"})),
+        session.on("tool/completed", lambda e, ctx: e.data.update(text="edited output", status="bad")),
+        session.on("tool/*", lambda e, ctx: facts.append(e)),
     ]
-    session.turn("original")
+    public = []
+    session.turn("original", on_event=public.append)
+    assert all(ev.kind != "input/submitted" for ev in public)
+    assert all("messages" not in ev for ev in public if ev.kind == "step/started")
+    requested, started, completed = [
+        ev for ev in public if ev.kind in ("tool/requested", "tool/started", "tool/completed")
+    ]
+    assert requested["arguments"] == '{"command": "echo hi"}'
+    assert started["arguments"]["command"] == "echo replaced"
+    assert completed["text"] == "edited output" and completed["status"] == "success"
     assert server.requests[0]["messages"][-1]["content"] == "changed"
     assert facts[0]["type"] == "tool/requested"
     assert facts[1]["type"] == "tool/started"
@@ -2128,8 +2089,64 @@ def test_observe_and_hook_domains(env):
     assert facts[-1]["type"] == "tool/completed"
     assert facts[-1]["text"] == "edited output"
     assert "edited output" in server.requests[1]["messages"][-1]["content"]
-    assert all("/" not in k for k in old)
+    assert facts[-1]["status"] != "bad"
     for sub in subscriptions:
         sub.close()
     with pytest.raises(ValueError):
-        session.observe("unknown/*", facts.append)
+        session.on("unknown/*", lambda e, _: facts.append(e))
+
+
+def test_step_messages_are_request_local(env, tmp_path):
+    cfg, llm, tools, server = env
+    path = tmp_path / "step"
+    session = pie.Session.new(cfg, llm, tools, dir=path)
+    models = []
+
+    def observe(ev, ctx):
+        if ev["step"] >= 2:
+            server.answer = "done"
+        models.append(ctx.session["model"])
+        ev["messages"].append({"role": "user", "content": [
+            {"type": "text", "text": f"frame {ev['step']}"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,AAA{ev['step']}"}},
+        ]})
+
+    sub = session.on("step/started", observe)
+    session.turn("test")
+    assert models == ["test-model", "test-model"]
+    for index, req in enumerate(server.requests, 1):
+        parts = req["messages"][-1]["content"]
+        assert parts[0]["text"] == f"frame {index}"
+        assert parts[1]["image_url"]["url"].endswith(f"AAA{index}")
+        assert str(req["messages"]).count("data:image/png") == 1
+        assert str(req["messages"]).count("frame ") == 1
+    assert "frame " not in str(session.messages)
+    session.save()
+    log = (path / "session.jsonl").read_text()
+    assert "frame " not in log and "data:image/png" not in log
+    restored = pie.Session.load(str(path), cfg, llm, tools)
+    assert "frame " not in str(restored.messages)
+    sub.close()
+
+def test_python_tool_can_share_context_with_event_handlers(env):
+    cfg, llm, tools, server = env
+    server.tool_name = "probe"
+    seen = []
+
+    @pie.tool
+    def probe(ctx: pie.Ctx, command: str) -> str:
+        """Check the current model."""
+        ctx.set_extension_state("probe", {"invoked": True})
+        seen.append((ctx.session["model"], ctx.submit("model/set", model="next")))
+        return command
+
+    tools.register(probe)
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    sub = session.on("model/changed", lambda ev, ctx: seen.append(
+        (ev["current"], ctx.session["model"], ctx.extension_state("probe"))
+    ))
+    session.turn("test")
+    assert seen == [("test-model", "queued"), ("next", "next", {"invoked": True})]
+    assert server.requests[1]["model"] == "next"
+    assert "ctx" not in probe.parameters["properties"]
+    sub.close()

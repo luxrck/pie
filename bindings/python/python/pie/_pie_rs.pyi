@@ -38,6 +38,7 @@ __all__ = [
     "Pie",
     "arun",
     "event_names",
+    "Ctx",
     "list_sessions",
     "session_dir",
     "run",
@@ -47,14 +48,13 @@ __all__ = [
 # ---------------------------------------------------------------- 事件 / 数据形状
 
 class Event:
-    """回调收到的事件（**可读可改**）。
+    """扩展通过 on 改写允许的字段。turn(on_event=...) 和 events() 只读。
 
     三个面的语义一致（改的都是宿主那份），形状按语言最顺手的来：Rust 是 `&mut Event`、
     wasm 是 `current_event::set_data(json)`、**Python 就是改这个 dict**。
 
     ⚠ **一次性**：回调返回后宿主取走改动，之后再改它不再生效。
-    ⚠ 白名单（[`apply_rewrite`]）：只有 `tool_call` 的 `name` / `arguments` 可改；
-    改了别的键会被忽略 + 一条 warn。
+    可写输入、工具请求、工具结果正文和本步临时消息。规则见 docs/events.md。
     """
 
     @property
@@ -63,7 +63,7 @@ class Event:
 
     @property
     def data(self) -> dict[str, Any]:
-        """事件的 **dict 本体**（不是副本）：改它就生效，等同 `ev["x"] = …`。"""
+        """事件的 **dict 本体**。在扩展回调中按白名单应用改动，等同 `ev["x"] = …`。"""
 
     def set_data(self, data: Mapping[str, Any] | str) -> None:
         """整体改写（dict 或 JSON 文本）。白名单见类文档。"""
@@ -84,95 +84,95 @@ class Event:
     def __iter__(self) -> Iterator[str]: ...
     def __len__(self) -> int: ...
 
-class ContentDelta(TypedDict):
-    type: Literal["content_delta"]
-    text: str
+# 常用公开事件的字段。扩展在 tool/requested 里另可编辑已解析的参数。
+class MessageDelta(TypedDict):
+    type: Literal["message/delta"]
+    message_id: str
+    attempt: int
+    delta: str
 
 class ReasoningDelta(TypedDict):
-    type: Literal["reasoning_delta"]
-    text: str
+    type: Literal["reasoning/delta"]
+    message_id: str
+    attempt: int
+    delta: str
 
-class ToolCallEvent(TypedDict):
-    type: Literal["tool_call"]
-    # 模型给的 `tool_calls[].id`：同一批里**同名工具**（两个 `bash`）靠它区分；空串 = 没有 id
-    id: str
+class MessageStarted(TypedDict):
+    type: Literal["message/started"]
+    message_id: str
+    attempt: int
+    role: str
+
+class MessageCompleted(TypedDict, total=False):
+    type: Literal["message/completed"]
+    message_id: str
+    entry_id: str | None
+    attempt: int
+    status: str
+    message: dict[str, Any] | None
+
+class ToolRequested(TypedDict):
+    type: Literal["tool/requested"]
+    call_id: str
     name: str
-    arguments: dict[str, Any]
-    arguments_raw: str
+    origin: str
+    arguments: str | dict[str, Any]
 
-class ToolResultEvent(TypedDict):
-    type: Literal["tool_result"]
-    # 同上：配回**那一次**调用
-    id: str
+class ToolStarted(TypedDict):
+    type: Literal["tool/started"]
+    call_id: str
     name: str
-    text: str
+    origin: str
     arguments: dict[str, Any]
-    # 这次调用的结局：`"success"` / `"failed"` / `"cancelled"` / `{"timeout": {"secs": N}}`
-    status: str | dict[str, Any]
 
-class MessageEvent(TypedDict):
-    type: Literal["message"]
-    # 刚组装好、写进历史的那条消息（形状与 `session.messages` 里那条一致）
-    message: Message
+class ToolDelta(TypedDict):
+    type: Literal["tool/delta"]
+    call_id: str
+    delta: str
 
-class AnswerEvent(TypedDict):
-    type: Literal["answer"]
+class ToolCompleted(TypedDict):
+    type: Literal["tool/completed"]
+    call_id: str
+    name: str
+    origin: str
     text: str
+    status: str
 
-# ———— 会话生命周期（`SessionEvent`）————
+class TurnStarted(TypedDict):
+    type: Literal["turn/started"]
+    turn_id: str
+    retry: bool
 
-class TurnStartEvent(TypedDict):
-    type: Literal["turn_start"]
-    input: str
-
-class TurnDoneEvent(TypedDict):
-    type: Literal["turn_done"]
-    answer: str
+class TurnCompleted(TypedDict):
+    type: Literal["turn/completed"]
+    turn_id: str
+    steps: int
+    status: str
+    elapsed_ms: int
     error: str | None
+
+class StepStarted(TypedDict):
+    type: Literal["step/started"]
+    turn_id: str
+    step: int
+
+class StepCompleted(TypedDict):
+    type: Literal["step/completed"]
+    turn_id: str
+    step: int
+    status: str
     elapsed_ms: int
 
-class CompactedEvent(TypedDict):
-    type: Literal["compacted"]
-    level: int
-    path: str
-    hash: str
+class UsageUpdated(TypedDict):
+    type: Literal["usage/updated"]
+    calls: int
+    reported_total_tokens: int | None
+    usage: Usage
 
-class ClearedEvent(TypedDict):
-    type: Literal["cleared"]
-    archived: str
-    count: int
-
-class ModelChangedEvent(TypedDict):
-    type: Literal["model_changed"]
-    # 不叫 `from`：那是 Python 关键字（Rust 侧原就叫 `from`，已特意避开）
-    previous: str
-    current: str
-
-class CwdChangedEvent(TypedDict):
-    type: Literal["cwd_changed"]
-    to: str
-
-class CloseEvent(TypedDict):
-    type: Literal["close"]
-    id: str
-
-TurnEvent = ContentDelta | ReasoningDelta | ToolCallEvent | ToolResultEvent | MessageEvent | AnswerEvent
-"""回合内事件（模型说话 / 工具活动）。"""
-
-SessionEvent = (
-    TurnStartEvent
-    | TurnDoneEvent
-    | CompactedEvent
-    | ClearedEvent
-    | ModelChangedEvent
-    | CwdChangedEvent
-    | CloseEvent
-)
-"""会话生命周期事件。"""
-
-PieEvent = TurnEvent | SessionEvent
-"""`ev.data` 的形状（回合 + 会话）：**回调收到的是 `Event` 对象**，这些 TypedDict 描述
-它的 `data`（与 JSONL 同形的那个 dict）。"""
+class SessionRenamed(TypedDict):
+    type: Literal["session/renamed"]
+    title: str
+    auto: bool
 
 class Usage(TypedDict):
     """token 是**最近一次** provider 上报值（不求和），只有 `calls` 累计。"""
@@ -466,21 +466,19 @@ class Session:
 
     def cwd(self, path: str) -> None:
         """换工作目录（工具目录 + 提示词）；
-        真变了会广播 ``cwd_changed``。"""
+        真变了会广播 ``cwd/changed``。"""
 
     def cancel(self) -> bool:
         """取消正在跑的回合（= Rust `Session::cancel`）；返回是否确实发过信号。"""
     def stop(self) -> bool:
         """旧名（= `cancel()`）。"""
 
-    def observe(self, kind: str, callback: Callable[[dict[str, object]], object]) -> Subscription: ...
-    def hook(self, kind: str, callback: Callable[[dict[str, object]], str | None]) -> Subscription: ...
-    def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
-        """**跨回合订阅**本会话的事件：`callback(event: Event)`。
+    def on(self, kind: str, callback: Callable[[Event, Ctx], str | None]) -> Subscription:
+        """**跨回合订阅**本会话的事件：`callback(event: Event, ctx: Ctx)`。
 
         回调能三件事：**观察**（`ev.kind` / `ev.data` / `ev["..."]`）、
         **修改**（`ev.data["arguments"]["command"] = …` 或 `ev.set_data({...})`）、
-        **否决**（返回 `str` 理由；只对 `tool_call` 有含义，此时改动丢弃）。
+        **否决**（返回 `str` 理由；对 input/submitted、step/started 和 tool/requested 有效，此时改动丢弃）。
 
         与 `turn(on_event=…)` 的区别：那个只管**这一次**回合、且是**纯观察**（`set_data` 无效）；
         `on` 一直有效，直到丢掉返回的 `Subscription`（或 `.close()`）—— 所以 `model()` /
@@ -781,12 +779,10 @@ class Pie:
         """是否把记忆拼进 system prompt（= Rust `Pie::memory`）：False = `memory.md` / `MEMORY.md`
         那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。提示词在建会话 / 重建时才重拼。"""
 
-    def observe(self, kind: str, callback: Callable[[dict[str, object]], object]) -> Subscription: ...
-    def hook(self, kind: str, callback: Callable[[dict[str, object]], str | None]) -> Subscription: ...
-    def on(self, kind: str, callback: Callable[[Event], str | None]) -> Subscription:
+    def on(self, kind: str, callback: Callable[[Event, Ctx], str | None]) -> Subscription:
         """订阅当前会话事件。尚无会话时抛出 PieError。调用返回句柄的 close() 退订。
 
-        回调收到 Event，可观察、改写或返回 str 否决。
+        回调收到 Event 和 Ctx，可观察、改写或返回 str 否决。
         """
 
     def config(self) -> Config:
@@ -988,3 +984,11 @@ class Completion:
 
     def as_dict(self) -> dict[str, Any]: ...
 
+
+class Ctx:
+    @property
+    def session(self) -> dict[str, Any]: ...
+    def extension_state(self, owner: str) -> Any: ...
+    def set_extension_state(self, owner: str, data: Any) -> None: ...
+    def submit(self, method: str, **params: Any) -> Any: ...
+    def confirm(self, prompt: str) -> bool: ...

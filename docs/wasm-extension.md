@@ -1,6 +1,6 @@
 # pie：wasm 扩展（设计稿）
 
-> **状态**：`wasm` feature 可用。按域观察和三个 Hook 的现行接口见 [事件与 Hook](events.md)。本文定的是「扩展 = 一个 `.wasm` 组件」，以及它跟 pie 核心之间的
+> **状态**：`wasm` feature 可用。订阅和操作的现行接口见 [事件与操作](events.md)。本文定的是「扩展 = 一个 `.wasm` 组件」，以及它跟 pie 核心之间的
 > `Ctx` / Registry / WIT 面。落地后取代 `docs/extension.md` 里的 pyplugin 那套（`S` 代理、json 行协议、
 > 长活 Python 宿主）。
 > 工具契约（`--help` / `--schema` / `@schema` / argv / 输出帧）见 **`docs/tool-contract.md`**，
@@ -16,7 +16,7 @@
 | facet | 形态 | 实例生命周期 |
 | --- | --- | --- |
 | `tool` | 模型能调用的工具（和 bin tool 同契约） | **一次性**（一次调用一个实例；状态走 `state` 帧） |
-| `events` | 事件订阅（`tool_call` 可否决 …） | **常驻**（会话级一份） |
+| `events` | 事件订阅（`tool/requested` 可否决 …） | **常驻**（会话级一份） |
 | `ui` | 状态栏 / 通知 / 自定义 tab / 对话框 | 常驻（跟 `events` 同一个实例） |
 
 三者共用**一个 `Ctx`**、**一套 WIT 类型**、**零 json 行协议**。`shplugin`（`.sh`）与 `pyplugin`（`.py`）
@@ -82,28 +82,10 @@ events/ui    ── 建会话时 instantiate，随会话存亡              （�
 
 ## 3. `Ctx`：一个类型，运行时能力检查
 
-`ToolCtx` → **`Ctx`**（`crates/core/src/tools/core/contract.rs:342` 现在 6 个字段，改名 110 处 / 7 文件）。
-
-```rust
-#[derive(Clone)]
-pub struct Ctx {
-    // 身份 + 落地（今天已有）
-    pub name: String,               // 工具名 / 扩展名
-    pub cancel: Option<Cancel>,
-    pub state: Arc<SessionState>,   // 会话级槽（按名字 key）
-    pub storage: Storage,
-    pub session_dir: Option<PathBuf>,
-    // 注：会话文件（`PIE_TRANSCRIPT`）不存字段，由 `Ctx::transcript()` 从 `session_dir` 派生
-    // 会话投影（只读快照）            ← pi: cwd / model / mode / sessionManager
-    pub session: SessionView,       // id / path / cwd / model / effort / turn_count / title
-    // 会话动作（排队到 apply point）   ← pi: compact() / abort()
-    pub actions: Option<Actions>,   // 立即档只有 cancel；其余排队
-    // 调别的工具                      ← pi: ExtensionToolContext.executeTool
-    pub tools: Option<ToolInvoker>,
-    // TUI                            ← pi: ExtensionUIContext
-    pub ui: Option<Ui>,
-}
-```
+工具和扩展都用 [Ctx](../crates/core/src/ctx.rs)。`host.session()` 返回会话快照。
+`host.submit(method, params)` 将 JSON 参数交给 `Ctx::submit`，成功时返回 JSON 编码的回执。
+例如 `host::submit("model/set", r#"{"model":"my-model"}"#)`。
+确认、选择和输入也可使用 WIT 提供的类型化函数，它们会等待前端回复。
 
 ### 3.1 一个类型，不做 pi 那样的三层 context
 
@@ -126,8 +108,7 @@ pi 有 `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` �
 | TUI | `Some` |
 | `-p` 一次性 / `--mode json` | `None` |
 
-其余能力（`execute_tool` / `actions` / `state` / 存储）无条件给。`-p` 模式下 `ui.notify` 静默丢弃
-（fire-and-forget，无副作用）。
+没有前端时，要求回答的 UI 操作立即返回错误。调用方决定如何处理。
 
 ### 3.3 **不能「直接暴露 `Session` / `Pie`」**
 
@@ -142,10 +123,7 @@ pi 有 `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` �
 3. **pi 自己也没这么做**：`ExtensionContext.sessionManager: ReadonlySessionManager` + 写靠方法
    （`abort()` / `compact()`）。
 
-**所以正确形状是「同名同义」，不是「同对象」**：`Ctx` 的读方法对齐 `Session` 的 getter，写方法用
-`Session` 的公开方法名（`ctx.set_model(..)` 而不是 `ctx.actions().set_model(..)`），实现走队列。
-这和 `docs/extension.md §2` 冻结的 `S` 完全同构 —— 只是名字从 `S` 变成 `Ctx`，并且**内置工具拿到的
-是同一个类型**。
+回调用 `ctx.session` 读取快照，通过 `ctx.submit(Op)` 请求改变会话或界面。
 
 ### 3.4 `Ctx` 只在一次调用期间有效
 
@@ -323,7 +301,7 @@ world extension { import host; import current-event; export events; }   // ← �
 interface current-event {
     kind: func() -> string;                // 事件名
     data: func() -> string;                // 线上 JSON（与 Python 绑定同一份）
-    set-data: func(data: string);          // 改写（白名单：tool_call 的 name / arguments）
+    set-data: func(data: string);          // 改写（可写字段见 docs/events.md）
 }
 
 // events（export）：组件实现的
@@ -341,16 +319,14 @@ on-key: func(key: key) -> bool;
   实例化后按 `subscribe()` 报的名字挂上总线；实例和订阅凭据一起存进 `SessionState` 的槽
   （同生共死）。**没有 `session_id` 路由表**：会话级实例自己就带着本会话的 `Ctx`。
 - **订阅名单由 guest 自报（`subscribe()`）**：宿主初始化时问一次，**只挂它报过的名字** ——
-  名单外的名字一个字节都不会跨进 wasm（`content_delta` / `reasoning_delta` 两个增量尤其贵）；
-  名字先过 `event::wanted_names`（剔掉词表外的 + 一条告警、去重、保序）。
-  ⚠ **想否决/改写 `tool_call` 就必须报它**（否决与观察是同一个回调）。
+  精确路径、`tool/*` 和 `*` 交给 `Topic` 校验并去重。无效路径会产生警告。
 - **一套词汇覆盖全部事件**：`current-event::kind` + `data`（JSON）+ `set-data`。加新事件、
   给事件加字段都**不用再改 WIT** —— 这是当初选它而不要「每个事件一个 variant/verdict」的理由。
 - **改写 = 看起来就在那里改**（不是返回值）：
 
   ```rust
   fn on_event() -> Option<String> {
-      if current_event::kind() != "tool_call" { return None }
+      if current_event::kind() != "tool/requested" { return None }
       let mut v: serde_json::Value = serde_json::from_str(&current_event::data()).ok()?;
       if v["arguments"]["command"] == "rm -rf /" {
           v["arguments"]["command"] = "ls".into();
@@ -360,13 +336,9 @@ on-key: func(key: key) -> bool;
   }
   ```
 
-  宿主侧走 `event::apply_rewrite` 的**白名单**：目前只放 `tool_call` 的 `name` / `arguments`
-  （换工具、改参数）；`id`、`message.role`、`turn_done` 等一律只读。改写会打一条 `notice::debug`
-  （「谁把什么改成了什么」，`PIE_LOG` 开了才看得到）。
-- **可否决（只 `tool_call`）**：`on-event` 回 `some(理由)` → `aturn` 落成 `[策略拒绝] 理由`（那次调用
-  不执行，历史仍合法）。**fail-open**：guest trap / 报错 → 放行 + 一条告警（拦不住不能把回合卡死）。
-- **`ui.notify(level, msg)`**：进宿主日志通道 → TUI 的消息流 Notice / CLI 的 stderr。
-  （`ui.status` / `progress` / `push-tab-content` 还要改 TUI，见 §6，未做。）
+  可写字段和拒绝语义与 Rust、Python 相同，见[事件与操作](events.md)。
+  回调返回拒绝理由时丢弃该次改动。guest trap 会产生警告并放行。
+- `host.notify` 通过会话 UI 投递，缺少 UI 时回退到日志。
 
 ⚠ **`events` 接口两次破坏性变更（都在 2026-12-13）**：先加 `subscribe` / `on-event`，再把
 `on-tool-call` 换成「一套 `event-*` + `on-event`」。WIT 是静态契约，旧扩展会**实例化失败**，
@@ -374,7 +346,7 @@ on-key: func(key: key) -> bool;
 
 ⚠ **`Store::new` 之后 deadline 是 0**：心跳每加一次 epoch 就超，于是**实例化当场 trap
 「interrupt」**（第一次写扩展时撞的）。所以每次进 guest 之前都要重装 —— `wasm.rs::arm()`。
-扩展的单次回调上限比工具短（10s vs 120s）：它挂在 `tool_call` 的关键路径上。
+扩展的单次回调上限比工具短（10s vs 120s）：它挂在 `tool/requested` 的关键路径上。
 
 #### 5.0.1 冒烟测试（已验证端到端）
 
@@ -701,7 +673,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 | 用例 | 验什么 facet |
 | --- | --- |
 | `examples/computer_use.py` | **tool**：复杂 schema、结构化参数、附件 |
-| 一个策略拦截扩展（`tool_call` 里 `deny`） | **events**：可否决 + `Ctx` 动作通道 |
+| 一个策略拦截扩展（`tool/requested` 里 `deny`） | **events**：可否决 + `Ctx` 动作通道 |
 | repl 的画布（把内容源抽象出来，不改 repl） | **ui / tab_panel**：推内容 + App 渲染 |
 
 ---

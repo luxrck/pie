@@ -42,9 +42,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use pie_core::cancel::{CANCEL_TEXT, Cancel};
 use pie_core::commands::{expand_tilde, split_knobs};
 use pie_core::config::FollowUpMode;
-use pie_core::event::Subscription;
+use pie_core::event::{Fact, Subscription, Topic};
 use pie_core::llm::{LlmError, Message};
-use pie_core::session::{FollowUp, PendingInput, Session, TurnEvent};
+use pie_core::session::{FollowUp, PendingInput, Session};
 
 use super::clipboard;
 use super::commands;
@@ -59,7 +59,7 @@ use super::theme::{Palette, Status};
 
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
-    Turn(TurnEvent),
+    Domain(Fact),
     TurnDone(Result<String, LlmError>, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
@@ -173,7 +173,6 @@ pub struct App {
     session: Arc<Mutex<Session>>,
     /// 会话事件的订阅凭据：**必须留着** —— 一 drop 就自动退订，UI 就再也收不到回合事件。
     _session_events: Subscription,
-    _input_errors: Subscription,
     follow_up: FollowUp,
     follow_mode: FollowUpMode,
     /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Session::cancel_handle`，构造时留一份）。
@@ -201,12 +200,13 @@ pub struct App {
     retry_key: Option<String>,
     /// 思考起点（首个 reasoning 增量时记）
     thought_started: Option<Instant>,
-    /// 这一步的思考正文（`Message` 事件先到、思考行 `settle_thought` 后建时先存这儿）。
+    /// 这一步的思考正文（`message/completed` 事件先到、思考行 `settle_thought` 后建时先存这儿）。
     ///
-    /// 工具调用步骤里 `Message` **早于** `ToolCall`（`session::step` 先 `push_message`，
-    /// 再 `run_tool_batch` 发 `ToolCall`）→ 那时思考行还没建，直接挂正文会挂到*上一步*那条
+    /// 工具调用步骤里 `message/completed` **早于** `tool/requested`（`session::step` 先 `push_message`，
+    /// 再 `run_tool_batch` 发 `tool/requested`）→ 那时思考行还没建，直接挂正文会挂到*上一步*那条
     /// 空行上（表现为思考正文整体错位一格）。所以先存着，`settle_thought` 建行时直接带上。
     thought_text: Option<String>,
+    streamed_message: Option<String>,
     /// 上一帧的正文**文本区**（鼠标坐标 → 显示行/列；**不含**右缘那列滚动条）
     body: Rect,
     /// 上一帧的滚动条那一列（`body` 右边相邻的 1 格；宽度为 0 = 没留）。
@@ -372,29 +372,35 @@ impl App {
         let (tx, rx) = unbounded_channel();
         // 把会话事件接进 UI 主循环：监听者只往 channel 一丢（不阻塞回合）。
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
-        let session_events = session.on("*", {
-            let tx = tx.clone();
-            move |event: &mut pie_core::event::Event| {
-                // **只转发回合事件**：会话生命周期（`TurnStart` / `Compacted` / `Cleared`）TUI 没有
-                // 消费者 —— 状态栏与消息流都靠 `TurnDone` + `Snapshot` 那条路。
-                // （以前这里还投一个 `UiEvent::Session`，收端只写了 `{}`，纯属空跑一趟。）
-                if let pie_core::event::Event::Turn(t) = &*event {
-                    let _ = tx.send(UiEvent::Turn(t.clone()));
-                }
-                Ok(())
-            }
-        });
-        // 取消句柄也先留一份（同理：回合期间拿不到 `&Session`）
-        let input_errors = session
-            .observe("input/removed", {
+        let session_events = session
+            .bus_handle()
+            .sink("*", {
                 let tx = tx.clone();
-                move |fact| {
-                    if let Some(error) = fact.data["error"].as_str() {
-                        let _ = tx.send(UiEvent::Notice(format!("后续消息未发送：{error}")));
+                move |event| {
+                    if event.data["origin"] == "manual" {
+                        return;
+                    }
+                    match event.topic {
+                        Topic::InputRemoved => {
+                            if let Some(error) = event.data["error"].as_str() {
+                                let _ =
+                                    tx.send(UiEvent::Notice(format!("后续消息未发送：{error}")));
+                            }
+                        }
+                        Topic::MessageDelta
+                        | Topic::ReasoningDelta
+                        | Topic::MessageCompleted
+                        | Topic::ToolRequested
+                        | Topic::ToolStarted
+                        | Topic::ToolDelta
+                        | Topic::ToolCompleted => {
+                            let _ = tx.send(UiEvent::Domain(event.clone()));
+                        }
+                        _ => {}
                     }
                 }
             })
-            .expect("input/removed");
+            .expect("public events");
         let cancel = session.cancel_handle();
         let lean = session.config.tui.lean;
         let live_output = session.config.tui.live_output;
@@ -426,7 +432,6 @@ impl App {
         // 两边口径不一致时，补全列出来的文件 `read` 会去另一个目录找。
         let index_root = session.effective_cwd();
         let app = Self {
-            _input_errors: input_errors,
             follow_up: session.follow_up.clone(),
             follow_mode: session.config.follow_up,
             session: Arc::new(Mutex::new(session)),
@@ -445,6 +450,7 @@ impl App {
             retry_key: None,
             thought_started: None,
             thought_text: None,
+            streamed_message: None,
             body: Rect::default(),
             bar: Rect::default(),
             width: 80,
@@ -1051,50 +1057,84 @@ impl App {
             UiEvent::RetryDone { key } => self.clear_retry(&key),
             UiEvent::ToolStream { key, chunk } => self.append_tool_stream(&key, &chunk),
             // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
-            UiEvent::Turn(turn) => self.on_turn_step(turn),
+            UiEvent::Domain(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
             UiEvent::TurnDone(result, snapshot) => self.on_turn_done(result, snapshot),
             UiEvent::Tasks(scan) => self.on_task_scan(scan),
         }
     }
 
-    /// 模型这一侧的单步事件：思考 / 正文增量、工具调用与结果。
-    ///
-    /// 「模型有响应了 = 重试成功」在每一步都得先结算（`settle_retry`），正文与工具调用
-    /// 还要顺带把思考行结算掉 —— 所以这两个收尾都在各自的分支里做，不在外层统一做
-    /// （`ToolResult` 就不该重开思考行）。
-    fn on_turn_step(&mut self, step: TurnEvent) {
-        match step {
-            // 会话生命周期事件：TUI 暂不消费（回合结束仍走自己的 `TurnDone`）
-            TurnEvent::ReasoningDelta { .. } => self.on_reasoning_delta(),
-            TurnEvent::ContentDelta { text } => self.on_content_delta(&text),
-            TurnEvent::Answer { text } => self.on_answer(&text),
-            TurnEvent::ToolCall {
-                id,
-                name,
-                arguments,
-            } => self.on_tool_call(id, name, arguments),
-            TurnEvent::ToolResult {
-                id,
-                name,
-                text,
-                status,
-                ..
-            } => self.on_tool_result(&id, &name, &text, status),
-            // 完整消息：正文 / 工具调用都是**增量拼**出来的（`ContentDelta` / `ToolCall`），
-            // 不再拿它重画 —— 否则同一段会显示两遍。**只借它把思考正文挂上去**：
-            // `reasoning_content` 只在这条消息上一次到齐（流式期的 delta 我们故意不用）。
-            TurnEvent::Message { message }
-                if message.role == "user" && message.follow_up.is_some() =>
-            {
-                self.transcript
-                    .cells
-                    .push(Cell::User(message.content_text()));
-                self.activity = Activity::Waiting {
-                    since: Instant::now(),
-                };
+    /// 只显示扩展处理完的公开事件。流式正文和完成消息按 message_id 去重。
+    fn on_turn_step(&mut self, step: Fact) {
+        let data = &step.data;
+        let field = |key: &str| data[key].as_str().unwrap_or_default();
+        match step.topic {
+            Topic::ReasoningDelta => self.on_reasoning_delta(),
+            Topic::MessageDelta => {
+                let id = field("message_id");
+                if self.streamed_message.as_deref() != Some(id) {
+                    self.streamed_message = Some(id.to_owned());
+                }
+                self.on_content_delta(field("delta"));
             }
-            TurnEvent::Message { message } => self.on_message_thought(&message),
+            Topic::MessageCompleted => {
+                let message = &data["message"];
+                let text = message["text"].as_str().unwrap_or_default();
+                if message["role"] == "user" && !message["follow_up"].is_null() {
+                    self.transcript.cells.push(Cell::User(text.to_owned()));
+                    self.activity = Activity::Waiting {
+                        since: Instant::now(),
+                    };
+                }
+                let streamed = self.streamed_message.as_deref() == Some(field("message_id"));
+                if streamed {
+                    self.streamed_message = None;
+                }
+                if message["role"] == "assistant" {
+                    if let Some(thought) = message["reasoning"].as_str() {
+                        self.on_message_thought(thought);
+                    }
+                    if !streamed
+                        && !text.is_empty()
+                        && text != pie_core::cancel::CANCEL_TEXT
+                        && !text.starts_with(pie_core::session::ERROR_TURN_PREFIX)
+                    {
+                        self.on_answer(text);
+                    }
+                }
+            }
+            Topic::ToolRequested => self.on_tool_call(
+                field("call_id").into(),
+                field("name").into(),
+                field("arguments").into(),
+            ),
+            Topic::ToolStarted => {
+                // 请求时就占位（被拒绝的调用也有结果），执行时以实际参数更新同一行。
+                let id = field("call_id");
+                let args = data["arguments"].to_string();
+                let row = self.transcript.cells.iter_mut().rev().find(|cell| {
+                    matches!(cell, Cell::Tool { id: key, status: Status::Running, .. } if key == id)
+                });
+                if let Some(Cell::Tool { name, summary, .. }) = row {
+                    *name = field("name").to_owned();
+                    *summary = pane::tool_summary(&args);
+                } else {
+                    self.on_tool_call(id.into(), field("name").into(), args);
+                }
+            }
+            Topic::ToolDelta => self.append_tool_stream(field("call_id"), field("delta")),
+            Topic::ToolCompleted => self.on_tool_result(
+                field("call_id"),
+                field("name"),
+                field("text"),
+                match field("status") {
+                    "success" => Status::Ok,
+                    "cancelled" => Status::Cancelled,
+                    "timeout" => Status::Timeout,
+                    _ => Status::Fail,
+                },
+            ),
+            _ => {}
         }
     }
 
@@ -1147,14 +1187,7 @@ impl App {
     ///
     /// 按 **call id** 配回调用那一行（同名并行时只靠它）；id 对不上（`!cmd` / 老会话）
     /// 才退回按名字配。
-    fn on_tool_result(
-        &mut self,
-        id: &str,
-        name: &str,
-        text: &str,
-        status: pie_core::tools::Status,
-    ) {
-        let status = pane::tool_status_flagged(status);
+    fn on_tool_result(&mut self, id: &str, name: &str, text: &str, status: Status) {
         Cell::finish_tool(&mut self.transcript.cells, id, name, status, text);
         // 还有别的工具在跑 → 仍是 `Tool`（并行批里第一个回来时）；都跑完了 → 回到 `Waiting`
         // （等模型下一步响应）。不能一律设成 `Tool`：模型慢的时候状态栏会一直挂着
@@ -1216,10 +1249,9 @@ impl App {
         self.index_stale = true;
         match result {
             Ok(text) if text == pie_core::cancel::CANCEL_TEXT => self.on_turn_cancelled(),
-            Ok(text) => {
+            Ok(_) => {
                 // 回合跑完了 = 端点正常
                 self.health = status::ApiHealth::Ok;
-                self.on_turn_text(&text)
             }
             Err(e) => self.on_turn_failed(&e),
         }
@@ -1247,21 +1279,6 @@ impl App {
         Cell::cancel_running(&mut self.transcript.cells);
         // 取消成功：历史里已经有一条终止消息（在 session 里写的），这里只提示一下
         self.push_notice("已停止");
-    }
-
-    /// 回合正常结束：非流式时正文是由 `Answer` 事件推的，这里只防 “既没流式也没 Answer” 的极端情况。
-    fn on_turn_text(&mut self, text: &str) {
-        if !text.is_empty()
-            && !self
-                .transcript
-                .cells
-                .iter()
-                .rev()
-                .take(3)
-                .any(|c| matches!(c, Cell::Assistant { text: t, .. } if !t.is_empty()))
-        {
-            Cell::push_assistant_text(&mut self.transcript.cells, text);
-        }
     }
 
     /// 回合失败：错误进消息流，并把「空输入回车 = 重试」置上。
@@ -1321,14 +1338,14 @@ impl App {
 
     /// 思考结算：首个正文/工具/回合结束时把耗时留成一行（太短的不留）。
     ///
-    /// 正文不在这里：它随 `Message` 事件一次到齐（[`Self::on_message_thought`] 挂上去）。
+    /// 正文不在这里：它随 `message/completed` 事件一次到齐（[`Self::on_message_thought`] 挂上去）。
     /// 为什么不在流式期攼：用户明确不要“实时看思考正文”，而攼着不画只是白花内存。
     fn settle_thought(&mut self) {
         let Some(start) = self.thought_started.take() else {
             return;
         };
         let elapsed = Instant::now().saturating_duration_since(start);
-        // 正文可能已经在 `Message` 里先到了（`on_message_thought` 存进 `thought_text`）：
+        // 正文可能已经在 `message/completed` 里先到了（`on_message_thought` 存进 `thought_text`）：
         // 建行时直接带上；太短的思考不留行，正文一并丢掉。
         let text = self.thought_text.take();
         if elapsed >= THOUGHT_TRACE_MIN {
@@ -1343,17 +1360,11 @@ impl App {
     /// 把这条 assistant 的思考正文挂到最近一条思考行上（**不重画正文**）。
     ///
     /// 没返回思考内容的 provider（OpenAI o 系列）→ `reasoning_content` 是 `None`，什么都不做。
-    fn on_message_thought(&mut self, message: &pie_core::llm::Message) {
-        if message.role != "assistant" {
-            return;
-        }
-        let Some(text) = message.reasoning_content.as_deref() else {
-            return;
-        };
+    fn on_message_thought(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
-        // 思考行还没结算（工具调用步骤：`Message` 先于 `ToolCall` 到）→ 先存着，
+        // 思考行还没结算（工具调用步骤：`message/completed` 先于 `tool/requested` 到）→ 先存着，
         // 由 `settle_thought` 建行时带上；此时若去挂，只能挂到上一步那条空行上。
         if self.thought_started.is_some() {
             self.thought_text = Some(text.to_string());
@@ -2802,6 +2813,7 @@ impl App {
                     }
                 }
             },
+            Msg::Notify { text } => self.toast(text, true),
             Msg::Status { key, text } => match text {
                 None => {
                     self.status_extra.remove(&key);
@@ -4037,6 +4049,65 @@ fn scan_tasks(
 
 #[cfg(test)]
 mod tests {
+    fn fact(topic: Topic, data: serde_json::Value) -> Fact {
+        Fact { topic, data }
+    }
+
+    #[test]
+    fn completed_messages_only_supply_missing_text() {
+        let mut app = test_app();
+        app.on_turn_step(fact(
+            Topic::MessageDelta,
+            serde_json::json!({"message_id":"a","delta":"abc"}),
+        ));
+        for (id, text) in [("a", "abc"), ("b", "xyz")] {
+            app.on_turn_step(fact(
+                Topic::MessageCompleted,
+                serde_json::json!({"message_id":id,"message":{"role":"assistant","text":text}}),
+            ));
+        }
+        let text: String = app
+            .transcript
+            .cells
+            .iter()
+            .filter_map(|c| match c {
+                Cell::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "abcxyz");
+    }
+
+    #[test]
+    fn tool_started_updates_the_requested_row_and_denials_need_no_start() {
+        let mut app = test_app();
+        for id in ["a", "b"] {
+            app.on_turn_step(fact(
+                Topic::ToolRequested,
+                serde_json::json!({"call_id":id,"name":"bash","arguments":r#"{"command":"date"}"#}),
+            ));
+        }
+        app.on_turn_step(fact(
+            Topic::ToolStarted,
+            serde_json::json!({"call_id":"a","name":"bash","arguments":{"command":"pwd"}}),
+        ));
+        app.on_turn_step(fact(
+            Topic::ToolCompleted,
+            serde_json::json!({"call_id":"b","name":"bash","text":"blocked","status":"denied"}),
+        ));
+        let rows = app
+            .transcript
+            .cells
+            .iter()
+            .filter_map(|c| match c {
+                Cell::Tool {
+                    summary, status, ..
+                } => Some((summary.as_str(), *status)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [("pwd", Status::Running), ("date", Status::Fail)]);
+    }
     use super::*;
     use pie_core::config::Config;
     use pie_core::frontend::LockExt;
@@ -5301,9 +5372,10 @@ mod tests {
         assert!(flat.contains("模型列表请求失败"), "别人的块不动：{flat}");
 
         // 模型开始出字 = 重试成功 → 所有临时进度块都撤掉
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ContentDelta {
-            text: "好了".into(),
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::MessageDelta,
+            serde_json::json!({"delta":"好了"}),
+        )));
         let flat = squash(&app.render_to_string(80, 24));
         assert!(!flat.contains('⟳'), "恢复后不留重试块：{flat}");
         assert!(flat.contains("好了"), "正文照常：{flat}");
@@ -5424,46 +5496,42 @@ mod tests {
         );
     }
 
-    /// **流式输出**（`UiEvent::ToolStream`）：追加到那条**正在跑**的工具行正文里，
+    /// **流式输出**（`tool/delta`）：追加到那条**正在跑**的工具行正文里，
     /// 工具结算时被完整结果替换；没有在跑的行（晚到的尾巴）则静默丢弃。
     #[test]
     fn tool_stream_appends_to_the_running_row() {
         let mut app = test_app();
         app.lean = false; // 简洁模式会隐藏**成功**工具行的正文，这条用例要看正文
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-            id: "c1".into(),
-            name: "exec".into(),
-            arguments: "{}".into(),
-        }));
-        app.on_turn_event(UiEvent::ToolStream {
-            key: "exec".into(),
-            chunk: "tick 0\n".into(),
-        });
-        app.on_turn_event(UiEvent::ToolStream {
-            key: "exec".into(),
-            chunk: "tick 1\n".into(),
-        });
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolRequested,
+            serde_json::json!({"call_id":"c1","name":"exec","arguments":"{}"}),
+        )));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolDelta,
+            serde_json::json!({"call_id":"c1","delta":"tick 0\n"}),
+        )));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolDelta,
+            serde_json::json!({"call_id":"c1","delta":"tick 1\n"}),
+        )));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(flat.contains("tick0"), "跑到一半的输出该看见：{flat}");
         assert!(flat.contains("tick1"), "{flat}");
 
         // 结算：完整结果替换流式那一段（不是叠加）
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-            id: "c1".into(),
-            name: "exec".into(),
-            text: "最终结果".into(),
-            arguments: "{}".into(),
-            status: pie_core::tools::Status::Success,
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolCompleted,
+            serde_json::json!({"call_id":"c1","name":"exec","text":"最终结果","status":"success"}),
+        )));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(flat.contains("最终结果"), "{flat}");
         assert!(!flat.contains("tick0"), "流式那一段该被替换：{flat}");
 
         // 没有在跑的行 → 丢弃，不 panic
-        app.on_turn_event(UiEvent::ToolStream {
-            key: "exec".into(),
-            chunk: "late".into(),
-        });
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolDelta,
+            serde_json::json!({"call_id":"c1","delta":"late"}),
+        )));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(!flat.contains("late"), "晚到的尾巴该丢掉：{flat}");
     }
@@ -5477,11 +5545,7 @@ mod tests {
         let mut app = test_app();
         app.lean = false; // 成功的正文要看得见，才能断言“配上没”
         for id in ["c1", "c2"] {
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-                id: id.into(),
-                name: "bash".into(),
-                arguments: r#"{"command":"sleep 1"}"#.into(),
-            }));
+            app.on_turn_event(UiEvent::Domain(fact(Topic::ToolRequested,serde_json::json!({"call_id":id,"name":"bash","arguments":r#"{"command":"sleep 1"}"#}))));
         }
         // 先推后一条的流，再推前一条：按 id 配的话，位置不会按到达顺序错乱
         app.on_turn_event(UiEvent::ToolStream {
@@ -5503,13 +5567,7 @@ mod tests {
         );
 
         // 结果也只落到 c1 那一行
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-            id: "c1".into(),
-            name: "bash".into(),
-            text: "第一条跑完了".into(),
-            arguments: "{}".into(),
-            status: pie_core::tools::Status::Success,
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(Topic::ToolCompleted,serde_json::json!({"call_id":"c1","name":"bash","text":"第一条跑完了","status":"success"}))));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(flat.contains("第一条跑完了"), "{flat}");
         assert!(flat.contains("我是第二条"), "第二条还在跑：{flat}");
@@ -5522,7 +5580,7 @@ mod tests {
 
     /// 思考行结算后可以**点开看正文**。
     ///
-    /// 正文来自 `Message.reasoning_content`（随 `Message` 事件一次到齐）—— 流式期**不画**，
+    /// 正文来自 `message.reasoning`（随 `message/completed` 事件一次到齐）—— 流式期**不画**，
     /// 只在结算完的那行后面展开（用户要的就是这个：不实时，但回头能看）。
     #[test]
     fn clicking_a_thought_row_shows_its_text() {
@@ -5533,15 +5591,13 @@ mod tests {
             text: None,
             expanded: None,
         });
-        app.on_turn_event(UiEvent::Turn(TurnEvent::Message {
-            message: pie_core::llm::Message {
+        app.on_turn_event(UiEvent::Domain(fact(Topic::MessageCompleted,serde_json::json!({"message": pie_core::session::visible_message(&pie_core::llm::Message {
                 role: "assistant".into(),
                 content: Some(pie_core::llm::Content::Text("答复".into())),
                 reasoning_content: Some("先看 A，再看 B。".into()),
                 thought_ms: Some(2300),
                 ..Default::default()
-            },
-        }));
+            })}))));
         let flat = squash(&app.render_to_string(60, 20));
         assert!(flat.contains("Thoughtfor2.3s"), "{flat}");
         assert!(!flat.contains("先看A"), "折叠时不画正文：{flat}");
@@ -5560,37 +5616,29 @@ mod tests {
         assert!(!flat.contains("先看A"), "再点该收起：{flat}");
     }
 
-    /// 工具调用步骤里 `Message` **早于** `ToolCall` 到：思考正文必须落到本步那条行上，
+    /// 工具调用步骤里 `message/completed` **早于** `tool/requested` 到：思考正文必须落到本步那条行上，
     /// 不能错位到上一步（否则每条思考行显示的都是下一步的正文）。
     #[test]
     fn thought_text_lands_on_its_own_step_not_the_previous_one() {
         let mut app = test_app();
         let step = |app: &mut App, i: usize, rc: &str| {
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ReasoningDelta {
-                text: "…".into(),
-            }));
+            app.on_turn_event(UiEvent::Domain(fact(
+                Topic::ReasoningDelta,
+                serde_json::json!({"delta":"…"}),
+            )));
             // 伪造思考已持续一会儿（真实路径靠跑够 300ms）
             app.thought_started = Some(Instant::now() - Duration::from_millis(1500));
-            // `session::step` 的顺序：先 `Message`（带 reasoning_content），后 `ToolCall`
-            app.on_turn_event(UiEvent::Turn(TurnEvent::Message {
-                message: pie_core::llm::Message {
+            // `session::step` 的顺序：先 `message/completed`（带 reasoning_content），后 `tool/requested`
+            app.on_turn_event(UiEvent::Domain(fact(Topic::MessageCompleted,serde_json::json!({"message": pie_core::session::visible_message(&pie_core::llm::Message {
                     role: "assistant".into(),
                     reasoning_content: Some(rc.into()),
                     ..Default::default()
-                },
-            }));
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-                id: format!("c{i}"),
-                name: "bash".into(),
-                arguments: "{}".into(),
-            }));
-            app.on_turn_event(UiEvent::Turn(TurnEvent::ToolResult {
-                id: format!("c{i}"),
-                name: "bash".into(),
-                text: "ok".into(),
-                arguments: "{}".into(),
-                status: pie_core::tools::Status::Success,
-            }));
+                })}))));
+            app.on_turn_event(UiEvent::Domain(fact(
+                Topic::ToolRequested,
+                serde_json::json!({"call_id":format!("c{i}"),"name":"bash","arguments":"{}"}),
+            )));
+            app.on_turn_event(UiEvent::Domain(fact(Topic::ToolCompleted,serde_json::json!({"call_id":format!("c{i}"),"name":"bash","text":"ok","status":"success"}))));
         };
         step(&mut app, 0, "第一步的思考");
         step(&mut app, 1, "第二步的思考");
@@ -5833,11 +5881,10 @@ mod tests {
         config.tui.live_output = true;
         let (mut app, _rx) = app_with_rx_for(config);
         assert!(app.live_output, "从配置读进来");
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            arguments: r#"{"command":"date"}"#.into(),
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::ToolRequested,
+            serde_json::json!({"call_id":"c1","name":"bash","arguments":r#"{"command":"date"}"#}),
+        )));
         app.on_turn_event(UiEvent::ToolStream {
             key: "c1".into(),
             chunk: "tick-0\n".into(),
@@ -5890,11 +5937,7 @@ mod tests {
     #[test]
     fn clicking_a_live_tool_row_shows_the_stream_then_hides_it() {
         let mut app = test_app();
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ToolCall {
-            id: "c1".into(),
-            name: "bash".into(),
-            arguments: r#"{"command":"while true; do date; sleep 4; done"}"#.into(),
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(Topic::ToolRequested,serde_json::json!({"call_id":"c1","name":"bash","arguments":r#"{"command":"while true; do date; sleep 4; done"}"#}))));
         for i in 0..40 {
             app.on_turn_event(UiEvent::ToolStream {
                 key: "c1".into(),
@@ -6667,14 +6710,16 @@ mod tests {
         app.activity = Activity::Thinking {
             since: Instant::now(),
         };
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ContentDelta {
-            text: "第一".into(),
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::MessageDelta,
+            serde_json::json!({"delta":"第一"}),
+        )));
         let started = since_of(&app).expect("第一个增量开表");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        app.on_turn_event(UiEvent::Turn(TurnEvent::ContentDelta {
-            text: "第二".into(),
-        }));
+        app.on_turn_event(UiEvent::Domain(fact(
+            Topic::MessageDelta,
+            serde_json::json!({"delta":"第二"}),
+        )));
         assert_eq!(since_of(&app), Some(started), "第二个增量不能把起点往后挪");
     }
 
@@ -6807,7 +6852,7 @@ mod tests {
     fn tool_lines_and_notices_are_compact_by_default() {
         let mut app = test_app();
         // 300 行 ≈ 2700 字（**超过 500**）：展示层自己截，不依赖 Session 上游截断
-        // （`tool_result` 事件的 text 现在是原样的，见 `Session::tool_call`）
+        // （`tool/completed` 事件的 text 现在是原样的，见 `Session::tool_call`）
         let long_body: String = (1..=300).map(|i| format!("line {i}\n")).collect();
         assert!(long_body.len() > 500);
         app.transcript.cells.push(Cell::Tool {
@@ -8214,7 +8259,8 @@ mod tests {
             .session
             .try_lock()
             .unwrap()
-            .observe("turn/started", move |_| {
+            .bus_handle()
+            .sink("turn/started", move |_| {
                 ready.send(()).unwrap();
                 gate.lock()
                     .unwrap()
@@ -8472,20 +8518,15 @@ mod tests {
     fn queued_turn_events_all_land_in_one_pass() {
         let (mut app, mut rx) = app_with_rx();
         for ev in [
-            TurnEvent::ReasoningDelta { text: "…".into() },
-            TurnEvent::ContentDelta {
-                text: "正在".into(),
-            },
-            TurnEvent::ContentDelta {
-                text: "改文件".into(),
-            },
-            TurnEvent::ToolCall {
-                id: "c1".into(),
-                name: "edit".into(),
-                arguments: r#"{"path":"a.rs"}"#.into(),
-            },
+            fact(Topic::ReasoningDelta, serde_json::json!({"delta":"…"})),
+            fact(Topic::MessageDelta, serde_json::json!({"delta":"正在"})),
+            fact(Topic::MessageDelta, serde_json::json!({"delta":"改文件"})),
+            fact(
+                Topic::ToolRequested,
+                serde_json::json!({"call_id":"c1","name":"edit","arguments":r#"{"path":"a.rs"}"#}),
+            ),
         ] {
-            app.tx.send(UiEvent::Turn(ev)).expect("send");
+            app.tx.send(UiEvent::Domain(ev)).expect("send");
         }
         assert_eq!(app.drain_turn_events(&mut rx), 4, "四个事件一轮吃完");
         assert!(rx.try_recv().is_err(), "队列被吃空");
@@ -8519,11 +8560,7 @@ mod tests {
         let (mut app, mut rx) = app_with_rx();
         for id in ["c1", "c2"] {
             app.tx
-                .send(UiEvent::Turn(TurnEvent::ToolCall {
-                    id: id.into(),
-                    name: "bash".into(),
-                    arguments: r#"{"command":"echo hi"}"#.into(),
-                }))
+                .send(UiEvent::Domain(fact(Topic::ToolRequested,serde_json::json!({"call_id":id,"name":"bash","arguments":r#"{"command":"echo hi"}"#}))))
                 .expect("send");
         }
         app.drain_turn_events(&mut rx);
@@ -8534,13 +8571,10 @@ mod tests {
 
         // 并行批：第一个回来时另一个还在跑 → 保持 Tool
         app.tx
-            .send(UiEvent::Turn(TurnEvent::ToolResult {
-                id: "c1".into(),
-                name: "bash".into(),
-                text: "hi".into(),
-                arguments: r#"{"command":"echo hi"}"#.into(),
-                status: pie_core::tools::Status::Success,
-            }))
+            .send(UiEvent::Domain(fact(
+                Topic::ToolCompleted,
+                serde_json::json!({"call_id":"c1","name":"bash","text":"hi","status":"success"}),
+            )))
             .expect("send");
         app.drain_turn_events(&mut rx);
         assert!(
@@ -8550,13 +8584,10 @@ mod tests {
 
         // 最后一个回来、没有工具在跑 → 等模型下一步（Waiting），不是 Running tool
         app.tx
-            .send(UiEvent::Turn(TurnEvent::ToolResult {
-                id: "c2".into(),
-                name: "bash".into(),
-                text: "hi".into(),
-                arguments: r#"{"command":"echo hi"}"#.into(),
-                status: pie_core::tools::Status::Success,
-            }))
+            .send(UiEvent::Domain(fact(
+                Topic::ToolCompleted,
+                serde_json::json!({"call_id":"c2","name":"bash","text":"hi","status":"success"}),
+            )))
             .expect("send");
         app.drain_turn_events(&mut rx);
         assert!(

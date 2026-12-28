@@ -10,13 +10,12 @@
 > （2026-10-10）；`Registry::specs()` → **`tool_specs()`**。设计演进那些段（如 §5.5）保留原文，
 > 按上述映射读即可。
 >
-> ⚠ 另外：`Session.on` 现在是 **`on(kind, cb)`**（两参，`kind` = 事件名、`"*"` = 全部）；
-> `Session.aturn` 已不再收 `on_event` / `cancel`（事件走订阅、取消是会话级字段）。
->
-> ⚠ **回调收到的现在是 `pie.Event`（2026-12-13）**，不是 dict：`ev.kind` / `ev.data`（dict 本体）/
-> `ev.set_data(...)`，外加 `ev["..."]` / `get` / `in` / `set(ev)` 读糖（老代码基本不改就能跑）。
-> `ev.data` 改了就生效（白名单：只有 `tool_call` 的 `name` / `arguments`）。下面描述 dict 形状的
-> 那些段落仍然有效 —— 它们现在描述的是 **`ev.data`** 的形状。
+> `session.on("tool/requested", handler)` 的回调签名为 `handler(event: pie.Event, ctx: pie.Ctx)`。
+> `event.data` 是可修改的字典。用 `ctx.submit(method, **params)` 提交操作。工具签名的首个位置参数
+> 可以标注为 `ctx: pie.Ctx`。可写字段和临时上下文见[事件与操作](events.md)。
+> 单轮 `turn(on_event=...)` 和 `events()` 按相同的域事件名返回只读结果。用 `ev["type"]`
+> 识别事件，`message/delta` 的增量在 `ev["delta"]`，`message/completed` 的可见正文在
+> `ev["message"]["text"]`（丢弃的草稿是 `None`）。最终答复由 `turn` 或 `await aturn` 返回。
 >
 > 目标：把 `pie` 的 harness 能力以原生扩展的形式给 Python 程序调用。包名 `pie`（`import pie`）
 > ——它曾与**旧纯 Python 实现**（`python -m pie`，Textual TUI 那套）同名，但那个实现已于 2026-09-23
@@ -59,8 +58,7 @@
 
 - `Message` / `Config` 等核心类型**已经全部 serde**（`Serialize + Deserialize`，字段名与旧 Python 版 `to_dict()` 逐字对齐）
   → 跨语言桥接优先走 JSON/dict，不必写逐字段转换。
-- `Session::aturn(&mut self, input, on_event: &mut (dyn FnMut(TurnEvent) + Send), cancel: &Cancel)` 的形状
-  天然适合「事件推 channel + 主线程分发」的绑定方式（见 §5.3）。
+- Python 绑定在回合期间订阅公开事件，同步接口经 mpsc 把事件转给调用线程，异步接口推送到 asyncio 队列。
 
 ---
 
@@ -119,7 +117,7 @@ tools.register(fetch)                 # 或 tools.register(name="x", schema={...
 
 | 档 | 对象 | 说明 |
 |---|---|---|
-| A 必做 | `Config`、`LlmClient`、`ToolRegistry`、`Session`、`Cancel`、`run()`、`TurnEvent` | 跑 agent 的主链 |
+| A 必做 | `Config`、`LlmClient`、`ToolRegistry`、`Session`、`Cancel`、`run()`、`Event` | 跑 agent 的主链 |
 | B 顺带 | `list_sessions()`、`CompactMode`、`usage`、`compression_history()`、`full_history()`、`Message`（dict） | 与 CLI 子命令同能力 |
 | C 可选 | `upload_file`/`list_files`/`delete_file`、`parse_reserved_tokens`、`build_system_prompt`、常量（`DEFAULT_MODEL` …） | 少数人会用 |
 | ✗ | TUI 全部、`main.rs` 的 clap 结构 | 不进绑定 |
@@ -130,7 +128,7 @@ tools.register(fetch)                 # 或 tools.register(name="x", schema={...
 |---|---|---|
 | `Session` / `Config` / `LlmClient` / `ToolRegistry` / `Cancel` | `#[pyclass]`（有方法、有身份） | 需要持有状态 |
 | `Message` | **dict**（`serde_json` → Python；可选 `pythonize` crate 零样板） | 字段多、含压缩元数据，逐字段 pyclass 维护成本高 |
-| `TurnEvent` | dict（`{"type": "tool_call", "name": …, "arguments": …}`） | 与旧 Python 版 `on_event` 的 dict 形状**一致**，两边代码可移植 |
+| `Fact` | `pie.Event`，例如 `ev["type"] == "tool/started"` | 以字典方式访问公开字段 |
 | `Usage` / `CompactStats` | dict | 同上 |
 | `Config` 的字段 | `to_dict()` / `update(dict)` + 少量 `#[getter]`/`#[setter]`（model / base_url / reasoning_effort / context_window / reserved_tokens / compaction / tools / tui / parallel_tools / memory） | 全字段属性太脆（Rust 结构体会变）；常用项给属性，其余走 dict |
 | 每回合的执行旋钮 | `turn(input, on_event=None, cancel=None, max_steps=None, stream=None, parallel_tools=None, reasoning_effort=None, response_format=None)`（**形参**，不在 Config 里）；异步版 `aturn` 同参（少 `on_event`，事件走 `events()`） | 同旧纯 Python 版 `loop.aturn`；`max_steps=None` = 不限，`stream=None` = 默认流式，`parallel_tools=None` = 跟随 `Config.parallel_tools`，`reasoning_effort=None` = 用配置里的思考深度，`response_format=None` = `text` |
@@ -183,7 +181,7 @@ crates/pie-py     # cdylib：PyO3 绑定
 | 做法 | 问题 |
 |---|---|
 | 在 tokio worker 里 `Python::attach` 直接调 Python 回调 | 需要跨线程 attach；回调若碰 `Session` → **死锁/借用冲突**；回调抛异常要跨 FFI 边界处理 |
-| **（推荐）** Rust 侧把事件推进 `mpsc`（`TurnEvent` 已是 `Clone + Send`），Python 侧在 `aturn` 内**同步 recv 循环**，在持 GIL 的状态下调回调 | 只需一处锁；回调重入可控（见 §5.4）；同一个 channel 天然支持「生成器式」API |
+| **（推荐）** Rust 侧把事件推进 `mpsc`（`Fact` 已是 `Clone + Send`），Python 侧在 `aturn` 内**同步 recv 循环**，在持 GIL 的状态下调回调 | 只需一处锁；回调重入可控（见 §5.4）；同一个 channel 天然支持「生成器式」API |
 
 代价：Rust 侧要 `allow_threads` 包住 recv（否则阻塞 Python 线程的同时还持 GIL → 别的线程全停）。
 即：`py.allow_threads(|| rx.recv())` → 拿到事件 → 回 GIL → 调回调 → 再 `allow_threads`。循环体小、直白。
@@ -287,7 +285,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 | `CompactMode`（enum） | `str`（`"auto" \| "tools" \| "turns"`） | 解析失败抛 `ValueError` |
 | `LlmError` / `ConfigError` | 异常层级：`PieError` → `LlmError`（带 `.status`）/ `ConfigError` / `ToolError` | `status()` / `retryable()` 暴露成属性 |
 | `PathBuf` | `str`（`os.fspath` 兼容） | 读写都走 `os.PathLike` |
-| `Message` / `Usage` / `TurnEvent` | `dict` | 字段名保持 JSONL 原名（`tool_call_id` 而非 `toolCallId`） |
+| `Message` / `Usage` | `dict` | 字段名保持 JSONL 原名（`tool_call_id` 而非 `toolCallId`） |
 | `Config.api_key` | ⚠️ `repr` 打码；默认值是**空串**（不内置 key，靠 `OPENAI_API_KEY` 兜底） | 文档与 `Config.load()` 都要提示 |
 
 ### 5.7 路径与共享资产
@@ -327,7 +325,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 |---|---|
 | Rust 单测 | 现有的 118 项保持不变（`cargo test`）——M0 的验收就是「一个不挂」 |
 | 绑定单测（不联网） | `pie` 侧 `Config.base_url` 指向**本地假 SSE 服务器**：pytest 里用 `http.server` 回放固定 chunk（tool_calls → 文本 → `[DONE]`）→ 端到端跑 aturn |
-| 工具/事件桥接 | 断言 `TurnEvent` 序列、Python 自定义工具被调用、异常 → `ToolError` 文本 |
+| 工具/事件桥接 | 断言 `Event` 序列、Python 自定义工具被调用、异常 → `ToolError` 文本 |
 | 契约测试 | 与旧纯 Python `pie` 包对拍：同一台假服务器、同一任务 → 相同工具调用与文件布局（**该包已于 2026-09-23 删除，此路不再可行**；工具 schema 逐字对拍那条先例也随 `fixtures/` 移除） |
 | 共享资产 | 「Rust 写会话 → Python 读」/「Python 写 → Rust 读」双向（已有 session 契约测试，扩到绑定） |
 | GIL 行为 | 起两条 Python 线程：一条跑 `aturn`（慢假服务器），另一条 `time.sleep` 计数 → 验证没被冻住 |
@@ -491,7 +489,7 @@ answer = await task
      （`asyncio.Queue` 不是线程安全的）；回合结束时推一个 `None` → 胶水换成哨兵 → `async for` 自然结束。
      用户代码**仍然不在 tokio 线程上跑**。
   2. **取消**：对正在执行的 `Session.aturn` 调用 `task.cancel()` 后，等待该任务会收到
-     `CancelledError`。此时 Rust 已完成工具消息配对、历史写入和 `turn_done` 事件派发，
+     `CancelledError`。此时 Rust 已完成工具消息配对、历史写入和 `turn/completed` 事件派发，
      可以立即复用会话。同步工具如果仍在阻塞，取消也要等待它返回。
   3. **loop / runtime 生命周期**：runtime 是进程级的，不随 loop 生死；**一个进程一个 loop 最稳**
      （写进模块 docstring）。
@@ -547,8 +545,7 @@ answer = await task
   字段列表只有那一份，绑定侧不再抄一遍。`update` 的语义是「当前值 → 打补丁 → 再 deserialize 一遍」
   → 归一/校验与读配置文件同一条路；**未知键直接报错**（打错字不会静默失效）；运行时字段
   （`config_file` / `system_prompt` / …）原样保留。
-- **类型存根** `python/pie/_pie_rs.pyi`：dict 形状写成 `TypedDict`（`TurnEvent` 是判别联合 →
-  `ev["type"] == "tool_call"` 能窄化出 `arguments`）。三条对拍用例防漂移：`__all__` ⊆ 存根、
+- **类型存根** `python/pie/_pie_rs.pyi`：dict 形状写成 `TypedDict`（例如 `ToolStarted` 包含实际执行的 `arguments`）。三条对拍用例防漂移：`__all__` ⊆ 存根、
   类上的公开属性双向对拍、事件 dict 的键 ⊆ 对应 TypedDict。
   - ⚠ `__init__.py` 里再导出**类型名**要用 `if TYPE_CHECKING:` + **`X as X`** 写法：
     `--strict` 下 mypy 不认隐式再导出（普通 `from … import X` 在外面会「未定义」）；

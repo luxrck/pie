@@ -116,7 +116,12 @@ def _wants_proxy(fn) -> bool:
     )
 
 
-def _validate_handler(name: str, handler: Any) -> None:
+def _is_ctx(annotation: Any) -> bool:
+    from ._pie_rs import Ctx
+    return annotation is Ctx or annotation in ("Ctx", "pie.Ctx")
+
+
+def _validate_handler(name: str, handler: Any) -> bool:
     """绑定按关键字调用，装饰器和直接注册共用这套检查。"""
     if not callable(handler):
         raise TypeError(f"工具 {name!r} 的 handler 必须可调用")
@@ -128,10 +133,18 @@ def _validate_handler(name: str, handler: Any) -> None:
     try:
         sig = inspect.signature(handler)
     except (TypeError, ValueError):
-        return  # 部分内建函数没有可检查的签名
-    for arg in sig.parameters.values():
+        return False  # 部分内建函数没有可检查的签名
+    hints = _handler_hints(handler)
+    inject = False
+    for index, arg in enumerate(sig.parameters.values()):
+        if _is_ctx(hints.get(arg.name, arg.annotation)):
+            if index or arg.kind not in (arg.POSITIONAL_ONLY, arg.POSITIONAL_OR_KEYWORD):
+                raise TypeError(f"{name}: Ctx 必须是第一个位置参数")
+            inject = True
+            continue
         if arg.kind == inspect.Parameter.POSITIONAL_ONLY and arg.default is inspect.Parameter.empty:
             raise ValueError(f"工具 {name!r} 的必填参数 {arg.name!r} 只能按位置传入，绑定按关键字调用")
+    return inject
 
 
 class _ToolCall:
@@ -253,6 +266,10 @@ def tool(
         props: dict[str, Any] = {}
         required: list[str] = []
         for index, (pname, param) in enumerate(sig.parameters.items(), 1):
+            if _is_ctx(hints.get(pname, param.annotation)):
+                if index != 1 or param.kind not in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
+                    raise TypeError(f"{fname}: Ctx 必须是第一个位置参数")
+                continue
             if hints.get(pname, param.annotation) is SessionProxy:
                 # 宿主是**按位置**递代理的（`handler(proxy, **kwargs)`，与事件回调 `fn(S, event)` 同形）
                 # → 它必须就是签名的第一个参数。写错位置在这里就报，别拖到第一次调用。

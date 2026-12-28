@@ -249,9 +249,11 @@ impl PyRegistry {
             return Err(PyValueError::new_err(format!("工具已存在: {name}")));
         }
         // ② 两种注册方式最终都按 handler(**kwargs) 调用。
-        py.import("pie._tool")?
+        let inject_ctx = py
+            .import("pie._tool")?
             .getattr("_validate_handler")?
-            .call1((&name, handler.bind(py)))?;
+            .call1((&name, handler.bind(py)))?
+            .extract::<bool>()?;
         let system_note = match (system_note, tool) {
             (None, Some(t)) if t.hasattr("system_note")? => t.getattr("system_note")?.extract()?,
             (note, _) => note,
@@ -276,7 +278,13 @@ impl PyRegistry {
                     for (key, value) in map {
                         kwargs.set_item(key, crate::json_to_py(py, value)?)?;
                     }
-                    let raw = handler.bind(py).call((), Some(&kwargs))?;
+                    let raw = if inject_ctx {
+                        handler
+                            .bind(py)
+                            .call((crate::event::PyCtx(ctx.clone()),), Some(&kwargs))?
+                    } else {
+                        handler.bind(py).call((), Some(&kwargs))?
+                    };
                     // 按实际返回值判断，兼容异步 __call__ 和返回协程的普通包装函数。
                     let awaitable = !raw.is_instance_of::<pyo3::types::PyString>()
                         && !raw.is_instance_of::<PyDict>()

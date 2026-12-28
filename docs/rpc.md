@@ -1,7 +1,7 @@
 # Pie Server 与 JSON-RPC
 
 内置 TUI、CLI、Rust 和 Python 继续直调 Session。桌面宿主和浏览器通过同一套 RPC 使用它。
-[事件与 Hook](events.md) 说明领域词表和进程内扩展接口。[桌面 GUI](gui.md) 说明运行方法。
+[事件与操作](events.md) 说明领域词表和进程内扩展接口。[桌面 GUI](gui.md) 说明运行方法。
 
 ## 运行方式
 
@@ -142,7 +142,7 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 ```
 
 `ui/dismissed` 的 `request_id` 标识要关闭的弹窗。回答只交给对应请求，重复或迟到的回答会被忽略。
-秘密输入不进入快照或通知。RPC 不开放注册工具、Hook、否决或改写调用的接口。
+秘密输入不进入快照或通知。RPC 不开放注册工具、安装扩展、否决或改写调用的接口。
 
 ## 本机浏览器
 
@@ -277,7 +277,7 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 | **方法集** | 自造 25+ | **必须自造**，命名照 MCP：`session/prompt`、`session/cancel`、`session/state`、`ui/request` | 领域特有，通用框架表达不了 |
 | **传输** | 只有 stdio | **传输无关**：stdio（LF 分帧）/ unix socket（LF）/ **WebSocket（一条消息一帧）** | web 必须 WS |
 | **能力协商** | `mode: "tui" \| "rpc" \| "json" \| "print"` | `ui/hello { capabilities: ["notify","status","ask","tab"] }` | 粗粒度枚举不够：web 可能不支持 tab |
-| **事件降采样** | 扩展默认不收 token 增量 | `event/subscribe { kinds, coalesceMs }` | 跨网络收 `content_delta` 会痛；客户端自己决定增量与合并 |
+| **事件降采样** | 扩展默认不收 token 增量 | `event/subscribe { kinds, coalesceMs }` | 跨网络收 `message/delta` 会痛；客户端自己决定增量与合并 |
 
 ---
 

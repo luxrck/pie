@@ -5,7 +5,7 @@
 //! `Session::aturn` 是 async 且要推事件。为了**不在 tokio 线程里跑 Python 代码**（那需要跨线程
 //! attach GIL、回调抛异常还要跨 FFI 边界处理），这里：
 //!
-//! 1. 把整个回合 `spawn` 到进程级 runtime 上，`on_event` 只往 `mpsc` 推 `TurnEvent`；
+//! 1. 把整个回合 `spawn` 到进程级 runtime 上，`on_event` 只往 `mpsc` 推 `Fact`；
 //! 2. **调用线程**（持有 GIL）循环 `py.detach(|| rx.recv())` —— 等事件时释放 GIL，
 //!    拿到事件后回 GIL 调用户回调；
 //! 3. 所有 sender drop（回合结束）→ `recv` 返回 `Err` → 收尾 `block_on(handle)` 取最终答复。
@@ -28,7 +28,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use pie::cancel::Cancel;
 use pie::context::CompactMode;
-use pie::event::{Event, EventBus, Subscription};
+use pie::event::{EventBus, Fact, Subscription};
 use pie::session::Session as CoreSession;
 
 use crate::config::PyConfig;
@@ -401,91 +401,22 @@ impl PySession {
         self.cancel()
     }
 
-    fn observe(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
+    fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
         let sub = self
             .bus
-            .observe(kind, crate::event::observer(callback))
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            .on(kind, crate::event::handler(callback))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok(crate::session::PySubscription {
             inner: std::sync::Mutex::new(Some(sub)),
         })
-    }
-
-    fn hook(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
-        let sub = self
-            .bus
-            .hook(kind, crate::event::hook(callback))
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        Ok(crate::session::PySubscription {
-            inner: std::sync::Mutex::new(Some(sub)),
-        })
-    }
-
-    /// **跨回合订阅本会话的事件**：`on(kind, callback)`，回调收到 [`crate::event::PyEvent`]。
-    ///
-    /// `kind` = **事件名**（清单见 `pie.event_names()`，别在这里手抄），`"*"` = 全部。
-    ///
-    /// **回调能三件事**（白名单只在 `tool_call` 上）：
-    ///   - **观察**：`ev.kind` / `ev.data`（dict）/ `ev["arguments"]` …；
-    ///   - **修改**：`ev.data["arguments"]["command"] = …` 或 `ev.set_data({...})`（执行的就是改后的）；
-    ///   - **否决**：返回一个字符串（理由）—— 只对 `tool_call` 有含义，改动会被丢弃（拒绝优先）。
-    ///
-    /// 回调抛异常 / 返回别的东西 = 当通过（打 traceback）。与 `turn(on_event=…)` 的区别：
-    /// 那个只在**这一次回合**有效，且是**纯观察**（`set_data` 无效）；`on` 一直有效，直到你把
-    /// 返回的 [`PySubscription`] 丢掉（或 `.close()`）。
-    ///
-    /// ⚠ **必须留着返回值**：`session.on(cb)` 的返回值被回收 = 自动退订（`session.on(cb);` 这种
-    /// 丢掉写法只能收到零个事件）。
-    ///
-    /// ⚠ 回调跑在**发事件那条线程**上（回合期间是 Rust 侧的 worker 线程）⇒
-    /// ① 回调里**别阻塞**（会拖慢回合）；② 回调里**别碰同一个 Session**（回合正占着它）；
-    /// ③ 回调抛异常**不会**传回调用方（`send` 无返回值），会打到 stderr——事件是旁路，不该带崩回合。
-    fn on(&self, kind: &str, callback: Py<PyAny>) -> PySubscription {
-        let sub = self.bus.on(kind, move |event: &mut Event| {
-            // 监听者是「发事件方」调用的，所以得现取 GIL（回到 Python 才能调回调）。
-            let outcome = Python::attach(|py| -> PyResult<Option<String>> {
-                let handle = crate::event::PyEvent::new(py, event, false)?;
-                let state = handle.state();
-                let obj = Py::new(py, handle)?;
-                let reply = callback.call1(py, (obj,))?;
-                // 回话：`None` = 通过（把 dict 里改的写回去）；`str` = 否决（改动丢弃，拒绝优先）。
-                if reply.is_none(py) {
-                    crate::event::apply(py, &state, event)?;
-                    return Ok(None);
-                }
-                match reply.extract::<String>(py) {
-                    Ok(reason) => Ok(Some(reason)),
-                    Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
-                        "on(...) 的回调只能返回 None（通过）或 str（否决理由）；改写请改 ev.data / 调 ev.set_data(...)",
-                    )),
-                }
-            });
-            match outcome {
-                Ok(None) => Ok(()),
-                Ok(Some(reason)) => Err(reason),
-                Err(e) => {
-                    // 回调抛异常 / 返回了不认识的东西：打到 stderr，**当通过**（fail-open，
-                    // 与「宿主挂了 → 放行」同口径）。
-                    Python::attach(|py| {
-                        let _ = py
-                            .import("traceback")
-                            .and_then(|tb| tb.call_method1("print_exception", (e,)));
-                    });
-                    Ok(())
-                }
-            }
-        });
-        PySubscription {
-            inner: StdMutex::new(Some(sub)),
-        }
     }
 
     /// 跑一个完整回合，返回最终答复。**阻塞**到回合结束（模型请求期间不持 GIL）。
     ///
     /// 这是**同步**版（名字不带 `a`）；要 `await` 用 [`PySession::aturn`]。
     ///
-    /// `on_event(event: dict)` 边跑边收事件（`content_delta` / `reasoning_delta` / `tool_call` /
-    /// `tool_result` / `message` / `answer`，形状见 `docs/python-bindings.md`）；
+    /// `on_event(event: pie.Event)` 接收只读域事件，如 `message/delta` 和 `tool/completed`。
+    /// 事件名和字段见 `docs/events.md`。
     /// 事件在**调用线程**上回调（所以回调里能安全地 print / 更新自己的状态）。
     ///
     /// `max_steps=None` = 不限步数；`stream=None` = 默认流式（`False` 则一次性 complete，
@@ -586,17 +517,19 @@ impl PySession {
         let sink_for_events = sink.clone_ref(py);
         let sink_end = sink;
         // 订阅本会话的事件（凭据随回合一起 drop）
-        let subscription = guard.on("*", move |event: &mut Event| {
-            // 事件：只会「往 asyncio 队列里丢」，失败就当没发生（别把回合弄崩）
-            let _ = Python::attach(|py| -> PyResult<()> {
-                // **纯观察**：`readonly = true`（`set_data` 在这条路上无效，只 warn），
-                // 与 `on` 同一个对象形状（用户不用学两套）。
-                let obj = Py::new(py, crate::event::PyEvent::new(py, event, true)?)?;
-                sink_for_events.bind(py).call1((obj,))?;
-                Ok(())
-            });
-            Ok(()) // 这一路（`aturn` 的事件队列）只观察，不参与否决
-        });
+        let subscription = guard
+            .bus_handle()
+            .sink("*", move |event: &Fact| {
+                // 事件：只会「往 asyncio 队列里丢」，失败就当没发生（别把回合弄崩）
+                let _ = Python::attach(|py| -> PyResult<()> {
+                    // **纯观察**：`readonly = true`（`set_data` 在这条路上无效，只 warn），
+                    // 与 `on` 同一个对象形状（用户不用学两套）。
+                    let obj = Py::new(py, crate::event::PyEvent::from_fact(py, event)?)?;
+                    sink_for_events.bind(py).call1((obj,))?;
+                    Ok(())
+                });
+            })
+            .expect("all public events");
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut session = guard;
             // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
@@ -725,13 +658,16 @@ impl PySession {
         let response_format = crate::parse_response_format(response_format.as_deref())?;
 
         // ④ 回合扔到 runtime 上跑，事件只进 channel（tokio 线程里不碰 Python）
-        let (tx, rx) = mpsc::channel::<Event>();
+        let (tx, rx) = mpsc::channel::<Fact>();
         // 订阅本会话的事件：监听者只往 std channel 一丢（`std::sync::mpsc::Sender::send` 是同步的，
         // 不会阻塞回合）。⚠ 凭据交给下面那个任务持有 —— 回合一结束它就 drop → `tx` 随之 drop →
         // 调用线程那侧的 `rx.recv()` 才会断开（否则这里会一直挂着等事件）。
-        let subscription = guard.on("*", move |event: &mut Event| {
-            let _ = tx.send(event.clone());
-            Ok(()) // `turn(on_event=…)` 这一路只观察，不参与否决
+        let bus = guard.bus_handle();
+        let subscription = on_event.as_ref().map(move |_| {
+            bus.sink("*", move |event: &Fact| {
+                let _ = tx.send(event.clone());
+            })
+            .expect("all public events")
         });
         let handle = crate::runtime().spawn(async move {
             let mut session = guard;
@@ -777,7 +713,7 @@ impl PySession {
                 break; // 所有 sender 已 drop = 回合结束
             };
             let Some(callback) = &on_event else { continue };
-            let obj = crate::event::PyEvent::new(py, &event, true).and_then(|h| Py::new(py, h));
+            let obj = crate::event::PyEvent::from_fact(py, &event).and_then(|h| Py::new(py, h));
             match obj.and_then(|obj| callback.call1(py, (obj,))) {
                 Ok(_) => {}
                 Err(e) => {

@@ -51,13 +51,13 @@ async def chat_with_events() -> None:
     )
     async for ev in session.events():
         kind = ev["type"]
-        if kind == "content_delta":
-            print(ev["text"], end="", flush=True)
-        elif kind == "reasoning_delta":
-            print(f"\033[2m{ev['text']}\033[0m", end="", flush=True)
-        elif kind == "tool_call":
+        if kind == "message/delta":
+            print(ev["delta"], end="", flush=True)
+        elif kind == "reasoning/delta":
+            print(f"\033[2m{ev['delta']}\033[0m", end="", flush=True)
+        elif kind == "tool/started":
             print(f"\n→ {ev['name']}({ev['arguments']})")   # arguments 已解析成 dict
-        elif kind == "tool_result":
+        elif kind == "tool/completed":
             print(f"← {ev['text'][:200]}…")                 # ⚠ text 不截断，要少显示自己切
 
     answer = await task

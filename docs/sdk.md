@@ -45,29 +45,19 @@ Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循
 
 **控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
 
-**改写工具调用**（SDK 面能做，与 wasm 扩展的 `current_event::set_data` 同一条路）：
+**改写工具调用**
 
 ```rust
-use pie::event::{Event, TurnEvent};
-
-let _sub = pie.on("tool_call", |event| {
-    if let Event::Turn(TurnEvent::ToolCall { arguments, .. }) = event {
-        *arguments = r#"{"command":"ls"}"#.into();   // 执行的就是这份
+let _sub = pie.on("tool/requested", |event, _ctx| {
+    if event.data["name"] == "bash" {
+        event.data["arguments"] = serde_json::json!({"command": "ls"});
     }
     Ok(())
 })?;
 ```
 
-白名单（`event::apply_rewrite`）：只有 `tool_call` 的 `name` / `arguments` 能改；
-`id` / `message.role` / `turn_done` 等一律只读。按注册顺序**链式**（后一个看到前一个改过的值）。
-
-**三个面形状不同、语义一致**（都是「改宿主那份」）：
-
-| 面 | 改写写法 |
-|---|---|
-| Rust | `*arguments = r#"{\"command\":\"ls\"}"#.into()`（`&mut Event` 字段） |
-| wasm | `current_event::set_data(json)` |
-| Python | `ev.data["arguments"]["command"] = "ls"`（`ev.data` 是 **dict 本体**，不是副本） |
+回调按注册顺序执行。`ctx.session` 提供会话快照，`ctx.submit(Op)` 提交操作。可写字段、否决、
+临时消息与回执见[事件与操作](events.md)。
 
 **远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
 
@@ -312,21 +302,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
     判据：**绑定可以少绑定，不能自己长新函数**（除了 `@tool` 这种 Python 侧才存在的东西）。
   - 传 Python 回调进 Rust 的唯一写法：`TaskLocals::with_running_loop(py)` + `tokio::scope(locals, into_future(coro))`
   （`Chat.then` 那条路还在用）；**不能只 `into_future`**，否则 tokio 线程上 `get_running_loop()` 直接失败。
-- **插件状态两条腿**（2026-11-22 落地）：
-  - `SessionState { tools: ToolStates, slots }` —— 工具状态**内联成字段**（热路径，`tool_states()` 返回 `&ToolStates`），
-    槽表留着：两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`（`repl` 的长活宿主句柄 + 串行锁）。
-  - `ToolStates` 内部分 `tools`（工具名）/ `hooks`（插件名）两个命名空间，同名不互踩；Rust 侧入口 `Session::set_hook_state(owner, data)`。
-  - 动作名跟着白名单原则走：**就是 `Session` 的公开方法名**，所以叫 `set_hook_state`（曾叫 `state_put`）：
-    **立即档**，`Actions` 持 `Weak<SessionState>`（路由表是进程级的，强引用会钉住结束了的会话）；
-    插件作者看不到这个名。
-  - 插件侧**只有一个写法**：`S.state["k"] = v` —— 工具那边调用结束整份交回，事件那边 handler 返回时宿主
-    比对快照、变了就发一次 `set_hook_state` 动作。**`S.state_put(…)` 已删**（用户：`S.state.get` 与
-    `S.state_put` 并存很别扭；状态就是 dict，改了就记住）。
-  - **不改 `EventHookFn` 返回类型**（曾以为必须改）：状态归插件自己写/自己读，不需要事件回调带回来。
-  - py 插件身份 = 模块级 `PLUGIN_NAME`（缺省**文件主干**）→ 清单 `tools[].owner` + 事件里 `S.state` 是哪一份；
-    事件帧带 `ctx["hooks"]`（**只有**插件级状态；工具状态不再下发 —— 曾在 `S.tool_state` 里
-    保留旧的 `ctx["state"]` 视角，2026-11-29 删：没有消费者、且工具调用里本来就是空的）。
-  - 落盘：`custom{tool:<owner>}` 的 `data = {"tools": …, "hooks": …}`（两键可只有其一，`hooks` 是保留键）。
+- 扩展状态用 `ctx.extension_state(owner)` 和 `ctx.set_extension_state(owner, data)` 读写。
+  V4 会话仍用 `session/state` 下的 `data.tools` 和 `data.hooks` 分开保存工具与扩展状态。
 
 ## 4. Files API：文档支持（2026-11-24 已落地）
 
@@ -500,11 +477,11 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 - **`Chat` 一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
   轮次 / 耗时 / 步数在 `ChatOutcome`（`texts` / `steps`），要看“现在在干什么”就订阅事件
-  （`Session::on("tool_call" / "tool_result")` 或 `TurnEvent` 流，TUI 就是这么画消息流的）。
+  （`Session::on("tool/*", ...)`，每个调用按 `call_id` 关联）。
   想给 CLI 加一行“正在干什么”，那是前端自己的事，不要塞回 `Chat`。
 - **叙事（进度 / 流式 / 重试）只由工具层发**：`exec` 的进度与 `stream`、`llm` 的重试帧
-  （`ui::progress` / `ui::stream` / `ui::retry`）—— **只有装了 sink 的前端能看见**，
-  没装就**丢掉**：库不往调用方的终端上画东西。
+  由前端选择如何展示。会话工具的流式输出走 `tool/delta`，独立工具仍可用 `ui::stream`。
+  库不往调用方的终端上画东西。
   - CLI：`main.rs::init_progress_sink` 自己装一个（tty 上 `\r\x1b[K` 就地刷新、重定向一行一条）；
   - TUI：自己的事件循环装一个（画进 alternate screen）；
   - **Python SDK：什么都不装** —— 要进度条就用 `rich` 自己画（所以 `pie.suspend_progress`

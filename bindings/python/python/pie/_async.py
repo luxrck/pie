@@ -83,7 +83,7 @@ async def aturn(
         except asyncio.CancelledError:
             if not fut.done():
                 session.stop()
-            # 不能直接取消底层 future，否则 Rust 没机会写完历史或发 turn_done。
+            # 不能直接取消底层 future，否则 Rust 没机会写完历史或发 turn/completed。
             # 收尾期间再次 cancel 也不能打断它，调用者仍然收到最初的取消。
             while not fut.done():
                 try:

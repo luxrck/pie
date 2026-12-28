@@ -1,12 +1,7 @@
-# pie：扩展（plugin）设计 —— **收敛稿**
+# 旧版扩展设计记录
 
-> **状态**：设计已收敛（**未实现**）。初稿里那套「决策点 / `Reply` / `Ctx{facts,caps}` / hooks 清单」
-> **已废弃**（理由见 §3，别再复活）。
->
-> ⚠ **本文的工具/插件形态已被取代**：工具契约见 `docs/tool-contract.md`（bin tool），
-> 扩展 = wasm 组件 + `Ctx` 见 `docs/wasm-extension.md`。`pyplugin` / `pyhost` / `shplugin` 退役后，
-> 本文只剩「事件词表 / 动作通道 / apply point」这些仍然有效的设计，`S` 与 json 行协议别再往里加东西。
-> 相关：`docs/internals.md`（代码约定）、`MEMORY.md`（当前状态）、`docs/python-bindings.md`（宿主复用它的 `pie` 包）。
+> 以下内容是已退役的 Python 插件宿主方案。当前的订阅、操作和扩展状态见[事件与操作](events.md)。
+> WASM 组件见 [WASM 扩展](wasm-extension.md)，外部工具见[工具契约](tool-contract.md)。
 
 ---
 

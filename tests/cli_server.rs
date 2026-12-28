@@ -54,6 +54,7 @@ impl Client {
         assert!(init["defaults"].get("thinking").is_some());
         let events = init["events"].as_array().unwrap();
         assert_eq!(events.len(), 41);
+        assert!(!events.contains(&json!("input/submitted")));
         for name in ["input/queued", "input/removed", "input/consumed"] {
             assert!(events.contains(&json!(name)));
         }
@@ -158,13 +159,12 @@ fn sessions_lease_filter_and_resume() {
         peer.request("session/resume", key.clone())["error"]["code"],
         -32001
     );
-    assert_eq!(
-        c.request(
-            "event/subscribe",
-            json!({"session_id":a,"events":["tool/before"]})
-        )["error"]["code"],
-        -32602
-    );
+    for name in ["tool/before", "input/submitted"] {
+        assert_eq!(
+            c.request("event/subscribe", json!({"session_id":a,"events":[name]}))["error"]["code"],
+            -32602
+        );
+    }
     c.call(
         "event/subscribe",
         json!({"session_id":a,"events":["session/*","session/renamed"]}),

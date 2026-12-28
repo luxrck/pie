@@ -31,6 +31,7 @@ use crate::sync::LockExt;
 #[derive(Default)]
 pub struct SessionState {
     pub(crate) ui: crate::ui::Port,
+    pub(crate) pending_ops: Mutex<Vec<crate::Op>>,
     /// 工具 / 插件的裸 JSON（键 = 工具名 / 插件名）；每次工具调用都要取，所以不做成槽。
     tools: ToolStates,
     /// 按类型懒建的槽：现在两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`
@@ -113,7 +114,7 @@ pub struct ToolStates {
 struct States {
     /// 工具名 → 该工具的状态（每次调用结束**整份覆盖**）。
     tools: BTreeMap<String, Value>,
-    /// 插件名 → 插件级状态（`set_hook_state` / 钩子的 `S.state` 交回来的；与工具状态分开存）。
+    /// 插件名 → 插件级状态（`set_extension_state` / 钩子的 `S.state` 交回来的；与工具状态分开存）。
     hooks: BTreeMap<String, Value>,
 }
 
@@ -134,19 +135,19 @@ impl ToolStates {
         clone_pairs(&self.lock().tools)
     }
 
-    /// 写一份**插件级**状态（[`crate::session::Session::set_hook_state`]，插件侧是改 `S.state`）：
+    /// 写一份**插件级**状态（[`crate::session::Session::set_extension_state`]，插件侧是改 `S.state`）：
     /// **整条覆盖**，与工具状态同款语义（合并由插件自己定）。
-    pub fn commit_hook(&self, owner: &str, data: Value) {
+    pub fn commit_extension(&self, owner: &str, data: Value) {
         self.lock().hooks.insert(owner.to_string(), data);
     }
 
     /// 取某个插件的插件级状态（事件帧里按归属下发用）。
-    pub fn hook(&self, owner: &str) -> Option<Value> {
+    pub fn extension(&self, owner: &str) -> Option<Value> {
         self.lock().hooks.get(owner).cloned()
     }
 
     /// 插件级状态的快照（落盘用）：`(插件名, 值)`。
-    pub fn hooks_snapshot(&self) -> Vec<(String, Value)> {
+    pub fn extensions_snapshot(&self) -> Vec<(String, Value)> {
         clone_pairs(&self.lock().hooks)
     }
 
@@ -186,20 +187,20 @@ mod tests {
         let state = SessionState::default();
         let tools = state.tool_states();
         tools.commit("gh", json!({"tools": 1}));
-        tools.commit_hook("gh", json!({"hooks": 1}));
+        tools.commit_extension("gh", json!({"hooks": 1}));
         assert_eq!(tools.get("gh"), Some(json!({"tools": 1})), "同名不互踩");
-        assert_eq!(tools.hook("gh"), Some(json!({"hooks": 1})));
+        assert_eq!(tools.extension("gh"), Some(json!({"hooks": 1})));
         assert_eq!(
             tools.snapshot(),
             vec![("gh".to_string(), json!({"tools": 1}))]
         );
         assert_eq!(
-            tools.hooks_snapshot(),
+            tools.extensions_snapshot(),
             vec![("gh".to_string(), json!({"hooks": 1}))]
         );
-        tools.commit_hook("gh", json!({"hooks": 2}));
-        assert_eq!(tools.hook("gh"), Some(json!({"hooks": 2})), "覆盖语义");
+        tools.commit_extension("gh", json!({"hooks": 2}));
+        assert_eq!(tools.extension("gh"), Some(json!({"hooks": 2})), "覆盖语义");
         tools.clear();
-        assert!(tools.get("gh").is_none() && tools.hook("gh").is_none());
+        assert!(tools.get("gh").is_none() && tools.extension("gh").is_none());
     }
 }

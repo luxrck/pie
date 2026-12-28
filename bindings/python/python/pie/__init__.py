@@ -31,26 +31,15 @@
     不绕线程）。
     ⚠ 语义在 2026-10-04 调过：``aturn`` 过去是**同步**的那个 —— 旧代码 ``session.aturn("…")``
     现在会拿到一个没被 await 的 coroutine（同步版改名成了 ``turn``；旧的 ``aturn_async`` 已删）。
-  - **事件是 dict**：键名见 ``docs/python-bindings.md``；**事件名清单用 ``pie.event_names()`` 拿**
-    （别再往文档里手抄 —— 那就是 ``Event::NAMES`` 的投影，手抄必漂）。
-    ⚠ ``cwd_changed`` 只在目录**真变了**时才来（`Session.cwd()` 与 CLI 的 ``/cd``）。
-    ⚠ ``tool_result.text`` **不截断**——
-    要少显示自己截；同理，一批多个 tool_call 时事件顺序是「先全部 tool_call、再按完成顺序
-    tool_result」（``parallel_tools`` 只在并发度上有区别）。
+  - ``pie.event_names()`` 列出跨回合事件路径。支持精确路径、``tool/*`` 和 ``*``。
   - **消息是 dict**：``session.messages`` 返回 dict 列表，字段名与 JSONL 文件一致
     （含压缩元数据），与 CLI 写下的会话可互读。
   - **一个 Session 同一时刻只跑一个回合**：回合进行中再调 ``aturn`` / 读属性会抛
     ``RuntimeError("session 正忙")``；**事件回调里不要碰同一个 Session**。
-  - **订阅事件有两种**：``turn(on_event=cb)`` 只管这一次回合（**纯观察**）；``session.on(kind, cb)``
-    **跨回合**、且**按事件名订**（``kind`` 就是 dict 里的 ``type``，``"*"`` = 全部，清单用
-    ``pie.event_names()`` 拿）—— Rust 侧**不会为没订的事件建 dict**，所以只要某一两类时就分开订。
-    回调收到一个 ``pie.Event``：**观察**用 ``ev.kind`` / ``ev.data``（dict）/ ``ev["arguments"]``；
-    **修改**用 ``ev.data[...] = …`` 或 ``ev.set_data({...})``（白名单：只有 ``tool_call`` 的
-    ``name`` / ``arguments``）；**否决**就返回一个字符串（理由，只对 ``tool_call`` 有含义，
-    此时改动丢弃 —— 拒绝优先）。
-    返回的 ``Subscription`` 要留着 —— 丢掉或 ``.close()`` 就退订），于是 ``set_model()`` /
-    ``clear_window()`` 这些回合之外的动作也收得到。两种的回调都跑在**发事件那条线程**上
-    （回合期间是 Rust 侧的 worker），所以**别阻塞、别碰同一个 Session**。
+  - ``session.on(kind, cb)`` 订阅跨回合事件，回调签名为 ``cb(event, ctx)``。
+    通过 ``event.data`` 修改允许的字段，通过 ``ctx.submit(method, **params)`` 提交操作。
+    保留返回的 ``Subscription``，丢弃凭据或调用 ``close()`` 即可退订。
+    回调中不要重入当前会话。``turn(on_event=cb)`` 继续提供单轮只读输出帧。
 """
 
 from typing import TYPE_CHECKING
@@ -62,6 +51,7 @@ from ._pie_rs import (
     Config,
     ConfigError,
     Event,
+    Ctx,
     LlmClient,
     LlmError,
     PieError,
@@ -91,6 +81,7 @@ __all__ = [
     "Config",
     "ConfigError",
     "Event",
+    "Ctx",
     "LlmClient",
     "LlmOptions",
     "LlmError",
@@ -123,18 +114,19 @@ if TYPE_CHECKING or hasattr(_pie_rs, "arun"):
 # 所以只给类型检查器看：`if TYPE_CHECKING` 块里头导进来即可。
 if TYPE_CHECKING:
     # ⚠ 必须写成 `X as X`（显式再导出）：`--strict` 下 mypy 不认隐式再导出，
-    # 写成普通 import 的话 `pie.TurnEvent` 在外面就「未定义」。
-    from ._pie_rs import AnswerEvent as AnswerEvent
+    # 写成普通 import 的话 `pie.TurnCompleted` 在外面就「未定义」。
+    from ._pie_rs import MessageCompleted as MessageCompleted
     from ._pie_rs import Balance as Balance
     from ._pie_rs import BalanceInfo as BalanceInfo
     from ._pie_rs import CompactStats as CompactStats
-    from ._pie_rs import ContentDelta as ContentDelta
+    from ._pie_rs import MessageDelta as MessageDelta
     from ._pie_rs import Message as Message
     from ._pie_rs import ReasoningDelta as ReasoningDelta
     from ._pie_rs import SessionRow as SessionRow
-    from ._pie_rs import ToolCallEvent as ToolCallEvent
-    from ._pie_rs import ToolResultEvent as ToolResultEvent
-    from ._pie_rs import TurnEvent as TurnEvent
+    from ._pie_rs import ToolRequested as ToolRequested
+    from ._pie_rs import ToolStarted as ToolStarted
+    from ._pie_rs import ToolCompleted as ToolCompleted
+    from ._pie_rs import TurnCompleted as TurnCompleted
     from ._pie_rs import Usage as Usage
 
 __version__ = version()

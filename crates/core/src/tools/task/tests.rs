@@ -1906,13 +1906,33 @@ async fn wait_on_unknown_id_is_a_failure_not_a_panic() {
     );
 }
 
-/// `cancel` 真的能杀掉一个长跑的子进程（`killpg`），状态变 cancelled。
+// 常驻 agent 收到 SIGINT 后仍需接受下一次 cancel 或 exit。普通 sleep 会在
+// 第一次信号后退出，所以等假进程装好信号处理再开始测试。
+async fn spawn_resident_fixture(dir: &Path, c: &Ctx, name: &str) {
+    let exe = fake_exe(
+        dir,
+        name,
+        r#"trap '' INT
+: > "$0.ready"
+exec sleep 5"#,
+    );
+    let out = spawn_task(&exe, name).call(c.clone()).await.unwrap();
+    assert_eq!(out.status, Status::Success, "{}", out.body.content);
+    let ready = dir.join(format!("{name}.ready"));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !ready.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("假进程未就绪");
+}
+
 #[tokio::test]
 async fn cancel_kills_the_child_process_group() {
     let dir = tmp("cancel");
-    let pie = fake_pie(&dir, "sleep 3");
     let c = ctx(&dir);
-    spawn_task(&pie, "slow").call(c.clone()).await.unwrap();
+    spawn_resident_fixture(&dir, &c, "slow").await;
 
     let out = Task {
         action: Action::Cancel,
@@ -2016,10 +2036,9 @@ fn cancel_send_and_exit_need_at_least_one_id() {
 #[tokio::test]
 async fn cancel_handles_several_ids_and_reports_each() {
     let dir = tmp("cancel-many");
-    let pie = fake_pie(&dir, "sleep 3");
     let c = ctx(&dir);
-    spawn_task(&pie, "one").call(c.clone()).await.unwrap();
-    spawn_task(&pie, "two").call(c.clone()).await.unwrap();
+    spawn_resident_fixture(&dir, &c, "one").await;
+    spawn_resident_fixture(&dir, &c, "two").await;
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["one".into(), "two".into()];

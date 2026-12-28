@@ -12,9 +12,8 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use pie::event::Event;
 use pie::llm::{LlmClient, Purpose, RequestOptions};
-use pie::session::{Session, TurnEvent};
+use pie::session::Session;
 use pie::tools::{Registry, tools_from_spec};
 use pie::{cli, config, context};
 
@@ -694,24 +693,22 @@ async fn run(cli: Cli) -> i32 {
     // `stream` 只影响到达时间）。
     let mode = cli.mode;
 
-    /// 一次性 / 会话模式的 stdout 打印（`--mode text` 时 stdout = 答案本身）。
-    ///
-    /// 只**订两类**事件（见下面各分支的 `session.on(..)`）：`content_delta`（流式正文增量）
-    /// 与 `answer`（非流式的最终答复）—— 工具活动与会话生命周期都不进 stdout，
-    /// 所以它们**压根不会到这儿**（曾经的 `[tNsM]` 日志已随 `Config.verbose` 删掉）。
-    fn print_event(ev: &Event, mode: Mode) {
+    /// 只有文本模式需要逐段输出。非流式答案由 dump_result 一次写出。
+    fn stream_output(session: &Session, mode: Mode) -> Option<pie::event::Subscription> {
         if mode != Mode::Text {
-            return; // `json` / `transcript` 由调用方最后一次性输出
+            return None;
         }
-        match ev {
-            Event::Turn(TurnEvent::ContentDelta { text: delta }) => {
-                print!("{delta}");
-                let _ = std::io::stdout().flush();
-            }
-            // 非流式（`--no-stream`）时的最终答复：流式下走 ContentDelta 增量，这里不会来
-            Event::Turn(TurnEvent::Answer { text }) => println!("{text}"),
-            _ => {}
-        }
+        Some(
+            session
+                .bus_handle()
+                .sink("message/delta", |event| {
+                    if let Some(text) = event.data["delta"].as_str() {
+                        print!("{text}");
+                        let _ = std::io::stdout().flush();
+                    }
+                })
+                .expect("message/delta"),
+        )
     }
 
     // 会话模式（--resume / --session）：读写 `~/.pie/sessions/`，跑完落盘；一次性模式不碰磁盘。
@@ -786,16 +783,8 @@ async fn run(cli: Cli) -> i32 {
                 }
             };
         }
-        // 事件出口：只订两类（`print_event` 只写 stdout，不阻塞回合）
         let output_mode = if cli.resident { Mode::Json } else { mode };
-        let _deltas = session.on("content_delta", move |ev| {
-            print_event(ev, output_mode);
-            Ok(())
-        });
-        let _answers = session.on("answer", move |ev| {
-            print_event(ev, output_mode);
-            Ok(())
-        });
+        let _output = stream_output(&session, output_mode);
         // 一轮：跑 `input`（空串跳过 —— 常驻模式可能只建会话等消息）
         // `parallel_tools` 跟随配置（CLI 没有覆盖它的旗标）；`stream` 是**请求的属性**。
         let mut input = task.clone();
@@ -867,14 +856,7 @@ async fn run(cli: Cli) -> i32 {
     // 回合循环现在就在 `Session::aturn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
     let mut session = Session::staging(&config, client, registry);
-    let _deltas = session.on("content_delta", move |ev| {
-        print_event(ev, mode);
-        Ok(())
-    });
-    let _answers = session.on("answer", move |ev| {
-        print_event(ev, mode);
-        Ok(())
-    });
+    let _output = stream_output(&session, mode);
     match session
         .aturn(
             &task,
@@ -982,42 +964,28 @@ fn sessions_main(
     0
 }
 
-/// 一次性覆盖（CLI 参数 → 内存里的 config，**不写回文件**）。
-/// 一次性模式跑完后要往 **stdout** 写的那段文本（`None` = 什么都不用写）。
-///
-/// `--mode text` 时答案已经在流式增量 / `Answer` 事件里打过了，这里只补个收尾换行
-/// （非流式时 `Answer` 事件自己已经是 `println!`，不补）；`json` / `transcript` 时
-/// stdout **一个字也不多打**（给脚本接）。`--stat` 报告走 stderr，不在这里。
-fn result_text(
-    session: &Session,
-    answer: &str,
-    mode: Mode,
-    stream: Option<bool>,
-) -> Option<String> {
+/// 流式文本只补换行，非流式文本和结构化输出在回合结束后一次打印。
+fn result_text(session: &Session, answer: &str, mode: Mode, stream: Option<bool>) -> String {
     match mode {
-        Mode::Text if stream.unwrap_or(true) => Some(String::new()),
-        Mode::Text => None,
-        Mode::Json => Some(
-            serde_json::json!({
-                "answer": answer,
-                "session": session.path.display().to_string(),
-                "turns": session.turn_count,
-                "usage": session.usage,
-            })
-            .to_string(),
-        ),
+        Mode::Text if stream.unwrap_or(true) => String::new(),
+        Mode::Text => answer.to_owned(),
+        Mode::Json => serde_json::json!({
+            "answer": answer,
+            "session": session.path.display().to_string(),
+            "turns": session.turn_count,
+            "usage": session.usage,
+        })
+        .to_string(),
         Mode::Transcript => {
             let value = serde_json::to_value(session.history()).unwrap_or(Value::Null);
-            Some(context::pretty_indent1(&value))
+            context::pretty_indent1(&value)
         }
     }
 }
 
-/// 把 `result_text` + `--stat` 报告落到各自的流上（调用点两处共用）。
+/// 把结果和用量报告分别写到 stdout 和 stderr。
 fn dump_result(session: &Session, answer: &str, mode: Mode, stat: bool, stream: Option<bool>) {
-    if let Some(text) = result_text(session, answer, mode, stream) {
-        println!("{text}");
-    }
+    println!("{}", result_text(session, answer, mode, stream));
     if stat {
         // 走 stderr：stdout 的语义只有「结果」（与 `--mode json` 共存不打架）
         eprintln!("{}", session.usage_report());
@@ -1654,18 +1622,17 @@ mod tests {
 
         assert_eq!(
             result_text(&session, "答案", Mode::Text, None),
-            Some(String::new()),
+            String::new(),
             "只补一个换行（println! 负责那个换行）"
         );
         assert_eq!(
             result_text(&session, "答案", Mode::Text, Some(false)),
-            None,
-            "非流式已有换行"
+            "答案",
+            "非流式直接打印最终答案"
         );
 
         let json: Value =
-            serde_json::from_str(&result_text(&session, "答案", Mode::Json, None).unwrap())
-                .unwrap();
+            serde_json::from_str(&result_text(&session, "答案", Mode::Json, None)).unwrap();
         assert_eq!(json["answer"], "答案");
         assert_eq!(json["turns"], 0);
         assert!(json["usage"]["calls"].is_number(), "{json}");
@@ -1679,7 +1646,7 @@ mod tests {
             "session 现在是**会话目录**（一次性模式是 `.staging/chat-<戳>`）：{json}"
         );
 
-        let transcript = result_text(&session, "答案", Mode::Transcript, None).unwrap();
+        let transcript = result_text(&session, "答案", Mode::Transcript, None);
         assert!(
             transcript.starts_with("[\n "),
             "缩进 1 的 JSON 数组：{transcript}"

@@ -477,7 +477,6 @@ while True:
             call_id: String::new(),
             session_dir: Some(tmp.join("session")),
             session: crate::tools::SessionView::default(),
-            actions: None,
             tools: None,
             depth: 0,
             epoch: Arc::new(crate::tools::EpochControl::default()),

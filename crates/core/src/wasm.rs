@@ -63,7 +63,7 @@ pub struct KeyInput {
     pub shift: bool,
 }
 
-/// 扩展的单次事件回调上限（比工具的短：它挂在 `tool_call` 的**关键路径**上，慢就把回合拖住了）。
+/// 扩展的单次事件回调上限（比工具的短：它挂在 `tool/requested` 的**关键路径**上，慢就把回合拖住了）。
 const EXT_EVENT_LIMIT: Duration = Duration::from_secs(10);
 
 /// epoch 心跳间隔：deadline 的粒度就是它。10ms 对「打死死循环」够快，又不至于空转太多。
@@ -116,15 +116,24 @@ impl bindings::pie::ext::host::Host for Ctx {
             .unwrap_or_else(|| "{}".to_string())
     }
 
+    fn submit(&mut self, method: String, params: String) -> Result<String, String> {
+        let params = serde_json::from_str(&params).map_err(|e| format!("params: {e}"))?;
+        let op = crate::Op::parse(&method, params)?;
+        let receipt = match op {
+            crate::Op::Confirm { .. } | crate::Op::Select { .. } | crate::Op::Input { .. } => {
+                crate::Receipt::Answer(self.ask_inner(op)?)
+            }
+            _ => Ctx::submit(self, op)?,
+        };
+        serde_json::to_string(&receipt).map_err(|e| e.to_string())
+    }
+
     fn notify(&mut self, level: u8, message: String) {
         self.notify_user(level, &message);
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        self.state.ui.send(crate::ui::Msg::Status {
-            key: crate::ui::status_key(&self.name, &key),
-            text,
-        });
+        let _ = Ctx::submit(self, crate::Op::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -185,12 +194,12 @@ impl bindings::pie::ext::host::Host for Ctx {
                 description: o.description,
             })
             .collect();
-        self.ask_inner(crate::ui::Ask::select(self.name.clone(), prompt, options))
+        self.ask_inner(crate::Op::Select { prompt, options })
     }
 
     fn confirm(&mut self, prompt: String, message: Option<String>) -> Result<bool, String> {
-        let ask = crate::ui::Ask::confirm(self.name.clone(), prompt).detail(message);
-        self.ask_inner(ask).map(|v| v == "true")
+        self.ask_inner(crate::Op::Confirm { prompt, message })
+            .map(|v| v == "true")
     }
 
     fn input(
@@ -199,15 +208,18 @@ impl bindings::pie::ext::host::Host for Ctx {
         placeholder: Option<String>,
         secret: bool,
     ) -> Result<String, String> {
-        let ask = crate::ui::Ask::input(self.name.clone(), prompt, secret).detail(placeholder);
-        self.ask_inner(ask)
+        self.ask_inner(crate::Op::Input {
+            prompt,
+            placeholder,
+            secret,
+        })
     }
 }
 
 /// `current-event` interface（**import**）：guest 读/改“当前事件”。
 ///
 /// 单独一个 interface 而不是塞进 `host`：命名空间就是 `current_event::set_data(...)`，
-/// 不会让人误以为“能拿到事件对象”（我们只有“当前这一个”，见 `EventSlot`）。
+/// 不会让人误以为“能拿到事件对象”（我们只有“当前这一个”，见 `FRAMES`）。
 impl bindings::pie::ext::current_event::Host for Ctx {
     fn kind(&mut self) -> String {
         current_kind(self)
@@ -227,7 +239,6 @@ struct Frame {
     owner: usize,
     kind: String,
     data: Value,
-    writable: bool,
 }
 thread_local! {
     static FRAMES:std::cell::RefCell<Vec<Frame>>=const{std::cell::RefCell::new(Vec::new())};
@@ -241,69 +252,18 @@ fn frame<T>(ctx: &Ctx, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
     })
 }
 
-/// **`on-event` 回调期间**的当前事件槽（`current-event` 的三个函数读写它）。
-///
-/// 用**栈**是防御性的：现在**没有**嵌套事件的路径（`host.call-tool` 直接 `registry.dispatch`，
-/// 不发事件；`ask` / `sleep` / `ui.*` 也都不是事件源），实际深度永远是 1。
-/// 留成栈是为了将来「嵌套调用也进历史/也发事件」时不至于静默抹掉外层那条。
-#[derive(Default)]
-struct EventSlot {
-    stack: std::sync::Mutex<Vec<crate::event::Event>>,
-}
-
-/// 取本会话的事件槽（`Ctx.state` 的类型擦除槽，跟会话同生共死）。
-fn event_slot(ctx: &Ctx) -> std::sync::Arc<EventSlot> {
-    ctx.state.get_or_init(EventSlot::default)
-}
-
-/// `current-event` 的 `kind`：当前事件的名字（不在回调内 = 空串）。
 fn current_kind(ctx: &Ctx) -> String {
-    if let Some(kind) = frame(ctx, |f| f.kind.clone()) {
-        return kind;
-    }
-    let slot = event_slot(ctx);
-    let stack = slot.stack.lock_ok();
-    stack
-        .last()
-        .map(|e| e.name().to_string())
-        .unwrap_or_default()
+    frame(ctx, |f| f.kind.clone()).unwrap_or_default()
 }
 
-/// `current-event` 的 `data`：当前事件的线上 JSON（与绑定 / 宿主协议同一份）。
 fn current_data(ctx: &Ctx) -> String {
-    if let Some(data) = frame(ctx, |f| f.data.to_string()) {
-        return data;
-    }
-    let slot = event_slot(ctx);
-    let stack = slot.stack.lock_ok();
-    match stack.last().map(crate::event::to_wire) {
-        Some(Ok(v)) => v.to_string(),
-        _ => String::new(),
-    }
+    frame(ctx, |f| f.data.to_string()).unwrap_or_default()
 }
 
-/// `current-event` 的 `set-data`：改写当前事件（白名单与生效规则都在 [`crate::event::apply_rewrite`]）。
 fn rewrite_current(ctx: &Ctx, data: &str) {
-    if frame(ctx, |f| {
-        if f.writable
-            && let Ok(value) = serde_json::from_str(data)
-        {
-            f.data = value
-        }
-    })
-    .is_some()
-    {
-        return;
-    }
-    let slot = event_slot(ctx);
-    let mut stack = slot.stack.lock_ok();
-    let Some(event) = stack.last_mut() else {
-        crate::notice::warn("event-set-data 在 on-event 回调之外被调用（忽略）");
-        return;
-    };
-    match serde_json::from_str::<serde_json::Value>(data) {
-        Ok(v) => {
-            crate::event::apply_rewrite(event, &v);
+    match serde_json::from_str(data) {
+        Ok(value) => {
+            frame(ctx, |f| f.data = value);
         }
         Err(e) => crate::notice::warn(format!("event-set-data 不是合法 JSON（忽略）：{e}")),
     }
@@ -337,15 +297,16 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
             .unwrap_or_else(|| "{}".to_string())
     }
 
+    fn submit(&mut self, method: String, params: String) -> Result<String, String> {
+        bindings::pie::ext::host::Host::submit(self, method, params)
+    }
+
     fn notify(&mut self, level: u8, message: String) {
         self.notify_user(level, &message);
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        self.state.ui.send(crate::ui::Msg::Status {
-            key: crate::ui::status_key(&self.name, &key),
-            text,
-        });
+        let _ = Ctx::submit(self, crate::Op::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -443,55 +404,32 @@ impl Ctx {
     /// `notify` 的唯一实现（两个世界的 Host 都转发到这儿）。
     fn notify_user(&mut self, level: u8, message: &str) {
         let _ = level;
-        crate::notice::warn(format!("[{}] {message}", self.name));
+        if self
+            .submit(crate::Op::Notify {
+                text: message.into(),
+            })
+            .is_err()
+        {
+            crate::notice::warn(format!("[{}] {message}", self.name));
+        }
     }
 
     // —— tab：两个世界各有自己的 `TabLine` 类型，所以逻辑只写一份，两边各自转换成
     //    `crate::ui::TabLine` 再进来。
     fn tab_open_inner(&mut self, id: String, label: String) -> Result<(), String> {
-        if label.chars().count() > 2 {
-            return Err(format!(
-                "tab label 只能是 1~2 个字符（状态栏放不下），收到 {label:?}"
-            ));
-        }
-        self.state.ui.send(crate::ui::Msg::Tab {
-            key: crate::ui::tab_key(&self.name, &id),
-            op: crate::ui::TabOp::Open { label },
-        });
-        Ok(())
+        Ctx::submit(self, crate::Op::TabOpen { id, label }).map(|_| ())
     }
-
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
-        self.state.ui.send(crate::ui::Msg::Tab {
-            key: crate::ui::tab_key(&self.name, &id),
-            op: crate::ui::TabOp::Push { lines },
-        });
-        Ok(())
+        Ctx::submit(self, crate::Op::TabUpdate { id, lines }).map(|_| ())
     }
-
     fn tab_focus_inner(&mut self, id: String) {
-        self.state.ui.send(crate::ui::Msg::Tab {
-            key: crate::ui::tab_key(&self.name, &id),
-            op: crate::ui::TabOp::Focus,
-        });
+        let _ = Ctx::submit(self, crate::Op::TabFocus { id });
     }
-
     fn tab_close_inner(&mut self, id: String) {
-        self.state.ui.send(crate::ui::Msg::Tab {
-            key: crate::ui::tab_key(&self.name, &id),
-            op: crate::ui::TabOp::Close,
-        });
+        let _ = Ctx::submit(self, crate::Op::TabClose { id });
     }
-
     fn progress_inner(&mut self, key: String, text: Option<String>) {
-        let key = format!("{}:{key}", self.name);
-        self.state
-            .ui
-            .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
-                key,
-                text,
-                retry: None,
-            }));
+        let _ = Ctx::submit(self, crate::Op::Progress { key, text });
     }
 
     fn log_inner(&mut self, level: u8, message: String) {
@@ -511,7 +449,7 @@ impl Ctx {
     /// （靠 `Asking` 的 drop 保证连 panic 都能降旗）。
     ///
     /// `Err` 的三种情况对所有调用方都是「没问成」：没有前端 / 用户 `Esc` / 回合被取消。
-    fn ask_inner(&mut self, ask: crate::ui::Ask) -> Result<String, String> {
+    fn ask_inner(&mut self, ask: crate::Op) -> Result<String, String> {
         use std::sync::atomic::Ordering::Relaxed;
         let epoch = self.epoch.clone();
         epoch.awaiting.store(true, Relaxed);
@@ -525,7 +463,10 @@ impl Ctx {
             }
         }
         let _lower = Lower(epoch);
-        crate::ui::ask_on(&self.state.ui, ask, self.cancel.as_ref()).map_err(|e| e.to_string())
+        match Ctx::submit(self, ask)? {
+            crate::Receipt::Answer(s) => Ok(s),
+            _ => unreachable!(),
+        }
     }
 
     /// 嵌套调另一个工具（**sync**：我们本来就在阻塞线程上，`block_on` 是安全的）。
@@ -950,48 +891,20 @@ impl LoadedExtension {
         }
     }
 
-    /// 把一个事件交给扩展：**读**（`host.event-kind` / `event-data`）或**改**（`event-set-data`）。
-    ///
-    /// 返回 `Some(理由)` = **否决**（只有 `tool_call` 有含义）。改写直接写回 `event`：
-    /// guest 调 `event-set-data` → 宿主把 JSON 应用到栈顶那份 → 这里 pop 出来写回调用方。
-    ///
-    /// **fail-open**：guest 抛错 / trap 一律放行 + 一条告警（拦不住不能把回合卡死 ——
-    /// 与以前的 pyplugin 同一条口径）。
-    pub fn on_event(&self, event: &mut crate::event::Event) -> Option<String> {
-        let mut store = self.store.lock_ok();
-        // 槽先挂上：guest 在回调里读/改的就是这一份
-        let slot = event_slot(&store.data_mut().ctx);
-        slot.stack.lock_ok().push(event.clone());
-        // 常驻 store 的 deadline 是**每次回调重装**的：不装的话第一次心跳就过期（见 `arm`）。
-        arm(&mut store, EXT_EVENT_LIMIT);
-        let result = self.instance.pie_ext_events().call_on_event(&mut *store);
-        let changed = slot.stack.lock_ok().pop();
-        match result {
-            Ok(verdict) => {
-                if let Some(changed) = changed {
-                    *event = changed;
-                }
-                verdict
-            }
-            Err(e) => {
-                crate::notice::warn(format!("[wasm:{}] on-event 失败（放行）：{e}", self.name));
-                None
-            }
-        }
-    }
-
     // 嵌套工具和后台流可能在 guest 持锁时发出。跳过忙碌的实例，防止自锁。
-    pub(crate) fn on_fact(&self, name: &str, data: &mut Value, writable: bool) -> Option<String> {
+    pub(crate) fn on_event(&self, name: &str, data: &mut Value, ctx: &Ctx) -> Option<String> {
         let Ok(mut store) = self.store.try_lock() else {
             return None;
         };
+        store.data_mut().ctx.session = ctx.session.clone();
+        store.data_mut().ctx.config = ctx.config.clone();
+        store.data_mut().ctx.session_dir = ctx.session_dir.clone();
         let owner = std::ptr::from_ref(&store.data().ctx) as usize;
         FRAMES.with_borrow_mut(|stack| {
             stack.push(Frame {
                 owner,
                 kind: name.into(),
                 data: data.clone(),
-                writable,
             })
         });
         arm(&mut store, EXT_EVENT_LIMIT);
@@ -999,7 +912,7 @@ impl LoadedExtension {
         let frame = FRAMES.with_borrow_mut(|stack| stack.pop().unwrap());
         match result {
             Ok(reason) => {
-                if writable && reason.is_none() {
+                if reason.is_none() {
                     *data = frame.data
                 }
                 reason
@@ -1013,25 +926,15 @@ impl LoadedExtension {
 
     /// 这个扩展要收哪些事件名（guest 自报；自报失败 = 空名单，什么也收不到）。
     ///
-    /// 名单先过一遍词表（[`crate::event::wanted_names`]）：报了不存在的名字只告警 + 剔掉。
     pub fn subscribe(&self) -> Vec<String> {
         let mut store = self.store.lock_ok();
         arm(&mut store, EXT_EVENT_LIMIT);
         match self.instance.pie_ext_events().call_subscribe(&mut *store) {
             Ok(names) => {
                 use crate::event::Topic;
-                let (modern, legacy): (Vec<_>, Vec<_>) =
-                    names.into_iter().partition(|n| n.contains('/'));
-                let mut out = crate::event::wanted_names(legacy);
-                for name in modern {
-                    if matches!(
-                        name.as_str(),
-                        "input/before" | "turn/before" | "tool/before" | "tool/after"
-                    ) {
-                        if !out.contains(&name) {
-                            out.push(name)
-                        }
-                    } else if Topic::valid(&name) {
+                let mut out = Vec::new();
+                for name in names {
+                    if Topic::valid(&name) {
                         for t in Topic::ALL {
                             if t.matches(&name) && !out.iter().any(|s| s == t.name()) {
                                 out.push(t.name().into());
@@ -1538,7 +1441,7 @@ mod tests {
         );
     }
 
-    /// 扩展（`events` facet）：常驻实例收到 `tool_call` 后可以**否决**。
+    /// 扩展（`events` facet）：常驻实例收到 `tool/requested` 后可以**否决**。
     ///
     /// 用 `PIE_WASM_EXT` 指向一个导出 `events.on-tool-call` 的组件（见本文件头部）。
     #[tokio::test]
@@ -1560,28 +1463,25 @@ mod tests {
             session: view.clone(),
             ..Ctx::default()
         };
-        let loaded = crate::wasm::LoadedExtension::load(std::path::Path::new(&ext), ctx)
+        let loaded = crate::wasm::LoadedExtension::load(std::path::Path::new(&ext), ctx.clone())
             .expect("扩展装不起来");
 
         // 命中策略 → 否决（理由原样回给宿主）
-        let mut deny = crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
-            id: "call-1".into(),
-            name: "bash".into(),
-            arguments: r#"{"command":"rm -rf /tmp/x"}"#.into(),
-        });
-        let verdict = loaded.on_event(&mut deny);
+        let mut deny = serde_json::json!({"call_id":"call-1","name":"bash","arguments":{"command":"rm -rf /tmp/x"}});
+        let verdict = loaded.on_event("tool/requested", &mut deny, &ctx);
         assert!(
             verdict.as_deref().is_some_and(|r| r.contains("策略拒绝")),
             "该被否决：{verdict:?}"
         );
 
         // 没命中 → 放行
-        let mut allow = crate::event::Event::Turn(crate::event::TurnEvent::ToolCall {
-            id: "call-2".into(),
-            name: "bash".into(),
-            arguments: r#"{"command":"ls"}"#.into(),
-        });
-        assert!(loaded.on_event(&mut allow).is_none(), "不该否决");
+        let mut allow =
+            serde_json::json!({"call_id":"call-2","name":"bash","arguments":{"command":"ls"}});
+        assert!(
+            loaded
+                .on_event("tool/requested", &mut allow, &ctx)
+                .is_none()
+        );
 
         // 按键拦截：扩展只认 ctrl+t，别的放行
         let key = |code: &str, ctrl: bool| crate::wasm::KeyInput {

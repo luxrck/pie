@@ -109,7 +109,7 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 
 /// `serde_json::Value` → Python 对象（dict / list / str / int / float / bool / None）。
 ///
-/// 走它而不是给每个类型写 pyclass：`Message` / `TurnEvent` / `Usage` / `Config` 在 Rust 侧
+/// 走它而不是给每个类型写 pyclass：`Message` / `Fact` / `Usage` / `Config` 在 Rust 侧
 /// 本来就都是 serde 的，字段名又与落盘的 dict 形状对齐 → 桥接零维护。
 pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     Ok(match value {
@@ -403,10 +403,10 @@ fn version() -> &'static str {
 
 /// 事件名清单（= `session.on(kind, cb)` 的 `kind`；`"*"` 之外的值都来自这里）。
 ///
-/// 唯一事实来源是 Rust 的 `Event::NAMES` —— 别在 Python 侧手抄名单。
+/// 唯一事实来源是 Rust 的 `Topic::ALL` —— 别在 Python 侧手抄名单。
 #[pyfunction]
 fn event_names() -> Vec<&'static str> {
-    pie::event::Event::NAMES.to_vec()
+    pie::event::Topic::ALL.iter().map(|t| t.name()).collect()
 }
 
 #[pymodule]
@@ -427,6 +427,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyConfig>()?;
     m.add_class::<PyEvent>()?;
+    m.add_class::<event::PyCtx>()?;
     m.add_class::<PyLlmClient>()?;
     m.add_class::<PyRegistry>()?;
     m.add_class::<PySession>()?;

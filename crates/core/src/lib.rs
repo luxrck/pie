@@ -11,16 +11,18 @@
 //!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
 //!   - [`session`] —— 会话 JSONL + resume + **回合循环**（`Session::aturn`，原 loop.rs 已并入）
 //!   - [`context`] —— 三级压缩 + 落盘指针 + gc（绑定在用 `CompactMode`）
-//!   - [`event`] —— 事件词汇表（`TurnEvent` / `ChunkEvent` / `CompactEvent` / `SessionEvent`）+ 观察信封 `Event`
-//!     —— **有意公开**：订阅事件（`EventBus` / `Subscription` / `to_wire`）是从外面观察会话的唯一途径
+//!   - [`event`] —— 域事件订阅、公开通知与单轮输出帧。
+//!   - [`ctx`] —— 工具和扩展共用的会话快照与状态。
 //!   - `header` —— **内部**：工具结果的头区（`header! { … }` 块 + 空行 + 正文）
-//!   - `action`  —— **内部**：扩展「改实例」的动作通道（宿主发意图 → 落到 `Session` 已有的方法上）
+//!   - [`op`] —— 工具及扩展通过 [`Ctx::submit`] 提交的宿主操作。
 //!   - [`cancel`]  —— 取消信号（TUI 的 Esc；绑定在用 `Cancel`）
 //!   - [`notice`]  —— 一行通知/诊断的出口（`tracing`；TUI 期间不碰 stderr）
 //!   - `arch`    —— **内部**：平台专场（目前只有 OHOS：`getsockopt` 兜底）
 //!
-/// **内部模块**（`pub(crate)`）：扩展「改实例」的动作通道。
-pub(crate) mod action;
+pub mod ctx;
+pub mod op;
+pub use ctx::Ctx;
+pub use op::{Op, Receipt};
 /// **内部模块**（`pub(crate)`）：平台专场（OHOS 兜底）。
 pub(crate) mod arch;
 pub(crate) mod attach;

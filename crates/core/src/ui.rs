@@ -20,7 +20,9 @@ use crate::sync::LockExt;
 // ================================================================ 一、结构化消息
 
 /// 扩展 tab 里一行的**样式档**（跨 wasm 边界仍是 `u8`，进来时转成这个 enum）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TabStyle {
     /// 正文（无装饰）。
@@ -53,7 +55,7 @@ impl TryFrom<u8> for TabStyle {
 }
 
 /// 扩展 tab 的一行：**原样**显示（不解析 markdown）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TabLine {
     pub text: String,
@@ -61,7 +63,7 @@ pub struct TabLine {
 }
 
 /// 一个可选项（`select` 的一行；`confirm` 的两个按钮是它现造的）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Choice {
     /// 回给调用方的标识（不是下标：调用方不用跟数组对齐，将来做模糊过滤也不会错位）。
@@ -181,18 +183,30 @@ impl Ask {
     }
 }
 
-/// 发给前端的一条消息（四个子域：tab / 状态段 / 提问 / 叙事帧）。
+/// 发给前端的通知、tab、状态段、提问和叙事帧。
 ///
 /// 名字就叫 `Msg` —— 模块名已经是 `ui`，再叫 `UiMsg` 只是把 “UI” 说两遍。
 /// tab 的 `key` 见 [`tab_key`]，状态段的见 [`status_key`]。
 /// 没有 `Clone` / `PartialEq`：`Ask` 里握着一条 `Sender`，那是**一次性的**。
 pub enum Msg {
+    Notify {
+        text: String,
+    },
     /// 对某个扩展 tab 做一件事（`key` 见 [`tab_key`]）。
-    Tab { key: String, op: TabOp },
+    Tab {
+        key: String,
+        op: TabOp,
+    },
     /// 状态栏的具名段：`None` = 摘掉那一段。
-    Status { key: String, text: Option<String> },
+    Status {
+        key: String,
+        text: Option<String>,
+    },
     /// 问用户一个问题：前端显示出来后，用户答完，答案从 `reply` 回给 [`ask`]。
-    Ask { ask: Ask, reply: Sender<Answer> },
+    Ask {
+        ask: Ask,
+        reply: Sender<Answer>,
+    },
     /// **叙事帧**（进度 / 流式输出 / 重试）：高频、会就地刷新或被撤销，
     /// 所以它们和上面那些“结构化消息”共用一条出口、但有自己的一套形状（见 [`Notice`]）。
     Notice(Notice),
@@ -260,10 +274,13 @@ impl Port {
         }
     }
     pub(crate) fn stream(&self, key: &str, chunk: String) {
-        self.bus.emit(
-            crate::event::Topic::ToolDelta,
-            || serde_json::json!({"call_id":key,"delta":chunk}),
-        );
+        if let Some(bus) = self.bus.get() {
+            bus.emit(
+                crate::event::Topic::ToolDelta,
+                || serde_json::json!({"call_id":key,"delta":chunk}),
+            );
+            return;
+        }
         self.send(Msg::Notice(Notice::Stream {
             key: key.into(),
             chunk,

@@ -33,6 +33,9 @@ interface host {
     /// 会话投影。
     session: func() -> session-view;
 
+    /// 与 Rust Ctx::submit 共用操作名。params 和回执均为 JSON。
+    submit: func(method: string, params: string) -> result<string, string>;
+
     /// 会话是否已被取消（`Esc` / `p.cancel()`）。**廉价**，可以放内循环里轮询。
     is-cancelled: func() -> bool;
 
@@ -138,21 +141,19 @@ interface host {
 ///   - 放在 `host` 里靠 `event-` 前缀分组，guest 侧写出来是 `host::event_set_data(...)`，容易误以为
 ///     “能拿到事件对象”。单独一个 interface → `current_event::set_data(...)`，命名空间就是对的。
 interface current-event {
-    /// 当前事件的**名字**（`turn_start` / `tool_call` / `cwd_changed` …，与 Python 绑定同一份词表）。
+    /// 当前事件的**名字**（`turn/started` / `tool/requested` / `cwd/changed` …，与 Python 绑定同一份词表）。
     ///
     /// ⚠ **只在 `events.on-event` 回调内有效**（其余时候是空串）：宿主在调 `on-event` 前把
     /// 事件放进来，返回后取走。同一个回调里的事件从头到尾是**同一份**（可以读完再改）。
     kind: func() -> string;
 
-    /// 当前事件的**线上 JSON**（与 Python 绑定 / 宿主协议同一个 dict；`tool_call` 的 `arguments`
+    /// 当前事件的**线上 JSON**（与 Python 绑定 / 宿主协议同一个 dict；`tool/requested` 的 `arguments`
     /// 已经是**解析后的对象**，改它就用对象或字符串都行）。
     data: func() -> string;
 
     /// **改写**当前事件（整份 JSON 交回）。
     ///
-    /// 只对「动作前」的事件生效：现在只有 `tool_call` 的 `name` / `arguments` 会被应用
-    /// （换工具、改参数），其余事件交回来等于没改（白名单在宿主侧）。要**否决**当前调用，
-    /// 不从 `on-event` 返回理由（那条不是改）。
+    /// 可写字段见 docs/events.md。宿主校验后按注册顺序传给下一个订阅者。
     set-data: func(data: string);
 }
 
@@ -172,14 +173,10 @@ interface events {
     /// 宿主**只发报过的**：名单外的名字一个字节都不跳进 wasm（两个增量事件尤其贵）。
     /// 不在词表里的名字 → 一条告警 + 忽略。
     ///
-    /// ⚠ **想否决 / 改写 `tool_call` 就必须报它**（现在否决与观察是同一个回调）。
+    /// ⚠ **想否决 / 改写 `tool/requested` 就必须报它**（现在否决与观察是同一个回调）。
     subscribe: func() -> list<string>;
 
-    /// 收到一个事件：**读**用 `host.event-kind` / `host.event-data`，
-    /// **改**用 `host.event-set-data`（只有 `tool_call` 的 `name` / `arguments` 会被应用）。
-    ///
-    /// 返回 `some(理由)` = **否决**（只对 `tool_call` 有含义：那次调用不执行，历史落成
-    /// `[策略拒绝] 理由`）；`none` = 通过（改了参数就是改了参数）。
+    /// 用 current-event 读写。返回理由可以拒绝 input/submitted、tool/requested 或 step/started。
     on-event: func() -> option<string>;
 
     /// 拦截一个按键。返回 `true` = **消费掉**（输入框看不到它）。
