@@ -96,19 +96,10 @@ pi 有 `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` �
 2. 泛型能力集会污染所有签名（`Ctx` 是按值 clone 反复传的）；
 3. 三层类型唯一的受益者是 in-tree 调用方，而 in-tree 只有 5 个内置工具，纪律就够。
 
-代价：`Option` 的错从编译期挪到运行期。缓解：给一组门面方法（`ctx.notify(..)` / `ctx.execute_tool(..)`）
-内部 `ok_or(Unavailable)`，让调用方写不出裸 `unwrap`。
+### 3.2 运行时能力
 
-### 3.2 **没有权限分层**
-
-「所有扩展都能访问所有功能」。唯一的门控是**存在性**，不是权限：
-
-| 模式 | `Ctx::ui` |
-| --- | --- |
-| TUI | `Some` |
-| `-p` 一次性 / `--mode json` | `None` |
-
-没有前端时，要求回答的 UI 操作立即返回错误。调用方决定如何处理。
+`Ctx` 的字段见[执行上下文](events.md#执行上下文)。`host.session()` 返回可读快照，WIT 不暴露完整 Rust 配置。
+`host.call-tool` 需要可用的工具注册表。没有前端时，要求回答的 UI 操作立即返回错误。
 
 ### 3.3 **不能「直接暴露 `Session` / `Pie`」**
 
@@ -266,8 +257,8 @@ world tool      { import host; export manifest: func() -> string; export run: fu
 
 实现要点（都是实测踩出来的）：
 
-- **`Store` 的数据就是 `Ctx`**（再包一层 `StoreData { ctx, wasi, table }`，用 `HasData` 投影成
-  `&mut Ctx`）→ **不需要 `ctx_id` 路由表**：一个 store 只服务一次调用。
+- 每个 `Store` 拥有自己的 `StoreData`，其中保存 `Ctx`、WASI 上下文、资源表、当前事件和用户等待时长。
+  两个 WIT world 的 host 接口直接读取对应的 `StoreData`。常驻扩展在进入事件回调前刷新会话和配置快照。
 - **必须挂 `wasmtime-wasi`**：guest 是 `wasm32-wasip2`（带 std），任何真组件都会 import
   `wasi:io/poll` / `wasi:cli`，不挂连**实例化**都过不去。
 - **沙箱面（v1）**：`WasiCtxBuilder::new()` 的默认值正好是对的 —— stdin 关、**stdout/stderr 丢弃**
@@ -277,7 +268,7 @@ world tool      { import host; export manifest: func() -> string; export run: fu
   既不吃 tokio worker，也不用碰 async ABI。
 
 ✅ `sleep` 也接了（**sync、有界**：取消时提前返回 `err`）。
-⚠ 还没有的：`call-tool`（嵌套调用，要 `Ctx.tools` + 拒绝重入当前实例）。async ABI 故意不用，见 §5.1.1。
+`call-tool` 通过 `ctx.tools` 调用其他工具，拒绝直接自调用，并限制嵌套深度。
 
 ✅ **manifest 由组件自己报（2026-12 改）**：`export manifest: func() -> string`，返回
 `{"contract": 1, "tools": [ … ]}`（单条的形状与 bin 工具的 `--schema` **同一份**，代码里共用
@@ -407,30 +398,17 @@ loop { if host.is-cancelled() { … }; if 条件 { break }; host.sleep(200)?; }
 `sleep` 是 **sync**（宿主这条线程本来就是阻塞线程），取消时返回 `err`。
 以后真要 async（不占线程），再按上面 1/2 两步上，语义不变。
 
-#### 5.1.2 等用户**不算**超时（`EpochControl`，✅ 已落地）
+#### 5.1.2 等待用户的时间不计入硬超时
 
-`select` / `confirm` / `input` 是 **sync** 的：guest 停在 host 调用里等用户，不需要 async ABI
-（宿主这条线程本来就是阻塞线程，`ui::ask` 分片 100ms 醒一次查取消）。
+Wasmtime 引擎每 10 ms 推进一次 epoch。每次进入 guest 前，`arm` 设置本次调用的 deadline，
+同时清零当前实例的 `user_wait`。即使 guest 陷入死循环，Wasmtime 也能在检查点中断执行。
 
-但这里有个真坑，写下来免得以后「优化」掉：
+`confirm`、`select`、`input` 及对应的 `host.submit` 操作都在 `ask_inner` 里等待前端答复。
+等待期间 guest 暂停，引擎的心跳继续。恢复后，宿主把这段时间累加到当前 `StoreData`。
+到达 deadline 时，回调用总耗时减去用户等待时长，只给剩余执行时间。预算用尽就中断。
 
-> **epoch 心跳不管 wasm 在不在跑都在加。** 用户对着对话框想三分钟，一答完 wasm 恢复执行，
-> 第一个 epoch 检查就撞上已经过期的 deadline → 当场 trap，那次工作全白做。
-
-修法不能只是「等待期间续命」：等待期间 wasm 根本没在跑，**回调不会被调用**。所以 `Ctx.epoch`
-（`EpochControl`）记三样，回调按顺序判：
-
-```
-rearm（刚等完）  → Continue(整份预算)   // 等待的时间本来就不该计入
-awaiting（正在等）→ Continue(1)          // 饿不死，但用户不答它也跑不下去
-否则            → Interrupt            // 与默认行为等价
-```
-
-语义代价（要认）：**问过一次之后预算重新开始**。guest 不能靠反复弹对话框逃避超时 —— 每次都要人答，
-而 `Esc` 就能停。
-
-回归测试：`wasm::tests::waiting_for_the_user_does_not_burn_the_epoch_budget`
-（1 秒预算，用户「想」1.2s，断言正常跑完；没有 `rearm` 这条会红）。
+例如预算为 1 秒，调用先运行 0.3 秒，再等用户 5 秒，恢复后约剩 0.7 秒。
+并行调用、嵌套调用及常驻扩展的下一次回调都有独立的计时记录。
 
 ### 5.2 明确不做
 
@@ -588,7 +566,7 @@ input:   func(prompt: string, placeholder: option<string>, secret: bool) -> resu
 | `Esc` | **只取消当前那一个**，接着弹下一个（想全推掉就继续按） |
 | `Ctrl+C` | 撤掉**所有**问题 + 停回合，**不退出进程**（连按两次才退） |
 
-**实现要点**：`ui::ask` 分片阻塞（100ms 一片查取消）；等之前立 `Ctx.epoch.awaiting`（§5.1.2）。
+**实现要点**：`ui::ask` 分片阻塞（100ms 一片查取消）；等待时间由当前实例单独记录（§5.1.2）。
 `input` 用**自己的单行缓冲**，不碰主编辑框（复用就得存取草稿，边界一堆）；`secret` 只改显示。
 
 **别在自动回调里无脑调它**：`select` 会把那个工具调用（乃至 `on-tool-call` 钩子）卡在等人上 ——
@@ -685,7 +663,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 | 1 | ✅ 已做（2026-12）：`ToolCtx → Ctx` 改名（110 处）+ 加 `session` / `actions` 字段（`SessionView` 也在这一步） | `cargo test` 逐字全绿（零行为变化） |
 | 2 | ✅ 已做（2026-12）：`Pie::cancelled()` → `is_cancelled()`（含 Python 绑定） | 全仓一套取消语义 |
 | 3 | Registry 瘦身 —— **3b 已被实际路线吸收**：`pyplugin` / `shplugin` 整个删掉之后，`extensions` / `actions` 两张旁表**已经不存在了**；替代品是「扩展实例按会话持有」（`Session::attach_wasm_extensions` + `SessionState` 槽），不需要 `Provider` trait | ✅ 全绿 |
-| 4 | wasm 执行器 —— **拆三步**：<br>4a ✅ engine 共享 + `Component` 按 mtime 缓存 + epoch 心跳与 deadline + 一次调用一个 `Store`<br>4b-1 ✅ **WASI 挂上** + `bindgen!` + `StoreData` 投影 + 沙箱面（stdout/stderr 丢弃、无 env、无网、cwd 只读预开）<br>4b-2 ✅ `sleep`（sync、有界、取消提前返回）—— async ABI **故意不用**（§5.1.1）<br>4b-3 ✅ `call-tool`（`Ctx.tools` + `Ctx.depth` + `MAX_TOOL_DEPTH=4` + 拒自调用） | ✅ 冒烟 3 条全绿；死循环 guest 被 epoch 打死、不卡主进程 |
+| 4 | wasm 执行器 —— **拆三步**：<br>4a ✅ engine 共享 + `Component` 按 mtime 缓存 + epoch 心跳与 deadline + 一次调用一个 `Store`<br>4b-1 ✅ **WASI 挂上** + `bindgen!` + `StoreData` 投影 + 沙箱面（stdout/stderr 丢弃、无 env、无网、cwd 只读预开）<br>4b-2 ✅ `sleep`（sync、有界、取消提前返回）—— async ABI **故意不用**（§5.1.1）<br>4b-3 ✅ `call-tool`（`Ctx.tools` + `ctx.call.depth` + `MAX_TOOL_DEPTH=4` + 拒自调用） | ✅ 冒烟 3 条全绿；死循环 guest 被 epoch 打死、不卡主进程 |
 | 5 | ✅ WIT v1 的 **tool facet** 跑通（9 个 host import + `run`） | ✅ 冒烟：真 guest 读到会话投射 / 调 `sleep` / 嵌套 `read` / 交回 `state` |
 | 6 | ✅ **v1 的 UI 面全齐**：`events` facet（`on-tool-call` 否决 + `on-key` 含护栏 + 2026-12-13 的 `subscribe()` / `on-event`）+ `notify` / `status` / `progress` / `tab_panel` | ✅ 冒烟：扩展否决 `rm`、`ctrl+t` 被消费；`status`/`progress`/`tab` 到达 sink |
 | 7 | ✅ 删 `pyplugin` / `shplugin`（宿主传输只留 repl 那一半，已搬进 `src/repl/`） | ✅ 全绿 |

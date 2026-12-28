@@ -36,8 +36,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use wasmtime::component::{Component, Linker};
@@ -45,7 +45,7 @@ use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::sync::LockExt;
-use crate::tools::{CallFn, Ctx, Registry, SessionView, Status, ToolError, ToolOutput};
+use crate::tools::{CallFn, Ctx, Registry, Status, ToolError, ToolOutput};
 
 /// 一次 guest 调用的**硬上限**（epoch 兜底；合作式取消是主路径，见模块头）。
 pub const HARD_LIMIT: Duration = Duration::from_secs(120);
@@ -87,31 +87,32 @@ mod bindings_ext {
 
 // ---------------------------------------------------------------- host imports
 
-/// **guest 能调的四样**。`Store` 的数据就是 `Ctx`，所以这里直接读这次调用的上下文。
+/// 两个 WIT world 的 host 接口都由当前实例的 StoreData 实现。
 ///
 /// 一条纪律：host import **不许 panic**（panic 会带崩整次调用），也不许阻塞很久 ——
 /// 它们跑在跑 guest 的那条线程上。
-impl bindings::pie::ext::host::Host for Ctx {
+impl bindings::pie::ext::host::Host for StoreData {
     fn session(&mut self) -> bindings::pie::ext::host::SessionView {
         bindings::pie::ext::host::SessionView {
-            id: self.session.id.clone(),
-            path: self.session.path.display().to_string(),
-            cwd: self.session.cwd.display().to_string(),
-            model: self.session.model.clone(),
-            effort: self.session.effort.clone(),
-            turn_count: self.session.turn_count as u64,
-            title: self.session.title.clone(),
+            id: self.ctx.session.id.clone(),
+            path: self.ctx.session.path.display().to_string(),
+            cwd: self.ctx.session.cwd.display().to_string(),
+            model: self.ctx.session.model.clone(),
+            effort: self.ctx.session.effort.clone(),
+            turn_count: self.ctx.session.turn_count as u64,
+            title: self.ctx.session.title.clone(),
         }
     }
 
     fn is_cancelled(&mut self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        self.ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
     fn state(&mut self) -> String {
-        self.state
+        self.ctx
+            .state
             .tool_states()
-            .get(&self.name)
+            .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
     }
@@ -123,7 +124,7 @@ impl bindings::pie::ext::host::Host for Ctx {
             crate::Op::Confirm { .. } | crate::Op::Select { .. } | crate::Op::Input { .. } => {
                 crate::Receipt::Answer(self.ask_inner(op)?)
             }
-            _ => Ctx::submit(self, op)?,
+            _ => self.ctx.submit(op)?,
         };
         serde_json::to_string(&receipt).map_err(|e| e.to_string())
     }
@@ -133,7 +134,7 @@ impl bindings::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        let _ = Ctx::submit(self, crate::Op::Status { key, text });
+        let _ = self.ctx.submit(crate::Op::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -216,62 +217,36 @@ impl bindings::pie::ext::host::Host for Ctx {
     }
 }
 
-/// `current-event` interface（**import**）：guest 读/改“当前事件”。
-///
-/// 单独一个 interface 而不是塞进 `host`：命名空间就是 `current_event::set_data(...)`，
-/// 不会让人误以为“能拿到事件对象”（我们只有“当前这一个”，见 `FRAMES`）。
-impl bindings::pie::ext::current_event::Host for Ctx {
+/// 仅在同步事件回调期间，当前实例可以读写自己的事件。
+impl bindings::pie::ext::current_event::Host for StoreData {
     fn kind(&mut self) -> String {
-        current_kind(self)
+        self.event
+            .as_ref()
+            .map(|event| event.kind.clone())
+            .unwrap_or_default()
     }
 
     fn data(&mut self) -> String {
-        current_data(self)
+        self.event
+            .as_ref()
+            .map(|event| event.data.to_string())
+            .unwrap_or_default()
     }
 
     fn set_data(&mut self, data: String) {
-        rewrite_current(self, &data);
-    }
-}
-
-// 并行的任务 watcher 与模型线程不能互相覆盖事件。WIT 同步调用，按本线程和 store 中的 ctx 隔离。
-struct Frame {
-    owner: usize,
-    kind: String,
-    data: Value,
-}
-thread_local! {
-    static FRAMES:std::cell::RefCell<Vec<Frame>>=const{std::cell::RefCell::new(Vec::new())};
-}
-fn frame<T>(ctx: &Ctx, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
-    FRAMES.with_borrow_mut(|frames| {
-        frames
-            .last_mut()
-            .filter(|v| v.owner == std::ptr::from_ref(ctx) as usize)
-            .map(f)
-    })
-}
-
-fn current_kind(ctx: &Ctx) -> String {
-    frame(ctx, |f| f.kind.clone()).unwrap_or_default()
-}
-
-fn current_data(ctx: &Ctx) -> String {
-    frame(ctx, |f| f.data.to_string()).unwrap_or_default()
-}
-
-fn rewrite_current(ctx: &Ctx, data: &str) {
-    match serde_json::from_str(data) {
-        Ok(value) => {
-            frame(ctx, |f| f.data = value);
+        let Some(event) = &mut self.event else {
+            return;
+        };
+        match serde_json::from_str(&data) {
+            Ok(value) => event.data = value,
+            Err(e) => crate::notice::warn(format!("event-set-data 不是合法 JSON（忽略）：{e}")),
         }
-        Err(e) => crate::notice::warn(format!("event-set-data 不是合法 JSON（忽略）：{e}")),
     }
 }
 
 /// extension 世界的 host 接口：与 tool 世界**同一个 WIT 接口**，所以行为必须一致 ——
 /// 两套 trait 是 `bindgen!` 按 world 分别生成的，只能实现两遍，逻辑全转发到 `*_inner`。
-impl bindings_ext::pie::ext::host::Host for Ctx {
+impl bindings_ext::pie::ext::host::Host for StoreData {
     fn session(&mut self) -> bindings_ext::pie::ext::host::SessionView {
         let v = bindings::pie::ext::host::Host::session(self);
         bindings_ext::pie::ext::host::SessionView {
@@ -286,13 +261,14 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
     }
 
     fn is_cancelled(&mut self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        self.ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
     fn state(&mut self) -> String {
-        self.state
+        self.ctx
+            .state
             .tool_states()
-            .get(&self.name)
+            .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
     }
@@ -306,7 +282,7 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        let _ = Ctx::submit(self, crate::Op::Status { key, text });
+        let _ = self.ctx.submit(crate::Op::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -386,50 +362,55 @@ impl bindings_ext::pie::ext::host::Host for Ctx {
 }
 
 /// `current-event`（**两个世界各一份 trait**，逻辑与 tool 世界同一份）。
-impl bindings_ext::pie::ext::current_event::Host for Ctx {
+impl bindings_ext::pie::ext::current_event::Host for StoreData {
     fn kind(&mut self) -> String {
-        current_kind(self)
+        bindings::pie::ext::current_event::Host::kind(self)
     }
 
     fn data(&mut self) -> String {
-        current_data(self)
+        bindings::pie::ext::current_event::Host::data(self)
     }
 
     fn set_data(&mut self, data: String) {
-        rewrite_current(self, &data);
+        bindings::pie::ext::current_event::Host::set_data(self, data);
     }
 }
 
-impl Ctx {
+impl StoreData {
     /// `notify` 的唯一实现（两个世界的 Host 都转发到这儿）。
     fn notify_user(&mut self, level: u8, message: &str) {
         let _ = level;
         if self
+            .ctx
             .submit(crate::Op::Notify {
                 text: message.into(),
             })
             .is_err()
         {
-            crate::notice::warn(format!("[{}] {message}", self.name));
+            crate::notice::warn(format!("[{}] {message}", self.ctx.call.name));
         }
     }
 
     // —— tab：两个世界各有自己的 `TabLine` 类型，所以逻辑只写一份，两边各自转换成
     //    `crate::ui::TabLine` 再进来。
     fn tab_open_inner(&mut self, id: String, label: String) -> Result<(), String> {
-        Ctx::submit(self, crate::Op::TabOpen { id, label }).map(|_| ())
+        self.ctx
+            .submit(crate::Op::TabOpen { id, label })
+            .map(|_| ())
     }
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
-        Ctx::submit(self, crate::Op::TabUpdate { id, lines }).map(|_| ())
+        self.ctx
+            .submit(crate::Op::TabUpdate { id, lines })
+            .map(|_| ())
     }
     fn tab_focus_inner(&mut self, id: String) {
-        let _ = Ctx::submit(self, crate::Op::TabFocus { id });
+        let _ = self.ctx.submit(crate::Op::TabFocus { id });
     }
     fn tab_close_inner(&mut self, id: String) {
-        let _ = Ctx::submit(self, crate::Op::TabClose { id });
+        let _ = self.ctx.submit(crate::Op::TabClose { id });
     }
     fn progress_inner(&mut self, key: String, text: Option<String>) {
-        let _ = Ctx::submit(self, crate::Op::Progress { key, text });
+        let _ = self.ctx.submit(crate::Op::Progress { key, text });
     }
 
     fn log_inner(&mut self, level: u8, message: String) {
@@ -439,31 +420,15 @@ impl Ctx {
             1 => "info",
             _ => "warn",
         };
-        crate::notice::warn(format!("[wasm:{}][{tag}] {message}", self.name));
+        crate::notice::warn(format!("[wasm:{}][{tag}] {message}", self.ctx.call.name));
     }
 
-    /// 问用户（`select` / `confirm` / `input` 共用）。
-    ///
-    /// **阻塞**：guest 停在这个 host 调用里等回答（三个对话框都是 sync，不需要 async ABI）。
-    /// 等之前把 `awaiting_user` 立起来——epoch 回调靠它判断「这段等待不该计入硬超时」
-    /// （靠 `Asking` 的 drop 保证连 panic 都能降旗）。
-    ///
-    /// `Err` 的三种情况对所有调用方都是「没问成」：没有前端 / 用户 `Esc` / 回合被取消。
+    /// WIT 调用是同步的。恢复执行后只扣除这次等待，不重置已用的执行预算。
     fn ask_inner(&mut self, ask: crate::Op) -> Result<String, String> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let epoch = self.epoch.clone();
-        epoch.awaiting.store(true, Relaxed);
-        // 等完之后**先立 `rearm` 再降 `awaiting`**：等待期间 wasm 没在跑，回调根本不会被调用，
-        // 所以已过期的 deadline 只能靠「下一次检查给一份新预算」来救（见 `EpochControl`）。
-        struct Lower(Arc<crate::tools::EpochControl>);
-        impl Drop for Lower {
-            fn drop(&mut self) {
-                self.0.rearm.store(true, Relaxed);
-                self.0.awaiting.store(false, Relaxed);
-            }
-        }
-        let _lower = Lower(epoch);
-        match Ctx::submit(self, ask)? {
+        let start = Instant::now();
+        let result = self.ctx.submit(ask);
+        self.user_wait += start.elapsed();
+        match result? {
             crate::Receipt::Answer(s) => Ok(s),
             _ => unreachable!(),
         }
@@ -471,12 +436,12 @@ impl Ctx {
 
     /// 嵌套调另一个工具（**sync**：我们本来就在阻塞线程上，`block_on` 是安全的）。
     fn call_tool_inner(&mut self, name: String, args: String) -> Result<String, String> {
-        let Some(invoker) = self.tools.clone() else {
+        let Some(invoker) = self.ctx.tools.clone() else {
             return Err("这次调用没有嵌套工具能力（没有会话注册表）".to_string());
         };
         let args: Value = serde_json::from_str(&args)
             .map_err(|e| format!("`call-tool({name})` 的 args 不是合法 JSON: {e}"))?;
-        let ctx = self.clone();
+        let ctx = self.ctx.clone();
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| "没有异步运行时，没法嵌套调用".to_string())?;
         handle.block_on(invoker.call(&name, args, &ctx))
@@ -488,7 +453,7 @@ impl Ctx {
     /// （`is-cancelled()` 查 + `sleep` 等），每次等待都能回到 wasm 里让 epoch 检查硬超时。
     fn sleep_inner(&mut self, ms: u64) -> Result<(), String> {
         let dur = Duration::from_millis(ms);
-        let Some(cancel) = self.cancel.clone() else {
+        let Some(cancel) = self.ctx.cancel.clone() else {
             std::thread::sleep(dur);
             return Ok(());
         };
@@ -510,21 +475,34 @@ impl Ctx {
 
 // ---------------------------------------------------------------- store 数据
 
-/// `Store` 的数据：**这次的 `Ctx`** + WASI 上下文。
-///
-/// 为什么两样都得有：
-/// - `Ctx` —— 我们的 host imports 直接读它（会话投影 / 取消 / 状态），所以不需要 `ctx_id` 路由表；
-/// - `WasiCtx` —— guest 是 `wasm32-wasip2`（带 std），**任何真 guest 都要** `wasi:io/poll`、
-///   `wasi:cli` 这些 import，不挂 WASI 连实例化都过不去。
+/// 每个实例独占一份，嵌套和并发调用不共享事件或计时状态。
 struct StoreData {
     ctx: Ctx,
     wasi: WasiCtx,
     table: ResourceTable,
+    user_wait: Duration,
+    event: Option<CurrentEvent>,
 }
 
-/// 把 `StoreData` 投影成我们的 `Host` 实现（`Ctx`）：`HasData` 就是 wasmtime 的“取 view”机制。
+struct CurrentEvent {
+    kind: String,
+    data: Value,
+}
+
+impl StoreData {
+    fn new(ctx: Ctx) -> Self {
+        Self {
+            wasi: wasi_ctx(&ctx.session.cwd),
+            ctx,
+            table: ResourceTable::new(),
+            user_wait: Duration::ZERO,
+            event: None,
+        }
+    }
+}
+
 impl wasmtime::component::HasData for StoreData {
-    type Data<'a> = &'a mut Ctx;
+    type Data<'a> = &'a mut StoreData;
 }
 
 impl WasiView for StoreData {
@@ -590,33 +568,18 @@ fn config() -> Config {
 /// ⚠ 坑：`Store::new` 之后 deadline 是 0 —— 心跳线程每加一次 epoch 就超，于是
 /// **实例化当场 trap「interrupt」**（第一次写扩展时就撞了）。所以实例化前也要装一次。
 fn arm(store: &mut Store<StoreData>, limit: Duration) {
-    let ticks = (limit.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64;
-    // 不同小版本里返回类型变过（`()` / `Result`），`let _` 两边都吃。
-    let _ = store.set_epoch_deadline(ticks);
-    // deadline 到期时的判定：**在等用户回答就续命**，否则照常 trap（与默认行为等价）。
-    //
-    // 为什么需要这一层：epoch 心跳不管 wasm 在不在跑都在加，而 `ui.select` / `confirm` / `input`
-    // 会让 guest 停在 host 调用里等用户——用户想三分钟是正常的事，不续命的话他一答完
-    // wasm 恢复执行，第一个 epoch 检查就超时，那次工作白做。
-    // 这份预算也记进 `Ctx`：等完用户之后回调要靠它给一份**新的**。
-    store
-        .data()
-        .ctx
-        .epoch
-        .budget
-        .store(ticks, std::sync::atomic::Ordering::Relaxed);
-    store.epoch_deadline_callback(|hook| {
-        use std::sync::atomic::Ordering::Relaxed;
-        let epoch = &hook.data().ctx.epoch;
-        // ① 刚等完用户：这次给一整份新预算（等待的时间本来就不该计入）。
-        if epoch.rearm.swap(false, Relaxed) {
-            return Ok(UpdateDeadline::Continue(epoch.budget.load(Relaxed).max(1)));
-        }
-        // ② 正在等：续命一格。
-        if epoch.awaiting.load(Relaxed) {
-            return Ok(UpdateDeadline::Continue(1));
-        }
-        Ok(UpdateDeadline::Interrupt)
+    let ticks = |d: Duration| d.as_nanos().div_ceil(EPOCH_TICK.as_nanos()).max(1) as u64;
+    store.data_mut().user_wait = Duration::ZERO;
+    let started = Instant::now();
+    store.set_epoch_deadline(ticks(limit));
+    store.epoch_deadline_callback(move |hook| {
+        // 心跳在用户交互期间继续推进，回调只在 guest 恢复执行后才有机会运行。
+        let spent = started.elapsed().saturating_sub(hook.data().user_wait);
+        Ok(if spent >= limit {
+            UpdateDeadline::Interrupt
+        } else {
+            UpdateDeadline::Continue(ticks(limit - spent))
+        })
     });
 }
 
@@ -684,7 +647,7 @@ fn run_blocking(
     let input = json!({
         "args": args,
         "state": state,
-        "tool": ctx.name,
+        "tool": ctx.call.name,
     })
     .to_string();
 
@@ -718,7 +681,6 @@ fn run_blocking(
 
 /// 建 store + 挂 linker + 实例化 **tool 世界**（`run` 与 `manifest` 共用这一段）。
 ///
-/// `Store` 的数据就是这次的 `Ctx`：host import 直接拿它，不需要 `ctx_id` 路由表。
 fn tool_instance(
     path: &Path,
     ctx: Ctx,
@@ -726,19 +688,11 @@ fn tool_instance(
 ) -> Result<(Store<StoreData>, bindings::Tool), String> {
     let component = component(path)?;
     let engine = engine();
-    let mut store = Store::new(
-        engine,
-        StoreData {
-            wasi: wasi_ctx(&ctx.session.cwd),
-            ctx,
-            table: ResourceTable::new(),
-        },
-    );
+    let mut store = Store::new(engine, StoreData::new(ctx));
     arm(&mut store, limit);
 
     let mut linker: Linker<StoreData> = Linker::new(engine);
-    // 我们自己的 host imports：把 `StoreData` 投影成 `&mut Ctx`（`HasData` 的 view 机制）。
-    bindings::Tool::add_to_linker::<_, StoreData>(&mut linker, |s: &mut StoreData| &mut s.ctx)
+    bindings::Tool::add_to_linker::<_, StoreData>(&mut linker, |s| s)
         .map_err(|e| format!("wasm 扩展 {} 的 host 接口挂不上: {e}", path.display()))?;
     // WASI p2（guest 带 std 就一定会 import 它）。
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
@@ -751,12 +705,7 @@ fn tool_instance(
 
 /// 问组件要一次 `manifest`（同步；跑在启动路径上，所以有 [`MANIFEST_LIMIT`]）。
 fn manifest(path: &Path) -> Result<String, String> {
-    // manifest 不该依赖会话：给一个**空的** `Ctx`，只把 cwd 摆对（万一它真去读文件）。
-    let ctx = Ctx::default().with_session(SessionView {
-        cwd: std::env::current_dir().unwrap_or_default(),
-        ..SessionView::default()
-    });
-    let (mut store, instance) = tool_instance(path, ctx, MANIFEST_LIMIT)?;
+    let (mut store, instance) = tool_instance(path, Ctx::default(), MANIFEST_LIMIT)?;
     instance.call_manifest(&mut store).map_err(|e| {
         if is_epoch_trap(&e) {
             format!(
@@ -819,20 +768,11 @@ impl LoadedExtension {
     pub fn load(path: &Path, ctx: Ctx) -> Result<Self, String> {
         let component = component(path)?;
         let engine = engine();
-        let mut store = Store::new(
-            engine,
-            StoreData {
-                wasi: wasi_ctx(&ctx.session.cwd),
-                ctx,
-                table: ResourceTable::new(),
-            },
-        );
+        let mut store = Store::new(engine, StoreData::new(ctx));
         arm(&mut store, HARD_LIMIT);
         let mut linker: Linker<StoreData> = Linker::new(engine);
-        bindings_ext::Extension::add_to_linker::<_, StoreData>(&mut linker, |s: &mut StoreData| {
-            &mut s.ctx
-        })
-        .map_err(|e| format!("扩展 {} 的 host 接口挂不上: {e}", path.display()))?;
+        bindings_ext::Extension::add_to_linker::<_, StoreData>(&mut linker, |s| s)
+            .map_err(|e| format!("扩展 {} 的 host 接口挂不上: {e}", path.display()))?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("扩展 {} 的 WASI 接口挂不上: {e}", path.display()))?;
         let raw = linker
@@ -898,22 +838,17 @@ impl LoadedExtension {
         };
         store.data_mut().ctx.session = ctx.session.clone();
         store.data_mut().ctx.config = ctx.config.clone();
-        store.data_mut().ctx.session_dir = ctx.session_dir.clone();
-        let owner = std::ptr::from_ref(&store.data().ctx) as usize;
-        FRAMES.with_borrow_mut(|stack| {
-            stack.push(Frame {
-                owner,
-                kind: name.into(),
-                data: data.clone(),
-            })
+        store.data_mut().event = Some(CurrentEvent {
+            kind: name.into(),
+            data: data.clone(),
         });
         arm(&mut store, EXT_EVENT_LIMIT);
         let result = self.instance.pie_ext_events().call_on_event(&mut *store);
-        let frame = FRAMES.with_borrow_mut(|stack| stack.pop().unwrap());
+        let event = store.data_mut().event.take()?;
         match result {
             Ok(reason) => {
                 if reason.is_none() {
-                    *data = frame.data
+                    *data = event.data
                 }
                 reason
             }
@@ -1152,7 +1087,7 @@ impl WasmTool {
                 let state = ctx
                     .state
                     .tool_states()
-                    .get(&ctx.name)
+                    .get(&ctx.call.name)
                     .unwrap_or_else(|| json!({}));
                 // 超时：`args.timeout_seconds`（模型给的 / 配置注入的默认值）> 自报的 > 缺省。
                 // `timeout_seconds` 是宿主的参数 → 算完就摘掉，guest 看不到。
@@ -1224,6 +1159,28 @@ mod tests {
     use crate::ui::{Msg, Notice, TabOp};
     use crate::wasm::WasmTool;
     use std::path::Path;
+
+    #[test]
+    fn stores_isolate_current_events_and_wait_time() {
+        use super::bindings::pie::ext::current_event::Host;
+        use super::{CurrentEvent, StoreData, arm, engine};
+        use std::time::Duration;
+
+        let ctx = Ctx::default();
+        let mut first = wasmtime::Store::new(engine(), StoreData::new(ctx.clone()));
+        let mut second = StoreData::new(ctx);
+        first.data_mut().event = Some(CurrentEvent {
+            kind: "step/started".into(),
+            data: serde_json::json!({"step":1}),
+        });
+        first.data_mut().user_wait = Duration::from_secs(5);
+        second.set_data("{}".into());
+        assert_eq!(second.kind(), "");
+        assert_eq!(second.user_wait, Duration::ZERO);
+        assert_eq!(first.data().event.as_ref().unwrap().data["step"], 1);
+        arm(&mut first, Duration::from_secs(1));
+        assert_eq!(first.data().user_wait, Duration::ZERO);
+    }
 
     /// 装载一个组件，取它报的**第一条**工具（冒烟用的 guest 每个只报一条）。
     fn load_one(path: &Path) -> WasmTool {
@@ -1352,7 +1309,10 @@ mod tests {
 
         // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Session::aturn`），测试里手动接一份。
         let ctx = Ctx {
-            name: tool.name.clone(),
+            call: crate::ctx::CallInfo {
+                name: tool.name.clone(),
+                ..Default::default()
+            },
             tools: Some(std::sync::Arc::new(ToolInvoker::new(registry.clone()))),
             session: SessionView {
                 id: "s-smoke".to_string(),
@@ -1409,7 +1369,7 @@ mod tests {
 
         // tab 面板 + 状态段：都从 `ui` 这条出口出来，key 带扩展名前缀
         let tabs = tabs.lock_ok();
-        let tab_key = format!("{}:board", tool.name);
+        let tab_key = crate::ui::tab_key(&tool.name, "board");
         assert!(
             tabs.iter().any(
                 |m| matches!(m, crate::ui::Msg::Tab { key, op: TabOp::Open { label } }
@@ -1458,11 +1418,7 @@ mod tests {
             model: "ext-model".to_string(),
             ..SessionView::default()
         };
-        let ctx = Ctx {
-            name: "wasmext".to_string(),
-            session: view.clone(),
-            ..Ctx::default()
-        };
+        let ctx = Ctx::default().with_session(view.clone()).named("wasmext");
         let loaded = crate::wasm::LoadedExtension::load(std::path::Path::new(&ext), ctx.clone())
             .expect("扩展装不起来");
 
@@ -1521,10 +1477,7 @@ mod tests {
 
         // 直接调 `invoke`（不经 registry）：这条用例验的是 **deadline**，与 manifest 那一层无关，
         // 所以可以自己指定 1 秒预算（manifest 里的 `timeout_seconds` 不是这条用例的对象）。
-        let ctx = Ctx {
-            name: "spin".to_string(),
-            ..Ctx::default()
-        };
+        let ctx = Ctx::default().named("spin");
 
         let started = std::time::Instant::now();
         let err = crate::wasm::invoke(
@@ -1549,7 +1502,7 @@ mod tests {
         );
     }
 
-    /// **用户在对话框上花的时间不算进工具的硬超时**（`Ctx::awaiting_user` + epoch 回调）。
+    /// **用户在对话框上花的时间不算进工具的硬超时**（`StoreData::user_wait` + epoch 回调）。
     ///
     /// 场景：给 1 秒预算，而 guest 一开口就弹 `confirm`，用户想 1.2 秒才答。没有这条豁免的话，
     /// guest 一恢复执行就撞上已经过期的 deadline → 当场 trap，那次工作白做。这里断言它
@@ -1571,10 +1524,7 @@ mod tests {
         });
 
         // 同样绕过 registry：只要 1 秒预算（manifest 里的 `timeout_seconds` 不是这条用例的对象）。
-        let ctx = Ctx {
-            name: "ask".to_string(),
-            ..Ctx::default()
-        };
+        let ctx = Ctx::default().named("ask");
         let out = crate::wasm::invoke(
             Path::new(&guest),
             &ctx,
@@ -1636,7 +1586,10 @@ mod tests {
 
         // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Session::aturn`），测试里手动接一份。
         let ctx = || Ctx {
-            name: tool.name.clone(),
+            call: crate::ctx::CallInfo {
+                name: tool.name.clone(),
+                ..Default::default()
+            },
             tools: Some(std::sync::Arc::new(ToolInvoker::new(registry.clone()))),
             ..Ctx::default()
         };

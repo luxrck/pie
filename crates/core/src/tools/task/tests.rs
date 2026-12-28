@@ -43,17 +43,9 @@ fn fake_pie_argv(dir: &Path) -> (String, PathBuf) {
 }
 
 fn ctx(dir: &Path) -> Ctx {
-    let mut c = Ctx::default();
+    let mut c = Ctx::default().in_session(dir);
     c.session.cwd = dir.to_path_buf();
-    // 子会话目录 = `<session_dir>/children`，所以这里直接指到 dir
-    c.session_dir = Some(dir.to_path_buf());
-    // `session.path` = 当前会话目录（`send` 的 `lead`/兄弟寻址以它为起点）
-    c.session.path = dir.to_path_buf();
-    c.session.id = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    c.storage = crate::config::Storage::at(dir);
+    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(dir);
     c
 }
 
@@ -529,8 +521,7 @@ async fn a_subagent_spawns_into_its_own_children_and_the_root_still_sees_it() {
     let mut c = Ctx::default();
     c.session.cwd = base.clone();
     c.session.path = a1.clone();
-    c.storage = crate::config::Storage::at(&base);
-    c.session_dir = Some(a1.clone());
+    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(&base);
 
     spawn_task(&pie, "c3").call(c).await.unwrap();
     let nested = a1.join("children").join("c3");
@@ -687,13 +678,12 @@ timeout_seconds = 600
 "#,
     )
     .unwrap();
-    c.storage.root = root.clone();
-    c.storage.global = dir.join("global");
+    std::sync::Arc::make_mut(&mut c.config).storage.root = root.clone();
+    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
     // 父会话的生效配置（子 agent 要继承它）
-    let mut parent = crate::config::Config::default();
+    let parent = std::sync::Arc::make_mut(&mut c.config);
     parent.max_retries = 7;
     parent.model = "parent-model".to_string();
-    c.config = Some(std::sync::Arc::new(parent));
 
     let mut t = spawn_task(&pie, "fixer-run");
     t.agent = Some("fixer".into());
@@ -771,8 +761,8 @@ async fn bad_agent_config_fails_loudly() {
         "---\ntimeout_seconds = \"不是数字\"\n---\n正文\n",
     )
     .unwrap();
-    c.storage.root = root;
-    c.storage.global = dir.join("global");
+    std::sync::Arc::make_mut(&mut c.config).storage.root = root;
+    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
 
     let mut t = spawn_task("true", "x");
     t.agent = Some("bad".into());
@@ -796,8 +786,8 @@ async fn unknown_agent_name_fails_with_the_list() {
         "---\ntools = \"read\"\n---\n正文\n",
     )
     .unwrap();
-    c.storage.root = root;
-    c.storage.global = dir.join("global");
+    std::sync::Arc::make_mut(&mut c.config).storage.root = root;
+    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
 
     let mut t = spawn_task("true", "x");
     t.agent = Some("nope".into());
@@ -1107,8 +1097,7 @@ async fn a_nested_spawn_records_its_real_parent() {
     c.session.cwd = base.clone();
     c.session.path = me.clone();
     c.session.id = "a1".into();
-    c.storage = crate::config::Storage::at(&base);
-    c.session_dir = Some(me.clone());
+    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(&base);
     assert_eq!(
         children_for(&c),
         me.join("children"),
@@ -1167,9 +1156,9 @@ async fn resuming_a_finished_agent_keeps_its_history() {
     let children = children_for(&c);
     finished_agent(&children, "c03", "case-fixer");
     // 角色定义（重启要能还原它：正文进 system prompt；frontmatter 是配置覆盖）
-    std::fs::create_dir_all(c.storage.root.join("agents")).unwrap();
+    std::fs::create_dir_all(c.config.storage.root.join("agents")).unwrap();
     std::fs::write(
-        c.storage.root.join("agents/case-fixer.md"),
+        c.config.storage.root.join("agents/case-fixer.md"),
         "---\ndescription = \"修一条 case\"\nmodel = \"fast-1\"\n---\n你是 case 修复者。\n",
     )
     .unwrap();
@@ -1177,7 +1166,7 @@ async fn resuming_a_finished_agent_keeps_its_history() {
     let me = dir.join("me");
     std::fs::create_dir_all(&me).unwrap();
     let host = Host {
-        storage: &c.storage,
+        storage: &c.config.storage,
         config: None,
     };
 
@@ -1249,7 +1238,7 @@ async fn resuming_a_resident_agent_keeps_its_mode() {
     let me = dir.join("me");
     std::fs::create_dir_all(&me).unwrap();
     let host = Host {
-        storage: &c.storage,
+        storage: &c.config.storage,
         config: None,
     };
     send_to(

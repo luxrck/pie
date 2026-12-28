@@ -9,7 +9,7 @@ if (-not $TargetDir) { $TargetDir = 'target' }
 
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $packages = 'pie', 'pie-app', 'pie-cu'
+    $packages = 'pie', 'pie-app', 'pie-cu', 'pie-dive'
     $packageArgs = foreach ($name in $packages) { '-p'; $name }
     cargo build --locked --release @packageArgs --all-features --target-dir $TargetDir
     if ($LASTEXITCODE -ne 0) {
@@ -26,7 +26,7 @@ try {
 
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
     Copy-Item -LiteralPath $binaries -Destination $BinDir -Force
-    Write-Host "Installed pie.exe, pie-app.exe and pie-cu.exe in $BinDir"
+    Write-Host "Installed pie.exe, pie-app.exe, pie-cu.exe and pie-dive.exe in $BinDir"
 }
 finally {
     Pop-Location

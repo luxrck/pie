@@ -2128,6 +2128,34 @@ def test_step_messages_are_request_local(env, tmp_path):
     assert "frame " not in str(restored.messages)
     sub.close()
 
+def test_step_can_replace_the_entire_request_without_replacing_history(env):
+    cfg, llm, tools, server = env
+    session = pie.Session.ephemeral(cfg, llm, tools)
+
+    def replace(ev, ctx):
+        step = ev["step"]
+        assert ev["messages"] == [] and not ev["replace_history"]
+        ev["replace_history"] = True
+        ev["messages"] = [
+            {"role": "system", "content": "temporary policy"},
+            {"role": "user", "content": f"screen {step}"},
+        ]
+        if step == 2:
+            server.answer = "done"
+
+    sub = session.on("step/started", replace)
+    public = []
+    assert session.turn("original task", on_event=public.append) == "done"
+    assert len(server.requests) == 2
+    for step, req in enumerate(server.requests, 1):
+        assert [m["content"] for m in req["messages"]] == ["temporary policy", f"screen {step}"]
+    assert [m["role"] for m in session.messages] == ["system", "user", "assistant", "tool", "assistant"]
+    assert session.messages[1]["content"] == "original task"
+    assert "temporary policy" not in str(session.messages)
+    assert all("messages" not in ev and "replace_history" not in ev for ev in public)
+    sub.close()
+
+
 def test_python_tool_can_share_context_with_event_handlers(env):
     cfg, llm, tools, server = env
     server.tool_name = "probe"

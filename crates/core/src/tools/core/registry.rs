@@ -595,7 +595,7 @@ mod tests {
             "",
             json!({}),
             Arc::new(|_, ctx| {
-                Box::pin(async move { Ok(crate::tools::ToolOutput::text(ctx.name)) })
+                Box::pin(async move { Ok(crate::tools::ToolOutput::text(ctx.call.name)) })
             }),
         );
         let ctx = Ctx::default().named("outer");

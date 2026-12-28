@@ -370,9 +370,17 @@ impl Tool for Task {
             TaskOp::Spawn(mut spec) => {
                 // 谁派的 = **当前会话**的逻辑全名（`chat-1/a1`）。不能从 `children` 反推：
                 // 账本是扁平的，子 agent 的 `children` 也指向根那一份，反推出来永远是根。
-                spec.parent =
-                    crate::tools::task::logical_id(&ctx.storage.sessions(), &ctx.session.path);
-                let out = spawn(&ctx.storage, ctx.config.as_deref(), &tasks, &children, spec);
+                spec.parent = crate::tools::task::logical_id(
+                    &ctx.config.storage.sessions(),
+                    &ctx.session.path,
+                );
+                let out = spawn(
+                    &ctx.config.storage,
+                    Some(&ctx.config),
+                    &tasks,
+                    &children,
+                    spec,
+                );
                 Ok(match out {
                     Ok(text) => ToolOutput::text(text),
                     Err(e) => ToolOutput::failure(e),

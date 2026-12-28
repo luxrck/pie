@@ -176,7 +176,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     跑得久就 `print`）。
   - `bash`：`collect()` 边读边推（`Streamer`：≥100ms 或 ≥8 KiB 发一次，总量封顶 256 KiB），
     两个 reader（stdout/stderr）各一个 `Streamer`（不抢 `&mut`、不加锁）。
-  - 两者的 key 都是 **`ctx.stream_key()`**：优先 `tool_calls[].id`（`Ctx.call_id`，由 `Session` 分发时填），
+  - 两者的 key 都是 **`ctx.stream_key()`**：优先 `tool_calls[].id`（`ctx.call.id`，由 `Session` 分发时填），
     没有就退回工具名 —— 同一批里两个同名工具并行时，只有 id 能分开谁是谁。
     TUI 侧（`UiEvent::ToolStream`）先按 cell 的 `id` 配、对不上再退回名字；正文尾部只留 8 KiB。
     工具**结果**也按 id 配回那一行（`Cell::finish_tool`，同名并行以前会配错）。
@@ -186,7 +186,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （每来一条消息就 append 落盘），路径经 `PIE_TRANSCRIPT` 交给 driver。
   ⚠ 它同时同步进 `user_ns_hidden`（IPython 藏 `exit` / `quit` / `open` 的同一招）→ 不出现在 `%who` 里
   （发现渠道是工具描述）；⚠ 只管**显示**，`history = 5` 照样盖掉它。
-  路径**不存字段**：`Ctx::transcript()` 从 `Ctx::session_dir` 派生（`<会话目录>/session.jsonl`，存在才算）——
+  路径**不存字段**：`Ctx::transcript()` 从 `ctx.session_dir()` 派生（`<会话目录>/session.jsonl`，存在才算）——
   一份文件、一个真相，两份状态只会对不上。没有会话语境 / 还没写过消息（含未 `save` 的暂存会话）→ `None`
   （不传 `PIE_TRANSCRIPT`，`history()` 返回 `[]`）；fork 子会话给的是它自己的增量文件
   （父前缀在父文件里、`header.fork` 指过去，不替你拼回去）。
@@ -231,7 +231,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   「输出已落盘」，而 `compact_tools` 靠 `>= 1` 跳过已压过的消息 → 乱标会让工具级压缩永远压不动。
   **序列化只有一个出口 `ToolOutput::to_text()`**（头区 → `saved` 指针 → 正文）：`saved` / `bytes`
   由它从 `body.spill` 生成、`status` 镜像也由它注入，**工具里不再手写**（以前同一件事两处表达）；
-  `ToolBody::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.name` = 工具名，
+  `ToolBody::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.call.name` = 工具名，
   由 `Session` 分发时填）。没有 `Deref<Target = str>` 了：要文本调 `out.to_text()`（旧的
   `out.starts_with(…)` 得改成 `out.to_text().starts_with(…)`）。
 - 管道命令在取消或超时时需要终止进程树，否则孙进程可能一直占用输出管道。
@@ -275,7 +275,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   修法是在文件头补 `# -*- coding: utf-8 -*-`。`exec` 的驱动 12KB 里有长中文行，不补直接起不来；
   `repl::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
 
-- **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`Ctx.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
+- **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`ctx.config.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
 - **两个根：作用域根（写）+ 全局根（兜底）**（2026-12-05 定形）。`Storage { root, global }`：
   - **全局根** = `PIE_HOME` → `~/.pie`（`config::global_dir`）。`config.toml` / `memory.md` 的兜底、
     全局记忆都在这儿。

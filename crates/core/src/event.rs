@@ -158,12 +158,14 @@ pub struct EventBus {
 }
 
 /// Mutable only during extension dispatch. Only declared changes are committed.
-/// messages is the temporary suffix for this step and never part of a public Fact.
+/// Request-local messages are never published in a Fact or appended to session history.
 #[derive(Debug, Clone)]
 pub struct Event {
     pub topic: Topic,
     pub data: serde_json::Value,
     pub messages: Vec<Message>,
+    /// step/started only. Send messages instead of the session history (including system).
+    pub replace_history: bool,
 }
 
 impl Event {
@@ -175,14 +177,20 @@ impl Event {
         data["type"] = self.name().into();
         if self.topic == Topic::StepStarted {
             data["messages"] = serde_json::json!(self.messages);
+            data["replace_history"] = self.replace_history.into();
         }
         data
     }
     pub fn apply(&mut self, mut data: serde_json::Value) -> Result<(), String> {
-        if self.topic == Topic::StepStarted
-            && let Some(messages) = data.get_mut("messages")
-        {
-            self.messages = serde_json::from_value(messages.take()).map_err(|e| e.to_string())?;
+        if self.topic == Topic::StepStarted {
+            if let Some(messages) = data.get_mut("messages") {
+                self.messages =
+                    serde_json::from_value(messages.take()).map_err(|e| e.to_string())?;
+            }
+            if let Some(replace) = data.get("replace_history") {
+                self.replace_history =
+                    replace.as_bool().ok_or("replace_history must be boolean")?;
+            }
         }
         self.data = data;
         Ok(())
@@ -475,6 +483,7 @@ impl EventBus {
             topic,
             data,
             messages: vec![],
+            replace_history: false,
         };
         let mut errors = vec![];
         let mut ctx = None;
@@ -525,7 +534,10 @@ impl EventBus {
                             ev.data["text"] = next.data["text"].take();
                         }
                     }
-                    StepStarted => ev.messages = next.messages,
+                    StepStarted => {
+                        ev.messages = next.messages;
+                        ev.replace_history = next.replace_history;
+                    }
                     _ => (),
                 },
                 Ok(Err(reason))
@@ -674,6 +686,7 @@ mod tests {
             .unwrap();
         let _edit = bus
             .on("*", |e, _| {
+                e.replace_history = true;
                 e.messages.push(Message::user("temporary"));
                 e.data["step"] = 99.into();
                 Ok(())
@@ -682,6 +695,7 @@ mod tests {
         let step = bus
             .dispatch(Topic::StepStarted, json!({"step":1}), true)
             .unwrap();
+        assert!(step.replace_history);
         assert_eq!(step.messages.len(), 1);
         bus.dispatch(Topic::InputSubmitted, json!({"input":"private"}), true)
             .unwrap();

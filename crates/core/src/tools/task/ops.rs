@@ -75,8 +75,8 @@ fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path
         &text,
         &ctx.session.path,
         Host {
-            storage: &ctx.storage,
-            config: ctx.config.as_deref(),
+            storage: &ctx.config.storage,
+            config: Some(&ctx.config),
         },
         tasks,
         children,

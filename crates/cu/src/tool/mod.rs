@@ -1,13 +1,16 @@
 //! 按需启用的桌面工具。Python SDK 只在解释器启动时导入。
 use pie_core::{repl::PythonRepl, tools::Registry};
 
+/// 桌面工具与 Dive 共用的 Cua Driver 初始化代码。
+pub const INIT: &str = include_str!("cu.py");
+
 const DESCRIPTION: &str = "在独立、持久的 IPython 中操作本机桌面。先用 ws = await cu.windows(); print(ws)，再用 w = ws[索引] 和 await cu.observe(w) 查看控件树和截图。支持 await cu.tree(w)、await cu.screenshot(w)、await cu.click(w, 控件编号)、await cu.type(w, 文本)、await cu.key(w, 键名)。用 help(cu) 查看接口。";
 const SYSTEM_NOTE: &str = "已加载 cua_driver（sdk）和 driver。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。截图会直接发送给模型。";
 
 pub fn register(registry: Registry, name: &str) -> Registry {
     PythonRepl::new()
         .description(DESCRIPTION)
-        .init(include_str!("cu.py"))
+        .init(INIT)
         .system_note(SYSTEM_NOTE)
         .send_images(true)
         .register(registry, name)

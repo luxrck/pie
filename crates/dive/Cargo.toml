@@ -1,0 +1,12 @@
+[package]
+name = "pie-dive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pie-core.workspace = true
+pie-cu = { workspace = true, features = ["tool"] }
+clap.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }

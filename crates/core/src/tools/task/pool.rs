@@ -155,7 +155,7 @@ pub fn ledger_root(session_dir: &Path) -> PathBuf {
 
 /// 本会话的账本根（见 [`ledger_root`]）。
 pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
-    match ctx.session_dir.as_ref() {
+    match ctx.session_dir() {
         Some(dir) => ledger_root(dir),
         None => ctx.session.cwd.join(".pie").join("tasks"),
     }

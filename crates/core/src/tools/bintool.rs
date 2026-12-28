@@ -173,7 +173,7 @@ impl BinTool {
             let name = name.clone();
             let config = config.clone();
             Box::pin(async move {
-                // 名字用**注册名**（`ctx.name` 在生产里就是这个，但 `Ctx::default()` 里是空的；
+                // 名字用**注册名**（`ctx.call.name` 在生产里就是这个，但 `Ctx::default()` 里是空的；
                 // 它同时也是 `state` 槽与 `PIE_STATE_DIR` 的键，所以以注册名为准）。
                 invoke(&path, &ctx, &name, args, &config, manifest)
                     .await
@@ -224,10 +224,10 @@ async fn invoke(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("PIE_TOOL_NAME", name);
-    if let Some(dir) = &ctx.session_dir {
+    if let Some(dir) = ctx.session_dir() {
         cmd.env("PIE_SESSION_DIR", dir);
     }
-    let state_dir = ctx.storage.root.join("state").join(name);
+    let state_dir = ctx.config.storage.root.join("state").join(name);
     let _ = std::fs::create_dir_all(&state_dir);
     cmd.env("PIE_STATE_DIR", &state_dir);
     detached(cmd.as_std_mut());

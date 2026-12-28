@@ -2083,15 +2083,25 @@ impl Session {
 
             progress.steps += 1;
             progress.step = Some(std::time::Instant::now());
-            let extra = bus
+            let input = bus
                 .dispatch(
                     Topic::StepStarted,
                     json!({"turn_id":progress.id,"step":progress.steps}),
                     true,
                 )
-                .map_err(LlmError::Protocol)?
-                .messages;
-            if extra.iter().any(|m| {
+                .map_err(LlmError::Protocol)?;
+            if input.replace_history {
+                if input.messages.is_empty()
+                    || input.messages.iter().any(|m| {
+                        !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool")
+                            || (m.content.is_none() && m.tool_calls.is_none())
+                    })
+                {
+                    return Err(LlmError::Protocol(
+                        "step/started 替换输入需要有效的消息列表".into(),
+                    ));
+                }
+            } else if input.messages.iter().any(|m| {
                 m.role != "user"
                     || m.tool_calls.is_some()
                     || m.tool_call_id.is_some()
@@ -2122,7 +2132,7 @@ impl Session {
             };
             // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
             let step = match self
-                .model_step(&extra, request_options, &bus, &effort)
+                .model_step(&input, request_options, &bus, &effort)
                 .await
             {
                 Ok(Some(step)) => step,
@@ -2177,22 +2187,26 @@ impl Session {
     /// ③ 上下文超限 → 无视水位强压一次再试（都只试一次，失败就抛）。
     async fn model_step(
         &mut self,
-        extra: &[Message],
+        input: &crate::event::Event,
         request_options: RequestOptions<'_>,
         bus: &EventBus,
         effort: &Option<String>,
     ) -> Result<Option<StepResult>, LlmError> {
         let specs = self.registry.tool_specs();
-        let called = match self.model_call(extra, &specs, request_options).await {
+        let called = match self.model_call(input, &specs, request_options).await {
             Ok(option) => option,
             Err(e) => {
-                // file_id 失效（服务端删了 / 中途换了 key）：把历史里的图片块降级成文本占位、
-                // 记录标失效（下次同图重传），再试一次——不然整个回合 400 报废。
+                // 本次输入完全由扩展提供，修改历史无法修复请求。
+                if input.replace_history {
+                    self.push_error_turn(&e);
+                    return Err(e);
+                }
+                // file_id 失效：把历史中的图片降级成文本占位并标记为需要重传。
                 if e.is_stale_file_error() && self.downgrade_file_blocks() {
                     crate::notice::warn(format!(
                         "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
                     ));
-                    match self.model_call(extra, &specs, request_options).await {
+                    match self.model_call(input, &specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2205,7 +2219,7 @@ impl Session {
                     crate::notice::warn(format!(
                         "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
                     ));
-                    match self.model_call(extra, &specs, request_options).await {
+                    match self.model_call(input, &specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2232,7 +2246,7 @@ impl Session {
                         "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
                         stats.tools, stats.turns
                     ));
-                    match self.model_call(extra, &specs, request_options).await {
+                    match self.model_call(input, &specs, request_options).await {
                         Ok(option) => option,
                         Err(e) => {
                             self.push_error_turn(&e);
@@ -2293,7 +2307,7 @@ impl Session {
     /// 收尾由 `aturn` 统一做）。增量经本会话的 [`EventBus`] 推。
     async fn model_call(
         &mut self,
-        extra: &[Message],
+        input: &crate::event::Event,
         specs: &[Value],
         request_options: RequestOptions<'_>,
     ) -> Result<Option<(LlmResult, Option<u64>)>, LlmError> {
@@ -2322,10 +2336,12 @@ impl Session {
             })
             .expect("retry topic");
         let request;
-        let messages = if extra.is_empty() {
+        let messages = if input.replace_history {
+            input.messages.as_slice()
+        } else if input.messages.is_empty() {
             self.messages.as_slice()
         } else {
-            request = [self.messages.as_slice(), extra].concat();
+            request = [self.messages.as_slice(), input.messages.as_slice()].concat();
             &request
         };
         let call = self
@@ -3782,14 +3798,14 @@ impl Session {
     /// （见 `docs/wasm-extension.md §3.3`）。cwd 取 `config.cwd`（SDK 设的工具目录），
     /// 缺省才是进程 cwd。
     pub fn ctx(&self) -> Ctx {
-        Ctx::with_cancel(
-            self.cancel.clone(),
-            self.config.storage.clone(),
-            self.state.clone(),
-        )
-        .with_session(self.view())
-        .with_config(self.config.clone())
-        .in_session(&self.path)
+        Ctx {
+            session: self.view(),
+            config: std::sync::Arc::new(self.config.clone()),
+            state: self.state.clone(),
+            cancel: Some(self.cancel.clone()),
+            call: Default::default(),
+            tools: None,
+        }
     }
 
     fn tool_ctx(&self) -> Ctx {
@@ -3799,8 +3815,8 @@ impl Session {
             )))
     }
 
-    fn view(&self) -> crate::tools::SessionView {
-        crate::tools::SessionView {
+    fn view(&self) -> crate::ctx::SessionView {
+        crate::ctx::SessionView {
             id: config::name_of(&self.path),
             path: self.path.clone(),
             cwd: self.effective_cwd(),

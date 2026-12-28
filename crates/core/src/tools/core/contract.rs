@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::registry::{Registry, inject_arg_defaults};
-pub use crate::ctx::{Ctx, EpochControl, SessionView};
+pub use crate::ctx::{Ctx, SessionView};
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
@@ -146,15 +146,16 @@ impl ToolBody {
             };
         };
         // 前缀 = 工具名（`context/<名字>-<hash>`：直接翻目录时认得出是哪个工具落的）
-        let prefix = if ctx.name.is_empty() {
+        let prefix = if ctx.call.name.is_empty() {
             "tool"
         } else {
-            &ctx.name
+            &ctx.call.name
         };
         let spill = ctx
+            .config
             .storage
             .store(
-                ctx.session_dir.as_deref(),
+                ctx.session_dir(),
                 crate::config::StoreType::Raw { prefix, body: full },
             )
             .ok();
@@ -162,7 +163,7 @@ impl ToolBody {
         // 两种情况：临时会话（根本没给目录）/ 落盘失败（磁盘满…）。
         let mut content = head;
         if spill.is_none() {
-            content.push_str(if ctx.session_dir.is_none() {
+            content.push_str(if ctx.session_dir().is_none() {
                 "\n…（输出超过上限，已截断；本次调用没有会话目录，全文不保存）"
             } else {
                 "\n…（输出超过上限，已截断；全文落盘失败，内容不可恢复）"
@@ -442,10 +443,10 @@ impl Reply {
             if RESERVED_META.contains(&key.as_str()) {
                 crate::notice::warn(format!(
                     "{}: meta 里的 `{key}` 是宿主保留键，已忽略",
-                    if ctx.name.is_empty() {
+                    if ctx.call.name.is_empty() {
                         "tool"
                     } else {
-                        &ctx.name
+                        &ctx.call.name
                     }
                 ));
                 continue;
@@ -502,7 +503,7 @@ pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 /// **嵌套调用**的句柄（`Ctx.tools`）：给 wasm 扩展的 `host.call-tool` 用。
 ///
 /// 它只持有**一份 `Registry` 克隆**（每回合建一次、包在 `Arc` 里），真正的重入防线在
-/// [`Ctx::depth`]：`call-tool` 每嵌一层 +1，到 [`MAX_TOOL_DEPTH`] 就拒。
+/// [`crate::ctx::CallInfo::depth`]：`call-tool` 每嵌一层 +1，到 [`MAX_TOOL_DEPTH`] 就拒。
 ///
 /// 为什么需要它：没有这道防线，一个 `@tool` 里写 `call-tool("自己", …)` 就是无限递归
 /// （每次都是新实例，宿主这边看不出「重入」，只看得到越来越深的调用）。
@@ -521,13 +522,13 @@ impl ToolInvoker {
     /// 返回**工具输出原文**（`to_text()`）—— 嵌套调用的结果就是给 guest 看的一段文本，
     /// 与模型看到的那份一致（头区 + 正文）。失败一律 `Err(文本)`，不 panic。
     pub async fn call(&self, name: &str, args: Value, ctx: &Ctx) -> Result<String, String> {
-        if ctx.depth >= MAX_TOOL_DEPTH {
+        if ctx.call.depth >= MAX_TOOL_DEPTH {
             return Err(format!(
                 "嵌套调用太深（{} 层）：`call-tool` 拒绝继续 —— 是不是有工具在递归调自己？",
                 MAX_TOOL_DEPTH
             ));
         }
-        if name == ctx.name {
+        if name == ctx.call.name {
             return Err(format!(
                 "`{name}` 就是当前工具自己：`call-tool` 不许直接自调用（会无限递归）"
             ));
@@ -787,15 +788,15 @@ struct Invocation<'a> {
 impl<'a> Invocation<'a> {
     fn new(ctx: &mut Ctx, name: &'a str, args: &Value, origin: &'static str) -> Self {
         let bus = ctx.state.ui.bus.clone();
-        let parent = (!ctx.call_id.is_empty()).then(|| ctx.call_id.clone());
+        let parent = (!ctx.call.id.is_empty()).then(|| ctx.call.id.clone());
         if let Some(b) = bus.get() {
-            ctx.call_id = b.id("c")
+            ctx.call.id = b.id("c")
         }
         let trace = Self {
             bus,
             origin,
             name,
-            id: ctx.call_id.clone(),
+            id: ctx.call.id.clone(),
             parent,
         };
         trace.emit(
@@ -1019,21 +1020,15 @@ mod tests {
     async fn tool_invoker_refuses_self_call_and_deep_nesting() {
         let invoker = ToolInvoker::new(builtin());
 
-        let me = Ctx {
-            name: "read".to_string(),
-            ..Ctx::default()
-        };
+        let me = Ctx::default().named("read");
         let err = invoker
             .call("read", json!({"path": "/x"}), &me)
             .await
             .expect_err("自调用要被拒");
         assert!(err.contains("不许直接自调用"), "{err}");
 
-        let deep = Ctx {
-            name: "other".to_string(),
-            depth: MAX_TOOL_DEPTH,
-            ..Ctx::default()
-        };
+        let mut deep = Ctx::default().named("other");
+        deep.call.depth = MAX_TOOL_DEPTH;
         let err = invoker
             .call("read", json!({"path": "/x"}), &deep)
             .await
@@ -1041,10 +1036,7 @@ mod tests {
         assert!(err.contains("嵌套调用太深"), "{err}");
 
         // 不存在的工具：**不是** `Err` —— 对 guest 来说它只是「一段带 [工具错误] 的文本」。
-        let shallow = Ctx {
-            name: "other".to_string(),
-            ..Ctx::default()
-        };
+        let shallow = Ctx::default().named("other");
         let out = invoker
             .call("no_such_tool", json!({}), &shallow)
             .await
@@ -1097,17 +1089,12 @@ mod tests {
         assert_eq!(fake.to_text(), "[工具输出全文已保存: /nope]");
     }
 
-    /// `ToolBody::fit`：没超限就是全文、不碰盘；超限落盘（文件名前缀 = `ctx.name`）
+    /// `ToolBody::fit`：没超限就是全文、不碰盘；超限落盘（文件名前缀 = `ctx.call.name`）
     /// 且落盘的是**全文**（不是预览）。
     #[test]
     fn fit_spills_full_text_under_tool_name_prefix() {
         let tmp = tmp("fit");
-        let ctx = Ctx {
-            storage: crate::config::Storage::at(tmp.join("storage")),
-            ..Ctx::default()
-        }
-        .in_session(&tmp)
-        .named("bash");
+        let ctx = Ctx::default().in_session(&tmp).named("bash");
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
 
         let plain = ToolBody::fit(&ctx, &full, Limits::default());
@@ -1148,13 +1135,8 @@ mod tests {
     /// 但必须把“全文没保存”说出来。
     #[test]
     fn fit_truncates_without_a_session_dir_and_says_so() {
-        let ctx = Ctx {
-            storage: crate::config::Storage::at(std::env::temp_dir()),
-            session_dir: None,
-            ..Ctx::default()
-        }
-        .named("bash");
-        assert!(ctx.session_dir.is_none());
+        let ctx = Ctx::default().named("bash");
+        assert!(ctx.session_dir().is_none());
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
         let cut = ToolBody::fit(
             &ctx,

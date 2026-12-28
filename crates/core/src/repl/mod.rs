@@ -2,7 +2,7 @@
 //! 也可直接使用 [`PythonRepl::execute`]，无需注册工具。
 //! 传输、取消和重启由 [`host`] 负责。协议见 `driver.py`。
 
-mod host;
+pub mod host;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,7 +86,8 @@ impl PythonRepl {
         self
     }
 
-    fn script(&self) -> String {
+    /// 生成可供独立 PyHost 使用的持久 IPython 驱动。
+    pub fn script(&self) -> String {
         let init = serde_json::to_string(&self.init).unwrap();
         DRIVER.replace("# PIE_INIT", &format!("exec({init}, shell.user_ns)"))
     }
@@ -163,9 +164,9 @@ impl ReplArgs {
         if code.trim().is_empty() {
             return Ok(ToolOutput::text(""));
         }
-        let name = &ctx.name;
+        let name = &ctx.call.name;
         let python = _python
-            .or_else(|| ctx.config.as_ref()?.python_interpreter())
+            .or_else(|| ctx.config.python_interpreter())
             .unwrap_or_else(|| DEFAULT_PYTHON.to_string());
         let python = crate::config::expand_tilde(&python);
         let mut spec = Spec::new(name, &python, _driver.as_deref().unwrap_or(script));
@@ -179,21 +180,21 @@ impl ReplArgs {
         // 靠的是这个目录里有一条 `session/state (runtime)`（driver 写）：
         //   - `PIE_RUN_DIR`：那个目录。按工具注册名隔离 —— 父目录本身唯一，重启接回同一个节点；
         //   - `PIE_PARENT`：宿主会话的逻辑全名（树靠它拼层级）。
-        if let Some(dir) = &ctx.session_dir {
+        if let Some(dir) = ctx.session_dir() {
             spec.env.push((
                 "PIE_RUN_DIR".to_string(),
                 dir.join("children").join(name).display().to_string(),
             ));
             spec.env.push((
                 "PIE_PARENT".to_string(),
-                crate::tree::logical_id(&ctx.storage.sessions(), dir),
+                crate::tree::logical_id(&ctx.config.storage.sessions(), dir),
             ));
         }
         // 暂存会话首次保存后目录会变，不能一直沿用解释器启动时的路径。
         let payload = json!({
             "code": code,
             "transcript": ctx.transcript().map(|p| p.display().to_string()),
-            "run_dir": ctx.session_dir.as_ref().map(|dir| dir.join("children").join(name).display().to_string()),
+            "run_dir": ctx.session_dir().map(|dir| dir.join("children").join(name).display().to_string()),
         });
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
         // `0` / 负数 = 不限时。
@@ -297,8 +298,8 @@ fn format_reply(
         } else {
             (".png", "image/png")
         };
-        match ctx.storage.store(
-            ctx.session_dir.as_deref(),
+        match ctx.config.storage.store(
+            ctx.session_dir(),
             crate::config::StoreType::Blob { data: &data, ext },
         ) {
             Ok(path) => {
@@ -325,7 +326,7 @@ fn format_reply(
                     },
                 ));
             }
-            Err(e) => crate::notice::warn(format!("{} 图副本写入失败: {e}", ctx.name)),
+            Err(e) => crate::notice::warn(format!("{} 图副本写入失败: {e}", ctx.call.name)),
         }
     }
     let reply_errored = reply.error.is_some();
@@ -352,7 +353,7 @@ fn format_reply(
     }
 
     // 单元格输出一旦被消费就没了（不可再生）→ 超限把**全文**落盘、正文只留头段预览
-    // （截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；落盘前缀取 `ctx.name`）。
+    // （截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；落盘前缀取 `ctx.call.name`）。
     ToolOutput {
         // **不带头区**（2026-12-09）：`exec` / `defined` / `new` 那三行没信息量（模型自己写的代码，
         // 它知道里面有什么），反而每次调用都吃一段上下文。正文就是唯一的结果。
@@ -468,19 +469,11 @@ while True:
     }
 
     fn ctx_at(tmp: &Path) -> Ctx {
-        Ctx {
-            cancel: None,
-            storage: Storage::at(tmp.to_path_buf()),
-            config: None,
-            state: Arc::new(crate::state::SessionState::default()),
-            name: "exec".to_string(),
-            call_id: String::new(),
-            session_dir: Some(tmp.join("session")),
-            session: crate::tools::SessionView::default(),
-            tools: None,
-            depth: 0,
-            epoch: Arc::new(crate::tools::EpochControl::default()),
-        }
+        let mut ctx = Ctx::default()
+            .in_session(&tmp.join("session"))
+            .named("exec");
+        Arc::make_mut(&mut ctx.config).storage = Storage::at(tmp);
+        ctx
     }
 
     async fn run_code(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
@@ -905,7 +898,7 @@ for i, line in enumerate(sys.stdin):
         let first = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         assert_eq!(first.status, Status::Success, "{first:?}");
         let dir = tmp.join("saved");
-        std::fs::rename(ctx.session_dir.as_ref().unwrap(), &dir).unwrap();
+        std::fs::rename(ctx.session_dir().unwrap(), &dir).unwrap();
         std::fs::write(
             dir.join(crate::entry::FILE),
             concat!(
@@ -915,7 +908,7 @@ for i, line in enumerate(sys.stdin):
             ),
         )
         .unwrap();
-        ctx.session_dir = Some(dir.clone());
+        ctx = ctx.in_session(&dir);
         let out = run_code_real(&reg, &ctx, &py, "print(n, [m['turn'] for m in history()])").await;
         assert!(out.body.content.contains("42 [0, 0, 1]"), "{out:?}");
         assert!(!tmp.join("session").exists());

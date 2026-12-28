@@ -1,6 +1,41 @@
-# Pie Dive 设计草案
+# Pie Dive
 
-**状态**　v1 提案，尚未实现。下文的命令、文件布局、协议和参数均为设计目标。
+终端版通过 Pie 的会话循环操作一个已打开的窗口。没有悬浮窗。默认把当前窗口的截图和控件树发给 Pie 配置的模型，并在本机持久 IPython 进程里执行模型给出的代码。**没有 Python 沙箱**，窗口选择仅限定观察器和内置动作的目标。请使用可信模型，避免含有敏感信息的窗口。
+
+## 运行
+
+在仓库根目录执行 `make install`，或只构建 `cargo build -p pie -p pie-dive` 后使用 `./target/debug/pie dive`。macOS 上可用以下命令准备独立环境。
+
+```sh
+uv venv --python 3.12 ~/.pie/envs/dive
+uv pip install --python ~/.pie/envs/dive/bin/python ipython cua-driver==0.79.3
+
+pie dive --list-windows
+pie dive "查看计算器当前显示的数字"
+pie dive --window 42 "查看当前窗口的内容"
+pie dive --tree-only --max-steps 8 "查看计算器当前显示的数字"
+```
+
+- `pie dive` 转发给同目录或 PATH 中的 `pie-dive`。解释器依次取 `--python`、Pie 配置的 `[python] interpreter`、`$PIE_HOME/envs/dive` 下的解释器、系统 Python。`PIE_HOME` 默认为 `~/.pie`。
+- 使用支持工具调用的模型。默认还需要图片输入能力，`--tree-only` 关闭截图。用 `-m` 指定模型，`-c` 指定配置文件。macOS 需要解锁屏幕并允许辅助功能，截图还需要屏幕录制权限。
+- 不指定窗口时，优先匹配任务中出现的应用名，否则取驱动返回的首个普通窗口，可能是终端。建议先用 `--list-windows` 查看本地列表，再用 `--window` 指定 ID 或唯一匹配的名称。任务期间固定同一窗口。
+- 操作进度写到 stderr，最终回答写到 stdout。模型直接回答时结束，默认最多 30 步。Ctrl+C 停止后续执行，已送出的操作不会撤销。
+
+## 每一步发给模型什么
+
+[采样器](../crates/dive/src/dive.py) 在独立线程中持续读取目标窗口，本地环形缓冲最多保留 8 帧。首次请求前取一帧。每个 `cu` 单元格执行后，丢弃在执行完成前开始采样的结果，等待界面响应。检测到变化后等待至少 300 ms 静默，无变化时等待至少 1.5 秒。到 2.5 秒仍在变化则标记 `settled=false`，没有可用的新帧则停止。
+
+[终端入口](../crates/dive/src/main.rs) 注册 `step/started` 回调，设置 `replace_history = true`。每次请求携带专用系统提示、原任务、最近 12 条简短操作记录、当前控件树及可选的单张截图。截图不随工具结果入历史。模型无需调用观察工具。普通 Pie 会话仍默认采用追加方式。
+
+工具提供 `await cu.click(w, index)`、`await cu.type(w, text)` 和 `await cu.key(w, key, modifiers=None)`。每步最多执行一次内置动作。后台采样不覆盖已呈现给模型的控件映射，点击前重新检查窗口、树和目标控件。动作失败后也会尝试采集新帧。
+
+使用已安装 IPython 的解释器运行 `python crates/dive/tests/test_dive.py`，默认测试 debug 构建。该测试使用本地模型桩和模拟窗口。
+
+---
+
+## 早期设计草案（存档）
+
+以下保留最初的 GUI、差分协议和独立状态机设想。当前实现以本文上半部分为准。
 
 用户运行 `pie dive`，当前显示器可用区域下方居中出现一个原生悬浮输入框。输入任务、按 Enter，Dive 把焦点还给原应用，观察控件变化并操作电脑。执行时输入框显示当前动作和停止按钮。用户可以改口、接管或停止，任务结束后回到待命。
 

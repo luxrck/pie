@@ -6,6 +6,8 @@
     收      : {"id": N, "code": "…"}
     发      : {"id": N, "stdout":…, "stderr":…, "error":…, "images":[…]}
 
+宿主可选传入 result_var，单元格完成后从命名空间取走对应的 JSON 值，通过 result 返回。
+
 **帧里的 `id` 原样回写**（对端靠它对上请求）；JSON 自己会把换行转义掉，所以「一行一帧」安全。
 
 parent 一死，stdin 就 EOF → 本进程自杀（孤儿进程防护）。
@@ -488,7 +490,7 @@ while True:
             tee_out, tee_err = _Tee(orig_out, "stdout"), _Tee(orig_err, "stderr")
             sys.stdout, sys.stderr = tee_out, tee_err
             try:
-                result = shell.run_cell(code, store_history=True)
+                result = shell.run_cell(code, store_history=not request.get("result_var"))
             finally:
                 tee_out._flush()
                 tee_err._flush()
@@ -511,6 +513,9 @@ while True:
             "error": error,
             "images": list(_images),
         }
+        # 宿主控制单元格可单独取回结构化结果，避免大图混入 stdout 或流式输出。
+        if request.get("result_var") and error is None:
+            payload["result"] = shell.user_ns.pop(request["result_var"])
     except BaseException as exc:  # KeyboardInterrupt / 驱动自身异常：也要回一帧，别让 Rust 卡住
         payload = {"stdout": "", "stderr": "", "error": _format_exc(exc), "images": []}
     _log_cell(code, payload.get("stdout", ""), payload.get("error"), int((time.monotonic() - _at) * 1000))

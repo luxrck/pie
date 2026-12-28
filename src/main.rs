@@ -171,6 +171,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
+    /// 启动 pie-dive，在终端执行桌面任务
+    #[command(disable_help_flag = true)]
+    Dive {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// 启动 pie-cu，后续参数原样传给 Computer Use
     #[command(disable_help_flag = true)]
     Cu {
@@ -314,6 +320,7 @@ fn main() {
     let cli = Cli::parse();
     let companion = match &cli.command {
         Some(Cmd::App { args }) => Some(("pie-app", cli.tools.as_deref(), args)),
+        Some(Cmd::Dive { args }) => Some(("pie-dive", None, args)),
         Some(Cmd::Cu { args }) => Some(("pie-cu", None, args)),
         _ => None,
     };
@@ -609,7 +616,9 @@ async fn run(cli: Cli) -> i32 {
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
         return match cmd {
-            Cmd::App { .. } | Cmd::Cu { .. } => unreachable!("子程序在初始化运行时前已启动"),
+            Cmd::App { .. } | Cmd::Cu { .. } | Cmd::Dive { .. } => {
+                unreachable!("子程序在初始化运行时前已启动")
+            }
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),

@@ -4,6 +4,22 @@
 工具和事件处理器共享 [Ctx](../crates/core/src/ctx.rs)，其中 `ctx.session` 是当前会话的只读快照。
 调用方不需要持有可写会话，也不应从回调重新获取同一个 Session 的锁。
 
+## 执行上下文
+
+Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自动更新。需要最新信息时，读新回调传入的上下文。
+
+| 字段 | 内容 |
+| --- | --- |
+| `session` | `SessionView` 快照，含 ID、会话目录、工作目录、模型、思考档位、回合数和标题 |
+| `config` | 生效配置快照，工具通过 `ctx.config.storage` 使用存储配置。独立构造的上下文使用默认配置 |
+| `state` | 同一会话共享的工具状态、扩展状态与宿主操作队列 |
+| `cancel` | 可选的取消信号 |
+| `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
+| `tools` | 可选的嵌套调用句柄 |
+
+`ctx.session_dir()` 从 `ctx.session.path` 取值，空路径返回 `None`，不会向进程工作目录写入会话产物。
+WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见 [WASM 扩展](wasm-extension.md)。
+
 ## 订阅
 
 ```rust,ignore
@@ -32,7 +48,7 @@ drop 或 `close()` 退订。高层 `Pie::on` 在 SDK 内保留凭据，可显式
 | 事件 | 可写部分 | 返回拒绝理由的效果 |
 | --- | --- | --- |
 | `input/submitted` | `data.input` | 拒绝这条输入。初始输入和队列输入不启动回合，steer 输入被移除 |
-| `step/started` | `messages` 中的临时 user 消息 | 停止本步，回合报告失败 |
+| `step/started` | `messages` 和 `replace_history`，可追加临时 user 消息或替换本步完整输入 | 停止本步，回合报告失败 |
 | `tool/requested` | `data.name`、`data.arguments` | 跳过这次执行，回填有对应 call_id 的拒绝结果 |
 | `tool/completed` | 实际执行后返回的 `data.text` | 不能撤销已完成的操作 |
 
@@ -64,6 +80,12 @@ subscription = session.on("step/started", observe)
 同一步的重试沿用这份输入。临时消息不进入 `session.messages`、JSONL、历史压缩或 RPC 通知。
 若工具自己把截图放进普通工具结果，它仍会保存在历史中。要只保留最新帧，工具应只返回动作结果，
 观察数据从这里附加。
+
+默认 `replace_history = false`，宿主将临时 user 消息接在会话历史后。要独立构造本步的完整输入，
+设置 `event["replace_history"] = True`，再给 `event["messages"]` 赋一个非空消息列表。
+Rust 对应 `event.replace_history = true`。替换范围包括原 system 消息，模型、工具定义和请求参数仍由宿主提供。
+扩展需自行保留任务目标和必要的行为约束。下一步恢复默认行为，除非回调再次指定替换。
+[Pie Dive](../crates/dive/src/main.rs) 用此方式只发送最新一帧和有限的动作记录。
 
 ## 操作
 

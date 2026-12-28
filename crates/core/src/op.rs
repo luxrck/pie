@@ -120,10 +120,10 @@ impl Ctx {
     /// Submit without borrowing Session. Queued means accepted, not yet applied.
     pub fn submit(&self, op: Op) -> Result<Receipt, String> {
         op.validate()?;
-        let owner = if self.name.is_empty() {
+        let owner = if self.call.name.is_empty() {
             "extension"
         } else {
-            &self.name
+            &self.call.name
         };
         let send = |msg| {
             self.state
@@ -170,7 +170,7 @@ impl Ctx {
             Op::TabFocus { id } => tab(&id, TabOp::Focus),
             Op::TabClose { id } => tab(&id, TabOp::Close),
             op => {
-                if self.session_dir.is_none() {
+                if self.session_dir().is_none() {
                     return Err("没有可用的会话".into());
                 }
                 self.state.pending_ops.lock_ok().push(op);

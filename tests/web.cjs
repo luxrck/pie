@@ -525,6 +525,7 @@ test(
     await next;
     const pictures = '#feed details.tool-attachments';
     const picture = page.locator(pictures).first();
+    await page.locator(pictures).nth(1).waitFor({ state: 'attached' });
     await page.waitForFunction(
       (sel) => document.querySelector(sel + ' img')?.naturalWidth > 0,
       pictures,
