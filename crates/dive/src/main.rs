@@ -1,11 +1,11 @@
 use clap::Parser;
 use pie_core::{
     cancel::{Cancel, SIGINT},
-    config::{Config, expand_tilde, global_dir},
+    config::{Config, expand_tilde},
     llm::{Content, LlmClient, Message, RequestOptions},
     repl::{
         PythonRepl,
-        host::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec},
+        host::{Interrupt, Outcome, PyHost, Spec},
     },
     session::Session,
     tools::{Registry, ToolOutput},
@@ -22,13 +22,13 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "pie dive",
-    about = "在终端中操作一个桌面窗口。模型的 Python 代码在本机执行，Ctrl+C 停止。"
+    about = "在终端中操作一个桌面窗口。模型生成的 Python 代码在本机执行，Ctrl+C 停止。"
 )]
 struct Args {
     /// 要完成的任务
     #[arg(required_unless_present="list_windows", num_args=1..)]
     task: Vec<String>,
-    /// 窗口 ID 或唯一匹配的应用名、窗口标题。默认按任务中的应用名或最前面的窗口选择
+    /// 窗口 ID 或唯一匹配的应用名、窗口标题。默认匹配任务中的应用名
     #[arg(short, long)]
     window: Option<String>,
     /// 只列出可选窗口，不调用模型
@@ -43,7 +43,7 @@ struct Args {
     /// 最多请求模型的步数
     #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u32).range(1..))]
     max_steps: u32,
-    /// 安装了 IPython 和 cua-driver 的 Python 解释器
+    /// 安装了 IPython 和 pie（bindings/python）的 Python 解释器
     #[arg(long)]
     python: Option<String>,
     #[arg(short, long)]
@@ -54,16 +54,7 @@ fn interpreter(config: &Config, python: Option<String>) -> String {
     if let Some(path) = python.or_else(|| config.python_interpreter()) {
         return expand_tilde(&path);
     }
-    let path = global_dir().join(if cfg!(windows) {
-        "envs/dive/Scripts/python.exe"
-    } else {
-        "envs/dive/bin/python"
-    });
-    if path.is_file() {
-        path.to_string_lossy().into_owned()
-    } else {
-        DEFAULT_PYTHON.into()
-    }
+    pie_cu::tool::default_python()
 }
 
 async fn cell(host: &PyHost, request: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
@@ -161,7 +152,7 @@ fn registry(host: Arc<PyHost>, state: Arc<Mutex<State>>) -> Registry {
     });
     Registry::empty(Default::default()).with_dynamic(
         "cu",
-        "Run one short IPython cell against window w. The next frame is automatic.",
+        "Run a persistent IPython cell. Group predictable cu actions with await, variables and loops. One fresh observation follows the cell.",
         schema,
         Arc::new(move |args, ctx| {
             let host = host.clone();
@@ -210,13 +201,15 @@ async fn run(args: Args) -> Result<(), String> {
         .script();
     let (host, _) = PyHost::start(&Spec::new("dive", &python, &script))
         .await
-        .map_err(|e| format!("{e}\n请检查 {python} 是否安装了 ipython 和 cua-driver==0.79.3"))?;
+        .map_err(|e| {
+            format!("{e}\n请检查 {python} 是否安装了 ipython 和 pie（bindings/python）")
+        })?;
     if args.list_windows {
         let list = control(&host, "_snapshot = await _dive.run(_dive.windows())", None).await?;
         for w in list.as_array().ok_or("窗口列表无效")? {
             println!(
                 "{}\t{}\t{}",
-                w[1],
+                w[1].as_str().unwrap_or(""),
                 brief(w[2].as_str().unwrap_or("")),
                 brief(w[3].as_str().unwrap_or(""))
             );
@@ -238,7 +231,7 @@ async fn run(args: Args) -> Result<(), String> {
     eprintln!(
         "Dive · {} #{} · {} · {} · Ctrl+C 停止",
         brief(frame["app"].as_str().unwrap_or("")),
-        frame["window_id"],
+        frame["window_id"].as_str().unwrap_or(""),
         config.model,
         if args.tree_only {
             "控件树"
@@ -272,7 +265,7 @@ async fn run(args: Args) -> Result<(), String> {
                 .as_str()
                 .is_none_or(|code| code.trim().is_empty())
         {
-            let reason = "Skipped: only one cu({code: ...}) call is allowed per step.";
+            let reason = "Skipped: send one cu call per step with all predictable actions in its Python cell.";
             s.remember(reason.into());
             return Err(reason.into());
         }
@@ -291,10 +284,14 @@ async fn run(args: Args) -> Result<(), String> {
             Some(false),
             RequestOptions::default().with_stream(Some(false)),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
     let end = state.lock().unwrap();
-    end.frame.as_ref().map_err(Clone::clone)?;
+    // The step hook rejects a missing observation before the next request.
+    // Prefer the original capture error over the generic hook protocol error.
+    if let Err(error) = &end.frame {
+        return Err(format!("窗口观察失败，已停止操作。{error}"));
+    }
+    let answer = answer.map_err(|e| e.to_string())?;
     if end.limit {
         return Err(format!("已达到 {} 步上限，停止执行", args.max_steps));
     }

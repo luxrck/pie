@@ -1,14 +1,30 @@
 //! 按需启用的桌面工具。Python SDK 只在解释器启动时导入。
 use pie_core::{repl::PythonRepl, tools::Registry};
 
-/// 桌面工具与 Dive 共用的 Cua Driver 初始化代码。
+/// 桌面工具与 Dive 共用的 pie.cu 初始化代码。
 pub const INIT: &str = include_str!("cu.py");
 
-const DESCRIPTION: &str = "在独立、持久的 IPython 中操作本机桌面。先用 ws = await cu.windows(); print(ws)，再用 w = ws[索引] 和 await cu.observe(w) 查看控件树和截图。支持 await cu.tree(w)、await cu.screenshot(w)、await cu.click(w, 控件编号)、await cu.type(w, 文本)、await cu.key(w, 键名)。用 help(cu) 查看接口。";
-const SYSTEM_NOTE: &str = "已加载 cua_driver（sdk）和 driver。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。截图会直接发送给模型。";
+const DESCRIPTION: &str = "在独立、持久的 IPython 中操作本机桌面。用 w = await cu.open(应用名) 获取或启动应用的唯一窗口，或用 ws = await cu.windows(); print(ws) 列出窗口后选择 w = ws[索引]。用 await cu.observe(w) 查看控件树和截图。支持 await cu.tree(w)、cu.screenshot(w)、cu.click(w, 编号)、cu.press(w, 编号)、cu.focus(w, 编号)、cu.click_at(w, x, y)、cu.move(w, x, y)、cu.drag(w, x1, y1, x2, y2)、cu.scroll(w, x, y, 方向)、cu.type(w, 文本)、cu.key(w, 键名)、cu.wait(毫秒)，均需 await。用 help(cu) 查看接口。";
+const SYSTEM_NOTE: &str = "已加载基于 pie.cu 的 cu。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。截图会直接发送给模型。";
+
+/// Shared by Dive and the standalone cu REPL, after explicit configuration.
+pub fn default_python() -> String {
+    use pie_core::{config::global_dir, repl::host::DEFAULT_PYTHON};
+    let path = global_dir().join(if cfg!(windows) {
+        "envs/dive/Scripts/python.exe"
+    } else {
+        "envs/dive/bin/python"
+    });
+    if path.is_file() {
+        path.to_string_lossy().into_owned()
+    } else {
+        DEFAULT_PYTHON.into()
+    }
+}
 
 pub fn register(registry: Registry, name: &str) -> Registry {
     PythonRepl::new()
+        .fallback_interpreter(default_python())
         .description(DESCRIPTION)
         .init(INIT)
         .system_note(SYSTEM_NOTE)
@@ -61,7 +77,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ipython, cua-driver and a graphical desktop with tkinter"]
+    #[ignore = "requires ipython, pie and a graphical desktop with tkinter"]
     async fn cu_observes_a_real_fixture_window() {
         let ctx = Ctx::default();
         let reg = from_spec(Some("exec,cu"), Registry::new(Default::default()));
@@ -93,7 +109,7 @@ try:
     await cu.observe(w)
     if sys.platform == "win32":
         result = await cu.click(w, 0)
-        assert result.delivery.mode == sdk.ActionDeliveryMode.BACKGROUND, result
+        assert result["window"] == w.id, result
         try:
             await cu.click(w, 0)
         except ValueError:

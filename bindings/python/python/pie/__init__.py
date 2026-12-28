@@ -74,6 +74,7 @@ from ._pie_rs import (
     LlmOptions,
     Pie,
 )
+from . import cu
 from ._tool import SessionProxy, Tool, tool
 
 __all__ = [
@@ -100,6 +101,7 @@ __all__ = [
     "session_dir",
     "llm",
     "run",
+    "cu",
     "tool",
     "version",
 ]

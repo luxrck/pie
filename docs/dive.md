@@ -1,6 +1,6 @@
 # Pie Dive
 
-终端版通过 Pie 的会话循环操作一个已打开的窗口。没有悬浮窗。默认把当前窗口的截图和控件树发给 Pie 配置的模型，并在本机持久 IPython 进程里执行模型给出的代码。**没有 Python 沙箱**，窗口选择仅限定观察器和内置动作的目标。请使用可信模型，避免含有敏感信息的窗口。
+终端版通过 Pie 的会话循环操作一个窗口。默认把目标窗口的截图和控件树发给 Pie 配置的模型。请使用可信模型，避免含有敏感信息的窗口。**模型生成的 Python 在本机持久 IPython 中运行，没有沙箱。** 窗口检查只对内置动作生效，不能隔离任意 Python 代码。
 
 ## 运行
 
@@ -8,17 +8,18 @@
 
 ```sh
 uv venv --python 3.12 ~/.pie/envs/dive
-uv pip install --python ~/.pie/envs/dive/bin/python ipython cua-driver==0.79.3
+uv pip install --python ~/.pie/envs/dive/bin/python ipython ./bindings/python
 
 pie dive --list-windows
 pie dive "查看计算器当前显示的数字"
-pie dive --window 42 "查看当前窗口的内容"
+pie dive --window 123:42 "查看当前窗口的内容"
 pie dive --tree-only --max-steps 8 "查看计算器当前显示的数字"
 ```
 
 - `pie dive` 转发给同目录或 PATH 中的 `pie-dive`。解释器依次取 `--python`、Pie 配置的 `[python] interpreter`、`$PIE_HOME/envs/dive` 下的解释器、系统 Python。`PIE_HOME` 默认为 `~/.pie`。
 - 使用支持工具调用的模型。默认还需要图片输入能力，`--tree-only` 关闭截图。用 `-m` 指定模型，`-c` 指定配置文件。macOS 需要解锁屏幕并允许辅助功能，截图还需要屏幕录制权限。
-- 不指定窗口时，优先匹配任务中出现的应用名，否则取驱动返回的首个普通窗口，可能是终端。建议先用 `--list-windows` 查看本地列表，再用 `--window` 指定 ID 或唯一匹配的名称。任务期间固定同一窗口。
+- 不指定窗口时，Dive 从任务中匹配应用名。macOS 上，如果唯一匹配的已安装应用尚未运行，Dive 会尝试按名称启动，并等待同名应用的唯一窗口。启动可能使应用切到前台。例如 `pie dive "用blender做一个3d冰块模型"` 会查找 Blender。无法唯一确定应用或窗口时，Dive 在请求模型前停止。
+- `--window` 只匹配已打开的窗口，可指定 ID 或唯一匹配的应用名、标题。用 `--list-windows` 查看候选项。任务期间固定同一窗口。Kaku、Terminal 等已识别的终端应用不参与选择，避免把输入发回运行 Dive 的终端。
 - 操作进度写到 stderr，最终回答写到 stdout。模型直接回答时结束，默认最多 30 步。Ctrl+C 停止后续执行，已送出的操作不会撤销。
 
 ## 每一步发给模型什么
@@ -27,7 +28,34 @@ pie dive --tree-only --max-steps 8 "查看计算器当前显示的数字"
 
 [终端入口](../crates/dive/src/main.rs) 注册 `step/started` 回调，设置 `replace_history = true`。每次请求携带专用系统提示、原任务、最近 12 条简短操作记录、当前控件树及可选的单张截图。截图不随工具结果入历史。模型无需调用观察工具。普通 Pie 会话仍默认采用追加方式。
 
-工具提供 `await cu.click(w, index)`、`await cu.type(w, text)` 和 `await cu.key(w, key, modifiers=None)`。每步最多执行一次内置动作。后台采样不覆盖已呈现给模型的控件映射，点击前重新检查窗口、树和目标控件。动作失败后也会尝试采集新帧。
+每次模型决策最多发起一次 `cu` 调用。一次调用可以包含多行 Python、变量、循环和多个顺序执行的动作。变量跨调用保留。单元格超时为 30 秒。整段结束后只等待一次界面稳定。以下示例假设列表已有焦点，目标在下一项之后。
+
+```python
+for _ in range(2):
+    await cu.key(w, "down")
+await cu.key(w, "return")
+```
+
+目标窗口 `w` 由宿主绑定。只有结果可预期时才连续执行，出现新窗口、弹窗或需要观察结果时应结束单元格。仅需等待时可以发送 `pass`。普通 CU 的 `cu.open` 由 Dive 在启动时复用，运行中不提供切换应用的动作。
+
+未捕获的异常会终止当前单元格，已经送出的输入不会撤销。下一步仍会收到新观察，其中 `completed_calls` 记录上一段成功返回的动作数量，实际效果需要通过界面确认。后续键盘输入会检查窗口身份与标题，控件编号和截图坐标仍以本次模型看到的那一帧为准。
+
+| 调用 | 用途 |
+| --- | --- |
+| `await cu.key(w, "f4", ["shift"])`、`await cu.type(w, text)` | 组合键与文本输入 |
+| `await cu.press(w, index)`、`await cu.click(w, index)` | 激活当前控件树中的控件 |
+| `await cu.focus(w, index)` | macOS 后台聚焦。只对能唯一匹配到原生 AX 节点的控件执行 |
+| `await cu.click_at(w, x, y, button="left", count=1)` | 按截图位置点击 |
+| `await cu.move(w, x, y)`、`await cu.drag(w, x1, y1, x2, y2)` | 悬停和拖动。左键拖动可指定 `modifiers` |
+| `await cu.scroll(w, x, y, "down", 3)` | 四向滚动，方向为 up、down、left 或 right，每次 1 到 50 行 |
+| `await cu.wait(200)` | 在单元格内暂停 200 毫秒，采样继续。上限 10000 毫秒 |
+| `cu.note("已完成倒角")` | 同步记录任务笔记，最近 5 条会随观察一起发送，每条最多 500 字符，本次任务结束后释放 |
+
+截图模式下，Dive 用 [pie.cu](cu.md) 持续采集一个窗口。每次采样都重新读取控件树。原生流没有更新时，最多复用一秒内验证过的截图，之后通过同窗口单次截图复核。动作后和操作目标校验时，复核间隔缩短至 250 毫秒。
+
+采集暂停时丢弃缓存，等待最多 400 毫秒。仍未恢复时只对原进程、原窗口尝试一次重连，重新检查帧尺寸。恢复过程中不发送输入，恢复后不会自动重放已尝试的动作。窗口消失、尺寸变化、用户停止共享或恢复失败时停止操作，提示观察失败。`--tree-only` 只读原生控件树，不启动截图流。参考 [Freefall 的控件表](https://github.com/walidboulanouar/freefall/blob/main/src/freefall/elements.py)，每帧只暴露最多 150 个带局部编号的控件，原始 ID 留在本地用于校验。每个控件末尾的四个数字是 x、y、宽、高。
+
+点击控件前会重新检查窗口、控件树和目标。对 Blender 等自行绘制界面的应用，`click_at` 使用当前截图左上角为原点的像素坐标。点击前检查窗口标题、帧尺寸、目标点上的控件和周围 33 × 33 像素。拖动还会检查沿途采样点。目标区域以外的画面变化不会单独触发拒绝。坐标越界或启用 `--tree-only` 时拒绝坐标操作。后台输入可能无法命中依赖真实指针位置的控件。`posted via` 表示投递路径，需查看下一帧确认效果。
 
 使用已安装 IPython 的解释器运行 `python crates/dive/tests/test_dive.py`，默认测试 debug 构建。该测试使用本地模型桩和模拟窗口。
 

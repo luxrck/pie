@@ -32,6 +32,7 @@ pub struct Window {
     /// Opaque process + native window identifier.
     pub id: String,
     pub pid: u32,
+    pub app: String,
     pub title: String,
     pub bounds: Rect,
 }
@@ -43,6 +44,8 @@ pub struct Node {
     pub parent: Option<String>,
     pub depth: usize,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -337,6 +340,10 @@ impl Session {
     pub fn window(&self) -> Result<Window> {
         #[cfg(any(windows, target_os = "macos"))]
         self.capture.check()?;
+        self.target()
+    }
+
+    fn target(&self) -> Result<Window> {
         let w = resolve(&self.frame.window)?;
         if self.frame.size != (w.bounds.width, w.bounds.height) {
             return Err("stale_frame".into());
@@ -361,7 +368,9 @@ impl Session {
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            self.window()?;
+            // A suspended stream has no current pixels, but may resume
+            // during the requested wait. Keep input gated on window().
+            self.target()?;
             let (seq, png) = self
                 .capture
                 .screenshot(after, std::time::Duration::from_millis(wait_ms))?;
@@ -455,6 +464,7 @@ fn describe(
         index,
         &node.native_id,
         &node.role,
+        &node.subrole,
         &node.name,
         node.bounds,
     )
@@ -545,6 +555,47 @@ pub fn tree(window: &str, depth: usize) -> Result<Tree> {
 pub const MAX_WAIT_MS: u64 = 10_000;
 
 impl Action {
+    /// Compare screenshot pixels around the points we will actually hit-test.
+    /// Changes elsewhere (e.g. title bar activation) do not invalidate a click.
+    pub fn same_target(&self, before: &[u8], after: &[u8]) -> Result<bool> {
+        fn decode(png: &[u8]) -> Result<image::RgbImage> {
+            let reader =
+                image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+            let (w, h) = reader.into_dimensions().map_err(|_| "invalid_png")?;
+            if w > 16384 || h > 16384 || w * h > 32_000_000 {
+                return Err("invalid_capture_size".into());
+            }
+            image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .map(|img| img.into_rgb8())
+                .map_err(|_| "invalid_png".into())
+        }
+        let points = self.points();
+        if points.is_empty() {
+            return Err("pointer_action_required".into());
+        }
+        let old = decode(before)?;
+        let new = decode(after)?;
+        if old.dimensions() != new.dimensions() {
+            return Ok(false);
+        }
+        let (width, height) = old.dimensions();
+        const RADIUS: u32 = 16;
+        for (x, y) in points {
+            let (x, y) = (x as u32, y as u32);
+            if x >= width || y >= height {
+                return Err("outside_frame".into());
+            }
+            for j in y.saturating_sub(RADIUS)..=(y + RADIUS).min(height - 1) {
+                for i in x.saturating_sub(RADIUS)..=(x + RADIUS).min(width - 1) {
+                    if old.get_pixel(i, j) != new.get_pixel(i, j) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn target(&self) -> Option<&str> {
         match self {
             Self::Press { node } | Self::Focus { node } => Some(node),

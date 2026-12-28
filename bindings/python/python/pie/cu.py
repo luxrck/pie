@@ -1,0 +1,160 @@
+"""Local, synchronous desktop API backed by pie-cu. Window and node IDs are opaque."""
+from __future__ import annotations
+
+from typing import Any
+from . import _pie_rs as _rs
+
+status = _rs._cu_status
+windows = _rs._cu_windows
+
+
+def tree(window: str, depth: int = 32) -> dict[str, Any]:
+    return _rs._cu_tree(window, depth)
+
+
+def screenshot(window: str, width: int | None = None) -> dict[str, Any]:
+    """Return PNG bytes, width, height, window and a frame token for act()."""
+    return _rs._cu_screenshot(window, width)
+
+
+def same_target(action: dict, before: bytes, after: bytes) -> bool:
+    """Compare the local PNG pixels along a pointer action's path."""
+    return _rs._cu_same_target(action, before, after)
+
+
+def act(window: str | None, action: dict | list[dict], *, background: bool = True,
+        frame: str | None = None) -> dict | list[dict]:
+    """Use desktop units unless frame is supplied. A batch stops on the first error."""
+    single = isinstance(action, dict)
+    receipts = _rs._cu_act(window, [action] if single else action, background, frame)
+    return receipts[0] if single else receipts
+
+
+def open(target: str) -> dict:
+    """Launch an application or open an existing directory. May activate a window."""
+    return act(None, {"action": "open", "target": target}, background=False)
+
+
+def wait(ms: int) -> dict:
+    return act(None, {"action": "wait", "ms": ms}, background=False)
+
+
+class Session:
+    """Persistent window capture. Pointer coordinates are screenshot pixels.
+
+    Input is background-only. Reattach after resizing the window.
+    """
+    def __init__(self, window: str, width: int | None = None):
+        self._stream = _rs._CuSession(window, width)
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def window(self) -> dict:
+        return self._stream.window()
+
+    def tree(self, depth: int = 32) -> dict:
+        return self._stream.tree(depth)
+
+    def screenshot(self, after: int = 0, wait_ms: int = 0) -> dict:
+        """Read the latest frame, raising RuntimeError('frame_timeout') if seq <= after."""
+        return self._stream.screenshot(after, wait_ms)
+
+    def act(self, action: dict | list[dict]) -> dict | list[dict]:
+        if isinstance(action, dict):
+            return self._stream.act([action])[0]
+        return self._stream.act(action)
+
+    def press(self, node: str) -> dict:
+        return self.act(dict(action="press", node=node))
+
+    def focus(self, node: str) -> dict:
+        return self.act(dict(action="focus", node=node))
+
+    def move(self, x: int, y: int) -> dict:
+        return self.act(dict(action="move", x=x, y=y))
+
+    def click(self, x: int, y: int, *, button: str = "left", count: int = 1, modifiers=()) -> dict:
+        return self.act(dict(action="click", x=x, y=y, button=button, count=count, modifiers=modifiers))
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, *, modifiers=()) -> dict:
+        return self.act(dict(action="drag", x1=x1, y1=y1, x2=x2, y2=y2, modifiers=modifiers))
+
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> dict:
+        return self.act(dict(action="scroll", x=x, y=y, dx=dx, dy=dy))
+
+    def key(self, key: str) -> dict:
+        return self.act(dict(action="key", key=key))
+
+    def type_text(self, text: str) -> dict:
+        return self.act(dict(action="type", text=text))
+
+    def wait(self, ms: int) -> dict:
+        return self.act(dict(action="wait", ms=ms))
+
+
+def attach(window: str, width: int | None = None) -> Session:
+    return Session(window, width)
+
+
+def compact_tree(snapshot: dict, width: int | None = None, height: int | None = None,
+                 *, limit: int = 150, query: str = "") -> dict[str, Any]:
+    """Select visible controls, retaining their IDs and window-local [x,y,w,h].
+
+    Pass screenshot dimensions for pixel coordinates. Prioritize focus and
+    interactive controls on overflow, preserving tree order in the final list.
+    """
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    bounds = snapshot["window"]["bounds"]
+    bw, bh = bounds["width"], bounds["height"]
+    sx, sy = (width or bw) / bw, (height or bh) / bh
+    candidates = []
+    for node in snapshot["nodes"]:
+        if node.get("depth") == 0 or node.get("subrole") in (
+            "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
+        ):
+            continue
+        role = node["role"].removeprefix("AX")
+        kind = role.casefold()
+        if kind in ("application", "window"):
+            continue
+        focused = bool(node.get("focused"))
+        protected = node.get("protected")
+        parts = [] if protected else [node.get("name"), node.get("value")]
+        label = " ".join(dict.fromkeys(" ".join(str(v).split()) for v in parts if v))[:200]
+        if protected:
+            label = "[protected]"
+        if (kind == "statictext" and node.get("depth") == 1
+                and label == snapshot["window"].get("title")):
+            continue
+        if query.casefold() not in f"{role} {label}".casefold():
+            continue
+        passive = kind in ("group", "pane", "scrollarea", "splitgroup", "layoutarea",
+                           "statictext", "text", "generic", "unknown", "image")
+        if passive and not (label or focused):
+            continue
+        rect = None
+        box = node.get("bounds")
+        if box:
+            x, y = box["x"] - bounds["x"], box["y"] - bounds["y"]
+            x2, y2 = min(bw, x + box["width"]), min(bh, y + box["height"])
+            x, y = max(0, x), max(0, y)
+            if x2 <= x or y2 <= y:
+                continue
+            rect = [round(x*sx), round(y*sy), round((x2-x)*sx), round((y2-y)*sy)]
+        disabled = bool(protected) or node.get("enabled") is False
+        rank = 0 if focused else 2 if passive or disabled else 1
+        candidates.append((rank, dict(id=node["id"], role=role, label=label,
+                                      rect=rect, focused=focused, disabled=disabled)))
+    truncated = snapshot["truncated"] or len(candidates) > limit
+    if len(candidates) > limit:
+        keep = sorted(range(len(candidates)), key=lambda i: candidates[i][0])[:limit]
+        candidates = [candidates[i] for i in sorted(keep)]
+    return {"nodes": [row for _, row in candidates], "truncated": truncated}

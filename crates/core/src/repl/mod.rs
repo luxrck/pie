@@ -53,6 +53,7 @@ pub struct PythonRepl {
     system_note: Option<String>,
     send_images: bool,
     interpreter: Option<String>,
+    fallback_interpreter: Option<String>,
     standalone: std::sync::OnceLock<Ctx>,
 }
 
@@ -86,6 +87,12 @@ impl PythonRepl {
         self
     }
 
+    /// 仅在工具参数和用户配置均未指定解释器时使用。
+    pub fn fallback_interpreter(mut self, python: impl Into<String>) -> Self {
+        self.fallback_interpreter = Some(python.into());
+        self
+    }
+
     /// 生成可供独立 PyHost 使用的持久 IPython 驱动。
     pub fn script(&self) -> String {
         let init = serde_json::to_string(&self.init).unwrap();
@@ -100,7 +107,12 @@ impl PythonRepl {
             _python: self.interpreter.clone(),
             ..Default::default()
         }
-        .run(ctx.clone(), &self.script(), self.send_images)
+        .run(
+            ctx.clone(),
+            &self.script(),
+            self.send_images,
+            self.fallback_interpreter.as_deref(),
+        )
         .await
     }
 
@@ -110,6 +122,7 @@ impl PythonRepl {
         let (_, parameters) = crate::tools::schema_of::<ReplArgs>();
         let script: Arc<str> = self.script().into();
         let interpreter = self.interpreter;
+        let fallback = self.fallback_interpreter;
         let send_images = self.send_images;
         let registry = registry.with_dynamic(
             name,
@@ -118,11 +131,13 @@ impl PythonRepl {
             Arc::new(move |args, ctx| {
                 let script = script.clone();
                 let interpreter = interpreter.clone();
+                let fallback = fallback.clone();
                 Box::pin(async move {
                     let mut args: ReplArgs = serde_json::from_value(args)
                         .map_err(|e| ToolError(format!("参数解析失败: {e}")))?;
                     args._python = args._python.or(interpreter);
-                    args.run(ctx, &script, send_images).await
+                    args.run(ctx, &script, send_images, fallback.as_deref())
+                        .await
                 })
             }),
         );
@@ -150,7 +165,13 @@ struct Reply {
 }
 
 impl ReplArgs {
-    async fn run(self, ctx: Ctx, script: &str, send_images: bool) -> ToolResult {
+    async fn run(
+        self,
+        ctx: Ctx,
+        script: &str,
+        send_images: bool,
+        fallback: Option<&str>,
+    ) -> ToolResult {
         let Self {
             code,
             timeout_seconds,
@@ -167,7 +188,7 @@ impl ReplArgs {
         let name = &ctx.call.name;
         let python = _python
             .or_else(|| ctx.config.python_interpreter())
-            .unwrap_or_else(|| DEFAULT_PYTHON.to_string());
+            .unwrap_or_else(|| fallback.unwrap_or(DEFAULT_PYTHON).to_string());
         let python = crate::config::expand_tilde(&python);
         let mut spec = Spec::new(name, &python, _driver.as_deref().unwrap_or(script));
         spec.cwd = Some(ctx.session.cwd.clone());

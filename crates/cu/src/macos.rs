@@ -105,14 +105,15 @@ fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
             let r = CGRect::from_dict_representation(
                 &get(kCGWindowBounds)?.downcast::<CFDictionary>()?,
             )?;
+            let app = get(kCGWindowOwnerName).and_then(string).unwrap_or_default();
             let title = get(kCGWindowName)
                 .and_then(string)
                 .filter(|s| !s.is_empty())
-                .or_else(|| get(kCGWindowOwnerName).and_then(string))
-                .unwrap_or_default();
+                .unwrap_or_else(|| app.clone());
             Some(Window {
                 id: format!("{pid}:{id}"),
                 pid,
+                app,
                 title,
                 bounds: rect(r.origin, r.size),
             })
@@ -295,8 +296,8 @@ impl Element {
     fn attr(&self, key: &str) -> Option<CFType> {
         self.copy(key).ok().flatten()
     }
-    fn protected(&self) -> Result<bool> {
-        Ok(self.copy("AXSubrole")?.and_then(string).as_deref() == Some("AXSecureTextField"))
+    fn subrole(&self) -> Result<Option<String>> {
+        Ok(self.copy("AXSubrole")?.and_then(string))
     }
     fn elements(&self, key: &str, max: usize) -> Result<Vec<Self>> {
         let Some(values) = self.copy(key)? else {
@@ -381,9 +382,12 @@ impl Backend for Desktop {
     }
     fn read(&self, el: &Element) -> Result<Node> {
         let role = el.text("AXRole").ok_or("ax_role_unavailable")?;
-        let protected = el.protected()? || role == "AXSecureTextField";
+        let subrole = el.subrole()?;
+        let protected =
+            subrole.as_deref() == Some("AXSecureTextField") || role == "AXSecureTextField";
         let mut n = Node {
             role,
+            subrole,
             protected,
             bounds: el.bounds(),
             enabled: el.flag("AXEnabled"),
@@ -502,7 +506,9 @@ fn checked_focus(w: &Window, background: bool) -> Result<()> {
         .attr("AXFocusedUIElement")
         .and_then(Element::checked)
         .ok_or("focus_unavailable")?;
-    if focused.protected()? || focused.text("AXRole").as_deref() == Some("AXSecureTextField") {
+    if focused.subrole()?.as_deref() == Some("AXSecureTextField")
+        || focused.text("AXRole").as_deref() == Some("AXSecureTextField")
+    {
         return Err("protected_node".into());
     }
     let window = app
@@ -792,6 +798,7 @@ mod tests {
         let w = Window {
             id: "22:123".into(),
             pid: 22,
+            app: "Test".into(),
             title: "Fixture".into(),
             bounds: Rect {
                 x: -40,
@@ -843,6 +850,7 @@ mod tests {
         let target = Window {
             id: "1:1".into(),
             pid: 1,
+            app: "Test".into(),
             title: String::new(),
             bounds: Rect {
                 x: 0,

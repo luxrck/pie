@@ -935,6 +935,7 @@ def test_stub_covers_every_exported_name():
     # 这些由绑定自带的纯 Python 层提供，不在扩展模块（`_pie_rs`）的存根里：
     #   - `tool` / `Tool`：`pie/_tool.py`
     python_layer = {
+        "cu",
         "tool",
         "Tool",
     }

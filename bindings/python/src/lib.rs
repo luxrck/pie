@@ -15,6 +15,7 @@ mod batch;
 #[cfg(feature = "asyncio")]
 mod chat;
 mod config;
+mod cu;
 mod event;
 mod flow;
 mod llm;
@@ -414,6 +415,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     // 先装日志出口，`import pie` 之后的每一行通知就有地方去了
     init_tracing();
+    cu::register(m)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(event_names, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;

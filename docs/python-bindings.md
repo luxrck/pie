@@ -1,5 +1,7 @@
 # pie：Python 绑定规划（PyO3 / maturin）
 
+桌面接口 `from pie import cu` 已集成在同一个扩展中。窗口采集、控件树和输入示例见 [Pie CU](cu.md)。
+
 > **进度**：M0–M3 + M5 ✅（`import pie` 可用：`Config`/`LlmClient`/`ToolRegistry`/`Session`/`Cancel`
 > /`run()`/`list_sessions()` + 事件回调 + 异常层级 + 类型存根 + `@pie.tool`）。**M4 部分 ✅（2026-10-27）**：
 > abi3 已开（`pyo3/abi3-py39` → 一条 `cp39-abi3` wheel 覆盖 3.9+，实测 3.12 / 3.14 同一份文件均通过 39 例

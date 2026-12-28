@@ -4,20 +4,20 @@
 
 `exec` 和 `cu` 共享 [PythonRepl](../crates/core/src/repl/mod.rs)。启动时按需创建解释器，按会话和工具名隔离，同名调用串行执行。重启 Pie 或强制终止解释器后，下一次调用会重新初始化，内存变量不会恢复。
 
-### 使用 Cua Driver
+### 使用 pie.cu
 
-`cu` 工具使用本机 Python 环境中的 Cua Driver，与独立的 Rust 命令 `pie cu` 分开。它会执行任意 Python 代码，拥有解释器进程的权限。只在可信环境中启用。截图作为图片附件随工具结果送给模型，注意窗口里的敏感信息。
+`cu` 工具和 `pie cu` 共享原生后端，通过 [Python 绑定](cu.md) 调用。它会执行任意 Python 代码，拥有解释器进程的权限。只在可信环境中启用。截图作为图片附件随工具结果送给模型，注意窗口里的敏感信息。
 
 在 Windows PowerShell 里可以用独立环境试用（Python 3.10+）。
 
 ```powershell
 python -m venv .venv-cu
-.\.venv-cu\Scripts\python.exe -m pip install ipython cua-driver==0.79.3
+.\.venv-cu\Scripts\python.exe -m pip install ipython ./bindings/python
 $env:Path = "$PWD\.venv-cu\Scripts;$env:Path"
 pie --tools core,exec,cu
 ```
 
-若已在 Pie 配置的 `[python]` 设置 `interpreter`，它会优先于 PATH。可通过 `[tools.defaults.cu]` 中的 `_python` 单独指定该虚拟环境的解释器绝对路径。只需要桌面工具时用 `pie --tools cu`。普通 `exec` 无需安装 cua-driver。
+若已在 Pie 配置的 `[python]` 设置 `interpreter`，它会优先于 PATH。可通过 `[tools.defaults.cu]` 中的 `_python` 单独指定该虚拟环境的解释器绝对路径。只需要桌面工具时用 `pie --tools cu`。未显式指定时，`cu` 和 Dive 会优先使用 `$PIE_HOME/envs/dive` 下的解释器，然后查找系统 Python。普通 `exec` 无需安装 Pie 绑定。
 
 模型传入 `code` 和可选的 `timeout_seconds`。以下代码可以分次在 `cu` 执行。
 
@@ -26,14 +26,16 @@ ws = await cu.windows("Blender")
 print(ws)
 ```
 
-确认目标后再取对应窗口。以下示例假定目标是第一个结果。
+确认目标后再取对应窗口。以下示例假定目标是第一个结果。若已知应用名，也可用 `w = await cu.open("Blender")` 直接获取该应用唯一可见的窗口。应用未运行时会尝试启动并等待匹配的窗口，可能激活应用。存在多个候选时需从 `cu.windows()` 手动选择。
 
 ```python
 w = ws[0]
 await cu.observe(w)  # 默认最多 150 个控件和一张窗口截图
 ```
 
-可用 `await cu.tree(w, query="Save")` 单独查询控件，或用 `await cu.screenshot(w)` 单独截图。确认目标编号后用 `await cu.click(w, index)`。每次观察会替换旧编号，执行动作后也要重新观察。后台投递成功并不保证界面已经变化。其他接口见 [cu.py](../crates/cu/src/tool/cu.py)，也可用 `sdk` 和 `driver` 调用原生 SDK。
+可用 `await cu.tree(w, query="Save")` 单独查询控件，或用 `await cu.screenshot(w)` 单独截图。确认目标编号后用 `await cu.click(w, index)`。每次观察会替换旧编号，执行动作后也要重新观察。后台投递成功并不保证界面已经变化。其他接口见 [cu.py](../crates/cu/src/tool/cu.py)，也可用 `from pie import cu as native` 调用同步 API。
+
+`cu.press(w, index)` 激活控件，`cu.focus(w, index)` 在 macOS 上请求键盘焦点。先取截图，再在窗口截图像素坐标中使用 `cu.click_at`、`cu.move`、`cu.drag`、`cu.scroll`。单元格内可用 `await cu.wait(200)` 等待 200 毫秒。各动作的参数与 [Dive](dive.md) 相同，普通 CU 需自行观察窗口。任务笔记 `cu.note` 仅由 Dive 提供。
 
 ### 注册自定义 REPL
 

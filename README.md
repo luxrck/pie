@@ -64,11 +64,11 @@ pie app --tools core,exec,task         # 增加 Python 解释器和子任务
 spec = ["core", "exec", "task"]
 ```
 
-[持久 Python 工具](docs/repl-tool.md) 支持通过 `--tools core,exec,cu` 启用两个独立的 IPython 解释器。`cu` 工具需要额外安装 Cua Driver，可操作本机桌面并将窗口截图发给模型。
+[持久 Python 工具](docs/repl-tool.md) 支持通过 `--tools core,exec,cu` 启用两个独立的 IPython 解释器。`cu` 工具通过 [pie.cu](docs/cu.md) 调用原生桌面后端，可操作本机桌面并将窗口截图发给模型。
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
-[Pie Dive](docs/dive.md) 在终端中自动观察和操作一个窗口。配置好 IPython 和 Cua Driver 后运行 `pie dive "任务"`。默认发送最新截图和控件树，纯文本模型可加 `--tree-only`。模型生成的 Python 代码会在本机执行。
+[Pie Dive](docs/dive.md) 在终端中自动观察和操作一个窗口。在同一 Python 环境安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认发送最新截图和控件树，纯文本模型可加 `--tree-only`。Dive 会在本机执行模型生成的多行 Python 代码，没有沙箱。无法确定目标时请用 `--window` 指定窗口。
 
 ## 文档
 

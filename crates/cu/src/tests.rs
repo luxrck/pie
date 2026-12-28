@@ -10,6 +10,7 @@ fn window() -> Window {
     Window {
         id: "42:9".into(),
         pid: 42,
+        app: "Test".into(),
         title: "Fixture".into(),
         bounds: Rect {
             x: -100,
@@ -387,4 +388,27 @@ fn session_checks_stream_before_each_step_and_preflights_batch() {
 #[test]
 fn stream_is_explicitly_unsupported() {
     assert_eq!(attach("42:1").err().as_deref(), Some("stream_unsupported"));
+}
+
+#[test]
+fn target_check_ignores_distant_pixels_but_checks_the_drag_path() {
+    fn png(mark: Option<(u32, u32)>) -> Vec<u8> {
+        let mut pixels = image::RgbImage::new(160, 100);
+        if let Some((x, y)) = mark {
+            pixels.put_pixel(x, y, image::Rgb([255, 255, 255]));
+        }
+        let mut data = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut data, image::ImageFormat::Png).unwrap();
+        data.into_inner()
+    }
+    let original = png(None);
+    let click = parse(r#"{"action":"click","x":1,"y":2}"#);
+    let drag = parse(r#"{"action":"drag","x1":1,"y1":2,"x2":159,"y2":98}"#);
+    let middle = png(Some((80, 50)));
+    assert!(click.same_target(&original, &middle).unwrap());
+    assert!(!click.same_target(&original, &png(Some((0, 0)))).unwrap());
+    assert!(!drag.same_target(&original, &middle).unwrap());
+    assert!(!drag.same_target(&original, &png(Some((159, 99)))).unwrap());
+    assert!(drag.same_target(&original, &png(Some((1, 99)))).unwrap());
+    assert!(click.same_target(&original, b"garbage").is_err());
 }

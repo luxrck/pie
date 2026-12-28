@@ -359,6 +359,7 @@ mod tests {
         let target = Window {
             id: "1:2".into(),
             pid: 1,
+            app: "Test".into(),
             title: String::new(),
             bounds: Rect {
                 x: 0,

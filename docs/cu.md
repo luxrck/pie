@@ -2,7 +2,26 @@
 
 `pie-cu` 是独立的本地桌面操作程序，`pie cu` 透传参数给它。Rust 库名为 `pie_cu`，根包开启 `cu` feature 后可从 `pie::cu` 使用。两端共用 [同一套 Rust 接口](../crates/cu/src/native.rs)。原生后端由默认的 `native` feature 提供，独立运行时不依赖 `pie-core`。
 
-`pie --tools cu` 使用单独的 [Cua Driver 工具](repl-tool.md)，由 `tool` feature 提供，截图可随工具结果发给模型。只需要工具时可以关闭默认 feature，省去原生后端。
+[普通桌面工具](repl-tool.md) 和 [Dive](dive.md) 在各自的持久 IPython 中通过 `pie.cu` 使用同一个原生后端。`tool` feature 提供工具注册和初始化脚本，实际的原生代码编入现有 Python 扩展。
+
+## 在 Python 中使用
+
+从仓库根目录执行 `python -m pip install ./bindings/python`。直接调用同步 API 仅需安装这一份绑定。导入模块不会开始采集。先用 `cu.status()` 查看平台与权限，用 `cu.windows()` 确认目标窗口的 `id`、`app`、`title` 和 `bounds`。
+
+```python
+from pie import cu
+
+def inspect_window(window_id):
+    with cu.attach(window_id, width=960) as window:
+        shot = window.screenshot(wait_ms=1000)
+        table = cu.compact_tree(window.tree(), shot["width"], shot["height"])
+        return shot["png"], table["nodes"]
+```
+
+- `cu.tree(id)` 返回原始树。`cu.compact_tree` 返回 `nodes` 和 `truncated`，裁剪到窗口范围，去掉匿名容器和屏幕外节点，保护字段不含原文。默认最多 150 行，超限时优先保留焦点和可交互控件。每行保留原始 `id`，`rect` 表示窗口内的 x、y、宽、高，传截图尺寸后使用截图像素。
+- 单次截图用 `shot = cu.screenshot(id)`，PNG 数据在 `shot["png"]`。使用截图位置时给 `cu.act(id, {"action": "click", "x": x, "y": y}, frame=shot["frame"])` 传入帧令牌。省略令牌时坐标为桌面单位。动作可传单个字典或有序列表。默认后台投递，显式传 `background=False` 可使用前台模式。`cu.open(name)` 可能激活应用。
+- `cu.attach(id)` 持续采集单个窗口。可用 `window.screenshot(after=shot["seq"], wait_ms=300)` 等待更新，超时抛出 `RuntimeError("frame_timeout")`。使用 `with` 或 `close()` 释放采集资源。窗口尺寸变化后需重新绑定。
+- 绑定窗口支持 `window.act(...)`、`press(node_id)`、`focus(node_id)`、`click(x, y)`、`move(x, y)`、`drag(x1, y1, x2, y2)`、`scroll(x, y, dy=-3)`、`key("cmd+a")`、`type_text(text)` 和 `wait(ms)`。绑定后只投递后台事件，位置使用截图像素。各平台的限制同下文。
 
 ## 从源码运行
 
@@ -82,7 +101,7 @@ pie cu attach --window "$W" --idle-secs 60
 
 - **输入**　两端均支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
 - **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows_capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
-- **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。没有更新时返回 `frame_timeout`。窗口静止时可能没有新帧，系统动画也可能产生新帧。请检查实际内容来判断操作结果。
+- **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。窗口静止没有更新时返回 `frame_timeout`。在 macOS 上，采集暂停会清空旧帧，可以指定 `wait_ms` 等待恢复。等待结束仍处于暂停状态时返回 `stream_suspended`，此时绑定窗口禁止投递动作。系统动画也可能产生新帧。请检查实际内容来判断操作结果。
 - **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
 
 Rust 库由调用方管理会话生命周期，释放 `Session` 时停止采集。下面的代码使用默认窗口尺寸。需要缩放时可用 `pie_cu::Session::attach(window, Some(900))`。

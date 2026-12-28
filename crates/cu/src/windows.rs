@@ -116,10 +116,40 @@ fn window(h: HWND) -> Option<Window> {
         Some(Window {
             id,
             pid,
+            app: app_name(pid),
             title,
             bounds: rect(r),
         })
     }
+}
+
+fn app_name(pid: u32) -> String {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        if result.is_err() {
+            return String::new();
+        }
+    }
+    std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn windows() -> Result<Vec<Window>> {

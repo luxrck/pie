@@ -4,7 +4,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
-    rc::Retained,
+    rc::{Retained, autoreleasepool},
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::CFRetained;
@@ -103,6 +103,11 @@ impl Slot {
             .map_err(|_| "stream_unavailable")?;
         if let Some(reason) = &state.stopped {
             return Err(reason.clone());
+        }
+        // A blank/suspended stream invalidated a previously complete
+        // frame. Never let consumers mistake this for an idle desktop.
+        if state.latest.is_none() && state.seq != 0 {
+            return Err("stream_suspended".into());
         }
         let buffer = state
             .latest
@@ -208,17 +213,23 @@ impl Capture {
 
     pub(crate) fn screenshot(&self, after: u64, timeout: Duration) -> Result<(u64, Vec<u8>)> {
         let (seq, pixels) = self.sink.ivars().read(after, timeout)?;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: VideoToolbox writes a +1 retained CGImage. Keep the pixel
-        // buffer alive through conversion, outside the slot lock.
-        let img = unsafe {
-            let code = VTCreateCGImageFromCVPixelBuffer(&pixels.0, None, NonNull::from(&mut raw));
-            if code != 0 {
-                return Err(format!("frame_conversion_failed: {code}"));
-            }
-            CFRetained::from_raw(NonNull::new(raw).ok_or("frame_conversion_failed")?)
-        };
-        Ok((seq, encode_png(&img, self.pixels)?))
+        // The consumer may be a long-lived Rust thread without an AppKit
+        // run loop. Drain temporary image objects on every conversion so
+        // their IOSurfaces return to ScreenCaptureKit's bounded queue.
+        autoreleasepool(|_| {
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: VideoToolbox writes a +1 retained CGImage. Keep the pixel
+            // buffer alive through conversion, outside the slot lock.
+            let img = unsafe {
+                let code =
+                    VTCreateCGImageFromCVPixelBuffer(&pixels.0, None, NonNull::from(&mut raw));
+                if code != 0 {
+                    return Err(format!("frame_conversion_failed: {code}"));
+                }
+                CFRetained::from_raw(NonNull::new(raw).ok_or("frame_conversion_failed")?)
+            };
+            Ok((seq, encode_png(&img, self.pixels)?))
+        })
     }
 }
 
@@ -244,6 +255,16 @@ impl Drop for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_is_not_an_idle_frame() {
+        let slot = Slot::default();
+        slot.state.lock().unwrap().seq = 1;
+        assert_eq!(
+            slot.read(1, Duration::ZERO).err().as_deref(),
+            Some("stream_suspended")
+        );
+    }
 
     #[test]
     fn stop_interrupts_frame_wait_and_remains_terminal() {
