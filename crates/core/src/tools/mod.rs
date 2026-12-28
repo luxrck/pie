@@ -10,14 +10,13 @@
 
 pub mod bintool;
 pub mod core;
-/// 会话内持久的 IPython 解释器及子进程传输。
-pub(crate) mod exec;
+pub mod exec;
 pub mod spec;
 pub mod task;
 
 pub use self::core::bash::{
-    Bash, Ended, SHELL_NAMES, Shell, ShellMode, collect, exit_code, foreground, grouped,
-    resolve_shells, spawn_shell, tail_lines,
+    Bash, Ended, SHELL_NAMES, Shell, ShellChild, ShellMode, collect, exit_code, foreground,
+    grouped, resolve_shells, spawn_shell, tail_lines,
 };
 pub use self::core::edit::{Edit, EditOp};
 pub use self::core::read::Read;

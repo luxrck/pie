@@ -119,21 +119,63 @@ fn app_resolves_sibling_then_path_and_forwards_arguments() {
         let stub = dir.join(name);
         fs::write(
             &stub,
-            format!("#!/bin/sh\nprintf '%s\\n' {label} \"$PIE_BIN\" \"$#\" \"$@\"\nexit 42\n"),
+            format!(
+                r#"#!/bin/sh
+if [ -n "$DETACH_TEST" ]; then
+    printf '%s\n' {label} "$PIE_BIN" "$#" "$@" > "$DETACH_TEST"
+    i=0
+    while [ ! -f release ] && [ "$i" -lt 100 ]; do
+        /bin/sleep 0.05
+        i=$((i+1))
+    done
+    if [ ! -f release ]; then echo timeout > timeout; fi
+    echo done > done
+else
+    printf '%s\n' {label} "$PIE_BIN" "$#" "$@"
+fi
+exit 42
+"#
+            ),
         )
         .unwrap();
         fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
     };
     install(&sandbox.work, "pie-app", "path");
-    let out = run().args(["app", "--tools", ""]).output().unwrap();
-    assert_eq!(out.status.code(), Some(42));
+    for (args, expected) in [
+        (vec!["app", "--tools", ""], "2\n--tools\n\n"),
+        (vec!["desktop"], "0\n"),
+    ] {
+        let out = run()
+            .env("DETACH_TEST", "args")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        // A foreground child (or inherited output pipe) would block output() until timeout.
+        fs::write(sandbox.work.join("release"), "").unwrap();
+        let done = sandbox.work.join("done");
+        for _ in 0..500 {
+            if done.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.exists() && !sandbox.work.join("timeout").exists());
+        assert_eq!(
+            fs::read_to_string(sandbox.work.join("args")).unwrap(),
+            format!("path\n{}\n{expected}", pie.display())
+        );
+        fs::remove_file(done).unwrap();
+        fs::remove_file(sandbox.work.join("release")).unwrap();
+    }
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        format!("path\n{}\n2\n--tools\n\n", pie.display())
-    );
-
-    assert_eq!(
-        run().arg("desktop").output().unwrap().status.code(),
+        run()
+            .args(["app", "--tools"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
         Some(42)
     );
     install(&root, "pie-cu", "cu");

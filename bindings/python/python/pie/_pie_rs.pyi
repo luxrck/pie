@@ -343,6 +343,9 @@ class Registry:
         """
 
     def names(self) -> list[str]: ...
+    def register_extension_note(
+        self, name: str, system_note: str | Callable[[dict[str, str]], str | None]
+    ) -> None: ...
     def tool_specs(self) -> list[dict[str, Any]]:
         """OpenAI 形状的工具定义（可直接塞进请求体）。"""
 
@@ -354,6 +357,7 @@ class Registry:
         description: str | None = ...,
         parameters: Mapping[str, Any] | None = ...,
         handler: _Handler | None = ...,
+        system_note: str | Callable[[dict[str, str]], str | None] | None = ...,
     ) -> None:
         """注册一个 Python 函数当工具（`@pie.tool` 的封装，或直接给零件）。
 

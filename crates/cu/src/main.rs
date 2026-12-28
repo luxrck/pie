@@ -23,7 +23,7 @@ enum Command {
         #[arg(long,default_value_t=pie_cu::MAX_DEPTH)]
         depth: usize,
     },
-    /// 捕获指定窗口，保存 PNG 并返回坐标映射（macOS 14+）
+    /// 捕获指定窗口，保存 PNG 并返回坐标映射（Windows 或 macOS 14+）
     Screenshot {
         #[arg(long)]
         window: String,
@@ -49,7 +49,7 @@ enum Command {
         /// 目标窗口 ID。open 和 wait 可省略
         #[arg(long)]
         window: Option<String>,
-        /// 仅定向投递到目标应用，不回退到全局输入（macOS）
+        /// 仅定向投递到目标应用，不回退到全局输入
         #[arg(long, requires = "window")]
         background: bool,
         /// 使用 screenshot 返回的 frame，按图片像素定位

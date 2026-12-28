@@ -1,6 +1,8 @@
 # Pie CU
 
-`pie-cu` 是独立的本地桌面操作程序，`pie cu` 透传参数给它。Rust 库名为 `pie_cu`，根包开启 `cu` feature 后可从 `pie::cu` 使用。两端共用 [同一套 Rust 接口](../crates/cu/src/lib.rs)。当前版本不启动模型、不上传数据，也不会自动注册为 Pie 的工具。
+`pie-cu` 是独立的本地桌面操作程序，`pie cu` 透传参数给它。Rust 库名为 `pie_cu`，根包开启 `cu` feature 后可从 `pie::cu` 使用。两端共用 [同一套 Rust 接口](../crates/cu/src/native.rs)。原生后端由默认的 `native` feature 提供，独立运行时不依赖 `pie-core`。
+
+`pie --tools cu` 使用单独的 [Cua Driver 工具](repl-tool.md)，由 `tool` feature 提供，截图可随工具结果发给模型。只需要工具时可以关闭默认 feature，省去原生后端。
 
 ## 从源码运行
 
@@ -18,17 +20,17 @@ pie cu tree --window "$W" --depth 5
 
 `tree` 给出窗口和按深度优先顺序排列的 `nodes`。通过 `parent` 恢复层次，根节点深度为 0。每个节点包含角色、名称、可选值、全局位置和大小、启用状态、焦点状态及密码标记。角色沿用平台提供的名称。未知属性可能为 null。默认深度上限为 32，最多 512 个节点。因深度或数量限制未展开的树标记为 `truncated`。标为密码的控件会跳过名称、值和子树。普通文本也可能包含敏感信息。
 
-## 窗口截图与后台操作（macOS）
+## 窗口截图与后台操作
 
-`windows` 列出窗口，`tree` 读取指定窗口的辅助功能树，`screenshot` 抓取这个窗口当前的画面。截图需要 macOS 14 及以上版本和屏幕录制权限。可用 `pie cu status` 查看 `screen_capture` 权限和平台是否实现了 `background`。按需抓一张 PNG，无需启动常驻服务。
+`windows` 列出窗口，`tree` 读取指定窗口的辅助功能树，`screenshot` 抓取这个窗口当前的画面。Windows 使用 Windows Graphics Capture 和 D3D11，按窗口采集，目标被遮挡时仍能截图。最小化、受保护或不支持采集的窗口可能无法获取画面。macOS 需要 14 及以上版本和屏幕录制权限。可用 `pie cu status` 查看 `screen_capture` 权限和平台是否实现了 `background`。按需抓一张 PNG，无需启动常驻服务。
 
 ```sh
 pie cu screenshot --window "$W" --width 900 -o window.png
 ```
 
-省略 `--width` 时每个桌面点对应一个像素。指定宽度时等比缩放。单边上限 16384 像素，整张图最多 3200 万像素。省略 `-o` 时写入系统临时目录。CLI 只创建新文件，默认仅当前用户可读写。截图可能包含敏感信息，使用后自行清理。Rust 库直接返回 PNG 字节，不写磁盘。
+省略 `--width` 时每个桌面点对应一个像素。指定宽度时等比缩放。单边上限 16384 像素，整张图最多 3200 万像素。省略 `-o` 时写入系统临时目录。CLI 只创建新文件。Windows 使用目录继承的访问权限，Unix 文件权限为 0600。截图可能包含敏感信息，使用后自行清理。Rust 库直接返回 PNG 字节，不写磁盘。
 
-返回值中的 `path` 指向图片，`bounds` 是桌面坐标，`width` 和 `height` 是实际图片尺寸。将 `frame` 原样传给 `act`，即可用图片左上角为原点的像素坐标执行 `move`、`click`、`drag` 和 `scroll`。下例使用 jq 读取 JSON。点击位置仅为示例，先查看自己的截图再选点。
+返回值中的 `path` 指向图片，`bounds` 是桌面坐标，`width` 和 `height` 是实际图片尺寸。将 `frame` 原样传给 `act`，即可用图片左上角为原点的像素坐标执行 `move`、`click`、`drag` 和 `scroll`。下例使用 macOS 的后台操作和 jq。Windows 也可使用 `--background`，支持范围见下文。点击位置仅为示例，先查看自己的截图再选点。
 
 ```sh
 shot=$(pie cu screenshot --window "$W")
@@ -39,10 +41,14 @@ pie cu tree --window "$W"
 ```
 
 - `--frame` 和 `--background` 独立。省略前者时保留原有全局坐标。窗口移动后重新计算原点，尺寸变化返回 `stale_frame`，窗口不符返回 `frame_window_mismatch`，像素越界返回 `outside_frame`。映射只检查几何信息，内容变化后应重新观察。
-- `--background` 允许目标被其他应用遮挡。截图按窗口捕获，不包含独立弹窗。遇到同一进程的其他窗口遮挡目标点时拒绝投递。最小化或已关闭的窗口可能无法获取。
-- 后台 `press` 和 `focus` 使用 AX。键鼠动作只投递到目标进程，不移动系统指针，不调用激活应用的 API，不回退到全局输入。键盘操作要求目标窗口拥有该应用内部的焦点，无法确认或焦点位于密码框时拒绝。后台模式拒绝 `open`。
+- `--background` 允许目标被其他应用遮挡。截图按窗口捕获，不包含独立弹窗。两端都会检查同一进程的其他窗口是否遮挡目标点或拖动路径，遇到遮挡时拒绝投递。最小化或已关闭的窗口可能无法获取。
+- macOS 后台 `press` 和 `focus` 使用 AX。键鼠动作只投递到目标进程，不移动系统指针，不调用激活应用的 API，不回退到全局输入。键盘操作要求目标窗口拥有该应用内部的焦点，无法确认或焦点位于密码框时拒绝。后台模式拒绝 `open`。
+- Windows 后台 `press` 使用 UI Automation 的 Invoke、Toggle 或 Select。后台 `focus` 和 `open` 会被拒绝。需要指定控件时优先使用 `press`。
+- Windows 的 `move`、`click`、`drag`、`scroll` 通过 [PostMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-postmessagew) 定向投递到目标客户区或同进程的子窗口。拖动始终发给起点所在控件。标题栏等非客户区不支持。
+- Windows 后台点击和拖动仅支持 Ctrl、Shift。包含 Alt 或 Win 的动作在预检时返回 `background_modifier_unsupported`，整批动作均不会执行。
+- Windows 的 `type` 和单键 `key` 需要目标线程已有焦点。支持原生编辑框、RichEdit、列表、树和按钮等 Unicode 控件。多个控件共用一个窗口句柄时，在该窗口的 UI Automation 子树内查找并复核焦点。密码框、无法确认的焦点和键盘组合键会被拒绝。消息仅进入目标队列，CU 不移动系统指针、不切换前台窗口，也不会回退到 SendInput。实测 WinForms 按钮和编辑框可能自行激活窗口。
 - 应用可能忽略后台事件、调整层级或主动切到前台，快捷键也可能依赖应用菜单。回执只说明调用路径。执行后用 `tree` 或 `screenshot` 验证效果，不要盲目重试。
-- 后台坐标事件使用 CoreGraphics 未公开文档化的窗口路由字段 51 和 `CGEventSetWindowLocation`。系统版本变化可能影响兼容性。符号不可用或窗口号未写入时返回 `background_pointer_unsupported`。此时仍可尝试 `press` 等语义操作。
+- macOS 后台坐标事件使用 CoreGraphics 未公开文档化的窗口路由字段 51 和 `CGEventSetWindowLocation`。系统版本变化可能影响兼容性。符号不可用或窗口号未写入时返回 `background_pointer_unsupported`。此时仍可尝试 `press` 等语义操作。
 
 Rust 调用示例
 
@@ -57,7 +63,7 @@ fn hover(window: &str) -> Result<()> {
 }
 ```
 
-## 持续观察一个窗口（macOS 14+）
+## 持续观察一个窗口（Windows、macOS 14+）
 
 `attach` 适合在同一窗口反复观察和操作。进程持续运行，macOS 可在目标窗口左上角显示紫色共享标志。用 `windows` 取得窗口 ID 后，在终端执行
 
@@ -70,13 +76,12 @@ pie cu attach --window "$W" --idle-secs 60
 ```jsonl
 {"op":"screenshot"}
 {"op":"tree","depth":5}
-{"action":"move","x":120,"y":90}
 {"op":"screenshot","after":1,"wait_ms":500}
 {"op":"close"}
 ```
 
-- **输入**　支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
-- **画面**　[SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
+- **输入**　两端均支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
+- **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows_capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
 - **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。没有更新时返回 `frame_timeout`。窗口静止时可能没有新帧，系统动画也可能产生新帧。请检查实际内容来判断操作结果。
 - **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
 
@@ -133,7 +138,7 @@ printf '%s' '{"action":"type","text":"你好，Pie"}' | pie cu act --window "$W"
 | `open` | 打开应用或已有目录。macOS 接受应用名或 .app 路径，Windows 接受应用的可执行文件名或 .exe 路径。目标参数不接受 URL 或命令行参数 |
 | `wait` | 暂停当前线程，`ms` 为 0 至 10000 的整数。等待结束不保证界面已就绪 |
 
-不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键中的字母和数字按 ANSI 键位解释。
+不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。前台模式下，修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键中的字母和数字按 ANSI 键位解释。
 
 ### 组合动作
 
@@ -149,7 +154,7 @@ pie cu act --window "$W" <<'JSON'
 JSON
 ```
 
-数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_background`、`cg_event_pid`、`ax`、`uia`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
+数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_background`、`cg_event_pid`、`ax`、`uia`、`uia_background`、`post_message`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
 
 Rust 调用与 CLI 共用同一个执行器。异步宿主应在工作线程中调用阻塞操作。
 
@@ -173,13 +178,15 @@ fn input(window: &str, node: &str) -> Result<()> {
 | 可见窗口 | Quartz 窗口列表 | EnumWindows |
 | 控件树 | AXUIElement | UI Automation Control View |
 | 控件操作 | AXPress、AXFocused | Invoke、Toggle、Select、SetFocus |
-| 单窗口截图与持续观察 | SCScreenshotManager、SCStream | 暂不支持 |
-| 后台事件 | AX、CGEventPostToPid | 暂不支持 |
+| 单窗口截图与持续观察 | SCScreenshotManager、SCStream | Windows Graphics Capture |
+| 后台事件 | AX、CGEventPostToPid | UI Automation、PostMessageW |
 | 前台事件 | Core Graphics CGEvent | Win32 SendInput |
 
 鼠标事件独立于控件树。键盘输入仍检查焦点及密码标记，无法确认焦点安全时会拒绝输入。
 
 macOS 的控件和事件操作通过 Rust 调用系统框架，打开应用和目录使用系统自带的 `/usr/bin/open`。用 `status` 检查辅助功能与事件发送权限，程序不会弹出授权请求。如有需要，在系统设置的「隐私与安全性 → 辅助功能」检查运行它的宿主或程序。窗口标题不可见时可能只显示应用名。按进程和窗口位置匹配 AX 窗口，多个窗口无法区分时拒绝执行。
+
+Windows 可在交互式桌面运行 `cargo build -p pie-cu` 和 `.\tests\cu_windows.ps1`，用两个相互遮挡的测试窗口验证截图、帧更新、移动、调整大小和关闭。加上 `-InputTests` 可验证 WinForms 和 WPF 控件输入、修饰键、遮挡拦截和密码框保护，测试窗口可能短暂获得焦点。
 
 Windows 通过 ShellExecuteW 打开应用和目录。权限依赖目标进程，`status` 的权限字段为 null。执行操作可能受进程完整性级别限制。嵌入 Rust 程序时建议在独立工作线程调用，UI Automation 初始化使用 COM MTA。
 

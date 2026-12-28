@@ -797,6 +797,11 @@ impl Ctx {
 /// 而注册表要把工具 future 装箱成 `dyn Future + Send`（TUI 要 spawn 整个回合）。
 /// **impl 里仍然可以写 `async fn`**，`Send` 只在 trait 里声明一次。
 pub trait Tool: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static {
+    /// Optional plain text for the capabilities section. Keep this fast and side-effect free.
+    fn system_note(_ctx: &super::SystemNoteContext<'_>) -> Option<String> {
+        None
+    }
+
     fn call(self, ctx: Ctx) -> impl std::future::Future<Output = ToolResult> + Send;
 }
 

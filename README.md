@@ -4,7 +4,18 @@ Pie 是用 Rust 实现的编程助手，源自 [pi](https://github.com/earendil-
 
 ## 快速开始
 
-在仓库根目录运行 `make install`，将 `pie`、`pie-app` 和 `pie-cu` 安装到 `~/.cargo/bin/`。桌面端需要 Tauri 2 构建环境。
+在仓库根目录运行以下命令，将 `pie`、`pie-app` 和 `pie-cu` 安装到 `~/.cargo/bin/`。桌面端需要 Tauri 2 构建环境。
+
+Windows（PowerShell）
+
+```powershell
+.\install.ps1
+pie setup --global
+```
+
+可用 `.\install.ps1 -BinDir D:\Tools\bin` 指定安装目录。脚本也支持环境变量 `BINDIR` 和 `CARGO_TARGET_DIR`，相对路径以仓库根目录为准。
+
+macOS / Linux
 
 ```sh
 make install
@@ -30,12 +41,12 @@ pie --help                  # 查看全部选项
 ## 桌面与浏览器
 
 ```sh
-pie app                         # 等同于 pie-app
+pie app                         # 后台启动桌面端，终端立即可用
 pie server 0                    # 用浏览器打开终端打印的链接
 pie server 8080                 # 固定本机端口
 ```
 
-`pie app` 会在 `pie` 同目录和 `PATH` 中查找 `pie-app`。无参数的 `pie server` 通过标准输入输出提供 JSON-RPC。
+`pie app` 会在 `pie` 同目录和 `PATH` 中查找 `pie-app`。启动后可以关闭终端。需要在前台调试时可直接运行 `pie-app`。无参数的 `pie server` 通过标准输入输出提供 JSON-RPC。
 
 ## 工具
 
@@ -53,7 +64,9 @@ pie app --tools core,exec,task         # 增加 Python 解释器和子任务
 spec = ["core", "exec", "task"]
 ```
 
-[Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。macOS 支持 `act --background` 定向操作。macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
+[持久 Python 工具](docs/repl-tool.md) 支持通过 `--tools core,exec,cu` 启用两个独立的 IPython 解释器。`cu` 工具需要额外安装 Cua Driver，可操作本机桌面并将窗口截图发给模型。
+
+[Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
 ## 文档
 

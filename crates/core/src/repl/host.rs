@@ -1,9 +1,9 @@
-//! 长活 Python 宿主的**传输 + 进程生命周期**（`repl` 与 `pyplugin` 共用；将来的扩展宿主也走它）。
+//! 长活 Python 宿主的**传输 + 进程生命周期**。
 //!
 //! 形状：一个子进程 + **一行一条 JSON**（一问一答、靠 `id` 配对、**应答可乱序**）：
 //!
 //! ```text
-//! stdout 第一行  ← 清单（驱动自己给：`repl` 给 `{}`，`pyplugin` 给 {"tools":[…]}
+//! stdout 第一行  ← 驱动启动清单 {"ready":true}
 //! stdin  每行    → {"id":N, …}
 //! stdout 之后    ← {"id":N, …}
 //! ```
@@ -143,6 +143,8 @@ type Pending = Arc<Mutex<HashMap<u64, (u64, oneshot::Sender<Value>)>>>;
 /// 握手也可能被取消。子进程、同组后代及 stderr 读取任务共用同一个生命周期。
 struct HostProcess {
     child: Child,
+    #[cfg(windows)]
+    _job: cancel::windows::Job,
     stderr: tokio::task::AbortHandle,
 }
 
@@ -178,6 +180,9 @@ pub struct PyHost {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     /// 当前进程的 pid（0 = 没有）——信号路径**只读它，不碰锁**（取消要能立刻发出去）。
     pid: Arc<AtomicU32>,
+    // Windows venv 的 python.exe 可能是启动器，真正解释器有独立的 pid。
+    #[cfg(windows)]
+    interrupt_pid: AtomicU32,
     shutdown: Mutex<Option<(u32, Cancel)>>,
     pending: Pending,
     next_id: AtomicU64,
@@ -222,6 +227,8 @@ impl PyHost {
             driver_file,
             stdin: Arc::new(AsyncMutex::new(None)),
             pid: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            interrupt_pid: AtomicU32::new(0),
             shutdown: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -271,7 +278,11 @@ impl PyHost {
         cmd.kill_on_drop(true); // 谁都不管它时别留孤儿（配合读线程）
         #[cfg(unix)]
         cmd.process_group(0); // 独立进程组：取消/超时按组发信号
-        let mut child = cmd.spawn().map_err(|e| {
+        #[cfg(windows)]
+        let spawned = cancel::windows::spawn(&mut cmd, false);
+        #[cfg(not(windows))]
+        let spawned = cmd.spawn().map(|child| (child, ()));
+        let (mut child, _job) = spawned.map_err(|e| {
             format!(
                 "[{}] 启动解释器失败（{}）: {e}（可用 [python] interpreter 指到别的解释器）",
                 spec.label, spec.python
@@ -289,6 +300,8 @@ impl PyHost {
         ));
         let process = HostProcess {
             child,
+            #[cfg(windows)]
+            _job,
             stderr: stderr_task.abort_handle(),
         };
 
@@ -328,6 +341,15 @@ impl PyHost {
         let pid = process.child.id().unwrap_or(0);
         let shutdown = Cancel::new();
         *self.shutdown.lock_ok() = Some((pid, shutdown.clone()));
+        #[cfg(windows)]
+        self.interrupt_pid.store(
+            manifest
+                .get("interrupt_pid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(pid),
+            Ordering::SeqCst,
+        );
         self.pid.store(pid, Ordering::SeqCst);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         tokio::spawn(reader_loop(
@@ -449,7 +471,14 @@ impl PyHost {
         if self.pid.load(Ordering::SeqCst) != pid {
             return None;
         }
-        cancel::kill_group(pid, interrupt.sig);
+        let target = pid;
+        #[cfg(windows)]
+        let target = if interrupt.sig == cancel::SIGINT {
+            self.interrupt_pid.load(Ordering::SeqCst)
+        } else {
+            target
+        };
+        cancel::kill_group(target, interrupt.sig);
         match tokio::time::timeout(interrupt.grace, rx).await {
             Ok(Ok(reply)) => Some(reply),
             _ => {
@@ -628,12 +657,12 @@ mod tests {
     }
 
     fn python3() -> Option<&'static str> {
-        std::process::Command::new("python3")
+        std::process::Command::new(DEFAULT_PYTHON)
             .args(["-c", "pass"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-            .then_some("python3")
+            .then_some(DEFAULT_PYTHON)
     }
 
     /// 假驱动：按 `delay` 毫秒延迟后回帧，把 `echo` 原样带回来。
@@ -647,6 +676,8 @@ while True:
     if not line:
         break
     req = json.loads(line)
+    if req.get("exit"):
+        sys.exit(0)
     time.sleep(req.get("delay", 0) / 1000.0)
     out.write(json.dumps({"id": req["id"], "echo": req.get("echo"), "pid": os.getpid()}) + "\n")
     out.flush()
@@ -716,7 +747,7 @@ while True:
         let Some(_py) = python3() else { return };
         let spec = Spec::new(
             "test",
-            "python3",
+            DEFAULT_PYTHON,
             "import sys\nsys.stderr.write('boom: no IPython\\n')\nsys.exit(3)\n",
         );
         let err = match PyHost::start(&spec).await {
@@ -740,7 +771,7 @@ while True:
             "#".repeat(MAX_INLINE_DRIVER),
             "中文".repeat(400)
         );
-        let spec = Spec::new("test", "python3", &driver);
+        let spec = Spec::new("test", DEFAULT_PYTHON, &driver);
         let (host, manifest) = PyHost::start(&spec).await.expect("长正文也能起");
         assert_eq!(manifest["ready"], true);
         assert!(host.driver_file.is_some(), "该走临时文件那条路");
@@ -842,7 +873,12 @@ while True:
         };
         let first_pid = pid(&first);
 
-        crate::cancel::kill_group(first_pid as u32, crate::cancel::SIGKILL);
+        // 让实际解释器退出。Windows 虚拟环境的启动器与解释器 PID 可能不同。
+        assert!(
+            host.request(json!({"exit":true}), None, None, no_interrupt())
+                .await
+                .is_err()
+        );
         // 读线程要看到 EOF 才会把"宿主已死"标上；并行跑测试时 200ms 不一定够（以前这里
         // 固定 sleep 200ms → 偶发“宿主没有应答”）。改成：反复试，直到它自己重启（带上限）。
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

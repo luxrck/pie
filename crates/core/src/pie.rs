@@ -1070,13 +1070,21 @@ impl Pie {
     ///
     /// 对齐 pi 的 `session.systemPrompt`：确认"模型到底看到了什么"看它就行。
     pub fn system_prompt(&self) -> String {
-        self.with_session(|s| s.system_prompt()).unwrap_or_default()
+        self.with_session_mut(|s| {
+            s.preview_prompt(self.inner.tools.as_ref().unwrap_or(&s.registry))
+                .render()
+        })
+        .unwrap_or_default()
     }
 
     /// 当前 system prompt 的分节（名字 → 正文）；还没会话 → 空。
     pub fn system_sections(&self) -> Vec<(String, String)> {
-        self.with_session(|s| s.system_sections())
-            .unwrap_or_default()
+        self.with_session_mut(|s| {
+            Session::sections_of(
+                &s.preview_prompt(self.inner.tools.as_ref().unwrap_or(&s.registry)),
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// 手动压缩当前会话（`/compact` 的落点）。
@@ -3499,7 +3507,7 @@ mod tests {
         let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
         assert_eq!(
             names,
-            vec!["preamble", "project_context", "runtime"],
+            vec!["preamble", "capabilities", "project_context", "runtime"],
             "{names:?}"
         );
         let text = pie.system_prompt();

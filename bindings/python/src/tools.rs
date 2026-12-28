@@ -133,9 +133,9 @@ pub(crate) fn registry_from_py(
         return Ok(Registry::empty(config.tool_defaults()));
     };
     if let Ok(spec) = value.extract::<String>() {
-        return Ok(pie::IntoTools::into_tools(
-            spec.as_str(),
-            config.tool_defaults(),
+        return Ok(pie_cu::tool::from_spec(
+            Some(&spec),
+            Registry::new(config.tool_defaults()),
         ));
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
@@ -144,6 +144,13 @@ pub(crate) fn registry_from_py(
     Err(pyo3::exceptions::PyTypeError::new_err(
         "tools 收 None（无工具）/ 字符串（--tools 说明：\"\"=无、\"core\"=全量）/ pie.Registry",
     ))
+}
+
+pub(crate) fn configured_tools(config: &pie::config::Config) -> Registry {
+    pie_cu::tool::from_spec(
+        config.tools.spec_joined().as_deref(),
+        Registry::new(config.tool_defaults()),
+    )
 }
 
 #[pyclass(name = "Registry", module = "pie")]
@@ -163,7 +170,7 @@ impl PyRegistry {
 
     /// 内置工具集（**默认四件**：read / edit / writ / bash），私有参数从配置的 `[tools.<名字>]` 段注入。
     ///
-    /// `repl` 不在默认集里：要它用 `from_spec("read,edit,writ,bash,repl")`（或自己 `with_tool`）。
+    /// 可选的 Python 工具需显式启用，如 `from_spec("core,exec,cu")`。
     #[staticmethod]
     fn builtins(config: &PyConfig) -> Self {
         Self {
@@ -179,7 +186,7 @@ impl PyRegistry {
     fn from_spec(spec: &str, config: Option<&PyConfig>) -> Self {
         let defaults = config.map(|c| c.inner.tool_defaults()).unwrap_or_default();
         Self {
-            inner: tools::tools_from_spec(Some(spec), Registry::new(defaults)),
+            inner: pie_cu::tool::from_spec(Some(spec), Registry::new(defaults)),
         }
     }
 
@@ -203,7 +210,7 @@ impl PyRegistry {
     /// 异步回合复用调用方的 asyncio 循环，同步回合为每次异步调用单独运行循环。
     /// 重名报 ValueError。工具异常以 [工具错误] 回给模型，回合继续。
     /// handler 里访问正在执行的同一个 Session 会报「session 正忙」。
-    #[pyo3(signature = (tool=None, *, name=None, description=None, parameters=None, handler=None))]
+    #[pyo3(signature = (tool=None, *, name=None, description=None, parameters=None, handler=None, system_note=None))]
     fn register(
         &mut self,
         py: Python<'_>,
@@ -212,6 +219,7 @@ impl PyRegistry {
         description: Option<String>,
         parameters: Option<&Bound<'_, PyAny>>,
         handler: Option<Py<PyAny>>,
+        system_note: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         // ① 解析出四个零件（两种用法都收敛到这儿）
         let (name, description, parameters, handler) = match tool {
@@ -244,6 +252,12 @@ impl PyRegistry {
         py.import("pie._tool")?
             .getattr("_validate_handler")?
             .call1((&name, handler.bind(py)))?;
+        let system_note = match (system_note, tool) {
+            (None, Some(t)) if t.hasattr("system_note")? => t.getattr("system_note")?.extract()?,
+            (note, _) => note,
+        }
+        .map(|n| python_note(py, n))
+        .transpose()?;
         let parameters_json = crate::py_to_json(&parameters)?;
 
         // ③ 调用体：tokio 线程上 attach 回 GIL 调 Python（handler 按**关键字**传参）
@@ -331,14 +345,57 @@ impl PyRegistry {
         });
 
         // ④ 注册进核心（`with_dynamic` 要 self，所以先 clone 再换回）
-        self.inner = self
+        let reg = self
             .inner
             .clone()
             .with_dynamic(&name, &description, parameters_json, call);
+        self.inner = match system_note {
+            Some(note) => reg.with_system_note(&name, note),
+            None => reg,
+        };
+        Ok(())
+    }
+
+    fn register_extension_note(
+        &mut self,
+        py: Python<'_>,
+        name: &str,
+        system_note: Py<PyAny>,
+    ) -> PyResult<()> {
+        if name.trim().is_empty() {
+            return Err(PyValueError::new_err("extension name cannot be empty"));
+        }
+        self.inner = self
+            .inner
+            .clone()
+            .with_extension_note(name, python_note(py, system_note)?);
         Ok(())
     }
 
     fn __repr__(&self) -> String {
         format!("<pie.Registry {:?}>", self.inner.names())
     }
+}
+
+fn python_note(py: Python<'_>, note: Py<PyAny>) -> PyResult<tools::SystemNote> {
+    if let Ok(text) = note.extract::<String>(py) {
+        return Ok(Arc::new(move |_| Some(text.clone())));
+    }
+    let module = py.import("pie._tool")?;
+    module.call_method1("_validate_system_note", (note.bind(py),))?;
+    let render = module.getattr("_render_system_note")?.unbind();
+    Ok(Arc::new(move |ctx| {
+        Python::attach(|py| {
+            let result = (|| -> PyResult<Option<String>> {
+                let d = PyDict::new(py);
+                d.set_item("name", ctx.name)?;
+                d.set_item("cwd", ctx.cwd.to_string_lossy().as_ref())?;
+                render.bind(py).call1((note.bind(py), d))?.extract()
+            })();
+            result.unwrap_or_else(|e| {
+                e.print(py);
+                None
+            })
+        })
+    }))
 }

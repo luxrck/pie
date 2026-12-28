@@ -33,6 +33,7 @@ const PROBE_LIMIT: Duration = Duration::from_secs(5);
 pub struct BinTool {
     pub name: String,
     pub description: String,
+    pub system_note: Option<String>,
     pub parameters: Value,
     pub path: PathBuf,
     /// 工具自报的 `timeout_seconds`（`0` = 不限时）；真正生效的由
@@ -48,6 +49,7 @@ pub struct BinTool {
 pub(crate) struct ToolSpec {
     pub(crate) name: String,
     pub(crate) description: String,
+    pub(crate) system_note: Option<String>,
     pub(crate) parameters: Value,
     /// 原样保留（`None` = 没写、`0` = 不限时）—— 归一交给
     /// [`crate::tools::effective_timeout`]，别在加载时就钉成 `Duration`。
@@ -64,6 +66,7 @@ pub(crate) struct Schema {
     name: Option<String>,
     #[serde(default)]
     description: String,
+    system_note: Option<String>,
     /// 给模型的参数 schema（缺失 = 这个工具不接受参数，但**必须显式写 `{}`**，见 [`Schema::finish`]：
     /// 缺 `parameters` 一律当声明坏了）。
     #[serde(default)]
@@ -104,6 +107,7 @@ impl Schema {
             description,
             parameters,
             timeout_seconds: self.timeout_seconds,
+            system_note: self.system_note,
         })
     }
 }
@@ -135,6 +139,7 @@ impl BinTool {
         Ok(Self {
             name: spec.name,
             description: spec.description,
+            system_note: spec.system_note,
             parameters: spec.parameters,
             path: path.to_path_buf(),
             timeout_seconds: spec.timeout_seconds,
@@ -150,12 +155,13 @@ impl BinTool {
         // （stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。
         let config = registry.tool_config(&self.name);
         // 给模型看的 schema 多一个宿主的 `timeout_seconds`（`args` 里会再摘掉，工具看不到它）。
-        Ok(registry.with_dynamic(
+        let registry = registry.with_dynamic(
             &self.name,
             &self.description,
             crate::tools::with_timeout_param(&self.parameters),
             self.call_fn(config),
-        ))
+        );
+        Ok(registry.with_static_note(&self.name, self.system_note.clone()))
     }
 
     fn call_fn(&self, config: toml::Table) -> CallFn {
@@ -311,6 +317,7 @@ fn text_busy(e: &std::io::Error) -> bool {
 }
 
 /// 同步重试：`std::process::Command::spawn`（`--schema` 探针那条路）。
+#[cfg(not(windows))]
 fn spawn_sync(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     let mut tries = 0;
     loop {
@@ -326,10 +333,12 @@ fn spawn_sync(cmd: &mut std::process::Command) -> std::io::Result<std::process::
 }
 
 /// 异步重试：`tokio::process::Command::spawn`（真正调用工具那条路）。
-async fn spawn_async(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+async fn spawn_async(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<crate::tools::ShellChild> {
     let mut tries = 0;
     loop {
-        match cmd.spawn() {
+        match crate::tools::core::bash::spawn_piped(cmd) {
             Ok(child) => return Ok(child),
             Err(e) if text_busy(&e) && tries < 20 => {
                 tries += 1;
@@ -354,6 +363,10 @@ fn probe(path: &Path, limit: Duration) -> Result<std::process::Output, String> {
         .env("NO_COLOR", "1");
     detached(&mut cmd);
 
+    #[cfg(windows)]
+    let (mut child, job) = crate::cancel::windows::spawn_sync(&mut cmd)
+        .map_err(|e| format!("启动 {} {arg} 失败: {e}", path.display()))?;
+    #[cfg(not(windows))]
     let mut child =
         spawn_sync(&mut cmd).map_err(|e| format!("启动 {} {arg} 失败: {e}", path.display()))?;
     // 先起线程把管道读空：管道写满会把子进程卡住，父进程又在等它退出 → 互等。
@@ -386,6 +399,9 @@ fn probe(path: &Path, limit: Duration) -> Result<std::process::Output, String> {
             }
         }
         if started.elapsed() >= limit {
+            #[cfg(windows)]
+            let _ = job.terminate();
+            #[cfg(not(windows))]
             crate::cancel::kill_group(child.id(), crate::cancel::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
@@ -520,7 +536,7 @@ mod tests {
             r#"#!/bin/sh
 if [ "$1" = "--schema" ]; then
   cat <<'JSON'
-{"contract":1,"name":"echoargs","description":"把 payload 回显出来","parameters":{"type":"object","properties":{}}}
+{"contract":1,"name":"echoargs","system_note":"Echo & inspect","description":"把 payload 回显出来","parameters":{"type":"object","properties":{}}}
 JSON
   exit 0
 fi
@@ -535,6 +551,11 @@ printf '{"body":"echoed ok","state":%s}' "$(cat)"
         let registry = tool
             .install(Registry::empty(Default::default()))
             .expect("装得进注册表");
+        assert!(
+            registry
+                .capabilities(&dir, &Default::default())
+                .contains("Echo &amp; inspect")
+        );
         let out = registry
             .dispatch("echoargs", &json!({"x": 1}), Ctx::default())
             .await

@@ -1,17 +1,6 @@
-//! `exec` 工具：一个**会话内持久**的 Python 解释器 —— 调用它就像往一个交互式 IPython 里敲代码，
-//! 变量 / import / 定义跨调用保留。
-//!
-//! 与其它内置工具的唯一区别是有**会话级状态**（那个 Python 子进程）：状态挂在 `Session` 上的
-//! `state::SessionState` 槽里，本模块只管「取槽 → 懒启动 → 通信」。
-//!
-//! 进程 / 并发模型：
-//!   - 一个**会话内持久**的 IPython 子进程，传输与进程生命周期全交给 [`host`]（`exec/host.rs`）
-//!     （一行一条 JSON、`id` 配对、读线程不受取消影响）；
-//!   - 同一会话内的 `exec` 调用用 `tokio::sync::Mutex` 串行化（状态共享，不能并发跑）；
-//!   - 取消 / 超时：给**子进程组**发 `SIGINT`（保状态），再等 [`INTERRUPT_GRACE`]
-//!     看它能不能自己停下来，停不住才 `SIGKILL`（丢状态，下次调用重启）。
-//!
-//! 协议见 `driver.py`（一行一条 JSON，**首行是清单** `{}`；见 [`host`] 的模块头）。
+//! 每个会话按工具注册名懒启动独立的 IPython 进程。同名调用串行，异名调用互不阻塞。
+//! 也可直接使用 [`PythonRepl::execute`]，无需注册工具。
+//! 传输、取消和重启由 [`host`] 负责。协议见 `driver.py`。
 
 mod host;
 
@@ -26,7 +15,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use self::host::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::cancel::{CANCEL_TEXT, SIGINT};
 use crate::tools::{
-    Ctx, Header, Limits, Status, Tool, ToolBody, ToolError, ToolOutput, ToolResult,
+    Ctx, Header, Limits, Registry, Status, ToolBody, ToolError, ToolOutput, ToolResult,
 };
 
 /// 驱动脚本正文（编译期嵌入；它自己用 IPython 的 `InteractiveShell`）。
@@ -35,20 +24,12 @@ const DRIVER: &str = include_str!("driver.py");
 /// 中断后等驱动回帧的宽限（超时路径用：及时停了就保住状态，停不住才杀）。
 const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 
-// 会话内持久的 IPython：状态活在本会话的进程里；`pie -r` 恢复会话**不会**带回解释器内存
-// （重新起一个干净的）——活进程没法跨进程重启携带。
-// 工具描述用 `#[schemars(description = …)]` 显式给（doc 注释不行：schemars 会把单换行
-// 合并成空格，而这里要多行）—— 跟 `Edit` 上面那条注释同一个理由。
-// `history()` 的来龙去脉见 `docs/repl-tool.md`。
-#[derive(Deserialize, JsonSchema)]
-#[schemars(
-    description = "会话内**持久**的 Python 解释器（IPython）：变量 / import / 定义跨调用保留，本会话后面每次调用都在同一个进程里。\n**要跑 Python 就优先用它**，别用 `bash` 反复 `python3 -c`（那每次都是新进程，状态不会留）：\n- 分几段写、边看边改（探查数据、调参数、试算法）：import 与读数据做一次，后面反复掏；\n- 有贵的准备（加载大文件 / 大表、连服务、起子进程）→ 做一次留着，别每段重来；\n- 工作目录就是本会话的 cwd（相对路径直接可用）；包导入用 `sys.path.insert(0, \"<仓根>\")` 然后 `from x.y import …`（不能按文件路径当模块导：相对导入会失败）；\n- 装了 pie 的 Python 绑定就能直接 `import pie` 在这个解释器里写编排（本工具**不预置**任何东西，就是个标准 Python REPL）；\n- 要画图：matplotlib 的 figure 会被存成 PNG 文件，路径写在结果末尾（用 `read` 看它）；\n- 一次性 shell 命令（grep / 看目录 / 构建 / 测试）用 `bash` 更直接。\n- `print` 的输出会**实时**出现在工具行正文里；跑得久就把它当进度用。\n要逐条转录与输出，调 `history()`（本会话的完整转录也在里面）。"
-)]
-pub struct Exec {
+#[derive(Default, Deserialize, JsonSchema)]
+struct ReplArgs {
     /// 要执行的 Python 代码（可多行；和往 IPython 里敲的一样，支持 `%` 魔法与 `!shell`）
     pub code: String,
     /// 超时秒数（可选；缺省 [`crate::tools::DEFAULT_TIMEOUT_SECS`]，`0` = 不限时）。
-    /// `[tools.exec] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
+    /// `[tools.defaults.<name>] timeout_seconds = N` 会给它一个默认值（模型显式给的优先）。
     pub timeout_seconds: Option<i64>,
     /// 私有参数：解释器（缺省 `[python] interpreter`，没配则 `python3` / Windows `python`；
     /// IPython 装在别的 venv 就指过去；开头的 `~` 会展开成 $HOME）
@@ -64,14 +45,94 @@ pub struct Exec {
     pub _driver: Option<String>,
 }
 
-/// 本会话的 REPL 状态（挂在 `SessionState` 槽里，一会话一份）。
-///
-/// 传输/进程生命周期全交给 [`host`]；这里只留「本会话那个宿主句柄」
-/// + 一把串行锁（解释器状态共享，同一会话的 `exec` 调用不能并发跑）。
+/// 按注册名隔离解释器，初始化代码在每个新进程内执行一次。
 #[derive(Default)]
-struct ExecSession {
-    host: AsyncMutex<Option<Arc<PyHost>>>,
+pub struct PythonRepl {
+    description: String,
+    init: String,
+    system_note: Option<String>,
+    send_images: bool,
+    interpreter: Option<String>,
+    standalone: std::sync::OnceLock<Ctx>,
 }
+
+impl PythonRepl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.description = text.into();
+        self
+    }
+
+    pub fn init(mut self, code: impl Into<String>) -> Self {
+        self.init = code.into();
+        self
+    }
+
+    pub fn system_note(mut self, text: impl Into<String>) -> Self {
+        self.system_note = Some(text.into());
+        self
+    }
+
+    pub fn send_images(mut self, enabled: bool) -> Self {
+        self.send_images = enabled;
+        self
+    }
+
+    pub fn interpreter(mut self, python: impl Into<String>) -> Self {
+        self.interpreter = Some(python.into());
+        self
+    }
+
+    fn script(&self) -> String {
+        let init = serde_json::to_string(&self.init).unwrap();
+        DRIVER.replace("# PIE_INIT", &format!("exec({init}, shell.user_ns)"))
+    }
+
+    /// 直接执行一个单元格，同一实例共享解释器。异常见返回值的 status 和正文。
+    pub async fn execute(&self, code: impl Into<String>) -> ToolResult {
+        let ctx = self.standalone.get_or_init(|| Ctx::default().named("repl"));
+        ReplArgs {
+            code: code.into(),
+            _python: self.interpreter.clone(),
+            ..Default::default()
+        }
+        .run(ctx.clone(), &self.script(), self.send_images)
+        .await
+    }
+
+    /// 按工具名注册独立 REPL，Python 端的变量名由 init 决定。
+    pub fn register(self, registry: Registry, name: &str) -> Registry {
+        assert!(crate::tools::valid_tool_name(name), "无效的工具名: {name}");
+        let (_, parameters) = crate::tools::schema_of::<ReplArgs>();
+        let script: Arc<str> = self.script().into();
+        let interpreter = self.interpreter;
+        let send_images = self.send_images;
+        let registry = registry.with_dynamic(
+            name,
+            &self.description,
+            parameters,
+            Arc::new(move |args, ctx| {
+                let script = script.clone();
+                let interpreter = interpreter.clone();
+                Box::pin(async move {
+                    let mut args: ReplArgs = serde_json::from_value(args)
+                        .map_err(|e| ToolError(format!("参数解析失败: {e}")))?;
+                    args._python = args._python.or(interpreter);
+                    args.run(ctx, &script, send_images).await
+                })
+            }),
+        );
+        registry.with_static_note(name, self.system_note)
+    }
+}
+
+type HostSlot = Arc<AsyncMutex<Option<Arc<PyHost>>>>;
+
+#[derive(Default)]
+struct ReplSessions(AsyncMutex<std::collections::HashMap<String, HostSlot>>);
 
 /// 驱动回的一帧。
 #[derive(Deserialize, Default)]
@@ -82,13 +143,13 @@ struct Reply {
     stderr: String,
     #[serde(default)]
     error: Option<String>,
-    /// 本次执行产出的图（driver 把 matplotlib 的 figure 存成 PNG 后的**绝对路径**）
+    /// 本次执行产出的图片绝对路径（matplotlib 或 emit_image）。
     #[serde(default)]
     images: Vec<String>,
 }
 
-impl Tool for Exec {
-    async fn call(self, ctx: Ctx) -> ToolResult {
+impl ReplArgs {
+    async fn run(self, ctx: Ctx, script: &str, send_images: bool) -> ToolResult {
         let Self {
             code,
             timeout_seconds,
@@ -102,38 +163,37 @@ impl Tool for Exec {
         if code.trim().is_empty() {
             return Ok(ToolOutput::text(""));
         }
-        let python =
-            crate::config::expand_tilde(&_python.unwrap_or_else(|| DEFAULT_PYTHON.to_string()));
-        let mut spec = Spec::new(
-            "exec",
-            &python,
-            &_driver.unwrap_or_else(|| DRIVER.to_string()),
-        );
+        let name = &ctx.name;
+        let python = _python
+            .or_else(|| ctx.config.as_ref()?.python_interpreter())
+            .unwrap_or_else(|| DEFAULT_PYTHON.to_string());
+        let python = crate::config::expand_tilde(&python);
+        let mut spec = Spec::new(name, &python, _driver.as_deref().unwrap_or(script));
         spec.cwd = Some(ctx.session.cwd.clone());
         if let Some(path) = ctx.transcript() {
             // 解释器的 `history()` 读活的 `session.jsonl`（`Ctx::transcript()` 从会话目录派生）
             spec.env
                 .push(("PIE_TRANSCRIPT".to_string(), path.display().to_string()));
         }
-        // **账本里的这个节点**（`<宿主会话>/children/exec`）：`/tab exec`、`/info`、`/task`
+        // 账本中的节点位于 `<宿主会话>/children/<工具名>`。`/tab`、`/info`、`/task`
         // 靠的是这个目录里有一条 `session/state (runtime)`（driver 写）：
-        //   - `PIE_RUN_DIR`：那个目录。固定名字 `exec` —— 父目录本身唯一，重启接回同一个节点；
+        //   - `PIE_RUN_DIR`：那个目录。按工具注册名隔离 —— 父目录本身唯一，重启接回同一个节点；
         //   - `PIE_PARENT`：宿主会话的逻辑全名（树靠它拼层级）。
         if let Some(dir) = &ctx.session_dir {
             spec.env.push((
                 "PIE_RUN_DIR".to_string(),
-                dir.join("children").join("exec").display().to_string(),
+                dir.join("children").join(name).display().to_string(),
             ));
             spec.env.push((
                 "PIE_PARENT".to_string(),
-                crate::tools::task::logical_id(&ctx.storage.sessions(), dir),
+                crate::tree::logical_id(&ctx.storage.sessions(), dir),
             ));
         }
         // 暂存会话首次保存后目录会变，不能一直沿用解释器启动时的路径。
         let payload = json!({
             "code": code,
             "transcript": ctx.transcript().map(|p| p.display().to_string()),
-            "run_dir": ctx.session_dir.as_ref().map(|dir| dir.join("children").join("exec").display().to_string()),
+            "run_dir": ctx.session_dir.as_ref().map(|dir| dir.join("children").join(name).display().to_string()),
         });
         // 超时与 bash 同一套口径：参数 `timeout_seconds`（模型给的 / 配置注入的默认值）> 缺省；
         // `0` / 负数 = 不限时。
@@ -146,10 +206,17 @@ impl Tool for Exec {
             grace: INTERRUPT_GRACE,
         };
 
-        // 取本会话的解释器槽；锁住整段交互（同一会话的 exec 调用串行）。
-        let session = ctx.state.get_or_init(ExecSession::default);
+        // 只在取槽时锁住映射，跨 await 仅持有该工具自己的解释器锁。
+        let sessions = ctx.state.get_or_init(ReplSessions::default);
+        let slot = sessions
+            .0
+            .lock()
+            .await
+            .entry(name.clone())
+            .or_default()
+            .clone();
         let not_started = || {
-            ToolOutput::text(format!("[exec] 等待解释器超过 {secs}s，代码未执行"))
+            ToolOutput::text(format!("[{name}] 等待解释器超过 {secs}s，代码未执行"))
                 .with_status(Status::Timeout { secs })
         };
         let cancelled = || ToolOutput::text(CANCEL_TEXT).cancelled();
@@ -160,7 +227,7 @@ impl Tool for Exec {
                 _ => not_started(),
             }),
             ready = async {
-                let mut guard = session.host.lock().await;
+                let mut guard = slot.lock().await;
                 if guard.is_none() {
                     let (host, _) = PyHost::start(&spec).await.map_err(ToolError)?;
                     *guard = Some(host);
@@ -184,8 +251,14 @@ impl Tool for Exec {
             .map_err(ToolError)?;
         let render = |value| {
             let reply = serde_json::from_value::<Reply>(value)
-                .map_err(|e| ToolError(format!("[exec] 解释器返回了非法回执: {e}")))?;
-            Ok::<_, ToolError>(format_reply(reply, &ctx, _max_lines, _max_bytes))
+                .map_err(|e| ToolError(format!("[{name}] 解释器返回了非法回执: {e}")))?;
+            Ok::<_, ToolError>(format_reply(
+                reply,
+                &ctx,
+                _max_lines,
+                _max_bytes,
+                send_images,
+            ))
         };
         match outcome {
             Outcome::Reply(value) => render(value),
@@ -195,7 +268,7 @@ impl Tool for Exec {
                 let out = match reply {
                     Some(value) => render(value)?,
                     None => ToolOutput::text(format!(
-                        "[exec] 执行超过 {secs}s 仍未停下，解释器已结束（之前的变量丢失）"
+                        "[{name}] 执行超过 {secs}s 仍未停下，解释器已结束（之前的变量丢失）"
                     )),
                 };
                 Ok(out.with_status(Status::Timeout { secs }))
@@ -210,24 +283,35 @@ fn format_reply(
     ctx: &Ctx,
     max_lines: Option<i64>,
     max_bytes: Option<i64>,
+    send_images: bool,
 ) -> ToolOutput {
-    // 图：driver 出的是**临时** PNG（一小时后自清）→ 转存进内容寻址副本（`files/file-<hash>.png`，
-    // `pie files list` 也认得）→ 把**路径写进正文**。模型和人都看同一份结果（要就把路径 `read` 进来）。
+    // 统一保存临时图，send_images 决定是否交给会话的图片通道投递。
     let mut figures: Vec<String> = Vec::new();
     let mut attachments = Vec::new();
     for src in &reply.images {
         let Ok(data) = std::fs::read(src) else {
             continue;
         };
+        let (ext, mime) = if data.starts_with(&[0xff, 0xd8, 0xff]) {
+            (".jpg", "image/jpeg")
+        } else {
+            (".png", "image/png")
+        };
         match ctx.storage.store(
             ctx.session_dir.as_deref(),
-            crate::config::StoreType::Blob {
-                data: &data,
-                ext: ".png",
-            },
+            crate::config::StoreType::Blob { data: &data, ext },
         ) {
             Ok(path) => {
                 figures.push(path.display().to_string());
+                if send_images {
+                    attachments.push(crate::tools::Attachment::Image {
+                        path,
+                        mime: mime.into(),
+                        size: data.len() as u64,
+                        dim: None,
+                    });
+                    continue;
+                }
                 attachments.push(crate::tools::Attachment::Preview(
                     crate::llm::InputAttachment {
                         id: path
@@ -235,13 +319,13 @@ fn format_reply(
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned(),
-                        name: format!("图 {}.png", figures.len()),
-                        mime: "image/png".into(),
+                        name: format!("图 {}{ext}", figures.len()),
+                        mime: mime.into(),
                         size: data.len(),
                     },
                 ));
             }
-            Err(e) => crate::notice::warn(format!("exec 图副本写入失败: {e}")),
+            Err(e) => crate::notice::warn(format!("{} 图副本写入失败: {e}", ctx.name)),
         }
     }
     let reply_errored = reply.error.is_some();
@@ -364,12 +448,12 @@ while True:
 
     /// 有 python3 才跑（本工具本来就要解释器；没有就跳过）。
     fn python3() -> Option<&'static str> {
-        let ok = std::process::Command::new("python3")
+        let ok = std::process::Command::new(DEFAULT_PYTHON)
             .args(["-c", "pass"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        ok.then_some("python3")
+        ok.then_some(DEFAULT_PYTHON)
     }
 
     fn tempdir(name: &str) -> PathBuf {
@@ -380,7 +464,7 @@ while True:
     }
 
     fn registry() -> Registry {
-        Registry::empty(HashMap::new()).with_tool::<Exec>("exec")
+        crate::tools::exec::register(Registry::empty(HashMap::new()), "exec")
     }
 
     fn ctx_at(tmp: &Path) -> Ctx {
@@ -508,7 +592,7 @@ while True:
                 home.clone()
                     .map(|h| h.join(rel).to_string_lossy().into_owned())
             })
-            .chain(["python3".to_string()])
+            .chain([DEFAULT_PYTHON.to_string()])
             .find(|py| {
                 std::process::Command::new(py)
                     .args(["-c", "import IPython"])
@@ -677,7 +761,7 @@ while True:
 import json, sys
 print("{}", flush=True)
 msg = json.loads(sys.stdin.readline())
-with open(msg["code"], "a") as log:
+with open(msg["code"], "a", newline="") as log:
     log.write("ran\n")
 "#;
         let args = json!({"code": mark, "_python": py, "_driver": driver});
@@ -756,6 +840,38 @@ for i, line in enumerate(sys.stdin):
         assert_eq!(next.body.content, "1");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_interrupt_keeps_interpreter_and_restarts_on_hang() {
+        let Some(py) = python_with_ipython() else {
+            return;
+        };
+        let reg = registry();
+        let ctx = ctx_at(&tempdir("windows-interrupt"));
+        let first = run_code_real(&reg, &ctx, &py, "import os; x = 314; print(os.getpid())").await;
+        assert_eq!(first.status, Status::Success, "{first:?}");
+        for code in ["while True: pass", "import time; time.sleep(15)"] {
+            let args = json!({"code":code, "_python":py, "timeout_seconds":1});
+            let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
+            assert_eq!(out.status, Status::Timeout { secs: 1 }, "{out:?}");
+            let next = run_code_real(&reg, &ctx, &py, "import os; print(os.getpid())").await;
+            assert_eq!(next.status, Status::Success, "{next:?}");
+            if code.starts_with("while") {
+                assert_eq!(next.body.content, first.body.content);
+                assert_eq!(
+                    run_code_real(&reg, &ctx, &py, "print(x)")
+                        .await
+                        .body
+                        .content
+                        .trim(),
+                    "314"
+                );
+            } else {
+                assert_ne!(next.body.content, first.body.content);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cancel_during_handshake_does_not_wait_for_ready() {
         let Some(py) = python3() else { return };
@@ -827,11 +943,18 @@ path = os.environ['PIE_RUN_DIR']
 print('{}', flush=True)
 if not os.path.isdir(path):
     os.makedirs(path)
+    warmup = json.loads(sys.stdin.readline())
+    print(json.dumps({"id": warmup["id"], "stdout": "ready"}), flush=True)
     time.sleep(12)
 msg = json.loads(sys.stdin.readline())
 print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
 "#;
-        let mut args = json!({"code":"x".repeat(2_000_000), "_python":py, "_driver":driver, "timeout_seconds":1});
+        // 将解释器冷启动与管道阻塞分开，确保一秒超时真正覆盖大请求写入。
+        let mut args = json!({"code":"warmup", "_python":py, "_driver":driver});
+        let ready = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
+        assert_eq!(ready.body.content, "ready");
+        args["code"] = json!("x".repeat(2_000_000));
+        args["timeout_seconds"] = json!(1);
         let out = tokio::time::timeout(
             Duration::from_secs(4),
             reg.dispatch("exec", &args, ctx.clone()),
@@ -841,6 +964,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         .unwrap();
         assert_eq!(out.status, Status::Timeout { secs: 1 });
         args["code"] = json!("fresh");
+        args["timeout_seconds"] = json!(10);
         let next = reg.dispatch("exec", &args, ctx).await.unwrap();
         assert_eq!(next.body.content, "fresh");
     }
@@ -928,6 +1052,50 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
             e.0.contains(&format!("{home}/no-such-python-xyz")),
             "~ 未展开: {:?}",
             e.0
+        );
+    }
+    #[tokio::test]
+    async fn named_repls_keep_independent_state_and_run_init_once() {
+        let Some(py) = python_with_ipython() else {
+            return;
+        };
+        let tmp = tempdir("named");
+        let ctx = ctx_at(&tmp);
+        let repl = PythonRepl::new().init("x = 40").send_images(true);
+        let reg = repl.register(registry(), "desktop");
+        let args = json!({"code":"x += 2", "_python":py});
+        let out = reg.dispatch("desktop", &args, ctx.clone()).await.unwrap();
+        assert_eq!(out.status, Status::Success, "{out:?}");
+        assert_eq!(
+            run_code_real(&reg, &ctx, &py, "print('x' in globals())")
+                .await
+                .body
+                .content
+                .trim(),
+            "False"
+        );
+        let args = json!({"code":"print(x); emit_image(b'\\x89PNG\\r\\n\\x1a\\n')", "_python":py});
+        let out = reg.dispatch("desktop", &args, ctx).await.unwrap();
+        assert!(out.body.content.starts_with("42"), "{out:?}");
+        assert!(
+            matches!(out.attachments.as_slice(), [crate::tools::Attachment::Image {path, ..}] if path.is_file())
+        );
+        assert!(crate::tree::runtime(&tmp.join("session/children/desktop")).is_some());
+    }
+
+    #[tokio::test]
+    async fn standalone_repl_preserves_state() {
+        let Some(py) = python_with_ipython() else {
+            return;
+        };
+        let repl = PythonRepl::new().interpreter(py).init("x = 41");
+        assert_eq!(
+            repl.execute("x += 1").await.unwrap().status,
+            Status::Success
+        );
+        assert_eq!(
+            repl.execute("print(x)").await.unwrap().body.content.trim(),
+            "42"
         );
     }
 }

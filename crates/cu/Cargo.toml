@@ -4,32 +4,62 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-clap.workspace = true
-serde = { workspace = true, features = ["derive"] }
+[[bin]]
+name = "pie-cu"
+path = "src/main.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = [
+    "dep:clap", "dep:serde", "dep:serde_json",
+    "dep:block2", "dep:foreign-types", "dep:libc",
+    "dep:objc2", "dep:objc2-foundation", "dep:objc2-core-graphics",
+    "dep:dispatch2", "dep:objc2-core-foundation", "dep:objc2-core-media",
+    "dep:objc2-core-video", "dep:objc2-video-toolbox", "dep:objc2-screen-capture-kit",
+    "dep:objc2-app-kit", "dep:core-foundation", "dep:core-graphics",
+    "dep:image", "dep:windows",
+]
+tool = ["dep:pie-core"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+image.workspace = true
 serde_json.workspace = true
 
+[dependencies]
+pie-core = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+serde = { optional = true, workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-foreign-types = "0.5"
-libc = "0.2"
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSError", "NSDictionary", "NSData"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGImage"] }
-dispatch2 = "0.3"
-objc2-core-foundation = { version = "0.3", default-features = false }
-objc2-core-media = { version = "0.3", default-features = false, features = ["CMSampleBuffer", "CMTime", "objc2-core-video"] }
-objc2-core-video = { version = "0.3", default-features = false, features = ["CVImageBuffer"] }
-objc2-video-toolbox = { version = "0.3", default-features = false, features = ["VTUtilities", "objc2-core-graphics", "objc2-core-video"] }
-objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+block2 = { optional = true, version = "0.6" }
+foreign-types = { optional = true, version = "0.5" }
+libc = { optional = true, version = "0.2" }
+objc2 = { optional = true, version = "0.6" }
+objc2-foundation = { optional = true, version = "0.3", default-features = false, features = ["NSError", "NSDictionary", "NSData"] }
+objc2-core-graphics = { optional = true, version = "0.3", default-features = false, features = ["CGImage"] }
+dispatch2 = { optional = true, version = "0.3" }
+objc2-core-foundation = { optional = true, version = "0.3", default-features = false }
+objc2-core-media = { optional = true, version = "0.3", default-features = false, features = ["CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { optional = true, version = "0.3", default-features = false, features = ["CVImageBuffer"] }
+objc2-video-toolbox = { optional = true, version = "0.3", default-features = false, features = ["VTUtilities", "objc2-core-graphics", "objc2-core-video"] }
+objc2-screen-capture-kit = { optional = true, version = "0.3", default-features = false, features = [
     "SCShareableContent", "SCStream", "dispatch2", "objc2-core-media", "SCScreenshotManager", "block2", "libc", "objc2-core-graphics", "objc2-core-foundation",
 ] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSImageRep", "objc2-core-graphics", "NSWorkspace", "NSRunningApplication", "libc"] }
-core-foundation = "0.10"
-core-graphics = { version = "0.25", features = ["elcapitan", "highsierra"] }
+objc2-app-kit = { optional = true, version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSImageRep", "objc2-core-graphics", "NSWorkspace", "NSRunningApplication", "libc"] }
+core-foundation = { optional = true, version = "0.10" }
+core-graphics = { optional = true, version = "0.25", features = ["elcapitan", "highsierra"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+image = { optional = true, version = "0.25", default-features = false, features = ["png"] }
+windows = { optional = true, version = "0.62", features = [
+    "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Graphics_Imaging", "Storage_Streams",
+    "Win32_System_Ole", "Win32_System_Variant",
+    "Win32_Graphics_Gdi", "Win32_System_SystemServices",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm",
+    "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
     "Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Shell",
 ] }

@@ -13,7 +13,7 @@ license = "MIT"
 pie-core = { path = "crates/core", version = "2.0.0" }
 pie-server = { path = "crates/server", version = "2.0.0" }
 pie-tui = { path = "crates/tui", version = "2.0.0" }
-pie-cu = { path = "crates/cu", version = "2.0.0" }
+pie-cu = { path = "crates/cu", default-features = false, version = "2.0.0" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
@@ -41,12 +41,12 @@ required-features = ["cli", "tui"]
 
 [features]
 default = ["cli", "tui"]
-cli = ["server", "dep:clap", "dep:serde_json", "dep:tokio", "dep:tracing-subscriber"]
+cli = ["pie-cu/tool", "server", "dep:clap", "dep:serde_json", "dep:tokio", "dep:tracing-subscriber"]
 server = ["dep:pie-server"]
 web = ["cli", "pie-server/web"]
 tui = ["dep:pie-tui"]
 wasm = ["pie-core/wasm", "pie-tui?/wasm"]
-cu = ["dep:pie-cu"]
+cu = ["pie-cu/native", "pie-cu/tool"]
 
 [dependencies]
 pie-core.workspace = true
@@ -57,6 +57,9 @@ clap = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "signal"] }
 tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 base64.workspace = true

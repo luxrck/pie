@@ -209,6 +209,34 @@ spawn，所以 clap 侧天然安全。
 
 ---
 
+### 工具和扩展的 `system_note`
+
+工具可以提供一段简短的环境说明或使用约定。宿主把非空说明放在角色提示之后的
+`<capabilities>` 节，按纯文本转义 XML。工具被裁剪时，其说明也随之移除。
+整份覆盖的 system 消息保持原样。函数参数 schema 不携带这些说明。
+
+- Rust 工具实现 `Tool::system_note(ctx)`，可读取工具名、工作目录和默认配置。
+  动态注册可用 `Registry::with_system_note`，独立的扩展说明用 `with_extension_note`。
+- 原生程序的 `--schema` 可返回字符串字段 `system_note`。
+- WASM 工具 manifest 的顶层和每个 `tools[]` 条目均可声明 `system_note`。
+  顶层 `name` 默认取文件名主干。同一扩展只输出一次公共说明。
+  纯事件组件可以额外导出 `system-note: func() -> string`，加载时读取一次。
+- Python 支持静态字符串或同步回调。回调接收含 `name` 和 `cwd` 的字典，返回
+  字符串或 `None`，可能在初始化、预览和回合开始时多次执行，请保持轻量且无副作用。
+
+```python
+reg = pie.Registry()
+
+@pie.tool(system_note="搜索结果按相关性降序排列。")
+async def search(query: str) -> str:
+    ...
+
+reg.register(search)
+reg.register(name="status", handler=get_status,
+             system_note=lambda ctx: f"当前目录为 {ctx['cwd']}")
+reg.register_extension_note("workspace", "所有路径均相对于工作目录。")
+```
+
 ## 6. 类型：闭集标记（只服务 L3）
 
 带占位符的参数**必须**在描述的第一个 token 标注类型，否则**告警**（不静默当 string）。
@@ -289,8 +317,12 @@ L1 直接收（schema 自己在 `--schema` 里声明，值就在 `args` 里）�
   （内置工具用的就是这条：`_max_lines` / `_max_bytes` / `_allow_cmds` / `_shells` / `_python` …）。动态工具没有
   「私有字段」这回事，所以它们的 `_` 键注入到 `args` 后会被宿主**再摘掉**，等于没写 —— 站点配置请走 ②。
 - `bash` 的 `_shells = ["pwsh", "cmd"]`：**候选 shell 名**（按优先级，起不来就换下一个），
-  认得的名字见 `Shell::by_name`（`bash`/`sh`/`zsh`/`cmd`/`powershell`/`pwsh`）；不配 = 平台默认
+  认得的名字见 `Shell::by_name`（`bash`/`git-bash`/`sh`/`zsh`/`cmd`/`powershell`/`pwsh`）；不配 = 平台默认
   （Unix `bash→sh`，Windows `pwsh→powershell→cmd`）。
+  Windows 下 `bash` 指向 WSL 的 `System32\bash.exe`，`git-bash` 按 PATH 中的
+  `git.exe`、Git for Windows 注册表项和常见安装目录查找 `bin\bash.exe`。
+  例如在 `[tools.defaults.bash]` 设置 `_shells = ["git-bash", "pwsh"]`。
+  Linux、macOS 和 WSL 内部的 `bash` 直接使用当地的 Bash。
 
 **② 站点配置（进调用载荷的 `config`）** —— 只服务 L1（bin / wasm）工具：
 

@@ -6,7 +6,7 @@
 //!   - [`config`]  —— 配置加载/保存 + 分层 system prompt + 全局记忆种子（绑定在用）
 //!   - [`llm`]     —— OpenAI 兼容客户端（reqwest + 手写 SSE，无 SDK）+ 重试 + Files API（绑定在用）
 //!   - [`tools`]   —— read / edit / writ / bash（结构体即参数：一个工具 = 一个结构体）
-//!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）；传输层 `exec::host` 与驱动 `driver.py` 在 `src/tools/exec/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
+//!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）；传输层 `repl::host` 与驱动 `driver.py` 在 `src/repl/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
 //!   - [`cli`] —— 会话/图片文件的列表与维护（`pie sessions` / `files list|gc` 的数据源；绑定在用）
 //!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
 //!   - [`session`] —— 会话 JSONL + resume + **回合循环**（`Session::aturn`，原 loop.rs 已并入）
@@ -47,6 +47,7 @@ pub mod llm;
 pub mod notice;
 pub(crate) mod pie;
 pub(crate) mod prompt;
+pub mod repl;
 pub mod session;
 /// **内部模块**（`pub(crate)`）：会话级状态（工具的长活对象等）。
 pub(crate) mod state;

@@ -3768,6 +3768,7 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3803,6 +3804,8 @@ dependencies = [
  "tracing-subscriber",
  "wasmtime",
  "wasmtime-wasi",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]
@@ -3815,6 +3818,7 @@ dependencies = [
  "core-graphics",
  "dispatch2",
  "foreign-types",
+ "image",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -3825,8 +3829,10 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
+ "pie-core",
  "serde",
  "serde_json",
+ "tokio",
  "windows",
 ]
 
@@ -3836,6 +3842,7 @@ version = "2.0.0"
 dependencies = [
  "futures-util",
  "pie-core",
+ "pie-cu",
  "pyo3",
  "pyo3-async-runtimes",
  "pyo3-build-config",

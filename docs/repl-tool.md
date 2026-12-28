@@ -1,4 +1,66 @@
-# `exec` 工具（原名 `repl`）：调研与设计报告
+# Python REPL
+
+## 持久 Python 工具
+
+`exec` 和 `cu` 共享 [PythonRepl](../crates/core/src/repl/mod.rs)。启动时按需创建解释器，按会话和工具名隔离，同名调用串行执行。重启 Pie 或强制终止解释器后，下一次调用会重新初始化，内存变量不会恢复。
+
+### 使用 Cua Driver
+
+`cu` 工具使用本机 Python 环境中的 Cua Driver，与独立的 Rust 命令 `pie cu` 分开。它会执行任意 Python 代码，拥有解释器进程的权限。只在可信环境中启用。截图作为图片附件随工具结果送给模型，注意窗口里的敏感信息。
+
+在 Windows PowerShell 里可以用独立环境试用（Python 3.10+）。
+
+```powershell
+python -m venv .venv-cu
+.\.venv-cu\Scripts\python.exe -m pip install ipython cua-driver==0.79.3
+$env:Path = "$PWD\.venv-cu\Scripts;$env:Path"
+pie --tools core,exec,cu
+```
+
+若已在 Pie 配置的 `[python]` 设置 `interpreter`，它会优先于 PATH。可通过 `[tools.defaults.cu]` 中的 `_python` 单独指定该虚拟环境的解释器绝对路径。只需要桌面工具时用 `pie --tools cu`。普通 `exec` 无需安装 cua-driver。
+
+模型传入 `code` 和可选的 `timeout_seconds`。以下代码可以分次在 `cu` 执行。
+
+```python
+ws = await cu.windows("Blender")
+print(ws)
+```
+
+确认目标后再取对应窗口。以下示例假定目标是第一个结果。
+
+```python
+w = ws[0]
+await cu.observe(w)  # 默认最多 150 个控件和一张窗口截图
+```
+
+可用 `await cu.tree(w, query="Save")` 单独查询控件，或用 `await cu.screenshot(w)` 单独截图。确认目标编号后用 `await cu.click(w, index)`。每次观察会替换旧编号，执行动作后也要重新观察。后台投递成功并不保证界面已经变化。其他接口见 [cu.py](../crates/cu/src/tool/cu.py)，也可用 `sdk` 和 `driver` 调用原生 SDK。
+
+### 注册自定义 REPL
+
+通用解释器位于 `pie_core::repl`。在 Tokio 运行时里可以直接执行代码，整个实例共用一个 Python 进程。
+
+```rust
+let repl = pie_core::repl::PythonRepl::new().init("x = 40");
+repl.execute("x += 2").await?;
+let output = repl.execute("print(x)").await?;
+assert_eq!(output.body.content.trim(), "42");
+```
+
+注册成工具时可以设置 `description(...)`、`init(...)`、`system_note(...)`、`interpreter(...)` 和 `send_images(true)`，再调用 `.register(registry, name)`。初始化代码在每个新进程内执行一次。`emit_image(data)` 接受 PNG 或 JPEG 字节，普通 `exec` 保留预览和文件路径，`send_images(true)` 还会交给会话投递。
+
+[exec](../crates/core/src/tools/exec.rs) 和 [cu](../crates/cu/src/tool/mod.rs) 各自声明描述和初始化方式。CLI 与 Python 绑定在解析清单前按需加载 `cu`。直接使用 Rust SDK 时，`pie-core` 本身不识别 `cu`，需要启用 `pie-cu` 的 `tool` feature 并传入注册表。
+
+```rust
+let registry = pie_core::tools::Registry::new(pie.config().tool_defaults());
+let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry);
+let pie = pie.tools(registry);
+```
+
+也可以直接用 `pie_cu::tool::register(registry, "desktop")` 自定义工具名，解释器内仍用 `cu`。
+
+在有图形桌面、tkinter 及上述依赖的环境，可运行 `cargo test -p pie-cu --no-default-features --features tool --lib cu_observes_a_real_fixture_window -- --ignored`。
+
+## 历史设计报告
 
 > ⚠ **2026-12-09 的两处变更**（本文其余部分是当初的调研脉络，保留作决策依据）：
 > - 工具**改名 `exec`**，且从 cargo feature 变成**基础能力**（默认构建就带，`--tools core,exec` 才会装进工具集）；
@@ -8,7 +70,7 @@
 >
 > ⚠ **部分内容已过时**（本文保留作为决策脉络，不再逐句维护）。现在的事实以代码为准：
 > - 标识符：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**（2026-10-10 词汇清扫）；
- > - **传输层在 `crates/core/src/tools/exec/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
+ > - **传输层在 `crates/core/src/repl/host.rs`**：一行一条 JSON + **首行清单** + `id` 配对（不再是「4 字节大端长度」），
 >   文中的 `owner task` / 「读帧不进 `select!`」那套写法已删（换成读线程 + `oneshot`，理由见 `repl/host.rs` 模块头）；
 > - 会话级状态槽现在住 **`crates/core/src/state.rs`**（`SessionState`），并多了一个可落盘条目 `ReplBlocks`。
 

@@ -1,5 +1,11 @@
-//! Win32 window enumeration, UI Automation and foreground input.
+//! Win32 window enumeration, UI Automation and input.
 use super::*;
+#[path = "windows_background.rs"]
+mod background;
+#[path = "windows_capture.rs"]
+mod capture;
+pub(super) use background::validate_background;
+pub use capture::Capture;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT},
@@ -39,7 +45,7 @@ pub fn status() -> Status {
         accessibility: None,
         input: None,
         screen_capture: None,
-        background: false,
+        background: true,
     }
 }
 
@@ -87,6 +93,19 @@ fn window(h: HWND) -> Option<Window> {
         }
         let mut r = RECT::default();
         GetWindowRect(h, &mut r).ok()?;
+        // WGC excludes the invisible resize margins included by GetWindowRect.
+        use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        let mut visible = RECT::default();
+        if DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut visible).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            r = visible;
+        }
         if r.left >= r.right || r.top >= r.bottom {
             return None;
         }
@@ -145,6 +164,7 @@ struct Automation {
 }
 
 pub struct Desktop {
+    background: bool,
     ui: std::cell::OnceCell<Result<Automation>>,
     _dpi: Dpi,
 }
@@ -153,13 +173,18 @@ fn short(s: windows::core::BSTR) -> String {
     s.to_string().chars().take(256).collect()
 }
 
-pub fn capture(_: &Window, _: (i32, i32)) -> Result<Vec<u8>> {
-    Err("capture_unsupported".into())
+pub fn capture(w: &Window, pixels: (i32, i32)) -> Result<Vec<u8>> {
+    Capture::start(w, pixels)?
+        .screenshot(0, std::time::Duration::ZERO)
+        .map(|(_, png)| png)
 }
 
 impl Desktop {
     pub fn background() -> Result<Self> {
-        Err("background_unsupported".into())
+        Ok(Self {
+            background: true,
+            ..Self::connect()?
+        })
     }
 
     // Mouse events need Win32, but no accessible root or COM apartment.
@@ -189,6 +214,7 @@ impl Backend for Desktop {
     type Element = IUIAutomationElement;
     fn connect() -> Result<Self> {
         Ok(Self {
+            background: false,
             ui: Default::default(),
             _dpi: Dpi::enter()?,
         })
@@ -247,10 +273,16 @@ impl Backend for Desktop {
     ) -> Result<&'static str> {
         let hwnd = handle(w)?;
         unsafe {
-            if GetForegroundWindow() != hwnd {
+            if !self.background && GetForegroundWindow() != hwnd {
                 return Err("not_foreground".into());
             }
+            if self.background && !IsWindowEnabled(hwnd).as_bool() {
+                return Err("background_target_unavailable".into());
+            }
             if let Some(el) = el {
+                if self.background && el.CurrentProcessId().ok() != Some(w.pid as i32) {
+                    return Err("background_target_unavailable".into());
+                }
                 let result = match action {
                     Action::Press { .. } => {
                         if let Ok(p) = el
@@ -268,11 +300,18 @@ impl Backend for Desktop {
                             .and_then(|p| p.Select())
                         }
                     }
-                    Action::Focus { .. } => el.SetFocus(),
+                    Action::Focus { .. } if !self.background => el.SetFocus(),
                     _ => return Err("invalid_action".into()),
                 };
                 result.map_err(|e| e.to_string())?;
-                return Ok("uia");
+                return Ok(if self.background {
+                    "uia_background"
+                } else {
+                    "uia"
+                });
+            }
+            if self.background {
+                return background::perform(self, w, hwnd, action);
             }
             for (x, y) in action.points() {
                 if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
@@ -383,9 +422,31 @@ fn modifiers(mods: &[Modifier]) -> Result<Vec<VIRTUAL_KEY>> {
         .collect()
 }
 
-fn key_event(v: VIRTUAL_KEY, up: bool) -> INPUT {
-    let mut flags = KEYBD_EVENT_FLAGS(0);
-    if matches!(
+fn virtual_key(k: &str) -> Result<VIRTUAL_KEY> {
+    Ok(match k {
+        "enter" => VK_RETURN,
+        "escape" => VK_ESCAPE,
+        "tab" => VK_TAB,
+        "backspace" => VK_BACK,
+        "space" => VK_SPACE,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "delete" => VK_DELETE,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" => VK_PRIOR,
+        "pagedown" => VK_NEXT,
+        f if f.len() > 1 && f.starts_with('f') => {
+            VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>().map_err(|_| "unknown_key")? - 1)
+        }
+        _ => VIRTUAL_KEY(k.as_bytes()[0].to_ascii_uppercase() as u16),
+    })
+}
+
+fn extended_key(v: VIRTUAL_KEY) -> bool {
+    matches!(
         v,
         VK_LEFT
             | VK_RIGHT
@@ -397,7 +458,12 @@ fn key_event(v: VIRTUAL_KEY, up: bool) -> INPUT {
             | VK_END
             | VK_PRIOR
             | VK_NEXT
-    ) {
+    )
+}
+
+fn key_event(v: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended_key(v) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if up {
@@ -442,26 +508,7 @@ fn inputs(a: &Action) -> Result<Vec<INPUT>> {
         Action::Key { key } => {
             let (mods, k) = chord(key)?;
             let mut keys = modifiers(&mods)?;
-            keys.push(match k {
-                "enter" => VK_RETURN,
-                "escape" => VK_ESCAPE,
-                "tab" => VK_TAB,
-                "backspace" => VK_BACK,
-                "space" => VK_SPACE,
-                "left" => VK_LEFT,
-                "right" => VK_RIGHT,
-                "up" => VK_UP,
-                "down" => VK_DOWN,
-                "delete" => VK_DELETE,
-                "home" => VK_HOME,
-                "end" => VK_END,
-                "pageup" => VK_PRIOR,
-                "pagedown" => VK_NEXT,
-                f if f.len() > 1 && f.starts_with('f') => {
-                    VIRTUAL_KEY(VK_F1.0 + f[1..].parse::<u16>().map_err(|_| "unknown_key")? - 1)
-                }
-                _ => VIRTUAL_KEY(k.as_bytes()[0].to_ascii_uppercase() as u16),
-            });
+            keys.push(virtual_key(k)?);
             events.extend(keys.iter().map(|&v| key_event(v, false)));
             events.extend(keys.iter().rev().map(|&v| key_event(v, true)));
         }

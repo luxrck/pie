@@ -26,7 +26,7 @@ use crate::sync::LockExt;
 // `crate::config::Storage` / `crate::config::SystemPrompt` 继续可用。
 
 pub use crate::prompt::{
-    ADDENDUM, MEMORY, PREAMBLE, PROJECT_CONTEXT, RUNTIME, Section, SystemPrompt,
+    ADDENDUM, CAPABILITIES, MEMORY, PREAMBLE, PROJECT_CONTEXT, RUNTIME, Section, SystemPrompt,
     build_system_prompt, prompt_layers, runtime_state,
 };
 pub use crate::storage::{

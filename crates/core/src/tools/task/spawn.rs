@@ -316,7 +316,11 @@ pub(crate) fn launch(
 
     // 任意任务正文（包括以 - 开头的列表）都作为一个位置参数。
     cmd.arg("--").arg(&spec.text);
-    let mut child = cmd.spawn().map_err(|e| {
+    #[cfg(windows)]
+    let spawned = crate::cancel::windows::spawn(&mut cmd, true);
+    #[cfg(not(windows))]
+    let spawned = cmd.spawn().map(|child| (child, ()));
+    let (mut child, _job) = spawned.map_err(|e| {
         format!("起不了 subagent（{exe}）: {e}；`[tools.task] _pie` 可以指到 pie 的路径")
     })?;
     let pid = child.id().unwrap_or(0);
@@ -335,6 +339,8 @@ pub(crate) fn launch(
     let children_for_watch = children.to_path_buf();
     // 后台读输出 + 等退出：不读会把管道的 64 KiB 写满，子进程直接卡死。
     tokio::spawn(async move {
+        #[cfg(windows)]
+        let _job = _job;
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = {
             let pipes = async {

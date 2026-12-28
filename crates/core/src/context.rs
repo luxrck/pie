@@ -167,14 +167,14 @@ fn collect_turns(dicts: &[Value]) -> Vec<(String, String)> {
 
 /// 文本节点转义：只动 `&` / `<` / `>`（引号、换行保持原样）——防止正文里的
 /// `</user>` / `<window_summary>` 之类把 XML 边界搞坏。
-fn xml_escape_text(s: &str) -> String {
+pub(crate) fn xml_escape_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
 /// 属性值转义（在文本转义基础上把双引号也转掉）。
-fn xml_escape_attr(s: &str) -> String {
+pub(crate) fn xml_escape_attr(s: &str) -> String {
     xml_escape_text(s).replace('"', "&quot;")
 }
 

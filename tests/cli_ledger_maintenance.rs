@@ -2,7 +2,7 @@
 //! 维护 / 用法错误路径。
 //!
 //! 为什么是这几条：本来想验的是「`pie exec` 起内核 → 账本可见」，但 CLI **没有** `exec`
-//! 子命令（`exec` 是给模型用的**工具**，见 `src/tools/exec/`，要真 Python 解释器），也没有
+//! 子命令（`exec` 是给模型用的**工具**，见 `src/tools/exec.rs`，要真 Python 解释器），也没有
 //! `context` 维护命令 —— `Cmds` 只有 `setup` / `files` / `sessions` 三个。所以换成了
 //! 同一件事的**可离线那一半**：空任务的 `-s` 会真的把会话骨架写进 `session.jsonl`
 //! （system 消息 / usage / session/state (runtime) 带 pid），但**一个请求都不发**；
@@ -304,7 +304,7 @@ fn removed_cwd_flag_points_at_the_replacements() {
 #[test]
 fn exec_is_a_tool_not_a_subcommand() {
     let sandbox = Sandbox::new("no-exec");
-    // 记一笔「为什么没有 `pie exec -e '…'`」：`exec` 只是内置**工具**名（见 `src/tools/exec/`），
+    // 记一笔「为什么没有 `pie exec -e '…'`」：`exec` 只是内置**工具**名（见 `src/tools/exec.rs`），
     // 不是子命令，所以 `-e` 会被当成多余参数由 clap 拒掉 —— 退出 2，且**不会**把它当任务
     // 交给模型（这条断言就是「没联网」的护栏：真被当任务就会有一条 outbound 请求）。
     let out = sandbox.run(&["exec", "-e", "1+1"]);

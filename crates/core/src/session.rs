@@ -262,6 +262,29 @@ const MESSAGES_FILE: &str = "messages.jsonl";
 /// `save()` 把里面的目录 `rename` 到 `<sessions>/<id>/` 就算“提升”。
 pub const STAGING_DIR: &str = ".staging";
 
+// Windows forbids moving a directory with open files below it. During deletion a
+// sibling marker covers the interval in which the in-tree leases must be closed.
+#[cfg(windows)]
+fn deletion_marker(dir: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".deleting-");
+    name.push(dir.file_name().unwrap_or_default());
+    dir.with_file_name(name)
+}
+
+fn report_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{share}");
+        }
+        if rest.as_bytes().get(1..3) == Some(b":\\") {
+            return rest.to_owned();
+        }
+    }
+    text.into_owned()
+}
+
 /// system prompt 的两份状态：当前那份 + **上次写进日志的形状**（增量 diff 的基线）。
 #[derive(Debug, Clone)]
 struct SystemState {
@@ -893,13 +916,46 @@ impl Session {
         llm: LlmClient,
         registry: Registry,
     ) -> Result<Self, String> {
-        let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
-        session.resumed = true;
+        Self::load_inner(dir, config, llm, registry, false)
+    }
+
+    /// 多会话服务端按日志恢复工作目录。CLI 和 SDK 仍使用调用者指定的目录。
+    pub fn load_with_saved_cwd(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, config, llm, registry, true)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+        restore_cwd: bool,
+    ) -> Result<Self, String> {
         if !dir.join(crate::entry::FILE).exists() && dir.join(MESSAGES_FILE).exists() {
             return Err("不支持旧版 messages.jsonl，需要 v4 session.jsonl".into());
         }
         let (journal, cursor) = crate::entry::read_snapshot(&dir.join(crate::entry::FILE))?;
         let proj = crate::entry::project(&journal, None)?;
+        // 在构造提示词之前选定目录，避免加载启动目录的项目指令。
+        let mut restored_config;
+        let config = if restore_cwd
+            && let Some(cwd) = proj.cwd.as_deref().map(Path::new)
+            && cwd.is_absolute()
+            && cwd.is_dir()
+        {
+            restored_config = config.clone();
+            restored_config.cwd = Some(cwd.to_owned());
+            &restored_config
+        } else {
+            config
+        };
+        let mut session = Self::at(dir.to_path_buf(), config, llm, registry);
+        session.resumed = true;
         session.persist.saved = journal.entries.len();
         session.persist.id_offset = journal.id_offset();
         session.persist.cursor = Some(cursor);
@@ -1131,7 +1187,7 @@ impl Session {
             return;
         }
         let (verbatim, sections) = &current;
-        let delta: Vec<crate::config::Section> = match &self.system.logged {
+        let mut delta: Vec<crate::config::Section> = match &self.system.logged {
             Some((logged_verbatim, logged)) if *logged_verbatim == *verbatim && !*verbatim => {
                 sections
                     .iter()
@@ -1150,6 +1206,21 @@ impl Session {
                 })
                 .collect(),
         };
+        // Record removal too, so replay does not restore notes from a previous tool set.
+        let key = crate::config::CAPABILITIES;
+        if !*verbatim
+            && !sections.iter().any(|(n, _)| n == key)
+            && self
+                .system
+                .logged
+                .as_ref()
+                .is_some_and(|(raw, old)| !raw && old.iter().any(|(n, _)| n == key))
+        {
+            delta.push(crate::config::Section {
+                name: key.into(),
+                text: String::new(),
+            });
+        }
         if delta.is_empty() {
             return;
         }
@@ -1172,6 +1243,7 @@ impl Session {
             SystemSync::Full => {
                 if !self.system.prompt.is_verbatim() {
                     self.system.prompt = crate::config::SystemPrompt::build(&self.config);
+                    self.refresh_capabilities();
                 }
                 self.commit_system();
             }
@@ -1181,7 +1253,9 @@ impl Session {
                     return;
                 }
                 let text = crate::config::runtime_state(&self.effective_cwd());
-                if self.system.prompt.get(crate::config::RUNTIME) == Some(text.as_str()) {
+                if !self.refresh_capabilities()
+                    && self.system.prompt.get(crate::config::RUNTIME) == Some(text.as_str())
+                {
                     return;
                 }
                 self.system.prompt.set(crate::config::RUNTIME, text);
@@ -1511,6 +1585,24 @@ impl Session {
     /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
     pub fn tools(&mut self, tools: Registry) {
         self.registry = tools;
+        if self.refresh_capabilities() {
+            self.commit_system();
+        }
+    }
+
+    fn refresh_capabilities(&mut self) -> bool {
+        if self.system.prompt.is_verbatim() {
+            return false;
+        }
+        let key = crate::prompt::CAPABILITIES;
+        let text = self
+            .registry
+            .capabilities(&self.effective_cwd(), &self.state);
+        if self.system.prompt.get(key).unwrap_or_default() == text {
+            return false;
+        }
+        self.system.prompt.set(key, text);
+        true
     }
 
     /// 拿一个**取消句柄**（`Cancel` 的克隆，内部共享同一个信号）——**在回合开始之前**取。
@@ -3383,8 +3475,24 @@ impl Session {
     ///
     /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
     pub fn system_sections(&self) -> Vec<(String, String)> {
+        Self::sections_of(&self.system.prompt)
+    }
+
+    pub(crate) fn preview_prompt(&self, registry: &Registry) -> crate::config::SystemPrompt {
+        let mut prompt = self.system.prompt.clone();
+        if !prompt.is_verbatim() {
+            prompt.set(
+                crate::prompt::CAPABILITIES,
+                registry.capabilities(&self.effective_cwd(), &self.state),
+            );
+        }
+        prompt
+    }
+
+    pub(crate) fn sections_of(prompt: &crate::config::SystemPrompt) -> Vec<(String, String)> {
         let names = [
             crate::config::PREAMBLE,
+            crate::prompt::CAPABILITIES,
             crate::config::PROJECT_CONTEXT,
             crate::config::MEMORY,
             crate::config::ADDENDUM,
@@ -3393,8 +3501,7 @@ impl Session {
         names
             .iter()
             .filter_map(|name| {
-                self.system
-                    .prompt
+                prompt
                     .get(name)
                     .filter(|text| !text.trim().is_empty())
                     .map(|text| (name.to_string(), text.to_string()))
@@ -3898,12 +4005,13 @@ impl Session {
             .join(" | ");
 
         let mut parts: Vec<String> = Vec::new();
-        if self.path.exists() {
-            parts.push(format!("会话文件：{}", self.path.display()));
+        let journal = self.path.join(crate::entry::FILE);
+        if journal.is_file() {
+            parts.push(format!("会话文件：{}", report_path(&journal)));
         }
         // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
         // 要全路径就看这里。
-        parts.push(format!("工作目录：{}", self.effective_cwd().display()));
+        parts.push(format!("工作目录：{}", report_path(&self.effective_cwd())));
         match (self.context_tokens(), self.usage.prompt_tokens) {
             (Some(reported), _) => {
                 let pct = if limit > 0 {
@@ -3995,7 +4103,11 @@ impl Session {
             ..Default::default()
         });
         let name_hint = path_name_hint(&path);
-        let system = crate::config::SystemPrompt::build(config);
+        let mut system = crate::config::SystemPrompt::build(config);
+        system.set(
+            crate::prompt::CAPABILITIES,
+            registry.capabilities(&config.effective_cwd(), &state),
+        );
         let mut session = Self {
             path,
             persist: Persist {
@@ -4067,6 +4179,10 @@ impl Session {
         let id = session.record(EntryData::from_message(first));
         session.ids.push(id);
         session.attach_routes();
+        #[cfg(feature = "wasm")]
+        if !session.state.extension_notes().is_empty() && session.refresh_capabilities() {
+            session.commit_system();
+        }
         session
     }
 
@@ -4208,6 +4324,13 @@ impl Session {
     }
 
     fn announce(&mut self, inline: bool) -> Option<std::fs::File> {
+        // publish_runtime 会 save。Windows 必须在打开 .running 前完成目录移动。
+        #[cfg(windows)]
+        if !self.persist.durable {
+            self.promote()
+                .inspect_err(|e| crate::notice::warn(e.clone()))
+                .ok()?;
+        }
         let result =
             Self::acquire_lease(&self.path).and_then(|file| self.publish_runtime(file, inline));
         let lease = result
@@ -4220,6 +4343,62 @@ impl Session {
 
     // SDK 子会话必须在注册路由、写 brief 或追加消息之前取得租约。
     pub fn acquire_lease(dir: &Path) -> Result<std::fs::File, String> {
+        #[cfg(windows)]
+        Self::check_deleting(dir)?;
+        let file = Self::lock_running(dir)?;
+        #[cfg(windows)]
+        Self::check_deleting(dir)?;
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    fn check_deleting(dir: &Path) -> Result<(), String> {
+        let mut root = dir;
+        while let Some(parent) = root.parent() {
+            if deletion_marker(root)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err("busy".into());
+            }
+            if !parent.ends_with("children") {
+                break;
+            }
+            let Some(next) = parent.parent() else { break };
+            root = next;
+        }
+        Ok(())
+    }
+
+    /// Hold the exclusion marker until deletion completes or the live session is locked again.
+    #[cfg(windows)]
+    pub fn with_delete_guard(
+        dir: &Path,
+        mut live: Option<&mut Self>,
+        delete: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+        let _marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(deletion_marker(dir))
+            .map_err(|e| format!("无法保护待删除会话：{e}"))?;
+        if let Some(session) = live.as_deref_mut() {
+            session.lease = None;
+        }
+        let result = delete();
+        if let Err(error) = &result
+            && let Some(session) = live
+        {
+            session.lease =
+                Some(Self::lock_running(dir).map_err(|e| format!("{error}；无法恢复会话锁：{e}"))?);
+        }
+        result
+    }
+
+    fn lock_running(dir: &Path) -> Result<std::fs::File, String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("建不了会话目录 {}: {e}", dir.display()))?;
         let path = dir.join(".running");
@@ -5274,7 +5453,10 @@ mod tests {
             .iter()
             .map(|s| s.name.as_str())
             .collect();
-        assert_eq!(names, vec!["preamble", "project_context", "runtime"]);
+        assert_eq!(
+            names,
+            vec!["preamble", "capabilities", "project_context", "runtime"]
+        );
         assert!(
             text.contains("\"sections\":[{\"name\":\"preamble\""),
             "分节就写在 system 那条 message 上（对齐 pi 的 SystemMessage.sections）：{text}"
@@ -6972,6 +7154,29 @@ mod tests {
         );
         // 轮次级压缩不动 user
         assert!(texts.iter().any(|t| t == "第一问"), "{texts:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_report_paths_and_delete_guard() {
+        assert_eq!(report_path(Path::new(r"\\?\D:\pie\.pie")), r"D:\pie\.pie");
+        assert_eq!(
+            report_path(Path::new(r"\\?\UNC\host\share\pie")),
+            r"\\host\share\pie"
+        );
+        assert_eq!(report_path(Path::new(r"\\.\pipe\pie")), r"\\.\pipe\pie");
+        let mut s = session();
+        std::fs::create_dir_all(&s.path).unwrap();
+        assert!(s.announce_inline());
+        let dir = s.path.clone();
+        let result = Session::with_delete_guard(&dir, Some(&mut s), || {
+            assert!(Session::acquire_lease(&dir).is_err());
+            assert!(Session::acquire_lease(&dir.join("children/a/children/b")).is_err());
+            Err("injected failure".into())
+        });
+        assert_eq!(result.unwrap_err(), "injected failure");
+        assert!(!deletion_marker(&dir).exists());
+        assert!(Session::acquire_lease(&dir).is_err());
     }
 
     /// 压缩 / `/clear` 之后旧 `prompt_tokens` 已过时：`context_tokens()` 返回 `None`

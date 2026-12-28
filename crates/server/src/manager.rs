@@ -7,7 +7,7 @@ use pie_core::{
     cancel::Cancel,
     event::{Subscription, Topic},
     frontend::LockExt,
-    llm::{LlmClient, RequestOptions},
+    llm::{LlmClient, Message, RequestOptions},
     session::{FollowUp, InputFile, PendingInput, Session},
     tools::task,
 };
@@ -44,18 +44,22 @@ impl Live {
         mode: &str,
         interactive: bool,
         reasoning: bool,
-        parent: Option<&mut Session>,
+        parent: Option<(&Session, &[Message])>,
     ) -> Result<Self, String> {
         let id = path.file_name().unwrap().to_string_lossy().to_string();
         let lease = Session::acquire_lease(&path)?;
         let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let mut s = if mode == "resume" {
-            Session::load(&path, &opts.config, llm, opts.registry.clone())?
+            Session::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
         } else {
-            Session::new(&opts.config, Some(&path), llm, opts.registry.clone())
+            let mut config = opts.config.clone();
+            if let Some((source, _)) = parent {
+                config.cwd = Some(source.effective_cwd());
+            }
+            Session::new(&config, Some(&path), llm, opts.registry.clone())
         };
-        if let Some(p) = parent.as_ref() {
-            s.fork_delta(&p.history_arc(), None);
+        if let Some((_, history)) = parent {
+            s.fork_delta(history, None);
         }
         // Inline protects the shared server PID from task/cancel and task/exit.
         s.announce_child(lease)?;
@@ -82,7 +86,7 @@ impl Live {
                 halt.cancel()
             }
         })?;
-        if let Some(p) = parent {
+        if let Some((p, _)) = parent {
             p.bus_handle().session_forked(&id);
         }
         s.bus_handle().session_opened(mode);

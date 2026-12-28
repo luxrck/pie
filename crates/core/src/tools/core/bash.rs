@@ -1,8 +1,135 @@
 //! `bash`：shell 执行 + 子进程管线（`spawn_shell` / `collect` / `tail_lines`…，TUI 的 `!cmd` 共用）。
-//!
-//! 原在 `src/tools/core.rs`（单文件）里，拆出来时**逻辑一行没改**，只搬位置 + 补 `use`。
 
+use crate::sync::LockExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+fn on_path(file: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH");
+    #[cfg(unix)]
+    let path = path.or_else(|| Some("/bin:/usr/bin".into()));
+    std::env::split_paths(&path?)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(file))
+        .find(|path| executable(path))
+}
+
+#[cfg(windows)]
+fn git_bash() -> Option<PathBuf> {
+    use winreg::{RegKey, enums::*};
+    // git-bash.exe is the GUI launcher. The interpreter lives under bin/.
+    let from_git = on_path("git.exe").and_then(|git| {
+        let dir = git.parent()?;
+        let root = dir.parent()?;
+        if dir.ends_with("bin")
+            && ["mingw64", "mingw32", "usr"]
+                .iter()
+                .any(|part| root.ends_with(part))
+        {
+            root.parent().map(Path::to_owned)
+        } else {
+            Some(root.to_owned())
+        }
+    });
+    let registered = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|hive| {
+            let key = RegKey::predef(hive)
+                .open_subkey(r"SOFTWARE\GitForWindows")
+                .ok()?;
+            key.get_value::<String, _>("InstallPath")
+                .ok()
+                .map(PathBuf::from)
+        });
+    let common = [
+        ("ProgramFiles", "Git"),
+        ("LOCALAPPDATA", r"Programs\Git"),
+        ("ProgramFiles(x86)", "Git"),
+    ]
+    .into_iter()
+    .filter_map(|(var, suffix)| std::env::var_os(var).map(|root| PathBuf::from(root).join(suffix)));
+    from_git
+        .into_iter()
+        .chain(registered)
+        .chain(common)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(r"bin\bash.exe"))
+        .find(|p| p.is_file())
+}
+
+impl Shell {
+    fn executable(&self) -> Option<PathBuf> {
+        match self.program {
+            #[cfg(windows)]
+            "git-bash" => {
+                static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+                if let Some(p) = GIT.get().filter(|p| p.is_file()) {
+                    return Some(p.clone());
+                }
+                let p = git_bash()?;
+                let _ = GIT.set(p.clone());
+                Some(p)
+            }
+            #[cfg(not(windows))]
+            "git-bash" => None,
+            #[cfg(windows)]
+            "bash" => {
+                let p = PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\bash.exe");
+                p.is_file().then_some(p)
+            }
+            name => on_path(&format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        }
+    }
+
+    fn note(&self, cwd: &Path) -> String {
+        let host = std::env::consts::OS;
+        let syntax = match self.program {
+            "pwsh" => "PowerShell 7 (pwsh)，使用 PowerShell 语法",
+            "powershell" => "Windows PowerShell (powershell)，使用兼容 5.1 的语法，不支持 && 和 ||",
+            "cmd" => "cmd.exe，使用 Windows 命令提示符语法",
+            "git-bash" => "Git Bash (MSYS)，使用 Bash 语法，盘符路径通常写作 /c/...",
+            "bash" if cfg!(windows) => {
+                "WSL Bash，命令在 Linux 执行，Windows 盘符路径通常写作 /mnt/c/..."
+            }
+            "bash" if std::env::var_os("WSL_DISTRO_NAME").is_some() => "Bash (WSL Linux)",
+            "sh" => "sh，使用 POSIX sh 语法",
+            name => name,
+        };
+        let mut note = format!(
+            "宿主 {host}，执行环境为 {syntax}。每次调用启动独立的非交互进程，目录和环境变量的更改不跨调用保留。"
+        );
+        if cfg!(windows) && matches!(self.program, "bash" | "git-bash") {
+            let path = cwd.to_string_lossy();
+            let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+            if let Some((drive, rest)) = path
+                .split_once(':')
+                .filter(|(d, _)| d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic())
+            {
+                let root = if self.program == "bash" { "/mnt" } else { "" };
+                note.push_str(&format!(
+                    "按默认挂载规则，工作目录为 {root}/{}{}。",
+                    drive.to_ascii_lowercase(),
+                    rest.replace('\\', "/")
+                ));
+            }
+        }
+        note
+    }
+}
+
+#[derive(Default)]
+struct LastShell(std::sync::Mutex<Option<(Vec<Shell>, Shell)>>);
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -39,6 +166,7 @@ pub struct Bash {
 ///
 /// | 名字 | 起法 |
 /// |---|---|
+/// | `git-bash` | Windows Git 安装目录下的 `bin/bash.exe -c` |
 /// | `bash` / `sh` / `zsh` | `<shell> -c <命令>` |
 /// | `cmd` | `cmd /C <命令>` |
 /// | `powershell` / `pwsh` | `… -NoProfile -NonInteractive -Command <命令>` |
@@ -47,7 +175,7 @@ pub struct Bash {
 /// `-NonInteractive` 是必需的——`Piped` 模式 stdin 是空的，交互式提示（`-Confirm` 类）会一直
 /// 卡到超时。
 ///
-/// 可执行名不带 `.exe`：Windows 上 `std::process::Command` 会自己按 PATHEXT 补（`cmd` 一直这么用）。
+/// Windows 上 `bash` 固定走 System32 下的 WSL 启动器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shell {
     pub program: &'static str,
@@ -55,12 +183,13 @@ pub struct Shell {
 }
 
 /// 认得的 shell 名字（告警里列给用户看）。
-pub const SHELL_NAMES: [&str; 6] = ["bash", "sh", "zsh", "cmd", "powershell", "pwsh"];
+pub const SHELL_NAMES: [&str; 7] = ["git-bash", "bash", "sh", "zsh", "cmd", "powershell", "pwsh"];
 
 impl Shell {
     /// 按名字认 shell（大小写不敏感、两头空白忽略）。认不出来 → `None`。
     pub fn by_name(name: &str) -> Option<Self> {
         let shell = match name.trim().to_ascii_lowercase().as_str() {
+            "git-bash" => ("git-bash", &["-c"][..]),
             "bash" => ("bash", &["-c"][..]),
             "sh" => ("sh", &["-c"][..]),
             "zsh" => ("zsh", &["-c"][..]),
@@ -210,6 +339,60 @@ pub enum ShellMode {
     Foreground,
 }
 
+#[cfg(not(windows))]
+pub type ShellChild = tokio::process::Child;
+
+/// Keep the Windows job alive even when the shell exits before its output pipes close.
+#[cfg(windows)]
+pub struct ShellChild {
+    child: tokio::process::Child,
+    job: Option<crate::cancel::windows::Job>,
+}
+#[cfg(windows)]
+impl From<tokio::process::Child> for ShellChild {
+    fn from(child: tokio::process::Child) -> Self {
+        Self { child, job: None }
+    }
+}
+#[cfg(windows)]
+impl std::ops::Deref for ShellChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+#[cfg(windows)]
+impl std::ops::DerefMut for ShellChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+#[cfg(windows)]
+impl ShellChild {
+    pub async fn wait_with_output(self) -> std::io::Result<std::process::Output> {
+        let output = self.child.wait_with_output().await?;
+        if output.status.success()
+            && let Some(job) = self.job
+        {
+            job.kill_on_close(false)?;
+        }
+        Ok(output)
+    }
+}
+
+pub(crate) fn spawn_piped(cmd: &mut tokio::process::Command) -> std::io::Result<ShellChild> {
+    #[cfg(windows)]
+    {
+        let (child, job) = crate::cancel::windows::spawn(cmd, false)?;
+        Ok(ShellChild {
+            child,
+            job: Some(job),
+        })
+    }
+    #[cfg(not(windows))]
+    cmd.spawn()
+}
+
 /// 起一个跑 `command` 的 shell 进程。
 ///
 /// 输出：stdout 一根管道；**stderr 在 unix 上被 `dup2(1, 2)` 并进同一根**（顺序稳定、只有一条流）；
@@ -232,12 +415,25 @@ pub fn spawn_shell(
     mode: ShellMode,
     cwd: Option<&std::path::Path>,
     shells: &[Shell],
-) -> std::io::Result<tokio::process::Child> {
+) -> std::io::Result<ShellChild> {
+    spawn_selected(command, mode, cwd, shells).map(|(child, _)| child)
+}
+
+fn spawn_selected(
+    command: &str,
+    mode: ShellMode,
+    cwd: Option<&Path>,
+    shells: &[Shell],
+) -> std::io::Result<(ShellChild, Shell)> {
     let mut last: Option<(&'static str, std::io::Error)> = None;
     // 输出已经是 UTF-8 就不拼修正前缀（探一次，这次 spawn 的所有候选共用）
     let utf8 = output_is_utf8();
     for shell in shells {
-        let mut cmd = tokio::process::Command::new(shell.program);
+        let Some(path) = shell.executable() else {
+            last = Some((shell.program, std::io::ErrorKind::NotFound.into()));
+            continue;
+        };
+        let mut cmd = tokio::process::Command::new(path);
         for arg in shell.args {
             cmd.arg(arg);
         }
@@ -260,8 +456,12 @@ pub fn spawn_shell(
                 foreground(cmd.as_std_mut());
             }
         }
-        match cmd.spawn() {
-            Ok(child) => return Ok(child),
+        let spawned = match mode {
+            ShellMode::Piped => spawn_piped(&mut cmd),
+            ShellMode::Foreground => cmd.spawn().map(ShellChild::from),
+        };
+        match spawned {
+            Ok(child) => return Ok((child, *shell)),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -345,6 +545,11 @@ impl Ended {
 ///
 /// ⚠ 不能与 `process_group(0)` 叠：先把自己变成进程组首领的话 `setsid()` 会 `EPERM`。
 pub fn grouped(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -368,6 +573,9 @@ pub fn grouped(cmd: &mut std::process::Command) {
 /// 前台组（Ctrl-C / Ctrl-Z / `SIGWINCH` 都按前台组派发）；但**绝不能** `setsid`——那会丢掉
 /// 控制终端，`vim` 一起来就 `inappropriate ioctl`。
 pub fn foreground(cmd: &mut std::process::Command) {
+    // Windows 前台命令直接继承当前控制台，保留交互和 Ctrl-C。
+    #[cfg(not(unix))]
+    let _ = cmd;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -391,16 +599,23 @@ pub fn foreground(cmd: &mut std::process::Command) {
 /// `stream = Some(key)` 时**边读边发**（`crate::ui::stream`）：TUI 那条工具行能实时看到输出；
 /// `None` = 不推（一次性模式 / 「只想要最后结果」的调用方）。
 pub async fn collect(
-    child: tokio::process::Child,
+    child: impl Into<ShellChild>,
     timeout: Option<std::time::Duration>,
     cancel: Option<crate::cancel::Cancel>,
     stream: Option<&str>,
 ) -> std::io::Result<Ended> {
-    collect_on(&crate::ui::Port::default(), child, timeout, cancel, stream).await
+    collect_on(
+        &crate::ui::Port::default(),
+        child.into(),
+        timeout,
+        cancel,
+        stream,
+    )
+    .await
 }
 async fn collect_on(
     port: &crate::ui::Port,
-    mut child: tokio::process::Child,
+    mut child: ShellChild,
     timeout: Option<std::time::Duration>,
     cancel: Option<crate::cancel::Cancel>,
     stream: Option<&str>,
@@ -431,8 +646,8 @@ async fn collect_on(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    #[cfg(not(windows))]
     let pid = child.id().unwrap_or(0);
-    let kill = || crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -490,7 +705,15 @@ async fn collect_on(
     drop(cancel_waiter);
 
     if timed_out || cancelled {
-        kill();
+        #[cfg(not(windows))]
+        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
+        #[cfg(windows)]
+        match &child.job {
+            Some(job) => job.terminate()?,
+            None => {
+                let _ = child.start_kill();
+            }
+        }
         // 杀完给 3s 回收（D-state 进程不能把调用方拖死）
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
     }
@@ -507,6 +730,13 @@ async fn collect_on(
         return Ok(Ended::TimedOut { output, secs });
     }
     let status = waited.expect("未取消/未超时必然等到结果")?;
+    // A successful command may intentionally launch a detached program (e.g. pie app).
+    #[cfg(windows)]
+    if status.success()
+        && let Some(job) = &child.job
+    {
+        job.kill_on_close(false)?;
+    }
     Ok(Ended::Done {
         stdout,
         stderr,
@@ -607,6 +837,35 @@ pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
 }
 
 impl Tool for Bash {
+    fn system_note(ctx: &SystemNoteContext<'_>) -> Option<String> {
+        let names = ctx
+            .config
+            .get("_shells")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            });
+        let shells = resolve_shells(names.as_deref());
+        let last = ctx.state.get_or_init(LastShell::default);
+        let previous = last
+            .0
+            .lock_ok()
+            .as_ref()
+            .filter(|(choices, _)| choices == &shells)
+            .map(|(_, s)| *s);
+        let selected = previous
+            .filter(|s| s.executable().is_some())
+            .or_else(|| shells.into_iter().find(|s| s.executable().is_some()));
+        Some(
+            selected
+                .map(|s| s.note(ctx.cwd))
+                .unwrap_or_else(|| "当前未找到可用的 Shell。".into()),
+        )
+    }
+
     async fn call(self, ctx: Ctx) -> ToolResult {
         let Self {
             command,
@@ -637,10 +896,14 @@ impl Tool for Bash {
         // 退 `powershell` / `cmd`）——候选、参数、进程组与管道只在 [`spawn_shell`] 一处。
         // 候选表：`[tools.defaults.bash] _shells` 配了听配的，没配用平台默认。
         let shells = resolve_shells(_shells.as_deref());
-        let child = match spawn_shell(&command, ShellMode::Piped, Some(&ctx.session.cwd), &shells) {
-            Ok(child) => child,
-            Err(e) => return err(format!("启动失败: {e}")),
-        };
+        let child =
+            match spawn_selected(&command, ShellMode::Piped, Some(&ctx.session.cwd), &shells) {
+                Ok((child, shell)) => {
+                    *ctx.state.get_or_init(LastShell::default).0.lock_ok() = Some((shells, shell));
+                    child
+                }
+                Err(e) => return err(format!("启动失败: {e}")),
+            };
         // 收输出 + 超时 + 取消：三态都保留已读输出（超时/取消时它往往是唯一的线索）。
         // 超时：参数 `timeout_seconds`（模型给的 / `[tools.bash]` 注入的默认值）> 缺省；
         // **显式 0 = 不限时**。`kill_group` 与「先 drop future 再取缓冲」的细节都住在 [`collect`]。
@@ -937,6 +1200,83 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_stops_descendants_even_after_shell_exit() {
+        use std::{
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            time::Duration,
+        };
+        use tokio::io::AsyncBufReadExt;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::*,
+        };
+        for cancel in [false, true] {
+            // The first shell exits while the second still holds both output pipes.
+            let mut child = spawn_shell(
+                "(Start-Process powershell.exe -NoNewWindow -PassThru -ArgumentList '-NoProfile -Command Start-Sleep 15').Id",
+                ShellMode::Piped,None,&[Shell::by_name("powershell").unwrap()]).unwrap();
+            let mut reader = tokio::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(6), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let pid = line.trim().parse::<u32>().expect("grandchild pid");
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null());
+            let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+            child.stdout = Some(reader.into_inner());
+            tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
+                WAIT_TIMEOUT
+            );
+            let token = crate::cancel::Cancel::new();
+            if cancel {
+                token.cancel();
+            }
+            let result = collect(child, Some(Duration::from_millis(150)), Some(token), None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                (cancel, result),
+                (true, Ended::Cancelled { .. }) | (false, Ended::TimedOut { .. })
+            ));
+            assert_eq!(
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 2000) },
+                WAIT_OBJECT_0
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn system_note_git_bash() {
+        let shell = Shell::by_name("git-bash").unwrap();
+        let Some(path) = shell.executable() else {
+            return;
+        };
+        assert!(path.ends_with(r"bin\bash.exe"));
+        assert!(shell.note(Path::new(r"D:\pie")).contains("/d/pie"));
+        let out = spawn_shell("uname -s", ShellMode::Piped, None, &[shell])
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        let uname = String::from_utf8_lossy(&out.stdout);
+        assert!(uname.contains("MINGW") || uname.contains("MSYS"), "{uname}");
+        let wsl = Shell::by_name("bash").unwrap();
+        assert!(wsl.note(Path::new(r"D:\pie")).contains("/mnt/d/pie"));
+        if let Some(p) = wsl.executable() {
+            assert!(p.ends_with(r"System32\bash.exe"));
+        }
+    }
+
     /// 候选链：第一个起不来（`ENOENT`）就换下一个，命令照样跑出来；全起不来报**带名字**的错。
     #[tokio::test]
     async fn spawn_shell_falls_back_to_the_next_candidate() {
@@ -944,7 +1284,7 @@ mod tests {
             program: "pie-no-such-shell",
             args: &["-c"],
         };
-        let good = Shell::by_name("sh").expect("sh 认得");
+        let good = Shell::by_name(if cfg!(windows) { "cmd" } else { "sh" }).unwrap();
         let child =
             spawn_shell("echo hi", ShellMode::Piped, None, &[missing, good]).expect("该退到 sh");
         match collect(child, None, None, None).await.expect("收完") {

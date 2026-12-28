@@ -10,6 +10,58 @@ const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 
+test('only the Windows desktop combines navigation and window controls', async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+  t.after(() => browser.close());
+  for (const platform of ['browser', 'MacIntel', 'Win32']) {
+    const page = await browser.newPage({ viewport: { width: 760, height: 500 } });
+    page.setDefaultTimeout(3000);
+    await page.addInitScript((platform) => {
+      Object.defineProperty(navigator, 'platform', { value: platform === 'browser' ? 'Win32' : platform });
+      if (platform === 'browser') return;
+      window.calls = [];
+      const win = {
+        minimize: () => calls.push('minimize'),
+        close: () => calls.push('close'),
+        isMaximized: () => calls.includes('maximize'),
+        toggleMaximize: () => {
+          calls.push('maximize');
+          window.dispatchEvent(new Event('resize'));
+        },
+      };
+      window.__TAURI__ = {
+        core: { Channel: class {}, invoke: () => new Promise(() => {}) },
+        window: { getCurrentWindow: () => win },
+      };
+    }, platform);
+    await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
+    const caption = page.locator('#window-controls');
+    assert.equal(await caption.count(), platform === 'Win32' ? 1 : 0);
+    assert.equal(await page.locator('body.mac').count(), platform === 'MacIntel' ? 1 : 0);
+    if (platform !== 'Win32') continue;
+    assert.equal(await page.locator('header[data-tauri-drag-region]').count(), 2);
+    await page.locator('#title').evaluate((el) => (el.textContent = '长标题'.repeat(100)));
+    const title = await page.locator('#title').boundingBox();
+    assert.ok(title.x + title.width <= (await caption.boundingBox()).x);
+    await caption.getByRole('button', { name: '最小化' }).click();
+    await caption.getByRole('button', { name: '最大化' }).click();
+    await caption.getByRole('button', { name: '还原' }).waitFor();
+    await page.evaluate(() => {
+      const dialog = document.getElementById('panel');
+      dialog.classList.add('menu');
+      showDialog(dialog);
+    });
+    await page.waitForSelector('dialog[open] #window-controls');
+    const bounds = await caption.boundingBox();
+    assert.equal(bounds.x + bounds.width, 760);
+    assert.equal(bounds.y, 0);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('body > #window-controls');
+    await caption.getByRole('button', { name: '关闭窗口' }).click();
+    assert.deepEqual(await page.evaluate(() => window.calls), ['minimize', 'maximize', 'close']);
+  }
+});
+
 test(
   'main and subagent conversations share rendering and retain independent view state',
   { timeout: 30000 },
@@ -551,5 +603,18 @@ test(
       pictures,
     );
     assert.equal(await picture.locator('pre').textContent(), '');
+
+    // Fork the first reply after reloading a multi-turn conversation.
+    const branches = page.locator('#feed .actions [aria-label="从此处派生新会话"]');
+    assert.ok((await branches.count()) > 1);
+    const original = await page.locator('#feed .user').allTextContents();
+    await branches.first().click();
+    await page.waitForFunction((parent) => current.session_id !== parent, id);
+    assert.deepEqual(await page.locator('#feed .user').allTextContents(), original.slice(0, 1));
+    assert.equal(await branches.count(), 1);
+    assert.deepEqual(await page.locator('#feed td').allTextContents(), ['left | right', 'ok']);
+    await page.locator('.session[data-id="' + id + '"] button').first().click();
+    await page.waitForFunction((parent) => current.session_id === parent, id);
+    assert.deepEqual(await page.locator('#feed .user').allTextContents(), original);
   },
 );

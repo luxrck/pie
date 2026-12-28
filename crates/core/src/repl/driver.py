@@ -1,6 +1,6 @@
 """pie `repl` 工具的驱动：一个**长活**的 IPython，用「一行一条 JSON」跟 Rust 侧说话。
 
-由 `src/pyhost.rs` 以 `python -X utf8 -u -c <本文件内容>` 启动；协议（与 `pyhost.rs` 对齐）：
+由 `host.rs` 以 `python -X utf8 -u -c <本文件内容>` 启动；协议（与 `host.rs` 对齐）：
 
     发（首行）: {"ready": true}                       ← 清单（告诉对端「驱动起来了」，还能顺便报版本）
     收      : {"id": N, "code": "…"}
@@ -63,7 +63,9 @@ try:
     os.makedirs(_IMAGE_DIR, exist_ok=True)
     # 顺手清掉一小时之前的旧图：会话一多，这里就是个垃圾场。
     _cutoff = time.time() - 3600
-    for _f in glob.glob(os.path.join(_IMAGE_DIR, "*.png")):
+    for _f in glob.glob(os.path.join(_IMAGE_DIR, "*")):
+        if not _f.endswith((".png", ".jpg")):
+            continue
         try:
             if os.path.getmtime(_f) < _cutoff:
                 os.remove(_f)
@@ -306,7 +308,7 @@ def _log_cell(code, stdout, error, ms):
         os.makedirs(run_dir, exist_ok=True)
         record = {
             "type": "session/state",
-            "id": f"exec-{time.time_ns()}-{os.getpid()}",
+            "id": f"{_tool_name}-{time.time_ns()}-{os.getpid()}",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "owner": "exec",
             "data": {
@@ -387,7 +389,7 @@ def _announce():
             "pid": os.getpid(),
             "started": now,
             "mode": "once",
-            "prompt": "exec（Python REPL）",
+            "prompt": f"{_tool_name}（Python REPL）",
             "inline": True,
         }
         parent = os.environ.get("PIE_PARENT")
@@ -395,7 +397,7 @@ def _announce():
             data["parent"] = parent
         record = {
             "type": "session/state",
-            "id": f"exec-rt-{os.getpid()}-{now}",
+            "id": f"{_tool_name}-rt-{os.getpid()}-{now}",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "owner": "runtime",
             "data": data,
@@ -405,12 +407,52 @@ def _announce():
         pass
 
 
+_tool_name = os.path.basename(os.environ.get("PIE_RUN_DIR", "")) or "exec"
+
+
+def emit_image(data):
+    """Attach PNG or JPEG bytes to this cell's result."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        suffix = ".png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        suffix = ".jpg"
+    else:
+        raise ValueError("expected PNG or JPEG bytes")
+    with tempfile.NamedTemporaryFile(dir=_IMAGE_DIR, suffix=suffix, delete=False) as f:
+        f.write(data)
+    _images.append(f.name)
+
+
+shell.user_ns["emit_image"] = emit_image
+# PIE_INIT
 _announce()
+
+# CREATE_NO_WINDOW 没有共享控制台。让主线程在下一个 Python 检查点抛出
+# KeyboardInterrupt，卡在原生调用时由宿主在宽限期后终止整个 Job。
+if os.name == "nt":
+    import _thread
+    import ctypes
+    import threading
+
+    def _listen_for_interrupt():
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateEventW.restype = ctypes.c_void_p
+        event = kernel.CreateEventW(None, False, False, rf"Local\Pie.Interrupt.{os.getpid()}")
+        if not event:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def listen():
+            while kernel.WaitForSingleObject(ctypes.c_void_p(event), -1) == 0:
+                _thread.interrupt_main()
+
+        threading.Thread(target=listen, name="pie-interrupt", daemon=True).start()
+
+    _listen_for_interrupt()
 
 # 首行清单放在**准备工作全做完之后**：对端在启动期等它，等不到就把「驱动起不来」
 # （缺 IPython / import 报错）当成启动失败 —— 比「起来了但一调就死」清楚得多
 # （所以这一行不能摆在文件开头）。
-_send({"ready": True})
+_send({"ready": True, "interrupt_pid": os.getpid()} if os.name == "nt" else {"ready": True})
 
 
 def _format_exc(exc):

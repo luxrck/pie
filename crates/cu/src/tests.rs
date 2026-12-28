@@ -308,7 +308,7 @@ fn background_never_launches_or_activates_an_app() {
         control.validate(Some("42:9"), &open).unwrap_err(),
         "background_open_unsupported"
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     assert_eq!(
         control
             .validate(Some("42:9"), &Action::Move { x: 0, y: 0 })
@@ -383,7 +383,7 @@ fn session_checks_stream_before_each_step_and_preflights_batch() {
     assert_eq!(checks.get(), 2);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn stream_is_explicitly_unsupported() {
     assert_eq!(attach("42:1").err().as_deref(), Some("stream_unsupported"));

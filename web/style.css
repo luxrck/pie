@@ -206,6 +206,60 @@ header {
 .mac {
   --toolbar-start: 90px;
 }
+.windows {
+  --titlebar-height: 36px;
+  --caption-width: 138px;
+}
+.windows:not(.fold) #toolbar {
+  width: var(--side-width, 245px);
+}
+.windows #resizer {
+  top: var(--titlebar-height);
+}
+/* 高亮贯穿标题栏，拖动侧栏的命中区仍从标题栏下方开始。 */
+.windows #resizer::after {
+  top: calc(-1 * var(--titlebar-height));
+  pointer-events: none;
+}
+.windows main header {
+  /* Keep long titles and the rename field clear of the fixed window buttons. */
+  padding-left: clamp(12px, 100% - var(--caption-width) - 180px, var(--caption-width) + 8px);
+  padding-right: calc(var(--caption-width) + 8px);
+}
+.windows.fold main header {
+  padding-left: calc(var(--caption-width) + 8px);
+}
+#window-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 5;
+  display: flex;
+  width: var(--caption-width);
+  height: var(--titlebar-height);
+  user-select: none;
+}
+#window-controls button {
+  flex: 1;
+  height: 100%;
+  border-radius: 0;
+  color: var(--ink);
+  cursor: default;
+}
+#window-controls svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
+  stroke-linecap: butt;
+  stroke-linejoin: miter;
+}
+#window-controls button:active {
+  background: var(--border);
+}
+#window-controls button:last-child:hover {
+  background: #c42b1c;
+  color: white;
+}
 #toolbar {
   position: fixed;
   z-index: 3;
@@ -829,6 +883,13 @@ dialog p {
   transform-origin: bottom;
   border-radius: 13px;
   padding: 6px;
+}
+/* A transformed dialog would move its fixed-position window controls. */
+.windows #panel.menu {
+  animation: none;
+}
+.windows #panel.menu #details {
+  animation: popover 145ms ease-out;
 }
 .menu::backdrop {
   background: transparent;

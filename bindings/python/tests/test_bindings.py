@@ -1853,6 +1853,48 @@ def test_inject_lands_in_context(env, tmp_path):
     assert last.get("hidden") is True, "display=False → 界面不画"
 
 
+def test_system_notes(env, tmp_path):
+    cfg, _, _, _ = env
+    reg = pie.Registry()
+
+    @pie.tool(system_note="a < b & c")
+    async def lookup() -> str:
+        return "ok"
+
+    reg.register(lookup)
+    reg.register(name="dynamic", handler=lambda: "ok",
+                 system_note=lambda ctx: ctx["name"] + " " + ctx["cwd"])
+    reg.register_extension_note("ext", "extension note")
+    assert "system_note" not in str(reg.tool_specs())
+    base = pie.Pie(config=cfg).at(str(tmp_path))
+    p = base.tools(reg)
+    text = p.system_prompt()
+    assert '<tool name="lookup">a &lt; b &amp; c</tool>' in text
+    assert f'<tool name="dynamic">dynamic {tmp_path}</tool>' in text
+    assert '<extension name="ext">' in text and "<note>extension note</note>" in text
+    assert "<capabilities>" not in p.tools("read").system_prompt()
+    assert "extension note" in p.system_prompt()
+    for invalid in (42, lambda: "bad", lookup.handler):
+        with pytest.raises(TypeError, match="system_note"):
+            reg.register(name="bad", handler=lambda: "", system_note=invalid)
+
+
+def test_dynamic_system_note_reaches_each_request(env):
+    cfg, llm, _, server = env
+    server.answer = "ok"
+    reg = pie.Registry()
+    current = "first note"
+    reg.register(name="dynamic", handler=lambda: "", system_note=lambda ctx: current)
+    session = pie.Session.ephemeral(cfg, llm, reg)
+    for current in ("first note", "second note", None):
+        session.turn("hello")
+        prompt = server.requests[-1]["messages"][0]["content"]
+        if current is None:
+            assert "<capabilities>" not in prompt
+        else:
+            assert f'<tool name="dynamic">{current}</tool>' in prompt
+
+
 def test_system_prompt_is_sectioned(env, tmp_path):
     """`p.system_prompt()` / `p.system_sections()`：分节 + 每份文件带 path。"""
     cfg, _, tools, _ = env
@@ -1862,7 +1904,7 @@ def test_system_prompt_is_sectioned(env, tmp_path):
 
     p = pie.Pie(config=cfg).at(str(ws)).tools(tools)
     names = [s["name"] for s in p.system_sections()]
-    assert names == ["preamble", "project_context", "runtime"], names
+    assert names == ["preamble", "capabilities", "project_context", "runtime"], names
     text = p.system_prompt()
     assert text.startswith("你是 pie")
     assert f'<project_instructions path="{ws}/AGENTS.md">' in text, text

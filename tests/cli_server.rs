@@ -105,6 +105,44 @@ impl Drop for Client {
 }
 
 #[test]
+fn working_directory_survives_restart_and_is_scoped_to_each_session() {
+    let sandbox = Sandbox::new("rpc-cwd");
+    let dir = sandbox.work.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let expected = dir.canonicalize().unwrap();
+    let start = || Client::start(&sandbox, "http://127.0.0.1:1");
+    let mut c = start();
+    let original = c.call("session/new", json!({}));
+    let key = json!({"session_id":original["session_id"]});
+    let other = c.call("session/new", json!({}));
+    c.call(
+        "cwd/set",
+        json!({"session_id":original["session_id"],"cwd":"project"}),
+    );
+    drop(c); // No turn or graceful shutdown to flush the change.
+
+    let mut c = start();
+    let mut rename = key.clone();
+    rename["title"] = json!("renamed");
+    c.call("session/rename", rename);
+    let fork = c.call("session/fork", key.clone());
+    assert_eq!(fork["cwd"], json!(expected));
+    assert_eq!(
+        c.call("session/resume", key.clone())["cwd"],
+        json!(expected)
+    );
+    assert_eq!(
+        c.call("session/resume", json!({"session_id":other["session_id"]}))["cwd"],
+        original["cwd"]
+    );
+    c.call(
+        "cwd/set",
+        json!({"session_id":fork["session_id"],"cwd":original["cwd"]}),
+    );
+    assert_eq!(c.call("session/state", key)["cwd"], json!(expected));
+}
+
+#[test]
 fn sessions_lease_filter_and_resume() {
     let s = Sandbox::new("rpc");
     let mut c = Client::start(&s, "http://127.0.0.1:1");
@@ -155,6 +193,14 @@ fn sessions_lease_filter_and_resume() {
 
 // Each request gets a fresh TCP connection. A held socket simulates a stalled provider.
 fn model(responses: Vec<&'static str>) -> (String, mpsc::Sender<()>) {
+    let (url, release, _) = model_with_ready(responses);
+    (url, release)
+}
+
+fn model_with_ready(
+    responses: Vec<&'static str>,
+) -> (String, mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (ready, started) = mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
@@ -201,6 +247,7 @@ fn model(responses: Vec<&'static str>) -> (String, mpsc::Sender<()>) {
             let length = if held { 5000 } else { body.len() };
             write!(stream.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: {content}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
             if held {
+                let _ = ready.send(());
                 let _ = rx.recv_timeout(Duration::from_secs(10));
             }
             if responses.len() == 0 {
@@ -208,7 +255,7 @@ fn model(responses: Vec<&'static str>) -> (String, mpsc::Sender<()>) {
             }
         }
     });
-    (url, tx)
+    (url, tx, started)
 }
 
 #[test]
@@ -655,7 +702,18 @@ fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
     assert_eq!(cmd("/task")["allow_busy"], true);
     let id = c.call("session/new", json!({}))["session_id"].clone();
     let key = json!({"session_id":id});
-    assert!(c.call("session/usage", key.clone())["report"].is_string());
+    let usage = c.call("session/usage", key.clone());
+    let report = usage["report"].as_str().unwrap();
+    let file = report
+        .lines()
+        .find_map(|line| line.strip_prefix("会话文件："))
+        .unwrap();
+    assert!(!file.starts_with(r"\\?\"), "{report}");
+    assert!(
+        std::path::Path::new(file).ends_with("session.jsonl"),
+        "{report}"
+    );
+    assert!(std::path::Path::new(file).is_file(), "{report}");
     let info = c.call("task/info", key.clone());
     assert_eq!(info["agents"][0]["id"], "main");
     for mode in ["tools", "turns", "auto"] {
@@ -686,6 +744,61 @@ fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn resident_cancel_preserves_process_and_exit_releases_lease() {
+    let sandbox = Sandbox::new("rpc-resident-control");
+    let (url, release, started) = model_with_ready(vec![
+        "hold",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"continued\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ]);
+    let mut c = Client::start(&sandbox, &url);
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    let target = json!({"session_id":id,"target":"review"});
+    let dir = sandbox
+        .sessions()
+        .join(id.as_str().unwrap())
+        .join("children/review");
+    let wait_for = |condition: &mut dyn FnMut() -> bool| {
+        for _ in 0..150 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        panic!("agent did not reach expected state");
+    };
+    c.call(
+        "task/create",
+        json!({"session_id":id,"arguments":"name=review mode=resident initial"}),
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        started.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert_eq!(c.call("task/cancel", target.clone())["status"], "success");
+        wait_for(&mut || {
+            std::fs::read_to_string(dir.join("session.jsonl"))
+                .is_ok_and(|s| s.contains("用户手动终止"))
+        });
+        release.send(()).unwrap();
+        let sent = c.call(
+            "inbox/send",
+            json!({"session_id":id,"target":"review","input":"continue"}),
+        );
+        assert_eq!(sent["resumed"], false);
+        wait_for(&mut || {
+            std::fs::read_to_string(dir.join("session.jsonl"))
+                .is_ok_and(|s| s.contains("continued"))
+        });
+    }));
+    let exit = c.call("task/exit", target);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(exit["status"], "success");
+    wait_for(&mut || {
+        std::fs::File::open(dir.join(".running")).is_ok_and(|f| f.try_lock_shared().is_ok())
+    });
 }
 
 #[test]
@@ -729,6 +842,70 @@ fn desktop_can_start_follow_and_resume_an_agent_without_a_parent_turn() {
             .any(|m| m["text"] == "continue")
     );
     assert_eq!(c.call("session/history", key)["messages"], json!([]));
+}
+
+#[test]
+fn fork_after_reply_uses_visible_history_and_keeps_parent_intact() {
+    let sandbox = Sandbox::new("rpc-fork-reply");
+    let dir = sandbox.home.join("sessions/parent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let date = "2021-04-01T00:00:00.000";
+    let header = json!({"type":"session/header","format":4,"id":"parent","timestamp":date,"cwd":sandbox.work});
+    let mut log = format!("{header}\n");
+    for (i, (role, text, hidden)) in [
+        ("user", "first", false),
+        ("user", "context", true),
+        ("assistant", "answer", false),
+        ("user", "later", false),
+        ("assistant", "answer", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = json!({"type":format!("message/{role}"),"id":format!("e{i}"),
+            "parent_id":i.checked_sub(1).map(|prev|format!("e{prev}")),
+            "timestamp":date,"content":text,"hidden":hidden});
+        log.push_str(&format!("{line}\n"));
+    }
+    std::fs::write(dir.join("session.jsonl"), log).unwrap();
+    let (url, _) = model(vec![]);
+    let mut c = Client::start(&sandbox, &url);
+    let key = json!({"session_id":"parent"});
+    for bad in [json!(0), json!(2), json!(20), json!(-1), json!("1")] {
+        assert!(
+            c.request(
+                "session/fork",
+                json!({"session_id":"parent","after_message":bad})
+            )["error"]
+                .is_object()
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(sandbox.home.join("sessions"))
+            .unwrap()
+            .count(),
+        1
+    );
+    for live in [false, true] {
+        if live {
+            c.call("session/resume", key.clone());
+        }
+        let child = c.call(
+            "session/fork",
+            json!({"session_id":"parent","after_message":1}),
+        );
+        let h = c.call("session/history", json!({"session_id":child["session_id"]}));
+        let msgs = h["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["text"], "first");
+        assert_eq!(msgs[1]["text"], "answer");
+    }
+    let full = c.call("session/fork", key.clone());
+    for sid in [json!("parent"), full["session_id"].clone()] {
+        let h = c.call("session/history", json!({"session_id":sid}));
+        assert_eq!(h["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(h["messages"][2]["text"], "later");
+    }
 }
 
 #[test]
@@ -867,7 +1044,9 @@ fn legacy_history_is_not_listed_or_rewritten() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("messages.jsonl");
     std::fs::write(&path, "{\"role\":\"user\",\"content\":\"old\"}\n").unwrap();
-    std::fs::File::open(&path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
         .unwrap();

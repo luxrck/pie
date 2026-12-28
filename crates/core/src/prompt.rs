@@ -67,6 +67,7 @@ pub fn build_system_prompt(config: &Config) -> String {
 
 /// 角色基提示：`SYSTEM.md`（最深一份）/ `Config::system_prompt` / 内置 `prompts/system.md`。
 pub const PREAMBLE: &str = "preamble";
+pub const CAPABILITIES: &str = "capabilities";
 /// 项目规则：`AGENTS.md` 逐层叠加，每份带 `path`（`AGENTS.override.md` 优先）。
 pub const PROJECT_CONTEXT: &str = "project_context";
 /// 记忆：全局 `<数据根>/memory.md` + 项目 `MEMORY.md`（最深一份），每份带 `path`。
@@ -74,7 +75,7 @@ pub const PROJECT_CONTEXT: &str = "project_context";
 pub const MEMORY: &str = "memory";
 /// `Config::append_system_prompt`（用户配置追加的那几段）。
 pub const ADDENDUM: &str = "addendum";
-/// 运行时状态（现在只有 cwd）：每个回合开头按 [`runtime_state`] 重拼。
+/// 运行时状态（操作系统和 cwd）：每个回合开头按 [`runtime_state`] 重拼。
 pub const RUNTIME: &str = "runtime";
 
 /// 一节 prompt（落盘用；`name` 就是上面的常量）。
@@ -209,8 +210,13 @@ impl SystemPrompt {
         };
         let name = name.into();
         let text = text.into();
+        if name == CAPABILITIES && text.is_empty() {
+            sections.retain(|(n, _)| n != &name);
+            return;
+        }
         match sections.iter_mut().find(|(n, _)| n == &name) {
             Some(slot) => slot.1 = text,
+            None if name == CAPABILITIES => sections.insert(1.min(sections.len()), (name, text)),
             None => sections.push((name, text)),
         }
     }
@@ -275,16 +281,14 @@ fn tagged_file(tag: &str, path: &Path, text: &str) -> String {
 
 /// 运行时状态节的内容（**只是内容**，包不包 tag 由 [`SystemPrompt::render`] 决定）。
 ///
-/// 只有 cwd：`read` / `edit` / `bash` 的相对路径都相对它，而它会中途变化（`/cd` / `Pie::cwd`），
+/// 会话的 cwd 会中途变化（`/cd` / `Pie::cwd`），
 /// 所以每个回合开头都要重拼（幂等：内容没变就逐字相同，服务端前缀缓存不失效）。
 ///
 /// ⚠ `cwd` 要**传进来**（会话的 `config.cwd`），别在这儿 `env::current_dir()` ——
 /// 那是进程 cwd，SDK 的会话级 cwd 不写在里面（踩过：`Pie.cwd()` 之后这一节还说旧目录）。
 pub fn runtime_state(cwd: &Path) -> String {
     let cwd = cwd.display();
-    format!(
-        "当前工作目录：{cwd}\n（`read` / `edit` / `bash` 的相对路径都相对它；它可能中途变化，别假设整段对话里不变。）"
-    )
+    format!("当前工作目录：{cwd}\n操作系统：{}", std::env::consts::OS)
 }
 
 #[cfg(test)]
@@ -437,6 +441,11 @@ mod tests {
                 "preamble 要裸：{text}"
             );
             assert!(text.contains("<runtime>\n当前工作目录："), "{text}");
+            let os = std::env::consts::OS;
+            assert!(
+                text.contains(&format!("\n操作系统：{os}\n</runtime>")),
+                "{text}"
+            );
             assert!(
                 !text.contains("<project_context>"),
                 "没 AGENTS.md 就不该有这节"

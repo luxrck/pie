@@ -30,6 +30,10 @@ const paths = {
 
   stop: 'M6 5H18Q19 5 19 6V18Q19 19 18 19H6Q5 19 5 18V6Q5 5 6 5',
   close: 'M6 6L18 18M6 18L18 6',
+  minimize: 'M2 12H22',
+  maximize: 'M3 3H21V21H3Z',
+  restore: 'M3 7H17V21H3ZM7 7V3H21V17H17',
+  dismissWindow: 'M2 2L22 22M22 2L2 22',
   check: 'M4 12L10 18L20 6',
   // 侧栏开关：展开时竖线在 1/3 处通到上下（同 Lucide `panel-left`），折叠时回到左侧短竖线
   sidebar: 'M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM9 4V20',
@@ -107,6 +111,42 @@ if (desktop && navigator.platform.startsWith('Mac')) {
   document.body.classList.add('mac');
   for (const header of document.querySelectorAll('header, aside'))
     header.setAttribute('data-tauri-drag-region', '');
+} else if (desktop && navigator.platform.startsWith('Win')) {
+  document.body.classList.add('windows');
+  $('search').title = '搜索会话 (Ctrl+K)';
+  $('new').title = '新建会话 (Ctrl+N)';
+  for (const header of document.querySelectorAll('header'))
+    header.setAttribute('data-tauri-drag-region', '');
+  const win = window.__TAURI__.window.getCurrentWindow();
+  const caption = node('div');
+  caption.id = 'window-controls';
+  caption.setAttribute('role', 'group');
+  caption.setAttribute('aria-label', '窗口控制');
+  const maximize = iconButton('maximize', '最大化', () => win.toggleMaximize());
+  caption.append(
+    iconButton('minimize', '最小化', () => win.minimize()),
+    maximize,
+    iconButton('dismissWindow', '关闭窗口', () => win.close()),
+  );
+  document.body.append(caption);
+  const syncMaximized = action(async () => {
+    const maximized = await win.isMaximized();
+    const label = maximized ? '还原' : '最大化';
+    if (label === maximize.title) return;
+    maximize.title = label;
+    maximize.setAttribute('aria-label', label);
+    maximize.replaceChildren(icon(maximized ? 'restore' : 'maximize'));
+  });
+  window.addEventListener('resize', syncMaximized);
+  syncMaximized();
+
+  // showModal makes everything outside the dialog inert, including the caption buttons.
+  for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('close', () => {
+      if (dialog.contains(caption) && !dialog.open)
+        (document.querySelector('dialog:modal') || document.body).append(caption);
+    });
+  }
 }
 
 let connection = '正在连接…';
@@ -376,7 +416,11 @@ function receive(msg) {
 // showModal() normally selects the first control (often the close button).
 // Keep focus inside the dialog, with no action selected until keyboard navigation.
 function showDialog(dialog) {
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    const caption = $('window-controls');
+    if (caption) dialog.append(caption);
+  }
   dialog.focus({ preventScroll: true });
 }
 function showQuestion() {
@@ -506,16 +550,9 @@ function sidebar(animate = false) {
       b.setAttribute('aria-current', 'true');
     }
     row.classList.toggle('busy', s?.status === 'running');
-    const fork = iconButton('fork', '派生新会话', async () => {
-      fork.disabled = true;
-      try {
-        await openSession(id, true);
-      } finally {
-        fork.disabled = false;
-      }
-    });
+    const fork = forkButton(id);
     const del = iconButton('trash', '删除', () => removeSession(entry));
-    fork.disabled = del.disabled = busy;
+    del.disabled = busy;
     row.append(
       b,
       iconButton(entry.pinned ? 'unpin' : 'pin', entry.pinned ? '取消置顶' : '置顶', () =>
@@ -599,14 +636,39 @@ function select(s) {
   sidebar();
   showConversation(s);
 }
-async function openSession(id, fork = false) {
+const forking = new Set();
+function forkBusy(id) {
+  const s = opened.get(id);
+  return forking.has(id) || !!(s?.turn_id || s?.sending || s?.pendingInput);
+}
+function forkButton(id, afterMessage) {
+  const label = afterMessage == null ? '派生新会话' : '从此处派生新会话';
+  const b = iconButton('fork', label, async () => {
+    if (forkBusy(id)) return;
+    forking.add(id);
+    b.disabled = true;
+    controls();
+    try {
+      await openSession(id, { after_message: afterMessage });
+    } finally {
+      forking.delete(id);
+      b.disabled = forkBusy(id);
+      controls();
+      sidebar();
+    }
+  });
+  b.classList.add('fork-session');
+  b.disabled = forkBusy(id);
+  return b;
+}
+async function openSession(id, fork) {
   clearTimeout(selectionTimer);
   if (!fork && opened.has(id)) {
     select(opened.get(id));
     return;
   }
   const method = fork ? 'session/fork' : id ? 'session/resume' : 'session/new';
-  const s = await rpc(method, { session_id: id });
+  const s = await rpc(method, { session_id: id, ...fork });
   s.messages = [];
   s.denials = new Map();
   s.calls = Object.assign(Object.create(null), s.calls);
@@ -1289,7 +1351,7 @@ function renderMessages(s, force = false) {
         if (s.newInput === m) entered = bubble;
       } else content.append(prose(m.text));
       if (m.role === 'assistant' && !m.tool_calls?.length) {
-        content.append(messageActions(m, main && last === m));
+        content.append(messageActions(m, main && last === m, main ? i : undefined));
       }
     }
     for (const c of m.tool_calls || []) {
@@ -1366,9 +1428,11 @@ function schedule() {
     renderMessages(current);
   });
 }
-function messageActions(m, latest) {
+function messageActions(m, latest, afterMessage) {
   const row = node('div', null, 'actions');
   if (m) row.append(copyButton(m.text));
+  if (afterMessage != null && m.text?.trim())
+    row.append(forkButton(current.session_id, afterMessage));
   if (latest && !current.turn_id) {
     const retry = iconButton('retry', '重试', () => submit(true));
     retry.id = 'retry';
@@ -1457,6 +1521,15 @@ $('context').onclick = action(() => {
 function controls() {
   const s = current || defaults,
     busy = !!s?.turn_id;
+  // Earlier rows survive streaming updates, so their disabled state must follow the session.
+  if (current) {
+    const disabled = forkBusy(current.session_id);
+    const feed = $('feed');
+    if (feed.hasAttribute('data-fork-busy') !== disabled) {
+      feed.toggleAttribute('data-fork-busy', disabled);
+      for (const b of feed.querySelectorAll('.fork-session')) b.disabled = disabled;
+    }
+  }
   const title = s?.title || sessions.find((e) => e.session_id === s?.session_id)?.title || '新对话';
   if ($('title').textContent !== title) $('title').textContent = title;
   $('title').title =

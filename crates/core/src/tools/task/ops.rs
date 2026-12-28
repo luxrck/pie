@@ -497,7 +497,7 @@ pub fn signal(id: &str, tasks: &Arc<Tasks>, children: &Path, sig: i32) -> Result
     if !alive(&dir) {
         return Err(format!("{id} 已经结束（.running 没人持锁）"));
     }
-    crate::cancel::kill_group(pid, sig);
+    crate::cancel::signal_group(pid, sig).map_err(|e| format!("无法通知 {id}：{e}"))?;
     Ok(format!(
         "{} {id}（pid {pid}）",
         if sig == crate::cancel::SIGINT {
@@ -673,7 +673,9 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         }
         // **温和**：SIGINT 让子进程取消当前回合（它装了处理器，不会退出）。
         // 槽位**不释放** —— 进程还在跑（在等消息），要看它收场得 `exit`。
-        crate::cancel::kill_group(pid, crate::cancel::SIGINT);
+        if let Err(e) = crate::cancel::signal_group(pid, crate::cancel::SIGINT) {
+            return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+        }
         return Ok(ToolOutput::text(format!(
             "{id} 已打断当前回合（pid {pid}）：它还在，可继续 send；要结束用 exit"
         )));
@@ -692,7 +694,9 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             "{id} 已经结束了（.running 没人持锁）：没有可杀的进程"
         )));
     }
-    crate::cancel::kill_group(f.pid, crate::cancel::SIGINT);
+    if let Err(e) = crate::cancel::signal_group(f.pid, crate::cancel::SIGINT) {
+        return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+    }
     Ok(ToolOutput::text(format!(
         "{id} 已打断当前回合（pid {}，从磁盘恢复）：要结束用 exit",
         f.pid
@@ -729,7 +733,9 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             pump(tasks, children);
             return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
-        crate::cancel::kill_group(pid, crate::cancel::SIGKILL);
+        if let Err(e) = crate::cancel::signal_group(pid, crate::cancel::SIGKILL) {
+            return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+        }
         *state.lock_ok() = State::Cancelled;
         *ended.lock_ok() = Some(Instant::now());
         drop(schedule);
@@ -753,7 +759,9 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             "{id} 已经结束了（没有可杀的进程）"
         )));
     }
-    crate::cancel::kill_group(f.pid, crate::cancel::SIGKILL);
+    if let Err(e) = crate::cancel::signal_group(f.pid, crate::cancel::SIGKILL) {
+        return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+    }
     Ok(ToolOutput::text(format!(
         "{id} 已结束（SIGKILL，pid {}，从磁盘恢复）",
         f.pid

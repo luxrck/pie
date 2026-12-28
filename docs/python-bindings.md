@@ -389,7 +389,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 ### 结构（方案 A 落地）
 
 - 根包 `pie` 是 SDK 和 CLI 入口，`pie-tui` 与 `pie-server` 是可选依赖。用 `cargo tree -p pie --no-default-features` 验证无界面依赖图。
-- `bindings/python` 是 workspace 成员 `pie-py`，直接依赖 `pie-core`，只在绑定内部将其命名为 `pie`。
+- `bindings/python` 是 workspace 成员 `pie-py`，直接依赖 `pie-core`，只在绑定内部将其命名为 `pie`。另外启用 `pie-cu` 的 `tool` feature，支持 `Registry.from_spec("cu")`，不编译其原生后端。
   原生模块为 `_pie_rs`，maturin 的 `module-name` 为 `pie._pie_rs`。
 - 核心为绑定加的两处：`tools::Entry` / `tools::ToolRegistry` 加 `#[derive(Clone)]`
   （绑定要拿副本建会话；`LlmClient` / `Config` 本来就 Clone）。

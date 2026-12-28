@@ -9,6 +9,11 @@
 //!
 //! `Clone` 是共享语义（内部 `Arc`），所以能随手发给工具、传给等待点。
 
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub use windows::listen_for_interrupt;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,16 +34,25 @@ pub const SIGKILL: i32 = libc::SIGKILL;
 #[cfg(not(unix))]
 pub const SIGKILL: i32 = 9;
 
-/// 给一个**进程组**发信号（非 Unix 上是空操作）。
+/// Unix 给进程组发信号；Windows 只操作 Pie 创建的命名 Job 和中断事件。
 ///
 /// 为什么必须按组：只杀直接子进程，它启动的孙进程（shell 命令 / 插件起的服务）会变孤儿
 /// 并继续持有管道写端 → 等待被卡到子孙自然退出。所以起进程时都 `process_group(0)`，杀时按组。
 pub fn kill_group(pid: u32, sig: i32) {
-    #[cfg(unix)]
-    if pid != 0 {
-        unsafe { libc::killpg(pid as libc::pid_t, sig) };
+    let _ = signal_group(pid, sig);
+}
+
+pub(crate) fn signal_group(pid: u32, sig: i32) -> std::io::Result<()> {
+    if pid == 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let _ = (pid, sig);
+    #[cfg(unix)]
+    if unsafe { libc::killpg(pid as libc::pid_t, sig) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(windows)]
+    windows::signal(pid, sig)?;
+    Ok(())
 }
 
 #[derive(Clone, Default)]

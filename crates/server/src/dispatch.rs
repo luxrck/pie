@@ -19,6 +19,16 @@ fn prepare_delete(path: &Path) -> Result<Vec<fs::File>, String> {
         for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let kind = entry.file_type().map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            if kind.is_file()
+                && entry
+                    .metadata()
+                    .map_err(|e| e.to_string())?
+                    .permissions()
+                    .readonly()
+            {
+                return Err(format!("无法删除只读文件 {}", entry.path().display()));
+            }
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if child && kind.is_file() && entry.file_name() == ".running" {
@@ -34,6 +44,9 @@ fn prepare_delete(path: &Path) -> Result<Vec<fs::File>, String> {
 // 持租约把会话原子移出目录索引，避免递归删除中途 .running 被移除后又有人打开会话。
 fn delete_session(path: &Path) -> Result<(), String> {
     let _locks = prepare_delete(path)?;
+    // Windows 已由目录外的删除标记阻止新租约，移动前也要关掉子会话锁。
+    #[cfg(windows)]
+    drop(_locks);
     let staging = path
         .parent()
         .ok_or("无效会话目录")?
@@ -209,6 +222,18 @@ impl Connection {
                 };
                 if method == "session/delete" {
                     let guard = live.map(Live::idle_for_delete).transpose()?;
+                    #[cfg(windows)]
+                    let mut guard = guard;
+                    #[cfg(windows)]
+                    pie_core::session::Session::with_delete_guard(
+                        &row.path,
+                        guard.as_deref_mut(),
+                        || {
+                            drop(_lease);
+                            delete_session(&row.path)
+                        },
+                    )?;
+                    #[cfg(not(windows))]
                     delete_session(&row.path)?;
                     drop(guard);
                     if let Some(live) = live {
@@ -257,16 +282,38 @@ impl Connection {
             }
             "session/new" | "session/resume" | "session/fork" => {
                 let mut stored = None;
-                let mut guard;
+                let guard;
+                let history;
                 let parent = if method == "session/fork" {
                     let sid = required(p, "session_id")?;
-                    if let Some(live) = self.sessions.get(sid) {
+                    let source = if let Some(live) = self.sessions.get(sid) {
                         guard = live.idle()?;
-                        Some(&mut *guard)
+                        &*guard
                     } else {
-                        stored = Some(self.load_stored(sid)?);
-                        stored.as_mut().map(|(source, _)| source)
-                    }
+                        &stored.insert(self.load_stored(sid)?).0
+                    };
+                    history = source.history_arc();
+                    // The UI indexes session/history, which skips system and hidden messages.
+                    // Resolve the cut before allocating a directory or emitting fork events.
+                    let end = if let Some(value) = p.get("after_message") {
+                        let index: usize = serde_json::from_value(value.clone())
+                            .map_err(|_| "after_message 必须是非负整数")?;
+                        let (at, _) = history
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| m.visible())
+                            .nth(index)
+                            .filter(|(_, m)| {
+                                m.role == "assistant"
+                                    && m.tool_calls.is_none()
+                                    && !m.content_text().trim().is_empty()
+                            })
+                            .ok_or("派生位置无效，请选择已完成的助手回复")?;
+                        at + 1
+                    } else {
+                        history.len()
+                    };
+                    Some((source, &history[..end]))
                 } else {
                     None
                 };
@@ -600,7 +647,8 @@ impl Connection {
                         if !dir.is_dir() {
                             return Err("目录不存在".into());
                         }
-                        s.set_cwd(&dir)
+                        s.set_cwd(&dir);
+                        s.save()?
                     }
                     "context/compact" => {
                         s.compact(
@@ -655,7 +703,12 @@ impl Connection {
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
-        let s = pie_core::session::Session::load(&path, &opts.config, llm, opts.registry.clone())?;
+        let s = pie_core::session::Session::load_with_saved_cwd(
+            &path,
+            &opts.config,
+            llm,
+            opts.registry.clone(),
+        )?;
         Ok((s, lease))
     }
 

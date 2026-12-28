@@ -863,6 +863,7 @@ fn head(text: &str) -> String {
 /// 与 [`WasmTool`]（每次调用一个新 `Store`）的分工：工具是「一次调用一个结果」，
 /// 扩展要**活着**才能收事件、记住自己的状态（`docs/wasm-extension.md §2.1`）。
 pub struct LoadedExtension {
+    pub(crate) system_note: Option<String>,
     /// 扩展名（= 文件名主干，日志里用）。
     pub name: String,
     /// 常驻的 store。`Store` 不是 `Sync`，所以包一层 `Mutex`（事件从回合线程同步派发）。
@@ -893,9 +894,24 @@ impl LoadedExtension {
         .map_err(|e| format!("扩展 {} 的 host 接口挂不上: {e}", path.display()))?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("扩展 {} 的 WASI 接口挂不上: {e}", path.display()))?;
-        let instance = bindings_ext::Extension::instantiate(&mut store, &component, &linker)
+        let raw = linker
+            .instantiate(&mut store, &component)
             .map_err(|e| format!("扩展实例化失败 {}: {e}", path.display()))?;
+        let instance = bindings_ext::Extension::new(&mut store, &raw)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // Optional export outside the required WIT world. Older event components need no changes.
+        let system_note =
+            if let Ok(f) = raw.get_typed_func::<(), (String,)>(&mut store, "system-note") {
+                arm(&mut store, MANIFEST_LIMIT);
+                match f.call(&mut store, ()) {
+                    Ok((note,)) => Some(note),
+                    Err(e) => return Err(format!("system-note: {e}")),
+                }
+            } else {
+                None
+            };
         Ok(Self {
+            system_note,
             name: path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1113,6 +1129,9 @@ fn export_names(path: &Path) -> Result<Vec<String>, String> {
 pub struct WasmTool {
     pub name: String,
     pub description: String,
+    system_note: Option<String>,
+    extension: String,
+    extension_note: Option<String>,
     pub parameters: Value,
     pub path: PathBuf,
     /// 自报的 `timeout_seconds`（`0` = 不限时）；真正生效的由
@@ -1130,6 +1149,8 @@ pub struct WasmTool {
 /// 信封从第一天就是**列表**（单工具的组件写一条）：“一个组件注册几个工具”不该是破坏性变更。
 #[derive(Debug, serde::Deserialize)]
 struct Envelope {
+    name: Option<String>,
+    system_note: Option<String>,
     #[serde(default = "crate::tools::bintool::one")]
     contract: u32,
     #[serde(default)]
@@ -1178,6 +1199,14 @@ fn parse_manifest(path: &Path, text: &str) -> Result<Vec<WasmTool>, String> {
         out.push(WasmTool {
             name: spec.name,
             description: spec.description,
+            system_note: spec.system_note,
+            extension: envelope
+                .name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(stem)
+                .to_owned(),
+            extension_note: envelope.system_note.clone(),
             parameters: spec.parameters,
             path: path.to_path_buf(),
             timeout_seconds: spec.timeout_seconds,
@@ -1244,12 +1273,15 @@ impl WasmTool {
             return Err(format!("工具已存在: {}（wasm 扩展被跳过）", self.name));
         }
         // 与 bin 工具同一套：schema 里加宿主的 `timeout_seconds`，调用时从 `args` 摘走。
-        Ok(registry.with_dynamic(
-            &self.name,
-            &self.description,
-            crate::tools::with_timeout_param(&self.parameters),
-            self.call_fn(),
-        ))
+        Ok(registry
+            .with_dynamic(
+                &self.name,
+                &self.description,
+                crate::tools::with_timeout_param(&self.parameters),
+                self.call_fn(),
+            )
+            .with_static_note(&self.name, self.system_note.clone())
+            .in_extension(&self.name, &self.extension, self.extension_note.clone()))
     }
 }
 
@@ -1306,6 +1338,23 @@ mod tests {
     fn manifest_envelope_is_a_list_and_validates_each_entry() {
         use super::parse_manifest;
         let path = Path::new("/tmp/two_tools.wasm");
+
+        let manifest = r#"{"contract":1,"name":"pair","system_note":"A & B","tools":[
+            {"name":"a","parameters":{},"system_note":"<first>"},
+            {"name":"b","parameters":{}}
+        ]}"#;
+        let mut reg = crate::tools::Registry::empty(Default::default());
+        for tool in parse_manifest(path, manifest).unwrap() {
+            reg = tool.install(reg).unwrap();
+        }
+        let xml = reg.capabilities(path, &Default::default());
+        assert_eq!(
+            xml,
+            r#"<extension name="pair">
+  <note>A &amp; B</note>
+  <tool name="a">&lt;first&gt;</tool>
+</extension>"#
+        );
 
         // ① 两条 → 两条（名字/超时各自生效，没写 name 的退成文件名主干）
         let ok = r#"{"contract":1,"tools":[

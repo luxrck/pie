@@ -38,6 +38,11 @@ impl PyPie {
         crate::tools::registry_from_py(self.inner.config(), tools)
     }
 
+    fn configured(inner: Pie) -> Self {
+        let tools = crate::tools::configured_tools(inner.config());
+        Self::wrap(inner.tools(tools))
+    }
+
     pub(crate) fn wrap(inner: Pie) -> Self {
         Self { inner }
     }
@@ -54,7 +59,7 @@ impl PyPie {
             None => Pie::new(),
         }
         .map_err(pie_error)?;
-        Ok(Self { inner })
+        Ok(Self::configured(inner))
     }
 
     #[cfg(feature = "asyncio")]
@@ -373,7 +378,7 @@ impl PyPie {
     /// 一套内置工具集（按当前配置派生；= Rust `Pie::builtin_tools`）。
     fn builtin_tools(&self) -> crate::PyRegistry {
         crate::PyRegistry {
-            inner: self.inner.builtin_tools(),
+            inner: crate::tools::configured_tools(self.inner.config()),
         }
     }
 
@@ -434,7 +439,7 @@ impl PyPie {
             None => Attach::Latest,
         };
         Pie::open(cwd.as_path(), attach)
-            .map(Self::wrap)
+            .map(Self::configured)
             .map_err(pie_error)
     }
 

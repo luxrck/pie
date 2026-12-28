@@ -177,7 +177,7 @@ turn/completed              status=completed
 | --- | --- |
 | [event.rs](../crates/core/src/event.rs)、[session.rs](../crates/core/src/session.rs) | 订阅、Hook、生命周期与兼容层 |
 | [ui.rs](../crates/core/src/ui.rs)、[state.rs](../crates/core/src/state.rs)、[wasm.rs](../crates/core/src/wasm.rs) | 会话出口、状态与扩展 |
-| [tools/exec/](../crates/core/src/tools/exec/) | IPython 工具、长活宿主和驱动 |
+| [repl/](../crates/core/src/repl/) | IPython 工具、长活宿主和驱动 |
 | [server/src/lib.rs](../crates/server/src/lib.rs)、[web.rs](../crates/server/src/web.rs) | stdio、输出队列、可选本机 WebSocket |
 | [dispatch.rs](../crates/server/src/dispatch.rs)、[manager.rs](../crates/server/src/manager.rs)、[events.rs](../crates/server/src/events.rs) | 方法与回执、会话所有权、事件投影 |
 | [crates/app/](../crates/app/)、[web/](../web/) | Tauri 宿主与共用界面 |

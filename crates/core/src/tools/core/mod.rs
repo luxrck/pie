@@ -22,7 +22,9 @@
 pub mod bash;
 pub mod contract;
 pub mod edit;
+mod notes;
 pub mod read;
+pub use notes::{SystemNote, SystemNoteContext};
 pub mod registry;
 pub mod text;
 pub mod writ;

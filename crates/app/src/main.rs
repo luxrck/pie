@@ -25,6 +25,13 @@ impl Args {
             cmd.arg("--tools").arg(tools);
         }
         cmd.arg("server");
+        // GUI 子系统的 pie-app 没有控制台，起 console 子系统的 pie server 时 Windows 会
+        // 新开一个控制台窗口；server 只走管道，不需要控制台。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         cmd
     }
 }

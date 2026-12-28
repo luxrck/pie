@@ -181,6 +181,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
             reg.tools.push(tool.clone());
         }
     }
+    reg.inherit_notes(&registry);
     if restricted {
         // description 追加白名单，让模型事先知道边界、少试错
         let allow_txt = allow_cmds.join(", ");

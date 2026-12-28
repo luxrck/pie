@@ -19,6 +19,7 @@ use crate::tools::spec::toml_to_json;
 
 #[derive(Debug, Clone)]
 pub struct Registry {
+    pub(super) notes: super::notes::Notes,
     /// 注册表里的工具（内置 + 动态注册 + 扩展贡献）。
     ///
     /// 名字叫 `tools` 而不是 `plugins`：这里的每一条都是**一个工具**，不再意味着一个插件。
@@ -41,6 +42,7 @@ impl Registry {
             tools: Vec::new(),
             defaults,
             owners: HashMap::new(),
+            notes: Default::default(),
         }
     }
 
@@ -52,6 +54,7 @@ impl Registry {
     pub fn rebuild_with(&self, defaults: HashMap<String, toml::Table>) -> Registry {
         let mut reg = Registry::empty(defaults);
         reg.owners = self.owners.clone();
+        reg.notes = self.notes.extensions_only();
         reg
     }
 
@@ -71,7 +74,7 @@ impl Registry {
             parameters,
             call: std::sync::Arc::new(erased::<T>),
         });
-        self
+        self.with_system_note(name, Arc::new(T::system_note))
     }
     /// **动态注册**（Python / shell 插件走这条）：名字 / 描述 / schema 都是运行时给的，
     /// 调用体由调用方提供（绑定里就是「往 Python 里叫一次」那段）。
@@ -335,7 +338,7 @@ pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
         "read" => reg.with_tool::<Read>("read"),
         "edit" => reg.with_tool::<Edit>("edit"),
         "writ" => reg.with_tool::<Writ>("writ"),
-        "exec" => reg.with_tool::<crate::tools::exec::Exec>("exec"),
+        "exec" => crate::tools::exec::register(reg, "exec"),
         _ => reg.with_tool::<Bash>("bash"),
     }
 }

@@ -28,14 +28,12 @@ pie/
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
 │   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
+│   ├── repl/         # PythonRepl、长活宿主 host.rs 与 IPython 驱动 driver.py
 │   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
 │   │   ├── core.rs   #   类型 / `Ctx` / `Registry` / `tools_from_spec`（原 `crates/core/src/tools.rs`，模块根）
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
-│   │   ├── exec/         # exec 工具（会话内持久的 Python 解释器）**连同它独占的两块**住这个目录：
-│   │   │   ├── mod.rs    #   工具本体
-│   │   │   ├── host.rs   #   长活宿主传输 + 进程生命周期（一行一 JSON、id 配对、懒重启、按进程组杀）
-│   │   │   └── driver.py #   嵌进二进制的驱动（`include_str!`）
+│   │   ├── exec.rs  #   普通 Python 工具的定义与注册
 │   │   ├── task/    #   派生 subagent（独立 `pie` 子进程）并管它（**默认不装**）
 │   │   │            #   pool（句柄/池子）/ spawn / scan（读盘）/ ops（四个动作）/ render / agents
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
@@ -239,9 +237,11 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `ToolBody::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.name` = 工具名，
   由 `Session` 分发时填）。没有 `Deref<Target = str>` 了：要文本调 `out.to_text()`（旧的
   `out.starts_with(…)` 得改成 `out.to_text().starts_with(…)`）。
-- bash 起进程必须独立进程组（`process_group(0)`）+ 取消/超时按组杀：只杀 `bash` 会让
-  孙进程变孤儿并持有管道写端，等待被卡到子孙自然退出。**原语只有一份**：
-  `cancel::kill_group(pid, sig)` + `cancel::{SIGINT, SIGKILL}`（bash / `exec::host` 都调它）。
+- 管道命令在取消或超时时需要终止进程树，否则孙进程可能一直占用输出管道。
+  Unix 使用独立进程组和 `killpg`。Windows 在恢复挂起的进程前将它加入 Job Object，
+  后台命令使用 `CREATE_NO_WINDOW`，前台交互命令继承控制台。命令正常成功后允许已脱离管道的程序继续运行。
+  Windows 上 `exec` 和子 Agent 通过命名事件接收中断。解释器在宽限期内未应答就终止 Job，
+  下次调用重新启动。Agent 的 `cancel` 只取消当前回合，`exit` 才终止 Job。
   shell 名字 → 起法只有一份：`tools::core::bash::Shell::by_name`（`bash`/`sh`/`zsh` → `-c`；`cmd` → `/C`；
   `powershell`/`pwsh` → `-NoProfile -NonInteractive -Command`）；候选表默认值在 `Bash::DEFAULT_SHELLS`
   （Unix `["bash", "sh"]`；Windows `["pwsh", "powershell", "cmd"]`），可由配置 `_shells` 覆盖
@@ -263,7 +263,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   —— `Bash::call` / shell 插件 / TUI 的 `!cmd` 共用这一份；Windows 上按「stdout 之后接 stderr」
   拼（顺序不保证，但字不丢、不卡）。
 - ~~**Python 插件 / shell 插件**~~ **已于 2026-12 退役**（`pyplugin.rs` / `shplugin.rs` / `docs/sh-plugins.md`
-  全部删除；宿主传输只剩 `exec` 用，搬进 **`crates/core/src/tools/exec/host.rs`**，默认构建包含该工具）。
+  全部删除；`exec` 和 `cu` 的宿主传输位于 **`crates/core/src/repl/host.rs`**，默认构建包含该工具）。
   替代品是两份设计稿：**bin tool**（`docs/tool-contract.md`）与 **wasm 扩展**（`docs/wasm-extension.md`）。
   下面几条是它们还在时的约定，保留作为「为什么那么设计」的脉络：
   - 事件订阅曾经走 `Registry.extensions`（`ExtensionHook`）+ `Session::attach_extensions`；动作曾经走
@@ -276,7 +276,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   缓冲区边界 bug：**一行里多字节字符超过几百字节**就误报
   `SyntaxError: Non-UTF-8 code starting with '\xe5'`（`-c` 那条路不会踩，源码是已解码的 str）。
   修法是在文件头补 `# -*- coding: utf-8 -*-`。`exec` 的驱动 12KB 里有长中文行，不补直接起不来；
-  `exec::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
+  `repl::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
 
 - **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`Ctx.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
 - **两个根：作用域根（写）+ 全局根（兜底）**（2026-12-05 定形）。`Storage { root, global }`：

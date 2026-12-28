@@ -57,6 +57,21 @@ impl SessionState {
     }
 
     #[cfg(feature = "wasm")]
+    pub(crate) fn extension_notes(&self) -> Vec<(String, String)> {
+        let slots = self.slots.lock_ok();
+        let Some(ext) = slots
+            .get(&TypeId::of::<crate::wasm::WasmExtensions>())
+            .and_then(|s| s.downcast_ref::<Arc<crate::wasm::WasmExtensions>>())
+        else {
+            return Vec::new();
+        };
+        ext.instances
+            .iter()
+            .filter_map(|e| Some((e.name.clone(), e.system_note.clone()?)))
+            .collect()
+    }
+
+    #[cfg(feature = "wasm")]
     pub(crate) fn detach_extensions(&self) {
         // StoreData 持有 Ctx.state，Session 释放时打断这个环，在槽锁外析构。
         let extensions = self

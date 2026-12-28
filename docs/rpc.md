@@ -65,7 +65,7 @@ cargo run --features web -- server 0
 | `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
 | `session/delete` | 永久删除会话目录。回合执行中、有排队任务或后代持有运行租约时返回 `busy`。删除成功后才发送 `session/deleted` 并关闭会话 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
-| `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。父会话可以未打开，派生后仍保持关闭 |
+| `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。可选 `after_message` 是 `session/history.messages` 中从 0 开始的下标，须指向无工具调用的助手文本回复。派生包含该回复，省略时继承全部可继承历史。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
 | `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`outbox`、`follow_up`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |

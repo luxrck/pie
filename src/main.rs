@@ -166,7 +166,7 @@ fn server_addr(value: &str) -> Result<SocketAddr, &'static str> {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// 启动 pie-app，后续参数原样传给桌面端（如 --tools core,exec,task）
+    /// 后台启动 pie-app，后续参数原样传给桌面端（如 --tools core,exec,task）
     #[command(alias = "desktop", disable_help_flag = true)]
     App {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -236,7 +236,18 @@ enum FilesAction {
     },
 }
 
-// Unix 直接替换进程，终端信号和退出状态都交给子程序。
+// 只分离桌面窗口。帮助、版本和无效参数仍交给 pie-app 在前台输出。
+fn opens_desktop(tools: Option<&str>, args: &[std::ffi::OsString]) -> bool {
+    match args {
+        [] => true,
+        [flag] if tools.is_none() => flag.to_str().is_some_and(|s| s.starts_with("--tools=")),
+        [flag, value] if tools.is_none() && flag == "--tools" => {
+            value.to_str().is_some_and(|s| !s.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
 fn launch_companion(
     binary: &str,
     tools: Option<&str>,
@@ -253,6 +264,33 @@ fn launch_companion(
             cmd.arg("--tools").arg(spec);
         }
         cmd.args(args);
+        if binary == "pie-app" && opens_desktop(tools, args) {
+            use std::process::Stdio;
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            pie::tools::grouped(&mut cmd); // setsid，脱离控制终端
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+                // Stdio::null 重定向了子进程的标准流，但 Windows 还会继承原管道句柄，
+                // 让捕获输出的调用方一直等不到 EOF。CLI 启动完成就退出，无须恢复。
+                for handle in [
+                    std::io::stdin().as_raw_handle(),
+                    std::io::stdout().as_raw_handle(),
+                    std::io::stderr().as_raw_handle(),
+                ] {
+                    // SAFETY: 标准流持有这些句柄。无控制台时句柄可能无效，可忽略。
+                    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                }
+                cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
+            }
+            return cmd.spawn().map(|_| 0);
+        }
+        // 前台命令在 Unix 上直接替换进程，终端信号和退出状态交给子程序。
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -480,6 +518,7 @@ fn build_registry(config: &config::Config, cli: &Cli) -> Registry {
     let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
     // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
     let spec = effective_spec(cli.tools.as_deref(), config);
+    let registry = pie_cu::tool::for_spec(registry, spec.as_deref());
     // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
     // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
     if cli.tools.is_none()
@@ -690,6 +729,13 @@ async fn run(cli: Cli) -> i32 {
                 return 1;
             }
         };
+        #[cfg(windows)]
+        if std::env::var_os("PIE_TASK_PARENT").is_some()
+            && let Err(e) = pie::cancel::listen_for_interrupt(session.cancel_handle())
+        {
+            eprintln!("无法监听子任务取消事件：{e}");
+            return 1;
+        }
         // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
         // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
         let Some(_lease) = session.announce_running() else {
@@ -1498,6 +1544,20 @@ mod tests {
         assert_eq!(config.compaction.unwrap().soft_ratio, 0.71);
         assert!(Cli::try_parse_from(["pie", "--compaction", "--no-compaction"]).is_err());
         assert!(Cli::try_parse_from(["pie", "--memory", "--no-memory"]).is_err());
+    }
+
+    #[test]
+    fn desktop_tool_is_only_enabled_when_selected() {
+        let config = config::Config::default();
+        assert_eq!(
+            build_registry(&config, &cli(&["--tools", "cu"])).names(),
+            vec!["cu"]
+        );
+        assert!(
+            build_registry(&config, &cli(&["--tools", "core"]))
+                .get("cu")
+                .is_none()
+        );
     }
 
     /// 工具清单的优先级：`--tools` > 配置 `[tools] spec` > 默认集（都不给）；

@@ -24,6 +24,36 @@ __all__ = ["SessionProxy", "Tool", "tool"]
 
 
 _Result = Union[str, dict[str, Any]]
+_SystemNote = Union[str, Callable[[dict[str, str]], Union[str, None]]]
+
+
+def _validate_system_note(note: Any) -> None:
+    if isinstance(note, str):
+        return
+    if not callable(note) or any(
+        inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f)
+        for f in (note, getattr(note, "__call__", None))
+    ):
+        raise TypeError("system_note must be a string or a synchronous callback")
+    try:
+        sig = inspect.signature(note)
+    except (TypeError, ValueError):
+        return
+    try:
+        sig.bind({})
+    except TypeError as exc:
+        raise TypeError("system_note must accept a context argument") from exc
+
+
+def _render_system_note(note: Callable[..., Any], ctx: dict[str, str]) -> str | None:
+    value = note(ctx)
+    if value is not None and not isinstance(value, str):
+        if inspect.iscoroutine(value):
+            value.close()
+        raise TypeError("system_note must return str or None")
+    return value
+
+
 _Handler = Callable[..., Union[_Result, Awaitable[_Result]]]
 
 
@@ -140,6 +170,7 @@ class Tool:
     #: 返回 `str`（原样当工具输出）或 `dict`（`{"body", "header", "state"}` —— 结构化结果，
     #: 头区由宿主渲染）。见 `docs/extension.md`「工具返回值」。
     handler: _Handler
+    system_note: _SystemNote | None = None
 
     def definition(self) -> dict[str, Any]:
         """OpenAI 线上形状的工具定义（与 `Registry.tool_specs()` 里那条同形）。"""
@@ -187,6 +218,8 @@ def tool(
     name: str | None = None,
     description: str | None = None,
     parameters: dict[str, dict[str, Any]] | None = None,
+    *,
+    system_note: _SystemNote | None = None,
 ) -> Callable[[_Handler], Tool]: ...
 
 
@@ -194,6 +227,8 @@ def tool(
     name: str | _Handler | None = None,
     description: str | None = None,
     parameters: dict[str, dict[str, Any]] | None = None,
+    *,
+    system_note: _SystemNote | None = None,
 ):
     """把普通函数变成 [`Tool`][pie.Tool]：类型注解自动生成参数 schema。
 
@@ -255,6 +290,7 @@ def tool(
             description=desc,
             parameters={"type": "object", "properties": props, "required": required},
             handler=fn,
+            system_note=system_note,
         )
 
     return decorate(direct) if direct is not None else decorate
