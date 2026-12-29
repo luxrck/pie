@@ -1687,7 +1687,7 @@ mod tests {
 
         let session = open_session(&config, true, None, llm, tools).expect("`-r` 没有历史不算失败");
         assert_eq!(
-            session.messages.len(),
+            session.context().messages().len(),
             1,
             "新会话只有那条 system，没有任何对话"
         );

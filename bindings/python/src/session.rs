@@ -233,7 +233,7 @@ impl PySession {
     #[getter]
     fn messages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.messages)
+        crate::to_py(py, &guard.context().messages())
     }
 
     /// 完整转录：把压缩指针（工具级落盘全文、轮次级/会话级摘要）展开成原始消息。
@@ -346,14 +346,19 @@ impl PySession {
     #[getter]
     fn api_messages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        let values: Vec<Value> = guard.messages.iter().map(|m| m.to_api()).collect();
+        let values: Vec<Value> = guard
+            .context()
+            .messages()
+            .iter()
+            .map(|m| m.to_api())
+            .collect();
         crate::json_to_py(py, &Value::Array(values))
     }
 
     /// 压缩历史（从 V4 压缩记录和工具输出指针还原，dict 列表）。
     fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.compaction.events)
+        crate::to_py(py, &guard.context().compaction().events)
     }
 
     // ------------------------------------------------------------ 写

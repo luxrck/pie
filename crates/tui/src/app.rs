@@ -4160,7 +4160,7 @@ mod tests {
         // 提示词**不该**因为 `/cd` 重拼：先拍一份 system prompt 原文
         let prompt_before = {
             let session = app.session.try_lock().unwrap();
-            session.messages[0].content_text()
+            session.context().messages()[0].content_text()
         };
         app.input.set_text(&format!("/cd {}", target.display()));
         app.submit();
@@ -4178,14 +4178,14 @@ mod tests {
                 "会话那份的数据根同样不动"
             );
             assert_eq!(
-                session.messages.len(),
+                session.context().messages().len(),
                 1,
                 "历史里不该多出消息（只剩 system prompt）"
             );
-            assert_eq!(session.messages[0].role, "system");
+            assert_eq!(session.context().messages()[0].role, "system");
             // cwd 换了，但**提示词一字未动**（“/cd 只换干活的地方”，要新的一套就重开）
             assert_eq!(
-                session.messages[0].content_text(),
+                session.context().messages()[0].content_text(),
                 prompt_before,
                 "`/cd` 不该重拼 system prompt"
             );
@@ -5069,14 +5069,13 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let mut session = Session::staging(&config, llm, tools);
-        session
-            .messages
-            .push(pie_core::llm::Message::user("上次的问题"));
-        session.messages.push(pie_core::llm::Message {
-            role: "assistant".into(),
-            content: Some(pie_core::llm::Content::Text("上次的回答".into())),
-            ..Default::default()
-        });
+        session.fork_delta(
+            &[
+                pie_core::llm::Message::user("上次的问题"),
+                pie_core::llm::Message::assistant("上次的回答"),
+            ],
+            None,
+        );
         let mut app = App::new(session, None, None).0;
         assert!(
             app.transcript
@@ -5101,27 +5100,22 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let mut session = Session::staging(&config, llm, tools);
-        session
-            .messages
-            .push(pie_core::llm::Message::user("第一句"));
-        session
-            .messages
-            .push(pie_core::llm::Message::assistant("答"));
-        // 注入的图片（`synthetic`）与扩展的 `hidden` 消息都不是用户敲的 → 不进历史
-        session.messages.push(pie_core::llm::Message {
-            role: "user".into(),
-            synthetic: true,
-            ..Default::default()
-        });
-        session.messages.push(pie_core::llm::Message {
-            role: "user".into(),
-            hidden: true,
-            content: Some(pie_core::llm::Content::Text("扩展注入".into())),
-            ..Default::default()
-        });
-        session
-            .messages
-            .push(pie_core::llm::Message::user("第二句"));
+        session.fork_delta(
+            &[
+                pie_core::llm::Message::user("第一句"),
+                pie_core::llm::Message::assistant("答"),
+                pie_core::llm::Message {
+                    synthetic: true,
+                    ..pie_core::llm::Message::user("图片")
+                },
+                pie_core::llm::Message {
+                    hidden: true,
+                    ..pie_core::llm::Message::user("扩展注入")
+                },
+                pie_core::llm::Message::user("第二句"),
+            ],
+            None,
+        );
         let mut app = App::new(session, None, None).0;
 
         assert!(app.input.has_history(), "回填后要能翻历史");
@@ -8197,8 +8191,12 @@ mod tests {
         );
         {
             let guard = app.session.try_lock().expect("空闲");
-            assert_eq!(guard.compaction.windows.len(), 1, "会话手上多了一个窗口块");
-            assert_eq!(guard.messages.len(), 2, "system + 窗口摘要");
+            assert_eq!(
+                guard.context().compaction().windows.len(),
+                1,
+                "会话手上多了一个窗口块"
+            );
+            assert_eq!(guard.context().messages().len(), 2, "system + 窗口摘要");
         }
     }
 
@@ -8350,7 +8348,12 @@ mod tests {
         // 重试也失败了：但历史里提问仍只有一条、报错也仍只一条（旧的先被清掉）
         {
             let guard = app.session.try_lock().expect("回合已结束");
-            let roles: Vec<&str> = guard.messages.iter().map(|m| m.role.as_str()).collect();
+            let roles: Vec<&str> = guard
+                .context()
+                .messages()
+                .iter()
+                .map(|m| m.role.as_str())
+                .collect();
             assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
             assert_eq!(guard.turn_count, 1, "重试不是新的一问");
         }
@@ -8408,7 +8411,12 @@ mod tests {
         pump_until_turn_done(&mut app, &mut rx).await;
         {
             let guard = app.session.try_lock().expect("回合已结束");
-            let users = guard.messages.iter().filter(|m| m.role == "user").count();
+            let users = guard
+                .context()
+                .messages()
+                .iter()
+                .filter(|m| m.role == "user")
+                .count();
             assert_eq!(users, 1, "仍然只有原来那一句提问（失败收尾也不算提问）");
         }
     }
@@ -8490,7 +8498,7 @@ mod tests {
         assert!(!app.busy);
         let guard = app.session.try_lock().expect("没人握着锁");
         assert!(
-            !guard.messages.iter().any(|m| m.role == "user"),
+            !guard.context().messages().iter().any(|m| m.role == "user"),
             "!cmd 不进会话上下文"
         );
     }

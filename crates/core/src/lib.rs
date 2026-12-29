@@ -10,7 +10,7 @@
 //!   - [`cli`] —— 会话/图片文件的列表与维护（`pie sessions` / `files list|gc` 的数据源；绑定在用）
 //!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
 //!   - [`session`] —— 会话 JSONL + resume + **回合循环**（`Session::aturn`，原 loop.rs 已并入）
-//!   - [`context`] —— 三级压缩 + 落盘指针 + gc（绑定在用 `CompactMode`）
+//!   - [`context`] —— 模型上下文、三级压缩与落盘指针（绑定在用 `CompactMode`）
 //!   - [`event`] —— 域事件订阅、公开通知与单轮输出帧。
 //!   - [`ctx`] —— 工具和扩展共用的会话快照与状态。
 //!   - `header` —— **内部**：工具结果的头区（`header! { … }` 块 + 空行 + 正文）
@@ -79,6 +79,7 @@ pub(crate) mod wasm;
 // （**扇出/批处理不在核心库**：每个样本拿一个句柄（`fork` / `ephemeral`），并发/续跑/进度
 // 都由调用方用 tokio / asyncio 自己写。）
 pub use attach::Attach;
+pub use context::Context;
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };

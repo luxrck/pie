@@ -77,7 +77,8 @@ subscription = session.on("step/started", observe)
 
 示例中的两个函数由应用提供。每个逻辑步骤从空的 `messages` 开始，Rust 回调操作 `event.messages`。
 宿主在这一批工具结果全部回填后、下一次模型请求前派发该事件。并发工具共用一个批次。
-同一步的重试沿用这份输入。临时消息不进入 `session.messages`、JSONL、历史压缩或 RPC 通知。
+同一步的重试沿用这份输入。临时消息不进入会话上下文、JSONL、历史压缩或 RPC 通知。
+Python 用 `session.messages` 读取当前上下文里的消息，Rust 用 `session.context().messages()`。
 若工具自己把截图放进普通工具结果，它仍会保存在历史中。要只保留最新帧，工具应只返回动作结果，
 观察数据从这里附加。
 

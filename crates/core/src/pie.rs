@@ -832,7 +832,7 @@ impl Pie {
             .map(|s| s.path.join("children").join(sanitize_key(key)));
         let parent_sys = session
             .as_ref()
-            .and_then(|s| s.messages.first().map(Message::content_text));
+            .and_then(|s| s.context().messages().first().map(Message::content_text));
         let mut seed = Vec::new();
         let mut fork = None;
         if forked && let Some(s) = session {
@@ -912,7 +912,8 @@ impl Pie {
         if plan.forked
             && let Some(parent_sys) = &plan.parent_sys
             && session
-                .messages
+                .context()
+                .messages()
                 .first()
                 .map(|m| m.content_text())
                 .is_some_and(|child_sys| &child_sys != parent_sys)
@@ -2385,8 +2386,8 @@ mod tests {
             Some(&pie.inner.config.storage.session_dir("sdk-demo")),
         );
         assert!(session.path.ends_with("sdk-demo"), "{:?}", session.path);
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].role, "system");
+        assert_eq!(session.context().messages().len(), 1);
+        assert_eq!(session.context().messages()[0].role, "system");
 
         // agent = 一条独立会话的 Pie：**惰性**（第一次 chat 才建会话）
         let agent = pie.detached().max_steps(3);
@@ -2864,7 +2865,7 @@ mod tests {
             assert!(matches!(pie.chat("hi").run().await, Err(Error::Busy)));
         } // ← 租约在这里 drop
         assert!(
-            pie.with_session(|s| s.messages.len()).is_some(),
+            pie.with_session(|s| s.context().messages().len()).is_some(),
             "drop 之后会话必须放回槽里（不能永久卡在 Busy）"
         );
     }
@@ -4026,7 +4027,7 @@ mod tests {
         let plain = pie.build_session(&pie.inner.config, None);
         assert_ne!(
             a.history()[0].content_text(),
-            plain.messages[0].content_text()
+            plain.context().messages()[0].content_text()
         );
         assert!(pie.history().is_empty(), "父不该被 fork 影响");
     }
