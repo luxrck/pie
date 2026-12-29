@@ -1,5 +1,13 @@
 //! macOS Accessibility, Quartz and ScreenCaptureKit APIs.
 use super::*;
+mod apps;
+mod background;
+mod capture;
+pub(super) mod cursor;
+pub use apps::{application, launch_app, open};
+use background::{background_web_editor, insert_text, route_pointer};
+pub(crate) use capture::Capture;
+pub use capture::capture;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, CFTypeID, CFTypeRef, TCFType},
@@ -17,6 +25,7 @@ use core_graphics::{
     geometry::{CGPoint, CGRect, CGSize},
     window::*,
 };
+use objc2_app_kit::NSRunningApplication;
 use std::ffi::c_void;
 
 // AX references are CF objects. Create/Copy transfer one retain; Get values are borrowed.
@@ -27,6 +36,8 @@ unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
+    -> i32;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, name: CFStringRef, out: *mut CFTypeRef) -> i32;
@@ -41,27 +52,6 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(el: CFTypeRef, name: CFStringRef) -> i32;
     fn AXValueGetTypeID() -> CFTypeID;
     fn AXValueGetValue(val: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
-}
-
-fn open_command(target: OpenTarget<'_>) -> std::process::Command {
-    let mut cmd = std::process::Command::new("/usr/bin/open");
-    match target {
-        OpenTarget::App(name) => cmd.arg("-a").arg(name),
-        OpenTarget::Path(path) => cmd.arg("--").arg(path),
-    };
-    cmd
-}
-
-pub fn launch_app(name: &str) -> Result<()> {
-    let status = std::process::Command::new("/usr/bin/open")
-        .args(["-g", "-a", name])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("open_failed".into())
-    }
 }
 
 pub fn display(anchor: Option<Rect>) -> Result<Window> {
@@ -80,17 +70,6 @@ pub fn display(anchor: Option<Rect>) -> Result<Window> {
     }
     let b = screen.bounds();
     Ok(display_window(screen.id as usize, rect(b.origin, b.size)))
-}
-
-pub fn open(target: OpenTarget<'_>) -> Result<()> {
-    let output = open_command(target).output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "open_failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(())
 }
 
 pub fn status() -> Status {
@@ -190,144 +169,6 @@ fn window_number(w: &Window) -> Result<u32> {
         .ok_or_else(|| "invalid_window".into())
 }
 
-use block2::RcBlock;
-use objc2::{AnyThread, rc::Retained};
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication};
-use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSDictionary, NSError};
-use objc2_screen_capture_kit::{
-    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
-};
-
-#[path = "stream.rs"]
-mod stream;
-pub(crate) use stream::Capture;
-
-// SAFETY: SCContentFilter is immutable after creation here. Transfer one
-// retained reference from ScreenCaptureKit's callback to the calling thread.
-struct Selected(Retained<SCContentFilter>);
-unsafe impl Send for Selected {}
-
-fn configuration(
-    w: &Window,
-    (width, height): (i32, i32),
-) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>)> {
-    if !objc2::available!(macos = 14.0) {
-        return Err("capture_unsupported".into());
-    }
-    if !unsafe { CGPreflightScreenCaptureAccess() } {
-        return Err("screen_capture_permission_required".into());
-    }
-    let id = window_number(w)?;
-    let is_display = w.id.starts_with("display:");
-    let pid = w.pid;
-    let (tx, rx) = std::sync::mpsc::channel();
-    // SAFETY: ScreenCaptureKit supplies borrowed callback arguments. Check
-    // nullability and consume them synchronously. The API copies the block.
-    unsafe {
-        let content = RcBlock::new(move |list: *mut SCShareableContent, error: *mut NSError| {
-            let Some(list) = list.as_ref() else {
-                let _ = tx.send(Err(format!(
-                    "shareable_content_failed: {:?}",
-                    error.as_ref().map(|e| e.code())
-                )));
-                return;
-            };
-            if is_display {
-                let displays = list.displays();
-                let result = (0..displays.count())
-                    .map(|i| displays.objectAtIndex(i))
-                    .find(|d| d.displayID() == id)
-                    .map(|d| {
-                        Selected(SCContentFilter::initWithDisplay_excludingWindows(
-                            SCContentFilter::alloc(),
-                            &d,
-                            &objc2_foundation::NSArray::<SCWindow>::from_slice(&[]),
-                        ))
-                    })
-                    .ok_or_else(|| "display_changed".to_string());
-                let _ = tx.send(result);
-                return;
-            }
-            let windows = list.windows();
-            let Some(window) = (0..windows.count())
-                .map(|i| windows.objectAtIndex(i))
-                .find(|v| {
-                    v.windowID() == id
-                        && v.owningApplication()
-                            .is_some_and(|a| a.processID() as u32 == pid)
-                })
-            else {
-                let _ = tx.send(Err("window_not_capturable".into()));
-                return;
-            };
-            let _ = tx.send(Ok(Selected(
-                SCContentFilter::initWithDesktopIndependentWindow(
-                    SCContentFilter::alloc(),
-                    &window,
-                ),
-            )));
-        });
-        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &content,
-        );
-        let window = rx
-            .recv_timeout(std::time::Duration::from_secs(8))
-            .map_err(|_| "capture_timeout")??;
-        let filter = window.0;
-        let config = SCStreamConfiguration::new();
-        config.setWidth(width as usize);
-        config.setHeight(height as usize);
-        config.setScalesToFit(true);
-        config.setIgnoreShadowsSingleWindow(true);
-        config.setShowsCursor(false);
-        if objc2::available!(macos = 14.2) {
-            config.setIncludeChildWindows(false)
-        }
-        Ok((filter, config))
-    }
-}
-
-fn encode_png(img: &CGImage, (width, height): (i32, i32)) -> Result<Vec<u8>> {
-    if CGImage::width(Some(img)) != width as usize || CGImage::height(Some(img)) != height as usize
-    {
-        return Err("capture_size_changed".into());
-    }
-    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), img);
-    // SAFETY: The empty properties dictionary has no keys of an invalid type.
-    unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-    }
-    .map(|v| v.to_vec())
-    .ok_or_else(|| "png_encoding_failed".into())
-}
-
-pub fn capture(w: &Window, pixels: (i32, i32)) -> Result<Vec<u8>> {
-    let (filter, config) = configuration(w, pixels)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    // SAFETY: The framework copies the block. Consume the borrowed image in
-    // the callback and send owned bytes, even if the caller already timed out.
-    unsafe {
-        let image = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-            let result = match image.as_ref() {
-                None => Err(format!(
-                    "capture_failed: {:?}",
-                    error.as_ref().map(|e| e.code())
-                )),
-                Some(img) => encode_png(img, pixels),
-            };
-            let _ = tx.send(result);
-        });
-        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            &filter,
-            &config,
-            Some(&image),
-        );
-    }
-    rx.recv_timeout(std::time::Duration::from_secs(8))
-        .map_err(|_| "capture_timeout")?
-}
-
 pub struct Desktop {
     background: bool,
 }
@@ -355,7 +196,7 @@ impl Element {
     fn checked(v: CFType) -> Option<Self> {
         (v.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(Self(v))
     }
-    fn copy(&self, key: &str) -> Result<Option<CFType>> {
+    fn copy_raw(&self, key: &str) -> std::result::Result<CFType, i32> {
         let mut out = std::ptr::null();
         let code = unsafe {
             AXUIElementCopyAttributeValue(
@@ -364,14 +205,18 @@ impl Element {
                 &mut out,
             )
         };
-        // Unsupported attribute and no value are ordinary on leaf nodes.
-        if matches!(code, -25205 | -25212) {
-            return Ok(None);
-        }
         if code != 0 || out.is_null() {
-            return Err(format!("ax_read_failed: {key} ({code})"));
+            return Err(code);
         }
-        Ok(Some(unsafe { CFType::wrap_under_create_rule(out) }))
+        Ok(unsafe { CFType::wrap_under_create_rule(out) })
+    }
+    fn copy(&self, key: &str) -> Result<Option<CFType>> {
+        match self.copy_raw(key) {
+            Ok(value) => Ok(Some(value)),
+            // Unsupported attribute and no value are ordinary on leaf nodes.
+            Err(-25205 | -25212) => Ok(None),
+            Err(code) => Err(format!("ax_read_failed: {key} ({code})")),
+        }
     }
     fn attr(&self, key: &str) -> Option<CFType> {
         self.copy(key).ok().flatten()
@@ -567,6 +412,156 @@ fn locate(w: &Window, foreground: bool) -> Result<Target> {
     })
 }
 
+// AXIdentifier is optional and often shared by siblings. Keep only recently
+// focused handles and compare by CFEqual, including across sampler threads.
+struct FocusKeys {
+    entries: std::collections::VecDeque<(u64, CFType)>,
+    next: u64,
+}
+// SAFETY: the entries are retained immutable AXUIElement references, never
+// AppKit views. All comparisons and retain/release operations are serialized.
+unsafe impl Send for FocusKeys {}
+
+fn focus_key(el: &Element) -> String {
+    static KEYS: std::sync::Mutex<FocusKeys> = std::sync::Mutex::new(FocusKeys {
+        entries: std::collections::VecDeque::new(),
+        next: 0,
+    });
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, _)) = keys.entries.iter().find(|(_, other)| el.0 == *other) {
+        return format!("ax:{id}");
+    }
+    if keys.entries.len() >= 64 {
+        keys.entries.pop_front();
+    }
+    keys.next += 1;
+    let id = keys.next;
+    keys.entries.push_back((id, el.0.clone()));
+    format!("ax:{id}")
+}
+
+fn live_target(w: &Window) -> Result<Window> {
+    let current = resolve(&w.id)?;
+    if w.process_start.is_none() || !w.same_target(&current) {
+        return Err("window_changed".into());
+    }
+    Ok(current)
+}
+
+// Fast path only for an unambiguous native control. Sheets, inline editors
+// and WebKit need the normal tree comparison, including the clicked region.
+fn direct_focus(w: &Window) -> Result<Option<Element>> {
+    live_target(w)?;
+    let app = Element::app(w.pid)?;
+    let Some(focused) = app.copy("AXFocusedUIElement")?.and_then(Element::checked) else {
+        return Ok(None);
+    };
+    let target = locate(w, false)?;
+    if !target.focused
+        || target.overlay.is_some()
+        || focused.attr("AXWindow").as_ref() != Some(&target.root.0)
+    {
+        return Ok(None);
+    }
+    let role = focused.text("AXRole").ok_or("focus_unavailable")?;
+    if role == "AXSecureTextField" || focused.subrole()?.as_deref() == Some("AXSecureTextField") {
+        return Err("protected_node".into());
+    }
+    if focused.flag("AXEnabled") == Some(false) {
+        return Err("disabled_node".into());
+    }
+    if !matches!(
+        role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+    ) || focused.in_web_area()
+        || focused.flag("AXFocused") != Some(true)
+    {
+        return Ok(None);
+    }
+    Ok(Some(focused))
+}
+
+pub fn input_focus(w: &Window) -> Result<Option<String>> {
+    Ok(direct_focus(w)?.as_ref().map(focus_key))
+}
+
+pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
+    let Some(field) = direct_focus(w)? else {
+        return Ok(None);
+    };
+    let app = Element::app(w.pid)?;
+    let mut raw = std::ptr::null();
+    // SAFETY: a successful AX hit test gives us a retained element.
+    let code = unsafe {
+        AXUIElementCopyElementAtPosition(app.0.as_CFTypeRef(), x as f32, y as f32, &mut raw)
+    };
+    if code != 0 || raw.is_null() {
+        return Ok(None);
+    }
+    let hit = Element(unsafe { CFType::wrap_under_create_rule(raw) });
+    if hit.0 == field.0 && field.bounds().is_some_and(|r| r.contains(x, y)) {
+        return Ok(Some(true));
+    }
+    if matches!(
+        hit.text("AXRole").as_deref(),
+        Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXSecureTextField" | "AXWebArea")
+    ) {
+        return Ok(Some(false));
+    }
+    Ok(None)
+}
+
+pub fn activate_window(w: &Window) -> Result<()> {
+    // A newly launched window can still be animating. Activation binds
+    // identity only. All subsequent mapped input checks exact geometry.
+    let current = resolve(&w.id)?;
+    if w.process_start.is_none()
+        || current.pid != w.pid
+        || current.process_start != w.process_start
+        || current.app != w.app
+    {
+        return Err("window_changed".into());
+    }
+    let w = current;
+    let target = locate(&w, false)?;
+    let app = Element::app(w.pid)?;
+    if app.flag("AXFrontmost") != Some(true) {
+        app.set("AXFrontmost", CFBoolean::true_value().as_CFTypeRef());
+    }
+    if !target.focused || windows()?.iter().find(|v| v.pid == w.pid) != Some(&w) {
+        target
+            .root
+            .set("AXMain", CFBoolean::true_value().as_CFTypeRef());
+        // SAFETY: the AX window and action string stay alive through the call.
+        unsafe {
+            AXUIElementPerformAction(
+                target.root.0.as_CFTypeRef(),
+                CFString::new("AXRaise").as_concrete_TypeRef(),
+            );
+        }
+    }
+    for _ in 0..30 {
+        if let Some(live) = windows()?.into_iter().find(|v| v.pid == w.pid)
+            && live.id == w.id
+            && live.process_start == w.process_start
+            && locate(&live, true).is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    Err("foreground_activation_denied".into())
+}
+
+pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
+    if matches!(action, Action::Open { .. } | Action::Wait { .. }) || action.target().is_some() {
+        return Err("window_action_required".into());
+    }
+    action.validate(Some(&w.id))?;
+    let live = live_target(w)?;
+    execute(&Desktop::connect()?, &live, action)
+}
+
 impl Backend for Desktop {
     type Element = Element;
     fn connect() -> Result<Self> {
@@ -616,6 +611,9 @@ impl Backend for Desktop {
             focused: focused.and_then(flag),
             ..Default::default()
         };
+        if n.focused == Some(true) && !protected {
+            n.focus_key = Some(focus_key(el));
+        }
         if !protected {
             let [id, title, description, placeholder, value] = el.attributes([
                 "AXIdentifier",
@@ -697,13 +695,14 @@ impl Backend for Desktop {
         }
         let target = self.background.then_some(w);
         let events = plan_for(a, target)?;
-        if !self.background {
-            let front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
-            if front.map(|app| app.processIdentifier()) != Some(w.pid as i32)
-                || windows()?.iter().find(|v| v.pid == w.pid) != Some(w)
-            {
-                return Err("not_foreground".into());
-            }
+        if !self.background
+            && (Element::app(w.pid)?.flag("AXFrontmost") != Some(true)
+                || !windows()?
+                    .iter()
+                    .find(|v| v.pid == w.pid)
+                    .is_some_and(|v| w.same_target(v)))
+        {
+            return Err("not_foreground".into());
         }
         if matches!(a, Action::Key { .. } | Action::Type { .. }) {
             checked_focus(w, self.background)?;
@@ -754,10 +753,12 @@ impl Backend for Desktop {
 // an arbitrary window in that process owns its keyboard focus.
 fn checked_focus(w: &Window, background: bool) -> Result<Element> {
     let app = Element::app(w.pid)?;
-    let focused = app
-        .attr("AXFocusedUIElement")
-        .and_then(Element::checked)
-        .ok_or("focus_unavailable")?;
+    let focused = match app.copy_raw("AXFocusedUIElement") {
+        Ok(value) => Element::checked(value).ok_or("focus_unavailable")?,
+        // Only kAXErrorNoValue permits an independent lookup, never a timeout.
+        Err(-25212) if background => background_web_editor(&app, w)?,
+        Err(_) => return Err("focus_unavailable".into()),
+    };
     if focused.subrole()?.as_deref() == Some("AXSecureTextField")
         || focused.text("AXRole").ok_or("focus_unavailable")? == "AXSecureTextField"
     {
@@ -778,62 +779,6 @@ fn checked_focus(w: &Window, background: bool) -> Result<Element> {
         return Err("focus_window_mismatch".into());
     }
     Ok(focused)
-}
-
-// Insert at the caret or replace the selection. Never overwrite AXValue or
-// replay keystrokes when an AX write might already have taken effect.
-fn insert_text(w: &Window, text: &str) -> Result<bool> {
-    let field = checked_focus(w, true)?;
-    let role = field.text("AXRole");
-    if !matches!(
-        role.as_deref(),
-        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
-    ) || field.flag("AXEnabled") == Some(false)
-    {
-        return Ok(false);
-    }
-    // WebKit contenteditable can report AXSelectedText as settable and
-    // acknowledge the write without changing the document. Choose keyboard
-    // input before attempting a write, never after an ambiguous receipt.
-    if role.as_deref() == Some("AXTextArea") && field.in_web_area() {
-        return Ok(false);
-    }
-    let mut writable = 0;
-    let name = CFString::new("AXSelectedText");
-    let code = unsafe {
-        AXUIElementIsAttributeSettable(
-            field.0.as_CFTypeRef(),
-            name.as_concrete_TypeRef(),
-            &mut writable,
-        )
-    };
-    if code != 0 || writable == 0 {
-        return Ok(false);
-    }
-    let read = || field.attr("AXValue").and_then(string);
-    let Some(before) = read() else {
-        return Ok(false);
-    };
-    if checked_focus(w, true)?.0 != field.0 {
-        return Err("focus_window_mismatch".into());
-    }
-    match field.set("AXSelectedText", CFString::new(text).as_CFTypeRef()) {
-        0 => (),
-        -25205 | -25206 | -25208 => return Ok(false),
-        code => return Err(format!("ax_insert_failed: {code}")),
-    }
-    for attempt in 0..=20 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if let Some(after) = read()
-            && after != before
-            && after.contains(text)
-        {
-            return Ok(true);
-        }
-    }
-    Err("ax_insert_unconfirmed: inspect the field before retrying".into())
 }
 
 // Include floating panels and higher layers in the hit test. A conservative
@@ -1005,40 +950,6 @@ fn modifier_key(m: Modifier) -> Result<(u16, Flags)> {
     })
 }
 
-// CGEventPostToPid skips WindowServer hit testing. Fields 91/92 alone
-// don't deliver AppKit clicks. Field 51 and CGEventSetWindowLocation are
-// undocumented. Resolve dynamically and fail closed before posting any event.
-fn route_pointer(event: &CGEvent, w: &Window) -> Result<()> {
-    use foreign_types::ForeignType;
-    const WINDOW_NUMBER: u32 = 51;
-    let id = i64::from(window_number(w)?);
-    let p = event.location();
-    let local = CGPoint::new(p.x - f64::from(w.bounds.x), p.y - f64::from(w.bounds.y));
-    type SetLocation = unsafe extern "C" fn(*mut c_void, CGPoint);
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr()) };
-    if symbol.is_null() {
-        return Err("background_pointer_unsupported".into());
-    }
-    // SAFETY: CoreGraphics takes a live CGEventRef and a CGPoint by value.
-    unsafe {
-        let set_location = std::mem::transmute::<*mut c_void, SetLocation>(symbol);
-        set_location(event.as_ptr().cast(), local);
-    }
-    event.set_integer_value_field(WINDOW_NUMBER, id);
-    // Quartz ignores the two mouse-only fields on scroll wheel events.
-    if !matches!(event.get_type(), CGEventType::ScrollWheel) {
-        event.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, id);
-        event.set_integer_value_field(
-            EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
-            id,
-        );
-    }
-    if event.get_integer_value_field(WINDOW_NUMBER) != id {
-        return Err("background_pointer_unsupported".into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 fn plan(a: &Action) -> Result<Vec<CGEvent>> {
     plan_for(a, None)
@@ -1178,6 +1089,34 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{apps::open_command, background::unique_focused_editor};
+    #[test]
+    fn background_editor_requires_one_enabled_unprotected_focus() {
+        let mut nodes = vec![Node {
+            id: "body".into(),
+            role: "AXTextArea".into(),
+            enabled: Some(true),
+            focused: Some(true),
+            ..Default::default()
+        }];
+        assert_eq!(unique_focused_editor(&nodes), Some("body"));
+        nodes[0].protected = true;
+        assert_eq!(unique_focused_editor(&nodes), None);
+        nodes[0].protected = false;
+        nodes[0].enabled = None;
+        assert_eq!(unique_focused_editor(&nodes), None);
+        nodes[0].enabled = Some(true);
+        nodes.push(Node {
+            role: "AXTextField".into(),
+            enabled: Some(true),
+            focused: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(unique_focused_editor(&nodes), None);
+        nodes[0].focused = Some(false);
+        assert_eq!(unique_focused_editor(&nodes), None);
+    }
+
     #[test]
     fn only_transient_node_errors_allow_partial_scan() {
         for err in [

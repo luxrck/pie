@@ -18,10 +18,20 @@ def _ref(window):
     return _Window(window["pid"], window["id"], window["app"], window["title"], window.get("process_start"))
 
 
+def _app_name(name):
+    name = name.strip().casefold().removesuffix(".app").removesuffix(".exe")
+    return {"访达": "finder", "訪達": "finder", "文本编辑": "textedit",
+            "邮件": "mail", "郵件": "mail",
+            "计算器": "calculator", "計算機": "calculator", "备忘录": "notes",
+            "预览": "preview", "预覽": "preview"}.get(name, name)
+
+
 async def _find_or_launch(name, find, launch):
     # A Windows starter may show a temporary window before handing off.
     # See Freefall's clients/windows/src/launch.rs, find_or_open.
-    info = _native.application(name)
+    # Older bindings may only support enumeration by process name.
+    resolve = getattr(_native, "application", None)
+    info = resolve(name) if resolve else None
     window = find(info)
     if window:
         return window
@@ -30,7 +40,7 @@ async def _find_or_launch(name, find, launch):
     previous = None
     while _now() < deadline:
         await _aio.sleep(.2)
-        window = find(_native.application(name))
+        window = find(resolve(name) if resolve else None)
         identity = (window.id, window.process_start) if window else None
         if window and (info is None or identity == previous):
             return window
@@ -144,10 +154,10 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
     fingerprint = (window["title"], rows, image_hash)
     # Keep desktop-space geometry even for editors omitted from the model's
     # compact table. Do not retain their text or send it to the overlay.
-    regions = tuple((n["bounds"], n["role"]) for n in nodes
-                    if n.get("bounds") and n["role"] in (
-                        "UIATextField", "UIATextArea", "UIASearchField", "UIALink",
-                        "UIAButton", "UIAProgressBar") and n.get("enabled") is not False)
+    regions = tuple((n["bounds"], role) for n in nodes
+                    if n.get("bounds") and n.get("enabled") is not False
+                    and (role := n["role"].removeprefix("UIA").removeprefix("AX")) in
+                    (*_EDITABLE, "Link", "Button", "ProgressBar", "ProgressIndicator"))
     return _Frame(started, window["title"], rows, truncated, image, fingerprint,
                   busy, sheet, focus, editor, protected, w.app in ("Finder", "访达", "訪達"),
                   uia=bool(nodes and nodes[0]["role"].startswith("UIA")), window=window,
@@ -302,7 +312,7 @@ class _Computer(_Controls):
 
         def find(info):
             rows = info["windows"] if info is not None else [
-                v for v in _native.windows() if v["app"].casefold() == name.casefold()]
+                v for v in _native.windows() if _app_name(v["app"]) == _app_name(name)]
             if len(rows) > 1:
                 raise ValueError("匹配到多个窗口，请通过窗口列表选择具体窗口")
             return _ref(rows[0]) if rows else None

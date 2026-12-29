@@ -21,6 +21,10 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         step = len(self.server.requests)
+        if step == 1 and self.server.correction:
+            import time
+            os.write(self.server.writer, self.server.correction.encode() + b"\n")
+            time.sleep(.2)
         if step <= len(self.server.cells):
             if self.server.stale:
                 (self.server.home / "changed").touch()
@@ -41,7 +45,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Terminal(unittest.TestCase):
-    def invoke(self, *args, stale=False, closed=False, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
+    def invoke(self, *args, stale=False, closed=False, correction=None, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
         if not fault.startswith("desktop") and "--window" not in args:
             args = ("--window", "42", *args)
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as server:
@@ -56,13 +60,17 @@ class Terminal(unittest.TestCase):
             (home / "custom.toml").write_text((home / "config.toml").read_text().replace(
                 'model = "test"', 'model = "from-config"'))
             threading.Thread(target=server.serve_forever, daemon=True).start()
+            server.correction = correction
+            reader, server.writer = os.pipe()
             try:
-                p = subprocess.run([PIE, "dive", "--python", sys.executable, *args, task],
+                p = subprocess.run([PIE, "dive", "--python", sys.executable, *args, task], stdin=reader,
                                    cwd=home, capture_output=True, text=True, timeout=30,
                                    env=dict(os.environ, DIVE_FIXTURE_FAULT=fault, HOME=tmp, OPENAI_BASE_URL="", PIE_HOME=tmp, PYTHONPATH=str(HERE / "fake"),
                                             PYTHONDONTWRITEBYTECODE="1", OPENAI_API_KEY="local"))
             finally:
                 server.shutdown()
+                os.close(reader)
+                os.close(server.writer)
             self.saved = {str(f.relative_to(home)).replace(chr(92), "/"): f.read_bytes()
                           for f in home.rglob("*") if f.is_file() and "sessions" in f.parts}
             self.requests = server.requests
@@ -71,13 +79,25 @@ class Terminal(unittest.TestCase):
             self.actions = log.read_text() if log.exists() else ""
             return p
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows cursor")
+    def test_background_cursor_uses_cu_and_maps_desktop_coordinates(self):
+        p = self.invoke(fault="cursor", code="""
+await cu.move(120, 90)
+await cu.click()
+assert _dive.cursor.overlay.events == [
+    (180, 190, "arrow", "move"), (180, 190, "arrow", "click")
+]
+""")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick\n")
+        self.assertIn("[tool] cu · 0 · success", p.stderr)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "virtual cursor")
     def test_no_cursor(self):
-        p = self.invoke("--no-cursor", code="assert _dive.cursor is None\nawait cu.move(120, 90); await cu.click()")
+        p = self.invoke("--no-cursor", fault="cursor", code="assert _dive.cursor is None\nawait cu.move(120, 90); await cu.click()")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "move\nclick\n")
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows foreground")
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "foreground")
     def test_foreground_routes_screen_app_and_window(self):
         for args, fault, prefix in [
             ([], "", ""),
@@ -93,34 +113,46 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(self.actions, "move\nclick\nkey\n", p.stderr)
                 prompt = self.requests[0]["messages"][0]["content"]
                 self.assertIn("foreground desktop agent", prompt)
-                self.assertIn('cu.key("a", modifiers=["ctrl"])', prompt)
-                self.assertIn("ctrl, shift, alt, win", prompt)
+                if sys.platform == "win32":
+                    self.assertIn('cu.key("a", modifiers=["ctrl"])', prompt)
+                    self.assertIn("ctrl, shift, alt, win", prompt)
+                else:
+                    self.assertIn('cu.key("cmd+shift+p")', prompt)
+                    self.assertNotIn("ctrl, shift, alt, win", prompt)
                 self.assertNotIn("Never attempt keyboard shortcuts", prompt)
                 self.assertIn("posted via send_input",p.stderr)
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows foreground")
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "foreground")
     def test_foreground_does_not_fall_back_after_focus_loss(self):
         p = self.invoke("--foreground","--app","Editor",fault="desktop_lost")
         self.assertEqual(self.actions, "", p.stderr)
         self.assertIn("not_foreground", p.stderr)
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows foreground")
-    def test_takeover_stops_even_if_cell_catches_error(self):
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "foreground")
+    def test_unrelated_input_does_not_end_the_task(self):
         p = self.invoke("--foreground", "--app", "Editor", fault="desktop_takeover", code="""
 await cu.move(120,90)
 from pie import _pie_rs
-marker = _pie_rs.home / "takeover"
-marker.touch()
-try:
-    await cu.click()
-except RuntimeError:
-    marker.unlink()
+(_pie_rs.home / "takeover").touch()
+await cu.click()
 await cu.key("ctrl+a")
 """)
-        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick\nkey\n", p.stderr)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_correction_skips_stale_action_and_survives_context_replacement(self):
+        p = self.invoke(correction="only move", stale=True, fault="idle_change",
+                        code=["await cu.move(120,90); await cu.click()", "await cu.move(120,90)"])
+        self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "move\n", p.stderr)
-        self.assertIn("用户接管", p.stderr)
-        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(self.requests), 3)
+        for i, request in enumerate(self.requests):
+            text = request["messages"][-1]["content"][0]["text"]
+            self.assertEqual("only move" in text, i > 0)
+            image = request["messages"][-1]["content"][1]["image_url"]["url"]
+            self.assertEqual(base64.b64decode(image.split(",")[1]) == b"changed pixels", i > 0)
+        self.assertTrue(any(b"only move" in v for k, v in self.saved.items() if k.endswith("session.jsonl")))
 
     def test_latest_only(self):
         p = self.invoke("--window", "42")
@@ -282,11 +314,26 @@ await cu.key("ctrl+a")
         self.assertEqual(self.requests, [])
 
     def test_new_focused_composer_becomes_target_after_observation(self):
-        p = self.invoke("--app", "Editor", fault="desktop_compose",
-                        code=["await cu.move(120, 90); await cu.click()", 'await cu.type("draft")'])
+        for fault in ("desktop_compose", "desktop_compose_ax"):
+            with self.subTest(fault=fault):
+                p = self.invoke("--app", "Editor", fault=fault,
+                                code=["await cu.move(120, 90); await cu.click()", 'await cu.type("draft")'])
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.actions, "20:22 move\n20:22 click\n20:24 type\n", p.stderr)
+                self.assertIn('"window_id":"20:24"', self.requests[1]["messages"][1]["content"][0]["text"])
+
+    def test_new_ax_window_needs_a_focused_unprotected_editor(self):
+        for fault in ("desktop_compose_unfocused", "desktop_compose_protected"):
+            with self.subTest(fault=fault):
+                p = self.invoke("--app", "Editor", fault=fault)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn('"window_id":"20:22"', self.requests[1]["messages"][1]["content"][0]["text"])
+
+    def test_mac_binding_without_windows_package_resolution(self):
+        p = self.invoke("--app", "Editor", fault="desktop_legacy_mac",
+                        code='await cu.move(120, 90); await cu.click(); await cu.type("draft")')
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self.actions, "20:22 move\n20:22 click\n20:24 type\n", p.stderr)
-        self.assertIn('"window_id":"20:24"', self.requests[1]["messages"][1]["content"][0]["text"])
+        self.assertEqual(self.actions, "20:22 move\n20:22 click\n20:22 type\n", p.stderr)
 
     def test_tree_only_uses_keyboard_without_index_actions(self):
         p = self.invoke("--tree-only", fault="desktop", code=[

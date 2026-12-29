@@ -4,6 +4,13 @@
 
 [普通桌面工具](repl-tool.md) 和 [Dive](dive.md) 在各自的持久 IPython 中通过 `pie.cu` 使用同一个原生后端。`tool` feature 提供工具注册和初始化脚本，实际的原生代码编入现有 Python 扩展。
 
+## 原生实现
+
+[macOS](../crates/cu/src/macos/) 和 [Windows](../crates/cu/src/windows/) 按相同的职责组织。各自的 `mod.rs` 负责窗口、控件树和输入，`apps.rs` 查找及启动应用，`background.rs` 处理后台输入，`capture.rs` 负责截图和持续采集，`cursor.rs` 负责显示虚拟指针。
+
+两端共用 [指针图形与动画](../crates/cu/src/cursor.rs)。Python 通过 `with cu.Cursor() as cursor` 管理指针，用 `cursor.show(x, y, "arrow", "move")` 更新桌面坐标。这个调用只更新指针，实际鼠标事件由输入接口投递。
+
+
 ## 在 Python 中使用
 
 从仓库根目录执行 `python -m pip install ./bindings/python`。直接调用同步 API 仅需安装这一份绑定。导入模块不会开始采集。先用 `cu.status()` 查看平台与权限，用 `cu.windows()` 确认目标窗口的 `id`、`app`、`title` 和 `bounds`。
@@ -53,7 +60,7 @@ pie cu tree --window "$W" --depth 5
 
 Windows 的 `status` 会尝试初始化 UI Automation，并检测 Windows Graphics Capture 与 D3D11 设备是否可用。结果对应 `accessibility` 和 `screen_capture`。输入权限依目标窗口而定，因此 `input` 为 `null`。探测成功仍可能无法读取受保护的窗口。
 
-Windows 的 `windows` 排除最小化、DWM 隐藏、桌面和任务栏窗口。全屏布局仍保留系统窗口的遮挡区域。共享宿主窗口的 `app` 使用打包应用 ID。Python 可调用 `cu.application("计算器")` 查询 `executable`、`app_id` 和已打开的 `windows`，该查询不会启动应用。其他平台返回 `None`。
+Windows 的 `windows` 排除最小化、DWM 隐藏、桌面和任务栏窗口。全屏布局仍保留系统窗口的遮挡区域。共享宿主窗口的 `app` 使用打包应用 ID。Python 可调用 `cu.application("计算器")` 查询 `executable`、`app_id` 和已打开的 `windows`，该查询不会启动应用。macOS 通过进程名、本地化名称、可执行文件名和 Bundle ID 匹配运行中的应用窗口。
 
 Windows 原始树使用与系统语言无关的角色，例如 `UIATextField`。精简树去掉前缀和系统标题栏，控件有对应模式时会在标签中显示勾选、选择、展开状态和数值。UIA 连接和单次事务的超时均设置为 500 毫秒，整棵树的读取可能耗时更久。独立对话框有自己的窗口 ID，不会合并进父窗口的控件树。
 
@@ -118,7 +125,7 @@ pie cu attach --window "$W" --idle-secs 60
 ```
 
 - **输入**　两端均支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
-- **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows_capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
+- **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows/capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/macos/capture.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
 - **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。窗口静止没有更新时返回 `frame_timeout`。在 macOS 上，采集暂停会清空旧帧，`attach` 保持连接并暂停输入，仍受空闲超时约束。可以指定 `wait_ms` 等待恢复。等待结束仍处于暂停状态时返回 `stream_suspended`，此时绑定窗口禁止投递动作。系统动画也可能产生新帧。请检查实际内容来判断操作结果。
 - **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
 
@@ -210,7 +217,7 @@ fn input(window: &str, node: &str) -> Result<()> {
 
 ## 平台与权限
 
-| 能力 | [macOS](../crates/cu/src/macos.rs) | [Windows](../crates/cu/src/windows.rs) |
+| 能力 | [macOS](../crates/cu/src/macos/mod.rs) | [Windows](../crates/cu/src/windows/mod.rs) |
 | --- | --- | --- |
 | 可见窗口 | Quartz 窗口列表 | EnumWindows |
 | 控件树 | AXUIElement | UI Automation Control View |

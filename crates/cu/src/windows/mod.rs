@@ -1,12 +1,10 @@
 //! Win32 window enumeration, UI Automation and input.
 use super::*;
-#[path = "windows_apps.rs"]
 mod apps;
-pub use apps::{Application, application};
-#[path = "windows_background.rs"]
+pub use apps::{application, launch_app, open};
 mod background;
+pub(super) mod cursor;
 pub use background::editor_focus_at;
-#[path = "windows_capture.rs"]
 mod capture;
 pub(super) use background::validate_background;
 pub use capture::Capture;
@@ -14,10 +12,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         System::Com::*,
-        UI::{
-            Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW,
-            WindowsAndMessaging::*,
-        },
+        UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, w},
 };
@@ -136,20 +131,19 @@ pub fn input_stamp() -> Result<(u32, i32, i32)> {
     Ok((last.dwTime, point.x, point.y))
 }
 
-fn check_interruption(stamp: (u32, i32, i32)) -> Result<()> {
-    if input_stamp()? != stamp
-        || [
-            VK_ESCAPE,
-            VK_LBUTTON,
-            VK_RBUTTON,
-            VK_MBUTTON,
-            VK_XBUTTON1,
-            VK_XBUTTON2,
-        ]
-        .into_iter()
-        .any(|vk| unsafe { GetAsyncKeyState(vk.0.into()) } < 0)
+fn check_buttons() -> Result<()> {
+    if [
+        VK_ESCAPE,
+        VK_LBUTTON,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+    ]
+    .into_iter()
+    .any(|vk| unsafe { GetAsyncKeyState(vk.0.into()) } < 0)
     {
-        return Err("user_takeover".into());
+        return Err("input_button_held".into());
     }
     Ok(())
 }
@@ -184,27 +178,6 @@ pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
     }
     action.validate(Some(&w.id))?;
     execute(&Desktop::connect()?, w, action)
-}
-
-pub fn launch_app(name: &str) -> Result<()> {
-    shell_open(OpenTarget::App(name), SW_SHOWNOACTIVATE)
-}
-
-pub fn open(target: OpenTarget<'_>) -> Result<()> {
-    shell_open(target, SW_SHOWNORMAL)
-}
-
-fn shell_open(target: OpenTarget<'_>, show: SHOW_WINDOW_CMD) -> Result<()> {
-    let path = match target {
-        OpenTarget::Path(path) => HSTRING::from(path.as_path()),
-        OpenTarget::App(name) => apps::launch_target(name)?,
-    };
-    let null = PCWSTR::null();
-    let code = unsafe { ShellExecuteW(None, w!("open"), &path, null, null, show) }.0 as isize;
-    if code <= 32 {
-        return Err(format!("open_failed: {code}"));
-    }
-    Ok(())
 }
 
 pub fn status() -> Status {
@@ -471,6 +444,19 @@ pub(super) fn modal_owners(stack: &[Window]) -> std::collections::BTreeMap<Strin
         }
     }
     dialogs
+}
+
+/// Return the verified class of a live window, never a recycled handle.
+pub fn window_class(window_id: &str) -> Result<String> {
+    let hwnd = window_id
+        .split_once(':')
+        .and_then(|(_, s)| s.parse::<usize>().ok())
+        .map(|n| HWND(n as *mut _))
+        .ok_or("invalid_window")?;
+    if id(hwnd).1 != window_id {
+        return Err("window_changed".into());
+    }
+    Ok(background::window_class(hwnd))
 }
 
 fn handle(w: &Window) -> Result<HWND> {
@@ -881,7 +867,6 @@ impl Backend for Desktop {
             if self.background {
                 return background::perform(self, w, hwnd, action);
             }
-            let mut stamp = input_stamp()?;
             for (x, y) in action.points() {
                 if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
                     return Err("point_obscured".into());
@@ -934,7 +919,7 @@ impl Backend for Desktop {
                     key.wScan = scan as u16;
                 }
                 if layout != current {
-                    check_interruption(stamp)?;
+                    check_buttons()?;
                     if GetForegroundWindow() != hwnd {
                         return Err("not_foreground".into());
                     }
@@ -975,7 +960,7 @@ impl Backend for Desktop {
                 None
             };
             while !pending.is_empty() {
-                check_interruption(stamp)?;
+                check_buttons()?;
                 if GetForegroundWindow() != hwnd || id(hwnd).1 != w.id {
                     return Err("not_foreground".into());
                 }
@@ -996,11 +981,6 @@ impl Backend for Desktop {
                 }
                 pending = rest;
                 if !pending.is_empty() {
-                    let next = input_stamp()?;
-                    if next.1 != stamp.1 || next.2 != stamp.2 {
-                        return Err("user_takeover".into());
-                    }
-                    stamp = next;
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }

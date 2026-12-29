@@ -87,6 +87,20 @@ def test_attached_session(monkeypatch):
     ]
 
 
+def test_live_cursor():
+    import os
+    import time
+    if os.environ.get("PIE_TEST_DESKTOP") != "1":
+        pytest.skip("set PIE_TEST_DESKTOP=1 to test the native overlay")
+    with cu.Cursor() as cursor:
+        x, y = cursor.position
+        for shape in ("text", "hand", "busy", "arrow"):
+            cursor.show(x, y, shape, "click")
+            time.sleep(.06)
+        assert cursor._worker.poll() is None
+    assert cursor._worker.returncode == 0
+
+
 def test_live_capture_keeps_updating_past_queue_depth():
     """Opt-in test. A retained macOS surface used to stall frame five."""
     import os

@@ -124,14 +124,6 @@ def _mismatch(error):
                             or error.startswith("frame_window_mismatch:"))
 
 
-def _app_name(name):
-    name = name.strip().casefold().removesuffix(".app").removesuffix(".exe")
-    return {"访达": "finder", "訪達": "finder", "文本编辑": "textedit",
-            "邮件": "mail", "郵件": "mail",
-            "计算器": "calculator", "計算機": "calculator", "备忘录": "notes",
-            "预览": "preview", "预覽": "preview"}.get(name, name)
-
-
 def _blocked(name, window_id=None):
     app = _app_name(name)
     if app.startswith(("microsoft.windowsterminal", "microsoft.powershell")):
@@ -139,18 +131,11 @@ def _blocked(name, window_id=None):
     if app in ("pwsh", "powershell") and window_id:
         # PowerShell can also host standalone GUI dialogs. Only admit a
         # verified GUI HWND, never a console or an unqualified launch.
-        import ctypes
         try:
-            pid, hwnd = map(int, window_id.split(":"))
-            user = ctypes.WinDLL("user32")
-            owner = ctypes.c_ulong()
-            handle = ctypes.c_void_p(hwnd)
-            user.GetWindowThreadProcessId(handle, ctypes.byref(owner))
-            buf = ctypes.create_unicode_buffer(256)
-            if owner.value == pid and user.GetClassNameW(handle, buf, len(buf)):
-                return not buf.value.startswith(("WindowsForms10.Window.", "HwndWrapper["))
-        except (AttributeError, OSError, ValueError, OverflowError):
-            pass
+            query = getattr(_native, "window_class", None)
+            return not query or not query(window_id).startswith(("windowsforms10.window.", "hwndwrapper["))
+        except RuntimeError:
+            return True
     return app in _TERMINALS or not app
 
 
@@ -226,29 +211,6 @@ def _window_limits(keys, frames, budget=150):
     return limits
 
 
-class _Drive:
-    """Latch foreground interruption across cells, even if a cell catches it."""
-    def __init__(self):
-        self.stopped = False
-        self.stamp = _native.input_stamp()
-
-    def check(self):
-        if self.stopped or _native.input_stamp() != self.stamp:
-            self.stopped = True
-            raise RuntimeError("user_takeover")
-
-    def post(self, window, action):
-        self.check()
-        try:
-            result = _native.foreground_act(window, action)
-        except RuntimeError as exc:
-            if "user_takeover" in str(exc):
-                self.stopped = True
-            raise
-        self.stamp = _native.input_stamp()
-        return result
-
-
 def _input_frame(window, old, previous, last, action, surface):
     """Check only the destination of this key. Never sample the screen here."""
     if not _same_window(previous.window, window):
@@ -271,10 +233,10 @@ def _input_frame(window, old, previous, last, action, surface):
                                       for r in _controls_at(previous.rows, last["x"], last["y"]))
             if matched or navigate or (not virtual and key == previous.focus_key):
                 return previous._replace(window=window, title=window["title"], image=None,
-                                         focus_key=key, focus=(key,), protected=False)
+                                         focus_key=key, focus=previous.focus if key == previous.focus_key else (key,), protected=False)
             if not clicked:
                 raise ValueError("输入焦点已变化，已跳过输入，请重新观察")
-    # Older bindings, AX, or ambiguous virtual editor. No screenshot is needed.
+    # Older bindings or ambiguous editors need a tree, but no screenshot.
     started = _now()
     tree = _native.tree(window["id"])
     if not _same_window(window, tree["window"]):
@@ -289,8 +251,8 @@ def _input_frame(window, old, previous, last, action, surface):
 
 class _Desktop:
     """One display stream, or a private composite of only the pinned process's windows."""
-    def __init__(self, app, tree_only, drive=None):
-        self.drive = drive
+    def __init__(self, app, tree_only, foreground=False):
+        self.foreground = foreground
         if app and app.process_start is None:
             raise ValueError("无法验证应用进程，未开始采集")
         self.binding = (app.pid, app.process_start) if app else None
@@ -303,6 +265,13 @@ class _Desktop:
         self.inflight = {}
         self.failed = None
         self.cache_context = None
+
+    def _layout(self):
+        # Only a packaged Windows app needs the extra host filter. Never
+        # retry a failed package lookup with a wider capture scope.
+        if self.package:
+            return _native.desktop_layout(self.binding, app=self.package)
+        return _native.desktop_layout(self.binding)
 
     def _pixels(self, layout, trees, verify):
         surface = layout["surface"]
@@ -349,7 +318,7 @@ class _Desktop:
 
     def capture(self, verify=False):
         started = _now()
-        layout = _native.desktop_layout(self.binding, app=self.package)
+        layout = self._layout()
         surface, stack = layout["surface"], layout["windows"]
         hidden, visible = set(layout["hidden"]), layout["visible"]
         eligible = [v for v in stack if v["id"] not in hidden and not _blocked(v["app"], v["id"])]
@@ -362,7 +331,7 @@ class _Desktop:
             candidates = [v for v in eligible if front and _owner(_ref(v)) == _owner(_ref(front))]
         modal = layout.get("modal", {})
         active = _ref(candidates[0]) if candidates else None
-        if active and target and not self.drive:
+        if active and target and not self.foreground:
             for v in candidates:
                 if v["id"] == target.id and (visible[v["id"]] or v["id"] in modal):
                     active = _ref(v)
@@ -453,7 +422,7 @@ class _Desktop:
             image = self._pixels(layout, trees, refresh)
         # Do not export a frame with a changed window stack, even if the display
         # stream itself has not advanced. Never use a whole-screen fallback for --app.
-        if not _layout_matches(layout, _native.desktop_layout(self.binding, app=self.package), active):
+        if not _layout_matches(layout, self._layout(), active):
             raise RuntimeError("frame_window_mismatch:layout")
         if image and masks:
             image = _native.mask_protected(dict(window=surface, nodes=[
@@ -480,7 +449,7 @@ class _Desktop:
             front = candidates[0]
             frame = frames.get(front["id"])
             if (front["id"] not in before_click and visible[front["id"]]
-                    and frame and frame.uia and not frame.protected
+                    and frame and not frame.protected and not frame.sheet
                     and any(r["focused"] and r["role"] in _EDITABLE and not r["disabled"]
                             for r in frame.rows)):
                 active = _ref(front)
@@ -508,15 +477,15 @@ class _Desktop:
         return base._replace(rows=rows, truncated=truncated, image=image, fingerprint=fp, scene=scene)
 
     def _post(self, window, action):
-        if self.drive:
-            return self.drive.post(window, action)
+        if self.foreground:
+            return _native.foreground_act(window, action)
         return _native.desktop_act(window, action, private=bool(self.binding))
 
     def _keyboard(self, action, old, previous, last):
         # Keyboard input is bound to one window. A monitor capture and other
         # applications' trees have no bearing on its keyboard focus.
         target = self.target
-        layout = _native.desktop_layout(self.binding, app=self.package)
+        layout = self._layout()
         window = _pointer_window(old.window, layout["windows"])
         if (_owner(_ref(window)) != _owner(target) or target.id in layout["hidden"]
                 or target.id in layout.get("modal", {}) or _blocked(window["app"], target.id)):
@@ -538,7 +507,7 @@ class _Desktop:
                 raise ValueError("输入目标已变化，请重新观察")
             return self._keyboard(action, old, previous, last)
         _verify_pointer(action, old)
-        layout = _native.desktop_layout(self.binding, app=self.package)
+        layout = self._layout()
         stack, surface = layout["windows"], layout["surface"]
         window = _pointer_window(old.window, stack)
         mapped = _native.map_pointer(old.image, action)
@@ -556,6 +525,47 @@ class _Desktop:
         return result, old, action
 
 
+class _Cursor:
+    def __init__(self):
+        self.overlay = _native.Cursor()
+        self.shape = "arrow"
+
+    @staticmethod
+    def _shape(frame, position):
+        if frame.scene:
+            key = _hit(frame.scene.stack, position)
+            frame = frame.scene.frames.get(key)
+        if frame:
+            x, y = position
+            for box, role in reversed(frame.cursor_regions):
+                if (box["x"] <= x < box["x"] + box["width"]
+                        and box["y"] <= y < box["y"] + box["height"]):
+                    if role == "Link":
+                        return "hand"
+                    if role == "Button":
+                        return "arrow"
+                    if role in ("ProgressBar", "ProgressIndicator"):
+                        return "busy"
+                    return "text"
+        return "arrow"
+
+    def observe(self, frame):
+        shape = self._shape(frame, self.overlay.position)
+        if shape != self.shape:
+            self.overlay.show(*self.overlay.position, shape)
+            self.shape = shape
+
+    def post(self, frame, action):
+        kind = action["action"]
+        if kind not in _POINTER:
+            return
+        point = _native.map_pointer(frame.image, action)
+        suffix = "2" if kind == "drag" else ""
+        position = point["x" + suffix], point["y" + suffix]
+        self.shape = self._shape(frame, position)
+        self.overlay.show(*position, self.shape, kind)
+
+
 class _Dive:
     """Serialize actions independently of desktop observation."""
 
@@ -563,6 +573,7 @@ class _Dive:
         self.base = computer
         self.cursor = None
         self.foreground = False
+        self.correcting = False
         self.moved = None
         self.position = None
         self.loop = _aio.new_event_loop()
@@ -580,7 +591,6 @@ class _Dive:
         self.mismatches = []
         self.sampling_since = None
         self.pending_click = None
-        self.drive = None
         _threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
     async def run(self, coro):
@@ -599,21 +609,22 @@ class _Dive:
         return _unique(exact or [w for w in windows
                                  if query.casefold() in f"{w.app} {w.title}".casefold()])
 
-    async def start(self, query, app, tree_only, foreground=False):
+    async def start(self, query, app, tree_only, foreground=False, cursor=True):
         self.foreground = foreground
         if foreground and not (getattr(_native, "activate_window", None)
-                               and getattr(_native, "foreground_act", None)
-                               and getattr(_native, "input_stamp", None)):
-            raise RuntimeError("前台模式需要更新 pie Python 绑定，请运行 install.ps1")
-        self.drive = _Drive() if foreground else None
-        if self.cursor:
-            self.cursor.start()
+                               and getattr(_native, "foreground_act", None)):
+            raise RuntimeError("前台模式需要更新 pie Python 绑定，请运行 make install 或 Windows 的 install.ps1")
+        if cursor and not foreground and not tree_only:
+            try:
+                self.cursor = _Cursor()
+            except Exception:
+                self.cursor = None
         self.tree_only = tree_only
         self.scope = "window" if query else "app" if app else "screen"
         self.source = None
         self.desktop = None
         if not query:
-            self.desktop = _Desktop(await _open_app(app) if app else None, tree_only, self.drive)
+            self.desktop = _Desktop(await _open_app(app) if app else None, tree_only, self.foreground)
             self.source = self.desktop
         else:
             self.window = await self.resolve(query)
@@ -639,9 +650,8 @@ class _Dive:
             return self.desktop.capture(verify)
         started = _now()
         image = self.source.read(verify) if self.source else None
-        # Avoid queueing slow UIA scans ahead of input on the capture worker.
         def read_tree():
-            if self.source and not getattr(_native, "input_focus", None):
+            if self.source:
                 return self.source.stream.tree()
             return _native.tree(self.window.id)
 
@@ -666,13 +676,16 @@ class _Dive:
             self.sampling_since = _now()
             self.wake.clear()
             try:
-                frame = await _aio.to_thread(self.capture, self.completed > 0)
+                frame = await _aio.to_thread(self.capture, self.correcting or self.completed > 0)
                 if generation != self.generation:
                     continue
                 self.frames.append(frame)
                 self.error = None
                 if self.cursor:
-                    self.cursor.observe(frame)
+                    try:
+                        self.cursor.observe(frame)
+                    except Exception:
+                        self.cursor = None
             except Exception as exc:
                 if generation != self.generation:
                     continue
@@ -685,9 +698,27 @@ class _Dive:
             except _aio.TimeoutError:
                 pass
 
+    async def correct(self):
+        async with self.lock:
+            self.moved = self.position = None
+            error = None
+            if self.foreground and self.window:
+                try:
+                    _activate(self.window)
+                except (ValueError, RuntimeError) as exc:
+                    error = str(exc)
+            # Even a skipped cell needs fresh pixels after a correction.
+            self.correcting = True
+            try:
+                snapshot = await self.present()
+            finally:
+                self.correcting = False
+            snapshot.pop("_timings", None)
+            if error:
+                snapshot["activation_error"] = error
+            return snapshot
+
     async def observe_cell(self):
-        if self.drive and self.drive.stopped:
-            return {"_stopped": "检测到用户接管，已停止前台操作", "_timings": self.timings}
         try:
             snapshot = await self.present()
         except Exception as exc:
@@ -803,11 +834,8 @@ class _Dive:
                 raise ValueError("当前采集范围禁止切换应用")
             if self.desktop.failed:
                 raise RuntimeError(self.desktop.failed)
-            if self.drive:
-                self.drive.check()
             target = await _open_app(name)
-            if self.drive:
-                self.drive.check()
+            if self.foreground:
                 _activate(target)
             self.desktop.before_click = None
             self.desktop.target = target
@@ -820,8 +848,6 @@ class _Dive:
 
     async def act(self, w, action):
         async with self.lock:
-            if self.drive:
-                self.drive.check()
             moved, self.moved = self.moved, None
             if w != self.window or not self.presented:
                 raise ValueError("请在打开应用后结束当前代码块，等待新观察")
@@ -863,9 +889,9 @@ class _Dive:
                     current = _input_frame(window, old, previous, last, action, window)
                 else:
                     current = _pointer_frame(action, old)
-                if self.drive:
+                if self.foreground:
                     mapped = action if keyboard else _native.map_pointer(old.image, action)
-                    result = self.drive.post(current.window, mapped)
+                    result = _native.foreground_act(current.window, mapped)
                 else:
                     result = self.source.act(action) if self.source else _native.act(w.id, action)
                 self.previous, self.last_action = current, action
@@ -892,7 +918,7 @@ class _Dive:
                     pass  # An off-screen node must not disable later cursor updates.
             via = result["via"]
             if (action["action"] == "click" and action.get("button","left") == "left"
-                    and self.previous.uia and hasattr(_native, "editor_focus_at")
+                    and hasattr(_native, "editor_focus_at")
                     and any(r["role"] in _EDITABLE for r in
                             _controls_at(self.previous.rows, action["x"], action["y"]))):
                 point = _native.map_pointer(self.previous.image, action)

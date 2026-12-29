@@ -4,7 +4,7 @@ mod trace;
 use clap::Parser;
 use pie_core::{
     cancel::{Cancel, SIGINT},
-    config::{Config, REASONING_NONE, THINKING_LEVELS, expand_tilde},
+    config::{Config, FollowUpMode, REASONING_NONE, THINKING_LEVELS, expand_tilde},
     llm::{Content, LlmClient, Message, RequestOptions},
     repl::{
         PythonRepl,
@@ -47,11 +47,10 @@ struct Args {
     /// 只发送控件树，不采集截图
     #[arg(long)]
     tree_only: bool,
-    /// 隐藏 Windows 上标记 Dive 操作位置的虚拟指针
-    #[cfg(windows)]
+    /// 隐藏标记 Dive 操作位置的虚拟指针
     #[arg(long)]
     no_cursor: bool,
-    /// Windows 前台操控，共用系统鼠标和键盘
+    /// macOS / Windows 前台操控，共用系统鼠标和键盘
     #[arg(long)]
     foreground: bool,
     /// 不保留会话、截图和调试记录
@@ -129,6 +128,8 @@ struct State {
     trace: Option<trace::Trace>,
     frame: Result<Value, String>,
     recent: VecDeque<String>,
+    corrections: Vec<String>,
+    refresh: bool,
     requested: bool,
     limit: bool,
 }
@@ -147,8 +148,16 @@ impl State {
             .as_object_mut()
             .ok_or("无效的窗口状态")?
             .remove("image");
+        let corrections = if self.corrections.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nUser corrections (latest takes priority): {}",
+                json!(self.corrections)
+            )
+        };
         let text = format!(
-            "Task: {task}\nRecent actions: {}\nCurrent observation: {frame}",
+            "Task: {task}{corrections}\nRecent actions: {}\nCurrent observation: {frame}",
             json!(self.recent)
         );
         let mut user = Message::user(&text);
@@ -169,7 +178,7 @@ impl State {
         };
         let foreground = frame["foreground"] == true;
         let pointer = if user_has_image {
-            let modifiers = if foreground {
+            let modifiers = if cfg!(windows) && foreground {
                 "ctrl, shift, alt, win"
             } else if cfg!(windows) {
                 "ctrl, shift"
@@ -182,12 +191,10 @@ impl State {
         } else {
             "Tree-only mode: use keyboard navigation. Check the next tree for focused before typing. Mouse actions are unavailable.".to_owned()
         };
-        let keyboard = if foreground {
+        let mut keyboard = if cfg!(windows) && foreground {
             r#"  await cu.key("ctrl+a")       # Windows foreground supports in-app shortcuts
 Use one chord string or await cu.key("a", modifiers=["ctrl"]). Allowed modifiers are
-ctrl, shift, alt, win. Use lowercase, no spaces or duplicates. Do not mix the two forms.
-The real mouse and keyboard are shared. Never send global shortcuts. If the foreground
-window changes unexpectedly or activation is denied, stop and report it."#
+ctrl, shift, alt, win. Use lowercase, no spaces or duplicates. Do not mix the two forms."#
                 .into()
         } else if cfg!(windows) {
             let fallback = if user_has_image {
@@ -207,6 +214,9 @@ Use one chord string or await cu.key("p", modifiers=["cmd", "shift"]). Allowed m
 are cmd, ctrl, alt, shift. Use lowercase, no spaces or duplicates. Do not mix the two forms."#
                 .into()
         };
+        if foreground {
+            keyboard.push_str("\nThe real mouse and keyboard are shared. Never send global shortcuts. If focus changes, check the next observation before acting. Never blindly retry.");
+        }
         let prompt = include_str!("prompt.md")
             .replace(
                 "INPUT_MODE",
@@ -267,7 +277,7 @@ fn registry(
     let schema = json!({
         "type": "object",
         "properties": {"code": {"type": "string", "description": if foreground {
-            "Windows foreground input. In-app keyboard shortcuts are supported."
+            "Foreground input. In-app keyboard shortcuts are supported."
         } else if cfg!(windows) {
             "Windows background: cu.key accepts one unmodified key. Never attempt keyboard shortcuts."
         } else {
@@ -306,9 +316,7 @@ fn registry(
                 let mut actions = json!([]);
                 if let Ok(Value::Object(fields)) = &mut frame {
                     if let Some(a) = fields.remove("_timings") { actions = a; }
-                    if let Some(reason) = fields.remove("_stopped") {
-                        frame = Err(reason.as_str().unwrap_or_default().to_owned());
-                    } else if let Some(e) = fields.remove("_error") {
+                    if let Some(e) = fields.remove("_error") {
                         frame = Err(format!("窗口观察失败，已停止操作。{}", brief(e.as_str().unwrap_or_default())));
                     }
                 }
@@ -344,8 +352,8 @@ fn registry(
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    if args.foreground && !cfg!(windows) {
-        return Err("--foreground 目前仅支持 Windows".into());
+    if args.foreground && !cfg!(any(windows, target_os = "macos")) {
+        return Err("--foreground 目前仅支持 macOS 和 Windows".into());
     }
     let mut config = Config::load(args.config.as_deref()).map_err(|e| e.to_string())?;
     if let Some(model) = args.model {
@@ -364,20 +372,11 @@ async fn run(args: Args) -> Result<(), String> {
         println!("{python}");
         return Ok(());
     }
-    #[cfg(not(windows))]
-    let cursor = "";
-    #[cfg(windows)]
-    let cursor = if args.no_cursor || args.tree_only || args.foreground {
-        ""
-    } else {
-        include_str!("cursor_windows.py")
-    };
     let script = PythonRepl::new()
         .init(format!(
-            "{}\n{}\n{}",
+            "{}\n{}",
             pie_cu::tool::INIT,
-            include_str!("dive.py"),
-            cursor
+            include_str!("dive.py")
         ))
         .script();
     let (host, _) = PyHost::start(&Spec::new("dive", &python, &script))
@@ -409,11 +408,12 @@ async fn run(args: Args) -> Result<(), String> {
         eprintln!("Dive · 前台操控使用系统鼠标和键盘，请勿同时操作。切走窗口会阻止输入。");
     }
     let init = format!(
-        "_snapshot = await _dive.run(_dive.start({}, {}, {}, {}))",
+        "_snapshot = await _dive.run(_dive.start({}, {}, {}, {}, {}))",
         json!(args.window.unwrap_or_default()),
         json!(args.app.unwrap_or_default()),
         if args.tree_only { "True" } else { "False" },
-        if args.foreground { "True" } else { "False" }
+        if args.foreground { "True" } else { "False" },
+        if args.no_cursor { "False" } else { "True" }
     );
     let timings = args.timings;
     let saved = (!args.no_save).then(|| {
@@ -451,7 +451,7 @@ async fn run(args: Args) -> Result<(), String> {
         eprintln!("[timing] startup={}ms", initial.elapsed().as_millis());
     }
     eprintln!(
-        "Dive · {} · {} · {} · Ctrl+C 停止",
+        "Dive · {} · {} · {} · 输入修正后按回车 · Ctrl+C 停止",
         match (frame["app"].as_str(), frame["window_id"].as_str()) {
             (Some(app), Some(id)) => format!("{} #{id}", brief(app)),
             _ => "等待选择目标应用".to_string(),
@@ -467,10 +467,12 @@ async fn run(args: Args) -> Result<(), String> {
         trace,
         frame: Ok(frame),
         recent: VecDeque::new(),
+        corrections: Vec::new(),
+        refresh: false,
         requested: false,
         limit: false,
     }));
-    let tools = registry(host, state.clone(), timings, args.foreground);
+    let tools = registry(host.clone(), state.clone(), timings, args.foreground);
     let mut session = match saved.as_deref() {
         Some(dir) => Session::new(&config, Some(dir), llm, tools),
         None => Session::staging(&config, llm, tools),
@@ -513,9 +515,66 @@ async fn run(args: Args) -> Result<(), String> {
             }
         })?);
     }
+    let input = session.follow_up.clone();
+    subscriptions.push(bus.sink("turn/started", move |_| {
+        let input = input.clone();
+        // The session consumes steering at a tool batch boundary. A blocking
+        // stdin reader must not hold up runtime shutdown when the task ends.
+        std::thread::spawn(move || {
+            for line in io::stdin().lines().map_while(Result::ok) {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Err(error) = input.submit(None, FollowUpMode::Steer, line.to_owned(), vec![])
+                {
+                    eprintln!("Dive · 修正未接收。{error}");
+                    break;
+                }
+                eprintln!("Dive · 已收到修正，下一步生效");
+            }
+        });
+    })?);
+    let updates = state.clone();
+    subscriptions.push(bus.sink("message/completed", move |fact| {
+        let m = &fact.data["message"];
+        if m["role"] == "user"
+            && m["follow_up"] == "steer"
+            && let Some(text) = m["text"].as_str()
+        {
+            let mut s = updates.lock().unwrap();
+            s.corrections.push(text.to_owned());
+            s.refresh = true;
+        }
+    })?);
     let view = state.clone();
     let goal = task.clone();
     let _step = session.on("step/started", move |event, _| {
+        // A correction can arrive while the user is editing the UI or
+        // while a model request is still in flight. Refresh once per batch.
+        let refresh = {
+            let mut s = view.lock().unwrap();
+            // A correction cannot recover a failed interpreter or capture.
+            s.frame.as_ref().map_err(Clone::clone)?;
+            std::mem::take(&mut s.refresh)
+        };
+        if refresh {
+            let fresh = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(control(
+                    &host,
+                    "_snapshot = await _dive.run(_dive.correct())",
+                    None,
+                ))
+            });
+            let mut s = view.lock().unwrap();
+            if let Some(log) = &mut s.trace
+                && let Err(e) = log.observation(&fresh, json!({"event":"correction"}))
+            {
+                eprintln!("Dive · 调试记录写入失败。{e}");
+                s.trace = None;
+            }
+            s.frame = fresh;
+        }
         let mut s = view.lock().unwrap();
         s.requested = false;
         event.messages = s.input(&goal)?;
@@ -523,8 +582,12 @@ async fn run(args: Args) -> Result<(), String> {
         *model_start.lock().unwrap() = Some(Instant::now());
         Ok(())
     })?;
+    let pending = session.follow_up.clone();
     let calls = state.clone();
     let _request = session.on("tool/requested", move |event, _| {
+        if !pending.pending().is_empty() {
+            return Err("Skipped: user correction pending.".into());
+        }
         let mut s = calls.lock().unwrap();
         if s.requested
             || event.data["name"] != "cu"

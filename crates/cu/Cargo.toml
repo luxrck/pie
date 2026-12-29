@@ -39,7 +39,7 @@ block2 = { optional = true, version = "0.6" }
 foreign-types = { optional = true, version = "0.5" }
 libc = { optional = true, version = "0.2" }
 objc2 = { optional = true, version = "0.6" }
-objc2-foundation = { optional = true, version = "0.3", default-features = false, features = ["NSError", "NSDictionary", "NSData"] }
+objc2-foundation = { optional = true, version = "0.3", default-features = false, features = ["NSError", "NSDictionary", "NSData", "NSDate", "NSRunLoop"] }
 objc2-core-graphics = { optional = true, version = "0.3", default-features = false, features = ["CGImage"] }
 dispatch2 = { optional = true, version = "0.3" }
 objc2-core-foundation = { optional = true, version = "0.3", default-features = false }
@@ -49,7 +49,9 @@ objc2-video-toolbox = { optional = true, version = "0.3", default-features = fal
 objc2-screen-capture-kit = { optional = true, version = "0.3", default-features = false, features = [
     "SCShareableContent", "SCStream", "dispatch2", "objc2-core-media", "SCScreenshotManager", "block2", "libc", "objc2-core-graphics", "objc2-core-foundation",
 ] }
-objc2-app-kit = { optional = true, version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSImageRep", "objc2-core-graphics", "NSWorkspace", "NSRunningApplication", "libc"] }
+objc2-app-kit = { optional = true, version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSImageRep", "NSApplication", "NSPanel", "NSWindow", "NSGraphics",
+    "NSEvent", "NSScreen", "NSImage", "NSView", "NSImageView", "NSControl", "NSResponder", "NSColor",
+    "objc2-core-foundation", "block2", "objc2-core-graphics", "NSWorkspace", "NSRunningApplication", "libc"] }
 core-foundation = { optional = true, version = "0.10" }
 core-graphics = { optional = true, version = "0.25", features = ["elcapitan", "highsierra"] }
 

@@ -88,8 +88,10 @@ def _fixture_tree(window, depth):
             node.update(role="UIATextField")
         if fault == "desktop_unmask" and window == "10:11":
             node["protected"] = not (home / "changed").exists()
-        if fault == "desktop_compose" and window == "20:24":
-            node.update(role="UIATextField", focused=True)
+        if fault.startswith("desktop_compose") and window == "20:24":
+            node.update(role="UIATextField" if fault == "desktop_compose" else "AXTextField",
+                        focused=fault != "desktop_compose_unfocused",
+                        protected=fault == "desktop_compose_protected")
         if fault == "desktop_full" and window == "20:22":
             rows = [dict(node, id=f"button{i}", name=f"Action{i}", focused=i == 149)
                     for i in range(150)]
@@ -283,7 +285,7 @@ def _desktop_windows():
                     id=f"{pid}:{wid}", bounds=dict(x=x, y=0, width=200, height=300))
     stack = [win(10, "Browser", 11, 0), win(20, "Editor", 22, 200),
              win(20, "Editor", 23, 400), win(30, "Kaku", 33, 600)]
-    if fault == "desktop_compose" and (home / "compose").exists():
+    if fault.startswith("desktop_compose") and (home / "compose").exists():
         stack.insert(0, win(20, "Editor", 24, 0))
     if fault == "desktop_cover":
         stack[0]["bounds"]["x"] = 200
@@ -346,6 +348,9 @@ def _cu_launch(name):
 
 
 def _cu_mask_png(png, bounds, fields):
+    if fault == "desktop_compose_protected":
+        assert fields == [dict(x=0, y=0, width=200, height=300)]
+        return b"redacted"
     if fault == "desktop_unmask":
         assert fields[0]["x"] == 0
         return b"redacted"
@@ -384,7 +389,7 @@ def _cu_desktop_act(window, action, private):
     clicked = action["action"] == "click"
     if fault == "desktop_slow_enter" and action["action"] == "key":
         (home / "slow").touch()
-    if fault == "desktop_compose" and action["action"] == "click":
+    if fault.startswith("desktop_compose") and action["action"] == "click":
         (home / "compose").touch()
     with (home / "actions").open("a") as log:
         print(window["id"], action["action"], file=log)

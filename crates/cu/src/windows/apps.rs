@@ -279,11 +279,25 @@ pub(super) fn hosted_app(hwnd: HWND) -> Option<String> {
     }
 }
 
-#[derive(Serialize)]
-pub struct Application {
-    pub executable: Option<String>,
-    pub app_id: Option<String>,
-    pub windows: Vec<Window>,
+pub fn launch_app(name: &str) -> Result<()> {
+    shell_open(OpenTarget::App(name), SW_SHOWNOACTIVATE)
+}
+
+pub fn open(target: OpenTarget<'_>) -> Result<()> {
+    shell_open(target, SW_SHOWNORMAL)
+}
+
+fn shell_open(target: OpenTarget<'_>, show: SHOW_WINDOW_CMD) -> Result<()> {
+    let path = match target {
+        OpenTarget::Path(path) => HSTRING::from(path.as_path()),
+        OpenTarget::App(name) => launch_target(name)?,
+    };
+    let null = PCWSTR::null();
+    let code = unsafe { ShellExecuteW(None, w!("open"), &path, null, null, show) }.0 as isize;
+    if code <= 32 {
+        return Err(format!("open_failed: {code}"));
+    }
+    Ok(())
 }
 
 pub fn application(name: &str) -> Result<Application> {

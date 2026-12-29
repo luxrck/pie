@@ -122,7 +122,19 @@ fn _cu_act(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[pyfunction]
+fn _cu_cursor_run() -> PyResult<()> {
+    cu::cursor::run().map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(target_os = "macos")]
+#[pyfunction]
+fn _cu_cursor_window(id: u32) {
+    cu::cursor::set_window_id(id);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_input_focus(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
     let window = decode(window)?;
@@ -132,11 +144,17 @@ fn _cu_input_focus(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<Option
 
 #[cfg(windows)]
 #[pyfunction]
+fn _cu_window_class(window: &str) -> PyResult<String> {
+    cu::window_class(window).map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(windows)]
+#[pyfunction]
 fn _cu_input_stamp() -> PyResult<(u32, i32, i32)> {
     cu::input_stamp().map_err(PyRuntimeError::new_err)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_editor_focus_at(
     py: Python<'_>,
@@ -160,7 +178,7 @@ fn _cu_privacy_masks(py: Python<'_>, window: &str) -> PyResult<Py<PyAny>> {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_application(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
     to_py(
@@ -207,7 +225,7 @@ fn _cu_map(
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_activate_window(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()> {
     let window = decode(window)?;
@@ -215,7 +233,7 @@ fn _cu_activate_window(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()
         .map_err(PyRuntimeError::new_err)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_foreground_act(
     py: Python<'_>,
@@ -336,6 +354,23 @@ impl Stream {
     }
 
     fn tree(&self, py: Python<'_>, depth: usize) -> PyResult<Py<PyAny>> {
+        // A slow UIA walk must not block actions queued on the WGC worker.
+        #[cfg(windows)]
+        {
+            let expected = self.call(py, cu::Session::window)?;
+            let tree = py
+                .detach(|| cu::tree(&expected.id, depth))
+                .map_err(PyRuntimeError::new_err)?;
+            if tree.window.pid != expected.pid
+                || tree.window.process_start != expected.process_start
+                || tree.window.app != expected.app
+                || tree.window.bounds != expected.bounds
+            {
+                return Err(PyRuntimeError::new_err("window_changed"));
+            }
+            to_py(py, &tree)
+        }
+        #[cfg(not(windows))]
         to_py(py, &self.call(py, move |s| s.tree_at_depth(depth))?)
     }
 
@@ -360,23 +395,29 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_mask_png, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_same_target, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_map, m)?)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_activate_window, m)?)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_foreground_act, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_desktop_act, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
     #[cfg(windows)]
     m.add_function(wrap_pyfunction!(_cu_privacy_masks, m)?)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_application, m)?)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_input_focus, m)?)?;
     #[cfg(windows)]
-    m.add_function(wrap_pyfunction!(_cu_input_stamp, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_window_class, m)?)?;
     #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_input_stamp, m)?)?;
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_editor_focus_at, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_launch, m)?)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    m.add_function(wrap_pyfunction!(_cu_cursor_run, m)?)?;
+    #[cfg(target_os = "macos")]
+    m.add_function(wrap_pyfunction!(_cu_cursor_window, m)?)?;
     m.add_class::<Stream>()
 }

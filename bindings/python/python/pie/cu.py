@@ -9,9 +9,64 @@ windows = _rs._cu_windows
 refresh_keyboard_layout = _rs._cu_refresh_layout
 input_focus = getattr(_rs, "_cu_input_focus", None)
 input_stamp = getattr(_rs, "_cu_input_stamp", None)
+window_class = getattr(_rs, "_cu_window_class", None)
 activate_window = getattr(_rs, "_cu_activate_window", None)
 foreground_act = getattr(_rs, "_cu_foreground_act", None)
 privacy_masks = getattr(_rs, "_cu_privacy_masks", None)
+
+
+class Cursor:
+    """Display-only cursor in desktop coordinates. Never sends input."""
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import subprocess
+        import sys
+
+        if not hasattr(_rs, "_cu_cursor_run"):
+            raise NotImplementedError("cursor_unavailable")
+        # AppKit needs a main thread. Both platforms use the same helper
+        # with a private pipe, so closing the host also removes the overlay.
+        self._worker = subprocess.Popen(
+            [sys.executable, "-c", "from pie import _pie_rs; _pie_rs._cu_cursor_run()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            text=True, bufsize=1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                line = pool.submit(self._worker.stdout.readline).result(timeout=3)
+                wid, x, y = map(int, line.split())
+                if hasattr(_rs, "_cu_cursor_window"):
+                    _rs._cu_cursor_window(wid)
+                self.position = x, y
+            except BaseException:
+                self.close()
+                raise
+
+    def show(self, x: int, y: int, shape="arrow", action="observe") -> None:
+        if shape not in ("arrow", "hand", "text", "busy") or action not in (
+                "move", "drag", "click", "scroll", "observe"):
+            raise ValueError("invalid_cursor_update")
+        self._worker.stdin.write(f"{int(x)} {int(y)} {shape} {action}\n")
+        self.position = x, y
+
+    def close(self) -> None:
+        import subprocess
+        self._worker.stdin.close()
+        try:
+            self._worker.wait(timeout=.5)
+        except subprocess.TimeoutExpired:
+            self._worker.kill()
+            self._worker.wait()
+        self._worker.stdout.close()
+        if hasattr(_rs, "_cu_cursor_window"):
+            _rs._cu_cursor_window(0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def desktop_layout(binding: tuple[int, int] | None = None, *, app: str | None = None) -> dict:
@@ -20,7 +75,7 @@ def desktop_layout(binding: tuple[int, int] | None = None, *, app: str | None = 
 
 
 def application(name: str) -> dict | None:
-    """Resolve a Windows app name to executable/package identity and open windows."""
+    """Resolve an application name to native identity and open windows."""
     resolve = getattr(_rs, "_cu_application", None)
     return resolve(name) if resolve else None
 
@@ -41,7 +96,7 @@ def map_pointer(image: dict, action: dict) -> dict:
 
 
 def editor_focus_at(window: dict, x: int, y: int) -> bool | None:
-    """Check native editor focus at a desktop point. None means UIA must decide."""
+    """Check native editor focus at a desktop point. None requires a full tree check."""
     check = getattr(_rs, "_cu_editor_focus_at", None)
     return check(window, x, y) if check else None
 

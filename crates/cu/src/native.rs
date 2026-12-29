@@ -7,17 +7,27 @@ mod desktop;
 pub use desktop::*;
 
 #[cfg(target_os = "macos")]
-#[path = "macos.rs"]
+#[path = "macos/mod.rs"]
 mod platform;
 #[cfg(windows)]
-#[path = "windows.rs"]
+#[path = "windows/mod.rs"]
 mod platform;
 
 #[cfg(windows)]
-pub use platform::{
-    Application, activate_window, application, editor_focus_at, foreground_act, input_focus,
-    input_stamp, privacy_masks,
-};
+pub use platform::{input_stamp, privacy_masks, window_class};
+
+#[cfg(any(windows, target_os = "macos"))]
+pub use platform::{activate_window, application, editor_focus_at, foreground_act, input_focus};
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "cursor.rs"]
+pub mod cursor;
+
+#[derive(Serialize)]
+pub struct Application {
+    pub executable: Option<String>,
+    pub app_id: Option<String>,
+    pub windows: Vec<Window>,
+}
 
 /// Call on the macOS main thread before routing character keys from a worker.
 pub fn refresh_keyboard_layout() {
@@ -461,9 +471,10 @@ impl Session {
 
     /// Re-check the capture and target before using cached frame geometry.
     pub fn window(&self) -> Result<Window> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(target_os = "macos")]
+        self.capture.check()?;
+        #[cfg(windows)]
         if let Err(error) = self.capture.check() {
-            #[cfg(windows)]
             if error == "stream_suspended" {
                 self.target()?;
             }

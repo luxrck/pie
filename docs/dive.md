@@ -2,8 +2,6 @@
 
 终端版复用 Pie 的会话循环，支持跨窗口、跨应用操作。**默认会向配置的模型发送主显示器画面和当前目标应用的控件树。** 画面可能含有通知和其他应用内容，控件树可能包含被遮挡的目标窗口文字。请使用可信模型，涉及敏感内容时限定范围。**模型生成的 Python 在本机持久 IPython 中运行，没有沙箱。** 窗口检查只对内置动作生效，不能隔离任意 Python 代码。
 
-Windows 调试请先读 [Dive Windows 交接记录](dive-windows-handoff.md)。
-
 ## 查看运行记录
 
 `pie dive` 默认在当前 Pie 数据根的 `sessions/dive-<时间戳>/` 保留会话，启动时在 stderr 打印实际路径。数据根依次取 `PIE_HOME`、当前目录已有的 `.pie`、用户目录的 `.pie`。记录可能包含邮件、个人信息、工具代码及可见的其他应用内容。敏感任务可加 `--no-save`，退出时丢弃暂存会话并跳过调试文件。这个参数不改变发送给模型的画面范围。
@@ -14,26 +12,30 @@ Windows 调试请先读 [Dive Windows 交接记录](dive-windows-handoff.md)。
 | `dive/trace.jsonl` | 每行一条事件，按 step 关联模型耗时、代码、动作耗时、观察耗时、控件树、窗口、截图文件名和错误 |
 | `dive/0000.png`、`dive/0001.png` | 初始观察及第一次工具调用结束后的观察。只保留准备交给模型的截图，不保存后台连续采样。`--tree-only` 不生成 PNG |
 
-## Windows 前台操控
+## 运行中修正
+
+在启动 Dive 的终端输入一行修正并按回车。Dive 通过 Pie 的 `steer` 通道接收修正，保留原任务和历次修正，以最新要求为准。若模型仍在生成工具调用，会跳过这次待执行的旧调用。已经开始的 Python 代码块会执行完毕。下一步会重新观察界面，继续同一个任务。按 Ctrl+C 可停止任务。
+
+## macOS 和 Windows 前台操控
 
 ```powershell
 pie dive --foreground --app Outlook --timings -t none "新建一封空白邮件，依次单击主题和正文，确认焦点。不要输入或发送。"
 ```
 
-默认仍走后台。加 `--foreground` 后通过 Windows `SendInput` 使用系统鼠标与键盘，关闭虚拟指针，支持 `await cu.key("ctrl+a")` 等应用内组合键。前台模式检查系统最近输入时间和鼠标位置。检测到用户接管会停止本次任务，已输入的字符会保留。系统无法可靠区分所有输入来源，其他自动化程序也可能触发停止。看日志里的 `posted via send_input` 可确认实际投递路径。
+默认使用后台模式。加 `--foreground` 后关闭虚拟指针，使用系统鼠标和键盘。macOS 通过 Quartz 投递事件，日志显示 `posted via cg_event`，Windows 通过 `SendInput` 投递，日志显示 `posted via send_input`。两者均支持应用内组合键。移动鼠标或输入文字不会自动终止任务。回到终端提交修正后，前台模式会尝试重新激活原目标，再获取新观察。
 
-Blender 推荐使用 `--foreground`。其 GHOST 窗口会忽略部分模拟输入，`cu.type` 使用按键和扫描码。遇到中日韩键盘布局时，会尝试临时切换目标窗口到已安装的美式英语布局，结束后请求恢复。无法映射的字符、换行和制表符不会作为快捷键投递。请分开使用 `cu.key("enter")` 等按键。每次 `cu.type` 最多 4096 个 UTF-8 字节。
+Windows 上的 Blender 推荐使用 `--foreground`。其 GHOST 窗口会忽略部分模拟输入，`cu.type` 使用按键和扫描码。遇到中日韩键盘布局时，会尝试临时切换目标窗口到已安装的美式英语布局，结束后请求恢复。无法映射的字符、换行和制表符不会作为快捷键投递。请分开使用 `cu.key("enter")` 等按键。每次 `cu.type` 最多 4096 个 UTF-8 字节。
 
 `--app`、`--window` 启动时及 `cu.open` 选定应用时会请求激活目标窗口。系统可能拒绝激活，出现 `foreground_activation_denied` 时请先把目标窗口切到前台。输入前检查窗口身份、当前前台窗口、遮挡和修饰键状态。目标失去前台时会拒绝该动作，不会自动改投后台。截图范围仍由 `--app` 或 `--window` 决定。使用 `--window` 时新建的独立写信窗口不在范围内，涉及弹窗请用 `--app`。
 
 ## 运行
 
-在仓库根目录执行 `make install`，或只构建 `cargo build -p pie -p pie-dive` 后使用 `./target/debug/pie dive`。macOS 上可用以下命令准备独立环境。
+macOS / Linux 在仓库根目录执行 `make install`。它会安装 IPython，并从本仓库重新构建安装 Python 绑定，即使版本号没有变化。优先使用 uv，也支持 pip。未指定解释器时沿用 `pie dive --print-python` 选中的环境，缺少专用环境且未配置解释器时在 `$PIE_HOME/envs/dive` 创建环境。可以用 `make install PYTHON=/path/to/venv/bin/python` 指定安装目标，运行时用 `--python` 选择同一解释器。只更新 Rust 程序用 `make install SKIP_PYTHON=1`。
 
 ```sh
-uv venv --python 3.12 ~/.pie/envs/dive
-uv pip install --python ~/.pie/envs/dive/bin/python ipython ./bindings/python
-
+make install
+pie dive --print-python
+pie dive --foreground --app Finder "查看当前文件夹"
 pie dive --list-windows
 pie dive "在浏览器里查找资料，然后在文本编辑中新建草稿"
 pie dive --app Finder "查看两个访达窗口的内容"
@@ -57,7 +59,9 @@ pie dive --app 计算器 --tree-only "查看当前显示的数字"
 
 Windows 的 `--app` 和 `cu.open` 支持可执行文件名、已注册的应用显示名称和打包应用 ID。首次查找时读取系统应用目录，安装新应用后可重启 Dive 刷新目录。名称重复时可用 `--window` 指定已打开的窗口。共享宿主的打包应用还会按应用 ID 隔离。
 
-Windows 截图模式默认从系统鼠标所在位置显示独立的橙色指针，空闲时保持原位。移入识别出的文本框时显示工字形，链接上显示手形，进度条上显示圆环。点击波纹会淡出，指针保留到本次任务结束。它不移动系统鼠标，也不代表应用已响应。用 `--no-cursor` 关闭。如果系统无法将指针排除在截图之外，Dive 会跳过显示。
+macOS 和 Windows 后台截图模式默认从系统鼠标所在位置显示独立的橙色指针，空闲时保持原位。移入识别出的文本框时显示工字形，链接上显示手形，进度条上显示忙碌图标。点击波纹会淡出，指针保留到本次任务结束。它不移动系统鼠标，也不代表应用已响应。用 `--no-cursor` 关闭。macOS 使用不接受点击的浮动面板，采集主显示器时会把指针窗口从截图中排除。
+
+macOS 在输入前通过辅助功能接口直接查询原生编辑器焦点，并核对最近点击的位置。焦点不符时跳过输入。遇到网页编辑器、弹窗或无法直接确认的控件时，回到控件树核对。
 
 执行 `await cu.move(x, y); await cu.click()` 后，Windows 在下一次输入文字或按键前核对点击位置与实际获得键盘焦点的原生编辑器。跨单元格、等待或校验失败后仍保留这次点击，直到键盘操作成功、重新点击或观察到目标窗口切换。即使控件树没有列出输入框，标准 Edit、RichEdit 和 Word 文档窗口也可以用这条路径确认焦点。共享同一窗口句柄的多个虚拟输入框仍需控件树区分。
 
@@ -203,7 +207,7 @@ macOS AX → Observer → Semantic Tree ───┘   ├─→ Context → Llm
 ### 进程内分工
 
 - `panel.rs` 在主线程处理面板、焦点和用户确认。记录面板唤起前的目标应用，排除 Dive 自己的窗口。确认结束后重新核验目标。
-- `macos.rs` 持有原生对象，负责 AX 通知、读取和执行。跨线程只传普通值与逻辑 ID。`tree.rs` 生成树和补丁，单写者维护当前状态。
+- `macos/mod.rs` 持有原生对象，负责 AX 通知、读取和执行。跨线程只传普通值与逻辑 ID。`tree.rs` 生成树和补丁，单写者维护当前状态。
 - `runtime.rs` 负责调度和控制权。`context.rs` 选择发给模型的数据，`model.rs` 调用端点并解析输出，`action.rs` 校验动作、串行执行并记录回执。
 - `main.rs` 负责 CLI 与装配，`prompt.md` 定义任务规则和动作词表。先保持平铺文件，采集器和执行器都能换成内存测试实现。
 
