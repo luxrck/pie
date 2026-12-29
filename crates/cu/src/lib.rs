@@ -6,3 +6,35 @@ pub use native::*;
 
 #[cfg(feature = "tool")]
 pub mod tool;
+
+// Both feature sets build independently. Keep the parser and the model's
+// list of special keys in sync without pulling the native backend into Dive.
+#[cfg(any(feature = "native", feature = "tool"))]
+const NAMED_KEYS: &[&str] = &[
+    "enter",
+    "tab",
+    "space",
+    "escape",
+    "backspace",
+    "delete",
+    "left",
+    "right",
+    "up",
+    "down",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+];

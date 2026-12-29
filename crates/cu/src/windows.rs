@@ -1,22 +1,190 @@
 //! Win32 window enumeration, UI Automation and input.
 use super::*;
+#[path = "windows_apps.rs"]
+mod apps;
+pub use apps::{Application, application};
 #[path = "windows_background.rs"]
 mod background;
+pub use background::editor_focus_at;
 #[path = "windows_capture.rs"]
 mod capture;
 pub(super) use background::validate_background;
 pub use capture::Capture;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
         System::Com::*,
         UI::{
             Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, PCWSTR, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, w},
 };
+
+/// Collect only redaction geometry for other apps on the monitor. Fetch
+/// both properties in one UIA request without ever reading names or values.
+pub fn privacy_masks(id: &str) -> Result<Vec<Rect>> {
+    let desktop = Desktop::connect()?;
+    let window = resolve(id)?;
+    let ui = desktop.ui()?;
+    unsafe {
+        let root = ui
+            .automation
+            .ElementFromHandle(handle(&window)?)
+            .map_err(uia_error)?;
+        let cache = ui.automation.CreateCacheRequest().map_err(uia_error)?;
+        cache.SetTreeScope(TreeScope_Element).map_err(uia_error)?;
+        cache
+            .AddProperty(UIA_IsPasswordPropertyId)
+            .map_err(uia_error)?;
+        cache
+            .AddProperty(UIA_BoundingRectanglePropertyId)
+            .map_err(uia_error)?;
+        let controls = ui.automation.ControlViewCondition().map_err(uia_error)?;
+        let elements = root
+            .FindAllBuildCache(TreeScope_Subtree, &controls, &cache)
+            .map_err(uia_error)?;
+        let count = elements.Length().map_err(uia_error)?;
+        if count <= 0 {
+            return Err("empty_privacy_scan".into());
+        }
+        let mut masks = Vec::new();
+        for i in 0..count {
+            let el = elements.GetElement(i).map_err(uia_error)?;
+            if el.CachedIsPassword().map_err(uia_error)?.as_bool() {
+                let bounds = rect(el.CachedBoundingRectangle().map_err(uia_error)?);
+                if bounds.width <= 0 || bounds.height <= 0 {
+                    return Ok(vec![window.bounds]);
+                }
+                masks.push(bounds);
+            }
+        }
+        Ok(masks)
+    }
+}
+
+// UIA tree paths include ancestor names, which can change on every edit.
+// Prefer the provider's runtime ID. Read it only for the focused element.
+fn focus_key(el: &IUIAutomationElement) -> Option<String> {
+    use windows::Win32::System::{Ole::*, Variant::VT_I4};
+    unsafe {
+        let ids = el.GetRuntimeId().ok()?;
+        if ids.is_null() {
+            return None;
+        }
+        let key = (|| {
+            if SafeArrayGetDim(ids) != 1 || SafeArrayGetVartype(ids).ok()? != VT_I4 {
+                return None;
+            }
+            let lo = SafeArrayGetLBound(ids, 1).ok()?;
+            let hi = SafeArrayGetUBound(ids, 1).ok()?;
+            if !(0..64).contains(&hi.checked_sub(lo)?) {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for index in lo..=hi {
+                let mut part: i32 = 0;
+                SafeArrayGetElement(ids, &index, (&raw mut part).cast()).ok()?;
+                parts.push(part);
+            }
+            Some(format!("{parts:?}"))
+        })();
+        let _ = SafeArrayDestroy(ids);
+        key
+    }
+}
+
+/// Query only the focused control. An inactive virtual host may need the
+/// scoped accessibility fallback. Never read text or inspect a different app.
+pub fn input_focus(w: &Window) -> Result<Option<String>> {
+    let desktop = Desktop::connect()?;
+    let root = handle(w)?;
+    let hwnd = background::focus(root)?;
+    unsafe {
+        if !IsWindowEnabled(root).as_bool() || !IsWindowEnabled(hwnd).as_bool() {
+            return Err("disabled_node".into());
+        }
+        let ui = &desktop.ui()?.automation;
+        let el = if background::native_edit(hwnd) || background::window_class(hwnd) == "_wwg" {
+            ui.ElementFromHandle(hwnd).map_err(uia_error)?
+        } else if GetForegroundWindow() == root {
+            ui.GetFocusedElement().map_err(uia_error)?
+        } else {
+            return Ok(None);
+        };
+        if el.CurrentProcessId().ok() != Some(w.pid as i32) || background::focus(root)? != hwnd {
+            return Err("focus_window_mismatch".into());
+        }
+        background::check_element(&el)?;
+        Ok(focus_key(&el))
+    }
+}
+
+/// Only a timestamp and cursor position, never the contents of user input.
+pub fn input_stamp() -> Result<(u32, i32, i32)> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    let mut point = POINT::default();
+    unsafe {
+        if !GetLastInputInfo(&mut last).as_bool() || GetPhysicalCursorPos(&mut point).is_err() {
+            return Err("input_state_unavailable".into());
+        }
+    }
+    Ok((last.dwTime, point.x, point.y))
+}
+
+fn check_interruption(stamp: (u32, i32, i32)) -> Result<()> {
+    if input_stamp()? != stamp
+        || [
+            VK_ESCAPE,
+            VK_LBUTTON,
+            VK_RBUTTON,
+            VK_MBUTTON,
+            VK_XBUTTON1,
+            VK_XBUTTON2,
+        ]
+        .into_iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk.0.into()) } < 0)
+    {
+        return Err("user_takeover".into());
+    }
+    Ok(())
+}
+
+/// Explicitly select a window on open. Never activate as an input retry.
+pub fn activate_window(w: &Window) -> Result<()> {
+    let _dpi = Dpi::enter()?;
+    let hwnd = handle(w)?;
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return Ok(());
+        }
+        if !IsWindowEnabled(hwnd).as_bool() {
+            return Err("window_disabled".into());
+        }
+        let _ = SetForegroundWindow(hwnd);
+        for _ in 0..30 {
+            if GetForegroundWindow() == hwnd && id(hwnd).0 == w.pid {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Err("foreground_activation_denied".into())
+}
+
+/// Input is already in desktop units. Validate the full observed identity
+/// before the foreground backend checks occlusion and performs SendInput.
+pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
+    if matches!(action, Action::Open { .. } | Action::Wait { .. }) || action.target().is_some() {
+        return Err("window_action_required".into());
+    }
+    action.validate(Some(&w.id))?;
+    execute(&Desktop::connect()?, w, action)
+}
 
 pub fn launch_app(name: &str) -> Result<()> {
     shell_open(OpenTarget::App(name), SW_SHOWNOACTIVATE)
@@ -29,13 +197,7 @@ pub fn open(target: OpenTarget<'_>) -> Result<()> {
 fn shell_open(target: OpenTarget<'_>, show: SHOW_WINDOW_CMD) -> Result<()> {
     let path = match target {
         OpenTarget::Path(path) => HSTRING::from(path.as_path()),
-        OpenTarget::App(name) => {
-            if name.to_ascii_lowercase().ends_with(".exe") {
-                HSTRING::from(name)
-            } else {
-                HSTRING::from(format!("{name}.exe"))
-            }
-        }
+        OpenTarget::App(name) => apps::launch_target(name)?,
     };
     let null = PCWSTR::null();
     let code = unsafe { ShellExecuteW(None, w!("open"), &path, null, null, show) }.0 as isize;
@@ -49,9 +211,9 @@ pub fn status() -> Status {
     Status {
         platform: "windows",
         supported: true,
-        accessibility: None,
+        accessibility: Some(Desktop::connect().is_ok_and(|d| d.ui().is_ok())),
         input: None,
-        screen_capture: None,
+        screen_capture: Some(capture::supported()),
         background: true,
     }
 }
@@ -93,9 +255,39 @@ fn id(h: HWND) -> (u32, String) {
     (pid, format!("{pid}:{}", h.0 as usize))
 }
 
+fn shell_surface(h: HWND) -> bool {
+    let mut buf = [0; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    matches!(
+        String::from_utf16_lossy(&buf[..n as usize]).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
 fn window(h: HWND) -> Option<Window> {
+    read_window(h, false)
+}
+
+fn read_window(h: HWND, include_shell: bool) -> Option<Window> {
     unsafe {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return None;
+        }
+        use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let shell = shell_surface(h);
+        if shell && !include_shell {
             return None;
         }
         let mut r = RECT::default();
@@ -120,7 +312,20 @@ fn window(h: HWND) -> Option<Window> {
         let len = GetWindowTextW(h, &mut buf);
         let title = String::from_utf16_lossy(&buf[..len as usize]);
         let (pid, id) = id(h);
-        let (app, process_start) = app_info(pid);
+        // A taskbar still occludes pixels in screen mode, but must never
+        // be considered an Explorer application window or an action target.
+        let (app, process_start) = if shell {
+            (String::new(), None)
+        } else {
+            let (path, start) = app_info(pid);
+            let stem = std::path::Path::new(&path).file_stem().unwrap_or_default();
+            (stem.to_string_lossy().into_owned(), start)
+        };
+        let app = if app.eq_ignore_ascii_case("ApplicationFrameHost") {
+            apps::hosted_app(h).unwrap_or_default()
+        } else {
+            app
+        };
         Some(Window {
             id,
             pid,
@@ -165,12 +370,7 @@ fn app_info(pid: u32) -> (String, Option<u64>) {
             return (String::new(), start);
         }
     }
-    let name = std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    (name, start)
+    (String::from_utf16_lossy(&buf[..len as usize]), start)
 }
 
 pub fn display(anchor: Option<Rect>) -> Result<Window> {
@@ -201,18 +401,76 @@ pub fn display(anchor: Option<Rect>) -> Result<Window> {
 }
 
 pub fn windows() -> Result<Vec<Window>> {
+    enumerate(false)
+}
+
+pub(super) fn screen_stack() -> Result<Vec<Window>> {
+    enumerate(true)
+}
+
+// Only layered windows with WS_EX_TRANSPARENT pass all mouse hits through.
+// WS_EX_TRANSPARENT alone can just specify paint order.
+fn passes_mouse_hits(style: WINDOW_EX_STYLE) -> bool {
+    style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+}
+
+fn enumerate(include_shell: bool) -> Result<Vec<Window>> {
     unsafe extern "system" fn collect(h: HWND, p: LPARAM) -> BOOL {
-        if let Some(w) = window(h) {
+        let (rows, include_shell) = unsafe { &mut *(p.0 as *mut (Vec<Window>, bool)) };
+        if let Some(w) = read_window(h, *include_shell) {
+            // Screen layout and dispatch must agree on the window under a
+            // click-through overlay. Keep privacy masks and explicit window
+            // enumeration intact.
+            if *include_shell
+                && !w.app.is_empty()
+                && !w.sensitive()
+                && passes_mouse_hits(WINDOW_EX_STYLE(
+                    unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32
+                ))
+            {
+                return BOOL(1);
+            }
             // EnumWindows calls this synchronously with our live Vec.
-            unsafe { &mut *(p.0 as *mut Vec<Window>) }.push(w);
+            rows.push(w);
         }
         BOOL(1)
     }
     let _dpi = Dpi::enter()?;
-    let mut rows: Vec<Window> = vec![];
+    let mut rows: (Vec<Window>, bool) = (vec![], include_shell);
     unsafe { EnumWindows(Some(collect), LPARAM((&raw mut rows) as isize)) }
         .map_err(|e| e.to_string())?;
-    Ok(rows)
+    Ok(rows.0)
+}
+
+// Only disabled owners with a visible, owned window in the same process
+// are modal. A floating palette must not redirect the selected target.
+pub(super) fn modal_owners(stack: &[Window]) -> std::collections::BTreeMap<String, String> {
+    let mut dialogs = std::collections::BTreeMap::new();
+    for child in stack {
+        let Some((_, raw)) = child.id.split_once(':') else {
+            continue;
+        };
+        let Ok(raw) = raw.parse::<usize>() else {
+            continue;
+        };
+        let hwnd = HWND(raw as *mut _);
+        let Ok(owner) = (unsafe { GetWindow(hwnd, GW_OWNER) }) else {
+            continue;
+        };
+        if unsafe { IsWindowEnabled(owner).as_bool() } {
+            continue;
+        }
+        let (pid, key) = id(owner);
+        if pid == child.pid
+            && child.process_start.is_some()
+            && stack.iter().any(|w| {
+                w.id == key && w.process_start == child.process_start && w.app == child.app
+            })
+        {
+            dialogs.entry(key).or_insert_with(|| child.id.clone());
+        }
+    }
+    dialogs
 }
 
 fn handle(w: &Window) -> Result<HWND> {
@@ -221,7 +479,7 @@ fn handle(w: &Window) -> Result<HWND> {
             .and_then(|(_, s)| s.parse::<usize>().ok())
             .ok_or("invalid_window")?;
     let h = HWND(n as *mut _);
-    if window(h).as_ref() != Some(w) {
+    if !window(h).is_some_and(|live| live.same_target(w)) {
         return Err("window_changed".into());
     }
     Ok(h)
@@ -238,6 +496,7 @@ impl Drop for Apartment {
 struct Automation {
     automation: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    cache: IUIAutomationCacheRequest,
     _com: Apartment,
 }
 
@@ -269,15 +528,45 @@ impl Desktop {
     fn ui(&self) -> Result<&Automation> {
         self.ui
             .get_or_init(|| unsafe {
+                capture::ensure_mta()?;
                 CoInitializeEx(None, COINIT_MULTITHREADED)
                     .ok()
                     .map_err(|e| e.to_string())?;
                 let com = Apartment;
                 let automation: IUIAutomation =
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|e| e.to_string())?;
+                    CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                        .map_err(uia_error)?;
+                let settings: IUIAutomation2 = automation.cast().map_err(uia_error)?;
+                settings.SetConnectionTimeout(500).map_err(uia_error)?;
+                settings.SetTransactionTimeout(500).map_err(uia_error)?;
                 let walker = automation.ControlViewWalker().map_err(|e| e.to_string())?;
+                // Keep traversal bounded by scan's depth/node limits. Never prefetch
+                // text before checking IsPassword.
+                let cache = automation.CreateCacheRequest().map_err(uia_error)?;
+                cache.SetTreeScope(TreeScope_Element).map_err(uia_error)?;
+                for property in [
+                    UIA_ControlTypePropertyId,
+                    UIA_IsPasswordPropertyId,
+                    UIA_BoundingRectanglePropertyId,
+                    UIA_HasKeyboardFocusPropertyId,
+                    UIA_IsEnabledPropertyId,
+                    UIA_AutomationIdPropertyId,
+                    UIA_NativeWindowHandlePropertyId,
+                    UIA_ToggleToggleStatePropertyId,
+                    UIA_SelectionItemIsSelectedPropertyId,
+                    UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                ] {
+                    cache.AddProperty(property).map_err(uia_error)?;
+                }
+                for pattern in [
+                    UIA_TogglePatternId,
+                    UIA_SelectionItemPatternId,
+                    UIA_ExpandCollapsePatternId,
+                ] {
+                    cache.AddPattern(pattern).map_err(uia_error)?;
+                }
                 Ok(Automation {
+                    cache,
                     automation,
                     walker,
                     _com: com,
@@ -288,7 +577,166 @@ impl Desktop {
     }
 }
 
+// LocalizedControlType is display text and varies with the user's language.
+#[allow(non_upper_case_globals)]
+fn role(kind: UIA_CONTROLTYPE_ID) -> &'static str {
+    match kind {
+        UIA_AppBarControlTypeId => "UIAAppBar",
+        UIA_ButtonControlTypeId => "UIAButton",
+        UIA_CalendarControlTypeId => "UIACalendar",
+        UIA_CheckBoxControlTypeId => "UIACheckBox",
+        UIA_ComboBoxControlTypeId => "UIAComboBox",
+        UIA_CustomControlTypeId => "UIACustom",
+        UIA_DataGridControlTypeId => "UIADataGrid",
+        UIA_DataItemControlTypeId => "UIADataItem",
+        UIA_DocumentControlTypeId => "UIADocument",
+        UIA_EditControlTypeId => "UIATextField",
+        UIA_GroupControlTypeId => "UIAGroup",
+        UIA_HeaderControlTypeId => "UIAHeader",
+        UIA_HeaderItemControlTypeId => "UIAHeaderItem",
+        UIA_HyperlinkControlTypeId => "UIALink",
+        UIA_ImageControlTypeId => "UIAImage",
+        UIA_ListControlTypeId => "UIAList",
+        UIA_ListItemControlTypeId => "UIAListItem",
+        UIA_MenuBarControlTypeId => "UIAMenuBar",
+        UIA_MenuControlTypeId => "UIAMenu",
+        UIA_MenuItemControlTypeId => "UIAMenuItem",
+        UIA_PaneControlTypeId => "UIAPane",
+        UIA_ProgressBarControlTypeId => "UIAProgressIndicator",
+        UIA_RadioButtonControlTypeId => "UIARadioButton",
+        UIA_ScrollBarControlTypeId => "UIAScrollBar",
+        UIA_SemanticZoomControlTypeId => "UIASemanticZoom",
+        UIA_SeparatorControlTypeId => "UIASeparator",
+        UIA_SliderControlTypeId => "UIASlider",
+        UIA_SpinnerControlTypeId => "UIASpinner",
+        UIA_SplitButtonControlTypeId => "UIASplitButton",
+        UIA_StatusBarControlTypeId => "UIAStatusBar",
+        UIA_TabControlTypeId => "UIATab",
+        UIA_TabItemControlTypeId => "UIATabItem",
+        UIA_TableControlTypeId => "UIATable",
+        UIA_TextControlTypeId => "UIAStaticText",
+        UIA_ThumbControlTypeId => "UIAThumb",
+        UIA_TitleBarControlTypeId => "UIATitleBar",
+        UIA_ToolBarControlTypeId => "UIAToolBar",
+        UIA_ToolTipControlTypeId => "UIAToolTip",
+        UIA_TreeControlTypeId => "UIATree",
+        UIA_TreeItemControlTypeId => "UIATreeItem",
+        UIA_WindowControlTypeId => "UIAWindow",
+        _ => "UIAUnknown",
+    }
+}
+
+fn uia_error(e: windows::core::Error) -> String {
+    if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE {
+        "uia_element_unavailable".into()
+    } else if e.code().0 as u32 == UIA_E_TIMEOUT {
+        "uia_timeout".into()
+    } else {
+        e.to_string()
+    }
+}
+
+fn pattern<T>(result: windows::core::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(p) => Ok(Some(p)),
+        Err(e)
+            if e.code() == windows::core::Error::empty().code()
+                || e.code().0 as u32 == UIA_E_NOTSUPPORTED =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(uia_error(e)),
+    }
+}
+
+// Read names and values only for non-password nodes. A label can itself
+// be a separate control with independent protection.
+fn control_name(el: &IUIAutomationElement) -> Result<String> {
+    unsafe {
+        match el.CurrentName() {
+            Ok(name) if !name.is_empty() => return Ok(short(name)),
+            Err(e) if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => return Err(uia_error(e)),
+            _ => (),
+        }
+        if let Ok(label) = el.CurrentLabeledBy()
+            && label.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
+            && let Ok(name) = label.CurrentName()
+            && !name.is_empty()
+        {
+            return Ok(short(name));
+        }
+        Ok(el.CurrentHelpText().map(short).unwrap_or_default())
+    }
+}
+
+fn control_value(el: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let mut values = Vec::new();
+        if let Ok(p) = el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            && let Ok(state) = p.CachedToggleState()
+        {
+            values.push(
+                if state == ToggleState_On {
+                    "checked"
+                } else if state == ToggleState_Off {
+                    "unchecked"
+                } else {
+                    "mixed"
+                }
+                .to_owned(),
+            );
+        }
+        if let Ok(p) =
+            el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            && let Ok(selected) = p.CachedIsSelected()
+        {
+            values.push(
+                if selected.as_bool() {
+                    "selected"
+                } else {
+                    "unselected"
+                }
+                .to_owned(),
+            );
+        }
+        if let Ok(p) =
+            el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            && let Ok(state) = p.CachedExpandCollapseState()
+            && state != ExpandCollapseState_LeafNode
+        {
+            values.push(
+                if state == ExpandCollapseState_Expanded {
+                    "expanded"
+                } else if state == ExpandCollapseState_Collapsed {
+                    "collapsed"
+                } else {
+                    "partially expanded"
+                }
+                .to_owned(),
+            );
+        }
+        if let Ok(text) = el
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|p| p.CurrentValue())
+            && !text.is_empty()
+        {
+            values.push(short(text));
+        } else if let Ok(value) = el
+            .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            .and_then(|p| p.CurrentValue())
+            && value.is_finite()
+        {
+            values.push(value.to_string());
+        }
+        (!values.is_empty()).then(|| values.join(" "))
+    }
+}
+
 impl Backend for Desktop {
+    fn skip_scan_error(error: &str) -> bool {
+        error == "uia_element_unavailable"
+    }
+
     type Element = IUIAutomationElement;
     fn connect() -> Result<Self> {
         Ok(Self {
@@ -298,47 +746,82 @@ impl Backend for Desktop {
         })
     }
     fn root(&self, w: &Window) -> Result<Self::Element> {
-        unsafe { self.ui()?.automation.ElementFromHandle(handle(w)?) }.map_err(|e| e.to_string())
+        let ui = self.ui()?;
+        unsafe {
+            ui.automation
+                .ElementFromHandleBuildCache(handle(w)?, &ui.cache)
+        }
+        .map_err(uia_error)
     }
     fn read(&self, el: &Self::Element) -> Result<Node> {
         unsafe {
-            let protected = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            let protected = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            let kind = el.CachedControlType().map_err(uia_error)?;
+            let mut focused = el.CachedHasKeyboardFocus().ok().map(|b| b.as_bool());
+            // An inactive native EDIT can still own its GUI thread's input.
+            // Never infer virtual control focus from a shared host HWND.
+            let hwnd = el.CachedNativeWindowHandle().unwrap_or_default();
+            let word = !hwnd.0.is_null() && background::word_document(hwnd, kind);
+            if word
+                || (kind == UIA_EditControlTypeId
+                    && !hwnd.0.is_null()
+                    && background::native_edit(hwnd))
+            {
+                focused = Some(background::focus(GetAncestor(hwnd, GA_ROOT)).ok() == Some(hwnd));
+            }
             let mut node = Node {
-                role: el
-                    .CurrentLocalizedControlType()
-                    .map(short)
-                    .map_err(|e| e.to_string())?,
+                role: if word { "UIATextArea" } else { role(kind) }.into(),
+                subrole: word.then(|| "WordDocument".into()),
                 protected,
-                bounds: el.CurrentBoundingRectangle().ok().map(rect),
-                enabled: el.CurrentIsEnabled().ok().map(|b| b.as_bool()),
-                focused: el.CurrentHasKeyboardFocus().ok().map(|b| b.as_bool()),
+                bounds: el.CachedBoundingRectangle().ok().map(rect),
+                enabled: el.CachedIsEnabled().ok().map(|b| b.as_bool()),
+                focused,
+                focus_key: if focused == Some(true) && !protected {
+                    focus_key(el)
+                } else {
+                    None
+                },
                 ..Default::default()
             };
             if !protected {
-                node.name = el.CurrentName().map(short).unwrap_or_default();
-                node.native_id = el.CurrentAutomationId().map(short).unwrap_or_default();
-                node.value = el
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.CurrentValue())
-                    .ok()
-                    .map(short);
+                node.name = control_name(el)?;
+                node.native_id = el.CachedAutomationId().map(short).unwrap_or_default();
+                node.value = control_value(el);
             }
             Ok(node)
         }
     }
     fn children(&self, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>> {
         let mut rows = vec![];
+        if max == 0 {
+            return Ok(rows);
+        }
         unsafe {
-            let mut current = self.ui()?.walker.GetFirstChildElement(el);
-            while rows.len() < max {
+            let ui = self.ui()?;
+            let mut current = ui.walker.GetFirstChildElementBuildCache(el, &ui.cache);
+            for _ in 0..=MAX_NODES {
                 let child = match current {
                     Ok(c) => c,
-                    // A successful UIA call with a null COM object is the end of the list.
+                    // A successful UIA call with a null COM object ends the list.
                     Err(e) if e.code() == windows::core::Error::empty().code() => break,
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(uia_error(e)),
                 };
-                current = self.ui()?.walker.GetNextSiblingElement(&child);
-                rows.push(child);
+                // UIA may list a separate owned dialog as a child of its
+                // owner. Keep per-HWND trees and their screenshot masks separate.
+                let separate = child.CachedControlType().ok() == Some(UIA_WindowControlTypeId)
+                    && child.CachedNativeWindowHandle().is_ok_and(|h| {
+                        !h.0.is_null()
+                            && GetAncestor(h, GA_ROOT) == h
+                            && GetWindow(h, GW_OWNER).is_ok()
+                    });
+                if !separate && rows.len() + 1 == max {
+                    rows.push(child);
+                    break;
+                }
+                current = ui.walker.GetNextSiblingElementBuildCache(&child, &ui.cache);
+                if !separate {
+                    rows.push(child);
+                }
             }
         }
         Ok(rows)
@@ -363,19 +846,26 @@ impl Backend for Desktop {
                 }
                 let result = match action {
                     Action::Press { .. } => {
-                        if let Ok(p) = el
-                            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        if let Some(p) =
+                            pattern(el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(
+                                UIA_InvokePatternId,
+                            ))?
                         {
                             p.Invoke()
-                        } else if let Ok(p) = el
-                            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        } else if let Some(p) =
+                            pattern(el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                UIA_TogglePatternId,
+                            ))?
                         {
                             p.Toggle()
-                        } else {
-                            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        } else if let Some(p) =
+                            pattern(el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                                 UIA_SelectionItemPatternId,
-                            )
-                            .and_then(|p| p.Select())
+                            ))?
+                        {
+                            p.Select()
+                        } else {
+                            return Err("uia_press_unsupported".into());
                         }
                     }
                     Action::Focus { .. } if !self.background => el.SetFocus(),
@@ -391,6 +881,7 @@ impl Backend for Desktop {
             if self.background {
                 return background::perform(self, w, hwnd, action);
             }
+            let mut stamp = input_stamp()?;
             for (x, y) in action.points() {
                 if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
                     return Err("point_obscured".into());
@@ -410,7 +901,62 @@ impl Backend for Desktop {
                     return Err("protected_node".into());
                 }
             }
-            let events = inputs(action)?;
+            let mut restore = None;
+            let mut lengths = Vec::new();
+            let events = if let Action::Type { text } = action
+                && background::window_class(hwnd) == "ghost_windowclass"
+            {
+                // Blender ignores VK_PACKET. Plan the whole string before sending
+                // any key so an unmappable character cannot leave a partial line.
+                let thread = GetWindowThreadProcessId(hwnd, None);
+                let current = GetKeyboardLayout(thread);
+                let layout = if matches!(current.0 as usize & 0x3ff, 4 | 17 | 18) {
+                    // Avoid IME composition for Blender commands. Never install a layout.
+                    let mut installed = [HKL::default(); 64];
+                    let n = GetKeyboardLayoutList(Some(&mut installed)).max(0) as usize;
+                    installed[..n]
+                        .iter()
+                        .copied()
+                        .find(|k| k.0 as usize & 0xffff == 0x409)
+                        .ok_or("blender_requires_english_layout")?
+                } else {
+                    current
+                };
+                let caps = GetKeyState(VK_CAPITAL.0.into()) & 1 != 0;
+                let mut keys =
+                    layout_text(text, caps, |unit| VkKeyScanExW(unit, layout), &mut lengths)?;
+                for event in &mut keys {
+                    let key = &mut event.Anonymous.ki;
+                    let scan = MapVirtualKeyExW(key.wVk.0.into(), MAPVK_VK_TO_VSC, Some(layout));
+                    if scan == 0 {
+                        return Err("text_not_mappable".into());
+                    }
+                    key.wScan = scan as u16;
+                }
+                if layout != current {
+                    check_interruption(stamp)?;
+                    if GetForegroundWindow() != hwnd {
+                        return Err("not_foreground".into());
+                    }
+                    restore = Some(LayoutRestore {
+                        hwnd,
+                        thread,
+                        current,
+                        layout,
+                    });
+                    request_layout(hwnd, layout);
+                    if GetKeyboardLayout(thread) != layout {
+                        return Err("blender_requires_english_layout".into());
+                    }
+                }
+                keys
+            } else {
+                if let Action::Type { text } = action {
+                    lengths.extend(text.chars().map(|c| c.len_utf16() * 2));
+                }
+                inputs(action)?
+            };
+            let mut lengths = lengths.into_iter();
             for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
                 if GetAsyncKeyState(key.0.into()) < 0 {
                     return Err("modifier_held".into());
@@ -419,13 +965,48 @@ impl Backend for Desktop {
             if GetForegroundWindow() != hwnd || id(hwnd).1 != w.id {
                 return Err("not_foreground".into());
             }
-            let sent = SendInput(&events, size_of::<INPUT>() as i32);
-            if sent as usize != events.len() {
-                let releases = cleanup(&events[..sent as usize]);
-                if !releases.is_empty() {
-                    SendInput(&releases, size_of::<INPUT>() as i32);
+            // Keep each Unicode scalar (including surrogate pairs) together.
+            // Do not split a click, drag or chord across SendInput calls.
+            let mut pending = events.as_slice();
+            let typing = matches!(action, Action::Type { .. });
+            let initial_focus = if typing {
+                Some(background::focus(hwnd)?)
+            } else {
+                None
+            };
+            while !pending.is_empty() {
+                check_interruption(stamp)?;
+                if GetForegroundWindow() != hwnd || id(hwnd).1 != w.id {
+                    return Err("not_foreground".into());
                 }
-                return Err(format!("send_input_partial: {sent}/{}", events.len()));
+                if let Some(focus) = initial_focus
+                    && background::focus(hwnd)? != focus
+                {
+                    return Err("focus_window_mismatch".into());
+                }
+                let n = lengths.next().unwrap_or(pending.len());
+                let (batch, rest) = pending.split_at(n);
+                let sent = SendInput(batch, size_of::<INPUT>() as i32);
+                if sent as usize != batch.len() {
+                    let releases = cleanup(&batch[..sent as usize]);
+                    if !releases.is_empty() {
+                        SendInput(&releases, size_of::<INPUT>() as i32);
+                    }
+                    return Err(format!("send_input_partial: {sent}/{}", batch.len()));
+                }
+                pending = rest;
+                if !pending.is_empty() {
+                    let next = input_stamp()?;
+                    if next.1 != stamp.1 || next.2 != stamp.2 {
+                        return Err("user_takeover".into());
+                    }
+                    stamp = next;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            if restore.is_some() {
+                // Let the target consume the final key before restoring its IME.
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
             Ok("send_input")
         }
@@ -570,6 +1151,68 @@ fn cursor((x, y): (i32, i32)) -> Result<INPUT> {
     ))
 }
 
+struct LayoutRestore {
+    hwnd: HWND,
+    thread: u32,
+    current: HKL,
+    layout: HKL,
+}
+
+fn request_layout(hwnd: HWND, layout: HKL) {
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(layout.0 as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            None,
+        );
+    }
+}
+
+impl Drop for LayoutRestore {
+    fn drop(&mut self) {
+        unsafe {
+            if GetWindowThreadProcessId(self.hwnd, None) == self.thread
+                && GetKeyboardLayout(self.thread) == self.layout
+            {
+                request_layout(self.hwnd, self.current);
+            }
+        }
+    }
+}
+
+fn layout_text(
+    text: &str,
+    caps: bool,
+    lookup: impl Fn(u16) -> i16,
+    lengths: &mut Vec<usize>,
+) -> Result<Vec<INPUT>> {
+    let mut events = Vec::new();
+    for c in text.chars() {
+        let unit = u16::try_from(c as u32).map_err(|_| "text_not_mappable")?;
+        let mapping = lookup(unit);
+        // Never turn text into a shortcut (Ctrl, Alt, AltGr) or an Enter/Tab.
+        if c.is_control() || !(0..=0x1ff).contains(&mapping) {
+            return Err("text_not_mappable".into());
+        }
+        let shift = (mapping & 0x100 != 0) ^ (caps && c.is_alphabetic());
+        let key = VIRTUAL_KEY(mapping as u16 & 0xff);
+        if shift {
+            events.push(key_event(VK_SHIFT, false));
+        }
+        events.push(key_event(key, false));
+        events.push(key_event(key, true));
+        if shift {
+            events.push(key_event(VK_SHIFT, true));
+        }
+        lengths.push(if shift { 4 } else { 2 });
+    }
+    Ok(events)
+}
+
 fn inputs(a: &Action) -> Result<Vec<INPUT>> {
     let mut events = vec![];
     match a {
@@ -637,6 +1280,46 @@ fn inputs(a: &Action) -> Result<Vec<INPUT>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_click_through_layers_leave_the_screen_hit_stack() {
+        assert!(passes_mouse_hits(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
+        ));
+        assert!(!passes_mouse_hits(WS_EX_TOPMOST | WS_EX_LAYERED));
+        assert!(!passes_mouse_hits(WS_EX_TRANSPARENT));
+    }
+
+    #[test]
+    fn distinguish_missing_patterns_from_stale_elements() {
+        use windows::core::{Error, HRESULT};
+        assert_eq!(pattern::<()>(Err(Error::empty())), Ok(None));
+        let stale = Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+        let error = pattern::<()>(Err(stale)).unwrap_err();
+        assert!(Desktop::skip_scan_error(&error));
+        assert!(!Desktop::skip_scan_error("uia_press_unsupported"));
+        assert!(!Desktop::skip_scan_error("access_denied"));
+    }
+
+    #[test]
+    fn layout_typing_keeps_shift_balanced_and_rejects_shortcuts() {
+        let mut lengths = Vec::new();
+        let events = layout_text(
+            "aA",
+            false,
+            |u| if u == 97 { 65 } else { 321 },
+            &mut lengths,
+        )
+        .unwrap();
+        assert_eq!(lengths, [2, 4]);
+        assert_eq!(unsafe { events[2].Anonymous.ki.wVk }, VK_SHIFT);
+        assert!(cleanup(&events).is_empty());
+        for mapping in [-1, 0x241, 0x641] {
+            assert!(layout_text("x", false, |_| mapping, &mut vec![]).is_err());
+        }
+        assert!(layout_text("\n", false, |_| 13, &mut vec![]).is_err());
+        assert!(layout_text("😀", false, |_| 0, &mut vec![]).is_err());
+    }
 
     #[test]
     fn release_only_unmatched_keys_and_buttons() {

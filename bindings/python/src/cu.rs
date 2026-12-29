@@ -122,6 +122,54 @@ fn _cu_act(
     )
 }
 
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_input_focus(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let window = decode(window)?;
+    py.detach(|| cu::input_focus(&window))
+        .map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_input_stamp() -> PyResult<(u32, i32, i32)> {
+    cu::input_stamp().map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_editor_focus_at(
+    py: Python<'_>,
+    window: &Bound<'_, PyAny>,
+    x: i32,
+    y: i32,
+) -> PyResult<Option<bool>> {
+    let w = serde_json::from_value(py_to_json(window)?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    py.detach(|| cu::editor_focus_at(&w, x, y))
+        .map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_privacy_masks(py: Python<'_>, window: &str) -> PyResult<Py<PyAny>> {
+    to_py(
+        py,
+        &py.detach(|| cu::privacy_masks(window))
+            .map_err(PyRuntimeError::new_err)?,
+    )
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_application(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    to_py(
+        py,
+        &py.detach(|| cu::application(name))
+            .map_err(PyRuntimeError::new_err)?,
+    )
+}
+
 #[pyfunction]
 fn _cu_launch(py: Python<'_>, name: &str) -> PyResult<()> {
     py.detach(|| cu::launch_app(name))
@@ -129,10 +177,15 @@ fn _cu_launch(py: Python<'_>, name: &str) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn _cu_layout(py: Python<'_>, binding: Option<(u32, u64)>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (binding, app=None))]
+fn _cu_layout(
+    py: Python<'_>,
+    binding: Option<(u32, u64)>,
+    app: Option<&str>,
+) -> PyResult<Py<PyAny>> {
     to_py(
         py,
-        &py.detach(|| cu::desktop_layout(binding))
+        &py.detach(|| cu::scoped_layout(binding, app))
             .map_err(PyRuntimeError::new_err)?,
     )
 }
@@ -151,6 +204,30 @@ fn _cu_map(
     to_py(
         py,
         &cu::map_pointer(decode(bounds)?, frame, decode(action)?).map_err(PyValueError::new_err)?,
+    )
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_activate_window(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()> {
+    let window = decode(window)?;
+    py.detach(|| cu::activate_window(&window))
+        .map_err(PyRuntimeError::new_err)
+}
+
+#[cfg(windows)]
+#[pyfunction]
+fn _cu_foreground_act(
+    py: Python<'_>,
+    window: &Bound<'_, PyAny>,
+    action: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let window = decode(window)?;
+    let action = decode(action)?;
+    to_py(
+        py,
+        &py.detach(|| cu::foreground_act(&window, &action))
+            .map_err(PyRuntimeError::new_err)?,
     )
 }
 
@@ -283,9 +360,23 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_mask_png, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_same_target, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_map, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_activate_window, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_foreground_act, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_desktop_act, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_privacy_masks, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_application, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_input_focus, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_input_stamp, m)?)?;
+    #[cfg(windows)]
+    m.add_function(wrap_pyfunction!(_cu_editor_focus_at, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_launch, m)?)?;
     m.add_class::<Stream>()
 }

@@ -4,8 +4,33 @@ use pie_core::{repl::PythonRepl, tools::Registry};
 /// 桌面工具与 Dive 共用的 pie.cu 初始化代码。
 pub const INIT: &str = include_str!("cu.py");
 
-const DESCRIPTION: &str = "在独立、持久的 IPython 中操作本机桌面。用 w = await cu.open(应用名) 获取或启动应用的唯一窗口，或用 ws = await cu.windows(); print(ws) 列出窗口后选择 w = ws[索引]。用 await cu.observe(w) 查看控件树和截图。支持 await cu.tree(w)、cu.screenshot(w)、cu.click(w, 编号)、cu.press(w, 编号)、cu.focus(w, 编号)、cu.click_at(w, x, y)、cu.move(w, x, y)、cu.drag(w, x1, y1, x2, y2)、cu.scroll(w, x, y, 方向)、cu.type(w, 文本)、cu.key(w, 键名)、cu.wait(毫秒)，均需 await。用 help(cu) 查看接口。";
-const SYSTEM_NOTE: &str = "已加载基于 pie.cu 的 cu。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。输入前确认焦点，优先用 cu.click(w, 编号) 聚焦文本框。坐标点击、拖动和滚动自带移动。按悬停位置接收键盘输入的区域，先用 cu.move 定位再输入。截图会直接发送给模型。";
+const DESCRIPTION: &str = "在独立、持久的 IPython 中用 cu 后台操作本机桌面。传入 Python 代码，用 await cu.open(name) 获取窗口，用 await cu.observe(w) 查看控件树和截图。调用签名和平台限制见系统说明。";
+
+/// Canonical single keys for both the standalone REPL and Dive.
+pub fn key_names() -> String {
+    format!("a-z, 0-9, {}", crate::NAMED_KEYS.join(", "))
+}
+
+fn system_note() -> String {
+    let platform = if cfg!(windows) {
+        "Windows 后台仅允许无修饰的单键，禁止组合键，也不能分别发送修饰键。需要快捷键时改用可见菜单。拖动的 modifiers 只能包含 ctrl、shift。"
+    } else if cfg!(target_os = "macos") {
+        r#"macOS 组合键写成 cu.key(w, "cmd+shift+p") 或 cu.key(w, "p", modifiers=["cmd", "shift"])。按键和拖动可用 cmd、ctrl、alt、shift，使用小写且不重复。"#
+    } else {
+        "本机没有受支持的桌面后端。"
+    };
+    format!(
+        r#"cu 使用持久 IPython，以下方法均需 await。只操作用户指定的窗口，保持后台模式。
+用 w = await cu.open(name) 选择或启动应用。多个窗口时用 await cu.windows(query) 按应用名或标题筛选，省略 query 列出所有窗口。
+cu.observe(w) 输出控件树和截图，cu.tree(w) 只输出树，cu.screenshot(w) 只输出截图。截图会发给模型。界面变化后重新观察。
+cu.key(w, "tab") 每次一个主键，可用 {keys}。单键别名 return 对应 enter，esc 对应 escape。方向键写 left 等，翻页写 pageup 或 pagedown。修饰键不能单独发送。
+{platform}
+cu.type(w, text) 输入非空文本、标点或小数，最多 4096 个 UTF-8 字节，不含 NUL。输入前确认焦点，按悬停位置接收输入的区域先移动鼠标。
+坐标取自最新截图，以左上角为原点，使用整数像素。控件编号不能作为坐标。每次指针操作前先获取截图，点击须连续调用 cu.move(w, x, y) 和 cu.click(w)。
+cu.drag(w, x1, y1, x2, y2, modifiers=[]) 显式指定起终点。cu.scroll(w, x, y, direction, amount=3) 的方向为 up、down、left、right，行数为 1 到 50 的整数。cu.wait(ms) 等待 0 到 10000 毫秒。"#,
+        keys = key_names()
+    )
+}
 
 /// Shared by Dive and the standalone cu REPL, after explicit configuration.
 pub fn default_python() -> String {
@@ -27,7 +52,7 @@ pub fn register(registry: Registry, name: &str) -> Registry {
         .fallback_interpreter(default_python())
         .description(DESCRIPTION)
         .init(INIT)
-        .system_note(SYSTEM_NOTE)
+        .system_note(system_note())
         .send_images(true)
         .register(registry, name)
 }
@@ -53,6 +78,26 @@ mod tests {
     use super::*;
     use pie_core::tools::{Attachment, Ctx, Status};
     use serde_json::json;
+
+    #[test]
+    fn standalone_note_describes_the_window_api() {
+        let note = system_note();
+        assert!(note.contains(&key_names()));
+        for signature in [
+            "cu.click(w)",
+            "cu.drag(w, x1, y1, x2, y2",
+            "cu.scroll(w, x, y",
+            "4096",
+            "10000",
+        ] {
+            assert!(note.contains(signature), "{signature}");
+        }
+        assert!(!note.contains("cu.wheel("));
+        if cfg!(windows) {
+            assert!(note.contains("无修饰的单键"));
+            assert!(!note.contains("cmd+"));
+        }
+    }
 
     #[test]
     fn cu_is_opt_in() {
@@ -106,16 +151,18 @@ try:
             break
         time.sleep(0.1)
     w, = windows
-    await cu.observe(w)
+    # Tk may expose a focused pane before its button.
+    await cu.observe(w, query="Button" if sys.platform == "win32" else None)
     if sys.platform == "win32":
-        result = await cu.click(w, 0)
+        await cu.move(w, 15, 15)
+        result = await cu.click(w)
         assert result["window"] == w.id, result
         try:
-            await cu.click(w, 0)
+            await cu.click(w)
         except ValueError:
             pass
         else:
-            raise AssertionError("stale index accepted")
+            raise AssertionError("click without move accepted")
 finally:
     fixture.terminate()
 "#;

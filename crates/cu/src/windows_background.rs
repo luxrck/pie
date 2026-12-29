@@ -151,38 +151,76 @@ fn pointer(hwnd: HWND, action: &Action) -> Result<Vec<Message>> {
     Ok(events)
 }
 
-fn focus(root: HWND) -> Result<HWND> {
+fn gui_info(root: HWND) -> Result<GUITHREADINFO> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     unsafe {
         let thread = GetWindowThreadProcessId(root, None);
-        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndFocus.0.is_null()
-        {
+        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
             return Err("focus_unavailable".into());
         }
-        if GetAncestor(info.hwndFocus, GA_ROOT) != root {
+        if !info.hwndFocus.0.is_null() && GetAncestor(info.hwndFocus, GA_ROOT) != root {
             return Err("focus_window_mismatch".into());
         }
     }
-    Ok(info.hwndFocus)
+    Ok(info)
+}
+
+pub(super) fn focus(root: HWND) -> Result<HWND> {
+    let hwnd = gui_info(root)?.hwndFocus;
+    if hwnd.0.is_null() {
+        return Err("focus_unavailable".into());
+    }
+    Ok(hwnd)
 }
 
 // A native EDIT or RichEdit owns its input. A WebView or WPF host may
 // represent many fields, including passwords, under a single focus HWND.
-fn native_edit(hwnd: HWND) -> bool {
+pub(super) fn window_class(hwnd: HWND) -> String {
     let mut buf = [0; 256];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-    let name = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+    String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase()
+}
+
+pub(super) fn word_document(hwnd: HWND, kind: UIA_CONTROLTYPE_ID) -> bool {
+    kind == UIA_DocumentControlTypeId && window_class(hwnd) == "_wwg"
+}
+
+// A screenshot click can target a real editor missing from the UIA tree.
+// Never infer focus for a virtual field from its shared host HWND.
+pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
+    let _dpi = Dpi::enter()?;
+    let root = handle(w)?;
+    let child = hit(root, w.pid, (x, y))?;
+    let editor = |hwnd| native_edit(hwnd) || window_class(hwnd) == "_wwg";
+    if !editor(child) {
+        return Ok(focus(root).ok().filter(|&h| editor(h)).map(|_| false));
+    }
+    // PostMessage returns before the receiver has handled the click.
+    for _ in 0..8 {
+        if focus(root).ok() == Some(child) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    verify(root, child, w.pid)?;
+    Ok(Some(
+        focus(root).ok() == Some(child) && hit(root, w.pid, (x, y))? == child,
+    ))
+}
+
+pub(super) fn native_edit(hwnd: HWND) -> bool {
+    let name = window_class(hwnd);
     let class = name.strip_prefix("windowsforms10.").unwrap_or(&name);
     matches!(
         class.split('.').next(),
-        Some("edit" | "richedit" | "richedit20w" | "richedit50w")
+        Some("edit" | "richedit" | "richedit20w" | "richedit20wpt" | "richedit50w")
     )
 }
 
-fn check_element(el: &IUIAutomationElement) -> Result<()> {
+pub(super) fn check_element(el: &IUIAutomationElement) -> Result<()> {
     unsafe {
         if el.CurrentIsPassword().map(|v| v.as_bool()).unwrap_or(true) {
             return Err("protected_node".into());
@@ -222,6 +260,7 @@ impl KeyboardTarget {
             // application is inactive and UIA reports no global keyboard focus.
             if direct
                 && (edit_style
+                    || word_document(hwnd, kind)
                     || [
                         UIA_EditControlTypeId,
                         UIA_ListControlTypeId,
@@ -301,6 +340,213 @@ fn keyboard_messages(action: &Action) -> Result<Vec<Message>> {
     }
 }
 
+fn plain_click(action: &Action) -> bool {
+    matches!(action, Action::Click { button: Button::Left, count: 1, modifiers, .. } if modifiers.is_empty())
+}
+
+// WM_NEXTDLGCTL belongs to the dialog manager. A generic parent (e.g.
+// a browser host) is not necessarily a dialog, even if it contains edits.
+fn containing_dialog(root: HWND, target: HWND, pid: u32) -> Option<HWND> {
+    let thread = unsafe { GetWindowThreadProcessId(root, None) };
+    let mut child = target;
+    for _ in 0..MAX_DEPTH {
+        if child == root || unsafe { GetWindowThreadProcessId(child, None) } != thread {
+            break;
+        }
+        child = unsafe { GetAncestor(child, GA_PARENT) };
+        verify(root, child, pid).ok()?;
+        if window_class(child) == "#32770" {
+            return (unsafe { GetWindowThreadProcessId(child, None) } == thread).then_some(child);
+        }
+    }
+    None
+}
+
+fn direct_editor(desktop: &Desktop, target: HWND, pid: u32) -> Result<bool> {
+    let ui = &desktop.ui()?.automation;
+    unsafe {
+        let el = ui.ElementFromHandle(target).map_err(uia_error)?;
+        check_element(&el)?;
+        let kind = el.CurrentControlType().map_err(uia_error)?;
+        Ok(el.CurrentNativeWindowHandle().ok() == Some(target)
+            && el.CurrentProcessId().ok() == Some(pid as i32)
+            && (kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
+            && el.CurrentIsKeyboardFocusable().is_ok_and(|v| v.as_bool()))
+    }
+}
+
+// A background thread may have no active window, focus or caret after
+// dismissing a popup. This is valid for a click, never for keyboard input.
+fn can_focus(root: HWND, info: &GUITHREADINFO) -> bool {
+    (info.hwndActive == root || info.hwndActive.0.is_null())
+        && info.hwndCapture.0.is_null()
+        && info.hwndMenuOwner.0.is_null()
+}
+
+fn still_pending(root: HWND, target: HWND, old: HWND, info: &GUITHREADINFO, native: bool) -> bool {
+    can_focus(root, info)
+        && info.hwndFocus == old
+        && old != target
+        && (info.hwndCaret == target
+            || (native && (info.hwndCaret.0.is_null() || info.hwndCaret == old)))
+}
+
+// Request focus only through the clicked editor's own dialog. A native
+// Edit/Word HWND has an unambiguous input target even without a caret.
+// Other hosts must provide positive caret evidence. Never redirect keys.
+fn finish_editor_click(
+    desktop: &Desktop,
+    w: &Window,
+    root: HWND,
+    target: HWND,
+    before: GUITHREADINFO,
+    point: (i32, i32),
+) {
+    let old = before.hwndFocus;
+    if !can_focus(root, &before) || old == target {
+        return;
+    }
+    let Some(dialog) = containing_dialog(root, target, w.pid) else {
+        return;
+    };
+    let native = native_edit(target) || window_class(target) == "_wwg";
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let Ok(info) = gui_info(root) else { return };
+        if !can_focus(root, &info) || info.hwndFocus != old {
+            return;
+        }
+        if !still_pending(root, target, old, &info, native) {
+            continue;
+        }
+        // UIA may block. Revalidate the hit and thread state afterwards.
+        if direct_editor(desktop, target, w.pid) == Ok(true)
+            && handle(w) == Ok(root)
+            && hit(root, w.pid, point) == Ok(target)
+            && containing_dialog(root, target, w.pid) == Some(dialog)
+            && gui_info(root).is_ok_and(|now| still_pending(root, target, old, &now, native))
+        {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(dialog),
+                    WM_NEXTDLGCTL,
+                    WPARAM(target.0 as usize),
+                    LPARAM(1),
+                )
+            };
+        }
+        return;
+    }
+}
+
+// Explorer's namespace tree can select the row on a posted mouse down
+// without navigating on mouse up. Only complete a verified row activation,
+// never an expander, context click, edit control or modified selection.
+fn navigation_click(action: &Action) -> Option<(i32, i32)> {
+    match action {
+        Action::Click {
+            x,
+            y,
+            button: Button::Left,
+            count: 1 | 2,
+            modifiers,
+        } if modifiers.is_empty() => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+fn tree_selection(tree: HWND) -> Option<usize> {
+    use windows::Win32::UI::Controls::{TVGN_CARET, TVM_GETEDITCONTROL, TVM_GETNEXTITEM};
+    let query = |msg, param| unsafe {
+        let mut out = 0;
+        let ok = SendMessageTimeoutW(
+            tree,
+            msg,
+            WPARAM(param),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut out),
+        );
+        (ok.0 != 0).then_some(out)
+    };
+    if query(TVM_GETEDITCONTROL, 0)? != 0 {
+        return None;
+    }
+    query(TVM_GETNEXTITEM, TVGN_CARET as usize).filter(|v| *v != 0)
+}
+
+fn selected_row(desktop: &Desktop, tree: HWND, pid: u32) -> Option<Rect> {
+    unsafe {
+        let host = desktop.ui().ok()?.automation.ElementFromHandle(tree).ok()?;
+        let selection = host
+            .GetCurrentPatternAs::<IUIAutomationSelectionPattern>(UIA_SelectionPatternId)
+            .ok()?;
+        let items = selection.GetCurrentSelection().ok()?;
+        if items.Length().ok()? != 1 {
+            return None;
+        }
+        let row = items.GetElement(0).ok()?;
+        if row.CurrentProcessId().ok()? != pid as i32
+            || row.CurrentControlType().ok()? != UIA_TreeItemControlTypeId
+            || row.CurrentIsOffscreen().ok()?.as_bool()
+        {
+            return None;
+        }
+        check_element(&row).ok()?;
+        Some(rect(row.CurrentBoundingRectangle().ok()?))
+    }
+}
+
+fn on_navigation_row(row: Rect, (x, y): (i32, i32)) -> bool {
+    // The hit test separately bounds x to the tree's client area. UIA
+    // exposes only the label, so allow its right-hand whitespace but
+    // exclude expansion glyphs on the left.
+    x >= row.x && row.contains(row.x, y)
+}
+
+fn finish_navigation_click(
+    desktop: &Desktop,
+    w: &Window,
+    root: HWND,
+    tree: HWND,
+    point: (i32, i32),
+) -> bool {
+    if !w.app.eq_ignore_ascii_case("explorer")
+        || window_class(root) != "cabinetwclass"
+        || window_class(tree) != "systreeview32"
+        || window_class(unsafe { GetAncestor(tree, GA_PARENT) }) != "namespacetreecontrol"
+    {
+        return false;
+    }
+    // Allow the queued button-up and Explorer's own navigation to run.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let Some(item) = tree_selection(tree) else {
+        return false;
+    };
+    let Some(row) = selected_row(desktop, tree, w.pid) else {
+        return false;
+    };
+    if !on_navigation_row(row, point)
+        || window(root).as_ref() != Some(w)
+        || hit(root, w.pid, point) != Ok(tree)
+        || tree_selection(tree) != Some(item)
+        || [
+            VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
+        ]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+    {
+        return false;
+    }
+    for (msg, wp, lp) in key_pair(VK_RETURN) {
+        if unsafe { PostMessageW(Some(tree), msg, WPARAM(wp), LPARAM(lp)) }.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn perform(
     desktop: &Desktop,
     w: &Window,
@@ -318,6 +564,11 @@ pub(super) fn perform(
         let point = path.first().copied().ok_or("empty_path")?;
         let hwnd = hit(root, w.pid, point)?;
         (hwnd, pointer(hwnd, action)?)
+    };
+    let previous = if plain_click(action) {
+        gui_info(root).ok()
+    } else {
+        None
     };
     handle(w)?;
     let mut held = Vec::new();
@@ -347,12 +598,147 @@ pub(super) fn perform(
             held.pop();
         }
     }
+    if let Some(point) = navigation_click(action)
+        && finish_navigation_click(desktop, w, root, target, point)
+    {
+        return Ok("post_message_navigation");
+    }
+    if let (Some(old), Action::Click { x, y, .. }) = (previous, action) {
+        finish_editor_click(desktop, w, root, target, old, (*x, *y));
+    }
     Ok("post_message")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_navigation_requires_a_plain_click_on_the_selected_row() {
+        let click = |button, count, modifiers| Action::Click {
+            x: 78,
+            y: 318,
+            button,
+            count,
+            modifiers,
+        };
+        for count in [1, 2] {
+            assert_eq!(
+                navigation_click(&click(Button::Left, count, vec![])),
+                Some((78, 318))
+            );
+        }
+        for action in [
+            click(Button::Right, 1, vec![]),
+            click(Button::Middle, 1, vec![]),
+            click(Button::Left, 1, vec![Modifier::Ctrl]),
+            click(Button::Left, 2, vec![Modifier::Shift]),
+            Action::Move { x: 78, y: 318 },
+        ] {
+            assert_eq!(navigation_click(&action), None);
+        }
+        let row = Rect {
+            x: 61,
+            y: 303,
+            width: 27,
+            height: 31,
+        };
+        assert!(on_navigation_row(row, (78, 318)));
+        assert!(on_navigation_row(row, (100, 319)));
+        assert!(!on_navigation_row(row, (40, 318)));
+        assert!(!on_navigation_row(row, (78, 302)));
+        assert!(!on_navigation_row(row, (78, 334)));
+    }
+
+    #[test]
+    fn only_plain_clicks_can_request_dialog_focus() {
+        let click = |button, count, modifiers| Action::Click {
+            x: 12,
+            y: 24,
+            button,
+            count,
+            modifiers,
+        };
+        assert!(plain_click(&click(Button::Left, 1, vec![])));
+        assert!(!plain_click(&click(Button::Right, 1, vec![])));
+        assert!(!plain_click(&click(Button::Left, 2, vec![])));
+        assert!(!plain_click(&click(Button::Left, 1, vec![Modifier::Shift])));
+        assert!(!plain_click(&Action::Move { x: 12, y: 24 }));
+    }
+
+    #[test]
+    fn caret_repair_requires_unchanged_focus_and_exact_caret_owner() {
+        let hwnd = |id: usize| HWND(id as *mut _);
+        let (root, old, target, other) = (hwnd(1), hwnd(2), hwnd(3), hwnd(4));
+        let info = GUITHREADINFO {
+            hwndActive: root,
+            hwndFocus: old,
+            hwndCaret: target,
+            ..Default::default()
+        };
+        assert!(still_pending(root, target, old, &info, false));
+        for changed in [
+            GUITHREADINFO {
+                hwndActive: other,
+                ..info
+            },
+            GUITHREADINFO {
+                hwndFocus: target,
+                ..info
+            },
+            GUITHREADINFO {
+                hwndFocus: other,
+                ..info
+            },
+            GUITHREADINFO {
+                hwndCaret: old,
+                ..info
+            },
+            GUITHREADINFO {
+                hwndCapture: target,
+                ..info
+            },
+            GUITHREADINFO {
+                hwndMenuOwner: other,
+                ..info
+            },
+        ] {
+            assert!(!still_pending(root, target, old, &changed, false));
+        }
+    }
+
+    #[test]
+    fn inactive_dialog_can_restore_native_focus_but_never_infer_virtual_focus() {
+        let (root, target) = (HWND(1usize as *mut _), HWND(3usize as *mut _));
+        let empty = GUITHREADINFO::default();
+        assert!(still_pending(root, target, HWND::default(), &empty, true));
+        assert!(!still_pending(root, target, HWND::default(), &empty, false));
+        let other = HWND(4usize as *mut _);
+        for busy in [
+            GUITHREADINFO {
+                hwndActive: other,
+                ..empty
+            },
+            GUITHREADINFO {
+                hwndFocus: other,
+                ..empty
+            },
+            GUITHREADINFO {
+                hwndCaret: other,
+                ..empty
+            },
+            GUITHREADINFO {
+                hwndCapture: target,
+                ..empty
+            },
+            GUITHREADINFO {
+                hwndMenuOwner: other,
+                ..empty
+            },
+        ] {
+            assert!(!still_pending(root, target, HWND::default(), &busy, true));
+        }
+    }
 
     #[test]
     fn same_app_overlay_blocks_intermediate_drag_points_only_when_above_target() {

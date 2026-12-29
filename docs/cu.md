@@ -29,7 +29,7 @@ def inspect_window(window_id):
 
 ## 多窗口采集
 
-`cu.desktop_layout()` 返回主显示器的采集源和按前后顺序排列的窗口。显示器源仅供采集，不能直接接收输入。传入 `(pid, process_start)` 时只返回该进程对应的窗口和裁剪范围。Dive 按范围采集，验证控件、窗口归属和截图后，使用 `cu.desktop_act` 将输入发送到实际窗口。普通 CU 的 `cu.observe(w)` 和 `cu.click(w, index)` 用法不变。
+`cu.desktop_layout()` 返回主显示器的采集源和按前后顺序排列的窗口。显示器源仅供采集，不能直接接收输入。传入 `(pid, process_start)` 时只返回该进程对应的窗口和裁剪范围。Dive 按范围采集，验证控件、窗口归属和截图后，使用 `cu.desktop_act` 将输入发送到实际窗口。普通 CU 先 `await cu.observe(w)`，再 `await cu.move(w, x, y)` 和 `await cu.click(w)`。
 
 [桌面范围和输入路由](../crates/cu/src/desktop.rs) 参考 [Freefall 9c899c0](https://github.com/walidboulanouar/freefall/tree/9c899c04a16f013cac4e5ec325580dcf4c4253e4/clients) 的窗口裁剪、遮挡和敏感区域处理。Pie 直接使用自己的 `Window`、`Rect` 和帧坐标转换。应用模式逐窗解码，用 `image` 在黑底上合成后缩放。
 
@@ -50,6 +50,12 @@ pie cu tree --window "$W" --depth 5
 `tree` 给出窗口和按深度优先顺序排列的 `nodes`。通过 `parent` 恢复层次，根节点深度为 0。每个节点包含角色、名称、可选值、全局位置和大小、启用状态、焦点状态及密码标记。角色沿用平台提供的名称。未知属性可能为 null。默认深度上限为 32，最多 512 个节点。因深度或数量限制未展开的树标记为 `truncated`。标为密码的控件会跳过名称、值和子树。普通文本也可能包含敏感信息。
 
 ## 窗口截图与后台操作
+
+Windows 的 `status` 会尝试初始化 UI Automation，并检测 Windows Graphics Capture 与 D3D11 设备是否可用。结果对应 `accessibility` 和 `screen_capture`。输入权限依目标窗口而定，因此 `input` 为 `null`。探测成功仍可能无法读取受保护的窗口。
+
+Windows 的 `windows` 排除最小化、DWM 隐藏、桌面和任务栏窗口。全屏布局仍保留系统窗口的遮挡区域。共享宿主窗口的 `app` 使用打包应用 ID。Python 可调用 `cu.application("计算器")` 查询 `executable`、`app_id` 和已打开的 `windows`，该查询不会启动应用。其他平台返回 `None`。
+
+Windows 原始树使用与系统语言无关的角色，例如 `UIATextField`。精简树去掉前缀和系统标题栏，控件有对应模式时会在标签中显示勾选、选择、展开状态和数值。UIA 连接和单次事务的超时均设置为 500 毫秒，整棵树的读取可能耗时更久。独立对话框有自己的窗口 ID，不会合并进父窗口的控件树。
 
 `windows` 列出窗口，`tree` 读取指定窗口的辅助功能树，`screenshot` 抓取这个窗口当前的画面。Windows 使用 Windows Graphics Capture 和 D3D11，按窗口采集，目标被遮挡时仍能截图。最小化、受保护或不支持采集的窗口可能无法获取画面。macOS 需要 14 及以上版本和屏幕录制权限。可用 `pie cu status` 查看 `screen_capture` 权限和平台是否实现了 `background`。按需抓一张 PNG，无需启动常驻服务。
 
@@ -166,7 +172,7 @@ printf '%s' '{"action":"type","text":"你好，Pie"}' | pie cu act --window "$W"
 | `scroll` | 按行滚动，`dx` 正值向右，`dy` 正值向上。每轴范围为 −100 至 100，默认 0，至少一轴非零。兼容旧字段 `lines`，等价于 `dy` |
 | `key` | 单键或以 `+` 连接的组合键，例如 `cmd+shift+p`。支持小写英文字母、数字、enter、escape、tab、space、backspace、delete、方向键 left/right/up/down、home、end、pageup、pagedown 和 f1 至 f12 |
 | `type` | 向当前焦点输入 Unicode 文本，无须控件 ID。上限为 4096 个 UTF-8 字节，不能是空串或包含 NUL。替换文本可先全选再输入 |
-| `open` | 打开应用或已有目录。macOS 接受应用名或 .app 路径，Windows 接受应用的可执行文件名或 .exe 路径。目标参数不接受 URL 或命令行参数 |
+| `open` | 打开应用或已有目录。macOS 接受应用名或 .app 路径，Windows 接受可执行文件名、已注册的显示名称、打包应用 ID 或 .exe 路径。目标参数不接受 URL 或命令行参数 |
 | `wait` | 暂停当前线程，`ms` 为 0 至 10000 的整数。等待结束不保证界面已就绪 |
 
 不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。前台模式下，修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键按当前键盘布局映射字母和数字。Rust 宿主在工作线程投递字符键前，需要在主线程调用 `pie_cu::refresh_keyboard_layout()`，切换布局后重新调用。内置工具会自动刷新。
@@ -185,7 +191,7 @@ pie cu act --window "$W" <<'JSON'
 JSON
 ```
 
-数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_insert`、`ax_background`、`cg_event_pid`、`ax`、`uia`、`uia_background`、`post_message`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
+数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_insert`、`ax_background`、`cg_event_pid`、`ax`、`uia`、`uia_background`、`post_message`、`post_message_navigation`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
 
 Rust 调用与 CLI 共用同一个执行器。异步宿主应在工作线程中调用阻塞操作。
 
@@ -216,6 +222,8 @@ fn input(window: &str, node: &str) -> Result<()> {
 鼠标事件独立于控件树。键盘输入仍检查焦点及密码标记，无法确认焦点安全时会拒绝输入。
 
 macOS 的控件和事件操作通过 Rust 调用系统框架，打开应用和目录使用系统自带的 `/usr/bin/open`。用 `status` 检查辅助功能与事件发送权限，程序不会弹出授权请求。如有需要，在系统设置的「隐私与安全性 → 辅助功能」检查运行它的宿主或程序。窗口标题不可见时可能只显示应用名。按进程和窗口位置匹配 AX 窗口，多个窗口无法区分时拒绝执行。
+
+Windows 的采集后端在进程内保留一次 COM MTA 引用，使 WinRT 缓存的工厂在采集线程退出后仍然可用。参考 Freefall 的 [Windows 初始化](https://github.com/walidboulanouar/freefall/blob/e2644207c196d70f737a4a4260e30a34baefe470/clients/windows/src/win/mod.rs#L30-L37)。用 `cargo test -p pie-cu winrt_factories_survive_sampler_thread_exit -- --ignored` 验证跨线程重建帧池。
 
 Windows 可在交互式桌面运行 `cargo build -p pie-cu` 和 `.\tests\cu_windows.ps1`，用两个相互遮挡的测试窗口验证截图、帧更新、移动、调整大小和关闭。加上 `-InputTests` 可验证 WinForms 和 WPF 控件输入、修饰键、遮挡拦截和密码框保护，测试窗口可能短暂获得焦点。
 

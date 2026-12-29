@@ -33,9 +33,9 @@ w = ws[0]
 await cu.observe(w)  # 默认最多 150 个控件和一张窗口截图
 ```
 
-可用 `await cu.tree(w, query="Save")` 单独查询控件，或用 `await cu.screenshot(w)` 单独截图。确认目标编号后用 `await cu.click(w, index)`。每次观察会替换旧编号，执行动作后也要重新观察。后台投递成功并不保证界面已经变化。其他接口见 [cu.py](../crates/cu/src/tool/cu.py)，也可用 `from pie import cu as native` 调用同步 API。
+可用 `await cu.tree(w, query="Save")` 单独查询控件，或用 `await cu.screenshot(w)` 单独截图。确认目标位置后用 `await cu.move(w, x, y); await cu.click(w)`。每次观察会替换旧编号，执行动作后也要重新观察。后台投递成功并不保证界面已经变化。其他接口见 [cu.py](../crates/cu/src/tool/cu.py)，也可用 `from pie import cu as native` 调用同步 API。
 
-`cu.press(w, index)` 激活控件，`cu.focus(w, index)` 在 macOS 上请求键盘焦点。先取截图，再在窗口截图像素坐标中使用 `cu.click_at`、`cu.move`、`cu.drag`、`cu.scroll`。单元格内可用 `await cu.wait(200)` 等待 200 毫秒。各动作的参数与 [Dive](dive.md) 相同，普通 CU 需自行观察窗口。任务笔记 `cu.note` 仅由 Dive 提供。
+先取截图，再在窗口截图像素坐标中使用 `cu.move`、`cu.drag`、`cu.scroll`。单元格内可用 `await cu.wait(200)` 等待 200 毫秒。独立 CU 需自行观察窗口，拖动和滚动仍显式传入起点。[Dive](dive.md) 用 `move` 定位后调用 `drag(x, y)` 或 `wheel(direction, amount)`。任务笔记 `cu.note` 仅由 Dive 提供。
 
 ### 注册自定义 REPL
 

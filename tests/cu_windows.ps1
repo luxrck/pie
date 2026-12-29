@@ -62,6 +62,43 @@ function Send-Request($request) {
     Read-Reply
 }
 
+function Test-Observation {
+    $check = [System.Windows.Forms.CheckBox]::new()
+    $check.Checked = $true
+    $bar = [System.Windows.Forms.TrackBar]::new()
+    $bar.Value = 7
+    $bar.Top = 38
+    $combo = [System.Windows.Forms.ComboBox]::new()
+    $combo.Top = 100
+    $dialog = [System.Windows.Forms.Form]::new()
+    try {
+        $red.Controls.AddRange(@($check, $bar, $combo))
+        $red.Refresh()
+        $dialog.Text = 'Pie separate dialog'
+        $dialog.Owner = $red
+        $red.Enabled = $false
+        [void][PieTestWin]::ShowWindow($dialog.Handle, 4)
+        Pump-Messages
+        $tree = Send-Request @{op='tree';depth=5}
+        if ($tree.nodes[0].enabled -or ($tree.nodes | Where-Object name -eq $dialog.Text)) {
+            throw "Owned dialog leaked into pinned window $tree"
+        }
+        foreach ($pair in @(@('UIACheckBox','checked'), @('UIAComboBox','collapsed'), @('UIASlider','[0-9]'))) {
+            if (!($tree.nodes | Where-Object { $_.role -eq $pair[0] -and $_.value -match $pair[1] })) {
+                throw "Missing control state $pair $tree"
+            }
+        }
+    } finally {
+        $dialog.Dispose()
+        $red.Enabled = $true
+        $check.Dispose()
+        $bar.Dispose()
+        $combo.Dispose()
+        Pump-Messages
+    }
+    Write-Host 'Passed UIA states and dialog isolation'
+}
+
 function Test-Background {
     # The covering form belongs to the same process. Don't click through it.
     $blocked = Send-Request @{action='click'; x=80; y=60}
@@ -116,7 +153,7 @@ public class PieInputFilter : IMessageFilter {
     [System.Windows.Forms.Application]::DoEvents()
     $tree = Send-Request @{op='tree';depth=4}
     $node = $tree.nodes | Where-Object name -eq 'PieInvoke' | Select-Object -First 1
-    if (!$node) { throw "Missing button $tree" }
+    if ($node.role -ne "UIAButton") { throw "Missing button $tree" }
     $reply = Send-Request @{action='press';node=$node.id}
     if ($reply.via -ne 'uia_background' -or $red.Tag -ne 'pressed') { throw "Press failed $reply" }
     $button.Dispose()
@@ -145,6 +182,11 @@ public class PieInputFilter : IMessageFilter {
     [System.Windows.Forms.Application]::DoEvents()
     $click = Send-Request @{action='click';x=15;y=20}
     if ($click.via -ne 'post_message') { throw "Edit click failed $click" }
+    $tree = Send-Request @{op='tree';depth=4}
+    $field = $tree.nodes | Where-Object role -eq 'UIATextField' | Select-Object -First 1
+    if (!$field.focused) { throw "Missing edit focus $tree" }
+    $press = Send-Request @{action='press';node=$field.id}
+    if ($press.error -ne 'uia_press_unsupported') { throw "Unexpected Edit press result $press" }
     $text = 'Pie测试'
     $typed = Send-Request @{action='type';text=$text}
     if ($typed.via -ne 'post_message' -or $edit.Text -ne $text) { throw "Typing failed $typed" }
@@ -175,6 +217,10 @@ public class PieInputFilter : IMessageFilter {
     $list.SelectedIndex = 0
     $key = Send-Request @{action='key';key='down'}
     if ($key.via -ne 'post_message' -or $list.SelectedIndex -ne 1) { throw "List navigation failed $key" }
+    $tree = Send-Request @{op='tree';depth=4}
+    if (!($tree.nodes | Where-Object { $_.name -eq 'two' -and $_.value -eq 'selected' })) {
+        throw "Missing list selection $tree"
+    }
     $list.Dispose()
     Write-Host 'Passed background input'
 }
@@ -240,7 +286,14 @@ try {
                 'close' {
                     $first = Send-Request @{op='screenshot'}
                     Assert-Frame $first 'ffff0000'
+                    Test-Observation
+                    if ($InputTests) { Test-Background }
+                    [void][PieTestWin]::ShowWindow($red.Handle, 7)
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $paused = Send-Request @{op='screenshot'}
+                    if ($paused.error -ne 'window_minimized') { throw "Minimized capture returned stale data $paused" }
                     $red.BackColor = 'Lime'
+                    [void][PieTestWin]::ShowWindow($red.Handle, 4)
                     $red.Refresh()
                     [System.Windows.Forms.Application]::DoEvents()
                     Start-Sleep -Milliseconds 350
@@ -249,7 +302,6 @@ try {
                     if ($next.seq -le $first.seq) { throw 'Stale sequence number' }
                     $timeout = Send-Request @{op='screenshot'; after=99999999; wait_ms=80}
                     if ($timeout.error -ne 'frame_timeout') { throw 'Missing frame timeout' }
-                    if ($InputTests) { Test-Background }
                     $red.Left += 40
                     $moved = Send-Request @{op='screenshot'}
                     Assert-Frame $moved 'ff00ff00'

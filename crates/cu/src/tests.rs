@@ -23,6 +23,42 @@ fn window() -> Window {
         },
     }
 }
+
+#[test]
+fn mapped_target_ignores_title_only() {
+    let original = window();
+    let mut live = original.clone();
+    live.title = "An entirely different title".into();
+    assert!(original.same_target(&live));
+    for changed in [
+        Window {
+            pid: 43,
+            ..live.clone()
+        },
+        Window {
+            process_start: Some(1),
+            ..live.clone()
+        },
+        Window {
+            id: "42:10".into(),
+            ..live.clone()
+        },
+        Window {
+            app: "Other".into(),
+            ..live.clone()
+        },
+        Window {
+            bounds: Rect {
+                x: 0,
+                ..live.bounds
+            },
+            ..live
+        },
+    ] {
+        assert!(!original.same_target(&changed));
+    }
+}
+
 impl Backend for Fake {
     type Element = usize;
     fn connect() -> Result<Self> {

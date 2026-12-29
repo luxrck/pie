@@ -147,11 +147,18 @@ def tool_namespace():
 
     path = Path(__file__).resolve().parents[3] / "crates/cu/src/tool/cu.py"
     namespace = {"emit_image": lambda png: None}
-    exec(compile(path.read_text(), str(path), "exec"), namespace)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
     return namespace
 
 
-def test_standalone_tool_uses_same_guarded_activation(monkeypatch, tool_namespace):
+def test_type_limit_counts_utf8_bytes_before_dispatch(tool_namespace):
+    import asyncio
+
+    with pytest.raises(ValueError, match="4096.*4098"):
+        asyncio.run(tool_namespace["cu"].type(None, "冰" * 1366))
+
+
+def test_standalone_tool_requires_fresh_move(monkeypatch, tool_namespace):
     import asyncio
 
     tool = tool_namespace["cu"]
@@ -162,34 +169,28 @@ def test_standalone_tool_uses_same_guarded_activation(monkeypatch, tool_namespac
     events = []
     shot = dict(window=window, width=400, height=200, frame="token", png=b"fixture")
     monkeypatch.setattr(cu, "screenshot", lambda _: shot)
+    monkeypatch.setattr(cu, "windows", lambda: [window])
     monkeypatch.setattr(cu, "tree", lambda _: dict(window=window, nodes=nodes, truncated=False))
 
     def send(window_id, action, frame):
         assert frame == "token"
         events.append(action)
-        if action["action"] == "press" and action["node"] == "label":
-            raise RuntimeError("action[0]: ax_press_unsupported")
         return dict(via="fake")
 
     monkeypatch.setattr(cu, "act", send)
 
     async def exercise():
         await tool.observe(w)
-        await tool.click(w, 0)
-        assert events == [dict(action="press", node="label"), dict(action="click", x=50, y=25)]
+        assert not hasattr(tool, "click_at")
         with pytest.raises(ValueError):
-            await tool.click(w, 0)
-        node["parent"] = "button"
-        nodes.append(dict(id="button", role="AXButton", name="Sidebar"))
-        await tool.observe(w)
-        await tool.click(w, 0)
-        assert events[-1] == dict(action="press", node="button")
-        node["role"] = "AXTextField"
-        await tool.observe(w)
-        await tool.click(w, 0)
-        assert events[-1] == dict(action="focus", node="label")
-        with pytest.raises(ValueError, match="未获得焦点"):
-            await tool.type(w, "private")
+            await tool.click(w)
+        await tool.move(w, 50, 25)
+        await tool.click(w)
+        assert events == [dict(action="move", x=50, y=25), dict(action="click", x=50, y=25)]
+        with pytest.raises(ValueError):
+            await tool.click(w)
+        assert not hasattr(tool, "press")
+        assert not hasattr(tool, "focus")
 
     asyncio.run(exercise())
 
@@ -220,7 +221,7 @@ def test_finder_keyboard_followups_require_the_intended_surface(tool_namespace):
         ns["_observation"](w, dict(window=dict(window, process_start=456), nodes=[]), None, 0)
 
 
-def test_canvas_focus_survives_only_the_dirty_title_marker(tool_namespace):
+def test_canvas_focus_survives_title_changes(tool_namespace):
     ns = tool_namespace
     w = ns["_Window"](1, "1:5", "Blender", "Ice", 123)
 
@@ -235,9 +236,8 @@ def test_canvas_focus_survives_only_the_dirty_title_marker(tool_namespace):
     check = ns["_check_input"]
     args = observe("Ice"), dict(action="key", key="enter"), dict(action="type", text="test")
     check(observe("* Ice"), *args)
+    check(observe("Another"), *args)
     with pytest.raises(ValueError, match="目标窗口已变化"):
-        check(observe("Another"), *args)
-    with pytest.raises(ValueError, match="输入焦点已变化"):
         check(observe("* Ice", 500), *args)
 
 

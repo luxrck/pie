@@ -13,6 +13,12 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+#[cfg(windows)]
+pub use platform::{
+    Application, activate_window, application, editor_focus_at, foreground_act, input_focus,
+    input_stamp, privacy_masks,
+};
+
 /// Call on the macOS main thread before routing character keys from a worker.
 pub fn refresh_keyboard_layout() {
     #[cfg(target_os = "macos")]
@@ -49,6 +55,17 @@ pub struct Window {
     pub bounds: Rect,
 }
 
+impl Window {
+    // Titles are content. Geometry and process identity bind a mapped action.
+    fn same_target(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.pid == other.pid
+            && self.app == other.app
+            && self.process_start == other.process_start
+            && self.bounds == other.bounds
+    }
+}
+
 #[derive(Debug, Serialize, Default, Clone)]
 pub struct Node {
     pub id: String,
@@ -64,6 +81,8 @@ pub struct Node {
     pub bounds: Option<Rect>,
     pub enabled: Option<bool>,
     pub focused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_key: Option<String>,
     pub protected: bool,
     #[serde(skip)]
     native_id: String,
@@ -443,7 +462,13 @@ impl Session {
     /// Re-check the capture and target before using cached frame geometry.
     pub fn window(&self) -> Result<Window> {
         #[cfg(any(windows, target_os = "macos"))]
-        self.capture.check()?;
+        if let Err(error) = self.capture.check() {
+            #[cfg(windows)]
+            if error == "stream_suspended" {
+                self.target()?;
+            }
+            return Err(error);
+        }
         self.target()
     }
 
@@ -475,6 +500,8 @@ impl Session {
         {
             // A suspended stream has no current pixels, but may resume
             // during the requested wait. Keep input gated on window().
+            #[cfg(windows)]
+            self.capture.check_visibility()?;
             self.target()?;
             let (seq, png) = self
                 .capture
@@ -999,37 +1026,7 @@ fn chord(key: &str) -> Result<(Vec<Modifier>, &str)> {
     let key = parts.next_back().unwrap();
     let alnum = key.len() == 1
         && (key.as_bytes()[0].is_ascii_lowercase() || key.as_bytes()[0].is_ascii_digit());
-    if !alnum
-        && !matches!(
-            key,
-            "enter"
-                | "tab"
-                | "space"
-                | "escape"
-                | "backspace"
-                | "delete"
-                | "left"
-                | "right"
-                | "up"
-                | "down"
-                | "home"
-                | "end"
-                | "pageup"
-                | "pagedown"
-                | "f1"
-                | "f2"
-                | "f3"
-                | "f4"
-                | "f5"
-                | "f6"
-                | "f7"
-                | "f8"
-                | "f9"
-                | "f10"
-                | "f11"
-                | "f12"
-        )
-    {
+    if !alnum && !crate::NAMED_KEYS.contains(&key) {
         return Err("unknown_key".into());
     }
     let mods = parts

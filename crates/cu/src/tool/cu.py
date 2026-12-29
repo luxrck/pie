@@ -14,6 +14,30 @@ class _Window(_NamedTuple):
     process_start: int = None
 
 
+def _ref(window):
+    return _Window(window["pid"], window["id"], window["app"], window["title"], window.get("process_start"))
+
+
+async def _find_or_launch(name, find, launch):
+    # A Windows starter may show a temporary window before handing off.
+    # See Freefall's clients/windows/src/launch.rs, find_or_open.
+    info = _native.application(name)
+    window = find(info)
+    if window:
+        return window
+    launch(name)
+    deadline = _now() + (20 if info is not None else 12)
+    previous = None
+    while _now() < deadline:
+        await _aio.sleep(.2)
+        window = find(_native.application(name))
+        identity = (window.id, window.process_start) if window else None
+        if window and (info is None or identity == previous):
+            return window
+        previous = identity
+    raise RuntimeError(f"等待 {name} 窗口超时，请检查应用后重试")
+
+
 def _table(snapshot, image, query="", limit=150):
     table = _native.compact_tree(snapshot, image and image["width"], image and image["height"],
                                  limit=limit, query=query or "")
@@ -44,11 +68,14 @@ class _Frame(_NamedTuple):
     busy: bool
     sheet: bool
     focus: tuple
-    parents: dict
     editor: bool
     protected: bool
     app_is_finder: bool
     scene: object = None
+    uia: bool = False
+    window: dict = None
+    cursor_regions: tuple = ()
+    focus_key: str = None
 
 
 def _controls_at(rows, x, y):
@@ -83,7 +110,8 @@ def _image_fingerprint(png):
     return hash(tuple(parts)) if parts else hash(png)
 
 
-def _observation(w, snapshot, image, started, query="", limit=150, *, surface=None, image_hash=None):
+def _observation(w, snapshot, image, started, query="", limit=150, *, surface=None, image_hash=None,
+                 table_image=None):
     window = snapshot["window"]
     if (window["id"] != w.id or window["pid"] != w.pid or window["app"] != w.app
             or window.get("process_start") != w.process_start):
@@ -95,27 +123,35 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
     # A desktop image has already been masked across all windows. Its rows
     # use the display or the private crop as their coordinate system.
     table = snapshot if surface is None else dict(snapshot, window=surface)
-    rows, truncated = _table(table, image, query, limit)
-    busy = any(n["role"].casefold() in ("axprogressindicator", "progressbar", "axbusyindicator")
+    rows, truncated = _table(table, table_image or image, query, limit)
+    busy = any(n["role"].casefold() in ("axprogressindicator", "uiaprogressindicator", "progressbar", "axbusyindicator")
                for n in nodes)
     sheet = bool(nodes and nodes[0]["role"] == "AXSheet")
     # Keep focus from the full snapshot even if a query or the table cap hid it.
     focused = [n for n in nodes if n.get("focused")]
-    fields = [n for n in focused if n["role"].removeprefix("AX") in _EDITABLE]
+    fields = [n for n in focused if n["role"].removeprefix("AX").removeprefix("UIA") in _EDITABLE]
     protected = any(n.get("protected") for n in focused)
-    focus = tuple(n["id"] for n in fields or focused)
-    # Canvas apps can expose only the window itself as focused. Its AX ID
-    # includes the title, which changes on the very first edit. Compare the
-    # title separately in _check_input and retain exact IDs for all children.
-    if (len(focused) == 1 and focused[0] is nodes[0] and nodes[0]["role"] == "AXWindow"
+    owners = fields or focused
+    focus = tuple(n["id"] for n in owners)
+    focus_key = owners[0].get("focus_key") if len(owners) == 1 else None
+    # Canvas apps may expose only the window as focused. Its tree path can
+    # change on every title update. Retain exact IDs for child controls.
+    if (len(focused) == 1 and focused[0] is nodes[0] and nodes[0]["role"] in ("AXWindow", "UIAWindow")
             and nodes[0].get("depth") == 0 and nodes[0].get("name") == window["title"]):
         root = nodes[0]
         focus = ((w.id, w.process_start, root.get("subrole"), root.get("bounds")),)
-    parents = {n["id"]: n.get("parent") for n in nodes}
     editor = bool(nodes and nodes[0]["role"] == "AXTextField" and nodes[0].get("depth") == 0)
     fingerprint = (window["title"], rows, image_hash)
+    # Keep desktop-space geometry even for editors omitted from the model's
+    # compact table. Do not retain their text or send it to the overlay.
+    regions = tuple((n["bounds"], n["role"]) for n in nodes
+                    if n.get("bounds") and n["role"] in (
+                        "UIATextField", "UIATextArea", "UIASearchField", "UIALink",
+                        "UIAButton", "UIAProgressBar") and n.get("enabled") is not False)
     return _Frame(started, window["title"], rows, truncated, image, fingerprint,
-                  busy, sheet, focus, parents, editor, protected, w.app in ("Finder", "访达", "訪達"))
+                  busy, sheet, focus, editor, protected, w.app in ("Finder", "访达", "訪達"),
+                  uia=bool(nodes and nodes[0]["role"].startswith("UIA")), window=window,
+                  cursor_regions=regions, focus_key=focus_key)
 
 
 def _same_control(row, other):
@@ -124,38 +160,50 @@ def _same_control(row, other):
             and (row["role"] in _EDITABLE or row["label"] == other["label"]))
 
 
-def _verify_pointer(action, old, current):
-    if not old.image or not current.image:
+def _same_window(before, after):
+    # Titles are presentation state. Keep owner, HWND and geometry exact.
+    return before == after or dict(before, title=after["title"]) == after
+
+
+def _pointer_window(before, windows):
+    for window in windows:
+        if _same_window(before, window):
+            return window
+    raise ValueError("目标窗口已变化，请重新观察")
+
+
+def _verify_pointer(action, old):
+    if not old.image:
         raise ValueError("纯控件树模式不能使用截图坐标")
-    if current.sheet or old.sheet:
+    if old.sheet:
         raise ValueError("附属面板已打开，请使用键盘或面板控件")
-    if current.title != old.title or current.image["frame"] != old.image["frame"]:
-        raise ValueError("窗口已变化，已跳过坐标操作")
     for suffix in ("1", "2") if action["action"] == "drag" else ("",):
         x, y = action["x" + suffix], action["y" + suffix]
         if not (0 <= x < old.image["width"] and 0 <= y < old.image["height"]):
             raise ValueError("坐标不在截图范围内")
-        if _controls_at(old.rows, x, y) != _controls_at(current.rows, x, y):
-            raise ValueError("目标控件已变化，已跳过坐标操作")
-    before, after = old.image["png"], current.image["png"]
-    if before != after and not _native.same_target(action, before, after):
-        raise ValueError("目标区域已变化，已跳过坐标操作，请根据新画面重新决定")
 
 
 def _check_input(current, previous, last, action):
     if current.protected:
         raise ValueError("焦点位于受保护控件，已跳过输入")
-    if previous.title.removeprefix("* ") != current.title.removeprefix("* "):
+    if previous.window and current.window and not _same_window(previous.window, current.window):
         raise ValueError("目标窗口已变化，已停止后续输入")
     # Finder resizes the standalone rename editor as its value grows.
     # Native routing independently verifies its identity and owning window.
     if last and last["action"] == "type" and previous.editor and current.editor and current.focus:
         return
-    if last and last["action"] == "focus":
-        if last["node"] not in current.focus:
-            raise ValueError("目标输入框未获得焦点，已跳过输入")
-        return
     if last and last["action"] == "click":
+        if (last.get("button", "left") == "left"
+                and previous.image and previous.window and current.window and not current.sheet
+                and hasattr(_native, "editor_focus_at") and (current.uia or not current.rows)):
+            # Use the original screenshot mapping even if a popup has moved
+            # the app crop. Only a native editor can confirm a missing UIA hit.
+            point = _native.map_pointer(previous.image, dict(action="move", x=last["x"], y=last["y"]))
+            matched = _native.editor_focus_at(current.window, point["x"], point["y"])
+            if matched is False:
+                raise ValueError("点击位置与实际输入焦点不符，已跳过输入")
+            if matched and not current.focus:
+                return
         x, y = last["x"], last["y"]
         before = _controls_at(previous.rows, x, y)
         after = _controls_at(current.rows, x, y)
@@ -163,9 +211,9 @@ def _check_input(current, previous, last, action):
         # redirect a draft from an AXWebArea into the previous subject field.
         # A nested native editor takes precedence over its web container.
         native = any(r["role"] in _EDITABLE for r in before + after)
-        web = any(r["role"] == "WebArea" for r in before + after)
+        web = any(r["role"] in ("WebArea", "Document") for r in before + after)
         if native or web:
-            roles = _EDITABLE if native else ("WebArea",)
+            roles = _EDITABLE if native else ("WebArea", "Document")
             for row in after:
                 if (not current.sheet and last.get("button", "left") == "left"
                         and row["role"] in roles and row["focused"] and row["id"] in current.focus
@@ -183,100 +231,34 @@ def _check_input(current, previous, last, action):
                 return
             if action["action"] == "type":
                 raise ValueError("尚未确认面板或编辑框已打开，已跳过输入")
-    if previous.sheet != current.sheet or previous.focus != current.focus:
+    same_focus = (previous.focus_key == current.focus_key if previous.focus_key and current.focus_key
+                  else previous.focus == current.focus)
+    if previous.sheet != current.sheet or not same_focus:
         raise ValueError("输入焦点已变化，已跳过输入，请重新观察")
-    if not last and not current.focus and (
-            current.rows != previous.rows or (action.get("key") in ("enter", "space")
-                                              and current.fingerprint != previous.fingerprint)):
-        raise ValueError("窗口内容已变化，已跳过输入，请根据新画面重新决定")
 
 
-def _activation(row, presented, current):
-    # A label or icon can be the visible child of a native button. Match
-    # only a verified, enabled ancestor from the same displayed table.
-    if row["role"] in ("StaticText", "Image"):
-        parent = row["id"]
-        for _ in range(4):
-            parent = presented.parents.get(parent)
-            if not parent:
-                break
-            candidate = next((r for r in presented.rows if r["id"] == parent), None)
-            if candidate and candidate["role"] in ("Button", "Link", "CheckBox", "RadioButton", "MenuItem"):
-                if candidate["disabled"] or not any(_same_control(candidate, r) for r in current.rows):
-                    raise ValueError("父控件已变化或不可用，已跳过点击")
-                return dict(action="press", node=parent)
-    return dict(action="focus" if row["role"] in _EDITABLE else "press", node=row["id"])
-
-
-def _dispatch(action, presented, previous, last, capture, send):
-    """Validate against the displayed target. Only unsupported AXPress can fall back."""
-    method = action["action"]
-    current = capture()
-    if method in _POINTER:
-        _verify_pointer(action, presented, current)
-    elif method in ("key", "type"):
-        _check_input(current, previous, last, action)
-    else:
-        row = next((r for r in presented.rows if r["id"] == action["node"]), None)
-        if (not row or current.title != presented.title or current.sheet != presented.sheet
-                or not any(_same_control(row, r) for r in current.rows)):
-            raise ValueError("控件已经变化，已跳过点击，请根据新画面重新决定")
-        if method == "activate":
-            action = _activation(row, presented, current)
-    try:
-        return send(action), current, action
-    except RuntimeError as exc:
-        if (method != "activate" or action["action"] != "press"
-                or str(exc) not in ("action[0]: ax_press_unsupported", "ax_press_unsupported") or not presented.image
-                or not row["rect"] or row["role"] not in (
-                    "StaticText", "Cell", "Row", "Button", "Link", "Image", "MenuItem")):
-            raise
-    x, y, width, height = row["rect"]
-    if width <= 0 or height <= 0:
-        raise ValueError("控件没有可点击区域")
-    click = dict(action="click", x=x + width // 2, y=y + height // 2)
-    current = capture()
-    _verify_pointer(click, presented, current)
-    return send(click), current, click
+def _pointer_frame(action, presented):
+    _verify_pointer(action, presented)
+    window = _pointer_window(presented.window, _native.windows())
+    return presented._replace(window=window, title=window["title"])
 
 
 class _Controls:
-    def _node(self, w, index):
-        rows = self._tables.get(w, ())
-        if not isinstance(index, int) or not 0 <= index < len(rows) or rows[index]["disabled"]:
-            raise ValueError("控件不存在或不可用，请重新观察")
-        return rows[index]["id"]
-
-    async def click(self, w, index):
-        """Activate a control by its current index."""
-        return await self._send(w, dict(action="activate", node=self._node(w, index)))
-
-    async def press(self, w, index):
-        return await self._send(w, dict(action="press", node=self._node(w, index)))
-
-    async def focus(self, w, index):
-        return await self._send(w, dict(action="focus", node=self._node(w, index)))
-
-    async def click_at(self, w, x, y, count=1, button="left", modifiers=None):
-        """Click in screenshot pixels."""
-        return await self._send(w, dict(action="click", x=x, y=y, count=count,
-                                        button=button, modifiers=modifiers or []))
+    async def click(self, w):
+        return await self._send(w, dict(action="click"))
 
     async def move(self, w, x, y):
         """For hover-routed editors like Blender, move into the intended area before typing."""
         return await self._send(w, dict(action="move", x=x, y=y))
 
-    async def drag(self, w, x1, y1, x2, y2, modifiers=None):
-        return await self._send(w, dict(action="drag", x1=x1, y1=y1, x2=x2, y2=y2,
-                                        modifiers=modifiers or []))
-
-    async def scroll(self, w, x, y, direction, amount=3):
+    @staticmethod
+    def _scroll(direction, amount):
         """Scroll up, down, left or right by 1–50 lines."""
         if not 1 <= amount <= 50:
             raise ValueError("滚动行数须在 1–50 之间")
         dx, dy = {"up": (0, amount), "down": (0, -amount),
                   "left": (-amount, 0), "right": (amount, 0)}[direction]
-        return await self._send(w, dict(action="scroll", x=x, y=y, dx=dx, dy=dy))
+        return dict(action="scroll", dx=dx, dy=dy)
 
     async def wait(self, ms):
         if not 0 <= ms <= 10000:
@@ -284,6 +266,9 @@ class _Controls:
         await _aio.sleep(ms / 1000)
 
     async def type(self, w, text):
+        size = len(text.encode("utf-8"))
+        if size > 4096:
+            raise ValueError(f"cu.type 单次上限为 4096 个 UTF-8 字节，本次 {size} 字节，未投递")
         return await self._send(w, dict(action="type", text=text))
 
     async def key(self, w, key, modifiers=None):
@@ -296,9 +281,16 @@ class _Computer(_Controls):
     """Persistent desktop tool. Observe again after a UI change."""
 
     def __init__(self):
-        self._tables = {}
         self._observations = {}
         self._inputs = {}
+        self._moved = None
+
+    async def drag(self, w, x1, y1, x2, y2, modifiers=None):
+        return await self._send(w, dict(action="drag", x1=x1, y1=y1, x2=x2, y2=y2,
+                                        modifiers=modifiers or []))
+
+    async def scroll(self, w, x, y, direction, amount=3):
+        return await self._send(w, dict(self._scroll(direction, amount), x=x, y=y))
 
     async def windows(self, query=""):
         return [_Window(v["pid"], v["id"], v["app"], v["title"], v.get("process_start")) for v in _native.windows()
@@ -306,25 +298,22 @@ class _Computer(_Controls):
 
     async def open(self, name):
         """Select the unique window of an app or launch it by name."""
-        deadline = _now() + 12
-        launched = False
-        while _now() < deadline:
-            matches = [v for v in await self.windows() if v.app.casefold() == name.casefold()]
-            if len(matches) == 1:
-                return matches[0]
-            if matches:
+        self._moved = None
+
+        def find(info):
+            rows = info["windows"] if info is not None else [
+                v for v in _native.windows() if v["app"].casefold() == name.casefold()]
+            if len(rows) > 1:
                 raise ValueError("匹配到多个窗口，请通过窗口列表选择具体窗口")
-            if not launched:
-                _native.open(name)
-                launched = True
-            await _aio.sleep(0.2)
-        raise RuntimeError(f"等待 {name} 窗口超时，请检查应用后重试")
+            return _ref(rows[0]) if rows else None
+
+        return await _find_or_launch(name, find, _native.open)
 
     async def observe(self, w, *, tree=True, screenshot=True, query=None, limit=150):
         """Print the indexed tree and/or emit a screenshot."""
         if not (tree or screenshot):
             raise ValueError("请选择控件树或截图")
-        self._tables.pop(w, None)
+        self._moved = None
         self._observations.pop(w, None)
         self._inputs.pop(w, None)
         obs = self._capture(w, screenshot, query, limit)
@@ -333,7 +322,6 @@ class _Computer(_Controls):
             print(_format_table(obs.rows) or "(empty tree)")
             if obs.truncated:
                 print("(truncated)")
-            self._tables[w] = obs.rows
         if screenshot:
             emit_image(obs.image["png"])
         self._observations[w] = (obs, query, limit)
@@ -350,20 +338,30 @@ class _Computer(_Controls):
         await self.observe(w, tree=False)
 
     async def _send(self, w, action):
-        obs, query, limit = self._observations.pop(w, (None, "", 150))
-        self._tables.pop(w, None)
+        moved, self._moved = self._moved, None
+        if action["action"] == "click":
+            if not moved or moved[0] != w:
+                raise ValueError("请先在目标窗口执行 await cu.move(w, x, y)")
+            _, x, y, obs, query, limit = moved
+            action = dict(action="click", x=x, y=y)
+        else:
+            obs, query, limit = self._observations.pop(w, (None, "", 150))
         if action["action"] in _POINTER and not (obs and obs.image):
             raise ValueError("请先获取目标窗口截图")
         previous, last = self._inputs.pop(w, (obs, None))
         if previous is None:
             previous = self._capture(w, False, query, limit)
         frame = obs.image["frame"] if obs and obs.image else None
-        result, current, sent = _dispatch(
-            action, obs, previous, last,
-            lambda: self._capture(w, bool(frame), query, limit),
-            lambda a: _native.act(w.id, a, frame=frame))
+        if action["action"] in _POINTER:
+            current = _pointer_frame(action, obs)
+        else:
+            current = self._capture(w, False, query, limit)
+            _check_input(current, previous, last, action)
+        result = _native.act(w.id, action, frame=frame)
+        if action["action"] == "move":
+            self._moved = (w, action["x"], action["y"], current, query, limit)
         # Never retain the previously typed text for follow-up focus checks.
-        self._inputs[w] = (current._replace(image=None), {k: v for k, v in sent.items() if k != "text"})
+        self._inputs[w] = (current._replace(image=None), {k: v for k, v in action.items() if k != "text"})
         return result
 
 

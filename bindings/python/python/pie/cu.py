@@ -7,11 +7,22 @@ from . import _pie_rs as _rs
 status = _rs._cu_status
 windows = _rs._cu_windows
 refresh_keyboard_layout = _rs._cu_refresh_layout
+input_focus = getattr(_rs, "_cu_input_focus", None)
+input_stamp = getattr(_rs, "_cu_input_stamp", None)
+activate_window = getattr(_rs, "_cu_activate_window", None)
+foreground_act = getattr(_rs, "_cu_foreground_act", None)
+privacy_masks = getattr(_rs, "_cu_privacy_masks", None)
 
 
-def desktop_layout(binding: tuple[int, int] | None = None) -> dict:
+def desktop_layout(binding: tuple[int, int] | None = None, *, app: str | None = None) -> dict:
     """Primary display or private (pid, process_start) crop, with front-to-back windows."""
-    return _rs._cu_layout(binding)
+    return _rs._cu_layout(binding, app) if app is not None else _rs._cu_layout(binding)
+
+
+def application(name: str) -> dict | None:
+    """Resolve a Windows app name to executable/package identity and open windows."""
+    resolve = getattr(_rs, "_cu_application", None)
+    return resolve(name) if resolve else None
 
 
 def launch(name: str) -> None:
@@ -27,6 +38,12 @@ def compose_windows(bounds: dict, layers: list[tuple[dict, bytes]], width: int):
 def map_pointer(image: dict, action: dict) -> dict:
     """Map screenshot coordinates to desktop units."""
     return _rs._cu_map(image["window"]["bounds"], [image["width"], image["height"]], action)
+
+
+def editor_focus_at(window: dict, x: int, y: int) -> bool | None:
+    """Check native editor focus at a desktop point. None means UIA must decide."""
+    check = getattr(_rs, "_cu_editor_focus_at", None)
+    return check(window, x, y) if check else None
 
 
 def desktop_act(window: dict, action: dict, *, private: bool = False) -> dict:
@@ -155,12 +172,27 @@ def compact_tree(snapshot: dict, width: int | None = None, height: int | None = 
     bw, bh = bounds["width"], bounds["height"]
     sx, sy = (width or bw) / bw, (height or bh) / bh
     candidates = []
+    chrome = set()
+    word_editors = {}
     for node in snapshot["nodes"]:
+        # Outlook exposes a second, non-focusable Edit covering the Word
+        # document. The document HWND owns the actual keyboard focus.
+        if node.get("subrole") == "WordDocument":
+            word_editors[node["id"]] = node.get("bounds")
+        if (node["role"] == "UIATextField" and node.get("bounds")
+                and node["bounds"] == word_editors.get(node.get("parent"))
+                and not node.get("focused") and not node.get("protected")):
+            continue
+        # Native snapshots are in parent-first order. Keep app menus, omit
+        # only the system title bar and its descendants from the model table.
+        if node["role"] == "UIATitleBar" or node.get("parent") in chrome:
+            chrome.add(node["id"])
+            continue
         if (node.get("depth") == 0 and node["role"] not in ("AXSheet", "AXTextField")) or node.get("subrole") in (
             "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
         ):
             continue
-        role = node["role"].removeprefix("AX")
+        role = node["role"].removeprefix("AX").removeprefix("UIA")
         kind = role.casefold()
         if kind in ("application", "window"):
             continue

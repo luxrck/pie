@@ -17,7 +17,7 @@ use windows::{
         Foundation::HMODULE,
         Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*, Dxgi::IDXGIDevice},
         System::{
-            Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage},
+            Com::CoIncrementMTAUsage,
             WinRT::{
                 Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
                 Graphics::Capture::IGraphicsCaptureItemInterop,
@@ -27,16 +27,24 @@ use windows::{
     core::{IInspectable, Interface, factory},
 };
 
-struct Mta(CO_MTA_USAGE_COOKIE);
-impl Drop for Mta {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CoDecrementMTAUsage(self.0);
-        }
-    }
+// windows-rs caches WinRT factories across threads and capture sessions.
+// Keep one MTA reference until process exit, including between the status
+// probe and the first screenshot. A per-Capture guard can invalidate those
+// factories when the last sampler exits (Freefall e264420, win::init).
+pub(super) fn ensure_mta() -> Result<()> {
+    static MTA: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_| ()).map_err(error))
+        .clone()
 }
+
 fn error(e: windows::core::Error) -> String {
     format!("capture_failed: {e}")
+}
+
+pub(super) fn supported() -> bool {
+    ensure_mta().is_ok()
+        && GraphicsCaptureSession::IsSupported().unwrap_or(false)
+        && device().is_ok()
 }
 
 fn device() -> windows::core::Result<IDirect3DDevice> {
@@ -70,19 +78,32 @@ struct State {
     seq: u64,
     latest: Option<Arc<Frame>>,
     stopped: Option<String>,
+    suspended: bool,
 }
 #[derive(Default)]
 struct Slot {
+    hwnd: Option<usize>,
     state: Mutex<State>,
     changed: Condvar,
 }
 impl Slot {
+    fn minimized(&self) -> bool {
+        self.hwnd
+            .is_some_and(|h| unsafe { super::IsIconic(super::HWND(h as *mut _)).as_bool() })
+    }
+
     fn arrived(&self, pool: &Direct3D11CaptureFramePool, size: windows::Graphics::SizeInt32) {
         match pool.TryGetNextFrame() {
             Ok(f) => {
                 let frame = Frame(f);
                 self.update(match frame.0.ContentSize() {
+                    Ok(s) if s.Width <= 0 || s.Height <= 0 || self.minimized() => {
+                        Err("stream_suspended".into())
+                    }
                     Ok(s) if s == size => Ok(frame),
+                    // WGC emits intermediate nonzero sizes on minimize/restore.
+                    // Session::target checks actual geometry for real resizes.
+                    Ok(_) if self.hwnd.is_some() => Err("stream_suspended".into()),
                     Ok(_) => Err("stale_frame".into()),
                     Err(e) => Err(error(e)),
                 });
@@ -100,9 +121,11 @@ impl Slot {
         let old = s.latest.take();
         match next {
             Ok(f) => {
+                s.suspended = false;
                 s.seq += 1;
                 s.latest = Some(Arc::new(f));
             }
+            Err(e) if e == "stream_suspended" => s.suspended = true,
             Err(e) => s.stopped = Some(e),
         }
         drop(s);
@@ -113,10 +136,15 @@ impl Slot {
         let s = self.state.lock().map_err(|_| "stream_unavailable")?;
         let (s, _) = self
             .changed
-            .wait_timeout_while(s, wait, |s| s.stopped.is_none() && s.seq <= after)
+            .wait_timeout_while(s, wait, |s| {
+                s.stopped.is_none() && (s.suspended || s.seq <= after)
+            })
             .map_err(|_| "stream_unavailable")?;
         if let Some(e) = &s.stopped {
             return Err(e.clone());
+        }
+        if s.suspended {
+            return Err("stream_suspended".into());
         }
         let frame = s
             .latest
@@ -135,7 +163,6 @@ pub struct Capture {
     arrived: Option<i64>,
     closed: Option<i64>,
     pixels: (i32, i32),
-    _mta: Mta,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -153,18 +180,21 @@ impl Drop for Capture {
 impl Capture {
     pub fn start(w: &Window, pixels: (i32, i32)) -> Result<Self> {
         let _dpi = Dpi::enter()?;
-        let mta = Mta(unsafe { CoIncrementMTAUsage() }.map_err(error)?);
+        ensure_mta()?;
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture_unsupported".into());
         }
         let interop =
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(error)?;
+        let mut slot = Slot::default();
         let item: GraphicsCaptureItem = if let Some(id) = w.id.strip_prefix("display:") {
             use windows::Win32::Graphics::Gdi::HMONITOR;
             let id = id.parse::<usize>().map_err(|_| "invalid_display")?;
             unsafe { interop.CreateForMonitor(HMONITOR(id as *mut _)) }
         } else {
-            unsafe { interop.CreateForWindow(handle(w)?) }
+            let hwnd = handle(w)?;
+            slot.hwnd = Some(hwnd.0 as usize);
+            unsafe { interop.CreateForWindow(hwnd) }
         }
         .map_err(error)?;
         let size = item.Size().map_err(error)?;
@@ -181,14 +211,13 @@ impl Capture {
         .map_err(error)?;
         let session = pool.CreateCaptureSession(&item).map_err(error)?;
         let mut c = Self {
-            slot: Default::default(),
+            slot: Arc::new(slot),
             item,
             pool,
             session,
             arrived: None,
             closed: None,
             pixels,
-            _mta: mta,
         };
         let slot = c.slot.clone();
         c.closed = Some(
@@ -221,7 +250,18 @@ impl Capture {
         c.slot.read(0, Duration::from_secs(5))?;
         Ok(c)
     }
+    // Minimized windows disappear from enumeration and WGC can silently
+    // stop delivering frames. Invalidate pixels even without a callback.
+    pub fn check_visibility(&self) -> Result<()> {
+        if self.slot.minimized() {
+            self.slot.update(Err("stream_suspended".into()));
+            return Err("window_minimized".into());
+        }
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<()> {
+        self.check_visibility()?;
         self.slot.read(0, Duration::ZERO).map(|_| ())
     }
     pub fn screenshot(&self, after: u64, wait: Duration) -> Result<(u64, Vec<u8>)> {
@@ -264,6 +304,47 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with WGC and D3D11"]
+    fn winrt_factories_survive_sampler_thread_exit() {
+        // Probe and allocate a frame pool without capturing user pixels.
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                assert!(supported());
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &device().unwrap(),
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    windows::Graphics::SizeInt32 {
+                        Width: 32,
+                        Height: 32,
+                    },
+                )
+                .unwrap();
+                pool.Close().unwrap();
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn suspension_discards_pixels_without_ending_stream() {
+        let slot = Slot::default();
+        slot.state.lock().unwrap().seq = 4;
+        slot.update(Err("stream_suspended".into()));
+        assert_eq!(
+            slot.read(0, Duration::ZERO).err().as_deref(),
+            Some("stream_suspended")
+        );
+        slot.update(Err("stream_stopped".into()));
+        slot.update(Err("stream_suspended".into()));
+        assert_eq!(
+            slot.read(0, Duration::ZERO).err().as_deref(),
+            Some("stream_stopped")
+        );
+    }
 
     #[test]
     fn stop_wakes_readers_and_is_terminal() {

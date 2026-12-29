@@ -13,6 +13,8 @@ Windows（PowerShell）
 pie setup --global
 ```
 
+脚本还会为 Dive 选用的 Python 安装 IPython 和本仓库的 Pie 绑定。需要 Python 3.9+ 和 pip，使用不含 pip 的虚拟环境时可用 uv。系统 Python 使用当前用户目录。只安装 Rust 程序可用 `.\install.ps1 -SkipPython`。解释器选择和验证见 [Dive 安装说明](docs/dive.md)。
+
 可用 `.\install.ps1 -BinDir D:\Tools\bin` 指定安装目录。脚本也支持环境变量 `BINDIR` 和 `CARGO_TARGET_DIR`，相对路径以仓库根目录为准。
 
 macOS / Linux
@@ -68,7 +70,7 @@ spec = ["core", "exec", "task"]
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
-[Pie Dive](docs/dive.md) 支持跨应用操作。安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认会把主显示器画面和当前应用的控件树发送给模型。用 `--app` 或 `--window` 限定范围，`--tree-only` 关闭截图。模型生成的 Python 在本机执行，没有沙箱。
+[Pie Dive](docs/dive.md) 支持跨应用操作。安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认会把主显示器画面和当前应用的控件树发送给模型。用 `--app` 或 `--window` 限定范围，`--tree-only` 关闭截图。Windows 加 `--foreground` 可使用系统鼠标和键盘执行前台操作。默认在会话目录保留调试记录、控件树和截图，临时运行用 `--no-save`。模型生成的 Python 在本机执行，没有沙箱。
 
 ## 文档
 

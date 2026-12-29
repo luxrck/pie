@@ -135,7 +135,7 @@ fn request(session: &pie_cu::Session, line: &str) -> Result<Option<Value>> {
 
 fn terminal_capture_error(error: String) -> Option<String> {
     // A missing surface pauses input. The same capture can resume.
-    (error != "stream_suspended").then_some(error)
+    (!matches!(error.as_str(), "stream_suspended" | "window_minimized")).then_some(error)
 }
 
 fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
@@ -253,6 +253,7 @@ mod tests {
     #[test]
     fn suspension_allows_the_next_request_but_stop_does_not() {
         assert_eq!(terminal_capture_error("stream_suspended".into()), None);
+        assert_eq!(terminal_capture_error("window_minimized".into()), None);
         for reason in [
             "stream_stopped",
             "window_not_found",

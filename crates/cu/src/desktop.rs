@@ -86,7 +86,7 @@ impl Rect {
 }
 
 impl Window {
-    fn sensitive(&self) -> bool {
+    pub(super) fn sensitive(&self) -> bool {
         fn normalized(name: &str) -> String {
             name.chars()
                 .filter(|c| c.is_alphanumeric())
@@ -139,21 +139,40 @@ pub struct Layout {
     pub surface: Window,
     pub windows: Vec<Window>,
     pub hidden: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub modal: std::collections::BTreeMap<String, String>,
     pub visible: std::collections::BTreeMap<String, Vec<Rect>>,
 }
 
+fn desktop_stack(private: bool) -> Result<Vec<Window>> {
+    #[cfg(windows)]
+    if !private {
+        return platform::screen_stack();
+    }
+    let _ = private;
+    windows()
+}
+
 pub fn desktop_layout(binding: Option<(u32, u64)>) -> Result<Layout> {
-    let stack = windows()?;
-    let anchor = binding
-        .map(|(pid, start)| {
-            stack
-                .iter()
-                .find(|w| w.pid == pid && w.process_start == Some(start))
-                .map(|w| w.bounds)
-                .ok_or("app_window_not_found")
-        })
-        .transpose()?;
+    scoped_layout(binding, None)
+}
+
+/// Restrict a shared Windows host to the selected packaged application.
+pub fn scoped_layout(binding: Option<(u32, u64)>, app: Option<&str>) -> Result<Layout> {
+    let mut stack = desktop_stack(binding.is_some())?;
+    let anchor = if let Some((pid, start)) = binding {
+        restrict_app(&mut stack, pid, start, app);
+        Some(stack.first().ok_or("app_window_not_found")?.bounds)
+    } else {
+        None
+    };
     layout(platform::display(anchor)?, stack, binding)
+}
+
+fn restrict_app(stack: &mut Vec<Window>, pid: u32, start: u64, app: Option<&str>) {
+    stack.retain(|w| {
+        w.pid == pid && w.process_start == Some(start) && app.is_none_or(|id| w.app == id)
+    });
 }
 
 fn layout(
@@ -181,7 +200,7 @@ fn layout(
     let mut hidden = Vec::new();
     let mut visible = std::collections::BTreeMap::new();
     for (i, w) in stack.iter().enumerate() {
-        if w.sensitive() {
+        if w.sensitive() || w.app.is_empty() {
             hidden.push(w.id.clone());
         }
         let mut parts: Vec<_> = screen.intersection(w.bounds).into_iter().collect();
@@ -199,6 +218,10 @@ fn layout(
     }
     Ok(Layout {
         surface,
+        #[cfg(windows)]
+        modal: platform::modal_owners(&stack),
+        #[cfg(not(windows))]
+        modal: Default::default(),
         windows: stack,
         hidden,
         visible,
@@ -231,15 +254,16 @@ pub fn desktop_act(expected: &Window, action: &Action, private: bool) -> Result<
         frame: None,
     };
     control.validate(Some(&expected.id), action)?;
-    let stack = windows()?;
-    if stack.iter().find(|w| w.id == expected.id) != Some(expected) {
-        return Err("window_changed".into());
-    }
+    let stack = desktop_stack(private)?;
+    let expected = stack
+        .iter()
+        .find(|w| w.same_target(expected))
+        .ok_or("window_changed")?;
     for (x, y) in action.points() {
-        if stack
-            .iter()
-            .find(|w| (!private || w.pid == expected.pid) && w.bounds.contains(x, y))
-            != Some(expected)
+        if stack.iter().find(|w| {
+            (!private || (w.pid == expected.pid && w.app == expected.app))
+                && w.bounds.contains(x, y)
+        }) != Some(expected)
         {
             return Err("point_obscured".into());
         }
@@ -304,6 +328,19 @@ mod tests {
                 height: 150,
             },
         }
+    }
+
+    #[test]
+    fn shared_host_is_filtered_before_selecting_display_and_crop() {
+        let mut calc = row(5, "5:2", 100);
+        calc.app = "Package!Calculator".into();
+        let mut sibling = row(5, "5:1", -400);
+        sibling.app = "Package!Settings".into();
+        let mut reused = calc.clone();
+        reused.process_start = Some(124);
+        let mut stack = vec![sibling, reused, calc.clone()];
+        restrict_app(&mut stack, 5, 123, Some(&calc.app));
+        assert_eq!(stack, vec![calc]);
     }
 
     #[test]
