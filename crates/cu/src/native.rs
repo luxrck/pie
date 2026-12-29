@@ -2,6 +2,9 @@
 //! Pointer coordinates default to desktop units. Pass a Frame to use screenshot pixels.
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[path = "desktop.rs"]
+mod desktop;
+pub use desktop::*;
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -10,9 +13,15 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+/// Call on the macOS main thread before routing character keys from a worker.
+pub fn refresh_keyboard_layout() {
+    #[cfg(target_os = "macos")]
+    platform::refresh_keyboard_layout();
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
-#[derive(Debug, Clone, Copy, Serialize, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Hash, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -27,11 +36,14 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Window {
     /// Opaque process + native window identifier.
     pub id: String,
     pub pid: u32,
+    /// OS process creation time, used to detect PID reuse when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_start: Option<u64>,
     pub app: String,
     pub title: String,
     pub bounds: Rect,
@@ -179,6 +191,7 @@ fn resolve(id: &str) -> Result<Window> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     window: String,
+    process_start: Option<u64>,
     size: (i32, i32),
     pixels: (i32, i32),
 }
@@ -189,7 +202,11 @@ impl std::fmt::Display for Frame {
             f,
             "{}/{}x{}/{}x{}",
             self.window, self.size.0, self.size.1, self.pixels.0, self.pixels.1
-        )
+        )?;
+        if let Some(start) = self.process_start {
+            write!(f, "@{start}")?;
+        }
+        Ok(())
     }
 }
 
@@ -201,6 +218,10 @@ impl std::str::FromStr for Frame {
             let (x, y) = (x.parse().ok()?, y.parse().ok()?);
             (x > 0 && y > 0).then_some((x, y))
         }
+        let (s, process_start) = match s.split_once('@') {
+            Some((s, start)) => (s, Some(start.parse().map_err(|_| "invalid_frame")?)),
+            None => (s, None),
+        };
         let (window, rest) = s
             .split_once('/')
             .filter(|(id, _)| !id.is_empty())
@@ -208,6 +229,7 @@ impl std::str::FromStr for Frame {
         let (size, pixels) = rest.split_once('/').ok_or("invalid_frame")?;
         Ok(Self {
             window: window.to_owned(),
+            process_start,
             size: pair(size).ok_or("invalid_frame")?,
             pixels: pair(pixels).ok_or("invalid_frame")?,
         })
@@ -218,29 +240,48 @@ impl Frame {
     fn new(w: &Window, pixels: (i32, i32)) -> Self {
         Self {
             window: w.id.clone(),
+            process_start: w.process_start,
             size: (w.bounds.width, w.bounds.height),
             pixels,
         }
+    }
+
+    fn check_owner(&self, w: &Window) -> Result<()> {
+        if self.process_start.is_some() && self.process_start != w.process_start {
+            return Err("window_owner_changed".into());
+        }
+        Ok(())
     }
 
     fn map(&self, bounds: Rect, a: &Action) -> Result<Action> {
         if self.size != (bounds.width, bounds.height) {
             return Err("stale_frame".into());
         }
+        bounds.map_pixels(self.pixels, a.clone())
+    }
+}
+
+impl Rect {
+    // Use pixel centers for both single-window frames and desktop crops.
+    fn map_pixels(self, pixels: (i32, i32), mut out: Action) -> Result<Action> {
+        if self.width <= 0 || self.height <= 0 || pixels.0 <= 0 || pixels.1 <= 0 {
+            return Err("invalid_capture_size".into());
+        }
         let axis = |v: i32, pixels: i32, units: i32, origin: i32| {
             if !(0..pixels).contains(&v) {
                 return Err("outside_frame");
             }
             origin
-                .checked_add((i64::from(v) * i64::from(units) / i64::from(pixels)) as i32)
+                .checked_add(
+                    ((2 * i64::from(v) + 1) * i64::from(units) / (2 * i64::from(pixels))) as i32,
+                )
                 .ok_or("outside_window")
         };
         let point = |x: &mut i32, y: &mut i32| -> Result<()> {
-            *x = axis(*x, self.pixels.0, self.size.0, bounds.x)?;
-            *y = axis(*y, self.pixels.1, self.size.1, bounds.y)?;
+            *x = axis(*x, pixels.0, self.width, self.x)?;
+            *y = axis(*y, pixels.1, self.height, self.y)?;
             Ok(())
         };
-        let mut out = a.clone();
         match &mut out {
             Action::Move { x, y } | Action::Click { x, y, .. } | Action::Scroll { x, y, .. } => {
                 point(x, y)?
@@ -267,6 +308,57 @@ pub struct Screenshot {
     pub png: Vec<u8>,
 }
 
+fn capture_png(png: &[u8], expected: Option<(u32, u32)>) -> Result<image::RgbaImage> {
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let (width, height) = reader.into_dimensions().map_err(|_| "invalid_png")?;
+    if width > 16384 || height > 16384 || width * height > 32_000_000 {
+        return Err("invalid_capture_size".into());
+    }
+    if expected.is_some_and(|size| size != (width, height)) {
+        return Err("stale_frame".into());
+    }
+    Ok(
+        image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .map_err(|_| "invalid_png")?
+            .into_rgba8(),
+    )
+}
+
+/// Mask protected desktop rectangles before sharing a window image with a model.
+/// Scale outwards so even a one-point field on a downsampled frame is covered.
+pub fn mask_png(png: &[u8], window: Rect, fields: &[Rect]) -> Result<Vec<u8>> {
+    if window.width <= 0 || window.height <= 0 {
+        return Err("invalid_capture_size".into());
+    }
+    let mut image = capture_png(png, None)?;
+    let (width, height) = image.dimensions();
+    let axis = |start: i32, len: i32, origin: i32, size: i32, pixels: u32| {
+        let pos = i64::from(start) - i64::from(origin);
+        let size = i64::from(size);
+        let pixels = i64::from(pixels);
+        let lo = ((pos - 2) * pixels).div_euclid(size);
+        let hi = ((pos + i64::from(len) + 2) * pixels + size - 1).div_euclid(size);
+        lo.clamp(0, pixels) as u32..hi.clamp(0, pixels) as u32
+    };
+    for field in fields {
+        if field.width <= 0 || field.height <= 0 {
+            return Err("protected_bounds_unavailable".into());
+        }
+        let xs = axis(field.x, field.width, window.x, window.width, width);
+        for y in axis(field.y, field.height, window.y, window.height, height) {
+            for x in xs.clone() {
+                image.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+    }
+    let mut output = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, image::ImageFormat::Png)
+        .map_err(|_| "mask_failed")?;
+    Ok(output.into_inner())
+}
+
 fn dimensions(bounds: Rect, width: Option<i32>) -> Result<(i32, i32)> {
     let w = width.unwrap_or(bounds.width);
     if !(1..=16384).contains(&w) || bounds.width <= 0 || bounds.height <= 0 {
@@ -281,12 +373,24 @@ fn dimensions(bounds: Rect, width: Option<i32>) -> Result<(i32, i32)> {
     Ok((w, h as i32))
 }
 
+// A display is a capture source only. Never resolve it as an input target.
+fn capture_source(id: &str) -> Result<Window> {
+    if id.starts_with("display:") {
+        let display = platform::display(None)?;
+        if display.id != id {
+            return Err("display_changed".into());
+        }
+        return Ok(display);
+    }
+    resolve(id)
+}
+
 /// Capture just the selected window. Defaults to one pixel per desktop unit.
 pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
-    let w = resolve(window)?;
+    let w = capture_source(window)?;
     let pixels = dimensions(w.bounds, width)?;
     let png = platform::capture(&w, pixels)?;
-    if resolve(window)?.bounds != w.bounds {
+    if capture_source(window)? != w {
         return Err("window_changed".into());
     }
     let frame = Frame::new(&w, pixels);
@@ -321,7 +425,7 @@ impl Session {
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let w = resolve(window)?;
+            let w = capture_source(window)?;
             let pixels = dimensions(w.bounds, width)?;
             let capture = platform::Capture::start(&w, pixels)?;
             let session = Self {
@@ -344,7 +448,8 @@ impl Session {
     }
 
     fn target(&self) -> Result<Window> {
-        let w = resolve(&self.frame.window)?;
+        let w = capture_source(&self.frame.window)?;
+        self.frame.check_owner(&w)?;
         if self.frame.size != (w.bounds.width, w.bounds.height) {
             return Err("stale_frame".into());
         }
@@ -391,7 +496,10 @@ impl Session {
         self.tree_at_depth(MAX_DEPTH)
     }
     pub fn tree_at_depth(&self, depth: usize) -> Result<Tree> {
-        scan(&platform::Desktop::connect()?, &self.window()?, depth)
+        if self.frame.window.starts_with("display:") {
+            return Err("window_required".into());
+        }
+        observe_tree(&platform::Desktop::connect()?, depth, || self.window())
     }
 
     fn control(&self) -> Control {
@@ -435,6 +543,10 @@ trait Backend: Sized {
     fn root(&self, w: &Window) -> Result<Self::Element>;
     fn read(&self, el: &Self::Element) -> Result<Node>;
     fn children(&self, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>>;
+    // Only observation can omit an unreadable subtree. Lookup stays strict.
+    fn skip_scan_error(_error: &str) -> bool {
+        false
+    }
     fn perform(
         &self,
         w: &Window,
@@ -460,6 +572,7 @@ fn describe(
     let mut hash = DefaultHasher::new();
     (
         &w.id,
+        w.process_start,
         &parent,
         index,
         &node.native_id,
@@ -525,14 +638,29 @@ fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
     };
     let mut stack = vec![(backend.root(w)?, None::<String>, 0, 0usize)];
     while let Some((el, parent, level, index)) = stack.pop() {
-        let node = describe(backend.read(&el)?, w, parent, level, index);
+        let data = match backend.read(&el) {
+            Ok(data) => data,
+            Err(e) if level > 0 && B::skip_scan_error(&e) => {
+                tree.truncated = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let node = describe(data, w, parent, level, index);
         if !node.protected {
             let remaining = if level < depth {
                 MAX_NODES - tree.nodes.len() - stack.len() - 1
             } else {
                 0
             };
-            let mut children = backend.children(&el, remaining + 1)?;
+            let mut children = match backend.children(&el, remaining + 1) {
+                Ok(children) => children,
+                Err(e) if level > 0 && B::skip_scan_error(&e) => {
+                    tree.truncated = true;
+                    vec![]
+                }
+                Err(e) => return Err(e),
+            };
             if children.len() > remaining {
                 tree.truncated = true;
                 children.truncate(remaining);
@@ -546,10 +674,26 @@ fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
     Ok(tree)
 }
 
-/// Depth zero returns the window itself. Password subtrees are skipped.
+/// Depth zero returns the active root (window, sheet or editor). Password subtrees are skipped.
 pub fn tree(window: &str, depth: usize) -> Result<Tree> {
-    let w = resolve(window)?;
-    scan(&platform::Desktop::connect()?, &w, depth)
+    observe_tree(&platform::Desktop::connect()?, depth, || resolve(window))
+}
+
+// WindowServer can report intermediate geometry during a launch animation.
+// Re-resolve the same ID for observation only. Session::window still enforces
+// the captured size, and action lookup never retries.
+fn observe_tree<B: Backend>(
+    backend: &B,
+    depth: usize,
+    window: impl Fn() -> Result<Window>,
+) -> Result<Tree> {
+    match scan(backend, &window()?, depth) {
+        Err(e) if e == "ax_window_not_found" => {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            scan(backend, &window()?, depth)
+        }
+        result => result,
+    }
 }
 
 pub const MAX_WAIT_MS: u64 = 10_000;
@@ -783,6 +927,7 @@ impl Control {
                 let w = resolve(window.ok_or("window_required")?)?;
                 let mapped;
                 let action = if let Some(frame) = &self.frame {
+                    frame.check_owner(&w)?;
                     mapped = frame.map(w.bounds, action)?;
                     &mapped
                 } else {
@@ -925,6 +1070,12 @@ mod platform {
     }
     fn unsupported<T>() -> Result<T> {
         Err("unsupported_platform".into())
+    }
+    pub fn display(_: Option<Rect>) -> Result<Window> {
+        unsupported()
+    }
+    pub fn launch_app(_: &str) -> Result<()> {
+        unsupported()
     }
     pub fn open(_: OpenTarget<'_>) -> Result<()> {
         unsupported()

@@ -1,13 +1,10 @@
 """Loaded after pie-cu's cu.py in a dedicated IPython process."""
-import re as _re
-from pathlib import Path as _Path
-import sys as _sys
 from collections import deque as _deque
 import threading as _threading
 
 
 # Sending input to the terminal running Dive can inject shell commands or
-# interrupt Dive itself. Never use window order or a terminal title as a hint.
+# interrupt Dive itself. A terminal must never become a keyboard target.
 _TERMINALS = {"kaku", "terminal", "终端", "iterm", "iterm2", "ghostty", "warp", "kitty",
               "alacritty", "wezterm", "windows terminal", "windowsterminal", "powershell"}
 
@@ -16,39 +13,6 @@ def _unique(matches):
     if len(matches) != 1:
         raise ValueError(f"匹配到 {len(matches)} 个窗口，请用 --list-windows 查看，再用 --window 指定 ID")
     return matches[0]
-
-
-def _mentioned(name, task):
-    # Permit Chinese next to Latin names ("用blender做"), but not Code in Xcode.
-    return bool(name and _re.search(r"(?<![a-z0-9])" + _re.escape(name) + r"(?![a-z0-9])", task))
-
-
-class _Frame(_NamedTuple):
-    started: float
-    title: str
-    rows: list
-    truncated: bool
-    image: dict
-    fingerprint: tuple
-    busy: bool
-
-
-def _installed():
-    if _sys.platform != "darwin":
-        return set()
-    roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
-             _Path.home() / "Applications"]
-    return {path.stem.casefold() for root in roots for path in _Path(root).glob("*.app")}
-
-
-def _controls_at(rows, x, y):
-    hits = []
-    for row in rows:
-        if row["rect"]:
-            left, top, width, height = row["rect"]
-            if left <= x < left + width and top <= y < top + height:
-                hits.append(row)
-    return hits
 
 
 class _Capture:
@@ -84,8 +48,8 @@ class _Capture:
         # failure, resize or closed window must not trigger another capture.
         try:
             self.stream.close()
-            if not any(v["id"] == self.window.id and v["pid"] == self.window.pid
-                       and v["app"] == self.window.app for v in _native.windows()):
+            if not self.window.id.startswith("display:") and not any(v["id"] == self.window.id and v["pid"] == self.window.pid
+                       and v["app"] == self.window.app and v.get("process_start") == self.window.process_start for v in _native.windows()):
                 raise RuntimeError("window_not_found")
             self.stream = _native.attach(self.window.id, self.width)
             self.seq = 0
@@ -101,10 +65,10 @@ class _Capture:
         except RuntimeError as exc:
             if str(exc) != "frame_timeout" or self.image is None:
                 raise
-            # Idle and stalled sources both report frame_timeout. Recheck
-            # periodically and before using an old frame to direct input.
+            # Only idle sampling may reuse a cached image. Input verification
+            # always needs fresh pixels, even right after a previous read.
             age = _now() - self.verified
-            if age < (0.25 if verify else 1.0):
+            if not verify and age < 1.0:
                 return self.image
             image = _native.screenshot(self.window.id, self.width)
         if image["window"]["id"] != self.window.id:
@@ -115,6 +79,255 @@ class _Capture:
         self.image = image
         self.verified = _now()
         return image
+
+
+def _ref(window):
+    return _Window(window["pid"], window["id"], window["app"], window["title"], window.get("process_start"))
+
+
+def _owner(w):
+    return w.pid, w.process_start
+
+
+def _app_name(name):
+    name = name.strip().casefold().removesuffix(".app").removesuffix(".exe")
+    return {"访达": "finder", "訪達": "finder", "文本编辑": "textedit",
+            "计算器": "calculator", "計算機": "calculator", "备忘录": "notes",
+            "预览": "preview", "预覽": "preview"}.get(name, name)
+
+
+def _blocked(name):
+    return _app_name(name) in _TERMINALS or not name.strip()
+
+
+async def _open_app(name):
+    if not isinstance(name, str) or _blocked(name) or any(c in name for c in "/\\:"):
+        raise ValueError("请提供非终端应用名称")
+    wanted = _app_name(name)
+    deadline = _now() + 12
+    launched = False
+    while True:
+        matches = [_ref(v) for v in _native.windows() if _app_name(v["app"]) == wanted]
+        if matches:
+            if len({_owner(w) for w in matches}) != 1:
+                raise ValueError("应用有多个进程，请用 --window 指定窗口")
+            return matches[0]
+        if not launched:
+            _native.launch(name.strip())
+            launched = True
+        if _now() >= deadline:
+            raise RuntimeError(f"等待 {name} 窗口超时")
+        await _aio.sleep(.2)
+
+
+def _hit(stack, point):
+    for v in stack:
+        b = v["bounds"]
+        if (b["x"] <= point[0] < b["x"] + b["width"]
+                and b["y"] <= point[1] < b["y"] + b["height"]):
+            return v["id"]
+    return None
+
+
+class _Scene(_NamedTuple):
+    stack: list
+    frames: dict
+    active: object
+    owners: dict
+
+    def target(self, action, image):
+        if action["action"] in _POINTER:
+            if image is None:
+                raise ValueError("纯控件树模式不能使用截图坐标")
+            mapped = _native.map_pointer(image, action)
+            key = "1" if action["action"] == "drag" else ""
+            return _hit(self.stack, (mapped["x" + key], mapped["y" + key]))
+        if "node" in action:
+            return self.owners.get(action["node"])
+        return self.active.id if self.active else None
+
+
+class _Desktop:
+    """One display stream, or a private composite of only the pinned process's windows."""
+    def __init__(self, app, tree_only):
+        if app and app.process_start is None:
+            raise ValueError("无法验证应用进程，未开始采集")
+        self.binding = _owner(app) if app else None
+        self.tree_only = tree_only
+        self.target = app
+        self.streams = {}
+        self.failed = None
+
+    def _pixels(self, layout, trees, verify):
+        surface = layout["surface"]
+        width = min(1280, surface["bounds"]["width"])
+        # WindowServer also lists the system capture indicator. A private
+        # capture must not try to start a stream on that non-AX surface.
+        sources = [v for v in layout["windows"] if v["id"] in trees] if self.binding else [surface]
+        wanted = {w["id"]: w for w in sources}
+        for key, stream in list(self.streams.items()):
+            item = wanted.get(key)
+            if (not item or (self.binding and item["bounds"]["width"] != stream.width)
+                    or _owner(stream.window) != _owner(_ref(item))):
+                stream.stream.close()
+                del self.streams[key]
+        layers = []
+        for item in sources:
+            key = item["id"]
+            size = item["bounds"]["width"] if self.binding else width
+            if key not in self.streams:
+                try:
+                    self.streams[key] = _Capture(_ref(item), size)
+                except RuntimeError as exc:
+                    if self.binding and str(exc) in ("stale_frame", "window_not_found"):
+                        raise RuntimeError("frame_window_mismatch") from exc
+                    raise
+            stream = self.streams[key]
+            try:
+                shot = stream.read(verify)
+            except RuntimeError as exc:
+                if str(exc) == "stale_frame" and self.binding:
+                    stream.stream.close()
+                    del self.streams[key]
+                    raise RuntimeError("frame_window_mismatch") from exc
+                self.failed = stream.failed
+                raise
+            if shot["window"] != item:
+                raise RuntimeError("frame_window_mismatch")
+            if not self.binding:
+                return shot
+            layers.append((item["bounds"], shot["png"]))
+        width, height, png = _native.compose_windows(surface["bounds"], layers, width)
+        return dict(window=surface, frame=(surface["id"], surface["bounds"], width, height),
+                    width=width, height=height, png=png)
+
+    def capture(self, verify=False):
+        started = _now()
+        layout = _native.desktop_layout(self.binding)
+        surface, stack = layout["surface"], layout["windows"]
+        hidden, visible = set(layout["hidden"]), layout["visible"]
+        eligible = [v for v in stack if v["id"] not in hidden and not _blocked(v["app"])]
+        # A vanished target must never turn a pending key into input for another app.
+        if self.target:
+            candidates = [v for v in eligible if _owner(_ref(v)) == _owner(self.target)]
+        else:
+            front = next((v for v in stack if visible[v["id"]]), None)
+            candidates = [v for v in eligible if front and _owner(_ref(v)) == _owner(_ref(front))]
+        active = _ref(candidates[0]) if candidates else None
+        if active and self.target:
+            for v in candidates:
+                if v["id"] == self.target.id and visible[v["id"]]:
+                    active = _ref(v)
+                    break
+
+        trees, masks = {}, []
+        for v in stack:
+            key = v["id"]
+            selected = active and _owner(_ref(v)) == _owner(active)
+            if key in hidden or _blocked(v["app"]):
+                masks.extend(visible[key])
+                continue
+            if (self.tree_only or not visible[key]) and not selected:
+                continue
+            try:
+                tree = _native.tree(key)
+            except RuntimeError:
+                # An unreadable unrelated window contributes neither labels nor pixels.
+                masks.extend(visible[key])
+                continue
+            if tree["window"] != v:
+                raise RuntimeError("frame_window_mismatch")
+            # macOS lists its recording badge as a layer-zero AXDialog owned
+            # by the shared application. Capturing that window never yields a frame.
+            if any(n.get("name") == "WindowSharingSessionButton"
+                   and n["role"] == "AXButton" for n in tree["nodes"]):
+                continue
+            trees[key] = tree
+            masks.extend(n.get("bounds") or v["bounds"] for n in tree["nodes"] if n.get("protected"))
+        if self.binding and not trees:
+            raise RuntimeError("app_controls_unavailable")
+        image = None if self.tree_only else self._pixels(layout, trees, verify)
+        # Do not export a frame with a changed window stack, even if the display
+        # stream itself has not advanced. Never use a whole-screen fallback for --app.
+        if _native.desktop_layout(self.binding) != layout:
+            raise RuntimeError("frame_window_mismatch")
+        if image and masks:
+            image = _native.mask_protected(dict(window=surface, nodes=[
+                dict(protected=True, bounds=r) for r in masks]), image)
+        frames = {}
+        for key, tree in trees.items():
+            w = _ref(tree["window"])
+            frame = _observation(w, tree, None, started)
+            # AX bounds are global. Project all controls into the same display
+            # or private crop as the model's screenshot, not the window's origin.
+            rows, truncated = _table(dict(tree, window=surface), image)
+            frames[key] = frame._replace(rows=rows, truncated=truncated, image=image)
+        if active and active.id not in frames:
+            active = next((_ref(v) for v in candidates if v["id"] in frames), None)
+        rows, owners = [], {}
+        truncated = False
+        if active:
+            for v in sorted(candidates, key=lambda v: v["id"] != active.id):
+                frame = frames.get(v["id"])
+                if not frame:
+                    continue
+                truncated |= frame.truncated or len(rows) + len(frame.rows) > 150
+                for row in frame.rows[:150-len(rows)]:
+                    owners[row["id"]] = v["id"]
+                    rows.append(row)
+        scene = _Scene(stack, frames, active, owners)
+        base = frames[active.id] if active else _observation(_ref(surface),
+            dict(window=surface, nodes=[], truncated=False), None, started)
+        fp = (active, rows, image and _image_fingerprint(image["png"]))
+        return base._replace(rows=rows, truncated=truncated, image=image, fingerprint=fp, scene=scene)
+
+    def dispatch(self, action, presented, previous, last):
+        if "node" in action and self.target != presented.scene.active:
+            raise ValueError("操作目标已切换，请等待新的控件树")
+        key = (self.target.id if self.target and action["action"] in ("key", "type")
+               else presented.scene.target(action, presented.image))
+        if key not in presented.scene.frames:
+            raise ValueError("没有可操作的目标窗口，请先打开应用或定位可见窗口")
+        expected = next(w for w in presented.scene.stack if w["id"] == key)
+        old = presented.scene.frames[key]
+        if action["action"] in ("key", "type"):
+            if not self.target or self.target.id != key:
+                raise ValueError("输入目标已变化，请重新观察")
+        else:
+            previous, last = old, None
+
+        def capture():
+            nonlocal current
+            # The compositor may update the window stack during AX traversal.
+            # Discard the inconsistent observation and recheck before sending.
+            # Input delivery is deliberately outside this retry.
+            for attempt in range(3):
+                try:
+                    current = self.capture(True)
+                    break
+                except RuntimeError as exc:
+                    if str(exc) != "frame_window_mismatch" or attempt == 2:
+                        raise
+            frame = current.scene.frames.get(key)
+            now = next((w for w in current.scene.stack if w["id"] == key), None)
+            if (not frame or not now or _owner(_ref(now)) != _owner(_ref(expected))
+                    or now["bounds"] != expected["bounds"]
+                    or current.scene.target(action, current.image) != key):
+                raise ValueError("目标窗口已变化，请重新观察")
+            return frame
+
+        def send(a):
+            if a["action"] in _POINTER:
+                if current.scene.target(a, current.image) != key:
+                    raise ValueError("目标已被遮挡，已跳过操作")
+                a = _native.map_pointer(current.image, a)
+            window = next(v for v in current.scene.stack if v["id"] == key)
+            return _native.desktop_act(window, a, private=bool(self.binding))
+
+        current = None
+        result, frame, sent = _dispatch(action, old, previous, last, capture, send)
+        self.target = _ref(next(v for v in current.scene.stack if v["id"] == key))
+        return result, frame, sent
 
 
 class _Dive:
@@ -137,37 +350,29 @@ class _Dive:
         return await _aio.wrap_future(_aio.run_coroutine_threadsafe(coro, self.loop))
 
     async def windows(self):
-        return [w for w in await self.base.windows() if w.app.casefold() not in _TERMINALS]
+        return [w for w in await self.base.windows() if not _blocked(w.app)]
 
-    async def resolve(self, query, task):
+    async def resolve(self, query):
         windows = await self.windows()
-        if query:
-            if ":" in query and query.split(":")[0].isdecimal():
-                return _unique([w for w in windows if w.id == query])
-            if query.isdecimal():
-                return _unique([w for w in windows if w.id.split(":")[-1] == query])
-            exact = [w for w in windows if query.casefold() == w.app.casefold()]
-            return _unique(exact or [w for w in windows
-                                     if query.casefold() in f"{w.app} {w.title}".casefold()])
+        if ":" in query and query.split(":")[0].isdecimal():
+            return _unique([w for w in windows if w.id == query])
+        if query.isdecimal():
+            return _unique([w for w in windows if w.id.split(":")[-1] == query])
+        exact = [w for w in windows if _app_name(query) == _app_name(w.app)]
+        return _unique(exact or [w for w in windows
+                                 if query.casefold() in f"{w.app} {w.title}".casefold()])
 
-        task = task.casefold()
-        names = _installed() | {w.app.casefold() for w in windows}
-        names = {name for name in names if _mentioned(name, task)}
-        if len(names) != 1 or names & _TERMINALS:
-            raise ValueError("无法唯一确定目标应用，请用 --list-windows 查看，再用 --window 指定目标")
-        name = names.pop()
-        matches = [w for w in windows if w.app.casefold() == name]
-        if matches:
-            return _unique(matches)
-
-        opened = await self.base.open(name)
-        return _unique([w for w in await self.windows() if (w.pid, w.id) == (opened.pid, opened.id)])
-
-    async def start(self, query, task, tree_only):
-        self.window = await self.resolve(query, task)
+    async def start(self, query, app, tree_only):
         self.tree_only = tree_only
+        self.scope = "window" if query else "app" if app else "screen"
         self.source = None
-        if not tree_only:
+        self.desktop = None
+        if not query:
+            self.desktop = _Desktop(await _open_app(app) if app else None, tree_only)
+            self.source = self.desktop
+        else:
+            self.window = await self.resolve(query)
+        if query and not tree_only:
             # A launching window can resize while the OS starts capture.
             # Retry only before exposing the first frame, on exactly the same ID.
             for attempt in range(3):
@@ -183,25 +388,26 @@ class _Dive:
         return await self.present()
 
     def capture(self, verify=False):
+        if self.desktop:
+            return self.desktop.capture(verify)
         started = _now()
-        # The tree can change sooner than an idle stream publishes its
-        # first post-action image. Verify before the 300 ms settle cutoff.
-        image = self.source.read(verify or self.completed > 0) if self.source else None
+        image = self.source.read(verify) if self.source else None
         snapshot = self.source.stream.tree() if self.source else _native.tree(self.window.id)
-        window = snapshot["window"]
-        if window["id"] != self.window.id:
-            raise RuntimeError("目标窗口已失效")
-        rows, truncated = _table(snapshot, image)
-        busy = any(e["role"].casefold() in ("axprogressindicator", "progressbar", "axbusyindicator")
-                   for e in snapshot["nodes"])
-        fingerprint = (window["title"], rows, image and hash(image["png"]))
-        return _Frame(started, window["title"], rows, truncated, image, fingerprint, busy)
+        if image and snapshot["window"] != image["window"]:
+            image = self.source.read(True)
+            snapshot = self.source.stream.tree()
+        frame = _observation(self.window, snapshot, image, started)
+        if image and frame.image is not image:
+            # Never pair unmasked cached pixels with a later tree after a
+            # protected field disappears.
+            self.source.image = frame.image
+        return frame
 
     async def sample(self):
         while True:
             try:
                 async with self.lock:
-                    self.frames.append(self.capture())
+                    self.frames.append(self.capture(self.completed > 0))
                     self.error = None
             except Exception as exc:
                 self.error = str(exc)
@@ -223,7 +429,7 @@ class _Dive:
                 break
             if self.error is not None:
                 last = None
-                if before is None or (self.source and self.source.failed):
+                if (before is None and self.error != "frame_window_mismatch") or (self.source and self.source.failed):
                     raise RuntimeError(self.error)
                 continue
             frame = self.frames[-1]
@@ -244,66 +450,108 @@ class _Dive:
         if self.error is not None or last is None:
             raise RuntimeError(self.error or "未能在 2.5 秒内取得新的窗口状态")
         self.presented = last
+        self.previous = last
+        self.last_action = None
+        if self.desktop:
+            self.window = last.scene.active
+            if self.window:
+                self.desktop.target = self.window
+                self.previous = last.scene.frames[self.window.id]
         cu._tables = {self.window: last.rows}
-        result = dict(app=self.window.app, window_id=self.window.id, title=last.title,
+        result = dict(scope=self.scope, app=self.window.app if self.window else None,
+                      window_id=self.window.id if self.window else None, title=last.title,
                       tree=_format_table(last.rows), truncated=last.truncated,
                       settled=stable, completed_calls=self.completed, notes=list(self.notes))
         self.completed = 0
+        if self.desktop and self.window:
+            # Only name windows of the target process. Never serialize the
+            # global window list, AX IDs, or the previous application's tree.
+            result["windows"] = [
+                dict(title=v["title"], active=v["id"] == self.window.id,
+                     indices=[i for i, row in enumerate(last.rows)
+                              if last.scene.owners[row["id"]] == v["id"]])
+                for v in last.scene.stack
+                if _owner(_ref(v)) == _owner(self.window) and v["id"] in last.scene.frames]
         if last.image:
             result["screenshot_width"] = last.image["width"]
             result["screenshot_height"] = last.image["height"]
             result["image"] = "data:image/png;base64," + _base64.b64encode(last.image["png"]).decode()
         return result
 
+    async def open(self, name):
+        async with self.lock:
+            if self.scope != "screen":
+                raise ValueError("当前采集范围禁止切换应用")
+            if self.desktop.failed:
+                raise RuntimeError(self.desktop.failed)
+            target = await _open_app(name)
+            self.desktop.target = target
+            self.frames.clear()
+            self.presented = None
+            self.window = target
+            self.completed += 1
+            cu._tables = {}
+            return target.app
+
     async def act(self, w, action):
         async with self.lock:
             if w != self.window or not self.presented:
-                raise ValueError("目标窗口或帧已失效")
-            method = action["action"]
+                raise ValueError("请在打开应用后结束当前代码块，等待新观察")
             if self.error or (self.source and self.source.failed):
                 raise RuntimeError(self.error or self.source.failed)
-            if self.completed and method in ("type", "key"):
-                # A shortcut may have changed focus or edited the document.
-                title = self.presented.title.lstrip("* ")
-                if not any(v.id == w.id and v.title.lstrip("* ") == title for v in await self.windows()):
-                    raise ValueError("目标窗口已变化，已停止后续输入")
+            if self.desktop:
+                result, self.previous, self.last_action = self.desktop.dispatch(
+                    action, self.presented, self.previous, self.last_action)
             else:
-                self.check(action)
-            result = self.source.stream.act(action) if self.source else _native.act(w.id, action)
+                send = self.source.stream.act if self.source else lambda a: _native.act(w.id, a)
+                result, self.previous, self.last_action = _dispatch(
+                    action, self.presented, self.previous, self.last_action,
+                    lambda: self.capture(verify=True), send)
             self.completed += 1
-            return result["via"]
-
-    def check(self, action):
-        current = self.capture(verify=True)
-        method = action["action"]
-        if method in ("click", "move", "drag", "scroll"):
-            if self.tree_only:
-                raise ValueError("纯控件树模式不能使用截图坐标")
-            old = self.presented
-            if current.title != old.title or current.image["frame"] != old.image["frame"]:
-                raise ValueError("窗口已变化，已跳过坐标操作")
-            for suffix in ("1", "2") if method == "drag" else ("",):
-                x, y = action["x" + suffix], action["y" + suffix]
-                if not (0 <= x < old.image["width"] and 0 <= y < old.image["height"]):
-                    raise ValueError("坐标不在截图范围内")
-                if _controls_at(old.rows, x, y) != _controls_at(current.rows, x, y):
-                    raise ValueError("目标控件已变化，已跳过坐标操作")
-            before, after = old.image["png"], current.image["png"]
-            if before != after and not _native.same_target(action, before, after):
-                raise ValueError("目标区域已变化，已跳过坐标操作，请根据新画面重新决定")
-        elif current.fingerprint[:2] != self.presented.fingerprint[:2]:
-            if method in ("press", "focus"):
-                raise ValueError("控件已经变化，已跳过点击，请根据新画面重新决定")
-            raise ValueError("窗口内容已变化，已跳过输入，请根据新画面重新决定")
+            self.frames.clear()
+            return self.last_action["action"], result["via"]
 
 
 _dive = _Dive(cu)
 
 
 class _Actions(_Controls):
+    """Bind shared CU actions to the runtime's implicit target."""
+
+    async def open(self, name):
+        app = await _dive.run(_dive.open(name))
+        print(f"open: {app}")
+
+    async def click(self, index):
+        return await super().click(_dive.window, index)
+
+    async def press(self, index):
+        return await super().press(_dive.window, index)
+
+    async def focus(self, index):
+        return await super().focus(_dive.window, index)
+
+    async def click_at(self, x, y, count=1, button="left", modifiers=None):
+        return await super().click_at(_dive.window, x, y, count, button, modifiers)
+
+    async def move(self, x, y):
+        return await super().move(_dive.window, x, y)
+
+    async def drag(self, x1, y1, x2, y2, modifiers=None):
+        return await super().drag(_dive.window, x1, y1, x2, y2, modifiers)
+
+    async def scroll(self, x, y, direction, amount=3):
+        return await super().scroll(_dive.window, x, y, direction, amount)
+
+    async def type(self, text):
+        return await super().type(_dive.window, text)
+
+    async def key(self, key, modifiers=None):
+        return await super().key(_dive.window, key, modifiers)
+
     async def _send(self, w, action):
-        via = await _dive.run(_dive.act(w, action))
-        print(f"{action['action']}: posted via {via}")
+        method, via = await _dive.run(_dive.act(w, action))
+        print(f"{method}: posted via {via}")
 
     def note(self, text):
         if not isinstance(text, str) or not text.strip():

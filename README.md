@@ -68,7 +68,7 @@ spec = ["core", "exec", "task"]
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
-[Pie Dive](docs/dive.md) 在终端中自动观察和操作一个窗口。在同一 Python 环境安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认发送最新截图和控件树，纯文本模型可加 `--tree-only`。Dive 会在本机执行模型生成的多行 Python 代码，没有沙箱。无法确定目标时请用 `--window` 指定窗口。
+[Pie Dive](docs/dive.md) 支持跨应用操作。安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认会把主显示器画面和当前应用的控件树发送给模型。用 `--app` 或 `--window` 限定范围，`--tree-only` 关闭截图。模型生成的 Python 在本机执行，没有沙箱。
 
 ## 文档
 

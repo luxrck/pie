@@ -14,7 +14,9 @@ from pie import cu
 def inspect_window(window_id):
     with cu.attach(window_id, width=960) as window:
         shot = window.screenshot(wait_ms=1000)
-        table = cu.compact_tree(window.tree(), shot["width"], shot["height"])
+        snapshot = window.tree()
+        shot = cu.mask_protected(snapshot, shot)
+        table = cu.compact_tree(snapshot, shot["width"], shot["height"])
         return shot["png"], table["nodes"]
 ```
 
@@ -22,6 +24,14 @@ def inspect_window(window_id):
 - 单次截图用 `shot = cu.screenshot(id)`，PNG 数据在 `shot["png"]`。使用截图位置时给 `cu.act(id, {"action": "click", "x": x, "y": y}, frame=shot["frame"])` 传入帧令牌。省略令牌时坐标为桌面单位。动作可传单个字典或有序列表。默认后台投递，显式传 `background=False` 可使用前台模式。`cu.open(name)` 可能激活应用。
 - `cu.attach(id)` 持续采集单个窗口。可用 `window.screenshot(after=shot["seq"], wait_ms=300)` 等待更新，超时抛出 `RuntimeError("frame_timeout")`。使用 `with` 或 `close()` 释放采集资源。窗口尺寸变化后需重新绑定。
 - 绑定窗口支持 `window.act(...)`、`press(node_id)`、`focus(node_id)`、`click(x, y)`、`move(x, y)`、`drag(x1, y1, x2, y2)`、`scroll(x, y, dy=-3)`、`key("cmd+a")`、`type_text(text)` 和 `wait(ms)`。绑定后只投递后台事件，位置使用截图像素。各平台的限制同下文。
+
+普通 CU 工具和 Dive 向模型提供图片前，会把系统标为受保护的控件区域涂黑。无法取得这些控件的边界时，单窗口模式停止发送该帧，多窗口模式遮挡对应窗口。该措施仅覆盖辅助功能树中识别出的控件，无法识别自绘界面或未标注的敏感文字。自行使用 Python API 分享图片时，请调用上例的 `cu.mask_protected`。
+
+## 多窗口采集
+
+`cu.desktop_layout()` 返回主显示器的采集源和按前后顺序排列的窗口。显示器源仅供采集，不能直接接收输入。传入 `(pid, process_start)` 时只返回该进程对应的窗口和裁剪范围。Dive 按范围采集，验证控件、窗口归属和截图后，使用 `cu.desktop_act` 将输入发送到实际窗口。普通 CU 的 `cu.observe(w)` 和 `cu.click(w, index)` 用法不变。
+
+[桌面范围和输入路由](../crates/cu/src/desktop.rs) 参考 [Freefall 9c899c0](https://github.com/walidboulanouar/freefall/tree/9c899c04a16f013cac4e5ec325580dcf4c4253e4/clients) 的窗口裁剪、遮挡和敏感区域处理。Pie 直接使用自己的 `Window`、`Rect` 和帧坐标转换。应用模式逐窗解码，用 `image` 在黑底上合成后缩放。
 
 ## 从源码运行
 
@@ -47,9 +57,9 @@ pie cu tree --window "$W" --depth 5
 pie cu screenshot --window "$W" --width 900 -o window.png
 ```
 
-省略 `--width` 时每个桌面点对应一个像素。指定宽度时等比缩放。单边上限 16384 像素，整张图最多 3200 万像素。省略 `-o` 时写入系统临时目录。CLI 只创建新文件。Windows 使用目录继承的访问权限，Unix 文件权限为 0600。截图可能包含敏感信息，使用后自行清理。Rust 库直接返回 PNG 字节，不写磁盘。
+省略 `--width` 时每个桌面点对应一个像素。指定宽度时等比缩放。单边上限 16384 像素，整张图最多 3200 万像素。省略 `-o` 时写入系统临时目录。CLI 只创建新文件。Windows 使用目录继承的访问权限，Unix 文件权限为 0600。低层 API 和 CLI 返回本地原图，可能包含敏感信息，使用后自行清理。Rust 库直接返回 PNG 字节，不写磁盘。
 
-返回值中的 `path` 指向图片，`bounds` 是桌面坐标，`width` 和 `height` 是实际图片尺寸。将 `frame` 原样传给 `act`，即可用图片左上角为原点的像素坐标执行 `move`、`click`、`drag` 和 `scroll`。下例使用 macOS 的后台操作和 jq。Windows 也可使用 `--background`，支持范围见下文。点击位置仅为示例，先查看自己的截图再选点。
+返回值中的 `path` 指向图片，`bounds` 是桌面坐标，`width` 和 `height` 是实际图片尺寸。系统能提供进程创建时间时，窗口信息含 `process_start`，帧令牌和控件编号也会绑定该进程。将 `frame` 原样传给 `act`，即可用图片左上角为原点的像素坐标执行 `move`、`click`、`drag` 和 `scroll`。下例使用 macOS 的后台操作和 jq。Windows 也可使用 `--background`，支持范围见下文。点击位置仅为示例，先查看自己的截图再选点。
 
 ```sh
 shot=$(pie cu screenshot --window "$W")
@@ -61,7 +71,9 @@ pie cu tree --window "$W"
 
 - `--frame` 和 `--background` 独立。省略前者时保留原有全局坐标。窗口移动后重新计算原点，尺寸变化返回 `stale_frame`，窗口不符返回 `frame_window_mismatch`，像素越界返回 `outside_frame`。映射只检查几何信息，内容变化后应重新观察。
 - `--background` 允许目标被其他应用遮挡。截图按窗口捕获，不包含独立弹窗。两端都会检查同一进程的其他窗口是否遮挡目标点或拖动路径，遇到遮挡时拒绝投递。最小化或已关闭的窗口可能无法获取。
-- macOS 后台 `press` 和 `focus` 使用 AX。键鼠动作只投递到目标进程，不移动系统指针，不调用激活应用的 API，不回退到全局输入。键盘操作要求目标窗口拥有该应用内部的焦点，无法确认或焦点位于密码框时拒绝。后台模式拒绝 `open`。
+- macOS 后台 `press` 和 `focus` 使用 AX。文本输入优先通过可写的 `AXSelectedText` 替换选区或在光标处插入，并回读验证。明确不支持时使用键盘事件。写入后无法确认会返回 `ax_insert_unconfirmed`，请检查界面，避免重复输入。键鼠动作只投递到目标进程，不移动系统指针，不调用激活应用的 API，不回退到全局输入。键盘操作要求目标窗口拥有该应用内部的焦点，无法确认或焦点位于密码框时拒绝。后台模式拒绝 `open`。
+- macOS 上，访达的“前往文件夹”面板会暂时接管焦点。确认面板挂在目标窗口后，控件树只返回该面板及其子节点，输入继续使用原窗口 ID。访达的内联重命名框还要核对应用、主窗口、焦点和边界。其他独立窗口不会自动接管输入。
+- 扫描中个别 macOS 子节点失效时，跳过无法读取的分支并标记 `truncated`。根节点读取失败、权限错误和执行前的节点校验失败仍会返回错误。
 - Windows 后台 `press` 使用 UI Automation 的 Invoke、Toggle 或 Select。后台 `focus` 和 `open` 会被拒绝。需要指定控件时优先使用 `press`。
 - Windows 的 `move`、`click`、`drag`、`scroll` 通过 [PostMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-postmessagew) 定向投递到目标客户区或同进程的子窗口。拖动始终发给起点所在控件。标题栏等非客户区不支持。
 - Windows 后台点击和拖动仅支持 Ctrl、Shift。包含 Alt 或 Win 的动作在预检时返回 `background_modifier_unsupported`，整批动作均不会执行。
@@ -101,7 +113,7 @@ pie cu attach --window "$W" --idle-secs 60
 
 - **输入**　两端均支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
 - **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows_capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/stream.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
-- **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。窗口静止没有更新时返回 `frame_timeout`。在 macOS 上，采集暂停会清空旧帧，可以指定 `wait_ms` 等待恢复。等待结束仍处于暂停状态时返回 `stream_suspended`，此时绑定窗口禁止投递动作。系统动画也可能产生新帧。请检查实际内容来判断操作结果。
+- **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。窗口静止没有更新时返回 `frame_timeout`。在 macOS 上，采集暂停会清空旧帧，`attach` 保持连接并暂停输入，仍受空闲超时约束。可以指定 `wait_ms` 等待恢复。等待结束仍处于暂停状态时返回 `stream_suspended`，此时绑定窗口禁止投递动作。系统动画也可能产生新帧。请检查实际内容来判断操作结果。
 - **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
 
 Rust 库由调用方管理会话生命周期，释放 `Session` 时停止采集。下面的代码使用默认窗口尺寸。需要缩放时可用 `pie_cu::Session::attach(window, Some(900))`。
@@ -157,7 +169,7 @@ printf '%s' '{"action":"type","text":"你好，Pie"}' | pie cu act --window "$W"
 | `open` | 打开应用或已有目录。macOS 接受应用名或 .app 路径，Windows 接受应用的可执行文件名或 .exe 路径。目标参数不接受 URL 或命令行参数 |
 | `wait` | 暂停当前线程，`ms` 为 0 至 10000 的整数。等待结束不保证界面已就绪 |
 
-不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。前台模式下，修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键中的字母和数字按 ANSI 键位解释。
+不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。前台模式下，修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键按当前键盘布局映射字母和数字。Rust 宿主在工作线程投递字符键前，需要在主线程调用 `pie_cu::refresh_keyboard_layout()`，切换布局后重新调用。内置工具会自动刷新。
 
 ### 组合动作
 
@@ -173,7 +185,7 @@ pie cu act --window "$W" <<'JSON'
 JSON
 ```
 
-数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_background`、`cg_event_pid`、`ax`、`uia`、`uia_background`、`post_message`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
+数组执行前统一校验动作参数，执行每个窗口动作前重新检查目标。出错立即停止，错误中的 `action[i]` 从 0 计数。已经执行的动作不会回滚。回执中的 `via` 标识调用路径，可能是 `ax_insert`、`ax_background`、`cg_event_pid`、`ax`、`uia`、`uia_background`、`post_message`、`cg_event`、`send_input`、`open` 或 `wait`。通过 `tree`、`screenshot` 或 `windows` 核实实际结果后再决定是否重试。
 
 Rust 调用与 CLI 共用同一个执行器。异步宿主应在工作线程中调用阻塞操作。
 
@@ -210,6 +222,8 @@ Windows 可在交互式桌面运行 `cargo build -p pie-cu` 和 `.\tests\cu_wind
 Windows 通过 ShellExecuteW 打开应用和目录。权限依赖目标进程，`status` 的权限字段为 null。执行操作可能受进程完整性级别限制。嵌入 Rust 程序时建议在独立工作线程调用，UI Automation 初始化使用 COM MTA。
 
 ## 设计取舍
+
+macOS 的批量属性读取、文本插入和键盘映射参考了 Freefall 的 [AX.swift](https://github.com/walidboulanouar/freefall/blob/9c899c04a16f013cac4e5ec325580dcf4c4253e4/app/Sources/FreefallClient/AX.swift)、[Executor.swift](https://github.com/walidboulanouar/freefall/blob/9c899c04a16f013cac4e5ec325580dcf4c4253e4/app/Sources/FreefallClient/Executor.swift) 和 [KeyboardLayout.swift](https://github.com/walidboulanouar/freefall/blob/9c899c04a16f013cac4e5ec325580dcf4c4253e4/app/Sources/FreefallClient/KeyboardLayout.swift)。相关版权声明见仓库根目录的 [MIT 许可](../LICENSE)。
 
 参考 Freefall 的 [macOS 控件封装](https://github.com/walidboulanouar/freefall/blob/f5e19abac1d4d8f6868625b83ff0ccc30ab6e65d/app/Sources/FreefallClient/AX.swift)、[事件投递](https://github.com/walidboulanouar/freefall/blob/f5e19abac1d4d8f6868625b83ff0ccc30ab6e65d/app/Sources/FreefallClient/EventPoster.swift)、[Windows 后端](https://github.com/walidboulanouar/freefall/blob/f5e19abac1d4d8f6868625b83ff0ccc30ab6e65d/clients/windows/src/lib.rs) 和 [执行前复核](https://github.com/walidboulanouar/freefall/blob/f5e19abac1d4d8f6868625b83ff0ccc30ab6e65d/clients/core/src/session.rs#L904)。Pie CU 只实现本地能力。宿主负责选择动作、用户确认、停止、重试和任务完成判断。
 

@@ -41,7 +41,9 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Terminal(unittest.TestCase):
-    def invoke(self, *args, stale=False, closed=False, fault="", task="TestApp task", code="await cu.click(w, 0)"):
+    def invoke(self, *args, stale=False, closed=False, fault="", task="TestApp task", code="await cu.click(0)"):
+        if not fault.startswith("desktop") and "--window" not in args:
+            args = ("--window", "42", *args)
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as server:
             home = server.home = Path(tmp)
             server.requests, server.stale = [], stale
@@ -104,29 +106,84 @@ class Terminal(unittest.TestCase):
         self.assertIn("--list-windows", p.stderr)
         self.assertEqual(self.requests, [])
 
-    @unittest.skipUnless(sys.platform == "darwin", "app bundle discovery")
-    def test_launch_and_wait_for_correct_window(self):
-        p = self.invoke(task="用blender做一个3d冰块模型", code="await cu.click_at(w, 120, 90)")
+    def test_desktop_routes_click_then_keys_and_switches_by_name(self):
+        p = self.invoke(fault="desktop", task="Browser 和 Editor", code=[
+            'await cu.click_at(260, 90); await cu.type("abc")',
+            'await cu.open("Browser")',
+            'await cu.key("cmd+l")',
+        ])
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("Blender #17:42", p.stderr)
-        self.assertIn("posted via fixture", p.stderr)
-        self.assertEqual(self.actions, "click\n")
+        self.assertEqual(self.actions, "20:22 click\n20:22 type\n10:11 key\n", p.stderr)
+        for req, app in zip(self.requests, ["Browser", "Editor", "Browser", "Browser"], strict=True):
+            text, image = req["messages"][1]["content"]
+            self.assertIn('"scope":"screen"', text["text"])
+            self.assertIn('"app":"' + app + '"', text["text"])
+            self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), b"safe-screen")
+            self.assertNotIn("Kaku", text["text"])
 
-    def test_unknown_ambiguous_and_terminal_targets_stop_before_sampling(self):
-        for task in ("用NotInstalled做模型", "TestApp 和 Editor", "Kaku", "OpenTestAppDemo"):
-            with self.subTest(task=task):
-                p = self.invoke(task=task)
-                self.assertNotEqual(p.returncode, 0)
-                self.assertIn("--window", p.stderr)
-                self.assertEqual(self.requests, [])
-                self.assertEqual(self.actions, "")
+    def test_app_crop_routes_sibling_and_refuses_other_apps(self):
+        p = self.invoke("--app", "Editor", fault="desktop", code=[
+            'await cu.click_at(250, 90); await cu.key("a")', 'await cu.open("Browser")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "20:23 click\n20:23 key\n", p.stderr)
+        self.assertIn("禁止切换应用", p.stderr)
+        for req in self.requests:
+            text, image = req["messages"][1]["content"]
+            self.assertIn('"scope":"app"', text["text"])
+            self.assertIn("Editor22", text["text"])
+            self.assertIn("Editor23", text["text"])
+            self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]),
+                             b"private:Editor22|Editor23")
+
+    def test_desktop_controls_can_target_sibling(self):
+        p = self.invoke("--tree-only", fault="desktop", code=[
+            'await cu.open("Editor")', 'await cu.click(1)', 'await cu.type("hello")'])
+        self.assertEqual(self.actions, "20:23 press\n20:23 type\n", p.stderr)
+        self.assertTrue(all(isinstance(r["messages"][1]["content"], str) for r in self.requests))
+
+    def test_stale_desktop_click_does_not_land_in_new_app(self):
+        p = self.invoke(fault="desktop_swap", stale=True, code="await cu.click_at(20, 90)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "", p.stderr)
+        self.assertIn("目标窗口已变化", p.stderr)
+
+    def test_unrelated_layout_change_rechecks_before_input_without_replaying_click(self):
+        p = self.invoke(fault="desktop_churn", code='await cu.click_at(50, 90); await cu.key("a")')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "10:11 click\n10:11 key\n", p.stderr)
+
+    def test_new_target_invalidates_previous_indices(self):
+        p = self.invoke(fault="desktop", code="await cu.click_at(240, 10); await cu.click(0)")
+        self.assertEqual(self.actions, "20:22 click\n", p.stderr)
+        self.assertIn("等待新的控件树", p.stderr)
+
+    def test_pinned_window_refuses_open(self):
+        p = self.invoke("--window", "42", code='await cu.open("Editor")')
+        self.assertEqual(self.actions, "", p.stderr)
+        self.assertIn("禁止切换应用", p.stderr)
+
+    def test_launch_and_wait_for_correct_window(self):
+        p = self.invoke(fault="desktop", code=['await cu.open("Blender")', 'await cu.key("a")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "40:44 key\n", p.stderr)
+        self.assertIn("Blender", self.requests[1]["messages"][1]["content"][0]["text"])
+
+    def test_desktop_blocks_terminal_and_rejects_scope_widening(self):
+        for code in ['await cu.open("Kaku")','await cu.click_at(650, 40)']:
+            p = self.invoke(fault="desktop", code=code)
+            self.assertEqual(self.actions, "", p.stderr)
+            self.assertIn("ValueError", p.stderr)
+        for args in [("--window", "42", "--app", "Editor"), ("--app", " "), ("--window", "")]:
+            p = self.invoke(*args, fault="desktop")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(self.requests, [])
 
     def test_loop_and_persistent_variables(self):
         p = self.invoke(code=["""keys = ["a", "b", "c"]
 for key in keys:
-    await cu.key(w, key)
-await cu.type(w, "".join(keys))
-await cu.key(w, "return")""", "print(keys[-1])"])
+    await cu.key(key)
+await cu.type("".join(keys))
+await cu.key("return")""", "print(keys[-1])"])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "key a\nkey b\nkey c\ntype abc\nkey enter\n")
         self.assertEqual(len(self.requests), 3)
@@ -136,7 +193,7 @@ await cu.key(w, "return")""", "print(keys[-1])"])
         self.assertIn("Success: c", str(self.requests[2]))
 
     def test_action_error_stops_remaining_calls_and_refreshes(self):
-        p = self.invoke(code='await cu.key(w, "a"); await cu.key(w, "fail"); await cu.key(w, "b")')
+        p = self.invoke(code='await cu.key("a"); await cu.key("fail"); await cu.key("b")')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "key a\n")
         text = self.requests[1]["messages"][1]["content"][0]["text"]
@@ -145,31 +202,31 @@ await cu.key(w, "return")""", "print(keys[-1])"])
         self.assertIn("[0] Button different", text)
 
     def test_stale_mid_cell_click_is_rejected(self):
-        p = self.invoke(code='await cu.key(w, "a"); await cu.click(w, 0)')
+        p = self.invoke(code='await cu.key("a"); await cu.click(0)')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("已跳过点击", p.stderr)
         self.assertEqual(self.actions, "key a\n")
 
     def test_coordinates_notes_and_wait(self):
         p = self.invoke(code=[
-            'cu.note("object selected"); await cu.wait(10); await cu.move(w, 120, 90)',
-            'await cu.drag(w, 10, 20, 130, 40, modifiers=["shift"])',
-            'await cu.scroll(w, 10, 20, "down", 4)',
-            'await cu.press(w, 0)',
+            'cu.note("object selected"); await cu.wait(10); await cu.move(120, 90)',
+            'await cu.drag(10, 20, 130, 40, modifiers=["shift"])',
+            'await cu.scroll(10, 20, "down", 4)',
+            'await cu.press(0)',
         ])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "move\ndrag\nscroll\nclick\n")
         for request in self.requests[1:]:
             text = request["messages"][1]["content"][0]["text"]
-            frame = json.loads(text.split("Current window: ")[1])
+            frame = json.loads(text.split("Current observation: ")[1])
             self.assertEqual(frame["notes"], ["object selected"])
             self.assertEqual(frame["completed_calls"], 1)
 
     def test_invalid_drag_and_tree_only_coordinates(self):
-        p = self.invoke(code='await cu.drag(w, 0, 0, 800, 2)')
+        p = self.invoke(code='await cu.drag(0, 0, 800, 2)')
         self.assertIn("坐标不在截图范围内", p.stderr)
         self.assertEqual(self.actions, "")
-        p = self.invoke("--tree-only", code='await cu.scroll(w, 10, 20, "down", 4)')
+        p = self.invoke("--tree-only", code='await cu.scroll(10, 20, "down", 4)')
         self.assertIn("纯控件树模式", p.stderr)
         self.assertEqual(self.actions, "")
 
@@ -200,10 +257,50 @@ await cu.key(w, "return")""", "print(keys[-1])"])
         image = self.requests[1]["messages"][-1]["content"][1]["image_url"]["url"]
         self.assertEqual(base64.b64decode(image.split(",")[1]), b"fresh")
 
+    def test_click_fallback_only_for_verified_unsupported_press(self):
+        for fault, args, code, expected in [
+            ("no_press", [], "click", "click\n"),
+            ("no_press", ["--tree-only"], "click", ""),
+            ("no_press", [], "press", ""),
+            ("stale_center", [], "click", ""),
+            ("press_timeout", [], "click", ""),
+        ]:
+            with self.subTest(fault=fault, args=args, code=code):
+                p = self.invoke(*args, fault=fault, code=f"await cu.{code}(0)")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.actions, expected, p.stderr)
+
+    def test_focus_switch_after_move_blocks_typing(self):
+        p = self.invoke(fault="focus_change", code='await cu.move(600, 100); await cu.type("test")')
+        self.assertEqual(self.actions, "move\n", p.stderr)
+        self.assertIn("输入焦点已变化", p.stderr)
+
+    def test_clock_does_not_invalidate_unrelated_control(self):
+        p = self.invoke(fault="noise", stale=True, code="await cu.click(0)")
+        self.assertEqual(self.actions, "focus\n", p.stderr)
+
+    def test_idle_stream_never_approves_a_cached_click(self):
+        p = self.invoke(fault="idle_change", stale=True, code="await cu.click_at(120, 90)")
+        self.assertEqual(self.actions, "", p.stderr)
+        self.assertIn("目标区域已变化", p.stderr)
+
+    def test_momentary_mismatch_is_rechecked(self):
+        p = self.invoke(fault="mixed_once", stale=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("earlier", str(self.requests))
+        self.assertEqual(self.actions, "")
+
+    def test_inconsistent_screenshot_and_tree_cannot_be_sent(self):
+        p = self.invoke(fault="mixed", stale=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.actions, "")
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("frame_window_mismatch", p.stderr)
+
     def test_only_target_changes_block_click(self):
         for fault in ("inside", "outside"):
             with self.subTest(fault=fault):
-                p = self.invoke(fault=fault, stale=True, code="await cu.click_at(w, 120, 90)")
+                p = self.invoke(fault=fault, stale=True, code="await cu.click_at(120, 90)")
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(self.actions, "click\n" if fault == "outside" else "")
                 if fault == "inside":

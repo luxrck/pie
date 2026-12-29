@@ -1,7 +1,7 @@
 //! macOS Accessibility, Quartz and ScreenCaptureKit APIs.
 use super::*;
 use core_foundation::{
-    array::CFArray,
+    array::{CFArray, CFArrayRef},
     base::{CFType, CFTypeID, CFTypeRef, TCFType},
     boolean::CFBoolean,
     dictionary::CFDictionary,
@@ -30,6 +30,13 @@ unsafe extern "C" {
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, name: CFStringRef, out: *mut CFTypeRef) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        el: CFTypeRef,
+        keys: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> i32;
+    fn AXUIElementIsAttributeSettable(el: CFTypeRef, name: CFStringRef, out: *mut u8) -> i32;
     fn AXUIElementSetAttributeValue(el: CFTypeRef, name: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementPerformAction(el: CFTypeRef, name: CFStringRef) -> i32;
     fn AXValueGetTypeID() -> CFTypeID;
@@ -43,6 +50,36 @@ fn open_command(target: OpenTarget<'_>) -> std::process::Command {
         OpenTarget::Path(path) => cmd.arg("--").arg(path),
     };
     cmd
+}
+
+pub fn launch_app(name: &str) -> Result<()> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-g", "-a", name])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("open_failed".into())
+    }
+}
+
+pub fn display(anchor: Option<Rect>) -> Result<Window> {
+    use core_graphics::display::CGDisplay;
+    let mut screen = CGDisplay::main();
+    if let Some(anchor) = anchor {
+        let ids = CGDisplay::active_displays().map_err(|_| "display_unavailable")?;
+        screen = ids
+            .into_iter()
+            .map(CGDisplay::new)
+            .max_by_key(|d| {
+                let b = d.bounds();
+                anchor.overlap_area(rect(b.origin, b.size))
+            })
+            .ok_or("display_unavailable")?;
+    }
+    let b = screen.bounds();
+    Ok(display_window(screen.id as usize, rect(b.origin, b.size)))
 }
 
 pub fn open(target: OpenTarget<'_>) -> Result<()> {
@@ -82,6 +119,26 @@ fn rect(p: CGPoint, s: CGSize) -> Rect {
     }
 }
 
+fn process_start(pid: u32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: proc_pidinfo initializes the entire struct on a full-size result.
+    unsafe {
+        if libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        let info = info.assume_init();
+        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+}
+
 fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
     let list = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -89,6 +146,7 @@ fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
     )
     .ok_or("window_list_unavailable")?;
     // Quartz returns a front-to-back array of CFDictionary values.
+    let mut starts = std::collections::HashMap::new();
     Ok(list
         .iter()
         .filter_map(|entry| unsafe {
@@ -113,6 +171,7 @@ fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
             Some(Window {
                 id: format!("{pid}:{id}"),
                 pid,
+                process_start: *starts.entry(pid).or_insert_with(|| process_start(pid)),
                 app,
                 title,
                 bounds: rect(r.origin, r.size),
@@ -133,7 +192,7 @@ fn window_number(w: &Window) -> Result<u32> {
 
 use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained};
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSDictionary, NSError};
 use objc2_screen_capture_kit::{
@@ -144,9 +203,9 @@ use objc2_screen_capture_kit::{
 mod stream;
 pub(crate) use stream::Capture;
 
-// SAFETY: SCWindow is immutable shareable-content metadata. Transfer one
+// SAFETY: SCContentFilter is immutable after creation here. Transfer one
 // retained reference from ScreenCaptureKit's callback to the calling thread.
-struct Selected(Retained<SCWindow>);
+struct Selected(Retained<SCContentFilter>);
 unsafe impl Send for Selected {}
 
 fn configuration(
@@ -160,6 +219,7 @@ fn configuration(
         return Err("screen_capture_permission_required".into());
     }
     let id = window_number(w)?;
+    let is_display = w.id.starts_with("display:");
     let pid = w.pid;
     let (tx, rx) = std::sync::mpsc::channel();
     // SAFETY: ScreenCaptureKit supplies borrowed callback arguments. Check
@@ -173,6 +233,22 @@ fn configuration(
                 )));
                 return;
             };
+            if is_display {
+                let displays = list.displays();
+                let result = (0..displays.count())
+                    .map(|i| displays.objectAtIndex(i))
+                    .find(|d| d.displayID() == id)
+                    .map(|d| {
+                        Selected(SCContentFilter::initWithDisplay_excludingWindows(
+                            SCContentFilter::alloc(),
+                            &d,
+                            &objc2_foundation::NSArray::<SCWindow>::from_slice(&[]),
+                        ))
+                    })
+                    .ok_or_else(|| "display_changed".to_string());
+                let _ = tx.send(result);
+                return;
+            }
             let windows = list.windows();
             let Some(window) = (0..windows.count())
                 .map(|i| windows.objectAtIndex(i))
@@ -185,7 +261,12 @@ fn configuration(
                 let _ = tx.send(Err("window_not_capturable".into()));
                 return;
             };
-            let _ = tx.send(Ok(Selected(window)));
+            let _ = tx.send(Ok(Selected(
+                SCContentFilter::initWithDesktopIndependentWindow(
+                    SCContentFilter::alloc(),
+                    &window,
+                ),
+            )));
         });
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             true, true, &content,
@@ -193,8 +274,7 @@ fn configuration(
         let window = rx
             .recv_timeout(std::time::Duration::from_secs(8))
             .map_err(|_| "capture_timeout")??;
-        let filter =
-            SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window.0);
+        let filter = window.0;
         let config = SCStreamConfiguration::new();
         config.setWidth(width as usize);
         config.setHeight(height as usize);
@@ -296,6 +376,58 @@ impl Element {
     fn attr(&self, key: &str) -> Option<CFType> {
         self.copy(key).ok().flatten()
     }
+    // AX errors for individual attributes are encoded as AXValue, so typed
+    // conversions below discard them. Never include secrets in the batch.
+    fn attributes<const N: usize>(&self, keys: [&str; N]) -> Result<[Option<CFType>; N]> {
+        let names = CFArray::from_CFTypes(&keys.map(CFString::new));
+        let mut raw = std::ptr::null();
+        let code = unsafe {
+            AXUIElementCopyMultipleAttributeValues(
+                self.0.as_CFTypeRef(),
+                names.as_concrete_TypeRef(),
+                0,
+                &mut raw,
+            )
+        };
+        if code == 0 && !raw.is_null() {
+            let items: CFArray = unsafe { CFArray::wrap_under_create_rule(raw) };
+            if items.len() == N as isize {
+                return Ok(std::array::from_fn(|i| {
+                    let v = *items.get(i as isize)?;
+                    if v.is_null() {
+                        return None;
+                    }
+                    Some(unsafe { CFType::wrap_under_get_rule(v) })
+                }));
+            }
+        }
+        if matches!(code, -25202 | -25204 | -25211) {
+            return Err(format!("ax_read_failed: attributes ({code})"));
+        }
+        Ok(keys.map(|key| self.attr(key)))
+    }
+    fn parent(&self) -> Option<Self> {
+        self.attr("AXParent").and_then(Self::checked)
+    }
+    fn sheet_of(&self, root: &Self) -> bool {
+        self.text("AXRole").as_deref() == Some("AXSheet")
+            && self.attr("AXWindow").as_ref() == Some(&root.0)
+            && self.attr("AXParent").as_ref() == Some(&root.0)
+    }
+    fn within(&self, ancestor: &Self) -> bool {
+        if self.0 == ancestor.0 {
+            return true;
+        }
+        let mut current = self.parent();
+        for _ in 0..MAX_DEPTH {
+            let Some(el) = current else { break };
+            if el.0 == ancestor.0 {
+                return true;
+            }
+            current = el.parent();
+        }
+        false
+    }
     fn subrole(&self) -> Result<Option<String>> {
         Ok(self.copy("AXSubrole")?.and_then(string))
     }
@@ -324,6 +456,9 @@ impl Element {
     fn bounds(&self) -> Option<Rect> {
         let p = self.attr("AXPosition")?;
         let s = self.attr("AXSize")?;
+        Self::decode_bounds(p, s)
+    }
+    fn decode_bounds(p: CFType, s: CFType) -> Option<Rect> {
         let mut point = CGPoint::new(0., 0.);
         let mut size = CGSize::new(0., 0.);
         // AXValueTypeCGPoint = 1 and AXValueTypeCGSize = 2. Reject mismatched types.
@@ -349,27 +484,75 @@ impl Element {
     }
 }
 
+struct Target {
+    root: Element,
+    // A sheet or transient editor owns the active controls while it is open.
+    overlay: Option<Element>,
+    focused: bool,
+}
+
+// Finder's inline rename editor is an app-level AXTextField in AXWindows.
+// It has no AXWindow or AXFocusedWindow. Require the Finder main window,
+// the actual focused editor and containment, never just a matching PID.
+fn finder_editor(
+    app: &Element,
+    root: &Element,
+    w: &Window,
+    windows: &[Element],
+) -> Option<Element> {
+    let editor = Element::checked(app.attr("AXFocusedUIElement")?)?;
+    if editor.text("AXRole")? != "AXTextField"
+        || editor.flag("AXFocused") != Some(true)
+        || app.attr("AXMainWindow")? != root.0
+        || editor.attr("AXParent")? != app.0
+        || !windows.iter().any(|el| el.0 == editor.0)
+    {
+        return None;
+    }
+    let owner = NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)?;
+    if owner.bundleIdentifier()?.to_string() != "com.apple.finder" {
+        return None;
+    }
+    let r = editor.bounds()?;
+    (r.width > 0
+        && r.height > 0
+        && w.bounds.contains(r.x, r.y)
+        && w.bounds.contains(
+            r.x.saturating_add(r.width - 1),
+            r.y.saturating_add(r.height - 1),
+        ))
+    .then_some(editor)
+}
+
 // A CG window number is not an AX identifier. Reject indistinguishable windows.
-fn locate(w: &Window, foreground: bool) -> Result<Element> {
+fn locate(w: &Window, foreground: bool) -> Result<Target> {
     let app = Element::app(w.pid)?;
-    let mut matches = app
-        .elements("AXWindows", usize::MAX)?
-        .into_iter()
-        .filter(|e| e.bounds() == Some(w.bounds));
+    let windows = app.elements("AXWindows", usize::MAX)?;
+    let mut matches = windows.iter().filter(|e| e.bounds() == Some(w.bounds));
     let root = matches.next().ok_or("ax_window_not_found")?;
     if matches.next().is_some() {
         return Err("ambiguous_window".into());
     }
-    if foreground
-        && (app.flag("AXFrontmost") != Some(true)
-            || app.attr("AXFocusedWindow").as_ref() != Some(&root.0))
-    {
+    let focus = app.copy("AXFocusedWindow")?.and_then(Element::checked);
+    let on_root = focus.as_ref().is_some_and(|el| el.0 == root.0);
+    let overlay = match focus {
+        Some(ref el) if el.0 != root.0 && el.sheet_of(root) => focus,
+        None => finder_editor(&app, root, w, &windows),
+        _ => None,
+    };
+    let focused = overlay.is_some() || on_root;
+    if foreground && (!focused || app.flag("AXFrontmost") != Some(true)) {
         return Err("not_foreground".into());
     }
-    if resolve(&w.id)?.bounds != w.bounds {
+    let current = resolve(&w.id)?;
+    if current.bounds != w.bounds || current.process_start != w.process_start {
         return Err("window_changed".into());
     }
-    Ok(root)
+    Ok(Target {
+        root: Element(root.0.clone()),
+        overlay,
+        focused,
+    })
 }
 
 impl Backend for Desktop {
@@ -378,29 +561,69 @@ impl Backend for Desktop {
         Ok(Self { background: false })
     }
     fn root(&self, w: &Window) -> Result<Element> {
-        locate(w, false)
+        let target = locate(w, false)?;
+        Ok(target.overlay.unwrap_or(target.root))
+    }
+    fn skip_scan_error(error: &str) -> bool {
+        error == "ax_role_unavailable"
+            || (error.starts_with("ax_read_failed: ")
+                && [" (-25200)", " (-25202)", " (-25204)"]
+                    .iter()
+                    .any(|code| error.ends_with(code)))
     }
     fn read(&self, el: &Element) -> Result<Node> {
-        let role = el.text("AXRole").ok_or("ax_role_unavailable")?;
-        let subrole = el.subrole()?;
+        let role = el
+            .copy("AXRole")?
+            .and_then(string)
+            .ok_or("ax_role_unavailable")?;
+        let subrole = match el.subrole() {
+            Ok(role) => role,
+            Err(e)
+                if matches!(
+                    role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+                ) && Self::skip_scan_error(&e) =>
+            {
+                Some("AXSecureTextField".into())
+            }
+            Err(e) => return Err(e),
+        };
         let protected =
             subrole.as_deref() == Some("AXSecureTextField") || role == "AXSecureTextField";
+        let [pos, size, enabled, focused] =
+            el.attributes(["AXPosition", "AXSize", "AXEnabled", "AXFocused"])?;
+        let flag = |v: CFType| v.downcast::<CFBoolean>().map(bool::from);
         let mut n = Node {
             role,
             subrole,
             protected,
-            bounds: el.bounds(),
-            enabled: el.flag("AXEnabled"),
-            focused: el.flag("AXFocused"),
+            bounds: pos
+                .zip(size)
+                .and_then(|(p, s)| Element::decode_bounds(p, s)),
+            enabled: enabled.and_then(flag),
+            focused: focused.and_then(flag),
             ..Default::default()
         };
         if !protected {
-            n.native_id = el.text("AXIdentifier").unwrap_or_default();
-            n.name = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
-                .iter()
-                .find_map(|k| el.text(k))
+            let [id, title, description, placeholder, value] = el.attributes([
+                "AXIdentifier",
+                "AXTitle",
+                "AXDescription",
+                "AXPlaceholderValue",
+                "AXValue",
+            ])?;
+            let text = |v: CFType| {
+                string(v)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.chars().take(256).collect::<String>())
+            };
+            n.native_id = id.and_then(text).unwrap_or_default();
+            n.name = [title, description, placeholder]
+                .into_iter()
+                .flatten()
+                .find_map(text)
                 .unwrap_or_default();
-            n.value = el.attr("AXValue").and_then(|v| {
+            n.value = value.and_then(|v| {
                 if let Some(s) = v.downcast::<CFString>() {
                     Some(s.to_string().chars().take(256).collect())
                 } else if let Some(b) = v.downcast::<CFBoolean>() {
@@ -417,8 +640,14 @@ impl Backend for Desktop {
     }
     fn perform(&self, w: &Window, el: Option<&Element>, a: &Action) -> Result<&'static str> {
         if let Some(el) = el {
-            let root = locate(w, !self.background)?;
-            if el.0 != root.0 && el.attr("AXWindow").as_ref() != Some(&root.0) {
+            let target = locate(w, !self.background)?;
+            let belongs = match target.overlay {
+                Some(ref overlay) => el.within(overlay),
+                None => {
+                    el.0 == target.root.0 || el.attr("AXWindow").as_ref() == Some(&target.root.0)
+                }
+            };
+            if !belongs {
                 return Err("node_window_changed".into());
             }
             let code = match a {
@@ -431,6 +660,11 @@ impl Backend for Desktop {
                 Action::Focus { .. } => el.set("AXFocused", CFBoolean::true_value().as_CFTypeRef()),
                 _ => return Err("invalid_action".into()),
             };
+            // Only explicit unsupported results permit the caller to choose
+            // another action. A timeout may mean the press already happened.
+            if matches!(a, Action::Press { .. }) && matches!(code, -25205 | -25206) {
+                return Err("ax_press_unsupported".into());
+            }
             if code != 0 {
                 return Err(format!("ax_action_failed: {code}"));
             }
@@ -439,6 +673,12 @@ impl Backend for Desktop {
             } else {
                 "ax"
             });
+        }
+        if self.background
+            && let Action::Type { text } = a
+            && insert_text(w, text)?
+        {
+            return Ok("ax_insert");
         }
         if !unsafe { CGPreflightPostEventAccess() } {
             return Err("input_permission_required".into());
@@ -500,43 +740,196 @@ impl Backend for Desktop {
 
 // Keyboard events are addressed to a PID, not a window. Never assume that
 // an arbitrary window in that process owns its keyboard focus.
-fn checked_focus(w: &Window, background: bool) -> Result<()> {
+fn checked_focus(w: &Window, background: bool) -> Result<Element> {
     let app = Element::app(w.pid)?;
     let focused = app
         .attr("AXFocusedUIElement")
         .and_then(Element::checked)
         .ok_or("focus_unavailable")?;
     if focused.subrole()?.as_deref() == Some("AXSecureTextField")
-        || focused.text("AXRole").as_deref() == Some("AXSecureTextField")
+        || focused.text("AXRole").ok_or("focus_unavailable")? == "AXSecureTextField"
     {
         return Err("protected_node".into());
     }
-    let window = app
-        .attr("AXFocusedWindow")
-        .and_then(Element::checked)
-        .ok_or("focus_unavailable")?;
-    if window.bounds() != Some(w.bounds) {
+    let target = locate(w, !background)?;
+    if !target.focused {
         return Err("window_changed".into());
     }
-    if background
-        && (locate(w, false)?.0 != window.0
-            || (focused.0 != window.0 && focused.attr("AXWindow").as_ref() != Some(&window.0)))
+    if let Some(overlay) = target.overlay {
+        if !focused.within(&overlay) {
+            return Err("focus_window_mismatch".into());
+        }
+    } else if background
+        && focused.0 != target.root.0
+        && focused.attr("AXWindow").as_ref() != Some(&target.root.0)
     {
         return Err("focus_window_mismatch".into());
     }
-    Ok(())
+    Ok(focused)
+}
+
+// Insert at the caret or replace the selection. Never overwrite AXValue or
+// replay keystrokes when an AX write might already have taken effect.
+fn insert_text(w: &Window, text: &str) -> Result<bool> {
+    let field = checked_focus(w, true)?;
+    if !matches!(
+        field.text("AXRole").as_deref(),
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+    ) || field.flag("AXEnabled") == Some(false)
+    {
+        return Ok(false);
+    }
+    let mut writable = 0;
+    let name = CFString::new("AXSelectedText");
+    let code = unsafe {
+        AXUIElementIsAttributeSettable(
+            field.0.as_CFTypeRef(),
+            name.as_concrete_TypeRef(),
+            &mut writable,
+        )
+    };
+    if code != 0 || writable == 0 {
+        return Ok(false);
+    }
+    let read = || field.attr("AXValue").and_then(string);
+    let Some(before) = read() else {
+        return Ok(false);
+    };
+    if checked_focus(w, true)?.0 != field.0 {
+        return Err("focus_window_mismatch".into());
+    }
+    match field.set("AXSelectedText", CFString::new(text).as_CFTypeRef()) {
+        0 => (),
+        -25205 | -25206 | -25208 => return Ok(false),
+        code => return Err(format!("ax_insert_failed: {code}")),
+    }
+    for attempt in 0..=20 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(after) = read()
+            && after != before
+            && after.contains(text)
+        {
+            return Ok(true);
+        }
+    }
+    Err("ax_insert_unconfirmed: inspect the field before retrying".into())
 }
 
 // Include floating panels and higher layers in the hit test. A conservative
 // refusal is preferable to routing the click to a covering application.
 fn check_point(stack: &[Window], target: &Window, x: i32, y: i32) -> Result<()> {
     match stack.iter().find(|w| w.bounds.contains(x, y)) {
-        Some(w) if w.id == target.id && w.bounds == target.bounds => Ok(()),
+        Some(w)
+            if w.id == target.id
+                && w.process_start == target.process_start
+                && w.bounds == target.bounds =>
+        {
+            Ok(())
+        }
         _ => Err("point_obscured".into()),
     }
 }
 
-fn keycode(key: &str) -> Result<u16> {
+// TIS is main-thread-only. IPython refreshes before handing a key to
+// the capture worker. A worker never synchronously waits for the main queue.
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, key: CFStringRef) -> CFTypeRef;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const u8,
+        key: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard_type: u32,
+        options: u32,
+        dead: *mut u32,
+        max: usize,
+        len: *mut usize,
+        chars: *mut u16,
+    ) -> i32;
+}
+
+type Layout = std::collections::BTreeMap<u8, (u16, u32)>;
+static KEYS: std::sync::RwLock<Layout> = std::sync::RwLock::new(Layout::new());
+
+fn add_layout(keys: &mut Layout, mut translate: impl FnMut(u16, u32) -> Option<u8>) {
+    for layer in [0, 2, 8, 10] {
+        // Carbon Shift and Option flags, shifted right eight bits
+        for code in (0..=50).chain([93, 94]) {
+            if let Some(c) = translate(code, layer)
+                && c.is_ascii_alphanumeric()
+            {
+                keys.entry(c.to_ascii_lowercase()).or_insert((code, layer));
+            }
+        }
+    }
+}
+
+pub fn refresh_keyboard_layout() {
+    use core_foundation::data::CFData;
+    if unsafe { libc::pthread_main_np() } == 0 {
+        return;
+    }
+    let mut keys = Layout::new();
+    // SAFETY: copied TIS sources own their layout data throughout translation.
+    // UCKeyTranslate writes at most four UTF-16 units into our stack buffer.
+    unsafe {
+        let kind = u32::from(LMGetKbdType());
+        for get in [
+            TISCopyCurrentKeyboardLayoutInputSource as unsafe extern "C" fn() -> CFTypeRef,
+            TISCopyCurrentASCIICapableKeyboardLayoutInputSource,
+        ] {
+            let source = get();
+            if source.is_null() {
+                continue;
+            }
+            let source = CFType::wrap_under_create_rule(source);
+            let raw =
+                TISGetInputSourceProperty(source.as_CFTypeRef(), kTISPropertyUnicodeKeyLayoutData);
+            if raw.is_null() {
+                continue;
+            }
+            let Some(data) = CFType::wrap_under_get_rule(raw).downcast::<CFData>() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            add_layout(&mut keys, |key, flags| {
+                let mut units = [0u16; 4];
+                let mut len = 0;
+                let mut dead = 0;
+                let status = UCKeyTranslate(
+                    data.bytes().as_ptr(),
+                    key,
+                    0,
+                    flags,
+                    kind,
+                    1,
+                    &mut dead,
+                    units.len(),
+                    &mut len,
+                    units.as_mut_ptr(),
+                );
+                (status == 0 && len == 1)
+                    .then(|| u8::try_from(units[0]).ok())
+                    .flatten()
+            });
+            if keys.len() == 36 {
+                break;
+            }
+        }
+    }
+    *KEYS.write().unwrap_or_else(|e| e.into_inner()) = keys;
+}
+
+fn keycode(key: &str, mods: &mut Vec<Modifier>) -> Result<u16> {
     Ok(match key {
         "enter" => KeyCode::RETURN,
         "escape" => KeyCode::ESCAPE,
@@ -564,50 +957,19 @@ fn keycode(key: &str) -> Result<u16> {
         "f10" => KeyCode::F10,
         "f11" => KeyCode::F11,
         "f12" => KeyCode::F12,
-        // Physical ANSI key positions. Use Type for layout-independent text.
         _ => {
-            const ANSI: [u16; 36] = [
-                KeyCode::ANSI_A,
-                KeyCode::ANSI_B,
-                KeyCode::ANSI_C,
-                KeyCode::ANSI_D,
-                KeyCode::ANSI_E,
-                KeyCode::ANSI_F,
-                KeyCode::ANSI_G,
-                KeyCode::ANSI_H,
-                KeyCode::ANSI_I,
-                KeyCode::ANSI_J,
-                KeyCode::ANSI_K,
-                KeyCode::ANSI_L,
-                KeyCode::ANSI_M,
-                KeyCode::ANSI_N,
-                KeyCode::ANSI_O,
-                KeyCode::ANSI_P,
-                KeyCode::ANSI_Q,
-                KeyCode::ANSI_R,
-                KeyCode::ANSI_S,
-                KeyCode::ANSI_T,
-                KeyCode::ANSI_U,
-                KeyCode::ANSI_V,
-                KeyCode::ANSI_W,
-                KeyCode::ANSI_X,
-                KeyCode::ANSI_Y,
-                KeyCode::ANSI_Z,
-                KeyCode::ANSI_0,
-                KeyCode::ANSI_1,
-                KeyCode::ANSI_2,
-                KeyCode::ANSI_3,
-                KeyCode::ANSI_4,
-                KeyCode::ANSI_5,
-                KeyCode::ANSI_6,
-                KeyCode::ANSI_7,
-                KeyCode::ANSI_8,
-                KeyCode::ANSI_9,
-            ];
-            let index = "abcdefghijklmnopqrstuvwxyz0123456789"
-                .find(key)
-                .ok_or("unknown_key")?;
-            ANSI[index]
+            refresh_keyboard_layout();
+            let &(code, layer) = KEYS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key.as_bytes()[0])
+                .ok_or("keyboard_layout_unavailable")?;
+            for (mask, modifier) in [(2, Modifier::Shift), (8, Modifier::Alt)] {
+                if layer & mask != 0 && !mods.contains(&modifier) {
+                    mods.push(modifier);
+                }
+            }
+            code
         }
     })
 }
@@ -673,8 +1035,9 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
     let mut events = vec![];
     let (mods, key) = match a {
         Action::Key { key } => {
-            let (mods, k) = chord(key)?;
-            (mods, Some(keycode(k)?))
+            let (mut mods, k) = chord(key)?;
+            let code = keycode(k, &mut mods)?;
+            (mods, Some(code))
         }
         Action::Click { modifiers, .. } | Action::Drag { modifiers, .. } => {
             (modifiers.clone(), None)
@@ -723,14 +1086,10 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
             };
             pair(key.ok_or("unknown_key")?, active, text)?;
         }
-        Action::Scroll { x, y, dx, dy } => {
-            // Quartz reports a positive horizontal wheel delta to the left.
-            let event = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, *dy, -*dx, 0)
-                .map_err(|_| "scroll_event_failed")?;
-            event.set_location(CGPoint::new(*x as f64, *y as f64));
-            events.push(event);
-        }
-        Action::Move { .. } | Action::Drag { .. } | Action::Click { .. } => {
+        Action::Move { .. }
+        | Action::Drag { .. }
+        | Action::Click { .. }
+        | Action::Scroll { .. } => {
             use CGEventType::*;
             let mut mouse = |kind, (x, y): (i32, i32), button, state| -> Result<()> {
                 let e = CGEvent::new_mouse_event(
@@ -745,28 +1104,35 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
                 events.push(e);
                 Ok(())
             };
+            // Hover-routed views pick their active pane from the last move.
+            // Use the same validated path for hit testing and event delivery.
+            let mut path = a.points().into_iter();
+            let start = path.next().ok_or("empty_path")?;
+            mouse(MouseMoved, start, CGMouseButton::Left, 0)?;
             match a {
-                Action::Move { x, y } => mouse(MouseMoved, (*x, *y), CGMouseButton::Left, 0)?,
-                Action::Click {
-                    x,
-                    y,
-                    button,
-                    count,
-                    ..
-                } => {
+                Action::Move { .. } => (),
+                Action::Scroll { dx, dy, .. } => {
+                    // Quartz reports a positive horizontal wheel delta to the left.
+                    let event =
+                        CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, *dy, -*dx, 0)
+                            .map_err(|_| "scroll_event_failed")?;
+                    event.set_location(CGPoint::new(start.0 as f64, start.1 as f64));
+                    events.push(event);
+                }
+                Action::Click { button, count, .. } => {
                     let (b, down, up) = match button {
                         Button::Left => (CGMouseButton::Left, LeftMouseDown, LeftMouseUp),
                         Button::Right => (CGMouseButton::Right, RightMouseDown, RightMouseUp),
                         Button::Middle => (CGMouseButton::Center, OtherMouseDown, OtherMouseUp),
                     };
                     for n in 1..=i64::from(*count) {
-                        mouse(down, (*x, *y), b, n)?;
-                        mouse(up, (*x, *y), b, n)?;
+                        mouse(down, start, b, n)?;
+                        mouse(up, start, b, n)?;
                     }
                 }
-                Action::Drag { x1, y1, x2, y2, .. } => {
-                    mouse(LeftMouseDown, (*x1, *y1), CGMouseButton::Left, 1)?;
-                    for p in a.points().into_iter().skip(1) {
+                Action::Drag { x2, y2, .. } => {
+                    mouse(LeftMouseDown, start, CGMouseButton::Left, 1)?;
+                    for p in path {
                         mouse(LeftMouseDragged, p, CGMouseButton::Left, 1)?;
                     }
                     mouse(LeftMouseUp, (*x2, *y2), CGMouseButton::Left, 1)?;
@@ -794,10 +1160,31 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
 mod tests {
     use super::*;
     #[test]
+    fn only_transient_node_errors_allow_partial_scan() {
+        for err in [
+            "ax_read_failed: AXSubrole (-25200)",
+            "ax_read_failed: AXChildren (-25202)",
+            "ax_role_unavailable",
+            "ax_read_failed: AXRole (-25204)",
+        ] {
+            assert!(Desktop::skip_scan_error(err));
+        }
+        for err in [
+            "accessibility_permission_required",
+            "ax_read_failed: AXRole (-25211)",
+            "window_changed",
+            "ax_action_failed: -25200",
+        ] {
+            assert!(!Desktop::skip_scan_error(err));
+        }
+    }
+
+    #[test]
     fn window_routing_without_posting() {
         let w = Window {
             id: "22:123".into(),
             pid: 22,
+            process_start: None,
             app: "Test".into(),
             title: "Fixture".into(),
             bounds: Rect {
@@ -850,6 +1237,7 @@ mod tests {
         let target = Window {
             id: "1:1".into(),
             pid: 1,
+            process_start: None,
             app: "Test".into(),
             title: String::new(),
             bounds: Rect {
@@ -899,9 +1287,10 @@ mod tests {
         let click = make(
             r#"{"action":"click","x":0,"y":50,"button":"right","count":3,"modifiers":["cmd","shift"]}"#,
         );
-        assert_eq!(click.len(), 10);
+        assert_eq!(click.len(), 11);
         assert!(click.last().unwrap().get_flags().is_empty());
-        let click = &click[2..8];
+        assert!(matches!(click[2].get_type(), CGEventType::MouseMoved));
+        let click = &click[3..9];
         for (i, pair) in click.as_chunks::<2>().0.iter().enumerate() {
             assert!(matches!(pair[0].get_type(), CGEventType::RightMouseDown));
             assert!(matches!(pair[1].get_type(), CGEventType::RightMouseUp));
@@ -918,13 +1307,14 @@ mod tests {
             }
         }
         let middle = make(r#"{"action":"click","x":0,"y":50,"button":"middle"}"#);
-        assert!(matches!(middle[0].get_type(), CGEventType::OtherMouseDown));
-        assert!(matches!(middle[1].get_type(), CGEventType::OtherMouseUp));
+        assert!(matches!(middle[1].get_type(), CGEventType::OtherMouseDown));
+        assert!(matches!(middle[2].get_type(), CGEventType::OtherMouseUp));
         let drag = make(r#"{"action":"drag","x1":-4,"y1":10,"x2":25,"y2":90,"modifiers":["alt"]}"#);
         assert!(drag.last().unwrap().get_flags().is_empty());
         let drag = &drag[1..drag.len() - 1];
-        assert!(matches!(drag[0].get_type(), CGEventType::LeftMouseDown));
-        assert!(matches!(drag[1].get_type(), CGEventType::LeftMouseDragged));
+        assert!(matches!(drag[1].get_type(), CGEventType::LeftMouseDown));
+        assert!(matches!(drag[2].get_type(), CGEventType::LeftMouseDragged));
+        assert!(matches!(drag[0].get_type(), CGEventType::MouseMoved));
         let up = drag.last().unwrap();
         assert!(matches!(up.get_type(), CGEventType::LeftMouseUp));
         assert_eq!((up.location().x, up.location().y), (25., 90.));
@@ -935,7 +1325,24 @@ mod tests {
     }
 
     #[test]
+    fn layout_preserves_primary_letters_and_shifted_digits() {
+        let mut keys = Layout::new();
+        add_layout(&mut keys, |code, flags| match (code, flags) {
+            (0, 0) => Some(b'q'),
+            (12, 0) => Some(b'a'),
+            (18, 2) => Some(b'1'),
+            _ => None,
+        });
+        add_layout(&mut keys, |code, _| (code == 0).then_some(b'a'));
+        assert_eq!(keys[&b'a'], (12, 0));
+        assert_eq!(keys[&b'1'], (18, 2));
+    }
+
+    #[test]
     fn plan_without_posting() {
+        KEYS.write()
+            .unwrap()
+            .extend([(b'a', (0, 0)), (b'x', (7, 0))]);
         let events = plan(&Action::Key {
             key: "cmd+shift+a".into(),
         })
@@ -956,7 +1363,7 @@ mod tests {
                 .get_flags()
                 .contains(Flags::CGEventFlagCommand | Flags::CGEventFlagShift)
         );
-        assert_eq!(keycode("x").unwrap(), KeyCode::ANSI_X);
+        assert_eq!(keycode("x", &mut vec![]).unwrap(), KeyCode::ANSI_X);
         assert!(
             plan(&Action::Key {
                 key: "win+a".into()
@@ -966,7 +1373,9 @@ mod tests {
         let pair =
             plan(&serde_json::from_str(r#"{"action":"click","x":-44,"y":10}"#).unwrap()).unwrap();
         assert_eq!(pair[0].location().x, -44.);
-        assert!(matches!(pair[1].get_type(), CGEventType::LeftMouseUp));
+        assert!(matches!(pair[0].get_type(), CGEventType::MouseMoved));
+        assert!(matches!(pair[1].get_type(), CGEventType::LeftMouseDown));
+        assert!(matches!(pair[2].get_type(), CGEventType::LeftMouseUp));
         assert_eq!(
             plan(&Action::Type {
                 text: "ab字猫🐈".repeat(10)
@@ -982,16 +1391,17 @@ mod tests {
             dy: 3,
         })
         .unwrap();
-        assert!(matches!(scroll[0].get_type(), CGEventType::ScrollWheel));
+        assert!(matches!(scroll[0].get_type(), CGEventType::MouseMoved));
+        assert!(matches!(scroll[1].get_type(), CGEventType::ScrollWheel));
         assert_eq!(
-            scroll[0].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
+            scroll[1].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
             3
         );
         assert_eq!(
-            scroll[0].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
+            scroll[1].get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
             -2
         );
-        assert_eq!(keycode("f12").unwrap(), KeyCode::F12);
-        assert_eq!(keycode("pageup").unwrap(), KeyCode::PAGE_UP);
+        assert_eq!(keycode("f12", &mut vec![]).unwrap(), KeyCode::F12);
+        assert_eq!(keycode("pageup", &mut vec![]).unwrap(), KeyCode::PAGE_UP);
     }
 }

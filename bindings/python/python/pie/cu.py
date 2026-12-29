@@ -6,6 +6,32 @@ from . import _pie_rs as _rs
 
 status = _rs._cu_status
 windows = _rs._cu_windows
+refresh_keyboard_layout = _rs._cu_refresh_layout
+
+
+def desktop_layout(binding: tuple[int, int] | None = None) -> dict:
+    """Primary display or private (pid, process_start) crop, with front-to-back windows."""
+    return _rs._cu_layout(binding)
+
+
+def launch(name: str) -> None:
+    """Request background launch of an application by name."""
+    _rs._cu_launch(name)
+
+
+def compose_windows(bounds: dict, layers: list[tuple[dict, bytes]], width: int):
+    """Composite only the supplied window images on black in desktop coordinates."""
+    return _rs._cu_compose(bounds, layers, width)
+
+
+def map_pointer(image: dict, action: dict) -> dict:
+    """Map screenshot coordinates to desktop units."""
+    return _rs._cu_map(image["window"]["bounds"], [image["width"], image["height"]], action)
+
+
+def desktop_act(window: dict, action: dict, *, private: bool = False) -> dict:
+    """Recheck a layout window and post a background action in desktop units."""
+    return _rs._cu_desktop_act(window, action, private)
 
 
 def tree(window: str, depth: int = 32) -> dict[str, Any]:
@@ -15,6 +41,19 @@ def tree(window: str, depth: int = 32) -> dict[str, Any]:
 def screenshot(window: str, width: int | None = None) -> dict[str, Any]:
     """Return PNG bytes, width, height, window and a frame token for act()."""
     return _rs._cu_screenshot(window, width)
+
+
+def mask_protected(snapshot: dict, image: dict) -> dict:
+    """Return a shareable copy without pixels belonging to known secure fields."""
+    if image["window"] != snapshot["window"]:
+        raise RuntimeError("frame_window_mismatch")
+    fields = [n.get("bounds") for n in snapshot["nodes"] if n.get("protected")]
+    if not fields:
+        return image
+    if not all(fields):
+        raise RuntimeError("protected_bounds_unavailable")
+    png = _rs._cu_mask_png(image["png"], snapshot["window"]["bounds"], fields)
+    return dict(image, png=png)
 
 
 def same_target(action: dict, before: bytes, after: bytes) -> bool:
@@ -117,7 +156,7 @@ def compact_tree(snapshot: dict, width: int | None = None, height: int | None = 
     sx, sy = (width or bw) / bw, (height or bh) / bh
     candidates = []
     for node in snapshot["nodes"]:
-        if node.get("depth") == 0 or node.get("subrole") in (
+        if (node.get("depth") == 0 and node["role"] not in ("AXSheet", "AXTextField")) or node.get("subrole") in (
             "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
         ):
             continue

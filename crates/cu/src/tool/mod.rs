@@ -5,7 +5,7 @@ use pie_core::{repl::PythonRepl, tools::Registry};
 pub const INIT: &str = include_str!("cu.py");
 
 const DESCRIPTION: &str = "在独立、持久的 IPython 中操作本机桌面。用 w = await cu.open(应用名) 获取或启动应用的唯一窗口，或用 ws = await cu.windows(); print(ws) 列出窗口后选择 w = ws[索引]。用 await cu.observe(w) 查看控件树和截图。支持 await cu.tree(w)、cu.screenshot(w)、cu.click(w, 编号)、cu.press(w, 编号)、cu.focus(w, 编号)、cu.click_at(w, x, y)、cu.move(w, x, y)、cu.drag(w, x1, y1, x2, y2)、cu.scroll(w, x, y, 方向)、cu.type(w, 文本)、cu.key(w, 键名)、cu.wait(毫秒)，均需 await。用 help(cu) 查看接口。";
-const SYSTEM_NOTE: &str = "已加载基于 pie.cu 的 cu。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。截图会直接发送给模型。";
+const SYSTEM_NOTE: &str = "已加载基于 pie.cu 的 cu。只操作用户指定的窗口，默认后台操作，后台失败不要自行切到前台。控件编号取自最近一次观察，界面变化后重新观察。输入前确认焦点，优先用 cu.click(w, 编号) 聚焦文本框。坐标点击、拖动和滚动自带移动。按悬停位置接收键盘输入的区域，先用 cu.move 定位再输入。截图会直接发送给模型。";
 
 /// Shared by Dive and the standalone cu REPL, after explicit configuration.
 pub fn default_python() -> String {

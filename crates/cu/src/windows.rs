@@ -18,7 +18,15 @@ use windows::{
     core::{BOOL, HSTRING, PCWSTR, w},
 };
 
+pub fn launch_app(name: &str) -> Result<()> {
+    shell_open(OpenTarget::App(name), SW_SHOWNOACTIVATE)
+}
+
 pub fn open(target: OpenTarget<'_>) -> Result<()> {
+    shell_open(target, SW_SHOWNORMAL)
+}
+
+fn shell_open(target: OpenTarget<'_>, show: SHOW_WINDOW_CMD) -> Result<()> {
     let path = match target {
         OpenTarget::Path(path) => HSTRING::from(path.as_path()),
         OpenTarget::App(name) => {
@@ -30,8 +38,7 @@ pub fn open(target: OpenTarget<'_>) -> Result<()> {
         }
     };
     let null = PCWSTR::null();
-    let code =
-        unsafe { ShellExecuteW(None, w!("open"), &path, null, null, SW_SHOWNORMAL) }.0 as isize;
+    let code = unsafe { ShellExecuteW(None, w!("open"), &path, null, null, show) }.0 as isize;
     if code <= 32 {
         return Err(format!("open_failed: {code}"));
     }
@@ -113,26 +120,29 @@ fn window(h: HWND) -> Option<Window> {
         let len = GetWindowTextW(h, &mut buf);
         let title = String::from_utf16_lossy(&buf[..len as usize]);
         let (pid, id) = id(h);
+        let (app, process_start) = app_info(pid);
         Some(Window {
             id,
             pid,
-            app: app_name(pid),
+            process_start,
+            app,
             title,
             bounds: rect(r),
         })
     }
 }
 
-fn app_name(pid: u32) -> String {
+fn app_info(pid: u32) -> (String, Option<u64>) {
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    let start;
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return String::new();
+            return (String::new(), None);
         };
         let result = QueryFullProcessImageNameW(
             process,
@@ -140,16 +150,54 @@ fn app_name(pid: u32) -> String {
             windows::core::PWSTR(buf.as_mut_ptr()),
             &mut len,
         );
+        let mut created = windows::Win32::Foundation::FILETIME::default();
+        start = GetProcessTimes(
+            process,
+            &mut created,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .ok()
+        .map(|_| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime));
         let _ = windows::Win32::Foundation::CloseHandle(process);
         if result.is_err() {
-            return String::new();
+            return (String::new(), start);
         }
     }
-    std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
+    let name = std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    (name, start)
+}
+
+pub fn display(anchor: Option<Rect>) -> Result<Window> {
+    use windows::Win32::Graphics::Gdi::*;
+    let _dpi = Dpi::enter()?;
+    let monitor = unsafe {
+        match anchor {
+            Some(r) => MonitorFromRect(
+                &RECT {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x.saturating_add(r.width),
+                    bottom: r.y.saturating_add(r.height),
+                },
+                MONITOR_DEFAULTTONEAREST,
+            ),
+            None => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        }
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .ok()
+        .map_err(|_| "display_unavailable")?;
+    Ok(display_window(monitor.0 as usize, rect(info.rcMonitor)))
 }
 
 pub fn windows() -> Result<Vec<Window>> {

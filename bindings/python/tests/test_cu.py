@@ -45,6 +45,13 @@ def test_compact_tree_filters_maps_and_redacts():
     assert len(small["nodes"][0]["label"]) == 200
 
 
+@pytest.mark.parametrize("role", ["AXSheet", "AXTextField"])
+def test_compact_tree_keeps_modal_root(role):
+    snapshot = dict(window=dict(bounds=dict(x=0, y=0, width=200, height=100)),
+                    truncated=False, nodes=[dict(role=role, id="overlay", depth=0)])
+    assert cu.compact_tree(snapshot)["nodes"][0]["id"] == "overlay"
+
+
 def test_attached_session(monkeypatch):
     calls = []
 
@@ -126,3 +133,129 @@ root.mainloop()
     finally:
         proc.terminate()
         proc.wait()
+
+
+def test_missing_secure_bounds_withholds_screenshot():
+    snapshot = dict(window={}, nodes=[dict(protected=True, bounds=None)])
+    with pytest.raises(RuntimeError, match="protected_bounds_unavailable"):
+        cu.mask_protected(snapshot, dict(window={}, png=b"private"))
+
+
+@pytest.fixture
+def tool_namespace():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "crates/cu/src/tool/cu.py"
+    namespace = {"emit_image": lambda png: None}
+    exec(compile(path.read_text(), str(path), "exec"), namespace)
+    return namespace
+
+
+def test_standalone_tool_uses_same_guarded_activation(monkeypatch, tool_namespace):
+    import asyncio
+
+    tool = tool_namespace["cu"]
+    w = tool_namespace["_Window"](1, "1:5", "TestApp", "Window")
+    window = dict(w._asdict(), bounds=dict(x=10, y=20, width=400, height=200))
+    node = dict(id="label", role="AXStaticText", name="Projects", bounds=dict(x=20, y=35, width=80, height=20))
+    nodes = [node]
+    events = []
+    shot = dict(window=window, width=400, height=200, frame="token", png=b"fixture")
+    monkeypatch.setattr(cu, "screenshot", lambda _: shot)
+    monkeypatch.setattr(cu, "tree", lambda _: dict(window=window, nodes=nodes, truncated=False))
+
+    def send(window_id, action, frame):
+        assert frame == "token"
+        events.append(action)
+        if action["action"] == "press" and action["node"] == "label":
+            raise RuntimeError("action[0]: ax_press_unsupported")
+        return dict(via="fake")
+
+    monkeypatch.setattr(cu, "act", send)
+
+    async def exercise():
+        await tool.observe(w)
+        await tool.click(w, 0)
+        assert events == [dict(action="press", node="label"), dict(action="click", x=50, y=25)]
+        with pytest.raises(ValueError):
+            await tool.click(w, 0)
+        node["parent"] = "button"
+        nodes.append(dict(id="button", role="AXButton", name="Sidebar"))
+        await tool.observe(w)
+        await tool.click(w, 0)
+        assert events[-1] == dict(action="press", node="button")
+        node["role"] = "AXTextField"
+        await tool.observe(w)
+        await tool.click(w, 0)
+        assert events[-1] == dict(action="focus", node="label")
+        with pytest.raises(ValueError, match="未获得焦点"):
+            await tool.type(w, "private")
+
+    asyncio.run(exercise())
+
+
+def test_finder_keyboard_followups_require_the_intended_surface(tool_namespace):
+    ns = tool_namespace
+    w = ns["_Window"](1, "1:5", "Finder", "Demo", 123)
+    window = dict(w._asdict(), bounds=dict(x=10, y=20, width=400, height=200))
+    def observe(*nodes):
+        tree = dict(window=window, nodes=nodes, truncated=False)
+        return ns["_observation"](w, tree, None, 0)
+
+    field = dict(role="AXTextField", id="field", depth=0, focused=True)
+    parent = observe(dict(role="AXWindow", id="parent", depth=0))
+    sheet = observe(dict(role="AXSheet", id="panel", depth=0), dict(field, depth=1))
+    editor = observe(field)
+    check = ns["_check_input"]
+    opening = dict(action="key", key="cmd+shift+g")
+    typing = dict(action="type", text="demo")
+    with pytest.raises(ValueError, match="尚未确认"):
+        check(parent, parent, opening, typing)
+    check(sheet, parent, opening, typing)
+    check(editor, parent, dict(action="key", key="cmd+shift+n"), typing)
+    check(observe(dict(field, id="resized")), editor, typing, dict(action="key", key="enter"))
+    with pytest.raises(ValueError, match="受保护"):
+        check(observe(dict(field, protected=True)), editor, typing, typing)
+    with pytest.raises(RuntimeError, match="失效"):
+        ns["_observation"](w, dict(window=dict(window, process_start=456), nodes=[]), None, 0)
+
+
+def test_canvas_focus_survives_only_the_dirty_title_marker(tool_namespace):
+    ns = tool_namespace
+    w = ns["_Window"](1, "1:5", "Blender", "Ice", 123)
+
+    def observe(title, width=400):
+        bounds = dict(x=0, y=0, width=width, height=300)
+        window = dict(w._asdict(), title=title, bounds=bounds)
+        root = dict(id="root-" + title, name=title, role="AXWindow", depth=0,
+                    bounds=bounds, focused=True)
+        tree = dict(window=window, nodes=[root], truncated=False)
+        return ns["_observation"](w, tree, None, 0)
+
+    check = ns["_check_input"]
+    args = observe("Ice"), dict(action="key", key="enter"), dict(action="type", text="test")
+    check(observe("* Ice"), *args)
+    with pytest.raises(ValueError, match="目标窗口已变化"):
+        check(observe("Another"), *args)
+    with pytest.raises(ValueError, match="输入焦点已变化"):
+        check(observe("* Ice", 500), *args)
+
+
+def test_capture_settling_ignores_png_metadata_only(tool_namespace):
+    import zlib
+
+    ns = tool_namespace
+
+    def chunk(kind, data):
+        return (len(data).to_bytes(4, "big") + kind + data
+                + zlib.crc32(kind + data).to_bytes(4, "big"))
+
+    def fingerprint(meta, pixel):
+        header = chunk(b"IHDR", bytes.fromhex("00000001000000010802000000"))
+        png = (b"\x89PNG\r\n\x1a\n" + header + meta
+               + chunk(b"IDAT", zlib.compress(bytes([0, pixel, 0, 0]))) + chunk(b"IEND", b""))
+        return ns["_image_fingerprint"](png)
+
+    stream = fingerprint(chunk(b"sRGB", b"\x00"), 0)
+    assert stream == fingerprint(chunk(b"tEXt", b"Comment\0capture"), 0)
+    assert stream != fingerprint(b"", 1)

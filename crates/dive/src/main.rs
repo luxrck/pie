@@ -22,14 +22,17 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "pie dive",
-    about = "在终端中操作一个桌面窗口。模型生成的 Python 代码在本机执行，Ctrl+C 停止。"
+    about = "默认向模型发送主显示器画面，--app 或 --window 可限制范围。模型生成的 Python 代码在本机执行，Ctrl+C 停止。"
 )]
 struct Args {
     /// 要完成的任务
     #[arg(required_unless_present="list_windows", num_args=1..)]
     task: Vec<String>,
-    /// 窗口 ID 或唯一匹配的应用名、窗口标题。默认匹配任务中的应用名
-    #[arg(short, long)]
+    /// 限定一个应用进程的窗口，按名称选择或启动
+    #[arg(long, conflicts_with = "window", value_parser = nonempty)]
+    app: Option<String>,
+    /// 限定一个已打开的窗口，按 ID 或唯一匹配的应用名、窗口标题选择
+    #[arg(short, long, value_parser = nonempty)]
     window: Option<String>,
     /// 只列出可选窗口，不调用模型
     #[arg(long, conflicts_with = "task")]
@@ -48,6 +51,13 @@ struct Args {
     python: Option<String>,
     #[arg(short, long)]
     config: Option<PathBuf>,
+}
+
+fn nonempty(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("目标不能为空".into());
+    }
+    Ok(value.trim().to_owned())
 }
 
 fn interpreter(config: &Config, python: Option<String>) -> String {
@@ -111,7 +121,7 @@ impl State {
             .ok_or("无效的窗口状态")?
             .remove("image");
         let text = format!(
-            "Task: {task}\nRecent actions: {}\nCurrent window: {frame}",
+            "Task: {task}\nRecent actions: {}\nCurrent observation: {frame}",
             json!(self.recent)
         );
         let mut user = Message::user(&text);
@@ -221,17 +231,22 @@ async fn run(args: Args) -> Result<(), String> {
         return Err("任务不能为空".into());
     }
     let llm = LlmClient::new(&config).map_err(|e| e.to_string())?;
+    if !args.tree_only && args.app.is_none() && args.window.is_none() {
+        eprintln!("Dive · 将向模型发送主显示器画面，可用 --app 或 --window 限制范围");
+    }
     let init = format!(
-        "_snapshot = await _dive.run(_dive.start({}, {}, {}))\nw = _dive.window",
+        "_snapshot = await _dive.run(_dive.start({}, {}, {}))",
         json!(args.window.unwrap_or_default()),
-        json!(task),
+        json!(args.app.unwrap_or_default()),
         if args.tree_only { "True" } else { "False" }
     );
     let frame = control(&host, &init, None).await?;
     eprintln!(
-        "Dive · {} #{} · {} · {} · Ctrl+C 停止",
-        brief(frame["app"].as_str().unwrap_or("")),
-        frame["window_id"].as_str().unwrap_or(""),
+        "Dive · {} · {} · {} · Ctrl+C 停止",
+        match (frame["app"].as_str(), frame["window_id"].as_str()) {
+            (Some(app), Some(id)) => format!("{} #{id}", brief(app)),
+            _ => "等待选择目标应用".to_string(),
+        },
         config.model,
         if args.tree_only {
             "控件树"

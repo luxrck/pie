@@ -133,6 +133,11 @@ fn request(session: &pie_cu::Session, line: &str) -> Result<Option<Value>> {
     Ok(Some(response))
 }
 
+fn terminal_capture_error(error: String) -> Option<String> {
+    // A missing surface pauses input. The same capture can resume.
+    (error != "stream_suspended").then_some(error)
+}
+
 fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
     use std::{
         io::BufRead,
@@ -183,8 +188,8 @@ fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
         if last.elapsed() >= idle {
             break "idle_timeout".to_string();
         }
-        if let Err(e) = session.window() {
-            break e;
+        if let Some(reason) = session.window().err().and_then(terminal_capture_error) {
+            break reason;
         }
     };
     drop(session);
@@ -244,6 +249,22 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspension_allows_the_next_request_but_stop_does_not() {
+        assert_eq!(terminal_capture_error("stream_suspended".into()), None);
+        for reason in [
+            "stream_stopped",
+            "window_not_found",
+            "stale_frame",
+            "window_owner_changed",
+        ] {
+            assert_eq!(
+                terminal_capture_error(reason.into()).as_deref(),
+                Some(reason)
+            );
+        }
+    }
 
     #[test]
     fn attach_lifetime_and_request_scope() {

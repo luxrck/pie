@@ -11,7 +11,12 @@ use std::sync::mpsc;
 use std::thread;
 
 fn actions(value: &Bound<'_, PyAny>) -> PyResult<Vec<cu::Action>> {
-    serde_json::from_value(py_to_json(value)?).map_err(|e| PyValueError::new_err(e.to_string()))
+    let batch: Vec<cu::Action> = serde_json::from_value(py_to_json(value)?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if batch.iter().any(|a| matches!(a, cu::Action::Key { .. })) {
+        cu::refresh_keyboard_layout();
+    }
+    Ok(batch)
 }
 
 fn image(py: Python<'_>, shot: cu::Screenshot, seq: Option<u64>) -> PyResult<Py<PyAny>> {
@@ -25,6 +30,11 @@ fn image(py: Python<'_>, shot: cu::Screenshot, seq: Option<u64>) -> PyResult<Py<
         out.set_item("seq", seq)?;
     }
     Ok(out.into_any().unbind())
+}
+
+#[pyfunction]
+fn _cu_refresh_layout() {
+    cu::refresh_keyboard_layout();
 }
 
 #[pyfunction]
@@ -57,6 +67,23 @@ fn _cu_screenshot(py: Python<'_>, window: &str, width: Option<i32>) -> PyResult<
             .map_err(PyRuntimeError::new_err)?,
         None,
     )
+}
+
+#[pyfunction]
+fn _cu_mask_png(
+    py: Python<'_>,
+    png: &[u8],
+    window: &Bound<'_, PyAny>,
+    fields: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyBytes>> {
+    let bounds = serde_json::from_value(py_to_json(window)?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let rects: Vec<cu::Rect> = serde_json::from_value(py_to_json(fields)?)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = py
+        .detach(|| cu::mask_png(png, bounds, &rects))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(PyBytes::new(py, &out).unbind())
 }
 
 #[pyfunction]
@@ -93,6 +120,72 @@ fn _cu_act(
         &py.detach(|| control.act_many(window, &batch))
             .map_err(PyRuntimeError::new_err)?,
     )
+}
+
+#[pyfunction]
+fn _cu_launch(py: Python<'_>, name: &str) -> PyResult<()> {
+    py.detach(|| cu::launch_app(name))
+        .map_err(PyRuntimeError::new_err)
+}
+
+#[pyfunction]
+fn _cu_layout(py: Python<'_>, binding: Option<(u32, u64)>) -> PyResult<Py<PyAny>> {
+    to_py(
+        py,
+        &py.detach(|| cu::desktop_layout(binding))
+            .map_err(PyRuntimeError::new_err)?,
+    )
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    serde_json::from_value(py_to_json(value)?).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn _cu_map(
+    py: Python<'_>,
+    bounds: &Bound<'_, PyAny>,
+    frame: [u32; 2],
+    action: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    to_py(
+        py,
+        &cu::map_pointer(decode(bounds)?, frame, decode(action)?).map_err(PyValueError::new_err)?,
+    )
+}
+
+#[pyfunction]
+fn _cu_desktop_act(
+    py: Python<'_>,
+    window: &Bound<'_, PyAny>,
+    action: &Bound<'_, PyAny>,
+    private: bool,
+) -> PyResult<Py<PyAny>> {
+    let window = decode(window)?;
+    let action = decode(action)?;
+    to_py(
+        py,
+        &py.detach(|| cu::desktop_act(&window, &action, private))
+            .map_err(PyRuntimeError::new_err)?,
+    )
+}
+
+#[pyfunction]
+fn _cu_compose<'py>(
+    py: Python<'py>,
+    bounds: &Bound<'py, PyAny>,
+    layers: Vec<(Bound<'py, PyAny>, Bound<'py, PyBytes>)>,
+    width: u32,
+) -> PyResult<(u32, u32, Bound<'py, PyBytes>)> {
+    let bounds = decode(bounds)?;
+    let layers = layers
+        .into_iter()
+        .map(|(r, png)| Ok((decode(&r)?, png.as_bytes().to_vec())))
+        .collect::<PyResult<Vec<_>>>()?;
+    let (w, h, png) = py
+        .detach(|| cu::compose_windows(bounds, layers, width))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok((w, h, PyBytes::new(py, &png)))
 }
 
 type Job = Box<dyn FnOnce(&cu::Session) + Send>;
@@ -181,11 +274,18 @@ impl Stream {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_cu_refresh_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_status, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_windows, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_tree, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_screenshot, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_act, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_mask_png, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_same_target, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_map, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_desktop_act, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_launch, m)?)?;
     m.add_class::<Stream>()
 }

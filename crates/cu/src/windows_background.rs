@@ -102,15 +102,6 @@ fn packed(x: i32, y: i32) -> Result<isize> {
 
 type Message = (u32, usize, isize);
 fn pointer(hwnd: HWND, action: &Action) -> Result<Vec<Message>> {
-    if let Action::Scroll { x, y, dx, dy } = *action {
-        // Wheel messages use screen coordinates, unlike button and move messages.
-        let pos = packed(x, y)?;
-        return Ok([(WM_MOUSEWHEEL, dy), (WM_MOUSEHWHEEL, dx)]
-            .into_iter()
-            .filter(|(_, d)| *d != 0)
-            .map(|(msg, d)| (msg, ((d * 120) as u16 as usize) << 16, pos))
-            .collect());
-    }
     let mut path = action.points().into_iter().map(|pt| {
         let p = client(hwnd, pt)?;
         packed(p.x, p.y)
@@ -120,6 +111,15 @@ fn pointer(hwnd: HWND, action: &Action) -> Result<Vec<Message>> {
     let mut events = vec![(WM_MOUSEMOVE, mods, start)];
     match action {
         Action::Move { .. } => (),
+        Action::Scroll { x, y, dx, dy } => {
+            // The preceding move uses client coordinates, wheel messages use screen coordinates.
+            let pos = packed(*x, *y)?;
+            for (msg, delta) in [(WM_MOUSEWHEEL, *dy), (WM_MOUSEHWHEEL, *dx)] {
+                if delta != 0 {
+                    events.push((msg, ((delta * 120) as u16 as usize) << 16, pos));
+                }
+            }
+        }
         Action::Click { button, count, .. } => {
             let (down, double, up, flag) = match button {
                 Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON),
@@ -359,6 +359,7 @@ mod tests {
         let target = Window {
             id: "1:2".into(),
             pid: 1,
+            process_start: None,
             app: "Test".into(),
             title: String::new(),
             bounds: Rect {
@@ -404,7 +405,9 @@ mod tests {
             dx: 1,
             dy: -2,
         };
-        let events = pointer(HWND::default(), &wheel).unwrap();
+        let events = pointer(unsafe { GetDesktopWindow() }, &wheel).unwrap();
+        assert_eq!(events[0].0, WM_MOUSEMOVE);
+        let events = &events[1..];
         assert_eq!(
             events[0],
             (WM_MOUSEWHEEL, 0xff10_0000, 0xfffd_fffe_u32 as isize)

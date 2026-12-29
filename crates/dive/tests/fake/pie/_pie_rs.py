@@ -12,12 +12,18 @@ fault = os.environ.get("DIVE_FIXTURE_FAULT")
 
 
 
+def _cu_refresh_layout():
+    pass
+
+
 def _cu_status():
     return dict(supported=True)
 
 
 def _cu_windows():
     global polls
+    if fault.startswith("desktop"):
+        return _desktop_windows()
 
     def window(pid, name, title):
         return dict(pid=pid, id=f"{pid}:{pid+25}", app=name, title=title, bounds=bounds)
@@ -33,6 +39,11 @@ def _cu_windows():
 
 
 def _cu_tree(window, depth):
+    if fault.startswith("desktop"):
+        w = next(w for w in _desktop_windows() if w["id"] == window)
+        assert w["app"] != "Kaku"
+        node = dict(id=window+"-control", role="AXButton", name=w["title"], bounds=w["bounds"])
+        return dict(window=w,nodes=[node],truncated=False)
     assert window == "17:42"
     label = "different" if (home / "changed").exists() else "before"
     if clicked:
@@ -40,10 +51,18 @@ def _cu_tree(window, depth):
             raise RuntimeError("window was closed")
         if monotonic() - clicked >= .2:
             label = "after"
-    if fault in ("outside", "inside"):
+    if fault in ("outside", "inside", "idle_change"):
         label = "before"
     node = dict(role="AXButton", id="opaque-" + label, name=label, bounds=bounds)
-    return dict(window=_cu_windows()[-1], nodes=[node], truncated=False)
+    if fault in ("no_press", "press_timeout", "stale_center"):
+        node.update(role="AXStaticText", bounds=dict(x=85, y=110, width=80, height=22))
+    nodes = [node]
+    if fault in ("focus_change", "noise"):
+        switched = fault == "focus_change" and clicked
+        nodes = [dict(role="AXTextField", id=key, name=key, focused=(i == int(bool(switched))),
+                      bounds=dict(x=80 + i * 150, y=110, width=100, height=30))
+                 for i, key in enumerate(("A", "B"))] + [dict(role="AXStaticText", id="clock", name=label)]
+    return dict(window=_cu_windows()[-1], nodes=nodes, truncated=False)
 
 
 def _cu_act(window, batch, background, frame):
@@ -57,7 +76,15 @@ def _cu_act(window, batch, background, frame):
     assert window == "17:42" and background
     if method == "press":
         assert action["node"] == _cu_tree(window, 32)["nodes"][0]["id"]
+        if fault == "press_timeout":
+            raise RuntimeError("action[0]: ax_action_failed: -25204")
+        if fault in ("no_press", "stale_center"):
+            if fault == "stale_center":
+                (home / "changed").touch()
+            raise RuntimeError("action[0]: ax_press_unsupported")
         method = "click"
+    if fault == "no_press" and method == "click":
+        assert (action["x"], action["y"]) == (65, 21)
     if method in ("key", "type"):
         arg = action.get("key", action.get("text"))
         if arg == "fail":
@@ -79,8 +106,12 @@ def _cu_screenshot(window, width):
     assert window == "17:42" and width == 800
     state = _cu_tree(window, 32)
     label = state["nodes"][0]["name"]
+    if fault == "mixed" and (home / "changed").exists():
+        state["window"]["title"] = "different"
     if fault == "stalled" and clicked:
         label = "fresh"
+    if fault == "idle_change" and (home / "changed").exists():
+        label = "changed pixels"
     return dict(width=800, height=600, window=state["window"], frame="frame", png=label.encode())
 
 
@@ -124,7 +155,11 @@ class _CuSession:
             shot["frame"] = "changed-size"
         if fault in ("outside", "inside") and (home / "changed").exists():
             shot["png"] = b"changed pixels"
-        label = self.tree(32)["nodes"][0]["name"]
+        if fault == "idle_change" and after:
+            raise RuntimeError("frame_timeout")
+        if fault == "mixed_once" and (home / "changed").exists():
+            shot["window"]["title"] = "earlier"
+        label = self.tree(32)["nodes"][-1]["name"]
         seq = ["before", "different", "after"].index(label) + 1
         if shot["png"] == b"changed pixels":
             seq = 2
@@ -136,3 +171,79 @@ class _CuSession:
 
     def act(self, batch):
         return _cu_act(self.id, batch, True, "frame")
+
+
+def _desktop_windows():
+    def win(pid, app, wid, x):
+        return dict(pid=pid, process_start=pid+100, app=app, title=app + str(wid),
+                    id=f"{pid}:{wid}", bounds=dict(x=x, y=0, width=200, height=300))
+    stack = [win(10, "Browser", 11, 0), win(20, "Editor", 22, 200),
+             win(20, "Editor", 23, 400), win(30, "Kaku", 33, 600)]
+    if launched:
+        stack.insert(0, win(40, "Blender", 44, 0))
+    if (home / "changed").exists() and fault == "desktop_swap":
+        stack[0] = win(55, "Other", 66, 0)
+    return stack
+
+
+def _cu_layout(binding):
+    global clicked
+    stack = _desktop_windows()
+    if fault == "desktop_churn" and clicked:
+        stack[-1]["title"] = "unrelated transient title"
+        clicked = False
+    region = dict(x=0, y=0, width=800, height=300)
+    surface = dict(pid=0, id="display:1", bounds=region, app="", title="")
+    if binding:
+        stack = [w for w in stack if (w["pid"], w["process_start"]) == binding]
+        assert stack
+        surface = dict(stack[0], id="app:crop", bounds=dict(region, x=stack[0]["bounds"]["x"],
+                                                          width=200*len(stack)))
+    return dict(surface=surface, windows=stack, hidden=[], visible={w["id"]: [w["bounds"]] for w in stack})
+
+
+def _cu_launch(name):
+    global launched
+    assert name == "Blender"
+    launched = True
+
+
+def _cu_mask_png(png, bounds, fields):
+    assert fields and fields[0]["x"] == 600
+    return b"safe-screen"
+
+
+def _cu_compose(bounds, layers, width):
+    assert all(b"Editor" in pixels or b"Blender" in pixels for _, pixels in layers)
+    return width, 300, b"private:" + b"|".join(p for _, p in layers)
+
+
+def _cu_map(bounds, frame, action):
+    return dict(action, x=action["x"]+bounds["x"])
+
+
+def _cu_desktop_act(window, action, private):
+    global clicked
+    assert window["app"] != "Kaku"
+    clicked = action["action"] == "click"
+    with (home / "actions").open("a") as log:
+        print(window["id"], action["action"], file=log)
+    return dict(via="fixture")
+
+
+class _DesktopStream:
+    def __init__(self, window, width):
+        self.window = window
+        self.width = width
+
+    def screenshot(self, after, wait_ms):
+        w = (_cu_layout(None)["surface"] if self.window == "display:1" else
+             next(w for w in _desktop_windows() if w["id"] == self.window))
+        return dict(window=w, frame=w["id"], width=self.width, height=300, seq=after+1, png=w["title"].encode())
+
+    def close(self):
+        pass
+
+
+if fault.startswith("desktop"):
+    _CuSession = _DesktopStream

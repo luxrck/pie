@@ -5,11 +5,14 @@ struct Fake {
     label: Cell<&'static str>,
     disabled: Cell<bool>,
     calls: Cell<usize>,
+    unreadable: Cell<Option<usize>>,
+    root_error: Cell<Option<&'static str>>,
 }
 fn window() -> Window {
     Window {
         id: "42:9".into(),
         pid: 42,
+        process_start: None,
         app: "Test".into(),
         title: "Fixture".into(),
         bounds: Rect {
@@ -27,12 +30,23 @@ impl Backend for Fake {
             label: Cell::new("Accept"),
             disabled: Cell::new(false),
             calls: Cell::new(0),
+            unreadable: Cell::new(None),
+            root_error: Cell::new(None),
         })
     }
     fn root(&self, _: &Window) -> Result<usize> {
+        if let Some(error) = self.root_error.take() {
+            return Err(error.into());
+        }
         Ok(0)
     }
+    fn skip_scan_error(error: &str) -> bool {
+        error == "unreadable"
+    }
     fn read(&self, e: &usize) -> Result<Node> {
+        if self.unreadable.get() == Some(*e) {
+            return Err("unreadable".into());
+        }
         Ok(match *e {
             0 => Node {
                 role: "window".into(),
@@ -72,6 +86,48 @@ impl Backend for Fake {
         Ok("mock")
     }
 }
+#[test]
+fn late_ax_registration_only_retries_observation() {
+    let b = Fake::connect().unwrap();
+    let w = window();
+    b.root_error.set(Some("ax_window_not_found"));
+    let count = Cell::new(0);
+    let tree = observe_tree(&b, 0, || {
+        let mut current = w.clone();
+        count.set(count.get() + 1);
+        current.bounds.x = count.get();
+        Ok(current)
+    })
+    .unwrap();
+    assert_eq!(tree.window.bounds.x, 2);
+    b.root_error.set(Some("ax_window_not_found"));
+    assert_eq!(
+        lookup(&b, &w, &tree.nodes[0].id).unwrap_err(),
+        "ax_window_not_found"
+    );
+    b.root_error.set(Some("window_changed"));
+    assert_eq!(
+        observe_tree(&b, 0, || Ok(w.clone())).unwrap_err(),
+        "window_changed"
+    );
+}
+
+#[test]
+fn incomplete_scan_keeps_sibling_paths_and_strict_lookup() {
+    let b = Fake::connect().unwrap();
+    let w = window();
+    let full = scan(&b, &w, MAX_DEPTH).unwrap();
+    b.unreadable.set(Some(1));
+    let partial = scan(&b, &w, MAX_DEPTH).unwrap();
+    assert!(partial.truncated);
+    assert_eq!(partial.nodes.len(), 2);
+    assert_eq!(partial.nodes[1].id, full.nodes.last().unwrap().id);
+    assert!(partial.nodes[1].protected);
+    assert_eq!(lookup(&b, &w, &full.nodes[1].id).unwrap_err(), "unreadable");
+    b.unreadable.set(Some(0));
+    assert_eq!(scan(&b, &w, MAX_DEPTH).unwrap_err(), "unreadable");
+}
+
 #[test]
 fn bounded_and_redacted() {
     let b = Fake::connect().unwrap();
@@ -411,4 +467,47 @@ fn target_check_ignores_distant_pixels_but_checks_the_drag_path() {
     assert!(!drag.same_target(&original, &png(Some((159, 99)))).unwrap());
     assert!(drag.same_target(&original, &png(Some((1, 99)))).unwrap());
     assert!(click.same_target(&original, b"garbage").is_err());
+}
+
+#[test]
+fn reused_pid_invalidates_frames_and_node_ids() {
+    let b = Fake::connect().unwrap();
+    let mut w = window();
+    w.process_start = Some(100);
+    let frame = Frame::new(&w, (200, 90));
+    let token = frame.to_string().parse::<Frame>().unwrap();
+    assert_eq!(token, frame);
+    let root = scan(&b, &w, 0).unwrap().nodes[0].id.clone();
+    for next in [Some(200), None] {
+        w.process_start = next;
+        assert_eq!(token.check_owner(&w).unwrap_err(), "window_owner_changed");
+        assert_eq!(lookup(&b, &w, &root).unwrap_err(), "stale_node");
+    }
+}
+
+#[test]
+fn secure_rects_mask_outwards_and_clip_to_image() {
+    let data = image::RgbImage::from_pixel(100, 45, image::Rgb([255, 255, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    data.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let field = Rect {
+        x: -110,
+        y: 13,
+        width: 25,
+        height: 9,
+    };
+    let masked = mask_png(png.get_ref(), window().bounds, &[field]).unwrap();
+    let pixels = image::load_from_memory(&masked).unwrap().into_rgb8();
+    assert_eq!(pixels.get_pixel(0, 1).0, [0, 0, 0]);
+    assert_eq!(pixels.get_pixel(7, 5).0, [0, 0, 0]);
+    assert_eq!(pixels.get_pixel(12, 1).0, [255, 255, 255]);
+    assert_eq!(
+        mask_png(
+            png.get_ref(),
+            window().bounds,
+            &[Rect { width: 0, ..field }]
+        )
+        .unwrap_err(),
+        "protected_bounds_unavailable"
+    );
 }

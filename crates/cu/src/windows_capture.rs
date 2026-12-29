@@ -153,14 +153,20 @@ impl Drop for Capture {
 impl Capture {
     pub fn start(w: &Window, pixels: (i32, i32)) -> Result<Self> {
         let _dpi = Dpi::enter()?;
-        let hwnd = handle(w)?;
         let mta = Mta(unsafe { CoIncrementMTAUsage() }.map_err(error)?);
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture_unsupported".into());
         }
         let interop =
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(error)?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.map_err(error)?;
+        let item: GraphicsCaptureItem = if let Some(id) = w.id.strip_prefix("display:") {
+            use windows::Win32::Graphics::Gdi::HMONITOR;
+            let id = id.parse::<usize>().map_err(|_| "invalid_display")?;
+            unsafe { interop.CreateForMonitor(HMONITOR(id as *mut _)) }
+        } else {
+            unsafe { interop.CreateForWindow(handle(w)?) }
+        }
+        .map_err(error)?;
         let size = item.Size().map_err(error)?;
         if (size.Width, size.Height) != (w.bounds.width, w.bounds.height) {
             return Err("window_changed".into());
