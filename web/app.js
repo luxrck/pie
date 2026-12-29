@@ -237,11 +237,22 @@ async function connect() {
   controls();
 }
 
-// 活动行换文案的时刻：底部的耗时（`⠹ 正在思考… 3.4s`）从这儿算，口径与 TUI 右下角一致。
+// 活动行只换文案。耗时按「整步」走（`s.stepSince`，在 `step/started` 打点）：
+// `正在思考… 3.4s` → `正在调用 bash… 5.1s` 是累加的整步耗时，不随文案清零。
 function setInfo(s, text) {
   if (s.info === text) return;
   s.info = text;
-  s.infoSince = Date.now();
+}
+// 同一批调了多个工具（`parallel_tools` 默认开）时不点名：逐个工具名只会互相刷屏，
+// 统一说「正在执行工具…」，配上整步累计的计时，就是这批工具的总耗时。
+function toolLabel(s) {
+  const calls = Object.values(s.calls || {});
+  const running = calls.filter((c) => c.status === 'running');
+  const pending = calls.filter((c) => c.status === 'pending');
+  if (running.length > 1) return '正在执行工具…';
+  if (running.length === 1) return '正在调用 ' + running[0].name;
+  if (pending.length > 1) return '正在执行工具…';
+  return pending.length === 1 ? '等待执行 ' + pending[0].name : '';
 }
 function receive(msg) {
   if (!msg.method) {
@@ -288,10 +299,12 @@ function receive(msg) {
       s.unread = false;
       s.status = 'running';
       s.turn_id = p.turn_id;
+      s.stepSince = Date.now();
       setInfo(s, '正在思考…');
       break;
     case 'step/started':
       s.step = p.step;
+      s.stepSince = Date.now();
       setInfo(s, '正在思考…');
       break;
     case 'message/started':
@@ -337,7 +350,7 @@ function receive(msg) {
     case 'tool/started': {
       const waiting = msg.method === 'tool/requested';
       s.calls[key] = { ...p, status: waiting ? 'pending' : 'running' };
-      setInfo(s, (waiting ? '等待执行 ' : '正在调用 ') + p.name);
+      setInfo(s, toolLabel(s));
       break;
     }
     case 'tool/delta': {
@@ -348,7 +361,8 @@ function receive(msg) {
     case 'tool/completed':
       s.calls[key] = { ...s.calls[key], ...p };
       if (p.status === 'denied') s.denials.set(key, p.text);
-      setInfo(s, '');
+      // 一批里还有工具在跑就继续点着，别因为一个完成就把文案清空。
+      setInfo(s, toolLabel(s));
       break;
     case 'turn/completed':
       // Only a successful background turn creates an unread reply. A history
@@ -360,6 +374,7 @@ function receive(msg) {
       s.turn_id = null;
       s.draft = null;
       s.calls = Object.create(null);
+      s.stepSince = null;
       setInfo(
         s,
         { failed: '请求失败', cancelled: '已停止', max_steps_reached: '已达到步数上限' }[
@@ -1506,7 +1521,7 @@ function updateActivity() {
   }
   const label = el.querySelector('.label');
   if (label.textContent !== text) label.textContent = text;
-  const since = (s.infoSince ||= Date.now());
+  const since = (s.stepSince ||= Date.now());
   el.querySelector('.elapsed').textContent = elapsed(Date.now() - since);
 }
 // 上下文只取最近一次有效的输入用量，按模型总窗口计算。
