@@ -4,11 +4,12 @@ use super::{
     json,
 };
 use pie_core::{
+    Agent, TurnInput,
     cancel::Cancel,
     event::{Subscription, Topic},
     frontend::LockExt,
     llm::{LlmClient, Message, RequestOptions},
-    session::{FollowUp, InputFile, PendingInput, Session},
+    session::FollowUp,
     tools::task,
 };
 use std::{
@@ -17,16 +18,9 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-pub(super) enum Start {
-    User(String, Vec<InputFile>),
-    Retry,
-    Resume,
-    Queued(PendingInput),
-}
-
 pub(super) struct Live {
     pub follow_up: FollowUp,
-    session: Arc<AsyncMutex<Session>>,
+    session: Arc<AsyncMutex<Agent>>,
     pub path: PathBuf,
     pub view: Arc<Mutex<View>>,
     pub cancel: Cancel,
@@ -44,22 +38,22 @@ impl Live {
         mode: &str,
         interactive: bool,
         reasoning: bool,
-        parent: Option<(&Session, &[Message])>,
+        parent: Option<(&Agent, &[Message])>,
     ) -> Result<Self, String> {
         let id = path.file_name().unwrap().to_string_lossy().to_string();
-        let lease = Session::acquire_lease(&path)?;
+        let lease = pie_core::Session::acquire_lease(&path)?;
         let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let mut s = if mode == "resume" {
-            Session::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
+            Agent::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
         } else {
             let mut config = opts.config.clone();
             if let Some((source, _)) = parent {
                 config.cwd = Some(source.effective_cwd());
             }
-            Session::new(&config, Some(&path), llm, opts.registry.clone())
+            Agent::new(&config, Some(&path), llm, opts.registry.clone())
         };
         if let Some((_, history)) = parent {
-            s.fork_delta(history, None);
+            s.inherit(history, None);
         }
         // Inline protects the shared server PID from task/cancel and task/exit.
         s.announce_child(lease)?;
@@ -71,7 +65,7 @@ impl Live {
         )));
         view.lock_ok().refresh(&s);
         let sink = Arc::downgrade(&view);
-        s.install_ui(move |m| {
+        s.on_ui(move |m| {
             if let Some(sink) = sink.upgrade() {
                 sink.lock_ok().ui(m)
             }
@@ -103,13 +97,13 @@ impl Live {
             _subscription: sub,
         })
     }
-    pub fn idle(&self) -> Result<OwnedMutexGuard<Session>, String> {
+    pub fn idle(&self) -> Result<OwnedMutexGuard<Agent>, String> {
         self.session
             .clone()
             .try_lock_owned()
             .map_err(|_| "busy".to_owned())
     }
-    pub fn idle_for_delete(&self) -> Result<OwnedMutexGuard<Session>, String> {
+    pub fn idle_for_delete(&self) -> Result<OwnedMutexGuard<Agent>, String> {
         let guard = self.idle()?;
         // 排队中和刚启动的任务可能还没在磁盘上登记。
         if self.tasks.has_unfinished() {
@@ -120,30 +114,23 @@ impl Live {
     pub fn start(
         &self,
         id: Value,
-        mut input: Start,
+        input: Option<TurnInput>,
         steps: Option<usize>,
         stream: bool,
     ) -> Result<(), String> {
         let mut s = self.idle()?;
-        if matches!(input, Start::Resume) {
-            input = Start::Queued(self.follow_up.next_turn(true).ok_or("没有待处理消息")?);
-        }
+        // 仅 turn/resume 不提供新输入。在取得独占权后再出队。
+        let mut input = match input {
+            Some(input) => input,
+            None => TurnInput::Queued(self.follow_up.next_turn(true).ok_or("没有待处理消息")?),
+        };
         self.view.lock_ok().accepting = Some(Accepting::Request(id));
         let view = self.view.clone();
         tokio::task::spawn_blocking(move || {
             loop {
                 let options = RequestOptions::default().with_stream(Some(stream));
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        match input {
-                            Start::User(t, files) => {
-                                s.turn_with_files(&t, files, steps, options).await
-                            }
-                            Start::Queued(item) => s.run_queued(item, steps, options).await,
-                            Start::Resume => unreachable!(),
-                            Start::Retry => s.retry(steps, None, options).await,
-                        }
-                    })
+                    tokio::runtime::Handle::current().block_on(s.turn(input, steps, None, options))
                 }));
                 let error = match result {
                     Ok(r) => r.err().map(|e| e.to_string()),
@@ -151,7 +138,7 @@ impl Live {
                 };
                 let mut v = view.lock_ok();
                 v.refresh(&s);
-                // 保持 Session 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
+                // 保持 Agent 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
                 if !v.closing
                     && error.is_none()
                     && !s.cancel_handle().is_cancelled()
@@ -159,7 +146,7 @@ impl Live {
                 {
                     v.finish(None);
                     v.accepting = Some(Accepting::Queued);
-                    input = Start::Queued(item);
+                    input = TurnInput::Queued(item);
                     continue;
                 }
                 drop(s);
@@ -290,7 +277,7 @@ impl Live {
                 return Err("主会话请使用 session/history".into());
             }
             let path = agent.dir.join(pie_core::entry::FILE);
-            // Session journals are append-only. Don't replay or transfer an unchanged trace.
+            // Agent journals are append-only. Don't replay or transfer an unchanged trace.
             let len = path.metadata().map_err(|e| e.to_string())?.len();
             if p["version"].as_u64() == Some(len) {
                 return Ok(json!({"full":agent.full,"version":len,"alive":agent.alive()}));

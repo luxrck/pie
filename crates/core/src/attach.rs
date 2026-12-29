@@ -16,9 +16,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::Agent;
 use crate::config;
 use crate::llm::LlmClient;
-use crate::session::Session;
 use crate::tools::core::Registry;
 
 /// `Pie::open` 的第二个参数（借用形态；进 `Pie` 里会转成 `AttachOwned`）。
@@ -65,12 +65,12 @@ pub(crate) fn resolve(
     config: &config::Config,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Session, String> {
+) -> Result<Agent, String> {
     let storage = &config.storage;
     match attach {
         AttachOwned::New => Ok(new_session(config, llm, registry)),
         AttachOwned::Latest => match latest(config) {
-            Some(dir) => Session::load(&dir, config, llm, registry),
+            Some(dir) => Agent::load(&dir, config, llm, registry),
             None => {
                 let ws = config
                     .workspace
@@ -108,12 +108,12 @@ pub(crate) fn resolve(
 }
 
 /// 新开一条落盘会话（`<作用域根>/sessions/chat-<本地戳>`）。
-fn new_session(config: &config::Config, llm: LlmClient, registry: Registry) -> Session {
+fn new_session(config: &config::Config, llm: LlmClient, registry: Registry) -> Agent {
     let dir = config
         .storage
         .sessions()
         .join(format!("chat-{}", crate::session::timestamp()));
-    Session::new(config, Some(&dir), llm, registry)
+    Agent::new(config, Some(&dir), llm, registry)
 }
 
 /// 同 workspace 下最近一条（先作用域根，再全局根；与 CLI 的 `-r` 同一套匹配）。
@@ -138,7 +138,7 @@ fn open_dir(
     config: &config::Config,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Session, String> {
+) -> Result<Agent, String> {
     // 旧版会话是**一个 `.jsonl` 文件**：不报错的话会被当成“新建一个同名目录”，
     // 用户以为打开了旧会话、实际是空的。
     if dir.is_file() {
@@ -147,11 +147,11 @@ fn open_dir(
             dir.display()
         ));
     }
-    let session = Session::open(dir, config, llm, registry)?;
+    let agent = Agent::open(dir, config, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if session.journal.header.parent.is_some() {
+    if agent.session.journal.header.parent.is_some() {
         crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
     }
-    Ok(session)
+    Ok(agent)
 }

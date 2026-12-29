@@ -40,10 +40,6 @@ pub struct SessionView {
     pub path: PathBuf,
     /// 工具真正的工作目录：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
     pub cwd: PathBuf,
-    /// 当前模型 id。
-    pub model: String,
-    /// 当前思考档位（`off` / `low` / …）。
-    pub effort: String,
     /// 用户消息条数。
     pub turn_count: usize,
     /// 当前标题，未命名时为空。
@@ -58,8 +54,6 @@ impl Default for SessionView {
             id: String::new(),
             path: PathBuf::new(),
             cwd: std::env::current_dir().unwrap_or_default(),
-            model: String::new(),
-            effort: String::new(),
             turn_count: 0,
             title: String::new(),
         }
@@ -136,11 +130,11 @@ impl Ctx {
 
     /// 随会话持久化的扩展状态，与进程内的临时状态槽分开。
     pub fn extension_state(&self, owner: &str) -> Option<serde_json::Value> {
-        self.state.tool_states().extension(owner)
+        self.state.extension(owner)
     }
 
     pub fn set_extension_state(&self, owner: &str, data: serde_json::Value) {
-        self.state.tool_states().commit_extension(owner, data);
+        self.state.commit_extension(owner, data);
     }
 }
 

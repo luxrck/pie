@@ -9,7 +9,8 @@
 //!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）；传输层 `repl::host` 与驱动 `driver.py` 在 `src/repl/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
 //!   - [`cli`] —— 会话/图片文件的列表与维护（`pie sessions` / `files list|gc` 的数据源；绑定在用）
 //!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
-//!   - [`session`] —— 会话持久化、恢复和单轮执行入口
+//!   - [`session`] —— 会话持久化和恢复
+//!   - [`Agent`] —— 模型、工具和单轮执行入口
 //!   - [`context`] —— 模型上下文、三级压缩与落盘指针（绑定在用 `CompactMode`）
 //!   - [`event`] —— 域事件订阅、公开通知与单轮输出帧。
 //!   - [`ctx`] —— 工具和扩展共用的会话快照与状态。
@@ -23,9 +24,11 @@ pub mod ctx;
 pub mod op;
 pub use ctx::Ctx;
 pub use op::{Op, Receipt};
+mod agent;
 /// **内部模块**（`pub(crate)`）：平台专场（OHOS 兜底）。
 pub(crate) mod arch;
 pub(crate) mod attach;
+mod attachments;
 /// **取消信号**（TUI 的 Esc）：绑定按 `pie::cancel::Cancel` 用、CLI 要 `CANCEL_TEXT` → 公开。
 pub mod cancel;
 pub mod cli;
@@ -63,6 +66,9 @@ pub mod tools;
 /// **内部模块**（`pub(crate)`）：会话目录树（`IDLE_MARKER` 等）；对外经 `tools::task` 再用。
 pub(crate) mod tree;
 mod turn;
+pub use agent::{Agent, ModelCatalog};
+pub use session::Session;
+pub use turn::TurnInput;
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
 ///

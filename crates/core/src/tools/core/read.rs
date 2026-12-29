@@ -378,7 +378,7 @@ impl Tool for Read {
                 headers.push(("dim".into(), json!(format!("{w}x{h}"))));
             }
             // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）。
-            // 投不投是 `Session::settle_output` 的事（`[files] api` / `image_fallback`）——
+            // 投不投是 `Files::settle_output` 的事（`[files] api` / `image_fallback`）——
             // 这里只说实话：看不到内容，说明那次没能投递。
             return Ok(ToolOutput {
                 headers,

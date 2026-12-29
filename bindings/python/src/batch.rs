@@ -195,7 +195,7 @@ impl PyPie {
         Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
     }
 
-    /// **注入一条上下文**（= Rust `Session::inject`，落盘为 `message/context`）。
+    /// **注入一条上下文**（= Rust `Agent::inject`，落盘为 `message/context`）。
     ///
     /// 模型看得到、用户没说过：投影成一条 `synthetic` user 消息（**不计轮数、不当标题**），
     /// `-r` 之后还在。`display=False` → 界面不画（请求里照样带着）。

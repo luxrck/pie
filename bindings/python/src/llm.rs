@@ -120,7 +120,7 @@ impl PyLlmClient {
     /// 切换思考深度（`None` / `"none"` = 关闭思考）。
     #[pyo3(signature = (level=None))]
     fn set_reasoning_effort(&mut self, level: Option<&str>) {
-        self.inner.set_reasoning_effort(level);
+        self.inner.reasoning_effort(level);
     }
 
     fn __repr__(&self) -> String {

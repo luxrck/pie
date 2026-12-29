@@ -1,8 +1,9 @@
-//! Projection under one short lock. Neither cancellation nor snapshots need the Session lock.
+//! Projection under one short lock. Neither cancellation nor snapshots need the Agent lock.
 use super::{Output, Value, json};
 use pie_core::{
+    Agent,
     event::{Fact, Topic},
-    session::{Session, visible_message},
+    session::visible_message,
     ui::{Answer, AskKind, Msg, Notice, TabOp},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,9 +94,10 @@ impl View {
             statuses: BTreeMap::new(),
         }
     }
-    pub fn refresh(&mut self, s: &Session) {
+    pub fn refresh(&mut self, s: &Agent) {
         let reasoning = self.reasoning;
         self.messages = s
+            .session
             .history_arc()
             .iter()
             .filter_map(visible_message)
@@ -105,9 +107,9 @@ impl View {
             })
             .collect();
         self.state = json!({
-            "follow_up":s.config.follow_up,"title":s.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
-            "thinking_levels":s.thinking_levels(),"cwd":s.effective_cwd(),"usage":s.usage,
-            "reported_total_tokens":s.reported_total(),"context_tokens":s.context_tokens(),
+            "follow_up":s.config.follow_up,"title":s.session.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
+            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage,
+            "reported_total_tokens":s.session.reported_total(),"context_tokens":s.session.context_tokens(),
             "context_window":s.config.effective_context_window(),"tools":s.registry.names()
         });
     }

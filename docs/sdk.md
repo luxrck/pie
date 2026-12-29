@@ -218,13 +218,22 @@ while let Some(m) = writer.recv(Duration::from_secs(120)).await {
 
 完整例子：`examples/team.py`（lead + 常驻成员，靠收件箱派活与汇报）。
 
-### 6. `Session`（低层，CLI/TUI 与绑定用）
+### 6. 低层执行与会话
 
+CLI、TUI、Server、Dive 和 Python 的单轮接口共用 `pie::Agent`。SDK 用户仍然可以用 `Pie::chat` 编排多轮。
 
-`Pie` 的每次 `chat` 都落到一条 `Session` 上：`aturn(input, max_steps, parallel_tools, RequestOptions)`、
-`aturn_messages(msgs, ..)`（一批消息跑一个回合；`Chat` 的策略步与注入历史走这条）、
-`on(kind, cb)`（回调拿 `&mut Event`，动作前的事件可改写）、`compact`、`clear_window`、`save`、`history`、`usage_report`、`cancel`、`cancel_handle`、
-`bus_handle`、`retry`、`tool(name) -> ToolHandle`。
+```rust
+let mut agent = Agent::open(dir, &config, client, registry)?;
+let before = agent.session.context().clone();
+let reply = agent.turn("检查最近的改动", Some(8), None, RequestOptions::default()).await?;
+agent.save()?;
+```
+
+- `Agent::turn(input, max_steps, parallel_tools, options)` 接受字符串、`Vec<Message>` 或 `TurnInput`。带附件用 `TurnInput::User(text, files)`，排队用 `TurnInput::Queued(item)`，重试用 `TurnInput::Retry`。重试不重复写用户消息。
+- `agent.config` 保存运行配置。调用 `agent.model(id)`、`agent.reasoning_effort(level)`、`agent.cwd(dir)` 调整当前会话。可用思考档位由 `agent.reasoning_efforts()` 返回。
+- `agent.session` 持有会话目录、日志、用量与上下文。克隆 `context()` 得到只读快照，后续写入不会改动旧快照。展示完整转录用 `agent.session.history()`。
+- `agent.on(pattern, callback)` 订阅事件，`agent.on_ui(handler)` 接入界面操作。回合期间可以通过预先取得的 `cancel_handle()` 或 `follow_up.clone()` 取消或补充输入。
+- 对同一 `Agent` 的写入串行执行。并行任务使用独立会话。Python 仍通过 `pie.Session.turn` 和 `aturn` 调用。
 
 `RequestOptions<'a>` 是**传输层**的按次覆盖（`ChatCompletions { reasoning_effort, response_format,
 stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `temperature` / `max_tokens` /
@@ -244,21 +253,9 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 ## 3. 架构决策（2026-11-19 ~ 11-24）
 
 
-- **`Agent` 已并入 `Pie`**（2026-11-19 落地）：只有 `pub type Agent = Pie`；`Pie::agent()` 已删（= `fork(Inherit::None)`）。
-  搬到 `Pie` 上的是 `run/steps/max_steps/parallel_tools/persist_dir`；`persist` 撞已有 id → 建的时候就 `Args`。
-  没有 `Agent::session() -> &Session` 的对应物（用 `history()`）。
-- **SDK 公开面收敛为一个类型 `Pie`**（2026-11-19 定稿）：删掉 **`Pie::session(..)`** 这个入口
-  （用户原话：不需要这个**方法**，不是要把类型藏起来）、`Agent` 只留 `pub type Agent = Pie` 一版别名；
-  对外只有 `Pie` + 一个惰性 builder `Chat` + 值类型（`Inherit` / `LlmOptions` / `Prompt` / `ChatOutcome`）。
-  **`Session` 类型保持 `pub`**（TUI / Python 绑定 / 测试都直接用 `pie::session::Session`），不要私有化 —— 曾误判成"把 `Session` 转 pub(crate) + feature gate"，那个方案已否决。
-- `Pie` 内部持有当前对话：字段名 **`session: Arc<Mutex<Slot>>`**，`Slot = Empty | Busy | Live(Box<Session>)`（叫过 `convo`，已改名）。`Empty` 与 `Busy` 必须分开：前者 `chat` 现建一条暂存会话，后者报 `Error::Busy`。租借用 `Leased` 的 `Drop` 归还（future 被 drop / panic 也不会卡死在 Busy）。
-- **`Session` 公开面 34 → 26**（2026-11-23 用户逐条点名；**只删/改名，不加名字**）：
-  `new(config, Option<&Path>, llm, registry)`（`new_at`/`path_for`/`resolve_dir` 删；目录原样、`None`→时间戳）；
-  `load(dir)` 是唯一载入入口（`Session::resume`/`resume_in` 删，“最近会话”搬到 `cli::latest_session`）；
-  `fork_point`/`set_fork`/`seed_history` 三合一成 `pub(crate) fork_delta`；`rehome` → `pub(crate)`；
-  `full_history`→`history`、`set_model`→`model`、`set_reasoning_effort`→`reasoning_effort`、`set_tools`→`tools`、
-  `fetch_models`→`models`（后三者的提示文案移到调用方，返回 `()`）。
-  **插件动作名仍叫 `set_model`/`set_reasoning_effort`**（协议稳定，这是唯一一处与“动作名 = 公开方法名”脱钩）。
+- `Pie` 是可克隆的 SDK 句柄。克隆共享当前会话槽，`fork` 才创建独立会话。低层的 `Agent` 由单个执行者独占。
+- `Slot = Empty | Busy | Live(Box<Agent>)`。首次聊天时创建暂存会话，忙时返回 `Error::Busy`。`Leased` 在离开作用域时归还执行权，异步请求期间不持有槽锁。
+- `Agent::new` 创建会话，`load` 恢复已有目录，`open` 在目录没有日志时新建。`Agent::staging` 创建临时会话，首次 `save` 时才移入正式目录。
 - **`persist`/`resume` 只认目录**（2026-11-23）：`persist(None)`→`<数据根>/sessions/chat-<ts>`；
   `persist(Some(dir))`→**原样**（相对就相对，不拼 `sessions/`）；`resume(dir)`→`load(dir)`。
   `id → 目录` 只由 `Storage::session_dir(id)` / `pie.session_dir(id)` 提供。
@@ -266,7 +263,6 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   `Attach::New`（总是新的）/ `Latest`（同 workspace 最近一条；没历史就新建）/ `Id(名字)`（作用域根 → 全局根 →
   否则新建）/ `Dir(路径)`（旧格式报错、子会话接管）。`ws` 一次决定配置（`Config::load_for`）、
   scope 根与会话目录；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`。
-  `Session` 仍对称：`new(dir)` / `load(dir)` / `open(dir)`。
 - **workspace 是项目根（≠ cwd）**：`Config.workspace: Option<PathBuf>`（不落盘）；`open/attach` 设成 `ws`，
   CLI 启动时 `= storage.project_root_at(cwd)`；`None` = 无项目（只全局 `<数据根>/memory.md`）。
   `project_root_at(from)` = 往上找**边界**（`.git` / `.pie`），无边界就停在起点（`.git`/内容不再混判）；
@@ -423,7 +419,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
   （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。
 - `docs/` 与 `MEMORY.md` 在 `.gitignore` 里（**不跟着提交**）。
-- **测试里别拿相对路径当会话目录**：`Session::new(.., Some(Path::new("x.jsonl")))` 会在**跑测试的 cwd**
+- **测试里别拿相对路径当会话目录**：`Agent::new(.., Some(Path::new("x.jsonl")))` 会在**跑测试的 cwd**
   （仓库根）建出 `x.jsonl/session.jsonl` —— `act` / `hookstem` / `queue` / `veto.jsonl` 那四个垃圾目录
   就是这么被误提交进 git 的（2026-11-24 已 `git rm -r --cached` 清掉；4 处改成 `fixture.dir.join("session")`，
   跑完全量测试确认不再生成）。任何要落盘的路径都走 `Fixture` / `tmp` 的临时目录。
@@ -477,7 +473,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 - **`Chat` 一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
   轮次 / 耗时 / 步数在 `ChatOutcome`（`texts` / `steps`），要看“现在在干什么”就订阅事件
-  （`Session::on("tool/*", ...)`，每个调用按 `call_id` 关联）。
+  （`Agent::on("tool/*", ...)`，每个调用按 `call_id` 关联）。
   想给 CLI 加一行“正在干什么”，那是前端自己的事，不要塞回 `Chat`。
 - **叙事（进度 / 流式 / 重试）只由工具层发**：`exec` 的进度与 `stream`、`llm` 的重试帧
   由前端选择如何展示。会话工具的流式输出走 `tool/delta`，独立工具仍可用 `ui::stream`。

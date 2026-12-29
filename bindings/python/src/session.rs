@@ -2,7 +2,7 @@
 //!
 //! # 回合怎么跑（这是整个绑定最要紧的一段）
 //!
-//! `Session::aturn` 是 async 且要推事件。为了**不在 tokio 线程里跑 Python 代码**（那需要跨线程
+//! `Agent::turn` 是 async 且要推事件。为了**不在 tokio 线程里跑 Python 代码**（那需要跨线程
 //! attach GIL、回调抛异常还要跨 FFI 边界处理），这里：
 //!
 //! 1. 把整个回合 `spawn` 到进程级 runtime 上，`on_event` 只往 `mpsc` 推 `Fact`；
@@ -29,7 +29,7 @@ use tokio::sync::Mutex as TokioMutex;
 use pie::cancel::Cancel;
 use pie::context::CompactMode;
 use pie::event::{EventBus, Fact, Subscription};
-use pie::session::Session as CoreSession;
+use pie::{Agent, TurnInput};
 
 use crate::config::PyConfig;
 use crate::llm::PyLlmClient;
@@ -38,18 +38,11 @@ use crate::{busy_error, llm_error, pie_error};
 
 /// 一个回合的输入：一句话，或一批现成消息（`str | [{role, content}, …]`）。
 ///
-/// 对应核心的两个入口：`Session::aturn(text)` / `Session::aturn_messages(msgs)`
-/// （后者才吃开头的 `system` → 换 system prompt）。
-pub(crate) enum TurnIn {
-    Text(String),
-    Messages(Vec<pie::llm::Message>),
-}
-
-fn turn_in_from_py(value: &Bound<'_, PyAny>) -> PyResult<TurnIn> {
+fn turn_in_from_py(value: &Bound<'_, PyAny>) -> PyResult<TurnInput> {
     if let Ok(text) = value.extract::<String>() {
-        return Ok(TurnIn::Text(text));
+        return Ok(text.into());
     }
-    Ok(TurnIn::Messages(crate::batch::messages_from_py(value)?))
+    Ok(TurnInput::Messages(crate::batch::messages_from_py(value)?))
 }
 
 // ---------------------------------------------------------------- Cancel
@@ -117,13 +110,13 @@ impl PySubscription {
 
 #[pyclass(name = "Session", module = "pie")]
 pub struct PySession {
-    inner: std::sync::Arc<TokioMutex<CoreSession>>,
+    inner: std::sync::Arc<TokioMutex<Agent>>,
     /// 会话文件路径（构造后就固定；单拎出来是为了不为了读个路径去抢锁）。
     path: String,
-    /// 当前回合的取消句柄（`CoreSession::cancel_handle`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
+    /// 当前回合的取消句柄（`Agent::cancel_handle`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
     /// 回合跑着时 `inner` 被锁住，`stop()` 只能靠这份句柄去中断。
     cancel: Cancel,
-    /// 事件出口句柄（`CoreSession::bus_handle`，构造时拿）——`on()` 靠它订阅，
+    /// 事件出口句柄（`Agent::bus_handle`，构造时拿）——`on()` 靠它订阅，
     /// 于是**不必抢会话锁**（回合跑着时锁在任务手里）。
     bus: EventBus,
     /// `asyncio` 入口登记的事件队列（`aturn` 用；`events()` 读它）。
@@ -132,20 +125,20 @@ pub struct PySession {
 }
 
 impl PySession {
-    pub(crate) fn wrap(session: CoreSession) -> Self {
+    pub(crate) fn wrap(agent: Agent) -> Self {
         Self {
-            path: session.path.display().to_string(),
+            path: agent.session.path.display().to_string(),
             // 取消 / 事件出口句柄要在 `session` 被移进 `Arc` 之前取（字段按书写顺序求值）
-            cancel: session.cancel_handle(),
-            bus: session.bus_handle(),
-            inner: std::sync::Arc::new(TokioMutex::new(session)),
+            cancel: agent.cancel_handle(),
+            bus: agent.bus_handle(),
+            inner: std::sync::Arc::new(TokioMutex::new(agent)),
             #[cfg(feature = "asyncio")]
             events_queue: StdMutex::new(None),
         }
     }
 
     /// 拿会话锁：**忙就报错，不排队**（排队会在「回调里调同一个 session」时死锁）。
-    fn lock(&self) -> PyResult<tokio::sync::MutexGuard<'_, CoreSession>> {
+    fn lock(&self) -> PyResult<tokio::sync::MutexGuard<'_, Agent>> {
         self.inner.try_lock().map_err(|_| busy_error())
     }
 
@@ -179,19 +172,19 @@ impl PySession {
         parent: Option<&str>,
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let mut session = CoreSession::new(&core_config, dir.as_deref(), llm, tools);
+        let mut agent = Agent::new(&core_config, dir.as_deref(), llm, tools);
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
-        session.journal.header.parent = parent.map(|p| pie::entry::Parent {
+        agent.session.journal.header.parent = parent.map(|p| pie::entry::Parent {
             session: p.to_string(),
         });
-        Self::wrap(session)
+        Self::wrap(agent)
     }
 
     /// 临时会话：**不落盘、不写压缩 manifest**（一次性任务 / notebook / 服务用）。
     #[staticmethod]
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(CoreSession::staging(&core_config, llm, tools))
+        Self::wrap(Agent::staging(&core_config, llm, tools))
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 V4 `session.jsonl`）。
@@ -203,12 +196,12 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        CoreSession::load(Path::new(path), &core_config, llm, tools)
+        Agent::load(Path::new(path), &core_config, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
 
-    /// **打开一个会话目录**（= Rust `Session::open`）：已有会话就载入，没有就新建。
+    /// **打开一个会话目录**（= Rust `Agent::open`）：已有会话就载入，没有就新建。
     #[staticmethod]
     fn open(
         path: &str,
@@ -217,7 +210,7 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        CoreSession::open(Path::new(path), &core_config, llm, tools)
+        Agent::open(Path::new(path), &core_config, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -233,36 +226,36 @@ impl PySession {
     #[getter]
     fn messages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.context().messages())
+        crate::to_py(py, &guard.session.context().messages())
     }
 
     /// 完整转录：把压缩指针（工具级落盘全文、轮次级/会话级摘要）展开成原始消息。
     #[getter]
     fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.history())
+        crate::to_py(py, &guard.session.history())
     }
 
     /// 用量（`prompt_tokens` / `completion_tokens` / `calls` …；token 是最近一次上报值，`calls` 累加）。
     #[getter]
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.usage)
+        crate::to_py(py, &guard.session.usage)
     }
 
     #[getter]
     fn title(&self) -> PyResult<Option<String>> {
-        Ok(self.lock()?.title.clone())
+        Ok(self.lock()?.session.title.clone())
     }
 
     #[getter]
     fn turn_count(&self) -> PyResult<usize> {
-        Ok(self.lock()?.turn_count)
+        Ok(self.lock()?.session.turn_count)
     }
 
     /// 一行摘要（`n 轮历史，m 次请求`）。
     fn summary(&self) -> PyResult<String> {
-        Ok(self.lock()?.summary())
+        Ok(self.lock()?.session.summary())
     }
 
     /// `/stat` 那段文本报告。
@@ -273,7 +266,7 @@ impl PySession {
     /// `/clear`：把当前窗口归档成**窗口块**（会话目录的 `windows/`）后开新窗口，
     /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`history` 能展开）。
     fn clear_window(&self) -> PyResult<usize> {
-        Ok(self.lock()?.clear_window()?)
+        Ok(self.lock()?.clear()?)
     }
 
     /// 当前配置的**快照**（`pie.Config`）。
@@ -304,7 +297,7 @@ impl PySession {
     /// 目录真变了会广播 ``cwd_changed``（``{"type": "cwd_changed", "to": …}``）——
     /// 与 CLI 的 ``/cd`` 不一样：这里**会重拼提示词**（``Pie.cwd`` 同一个口径）。
     fn cwd(&self, path: &str) -> PyResult<()> {
-        self.lock()?.set_cwd(Path::new(path));
+        self.lock()?.cwd(Path::new(path));
         Ok(())
     }
 
@@ -312,7 +305,7 @@ impl PySession {
     ///
     /// 例：模型这一轮什么都没改，就在历史里补一条 assistant 再跑一个 `aturn`（user 提醒），
     /// 让对话读起来是一次真实往来。
-    /// 补一条 **user** 消息（= Rust `Session::push_user`）：嵌入方拼历史用，不触发请求。
+    /// 补一条 **user** 消息（= Rust `Agent::push_user`）：嵌入方拼历史用，不触发请求。
     fn push_user(&self, text: &str) -> PyResult<()> {
         let mut guard = self.lock()?;
         guard.push_user(text);
@@ -321,15 +314,15 @@ impl PySession {
 
     /// 上一回合是不是「问了还没答」（= Rust `Session::has_pending_turn`）。
     fn has_pending_turn(&self) -> PyResult<bool> {
-        Ok(self.lock()?.has_pending_turn())
+        Ok(self.lock()?.session.has_pending_turn())
     }
 
     /// 这条会话落不落盘（= Rust `Session::is_durable`）。
     fn is_durable(&self) -> PyResult<bool> {
-        Ok(self.lock()?.is_durable())
+        Ok(self.lock()?.session.is_durable())
     }
 
-    /// 换工具集（= Rust `Session::tools`）：之后的回合用这套。
+    /// 换工具集（= Rust `Agent::tools`）：之后的回合用这套。
     fn tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
         let mut guard = self.lock()?;
         guard.tools(tools.inner.clone());
@@ -347,6 +340,7 @@ impl PySession {
     fn api_messages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
         let values: Vec<Value> = guard
+            .session
             .context()
             .messages()
             .iter()
@@ -358,7 +352,7 @@ impl PySession {
     /// 压缩历史（从 V4 压缩记录和工具输出指针还原，dict 列表）。
     fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.context().compaction().events)
+        crate::to_py(py, &guard.session.context().compaction().events)
     }
 
     // ------------------------------------------------------------ 写
@@ -391,7 +385,7 @@ impl PySession {
         Ok(dict.into_any().unbind())
     }
 
-    /// 请求取消当前回合（= Rust `Session::cancel`；别的线程调也行）。返回是否真的发出了取消。
+    /// 请求取消当前回合（= Rust `Agent::cancel`；别的线程调也行）。返回是否真的发出了取消。
     fn cancel(&self) -> bool {
         // 空闲时（拿得到锁）别乱按 —— 没回合在跑就返回 false（Rust 的 `cancel()` 不看这个）
         if self.inner.try_lock().is_ok() {
@@ -465,7 +459,8 @@ impl PySession {
     fn retry(&self, py: Python<'_>) -> PyResult<String> {
         let mut session = self.lock()?;
         py.detach(|| {
-            crate::runtime().block_on(session.retry(
+            crate::runtime().block_on(session.turn(
+                pie::TurnInput::Retry,
                 None,
                 None,
                 pie::llm::RequestOptions::default(),
@@ -477,7 +472,7 @@ impl PySession {
     /// `/thinking` 的候选档位：服务端给了 `effort.supported_levels` 就用它，
     /// 否则回退本地四档（`none` / `low` / `high` / `max`）。**只是候选**，不做校验。
     fn thinking_levels(&self) -> PyResult<Vec<String>> {
-        Ok(self.lock()?.thinking_levels())
+        Ok(self.lock()?.reasoning_efforts())
     }
 
     // ------------------------------------------------------------ asyncio（M5）
@@ -510,7 +505,7 @@ impl PySession {
         reasoning_effort: Option<String>,
         response_format: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        // ① 独占会话（取消信号住在 `CoreSession` 里，`stop()` 拿句柄直接发）
+        // ① 独占会话（取消信号住在 `Agent` 里，`stop()` 拿句柄直接发）
         let guard = self
             .inner
             .clone()
@@ -547,18 +542,9 @@ impl PySession {
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
                 stream,
             };
-            let result = match input {
-                TurnIn::Text(text) => {
-                    session
-                        .aturn(&text, max_steps, parallel_tools, request_options)
-                        .await
-                }
-                TurnIn::Messages(msgs) => {
-                    session
-                        .aturn_messages(msgs, max_steps, parallel_tools, request_options)
-                        .await
-                }
-            };
+            let result = session
+                .turn(input, max_steps, parallel_tools, request_options)
+                .await;
             drop(subscription);
             // 收尾：告诉 Python 侧「事件到头了」——`events()` 的迭代器据此 StopAsyncIteration
             let _ = Python::attach(|py| -> PyResult<()> {
@@ -643,7 +629,7 @@ impl PySession {
     pub(crate) fn turn_in(
         &self,
         py: Python<'_>,
-        input: TurnIn,
+        input: TurnInput,
         on_event: Option<Py<PyAny>>,
         max_steps: Option<usize>,
         stream: Option<bool>,
@@ -686,18 +672,9 @@ impl PySession {
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
                 stream,
             };
-            let result = match input {
-                TurnIn::Text(text) => {
-                    session
-                        .aturn(&text, max_steps, parallel_tools, request_options)
-                        .await
-                }
-                TurnIn::Messages(msgs) => {
-                    session
-                        .aturn_messages(msgs, max_steps, parallel_tools, request_options)
-                        .await
-                }
-            };
+            let result = session
+                .turn(input, max_steps, parallel_tools, request_options)
+                .await;
             drop(subscription);
             result
         });

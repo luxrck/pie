@@ -243,16 +243,16 @@ pub fn status_key(owner: &str, id: &str) -> String {
 /// 会话显式持有，克隆传到 LLM、WASM 和后台读线程。未安装时沿用 CLI/TUI 出口。
 type Receiver = dyn Fn(Msg) + Send + Sync;
 #[derive(Clone, Default)]
-pub(crate) struct Port {
+pub(crate) struct Ui {
     sink: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<Receiver>>>>,
     pub(crate) bus: crate::event::WeakBus,
 }
-impl std::fmt::Debug for Port {
+impl std::fmt::Debug for Ui {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Port")
+        f.write_str("Ui")
     }
 }
-impl Port {
+impl Ui {
     pub(crate) fn new(bus: &crate::event::EventBus) -> Self {
         Self {
             bus: bus.weak(),
@@ -342,16 +342,16 @@ const ASK_SLICE: Duration = Duration::from_millis(100);
 /// ⚠ 调用方在等之前要把「我在等用户」的旗标立起来（`Ctx::awaiting_user`）—— epoch 的
 /// deadline 回调靠它判断「这段等待不该计入硬超时」。见 `src/wasm.rs`。
 pub fn ask(req: Ask, cancel: Option<&crate::cancel::Cancel>) -> Result<String, AskError> {
-    ask_on(&Port::default(), req, cancel)
+    ask_on(&Ui::default(), req, cancel)
 }
 
 pub(crate) fn ask_on(
-    port: &Port,
+    ui: &Ui,
     req: Ask,
     cancel: Option<&crate::cancel::Cancel>,
 ) -> Result<String, AskError> {
     let (tx, rx) = std::sync::mpsc::channel::<Answer>();
-    if !port.send(Msg::Ask {
+    if !ui.send(Msg::Ask {
         ask: req,
         reply: tx,
     }) {

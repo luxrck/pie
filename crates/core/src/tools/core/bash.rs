@@ -605,7 +605,7 @@ pub async fn collect(
     stream: Option<&str>,
 ) -> std::io::Result<Ended> {
     collect_on(
-        &crate::ui::Port::default(),
+        &crate::ui::Ui::default(),
         child.into(),
         timeout,
         cancel,
@@ -614,7 +614,7 @@ pub async fn collect(
     .await
 }
 async fn collect_on(
-    port: &crate::ui::Port,
+    ui: &crate::ui::Ui,
     mut child: ShellChild,
     timeout: Option<std::time::Duration>,
     cancel: Option<crate::cancel::Cancel>,
@@ -656,8 +656,8 @@ async fn collect_on(
     // 最终正文仍是“先 stdout 后 stderr”（那是两个 consumer，不必一致）。
     let mut out_sink = Streamer::new(stream);
     let mut err_sink = Streamer::new(stream);
-    out_sink.port = port.clone();
-    err_sink.port = port.clone();
+    out_sink.ui = ui.clone();
+    err_sink.ui = ui.clone();
     let mut reading = Box::pin(async {
         let (_, _, status) = tokio::join!(
             read_all(stdout, &mut out, &mut out_sink),
@@ -752,7 +752,7 @@ async fn collect_on(
 /// 一条 `yes` / 一个几 MB 的 dump 一帧能发上千个事件，而界面只留尾部 8 KiB —— 多发一个
 /// 字节都是白花的 CPU 与队列内存。收尾 `finish()` 保证“最后那点”不丢。
 struct Streamer {
-    port: crate::ui::Port,
+    ui: crate::ui::Ui,
     /// `None` = 不推（一次性模式 / 不需要实时输出的调用方）
     key: Option<String>,
     /// 攒着还没发的（节流窗口内的字节）
@@ -771,7 +771,7 @@ impl Streamer {
     fn new(key: Option<&str>) -> Self {
         Self {
             key: key.map(str::to_string),
-            port: Default::default(),
+            ui: Default::default(),
             pending: String::new(),
             last: std::time::Instant::now(),
             sent: 0,
@@ -802,7 +802,7 @@ impl Streamer {
             let rest = self.pending.split_off(cut);
             let chunk = std::mem::replace(&mut self.pending, rest);
             self.sent += chunk.len();
-            self.port.stream(&key, chunk);
+            self.ui.stream(&key, chunk);
         }
         self.last = std::time::Instant::now();
     }

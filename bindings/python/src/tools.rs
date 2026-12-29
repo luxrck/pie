@@ -103,7 +103,7 @@ fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<t
                 "工具 {tool} 的 state 必须是 dict"
             )));
         }
-        ctx.state.tool_states().commit(tool, value);
+        ctx.state.commit(tool, value);
     }
     let mut headers = tools::Header::new();
     if let Some(Value::Object(map)) = header {

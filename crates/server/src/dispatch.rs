@@ -75,7 +75,7 @@ pub(super) struct Connection {
     pub output: Output,
     sessions: BTreeMap<String, Live>,
     uploads: super::attachments::Uploads,
-    models: Option<pie_core::session::ModelCatalog>,
+    models: Option<pie_core::ModelCatalog>,
     closing: tokio::task::JoinSet<()>,
     initialized: bool,
     interactive: bool,
@@ -227,7 +227,7 @@ impl Connection {
                     #[cfg(windows)]
                     pie_core::session::Session::with_delete_guard(
                         &row.path,
-                        guard.as_deref_mut(),
+                        guard.as_deref_mut().map(|a| &mut a.session),
                         || {
                             drop(_lease);
                             delete_session(&row.path)
@@ -272,13 +272,17 @@ impl Connection {
                 let sid = required(p, "session_id")?;
                 let title = required(p, "title")?;
                 let (mut s, _lease) = self.load_stored(sid)?;
-                let before = s.title.clone();
+                let before = s.session.title.clone();
                 s.rename(title)?;
-                if s.title != before {
+                if s.session.title != before {
                     s.save()?;
-                    self.notify_stored(sid, Topic::Renamed, json!({"title":s.title,"auto":false}));
+                    self.notify_stored(
+                        sid,
+                        Topic::Renamed,
+                        json!({"title":s.session.title,"auto":false}),
+                    );
                 }
-                return Ok(Some(json!({"session_id":sid,"title":s.title})));
+                return Ok(Some(json!({"session_id":sid,"title":s.session.title})));
             }
             "session/new" | "session/resume" | "session/fork" => {
                 let mut stored = None;
@@ -292,7 +296,7 @@ impl Connection {
                     } else {
                         &stored.insert(self.load_stored(sid)?).0
                     };
-                    history = source.history_arc();
+                    history = source.session.history_arc();
                     // The UI indexes session/history, which skips system and hidden messages.
                     // Resolve the cut before allocating a directory or emitting fork events.
                     let end = if let Some(value) = p.get("after_message") {
@@ -347,7 +351,7 @@ impl Connection {
                 )?;
                 if let Some(catalog) = &self.models {
                     let mut s = live.idle()?;
-                    s.set_model_catalog(catalog.clone());
+                    s.model_catalog(catalog.clone());
                     live.view.lock_ok().refresh(&s);
                 }
                 let state = live.view.lock_ok().snapshot();
@@ -455,7 +459,7 @@ impl Connection {
                     pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
                 let out = self.output.clone();
                 let id = id.clone();
-                let cache = pie_core::session::ModelCatalog::default();
+                let cache = pie_core::ModelCatalog::default();
                 self.models = Some(cache.clone());
                 self.closing.spawn(async move {
                     tokio::select! {
@@ -482,7 +486,7 @@ impl Connection {
             }
             _ => {}
         }
-        use super::manager::Start;
+        use pie_core::TurnInput;
         if matches!(method, "turn/steer" | "turn/queue") {
             use pie_core::config::FollowUpMode;
             let sid = required(p, "session_id")?;
@@ -511,7 +515,7 @@ impl Connection {
             }
             live.start(
                 id.clone(),
-                Start::User(text.to_owned(), files),
+                Some(TurnInput::User(text.to_owned(), files)),
                 opts.max_steps,
                 opts.stream,
             )?;
@@ -567,11 +571,7 @@ impl Connection {
                 json!({"removed":true})
             }
             "turn/retry" | "turn/resume" => {
-                let start = if method == "turn/retry" {
-                    Start::Retry
-                } else {
-                    Start::Resume
-                };
+                let start = (method == "turn/retry").then_some(TurnInput::Retry);
                 live()?.start(id.clone(), start, opts.max_steps, opts.stream)?;
                 return Ok(None);
             }
@@ -636,7 +636,7 @@ impl Connection {
                         if !dir.is_dir() {
                             return Err("目录不存在".into());
                         }
-                        s.set_cwd(&dir);
+                        s.cwd(&dir);
                         s.save()?
                     }
                     _ => {
@@ -645,7 +645,7 @@ impl Connection {
                         if method == "model/set"
                             && let Some(catalog) = &self.models
                         {
-                            s.set_model_catalog(catalog.clone());
+                            s.model_catalog(catalog.clone());
                         }
                         if method == "context/clear" {
                             s.save()?;
@@ -677,20 +677,13 @@ impl Connection {
 
     // Sidebar actions need a consistent journal, without publishing a running
     // session or holding its lease after the action completes.
-    fn load_stored(
-        &self,
-        sid: &str,
-    ) -> Result<(pie_core::session::Session, std::fs::File), String> {
+    fn load_stored(&self, sid: &str) -> Result<(pie_core::Agent, std::fs::File), String> {
         let path = self.stored_path(sid)?;
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
-        let s = pie_core::session::Session::load_with_saved_cwd(
-            &path,
-            &opts.config,
-            llm,
-            opts.registry.clone(),
-        )?;
+        let s =
+            pie_core::Agent::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?;
         Ok((s, lease))
     }
 

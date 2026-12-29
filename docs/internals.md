@@ -39,7 +39,10 @@ pie/
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
-│   ├── session.rs    # 会话 JSONL + resume + 回合循环（Session::aturn）+ 附件投递（Files API / 内联 base64）
+│   ├── agent.rs      # Agent::turn、模型与工具执行、宿主事件
+│   ├── turn.rs       # 回合循环、步骤、后续消息、取消与重试
+│   ├── session.rs    # V4 日志、恢复、会话租约与完整历史
+│   ├── attachments.rs # 用户输入和工具输出共用的附件副本、上传与缓存
 │   ├── entry.rs      # V4 session.jsonl，首行 session/header，后续记录用 id / parent_id 串联
 │   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存三级压缩结果
 │   │                 #   project 恢复模型上下文，history 还原未压缩历史。详见 docs/session-state.md
@@ -143,15 +146,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
 - **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(Op)` 提交操作，
   不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。
-- **会话级状态只有一处容器**：`state.rs` 的 `SessionState`（`TypeId → Arc<T>` 槽，`Ctx.state` 下发；
-  `exec` 的 IPython 宿主、`read`/`edit` 的读快照、`ReplBlocks` 都住这儿）。`Session` 建一份、
-  每次工具调用 clone 进去。⚠ **落盘的键仍写在 `Session::save` / `load` 里**（`meta["state"]`）：
-  会话文件是对外契约，不该随「槽里有什么」漂移；目前只有一个可落盘条目，所以**没有**注册表那套。
-  有状态的工具（`exec` 的长活 IPython）用 `ctx.state.get_or_init::<T>(…)` 存长活对象——同一 `Session`
-  共享、不同 `Session` 各一份。**别把它放 `Registry`**：registry 会被多个 session 复用（绑定的常见用法）
-  → 状态会串台。目前两个用户：`exec` 的长活 IPython；`read` 写、`edit` 读的 `ReadSnapshots`
-  （会话级 read 快照：路径 → 整文件 hash + **读过的行区间**（多次局部 read 合并、文件一变就重置），
-  用来把 `oldText` 找不到分成「你抄错了 / 你手上那份是旧的 / 你压根没读过这一段」—— **只记行号与 hash，不存内容**）。
+- 每个 `Agent` 创建一份 `SessionState`，工具和扩展通过 `Ctx.state` 共享。长活对象和读缓存用 `get_or_init::<T>` 按类型保存，只在进程中有效。
+  工具和扩展的 JSON 在同一把锁下取快照，按注册表中的 owner 归组。每个 owner 只在数据变化时写入 `session/state`。原有 `data.tools`、`data.hooks` 字段保持分开，同名工具和插件互不覆盖。
 - **`exec` 在账本里是一个节点，但不注入 `p`**（2026-12-09；2026-12-22 改）：
   `Spec.env` 传 `PIE_RUN_DIR`（`<会话目录>/children/exec`）与 `PIE_PARENT`（宿主会话逻辑全名）；
   driver 自己写一条 `session/state (runtime)`（不依赖 pie 绑定）——于是 `/tab exec`、`/info`、`/task` 看得见它。
@@ -296,29 +292,29 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
     `config.toml` / `memory.md` 时补**全局**那份（否则会在仓库里种一份默认配置，用“先找到先用”
     把 `~/.pie` 的真配置挡住）。
 - **附件投递在构造消息之前定**（2026-10-27 定形，2026-11-29 改投递位置）：`read` / shell 插件的
-  附件 → `Session::settle_output` 备齐、`Message::user_with_attachments` 成型。⚠ **不挂 tool 消息**：
+  附件 → `Files::settle_output` 备齐、`Message::user_with_attachments` 成型。⚠ **不挂 tool 消息**：
   tool 消息里的 `file` 块服务端只当图片，文档会被 400（实测文案见 `docs/sdk.md` §4）→ 图与文档
   统一走紧随其后的一条 `synthetic` user 消息。三条路：`files.api` 上传（历史只存 `file_id`）→
   否则 `image_fallback` 回退内联 base64（`INLINE_MAX_BYTES` = 8MB）→ 都不行就不送。
-  ⚠ **副本与投递是两件事**（`Session::store_copy`）：图 / 文档先落一份会话副本（`<会话>/files/`，
+  ⚠ **副本与投递是两件事**（`Files::store_copy`）：图 / 文档先落一份会话副本（`<会话>/files/`，
   ephemeral 回落全局池），**跟传不传无关**；上面三条决定的是「模型能不能看到」。
   ⚠ `Message::to_api` 的 **`user` / `tool` 两个分支都要原样透传 `Content::Parts`**（附件就挂在那儿）——
   只取 `Text` 会把它吞成空串。传图决策**不看模型名**（`model_supports_files` 白名单已删，2026-11-29）。
 - **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
   per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
-  （`Session::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
-- 事件由 `event.rs` 中的 `Topic` 统一命名。`Session::on` 支持单个事件、`tool/*` 这样的域和 `*`。
+  （`Agent::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
+- 事件由 `event.rs` 中的 `Topic` 统一命名。`Agent::on` 支持单个事件、`tool/*` 这样的域和 `*`。
   扩展按注册顺序同步处理 `(&mut Event, &Ctx)`，允许的改写和否决见[事件与操作](events.md)。
   随后总线把公开字段作为 `Fact` 交给 CLI、TUI、Server 和 Python 单轮消费者。慢消费者应自行转到队列。
   `tool/requested` 记录原始请求，`tool/started` 带实际参数，`tool/completed` 带最终正文和状态。
   `message/completed` 给出可展示的完整消息。非流式请求可直接收到完成事件。
-- 取消（`cancel.rs`）：`AtomicBool` + `Notify`（**`notify_waiters` 不补发** → 先查标志再 await）。取消点：`aturn` 每步开头、模型请求 `select!` race、shell 等待时 race + `killpg`。收尾保证 API 序列合法：未执行的 `tool_call` 补 `CANCEL_TEXT` 的 tool 消息 + 历史写一条 `CANCEL_TEXT` 的 assistant。TUI 侧取消只有 `Esc`（`/stop` 已移除）。
+- 取消（`cancel.rs`）：`AtomicBool` + `Notify`（**`notify_waiters` 不补发** → 先查标志再 await）。取消点：`Turn::run` 每步开头、模型请求 `select!` race、shell 等待时 race + `killpg`。收尾保证 API 序列合法：未执行的 `tool_call` 补 `CANCEL_TEXT` 的 tool 消息 + 历史写一条 `CANCEL_TEXT` 的 assistant。TUI 侧取消只有 `Esc`（`/stop` 已移除）。
 - **失败也要留一条 assistant**：两处 `model_call` 出错的退出路径都先 `push_error_turn`（内容 `[请求失败] <错误>`，常量 `ERROR_TURN_PREFIX`）再 `return Err` —— 不补就留下「没人应答的提问」。调用方仍拿到 `Err`。
 
 ### 模型层（llm.rs）
 
 - reqwest + **手写 SSE**，不含任何 SDK；`GET /user/balance` 查余额（金额是字符串）、`GET /models` 列模型。
-- **请求体只有一处出口** `request_body`（`complete` / `stream` 共用）：`model` + `messages`，可选 `tools` / `reasoning_effort` 或关闭思考的 `thinking:{type:disabled}` / `max_tokens` / `stream`+`stream_options`。**按次覆盖**走 `llm::RequestOptions`（enum、按协议分：现在只有 `ChatCompletions { reasoning_effort: Option<&str>, response_format: ResponseFormat }`，将来 Responses API = 加一个变体；`Default` 手写）—— 从 `LlmClient::complete`/`stream` 一路透到 `Session::aturn` 与绑定的 `turn`/`aturn`/`turn_future`/`run`/`arun`（CLI/TUI 不暴露、传 `RequestOptions::default()`）；`reasoning_effort` 的 `None` = 客户端自身的，空串/`none` = 关闭思考，`response_format` 的 `Text` 默认 = **不发**该字段。归一逻辑住 `config::normalize_reasoning_effort`（`Config` 那个方法也调它）。对照文档**没补**的：`temperature`/`top_p`/`stop`/`tool_choice`/`logprobs`/`user_id`（两个 `*_penalty` 已 deprecated、不发是对的）。
+- **请求体只有一处出口** `request_body`（`complete` / `stream` 共用）：`model` + `messages`，可选 `tools` / `reasoning_effort` 或关闭思考的 `thinking:{type:disabled}` / `max_tokens` / `stream`+`stream_options`。**按次覆盖**走 `llm::RequestOptions`（enum、按协议分：现在只有 `ChatCompletions { reasoning_effort: Option<&str>, response_format: ResponseFormat }`，将来 Responses API = 加一个变体；`Default` 手写）—— 从 `LlmClient::complete`/`stream` 一路透到 `Agent::turn` 与绑定的 `turn`/`aturn`/`turn_future`/`run`/`arun`（CLI/TUI 不暴露、传 `RequestOptions::default()`）；`reasoning_effort` 的 `None` = 客户端自身的，空串/`none` = 关闭思考，`response_format` 的 `Text` 默认 = **不发**该字段。归一逻辑住 `config::normalize_reasoning_effort`（`Config` 那个方法也调它）。对照文档**没补**的：`temperature`/`top_p`/`stop`/`tool_choice`/`logprobs`/`user_id`（两个 `*_penalty` 已 deprecated、不发是对的）。
 - 重试收敛成**唯一驱动器** `LlmClient::with_retry(what, op, decide)` + 枚举 `Retry::{Backoff, Now, Give}`：`complete`/`list_models` 用 `default_retry`（额度 = `1 + max_retries`，只认 408/409/429/5xx 与传输层异常），`stream` 的两条特例写在它自己的 `decide` 里（**已吐过增量 → Give**；400 拒 `stream_options` → 改写开关 + `Now`，不占额度）。`Retry-After` 优先并夹在 `[1.0, 60.0]`。重试进度走 `ui::retry(key, Retry{attempt,total,delay}, …)`（带结构信息，不是拼好的字符串）：TUI 侧显示在**状态栏右下角**、**不进消息流**；其它进度（扩展的 `ui.progress`）仍走 `ui::progress` → 消息流里同 `key` 就地更新的一个块。
 - **超时按「等不到数据」算，不按总时长**（2026-10-17）：client 只设 `connect_timeout`；非流式 `send_json` 整体限时；流式 `send` 限响应头、`stream_once` 对每个 `stream.next()` 按**静默期**限时（`timeout_seconds`）。reqwest 的 client 级 `.timeout()` 覆盖整个 body（长回答必被砍），且 body 阶段错误被包成 `Kind::Decode` → 误报 `error decoding response body`。新增 `LlmError::Timeout { what, secs }`；`Transport` 的 Display 带 `source()` 链（`chain`，四层 / 300 字）。
 - **上下文两笔账，别搞混**（2026-11-29 实测确认）：
@@ -339,7 +335,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 覆盖项集中在 `apply_overrides`（只改内存 cfg、不写回文件）：`-m/-t/--reserved-tokens(--max-tokens)/--auto-compact-threshold/--timeout-seconds/--max-retries/--max-retry-delay-seconds/--system-prompt/--append-system-prompt/--stat/--mode {text,json,transcript}`；`-t` 校验七档 + `none`（`off` 归一到 `none`）。
 - **`--cwd` 已移除**（2026-11-30）：cwd 永远是进程 cwd（`$PWD`），数据根/配置文件在 `Config::load` 之前就按它定型；「在别处干活」拆成两件事 —— 项目根 `-w/--workspace`（进 `apply_overrides`），数据根 `PIE_HOME` / `-c <目录>`。留一个 hidden `--cwd` 只为给一句人话报错。
 - `setup`（`config::ensure_config_file` 写 `Config::default()`，`config::ensure_global_memory_file` 写 `prompts/memory.md` 种子）在 `run()` 里**早于** `Config::load` 与启动时那发记忆种子（配置缺失/坏掉正是它要修的情形）；两助手都幂等、已存在一律不覆盖。
-- ⚠ `--max-steps` / `--no-stream` **不进 Config**：按次旋钮，直接传给每个 `Session::aturn`（TUI 经 `tui::run(session, max_steps, stream)` 带下来）。
+- ⚠ `--max-steps` / `--no-stream` **不进 Config**：按次旋钮，直接传给每个 `Agent::turn`（TUI 经 `tui::run(agent, max_steps, stream)` 带下来）。
 - 子命令：`setup`、`sessions [-l/--all/--json]`、`files list` / `files rm <id>` / `files upload`（`list`/`rm` 只看云端），另有 `--models`、`--stat`、`-r/--resume`、`-s/--session <id|路径>`（存在则载入否则新建）。
   ⚠ **没有 `context info|verify|gc`，也没有 `files gc`**：引用追踪那一层已退场（`docs/session-state.md §6`），
   `context/` / `windows/` 的落盘原文不过期、不回收（要清理只能手工删目录）。
@@ -375,7 +371,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**环境变量优先**——`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了（非空、非全空白）就用它，**盖掉**配置文件里的 `api_key` / `base_url`；没设才用文件里的（2026-12-02 改；2026-10-27 起那一版是反过来的「文件优先，环境变量只兜底」）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠环境变量 `OPENAI_API_KEY`（优先于文件）或在文件里手填。`context_window` 可写数字或 `"auto"`（`None` = 问服务端）；`[tools]` 段三个保留键：`spec`（装哪些工具，`--tools` 同语法；不写 = 默认集、`[]` = 一个都不装；优先级 `--tools` > 配置 > 默认） / `parallel`（同批 `tool_calls` 是否并发，缺省 `true`） / `defaults.<工具名>`（每工具的默认参数：`_` 开头的私有参数一律注入、其余要 schema 里真有这个参数名才注入，不覆盖显式传参）；`tools = ["core","task"]` 是数组简写（= 只给 `spec`），内存与落盘一律表形态，落盘的 `defaults` 是**行内表**（`defaults = { bash = { _max_lines = 200 } }`）；老写法（`[tools.<工具名>]` / 顶层 `parallel_tools`）在 `Config::load` 里先搬到新位置并发 warn（`migrate_legacy_tools`），新键优先。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
 - 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：按**层**取（`config::prompt_layers` = `workspace` → … → `cwd`，含两端；CLI 的 cwd 层 = `$PWD`，SDK 不设），每层用 `Storage::prompt_file_at` 读 → `PromptFile { path, text }`；**取法不同**：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），`AGENTS.md` **逐层叠加**（根在前）。项目根 = 从 cwd 往上最近的含 `project_root_markers`（默认 `[".git"]`）的目录，**没有就没有**（不再拿 cwd 兜底、`.pie` 也不再是边界）；`AGENTS.md` 的候选名照 pi：`AGENTS.override.md` > `AGENTS.md` > `AGENTS.MD` > `CLAUDE.md` > `CLAUDE.MD`（一个目录只取命中第一份）；每份 `AGENTS.md` / `MEMORY.md` 拼进 prompt 时都带 `<… path="…">` 标签（2026-11-30 分节化）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为；⚠ **记忆默认关**，`memory = true` 才会拼）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
-  **改提示词的唯一入口是 `chat(messages)` 开头的 `system`**（2026-11-29）：`Session::push_messages` 见到开头的 `system` 就 `set_system_override` —— 它**就是**发出去的那条 system（**照抄**：不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态，一个字都不加，`refresh_runtime_state` 也跳过；照抄的语义可预测，要那些层的人别传 `system` 就行）。多条按 `\n\n` 合成一条；中段 `system` 仍是普通消息。覆盖落成 `system` 条目（`verbatim: true` + 一个 `preamble` 节，last-wins）→ `-r` 载入、`/clear`、`rebuild_log`（压实）都认它，**不落这一条的话注入的提示词会在恢复会话时静默消失**。
+  **改提示词的唯一入口是 `chat(messages)` 开头的 `system`**（2026-11-29）：`Agent::push_messages` 见到开头的 `system` 就 `override_system` —— 它**就是**发出去的那条 system（**照抄**：不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态，一个字都不加，`refresh_runtime_state` 也跳过；照抄的语义可预测，要那些层的人别传 `system` 就行）。多条按 `\n\n` 合成一条；中段 `system` 仍是普通消息。覆盖落成 `system` 条目（`verbatim: true` + 一个 `preamble` 节，last-wins）→ `-r` 载入、`/clear`、`rebuild_log`（压实）都认它，**不落这一条的话注入的提示词会在恢复会话时静默消失**。
   同一条 `system` 条目还是**增量 patch**（对齐 pi 的 `diffSystemPromptSections`）：只在提示词**真变了**时写，而且**只写变了的节**（`/cd` 就只写 `runtime` 一节），回放时按 `name` 折叠到配置基线之上 —— 所以 `-r` 之后改 `AGENTS.md` 依旧生效（配置是期望值，差别再追加一条 patch）。压实（`rebuild_log`）会写一条**全量**当新基线。
   而 `messages[0]` 那条消息自己带 `sections`（`Message::sections`，**只进会话文件、不进 API**，对齐 pi 的 `SystemMessage.sections`）：`content` 是渲染后的文本（发出去的就是它），`sections` 让复盘能答"模型当时看到的是哪几节、各是什么"。`Config.system_prompt` 仍是「进程级默认」，只在不传 `system` 时生效。
 - **时间只有一个时钟出口**（`config.rs`）：`config::now() -> Duration` 是唯一碰 `SystemTime` 的地方，其余是**纯函数**——`fmt_local`（展示，本地偏移走 `localtime_r`）、`civil`（Hinnant 的 civil_from_days，私有）。**落盘统一 unix 秒数字**（压缩事件的 `ts` / `uploaded_at`），显示层才格式化；旧会话里的 ISO `ts` 只被原样打印，不解析。

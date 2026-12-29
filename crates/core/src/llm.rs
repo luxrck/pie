@@ -33,7 +33,7 @@ pub enum Content {
     Parts(Vec<Value>),
 }
 
-/// 要挂进 tool 消息的附件（`Session::settle_output` 的产出）。
+/// 要挂进 tool 消息的附件（`Files::settle_output` 的产出）。
 ///
 /// 它是「工具产出了什么」（[`crate::tools::Attachment`]）与「这次请求实际怎么送」之间的那一层，
 /// 两个变体正好是一对：**引用云端的件** vs **内联本地字节**。
@@ -245,7 +245,7 @@ pub struct Message {
     pub thought_ms: Option<u64>,
     /// 产生这条回复的**模型**：**只进会话文件、不进 API**。
     ///
-    /// `/model` 是会话级的（见 `Session::model`），配置里只有"当前值"——
+    /// `/model` 是会话级的（见 `Agent::model`），配置里只有"当前值"——
     /// 不在消息上留痕，复盘时就回答不了"这条回答是哪个模型跑的"，成本 / 延迟也没法按模型归因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -310,7 +310,7 @@ impl Message {
     ///
     /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`LlmError::Incomplete`]）。
     /// **这种消息绝不能进历史** —— 回放时服务端判 `content or tool_calls must be set`（400），
-    /// 于是之后每一轮都失败，整个会话报废。写入口（`aturn`）拦一次，读入口（`Session::load`）
+    /// 于是之后每一轮都失败，整个会话报废。写入口（`Agent::turn`）拦一次，读入口（`Agent::load`）
     /// 和每次发请求前再清一次（老会话 / 手改过的文件也救得回来）。
     pub fn is_empty_assistant(&self) -> bool {
         self.role == "assistant"
@@ -350,7 +350,7 @@ impl Message {
 
     /// 纯文本 assistant（无 `tool_calls` / `reasoning_content`）。
     ///
-    /// 带工具调用或思考内容的那条得自己设字段（它们在 `aturn` 里由模型返回值填）。
+    /// 带工具调用或思考内容的那条得自己设字段（它们在 `Agent::turn` 里由模型返回值填）。
     pub fn assistant(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
@@ -886,7 +886,7 @@ impl ResponseFormat {
     }
 }
 
-/// 一次请求的**按次覆盖**（`complete` / `stream` / `Session::aturn` 各收一个）。
+/// 一次请求的**按次覆盖**（`complete` / `stream` / `Agent::turn` 各收一个）。
 ///
 /// 做成 enum 而不是 struct：请求形状是**按协议**分的 —— 现在只有 chat completions 一种；
 /// 将来支持 Responses API（`/v1/responses`，请求体与响应解析都不一样）就是**加一个变体**，
@@ -1005,7 +1005,7 @@ impl Default for RequestOptions<'_> {
 
 #[derive(Clone, Debug)]
 pub struct LlmClient {
-    pub(crate) ui: crate::ui::Port,
+    pub(crate) ui: crate::ui::Ui,
     http: reqwest::Client,
     api_key: String,
     base_url: String,
@@ -1118,35 +1118,23 @@ impl LlmClient {
         })
     }
 
-    /// 切换思考深度（`/thinking`）：只同步客户端实例（**不写配置文件** —— 会话级动作，
-    /// 见 `Session::set_reasoning_effort`）。
-    /// `None` / `none` / 空串 = 关闭思考（不发 `reasoning_effort`，改发 `thinking: disabled`）。
     /// 换模型 id（SDK 的 `Pie::model()` 用；只改这个客户端实例）。
-    pub fn set_model(&mut self, model: &str) {
+    pub fn model(&mut self, model: &str) {
         self.model = model.to_string();
     }
 
     /// 换 `max_tokens`（SDK 的 `Pie::reasoning_effort`/`reserved_tokens` 同步用）。
-    pub fn set_max_tokens(&mut self, n: Option<i64>) {
+    pub fn max_tokens(&mut self, n: Option<i64>) {
         self.max_tokens = n;
     }
 
     /// 记下服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）→ 发请求时夹住。
-    pub fn set_max_output_limit(&mut self, limit: Option<u64>) {
+    pub fn max_output_limit(&mut self, limit: Option<u64>) {
         self.max_output_limit = limit.and_then(|n| i64::try_from(n).ok());
     }
 
-    /// 客户端默认的思考深度（配置值，**已归一**：`None` = 关掉）。
-    pub fn reasoning_effort(&self) -> Option<&str> {
-        self.reasoning_effort.as_deref()
-    }
-
-    /// 客户端默认的 `max_tokens`（配置值）。
-    pub fn max_tokens(&self) -> Option<i64> {
-        self.max_tokens
-    }
-
-    pub fn set_reasoning_effort(&mut self, level: Option<&str>) {
+    /// 只修改当前客户端。传入 None、none 或空串关闭思考。
+    pub fn reasoning_effort(&mut self, level: Option<&str>) {
         self.reasoning_effort = level
             .and_then(crate::config::normalize_reasoning_effort)
             .map(str::to_string);
@@ -1315,7 +1303,7 @@ impl LlmClient {
         use crate::event::Topic;
         let mut attempt = 0u32;
         struct RetryProgress<'a> {
-            port: &'a crate::ui::Port,
+            ui: &'a crate::ui::Ui,
             what: &'a str,
             tries: u32,
             success: Option<bool>,
@@ -1323,11 +1311,11 @@ impl LlmClient {
         impl Drop for RetryProgress<'_> {
             fn drop(&mut self) {
                 if self.tries > 1 {
-                    self.port.bus.emit(Topic::RetryCompleted,||serde_json::json!({
+                    self.ui.bus.emit(Topic::RetryCompleted,||serde_json::json!({
                         "what":self.what,"attempt":self.tries,"success":self.success.unwrap_or(false),
                         "cancelled":self.success.is_none()
                     }));
-                    self.port
+                    self.ui
                         .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
                             key: self.what.into(),
                             text: None,
@@ -1337,7 +1325,7 @@ impl LlmClient {
             }
         }
         let mut progress = RetryProgress {
-            port: &self.ui,
+            ui: &self.ui,
             what,
             tries: 1,
             success: None,
@@ -1619,7 +1607,7 @@ impl LlmClient {
 // `GET /files` 对一次账。
 //
 // **优先 Files API**（历史里只存 `file_id`）；上传失败 / `files.api = false` 时由
-// `Session::settle_output` 决定要不要回退内联 base64（`image_url` data URI，有 `INLINE_MAX_BYTES`
+// `Files::settle_output` 决定要不要回退内联 base64（`image_url` data URI，有 `INLINE_MAX_BYTES`
 // 上限）——**只有图片有这条路**：文档只能靠 `file_id` 引用，协议不认内联的文档。
 
 /// 服务端上传件（`GET /files` 的条目）：字段缺失给 None，别让展示层崩。
@@ -2828,12 +2816,12 @@ pub(crate) mod tests {
         // 夹：配置要 500，服务端上限 200 → 发出去的 `max_tokens` 是 200
         let base = fake_sse_endpoint(body);
         let mut client = sse_client(&base);
-        client.set_max_tokens(Some(500));
-        client.set_max_output_limit(Some(200));
+        client.max_tokens(Some(500));
+        client.max_output_limit(Some(200));
         let b = client.request_body(&[], &[], false, false, RequestOptions::default());
         assert_eq!(b["max_tokens"], 200, "{b}");
         // 没设上限就照发（老端点 / 还没解析到）
-        client.set_max_output_limit(None);
+        client.max_output_limit(None);
         let b = client.request_body(&[], &[], false, false, RequestOptions::default());
         assert_eq!(b["max_tokens"], 500, "{b}");
     }

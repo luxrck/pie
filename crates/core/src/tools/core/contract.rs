@@ -199,7 +199,7 @@ pub enum Attachment {
         mime: String,
         size: u64,
         /// `text_recognition` / `rich_layout_recognition` / `user_data`
-        /// （`read` 结合配置自己算；插件在头区交的文档由 `crate::session::Session::settle_output` 算）
+        /// （`read` 结合配置自己算；插件在头区交的文档由 `Files::settle_output` 算）
         purpose: crate::llm::Purpose,
     },
 }
@@ -263,7 +263,7 @@ pub struct ToolOutput {
     ///
     /// 只有**内置工具**造它（`read` / `exec` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
     /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
-    /// `crate::session::Session::settle_output` 在投递现场摘出来解析。
+    /// `Files::settle_output` 在投递现场摘出来解析。
     pub attachments: Vec<Attachment>,
     /// 这次调用**怎么结束的**（成功 / 失败 / 取消 / 超时）。
     ///
@@ -726,7 +726,7 @@ impl std::fmt::Debug for ToolDef {
     }
 }
 
-/// 一个**已注册工具的句柄**（[`crate::session::Session::tool`] 给的）：拿到它就能再把原来的工具调一次
+/// 一个**已注册工具的句柄**（[`crate::Agent::tool`] 给的）：拿到它就能再把原来的工具调一次
 /// —— 扩展里「包装 / 增强某个工具」用的就是这条路。
 ///
 /// 句柄自带一份 [`Ctx`]（取消信号 / 数据目录 / 会话级状态 / 转录快照都从会话取）与它那条
@@ -1270,7 +1270,7 @@ mod tests {
     /// `read` 认文档：PDF / Office 走解析那两档（由 `[files] purpose` 定），表格 / 电子书走
     /// `user_data`；`off` 或模型不吃 `file` 块 → 不投递。
     ///
-    /// 全是**离线**的：`read` 只产出 `Attachment::File`，上传在 `Session::settle_output` 里 ——
+    /// 全是**离线**的：`read` 只产出 `Attachment::File`，上传在 `Files::settle_output` 里 ——
     /// 那里才碰网络，这里不碰。
     #[tokio::test]
     async fn read_recognizes_documents_and_picks_purpose() {
@@ -2326,7 +2326,7 @@ mod tests {
     }
 
     /// 句柄（`Registry::handle`）把该注册项的私有默认值一起带上、名字错了给 `None`——
-    /// `Session::tool` 就给扩展这个东西，`ToolHandle::call` 靠它跟 `dispatch` 对齐。
+    /// `Agent::tool` 就给扩展这个东西，`ToolHandle::call` 靠它跟 `dispatch` 对齐。
     #[test]
     fn handle_carries_the_private_defaults_of_its_plugin() {
         let mut defaults: HashMap<String, toml::Table> = HashMap::new();

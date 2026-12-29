@@ -3,6 +3,7 @@ mod trace;
 
 use clap::Parser;
 use pie_core::{
+    Agent,
     cancel::{Cancel, SIGINT},
     config::{Config, FollowUpMode, REASONING_NONE, THINKING_LEVELS, expand_tilde},
     llm::{Content, LlmClient, Message, RequestOptions},
@@ -10,7 +11,6 @@ use pie_core::{
         PythonRepl,
         host::{Interrupt, Outcome, PyHost, Spec},
     },
-    session::Session,
     tools::{Registry, ToolOutput},
 };
 use serde_json::{Value, json};
@@ -473,16 +473,16 @@ async fn run(args: Args) -> Result<(), String> {
         limit: false,
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
-    let mut session = match saved.as_deref() {
-        Some(dir) => Session::new(&config, Some(dir), llm, tools),
-        None => Session::staging(&config, llm, tools),
+    let mut agent = match saved.as_deref() {
+        Some(dir) => Agent::new(&config, Some(dir), llm, tools),
+        None => Agent::staging(&config, llm, tools),
     };
-    if session.is_durable() {
-        session.save()?;
+    if agent.session.is_durable() {
+        agent.save()?;
     }
     let interactive = io::stdout().is_terminal() && io::stderr().is_terminal();
     let transcript = Arc::new(Mutex::new(output::Transcript::default()));
-    let bus = session.bus_handle();
+    let bus = agent.bus_handle();
     let model_start = Arc::new(Mutex::new(None::<Instant>));
     let mut subscriptions = Vec::new();
     for topic in [
@@ -515,7 +515,7 @@ async fn run(args: Args) -> Result<(), String> {
             }
         })?);
     }
-    let input = session.follow_up.clone();
+    let input = agent.follow_up.clone();
     subscriptions.push(bus.sink("turn/started", move |_| {
         let input = input.clone();
         // The session consumes steering at a tool batch boundary. A blocking
@@ -549,7 +549,7 @@ async fn run(args: Args) -> Result<(), String> {
     })?);
     let view = state.clone();
     let goal = task.clone();
-    let _step = session.on("step/started", move |event, _| {
+    let _step = agent.on("step/started", move |event, _| {
         // A correction can arrive while the user is editing the UI or
         // while a model request is still in flight. Refresh once per batch.
         let refresh = {
@@ -582,9 +582,9 @@ async fn run(args: Args) -> Result<(), String> {
         *model_start.lock().unwrap() = Some(Instant::now());
         Ok(())
     })?;
-    let pending = session.follow_up.clone();
+    let pending = agent.follow_up.clone();
     let calls = state.clone();
-    let _request = session.on("tool/requested", move |event, _| {
+    let _request = agent.on("tool/requested", move |event, _| {
         if !pending.pending().is_empty() {
             return Err("Skipped: user correction pending.".into());
         }
@@ -604,13 +604,13 @@ async fn run(args: Args) -> Result<(), String> {
         Ok(())
     })?;
     let end = state.clone();
-    let _done = session.on("turn/completed", move |event, _| {
+    let _done = agent.on("turn/completed", move |event, _| {
         end.lock().unwrap().limit = event.data["status"] == "max_steps_reached";
         Ok(())
     })?;
-    let answer = session
-        .aturn(
-            &task,
+    let answer = agent
+        .turn(
+            task.as_str(),
             Some(args.max_steps as usize),
             Some(false),
             RequestOptions::default().with_stream(Some(interactive)),

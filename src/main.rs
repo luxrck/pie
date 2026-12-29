@@ -12,8 +12,8 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
+use pie::Agent;
 use pie::llm::{LlmClient, Purpose, RequestOptions};
-use pie::session::Session;
 use pie::tools::{Registry, tools_from_spec};
 use pie::{cli, config, context};
 
@@ -703,12 +703,12 @@ async fn run(cli: Cli) -> i32 {
     let mode = cli.mode;
 
     /// 只有文本模式需要逐段输出。非流式答案由 dump_result 一次写出。
-    fn stream_output(session: &Session, mode: Mode) -> Option<pie::event::Subscription> {
+    fn stream_output(agent: &Agent, mode: Mode) -> Option<pie::event::Subscription> {
         if mode != Mode::Text {
             return None;
         }
         Some(
-            session
+            agent
                 .bus_handle()
                 .sink("message/delta", |event| {
                     if let Some(text) = event.data["delta"].as_str() {
@@ -722,7 +722,7 @@ async fn run(cli: Cli) -> i32 {
 
     // 会话模式（--resume / --session）：读写 `~/.pie/sessions/`，跑完落盘；一次性模式不碰磁盘。
     if session_mode || interactive {
-        let mut session = match open_session(
+        let mut agent = match open_session(
             &config,
             cli.resume,
             cli.session.as_deref(),
@@ -737,23 +737,23 @@ async fn run(cli: Cli) -> i32 {
         };
         #[cfg(windows)]
         if std::env::var_os("PIE_TASK_PARENT").is_some()
-            && let Err(e) = pie::cancel::listen_for_interrupt(session.cancel_handle())
+            && let Err(e) = pie::cancel::listen_for_interrupt(agent.cancel_handle())
         {
             eprintln!("无法监听子任务取消事件：{e}");
             return 1;
         }
         // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
         // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
-        let Some(_lease) = session.announce_running() else {
+        let Some(_lease) = agent.announce_running() else {
             eprintln!(
                 "[session] 无法独占写入会话 {}，已停止",
-                session.path.display()
+                agent.session.path.display()
             );
             return 1;
         };
         // 进入终端前持锁，整个交互期间（包括 /clear、/save 和退出保存）都不能释放。
         if interactive {
-            return match pie::run_tui(session, max_steps, stream).await {
+            return match pie::run_tui(agent, max_steps, stream).await {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("TUI 启动失败: {e}");
@@ -764,7 +764,7 @@ async fn run(cli: Cli) -> i32 {
         // **SIGINT = 取消当前回合，不退出**（`/cancel` 就是往这儿发信号）。
         // 没有这一段时 SIGINT 就是“进程直接死”，跟 SIGKILL 没区别 —— 那样 `/cancel` 就没意义了。
         // TUI 不走这条分支（raw mode 下 Ctrl-C 是按键，不是信号）。
-        let cancel_handle = session.cancel_handle();
+        let cancel_handle = agent.cancel_handle();
         let _sigint = tokio::spawn(async move {
             loop {
                 if tokio::signal::ctrl_c().await.is_err() {
@@ -778,13 +778,13 @@ async fn run(cli: Cli) -> i32 {
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
             eprintln!(
                 "[session] {}（{}）",
-                session.path.display(),
-                session.summary()
+                agent.session.path.display(),
+                agent.session.summary()
             );
             if cli.stat {
-                eprintln!("{}", session.usage_report());
+                eprintln!("{}", agent.usage_report());
             }
-            return match session.save() {
+            return match agent.save() {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("{e}");
@@ -793,7 +793,7 @@ async fn run(cli: Cli) -> i32 {
             };
         }
         let output_mode = if cli.resident { Mode::Json } else { mode };
-        let _output = stream_output(&session, output_mode);
+        let _output = stream_output(&agent, output_mode);
         // 一轮：跑 `input`（空串跳过 —— 常驻模式可能只建会话等消息）
         // `parallel_tools` 跟随配置（CLI 没有覆盖它的旗标）；`stream` 是**请求的属性**。
         let mut input = task.clone();
@@ -801,10 +801,11 @@ async fn run(cli: Cli) -> i32 {
         loop {
             if !input.trim().is_empty() {
                 // 有新输入 = 它又在干活了 → 摘掉“等消息”标记
-                let _ = std::fs::remove_file(session.path.join(pie::tools::task::IDLE_MARKER));
-                match session
-                    .aturn(
-                        &input,
+                let _ =
+                    std::fs::remove_file(agent.session.path.join(pie::tools::task::IDLE_MARKER));
+                match agent
+                    .turn(
+                        input.as_str(),
                         max_steps,
                         None,
                         RequestOptions::default().with_stream(stream),
@@ -817,20 +818,20 @@ async fn run(cli: Cli) -> i32 {
                         // 要不要收场由人/调用方决定（`/send` 继续，或 `/exit` 杀掉）。
                         cancelled = answer.trim() == pie::cancel::CANCEL_TEXT;
                         if !cli.resident && !cancelled {
-                            dump_result(&session, &answer, mode, cli.stat, stream);
+                            dump_result(&agent, &answer, mode, cli.stat, stream);
                         }
                     }
                     Err(e) => {
                         eprintln!("\n{e}");
                         // 失败也把历史写回去：`aturn` 已经补了一条 `[请求失败] <错误>` 的
                         // assistant，落盘才留得住（否则这次提问连同失败原因一起消失）。
-                        let _ = session.save();
+                        let _ = agent.save();
                         if !cli.resident {
                             return 1;
                         }
                     }
                 }
-                if let Err(e) = session.save() {
+                if let Err(e) = agent.save() {
                     eprintln!("{e}");
                     if !cli.resident {
                         return 1;
@@ -838,23 +839,24 @@ async fn run(cli: Cli) -> i32 {
                 }
             }
             // 取消信号只属于刚结束的回合。等信时保留它会让 next_inbox 一直立即返回。
-            session.cancel_handle().reset();
+            agent.cancel_handle().reset();
             if !cli.resident && !input.trim().is_empty() {
                 if !cancelled {
                     return 0;
                 }
                 // 被 cancel：**不退**，写标记后去等消息（与 resident 同一条路）
-                if let Err(e) = std::fs::write(session.path.join(pie::tools::task::IDLE_MARKER), "")
+                if let Err(e) =
+                    std::fs::write(agent.session.path.join(pie::tools::task::IDLE_MARKER), "")
                 {
                     eprintln!("写 idle 标记失败: {e}");
                 }
-                let _ = session.save();
+                let _ = agent.save();
             }
             // 常驻：等下一封（内存队列 + `inbox.jsonl`，200ms 一轮）。输出只落轨迹
             // —— 订阅方用 `/tab task:<id>` 或 tail `<会话目录>/session.jsonl` 看。
             next_resident_input(
                 &mut input,
-                session
+                agent
                     .next_inbox(std::time::Duration::from_millis(200))
                     .await,
             );
@@ -862,13 +864,13 @@ async fn run(cli: Cli) -> i32 {
     }
 
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
-    // 回合循环现在就在 `Session::aturn` 里（原 loop.rs 已并入）；
+    // 回合循环现在就在 `Agent::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut session = Session::staging(&config, client, registry);
-    let _output = stream_output(&session, mode);
-    match session
-        .aturn(
-            &task,
+    let mut agent = Agent::staging(&config, client, registry);
+    let _output = stream_output(&agent, mode);
+    match agent
+        .turn(
+            task.as_str(),
             max_steps,
             None,
             RequestOptions::default().with_stream(stream),
@@ -876,7 +878,7 @@ async fn run(cli: Cli) -> i32 {
         .await
     {
         Ok(answer) => {
-            dump_result(&session, &answer, mode, cli.stat, stream);
+            dump_result(&agent, &answer, mode, cli.stat, stream);
             0
         }
         Err(e) => {
@@ -974,30 +976,30 @@ fn sessions_main(
 }
 
 /// 流式文本只补换行，非流式文本和结构化输出在回合结束后一次打印。
-fn result_text(session: &Session, answer: &str, mode: Mode, stream: Option<bool>) -> String {
+fn result_text(agent: &Agent, answer: &str, mode: Mode, stream: Option<bool>) -> String {
     match mode {
         Mode::Text if stream.unwrap_or(true) => String::new(),
         Mode::Text => answer.to_owned(),
         Mode::Json => serde_json::json!({
             "answer": answer,
-            "session": session.path.display().to_string(),
-            "turns": session.turn_count,
-            "usage": session.usage,
+            "session": agent.session.path.display().to_string(),
+            "turns": agent.session.turn_count,
+            "usage": agent.session.usage,
         })
         .to_string(),
         Mode::Transcript => {
-            let value = serde_json::to_value(session.history()).unwrap_or(Value::Null);
+            let value = serde_json::to_value(agent.session.history()).unwrap_or(Value::Null);
             context::pretty_indent1(&value)
         }
     }
 }
 
 /// 把结果和用量报告分别写到 stdout 和 stderr。
-fn dump_result(session: &Session, answer: &str, mode: Mode, stat: bool, stream: Option<bool>) {
-    println!("{}", result_text(session, answer, mode, stream));
+fn dump_result(agent: &Agent, answer: &str, mode: Mode, stat: bool, stream: Option<bool>) {
+    println!("{}", result_text(agent, answer, mode, stream));
     if stat {
         // 走 stderr：stdout 的语义只有「结果」（与 `--mode json` 共存不打架）
-        eprintln!("{}", session.usage_report());
+        eprintln!("{}", agent.usage_report());
     }
 }
 
@@ -1111,7 +1113,7 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
 /// `pie files upload <path>`：把本地文件传到 Files API，打印 `file_id`。
 ///
 /// **运维命令**：`file_id` 只能给人自己拼请求 / 排障用——它进不了会话（`read` 那条路是
-/// 工具产出 `Attachment`、由 `Session::settle_output` 在消息构造前上传）。
+/// 工具产出 `Attachment`、由 `Files::settle_output` 在消息构造前上传）。
 /// 所以这里既不写会话记录（`files list` 看不到它），也不落本地副本。
 ///
 /// 三类文件的 `purpose` 不同：图片 / 纯文本 / 表格 / 电子书 → `user_data`（原样收下）；
@@ -1357,9 +1359,9 @@ fn open_session(
     raw: Option<&str>,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Session, String> {
+) -> Result<Agent, String> {
     // `-r`（无参）：挑「上次」那条 —— 先看同一个 cwd，再看同一个 workspace（项目根），
-    // 都没有 = 没找到 → 新建。策略在 `cli::latest_session`，`Session` 只负责 `load`
+    // 都没有 = 没找到 → 新建。策略在 `cli::latest_session`，`Agent` 只负责 `load`
     if resume {
         let cwd = std::env::current_dir()
             .ok()
@@ -1386,7 +1388,7 @@ fn open_session(
             }
         }
         match found {
-            Some(path) => return Session::load(&path, config, llm, registry),
+            Some(path) => return Agent::load(&path, config, llm, registry),
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
@@ -1436,7 +1438,7 @@ fn open_session(
         }
     });
     let Some(path) = &dir else {
-        return Ok(Session::new(config, None, llm, registry));
+        return Ok(Agent::new(config, None, llm, registry));
     };
     // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
     // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
@@ -1446,16 +1448,16 @@ fn open_session(
             path.display()
         ));
     }
-    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Session::open` 里（它会先查撞车）。
+    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Agent::open` 里（它会先查撞车）。
     // TUI 的 /cd 会改变进程 cwd，日志和租约必须始终指向打开时的目录。
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let session = Session::open(&path, config, llm, registry)?;
+    let agent = Agent::open(&path, config, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if session.journal.header.parent.is_some() {
+    if agent.session.journal.header.parent.is_some() {
         pie::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
     }
-    Ok(session)
+    Ok(agent)
 }
 
 async fn list_models(config: &config::Config) -> i32 {
@@ -1627,21 +1629,21 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let session = Session::staging(&config, llm, tools);
+        let agent = Agent::staging(&config, llm, tools);
 
         assert_eq!(
-            result_text(&session, "答案", Mode::Text, None),
+            result_text(&agent, "答案", Mode::Text, None),
             String::new(),
             "只补一个换行（println! 负责那个换行）"
         );
         assert_eq!(
-            result_text(&session, "答案", Mode::Text, Some(false)),
+            result_text(&agent, "答案", Mode::Text, Some(false)),
             "答案",
             "非流式直接打印最终答案"
         );
 
         let json: Value =
-            serde_json::from_str(&result_text(&session, "答案", Mode::Json, None)).unwrap();
+            serde_json::from_str(&result_text(&agent, "答案", Mode::Json, None)).unwrap();
         assert_eq!(json["answer"], "答案");
         assert_eq!(json["turns"], 0);
         assert!(json["usage"]["calls"].is_number(), "{json}");
@@ -1655,7 +1657,7 @@ mod tests {
             "session 现在是**会话目录**（一次性模式是 `.staging/chat-<戳>`）：{json}"
         );
 
-        let transcript = result_text(&session, "答案", Mode::Transcript, None);
+        let transcript = result_text(&agent, "答案", Mode::Transcript, None);
         assert!(
             transcript.starts_with("[\n "),
             "缩进 1 的 JSON 数组：{transcript}"
@@ -1685,16 +1687,16 @@ mod tests {
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
 
-        let session = open_session(&config, true, None, llm, tools).expect("`-r` 没有历史不算失败");
+        let agent = open_session(&config, true, None, llm, tools).expect("`-r` 没有历史不算失败");
         assert_eq!(
-            session.context().messages().len(),
+            agent.session.context().messages().len(),
             1,
             "新会话只有那条 system，没有任何对话"
         );
         assert!(
-            session.path.starts_with(config.storage.sessions()),
+            agent.session.path.starts_with(config.storage.sessions()),
             "新会话落在 sessions/ 下：{}",
-            session.path.display()
+            agent.session.path.display()
         );
         // SAFETY: 同上
         unsafe {

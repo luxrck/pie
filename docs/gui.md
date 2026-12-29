@@ -307,10 +307,11 @@ pub fn answer(id: AskId, ans: Answer);
 
 | 接口 | 位置 |
 | --- | --- |
-| `Session::on(name, f)` 事件订阅 | `crates/core/src/session.rs:1419` |
-| `Session::cancel_handle()` 回合中也能停 | `crates/core/src/session.rs:1455` |
-| `Session::bus_handle()` 拿不到 `&Session` 时订阅 | `crates/core/src/session.rs:1462` |
-| `Session::aturn(..)` 跑回合（要 `&mut Session`） | `crates/core/src/session.rs:1513` |
+| `Agent::on(name, f)` 订阅事件 | `crates/core/src/agent.rs` |
+| `Agent::cancel_handle()` 获取取消信号 | `crates/core/src/agent.rs` |
+| `Agent::bus_handle()` 获取事件总线 | `crates/core/src/agent.rs` |
+| `Agent::turn(..)` 以独占借用运行一轮 | `crates/core/src/agent.rs` |
+| `Session::context()` 和 `Session::history_arc()` 读取模型上下文和完整历史 | `crates/core/src/session.rs` |
 | `Pie` / `Chat`（进程内 SDK） | `crates/core/src/pie.rs` |
 
 ---

@@ -194,11 +194,7 @@ async fn invoke(
 ) -> Result<ToolOutput, String> {
     let config = toml_to_json(config);
     // `state` 与 wasm 工具同源：会话槽里「本工具上一次交回的那份」。
-    let state = ctx
-        .state
-        .tool_states()
-        .get(name)
-        .unwrap_or_else(|| json!({}));
+    let state = ctx.state.get(name).unwrap_or_else(|| json!({}));
     // `args` 里 `_` 开头的键是**旧机制的私有参数**（内置工具还在用）：L1 工具从 `config` 读，
     // 所以这里摘掉，别让两个来源同时出现在一个 payload 里。
     let mut args = args;

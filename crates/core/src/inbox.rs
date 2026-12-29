@@ -13,7 +13,7 @@
 //! | 通道 | 何时生效 | 用途 |
 //! | --- | --- | --- |
 //! | [`crate::cancel::Cancel`] | **立即** | 停止 / Esc |
-//! | `Inbox` | **回合边界**（[`Session::drain_inbox`](crate::session::Session::drain_inbox)） | 递话 / steer / 追加任务 |
+//! | `Inbox` | **回合边界**（`Agent::drain_inbox`） | 递话 / steer / 追加任务 |
 //!
 //! 消息**不落盘**：一旦被 drain 就变成 `session.jsonl` 里的消息（带
 //! [`Message::source`](crate::llm::Message)）；没 drain 就崩 = 丢（它还没生效，丢了是对的）。
@@ -33,7 +33,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::event::Topic;
+use crate::llm::Message;
 use crate::sync::LockExt;
+use serde_json::json;
 
 /// 默认队列上限：满了 `push` 明确报错（**不静默丢**，也不无限涨）。
 pub const DEFAULT_INBOX_MAX: usize = 64;
@@ -209,7 +212,7 @@ pub const MAX_FILE_TEXT_BYTES: usize = 2 * 1024;
 
 /// **跨进程投递**：把一批消息合并成一行 JSON，追加到目标会话的 `inbox.jsonl`。
 ///
-/// 读端是 `Session::drain_inbox_file`（每步开头），格式与 `mail` 工具完全一致
+/// 读端是 `Inbox::read_file`（每步开头），格式与 `mail` 工具完全一致
 /// （`{"from","text"}`）—— 两个投递方共用同一个读端，少一套格式就少一处会漂的地方。
 ///
 /// 与内存收件箱的差别（都写在这里，别指望读端再补）：
@@ -270,7 +273,7 @@ fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::pat
     ROUTES.lock_ok()
 }
 
-/// 登记一条会话（`Session::at` 调；进程内可见）。
+/// 登记一条会话（`Agent::attach_routes` 调；进程内可见）。
 pub fn route(dir: &std::path::Path, inbox: Inbox) {
     routes().insert(normalize(dir), inbox);
 }
@@ -473,6 +476,94 @@ impl Inbox {
             self.consumed(msg)
         }
         batch
+    }
+
+    /// 一条投递可包含多条消息，每条消息保留投递方身份。
+    pub(crate) fn messages(&self) -> impl Iterator<Item = Message> + use<> {
+        self.drain().into_iter().flat_map(|msg| {
+            msg.messages.into_iter().map(move |mut m| {
+                m.source = Some(msg.from.clone());
+                m
+            })
+        })
+    }
+
+    /// 从 inbox.pos 开始，只消费完整的 JSONL 行，半行留到下一次。
+    pub(crate) fn read_file(&self, dir: &std::path::Path) -> Vec<Message> {
+        let mut out: Vec<Message> = Vec::new();
+        if !dir.is_dir() {
+            return out; // 目录还没建：跨进程那条路不适用
+        }
+        let inbox = dir.join("inbox.jsonl");
+        // 防御：一次最多读 1 MiB，别让一个坏文件吃光内存。
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let Ok(mut f) = std::fs::File::open(&inbox) else {
+            return out; // 没人给你发过东西
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let pos_file = dir.join("inbox.pos");
+        let pos: u64 = std::fs::read_to_string(&pos_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        // 文件被换过（截断 / 重写）→ 从头来；否则**从 pos 直接 seek**，只读尾巴
+        // （这条每步开头都跑，别每次把整个收件箱读进内存）。
+        let start = if pos > len { 0 } else { pos };
+        if std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start)).is_err() {
+            return out;
+        }
+        let mut tail = Vec::new();
+        use std::io::Read as _;
+        if (&mut f).take(MAX_BYTES).read_to_end(&mut tail).is_err() {
+            return out;
+        }
+        let Some(end) = tail.iter().rposition(|b| *b == b'\n') else {
+            return out; // 一行完整的都没有
+        };
+        let complete = &tail[..=end];
+        for seg in complete.split_inclusive(|b| *b == b'\n') {
+            let line = seg.strip_suffix(b"\n").unwrap_or(seg);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(line) else {
+                crate::notice::warn("[inbox] 跳过一行不是 UTF-8 的投递");
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+                crate::notice::warn("[inbox] 跳过一行不是 JSON 的投递");
+                continue;
+            };
+            let Some(text) = v.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let from = v
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("external");
+            if let Some(bus) = self.bus.get() {
+                let id = bus.id("i");
+                for topic in [Topic::InboxReceived, Topic::InboxConsumed] {
+                    bus.emit(topic, || json!({"id":id,"source":"file","from":from}));
+                }
+            }
+            let mut m = Message::user(text.to_string());
+            m.input_id = v["input_id"].as_str().map(str::to_owned);
+            m.source = Some(crate::inbox::Source {
+                session: from.to_string(),
+                name: None,
+            });
+            out.push(m);
+        }
+        // 消息已经进了历史（或交给调用方）才推进 pos：写失败宁可下次重复消费，也不能丢。
+        let consumed = start + complete.len() as u64;
+        if let Err(e) = std::fs::write(&pos_file, consumed.to_string()) {
+            crate::notice::warn(format!(
+                "[inbox] 记不住消费位置 {}: {e}",
+                pos_file.display()
+            ));
+        }
+        out
     }
 
     /// 取走一条（FIFO，**消费**）。

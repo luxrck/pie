@@ -14,15 +14,31 @@ use crate::llm::{
 use crate::sync::LockExt;
 
 /// 一轮从用户输入、已有消息或上次未完成的提问开始。
-pub(crate) enum TurnInput {
-    /// 最后一项是已排队消息的 ID。
-    User(String, Vec<InputFile>, Option<String>),
+pub enum TurnInput {
+    User(String, Vec<InputFile>),
+    /// 只能从 FollowUp 取出，保留原始 ID 和入队通知的顺序。
+    Queued(PendingInput),
     /// 历史末尾可以有尚未执行的工具调用。
     Messages(Vec<Message>),
     /// 沿用已有提问，避免重复写入。
     Retry,
 }
 
+impl From<&str> for TurnInput {
+    fn from(text: &str) -> Self {
+        Self::User(text.to_owned(), Vec::new())
+    }
+}
+impl From<String> for TurnInput {
+    fn from(text: String) -> Self {
+        Self::User(text, Vec::new())
+    }
+}
+impl From<Vec<Message>> for TurnInput {
+    fn from(messages: Vec<Message>) -> Self {
+        Self::Messages(messages)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct InputFile {
     pub name: String,
@@ -46,18 +62,11 @@ struct FollowUpState {
 
 #[derive(Debug)]
 pub struct PendingInput {
-    id: String,
-    text: String,
+    pub(crate) id: String,
+    pub(crate) text: String,
     mode: FollowUpMode,
     announced: tokio::sync::oneshot::Receiver<()>,
-    files: Vec<InputFile>,
-}
-
-impl PendingInput {
-    pub(crate) async fn queued(self) -> TurnInput {
-        let _ = self.announced.await;
-        TurnInput::User(self.text, self.files, Some(self.id))
-    }
+    pub(crate) files: Vec<InputFile>,
 }
 
 impl FollowUp {
@@ -243,7 +252,15 @@ impl Turn<'_> {
         let started = Instant::now();
         let bus = &self.bus;
         self.cancel.reset();
-        if let TurnInput::User(text, _, id) = &mut input {
+        let user = match &mut input {
+            TurnInput::Queued(item) => {
+                let _ = (&mut item.announced).await;
+                Some((&mut item.text, Some(&item.id)))
+            }
+            TurnInput::User(text, _) => Some((text, None)),
+            _ => None,
+        };
+        if let Some((text, id)) = user {
             let mode = id.as_ref().map(|_| FollowUpMode::Queue);
             if let Err(error) = submitted(bus, text, mode) {
                 self.follow_up.finish(TurnStatus::Failed);
@@ -268,7 +285,7 @@ impl Turn<'_> {
 
         // 所有返回路径统一经过下方收尾，包括扩展拒绝、请求失败和用户取消。
         let result = async {
-            let user_input = matches!(input, TurnInput::User(..));
+            let user_input = matches!(input, TurnInput::User(..) | TurnInput::Queued(_));
             match host.prepare(input).await {
                 Ok(true) => {}
                 Ok(false) => return Ok(String::new()),
@@ -728,7 +745,7 @@ mod tests {
             })
             .unwrap();
         let answer = turn
-            .run(&mut host, TurnInput::User("start".into(), vec![], None))
+            .run(&mut host, TurnInput::User("start".into(), vec![]))
             .await
             .unwrap();
         assert_eq!(answer, "done");
@@ -777,7 +794,7 @@ mod tests {
             })
             .unwrap();
         let answer = turn
-            .run(&mut host, TurnInput::User("task".into(), vec![], None))
+            .run(&mut host, TurnInput::User("task".into(), vec![]))
             .await
             .unwrap();
         assert_eq!(answer, CANCEL_TEXT);

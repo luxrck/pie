@@ -8,7 +8,7 @@
 //!   回合事件（mpsc）    ─┘
 //! ```
 //!
-//! 回合在**独立 task** 里跑（`Session` 用 `Arc<Mutex<_>>` 包着，回合期间被任务独占）；
+//! 回合在**独立 task** 里跑（`Agent` 用 `Arc<Mutex<_>>` 包着，回合期间被任务独占）；
 //! 回合事件经 channel 回来 —— 所以界面不阻塞：**思考计时照走、能滚动、能看流式增量**。
 //! 回合中要读会话（`/status` 之类）用 `try_lock`，拿不到就**右下角浮一条**（不进消息流）。
 //!
@@ -44,7 +44,10 @@ use pie_core::commands::{expand_tilde, split_knobs};
 use pie_core::config::FollowUpMode;
 use pie_core::event::{Fact, Subscription, Topic};
 use pie_core::llm::{LlmError, Message};
-use pie_core::session::{FollowUp, PendingInput, Session};
+use pie_core::{
+    Agent,
+    session::{FollowUp, PendingInput},
+};
 
 use super::clipboard;
 use super::commands;
@@ -170,13 +173,13 @@ fn inside(area: Rect, column: u16, row: u16) -> bool {
 
 pub struct App {
     /// 会话（回合任务与 UI 共用；回合期间锁被任务握着）。
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<Agent>>,
     /// 会话事件的订阅凭据：**必须留着** —— 一 drop 就自动退订，UI 就再也收不到回合事件。
     _session_events: Subscription,
     follow_up: FollowUp,
     follow_mode: FollowUpMode,
-    /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Session::cancel_handle`，构造时留一份）。
-    /// 回合跑着时锁被那个任务握着，**拿不到 `&Session`** 去调 `session.cancel()`，所以得提前取。
+    /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Agent::cancel_handle`，构造时留一份）。
+    /// 回合跑着时锁被那个任务握着，**拿不到 `&Agent`** 去调 `session.cancel()`，所以得提前取。
     /// 手动 `!cmd` 与回合**共用它**（跑前 `reset()`）——UI 上只有一个「停」。
     cancel: Cancel,
     /// 数据目录（`Ctrl+G` 粘图要落盘；从 `session.config.storage` 拄一份，
@@ -238,7 +241,7 @@ pub struct App {
     /// 「空输入按 ⏎ 能接着跑」的状态（决定 placeholder 文案，也决定回车是发送还是继续）。
     ///
     /// 两处置位：回合失败（`TurnDone(Err)`）→ [`status::Pending::Retry`]；`-r` 载入时历史末尾
-    /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`Session::has_pending_turn`]）。
+    /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`pie_core::Session::has_pending_turn`]）。
     /// 一开新回合（不管有没有文字）就清掉；`/clear` 也清。
     pending: status::Pending,
     should_quit: bool,
@@ -300,7 +303,7 @@ pub struct App {
     /// 住在 [`Self::popovers`] 的 `Ask` 层里（队首在显示）。
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
     ///
-    /// 从 `SessionState` 那个槽里取（`Session::attach_routes` 已经装好），所以**不需要
+    /// 从 `SessionState` 那个槽里取（`Agent::attach_routes` 已经装好），所以**不需要
     /// 会话锁**：回合跑着的时候按键也能进 guest。
     #[cfg(feature = "wasm")]
     wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>>,
@@ -326,7 +329,7 @@ pub struct App {
     /// 为什么需要它：以前这个信号是“余额能不能查到”（状态栏那个 `¥405.30`）。
     /// 余额不再常驻之后，得有个别的东西区分「连不上」和「刚启动还没请求过」。
     health: status::ApiHealth,
-    /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Session::aturn`）
+    /// 按次执行旋钮（CLI `--max-steps` / `--no-stream` 传下来，转给每次 `Agent::turn`）
     max_steps: Option<usize>,
     stream: Option<bool>,
     /// 待执行的**前台作业**（`!!cmd`）：`run_shell` 不能 await、也换不掉 `terminal`，
@@ -358,21 +361,21 @@ fn user_prompts(history: &[Message]) -> Vec<String> {
 impl App {
     /// 建 App + 取出事件接收端（`rx` 由主循环持有，避免和 `select!` 里的 `&mut self` 打架）。
     pub fn new(
-        session: Session,
+        agent: Agent,
         max_steps: Option<usize>,
         stream: Option<bool>,
     ) -> (Self, UnboundedReceiver<UiEvent>) {
         // 扩展的按键拦截要在**输入路径**上用它，所以先抓住实例句柄（它住 `SessionState` 的槽里，
         // 不需要会话锁）。
         #[cfg(feature = "wasm")]
-        let wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>> = session
+        let wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>> = agent
             .state
             .get_or_init(pie_core::frontend::WasmExtensions::default)
             .into();
         let (tx, rx) = unbounded_channel();
         // 把会话事件接进 UI 主循环：监听者只往 channel 一丢（不阻塞回合）。
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
-        let session_events = session
+        let session_events = agent
             .bus_handle()
             .sink("*", {
                 let tx = tx.clone();
@@ -401,40 +404,40 @@ impl App {
                 }
             })
             .expect("public events");
-        let cancel = session.cancel_handle();
-        let lean = session.config.tui.lean;
-        let live_output = session.config.tui.live_output;
-        let storage = session.config.storage.clone();
+        let cancel = agent.cancel_handle();
+        let lean = agent.config.tui.lean;
+        let live_output = agent.config.tui.live_output;
+        let storage = agent.config.storage.clone();
         // 手动 `!cmd` / `!!cmd` 的候选 shell：跟 `bash` 工具读同一个键（`_shells`）
-        let shells = pie_core::tools::resolve_shells(session.config.bash_shells().as_deref());
-        let snapshot = Snapshot::capture(&session);
+        let shells = pie_core::tools::resolve_shells(agent.config.bash_shells().as_deref());
+        let snapshot = Snapshot::capture(&agent);
         // `/task` 要的两样：`SessionState` 的槽（`Tasks` 就住那儿）与子会话目录。
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
-        let task_state = session.state.clone();
-        let task_children = pie_core::tools::task::ledger_root(&session.path);
+        let task_state = agent.state.clone();
+        let task_children = pie_core::tools::task::ledger_root(&agent.session.path);
         // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
         // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
         // 走 `history_arc()`：缓存命中时不读盘、不克隆整卷消息（`&history` 照样当切片用）。
-        let history = session.history_arc();
+        let history = agent.session.history_arc();
         let cells = Cell::from_messages(&history);
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
-        let pending_turn = session.has_pending_turn();
+        let pending_turn = agent.session.has_pending_turn();
         // 主题：`Config.theme`（族名 / 具体 flavor 都认，见 `Palette::from_name`）。认不出来就用
         // 默认并留一句告警——`run()` 里装好出口后再说（此刻 raw mode + 交替屏，写 stderr 会砸花）。
-        let (palette, theme_warning) = Palette::resolve(&session.config.theme);
-        let clipboard_mode = clipboard::Mode::parse(&session.config.tui.clipboard);
+        let (palette, theme_warning) = Palette::resolve(&agent.config.theme);
+        let clipboard_mode = clipboard::Mode::parse(&agent.config.tui.clipboard);
         // 输入历史：按 messages 回填 —— `-r` 回来（或任何带历史的会话）按 ↑↓ / PgUp PgDn 就能
         // 翻出当初敲过的句子，不用重敲。新会话只有 system → 空历史，跟以前一样。
-        let mut input = Input::with_history_size(session.config.tui.histsize);
+        let mut input = Input::with_history_size(agent.config.tui.histsize);
         input.seed_history(user_prompts(&history));
         // `@` 补全的索引根 = **会话 cwd**（`read` / `edit` 解析相对路径也按它，见 `resolve_path`）：
         // 两边口径不一致时，补全列出来的文件 `read` 会去另一个目录找。
-        let index_root = session.effective_cwd();
+        let index_root = agent.effective_cwd();
         let app = Self {
-            follow_up: session.follow_up.clone(),
-            follow_mode: session.config.follow_up,
-            session: Arc::new(Mutex::new(session)),
+            follow_up: agent.follow_up.clone(),
+            follow_mode: agent.config.follow_up,
+            session: Arc::new(Mutex::new(agent)),
             _session_events: session_events,
             cancel,
             storage,
@@ -1925,7 +1928,7 @@ impl App {
             "clear" => {
                 // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
                 self.pending = status::Pending::None;
-                self.with_session_mut("切换窗口", |s| match s.clear_window() {
+                self.with_session_mut("切换窗口", |s| match s.clear() {
                     Ok(n) => {
                         if let Err(e) = s.save() {
                             return format!("窗口已切换，但会话保存失败，请用 /save 重试：{e}");
@@ -1938,7 +1941,7 @@ impl App {
                 })
             }
             "save" => self.with_session_mut("保存", |s| match s.save() {
-                Ok(()) => format!("已保存 {}", s.path.display()),
+                Ok(()) => format!("已保存 {}", s.session.path.display()),
                 Err(e) => format!("保存失败: {e}"),
             }),
             "balance" => self.spawn_fetch_balance(true),
@@ -2037,7 +2040,7 @@ impl App {
     /// 一整句长文案只会让人不再读它（另外 `Notice` 不渲染 markdown，写 `**不变**` 会原样露星号）。
     ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
-    /// 由 `Session::aturn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
+    /// 由 `Agent::turn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
     /// 消息流里那条 `Notice` 才是给人看的。
     fn change_dir(&mut self, arg: &str) {
         if arg.trim().is_empty() {
@@ -2074,7 +2077,7 @@ impl App {
 
     /// `/status`：用量报告进**面板**（只读快照，不进消息流）。
     ///
-    /// `usage_report()` 要 `&Session` —— 回合进行中锁被那一轮持着（`try_lock` 拿不到）
+    /// `usage_report()` 要 `&Agent` —— 回合进行中锁被那一轮持着（`try_lock` 拿不到）
     /// → 跟其它要锁的命令一样：忙时不可用（toast，不吐默）。
     fn status_panel(&mut self) {
         let text = match self.session.try_lock() {
@@ -2098,7 +2101,7 @@ impl App {
     }
 
     /// 回合进行中要读会话：锁被任务占着就提示，别卡住界面。
-    fn with_session<F: FnOnce(&Session) -> String>(&mut self, what: &str, f: F) {
+    fn with_session<F: FnOnce(&Agent) -> String>(&mut self, what: &str, f: F) {
         // 先把结果取出来（借用结束后再碰 self）
         let outcome = match self.session.try_lock() {
             Ok(guard) => Ok(f(&guard)),
@@ -2114,7 +2117,7 @@ impl App {
         }
     }
 
-    fn with_session_mut<F: FnOnce(&mut Session) -> String>(&mut self, what: &str, f: F) {
+    fn with_session_mut<F: FnOnce(&mut Agent) -> String>(&mut self, what: &str, f: F) {
         let outcome = match self.session.try_lock() {
             Ok(mut guard) => {
                 let text = f(&mut guard);
@@ -2152,18 +2155,19 @@ impl App {
         self.body_mut().scroll_to_bottom(); // 回到贴底跟随
         let session = self.session.clone();
         let tx = self.tx.clone();
-        // `self.cancel` 就是会话的取消信号（`App::new` 里留的句柄）；`aturn` 开头会 reset 它。
+        // `self.cancel` 就是会话的取消信号（`App::new` 里留的句柄）；`turn` 开头会 reset 它。
         let (max_steps, stream) = (self.max_steps, self.stream);
         tokio::spawn(async move {
             let mut guard = session.lock().await;
             // `parallel_tools: None` = 跟随 `config.parallel_tools`（TUI 没有覆盖它的入口）；
             // `request_options`：思考深度跟客户端、`response_format` = text，**流式开关在这里**
             let options = pie_core::llm::RequestOptions::default().with_stream(stream);
-            let result = match (input, queued) {
-                (_, Some(item)) => guard.run_queued(item, max_steps, options).await,
-                (Some(text), _) => guard.aturn(&text, max_steps, None, options).await,
-                (None, None) => guard.retry(max_steps, None, options).await,
+            let input = match (input, queued) {
+                (_, Some(item)) => pie_core::TurnInput::Queued(item),
+                (Some(text), _) => text.into(),
+                (None, None) => pie_core::TurnInput::Retry,
             };
+            let result = guard.turn(input, max_steps, None, options).await;
             let snapshot = Snapshot::capture(&guard);
             let _ = tx.send(UiEvent::TurnDone(result, snapshot));
         });
@@ -2195,7 +2199,7 @@ impl App {
         };
         self.body_mut().scroll_to_bottom(); // 回到贴底跟随
         // 手动 `!cmd` 与回合**共用同一个停止信号**（UI 上只有一个「停」）——所以要先把上一回合
-        // 可能留下的取消清掉（这一路径不经 `aturn`，没人替它 reset）。
+        // 可能留下的取消清掉（这一路径不经 `turn`，没人替它 reset）。
         self.cancel.reset();
         let cancel = self.cancel.clone();
         let cmd = cmd.to_string();
@@ -3201,7 +3205,7 @@ impl App {
             if let Ok(models) = guard.models().await {
                 let _ = tx.send(UiEvent::Models(models));
                 // 顺手取当前模型的思考档位（服务端 `effort.supported_levels`）
-                let _ = tx.send(UiEvent::ThinkingLevels(guard.thinking_levels()));
+                let _ = tx.send(UiEvent::ThinkingLevels(guard.reasoning_efforts()));
             }
         });
     }
@@ -3249,7 +3253,7 @@ impl App {
     /// 直接进输入框，见 `on_terminal_event` 的 `Event::Paste`。
     fn paste_clipboard(&mut self) {
         // 副本跟会话走：拿当前会话目录（锁被占就回落到全局池，不值得为粘贴阻塞）
-        let session_dir = self.session.try_lock().ok().map(|s| s.path.clone());
+        let session_dir = self.session.try_lock().ok().map(|s| s.session.path.clone());
         match clipboard::paste_image(&self.storage, session_dir.as_deref()) {
             // 路径插进输入框就够了，**不再多说一句**（“回车即 read 它”是给新手的教学，
             // 对常用户就是噪声）。
@@ -3874,10 +3878,10 @@ fn clock_now() -> String {
 /// ⚠ 别就地手写 `Snapshot { … }` 字面量：给结构体加字段时漏掉某一处就会**编不过**
 /// （2026-09-23 加 `reasoning_effort` 时正好踩到）。字段列表只住在这里。
 impl Snapshot {
-    fn capture(session: &Session) -> Self {
+    fn capture(agent: &Agent) -> Self {
         Self {
-            model: session.config.model.clone(),
-            reasoning_effort: session.config.reasoning_effort.clone(),
+            model: agent.config.model.clone(),
+            reasoning_effort: agent.config.reasoning_effort.clone(),
             // 用**会话的** cwd（`effective_cwd`：`config.cwd` > 进程 cwd），不是裸的
             // `std::env::current_dir()` —— 工具解析相对路径读的就是前者（`SessionView.cwd`），
             // 状态栏该跟它同源。
@@ -3886,10 +3890,10 @@ impl Snapshot {
             // 先 `chdir` 再 `set_cwd`。所以这不是在修一个可见 bug，而是把“谁决定 cwd”收成一处
             //（`config.rs` 里那句“别再各自 `current_dir()`”说的就是这种地方）；将来若 `/cd` 改成
             // 不碰进程 cwd（会话级 cwd），状态栏会自动跟上。
-            cwd: cwd_short(&session.effective_cwd()),
-            prompt_tokens: session.context_tokens(),
-            budget: session.config.context_budget(),
-            calls: session.usage.calls,
+            cwd: cwd_short(&agent.effective_cwd()),
+            prompt_tokens: agent.session.context_tokens(),
+            budget: agent.config.context_budget(),
+            calls: agent.session.usage.calls,
             busy: false,
         }
     }
@@ -4139,7 +4143,7 @@ mod tests {
     /// `/cd`：切 cwd + 数据目录跟着重解析 + 消息流一条 Notice。
     ///
     /// ⚠ **不往历史里插消息**（旧行为）：模型看到的是 system prompt 末尾那节「运行时状态」，
-    /// 由 `Session::aturn` 每轮现拼——往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了。
+    /// 由 `Agent::turn` 每轮现拼——往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了。
     /// 这里只钉「历史没被污染」；那节本身的重拼在 `session::tests` 里钉。
     #[test]
     fn cd_switches_working_dir_and_announces_it() {
@@ -4159,8 +4163,8 @@ mod tests {
         let mut app = test_app();
         // 提示词**不该**因为 `/cd` 重拼：先拍一份 system prompt 原文
         let prompt_before = {
-            let session = app.session.try_lock().unwrap();
-            session.context().messages()[0].content_text()
+            let agent = app.session.try_lock().unwrap();
+            agent.session.context().messages()[0].content_text()
         };
         app.input.set_text(&format!("/cd {}", target.display()));
         app.submit();
@@ -4172,25 +4176,22 @@ mod tests {
             "数据目录不跟着走：`/cd` 只切工作目录"
         );
         {
-            let session = app.session.try_lock().unwrap();
-            assert_ne!(
-                session.config.storage.root, shown,
-                "会话那份的数据根同样不动"
-            );
+            let agent = app.session.try_lock().unwrap();
+            assert_ne!(agent.config.storage.root, shown, "会话那份的数据根同样不动");
             assert_eq!(
-                session.context().messages().len(),
+                agent.session.context().messages().len(),
                 1,
                 "历史里不该多出消息（只剩 system prompt）"
             );
-            assert_eq!(session.context().messages()[0].role, "system");
+            assert_eq!(agent.session.context().messages()[0].role, "system");
             // cwd 换了，但**提示词一字未动**（“/cd 只换干活的地方”，要新的一套就重开）
             assert_eq!(
-                session.context().messages()[0].content_text(),
+                agent.session.context().messages()[0].content_text(),
                 prompt_before,
                 "`/cd` 不该重拼 system prompt"
             );
             assert_eq!(
-                session.config.cwd.as_deref(),
+                agent.config.cwd.as_deref(),
                 Some(target.as_path()),
                 "会话 cwd 该换过去（工具按它找文件）"
             );
@@ -4270,7 +4271,7 @@ mod tests {
     /// 建 App + 事件接收端（需要等后台任务（回合 / `!cmd`）回传事件时用）。
     ///
     /// ⚠ 现在**没有**会写配置文件的命令了（`/model` / `/thinking` 是会话级的，见
-    /// `Session::set_model`）。要验"命令没碰配置文件"的用例自己建
+    /// `Agent::model`）。要验"命令没碰配置文件"的用例自己建
     /// `Config { config_file: Some(临时路径), .. }`，见 `thinking_change_shows_up_in_the_status_bar`。
     fn app_with_rx() -> (App, UnboundedReceiver<UiEvent>) {
         let config = Config {
@@ -4284,7 +4285,7 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let (app, rx) = App::new(Session::staging(&config, llm, tools), None, None);
+        let (app, rx) = App::new(Agent::staging(&config, llm, tools), None, None);
         (app, rx)
     }
 
@@ -4298,7 +4299,7 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
-            Session::new(&config, Some(&dir.join("s")), llm, tools),
+            Agent::new(&config, Some(&dir.join("s")), llm, tools),
             None,
             None,
         );
@@ -4313,7 +4314,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let (app, _) = App::new(Session::new(&config, None, llm, tools), None, None);
+        let (app, _) = App::new(Agent::new(&config, None, llm, tools), None, None);
         app
     }
 
@@ -5068,8 +5069,8 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Session::staging(&config, llm, tools);
-        session.fork_delta(
+        let mut session = Agent::staging(&config, llm, tools);
+        session.inherit(
             &[
                 pie_core::llm::Message::user("上次的问题"),
                 pie_core::llm::Message::assistant("上次的回答"),
@@ -5099,8 +5100,8 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Session::staging(&config, llm, tools);
-        session.fork_delta(
+        let mut session = Agent::staging(&config, llm, tools);
+        session.inherit(
             &[
                 pie_core::llm::Message::user("第一句"),
                 pie_core::llm::Message::assistant("答"),
@@ -6648,7 +6649,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut app = App::new(Session::staging(&config, llm, tools), None, None).0;
+        let mut app = App::new(Agent::staging(&config, llm, tools), None, None).0;
 
         let before = app.render_to_string(90, 16);
         assert!(
@@ -6845,8 +6846,8 @@ mod tests {
     #[test]
     fn tool_lines_and_notices_are_compact_by_default() {
         let mut app = test_app();
-        // 300 行 ≈ 2700 字（**超过 500**）：展示层自己截，不依赖 Session 上游截断
-        // （`tool/completed` 事件的 text 现在是原样的，见 `Session::tool_call`）
+        // 300 行 ≈ 2700 字（**超过 500**）：展示层自己截，不依赖 Agent 上游截断
+        // （`tool/completed` 事件的 text 现在是原样的，见 `Agent::tool_call`）
         let long_body: String = (1..=300).map(|i| format!("line {i}\n")).collect();
         assert!(long_body.len() > 500);
         app.transcript.cells.push(Cell::Tool {
@@ -8130,7 +8131,7 @@ mod tests {
         let path = {
             let mut s = app.session.try_lock().unwrap();
             s.push_user("待归档");
-            s.path.join("session.jsonl")
+            s.session.path.join("session.jsonl")
         };
         let saved = dir.join("before.jsonl");
         std::fs::rename(&path, &saved).unwrap();
@@ -8192,11 +8193,15 @@ mod tests {
         {
             let guard = app.session.try_lock().expect("空闲");
             assert_eq!(
-                guard.context().compaction().windows.len(),
+                guard.session.context().compaction().windows.len(),
                 1,
                 "会话手上多了一个窗口块"
             );
-            assert_eq!(guard.context().messages().len(), 2, "system + 窗口摘要");
+            assert_eq!(
+                guard.session.context().messages().len(),
+                2,
+                "system + 窗口摘要"
+            );
         }
     }
 
@@ -8212,8 +8217,8 @@ mod tests {
         let mut app = durable_app();
         let snap = {
             let mut s = app.session.try_lock().expect("空闲");
-            s.usage.prompt_tokens = Some(100_000);
-            s.usage.calls = 1;
+            s.session.usage.prompt_tokens = Some(100_000);
+            s.session.usage.calls = 1;
             s.push_user("旧问题");
             Snapshot::capture(&s)
         };
@@ -8249,7 +8254,7 @@ mod tests {
             ..Default::default()
         };
         let (mut app, mut rx) = app_with_rx_for(config);
-        // 暂停在首次模型请求前，让输入路径与持有 Session 的工作线程真实并发。
+        // 暂停在首次模型请求前，让输入路径与持有 Agent 的工作线程真实并发。
         let (ready, wait) = std::sync::mpsc::channel();
         let (release, gate) = std::sync::mpsc::channel();
         let gate = std::sync::Mutex::new(gate);
@@ -8294,10 +8299,10 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c,Cell::User(t) if t=="先看这里"))
         );
-        assert_eq!(app.session.try_lock().unwrap().turn_count, 2);
+        assert_eq!(app.session.try_lock().unwrap().session.turn_count, 2);
         app.submit();
         pump_until_turn_done(&mut app, &mut rx).await;
-        assert_eq!(app.session.try_lock().unwrap().turn_count, 3);
+        assert_eq!(app.session.try_lock().unwrap().session.turn_count, 3);
         assert!(app.follow_up.pending().is_empty());
     }
 
@@ -8349,13 +8354,14 @@ mod tests {
         {
             let guard = app.session.try_lock().expect("回合已结束");
             let roles: Vec<&str> = guard
+                .session
                 .context()
                 .messages()
                 .iter()
                 .map(|m| m.role.as_str())
                 .collect();
             assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
-            assert_eq!(guard.turn_count, 1, "重试不是新的一问");
+            assert_eq!(guard.session.turn_count, 1, "重试不是新的一问");
         }
         assert_eq!(
             app.pending,
@@ -8374,7 +8380,7 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let mut session = Session::staging(
+        let mut session = Agent::staging(
             &config,
             llm,
             pie_core::tools::Registry::new(Default::default()),
@@ -8412,6 +8418,7 @@ mod tests {
         {
             let guard = app.session.try_lock().expect("回合已结束");
             let users = guard
+                .session
                 .context()
                 .messages()
                 .iter()
@@ -8498,7 +8505,12 @@ mod tests {
         assert!(!app.busy);
         let guard = app.session.try_lock().expect("没人握着锁");
         assert!(
-            !guard.context().messages().iter().any(|m| m.role == "user"),
+            !guard
+                .session
+                .context()
+                .messages()
+                .iter()
+                .any(|m| m.role == "user"),
             "!cmd 不进会话上下文"
         );
     }

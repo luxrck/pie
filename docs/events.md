@@ -2,7 +2,7 @@
 
 扩展通过 `session.on(filter, callback)` 订阅事件，通过 `ctx.submit(op)` 请求宿主执行操作。
 工具和事件处理器共享 [Ctx](../crates/core/src/ctx.rs)，其中 `ctx.session` 是当前会话的只读快照。
-调用方不需要持有可写会话，也不应从回调重新获取同一个 Session 的锁。
+调用方不需要持有可写会话，也不应从回调重新获取同一个 Agent 的锁。
 
 ## 执行上下文
 
@@ -10,8 +10,8 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 
 | 字段 | 内容 |
 | --- | --- |
-| `session` | `SessionView` 快照，含 ID、会话目录、工作目录、模型、思考档位、回合数和标题 |
-| `config` | 生效配置快照，工具通过 `ctx.config.storage` 使用存储配置。独立构造的上下文使用默认配置 |
+| `session` | `SessionView` 快照，含 ID、会话目录、工作目录、回合数和标题 |
+| `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort`。工具通过 `ctx.config.storage` 使用存储配置。独立构造的上下文使用默认配置 |
 | `state` | 同一会话共享的工具状态、扩展状态与宿主操作队列 |
 | `cancel` | 可选的取消信号 |
 | `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
@@ -22,7 +22,7 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 
 ## 回合与步骤
 
-一次 `Session::aturn` 调用由 [Turn::run](../crates/core/src/turn.rs) 驱动。[Session](../crates/core/src/session.rs) 实现内部的 `turn::Host` 接口，负责提交消息、工具结果和用量。一个会话同一时间仍只运行一个回合。
+[Agent::turn](../crates/core/src/agent.rs) 通过 [Turn::run](../crates/core/src/turn.rs) 驱动一轮执行。`Agent` 实现内部的 `turn::Host`，调用模型和工具，再由 [Session](../crates/core/src/session.rs) 同步更新日志、上下文和用量。一个会话同一时间只运行一个回合。
 
 - 用户输入通过 `input/submitted` 校验后才触发 `turn/started`。初始输入被拒绝时不会创建回合。
 - 每个模型步骤触发一次 `step/started`。模型要求调用工具时，整批工具结果提交后才触发 `step/completed`。恢复历史中尚未执行的工具批次会占用一次循环预算，但不增加模型步骤数。
@@ -47,7 +47,7 @@ let _status = session.on("turn/completed", |_, ctx| {
 })?;
 ```
 
-支持精确路径、单域通配 `tool/*` 和全部 `*`，注册时校验。`Session::on` 返回的凭据需要保留，
+支持精确路径、单域通配 `tool/*` 和全部 `*`，注册时校验。`Agent::on` 返回的凭据需要保留，
 drop 或 `close()` 退订。高层 `Pie::on` 在 SDK 内保留凭据，可显式 `close()`。
 回调在发事件的线程上同步运行。单次派发按注册顺序进行，后一个回调能看到前一个提交的有效改动。
 并行工具或后台任务可从不同线程发事件。宿主不会拿着监听器列表锁执行回调。

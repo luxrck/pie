@@ -53,7 +53,7 @@
 |---|---|---|
 | 1 | **纯 bin crate**：没有 `src/lib.rs`，`Cargo.toml` 只有 `[[bin]]`，`mod config;` 等全是私有 | 外部 crate 拿不到任何 API → 第一步必须提出库 |
 | 2 | `mod tui;` 与核心模块**在同一个 crate**，TUI 依赖（ratatui/crossterm/arboard…）是必选依赖 | 绑定会连带编译 TUI（慢、平台依赖）→ 需要 feature gate 或拆 crate |
-| 3 | **async-first**：`Session::aturn` / `LlmClient::complete` 都是 `async fn`，需要 tokio runtime | Python 侧要处理 runtime 与 GIL 的关系（见 §5.2） |
+| 3 | **async-first**：`Agent::turn` / `LlmClient::complete` 都是 `async fn`，需要 tokio runtime | Python 侧要处理 runtime 与 GIL 的关系（见 §5.2） |
 | 4 | 工具是**静态泛型**：`with_tool::<T>(name)` 单态化成函数指针 `fn(Value, ToolCtx) -> BoxFuture`，`Entry.name` 还是 `&'static str` | 运行期从 Python 注册工具没有通道 → 需要给 `Entry` 加一个动态变体（见 §5.5） |
 
 另外两个既成事实要利用好：
@@ -170,7 +170,7 @@ crates/pie-py     # cdylib：PyO3 绑定
   且 `pie/` 目前**还没进 git**（`git status` 显示 `?? pie/`）——大重构前先提交，否则不可回退。
 
 **建议：先 A，等 API 稳定、真要发 crates.io 时再做 B。** 两者对绑定代码的写法没有区别
-（都是 `pie::session::Session` 这种路径），所以先 A 不会白干。
+（都是 `pie::Agent` 这种路径），所以先 A 不会白干。
 
 ---
 
@@ -235,7 +235,7 @@ async with pie.Session.new(cfg, llm, tools) as s:
 ### 5.3 借用与重入：`#[pyclass]` 内用 `Mutex`，锁不上就报错
 
 - `Session`（Rust）的 `aturn` 要 `&mut self`，而回调期间 Python 可能回头调 `s.usage_report()`。
-- 用 `Mutex<session::Session>`（**不是 `RefCell`**：`RefCell` 不是 `Sync`，且回调可能来自另一线程）
+- 用 `Mutex<Agent>`（**不是 `RefCell`**：`RefCell` 不是 `Sync`，且回调可能来自另一线程）
   + `try_lock()` 失败 → 抛 `RuntimeError("session 正忙（回合进行中）")`。
 - 文档明写：**回调里不要碰同一个 Session**（其它 Session/纯函数随便用）。
 - free-threading（3.13t+）：`allow_threads` 在 no-GIL 构建下是 no-op，互斥只能靠 `Mutex` —— 上面的设计恰好兼容。
@@ -452,7 +452,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 `stop` / `tool_choice` / `logprobs` / `user_id`；两个 `*_penalty` 已 deprecated、不该发）。这次只补**两个
 最常用的**，且都做成**按次覆盖**（不进 Config、不写回文件——与 `max_steps` / `stream` 同一条口径）：
 
-- 核心：`LlmClient::complete` / `stream` 多两个尾参；`Session::aturn`、绑定的 `turn` /
+- 核心：`LlmClient::complete` / `stream` 多两个尾参；`Agent::turn`、绑定的 `turn` /
   `aturn` / `turn_future` / `run` / `arun` 跟着透传。
 - `reasoning_effort: Option<&str>`：`None` = 用客户端自身的（= 配置值）；`Some` = 覆盖，且与配置值
   **过同一套归一**（空串 / `none` = 关闭思考 → 改发 `thinking: {type: disabled}`）。
@@ -586,5 +586,5 @@ answer = await task
 
 | Python | Rust | 说明 |
 | --- | --- | --- |
-| `Session.stop()` | `Session::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
-| `Session.set_tools(reg)` | `Session::tools(reg)` | 旧名，保留兼容 |
+| `Session.stop()` | `Agent::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
+| `Session.set_tools(reg)` | `Agent::tools(reg)` | 旧名，保留兼容 |

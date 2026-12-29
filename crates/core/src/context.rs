@@ -37,7 +37,7 @@ use crate::llm::{Compaction, Content, Message, ToolCall};
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
 pub const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 
-/// 这条消息是「请求失败」的收尾消息（`Session::push_error_turn` 写的）吗？
+/// 这条消息是「请求失败」的收尾消息（`Agent::push_error_turn` 写的）吗？
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
@@ -705,7 +705,7 @@ fn render_window(header: String, body: &str) -> String {
 /// 写进会话目录的 `windows/` 成一块窗口块，并按「system + 各窗口摘要」重开窗口。
 /// 返回（新块路径, 流水事件）；没有可归档的内容 → `Ok(None)`；落盘失败 → `Err`（调用方**不动窗口**）。
 ///
-/// ⚠ **只有用户手动触发**（`Session::clear_window` ← `/clear`）：换窗口会让当前轮的工作记忆
+/// ⚠ **只有用户手动触发**（`Agent::clear` ← `/clear`）：换窗口会让当前轮的工作记忆
 /// （刚读的文件、跑的命令）只剩摘要，自动做会让模型莫名「失忆」—— 所以自动压缩只做
 /// 工具级（level 1）/ 轮次级（level 2），这一级留给用户。
 ///
@@ -1657,7 +1657,7 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("spill");
         let full = raw(&long_body(200), "bash");
-        // 这正是 `aturn` 回填工具结果时做的事：标工具级元数据，顺手产一条事件
+        // 这正是 `Agent::turn` 回填工具结果时做的事：标工具级元数据，顺手产一条事件
         let mut msg = Message::tool_result("c1", "bash", "line 1\n...\nline 200\n");
         msg.compaction = Some(Compaction::tool(&full));
         assert_eq!(

@@ -97,8 +97,8 @@ impl bindings::pie::ext::host::Host for StoreData {
             id: self.ctx.session.id.clone(),
             path: self.ctx.session.path.display().to_string(),
             cwd: self.ctx.session.cwd.display().to_string(),
-            model: self.ctx.session.model.clone(),
-            effort: self.ctx.session.effort.clone(),
+            model: self.ctx.config.model.clone(),
+            effort: self.ctx.config.reasoning_effort.clone(),
             turn_count: self.ctx.session.turn_count as u64,
             title: self.ctx.session.title.clone(),
         }
@@ -111,7 +111,6 @@ impl bindings::pie::ext::host::Host for StoreData {
     fn state(&mut self) -> String {
         self.ctx
             .state
-            .tool_states()
             .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
@@ -267,7 +266,6 @@ impl bindings_ext::pie::ext::host::Host for StoreData {
     fn state(&mut self) -> String {
         self.ctx
             .state
-            .tool_states()
             .get(&self.ctx.call.name)
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string())
@@ -618,7 +616,7 @@ fn component(path: &Path) -> Result<Component, String> {
 /// 调一次 guest 的 `run`，把回执变成 [`ToolOutput`]。
 ///
 /// `state` 与 `attachments` 走**头区**（`state` / `attachments` 是宿主消费的键）：这样
-/// `Session::settle_output` / `meta["state"]` 那套一行都不用改，bin tool 与 wasm 工具同一条投递路。
+/// `Files::settle_output` / `meta["state"]` 那套一行都不用改，bin tool 与 wasm 工具同一条投递路。
 async fn invoke(
     path: &Path,
     ctx: &Ctx,
@@ -1084,11 +1082,7 @@ impl WasmTool {
             let path = path.clone();
             Box::pin(async move {
                 // `state` 从会话槽里取「本工具上一次交回的那份」；没有就是 `{}`。
-                let state = ctx
-                    .state
-                    .tool_states()
-                    .get(&ctx.call.name)
-                    .unwrap_or_else(|| json!({}));
+                let state = ctx.state.get(&ctx.call.name).unwrap_or_else(|| json!({}));
                 // 超时：`args.timeout_seconds`（模型给的 / 配置注入的默认值）> 自报的 > 缺省。
                 // `timeout_seconds` 是宿主的参数 → 算完就摘掉，guest 看不到。
                 let mut args = args;
@@ -1307,19 +1301,22 @@ mod tests {
             .install(Registry::empty(Default::default()).with_tool::<crate::tools::Read>("read"))
             .expect("装不进注册表（重名？）");
 
-        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Session::aturn`），测试里手动接一份。
+        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Agent::turn`），测试里手动接一份。
         let ctx = Ctx {
             call: crate::ctx::CallInfo {
                 name: tool.name.clone(),
                 ..Default::default()
             },
             tools: Some(std::sync::Arc::new(ToolInvoker::new(registry.clone()))),
+            config: std::sync::Arc::new(crate::config::Config {
+                model: "smoke-model".into(),
+                reasoning_effort: "low".into(),
+                ..Default::default()
+            }),
             session: SessionView {
                 id: "s-smoke".to_string(),
                 path: "/tmp/pie-smoke".into(),
                 cwd: "/tmp".into(),
-                model: "smoke-model".to_string(),
-                effort: "low".to_string(),
                 turn_count: 3,
                 title: "t".to_string(),
             },
@@ -1415,10 +1412,15 @@ mod tests {
         let view = SessionView {
             id: "s-ext".to_string(),
             cwd: "/tmp".into(),
-            model: "ext-model".to_string(),
             ..SessionView::default()
         };
-        let ctx = Ctx::default().with_session(view.clone()).named("wasmext");
+        let ctx = Ctx::default()
+            .with_config(crate::config::Config {
+                model: "ext-model".into(),
+                ..Default::default()
+            })
+            .with_session(view.clone())
+            .named("wasmext");
         let loaded = crate::wasm::LoadedExtension::load(std::path::Path::new(&ext), ctx.clone())
             .expect("扩展装不起来");
 
@@ -1584,7 +1586,7 @@ mod tests {
             .install(Registry::empty(Default::default()).with_tool::<crate::tools::Bash>("bash"))
             .expect("装不进注册表");
 
-        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Session::aturn`），测试里手动接一份。
+        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Agent::turn`），测试里手动接一份。
         let ctx = || Ctx {
             call: crate::ctx::CallInfo {
                 name: tool.name.clone(),

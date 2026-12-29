@@ -260,14 +260,11 @@ fn run(
     response_format: Option<&str>,
 ) -> PyResult<String> {
     let (core_config, client, registry) = resolve_runtime(py, config, llm, tools)?;
-    let session = crate::session::PySession::wrap(pie::session::Session::staging(
-        &core_config,
-        client,
-        registry,
-    ));
+    let session =
+        crate::session::PySession::wrap(pie::Agent::staging(&core_config, client, registry));
     session.turn_in(
         py,
-        crate::session::TurnIn::Text(task),
+        task.into(),
         None,
         max_steps,
         stream,
@@ -303,7 +300,7 @@ fn arun(
     // `response_format` 在持 GIL 这层解析（PyErr 不能穿过回合块）；`reasoning_effort` 是
     // `String`（按值带进 async 块——`Option<&str>` 借自 py 数据，进不了 `'static` future）
     let response_format = crate::parse_response_format(response_format.as_deref())?;
-    let mut session = pie::session::Session::staging(&core_config, client, registry);
+    let mut session = pie::Agent::staging(&core_config, client, registry);
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {
             model: None,
@@ -315,7 +312,7 @@ fn arun(
         };
         // 没有事件出口（`run` 本来就不订阅）→ 不注册监听者就行，总线自己会丢弃
         let result = session
-            .aturn(&task, max_steps, parallel_tools, request_options)
+            .turn(task, max_steps, parallel_tools, request_options)
             .await;
         result.map_err(|e| Python::attach(|py| llm_error(py, e)))
     })

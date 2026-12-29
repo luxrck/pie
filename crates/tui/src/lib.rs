@@ -35,11 +35,11 @@ pub mod tabs;
 pub mod theme;
 pub(crate) mod trace;
 
-use pie_core::session::Session;
+use pie_core::Agent;
 
 /// 跑 TUI（`pie` 在 TTY 下不带任务时走这里）。
 ///
-/// `max_steps` / `stream` 是 CLI 传下来的**按次**执行旋钮，原样转给每次 `Session::aturn`
+/// `max_steps` / `stream` 是 CLI 传下来的**按次**执行旋钮，原样转给每次 `Agent::aturn`
 /// （见它的文档）；`None` = 默认（不限步数 / 流式）。
 ///
 /// 终端初始化/恢复走 `init_terminal` / `restore_terminal`（一般平台 = ratatui 的
@@ -50,7 +50,7 @@ use pie_core::session::Session;
 /// ⚠ bracketed paste 不能省：不开的话终端不会用 `\x1b[200~` 包住粘贴内容，多行粘贴会被拆成
 /// 一个个按键（换行 = 回车）→ 粘一段多行文本会在第一行就发出去。
 pub async fn run(
-    session: Session,
+    session: Agent,
     max_steps: Option<usize>,
     stream: Option<bool>,
 ) -> std::io::Result<()> {

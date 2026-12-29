@@ -32,12 +32,7 @@ pub enum ChunkEvent {
 
 // ---------------------------------------------------------------- 压缩（记账，随会话落盘）
 
-/// 一次压缩的记录（`Session.compaction_events` 的一条，随会话落盘）。
-///
-/// 类型由 variant 决定，落盘写成 `kind` 标签（`#[serde(tag = "kind")]`）——不再另存冗余的
-/// 一次压缩的记账（level 1/2/3）：落成 [`crate::entry::Compaction`] 的 `tool` / `folded` /
-/// `tokens_before` / `path` 字段，不再有独立 entry。`hash` 由路径现算（文件名里的内容寻址 hash），
-/// `summary` / `ts` 已去掉（旧日志里的这些键被 serde 忽略）。
+/// 上下文的一次压缩。Session 回放日志时从相应的工具或压缩条目恢复。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CompactEvent {
