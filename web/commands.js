@@ -79,7 +79,7 @@ const commands = (() => {
       s = current,
       field = input(),
       end = field.selectionStart;
-    if (connecting || e?.isComposing || end !== field.selectionEnd) return;
+    if (connecting || field.readOnly || e?.isComposing || end !== field.selectionEnd) return;
     const text = field.value.slice(0, end),
       match = text.match(/(?:^|\s)@([^\s@]*)$/);
     let start = 0,

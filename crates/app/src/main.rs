@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod dictation;
+
 use clap::Parser;
 use serde_json::{Value, json};
 use std::{
@@ -117,13 +120,29 @@ async fn choose_directory(app: tauri::AppHandle, cwd: PathBuf) -> Result<Option<
 
 fn main() {
     let args = Args::parse();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(args)
         .plugin(tauri_plugin_dialog::init())
-        .manage(Server::default())
-        .invoke_handler(tauri::generate_handler![connect, send, choose_directory])
+        .manage(Server::default());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .invoke_handler(tauri::generate_handler![
+            connect,
+            send,
+            choose_directory,
+            dictation::dictation_start,
+            dictation::dictation_stop
+        ])
+        .on_page_load(|webview, _| {
+            let _ = webview.run_on_main_thread(dictation::reset);
+        });
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![connect, send, choose_directory]);
+    builder
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
+                #[cfg(target_os = "macos")]
+                dictation::reset();
                 window.state::<Server>().0.lock().unwrap().take();
             }
         })

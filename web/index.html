@@ -84,15 +84,18 @@
         <form id="composer">
           <input id="picker" type="file" multiple hidden />
           <div id="files"></div>
-          <textarea
-            id="input"
-            aria-controls="completions"
-            aria-autocomplete="list"
-            placeholder="给 Pie 发消息"
-            rows="1"
-            aria-label="发送消息"
-            required
-          ></textarea>
+          <div class="draft">
+            <textarea
+              id="input"
+              aria-controls="completions"
+              aria-autocomplete="list"
+              placeholder="给 Pie 发消息"
+              rows="1"
+              aria-label="发送消息"
+              required
+            ></textarea>
+            <div id="voice-mirror" aria-hidden="true" hidden><span></span><i id="voice-caret"></i><span></span></div>
+          </div>
           <div class="controls">
             <button
               type="button"
@@ -114,6 +117,11 @@
             <button type="button" id="model" aria-label="模型与思考强度" aria-haspopup="dialog">
               <span>默认模型</span><small id="thinking"></small>
             </button>
+            <span id="voice-status" role="status" hidden></span>
+            <button type="button" id="voice-cancel" class="icon" data-icon="close"
+              aria-label="取消听写" title="取消听写 (Esc)" hidden></button>
+            <button type="button" id="voice" class="icon" data-icon="mic"
+              aria-label="语音输入" hidden></button>
             <button id="send" aria-label="发送" disabled>
               <i data-icon="send"></i><i data-icon="stop"></i>
             </button>

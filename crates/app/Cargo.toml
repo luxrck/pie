@@ -13,3 +13,6 @@ clap.workspace = true
 tauri = { version = "2", features = [] }
 serde_json.workspace = true
 tauri-plugin-dialog = "2"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

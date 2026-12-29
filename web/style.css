@@ -333,7 +333,7 @@ nav {
 }
 .group {
   margin: 11px 5px 3px 10px;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--weak);
   font-weight: 600;
   height: 23px;
@@ -402,13 +402,25 @@ nav {
     pointer-events: auto;
   }
 }
-.session.busy button:first-child:before {
+.session:is(.busy, .unread) button:first-child::after {
   content: '';
-  width: 6px;
-  height: 6px;
-  background: var(--accent);
-  border-radius: 50%;
   flex: none;
+  margin-left: auto;
+  border-radius: 50%;
+}
+.session.busy button:first-child::after {
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--sub);
+  border-top-color: var(--divider);
+  animation: turn .9s linear infinite;
+}
+.session.unread button:first-child::after {
+  width: 7px;
+  height: 7px;
+  margin-right: 2.5px;
+  background: var(--accent);
 }
 aside footer {
   gap: 3px;
@@ -757,14 +769,23 @@ dialog pre {
   padding: 15px 8px 8px 17px;
   background: var(--canvas);
 }
-#input {
+.draft {
+  position: relative;
+  margin-bottom: 15px;
+  font-size: 15px;
+}
+#input,
+#voice-mirror {
   display: block;
   width: 100%;
-  font-size: 15px;
+  padding-left: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+#input {
   min-height: 26px;
   max-height: 30dvh;
-  margin-bottom: 15px;
-  padding-left: 2px;
+  margin: 0;
   caret-color: var(--accent);
   resize: none;
   outline: 0;
@@ -1276,7 +1297,7 @@ body.resizing {
   #composer {
     padding: 12px 8px 8px 13px;
   }
-  #input {
+  .draft {
     font-size: 16px;
   }
   .user {
@@ -1608,4 +1629,67 @@ body:has(#completions:not([hidden])) #toast {
 }
 #trace:not([hidden]) + #dock #activity {
   display: none;
+}
+
+/* Dictation shares the send button's position while the draft is read-only. */
+#voice-mirror {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  color: transparent;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#voice-caret {
+  position: absolute;
+  margin: .16em 0 0 -1px;
+  width: 2px;
+  height: 1.18em;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: voice-blink 1s steps(1) infinite;
+}
+@keyframes voice-blink {
+  50% { opacity: 0; }
+}
+#voice {
+  color: var(--ink);
+  border-radius: 50%;
+}
+.controls #voice svg {
+  width: 18px;
+  height: 18px;
+}
+#voice-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.dictating :is(#send, #model, #context) {
+  display: none;
+}
+.dictating #voice {
+  width: 28px;
+  height: 28px;
+  margin-left: 4px;
+  color: white;
+  background: #2d67cb;
+}
+.dictating #voice:enabled:hover {
+  opacity: .8;
+}
+.dictating #voice .spinner {
+  animation: turn .9s linear infinite;
+}
+.dictating:has(#voice:enabled) #voice-status::before {
+  content: '';
+  display: inline-block;
+  margin-right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f14336;
+  vertical-align: 1px;
 }

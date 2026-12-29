@@ -38,6 +38,7 @@ test('only the Windows desktop combines navigation and window controls', async (
     const caption = page.locator('#window-controls');
     assert.equal(await caption.count(), platform === 'Win32' ? 1 : 0);
     assert.equal(await page.locator('body.mac').count(), platform === 'MacIntel' ? 1 : 0);
+    assert.equal(await page.locator('#voice').isVisible(), platform === 'MacIntel');
     if (platform !== 'Win32') continue;
     assert.equal(await page.locator('header[data-tauri-drag-region]').count(), 2);
     await page.locator('#title').evaluate((el) => (el.textContent = '长标题'.repeat(100)));
@@ -60,6 +61,76 @@ test('only the Windows desktop combines navigation and window controls', async (
     await caption.getByRole('button', { name: '关闭窗口' }).click();
     assert.deepEqual(await page.evaluate(() => window.calls), ['minimize', 'maximize', 'close']);
   }
+});
+
+test('Mac dictation revises only the selection, never sends or overwrites another draft', async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 760, height: 500 } });
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel' });
+    window.recordings = [];
+    window.stops = [];
+    window.__TAURI__ = { core: {
+      Channel: class {},
+      invoke(method, params) {
+        if (method === 'connect') return new Promise(() => {});
+        if (method === 'dictation_start') recordings.push(params.events);
+        else if (method === 'dictation_stop') stops.push(params.cancel);
+        else throw Error('unexpected RPC ' + method);
+        return Promise.resolve();
+      },
+    } };
+  });
+  await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
+  await page.evaluate(() => { connecting = false; controls(); });
+  const field = page.locator('#input');
+  const mic = page.locator('#voice');
+  const emit = (state, text = '', index = -1) => page.evaluate(
+    ([state, text, index]) => recordings.at(index).onmessage({ state, text }), [state, text, index]);
+  await field.fill('保留旧文字。');
+  await field.evaluate(el => el.setSelectionRange(2, 5));
+  await mic.click();
+  await emit('listening');
+  const caret = page.locator('#voice-caret');
+  await emit('partial', '新');
+  const start = await caret.boundingBox();
+  assert.equal(await caret.evaluate(el => getComputedStyle(el).animationName), 'voice-blink');
+  await emit('partial', '新内容');
+  assert.ok((await caret.boundingBox()).x > start.x);
+  assert.equal(await caret.evaluate(el => el.previousElementSibling.textContent), '保留新内容');
+  assert.equal(await field.inputValue(), '保留新内容。');
+  assert.ok(await page.locator('#send').isDisabled());
+  await mic.click();
+  await emit('final', '新的内容');
+  assert.ok(await caret.isHidden());
+  assert.equal(await field.inputValue(), '保留新的内容。');
+  assert.ok(await field.isEditable());
+  await mic.click();
+  await emit('listening');
+  await emit('partial', '撤销这段'.repeat(100));
+  const rect = await field.boundingBox(), tip = await caret.boundingBox();
+  assert.ok(await field.evaluate(el => el.scrollTop > 0));
+  assert.ok(tip.y >= rect.y && tip.y + tip.height <= rect.y + rect.height);
+  await page.keyboard.press('Escape');
+  assert.ok(await caret.isHidden());
+  await emit('final', '不该插入');
+  assert.equal(await field.inputValue(), '保留新的内容。');
+  await mic.click();
+  await emit('error', '没有麦克风权限');
+  assert.equal(await page.locator('#toast').textContent(), '没有麦克风权限');
+  assert.ok(await field.isEditable());
+  await mic.click();
+  await emit('listening');
+  await emit('partial', '草稿');
+  await page.evaluate(() => { saveConversation(); $('input').value = '另一个会话'; });
+  await emit('final', '旧会话结果');
+  assert.equal(await field.inputValue(), '另一个会话');
+  assert.deepEqual(await page.evaluate(() => stops), [false, true, true]);
+  assert.deepEqual(errors, []);
 });
 
 test(
@@ -167,6 +238,9 @@ test(
     await page.fill('#input', 'hello');
     await page.press('#input', 'Enter');
     await page.click('#live summary');
+    const busyButton = page.locator('.session.selected.busy button:first-child');
+    assert.equal(await busyButton.evaluate(el => getComputedStyle(el, '::after').animationName), 'turn');
+    assert.equal(await busyButton.evaluate(el => getComputedStyle(el, '::before').content), 'none');
     const pre = await page.locator('#live pre').elementHandle();
     await pre.evaluate((node) => {
       node.scrollTop = 100;
@@ -186,6 +260,7 @@ test(
     );
 
     await page.waitForSelector('#retry');
+    assert.equal(await page.locator('.session.unread').count(), 0);
     assert.equal(await arc.getAttribute('stroke-dashoffset'), '75');
     assert.match(await page.getAttribute('#context', 'title'), /25.0%/);
     assert.equal(await arc.evaluate((el) => getComputedStyle(el).stroke), 'rgb(52, 199, 89)');
@@ -617,5 +692,24 @@ test(
     await page.locator('.session[data-id="' + id + '"] button').first().click();
     await page.waitForFunction((parent) => current.session_id === parent, id);
     assert.deepEqual(await page.locator('#feed .user').allTextContents(), original);
+
+    // Complete a real stream while another conversation is selected.
+    await page.fill('#input', 'reply while I am away');
+    await page.press('#input', 'Enter');
+    await page.waitForSelector('#live article');
+    await page.locator('.session:not(.selected) button:first-child').first().click();
+    await page.waitForFunction(parent => current.session_id !== parent, id);
+    const row = '.session[data-id="' + id + '"]';
+    await page.waitForSelector(row + '.busy');
+    assert.equal(await page.locator('.session.unread').count(), 0);
+    delta({ content: ' finished elsewhere' }, 'stop');
+    stream.end('data: [DONE]\n\n');
+    await page.waitForSelector(row + '.unread:not(.busy)');
+    await page.evaluate(() => list());
+    await page.locator(row + '.unread button:first-child').click();
+    await page.waitForSelector(row + '.selected');
+    await page.waitForSelector('#feed article:has-text("finished elsewhere")');
+    await page.evaluate(() => list());
+    assert.equal(await page.locator('.session.unread').count(), 0);
   },
 );

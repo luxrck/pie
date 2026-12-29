@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.pie.desktop</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Pie 在你开启语音输入时使用麦克风，将语音转成消息草稿。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Pie 使用 Mac 本机语音识别生成可编辑的文字，不会自动发送。</string>
+</dict>
+</plist>

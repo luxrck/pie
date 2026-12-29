@@ -55,6 +55,7 @@ const paths = {
   retry: 'M5 9A8 8 0 1 1 5 16M5 3V9H11',
   terminal: 'M4 5L11 12L4 19M12 19H21',
   plus: 'M12 4V20M4 12H20',
+  mic: 'M8 6a4 4 0 0 1 8 0v5a4 4 0 0 1-8 0ZM4.5 11a7.5 7.5 0 0 0 15 0M12 18.5V22',
   send: 'M12 20V4M5 11L12 4L19 11',
   // 新建会话：Lucide `message-circle-plus`（ISC）—— 带加号的对话气泡
   newchat:
@@ -109,6 +110,7 @@ systemDark.onchange = applyTheme;
 applyTheme();
 if (desktop && navigator.platform.startsWith('Mac')) {
   document.body.classList.add('mac');
+  $('voice').hidden = false;
   for (const header of document.querySelectorAll('header, aside'))
     header.setAttribute('data-tauri-drag-region', '');
 } else if (desktop && navigator.platform.startsWith('Win')) {
@@ -181,6 +183,7 @@ function rpc(method, params = {}) {
   });
 }
 function disconnect() {
+  cancelVoice(true);
   connecting = true;
   connection = '连接已断开';
   document.body.classList.remove('online');
@@ -188,6 +191,7 @@ function disconnect() {
   pending.clear();
   questions.clear();
   showQuestion();
+  sidebar();
   controls();
   warn('服务已断开，请重新打开 Pie');
 }
@@ -281,6 +285,7 @@ function receive(msg) {
       }
       break;
     case 'turn/started':
+      s.unread = false;
       s.status = 'running';
       s.turn_id = p.turn_id;
       setInfo(s, '正在思考…');
@@ -346,6 +351,9 @@ function receive(msg) {
       setInfo(s, '');
       break;
     case 'turn/completed':
+      // Only a successful background turn creates an unread reply. A history
+      // refresh or a tool's intermediate message must never recreate the dot.
+      s.unread = p.status === 'completed' && s !== current;
       s.pendingInput = null;
       if (p.status !== 'completed') for (const item of s.outbox || []) item.mode = 'queue';
       s.status = 'idle';
@@ -411,7 +419,7 @@ function receive(msg) {
     if (msg.method === 'message/delta' || msg.method === 'reasoning/delta') updateDraft();
     else schedule();
   }
-  if (msg.method.startsWith('turn/')) sidebar();
+  if (msg.method.startsWith('turn/') || msg.method === 'session/closed') sidebar();
 }
 // showModal() normally selects the first control (often the close button).
 // Keep focus inside the dialog, with no action selected until keyboard navigation.
@@ -549,7 +557,12 @@ function sidebar(animate = false) {
       row.classList.add('selected');
       b.setAttribute('aria-current', 'true');
     }
-    row.classList.toggle('busy', s?.status === 'running');
+    const running = !connecting && !!s?.turn_id;
+    const unread = !running && s?.unread && s !== current;
+    row.classList.toggle('busy', running);
+    row.classList.toggle('unread', !!unread);
+    if (running || unread)
+      b.setAttribute('aria-label', title + (running ? '，正在回复' : '，有新回复'));
     const fork = forkButton(id);
     const del = iconButton('trash', '删除', () => removeSession(entry));
     del.disabled = busy;
@@ -579,14 +592,17 @@ function sidebar(animate = false) {
 async function sync(s) {
   const state = await rpc('session/state', { session_id: s.session_id, include_history: true });
   if (state.seq >= s.seq) {
+    const turnChanged = s.turn_id !== state.turn_id;
     state.calls = Object.assign(Object.create(null), state.calls);
     Object.assign(s, state);
+    if (turnChanged) sidebar();
   }
   if (s === current) schedule();
 }
 // 主会话保持订阅，切换子任务只替换正在显示的对话。
 const conversationKey = () => commands.agentPath() || current?.session_id;
 function saveConversation() {
+  cancelVoice(true);
   if (frame) cancelAnimationFrame(frame);
   frame = null;
   endRename();
@@ -632,6 +648,7 @@ function select(s) {
   commands.reset();
   if ($('panel').open) $('panel').close();
   current = s;
+  if (s) s.unread = false;
   if (compact.matches) fold(true);
   sidebar();
   showConversation(s);
@@ -1562,8 +1579,9 @@ function controls() {
   $('send').setAttribute('aria-label', running ? '停止' : '发送');
 
   $('input').required = !!path || (!busy && !staged().length);
+  $('voice').disabled = voice ? voice.state !== 'listening' : connecting || !!(s?.sending || s?.pendingInput);
   $('send').disabled =
-    connecting ||
+    !!voice || connecting ||
     (!path && (s?.sending || s?.pendingInput)) ||
     (!running && !staged().length && !$('input').value.trim());
   for (const key of ['cwd', 'model'])
@@ -2172,12 +2190,138 @@ let composedAt = 0;
 document.addEventListener('compositionstart', () => (composedAt = Infinity));
 document.addEventListener('compositionend', () => (composedAt = Date.now()));
 const imeBusy = (e) => e.isComposing || e.keyCode === 229 || Date.now() - composedAt < 50;
+// Dictation only edits the draft. Recognition replaces the same selection
+// on each update, since the system revises words as it hears more audio.
+let voice;
+// Read-only textareas hide the native caret. Keep the indicator outside the
+// draft, including the suffix in its layout so mid-draft words wrap correctly.
+const voiceMirror = $('voice-mirror');
+function alignVoiceCaret() {
+  if (voiceMirror.hidden) return;
+  const field = $('input');
+  voiceMirror.style.width = field.clientWidth + 'px';
+  const caret = $('voice-caret');
+  const top = caret.offsetTop;
+  const bottom = top + caret.offsetHeight;
+  if (top < field.scrollTop) field.scrollTop = top;
+  else if (bottom > field.scrollTop + field.clientHeight)
+    field.scrollTop = bottom - field.clientHeight + 3;
+  voiceMirror.scrollTop = field.scrollTop;
+}
+$('input').addEventListener('scroll', () => {
+  if (!voiceMirror.hidden) voiceMirror.scrollTop = $('input').scrollTop;
+});
+new ResizeObserver(alignVoiceCaret).observe($('input'));
+
+function voiceControls() {
+  const state = voice?.state;
+  const waiting = state === 'starting' || state === 'finishing';
+  const mic = $('voice');
+  mic.replaceChildren(icon(waiting ? 'spinner' : voice ? 'check' : 'mic'));
+  mic.title = voice ? '完成听写' : '语音输入';
+  mic.setAttribute('aria-label', mic.title);
+  $('voice-status').hidden = $('voice-cancel').hidden = !voice;
+  $('voice-status').textContent = !voice ? '' : state === 'starting' ? '准备听写…'
+    : state === 'finishing' ? '正在转写…' : '正在听写';
+  $('composer').classList.toggle('dictating', !!voice);
+  $('input').readOnly = !!voice;
+  resizeInput();
+  controls();
+}
+
+function endVoice(v, restore = false, focus = true) {
+  if (v !== voice) return;
+  voice = null;
+  voiceMirror.hidden = true;
+  voiceMirror.firstElementChild.textContent = voiceMirror.lastElementChild.textContent = '';
+  const field = $('input');
+  if (restore) {
+    field.value = v.original;
+    field.setSelectionRange(v.start, v.end);
+  }
+  voiceControls();
+  if (focus && !document.querySelector('dialog[open]')) field.focus();
+}
+
+function cancelVoice(keepDraft = false) {
+  if (!voice) return;
+  const v = voice;
+  endVoice(v, !keepDraft, !keepDraft);
+  desktop.invoke('dictation_stop', { id: v.id, cancel: true }).catch(warn);
+}
+
+function finishVoice() {
+  const v = voice;
+  if (v?.state !== 'listening') return;
+  v.state = 'finishing';
+  voiceControls();
+  desktop.invoke('dictation_stop', { id: v.id, cancel: false }).catch((error) => {
+    if (v === voice) {
+      cancelVoice(true);
+      warn(error);
+    }
+  });
+}
+
+$('voice-cancel').onclick = () => cancelVoice();
+$('voice').onclick = () => {
+  if (voice) return finishVoice();
+  const field = $('input');
+  const v = {
+    id: ++serial, state: 'starting', original: field.value,
+    start: field.selectionStart, end: field.selectionEnd,
+  };
+  voice = v;
+  commands.hide();
+  voiceControls();
+  const events = new desktop.Channel();
+  events.onmessage = ({ state, text }) => {
+    if (voice !== v) return;
+    if (state === 'error') {
+      endVoice(v, true);
+      warn(text);
+    } else if (state === 'listening' || state === 'finishing') {
+      v.state = state;
+      voiceControls();
+    } else if (state === 'partial' || state === 'final') {
+      if (text) {
+        const before = v.original.slice(0, v.start) + text;
+        const after = v.original.slice(v.end);
+        field.value = before + after;
+        field.setSelectionRange(before.length, before.length);
+        resizeInput();
+        voiceMirror.firstElementChild.textContent = before;
+        voiceMirror.lastElementChild.textContent = after;
+        voiceMirror.hidden = false;
+        alignVoiceCaret();
+      }
+      if (state === 'final') {
+        endVoice(v);
+        if (!text) warn('没有听清，请再试一次');
+      }
+    }
+  };
+  desktop.invoke('dictation_start', { id: v.id, events }).catch((error) => {
+    if (voice === v) {
+      endVoice(v, true);
+      warn(error);
+    }
+  });
+};
+window.addEventListener('pagehide', () => cancelVoice(true));
+
 $('composer').onsubmit = (e) => {
   e.preventDefault();
+  if (voice) return;
   if (commands.isCommand() || commands.inAgent()) action(commands.run)();
   else action(submit)();
 };
 $('input').onkeydown = (e) => {
+  if (voice && e.key === 'Enter') {
+    e.preventDefault();
+    if (!imeBusy(e)) finishVoice();
+    return;
+  }
   if (imeBusy(e) || commands.key(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -2208,6 +2352,10 @@ document.onkeydown = (e) => {
     return;
   }
   if (imeBusy(e) || document.querySelector('dialog[open]')) return;
+  if (e.key === 'Escape' && voice) {
+    e.preventDefault();
+    return cancelVoice();
+  }
   if (e.key === 'Escape' && commands.back()) return;
   if (e.key === 'Escape' && compact.matches && !document.body.classList.contains('fold'))
     return fold(true);
@@ -2219,6 +2367,7 @@ document.onkeydown = (e) => {
 };
 for (const b of document.querySelectorAll('.suggestions button')) {
   b.onclick = () => {
+    if (voice) return;
     $('input').value = b.textContent;
     $('input').oninput();
     $('input').focus();

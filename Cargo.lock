@@ -3774,6 +3774,7 @@ dependencies = [
 name = "pie-app"
 version = "2.0.0"
 dependencies = [
+ "cc",
  "clap",
  "serde_json",
  "tauri",
