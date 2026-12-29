@@ -83,15 +83,19 @@ def _image_fingerprint(png):
     return hash(tuple(parts)) if parts else hash(png)
 
 
-def _observation(w, snapshot, image, started, query="", limit=150):
+def _observation(w, snapshot, image, started, query="", limit=150, *, surface=None, image_hash=None):
     window = snapshot["window"]
     if (window["id"] != w.id or window["pid"] != w.pid or window["app"] != w.app
             or window.get("process_start") != w.process_start):
         raise RuntimeError("目标窗口已失效")
-    if image:
+    if image and surface is None:
         image = _native.mask_protected(snapshot, image)
+        image_hash = _image_fingerprint(image["png"])
     nodes = snapshot["nodes"]
-    rows, truncated = _table(snapshot, image, query, limit)
+    # A desktop image has already been masked across all windows. Its rows
+    # use the display or the private crop as their coordinate system.
+    table = snapshot if surface is None else dict(snapshot, window=surface)
+    rows, truncated = _table(table, image, query, limit)
     busy = any(n["role"].casefold() in ("axprogressindicator", "progressbar", "axbusyindicator")
                for n in nodes)
     sheet = bool(nodes and nodes[0]["role"] == "AXSheet")
@@ -109,7 +113,7 @@ def _observation(w, snapshot, image, started, query="", limit=150):
         focus = ((w.id, w.process_start, root.get("subrole"), root.get("bounds")),)
     parents = {n["id"]: n.get("parent") for n in nodes}
     editor = bool(nodes and nodes[0]["role"] == "AXTextField" and nodes[0].get("depth") == 0)
-    fingerprint = (window["title"], rows, image and _image_fingerprint(image["png"]))
+    fingerprint = (window["title"], rows, image_hash)
     return _Frame(started, window["title"], rows, truncated, image, fingerprint,
                   busy, sheet, focus, parents, editor, protected, w.app in ("Finder", "访达", "訪達"))
 
@@ -152,12 +156,23 @@ def _check_input(current, previous, last, action):
             raise ValueError("目标输入框未获得焦点，已跳过输入")
         return
     if last and last["action"] == "click":
-        fields = [r for r in _controls_at(current.rows, last["x"], last["y"])
-                  if r["role"] in _EDITABLE]
-        if fields and not any(r["focused"] for r in fields):
-            raise ValueError("目标输入框未获得焦点，已跳过输入")
-        if any(r["focused"] for r in fields) and not current.sheet:
-            return
+        x, y = last["x"], last["y"]
+        before = _controls_at(previous.rows, x, y)
+        after = _controls_at(current.rows, x, y)
+        # A click can be delivered without moving focus. Never let that
+        # redirect a draft from an AXWebArea into the previous subject field.
+        # A nested native editor takes precedence over its web container.
+        native = any(r["role"] in _EDITABLE for r in before + after)
+        web = any(r["role"] == "WebArea" for r in before + after)
+        if native or web:
+            roles = _EDITABLE if native else ("WebArea",)
+            for row in after:
+                if (not current.sheet and last.get("button", "left") == "left"
+                        and row["role"] in roles and row["focused"] and row["id"] in current.focus
+                        and any(_same_control(old, row) for old in before)):
+                    return
+            if native or action["action"] == "type":
+                raise ValueError("目标输入框未获得焦点，已跳过输入")
     if last and last["action"] == "key":
         # Explicit focus navigation, including Finder's sheet and inline editor.
         key = last["key"]

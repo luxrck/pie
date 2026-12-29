@@ -428,6 +428,18 @@ impl Element {
         }
         false
     }
+    fn in_web_area(&self) -> bool {
+        let mut current = self.parent();
+        for _ in 0..MAX_DEPTH {
+            let Some(el) = current else { break };
+            match el.text("AXRole").as_deref() {
+                Some("AXWebArea") => return true,
+                Some("AXWindow" | "AXApplication") => break,
+                _ => current = el.parent(),
+            }
+        }
+        false
+    }
     fn subrole(&self) -> Result<Option<String>> {
         Ok(self.copy("AXSubrole")?.and_then(string))
     }
@@ -772,11 +784,18 @@ fn checked_focus(w: &Window, background: bool) -> Result<Element> {
 // replay keystrokes when an AX write might already have taken effect.
 fn insert_text(w: &Window, text: &str) -> Result<bool> {
     let field = checked_focus(w, true)?;
+    let role = field.text("AXRole");
     if !matches!(
-        field.text("AXRole").as_deref(),
+        role.as_deref(),
         Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
     ) || field.flag("AXEnabled") == Some(false)
     {
+        return Ok(false);
+    }
+    // WebKit contenteditable can report AXSelectedText as settable and
+    // acknowledge the write without changing the document. Choose keyboard
+    // input before attempting a write, never after an ambiguous receipt.
+    if role.as_deref() == Some("AXTextArea") && field.in_web_area() {
         return Ok(false);
     }
     let mut writable = 0;

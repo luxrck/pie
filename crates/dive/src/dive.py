@@ -92,6 +92,7 @@ def _owner(w):
 def _app_name(name):
     name = name.strip().casefold().removesuffix(".app").removesuffix(".exe")
     return {"访达": "finder", "訪達": "finder", "文本编辑": "textedit",
+            "邮件": "mail", "郵件": "mail",
             "计算器": "calculator", "計算機": "calculator", "备忘录": "notes",
             "预览": "preview", "预覽": "preview"}.get(name, name)
 
@@ -147,6 +148,20 @@ class _Scene(_NamedTuple):
         return self.active.id if self.active else None
 
 
+def _window_limits(keys, frames, budget=150):
+    """Share the table across windows, redistributing unused slots."""
+    limits = dict.fromkeys(keys, 0)
+    pending = [k for k in keys if frames[k].rows]
+    while budget and pending:
+        share = max(1, budget // len(pending))
+        for key in pending:
+            count = min(share, budget, len(frames[key].rows) - limits[key])
+            limits[key] += count
+            budget -= count
+        pending = [k for k in pending if limits[k] < len(frames[k].rows)]
+    return limits
+
+
 class _Desktop:
     """One display stream, or a private composite of only the pinned process's windows."""
     def __init__(self, app, tree_only):
@@ -157,6 +172,7 @@ class _Desktop:
         self.target = app
         self.streams = {}
         self.failed = None
+        self.cache_context = None
 
     def _pixels(self, layout, trees, verify):
         surface = layout["surface"]
@@ -246,7 +262,14 @@ class _Desktop:
             masks.extend(n.get("bounds") or v["bounds"] for n in tree["nodes"] if n.get("protected"))
         if self.binding and not trees:
             raise RuntimeError("app_controls_unavailable")
-        image = None if self.tree_only else self._pixels(layout, trees, verify)
+        image = None
+        if not self.tree_only:
+            # The stream caches unmasked pixels. Reuse them only with the
+            # same validated stack and masks. A failed read invalidates reuse.
+            context = (layout, masks)
+            refresh = verify or context != self.cache_context
+            self.cache_context = None
+            image = self._pixels(layout, trees, refresh)
         # Do not export a frame with a changed window stack, even if the display
         # stream itself has not advanced. Never use a whole-screen fallback for --app.
         if _native.desktop_layout(self.binding) != layout:
@@ -254,31 +277,36 @@ class _Desktop:
         if image and masks:
             image = _native.mask_protected(dict(window=surface, nodes=[
                 dict(protected=True, bounds=r) for r in masks]), image)
+        if image:
+            self.cache_context = context
+        image_hash = image and _image_fingerprint(image["png"])
         frames = {}
         for key, tree in trees.items():
             w = _ref(tree["window"])
-            frame = _observation(w, tree, None, started)
-            # AX bounds are global. Project all controls into the same display
-            # or private crop as the model's screenshot, not the window's origin.
-            rows, truncated = _table(dict(tree, window=surface), image)
-            frames[key] = frame._replace(rows=rows, truncated=truncated, image=image)
+            frames[key] = _observation(w, tree, image, started, surface=surface, image_hash=image_hash)
         if active and active.id not in frames:
             active = next((_ref(v) for v in candidates if v["id"] in frames), None)
         rows, owners = [], {}
         truncated = False
         if active:
-            for v in sorted(candidates, key=lambda v: v["id"] != active.id):
-                frame = frames.get(v["id"])
-                if not frame:
+            keys = [v["id"] for v in candidates if v["id"] in frames]
+            keys.sort(key=lambda key: key != active.id)
+            for key, limit in _window_limits(keys, frames).items():
+                frame = frames[key]
+                truncated |= frame.truncated or limit < len(frame.rows)
+                if not limit:
                     continue
-                truncated |= frame.truncated or len(rows) + len(frame.rows) > 150
-                for row in frame.rows[:150-len(rows)]:
-                    owners[row["id"]] = v["id"]
+                selected = frame.rows
+                if limit < len(selected):
+                    # Keep focused and interactive controls even near the end.
+                    selected, _ = _table(dict(trees[key], window=surface), image, limit=limit)
+                for row in selected:
+                    owners[row["id"]] = key
                     rows.append(row)
         scene = _Scene(stack, frames, active, owners)
         base = frames[active.id] if active else _observation(_ref(surface),
             dict(window=surface, nodes=[], truncated=False), None, started)
-        fp = (active, rows, image and _image_fingerprint(image["png"]))
+        fp = (active, rows, image_hash)
         return base._replace(rows=rows, truncated=truncated, image=image, fingerprint=fp, scene=scene)
 
     def dispatch(self, action, presented, previous, last):
@@ -435,13 +463,11 @@ class _Dive:
             frame = self.frames[-1]
             if frame.started < start:
                 continue
-            if before is None:
-                last = frame
-                stable = not frame.busy
-                break
             if last is None or last.fingerprint != frame.fingerprint:
                 quiet_since = frame.started
-            changed |= frame.fingerprint != before.fingerprint
+            # The first AX query can itself start WebKit accessibility.
+            # Wait for a quiet sample pair on startup and after cu.open too.
+            changed |= before is None or frame.fingerprint != before.fingerprint
             last = frame
             if not frame.busy and frame.started - quiet_since >= 0.30 and (
                     changed or frame.started - start >= 1.5):
@@ -497,8 +523,12 @@ class _Dive:
         async with self.lock:
             if w != self.window or not self.presented:
                 raise ValueError("请在打开应用后结束当前代码块，等待新观察")
-            if self.error or (self.source and self.source.failed):
-                raise RuntimeError(self.error or self.source.failed)
+            if self.source and self.source.failed:
+                raise RuntimeError(self.source.failed)
+            # A transient sampler mismatch still requires a successful fresh
+            # check in desktop.dispatch before any action may be posted.
+            if self.error and not (self.desktop and self.error == "frame_window_mismatch"):
+                raise RuntimeError(self.error)
             if self.desktop:
                 result, self.previous, self.last_action = self.desktop.dispatch(
                     action, self.presented, self.previous, self.last_action)

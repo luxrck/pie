@@ -43,6 +43,12 @@ def _cu_tree(window, depth):
         w = next(w for w in _desktop_windows() if w["id"] == window)
         assert w["app"] != "Kaku"
         node = dict(id=window+"-control", role="AXButton", name=w["title"], bounds=w["bounds"])
+        if fault == "desktop_unmask" and window == "10:11":
+            node["protected"] = not (home / "changed").exists()
+        if fault == "desktop_full" and window == "20:22":
+            rows = [dict(node, id=f"button{i}", name=f"Action{i}", focused=i == 149)
+                    for i in range(150)]
+            return dict(window=w, nodes=rows, truncated=False)
         return dict(window=w,nodes=[node],truncated=False)
     assert window == "17:42"
     label = "different" if (home / "changed").exists() else "before"
@@ -57,6 +63,16 @@ def _cu_tree(window, depth):
     if fault in ("no_press", "press_timeout", "stale_center"):
         node.update(role="AXStaticText", bounds=dict(x=85, y=110, width=80, height=22))
     nodes = [node]
+    if fault in ("compose", "other_editor", "missed_click"):
+        in_body = bool(clicked) and fault != "missed_click"
+        nodes = [dict(role="AXTextField", id="subject", name="before", focused=not in_body,
+                      bounds=dict(x=60, y=100, width=600, height=30)),
+                 dict(role="AXScrollArea", id="scroll", focused=in_body, bounds=bounds),
+                 dict(role="AXWebArea", id="body", name="message body",
+                      focused=in_body, bounds=dict(x=60, y=160, width=600, height=300)),
+                 dict(role="AXStaticText", id="status", name=label)]
+        if fault == "other_editor" and clicked:
+            nodes.insert(-1, dict(role="AXTextField", id="other", focused=True, bounds=None))
     if fault in ("focus_change", "noise"):
         switched = fault == "focus_change" and clicked
         nodes = [dict(role="AXTextField", id=key, name=key, focused=(i == int(bool(switched))),
@@ -103,6 +119,10 @@ def _cu_act(window, batch, background, frame):
 
 
 def _cu_screenshot(window, width):
+    if fault == "desktop_unmask":
+        assert window == "display:1"
+        return dict(window=_cu_layout(None)["surface"], frame=window, width=width, height=300,
+                    png=b"current" if (home / "changed").exists() else b"sensitive")
     assert window == "17:42" and width == 800
     state = _cu_tree(window, 32)
     label = state["nodes"][0]["name"]
@@ -127,6 +147,7 @@ class _CuSession:
             (home / "resized").touch()
             raise RuntimeError("stale_frame")
         self.id = window
+        self.ready = fault != "loading"
         self.reopened = (home / "detached").exists()
         self.resumed = False
         if self.reopened:
@@ -138,7 +159,11 @@ class _CuSession:
         (home / "detached").touch()
 
     def tree(self, depth):
-        return _cu_tree(self.id, depth)
+        tree = _cu_tree(self.id, depth)
+        if not self.ready:
+            tree["nodes"] = []
+            self.ready = True
+        return tree
 
     def screenshot(self, after, wait_ms):
         if clicked and not self.reopened and not self.resumed:
@@ -159,7 +184,7 @@ class _CuSession:
             raise RuntimeError("frame_timeout")
         if fault == "mixed_once" and (home / "changed").exists():
             shot["window"]["title"] = "earlier"
-        label = self.tree(32)["nodes"][-1]["name"]
+        label = _cu_tree(self.id, 32)["nodes"][-1]["name"]
         seq = ["before", "different", "after"].index(label) + 1
         if shot["png"] == b"changed pixels":
             seq = 2
@@ -179,6 +204,10 @@ def _desktop_windows():
                     id=f"{pid}:{wid}", bounds=dict(x=x, y=0, width=200, height=300))
     stack = [win(10, "Browser", 11, 0), win(20, "Editor", 22, 200),
              win(20, "Editor", 23, 400), win(30, "Kaku", 33, 600)]
+    if fault == "desktop_mail":
+        stack[0]["app"] = "邮件"
+    if fault == "desktop_unmask":
+        stack.pop()  # No terminal to mask in this fixture.
     if launched:
         stack.insert(0, win(40, "Blender", 44, 0))
     if (home / "changed").exists() and fault == "desktop_swap":
@@ -209,6 +238,9 @@ def _cu_launch(name):
 
 
 def _cu_mask_png(png, bounds, fields):
+    if fault == "desktop_unmask":
+        assert fields[0]["x"] == 0
+        return b"redacted"
     assert fields and fields[0]["x"] == 600
     return b"safe-screen"
 
@@ -237,6 +269,10 @@ class _DesktopStream:
         self.width = width
 
     def screenshot(self, after, wait_ms):
+        if fault == "desktop_unmask":
+            if after:
+                raise RuntimeError("frame_timeout")
+            return dict(_cu_screenshot(self.window, self.width), seq=1)
         w = (_cu_layout(None)["surface"] if self.window == "display:1" else
              next(w for w in _desktop_windows() if w["id"] == self.window))
         return dict(window=w, frame=w["id"], width=self.width, height=300, seq=after+1, png=w["title"].encode())

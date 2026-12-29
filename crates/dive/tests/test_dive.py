@@ -141,11 +141,46 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.actions, "20:23 press\n20:23 type\n", p.stderr)
         self.assertTrue(all(isinstance(r["messages"][1]["content"], str) for r in self.requests))
 
+    def test_large_window_leaves_room_for_sibling_and_keeps_focus(self):
+        p = self.invoke("--app", "Editor", "--tree-only", fault="desktop_full", code="await cu.click(149)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        state = json.loads(self.requests[0]["messages"][1]["content"].split("Current observation: ")[1])
+        self.assertTrue(state["truncated"])
+        self.assertIn("Action149 focused", state["tree"])
+        self.assertIn("[149] Button Editor23", state["tree"])
+        self.assertEqual(self.actions, "20:23 press\n")
+
+    def test_open_localized_mail_by_name(self):
+        p = self.invoke("--tree-only", fault="desktop_mail", code='await cu.open("Mail")')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("open: 邮件", p.stderr)
+
+    def test_first_request_waits_for_the_control_tree(self):
+        p = self.invoke(fault="loading", code="await cu.click(0)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("[0] Button before", self.requests[0]["messages"][1]["content"][0]["text"])
+        self.assertEqual(self.actions, "click\n")
+
+    def test_click_web_editor_then_type_requires_the_clicked_focus(self):
+        for fault in ("compose", "other_editor", "missed_click"):
+            with self.subTest(fault=fault):
+                p = self.invoke(fault=fault, code='await cu.click_at(140, 190); await cu.type("draft")')
+                self.assertEqual(p.returncode, 0, p.stderr)
+                expected = "click\ntype draft\n" if fault == "compose" else "click\n"
+                self.assertEqual(self.actions, expected, p.stderr)
+
     def test_stale_desktop_click_does_not_land_in_new_app(self):
         p = self.invoke(fault="desktop_swap", stale=True, code="await cu.click_at(20, 90)")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "", p.stderr)
         self.assertIn("目标窗口已变化", p.stderr)
+
+    def test_idle_screen_never_reuses_unmasked_pixels_after_secure_field_disappears(self):
+        p = self.invoke(fault="desktop_unmask", stale=True, code="pass")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        images = [r["messages"][1]["content"][1]["image_url"]["url"] for r in self.requests]
+        self.assertEqual([base64.b64decode(s.split(",")[1]) for s in images],
+                         [b"redacted", b"current"])
 
     def test_unrelated_layout_change_rechecks_before_input_without_replaying_click(self):
         p = self.invoke(fault="desktop_churn", code='await cu.click_at(50, 90); await cu.key("a")')
