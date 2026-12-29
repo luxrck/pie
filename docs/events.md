@@ -20,6 +20,15 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 `ctx.session_dir()` 从 `ctx.session.path` 取值，空路径返回 `None`，不会向进程工作目录写入会话产物。
 WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见 [WASM 扩展](wasm-extension.md)。
 
+## 回合与步骤
+
+一次 `Session::aturn` 调用由 [Turn::run](../crates/core/src/turn.rs) 驱动。[Session](../crates/core/src/session.rs) 实现内部的 `turn::Host` 接口，负责提交消息、工具结果和用量。一个会话同一时间仍只运行一个回合。
+
+- 用户输入通过 `input/submitted` 校验后才触发 `turn/started`。初始输入被拒绝时不会创建回合。
+- 每个模型步骤触发一次 `step/started`。模型要求调用工具时，整批工具结果提交后才触发 `step/completed`。恢复历史中尚未执行的工具批次会占用一次循环预算，但不增加模型步骤数。
+- `steer` 在步骤之间加入当前回合，`queue` 留给下一回合。取消时尚未消费的引导转为排队，等待主动恢复。
+- 已开始的步骤在回合结束前收尾。会话提交剩余操作和状态后发出 `turn/completed`，失败与取消也遵循这个顺序。
+
 ## 订阅
 
 ```rust,ignore
