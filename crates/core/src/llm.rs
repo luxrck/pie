@@ -550,7 +550,7 @@ impl Usage {
 /// 上下文是累积的，最近一次的 `prompt_tokens` 就是当前上下文大小），只有 `calls` 累加。
 ///
 /// 字段直接落在 session/usage。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageTracker {
     pub prompt_tokens: Option<i64>,
@@ -563,15 +563,18 @@ pub struct UsageTracker {
 }
 
 impl UsageTracker {
-    /// 记一次 API 上报：token 字段覆盖，`calls` 加一。
-    pub fn record(&mut self, u: &Usage) {
-        self.prompt_tokens = u.prompt_tokens;
-        self.completion_tokens = u.completion_tokens;
-        self.total_tokens = u.total_tokens;
-        self.prompt_cache_hit_tokens = u.prompt_cache_hit_tokens;
-        self.prompt_cache_miss_tokens = u.prompt_cache_miss_tokens;
-        self.reasoning_tokens = u.reasoning_tokens();
-        self.calls += 1;
+    /// 一次成功请求产生一份新快照。缺失的字段保持未知，只有调用次数累加。
+    #[must_use]
+    pub fn next(&self, usage: &Usage) -> Self {
+        Self {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+            reasoning_tokens: usage.reasoning_tokens(),
+            calls: self.calls.saturating_add(1),
+        }
     }
 }
 
@@ -1228,9 +1231,9 @@ impl LlmClient {
     /// 请求体。`request_options` 是**按次**覆盖（见 [`RequestOptions`]）：
     /// 思考深度归一后为 `None` 时改发 `thinking: {type: disabled}`（关闭思考）；
     /// `response_format` 为 `Text` 时不发该字段。
-    fn request_body(
+    fn request_body<'m>(
         &self,
-        messages: &[Message],
+        messages: impl IntoIterator<Item = &'m Message>,
         tools: &[Value],
         stream: bool,
         with_usage: bool,
@@ -1249,7 +1252,7 @@ impl LlmClient {
         let mut body = json!({
             "model": model.unwrap_or(&self.model),
             // 只发协议字段：压缩元数据（`compaction`）不能进请求体
-            "messages": messages.iter().map(Message::to_api).collect::<Vec<_>>(),
+            "messages": messages.into_iter().map(Message::to_api).collect::<Vec<_>>(),
         });
         let map = body.as_object_mut().expect("object");
         if !tools.is_empty() {
@@ -1376,9 +1379,9 @@ impl LlmClient {
     ///
     /// 流式与否由 `request_options.stream()` 决定（`None` = 客户端默认，**流式**）：流式把增量
     /// 交给 `on_chunk`，非流式则完全不调它（传 `|_| {}` 即可）。调用方不必再自己分流。
-    pub async fn complete<F>(
+    pub async fn complete<'m, F>(
         &self,
-        messages: &[Message],
+        messages: impl IntoIterator<Item = &'m Message>,
         tools: &[Value],
         request_options: RequestOptions<'_>,
         on_chunk: F,
@@ -1386,32 +1389,26 @@ impl LlmClient {
     where
         F: FnMut(ChunkEvent) + Send,
     {
-        if request_options.stream() {
-            self.stream_once(messages, tools, request_options, on_chunk)
-                .await
+        // 只遍历一次历史和临时消息。传输层重试复用同一份请求体。
+        let stream = request_options.stream();
+        let body = self.request_body(messages, tools, stream, stream, request_options);
+        if stream {
+            self.stream_once(body, on_chunk).await
         } else {
-            self.complete_once(messages, tools, request_options).await
+            self.complete_once(&body).await
         }
     }
 
-    /// 非流式完整请求（一次尝试的完整流程就写在 `with_retry` 的闭包里）。
-    /// `request_options` 是**按次**覆盖（见 [`RequestOptions`]）。
-    async fn complete_once(
-        &self,
-        messages: &[Message],
-        tools: &[Value],
-        request_options: RequestOptions<'_>,
-    ) -> Result<LlmResult, LlmError> {
+    async fn complete_once(&self, body: &Value) -> Result<LlmResult, LlmError> {
         self.with_retry(
             "请求",
             || async move {
-                let body = self.request_body(messages, tools, false, false, request_options);
                 let parsed: ChatResponse = self
                     .send_json(
                         self.http
                             .post(self.url("chat/completions"))
                             .bearer_auth(&self.api_key)
-                            .json(&body),
+                            .json(body),
                     )
                     .await?;
                 let choice = parsed
@@ -1437,15 +1434,7 @@ impl LlmClient {
     /// 两条流式专属规则塞在 `decide` 里（其余走默认判定）：**只在还没吐出过任何增量时**才重试；
     /// 端点以 400 拒 `stream_options` 时摘掉该参数重来一次（不占重试额度）。
     /// SSE 解析（按行切、`[DONE]` 就地收工）就在闭包里的 `async` 块中，不再单开一层 `_once`。
-    ///
-    /// `request_options` 与 [`LlmClient::complete`] 同义（按次覆盖）。
-    async fn stream_once<F>(
-        &self,
-        messages: &[Message],
-        tools: &[Value],
-        request_options: RequestOptions<'_>,
-        on_chunk: F,
-    ) -> Result<LlmResult, LlmError>
+    async fn stream_once<F>(&self, mut body: Value, on_chunk: F) -> Result<LlmResult, LlmError>
     where
         F: FnMut(ChunkEvent) + Send,
     {
@@ -1464,19 +1453,19 @@ impl LlmClient {
             || {
                 answered.store(false, Ordering::Relaxed); // 每次尝试一份干净的累积状态
                 let mut state = StreamState::default();
-                let with_usage = with_usage.load(Ordering::Relaxed);
+                if !with_usage.load(Ordering::Relaxed) {
+                    body.as_object_mut()
+                        .expect("request object")
+                        .remove("stream_options");
+                }
+                let request = self
+                    .http
+                    .post(self.url("chat/completions"))
+                    .bearer_auth(&self.api_key)
+                    .json(&body);
                 let (on_chunk, answered) = (&on_chunk, &answered);
                 async move {
-                    let body =
-                        self.request_body(messages, tools, true, with_usage, request_options);
-                    let resp = self
-                        .send(
-                            self.http
-                                .post(self.url("chat/completions"))
-                                .bearer_auth(&self.api_key)
-                                .json(&body),
-                        )
-                        .await?;
+                    let resp = self.send(request).await?;
 
                     let mut stream = resp.bytes_stream();
                     let mut buf: Vec<u8> = Vec::new();
@@ -2149,6 +2138,13 @@ pub(crate) mod tests {
     ///
     /// 多条是给重试用例的（第一次失败、第二次成功）；`max_retries = 0` 的用例只要一条。
     fn fake_sse_endpoint_seq(bodies: Vec<&'static str>) -> String {
+        recording_endpoint(bodies).0
+    }
+
+    pub(crate) fn recording_endpoint(
+        bodies: Vec<&'static str>,
+    ) -> (String, std::sync::mpsc::Receiver<Value>) {
+        let (tx, rx) = std::sync::mpsc::channel();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -2176,6 +2172,9 @@ pub(crate) mod tests {
                     .unwrap_or(0);
                 let mut body_buf = vec![0u8; len];
                 let _ = stream.read_exact(&mut body_buf);
+                if let Ok(value) = serde_json::from_slice(&body_buf) {
+                    let _ = tx.send(value);
+                }
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
                 // 写完就半关：客户端读到 EOF，但不会收到 RST
@@ -2183,7 +2182,7 @@ pub(crate) mod tests {
                 let _ = std::io::copy(&mut stream, &mut std::io::sink());
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), rx)
     }
 
     /// 只服务一次：`max_retries = 0` 的用例一次请求一条连接。

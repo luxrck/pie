@@ -23,6 +23,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -334,7 +335,7 @@ pub struct Session {
     /// **和 `Cancel` 分工**：`stop` / Esc 走 `Cancel`（立即），递话走这里（回合边界）。
     pub inbox: crate::inbox::Inbox,
     pub follow_up: FollowUp,
-    context: Context,
+    context: Arc<Context>,
     /// [`Session::history_arc`] 的缓存：`(锚点, 展开好的转录)`。命中也拿 `&self` 能读 → 放锁里。
     ///
     /// 值本身是 `Arc<[Message]>`：命中时只克隆**一个指针**，不克隆整卷消息（那才是高频调用的
@@ -359,7 +360,6 @@ pub struct Session {
     model_info_resolved: bool,
     /// 事件出口（订阅 / 广播）。**私有**：对外只经 [`Session::on`] 订阅（内部 `aturn` 自己 emit）。
     bus: EventBus,
-    draft: Option<(String, usize)>,
     resumed: bool,
     /// 当前回合的取消信号。**私有**：对外只经 [`Session::cancel`]（就地取消）与
     /// [`Session::cancel_handle`]（回合外先留个句柄）。`aturn` 开头会 `reset()`。
@@ -389,10 +389,77 @@ impl Drop for Session {
     }
 }
 
-/// 「问一次模型」的产物：答复正文 + 这一批工具调用（`run_turn` 只用这两样）。
-struct StepResult {
-    answer: Option<String>,
-    tool_calls: Vec<ToolCall>,
+/// 一次 step/started 的输入在重试时保持不变。请求只借用上下文，成功后交由会话提交。
+struct Step<'a> {
+    input: Event,
+    tools: Vec<Value>,
+    options: RequestOptions<'a>,
+    bus: &'a EventBus,
+    cancel: &'a Cancel,
+}
+
+impl Step<'_> {
+    async fn run(
+        &self,
+        context: &Context,
+        llm: &LlmClient,
+    ) -> Result<Option<(LlmResult, Draft)>, LlmError> {
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let bus = self.bus;
+        let draft = Arc::new(std::sync::Mutex::new(Draft {
+            attempt: 1,
+            ..Default::default()
+        }));
+        let retry = draft.clone();
+        let weak = bus.weak();
+        let _guard = bus
+            .sink("retry/scheduled", move |_| {
+                if let Some(bus) = weak.get() {
+                    let mut d = retry.lock_ok();
+                    d.discard(&bus, "failed");
+                    d.attempt += 1;
+                }
+            })
+            .expect("retry topic");
+        let history = if self.input.replace_history {
+            &[][..]
+        } else {
+            context.messages()
+        };
+        let messages = history.iter().chain(&self.input.messages);
+        let call = llm.complete(messages, &self.tools, self.options, |chunk| match chunk {
+            ChunkEvent::ContentDelta(d) => {
+                draft.lock_ok().delta(bus, false, &d);
+            }
+            ChunkEvent::ReasoningDelta(d) => {
+                draft.lock_ok().delta(bus, true, &d);
+            }
+            ChunkEvent::ToolCallDelta { .. } => {
+                draft.lock_ok().start(bus);
+            }
+        });
+        let outcome = tokio::select! {
+            result = call => result.map(Some),
+            _ = self.cancel.cancelled() => Ok(None),
+        };
+        let mut draft = std::mem::take(&mut *draft.lock_ok());
+        match outcome {
+            Ok(Some(reply)) => {
+                draft.end_thought(bus);
+                Ok(Some((reply, draft)))
+            }
+            Ok(None) => {
+                draft.discard(bus, "cancelled");
+                Ok(None)
+            }
+            Err(error) => {
+                draft.discard(bus, "failed");
+                Err(error)
+            }
+        }
+    }
 }
 
 use crate::event::{Event, Topic, TurnStatus};
@@ -526,8 +593,13 @@ pub fn visible_message(m: &Message) -> Option<Value> {
 
 impl Session {
     /// 当前模型上下文。展示完整转录请用 [`Self::history`]。
-    pub fn context(&self) -> &Context {
+    /// 用 `session.context().clone()` 保留快照。之后写入会话不会改动旧快照。
+    pub fn context(&self) -> &Arc<Context> {
         &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut Context {
+        Arc::make_mut(&mut self.context)
     }
 
     /// 新建会话：`dir` 给了就落在那儿（**原样**，不拼任何前缀）；`None` →
@@ -771,7 +843,7 @@ impl Session {
             };
             self.turn_count = prefix.iter().filter(|m| m.starts_turn()).count();
             if self.context.compaction.windows.is_empty() {
-                self.context.inherit(prefix);
+                self.context_mut().inherit(prefix);
             }
         }
         Ok(())
@@ -871,7 +943,7 @@ impl Session {
             .filter(|e| matches!(e.data, EntryData::SystemMessage { .. }))
             .map(|e| e.id().to_owned());
         session
-            .context
+            .context_mut()
             .restore(initial_system, proj.messages, proj.ids);
         // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
         // fork 前缀里的也算（它同样是这段对话的"问过几句"）
@@ -933,7 +1005,7 @@ impl Session {
         if self.context.prompt.get(crate::config::PREAMBLE) == Some(text.as_str()) {
             return;
         }
-        self.context.prompt = crate::config::SystemPrompt::verbatim(text);
+        self.context_mut().prompt = crate::config::SystemPrompt::verbatim(text);
         self.commit_system();
     }
 
@@ -1017,7 +1089,7 @@ impl Session {
             // 整份：`chat(messages)` 给过覆盖（verbatim）就**原样提交**它，否则按配置重建
             SystemSync::Full => {
                 if !self.context.prompt.is_verbatim() {
-                    self.context.prompt = crate::config::SystemPrompt::build(&self.config);
+                    self.context_mut().prompt = crate::config::SystemPrompt::build(&self.config);
                     self.refresh_capabilities();
                 }
                 self.commit_system();
@@ -1033,7 +1105,7 @@ impl Session {
                 {
                     return;
                 }
-                self.context.prompt.set(crate::config::RUNTIME, text);
+                self.context_mut().prompt.set(crate::config::RUNTIME, text);
                 self.commit_system();
             }
         }
@@ -1044,7 +1116,7 @@ impl Session {
     /// 两步必须成对：只写 message 不写 patch → `-r` 之后提示词回到旧基线；只写 patch 不写
     /// message → 这一回合发出去的还是旧的。
     fn commit_system(&mut self) {
-        if let Some(patch) = self.context.sync_system() {
+        if let Some(patch) = self.context_mut().sync_system() {
             self.record(patch);
         }
     }
@@ -1133,7 +1205,7 @@ impl Session {
             Some((point, parent)) => {
                 // fork-delta：前缀的真相在父文件里（`header.fork` 指过去）→ 本会话不写 entries，
                 // 视图里的 `ids` 是 `None`（每次 load 按 header.fork 物化）。
-                self.context.inherit(seeded);
+                self.context_mut().inherit(seeded);
                 self.journal.header.fork = Some(point);
                 self.journal.header.parent = parent.map(|session| crate::entry::Parent { session });
             }
@@ -1147,7 +1219,7 @@ impl Session {
                 );
                 for m in seeded {
                     let id = self.record(EntryData::from_message(m.clone()));
-                    self.context.append(m, id);
+                    self.context_mut().append(m, id);
                 }
             }
         }
@@ -1173,7 +1245,7 @@ impl Session {
         };
         let msg = data.message().expect("context 本身是消息");
         let id = self.record(data);
-        self.push_view(msg, id);
+        self.push_view(msg, id, None);
     }
 
     /// 模型请求失败（外部因素：网络 / 服务端错 / 协议错）→ 往历史里补一条 assistant 消息
@@ -1189,7 +1261,7 @@ impl Session {
 
     /// 修补断流残留，逐条记录被移除的失败消息，避免恢复后再次出现。
     fn sanitize_history(&mut self) -> usize {
-        let (patched, removed) = self.context.sanitize();
+        let (patched, removed) = self.context_mut().sanitize();
         let dropped = removed.len();
         for target in removed.into_iter().flatten() {
             self.record(EntryData::Drop { target });
@@ -1214,17 +1286,12 @@ impl Session {
         }
         // 真相层：一条消息 = 一条 entry（压缩以外的路径**只追加**）
         let id = self.record(EntryData::from_message(message.clone()));
-        self.push_view(message, id);
+        self.push_view(message, id, None);
     }
 
     /// 把一条消息挂进视图 + 广播事件（真相层由调用方负责）。
-    fn push_view(&mut self, message: Message, id: Option<String>) {
-        let draft = if message.role == "assistant" {
-            self.draft.take()
-        } else {
-            None
-        };
-        let (message, id) = self.context.append(message, id);
+    fn push_view(&mut self, message: Message, id: Option<String>, draft: Option<(String, usize)>) {
+        let (message, id) = Arc::make_mut(&mut self.context).append(message, id);
         if message.visible() {
             self.bus.emit(Topic::MessageCompleted,||{
                 let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
@@ -1312,7 +1379,7 @@ impl Session {
         if self.context.prompt.get(key).unwrap_or_default() == text {
             return false;
         }
-        self.context.prompt.set(key, text);
+        self.context_mut().prompt.set(key, text);
         true
     }
 
@@ -1889,20 +1956,27 @@ impl Session {
                         .map(str::to_string),
                 },
             };
-            // 问一次模型（含三类“可自愈”错误的补救 + 记账 + 落历史）——见 `model_step`
-            let step = match self
-                .model_step(&input, request_options, &bus, &effort)
-                .await
-            {
-                Ok(Some(step)) => step,
-                Ok(None) => {
-                    cancelled = true; // 模型请求被取消：不 push 任何消息
-                    break;
-                }
-                Err(e) => return Err(e),
+            let step = Step {
+                input,
+                tools: self.registry.tool_specs(),
+                options: request_options,
+                bus: &bus,
+                cancel: &cancel,
             };
-            if step.tool_calls.is_empty() {
-                answer = step.answer;
+            let result = match step.run(&self.context, &self.llm).await {
+                // 整份替换时，修复会话历史不会改变请求。其他情况修复后最多再请求一次。
+                Err(e) if !step.input.replace_history && self.recover(&e) => {
+                    step.run(&self.context, &self.llm).await
+                }
+                other => other,
+            };
+            let Some((reply, draft)) = result.inspect_err(|e| self.push_error_turn(e))? else {
+                cancelled = true;
+                break;
+            };
+            self.commit_reply(&reply, draft, effort);
+            if reply.tool_calls.is_empty() {
+                answer = reply.content;
                 done = true;
                 // 最后一次检查和关闭投递入口必须原子完成，纯文本回答也能接住引导。
                 let mut state = self.follow_up.state.lock_ok();
@@ -1919,7 +1993,7 @@ impl Session {
 
             // —— 一批工具调用：并发（默认）或按模型返回顺序串行
             if self
-                .run_tool_batch(&step.tool_calls, use_parallel, "model")
+                .run_tool_batch(&reply.tool_calls, use_parallel, "model")
                 .await
             {
                 cancelled = true;
@@ -1937,95 +2011,41 @@ impl Session {
         Ok(answer.unwrap_or_default())
     }
 
-    /// 「问一次模型」这一步：请求 → （三类可自愈错误的补救重试）→ 记账 → 把 assistant 消息落进历史。
-    ///
-    /// `Ok(None)` = 请求期间被取消（不 push 任何消息，收尾由 `run_turn` 统一做）。
-    /// `Err` = 已经 `push_error_turn`（历史里那条 user 不悬空），调用方直接向上抛。
-    ///
-    /// 三类自愈：① `file_id` 失效 → 降级历史里的附件块再试；② 文档块超每请求上限 → 降级最老的再试；
-    /// ③ 上下文超限 → 无视水位强压一次再试（都只试一次，失败就抛）。
-    async fn model_step(
-        &mut self,
-        input: &crate::event::Event,
-        request_options: RequestOptions<'_>,
-        bus: &EventBus,
-        effort: &Option<String>,
-    ) -> Result<Option<StepResult>, LlmError> {
-        let specs = self.registry.tool_specs();
-        let called = match self.model_call(input, &specs, request_options).await {
-            Ok(option) => option,
-            Err(e) => {
-                // 本次输入完全由扩展提供，修改历史无法修复请求。
-                if input.replace_history {
-                    self.push_error_turn(&e);
-                    return Err(e);
-                }
-                // file_id 失效：把历史中的图片降级成文本占位并标记为需要重传。
-                if e.is_stale_file_error() && self.downgrade_file_blocks() {
-                    crate::notice::warn(format!(
-                        "file_id 已失效，已把历史里的图片降级为占位文本并重试：{e}"
-                    ));
-                    match self.model_call(input, &specs, request_options).await {
-                        Ok(option) => option,
-                        Err(e) => {
-                            self.push_error_turn(&e);
-                            return Err(e);
-                        }
-                    }
-                } else if e.is_file_limit_error() && self.enforce_document_budget(true) {
-                    // 认不出哪些 id 是文档（老会话 / 同步没跑到）→ 兜底：把所有 file 块都算上，
-                    // 降级最老的几个再试一次。总比整轮 400 强。
-                    crate::notice::warn(format!(
-                        "请求里的文档块超过每请求上限，已降级最老的几个并重试：{e}"
-                    ));
-                    match self.model_call(input, &specs, request_options).await {
-                        Ok(option) => option,
-                        Err(e) => {
-                            self.push_error_turn(&e);
-                            return Err(e);
-                        }
-                    }
-                } else if e.is_context_overflow()
-                    && self.config.compaction.as_ref().is_some_and(|c| c.auto)
-                {
-                    // 水位判据失手（本次会话还没上报过 / 单条输入就撑满窗口）：
-                    // 无视水位强压一次（工具级 + 轮次级）再发——手动 `compact` 正是不看水位那条路。
-                    let (stats, events) = self.compact_context(Some(context::CompactMode::Auto));
-                    send_compacted(bus, &events, "overflow");
-                    if stats.tools == 0 && stats.turns == 0 {
-                        // 工具级 / 轮次级都压不动了 → 不自动归档：换窗口是用户的动作，
-                        // 自动做会让模型在回合中途莫名「失忆」
-                        crate::notice::warn(
-                            "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
-                        );
-                        self.push_error_turn(&e);
-                        return Err(e);
-                    }
-                    crate::notice::warn(format!(
-                        "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
-                        stats.tools, stats.turns
-                    ));
-                    match self.model_call(input, &specs, request_options).await {
-                        Ok(option) => option,
-                        Err(e) => {
-                            self.push_error_turn(&e);
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    // 放弃前把错误写进历史（否则这条 user 就没人应答了，见 `push_error_turn`）
-                    self.push_error_turn(&e);
-                    return Err(e);
-                }
+    /// 附件失效、文档超额或上下文溢出时，尝试修复当前会话。只有实际改变了输入才重试。
+    fn recover(&mut self, error: &LlmError) -> bool {
+        if error.is_stale_file_error() && self.downgrade_file_blocks() {
+            crate::notice::warn(format!(
+                "file_id 已失效，已把历史里的图片降级为占位文本并重试：{error}"
+            ));
+        } else if error.is_file_limit_error() && self.enforce_document_budget(true) {
+            crate::notice::warn(format!(
+                "请求里的文档块超过每请求上限，已降级最老的几个并重试：{error}"
+            ));
+        } else if error.is_context_overflow()
+            && self.config.compaction.as_ref().is_some_and(|c| c.auto)
+        {
+            let (stats, events) = self.compact_context(Some(context::CompactMode::Auto));
+            send_compacted(&self.bus, &events, "overflow");
+            if stats.tools == 0 && stats.turns == 0 {
+                crate::notice::warn(
+                    "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
+                );
+                return false;
             }
-        };
-        let Some((result, thought_ms)) = called else {
-            return Ok(None);
-        };
+            crate::notice::warn(format!(
+                "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
+                stats.tools, stats.turns
+            ));
+        } else {
+            return false;
+        }
+        true
+    }
 
-        let tool_calls = result.tool_calls.clone();
-        self.usage.record(&result.usage);
-        bus.emit(Topic::UsageUpdated, || {
+    /// 每次成功请求仅提交一次。用量必须先于压缩入账，压缩后的旧水位才会在恢复时失效。
+    fn commit_reply(&mut self, result: &LlmResult, draft: Draft, effort: Option<String>) {
+        self.usage = self.usage.next(&result.usage);
+        self.bus.emit(Topic::UsageUpdated, || {
             let current = result.usage.total_tokens;
             let total = match (self.reported_total(), current) {
                 (Some(a), Some(b)) => Some(a.saturating_add(b)),
@@ -2034,107 +2054,27 @@ impl Session {
             json!({"usage":result.usage,"calls":self.usage.calls,"reported_total_tokens":total})
         });
         // 新的一次真上报到了 → 水位重新可信（之前的压缩 / `/clear` 已经体现在这个数上）
-        self.context.compaction.watermark_stale = false;
+        self.context_mut().compaction.watermark_stale = false;
         // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
         // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
         // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
         let (_stats, events) = self.compact_context(None);
-        send_compacted(bus, &events, "automatic");
-        self.push_message(Message {
+        send_compacted(&self.bus, &events, "automatic");
+        let message = Message {
             role: "assistant".into(),
-            content: result
-                .content
-                .as_deref()
-                .map(|c| Content::Text(c.to_string())),
-            tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
+            content: result.content.clone().map(Content::Text),
+            tool_calls: (!result.tool_calls.is_empty()).then(|| result.tool_calls.clone()),
             reasoning_content: result.reasoning_content.clone(),
-            thought_ms,
+            thought_ms: draft.thought_ms,
             // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
             model: Some(self.llm.model.clone()),
-            effort: effort.clone(),
+            effort,
             // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
             usage: Some(result.usage.clone()),
             ..Default::default()
-        });
-        Ok(Some(StepResult {
-            answer: result.content,
-            tool_calls,
-        }))
-    }
-
-    /// 一次模型调用（流式 / 非流式两条路）；`Ok(None)` = 请求期间被取消（不 push 任何消息，
-    /// 收尾由 `aturn` 统一做）。增量经本会话的 [`EventBus`] 推。
-    async fn model_call(
-        &mut self,
-        input: &crate::event::Event,
-        specs: &[Value],
-        request_options: RequestOptions<'_>,
-    ) -> Result<Option<(LlmResult, Option<u64>)>, LlmError> {
-        // 取消信号住在 `self`：先 clone 出来（`Arc`），后面就不必再借 `self`。
-        let cancel = self.cancel.clone();
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let bus = self.bus.clone();
-        // 流式与否交给 `complete` 自己定（它看 `request_options`）——这里只管把增量翻成事件；
-        // 非流式时这个闭包压根不会被调用。
-        use crate::sync::LockExt;
-        let draft = std::sync::Arc::new(std::sync::Mutex::new(Draft {
-            attempt: 1,
-            ..Default::default()
-        }));
-        let retry = draft.clone();
-        let weak = bus.weak();
-        let _guard = bus
-            .sink("retry/scheduled", move |_| {
-                if let Some(bus) = weak.get() {
-                    let mut d = retry.lock_ok();
-                    d.discard(&bus, "failed");
-                    d.attempt += 1;
-                }
-            })
-            .expect("retry topic");
-        let request;
-        let messages = if input.replace_history {
-            input.messages.as_slice()
-        } else if input.messages.is_empty() {
-            self.context.messages()
-        } else {
-            request = [self.context.messages(), input.messages.as_slice()].concat();
-            &request
         };
-        let call = self
-            .llm
-            .complete(messages, specs, request_options, |chunk| match chunk {
-                ChunkEvent::ContentDelta(d) => {
-                    draft.lock_ok().delta(&bus, false, &d);
-                }
-                ChunkEvent::ReasoningDelta(d) => {
-                    draft.lock_ok().delta(&bus, true, &d);
-                }
-                ChunkEvent::ToolCallDelta { .. } => {
-                    draft.lock_ok().start(&bus);
-                }
-            });
-        let outcome = tokio::select! {
-            result = call => result.map(Some),
-            _ = cancel.cancelled() => Ok(None),
-        };
-        let mut d = draft.lock_ok();
-        d.end_thought(&bus);
-        if matches!(&outcome, Ok(Some(_))) {
-            self.draft = d.id.take().map(|id| (id, d.attempt));
-        } else {
-            d.discard(
-                &bus,
-                if outcome.is_err() {
-                    "failed"
-                } else {
-                    "cancelled"
-                },
-            );
-        }
-        outcome.map(|result| result.map(|reply| (reply, d.thought_ms)))
+        let id = self.record(EntryData::from_message(message.clone()));
+        self.push_view(message, id, draft.id.map(|id| (id, draft.attempt)));
     }
 
     /// 执行**一批** `tool_calls` 并把结果回填进历史（模型要的、或历史里悬空的，都走这条）。
@@ -2190,7 +2130,7 @@ impl Session {
             msg.attachments = attachments;
             let spill = out.body.spill.clone();
             if let Some(path) = &spill {
-                self.context
+                self.context_mut()
                     .compaction
                     .events
                     .push(context::CompactEvent::tool(name, path));
@@ -2638,7 +2578,7 @@ impl Session {
     }
 
     fn downgrade_file_blocks(&mut self) -> bool {
-        let (changed, stale_ids) = self.context.downgrade_file_blocks();
+        let (changed, stale_ids) = self.context_mut().downgrade_file_blocks();
         if changed {
             self.bus
                 .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
@@ -2657,7 +2597,7 @@ impl Session {
             .filter(|e| e.kind == FileKind::Doc)
             .map(|e| e.file_id.as_str())
             .collect();
-        let changed = self.context.limit_files(&docs, all_parts);
+        let changed = Arc::make_mut(&mut self.context).limit_files(&docs, all_parts);
         if changed > 0 {
             self.bus
                 .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
@@ -2928,7 +2868,7 @@ impl Session {
             }
         };
 
-        self.context.rebase(fix);
+        self.context_mut().rebase(fix);
         for e in &mut self.journal.entries {
             let (p, text) = match &mut e.data {
                 EntryData::TurnCompaction(c) | EntryData::SessionCompaction(c) => {
@@ -3089,7 +3029,7 @@ impl Session {
     ) -> (context::CompactStats, Vec<context::CompactEvent>) {
         self.flush_usage();
         let protect_active = mode.is_none() && self.follow_up.state.lock_ok().turn.is_some();
-        let (stats, events, ops) = self.context.compact(
+        let (stats, events, ops) = Arc::make_mut(&mut self.context).compact(
             &self.config,
             &self.path,
             self.journal.entries.len() + self.persist.id_offset + 1,
@@ -3278,18 +3218,19 @@ impl Session {
 
     /// 在同一条父链上恢复提示词、用量、压缩事件和每个 owner 的最新快照。
     fn replay_state(&mut self) -> Result<(), String> {
+        let context = Arc::make_mut(&mut self.context);
         let mut system: Option<crate::config::SystemPrompt> = None;
         let mut usage: Option<UsageTracker> = None;
         let mut tools = std::collections::BTreeMap::new();
         for entry in crate::entry::walk(&self.journal, None)? {
             if let Some(ev) = entry.data.event() {
                 if let EntryData::SessionCompaction(c) = &entry.data {
-                    self.context.compaction.windows.push(c.path.clone());
+                    context.compaction.windows.push(c.path.clone());
                 }
-                self.context.compaction.events.push(ev);
+                context.compaction.events.push(ev);
                 // 工具首次返回的截断预览没有改写已有上下文。
                 if !matches!(entry.data, EntryData::Tool { .. }) {
-                    self.context.compaction.watermark_stale = true;
+                    context.compaction.watermark_stale = true;
                 }
             }
             match &entry.data {
@@ -3315,8 +3256,8 @@ impl Session {
                     }
                 }
                 EntryData::Usage { usage: u } => {
-                    usage = Some(u.clone());
-                    self.context.compaction.watermark_stale = false;
+                    usage = Some(*u);
+                    context.compaction.watermark_stale = false;
                 }
                 EntryData::State { owner, data }
                     if data.get("tools").is_some_and(Value::is_object)
@@ -3328,10 +3269,10 @@ impl Session {
             }
         }
         if let Some(prompt) = system {
-            self.context.prompt = prompt;
+            context.prompt = prompt;
         }
         if let Some(usage) = usage {
-            self.usage_written = Some(usage.clone());
+            self.usage_written = Some(usage);
             self.usage = usage;
         }
         for (owner, data) in tools {
@@ -3388,10 +3329,8 @@ impl Session {
 
     fn flush_usage(&mut self) {
         if self.usage_written.as_ref() != Some(&self.usage) {
-            self.record(EntryData::Usage {
-                usage: self.usage.clone(),
-            });
-            self.usage_written = Some(self.usage.clone());
+            self.record(EntryData::Usage { usage: self.usage });
+            self.usage_written = Some(self.usage);
         }
     }
 
@@ -3461,7 +3400,7 @@ impl Session {
     pub fn clear_window(&mut self) -> std::io::Result<usize> {
         let before = self.context.messages().len();
         self.flush_usage();
-        let ops = self.context.clear(
+        let ops = Arc::make_mut(&mut self.context).clear(
             &self.config,
             &self.path,
             self.journal.entries.len() + self.persist.id_offset + 1,
@@ -3630,7 +3569,7 @@ impl Session {
                 inbox.bus = bus.weak();
                 inbox
             },
-            context: Context::new(system),
+            context: Arc::new(Context::new(system)),
             history_cache: std::sync::Mutex::new(None),
             journal: crate::entry::Journal {
                 // header 记的是**会话的** cwd（`config.cwd` > 进程 cwd）：`-r` / `Attach::Latest`
@@ -3654,7 +3593,6 @@ impl Session {
             model_infos: None,
             model_info_resolved: false,
             bus,
-            draft: None,
             resumed: false,
 
             cancel,
@@ -3662,7 +3600,7 @@ impl Session {
         // 视图第 0 条（system prompt）也要有对应的 entry，否则 `save` 的"只追加"判断永远不成立
         let first = session.context.messages()[0].clone();
         let id = session.record(EntryData::from_message(first));
-        session.context.system_id(id);
+        session.context_mut().system_id(id);
         session.attach_routes();
         #[cfg(feature = "wasm")]
         if !session.state.extension_notes().is_empty() && session.refresh_capabilities() {
@@ -6245,7 +6183,7 @@ mod tests {
             ),
         );
         tool.compaction = Some(Compaction::tool(&spill));
-        s.push_view(tool, None);
+        s.push_view(tool, None, None);
 
         // 轮次级：落盘的是整段原文（JSON 数组，首条是 user）
         let raws = [
@@ -6266,7 +6204,7 @@ mod tests {
         let mut summary =
             Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
         summary.compaction = Some(Compaction::turn(Some(&turn), Some(3)));
-        s.push_view(summary, None);
+        s.push_view(summary, None, None);
 
         let full = s.history();
         let expanded = full
@@ -6303,7 +6241,7 @@ mod tests {
         let mut summary =
             Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
         summary.compaction = Some(Compaction::turn(Some(&turn), Some(3)));
-        s.push_view(summary, None);
+        s.push_view(summary, None, None);
         std::fs::remove_file(&turn).unwrap();
 
         let full = s.history();
@@ -6650,15 +6588,15 @@ mod tests {
     #[test]
     fn context_tokens_drops_stale_report_until_next_usage() {
         let mut s = session();
-        s.usage.record(&usage(50_000));
+        s.usage = s.usage.next(&usage(50_000));
         assert_eq!(s.context_tokens(), Some(50_000));
-        s.context.compaction.watermark_stale = true;
+        s.context_mut().compaction.watermark_stale = true;
         assert_eq!(s.context_tokens(), None);
         let report = s.usage_report();
         assert!(report.contains("待下一次 API 上报"), "{report}");
-        // 新的 API 上报到了（usage.record + 清 stale）→ 又有了
-        s.usage.record(&usage(9_000));
-        s.context.compaction.watermark_stale = false;
+        // 新的 API 上报到了（usage.next + 清 stale）→ 又有了
+        s.usage = s.usage.next(&usage(9_000));
+        s.context_mut().compaction.watermark_stale = false;
         assert_eq!(s.context_tokens(), Some(9_000));
     }
 
@@ -6681,7 +6619,7 @@ mod tests {
         s.push_user("第二问");
         s.push_message(Message::assistant("第二答"));
         // 服务器报了一个远超软阈值的数（跟真实历史无关，这就是“旧水位”）
-        s.usage.record(&usage(50_000));
+        s.usage = s.usage.next(&usage(50_000));
 
         // 手动压（跳过水位）——真压了东西，于是水位作废
         let manual = s.compact(context::CompactMode::Auto);
@@ -6702,8 +6640,8 @@ mod tests {
         );
 
         // 来了一次真上报（aturn 里也会这么清）→ 水位重新可信
-        s.usage.record(&usage(50_000));
-        s.context.compaction.watermark_stale = false;
+        s.usage = s.usage.next(&usage(50_000));
+        s.context_mut().compaction.watermark_stale = false;
         s.push_user("再继续");
         s.push_message(Message::assistant("好"));
         let (stats, _) = s.compact_context(None);
@@ -6726,7 +6664,7 @@ mod tests {
         s.push_message(Message::assistant("甲"));
         s.push_user("二");
         s.push_message(Message::assistant("乙"));
-        s.usage.record(&usage(50_000));
+        s.usage = s.usage.next(&usage(50_000));
         s.save().expect("save");
 
         // 没压过 → 水位可信
@@ -7092,7 +7030,7 @@ mod tests {
         };
         let mut s = Session::new(&config, Some(path.as_path()), llm(), registry());
         s.push_user("hi");
-        s.usage.record(&Usage {
+        s.usage = s.usage.next(&Usage {
             prompt_tokens: Some(1_234),
             ..Default::default()
         });
@@ -7118,7 +7056,7 @@ mod tests {
         // 走 `push_message`：真代码只这么加消息 —— 直接往 `messages`
         // 里塞会和 entry 流分叉，而「每事件落盘」之后 `save` 不再无条件从视图重建。
         s.push_message(Message::assistant("好的"));
-        s.usage.record(&usage(10));
+        s.usage = s.usage.next(&usage(10));
         s.save().expect("save");
 
         let back = Session::load(&path, &config, llm(), registry()).expect("load");
@@ -7456,9 +7394,13 @@ mod tests {
     /// 用量是「最近一次上报值 + calls 累计」（不求和）。
     #[test]
     fn usage_tracker_overwrites_tokens_but_counts_calls() {
-        let mut t = UsageTracker::default();
-        t.record(&usage(10));
-        t.record(&usage(30));
+        let first = UsageTracker::default().next(&usage(10));
+        let t = first.next(&usage(30));
+        assert_eq!(first.calls, 1);
+        assert_eq!(first.prompt_tokens, Some(10));
+        let empty = first.next(&Usage::default());
+        assert_eq!(empty.calls, 2);
+        assert_eq!(empty.prompt_tokens, None);
         assert_eq!(t.prompt_tokens, Some(30));
         assert_eq!(t.calls, 2);
         let json = serde_json::to_string(&t).unwrap();
@@ -7944,6 +7886,25 @@ mod audit_replay {
     }
 
     #[test]
+    fn context_snapshots_survive_append_and_archive() {
+        let c = Case::new("snapshots");
+        let mut session = c.make("main");
+        session.push_user("question");
+        let question = session.context().clone();
+        assert!(std::sync::Arc::ptr_eq(&question, session.context()));
+        session.push_message(Message::assistant("answer"));
+        let answered = session.context().clone();
+        assert!(!std::sync::Arc::ptr_eq(&question, &answered));
+        session.clear_window().unwrap();
+        assert!(question.needs_reply());
+        assert_eq!(question.messages().len(), 2);
+        assert_eq!(answered.messages()[2].content_text(), "answer");
+        assert!(answered.compaction().windows.is_empty());
+        assert_eq!(session.context().compaction().windows.len(), 1);
+        assert_eq!(session.history()[2].content_text(), "answer");
+    }
+
+    #[test]
     fn fork_retry_and_clear_keep_local_entry_ids_aligned() {
         let c = Case::new("fork-retry-clear");
         let mut parent = c.make("parent");
@@ -7978,11 +7939,62 @@ mod audit_replay {
     }
 
     #[tokio::test]
+    async fn overflow_reuses_step_input_and_commits_only_the_successful_reply() {
+        let mut c = Case::new("step-retry");
+        let (url, requests) = crate::llm::tests::recording_endpoint(vec![
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ncontext_length_exceeded",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":42}}",
+        ]);
+        c.0.base_url = url;
+        c.0.max_retries = 0;
+        let mut s = c.make("main");
+        s.model_info_resolved = true;
+        s.push_user("previous");
+        s.push_message(Message::assistant("answer"));
+        let before = s.context().clone();
+        let usage = s.usage;
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _sub = s
+            .on("step/started", move |ev, _| {
+                let n = steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ev.messages.push(Message::user(format!("observation {n}")));
+                Ok(())
+            })
+            .unwrap();
+        s.aturn(
+            "task",
+            None,
+            None,
+            RequestOptions::default().with_stream(Some(false)),
+        )
+        .await
+        .unwrap();
+        let first = requests.try_recv().unwrap();
+        let second = requests.try_recv().unwrap();
+        assert_ne!(first["messages"], second["messages"]);
+        for request in [first, second] {
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages[messages.len() - 2]["content"], "task");
+            assert_eq!(messages.last().unwrap()["content"], "observation 0");
+        }
+        assert!(before.compaction().events.is_empty());
+        assert_eq!(s.context().compaction().events.len(), 1);
+        assert_eq!(usage.calls, 0);
+        assert_eq!(s.usage.calls, 1);
+        assert_eq!(s.context_tokens(), Some(42));
+        s.save().unwrap();
+        let restored = c.open(&s.path);
+        assert_eq!(restored.usage, s.usage);
+        assert_eq!(hist(&restored), ["previous", "answer", "task", "ok"]);
+    }
+
+    #[tokio::test]
     async fn step_replacement_does_not_change_persisted_context() {
         let mut c = Case::new("temporary-input");
-        c.0.base_url = crate::llm::tests::fake_sse_endpoint(
+        let (url, requests) = crate::llm::tests::recording_endpoint(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}",
-        );
+        ]);
+        c.0.base_url = url;
         let mut s = c.make("main");
         s.model_info_resolved = true;
         s.push_user("previous");
@@ -8002,6 +8014,10 @@ mod audit_replay {
         )
         .await
         .unwrap();
+        assert_eq!(
+            requests.try_recv().unwrap()["messages"],
+            json!([{"role":"user","content":"transient observation"}])
+        );
         s.save().unwrap();
         let back = c.open(&s.path);
         assert_eq!(hist(&back), hist(&s));

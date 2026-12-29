@@ -450,7 +450,7 @@ impl Pie {
 
     /// 累计用量（调用次数 / token / 命中缓存的 token）。
     pub fn usage(&self) -> UsageTracker {
-        self.inner.usage.lock_ok().clone()
+        *self.inner.usage.lock_ok()
     }
 
     /// 端点可用模型 id。
@@ -735,7 +735,7 @@ impl Pie {
 
     /// 当前会话**自己**的用量（没会话 → `None`）。
     pub fn session_usage(&self) -> Option<UsageTracker> {
-        self.with_session(|s| s.usage.clone())
+        self.with_session(|s| s.usage)
     }
 
     /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）。
@@ -1482,22 +1482,20 @@ impl Inner {
     /// 把会话的用量并进 `Pie`：**token 覆盖**（取最近一次，与 `Session.usage` / TUI 同口径），
     /// `calls` 累加。
     fn record_session_usage(&self, calls: i64, last: &UsageTracker) {
-        let mut u = self.usage.lock_ok();
-        u.calls += calls;
-        fn take(dst: &mut Option<i64>, src: Option<i64>) {
-            if src.is_some() {
-                *dst = src;
-            }
-        }
-        take(&mut u.prompt_tokens, last.prompt_tokens);
-        take(&mut u.completion_tokens, last.completion_tokens);
-        take(&mut u.total_tokens, last.total_tokens);
-        take(&mut u.prompt_cache_hit_tokens, last.prompt_cache_hit_tokens);
-        take(
-            &mut u.prompt_cache_miss_tokens,
-            last.prompt_cache_miss_tokens,
-        );
-        take(&mut u.reasoning_tokens, last.reasoning_tokens);
+        let mut previous = self.usage.lock_ok();
+        *previous = UsageTracker {
+            calls: previous.calls.saturating_add(calls),
+            prompt_tokens: last.prompt_tokens.or(previous.prompt_tokens),
+            completion_tokens: last.completion_tokens.or(previous.completion_tokens),
+            total_tokens: last.total_tokens.or(previous.total_tokens),
+            prompt_cache_hit_tokens: last
+                .prompt_cache_hit_tokens
+                .or(previous.prompt_cache_hit_tokens),
+            prompt_cache_miss_tokens: last
+                .prompt_cache_miss_tokens
+                .or(previous.prompt_cache_miss_tokens),
+            reasoning_tokens: last.reasoning_tokens.or(previous.reasoning_tokens),
+        };
     }
 }
 
@@ -1641,7 +1639,8 @@ impl Inner {
 
     /// 记一次成功调用的用量。
     fn record_usage(&self, usage: &Usage) {
-        self.usage.lock_ok().record(usage);
+        let mut previous = self.usage.lock_ok();
+        *previous = previous.next(usage);
     }
 
     /// 生效的模型：按次覆盖 > 这个 `Pie` 的默认（`config.model`，可被 `Pie::model` 改）。
