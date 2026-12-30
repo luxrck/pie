@@ -276,16 +276,18 @@ impl PyPie {
         Ok(self.read()?.session_dir().map(|p| p.display().to_string()))
     }
 
-    /// 调用当前模型生成语义摘要，返回折叠的消息数。
+    /// 调用当前模型生成语义摘要，另发一次请求测量用量，返回折叠的消息数。
     fn compact(&self, py: Python<'_>) -> PyResult<usize> {
         let mut pie = self.write()?;
         py.detach(|| crate::runtime().block_on(pie.compact()))
             .map_err(crate::pie_error)
     }
 
-    /// `/clear`（= Rust `Pie::clear`）：本地归档较早的消息。返回累计归档块数。
-    fn clear(&self) -> PyResult<usize> {
-        self.write()?.clear().map_err(pie_error)
+    /// `/clear`（= Rust `Pie::clear`）：归档较早的消息并向模型查询用量。返回累计归档块数。
+    fn clear(&self, py: Python<'_>) -> PyResult<usize> {
+        let mut pie = self.write()?;
+        py.detach(|| crate::runtime().block_on(pie.clear()))
+            .map_err(pie_error)
     }
 
     /// 每条 item 的步数上限（= Rust `Pie::max_steps`）：对派生句柄上的每次 `chat` 都成立。

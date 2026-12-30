@@ -21,9 +21,21 @@ fn agent_at(
 
 const SUMMARY: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"已确认两项约束，下一步验证。\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110}}";
 
+const MEASURED: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":null},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":321,\"completion_tokens\":1,\"total_tokens\":322}}";
+
+async fn clear(s: &mut Pie) -> std::io::Result<usize> {
+    let config = Config {
+        base_url: crate::llm::tests::fake_sse_endpoint(MEASURED),
+        max_retries: 0,
+        ..s.config.clone()
+    };
+    s.llm = LlmClient::new(&config).unwrap();
+    s.clear().await
+}
+
 async fn summarize(s: &mut Pie) -> usize {
     let config = Config {
-        base_url: crate::llm::tests::fake_sse_endpoint(SUMMARY),
+        base_url: crate::llm::tests::recording_endpoint(vec![SUMMARY, MEASURED]).0,
         max_retries: 0,
         ..s.config.clone()
     };
@@ -1133,8 +1145,8 @@ fn invalid_arguments_are_reported_without_running_the_tool() {
 
 /// `/clear`：把当前窗口写进会话目录的 `windows/`、只留「system + 各窗口块的摘要/指针」，
 /// 而且这段历史**能经 `full_history` 原样展开回来**（归档不能丢信息）。
-#[test]
-fn clear_window_archives_and_expands_back() {
+#[tokio::test]
+async fn clear_window_archives_and_expands_back() {
     let _g = env_lock();
     let dir = pie_dir_tmp("clear");
     let mut s = agent_at(
@@ -1159,7 +1171,7 @@ fn clear_window_archives_and_expands_back() {
     });
     s.push_user("第二问");
 
-    assert_eq!(s.clear().expect("归档成功"), 1, "一个窗口块");
+    assert_eq!(clear(&mut s).await.expect("归档成功"), 1, "一个窗口块");
 
     // 新窗口 = system（重建）+ 归档指针 + 未回答的提问
     assert_eq!(
@@ -1234,7 +1246,7 @@ fn clear_window_archives_and_expands_back() {
     assert_eq!(roles, ["system", "user", "assistant", "user"], "{roles:?}");
 
     // 第二次 /clear：新窗口里没东西可归档 → 块数不变
-    assert_eq!(s.clear().expect("再来一次"), 1);
+    assert_eq!(clear(&mut s).await.expect("再来一次"), 1);
     assert_eq!(s.session.windows().count(), 1);
 }
 
@@ -1244,8 +1256,8 @@ fn clear_window_archives_and_expands_back() {
 ///
 /// 顺带钉住两件事：载入时**同一块不要两份摘要**（账本投影一份 + `windows` 重建一份）、
 /// 重开后的 `save` 不把压缩流水整条重写。
-#[test]
-fn a_second_clear_window_survives_a_reload() {
+#[tokio::test]
+async fn a_second_clear_window_survives_a_reload() {
     let _g = env_lock();
     let dir = pie_dir_tmp("clear-twice");
     // 开着会话级压缩（= 载入时会从 `windows` 重建摘要，去重那条路才跑得到）
@@ -1259,12 +1271,12 @@ fn a_second_clear_window_survives_a_reload() {
     let mut s = agent_at(dir.join("s.jsonl"), &config, &storage(), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
-    assert_eq!(s.clear().expect("归档成功"), 1, "一个窗口块");
+    assert_eq!(clear(&mut s).await.expect("归档成功"), 1, "一个窗口块");
 
     // 新窗口里再聊两句：这一段才是第二次 `/clear` 要归档的东西
     s.push_user("第二问");
     s.push_message(Message::assistant("第二答"));
-    assert_eq!(s.clear().expect("再来一次"), 2, "两个窗口块");
+    assert_eq!(clear(&mut s).await.expect("再来一次"), 2, "两个窗口块");
     assert_eq!(
         s.session.context().messages().len(),
         3,
@@ -1920,8 +1932,8 @@ fn store_copy_lands_under_a_staging_session_too() {
     );
 }
 
-#[test]
-fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
+#[tokio::test]
+async fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
     let _g = env_lock();
     let dir = pie_dir_tmp("win");
     let path = dir.join("s");
@@ -1940,7 +1952,7 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
             ..Default::default()
         });
     }
-    s.clear().unwrap();
+    clear(&mut s).await.unwrap();
     s.push_user("当前问题");
     s.save().unwrap();
     let saved = serde_json::to_value(&s.session.context().messages()[1..]).unwrap();
@@ -2381,10 +2393,8 @@ fn windows_report_paths_and_delete_guard() {
     assert!(Session::acquire_lease(&dir).is_err());
 }
 
-/// 压缩 / `/clear` 之后旧 `prompt_tokens` 已过时：`context_tokens()` 返回 `None`
-/// （状态栏据此立即把上下文环降成空，不拿旧值当现状）；新一次 API 上报后恢复。
-#[test]
-fn context_tokens_drops_stale_report_until_next_usage() {
+#[tokio::test]
+async fn clear_measures_context_until_next_usage() {
     let mut s = session();
     s.config.compaction = Some(config::CompactionConfig {
         keep_last_turns: 0,
@@ -2396,11 +2406,9 @@ fn context_tokens_drops_stale_report_until_next_usage() {
         ..Message::assistant("a")
     });
     assert_eq!(s.session.context_tokens(), Some(50_000));
-    s.clear().unwrap();
-    assert_eq!(s.session.context_tokens(), None);
-    assert_eq!(s.session.usage, usage(50_000));
-    let report = s.usage_report();
-    assert!(report.contains("待下一次 API 上报"), "{report}");
+    clear(&mut s).await.unwrap();
+    assert_eq!(s.session.context_tokens(), Some(321));
+    assert_eq!(s.session.usage.completion_tokens, Some(1));
     s.push_user("next");
     s.push_message(Message {
         usage: Some(usage(9_000)),
@@ -2409,10 +2417,8 @@ fn context_tokens_drops_stale_report_until_next_usage() {
     assert_eq!(s.session.context_tokens(), Some(9_000));
 }
 
-/// **手动 `/compact` 之后旧水位作废** —— 否则下一句（用户实际遇到的那个“继续”）
-/// 会因“水位超过软阈值”再自动压一次（因为服务器报的那个数不会因压缩而变小）。
 #[tokio::test]
-async fn manual_compact_invalidates_the_watermark() {
+async fn manual_compact_replaces_the_watermark() {
     let root = std::env::temp_dir().join(format!("pie-watermark-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let store = crate::Storage::at(&root);
@@ -2434,29 +2440,38 @@ async fn manual_compact_invalidates_the_watermark() {
         ..Message::assistant("第二答")
     });
 
-    // 手动压（跳过水位）——真压了东西，于是水位作废
     assert_eq!(summarize(&mut s).await, 4);
-    assert!(
-        s.session.context_tokens().is_none(),
-        "压过之后水位就必须标成过时"
+    assert_eq!(s.session.context_tokens(), Some(321));
+    let (url, requests) = crate::llm::tests::recording_endpoint(vec![SUMMARY]);
+    s.llm = LlmClient::new(&Config {
+        base_url: url,
+        max_retries: 0,
+        ..config
+    })
+    .unwrap();
+    s.model_info_resolved = true;
+    s.turn(
+        "继续",
+        None,
+        None,
+        RequestOptions::default().with_stream(Some(false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.session.compactions().len(), 1);
+    assert_eq!(
+        requests.try_recv().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        "继续"
     );
-
-    // 用户接着说话（这就是他遇到的“继续”）：又一轮变“已完成”
-    s.push_user("继续");
-    s.push_message(Message::assistant("好的"));
-    assert_eq!(s.session.context_tokens(), None);
-    // 来了一次真上报（turn 里也会这么清）→ 水位重新可信
-    s.push_user("再继续");
-    s.push_message(Message {
-        usage: Some(usage(50_000)),
-        ..Message::assistant("好")
-    });
-    assert_eq!(s.session.context_tokens(), Some(50_000));
+    assert_eq!(s.session.context_tokens(), Some(100));
 }
 
-/// `-r` 回来时同样要判：日志里“压缩”晚于“最后一次用量上报” → 那个上报数是旧水位。
 #[tokio::test]
-async fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
+async fn load_restores_measured_usage_after_compaction() {
     let root = std::env::temp_dir().join(format!("pie-wm-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let store = crate::Storage::at(&root);
@@ -2485,14 +2500,11 @@ async fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
         "未压过的会话，上报值仍然可信"
     );
 
-    // 压一次再落盘 → 下次载入必须标成过时
+    // 重新载入时使用压缩后测量的用量。
     assert!(summarize(&mut s).await > 0);
     s.save().expect("save");
     let after = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
-    assert!(
-        after.session.context_tokens().is_none(),
-        "压缩晚于上报 → 水位过时"
-    );
+    assert_eq!(after.session.context_tokens(), Some(321));
 }
 
 /// 扩展排的队：**排队档**在 `submit` 时**不生效**（回执只说「已受理」），到 apply point 才落地；
@@ -4683,8 +4695,8 @@ mod audit_replay {
         }
     }
 
-    #[test]
-    fn context_snapshots_survive_append_and_archive() {
+    #[tokio::test]
+    async fn context_snapshots_survive_append_and_archive() {
         let c = Case::new("snapshots");
         let mut agent = c.make("main");
         agent.push_user("question");
@@ -4693,7 +4705,7 @@ mod audit_replay {
         agent.push_message(Message::assistant("answer"));
         let answered = agent.session.context().clone();
         assert!(!std::sync::Arc::ptr_eq(&question, &answered));
-        agent.clear().unwrap();
+        clear(&mut agent).await.unwrap();
         assert!(question.needs_reply());
         assert_eq!(question.messages().len(), 2);
         assert_eq!(answered.messages()[2].content_text(), "answer");
@@ -4706,8 +4718,8 @@ mod audit_replay {
         ctx.messages().iter().map(|m| m.id.as_deref()).collect()
     }
 
-    #[test]
-    fn fork_retry_and_clear_keep_local_entry_ids_aligned() {
+    #[tokio::test]
+    async fn fork_retry_and_clear_keep_local_entry_ids_aligned() {
         let c = Case::new("fork-retry-clear");
         let mut parent = c.make("parent");
         parent.push_user("parent input");
@@ -4739,7 +4751,7 @@ mod audit_replay {
             EntryData::Drop { target } if target == &failed
         ));
         child.push_message(Message::assistant("recovered"));
-        assert_eq!(child.clear().unwrap(), 1);
+        assert_eq!(clear(&mut child).await.unwrap(), 1);
         child.push_user("next");
         child.save().unwrap();
         let back = c.open(&child.session.path);
@@ -4867,7 +4879,8 @@ mod audit_replay {
     async fn clear_and_compact_keep_the_same_completed_turns_and_pending_tools() {
         for keep in [0, 1, 2] {
             let mut c = Case::new(&format!("retention-{keep}"));
-            let (url, requests) = crate::llm::tests::recording_endpoint(vec![SUMMARY]);
+            let (url, requests) =
+                crate::llm::tests::recording_endpoint(vec![MEASURED, SUMMARY, MEASURED]);
             c.0.base_url = url;
             c.0.max_retries = 0;
             c.0.compaction = (keep != 1).then_some(config::CompactionConfig {
@@ -4888,9 +4901,8 @@ mod audit_replay {
                 let count = (3 - keep) * 2;
                 let before = s.session.context().clone();
                 if name == "clear" {
-                    assert_eq!(s.clear().unwrap(), 1);
-                    assert_eq!(s.clear().unwrap(), 1);
-                    assert!(requests.try_recv().is_err());
+                    assert_eq!(s.clear().await.unwrap(), 1);
+                    assert_eq!(s.clear().await.unwrap(), 1);
                 } else {
                     assert_eq!(s.compact().await.unwrap(), count);
                     let request = requests.try_recv().unwrap();
@@ -4900,9 +4912,26 @@ mod audit_replay {
                     assert!(request.get("tools").is_none());
                     assert_eq!(s.compact().await.unwrap(), 0);
                 }
+                let probe = requests.try_recv().unwrap();
+                assert_eq!(probe["max_tokens"], 1);
+                assert_ne!(probe["stream"], true);
+                assert_eq!(
+                    probe["messages"],
+                    json!(
+                        s.session
+                            .context()
+                            .messages()
+                            .iter()
+                            .map(Message::to_api)
+                            .collect::<Vec<_>>()
+                    )
+                );
+                assert_eq!(probe["tools"], json!(s.registry.tool_specs()));
+                assert!(requests.try_recv().is_err());
                 s.save().unwrap();
                 let back = c.open(&s.session.path);
                 for agent in [&s, &back] {
+                    assert_eq!(agent.session.context_tokens(), Some(321));
                     let ctx = agent.session.context();
                     assert_eq!(agent.session.compactions().len(), 1);
                     assert_eq!(agent.session.compactions()[0].folded, count);
@@ -4914,6 +4943,30 @@ mod audit_replay {
                     assert!(ctx.needs_reply());
                     assert_eq!(hist(agent), full);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_measurement_preserves_fold_without_old_usage() {
+        for (i, reply) in [
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nbad",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[]}",
+        ].into_iter().enumerate() {
+            let mut c = Case::new(&format!("measurement-error-{i}"));
+            let (url, requests) = crate::llm::tests::recording_endpoint(vec![reply, MEASURED]);
+            c.0.base_url = url;
+            let mut s = c.make("main");
+            s.push_user("question");
+            s.push_message(Message {usage: Some(usage(10_000)), ..Message::assistant("answer")});
+            assert_eq!(s.clear().await.unwrap(), 1);
+            assert_eq!(requests.try_iter().count(), 1);
+            s.save().unwrap();
+            let restored = c.open(&s.session.path);
+            for agent in [&s, &restored] {
+                assert_eq!(agent.session.usage, Usage::default());
+                assert_eq!(agent.session.compactions().len(), 1);
+                assert_eq!(hist(agent), ["question", "answer"]);
             }
         }
     }
@@ -5063,12 +5116,12 @@ mod audit_replay {
         assert!(hist(&c.open(&dir)).is_empty());
     }
 
-    #[test]
-    fn fork_pins_unsaved_clear_and_preserves_hidden_injection() {
+    #[tokio::test]
+    async fn fork_pins_unsaved_clear_and_preserves_hidden_injection() {
         let c = Case::new("pin-fork");
         let mut parent = c.sdk("parent");
         parent.inject("test", "hidden", false);
-        parent.clear().unwrap();
+        clear(&mut parent).await.unwrap();
         let child = parent.fork(Inherit::Forked, Name::Id("child")).unwrap();
         let check = |m: &Message| {
             assert_eq!(m.content_text(), "hidden");
@@ -5152,14 +5205,14 @@ mod audit_replay {
         assert!(crate::inbox::lookup(&dir).is_none());
     }
 
-    #[test]
-    fn identical_windows_replay_once_per_clear() {
+    #[tokio::test]
+    async fn identical_windows_replay_once_per_clear() {
         let c = Case::new("identical");
         let mut s = c.make("main");
         for _ in 0..2 {
             s.push_user("same");
             s.push_message(Message::assistant("done"));
-            s.clear().unwrap();
+            clear(&mut s).await.unwrap();
         }
         s.save().unwrap();
         assert_eq!(
@@ -5171,17 +5224,17 @@ mod audit_replay {
         assert_eq!(hist(&back), ["same", "done", "same", "done"]);
     }
 
-    #[test]
-    fn corrupt_shared_archive_recovers_the_entire_fork_window_twice() {
+    #[tokio::test]
+    async fn corrupt_shared_archive_recovers_the_entire_fork_window_twice() {
         let c = Case::new("shared-prefix");
         let mut parent = c.make("parent");
         parent.push_user("parent");
         let mut s = make_fork(&c, &parent);
         s.push_message(Message::assistant("done"));
-        s.clear().unwrap();
+        clear(&mut s).await.unwrap();
         s.push_user("child-q");
         s.push_message(Message::assistant("done"));
-        s.clear().unwrap();
+        clear(&mut s).await.unwrap();
         s.save().unwrap();
         let block = s.session.windows().next().unwrap();
         assert_eq!(block, s.session.windows().nth(1).unwrap());
@@ -5194,15 +5247,15 @@ mod audit_replay {
         assert_eq!(fs::read_to_string(block).unwrap(), "[");
     }
 
-    #[test]
-    fn missing_windows_recover_in_order_including_fork_prefix() {
+    #[tokio::test]
+    async fn missing_windows_recover_in_order_including_fork_prefix() {
         let c = Case::new("missing");
         let mut parent = c.make("parent");
         parent.push_user("parent");
         let mut s = make_fork(&c, &parent);
         for q in ["second", "third", "live"] {
             s.push_message(Message::assistant("done"));
-            s.clear().unwrap();
+            clear(&mut s).await.unwrap();
             s.push_user(q);
         }
         s.save().unwrap();
@@ -5219,7 +5272,7 @@ mod audit_replay {
                 .content_text()
                 .contains("parent")
         );
-        back.clear().unwrap();
+        clear(&mut back).await.unwrap();
         back.save().unwrap();
         assert_eq!(hist(&c.open(&back.session.path)), expected);
     }
@@ -5235,15 +5288,15 @@ mod audit_replay {
         let expected = hist(&s);
         assert!(summarize(&mut s).await > 0);
         assert_eq!(hist(&s), expected);
-        s.clear().unwrap();
+        clear(&mut s).await.unwrap();
         s.save().unwrap();
         let back = c.open(&s.session.path);
         assert_eq!(hist(&back), expected);
         assert!(back.session.history()[2].synthetic && back.session.history()[2].hidden);
     }
 
-    #[test]
-    fn staging_archive_survives_promotion() {
+    #[tokio::test]
+    async fn staging_archive_survives_promotion() {
         let c = Case::new("promotion");
         let mut s = Pie::staging(
             &c.0,
@@ -5253,7 +5306,7 @@ mod audit_replay {
         );
         s.push_user("before clear");
         s.push_message(Message::assistant("done"));
-        s.clear().unwrap();
+        clear(&mut s).await.unwrap();
         let before = hist(&s);
         s.save().unwrap();
         let d = s.session.path.clone();
@@ -5319,8 +5372,8 @@ mod audit_replay {
         );
     }
 
-    #[test]
-    fn delta_spans_committed_and_pending_entries() {
+    #[tokio::test]
+    async fn delta_spans_committed_and_pending_entries() {
         let c = Case::new("mixed-delta");
         let mut agent = c.make("main");
         agent.push_user("before");
@@ -5328,7 +5381,7 @@ mod audit_replay {
         agent.rename("pending at checkpoint").unwrap();
         let start = agent.session.checkpoint();
         assert!(start.0 > 0 && start.1 > 0);
-        agent.clear().unwrap();
+        clear(&mut agent).await.unwrap();
         agent.push_user("after");
         agent.session.defer_writes();
         agent.push_message(Message::assistant("partial"));
@@ -5370,8 +5423,8 @@ mod audit_replay {
         c.roundtrip(back);
     }
 
-    #[test]
-    fn log_without_initial_system_keeps_the_prompt_after_clear() {
+    #[tokio::test]
+    async fn log_without_initial_system_keeps_the_prompt_after_clear() {
         let c = Case::new("no-initial-system");
         let dir = c.1.root.join("main");
         write_session(
@@ -5389,7 +5442,7 @@ mod audit_replay {
         assert!(before[0].id.is_none());
         assert_eq!(before[1].content_text(), "question");
         assert_eq!(before[2].content_text(), "note");
-        assert_eq!(agent.clear().unwrap(), 1);
+        assert_eq!(clear(&mut agent).await.unwrap(), 1);
         agent.save().unwrap();
         for session in [&agent.session, &c.open(&dir).session] {
             let context = session.context();
@@ -5488,7 +5541,7 @@ mod audit_replay {
             if level == 1 {
                 assert_eq!(summarize(&mut s).await, 6);
             } else {
-                assert_eq!(s.clear().unwrap(), 1);
+                assert_eq!(clear(&mut s).await.unwrap(), 1);
             }
             s.save().unwrap();
             assert_eq!(s.session.compactions().len(), level);
@@ -5699,13 +5752,13 @@ mod audit_replay {
         p.save().unwrap();
         c.roundtrip(make_fork(&c, &p));
     }
-    #[test]
-    fn recheck_fork_archived() {
+    #[tokio::test]
+    async fn recheck_fork_archived() {
         let c = Case::new("fork-archive");
         let mut p = c.make("parent");
         p.push_user("parent-q");
         p.push_message(Message::assistant("parent-a"));
-        p.clear().unwrap();
+        clear(&mut p).await.unwrap();
         p.save().unwrap();
         c.roundtrip(make_fork(&c, &p));
     }
@@ -5763,7 +5816,7 @@ mod audit_replay {
         s.push_message(Message::assistant("A1"));
         s.push_user("Q2");
         assert_eq!(summarize(&mut s).await, 6);
-        s.clear().unwrap();
+        clear(&mut s).await.unwrap();
         s.save().unwrap();
         let back = c.open(&s.session.path);
         let history = hist(&back).join("\n");
@@ -5776,8 +5829,8 @@ mod audit_replay {
         );
     }
 
-    #[test]
-    fn fork_point_is_stable_across_parent_and_child_clear() {
+    #[tokio::test]
+    async fn fork_point_is_stable_across_parent_and_child_clear() {
         let c = Case::new("fork-clear");
         let mut parent = c.make("parent");
         parent.push_user("before");
@@ -5785,11 +5838,11 @@ mod audit_replay {
         let mut child = make_fork(&c, &parent);
         child.save().unwrap();
         parent.push_user("after");
-        parent.clear().unwrap();
+        clear(&mut parent).await.unwrap();
         parent.save().unwrap();
         let mut child = c.open(&child.session.path);
         assert_eq!(hist(&child), ["before", "child-q"]);
-        child.clear().unwrap();
+        clear(&mut child).await.unwrap();
         c.roundtrip(child);
     }
 }

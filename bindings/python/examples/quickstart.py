@@ -158,7 +158,7 @@ def history_and_resume() -> None:
 
     # 两种操作都保留最近 keep_last_turns 轮完整对话，默认 1 轮。
     # session.compact()       # 调用模型生成语义摘要
-    # session.clear_window()  # 本地归档较早的对话
+    # session.clear_window()  # 归档较早的对话并向模型查询用量
 
 
 def main() -> None:

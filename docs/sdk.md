@@ -252,7 +252,7 @@ let after = output.context;
 
 - `pie.fork(Inherit::Forked, Name::Auto)` 在创建持久子目录前先提交并固定父日志位置。具名子会话使用 `Name::Id("writer")`，重名时报错。
 - `pie.ephemeral()` 创建独立的空上下文。临时更换工具可以先派生再调用 `tools`，避免改变原会话。
-- `pie.session.usage` 只保存本会话最近一次回复或摘要请求的用量。子会话各自维护用量，无状态调用直接读取 `Completion.usage`。压缩后旧用量不能表示当前窗口占用，查询 `pie.session.context_tokens()` 会得到 `None`，直到下次模型上报。
+- `pie.session.usage` 保存本会话最近一次普通回复或上下文测量的用量。子会话各自维护用量，无状态调用直接读取 `Completion.usage`。压缩后若测量失败，窗口占用为空，直到下次模型上报。
 - `ChatOutcome.steps` 为各轮逻辑步骤之和。
 
 - **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` / `_batch.py` 均已删）：
@@ -437,4 +437,4 @@ let msg = Message::user(vec![
 
 
 - 压缩过的会话 `-r` 后 repl tab **只剩图片、没有代码格**（代码文本随 `tool_calls` 被压掉）。
-- `pie.compact().await` 调用模型生成语义摘要并返回折叠的消息数。`pie.clear()` 只做本地归档，返回归档块总数。两者共用 `compaction.keep_last_turns`，默认保留最近一轮。
+- `pie.compact().await` 调用模型生成语义摘要并返回折叠的消息数。`pie.clear().await` 归档较早的消息，返回归档块总数。两者在上下文变化后都会额外请求一次模型测量用量，输出上限为 1 个 token。两者共用 `compaction.keep_last_turns`，默认保留最近一轮。

@@ -171,9 +171,14 @@ test(
         'data: ' + JSON.stringify({ choices: [{ delta: data, finish_reason }], usage }) + '\n\n',
       );
     }
-    const model = http.createServer((req, res) => {
+    const model = http.createServer(async (req, res) => {
       if (req.method === 'GET') return res.end('{"data":[]}');
-      req.resume();
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      if (JSON.parse(body).max_tokens === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ usage: { prompt_tokens: windowSize / 8 } }));
+      }
       stream = res;
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       delta({ role: 'assistant', reasoning_content: reasoning });
@@ -506,8 +511,8 @@ test(
     assert.equal(await page.inputValue('#input'), 'title');
     assert.equal(await page.locator('#feed .user').count(), users);
     await send('/clear');
-    await page.waitForSelector('#context:not(.warning) circle[stroke-dashoffset="100"]');
-    assert.match(await page.getAttribute('#context', 'title'), /暂无上报/);
+    await page.waitForSelector('#context:not(.warning) circle[stroke-dashoffset="87.5"]');
+    assert.equal(await page.evaluate(() => current.context_tokens), windowSize / 8);
 
     // 流式回复尚未结束。先排队，再引导；引导在同一回合先消费。
     await page.locator('#files .attachment button').click();

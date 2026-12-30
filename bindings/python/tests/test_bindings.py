@@ -826,7 +826,9 @@ def test_compact_uses_shared_retention_and_skips_repeated_summary(env):
     assert [event["kind"] for event in session.compaction_events()] == ["summary"]
     assert session.messages[-4:] == tail
     assert "summary" in session.messages[1]["content"]
-    transcript = server.requests[-1]["messages"][-1]["content"]
+    assert server.requests[-1]["max_tokens"] == 1
+    assert server.requests[-1]["messages"][-1]["content"] == "answer"
+    transcript = server.requests[-2]["messages"][-1]["content"]
     assert "first" in transcript and "second" not in transcript
     count = len(server.requests)
     assert session.compact() == 0
@@ -835,7 +837,7 @@ def test_compact_uses_shared_retention_and_skips_repeated_summary(env):
 
 def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch):
     """`clear_window()` 归档；`model` / `reasoning_effort` **只改本会话**（不写回配置文件）。"""
-    cfg, llm, tools, _ = env
+    cfg, llm, tools, server = env
     cfg.config_file = str(tmp_path / "cfg.toml")  # 别写到用户真实的配置
     # `/clear` 要归档到会话目录 → 必须用**落盘**会话（临时会话只能拒绝，见下一条用例）
     session = pie.Session.new(cfg, llm, tools)
@@ -847,6 +849,7 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
     tail = session.messages[boundary:]
     assert [m["role"] for m in tail] == ["user", "assistant", "tool", "assistant"]
     assert session.clear_window() == 1, "首个窗口块"
+    assert server.requests[-1]["max_tokens"] == 1
     assert [event["kind"] for event in session.compaction_events()] == ["session"]
     assert session.messages[2:] == tail, "保留完整工具调用和回复"
     # 归档不丢信息：history 能展开回原文

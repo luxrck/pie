@@ -634,7 +634,7 @@ impl Connection {
                 let save = matches!(op, pie_core::Op::Clear);
                 let model = matches!(op, pie_core::Op::SetModel { .. });
                 let compact = matches!(op, pie_core::Op::Compact);
-                if compact {
+                if compact || save {
                     s.cancel_handle().reset();
                 }
                 self.closing.spawn(async move {

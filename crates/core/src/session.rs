@@ -22,7 +22,7 @@
 use crate::config::{self, Config};
 pub use crate::context::ERROR_TURN_PREFIX;
 use crate::context::{self, Context};
-use crate::entry::{self, Entry, EntryData};
+use crate::entry::{self, Entry, EntryData, RangeCompaction};
 use crate::llm::{Content, Message, Usage};
 use crate::state::State;
 use crate::tools;
@@ -69,10 +69,8 @@ pub struct Session {
     pub header: entry::Header,
     /// 只留统计和归档路径，不保留摘要正文或已折叠的消息。
     compactions: Vec<context::Compaction>,
-    /// 最近一次回复或语义摘要附带的模型用量。
+    /// 最近一次普通回复或手动压缩后测量的用量。
     pub usage: Usage,
-    /// 摘要或归档后，最近一次请求的用量仍可查看，窗口占用需等待新上报。
-    usage_stale: bool,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
     pub title: Option<String>,
 }
@@ -172,7 +170,6 @@ impl Session {
             header,
             compactions: Vec::new(),
             usage: Usage::default(),
-            usage_stale: false,
             title: None,
         };
         // 首条系统消息也有本地 ID，随第一批消息一起提交。
@@ -449,18 +446,17 @@ impl Session {
 
     /// 追加与回放共用同一条路径。摘要请求的用量不代表压缩后的上下文占用。
     fn observe(&mut self, data: &EntryData) {
-        let usage = match data {
-            EntryData::Assistant { usage, .. } => *usage,
-            EntryData::SummaryCompaction(c) => c.usage,
-            _ => None,
-        };
-        if let Some(usage) = usage {
-            self.usage = usage;
-            self.usage_stale = false;
+        match data {
+            EntryData::Assistant {
+                usage: Some(usage), ..
+            } => self.usage = *usage,
+            EntryData::SummaryCompaction(c) | EntryData::SessionCompaction(c) => {
+                self.usage = c.context_usage.unwrap_or_default();
+            }
+            _ => {}
         }
-        if let Some(c) = data.compaction() {
-            self.compactions.push(c);
-            self.usage_stale = true;
+        if let Some(compaction) = data.compaction() {
+            self.compactions.push(compaction);
         }
     }
 
@@ -628,13 +624,13 @@ impl Session {
         self.context.needs_reply()
     }
 
-    /// 先落盘原文，再用日志实际分配的 ID 同步模型上下文。
-    pub(crate) fn fold(
-        &mut self,
+    /// 先保存原文，返回待提交的压缩记录与替换消息。
+    pub(crate) fn archive(
+        &self,
         range: std::ops::Range<usize>,
         storage: &crate::Storage,
-        summary: Option<(&str, crate::llm::Usage)>,
-    ) -> std::io::Result<()> {
+        summary: Option<(&str, Usage)>,
+    ) -> std::io::Result<(RangeCompaction, Message)> {
         use crate::StoreType;
         let messages = self.context.messages();
         let bounds = (
@@ -661,27 +657,22 @@ impl Session {
             Some((body, _)) => context::saved_body(&path, &format!("[上下文摘要]\n{body}")),
             None => context::window_summary_text(&path, &format!("已归档 {} 条消息", range.len())),
         };
-        let data = crate::entry::RangeCompaction {
+        let data = RangeCompaction {
             range: bounds,
             text: text.clone(),
             path,
             folded: range.len(),
             tokens_before: self.context_tokens().map(|n| n.max(0) as usize),
             usage: summary.map(|(_, usage)| usage),
+            context_usage: None,
         };
-        let entry = if summary.is_some() {
-            EntryData::SummaryCompaction(data)
+        let kind = if summary.is_some() {
+            context::CompactionKind::Summary
         } else {
-            EntryData::SessionCompaction(data)
+            context::CompactionKind::Session
         };
-        let mut message = entry.compaction().expect("range compaction").message(text);
-        let id = self
-            .record(entry)
-            .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?;
-        message.id = Some(id);
-        self.context_mut().fold(range, message);
-        self.flush_append();
-        Ok(())
+        let message = data.metadata(kind).message(text);
+        Ok((data, message))
     }
 
     /// 已提交的字节位置和当前待写条数。
@@ -888,14 +879,8 @@ impl Session {
         Ok(())
     }
 
-    /// API 上报的上下文占用（tokens）——**压缩 / `/clear` 之后那份已过时** → 返回 `None`
-    /// （等下一次 API 上报；状态栏据此把环降成空，不要拿旧值当现状）。
     pub fn context_tokens(&self) -> Option<i64> {
-        if self.usage_stale {
-            None
-        } else {
-            self.usage.prompt_tokens
-        }
+        self.usage.prompt_tokens
     }
 
     pub(crate) fn hold_lease(&mut self, file: std::fs::File) {

@@ -146,6 +146,9 @@ pub struct RangeCompaction {
     pub tokens_before: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::llm::Usage>,
+    /// 手动压缩后针对新上下文的测量，与生成摘要的用量分别记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::llm::Usage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -410,12 +413,18 @@ impl EntryData {
             Self::SessionCompaction(c) => (CompactionKind::Session, c),
             _ => return None,
         };
-        Some(Compaction {
+        Some(c.metadata(kind))
+    }
+}
+
+impl RangeCompaction {
+    pub(crate) fn metadata(&self, kind: CompactionKind) -> Compaction {
+        Compaction {
             kind,
-            path: c.path.clone(),
-            folded: c.folded,
-            tokens_before: c.tokens_before,
-        })
+            path: self.path.clone(),
+            folded: self.folded,
+            tokens_before: self.tokens_before,
+        }
     }
 }
 
@@ -866,6 +875,7 @@ mod tests {
             folded: 2,
             tokens_before: Some(50),
             usage: None,
+            context_usage: None,
         }
     }
     fn encode(j: &(Header, Vec<Entry>)) -> String {

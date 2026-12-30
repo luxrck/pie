@@ -64,7 +64,7 @@ use super::theme::{Palette, Status};
 pub enum UiEvent {
     Domain(Fact),
     TurnDone(Result<TurnStatus, LlmError>, Snapshot),
-    CompactDone(Result<usize, String>, Snapshot),
+    CompactDone(String, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
     /// 后台拉到的可用模型列表（`/model ` 的补全候选）
@@ -1061,16 +1061,12 @@ impl App {
             // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
             UiEvent::Domain(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
-            UiEvent::CompactDone(result, snapshot) => {
+            UiEvent::CompactDone(notice, snapshot) => {
                 self.busy = false;
                 self.snapshot = snapshot;
                 self.snapshot.busy = false;
                 self.activity = Activity::Idle;
-                self.push_notice(&match result {
-                    Ok(0) => "没有可摘要的历史".to_string(),
-                    Ok(n) => format!("已将 {n} 条消息合并为摘要"),
-                    Err(e) => e,
-                });
+                self.push_notice(&notice);
                 if !self.cancel.is_cancelled()
                     && let Some(item) = self.follow_up.next_turn(false)
                 {
@@ -1833,7 +1829,7 @@ impl App {
         let handled = self.cmd_view(name, arg)
             || self.cmd_agent(name, arg)
             || self.cmd_model(name, arg)
-            || self.cmd_session(name, arg)
+            || self.cmd_session(name)
             || self.cmd_task(name, arg);
         if !handled {
             self.toast(format!("未知命令：/{name}（/help 看列表）"), false);
@@ -1883,7 +1879,7 @@ impl App {
         true
     }
 
-    /// 模型与上下文：`/model`、`/thinking`、`/compact` —— 都只改**本会话**。
+    /// 模型与上下文：`/model`、`/thinking`、`/compact`、`/clear` —— 都只改**本会话**。
     fn cmd_model(&mut self, name: &str, arg: &str) -> bool {
         match name {
             "model" => {
@@ -1911,9 +1907,10 @@ impl App {
                     });
                 }
             }
-            "compact" => {
+            "compact" | "clear" => {
+                let clear = name == "clear";
                 if !arg.is_empty() {
-                    self.push_notice("用法：/compact");
+                    self.push_notice(&format!("用法：/{name}"));
                     return true;
                 }
                 self.busy = true;
@@ -1925,10 +1922,26 @@ impl App {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let mut s = session.lock().await;
-                    let result = s.compact().await;
+                    let notice = if clear {
+                        let before = s.session.windows().count();
+                        match s.clear().await {
+                            Ok(n) if n == before => "没有可归档的历史".to_owned(),
+                            Ok(n) => match s.save() {
+                                Ok(()) => format!("已归档（现有 {n} 个历史窗口块）"),
+                                Err(e) => format!("已归档，但会话保存失败，请用 /save 重试：{e}"),
+                            },
+                            Err(e) => format!("归档失败：{e}"),
+                        }
+                    } else {
+                        match s.compact().await {
+                            Ok(0) => "没有可摘要的历史".to_string(),
+                            Ok(n) => format!("已将 {n} 条消息合并为摘要"),
+                            Err(e) => e,
+                        }
+                    };
                     let snapshot = Snapshot::capture(&s);
                     drop(s);
-                    let _ = tx.send(UiEvent::CompactDone(result, snapshot));
+                    let _ = tx.send(UiEvent::CompactDone(notice, snapshot));
                 });
             }
             _ => return false,
@@ -1936,28 +1949,10 @@ impl App {
         true
     }
 
-    /// 会话自身：报告 / 换窗口 / 落盘 / 余额。
-    fn cmd_session(&mut self, name: &str, arg: &str) -> bool {
+    /// 会话自身：报告 / 落盘 / 余额。
+    fn cmd_session(&mut self, name: &str) -> bool {
         match name {
             "status" => self.status_panel(),
-            "clear" if !arg.is_empty() => self.push_notice("用法：/clear"),
-            "clear" => {
-                self.with_session_mut("归档历史", |s| {
-                    let before = s.session.windows().count();
-                    match s.clear() {
-                        Ok(n) if n == before => "没有可归档的历史".to_owned(),
-                        Ok(n) => {
-                            if let Err(e) = s.save() {
-                                return format!("已归档，但会话保存失败，请用 /save 重试：{e}");
-                            }
-                            // 消息流**不动**（刚归档的东西还能往上翻着看）
-                            // 一句就够：窗口块在哪（会话目录的 `windows/`）文档里有，提示不重复
-                            format!("已归档（现有 {n} 个历史窗口块）")
-                        }
-                        Err(e) => format!("归档失败：{e}"),
-                    }
-                })
-            }
             "save" => self.with_session_mut("保存", |s| match s.save() {
                 Ok(()) => format!("已保存 {}", s.session.path.display()),
                 Err(e) => format!("保存失败: {e}"),
@@ -8175,10 +8170,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clear_reports_session_save_failure() {
+    fn clear_app(dir: &std::path::Path) -> (App, UnboundedReceiver<UiEvent>) {
+        let config = Config {
+            base_url: "http://127.0.0.1:0".into(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let llm = pie_core::llm::LlmClient::new(&config).unwrap();
+        let tools = pie_core::tools::Registry::new(Default::default());
+        App::new(
+            Pie::create(&config, &pie_core::Storage::at(dir), None, llm, tools),
+            None,
+            None,
+        )
+    }
+
+    async fn run_clear(app: &mut App, rx: &mut UnboundedReceiver<UiEvent>) {
+        app.command("clear");
+        assert!(app.busy);
+        while app.busy {
+            app.on_turn_event(rx.recv().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_reports_session_save_failure() {
         let dir = files_tmp("clear-failure");
-        let mut app = durable_app_at(&dir);
+        let (mut app, mut rx) = clear_app(&dir);
         let path = {
             let mut s = app.session.try_lock().unwrap();
             seed_two_turns(&mut s);
@@ -8187,7 +8205,7 @@ mod tests {
         let saved = dir.join("before.jsonl");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
-        app.command("clear");
+        run_clear(&mut app, &mut rx).await;
         let notice = last_notice(&app);
         assert!(notice.contains("保存失败"), "{notice}");
         std::fs::remove_dir(&path).unwrap();
@@ -8199,24 +8217,19 @@ mod tests {
 
     /// `/clear` 归档当前窗口（**消息流不动**，刚归档的东西还能往上翻）
     /// （`/reset` 已取消：session.jsonl 纯追加，不再截断历史）。
-    ///
-    /// ⚠ 走 `PIE_HOME` 临时目录：会话（含它下面的 `windows/`）与配置都写在那下面，
-    /// 不重定向就落到用户真实的 `~/.pie/`。
-    #[test]
-    fn clear_archives_window_keeps_history_view() {
-        let _g = crate::test_env::ENV_LOCK.lock_ok();
+    #[tokio::test]
+    async fn clear_archives_window_keeps_history_view() {
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        crate::test_env::set_env("PIE_HOME", &dir);
 
-        let mut app = durable_app();
+        let (mut app, mut rx) = clear_app(&dir);
         app.transcript.cells.push(Cell::User("旧消息".into()));
         {
             let mut s = app.session.try_lock().expect("空闲");
             seed_two_turns(&mut s);
         }
 
-        app.command("clear");
+        run_clear(&mut app, &mut rx).await;
         let notice = last_notice(&app);
         assert!(notice.contains("窗口块"), "{notice}");
         // 提示要**简略**（2026-12-13 用户要求）：只留前半句，不再带路径…
@@ -8255,16 +8268,13 @@ mod tests {
         }
     }
 
-    /// `/clear` 后状态栏的上下文环要**立即**更新（旧 API 上报已过时 → 环降成空），
-    /// 不必等下一回合模型返回才变。
-    #[test]
-    fn clear_drops_stale_context_ring_immediately() {
-        let _g = crate::test_env::ENV_LOCK.lock_ok();
+    /// 测量端点不可用时，状态栏不能继续显示归档前的用量。
+    #[tokio::test]
+    async fn clear_drops_stale_context_ring_immediately() {
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-ring-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        crate::test_env::set_env("PIE_HOME", &dir);
 
-        let mut app = durable_app();
+        let (mut app, mut rx) = clear_app(&dir);
         let snap = {
             let mut s = app.session.try_lock().expect("空闲");
             s.session.usage.prompt_tokens = Some(100_000);
@@ -8274,15 +8284,14 @@ mod tests {
         app.snapshot = snap;
         assert_eq!(app.snapshot.prompt_tokens, Some(100_000));
 
-        app.command("clear");
+        run_clear(&mut app, &mut rx).await;
         assert!(
             app.snapshot.prompt_tokens.is_none(),
             "`/clear` 后旧上报作废：环要立即降成空，而不是等下一次模型答复：{:?}",
             app.snapshot.prompt_tokens
         );
-        // `command` 已经顺手重生过快照（`/clear` 不走下一回合）
         let s = app.session.try_lock().expect("空闲");
-        assert!(s.usage_report().contains("待下一次 API 上报"));
+        assert!(s.usage_report().contains("尚无 API 上报"));
     }
 
     #[test]

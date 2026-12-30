@@ -250,10 +250,12 @@ impl PySession {
         Ok(self.lock()?.usage_report())
     }
 
-    /// `/clear`：将较早的消息归档到会话目录的 `windows/`，
+    /// `/clear`：将较早的消息归档到会话目录的 `windows/`，并向模型查询用量，
     /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`history` 能展开）。
-    fn clear_window(&self) -> PyResult<usize> {
-        Ok(self.lock()?.clear()?)
+    fn clear_window(&self, py: Python<'_>) -> PyResult<usize> {
+        let mut pie = self.lock()?;
+        py.detach(|| crate::runtime().block_on(pie.clear()))
+            .map_err(pie_error)
     }
 
     /// 当前配置的**快照**（`pie.Config`）。
@@ -351,7 +353,7 @@ impl PySession {
         self.lock()?.save().map_err(pie_error)
     }
 
-    /// 调用当前模型生成语义摘要，返回折叠的消息数。
+    /// 调用当前模型生成语义摘要，另发一次请求测量用量，返回折叠的消息数。
     fn compact(&self, py: Python<'_>) -> PyResult<usize> {
         let mut pie = self.lock()?;
         py.detach(|| crate::runtime().block_on(pie.compact()))

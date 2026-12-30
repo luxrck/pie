@@ -1274,7 +1274,6 @@ impl Pie {
             return Ok(0);
         };
         let folded = range.len();
-        let tokens_before = self.session.context_tokens().map(|n| n.max(0) as usize);
         let span = &context.messages()[range.clone()];
         if let [message] = span
             && message
@@ -1316,11 +1315,9 @@ impl Pie {
             return Err("模型没有返回有效的文本摘要".into());
         }
 
-        self.session
-            .fold(range, &self.storage, Some((body, reply.usage)))
+        self.fold(range, Some((body, reply.usage)), trigger)
+            .await
             .map_err(|e| format!("保存摘要失败：{e}"))?;
-        self.bus.emit(Topic::UsageUpdated, || json!({"usage":self.session.usage.snapshot(),"context_tokens":self.session.context_tokens()}));
-        self.bus.emit(Topic::Compacted, || json!({"kind":"summary","folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
         Ok(folded)
     }
 
@@ -1364,18 +1361,72 @@ impl Pie {
         self.config.effective_cwd()
     }
 
-    pub fn clear(&mut self) -> std::io::Result<usize> {
+    pub async fn clear(&mut self) -> std::io::Result<usize> {
+        self.cancel.reset();
+        self.clear_window().await
+    }
+
+    async fn clear_window(&mut self) -> std::io::Result<usize> {
         if let Some(range) = self
             .session
             .context()
             .compact_range(self.config.keep_last_turns(), self.follow_up.active())
         {
-            let count = range.len();
-            self.session.fold(range, &self.storage, None)?;
-            self.sync_system(SystemSync::Full);
-            self.bus.emit(Topic::Cleared, || json!({"count":count}));
+            self.fold(range, None, "manual").await?;
         }
         Ok(self.session.windows().count())
+    }
+
+    async fn fold(
+        &mut self,
+        range: std::ops::Range<usize>,
+        summary: Option<(&str, crate::llm::Usage)>,
+        trigger: &str,
+    ) -> std::io::Result<()> {
+        let (mut data, mut message) =
+            self.session
+                .archive(range.clone(), &self.storage, summary)?;
+        if summary.is_none() {
+            self.sync_system(SystemSync::Full);
+        }
+        // 自动摘要后紧接着会有普通请求。手动操作则用替换后的消息测量一次。
+        let folded = range.len();
+        let tokens_before = data.tokens_before;
+        if trigger == "manual" {
+            let current = self.session.context().messages();
+            let messages: Vec<_> = current[..range.start]
+                .iter()
+                .chain([&message])
+                .chain(&current[range.end..])
+                .collect();
+            let tools = self.registry.tool_specs();
+            data.context_usage = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => None,
+                result = self.llm.measure(&messages, &tools) => result.inspect_err(|e|
+                    crate::notice::warn(format!("上下文已压缩，测量用量失败：{e}"))
+                ).ok(),
+            };
+        }
+        let entry = if summary.is_some() {
+            EntryData::SummaryCompaction(data)
+        } else {
+            EntryData::SessionCompaction(data)
+        };
+        message.id = Some(
+            self.session
+                .record(entry)
+                .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?,
+        );
+        self.session.context_mut().fold(range, message);
+        self.session.flush_append();
+        if summary.is_some() {
+            self.bus.emit(Topic::Compacted, || json!({"kind":"summary","folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
+        } else {
+            self.bus.emit(Topic::Cleared, || json!({"count":folded}));
+        }
+        self.bus.emit(Topic::UsageUpdated, || json!({"usage":self.session.usage.snapshot(),"context_tokens":self.session.context_tokens()}));
+        Ok(())
     }
 
     /// `/stat` 的报告文本：
@@ -1406,11 +1457,8 @@ impl Pie {
         // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
         // 要全路径就看这里。
         parts.push(format!("工作目录：{}", report_path(&self.effective_cwd())));
-        match (
-            self.session.context_tokens(),
-            self.session.usage.prompt_tokens,
-        ) {
-            (Some(reported), _) => {
+        match self.session.context_tokens() {
+            Some(reported) => {
                 let pct = if limit > 0 {
                     reported as f64 * 100.0 / limit as f64
                 } else {
@@ -1422,11 +1470,7 @@ impl Pie {
                     config::thousands(limit as i64)
                 ));
             }
-            (None, Some(stale)) => parts.push(format!(
-                "当前上下文占用：压缩/切窗口后待下一次 API 上报（上次上报的 {} tokens 已过时）",
-                config::thousands(stale)
-            )),
-            (None, None) => parts.push("当前上下文占用：尚无 API 上报".to_string()),
+            None => parts.push("当前上下文占用：尚无 API 上报".to_string()),
         }
         parts.push(format!(
             "软阈值 {} ({:.0}%)",
@@ -1786,7 +1830,11 @@ impl Pie {
             Op::Compact => {
                 self.summarize("manual").await?;
             }
-            Op::Clear => self.clear().map(|_| ()).map_err(|e| e.to_string())?,
+            Op::Clear => self
+                .clear_window()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())?,
             Op::Inject {
                 source,
                 text,

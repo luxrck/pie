@@ -79,7 +79,7 @@ cargo run --features web -- server 0
 | `event/unsubscribe` | 从当前范围减去 `events` 匹配的事件，包括从通配符中排除单个事件 |
 | `model/list`、`tool/list` | 前者请求已配置端点，返回模型 ID 数组 `models` 和按 ID 索引的 `thinking_levels`。仅包含端点声明的非空档位列表。后者返回本会话的工具名数组 |
 | `model/set`、`thinking/set`、`cwd/set` | 分别传 `model`、`thinking`、`cwd`。仅修改当前会话，恢复时沿用 CLI 的加载规则，包括启动配置中的模型 |
-| `context/compact`、`context/clear` | 传 `session_id`，分别执行语义摘要或本地归档。共用 `compaction.keep_last_turns`。返回更新后的快照，`folded` 是本次折叠的消息数，0 表示无变化 |
+| `context/compact`、`context/clear` | 传 `session_id`，分别执行语义摘要或本地归档。共用 `compaction.keep_last_turns`。有变化时额外请求模型测量上下文占用，失败时 `context_tokens` 为空。返回更新后的快照，`folded` 是本次折叠的消息数，0 表示无变化 |
 | `task/list`、`task/cancel`、`task/exit` | 列表返回 `tasks`。操作传直属 `task_id` 或本树的 `target`，支持通配。打断当前回合与结束进程的区别见 [任务](task.md) |
 | `task/create` | 传 `input` 和可选 `name`、`agent`、`tools`、`mode`，或传 `arguments` 复用 TUI 的任务参数解析。返回 `text` 和 `unrecognized_option` |
 | `task/info` | 返回 `agents`，默认整棵树，传 `target` 可按名称或通配符过滤 |

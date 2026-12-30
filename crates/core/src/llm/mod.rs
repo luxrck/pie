@@ -676,6 +676,38 @@ impl LlmClient {
         result
     }
 
+    /// 只读取用量。单 token 输出可能只有推理、空白或不完整的工具参数。
+    pub(crate) async fn measure(
+        &self,
+        messages: &[&Message],
+        tools: &[Value],
+    ) -> Result<Usage, LlmError> {
+        let mut body = self.request_body(
+            messages.iter().copied(),
+            tools,
+            false,
+            false,
+            RequestOptions::default().max_tokens(1),
+        );
+        self.files.prepare(&mut body, messages).await?;
+        #[derive(Deserialize)]
+        struct Report {
+            usage: Option<Usage>,
+        }
+        let report: Report = self
+            .http
+            .send_json(
+                self.http
+                    .request(reqwest::Method::POST, "chat/completions")
+                    .json(&body),
+            )
+            .await?;
+        report
+            .usage
+            .filter(|u| u.prompt_tokens.is_some_and(|n| n >= 0))
+            .ok_or_else(|| LlmError::Protocol("模型未上报有效的 prompt_tokens".into()))
+    }
+
     async fn complete_once(&self, body: &Value) -> Result<LlmResult, LlmError> {
         self.http
             .with_retry(
