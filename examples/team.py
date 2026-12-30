@@ -127,7 +127,7 @@ async def run(args: argparse.Namespace) -> int:
     print("\n== 汇报 ==")
     for name, text in reports:
         print(f"[{name}] {text.strip().splitlines()[0][:120]}")
-    print(f"\nlead 调模型 {lead.steps()} 次；成员会话在 {lead.session_dir()}/children/")
+    print(f"\n成员会话在 {lead.session_dir()}/children/")
     return 0
 
 

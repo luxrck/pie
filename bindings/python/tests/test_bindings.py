@@ -428,10 +428,9 @@ def test_turn_runs_tool_and_streams_events(env):
     assert server.requests[1]["messages"][-1]["role"] == "tool"
 
     # 用量按 provider 上报累计
-    assert session.usage["calls"] == 2
+    assert "calls" not in session.usage
     assert session.usage["prompt_tokens"] == 42
     assert "上下文" in session.usage_report()
-    assert "1 轮历史" in session.summary()
 
 
 def test_on_can_veto_a_tool_call(env):
@@ -479,7 +478,7 @@ def test_ephemeral_session_never_touches_disk(env, tmp_path):
     assert Path(saved.path).exists()
 
     reopened = pie.Session.load(saved.path, cfg, llm, tools)
-    assert reopened.turn_count == 1
+    assert reopened.usage["prompt_tokens"] == 42
     assert reopened.messages[-1]["content"] == "搞定了"
 
 
@@ -778,9 +777,9 @@ def test_list_sessions_returns_cli_shaped_dicts(env):
     rows = pie.list_sessions(limit=5)
     assert 1 <= len(rows) <= 5
     top = next(r for r in rows if r["id"] == "list-me")
-    assert set(top) == {"id", "file", "mtime", "size", "turns", "api_calls", "first_query"}
+    assert set(top) == {"id", "file", "mtime", "size", "first_query"}
     assert top["first_query"] == "记一笔"
-    assert top["turns"] >= 1 and top["size"] > 0
+    assert top["size"] > 0
 
 
 def test_config_to_dict_and_update_round_trip(tmp_path, monkeypatch):
@@ -1597,7 +1596,7 @@ def test_llm_complete_returns_completion(env):
     assert isinstance(got, pie.Completion)
     assert got.content == "一段正文"
     # 假端点的**非流式**分支把 usage 写死成 11/3/14（流式那支才是 5/2/7）
-    assert got.usage["calls"] == 1 and got.usage["prompt_tokens"] == 11
+    assert "calls" not in got.usage and got.usage["prompt_tokens"] == 11
     assert isinstance(got.tool_calls, list)
     body = server.requests[-1]
     assert "response_format" not in body, "默认 text：不带 response_format"

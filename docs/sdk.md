@@ -38,7 +38,7 @@ pie.save()?;
 - `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config()` 读取，候选列表用 `pie.models().await?` 和 `pie.reasoning_efforts()`。请求级选项优先于默认值。
-- `pie.session.context().clone()` 保留只读快照。用 `pie.session.history_arc()` 读完整转录，用 `pie.session.usage` 和 `pie.session.calls` 查询当前会话用量。
+- `pie.session.context().clone()` 保留只读快照。用 `pie.session.history_arc()` 读完整转录，用 `pie.session.usage` 读取最近一次请求的用量。
 
 ### 指定数据目录
 
@@ -240,7 +240,7 @@ let after = output.context;
 
 输入支持字符串、`Vec<Message>` 和 `TurnInput`。带附件用 `TurnInput::User(text, files)`，排队用 `TurnInput::Queued(item)`，续跑用 `TurnInput::Retry`。重试沿用已有提问，并按调用 ID 补齐未写回的工具结果。
 
-`TurnOutput.status` 区分正常完成、取消与步数上限。请求失败返回 `Err`，已开始的回合仍报告 `turn/completed`。`steps` 统计已启动的逻辑模型步骤，`calls` 统计成功提交的回复数，`usage` 为本轮最后一次成功的用量。恢复工具批次消耗循环预算，两个计数均不增加。
+`TurnOutput.status` 区分正常完成、取消与步数上限。请求失败返回 `Err`，已开始的回合仍报告 `turn/completed`。`steps` 统计已启动的逻辑模型步骤，`usage` 为本轮最后一次成功的用量。恢复工具批次消耗循环预算，不增加 `steps`。
 
 ## 2. 执行与保存
 
@@ -252,8 +252,8 @@ let after = output.context;
 
 - `pie.fork(Inherit::Forked, Name::Auto)` 在创建持久子目录前先提交并固定父日志位置。具名子会话使用 `Name::Id("writer")`，重名时报错。
 - `pie.ephemeral()` 创建独立的空上下文。临时更换工具可以先派生再调用 `tools`，避免改变原会话。
-- `pie.usage()` 返回当前执行树共享的最近用量和累计成功调用数。当前会话的用量单独保存在 `pie.session`。压缩后旧用量不能表示当前窗口占用，查询 `pie.session.context_tokens()` 会得到 `None`，直到下次模型上报。
-- `ChatOutcome.steps` 为各轮逻辑步骤之和。`Pie::steps()` 读取会话累计成功调用数。
+- `pie.session.usage` 只保存本会话最近一次回复或摘要请求的用量。子会话各自维护用量，无状态调用直接读取 `Completion.usage`。压缩后旧用量不能表示当前窗口占用，查询 `pie.session.context_tokens()` 会得到 `None`，直到下次模型上报。
+- `ChatOutcome.steps` 为各轮逻辑步骤之和。
 
 - **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` / `_batch.py` 均已删）：
   - **扇出不在两边**（2026-12-11）：`pie.Batch` / `Sample` / `Stats` / `ProgressBar` / 去重器全删，

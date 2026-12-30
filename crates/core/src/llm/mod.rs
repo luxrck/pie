@@ -59,16 +59,9 @@ impl Usage {
             .as_ref()
             .and_then(|d| d.reasoning_tokens)
     }
-}
 
-impl Usage {
     /// 对外的会话用量沿用扁平结构，API 响应保留 completion_tokens_details。
-    pub fn snapshot(&self, calls: i64) -> Value {
-        let mut v = self.session_fields();
-        v["calls"] = calls.into();
-        v
-    }
-    pub(crate) fn session_fields(&self) -> Value {
+    pub fn snapshot(&self) -> Value {
         serde_json::json!({
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens, "total_tokens": self.total_tokens,

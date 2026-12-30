@@ -176,10 +176,10 @@ pub(crate) fn last_assistant(dir: &Path) -> Option<(String, String, Value)> {
 /// `usage` 的一行摘要（句柄路径与恢复路径共用）。
 pub(crate) fn usage_line(usage: &Value) -> String {
     usage
-        .get("calls")
+        .get("total_tokens")
         .and_then(Value::as_u64)
-        .map(|c| format!("{c} calls"))
-        .unwrap_or_else(|| usage.to_string())
+        .map(|c| format!("{c} tokens"))
+        .unwrap_or_else(|| "未上报".into())
 }
 
 /// 从 `<会话目录>/session.jsonl` 里读“跑到哪了”：累计工具调用数、最后一次活动距今多久、

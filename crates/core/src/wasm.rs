@@ -99,7 +99,6 @@ impl bindings::pie::ext::host::Host for StoreData {
             cwd: self.ctx.session.cwd.display().to_string(),
             model: self.ctx.config.model.clone(),
             effort: self.ctx.config.reasoning_effort.clone(),
-            turn_count: self.ctx.session.turn_count as u64,
             title: self.ctx.session.title.clone(),
         }
     }
@@ -254,7 +253,6 @@ impl bindings_ext::pie::ext::host::Host for StoreData {
             cwd: v.cwd,
             model: v.model,
             effort: v.effort,
-            turn_count: v.turn_count,
             title: v.title,
         }
     }
@@ -1317,7 +1315,6 @@ mod tests {
                 id: "s-smoke".to_string(),
                 path: "/tmp/pie-smoke".into(),
                 cwd: "/tmp".into(),
-                turn_count: 3,
                 title: "t".to_string(),
             },
             ..Ctx::default()

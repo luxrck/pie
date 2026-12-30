@@ -108,8 +108,8 @@ impl View {
             .collect();
         self.state = json!({
             "follow_up":s.config.follow_up,"title":s.session.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
-            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage.snapshot(s.session.calls),
-            "reported_total_tokens":s.session.reported_total(),"context_tokens":s.session.context_tokens(),
+            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage.snapshot(),
+            "context_tokens":s.session.context_tokens(),
             "context_window":s.config.effective_context_window(),"tools":s.registry.names()
         });
     }
@@ -252,10 +252,10 @@ impl View {
             ModelChanged => self.state["model"] = p["current"].clone(),
             ThinkingChanged => self.state["thinking"] = p["current"].clone(),
             CwdChanged => self.state["cwd"] = p["current"].clone(),
+            Compacted | Cleared => self.state["context_tokens"] = Value::Null,
             UsageUpdated => {
                 self.state["usage"] = p["usage"].clone();
-                self.state["usage"]["calls"] = p["calls"].clone();
-                self.state["reported_total_tokens"] = p["reported_total_tokens"].clone();
+                self.state["context_tokens"] = p["context_tokens"].clone();
             }
             _ => {}
         }
@@ -423,6 +423,26 @@ mod tests {
         });
         assert_eq!(rx.try_recv().unwrap().0["method"], "turn/started");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_only_reports_the_latest_request_and_clears_stale_context() {
+        let (mut view, _rx) = setup();
+        view.fact(&Fact {
+            topic: Topic::UsageUpdated,
+            data: json!({"usage":{"prompt_tokens":42},"context_tokens":42}),
+        });
+        let snapshot = view.snapshot();
+        assert_eq!(snapshot["usage"], json!({"prompt_tokens":42}));
+        assert_eq!(snapshot["context_tokens"], 42);
+        assert!(snapshot.get("reported_total_tokens").is_none());
+        view.fact(&Fact {
+            topic: Topic::Cleared,
+            data: json!({}),
+        });
+        let snapshot = view.snapshot();
+        assert!(snapshot["context_tokens"].is_null());
+        assert_eq!(snapshot["usage"]["prompt_tokens"], 42);
     }
 
     #[test]

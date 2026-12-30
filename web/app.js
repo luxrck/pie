@@ -398,7 +398,7 @@ function receive(msg) {
       break;
     case 'usage/updated':
       s.usage = p.usage;
-      s.context_tokens = p.usage.prompt_tokens;
+      s.context_tokens = p.context_tokens;
       break;
     case 'context/compacted':
     case 'context/cleared':

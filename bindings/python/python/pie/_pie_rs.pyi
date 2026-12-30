@@ -165,8 +165,7 @@ class StepCompleted(TypedDict):
 
 class UsageUpdated(TypedDict):
     type: Literal["usage/updated"]
-    calls: int
-    reported_total_tokens: int | None
+    context_tokens: int | None
     usage: Usage
 
 class SessionRenamed(TypedDict):
@@ -175,7 +174,7 @@ class SessionRenamed(TypedDict):
     auto: bool
 
 class Usage(TypedDict):
-    """token 是**最近一次** provider 上报值（不求和），只有 `calls` 累计。"""
+    """最近一次模型请求上报的 token 用量。"""
 
     prompt_tokens: int | None
     completion_tokens: int | None
@@ -183,7 +182,6 @@ class Usage(TypedDict):
     prompt_cache_hit_tokens: int | None
     prompt_cache_miss_tokens: int | None
     reasoning_tokens: int | None
-    calls: int
 
 class Message(TypedDict, total=False):
     """一条消息（字段与 JSONL 文件一致，含压缩元数据 `compaction`）。"""
@@ -222,8 +220,6 @@ class SessionRow(TypedDict):
     """会话**目录**的路径（旧版本这里是 `.jsonl` 文件）。"""
     mtime: int
     size: int
-    turns: int
-    api_calls: int
     first_query: str
 
 # ---------------------------------------------------------------- 异常
@@ -420,11 +416,9 @@ class Session:
     """**API 形状**的消息（去掉压缩元数据）——存档 / 喂给别的模型用。"""
     usage: Usage
     title: str | None
-    turn_count: int
     config: Config
     """当前配置的**快照**（改它不影响会话）。"""
 
-    def summary(self) -> str: ...
     def usage_report(self) -> str:
         """`/stat` 那份报告文本。"""
 
@@ -743,7 +737,6 @@ class Pie:
         `chat([{role: "system"}, …])` 给过覆盖之后就只剩 `preamble`（整份照抄）。
         """
 
-    def steps(self) -> int: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
         """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
 
@@ -786,9 +779,6 @@ class Pie:
 
     def builtin_tools(self) -> Registry:
         """按当前配置派生一套内置工具（= Rust `Pie::builtin_tools`）。"""
-
-    def session_usage(self) -> dict[str, Any] | None:
-        """本会话用量（= Rust `Pie::session_usage`）；还没会话 → `None`。"""
 
     def try_history(self) -> list[dict[str, Any]]:
         """严格版历史：没会话 / 正忙 → 抛错。"""
@@ -884,7 +874,7 @@ class Pie:
     def is_cancelled(self) -> bool:
         """这一支是否已被取消（自己或上游的）——`while not p.is_cancelled():` 用。"""
 
-    def usage(self) -> dict[str, Any]: ...
+    def usage(self) -> Usage: ...
 
 class Ledger:
     """append-only 的 jsonl 数据集（= Rust `pie::ledger::Ledger`）。
@@ -966,13 +956,13 @@ class Completion:
     - `content`：正文（只回了工具调用时可能是空串）；
     - `reasoning`：思考原文（端点不返回就是 `None`）；
     - `tool_calls`：模型请求的工具调用（OpenAI 形状，**未执行**）；
-    - `usage`：`{calls, prompt_tokens, completion_tokens, total_tokens}`。
+    - `usage`：本次模型请求的用量。
     """
 
     content: str
     reasoning: str | None
     tool_calls: list[dict[str, Any]]
-    usage: dict[str, Any]
+    usage: Usage
 
     def as_dict(self) -> dict[str, Any]: ...
 

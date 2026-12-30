@@ -260,9 +260,7 @@ pub fn counts(tasks: &Tasks, children: &Path) -> (usize, usize, usize) {
 }
 
 /// 同上，单个 task 的详情（任务描述 + 轨迹尾巴）；找不到 → `None`。
-///
-/// `show_usage`：结束的 task 末尾要不要那行 `usage: N calls`。工具回执要它（模型据此判断花了多少），
-/// TUI 的 `/info` 不要 —— 它上面已经有一行「用量 in X · N calls · 模型 Y」了，再来一行 1 开始重复。
+/// `show_usage` 控制是否显示最后一次请求的用量。
 pub fn detail(tasks: &Tasks, children: &Path, id: &str, show_usage: bool) -> Option<String> {
     let live = {
         let map = tasks.map.lock_ok();

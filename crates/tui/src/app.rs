@@ -2590,13 +2590,7 @@ impl App {
                     Some(n) => format!("in {} · ", n),
                     None => String::new(),
                 };
-                lines.push((
-                    format!(
-                        "  用量  {tokens}{} calls · 模型 {}",
-                        self.snapshot.calls, self.snapshot.model
-                    ),
-                    1,
-                ));
+                lines.push((format!("  {tokens}模型 {}", self.snapshot.model), 1));
             }
             // 出站队列（在等它读的）
             if let Some(n) = self
@@ -2608,8 +2602,7 @@ impl App {
                 lines.push((format!("  出站  {n} 条待它读到"), 1));
             }
             // task 的详情复用工具那一份（状态 / 耗时 / 任务 / 进度 / 答复）；
-            // **不要 usage**：上面已经有一行「用量  in X · N calls · 模型 Y」了，再来一行 1
-            // 只是重复。首行（`id  state  time  mode  → dir`）也跳过 —— 本面板上面已经拼过了。
+            // 首行（`id  state  time  mode  → dir`）也跳过 —— 本面板上面已经拼过了。
             if !r.is_main {
                 let tasks: std::sync::Arc<pie_core::tools::task::Tasks> =
                     self.task_state.get_or_init(Default::default);
@@ -3916,7 +3909,6 @@ impl Snapshot {
             cwd: cwd_short(&agent.effective_cwd()),
             prompt_tokens: agent.session.context_tokens(),
             budget: agent.config.context_budget(),
-            calls: agent.session.calls,
             busy: false,
         }
     }
@@ -8278,7 +8270,6 @@ mod tests {
         let snap = {
             let mut s = app.session.try_lock().expect("空闲");
             s.session.usage.prompt_tokens = Some(100_000);
-            s.session.calls = 1;
             seed_two_turns(&mut s);
             Snapshot::capture(&s)
         };
@@ -8359,10 +8350,21 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c,Cell::User(t) if t=="先看这里"))
         );
-        assert_eq!(app.session.try_lock().unwrap().session.turn_count, 2);
+        let prompts = |app: &App| {
+            app.session
+                .try_lock()
+                .unwrap()
+                .session
+                .history()
+                .iter()
+                .filter(|m| m.starts_turn())
+                .map(|m| m.content_text())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prompts(&app), ["原始任务", "先看这里"]);
         app.submit();
         pump_until_turn_done(&mut app, &mut rx).await;
-        assert_eq!(app.session.try_lock().unwrap().session.turn_count, 3);
+        assert_eq!(prompts(&app), ["原始任务", "先看这里", "稍后执行"]);
         assert!(app.follow_up.pending().is_empty());
     }
 
@@ -8421,7 +8423,6 @@ mod tests {
                 .map(|m| m.role.as_str())
                 .collect();
             assert_eq!(roles, vec!["system", "user", "assistant"], "{roles:?}");
-            assert_eq!(guard.session.turn_count, 1, "重试不是新的一问");
         }
         assert_eq!(
             app.pending,

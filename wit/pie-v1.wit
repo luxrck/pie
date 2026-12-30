@@ -25,7 +25,6 @@ interface host {
         /// 当前思考档位（`off` / `low` / …）。
         effort: string,
         /// 用户消息条数。
-        turn-count: u64,
         /// 标题（首个用户输入的首行；还没有就是空串）。
         title: string,
     }

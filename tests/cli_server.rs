@@ -343,7 +343,7 @@ fn follow_ups_keep_tool_pairs_and_use_the_expected_turn() {
         assert_eq!(restored["messages"][i], messages[i]);
     }
     let list = c.call("session/list", json!({}));
-    assert_eq!(list["sessions"][0]["turns"], 3);
+    assert!(list["sessions"][0].get("turns").is_none());
 }
 
 #[test]

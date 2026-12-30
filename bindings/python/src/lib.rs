@@ -322,7 +322,7 @@ fn arun(
     .map(|obj| obj.unbind())
 }
 
-/// 列出历史会话（按 mtime 降序）：`[{id, file, mtime, size, turns, api_calls, first_query}]`。
+/// 列出历史会话（按 mtime 降序）：`[{id, file, mtime, size, first_query}]`。
 ///
 /// 键名与 CLI `pie sessions --json` 一致。`limit=None` = 全部。
 /// 一个会话 id 对应的**目录**（`<数据根>/sessions/<id>/`）。
@@ -351,8 +351,6 @@ fn list_sessions(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
         d.set_item("file", r.path.display().to_string())?;
         d.set_item("mtime", r.mtime)?;
         d.set_item("size", r.size)?;
-        d.set_item("turns", r.turns)?;
-        d.set_item("api_calls", r.api_calls)?;
         d.set_item("first_query", r.first_query)?;
         list.append(d)?;
     }

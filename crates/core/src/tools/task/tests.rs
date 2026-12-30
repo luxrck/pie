@@ -288,7 +288,7 @@ fn fake_child_full(children: &Path, name: &str, pid: u32, answer: &str, mode: &s
     });
     let msg = serde_json::json!({
         "type": "message/assistant", "id": "e3",
-         "content": answer, "usage": {"calls": 2}
+         "content": answer, "usage": {"total_tokens": 2}
     });
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{msg}\n")).unwrap();
     std::fs::write(d.join(".running"), "").unwrap();
@@ -448,7 +448,11 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
     let out = t.call(c.clone()).await.unwrap();
     assert!(out.body.content.contains("done"), "{}", out.body.content);
     assert!(out.body.content.contains("做完了"), "{}", out.body.content);
-    assert!(out.body.content.contains("2 calls"), "{}", out.body.content);
+    assert!(
+        out.body.content.contains("2 tokens"),
+        "{}",
+        out.body.content
+    );
 
     // cancel：已结束 → 不杀任何东西
     let mut t = base_task(Action::Cancel);
@@ -892,7 +896,7 @@ async fn wait_on_a_resident_returns_the_next_reply() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let line = serde_json::json!({
                 "type": "message/assistant", "id": "e4",
-                 "content": "新回答", "usage": {"calls": 3}
+                 "content": "新回答", "usage": {"total_tokens": 3}
         });
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -909,7 +913,11 @@ async fn wait_on_a_resident_returns_the_next_reply() {
     assert_eq!(out.status, Status::Success, "{}", out.body.content);
     assert!(out.body.content.contains("新回答"), "{}", out.body.content);
     assert!(!out.body.content.contains("旧回答"), "{}", out.body.content);
-    assert!(out.body.content.contains("3 calls"), "{}", out.body.content);
+    assert!(
+        out.body.content.contains("3 tokens"),
+        "{}",
+        out.body.content
+    );
 }
 
 #[tokio::test]
@@ -995,7 +1003,11 @@ async fn info_of_a_finished_task_includes_the_answer() {
         "{}",
         out.body.content
     );
-    assert!(out.body.content.contains("2 calls"), "{}", out.body.content);
+    assert!(
+        out.body.content.contains("2 tokens"),
+        "{}",
+        out.body.content
+    );
 }
 
 /// 超长答复要剪：不把上下文（或 TUI 面板）撑爆，并告诉人原文在哪。
@@ -1141,7 +1153,7 @@ fn finished_agent_mode(children: &Path, name: &str, agent: Option<&str>, mode: &
     });
     let old = serde_json::json!({
         "type": "message/assistant", "id": "e2",
-         "content": "上一轮的结论", "usage": {"calls": 2}
+         "content": "上一轮的结论", "usage": {"total_tokens": 2}
     });
     std::fs::write(d.join(crate::entry::FILE), format!("{rt}\n{old}\n")).unwrap();
 }
@@ -1337,7 +1349,10 @@ async fn spawn_refuses_a_duplicate_name() {
 #[tokio::test]
 async fn detail_keeps_the_task_text_multiline_and_can_hide_usage() {
     let dir = tmp("detail-text");
-    let pie = fake_pie(&dir, r#"echo '{"answer":"做完了","usage":{"calls":1}}'"#);
+    let pie = fake_pie(
+        &dir,
+        r#"echo '{"answer":"做完了","usage":{"total_tokens":1}}'"#,
+    );
     let c = ctx(&dir);
     let mut t = spawn_task(&pie, "multi");
     t.text = Some("第一步：先读文件\n第二步：再改".to_string());
@@ -1355,7 +1370,7 @@ async fn detail_keeps_the_task_text_multiline_and_can_hide_usage() {
             );
             assert!(!text.contains("usage:"), "/info 不要 usage：{text}");
             let with = detail(&tasks, &children, "multi", true).unwrap();
-            assert!(with.contains("usage: 1 calls"), "工具那一侧要保留：{with}");
+            assert!(with.contains("usage: 1 tokens"), "工具那一侧要保留：{with}");
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
@@ -1372,7 +1387,7 @@ async fn spawn_wait_and_list_round_trip() {
     let dir = tmp("spawn");
     let pie = fake_pie(
         &dir,
-        r#"echo '{"answer":"做完了","session":"x","turns":1,"usage":{"calls":1}}'"#,
+        r#"echo '{"answer":"做完了","session":"x","usage":{"total_tokens":1}}'"#,
     );
     let c = ctx(&dir);
 
@@ -1408,7 +1423,7 @@ async fn spawn_wait_and_list_round_trip() {
         wait.body.content
     );
     assert!(
-        wait.body.content.contains("1 calls"),
+        wait.body.content.contains("1 tokens"),
         "{}",
         wait.body.content
     );
@@ -1653,7 +1668,7 @@ async fn wait_without_id_returns_the_first_to_finish() {
     let fast = fake_exe(
         &dir,
         "pie-fast",
-        r#"sleep 0.1; echo '{"answer":"快的","usage":{"calls":1}}'"#,
+        r#"sleep 0.1; echo '{"answer":"快的","usage":{"total_tokens":1}}'"#,
     );
     let slow = fake_exe(&dir, "pie-slow", "sleep 3");
     let c = ctx(&dir);
@@ -1699,7 +1714,7 @@ async fn wait_on_several_ids_returns_the_first_to_finish() {
     let fast = fake_exe(
         &dir,
         "pie-fast",
-        r#"sleep 0.1; echo '{"answer":"快的","usage":{"calls":1}}'"#,
+        r#"sleep 0.1; echo '{"answer":"快的","usage":{"total_tokens":1}}'"#,
     );
     let slow = fake_exe(&dir, "pie-slow", "sleep 3");
     let c = ctx(&dir);
@@ -1726,12 +1741,12 @@ async fn wait_all_returns_every_answer() {
     let one = fake_exe(
         &dir,
         "pie-one",
-        r#"sleep 0.1; echo '{"answer":"一","usage":{"calls":1}}'"#,
+        r#"sleep 0.1; echo '{"answer":"一","usage":{"total_tokens":1}}'"#,
     );
     let two = fake_exe(
         &dir,
         "pie-two",
-        r#"sleep 0.2; echo '{"answer":"二","usage":{"calls":1}}'"#,
+        r#"sleep 0.2; echo '{"answer":"二","usage":{"total_tokens":1}}'"#,
     );
     let c = ctx(&dir);
     spawn_task(&one, "one").call(c.clone()).await.unwrap();
@@ -1760,7 +1775,7 @@ async fn wait_all_times_out_with_a_report_not_a_failure() {
     let fast = fake_exe(
         &dir,
         "pie-fast",
-        r#"sleep 0.1; echo '{"answer":"快的","usage":{"calls":1}}'"#,
+        r#"sleep 0.1; echo '{"answer":"快的","usage":{"total_tokens":1}}'"#,
     );
     let slow = fake_exe(&dir, "pie-slow", "sleep 3");
     let c = ctx(&dir);
@@ -1847,7 +1862,7 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
         &dir,
         "pie-slow",
         r#"printf '%s|%s\n' "$PIE_TASK_ROOT" "$PIE_TASK_GLOBAL" >> "$(dirname "$0")/roots"
-        sleep 0.3; echo '{"answer":"慢的","usage":{"calls":1}}'"#,
+        sleep 0.3; echo '{"answer":"慢的","usage":{"total_tokens":1}}'"#,
     );
     let storage = crate::Storage::at_split(dir.join("data"), dir.join("global"));
     let c = ctx(&dir).with_storage(storage.clone());

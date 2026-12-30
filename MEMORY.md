@@ -265,7 +265,7 @@
 - 身份面 = `open(ws, Attach)`（`Attach::{New,Latest,Id,Dir}`；会话落 `<ws>/.pie/sessions/<id>/`，
   旧的 `.pie_session/` 已删）；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`；
   `id → 目录` 只有 `Storage::session_dir`。派生只有一个入口 `Pie::fork(&self, Inherit, Name)`（`Inherit` = 只回答带什么上下文）。
-- 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；记账只有一个口径：token = **最近一次上报**，只有 `calls` 累加。
+- 取消只有一个方法 `p.cancel()`（不粘滞、只往下传）；`Session.usage` 只保留本会话最近一次上报。累计统计按需从 `session.jsonl` 的回复和摘要记录分析。
 - 工具集：`p.tools(..)` 设定 / `Chat::tools`（从这一步起）；**没有** `with_tools`。
   **空与不给分开**：`""` = 无工具、`"core"` = 全量（旧名 `"builtin"` 仍认但 warn）；`Pie::tools` 每回合同步进会话（否则对已有会话静默无效）。
 - SDK 默认 `stream = true`；`timeout_seconds` 的唯一口径是**静默期**（还在进字节就不算超时；默认 3600s，下限 1 秒、**不能写 `none`/`0`**）。

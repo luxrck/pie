@@ -34,7 +34,6 @@ pub struct TurnOutput {
     pub context: Arc<Context>,
     pub answer: String,
     pub usage: Usage,
-    pub calls: i64,
     pub steps: usize,
     pub status: TurnStatus,
 }
@@ -47,7 +46,6 @@ pub struct TurnOutput {
 | `context` | 完成收尾后会话持有的同一份只读快照。调用方可以继续持有，后续写入按需复制 |
 | `answer` | 当前轮的回答。预算为零时不会带回上一轮的答案 |
 | `steps` | 已启动的模型步骤数。同一步中的请求重试和恢复工具不额外计数 |
-| `calls` | 本轮成功提交的模型回复数 |
 | `usage` | 本轮最后一次成功请求上报的用量。没有成功请求时取默认值 |
 
 ## 一轮如何执行

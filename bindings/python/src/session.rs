@@ -233,26 +233,16 @@ impl PySession {
         crate::to_py(py, &guard.session.history())
     }
 
-    /// 用量（`prompt_tokens` / `completion_tokens` / `calls` …；token 是最近一次上报值，`calls` 累加）。
+    /// 最近一次模型请求上报的 token 用量。
     #[getter]
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.session.usage.snapshot(guard.session.calls))
+        crate::to_py(py, &guard.session.usage.snapshot())
     }
 
     #[getter]
     fn title(&self) -> PyResult<Option<String>> {
         Ok(self.lock()?.session.title.clone())
-    }
-
-    #[getter]
-    fn turn_count(&self) -> PyResult<usize> {
-        Ok(self.lock()?.session.turn_count)
-    }
-
-    /// 一行摘要（`n 轮历史，m 次请求`）。
-    fn summary(&self) -> PyResult<String> {
-        Ok(self.lock()?.session.summary())
     }
 
     /// `/stat` 那段文本报告。

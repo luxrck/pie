@@ -226,7 +226,7 @@ world tool { export manifest: func() -> string; export run: func(input: string) 
 
 ```wit
 interface host {
-    record session-view { id, path, cwd, model, effort, turn-count, title }
+    record session-view { id, path, cwd, model, effort, title }
 
     // —— 读 / 生存
     session:      func() -> session-view;   // 会话只读投影
@@ -364,7 +364,7 @@ PIE_WASM_GUEST=/tmp/wasmguest/target/wasm32-wasip2/release/wasmguest.wasm \
 
 | WIT | 形状 | 说明 |
 | --- | --- | --- |
-| `session()` | sync，返回 record | id / path / cwd / model / effort / turn_count / title |
+| `session()` | sync，返回 record | id / path / cwd / model / effort / title |
 | `state` 读写 | sync | 会话级槽，transient 内存 + 交回时落 `meta["state"]` |
 | `log(level, msg)` | sync | 走 `notice::warn` / `notice::debug`（`tracing`；TUI 期间不能写 stderr） |
 | `is-cancelled()` | sync → bool | 廉价查询，可放内循环 |

@@ -14,6 +14,7 @@ use crate::attach::Attach;
 
 use crate::config::Config;
 use crate::llm::{LlmClient, LlmError, Message, RequestOptions, ResponseFormat, ToolCall, Usage};
+#[cfg(test)]
 use crate::sync::LockExt;
 use crate::tools::Registry;
 
@@ -206,7 +207,7 @@ impl Pie {
     }
     /// 沿用现有配置、数据根和工具，已有会话不能被静默覆盖。
     pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        if self.session.is_durable() || self.session.turn_count != 0 {
+        if self.session_id().is_some() {
             return Err(Error::Busy);
         }
         let mut pie = Self::resolve(
@@ -218,7 +219,6 @@ impl Pie {
             self.registry.clone(),
         )?;
         pie.defaults = self.defaults;
-        pie.totals = self.totals.clone();
         pie.upstream = self.upstream.clone();
         Ok(pie)
     }
@@ -257,13 +257,6 @@ impl Pie {
         self.cancel_handle().is_cancelled()
             || self.upstream.as_ref().is_some_and(|c| c.is_cancelled())
     }
-    pub fn usage(&self) -> (Usage, i64) {
-        *self.totals.lock_ok()
-    }
-    pub(crate) fn record_usage(&self, usage: &Usage) {
-        let mut totals = self.totals.lock_ok();
-        *totals = (*usage, totals.1.saturating_add(1));
-    }
     pub async fn balance(&self) -> Result<crate::llm::Balance> {
         self.llm.balance().await.map_err(Error::Llm)
     }
@@ -276,7 +269,6 @@ impl Pie {
             self.registry.clone(),
         );
         child.defaults = self.defaults;
-        child.totals = self.totals.clone();
         child.upstream = Some(self.cancel_handle());
         child
     }
@@ -361,7 +353,6 @@ impl Pie {
             ),
         };
         child.defaults = self.defaults;
-        child.totals = self.totals.clone();
         child.upstream = Some(self.cancel_handle());
         child.session.header.parent = Some(crate::entry::Parent {
             session: parent.clone(),
@@ -451,8 +442,7 @@ impl Pie {
     pub fn session_id(&self) -> Option<String> {
         (self.session.is_durable()
             || self.session.header.parent.is_some()
-            || self.session.context().messages().len() > 1
-            || self.session.turn_count > 0)
+            || self.session.context().messages().len() > 1)
             .then(|| self.session.header.id.clone())
     }
     pub fn session_dir(&self) -> Option<PathBuf> {
@@ -464,12 +454,6 @@ impl Pie {
         } else {
             Vec::new()
         }
-    }
-    pub fn steps(&self) -> usize {
-        self.session.calls.max(0) as usize
-    }
-    pub fn summary(&self) -> String {
-        self.session.summary()
     }
     pub fn system_prompt(&self) -> String {
         self.session.system_prompt()
@@ -531,11 +515,7 @@ pub struct Round {
 
 /// 一条对话跑完的产物（[`Chat::run`] / `.await`）。
 ///
-/// 与管线/扇出里那个「行」（`Batch` 的输入输出对） **不是一类东西**：这里只有「每轮说了什么 + 问了几次」，
-/// 没有 id/data/meta，也不流经 `Batch`。
-///
-/// **不报 token**：全系统只有一个 token 口径（[`Usage`] —— token 字段是**最近一次**上报值，
-/// 即“当前上下文大小”，与 TUI 的 `/status` 一致）。一条链上再定义一套“累计”只会和它打架。
+/// 仅记录回答和逻辑步骤。各次模型请求的用量保存在对应的回复和摘要记录中。
 #[derive(Debug, Clone)]
 pub struct ChatOutcome {
     pub texts: Vec<String>,
@@ -1076,14 +1056,12 @@ impl Pie {
             r = client.complete(messages, tools, ro, |_| {}) => r?,
             _ = stop.cancelled() => Err(Error::Cancelled)?,
         };
-        let completion = Completion {
+        Ok(Completion {
             content: got.content.unwrap_or_default(),
             reasoning: got.reasoning_content,
             tool_calls: got.tool_calls,
             usage: got.usage,
-        };
-        self.record_usage(&completion.usage);
-        Ok(completion)
+        })
     }
 }
 
@@ -1432,7 +1410,7 @@ mod tests {
         assert_eq!(pie.session.context().messages()[0].role, "system");
         let mut agent = pie.ephemeral();
         agent.max_steps(3);
-        assert_eq!(agent.steps(), 0);
+        assert_eq!(agent.session.usage, Usage::default());
         assert!(!agent.session.path.exists());
         let ws = pie.storage.sessions().join("run-1");
         let agent = agent.attach(&ws, Attach::New).unwrap();
@@ -1876,7 +1854,7 @@ mod tests {
     #[test]
     fn fresh_pie_has_only_an_in_memory_context() {
         let pie = pie();
-        assert_eq!(pie.steps(), 0);
+        assert_eq!(pie.session.usage, Usage::default());
         assert_eq!(pie.session_dir(), None);
         assert!(!pie.session.path.exists());
         assert!(pie.on("*", |_, _| Ok(())).is_ok());
@@ -2001,7 +1979,7 @@ mod tests {
             .collect();
         assert_eq!(roles.len(), 5, "{roles:?}");
         assert_eq!(roles[3..], ["user:b", "assistant:B"], "{roles:?}");
-        assert_eq!(base.usage().1, 2, "也记到了 Pie 上");
+        assert_eq!(base.session.usage.total_tokens, Some(2));
 
         // ② 逐次跑（另一条会话）→ 同样的结果
         let mut p2 = pie_at(&url, &dir.join("b"));
@@ -2167,23 +2145,6 @@ mod tests {
         let text = crate::test_trace::text(&buf);
         assert!(text.contains("回合完成"), "事件没发出来：\n{text}");
         assert!(text.contains("pie::chat"), "target 不对：\n{text}");
-    }
-
-    /// 派生 Pie **共享同一本用量账**：批在跑的时候（每条 item 拿到的是派生句柄）调用
-    /// 也要记到根上 —— 否则 `Stats.calls/tokens_*` 恒为 0（2026-11-24 实测：跑 20 次调用、
-    /// `<Stats … calls=0>`）。
-    #[tokio::test]
-    async fn derived_pies_share_the_usage_ledger() {
-        let pie = pie();
-        let before = pie.usage().1;
-        let view = pie.ephemeral();
-        // 直接记一笔（不联网）：走的是同一条 `record_usage`
-        view.record_usage(&crate::llm::Usage {
-            prompt_tokens: Some(7),
-            ..Default::default()
-        });
-        assert_eq!(pie.usage().1, before + 1, "派生句柄的调用要记到根上");
-        assert_eq!(pie.usage().0.prompt_tokens, Some(7));
     }
 
     /// 同一毫秒里连续 `fork` → **各自独立的子会话目录**。
@@ -2421,9 +2382,21 @@ mod tests {
             .await
             .expect("子给父发");
 
-        let before = parent.steps();
+        let before = parent
+            .history()
+            .iter()
+            .filter(|m| m.usage.is_some())
+            .count();
         parent.chat("父跑第二轮").await.expect("第二轮");
-        assert_eq!(parent.steps(), before + 1, "只多问了一次模型");
+        assert_eq!(
+            parent
+                .history()
+                .iter()
+                .filter(|m| m.usage.is_some())
+                .count(),
+            before + 1,
+            "只多问了一次模型"
+        );
         assert!(
             parent
                 .history()
@@ -2639,7 +2612,13 @@ mod tests {
             "system 里没有 brief"
         );
         // 父的 system 不该被污染（brief 只进子会话）
-        assert!(pie.session.turn_count == 0);
+        assert!(
+            !pie.session
+                .context()
+                .messages()
+                .iter()
+                .any(Message::starts_turn)
+        );
 
         // Forked 与 None 都是空历史起步（父没历史时）
         assert_eq!(
@@ -2973,7 +2952,14 @@ mod tests {
             a.history()[0].content_text(),
             plain.session.context().messages()[0].content_text()
         );
-        assert!(pie.session.turn_count == 0, "父不该被 fork 影响");
+        assert!(
+            !pie.session
+                .context()
+                .messages()
+                .iter()
+                .any(Message::starts_turn),
+            "父不该被 fork 影响"
+        );
     }
 
     /// 经验包快照：`<子会话>/brief/<sha8>.md`（内容寻址 → 同版 brief 的子任务共享一个文件），

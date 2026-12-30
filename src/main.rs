@@ -22,7 +22,7 @@ use pie::{cli, config};
 enum Mode {
     /// 只输出答案本身（stdout 能被 shell 直接接住）
     Text,
-    /// 一行 JSON：`answer` / `session` / `turns` / `usage`
+    /// 一行 JSON：`answer` / `session` / `usage`
     Json,
     /// 完整历史（`full_history()`）的 JSON，缩进 1
     Transcript,
@@ -133,7 +133,7 @@ struct Cli {
     resident: bool,
 
     /// 一次性模式的输出格式：`text` = 只输出答案（默认）；
-    /// `json` = 一行 JSON：`answer/session/turns/usage`；`transcript` = 完整历史 JSON
+    /// `json` = 一行 JSON：`answer/session/usage`；`transcript` = 完整历史 JSON
     #[arg(long, value_name = "MODE", default_value = "text")]
     mode: Mode,
 
@@ -764,12 +764,8 @@ async fn run(cli: Cli) -> i32 {
             }
         });
         if !cli.resident && task.trim().is_empty() {
+            eprintln!("[session] {}", agent.session.path.display());
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
-            eprintln!(
-                "[session] {}（{}）",
-                agent.session.path.display(),
-                agent.session.summary()
-            );
             if cli.stat {
                 eprintln!("{}", agent.usage_report());
             }
@@ -920,8 +916,6 @@ fn sessions_main(
                     "file": r.path.display().to_string(),
                     "mtime": r.mtime,
                     "size": r.size,
-                    "turns": r.turns,
-                    "api_calls": r.api_calls,
                     "first_query": r.first_query,
                 })
             })
@@ -937,13 +931,7 @@ fn sessions_main(
         return 0;
     }
     for r in rows {
-        println!(
-            "{}  turns={}  api_calls={}  {}",
-            r.id,
-            r.turns,
-            r.api_calls,
-            config::fmt_local(r.mtime)
-        );
+        println!("{}  {}", r.id, config::fmt_local(r.mtime));
         if r.first_query.is_empty() {
             println!("    ↳ (无用户消息)");
         } else {
@@ -972,8 +960,7 @@ fn result_text(agent: &Pie, answer: &str, mode: Mode, stream: Option<bool>) -> S
         Mode::Json => serde_json::json!({
             "answer": answer,
             "session": agent.session.path.display().to_string(),
-            "turns": agent.session.turn_count,
-            "usage": agent.session.usage.snapshot(agent.session.calls),
+            "usage": agent.session.usage.snapshot(),
         })
         .to_string(),
         Mode::Transcript => cli::transcript(&agent.session.history()),
@@ -1638,8 +1625,8 @@ mod tests {
         let json: Value =
             serde_json::from_str(&result_text(&agent, "答案", Mode::Json, None)).unwrap();
         assert_eq!(json["answer"], "答案");
-        assert_eq!(json["turns"], 0);
-        assert!(json["usage"]["calls"].is_number(), "{json}");
+        assert!(json.get("turns").is_none());
+        assert!(json["usage"].get("calls").is_none(), "{json}");
         assert!(
             json["session"]
                 .as_str()

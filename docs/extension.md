@@ -44,7 +44,7 @@ session.on("tool_call", lambda event, S: S.cancel())
 
 ## 2. `S` 的形状（**冻结：不新增 Session 方法**）
 
-**属性**（`Session` 现有 pub 字段的投影，只读）：`path` / `model` / `cwd` / `usage` / `title` / `turn_count` / `tools()`。
+**属性**（`Session` 现有 pub 字段的投影，只读）：`path` / `model` / `cwd` / `usage` / `title` / `tools()`。
 
 **方法**（`Session` 现有公开方法，按「要不要 `&mut self`」天然分两档）：
 

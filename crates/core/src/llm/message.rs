@@ -342,8 +342,7 @@ pub struct Message {
     /// 这条 assistant 回复**自己那一次调用**的用量（对齐 pi 的 `AssistantMessage.usage`）：
     /// **只进会话文件、不进 API**。
     ///
-    /// `Usage`（会话级）是"token 只留最近一次 + calls 累加"的聚合，回答不了
-    /// "这一轮花了多少" / "哪个模型花的"；逐条记在这里，才能按轮 / 按模型归因。
+    /// `Session.usage` 只保留最近一次上报。按轮次或模型统计时读取日志中各条回复的用量。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     /// **system prompt 的分节**（只有那条 system 消息有）：**只进会话文件、不进 API**。

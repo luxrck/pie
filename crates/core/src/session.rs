@@ -77,19 +77,14 @@ pub struct Session {
     pending: Vec<Entry>,
     /// 只留统计和归档路径，不保留摘要正文或已折叠的消息。
     compactions: Vec<context::Compaction>,
-    /// 压缩使最近的上报失效，原始用量仍用于统计。
-    usage_stale: bool,
-    reported_total: Option<i64>,
-    /// 按 owner 去重，和用量分开，插件名可以是 usage。
+    /// 每个 owner 最近写入的状态，用于去重。
     state_written: HashMap<String, Value>,
-    usage_written: Option<(Usage, i64)>,
-    /// 用量：token 是最近一次上报值，`calls` 累计（见 `Usage`）。
+    /// 最近一次回复或语义摘要附带的模型用量。
     pub usage: Usage,
-    pub calls: i64,
+    /// 摘要或归档后，最近一次请求的用量仍可查看，窗口占用需等待新上报。
+    usage_stale: bool,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
     pub title: Option<String>,
-    /// 用户消息条数（载入时按历史重算）。
-    pub turn_count: usize,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -187,14 +182,10 @@ impl Session {
             header,
             pending: Vec::new(),
             compactions: Vec::new(),
-            usage_stale: false,
-            reported_total: None,
             state_written: HashMap::new(),
-            usage_written: None,
             usage: Usage::default(),
-            calls: 0,
+            usage_stale: false,
             title: None,
-            turn_count: 0,
         };
         // 首条系统消息也有本地 ID，随第一批消息一起提交。
         session.append(system.message());
@@ -225,9 +216,6 @@ impl Session {
             .first()
             .filter(|e| matches!(e.data, EntryData::SystemMessage { .. }))
             .map(|e| e.id().to_owned());
-        // 用户轮数：`synthetic` 的（注入的图片消息，role 也是 user）不算轮次；
-        // fork 前缀里的也算（它同样是这段对话的"问过几句"）
-        self.turn_count += proj.prompts;
         if self.title.is_none() {
             // 旧文件没有 title：从首个用户消息补（不立刻写回，下次 save 就带上了）
             self.title = proj
@@ -309,7 +297,6 @@ impl Session {
                 self.state_written.insert(owner, data);
             }
         }
-        self.flush_usage();
     }
 
     /// 供回调使用的只读会话信息，不持有文件锁。
@@ -318,7 +305,6 @@ impl Session {
             id: config::name_of(&self.path),
             path: self.path.clone(),
             cwd,
-            turn_count: self.turn_count,
             title: self.title.clone().unwrap_or_default(),
         }
     }
@@ -348,7 +334,6 @@ impl Session {
                 Err(_) if self.windows().next().is_some() => return Ok(()),
                 Err(e) => return Err(e),
             };
-            self.turn_count = prefix.iter().filter(|m| m.starts_turn()).count();
             // 归档只覆盖有本地记录 ID 的消息，父会话前缀仍然可见。
             self.context_mut().inherit(prefix);
         }
@@ -410,12 +395,6 @@ impl Session {
         self.context_mut().append(message)
     }
 
-    pub(crate) fn account(&mut self, usage: &crate::llm::Usage) {
-        self.usage = *usage;
-        self.calls = self.calls.saturating_add(1);
-        self.usage_stale = false;
-    }
-
     pub(crate) fn sanitize(&mut self) -> (usize, usize) {
         let before = self.context.messages().len();
         let (patched, removed) = self.context_mut().sanitize();
@@ -436,7 +415,6 @@ impl Session {
         if seeded.is_empty() && fork.is_none() {
             return;
         }
-        self.turn_count += seeded.iter().filter(|m| m.starts_turn()).count();
         match fork {
             Some((point, parent)) => {
                 // fork-delta：前缀的真相在父文件里（`header.fork` 指过去）→ 本会话不写 entries，
@@ -494,11 +472,6 @@ impl Session {
         seeded
     }
 
-    /// 有上报的请求累计值。旧历史缺上报时不推算、不填零。
-    pub fn reported_total(&self) -> Option<i64> {
-        self.reported_total
-    }
-
     pub fn compactions(&self) -> &[context::Compaction] {
         &self.compactions
     }
@@ -510,19 +483,20 @@ impl Session {
             .map(|c| c.path.as_path())
     }
 
-    /// 追加和恢复走同一套增量统计，避免每次查询都重读日志。
+    /// 追加与回放共用同一条路径。摘要请求的用量不代表压缩后的上下文占用。
     fn observe(&mut self, data: &EntryData) {
+        let usage = match data {
+            EntryData::Assistant { usage, .. } => *usage,
+            EntryData::SummaryCompaction(c) => c.usage,
+            _ => None,
+        };
+        if let Some(usage) = usage {
+            self.usage = usage;
+            self.usage_stale = false;
+        }
         if let Some(c) = data.compaction() {
             self.compactions.push(c);
             self.usage_stale = true;
-        }
-        let usage = match data {
-            EntryData::Assistant { usage, .. } => usage.as_ref(),
-            EntryData::SummaryCompaction(c) => c.usage.as_ref(),
-            _ => None,
-        };
-        if let Some(n) = usage.and_then(|u| u.total_tokens) {
-            self.reported_total = Some(self.reported_total.unwrap_or_default().saturating_add(n));
         }
     }
 
@@ -647,11 +621,6 @@ impl Session {
         }
     }
 
-    /// 恢复 / 新建后的概览（CLI 提示用）。
-    pub fn summary(&self) -> String {
-        format!("{} 轮历史，{} 次请求", self.turn_count, self.calls)
-    }
-
     /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
     ///
     /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
@@ -738,10 +707,6 @@ impl Session {
             EntryData::SessionCompaction(data)
         };
         let mut message = entry.compaction().expect("range compaction").message(text);
-        if let Some((_, usage)) = summary {
-            self.account(&usage);
-        }
-        self.flush_usage();
         let id = self
             .record(entry)
             .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?;
@@ -934,7 +899,6 @@ impl Session {
         entries: &[Entry],
     ) -> Result<(), String> {
         let mut system: Option<crate::config::SystemPrompt> = None;
-        let mut usage = None;
         let mut tools = std::collections::BTreeMap::new();
         for entry in entry::walk(entries, None)? {
             self.observe(&entry.data);
@@ -960,10 +924,6 @@ impl Session {
                         system = Some(base);
                     }
                 }
-                EntryData::Usage { usage: u, calls } => {
-                    usage = Some((*u, *calls));
-                    self.usage_stale = false;
-                }
                 EntryData::State { owner, data }
                     if data.get("tools").is_some_and(Value::is_object)
                         || data.get("hooks").is_some() =>
@@ -976,26 +936,11 @@ impl Session {
         if let Some(prompt) = system {
             self.context_mut().replace_system(prompt.message());
         }
-        if let Some((usage, calls)) = usage {
-            self.calls = calls;
-            self.usage_written = Some((usage, calls));
-            self.usage = usage;
-        }
         for (owner, data) in tools {
             state.restore(&owner, &data);
             self.state_written.insert(owner, data);
         }
         Ok(())
-    }
-
-    fn flush_usage(&mut self) {
-        if self.usage_written != Some((self.usage, self.calls)) {
-            self.record(EntryData::Usage {
-                usage: self.usage,
-                calls: self.calls,
-            });
-            self.usage_written = Some((self.usage, self.calls));
-        }
     }
 
     /// API 上报的上下文占用（tokens）——**压缩 / `/clear` 之后那份已过时** → 返回 `None`

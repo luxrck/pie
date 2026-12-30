@@ -157,7 +157,7 @@ impl PyCtx {
         let v = &self.0.session;
         crate::json_to_py(
             py,
-            &serde_json::json!({"id":v.id,"path":v.path,"cwd":v.cwd,"model":self.0.config.model,"effort":self.0.config.reasoning_effort,"title":v.title,"turn_count":v.turn_count}),
+            &serde_json::json!({"id":v.id,"path":v.path,"cwd":v.cwd,"model":self.0.config.model,"effort":self.0.config.reasoning_effort,"title":v.title}),
         )
     }
     fn extension_state(&self, py: Python<'_>, owner: &str) -> PyResult<Py<PyAny>> {

@@ -37,10 +37,6 @@ pub struct SessionInfo {
     /// 最后一次可见用户输入的本地日志时间。空会话用创建时间。
     pub activity_at: String,
     pub size: u64,
-    /// 真实用户消息数（`synthetic` 的图片消息不算）。
-    pub turns: usize,
-    /// 累计 API 请求数（`session/usage.calls`）。
-    pub api_calls: i64,
     /// 标题（`title` 条目），没有就用首个用户消息。
     pub first_query: String,
 }
@@ -178,10 +174,8 @@ pub(crate) fn session_catalog(
                 .unwrap_or_default();
             let mtime = modified.as_secs() as i64;
             let mut activity_at = crate::entry::local_timestamp(modified);
-            let mut turns = 0usize;
-            let mut api_calls = 0i64;
             let mut first_query = String::new();
-            // 新格式：标题 / 用量 / 用户消息都在日志里
+            // 只读标题和最近一次用户活动。
             let log_path = dir.join(crate::entry::FILE);
             if let Ok(text) = std::fs::read_to_string(&log_path)
                 && let Ok(log) = crate::entry::parse(&text)
@@ -190,7 +184,6 @@ pub(crate) fn session_catalog(
                 for entry in crate::entry::walk(&log.1, None).unwrap_or_default() {
                     use crate::entry::EntryData;
                     match &entry.data {
-                        EntryData::Usage { calls, .. } => api_calls = *calls,
                         EntryData::Title { title, .. } => first_query = title.clone(),
                         EntryData::User {
                             synthetic: false,
@@ -201,7 +194,6 @@ pub(crate) fn session_catalog(
                             if !hidden && source.is_none() {
                                 activity = &entry.base.timestamp;
                             }
-                            turns += 1;
                             if first_query.is_empty()
                                 && let Some(msg) = entry.data.message()
                             {
@@ -219,8 +211,6 @@ pub(crate) fn session_catalog(
                 mtime,
                 activity_at,
                 size,
-                turns,
-                api_calls,
                 first_query,
             }
         })
@@ -260,15 +250,6 @@ mod tests {
                 },
             )
             .unwrap();
-            crate::entry::push(
-                &mut entries,
-                0,
-                EntryData::Usage {
-                    usage: Default::default(),
-                    calls: 2,
-                },
-            )
-            .unwrap();
             crate::entry::commit(&session.join(FILE), None, &header, &entries).unwrap();
             session
         };
@@ -282,8 +263,6 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["b", "a"], "按时间倒序、跳过没有 messages 的目录");
         assert_eq!(rows[0].first_query, "后的");
-        assert_eq!(rows[0].api_calls, 2);
-        assert_eq!(rows[0].turns, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

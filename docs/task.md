@@ -293,7 +293,7 @@ _max_workers = 2
 - **子进程不随父退出而死**（没有 `kill_on_drop`）：父被打断时让它跑完、自己落盘更安全；
 - ⚠ **坑**：设进程组别用 `tools::grouped()` —— 它带 `dup2(1, 2)`（把 stderr 并进 stdout，
   那是给 `bash` 用的），`--mode json` 的那一行就被污染了。用 `process_group(0)`。
-- 出参只取 stdout 的**最后一行非空行**（`{"answer","session","turns","usage"}`）；
+- 出参只取 stdout 的**最后一行非空行**（`{"answer","session","usage"}`）；
   失败时正文带 stderr 的尾巴（截断 500 字）。
 - **进度只看轨迹**（不需要子 agent 配合）：`task info id=…` 读 `<子会话>/session.jsonl` 的尾巴
   —— 最后一条 assistant 的工具调用 + 它说的话；`/task` 面板的 `最近` 列取最后 64 KiB（见 §4.2）。

@@ -250,8 +250,6 @@ pub struct TurnOutput {
     pub answer: String,
     /// 本轮最后一次成功请求的上报值，没有请求时为空。
     pub usage: Usage,
-    /// 本轮成功提交的模型回复数。
-    pub calls: i64,
     /// 启动的模型步骤数。恢复历史工具与同一步内的重试不另计。
     pub steps: usize,
     pub status: TurnStatus,
@@ -303,7 +301,6 @@ impl Turn {
         let mut steps = 0;
         let mut status = TurnStatus::Completed;
         let mut step_started = None;
-        let mut calls = 0;
         let mut usage = Usage::default();
         let mut accepted = false;
         let result = async {
@@ -322,7 +319,6 @@ impl Turn {
                 let mut context = progress.context;
                 if let Some(last) = progress.usage {
                     usage = last;
-                    calls += 1;
                 }
                 if self.cancel.is_cancelled() {
                     status = TurnStatus::Cancelled;
@@ -433,7 +429,6 @@ impl Turn {
             context,
             answer,
             usage,
-            calls,
             steps,
             status,
         })
@@ -724,7 +719,7 @@ mod tests {
         assert_eq!(log, ["start", "tools complete", "correct", "answer"]);
         assert_eq!(before.messages().len(), 1);
         assert_eq!(output.context.messages()[1].content_text(), "correct");
-        assert_eq!((output.steps, output.calls), (2, 2));
+        assert_eq!(output.steps, 2);
         assert_eq!(output.answer, "done");
         assert_eq!(inputs.next_turn(false).unwrap().text, "later");
         assert!(inputs.next_turn(false).is_none());
@@ -763,7 +758,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.answer, CANCEL_TEXT);
-        assert_eq!((output.steps, output.calls), (1, 0));
+        assert_eq!(output.steps, 1);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [

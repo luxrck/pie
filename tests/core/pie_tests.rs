@@ -100,18 +100,15 @@ fn write_session(dir: &Path, meta: Value, messages: &[Value]) {
         )
         .unwrap();
     }
-    if let Some(v) = meta.get("usage") {
-        crate::entry::push(
-            &mut entries,
-            0,
-            EntryData::Usage {
-                calls: v["calls"].as_i64().unwrap_or_default(),
-                usage: serde_json::from_value(v.clone()).unwrap(),
-            },
-        )
-        .unwrap();
-    }
     commit(&dir.join(FILE), None, &header, &entries).unwrap();
+}
+
+fn user_inputs(pie: &Pie) -> usize {
+    pie.session
+        .history()
+        .iter()
+        .filter(|m| m.starts_turn() && m.source.is_none())
+        .count()
 }
 
 fn usage(prompt: i64) -> Usage {
@@ -226,7 +223,7 @@ fn inbox_messages_land_as_user_messages_with_source() {
         last.source
     );
     // agent 之间的话**不算用户轮次**（否则 turns 会被刷成天文数字）
-    assert_eq!(s.session.turn_count, 0, "agent 消息不计轮次");
+    assert_eq!(user_inputs(&s), 0, "agent 消息不计轮次");
     assert!(s.session.title.is_none(), "标题也不该从 agent 的话里取");
 }
 
@@ -896,7 +893,7 @@ fn inject_lands_in_context_without_being_a_turn() {
     let config = Config::default();
     let mut s = agent_at(dir.join("s"), &config, &store, llm(), registry());
     s.inject("checks", "cargo test: 3 passed", false);
-    assert_eq!(s.session.turn_count, 0, "注入的不算用户轮次");
+    assert_eq!(user_inputs(&s), 0, "注入的不算用户轮次");
     assert!(s.session.title.is_none(), "也不该当标题");
     let last = s.session.history().last().cloned().expect("有消息");
     assert_eq!(last.role, "user");
@@ -1962,7 +1959,7 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         back.session.windows().collect::<Vec<_>>(),
         vec![block.as_path()]
     );
-    assert_eq!(back.session.turn_count, s.session.turn_count);
+    assert_eq!(user_inputs(&back), user_inputs(&s));
     assert_eq!(
         serde_json::to_value(&back.session.context().messages()[1..]).unwrap(),
         saved
@@ -2375,7 +2372,7 @@ async fn compaction_is_an_entry_not_a_rewrite() {
     assert!(texts[1].contains("已确认两项约束") && texts[1].contains("saved"));
     assert_eq!(back.session.history()[1].content_text(), "第一问");
     assert_eq!(back.session.history()[4].content_text(), "第二答");
-    assert_eq!(back.session.turn_count, 2);
+    assert_eq!(user_inputs(&back), 2);
 }
 
 #[cfg(windows)]
@@ -2406,20 +2403,26 @@ fn windows_report_paths_and_delete_guard() {
 #[test]
 fn context_tokens_drops_stale_report_until_next_usage() {
     let mut s = session();
-    s.session.account(&usage(50_000));
-    assert_eq!(s.session.context_tokens(), Some(50_000));
     s.config.compaction = Some(config::CompactionConfig {
         keep_last_turns: 0,
         ..Default::default()
     });
     s.push_user("q");
-    s.push_message(Message::assistant("a"));
+    s.push_message(Message {
+        usage: Some(usage(50_000)),
+        ..Message::assistant("a")
+    });
+    assert_eq!(s.session.context_tokens(), Some(50_000));
     s.clear().unwrap();
     assert_eq!(s.session.context_tokens(), None);
+    assert_eq!(s.session.usage, usage(50_000));
     let report = s.usage_report();
     assert!(report.contains("待下一次 API 上报"), "{report}");
-    // 新的 API 上报到了（usage.next + 清 stale）→ 又有了
-    s.session.account(&usage(9_000));
+    s.push_user("next");
+    s.push_message(Message {
+        usage: Some(usage(9_000)),
+        ..Message::assistant("answer")
+    });
     assert_eq!(s.session.context_tokens(), Some(9_000));
 }
 
@@ -2443,9 +2446,10 @@ async fn manual_compact_invalidates_the_watermark() {
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     s.push_user("第二问");
-    s.push_message(Message::assistant("第二答"));
-    // 服务器报了一个远超软阈值的数（跟真实历史无关，这就是“旧水位”）
-    s.session.account(&usage(50_000));
+    s.push_message(Message {
+        usage: Some(usage(50_000)),
+        ..Message::assistant("第二答")
+    });
 
     // 手动压（跳过水位）——真压了东西，于是水位作废
     assert_eq!(summarize(&mut s).await, 4);
@@ -2459,9 +2463,11 @@ async fn manual_compact_invalidates_the_watermark() {
     s.push_message(Message::assistant("好的"));
     assert_eq!(s.session.context_tokens(), None);
     // 来了一次真上报（turn 里也会这么清）→ 水位重新可信
-    s.session.account(&usage(50_000));
     s.push_user("再继续");
-    s.push_message(Message::assistant("好"));
+    s.push_message(Message {
+        usage: Some(usage(50_000)),
+        ..Message::assistant("好")
+    });
     assert_eq!(s.session.context_tokens(), Some(50_000));
 }
 
@@ -2483,8 +2489,10 @@ async fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     s.push_user("一");
     s.push_message(Message::assistant("甲"));
     s.push_user("二");
-    s.push_message(Message::assistant("乙"));
-    s.session.account(&usage(50_000));
+    s.push_message(Message {
+        usage: Some(usage(50_000)),
+        ..Message::assistant("乙")
+    });
     s.save().expect("save");
 
     // 没压过 → 水位可信
@@ -2779,8 +2787,10 @@ async fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
     s.push_message(Message::user("q1"));
     s.push_message(Message::assistant("a1"));
     s.push_message(Message::user("q2"));
-    s.push_message(Message::assistant("a2"));
-    s.session.account(&usage(9_999_999));
+    s.push_message(Message {
+        usage: Some(usage(9_999_999)),
+        ..Message::assistant("a2")
+    });
     assert!(summarize(&mut s).await > 0);
     assert!(
         s.session.context().messages()[0]
@@ -2842,9 +2852,9 @@ fn usage_report_mentions_budget_and_usage() {
     };
     let mut s = Pie::create(&config, &storage(), Some(path.as_path()), llm(), registry());
     s.push_user("hi");
-    s.session.account(&Usage {
-        prompt_tokens: Some(1_234),
-        ..Default::default()
+    s.push_message(Message {
+        usage: Some(usage(1_234)),
+        ..Message::assistant("ok")
     });
     let report = s.usage_report();
     assert!(report.contains("1,234"), "千分位：{report}");
@@ -2870,17 +2880,23 @@ fn round_trips_through_jsonl() {
     s.push_user("第一轮：读一下 Cargo.toml");
     // 走 `push_message`：真代码只这么加消息 —— 直接往 `messages`
     // 里塞会和 entry 流分叉，而「每事件落盘」之后 `save` 不再无条件从视图重建。
-    s.push_message(Message::assistant("好的"));
-    s.session.account(&usage(10));
+    s.push_message(Message {
+        usage: Some(usage(10)),
+        ..Message::assistant("好的")
+    });
     s.save().expect("save");
 
     let back = Pie::load(&path, &config, &storage(), llm(), registry()).expect("load");
-    assert_eq!(back.session.turn_count, 1);
+    assert_eq!(user_inputs(&back), 1);
     assert_eq!(
         back.session.title.as_deref(),
         Some("第一轮：读一下 Cargo.toml")
     );
-    assert_eq!(back.session.calls, 1);
+    assert!(
+        !std::fs::read_to_string(path.join(crate::entry::FILE))
+            .unwrap()
+            .contains("session/usage")
+    );
     assert_eq!(back.session.usage.prompt_tokens, Some(10));
     assert_eq!(back.session.context().messages().len(), 3); // 重建的 system + user + assistant
     assert_eq!(back.session.context().messages()[0].role, "system");
@@ -3054,7 +3070,7 @@ fn retry_reuses_the_same_user_message_and_drops_the_error_turn() {
             "重试不该往历史里添消息：{after_turn:?}"
         );
         // 轮数也不该被重试抬高（它不是新的一问）
-        assert_eq!(s.session.turn_count, 1);
+        assert_eq!(user_inputs(&s), 1);
         // 出错的那条还在末尾（界面会把它画成 ✗），且它就是最近一次的错误
         assert!(is_error_turn(
             s.session.context().messages().last().expect("有消息")
@@ -3248,22 +3264,28 @@ fn dropping_a_session_broadcasts_close() {
     assert_eq!(got.lock().unwrap().as_slice(), [id.as_str()]);
 }
 
-/// 用量是「最近一次上报值 + calls 累计」（不求和）。
 #[test]
-fn usage_overwrites_tokens_but_counts_calls() {
-    let mut pie = session();
-    pie.session.account(&usage(10));
-    let first = pie.session.usage;
-    pie.session.account(&usage(30));
-    assert_eq!(first.prompt_tokens, Some(10));
-    assert_eq!(pie.session.usage.prompt_tokens, Some(30));
-    assert_eq!(pie.session.calls, 2);
-    let json = pie.session.usage.snapshot(pie.session.calls);
-    assert_eq!(json["calls"], 2);
-    assert_eq!(json["prompt_tokens"], 30);
-    pie.session.account(&Usage::default());
-    assert_eq!(pie.session.calls, 3);
-    assert_eq!(pie.session.usage.prompt_tokens, None);
+fn latest_usage_is_replayed_from_the_reply_even_before_save() {
+    let path = tmp("usage-before-save");
+    let config = Config::default();
+    let mut s = Pie::create(&config, &storage(), Some(&path), llm(), registry());
+    for n in [10, 30] {
+        s.push_user("question");
+        s.push_message(Message {
+            usage: Some(usage(n)),
+            ..Message::assistant("answer")
+        });
+    }
+    let back = Pie::load(&path, &config, &storage(), llm(), registry()).unwrap();
+    assert_eq!(back.session.usage, usage(30));
+    assert_eq!(back.session.context_tokens(), Some(30));
+    assert!(back.session.usage.snapshot().get("calls").is_none());
+    s.push_message(Message {
+        usage: Some(Usage::default()),
+        ..Message::assistant("no usage")
+    });
+    assert_eq!(s.session.context_tokens(), None);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -3281,9 +3303,6 @@ fn load_drops_stale_system_and_fills_reasoning() {
     let config = Config::default();
     let dir = tmp("hand-written");
     let meta = json!({
-        "usage": {"prompt_tokens": 123, "completion_tokens": null, "total_tokens": null,
-                  "prompt_cache_hit_tokens": null, "prompt_cache_miss_tokens": null,
-                  "reasoning_tokens": null, "calls": 3},
         "windows": [],
         "cwd": "/tmp",
         "title": "旧会话"
@@ -3292,7 +3311,7 @@ fn load_drops_stale_system_and_fills_reasoning() {
         r#"[
         {"role":"system","content":"SENTINEL-OLD-SYSTEM","compaction":{"kind":"session","path":"/x","folded":1}},
         {"role":"user","content":"你好","synthetic":false},
-        {"role":"assistant","content":"在的","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]},
+        {"role":"assistant","content":"在的","usage":{"prompt_tokens":123},"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]},
         {"role":"tool","content":"header! { \"status\": \"failed\" }\n\n/tmp","tool_call_id":"call_1"}
         ]"#,
     )
@@ -3301,9 +3320,8 @@ fn load_drops_stale_system_and_fills_reasoning() {
 
     let s = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     assert_eq!(s.session.title.as_deref(), Some("旧会话"));
-    assert_eq!(s.session.calls, 3);
     assert_eq!(s.session.usage.prompt_tokens, Some(123));
-    assert_eq!(s.session.turn_count, 1);
+    assert_eq!(user_inputs(&s), 1);
     assert_eq!(s.session.context().messages().len(), 4); // 重建的 system + user + assistant + tool
     assert!(
         !matches!(&s.session.context().messages()[0].content, Some(Content::Text(t)) if t.contains("SENTINEL-OLD-SYSTEM")),
@@ -3328,7 +3346,7 @@ fn load_drops_stale_system_and_fills_reasoning() {
 fn load_patches_a_damaged_message_instead_of_truncating() {
     let config = Config::default();
     let dir = tmp("empty-assistant");
-    let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": "/tmp"});
+    let meta = json!({"cwd": "/tmp"});
     let messages: Vec<Value> = serde_json::from_str(
         r#"[
         {"role":"user","content":"你好"},
@@ -3367,7 +3385,7 @@ fn load_patches_a_damaged_message_instead_of_truncating() {
     );
     assert_eq!(s.session.context().messages()[3].content_text(), "继续");
     assert_eq!(s.session.context().messages()[4].content_text(), "好");
-    assert_eq!(s.session.turn_count, 2, "「你好」「继续」两问都还在");
+    assert_eq!(user_inputs(&s), 2, "「你好」「继续」两问都还在");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3380,7 +3398,7 @@ fn load_patches_a_damaged_message_instead_of_truncating() {
 fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
     let config = Config::default();
     let dir = tmp("error-tail");
-    let meta = json!({"usage": {"calls": 3}, "windows": [], "cwd": "/tmp"});
+    let meta = json!({"cwd": "/tmp"});
     let messages: Vec<Value> = serde_json::from_str(
         r#"[
         {"role":"user","content":"前一轮的提问"},
@@ -3440,7 +3458,8 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
     assert_eq!(s.session.context().messages()[4].content_text(), "你好");
     assert_eq!(s.session.context().messages()[6].content_text(), "继续");
     assert_eq!(
-        s.session.turn_count, 4,
+        user_inputs(&s),
+        4,
         "四问都还在（前一轮 / 回到本项目 / 你好 / 继续）"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -3642,7 +3661,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, cwd: &str| {
         let session = dir.join(name);
-        let meta = json!({"usage": {"calls": 1}, "windows": [], "cwd": cwd, "title": name});
+        let meta = json!({"cwd": cwd, "title": name});
         write_session(&session, meta, &[json!({"role": "user", "content": "hi"})]);
         session
     };
@@ -3659,7 +3678,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     // 更新的**子会话**（有 `parent`）不参与 `-r`：否则工具每跑一次就把用户上次的对话挤掉
     write_session(
         &dir.join("child"),
-        json!({"usage": {"calls": 1}, "windows": [], "cwd": "/w/proj/src", "parent": "a"}),
+        json!({"cwd": "/w/proj/src", "parent": "a"}),
         &[json!({"role": "user", "content": "子任务"})],
     );
 
@@ -3681,7 +3700,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     std::fs::create_dir_all(&other).unwrap();
     write_session(
         &other.join("x"),
-        json!({"usage": {"calls": 1}, "windows": [], "cwd": "/w/proj3"}),
+        json!({"cwd": "/w/proj3"}),
         &[json!({"role": "user", "content": "hi"})],
     );
     assert!(
@@ -3952,7 +3971,7 @@ mod audit_replay {
                 )
                 .await
                 .unwrap();
-            assert_eq!((out.steps, out.calls), (1, 1));
+            assert_eq!(out.steps, 1);
             let first = requests.try_recv().unwrap();
             let second = requests.try_recv().unwrap();
             let before = &first["messages"][1]["content"];
@@ -4387,7 +4406,7 @@ mod audit_replay {
             .await
             .unwrap();
         assert_eq!(out.status, crate::event::TurnStatus::Cancelled);
-        assert_eq!((out.steps, out.calls), (1, 0));
+        assert_eq!(out.steps, 1);
         assert!(Arc::ptr_eq(&out.context, pie.session.context()));
         assert_eq!(before.messages().len(), 1);
         let (effort, entries) = rx.try_recv().unwrap();
@@ -4470,7 +4489,7 @@ mod audit_replay {
             .await
             .unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [json!("two")]);
-        assert_eq!((output.steps, output.calls), (1, 1));
+        assert_eq!(output.steps, 1);
         assert_eq!(output.usage.prompt_tokens, Some(10));
         assert_eq!(
             output.context.messages().last().unwrap().model.as_deref(),
@@ -4578,7 +4597,7 @@ mod audit_replay {
             .await
             .unwrap();
         assert_eq!(out.status, crate::event::TurnStatus::MaxStepsReached);
-        assert_eq!((out.steps, out.calls), (0, 0));
+        assert_eq!(out.steps, 0);
         assert!(out.answer.is_empty());
     }
 
@@ -4613,7 +4632,7 @@ mod audit_replay {
         assert_eq!(context.messages().len(), 2);
         assert_eq!(context.messages()[1].input_id.as_ref(), Some(&id));
         assert_eq!(context.messages()[1].follow_up, Some(FollowUpMode::Queue));
-        assert_eq!(restored.session.turn_count, 1);
+        assert_eq!(user_inputs(&restored), 1);
         assert!(restored.follow_up.pending().is_empty());
     }
 
@@ -4648,20 +4667,24 @@ mod audit_replay {
                 },
             )
             .unwrap();
+        s.push_message(Message {
+            tool_calls: Some(vec![shell_call("call", "echo hello")]),
+            usage: Some(usage(123)),
+            ..Message::assistant("")
+        });
         let mut msg = Message::tool_result("call", "bash", "preview");
         msg.spill = Some(path.clone());
         s.push_message(msg);
-        s.session.account(&usage(123));
         s.save().unwrap();
         let restored = c.open(&s.session.path);
         for agent in [&s, &restored] {
             let ctx = agent.session.context();
             assert!(agent.session.compactions().is_empty());
-            assert_eq!(ctx.messages()[2].spill.as_ref(), Some(&path));
-            assert!(ctx.messages()[2].compaction.is_none());
+            assert_eq!(ctx.messages()[3].spill.as_ref(), Some(&path));
+            assert!(ctx.messages()[3].compaction.is_none());
             assert_eq!(agent.session.context_tokens(), Some(123));
             assert!(
-                agent.session.history()[2]
+                agent.session.history()[3]
                     .content_text()
                     .ends_with("full tool output")
             );
@@ -4752,7 +4775,7 @@ mod audit_replay {
         s.push_user("previous");
         s.push_message(Message::assistant("answer"));
         let before = s.session.context().clone();
-        let calls = s.session.calls;
+        let previous_usage = s.session.usage;
         let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _sub = s
             .on("step/started", move |ev, _| {
@@ -4770,7 +4793,7 @@ mod audit_replay {
             )
             .await
             .unwrap();
-        assert_eq!((out.steps, out.calls), (1, 1));
+        assert_eq!(out.steps, 1);
         assert_eq!(out.usage.prompt_tokens, Some(42));
         let first = requests.try_recv().unwrap();
         let summary = requests.try_recv().unwrap();
@@ -4784,13 +4807,25 @@ mod audit_replay {
         }
         assert!(before.messages().iter().all(|m| m.compaction.is_none()));
         assert_eq!(s.session.compactions().len(), 1);
-        assert_eq!(calls, 0);
-        assert_eq!(s.session.calls, 2);
+        assert_eq!(previous_usage, Usage::default());
         assert_eq!(s.session.context_tokens(), Some(42));
         s.save().unwrap();
         let restored = c.open(&s.session.path);
         assert_eq!(restored.session.usage, s.session.usage);
-        assert_eq!(restored.session.reported_total(), Some(110));
+        let entries = restored.session.entries_since((0, 0)).unwrap();
+        let reports: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match &e.data {
+                EntryData::Assistant { usage, .. } => *usage,
+                EntryData::SummaryCompaction(c) => c.usage,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].total_tokens, Some(110));
+        assert_eq!(reports[1].prompt_tokens, Some(42));
+        assert_eq!(reports[1].total_tokens, None);
+        assert_eq!(restored.session.usage, reports[1]);
         assert_eq!(hist(&restored), ["previous", "answer", "task", "ok"]);
     }
 
@@ -4906,7 +4941,7 @@ mod audit_replay {
         assert!(s.compact().await.is_err());
         assert!(Arc::ptr_eq(&before, s.session.context()));
         assert_eq!(s.session.checkpoint(), entries);
-        assert_eq!(s.session.calls, 0);
+        assert_eq!(s.session.usage, Usage::default());
     }
 
     #[tokio::test]
@@ -4915,18 +4950,20 @@ mod audit_replay {
         c.0.auto_compact_threshold = Some(1000);
         let mut s = c.make("s");
         s.push_user("first");
-        s.push_message(Message::assistant("step"));
+        s.push_message(Message {
+            usage: Some(usage(5000)),
+            ..Message::assistant("step")
+        });
         let mut steer = Message::user("correction");
         steer.follow_up = Some(FollowUpMode::Steer);
         s.push_messages(vec![steer]);
         s.follow_up.start("active");
-        s.session.account(&usage(5000));
         assert!(s.session.context().compact_range(0, true).is_none());
         s.follow_up.finish(crate::event::TurnStatus::Completed);
         assert!(summarize(&mut s).await > 0);
         s.save().unwrap();
         let back = c.open(&s.session.path);
-        assert_eq!(back.session.turn_count, 2);
+        assert_eq!(user_inputs(&back), 2);
         assert_eq!(
             back.session.context().messages().last().unwrap().follow_up,
             Some(FollowUpMode::Steer)
@@ -4946,8 +4983,10 @@ mod audit_replay {
         let mut s = c.make("s");
         s.model_info_resolved = true;
         s.push_user("one");
-        s.push_message(Message::assistant("first"));
-        s.session.account(&usage(5000));
+        s.push_message(Message {
+            usage: Some(usage(5000)),
+            ..Message::assistant("first")
+        });
         s.turn(
             "two",
             None,
@@ -5051,7 +5090,7 @@ mod audit_replay {
         // 不显式 save，重开后续写的消息不能复用 fork 点。
         c.sdk("parent").inject("test", "later", true);
         let child = c.open(&dir);
-        assert_eq!(child.session.turn_count, 0);
+        assert_eq!(user_inputs(&child), 0);
         assert_eq!(hist(&child), ["hidden"]);
         check(&child.session.history()[1]);
     }

@@ -4,7 +4,7 @@
 //! 去重器全删了 —— 批处理归调用方（`p.fork(..)` + `asyncio.gather`），核心库不再有那套。
 //! 这里只出：
 //!
-//!   - [`PyPie`]   ：配置 + 共享资源（模型/思考深度/缓存/取消/记账）+ `chat` / `fork` / `llm`
+//!   - [`PyPie`]   ：配置 + 共享资源（模型/思考深度/缓存/取消）+ `chat` / `fork` / `llm`
 //!   - [`PyLlmOptions`] / [`PyCompletion`] / [`PyJudgement`]：按次调用与判定的值类型
 
 use pyo3::prelude::*;
@@ -261,11 +261,6 @@ impl PyPie {
         crate::to_py(py, &rows)
     }
 
-    /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
-    fn steps(&self) -> PyResult<usize> {
-        Ok(self.read()?.steps())
-    }
-
     /// 会话历史（dict 列表，字段与 JSONL 一致）；还没会话 → 空列表。
     fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         crate::to_py(py, &self.read()?.history())
@@ -312,15 +307,6 @@ impl PyPie {
     fn memory<'py>(slf: PyRef<'py, Self>, on: bool) -> PyResult<PyRef<'py, Self>> {
         slf.write()?.memory(on);
         Ok(slf)
-    }
-
-    /// 本会话的用量；还没会话 → `None`。
-    fn session_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let pie = self.read()?;
-        if pie.session_id().is_none() {
-            return Ok(py.None());
-        }
-        crate::to_py(py, &pie.session.usage.snapshot(pie.session.calls))
     }
 
     /// 严格版历史：没会话 → 抛错；正忙 → 抛错。
@@ -641,15 +627,9 @@ impl PyPie {
         self.cancel.is_cancelled()
     }
 
-    /// 累计用量：`{calls, prompt_tokens, completion_tokens, ...}`。
+    /// 当前会话最近一次模型请求的用量。
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (u, calls) = self.read()?.usage();
-        let d = PyDict::new(py);
-        d.set_item("calls", calls)?;
-        d.set_item("prompt_tokens", u.prompt_tokens)?;
-        d.set_item("completion_tokens", u.completion_tokens)?;
-        d.set_item("total_tokens", u.total_tokens)?;
-        Ok(d.into_any().unbind())
+        crate::to_py(py, &self.read()?.session.usage.snapshot())
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -789,7 +769,7 @@ pub struct PyCompletion {
     /// 模型请求的工具调用（OpenAI 形状；`Llm` **不**执行它们 —— 那是 `Pie::chat`）。
     #[pyo3(get)]
     tool_calls: Py<PyAny>,
-    /// 这次的用量：`{calls, prompt_tokens, completion_tokens, total_tokens}`。
+    /// 本次请求的模型用量。
     #[pyo3(get)]
     usage: Py<PyAny>,
 }
@@ -824,17 +804,11 @@ impl PyCompletion {
             py,
             &serde_json::to_value(&got.tool_calls).unwrap_or_default(),
         )?;
-        let u = got.usage;
-        let usage = PyDict::new(py);
-        usage.set_item("calls", 1)?;
-        usage.set_item("prompt_tokens", u.prompt_tokens)?;
-        usage.set_item("completion_tokens", u.completion_tokens)?;
-        usage.set_item("total_tokens", u.total_tokens)?;
         Ok(Self {
             content: got.content,
             reasoning: got.reasoning,
             tool_calls: calls,
-            usage: usage.into_any().unbind(),
+            usage: crate::to_py(py, &got.usage.snapshot())?,
         })
     }
 }

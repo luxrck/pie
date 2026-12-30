@@ -88,8 +88,8 @@ fn handmade_session_is_listed_by_sessions_and_json() {
         out.detail()
     );
     assert!(
-        out.stdout.contains("turns=1") && out.stdout.contains("api_calls=0"),
-        "该数出 1 轮用户消息、0 次 API：{}",
+        !out.stdout.contains("turns=") && !out.stdout.contains("api_calls="),
+        "不输出累计次数：{}",
         out.detail()
     );
     assert!(
@@ -108,8 +108,6 @@ fn handmade_session_is_listed_by_sessions_and_json() {
     );
     for needle in [
         "\"id\": \"hand-made\"",
-        "\"turns\": 1",
-        "\"api_calls\": 0",
         "\"first_query\": \"手造的最小会话\"",
     ] {
         assert!(
@@ -169,17 +167,10 @@ fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
         "该认出**手造的那条**（而不是新开一条 chat-*）：{}",
         out.detail()
     );
-    assert!(
-        out.stderr.contains("1 轮历史"),
-        "该按 header + user 消息数出 1 轮：{}",
-        out.detail()
-    );
-
     // 没有多出第二条会话：`-r` 是「接上次」，不是「再开一条」。
     let dirs = session_dirs(&sandbox);
     assert_eq!(dirs, vec!["hand-made".to_string()], "会话根下只该有那一条");
 
-    // 账本只追加不改写：header 还在第 1 行，且有 `usage` 记录（`calls` 仍是 0 = 没发请求）。
     let after = read(&path);
     assert!(
         before.lines().next() == after.lines().next(),
@@ -189,14 +180,7 @@ fn resume_adopts_the_handmade_session_instead_of_opening_a_new_one() {
         after.starts_with(&before),
         "session.jsonl 是 append-only，旧内容该是前缀：\n{after}"
     );
-    assert!(
-        after.contains("\"type\":\"session/usage\""),
-        "跑过一次该留下 usage 账：\n{after}"
-    );
-    assert!(
-        after.contains("\"calls\":0"),
-        "没调模型，API 调用数该是 0：\n{after}"
-    );
+    assert!(!after.contains("session/usage"));
     // 关键：**没有新增用户消息** = 真的没走回合循环（没有联网问模型）。
     assert_eq!(
         after.matches("\"type\":\"message/user\"").count(),

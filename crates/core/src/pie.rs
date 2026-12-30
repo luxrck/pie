@@ -62,7 +62,6 @@ pub type ModelCatalog = std::sync::Arc<std::sync::OnceLock<Vec<crate::llm::Model
 pub struct Pie {
     pub session: Session,
     pub(crate) defaults: crate::sdk::Defaults,
-    pub(crate) totals: Arc<std::sync::Mutex<(crate::llm::Usage, i64)>>,
     pub(crate) upstream: Option<Cancel>,
     pub config: Config,
     pub storage: crate::Storage,
@@ -389,11 +388,10 @@ impl Pie {
     /// 追加一条用户消息（不含模型调用）。
     pub fn push_user(&mut self, text: &str) {
         self.take_title(text);
-        self.session.turn_count += 1;
         self.push_message(Message::user(text));
     }
 
-    /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会动标题与轮数（`synthetic` 不算）。
+    /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会触发自动标题（`synthetic` 不算）。
     ///
     /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 本身**
     /// （见 [`Pie::override_system`]）—— 它就是「改提示词」的唯一入口：
@@ -414,7 +412,6 @@ impl Pie {
         for m in rest {
             if m.starts_turn() {
                 self.take_title(&m.content_text());
-                self.session.turn_count += 1;
             }
             self.push_message(m);
         }
@@ -923,7 +920,6 @@ impl Pie {
             } else {
                 text
             });
-            self.session.turn_count += 1;
         }
         self.push_message(msg);
         Ok(())
@@ -1049,7 +1045,7 @@ impl Pie {
         }
     }
 
-    /// 每次成功请求仅提交一次。用量必须先于压缩入账，压缩后的旧水位才会在恢复时失效。
+    /// 用量随回复一起写入日志，实时事件先于消息完成事件。
     fn commit_reply(
         &mut self,
         result: &LlmResult,
@@ -1057,16 +1053,10 @@ impl Pie {
         model: Option<&str>,
         effort: Option<String>,
     ) {
-        self.session.account(&result.usage);
-        self.record_usage(&result.usage);
-        self.bus.emit(Topic::UsageUpdated, || {
-            let current = result.usage.total_tokens;
-            let total = match (self.session.reported_total(), current) {
-                (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                (previous, new) => previous.or(new),
-            };
-            json!({"usage":result.usage,"calls":self.session.calls,"reported_total_tokens":total})
-        });
+        self.bus.emit(
+            Topic::UsageUpdated,
+            || json!({"usage":result.usage.snapshot(),"context_tokens":result.usage.prompt_tokens}),
+        );
         // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
         // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
         let message = Message {
@@ -1329,7 +1319,7 @@ impl Pie {
         self.session
             .fold(range, &self.storage, Some((body, reply.usage)))
             .map_err(|e| format!("保存摘要失败：{e}"))?;
-        self.bus.emit(Topic::UsageUpdated, || json!({"usage":reply.usage,"calls":self.session.calls,"reported_total_tokens":self.session.reported_total()}));
+        self.bus.emit(Topic::UsageUpdated, || json!({"usage":self.session.usage.snapshot(),"context_tokens":self.session.context_tokens()}));
         self.bus.emit(Topic::Compacted, || json!({"kind":"summary","folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
         Ok(folded)
     }
@@ -1435,9 +1425,7 @@ impl Pie {
                 "当前上下文占用：压缩/切窗口后待下一次 API 上报（上次上报的 {} tokens 已过时）",
                 config::thousands(stale)
             )),
-            (None, None) => {
-                parts.push("当前上下文占用：尚无 API 上报（本次会话还没发过请求）".to_string())
-            }
+            (None, None) => parts.push("当前上下文占用：尚无 API 上报".to_string()),
         }
         parts.push(format!(
             "软阈值 {} ({:.0}%)",
@@ -1467,8 +1455,7 @@ impl Pie {
         ));
         parts.push(format!(
             "API 用量：\n{}",
-            serde_json::to_string_pretty(&self.session.usage.snapshot(self.session.calls))
-                .unwrap_or_default()
+            serde_json::to_string_pretty(&self.session.usage.snapshot()).unwrap_or_default()
         ));
         parts.join("\n")
     }
@@ -1500,7 +1487,6 @@ impl Pie {
         let mut agent = Self {
             session: Session::new(path, config, system, durable),
             defaults: Default::default(),
-            totals: Default::default(),
             upstream: None,
             config: config.clone(),
             storage: storage.clone(),

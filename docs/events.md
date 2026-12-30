@@ -134,7 +134,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 配置 | `model/changed`、`thinking/changed`、`cwd/changed` | 生效值变化时发，带 `previous`、`current`。思考档位按归一化后的值比较 |
 | 上下文 | `context/compacted`、`context/cleared` | 摘要完成时报告 `kind=summary`、`trigger`、`folded` 和 `tokens_before`。本地归档成功后报告 `count`。工具输出落盘不触发这两个事件 |
 | 历史 | `history/changed` | 已发布的历史发生删除、替换等变化，附版本或原因，客户端重新取历史 |
-| 用量 | `usage/updated` | 模型成功上报后更新，区分本次请求用量、会话调用次数和累计用量 |
+| 用量 | `usage/updated` | 携带本次请求的 `usage` 和当前窗口的 `context_tokens`，摘要请求的窗口占用为 `null` |
 | 请求重试 | `retry/scheduled`、`retry/started`、`retry/completed` | 分别表示安排退避、发起下一次尝试和结束重试。取消时也结束进度 |
 | 子任务 | `task/queued`、`task/started`、`task/changed`、`task/completed` | 排队、进程启动、活动状态变化、任务终结。常驻任务进入 idle 只发 changed |
 | 递话 | `inbox/received`、`inbox/consumed` | 接收方发现来信，以及取走处理。写方投递成功只由请求回执说明 |

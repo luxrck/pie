@@ -169,13 +169,6 @@ pub enum EntryData {
         verbatim: bool,
         sections: Vec<crate::config::Section>,
     },
-    #[serde(rename = "session/usage")]
-    Usage {
-        #[serde(default)]
-        calls: i64,
-        #[serde(flatten, with = "session_usage")]
-        usage: crate::llm::Usage,
-    },
     #[serde(rename = "session/state")]
     State { owner: String, data: Value },
     #[serde(rename = "message/user")]
@@ -703,8 +696,6 @@ fn escape_line_breaks(line: &str) -> String {
 pub struct Projection {
     /// 进上下文的消息（**就地**应用过压缩：区间换成摘要、点改写换正文）。
     pub messages: Vec<Message>,
-    /// 全链上未删除的非合成用户输入数，窗口压缩不清零。
-    pub prompts: usize,
     /// 当前模型 / 思考深度（`session/model` > 最后一条 assistant > header/配置默认）。
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -766,9 +757,7 @@ fn project_inner(
             }
             Drop { target } => {
                 let i = position(target)?;
-                if out.messages.remove(i).starts_turn() {
-                    out.prompts -= 1;
-                }
+                out.messages.remove(i);
             }
             SummaryCompaction(c) | SessionCompaction(c) if compact => {
                 let (start, end) = (position(&c.range.0)?, position(&c.range.1)?);
@@ -785,9 +774,6 @@ fn project_inner(
             }
             _ => {
                 if let Some(m) = e.message() {
-                    if m.starts_turn() {
-                        out.prompts += 1;
-                    }
                     if m.model.is_some() {
                         out.model = m.model.clone();
                         out.effort = m.effort.clone();
@@ -854,22 +840,6 @@ pub(crate) fn local_timestamp(d: std::time::Duration) -> String {
     )
 }
 
-mod session_usage {
-    use crate::llm::{CompletionTokensDetails, Usage};
-    use serde::{Deserialize, Serialize};
-    pub fn serialize<S: serde::Serializer>(usage: &Usage, s: S) -> Result<S::Ok, S::Error> {
-        usage.session_fields().serialize(s)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Usage, D::Error> {
-        let value = serde_json::Value::deserialize(d)?;
-        let reasoning_tokens = value["reasoning_tokens"].as_i64();
-        let mut usage: Usage = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        if reasoning_tokens.is_some() {
-            usage.completion_tokens_details = Some(CompletionTokensDetails { reasoning_tokens });
-        }
-        Ok(usage)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,10 +896,6 @@ mod tests {
                 verbatim: false,
                 sections: vec![],
             },
-            Usage {
-                calls: 0,
-                usage: Default::default(),
-            },
             State {
                 owner: "gh".into(),
                 data: serde_json::json!({"tools":{}}),
@@ -984,7 +950,6 @@ mod tests {
         assert_eq!(p.messages[0].id.as_deref(), Some("e7"));
         assert_eq!(p.messages[0].content_text(), "session");
         assert_eq!(p.messages[0].role, "system");
-        assert_eq!(p.prompts, 2);
         let raw = history(&log.0, &log.1, None).unwrap();
         assert_eq!(raw.len(), 4);
         assert_eq!(raw[1].content_text(), "raw");

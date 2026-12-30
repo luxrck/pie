@@ -61,14 +61,14 @@ cargo run --features web -- server 0
 | `command/list` | 返回 `commands` 和 `removed`。每条命令有 `name`、`description`、`completion`、`allow_busy` |
 | `account/balance` | 查询当前端点余额，返回 `is_available` 和 `balance_infos` |
 | `session/usage` | 返回与 TUI 一致的用量报告 `report` |
-| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`turns`、`open`、`pinned` |
+| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`open`、`pinned` |
 | `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
 | `session/delete` | 永久删除会话目录。回合执行中、有排队任务或后代持有运行租约时返回 `busy`。删除成功后才发送 `session/deleted` 并关闭会话 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
 | `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。可选 `after_message` 是 `session/history.messages` 中从 0 开始的下标，须指向无工具调用的助手文本回复。派生包含该回复，省略时继承全部可继承历史。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
-| `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`outbox`、`follow_up`、`tabs`、配置摘要与用量。`include_history: true` 同时返回当前序号的 `messages` |
+| `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`outbox`、`follow_up`、`tabs`、配置摘要和最近一次请求的用量。`calls` 保存正在执行的工具调用，按调用 ID 索引。`include_history: true` 同时返回当前序号的 `messages` |
 | `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、`reasoning`（仅声明 `reasoning` 能力时）、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
 | `turn/start`、`turn/retry` | 开始传 `input` 和可选的 `attachments`、`workspace_files`，重试沿用已有问题。各返回新的 `turn_id` |
 | `turn/steer`、`turn/queue` | 传当前 `turn_id`，其余输入和附件同 `turn/start`，返回 `input_id`。过期回合返回 −32003 |

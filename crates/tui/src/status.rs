@@ -58,7 +58,6 @@ pub struct Snapshot {
     pub cwd: String,
     pub prompt_tokens: Option<i64>,
     pub budget: usize,
-    pub calls: i64,
     pub busy: bool,
 }
 
@@ -462,7 +461,6 @@ mod tests {
             cwd: "~/Projects/pie".into(),
             prompt_tokens: Some(24_048),
             budget: 920_576,
-            calls: 2,
             busy: false,
         };
         let text = line_text(&status_line(
@@ -517,7 +515,6 @@ mod tests {
         let snap = Snapshot {
             model: "m".into(),
             cwd: "/very/long/path/that/goes/on/and/on/for/ever/and/ever".into(),
-            calls: 0,
             ..Default::default()
         };
         let text = line_text(&status_line(
@@ -795,7 +792,6 @@ mod tests {
         // 窗口没配（预算 0）→ 没有分母，整块不显示
         let no_budget = Snapshot {
             budget: 0,
-            calls: 3,
             ..snap.clone()
         };
         let text = line_text(&status_line(

@@ -6,7 +6,7 @@
 
 - `pie.Pie` 独占一条会话。`p.model(...)`、`p.reasoning_effort(...)`、`p.tools(...)` 原地修改并返回自身。试用不同的配置请先调用 `p.ephemeral()`，需要独立的持久子会话用 `p.fork(...)`。
 - `p.at(path)` 和 `p.load(path)` 沿用显式配置，`p.open(path)` 按工作区发现配置。高层 `p.on(...)` 需要先打开会话或已有对话内容，订阅对象可调用 `close()`。
-- `await p.chat("开始").then(policy).max_turns(4)` 运行期间独占写入。异步策略可以调用 `p.llm`、`p.json`、`p.choose`、`p.judge`。这些请求使用独立的临时实例，计入执行树用量。同一会话的嵌套写入会立即报忙。
+- `await p.chat("开始").then(policy).max_turns(4)` 运行期间独占写入。异步策略可以调用 `p.llm`、`p.json`、`p.choose`、`p.judge`。这些请求使用独立的临时实例，不覆盖会话用量。通过 `p.usage()` 或 `session.usage` 查询本会话最近一次回复或摘要的用量。同一会话的嵌套写入会立即报忙。
 - 低层 `pie.Session.turn` 和 `await pie.Session.aturn` 从 Rust 的 `TurnOutput` 提取正文，仍返回字符串。取消、步数上限与错误请查看 `turn/completed`。
 
 下文保留历次设计记录，当前接口以[类型存根](../bindings/python/python/pie/_pie_rs.pyi)为准。
@@ -577,7 +577,6 @@ answer = await task
 
 | Rust | 为什么不在 Python |
 | --- | --- |
-| `Pie::summary()` | 一句中文 CLI 文案（`"3 轮历史，5 次请求"`）；`steps()` + `history()` 可拼 |
 | `Pie::models()` / `Pie::balance()` | CLI/TUI 用；要模型的用 `LlmClient.list_models` / `fetch_balance` |
 
 **命名漂移（保留旧名，别按 Rust 名字找）**

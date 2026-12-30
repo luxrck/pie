@@ -5,7 +5,7 @@
 //! 子命令（`exec` 是给模型用的**工具**，见 `src/tools/exec.rs`，要真 Python 解释器），也没有
 //! `context` 维护命令 —— `Cmds` 只有 `setup` / `files` / `sessions` 三个。所以换成了
 //! 同一件事的**可离线那一半**：空任务的 `-s` 会真的把会话骨架写进 `session.jsonl`
-//! （system 消息 / usage / session/state (runtime) 带 pid），但**一个请求都不发**；
+//! （system 消息 / session/state (runtime) 带 pid），但**一个请求都不发**；
 //! 于是「起会话 → 账本可见」这一整段（建目录、写账本、`sessions` 读回来）都被覆盖。
 
 mod common;
@@ -15,7 +15,7 @@ use std::process::Stdio;
 use common::{Sandbox, read};
 
 #[test]
-fn session_flag_writes_a_ledger_with_runtime_and_usage() {
+fn session_flag_writes_a_ledger_with_runtime_without_usage() {
     let sandbox = Sandbox::new("ledger");
 
     // 要拿到子进程 pid 才能断言账本里记的是**它** —— 所以 spawn 而不是 run。
@@ -58,26 +58,19 @@ fn session_flag_writes_a_ledger_with_runtime_and_usage() {
         sandbox.cwd()
     );
 
-    // 账本里该看得见这次「起会话」：system 消息 + usage + session/state (runtime)（带 pid）。
+    // 账本里该看得见这次「起会话」：system 消息 + session/state (runtime)（带 pid）。
     // （`llm_change` 只在 `/model` / `/thinking` 真切换时才写，不再在建会话时写一条默认值。）
-    for needle in [
-        "\"type\":\"message/system\"",
-        "\"type\":\"session/usage\"",
-        "\"owner\":\"runtime\"",
-    ] {
+    for needle in ["\"type\":\"message/system\"", "\"owner\":\"runtime\""] {
         assert!(text.contains(needle), "账本该有 `{needle}`：\n{text}");
     }
     assert!(
         text.contains(&format!("\"pid\":{pid}")),
         "runtime 记录该写子进程 pid {pid}：\n{text}"
     );
-    assert!(
-        text.contains("\"calls\":0"),
-        "没调模型，API 调用数该是 0：\n{text}"
-    );
+    assert!(!text.contains("session/usage"));
     // 关键：没有 user 消息 = 没跑回合、没联网问模型。
     assert!(
-        !text.contains("\"role\":\"user\""),
+        !text.contains("\"type\":\"message/user\""),
         "空任务不该产生 user 消息：\n{text}"
     );
 
@@ -89,7 +82,7 @@ fn session_flag_writes_a_ledger_with_runtime_and_usage() {
         "`pie sessions --json` 该成功：{}",
         json.detail()
     );
-    for needle in ["\"id\": \"ledger\"", "\"turns\": 0", "\"api_calls\": 0"] {
+    for needle in ["\"id\": \"ledger\"", "\"first_query\": \"\""] {
         assert!(
             json.stdout.contains(needle),
             "`sessions --json` 里该有 `{needle}`：{}",
@@ -183,7 +176,7 @@ fn resume_appends_to_the_existing_ledger_without_growing_the_session_set() {
     );
 
     let second = read(&path);
-    // append-only：第二次运行只往后追加（`usage` / `custom` 这类记账 entry）。
+    // append-only：第二次运行只往后追加（如运行时状态）。
     assert!(
         second.starts_with(&first),
         "`-r` 不该改写已有账本，只该追加：\n{second}"

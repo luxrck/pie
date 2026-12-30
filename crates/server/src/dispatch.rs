@@ -200,7 +200,7 @@ impl Connection {
                 let sessions = rows.into_iter()
                     .map(|r| {
                         json!({"session_id":r.id,"title":r.first_query,"mtime":r.mtime,"activity_at":r.activity_at,
-                        "turns":r.turns,"pinned":r.path.join(".pinned").exists(),"open":self.sessions.contains_key(&r.id)})
+                        "pinned":r.path.join(".pinned").exists(),"open":self.sessions.contains_key(&r.id)})
                     })
                     .collect::<Vec<_>>();
                 return Ok(Some(json!({"sessions":sessions})));

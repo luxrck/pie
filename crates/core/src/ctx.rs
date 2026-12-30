@@ -44,8 +44,6 @@ pub struct SessionView {
     pub path: PathBuf,
     /// 工具真正的工作目录：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
     pub cwd: PathBuf,
-    /// 用户消息条数。
-    pub turn_count: usize,
     /// 当前标题，未命名时为空。
     pub title: String,
 }
@@ -58,7 +56,6 @@ impl Default for SessionView {
             id: String::new(),
             path: PathBuf::new(),
             cwd: std::env::current_dir().unwrap_or_default(),
-            turn_count: 0,
             title: String::new(),
         }
     }
