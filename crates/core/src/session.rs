@@ -23,7 +23,7 @@ use crate::config::{self, Config};
 pub use crate::context::ERROR_TURN_PREFIX;
 use crate::context::{self, Context};
 use crate::entry::{self, Entry, EntryData, RangeCompaction};
-use crate::llm::{Content, Message, Usage};
+use crate::llm::{Content, ContentPart, Message, Usage};
 use crate::state::State;
 use crate::tools;
 pub use crate::turn::{FollowUp, InputFile, PendingInput};
@@ -379,38 +379,40 @@ impl Session {
         (patched, dropped)
     }
 
+    /// 只读父日志的子任务可引用派生点。独立会话和带附件的会话持有自己的副本。
     pub(crate) fn inherit(
         &mut self,
         history: &[Message],
-        fork: Option<(crate::entry::Fork, Option<String>)>,
-    ) {
-        let seeded = Self::fork_messages(history);
-        if seeded.is_empty() && fork.is_none() {
-            return;
-        }
-        match fork {
-            Some((point, parent)) => {
-                // fork-delta：前缀的真相在父文件里（`header.fork` 指过去）→ 本会话不写 entries，
-                // 继承消息的本地 ID 是 `None`（每次 load 按 header.fork 物化）。
-                self.context_mut().inherit(seeded);
-                self.header.fork = Some(point);
-                self.header.parent = parent.map(|session| crate::entry::Parent { session });
-            }
-            None => {
-                // 内联复制：没有父文件可指 → **直接写成自己的 `message` entries**（纯追加，
-                // 不再靠压实重写）。子会话是新建的，视图里目前只有 system prompt，
-                // 所以一条条 record 落进日志的顺序就是视图顺序。
-                debug_assert!(
-                    self.context.messages().len() == 1,
-                    "内联 fork 只应发生在新会话上"
-                );
-                for m in seeded {
-                    if let Err(e) = self.append(m) {
-                        crate::notice::warn(e);
-                    }
+        mut point: Option<entry::Fork>,
+        ctx: &crate::Ctx,
+    ) -> Result<(), String> {
+        let mut messages = Self::fork_messages(history);
+        for message in &mut messages {
+            let Some(Content::Parts(parts)) = &mut message.content else {
+                continue;
+            };
+            for part in parts {
+                let ContentPart::Attachment(file) = part else {
+                    continue;
+                };
+                point = None;
+                if let Err(err) = ctx.store_file(file) {
+                    crate::notice::warn(err.to_string());
+                    let id = file.preview().id;
+                    message.attachments.retain(|a| a.id != id);
+                    *part = ContentPart::Text(format!("[附件缺失：{}]", file.name));
                 }
             }
         }
+        if let Some(point) = point {
+            self.context_mut().inherit(messages);
+            self.header.fork = Some(point);
+        } else {
+            for message in messages {
+                self.append(message)?;
+            }
+        }
+        Ok(())
     }
 
     /// 创建和重载 fork 继承用户消息（含附件）与助手文本，跳过工具调用。

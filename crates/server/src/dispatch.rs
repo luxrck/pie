@@ -285,69 +285,67 @@ impl Connection {
                 return Ok(Some(json!({"session_id":sid,"title":s.session.title})));
             }
             "session/new" | "session/resume" | "session/fork" => {
-                let mut stored = None;
-                let guard;
-                let history;
-                let parent = if method == "session/fork" {
+                let (session, mode) = if method == "session/fork" {
                     let sid = required(p, "session_id")?;
-                    let source = if let Some(live) = self.sessions.get(sid) {
+                    let how = match p.get("after_message") {
+                        Some(value) => pie_core::Inherit::Through(
+                            serde_json::from_value(value.clone())
+                                .map_err(|_| "after_message 必须是非负整数")?,
+                        ),
+                        None => pie_core::Inherit::Forked,
+                    };
+                    let live = self.sessions.get(sid);
+                    let mut guard;
+                    let mut stored;
+                    let parent = if let Some(live) = live {
                         guard = live.idle()?;
-                        &*guard
+                        &mut *guard
                     } else {
-                        &stored.insert(self.load_stored(sid)?).0
+                        stored = self.load_stored(sid)?;
+                        &mut stored.0
                     };
-                    history = source.session.history();
-                    // The UI indexes session/history, which skips system and hidden messages.
-                    // Resolve the cut before allocating a directory or emitting fork events.
-                    let end = if let Some(value) = p.get("after_message") {
-                        let index: usize = serde_json::from_value(value.clone())
-                            .map_err(|_| "after_message 必须是非负整数")?;
-                        let (at, _) = history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, m)| m.visible())
-                            .nth(index)
-                            .filter(|(_, m)| {
-                                m.role == "assistant"
-                                    && m.tool_calls.is_none()
-                                    && !m.content_text().trim().is_empty()
-                            })
-                            .ok_or("派生位置无效，请选择已完成的助手回复")?;
-                        at + 1
-                    } else {
-                        history.len()
-                    };
-                    Some((source, &history[..end]))
-                } else {
-                    None
-                };
-                let (mode, path) = if method == "session/resume" {
-                    let sid = required(p, "session_id")?;
-                    if let Some(live) = self.sessions.get(sid) {
-                        return Ok(Some(live.view.lock_ok().snapshot()));
+                    let child = parent
+                        .fork(how, pie_core::Name::Chat)
+                        .map_err(|e| e.to_string())?;
+                    if live.is_none() {
+                        self.notify_stored(
+                            sid,
+                            Topic::Forked,
+                            json!({"child_id":child.session.header.id}),
+                        );
                     }
-                    ("resume", self.stored_path(sid)?)
+                    (child, "fork")
                 } else {
-                    let root = store.sessions();
-                    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-                    let path = loop {
-                        let dir = root.join(format!("chat-{}", pie_core::session::timestamp()));
-                        match std::fs::create_dir(&dir) {
-                            Ok(()) => break dir,
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                            Err(e) => return Err(e.to_string()),
+                    let (mut session, lease, mode) = if method == "session/resume" {
+                        let sid = required(p, "session_id")?;
+                        if let Some(live) = self.sessions.get(sid) {
+                            return Ok(Some(live.view.lock_ok().snapshot()));
                         }
+                        let (session, lease) = self.load_stored(sid)?;
+                        (session, lease, "resume")
+                    } else {
+                        let path = store.create_session().map_err(|e| e.to_string())?;
+                        let lease = pie_core::Session::acquire_lease(&path)?;
+                        let llm = pie_core::llm::LlmClient::new(&opts.config)
+                            .map_err(|e| e.to_string())?;
+                        let session = pie_core::Pie::build(
+                            &opts.config,
+                            store,
+                            Some(&path),
+                            llm,
+                            opts.registry.clone(),
+                        );
+                        (session, lease, "new")
                     };
-                    (if parent.is_some() { "fork" } else { "new" }, path)
+                    session.inline(Some(lease))?;
+                    (session, mode)
                 };
                 let live = Live::open(
-                    opts,
+                    session,
                     self.output.clone(),
-                    path,
                     mode,
                     self.interactive,
                     self.reasoning,
-                    parent,
                 )?;
                 if let Some(catalog) = &self.models {
                     let mut s = live.idle()?;
@@ -355,13 +353,6 @@ impl Connection {
                     live.view.lock_ok().refresh(&s);
                 }
                 let state = live.view.lock_ok().snapshot();
-                if stored.is_some() {
-                    self.notify_stored(
-                        required(p, "session_id")?,
-                        Topic::Forked,
-                        json!({"child_id":state["session_id"]}),
-                    );
-                }
                 self.sessions
                     .insert(state["session_id"].as_str().unwrap().into(), live);
                 return Ok(Some(state));

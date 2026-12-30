@@ -384,6 +384,20 @@ impl Storage {
         self.root.join("sessions")
     }
 
+    /// 为独立对话原子分配目录。并发新建或派生时不能复用同名目录。
+    pub fn create_session(&self) -> std::io::Result<PathBuf> {
+        let root = self.sessions();
+        std::fs::create_dir_all(&root)?;
+        loop {
+            let dir = root.join(format!("chat-{}", crate::session::timestamp()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// 一个会话的目录：`<root>/sessions/<id>/`（id 就是目录名）。
     pub fn session_dir(&self, id: &str) -> PathBuf {
         self.sessions().join(id)

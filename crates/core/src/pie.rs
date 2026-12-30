@@ -1,5 +1,4 @@
 //! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
-use crate::llm::ContentPart;
 use crate::session::{STAGING_DIR, Session, first_line, path_name_hint, timestamp};
 use std::ops::ControlFlow::{Break, Continue};
 use std::path::Path;
@@ -10,7 +9,7 @@ use serde_json::json;
 use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, Config};
 use crate::entry::EntryData;
-use crate::llm::{Content, LlmClient, LlmError, Message, RequestOptions};
+use crate::llm::{LlmClient, LlmError, Message, RequestOptions};
 use crate::op::Op;
 use crate::state::State;
 use crate::sync::LockExt;
@@ -371,43 +370,6 @@ impl Pie {
         self.bus
             .emit(Topic::Renamed, || json!({"title":title,"auto":false}));
         Ok(())
-    }
-
-    /// 在新会话中继承父会话的对话文本。持久化的父会话可通过 fork 点恢复前缀。
-    pub fn inherit(
-        &mut self,
-        history: &[Message],
-        fork: Option<(crate::entry::Fork, Option<String>)>,
-    ) {
-        // 有本地附件的前缀在派生时物化，子会话不再依赖父日志或其 files/。
-        let has_files = history.iter().any(|msg| {
-            matches!(&msg.content, Some(Content::Parts(parts))
-                if parts.iter().any(|p| matches!(p, ContentPart::Attachment(_))))
-        });
-        if has_files {
-            let mut local = history.to_vec();
-            for message in &mut local {
-                let Some(Content::Parts(parts)) = &mut message.content else {
-                    continue;
-                };
-                for part in parts {
-                    let ContentPart::Attachment(file) = part else {
-                        continue;
-                    };
-                    // Copy even when uploads are disabled. A fork keeps the original purpose.
-                    if let Err(err) = self.ctx().store_file(file) {
-                        crate::notice::warn(err.to_string());
-                        let id = file.preview().id;
-                        message.attachments.retain(|a| a.id != id);
-                        *part = ContentPart::Text(format!("[附件缺失：{}]", file.name));
-                    }
-                }
-            }
-            self.session.inherit(&local, None);
-        } else {
-            self.session.inherit(history, fork);
-        }
-        self.bus.set_ctx(self.ctx());
     }
 
     /// **注入一条上下文消息**（落盘为 `message/context`）：模型看得到，用户没说过。

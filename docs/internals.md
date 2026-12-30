@@ -154,6 +154,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   `pid` = 解释器进程，`inline: true`（不是能用 `killpg` 调度的 task）。
   **不预置 `p`**（也没有 `progress()`）：命名空间里只有 IPython 自己的东西 + `history()`；
   要写编排就自己 `import pie`（标准 SDK）。
+  SDK 和 Server 都调用 `Pie::fork`。`Name::Chat` 创建独立对话，`Name::Auto` 和 `Name::Id` 创建受管子会话。
+  `session/fork` 的 `after_message` 对应 `Inherit::Through`，省略时用 `Inherit::Forked`。
   持久子会话由 `Pie::fork` 获取租约。外部挂接的执行者可显式调用 `pie.inline(None)` 声明运行状态。
   ⚠ `inline` 的节点 `signal()` **拒绝** `killpg`（否则会把宿主打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有

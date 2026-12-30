@@ -946,10 +946,28 @@ fn fork_after_reply_uses_visible_history_and_keeps_parent_intact() {
         if live {
             c.call("session/resume", key.clone());
         }
+        c.events.clear();
         let child = c.call(
             "session/fork",
             json!({"session_id":"parent","after_message":1}),
         );
+        let child_id = &child["session_id"];
+        let forks: Vec<_> = c
+            .events
+            .iter()
+            .filter(|e| e["method"] == "session/forked")
+            .collect();
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks[0]["params"]["session_id"], "parent");
+        assert_eq!(&forks[0]["params"]["child_id"], child_id);
+        let opened: Vec<_> = c
+            .events
+            .iter()
+            .filter(|e| e["method"] == "session/opened")
+            .collect();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(&opened[0]["params"]["session_id"], child_id);
+        assert_eq!(opened[0]["params"]["mode"], "fork");
         let h = c.call("session/history", json!({"session_id":child["session_id"]}));
         let msgs = h["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);

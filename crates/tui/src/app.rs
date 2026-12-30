@@ -5113,24 +5113,50 @@ mod tests {
         assert!(flat.contains("发送"), "底栏提示还在：{screen}");
     }
 
-    /// resume：已有历史要回放进消息流（否则打开就是一片空白，看着像丢了对话）。
-    #[test]
-    fn resume_replays_history_into_the_message_stream() {
+    // 通过零步输入写入日志并重新打开，离线覆盖真实的 resume 路径。
+    async fn history_app(
+        dir: &std::path::Path,
+        messages: Vec<Message>,
+    ) -> (App, UnboundedReceiver<UiEvent>) {
         let config = Config {
-            model: "deepseek-flash".into(),
+            base_url: "http://127.0.0.1:0".into(),
+            max_retries: 0,
+            context_window: Some(8192),
             ..Default::default()
         };
-        let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::build(&config, &pie_core::Storage::default(), None, llm, tools);
-        session.inherit(
-            &[
-                pie_core::llm::Message::user("上次的问题"),
-                pie_core::llm::Message::assistant("上次的回答"),
+        let store = pie_core::Storage::at(dir);
+        let path = store.session_dir("main");
+        let open = |target: pie_core::Attach<'_>| {
+            target
+                .open(
+                    &config,
+                    &store,
+                    pie_core::llm::LlmClient::new(&config).unwrap(),
+                    pie_core::tools::Registry::new(Default::default()),
+                )
+                .unwrap()
+        };
+        let mut session = open(pie_core::Attach::Dir(&path));
+        session
+            .turn(messages, Some(0), None, Default::default())
+            .await
+            .unwrap();
+        drop(session);
+        App::new(open(pie_core::Attach::Resume(&path)), None, None)
+    }
+
+    /// resume：已有历史要回放进消息流（否则打开就是一片空白，看着像丢了对话）。
+    #[tokio::test]
+    async fn resume_replays_history_into_the_message_stream() {
+        let dir = files_tmp("resume_replays_history_into_the_message_stream");
+        let (mut app, _) = history_app(
+            &dir,
+            vec![
+                Message::user("上次的问题"),
+                Message::assistant("上次的回答"),
             ],
-            None,
-        );
-        let mut app = App::new(session, None, None).0;
+        )
+        .await;
         assert!(
             app.transcript
                 .cells
@@ -5145,32 +5171,26 @@ mod tests {
 
     /// resume：已有历史要回放进消息流（否则打开就是一片空白，看着像丢了对话）——
     /// 顺带把**用户当初敲的话回填成输入历史**（`↑` / `PgUp` 能翻出来），助手 / 工具 / 合成的消息不算。
-    #[test]
-    fn resume_rebuilds_the_input_history_from_user_messages() {
-        let config = Config {
-            model: "deepseek-flash".into(),
-            ..Default::default()
-        };
-        let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::build(&config, &pie_core::Storage::default(), None, llm, tools);
-        session.inherit(
-            &[
-                pie_core::llm::Message::user("第一句"),
-                pie_core::llm::Message::assistant("答"),
-                pie_core::llm::Message {
+    #[tokio::test]
+    async fn resume_rebuilds_the_input_history_from_user_messages() {
+        let dir = files_tmp("resume_rebuilds_the_input_history_from_user_messages");
+        let (mut app, _) = history_app(
+            &dir,
+            vec![
+                Message::user("第一句"),
+                Message::assistant("答"),
+                Message {
                     synthetic: true,
-                    ..pie_core::llm::Message::user("图片")
+                    ..Message::user("图片")
                 },
-                pie_core::llm::Message {
+                Message {
                     hidden: true,
-                    ..pie_core::llm::Message::user("扩展注入")
+                    ..Message::user("扩展注入")
                 },
-                pie_core::llm::Message::user("第二句"),
+                Message::user("第二句"),
             ],
-            None,
-        );
-        let mut app = App::new(session, None, None).0;
+        )
+        .await;
 
         assert!(app.input.has_history(), "回填后要能翻历史");
         app.input.history_prev();
@@ -8207,33 +8227,17 @@ mod tests {
         assert!(!app.status_extra.contains_key("tasks"));
     }
 
-    fn seed_two_turns(s: &mut Pie) {
-        s.inherit(
-            &[
+    async fn clear_app(dir: &std::path::Path) -> (App, UnboundedReceiver<UiEvent>) {
+        history_app(
+            dir,
+            vec![
                 Message::user("旧问题"),
                 Message::assistant("旧回复"),
                 Message::user("新问题"),
                 Message::assistant("新回复"),
             ],
-            None,
-        );
-    }
-
-    fn clear_app(dir: &std::path::Path) -> (App, UnboundedReceiver<UiEvent>) {
-        let config = Config {
-            base_url: "http://127.0.0.1:0".into(),
-            max_retries: 0,
-            ..Default::default()
-        };
-        let llm = pie_core::llm::LlmClient::new(&config).unwrap();
-        let tools = pie_core::tools::Registry::new(Default::default());
-        App::new(
-            pie_core::Attach::New
-                .open(&config, &pie_core::Storage::at(dir), llm, tools)
-                .unwrap(),
-            None,
-            None,
         )
+        .await
     }
 
     async fn run_clear(app: &mut App, rx: &mut UnboundedReceiver<UiEvent>) {
@@ -8247,12 +8251,14 @@ mod tests {
     #[tokio::test]
     async fn clear_reports_session_save_failure() {
         let dir = files_tmp("clear-failure");
-        let (mut app, mut rx) = clear_app(&dir);
-        let path = {
-            let mut s = app.session.try_lock().unwrap();
-            seed_two_turns(&mut s);
-            s.session.path.join("session.jsonl")
-        };
+        let (mut app, mut rx) = clear_app(&dir).await;
+        let path = app
+            .session
+            .try_lock()
+            .unwrap()
+            .session
+            .path
+            .join("session.jsonl");
         let saved = dir.join("before.jsonl");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
@@ -8276,12 +8282,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let (mut app, mut rx) = clear_app(&dir);
+        let (mut app, mut rx) = clear_app(&dir).await;
         app.transcript.cells.push(Cell::User("旧消息".into()));
-        {
-            let mut s = app.session.try_lock().expect("空闲");
-            seed_two_turns(&mut s);
-        }
 
         run_clear(&mut app, &mut rx).await;
         let notice = last_notice(&app);
@@ -8328,11 +8330,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-tui-clear-ring-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let (mut app, mut rx) = clear_app(&dir);
+        let (mut app, mut rx) = clear_app(&dir).await;
         let snap = {
             let mut s = app.session.try_lock().expect("空闲");
             s.session.usage.prompt_tokens = Some(100_000);
-            seed_two_turns(&mut s);
             Snapshot::capture(&s)
         };
         app.snapshot = snap;

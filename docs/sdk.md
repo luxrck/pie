@@ -134,6 +134,8 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 |---|---|
 | 一条样本一个**受管子会话**（落盘 + 目录身份） | `p.fork(Inherit::None, Name::Id("<id>"))` → `<父>/children/<id>/` |
 | 一条样本一个**临时视图**（不落盘） | `p.ephemeral()` |
+| 从整段历史派生独立对话 | `p.fork(Inherit::Forked, Name::Chat)` |
+| 从指定助手回复派生独立对话 | `p.fork(Inherit::Through(index), Name::Chat)` |
 | 带经验包 / 带父历史 | `fork(Inherit::Brief(&brief), ..)` / `fork(Inherit::Forked, ..)` |
 | 并发窗口 | tokio：`JoinSet` + `Semaphore`；asyncio：`gather` + `Semaphore` |
 | 断点续跑 | 自己读产物 jsonl 的 `id` → 过滤输入（~15 行） |
@@ -196,7 +198,7 @@ pub struct LlmOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。
 
 
 ```rust
-pub enum Inherit<'a> { None, Brief(&'a Brief), Forked }  // `Pie::fork(..)` 的上下文策略
+pub enum Inherit<'a> { None, Brief(&'a Brief), Forked, Through(usize) }  // `Pie::fork(..)` 的上下文策略
 ```
 
 `Inherit` 只服务 `Pie::fork(..)`（要**立即**建会话的场合）。`Budget { children, steps_per_child }`
@@ -261,6 +263,8 @@ let after = output.context;
 
 ## 3. 会话与派生
 
+- `Name::Chat` 在会话根目录创建独立对话，沿用来源会话的模型和工作目录，复制所选历史及附件。取消或删除来源会话不会影响新对话。
+- `Inherit::Through(index)` 按 `session/history` 中的可见消息从零计数，包含选中的助手回复。隐藏消息不占索引。位置无效时不会创建目录或发布派生事件。
 - `pie.fork(Inherit::Forked, Name::Auto)` 在创建持久子目录前先提交并固定父日志位置。具名子会话使用 `Name::Id("writer")`，重名时报错。
 - `pie.ephemeral()` 创建独立的空上下文。临时更换工具可以先派生再调用 `tools`，避免改变原会话。
 - `pie.session.usage` 保存本会话最近一次普通回复或上下文测量的用量。子会话各自维护用量，无状态调用直接读取 `Completion.usage`。压缩后若测量失败，窗口占用为空，直到下次模型上报。

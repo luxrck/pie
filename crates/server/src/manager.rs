@@ -1,5 +1,5 @@
 use super::{
-    Options, Output, Value,
+    Output, Value,
     events::{Accepting, View},
     json,
 };
@@ -8,7 +8,7 @@ use pie_core::{
     cancel::Cancel,
     event::{Subscription, Topic},
     frontend::LockExt,
-    llm::{LlmClient, Message, RequestOptions},
+    llm::RequestOptions,
     session::FollowUp,
     tools::task,
 };
@@ -32,48 +32,15 @@ pub(super) struct Live {
 
 impl Live {
     pub fn open(
-        opts: &Options,
+        s: Pie,
         out: Output,
-        path: PathBuf,
         mode: &str,
         interactive: bool,
         reasoning: bool,
-        parent: Option<(&Pie, &[Message])>,
     ) -> Result<Self, String> {
-        let id = path.file_name().unwrap().to_string_lossy().to_string();
-        let lease = pie_core::Session::acquire_lease(&path)?;
-        let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
-        let mut s = if mode == "resume" {
-            pie_core::Attach::Saved(&path).open(
-                &opts.config,
-                &opts.storage,
-                llm,
-                opts.registry.clone(),
-            )?
-        } else {
-            let mut config = opts.config.clone();
-            if let Some((source, _)) = parent {
-                config.cwd = Some(source.config.effective_cwd());
-            }
-            Pie::build(
-                &config,
-                &opts.storage,
-                Some(&path),
-                llm,
-                opts.registry.clone(),
-            )
-        };
-        if let Some((_, history)) = parent {
-            s.inherit(history, None);
-        }
-        // Inline protects the shared server PID from task/cancel and task/exit.
-        s.inline(Some(lease))?;
-        let view = Arc::new(Mutex::new(View::new(
-            id.clone(),
-            out,
-            interactive,
-            reasoning,
-        )));
+        let path = s.session.path.clone();
+        let id = path.file_name().unwrap().to_string_lossy().into_owned();
+        let view = Arc::new(Mutex::new(View::new(id, out, interactive, reasoning)));
         view.lock_ok().refresh(&s);
         let sink = Arc::downgrade(&view);
         s.ctx().ui.install(move |m| {
@@ -91,10 +58,12 @@ impl Live {
                 halt.cancel()
             }
         })?;
-        if let Some((p, _)) = parent {
-            p.bus.session_forked(&id);
+        if mode == "fork" {
+            // fork 在订阅前已经发布了 opened，只补发给新连接，避免扩展收到两次。
+            view.lock_ok().notify(Topic::Opened, json!({"mode":mode}));
+        } else {
+            s.bus.session_opened(mode);
         }
-        s.bus.session_opened(mode);
         let tasks = s.state.get_or_init(task::Tasks::default);
         Ok(Self {
             view,

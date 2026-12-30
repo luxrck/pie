@@ -260,14 +260,33 @@ impl Pie {
         child.upstream = Some(self.cancel.clone());
         child
     }
+    /// 根据继承范围创建独立对话或受父会话控制的子任务。
     pub fn fork(&mut self, how: Inherit<'_>, name: Name<'_>) -> Result<Self> {
+        let mut history = match how {
+            Inherit::Forked | Inherit::Through(_) => self.session.history(),
+            _ => Vec::new(),
+        };
+        // 索引与 session/history 一致。在分配目录、加锁和发送事件之前验证。
+        if let Inherit::Through(index) = how {
+            let (at, _) = history
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.visible())
+                .nth(index)
+                .filter(|(_, m)| {
+                    m.role == "assistant"
+                        && m.tool_calls.is_none()
+                        && !m.content_text().trim().is_empty()
+                })
+                .ok_or_else(|| Error::Args("派生位置无效，请选择已完成的助手回复".into()))?;
+            history.truncate(at + 1);
+        }
         let key = match name {
-            Name::Auto => auto_key(),
+            Name::Chat => None,
+            Name::Auto => Some(auto_key()),
             Name::Id(id) => {
-                let key = sanitize_key(id);
-                if key.is_empty()
-                    || key.len() > 64
-                    || key != id
+                if id.is_empty()
+                    || id.len() > 64
                     || matches!(id, "." | "..")
                     || !id
                         .bytes()
@@ -277,41 +296,31 @@ impl Pie {
                         "子会话名字 {id:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
                     )));
                 }
-                if let Some(dir) = self.session.dir() {
-                    let child = dir.join("children").join(&key);
-                    // 两种“已被占用”：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork
-                    // 的还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
-                    if child.join(crate::entry::FILE).exists()
-                        || crate::inbox::lookup(&child).is_some()
-                    {
-                        return Err(Error::Args(format!(
-                            "children/{key} 已经有会话了；换个名字，或自己去 load 那个目录"
-                        )));
-                    }
-                }
-                key
+                Some(id.to_owned())
             }
         };
-
-        let parent = self.session.header.id.clone();
-        // 在创建子目录之前固定父日志，冲突时不能留下空子会话。
-        let seed = if matches!(how, Inherit::Forked) {
-            self.session.history()
+        let dir = if let Some(key) = &key {
+            let path = self
+                .session
+                .dir()
+                .map(|path| path.join("children").join(key));
+            if let Some(path) = &path
+                && (path.join(crate::entry::FILE).exists() || crate::inbox::lookup(path).is_some())
+            {
+                return Err(Error::Args(format!(
+                    "children/{key} 已经有会话了，请换个名字"
+                )));
+            }
+            path
         } else {
-            Vec::new()
+            Some(self.storage.create_session()?)
         };
-        let point = if seed.len() > 1 {
-            self.session
-                .fork_point()
-                .map_err(Error::Args)?
-                .map(|point| (point, Some(parent.clone())))
+        // 只有完整继承的子任务能引用父日志末尾。截断的历史必须独立保存。
+        let point = if key.is_some() && matches!(how, Inherit::Forked) && history.len() > 1 {
+            self.session.fork_point().map_err(Error::Args)?
         } else {
             None
         };
-        let dir = self
-            .session
-            .dir()
-            .map(|path| path.join("children").join(&key));
         let lease = dir
             .as_deref()
             .map(crate::Session::acquire_lease)
@@ -334,10 +343,12 @@ impl Pie {
             self.registry.clone(),
         );
         child.defaults = self.defaults;
-        child.upstream = Some(self.cancel.clone());
-        child.session.header.parent = Some(crate::entry::Parent {
-            session: parent.clone(),
-        });
+        if key.is_some() {
+            child.upstream = Some(self.cancel.clone());
+            child.session.header.parent = Some(crate::entry::Parent {
+                session: self.session.header.id.clone(),
+            });
+        }
         if let (Inherit::Brief(brief), Some(dir)) = (&how, &dir) {
             let text = &brief.text;
             let sha = Brief::new(text.clone()).sha().to_string();
@@ -354,13 +365,19 @@ impl Pie {
                 });
             }
         }
-        if !seed.is_empty() {
-            child.inherit(&seed, point);
+        if !history.is_empty() {
+            let ctx = child.ctx();
+            child
+                .session
+                .inherit(&history, point, &ctx)
+                .map_err(Error::Args)?;
+            child.bus.set_ctx(child.ctx());
         }
         if let Some(lease) = lease {
             child.inline(Some(lease)).map_err(Error::Args)?;
         }
-        self.bus.session_forked(&key);
+        self.bus
+            .session_forked(key.as_deref().unwrap_or(&child.session.header.id));
         child.bus.session_opened("fork");
         Ok(child)
     }
@@ -763,29 +780,22 @@ impl IntoTools for Registry {
 
 // ---------------------------------------------------------------- 派生：Brief / 子会话
 
-/// 子任务的**上下文从哪来**（`fork` / `spawn` 的唯一策略参数）。
-///
-/// 三条的差别只有一个：子会话那段**前缀**是什么。而前缀就是 token 成本的单位
-/// ——`None` 最便宜、`Brief` 一次蒸馏 N 次复用（子任务之间前缀相同 → 缓存命中）、
-/// `Forked` 最保真但付 `N × 父历史`。
-///
-/// 前缀稳定性：system（+ brief 段）必须对**所有子任务逐字节相同**，每条不同的东西
-/// （`{id}` 之类）只能出现在最后那句里——否则缓存全失效，`Forked` 立刻变成真 N 倍。
+/// 派生会话要保留的上下文。
 #[derive(Clone, Debug)]
 pub enum Inherit<'a> {
-    /// 什么都不继承（默认）：只拿到自己的 prompt。
     None,
-    /// 继承一份**蒸馏过的经验包**（拼进 system prompt 的末尾）。
+    /// 只将经验包附加到系统提示词。
     Brief(&'a Brief),
-    /// 复制父对话的历史（去掉 system / 工具消息，只留 user·assistant 文本）。
+    /// 继承用户消息、附件和助手文本，跳过工具调用。
     Forked,
+    /// 继承到指定助手回复为止，按可见消息从零计数，包含该回复。
+    Through(usize),
 }
 
-/// [`Pie::fork`] 的子会话**名字**（= `<父>/children/<名字>/` 的目录名，也就是它的会话 id）。
-///
-/// 与 [`Inherit`] 正交：那个管“带什么上下文”，这个只管“叫什么”——
-/// 持久性不在这里（**父有落点 → 子也落；父是暂存会话 → 子也暂存**）。
+/// 派生目标。独立对话保存在会话根目录，子任务跟随父会话的持久化方式。
 pub enum Name<'a> {
+    /// 独立对话，自动命名，父会话的取消信号不会传入。
+    Chat,
     /// 自动名：`fork-<本地戳>-<进程内序号>`。
     ///
     /// 为什么不只用毫秒：并发扇出（`file_concurrency=5`、一批 `chat` 同时 fork）常在**同一毫秒**
@@ -845,18 +855,6 @@ fn brief_sha(text: &str) -> String {
         h = h.wrapping_mul(0x1000_0000_01b3);
     }
     format!("{h:016x}")[..8].to_string()
-}
-
-fn sanitize_key(key: &str) -> String {
-    let s: String = key
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '\0' => '-',
-            c if c.is_control() => '-',
-            c => c,
-        })
-        .collect();
-    if s.is_empty() { "item".to_string() } else { s }
 }
 
 /// [`Name::Auto`] 生成的那个名字：`fork-<毫秒>-<进程内序号>`（并发扇出也不会撞）。

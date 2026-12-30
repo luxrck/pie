@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     config::FollowUpMode,
     context::{Context, ERROR_TURN_PREFIX},
-    llm::ToolCall,
+    llm::{Content, ContentPart, ToolCall},
     session::visible_message,
     tools::ToolOutput,
     turn::InputFile,
@@ -2349,14 +2349,10 @@ fn forked_child_stores_only_its_delta() {
     parent.push("父问题");
     parent.append(Message::assistant("父答复"));
     parent.save().expect("父落盘");
-    let point = parent.session.fork_point().unwrap().unwrap();
-
     let cdir = pdir.join("children").join("k");
-    let mut child = Pie::build(&config, &store, Some(cdir.as_path()), llm(), registry());
-    child.inherit(
-        parent.session.context().messages(),
-        Some((point, Some("parent".to_string()))),
-    );
+    let mut child = parent
+        .fork(crate::Inherit::Forked, crate::Name::Id("k"))
+        .unwrap();
     child.push("子问题");
     child.save().expect("子落盘");
 
@@ -2396,17 +2392,11 @@ fn a_vanished_fork_point_is_an_error() {
 
     let cdir = pdir.join("children").join("k");
     let mut child = Pie::build(&config, &store, Some(cdir.as_path()), llm(), registry());
-    child.inherit(
-        parent.session.context().messages(),
-        Some((
-            crate::entry::Fork {
-                session: "parent".to_string(),
-                path: "../..".to_string(),
-                entry: "e999".to_string(), // 不存在的点
-            },
-            Some("parent".to_string()),
-        )),
-    );
+    child.session.header.fork = Some(crate::entry::Fork {
+        session: "parent".to_string(),
+        path: "../..".to_string(),
+        entry: "e999".to_string(), // 不存在的点
+    });
     child.save().expect("子落盘");
 
     let err = crate::Attach::Resume(&cdir)
@@ -3990,16 +3980,19 @@ mod audit_replay {
         assert!(log.contains("files/file-") && !log.contains("file_id") && !log.contains("base64"));
         assert!(!log.contains(&saved.display().to_string()));
         case.0.files.purpose = config::DocPurpose::Text;
-        let parent = case.open(&target);
+        let mut parent = case.open(&target);
         let history = parent.session.history();
         let file = local_files(&history)[0];
         assert!(file.path.starts_with(&target));
         assert_eq!(file.purpose, Some(Purpose::RichLayoutRecognition));
         let visible = visible_message(history.last().unwrap()).unwrap();
         assert_eq!(visible["text"], "第一段\n文件 \"A\" 的第二段");
-        let mut child = case.make("independent");
-        child.inherit(&history, None);
-        child.save().unwrap();
+        let child = parent.fork(Inherit::Forked, Name::Chat).unwrap();
+        assert!(child.session.path.starts_with(case.1.sessions()));
+        assert!(child.session.header.parent.is_none());
+        assert!(child.session.header.fork.is_none());
+        parent.cancel();
+        assert!(!child.is_cancelled());
         drop(parent);
         fs::remove_dir_all(target).unwrap();
         let child_path = child.session.path.clone();
@@ -5134,12 +5127,7 @@ mod audit_replay {
         let mut parent = c.make("parent");
         parent.push("parent input");
         parent.append(Message::assistant("parent answer"));
-        let point = parent.session.fork_point().unwrap().unwrap();
-        let mut child = c.make("parent/children/child");
-        child.inherit(
-            &parent.session.history(),
-            Some((point, Some("parent".into()))),
-        );
+        let mut child = parent.fork(Inherit::Forked, Name::Id("child")).unwrap();
         child.push("child input");
         child.push_error_turn(&LlmError::Protocol("retry me".into()));
         child.save().unwrap();
@@ -5644,7 +5632,7 @@ mod audit_replay {
         let c = Case::new("shared-prefix");
         let mut parent = c.make("parent");
         parent.push("parent");
-        let mut s = make_fork(&c, &mut parent);
+        let mut s = make_fork(&mut parent);
         s.append(Message::assistant("done"));
         clear(&mut s).await.unwrap();
         s.push("child-q");
@@ -5667,7 +5655,7 @@ mod audit_replay {
         let c = Case::new("missing");
         let mut parent = c.make("parent");
         parent.push("parent");
-        let mut s = make_fork(&c, &mut parent);
+        let mut s = make_fork(&mut parent);
         for q in ["second", "third", "live"] {
             s.append(Message::assistant("done"));
             clear(&mut s).await.unwrap();
@@ -6016,19 +6004,10 @@ mod audit_replay {
         p.push("parent-q");
         p.append(Message::assistant("parent-a"));
         p.save().unwrap();
-        let fork = |s: &mut Pie, dir: &str| {
-            let mut child = c.make(dir);
-            let name = config::name_of(&s.session.path);
-            child.inherit(
-                &s.session.history(),
-                Some((s.session.fork_point().unwrap().unwrap(), Some(name))),
-            );
-            child
-        };
-        let mut ch = fork(&mut p, "parent/children/a");
+        let mut ch = p.fork(Inherit::Forked, Name::Id("a")).unwrap();
         ch.push("child-q");
         ch.save().unwrap();
-        let mut gr = fork(&mut ch, "parent/children/a/children/b");
+        let mut gr = ch.fork(Inherit::Forked, Name::Id("b")).unwrap();
         gr.push("grandchild-q");
         c.roundtrip(gr);
     }
@@ -6145,15 +6124,8 @@ mod audit_replay {
             msg.content_text()
         );
     }
-    fn make_fork(c: &Case, p: &mut Pie) -> Pie {
-        let mut ch = c.make("parent/children/a");
-        ch.inherit(
-            &p.session.history(),
-            Some((
-                p.session.fork_point().unwrap().unwrap(),
-                Some("parent".into()),
-            )),
-        );
+    fn make_fork(p: &mut Pie) -> Pie {
+        let mut ch = p.fork(Inherit::Forked, Name::Id("a")).unwrap();
         ch.push("child-q");
         ch
     }
@@ -6165,7 +6137,7 @@ mod audit_replay {
         add_step(&mut p, "t1", "parent-tool");
         p.append(Message::assistant("parent-a"));
         p.save().unwrap();
-        c.roundtrip(make_fork(&c, &mut p));
+        c.roundtrip(make_fork(&mut p));
     }
     #[tokio::test]
     async fn recheck_fork_archived() {
@@ -6175,7 +6147,7 @@ mod audit_replay {
         p.append(Message::assistant("parent-a"));
         clear(&mut p).await.unwrap();
         p.save().unwrap();
-        c.roundtrip(make_fork(&c, &mut p));
+        c.roundtrip(make_fork(&mut p));
     }
     #[test]
     fn recheck_reader_does_not_truncate_live_writer() {
@@ -6251,7 +6223,7 @@ mod audit_replay {
         let mut parent = c.make("parent");
         parent.push("before");
         parent.save().unwrap();
-        let mut child = make_fork(&c, &mut parent);
+        let mut child = make_fork(&mut parent);
         child.save().unwrap();
         parent.push("after");
         clear(&mut parent).await.unwrap();
