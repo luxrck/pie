@@ -1,4 +1,5 @@
 use super::{Purpose, Usage};
+use crate::context::Compaction;
 use crate::{config, tools::Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -280,109 +281,6 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
-/// 这条消息是怎么被压缩的：变体即级别（tool=1 / summary=2 / session=3），原文路径就在里面。
-///
-/// 与 [`crate::context::CompactEvent`] 同构（那边也是变体 + `level()` 导出数字）；
-/// 所以没有「级别 + 路径」两个要手工保持同步的字段——**非法状态构造不出来**：
-/// 工具级（「输出已落盘」的定义）一定有 `path`，只有轮次级会出现「已压过但没落盘」。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Compaction {
-    /// 工具级：这条 tool 消息的输出已落盘。
-    Tool { path: String },
-    /// 语义摘要：区间原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
-    #[serde(alias = "turn")]
-    Summary {
-        path: Option<String>,
-        /// 压之前的水位（`prompt_tokens`，`None` = 不知道）。对齐 pi 的 `tokensBefore`：
-        /// 记下来才回答得了「这次压掉了多少 token」（审计子命令已退场，值仍在会话文件里）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-        /// 这条摘要**折叠了原先多少条消息**（`None` = 旧会话没记）。
-        ///
-        /// 有了它，「回滚 / 换摘要提示词重压」才核对得起来：落盘件里的原文条数必须与它相等；
-        /// 也才回答得了「这条摘要代表多少历史」。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-    },
-    /// 会话级：较早的消息已在本地归档。
-    Session {
-        path: String,
-        /// 同 [`Compaction::Summary`] 的 `tokens_before`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-        /// 同 `Compaction::Summary` 的 `folded`（窗口块里归档了几条）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-    },
-}
-
-impl Compaction {
-    pub fn tool(path: &Path) -> Self {
-        Self::Tool {
-            path: path.display().to_string(),
-        }
-    }
-
-    /// 语义摘要：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
-    pub fn summary(path: Option<&Path>, folded: Option<usize>) -> Self {
-        Self::summary_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn summary_at(
-        path: Option<&Path>,
-        folded: Option<usize>,
-        tokens_before: Option<usize>,
-    ) -> Self {
-        Self::Summary {
-            path: path.map(|p| p.display().to_string()),
-            tokens_before,
-            folded,
-        }
-    }
-
-    /// 会话级：`folded` 见 [`Compaction::summary`]。
-    pub fn session(path: &Path, folded: Option<usize>) -> Self {
-        Self::session_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"。
-    pub fn session_at(path: &Path, folded: Option<usize>, tokens_before: Option<usize>) -> Self {
-        Self::Session {
-            path: path.display().to_string(),
-            tokens_before,
-            folded,
-        }
-    }
-
-    /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
-    pub fn tokens_before(&self) -> Option<usize> {
-        match self {
-            Self::Summary { tokens_before, .. } | Self::Session { tokens_before, .. } => {
-                *tokens_before
-            }
-            Self::Tool { .. } => None,
-        }
-    }
-
-    /// 落盘原文（只有语义摘要落盘失败时是 `None`）。
-    pub fn path(&self) -> Option<&str> {
-        match self {
-            Self::Tool { path } | Self::Session { path, .. } => Some(path),
-            Self::Summary { path, .. } => path.as_deref(),
-        }
-    }
-
-    /// 这条压缩折叠了多少条原始消息（`None` = 旧会话 / 不知道）。
-    pub fn folded(&self) -> Option<usize> {
-        match self {
-            Self::Tool { .. } => None,
-            Self::Summary { folded, .. } | Self::Session { folded, .. } => *folded,
-        }
-    }
-}
-
 /// 一条会话消息。字段全部可缺省，构造走下面的便捷方法。
 ///
 /// 带压缩元数据（`compaction`）：这个字段**只进会话文件，不进 API 请求体**
@@ -391,6 +289,9 @@ impl Compaction {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Message {
+    /// 当前会话的本地 entry ID。由日志信封提供，不重复写入正文或发给模型。
+    #[serde(skip)]
+    pub id: Option<String>,
     /// Local display metadata. Never included in the model request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<InputAttachment>,
@@ -404,10 +305,13 @@ pub struct Message {
     /// thinking 模式的思考内容：**必须原样回传**，否则 DeepSeek 报 400。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
-    /// 工具名（tool 消息）：工具级压缩落盘时当文件名前缀。
+    /// 工具名（tool 消息）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
-    /// 压缩元数据：`None` = 原始消息（写入唯一的入口就是 [`Compaction`] 的三个构造器）。
+    /// 工具输出超过上限时保存的原文路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spill: Option<PathBuf>,
+    /// 仅摘要和归档的替换消息携带此字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
     /// 非用户输入注入的消息（如图片）：不构成轮次边界、不计轮数。
@@ -495,6 +399,40 @@ impl Message {
         self.role == "assistant"
             && self.tool_calls.as_ref().is_none_or(|c| c.is_empty())
             && self.content_text().trim().is_empty()
+    }
+
+    /// 断流留下的空回复需要占位，不能改变日志 ID 或把相邻两轮用户输入拼到一起。
+    pub(crate) fn repair(&mut self) -> bool {
+        if !self.is_empty_assistant() {
+            return false;
+        }
+        *self = Self {
+            id: self.id.take(),
+            synthetic: true,
+            ..Self::assistant(crate::context::INTERRUPTED_REPLY)
+        };
+        true
+    }
+
+    pub(crate) fn rebase(&mut self, fix: &impl Fn(&Path) -> PathBuf) {
+        if let Some(Content::Parts(parts)) = &mut self.content {
+            for part in parts {
+                if let ContentPart::Attachment(a) = part {
+                    a.path = fix(&a.path);
+                }
+            }
+        }
+        if let Some(path) = self
+            .spill
+            .as_mut()
+            .or_else(|| self.compaction.as_mut().map(|c| &mut c.path))
+        {
+            let new = fix(path);
+            if let Some(Content::Text(text)) = &mut self.content {
+                crate::context::rebase_summary(text, path, &new);
+            }
+            *path = new;
+        }
     }
 
     pub fn system(text: impl Into<String>) -> Self {

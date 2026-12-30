@@ -226,7 +226,7 @@ impl PySession {
         crate::to_py(py, &guard.session.context().messages())
     }
 
-    /// 完整转录：把压缩指针（工具级落盘全文、轮次级/会话级摘要）展开成原始消息。
+    /// 完整转录：展开工具输出、语义摘要和本地归档。
     #[getter]
     fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
@@ -348,10 +348,10 @@ impl PySession {
         crate::json_to_py(py, &Value::Array(values))
     }
 
-    /// 压缩历史（从 V4 压缩记录和工具输出指针还原，dict 列表）。
+    /// 语义摘要和本地归档记录，按发生顺序返回。
     fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.session.context().compactions())
+        crate::to_py(py, &guard.session.compactions())
     }
 
     // ------------------------------------------------------------ 写

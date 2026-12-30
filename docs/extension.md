@@ -1,6 +1,7 @@
 # 旧版扩展设计记录
 
 > 以下内容是已退役的 Python 插件宿主方案。当前的订阅、操作和扩展状态见[事件与操作](events.md)。
+> 当前摘要和归档操作分别为 `context/compact` 与 `context/clear`，均无模式参数。
 > WASM 组件见 [WASM 扩展](wasm-extension.md)，外部工具见[工具契约](tool-contract.md)。
 
 ---

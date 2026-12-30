@@ -151,7 +151,7 @@ mod tests {
     fn matches_commands_by_prefix() {
         let found = matches("/co", &models(), "deepseek-flash", "high", &levels(), false);
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(names, vec!["/compact"], "子命令只在空格之后才列");
+        assert_eq!(names, vec!["/compact"]);
 
         assert!(matches("/compact ", &models(), "m", "high", &levels(), false).is_empty());
 
@@ -279,7 +279,10 @@ mod tests {
     #[test]
     fn complete_command_and_help_footer() {
         assert!(is_complete_command("/help"));
-        assert!(!is_complete_command("/compact tools"));
+        for cmd in ["/compact", "/clear"] {
+            assert!(is_complete_command(cmd));
+            assert!(!is_complete_command(&format!("{cmd} extra")));
+        }
         assert!(!is_complete_command("/he"));
         // 面板直接由 `COMMANDS` 生成；`/help` 只剩一行「非 `/` 入口」的脚注
         assert!(

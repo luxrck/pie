@@ -705,6 +705,10 @@ fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
     let commands = catalog["commands"].as_array().unwrap();
     let cmd = |name: &str| commands.iter().find(|v| v["name"] == name).unwrap();
     assert_eq!(cmd("/thinking")["completion"], "level");
+    for name in ["/compact", "/clear"] {
+        assert_eq!(cmd(name)["completion"], "");
+        assert!(!cmd(name)["description"].as_str().unwrap().contains('|'));
+    }
     assert_eq!(cmd("/model")["allow_busy"], false);
     assert_eq!(cmd("/task")["allow_busy"], true);
     let id = c.call("session/new", json!({}))["session_id"].clone();

@@ -1,6 +1,6 @@
 //! Pie 集成测试，覆盖模型、工具、日志回放与多轮交互。
 use super::*;
-use crate::context::{INTERRUPTED_REPLY, is_error_turn};
+use crate::context::{Compaction, CompactionKind, INTERRUPTED_REPLY, is_error_turn};
 use crate::llm::Purpose;
 use crate::llm::{FunctionCall, Usage};
 use crate::sync::LockExt;
@@ -588,8 +588,7 @@ fn source_is_local_only() {
 
 // ---------------------------------------------------------------- system prompt 的改法
 
-/// `chat(messages)` 开头的 `system` = **换掉基础层**（不是又一条历史消息）：
-/// 多条按 `\n\n` 合；`AGENTS.md` / 记忆 / 运行时状态那些层照旧拼。
+/// `chat(messages)` 开头的多条 `system` 合并为整份提示词，跳过配置和运行时分节。
 #[test]
 fn leading_system_messages_replace_the_prompt_verbatim() {
     let mut s = session();
@@ -631,6 +630,25 @@ fn leading_system_messages_replace_the_prompt_verbatim() {
     );
 }
 
+#[test]
+fn identical_system_text_only_records_the_switch_to_verbatim_once() {
+    let mut s = session();
+    let original = s.session.context().clone();
+    let system = original.system().unwrap();
+    let text = system.content_text();
+    let before = s.session.next_id();
+    s.override_system(text.clone());
+    assert_ne!(s.session.next_id(), before);
+    let after = s.session.next_id();
+    s.override_system(text);
+    s.sync_system(SystemSync::Runtime);
+    assert_eq!(s.session.next_id(), after);
+    let updated = s.session.context().system().unwrap();
+    assert_eq!(updated.id, system.id);
+    assert!(updated.sections.is_none());
+    assert!(system.sections.is_some());
+}
+
 /// 中段（非开头）的 `system` 仍是普通消息，不换提示词。
 #[test]
 fn a_system_message_in_the_middle_stays_an_ordinary_message() {
@@ -661,6 +679,8 @@ fn system_override_survives_save_and_load() {
     let config = Config::default();
     let path = dir.join("s");
     let mut s = agent_at(path.clone(), &config, &store, llm(), registry());
+    let initial_id = s.session.context().system().unwrap().id.clone();
+    assert!(initial_id.is_some());
     s.push_messages(vec![
         Message::system("你是严格的代码评审"),
         Message::user("hi"),
@@ -668,7 +688,9 @@ fn system_override_survives_save_and_load() {
     s.save().expect("save");
 
     let loaded = Pie::load(&path, &config, &store, llm(), registry()).expect("load");
-    let text = loaded.session.context().messages()[0].content_text();
+    let system = loaded.session.context().system().unwrap();
+    assert_eq!(system.id, initial_id);
+    let text = system.content_text();
     assert!(
         text.starts_with("你是严格的代码评审"),
         "载入后还是它：{text}"
@@ -1151,18 +1173,12 @@ fn clear_window_archives_and_expands_back() {
     );
     assert_eq!(s.session.context().messages()[0].role, "system");
     assert!(s.session.context().messages()[0].compaction.is_none());
-    assert!(matches!(
-        s.session.context().messages()[1].compaction,
-        Some(Compaction::Session { .. })
-    ));
-    let block = PathBuf::from(
-        s.session.context().messages()[1]
-            .compaction
-            .as_ref()
-            .unwrap()
-            .path()
-            .unwrap(),
-    );
+    let marker = s.session.context().messages()[1]
+        .compaction
+        .as_ref()
+        .unwrap();
+    assert_eq!(marker.kind, CompactionKind::Session);
+    let block = marker.path.clone();
     assert!(
         block.starts_with(s.session.path.join("windows")),
         "{block:?}"
@@ -1192,28 +1208,8 @@ fn clear_window_archives_and_expands_back() {
     assert!(context::is_window_summary_text(&text), "{text}");
     assert!(!text.contains("第一问"));
 
-    // 压缩流水里记了一条会话级事件（就在 `Context.compactions`，随 save 落盘）
-    let events: Vec<context::CompactEvent> = s
-        .session
-        .context()
-        .compactions
-        .iter()
-        .filter(|e| matches!(e, context::CompactEvent::Session { .. }))
-        .cloned()
-        .collect();
-    assert_eq!(events.len(), 1, "{:?}", s.session.context().compactions);
-    let path = match &events[0] {
-        context::CompactEvent::Session { path, .. } => path.clone(),
-        other => panic!("期望会话级事件：{other:?}"),
-    };
-    // hash 是从落盘路径反推的（`store` 只返回路径）→ 必须等于文件名里那段
-    assert_eq!(
-        config::hash_of(&path),
-        config::hash_of(&block),
-        "hash 要跟文件名一致：{:?}",
-        s.session.context().compactions
-    );
-    assert_eq!(&path, &block);
+    let events = s.session.compactions().to_vec();
+    assert_eq!(events.as_slice(), std::slice::from_ref(marker));
 
     // save → load：压缩记录同时还原事件与消息指针
     s.save().expect("save");
@@ -1230,13 +1226,10 @@ fn clear_window_archives_and_expands_back() {
     )
     .expect("load");
     assert_eq!(
-        back.session.context().compactions.len(),
-        s.session.context().compactions.len()
+        back.session.compactions().len(),
+        s.session.compactions().len()
     );
-    assert_eq!(
-        back.session.context().compactions[0].raw_path(),
-        events[0].raw_path()
-    );
+    assert_eq!(back.session.compactions()[0].path, events[0].path);
 
     // 归档的信息一条不少（展开回原样）
     let full = s.session.history();
@@ -1245,7 +1238,7 @@ fn clear_window_archives_and_expands_back() {
 
     // 第二次 /clear：新窗口里没东西可归档 → 块数不变
     assert_eq!(s.clear().expect("再来一次"), 1);
-    assert_eq!(s.session.context().windows.len(), 1);
+    assert_eq!(s.session.windows().count(), 1);
 }
 
 /// 第二次 `/clear` 也得**记进账本**（`compaction{kind:session, range}`）：换过窗口之后
@@ -1337,13 +1330,15 @@ fn a_second_clear_window_survives_a_reload() {
             .map(|m| m.role.as_str())
             .collect::<Vec<_>>()
     );
-    // `ids` 要与视图对齐（下一次 `/clear` 的记账靠它翻译）
-    assert_eq!(
-        back.session.context().ids().len(),
-        back.session.context().messages().len()
+    assert!(
+        back.session
+            .context()
+            .messages()
+            .iter()
+            .all(|m| m.id.is_some())
     );
     assert!(
-        back.session.context().ids()[0].is_some(),
+        back.session.context().messages()[0].id.is_some(),
         "第 0 条是真 system entry"
     );
 
@@ -1952,7 +1947,7 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
     s.push_user("当前问题");
     s.save().unwrap();
     let saved = serde_json::to_value(&s.session.context().messages()[1..]).unwrap();
-    let block = s.session.context().windows[0].clone();
+    let block = s.session.windows().next().unwrap().to_owned();
     std::fs::remove_file(&block).unwrap();
     let policy = config::CompactionConfig {
         keep_last_turns: 2,
@@ -1963,7 +1958,10 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         ..Config::default()
     };
     let back = Pie::load(&path, &cfg, &storage(), llm(), registry()).unwrap();
-    assert_eq!(back.session.context().windows, vec![block]);
+    assert_eq!(
+        back.session.windows().collect::<Vec<_>>(),
+        vec![block.as_path()]
+    );
     assert_eq!(back.session.turn_count, s.session.turn_count);
     assert_eq!(
         serde_json::to_value(&back.session.context().messages()[1..]).unwrap(),
@@ -1989,7 +1987,7 @@ fn history_expands_compaction_pointers() {
     let config = Config::default();
     let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
-    // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）
+    // 工具预览指向落盘的输出全文（纯文本，不是消息）
     let full_text = "line1\nline2\nline3\n";
     let spill = raw(full_text, "tool");
     let mut tool = Message::tool_result(
@@ -2000,10 +1998,10 @@ fn history_expands_compaction_pointers() {
             spill.display()
         ),
     );
-    tool.compaction = Some(Compaction::tool(&spill));
-    s.session.context_mut().append(tool, None);
+    tool.spill = Some(spill.clone());
+    s.session.context_mut().append(tool);
 
-    // 轮次级：落盘的是整段原文（JSON 数组，首条是 user）
+    // 语义摘要对应整段原文（JSON 数组，首条是 user）
     let raws = [
         Message::user("旧问题"),
         Message {
@@ -2020,26 +2018,29 @@ fn history_expands_compaction_pointers() {
     .unwrap();
     let turn = raw(&blob, "turn");
     let mut summary = Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
-    summary.compaction = Some(Compaction::summary(Some(&turn), Some(3)));
-    s.session.context_mut().append(summary, None);
+    summary.compaction = Some(Compaction {
+        kind: CompactionKind::Summary,
+        path: turn.clone(),
+        folded: 3,
+        tokens_before: None,
+    });
+    s.session.context_mut().append(summary);
 
     let full = s.session.history();
     let expanded = full
         .iter()
         .find(|m| m.tool_call_id.as_deref() == Some("call_1"))
-        .expect("工具级消息还在");
+        .expect("工具消息还在");
     let text = expanded.content_text();
-    assert!(text.ends_with(full_text), "工具级展开成落盘全文：{text}");
+    assert!(text.ends_with(full_text), "工具预览展开成落盘全文：{text}");
     assert!(text.starts_with("[exit=0]"), "头区（退出码）要保住：{text}");
     assert!(
         full.iter()
             .any(|m| m.role == "assistant" && m.content_text() == "旧答复"),
-        "轮次级展开成原文序列：{full:?}"
+        "摘要展开成原文序列：{full:?}"
     );
     assert!(
-        !full
-            .iter()
-            .any(|m| matches!(m.compaction, Some(Compaction::Summary { .. }))),
+        !full.iter().any(|m| m.compaction.is_some()),
         "指针消息都展开完了"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2056,8 +2057,13 @@ fn history_falls_back_when_raw_is_gone() {
 
     let turn = raw("[]", "turn");
     let mut summary = Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
-    summary.compaction = Some(Compaction::summary(Some(&turn), Some(3)));
-    s.session.context_mut().append(summary, None);
+    summary.compaction = Some(Compaction {
+        kind: CompactionKind::Summary,
+        path: turn.clone(),
+        folded: 3,
+        tokens_before: None,
+    });
+    s.session.context_mut().append(summary);
     std::fs::remove_file(&turn).unwrap();
 
     let full = s.session.history();
@@ -2079,14 +2085,14 @@ fn history_arc_caches_and_invalidates() {
     let config = Config::default();
     let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
-    // 一条工具级指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
+    // 一条工具输出指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
     let spill = raw("line1\nline2\n", "tool");
     let mut tool = Message::tool_result(
         "call_1",
         "bash",
         format!("[工具输出全文已保存: {}]\n\nline1", spill.display()),
     );
-    tool.compaction = Some(Compaction::tool(&spill));
+    tool.spill = Some(spill.clone());
     s.push_message(tool);
 
     let first = s.session.history_arc();
@@ -2244,13 +2250,7 @@ fn forked_child_stores_only_its_delta() {
     parent.push_user("父问题");
     parent.push_message(Message::assistant("父答复"));
     parent.save().expect("父落盘");
-    let leaf = parent
-        .session
-        .entries
-        .last()
-        .expect("fork 点")
-        .id()
-        .to_string();
+    let leaf = parent.session.leaf().unwrap().to_owned();
 
     let cdir = pdir.join("children").join("k");
     let mut child = Pie::create(&config, &store, Some(cdir.as_path()), llm(), registry());
@@ -2341,7 +2341,7 @@ async fn compaction_is_an_entry_not_a_rewrite() {
     s.save().expect("save");
     let file = s.session.path.join(crate::entry::FILE);
     let before = std::fs::read_to_string(&file).unwrap();
-    let fork_point = s.session.entries.last().unwrap().id().to_string();
+    let fork_point = s.session.leaf().unwrap().to_owned();
 
     s.push_user("第二问");
     s.push_message(Message::assistant("第二答"));
@@ -2408,13 +2408,18 @@ fn context_tokens_drops_stale_report_until_next_usage() {
     let mut s = session();
     s.session.account(&usage(50_000));
     assert_eq!(s.session.context_tokens(), Some(50_000));
-    s.session.context_mut().watermark_stale = true;
+    s.config.compaction = Some(config::CompactionConfig {
+        keep_last_turns: 0,
+        ..Default::default()
+    });
+    s.push_user("q");
+    s.push_message(Message::assistant("a"));
+    s.clear().unwrap();
     assert_eq!(s.session.context_tokens(), None);
     let report = s.usage_report();
     assert!(report.contains("待下一次 API 上报"), "{report}");
     // 新的 API 上报到了（usage.next + 清 stale）→ 又有了
     s.session.account(&usage(9_000));
-    s.session.context_mut().watermark_stale = false;
     assert_eq!(s.session.context_tokens(), Some(9_000));
 }
 
@@ -2445,7 +2450,7 @@ async fn manual_compact_invalidates_the_watermark() {
     // 手动压（跳过水位）——真压了东西，于是水位作废
     assert_eq!(summarize(&mut s).await, 4);
     assert!(
-        s.session.context().watermark_stale,
+        s.session.context_tokens().is_none(),
         "压过之后水位就必须标成过时"
     );
 
@@ -2455,7 +2460,6 @@ async fn manual_compact_invalidates_the_watermark() {
     assert_eq!(s.session.context_tokens(), None);
     // 来了一次真上报（turn 里也会这么清）→ 水位重新可信
     s.session.account(&usage(50_000));
-    s.session.context_mut().watermark_stale = false;
     s.push_user("再继续");
     s.push_message(Message::assistant("好"));
     assert_eq!(s.session.context_tokens(), Some(50_000));
@@ -2486,7 +2490,7 @@ async fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     // 没压过 → 水位可信
     let before = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
-        !before.session.context().watermark_stale,
+        before.session.context_tokens().is_some(),
         "未压过的会话，上报值仍然可信"
     );
 
@@ -2495,7 +2499,7 @@ async fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     s.save().expect("save");
     let after = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
-        after.session.context().watermark_stale,
+        after.session.context_tokens().is_none(),
         "压缩晚于上报 → 水位过时"
     );
 }
@@ -2709,7 +2713,7 @@ fn completed_event_cannot_reject_or_change_status() {
 /// 「运行时状态」节活在 `messages[0]` 末尾：每轮重拼、**幂等**（cwd 没变就逐字相同 →
 /// 提示词前缀缓存不失效），cwd 变了只换尾部那节。
 ///
-/// 它不进历史 → 轮次级压缩碰不到它：这正是「把状态变更插成一条 system 消息」那个做法
+/// 它不进历史 → 摘要不会处理它：这正是「把状态变更插成一条 system 消息」那个做法
 /// 的老病（span 就是「两个 user 之间的一切」）的解药。
 #[tokio::test]
 async fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
@@ -2771,12 +2775,12 @@ async fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
         "新 cwd 要写进去：{after}"
     );
 
-    // 轮次级压缩压的是「两个 user 之间」→ system prompt 那节不受影响
+    // 摘要只替换历史对话，系统提示词不受影响
     s.push_message(Message::user("q1"));
     s.push_message(Message::assistant("a1"));
     s.push_message(Message::user("q2"));
     s.push_message(Message::assistant("a2"));
-    s.session.usage.prompt_tokens = Some(9_999_999);
+    s.session.account(&usage(9_999_999));
     assert!(summarize(&mut s).await > 0);
     assert!(
         s.session.context().messages()[0]
@@ -2845,7 +2849,10 @@ fn usage_report_mentions_budget_and_usage() {
     let report = s.usage_report();
     assert!(report.contains("1,234"), "千分位：{report}");
     assert!(report.contains("输入预算"), "{report}");
-    assert!(report.contains("上下文压缩：0 / 0 / 0"), "{report}");
+    assert!(
+        report.contains("上下文压缩：语义摘要 0 次，归档 0 次"),
+        "{report}"
+    );
     assert!(report.contains("API 用量"), "{report}");
     assert!(
         report.contains("工作目录："),
@@ -3283,7 +3290,7 @@ fn load_drops_stale_system_and_fills_reasoning() {
     });
     let messages: Vec<Value> = serde_json::from_str(
         r#"[
-        {"role":"system","content":"SENTINEL-OLD-SYSTEM","compaction":{"kind":"session","path":"/x"}},
+        {"role":"system","content":"SENTINEL-OLD-SYSTEM","compaction":{"kind":"session","path":"/x","folded":1}},
         {"role":"user","content":"你好","synthetic":false},
         {"role":"assistant","content":"在的","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]},
         {"role":"tool","content":"header! { \"status\": \"failed\" }\n\n/tmp","tool_call_id":"call_1"}
@@ -3469,11 +3476,7 @@ fn sanitize_history_patches_empty_assistant_before_a_request() {
             .map(|m| m.content_text()),
         Some(INTERRUPTED_REPLY.into())
     );
-    assert_eq!(
-        s.session.context().ids().len(),
-        s.session.context().messages().len(),
-        "ids 与 messages 不能错位"
-    );
+    assert!(s.session.context().messages().last().unwrap().id.is_some());
     // 幂等：干净的历再清就是 0
     assert_eq!(s.sanitize_history(), 0);
     // 有正文或有 tool_calls 的 assistant 一律不动
@@ -4394,7 +4397,10 @@ mod audit_replay {
         assert_eq!(marker.content_text(), CANCEL_TEXT);
         assert_eq!(marker.status, Some(Status::Cancelled));
         assert!(marker.to_api().get("status").is_none());
-        assert_eq!(entries.len(), pie.session.entries.len());
+        assert_eq!(
+            entries.len(),
+            pie.session.entries_since((0, 0)).unwrap().len()
+        );
     }
 
     #[test]
@@ -4629,6 +4635,40 @@ mod audit_replay {
     }
 
     #[test]
+    fn tool_spill_replays_without_counting_as_compaction() {
+        let c = Case::new("tool-spill");
+        let mut s = c.make("main");
+        s.push_user("inspect");
+        let path =
+            c.1.store(
+                Some(&s.session.path),
+                crate::StoreType::Raw {
+                    prefix: "bash",
+                    body: "full tool output",
+                },
+            )
+            .unwrap();
+        let mut msg = Message::tool_result("call", "bash", "preview");
+        msg.spill = Some(path.clone());
+        s.push_message(msg);
+        s.session.account(&usage(123));
+        s.save().unwrap();
+        let restored = c.open(&s.session.path);
+        for agent in [&s, &restored] {
+            let ctx = agent.session.context();
+            assert!(agent.session.compactions().is_empty());
+            assert_eq!(ctx.messages()[2].spill.as_ref(), Some(&path));
+            assert!(ctx.messages()[2].compaction.is_none());
+            assert_eq!(agent.session.context_tokens(), Some(123));
+            assert!(
+                agent.session.history()[2]
+                    .content_text()
+                    .ends_with("full tool output")
+            );
+        }
+    }
+
+    #[test]
     fn context_snapshots_survive_append_and_archive() {
         let c = Case::new("snapshots");
         let mut agent = c.make("main");
@@ -4642,9 +4682,13 @@ mod audit_replay {
         assert!(question.needs_reply());
         assert_eq!(question.messages().len(), 2);
         assert_eq!(answered.messages()[2].content_text(), "answer");
-        assert!(answered.windows().is_empty());
-        assert_eq!(agent.session.context().windows().len(), 1);
+        assert!(answered.messages().iter().all(|m| m.compaction.is_none()));
+        assert_eq!(agent.session.windows().count(), 1);
         assert_eq!(agent.session.history()[2].content_text(), "answer");
+    }
+
+    fn ids(ctx: &Context) -> Vec<Option<&str>> {
+        ctx.messages().iter().map(|m| m.id.as_deref()).collect()
     }
 
     #[test]
@@ -4663,19 +4707,20 @@ mod audit_replay {
         child.push_error_turn(&LlmError::Protocol("retry me".into()));
         child.save().unwrap();
         let mut child = c.open(&child.session.path);
-        assert_eq!(&child.session.context().ids()[1..3], &[None, None]);
+        assert_eq!(&ids(child.session.context())[1..3], &[None, None]);
         let failed = child
             .session
             .context()
-            .ids()
+            .messages()
             .last()
             .unwrap()
+            .id
             .clone()
             .unwrap();
         assert_eq!(child.sanitize_history(), 1);
         assert!(child.session.has_pending_turn());
         assert!(matches!(
-            &child.session.entries.last().unwrap().data,
+            &child.session.entries_since((0, 0)).unwrap().last().unwrap().data,
             EntryData::Drop { target } if target == &failed
         ));
         child.push_message(Message::assistant("recovered"));
@@ -4683,14 +4728,10 @@ mod audit_replay {
         child.push_user("next");
         child.save().unwrap();
         let back = c.open(&child.session.path);
-        assert_eq!(back.session.context().ids(), child.session.context().ids());
-        assert_eq!(back.session.context().ids().len(), 5);
-        assert_eq!(&back.session.context().ids()[1..3], &[None, None]);
-        assert!(
-            back.session.context().ids()[3..]
-                .iter()
-                .all(Option::is_some)
-        );
+        assert_eq!(ids(back.session.context()), ids(child.session.context()));
+        assert_eq!(ids(back.session.context()).len(), 5);
+        assert_eq!(&ids(back.session.context())[1..3], &[None, None]);
+        assert!(ids(back.session.context())[3..].iter().all(Option::is_some));
         assert_eq!(hist(&back), hist(&child));
         assert!(hist(&back).iter().any(|m| m == "parent answer"));
         assert!(!hist(&back).iter().any(|m| m.contains("retry me")));
@@ -4741,8 +4782,8 @@ mod audit_replay {
             assert_eq!(messages[messages.len() - 2]["content"], "task");
             assert_eq!(messages.last().unwrap()["content"], "observation 0");
         }
-        assert!(before.compactions().is_empty());
-        assert_eq!(s.session.context().compactions().len(), 1);
+        assert!(before.messages().iter().all(|m| m.compaction.is_none()));
+        assert_eq!(s.session.compactions().len(), 1);
         assert_eq!(calls, 0);
         assert_eq!(s.session.calls, 2);
         assert_eq!(s.session.context_tokens(), Some(42));
@@ -4836,9 +4877,9 @@ mod audit_replay {
                 let back = c.open(&s.session.path);
                 for agent in [&s, &back] {
                     let ctx = agent.session.context();
-                    assert_eq!(ctx.compactions().len(), 1);
-                    assert_eq!(ctx.compactions()[0].folded(), Some(count));
-                    assert_eq!(&ctx.ids()[2..], &before.ids()[1 + count..]);
+                    assert_eq!(agent.session.compactions().len(), 1);
+                    assert_eq!(agent.session.compactions()[0].folded, count);
+                    assert_eq!(&ids(ctx)[2..], &ids(&before)[1 + count..]);
                     assert_eq!(
                         serde_json::to_value(&ctx.messages()[2..]).unwrap(),
                         serde_json::to_value(&before.messages()[1 + count..]).unwrap()
@@ -4861,10 +4902,10 @@ mod audit_replay {
         s.push_user("task");
         s.push_message(Message::assistant("answer"));
         let before = s.session.context().clone();
-        let entries = s.session.entries.len();
+        let entries = s.session.checkpoint();
         assert!(s.compact().await.is_err());
         assert!(Arc::ptr_eq(&before, s.session.context()));
-        assert_eq!(s.session.entries.len(), entries);
+        assert_eq!(s.session.checkpoint(), entries);
         assert_eq!(s.session.calls, 0);
     }
 
@@ -4879,7 +4920,7 @@ mod audit_replay {
         steer.follow_up = Some(FollowUpMode::Steer);
         s.push_messages(vec![steer]);
         s.follow_up.start("active");
-        s.session.usage.prompt_tokens = Some(5000);
+        s.session.account(&usage(5000));
         assert!(s.session.context().compact_range(0, true).is_none());
         s.follow_up.finish(crate::event::TurnStatus::Completed);
         assert!(summarize(&mut s).await > 0);
@@ -4931,7 +4972,7 @@ mod audit_replay {
                 .contains("已确认两项约束")
         );
         assert_eq!(sent[1]["messages"][2]["content"], "two");
-        assert_eq!(s.session.context().compactions.len(), 1);
+        assert_eq!(s.session.compactions().len(), 1);
         assert_eq!(s.session.context_tokens(), Some(100));
         s.save().unwrap();
         let mut back = c.open(&s.session.path);
@@ -4961,7 +5002,7 @@ mod audit_replay {
             )
             .await
             .unwrap_err();
-        assert!(s.session.context().compactions.is_empty());
+        assert!(s.session.compactions().is_empty());
         assert!(err.to_string().contains("context_length_exceeded"));
         assert!(summarize(&mut s).await > 0);
     }
@@ -5091,11 +5132,11 @@ mod audit_replay {
         }
         s.save().unwrap();
         assert_eq!(
-            s.session.context().windows[0],
-            s.session.context().windows[1]
+            s.session.windows().next().unwrap(),
+            s.session.windows().nth(1).unwrap()
         );
         let back = c.open(&s.session.path);
-        assert_eq!(back.session.context().compactions.len(), 2);
+        assert_eq!(back.session.compactions().len(), 2);
         assert_eq!(hist(&back), ["same", "done", "same", "done"]);
     }
 
@@ -5111,8 +5152,8 @@ mod audit_replay {
         s.push_message(Message::assistant("done"));
         s.clear().unwrap();
         s.save().unwrap();
-        let block = &s.session.context().windows[0];
-        assert_eq!(block, &s.session.context().windows[1]);
+        let block = s.session.windows().next().unwrap();
+        assert_eq!(block, s.session.windows().nth(1).unwrap());
         fs::write(block, "[").unwrap();
         let back = c.open(&s.session.path);
         assert_eq!(
@@ -5136,15 +5177,12 @@ mod audit_replay {
         s.save().unwrap();
         let expected = hist(&s);
         for i in [0, 2] {
-            fs::remove_file(&s.session.context().windows[i]).unwrap();
+            fs::remove_file(s.session.windows().nth(i).unwrap()).unwrap();
         }
         let mut back = c.open(&s.session.path);
         assert_eq!(hist(&back), expected);
-        assert_eq!(
-            back.session.context().ids().len(),
-            back.session.context().messages().len()
-        );
-        assert!(!s.session.context().windows[0].exists());
+        assert!(back.session.context().messages()[1].id.is_none());
+        assert!(!s.session.windows().next().unwrap().exists());
         assert!(
             back.session.context().messages()[1]
                 .content_text()
@@ -5192,6 +5230,90 @@ mod audit_replay {
         assert_eq!(before, hist(&c.open(&d)));
     }
     #[test]
+    fn pending_survives_failed_commit_then_drains_once() {
+        let c = Case::new("retry-commit");
+        let mut agent = c.make("main");
+        agent.push_user("first");
+        agent.push_message(Message::assistant("answer"));
+        agent.save().unwrap();
+        let start = agent.session.checkpoint();
+        assert_eq!(start.1, 0);
+        let path = agent.session.path.join(crate::entry::FILE);
+        let backup = path.with_extension("backup");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        agent.push_user("retry");
+        assert!(agent.save().is_err());
+        let failed = agent.session.checkpoint();
+        assert_eq!(failed.0, start.0);
+        assert!(failed.1 > 0);
+        let id = agent
+            .session
+            .context()
+            .messages()
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        agent.save().unwrap();
+        agent.save().unwrap();
+        assert_eq!(agent.session.checkpoint().1, 0);
+        let delta = agent.session.entries_since(start).unwrap();
+        let messages: Vec<_> = delta
+            .iter()
+            .filter_map(crate::entry::Entry::message)
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, id);
+        assert!(
+            serde_json::to_value(&messages[0])
+                .unwrap()
+                .get("id")
+                .is_none()
+        );
+        assert!(messages[0].to_api().get("id").is_none());
+        let back = c.open(&agent.session.path);
+        assert_eq!(back.session.checkpoint().1, 0);
+        assert_eq!(hist(&back), ["first", "answer", "retry"]);
+    }
+
+    #[test]
+    fn delta_spans_committed_and_pending_entries() {
+        let c = Case::new("mixed-delta");
+        let mut agent = c.make("main");
+        agent.push_user("before");
+        agent.push_message(Message::assistant("saved"));
+        agent.rename("pending at checkpoint").unwrap();
+        let start = agent.session.checkpoint();
+        assert!(start.0 > 0 && start.1 > 0);
+        agent.clear().unwrap();
+        agent.push_user("after");
+        agent.session.defer_writes();
+        agent.push_message(Message::assistant("partial"));
+        let delta = agent.session.entries_since(start).unwrap();
+        assert!(
+            !delta
+                .iter()
+                .any(|e| matches!(e.data, EntryData::Title { .. }))
+        );
+        let values: Vec<_> = delta
+            .iter()
+            .filter_map(|e| e.message().map(|m| m.content_text()))
+            .collect();
+        assert_eq!(values, ["after", "partial"]);
+        let history = agent.session.history_arc();
+        let weak = Arc::downgrade(&history);
+        drop(history);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(hist(&agent), ["before", "saved", "after", "partial"]);
+        agent.save().unwrap();
+        assert_eq!(agent.session.checkpoint().1, 0);
+        assert_eq!(hist(&c.open(&agent.session.path)), hist(&agent));
+    }
+
+    #[test]
     fn sparse_entry_ids_survive_new_messages() {
         let c = Case::new("sparse");
         let s = c.make("main");
@@ -5210,6 +5332,42 @@ mod audit_replay {
         back.push_user("two");
         back.push_message(Message::assistant("answer"));
         c.roundtrip(back);
+    }
+
+    #[test]
+    fn log_without_initial_system_keeps_the_prompt_after_clear() {
+        let c = Case::new("no-initial-system");
+        let dir = c.1.root.join("main");
+        write_session(
+            &dir,
+            json!({}),
+            &[
+                json!({"role":"user","content":"question"}),
+                json!({"role":"system","content":"note"}),
+                json!({"role":"assistant","content":"answer"}),
+            ],
+        );
+        let mut agent = c.open(&dir);
+        let before = agent.session.history();
+        assert_eq!(before[0].role, "system");
+        assert!(before[0].id.is_none());
+        assert_eq!(before[1].content_text(), "question");
+        assert_eq!(before[2].content_text(), "note");
+        assert_eq!(agent.clear().unwrap(), 1);
+        agent.save().unwrap();
+        for session in [&agent.session, &c.open(&dir).session] {
+            let context = session.context();
+            assert_eq!(
+                context.system().unwrap().content_text(),
+                before[0].content_text()
+            );
+            assert_eq!(context.messages()[1].role, "system");
+            assert!(context.messages()[1].compaction.is_some());
+            assert_eq!(
+                serde_json::to_value(session.history()).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -5264,7 +5422,7 @@ mod audit_replay {
     }
     #[tokio::test]
     async fn summary_then_clear_roundtrips_without_archives() {
-        let c = Case::new("three-levels");
+        let c = Case::new("summary-clear");
         let mut s = c.make("main");
         s.push_user("inspect");
         let call = |id: &str| Message {
@@ -5284,7 +5442,7 @@ mod audit_replay {
         let mut result = Message::tool_result("call", "bash", "one\ntwo\nthree");
         result.status = Some(crate::tools::Status::Failed);
         s.push_message(result);
-        // 最近一批工具受保护，只压缩前一批。
+        // 同一轮中的多批工具和最终回复一起进入摘要。
         s.push_message(call("retry"));
         s.push_message(Message::tool_result("retry", "bash", "ok"));
         s.push_message(Message::assistant("done"));
@@ -5297,10 +5455,10 @@ mod audit_replay {
                 assert_eq!(s.clear().unwrap(), 1);
             }
             s.save().unwrap();
-            assert_eq!(s.session.context().compactions.len(), level);
-            fs::remove_file(s.session.context().compactions.last().unwrap().raw_path()).unwrap();
+            assert_eq!(s.session.compactions().len(), level);
+            fs::remove_file(&s.session.compactions().last().unwrap().path).unwrap();
             let back = c.open(&s.session.path);
-            assert_eq!(s.session.context().ids(), back.session.context().ids());
+            assert_eq!(ids(s.session.context()), ids(back.session.context()));
             assert_eq!(
                 serde_json::to_value(&s.session.context().messages()[1..]).unwrap(),
                 serde_json::to_value(&back.session.context().messages()[1..]).unwrap()
@@ -5471,7 +5629,7 @@ mod audit_replay {
         s.save().unwrap();
         let back = c.open(&s.session.path);
         let msg = &back.session.context().messages()[1];
-        let path = msg.compaction.as_ref().unwrap().path().unwrap();
+        let path = msg.compaction.as_ref().unwrap().path.to_str().unwrap();
         assert!(Path::new(path).exists());
         assert!(
             msg.content_text().contains(path),

@@ -210,12 +210,12 @@ timeout_seconds = 900
 tools = ["read", "edit", "writ", "bash", "odata_case"]
 model = "deepseek-flash"
 memory = false               # MEMORY.md / 全局记忆不进提示词
-compaction = false           # 整块不压
 timeout_seconds = 600
 max_retries = 2
 
-[compaction]                 # 表 / 点号都是 TOML 原生写法
-auto = false
+[compaction]
+keep_last_turns = 1         # 摘要和归档共用
+auto = false                # 仅手动摘要
 
 [config.tools.defaults.task]          # 键名跟保留键 `tools` 撞了 → 写进 [config]
 _max_workers = 2

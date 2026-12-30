@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::llm::Message;
 use crate::storage::PromptFile;
 
 /// 提示词分层取文件：**workspace（项目根）→ cwd**，含两端、按路径去重。
@@ -203,14 +204,18 @@ impl SystemPrompt {
 
     /// 换一节：有就替换，没有就追加（`verbatim` 时**什么都不做**，整份照抄的语义不能被改写）。
     ///
-    /// `name` 收 `Into<String>`：回放日志里的 **section patch** 时名子是 `String`（见 `Entry::System`）。
+    /// 可选分节的空值表示删除，回放时与 `diff` 对应。
     pub fn set(&mut self, name: impl Into<String>, text: impl Into<String>) {
         let Self::Built(sections) = self else {
             return;
         };
         let name = name.into();
         let text = text.into();
-        if name == CAPABILITIES && text.is_empty() {
+        if matches!(
+            name.as_str(),
+            CAPABILITIES | PROJECT_CONTEXT | MEMORY | ADDENDUM
+        ) && text.is_empty()
+        {
             sections.retain(|(n, _)| n != &name);
             return;
         }
@@ -218,6 +223,48 @@ impl SystemPrompt {
             Some(slot) => slot.1 = text,
             None if name == CAPABILITIES => sections.insert(1.min(sections.len()), (name, text)),
             None => sections.push((name, text)),
+        }
+    }
+
+    pub(crate) fn message(&self) -> Message {
+        Message::system_with_sections(self.render(), self.sections())
+    }
+
+    /// 只记录发生变化的分节。整份覆盖会关掉后续运行时更新，即使正文相同也要记录模式切换。
+    pub(crate) fn diff(&self, previous: Option<&Message>) -> Vec<Section> {
+        match self {
+            Self::Verbatim(text) => {
+                if previous.is_some_and(|m| m.sections.is_none() && m.content_text() == *text) {
+                    return vec![];
+                }
+                vec![Section {
+                    name: PREAMBLE.into(),
+                    text: text.clone(),
+                }]
+            }
+            Self::Built(current) => {
+                let old = previous
+                    .and_then(|m| m.sections.as_deref())
+                    .unwrap_or_default();
+                let mut changes: Vec<_> = current
+                    .iter()
+                    .filter(|(name, text)| !old.iter().any(|s| s.name == *name && s.text == *text))
+                    .map(|(name, text)| Section {
+                        name: name.clone(),
+                        text: text.clone(),
+                    })
+                    .collect();
+                // 空分节表示删除，例如当前工作目录不再提供扩展工具。
+                for section in old {
+                    if self.get(&section.name).is_none() {
+                        changes.push(Section {
+                            name: section.name.clone(),
+                            text: String::new(),
+                        });
+                    }
+                }
+                changes
+            }
         }
     }
 
@@ -240,7 +287,7 @@ impl SystemPrompt {
         }
     }
 
-    /// 从落盘的分节还原（`Entry::System` 的重放走这条）。
+    /// 从系统消息的分节还原可编辑的提示词。
     pub fn from_sections(sections: Vec<Section>) -> Self {
         Self::Built(
             sections
@@ -295,6 +342,23 @@ pub fn runtime_state(cwd: &Path) -> String {
 mod tests {
     use super::*;
     use crate::storage::Storage;
+
+    #[test]
+    fn removed_sections_do_not_reappear_after_replay() {
+        let mut old = SystemPrompt::Built(vec![
+            (PREAMBLE.into(), "base".into()),
+            (CAPABILITIES.into(), "tools".into()),
+            (MEMORY.into(), "notes".into()),
+        ]);
+        let new = SystemPrompt::Built(vec![(PREAMBLE.into(), "base".into())]);
+        let patch = new.diff(Some(&old.message()));
+        assert_eq!(patch.len(), 2);
+        for section in patch {
+            old.set(section.name, section.text);
+        }
+        assert_eq!(old, new);
+        assert!(new.diff(Some(&old.message())).is_empty());
+    }
 
     /// 提示词分层：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），`AGENTS.md` **逐层叠加**。
     #[test]

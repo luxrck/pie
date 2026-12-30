@@ -14,7 +14,6 @@
 //!   - [`context`] —— 模型上下文、语义摘要与本地归档
 //!   - [`event`] —— 域事件订阅、公开通知与单轮输出帧。
 //!   - [`ctx`] —— 工具和扩展共用的会话快照与状态。
-//!   - `header` —— **内部**：工具结果的头区（`header! { … }` 块 + 空行 + 正文）
 //!   - [`op`] —— 工具及扩展通过 [`Ctx::submit`] 提交的宿主操作。
 //!   - [`cancel`]  —— 取消信号（TUI 的 Esc；绑定在用 `Cancel`）
 //!   - [`notice`]  —— 一行通知/诊断的出口（`tracing`；TUI 期间不碰 stderr）
@@ -41,8 +40,6 @@ pub mod event;
 /// **有意公开**：宿主（CLI 只是第一个消费者）要 `pie::extensions::install_tools` 才把
 /// `<数据根>/extensions/` 里的 artifact 装进注册表 —— 这是扩展体系对外的装线口子。
 pub mod extensions;
-/// **内部模块**（`pub(crate)`）：工具结果的头区。
-pub(crate) mod header;
 pub(crate) mod inbox;
 pub(crate) mod judge;
 pub mod ledger;
@@ -159,10 +156,10 @@ pub(crate) mod test_trace {
 // Shared implementation details for the workspace frontends.
 #[doc(hidden)]
 pub mod frontend {
-    pub use crate::header::strip_headers;
     pub use crate::inbox::{Inbox, Source};
     pub use crate::state::State;
     pub use crate::sync::LockExt;
+    pub use crate::tools::header::strip_headers;
     #[cfg(feature = "wasm")]
     pub use crate::wasm::{KeyInput, WasmExtensions};
     pub mod tree {

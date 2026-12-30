@@ -86,7 +86,7 @@ impl Component {
             return (text.to_string(), None);
         };
         let saved = field(&rest[..close], "saved");
-        // 块后：`\n`（无正文）或 `\n\n` + 正文 —— 与 `src/header.rs` 的口径一致。
+        // 块后：`\n`（无正文）或 `\n\n` + 正文 —— 与 `crates/core/src/tools/header.rs` 的口径一致。
         let after = &rest[close + 1..];
         let after = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'));
         let body = after

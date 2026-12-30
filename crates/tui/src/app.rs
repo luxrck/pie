@@ -1945,7 +1945,7 @@ impl App {
             "clear" if !arg.is_empty() => self.push_notice("用法：/clear"),
             "clear" => {
                 self.with_session_mut("归档历史", |s| {
-                    let before = s.session.context().windows().len();
+                    let before = s.session.windows().count();
                     match s.clear() {
                         Ok(n) if n == before => "没有可归档的历史".to_owned(),
                         Ok(n) => {
@@ -2060,7 +2060,7 @@ impl App {
     /// 一整句长文案只会让人不再读它（另外 `Notice` 不渲染 markdown，写 `**不变**` 会原样露星号）。
     ///
     /// ⚠ **不往会话历史里插说明**：模型看到的是 system prompt 末尾那节「运行时状态」，
-    /// 由 `Pie::turn` 每轮现拼（往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了）。
+    /// 由 `Pie::turn` 每轮现拼（往历史里插一条 system 会被包含在摘要中，模型就瞎了）。
     /// 消息流里那条 `Notice` 才是给人看的。
     fn change_dir(&mut self, arg: &str) {
         if arg.trim().is_empty() {
@@ -4166,7 +4166,7 @@ mod tests {
     /// `/cd`：切 cwd + 数据目录跟着重解析 + 消息流一条 Notice。
     ///
     /// ⚠ **不往历史里插消息**（旧行为）：模型看到的是 system prompt 末尾那节「运行时状态」，
-    /// 由 `Pie::turn` 每轮现拼——往历史里插一条 system 会被轮次级压缩卷进摘要，模型就瞎了。
+    /// 由 `Pie::turn` 每轮现拼——往历史里插一条 system 会被包含在摘要中，模型就瞎了。
     /// 这里只钉「历史没被污染」；那节本身的重拼在 `session::tests` 里钉。
     #[test]
     fn cd_switches_working_dir_and_announces_it() {
@@ -8256,11 +8256,7 @@ mod tests {
         );
         {
             let guard = app.session.try_lock().expect("空闲");
-            assert_eq!(
-                guard.session.context().windows().len(),
-                1,
-                "会话手上多了一个窗口块"
-            );
+            assert_eq!(guard.session.windows().count(), 1, "会话手上多了一个窗口块");
             assert_eq!(
                 guard.session.context().messages().len(),
                 4,

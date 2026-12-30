@@ -825,8 +825,9 @@ const OVERLAY_TEMPLATE: &str = r#"# 仓库这一层的配置覆盖（`pie setup`
 # 加载是覆盖式：`~/.pie/config.toml` 打底 → 这一份盖上去（同一个 key 后层赢；
 # 嵌套表递归合并；数组整体替换）。所以这里只写**要改的那几个键**。
 #
-# [compaction]           # 这个仓库里允许自动压缩
-# auto = true
+# [compaction]
+# keep_last_turns = 1    # /compact 与 /clear 原样保留的最近完整轮次
+# auto = false           # 自动生成语义摘要会额外调用模型
 #
 # [tools]                # 这个仓库的 subagent 池子上限（每工具的默认参数在 defaults 下）
 # defaults = { task = { _max_workers = 4 } }

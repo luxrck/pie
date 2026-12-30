@@ -11,6 +11,8 @@
 pub mod bintool;
 pub mod core;
 pub mod exec;
+/// 工具输出的头区协议，供工具、会话回放和前端共用。
+pub(crate) mod header;
 pub mod spec;
 pub mod task;
 

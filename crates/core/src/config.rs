@@ -292,7 +292,7 @@ fn non_empty_var(name: &str) -> Option<String> {
 
 /// 自动语义摘要默认关闭。手动 `/compact` 和 `/clear` 始终可用。
 #[derive(Deserialize, Clone, Debug, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
     /// /clear 和 /compact 原样保留的最近完整轮次，进行中的一轮另计。
     pub keep_last_turns: usize,
@@ -2489,5 +2489,7 @@ _max_lines = 200
         let config: Config = toml::from_str("[compaction]\nkeep_last_turns = 0").unwrap();
         assert_eq!(config.keep_last_turns(), 0);
         assert!(toml::from_str::<Config>("[compaction]\nkeep_last_turns = -1").is_err());
+        // 不能忽略已删除的保留策略，否则默认值会意外开启模型调用。
+        assert!(toml::from_str::<Config>("[compaction]\nhead = 2").is_err());
     }
 }

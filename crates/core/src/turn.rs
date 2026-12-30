@@ -640,7 +640,6 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SystemPrompt;
 
     #[test]
     fn thought_duration_belongs_to_the_first_segment_of_one_attempt() {
@@ -676,7 +675,7 @@ mod tests {
             cancel: Cancel::default(),
             max_steps: Some(3),
         };
-        (turn, Arc::new(Context::new(SystemPrompt::verbatim("test"))))
+        (turn, Arc::new(Context::new(Message::system("test"))))
     }
 
     #[tokio::test]
@@ -703,7 +702,7 @@ mod tests {
                     }
                     Step::Steer(item, _) => {
                         assert_eq!(item.text, "correct");
-                        Arc::make_mut(ctx).append(Message::user(item.text), None);
+                        Arc::make_mut(ctx).append(Message::user(item.text));
                         log.push("correct");
                     }
                     Step::Model(..) => {
@@ -778,13 +777,10 @@ mod tests {
     async fn recovery_uses_the_budget_without_starting_a_model_step() {
         let (mut turn, mut context) = setup();
         turn.max_steps = Some(1);
-        Arc::make_mut(&mut context).append(
-            Message {
-                tool_calls: Some(vec![ToolCall::default()]),
-                ..Message::assistant("last answer")
-            },
-            None,
-        );
+        Arc::make_mut(&mut context).append(Message {
+            tool_calls: Some(vec![ToolCall::default()]),
+            ..Message::assistant("last answer")
+        });
         let mut recovered = false;
         let out = turn
             .run(context, TurnInput::Retry, |context, step| {

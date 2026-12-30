@@ -312,8 +312,7 @@ def _stash_tree(text: str) -> str:
     `PIE_SESSION_DIR`）退回 `$TMPDIR/pie-cu/`。原子写（临时件 + rename），
     `parallel_tools` 并行时不会读到写了一半的文件。
 
-    **不报 `body.spill`**（那是宿主的 `context/` 下、带压缩流水记账）：控件树是可再生的，
-    没必要占压缩记账与 `saved` 头区；也不进正文（几千行一棵树，灌进去等于一次吃掉上下文）。
+    控件树可重新生成，单独存放。正文只返回摘要，避免整棵树占用模型上下文。
     """
     data = text.encode("utf-8")
     name = "dump-%s.json" % hashlib.sha256(data).hexdigest()[:16]

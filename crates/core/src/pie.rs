@@ -13,9 +13,7 @@ use futures_util::stream::{self, StreamExt};
 use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, Config, FollowUpMode};
 use crate::entry::EntryData;
-use crate::llm::{
-    Compaction, Content, LlmClient, LlmError, LlmResult, Message, RequestOptions, ToolCall,
-};
+use crate::llm::{Content, LlmClient, LlmError, LlmResult, Message, RequestOptions, ToolCall};
 use crate::op::Op;
 use crate::state::State;
 use crate::sync::LockExt;
@@ -427,11 +425,8 @@ impl Pie {
     /// 落成 `session/system`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
     /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn override_system(&mut self, text: String) {
-        if self.session.context().prompt.get(crate::config::PREAMBLE) == Some(text.as_str()) {
-            return;
-        }
-        self.session.context_mut().prompt = crate::config::SystemPrompt::verbatim(text);
-        self.session.commit_system();
+        self.session
+            .commit_system(crate::config::SystemPrompt::verbatim(text));
     }
 
     /// 换**这条会话的工作目录**：`cwd` 换掉、提示词重拼（`messages[0]` 里那几层跟着变）。
@@ -452,9 +447,7 @@ impl Pie {
         let previous = self.effective_cwd();
         let changed = self.config.cwd.as_deref() != Some(dir.as_path());
         self.config.cwd = Some(dir.clone());
-        if !self.session.context().prompt.is_verbatim() {
-            self.sync_system(SystemSync::Full);
-        }
+        self.sync_system(SystemSync::Full);
         if changed && previous != dir {
             self.bus.set_ctx(self.ctx());
             self.bus.emit(
@@ -510,35 +503,35 @@ impl Pie {
     ///   整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
     /// - `Runtime`：只换 cwd 那一节（每回合开头校准），内容没变就什么都不做。
     fn sync_system(&mut self, what: SystemSync) {
-        match what {
-            // 整份：`chat(messages)` 给过覆盖（verbatim）就**原样提交**它，否则按配置重建
-            SystemSync::Full => {
-                if !self.session.context().prompt.is_verbatim() {
-                    self.session.context_mut().prompt =
-                        crate::config::SystemPrompt::build(&self.config, &self.storage);
-                    self.refresh_capabilities();
-                }
-                self.session.commit_system();
-            }
-            // 只换运行时那一节：覆盖模式下**一个字都不加**
+        let context = self.session.context();
+        let Some(sections) = context.system().and_then(|m| m.sections.as_ref()) else {
+            return;
+        };
+        let capabilities = self
+            .registry
+            .capabilities(&self.effective_cwd(), &self.state);
+        let mut prompt = match what {
+            SystemSync::Full => crate::config::SystemPrompt::build(&self.config, &self.storage),
             SystemSync::Runtime => {
-                if self.session.context().prompt.is_verbatim() {
-                    return;
-                }
-                let text = crate::config::runtime_state(&self.effective_cwd());
-                if !self.refresh_capabilities()
-                    && self.session.context().prompt.get(crate::config::RUNTIME)
-                        == Some(text.as_str())
+                let runtime = crate::config::runtime_state(&self.effective_cwd());
+                let section = |name: &str| {
+                    sections
+                        .iter()
+                        .find(|s| s.name == name)
+                        .map(|s| s.text.as_str())
+                };
+                if section(crate::prompt::CAPABILITIES).unwrap_or_default() == capabilities
+                    && section(crate::config::RUNTIME) == Some(runtime.as_str())
                 {
                     return;
                 }
-                self.session
-                    .context_mut()
-                    .prompt
-                    .set(crate::config::RUNTIME, text);
-                self.session.commit_system();
+                let mut prompt = crate::config::SystemPrompt::from_sections(sections.clone());
+                prompt.set(crate::config::RUNTIME, runtime);
+                prompt
             }
-        }
+        };
+        prompt.set(crate::prompt::CAPABILITIES, capabilities);
+        self.session.commit_system(prompt);
     }
 
     /// 还没有标题时，用这句话的第一行命名（自动命名也留痕，`-r` 的列表里名字才不会漂）。
@@ -687,11 +680,11 @@ impl Pie {
     }
 
     fn publish(&mut self, message: Message, draft: Option<(String, usize)>) {
-        let (message, id) = self.session.append(message);
+        let message = self.session.append(message);
         if message.visible() {
             self.bus.emit(Topic::MessageCompleted,||{
                 let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
-                json!({"message_id":message_id,"attempt":attempt,"entry_id":id,"status":"completed","message":visible_message(message)})
+                json!({"message_id":message_id,"attempt":attempt,"entry_id":message.id,"status":"completed","message":visible_message(message)})
             });
         }
         if let Some(id) = &message.input_id
@@ -737,24 +730,7 @@ impl Pie {
     /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
     pub fn tools(&mut self, tools: impl crate::IntoTools) {
         self.registry = tools.into_tools(self.config.tool_defaults());
-        if self.refresh_capabilities() {
-            self.session.commit_system();
-        }
-    }
-
-    fn refresh_capabilities(&mut self) -> bool {
-        if self.session.context().prompt.is_verbatim() {
-            return false;
-        }
-        let key = crate::prompt::CAPABILITIES;
-        let text = self
-            .registry
-            .capabilities(&self.effective_cwd(), &self.state);
-        if self.session.context().prompt.get(key).unwrap_or_default() == text {
-            return false;
-        }
-        self.session.context_mut().prompt.set(key, text);
-        true
+        self.sync_system(SystemSync::Runtime);
     }
 
     /// 拿一个**取消句柄**（`Cancel` 的克隆，内部共享同一个信号）——**在回合开始之前**取。
@@ -1310,13 +1286,12 @@ impl Pie {
         let folded = range.len();
         let tokens_before = self.session.context_tokens().map(|n| n.max(0) as usize);
         let span = &context.messages()[range.clone()];
-        if matches!(
-            span,
-            [Message {
-                compaction: Some(Compaction::Summary { .. }),
-                ..
-            }]
-        ) {
+        if let [message] = span
+            && message
+                .compaction
+                .as_ref()
+                .is_some_and(|c| c.kind == context::CompactionKind::Summary)
+        {
             return Ok(0);
         }
 
@@ -1355,7 +1330,7 @@ impl Pie {
             .fold(range, &self.storage, Some((body, reply.usage)))
             .map_err(|e| format!("保存摘要失败：{e}"))?;
         self.bus.emit(Topic::UsageUpdated, || json!({"usage":reply.usage,"calls":self.session.calls,"reported_total_tokens":self.session.reported_total()}));
-        self.bus.emit(Topic::Compacted, || json!({"kind":"summary","level":2,"folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
+        self.bus.emit(Topic::Compacted, || json!({"kind":"summary","folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
         Ok(folded)
     }
 
@@ -1409,7 +1384,7 @@ impl Pie {
             self.sync_system(SystemSync::Full);
             self.bus.emit(Topic::Cleared, || json!({"count":count}));
         }
-        Ok(self.session.context().windows.len())
+        Ok(self.session.windows().count())
     }
 
     /// `/stat` 的报告文本：
@@ -1476,31 +1451,19 @@ impl Pie {
         ));
         parts.push(format!("各角色条数：{roles_txt}"));
 
-        let mut counts = [0i64; 3];
-        let mut evicted: i64 = 0;
-        let mut folded: i64 = 0;
-        for e in &self.session.context().compactions {
-            match e.level() {
-                1 => counts[0] += 1,
-                2 => counts[1] += 1,
-                3 => counts[2] += 1,
-                _ => {}
-            }
-            if let Ok(meta) = std::fs::metadata(e.raw_path()) {
-                evicted += meta.len() as i64;
-            }
-            // 轮次 / 会话级才折叠消息（工具级只换正文）。老会话没记 → 不计入，也不编一个 0
-            folded += e.folded().unwrap_or(0) as i64;
-        }
+        let records = self.session.compactions();
+        let windows = self.session.windows().count();
+        let folded = records.iter().map(|c| c.folded as i64).sum::<i64>();
+        let bytes = records
+            .iter()
+            .filter_map(|c| std::fs::metadata(&c.path).ok())
+            .map(|meta| meta.len() as i64)
+            .sum::<i64>();
         parts.push(format!(
-            "上下文压缩：{} / {} / {} (工具输出落盘 / 语义摘要 / 窗口归档)",
-            counts[0], counts[1], counts[2]
-        ));
-        parts.push(format!(
-            "本会话已压缩 {} 次 (当前为压缩视图)，折叠原文 {} 条，落盘原文 {} 字节 (可经指针恢复)",
-            self.session.context().compactions.len(),
+            "上下文压缩：语义摘要 {} 次，归档 {windows} 次，折叠原文 {} 条，落盘原文 {} 字节",
+            records.len() - windows,
             config::thousands(folded),
-            config::thousands(evicted)
+            config::thousands(bytes)
         ));
         parts.push(format!(
             "API 用量：\n{}",
@@ -1560,8 +1523,8 @@ impl Pie {
         };
         agent.attach_routes();
         #[cfg(feature = "wasm")]
-        if !agent.state.extension_notes().is_empty() && agent.refresh_capabilities() {
-            agent.session.commit_system();
+        if !agent.state.extension_notes().is_empty() {
+            agent.sync_system(SystemSync::Runtime);
         }
         agent
     }
@@ -2037,7 +2000,7 @@ impl Pie {
             // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
             // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
             // 以前只有 wasm 工具会写这个键，而没有任何人取 → 「state 往返」其实从没生效过。
-            for value in crate::header::take(&mut out.headers, "state") {
+            for value in tools::header::take(&mut out.headers, "state") {
                 self.state.set(name, value);
             }
             // 工具自行保存超长输出时，记录可用于回放的原文路径。
@@ -2045,14 +2008,7 @@ impl Pie {
             // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
             msg.status = Some(out.status);
             msg.attachments = attachments;
-            let spill = out.body.spill.clone();
-            if let Some(path) = &spill {
-                self.session
-                    .context_mut()
-                    .compactions
-                    .push(context::CompactEvent::tool(name, path));
-                msg.compaction = Some(Compaction::tool(path));
-            }
+            msg.spill = out.body.spill;
             self.push_message(msg);
         }
         if !delivered.is_empty() {

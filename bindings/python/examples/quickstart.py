@@ -156,9 +156,9 @@ def history_and_resume() -> None:
     print("[resume]", session.turn("接着上次说"))
     session.save()
 
-    # 手动触发一次整窗口归档（自动压缩只做工具级 / 轮次级）
-    # session.compact()     # 调用模型生成语义摘要
-    # session.clear_window()       # 把当前窗口归档成窗口块后开新窗口
+    # 两种操作都保留最近 keep_last_turns 轮完整对话，默认 1 轮。
+    # session.compact()       # 调用模型生成语义摘要
+    # session.clear_window()  # 本地归档较早的对话
 
 
 def main() -> None:

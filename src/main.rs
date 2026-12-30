@@ -15,7 +15,7 @@ use serde_json::Value;
 use pie::Pie;
 use pie::llm::{LlmClient, Purpose, RequestOptions};
 use pie::tools::{Registry, tools_from_spec};
-use pie::{cli, config, context};
+use pie::{cli, config};
 
 /// 一次性模式的输出格式（`text` / `json` / `transcript`）。
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -976,10 +976,7 @@ fn result_text(agent: &Pie, answer: &str, mode: Mode, stream: Option<bool>) -> S
             "usage": agent.session.usage.snapshot(agent.session.calls),
         })
         .to_string(),
-        Mode::Transcript => {
-            let value = serde_json::to_value(agent.session.history()).unwrap_or(Value::Null);
-            context::pretty_indent1(&value)
-        }
+        Mode::Transcript => cli::transcript(&agent.session.history()),
     }
 }
 

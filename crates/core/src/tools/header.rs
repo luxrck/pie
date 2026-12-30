@@ -1,4 +1,4 @@
-//! 工具结果的**头区**：`header! { … }` 块 + 空行 + 正文（契约见 `docs/header-protocol.md`）。
+//! 工具结果的**头区**：`header! { … }` 块 + 空行 + 正文（契约见 `docs/tool-contract.md §8`）。
 //!
 //! ```text
 //! header! { "lines": "1-10", "total": 100 }
@@ -12,17 +12,16 @@
 //!   - 渲染：0 键不输出、1 键单行、≥2 键多行（4 空格缩进、中间行带逗号、末行不带）；
 //!   - 解析失败 → **整段当正文**（头区是元数据，坏了不该让工具失败）。
 //!
-//! 消费者：`ToolOutput::to_text`（渲染）、TUI/CLI（[`strip_headers`] 展示时剥掉）、
-//! 压缩/回放（[`split_header_body`] 切分）。配平扫描用的是自带实现（跳过字符串与转义），
-//! 与以前的 shell 插件那块同源，但输入形态不同（注释流 vs 原文）。
+//! 工具输出和上下文摘要通过 [`render`] 写入头区。会话回放通过 [`split_header_body`]
+//! 还原正文，前端通过 [`strip_headers`] 隐藏元数据。
 
 use serde_json::{Map, Value};
 
 /// 头区：**有序**键值（`Vec` 而不是 `Map`，渲染时按插入序输出，diff 不因重排而爆）。
-pub type Headers = Vec<(String, Value)>;
+pub type Header = Vec<(String, Value)>;
 
 /// 头区 → `header!` 块文本（**0 键 = 空串**）。末尾不带空行（拼正文是调用方的事）。
-pub fn render(headers: &Headers) -> String {
+pub fn render(headers: &[(String, Value)]) -> String {
     let pairs: Vec<String> = headers
         .iter()
         .map(|(key, value)| {
@@ -53,15 +52,11 @@ pub fn render(headers: &Headers) -> String {
 }
 
 /// 切分：开头有 `header!` 块就返回 `(头区, 正文)`，否则 `(空, 原文)`。
-pub fn split_header_body(text: &str) -> (Headers, &str) {
-    parse_block(text).unwrap_or_else(|| (Headers::new(), text))
+pub fn split_header_body(text: &str) -> (Header, &str) {
+    parse_block(text).unwrap_or_else(|| (Header::new(), text))
 }
 
 /// 展示用：剥掉开头的 `header!` 块（没有就原样返回）。
-///
-/// 只有 TUI 在用（`tui::pane`）；`default-features = false`（绑定）时 `tui` 不参与编译 → 在这里
-/// 会报 dead_code，别删。
-#[allow(dead_code)]
 pub fn strip_headers(text: &str) -> &str {
     split_header_body(text).1
 }
@@ -71,7 +66,7 @@ pub fn strip_headers(text: &str) -> &str {
 /// 读出来的同时从头区删除 —— 于是渲染给模型的那段 `header!` 里不会留下它：那是工具与宿主
 /// 之间的话，不是给模型看的（`state` = 内部记账、`attachments` = 投递指令）。
 /// 同一个键出现多次时全部摘走、顺序保留（`state` 那种「后写的赢」由调用方取 `.pop()`）。
-pub fn take(headers: &mut Headers, key: &str) -> Vec<Value> {
+pub fn take(headers: &mut Header, key: &str) -> Vec<Value> {
     let mut taken = Vec::new();
     headers.retain(|(name, value)| {
         if name == key {
@@ -84,7 +79,7 @@ pub fn take(headers: &mut Headers, key: &str) -> Vec<Value> {
     taken
 }
 
-fn parse_block(text: &str) -> Option<(Headers, &str)> {
+fn parse_block(text: &str) -> Option<(Header, &str)> {
     let after = text.strip_prefix("header!")?;
     let after = after.trim_start_matches([' ', '\t']);
     if !after.starts_with('{') {
@@ -93,7 +88,7 @@ fn parse_block(text: &str) -> Option<(Headers, &str)> {
     let open = text.len() - after.len();
     let close = scan_braces(text, open)?;
     let map: Map<String, Value> = serde_json::from_str(&text[open..close]).ok()?;
-    let headers: Headers = map.into_iter().collect();
+    let headers: Header = map.into_iter().collect();
 
     let rest = &text[close..];
     if rest.is_empty() {
@@ -151,7 +146,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn headers(pairs: &[(&str, Value)]) -> Headers {
+    fn headers(pairs: &[(&str, Value)]) -> Header {
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
@@ -160,7 +155,7 @@ mod tests {
 
     #[test]
     fn empty_headers_render_nothing() {
-        assert_eq!(render(&Headers::new()), "");
+        assert_eq!(render(&Header::new()), "");
     }
 
     #[test]

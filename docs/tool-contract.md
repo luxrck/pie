@@ -377,7 +377,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 以前工具自己在 stdout 拼 `header! { … }` 块。三个问题：
 
 1. **工具得复刻宿主的渲染器**：`examples/computer_use.py` 手写了 30 行 `render_header()`，注释还是
-   「与 `crates/core/src/header.rs::render` 逐字同一形状」—— 两边一漂，模型看到的就是错的东西。
+   「与 `crates/core/src/tools/header.rs::render` 逐字同一形状」—— 两边一漂，模型看到的就是错的东西。
 2. **正文可能被误当头区**：工具输出用户数据，恰好以 `header! {` 开头就被剥掉。
 3. **同一份元数据渲染两遍**：工具渲染一次 → 宿主解析成 `Header` → 宿主再渲染一次。
 
@@ -399,7 +399,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 | --- | --- |
 | `meta` 里的自由键 | `headers`（顺序保留 → 渲染成 `header!` 块给模型） |
 | `body` | `body.content`（经 `ToolBody::fit`，除非给了 `body.spill`） |
-| `body.spill` | `body.spill`（→ `saved` / `bytes` 键 + `Compaction::tool(path)`） |
+| `body.spill` | `body.spill`（→ `saved` / `bytes` 键 + `Message.spill`） |
 | `state` | 进 `headers`，随后被 `aturn` 的 `header::take` 收进会话状态 |
 | `attachments` | 进 `headers`，随后由 `ToolOutput::take_attachments` 提取，生成投递附件或仅供展示的预览 |
 | exit code | `status` |
@@ -487,7 +487,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 ## 14. 与现有代码的接口
 
-**复用（不改）**：`header.rs`（宿主侧的渲染 / `take`）、`tools/core.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
+**复用（不改）**：`tools/header.rs`（宿主侧的渲染 / `take`）、`tools/core/contract.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
 `session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `tool_specs`）、`config` 的
 `[tools.defaults.<name>]`。
 

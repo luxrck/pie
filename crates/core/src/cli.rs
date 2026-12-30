@@ -14,6 +14,19 @@ use std::path::PathBuf;
 
 use crate::storage::name_of;
 
+/// `--mode transcript` 的完整会话 JSON，缩进一格。
+pub fn transcript(messages: &[crate::llm::Message]) -> String {
+    use serde::Serialize;
+    let mut buf = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
+    let value = serde_json::to_value(messages).unwrap_or_default();
+    if value.serialize(&mut ser).is_err() {
+        return String::new();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+
 /// 历史会话概览（`pie sessions` 用）。
 #[derive(Debug, Clone)]
 pub struct SessionInfo {

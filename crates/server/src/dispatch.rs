@@ -639,14 +639,13 @@ impl Connection {
                 }
                 self.closing.spawn(async move {
                     let result = async {
-                        let before = s.session.context().compactions().len();
+                        let before = s.session.compactions().len();
                         s.apply_op(op).await?;
                         let folded = s
                             .session
-                            .context()
                             .compactions()
                             .get(before)
-                            .and_then(|e| e.folded())
+                            .map(|e| e.folded)
                             .unwrap_or(0);
                         if model && let Some(catalog) = models {
                             s.model_catalog(catalog);

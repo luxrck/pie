@@ -1604,75 +1604,25 @@ pub(crate) mod tests {
         assert!(!Message::user("").is_empty_assistant());
     }
 
-    /// 工具预览必须带原文路径，旧摘要允许缺少路径。
     #[test]
-    fn compaction_markers_keep_kind_and_path_together() {
-        let raw = Path::new("/tmp/raw-ab12");
-        let path_of = |m: &Message| {
-            m.compaction
-                .as_ref()
-                .and_then(Compaction::path)
-                .map(str::to_string)
-        };
-
-        let mut tool = Message::tool_result("c1", "bash", "x");
-        tool.compaction = Some(Compaction::tool(raw));
-        assert_eq!(path_of(&tool).as_deref(), Some("/tmp/raw-ab12"));
-
-        let mut turn = Message::assistant("摘要");
-        turn.compaction = Some(Compaction::summary(Some(raw), Some(12)));
-        assert_eq!(path_of(&turn).as_deref(), Some("/tmp/raw-ab12"));
-        assert_eq!(
-            turn.compaction.as_ref().and_then(Compaction::folded),
-            Some(12)
-        );
-        // 落盘失败：还是轮次级（已压过），只是没有可回查的指针 —— 光看路径区分不出这两件事
-        let mut failed = Message::assistant("摘要");
-        failed.compaction = Some(Compaction::summary(None, Some(3)));
-        assert!(matches!(
-            &failed.compaction,
-            Some(Compaction::Summary { path: None, .. })
-        ));
-
-        let mut window = Message::system("窗口摘要");
-        window.compaction = Some(Compaction::session(raw, Some(40)));
-        assert_eq!(path_of(&window).as_deref(), Some("/tmp/raw-ab12"));
-        assert_eq!(
-            window.compaction.as_ref().and_then(Compaction::folded),
-            Some(40)
-        );
-
-        // 没落盘的原始消息：没有元数据
-        let fresh = Message::tool_result("c2", "read", "x");
-        assert!(fresh.compaction.is_none());
-
-        // 落盘形状：变体即级别（`{"kind":"summary",…}`），JSONL 能原样读回
-        let json = serde_json::to_string(&turn).unwrap();
-        assert!(json.contains(r#""kind":"summary""#), "{json}");
-        let back: Message = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.compaction, turn.compaction);
-        // 落盘失败（`path: None`）也读得回来；连 `path` 键都缺的极简形式也认
-        let json = serde_json::to_string(&failed).unwrap();
-        let back: Message = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.compaction, failed.compaction);
-        let bare: Message = serde_json::from_str(
-            r#"{"role":"assistant","content":"摘要","compaction":{"kind":"summary"}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            bare.compaction,
-            Some(Compaction::Summary {
-                path: None,
-                tokens_before: None,
-                folded: None
-            })
-        ));
-        // 老会话没有 `folded` 也能读（= 不知道，而不是 0）
-        let old: Message = serde_json::from_str(
-            r#"{"role":"assistant","content":"摘要","compaction":{"kind":"summary","path":"/tmp/raw-ab12"}}"#,
-        )
-        .unwrap();
-        assert_eq!(old.compaction.as_ref().and_then(Compaction::folded), None);
+    fn local_spill_and_compaction_metadata_never_reach_the_api() {
+        let mut tool = Message::tool_result("c", "bash", "preview");
+        tool.spill = Some("context/bash".into());
+        let summary = crate::context::Compaction {
+            kind: crate::context::CompactionKind::Summary,
+            path: "context/summary".into(),
+            folded: 12,
+            tokens_before: None,
+        }
+        .message("summary".into());
+        for msg in [tool, summary] {
+            let raw = serde_json::to_string(&msg).unwrap();
+            let restored: Message = serde_json::from_str(&raw).unwrap();
+            assert_eq!(restored.compaction, msg.compaction);
+            assert_eq!(restored.spill, msg.spill);
+            let api = restored.to_api();
+            assert!(api.get("spill").is_none() && api.get("compaction").is_none());
+        }
     }
 
     /// `thought_ms` 是纯本地元数据：**绝不进 API 请求体**（回放才用它）。

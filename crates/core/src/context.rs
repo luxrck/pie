@@ -1,4 +1,4 @@
-//! [`Context`] 保存模型当前可见的消息、系统提示词和压缩状态。
+//! [`Context`] 保存当前可见的消息序列，包括系统提示和压缩后的替换消息。
 //! [`crate::session::Session`] 负责记录变更，按需还原完整转录。
 //!
 //! ⚠ 落盘原文（`context/` / `windows/`）**没有回收路径**：引用扫描 + `context gc` 那一层已退场
@@ -10,12 +10,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{CAPABILITIES, PREAMBLE, Section, SystemPrompt};
-use crate::entry::EntryData;
-use crate::llm::{Compaction, Content, Message, ToolCall};
+use crate::llm::{Content, Message, ToolCall};
 
 /// 模型请求失败时补进历史的那条 assistant 消息的前缀（与 `cancel::CANCEL_TEXT` 同款用途：
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
@@ -42,48 +40,49 @@ pub fn is_error_turn(m: &Message) -> bool {
 /// 断流残留（`content` 空、也没有 `tool_calls` 的 assistant）就地换成这句。
 ///
 /// 为什么是「换」不是「删」：删掉会让后面的消息直接接到前面那条 user 上（拼成“用户连问两句”
-/// —— 一条用户没写过的消息），也会让 `ids` 与 `messages` 错位（压缩记账要用）。留着占位既保住
+/// —— 一条用户没写过的消息），留着占位既保住
 /// 上下文、又不会撞 400（`content or tool_calls must be set`）。
 pub(crate) const INTERRUPTED_REPLY: &str = "[上一次回复不完整：内容缺失]";
 
-/// 上面那句的 assistant 形态（`synthetic`：不是模型真说过的话 → 不计轮次、不当轮次边界）。
-fn placeholder_assistant() -> Message {
-    let mut m = Message::assistant(INTERRUPTED_REPLY);
-    m.synthetic = true;
-    m
+/// 模型视图中的替换消息和会话压缩记录共用这一份元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    pub kind: CompactionKind,
+    pub path: PathBuf,
+    pub folded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionKind {
+    Summary,
+    Session,
+}
+
+impl Compaction {
+    pub(crate) fn message(self, text: String) -> Message {
+        let mut message = match self.kind {
+            CompactionKind::Summary => Message::assistant(text),
+            CompactionKind::Session => Message::system(text),
+        };
+        message.compaction = Some(self);
+        message
+    }
 }
 
 /// 当前轮次可使用的消息视图。完整转录和追加日志由 Session 管理。
-/// 消息和本地 entry ID 始终成对更新，外部只读。
-#[derive(Debug, Clone)]
+/// 只有首条非归档的 system 消息才是提示词。
+#[derive(Debug, Clone, Default)]
 pub struct Context {
     messages: Vec<Message>,
-    ids: Vec<Option<String>>,
-    pub(crate) prompt: SystemPrompt,
-    /// 上次写入日志的提示词，用于计算分节增量。
-    logged: SystemPrompt,
-    pub(crate) compactions: Vec<CompactEvent>,
-    pub(crate) windows: Vec<PathBuf>,
-    /// 压缩后旧请求的 token 数已经失效，等下一次成功上报。
-    pub(crate) watermark_stale: bool,
-    pub(crate) prefix_len: usize,
-    // 就地修改不会增加日志长度，展开历史的缓存还要比较此版本。
-    pub(crate) revision: u64,
 }
 
 impl Context {
-    pub fn new(prompt: SystemPrompt) -> Self {
-        let first = Message::system_with_sections(prompt.render(), prompt.sections());
+    pub fn new(first: Message) -> Self {
         Self {
             messages: vec![first],
-            ids: vec![None],
-            logged: prompt.clone(),
-            prompt,
-            compactions: vec![],
-            windows: vec![],
-            watermark_stale: false,
-            prefix_len: 0,
-            revision: 0,
         }
     }
 
@@ -91,76 +90,58 @@ impl Context {
         &self.messages
     }
 
-    pub fn compactions(&self) -> &[CompactEvent] {
-        &self.compactions
+    pub fn system(&self) -> Option<&Message> {
+        self.messages
+            .first()
+            .filter(|m| m.role == "system" && m.compaction.is_none())
     }
 
-    pub fn windows(&self) -> &[PathBuf] {
-        &self.windows
+    /// 更新提示词时沿用原日志 ID。没有提示词的视图要保留原来的首条消息。
+    pub(crate) fn replace_system(&mut self, mut message: Message) {
+        debug_assert!(message.role == "system" && message.compaction.is_none());
+        if self.system().is_some() {
+            message.id = self.messages[0].id.take();
+            self.messages[0] = message;
+        } else {
+            self.messages.insert(0, message);
+        }
     }
 
-    pub(crate) fn ids(&self) -> &[Option<String>] {
-        &self.ids
-    }
-
-    pub(crate) fn system_id(&mut self, id: Option<String>) {
-        self.ids[0] = id;
-    }
-
-    pub(crate) fn append(
-        &mut self,
-        message: Message,
-        id: Option<String>,
-    ) -> (&Message, &Option<String>) {
+    pub(crate) fn append(&mut self, message: Message) -> &Message {
         self.messages.push(message);
-        self.ids.push(id);
-        (self.messages.last().unwrap(), self.ids.last().unwrap())
+        self.messages.last().unwrap()
     }
 
-    pub(crate) fn inherit(&mut self, prefix: Vec<Message>) {
-        let n = prefix.len();
-        self.messages.splice(1..1, prefix);
-        self.ids.splice(1..1, std::iter::repeat_n(None, n));
-        self.prefix_len = n;
-    }
-
-    /// 系统消息已重建，父会话前缀已插入。仅追加本地投影。
-    pub(crate) fn restore(
-        &mut self,
-        initial_system: Option<String>,
-        mut restored: Vec<Message>,
-        mut restored_ids: Vec<Option<String>>,
-    ) {
-        self.system_id(initial_system);
-        if restored.first().is_some_and(|m| m.role == "system")
-            && restored_ids.first() == self.ids.first()
-        {
-            restored.remove(0);
-            restored_ids.remove(0);
+    pub(crate) fn inherit(&mut self, mut prefix: Vec<Message>) {
+        for m in &mut prefix {
+            m.id = None;
         }
-        // 防御一：带 tool_calls 却没有 reasoning_content 的 assistant 消息补空串
-        // （thinking 模式回放这种历史会被 DeepSeek 判 400）
-        for m in &mut restored {
-            if m.tool_calls.is_some() && m.reasoning_content.is_none() {
-                m.reasoning_content = Some(String::new());
+        let start = usize::from(self.system().is_some());
+        self.messages.splice(start..start, prefix);
+    }
+
+    /// 保留重建的提示词和父会话前缀，只追加本地消息。缺少初始提示词的日志没有对应 ID。
+    pub(crate) fn restore(&mut self, initial_id: Option<String>, mut restored: Vec<Message>) {
+        if self.system().is_some() {
+            if initial_id.is_some() && restored.first().is_some_and(|m| m.id == initial_id) {
+                restored.remove(0);
             }
+            self.messages[0].id = initial_id;
         }
-        // 防御二：坏消息**一律就地修，不剪尾巴**。
-        //
-        // 坏消息两种：空 assistant（断流只剩半条回复）与 `[请求失败] …`（`push_error_turn` 的本地记账）。
-        // 日志是 append-only 的：剪掉（pop）的消息下次载入又会投影回来，而一旦后面又追加了新消息，
-        // 它就变成「中间」的、被这里当中间处理 → 视图不一致。所以统一：空 assistant 换占位
-        // （否则每轮都撞 400），`[请求失败]` 原样留着（标 `synthetic`、有正文，合法）。
+        // 回放时保留本地失败记录，直到重试时才由 sanitize 移除。
         let mut patched = 0usize;
         let mut first_patched = 0usize;
         let mut failed_kept = 0usize;
         for (i, m) in restored.iter_mut().enumerate() {
-            if m.is_empty_assistant() {
+            // DeepSeek 思考模式要求工具调用带有 reasoning_content。
+            if m.tool_calls.is_some() && m.reasoning_content.is_none() {
+                m.reasoning_content = Some(String::new());
+            }
+            if m.repair() {
                 if patched == 0 {
                     first_patched = i;
                 }
                 patched += 1;
-                *m = placeholder_assistant();
             } else if is_error_turn(m) {
                 // 本地记账：标成 synthetic（不计轮次），内容照旧 —— 它记录了那次为什么失败
                 // 只数**这次才标上**的：否则每次 `-r` 都会把同一条再报一遍
@@ -187,27 +168,21 @@ impl Context {
         }
 
         self.messages.extend(restored);
-        self.ids.extend(restored_ids);
-        debug_assert_eq!(self.messages.len(), self.ids.len());
-        self.logged.clone_from(&self.prompt);
     }
 
     /// 原地修补空回复，取出尾部失败记录，交给 Session 逐条写入 drop。
-    pub(crate) fn sanitize(&mut self) -> (usize, Vec<Option<String>>) {
+    pub(crate) fn sanitize(&mut self) -> (usize, Vec<String>) {
         let mut patched = 0;
         for message in &mut self.messages {
-            if message.is_empty_assistant() {
-                *message = placeholder_assistant();
+            if message.repair() {
                 patched += 1;
             }
         }
-        if patched != 0 {
-            self.revision += 1;
-        }
         let mut removed = Vec::new();
         while self.messages.last().is_some_and(is_error_turn) {
-            self.messages.pop();
-            removed.push(self.ids.pop().expect("message and entry id are paired"));
+            if let Some(id) = self.messages.pop().unwrap().id {
+                removed.push(id);
+            }
         }
         (patched, removed)
     }
@@ -247,10 +222,6 @@ impl Context {
             .filter(move |call| !done.contains(call.id.as_str()))
     }
 
-    pub(crate) fn tokens(&self, reported: Option<i64>) -> Option<i64> {
-        if self.watermark_stale { None } else { reported }
-    }
-
     /// 只归档本地已有日志 ID 的完整轮次。进行中的输入和工具调用不占保留名额。
     pub(crate) fn compact_range(
         &self,
@@ -258,9 +229,13 @@ impl Context {
         active: bool,
     ) -> Option<std::ops::Range<usize>> {
         let messages = &self.messages;
-        let start = (1 + self.prefix_len..messages.len()).find(|&i| {
-            self.ids[i].is_some()
-                && !matches!(messages[i].compaction, Some(Compaction::Session { .. }))
+        let offset = usize::from(self.system().is_some());
+        let start = (offset..messages.len()).find(|&i| {
+            messages[i].id.is_some()
+                && !messages[i]
+                    .compaction
+                    .as_ref()
+                    .is_some_and(|c| c.kind == CompactionKind::Session)
         })?;
         let mut end = messages.len();
         if self.needs_reply() || messages.last().is_some_and(is_error_turn) {
@@ -282,109 +257,16 @@ impl Context {
         (start < end).then_some(start..end)
     }
 
-    pub(crate) fn fold(
-        &mut self,
-        range: std::ops::Range<usize>,
-        id: String,
-        message: Message,
-        event: CompactEvent,
-    ) {
-        self.messages.splice(range.clone(), [message]);
-        self.ids.splice(range, [Some(id)]);
-        if let CompactEvent::Session { path, .. } = &event {
-            self.windows.push(path.clone());
-        }
-        self.compactions.push(event);
-        self.watermark_stale = true;
-        self.revision += 1;
-    }
-
-    /// 替换渲染后的系统消息，并生成用于恢复提示词的增量记录。
-    pub(crate) fn sync_system(&mut self) -> Option<EntryData> {
-        self.messages[0] =
-            Message::system_with_sections(self.prompt.render(), self.prompt.sections());
-        if self.prompt == self.logged {
-            return None;
-        }
-        let verbatim = self.prompt.is_verbatim();
-        let mut sections = match &self.prompt {
-            SystemPrompt::Verbatim(text) => vec![Section {
-                name: PREAMBLE.into(),
-                text: text.clone(),
-            }],
-            SystemPrompt::Built(current) => current
-                .iter()
-                .filter(|(name, text)| {
-                    self.logged.is_verbatim() || self.logged.get(name) != Some(text.as_str())
-                })
-                .map(|(name, text)| Section {
-                    name: name.clone(),
-                    text: text.clone(),
-                })
-                .collect(),
-        };
-        // 空节删除旧的工具说明，避免恢复时再次加入。
-        if !verbatim
-            && self.prompt.get(CAPABILITIES).is_none()
-            && self.logged.get(CAPABILITIES).is_some()
-        {
-            sections.push(Section {
-                name: CAPABILITIES.into(),
-                text: String::new(),
-            });
-        }
-        if sections.is_empty() {
-            return None;
-        }
-        self.logged.clone_from(&self.prompt);
-        self.revision += 1;
-        Some(EntryData::System { verbatim, sections })
+    pub(crate) fn fold(&mut self, range: std::ops::Range<usize>, message: Message) {
+        self.messages.splice(range, [message]);
     }
 
     pub(crate) fn rebase(&mut self, fix: impl Fn(&Path) -> PathBuf) {
-        for w in &mut self.windows {
-            *w = fix(w);
-        }
-        for e in &mut self.compactions {
-            match e {
-                crate::event::CompactEvent::Tool { path, .. }
-                | crate::event::CompactEvent::Summary { path, .. }
-                | crate::event::CompactEvent::Session { path, .. } => *path = fix(path),
-            }
-        }
         // 暂存阶段没有写过日志，第一次提交前更新结构化路径和给模型看的头区。
         // 只改由压缩器生成的路径，不替换用户正文中恰好相同的字符串。
         for m in &mut self.messages {
-            Self::rebase_message(m, &fix);
+            m.rebase(&fix);
         }
-
-        self.revision += 1;
-    }
-
-    pub(crate) fn rebase_message(m: &mut Message, fix: &impl Fn(&Path) -> PathBuf) {
-        if let Some(Content::Parts(parts)) = &mut m.content {
-            for part in parts {
-                if let crate::llm::ContentPart::Attachment(a) = part {
-                    a.path = fix(&a.path);
-                }
-            }
-        }
-        let Some(compaction) = &mut m.compaction else {
-            return;
-        };
-        let path = match compaction {
-            Compaction::Tool { path }
-            | Compaction::Summary {
-                path: Some(path), ..
-            }
-            | Compaction::Session { path, .. } => path,
-            Compaction::Summary { path: None, .. } => return,
-        };
-        let new = fix(Path::new(path));
-        if let Some(Content::Text(text)) = &mut m.content {
-            rebase_summary(text, Path::new(path), &new);
-        }
-        *path = new.display().to_string();
     }
 }
 
@@ -459,11 +341,11 @@ pub(crate) fn summary_input(messages: &[Message], budget: usize) -> Result<Strin
 }
 
 pub(crate) fn saved_body(path: &Path, body: &str) -> String {
-    format!(
-        "header! {{ \"saved\": {} }}\n\n{}",
-        serde_json::to_string(&path.display().to_string()).expect("路径可序列化"),
-        body
-    )
+    let header = crate::tools::header::render(&[(
+        "saved".into(),
+        Value::String(path.display().to_string()),
+    )]);
+    format!("{header}\n\n{body}")
 }
 
 /// 只重建由本模块写出的头区，保留摘要正文和用户文本。
@@ -476,45 +358,6 @@ pub(crate) fn rebase_summary(text: &mut String, old: &Path, new: &Path) {
     } else if let Some(body) = text.strip_prefix(&window_header(old)) {
         *text = window_header(new) + body;
     }
-}
-
-// ---------------------------------------------------------------- 落盘
-//
-// 落盘本身住 `crate::Storage`（`store()`：内容寻址 + 原子写都在那儿）——这里只管
-// 「什么时候写、写哪个前缀」，即 `context/`（压缩原文）与 `windows/`（窗口块）两个目录的用法。
-
-/// 压缩事件（定义已搬去 [`crate::event`]；这里再导出，`crate::context::CompactEvent` 路径不变）。
-pub use crate::event::CompactEvent;
-
-/// JSON 美化（缩进 1 空格）——落盘原文 / `--mode transcript` 用。
-pub fn pretty_indent1(value: &Value) -> String {
-    let mut buf = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-    if value.serialize(&mut ser).is_err() {
-        return String::new();
-    }
-    String::from_utf8(buf).unwrap_or_default()
-}
-
-// ---------------------------------------------------------------- 窗口块读取与摘要
-
-/// 读落盘的窗口块 / 压缩原文：JSON 数组或 JSONL 都支持；纯文本（工具输出）→ 空。
-pub fn load_window_dicts(path: &Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    if text.trim_start().starts_with('[') {
-        return serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-    }
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v.is_object())
-        .collect()
 }
 
 /// 文本节点转义：只动 `&` / `<` / `>`（引号、换行保持原样）——防止正文里的
@@ -537,10 +380,7 @@ fn window_header(path: &Path) -> String {
 
 /// 归档和重建窗口摘要共用同一格式。
 pub(crate) fn window_summary_text(path: &Path, body: &str) -> String {
-    render_window(window_header(path), body)
-}
-
-fn render_window(header: String, body: &str) -> String {
+    let header = window_header(path);
     let body = if body.is_empty() {
         "（无可摘要内容）"
     } else {
@@ -552,30 +392,86 @@ fn render_window(header: String, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entry::EntryData;
     use crate::sync::LockExt;
     use crate::{Storage, StoreType};
 
     #[test]
-    fn sanitize_only_removes_assistant_failures() {
-        let mut context = Context::new(SystemPrompt::verbatim("[请求失败] system"));
+    fn replace_system_preserves_the_prompt_id_and_later_system_messages() {
+        let mut context = Context::new(Message {
+            id: Some("e1".into()),
+            ..Message::system("before")
+        });
+        context.append(Message::user("question"));
+        context.append(Message::system("later"));
+        context.replace_system(Message::system("after"));
+        let system = context.system().unwrap();
+        assert_eq!(system.id.as_deref(), Some("e1"));
+        assert_eq!(system.content_text(), "after");
+        assert_eq!(context.messages().len(), 3);
+        assert_eq!(context.messages()[2].content_text(), "later");
+    }
+
+    #[test]
+    fn missing_prompt_never_costs_the_first_message() {
+        let mut empty = Context::default();
+        assert!(empty.system().is_none());
+        empty.replace_system(Message::system("new"));
+        assert_eq!(empty.messages().len(), 1);
+
+        let archive = Compaction {
+            kind: CompactionKind::Session,
+            path: "archive".into(),
+            folded: 2,
+            tokens_before: None,
+        }
+        .message("archived".into());
+        for first in [Message::user("question"), archive] {
+            let mut context = Context::new(first.clone());
+            context.append(Message::system("later"));
+            assert!(context.system().is_none());
+            context.replace_system(Message::system("new"));
+            assert_eq!(context.messages().len(), 3);
+            assert_eq!(context.messages()[1].content_text(), first.content_text());
+            assert_eq!(context.messages()[1].compaction, first.compaction);
+        }
+    }
+
+    #[test]
+    fn repairing_a_partial_reply_preserves_its_id() {
+        let mut context = Context::new(Message {
+            id: Some("e2".into()),
+            ..Message::assistant("")
+        });
+        assert_eq!(context.sanitize(), (1, vec![]));
+        let reply = &context.messages()[0];
+        assert!(reply.synthetic);
+        assert_eq!(reply.id.as_deref(), Some("e2"));
+        assert_eq!(reply.content_text(), INTERRUPTED_REPLY);
         assert_eq!(context.sanitize(), (0, vec![]));
-        context.append(
-            Message::user("[请求失败] 这是什么意思？"),
-            Some("e2".into()),
-        );
+    }
+
+    #[test]
+    fn sanitize_only_removes_assistant_failures() {
+        let mut context = Context::new(Message::system("[请求失败] system"));
+        assert_eq!(context.sanitize(), (0, vec![]));
+        context.append(Message {
+            id: Some("e2".into()),
+            ..Message::user("[请求失败] 这是什么意思？")
+        });
         let before = context.clone();
-        context.append(Message::assistant("[请求失败] timeout"), Some("e3".into()));
-        assert_eq!(context.sanitize(), (0, vec![Some("e3".into())]));
+        context.append(Message {
+            id: Some("e3".into()),
+            ..Message::assistant("[请求失败] timeout")
+        });
+        assert_eq!(context.sanitize(), (0, vec!["e3".to_string()]));
         assert!(context.needs_reply());
-        assert_eq!(context.ids(), before.ids());
+        assert_eq!(context.messages()[1].id, before.messages()[1].id);
         assert_eq!(context.messages().len(), 2);
-        context.append(
-            Message {
-                model: Some("test".into()),
-                ..Message::assistant("[请求失败] 是一个本地提示")
-            },
-            Some("e4".into()),
-        );
+        context.append(Message {
+            model: Some("test".into()),
+            ..Message::assistant("[请求失败] 是一个本地提示")
+        });
         assert_eq!(context.sanitize(), (0, vec![]));
         assert!(!context.needs_reply());
     }
@@ -622,7 +518,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 工具级：保护窗口外的长输出落盘成指针 + head/tail 预览，原文可完整取回。
+    /// 生成用于落盘测试的长文本。
     #[test]
     fn summary_budget_preserves_short_messages_and_utf8_boundaries() {
         let mut answer = Message::assistant(format!("开头{}结尾", "中文".repeat(200)));
@@ -638,7 +534,7 @@ mod tests {
 
     #[test]
     fn retention_counts_only_completed_turns() {
-        let mut ctx = Context::new(SystemPrompt::verbatim("sys"));
+        let mut ctx = Context::new(Message::system("sys"));
         assert_eq!(ctx.compact_range(0, false), None);
         for (i, m) in [
             Message::user("a"),
@@ -650,7 +546,10 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            ctx.append(m, Some(format!("e{i}")));
+            ctx.append(Message {
+                id: Some(format!("e{i}")),
+                ..m
+            });
         }
         assert_eq!(ctx.compact_range(0, true), Some(1..5));
         assert_eq!(ctx.compact_range(1, true), Some(1..3));
@@ -663,28 +562,13 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("spill");
         let full = raw(&long_body(200), "bash");
-        // 这正是 `Pie::turn` 回填工具结果时做的事：标工具级元数据，顺手产一条事件
-        let mut msg = Message::tool_result("c1", "bash", "line 1\n...\nline 200\n");
-        msg.compaction = Some(Compaction::tool(&full));
-        assert_eq!(
-            msg.compaction,
-            Some(Compaction::tool(&full)),
-            "落盘即工具级"
-        );
-        assert_eq!(
-            msg.compaction.as_ref().and_then(Compaction::path),
-            Some(full.to_str().unwrap())
-        );
-        // 没落盘 → 不标
-        let plain = Message::tool_result("c2", "read", "x");
-        assert!(plain.compaction.is_none());
-
-        let entry = CompactEvent::tool("bash", &full);
-        assert_eq!(entry.level(), 1);
-        match &entry {
-            CompactEvent::Tool { tool, .. } => assert_eq!(tool, "bash"),
-            other => panic!("期望工具级事件：{other:?}"),
-        }
+        let mut msg = Message::tool_result("c1", "bash", "preview");
+        msg.spill = Some(full.clone());
+        let entry = EntryData::from_message(msg);
+        assert!(entry.compaction().is_none());
+        let restored = entry.message().unwrap();
+        assert_eq!(restored.spill.as_ref(), Some(&full));
+        assert!(restored.compaction.is_none());
         // 关键：原文落在**会话目录**的 `context/` 下（删会话目录 = 一起回收，不再有引用扫描）
         assert_eq!(
             full.parent(),

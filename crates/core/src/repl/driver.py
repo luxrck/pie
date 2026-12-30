@@ -179,19 +179,14 @@ def _read_records(path, expand=True):
                 if role == "tool":
                     msg["tool_name"] = msg.pop("name")
                     msg["tool_call_id"] = msg.pop("call_id")
-                    if msg.get("spill"):
-                        msg["compaction"] = dict(kind="tool", path=msg.pop("spill"))
             messages[entry["id"]] = msg
-        elif not expand and kind.startswith("compaction/"):
-            level = kind.split("/")[1]
+        elif not expand and kind in ("compaction/summary", "compaction/session"):
             keys = list(messages)
-            if level == "tool":
-                first = last = keys.index(entry["target"])
-                msg = messages[entry["target"]].copy()
-            else:
-                first, last = map(keys.index, entry["range"])
-                msg = dict(role="assistant" if level in ("turn", "summary") else "system")
-            msg.update(content=entry["text"], compaction=dict(kind=level, path=entry["path"]))
+            first, last = map(keys.index, entry["range"])
+            comp = {k: entry[k] for k in ("path", "folded", "tokens_before") if k in entry}
+            comp["kind"] = kind.split("/")[1]
+            msg = dict(role="assistant" if comp["kind"] == "summary" else "system",
+                       content=entry["text"], compaction=comp)
             items = list(messages.items())
             items[first:last + 1] = [(entry["id"], msg)]
             messages = dict(items)
@@ -201,9 +196,8 @@ def _read_records(path, expand=True):
 def _annotate(msg, turn):
     """每条消息额外带两个东西：`turn`（第几轮）与漏盘全文的路径。"""
     entry = {**msg, "turn": turn}
-    comp = msg.get("compaction") or {}
-    if comp.get("kind") == "tool" and comp.get("path"):
-        entry["full_output_path"] = comp["path"]
+    if msg.get("spill"):
+        entry["full_output_path"] = msg["spill"]
     return entry
 
 
@@ -213,7 +207,7 @@ def history(expand=True, turn=None):
     每条就是会话文件里那条消息（字段名一致，**只在适用的字段才出现**），另加：
       - `turn`：属于第几个用户回合（0 起）
       - `full_output_path`：工具输出被截断/落盘时**全文**的路径（`open(path).read()` 取）
-    默认把压缩指针**展开**（`turn` / `session` 归档整段插回来）→ 拿到的是没被压过的完整对话；
+    默认把压缩指针**展开**（`summary` / `session` 归档整段插回来）→ 拿到的是没被压过的完整对话；
     `expand=False` 看原始（压缩后）形态，`turn=2` 只看第 2 轮。
     快照每轮开头重写：含当前这轮的用户输入，不含本轮尚未落盘的消息。没有快照 → 空列表。
     """
@@ -232,7 +226,7 @@ def history(expand=True, turn=None):
             current += 1
         comp = msg.get("compaction") or {}
         kind, path = comp.get("kind"), comp.get("path")
-        if expand and kind in ("turn", "summary", "session") and path:
+        if expand and kind in ("summary", "session") and path:
             try:
                 archived = _read_records(path)
             except Exception:

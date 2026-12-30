@@ -648,7 +648,8 @@ impl<'a> Chat<'a> {
             ));
         }
         // 调度纪律：`then` 是循环体 → 必须有硬停机兜底
-        if self.steps.iter().any(|s| matches!(s, ChatStep::Next(_))) && self.max_turns.is_none() {
+        let has_next = self.steps.iter().any(|s| matches!(s, ChatStep::Next(_)));
+        if has_next && self.max_turns.is_none() {
             return Err(Error::Args(
                 "chat: `.then(..)` 是循环体，必须配 `.max_turns(n)`（否则一定跑不完）".to_string(),
             ));
@@ -690,10 +691,23 @@ impl<'a> Chat<'a> {
                         vec![Message::user(input)]
                     }
                 };
-                let (answer, used, messages) = pie
+                let checkpoint =
+                    (has_next || self.on_turn.is_some()).then(|| pie.session.checkpoint());
+                let (answer, used) = pie
                     .round(messages, self.max_steps, self.parallel_tools)
                     .await?;
                 steps += used;
+                // 自动压缩可能缩短上下文。只有 then / on_turn 需要读取本轮的原始消息。
+                let messages = if let Some(start) = checkpoint {
+                    pie.session
+                        .entries_since(start)
+                        .map_err(std::io::Error::other)?
+                        .iter()
+                        .filter_map(crate::entry::Entry::message)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 last = Round {
                     index: texts.len(),
                     stage_index,
@@ -732,11 +746,10 @@ impl Pie {
         messages: Vec<Message>,
         max_steps: Option<usize>,
         parallel_tools: Option<bool>,
-    ) -> Result<(String, usize, Vec<Message>)> {
+    ) -> Result<(String, usize)> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let entries_before = self.session.entries.len();
         let started = std::time::Instant::now();
         let output = self
             .turn(
@@ -759,12 +772,7 @@ impl Pie {
             chars = got.chars().count(),
             "回合完成"
         );
-        // 自动压缩会缩短历史前缀，旧长度已经不能定位本轮消息。
-        let delta = self.session.entries[entries_before..]
-            .iter()
-            .filter_map(|entry| entry.data.message())
-            .collect();
-        Ok((got, used, delta))
+        Ok((got, used))
     }
 }
 

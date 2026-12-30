@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::llm::{Compaction, Content, InputAttachment, Message};
+use crate::context::{Compaction, CompactionKind};
+use crate::llm::{Content, InputAttachment, Message};
 
 /// 当前文件格式版本。
 pub const FORMAT: u32 = 4;
@@ -22,10 +23,6 @@ pub const FILE: &str = "session.jsonl";
 /// 第 1 行：这个会话是谁、从哪儿开始、从哪儿派生。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
-    /// 固定 `"session/header"`（与 entry 的 `type` 同一个判别位）。
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub format: u32,
     pub id: String,
     pub timestamp: String,
     /// 初始工作目录（之后的 `/cd` 走 `session/cwd`）。
@@ -41,8 +38,36 @@ pub struct Header {
     pub brief: Option<BriefRef>,
 }
 
-fn session_tag() -> String {
-    "session/header".to_string()
+/// 只有 JSONL 首行需要类型和版本，运行中的 Header 只保存会话数据。
+#[derive(Serialize, Deserialize)]
+struct HeaderLine<T> {
+    #[serde(rename = "type")]
+    kind: String,
+    format: u32,
+    #[serde(flatten)]
+    header: T,
+}
+
+impl Header {
+    fn line(&self) -> HeaderLine<&Self> {
+        HeaderLine {
+            kind: "session/header".into(),
+            format: FORMAT,
+            header: self,
+        }
+    }
+
+    fn parse(line: &str) -> Result<Self, String> {
+        let h: HeaderLine<Self> =
+            serde_json::from_str(line).map_err(|e| format!("header 解析失败: {e}"))?;
+        if h.format != FORMAT {
+            return Err(format!("不支持的会话格式 v{}，需要 v{FORMAT}", h.format));
+        }
+        if h.kind != "session/header" {
+            return Err(format!("第 1 行不是 header（type={}）", h.kind));
+        }
+        Ok(h.header)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,8 +95,6 @@ pub struct BriefRef {
 impl Header {
     pub fn new(id: impl Into<String>, cwd: impl Into<String>) -> Self {
         Self {
-            kind: session_tag(),
-            format: FORMAT,
             id: id.into(),
             timestamp: now(),
             cwd: cwd.into(),
@@ -217,18 +240,8 @@ pub enum EntryData {
     },
     #[serde(rename = "message/drop")]
     Drop { target: String },
-    #[serde(rename = "compaction/tool")]
-    ToolCompaction {
-        target: String,
-        text: String,
-        path: PathBuf,
-        tool: String,
-    },
     #[serde(rename = "compaction/summary")]
     SummaryCompaction(RangeCompaction),
-    // V4 既有会话只在回放时读取旧的工具和轮次记录。
-    #[serde(rename = "compaction/turn")]
-    TurnCompaction(RangeCompaction),
     #[serde(rename = "compaction/session")]
     SessionCompaction(RangeCompaction),
 }
@@ -240,19 +253,21 @@ impl Entry {
     pub fn id(&self) -> &str {
         &self.base.id
     }
+    pub(crate) fn message(&self) -> Option<Message> {
+        let mut m = self.data.message()?;
+        m.id = Some(self.id().to_owned());
+        Some(m)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.id().is_empty() {
             return Err("entry 缺少 id".into());
         }
         match &self.data {
-            EntryData::ToolCompaction { target, .. } | EntryData::Drop { target }
-                if target.is_empty() =>
-            {
+            EntryData::Drop { target } if target.is_empty() => {
                 return Err("缺少目标 id".into());
             }
-            EntryData::SessionCompaction(c)
-            | EntryData::SummaryCompaction(c)
-            | EntryData::TurnCompaction(c)
+            EntryData::SessionCompaction(c) | EntryData::SummaryCompaction(c)
                 if c.range.0.is_empty() || c.range.1.is_empty() || c.folded == 0 =>
             {
                 return Err("压缩区间无效".into());
@@ -305,11 +320,7 @@ impl EntryData {
                 content: m.content,
                 status: m.status,
                 attachments: m.attachments,
-                spill: m
-                    .compaction
-                    .as_ref()
-                    .and_then(Compaction::path)
-                    .map(PathBuf::from),
+                spill: m.spill,
             },
             "system" => Self::SystemMessage {
                 content: m.content,
@@ -375,7 +386,7 @@ impl EntryData {
                 m.content = content.clone();
                 m.status = *status;
                 m.attachments = attachments.clone();
-                m.compaction = spill.as_deref().map(Compaction::tool);
+                m.spill = spill.clone();
             }
             Self::SystemMessage { content, sections } => {
                 m.role = "system".into();
@@ -400,61 +411,33 @@ impl EntryData {
         Some(m)
     }
 
-    pub(crate) fn replacement(&self) -> Message {
-        match self {
-            Self::SessionCompaction(c) => {
-                let mut m = Message::system(c.text.clone());
-                m.compaction = Some(Compaction::session_at(
-                    &c.path,
-                    Some(c.folded),
-                    c.tokens_before,
-                ));
-                m
-            }
-            Self::SummaryCompaction(c) | Self::TurnCompaction(c) => {
-                let mut m = Message::assistant(c.text.clone());
-                m.compaction = Some(Compaction::summary_at(
-                    Some(&c.path),
-                    Some(c.folded),
-                    c.tokens_before,
-                ));
-                m
-            }
-            _ => unreachable!("only range compactions replace a message span"),
-        }
-    }
-
-    pub fn event(&self) -> Option<crate::event::CompactEvent> {
-        use crate::event::CompactEvent;
-        Some(match self {
-            Self::Tool {
-                spill: Some(path),
-                name,
-                ..
-            } => CompactEvent::tool(name, path),
-            Self::ToolCompaction { tool, path, .. } => CompactEvent::tool(tool, path),
-            Self::SummaryCompaction(c) | Self::TurnCompaction(c) => {
-                CompactEvent::summary_at(&c.path, c.folded, c.tokens_before)
-            }
-            Self::SessionCompaction(c) => {
-                CompactEvent::session_at(&c.path, c.folded, c.tokens_before)
-            }
+    pub(crate) fn compaction(&self) -> Option<Compaction> {
+        let (kind, c) = match self {
+            Self::SummaryCompaction(c) => (CompactionKind::Summary, c),
+            Self::SessionCompaction(c) => (CompactionKind::Session, c),
             _ => return None,
+        };
+        Some(Compaction {
+            kind,
+            path: c.path.clone(),
+            folded: c.folded,
+            tokens_before: c.tokens_before,
         })
     }
 }
 
 /// 导入的日志可能跳号。载入时算一次，追加时保持 O(1)。
-pub(crate) fn id_offset(entries: &[Entry]) -> usize {
+pub(crate) fn sequence(entries: &[Entry]) -> usize {
     entries
         .iter()
         .filter_map(|e| e.id().strip_prefix('e')?.parse::<usize>().ok())
         .filter(|&n| n <= isize::MAX as usize)
         .max()
         .unwrap_or(0)
-        .saturating_sub(entries.len())
+        .max(entries.len())
 }
 
+#[cfg(test)]
 pub(crate) fn push(entries: &mut Vec<Entry>, offset: usize, data: EntryData) -> Result<(), String> {
     let base = Base::new(
         format!("e{}", entries.len() + offset + 1),
@@ -475,8 +458,7 @@ pub fn read_header(path: &Path) -> Option<Header> {
     let file = std::fs::File::open(path).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(file).read_line(&mut line).ok()?;
-    let header: Header = serde_json::from_str(line.trim()).ok()?;
-    (header.kind == "session/header" && header.format == FORMAT).then_some(header)
+    Header::parse(line.trim()).ok()
 }
 
 /// 只读快照。读者（包括 fork 子会话）不能修剪父日志。
@@ -488,7 +470,7 @@ pub fn read(path: &Path) -> Result<(Header, Vec<Entry>), String> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cursor {
     len: u64,
-    valid: u64,
+    pub(crate) valid: u64,
     needs_lf: bool,
 }
 
@@ -502,17 +484,8 @@ pub(crate) fn read_snapshot(path: &Path) -> Result<((Header, Vec<Entry>), Cursor
             .map_err(|e| format!("读 {}: {e}", path.display()))?;
     }
     let (mut journal, valid) =
-        parse_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    for entry in &mut journal.1 {
-        if let EntryData::User {
-            content: Some(content),
-            ..
-        } = &mut entry.data
-        {
-            content.resolve(dir)?;
-        }
-    }
+        parse_lines(&bytes, None).map_err(|e| format!("{}: {e}", path.display()))?;
+    resolve_files(path, &mut journal.1)?;
     Ok((
         journal,
         Cursor {
@@ -523,17 +496,55 @@ pub(crate) fn read_snapshot(path: &Path) -> Result<((Header, Vec<Entry>), Cursor
     ))
 }
 
+/// 只读当前会话已经提交的区间。SDK 的单轮增量从上一次提交的字节边界开始。
+pub(crate) fn read_range(
+    path: &Path,
+    range: std::ops::Range<u64>,
+    header: &Header,
+) -> Result<Vec<Entry>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("读 {}: {e}", path.display()))?;
+    let size = range.end - range.start;
+    let mut bytes = Vec::new();
+    file.lock_shared()
+        .and_then(|_| file.seek(SeekFrom::Start(range.start)))
+        .and_then(|_| file.take(size).read_to_end(&mut bytes))
+        .map_err(|e| format!("读 {}: {e}", path.display()))?;
+    let ((_, mut entries), valid) =
+        parse_lines(&bytes, (range.start != 0).then(|| header.clone()))?;
+    if valid as u64 != size {
+        return Err(format!("会话日志不完整: {}", path.display()));
+    }
+    resolve_files(path, &mut entries)?;
+    Ok(entries)
+}
+
+fn resolve_files(path: &Path, entries: &mut [Entry]) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    for entry in entries {
+        if let EntryData::User {
+            content: Some(content),
+            ..
+        } = &mut entry.data
+        {
+            content.resolve(dir)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str) -> Result<(Header, Vec<Entry>), String> {
     parse_prefix(text).map(|(journal, _)| journal)
 }
 
 /// 返回完整记录及其字节边界。只有未换行的末条记录允许因 EOF 不完整。
 pub fn parse_prefix(text: &str) -> Result<((Header, Vec<Entry>), usize), String> {
-    parse_bytes(text.as_bytes())
+    parse_lines(text.as_bytes(), None)
 }
 
-fn parse_bytes(bytes: &[u8]) -> Result<((Header, Vec<Entry>), usize), String> {
-    let mut header = None;
+fn parse_lines(
+    bytes: &[u8],
+    mut header: Option<Header>,
+) -> Result<((Header, Vec<Entry>), usize), String> {
     let mut entries = Vec::new();
     let mut valid = 0;
     for (n, piece) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -545,15 +556,7 @@ fn parse_bytes(bytes: &[u8]) -> Result<((Header, Vec<Entry>), usize), String> {
         };
         if !line.is_empty() {
             if header.is_none() {
-                let h: Header =
-                    serde_json::from_str(line).map_err(|e| format!("header 解析失败: {e}"))?;
-                if h.format != FORMAT {
-                    return Err(format!("不支持的会话格式 v{}，需要 v{FORMAT}", h.format));
-                }
-                if h.kind != "session/header" {
-                    return Err(format!("第 1 行不是 header（type={}）", h.kind));
-                }
-                header = Some(h);
+                header = Some(Header::parse(line)?);
             } else {
                 match serde_json::from_str::<Entry>(line) {
                     Ok(entry) => {
@@ -604,16 +607,13 @@ pub(crate) fn commit(
         out.push('\n');
         Ok(())
     }
-    if header.format != FORMAT || header.kind != "session/header" {
-        return Err(format!("需要 v{FORMAT} session/header"));
-    }
     let mut batch = String::new();
     match cursor {
         None => {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("建目录: {e}"))?;
             }
-            encode(&mut batch, header)?;
+            encode(&mut batch, &header.line())?;
         }
         Some(c) if c.needs_lf => batch.push('\n'),
         Some(_) => {}
@@ -705,11 +705,6 @@ pub struct Projection {
     pub messages: Vec<Message>,
     /// 全链上未删除的非合成用户输入数，窗口压缩不清零。
     pub prompts: usize,
-    /// 与 `messages` **一一对应**的 entry id（`None` 仅用于跨会话继承，摘要使用压缩记录的 id）。
-    ///
-    /// 压缩要写成 `compaction{range:[from,to]}` 就得知道"这段视图对应日志里的哪两条"——
-    /// 这个平行数组就是那个映射。
-    pub ids: Vec<Option<String>>,
     /// 当前模型 / 思考深度（`session/model` > 最后一条 assistant > header/配置默认）。
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -757,9 +752,9 @@ fn project_inner(
     };
     for e in walk(entries, leaf)? {
         let position = |id: &str| {
-            out.ids
+            out.messages
                 .iter()
-                .position(|v| v.as_deref() == Some(id))
+                .position(|m| m.id.as_deref() == Some(id))
                 .ok_or_else(|| format!("{} 引用不在当前上下文的 entry {id}", e.id()))
         };
         match &e.data {
@@ -774,31 +769,22 @@ fn project_inner(
                 if out.messages.remove(i).starts_turn() {
                     out.prompts -= 1;
                 }
-                out.ids.remove(i);
             }
-            ToolCompaction {
-                target, text, path, ..
-            } if compact => {
-                let i = position(target)?;
-                let m = &mut out.messages[i];
-                if m.role != "tool" {
-                    return Err(format!("{target} 不是工具消息"));
-                }
-                m.content = Some(Content::Text(text.clone()));
-                m.compaction = Some(Compaction::tool(path));
-                out.ids[i] = Some(e.id().to_owned());
-            }
-            TurnCompaction(c) | SummaryCompaction(c) | SessionCompaction(c) if compact => {
+            SummaryCompaction(c) | SessionCompaction(c) if compact => {
                 let (start, end) = (position(&c.range.0)?, position(&c.range.1)?);
                 if start > end {
                     return Err(format!("{} 压缩区间反向", e.id()));
                 }
-                let m = e.data.replacement();
+                let mut m = e
+                    .data
+                    .compaction()
+                    .expect("range compaction")
+                    .message(c.text.clone());
+                m.id = Some(e.id().to_owned());
                 out.messages.splice(start..=end, [m]);
-                out.ids.splice(start..=end, [Some(e.id().to_owned())]);
             }
             _ => {
-                if let Some(m) = e.data.message() {
+                if let Some(m) = e.message() {
                     if m.starts_turn() {
                         out.prompts += 1;
                     }
@@ -807,7 +793,6 @@ fn project_inner(
                         out.effort = m.effort.clone();
                     }
                     out.messages.push(m);
-                    out.ids.push(Some(e.id().to_owned()));
                 }
             }
         }
@@ -914,7 +899,7 @@ mod tests {
         }
     }
     fn encode(j: &(Header, Vec<Entry>)) -> String {
-        let mut text = serde_json::to_string(&j.0).unwrap();
+        let mut text = serde_json::to_string(&j.0.line()).unwrap();
         for e in &j.1 {
             text.push('\n');
             text.push_str(&serde_json::to_string(e).unwrap());
@@ -981,35 +966,29 @@ mod tests {
                 auto: false,
             },
             EntryData::from_message(Message::assistant("a")),
-            ToolCompaction {
-                target: "e2".into(),
-                text: "short".into(),
-                path: "context/x".into(),
-                tool: "read".into(),
-            },
-            TurnCompaction(range("e5", "e4", "turn")),
-            SessionCompaction(range("e1", "e6", "session")),
+            SummaryCompaction(range("e1", "e4", "summary")),
+            user("next"),
+            SessionCompaction(range("e5", "e6", "session")),
             user("drop"),
             Drop {
                 target: "e8".into(),
             },
         ]);
         let log = parse(&encode(&log)).unwrap();
-        let tool = project(&log.0, &log.1, Some("e5")).unwrap();
-        assert_eq!(tool.messages[1].content_text(), "short");
-        assert_eq!(tool.messages[1].tool_call_id.as_deref(), Some("call"));
-        let turn = project(&log.0, &log.1, Some("e6")).unwrap();
-        assert_eq!(turn.messages[1].content_text(), "turn");
-        assert_eq!(turn.ids[1].as_deref(), Some("e6"));
+        let summary = project(&log.0, &log.1, Some("e5")).unwrap();
+        assert_eq!(summary.messages[0].content_text(), "summary");
+        assert_eq!(summary.messages[0].id.as_deref(), Some("e5"));
         let p = project(&log.0, &log.1, None).unwrap();
         assert_eq!(p.title.as_deref(), Some("keep"));
-        assert_eq!(p.ids, vec![Some("e7".into())]);
+        assert_eq!(p.messages.len(), 1);
+        assert_eq!(p.messages[0].id.as_deref(), Some("e7"));
         assert_eq!(p.messages[0].content_text(), "session");
         assert_eq!(p.messages[0].role, "system");
-        assert_eq!(p.prompts, 1);
+        assert_eq!(p.prompts, 2);
         let raw = history(&log.0, &log.1, None).unwrap();
-        assert_eq!(raw.len(), 3);
+        assert_eq!(raw.len(), 4);
         assert_eq!(raw[1].content_text(), "raw");
+        assert_eq!(raw[1].tool_call_id.as_deref(), Some("call"));
     }
     #[test]
     fn invalid_ranges_and_stale_targets_fail() {
@@ -1017,7 +996,7 @@ mod tests {
             let j = log(vec![
                 user("1"),
                 user("2"),
-                EntryData::TurnCompaction(range("e1", "e1", "x")),
+                EntryData::SummaryCompaction(range("e1", "e1", "x")),
                 EntryData::SessionCompaction(range(from, to, "bad")),
             ]);
             assert!(project(&j.0, &j.1, None).is_err());

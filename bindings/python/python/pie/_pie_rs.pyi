@@ -194,6 +194,7 @@ class Message(TypedDict, total=False):
     tool_call_id: str
     tool_name: str
     reasoning_content: str
+    spill: str
     compaction: dict[str, Any]
     synthetic: bool
     # 这条 tool 消息的结局（旧会话没有这个字段；界面回放判 ✓/✗/⏹/⏱ 用）
@@ -428,7 +429,7 @@ class Session:
         """`/stat` 那份报告文本。"""
 
     def compaction_events(self) -> list[dict[str, Any]]:
-        """本会话的压缩事件流水（= Rust `Session::compaction_events`）。"""
+        """语义摘要和本地归档记录，按发生顺序返回。"""
         ...
     def save(self) -> None: ...
 

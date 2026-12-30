@@ -11,8 +11,8 @@
 | `Pie` | 持有配置、模型客户端、工具表、会话和状态，执行模型请求、工具调用和会话变更 | [pie.rs](../crates/core/src/pie.rs) |
 | `Turn` | 调度一轮内的步骤，处理引导、恢复、取消、预算和事件顺序 | [turn.rs](../crates/core/src/turn.rs) |
 | `Chat` | 独占借用 `Pie`，用 `chat`、`then` 和 `max_turns` 编排多轮 | [sdk.rs](../crates/core/src/sdk.rs) |
-| `Session` | 持有日志头、条目、文件锁、用量和当前上下文，负责增量写入、保存和恢复 | [session.rs](../crates/core/src/session.rs)、[entry.rs](../crates/core/src/entry.rs) |
-| `Context` | 保存模型可见的消息、系统提示词、压缩记录、历史窗口和用量水位 | [context.rs](../crates/core/src/context.rs) |
+| `Session` | 持有日志头、待写条目、文件锁、用量和当前上下文，负责增量写入、保存和恢复 | [session.rs](../crates/core/src/session.rs)、[entry.rs](../crates/core/src/entry.rs) |
+| `Context` | 保存当前消息序列，维护系统消息、工具调用配对、轮次边界和压缩范围 | [context.rs](../crates/core/src/context.rs) |
 | `State` | 每个 Pie 初始化一份。按键保存可持久化的 JSON，按类型保存仅在进程内有效的对象 | [state.rs](../crates/core/src/state.rs) |
 | `Storage` | 与 `Config` 平级，由 Pie 持有。管理全局和项目数据根、内容寻址与文件写入 | [storage.rs](../crates/core/src/storage.rs) |
 | `Ctx` | 给工具和扩展提供会话与配置快照、存储、共享状态和 `submit(Op)` 入口 | [ctx.rs](../crates/core/src/ctx.rs)、[op.rs](../crates/core/src/op.rs) |
@@ -71,7 +71,7 @@ pub struct TurnOutput {
 - `Pie::new(config, storage)` 使用显式配置与数据根。`open` 负责工作区发现，`attach` 将已配置的 Pie 关联到会话。派生使用 `fork` 或 `ephemeral`。同一会话串行写入，取消、后续消息和订阅各有独立句柄。
 - `model`、`reasoning_effort` 和 `tools` 原地修改当前 Pie。当前值从配置读取。切换模型会应用缓存的能力信息。Python 链式调用返回原对象，需要隔离时先调用 `p.ephemeral()`。
 - `Chat` 独占借用 Pie。`then` 保留循环语义，必须指定 `max_turns`。`on_turn` 提供本轮消息增量和阶段索引。Python 的异步 `then` 回调可调用 `llm`、`json`、`choose` 和 `judge`，向同一会话嵌套写入会立即报忙。
-- Session 直接管理日志和用量。`session.context()` 用于模型快照，`session.history()` 用于完整转录。压缩状态在 Context 内。State 的持久数据按所属工具或扩展隔离，解释器和读缓存只留在进程内。
+- Session 直接管理日志和用量。`session.context()` 用于模型快照，`session.history()` 用于完整转录。`session.compactions()` 提供历次压缩的元数据，`session.windows()` 按归档顺序返回路径。State 的持久数据按所属工具或扩展隔离，解释器和读缓存只留在进程内。
 
 详见 [SDK](sdk.md)、[Python 绑定](python-bindings.md)、[事件](events.md)、[日志](session-state.md) 和 [内部结构](internals.md)。
 

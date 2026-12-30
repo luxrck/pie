@@ -18,6 +18,8 @@ use crate::config::{self, Config};
 pub use crate::ctx::{Ctx, SessionView};
 pub use crate::llm::Attachment;
 use crate::llm::{InputAttachment, Purpose};
+use crate::tools::header;
+pub use crate::tools::header::Header;
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
@@ -190,8 +192,6 @@ impl InputAttachment {
     }
 }
 
-pub type Header = crate::header::Headers;
-
 /// 工具调用的**结局**（结构化事实；[`ToolOutput::to_text`] 会把它镜像进头区的 `status` 键）。
 ///
 /// 取消与超时是一等状态，不再靠「正文是否等于 CANCEL_TEXT」或「退出码是不是 128+n」去猜。
@@ -245,7 +245,7 @@ pub struct ToolOutput {
 impl ToolOutput {
     /// Consume plugin headers before formatting tool output. Never trust plugin-supplied MIME or size.
     pub(crate) fn take_attachments(&mut self, config: &Config, name: &str) {
-        for value in crate::header::take(&mut self.headers, "attachments") {
+        for value in header::take(&mut self.headers, "attachments") {
             let items = value
                 .as_array()
                 .map(Vec::as_slice)
@@ -358,7 +358,7 @@ impl ToolOutput {
                 headers.push(("bytes".into(), json!(meta.len())));
             }
         }
-        let block = crate::header::render(&headers);
+        let block = header::render(&headers);
         if block.is_empty() {
             self.body.content.clone()
         } else if self.body.content.is_empty() {
@@ -1073,7 +1073,7 @@ mod tests {
 
     /// 解析 `to_text()` 的头区（`read` / `edit` 的断言用）。
     fn headers_of(out: &ToolOutput) -> std::collections::BTreeMap<String, Value> {
-        crate::header::split_header_body(&out.to_text())
+        header::split_header_body(&out.to_text())
             .0
             .into_iter()
             .collect()
@@ -1206,7 +1206,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // 头区是契约那套键（`docs/header-protocol.md` §3）：image / mime / size / dim
+            // 图片头区包含 image、mime、size 和 dim。
             let text = out.to_text();
             assert!(text.starts_with("header! {"), "{format:?}: {text}");
             assert!(
@@ -1320,7 +1320,7 @@ mod tests {
             .await
             .unwrap();
         let text = out.to_text();
-        // 头区是文档那套键（`docs/header-protocol.md` §3）：file / mime / size / purpose
+        // 文档头区包含 file、mime、size 和 purpose。
         assert!(
             text.contains(&format!("\"file\": {:?}", pdf.to_str().unwrap())),
             "{text}"

@@ -824,6 +824,7 @@ def test_compact_uses_shared_retention_and_skips_repeated_summary(env):
     tail = session.messages[-4:]
     server.answer = "summary"
     assert session.compact() == 2
+    assert [event["kind"] for event in session.compaction_events()] == ["summary"]
     assert session.messages[-4:] == tail
     assert "summary" in session.messages[1]["content"]
     transcript = server.requests[-1]["messages"][-1]["content"]
@@ -847,6 +848,7 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
     tail = session.messages[boundary:]
     assert [m["role"] for m in tail] == ["user", "assistant", "tool", "assistant"]
     assert session.clear_window() == 1, "首个窗口块"
+    assert [event["kind"] for event in session.compaction_events()] == ["session"]
     assert session.messages[2:] == tail, "保留完整工具调用和回复"
     # 归档不丢信息：history 能展开回原文
     roles = [m["role"] for m in session.history]

@@ -367,7 +367,7 @@ impl Tool for Read {
                     "图片过大（{size} 字节 > {max} 上限），无法内联发送给模型；请先压缩/裁剪该图片再读取"
                 ));
             }
-            // 头区只放元数据（`docs/header-protocol.md` §3：`image` / `mime` / `size` / `dim`），
+            // 头区只放图片路径、格式、大小和尺寸。
             // 正文留一句人话：内联超限、上传失败时**图根本不在请求里**，
             // 模型只能靠这句话知道“有一张图被读过，但这次看不到”。
             let mut headers = Header::new();

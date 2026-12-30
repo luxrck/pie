@@ -569,7 +569,7 @@ while True:
         let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         let text = out.to_text();
         assert!(text.starts_with("header! {"), "{out:?}");
-        let (headers, _) = crate::header::split_header_body(&text);
+        let (headers, _) = crate::tools::header::split_header_body(&text);
         assert!(
             !headers.iter().any(|(k, _)| k == "exec"),
             "解释器状态不再进头区：{out:?}"
@@ -627,7 +627,7 @@ while True:
             json!({"type":"message/user","content":"第一问"}),
             json!({"type":"message/assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"code\": \"df = 42\"}"}}]}),
             json!({"type":"message/tool","name":"exec","call_id":"c1","content":"42"}),
-            json!({"type":"compaction/turn","range":["e2","e3"],"text":"42","folded":2,"path":"missing"}),
+            json!({"type":"compaction/summary","range":["e1","e3"],"text":"42","folded":3,"path":"missing"}),
             json!({"type":"message/user","content":"第二\u{2028}问"}),
             json!({"type":"message/tool","name":"bash","call_id":"c2","content":"<head>","spill":"/tmp/全文.txt"}),
             json!({"type":"message/assistant","content":"error"}),
@@ -658,7 +658,7 @@ while True:
             &ctx,
             &py,
             "print([(e['role'], e['turn']) for e in history()])\n\
-             print(len(history(expand=False)), len(history(turn=0)))\n\
+             print(len(history(expand=False)), len(history(turn=0)), history(expand=False)[0]['compaction']['kind'])\n\
              print(history()[1]['tool_calls'][0]['function']['arguments'])\n\
              print(history()[4]['full_output_path'])\n",
         )
@@ -671,8 +671,8 @@ while True:
             "{out:?}"
         );
         assert!(
-            out.to_text().contains("4 3"),
-            "expand=False 是压缩态（4 条）、turn=0 只那一轮（3 条）：{out:?}"
+            out.to_text().contains("3 3 summary"),
+            "expand=False 是压缩态（3 条）、turn=0 只那一轮（3 条）：{out:?}"
         );
         assert!(
             out.to_text().contains(r#"{"code": "df = 42"}"#),

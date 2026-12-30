@@ -119,7 +119,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 [Topic::ALL](../crates/core/src/event.rs) 与 Python 的 `pie.event_names()` 列出完整词表。Server 用
 `Topic::public()` 生成可订阅清单，排除扩展私有的 `input/submitted`。RPC 的 `tool/requested` 保留
 原始请求。前端收到的 `step/started` 只有步骤信息。Server 负责路由、租约、忙碌检查、合并增量及用户回执。
-模型、思考档位、压缩和清空复用同一套操作解析与执行。RPC 的查询、会话管理和反向请求详见 [RPC](rpc.md)。
+模型、思考档位、摘要和归档复用同一套操作解析与执行。RPC 的查询、会话管理和反向请求详见 [RPC](rpc.md)。
 
 | 事件域 | 事件 | 触发条件和用途 |
 | --- | --- | --- |
@@ -132,7 +132,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 思考 | `reasoning/started`、`reasoning/delta`、`reasoning/completed` | 关联正在生成的消息和请求尝试，结束时报告耗时。仅向允许接收该内容的订阅者发送正文 |
 | 工具 | `tool/requested`、`tool/started`、`tool/delta`、`tool/completed` | 分开记录原始请求、实际执行、输出和最终结局 |
 | 配置 | `model/changed`、`thinking/changed`、`cwd/changed` | 生效值变化时发，带 `previous`、`current`。思考档位按归一化后的值比较 |
-| 上下文 | `context/compacted`、`context/cleared` | 压缩报告级别、触发原因、折叠条数和可用的水位。归档成功后才报告清空 |
+| 上下文 | `context/compacted`、`context/cleared` | 摘要完成时报告 `kind=summary`、`trigger`、`folded` 和 `tokens_before`。本地归档成功后报告 `count`。工具输出落盘不触发这两个事件 |
 | 历史 | `history/changed` | 已发布的历史发生删除、替换等变化，附版本或原因，客户端重新取历史 |
 | 用量 | `usage/updated` | 模型成功上报后更新，区分本次请求用量、会话调用次数和累计用量 |
 | 请求重试 | `retry/scheduled`、`retry/started`、`retry/completed` | 分别表示安排退避、发起下一次尝试和结束重试。取消时也结束进度 |

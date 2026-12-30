@@ -1,15 +1,14 @@
 //! Topic 是扩展、本地前端和 RPC 共用的事件词表。
 //! 每个事件只派发一次，扩展按注册顺序处理后，将公开字段作为 Fact 交给消费者。
-//! ChunkEvent 是模型传输增量，CompactEvent 负责压缩记账。
+//! ChunkEvent 是模型传输增量。
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use crate::Ctx;
 use crate::llm::Message;
 use crate::sync::{ReadExt, WriteExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 // ---------------------------------------------------------------- 传输增量（模型层内）
 
@@ -28,124 +27,6 @@ pub enum ChunkEvent {
         name: String,
         arguments: String,
     },
-}
-
-// ---------------------------------------------------------------- 压缩（记账，随会话落盘）
-
-/// 上下文的一次压缩。Session 回放日志时从相应的工具或压缩条目恢复。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum CompactEvent {
-    /// 工具级（level 1）：工具输出落盘。`tool` 是触发落盘的工具名。
-    Tool {
-        #[serde(default)]
-        tool: String,
-        #[serde(alias = "raw_path")]
-        path: PathBuf,
-    },
-    /// 语义摘要（level 2）：已完成的轮次压成摘要。
-    #[serde(alias = "turn")]
-    Summary {
-        #[serde(alias = "raw_path")]
-        path: PathBuf,
-        /// 折叠了原先多少条消息（`None` = 旧会话没记）。与 `Message.compaction` 的 `folded`
-        /// 同口径：回滚 / 重压时拿它跟落盘件里的条数核对。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-        /// 压之前的水位（`prompt_tokens`）。对齐 pi 的 `tokensBefore`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-    },
-    /// 会话级（level 3）：整段历史落盘成窗口块。
-    Session {
-        #[serde(alias = "raw_path")]
-        path: PathBuf,
-        /// 同 `CompactEvent::Summary` 的 `folded`（窗口块里归档了几条）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-        /// 同 `CompactEvent::Summary` 的 `tokens_before`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-    },
-}
-
-impl CompactEvent {
-    /// 工具级事件（level 1）。
-    pub fn tool(tool: &str, path: &Path) -> Self {
-        Self::Tool {
-            tool: tool.to_string(),
-            path: path.to_path_buf(),
-        }
-    }
-
-    /// 语义摘要事件（level 2）；`folded` = 这次折掉的原文消息条数。
-    pub fn summary(path: &Path, folded: usize) -> Self {
-        Self::summary_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn summary_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
-        Self::Summary {
-            path: path.to_path_buf(),
-            folded: Some(folded),
-            tokens_before,
-        }
-    }
-
-    /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
-    pub fn tokens_before(&self) -> Option<usize> {
-        match self {
-            Self::Summary { tokens_before, .. } | Self::Session { tokens_before, .. } => {
-                *tokens_before
-            }
-            Self::Tool { .. } => None,
-        }
-    }
-
-    /// 会话级事件（level 3）。
-    pub fn session(path: &Path, folded: usize) -> Self {
-        Self::session_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"。
-    pub fn session_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
-        Self::Session {
-            path: path.to_path_buf(),
-            folded: Some(folded),
-            tokens_before,
-        }
-    }
-
-    /// 这次压缩折掉了多少条原始消息（`None` = 旧会话没记）。
-    pub fn folded(&self) -> Option<usize> {
-        match self {
-            Self::Tool { .. } => None,
-            Self::Summary { folded, .. } | Self::Session { folded, .. } => *folded,
-        }
-    }
-
-    /// 压缩级别（1 工具级 / 2 语义摘要 / 3 会话级，与 `Message.compaction` 的变体同口径）。
-    pub fn level(&self) -> u8 {
-        match self {
-            Self::Tool { .. } => 1,
-            Self::Summary { .. } => 2,
-            Self::Session { .. } => 3,
-        }
-    }
-
-    /// 落盘原文的路径。
-    pub fn raw_path(&self) -> &Path {
-        match self {
-            Self::Tool { path, .. } | Self::Summary { path, .. } | Self::Session { path, .. } => {
-                path
-            }
-        }
-    }
-
-    /// 落盘件的 hash 段（文件名里的内容寻址 hash，现算）。
-    pub fn hash(&self) -> String {
-        crate::config::hash_of(self.raw_path())
-    }
 }
 
 /// 同步派发。执行回调之前先释放监听器锁，订阅者可在回调中退订。

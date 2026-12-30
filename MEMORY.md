@@ -211,9 +211,9 @@
   不拼记忆/AGENTS/运行时状态）；覆盖落 `system` 条目，`-r`/`/clear`/压实都认。
   `Pie::system_prompt()` 是**只读**的（看模型到底看到什么），别加 setter / `append` 那一套。
 - 消息上的**本地字段**只进会话文件、不进 API（`to_api` 不挑它们）：`usage`（这条回复自己那次调用）/
-  `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `compaction`。
+  `model` / `effort` / `thought_ms` / `source` / `sections` / `hidden` / `synthetic` / `spill` / `compaction`。
   新加字段一律照这个来，别混进请求体。
-- 落盘判据：**不可再生才落盘**。`Compaction::tool(path)` 只在真落盘时设（乱设 → 工具级压缩永远压不动）。
+- 落盘判据：**不可再生才落盘**。工具输出真正落盘时设置 `Message.spill`，独立于摘要和归档记录。
 - **超时 = 公开参数 `timeout_seconds`**（2026-12-04）：四个执行器（bash / exec / bin / wasm）都有，
   `tools::effective_timeout(param, manifest)` 一处解析 —— 参数（模型给的 / `[tools.defaults.<name>] timeout_seconds`
   注入的默认值）> 工具自报的 manifest `timeout_seconds` > 120s；`0` / 负数 = 不限时。动态工具的
@@ -231,8 +231,7 @@
   `Session::fold` 以本地日志 ID 记录替换区间，保留父会话前缀。
 - **压缩后水位作废**（2026-12-05 修）：水位 = 服务端上报的 `prompt_tokens`，压缩只是“换表示”
   → 那个数**不会变小**。所以任何一次真压了东西的压缩（手动 `/compact` / 自动 / 超限强压）
-  与 `/clear` 都把 `Context.watermark_stale` 置位，之后**先等一次新上报再判水位**（`-r` 时
-  扫日志：压缩条目晚于最后一次上报也置位）。不置位的话“刚 `/compact` 完，下一句又压一次”。
+  与 `/clear` 都让 `Session::context_tokens()` 返回 `None`，之后**先等一次新上报再判水位**。`-r` 时按日志顺序恢复有效性。
 - 自动摘要默认关闭。显式启用 `[compaction]` 时用 `auto = false` 可只配置保留轮次。手动命令始终可用。
 - TUI 期间写 stderr = 砸屏 → 一行文本一律 `notice::warn`（走 `tracing`，TUI 装一个只接
   `pie::notice` 的 layer 进消息流）；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
