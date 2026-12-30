@@ -1325,8 +1325,9 @@ impl Pie {
     }
 
     fn flush_state(&mut self) {
-        self.session
-            .flush_state(self.state.snapshot(self.registry.owners()));
+        for (owner, data) in self.state.take_changes(self.registry.owners()) {
+            self.session.record(EntryData::State { owner, data });
+        }
     }
 
     /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
@@ -1613,14 +1614,13 @@ impl Pie {
     /// 为什么要那个标记：这些子会话的 `pid` 是**宿主进程**的 pid —— `/cancel` 若照旧
     /// `killpg(pid)` 会把整个宿主打死。`signal()` 认到 `inline` 就拒绝，并指路“去停它的父”。
     ///
-    /// 租约存在 `self.session.lease` 里：`Session` 活着 = 这个子 agent 活着（drop 即释放）。
+    /// 子会话持有租约，随会话释放。
     pub fn announce_inline(&mut self) -> bool {
-        let lease = self.register(true);
-        let ok = lease.is_some();
-        if let Some(file) = lease {
-            self.session.lease = Some(file);
-        }
-        ok
+        let Some(file) = self.register(true) else {
+            return false;
+        };
+        self.session.hold_lease(file);
+        true
     }
 
     fn register(&mut self, inline: bool) -> Option<std::fs::File> {
@@ -1642,7 +1642,8 @@ impl Pie {
     }
 
     pub fn announce_child(&mut self, lease: std::fs::File) -> Result<(), String> {
-        self.session.lease = Some(self.publish_runtime(lease, true)?);
+        let lease = self.publish_runtime(lease, true)?;
+        self.session.hold_lease(lease);
         Ok(())
     }
 

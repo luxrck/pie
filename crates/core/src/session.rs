@@ -2,7 +2,7 @@
 //! [`Session::context`] 提供当前上下文的只读视图，[`Session::history`] 展开压缩前的历史。
 //!
 //! 一次性模式走 `Pie::staging()`：目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
-//! 只是默认不每事件落盘（`autosave = false`），且没有 `save()` 提升就活不过本进程。
+//! 记录在首次 `save()` 时一起写入，未保存的目录随会话释放。
 //!
 //! **持久化契约**：一个会话 = **一个目录** `~/.pie/sessions/chat-<YYYYMMDD-HHMMSS>_<微秒>/`
 //!
@@ -25,11 +25,9 @@ use crate::context::{self, Context};
 use crate::entry::{self, Entry, EntryData};
 use crate::llm::{Content, Message, Usage};
 use crate::state::State;
-use crate::sync::LockExt;
 use crate::tools;
 pub use crate::turn::{FollowUp, InputFile, PendingInput};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 /// 暂存会话的目录名（`<sessions>/.staging/<id>/`）：`sessions -l` / `-r` 不扫它，
@@ -45,17 +43,15 @@ pub(crate) fn deletion_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-/// 落盘状态：能不能丢 / 要不要自动写 / 写到第几条。
+/// 会话文件的写入进度和运行租约。
 #[derive(Debug)]
 struct Persist {
-    /// 已经**提升**了吗（`false` = 还在 `.staging/` 里，活不过本进程）。
-    ///
-    /// 为什么不是 `path: Option<PathBuf>`：`path` 还当会话名/回显用（要一直有值）；
-    /// 而“要不要活过进程”是另一件事 —— 只影响 `save()`（提升）与 `Drop`（删目录）。
+    /// 普通会话自动追加消息。暂存会话在首次保存时转为普通会话，未保存就释放时删除目录。
     durable: bool,
-    /// 每来一条消息就追加进 `session.jsonl`？（普通会话 `true`；**暂存会话 `false`** ——
-    /// 它攒着，直到 `save()` 提升时一次写清。写盘就只在 [`Session::flush_append`] 一处判。）
-    autosave: bool,
+    #[cfg(test)]
+    deferred: bool,
+    lease: Option<std::fs::File>,
+    pending: Vec<Entry>,
     /// 已确认的文件边界。写入失败时保留原游标和待写记录。
     cursor: Option<entry::Cursor>,
     /// 导入的日志可能跳号，末尾记录也可能使用自定义 ID。
@@ -69,16 +65,10 @@ struct Persist {
 pub struct Session {
     pub path: PathBuf,
     persist: Persist,
-    pub(crate) lease: Option<std::fs::File>,
     context: Arc<Context>,
-    /// 仅在调用方仍持有历史快照时复用，避免把完整转录永久留在内存里。
-    history_cache: std::sync::Mutex<Option<std::sync::Weak<[Message]>>>,
     pub header: entry::Header,
-    pending: Vec<Entry>,
     /// 只留统计和归档路径，不保留摘要正文或已折叠的消息。
     compactions: Vec<context::Compaction>,
-    /// 每个 owner 最近写入的状态，用于去重。
-    state_written: HashMap<String, Value>,
     /// 最近一次回复或语义摘要附带的模型用量。
     pub usage: Usage,
     /// 摘要或归档后，最近一次请求的用量仍可查看，窗口占用需等待新上报。
@@ -169,20 +159,18 @@ impl Session {
             path,
             persist: Persist {
                 durable,
-                autosave: durable,
+                #[cfg(test)]
+                deferred: false,
+                lease: None,
+                pending: Vec::new(),
                 cursor: None,
                 seq: 0,
                 leaf: None,
                 cwd: header.cwd.clone(),
             },
-            lease: None,
             context: Arc::default(),
-            history_cache: std::sync::Mutex::new(None),
-
             header,
-            pending: Vec::new(),
             compactions: Vec::new(),
-            state_written: HashMap::new(),
             usage: Usage::default(),
             usage_stale: false,
             title: None,
@@ -209,7 +197,7 @@ impl Session {
         self.title = proj.title;
         self.header = header;
         // 丢掉构造新会话时暂存的初始系统消息，恢复后不再持有已提交的 entries。
-        self.pending.clear();
+        self.persist.pending.clear();
         self.replay_state(config, storage, state, &entries)?;
         self.materialize_fork()?;
         let initial_system = entries
@@ -234,7 +222,7 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn defer_writes(&mut self) {
-        self.persist.autosave = false;
+        self.persist.deferred = true;
     }
 
     pub(crate) fn save(&mut self, cwd: String) -> Result<(), String> {
@@ -270,7 +258,6 @@ impl Session {
         }
         self.path = target;
         self.persist.durable = true;
-        self.persist.autosave = true;
         if renamed {
             // 目录换了地方 → 账本 / 视图里记的**旧绝对路径**（压缩原文、窗口块）全部作废：
             // `/clear` 归档的窗口块指向 `.staging/…`（rename 后不存在了）→ 窗口摘要重建不出来，
@@ -278,25 +265,6 @@ impl Session {
             self.rebase_paths(&from);
         }
         Ok(())
-    }
-
-    pub(crate) fn flush_state(&mut self, values: impl IntoIterator<Item = (String, Value)>) {
-        let mut values: std::collections::BTreeMap<_, _> = values.into_iter().collect();
-        // 最后一个键被删除时也需要写入空快照，防止恢复旧值。
-        for owner in self.state_written.keys() {
-            values
-                .entry(owner.clone())
-                .or_insert_with(|| json!({"tools":{}}));
-        }
-        for (owner, data) in values {
-            if self.state_written.get(&owner) != Some(&data) {
-                self.record(EntryData::State {
-                    owner: owner.clone(),
-                    data: data.clone(),
-                });
-                self.state_written.insert(owner, data);
-            }
-        }
     }
 
     /// 供回调使用的只读会话信息，不持有文件锁。
@@ -314,10 +282,6 @@ impl Session {
     }
 
     pub(crate) fn context_mut(&mut self) -> &mut Context {
-        self.history_cache
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
         Arc::make_mut(&mut self.context)
     }
 
@@ -514,7 +478,7 @@ impl Session {
         for c in &mut self.compactions {
             c.path = fix(&c.path);
         }
-        for e in &mut self.pending {
+        for e in &mut self.persist.pending {
             if let EntryData::User {
                 content: Some(Content::Parts(parts)),
                 ..
@@ -575,7 +539,7 @@ impl Session {
         self.observe(&row.data);
         self.persist.seq += 1;
         self.persist.leaf = Some(id.clone());
-        self.pending.push(row);
+        self.persist.pending.push(row);
         // **每有一条消息（用户输入 / 模型回复 / 工具结果）就把它落到 `session.jsonl`。**
         // 以前只在退出 / `/save` 时写：会话进行中文件根本不存在（`-r` 读不到、崩了全丢），
         // 所以才有了「转录快照」那套影子文件。现在文件本身是**活的**。
@@ -604,17 +568,21 @@ impl Session {
             &self.path.join(crate::entry::FILE),
             self.persist.cursor,
             &self.header,
-            &self.pending,
+            &self.persist.pending,
         )?;
         self.persist.cursor = Some(cursor);
-        self.pending.clear();
-        self.pending.shrink_to(8);
+        self.persist.pending.clear();
+        self.persist.pending.shrink_to(8);
         Ok(())
     }
 
     pub(crate) fn flush_append(&mut self) {
-        if self.persist.autosave
-            && !self.pending.is_empty()
+        #[cfg(test)]
+        if self.persist.deferred {
+            return;
+        }
+        if self.persist.durable
+            && !self.persist.pending.is_empty()
             && let Err(e) = self.commit_entries()
         {
             crate::notice::warn(format!("会话落盘失败: {e}"));
@@ -720,7 +688,7 @@ impl Session {
     pub(crate) fn checkpoint(&self) -> (u64, usize) {
         (
             self.persist.cursor.map_or(0, |c| c.valid),
-            self.pending.len(),
+            self.persist.pending.len(),
         )
     }
 
@@ -728,7 +696,7 @@ impl Session {
     pub(crate) fn entries_since(&self, (offset, skip): (u64, usize)) -> Result<Vec<Entry>, String> {
         let end = self.checkpoint().0;
         if offset == end {
-            return Ok(self.pending[skip..].to_vec());
+            return Ok(self.persist.pending[skip..].to_vec());
         }
         let mut entries =
             entry::read_range(&self.path.join(entry::FILE), offset..end, &self.header)?;
@@ -736,31 +704,8 @@ impl Session {
             return Err("会话增量缺少已提交的记录".into());
         }
         entries.drain(..skip);
-        entries.extend_from_slice(&self.pending);
+        entries.extend_from_slice(&self.persist.pending);
         Ok(entries)
-    }
-
-    /// 完整转录。没有压缩时直接展开当前消息，压缩过的会话按需回放日志。
-    pub fn history(&self) -> Vec<Message> {
-        if let Some(shared) = self
-            .history_cache
-            .lock_ok()
-            .as_ref()
-            .and_then(|w| w.upgrade())
-        {
-            return shared.to_vec();
-        }
-        self.expand_history()
-    }
-
-    pub fn history_arc(&self) -> Arc<[Message]> {
-        let mut cache = self.history_cache.lock_ok();
-        if let Some(shared) = cache.as_ref().and_then(|w| w.upgrade()) {
-            return shared;
-        }
-        let expanded: Arc<[Message]> = self.expand_history().into();
-        *cache = Some(Arc::downgrade(&expanded));
-        expanded
     }
 
     /// 从日志还原原始对话。归档用于模型按需读取，不参与摘要重建。
@@ -779,7 +724,8 @@ impl Session {
         Ok(out)
     }
 
-    fn expand_history(&self) -> Vec<Message> {
+    /// 完整转录。没有压缩时直接展开当前消息，压缩过的会话按需回放日志。
+    pub fn history(&self) -> Vec<Message> {
         if !self.compactions.is_empty()
             && let Ok(mut history) = self
                 .entries_since((0, 0))
@@ -928,7 +874,7 @@ impl Session {
                     if data.get("tools").is_some_and(Value::is_object)
                         || data.get("hooks").is_some() =>
                 {
-                    tools.insert(owner.clone(), data.clone());
+                    tools.insert(owner, data);
                 }
                 _ => {}
             }
@@ -937,8 +883,7 @@ impl Session {
             self.context_mut().replace_system(prompt.message());
         }
         for (owner, data) in tools {
-            state.restore(&owner, &data);
-            self.state_written.insert(owner, data);
+            state.restore(owner, data);
         }
         Ok(())
     }
@@ -951,6 +896,10 @@ impl Session {
         } else {
             self.usage.prompt_tokens
         }
+    }
+
+    pub(crate) fn hold_lease(&mut self, file: std::fs::File) {
+        self.persist.lease = Some(file);
     }
 
     // SDK 子会话必须在注册路由、写 brief 或追加消息之前取得租约。
@@ -998,13 +947,13 @@ impl Session {
             .open(deletion_marker(dir))
             .map_err(|e| format!("无法保护待删除会话：{e}"))?;
         if let Some(session) = live.as_deref_mut() {
-            session.lease = None;
+            session.persist.lease = None;
         }
         let result = delete();
         if let Err(error) = &result
             && let Some(session) = live
         {
-            session.lease =
+            session.persist.lease =
                 Some(Self::lock_running(dir).map_err(|e| format!("{error}；无法恢复会话锁：{e}"))?);
         }
         result

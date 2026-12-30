@@ -98,7 +98,7 @@ impl View {
         let reasoning = self.reasoning;
         self.messages = s
             .session
-            .history_arc()
+            .history()
             .iter()
             .filter_map(visible_message)
             .map(|mut m| {

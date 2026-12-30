@@ -2072,17 +2072,14 @@ fn history_falls_back_when_raw_is_gone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `history_arc` 是**失效缓存**：命中时**不读盘**（把落盘件删了照样给同一份展开结果），
-/// 一旦有新写入（entries 变了）就重算。
 #[test]
-fn history_arc_caches_and_invalidates() {
+fn history_reads_spills_on_demand() {
     let _g = env_lock();
-    let dir = pie_dir_tmp("history-cache");
+    let dir = pie_dir_tmp("history-spill");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
     let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
-    // 一条工具输出指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
     let spill = raw("line1\nline2\n", "tool");
     let mut tool = Message::tool_result(
         "call_1",
@@ -2092,27 +2089,13 @@ fn history_arc_caches_and_invalidates() {
     tool.spill = Some(spill.clone());
     s.push_message(tool);
 
-    let first = s.session.history_arc();
+    let first = s.session.history();
+    std::fs::remove_file(&spill).unwrap();
+    let rebuilt = s.session.history();
     assert!(
         first
             .iter()
-            .any(|m| m.content_text().ends_with("line1\nline2\n")),
-        "展开成落盘全文：{first:?}"
-    );
-    // 删掉落盘件：命中缓存的话不再读盘，结果与刚才一模一样
-    std::fs::remove_file(&spill).unwrap();
-    let cached = s.session.history_arc();
-    assert!(
-        std::sync::Arc::ptr_eq(&first, &cached),
-        "命中缓存：应当拿到同一个 Arc（没重算、没读盘）"
-    );
-
-    // 再写一条（entries 变了）→ 锚点失效 → 重算，这次发现落盘件没了 → 退回压缩形式
-    s.push_message(Message::user("再来一句"));
-    let rebuilt = s.session.history_arc();
-    assert!(
-        !std::sync::Arc::ptr_eq(&cached, &rebuilt),
-        "有新 entry：缓存必须失效"
+            .any(|m| m.content_text().ends_with("line1\nline2\n"))
     );
     assert!(
         rebuilt
@@ -2698,6 +2681,15 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
         after.matches("\"owner\":\"tagbot\"").count(),
         1,
         "没变就不重写：{after}"
+    );
+    assert_eq!(after, text);
+    back.state.remove("gh_issue");
+    back.save().unwrap();
+    let reopened = Pie::load(&s.session.path, &config, &store, llm(), registry()).unwrap();
+    assert_eq!(reopened.state.get("gh_issue"), None);
+    assert_eq!(
+        reopened.state.get("extension/gh"),
+        Some(json!({"cursor":"e42"}))
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3552,7 +3544,7 @@ fn dropping_an_error_turn_records_a_drop_entry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 暂时会话：**消息只进内存**（`autosave = false`）：`save()` 提升时才一次写清。
+/// 暂时会话：**消息只进内存**：`save()` 提升时才一次写清。
 #[test]
 fn a_staging_session_keeps_messages_in_memory_until_saved() {
     let mut s = session();
@@ -5282,6 +5274,7 @@ mod audit_replay {
         fs::rename(&path, &backup).unwrap();
         fs::create_dir(&path).unwrap();
         agent.push_user("retry");
+        agent.state.set("counter", json!(7));
         assert!(agent.save().is_err());
         let failed = agent.session.checkpoint();
         assert_eq!(failed.0, start.0);
@@ -5316,6 +5309,14 @@ mod audit_replay {
         let back = c.open(&agent.session.path);
         assert_eq!(back.session.checkpoint().1, 0);
         assert_eq!(hist(&back), ["first", "answer", "retry"]);
+        assert_eq!(back.state.get("counter"), Some(json!(7)));
+        assert_eq!(
+            delta
+                .iter()
+                .filter(|e| matches!(&e.data, EntryData::State { owner, .. } if owner == "counter"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -5342,10 +5343,6 @@ mod audit_replay {
             .filter_map(|e| e.message().map(|m| m.content_text()))
             .collect();
         assert_eq!(values, ["after", "partial"]);
-        let history = agent.session.history_arc();
-        let weak = Arc::downgrade(&history);
-        drop(history);
-        assert!(weak.upgrade().is_none());
         assert_eq!(hist(&agent), ["before", "saved", "after", "partial"]);
         agent.save().unwrap();
         assert_eq!(agent.session.checkpoint().1, 0);

@@ -416,10 +416,8 @@ impl App {
         // ⚠ 存 `Arc` 而不是靠会话锁：**回合进行中也要能看**（监控恰恰那时最有用）。
         let task_state = agent.state.clone();
         let task_children = pie_core::tools::task::ledger_root(&agent.session.path);
-        // resume 的历史：把已有对话回放进消息流（新会话只有 system → 什么都不做）。
-        // 走 `full_history()`，压缩过的回合也是「当初界面上看到的样子」而不是摘要 + 指针。
-        // 走 `history_arc()`：缓存命中时不读盘、不克隆整卷消息（`&history` 照样当切片用）。
-        let history = agent.session.history_arc();
+        // 恢复会话时回放完整对话，包括已压缩的轮次。
+        let history = agent.session.history();
         let cells = Cell::from_messages(&history);
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。

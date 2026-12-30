@@ -296,7 +296,7 @@ impl Connection {
                     } else {
                         &stored.insert(self.load_stored(sid)?).0
                     };
-                    history = source.session.history_arc();
+                    history = source.session.history();
                     // The UI indexes session/history, which skips system and hidden messages.
                     // Resolve the cut before allocating a directory or emitting fork events.
                     let end = if let Some(value) = p.get("after_message") {

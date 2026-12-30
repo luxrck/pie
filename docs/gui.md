@@ -311,7 +311,7 @@ pub fn answer(id: AskId, ans: Answer);
 | `Pie::cancel_handle()` 获取取消信号 | `crates/core/src/pie.rs` |
 | `Pie::bus_handle()` 获取事件总线 | `crates/core/src/pie.rs` |
 | `Pie::turn(..)` 以独占借用运行一轮 | `crates/core/src/pie.rs` |
-| `Session::context()` 和 `Session::history_arc()` 读取模型上下文和完整历史 | `crates/core/src/session.rs` |
+| `Session::context()` 和 `Session::history()` 读取模型上下文和完整历史 | `crates/core/src/session.rs` |
 | `Pie` / `Chat`（进程内 SDK） | `crates/core/src/pie.rs` |
 
 ---

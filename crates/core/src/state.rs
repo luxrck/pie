@@ -3,17 +3,24 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::sync::LockExt;
 
 /// 每个 Pie 一份。JSON 键持久化，类型化对象只活在进程内。
 #[derive(Default)]
 pub struct State {
-    data: Mutex<BTreeMap<String, Value>>,
+    data: Mutex<Data>,
     slots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+#[derive(Default)]
+struct Data {
+    values: BTreeMap<String, Value>,
+    // 只保留本批被改动的键的原值，改回去时无需写日志。
+    before: BTreeMap<String, Option<Value>>,
+    // 没有加载原插件时也要沿用日志中的工具归属。
+    owners: HashMap<String, String>,
 }
 
 impl State {
@@ -54,33 +61,81 @@ impl State {
     }
 
     pub fn set(&self, key: &str, value: Value) {
-        self.data.lock_ok().insert(key.into(), value);
-    }
-    pub fn get(&self, key: &str) -> Option<Value> {
-        self.data.lock_ok().get(key).cloned()
-    }
-    pub fn remove(&self, key: &str) -> Option<Value> {
-        self.data.lock_ok().remove(key)
+        let mut data = self.data.lock_ok();
+        if data.values.get(key) != Some(&value) {
+            let old = data.values.insert(key.into(), value);
+            data.before.entry(key.into()).or_insert(old);
+        }
     }
 
-    /// 工具名与扩展名允许重名。保留原有 session/state 文件分组。
-    pub(crate) fn restore(&self, owner: &str, data: &Value) {
-        let mut values = self.data.lock_ok();
-        if let Some(tools) = data.get("tools").and_then(Value::as_object) {
-            values.extend(tools.iter().map(|(key, v)| (key.clone(), v.clone())));
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.data.lock_ok().values.get(key).cloned()
+    }
+
+    pub fn remove(&self, key: &str) -> Option<Value> {
+        let mut data = self.data.lock_ok();
+        let old = data.values.remove(key)?;
+        data.before
+            .entry(key.into())
+            .or_insert_with(|| Some(old.clone()));
+        Some(old)
+    }
+
+    pub(crate) fn restore(&self, owner: &str, snapshot: &Value) {
+        let mut data = self.data.lock_ok();
+        if let Some(tools) = snapshot.get("tools").and_then(Value::as_object) {
+            for (key, value) in tools {
+                if key != owner {
+                    data.owners.insert(key.clone(), owner.into());
+                }
+                data.values.insert(key.clone(), value.clone());
+            }
         }
-        if let Some(value) = data.get("hooks") {
-            values.insert(format!("extension/{owner}"), value.clone());
+        if let Some(value) = snapshot.get("hooks") {
+            data.values
+                .insert(format!("extension/{owner}"), value.clone());
         }
     }
-    pub(crate) fn snapshot(&self, owners: &HashMap<String, String>) -> BTreeMap<String, Value> {
+
+    /// 每个发生变化的插件写一份完整快照。最后一个键删除后仍要提交空快照。
+    pub(crate) fn take_changes(&self, owners: &HashMap<String, String>) -> BTreeMap<String, Value> {
+        let mut data = self.data.lock_ok();
         let mut out = BTreeMap::<String, Value>::new();
-        for (key, v) in self.data.lock_ok().iter() {
+        for (key, old) in std::mem::take(&mut data.before) {
+            if data.values.get(&key) == old.as_ref() {
+                continue;
+            }
             if let Some(owner) = key.strip_prefix("extension/") {
-                out.entry(owner.into()).or_default()["hooks"] = v.clone();
-            } else {
-                let owner = owners.get(key).unwrap_or(key);
-                out.entry(owner.clone()).or_default()["tools"][key] = v.clone();
+                out.entry(owner.to_owned()).or_default();
+                continue;
+            }
+            let previous = data.owners.remove(&key).unwrap_or_else(|| key.clone());
+            if old.is_some() {
+                out.entry(previous.clone()).or_default();
+            }
+            if data.values.contains_key(&key) {
+                let owner = owners.get(&key).cloned().unwrap_or(previous);
+                if owner != key {
+                    data.owners.insert(key, owner.clone());
+                }
+                out.entry(owner).or_default();
+            }
+        }
+        if out.is_empty() {
+            return out;
+        }
+        for (key, value) in &data.values {
+            if let Some(owner) = key.strip_prefix("extension/") {
+                if let Some(snapshot) = out.get_mut(owner) {
+                    snapshot["hooks"] = value.clone();
+                }
+            } else if let Some(snapshot) = out.get_mut(data.owners.get(key).unwrap_or(key)) {
+                snapshot["tools"][key] = value.clone();
+            }
+        }
+        for snapshot in out.values_mut() {
+            if snapshot.is_null() {
+                *snapshot = json!({"tools":{}});
             }
         }
         out
@@ -104,12 +159,22 @@ mod tests {
         state.set("extension/x", json!(2));
         state.set("y", json!(3));
         let owners = HashMap::from([("y".into(), "x".into())]);
-        let data = state.snapshot(&owners);
+        let data = state.take_changes(&owners);
         assert_eq!(data.len(), 1);
         assert_eq!(data["x"], json!({"tools":{"x":1,"y":3},"hooks":2}));
+        state.set("y", json!(5));
+        let moved = state.take_changes(&HashMap::from([("y".into(), "z".into())]));
+        assert_eq!(moved["x"], json!({"tools":{"x":1},"hooks":2}));
+        assert_eq!(moved["z"], json!({"tools":{"y":5}}));
         let restored = State::default();
         restored.restore("x", &data["x"]);
-        assert_eq!(restored.snapshot(&owners), data);
+        assert!(restored.take_changes(&owners).is_empty());
+        restored.set("y", json!(4));
+        restored.set("y", json!(3));
+        assert!(restored.take_changes(&owners).is_empty());
+        restored.remove("y");
+        let changes = restored.take_changes(&HashMap::new());
+        assert_eq!(changes["x"], json!({"tools":{"x":1},"hooks":2}));
         assert_eq!(restored.get("x"), Some(json!(1)));
         assert_eq!(restored.get("extension/x"), Some(json!(2)));
     }

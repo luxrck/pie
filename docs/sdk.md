@@ -38,7 +38,7 @@ pie.save()?;
 - `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config()` 读取，候选列表用 `pie.models().await?` 和 `pie.reasoning_efforts()`。请求级选项优先于默认值。
-- `pie.session.context().clone()` 保留只读快照。用 `pie.session.history_arc()` 读完整转录，用 `pie.session.usage` 读取最近一次请求的用量。
+- `pie.session.context().clone()` 保留只读快照。用 `pie.session.history()` 读完整转录，用 `pie.session.usage` 读取最近一次请求的用量。
 
 ### 指定数据目录
 
