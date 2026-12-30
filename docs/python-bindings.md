@@ -2,6 +2,15 @@
 
 桌面接口 `from pie import cu` 已集成在同一个扩展中。窗口采集、控件树和输入示例见 [Pie CU](cu.md)。
 
+## 当前调用约定
+
+- `pie.Pie` 独占一条会话。`p.model(...)`、`p.reasoning_effort(...)`、`p.tools(...)` 原地修改并返回自身。试用不同的配置请先调用 `p.ephemeral()`，需要独立的持久子会话用 `p.fork(...)`。
+- `p.at(path)` 和 `p.load(path)` 沿用显式配置，`p.open(path)` 按工作区发现配置。高层 `p.on(...)` 需要先打开会话或已有对话内容，订阅对象可调用 `close()`。
+- `await p.chat("开始").then(policy).max_turns(4)` 运行期间独占写入。异步策略可以调用 `p.llm`、`p.json`、`p.choose`、`p.judge`。这些请求使用独立的临时实例，计入执行树用量。同一会话的嵌套写入会立即报忙。
+- 低层 `pie.Session.turn` 和 `await pie.Session.aturn` 从 Rust 的 `TurnOutput` 提取正文，仍返回字符串。取消、步数上限与错误请查看 `turn/completed`。
+
+下文保留历次设计记录，当前接口以[类型存根](../bindings/python/python/pie/_pie_rs.pyi)为准。
+
 > **进度**：M0–M3 + M5 ✅（`import pie` 可用：`Config`/`LlmClient`/`ToolRegistry`/`Session`/`Cancel`
 > /`run()`/`list_sessions()` + 事件回调 + 异常层级 + 类型存根 + `@pie.tool`）。**M4 部分 ✅（2026-10-27）**：
 > abi3 已开（`pyo3/abi3-py39` → 一条 `cp39-abi3` wheel 覆盖 3.9+，实测 3.12 / 3.14 同一份文件均通过 39 例
@@ -53,7 +62,7 @@
 |---|---|---|
 | 1 | **纯 bin crate**：没有 `src/lib.rs`，`Cargo.toml` 只有 `[[bin]]`，`mod config;` 等全是私有 | 外部 crate 拿不到任何 API → 第一步必须提出库 |
 | 2 | `mod tui;` 与核心模块**在同一个 crate**，TUI 依赖（ratatui/crossterm/arboard…）是必选依赖 | 绑定会连带编译 TUI（慢、平台依赖）→ 需要 feature gate 或拆 crate |
-| 3 | **async-first**：`Agent::turn` / `LlmClient::complete` 都是 `async fn`，需要 tokio runtime | Python 侧要处理 runtime 与 GIL 的关系（见 §5.2） |
+| 3 | **async-first**：`Pie::turn` / `LlmClient::complete` 都是 `async fn`，需要 tokio runtime | Python 侧要处理 runtime 与 GIL 的关系（见 §5.2） |
 | 4 | 工具是**静态泛型**：`with_tool::<T>(name)` 单态化成函数指针 `fn(Value, ToolCtx) -> BoxFuture`，`Entry.name` 还是 `&'static str` | 运行期从 Python 注册工具没有通道 → 需要给 `Entry` 加一个动态变体（见 §5.5） |
 
 另外两个既成事实要利用好：
@@ -170,7 +179,7 @@ crates/pie-py     # cdylib：PyO3 绑定
   且 `pie/` 目前**还没进 git**（`git status` 显示 `?? pie/`）——大重构前先提交，否则不可回退。
 
 **建议：先 A，等 API 稳定、真要发 crates.io 时再做 B。** 两者对绑定代码的写法没有区别
-（都是 `pie::Agent` 这种路径），所以先 A 不会白干。
+（都是 `pie::Pie` 这种路径），所以先 A 不会白干。
 
 ---
 
@@ -194,19 +203,7 @@ crates/pie-py     # cdylib：PyO3 绑定
 现成方案是 `pyo3-async-runtimes`（`pyo3-asyncio` 的维护续作；当前 **0.29.0**，与 **pyo3 0.29.2** 配套）：
 `future_into_py(py, async { … })` 把 tokio future 变成 Python 侧可 `await` 的对象。
 
-```rust
-#[pyfunction]
-fn aturn_async(
-    py: Python<'_>,
-    session: PyRef<'_, Session>,
-    input: String,
-) -> PyResult<Bound<'_, PyAny>> {
-    let sess = session.shared();                       // 内部 Arc<Mutex<Session>>
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        sess.lock().await.aturn(&input, &mut |_| {}, &Cancel::new()).await.map_err(to_py_err)
-    })
-}
-```
+[单轮绑定](../bindings/python/src/session.rs) 在异步任务中持有会话写锁，等待 `Pie::turn` 完成后提取 `output.answer`。同步入口在等待期间释放 GIL。
 
 **但 async 入口会新引入三个同步版没有的问题**——这才是把它放 M5 的真正原因：
 
@@ -235,7 +232,7 @@ async with pie.Session.new(cfg, llm, tools) as s:
 ### 5.3 借用与重入：`#[pyclass]` 内用 `Mutex`，锁不上就报错
 
 - `Session`（Rust）的 `aturn` 要 `&mut self`，而回调期间 Python 可能回头调 `s.usage_report()`。
-- 用 `Mutex<Agent>`（**不是 `RefCell`**：`RefCell` 不是 `Sync`，且回调可能来自另一线程）
+- 用 `Mutex<Pie>`（**不是 `RefCell`**：`RefCell` 不是 `Sync`，且回调可能来自另一线程）
   + `try_lock()` 失败 → 抛 `RuntimeError("session 正忙（回合进行中）")`。
 - 文档明写：**回调里不要碰同一个 Session**（其它 Session/纯函数随便用）。
 - free-threading（3.13t+）：`allow_threads` 在 no-GIL 构建下是 no-op，互斥只能靠 `Mutex` —— 上面的设计恰好兼容。
@@ -452,7 +449,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 `stop` / `tool_choice` / `logprobs` / `user_id`；两个 `*_penalty` 已 deprecated、不该发）。这次只补**两个
 最常用的**，且都做成**按次覆盖**（不进 Config、不写回文件——与 `max_steps` / `stream` 同一条口径）：
 
-- 核心：`LlmClient::complete` / `stream` 多两个尾参；`Agent::turn`、绑定的 `turn` /
+- 核心：`LlmClient::complete` / `stream` 多两个尾参；`Pie::turn`、绑定的 `turn` /
   `aturn` / `turn_future` / `run` / `arun` 跟着透传。
 - `reasoning_effort: Option<&str>`：`None` = 用客户端自身的（= 配置值）；`Some` = 覆盖，且与配置值
   **过同一套归一**（空串 / `none` = 关闭思考 → 改发 `thinking: {type: disabled}`）。
@@ -571,7 +568,7 @@ answer = await task
   `"core"` = 内置全量，`"read,ls"` = `--tools` 说明，`Registry` = 整张表。
   `pie.Registry()` 一直是**空表**（无工具），`Registry.builtins(cfg)` 才是全量。
 - `Session.turn(..)` / `aturn(..)` / `turn_future(..)` 的 `input` 也吃一批消息
-  （`[{role, content}, …]`，开头的 `system` 换掉 system prompt —— 与 Rust `aturn_messages` 同一件事）。
+  （`[{role, content}, …]`，开头的 `system` 换掉 system prompt —— 与 Rust `TurnInput::Messages` 相同）。
 - 补上：`Pie.temperature(..)` / `Pie.max_tokens(..)`（按次旋钮）、`Session.retry()`、
   `Session.thinking_levels()`。
 
@@ -586,5 +583,5 @@ answer = await task
 
 | Python | Rust | 说明 |
 | --- | --- | --- |
-| `Session.stop()` | `Agent::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
-| `Session.set_tools(reg)` | `Agent::tools(reg)` | 旧名，保留兼容 |
+| `Session.stop()` | `Pie::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
+| `Session.set_tools(reg)` | `Pie::tools(reg)` | 旧名，保留兼容 |

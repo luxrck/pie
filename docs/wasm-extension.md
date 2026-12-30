@@ -305,9 +305,9 @@ on-key: func(key: key) -> bool;
   是 guest **调**宿主的 → 方向反了；放 `host` 里靠 `event-` 前缀分组又容易读成“能拿到事件对象”。
   现在 guest 侧就是 `current_event::set_data(...)`，命名空间与方向都对。
 
-- **每个会话一份常驻实例**：`Session::attach_wasm_extensions` 扫 `<root>/extensions/`（只看导出
+- **每个会话一份常驻实例**：`Pie::attach_wasm_extensions` 扫 `<root>/extensions/`（只看导出
   `pie:ext/events` 的那几个 —— 导出 `manifest` 的是工具，归 `main` 装注册表），
-  实例化后按 `subscribe()` 报的名字挂上总线；实例和订阅凭据一起存进 `SessionState` 的槽
+  实例化后按 `subscribe()` 报的名字挂上总线；实例和订阅凭据一起存进 `State` 的槽
   （同生共死）。**没有 `session_id` 路由表**：会话级实例自己就带着本会话的 `Ctx`。
 - **订阅名单由 guest 自报（`subscribe()`）**：宿主初始化时问一次，**只挂它报过的名字** ——
   精确路径、`tool/*` 和 `*` 交给 `Topic` 校验并去重。无效路径会产生警告。
@@ -497,7 +497,7 @@ App ： 每帧从自己的缓冲区渲染（pane 折行 + 滚动条 + pageup/alt
 - **传输**：`crates/core/src/ui.rs`（`install` / `send` / `Guard`；没装出口 = 静默丢弃）。
   **为什么不复用 `log`**：`Notice` 只带一个字符串，而 tab 要「一堆带样式的行」，`ask` 还要回执。
 - **App 侧**：扩展推的行变成 `Cell::Plain { text, style }`，进与消息流**同一块**
-  [`Transcript`](tabs.rs)（`cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条）。
+  [`Transcript`](../crates/tui/src/tabs.rs)（`cells` + `Pane` 排版缓存 + 滚动 + 拖选 + 滚动条）。
   所以长行按宽度**折行**、可滚、可拖选复制——不再“截断 + 只看尾部”。
 - **切换**：`/tab`（无参列出）、`/tab <名字>`（按 key 后缀或 label）；**没有 `/tab off`**（退出只走 `Esc`）。
   `Esc` 在 tab 里**先回底、再退出**（2026-12-26）：滚上去时第一下 esc 只回底（提示条上也写
@@ -533,7 +533,7 @@ on-key: func(key: key) -> bool;        // true = 消费掉（输入框收不到�
 **fail-open**：handler 报错 / trap → 按「没消费」处理，且**每个实例只告警一次**
 （坏扩展不能每按一下刷一条）。单次上限 50ms（`EXT_KEY_LIMIT`）——它在输入路径上。
 
-**实现位置**：`App` 从 `SessionState` 的槽里抓一份 `Arc<WasmExtensions>`（**不需要会话锁**，
+**实现位置**：`App` 从 `State` 的槽里抓一份 `Arc<WasmExtensions>`（**不需要会话锁**，
 所以回合跑着时按键照样能进 guest），`on_key` 的第一件事就是问扩展。
 
 ### 6.5 对话框（= 早期口头说的 `ask_user`，✅ 已落地）
@@ -662,7 +662,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 | --- | --- | --- |
 | 1 | ✅ 已做（2026-12）：`ToolCtx → Ctx` 改名（110 处）+ 加 `session` / `actions` 字段（`SessionView` 也在这一步） | `cargo test` 逐字全绿（零行为变化） |
 | 2 | ✅ 已做（2026-12）：`Pie::cancelled()` → `is_cancelled()`（含 Python 绑定） | 全仓一套取消语义 |
-| 3 | Registry 瘦身 —— **3b 已被实际路线吸收**：`pyplugin` / `shplugin` 整个删掉之后，`extensions` / `actions` 两张旁表**已经不存在了**；替代品是「扩展实例按会话持有」（`Session::attach_wasm_extensions` + `SessionState` 槽），不需要 `Provider` trait | ✅ 全绿 |
+| 3 | Registry 瘦身 —— **3b 已被实际路线吸收**：`pyplugin` / `shplugin` 整个删掉之后，`extensions` / `actions` 两张旁表**已经不存在了**；替代品是「扩展实例按会话持有」（`Pie::attach_wasm_extensions` + `State` 槽），不需要 `Provider` trait | ✅ 全绿 |
 | 4 | wasm 执行器 —— **拆三步**：<br>4a ✅ engine 共享 + `Component` 按 mtime 缓存 + epoch 心跳与 deadline + 一次调用一个 `Store`<br>4b-1 ✅ **WASI 挂上** + `bindgen!` + `StoreData` 投影 + 沙箱面（stdout/stderr 丢弃、无 env、无网、cwd 只读预开）<br>4b-2 ✅ `sleep`（sync、有界、取消提前返回）—— async ABI **故意不用**（§5.1.1）<br>4b-3 ✅ `call-tool`（`Ctx.tools` + `ctx.call.depth` + `MAX_TOOL_DEPTH=4` + 拒自调用） | ✅ 冒烟 3 条全绿；死循环 guest 被 epoch 打死、不卡主进程 |
 | 5 | ✅ WIT v1 的 **tool facet** 跑通（9 个 host import + `run`） | ✅ 冒烟：真 guest 读到会话投射 / 调 `sleep` / 嵌套 `read` / 交回 `state` |
 | 6 | ✅ **v1 的 UI 面全齐**：`events` facet（`on-tool-call` 否决 + `on-key` 含护栏 + 2026-12-13 的 `subscribe()` / `on-event`）+ `notify` / `status` / `progress` / `tab_panel` | ✅ 冒烟：扩展否决 `rm`、`ctrl+t` 被消费；`status`/`progress`/`tab` 到达 sink |

@@ -335,14 +335,14 @@ impl Cell {
 
     /// 历史回放（resume）：把会话消息转成消息流单元格。
     ///
-    /// 输入应当是 `Session::full_history()`——压缩指针已展开；直接给 `messages` 也能跑，只是压缩过的
+    /// 输入应当是 `Session::history()`——压缩指针已展开；直接给 `messages` 也能跑，只是压缩过的
     /// 回合只剩摘要 + 指针。规则与实时渲染对齐：
     ///
     ///   - `system`（system prompt / 窗口摘要）**不显示**；
     ///   - user → `› ` 一行（`synthetic` 的注入消息跳过：那是图片，不是用户输入）；
     ///   - assistant → markdown 正文（空正文不占位），带 `tool_calls` 的再各自起一条工具行；
     ///     带 `thought_ms` 的先补一行 `• Thought for …`（实时视图现算的那行，靠它落盘才能还原）；
-    ///     正文以 `[请求失败]` 开头的（`session::ERROR_TURN_PREFIX`）走 `Cell::Error`（红 `✗`），
+    ///     请求失败的本地记录走 `Cell::Error`（红 `✗`），
     ///     否则回放时失败回合看起来像一次正常回答；
     ///   - tool → 按 `tool_call_id` 合并进**配对的那条**工具行（同一批可能有同名工具，按名字回溯会错配），
     ///     配上工具名、参数摘要与最终状态。
@@ -392,8 +392,10 @@ impl Cell {
                     let text = m.content_text();
                     if !text.trim().is_empty() {
                         // 请求失败的回合（`[请求失败] …`）在实时视图里是红色的 `✗` 行，不是普通正文
-                        if text.starts_with(pie_core::session::ERROR_TURN_PREFIX) {
+                        if pie_core::context::is_error_turn(m) {
                             cells.push(Cell::Error(text.trim().to_string()));
+                        } else if m.status == Some(pie_core::tools::Status::Cancelled) {
+                            cells.push(Cell::Notice("已停止".into()));
                         } else {
                             cells.push(Cell::assistant(text));
                         }

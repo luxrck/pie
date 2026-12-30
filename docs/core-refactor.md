@@ -1,6 +1,6 @@
-# Pie 核心重构计划
+# Pie 核心重构
 
-> 进度基准为 `60b9cf5`。当前工作区编译未通过。下一步先修复 `Chat` 的异步生命周期，再迁移所有 `Pie::turn` 调用方。下文的「已落地」只表示代码已合入，整轮验收见文末。
+本轮从 `60b9cf5` 的编译阻塞处继续，已完成单轮执行、持久化和各调用端的迁移。
 
 ## 目标与边界
 
@@ -18,22 +18,7 @@
 
 本轮保留 `Ctx.session: SessionView`。回调只需要 ID、路径、工作目录、标题和轮次，不应延长文件锁和临时会话目录的生命周期。保留现有 `Config`、`Storage`、系统提示词和 [V4 会话日志](session-state.md) 的语义。
 
-## 进度
-
-| 范围 | 已落地 | 仍需处理或验证 |
-| --- | --- | --- |
-| 执行环境 | `Agent` 合并到 `Pie`，移除 SDK 的 `Inner`、`Slot`、`Leased` 和共享会话的 `Pie::clone` | 确认运行期间仍可取消、提交后续输入、订阅事件，父取消传给子，子取消不影响父和兄弟 |
-| 创建与派生 | `new(config)`、`open(dir, attach)`、`fork`、`ephemeral` 已接入，移除 `from_config`、`ForkPlan`、`build_child` 和 `child_inner` | 核对显式配置与工作区发现的优先级、`attach` 的行为、临时会话晋升和子目录冲突 |
-| 模型与工具 | `model`、`reasoning_effort` 原地修改，`reasoning_efforts` 查询档位，当前值从配置读取 | 检查模型列表缓存和切换后的能力刷新，确保工具切换影响下一步。保留调用方显式传入的请求选项 |
-| 日志与用量 | 删除独立 `Journal`、`UsageTracker`。Session 直接持有 `header`、`entries`、`usage`、`calls` | 核对日志、CLI、RPC、Python 的字段。会话记录最近一次上报和累计成功调用数，跨派生会话的调用统计单独计算 |
-| 上下文 | `Arc<Context>` 写时复制。删除 `CompactionState`，字段并入 Context | 回放工具、轮次、会话三级压缩，检查旧快照不变、完整历史可读、压缩后旧水位失效 |
-| 工具与扩展 | `SessionState` 和 `States` 合并为 `State`，统一 `get/set/remove` 和 `get_or_init`。UI 与待执行 Op 已移出 | 验证同名工具与扩展互不覆盖，删除最后一个键后恢复不会复活旧值，REPL 和读缓存不写入日志 |
-| 单轮执行 | 删除 `turn::Host`，引入快照、步骤回调和 `TurnOutput` | **编译阻塞**。完善异步边界、取消和错误收尾，迁移返回值 |
-| 多轮与接入端 | `Chat` 借用 `&mut Pie`。各宿主已开始迁移到 Pie | 修复 Python 异步回调重入，核对订阅和设置方法的行为，跑全量测试并更新使用文档 |
-
-## 一轮如何执行
-
-当前公开入口和目标返回值如下。内部步骤回调的签名仍可调整。
+## 单轮接口
 
 ```rust
 pub async fn turn(
@@ -54,54 +39,65 @@ pub struct TurnOutput {
 }
 ```
 
-1. `Pie` 解析请求选项，将当前上下文快照和 `TurnInput` 交给 `Turn::run`。输入包括用户消息、排队消息、结构化消息和重试。重试沿用已有提问。
-2. `Turn` 调度 `Input / Steer / Model / Recovery`。Pie 的步骤回调应用变更，返回下一份快照。单个会话仍按顺序写入，外部可继续读取旧快照。
-3. 请求前处理待执行的 Op、收件箱和压缩。扩展可通过 `step/started` 临时追加或替换请求消息。Dive 替换本步输入时，旧截图不能随历史再次发给模型。
-4. 模型回复和工具结果逐步写入 Session。工具可并行执行，结果按原调用顺序提交。整批结束后才接收 `steer`，`queue` 留给下一轮。恢复未完成的工具批次占用循环预算，不增加模型请求步数。
-5. 成功、失败、取消和达到步数上限都要收尾。已开始的步骤先发 `step/completed`，会话写入完成后再发 `turn/completed`。返回的快照应与此时 Session 的上下文一致。
+`status` 区分正常回答、取消和达到预算。请求失败返回 `Err`，相应的 `turn/completed` 事件携带失败状态。TUI 用 `message.status` 区分本地提示和模型正文。即使模型原样引用取消或失败提示，也会正常显示并保留在历史里。
 
-## 接下来的工作顺序
-
-### 1. 恢复编译
-
-- [ ] 修复 [Chat::into_future](../crates/core/src/sdk.rs) 在 `Box::pin(self.run())` 处的 `higher-ranked lifetime error`。检查 `Turn::run` 的 `AsyncFnMut`、`Step<'_>` 和 `Request` 的借用范围，保留宿主所需的 `Send` 能力。
-- [ ] 逐个检查 [CLI](../src/main.rs)、[TUI](../crates/tui/src/app.rs)、[Server](../crates/server/src/manager.rs)、[Dive](../crates/dive/src/main.rs)、[Python](../bindings/python/src/session.rs) 和 [核心测试](../crates/core/src/pie_tests.rs) 的调用。需要文本的地方读取 `output.answer`，判断取消用 `output.status`。当前测试仍对整个 `TurnOutput` 调用 `is_empty()`。
-- [ ] 核对 `ChatOutcome.steps` 和 `TurnOutput.steps` 的含义，单独测试取消、恢复和重试下的步骤数与成功调用数。移除仅在测试中使用的生产代码导入。
-
-### 2. 校正提交和恢复顺序
-
-- [ ] 当前 `Turn::run` 先发完成事件，`Pie::turn` 随后才补取消消息、处理剩余 Op、写状态并替换返回快照。统一收尾顺序，用监听者立即读取会话的测试覆盖这个时间差。
-- [ ] 通过故障测试确认持久会话在工具批次间中断后可以恢复。避免重复执行已完成的工具，保证每个工具结果能对应原调用 ID。
-- [ ] 验证运行中切换模型、切换思考档位、注入、清空和压缩在安全边界生效。验证父会话写入冲突时不会创建空的子目录。
-
-### 3. 完成 Python 与 SDK 迁移
-
-上一次 Python 回归发生在最后一轮 Turn 改动之前，结果为 109 通过、3 失败、2 跳过。重建绑定后优先复现 [这三个用例](../bindings/python/tests/test_bindings.py)。
-
-| 用例 | 需要解决的问题 |
+| 返回字段 | 含义 |
 | --- | --- |
-| `test_system_notes` | 工具切换已改为原地修改。明确 Python 链式调用是否保留派生语义，核对原对象的系统提示词 |
-| `test_pie_subscription_close_unsubscribes` | 确定尚未绑定持久会话时能否订阅，并验证关闭订阅后不再触发回调 |
-| `test_chat_then_accepts_an_async_callback` | `then` 中调用 `p.llm()` 被外层写锁挡住。允许独立模型请求，继续禁止同一会话并发写入 |
+| `context` | 完成收尾后会话持有的同一份只读快照。调用方可以继续持有，后续写入按需复制 |
+| `answer` | 当前轮的回答。预算为零时不会带回上一轮的答案 |
+| `steps` | 已启动的模型步骤数。同一步中的请求重试和恢复工具不额外计数 |
+| `calls` | 本轮成功提交的模型回复数 |
+| `usage` | 本轮最后一次成功请求上报的用量。没有成功请求时取默认值 |
 
-保留 `then` 的循环语义和 `max_turns` 上限。本轮不增加 `repeat`。是否删除 `on_turn` 需先核对事件能否提供等价的轮次增量和阶段索引。保留 Context 中用于回放、压缩和缓存的内部字段，后续有等价方案再精简。
+## 一轮如何执行
 
-### 4. 验收与文档
+1. `Pie::turn` 合并请求选项。调用方显式提供的选项优先。`Turn::run` 调度步骤，通过异步回调取得每一步提交后的 `Arc<Context>`。`Turn` 自身只持有事件总线、取消句柄、后续消息入口和步数上限。
+2. `Input` 接受文本、附件、排队消息、结构化消息或重试。附件失败时不留下空的用户消息。重试沿用已有提问。
+3. `Recovery` 处理历史中未完成的工具调用。整批结果提交后，`Steer` 才把引导消息加入当前轮。排队消息由下一轮领取。
+4. `Model` 使用当前快照发起请求。上一步完成时提交的操作会在请求前生效。扩展可通过 `step/started` 临时追加或替换请求消息。Dive 用这一机制只发送当前画面。工具可并行执行，结果按原调用顺序写入会话。
+5. 已启动的步骤都发出 `step/completed`。`Finish` 处理取消记录、剩余操作、状态和用量，并在开启自动保存时尝试写入日志。随后发出 `turn/completed`。保存失败沿用会话的警告机制。
 
-在仓库根目录执行。Python 部分使用项目虚拟环境，确保测试加载本次重建的绑定。
+### 中断和续跑
+
+打开持久会话只恢复现场，不会主动发请求。用户提问后没有收到回复、工具结果只写了一部分、工具全部完成但模型还没回答，这三种情况都可以继续。
+
+- 显式续跑按调用 ID 排除已有结果，仅补齐缺失的调用。恢复一批工具消耗一次 `max_steps` 预算。若结果已齐，直接请求模型。
+- 新提问将未完成的工具记为取消。这样用户可以放弃旧任务，不会因另一个问题触发旧动作。
+- 工具可能在产生外部副作用之后、写入结果之前中断。此时日志无法证明动作是否完成，手动续跑前应核对现场。
+
+## 接口迁移
+
+- `Pie::new(config)` 使用显式配置。`open` 负责工作区发现，`attach` 将已配置的 Pie 关联到会话。派生使用 `fork` 或 `ephemeral`。同一会话串行写入，取消、后续消息和订阅各有独立句柄。
+- `model`、`reasoning_effort` 和 `tools` 原地修改当前 Pie。当前值从配置读取。切换模型会应用缓存的能力信息。Python 链式调用返回原对象，需要隔离时先调用 `p.ephemeral()`。
+- `Chat` 独占借用 Pie。`then` 保留循环语义，必须指定 `max_turns`。`on_turn` 提供本轮消息增量和阶段索引。Python 的异步 `then` 回调可调用 `llm`、`json`、`choose` 和 `judge`，向同一会话嵌套写入会立即报忙。
+- Session 直接管理日志和用量。`session.context()` 用于模型快照，`session.history()` 用于完整转录。压缩状态在 Context 内。State 的持久数据按所属工具或扩展隔离，解释器和读缓存只留在进程内。
+
+详见 [SDK](sdk.md)、[Python 绑定](python-bindings.md)、[事件](events.md)、[日志](session-state.md) 和 [内部结构](internals.md)。
+
+## 验收
+
+在仓库根目录执行，使用 Python 项目的虚拟环境以便 Dive 测试找到 IPython。
 
 ```sh
+. bindings/python/.venv/bin/activate
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo check --workspace --all-targets --features wasm
 cargo test --workspace
-(
-    cd bindings/python
-    . .venv/bin/activate
-    maturin develop && python -m pytest -q
-)
+cargo test --workspace --all-features
+(cd bindings/python && maturin develop && python -m pytest -q)
+cargo build --features web
+node --test tests/web.cjs
 ```
 
-- [ ] 验证 CLI、TUI、Server 和 Dive 的正常回复、工具调用、中途取消与恢复。确认桌面端仍可通过 RPC 使用后续消息和用量显示。
-- [ ] 对照 [事件](events.md)、[日志](session-state.md)、[SDK](sdk.md)、[Python 绑定](python-bindings.md) 和 [内部结构](internals.md) 更新示例与迁移说明，删除已失效的 `Agent`、共享会话克隆和旧返回值说明。
-- [ ] 记录最终提交、测试结果、跳过项和未覆盖的平台。此前单独通过的核心测试不能替代合并后的整轮回归。
+本轮在 macOS 上完成以下验证。两组 Rust 测试覆盖范围重叠，分别统计。
+
+| 检查 | 结果 |
+| --- | --- |
+| Rust 工作区默认功能 | 920 通过，3 忽略 |
+| Rust 工作区全部功能 | 932 通过，3 忽略 |
+| Python 重建绑定后测试 | 112 通过，2 跳过 |
+| Chromium Web 回归 | 3 通过 |
+| Windows GNU 目标 | 默认成员交叉编译检查通过 |
+
+Rust 忽略了两个文档示例和一项真实窗口测试。Python 跳过了两项需要桌面权限的测试。Web 回归使用模拟服务。未在 Windows 真机上运行，也没有连接真实模型进行桌面操作。

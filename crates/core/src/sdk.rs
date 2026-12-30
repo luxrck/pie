@@ -36,11 +36,9 @@ pub enum Error {
     Args(String),
     /// 这个 `Pie` 的会话正被上一次 `chat(..)` 占着（一个会话同一时刻只能跑一条对话流）。
     ///
-    /// 要并行就 `clone()` 出来各用各的，或者先等上一次结束。
+    /// 并行对话使用 `ephemeral()` 或 `fork(..)`。
     Busy,
-    /// 这个 `Pie` 上**还没有会话**（`batch`/`spawn` 内部拿到的运行时视图就是这样）。
-    ///
-    /// 要继续当前对话用 `&p`（借用），要独立一条用 `fork(Inherit::None)`。
+    /// 该操作需要已绑定或已有内容的会话。
     NoConv,
 }
 
@@ -59,10 +57,7 @@ impl fmt::Display for Error {
                 f,
                 "上一次 chat 还没结束（一条会话同一时刻只能跑一条对话流）"
             ),
-            Self::NoConv => write!(
-                f,
-                "这个 Pie 上没有会话：继续当前对话用 `&p`，独立一条用 `fork(Inherit::None)`"
-            ),
+            Self::NoConv => write!(f, "这个 Pie 上没有会话，请先打开会话或开始对话"),
         }
     }
 }
@@ -530,7 +525,7 @@ pub struct ChatOutcome {
     pub texts: Vec<String>,
     /// 最后一轮的正文（= `texts.last()`；没有轮次时是空串）。
     pub text: String,
-    /// 这条链一共问了几次模型。
+    /// 这条链启动的逻辑模型步骤总数。重试与历史工具恢复不另计。
     pub steps: usize,
 }
 
@@ -576,13 +571,9 @@ impl<'a> Chat<'a> {
         F: Fn(&Pie, Round) -> Fut + Send + 'a,
         Fut: Future<Output = Option<String>> + Send + 'a,
     {
-        let step: Box<dyn Fn(&Pie, Round) -> BoxNext<'a> + Send + 'a> =
-            Box::new(move |pie, round| {
-                let fut = f(pie, round);
-                let boxed: BoxNext<'a> = Box::pin(fut);
-                boxed
-            });
-        self.steps.push(ChatStep::Next(step));
+        self.steps.push(ChatStep::Next(Box::new(move |pie, round| {
+            Box::pin(f(pie, round))
+        })));
         self
     }
 
@@ -624,11 +615,7 @@ impl<'a> Chat<'a> {
     }
 
     /// 真跑（`run()` 与 `.await` 等价）。
-    pub async fn run(self) -> Result<ChatOutcome> {
-        self.run_with().await
-    }
-
-    async fn run_with(mut self) -> Result<ChatOutcome> {
+    pub async fn run(mut self) -> Result<ChatOutcome> {
         if let Some(e) = self.invalid.take() {
             return Err(Error::Args(e));
         }
@@ -644,105 +631,71 @@ impl<'a> Chat<'a> {
                 "chat：第一步必须是 `.chat(..)`（`then` 只能接在已经跑过的回合后面）".to_string(),
             ));
         }
-        // 链尾的 `.tools(..)`（后面没有回合步骤了）→ **当作整条链的工具集**。
-        if matches!(self.steps.last(), Some(ChatStep::Tools(_)))
-            && let Some(ChatStep::Tools(reg)) = self.steps.pop()
-        {
-            self.pie.tools(reg);
-        }
         // 调度纪律：`then` 是循环体 → 必须有硬停机兜底
         if self.steps.iter().any(|s| matches!(s, ChatStep::Next(_))) && self.max_turns.is_none() {
             return Err(Error::Args(
                 "chat: `.then(..)` 是循环体，必须配 `.max_turns(n)`（否则一定跑不完）".to_string(),
             ));
         }
-        // 可变持有：`.tools(..)` 那一步要换掉 `Pie` 的默认（`Inner::turn` 每回合会把它同步进会话）
+        // 链尾的 `.tools(..)`（后面没有回合步骤了）→ **当作整条链的工具集**。
+        if matches!(self.steps.last(), Some(ChatStep::Tools(_)))
+            && let Some(ChatStep::Tools(reg)) = self.steps.pop()
+        {
+            self.pie.tools(reg);
+        }
         let pie = self.pie;
         pie.cancel_handle().reset();
-        if pie.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let mut texts: Vec<String> = Vec::new();
-        let mut last = String::new();
-        // 上一轮**新增**的消息：`then` 的回调要能看到"模型刚才干了什么"（`on_turn` 用的是当轮那份）
-        let mut last_delta: Vec<Message> = Vec::new();
-        let mut steps = 0usize;
-        let max_turns = self.max_turns;
-        let max_steps = self.max_steps.or(pie.defaults.max_steps);
-        let parallel = self.parallel_tools.or(pie.defaults.parallel_tools);
-        let steps_queue = std::mem::take(&mut self.steps);
+        let mut texts = Vec::new();
+        let mut last = Round::default();
+        let mut steps = 0;
 
-        'stages: for step in steps_queue {
-            match step {
-                ChatStep::Tools(reg) => {
-                    // 会话与 `Pie` 两处都换：`Inner::turn` 每回合会把 `Pie` 的默认同步进会话，
-                    // 只改会话的话「从这一步起」的语义活不过一回合
-                    pie.tools(reg);
+        'stages: for mut stage in self.steps {
+            // 固定输入执行一次。策略段按上一轮的结果生成输入，直到返回 None。
+            for stage_index in 0.. {
+                if pie.is_cancelled() {
+                    return Err(Error::Cancelled);
                 }
-                ChatStep::Send(messages) => {
-                    if max_turns.is_some_and(|m| texts.len() >= m) {
-                        break 'stages;
-                    }
-                    let (text, used, delta) = pie.round(messages, max_steps, parallel).await?;
-                    steps += used;
-                    last = text.clone();
-                    texts.push(text);
-                    last_delta = delta.clone();
-                    let round = Round {
-                        index: texts.len() - 1,
-                        stage_index: 0,
-                        answer: last.clone(),
-                        messages: delta,
-                    };
-                    if let Some(f) = self.on_turn.as_mut() {
-                        f(&round);
-                    }
+                if self.max_turns.is_some_and(|limit| texts.len() >= limit) {
+                    break 'stages;
                 }
-                ChatStep::Next(f) => {
-                    let mut stage_index = 0usize;
-                    loop {
+                let messages = match &mut stage {
+                    ChatStep::Tools(registry) => {
+                        pie.tools(registry.clone());
+                        break;
+                    }
+                    ChatStep::Send(messages) => std::mem::take(messages),
+                    ChatStep::Next(f) => {
+                        last.stage_index = stage_index;
+                        let next = f(pie, last.clone()).await;
                         if pie.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        if max_turns.is_some_and(|m| texts.len() >= m) {
-                            break 'stages;
-                        }
-                        let round = Round {
-                            // 与 `on_turn` **同一个口径**：刚跑完那一轮的编号（0 起）。
-                            // 第一个 `then` 调用因此拿到 0（前面那条 `chat` 是第 0 轮）。
-                            index: texts.len().saturating_sub(1),
-                            stage_index,
-                            answer: last.clone(),
-                            messages: last_delta.clone(),
-                        };
-                        let Some(input) = f(pie, round).await else {
-                            break; // 这一段跑完了 → 下一步
-                        };
-                        let (text, used, delta) = pie
-                            .round(vec![Message::user(input)], max_steps, parallel)
-                            .await?;
-                        steps += used;
-                        last = text.clone();
-                        texts.push(text);
-                        last_delta = delta.clone();
-                        let round = Round {
-                            index: texts.len() - 1,
-                            stage_index,
-                            answer: last.clone(),
-                            messages: delta,
-                        };
-                        if let Some(f) = self.on_turn.as_mut() {
-                            f(&round);
-                        }
-                        stage_index += 1;
+                        let Some(input) = next else { break };
+                        vec![Message::user(input)]
                     }
+                };
+                let (answer, used, messages) = pie
+                    .round(messages, self.max_steps, self.parallel_tools)
+                    .await?;
+                steps += used;
+                last = Round {
+                    index: texts.len(),
+                    stage_index,
+                    answer,
+                    messages,
+                };
+                if let Some(f) = &mut self.on_turn {
+                    f(&last);
+                }
+                texts.push(last.answer.clone());
+                if matches!(stage, ChatStep::Send(_)) {
+                    break;
                 }
             }
         }
-
         Ok(ChatOutcome {
             texts,
-            text: last,
+            text: last.answer,
             steps,
         })
     }
@@ -777,11 +730,9 @@ impl Pie {
                 RequestOptions::default(),
             )
             .await?;
-        let calls = output.calls;
         let got = output.answer;
-        let used = calls as usize;
-        // `turn` 用「返回 `CANCEL_TEXT`」表示这一轮被取消 → 抬成错误，调用方好分支
-        if got == crate::cancel::CANCEL_TEXT {
+        let used = output.steps;
+        if output.status == crate::event::TurnStatus::Cancelled {
             return Err(Error::Cancelled);
         }
         let turn_secs = started.elapsed().as_secs_f64();
@@ -1474,7 +1425,7 @@ mod tests {
         assert_eq!(agent.session_id().as_deref(), Some(id.as_str()));
     }
 
-    /// **暂存会话**（`Pie::new()` / `fork` 在父无落点时的子会话）先不报落点；
+    /// **暂存会话**（`Pie::new(config)` / `fork` 在父无落点时的子会话）先不报落点；
     /// `save()` 就是“提升”：目录搬到 `<sessions>/<id>/`，`session_dir()` 从此有值。
     #[test]
     fn a_staging_session_promotes_into_sessions_on_save() {
@@ -1606,8 +1557,7 @@ mod tests {
         let e = Pie::new(open_cfg(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Id("a/b"))
-            .err()
-            .expect("该拒")
+            .expect_err("该拒")
             .to_string();
         assert!(e.contains("只接受纯名字"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1635,8 +1585,7 @@ mod tests {
         let e = Pie::new(open_cfg(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Dir(&legacy))
-            .err()
-            .expect("旧格式该拒")
+            .expect_err("旧格式该拒")
             .to_string();
         assert!(e.contains("旧格式"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2121,7 +2070,7 @@ mod tests {
     }
     // ------------------------------------------------------------ 运行时视图 / 严格读历史
 
-    /// `ephemeral()` 给的是**无会话**的运行时视图：同一时刻开几条也不会共享会话槽
+    /// `ephemeral()` 每次创建独立的暂存会话。
     /// （扇出时每条样本得是独立对话，不能都写进同一条）。
     #[tokio::test]
     async fn ephemeral_pies_have_independent_contexts() {

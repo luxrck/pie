@@ -307,10 +307,10 @@ pub fn answer(id: AskId, ans: Answer);
 
 | 接口 | 位置 |
 | --- | --- |
-| `Agent::on(name, f)` 订阅事件 | `crates/core/src/agent.rs` |
-| `Agent::cancel_handle()` 获取取消信号 | `crates/core/src/agent.rs` |
-| `Agent::bus_handle()` 获取事件总线 | `crates/core/src/agent.rs` |
-| `Agent::turn(..)` 以独占借用运行一轮 | `crates/core/src/agent.rs` |
+| `Pie::on(name, f)` 订阅事件 | `crates/core/src/pie.rs` |
+| `Pie::cancel_handle()` 获取取消信号 | `crates/core/src/pie.rs` |
+| `Pie::bus_handle()` 获取事件总线 | `crates/core/src/pie.rs` |
+| `Pie::turn(..)` 以独占借用运行一轮 | `crates/core/src/pie.rs` |
 | `Session::context()` 和 `Session::history_arc()` 读取模型上下文和完整历史 | `crates/core/src/session.rs` |
 | `Pie` / `Chat`（进程内 SDK） | `crates/core/src/pie.rs` |
 

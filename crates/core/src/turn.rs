@@ -226,29 +226,33 @@ impl FollowUp {
 }
 
 /// 单轮只负责步骤调度。执行方在每一步提交后交还新的快照。
-pub(crate) struct Turn<'a> {
+pub(crate) struct Turn {
     pub bus: EventBus,
     pub cancel: Cancel,
     pub follow_up: FollowUp,
     pub max_steps: Option<usize>,
-    pub options: RequestOptions<'a>,
 }
 
 /// 同一个上下文可以派生多个请求，回复提交前不修改它。
-pub(crate) enum Step<'a> {
+pub(crate) enum Step {
     Input(TurnInput),
     Steer(PendingInput, Option<String>),
-    Model(Request<'a>),
-    Recovery,
+    Model(Arc<Context>, Event),
+    Recovery(Vec<ToolCall>),
+    Finish { record_cancel: bool },
 }
 
-/// 执行中的上下文所有权在步骤间转交。回合结束后无需再复制历史。
+/// 单轮执行结果。用 status 区分取消、达到预算和正常回答。请求错误通过 Result 返回。
 #[derive(Debug)]
 pub struct TurnOutput {
+    /// 收尾操作提交后的只读快照。
     pub context: Arc<Context>,
     pub answer: String,
+    /// 本轮最后一次成功请求的上报值，没有请求时为空。
     pub usage: Usage,
+    /// 本轮成功提交的模型回复数。
     pub calls: i64,
+    /// 启动的模型步骤数。恢复历史工具与同一步内的重试不另计。
     pub steps: usize,
     pub status: TurnStatus,
 }
@@ -260,12 +264,16 @@ pub(crate) struct Progress {
     pub usage: Option<Usage>,
 }
 
-impl Turn<'_> {
-    pub async fn run(
+impl Turn {
+    pub async fn run<T>(
         self,
-        context: Arc<Context>,
+        mut state: T,
         mut input: TurnInput,
-        mut advance: impl AsyncFnMut(Arc<Context>, Step<'_>) -> Result<Progress, LlmError>,
+        mut advance: impl FnMut(
+            &mut T,
+            Step,
+        )
+            -> futures_util::future::BoxFuture<'_, Result<Progress, LlmError>>,
     ) -> Result<TurnOutput, LlmError> {
         let bus = &self.bus;
         let started = Instant::now();
@@ -297,8 +305,18 @@ impl Turn<'_> {
         let mut step_started = None;
         let mut calls = 0;
         let mut usage = Usage::default();
+        let mut accepted = false;
         let result = async {
-            let mut progress = advance(context, Step::Input(input)).await?;
+            let mut progress = match advance(&mut state, Step::Input(input)).await {
+                Ok(next) => next,
+                // 上传附件时取消，尚未写入提问，不补终止消息。
+                Err(_) if self.cancel.is_cancelled() => {
+                    status = TurnStatus::Cancelled;
+                    return Ok(CANCEL_TEXT.to_owned());
+                }
+                Err(e) => return Err(e),
+            };
+            accepted = true;
             let mut cycles = 0;
             loop {
                 let mut context = progress.context;
@@ -308,11 +326,11 @@ impl Turn<'_> {
                 }
                 if self.cancel.is_cancelled() {
                     status = TurnStatus::Cancelled;
-                    return Ok((context, CANCEL_TEXT.to_owned()));
+                    return Ok(CANCEL_TEXT.to_owned());
                 }
                 if let Some(answer) = progress.answer.take() {
                     if self.follow_up.close_if_idle() {
-                        return Ok((context, answer));
+                        return Ok(answer);
                     }
                     progress.answer = Some(answer);
                 }
@@ -322,6 +340,7 @@ impl Turn<'_> {
                         .messages()
                         .iter()
                         .rev()
+                        .take_while(|message| !message.starts_turn())
                         .find_map(|m| match &m.content {
                             Some(Content::Text(t))
                                 if m.role == "assistant" && !t.trim().is_empty() =>
@@ -331,7 +350,15 @@ impl Turn<'_> {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    return Ok((context, answer));
+                    return Ok(answer);
+                }
+                cycles += 1;
+                let pending: Vec<_> = context.pending_calls().cloned().collect();
+                if !pending.is_empty() {
+                    crate::notice::warn("恢复历史中未完成的工具调用".to_owned());
+                    drop(context);
+                    progress = advance(&mut state, Step::Recovery(pending)).await?;
+                    continue;
                 }
                 // 仅在整批结果入账后接受 steer。queue 仍由下一轮取走。
                 while !self.cancel.is_cancelled() {
@@ -347,22 +374,18 @@ impl Turn<'_> {
                         );
                         continue;
                     }
-                    let next = advance(context, Step::Steer(item, progress.answer.take())).await?;
+                    drop(context);
+                    let next =
+                        advance(&mut state, Step::Steer(item, progress.answer.take())).await?;
                     context = next.context;
                     progress.answer = next.answer;
                 }
                 if self.cancel.is_cancelled() {
                     status = TurnStatus::Cancelled;
-                    return Ok((context, CANCEL_TEXT.to_owned()));
+                    return Ok(CANCEL_TEXT.to_owned());
                 }
                 if let Some(text) = progress.answer {
-                    return Ok((context, text));
-                }
-                cycles += 1;
-                if context.pending_calls().is_some() {
-                    crate::notice::warn("恢复历史中未完成的工具调用".to_owned());
-                    progress = advance(context, Step::Recovery).await?;
-                    continue;
+                    return Ok(text);
                 }
                 steps += 1;
                 step_started = Some(Instant::now());
@@ -372,15 +395,9 @@ impl Turn<'_> {
                 validate(&input)?;
                 if self.cancel.is_cancelled() {
                     status = TurnStatus::Cancelled;
-                    return Ok((context, CANCEL_TEXT.to_owned()));
+                    return Ok(CANCEL_TEXT.to_owned());
                 }
-                let request = Request {
-                    input,
-                    options: self.options,
-                    bus,
-                    cancel: &self.cancel,
-                };
-                progress = advance(context, Step::Model(request)).await?;
+                progress = advance(&mut state, Step::Model(context, input)).await?;
                 if self.cancel.is_cancelled() {
                     status = TurnStatus::Cancelled;
                 }
@@ -391,10 +408,27 @@ impl Turn<'_> {
         if result.is_err() {
             status = TurnStatus::Failed;
         }
-        self.follow_up.finish(status);
         finish_step(bus, &id, steps, status, step_started);
-        bus.emit(Topic::TurnCompleted,||json!({"turn_id":id,"status":status,"steps":steps,
-            "error":result.as_ref().err().map(ToString::to_string),"elapsed_ms":started.elapsed().as_millis()}));
+        // 错误路径同样提交状态。完成事件的订阅者可以立即读取落盘的结果。
+        let final_state = advance(
+            &mut state,
+            Step::Finish {
+                record_cancel: accepted && status == TurnStatus::Cancelled,
+            },
+        )
+        .await;
+        let result = result.and_then(|answer| final_state.map(|state| (state.context, answer)));
+        if result.is_err() {
+            status = TurnStatus::Failed;
+        }
+        self.follow_up.finish(status);
+        bus.emit(Topic::TurnCompleted, || {
+            json!({
+                "turn_id": id, "status": status, "steps": steps,
+                "error": result.as_ref().err().map(ToString::to_string),
+                "elapsed_ms": started.elapsed().as_millis()
+            })
+        });
         result.map(|(context, answer)| TurnOutput {
             context,
             answer,
@@ -466,8 +500,8 @@ fn submitted(bus: &EventBus, input: &mut String, mode: Option<FollowUpMode>) -> 
 pub(crate) struct Request<'a> {
     pub input: Event,
     pub options: RequestOptions<'a>,
-    bus: &'a EventBus,
-    cancel: &'a Cancel,
+    pub bus: EventBus,
+    pub cancel: Cancel,
 }
 
 impl Request<'_> {
@@ -480,7 +514,7 @@ impl Request<'_> {
         if self.cancel.is_cancelled() {
             return Ok(None);
         }
-        let bus = self.bus;
+        let bus = &self.bus;
         let draft = Arc::new(std::sync::Mutex::new(Draft {
             attempt: 1,
             ..Default::default()
@@ -634,31 +668,30 @@ mod tests {
         assert!(tool.thought_ms.is_some());
     }
 
-    fn setup() -> (Turn<'static>, Arc<Context>) {
+    fn setup() -> (Turn, Arc<Context>) {
         let bus = EventBus::new();
         let turn = Turn {
             follow_up: FollowUp::new(bus.clone()),
             bus,
             cancel: Cancel::default(),
             max_steps: Some(3),
-            options: RequestOptions::default(),
         };
         (turn, Arc::new(Context::new(SystemPrompt::verbatim("test"))))
     }
 
     #[tokio::test]
     async fn steer_waits_for_tools_and_queue_waits_for_the_next_turn() {
-        let (turn, context) = setup();
+        let (turn, ctx) = setup();
         let inputs = turn.follow_up.clone();
         let mut log = vec![];
-        let before = context.clone();
+        let before = ctx.clone();
         let output = turn
-            .run(context, "start".into(), async |mut ctx, step| {
+            .run(ctx, "start".into(), |ctx, step| {
                 let mut answer = None;
                 let mut usage = None;
                 match step {
                     Step::Input(_) => log.push("start"),
-                    Step::Model(_) if log.len() == 1 => {
+                    Step::Model(..) if log.len() == 1 => {
                         inputs
                             .submit(None, FollowUpMode::Queue, "later".into(), vec![])
                             .unwrap();
@@ -670,21 +703,22 @@ mod tests {
                     }
                     Step::Steer(item, _) => {
                         assert_eq!(item.text, "correct");
-                        Arc::make_mut(&mut ctx).append(Message::user(item.text), None);
+                        Arc::make_mut(ctx).append(Message::user(item.text), None);
                         log.push("correct");
                     }
-                    Step::Model(_) => {
+                    Step::Model(..) => {
                         answer = Some("done".into());
                         usage = Some(Usage::default());
                         log.push("answer");
                     }
-                    Step::Recovery => unreachable!(),
+                    Step::Recovery(_) => unreachable!(),
+                    Step::Finish { .. } => (),
                 }
-                Ok(Progress {
-                    context: ctx,
+                Box::pin(std::future::ready(Ok(Progress {
+                    context: ctx.clone(),
                     answer,
                     usage,
-                })
+                })))
             })
             .await
             .unwrap();
@@ -713,17 +747,24 @@ mod tests {
             })
             .unwrap();
         let output = turn
-            .run(context, "task".into(), async |context, step| {
-                assert!(matches!(step, Step::Input(_)));
-                Ok(Progress {
-                    context,
+            .run(context, "task".into(), |context, step| {
+                assert!(matches!(
+                    step,
+                    Step::Input(_)
+                        | Step::Finish {
+                            record_cancel: true
+                        }
+                ));
+                Box::pin(std::future::ready(Ok(Progress {
+                    context: context.clone(),
                     usage: None,
                     answer: None,
-                })
+                })))
             })
             .await
             .unwrap();
         assert_eq!(output.answer, CANCEL_TEXT);
+        assert_eq!((output.steps, output.calls), (1, 0));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [
@@ -746,17 +787,20 @@ mod tests {
         );
         let mut recovered = false;
         let out = turn
-            .run(context, TurnInput::Retry, async |context, step| {
+            .run(context, TurnInput::Retry, |context, step| {
                 match step {
                     Step::Input(_) => (),
-                    Step::Recovery => recovered = true,
+                    Step::Recovery(_) => recovered = true,
+                    Step::Finish {
+                        record_cancel: false,
+                    } => (),
                     _ => unreachable!(),
                 }
-                Ok(Progress {
-                    context,
+                Box::pin(std::future::ready(Ok(Progress {
+                    context: context.clone(),
                     answer: None,
                     usage: None,
-                })
+                })))
             })
             .await
             .unwrap();

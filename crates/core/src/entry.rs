@@ -173,6 +173,8 @@ pub enum EntryData {
     Assistant {
         content: Option<Content>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<crate::tools::Status>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<Vec<crate::llm::ToolCall>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
@@ -281,6 +283,7 @@ impl EntryData {
             },
             "assistant" => Self::Assistant {
                 content: m.content,
+                status: m.status,
                 tool_calls: m.tool_calls,
                 reasoning_content: m.reasoning_content,
                 thought_ms: m.thought_ms,
@@ -331,6 +334,7 @@ impl EntryData {
             }
             Self::Assistant {
                 content,
+                status,
                 tool_calls,
                 reasoning_content,
                 thought_ms,
@@ -341,6 +345,7 @@ impl EntryData {
             } => {
                 m.role = "assistant".into();
                 m.content = content.clone();
+                m.status = *status;
                 m.tool_calls = tool_calls.clone();
                 m.reasoning_content = reasoning_content.clone();
                 m.thought_ms = *thought_ms;

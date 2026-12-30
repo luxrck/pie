@@ -42,7 +42,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use pie_core::cancel::{CANCEL_TEXT, Cancel};
 use pie_core::commands::{expand_tilde, split_knobs};
 use pie_core::config::FollowUpMode;
-use pie_core::event::{Fact, Subscription, Topic};
+use pie_core::event::{Fact, Subscription, Topic, TurnStatus};
 use pie_core::llm::{LlmError, Message};
 use pie_core::{
     Pie,
@@ -63,7 +63,7 @@ use super::theme::{Palette, Status};
 /// 主循环只 select 三路：终端事件、回合事件、tick。
 pub enum UiEvent {
     Domain(Fact),
-    TurnDone(Result<String, LlmError>, Snapshot),
+    TurnDone(Result<TurnStatus, LlmError>, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
     /// 后台拉到的可用模型列表（`/model ` 的补全候选）
@@ -1099,8 +1099,7 @@ impl App {
                     }
                     if !streamed
                         && !text.is_empty()
-                        && text != pie_core::cancel::CANCEL_TEXT
-                        && !text.starts_with(pie_core::session::ERROR_TURN_PREFIX)
+                        && !matches!(message["status"].as_str(), Some("cancelled" | "failed"))
                     {
                         self.on_answer(text);
                     }
@@ -1240,7 +1239,7 @@ impl App {
 
     /// 整轮结束：收尾（对话框 / 忙状态 / 尾部空块 / 本地时刻）比结局本身更要紧，
     /// 所以结局只分派给三个小方法，收尾一律在这儿做一遍。
-    fn on_turn_done(&mut self, result: Result<String, LlmError>, snapshot: Snapshot) {
+    fn on_turn_done(&mut self, result: Result<TurnStatus, LlmError>, snapshot: Snapshot) {
         self.settle_retry();
         self.settle_thought();
         // 回合结束 = 不再有工具在跑 → 还挂着的对话框不会有人来收了，全部回 `Err`
@@ -1251,7 +1250,7 @@ impl App {
         // 回合里可能刚写过 / 删过文件（`writ` / `edit` / `bash`）→ 下次用到 `@` 时重建
         self.index_stale = true;
         match result {
-            Ok(text) if text == pie_core::cancel::CANCEL_TEXT => self.on_turn_cancelled(),
+            Ok(TurnStatus::Cancelled) => self.on_turn_cancelled(),
             Ok(_) => {
                 // 回合跑完了 = 端点正常
                 self.health = status::ApiHealth::Ok;
@@ -2167,7 +2166,10 @@ impl App {
                 (Some(text), _) => text.into(),
                 (None, None) => pie_core::TurnInput::Retry,
             };
-            let result = guard.turn(input, max_steps, None, options).await;
+            let result = guard
+                .turn(input, max_steps, None, options)
+                .await
+                .map(|output| output.status);
             let snapshot = Snapshot::capture(&guard);
             let _ = tx.send(UiEvent::TurnDone(result, snapshot));
         });
@@ -5683,7 +5685,10 @@ mod tests {
         let mut app = test_app();
         app.transcript.cells.push(Cell::assistant("答完了"));
         let snapshot = app.snapshot.clone();
-        app.on_turn_event(UiEvent::TurnDone(Ok(String::new()), snapshot.clone()));
+        app.on_turn_event(UiEvent::TurnDone(
+            Ok(TurnStatus::Completed),
+            snapshot.clone(),
+        ));
 
         let stamp = match app.transcript.cells.last() {
             Some(Cell::Clock(t)) => t.clone(),
@@ -6690,6 +6695,28 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assistant_text_is_not_a_turn_status() {
+        for (text, status) in [(CANCEL_TEXT, "cancelled"), ("[请求失败] timeout", "failed")] {
+            let mut app = test_app();
+            let before = app.transcript.cells.len();
+            for marker in [Some(status), None] {
+                app.on_turn_event(UiEvent::Domain(fact(
+                    Topic::MessageCompleted,
+                    serde_json::json!({"message_id":"m1", "message":{
+                        "role":"assistant", "text":text, "status":marker
+                    }}),
+                )));
+                if marker.is_some() {
+                    assert_eq!(app.transcript.cells.len(), before);
+                }
+            }
+            assert!(
+                matches!(app.transcript.cells.last(), Some(Cell::Assistant { text: body }) if body == text)
+            );
+        }
     }
 
     /// 正文在流式增量的**首个**分片上开表，后面的分片不许重设（否则永远 0.0s）。

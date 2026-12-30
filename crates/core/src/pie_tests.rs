@@ -3072,6 +3072,8 @@ fn failed_model_call_leaves_an_error_assistant_message() {
             .expect_err("请求必定失败");
         let last = s.session.context().messages().last().expect("有消息");
         assert_eq!(last.role, "assistant", "失败后历史末尾该是一条 assistant");
+        assert_eq!(last.status, Some(Status::Failed));
+        assert!(last.to_api().get("status").is_none());
         let Some(Content::Text(text)) = last.content.as_ref() else {
             panic!("错误回合该是纯文本 assistant");
         };
@@ -3170,7 +3172,7 @@ fn retry_without_history_is_a_no_op() {
             )
             .await
             .expect("空历史重试不算错");
-        assert!(answer.is_empty());
+        assert!(answer.answer.is_empty());
         assert_eq!(
             s.session.context().messages().len(),
             before,
@@ -3181,8 +3183,7 @@ fn retry_without_history_is_a_no_op() {
 
 /// `has_pending_turn`：载入的会话末尾悬着一轮没跑完（`-r` 之后空输入回车就是「继续」）。
 ///
-/// 只看最后一条：`user`（问了没答）算；`assistant` 收尾（含取消的终止消息）不算；
-/// `tool` 收尾**不算**（可能是“一批工具只跑了一半”，续跑会被 API 判配对错）。
+/// 用户提问和工具批次都需要后续回答。孤立的工具结果不能触发续跑。
 #[test]
 fn has_pending_turn_tracks_a_dangling_question() {
     let config = Config::default();
@@ -3195,9 +3196,19 @@ fn has_pending_turn_tracks_a_dangling_question() {
     assert!(s.session.has_pending_turn(), "问了没人答 → 可以接");
     s.push_message(Message::assistant("在"));
     assert!(!s.session.has_pending_turn(), "答过了就不该再“继续”");
-    // 工具结果收尾不当作可继续（可能是半批，续跑会 400）
     s.push_message(Message::tool_result("call_1", "bash", "out"));
-    assert!(!s.session.has_pending_turn(), "tool 收尾不算可继续");
+    assert!(!s.session.has_pending_turn(), "没有对应调用的工具结果");
+    s.push_user("查看目录");
+    s.push_message(Message {
+        tool_calls: Some(vec![shell_call("call_2", "pwd")]),
+        ..Message::assistant("")
+    });
+    assert!(s.session.has_pending_turn());
+    s.push_message(Message::tool_result("call_2", "bash", "/tmp"));
+    assert!(s.session.has_pending_turn(), "工具已完成，模型尚未回答");
+    s.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &[]));
+    assert!(s.session.has_pending_turn(), "工具附带的图片不结束回合");
+    assert!(s.session.context().pending_calls().next().is_none());
     // 取消的终止消息也不等
     s.push_user("再来");
     s.push_message(Message::assistant(crate::cancel::CANCEL_TEXT));
@@ -3862,6 +3873,233 @@ mod audit_replay {
     }
 
     #[tokio::test]
+    async fn completed_subscriber_can_read_final_state_and_cancel_marker() {
+        let mut case = Case::new("cancel-flush");
+        case.0.context_window = Some(8192);
+        let mut pie = case.make("main");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _cancel = pie
+            .on("step/started", |_, ctx| {
+                ctx.submit(Op::Cancel)?;
+                Ok(())
+            })
+            .unwrap();
+        let _state = pie
+            .on("step/completed", |_, ctx| {
+                ctx.state.set("last", json!(7));
+                ctx.submit(Op::SetThinking {
+                    thinking: "low".into(),
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let _completed = pie
+            .on("turn/completed", move |_, ctx| {
+                let (_, entries) = crate::entry::read(&ctx.transcript().unwrap())?;
+                tx.send((ctx.config.reasoning_effort.clone(), entries))
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let before = pie.session.context().clone();
+        let out = pie
+            .turn("stop", None, None, RequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.status, crate::event::TurnStatus::Cancelled);
+        assert_eq!((out.steps, out.calls), (1, 0));
+        assert!(Arc::ptr_eq(&out.context, pie.session.context()));
+        assert_eq!(before.messages().len(), 1);
+        let (effort, entries) = rx.try_recv().unwrap();
+        assert_eq!(effort, "low");
+        assert!(entries.iter().any(|e| matches!(&e.data, EntryData::State { owner, data } if owner == "last" && data["tools"]["last"] == 7)));
+        let marker = entries.iter().rev().find_map(|e| e.data.message()).unwrap();
+        assert_eq!(marker.content_text(), CANCEL_TEXT);
+        assert_eq!(marker.status, Some(Status::Cancelled));
+        assert!(marker.to_api().get("status").is_none());
+        assert_eq!(entries.len(), pie.session.entries.len());
+    }
+
+    #[test]
+    fn removing_the_last_state_key_survives_reload() {
+        let case = Case::new("remove-last");
+        let mut pie = case.make("main");
+        let path = pie.session.path.clone();
+        pie.state.set("counter", json!(1));
+        pie.state.set("extension/counter", json!(2));
+        pie.save().unwrap();
+        drop(pie);
+        let mut pie = case.open(&path);
+        assert_eq!(pie.state.remove("counter"), Some(json!(1)));
+        assert_eq!(pie.state.remove("extension/counter"), Some(json!(2)));
+        pie.save().unwrap();
+        drop(pie);
+        let pie = case.open(&path);
+        assert!(pie.state.get("counter").is_none());
+        assert!(pie.state.get("extension/counter").is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_batch_recovers_only_missing_results_before_steer() {
+        let mut case = Case::new("partial-tools");
+        case.0.context_window = Some(8192);
+        let (url, requests) = crate::llm::tests::recording_endpoint(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10}}",
+        ]);
+        case.0.base_url = url;
+        let mut pie = case.make("main");
+        pie.push_user("run");
+        pie.push_message(Message {
+            tool_calls: Some(vec![
+                shell_call("one", "echo first"),
+                shell_call("two", "echo second"),
+            ]),
+            ..Message::assistant("")
+        });
+        pie.push_message(Message::tool_result("one", "bash", "already committed"));
+        let path = pie.session.path.clone();
+        drop(pie); // 模拟写完第一条后进程中断，没有显式 save。
+        let mut pie = case.open(&path);
+        assert!(pie.session.has_pending_turn());
+        let follow = pie.follow_up.clone();
+        let _steer = pie
+            .on("turn/started", move |_, _| {
+                follow.submit(None, FollowUpMode::Steer, "correct".into(), vec![])?;
+                Ok(())
+            })
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _tool = pie
+            .on("tool/requested", move |event, _| {
+                tx.send(event.data["call_id"].clone()).unwrap();
+                Err("stub".into())
+            })
+            .unwrap();
+        let output = pie
+            .turn(
+                TurnInput::Retry,
+                Some(2),
+                None,
+                RequestOptions::default()
+                    .model("override")
+                    .with_stream(Some(false)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [json!("two")]);
+        assert_eq!((output.steps, output.calls), (1, 1));
+        assert_eq!(output.usage.prompt_tokens, Some(10));
+        assert_eq!(
+            output.context.messages().last().unwrap().model.as_deref(),
+            Some("override")
+        );
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request["model"], "override");
+        assert_eq!(request["messages"][3]["tool_call_id"], "one");
+        assert_eq!(request["messages"][4]["tool_call_id"], "two");
+        assert_eq!(request["messages"][5]["content"], "correct");
+        let restored = case.open(&path);
+        assert!(!restored.session.has_pending_turn());
+        assert_eq!(hist(&restored), hist(&pie));
+    }
+
+    #[test]
+    fn a_new_prompt_closes_interrupted_tools_without_executing_them() {
+        let mut pie = session();
+        pie.push_user("old");
+        pie.push_message(Message {
+            tool_calls: Some(vec![shell_call("pending", "echo not-run")]),
+            ..Message::assistant("")
+        });
+        pie.push_user("new");
+        let messages = pie.session.context().messages();
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("pending"));
+        assert_eq!(messages[3].status, Some(Status::Cancelled));
+        assert_eq!(messages[4].content_text(), "new");
+    }
+
+    #[tokio::test]
+    async fn step_completion_ops_apply_before_the_next_model_request() {
+        let mut case = Case::new("step-ops");
+        case.0.context_window = Some(8192);
+        let (url, requests) = crate::llm::tests::recording_endpoint(vec![
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                r#"{"choices":[{"message":{"tool_calls":[{"id":"q","type":"function","function":{"name":"missing","arguments":"{}"}}]}}]}"#
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                r#"{"choices":[{"message":{"content":"用户手动终止"}}]}"#
+            ),
+        ]);
+        case.0.base_url = url;
+        case.0.max_retries = 0;
+        let mut pie = case.make("main");
+        let original = pie.config.model.clone();
+        pie.model_catalog(Arc::new(
+            vec![
+                crate::llm::ModelInfo {
+                    id: original.clone(),
+                    ..Default::default()
+                },
+                crate::llm::ModelInfo {
+                    id: "next".into(),
+                    max_output_tokens: Some(512),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ));
+        let _ops = pie
+            .on("step/completed", |event, ctx| {
+                if event.data["step"] == 1 {
+                    ctx.submit(Op::SetModel {
+                        model: "next".into(),
+                    })?;
+                    ctx.submit(Op::SetThinking {
+                        thinking: "high".into(),
+                    })?;
+                    ctx.submit(Op::Inject {
+                        source: "test".into(),
+                        text: "after tools".into(),
+                        display: true,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        pie.stream(false);
+        let out = pie.chat("go").await.unwrap();
+        assert_eq!(out.steps, 2);
+        // 普通模型也能输出同样的文字，取消必须按状态判断。
+        assert_eq!(out.text, CANCEL_TEXT);
+        assert_eq!(requests.try_recv().unwrap()["model"], original);
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request["model"], "next");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert_eq!(pie.config.resolved_max_output, Some(512));
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[messages.len() - 2]["tool_call_id"], "q");
+        assert_eq!(messages.last().unwrap()["content"], "after tools");
+    }
+
+    #[tokio::test]
+    async fn zero_budget_does_not_return_an_older_answer() {
+        let mut case = Case::new("no-old-answer");
+        case.0.context_window = Some(8192);
+        let mut pie = case.make("main");
+        pie.push_user("old");
+        pie.push_message(Message::assistant("stale answer"));
+        let out = pie
+            .turn("new", Some(0), None, RequestOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.status, crate::event::TurnStatus::MaxStepsReached);
+        assert_eq!((out.steps, out.calls), (0, 0));
+        assert!(out.answer.is_empty());
+    }
+
+    #[tokio::test]
     async fn queued_input_survives_reload_without_replaying_the_queue() {
         let mut case = Case::new("queue-reload");
         case.0.context_window = Some(8192);
@@ -3999,14 +4237,17 @@ mod audit_replay {
                 Ok(())
             })
             .unwrap();
-        s.turn(
-            "task",
-            None,
-            None,
-            RequestOptions::default().with_stream(Some(false)),
-        )
-        .await
-        .unwrap();
+        let out = s
+            .turn(
+                "task",
+                None,
+                None,
+                RequestOptions::default().with_stream(Some(false)),
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.steps, out.calls), (1, 1));
+        assert_eq!(out.usage.prompt_tokens, Some(42));
         let first = requests.try_recv().unwrap();
         let second = requests.try_recv().unwrap();
         assert_ne!(first["messages"], second["messages"]);

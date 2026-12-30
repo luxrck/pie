@@ -76,7 +76,7 @@ pie "..." --tools "task"         # 只要它
 
 ## 4.1 读端：`drain_inbox` 怎么消费这个文件
 
-`Session::drain_inbox`（每步开头）在 drain 完内存收件箱后，再读一次
+`Pie::drain_inbox`（每步开头）在 drain 完内存收件箱后，再读一次
 `<会话目录>/inbox.jsonl` 的新增量：
 
 - **只消费以 `\n` 结尾的完整行**：写方 `O_APPEND` 的单次写入是原子的，但读方可能正好洽在
@@ -152,7 +152,7 @@ pie "..." --tools "task"         # 只要它
   入队序号（不是 id 字典序，`task-10` < `task-9`）。
 - **`resident` 也占槽位**（它是活进程）；`cancel` 只打断这一轮，**不让位** —— 要收摊用 `exit`。
 - **`wait ids=[<排队的>]` 也能等**：它会一直等到“起来 → 跑完”（同一个句柄）。
-- 池子是**每个 agent 进程各自一份**（`Tasks` 住 `SessionState`）：子 agent 再 fan-out 不受父的上限约束；
+- 池子是**每个 agent 进程各自一份**（`Tasks` 通过 `ctx.state.get_or_init` 获取）：子 agent 再 fan-out 不受父的上限约束；
   但**账本是整棵树一个目录**（`children/`），所以 `/task` 看得到别人的 task。
 
 **worker pool 的标准用法**：`spawn` N 条（超了自然排队）→ 反复 `wait`（不给目标）逐条收 →

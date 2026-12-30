@@ -272,6 +272,10 @@ impl Pie {
         self.config.resolved_context_window = None;
         self.config.resolved_max_output = None;
         self.llm.max_output_limit(None);
+        if self.model_entries().is_some() {
+            self.apply_model_info();
+            self.model_info_resolved = true;
+        }
         if previous != name {
             self.bus.set_ctx(self.ctx());
             self.log_llm_change();
@@ -304,11 +308,7 @@ impl Pie {
         }
     }
 
-    /// **打开一个会话目录**：已经有会话就 [`Pie::load`]，没有就 [`Pie::new`]（空会话）。
-    ///
-    /// 这是“不关心第一次还是第 N 次”的入口；要断言状态就用 `load`（必须在）/ `new`
-    /// （必须空）。裸 `new` 到首次写入时才会检查冲突，
-    /// 所以“按目录打开”一律走这条。
+    /// 打开指定目录。已有日志走 [`Pie::load`]，空目录走 [`Pie::create`]。
     pub fn open_dir(
         dir: &Path,
         config: &Config,
@@ -604,7 +604,10 @@ impl Pie {
     /// 取消补 `CANCEL_TEXT`，失败补 `[请求失败] <错误>`；调用方仍然拿到 `Err`（界面照旧报错），
     /// 只是历史里这对 user/assistant 始终成对。
     fn push_error_turn(&mut self, err: &LlmError) {
-        self.push_message(Message::assistant(format!("{ERROR_TURN_PREFIX}{err}")));
+        self.push_message(Message {
+            status: Some(Status::Failed),
+            ..Message::assistant(format!("{ERROR_TURN_PREFIX}{err}"))
+        });
     }
 
     /// 修补断流残留，逐条记录被移除的失败消息，避免恢复后再次出现。
@@ -623,9 +626,24 @@ impl Pie {
         patched + dropped
     }
 
+    /// 只有显式续跑才补执行中断的批次。直接提新问题时封闭旧批次，避免重放副作用。
+    fn close_pending_calls(&mut self) {
+        let missing: Vec<_> = self
+            .session
+            .context()
+            .pending_calls()
+            .map(|call| Message::tool_result(&call.id, &call.function.name, CANCEL_TEXT))
+            .collect();
+        for mut result in missing {
+            result.status = Some(Status::Cancelled);
+            self.publish(result, None);
+        }
+    }
+
     /// 写入消息。只有可展示的消息才发布到 message/completed。
     fn push_message(&mut self, message: Message) {
         if message.starts_turn() {
+            self.close_pending_calls();
             self.bus.set_ctx(self.ctx());
         }
         self.publish(message, None);
@@ -814,31 +832,25 @@ impl Pie {
             bus: self.bus.clone(),
             cancel: cancel.clone(),
             follow_up: self.follow_up.clone(),
-
             max_steps: max_steps.or(self.defaults.max_steps),
-            options,
         };
         cancel.reset();
-        let result = {
-            let run = turn.run(
-                self.session.context().clone(),
-                input.into(),
-                async |context, step| {
+        let run = turn.run(
+            (self, options),
+            input.into(),
+            move |(pie, options), step| {
+                Box::pin(async move {
                     let mut answer = None;
                     let mut usage = None;
+                    let finishing = matches!(step, Step::Finish { .. });
                     match step {
                         Step::Input(input) => {
-                            drop(context);
-                            match self.prepare(input).await {
-                                Ok(false) => answer = Some(String::new()),
-                                Ok(true) => {}
-                                Err(_) if self.cancel.is_cancelled() => (),
-                                Err(e) => return Err(e),
+                            if !pie.prepare(input).await? {
+                                answer = Some(String::new());
                             }
                         }
                         Step::Steer(item, previous) => {
-                            drop(context);
-                            if self
+                            if pie
                                 .accept_user(
                                     &item.text,
                                     item.files,
@@ -851,63 +863,64 @@ impl Pie {
                                 answer = previous;
                             }
                         }
-                        Step::Recovery => {
-                            let calls = context.pending_calls().unwrap().to_vec();
-                            drop(context);
-                            if self.run_tools(&calls, parallel, "recovery").await {
-                                self.cancel.cancel();
+                        Step::Recovery(calls) => {
+                            if pie.run_tools(&calls, parallel, "recovery").await {
+                                pie.cancel.cancel();
                             }
                         }
-                        Step::Model(request) => {
-                            if let Some(reply) = self.request(context, request).await? {
+                        Step::Finish { record_cancel } => {
+                            if record_cancel {
+                                pie.close_pending_calls();
+                                pie.push_message(Message {
+                                    status: Some(Status::Cancelled),
+                                    ..Message::assistant(CANCEL_TEXT)
+                                });
+                            }
+                            pie.drain_ops();
+                            pie.flush_state();
+                            pie.session.flush_append();
+                        }
+                        Step::Model(context, event) => {
+                            if let Some(reply) = pie.request(context, event, *options).await? {
                                 usage = Some(reply.usage);
                                 if reply.tool_calls.is_empty() {
                                     answer = Some(reply.content.unwrap_or_default());
-                                } else if self.run_tools(&reply.tool_calls, parallel, "model").await
+                                } else if pie.run_tools(&reply.tool_calls, parallel, "model").await
                                 {
-                                    self.cancel.cancel();
+                                    pie.cancel.cancel();
                                 }
                             } else {
-                                self.cancel.cancel();
+                                pie.cancel.cancel();
                             }
                         }
                     }
-                    if answer.is_none() && !self.cancel.is_cancelled() {
-                        self.drain_ops();
-                        self.drain_inbox();
-                        let (_, events) = self.compact_context(None);
-                        send_compacted(&self.bus, &events, "automatic");
+                    if !finishing
+                        && answer.is_none()
+                        && !pie.cancel.is_cancelled()
+                        && pie.session.context().pending_calls().next().is_none()
+                    {
+                        pie.drain_ops();
+                        pie.drain_inbox();
+                        let (_, events) = pie.compact_context(None);
+                        send_compacted(&pie.bus, &events, "automatic");
                     }
                     Ok(Progress {
-                        context: self.session.context().clone(),
+                        context: pie.session.context().clone(),
                         answer,
                         usage,
                     })
-                },
-            );
-            tokio::pin!(run);
-            match upstream {
-                Some(parent) => tokio::select! {
-                    biased;
-                    _=parent.cancelled()=>{cancel.cancel();run.await}
-                    out=&mut run=>out
-                },
-                None => run.await,
-            }
-        };
-        if result
-            .as_ref()
-            .is_ok_and(|out| out.status == crate::event::TurnStatus::Cancelled)
-            && self.session.context().needs_reply()
-        {
-            self.push_message(Message::assistant(CANCEL_TEXT));
+                })
+            },
+        );
+        tokio::pin!(run);
+        match upstream {
+            Some(parent) => tokio::select! {
+                biased;
+                _=parent.cancelled()=>{cancel.cancel();run.await}
+                out=&mut run=>out
+            },
+            None => run.await,
         }
-        self.drain_ops();
-        self.flush_state();
-        result.map(|mut out| {
-            out.context = self.session.context().clone();
-            out
-        })
     }
 
     /// 附件失效、文档超额或上下文溢出时，尝试修复当前会话。只有实际改变了输入才重试。
@@ -953,7 +966,13 @@ impl Pie {
     }
 
     /// 每次成功请求仅提交一次。用量必须先于压缩入账，压缩后的旧水位才会在恢复时失效。
-    fn commit_reply(&mut self, result: &LlmResult, draft: Draft, effort: Option<String>) {
+    fn commit_reply(
+        &mut self,
+        result: &LlmResult,
+        draft: Draft,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) {
         self.session.account(&result.usage);
         self.record_usage(&result.usage);
         self.bus.emit(Topic::UsageUpdated, || {
@@ -976,10 +995,10 @@ impl Pie {
             reasoning_content: result.reasoning_content.clone(),
             thought_ms: draft.thought_ms,
             // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
-            model: Some(self.llm.model.clone()),
+            model: Some(model.unwrap_or(&self.llm.model).to_owned()),
             effort,
             // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
-            usage: Some(result.usage.clone()),
+            usage: Some(result.usage),
             ..Default::default()
         };
         self.publish(message, draft.id.map(|id| (id, draft.attempt)));
@@ -1741,11 +1760,28 @@ impl Pie {
     async fn request(
         &mut self,
         context: Arc<Context>,
-        step: Request<'_>,
+        input: Event,
+        options: RequestOptions<'_>,
     ) -> Result<Option<LlmResult>, LlmError> {
+        // 上一步的 step/completed 回调可能刚提交操作。先释放旧快照再应用。
+        let context = if self.pending_ops.lock_ok().is_empty() {
+            context
+        } else {
+            drop(context);
+            self.drain_ops();
+            self.session.context().clone()
+        };
+        let step = Request {
+            input,
+            options,
+            bus: self.bus.clone(),
+            cancel: self.cancel.clone(),
+        };
         let tools = self.registry.tool_specs();
         let RequestOptions::ChatCompletions {
-            reasoning_effort, ..
+            model,
+            reasoning_effort,
+            ..
         } = step.options;
         let effort = match reasoning_effort {
             Some(level) => config::normalize_reasoning_effort(level),
@@ -1764,7 +1800,7 @@ impl Pie {
         let Some((reply, draft)) = result.inspect_err(|e| self.push_error_turn(e))? else {
             return Ok(None);
         };
-        self.commit_reply(&reply, draft, effort);
+        self.commit_reply(&reply, draft, model, effort);
         Ok(Some(reply))
     }
 

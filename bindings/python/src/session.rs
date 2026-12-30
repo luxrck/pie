@@ -466,6 +466,7 @@ impl PySession {
                 pie::llm::RequestOptions::default(),
             ))
         })
+        .map(|output| output.answer)
         .map_err(|e| llm_error(py, e))
     }
 
@@ -544,7 +545,8 @@ impl PySession {
             };
             let result = session
                 .turn(input, max_steps, parallel_tools, request_options)
-                .await;
+                .await
+                .map(|output| output.answer);
             drop(subscription);
             // 收尾：告诉 Python 侧「事件到头了」——`events()` 的迭代器据此 StopAsyncIteration
             let _ = Python::attach(|py| -> PyResult<()> {
@@ -674,7 +676,8 @@ impl PySession {
             };
             let result = session
                 .turn(input, max_steps, parallel_tools, request_options)
-                .await;
+                .await
+                .map(|output| output.answer);
             drop(subscription);
             result
         });

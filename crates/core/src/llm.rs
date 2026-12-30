@@ -233,8 +233,7 @@ pub struct Message {
     /// 非用户输入注入的消息（如图片）：不构成轮次边界、不计轮数。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub synthetic: bool,
-    /// 这条 tool 消息的**结局**（`None` = 旧会话没有这个字段）：只给界面回放判 ✗/✓，
-    /// 不进 API（`to_api` 的 tool 分支只取 `content`）。
+    /// 工具结局或本地助手消息的失败、取消标记。供会话恢复和界面使用，不传给模型。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     /// 这条 assistant 回复前「思考」了多久（毫秒）：**只进会话文件、不进 API**（`to_api` 不带上它）。
@@ -902,8 +901,7 @@ pub enum RequestOptions<'a> {
 impl RequestOptions<'_> {
     /// 是否流式（`None` = 默认流式）。调用点用它决定「有没有增量事件」那套分支。
     ///
-    /// 注：`Pie` 这条路**没有**按次覆盖（`Inner::turn` 自己组 `RequestOptions`，
-    /// 用 `Pie::stream` 的值），所以不需要“调用方到底设过没”这个区分。
+    /// `Pie::turn` 优先使用显式设置的值，其次采用 `Pie::stream` 的默认值。
     pub fn stream(&self) -> bool {
         match self {
             RequestOptions::ChatCompletions { stream, .. } => stream.unwrap_or(true),

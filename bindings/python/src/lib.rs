@@ -313,7 +313,8 @@ fn arun(
         // 没有事件出口（`run` 本来就不订阅）→ 不注册监听者就行，总线自己会丢弃
         let result = session
             .turn(task, max_steps, parallel_tools, request_options)
-            .await;
+            .await
+            .map(|output| output.answer);
         result.map_err(|e| Python::attach(|py| llm_error(py, e)))
     })
     .map(|obj| obj.unbind())

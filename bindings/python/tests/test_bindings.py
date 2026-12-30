@@ -1827,8 +1827,11 @@ def test_system_notes(env, tmp_path):
     assert '<tool name="lookup">a &lt; b &amp; c</tool>' in text
     assert f'<tool name="dynamic">dynamic {tmp_path}</tool>' in text
     assert '<extension name="ext">' in text and "<note>extension note</note>" in text
-    assert "<capabilities>" not in p.tools("read").system_prompt()
+    assert p is base
+    assert "<capabilities>" not in p.ephemeral().tools("read").system_prompt()
     assert "extension note" in p.system_prompt()
+    assert p.tools("read") is p
+    assert "<capabilities>" not in p.system_prompt()
     for invalid in (42, lambda: "bad", lookup.handler):
         with pytest.raises(TypeError, match="system_note"):
             reg.register(name="bad", handler=lambda: "", system_note=invalid)
@@ -1963,6 +1966,8 @@ def test_chat_then_accepts_an_async_callback(env, tmp_path):
         seen.append((index, stage_index, len(messages)))
         if index >= 1:                               # 第 2 轮就收工
             return None
+        with pytest.raises(pie.PieError, match="还没结束"):
+            p.inject("nested", "不能重入写同一个会话")
         aside = await p.llm("打个招呼")               # 策略里可以再调模型
         assert aside.content == "ok"
         return "继续"

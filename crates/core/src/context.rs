@@ -41,9 +41,18 @@ pub const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
-pub(crate) fn is_error_turn(m: &Message) -> bool {
-    m.role == "assistant"
-        && matches!(&m.content, Some(Content::Text(t)) if t.starts_with(ERROR_TURN_PREFIX))
+pub fn is_error_turn(m: &Message) -> bool {
+    if m.role != "assistant" {
+        return false;
+    }
+    match m.status {
+        Some(status) => status == crate::tools::Status::Failed,
+        // 旧日志中的本地错误没有模型信息。模型正文可以合法地引用错误提示。
+        None => {
+            m.model.is_none()
+                && matches!(&m.content, Some(Content::Text(t)) if t.starts_with(ERROR_TURN_PREFIX))
+        }
+    }
 }
 
 /// 断流残留（`content` 空、也没有 `tool_calls` 的 assistant）就地换成这句。
@@ -226,15 +235,38 @@ impl Context {
     }
 
     pub fn needs_reply(&self) -> bool {
+        // 工具的图片、文档和扩展注入都是合成的 user 消息，不能遮住未完成的提问。
         self.messages
-            .last()
-            .is_some_and(|m| m.role == "user" && !m.synthetic)
+            .iter()
+            .rev()
+            .find(|m| m.role != "tool" && !(m.role == "user" && m.synthetic))
+            .is_some_and(|m| {
+                m.starts_turn()
+                    || (m.role == "assistant"
+                        && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()))
+            })
     }
 
-    pub fn pending_calls(&self) -> Option<&[ToolCall]> {
-        let message = self.messages.last()?;
-        let calls = message.tool_calls.as_deref()?;
-        (message.role == "assistant" && !calls.is_empty()).then_some(calls)
+    /// 日志可能在一批工具结果写到一半时中断。按调用 ID 匹配，保留原调用顺序。
+    pub fn pending_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        let end = self
+            .messages
+            .iter()
+            .rposition(|m| m.role != "tool")
+            .map_or(0, |i| i + 1);
+        let (before, results) = self.messages.split_at(end);
+        let calls = before
+            .last()
+            .filter(|m| m.role == "assistant")
+            .and_then(|m| m.tool_calls.as_deref())
+            .unwrap_or_default();
+        let done: HashSet<_> = results
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        calls
+            .iter()
+            .filter(move |call| !done.contains(call.id.as_str()))
     }
 
     pub(crate) fn tokens(&self, reported: Option<i64>) -> Option<i64> {
@@ -1240,6 +1272,15 @@ mod tests {
         assert!(context.needs_reply());
         assert_eq!(context.ids(), before.ids());
         assert_eq!(context.messages().len(), 2);
+        context.append(
+            Message {
+                model: Some("test".into()),
+                ..Message::assistant("[请求失败] 是一个本地提示")
+            },
+            Some("e4".into()),
+        );
+        assert_eq!(context.sanitize(), (0, vec![]));
+        assert!(!context.needs_reply());
     }
 
     /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。

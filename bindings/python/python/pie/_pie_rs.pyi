@@ -680,7 +680,7 @@ class Chat:
 # ---------------------------------------------------------------- Pie（会话 + 共享资源）
 
 class Pie:
-    """一套配置 + 共享资源的根（`llm()` / 取消 / 记账都从它派生）。"""
+    """独占一个会话。model、reasoning_effort 和 tools 原地修改并返回自身。"""
 
     def __init__(self, config: Config | None = ...) -> None: ...
     def model(self, id: str) -> Pie: ...
@@ -709,7 +709,7 @@ class Pie:
         - 立即生效（回合边界；回合跑着 → `Busy`）；
         - **不搬家**：`session_dir()` / 数据根 / `Attach::Latest` 的匹配范围都留在 attach 时那个 ws；
         - 跨项目请另开一条（`Pie.open(repo, Attach::New)`）—— 改 ws 会让「会话在 ws1、行为按 ws2」；
-        - 这是**会话动作**：`Pie.config().cwd` 不变，之后 `fork(..)` 的子会话不继承它。
+        - 当前配置的 cwd 同步更新，之后 fork 的子会话继承该配置。
         """
 
     def fork(
@@ -795,14 +795,10 @@ class Pie:
         """本会话用量（= Rust `Pie::session_usage`）；还没会话 → `None`。"""
 
     def try_history(self) -> list[dict[str, Any]]:
-        """严格版历史（= Rust `Pie::try_history`）：没会话 / 正忙 → 抛错。"""
+        """严格版历史：没会话 / 正忙 → 抛错。"""
 
     def ephemeral(self) -> Pie:
-        """一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
-
-        在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执。
-        `p.batch(..)` 的每条 item 拿到的就是它；要可复盘的子会话用 `p.spawn(..)`。
-        """
+        """同配置、独立的空会话。首次 save 时持久化。"""
     def announce(self) -> bool:
         """**宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
         （`inline: true`）+ 持 `.running` 租约 → TUI 的 `/task` / `/tab` / `/info` 看得见它。

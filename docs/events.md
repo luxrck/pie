@@ -1,8 +1,8 @@
 # Pie 的事件与操作
 
-扩展通过 `session.on(filter, callback)` 订阅事件，通过 `ctx.submit(op)` 请求宿主执行操作。
+扩展通过 `pie.on(filter, callback)` 订阅事件，通过 `ctx.submit(op)` 请求宿主执行操作。
 工具和事件处理器共享 [Ctx](../crates/core/src/ctx.rs)，其中 `ctx.session` 是当前会话的只读快照。
-调用方不需要持有可写会话，也不应从回调重新获取同一个 Agent 的锁。
+调用方不需要持有可写会话，也不应从回调重新获取同一个 Pie 的锁。
 
 ## 执行上下文
 
@@ -12,7 +12,7 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 | --- | --- |
 | `session` | `SessionView` 快照，含 ID、会话目录、工作目录、回合数和标题 |
 | `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort`。工具通过 `ctx.config.storage` 使用存储配置。独立构造的上下文使用默认配置 |
-| `state` | 同一会话共享的工具状态、扩展状态与宿主操作队列 |
+| `state` | 工具和扩展共享的 JSON 状态与进程内对象。待执行操作由 Pie 单独管理 |
 | `cancel` | 可选的取消信号 |
 | `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
 | `tools` | 可选的嵌套调用句柄 |
@@ -22,7 +22,7 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 
 ## 回合与步骤
 
-[Agent::turn](../crates/core/src/agent.rs) 通过 [Turn::run](../crates/core/src/turn.rs) 驱动一轮执行。`Agent` 实现内部的 `turn::Host`，调用模型和工具，再由 [Session](../crates/core/src/session.rs) 同步更新日志、上下文和用量。一个会话同一时间只运行一个回合。
+[Pie::turn](../crates/core/src/pie.rs) 通过 [Turn::run](../crates/core/src/turn.rs) 调度一轮。Pie 负责模型请求、工具执行和状态变更，[Session](../crates/core/src/session.rs) 维护日志和当前快照。每条会话串行写入，回合结束返回 `TurnOutput`。
 
 - 用户输入通过 `input/submitted` 校验后才触发 `turn/started`。初始输入被拒绝时不会创建回合。
 - 每个模型步骤触发一次 `step/started`。模型要求调用工具时，整批工具结果提交后才触发 `step/completed`。恢复历史中尚未执行的工具批次会占用一次循环预算，但不增加模型步骤数。
@@ -34,21 +34,20 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 ```rust,ignore
 use pie::Op;
 
-let _sub = session.on("tool/requested", |event, ctx| {
+let _sub = pie.on("tool/requested", |event, ctx| {
     if event.data["name"] == "bash" && !ctx.confirm("允许执行这个命令吗？")? {
         return Err("用户拒绝执行".into());
     }
     Ok(())
 })?;
 
-let _status = session.on("turn/completed", |_, ctx| {
+let _status = pie.on("turn/completed", |_, ctx| {
     ctx.submit(Op::Notify { text: "本轮已结束".into() })?;
     Ok(())
 })?;
 ```
 
-支持精确路径、单域通配 `tool/*` 和全部 `*`，注册时校验。`Agent::on` 返回的凭据需要保留，
-drop 或 `close()` 退订。高层 `Pie::on` 在 SDK 内保留凭据，可显式 `close()`。
+支持精确路径、单域通配 `tool/*` 和全部 `*`，注册时校验。保留 `Pie::on` 返回的订阅，丢弃凭据或调用 `close()` 会退订。
 回调在发事件的线程上同步运行。单次派发按注册顺序进行，后一个回调能看到前一个提交的有效改动。
 并行工具或后台任务可从不同线程发事件。宿主不会拿着监听器列表锁执行回调。
 
@@ -128,7 +127,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 会话属性 | `session/renamed`、`session/forked`、`session/saved` | 含首次自动命名。派生通知发给父会话，子会话收到 opened。显式保存成功才发 saved |
 | 回合 | `turn/started`、`turn/completed` | 一次用户提交、重试或 SDK 回合。终态带状态、步数、耗时和错误信息 |
 | 步骤 | `step/started`、`step/completed` | 一次逻辑模型决策及它产生的工具批次。网络重试沿用同一步 |
-| 消息 | `message/started`、`message/delta`、`message/completed` | 生成中的消息按 ID 增长，完整消息覆盖临时内容。用户、注入、非流式消息允许直接完成 |
+| 消息 | `message/started`、`message/delta`、`message/completed` | 生成中的消息按 ID 增长，完整消息覆盖临时内容。用户、注入、非流式消息允许直接完成。助手的本地取消和失败记录用 `message.status` 标识 |
 | 思考 | `reasoning/started`、`reasoning/delta`、`reasoning/completed` | 关联正在生成的消息和请求尝试，结束时报告耗时。仅向允许接收该内容的订阅者发送正文 |
 | 工具 | `tool/requested`、`tool/started`、`tool/delta`、`tool/completed` | 分开记录原始请求、实际执行、输出和最终结局 |
 | 配置 | `model/changed`、`thinking/changed`、`cwd/changed` | 生效值变化时发，带 `previous`、`current`。思考档位按归一化后的值比较 |

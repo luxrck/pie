@@ -21,7 +21,11 @@ import pytest
 def llm(monkeypatch, tmp_path):
     """一个不会联网的 `Pie`：评分表非法时 judge 在发请求前就返回。"""
     monkeypatch.setenv("PIE_HOME", str(tmp_path / "pie"))
-    return pie.Pie()
+    cfg = pie.Config()
+    # 合法评分表也只能走本地失败路径，不依赖真实端点或网络退避。
+    cfg.base_url = "invalid-url"
+    cfg.max_retries = 0
+    return pie.Pie(config=cfg)
 
 
 def test_judge_is_attached_to_pie() -> None:

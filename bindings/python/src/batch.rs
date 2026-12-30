@@ -9,6 +9,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use pie::{Attach, Evidence, JudgeOptions, Pie, Rubric};
 
@@ -18,18 +20,20 @@ use crate::pie_error;
 
 // ---------------------------------------------------------------- Pie
 
-/// 「一套配置 + 共享资源」的根：建一次，反复派生 `llm()` / `batch()`。
+/// 一个 Pie 持有一条会话。使用 chat 编排多轮，llm 发起独立请求。
 ///
 /// ```python
 /// import pie
 /// p = pie.Pie()                       # 读 ~/.pie/config.toml
 /// p = pie.Pie(config=pie.Config.load("/proj"))   # 用某个目录的 config.toml
-/// p = pie.Pie().model("deepseek-chat").cache("storage")
+/// p = pie.Pie().model("deepseek-chat")
 /// ```
 #[pyclass(name = "Pie", module = "pie", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyPie {
-    inner: std::sync::Arc<tokio::sync::RwLock<Pie>>,
+    inner: Arc<RwLock<Pie>>,
+    // then 运行时主会话仍由 Chat 独占。只有无状态请求可以借用这一轮的临时实例。
+    callback: Arc<Mutex<Weak<RwLock<Pie>>>>,
     cancel: pie::cancel::Cancel,
 }
 
@@ -47,6 +51,24 @@ impl PyPie {
             .try_write_owned()
             .map_err(|_| pie_error(pie::Error::Busy))
     }
+    #[cfg(feature = "asyncio")]
+    pub(crate) fn callback_scope(&self, pie: &Pie) -> Arc<RwLock<Pie>> {
+        let temp = Arc::new(RwLock::new(pie.ephemeral()));
+        *self.callback.lock().unwrap() = Arc::downgrade(&temp);
+        temp
+    }
+
+    fn stateless(&self) -> PyResult<OwnedRwLockReadGuard<Pie>> {
+        self.read().or_else(|busy| {
+            self.callback
+                .lock()
+                .unwrap()
+                .upgrade()
+                .and_then(|pie| pie.try_read_owned().ok())
+                .ok_or(busy)
+        })
+    }
+
     fn configured(mut inner: Pie) -> Self {
         let tools = crate::tools::configured_tools(inner.config());
         inner.tools(tools);
@@ -55,7 +77,8 @@ impl PyPie {
     pub(crate) fn wrap(inner: Pie) -> Self {
         Self {
             cancel: inner.cancel_handle(),
-            inner: std::sync::Arc::new(tokio::sync::RwLock::new(inner)),
+            inner: Arc::new(RwLock::new(inner)),
+            callback: Default::default(),
         }
     }
 }
@@ -102,7 +125,7 @@ impl PyPie {
             temperature,
             model,
         };
-        let pie = self.read()?;
+        let pie = self.stateless()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let judged = match parsed {
                 Err(reason) => pie::Judgement::failed(reason, opts.threshold),
@@ -145,12 +168,12 @@ impl PyPie {
             temperature,
             model,
         };
-        let pie = self.read()?;
+        let pie = self.stateless()?;
         let judged = py.detach(|| crate::runtime().block_on(pie.judge(&rubric, &ev, opts)));
         Ok(PyJudgement { inner: judged })
     }
 
-    /// 换默认模型（返回**新** `Pie`；原来那个不变）。
+    /// 原地切换默认模型，返回当前 Pie。
     fn model<'py>(slf: PyRef<'py, Self>, id: &str) -> PyResult<PyRef<'py, Self>> {
         slf.write()?.model(id);
         Ok(slf)
@@ -200,7 +223,7 @@ impl PyPie {
     #[cfg(feature = "asyncio")]
     /// **一次对话**（可链）：`await p.chat("…")` → `{text, texts, steps}`。
     ///
-    /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积），`p.clone()` 是同一段对话的另一个入口。
+    /// 会话住在 `Pie` 里面：连着调就是**多轮**（历史累积）。独立上下文使用 `p.ephemeral()` 或 `p.fork()`。
     /// 想串成一条链：`await p.chat("a").chat("b")`；要循环用
     /// `await p.chat("…").then(lambda …).max_turns(6)`（`then` 返回 `None` = 收工）。
     ///
@@ -307,7 +330,7 @@ impl PyPie {
         Ok(slf)
     }
 
-    /// 本会话的用量（= Rust `Pie::session_usage`）；还没会话 → `None`。
+    /// 本会话的用量；还没会话 → `None`。
     fn session_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let pie = self.read()?;
         if pie.session_id().is_none() {
@@ -316,15 +339,22 @@ impl PyPie {
         crate::to_py(py, &pie.session.usage.snapshot(pie.session.calls))
     }
 
-    /// 严格版历史（= Rust `Pie::try_history`）：没会话 → 抛错；正忙 → 抛错。
+    /// 严格版历史：没会话 → 抛错；正忙 → 抛错。
     fn try_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let got = self.read()?.history();
+        let pie = self.read()?;
+        if pie.session_id().is_none() {
+            return Err(pie_error(pie::Error::NoConv));
+        }
+        let got = pie.history();
         crate::to_py(py, &got)
     }
 
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
-        let sub = self
-            .read()?
+        let pie = self.read()?;
+        if pie.session_id().is_none() {
+            return Err(pie_error(pie::Error::NoConv));
+        }
+        let sub = pie
             .on(kind, crate::event::handler(callback))
             .map_err(pie_error)?;
         Ok(crate::session::PySubscription {
@@ -355,11 +385,7 @@ impl PyPie {
         Ok(self.write()?.announce_inline())
     }
 
-    /// 一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
-    ///
-    /// 在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执、
-    /// 不进 `children/`。`pie.batch(..)` 的每条 item 拿到的就是它。
-    /// 要可复盘的子会话用 `p.spawn(..)`。
+    /// 同配置、独立的空会话。首次 save 时持久化。
     fn ephemeral(&self) -> PyResult<PyPie> {
         Ok(PyPie::wrap(self.read()?.ephemeral()))
     }
@@ -494,7 +520,7 @@ impl PyPie {
         .map(|obj| obj.unbind())
     }
 
-    /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` 都用它）。
+    /// 原地设置工具集，返回当前 Pie。只想临时切换时用 `p.ephemeral().tools(...)`。
     ///
     /// - `p.tools()` / `p.tools(None)` / `p.tools("")` → **一个工具都没有**；
     /// - `p.tools("core")` → 内置全量（`read/edit/writ/bash` + 已加载的插件工具；**不含 `repl`**）；
@@ -542,7 +568,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.read()?;
+        let pie = self.stateless()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let got = pie
                 .llm(prompt, opts)
@@ -564,7 +590,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.read()?;
+        let pie = self.stateless()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let v: serde_json::Value = pie
                 .json(prompt, opts)
@@ -587,7 +613,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.read()?;
+        let pie = self.stateless()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let list: Vec<&str> = choices.iter().map(String::as_str).collect();
             let idx = pie

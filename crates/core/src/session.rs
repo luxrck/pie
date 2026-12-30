@@ -336,8 +336,7 @@ impl Session {
         self.flush_usage();
     }
 
-    /// 当前模型上下文。展示完整转录请用 [`Self::history`]。
-    /// 用 `session.context().clone()` 保留快照。之后写入会话不会改动旧快照。
+    /// 供回调使用的只读会话信息，不持有文件锁。
     pub fn view(&self, cwd: PathBuf) -> crate::ctx::SessionView {
         crate::ctx::SessionView {
             id: config::name_of(&self.path),
@@ -347,6 +346,7 @@ impl Session {
             title: self.title.clone().unwrap_or_default(),
         }
     }
+    /// 用 `session.context().clone()` 保留当前快照。完整转录请用 [`Self::history`]。
     pub fn context(&self) -> &Arc<Context> {
         &self.context
     }
@@ -542,7 +542,7 @@ impl Session {
         }
     }
 
-    /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
+    /// 当前日志末尾的条目 ID。
     pub fn leaf(&self) -> Option<&str> {
         self.entries.last().map(|e| e.id())
     }
@@ -601,8 +601,9 @@ impl Session {
         Ok(())
     }
 
-    fn flush_append(&mut self) {
+    pub(crate) fn flush_append(&mut self) {
         if self.persist.autosave
+            && self.persist.saved < self.entries.len()
             && let Err(e) = self.commit_entries()
         {
             crate::notice::warn(format!("会话落盘失败: {e}"));
@@ -648,15 +649,7 @@ impl Session {
             .collect()
     }
 
-    /// 历史末尾是不是「一轮还没跑完」——`-r` 之后据此决定空输入回车能不能接着跑。
-    ///
-    /// 只看**最后一条**：`user`（问了没答，例如上一轮请求失败 / 进程被杀）算；
-    /// 以 `assistant` 收尾（含取消的终止消息）不算——那一轮已经结束了。
-    ///
-    /// 为什么**不**把 `tool` 收尾也算进来：那可能是「一批工具只跑了一半」的残局，
-    /// 直接续跑会被 API 判 `tool_calls` 配对不上（那是另一类伤，不该被回车一把送出去）。
-    ///
-    /// 也**不该在 `-r` 时自动发请求**：载入会话是“把现场摆回来”，花不花钱由用户按回车决定。
+    /// 恢复后由用户决定是否继续。已落盘的工具结果不会再次执行。
     pub fn has_pending_turn(&self) -> bool {
         self.context.needs_reply()
     }

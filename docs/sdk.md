@@ -7,43 +7,38 @@
 > **红线与当前状态**见 `MEMORY.md`；历史见 `docs/CHANGELOG.md`；Python 侧见
 > `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
 
-## 0. 一句话与全景
+## 0. 如何选入口
 
-**`Pie` 是「一条任务的执行体（配置 + 会话槽 + 默认参数）」，`Chat` 是「一条对话链」。**
-**扇出（批处理）不是库的事**：每条样本自己 `fork` 一个句柄，并发/限流/续跑/进度由调用方用
-tokio 或 asyncio 写。
+一个 `Pie` 独占一条会话。运行中要取消、投递后续消息或订阅事件，可以在启动前取出对应句柄。
 
-```
-Pie ──┬─ chat(prompt)         → Chat        一条对话链（then 循环 / 工具循环）
-      ├─ llm(prompt, options) → Completion  一次无状态调用（不建会话、不进历史）
-      ├─ json::<T>(..) / choose(..) / judge(..)   上面那条的三个特化
-      ├─ fork(..) / at/load/open          派生会话（身份 / 上下文）← 扇出的句柄就是它
-      ├─ on(kind, cb)                     跨回合事件订阅（回合 / 工具 / 模型变化）；
-      │                                  回调拿 `&mut Event` → **能改写 `tool_call`** 的参数/工具名
-      └─ brief(n)            → Brief       从当前对话蒸馏经验包
-```
+| 目的 | 入口 |
+| --- | --- |
+| 执行一轮并检查状态和上下文 | `pie.turn(input, max_steps, parallel_tools, options).await?` |
+| 获取一句任务的答案 | `pie.run(task).await?` |
+| 编排多轮 | `pie.chat(prompt).then(policy).max_turns(4).await?` |
+| 单次请求，不写会话历史 | `pie.llm(prompt, options).await?`、`json`、`choose`、`judge` |
+| 并行任务 | 为每条任务创建独立的 `ephemeral()` 或 `fork(..)`，由调用方调度 |
 
 ## 1. API 面
 
-### 1. `Pie`（37 个 `pub fn`）
+### 1. 创建与配置
 
+```rust
+use pie::{Attach, Pie};
+use std::path::Path;
 
-**配置 / 资源**：`new` / `from_config` / `config` / `model` / `reasoning_effort` /
-`temperature(t)` / `max_tokens(n)` / `tools(IntoTools)` / `max_steps` / `parallel_tools` / `stream` /
-`memory(on)`（记忆那一节进不进提示词；**默认关**，**建会话前**调）/ `builtin_tools`
+let mut pie = Pie::open(Path::new("."), Attach::Latest)?;
+pie.model("deepseek-flash");
+pie.reasoning_effort("high");
+pie.tools("read,bash");
+let answer = pie.run("概括项目结构").await?;
+pie.save()?;
+```
 
-**会话身份**：`open(ws, Attach)`（**唯一带身份的入口**：`Attach::New` 总是新建 / `Latest` 接上次 /
-`Id("c03")` 按名字 / `Dir(&p)` 按路径；等价 CLI 的 `-r` 与 `-s`）/ `attach(ws, Attach)`（用现成配置）/
-`fork(Inherit, Name)`（`Name::Auto` 自动名 / `Name::Id("writer")` 团队里按名字寻址）/
-`ephemeral()`（**暂存视图**：目录在 `.staging/`、活不过进程）/ `save` / `session_id` / `session_dir` /
-`history` / `history_arc` / `try_history` / `summary` / `session_usage` / `steps` / `usage`
-
-**agent 之间递话**（见 §1.7）：`send(to, prompt).await`（话进对方收件箱）/ `recv(timeout).await`（成员自己等活）
-
-**干活**：`chat(prompt)` / `run`（一句 → 正文）/ `brief` /
-**一次调用**（无会话）：`llm(prompt, LlmOptions)` / `json::<T>` / `choose(.., choices)` / `judge(rubric, ev, opts)`
-
-**控制**：`cancel` / `cancelled` / `compact(mode)` / `clear` / `on(kind, cb)`
+- `Pie::open(dir, attach)` 按工作区发现配置。显式配置用 `Pie::new(config)?.attach(dir, attach)?`。只调用 `Pie::new(config)?` 会得到一条暂存会话，首次 `save()` 时转为持久会话。
+- `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
+- `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config()` 读取，候选列表用 `pie.models().await?` 和 `pie.reasoning_efforts()`。请求级选项优先于默认值。
+- `pie.session.context().clone()` 保留只读快照。用 `pie.session.history_arc()` 读完整转录，用 `pie.session.usage` 和 `pie.session.calls` 查询当前会话用量。
 
 **改写工具调用**
 
@@ -59,19 +54,13 @@ let _sub = pie.on("tool/requested", |event, _ctx| {
 回调按注册顺序执行。`ctx.session` 提供会话快照，`ctx.submit(Op)` 提交操作。可写字段、否决、
 临时消息与回执见[事件与操作](events.md)。
 
-**远端**：`models` / `balance`（CLI/TUI 用，不进 Python 绑定）
-
-**「会话槽」的三态**：`Empty`（还没对话）→ `Live`（有会话）→ 会不会活过进程由
-`Session::is_durable()` 表达（`false` = **暂存会话**：目录在 `<sessions>/.staging/<id>/`，
-写法跟普通会话一样；`save()` = `rename` 提升到 `<sessions>/<id>/`，不提升就 `Drop` 删）。
-
 ### 2. `Chat`（8 个方法，`IntoFuture`）
 
 ```rust
 pub fn chat(mut self, prompt: impl Into<Prompt>) -> Self;   // 一步：一批现成消息（入队即校验）
 pub fn then<F, Fut>(mut self, f: F) -> Self                 // 一段策略：返回 Some 继续 / None 结束这一段
 where
-    F: Fn(Pie, Round) -> Fut + Send + 'a,
+    F: Fn(&Pie, Round) -> Fut + Send + 'a,
     Fut: Future<Output = Option<String>> + Send + 'a;
 pub fn tools(mut self, tools: impl IntoTools) -> Self;      // 从这一步起（不消耗回合）
 pub fn max_turns(mut self, n: usize) -> Self;               // 全局回合上限；含 then 的链必须配
@@ -85,15 +74,15 @@ pub async fn run(self) -> Result<ChatOutcome>;
 编号，与 `on_turn` 同口径；`messages` = **上一轮新增**的消息 —— `then` 被调用时这一轮还没跑；
 想看全量历史用跑完之后的 `p.history()`）：
 
-- `then` 的闭包拿到 `(Pie, Round)`，**能跑工具/模型**（观测、判分、扮演用户都写在这一个闭包里）；
+- `then` 的闭包拿到 `(&Pie, Round)`，**能跑工具/模型**（观测、判分、扮演用户都写在这一个闭包里）；
   Python 侧的回调还可以是 `async def`（协程会被 await 完再取返回值）—— 这就是"user_agent + 自动续跑"
   的写法（见 `examples/goal_driver.py`）；
   返回 `Some(下一句)` → 注入一条 user 消息再跑一个回合 → **再问这个闭包**；返回 `None` → 这一段结束，
   走队列里的下一步；
 - 想“这段只跑一次”：`if r.stage_index > 0 { None } else { Some(..) }`；
-- `Fn(Pie, Round) -> Fut` 是泛型两参：`Box::pin` 藏在库里，调用点写 `|pie, r| async move { … }` 即可。
+- Rust 闭包同步读取 `&Pie`。若返回的 future 需要调用模型，先在闭包中取 `let helper = pie.ephemeral();`，再把 helper 移入 `async move`。
 
-`Chat` **持有**一份 `Pie`（克隆共享会话槽），所以 `p.chat(..)` 之后 `p` 立刻可用。
+`Chat<'a>` 在构造和执行期间独占借用 `&'a mut Pie`，等待完成或丢弃后释放。保留 `on_turn`，因为回调还提供阶段索引和这一轮新增的消息，普通完成事件只提供运行结果。
 
 **改 system prompt 只有这一个入口**：`chat(..)` 开头的 `system` 消息**就是**那条 system
 （照抄，一个字都不加）。不给 `system` 时照旧按层拼（`SYSTEM.md` / `AGENTS.md` / 记忆 /
@@ -129,7 +118,7 @@ p.chat(Prompt::system_user("你是严格的代码评审", "看这段 diff")).awa
 let sem = Arc::new(tokio::sync::Semaphore::new(8));
 let mut set = tokio::task::JoinSet::new();
 for s in scenes {
-    let child = p.fork(pie::Inherit::Brief(&brief), pie::Name::Id(&s.id))?;
+    let mut child = p.fork(pie::Inherit::Brief(&brief), pie::Name::Id(&s.id))?;
     let sem = sem.clone();
     set.spawn(async move {
         let _slot = sem.acquire().await;
@@ -218,75 +207,38 @@ while let Some(m) = writer.recv(Duration::from_secs(120)).await {
 
 完整例子：`examples/team.py`（lead + 常驻成员，靠收件箱派活与汇报）。
 
-### 6. 低层执行与会话
+### 6. 单轮执行
 
-CLI、TUI、Server、Dive 和 Python 的单轮接口共用 `pie::Agent`。SDK 用户仍然可以用 `Pie::chat` 编排多轮。
+CLI、TUI、Server、Dive 和 Python 都使用 [Pie::turn](../crates/core/src/pie.rs)。Python 的 `Session.turn` 和 `await Session.aturn` 仍返回字符串。
 
 ```rust
-let mut agent = Agent::open(dir, &config, client, registry)?;
-let before = agent.session.context().clone();
-let reply = agent.turn("检查最近的改动", Some(8), None, RequestOptions::default()).await?;
-agent.save()?;
+use pie::{event::TurnStatus, llm::RequestOptions};
+
+let before = pie.session.context().clone();
+let output = pie.turn("检查改动", Some(8), None, RequestOptions::default()).await?;
+if output.status == TurnStatus::Completed {
+    println!("{}", output.answer);
+}
+let after = output.context;
 ```
 
-- `Agent::turn(input, max_steps, parallel_tools, options)` 接受字符串、`Vec<Message>` 或 `TurnInput`。带附件用 `TurnInput::User(text, files)`，排队用 `TurnInput::Queued(item)`，重试用 `TurnInput::Retry`。重试不重复写用户消息。
-- `agent.config` 保存运行配置。调用 `agent.model(id)`、`agent.reasoning_effort(level)`、`agent.cwd(dir)` 调整当前会话。可用思考档位由 `agent.reasoning_efforts()` 返回。
-- `agent.session` 持有会话目录、日志、用量与上下文。克隆 `context()` 得到只读快照，后续写入不会改动旧快照。展示完整转录用 `agent.session.history()`。
-- `agent.on(pattern, callback)` 订阅事件，`agent.on_ui(handler)` 接入界面操作。回合期间可以通过预先取得的 `cancel_handle()` 或 `follow_up.clone()` 取消或补充输入。
-- 对同一 `Agent` 的写入串行执行。并行任务使用独立会话。Python 仍通过 `pie.Session.turn` 和 `aturn` 调用。
+输入支持字符串、`Vec<Message>` 和 `TurnInput`。带附件用 `TurnInput::User(text, files)`，排队用 `TurnInput::Queued(item)`，续跑用 `TurnInput::Retry`。重试沿用已有提问，并按调用 ID 补齐未写回的工具结果。
 
-`RequestOptions<'a>` 是**传输层**的按次覆盖（`ChatCompletions { reasoning_effort, response_format,
-stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `temperature` / `max_tokens` /
-`reasoning_effort` / `stream`）在 `Inner::turn` 里落到它上面。
+`TurnOutput.status` 区分正常完成、取消与步数上限。请求失败返回 `Err`，已开始的回合仍报告 `turn/completed`。`steps` 统计已启动的逻辑模型步骤，`calls` 统计成功提交的回复数，`usage` 为本轮最后一次成功的用量。恢复工具批次消耗循环预算，两个计数均不增加。
 
-## 2. 三条设计原则（踩过坑之后定的）
+## 2. 执行与保存
 
+- 使用 `pie.on(pattern, callback)` 并保留返回的订阅。启动前可取 `pie.cancel_handle()`、`pie.follow_up.clone()` 和 `pie.bus_handle()`，避免在回调里重新锁定会话。
+- `pie.session` 维护文件游标、租约和 [V4 日志](session-state.md)。普通会话逐条追加消息，在回合收尾时提交状态。暂存会话的日志在首次保存时写入。
+- Rust SDK 和 Python 调用相同的多轮调度和单轮逻辑。子会话继承创建时的配置和工具，各自维护历史。父取消会传给运行中的子会话，子取消不会影响父或兄弟。
 
-1. **一份实现**：编排/语义只在 Rust 里写一次，Python 绑定只做 adapter。**但“扇出”不算库的语义**
-   —— 那是 tokio / asyncio 的事，写两边就必然漂（`_batch.py` 的教训，见 §5）。
-2. **不要两个 builder**：`Spawn` / `Ctx` / `ChatRequest` / `Batch` 都是（`Inherit` / `LlmOptions` 是**值类型**，保留）
-   “同一件事的第二种写法”，各自漂移过一次 → 全部删掉，用类型参数或入口区分意图
-   （`Pie::chat` vs `Pie::llm`）。
-3. **落盘身份只由 `fork(Name)` 给**：一条子会话落在哪、叫什么，只有一个入口（`<父>/children/<名字>/`）。
-   “一条样本一个会话”就是调用方循环里 `fork` 一下 —— 不用另一层类型去表达。
+## 3. 会话与派生
 
-## 3. 架构决策（2026-11-19 ~ 11-24）
+- `pie.fork(Inherit::Forked, Name::Auto)` 在创建持久子目录前先提交并固定父日志位置。具名子会话使用 `Name::Id("writer")`，重名时报错。
+- `pie.ephemeral()` 创建独立的空上下文。临时更换工具可以先派生再调用 `tools`，避免改变原会话。
+- `pie.usage()` 返回当前执行树共享的最近用量和累计成功调用数。当前会话的用量单独保存在 `pie.session`。压缩后旧用量不能表示当前窗口占用，查询 `pie.session.context_tokens()` 会得到 `None`，直到下次模型上报。
+- `ChatOutcome.steps` 为各轮逻辑步骤之和。`Pie::steps()` 读取会话累计成功调用数。
 
-
-- `Pie` 是可克隆的 SDK 句柄。克隆共享当前会话槽，`fork` 才创建独立会话。低层的 `Agent` 由单个执行者独占。
-- `Slot = Empty | Busy | Live(Box<Agent>)`。首次聊天时创建暂存会话，忙时返回 `Error::Busy`。`Leased` 在离开作用域时归还执行权，异步请求期间不持有槽锁。
-- `Agent::new` 创建会话，`load` 恢复已有目录，`open` 在目录没有日志时新建。`Agent::staging` 创建临时会话，首次 `save` 时才移入正式目录。
-- **`persist`/`resume` 只认目录**（2026-11-23）：`persist(None)`→`<数据根>/sessions/chat-<ts>`；
-  `persist(Some(dir))`→**原样**（相对就相对，不拼 `sessions/`）；`resume(dir)`→`load(dir)`。
-  `id → 目录` 只由 `Storage::session_dir(id)` / `pie.session_dir(id)` 提供。
-- **`Pie` 的身份面 = `open(ws, Attach)`**（2026-12-09；旧的 `at` / `load` / `.pie_session/` **全删**）：
-  `Attach::New`（总是新的）/ `Latest`（同 workspace 最近一条；没历史就新建）/ `Id(名字)`（作用域根 → 全局根 →
-  否则新建）/ `Dir(路径)`（旧格式报错、子会话接管）。`ws` 一次决定配置（`Config::load_for`）、
-  scope 根与会话目录；要注入现成配置用 `Pie::from_config(cfg)?.attach(ws, attach)`。
-- **workspace 是项目根（≠ cwd）**：`Config.workspace: Option<PathBuf>`（不落盘）；`open/attach` 设成 `ws`，
-  CLI 启动时 `= storage.project_root_at(cwd)`；`None` = 无项目（只全局 `<数据根>/memory.md`）。
-  `project_root_at(from)` = 往上找**边界**（`.git` / `.pie`），无边界就停在起点（`.git`/内容不再混判）；
-  提示词文件在边界内各自取。**工具相对路径仍按进程 cwd**（这一步还没做）。
-  会话一律在 `<ws>/.pie/sessions/<id>/`：与 CLI 同一套（“一个会话一个目录 + 扫描/接管/子会话”），
-  SDK 不再占一个固定目录名（旧的 `.pie_session/` 已删）。
-- **派生只有一个入口 `Pie::fork(&self, Inherit) -> Result<Self>`**（2026-11-21）：`Inherit::{None, Brief, Forked}` 是**纯枚举**，
-  只回答"带什么上下文"；**身份**（目录/落盘）交给 `.persist(Some(id))`。`new_session()` / `Pie::agent()` 已删
-  （`fork(Inherit::None)` 就是它）；`ephemeral()` 给“不建 `children/` 的运行时视图”
-  （否则扇出 1000 条就堆 1000 个空目录）。
-  `fork` 借 `&self`（派生）、`persist`/`resume` 吃 `self`（改身份）；只有 `Forked` 会失败（父 `Busy`）。
-- 共享/派生规则：`&p` = 同一对话（借用）；`p.clone()` = 同一对话（与 Python 传对象同义）；`p.fork(..)` = 派生独立对话。
-- `Inherit` 只管"子任务上下文前缀"：`None`（默认）/ `Brief(&b)`（生产数据默认，共享前缀可命中缓存）/ `Forked`（保真，`N×父历史`）。不做 flags 矩阵。
-- 工具集：`Pie::tools(impl IntoTools) -> Self`（**设定**，`&str` 按 `--tools` 说明裁内置 / `Registry` 直接给表）；
-  存 `Inner.tools`，**每回合**同步进会话（2026-11-29 修：之前只在建会话时读 `resolved_tools()`，
-  对已有会话 `p.tools(..)` 会被静默忽略）。
-  **空与不给是两回事**：`""` = 一个工具都没有；`"core"` = 内置全量（旧名 `"builtin"` 仍认，但会 warn）；不给就是默认全量。
-  三处覆盖：`p.clone().tools(..)`（整链 + 之后的回合）、`Chat::tools(..)`（**从这一步起**，不消耗回合）、
-  子会话上的 `.tools(..)`（只那条子会话）。**没有** `with_tools`。
-- `Chat<'a>` **持有** `Pie`（不是借用）：`p.chat(..)` 之后 `p` 立刻可用；`'a` 只约束链上的闭包。
-- **扇出不在库里**（2026-12-11）：`p.fork(..)` 拿句柄，并发/限流/续跑/进度用 tokio 或 asyncio（§1.3）。
-- `Chat` 同时支持两种写法：`p.chat("a").chat("b").await`（惰性队列）与 `p.chat("a").await?; p.chat("b").await?`（借用型 builder，跑完释放）。
-- 记账**只有一个口径**（2026-11-19 定）：`UsageTracker` 的 token = 最近一次上报（= 当前上下文，与 TUI 同口径），只有 `calls` 累加；`Pie::usage()` 按这条并会话用量（calls 累加、token 覆盖）；`Outcome` 不报 token（只 `steps`）；`Budget` 不按 token 限流。
-- 取消**只有一个方法**（2026-11-19 定）：`p.cancel()`（`.stop()` 已删并入它）—— 停这一支（在飞打断 + 本链后续回合不跑 + 子任务跟着停），**不粘滞**（`Chat::run` 开头复位，下一次 chat 照常），**往下传不往上**。实现：`Inner.halt: Cancel` + `upstream: Option<Cancel>`（派生时新建 + 记父只读），`Inner::halted()` 统一判断，上游取消时在收尾时落到自己身上逐级下传。**没有 `reset_cancel`**。
 - **Python 绑定 = 薄封装 Rust 面，不自创第二套**（2026-11-22 用户定；`_flow.py` / `_ledger.py` / `_batch.py` 均已删）：
   - **扇出不在两边**（2026-12-11）：`pie.Batch` / `Sample` / `Stats` / `ProgressBar` / 去重器全删，
     `p.batch` / `p.spawn` 也没了 —— 每个样本 `p.fork(mode="none", name=<id>)` + `asyncio.gather`，
@@ -418,8 +370,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   `maturin build -j 16 --release --out target/wheels` +
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
   （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。
-- `docs/` 与 `MEMORY.md` 在 `.gitignore` 里（**不跟着提交**）。
-- **测试里别拿相对路径当会话目录**：`Agent::new(.., Some(Path::new("x.jsonl")))` 会在**跑测试的 cwd**
+- **测试里别拿相对路径当会话目录**：`Pie::create(&config, Some(Path::new("x.jsonl")), client, tools)` 会在**跑测试的 cwd**
   （仓库根）建出 `x.jsonl/session.jsonl` —— `act` / `hookstem` / `queue` / `veto.jsonl` 那四个垃圾目录
   就是这么被误提交进 git 的（2026-11-24 已 `git rm -r --cached` 清掉；4 处改成 `fixture.dir.join("session")`，
   跑完全量测试确认不再生成）。任何要落盘的路径都走 `Fixture` / `tmp` 的临时目录。
@@ -441,8 +392,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 
 ### 行为约定（别当 bug 报）
 
-- **SDK 的 `chat()` 不自动落盘**（2026-11-22 定位）：要显式 `p.save()`（核心库 `Pie::save`，绑定已补）；
-  `persist(id)` 只给目录不写文件；子任务那边 `run_child` 自己调 `probe.save()`，所以子会话有文件。
+- 持久会话在运行时自动追加消息。暂存会话要保留到下次启动，需要调用 `p.save()`。
 - **子会话默认跟随父的工具集**（`fork(..)` 不设 `.tools(..)` 就跟随）：拿它写数据/合成文本时要
   `.tools(pie.Registry())`（空表 = 零工具），否则模型会去 `ls`/`read` 整个仓库（实测一条 35 次 bash）。
 - **`timeout_seconds` 只有一个口径：静默期**（2026-11-22 统一）。流式 = 两个数据块之间（`stream.next()`
@@ -451,7 +401,7 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
   计时器在请求**第一次被 poll**（= 真发出去）时才创建。重试是**每次尝试各自计时**（`max_retries=5`
   最坏 ≈ 6 分钟）。**例外（未实施）**：文档上传服务端「解析完才回响应、中途零字节」→ 要 `max(它, 300)`
   且 `Timeout`/`504` 不重试，见 §4「Files API：文档支持」。
-- **SDK 默认 `stream = true`**（2026-11-22 用户定；`Inner.stream`）。`Pie::chat` 走流式
+- **SDK 默认 `stream = true`**。`Pie::chat` 走流式
   → `timeout_seconds` 按“等不到数据”计，每块重置；要回非流式 `p.stream(false)`（Python 已绑 `p.stream(False)`）。
   **`Pie::llm` 那条路（`llm/json/choose`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
 - **非流式救不了“服务端算完才发”**：真非流式后端中途没有字节，高思考/长输出照样撞满；这就是默认开流式
@@ -472,8 +422,8 @@ stream, model, max_tokens, temperature }`）；`Pie` 的默认值（`model` / `t
 | **叙事**（会就地刷新 / 会撤销 / 是增量） | `crate::ui` | `ui::progress(key, Option<&str>)` / `ui::retry` / `ui::stream` → 同一个 sink 上的 `ui::Msg::Notice` | 没装 sink 就丢掉（CLI / TUI 自己装） |
 
 - **`Chat` 一个字节的 UI 都不写**（2026-12-11）：没有进度行、没有 spinner、没有工具状态区 ——
-  轮次 / 耗时 / 步数在 `ChatOutcome`（`texts` / `steps`），要看“现在在干什么”就订阅事件
-  （`Agent::on("tool/*", ...)`，每个调用按 `call_id` 关联）。
+  各轮答案和步骤数在 `ChatOutcome`（`texts` / `steps`），耗时在 `turn/completed`，要看“现在在干什么”就订阅事件
+  （`Pie::on("tool/*", ...)`，每个调用按 `call_id` 关联）。
   想给 CLI 加一行“正在干什么”，那是前端自己的事，不要塞回 `Chat`。
 - **叙事（进度 / 流式 / 重试）只由工具层发**：`exec` 的进度与 `stream`、`llm` 的重试帧
   由前端选择如何展示。会话工具的流式输出走 `tool/delta`，独立工具仍可用 `ui::stream`。

@@ -812,13 +812,13 @@ async fn run(cli: Cli) -> i32 {
                     )
                     .await
                 {
-                    Ok(answer) => {
+                    Ok(output) => {
                         // **被 cancel 的一轮**：不算“跑完了”。`once` 也不退出 —— 转“等消息”
                         // （写 `.idle` 标记，父侧 `wait`/`status` 靠它一眼看出“它在等我说话”）。
                         // 要不要收场由人/调用方决定（`/send` 继续，或 `/exit` 杀掉）。
-                        cancelled = answer.trim() == pie::cancel::CANCEL_TEXT;
+                        cancelled = output.status == pie::event::TurnStatus::Cancelled;
                         if !cli.resident && !cancelled {
-                            dump_result(&agent, &answer, mode, cli.stat, stream);
+                            dump_result(&agent, &output.answer, mode, cli.stat, stream);
                         }
                     }
                     Err(e) => {
@@ -877,8 +877,8 @@ async fn run(cli: Cli) -> i32 {
         )
         .await
     {
-        Ok(answer) => {
-            dump_result(&agent, &answer, mode, cli.stat, stream);
+        Ok(output) => {
+            dump_result(&agent, &output.answer, mode, cli.stat, stream);
             0
         }
         Err(e) => {

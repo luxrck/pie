@@ -131,7 +131,6 @@ struct State {
     corrections: Vec<String>,
     refresh: bool,
     requested: bool,
-    limit: bool,
 }
 
 impl State {
@@ -470,7 +469,6 @@ async fn run(args: Args) -> Result<(), String> {
         corrections: Vec::new(),
         refresh: false,
         requested: false,
-        limit: false,
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
     let mut agent = match saved.as_deref() {
@@ -603,12 +601,7 @@ async fn run(args: Args) -> Result<(), String> {
         s.requested = true;
         Ok(())
     })?;
-    let end = state.clone();
-    let _done = agent.on("turn/completed", move |event, _| {
-        end.lock().unwrap().limit = event.data["status"] == "max_steps_reached";
-        Ok(())
-    })?;
-    let answer = agent
+    let output = agent
         .turn(
             task.as_str(),
             Some(args.max_steps as usize),
@@ -622,12 +615,12 @@ async fn run(args: Args) -> Result<(), String> {
     if let Err(error) = &end.frame {
         return Err(error.clone());
     }
-    let answer = answer.map_err(|e| e.to_string())?;
-    if end.limit {
+    let output = output.map_err(|e| e.to_string())?;
+    if output.status == pie_core::event::TurnStatus::MaxStepsReached {
         return Err(format!("已达到 {} 步上限，停止执行", args.max_steps));
     }
     if !transcript.lock().unwrap().final_streamed {
-        println!("{answer}");
+        println!("{}", output.answer);
     }
     Ok(())
 }
