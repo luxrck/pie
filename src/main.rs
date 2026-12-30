@@ -697,7 +697,7 @@ async fn run(cli: Cli) -> i32 {
         }
         Some(
             agent
-                .bus_handle()
+                .bus
                 .sink("message/delta", |event| {
                     if let Some(text) = event.data["delta"].as_str() {
                         print!("{text}");
@@ -726,14 +726,14 @@ async fn run(cli: Cli) -> i32 {
         };
         #[cfg(windows)]
         if std::env::var_os("PIE_TASK_PARENT").is_some()
-            && let Err(e) = pie::cancel::listen_for_interrupt(agent.cancel_handle())
+            && let Err(e) = pie::cancel::listen_for_interrupt(agent.cancel.clone())
         {
             eprintln!("无法监听子任务取消事件：{e}");
             return 1;
         }
         // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
         // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
-        let Some(_lease) = agent.announce_running() else {
+        let Some(_lease) = agent.lease() else {
             eprintln!(
                 "[session] 无法独占写入会话 {}，已停止",
                 agent.session.path.display()
@@ -753,7 +753,7 @@ async fn run(cli: Cli) -> i32 {
         // **SIGINT = 取消当前回合，不退出**（`/cancel` 就是往这儿发信号）。
         // 没有这一段时 SIGINT 就是“进程直接死”，跟 SIGKILL 没区别 —— 那样 `/cancel` 就没意义了。
         // TUI 不走这条分支（raw mode 下 Ctrl-C 是按键，不是信号）。
-        let cancel_handle = agent.cancel_handle();
+        let cancel_handle = agent.cancel.clone();
         let _sigint = tokio::spawn(async move {
             loop {
                 if tokio::signal::ctrl_c().await.is_err() {
@@ -767,7 +767,7 @@ async fn run(cli: Cli) -> i32 {
             eprintln!("[session] {}", agent.session.path.display());
             // 只恢复/建个文件：打印状态即可（交互式 REPL 属 TUI 那一块）
             if cli.stat {
-                eprintln!("{}", agent.usage_report());
+                eprintln!("{}", pie::commands::status(&agent));
             }
             return match agent.save() {
                 Ok(()) => 0,
@@ -823,8 +823,8 @@ async fn run(cli: Cli) -> i32 {
                     }
                 }
             }
-            // 取消信号只属于刚结束的回合。等信时保留它会让 next_inbox 一直立即返回。
-            agent.cancel_handle().reset();
+            // 取消信号只属于刚结束的回合。等信时保留它会让 inbox.poll 一直立即返回。
+            agent.cancel.reset();
             if !cli.resident && !input.trim().is_empty() {
                 if !cancelled {
                     return 0;
@@ -842,7 +842,12 @@ async fn run(cli: Cli) -> i32 {
             next_resident_input(
                 &mut input,
                 agent
-                    .next_inbox(std::time::Duration::from_millis(200))
+                    .inbox
+                    .poll(
+                        &agent.session.path,
+                        &agent.cancel,
+                        std::time::Duration::from_millis(200),
+                    )
                     .await,
             );
         }
@@ -851,7 +856,7 @@ async fn run(cli: Cli) -> i32 {
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
     // 回合循环现在就在 `Pie::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut agent = Pie::staging(&config, &storage, client, registry);
+    let mut agent = Pie::build(&config, &storage, None, client, registry);
     let _output = stream_output(&agent, mode);
     match agent
         .turn(
@@ -972,7 +977,7 @@ fn dump_result(agent: &Pie, answer: &str, mode: Mode, stat: bool, stream: Option
     println!("{}", result_text(agent, answer, mode, stream));
     if stat {
         // 走 stderr：stdout 的语义只有「结果」（与 `--mode json` 共存不打架）
-        eprintln!("{}", agent.usage_report());
+        eprintln!("{}", pie::commands::status(&agent));
     }
 }
 
@@ -1362,7 +1367,7 @@ fn open_session(
             }
         }
         match found {
-            Some(path) => return Pie::load(&path, config, storage, llm, registry),
+            Some(path) => return pie::Attach::Resume(&path).open(config, storage, llm, registry),
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
@@ -1412,26 +1417,11 @@ fn open_session(
         }
     });
     let Some(path) = &dir else {
-        return Ok(Pie::create(config, storage, None, llm, registry));
+        return pie::Attach::New.open(config, storage, llm, registry);
     };
-    // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
-    // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
-    if path.is_file() {
-        return Err(format!(
-            "{} 是旧格式的会话文件，本版本不再支持（会话现在是一个目录；升级前备份或清空 sessions/）",
-            path.display()
-        ));
-    }
-    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Pie::open` 里（它会先查撞车）。
-    // TUI 的 /cd 会改变进程 cwd，日志和租约必须始终指向打开时的目录。
+    // TUI 的 /cd 可能改变进程 cwd，日志和租约要始终指向打开时的目录。
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let agent = Pie::open_dir(&path, config, storage, llm, registry)?;
-    // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
-    // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if agent.session.header.parent.is_some() {
-        pie::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
-    }
-    Ok(agent)
+    pie::Attach::Dir(&path).open(config, storage, llm, registry)
 }
 
 async fn list_models(config: &config::Config) -> i32 {
@@ -1609,7 +1599,7 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let agent = Pie::staging(&config, &pie::Storage::default(), llm, tools);
+        let agent = Pie::build(&config, &pie::Storage::default(), None, llm, tools);
 
         assert_eq!(
             result_text(&agent, "答案", Mode::Text, None),

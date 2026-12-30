@@ -44,8 +44,7 @@ impl Live {
         let lease = pie_core::Session::acquire_lease(&path)?;
         let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let mut s = if mode == "resume" {
-            Pie::load_with_saved_cwd(
-                &path,
+            pie_core::Attach::Saved(&path).open(
                 &opts.config,
                 &opts.storage,
                 llm,
@@ -56,7 +55,7 @@ impl Live {
             if let Some((source, _)) = parent {
                 config.cwd = Some(source.config.effective_cwd());
             }
-            Pie::create(
+            Pie::build(
                 &config,
                 &opts.storage,
                 Some(&path),
@@ -68,7 +67,7 @@ impl Live {
             s.inherit(history, None);
         }
         // Inline protects the shared server PID from task/cancel and task/exit.
-        s.announce_child(lease)?;
+        s.inline(Some(lease))?;
         let view = Arc::new(Mutex::new(View::new(
             id.clone(),
             out,
@@ -77,15 +76,15 @@ impl Live {
         )));
         view.lock_ok().refresh(&s);
         let sink = Arc::downgrade(&view);
-        s.on_ui(move |m| {
+        s.ctx().ui.install(move |m| {
             if let Some(sink) = sink.upgrade() {
                 sink.lock_ok().ui(m)
             }
         });
         let sink = view.clone();
-        let cancel = s.cancel_handle();
+        let cancel = s.cancel.clone();
         let halt = cancel.clone();
-        let sub = s.bus_handle().sink("*", move |fact| {
+        let sub = s.bus.sink("*", move |fact| {
             let mut v = sink.lock_ok();
             v.fact(fact);
             if fact.topic == Topic::TurnStarted && v.closing {
@@ -93,9 +92,9 @@ impl Live {
             }
         })?;
         if let Some((p, _)) = parent {
-            p.bus_handle().session_forked(&id);
+            p.bus.session_forked(&id);
         }
-        s.bus_handle().session_opened(mode);
+        s.bus.session_opened(mode);
         let tasks = s.state.get_or_init(task::Tasks::default);
         Ok(Self {
             view,
@@ -153,7 +152,7 @@ impl Live {
                 // 保持 Pie 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
                 if !v.closing
                     && error.is_none()
-                    && !s.cancel_handle().is_cancelled()
+                    && !s.cancel.is_cancelled()
                     && let Some(item) = s.follow_up.next_turn(false)
                 {
                     v.finish(None);

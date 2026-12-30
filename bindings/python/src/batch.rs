@@ -76,7 +76,7 @@ impl PyPie {
     }
     pub(crate) fn wrap(inner: Pie) -> Self {
         Self {
-            cancel: inner.cancel_handle(),
+            cancel: inner.cancel.clone(),
             inner: Arc::new(RwLock::new(inner)),
             callback: Default::default(),
         }
@@ -247,14 +247,22 @@ impl PyPie {
     ///
     /// 确认"模型到底看到了什么"就看它（`p.system_prompt()`），不用翻历史。
     fn system_prompt(&self) -> PyResult<String> {
-        Ok(self.read()?.system_prompt())
+        Ok(self
+            .read()?
+            .session
+            .context()
+            .system()
+            .map(|msg| msg.content_text())
+            .unwrap_or_default())
     }
 
     /// 当前 system prompt 的**分节**（`[{name, text}, …]`，顺序即渲染顺序）。
     fn system_sections(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let rows: Vec<serde_json::Value> = self
             .read()?
-            .system_sections()
+            .session
+            .context()
+            .sections()
             .into_iter()
             .map(|(name, text)| serde_json::json!({"name": name, "text": text}))
             .collect();
@@ -268,12 +276,12 @@ impl PyPie {
 
     /// 会话 id（还没会话 → `None`）。
     fn session_id(&self) -> PyResult<Option<String>> {
-        Ok(self.read()?.session_id())
+        Ok(self.read()?.session.id())
     }
 
     /// 会话目录（还没会话 / 临时会话 → `None`）。
     fn session_dir(&self) -> PyResult<Option<String>> {
-        Ok(self.read()?.session_dir().map(|p| p.display().to_string()))
+        Ok(self.read()?.session.dir().map(|p| p.display().to_string()))
     }
 
     /// 调用当前模型生成语义摘要，另发一次请求测量用量，返回折叠的消息数。
@@ -314,7 +322,7 @@ impl PyPie {
     /// 严格版历史：没会话 → 抛错；正忙 → 抛错。
     fn try_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let pie = self.read()?;
-        if pie.session_id().is_none() {
+        if pie.session.id().is_none() {
             return Err(pie_error(pie::Error::NoConv));
         }
         let got = pie.history();
@@ -323,7 +331,7 @@ impl PyPie {
 
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
         let pie = self.read()?;
-        if pie.session_id().is_none() {
+        if pie.session.id().is_none() {
             return Err(pie_error(pie::Error::NoConv));
         }
         let sub = pie
@@ -343,20 +351,20 @@ impl PyPie {
         })
     }
 
-    /// 一套内置工具集（按当前配置派生；= Rust `Pie::builtin_tools`）。
+    /// 根据当前配置构建内置工具集。
     fn builtin_tools(&self) -> PyResult<crate::PyRegistry> {
         Ok(crate::PyRegistry {
             inner: crate::tools::configured_tools(&self.read()?.config),
         })
     }
 
-    /// **宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
+    /// **宣告“这条会话正在跑”**（= Rust `Pie::inline`）：写 `session/state (runtime)`
     /// （`inline: true`）+ 持 `.running` 租约，让 TUI 的 `/task` / `/tab` / `/info` 看得见它。
     ///
     /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。
     /// `exec` 内核用它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`）。
     fn announce(&self) -> PyResult<bool> {
-        Ok(self.write()?.announce_inline())
+        Ok(self.write()?.inline(None).is_ok())
     }
 
     /// 同配置、独立的空会话。首次 save 时持久化。
@@ -411,7 +419,7 @@ impl PyPie {
     ///
     /// 跨项目请另开一条：`Pie.open(repo, Attach::New)` —— 改 ws 只会让「会话在 ws1、行为按 ws2」。
     fn cwd(&self, dir: std::path::PathBuf) -> PyResult<()> {
-        self.write()?.cwd(dir.as_path());
+        self.write()?.cwd(dir.as_path(), pie::SystemSync::Full);
         Ok(())
     }
 

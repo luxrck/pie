@@ -65,7 +65,7 @@ pub mod tools;
 /// **内部模块**（`pub(crate)`）：会话目录树（`IDLE_MARKER` 等）；对外经 `tools::task` 再用。
 pub(crate) mod tree;
 mod turn;
-pub use pie::{ModelCatalog, Pie};
+pub use pie::{ModelCatalog, Pie, SystemSync};
 pub use session::Session;
 pub use turn::{TurnInput, TurnOutput};
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。

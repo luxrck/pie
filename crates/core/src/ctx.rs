@@ -13,7 +13,7 @@ pub struct Ctx {
     /// 与当前 Pie 使用同一组项目和全局数据根。
     pub storage: crate::Storage,
     pub state: Arc<State>,
-    pub(crate) ui: crate::ui::Ui,
+    pub ui: crate::ui::Ui,
     pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
     pub cancel: Option<crate::cancel::Cancel>,
     /// 调用者的标识。普通会话事件使用默认值。

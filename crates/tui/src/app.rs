@@ -179,7 +179,7 @@ pub struct App {
     _session_events: Subscription,
     follow_up: FollowUp,
     follow_mode: FollowUpMode,
-    /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Pie::cancel_handle`，构造时留一份）。
+    /// **停止信号**（`Esc` 触发）——就是会话的取消句柄（`Pie::cancel`，构造时留一份）。
     /// 回合跑着时锁被那个任务握着，**拿不到 `&Pie`** 去调 `session.cancel()`，所以得提前取。
     /// 手动 `!cmd` 与回合**共用它**（跑前 `reset()`）——UI 上只有一个「停」。
     cancel: Cancel,
@@ -304,7 +304,7 @@ pub struct App {
     /// 住在 [`Self::popovers`] 的 `Ask` 层里（队首在显示）。
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
     ///
-    /// 从 `State` 那个槽里取（`Pie::attach_routes` 已经装好），所以**不需要
+    /// 从 `State` 那个槽里取（`Pie::build` 已经装好），所以**不需要
     /// 会话锁**：回合跑着的时候按键也能进 guest。
     #[cfg(feature = "wasm")]
     wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>>,
@@ -377,7 +377,7 @@ impl App {
         // 把会话事件接进 UI 主循环：监听者只往 channel 一丢（不阻塞回合）。
         // 订阅凭据挂在 `App` 上 —— 它一 drop 就退订，所以和 App 同寿。
         let session_events = agent
-            .bus_handle()
+            .bus
             .sink("*", {
                 let tx = tx.clone();
                 move |event| {
@@ -405,7 +405,7 @@ impl App {
                 }
             })
             .expect("public events");
-        let cancel = agent.cancel_handle();
+        let cancel = agent.cancel.clone();
         let lean = agent.config.tui.lean;
         let live_output = agent.config.tui.live_output;
         let storage = agent.storage.clone();
@@ -2083,7 +2083,7 @@ impl App {
         // 都会弹出的一行，“哪些没变”属于文档的事 —— 把人天天看的东西写成一整句长文案只会让人
         // 不再读它。
         self.with_session_mut("切工作目录", |s| {
-            s.adopt_process_cwd();
+            s.cwd(&cwd, pie_core::SystemSync::Runtime);
             format!("已切换工作目录：{}{tail}", cwd.display())
         });
         // `@` 补全的索引与补全会话都是按旧 cwd 建的 → 作废，下次用会在新目录重建
@@ -2093,11 +2093,11 @@ impl App {
 
     /// `/status`：用量报告进**面板**（只读快照，不进消息流）。
     ///
-    /// `usage_report()` 要 `&Pie` —— 回合进行中锁被那一轮持着（`try_lock` 拿不到）
+    /// `commands::status` 要 `&Pie` —— 回合进行中锁被那一轮持着（`try_lock` 拿不到）
     /// → 跟其它要锁的命令一样：忙时不可用（toast，不吐默）。
     fn status_panel(&mut self) {
         let text = match self.session.try_lock() {
-            Ok(guard) => Some(guard.usage_report()),
+            Ok(guard) => Some(pie_core::commands::status(&guard)),
             Err(_) => None,
         };
         match text {
@@ -2227,7 +2227,7 @@ impl App {
         let shells = self.shells.clone();
         let session = self.session.clone();
         tokio::spawn(async move {
-            let bus = session.lock().await.bus_handle();
+            let bus = session.lock().await.bus.clone();
             let id = bus.manual_bash_started(&cmd);
             let (status, body) = exec_shell(&cmd, &cancel, &shells).await;
             let outcome = match status {
@@ -3213,12 +3213,22 @@ impl App {
         let session = self.session.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
+            let catalog = pie_core::ModelCatalog::default();
+            let client = {
+                let mut guard = session.lock().await;
+                guard.catalog(Some(catalog.clone()));
+                guard.llm.clone()
+            };
+            let Ok(infos) = client.models().await else {
+                session.lock().await.catalog(None);
+                return;
+            };
+            let ids = infos.iter().map(|m| m.id.clone()).collect();
+            let _ = catalog.set(infos);
+            let _ = tx.send(UiEvent::Models(ids));
             let mut guard = session.lock().await;
-            if let Ok(models) = guard.models().await {
-                let _ = tx.send(UiEvent::Models(models));
-                // 顺手取当前模型的思考档位（服务端 `effort.supported_levels`）
-                let _ = tx.send(UiEvent::ThinkingLevels(guard.reasoning_efforts()));
-            }
+            guard.catalog(Some(catalog));
+            let _ = tx.send(UiEvent::ThinkingLevels(guard.reasoning_efforts()));
         });
     }
 
@@ -4297,11 +4307,45 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, rx) = App::new(
-            Pie::staging(&config, &pie_core::Storage::default(), llm, tools),
+            Pie::build(&config, &pie_core::Storage::default(), None, llm, tools),
             None,
             None,
         );
         (app, rx)
+    }
+
+    #[tokio::test]
+    async fn slow_model_listing_does_not_lock_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Duration, timeout};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, mut rx) = app_with_rx_for(Config {
+            base_url: format!("http://{}", server.local_addr().unwrap()),
+            max_retries: 0,
+            ..Config::default()
+        });
+        app.spawn_fetch_models();
+        timeout(Duration::from_secs(5), async {
+            let (mut conn, _) = server.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(conn.read(&mut buf).await.unwrap() > 0);
+            assert!(app.session.try_lock().is_ok());
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                r#"{"data":[{"id":"demo"}]}"#
+            );
+            conn.write_all(response.as_bytes()).await.unwrap();
+            conn.shutdown().await.unwrap();
+            while let Some(event) = rx.recv().await {
+                if let UiEvent::Models(ids) = event {
+                    assert_eq!(ids, ["demo"]);
+                    return;
+                }
+            }
+            panic!("没有收到模型列表");
+        })
+        .await
+        .unwrap();
     }
 
     /// 同上，但目录自己指定（要往 `<会话目录>/children` 里造假 task 时用）。
@@ -4313,7 +4357,7 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
-            Pie::create(
+            Pie::build(
                 &config,
                 &pie_core::Storage::at(dir),
                 Some(&dir.join("s")),
@@ -4335,7 +4379,9 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
-            Pie::create(&config, &pie_core::Storage::default(), None, llm, tools),
+            pie_core::Attach::New
+                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .unwrap(),
             None,
             None,
         );
@@ -5076,7 +5122,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::staging(&config, &pie_core::Storage::default(), llm, tools);
+        let mut session = Pie::build(&config, &pie_core::Storage::default(), None, llm, tools);
         session.inherit(
             &[
                 pie_core::llm::Message::user("上次的问题"),
@@ -5107,7 +5153,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::staging(&config, &pie_core::Storage::default(), llm, tools);
+        let mut session = Pie::build(&config, &pie_core::Storage::default(), None, llm, tools);
         session.inherit(
             &[
                 pie_core::llm::Message::user("第一句"),
@@ -6660,7 +6706,7 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let mut app = App::new(
-            Pie::staging(&config, &pie_core::Storage::default(), llm, tools),
+            Pie::build(&config, &pie_core::Storage::default(), None, llm, tools),
             None,
             None,
         )
@@ -8182,7 +8228,9 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).unwrap();
         let tools = pie_core::tools::Registry::new(Default::default());
         App::new(
-            Pie::create(&config, &pie_core::Storage::at(dir), None, llm, tools),
+            pie_core::Attach::New
+                .open(&config, &pie_core::Storage::at(dir), llm, tools)
+                .unwrap(),
             None,
             None,
         )
@@ -8297,7 +8345,7 @@ mod tests {
             app.snapshot.prompt_tokens
         );
         let s = app.session.try_lock().expect("空闲");
-        assert!(s.usage_report().contains("尚无 API 上报"));
+        assert!(pie_core::commands::status(&s).contains("尚无 API 上报"));
     }
 
     #[test]
@@ -8326,7 +8374,7 @@ mod tests {
             .session
             .try_lock()
             .unwrap()
-            .bus_handle()
+            .bus
             .sink("turn/started", move |_| {
                 ready.send(()).unwrap();
                 gate.lock()
@@ -8454,14 +8502,15 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let mut session = Pie::staging(
+        let mut session = Pie::build(
             &config,
             &pie_core::Storage::default(),
+            None,
             llm,
             pie_core::tools::Registry::new(Default::default()),
         );
         // 模拟 `-r`：历史末尾是一句没人回答的提问
-        session.push_user("接着上次那个 channel 配置的事");
+        session.push("接着上次那个 channel 配置的事");
         let (mut app, mut rx) = App::new(session, None, None);
         // 载入即进「可继续」状态，但**没有**起回合（不花钱）
         assert_eq!(

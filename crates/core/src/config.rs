@@ -791,7 +791,7 @@ pub struct Config {
     /// 运行时属性（不落盘）：**工作区（项目根）** —— `MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取。
     ///
     /// `None` = 不属于任何项目。谁会设它：
-    ///   - `Pie::at(ws)` / `Pie::load(ws)`：= `ws`（显式，**不往上找**）；
+    ///   - `Pie::open(dir, attach)` 从 dir 查找项目根，找不到时使用 dir。
     ///   - CLI：`-w/--workspace` 显式给 > 启动时自动往上找（[`project_root_at`] + `project_root_markers`）。
     #[serde(skip)]
     pub workspace: Option<PathBuf>,
@@ -1324,7 +1324,7 @@ const CONFIG_KEY_ORDER: &[&str] = &[
     "max_retry_delay_seconds",
     "theme",
     "memory",
-    // 项目根的判定（空数组 = 不自动找，全靠 `-w` / `Pie::at`），跟身份那几行连着
+    // 项目根的判定（空数组 = 不自动找，全靠 `-w` / `Pie::open`），跟身份那几行连着
     "project_root_markers",
     "compaction",
     "files",

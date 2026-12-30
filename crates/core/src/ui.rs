@@ -243,7 +243,7 @@ pub fn status_key(owner: &str, id: &str) -> String {
 /// 会话显式持有，克隆传到 LLM、WASM 和后台读线程。未安装时沿用 CLI/TUI 出口。
 type Receiver = dyn Fn(Msg) + Send + Sync;
 #[derive(Clone, Default)]
-pub(crate) struct Ui {
+pub struct Ui {
     sink: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<Receiver>>>>,
     pub(crate) bus: crate::event::WeakBus,
 }
@@ -259,7 +259,7 @@ impl Ui {
             ..Default::default()
         }
     }
-    pub(crate) fn install(&self, f: impl Fn(Msg) + Send + Sync + 'static) {
+    pub fn install(&self, f: impl Fn(Msg) + Send + Sync + 'static) {
         use crate::sync::WriteExt;
         *self.sink.write_ok() = Some(std::sync::Arc::new(f));
     }

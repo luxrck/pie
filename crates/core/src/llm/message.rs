@@ -378,6 +378,30 @@ pub struct InputAttachment {
 }
 
 impl Message {
+    pub(crate) fn title(&self) -> Option<String> {
+        if !self.starts_turn() || self.source.is_some() {
+            return None;
+        }
+        let text = match &self.content {
+            Some(Content::Parts(parts)) => parts
+                .first()
+                .and_then(ContentPart::text)
+                .unwrap_or_default(),
+            Some(Content::Text(text)) => text,
+            None => "",
+        };
+        crate::session::first_line(text)
+            .or_else(|| self.attachments.first().map(|a| a.name.clone()))
+    }
+
+    pub(crate) fn failure(err: &super::LlmError) -> Message {
+        use crate::context::ERROR_TURN_PREFIX;
+        Message {
+            status: Some(Status::Failed),
+            ..Message::assistant(format!("{ERROR_TURN_PREFIX}{err}"))
+        }
+    }
+
     pub fn visible(&self) -> bool {
         !self.hidden
             && self.role != "system"
@@ -395,7 +419,7 @@ impl Message {
     ///
     /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`super::LlmError::Incomplete`]）。
     /// **这种消息绝不能进历史** —— 回放时服务端判 `content or tool_calls must be set`（400），
-    /// 于是之后每一轮都失败，整个会话报废。写入口（`Pie::turn`）拦一次，读入口（`Pie::load`）
+    /// 于是之后每一轮都失败，整个会话报废。写入口（`Pie::turn`）拦一次，读入口（`Attach::open`）
     /// 和每次发请求前再清一次（老会话 / 手改过的文件也救得回来）。
     pub fn is_empty_assistant(&self) -> bool {
         self.role == "assistant"

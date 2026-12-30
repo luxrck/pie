@@ -13,13 +13,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::llm::{Content, Message, ToolCall};
+use crate::llm::{Content, ContentPart, Message, ToolCall};
+
+pub(crate) const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）";
 
 /// 模型请求失败时补进历史的那条 assistant 消息的前缀（与 `cancel::CANCEL_TEXT` 同款用途：
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
 pub const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 
-/// 这条消息是「请求失败」的收尾消息（`Pie::push_error_turn` 写的）吗？
+/// 这条消息是「请求失败」的收尾消息吗？
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
@@ -104,6 +106,37 @@ pub struct Context {
 }
 
 impl Context {
+    pub(crate) fn cancelled_calls(&self) -> Vec<Message> {
+        self.pending_calls()
+            .map(|call| {
+                let mut message =
+                    Message::tool_result(&call.id, &call.function.name, crate::cancel::CANCEL_TEXT);
+                message.status = Some(crate::tools::Status::Cancelled);
+                message
+            })
+            .collect()
+    }
+
+    // 成批投递工具附件。恢复时也从已提交的结果重建，避免遗漏先完成的调用。
+    pub(crate) fn attachments(&self) -> Option<Message> {
+        let messages = self.messages();
+        let start = messages
+            .iter()
+            .rposition(|m| m.role != "tool")
+            .map_or(0, |i| i + 1);
+        let mut files = Vec::new();
+        for msg in &messages[start..] {
+            if let Some(Content::Parts(parts)) = &msg.tool_files {
+                for part in parts {
+                    if let ContentPart::Attachment(file) = part {
+                        files.push(file.clone());
+                    }
+                }
+            }
+        }
+        (!files.is_empty()).then(|| Message::user_with_attachments(ATTACHMENTS_NOTE, &files))
+    }
+
     pub fn new(first: Message) -> Self {
         Self {
             messages: vec![first],
@@ -112,6 +145,30 @@ impl Context {
 
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
+    ///
+    /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
+    pub fn sections(&self) -> Vec<(String, String)> {
+        let Some(system) = self.system() else {
+            return vec![];
+        };
+        match &system.sections {
+            Some(sections) => sections
+                .iter()
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| (s.name.clone(), s.text.clone()))
+                .collect(),
+            None => {
+                let text = system.content_text();
+                if text.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![(crate::config::PREAMBLE.into(), text)]
+                }
+            }
+        }
     }
 
     pub fn system(&self) -> Option<&Message> {

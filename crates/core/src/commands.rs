@@ -1,5 +1,6 @@
 //! TUI 与 Server 共用的命令定义和参数规则。
-use std::path::PathBuf;
+use crate::config;
+use std::path::{Path, PathBuf};
 
 /// 命令补全候选：(命令, 说明)。
 ///
@@ -145,4 +146,96 @@ pub fn catalog() -> serde_json::Value {
     removed.insert("paste", "请直接粘贴图片或点 ＋ 添加附件");
     removed.insert("quit", "请用 /exit 关闭当前会话");
     json!({"commands":commands,"removed":removed})
+}
+
+pub(crate) fn report_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{share}");
+        }
+        if rest.as_bytes().get(1..3) == Some(b":\\") {
+            return rest.to_owned();
+        }
+    }
+    text.into_owned()
+}
+
+/// CLI、TUI、Server 和 Python 共用的会话状态文本。
+pub fn status(pie: &crate::Pie) -> String {
+    let limit = pie.config.context_budget();
+    // 显示**生效值**（被服务端上限夹过的那个）：与 `context_budget()` 同一口径
+    let reserved = match pie.config.effective_reserved_tokens() {
+        Some(n) => config::thousands(n as i64),
+        None => "服务端默认".to_string(),
+    };
+    // 各角色**条数**（不是 token：不做估算，token 只有服务端上报那一个来源）
+    let mut roles: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for m in pie.session.context().messages() {
+        *roles.entry(m.role.clone()).or_default() += 1;
+    }
+    let roles_txt = roles
+        .iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    let mut parts: Vec<String> = Vec::new();
+    let journal = pie.session.path.join(crate::entry::FILE);
+    if journal.is_file() {
+        parts.push(format!("会话文件：{}", report_path(&journal)));
+    }
+    // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
+    // 要全路径就看这里。
+    parts.push(format!(
+        "工作目录：{}",
+        report_path(&pie.config.effective_cwd())
+    ));
+    match pie.session.usage.prompt_tokens {
+        Some(reported) => {
+            let pct = if limit > 0 {
+                reported as f64 * 100.0 / limit as f64
+            } else {
+                0.0
+            };
+            parts.push(format!(
+                "当前上下文占用（API 上报）：{} / {} tokens ({pct:.1}%)",
+                config::thousands(reported),
+                config::thousands(limit as i64)
+            ));
+        }
+        None => parts.push("当前上下文占用：尚无 API 上报".to_string()),
+    }
+    parts.push(format!(
+        "软阈值 {} ({:.0}%)",
+        config::thousands(pie.config.soft_limit() as i64),
+        pie.config.soft_ratio() * 100.0
+    ));
+    parts.push(format!(
+        "输入预算 {} = 上下文窗口 {} − 输出预留 {reserved}",
+        config::thousands(limit as i64),
+        config::thousands(pie.config.effective_context_window() as i64)
+    ));
+    parts.push(format!("各角色条数：{roles_txt}"));
+
+    let records = pie.session.compactions();
+    let windows = pie.session.windows().count();
+    let folded = records.iter().map(|c| c.folded as i64).sum::<i64>();
+    let bytes = records
+        .iter()
+        .filter_map(|c| std::fs::metadata(&c.path).ok())
+        .map(|meta| meta.len() as i64)
+        .sum::<i64>();
+    parts.push(format!(
+        "上下文压缩：语义摘要 {} 次，归档 {windows} 次，折叠原文 {} 条，落盘原文 {} 字节",
+        records.len() - windows,
+        config::thousands(folded),
+        config::thousands(bytes)
+    ));
+    parts.push(format!(
+        "API 用量：\n{}",
+        serde_json::to_string_pretty(&pie.session.usage.snapshot()).unwrap_or_default()
+    ));
+    parts.join("\n")
 }

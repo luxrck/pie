@@ -469,16 +469,13 @@ async fn run(args: Args) -> Result<(), String> {
         requested: false,
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
-    let mut agent = match saved.as_deref() {
-        Some(dir) => Pie::create(&config, &storage, Some(dir), llm, tools),
-        None => Pie::staging(&config, &storage, llm, tools),
-    };
+    let mut agent = Pie::build(&config, &storage, saved.as_deref(), llm, tools);
     if agent.session.is_durable() {
         agent.save()?;
     }
     let interactive = io::stdout().is_terminal() && io::stderr().is_terminal();
     let transcript = Arc::new(Mutex::new(output::Transcript::default()));
-    let bus = agent.bus_handle();
+    let bus = agent.bus.clone();
     let model_start = Arc::new(Mutex::new(None::<Instant>));
     let mut subscriptions = Vec::new();
     for topic in [

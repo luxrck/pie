@@ -9,6 +9,7 @@ use crate::Ctx;
 use crate::llm::Message;
 use crate::sync::{ReadExt, WriteExt};
 use serde::Serialize;
+use serde_json::{Value, json};
 
 // ---------------------------------------------------------------- 传输增量（模型层内）
 
@@ -287,6 +288,64 @@ impl WeakBus {
 }
 
 impl EventBus {
+    pub(crate) fn message(&self, message: &Message, draft: Option<(String, usize)>) {
+        if message.visible() {
+            self.emit(Topic::MessageCompleted, || {
+                let (message_id, attempt) = draft.unwrap_or_else(|| (self.id("m"), 1));
+                json!({
+                    "message_id":message_id, "attempt":attempt, "entry_id":message.id,
+                    "status":"completed", "message":crate::session::visible_message(message)
+                })
+            });
+        }
+        if let Some(id) = &message.input_id
+            && message.follow_up.is_some()
+        {
+            self.emit(
+                Topic::InputConsumed,
+                || json!({"input_id":id,"mode":message.follow_up}),
+            );
+        }
+    }
+
+    pub(crate) fn input(
+        &self,
+        input: &mut String,
+        mode: Option<crate::config::FollowUpMode>,
+    ) -> Result<(), String> {
+        let mut ev = self.dispatch(
+            Topic::InputSubmitted,
+            json!({"input":input,"mode":mode}),
+            true,
+        )?;
+        if let Value::String(text) = ev.data["input"].take() {
+            *input = text;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step(&self, id: &str, step: usize) -> Result<Event, String> {
+        let input = self.dispatch(Topic::StepStarted, json!({"turn_id":id,"step":step}), true)?;
+        if input.replace_history {
+            if input.messages.is_empty()
+                || input.messages.iter().any(|m| {
+                    !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool")
+                        || (m.content.is_none() && m.tool_calls.is_none())
+                })
+            {
+                return Err("step/started 替换输入需要有效的消息列表".into());
+            }
+        } else if input.messages.iter().any(|m| {
+            m.role != "user"
+                || m.tool_calls.is_some()
+                || m.tool_call_id.is_some()
+                || m.content.is_none()
+        }) {
+            return Err("step/started 仅可追加临时 user 消息".into());
+        }
+        Ok(input)
+    }
+
     // 前端只报告它实际负责的生命周期，原始事件发送接口留在核心内部。
     #[doc(hidden)]
     pub fn session_opened(&self, mode: &str) {

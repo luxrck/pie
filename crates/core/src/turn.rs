@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, FollowUpMode};
-use crate::context::{Context, ERROR_TURN_PREFIX};
+use crate::context::Context;
 use crate::event::{Event, EventBus, Topic, TurnStatus};
 use crate::llm::{
     Attachment, ChunkEvent, Content, ContentPart, InputAttachment, LlmClient, LlmError, LlmResult,
@@ -17,8 +17,6 @@ use crate::sync::LockExt;
 use crate::tools::{self, Ctx, Registry, Status, ToolOutput};
 use futures_util::stream::{self, StreamExt};
 use std::path::Path;
-
-pub(crate) const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）";
 
 /// 一轮从用户输入、已有消息或上次未完成的提问开始。
 pub enum TurnInput {
@@ -268,52 +266,6 @@ pub struct TurnOutput {
     pub status: TurnStatus,
 }
 
-pub(crate) fn input_title(message: &Message) -> Option<String> {
-    if !message.starts_turn() || message.source.is_some() {
-        return None;
-    }
-    let text = match &message.content {
-        Some(Content::Parts(parts)) => parts
-            .first()
-            .and_then(ContentPart::text)
-            .unwrap_or_default(),
-        Some(Content::Text(text)) => text,
-        None => "",
-    };
-    crate::session::first_line(text).or_else(|| message.attachments.first().map(|a| a.name.clone()))
-}
-
-pub(crate) fn publish(bus: &EventBus, message: &Message, draft: Option<(String, usize)>) {
-    if message.visible() {
-        bus.emit(Topic::MessageCompleted, || {
-            let (message_id, attempt) = draft.unwrap_or_else(|| (bus.id("m"), 1));
-            json!({
-                "message_id":message_id, "attempt":attempt, "entry_id":message.id,
-                "status":"completed", "message":crate::session::visible_message(message)
-            })
-        });
-    }
-    if let Some(id) = &message.input_id
-        && message.follow_up.is_some()
-    {
-        bus.emit(
-            Topic::InputConsumed,
-            || json!({"input_id":id,"mode":message.follow_up}),
-        );
-    }
-}
-
-pub(crate) fn cancelled_calls(context: &Context) -> Vec<Message> {
-    context
-        .pending_calls()
-        .map(|call| {
-            let mut message = Message::tool_result(&call.id, &call.function.name, CANCEL_TEXT);
-            message.status = Some(Status::Cancelled);
-            message
-        })
-        .collect()
-}
-
 impl Turn<'_> {
     pub(crate) async fn submit(&self, input: &mut TurnInput) -> Result<(), LlmError> {
         let (text, id) = match input {
@@ -324,7 +276,7 @@ impl Turn<'_> {
             TurnInput::User(text, _) => (text, None),
             _ => return Ok(()),
         };
-        if let Err(error) = submitted(&self.bus, text, id.map(|_| FollowUpMode::Queue)) {
+        if let Err(error) = self.bus.input(text, id.map(|_| FollowUpMode::Queue)) {
             self.follow_up.finish(TurnStatus::Failed);
             if let Some(id) = id {
                 self.bus
@@ -343,7 +295,7 @@ impl Turn<'_> {
         input: Option<TurnInput>,
         mut on_message: impl FnMut(Message) -> Result<Arc<Context>, LlmError> + Send,
     ) -> Result<ControlFlow<String, Option<LlmError>>, LlmError> {
-        let bus = &self.bus;
+        let bus = self.bus.clone();
         // 并发工具按调用顺序插入 Context，刚写入的结果未必是最后一条。
         let mut append = |msg: Message, draft| {
             let call = msg.tool_call_id.clone();
@@ -358,7 +310,7 @@ impl Turn<'_> {
                 next.messages().last()
             }
             .ok_or_else(|| LlmError::Protocol("消息回调未返回已提交的消息".into()))?;
-            publish(bus, stored, draft);
+            bus.message(stored, draft);
             Ok::<_, LlmError>(next)
         };
         let mut answer = None;
@@ -368,8 +320,11 @@ impl Turn<'_> {
                 TurnInput::Queued(item) => vec![self.queued(item)?],
                 TurnInput::Messages(messages) => messages,
                 TurnInput::Retry => {
-                    if context.pending_calls().next().is_none() {
-                        context = deliver(context, &mut |m| append(m, None))?;
+                    if context.pending_calls().next().is_none()
+                        && let Some(files) = context.attachments()
+                    {
+                        drop(context);
+                        context = append(files, None)?;
                     }
                     if !context.messages().iter().any(|m| m.role == "user") {
                         answer = Some(String::new());
@@ -379,7 +334,7 @@ impl Turn<'_> {
             };
             for msg in messages {
                 if self.ctx.session.title.is_empty()
-                    && let Some(title) = input_title(&msg)
+                    && let Some(title) = msg.title()
                 {
                     self.ctx.session.title = title;
                 }
@@ -439,7 +394,7 @@ impl Turn<'_> {
                         break;
                     };
                     let _ = (&mut item.announced).await;
-                    if let Err(error) = submitted(bus, &mut item.text, Some(item.mode)) {
+                    if let Err(error) = bus.input(&mut item.text, Some(item.mode)) {
                         bus.emit(
                             Topic::InputRemoved,
                             || json!({"input_id":item.id,"error":error}),
@@ -467,14 +422,7 @@ impl Turn<'_> {
                 }
                 self.steps += 1;
                 self.step_started = Some(Instant::now());
-                let input = bus
-                    .dispatch(
-                        Topic::StepStarted,
-                        json!({"turn_id":self.id,"step":self.steps}),
-                        true,
-                    )
-                    .map_err(LlmError::Protocol)?;
-                validate(&input)?;
+                let input = bus.step(&self.id, self.steps).map_err(LlmError::Protocol)?;
                 self.retry = !input.replace_history
                     && self.ctx.config.compaction.as_ref().is_some_and(|c| c.auto);
                 if self.cancel.is_cancelled() {
@@ -496,7 +444,7 @@ impl Turn<'_> {
                 }
                 Err(e) => {
                     drop(context);
-                    append(failed_reply(&e), None)?;
+                    append(Message::failure(&e), None)?;
                     return Err(e);
                 }
                 Ok(None) => self.cancel.cancel(),
@@ -544,13 +492,20 @@ impl Turn<'_> {
             if self.cancel.is_cancelled() {
                 self.status = TurnStatus::Cancelled;
             }
-            finish_step(
-                bus,
-                &self.id,
-                self.steps,
-                self.status,
-                self.step_started.take(),
-            );
+            self.finish();
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if let Some(start) = self.step_started.take() {
+            self.bus.emit(Topic::StepCompleted, || {
+                json!({
+                    "turn_id": self.id,
+                    "step": self.steps,
+                    "status": self.status,
+                    "elapsed_ms": start.elapsed().as_millis()
+                })
+            });
         }
     }
 
@@ -570,12 +525,6 @@ impl Turn<'_> {
     }
 }
 
-pub(crate) fn failed_reply(err: &LlmError) -> Message {
-    Message {
-        status: Some(Status::Failed),
-        ..Message::assistant(format!("{ERROR_TURN_PREFIX}{err}"))
-    }
-}
 impl Ctx {
     pub(crate) fn prepare_files(&self, msgs: &mut [Message]) -> Result<(), LlmError> {
         if let Some(m) = msgs
@@ -833,7 +782,11 @@ impl Turn<'_> {
         if interrupted {
             self.cancel.cancel();
         }
-        deliver(context, on_message)
+        if let Some(files) = context.attachments() {
+            drop(context);
+            return on_message(files);
+        }
+        Ok(context)
     }
 }
 
@@ -856,89 +809,6 @@ impl ToolOutput {
         msg.spill = self.body.spill;
         msg
     }
-}
-
-// 成批投递工具附件。恢复时也从已提交的结果重建，避免遗漏先完成的调用。
-fn deliver(
-    context: Arc<Context>,
-    on_message: &mut impl FnMut(Message) -> Result<Arc<Context>, LlmError>,
-) -> Result<Arc<Context>, LlmError> {
-    let messages = context.messages();
-    let start = messages
-        .iter()
-        .rposition(|m| m.role != "tool")
-        .map_or(0, |i| i + 1);
-    let mut files = Vec::new();
-    for msg in &messages[start..] {
-        if let Some(Content::Parts(parts)) = &msg.tool_files {
-            for part in parts {
-                if let ContentPart::Attachment(file) = part {
-                    files.push(file.clone());
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        return Ok(context);
-    }
-    drop(context);
-    on_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &files))
-}
-
-pub(crate) fn finish_step(
-    bus: &EventBus,
-    id: &str,
-    steps: usize,
-    status: TurnStatus,
-    started: Option<Instant>,
-) {
-    if let Some(start) = started {
-        bus.emit(Topic::StepCompleted, || {
-            json!({
-                "turn_id": id,
-                "step": steps,
-                "status": status,
-                "elapsed_ms": start.elapsed().as_millis()
-            })
-        });
-    }
-}
-
-fn validate(input: &Event) -> Result<(), LlmError> {
-    if input.replace_history {
-        if input.messages.is_empty()
-            || input.messages.iter().any(|m| {
-                !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool")
-                    || (m.content.is_none() && m.tool_calls.is_none())
-            })
-        {
-            return Err(LlmError::Protocol(
-                "step/started 替换输入需要有效的消息列表".into(),
-            ));
-        }
-    } else if input.messages.iter().any(|m| {
-        m.role != "user"
-            || m.tool_calls.is_some()
-            || m.tool_call_id.is_some()
-            || m.content.is_none()
-    }) {
-        return Err(LlmError::Protocol(
-            "step/started 仅可追加临时 user 消息".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn submitted(bus: &EventBus, input: &mut String, mode: Option<FollowUpMode>) -> Result<(), String> {
-    let mut ev = bus.dispatch(
-        Topic::InputSubmitted,
-        json!({"input":input,"mode":mode}),
-        true,
-    )?;
-    if let Value::String(text) = ev.data["input"].take() {
-        *input = text;
-    }
-    Ok(())
 }
 
 impl Turn<'_> {

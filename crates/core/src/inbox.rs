@@ -273,7 +273,7 @@ fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::pat
     ROUTES.lock_ok()
 }
 
-/// 登记一条会话（`Pie::attach_routes` 调；进程内可见）。
+/// 登记一条会话（`Pie::build` 调；进程内可见）。
 pub fn route(dir: &std::path::Path, inbox: Inbox) {
     routes().insert(normalize(dir), inbox);
 }
@@ -476,6 +476,35 @@ impl Inbox {
             self.consumed(msg)
         }
         batch
+    }
+
+    /// **常驻模式**用：等下一批投递（内存队列 + `inbox.jsonl`），最多等 `timeout`。
+    ///
+    /// 返回拼好的文本（多条用空行连）；超时 / 取消 → `None`。**不**推进历史
+    /// （调用方把它当成新一轮的输入交给 `turn`）。
+    pub async fn poll(
+        &self,
+        dir: &std::path::Path,
+        cancel: &crate::cancel::Cancel,
+        timeout: Duration,
+    ) -> Option<String> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let msgs: Vec<_> = self.receive(dir).collect();
+            if !msgs.is_empty() {
+                return Some(
+                    msgs.iter()
+                        .map(|m| m.content_text())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                );
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if cancel.is_cancelled() || left.is_zero() {
+                return None;
+            }
+            tokio::time::sleep(left.min(Duration::from_millis(50))).await;
+        }
     }
 
     /// 一条投递可包含多条消息，每条消息保留投递方身份。

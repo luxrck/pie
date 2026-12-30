@@ -308,8 +308,9 @@ pub fn answer(id: AskId, ans: Answer);
 | 接口 | 位置 |
 | --- | --- |
 | `Pie::on(name, f)` 订阅事件 | `crates/core/src/pie.rs` |
-| `Pie::cancel_handle()` 获取取消信号 | `crates/core/src/pie.rs` |
-| `Pie::bus_handle()` 获取事件总线 | `crates/core/src/pie.rs` |
+| `pie.cancel.clone()` 获取取消信号 | `crates/core/src/pie.rs` |
+| `pie.bus.clone()` 获取事件总线 | `crates/core/src/pie.rs` |
+| `pie.ctx().ui.install(handler)` 注册宿主界面回调 | `crates/core/src/ui.rs` |
 | `Pie::turn(..)` 以独占借用运行一轮 | `crates/core/src/pie.rs` |
 | `Session::context()` 和 `Session::history()` 读取模型上下文和完整历史 | `crates/core/src/session.rs` |
 | `Pie` / `Chat`（进程内 SDK） | `crates/core/src/pie.rs` |

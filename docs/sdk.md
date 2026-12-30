@@ -37,9 +37,13 @@ pie.save()?;
 
 - `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
-- `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config` 读取，候选列表用 `pie.models().await?` 和 `pie.reasoning_efforts()`。请求级选项优先于默认值。
+- `Attach::Resume(path)` 沿用调用者的工作目录。`Attach::Saved(path)` 优先恢复日志中的工作目录，目录失效时沿用调用者的目录。两者都要求日志存在。
+- 已备好客户端和工具的宿主通过 `attach.open(&config, &storage, client, registry)` 打开会话。直接构造新实例时用 `Pie::build(&config, &storage, dir, client, registry)`，`None` 表示暂存，`Some(path)` 指定新会话的目录。
+- `pie.cwd(dir, SystemSync::Full)` 重读项目提示词。`SystemSync::Runtime` 保留项目规则，只在下一轮更新运行时目录，适合 TUI 的 `/cd`。
+- `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config` 读取。用 `pie.llm.models().await?` 查询模型，用 `pie.llm.balance().await?` 查询余额。当前模型支持的档位由 `pie.reasoning_efforts()` 给出。
+- `pie.tools(spec)` 更换整个工具集，`pie.tool(name)` 取得绑定当前会话的单个工具。
 - `pie.session.context().clone()` 保留只读快照。用 `pie.session.context().needs_reply()` 判断是否还有待回复的输入，用 `pie.session.history()` 读取完整转录。
-- `pie.system_prompt()` 和 `pie.system_sections()` 分别返回当前提示词全文和分节。当前窗口占用读 `pie.session.usage.prompt_tokens`。
+- `pie.session.context().system()` 返回可选的系统消息，`sections()` 返回分节。当前窗口占用读 `pie.session.usage.prompt_tokens`，`commands::status(&pie)` 生成状态文本。
 
 ### 指定数据目录
 
@@ -146,7 +150,7 @@ for s in scenes {
     set.spawn(async move {
         let _slot = sem.acquire().await;
         let out = child.chat(format!("为场景 {} 合成 3 条 task", s.id)).await?;
-        Ok::<_, pie::Error>((s.id, out.text, child.session_dir()))
+        Ok::<_, pie::Error>((s.id, out.text, child.session.dir()))
     });
 }
 let mut ok = 0usize;
@@ -251,7 +255,7 @@ let after = output.context;
 
 ## 2. 执行与保存
 
-- 使用 `pie.on(pattern, callback)` 并保留返回的订阅。启动前可取 `pie.cancel_handle()`、`pie.follow_up.clone()` 和 `pie.bus_handle()`，避免在回调里重新锁定会话。
+- 使用 `pie.on(pattern, callback)` 并保留返回的订阅。启动前可取 `pie.cancel.clone()`、`pie.follow_up.clone()` 和 `pie.bus.clone()`，避免在回调里重新锁定会话。
 - `pie.session` 维护文件游标、租约和 [V4 日志](session-state.md)。普通会话逐条追加消息，在回合收尾时提交状态。暂存会话的日志在首次保存时写入。
 - Rust SDK 和 Python 调用相同的多轮调度和单轮逻辑。子会话继承创建时的配置和工具，各自维护历史。父取消会传给运行中的子会话，子取消不会影响父或兄弟。
 
@@ -367,7 +371,7 @@ let msg = Message::user(vec![
   `maturin build -j 16 --release --out target/wheels` +
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
   （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。
-- **测试里别拿相对路径当会话目录**：`Pie::create(&config, Some(Path::new("x.jsonl")), client, tools)` 会在**跑测试的 cwd**
+- **测试里别拿相对路径当会话目录**：`Pie::build(&config, &storage, Some(Path::new("x.jsonl")), client, tools)` 会在**跑测试的 cwd**
   （仓库根）建出 `x.jsonl/session.jsonl` —— `act` / `hookstem` / `queue` / `veto.jsonl` 那四个垃圾目录
   就是这么被误提交进 git 的（2026-11-24 已 `git rm -r --cached` 清掉；4 处改成 `fixture.dir.join("session")`，
   跑完全量测试确认不再生成）。任何要落盘的路径都走 `Fixture` / `tmp` 的临时目录。

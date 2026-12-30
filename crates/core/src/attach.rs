@@ -9,6 +9,8 @@
 //! | [`Attach::Id`] | `-s <名字>`：作用域根 → 全局根找；都没有就在作用域根新建 |
 //! | [`Attach::Dir`] | `-s <路径>`：原样（存在就载入、没有就新建） |
 //!
+//! `Resume` 和 `Saved` 都要求已有日志，分别使用调用者的工作目录和日志中保存的工作目录。
+//!
 //! 两条纪律：
 //! - **纯名字绝不当相对路径**（否则 cwd 里有同名目录就静默投到一个不相干的会话上 ——
 //!   那次就把消息投进了 `<repo>/target/`）；
@@ -33,53 +35,82 @@ pub enum Attach<'a> {
     Id(&'a str),
     /// 按**路径**：原样（存在就载入、没有就新建）。
     Dir(&'a Path),
+    /// 要求日志存在，使用调用者的工作目录。
+    Resume(&'a Path),
+    /// 多会话宿主恢复日志中记录的工作目录。
+    Saved(&'a Path),
 }
 
-/// 按已解析的工作区选择会话。
-pub(crate) fn resolve(
-    attach: &Attach<'_>,
-    config: &config::Config,
-    storage: &crate::Storage,
-    llm: LlmClient,
-    registry: Registry,
-) -> Result<Pie, String> {
-    match attach {
-        Attach::New => Ok(Pie::create(config, storage, None, llm, registry)),
-        Attach::Latest => match latest(config, storage) {
-            Some(dir) => Pie::load(&dir, config, storage, llm, registry),
-            None => {
-                let ws = config
-                    .workspace
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "（无 workspace）".to_string());
-                crate::notice::warn(format!(
-                    "{} 里没有 {ws} 之内的历史会话：开一个新会话",
-                    storage.sessions().display()
-                ));
-                Ok(Pie::create(config, storage, None, llm, registry))
+impl Attach<'_> {
+    /// 使用宿主已有的配置、客户端和工具打开会话。
+    pub fn open(
+        self,
+        config: &config::Config,
+        storage: &crate::Storage,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Pie, String> {
+        let dir = match self {
+            Self::New => None,
+            Self::Latest => match latest(config, storage) {
+                Some(dir) => return Pie::restore(&dir, config, storage, llm, registry, false),
+                None => {
+                    let ws = config.workspace.as_deref().unwrap_or(Path::new("."));
+                    crate::notice::warn(format!(
+                        "{} 里没有 {} 之内的历史会话：开一个新会话",
+                        storage.sessions().display(),
+                        ws.display()
+                    ));
+                    None
+                }
+            },
+            Self::Id(id) => {
+                if id.trim().is_empty() {
+                    return Err("Attach::Id 需要非空的会话名字".into());
+                }
+                if matches!(id, "." | "..")
+                    || id.contains(['/', '\\'])
+                    || Path::new(id).is_absolute()
+                {
+                    return Err(format!(
+                        "Attach::Id 只接受纯名字（{id:?} 看起来像路径）：要按路径打开请用 Attach::Dir"
+                    ));
+                }
+                Some(
+                    config::find_session_dir(storage, id)
+                        .unwrap_or_else(|| storage.session_dir(id)),
+                )
             }
-        },
-        Attach::Id(id) => {
-            if id.trim().is_empty() {
-                return Err("Attach::Id 需要非空的会话名字".to_string());
+            Self::Dir(dir) => Some(dir.to_path_buf()),
+            Self::Resume(dir) | Self::Saved(dir) => {
+                return Pie::restore(
+                    dir,
+                    config,
+                    storage,
+                    llm,
+                    registry,
+                    matches!(self, Self::Saved(_)),
+                );
             }
-            if matches!(*id, "." | "..")
-                || id.contains('/')
-                || id.contains('\\')
-                || Path::new(id).is_absolute()
-            {
-                return Err(format!(
-                    "Attach::Id 只接受纯名字（{id:?} 看起来像路径）：要按路径打开请用 Attach::Dir"
-                ));
-            }
-            // 作用域根优先 → 全局根兜底（与 CLI 的 `-s <纯名字>` 同一套）；
-            // 都没有**就在作用域根新建**（`-s` 的语义：已存在则载入，否则新建）。
-            let dir =
-                config::find_session_dir(storage, id).unwrap_or_else(|| storage.session_dir(id));
-            open_dir(&dir, config, storage, llm, registry)
+        };
+        let Some(dir) = dir else {
+            let path = storage.session_dir(&format!("chat-{}", crate::session::timestamp()));
+            return Ok(Pie::build(config, storage, Some(&path), llm, registry));
+        };
+        if dir.is_file() {
+            return Err(format!(
+                "{} 是旧格式的会话文件，本版本不再支持（会话现在是一个目录；升级前备份或清空 sessions/）",
+                dir.display()
+            ));
         }
-        Attach::Dir(p) => open_dir(p, config, storage, llm, registry),
+        if !dir.join(crate::entry::FILE).exists() && !dir.join("messages.jsonl").exists() {
+            return Ok(Pie::build(config, storage, Some(&dir), llm, registry));
+        }
+        let pie = Pie::restore(&dir, config, storage, llm, registry, false)?;
+        if pie.session.header.parent.is_some() {
+            crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
+        }
+        Ok(pie)
     }
 }
 
@@ -97,29 +128,4 @@ fn latest(config: &config::Config, storage: &crate::Storage) -> Option<PathBuf> 
         }
     }
     None
-}
-
-/// “按目录打开”那条捷径：旧格式文件报错、已存在则载入、没有则新建，并**接管**工具开的子会话。
-fn open_dir(
-    dir: &Path,
-    config: &config::Config,
-    storage: &crate::Storage,
-    llm: LlmClient,
-    registry: Registry,
-) -> Result<Pie, String> {
-    // 旧版会话是**一个 `.jsonl` 文件**：不报错的话会被当成“新建一个同名目录”，
-    // 用户以为打开了旧会话、实际是空的。
-    if dir.is_file() {
-        return Err(format!(
-            "{} 是旧格式的会话文件，本版本不再支持（会话现在是一个目录；升级前备份或清空 sessions/）",
-            dir.display()
-        ));
-    }
-    let agent = Pie::open_dir(dir, config, storage, llm, registry)?;
-    // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
-    // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if agent.session.header.parent.is_some() {
-        crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
-    }
-    Ok(agent)
 }

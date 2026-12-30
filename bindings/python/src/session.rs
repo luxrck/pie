@@ -110,10 +110,10 @@ pub struct PySession {
     inner: std::sync::Arc<TokioMutex<Pie>>,
     /// 会话文件路径（构造后就固定；单拎出来是为了不为了读个路径去抢锁）。
     path: String,
-    /// 当前回合的取消句柄（`Pie::cancel_handle`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
+    /// 当前回合的取消句柄（`Pie::cancel`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
     /// 回合跑着时 `inner` 被锁住，`stop()` 只能靠这份句柄去中断。
     cancel: Cancel,
-    /// 事件出口句柄（`Pie::bus_handle`，构造时拿）——`on()` 靠它订阅，
+    /// 事件出口句柄（`Pie::bus`，构造时拿）——`on()` 靠它订阅，
     /// 于是**不必抢会话锁**（回合跑着时锁在任务手里）。
     bus: EventBus,
     /// `asyncio` 入口登记的事件队列（`aturn` 用；`events()` 读它）。
@@ -126,8 +126,8 @@ impl PySession {
         Self {
             path: agent.session.path.display().to_string(),
             // 取消 / 事件出口句柄要在 `session` 被移进 `Arc` 之前取（字段按书写顺序求值）
-            cancel: agent.cancel_handle(),
-            bus: agent.bus_handle(),
+            cancel: agent.cancel.clone(),
+            bus: agent.bus.clone(),
             inner: std::sync::Arc::new(TokioMutex::new(agent)),
             #[cfg(feature = "asyncio")]
             events_queue: StdMutex::new(None),
@@ -169,7 +169,12 @@ impl PySession {
         parent: Option<&str>,
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let mut agent = Pie::create(&core_config, &config.storage, dir.as_deref(), llm, tools);
+        let dir = dir.unwrap_or_else(|| {
+            config
+                .storage
+                .session_dir(&format!("chat-{}", pie::session::timestamp()))
+        });
+        let mut agent = Pie::build(&core_config, &config.storage, Some(&dir), llm, tools);
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
         agent.session.header.parent = parent.map(|p| pie::entry::Parent {
             session: p.to_string(),
@@ -181,7 +186,7 @@ impl PySession {
     #[staticmethod]
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(Pie::staging(&core_config, &config.storage, llm, tools))
+        Self::wrap(Pie::build(&core_config, &config.storage, None, llm, tools))
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 V4 `session.jsonl`）。
@@ -193,7 +198,8 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Pie::load(Path::new(path), &core_config, &config.storage, llm, tools)
+        pie::Attach::Resume(Path::new(path))
+            .open(&core_config, &config.storage, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -207,7 +213,8 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Pie::open_dir(Path::new(path), &core_config, &config.storage, llm, tools)
+        pie::Attach::Dir(Path::new(path))
+            .open(&core_config, &config.storage, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -245,9 +252,9 @@ impl PySession {
         Ok(self.lock()?.session.title.clone())
     }
 
-    /// `/stat` 那段文本报告。
+    /// `/status` 的文本报告。
     fn usage_report(&self) -> PyResult<String> {
-        Ok(self.lock()?.usage_report())
+        Ok(pie::commands::status(&*self.lock()?))
     }
 
     /// `/clear`：将较早的消息归档到会话目录的 `windows/`，并向模型查询用量，
@@ -288,7 +295,7 @@ impl PySession {
     /// 目录真变了会广播 ``cwd_changed``（``{"type": "cwd_changed", "to": …}``）——
     /// 与 CLI 的 ``/cd`` 不一样：这里**会重拼提示词**（``Pie.cwd`` 同一个口径）。
     fn cwd(&self, path: &str) -> PyResult<()> {
-        self.lock()?.cwd(Path::new(path));
+        self.lock()?.cwd(Path::new(path), pie::SystemSync::Full);
         Ok(())
     }
 
@@ -296,10 +303,10 @@ impl PySession {
     ///
     /// 例：模型这一轮什么都没改，就在历史里补一条 assistant 再跑一个 `aturn`（user 提醒），
     /// 让对话读起来是一次真实往来。
-    /// 补一条 **user** 消息（= Rust `Pie::push_user`）：嵌入方拼历史用，不触发请求。
+    /// 补一条 **user** 消息（= Rust `Pie::push`）：嵌入方拼历史用，不触发请求。
     fn push_user(&self, text: &str) -> PyResult<()> {
         let mut guard = self.lock()?;
-        guard.push_user(text);
+        guard.push(text);
         Ok(())
     }
 
@@ -494,7 +501,7 @@ impl PySession {
         let sink_end = sink;
         // 订阅本会话的事件（凭据随回合一起 drop）
         let subscription = guard
-            .bus_handle()
+            .bus
             .sink("*", move |event: &Fact| {
                 // 事件：只会「往 asyncio 队列里丢」，失败就当没发生（别把回合弄崩）
                 let _ = Python::attach(|py| -> PyResult<()> {
@@ -630,7 +637,7 @@ impl PySession {
         // 订阅本会话的事件：监听者只往 std channel 一丢（`std::sync::mpsc::Sender::send` 是同步的，
         // 不会阻塞回合）。⚠ 凭据交给下面那个任务持有 —— 回合一结束它就 drop → `tx` 随之 drop →
         // 调用线程那侧的 `rx.recv()` 才会断开（否则这里会一直挂着等事件）。
-        let bus = guard.bus_handle();
+        let bus = guard.bus.clone();
         let subscription = on_event.as_ref().map(move |_| {
             bus.sink("*", move |event: &Fact| {
                 let _ = tx.send(event.clone());

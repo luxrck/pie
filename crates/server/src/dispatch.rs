@@ -351,7 +351,7 @@ impl Connection {
                 )?;
                 if let Some(catalog) = &self.models {
                     let mut s = live.idle()?;
-                    s.model_catalog(catalog.clone());
+                    s.catalog(Some(catalog.clone()));
                     live.view.lock_ok().refresh(&s);
                 }
                 let state = live.view.lock_ok().snapshot();
@@ -584,7 +584,7 @@ impl Connection {
                 v.dismiss();
                 json!({"accepted":true})
             }
-            "session/usage" => json!({"report": live()?.idle()?.usage_report()}),
+            "session/usage" => json!({"report": pie_core::commands::status(&*live()?.idle()?)}),
             "task/create" => live()?.create_task(&opts.config, store, p)?,
             "task/info" | "task/history" => {
                 let path = live()?.path.clone();
@@ -635,12 +635,12 @@ impl Connection {
                 let model = matches!(op, pie_core::Op::SetModel { .. });
                 let compact = matches!(op, pie_core::Op::Compact);
                 if compact || save {
-                    s.cancel_handle().reset();
+                    s.cancel.reset();
                 }
                 self.closing.spawn(async move {
                     let result = async {
                         let before = s.session.compactions().len();
-                        s.apply_op(op).await?;
+                        s.apply(op).await?;
                         let folded = s
                             .session
                             .compactions()
@@ -648,7 +648,7 @@ impl Connection {
                             .map(|e| e.folded)
                             .unwrap_or(0);
                         if model && let Some(catalog) = models {
-                            s.model_catalog(catalog);
+                            s.catalog(Some(catalog));
                         }
                         if folded > 0 {
                             s.save()?;
@@ -683,7 +683,7 @@ impl Connection {
                         if !dir.is_dir() {
                             return Err("目录不存在".into());
                         }
-                        s.cwd(&dir);
+                        s.cwd(&dir, pie_core::SystemSync::Full);
                         s.save()?
                     }
                     _ => unreachable!(),
@@ -718,8 +718,7 @@ impl Connection {
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
-        let s = pie_core::Pie::load_with_saved_cwd(
-            &path,
+        let s = pie_core::Attach::Saved(&path).open(
             &opts.config,
             &opts.storage,
             llm,

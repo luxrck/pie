@@ -169,9 +169,10 @@ impl Pie {
     /// 在内存中开始，首次保存才晋升为持久会话。
     pub fn new(config: Config, storage: crate::Storage) -> Result<Self> {
         let client = LlmClient::new(&config)?;
-        Ok(Self::staging(
+        Ok(Self::build(
             &config,
             &storage,
+            None,
             client,
             configured_tools(&config),
         ))
@@ -203,11 +204,13 @@ impl Pie {
             );
         }
         config.cwd = Some(dir);
-        crate::attach::resolve(&attach, &config, storage, client, tools).map_err(Error::Args)
+        attach
+            .open(&config, storage, client, tools)
+            .map_err(Error::Args)
     }
     /// 沿用现有配置、数据根和工具，已有会话不能被静默覆盖。
     pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        if self.session_id().is_some() {
+        if self.session.id().is_some() {
             return Err(Error::Busy);
         }
         let mut pie = Self::resolve(
@@ -221,9 +224,6 @@ impl Pie {
         pie.defaults = self.defaults;
         pie.upstream = self.upstream.clone();
         Ok(pie)
-    }
-    pub fn builtin_tools(&self) -> Registry {
-        configured_tools(&self.config)
     }
     pub fn max_steps(&mut self, n: usize) -> &mut Self {
         self.defaults.max_steps = Some(n);
@@ -246,22 +246,18 @@ impl Pie {
         self
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancel_handle().is_cancelled()
-            || self.upstream.as_ref().is_some_and(|c| c.is_cancelled())
+        self.cancel.is_cancelled() || self.upstream.as_ref().is_some_and(|c| c.is_cancelled())
     }
-    pub async fn balance(&self) -> Result<crate::llm::Balance> {
-        self.llm.balance().await.map_err(Error::Llm)
-    }
-
     pub fn ephemeral(&self) -> Self {
-        let mut child = Self::staging(
+        let mut child = Self::build(
             &self.config,
             &self.storage,
+            None,
             self.llm.clone(),
             self.registry.clone(),
         );
         child.defaults = self.defaults;
-        child.upstream = Some(self.cancel_handle());
+        child.upstream = Some(self.cancel.clone());
         child
     }
     pub fn fork(&mut self, how: Inherit<'_>, name: Name<'_>) -> Result<Self> {
@@ -281,7 +277,7 @@ impl Pie {
                         "子会话名字 {id:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
                     )));
                 }
-                if let Some(dir) = self.session_dir() {
+                if let Some(dir) = self.session.dir() {
                     let child = dir.join("children").join(&key);
                     // 两种“已被占用”：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork
                     // 的还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
@@ -313,7 +309,8 @@ impl Pie {
             None
         };
         let dir = self
-            .session_dir()
+            .session
+            .dir()
             .map(|path| path.join("children").join(&key));
         let lease = dir
             .as_deref()
@@ -329,23 +326,15 @@ impl Pie {
         if let Inherit::Brief(brief) = how {
             config.append_system_prompt.push(brief.text.clone());
         }
-        let mut child = match &dir {
-            Some(path) => Self::create(
-                &config,
-                &self.storage,
-                Some(path),
-                self.llm.clone(),
-                self.registry.clone(),
-            ),
-            None => Self::staging(
-                &config,
-                &self.storage,
-                self.llm.clone(),
-                self.registry.clone(),
-            ),
-        };
+        let mut child = Self::build(
+            &config,
+            &self.storage,
+            dir.as_deref(),
+            self.llm.clone(),
+            self.registry.clone(),
+        );
         child.defaults = self.defaults;
-        child.upstream = Some(self.cancel_handle());
+        child.upstream = Some(self.cancel.clone());
         child.session.header.parent = Some(crate::entry::Parent {
             session: parent.clone(),
         });
@@ -369,10 +358,10 @@ impl Pie {
             child.inherit(&seed, point);
         }
         if let Some(lease) = lease {
-            child.announce_child(lease).map_err(Error::Args)?;
+            child.inline(Some(lease)).map_err(Error::Args)?;
         }
-        self.bus_handle().session_forked(&key);
-        child.bus_handle().session_opened("fork");
+        self.bus.session_forked(&key);
+        child.bus.session_opened("fork");
         Ok(child)
     }
     pub async fn recv(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
@@ -381,8 +370,8 @@ impl Pie {
     pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
         let messages = prompt.into().into_messages();
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
-        let me = self.session_dir().ok_or(Error::NoConv)?;
-        let id = self.session_id().ok_or(Error::NoConv)?;
+        let me = self.session.dir().ok_or(Error::NoConv)?;
+        let id = self.session.id().ok_or(Error::NoConv)?;
         let got = crate::inbox::send(&me, to, &id, &messages, Some(&self.storage.sessions()))
             .map_err(|e| Error::Args(e.to_string()))?;
         // 内存队列 → 收件箱 id；跨进程文件 → 没有 id 可返（`0` = 已投递）
@@ -431,57 +420,13 @@ impl Pie {
                 .to_string(),
         ))
     }
-    pub fn session_id(&self) -> Option<String> {
-        (self.session.is_durable()
-            || self.session.header.parent.is_some()
-            || self.session.context().messages().len() > 1)
-            .then(|| self.session.header.id.clone())
-    }
-    pub fn session_dir(&self) -> Option<PathBuf> {
-        self.session.is_durable().then(|| self.session.path.clone())
-    }
     pub fn history(&self) -> Vec<Message> {
-        if self.session_id().is_some() {
+        if self.session.id().is_some() {
             self.session.history()
         } else {
             Vec::new()
         }
     }
-    /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
-    ///
-    /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
-    pub fn system_prompt(&self) -> String {
-        self.session
-            .context()
-            .system()
-            .map(Message::content_text)
-            .unwrap_or_default()
-    }
-
-    /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
-    ///
-    /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
-    pub fn system_sections(&self) -> Vec<(String, String)> {
-        let Some(system) = self.session.context().system() else {
-            return vec![];
-        };
-        match &system.sections {
-            Some(sections) => sections
-                .iter()
-                .filter(|s| !s.text.trim().is_empty())
-                .map(|s| (s.name.clone(), s.text.clone()))
-                .collect(),
-            None => {
-                let text = system.content_text();
-                if text.trim().is_empty() {
-                    vec![]
-                } else {
-                    vec![(crate::config::PREAMBLE.into(), text)]
-                }
-            }
-        }
-    }
-
     pub fn chat(&mut self, prompt: impl Into<Prompt>) -> Chat<'_> {
         Chat::new(self).chat(prompt)
     }
@@ -662,7 +607,7 @@ impl<'a> Chat<'a> {
             self.pie.tools(reg);
         }
         let pie = self.pie;
-        pie.cancel_handle().reset();
+        pie.cancel.reset();
         let mut texts = Vec::new();
         let mut last = Round::default();
         let mut steps = 0;
@@ -1037,7 +982,7 @@ impl Pie {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let stop = self.cancel_handle();
+        let stop = self.cancel.clone();
         let model = options
             .model
             .clone()
@@ -1438,10 +1383,10 @@ mod tests {
         assert!(!agent.session.path.exists());
         let ws = pie.storage.sessions().join("run-1");
         let agent = agent.attach(&ws, Attach::New).unwrap();
-        let dir = agent.session_dir().expect("落过盘就有目录");
+        let dir = agent.session.dir().expect("落过盘就有目录");
         let id = crate::config::name_of(&dir);
         assert!(id.starts_with("chat-"), "自动名：{id}");
-        assert_eq!(agent.session_id().as_deref(), Some(id.as_str()));
+        assert_eq!(agent.session.id().as_deref(), Some(id.as_str()));
     }
 
     /// **暂存会话**（`Pie::new(config, storage)` / `fork` 在父无落点时的子会话）先不报落点；
@@ -1450,12 +1395,12 @@ mod tests {
     fn a_staging_session_promotes_into_sessions_on_save() {
         let mut p = pie();
         let mut child = p.fork(Inherit::None, Name::Auto).expect("派生一条暂存会话");
-        assert!(child.session_dir().is_none(), "没提升前不算有落点");
-        let id = child.session_id().expect("有会话就有 id");
+        assert!(child.session.dir().is_none(), "没提升前不算有落点");
+        let id = child.session.id().expect("有会话就有 id");
         assert!(id.starts_with("chat-"), "id 该是会话目录名：{id}");
 
         child.save().expect("提升");
-        let dir = child.session_dir().expect("提升之后就有落点");
+        let dir = child.session.dir().expect("提升之后就有落点");
         assert_eq!(
             dir.file_name().map(|n| n.to_string_lossy().into_owned()),
             Some(id.clone()),
@@ -1523,14 +1468,14 @@ mod tests {
         let ws = dir.join("ws");
 
         let p = Pie::open(&ws, Attach::New).expect("open");
-        let session_dir = p.session_dir().expect("立刻就有会话");
+        let session_dir = p.session.dir().expect("立刻就有会话");
         assert!(
             session_dir.starts_with(ws.join(".pie").join("sessions")),
             "{session_dir:?}"
         );
         let id = crate::config::name_of(&session_dir);
         assert!(id.starts_with("chat-"), "自动名：{id}");
-        assert_eq!(p.session_id().as_deref(), Some(id.as_str()));
+        assert_eq!(p.session.id().as_deref(), Some(id.as_str()));
         // 落盘会话：`durable == true`（暂存会话才是 false）
         assert!(p.session.is_durable());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1549,7 +1494,7 @@ mod tests {
             .expect("建 Pie")
             .attach(&ws, Attach::Id("c03"))
             .expect("新建");
-        let first = p.session_dir().expect("有目录");
+        let first = p.session.dir().expect("有目录");
         assert_eq!(crate::config::name_of(&first), "c03");
         // 写盘（= 一条真会话）：否则第二次只是“同名新目录”
         p.save().expect("save");
@@ -1560,7 +1505,7 @@ mod tests {
             .attach(&ws, Attach::Id("c03"))
             .expect("载入");
         assert_eq!(
-            again.session_dir().as_deref(),
+            again.session.dir().as_deref(),
             Some(first.as_path()),
             "同一个目录"
         );
@@ -1589,7 +1534,7 @@ mod tests {
             .expect("建 Pie")
             .attach(&ws, Attach::Dir(&target))
             .expect("按路径开");
-        assert_eq!(p.session_dir().as_deref(), Some(target.as_path()));
+        assert_eq!(p.session.dir().as_deref(), Some(target.as_path()));
         drop(p);
 
         let legacy = dir.join("old.jsonl");
@@ -1616,7 +1561,7 @@ mod tests {
             .expect("建 Pie")
             .attach(&ws, Attach::Latest)
             .expect("没历史 → 新开");
-        let first = p.session_dir().expect("有目录");
+        let first = p.session.dir().expect("有目录");
         p.save().expect("save");
         drop(p);
 
@@ -1637,7 +1582,7 @@ mod tests {
             .attach(&ws, Attach::Latest)
             .expect("接上");
         assert_eq!(
-            again.session_dir().as_deref(),
+            again.session.dir().as_deref(),
             Some(first.as_path()),
             "接的是同一条"
         );
@@ -1662,16 +1607,16 @@ mod tests {
             .expect("建 Pie")
             .attach(&repo1, Attach::New)
             .expect("开一条");
-        let home = p.session_dir().expect("有落点");
-        p.cwd(&other);
+        let home = p.session.dir().expect("有落点");
+        p.cwd(&other, crate::SystemSync::Full);
 
         assert_eq!(
             p.config.workspace.as_deref(),
             Some(repo1.as_path()),
             "家（ws）不该跟着 cwd 走"
         );
-        assert_eq!(p.session_dir().unwrap(), home, "会话不搬家");
-        let prompt = p.system_prompt();
+        assert_eq!(p.session.dir().unwrap(), home, "会话不搬家");
+        let prompt = p.session.context().system().unwrap().content_text();
         assert!(
             prompt.contains("HOME_RULE") && prompt.contains("OTHER_RULE"),
             "提示词层 = [ws, cwd] 两段都得在：{prompt}"
@@ -1709,7 +1654,8 @@ mod tests {
             "ws 从 dir 推导"
         );
         assert!(
-            p.session_dir()
+            p.session
+                .dir()
                 .expect("有落点")
                 .starts_with(repo.join(".pie")),
             "会话落 ws 的 scope 根"
@@ -1767,8 +1713,8 @@ mod tests {
             .unwrap()
             .attach(&ws, Attach::Id("test"))
             .unwrap();
-        assert_eq!(pie.session_dir().unwrap(), storage.session_dir("test"));
-        pie.cwd(&base);
+        assert_eq!(pie.session.dir().unwrap(), storage.session_dir("test"));
+        pie.cwd(&base, crate::SystemSync::Full);
         assert_eq!(pie.ctx().storage, storage);
         assert_eq!(pie.ephemeral().storage, storage);
         assert_eq!(
@@ -1864,7 +1810,7 @@ mod tests {
     fn tools_are_settable_two_ways() {
         let mut pie = pie();
         assert_eq!(
-            pie.builtin_tools().names(),
+            configured_tools(&pie.config).names(),
             ["read", "edit", "writ", "bash"]
         );
         pie.tools("read");
@@ -1879,7 +1825,7 @@ mod tests {
     fn fresh_pie_has_only_an_in_memory_context() {
         let pie = pie();
         assert_eq!(pie.session.usage, Usage::default());
-        assert_eq!(pie.session_dir(), None);
+        assert_eq!(pie.session.dir(), None);
         assert!(!pie.session.path.exists());
         assert!(pie.on("*", |_, _| Ok(())).is_ok());
     }
@@ -1902,7 +1848,8 @@ mod tests {
             })
             .unwrap();
         let ev = p
-            .bus_handle()
+            .bus
+            .clone()
             .dispatch(
                 crate::event::Topic::ToolRequested,
                 serde_json::json!({"name":"bash","arguments":"{}"}),
@@ -1923,16 +1870,16 @@ mod tests {
 
         let ws = dir.join("ws-shared");
         let mut a = base.ephemeral().at(&ws).expect("落盘会话");
-        let id = a.session_id().expect("有 id");
+        let id = a.session.id().expect("有 id");
         assert!(id.starts_with("chat-"), "自动名：{id}");
         a.save().expect("写盘");
         let b = a.ephemeral();
-        assert_ne!(b.session_id(), Some(id));
+        assert_ne!(b.session.id(), Some(id));
 
         // 再 `attach(New)` → **另一条**（不覆盖别人的历史）
         std::thread::sleep(std::time::Duration::from_millis(2)); // 自动名精度到微秒
         let a2 = base.ephemeral().at(&ws).expect("再来一条");
-        assert_ne!(a2.session_dir(), a.session_dir(), "每次 New 都是新目录");
+        assert_ne!(a2.session.dir(), a.session.dir(), "每次 New 都是新目录");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2144,9 +2091,9 @@ mod tests {
     async fn ephemeral_pies_have_independent_contexts() {
         let mut parent = pie();
         let mut child = parent.ephemeral();
-        parent.push_user("parent");
-        child.push_user("child");
-        assert_ne!(parent.session_id(), child.session_id());
+        parent.push("parent");
+        child.push("child");
+        assert_ne!(parent.session.id(), child.session.id());
         assert_eq!(parent.history().last().unwrap().content_text(), "parent");
         assert_eq!(child.history().last().unwrap().content_text(), "child");
         assert!(!child.session.path.exists());
@@ -2193,7 +2140,7 @@ mod tests {
         for _ in 0..5 {
             let child = pie.fork(Inherit::None, Name::Auto).expect("fork");
             let _ = child.history(); // 懒建：读历史就把会话建出来
-            seen.push(child.session_dir());
+            seen.push(child.session.dir());
         }
         let dirs: Vec<_> = seen.into_iter().map(|d| d.expect("有目录")).collect();
         let unique: std::collections::HashSet<_> = dirs.iter().collect();
@@ -2225,8 +2172,8 @@ mod tests {
             .expect("fork 一个子会话");
         child.chat("为 a 做 task").await.expect("一条子任务");
 
-        let child_dir = child.session_dir().expect("父落盘 → 子有目录");
-        let parent_dir = pie.session_dir().expect("父会话有目录");
+        let child_dir = child.session.dir().expect("父落盘 → 子有目录");
+        let parent_dir = pie.session.dir().expect("父会话有目录");
         assert_eq!(
             child_dir,
             parent_dir.join("children").join("a"),
@@ -2240,7 +2187,7 @@ mod tests {
         let kid = pie
             .fork(Inherit::None, Name::Id("kid"))
             .expect("fork 一个子会话");
-        let kid_dir = kid.session_dir().expect("子会话有目录");
+        let kid_dir = kid.session.dir().expect("子会话有目录");
         let found = crate::tools::task::walk(&parent_dir.join("children"))
             .into_iter()
             .find(|f| f.session_dir == kid_dir)
@@ -2308,7 +2255,8 @@ mod tests {
             .fork(Inherit::None, Name::Auto)
             .expect("fork 立刻建会话");
         let key = child
-            .session_dir()
+            .session
+            .dir()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .expect("子会话有目录");
         child.chat("先跑一轮").await.expect("子会话建起来");
@@ -2342,7 +2290,8 @@ mod tests {
             .fork(Inherit::None, Name::Id("writer"))
             .expect("fork 有名子会话");
         let name = writer
-            .session_dir()
+            .session
+            .dir()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .expect("子会话目录");
         assert_eq!(name, "writer", "名字就是目录名（团队里按名字寻址）");
@@ -2371,7 +2320,7 @@ mod tests {
         assert_eq!(got.messages[0].content_text(), "写开头");
         assert_eq!(
             Some(got.from.session.clone()),
-            lead.session_id(),
+            lead.session.id(),
             "来源是父会话的 id"
         );
         assert!(
@@ -2397,7 +2346,8 @@ mod tests {
         child.chat("子先跑一轮").await.expect("子会话建起来");
 
         let parent_key = parent
-            .session_dir()
+            .session
+            .dir()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .expect("父会话目录");
         // 子按"根"的路径找父：先把父会话登记进路由（它建会话时已经登记过）
@@ -2469,13 +2419,19 @@ mod tests {
         std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
 
         let mut pie = pie_at(&url, &dir).at(&dir.join("ws")).expect("会话");
-        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = pie
+            .session
+            .context()
+            .sections()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(
             names,
             vec!["preamble", "capabilities", "project_context", "runtime"],
             "{names:?}"
         );
-        let text = pie.system_prompt();
+        let text = pie.session.context().system().unwrap().content_text();
         assert!(text.starts_with("你是 pie"), "{text}");
         assert!(text.contains("<project_instructions path="), "{text}");
         assert!(text.contains("<runtime>"), "{text}");
@@ -2484,8 +2440,17 @@ mod tests {
         pie.chat(vec![Message::system("你是评审"), Message::user("看这段")])
             .await
             .expect("跑一轮");
-        assert_eq!(pie.system_prompt(), "你是评审");
-        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            pie.session.context().system().unwrap().content_text(),
+            "你是评审"
+        );
+        let names: Vec<String> = pie
+            .session
+            .context()
+            .sections()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(names, vec!["preamble"], "{names:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2514,7 +2479,7 @@ mod tests {
             .expect("建 Pie");
             pie.memory(on);
             let pie = pie.at(&ws).expect("会话");
-            pie.system_prompt()
+            pie.session.context().system().unwrap().content_text()
         };
         let on = build(true);
         assert!(on.contains("项目记忆"), "打开就有：{on}");
@@ -2895,7 +2860,7 @@ mod tests {
     async fn stop_interrupts_an_inflight_turn() {
         let dir = std::env::temp_dir().join(format!("pie-stop-{}", std::process::id()));
         let mut p = pie_at(&hanging_endpoint(), &dir);
-        let cancel = p.cancel_handle();
+        let cancel = p.cancel.clone();
         let running = p.follow_up.clone();
         let task = tokio::spawn(async move {
             let result = p.chat("task").await;
@@ -2958,7 +2923,9 @@ mod tests {
         // 比 **addendum 那一节**（brief 就落在那儿），不比整份：整份里还有 `runtime`（cwd），
         // 而别的用例会改进程 cwd —— 那样这条断言会在并行跑时偶发失败。
         let addendum = |p: &Pie| {
-            p.system_sections()
+            p.session
+                .context()
+                .sections()
                 .into_iter()
                 .find(|(name, _)| name == crate::config::ADDENDUM)
                 .map(|(_, text)| text)
@@ -3005,7 +2972,7 @@ mod tests {
         child.chat("为 a 做 task").await.expect("一条子任务");
         let sha = child.session.header.brief.as_ref().unwrap().sha.clone();
         assert_eq!(sha.len(), 8, "{sha}");
-        let child_dir = child.session_dir().expect("子会话应当落盘");
+        let child_dir = child.session.dir().expect("子会话应当落盘");
         let snap = child_dir.join("brief").join(format!("{sha}.md"));
         assert!(snap.exists(), "缺快照：{}", snap.display());
         assert!(std::fs::read_to_string(&snap).unwrap().contains("失败模式"));
@@ -3056,6 +3023,6 @@ mod tests {
             Err(Error::Args(m)) => assert!(m.contains("max_turns"), "{m}"),
             other => panic!("应当拒掉，实际：{:?}", other.map(|o| o.texts)),
         }
-        assert_eq!(pie.session_id(), None);
+        assert_eq!(pie.session.id(), None);
     }
 }

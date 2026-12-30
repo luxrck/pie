@@ -1,7 +1,7 @@
 //! 会话层负责日志持久化、用量和完整转录，保存可回放的上下文。
 //! [`Session::context`] 提供当前上下文的只读视图，[`Session::history`] 展开压缩前的历史。
 //!
-//! 一次性模式走 `Pie::staging()`：目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
+//! 一次性模式使用暂存会话，目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
 //! 记录在首次 `save()` 时一起写入，未保存的目录随会话释放。
 //!
 //! **持久化契约**：一个会话 = **一个目录** `~/.pie/sessions/chat-<YYYYMMDD-HHMMSS>_<微秒>/`
@@ -145,6 +145,15 @@ pub fn visible_message(m: &Message) -> Option<Value> {
 }
 
 impl Session {
+    /// 空的临时会话还没有对外可用的 ID。
+    pub fn id(&self) -> Option<String> {
+        (self.is_durable() || self.header.parent.is_some() || self.context().messages().len() > 1)
+            .then(|| self.header.id.clone())
+    }
+    /// 返回持久会话目录，暂存路径仅供内部写入。
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.is_durable().then(|| self.path.clone())
+    }
     pub(crate) fn new(
         path: PathBuf,
         config: &Config,
