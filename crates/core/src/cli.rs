@@ -173,11 +173,11 @@ pub(crate) fn session_catalog(
             if let Ok(text) = std::fs::read_to_string(&log_path)
                 && let Ok(log) = crate::entry::parse(&text)
             {
-                let mut activity = &log.header.timestamp;
-                for entry in crate::entry::walk(&log, None).unwrap_or_default() {
+                let mut activity = &log.0.timestamp;
+                for entry in crate::entry::walk(&log.1, None).unwrap_or_default() {
                     use crate::entry::EntryData;
                     match &entry.data {
-                        EntryData::Usage { usage } => api_calls = usage.calls,
+                        EntryData::Usage { calls, .. } => api_calls = *calls,
                         EntryData::Title { title, .. } => first_query = title.clone(),
                         EntryData::User {
                             synthetic: false,
@@ -229,26 +229,34 @@ mod tests {
         let write = |id: &str, title: &str| {
             let session = storage.session_dir(id);
             std::fs::create_dir_all(&session).unwrap();
-            use crate::entry::{EntryData, FILE, Header, Journal};
-            let mut log = Journal {
-                header: Header::new(id, "/"),
-                entries: vec![],
-            };
-            log.push(EntryData::from_message(crate::llm::Message::user("hi")))
-                .unwrap();
-            log.push(EntryData::Title {
-                title: title.into(),
-                auto: false,
-            })
+            use crate::entry::{EntryData, FILE, Header};
+            let header = Header::new(id, "/");
+            let mut entries = vec![];
+            crate::entry::push(
+                &mut entries,
+                0,
+                EntryData::from_message(crate::llm::Message::user("hi")),
+            )
             .unwrap();
-            log.push(EntryData::Usage {
-                usage: crate::llm::UsageTracker {
-                    calls: 2,
-                    ..Default::default()
+            crate::entry::push(
+                &mut entries,
+                0,
+                EntryData::Title {
+                    title: title.into(),
+                    auto: false,
                 },
-            })
+            )
             .unwrap();
-            crate::entry::commit(&session.join(FILE), None, &log.header, &log.entries).unwrap();
+            crate::entry::push(
+                &mut entries,
+                0,
+                EntryData::Usage {
+                    usage: Default::default(),
+                    calls: 2,
+                },
+            )
+            .unwrap();
+            crate::entry::commit(&session.join(FILE), None, &header, &entries).unwrap();
             session
         };
         write("a", "先的");

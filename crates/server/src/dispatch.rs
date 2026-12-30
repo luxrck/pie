@@ -677,13 +677,13 @@ impl Connection {
 
     // Sidebar actions need a consistent journal, without publishing a running
     // session or holding its lease after the action completes.
-    fn load_stored(&self, sid: &str) -> Result<(pie_core::Agent, std::fs::File), String> {
+    fn load_stored(&self, sid: &str) -> Result<(pie_core::Pie, std::fs::File), String> {
         let path = self.stored_path(sid)?;
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let s =
-            pie_core::Agent::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?;
+            pie_core::Pie::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?;
         Ok((s, lease))
     }
 

@@ -726,7 +726,7 @@ impl std::fmt::Debug for ToolDef {
     }
 }
 
-/// 一个**已注册工具的句柄**（[`crate::Agent::tool`] 给的）：拿到它就能再把原来的工具调一次
+/// 一个**已注册工具的句柄**（[`crate::Pie::tool`] 给的）：拿到它就能再把原来的工具调一次
 /// —— 扩展里「包装 / 增强某个工具」用的就是这条路。
 ///
 /// 句柄自带一份 [`Ctx`]（取消信号 / 数据目录 / 会话级状态 / 转录快照都从会话取）与它那条
@@ -787,7 +787,7 @@ struct Invocation<'a> {
 }
 impl<'a> Invocation<'a> {
     fn new(ctx: &mut Ctx, name: &'a str, args: &Value, origin: &'static str) -> Self {
-        let bus = ctx.state.ui.bus.clone();
+        let bus = ctx.ui.bus.clone();
         let parent = (!ctx.call.id.is_empty()).then(|| ctx.call.id.clone());
         if let Some(b) = bus.get() {
             ctx.call.id = b.id("c")
@@ -2326,7 +2326,7 @@ mod tests {
     }
 
     /// 句柄（`Registry::handle`）把该注册项的私有默认值一起带上、名字错了给 `None`——
-    /// `Agent::tool` 就给扩展这个东西，`ToolHandle::call` 靠它跟 `dispatch` 对齐。
+    /// `Pie::tool` 就给扩展这个东西，`ToolHandle::call` 靠它跟 `dispatch` 对齐。
     #[test]
     fn handle_carries_the_private_defaults_of_its_plugin() {
         let mut defaults: HashMap<String, toml::Table> = HashMap::new();

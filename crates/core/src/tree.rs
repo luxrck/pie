@@ -134,7 +134,7 @@ pub(crate) fn idle(dir: &Path) -> bool {
 
 // ---------------------------------------------------------------- 账本记录
 
-/// `session/state (runtime)` 的**当前快照**（`Agent::announce` 顺手写的一份，最新那条）。
+/// `session/state (runtime)` 的**当前快照**（`Pie::announce` 顺手写的一份，最新那条）。
 ///
 /// 为什么要单开一个文件：`session.jsonl` 里的 runtime 记录**不在开头也不一定在结尾**
 /// （重启一个子会话会再写一条，之后又接着往里写消息），而「列子会话」这件事每秒都在做
@@ -164,7 +164,7 @@ pub struct Runtime {
 
 /// 读当前的 `session/state (runtime)`（pid / started / mode / prompt / parent / inline …）。
 ///
-/// 先看快照文件 [`RUNTIME_MARKER`]（`Agent::announce` 写的 = 最新那一条）；
+/// 先看快照文件 [`RUNTIME_MARKER`]（`Pie::announce` 写的 = 最新那一条）；
 /// 老会话 / 手造的会话目录没这个文件 → 退回扫 `session.jsonl`，**顺手把结果存成快照**
 ///（自迁移）：不存的话每次扫都要把整份日志读一遍 —— 实测 6000 个子会话 = 456 MB ≈ 0.9 s/次，
 /// 而「列子会话」这件事每秒都在做。

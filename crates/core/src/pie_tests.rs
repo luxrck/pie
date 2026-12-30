@@ -1,17 +1,17 @@
-//! Agent 集成测试，覆盖模型、工具、日志回放与多轮交互。
+//! Pie 集成测试，覆盖模型、工具、日志回放与多轮交互。
 use super::*;
 use crate::attachments::{FileEntry, FileKind};
 use crate::context::{INTERRUPTED_REPLY, is_error_turn};
 use crate::llm::Purpose;
-use crate::llm::{FunctionCall, Usage, UsageTracker};
+use crate::llm::{FunctionCall, Usage};
 use crate::sync::LockExt;
 use crate::tools::Attachment;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
 /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
-fn agent_at(path: PathBuf, config: &Config, llm: LlmClient, tools: Registry) -> Agent {
-    Agent::new(config, Some(&path), llm, tools)
+fn agent_at(path: PathBuf, config: &Config, llm: LlmClient, tools: Registry) -> Pie {
+    Pie::create(config, Some(&path), llm, tools)
 }
 
 fn storage() -> config::Storage {
@@ -54,7 +54,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn write_session(dir: &Path, meta: Value, messages: &[Value]) {
-    use crate::entry::{FILE, Header, Journal, Parent, commit};
+    use crate::entry::{FILE, Header, Parent, commit};
     std::fs::create_dir_all(dir).unwrap();
     let mut header = Header::new(
         dir.file_name().unwrap().to_string_lossy(),
@@ -63,30 +63,38 @@ fn write_session(dir: &Path, meta: Value, messages: &[Value]) {
     header.parent = meta["parent"]
         .as_str()
         .map(|s| Parent { session: s.into() });
-    let mut log = Journal {
-        header,
-        entries: vec![],
-    };
+    let mut entries = vec![];
     for m in messages {
-        log.push(EntryData::from_message(
-            serde_json::from_value(m.clone()).unwrap(),
-        ))
+        crate::entry::push(
+            &mut entries,
+            0,
+            EntryData::from_message(serde_json::from_value(m.clone()).unwrap()),
+        )
         .unwrap();
     }
     if let Some(name) = meta["title"].as_str() {
-        log.push(EntryData::Title {
-            title: name.into(),
-            auto: false,
-        })
+        crate::entry::push(
+            &mut entries,
+            0,
+            EntryData::Title {
+                title: name.into(),
+                auto: false,
+            },
+        )
         .unwrap();
     }
     if let Some(v) = meta.get("usage") {
-        log.push(EntryData::Usage {
-            usage: serde_json::from_value(v.clone()).unwrap(),
-        })
+        crate::entry::push(
+            &mut entries,
+            0,
+            EntryData::Usage {
+                calls: v["calls"].as_i64().unwrap_or_default(),
+                usage: serde_json::from_value(v.clone()).unwrap(),
+            },
+        )
         .unwrap();
     }
-    commit(&dir.join(FILE), None, &log.header, &log.entries).unwrap();
+    commit(&dir.join(FILE), None, &header, &entries).unwrap();
 }
 
 fn usage(prompt: i64) -> Usage {
@@ -107,7 +115,7 @@ pub(super) fn registry() -> Registry {
 }
 
 /// 跑一批工具的会话（**暂存**会话：不碰真实的 `~/.pie`，用完自毁）。
-fn session() -> Agent {
+fn session() -> Pie {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -119,7 +127,7 @@ fn session() -> Agent {
         storage: config::Storage::at(root),
         ..Config::default()
     };
-    Agent::staging(&config, llm(), registry())
+    Pie::staging(&config, llm(), registry())
 }
 
 /// **暂存会话跟普通会话只有两处不同**：目录在 `.staging/` 下、活不过进程（`save()` 才提升）。
@@ -487,7 +495,7 @@ fn inbox_file_skips_garbage_lines() {
     );
 }
 
-/// 投递方只需要一份句柄（`Arc` 克隆），不需要 `&mut Agent`。
+/// 投递方只需要一份句柄（`Arc` 克隆），不需要 `&mut Pie`。
 #[test]
 fn inbox_handle_lets_outsiders_push_without_the_session() {
     let mut s = session();
@@ -612,7 +620,7 @@ fn system_override_survives_save_and_load() {
     ]);
     s.save().expect("save");
 
-    let loaded = Agent::load(&path, &config, llm(), registry()).expect("load");
+    let loaded = Pie::load(&path, &config, llm(), registry()).expect("load");
     let text = loaded.session.context().messages()[0].content_text();
     assert!(
         text.starts_with("你是严格的代码评审"),
@@ -648,7 +656,7 @@ fn system_prompt_is_logged_as_sections() {
     // 会话文件：system 那条 message 带分节；还有一条 `system` 快照条目（同内容）
     let text = std::fs::read_to_string(dir.join("s").join(crate::entry::FILE)).unwrap();
     let log = crate::entry::parse(&text).expect("parse");
-    let message = log.entries[0].data.message().unwrap();
+    let message = log.1[0].data.message().unwrap();
     let names: Vec<&str> = message
         .sections
         .as_ref()
@@ -723,7 +731,7 @@ fn system_patches_are_incremental_and_fold_by_name() {
     let entry: crate::entry::Entry =
         crate::entry::parse(&format!("{}\n{last_sys}\n", text.lines().next().unwrap()))
             .expect("parse")
-            .entries
+            .1
             .first()
             .cloned()
             .unwrap_or_else(|| panic!("最后一条应当是 system：{last_sys}"));
@@ -810,7 +818,7 @@ async fn extension_ops_inject_and_send() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// [`Agent::inject`]（落盘为 `message/context`）：模型看得到、用户没说过、`-r` 还在；
+/// [`Pie::inject`]（落盘为 `message/context`）：模型看得到、用户没说过、`-r` 还在；
 /// `display=false` 只是界面不画。注入的消息**不计轮数、不当标题**。
 #[test]
 fn inject_lands_in_context_without_being_a_turn() {
@@ -839,7 +847,7 @@ fn inject_lands_in_context_without_being_a_turn() {
 
     // `-r` 回来还在（entry 流重放）
     s.save().expect("save");
-    let loaded = Agent::load(&dir.join("s"), &config, llm(), registry()).expect("load");
+    let loaded = Pie::load(&dir.join("s"), &config, llm(), registry()).expect("load");
     assert!(
         loaded.session.title.is_none(),
         "重载后也不能把隐藏注入当作标题"
@@ -908,7 +916,7 @@ fn tool_boundaries(events: &[crate::event::Fact]) -> Vec<Topic> {
         .collect()
 }
 
-/// `Agent::tool(name)` 给的句柄能真把工具调起来（扩展「包一层」就靠它）；
+/// `Pie::tool(name)` 给的句柄能真把工具调起来（扩展「包一层」就靠它）；
 /// 未注册的名字给 `None`。
 #[test]
 fn tool_handle_calls_the_registered_tool() {
@@ -935,7 +943,7 @@ fn tool_handle_calls_the_registered_tool() {
 }
 
 /// 只收本会话的工具事件，订阅凭据留到断言结束。
-fn collect_tool_events(session: &Agent) -> (Arc<Mutex<Vec<crate::event::Fact>>>, Subscription) {
+fn collect_tool_events(session: &Pie) -> (Arc<Mutex<Vec<crate::event::Fact>>>, Subscription) {
     let got = Arc::new(Mutex::new(Vec::new()));
     let capture = got.clone();
     let sub = session
@@ -1127,22 +1135,16 @@ fn clear_window_archives_and_expands_back() {
     assert!(text.contains("<user>第一问</user>"), "{text}");
     assert!(text.contains("第一问"), "{text}");
 
-    // 压缩流水里记了一条会话级事件（就在 `Context.compaction.events`，随 save 落盘）
+    // 压缩流水里记了一条会话级事件（就在 `Context.compactions`，随 save 落盘）
     let events: Vec<context::CompactEvent> = s
         .session
         .context()
-        .compaction
-        .events
+        .compactions
         .iter()
         .filter(|e| matches!(e, context::CompactEvent::Session { .. }))
         .cloned()
         .collect();
-    assert_eq!(
-        events.len(),
-        1,
-        "{:?}",
-        s.session.context().compaction.events
-    );
+    assert_eq!(events.len(), 1, "{:?}", s.session.context().compactions);
     let path = match &events[0] {
         context::CompactEvent::Session { path, .. } => path.clone(),
         other => panic!("期望会话级事件：{other:?}"),
@@ -1152,7 +1154,7 @@ fn clear_window_archives_and_expands_back() {
         config::hash_of(&path),
         config::hash_of(&block),
         "hash 要跟文件名一致：{:?}",
-        s.session.context().compaction.events
+        s.session.context().compactions
     );
     assert_eq!(&path, &block);
 
@@ -1162,7 +1164,7 @@ fn clear_window_archives_and_expands_back() {
     let log = saved.as_str();
     assert!(log.contains("\"type\":\"compaction/session\""), "{log}");
     assert!(!log.contains("\"level\""), "{log}");
-    let back = Agent::load(
+    let back = Pie::load(
         &s.session.path,
         &s.config,
         s.llm.clone(),
@@ -1170,11 +1172,11 @@ fn clear_window_archives_and_expands_back() {
     )
     .expect("load");
     assert_eq!(
-        back.session.context().compaction.events.len(),
-        s.session.context().compaction.events.len()
+        back.session.context().compactions.len(),
+        s.session.context().compactions.len()
     );
     assert_eq!(
-        back.session.context().compaction.events[0].raw_path(),
+        back.session.context().compactions[0].raw_path(),
         events[0].raw_path()
     );
 
@@ -1185,7 +1187,7 @@ fn clear_window_archives_and_expands_back() {
 
     // 第二次 /clear：新窗口里没东西可归档 → 块数不变
     assert_eq!(s.clear().expect("再来一次"), 1);
-    assert_eq!(s.session.context().compaction.windows.len(), 1);
+    assert_eq!(s.session.context().windows.len(), 1);
 }
 
 /// 第二次 `/clear` 也得**记进账本**（`compaction{kind:session, range}`）：换过窗口之后
@@ -1229,7 +1231,7 @@ fn a_second_clear_window_survives_a_reload() {
 
     // save → load：历史不能又回来（折叠得是持久的），摘要也不能出现两份
     let mut back =
-        Agent::load(&s.session.path, &config, s.llm.clone(), s.registry.clone()).expect("load");
+        Pie::load(&s.session.path, &config, s.llm.clone(), s.registry.clone()).expect("load");
     assert_eq!(
         back.session.context().messages().len(),
         3,
@@ -1289,7 +1291,7 @@ fn a_second_clear_window_survives_a_reload() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 工具输出**原样**推给嵌入方：Agent 不在这里截断——少显示是展示层的事（TUI 按
+/// 工具输出**原样**推给嵌入方：Pie 不在这里截断——少显示是展示层的事（TUI 按
 /// `TOOL_BODY_LINES` 截、CLI 只取首行），
 /// 少回传给模型是工具自己配容量上限的事。
 #[test]
@@ -1395,8 +1397,8 @@ fn ui_and_inbox_are_scoped_to_one_session() {
     let (send, recv) = std::sync::mpsc::channel();
     a.on_ui(move |_| send.send(()).unwrap());
     b.on_ui(|_| {});
-    b.state.ui.stream("same", "b".into());
-    a.state.ui.stream("same", "a".into());
+    b.llm.ui.stream("same", "b".into());
+    a.llm.ui.stream("same", "a".into());
     assert_eq!(recv.try_iter().count(), 0);
     for session in [&a, &b] {
         session
@@ -1507,7 +1509,7 @@ fn cancelled_batch_skips_every_tool() {
 fn downgrade_replaces_file_blocks_and_invalidates() {
     let config = Config::default();
     let path = tmp("downgrade.jsonl");
-    let mut s = Agent::new(&config, Some(path.as_path()), llm(), registry());
+    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
     // 历史里两条消息各带一个 file 块 + 一个普通 text 块
     s.push_message(Message {
         role: "user".into(),
@@ -1610,11 +1612,11 @@ fn tool_states_survive_save_and_load() {
         storage: config::Storage::at(&dir),
         ..Default::default()
     };
-    let mut s = Agent::new(&config, Some(&dir.join("s")), llm(), registry());
-    s.state.commit("counter", json!({"n": 3, "tags": ["a"]}));
+    let mut s = Pie::create(&config, Some(&dir.join("s")), llm(), registry());
+    s.state.set("counter", json!({"n": 3, "tags": ["a"]}));
     s.save().unwrap();
 
-    let back = Agent::load(&s.session.path, &s.config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &s.config, llm(), registry()).expect("load");
     assert_eq!(
         back.state.get("counter"),
         Some(json!({"n": 3, "tags": ["a"]}))
@@ -1640,7 +1642,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
         },
         ..Default::default()
     };
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput {
         attachments: vec![Attachment::Image {
             path: png.clone(),
@@ -1671,7 +1673,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
 fn thinking_levels_follow_the_model_entry() {
     let _g = env_lock();
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     assert_eq!(
         s.reasoning_efforts(),
         ["none", "low", "high", "max"],
@@ -1709,8 +1711,8 @@ fn thinking_levels_follow_the_model_entry() {
 fn document_budget_downgrades_the_oldest_parts() {
     let _g = env_lock();
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
-    let push = |s: &mut Agent, id: &str| {
+    let mut s = Pie::staging(&config, llm(), registry());
+    let push = |s: &mut Pie, id: &str| {
         s.push_message(Message::user_with_attachments(
             "",
             &[Delivered::Uploaded {
@@ -1757,7 +1759,7 @@ fn document_budget_downgrades_the_oldest_parts() {
     assert!(!s.enforce_document_budget(false), "已经不超了");
 
     // 兜底：认不出哪些是文档（`attachments` 里没登记）也要能压
-    let mut blind = Agent::staging(&config, llm(), registry());
+    let mut blind = Pie::staging(&config, llm(), registry());
     for i in 0..22 {
         push(&mut blind, &format!("file-x{i}"));
     }
@@ -1782,7 +1784,7 @@ fn settle_output_never_inlines_documents() {
         },
         ..Default::default()
     };
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput {
         attachments: vec![Attachment::File {
             path: pdf.clone(),
@@ -1832,7 +1834,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
         },
         ..Default::default()
     };
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput::text("ok");
     out.headers.push(("lines".into(), json!("1-1")));
     out.headers.push((
@@ -1907,7 +1909,7 @@ fn settle_output_falls_back_to_inline_only_when_enabled() {
         },
         ..Default::default()
     };
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
     let mut out = ToolOutput {
         attachments: vec![Attachment::Image {
@@ -1956,7 +1958,7 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
         },
         ..Default::default()
     };
-    let mut s = Agent::new(&config, Some(dir.join("s").as_path()), llm(), registry());
+    let mut s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
     let path = s.files().store_copy(b"bytes", ".png").expect("副本该落盘");
     assert!(
         path.starts_with(dir.join("s").join("files")),
@@ -2002,7 +2004,7 @@ fn ensure_image_file_is_none_when_disabled() {
         },
         ..Default::default()
     };
-    let mut s = Agent::new(&config, Some(dir.join("s").as_path()), llm(), registry());
+    let mut s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
     let rt = tokio::runtime::Runtime::new().unwrap();
     assert!(
         rt.block_on(s.files().ensure_image_file(b"bytes", "image/png"))
@@ -2041,7 +2043,7 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
     s.push_user("当前问题");
     s.save().unwrap();
     let saved = serde_json::to_value(&s.session.context().messages()[1..]).unwrap();
-    let block = s.session.context().compaction.windows[0].clone();
+    let block = s.session.context().windows[0].clone();
     std::fs::remove_file(&block).unwrap();
     let policy = config::CompactionConfig {
         session: Some(config::SessionCompaction { head: 1, tail: 1 }),
@@ -2051,8 +2053,8 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         compaction: Some(policy),
         ..Config::default()
     };
-    let back = Agent::load(&path, &cfg, llm(), registry()).unwrap();
-    assert_eq!(back.session.context().compaction.windows, vec![block]);
+    let back = Pie::load(&path, &cfg, llm(), registry()).unwrap();
+    assert_eq!(back.session.context().windows, vec![block]);
     assert_eq!(back.session.turn_count, s.session.turn_count);
     assert_eq!(
         serde_json::to_value(&back.session.context().messages()[1..]).unwrap(),
@@ -2076,7 +2078,7 @@ fn history_expands_compaction_pointers() {
     let dir = pie_dir_tmp("full-history");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
 
     // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）
     let full_text = "line1\nline2\nline3\n";
@@ -2141,7 +2143,7 @@ fn history_falls_back_when_raw_is_gone() {
     let dir = pie_dir_tmp("full-history-gone");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
 
     let turn = raw("[]", "turn");
     let mut summary = Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
@@ -2166,7 +2168,7 @@ fn history_arc_caches_and_invalidates() {
     let dir = pie_dir_tmp("history-cache");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
 
     // 一条工具级指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
     let spill = raw("line1\nline2\n", "tool");
@@ -2234,7 +2236,7 @@ fn repl_transcript_is_the_live_session_file() {
     assert!(body.contains("第一问"), "{body:?}");
 
     // 暂存会话：没 save（没提升）就没文件 → 也没有转录
-    let mut e = Agent::staging(&config, llm(), registry());
+    let mut e = Pie::staging(&config, llm(), registry());
     e.push_user("hi");
     assert_eq!(
         Ctx::default().in_session(&e.session.path).transcript(),
@@ -2250,7 +2252,7 @@ fn new_session_dir_is_named_with_a_local_timestamp() {
         storage: crate::config::Storage::at("/tmp/pie-sessions"),
         ..Config::default()
     };
-    let dir = Agent::new(&config, None, llm(), registry())
+    let dir = Pie::create(&config, None, llm(), registry())
         .session
         .path
         .clone();
@@ -2284,7 +2286,7 @@ fn save_is_append_only() {
         storage: crate::config::Storage::at(&dir),
         ..Config::default()
     };
-    let mut s = Agent::new(&config, Some(&dir.join("atomic")), llm(), registry());
+    let mut s = Pie::create(&config, Some(&dir.join("atomic")), llm(), registry());
     s.push_user("第一轮");
     s.save().unwrap();
     let file = s.session.path.join(crate::entry::FILE);
@@ -2310,7 +2312,7 @@ fn save_is_append_only() {
     // 再追加，重新载入仍然自洽
     s.push_user("第三轮");
     s.save().unwrap();
-    let reloaded = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let reloaded = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
     assert!(
         reloaded
             .session
@@ -2331,13 +2333,12 @@ fn forked_child_stores_only_its_delta() {
         ..Config::default()
     };
     let pdir = root.join("sessions").join("parent");
-    let mut parent = Agent::new(&config, Some(pdir.as_path()), llm(), registry());
+    let mut parent = Pie::create(&config, Some(pdir.as_path()), llm(), registry());
     parent.push_user("父问题");
     parent.push_message(Message::assistant("父答复"));
     parent.save().expect("父落盘");
     let leaf = parent
         .session
-        .journal
         .entries
         .last()
         .expect("fork 点")
@@ -2345,7 +2346,7 @@ fn forked_child_stores_only_its_delta() {
         .to_string();
 
     let cdir = pdir.join("children").join("k");
-    let mut child = Agent::new(&config, Some(cdir.as_path()), llm(), registry());
+    let mut child = Pie::create(&config, Some(cdir.as_path()), llm(), registry());
     child.inherit(
         parent.session.context().messages(),
         Some((
@@ -2367,7 +2368,7 @@ fn forked_child_stores_only_its_delta() {
     assert!(raw.contains("\"fork\""), "{raw}");
 
     // 载入时按 fork 点物化 → 父的两条 + 自己那条都在
-    let back = Agent::load(&cdir, &config, llm(), registry()).expect("载入子会话");
+    let back = Pie::load(&cdir, &config, llm(), registry()).expect("载入子会话");
     let texts: Vec<String> = back
         .session
         .context()
@@ -2390,12 +2391,12 @@ fn a_vanished_fork_point_is_an_error() {
         ..Config::default()
     };
     let pdir = root.join("sessions").join("parent");
-    let mut parent = Agent::new(&config, Some(pdir.as_path()), llm(), registry());
+    let mut parent = Pie::create(&config, Some(pdir.as_path()), llm(), registry());
     parent.push_user("父问题");
     parent.save().expect("父落盘");
 
     let cdir = pdir.join("children").join("k");
-    let mut child = Agent::new(&config, Some(cdir.as_path()), llm(), registry());
+    let mut child = Pie::create(&config, Some(cdir.as_path()), llm(), registry());
     child.inherit(
         parent.session.context().messages(),
         Some((
@@ -2409,7 +2410,7 @@ fn a_vanished_fork_point_is_an_error() {
     );
     child.save().expect("子落盘");
 
-    let err = Agent::load(&cdir, &config, llm(), registry()).expect_err("应当报错");
+    let err = Pie::load(&cdir, &config, llm(), registry()).expect_err("应当报错");
     assert!(err.contains("fork 点"), "{err}");
     assert!(err.contains("Brief"), "要给出出路：{err}");
 }
@@ -2426,13 +2427,13 @@ fn compaction_is_an_entry_not_a_rewrite() {
         compaction: Some(config::CompactionConfig::default()),
         ..Config::default()
     };
-    let mut s = Agent::new(&config, Some(&root.join("cmp")), llm(), registry());
+    let mut s = Pie::create(&config, Some(&root.join("cmp")), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     s.save().expect("save");
     let file = s.session.path.join(crate::entry::FILE);
     let before = std::fs::read_to_string(&file).unwrap();
-    let fork_point = s.session.journal.entries.last().unwrap().id().to_string();
+    let fork_point = s.session.entries.last().unwrap().id().to_string();
 
     s.push_user("第二问");
     s.push_message(Message::assistant("第二答"));
@@ -2450,12 +2451,12 @@ fn compaction_is_an_entry_not_a_rewrite() {
     // ② 旧 fork 点仍然有效（父压缩不再让子会话失效）
     let reloaded_log = crate::entry::read(&file).unwrap();
     assert!(
-        crate::entry::project(&reloaded_log, Some(&fork_point)).is_ok(),
+        crate::entry::project(&reloaded_log.0, &reloaded_log.1, Some(&fork_point)).is_ok(),
         "压缩后 fork 点应当仍然可投影"
     );
 
     // ③ 载入后视图 = 摘要 + 最后一轮
-    let back = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
     let texts: Vec<String> = back
         .session
         .context()
@@ -2503,15 +2504,15 @@ fn windows_report_paths_and_delete_guard() {
 #[test]
 fn context_tokens_drops_stale_report_until_next_usage() {
     let mut s = session();
-    s.session.usage = s.session.usage.next(&usage(50_000));
+    s.session.account(&usage(50_000));
     assert_eq!(s.session.context_tokens(), Some(50_000));
-    s.session.context_mut().compaction.watermark_stale = true;
+    s.session.context_mut().watermark_stale = true;
     assert_eq!(s.session.context_tokens(), None);
     let report = s.usage_report();
     assert!(report.contains("待下一次 API 上报"), "{report}");
     // 新的 API 上报到了（usage.next + 清 stale）→ 又有了
-    s.session.usage = s.session.usage.next(&usage(9_000));
-    s.session.context_mut().compaction.watermark_stale = false;
+    s.session.account(&usage(9_000));
+    s.session.context_mut().watermark_stale = false;
     assert_eq!(s.session.context_tokens(), Some(9_000));
 }
 
@@ -2528,19 +2529,19 @@ fn manual_compact_invalidates_the_watermark() {
         auto_compact_threshold: Some(1000),
         ..Config::default()
     };
-    let mut s = Agent::new(&config, Some(&root.join("s")), llm(), registry());
+    let mut s = Pie::create(&config, Some(&root.join("s")), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     s.push_user("第二问");
     s.push_message(Message::assistant("第二答"));
     // 服务器报了一个远超软阈值的数（跟真实历史无关，这就是“旧水位”）
-    s.session.usage = s.session.usage.next(&usage(50_000));
+    s.session.account(&usage(50_000));
 
     // 手动压（跳过水位）——真压了东西，于是水位作废
     let manual = s.compact(context::CompactMode::Auto);
     assert!(manual.turns >= 1, "手动压缩应当真压一轮：{manual:?}");
     assert!(
-        s.session.context().compaction.watermark_stale,
+        s.session.context().watermark_stale,
         "压过之后水位就必须标成过时"
     );
 
@@ -2555,8 +2556,8 @@ fn manual_compact_invalidates_the_watermark() {
     );
 
     // 来了一次真上报（turn 里也会这么清）→ 水位重新可信
-    s.session.usage = s.session.usage.next(&usage(50_000));
-    s.session.context_mut().compaction.watermark_stale = false;
+    s.session.account(&usage(50_000));
+    s.session.context_mut().watermark_stale = false;
     s.push_user("再继续");
     s.push_message(Message::assistant("好"));
     let (stats, _) = s.compact_context(None);
@@ -2574,27 +2575,27 @@ fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
         auto_compact_threshold: Some(1000),
         ..Config::default()
     };
-    let mut s = Agent::new(&config, Some(&root.join("s")), llm(), registry());
+    let mut s = Pie::create(&config, Some(&root.join("s")), llm(), registry());
     s.push_user("一");
     s.push_message(Message::assistant("甲"));
     s.push_user("二");
     s.push_message(Message::assistant("乙"));
-    s.session.usage = s.session.usage.next(&usage(50_000));
+    s.session.account(&usage(50_000));
     s.save().expect("save");
 
     // 没压过 → 水位可信
-    let before = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let before = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
     assert!(
-        !before.session.context().compaction.watermark_stale,
+        !before.session.context().watermark_stale,
         "未压过的会话，上报值仍然可信"
     );
 
     // 压一次再落盘 → 下次载入必须标成过时
     assert!(s.compact(context::CompactMode::Turns).turns >= 1);
     s.save().expect("save");
-    let after = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let after = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
     assert!(
-        after.session.context().compaction.watermark_stale,
+        after.session.context().watermark_stale,
         "压缩晚于上报 → 水位过时"
     );
 }
@@ -2717,9 +2718,9 @@ fn tool_states_are_grouped_by_owner() {
     let reg = registry()
         .with_owner("gh_issue", "gh")
         .with_owner("gh_pr", "gh");
-    let mut s = Agent::new(&config, Some(&dir.join("own.jsonl")), llm(), reg);
-    s.state.commit("gh_issue", json!({"repo": "o/r"}));
-    s.state.commit("gh_pr", json!({"n": 3}));
+    let mut s = Pie::create(&config, Some(&dir.join("own.jsonl")), llm(), reg);
+    s.state.set("gh_issue", json!({"repo": "o/r"}));
+    s.state.set("gh_pr", json!({"n": 3}));
     s.save().expect("save");
 
     let text = std::fs::read_to_string(s.session.path.join(crate::entry::FILE)).unwrap();
@@ -2729,7 +2730,7 @@ fn tool_states_are_grouped_by_owner() {
         "同 owner 只写一条：{text}"
     );
 
-    let back = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
     let states = &back.state;
     assert_eq!(states.get("gh_issue"), Some(json!({"repo": "o/r"})));
     assert_eq!(states.get("gh_pr"), Some(json!({"n": 3})));
@@ -2750,12 +2751,12 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     };
     // `gh` 既是插件的名字（钩子写状态），又是它那个工具的归属
     let reg = registry().with_owner("gh_issue", "gh");
-    let mut s = Agent::new(&config, Some(&dir.join("hook.jsonl")), llm(), reg);
-    s.state.commit_extension("gh", json!({"cursor": "e42"}));
-    s.state.commit_extension("tagbot", json!({"turns": 2}));
-    s.state.commit("hooks", json!(1));
-    s.state.commit_extension("hooks", json!(2));
-    s.state.commit("gh_issue", json!({"repo": "o/r"}));
+    let mut s = Pie::create(&config, Some(&dir.join("hook.jsonl")), llm(), reg);
+    s.state.set("extension/gh", json!({"cursor": "e42"}));
+    s.state.set("extension/tagbot", json!({"turns": 2}));
+    s.state.set("hooks", json!(1));
+    s.state.set("extension/hooks", json!(2));
+    s.state.set("gh_issue", json!({"repo": "o/r"}));
     s.save().expect("save");
 
     let text = std::fs::read_to_string(s.session.path.join(crate::entry::FILE)).unwrap();
@@ -2769,11 +2770,17 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
         "同 owner 只写一条：{text}"
     );
 
-    let mut back = Agent::load(&s.session.path, &config, llm(), registry()).expect("load");
-    assert_eq!(back.state.extension("gh"), Some(json!({"cursor": "e42"})));
-    assert_eq!(back.state.extension("tagbot"), Some(json!({"turns": 2})));
+    let mut back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    assert_eq!(
+        back.state.get("extension/gh"),
+        Some(json!({"cursor": "e42"}))
+    );
+    assert_eq!(
+        back.state.get("extension/tagbot"),
+        Some(json!({"turns": 2}))
+    );
     assert_eq!(back.state.get("hooks"), Some(json!(1)));
-    assert_eq!(back.state.extension("hooks"), Some(json!(2)));
+    assert_eq!(back.state.get("extension/hooks"), Some(json!(2)));
     // 同一个 owner 的工具状态与插件状态都在（两格不互踩）
     assert_eq!(back.state.get("gh_issue"), Some(json!({"repo": "o/r"})));
     // 再 `save` 一次：状态没变就不该重写（与工具状态同一个口径）
@@ -2821,7 +2828,7 @@ fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
         compaction: Some(config::CompactionConfig::default()),
         ..Config::default()
     };
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
 
     let before = s.session.context().messages()[0].content_text();
     let heading = format!("<{}>", crate::config::RUNTIME);
@@ -2897,7 +2904,7 @@ fn set_model_and_thinking_are_session_scoped() {
         config_file: Some(path.clone()),
         ..Default::default()
     };
-    let mut s = Agent::new(
+    let mut s = Pie::create(
         &config,
         Some(dir.join("s.jsonl").as_path()),
         llm(),
@@ -2930,9 +2937,9 @@ fn usage_report_mentions_budget_and_usage() {
         reserved_tokens: Some(4_000),
         ..Default::default()
     };
-    let mut s = Agent::new(&config, Some(path.as_path()), llm(), registry());
+    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
     s.push_user("hi");
-    s.session.usage = s.session.usage.next(&Usage {
+    s.session.account(&Usage {
         prompt_tokens: Some(1_234),
         ..Default::default()
     });
@@ -2952,22 +2959,22 @@ fn usage_report_mentions_budget_and_usage() {
 fn round_trips_through_jsonl() {
     let config = Config::default();
     let path = tmp("rt.jsonl");
-    let mut s = Agent::new(&config, Some(path.as_path()), llm(), registry());
+    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
     assert_eq!(s.session.path, path);
     s.push_user("第一轮：读一下 Cargo.toml");
     // 走 `push_message`：真代码只这么加消息 —— 直接往 `messages`
     // 里塞会和 entry 流分叉，而「每事件落盘」之后 `save` 不再无条件从视图重建。
     s.push_message(Message::assistant("好的"));
-    s.session.usage = s.session.usage.next(&usage(10));
+    s.session.account(&usage(10));
     s.save().expect("save");
 
-    let back = Agent::load(&path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&path, &config, llm(), registry()).expect("load");
     assert_eq!(back.session.turn_count, 1);
     assert_eq!(
         back.session.title.as_deref(),
         Some("第一轮：读一下 Cargo.toml")
     );
-    assert_eq!(back.session.usage.calls, 1);
+    assert_eq!(back.session.calls, 1);
     assert_eq!(back.session.usage.prompt_tokens, Some(10));
     assert_eq!(back.session.context().messages().len(), 3); // 重建的 system + user + assistant
     assert_eq!(back.session.context().messages()[0].role, "system");
@@ -2983,7 +2990,7 @@ fn v3_session_is_rejected_without_rewriting() {
     let path = dir.join(crate::entry::FILE);
     let raw = r#"{"type":"session","format":3,"id":"s","timestamp":"0","cwd":"/"}"#;
     std::fs::write(&path, raw).unwrap();
-    let err = Agent::open(&dir, &Config::default(), llm(), registry())
+    let err = Pie::open_dir(&dir, &Config::default(), llm(), registry())
         .err()
         .unwrap();
     assert!(err.contains("v3") && err.contains("v4"), "{err}");
@@ -3022,7 +3029,7 @@ fn save_escapes_control_chars_that_break_line_readers() {
         serde_json::from_str::<Value>(line).expect("每行都是合法 JSON");
     }
     // 转义对语义透明：读回来还是原来的字符
-    let back = Agent::load(&dir, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&dir, &config, llm(), registry()).expect("load");
     let Some(Content::Text(back_text)) = back
         .session
         .context()
@@ -3049,7 +3056,7 @@ fn failed_model_call_leaves_an_error_assistant_message() {
             max_retries: 0,
             ..Config::default()
         };
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &config,
             LlmClient::new(&config).expect("client"),
             registry(),
@@ -3093,7 +3100,7 @@ fn retry_reuses_the_same_user_message_and_drops_the_error_turn() {
             max_retries: 0,
             ..Config::default()
         };
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &config,
             LlmClient::new(&config).expect("client"),
             registry(),
@@ -3152,7 +3159,7 @@ fn retry_without_history_is_a_no_op() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
         let config = Config::default();
-        let mut s = Agent::staging(&config, llm(), registry());
+        let mut s = Pie::staging(&config, llm(), registry());
         let before = s.session.context().messages().len();
         let answer = s
             .turn(
@@ -3179,7 +3186,7 @@ fn retry_without_history_is_a_no_op() {
 #[test]
 fn has_pending_turn_tracks_a_dangling_question() {
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     assert!(
         !s.session.has_pending_turn(),
         "新会话（只有 system）没有可接的"
@@ -3209,7 +3216,7 @@ fn turn_brackets_every_turn_with_start_and_done() {
             max_retries: 0,
             ..Config::default()
         };
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &config,
             LlmClient::new(&config).expect("client"),
             registry(),
@@ -3255,7 +3262,7 @@ fn message_events_mirror_the_written_history() {
             max_retries: 0,
             ..Config::default()
         };
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &config,
             LlmClient::new(&config).expect("client"),
             registry(),
@@ -3322,19 +3329,20 @@ fn dropping_a_session_broadcasts_close() {
 
 /// 用量是「最近一次上报值 + calls 累计」（不求和）。
 #[test]
-fn usage_tracker_overwrites_tokens_but_counts_calls() {
-    let first = UsageTracker::default().next(&usage(10));
-    let t = first.next(&usage(30));
-    assert_eq!(first.calls, 1);
+fn usage_overwrites_tokens_but_counts_calls() {
+    let mut pie = session();
+    pie.session.account(&usage(10));
+    let first = pie.session.usage;
+    pie.session.account(&usage(30));
     assert_eq!(first.prompt_tokens, Some(10));
-    let empty = first.next(&Usage::default());
-    assert_eq!(empty.calls, 2);
-    assert_eq!(empty.prompt_tokens, None);
-    assert_eq!(t.prompt_tokens, Some(30));
-    assert_eq!(t.calls, 2);
-    let json = serde_json::to_string(&t).unwrap();
-    assert!(json.contains(r#""calls":2"#), "{json}");
-    assert!(json.contains(r#""prompt_tokens":30"#), "{json}");
+    assert_eq!(pie.session.usage.prompt_tokens, Some(30));
+    assert_eq!(pie.session.calls, 2);
+    let json = pie.session.usage.snapshot(pie.session.calls);
+    assert_eq!(json["calls"], 2);
+    assert_eq!(json["prompt_tokens"], 30);
+    pie.session.account(&Usage::default());
+    assert_eq!(pie.session.calls, 3);
+    assert_eq!(pie.session.usage.prompt_tokens, None);
 }
 
 #[test]
@@ -3342,7 +3350,7 @@ fn legacy_messages_are_not_migrated() {
     let dir = tmp("legacy-messages");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(MESSAGES_FILE), "{}").unwrap();
-    assert!(Agent::open(&dir, &Config::default(), llm(), registry()).is_err());
+    assert!(Pie::open_dir(&dir, &Config::default(), llm(), registry()).is_err());
     assert!(!dir.join(crate::entry::FILE).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3370,9 +3378,9 @@ fn load_drops_stale_system_and_fills_reasoning() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Agent::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
     assert_eq!(s.session.title.as_deref(), Some("旧会话"));
-    assert_eq!(s.session.usage.calls, 3);
+    assert_eq!(s.session.calls, 3);
     assert_eq!(s.session.usage.prompt_tokens, Some(123));
     assert_eq!(s.session.turn_count, 1);
     assert_eq!(s.session.context().messages().len(), 4); // 重建的 system + user + assistant + tool
@@ -3411,7 +3419,7 @@ fn load_patches_a_damaged_message_instead_of_truncating() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Agent::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
     assert!(
         !s.session
             .context()
@@ -3466,7 +3474,7 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Agent::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
     // 尾巴上的 `[请求失败]` **不再剪**（append-only：剪了下一次载入又会回来）：
     // 统一标 synthetic 保留；下次发请求前 `sanitize_history` 再清。
     assert!(
@@ -3524,7 +3532,7 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
 #[test]
 fn sanitize_history_patches_empty_assistant_before_a_request() {
     let config = Config::default();
-    let mut s = Agent::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, llm(), registry());
     s.push_user("你好");
     s.push_message(crate::llm::Message {
         role: "assistant".into(),
@@ -3591,7 +3599,7 @@ fn dropping_an_error_turn_records_a_drop_entry() {
     s.save().expect("save");
 
     // 重新载入：那条记账不该再出现在历史里（`drop` 记录生效）
-    let back = Agent::load(&dir, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&dir, &config, llm(), registry()).expect("load");
     assert!(
         !back.session.context().messages().iter().any(is_error_turn),
         "drop 记录没生效：{:?}",
@@ -3632,7 +3640,7 @@ fn invalid_complete_lines_fail_with_line_number() {
     let body = std::fs::read(&path).unwrap();
     for bad in [b"{\n".as_slice(), b"\xe5\xa5\n"] {
         std::fs::write(&path, [body.as_slice(), bad].concat()).unwrap();
-        let err = Agent::load(&dir, &Config::default(), llm(), registry())
+        let err = Pie::load(&dir, &Config::default(), llm(), registry())
             .err()
             .unwrap();
         assert!(err.contains("第 3 行"), "{err}");
@@ -3741,7 +3749,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     // 一级：cwd 完全相等（哪怕它更旧、哪怕同项目里有更新的）
     let picked = crate::cli::latest_session(&dir, Some("/w/proj/src"), Some("/w/proj")).unwrap();
     assert_eq!(picked, a, "同 cwd 优先，子会话也不算");
-    let s = Agent::load(&picked, &config, llm(), registry()).unwrap();
+    let s = Pie::load(&picked, &config, llm(), registry()).unwrap();
     assert_eq!(s.session.title.as_deref(), Some("a"));
 
     // 二级：cwd 没有 → 同一个 workspace 里最新的（跨子目录，`/w/proj3` 与 `elsewhere` 不算）
@@ -3814,7 +3822,7 @@ mod audit_replay {
             })
         }
         fn sdk(&self, id: &str) -> Pie {
-            Pie::from_config(self.0.clone())
+            Pie::new(self.0.clone())
                 .unwrap()
                 .attach(
                     &self.0.storage.root,
@@ -3822,8 +3830,8 @@ mod audit_replay {
                 )
                 .unwrap()
         }
-        fn open(&self, path: &Path) -> Agent {
-            Agent::load(
+        fn open(&self, path: &Path) -> Pie {
+            Pie::load(
                 path,
                 &self.0,
                 LlmClient::new(&self.0).unwrap(),
@@ -3831,15 +3839,15 @@ mod audit_replay {
             )
             .unwrap()
         }
-        fn make(&self, name: &str) -> Agent {
-            Agent::new(
+        fn make(&self, name: &str) -> Pie {
+            Pie::create(
                 &self.0,
                 Some(&self.0.storage.root.join(name)),
                 LlmClient::new(&self.0).unwrap(),
                 Registry::new(Default::default()),
             )
         }
-        fn roundtrip(&self, mut agent: Agent) {
+        fn roundtrip(&self, mut agent: Pie) {
             let path = agent.session.path.clone();
             agent.save().unwrap();
             let before = hist(&agent);
@@ -3919,8 +3927,8 @@ mod audit_replay {
         assert!(question.needs_reply());
         assert_eq!(question.messages().len(), 2);
         assert_eq!(answered.messages()[2].content_text(), "answer");
-        assert!(answered.compaction().windows.is_empty());
-        assert_eq!(agent.session.context().compaction().windows.len(), 1);
+        assert!(answered.windows().is_empty());
+        assert_eq!(agent.session.context().windows().len(), 1);
         assert_eq!(agent.session.history()[2].content_text(), "answer");
     }
 
@@ -3952,7 +3960,7 @@ mod audit_replay {
         assert_eq!(child.sanitize_history(), 1);
         assert!(child.session.has_pending_turn());
         assert!(matches!(
-            &child.session.journal.entries.last().unwrap().data,
+            &child.session.entries.last().unwrap().data,
             EntryData::Drop { target } if target == &failed
         ));
         child.push_message(Message::assistant("recovered"));
@@ -3982,7 +3990,7 @@ mod audit_replay {
         s.push_user("previous");
         s.push_message(Message::assistant("answer"));
         let before = s.session.context().clone();
-        let usage = s.session.usage;
+        let calls = s.session.calls;
         let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _sub = s
             .on("step/started", move |ev, _| {
@@ -4007,10 +4015,10 @@ mod audit_replay {
             assert_eq!(messages[messages.len() - 2]["content"], "task");
             assert_eq!(messages.last().unwrap()["content"], "observation 0");
         }
-        assert!(before.compaction().events.is_empty());
-        assert_eq!(s.session.context().compaction().events.len(), 1);
-        assert_eq!(usage.calls, 0);
-        assert_eq!(s.session.usage.calls, 1);
+        assert!(before.compactions().is_empty());
+        assert_eq!(s.session.context().compactions().len(), 1);
+        assert_eq!(calls, 0);
+        assert_eq!(s.session.calls, 1);
         assert_eq!(s.session.context_tokens(), Some(42));
         s.save().unwrap();
         let restored = c.open(&s.session.path);
@@ -4107,7 +4115,7 @@ mod audit_replay {
         )
         .await
         .unwrap();
-        assert_eq!(s.session.context().compaction.events.len(), 1);
+        assert_eq!(s.session.context().compactions.len(), 1);
         assert_eq!(s.session.context_tokens(), None);
         s.save().unwrap();
         let mut back = c.open(&s.session.path);
@@ -4137,12 +4145,12 @@ mod audit_replay {
             )
             .await
             .unwrap_err();
-        assert!(s.session.context().compaction.events.is_empty());
+        assert!(s.session.context().compactions.is_empty());
         assert!(err.to_string().contains("context_length_exceeded"));
         assert_eq!(s.compact(context::CompactMode::Turns).turns, 1);
     }
 
-    fn hist(s: &Agent) -> Vec<String> {
+    fn hist(s: &Pie) -> Vec<String> {
         s.session
             .history()
             .iter()
@@ -4153,7 +4161,7 @@ mod audit_replay {
     #[test]
     fn fork_from_empty_parent_reopens_without_parent_log() {
         let c = Case::new("empty-parent");
-        let parent = c.sdk("parent");
+        let mut parent = c.sdk("parent");
         let child = parent.fork(Inherit::Forked, Name::Id("fresh")).unwrap();
         let dir = child.session_dir().unwrap();
         drop(child);
@@ -4170,8 +4178,8 @@ mod audit_replay {
     #[test]
     fn fork_pins_unsaved_clear_and_preserves_hidden_injection() {
         let c = Case::new("pin-fork");
-        let parent = c.sdk("parent");
-        parent.inject("test", "hidden", false).unwrap();
+        let mut parent = c.sdk("parent");
+        parent.inject("test", "hidden", false);
         parent.clear().unwrap();
         let child = parent.fork(Inherit::Forked, Name::Id("child")).unwrap();
         let check = |m: &Message| {
@@ -4184,7 +4192,7 @@ mod audit_replay {
         drop(child);
         drop(parent);
         // 不显式 save，重开后续写的消息不能复用 fork 点。
-        c.sdk("parent").inject("test", "later", true).unwrap();
+        c.sdk("parent").inject("test", "later", true);
         let child = c.open(&dir);
         assert_eq!(child.session.turn_count, 0);
         assert_eq!(hist(&child), ["hidden"]);
@@ -4194,9 +4202,9 @@ mod audit_replay {
     #[test]
     fn stale_parent_cannot_publish_a_fork() {
         let c = Case::new("stale-parent");
-        let parent = c.sdk("parent");
-        parent.inject("test", "first", true).unwrap();
-        c.sdk("parent").inject("test", "second", true).unwrap();
+        let mut parent = c.sdk("parent");
+        parent.inject("test", "first", true);
+        c.sdk("parent").inject("test", "second", true);
         assert!(parent.fork(Inherit::Forked, Name::Id("stale")).is_err());
         assert!(
             !parent
@@ -4210,7 +4218,7 @@ mod audit_replay {
     #[test]
     fn leased_child_is_rejected_before_writing_brief_or_registering() {
         let c = Case::new("leased-child");
-        let parent = c.sdk("parent");
+        let mut parent = c.sdk("parent");
         let dir = parent.session_dir().unwrap().join("children/worker");
         let lease = Session::acquire_lease(&dir).unwrap();
         let brief = Brief::new("notes");
@@ -4234,8 +4242,8 @@ mod audit_replay {
     #[tokio::test]
     async fn promoted_parent_receives_messages_in_memory() {
         let c = Case::new("route");
-        let base = Pie::from_config(c.0.clone()).unwrap();
-        let parent = base.fork(Inherit::None, Name::Auto).unwrap();
+        let mut base = Pie::new(c.0.clone()).unwrap();
+        let mut parent = base.fork(Inherit::None, Name::Auto).unwrap();
         let old =
             c.0.storage
                 .sessions()
@@ -4267,11 +4275,11 @@ mod audit_replay {
         }
         s.save().unwrap();
         assert_eq!(
-            s.session.context().compaction.windows[0],
-            s.session.context().compaction.windows[1]
+            s.session.context().windows[0],
+            s.session.context().windows[1]
         );
         let back = c.open(&s.session.path);
-        assert_eq!(back.session.context().compaction.events.len(), 2);
+        assert_eq!(back.session.context().compactions.len(), 2);
         assert_eq!(hist(&back), ["same", "same"]);
     }
 
@@ -4286,8 +4294,8 @@ mod audit_replay {
         s.push_user("child-q");
         s.clear().unwrap();
         s.save().unwrap();
-        let block = &s.session.context().compaction.windows[0];
-        assert_eq!(block, &s.session.context().compaction.windows[1]);
+        let block = &s.session.context().windows[0];
+        assert_eq!(block, &s.session.context().windows[1]);
         fs::write(block, "[").unwrap();
         let back = c.open(&s.session.path);
         assert_eq!(hist(&back), ["parent", "child-q", "parent", "child-q"]);
@@ -4307,7 +4315,7 @@ mod audit_replay {
         s.save().unwrap();
         let expected = hist(&s);
         for i in [0, 2] {
-            fs::remove_file(&s.session.context().compaction.windows[i]).unwrap();
+            fs::remove_file(&s.session.context().windows[i]).unwrap();
         }
         let mut back = c.open(&s.session.path);
         assert_eq!(hist(&back), expected);
@@ -4315,7 +4323,7 @@ mod audit_replay {
             back.session.context().ids().len(),
             back.session.context().messages().len()
         );
-        assert!(!s.session.context().compaction.windows[0].exists());
+        assert!(!s.session.context().windows[0].exists());
         assert!(
             back.session.context().messages()[1]
                 .content_text()
@@ -4347,7 +4355,7 @@ mod audit_replay {
     #[test]
     fn staging_archive_survives_promotion() {
         let c = Case::new("promotion");
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &c.0,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),
@@ -4365,7 +4373,7 @@ mod audit_replay {
         let c = Case::new("sparse");
         let s = c.make("main");
         let path = s.session.path.join(crate::entry::FILE);
-        crate::entry::create(&path, &s.session.journal.header).unwrap();
+        crate::entry::create(&path, &s.session.header).unwrap();
         crate::entry::append(
             &path,
             &crate::entry::Entry {
@@ -4375,7 +4383,7 @@ mod audit_replay {
         )
         .unwrap();
         let mut back = c.open(&s.session.path);
-        assert_eq!(back.session.journal.next_id(), "e3");
+        assert_eq!(back.session.next_id(), "e3");
         back.push_user("two");
         back.push_message(Message::assistant("answer"));
         c.roundtrip(back);
@@ -4471,17 +4479,8 @@ mod audit_replay {
                 _ => assert_eq!(s.clear().unwrap(), 1),
             }
             s.save().unwrap();
-            assert_eq!(s.session.context().compaction.events.len(), level);
-            fs::remove_file(
-                s.session
-                    .context()
-                    .compaction
-                    .events
-                    .last()
-                    .unwrap()
-                    .raw_path(),
-            )
-            .unwrap();
+            assert_eq!(s.session.context().compactions.len(), level);
+            fs::remove_file(s.session.context().compactions.last().unwrap().raw_path()).unwrap();
             let back = c.open(&s.session.path);
             assert_eq!(s.session.context().ids(), back.session.context().ids());
             assert_eq!(
@@ -4527,7 +4526,7 @@ mod audit_replay {
         p.push_user("parent-q");
         p.push_message(Message::assistant("parent-a"));
         p.save().unwrap();
-        let fork = |s: &Agent, dir: &str| {
+        let fork = |s: &Pie, dir: &str| {
             let mut child = c.make(dir);
             let name = config::name_of(&s.session.path);
             child.inherit(
@@ -4536,7 +4535,7 @@ mod audit_replay {
                     crate::entry::Fork {
                         session: name.clone(),
                         path: "../..".into(),
-                        entry: s.session.journal.leaf().unwrap().into(),
+                        entry: s.session.leaf().unwrap().into(),
                     },
                     Some(name),
                 )),
@@ -4555,7 +4554,7 @@ mod audit_replay {
         let c = Case::new("new");
         let path = c.0.storage.root.join("shared");
         let open = || {
-            Agent::open(
+            Pie::open_dir(
                 &path,
                 &c.0,
                 LlmClient::new(&c.0).unwrap(),
@@ -4610,7 +4609,7 @@ mod audit_replay {
             br#"{"type":"message","message":{"role":"user","content":"end"}"#,
         );
     }
-    fn add_step(s: &mut Agent, id: &str, body: &str) {
+    fn add_step(s: &mut Pie, id: &str, body: &str) {
         s.push_message(Message {
             role: "assistant".into(),
             reasoning_content: Some(String::new()),
@@ -4645,7 +4644,7 @@ mod audit_replay {
     #[test]
     fn recheck_staging_model_text() {
         let c = Case::new("promote");
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &c.0,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),
@@ -4665,7 +4664,7 @@ mod audit_replay {
             msg.content_text()
         );
     }
-    fn make_fork(c: &Case, p: &Agent) -> Agent {
+    fn make_fork(c: &Case, p: &Pie) -> Pie {
         let mut ch = c.make("parent/children/a");
         ch.inherit(
             &p.session.history(),
@@ -4673,7 +4672,7 @@ mod audit_replay {
                 crate::entry::Fork {
                     session: "parent".into(),
                     path: "../..".into(),
-                    entry: p.session.journal.leaf().unwrap().into(),
+                    entry: p.session.leaf().unwrap().into(),
                 },
                 Some("parent".into()),
             )),
@@ -4724,7 +4723,7 @@ mod audit_replay {
         let path = first.session.path.clone();
         let barrier = std::sync::Barrier::new(2);
         let (a, b) = (c.open(&path), c.open(&path));
-        let write = |mut s: Agent, text: &str| {
+        let write = |mut s: Pie, text: &str| {
             // 先在两个独立快照上生成同一编号，再同时提交。
             s.session.defer_writes();
             s.push_user(text);
@@ -4748,7 +4747,7 @@ mod audit_replay {
             tail: 1,
             keep_last_steps: 1,
         });
-        let mut s = Agent::staging(
+        let mut s = Pie::staging(
             &c.0,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),

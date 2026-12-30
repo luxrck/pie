@@ -1,4 +1,4 @@
-//! 输入和工具输出共用的附件处理。上传缓存随 Agent 存活，每次处理借用当前会话路径。
+//! 输入和工具输出共用的附件处理。上传缓存随 Pie 存活，每次处理借用当前会话路径。
 use crate::cancel::Cancel;
 use crate::config::{self, Config};
 use crate::llm::{

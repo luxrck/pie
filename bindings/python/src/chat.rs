@@ -7,7 +7,7 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use pie::Pie;
+use crate::batch::PyPie;
 
 /// 一步（`chat` / `then` / `until` / `max_turns` / `tools` / `on_turn`）。
 enum Step {
@@ -38,8 +38,8 @@ impl Step {
 
 /// `tools()` 的入参：`None` / `""`（无工具）、`"core"`（全量）、`"read,ls"`（说明）、
 /// 或一张 `pie.Registry` —— 与 `Pie.tools` / `Batch.tools` 同一个口子。
-fn registry_of(pie: &Pie, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
-    crate::tools::registry_from_py(pie.config(), tools)
+fn registry_of(pie: &PyPie, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
+    crate::tools::registry_from_py(pie.read()?.config(), tools)
 }
 
 /// 一条对话流：惰性，`await`（或 `.run()`）才真跑。
@@ -50,12 +50,12 @@ fn registry_of(pie: &Pie, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::too
 /// ```
 #[pyclass(module = "pie", name = "Chat")]
 pub struct PyChat {
-    pie: Pie,
+    pie: PyPie,
     steps: Vec<Step>,
 }
 
 impl PyChat {
-    pub fn new(pie: Pie) -> Self {
+    pub fn new(pie: PyPie) -> Self {
         Self {
             pie,
             steps: Vec::new(),
@@ -76,8 +76,9 @@ impl PyChat {
                 "Chat 队列为空：至少要说一句（chat）",
             ));
         };
+        let mut pie = self.pie.write()?;
         let mut chat = match first {
-            Step::Messages(msgs) => self.pie.chat(msgs),
+            Step::Messages(msgs) => pie.chat(msgs),
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "第一步必须是 chat(..)",
@@ -95,7 +96,7 @@ impl PyChat {
                 // 返回 None = 这一段结束（Rust 的 `then` 语义）
                 // 回调可以是**同步函数，也可以是 `async def`**：是协程就在 asyncio loop 上 await
                 // 完再取返回值。这样策略里能 await 模型/判分/外部命令，而不只是拼字符串。
-                Step::Then(cb) => chat.then(move |_pie: pie::Pie, r: pie::Round| {
+                Step::Then(cb) => chat.then(move |_pie: &pie::Pie, r: pie::Round| {
                     let cb = Python::attach(|py| cb.clone_ref(py));
                     async move {
                         // 在 tokio 任务里：先从 task-local 拿 loop，拿不到再问当前线程

@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::Message;
-use crate::pie::{LlmOptions, Pie, Prompt};
-use crate::{Error, pie::Result};
+use crate::{Error, sdk::Result};
+use crate::{LlmOptions, Pie, Prompt};
 
 // ---------------------------------------------------------------- 评分项
 

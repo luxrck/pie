@@ -75,7 +75,7 @@ pub(crate) struct Handle {
     pub(crate) state: Arc<Mutex<State>>,
 }
 
-/// 本会话手上的 task（`SessionState` 槽：会话级，跨回合活着）。
+/// 本会话手上的 task（`State` 槽：会话级，跨回合活着）。
 #[derive(Default)]
 pub struct Tasks {
     pub(crate) bus: crate::event::WeakBus,

@@ -16,12 +16,12 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Agent;
+use crate::Pie;
 use crate::config;
 use crate::llm::LlmClient;
 use crate::tools::core::Registry;
 
-/// `Pie::open` 的第二个参数（借用形态；进 `Pie` 里会转成 `AttachOwned`）。
+/// 选择要新建或恢复的会话。
 #[derive(Clone, Debug)]
 pub enum Attach<'a> {
     /// **总是新开**一条（`<作用域根>/sessions/chat-<本地戳>`，不接任何历史）。
@@ -35,42 +35,18 @@ pub enum Attach<'a> {
     Dir(&'a Path),
 }
 
-/// 借用的 [`Attach`] 转成可存进 `Pie` 的所有权版本（`Pie::open` 是懒解析的，要活过调用）。
-#[derive(Clone, Debug)]
-pub(crate) enum AttachOwned {
-    New,
-    Latest,
-    Id(String),
-    Dir(PathBuf),
-}
-
-impl Attach<'_> {
-    pub(crate) fn owned(&self) -> AttachOwned {
-        match self {
-            Attach::New => AttachOwned::New,
-            Attach::Latest => AttachOwned::Latest,
-            Attach::Id(id) => AttachOwned::Id((*id).to_string()),
-            Attach::Dir(p) => AttachOwned::Dir(p.to_path_buf()),
-        }
-    }
-}
-
-/// 把 [`AttachOwned`] 解析成**一条真会话**（[`Pie::resolve`](crate::Pie::resolve) 与第一次
-/// `chat` 都走这里）。
-///
-/// `config` 必须已经按 workspace 定过 scope（`Config::load_for`），这样 `sessions/` 与
-/// 会话目录才落在同一个根上。
+/// 按已解析的工作区选择会话。
 pub(crate) fn resolve(
-    attach: &AttachOwned,
+    attach: &Attach<'_>,
     config: &config::Config,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Agent, String> {
+) -> Result<Pie, String> {
     let storage = &config.storage;
     match attach {
-        AttachOwned::New => Ok(new_session(config, llm, registry)),
-        AttachOwned::Latest => match latest(config) {
-            Some(dir) => Agent::load(&dir, config, llm, registry),
+        Attach::New => Ok(new_session(config, llm, registry)),
+        Attach::Latest => match latest(config) {
+            Some(dir) => Pie::load(&dir, config, llm, registry),
             None => {
                 let ws = config
                     .workspace
@@ -84,11 +60,11 @@ pub(crate) fn resolve(
                 Ok(new_session(config, llm, registry))
             }
         },
-        AttachOwned::Id(id) => {
+        Attach::Id(id) => {
             if id.trim().is_empty() {
                 return Err("Attach::Id 需要非空的会话名字".to_string());
             }
-            if matches!(id.as_str(), "." | "..")
+            if matches!(*id, "." | "..")
                 || id.contains('/')
                 || id.contains('\\')
                 || Path::new(id).is_absolute()
@@ -103,17 +79,17 @@ pub(crate) fn resolve(
                 config::find_session_dir(storage, id).unwrap_or_else(|| storage.session_dir(id));
             open_dir(&dir, config, llm, registry)
         }
-        AttachOwned::Dir(p) => open_dir(p, config, llm, registry),
+        Attach::Dir(p) => open_dir(p, config, llm, registry),
     }
 }
 
 /// 新开一条落盘会话（`<作用域根>/sessions/chat-<本地戳>`）。
-fn new_session(config: &config::Config, llm: LlmClient, registry: Registry) -> Agent {
+fn new_session(config: &config::Config, llm: LlmClient, registry: Registry) -> Pie {
     let dir = config
         .storage
         .sessions()
         .join(format!("chat-{}", crate::session::timestamp()));
-    Agent::new(config, Some(&dir), llm, registry)
+    Pie::create(config, Some(&dir), llm, registry)
 }
 
 /// 同 workspace 下最近一条（先作用域根，再全局根；与 CLI 的 `-r` 同一套匹配）。
@@ -138,7 +114,7 @@ fn open_dir(
     config: &config::Config,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Agent, String> {
+) -> Result<Pie, String> {
     // 旧版会话是**一个 `.jsonl` 文件**：不报错的话会被当成“新建一个同名目录”，
     // 用户以为打开了旧会话、实际是空的。
     if dir.is_file() {
@@ -147,10 +123,10 @@ fn open_dir(
             dir.display()
         ));
     }
-    let agent = Agent::open(dir, config, llm, registry)?;
+    let agent = Pie::open_dir(dir, config, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if agent.session.journal.header.parent.is_some() {
+    if agent.session.header.parent.is_some() {
         crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
     }
     Ok(agent)

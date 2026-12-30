@@ -4,7 +4,7 @@ use super::{
     json,
 };
 use pie_core::{
-    Agent, TurnInput,
+    Pie, TurnInput,
     cancel::Cancel,
     event::{Subscription, Topic},
     frontend::LockExt,
@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 pub(super) struct Live {
     pub follow_up: FollowUp,
-    session: Arc<AsyncMutex<Agent>>,
+    session: Arc<AsyncMutex<Pie>>,
     pub path: PathBuf,
     pub view: Arc<Mutex<View>>,
     pub cancel: Cancel,
@@ -38,19 +38,19 @@ impl Live {
         mode: &str,
         interactive: bool,
         reasoning: bool,
-        parent: Option<(&Agent, &[Message])>,
+        parent: Option<(&Pie, &[Message])>,
     ) -> Result<Self, String> {
         let id = path.file_name().unwrap().to_string_lossy().to_string();
         let lease = pie_core::Session::acquire_lease(&path)?;
         let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let mut s = if mode == "resume" {
-            Agent::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
+            Pie::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
         } else {
             let mut config = opts.config.clone();
             if let Some((source, _)) = parent {
                 config.cwd = Some(source.effective_cwd());
             }
-            Agent::new(&config, Some(&path), llm, opts.registry.clone())
+            Pie::create(&config, Some(&path), llm, opts.registry.clone())
         };
         if let Some((_, history)) = parent {
             s.inherit(history, None);
@@ -97,13 +97,13 @@ impl Live {
             _subscription: sub,
         })
     }
-    pub fn idle(&self) -> Result<OwnedMutexGuard<Agent>, String> {
+    pub fn idle(&self) -> Result<OwnedMutexGuard<Pie>, String> {
         self.session
             .clone()
             .try_lock_owned()
             .map_err(|_| "busy".to_owned())
     }
-    pub fn idle_for_delete(&self) -> Result<OwnedMutexGuard<Agent>, String> {
+    pub fn idle_for_delete(&self) -> Result<OwnedMutexGuard<Pie>, String> {
         let guard = self.idle()?;
         // 排队中和刚启动的任务可能还没在磁盘上登记。
         if self.tasks.has_unfinished() {
@@ -138,7 +138,7 @@ impl Live {
                 };
                 let mut v = view.lock_ok();
                 v.refresh(&s);
-                // 保持 Agent 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
+                // 保持 Pie 的独占权，直到队列耗尽。每条排队输入拥有完整的回合事件。
                 if !v.closing
                     && error.is_none()
                     && !s.cancel_handle().is_cancelled()
@@ -277,20 +277,21 @@ impl Live {
                 return Err("主会话请使用 session/history".into());
             }
             let path = agent.dir.join(pie_core::entry::FILE);
-            // Agent journals are append-only. Don't replay or transfer an unchanged trace.
+            // Pie journals are append-only. Don't replay or transfer an unchanged trace.
             let len = path.metadata().map_err(|e| e.to_string())?.len();
             if p["version"].as_u64() == Some(len) {
                 return Ok(json!({"full":agent.full,"version":len,"alive":agent.alive()}));
             }
             let log = pie_core::entry::read(&path)?;
-            let messages: Vec<_> = pie_core::session::Session::history_from_log(&agent.dir, &log)?
-                .iter()
-                .filter_map(pie_core::session::visible_message)
-                .map(|mut m| {
-                    super::events::gate_reasoning(reasoning, &mut m);
-                    m
-                })
-                .collect();
+            let messages: Vec<_> =
+                pie_core::session::Session::history_from_log(&agent.dir, &log.0, &log.1)?
+                    .iter()
+                    .filter_map(pie_core::session::visible_message)
+                    .map(|mut m| {
+                        super::events::gate_reasoning(reasoning, &mut m);
+                        m
+                    })
+                    .collect();
             let ids = messages
                 .iter()
                 .filter_map(|m| m["attachments"].as_array())

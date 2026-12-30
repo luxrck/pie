@@ -1,7 +1,7 @@
 //! 会话层负责日志持久化、用量和完整转录，保存可回放的上下文。
 //! [`Session::context`] 提供当前上下文的只读视图，[`Session::history`] 展开压缩前的历史。
 //!
-//! 一次性模式走 `Agent::staging()`：目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
+//! 一次性模式走 `Pie::staging()`：目录在 `<sessions>/.staging/<id>/`，写法跟普通会话一样，
 //! 只是默认不每事件落盘（`autosave = false`），且没有 `save()` 提升就活不过本进程。
 //!
 //! **持久化契约**：一个会话 = **一个目录** `~/.pie/sessions/chat-<YYYYMMDD-HHMMSS>_<微秒>/`
@@ -20,11 +20,11 @@
 //! 名字只负责不重复（所以本地时区/DST 挪一下也不影响任何行为）。
 
 use crate::config::{self, Config};
+pub use crate::context::ERROR_TURN_PREFIX;
 use crate::context::{self, Context};
-pub use crate::context::{CompactionState, ERROR_TURN_PREFIX};
 use crate::entry::EntryData;
-use crate::llm::{Compaction, Content, Message, UsageTracker};
-use crate::state::SessionState;
+use crate::llm::{Compaction, Content, Message, Usage};
+use crate::state::State;
 use crate::sync::LockExt;
 use crate::tools;
 pub use crate::turn::{FollowUp, InputFile, PendingInput};
@@ -83,7 +83,7 @@ struct HistoryKey {
     revisions: u64,
 }
 
-/// 可恢复的会话数据。模型、工具、事件订阅和取消信号由 Agent 管理。
+/// 可恢复的会话数据。模型、工具、事件订阅和取消信号由 Pie 管理。
 #[derive(Debug)]
 pub struct Session {
     pub path: PathBuf,
@@ -96,12 +96,14 @@ pub struct Session {
     /// 大头）。`history()` 为了保持 `Vec<Message>` 的公开签名仍然 `to_vec()` 一次。
     history_cache: std::sync::Mutex<Option<(HistoryKey, std::sync::Arc<[Message]>)>>,
     /// 会话的真相层：header + append-only entries（`session.jsonl`）。
-    pub journal: crate::entry::Journal,
+    pub header: crate::entry::Header,
+    pub entries: Vec<crate::entry::Entry>,
     /// 按 owner 去重，和用量分开，插件名可以是 usage。
     state_written: HashMap<String, Value>,
-    usage_written: Option<UsageTracker>,
-    /// 用量：token 是最近一次上报值，`calls` 累计（见 `UsageTracker`）。
-    pub usage: UsageTracker,
+    usage_written: Option<(Usage, i64)>,
+    /// 用量：token 是最近一次上报值，`calls` 累计（见 `Usage`）。
+    pub usage: Usage,
+    pub calls: i64,
     /// 会话标题 = 首个用户输入的首行（落成 `title` 条目）。
     pub title: Option<String>,
     /// 用户消息条数（载入时按历史重算）。
@@ -179,19 +181,19 @@ impl Session {
             lease: None,
             context: Arc::new(Context::new(system)),
             history_cache: std::sync::Mutex::new(None),
-            journal: crate::entry::Journal {
-                // header 记的是**会话的** cwd（`config.cwd` > 进程 cwd）：`-r` / `Attach::Latest`
-                // 靠它找“同一条会话”。写进程 cwd 的话，SDK 的 `Pie::open(dir)` 开了会话
-                // 却把家记在别处。
-                header: crate::entry::Header::new(
-                    name_hint,
-                    config.effective_cwd().display().to_string(),
-                ),
-                entries: Vec::new(),
-            },
+
+            // header 记的是**会话的** cwd（`config.cwd` > 进程 cwd）：`-r` / `Attach::Latest`
+            // 靠它找“同一条会话”。写进程 cwd 的话，SDK 的 `Pie::open(dir)` 开了会话
+            // 却把家记在别处。
+            header: crate::entry::Header::new(
+                name_hint,
+                config.effective_cwd().display().to_string(),
+            ),
+            entries: Vec::new(),
             state_written: HashMap::new(),
             usage_written: None,
-            usage: UsageTracker::default(),
+            usage: Usage::default(),
+            calls: 0,
             title: None,
             turn_count: 0,
         };
@@ -206,20 +208,20 @@ impl Session {
     pub(crate) fn restore(
         &mut self,
         config: &Config,
-        state: &SessionState,
-        journal: crate::entry::Journal,
+        state: &State,
+        (header, entries): (crate::entry::Header, Vec<crate::entry::Entry>),
         cursor: crate::entry::Cursor,
         proj: crate::entry::Projection,
     ) -> Result<(), String> {
-        self.persist.saved = journal.entries.len();
-        self.persist.id_offset = journal.id_offset();
+        self.persist.saved = entries.len();
+        self.persist.id_offset = crate::entry::id_offset(&entries);
         self.persist.cursor = Some(cursor);
         self.title = proj.title;
-        self.journal = journal;
+        self.header = header;
+        self.entries = entries;
         self.replay_state(config, state)?;
         self.materialize_fork()?;
         let initial_system = self
-            .journal
             .entries
             .first()
             .filter(|e| matches!(e.data, EntryData::SystemMessage { .. }))
@@ -250,7 +252,6 @@ impl Session {
 
     pub(crate) fn save(&mut self, cwd: String) -> Result<(), String> {
         let last = self
-            .journal
             .entries
             .iter()
             .rev()
@@ -258,7 +259,7 @@ impl Session {
                 EntryData::Cwd { cwd, .. } => Some(cwd.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| self.journal.header.cwd.clone());
+            .unwrap_or_else(|| self.header.cwd.clone());
         if cwd != last {
             self.record(EntryData::Cwd { cwd });
         }
@@ -306,7 +307,7 @@ impl Session {
         let ops = Arc::make_mut(&mut self.context).clear(
             config,
             &self.path,
-            self.journal.entries.len() + self.persist.id_offset + 1,
+            self.entries.len() + self.persist.id_offset + 1,
             self.usage.prompt_tokens,
         )?;
 
@@ -316,6 +317,13 @@ impl Session {
     }
 
     pub(crate) fn flush_state(&mut self, values: impl IntoIterator<Item = (String, Value)>) {
+        let mut values: std::collections::BTreeMap<_, _> = values.into_iter().collect();
+        // 最后一个键被删除时也需要写入空快照，防止恢复旧值。
+        for owner in self.state_written.keys() {
+            values
+                .entry(owner.clone())
+                .or_insert_with(|| json!({"tools":{}}));
+        }
         for (owner, data) in values {
             if self.state_written.get(&owner) != Some(&data) {
                 self.record(EntryData::State {
@@ -330,6 +338,15 @@ impl Session {
 
     /// 当前模型上下文。展示完整转录请用 [`Self::history`]。
     /// 用 `session.context().clone()` 保留快照。之后写入会话不会改动旧快照。
+    pub fn view(&self, cwd: PathBuf) -> crate::ctx::SessionView {
+        crate::ctx::SessionView {
+            id: config::name_of(&self.path),
+            path: self.path.clone(),
+            cwd,
+            turn_count: self.turn_count,
+            title: self.title.clone().unwrap_or_default(),
+        }
+    }
     pub fn context(&self) -> &Arc<Context> {
         &self.context
     }
@@ -344,15 +361,15 @@ impl Session {
     }
 
     fn materialize_fork(&mut self) -> Result<(), String> {
-        if let Some(fork) = &self.journal.header.fork {
+        if let Some(fork) = &self.header.fork {
             let prefix = match Self::fork_prefix(&self.path, fork, 0) {
                 Ok(prefix) => prefix,
                 // 已归档的前缀完全由本地摘要表示，即使父日志离线也能继续。
-                Err(_) if !self.context.compaction.windows.is_empty() => return Ok(()),
+                Err(_) if !self.context.windows.is_empty() => return Ok(()),
                 Err(e) => return Err(e),
             };
             self.turn_count = prefix.iter().filter(|m| m.starts_turn()).count();
-            if self.context.compaction.windows.is_empty() {
+            if self.context.windows.is_empty() {
                 self.context_mut().inherit(prefix);
             }
         }
@@ -381,11 +398,11 @@ impl Session {
                 parent_dir.display()
             )
         })?;
-        let mut prefix = match &parent_log.header.fork {
+        let mut prefix = match &parent_log.0.fork {
             Some(up) => Self::fork_prefix(&parent_dir, up, depth + 1)?,
             None => Vec::new(),
         };
-        let history = crate::entry::fork_history(&parent_log, &fork.entry).map_err(|e| {
+        let history = crate::entry::fork_history(&parent_log.0,&parent_log.1, &fork.entry).map_err(|e| {
             format!("无法恢复父会话的 fork 点 {}：{e}\n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话", fork.entry)
         })?;
         prefix.extend(Self::fork_messages(&history));
@@ -409,8 +426,9 @@ impl Session {
     }
 
     pub(crate) fn account(&mut self, usage: &crate::llm::Usage) {
-        self.usage = self.usage.next(usage);
-        self.context_mut().compaction.watermark_stale = false;
+        self.usage = *usage;
+        self.calls = self.calls.saturating_add(1);
+        self.context_mut().watermark_stale = false;
     }
 
     pub(crate) fn sanitize(&mut self) -> (usize, usize) {
@@ -438,8 +456,8 @@ impl Session {
                 // fork-delta：前缀的真相在父文件里（`header.fork` 指过去）→ 本会话不写 entries，
                 // 视图里的 `ids` 是 `None`（每次 load 按 header.fork 物化）。
                 self.context_mut().inherit(seeded);
-                self.journal.header.fork = Some(point);
-                self.journal.header.parent = parent.map(|session| crate::entry::Parent { session });
+                self.header.fork = Some(point);
+                self.header.parent = parent.map(|session| crate::entry::Parent { session });
             }
             None => {
                 // 内联复制：没有父文件可指 → **直接写成自己的 `message` entries**（纯追加，
@@ -486,14 +504,10 @@ impl Session {
 
     /// 有上报的请求累计值。旧历史缺上报时不推算、不填零。
     pub fn reported_total(&self) -> Option<i64> {
-        let mut totals = self
-            .journal
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.data {
-                EntryData::Assistant { usage, .. } => usage.as_ref()?.total_tokens,
-                _ => None,
-            });
+        let mut totals = self.entries.iter().filter_map(|entry| match &entry.data {
+            EntryData::Assistant { usage, .. } => usage.as_ref()?.total_tokens,
+            _ => None,
+        });
         let first = totals.next()?;
         Some(totals.fold(first, i64::saturating_add))
     }
@@ -509,7 +523,7 @@ impl Session {
         };
 
         self.context_mut().rebase(fix);
-        for e in &mut self.journal.entries {
+        for e in &mut self.entries {
             let (p, text) = match &mut e.data {
                 EntryData::TurnCompaction(c) | EntryData::SessionCompaction(c) => {
                     (&mut c.path, &mut c.text)
@@ -529,6 +543,13 @@ impl Session {
     }
 
     /// 往真相层追加一条（id / parent_id 由 `Log::push` 自动续上）。
+    pub fn leaf(&self) -> Option<&str> {
+        self.entries.last().map(|e| e.id())
+    }
+    pub fn next_id(&self) -> String {
+        format!("e{}", self.entries.len() + self.persist.id_offset + 1)
+    }
+
     pub(crate) fn record(&mut self, entry: EntryData) -> Option<String> {
         // 初始 system 在 fork 头确定前构造，随第一条真实消息一起提交。
         let is_message = matches!(
@@ -538,8 +559,8 @@ impl Session {
                 | EntryData::Tool { .. }
                 | EntryData::Context { .. }
         );
-        let id = match self.journal.push_with_offset(entry, self.persist.id_offset) {
-            Ok(()) => self.journal.entries.last().map(|e| e.id().to_string()),
+        let id = match crate::entry::push(&mut self.entries, self.persist.id_offset, entry) {
+            Ok(()) => self.entries.last().map(|e| e.id().to_string()),
             Err(e) => {
                 crate::notice::warn(format!("entry 未写入（{e}）"));
                 return None;
@@ -560,8 +581,8 @@ impl Session {
             return Ok(None);
         }
         self.commit_entries()?;
-        Ok(self.journal.leaf().map(|entry| crate::entry::Fork {
-            session: self.journal.header.id.clone(),
+        Ok(self.leaf().map(|entry| crate::entry::Fork {
+            session: self.header.id.clone(),
             path: "../..".into(),
             entry: entry.to_owned(),
         }))
@@ -572,11 +593,11 @@ impl Session {
         let cursor = crate::entry::commit(
             &self.path.join(crate::entry::FILE),
             self.persist.cursor,
-            &self.journal.header,
-            &self.journal.entries[self.persist.saved..],
+            &self.header,
+            &self.entries[self.persist.saved..],
         )?;
         self.persist.cursor = Some(cursor);
-        self.persist.saved = self.journal.entries.len();
+        self.persist.saved = self.entries.len();
         Ok(())
     }
 
@@ -590,7 +611,7 @@ impl Session {
 
     /// 恢复 / 新建后的概览（CLI 提示用）。
     pub fn summary(&self) -> String {
-        format!("{} 轮历史，{} 次请求", self.turn_count, self.usage.calls)
+        format!("{} 轮历史，{} 次请求", self.turn_count, self.calls)
     }
 
     /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
@@ -652,7 +673,7 @@ impl Session {
         let (stats, events, ops) = Arc::make_mut(&mut self.context).compact(
             config,
             &self.path,
-            self.journal.entries.len() + self.persist.id_offset + 1,
+            self.entries.len() + self.persist.id_offset + 1,
             self.usage.prompt_tokens,
             mode,
             protect_active,
@@ -708,8 +729,8 @@ impl Session {
     /// [`Session::history_arc`] 的缓存锚点：见 [`HistoryKey`]。
     fn history_key(&self) -> HistoryKey {
         HistoryKey {
-            entries: self.journal.entries.len(),
-            compactions: self.context.compaction.events.len(),
+            entries: self.entries.len(),
+            compactions: self.context.compactions.len(),
             prefix_len: self.context.prefix_len,
             messages: self.context.messages().len(),
             revisions: self.context.revision,
@@ -726,10 +747,11 @@ impl Session {
     /// 从日志还原原始对话。归档用于模型按需读取，不参与摘要重建。
     pub fn history_from_log(
         dir: &Path,
-        log: &crate::entry::Journal,
+        header: &crate::entry::Header,
+        entries: &[crate::entry::Entry],
     ) -> Result<Vec<Message>, String> {
-        let mut messages = crate::entry::history(log, None)?;
-        if let Some(fork) = &log.header.fork {
+        let mut messages = crate::entry::history(header, entries, None)?;
+        if let Some(fork) = &header.fork {
             let i = usize::from(messages.first().is_some_and(|m| m.role == "system"));
             messages.splice(i..i, Self::fork_prefix(dir, fork, 0)?);
         }
@@ -739,8 +761,8 @@ impl Session {
     }
 
     fn expand_history(&self) -> Vec<Message> {
-        if !self.context.compaction.events.is_empty()
-            && let Ok(mut history) = Self::history_from_log(&self.path, &self.journal)
+        if !self.context.compactions.is_empty()
+            && let Ok(mut history) = Self::history_from_log(&self.path, &self.header, &self.entries)
         {
             if let (Some(first), Some(system)) =
                 (history.first_mut(), self.context.messages().first())
@@ -829,20 +851,20 @@ impl Session {
     // `messages[0]` 的两件维护工作：这里的「运行时状态」与下面的 `/clear` 重建。
 
     /// 在同一条父链上恢复提示词、用量、压缩事件和每个 owner 的最新快照。
-    fn replay_state(&mut self, config: &Config, state: &SessionState) -> Result<(), String> {
+    fn replay_state(&mut self, config: &Config, state: &State) -> Result<(), String> {
         let context = Arc::make_mut(&mut self.context);
         let mut system: Option<crate::config::SystemPrompt> = None;
-        let mut usage: Option<UsageTracker> = None;
+        let mut usage = None;
         let mut tools = std::collections::BTreeMap::new();
-        for entry in crate::entry::walk(&self.journal, None)? {
+        for entry in crate::entry::walk(&self.entries, None)? {
             if let Some(ev) = entry.data.event() {
                 if let EntryData::SessionCompaction(c) = &entry.data {
-                    context.compaction.windows.push(c.path.clone());
+                    context.windows.push(c.path.clone());
                 }
-                context.compaction.events.push(ev);
+                context.compactions.push(ev);
                 // 工具首次返回的截断预览没有改写已有上下文。
                 if !matches!(entry.data, EntryData::Tool { .. }) {
-                    context.compaction.watermark_stale = true;
+                    context.watermark_stale = true;
                 }
             }
             match &entry.data {
@@ -867,9 +889,9 @@ impl Session {
                         system = Some(base);
                     }
                 }
-                EntryData::Usage { usage: u } => {
-                    usage = Some(*u);
-                    context.compaction.watermark_stale = false;
+                EntryData::Usage { usage: u, calls } => {
+                    usage = Some((*u, *calls));
+                    context.watermark_stale = false;
                 }
                 EntryData::State { owner, data }
                     if data.get("tools").is_some_and(Value::is_object)
@@ -883,8 +905,9 @@ impl Session {
         if let Some(prompt) = system {
             context.prompt = prompt;
         }
-        if let Some(usage) = usage {
-            self.usage_written = Some(usage);
+        if let Some((usage, calls)) = usage {
+            self.calls = calls;
+            self.usage_written = Some((usage, calls));
             self.usage = usage;
         }
         for (owner, data) in tools {
@@ -895,9 +918,12 @@ impl Session {
     }
 
     fn flush_usage(&mut self) {
-        if self.usage_written.as_ref() != Some(&self.usage) {
-            self.record(EntryData::Usage { usage: self.usage });
-            self.usage_written = Some(self.usage);
+        if self.usage_written != Some((self.usage, self.calls)) {
+            self.record(EntryData::Usage {
+                usage: self.usage,
+                calls: self.calls,
+            });
+            self.usage_written = Some((self.usage, self.calls));
         }
     }
 

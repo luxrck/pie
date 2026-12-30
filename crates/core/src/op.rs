@@ -126,8 +126,7 @@ impl Ctx {
             &self.call.name
         };
         let send = |msg| {
-            self.state
-                .ui
+            self.ui
                 .send(msg)
                 .then_some(Receipt::Applied)
                 .ok_or_else(|| "没有可用的 UI".to_owned())
@@ -139,7 +138,7 @@ impl Ctx {
             })
         };
         let ask = |q| {
-            ui::ask_on(&self.state.ui, q, self.cancel.as_ref())
+            ui::ask_on(&self.ui, q, self.cancel.as_ref())
                 .map(Receipt::Answer)
                 .map_err(|e| e.to_string())
         };
@@ -173,7 +172,7 @@ impl Ctx {
                 if self.session_dir().is_none() {
                     return Err("没有可用的会话".into());
                 }
-                self.state.pending_ops.lock_ok().push(op);
+                self.pending_ops.lock_ok().push(op);
                 Ok(Receipt::Queued)
             }
         }
@@ -220,7 +219,7 @@ mod tests {
     fn ui_operations_are_immediate_and_scoped() {
         let ctx = Ctx::default().named("example");
         let (tx, rx) = std::sync::mpsc::channel();
-        ctx.state.ui.install(move |msg| match msg {
+        ctx.ui.install(move |msg| match msg {
             Msg::Ask { ask, reply } => {
                 assert_eq!(ask.from, "example");
                 reply.send(ui::Answer::Value("true".into())).unwrap();
@@ -243,6 +242,6 @@ mod tests {
             rx.try_iter().collect::<Vec<_>>(),
             ["example:test", "example/log"]
         );
-        assert!(ctx.state.pending_ops.lock_ok().is_empty());
+        assert!(ctx.pending_ops.lock_ok().is_empty());
     }
 }

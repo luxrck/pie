@@ -911,11 +911,10 @@ impl Tool for Bash {
         // 实时把输出推给界面（`ui::stream`，key = 这次调用的 call id；没有 id 就退回工具名）。
         // 一次性模式没人订阅 → `ui::stream` 自己丢掉，零渲染开销。
         let key = ctx.stream_key().to_string();
-        let ended =
-            match collect_on(&ctx.state.ui, child, limit, ctx.cancel.clone(), Some(&key)).await {
-                Ok(ended) => ended,
-                Err(e) => return err(format!("等待子进程失败: {e}")),
-            };
+        let ended = match collect_on(&ctx.ui, child, limit, ctx.cancel.clone(), Some(&key)).await {
+            Ok(ended) => ended,
+            Err(e) => return err(format!("等待子进程失败: {e}")),
+        };
         let (out, status) = match ended {
             Ended::Done {
                 stdout,

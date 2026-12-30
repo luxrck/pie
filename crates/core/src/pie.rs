@@ -1,4115 +1,1845 @@
-//! SDK 入口：**`Pie`**（一条任务的会话：配置 + 共享资源 + 历史 + 工具循环）。
-//!
-//! ```text
-//! Pie        配置 / Storage / LlmClient / Cancel / 记账  ← 你只需要建一次
-//!  ├ chat    一条对话（可链式：`chat(a).chat(b).then(..).max_turns(n)`）
-//!  ├ llm / json / choose / judge    单次调用（无会话）
-//!  ├ fork     派生子会话（`children/<名字>/`）—— 扇出的句柄就是它
-//!  └ on       跨回合事件订阅（回合/工具/模型变化）
-//! ```
-//!
-//! **扇出（批处理）不在这里**：每条样本自己 `fork`（或 `ephemeral`）拿句柄，
-//! 并发、限流、续跑、进度条都是调用方的事（tokio 的 `JoinSet` / asyncio 的 `gather`）。
-//!
-//! 为什么要有这一层（而不是直接用 [`crate::llm::LlmClient`]）：
-//!   - **一句话进、一句话出**：`LlmClient` 吃 `&[Message]`、吐 `LlmResult`，日常用太啰嗦；
-//!   - **结构化输出**：`json::<T>()` 自带 `response_format=json_object` + 一次「按报错修复」重试；
-//!   - **判定/分类**：`yes()` / `choose()` 把「让模型只回一个字」的脏活收进来；
-//!   - **记账**：每次调用（含重试）的 token 都记在 `Pie` 上，`Pie::usage()` 一次看全；
-//!   - **可测**：`Pie::tape()` 回放录制，离线跑（单测与 CI 不联网）。
-//!
-//! `Llm` 不建会话、不落历史、不做上下文压缩 —— 那些是 `Agent` 的事；要「带工具的 agent
-//! 回合」用 `Pie::agent()`，要「一批样本流过若干阶段」用 `Pie::batch(..)`。
-
-use std::collections::HashMap;
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-
-use serde::de::DeserializeOwned;
-use serde_json::Value;
-
-use crate::Agent;
-use crate::attach::Attach;
-use crate::cancel::Cancel;
-use crate::config::Config;
-use crate::llm::{
-    LlmClient, LlmError, Message, RequestOptions, ResponseFormat, ToolCall, Usage, UsageTracker,
+//! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
+use crate::attachments::{Attachments, Files};
+use crate::session::{
+    STAGING_DIR, Session, first_line, path_name_hint, timestamp, visible_message,
 };
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use futures_util::stream::{self, StreamExt};
+
+use crate::cancel::{CANCEL_TEXT, Cancel};
+use crate::config::{self, Config, FollowUpMode};
+use crate::entry::EntryData;
+use crate::llm::{
+    Compaction, Content, Delivered, LlmClient, LlmError, LlmResult, Message, RequestOptions,
+    ToolCall,
+};
+use crate::op::Op;
+use crate::state::State;
 use crate::sync::LockExt;
-use crate::tools::Registry;
+use crate::tools::{self, Ctx, Registry, Status, ToolHandle, ToolOutput};
 
-/// SDK 的统一错误：调用方只需要认这一种。
+use crate::event::{Event, EventBus, Subscription, Topic};
+
+use crate::context::{self, Context, ERROR_TURN_PREFIX, MAX_DOCUMENT_PARTS};
+
+use crate::turn::{
+    Draft, FollowUp, InputFile, Progress, Request, Step, Turn, TurnInput, TurnOutput,
+};
+
+/// 附件消息（`synthetic` user）的说明文字：`read` 的正文已经说过读到了什么，这里只交代来历。
+const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）";
+
+/// 老会话的两个固定文件名（只用于 **fallback 读**；新会话的真相是 `entry::FILE`）。
+const MESSAGES_FILE: &str = "messages.jsonl";
+
+fn report_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix(r"UNC\") {
+            return format!(r"\\{share}");
+        }
+        if rest.as_bytes().get(1..3) == Some(b":\\") {
+            return rest.to_owned();
+        }
+    }
+    text.into_owned()
+}
+
+/// [`Pie::sync_system`] 的两档：整份重建 / 只换运行时那一节。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemSync {
+    Full,
+    Runtime,
+}
+
+/// 同一端点的会话共享启动时的请求。尚未返回时先用本地默认值，不阻塞打开会话。
+pub type ModelCatalog = std::sync::Arc<std::sync::OnceLock<Vec<crate::llm::ModelInfo>>>;
+
+/// 一份独占执行的环境，对应一个会话。
 #[derive(Debug)]
-pub enum Error {
-    /// 模型请求失败（传输/协议/服务端）。`LlmError` 里带状态码与可重试判定。
-    Llm(LlmError),
-    /// 读写文件（录制/回放、评分配置…）失败。
-    Io(std::io::Error),
-    /// 结构化输出解析失败（`json::<T>()` 两次都没拿到合法 JSON）。
-    Json(serde_json::Error),
-    /// 回放 tape 时缺这条记录 —— 要么改测试，要么用 `recording()` 重录。
-    Tape(String),
-    /// 被取消（`Pie::cancel()` 触发）。
-    ///
-    /// 与「失败」分开：调用方通常要把「用户喊停」和「出错了」区别对待（不重试、不报警）。
-    Cancelled,
-    /// 调用方给错了东西（空选项、模型没按格式回答…）。
-    Args(String),
-    /// 这个 `Pie` 的会话正被上一次 `chat(..)` 占着（一个会话同一时刻只能跑一条对话流）。
-    ///
-    /// 要并行就 `clone()` 出来各用各的，或者先等上一次结束。
-    Busy,
-    /// 这个 `Pie` 上**还没有会话**（`batch`/`spawn` 内部拿到的运行时视图就是这样）。
-    ///
-    /// 要继续当前对话用 `&p`（借用），要独立一条用 `fork(Inherit::None)`。
-    NoConv,
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Llm(e) => write!(f, "{e}"),
-            Self::Io(e) => write!(f, "{e}"),
-            Self::Json(e) => write!(f, "结构化输出不是合法 JSON：{e}"),
-            Self::Tape(e) => write!(f, "{e}"),
-            Self::Cancelled => write!(f, "已取消"),
-            Self::Args(e) => write!(f, "{e}"),
-            Self::Busy => write!(
-                f,
-                "上一次 chat 还没结束（一条会话同一时刻只能跑一条对话流）"
-            ),
-            Self::NoConv => write!(
-                f,
-                "这个 Pie 上没有会话：继续当前对话用 `&p`，独立一条用 `fork(Inherit::None)`"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Llm(e) => Some(e),
-            Self::Io(e) => Some(e),
-            Self::Json(e) => Some(e),
-            Self::Tape(_) | Self::Args(_) | Self::Cancelled | Self::Busy | Self::NoConv => None,
-        }
-    }
-}
-
-impl From<LlmError> for Error {
-    fn from(e: LlmError) -> Self {
-        Self::Llm(e)
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e)
-    }
-}
-
-/// 一次调用的结果（`content` 一定在；其余看后端给了什么）。
-#[derive(Debug, Clone)]
-pub struct Completion {
-    pub content: String,
-    pub reasoning: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
-    pub usage: Usage,
-}
-
-/// 提示词的几种写法：一句话 / 带 system / 现成的 messages。
-#[derive(Debug, Clone)]
-pub enum Prompt {
-    Messages(Vec<Message>),
-}
-
-impl Prompt {
-    /// `system` + `user` 两条。
-    pub fn system_user(system: impl Into<String>, user: impl Into<String>) -> Self {
-        Self::Messages(vec![Message::system(system), Message::user(user)])
-    }
-
-    fn into_messages(self) -> Vec<Message> {
-        match self {
-            Self::Messages(msgs) => msgs,
-        }
-    }
-}
-
-impl From<&str> for Prompt {
-    fn from(s: &str) -> Self {
-        Self::Messages(vec![Message::user(s)])
-    }
-}
-
-impl From<String> for Prompt {
-    fn from(s: String) -> Self {
-        Self::Messages(vec![Message::user(s)])
-    }
-}
-
-impl From<&String> for Prompt {
-    fn from(s: &String) -> Self {
-        Self::Messages(vec![Message::user(s.clone())])
-    }
-}
-
-impl From<Message> for Prompt {
-    fn from(m: Message) -> Self {
-        Self::Messages(vec![m])
-    }
-}
-
-impl From<Vec<Message>> for Prompt {
-    fn from(msgs: Vec<Message>) -> Self {
-        Self::Messages(msgs)
-    }
-}
-
-impl From<&[Message]> for Prompt {
-    fn from(msgs: &[Message]) -> Self {
-        Self::Messages(msgs.to_vec())
-    }
-}
-
-// ---------------------------------------------------------------- Pie
-
-/// 根对象：一套配置 + 共享资源（客户端 / 取消信号 / 记账 / tape）。
-///
-/// `Clone` 很便宜（内部全是 `Arc`），跨任务共享没有问题；`Pie::cancel()` 拿到的取消信号
-/// 作用于**这个 `Pie` 下的一切**（目前是 `Llm`，将来还有 `Batch`）。
-#[derive(Clone)]
 pub struct Pie {
-    inner: Arc<Inner>,
+    pub session: Session,
+    pub(crate) defaults: crate::sdk::Defaults,
+    pub(crate) totals: Arc<std::sync::Mutex<(crate::llm::Usage, i64)>>,
+    pub(crate) upstream: Option<Cancel>,
+    pub config: Config,
+    pub llm: LlmClient,
+    pub registry: Registry,
+    pub state: Arc<State>,
+    pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
+    pub inbox: crate::inbox::Inbox,
+    pub follow_up: FollowUp,
+    /// 附件登记（`file_id` 缓存 + 文档预算流水）——见 [`Attachments`]。
+    attachments: Attachments,
+    /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
+    model_infos: Option<ModelCatalog>,
+    /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
+    model_info_resolved: bool,
+    /// 通过 [`Pie::on`] 订阅，运行中可使用事先取得的 bus_handle。
+    bus: EventBus,
+    resumed: bool,
+    /// 当前回合的取消信号。**私有**：对外只经 [`Pie::cancel`]（就地取消）与
+    /// [`Pie::cancel_handle`]（回合外先留个句柄）。`turn` 开头会 `reset()`。
+    cancel: Cancel,
 }
 
-struct Inner {
-    config: Config,
-    client: Arc<LlmClient>,
-    /// 所有调用的累计（含重试前失败的那些**不含**：只记成功的 usage）。
-    /// 用量账本：**所有派生 Pie 共享同一份**（与 `hits` 同口径）。
-    ///
-    /// 以前这里每次派生都 `Mutex::new(self.usage())` 拷一份 → 子会话 / 运行时视图里的调用
-    /// 记在自己那份上，根 `Pie` 永远看到 0，`Batch` 的 `Stats.calls/tokens_*` 就恒为 0
-    /// （2026-11-24 实测：跑 20 次模型调用，`<Stats … calls=0>`）。
-    usage: Arc<Mutex<UsageTracker>>,
-    /// 单回合最多几步（`Pie::max_steps` 设；`None` = 不限，跟随 `Agent::turn` 口径）。
-    max_steps: Option<usize>,
-    /// 同一批 `tool_call` 是否并发（`Pie::parallel_tools` 设；`None` = 跟随配置）。
-    parallel_tools: Option<bool>,
-    /// 按次采样温度（`Pie::temperature` 设；`None` = 不发这个字段）。
-    temperature: Option<f32>,
-    /// 按次 `max_tokens`（`Pie::max_tokens` 设；`None` = 用客户端配置的 `reserved_tokens`）。
-    max_tokens: Option<i64>,
-    /// 会话回合默认**是否流式**（`Pie::stream` 设）。
-    ///
-    /// **SDK 默认 `true`**（2026-11-22 改）：`timeout_seconds` 是“等不到数据”的上限，流式下
-    /// 每来一块就重置；非流式后端“算完才发”，长思考/长输出很容易撞满（而撞了常被
-    /// `on_error=keep` 静默丢掉）。侧效果：`message/delta` 事件会有，取消更实时。
-    /// 优先级：调用方显式给的 `RequestOptions::stream` > 这里 > 内置默认（`true`）。
-    stream: bool,
-    /// 这个 `Pie` 的**工具集**（`Pie::tools` 设；`None` = 内置五件）。
-    ///
-    /// 存在这里而不是每次现造：`chat` / `spawn` / `fork` 都从它派生会话。
-    tools: Option<Registry>,
-    /// 这个 `Pie` 的**当前会话**（状态住在这里，`Agent` 不对外暴露）。
-
-    ///
-    /// 用 `Arc<Mutex<Slot>>` 而不是 `Agent` 本身，是因为三条要求叠在一起：
-    ///   1. `Pie::Clone` 要便宜且**共享同一段对话**（内部 builder / 事件回调 / 另一个任务都会拿一份）；
-    ///   2. `chat(..)` 要 `&self`（不能被 `&mut` 独占，否则进不了 `Batch` / 回调）；
-    ///   3. 跑回合时要拿走 `Agent`，且**不能在 await 期间持锁**（`MutexGuard` 不 `Send`）。
-    ///
-    /// 所以是「租借 + RAII 归还」（[`Leased`]）：拿走时置 `Busy`，`Drop` 时放回；
-    /// 这样 future 被 drop / 中途 panic 也不会永久占住会话。
-    session: Arc<Mutex<Slot>>,
-    /// **懒建计划**：`Some` = 这条子句柄还没建会话，第一次 `lease()`（= 第一次 `chat`）时按它建。
-    ///
-    /// 为什么懒：`p.spawn(..)` 给每条 item 一个子句柄，但很多 item 只调 `p.llm(..)`
-    /// （一次模型调用，不需要会话）—— 提前 fork 会给它们白造 1000 条空会话（还落盘）。
-    pending: Option<ForkPlan>,
-    /// **停这一支**的信号（`Pie::cancel()`）：`p.cancel()` 之后
-    /// 在飞的回合被打断、本链后续回合不再跑；**下一次 `chat` 从复位状态开始**（不粘滞、无需复位接口）。
-    halt: Cancel,
-    /// 上游（父）的信号：派生时从父拿一份，**只读**。父停 → 这一支跟着停；这一支停 → 父不动。
-    upstream: Option<Cancel>,
-    /// `Pie::on` 注册的监听者**在这里长活**：调用方把返回的凭据丢了也不会静默退订
-    /// （以前 TUI 得靠一个字段专门“留着它”，就是这个坑）。
-    subs: Arc<Mutex<Vec<crate::event::Subscription>>>,
-    /// 这条会话的**落盘 id**（`None` = 还没有稳定落点 / 暂存会话）。派生出的子任务用它拼 `<父>/children/<key>`。
-    persist_id: Option<String>,
-}
-
-/// 会话槽：Empty（还没开始）/ Busy（正被某条对话流跑着）/ Live（可租）。
-enum Slot {
-    Empty,
-    Busy,
-    Live(Box<Agent>),
-}
-
-impl Slot {
-    fn empty() -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self::Empty))
-    }
-}
-
-impl Pie {
-    /// 读默认配置（`~/.pie/config.toml`，与 CLI 同一份）。
-    pub fn new() -> Result<Self> {
-        Self::from_config(Config::load(None).map_err(|e| Error::Args(e.to_string()))?)
-    }
-
-    /// 用一份现成的配置（测试 / 多环境 / 只改内存不落盘）。
-    pub fn from_config(config: Config) -> Result<Self> {
-        let client = LlmClient::new(&config)?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                config,
-                client: Arc::new(client),
-                usage: Arc::new(Mutex::new(UsageTracker::default())),
-                max_steps: None,
-                parallel_tools: None,
-                // **默认流式**（2026-11-22 改）：`timeout_seconds` 是「等不到数据」的上限，
-                // 流式下每来一块就重置（思考/正文增量、慢链路都不会被误杀）；非流式是
-                // “算完才发”，长回答只能靠调大 timeout。程序化调用多读一遍 SSE 而已。
-                temperature: None,
-                max_tokens: None,
-                stream: true,
-                tools: None,
-                session: Slot::empty(),
-                pending: None,
-                halt: Cancel::default(),
-                upstream: None,
-                subs: Arc::new(Mutex::new(Vec::new())),
-                persist_id: None,
-            }),
-        })
-    }
-
-    /// 这个 `Pie` 的**默认模型**换掉（返回新 `Pie`，原来那个不变）。
-    ///
-    /// 它影响之后从这个 `Pie` 派生的 `llm()`（将来还有 `batch()` / `agent()`）：
-    /// `pie.model("x").llm().text(..)` 全程用 `x`，不必每处再写一次。
-    ///
-    /// 只改内存，不写回 `config.toml`（与 `/model` 同一个口径）。
-    pub fn model(self, id: impl Into<String>) -> Self {
-        let id = id.into();
-        Self {
-            inner: Arc::new(self.inner.with_config_edit(|c| c.model = id)),
-        }
-    }
-
-    /// 这个 `Pie` 的**默认思考深度**换掉（同 [`Pie::model`]：返回新 `Pie`）。
-    ///
-    /// 档位见 [`crate::config::THINKING_LEVELS`]；`"none"` / `"off"` = 关掉。
-    /// ⚠ 写错的档位在**第一次调用**时返回 [`Error::Args`]（setter 保持可链式）。
-    pub fn reasoning_effort(self, level: impl Into<String>) -> Self {
-        let level = level.into();
-        Self {
-            inner: Arc::new(self.inner.with_config_edit(|c| c.reasoning_effort = level)),
-        }
-    }
-
-    // ---------------------------------------------------------------- 派生
-
-    /// **默认**工具集（`read` / `edit` / `writ` / `bash` / `exec`），私有参数从配置注入，
-    /// 再按配置的 `[tools] spec` 裁一刀（不写 `spec` = 默认那四件）。
-    ///
-    /// 这就是 `session()` / `agent()` 的默认工具集；要裁剪就用 [`Pie::tools`]。
-    pub fn builtin_tools(&self) -> Registry {
-        configured_tools(&self.inner.config)
-    }
-
-    /// **设定**这个 `Pie` 的工具集（之后的 `chat` / `spawn` / `fork` 都用它）。
-    ///
-    /// 两种输入：
-    ///   - `--tools` 那套说明（`"read,ls,grep"` = 内置里挑 read + 只允许 ls/grep 的 shell）——
-    ///     ⚠ 只能裁**内置五件**，别的名字被当成 shell 子命令白名单；
-    ///   - 一张现成的 [`Registry`]（`Registry::empty().with_tool(..)` / `with_dynamic(..)`）——
-    ///     唯一能带**自定义 / 插件**工具的入口。
-    ///
-    /// 返回新 `Pie`（与 `.model()` 一个口径）。想“同一条对话换套工具”：
-    /// `p.clone().tools("read").chat(..)` —— 克隆共享同一个会话槽，历史接着走。
-    pub fn tools(self, tools: impl IntoTools) -> Self {
-        let reg = tools.into_tools(self.inner.config.tool_defaults());
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.tools = Some(reg);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 单回合最多几步（调模型/工具的次数）；默认不限。
-    pub fn max_steps(self, n: usize) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.max_steps = Some(n);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 同一批 `tool_call` 是否并发；默认跟随配置。
-    pub fn parallel_tools(self, on: bool) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.parallel_tools = Some(on);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 是否把**记忆**（全局 `<数据根>/memory.md` + 项目 `MEMORY.md`）拼进 system prompt；
-    /// 默认跟随配置（`Config::memory`，**默认 `false`**）。
-    ///
-    /// `p.memory(true)` = 要记忆；不调就默认没有（`AGENTS.md` / `SYSTEM.md` 不受影响）。
-    ///
-    /// ⚠ 与其它提示词配置一个口径：**提示词在变** —— 已经建好的会话不会跑到一半换掉；
-    /// 想看效果就放在建会话之前（`p.memory(true).chat(..)`），或之后 `/clear` 重建。
-    pub fn memory(self, on: bool) -> Self {
-        let inner = self.inner.with_config_edit(|config| config.memory = on);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 成话回合默认是否**流式**（**SDK 默认 `true`**，2026-11-22 改）。
-    ///
-    /// 为什么默认开：`timeout_seconds` 的口径是“**等不到数据**”。流式下服务端每推一块
-    /// （思考增量 / 正文 / `tool_calls`）就重置一次静默计时，总时长不限；非流式后端是“算完才发”，
-    /// 高思考 + 长输出很容易撞满 60s。另外流式让 `p.cancel()` 打得更断。
-    ///
-    /// 要“一次性拿全”（不在乎长思考、想省掉 SSE 解析）就 `p.stream(false)`。
-    /// 优先级：调用方显式给的 `RequestOptions::stream` > 这里 > 内置默认（`true`）。
-    /// TUI / CLI 自己设 `true`（要看增量，流式也让取消更实时）；关掉后 `Esc` 要等整份响应。
-    pub fn stream(self, on: bool) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.stream = on;
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 按次采样温度（会话与 `Pie::llm` 都受影响；`LlmOptions.temperature` 仍可覆盖）。
-    pub fn temperature(self, t: f32) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.temperature = Some(t);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 按次 `max_tokens`（覆盖发出去的那个数；输入预算仍按 `config.reserved_tokens` 算 ——
-    /// 设小了是**保守**，不会把预算还回来）。
-    pub fn max_tokens(self, n: i64) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.max_tokens = Some(n);
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-
-    /// 当前生效的工具集（`Pie::tools` 设过就用它，否则内置五件）。
-    pub(crate) fn resolved_tools(&self) -> Registry {
-        self.inner
-            .tools
-            .clone()
-            .unwrap_or_else(|| configured_tools(&self.inner.config))
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.inner.config
-    }
-
-    /// 停**这一支**在飞的工作（`Esc` / `Ctrl-C` 的落点）。
-    ///
-    /// - **在飞也停**：模型请求 future 被 drop（连接断开 = 省 token）；会话按自己的收尾逻辑
-    ///   在历史里留一条终止记录，然后返回 [`Error::Cancelled`]；
-    /// - **不粘滞**：本链后续回合不再跑（`Chat::run` 开头复位），但**下一次 `p.chat(..)` 正常**
-    ///   —— 所以没有“复位”接口，也不需要；
-    /// - **往下传**：这一支派生出的子任务一起停（`spawn`）；**往上不传**（兄弟、父不受影响）。
-    ///
-    /// 回合跑着时要提前拿一份句柄，直接 `p.clone()` 即可（`Clone` 只是 `Arc` 克隆）。
-    pub fn cancel(&self) {
-        self.inner.halt.cancel();
-    }
-
-    /// 这一支当前是否已被取消（自己的信号 **或** 上游的）——`Batch`/宿主循环判“还要不要继续派活”用。
-    pub fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
-
-    /// 累计用量（调用次数 / token / 命中缓存的 token）。
-    pub fn usage(&self) -> UsageTracker {
-        *self.inner.usage.lock_ok()
-    }
-
-    /// 端点可用模型 id。
-    pub async fn models(&self) -> Result<Vec<String>> {
-        self.inner.client.list_models().await.map_err(Error::Llm)
-    }
-
-    /// 账号余额（DeepSeek 扩展；别的端点可能不支持）。
-    pub async fn balance(&self) -> Result<crate::llm::Balance> {
-        self.inner.client.fetch_balance().await.map_err(Error::Llm)
-    }
-}
-
-// ---------------------------------------------------------------- 会话（Pie 自己持有的那份状态）
-
-/// 租出去的一份会话：**`Drop` 时自动放回槽里**。
-///
-/// 为什么非要 RAII：`chat(..)` 的 future 可能被 drop（`timeout(..)` / 上层 `select!`）或中途 panic，
-/// 那些路径不会执行“跑完把会话放回去”这行代码 —— 手写就会把 `Pie` 永久卡在 `Busy`。
-struct Leased<'a> {
-    slot: &'a Mutex<Slot>,
-    agent: Option<Box<Agent>>,
-}
-
-impl Leased<'_> {
-    fn agent(&mut self) -> &mut Agent {
-        self.agent.as_deref_mut().expect("租借期间一定有会话")
-    }
-}
-
-impl Drop for Leased<'_> {
+impl Drop for Pie {
     fn drop(&mut self) {
-        if let Some(s) = self.agent.take() {
-            *self.slot.lock_ok() = Slot::Live(s);
-        }
+        crate::inbox::unroute(&self.session.path, &self.inbox, None);
+        self.bus.emit(
+            Topic::Closed,
+            || json!({"session_id":config::name_of(&self.session.path)}),
+        );
+        #[cfg(feature = "wasm")]
+        self.state.detach_extensions();
     }
 }
 
 impl Pie {
-    /// 现建一条**暂存**会话（`chat` 遇到空槽时用）：目录在 `.staging/`，`save()` 才提升。
-    fn build_staging(&self) -> Agent {
-        Agent::staging(
-            &self.inner.config,
-            (*self.inner.client).clone(),
-            self.resolved_tools(),
-        )
+    /// 新建会话：`dir` 给了就落在那儿（**原样**，不拼任何前缀）；`None` →
+    /// `<数据根>/sessions/chat-<时间戳>`。
+    ///
+    /// `llm` / `tools` 由调用方给：
+    /// 外面已经建好的客户端 /（可能被 `--tools` 裁剪过的）工具集直接收进来。
+    pub fn create(config: &Config, dir: Option<&Path>, llm: LlmClient, registry: Registry) -> Self {
+        let dir = match dir {
+            Some(p) => p.to_path_buf(),
+            None => config
+                .storage
+                .sessions()
+                .join(format!("chat-{}", timestamp())),
+        };
+        Self::with_durability(dir, config, llm, registry, true)
     }
 
-    /// 建一条会话（**测试用**：给目录就落盘，`None` 就时间戳目录）。
+    /// **暂存会话**（`pie "任务"` 的一次性模式用）：目录在 `<sessions>/.staging/<id>/`。
     ///
-    /// 对外只有 [`Pie::open`] / [`Pie::attach`] / [`Pie::fork`]；这里留着是因为一堆用例
-    /// 只想“拿一条会话看内部状态”。
-    #[cfg(test)]
-    fn build_session(&self, config: &Config, dir: Option<&Path>) -> Agent {
-        Agent::new(
+    /// 它和普通会话**没有分支差异**（压缩 / `/clear` / 工具输出落盘 / 租约 / 收件箱全部照常），
+    /// 差别只有两处：
+    /// - **看不见**：`sessions -l` / `-r` 不扫 `.staging`（没有晋升前就不是“历史会话”）；
+    /// - **活不过进程**：自毁时（`Drop`）把目录删掉；要留就 `save()` 把它**提升**到
+    ///   `<sessions>/<id>/`（`rename`，同 FS 原子）。
+    pub fn staging(config: &Config, llm: LlmClient, registry: Registry) -> Self {
+        Self::with_durability(
+            config
+                .storage
+                .sessions()
+                .join(STAGING_DIR)
+                // id **不能**带 `ephemeral-`：`header.id` 就是从路径末段取的（`path_name_hint`），
+                // 提升之后 id 要和普通会话一样干净（`chat-<戳>`），否则 `-r` 会显示个怪名字。
+                .join(format!("chat-{}", timestamp())),
             config,
-            dir,
-            (*self.inner.client).clone(),
-            self.resolved_tools(),
+            llm,
+            registry,
+            false,
         )
     }
 
-    /// 租会话；槽是空的就现建一条**暂存**会话（所以 `p.chat(..)` 不用先落盘）。
-    fn lease(&self) -> Result<Leased<'_>> {
-        let mut slot = self.inner.session.lock_ok();
-        match &*slot {
-            Slot::Busy => return Err(Error::Busy),
-            Slot::Empty => {
-                // 懒建：有计则按计建（`p.spawn` 的每条），否则现建一条暂存会话（视图）
-                let session = match self.inner.pending.clone() {
-                    Some(plan) => Self::build_child(&self.inner, &plan)?,
-                    None => self.build_staging(),
-                };
-                *slot = Slot::Live(Box::new(session));
-            }
-            Slot::Live(_) => {}
-        }
-        match std::mem::replace(&mut *slot, Slot::Busy) {
-            Slot::Live(s) => {
-                drop(slot);
-                Ok(Leased {
-                    slot: &self.inner.session,
-                    agent: Some(s),
-                })
-            }
-            _ => unreachable!("上面刚保证过是 Live"),
+    /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
+    pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
+        let infos = self.llm.fetch_models().await?;
+        self.model_catalog(std::sync::Arc::new(infos.into()));
+        Ok(self.model_ids().unwrap_or_default())
+    }
+
+    pub fn model_catalog(&mut self, catalog: ModelCatalog) {
+        self.model_info_resolved = catalog.get().is_some();
+        self.model_infos = Some(catalog);
+        if self.model_info_resolved {
+            self.apply_model_info();
         }
     }
 
-    /// 租一个**已经存在**的会话（空 → `NoConv`，正忙 → `Busy`）：`compact` / `clear` 用。
-    fn lease_existing(&self) -> Result<Leased<'_>> {
-        let mut slot = self.inner.session.lock_ok();
-        match std::mem::replace(&mut *slot, Slot::Busy) {
-            Slot::Live(s) => {
-                drop(slot);
-                Ok(Leased {
-                    slot: &self.inner.session,
-                    agent: Some(s),
-                })
-            }
-            Slot::Busy => Err(Error::Busy),
-            Slot::Empty => {
-                *slot = Slot::Empty;
-                Err(Error::NoConv)
-            }
+    fn model_entries(&self) -> Option<&[crate::llm::ModelInfo]> {
+        self.model_infos.as_ref()?.get().map(Vec::as_slice)
+    }
+
+    /// 可用模型 id（`/model` 的候选）：从 `model_infos` **派生**，不再单独存一份。
+    pub fn model_ids(&self) -> Option<Vec<String>> {
+        self.model_entries()
+            .map(|infos| infos.iter().map(|m| m.id.clone()).collect())
+    }
+
+    /// 解析**当前模型**的能力信息：窗口、单次输出上限、思考档位。
+    ///
+    /// 一次会话只试一次（失败也置位，别每轮都白打一次 `/models`）；`/model` 换模型时清掉重来。
+    /// 拿不到就**保持配置值 / 内置默认**，只告警一次 —— 老端点、中转站、离线都不能因此失败。
+    async fn resolve_model_info(&mut self) {
+        if self.model_info_resolved {
+            return;
         }
-    }
-
-    /// 看一眼会话（只读，不租）：槽空或正忙都返回 `None`。
-    fn with_agent<T>(&self, f: impl FnOnce(&Agent) -> T) -> Option<T> {
-        let slot = self.inner.session.lock_ok();
-        match &*slot {
-            Slot::Live(s) => Some(f(s)),
-            _ => None,
-        }
-    }
-
-    /// 借出来**改**（`save` 这类一次性的维护动作）：会话正忙 → `None`（别在回合里调）。
-    fn with_agent_mut<T>(&self, f: impl FnOnce(&mut Agent) -> T) -> Option<T> {
-        let mut leased = self.lease_existing().ok()?; // 正忙 → None（别在回合里调）
-        let out = f(leased.agent.as_deref_mut()?);
-        Some(out)
-    }
-
-    /// **打开一条会话**（唯一带身份的入口）：= CLI 的 `-r` / `-s`，外加一个“总是新建”。
-    ///
-    /// `dir` 是**工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 全按它走）；
-    /// **项目根（workspace）从它推导**：按 `project_root_markers`（默认 `.git`）往上找最近的
-    /// 一个，找不到就用 `dir` 本身 —— 与 CLI 的 `cd <dir> && pie` 同一条发现规则。
-    ///
-    /// 两件事分开是因为它们本来就不同：`cwd` 决定“文件真的读写在哪”，`ws` 决定
-    /// 「配置 / scope 根（`<ws>/.pie`）/ 会话目录 / 黑板 / 提示词文件」在哪。
-    ///
-    /// 要改**创建期**旋钮（`memory` / `system_prompt` / `append_system_prompt`）就写进
-    /// `<ws>/.pie/config.toml`（跟 CLI 一样）；`model` / `tools` / `stream` / `temperature` /
-    /// `max_tokens` 是每回合同步的，开完之后再改也生效。
-    pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        // `dir` 是"此刻站在哪"；项目根按 `project_root_markers`（默认 `.git`）往上找，
-        // 找不到就用 `dir` 本身 —— 与 CLI 同一条发现规则。
-        let ws =
-            crate::config::project_root_at(dir, &crate::config::default_project_root_markers())
-                .unwrap_or_else(|| dir.to_path_buf());
-        let config = Config::load_for(&ws).map_err(|e| Error::Args(e.to_string()))?;
-        Self::from_config(config)?.attach(dir, attach)
-    }
-
-    /// 给**这条** `Pie` 挂上一条会话（用现成配置的场合：嵌入 / 绑定 / 测试）：
-    ///
-    /// ```ignore
-    /// Pie::from_config(cfg)?.attach(&dir, Attach::New)?
-    /// ```
-    ///
-    /// `dir` = **工具的工作目录**（写进 `config.cwd`）；
-    /// `workspace` 若**没被显式给过**（`-w` / `Config::load_for`），就从 `dir` 推导并按它重定
-    /// scope 根 —— 所以传进来的 `config.storage` 里的 root 会被覆盖。
-    ///
-    /// 已经有过会话的 `Pie` 不能 attach（要新的一条就 `fork(..)`）。
-    pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        if !matches!(&*self.inner.session.lock_ok(), Slot::Empty) {
-            return Err(Error::Busy);
-        }
-        let tools = self.resolved_tools();
-        // **只变绝对、不解析软链**（`canonicalize` 只看目录存不存在：同一个 `dir` 第一次给
-        // “还不在”会拿到 `/var/…`、第二次拿到 `/private/var/…` → 同一个 ws 两条会话）。
-        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut inner = self.inner.with_config_edit(|c| {
-            // `dir` = **工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 都读它），
-            // 同时也是提示词里最深的那一层（`[cwd, workspace]`）—— 同一个字段，不再分两份。
-            c.cwd = Some(dir.clone());
-            // **会话的家**：attach 这一刻从 dir 推导（找不到项目根 → dir 自己就是）；
-            // 之后只读 —— `/cd` / `Pie::cwd` 只换工具目录，不搬家（跨项目请另 `open`）。
-            c.workspace = Some(
-                crate::config::project_root_at(&dir, &c.project_root_markers)
-                    .unwrap_or_else(|| dir.clone()),
-            );
-            c.storage.resync_scope(c.workspace.as_deref());
-        });
-        let agent = crate::attach::resolve(
-            &attach.owned(),
-            &inner.config,
-            (*inner.client).clone(),
-            tools,
-        )
-        .map_err(Error::Args)?;
-        inner.persist_id = Some(agent.session.path.display().to_string());
-        // ⚠ **不在这里宣告**：`attach` 要保持“懒建”（没写过就一个目录都不建）。
-        // 要让账本看见（比如 exec 内核把自己挂成宿主会话的子会话），由调用方**显式**调
-        // [`Pie::announce`]。
-        inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(agent))));
-        let (halt, upstream) = inner.fork_halt();
-        inner.halt = halt;
-        inner.upstream = upstream;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
-    }
-
-    /// 换**这条会话的工作目录**（工具目录 + 提示词最深一层）；**不搬家**。
-    ///
-    /// - `workspace`（会话的家）**不动**：`session.path` / 数据根 / `Attach::Latest` 的范围都在
-    ///   attach 那一刻定了，改它只会让「会话在 ws1、行为按 ws2」这种分裂写得出；
-    /// - 跨项目请另开一条：`Pie::open(repo2, Attach::New)`。
-    ///
-    /// 回合边界（回合跑着 → `Error::Busy`；还没 attach → `Error::NoConv`）。
-    ///
-    /// ⚠ 这是**会话动作**，只动当前这条会话（`Pie::config().cwd` 不变）：之后 `fork(..)` 出去的
-    /// 子会话**不继承**它。要改"未来会话的默认目录"用 `Pie::open(dir)` / `from_config`。
-    pub fn cwd(&self, dir: &Path) -> Result<()> {
-        let mut leased = self.lease_existing()?;
-        leased.agent().cwd(dir);
-        Ok(())
-    }
-
-    /// **显式宣告**“这条会话正在跑”：写 `session/state (runtime)`（`inline: true`）+ 持 `.running` 租约。
-    ///
-    /// 为什么不是自动的：`attach` / `at` 必须保持“懒建”（没写过就一个目录都不建）；而有些
-    /// 场景（`exec` 内核 = 宿主会话的子会话）**需要**它在账本里出现 —— 那就自己调一下。
-    /// 返回 `false` = 拿不到租约（同目录已有别的进程在跑）/ 没落点（暂存会话）。
-    pub fn announce(&self) -> bool {
-        self.with_agent_mut(|s| s.announce_inline())
-            .unwrap_or(false)
-    }
-
-    /// 派生**一条独立对话**（子任务用）。
-    ///
-    /// - `how`：带什么上下文（`Inherit::None` / `Brief(&b)` / `Forked`）；
-    /// - `name`：子会话的**名字**（`<父>/children/<名字>/`）—— `Name::Auto` 自动生成，
-    ///   `Name::Id("writer")` 留给团队按名字寻址（`send("writer", ..)`）。
-    ///
-    /// 接收者是 `&self`（**派生**语义：父继续可用）。
-    ///
-    /// **持久性由父决定**：父有落点 → 子落 `<父>/children/<名字>/`（durable）；父是**暂存会话**
-    /// （`.staging/`）→ 子也在里面，父 `save()` 提升时整棵树跟着 `rename` 走。
-    ///
-    /// 失败面：`Inherit::Forked` + 父会话正忙 → [`Error::Busy`]；`Name::Id` 名字非法 / 已被占用
-    /// → [`Error::Args`]（名字即身份，不悄悄覆盖，也不悄悄改名）。
-    pub fn fork(&self, how: Inherit<'_>, name: Name<'_>) -> Result<Self> {
-        let key = match name {
-            Name::Auto => auto_key(),
-            Name::Id(id) => {
-                let key = crate::pie::sanitize_key(id);
-                if key.is_empty()
-                    || key.len() > 64
-                    || key != id
-                    || matches!(id, "." | "..")
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                {
-                    return Err(Error::Args(format!(
-                        "子会话名字 {id:?} 不合法（只允许 [A-Za-z0-9._-]、1–64 字符）"
-                    )));
-                }
-                if let Some(dir) = self.session_dir() {
-                    let child = dir.join("children").join(&key);
-                    // 两种“已被占用”：盘上有会话（上次跑过的），或本进程里已有一条活会话（刚 fork
-                    // 的还没 `save`，盘上还没有文件 —— 所以必须查路由表）。
-                    if child.join(crate::entry::FILE).exists()
-                        || crate::inbox::lookup(&child).is_some()
-                    {
-                        return Err(Error::Args(format!(
-                            "children/{key} 已经有会话了；换个名字，或自己去 load 那个目录"
-                        )));
-                    }
-                }
-                key
+        // **显式配了 `context_window` 就不为它多发一次请求**（省一次往返，也让测试里的
+        // 假端点不用多伺候一个连接）。`auto` 才问服务端；其能力信息一旦到手（比如 TUI
+        // 启动时 `/model ` 候选已经拉过）就顺手用上。
+        if self.config.context_window.is_none() && self.model_infos.is_none() {
+            // 走**同一条**拉取路径（`models()` 顺便 `apply_model_info`），别两份实现
+            let cancel = self.cancel.clone();
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return, // 没查完，下次回合仍可再查
+                result = self.models() => result,
+            };
+            if let Err(e) = result {
+                crate::notice::warn(format!(
+                    "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
+                ));
             }
+        } else if self.model_infos.is_some() {
+            if self.model_entries().is_none() {
+                // 启动时的请求仍在进行，下一轮再应用结果。
+                return;
+            }
+            self.apply_model_info();
+        }
+        self.model_info_resolved = true;
+    }
+
+    /// 把已拉到的 `GET /models` 条目应用到当前模型（窗口 / 输出上限 / 告警）。
+    ///
+    /// 幂等：没有当前模型那条就什么都不做。`models()` 拉到之后也会调它（TUI 启动那条路）。
+    fn apply_model_info(&mut self) {
+        let model = self.llm.model.clone();
+        let Some(info) = self
+            .model_entries()
+            .and_then(|infos| infos.iter().find(|m| m.id == model))
+            .cloned()
+        else {
+            crate::notice::warn(format!(
+                "端点没列出模型 {model}：窗口 / max_tokens 上限用配置里的"
+            ));
+            return;
         };
-        self.fork_owned(&how.owned(), &key)
-    }
-
-    /// 收一条发给自己这条会话的消息（没有就等到 `timeout`），**取走并返回**。
-    ///
-    /// 给常驻成员用：`while let Some(m) = p.recv(120).await { p.chat(文本).await?; }`。
-    /// 取走之后这条消息**不在你的历史里** —— 要留痕就把它交给 [`Pie::chat`]（那就是这一轮的提问）。
-    /// 会话内部那条路不同：`turn` 开头的 `drain_inbox` 会**自动**把收件箱转成 user 消息。
-    pub async fn recv(&self, timeout: std::time::Duration) -> Option<crate::inbox::InboxMsg> {
-        let inbox = self.with_agent(|s| s.inbox_handle())?;
-        inbox.recv(timeout).await
-    }
-
-    /// 当前会话**自己**的用量（没会话 → `None`）。
-    pub fn session_usage(&self) -> Option<UsageTracker> {
-        self.with_agent(|s| s.session.usage)
-    }
-
-    /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）。
-    ///
-    /// `to` 的解析顺序：① 相对当前会话树（`<根>/children/<to>`、自身 `children/<to>`、
-    /// 根的目录名或 `"lead"`）② 全局会话目录 `<数据根>/sessions/<to>` ③ 直接当路径。
-    ///
-    /// `prompt` 只收 `system` / `user`（**最后一条必须是 user**，一次最多 8 条 / 32 KiB）——
-    /// `assistant` / `tool` 一律拒（那是伪造对方说过的话 / 远程触发工具）。
-    ///
-    /// 返回收件箱 id：**受理 ≠ 已生效** —— 生效点是目标的下一个 apply point（每步开头）。
-    ///
-    /// **跨进程回退**：目标不在本进程里活着（但会话目录存在）时，消息被追加到它的
-    /// `<会话目录>/inbox.jsonl`（与 `mail` 工具同一格式，读端是那边的 `drain_inbox_file`）。
-    /// 那条路没有内存 id 可返，返回 `0` 表示“已投递、无 id”；且只承载正文
-    /// （`system` 会并进同一段文本，落地后一律是 user 消息）。
-    pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
-        let messages = prompt.into().into_messages();
-        crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
-        let me = self.session_dir().ok_or(Error::NoConv)?;
-        let id = self.session_id().ok_or(Error::NoConv)?;
-        let got = crate::inbox::send(
-            &me,
-            to,
-            &id,
-            &messages,
-            Some(&self.inner.config.storage.sessions()),
-        )
-        .map_err(|e| Error::Args(e.to_string()))?;
-        // 内存队列 → 收件箱 id；跨进程文件 → 没有 id 可返（`0` = 已投递）
-        Ok(match got {
-            crate::inbox::Delivered::Memory(id) => id,
-            crate::inbox::Delivered::File(_) => 0,
-        })
-    }
-
-    /// 从**当前对话**蒸馏一份经验包（`.brief(..)` 的输入）。
-    ///
-    /// 用的是 `Llm`（不碰会话本身，所以回合跑着时也能调）；对话是空的 → [`Error::NoConv`]。
-    /// 产物建议落盘（`brief.md`）供人审 —— 经验该是能 review 的资产。
-    pub async fn brief(&self, max_chars: usize) -> Result<Brief> {
-        let history = self.history();
-        let mut transcript = String::new();
-        for m in &history {
-            if m.compaction.is_some() || m.tool_calls.is_some() || m.tool_call_id.is_some() {
-                continue;
-            }
-            let text = m.content_text();
-            if text.trim().is_empty() {
-                continue;
-            }
-            let clipped: String = text.chars().take(1200).collect();
-            transcript.push_str(&format!("[{}] {clipped}\n", m.role));
-            if transcript.chars().count() > max_chars.saturating_mul(8) {
-                break; // 别把蒸馏的输入撑爆（输出才是要限长的那个）
-            }
-        }
-        if transcript.trim().is_empty() {
-            return Err(Error::NoConv);
-        }
-        let prompt = format!(
-            "下面是一段工作过程的原始记录。把它蒸馏成一份**可复用的经验包**，供后续子任务直接照做。\n\
-             只输出经验包本身，不要解释、不要复述对话，总长 ≤ {max_chars} 字。格式：\n\
-             ## 规则\n（必须遵守的硬约束，每条一行）\n\
-             ## 反例\n（明确不要的东西 / 见过的失败）\n\
-             ## 步骤\n（照做就能产的流程）\n\n---\n{transcript}"
-        );
-        Ok(Brief::new(
-            self.llm(prompt, LlmOptions::default())
-                .await?
-                .content
-                .trim()
-                .to_string(),
-        ))
-    }
-
-    /// 在同一次借用中取得父历史和持久化端点，避免中间插入新回合。
-    fn fork_plan(&self, how: &OwnedInherit, key: &str) -> Result<ForkPlan> {
-        let brief = match how {
-            OwnedInherit::Brief(t) => Some(t.clone()),
-            _ => None,
-        };
-        let forked = matches!(how, OwnedInherit::Forked);
-        let mut slot = self.inner.session.lock_ok();
-        let session = match &mut *slot {
-            Slot::Live(s) => Some(s.as_mut()),
-            Slot::Busy if forked => return Err(Error::Busy),
-            _ => None,
-        };
-        let parent = session
-            .as_ref()
-            .map(|s| s.session.journal.header.id.clone());
-        let dir = session
-            .as_ref()
-            .filter(|s| s.session.is_durable())
-            .map(|s| s.session.path.join("children").join(sanitize_key(key)));
-        let parent_sys = session.as_ref().and_then(|s| {
-            s.session
-                .context()
-                .messages()
-                .first()
-                .map(Message::content_text)
-        });
-        let mut seed = Vec::new();
-        let mut fork = None;
-        if forked && let Some(s) = session {
-            seed = s.session.history();
-            // 空父会话只有 system，子会话无需在重载时依赖它。
-            if seed.len() > 1 {
-                fork = s
-                    .session
-                    .fork_point()
-                    .map_err(Error::Args)?
-                    .map(|point| (point, parent.clone()));
-            }
-        }
-        Ok(ForkPlan {
-            dir,
-            seed: Arc::new(seed),
-            fork,
-            parent,
-            parent_sys,
-            brief,
-            forked,
-        })
-    }
-
-    /// 按计划**真建**一条子会话（写 brief 快照 / `fork_delta` / 前缀一致性检查都在这里）。
-    ///
-    /// 用的是传进来的 `inner`：它的 `config` 已经把 brief 拼进 `append_system_prompt` 了。
-    fn build_child(inner: &Inner, plan: &ForkPlan) -> Result<Agent> {
-        let lease = plan
-            .dir
-            .as_deref()
-            .map(crate::Session::acquire_lease)
-            .transpose()
-            .map_err(Error::Args)?;
-        // 名字预检与真正持锁之间，另一进程可能已经建好会话并退出。
-        if let Some(dir) = &plan.dir
-            && dir.join(crate::entry::FILE).exists()
+        self.config.resolved_context_window = info.context_window;
+        self.config.resolved_max_output = info.max_output_tokens;
+        // 上限交给客户端去**夹**（配置值本身不动：那是用户写的东西，只在告警里说清楚）
+        self.llm
+            .max_output_limit(info.max_output_tokens.map(|n| n as u64));
+        if let (Some(reserved), Some(limit)) = (self.config.reserved_tokens, info.max_output_tokens)
+            && reserved > limit
         {
-            return Err(Error::Args(format!("{} 已经有会话了", dir.display())));
+            crate::notice::warn(format!(
+                "reserved_tokens {reserved} 超过服务端上限 {limit}：按 {limit} 用\
+                 （它同时是每请求的 max_tokens 与输入预算的预留）"
+            ));
         }
-        let tools = inner
-            .tools
-            .clone()
-            .unwrap_or_else(|| configured_tools(&inner.config));
-        let mut agent = match &plan.dir {
-            Some(dir) => Agent::new(
-                &inner.config,
-                Some(dir.as_path()),
-                (*inner.client).clone(),
-                tools,
-            ),
-            None => Agent::staging(&inner.config, (*inner.client).clone(), tools),
-        };
-        // 标上父会话：header 的 `parent` 一非空，`pie -r` 就不会把子会话当成“最新的主会话”抢走。
-        agent.session.journal.header.parent = plan
-            .parent
-            .clone()
-            .map(|session| crate::entry::Parent { session });
-        // 经验包快照：内容寻址 → 同一版 brief 的 N 个子任务天然共享一个文件。
-        if let (Some(text), Some(dir)) = (&plan.brief, &plan.dir) {
-            let sha = Brief::new(text.clone()).sha().to_string();
-            let brief_dir = dir.join("brief");
-            let path = brief_dir.join(format!("{sha}.md"));
-            if let Err(e) = std::fs::create_dir_all(&brief_dir)
-                .and_then(|()| std::fs::write(&path, text.as_bytes()))
-            {
-                crate::notice::warn(format!("brief 快照没写下去（{}）：{e}", path.display()));
-            } else {
-                agent.session.journal.header.brief = Some(crate::entry::BriefRef {
-                    sha,
-                    path: PathBuf::from("brief").join(path.file_name().unwrap_or_default()),
-                });
+    }
+
+    /// 当前模型支持的思考档位（`/thinking` 的候选）：`none` + 服务端 `supported_levels`。
+    ///
+    /// 没解析到（老端点 / 离线 / 还没跑过回合）→ 退回本地的四档
+    /// （[`crate::config::reasoning_levels`]）。`none` 永远在里面：那是**关闭思考**（发
+    /// `thinking: {type: disabled}`），不属于服务端的 effort 档位。
+    pub fn reasoning_efforts(&self) -> Vec<String> {
+        let supported = self
+            .model_entries()
+            .and_then(|infos| infos.iter().find(|m| m.id == self.llm.model))
+            .and_then(|m| m.effort.as_ref())
+            .map(|e| e.supported_levels.clone())
+            .unwrap_or_default();
+        if supported.is_empty() {
+            return crate::config::reasoning_levels()
+                .map(str::to_string)
+                .collect();
+        }
+        let mut out = vec![crate::config::REASONING_NONE.to_string()];
+        for level in supported {
+            if !out.contains(&level) {
+                out.push(level);
             }
         }
-        // 拼上父前缀（fork 点或内联复制——都是 `fork_delta` 的内部两份支）。
-        agent.inherit(&plan.seed, plan.fork.clone());
-        // `Forked` 的前缀一致性：子/父 system prompt 必须逐字节相同，否则缓存不命中。
-        if plan.forked
-            && let Some(parent_sys) = &plan.parent_sys
-            && agent
-                .session
-                .context()
-                .messages()
-                .first()
-                .map(|m| m.content_text())
-                .is_some_and(|child_sys| &child_sys != parent_sys)
-        {
-            crate::notice::warn(
-                "Forked 子会话的 system prompt 与父不一致（前缀缓存会失效）；\
-                 检查 fork 前后有没有改过配置（model/effort/tools/append_system_prompt）"
-                    .to_string(),
+        out
+    }
+
+    /// 切模型（`/model <id>`）：**只改本会话**（内存 + 客户端实例），**不写配置文件**。
+    ///
+    /// 为什么不写回：`/model` 是**会话级**动作（"这次想用另一个模型试试"），一旦顺手改了
+    /// `config.toml`，之后每一个新会话（包括别的项目里的）默认模型都跟着变了 —— 当场看不出来，
+    /// 事后极难查。改默认值请用 `pie setup` / 手改配置。
+    ///
+    /// 切换本身会落到历史的每条 assistant 消息上（`Message.model`）——复盘时才分得清
+    /// "这条是哪个模型跑的"；只靠配置里的"当前值"是答不了的。
+    ///
+    /// ⚠ 暂时只有单测在读它：入口是交互层的 `/model` 命令。
+    pub fn model(&mut self, name: &str) {
+        let previous = std::mem::replace(&mut self.config.model, name.to_string());
+        self.llm.model(name);
+        // 换模型 → 窗口 / 输出上限 / 思考档位都可能不同，能力信息重新解析
+        self.model_info_resolved = false;
+        self.config.resolved_context_window = None;
+        self.config.resolved_max_output = None;
+        self.llm.max_output_limit(None);
+        if previous != name {
+            self.bus.set_ctx(self.ctx());
+            self.log_llm_change();
+            self.bus.emit(
+                Topic::ModelChanged,
+                || json!({"previous":previous,"current":name}),
             );
         }
-        // **让这个子会话在账本里出现**（2026-12-09）：写 `session/state (runtime)` + 持 `.running` 租约。
-        // 没有它，`/task`、`/tab`、`/info` 里根本看不到 SDK 建出来的子 agent（`found_of` 的硬判据）。
-        // 只有**有落点**的子会话才宣告（暂存会话没目录，宣告也没人扫得到）。
-        if let Some(lease) = lease {
-            agent.announce_child(lease).map_err(Error::Args)?;
+    }
+
+    /// 切思考深度（`/thinking <none|low|high|max>`）：同上，**只影响本会话**、不写配置文件。
+    pub fn reasoning_effort(&mut self, level: &str) {
+        let previous = self
+            .config
+            .normalized_reasoning_effort()
+            .map(str::to_string);
+        self.config.reasoning_effort = level.to_string();
+        let now = self
+            .config
+            .normalized_reasoning_effort()
+            .map(str::to_string);
+        self.llm.reasoning_effort(now.as_deref());
+        if previous != now {
+            self.bus.set_ctx(self.ctx());
+            self.bus.emit(
+                Topic::ThinkingChanged,
+                || json!({"previous":previous,"current":now}),
+            );
+            self.log_llm_change();
         }
+    }
+
+    /// **打开一个会话目录**：已经有会话就 [`Pie::load`]，没有就 [`Pie::new`]（空会话）。
+    ///
+    /// 这是“不关心第一次还是第 N 次”的入口；要断言状态就用 `load`（必须在）/ `new`
+    /// （必须空）。裸 `new` 到首次写入时才会检查冲突，
+    /// 所以“按目录打开”一律走这条。
+    pub fn open_dir(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Self, String> {
+        if dir.join(crate::entry::FILE).exists() || dir.join(MESSAGES_FILE).exists() {
+            Self::load(dir, config, llm, registry)
+        } else {
+            Ok(Self::create(config, Some(dir), llm, registry))
+        }
+    }
+
+    /// 从 V4 日志恢复压缩后的模型上下文。
+    pub fn load(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, config, llm, registry, false)
+    }
+
+    /// 多会话服务端按日志恢复工作目录。CLI 和 SDK 仍使用调用者指定的目录。
+    pub fn load_with_saved_cwd(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, config, llm, registry, true)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+        restore_cwd: bool,
+    ) -> Result<Self, String> {
+        if !dir.join(crate::entry::FILE).exists() && dir.join(MESSAGES_FILE).exists() {
+            return Err("不支持旧版 messages.jsonl，需要 v4 session.jsonl".into());
+        }
+        let (journal, cursor) = crate::entry::read_snapshot(&dir.join(crate::entry::FILE))?;
+        let proj = crate::entry::project(&journal.0, &journal.1, None)?;
+        // 在构造提示词之前选定目录，避免加载启动目录的项目指令。
+        let mut restored_config;
+        let config = if restore_cwd
+            && let Some(cwd) = proj.cwd.as_deref().map(Path::new)
+            && cwd.is_absolute()
+            && cwd.is_dir()
+        {
+            restored_config = config.clone();
+            restored_config.cwd = Some(cwd.to_owned());
+            &restored_config
+        } else {
+            config
+        };
+        let mut agent = Self::create(config, Some(dir), llm, registry);
+        agent.resumed = true;
+
+        agent
+            .session
+            .restore(config, &agent.state, journal, cursor, proj)?;
+        agent.bus.set_ctx(agent.ctx());
+        agent.sync_system(SystemSync::Full);
         Ok(agent)
     }
 
-    /// 造子 `Inner`：brief 拼进 `append_system_prompt`，`persist_id` 从 `plan.dir` 推。
-    fn child_inner(&self, plan: &ForkPlan) -> Inner {
-        let mut inner = self.inner.with_config_edit(|c| {
-            if let Some(b) = &plan.brief {
-                // 位置正好：`build_system_prompt` 把它插在「记忆之后、运行时状态之前」，
-                // 对所有子任务逐字节相同 → 前缀缓存靠它命中
-                c.append_system_prompt.push(b.clone());
+    /// 追加一条用户消息（不含模型调用）。
+    pub fn push_user(&mut self, text: &str) {
+        self.take_title(text);
+        self.session.turn_count += 1;
+        self.push_message(Message::user(text));
+    }
+
+    /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会动标题与轮数（`synthetic` 不算）。
+    ///
+    /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 本身**
+    /// （见 [`Pie::override_system`]）—— 它就是「改提示词」的唯一入口：
+    /// `p.chat(Prompt::system_user("你是评审", "看这段"))` 发出去就是那两条消息。
+    /// 多条按 `\n\n` 合成一条 system；中段（非开头）的 `system` 仍按普通消息入历史。
+    fn push_messages(&mut self, messages: Vec<Message>) {
+        let mut rest = messages.into_iter().peekable();
+        let mut system: Vec<String> = Vec::new();
+        while rest.peek().is_some_and(|m| m.role == "system") {
+            let text = rest.next().map(|m| m.content_text()).unwrap_or_default();
+            if !text.trim().is_empty() {
+                system.push(text);
             }
+        }
+        if !system.is_empty() {
+            self.override_system(system.join("\n\n"));
+        }
+        for m in rest {
+            if m.starts_turn() {
+                self.take_title(&m.content_text());
+                self.session.turn_count += 1;
+            }
+            self.push_message(m);
+        }
+    }
+
+    /// 换掉**整份** system prompt：照抄，给什么就是什么（不拼任何层）。
+    ///
+    /// 落成 `session/system`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
+    /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
+    fn override_system(&mut self, text: String) {
+        if self.session.context().prompt.get(crate::config::PREAMBLE) == Some(text.as_str()) {
+            return;
+        }
+        self.session.context_mut().prompt = crate::config::SystemPrompt::verbatim(text);
+        self.session.commit_system();
+    }
+
+    /// 换**这条会话的工作目录**：`cwd` 换掉、提示词重拼（`messages[0]` 里那几层跟着变）。
+    ///
+    /// `workspace` **一个字都不动** —— 它是**会话的家**（`session.path` 在哪、`<ws>/.pie/sessions/`、
+    /// `Attach::Latest` 的匹配范围），attach 那一刻就定了，物理上搬不走：
+    /// 改它只会让「会话在 ws1、行为按 ws2」这种分裂写得出。跨项目请 `Pie::open(repo2)` 另开一条。
+    ///
+    /// 所以这里只做两件事：`config.cwd = dir`（工具目录 + 提示词最深一层）+ 重拼提示词。
+    /// 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
+    ///
+    /// 目录**真变了**就广播 [`Topic::CwdChanged`]（与 `/cd` 那条 [`Pie::adopt_process_cwd`]
+    /// 同一个事件）：发在重拼之后，监听者看到的是新目录，不是半截状态。
+    ///
+    /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
+    pub fn cwd(&mut self, dir: &Path) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let previous = self.effective_cwd();
+        let changed = self.config.cwd.as_deref() != Some(dir.as_path());
+        self.config.cwd = Some(dir.clone());
+        if !self.session.context().prompt.is_verbatim() {
+            self.sync_system(SystemSync::Full);
+        }
+        if changed && previous != dir {
+            self.bus.set_ctx(self.ctx());
+            self.bus.emit(
+                Topic::CwdChanged,
+                || json!({"previous":previous,"current":dir}),
+            );
+        }
+    }
+
+    /// TUI 的 `/cd`：真 `chdir` 之后把新目录交给会话，**只换 cwd，不重拼提示词**。
+    ///
+    /// 与 [`Pie::cwd`] 的区别就是“要不要重拼”：`/cd` 的语义是**换个干活的地方**，
+    /// 而 `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 那几层是**开会话时那套**（“项目”没变）——
+    /// 切到一个目录就默默换人设，比“规则陈旧一点”难查得多。要新的一套就重开一个 `pie`。
+    ///
+    /// 数据根**不动**（会话目录 / 作用域根 / task 账本都在 attach 时定了）：切目录只是换个
+    /// 干活的地方，把历史 / 黑板一起搬走会让人找不到刚才那些 task。
+    ///
+    /// 提示词里唯一会跟着变的是 `runtime` 那一节（每个回合开头按 cwd 重拼，见
+    /// `sync_system(SystemSync::Runtime)`）—— 它本来就说的是“现在在哪”。
+    ///
+    /// 这里读的必须是**进程 cwd**（刚 chdir 过，它就是新目录；会话级 cwd 还是旧的）。
+    /// `current_dir()` 失败（目录被删）时退回 `"."`：与 [`Config::effective_cwd`] 同一个兜底口径 ——
+    /// 空 `PathBuf` 会被当成“没给目录”，`"."` 至少还是“当前目录”。
+    pub fn adopt_process_cwd(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.adopt_cwd(&cwd);
+    }
+
+    /// `adopt_process_cwd` 的落地体（进程 cwd 只是它的一个来源）：只换 cwd、不重拼提示词，
+    /// 真变了就广播 `CwdChanged`。
+    ///
+    /// 拆出来只为一件事：让测试能不透 `std::env::set_current_dir`（那是**进程全局**状态，
+    /// 会跟其他并行用例抢 cwd）。
+    fn adopt_cwd(&mut self, dir: &Path) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let previous = self.effective_cwd();
+        let changed = self.config.cwd.as_deref() != Some(dir.as_path());
+        self.config.cwd = Some(dir.clone());
+        if changed && previous != dir {
+            self.bus.set_ctx(self.ctx());
+            self.bus.emit(
+                Topic::CwdChanged,
+                || json!({"previous":previous,"current":dir}),
+            );
+        }
+    }
+
+    /// 同步 `messages[0]`：**整份重建**（`Full`）或**只换运行时那一节**（`Runtime`）。
+    ///
+    /// 两个入口共用 `Session::commit_system` 收尾。
+    /// - `Full`：按当前配置重建分节（`-r` / `/clear` / `/cd` / 换提示词）；
+    ///   整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
+    /// - `Runtime`：只换 cwd 那一节（每回合开头校准），内容没变就什么都不做。
+    fn sync_system(&mut self, what: SystemSync) {
+        match what {
+            // 整份：`chat(messages)` 给过覆盖（verbatim）就**原样提交**它，否则按配置重建
+            SystemSync::Full => {
+                if !self.session.context().prompt.is_verbatim() {
+                    self.session.context_mut().prompt =
+                        crate::config::SystemPrompt::build(&self.config);
+                    self.refresh_capabilities();
+                }
+                self.session.commit_system();
+            }
+            // 只换运行时那一节：覆盖模式下**一个字都不加**
+            SystemSync::Runtime => {
+                if self.session.context().prompt.is_verbatim() {
+                    return;
+                }
+                let text = crate::config::runtime_state(&self.effective_cwd());
+                if !self.refresh_capabilities()
+                    && self.session.context().prompt.get(crate::config::RUNTIME)
+                        == Some(text.as_str())
+                {
+                    return;
+                }
+                self.session
+                    .context_mut()
+                    .prompt
+                    .set(crate::config::RUNTIME, text);
+                self.session.commit_system();
+            }
+        }
+    }
+
+    /// 还没有标题时，用这句话的第一行命名（自动命名也留痕，`-r` 的列表里名字才不会漂）。
+    pub fn rename(&mut self, title: &str) -> Result<(), String> {
+        let title = first_line(title).ok_or("标题不能为空")?;
+        if self.session.title.as_ref() == Some(&title) {
+            return Ok(());
+        }
+        self.session.title = Some(title.clone());
+        self.session.record(EntryData::Title {
+            title: title.clone(),
+            auto: false,
         });
-        inner.persist_id = plan
-            .dir
-            .as_ref()
-            .and_then(|d| d.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
-        inner
+        self.bus.set_ctx(self.ctx());
+        self.bus
+            .emit(Topic::Renamed, || json!({"title":title,"auto":false}));
+        Ok(())
     }
 
-    /// 派生（内部版，**立即**建会话）：[`Pie::fork`] 用。
-    fn fork_owned(&self, how: &OwnedInherit, key: &str) -> Result<Self> {
-        let plan = self.fork_plan(how, key)?;
-        let mut inner = self.child_inner(&plan);
-        let session = Self::build_child(&inner, &plan)?;
-        if let Some(bus) = self.with_agent(|s| s.bus_handle()) {
-            bus.session_forked(key);
+    fn take_title(&mut self, text: &str) {
+        if self.session.title.is_some() {
+            return;
         }
-        session.bus_handle().session_opened("fork");
-        inner.session = Arc::new(Mutex::new(Slot::Live(Box::new(session))));
-        let (halt, upstream) = inner.fork_halt();
-        inner.halt = halt;
-        inner.upstream = upstream;
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
-    }
-
-    /// 一条**运行时视图**：同配置、**空会话槽**（第一次 `chat` 才就地建一条临时会话）。
-    ///
-    /// 给「只算一笔、不要留痕」的场景用（`batch` 的每条 item 拿到的就是它）：
-    /// - clone 很便宜（共享 config / client / cache / tape）；各条之间**互不共享会话**；
-    /// - 这里 `chat(..)` 能跑（多轮 / `until` 都行），但会话是**暂存**的 —— 目录在 `.staging/`、
-    ///   活不过本进程（要留就用 `save()` 提升）；
-    /// - 要可复盘的子会话用 [`Pie::fork`]（`Name::Id` 起名就落到 `<父>/children/<名字>`）。
-    pub fn ephemeral(&self) -> Self {
-        self.detached()
-    }
-
-    /// 一条**独立**、**无血缘**的 `Pie`：同配置、空会话槽、不落 children。
-    ///
-    /// **内部专用**：对外派生只有 [`Pie::fork`]（`fork(Inherit::None)` 就是这件事）。
-    /// `batch` 每条样本的执行体用它——那条路径上一律不能建 `children/` 目录。
-    pub(crate) fn detached(&self) -> Self {
-        let mut inner = self.inner.with_config_edit(|_| {});
-        inner.session = Slot::empty();
-        inner.pending = None;
-        inner.persist_id = None;
-        let (halt, upstream) = inner.fork_halt();
-        inner.halt = halt;
-        inner.upstream = upstream;
-        Self {
-            inner: Arc::new(inner),
+        self.session.title = first_line(text);
+        if let Some(t) = self.session.title.clone() {
+            self.bus.set_ctx(self.ctx());
+            self.bus
+                .emit(Topic::Renamed, || json!({"title":t,"auto":true}));
+            self.session.record(EntryData::Title {
+                title: t,
+                auto: true,
+            });
         }
     }
 
-    /// **一次对话**：惰性队列，`run()` 或 `.await` 才真跑。
+    /// 在新会话中继承父会话的对话文本。持久化的父会话可通过 fork 点恢复前缀。
+    pub fn inherit(
+        &mut self,
+        history: &[Message],
+        fork: Option<(crate::entry::Fork, Option<String>)>,
+    ) {
+        self.session.inherit(history, fork);
+        self.bus.set_ctx(self.ctx());
+    }
+
+    /// **注入一条上下文消息**（落盘为 `message/context`）：模型看得到，用户没说过。
     ///
-    /// 两种写法都支持：
-    /// ```
-    /// # use pie_core as pie;
-    /// # async fn demo(p: pie::Pie) -> Result<(), pie::Error> {
-    /// p.chat("a").chat("b").await?;          // 攒一次跑一次
-    /// p.chat("c").await?;                    // 逐次跑
-    /// # Ok(()) }
-    /// ```
-    pub fn chat<'a>(&self, prompt: impl Into<Prompt>) -> Chat<'a> {
-        Chat::new(self.clone()).chat(prompt)
-    }
-
-    /// 把当前会话写盘（没有会话 → 空操作）。
-    pub fn save(&self) -> Result<()> {
-        self.with_agent_mut(|s| s.save())
-            .ok_or(Error::NoConv)?
-            .map_err(|e| Error::Args(format!("保存会话失败：{e}")))
-    }
-
-    /// 跑一个回合（= `chat(task).await` 的正文）。同一个 `Pie` 连跑会累积历史。
+    /// - 投影成一条 **user** 消息，但 `synthetic = true`：**不计轮数、不当标题**；
+    /// - `source = context:<source>`：`-r` 复盘能看出"这不是人说的"；
+    /// - `display = false` → 界面不画（`Message::hidden`），但请求里照样带着。
     ///
-    /// 这是 `Pie` 当“一条任务”用的最短写法；要链式/收敛/`until` 用 [`Pie::chat`]。
-    pub async fn run(&self, task: &str) -> Result<String> {
-        Ok(self.chat(task).await?.text)
-    }
-
-    /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
-    pub fn steps(&self) -> usize {
-        self.session_usage()
-            .map(|u| u.calls.max(0) as usize)
-            .unwrap_or(0)
-    }
-
-    /// 历史快照（会话正忙时返回空 —— 回合期间读不到，UI 一律看事件）。
-    ///
-    /// 要区分“忙”和“根本还没有会话”用 [`Pie::try_history`]。
-    /// 懒建的子句柄（`spawn`）上读历史 = **要看这条会话** → 会先把它建出来（之后一直是这条）。
-    pub fn history(&self) -> Vec<Message> {
-        if self.inner.pending.is_some() && self.with_agent(|_| ()).is_none() {
-            let _ = self.lease();
+    /// 谁用：插件 / 嵌入方要把"外部事实"（测试结果、外部事件、别的 agent 的结论）塞给模型。
+    /// ⚠ 只能落在**回合边界**（不要在工具执行中间插——那会打断 `tool_calls` 的配对）。
+    pub fn inject(&mut self, custom_type: &str, text: &str, display: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
         }
-        // 走 `history_arc()`（缓存命中时不读盘）；`Vec` 那一步克隆是签名要求的，省不掉
-        self.with_agent(|s| s.session.history_arc().to_vec())
-            .unwrap_or_default()
+        let data = EntryData::Context {
+            source: custom_type.into(),
+            text: text.into(),
+            display,
+        };
+        let msg = data.message().expect("context 本身是消息");
+        self.push_message(msg);
     }
 
-    /// 历史快照的**严格版**：没会话 → [`Error::NoConv`]，正忙（回合跑着）→ [`Error::Busy`]。
-    pub fn try_history(&self) -> Result<Vec<Message>> {
-        let slot = self.inner.session.lock_ok();
-        match &*slot {
-            Slot::Live(s) => Ok(s.session.history()),
-            Slot::Busy => Err(Error::Busy),
-            Slot::Empty => Err(Error::NoConv),
+    /// 模型请求失败（外部因素：网络 / 服务端错 / 协议错）→ 往历史里补一条 assistant 消息
+    /// （内容 = 错误信息）。
+    ///
+    /// 不补的话 `push_user` 那条 user 就成了**没有回答的悬空提问**：历史里出现连续两条 user、
+    /// resume 回放也莫名其妙（实测这种历史 API 收，但语义上是脏的）。与取消同款——
+    /// 取消补 `CANCEL_TEXT`，失败补 `[请求失败] <错误>`；调用方仍然拿到 `Err`（界面照旧报错），
+    /// 只是历史里这对 user/assistant 始终成对。
+    fn push_error_turn(&mut self, err: &LlmError) {
+        self.push_message(Message::assistant(format!("{ERROR_TURN_PREFIX}{err}")));
+    }
+
+    /// 修补断流残留，逐条记录被移除的失败消息，避免恢复后再次出现。
+    fn sanitize_history(&mut self) -> usize {
+        let (patched, dropped) = self.session.sanitize();
+        if patched + dropped > 0 {
+            self.bus.emit(
+                Topic::HistoryChanged,
+                || json!({"reason":"sanitize","dropped":dropped,"patched":patched}),
+            );
+            crate::notice::debug(format!(
+                "历史里有 {} 条本地记账消息（断流残留 {patched} / 请求失败 {dropped}），发请求前已处理",
+                patched + dropped
+            ));
         }
+        patched + dropped
     }
 
-    /// 当前窗口的摘要（会话空/忙 → 空串）。
-    pub fn summary(&self) -> String {
-        self.with_agent(|s| s.session.summary()).unwrap_or_default()
+    /// 写入消息。只有可展示的消息才发布到 message/completed。
+    fn push_message(&mut self, message: Message) {
+        if message.starts_turn() {
+            self.bus.set_ctx(self.ctx());
+        }
+        self.publish(message, None);
     }
 
-    /// **注入一条上下文**（落盘为 `message/context`）：见 [`Agent::inject`]。
-    ///
-    /// 只在**回合边界**用（别在工具执行中间插）。还没会话 → 报错。
-    pub fn inject(&self, custom_type: &str, text: &str, display: bool) -> Result<()> {
-        self.with_agent_mut(|s| s.inject(custom_type, text, display))
-            .ok_or(Error::NoConv)
-    }
-
-    /// 当前会话的 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
-    ///
-    /// 对齐 pi 的 `session.systemPrompt`：确认"模型到底看到了什么"看它就行。
-    pub fn system_prompt(&self) -> String {
-        self.with_agent(|s| {
-            s.preview_prompt(self.inner.tools.as_ref().unwrap_or(&s.registry))
-                .render()
-        })
-        .unwrap_or_default()
-    }
-
-    /// 当前 system prompt 的分节（名字 → 正文）；还没会话 → 空。
-    pub fn system_sections(&self) -> Vec<(String, String)> {
-        self.with_agent(|s| {
-            crate::Session::sections_of(
-                &s.preview_prompt(self.inner.tools.as_ref().unwrap_or(&s.registry)),
-            )
-        })
-        .unwrap_or_default()
-    }
-
-    /// 手动压缩当前会话（`/compact` 的落点）。
-    pub fn compact(
-        &self,
-        mode: crate::context::CompactMode,
-    ) -> Result<crate::context::CompactStats> {
-        let mut lease = self.lease_existing()?;
-        Ok(lease.agent().compact(mode))
-    }
-
-    /// 归档当前窗口、开新窗口（`/clear` 的落点），返回归档的条数。
-    pub fn clear(&self) -> Result<usize> {
-        let mut lease = self.lease_existing()?;
-        lease.agent().clear().map_err(Error::Io)
-    }
-
-    /// 当前会话的 id（= 目录名）；还没会话 → `None`。
-    ///
-    /// 懒建的子句柄（`spawn` 的每条）在**第一次 chat 之前**也能报：它给的是计划里的 id
-    /// （`children/<key>` 的 `key`）—— 否则调用方连“我在哪条子会话上”都说不出来。
-    pub fn session_id(&self) -> Option<String> {
-        if let Some(planned) = self
-            .inner
-            .pending
-            .as_ref()
-            .and_then(|p| p.dir.as_ref())
-            .and_then(|d| d.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+    fn publish(&mut self, message: Message, draft: Option<(String, usize)>) {
+        let (message, id) = self.session.append(message);
+        if message.visible() {
+            self.bus.emit(Topic::MessageCompleted,||{
+                let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
+                json!({"message_id":message_id,"attempt":attempt,"entry_id":id,"status":"completed","message":visible_message(message)})
+            });
+        }
+        if let Some(id) = &message.input_id
+            && message.follow_up.is_some()
         {
-            return Some(planned);
+            self.bus.emit(
+                Topic::InputConsumed,
+                || json!({"input_id":id,"mode":message.follow_up}),
+            );
         }
-        self.with_agent(|s| {
-            // header 里那个 id 才是会话的“名字”（= 目录名；暂存/子会话可能有别的 id）。
-            let id = s.session.journal.header.id.trim();
-            if !id.is_empty() {
-                return id.to_string();
-            }
-            s.session
-                .path
-                .file_name()
-                .map(|x| x.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
     }
 
-    /// 当前会话的目录；**没有落点 → `None`**（还没会话，或者是**还没提升**的暂存会话）。
-    ///
-    /// “有落点”的定义：由 `.at(ws)` / `.open(ws)` / `.load(ws)` 给的，或派生出的子会话
-    /// （`<父>/children/<id>/`），或者暂存会话被 `save()` **提升**之后。
-    pub fn session_dir(&self) -> Option<PathBuf> {
-        if self.inner.persist_id.is_some() {
-            return self.with_agent(|s| s.session.path.clone());
-        }
-        // 没有预登记的落点（`Pie::new()` / `ephemeral()` 那条路）：
-        // **提升了才算有** —— 暂存会话的目录还在 `.staging/` 里，不对外报。
-        self.with_agent(|s| s.session.is_durable().then(|| s.session.path.clone()))
-            .flatten()
+    pub(crate) fn refresh_prompt(&mut self) {
+        self.sync_system(SystemSync::Full);
     }
 
-    /// Subscribe across turns. Keep the subscription in the SDK until explicitly closed.
+    pub fn on_ui(&self, f: impl Fn(crate::ui::Msg) + Send + Sync + 'static) {
+        self.llm.ui.install(f)
+    }
+
+    /// Subscribe to a domain event. Keep the returned subscription alive.
     pub fn on(
         &self,
         name: &str,
-        listener: impl Fn(&mut crate::event::Event, &crate::Ctx) -> std::result::Result<(), String>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Result<crate::event::Subscription> {
-        let owning = {
-            let slot = self.inner.session.lock_ok();
-            match &*slot {
-                Slot::Live(s) => s.on(name, listener).map_err(Error::Args)?,
-                _ => return Err(Error::NoConv),
-            }
+        f: impl Fn(&mut Event, &Ctx) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<Subscription, String> {
+        self.bus.on(name, f)
+    }
+
+    /// 请求取消当前回合（`Esc` 就是它）。
+    ///
+    /// ⚠ 回合跑到一半时 `Pie` 正被 `&mut` 借走（TUI / 绑定的锁都握在跑回合的那个任务里）
+    /// —— 外部**拿不到 `&Pie`** 来调这个。要回合外取消，先取一份
+    /// [`Pie::cancel_handle`]，见那里的例子。`turn` 开头会 `reset()`，所以上一回合的取消
+    /// 不会污染下一回合。
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `tool_specs` / `dispatch` 读它）。
+    ///
+    /// ⚠ 插件工具声明的**事件订阅**（`Registry::extensions`）是构造时挂到总线上的，这里不会重挂
+    /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
+    pub fn tools(&mut self, tools: impl crate::IntoTools) {
+        self.registry = tools.into_tools(self.config.tool_defaults());
+        if self.refresh_capabilities() {
+            self.session.commit_system();
+        }
+    }
+
+    fn refresh_capabilities(&mut self) -> bool {
+        if self.session.context().prompt.is_verbatim() {
+            return false;
+        }
+        let key = crate::prompt::CAPABILITIES;
+        let text = self
+            .registry
+            .capabilities(&self.effective_cwd(), &self.state);
+        if self.session.context().prompt.get(key).unwrap_or_default() == text {
+            return false;
+        }
+        self.session.context_mut().prompt.set(key, text);
+        true
+    }
+
+    /// 拿一个**取消句柄**（`Cancel` 的克隆，内部共享同一个信号）——**在回合开始之前**取。
+    ///
+    /// 为什么需要这个接口：回合跑着时 `Pie` 正被 `&mut` 借走，外部拿不到 `&Pie` 去调
+    /// [`Pie::cancel`]。所以调用方（TUI 的 `Esc` / 绑定的 `stop()`）都在构造时留一份：
+    ///
+    /// ```ignore
+    /// let cancel = session.cancel_handle();   // 回合前留好
+    /// // …另一个任务里 session.turn(..) 正在跑…
+    /// cancel.cancel();                        // 想停就停
+    /// ```
+    pub fn cancel_handle(&self) -> Cancel {
+        self.cancel.clone()
+    }
+
+    /// 拿一个**事件出口句柄**（`EventBus` 的克隆，内部是 `Arc`）——同样给「拿不到 `&Pie`」的场合：
+    /// 回合跑着时锁被那个任务握着，订阅方（比如 Python 绑定）在构造时先留一份，之后就能随时 `on(..)`。
+    /// 大多数 Rust 调用方直接用 [`Pie::on`]。
+    pub fn bus_handle(&self) -> EventBus {
+        self.bus.clone()
+    }
+
+    /// 按注册名取一个工具的**句柄**（[`crate::tools::ToolHandle`]）：拿到它就能再把那个工具调一次。
+    ///
+    /// 给扩展（以及内置策略）用：想在某个工具外面包一层（先看/改参数、再看/改结果），就得能
+    /// 调回原来的实现。句柄自带本会话的取消信号 / 数据目录 / 会话级状态 / 转录快照，
+    /// 所以 [`crate::tools::ToolHandle::call`] 除了参数不要别的上下文。
+    ///
+    /// ⚠ **回合进行中拿不到**：那时 `Pie` 正被跑回合的任务 `&mut` 借走（绑定那句
+    /// 「session 正忙」就是它）。所以扩展要「调回原工具」只有两条路：回合开始前就把句柄取好留着，
+    /// 或者走决策点的回话（`ReplaceCall`）让循环自己调。名字不在注册表里 → `None`。
+    pub fn tool(&self, name: &str) -> Option<ToolHandle> {
+        let ctx = self.tool_ctx();
+        self.registry.handle(name, ctx)
+    }
+
+    fn files(&mut self) -> Files<'_> {
+        Files {
+            config: &self.config,
+            llm: &self.llm,
+            cancel: &self.cancel,
+            path: &self.session.path,
+            attachments: &mut self.attachments,
+        }
+    }
+
+    /// 仅在用户消息真正写入历史时确认消费。附件错误不会留下空的 user。
+    async fn accept_user(
+        &mut self,
+        text: &str,
+        files: Vec<InputFile>,
+        id: Option<String>,
+        mode: Option<FollowUpMode>,
+    ) -> Result<(), LlmError> {
+        let cancel = self.cancel.clone();
+        let mut inputs = self.files();
+        let result = tokio::select! {
+            biased;
+            _=cancel.cancelled()=> Err(LlmError::Protocol("已停止".into())),
+            result=inputs.input_message(text, files)=>result,
         };
-        // 长活：owning 那份存在 `Inner` 里（会话换掉时旧凭据只是空转，无害）
-        let handle = owning.keep_alive();
-        self.inner.subs.lock_ok().push(owning);
-        Ok(handle)
-    }
-}
-
-// ---------------------------------------------------------------- Chat
-
-/// 策略步算出来的"下一句"：`Some` = 注入这条 user 消息继续跑，`None` = 这一段跑完了。
-pub type BoxNext<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
-
-/// 队列里的一步（名字不叫 `Step`：那个名字已经是 `Batch` 流水线的公开类型）。
-enum ChatStep<'a> {
-    /// 原样发出去的一批消息（`chat(..)` 的 `Prompt` 摊平后的结果）。
-    Send(Vec<Message>),
-    /// **策略**：看一眼上一轮（[`Round`]），算出下一步输入；返回 `None` = 这一段结束。
-    Next(Box<dyn Fn(Pie, Round) -> BoxNext<'a> + Send + 'a>),
-    /// 换工具集（**从这一步起**生效；不消耗回合）。
-    Tools(Registry),
-}
-
-/// 一次对话：**惰性**队列。`chat` / `then` 只入队，`run()`（或 `.await`）才真跑。
-///
-/// 借用的是 `&Pie`（不是 `&mut`），所以“攒一次跑一次”和“逐次跑”两种写法都成立；
-/// 同时只有一条对话流能拿到会话（另一条会拿到 [`Error::Busy`]）。
-pub struct Chat<'a> {
-    /// **持有**一份 `Pie`（克隆很便宜，共享同一个会话槽）——不是借用：
-    /// 于是 `p.chat(..)` 之后 `p` 立刻可用，可以接 `p.clone().tools(..).chat(..)` 这种。
-    /// `'a` 只约束链上的闭包（`then` / `on_turn` 还能借用局部变量）。
-    pie: Pie,
-    steps: Vec<ChatStep<'a>>,
-    /// `then` 是循环体 → 必须有硬停机；**只有含 `then` 的链才强制要求**。
-    max_turns: Option<usize>,
-    max_steps: Option<usize>,
-    parallel_tools: Option<bool>,
-    on_turn: Option<Box<dyn FnMut(&Round) + Send + 'a>>,
-    /// 入队时校验失败的原因（`run()` 立刻返回，一次请求也不发）。
-    invalid: Option<String>,
-}
-
-/// 一轮的**只读快照**（`then` 的策略与 `on_turn` 都看它）。
-///
-/// 字段都是**拥有**的：策略返回的 future 要能跑出 `run` 的局部，借用会逼着整条链都不能装箱。
-#[derive(Clone, Debug, Default)]
-pub struct Round {
-    /// 刚跑完那一轮的编号（**0 起**，与 `on_turn` 同一个口径）。
-    ///
-    /// `then` 的回调拿到的是"上一轮"的编号；第一个 `then` 调用拿到 `0`（前面那条 `chat` 是第 0 轮）。
-    pub index: usize,
-    /// **本段**第几轮（**0 起**）—— 想"这一段只跑一次"就 `if r.stage_index > 0 { None }`。
-    pub stage_index: usize,
-    /// 本轮的答复正文。
-    pub answer: String,
-    /// **这一轮新增**的消息：assistant 的 `tool_calls` + 各 tool 结果 + 最终 assistant。
-    /// 想看"模型刚才干了什么"就看它（全量历史在跑完之后用 `p.history()`）。
-    /// `then` 的回调拿到的是**上一轮**的增量（这一轮的还没开始跑）。
-    pub messages: Vec<Message>,
-}
-
-/// 一条对话跑完的产物（[`Chat::run`] / `.await`）。
-///
-/// 与管线/扇出里那个「行」（`Batch` 的输入输出对） **不是一类东西**：这里只有「每轮说了什么 + 问了几次」，
-/// 没有 id/data/meta，也不流经 `Batch`。
-///
-/// **不报 token**：全系统只有一个 token 口径（[`UsageTracker`] —— token 字段是**最近一次**上报值，
-/// 即“当前上下文大小”，与 TUI 的 `/status` 一致）。一条链上再定义一套“累计”只会和它打架。
-#[derive(Debug, Clone)]
-pub struct ChatOutcome {
-    pub texts: Vec<String>,
-    /// 最后一轮的正文（= `texts.last()`；没有轮次时是空串）。
-    pub text: String,
-    /// 这条链一共问了几次模型。
-    pub steps: usize,
-}
-
-impl<'a> Chat<'a> {
-    fn new(pie: Pie) -> Self {
-        Self {
-            pie,
-            steps: Vec::new(),
-            max_turns: None,
-            max_steps: None,
-            parallel_tools: None,
-            on_turn: None,
-            invalid: None,
-        }
-    }
-
-    /// 入队**一步**：一批现成的消息（`&str` / `Message` / `Vec<Message>` 都收）。
-    ///
-    /// 入队时就校验"这批消息自洽"（`tool` 必须回应紧邻的一组 `tool_calls`、一个 id 只回应一次）。
-    /// **尾部挂着未回应的 `tool_calls` 是合法的** —— agent loop 会先把那批工具跑完再继续
-    /// （`-r` 断在工具执行中途的会话也靠这条自愈）。
-    pub fn chat(mut self, prompt: impl Into<Prompt>) -> Self {
-        let messages = prompt.into().into_messages();
-        if self.invalid.is_none()
-            && let Err(e) = validate_batch(&messages, true)
-        {
-            self.invalid = Some(e);
-        }
-        self.steps.push(ChatStep::Send(messages));
-        self
-    }
-
-    /// 入队**一段策略**：把上一轮（[`Round`]）交给闭包，它返回下一句 user 输入或 `None`。
-    ///
-    /// - 返回 `Some(s)`：把 `s` 当成一条 user 消息注入，跑一个回合，然后**再问这个闭包**；
-    /// - 返回 `None`：这一段结束，走队列里的下一步；
-    /// - 这一步是**循环体** —— 含 `then` 的链必须配 `.max_turns(n)`（否则直接 `Error::Args`）。
-    ///
-    /// 闭包能拿到 `Pie`（跑测试、派生临时会话、调 `p.judge(..)` 都行），所以"扮演用户/评审"
-    /// 就写在这一个闭包里，不需要额外的类型。
-    pub fn then<F, Fut>(mut self, f: F) -> Self
-    where
-        F: Fn(Pie, Round) -> Fut + Send + 'a,
-        Fut: Future<Output = Option<String>> + Send + 'a,
-    {
-        let step: Box<dyn Fn(Pie, Round) -> BoxNext<'a> + Send + 'a> =
-            Box::new(move |pie, round| {
-                let fut = f(pie, round);
-                let boxed: BoxNext<'a> = Box::pin(fut);
-                boxed
+        let mut msg = result.inspect_err(|err| {
+            if let Some(id) = &id {
+                self.bus.emit(
+                    Topic::InputRemoved,
+                    || json!({"input_id":id,"error":err.to_string()}),
+                );
+            }
+        })?;
+        msg.follow_up = mode;
+        msg.input_id = id;
+        if msg.starts_turn() {
+            self.take_title(if text.trim().is_empty() && !msg.attachments.is_empty() {
+                &msg.attachments[0].name
+            } else {
+                text
             });
-        self.steps.push(ChatStep::Next(step));
-        self
-    }
-
-    /// **从这一步起**换工具集（不消耗回合）：`p.chat(a).tools("read").chat(b)` ——
-    /// `a` 用 `Pie` 的默认，`b` 用 `read`。
-    ///
-    /// 输入同 [`Pie::tools`]（`&str` 按 `--tools` 说明裁内置，或直接给一张 [`Registry`]）。
-    /// 链尾的 `.tools(..)`（后面没有回合步骤）当作**整条链**的工具集。
-    pub fn tools(mut self, tools: impl IntoTools) -> Self {
-        let reg = tools.into_tools(self.pie.inner.config.tool_defaults());
-        self.steps.push(ChatStep::Tools(reg));
-        self
-    }
-
-    /// 最多跑几个**回合**（全局硬上限，含所有段）。
-    ///
-    /// 与 [`Chat::max_steps`] 分清：`turns` 是“说几句话”，`steps` 是“一个回合里调几次模型/工具”。
-    pub fn max_turns(mut self, n: usize) -> Self {
-        self.max_turns = Some(n);
-        self
-    }
-
-    /// 单回合最多几步（调模型/工具的次数），默认不限。
-    pub fn max_steps(mut self, n: usize) -> Self {
-        self.max_steps = Some(n);
-        self
-    }
-
-    /// 同一批 `tool_call` 是否并发，默认跟随配置。
-    pub fn parallel_tools(mut self, on: bool) -> Self {
-        self.parallel_tools = Some(on);
-        self
-    }
-
-    /// 每轮结束后的副作用（写笔记 / 打日志 / 查预算）；返回值被忽略。收 [`Round`] 快照。
-    pub fn on_turn(mut self, f: impl FnMut(&Round) + Send + 'a) -> Self {
-        self.on_turn = Some(Box::new(f));
-        self
-    }
-
-    /// 真跑（`run()` 与 `.await` 等价）。
-    pub async fn run(self) -> Result<ChatOutcome> {
-        self.run_with().await
-    }
-
-    async fn run_with(mut self) -> Result<ChatOutcome> {
-        if let Some(e) = self.invalid.take() {
-            return Err(Error::Args(e));
+            self.session.turn_count += 1;
         }
-        if self.steps.is_empty() {
-            return Err(Error::Args(
-                "chat：队列是空的（先 `.chat(..)`）".to_string(),
-            ));
-        }
-        // 第一步必须是 `chat(..)`：`then` 的回调拿的是"**刚跑完**那一轮"的编号与答复，
-        // 链首就 `then` 的话那条 round 是假的（index 0、answer 空）—— 一开始就报错，别让它跑起来。
-        if !matches!(self.steps.first(), Some(ChatStep::Send(_))) {
-            return Err(Error::Args(
-                "chat：第一步必须是 `.chat(..)`（`then` 只能接在已经跑过的回合后面）".to_string(),
-            ));
-        }
-        // 链尾的 `.tools(..)`（后面没有回合步骤了）→ **当作整条链的工具集**。
-        if matches!(self.steps.last(), Some(ChatStep::Tools(_)))
-            && let Some(ChatStep::Tools(reg)) = self.steps.pop()
-        {
-            self.pie = self.pie.tools(reg);
-        }
-        // 调度纪律：`then` 是循环体 → 必须有硬停机兜底
-        if self.steps.iter().any(|s| matches!(s, ChatStep::Next(_))) && self.max_turns.is_none() {
-            return Err(Error::Args(
-                "chat: `.then(..)` 是循环体，必须配 `.max_turns(n)`（否则一定跑不完）".to_string(),
-            ));
-        }
-        // 可变持有：`.tools(..)` 那一步要换掉 `Pie` 的默认（`Inner::turn` 每回合会把它同步进会话）
-        let mut pie = self.pie.clone();
-        // 先取得会话，避免返回 Busy 的调用清掉在跑回合的取消信号。
-        let mut lease = self.pie.lease()?;
-        pie.inner.halt.reset();
-        if pie.inner.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let inner = &self.pie.inner; // 只用来读步数/并发这些**不随步骤变**的默认
-
-        let mut texts: Vec<String> = Vec::new();
-        let mut last = String::new();
-        // 上一轮**新增**的消息：`then` 的回调要能看到"模型刚才干了什么"（`on_turn` 用的是当轮那份）
-        let mut last_delta: Vec<Message> = Vec::new();
-        let mut steps = 0usize;
-        let max_turns = self.max_turns;
-        let max_steps = self.max_steps.or(inner.max_steps);
-        let parallel = self.parallel_tools.or(inner.parallel_tools);
-        let steps_queue = std::mem::take(&mut self.steps);
-
-        'stages: for step in steps_queue {
-            match step {
-                ChatStep::Tools(reg) => {
-                    // 会话与 `Pie` 两处都换：`Inner::turn` 每回合会把 `Pie` 的默认同步进会话，
-                    // 只改会话的话「从这一步起」的语义活不过一回合
-                    lease.agent().tools(reg.clone());
-                    pie = pie.clone().tools(reg);
-                }
-                ChatStep::Send(messages) => {
-                    if max_turns.is_some_and(|m| texts.len() >= m) {
-                        break 'stages;
-                    }
-                    let (text, used, delta) = pie
-                        .inner
-                        .turn(lease.agent(), messages, max_steps, parallel)
-                        .await?;
-                    steps += used;
-                    last = text.clone();
-                    texts.push(text);
-                    last_delta = delta.clone();
-                    let round = Round {
-                        index: texts.len() - 1,
-                        stage_index: 0,
-                        answer: last.clone(),
-                        messages: delta,
-                    };
-                    if let Some(f) = self.on_turn.as_mut() {
-                        f(&round);
-                    }
-                }
-                ChatStep::Next(f) => {
-                    let mut stage_index = 0usize;
-                    loop {
-                        if pie.inner.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
-                        if max_turns.is_some_and(|m| texts.len() >= m) {
-                            break 'stages;
-                        }
-                        let round = Round {
-                            // 与 `on_turn` **同一个口径**：刚跑完那一轮的编号（0 起）。
-                            // 第一个 `then` 调用因此拿到 0（前面那条 `chat` 是第 0 轮）。
-                            index: texts.len().saturating_sub(1),
-                            stage_index,
-                            answer: last.clone(),
-                            messages: last_delta.clone(),
-                        };
-                        let Some(input) = f(pie.clone(), round).await else {
-                            break; // 这一段跑完了 → 下一步
-                        };
-                        let (text, used, delta) = pie
-                            .inner
-                            .turn(
-                                lease.agent(),
-                                vec![Message::user(input)],
-                                max_steps,
-                                parallel,
-                            )
-                            .await?;
-                        steps += used;
-                        last = text.clone();
-                        texts.push(text);
-                        last_delta = delta.clone();
-                        let round = Round {
-                            index: texts.len() - 1,
-                            stage_index,
-                            answer: last.clone(),
-                            messages: delta,
-                        };
-                        if let Some(f) = self.on_turn.as_mut() {
-                            f(&round);
-                        }
-                        stage_index += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(ChatOutcome {
-            texts,
-            text: last,
-            steps,
-        })
-    }
-}
-
-impl<'a> std::future::IntoFuture for Chat<'a> {
-    type Output = Result<ChatOutcome>;
-    type IntoFuture = Pin<Box<dyn std::future::Future<Output = Result<ChatOutcome>> + Send + 'a>>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.run())
-    }
-}
-
-impl Inner {
-    /// 把会话的用量并进 `Pie`：**token 覆盖**（取最近一次，与 `Session.usage` / TUI 同口径），
-    /// `calls` 累加。
-    fn record_session_usage(&self, calls: i64, last: &UsageTracker) {
-        let mut previous = self.usage.lock_ok();
-        *previous = UsageTracker {
-            calls: previous.calls.saturating_add(calls),
-            prompt_tokens: last.prompt_tokens.or(previous.prompt_tokens),
-            completion_tokens: last.completion_tokens.or(previous.completion_tokens),
-            total_tokens: last.total_tokens.or(previous.total_tokens),
-            prompt_cache_hit_tokens: last
-                .prompt_cache_hit_tokens
-                .or(previous.prompt_cache_hit_tokens),
-            prompt_cache_miss_tokens: last
-                .prompt_cache_miss_tokens
-                .or(previous.prompt_cache_miss_tokens),
-            reasoning_tokens: last.reasoning_tokens.or(previous.reasoning_tokens),
-        };
-    }
-}
-
-impl Inner {
-    /// 这一支是否已被要求停（自己的信号 **或** 上游的）。
-    fn is_cancelled(&self) -> bool {
-        self.halt.is_cancelled() || self.upstream.as_ref().is_some_and(|u| u.is_cancelled())
+        self.push_message(msg);
+        Ok(())
     }
 
-    /// 派生一条**新的**工作线时用：自己的信号是新的，上游记父的（只读）。
-    ///
-    /// 这样“父停 → 子停、子停 → 父不动”天然成立，不需要树级注册表。
-    fn fork_halt(&self) -> (Cancel, Option<Cancel>) {
-        (Cancel::new(), Some(self.halt.clone()))
-    }
-
-    /// 跑一轮并返回答复、模型调用次数和本轮新增消息。
-    ///
-    /// 两层取消：`self.cancel`（`Pie::cancel()`，停这个根下的一切）+ `turn_stop`
-    /// （`Pie::cancel()`，只停这一条）。`Pie` 级取消时先给这条会话
-    /// 发取消，让它按自己的收尾逻辑写一条终止记录 —— 而不是把 future 直接 drop、历史里留一条没人回答的 user。
-    async fn turn(
-        &self,
-        agent: &mut Agent,
-        messages: Vec<Message>,
+    /// 一轮可从文本、附件、结构化消息或已有提问开始。
+    /// max_steps 限制模型和恢复步骤的总数。parallel_tools 为空时使用当前配置。
+    /// 通过 session.context() 保留快照，使用 session.history() 读取完整历史。
+    pub async fn turn(
+        &mut self,
+        input: impl Into<TurnInput>,
         max_steps: Option<usize>,
         parallel_tools: Option<bool>,
-    ) -> Result<(String, usize, Vec<Message>)> {
-        if self.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let entries_before = agent.session.journal.entries.len();
-        let started = std::time::Instant::now();
-        let calls_before = agent.session.usage.calls;
-        // 模型/思考深度继承 `Pie` 的默认（`RequestOptions` 是按次覆盖，这里显式传下去）
-        let model = self.config.model.clone();
-        let effort = self.config.reasoning_effort.clone();
-        // **把默认模型同步进会话**：`p.model(..)` 换的是 `Pie` 的默认，而会话各自持一份
-        // 客户端（`Message.model` 留痕、窗口/输出上限的能力解析都读它）。不同步的话
-        // "请求用了 B、历史写成 A、窗口按 A 算"。`Agent::model` 会补一条 model_change 事件
-        // 并重置能力解析，模型没变时是空操作。
-        if agent.config.model != model {
-            agent.model(&model);
-        }
-        if agent.config.reasoning_effort != effort {
-            agent.reasoning_effort(&effort);
-        }
-        // **把默认工具集同步进会话**：`p.tools(..)` 换的是 `Pie` 的默认，而会话各自持一份
-        // `Registry`。不同步的话「`p.tools(...)` 之后再 `chat`」会被静默忽略（只在**新**会话上生效）。
-        if let Some(reg) = &self.tools {
-            agent.tools(reg.clone());
-        }
-        let mut ro = RequestOptions::default()
-            .model(&model)
-            .with_stream(Some(self.stream));
-        if !effort.trim().is_empty() {
-            ro = ro.effort(&effort);
-        }
-        // 按次旋钮（`p.temperature(..)` / `p.max_tokens(..)`）：会话与 `llm` 两条路一致
-        if let Some(t) = self.temperature {
-            ro = ro.temperature(t);
-        }
-        if let Some(n) = self.max_tokens {
-            ro = ro.max_tokens(n);
-        }
-        // 停一条回合必须落到**会话自己的**取消信号上（`Agent::cancel()`）：只有它会让
-        // `turn` 里的请求 future 真的被 drop。`halt` 只是“用户想停”的开关。
-        // 句柄要在 `run` 借走 `agent` **之前**取（之后拿不到 `&Agent`）。
-        let sess_stop = agent.cancel_handle();
-        // 上游要是“没接”（根本身），这个 future 永远不 ready
-        let upstream = async {
-            match &self.upstream {
-                Some(u) => u.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
+        options: RequestOptions<'_>,
+    ) -> Result<TurnOutput, LlmError> {
+        self.bus.set_ctx(self.ctx());
+        let mut options = options;
+        let RequestOptions::ChatCompletions {
+            temperature,
+            max_tokens,
+            stream,
+            ..
+        } = &mut options;
+        *temperature = temperature.or(self.defaults.temperature);
+        *max_tokens = max_tokens.or(self.defaults.max_tokens);
+        *stream = stream.or(self.defaults.stream);
+        let upstream = self.upstream.clone();
+        let cancel = self.cancel.clone();
+        let parallel = parallel_tools
+            .or(self.defaults.parallel_tools)
+            .unwrap_or_else(|| self.config.parallel_tools());
+        let turn = Turn {
+            bus: self.bus.clone(),
+            cancel: cancel.clone(),
+            follow_up: self.follow_up.clone(),
+
+            max_steps: max_steps.or(self.defaults.max_steps),
+            options,
         };
-        let outcome = {
-            let mut run = std::pin::pin!(agent.turn(messages, max_steps, parallel_tools, ro));
-            tokio::select! {
-                r = &mut run => r,
-                // 自己这一支被停
-                _ = self.halt.cancelled() => {
-                    sess_stop.cancel();
-                    run.await
-                }
-                // 父被停 → 落到自己的信号上（这样**我的**子任务也能看见），再收尾
-                _ = upstream => {
-                    self.halt.cancel();
-                    sess_stop.cancel();
-                    run.await
-                }
-            }
-        };
-        // 逐回合记账，后续步骤失败或取消时不能丢掉已完成请求的用量。
-        let calls = agent
-            .session
-            .usage
-            .calls
-            .saturating_sub(calls_before)
-            .max(0);
-        if calls > 0 {
-            self.record_session_usage(calls, &agent.session.usage);
-        }
-        let got = outcome?;
-        let used = calls as usize;
-        // `turn` 用「返回 `CANCEL_TEXT`」表示这一轮被取消 → 抬成错误，调用方好分支
-        if got == crate::cancel::CANCEL_TEXT {
-            return Err(Error::Cancelled);
-        }
-        let turn_secs = started.elapsed().as_secs_f64();
-        tracing::debug!(
-            target: "pie::chat",
-            steps = used,
-            elapsed_ms = (turn_secs * 1000.0) as u64,
-            chars = got.chars().count(),
-            "回合完成"
-        );
-        // 自动压缩会缩短历史前缀，旧长度已经不能定位本轮消息。
-        let delta = agent.session.journal.entries[entries_before..]
-            .iter()
-            .filter_map(|entry| entry.data.message())
-            .collect();
-        Ok((got, used, delta))
-    }
-}
-
-impl Inner {
-    /// 复制一份 `Inner`（`client` / `cancel` / `usage` / `tape` / `record` 都共享），只改配置。
-    fn with_config_edit(&self, f: impl FnOnce(&mut Config)) -> Self {
-        let mut config = self.config.clone();
-        let _ = &config;
-        f(&mut config);
-        // workspace 变了 → 作用域根跟着变（有 workspace 就 `<ws>/.pie`，否则按 cwd/全局）。
-        // 放在这儿：SDK 的 `at` / `load` 改 workspace 走的是同一条路。
-        config.storage.resync_scope(config.workspace.as_deref());
-        // 客户端要**跟着配置走**：`model` / `reasoning_effort` / `max_tokens` 都是它的字段，
-        // 而 `Agent` 直接读客户端 —— 只改 `config` 会让两条路各说各话
-        // （`Llm` 显式传参、`Agent` 读客户端），指纹还会对不上。
-        // `LlmClient` 的 clone 很便宜（共享 reqwest 连接池），所以这里直接克隆再改。
-        let mut client = (*self.client).clone();
-        client.model(&config.model);
-        client.reasoning_effort(Some(&config.reasoning_effort));
-        client.max_tokens(config.reserved_tokens.map(|n| n as i64));
-        Self {
-            config,
-            client: Arc::new(client),
-            usage: Arc::clone(&self.usage),
-            max_steps: self.max_steps,
-            parallel_tools: self.parallel_tools,
-            temperature: self.temperature,
-            max_tokens: self.max_tokens,
-            stream: self.stream,
-            tools: self.tools.clone(),
-            session: Arc::clone(&self.session),
-            pending: self.pending.clone(),
-            halt: self.halt.clone(),
-            upstream: self.upstream.clone(),
-            subs: Arc::clone(&self.subs),
-            persist_id: self.persist_id.clone(),
-        }
-    }
-
-    /// 记一次成功调用的用量。
-    fn record_usage(&self, usage: &Usage) {
-        let mut previous = self.usage.lock_ok();
-        *previous = previous.next(usage);
-    }
-
-    /// 生效的模型：按次覆盖 > 这个 `Pie` 的默认（`config.model`，可被 `Pie::model` 改）。
-    ///
-    /// 读 `config` 而不是 `client.model`：`LlmClient` 是按构造时的配置建的，
-    /// 根级改默认值不该逼我们重建一个 reqwest client（请求一律显式带 `model`）。
-    fn model_of(&self, model: Option<&str>) -> String {
-        model
-            .map(str::to_string)
-            .unwrap_or_else(|| self.config.model.clone())
-    }
-}
-
-/// 配置里的**默认工具集**：内置那几件（带私有参数默认值）再按 `[tools] spec` 裁一刀。
-///
-/// `spec` 不写 = 不裁（默认集 `read`/`edit`/`writ`/`bash`）；写了就按 `--tools` 的语法来
-/// （见 [`crate::tools::spec`]），`spec = []` = 一个都不装。
-///
-/// 先装表、再裁：上面那条“内置那几件”的默认值（`read` 的 `_max_image_bytes` 等）
-/// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
-fn configured_tools(config: &Config) -> Registry {
-    let registry = Registry::new(config.tool_defaults());
-    crate::tools::tools_from_spec(config.tools.spec_joined().as_deref(), registry)
-}
-
-/// [`Pie::tools`] 的输入：一个 `--tools` 风格的说明，或一张现成的 [`Registry`]。
-pub trait IntoTools {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry;
-}
-
-impl IntoTools for &str {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry {
-        crate::tools::tools_from_spec(Some(self), Registry::new(defaults))
-    }
-}
-
-impl IntoTools for String {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry {
-        self.as_str().into_tools(defaults)
-    }
-}
-
-/// 直接给一张表：唯一能带**自定义 / 插件**工具的入口。
-impl IntoTools for Registry {
-    fn into_tools(self, _defaults: HashMap<String, toml::Table>) -> Registry {
-        self
-    }
-}
-
-// ---------------------------------------------------------------- 派生：Brief / 子会话
-
-/// 子任务的**上下文从哪来**（`fork` / `spawn` 的唯一策略参数）。
-///
-/// 三条的差别只有一个：子会话那段**前缀**是什么。而前缀就是 token 成本的单位
-/// ——`None` 最便宜、`Brief` 一次蒸馏 N 次复用（子任务之间前缀相同 → 缓存命中）、
-/// `Forked` 最保真但付 `N × 父历史`。
-///
-/// 前缀稳定性：system（+ brief 段）必须对**所有子任务逐字节相同**，每条不同的东西
-/// （`{id}` 之类）只能出现在最后那句里——否则缓存全失效，`Forked` 立刻变成真 N 倍。
-#[derive(Clone, Debug)]
-pub enum Inherit<'a> {
-    /// 什么都不继承（默认）：只拿到自己的 prompt。
-    None,
-    /// 继承一份**蒸馏过的经验包**（拼进 system prompt 的末尾）。
-    Brief(&'a Brief),
-    /// 复制父对话的历史（去掉 system / 工具消息，只留 user·assistant 文本）。
-    Forked,
-}
-
-/// [`Pie::fork`] 的子会话**名字**（= `<父>/children/<名字>/` 的目录名，也就是它的会话 id）。
-///
-/// 与 [`Inherit`] 正交：那个管“带什么上下文”，这个只管“叫什么”——
-/// 持久性不在这里（**父有落点 → 子也落；父是暂存会话 → 子也暂存**）。
-pub enum Name<'a> {
-    /// 自动名：`fork-<本地戳>-<进程内序号>`。
-    ///
-    /// 为什么不只用毫秒：并发扇出（`file_concurrency=5`、一批 `chat` 同时 fork）常在**同一毫秒**
-    /// 派生好几条，撞进同一个目录 → 会话文件互相覆盖、转录快照写同一个 `.tmp`
-    ///（表现为 `[转录快照] 写入失败 …: No such file or directory`）。序号让它同一毫秒也不同。
-    Auto,
-    /// 调用方给的名字：团队里按名字寻址（`send("writer", ..)`）。
-    ///
-    /// 只允许 `[A-Za-z0-9._-]`、1–64 字符；**不静默改名**（非法就报错）；
-    /// `children/<名字>` 已经被占（盘上或本进程路由表里）也报错——名字就是身份。
-    Id(&'a str),
-}
-
-/// 蒸馏出来的**经验包**：规则 / 反例 / 步骤，一份文本、可落盘、可人工改。
-///
-/// 由 [`Pie::brief`] 产出；也可以 `Brief::new(include_str!("brief.md"))` 直接读现成的
-/// ——“经验”因此是能 review、能进 git 的资产，而不是每次现生成的黑箱。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Brief {
-    text: String,
-    /// 内容的短哈希（`brief/<sha8>.md` 的文件名 / 产物里的 provenance）。
-    sha: String,
-}
-
-impl Brief {
-    pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
-        let sha = brief_sha(&text);
-        Self { text, sha }
-    }
-
-    /// 内容的短哈希（8 位）—— 写进子会话 header，回答"这条数据是哪版经验生成的"。
-    pub fn sha(&self) -> &str {
-        &self.sha
-    }
-
-    /// 从文件读（不存在 → 出错；不做兜底，免得“经验悄悄没了”）。
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::new(std::fs::read_to_string(path.as_ref())?))
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty()
-    }
-}
-
-/// 内容 → 8 位短哈希（经验包的版本号；`brief/<sha8>.md`）。
-fn brief_sha(text: &str) -> String {
-    // 只用标准库没有 sha256，这里用 FNV-1a 64（8 字节）—— 用途是"版本可区分"，不是安全
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    format!("{h:016x}")[..8].to_string()
-}
-
-/// [`Inherit`] 的**拥有版**（要跨 `.await` / 跨线程用，所以把 brief 拷成 `String`）。
-#[derive(Clone, Debug)]
-enum OwnedInherit {
-    None,
-    Brief(String),
-    Forked,
-}
-
-/// 子会话的创建计划，包含已经确认写入的父会话端点。
-///
-/// eager（[`Pie::fork_owned`]）与懒建（[`Pie::lazy_child`]）走同一份；
-/// 懒建时它就存在 `Inner::pending` 里，等第一次 `chat` 才拿来真建会话。
-#[derive(Clone)]
-struct ForkPlan {
-    /// 会话落在哪（`None` = 临时会话，不落盘）
-    dir: Option<PathBuf>,
-    /// 父历史快照（`Inherit::Forked` 才有；空 = 空上下文）
-    seed: Arc<Vec<Message>>,
-    /// fork 点（能指到父会话文件时才有；`None` = 内联复制 `seed`）
-    fork: Option<(crate::entry::Fork, Option<String>)>,
-    /// 父会话 id（写进 header 的 `parent`，让 `pie -r` 不把子会话抢走）
-    parent: Option<String>,
-    /// 父会话的 system prompt（`Forked` 的“前缀一致性”检查用）
-    parent_sys: Option<String>,
-    /// 经验包正文（拼进 system prompt + 落 `brief/<sha8>.md`）
-    brief: Option<String>,
-    /// 是不是 `Forked`（决定建会话时要不要打前缀一致性警告）
-    forked: bool,
-}
-
-impl Inherit<'_> {
-    fn owned(&self) -> OwnedInherit {
-        match self {
-            Inherit::None => OwnedInherit::None,
-            Inherit::Brief(b) => OwnedInherit::Brief(b.text.clone()),
-            Inherit::Forked => OwnedInherit::Forked,
-        }
-    }
-}
-
-/// 目录名消毒（`Sample::id` 可能是哈希/带斜杠的路径）。
-fn sanitize_key(key: &str) -> String {
-    let s: String = key
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '\0' => '-',
-            c if c.is_control() => '-',
-            c => c,
-        })
-        .collect();
-    if s.is_empty() { "item".to_string() } else { s }
-}
-
-/// [`Name::Auto`] 生成的那个名字：`fork-<毫秒>-<进程内序号>`（并发扇出也不会撞）。
-fn auto_key() -> String {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!(
-        "fork-{millis}-{}",
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-}
-
-// ---------------------------------------------------------------- 一次调用（无会话）
-
-/// [`Pie::llm`] / [`Pie::json`] / [`Pie::choose`] 的**按次参数**：`None` = 跟随 `Pie` 的默认。
-///
-/// 不给它链式 setter（那就是"第二个 builder"）：写字面量
-/// `LlmOptions { temperature: Some(0.2), ..Default::default() }`。
-#[derive(Clone, Debug, Default)]
-pub struct LlmOptions {
-    pub model: Option<String>,
-    pub temperature: Option<f32>,
-    pub max_tokens: Option<i64>,
-    /// 思考深度：`none` / `off` = 关掉。
-    pub reasoning_effort: Option<String>,
-    /// `json_object` 时要 [`ResponseFormat::JsonObject`]；默认 `Text`。
-    pub response_format: ResponseFormat,
-}
-
-impl Pie {
-    /// **一次模型调用**：不建会话、不进历史、不发 system prompt、不跑工具循环。
-    ///
-    /// 返回 [`Completion`]（正文 + 思考 + `tool_calls` + 用量）。只要正文就取 `.content`；
-    /// 要结构化用 [`Pie::json`]，多选一用 [`Pie::choose`]，判分用 [`Pie::judge`]。
-    ///
-    /// `prompt` 收 `&str` / `Message` / `Vec<Message>` / `&[Message]`（见 [`Prompt`]）。
-    pub async fn llm(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<Completion> {
-        let messages = prompt.into().into_messages();
-        self.complete_messages(&messages, &[], options).await
-    }
-
-    /// **结构化输出**：要 `json_object`，解析失败**再发一次**（把错因与原始回答带回去修）。
-    ///
-    /// 只补这一次 —— `LlmClient` 自己的传输级重试已经在下面兜住，别叠。
-    pub async fn json<T: DeserializeOwned>(
-        &self,
-        prompt: impl Into<Prompt>,
-        options: LlmOptions,
-    ) -> Result<T> {
-        let messages = prompt.into().into_messages();
-        let json = LlmOptions {
-            response_format: ResponseFormat::JsonObject,
-            ..options
-        };
-        let first = self.complete_messages(&messages, &[], json.clone()).await?;
-        match parse_json::<T>(&first.content) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                let mut retry = messages;
-                retry.push(Message::assistant(first.content.clone()));
-                retry.push(Message::user(format!(
-                    "上面这段不是合法 JSON（{e}）。只输出修正后的 JSON，不要解释、不要代码块围栏。"
-                )));
-                let second = self.complete_messages(&retry, &[], json).await?;
-                parse_json::<T>(&second.content)
-            }
-        }
-    }
-
-    /// **多选一**（返回下标，0 起）。比 `json` 便宜、比自由文本稳：让模型只回一个数字。
-    pub async fn choose(
-        &self,
-        prompt: impl Into<Prompt>,
-        options: LlmOptions,
-        choices: &[&str],
-    ) -> Result<usize> {
-        if choices.is_empty() {
-            return Err(Error::Args("choose 的 choices 不能为空".to_string()));
-        }
-        let list = choices
-            .iter()
-            .enumerate()
-            .map(|(i, o)| format!("{}. {o}", i + 1))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let ask = format!(
-            "{}\n\n选项：\n{list}\n\n只回答一个数字（1-{}），不要解释。",
-            prompt_text(prompt.into()),
-            choices.len()
-        );
-        let answer = self
-            .complete_messages(
-                &[Message::user(ask)],
-                &[],
-                LlmOptions {
-                    temperature: Some(0.0),
-                    max_tokens: Some(4),
-                    ..options
+        cancel.reset();
+        let result = {
+            let run = turn.run(
+                self.session.context().clone(),
+                input.into(),
+                async |context, step| {
+                    let mut answer = None;
+                    let mut usage = None;
+                    match step {
+                        Step::Input(input) => {
+                            drop(context);
+                            match self.prepare(input).await {
+                                Ok(false) => answer = Some(String::new()),
+                                Ok(true) => {}
+                                Err(_) if self.cancel.is_cancelled() => (),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Step::Steer(item, previous) => {
+                            drop(context);
+                            if self
+                                .accept_user(
+                                    &item.text,
+                                    item.files,
+                                    Some(item.id),
+                                    Some(FollowUpMode::Steer),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                answer = previous;
+                            }
+                        }
+                        Step::Recovery => {
+                            let calls = context.pending_calls().unwrap().to_vec();
+                            drop(context);
+                            if self.run_tools(&calls, parallel, "recovery").await {
+                                self.cancel.cancel();
+                            }
+                        }
+                        Step::Model(request) => {
+                            if let Some(reply) = self.request(context, request).await? {
+                                usage = Some(reply.usage);
+                                if reply.tool_calls.is_empty() {
+                                    answer = Some(reply.content.unwrap_or_default());
+                                } else if self.run_tools(&reply.tool_calls, parallel, "model").await
+                                {
+                                    self.cancel.cancel();
+                                }
+                            } else {
+                                self.cancel.cancel();
+                            }
+                        }
+                    }
+                    if answer.is_none() && !self.cancel.is_cancelled() {
+                        self.drain_ops();
+                        self.drain_inbox();
+                        let (_, events) = self.compact_context(None);
+                        send_compacted(&self.bus, &events, "automatic");
+                    }
+                    Ok(Progress {
+                        context: self.session.context().clone(),
+                        answer,
+                        usage,
+                    })
                 },
-            )
-            .await?;
-        parse_choice(&answer.content, choices.len()).ok_or_else(|| {
-            Error::Args(format!(
-                "模型没有按格式回答（要 1-{}）：{:?}",
-                choices.len(),
-                answer.content
-            ))
+            );
+            tokio::pin!(run);
+            match upstream {
+                Some(parent) => tokio::select! {
+                    biased;
+                    _=parent.cancelled()=>{cancel.cancel();run.await}
+                    out=&mut run=>out
+                },
+                None => run.await,
+            }
+        };
+        if result
+            .as_ref()
+            .is_ok_and(|out| out.status == crate::event::TurnStatus::Cancelled)
+            && self.session.context().needs_reply()
+        {
+            self.push_message(Message::assistant(CANCEL_TEXT));
+        }
+        self.drain_ops();
+        self.flush_state();
+        result.map(|mut out| {
+            out.context = self.session.context().clone();
+            out
         })
     }
 
-    /// `llm` / `json` / `choose` 共用的那一次往返（**请求体的唯一入口**在 `LlmClient` 里）。
-    async fn complete_messages(
-        &self,
-        messages: &[Message],
-        tools: &[Value],
-        options: LlmOptions,
-    ) -> Result<Completion> {
-        // 无状态调用没人替它跑工具 → 尾部悬空 `tool_calls` 直接报错，别等 400
-        validate_batch(messages, false).map_err(Error::Args)?;
-        if self.inner.is_cancelled() {
-            return Err(Error::Cancelled);
+    /// 附件失效、文档超额或上下文溢出时，尝试修复当前会话。只有实际改变了输入才重试。
+    fn compact_context(
+        &mut self,
+        mode: Option<context::CompactMode>,
+    ) -> (context::CompactStats, Vec<context::CompactEvent>) {
+        self.session.compact(
+            &self.config,
+            mode.is_none() && self.follow_up.active(),
+            mode,
+        )
+    }
+
+    fn recover(&mut self, error: &LlmError) -> bool {
+        if error.is_stale_file_error() && self.downgrade_file_blocks() {
+            crate::notice::warn(format!(
+                "file_id 已失效，已把历史里的图片降级为占位文本并重试：{error}"
+            ));
+        } else if error.is_file_limit_error() && self.enforce_document_budget(true) {
+            crate::notice::warn(format!(
+                "请求里的文档块超过每请求上限，已降级最老的几个并重试：{error}"
+            ));
+        } else if error.is_context_overflow()
+            && self.config.compaction.as_ref().is_some_and(|c| c.auto)
+        {
+            let (stats, events) = self.compact_context(Some(context::CompactMode::Auto));
+            send_compacted(&self.bus, &events, "overflow");
+            if stats.tools == 0 && stats.turns == 0 {
+                crate::notice::warn(
+                    "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
+                );
+                return false;
+            }
+            crate::notice::warn(format!(
+                "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
+                stats.tools, stats.turns
+            ));
+        } else {
+            return false;
         }
-        let stop = self.inner.halt.clone();
-        let model = self.inner.model_of(options.model.as_deref());
-        let effort = options.reasoning_effort.or_else(|| {
-            self.inner
+        true
+    }
+
+    /// 每次成功请求仅提交一次。用量必须先于压缩入账，压缩后的旧水位才会在恢复时失效。
+    fn commit_reply(&mut self, result: &LlmResult, draft: Draft, effort: Option<String>) {
+        self.session.account(&result.usage);
+        self.record_usage(&result.usage);
+        self.bus.emit(Topic::UsageUpdated, || {
+            let current = result.usage.total_tokens;
+            let total = match (self.session.reported_total(), current) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (previous, new) => previous.or(new),
+            };
+            json!({"usage":result.usage,"calls":self.session.calls,"reported_total_tokens":total})
+        });
+        // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
+        // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
+        // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
+        let (_stats, events) = self.compact_context(None);
+        send_compacted(&self.bus, &events, "automatic");
+        let message = Message {
+            role: "assistant".into(),
+            content: result.content.clone().map(Content::Text),
+            tool_calls: (!result.tool_calls.is_empty()).then(|| result.tool_calls.clone()),
+            reasoning_content: result.reasoning_content.clone(),
+            thought_ms: draft.thought_ms,
+            // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
+            model: Some(self.llm.model.clone()),
+            effort,
+            // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
+            usage: Some(result.usage.clone()),
+            ..Default::default()
+        };
+        self.publish(message, draft.id.map(|id| (id, draft.attempt)));
+    }
+
+    /// 执行模型发出的一批工具调用。
+    ///
+    /// `parallel` = 同一批是否并发：
+    ///   - `true`：它们同时开跑，谁先跑完谁先出结果（工具共享可变状态时**不能**用）；
+    ///   - `false`：按模型返回顺序一个个来（`buffer_unordered(1)` = 严格串行）。
+    ///
+    /// 两条路的**事件形状一致**：先把整批 `tool/requested` 发出去（并发时事件只能先统一发；串行
+    /// 也保持同序，嵌入方不用分情况处理），再按「谁先跑完谁先发」推 `tool/completed`——被取消的
+    /// 那条推 `CANCEL_TEXT`。
+    ///
+    /// 返回与 `calls` **等长同序**的文本（`None` = 该调用被取消）——回填消息时
+    /// 才能保证历史扁平序列与串行一致（compaction 的 step 批次 / `keep_last_steps` 都看它），
+    /// 由调用方统一补 `CANCEL_TEXT`。
+    ///
+    /// 工具输出的文本**原样**交出去（不在这里截断）：要少显示是展示层（TUI / CLI）的事，
+    /// 要少回传给模型是工具自己配容量上限（`shell` / `read`）的事。
+    ///
+    /// 参数非法 JSON **不执行工具**、只把原文回给模型；单个工具失败文本化后照常返回，
+    /// 不拖累同批其他工具。
+    #[cfg(test)]
+    async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Option<ToolOutput>> {
+        self.dispatch_calls(calls, parallel, "model").await
+    }
+
+    async fn dispatch_calls(
+        &self,
+        calls: &[ToolCall],
+        parallel: bool,
+        origin: &str,
+    ) -> Vec<Option<ToolOutput>> {
+        // 出口与取消信号先 clone 出来：都是 `Arc`，能进 future（旧版按次传 `&mut dyn FnMut`
+        // 进不去，所以事件只能在「完成的当下」由外面推）。
+        let bus = self.bus.clone();
+        let cancel = self.cancel.clone();
+        let mut denied = Vec::with_capacity(calls.len());
+        let mut effective = Vec::with_capacity(calls.len());
+        for call in calls {
+            let result = bus.dispatch(
+                Topic::ToolRequested,
+                json!({
+                    "origin":origin, "call_id":call.id,
+                    "name":call.function.name, "arguments":call.function.arguments
+                }),
+                true,
+            );
+            let (name, arguments, denial) = match result {
+                Ok(mut e) => match (e.data["name"].take(), e.data["arguments"].take()) {
+                    (Value::String(name), Value::String(args)) => (name, args, None),
+                    _ => unreachable!("tool/requested fields are normalized by dispatch"),
+                },
+                Err(reason) => (
+                    call.function.name.clone(),
+                    call.function.arguments.clone(),
+                    Some(reason),
+                ),
+            };
+            denied.push(denial);
+            effective.push((name, arguments));
+        }
+        // 事件在下面这个循环里「完成的当下」推（顺序 = 真实完成顺序）。
+        //
+        // ⚠ future 必须在 `for` 里造（而不是 `map(|(i, call)| async move {…})`）：
+        // 闭包参数的生命周期会变成 HRTB，撞上 rustc 的已知限制（#100013，报在调用方
+        // `tokio::spawn` 上一头雾水）。`for` 循环里的绑定没有这层问题。
+        let registry = &self.registry;
+        // 一批共享配置快照和工具表，只给各次调用单独填名字和 call_id。
+        let base = self.tool_ctx();
+        let mut futures = Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            // 每个 future 各拿一份（`Cancel` 内部是 `Arc`，克隆即共享）
+            let cancel = cancel.clone();
+            let bus = bus.clone();
+            let denial = denied[index].clone();
+            let ctx = base.clone();
+            let (name, arguments) = effective[index].clone();
+            let call_id = call.id.clone();
+            futures.push(async move {
+                let mut executed = false;
+                let outcome = if let Some(reason) = denial {
+                    // 否决仍需回填配对的工具结果。
+                    Some(
+                        ToolOutput::text(format!("[策略拒绝] {reason}"))
+                            .with_status(Status::Failed),
+                    )
+                } else if cancel.is_cancelled() {
+                    None // 还没轮到就取消了
+                } else {
+                    match serde_json::from_str::<Value>(&arguments) {
+                        // 比 serde 的英文报错有用：把原文回给模型（上限 500 字）
+                        Err(_) => Some(ToolOutput::failure(format!(
+                            "[参数解析失败] 模型返回了非法 JSON: {}",
+                            arguments.chars().take(500).collect::<String>()
+                        ))),
+                        Ok(args) if !args.is_object() => Some(ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")),
+                        Ok(mut args) => {
+                            registry.inject_defaults(&name, &mut args);
+                            executed = registry.get(&name).is_some();
+                            if executed {
+                                bus.emit(Topic::ToolStarted, || {
+                                    let mut public = args.clone();
+                                    if let Some(obj) = public.as_object_mut() {
+                                        obj.retain(|k, _| !k.starts_with('_'));
+                                    }
+                                    json!({"origin":origin,"name":name,"call_id":call_id,"arguments":public})
+                                });
+                            }
+                            let ctx = ctx.named(&name).with_call_id(&call_id);
+                            let out = match registry.dispatch_prepared(&name, args, ctx).await {
+                                Ok(out) => out,
+                                Err(e) => ToolOutput::failure(format!("[工具错误] {e}")),
+                            };
+
+                            // shell 被杀 → 工具自己把状态标成 `Cancelled`（不再比哨兵文本）
+                            (out.status != Status::Cancelled).then_some(out)
+                        }
+                    }
+                };
+                (index, outcome, executed)
+            });
+        }
+        // 并发度 = 整批（并发）或 1（串行）；`buffer_unordered` 只决定「同时 poll 几个」，
+        // 所以串行时后面的 future 根本不会被 poll —— 与手写一个个 await 等价。
+        let limit = if parallel { calls.len().max(1) } else { 1 };
+        let mut stream = stream::iter(futures).buffer_unordered(limit);
+
+        let mut outcomes: Vec<Option<ToolOutput>> = vec![None; calls.len()];
+        while let Some((index, mut outcome, executed)) = stream.next().await {
+            // 文本**原样**推给嵌入方（不在这里截断）：要少显示是展示层的事（TUI 按行截、
+            // CLI 只取首行），要少回传给模型是工具自己配容量上限的事。
+            let mut cancelled = ToolOutput::text(CANCEL_TEXT).cancelled();
+            let finished = outcome.as_mut().unwrap_or(&mut cancelled);
+            let status = if denied[index].is_some() {
+                "denied"
+            } else {
+                finished.status.label()
+            };
+            let writable = executed && finished.status != Status::Cancelled;
+            if bus.interested(Topic::ToolCompleted) {
+                let data = json!({
+                    "call_id": calls[index].id, "origin": origin, "name": effective[index].0,
+                    "status": status, "text": finished.body.content,
+                });
+                if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
+                    && writable
+                    && let Value::String(text) = result.data["text"].take()
+                {
+                    finished.body.content = text;
+                }
+            }
+            outcomes[index] = outcome;
+        }
+        outcomes
+    }
+
+    fn downgrade_file_blocks(&mut self) -> bool {
+        let (changed, stale_ids) = self.session.context_mut().downgrade_file_blocks();
+        if changed {
+            self.bus
+                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
+            for id in &stale_ids {
+                self.attachments.invalidate(id);
+            }
+        }
+        changed
+    }
+
+    fn enforce_document_budget(&mut self, all_parts: bool) -> bool {
+        let docs = self.attachments.documents();
+        let changed = self.session.context_mut().limit_files(&docs, all_parts);
+        if changed > 0 {
+            self.bus
+                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
+            crate::notice::warn(format!(
+                "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
+            ));
+        }
+        changed > 0
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        if !self.session.is_durable() {
+            self.promote()?;
+        }
+        self.flush_state();
+        self.session
+            .save(self.effective_cwd().display().to_string())?;
+        self.bus.emit(Topic::Saved, || json!({}));
+        Ok(())
+    }
+
+    fn promote(&mut self) -> Result<(), String> {
+        let from = self.session.path.clone();
+        let target = self.config.storage.sessions().join(path_name_hint(&from));
+        self.session.promote(target)?;
+        crate::inbox::unroute(&from, &self.inbox, Some(&self.session.path));
+        self.bus.set_ctx(self.ctx());
+        Ok(())
+    }
+
+    /// 记一条 `session/model`（模型 + 思考深度的**当前值**）。
+    fn log_llm_change(&mut self) {
+        self.session.record(EntryData::Model {
+            model: self.config.model.clone(),
+            effort: self
                 .config
                 .normalized_reasoning_effort()
-                .map(str::to_string)
+                .map(str::to_string),
         });
-        check_effort(effort.as_deref())?;
-        let mut ro = RequestOptions::default()
-            .model(&model)
-            .with_stream(Some(false));
-        if options.response_format == ResponseFormat::JsonObject {
-            ro = ro.json();
+    }
+
+    /// 手动压缩（`/compact`）：不看水位，按 `mode` 压；轮次级一路压到不能再压。
+    /// **不含会话级**（整窗口归档是 `/clear` 的事）。
+    pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
+        let (stats, events) = self.compact_context(Some(mode));
+        send_compacted(&self.bus, &events, "manual");
+        stats
+    }
+
+    fn flush_state(&mut self) {
+        self.session
+            .flush_state(self.state.snapshot(self.registry.owners()));
+    }
+
+    /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
+    ///
+    /// 不返回 `&Pie`：跨 wasm 边界传不了引用，in-tree 里回合中也借不出去
+    /// （见 `docs/wasm-extension.md §3.3`）。cwd 取 `config.cwd`（SDK 设的工具目录），
+    /// 缺省才是进程 cwd。
+    pub fn ctx(&self) -> Ctx {
+        Ctx {
+            session: self.session.view(self.effective_cwd()),
+            ui: self.llm.ui.clone(),
+            pending_ops: self.pending_ops.clone(),
+            config: std::sync::Arc::new(self.config.clone()),
+            state: self.state.clone(),
+            cancel: Some(self.cancel.clone()),
+            call: Default::default(),
+            tools: None,
         }
-        if let Some(level) = &effort {
-            ro = ro.effort(level);
+    }
+
+    fn tool_ctx(&self) -> Ctx {
+        self.ctx()
+            .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
+                self.registry.clone(),
+            )))
+    }
+
+    /// 工具真正的**工作目录**：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
+    ///
+    /// 一个地方算，工具全读 `SessionView::cwd` —— 别再各自 `std::env::current_dir()`，
+    /// 否则“会话级 cwd”会一半生效一半不生效。
+    pub fn effective_cwd(&self) -> PathBuf {
+        self.config.effective_cwd()
+    }
+
+    pub fn clear(&mut self) -> std::io::Result<usize> {
+        let before = self.session.context().messages().len();
+        if self.session.clear(&self.config)? {
+            self.bus.emit(Topic::Cleared, || json!({"count":before}));
         }
-        let max_tokens = options
-            .max_tokens
-            .or(self.inner.max_tokens)
-            .or_else(|| self.inner.config.reserved_tokens.map(|n| n as i64));
-        if let Some(n) = max_tokens {
-            ro = ro.max_tokens(n);
-        }
-        let temperature = options.temperature.or(self.inner.temperature);
-        if let Some(t) = temperature {
-            ro = ro.temperature(t);
-        }
-        let client = Arc::clone(&self.inner.client);
-        let got = tokio::select! {
-            r = client.complete(messages, tools, ro, |_| {}) => r?,
-            _ = stop.cancelled() => Err(Error::Cancelled)?,
+        self.sync_system(SystemSync::Full);
+        Ok(self.session.context().windows.len())
+    }
+
+    /// `/stat` 的报告文本：
+    /// 上下文占用（API 上报）/ 水位 / 输入预算 / 各角色条数 / 压缩事件 / API 用量。
+    pub fn usage_report(&self) -> String {
+        let limit = self.config.context_budget();
+        // 显示**生效值**（被服务端上限夹过的那个）：与 `context_budget()` 同一口径
+        let reserved = match self.config.effective_reserved_tokens() {
+            Some(n) => config::thousands(n as i64),
+            None => "服务端默认".to_string(),
         };
-        let completion = Completion {
-            content: got.content.unwrap_or_default(),
-            reasoning: got.reasoning_content,
-            tool_calls: got.tool_calls,
-            usage: got.usage,
-        };
-        self.inner.record_usage(&completion.usage);
-        Ok(completion)
-    }
-}
-
-/// 把 `Prompt` 摊平成一段文字（`choose` 要把它塞进一个模板里）。
-fn prompt_text(prompt: Prompt) -> String {
-    prompt
-        .into_messages()
-        .iter()
-        .map(Message::content_text)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-// ---------------------------------------------------------------- 小工具
-
-/// 校验思考深度：认 CLI 那套档位（[`crate::config::THINKING_LEVELS`]），空串也算「关掉」。
-///
-/// 为什么在**调用时**校验而不是在 setter 里：setter 只能返回 `Self`（链式），
-/// 在这里报错既不破坏链式写法，又能把「可用档位」一起列出来。
-fn check_effort(level: Option<&str>) -> Result<()> {
-    let Some(raw) = level else { return Ok(()) };
-    let v = raw.trim();
-    if v.is_empty() || crate::config::THINKING_LEVELS.contains(&v) {
-        Ok(())
-    } else {
-        Err(Error::Args(format!(
-            "未知的思考深度 {raw:?}（可用：{}；空串 / `none` / `off` = 关掉）",
-            crate::config::THINKING_LEVELS.join(" / ")
-        )))
-    }
-}
-
-/// 从模型回答里抠出 JSON：容忍 ``` 围栏、前后废话。
-pub(crate) fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T> {
-    let trimmed = text.trim();
-    let body = strip_code_fence(trimmed).unwrap_or(trimmed);
-    let body = slice_json(body).unwrap_or(body);
-    Ok(serde_json::from_str::<T>(body)?)
-}
-
-fn strip_code_fence(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("```")?;
-    // 跳过语言标注那一行
-    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest);
-    Some(rest.trim_end().trim_end_matches("```").trim())
-}
-
-/// 从第一处 `{` / `[` 到最后一处配对的 `}` / `]`。
-fn slice_json(text: &str) -> Option<&str> {
-    let start = text.find(['{', '['])?;
-    let end = text.rfind(['}', ']'])?;
-    (end > start).then(|| &text[start..=end])
-}
-
-/// 从回答里认出一个 1..=len 的下标（模型常带 "2)" / "选项 2" / "答案是 2"）。
-fn parse_choice(text: &str, len: usize) -> Option<usize> {
-    let mut run = String::new();
-    let mut runs: Vec<String> = Vec::new();
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            run.push(c);
-            continue;
+        // 各角色**条数**（不是 token：不做估算，token 只有服务端上报那一个来源）
+        let mut roles: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for m in self.session.context().messages() {
+            *roles.entry(m.role.clone()).or_default() += 1;
         }
-        if !run.is_empty() {
-            runs.push(std::mem::take(&mut run));
-        }
-    }
-    if !run.is_empty() {
-        runs.push(run);
-    }
-    runs.iter()
-        .filter_map(|r| r.parse::<usize>().ok())
-        .find(|n| (1..=len).contains(n))
-        .map(|n| n - 1)
-}
+        let roles_txt = roles
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
 
-/// **消息列表的合法性**（与 OpenAI 兼容端的校验同口径，2026-11-29 实测）：
-///
-/// 1. 非空；
-/// 2. 每条 `tool` 必须回应"当前那组未完成的 `tool_calls`"里的某个 `id`；
-/// 3. 同一个 `id` 只能回应一次；整组回应完，才能出现别的消息（顺序不限）；
-/// 4. 结尾仍打开着（还有没被回应的 `tool_calls`）→ 看 `pending_ok`：
-///    agent loop 会先把它们跑完（`Chat` → `true`），无状态调用没人替它跑（→ `false`）。
-///
-/// 其它（`system` 的位置/数量、连续 `user`、`assistant` 开头或结尾）服务端都收，这里不拦。
-fn validate_batch(messages: &[Message], pending_ok: bool) -> std::result::Result<(), String> {
-    if messages.is_empty() {
-        return Err("消息列表不能为空".to_string());
-    }
-    let mut pending: Vec<String> = Vec::new();
-    let mut at = 0usize;
-    for (i, m) in messages.iter().enumerate() {
-        at = i;
-        match m.role.as_str() {
-            "tool" => {
-                let id = m.tool_call_id.as_deref().unwrap_or_default();
-                if pending.is_empty() {
-                    return Err(format!(
-                        "第 {} 条是 tool 消息（{id}），但前面没有未回应的 tool_calls",
-                        i + 1
-                    ));
-                }
-                let Some(pos) = pending.iter().position(|p| p == id) else {
-                    return Err(format!(
-                        "第 {} 条 tool 消息的 tool_call_id={id} 不是这一组 tool_calls 里的（缺的是 {:?}）",
-                        i + 1,
-                        pending
-                    ));
+        let mut parts: Vec<String> = Vec::new();
+        let journal = self.session.path.join(crate::entry::FILE);
+        if journal.is_file() {
+            parts.push(format!("会话文件：{}", report_path(&journal)));
+        }
+        // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
+        // 要全路径就看这里。
+        parts.push(format!("工作目录：{}", report_path(&self.effective_cwd())));
+        match (
+            self.session.context_tokens(),
+            self.session.usage.prompt_tokens,
+        ) {
+            (Some(reported), _) => {
+                let pct = if limit > 0 {
+                    reported as f64 * 100.0 / limit as f64
+                } else {
+                    0.0
                 };
-                pending.remove(pos);
+                parts.push(format!(
+                    "当前上下文占用（API 上报）：{} / {} tokens ({pct:.1}%)",
+                    config::thousands(reported),
+                    config::thousands(limit as i64)
+                ));
             }
-            _ => {
-                if !pending.is_empty() {
-                    return Err(format!(
-                        "第 {} 条是 {} 消息，但上一组 tool_calls 还没回应完（缺 {:?}）",
-                        i + 1,
-                        m.role,
-                        pending
-                    ));
-                }
-                if m.role == "assistant" {
-                    pending = m
-                        .tool_calls
-                        .as_ref()
-                        .map(|c| c.iter().map(|c| c.id.clone()).collect())
+            (None, Some(stale)) => parts.push(format!(
+                "当前上下文占用：压缩/切窗口后待下一次 API 上报（上次上报的 {} tokens 已过时）",
+                config::thousands(stale)
+            )),
+            (None, None) => {
+                parts.push("当前上下文占用：尚无 API 上报（本次会话还没发过请求）".to_string())
+            }
+        }
+        parts.push(format!(
+            "软阈值 {} ({:.0}%)",
+            config::thousands(self.config.soft_limit() as i64),
+            self.config.soft_ratio() * 100.0
+        ));
+        parts.push(format!(
+            "输入预算 {} = 上下文窗口 {} − 输出预留 {reserved}",
+            config::thousands(limit as i64),
+            config::thousands(self.config.effective_context_window() as i64)
+        ));
+        parts.push(format!("各角色条数：{roles_txt}"));
+
+        let mut counts = [0i64; 3];
+        let mut evicted: i64 = 0;
+        let mut folded: i64 = 0;
+        for e in &self.session.context().compactions {
+            match e.level() {
+                1 => counts[0] += 1,
+                2 => counts[1] += 1,
+                3 => counts[2] += 1,
+                _ => {}
+            }
+            if let Ok(meta) = std::fs::metadata(e.raw_path()) {
+                evicted += meta.len() as i64;
+            }
+            // 轮次 / 会话级才折叠消息（工具级只换正文）。老会话没记 → 不计入，也不编一个 0
+            folded += e.folded().unwrap_or(0) as i64;
+        }
+        parts.push(format!(
+            "上下文压缩：{} / {} / {} (工具级 / 轮次级 / 会话级)",
+            counts[0], counts[1], counts[2]
+        ));
+        parts.push(format!(
+            "本会话已压缩 {} 次 (当前为压缩视图)，折叠原文 {} 条，落盘原文 {} 字节 (可经指针恢复)",
+            self.session.context().compactions.len(),
+            config::thousands(folded),
+            config::thousands(evicted)
+        ));
+        parts.push(format!(
+            "API 用量：\n{}",
+            serde_json::to_string_pretty(&self.session.usage.snapshot(self.session.calls))
+                .unwrap_or_default()
+        ));
+        parts.join("\n")
+    }
+
+    fn with_durability(
+        path: PathBuf,
+        config: &Config,
+        llm: LlmClient,
+        registry: Registry,
+        durable: bool,
+    ) -> Self {
+        // 取消信号与动作入口共享同一个 `Cancel`（立即档的 `cancel()` 与 TUI 的 Esc 一个语义）
+        let cancel = Cancel::new();
+        // 会话状态与动作入口共享同一个 `Arc`（`set_extension_state` 是立即档，要能当场写）
+        let bus = EventBus::new();
+        let mut llm = llm;
+        llm.ui = crate::ui::Ui::new(&bus);
+        let state = std::sync::Arc::new(State::default());
+        state.get_or_init(|| tools::task::Tasks {
+            bus: bus.weak(),
+            ..Default::default()
+        });
+        let mut system = crate::config::SystemPrompt::build(config);
+        system.set(
+            crate::prompt::CAPABILITIES,
+            registry.capabilities(&config.effective_cwd(), &state),
+        );
+        let mut agent = Self {
+            session: Session::new(path, config, system, durable),
+            defaults: Default::default(),
+            totals: Default::default(),
+            upstream: None,
+            config: config.clone(),
+            llm,
+            registry,
+            state,
+            pending_ops: Default::default(),
+            follow_up: FollowUp::new(bus.clone()),
+            inbox: {
+                let mut inbox = crate::inbox::Inbox::default();
+                inbox.bus = bus.weak();
+                inbox
+            },
+            attachments: Attachments::default(),
+            model_infos: None,
+            model_info_resolved: false,
+            bus,
+            resumed: false,
+            cancel,
+        };
+        agent.attach_routes();
+        #[cfg(feature = "wasm")]
+        if !agent.state.extension_notes().is_empty() && agent.refresh_capabilities() {
+            agent.session.commit_system();
+        }
+        agent
+    }
+
+    /// 初始化事件上下文、收件箱和扩展订阅。
+    fn attach_routes(&mut self) {
+        self.bus.set_ctx(self.ctx());
+        crate::inbox::route(&self.session.path, self.inbox.clone());
+        self.attach_wasm_extensions();
+    }
+
+    /// 每个会话一份扩展实例，订阅随会话释放。
+    fn attach_wasm_extensions(&self) {
+        #[cfg(feature = "wasm")]
+        {
+            // 目录是**混装**的（工具 / 扩展 / 干脆不是 artifact）：只看导出了 `events` 的
+            // 那几个 —— 导出 `run` 的是工具，归 `main` 装进注册表（`crate::extensions`）。
+            // 分层：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，**同名只看前者**。
+            let mut files: Vec<std::path::PathBuf> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for dir in self.config.storage.extension_dirs() {
+                for a in crate::extensions::scan(&dir)
+                    .into_iter()
+                    .filter(|a| a.events)
+                {
+                    let name = a
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    if seen.insert(name) {
+                        files.push(a.path);
+                    }
                 }
+            }
+            if files.is_empty() {
+                return;
+            }
+            let bus = &self.bus;
+            let base = self.tool_ctx();
+            let _ = self.state.get_or_init(|| {
+                let mut instances = Vec::new();
+                let mut subs = Vec::new();
+                for file in &files {
+                    let owner = file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("extension");
+                    let loaded =
+                        match crate::wasm::LoadedExtension::load(file, base.clone().named(owner)) {
+                            Ok(loaded) => std::sync::Arc::new(loaded),
+                            Err(e) => {
+                                // 坏了就跳过**这一个**扩展（不拖累会话）
+                                crate::notice::warn(format!("[wasm] 扩展被跳过：{e}"));
+                                continue;
+                            }
+                        };
+                    // **观察 + 改写 + 否决**：名单由 guest 自报（`subscribe()`）—— 只挂它报过的，
+
+                    for kind in loaded.subscribe() {
+                        let for_ev = std::sync::Arc::clone(&loaded);
+                        if Topic::valid(&kind) {
+                            subs.push(
+                                bus.on(&kind, move |event, ctx| {
+                                    let mut data = event.to_value();
+                                    if let Some(reason) =
+                                        for_ev.on_event(event.name(), &mut data, ctx)
+                                    {
+                                        return Err(reason);
+                                    }
+                                    event.apply(data)
+                                })
+                                .expect("已校验事件名"),
+                            );
+                        }
+                    }
+                    instances.push(loaded);
+                }
+                crate::wasm::WasmExtensions { instances, subs }
+            });
+        }
+    }
+
+    /// 宣告"这个**会话**正在跑"：写一条 `session/state (runtime)`（pid / started），并**持有**
+    /// `<会话目录>/.running` 的独占锁。
+    ///
+    /// 返回的 `File` 必须活到进程结束（drop 即释放锁）。那个锁是"还有进程活着"的
+    /// **唯一可靠证据**：内核保证进程以任何方式退出（含 `SIGKILL`）都会释放它，
+    /// 所以 `task` 用它判活（pid 会被系统复用，不可信）。
+    ///
+    /// 顺带它也是一把**会话锁**：拿不到锁说明另一个进程正在跑同一个会话 —— 那时
+    /// **不写** runtime entry（两条互相矛盾的 pid 记录比没有更糟），只留一条告警。
+    pub fn announce_running(&mut self) -> Option<std::fs::File> {
+        self.register(false)
+    }
+
+    /// **进程内子会话**的宣告（`Pie::fork` / `Batch` / `Pie::attach` 出来的那些）：
+    /// 与 [`Self::announce_running`] 同一条记录，但多一个 `"inline": true` 标记。
+    ///
+    /// 为什么要那个标记：这些子会话的 `pid` 是**宿主进程**的 pid —— `/cancel` 若照旧
+    /// `killpg(pid)` 会把整个宿主打死。`signal()` 认到 `inline` 就拒绝，并指路“去停它的父”。
+    ///
+    /// 租约存在 `self.session.lease` 里：`Session` 活着 = 这个子 agent 活着（drop 即释放）。
+    pub fn announce_inline(&mut self) -> bool {
+        let lease = self.register(true);
+        let ok = lease.is_some();
+        if let Some(file) = lease {
+            self.session.lease = Some(file);
+        }
+        ok
+    }
+
+    fn register(&mut self, inline: bool) -> Option<std::fs::File> {
+        // publish_runtime 会 save。Windows 必须在打开 .running 前完成目录移动。
+        #[cfg(windows)]
+        if !self.session.is_durable() {
+            self.promote()
+                .inspect_err(|e| crate::notice::warn(e.clone()))
+                .ok()?;
+        }
+        let result = Session::acquire_lease(&self.session.path)
+            .and_then(|file| self.publish_runtime(file, inline));
+        let lease = result
+            .inspect_err(|e| crate::notice::warn(e.clone()))
+            .ok()?;
+        self.bus
+            .session_opened(if self.resumed { "resume" } else { "new" });
+        Some(lease)
+    }
+
+    pub fn announce_child(&mut self, lease: std::fs::File) -> Result<(), String> {
+        self.session.lease = Some(self.publish_runtime(lease, true)?);
+        Ok(())
+    }
+
+    fn publish_runtime(
+        &mut self,
+        file: std::fs::File,
+        inline: bool,
+    ) -> Result<std::fs::File, String> {
+        // 持有租约后先确认本会话的写入游标仍有效。
+        self.save()?;
+        let mut data = serde_json::json!({
+            "pid": std::process::id(),
+            "started": crate::config::now().as_millis() as u64,
+        });
+        // **进程内子会话**：标上 `inline`（pid 是宿主的，`/cancel` 不许照它 killpg），
+        // 并把 `parent` 补成**逻辑全名**（`chat-1/a1`）—— 树是按它拼 `full` 的。
+        // 路径形状必须是 `<父>/children/<名字>`；不在 `children/` 下的（用户自己 attach 的
+        // 目录）就不猜父，让树把它挂在根上。
+        if inline && let Some(obj) = data.as_object_mut() {
+            obj.insert("inline".to_string(), serde_json::Value::Bool(true));
+            if !obj.contains_key("parent")
+                && let Some(parent_dir) = self
+                    .session
+                    .path
+                    .parent()
+                    .filter(|p| p.file_name().is_some_and(|n| n == "children"))
+                    .and_then(|p| p.parent())
+            {
+                let sessions = &self.config.storage.sessions();
+                obj.insert(
+                    "parent".to_string(),
+                    serde_json::Value::String(crate::tools::task::logical_id(sessions, parent_dir)),
+                );
+            }
+        }
+        // `task spawn` 通过环境变量把"谁派的、用什么工具、什么模式"传下来 —— 让**子进程自己**
+        // 把这些写进账本（父不写子目录，单一真相）。
+        for (key, env) in [
+            ("prompt", "PIE_TASK_PROMPT"),
+            ("tools", "PIE_TASK_TOOLS"),
+            ("mode", "PIE_TASK_MODE"),
+            // 谁派的（逻辑全名）：层级 ID 靠它重建
+            ("parent", "PIE_TASK_PARENT"),
+            // 角色类型：`/send` 给已结束的 agent 递话时会把它重新启动，
+            // 重启必须恢复**同一个角色**（tools / 配置覆盖都在定义里）
+            ("agent", "PIE_TASK_AGENT"),
+        ] {
+            if let Ok(v) = std::env::var(env)
+                && !v.is_empty()
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert(key.to_string(), serde_json::Value::String(v));
+            }
+        }
+        let snapshot = data.to_string();
+        self.session.record(EntryData::State {
+            owner: "runtime".into(),
+            data,
+        });
+        self.save()?;
+        // 顺手留一份**当前快照**（[`crate::tree::RUNTIME_MARKER`]）：扫子会话的人（TUI 每秒 /
+        // `/task` 面板 / 补全）读它就能拿到最新一条，不必把整个 `session.jsonl` 读一遍。
+        // 它只是缓存 —— 真相仍是日志里那条 `session/state (runtime)`，写失败不影响上面那个；
+        // 所以走 `write_swap`（只原子、不 fsync）：SDK 批量 fork 几千个子会话时
+        // `write_atomic` 那笔 `sync_all` 要好几秒。
+        if let Err(e) = crate::storage::write_swap(
+            &self.session.path.join(crate::tree::RUNTIME_MARKER),
+            snapshot.as_bytes(),
+        ) {
+            crate::notice::warn(format!("runtime 快照落盘失败: {e}"));
+        }
+        Ok(file)
+    }
+
+    /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
+    ///
+    /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
+    /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
+    ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
+    fn drain_inbox(&mut self) {
+        for m in self.inbox.messages() {
+            self.push_message(m);
+        }
+        for m in self.inbox.read_file(&self.session.path) {
+            self.push_message(m);
+        }
+    }
+
+    /// **常驻模式**用：等下一批投递（内存队列 + `inbox.jsonl`），最多等 `timeout`。
+    ///
+    /// 返回拼好的文本（多条用空行连）；超时 / 取消 → `None`。**不**推进历史
+    /// （调用方把它当成新一轮的输入交给 `turn`）。
+    pub async fn next_inbox(&mut self, timeout: std::time::Duration) -> Option<String> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let mut msgs: Vec<_> = self.inbox.messages().collect();
+            msgs.extend(self.inbox.read_file(&self.session.path));
+            if !msgs.is_empty() {
+                return Some(
+                    msgs.iter()
+                        .map(|m| m.content_text())
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                );
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if self.cancel.is_cancelled() || left.is_zero() {
+                return None;
+            }
+            tokio::time::sleep(left.min(std::time::Duration::from_millis(50))).await;
+        }
+    }
+
+    /// 拿一份收件箱句柄（`Arc` 的克隆）：**投递方**用它，不需要 `&mut Pie`。
+    pub fn inbox_handle(&self) -> crate::inbox::Inbox {
+        self.inbox.clone()
+    }
+
+    // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。
+    pub(crate) fn drain_ops(&mut self) {
+        let pending = std::mem::take(&mut *self.pending_ops.lock_ok());
+        for op in pending {
+            if let Err(e) = self.apply_op(op) {
+                crate::notice::warn(format!("[扩展] {e}"));
             }
         }
     }
-    if !pending.is_empty() && !pending_ok {
-        return Err(format!(
-            "第 {} 条之后还有 {} 个 tool_calls 没被回应（无状态调用不会替你执行它们）：{:?}",
-            at + 1,
-            pending.len(),
-            pending
-        ));
+
+    /// 和 RPC 共用的会话修改。由调用者保证当前持有可写会话。
+    pub fn apply_op(&mut self, op: Op) -> Result<(), String> {
+        op.validate()?;
+        match op {
+            Op::SetModel { model } => self.model(&model),
+            Op::SetThinking { thinking } => {
+                if thinking != "none" && !self.reasoning_efforts().contains(&thinking) {
+                    return Err("不支持该思考档位".into());
+                }
+                self.reasoning_effort(&thinking);
+            }
+            Op::Compact { mode } => {
+                self.compact(mode);
+            }
+            Op::Clear => self.clear().map(|_| ()).map_err(|e| e.to_string())?,
+            Op::Inject {
+                source,
+                text,
+                display,
+            } => self.inject(&source, &text, display),
+            Op::Send { target, input } => {
+                let me = config::name_of(&self.session.path);
+                crate::inbox::send(
+                    &self.session.path,
+                    &target,
+                    &me,
+                    &[Message::user(input)],
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            _ => return Err("立即操作请通过 Ctx::submit 提交".into()),
+        }
+        Ok(())
     }
-    Ok(())
+}
+impl Pie {
+    async fn prepare(&mut self, input: TurnInput) -> Result<bool, LlmError> {
+        self.resolve_model_info().await;
+        self.sync_system(SystemSync::Runtime);
+        self.sanitize_history();
+        match input {
+            TurnInput::User(text, files) => {
+                self.accept_user(&text, files, None, None).await?;
+            }
+            TurnInput::Queued(item) => {
+                self.accept_user(
+                    &item.text,
+                    item.files,
+                    Some(item.id),
+                    Some(FollowUpMode::Queue),
+                )
+                .await?;
+            }
+            TurnInput::Messages(msgs) => {
+                if let Some(m) = msgs
+                    .iter()
+                    .find(|m| !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool"))
+                {
+                    return Err(LlmError::Protocol(format!("不支持的消息角色 {}", m.role)));
+                }
+                self.push_messages(msgs);
+            }
+            TurnInput::Retry => {
+                if !self
+                    .session
+                    .context()
+                    .messages()
+                    .iter()
+                    .any(|m| m.role == "user")
+                {
+                    crate::notice::debug("重试：历史里没有用户输入，什么也没做");
+                    return Ok(false);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    async fn request(
+        &mut self,
+        context: Arc<Context>,
+        step: Request<'_>,
+    ) -> Result<Option<LlmResult>, LlmError> {
+        let tools = self.registry.tool_specs();
+        let RequestOptions::ChatCompletions {
+            reasoning_effort, ..
+        } = step.options;
+        let effort = match reasoning_effort {
+            Some(level) => config::normalize_reasoning_effort(level),
+            None => self.config.normalized_reasoning_effort(),
+        }
+        .map(str::to_owned);
+        let result = step.run(&context, &self.llm, &tools).await;
+        drop(context);
+        let result = match result {
+            // 整份替换时，修复会话历史不会改变请求。其他情况修复后最多再请求一次。
+            Err(e) if !step.input.replace_history && self.recover(&e) => {
+                step.run(self.session.context(), &self.llm, &tools).await
+            }
+            other => other,
+        };
+        let Some((reply, draft)) = result.inspect_err(|e| self.push_error_turn(e))? else {
+            return Ok(None);
+        };
+        self.commit_reply(&reply, draft, effort);
+        Ok(Some(reply))
+    }
+
+    async fn run_tools(
+        &mut self,
+        tool_calls: &[ToolCall],
+        use_parallel: bool,
+        origin: &str,
+    ) -> bool {
+        let outcomes = self.dispatch_calls(tool_calls, use_parallel, origin).await;
+        // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
+        // compaction 的 step 批次 / keep_last_steps 认定不受影响）
+        let mut interrupted = false;
+        // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
+        // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
+        let mut delivered: Vec<Delivered> = Vec::new();
+        for (call, outcome) in tool_calls.iter().zip(outcomes) {
+            let mut out = match outcome {
+                Some(out) => out,
+                // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
+                // API 会拒；结果事件已在 `tool_call` 里推过
+                None => {
+                    interrupted = true;
+                    ToolOutput::text(CANCEL_TEXT).cancelled()
+                }
+            };
+            let name = call.function.name.as_str();
+            // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
+            // （`file_id`）或内联 base64。
+            // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
+            // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
+            let (attachments, parts) = self.files().settle_output(call, &mut out).await;
+            delivered.extend(parts);
+            // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
+            // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
+            // 以前只有 wasm 工具会写这个键，而没有任何人取 → 「state 往返」其实从没生效过。
+            for value in crate::header::take(&mut out.headers, "state") {
+                self.state.set(name, value);
+            }
+            // 工具自带落盘（bash / exec 超限）→ 消息**进历史前**就带上原文指针（工具级），
+            // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
+            // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
+            // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
+            let mut msg = Message::tool_result(&call.id, name, out.to_text());
+            // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
+            msg.status = Some(out.status);
+            msg.attachments = attachments;
+            let spill = out.body.spill.clone();
+            if let Some(path) = &spill {
+                self.session
+                    .context_mut()
+                    .compactions
+                    .push(context::CompactEvent::tool(name, path));
+                msg.compaction = Some(Compaction::tool(path));
+            }
+            self.push_message(msg);
+        }
+        if !delivered.is_empty() {
+            // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
+            // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
+            self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
+            // 服务端每个请求最多 20 个文档块（重复引用同一 id 也算）→ 就地降级最老的，保持可发。
+            self.enforce_document_budget(false);
+        }
+        interrupted
+    }
 }
 
-/// 会话树的根：把末尾的 `/children/<key>` 一层层剥掉（父子同树判定用它）。
-///
-/// 实现只有一份：[`crate::tree::root`]（TUI 列树、`/task` 判层级用的是同一个）。
-pub(crate) fn tree_root(dir: &std::path::Path) -> &std::path::Path {
-    crate::tree::root(dir)
+/// 把压缩事件推给订阅者（TUI 的进度提示靠它）。
+fn send_compacted(bus: &EventBus, events: &[context::CompactEvent], trigger: &str) {
+    for e in events {
+        bus.emit(Topic::Compacted,||json!({"level":e.level(),"folded":e.folded(),"tokens_before":e.tokens_before(),"trigger":trigger}));
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pie() -> Pie {
-        let dir = std::env::temp_dir().join(format!("pie-sdk-{}", std::process::id()));
-        Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .expect("建 Pie")
-    }
-
-    /// 旧名字的**薄糖**（新 API 是 `attach(ws, Attach::{New,Latest})`）：
-    /// 一堆用例写的是 `.at(&ws)`，这里把它接回 `attach(ws, Attach::New)`。
-    trait AttachExt {
-        /// 新开一条（= 旧 `at`）。
-        fn at(self, ws: &Path) -> Result<Pie>;
-    }
-
-    impl AttachExt for Pie {
-        fn at(self, ws: &Path) -> Result<Pie> {
-            self.attach(ws, Attach::New)
-        }
-    }
-
-    /// `send` 到**不在本进程里活着**的会话：回退成写它的 `inbox.jsonl`
-    /// （返回 `0` = 已投递、没有内存 id）。
-    #[tokio::test]
-    async fn send_falls_back_to_inbox_file_for_other_processes() {
-        let dir = std::env::temp_dir().join(format!("pie-send-file-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let storage = crate::config::Storage::at(&dir);
-        let ws = dir.join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let p = Pie::from_config(Config {
-            storage: storage.clone(),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&ws)
-        .unwrap();
-
-        let target = dir.join("target-sess");
-        std::fs::create_dir_all(&target).unwrap();
-        let id = p.send(target.to_str().unwrap(), "补边界").await.unwrap();
-        assert_eq!(id, 0, "文件投递没有内存 id");
-
-        let raw = std::fs::read_to_string(target.join("inbox.jsonl")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
-        assert_eq!(v["text"], "补边界");
-        assert!(
-            v["from"].as_str().is_some_and(|s| !s.is_empty()),
-            "from 该是发送方的会话 id：{raw}"
-        );
-    }
-
-    /// `LlmOptions` 是**按次覆盖**：`None` 跟随 `Pie` 的默认，给了就盖过它。
-    #[tokio::test]
-    async fn llm_options_are_per_call() {
-        let (url, seen) = recording_endpoint();
-        let dir = std::env::temp_dir().join(format!("pie-llm-opts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        pie.llm("hi", LlmOptions::default()).await.expect("跑一次");
-        pie.llm(
-            "hi",
-            LlmOptions {
-                model: Some("m2".into()),
-                temperature: Some(0.9),
-                max_tokens: Some(7),
-                reasoning_effort: Some("none".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("跑一次");
-
-        let bodies = seen.lock_ok();
-        assert!(
-            bodies[0].contains("\"model\":\"deepseek-flash\""),
-            "{}",
-            bodies[0]
-        );
-        assert!(
-            bodies[0].contains("\"max_tokens\":128000"),
-            "默认发 reserved_tokens：{}",
-            bodies[0]
-        );
-        let second = &bodies[1];
-        assert!(second.contains("\"model\":\"m2\""), "{second}");
-        assert!(
-            second.contains("\"temperature\":0.89999"),
-            "f32 落成 f64：{second}"
-        );
-        assert!(second.contains("\"max_tokens\":7"), "{second}");
-        assert!(second.contains("disabled"), "none = 关思考：{second}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Pie` 的默认值（model / reasoning_effort / temperature / max_tokens）会被 `Pie::llm`
-    /// 继承；`LlmOptions` 里的同名项盖过它。
-    #[tokio::test]
-    async fn pie_level_defaults_are_inherited_by_llm() {
-        let (url, seen) = recording_endpoint();
-        let dir = std::env::temp_dir().join(format!("pie-llm-defaults-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = pie_at(&url, &dir);
-        let tuned = base
-            .clone()
-            .model("m-root")
-            .reasoning_effort("low")
-            .temperature(0.2)
-            .max_tokens(9);
-
-        tuned
-            .llm("hi", LlmOptions::default())
-            .await
-            .expect("跑一次");
-        let body = seen.lock_ok()[0].clone();
-        assert!(body.contains("\"model\":\"m-root\""), "{body}");
-        assert!(body.contains("\"reasoning_effort\":\"low\""), "{body}");
-        assert!(body.contains("\"temperature\":0.2"), "{body}");
-        assert!(body.contains("\"max_tokens\":9"), "{body}");
-
-        tuned
-            .llm(
-                "hi",
-                LlmOptions {
-                    model: Some("m-call".into()),
-                    temperature: Some(0.9),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("跑一次");
-        let body = seen.lock_ok()[1].clone();
-        assert!(body.contains("\"model\":\"m-call\""), "{body}");
-        assert!(
-            body.contains("\"temperature\":0.89999"),
-            "f32 落成 f64：{body}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 思考深度：**写错档位在调用时报错**（不静默发给服务端），合法的照发。
-    #[tokio::test]
-    async fn reasoning_effort_is_validated_at_call_time() {
-        let (url, _seen) = recording_endpoint();
-        let dir = std::env::temp_dir().join(format!("pie-effort-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        for ok in ["none", "off", "", "low", "high", "max"] {
-            pie.llm(
-                "hi",
-                LlmOptions {
-                    reasoning_effort: Some(ok.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{ok:?} 应当通过校验：{e}"));
-        }
-        match pie
-            .llm(
-                "hi",
-                LlmOptions {
-                    reasoning_effort: Some("hihg".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Err(Error::Args(msg)) => {
-                assert!(msg.contains("hihg"), "{msg}");
-                assert!(msg.contains("high"), "{msg}");
-            }
-            other => panic!("应当报未知档位，实际：{other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// `LlmOptions` 是普通结构体：`..Default::default()` 就是"其余跟随默认"。
-    #[test]
-    fn llm_options_default_is_plain_text() {
-        let opts = LlmOptions {
-            temperature: Some(0.3),
-            ..Default::default()
-        };
-        assert_eq!(opts.temperature, Some(0.3));
-        assert_eq!(opts.model, None);
-        assert_eq!(opts.max_tokens, None);
-        assert_eq!(opts.reasoning_effort, None);
-        assert_eq!(opts.response_format, ResponseFormat::Text);
-    }
-
-    /// 会话与 agent 都从 `Pie` 的配置派生（`Agent` 本身仍公开，只是 `Pie` 不再向外发它）。
-    #[test]
-    fn session_and_agent_come_from_pie() {
-        let pie = pie();
-
-        // 落盘会话：id 给什么都行，历史里先只有 system prompt
-        let agent = pie.build_session(
-            &pie.inner.config,
-            Some(&pie.inner.config.storage.session_dir("sdk-demo")),
-        );
-        assert!(
-            agent.session.path.ends_with("sdk-demo"),
-            "{:?}",
-            agent.session.path
-        );
-        assert_eq!(agent.session.context().messages().len(), 1);
-        assert_eq!(agent.session.context().messages()[0].role, "system");
-
-        // agent = 一条独立会话的 Pie：**惰性**（第一次 chat 才建会话）
-        let agent = pie.detached().max_steps(3);
-        assert_eq!(agent.steps(), 0);
-        assert!(agent.session_usage().is_none(), "还没开会话");
-        assert!(agent.session_id().is_none(), "默认不落盘，且还没开会话");
-        assert!(agent.history().is_empty());
-
-        // 项目本地版：`attach(ws, Attach::New)` → 会话落 `<ws>/.pie/sessions/chat-<戳>`
-        let ws = pie.inner.config.storage.sessions().join("run-1");
-        let agent = pie.detached().attach(&ws, Attach::New).expect("落盘");
-        let dir = agent.session_dir().expect("落过盘就有目录");
-        let id = crate::config::name_of(&dir);
-        assert!(id.starts_with("chat-"), "自动名：{id}");
-        assert_eq!(agent.session_id().as_deref(), Some(id.as_str()));
-    }
-
-    /// **暂存会话**（`Pie::new()` / `fork` 在父无落点时的子会话）先不报落点；
-    /// `save()` 就是“提升”：目录搬到 `<sessions>/<id>/`，`session_dir()` 从此有值。
-    #[test]
-    fn a_staging_session_promotes_into_sessions_on_save() {
-        let p = pie();
-        let child = p.fork(Inherit::None, Name::Auto).expect("派生一条暂存会话");
-        assert!(child.session_dir().is_none(), "没提升前不算有落点");
-        let id = child.session_id().expect("有会话就有 id");
-        assert!(id.starts_with("chat-"), "id 该是会话目录名：{id}");
-
-        child.save().expect("提升");
-        let dir = child.session_dir().expect("提升之后就有落点");
-        assert_eq!(
-            dir.file_name().map(|n| n.to_string_lossy().into_owned()),
-            Some(id.clone()),
-            "id 与目录名一致"
-        );
-        assert!(
-            !dir.components()
-                .any(|c| c.as_os_str() == crate::session::STAGING_DIR),
-            "提升之后不在 `.staging/` 下：{}",
-            dir.display()
-        );
-        assert!(dir.join(crate::entry::FILE).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // ---------------------------------------------------------------- `Pie::open(ws, Attach)`
-
-    /// 一个指向临时存储的配置（不联网：只建会话、不发请求）。
-    ///
-    /// ⚠ `open_with` 会 `resync_scope(ws)`，而 `scope_dir` 在 `PIE_HOME` 存在时直接返回全局根 ——
-    /// 所以这些用例一律先拿 `ENV_LOCK`（否则并行的环境类用例会把 scope 抢过去）。
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::config::ENV_LOCK.lock_ok()
-    }
-
-    /// 拿 env 锁并**清掉 `PIE_HOME`**：`Storage::scope_dir` 里 `PIE_HOME` 优先，
-    /// 不清掉的话 `ws` 就不决定落点了（用例也就验不到“ws 决定 scope”这件事）。
-    struct WsEnv {
-        _g: std::sync::MutexGuard<'static, ()>,
-        old: Option<std::ffi::OsString>,
-    }
-
-    impl WsEnv {
-        fn new() -> Self {
-            let g = env_guard();
-            let old = std::env::var_os("PIE_HOME");
-            crate::config::unset_env("PIE_HOME");
-            Self { _g: g, old }
-        }
-    }
-
-    impl Drop for WsEnv {
-        fn drop(&mut self) {
-            match self.old.take() {
-                Some(v) => crate::config::set_env("PIE_HOME", v),
-                None => crate::config::unset_env("PIE_HOME"),
-            }
-        }
-    }
-
-    fn open_cfg(dir: &std::path::Path) -> Config {
-        Config {
-            storage: crate::config::Storage::at(dir),
-            api_key: "test".to_string(),
-            base_url: "http://127.0.0.1:9/".to_string(),
-            max_retries: 0,
-            ..Config::default()
-        }
-    }
-
-    /// `Attach::New`：**总是**新开一条落盘会话（`<ws>/.pie/sessions/chat-<戳>`），
-    /// 而且 `ws` 同时定了配置/scope 根与 workspace。
-    #[test]
-    fn open_new_creates_a_durable_session_under_the_workspace() {
-        let _env = WsEnv::new();
-        let dir = std::env::temp_dir().join(format!("pie-open-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ws = dir.join("ws");
-
-        let p = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::New)
-            .expect("open");
-        let session_dir = p.session_dir().expect("立刻就有会话");
-        assert!(
-            session_dir.starts_with(ws.join(".pie").join("sessions")),
-            "{session_dir:?}"
-        );
-        let id = crate::config::name_of(&session_dir);
-        assert!(id.starts_with("chat-"), "自动名：{id}");
-        assert_eq!(p.session_id().as_deref(), Some(id.as_str()));
-        // 落盘会话：`durable == true`（暂存会话才是 false）
-        assert_eq!(p.with_agent(|s| s.session.is_durable()), Some(true));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Attach::Id`：作用域根里没有就**新建在作用域根**；下一次同 id 就**载入同一目录**。
-    #[test]
-    fn open_id_creates_then_loads_the_same_dir() {
-        let _env = WsEnv::new();
-        let dir = std::env::temp_dir().join(format!("pie-open-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ws = dir.join("ws");
-
-        let p = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Id("c03"))
-            .expect("新建");
-        let first = p.session_dir().expect("有目录");
-        assert_eq!(crate::config::name_of(&first), "c03");
-        // 写盘（= 一条真会话）：否则第二次只是“同名新目录”
-        p.with_agent_mut(|s| s.save())
-            .expect("有会话")
-            .expect("save");
-        drop(p);
-
-        let again = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Id("c03"))
-            .expect("载入");
-        assert_eq!(
-            again.session_dir().as_deref(),
-            Some(first.as_path()),
-            "同一个目录"
-        );
-
-        // 带路径分隔符的名字 → 明确拒绝（要路径用 Attach::Dir）
-        let e = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Id("a/b"))
-            .err()
-            .expect("该拒")
-            .to_string();
-        assert!(e.contains("只接受纯名字"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Attach::Dir`：显式路径照用；旧版 `.jsonl` 文件 → 明确报错（不默默新建同名目录）。
-    #[test]
-    fn open_dir_uses_the_path_and_rejects_legacy_files() {
-        let _env = WsEnv::new();
-        let dir = std::env::temp_dir().join(format!("pie-open-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ws = dir.join("ws");
-        let target = dir.join("somewhere").join("conv");
-
-        let p = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Dir(&target))
-            .expect("按路径开");
-        assert_eq!(p.session_dir().as_deref(), Some(target.as_path()));
-        drop(p);
-
-        let legacy = dir.join("old.jsonl");
-        std::fs::write(&legacy, "{}\n").unwrap();
-        let e = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Dir(&legacy))
-            .err()
-            .expect("旧格式该拒")
-            .to_string();
-        assert!(e.contains("旧格式"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Attach::Latest`：同一个 ws 下没历史 → 新开一条；写盘之后再来 → 接上那一条。
-    #[test]
-    fn open_latest_creates_then_resumes_within_the_workspace() {
-        let _env = WsEnv::new();
-        let dir = std::env::temp_dir().join(format!("pie-open-latest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ws = dir.join("ws");
-
-        let p = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Latest)
-            .expect("没历史 → 新开");
-        let first = p.session_dir().expect("有目录");
-        p.with_agent_mut(|s| s.save())
-            .expect("有会话")
-            .expect("save");
-        drop(p);
-
-        // `latest_session` 靠 `header.cwd` 匹配 workspace；这里把会话文件里的 cwd 改成 ws，
-        // 模拟“这条会话当初就是在 ws 里跑的”（测试进程 cwd 不在临时 ws 下）。
-        let log = first.join(crate::entry::FILE);
-        let text = std::fs::read_to_string(&log).unwrap();
-        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-        if let Some(head) = lines.first_mut() {
-            let mut v: Value = serde_json::from_str(head).unwrap();
-            v["cwd"] = Value::String(ws.display().to_string());
-            *head = v.to_string();
-        }
-        std::fs::write(&log, lines.join("\n") + "\n").unwrap();
-
-        let again = Pie::from_config(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::Latest)
-            .expect("接上");
-        assert_eq!(
-            again.session_dir().as_deref(),
-            Some(first.as_path()),
-            "接的是同一条"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `cwd(dir)`：只换**工具目录 + 提示词最深一层**，会话的家（ws / `session.path`）一个字不动。
-    #[test]
-    fn cwd_moves_the_tools_but_not_the_sessions_home() {
-        let _env = WsEnv::new();
-        let base = std::env::temp_dir().join(format!("pie-cwd-home-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (repo1, other) = (base.join("repo1"), base.join("other"));
-        for dir in [&repo1, &other] {
-            std::fs::create_dir_all(dir.join(".git")).unwrap();
-        }
-        std::fs::write(repo1.join("AGENTS.md"), "HOME_RULE\n").unwrap();
-        std::fs::write(other.join("AGENTS.md"), "OTHER_RULE\n").unwrap();
-        let (repo1, other) = (repo1.canonicalize().unwrap(), other.canonicalize().unwrap());
-
-        let p = Pie::from_config(open_cfg(&base))
-            .expect("建 Pie")
-            .attach(&repo1, Attach::New)
-            .expect("开一条");
-        let home = p.session_dir().expect("有落点");
-        p.cwd(&other).expect("换目录");
-
-        assert_eq!(
-            p.config().workspace.as_deref(),
-            Some(repo1.as_path()),
-            "家（ws）不该跟着 cwd 走"
-        );
-        assert_eq!(p.session_dir().unwrap(), home, "会话不搬家");
-        let prompt = p.system_prompt();
-        assert!(
-            prompt.contains("HOME_RULE") && prompt.contains("OTHER_RULE"),
-            "提示词层 = [ws, cwd] 两段都得在：{prompt}"
-        );
-        assert!(
-            prompt.contains(other.to_str().unwrap()),
-            "运行时状态里的 cwd 也该换成新目录：{prompt}"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// `attach(dir)`：`dir` 是**工具的工作目录**；项目根按 `project_root_markers` 往上推导
-    /// （`dir` 在 `repo/` 里且 `repo/.git` 在 → ws = repo，会话落 `repo/.pie/`）。
-    #[test]
-    fn attach_sets_the_tool_cwd_and_derives_the_workspace_from_it() {
-        let _env = WsEnv::new();
-        let base = std::env::temp_dir().join(format!("pie-attach-cwd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = base.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let sub = repo.join("deep").join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let (repo, sub) = (repo.canonicalize().unwrap(), sub.canonicalize().unwrap());
-
-        let p = Pie::from_config(open_cfg(&base))
-            .expect("建 Pie")
-            .attach(&sub, Attach::New)
-            .expect("开一条");
-        assert_eq!(
-            p.config().cwd.as_deref(),
-            Some(sub.as_path()),
-            "cwd = 给的 dir"
-        );
-        assert_eq!(
-            p.config().workspace.as_deref(),
-            Some(repo.as_path()),
-            "ws 从 dir 推导"
-        );
-        assert!(
-            p.session_dir()
-                .expect("有落点")
-                .starts_with(repo.join(".pie")),
-            "会话落 ws 的 scope 根"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// 取消：① 在飞请求被立刻打断；② 取消后直接 `Cancelled`，不发请求。
-    #[tokio::test]
-    async fn cancel_stops_llm_and_agent() {
-        let url = hanging_endpoint();
-        let dir = std::env::temp_dir().join(format!("pie-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        // ① 在飞：请求发出去了但服务端不回话 → 只有取消能解开
-        let inflight = pie.clone();
-        let task = tokio::spawn(async move { inflight.llm("hi", LlmOptions::default()).await });
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        pie.cancel();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .expect("取消该立刻生效")
-            .expect("任务没 panic");
-        assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
-
-        // ② 已经取消：直接 Cancelled（不发请求）
-        assert!(pie.is_cancelled());
-        assert!(matches!(
-            pie.llm("hi", LlmOptions::default()).await,
-            Err(Error::Cancelled)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Prompt` 的几种写法都落到「user 一条」或「system+user 两条」。
-    #[test]
-    fn prompt_shapes() {
-        let one = Prompt::from("hi").into_messages();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].role, "user");
-        assert_eq!(one[0].content_text(), "hi");
-
-        let two = Prompt::system_user("sys", "user").into_messages();
-        assert_eq!(two.len(), 2);
-        assert_eq!(two[0].role, "system");
-        assert_eq!(two[1].content_text(), "user");
-
-        // `&String` / `String` 也认
-        let s = "x".to_string();
-        assert_eq!(Prompt::from(&s).into_messages().len(), 1);
-        assert_eq!(Prompt::from(s).into_messages().len(), 1);
-    }
-
-    /// `json()` 的解析要容忍 ``` 围栏与前后废话（模型最常见的两种脏输出）。
-    #[test]
-    fn json_parsing_tolerates_fences_and_chatter() {
-        #[derive(serde::Deserialize, PartialEq, Debug)]
-        struct L {
-            a: i32,
-        }
-        assert_eq!(parse_json::<L>(r#"{"a":1}"#).unwrap(), L { a: 1 });
-        assert_eq!(
-            parse_json::<L>("```json\n{\"a\":2}\n```").unwrap(),
-            L { a: 2 }
-        );
-        assert_eq!(
-            parse_json::<L>("好的，结果是：{\"a\":3} 以上。").unwrap(),
-            L { a: 3 }
-        );
-        assert!(parse_json::<L>("完全不是 JSON").is_err());
-    }
-
-    /// `choose` 的解析：带序号符号 / 中文前缀 / 多余废话都得认出来。
-    #[test]
-    fn choice_parsing() {
-        assert_eq!(parse_choice("2", 3), Some(1));
-        assert_eq!(parse_choice("2)", 3), Some(1));
-        assert_eq!(parse_choice("选项 2", 3), Some(1));
-        assert_eq!(parse_choice("答案是 3。", 3), Some(2));
-        assert_eq!(parse_choice("9", 3), None, "超范围");
-        assert_eq!(parse_choice("不知道", 3), None);
-    }
-
-    /// `Pie::tools(..)` 是**设定**：`&str` 按 `--tools` 说明裁内置，`Registry` 直接用。
-    #[test]
-    fn tools_are_settable_two_ways() {
-        let pie = pie();
-        assert_eq!(
-            pie.builtin_tools().names(),
-            vec!["read", "edit", "writ", "bash"],
-            "默认内置集不含 exec（要它得在名单里点名）"
-        );
-        // ① 说明式：只留 read（`ls` 这种名字是 shell 白名单，不是工具）
-        assert_eq!(
-            pie.clone().tools("read").resolved_tools().names(),
-            vec!["read"]
-        );
-        // ② 直接给表：可以是一张自己攒的（含自定义工具），不受 spec 约束
-        let custom = Registry::empty(HashMap::new()).with_tool::<crate::tools::Read>("read");
-        assert_eq!(
-            pie.clone().tools(custom).resolved_tools().names(),
-            vec!["read"]
-        );
-        // 设过之后，新建的会话用的就是它（这里用可观测的副作用：`build_session` 里的工具集）
-        let one = pie.clone().tools("read");
-        assert_eq!(
-            one.build_session(&one.inner.config, None).registry.names(),
-            vec!["read"]
-        );
-        // 原来的 `Pie` 不受影响（builder 返回新 Pie）：仍是默认内置四件
-        assert_eq!(pie.resolved_tools().names().len(), 4);
-    }
-
-    // ------------------------------------------------------------ 会话槽 + Chat
-
-    /// 新 `Pie` 上没有会话：只读入口返回空，要“动”会话的入口报 `NoConv`。
-    #[test]
-    fn fresh_pie_has_no_session() {
-        let pie = pie();
-        assert!(pie.history().is_empty());
-        assert_eq!(pie.summary(), "");
-        assert_eq!(pie.session_id(), None);
-        assert_eq!(pie.session_dir(), None);
-        assert!(matches!(pie.clear(), Err(Error::NoConv)));
-        assert!(matches!(
-            pie.compact(crate::context::CompactMode::Auto),
-            Err(Error::NoConv)
-        ));
-        assert!(matches!(pie.on("*", |_, _| Ok(())), Err(Error::NoConv)));
-    }
-
-    /// **SDK 面也能改写**：`Pie::on` 的监听者拿 `&mut Event`，改的就是执行用的那份
-    /// （与 `Agent::on` 同一套机制；这条只在 SDK 面把签名/链路钉一下）。
-    #[test]
-    fn sdk_on_can_rewrite_a_tool_call() {
-        let dir = std::env::temp_dir().join(format!("pie-sdk-rewrite-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let ws = dir.join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let p = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&ws)
-        .unwrap();
-
-        let _sub = p
-            .on("tool/requested", |event, _| {
-                event.data["arguments"] = serde_json::json!({"command":"ls"});
-                Ok(())
-            })
-            .unwrap();
-        let ev = p
-            .with_agent(|s| {
-                s.bus_handle().dispatch(
-                    crate::event::Topic::ToolRequested,
-                    serde_json::json!({"name":"bash","arguments":"{}"}),
-                    true,
-                )
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(ev.data["arguments"], r#"{"command":"ls"}"#);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 租借 / 归还：会话被占着时再租 → `Busy`；**丢掉租约就一定放回**（future 被 drop / panic 同理）。
-    #[tokio::test]
-    async fn session_lease_is_exclusive_and_auto_returns() {
-        let pie = pie();
-        {
-            let _held = pie.lease().expect("空槽会现建一条");
-            assert!(matches!(pie.chat("hi").run().await, Err(Error::Busy)));
-        } // ← 租约在这里 drop
-        assert!(
-            pie.with_agent(|s| s.session.context().messages().len())
-                .is_some(),
-            "drop 之后会话必须放回槽里（不能永久卡在 Busy）"
-        );
-    }
-
-    /// `p.clone()` = 同一段对话的另一个入口；`persist` 返回的是**另一个** `Pie`（槽是新的）。
-    #[tokio::test]
-    async fn clone_shares_the_session_and_persist_makes_a_new_one() {
-        let dir = std::env::temp_dir().join(format!("pie-chat-share-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap();
-
-        let ws = dir.join("ws-shared");
-        let a = base.clone().at(&ws).expect("落盘会话");
-        let id = a.session_id().expect("有 id");
-        assert!(id.starts_with("chat-"), "自动名：{id}");
-        a.save().expect("写盘");
-        let b = a.clone();
-        assert_eq!(b.session_id(), Some(id.clone()), "clone 是同一个会话");
-
-        // 再 `attach(New)` → **另一条**（不覆盖别人的历史）
-        std::thread::sleep(std::time::Duration::from_millis(2)); // 自动名精度到微秒
-        let a2 = base.clone().at(&ws).expect("再来一条");
-        assert_ne!(a2.session_dir(), a.session_dir(), "每次 New 都是新目录");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 取消不粘滞（下一次 chat 照常），且**只往下传**（子停 → 父不动）。
-    #[tokio::test]
-    async fn cancel_is_not_sticky_and_propagates_downward_only() {
-        let (url, _seen) = seq_endpoint(&["hello", "again"]);
-        let dir = std::env::temp_dir().join(format!("pie-cancel-one-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        // ① 先取消一次 → 下一次 chat 照常（`Chat` 开头会复位）
-        pie.cancel();
-        assert!(pie.is_cancelled());
-        assert_eq!(
-            pie.chat("hi").await.expect("不粘滞：下一次照常").text,
-            "hello"
-        );
-        assert!(!pie.is_cancelled(), "链条跑完就回到未停状态");
-
-        // ② 往上不传：子停 → 父不动
-        let child = pie.fork(Inherit::None, Name::Auto).expect("派生");
-        child.cancel();
-        assert!(child.is_cancelled());
-        assert!(!pie.is_cancelled(), "子停不能把父也停了");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// 带父历史的 fork 能继续跑（历史真的在），且 `at` 之后不能再换落点。
-    #[tokio::test]
-    async fn persist_after_fork_keeps_the_context() {
-        let (url, _seen) = seq_endpoint(&["第一答"]);
-        let dir = std::env::temp_dir().join(format!("pie-persist-fork-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-        let out = pie.chat("第一问").await.expect("跑完");
-        assert_eq!(out.text, "第一答");
-
-        let child = pie.fork(Inherit::Forked, Name::Auto).expect("fork");
-        let texts: Vec<String> = child.history().iter().map(|m| m.content_text()).collect();
-        assert!(
-            texts.iter().any(|t| t == "第一问") && texts.iter().any(|t| t == "第一答"),
-            "fork 带过来的历史不能丢：{texts:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `p.chat("a").chat("b")` 与逐次 `await` **等价**：两种写法都支持，历史都累积。
-    #[tokio::test]
-    async fn chat_chains_and_steps_are_equivalent() {
-        let (url, _seen) = seq_endpoint(&["A", "B", "A", "B"]);
-        let dir = std::env::temp_dir().join(format!("pie-chat-chain-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = pie_at(&url, &dir);
-
-        // ① 攒一次跑一次
-        let out = base.chat("a").chat("b").await.expect("跑完");
-        assert_eq!(out.texts, vec!["A", "B"]);
-        assert_eq!(out.text, "B");
-        assert_eq!(out.steps, 2, "两轮");
-        let roles: Vec<String> = base
-            .history()
-            .iter()
-            .map(|m| format!("{}:{}", m.role, m.content_text()))
-            .collect();
-        assert_eq!(roles.len(), 5, "{roles:?}");
-        assert_eq!(roles[3..], ["user:b", "assistant:B"], "{roles:?}");
-        assert_eq!(base.usage().calls, 2, "也记到了 Pie 上");
-
-        // ② 逐次跑（另一条会话）→ 同样的结果
-        let p2 = pie_at(&url, &dir.join("b"));
-        assert_eq!(p2.chat("a").await.unwrap().text, "A");
-        assert_eq!(p2.chat("b").await.unwrap().text, "B");
-        assert_eq!(p2.history().len(), 5);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[tokio::test]
-    async fn round_after_compaction_keeps_new_messages_and_stage_tools() {
-        let (url, _) = seq_endpoint(&["A", "B"]);
-        let dir = std::env::temp_dir().join(format!("pie-round-delta-{}", std::process::id()));
-        let p = pie_at(&url, &dir).tools("bash");
-        p.chat(vec![
-            Message::user("a"),
-            Message::assistant("prior"),
-            Message::assistant("more"),
-        ])
-        .await
-        .unwrap();
-        p.with_agent_mut(|s| {
-            s.config.compaction = Some(crate::config::CompactionConfig::default());
-            s.config.auto_compact_threshold = Some(1);
-        });
-        let mut rounds = vec![];
-        p.chat("b")
-            .tools("read")
-            .then(|_, _| async { Some("c".into()) })
-            .max_turns(2)
-            .on_turn(|r| {
-                rounds.push(
-                    r.messages
-                        .iter()
-                        .map(Message::content_text)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(rounds[0], ["b", "B"]);
-        assert_eq!(rounds[1], ["c", "B"]);
-        assert!(p.with_agent(|s| s.registry.names() == ["read"]).unwrap());
-    }
-
-    /// `then` 是**循环体**：返回 `Some` 就注入一条 user 再跑一轮，`None` 结束这一段。
-    #[tokio::test]
-    async fn chat_then_stage_loops_until_none() {
-        let (url, _seen) = seq_endpoint(&["A", "STOP"]);
-        let dir = std::env::temp_dir().join(format!("pie-chat-then-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        let mut seen = Vec::new();
-        let out = pie
-            .chat("a")
-            .then(|_, r| async move {
-                if r.answer == "STOP" {
-                    None
-                } else {
-                    Some(format!("用 {} 接着", r.answer))
-                }
-            })
-            .max_turns(5)
-            .on_turn(|r| seen.push((r.index, r.answer.clone())))
-            .await
-            .expect("跑完");
-
-        assert_eq!(out.texts, vec!["A", "STOP"], "返回 None 后这一段结束");
-        assert_eq!(
-            seen,
-            vec![(0, "A".into()), (1, "STOP".into())],
-            "index 0 起"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// 链首不能是 `then`：它拿的是"刚跑完那一轮"的编号与答复，没有过回合时那条是假的。
-    #[tokio::test]
-    async fn a_chain_must_start_with_chat() {
-        let (url, _seen) = seq_endpoint(&["A"]);
-        let dir = std::env::temp_dir().join(format!("pie-chat-first-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        let ok = pie.chat("a").chat("b").max_turns(2).await.expect("正常链");
-        assert_eq!(ok.texts.len(), 2, "{:?}", ok.texts);
-        // 真·链首是 then
-        let err = Chat::new(pie.clone())
-            .then(|_, _r| async move { Some("x".to_string()) })
-            .max_turns(2)
-            .await
-            .expect_err("链首不能是 then");
-        assert!(
-            matches!(err, Error::Args(ref m) if m.contains("第一步必须是")),
-            "{err:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `then` 重复同一句（`Some` 里给常量）：每轮都追加一条 user，历史继续累积。
-    #[tokio::test]
-    async fn then_repeats_until_none() {
-        let (url, _seen) = seq_endpoint(&["多 2 个", "多 1 个", "已无新增"]);
-        let dir = std::env::temp_dir().join(format!("pie-chat-repeat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        let mut rounds = 0;
-        let out = pie
-            .chat("扩容")
-            .then(|_, r| async move {
-                if r.answer.contains("已无新增") {
-                    None
-                } else {
-                    Some("扩容".to_string())
-                }
-            })
-            .max_turns(6)
-            .on_turn(|_| rounds += 1)
-            .await
-            .expect("三次回放");
-        assert_eq!(out.texts, vec!["多 2 个", "多 1 个", "已无新增"]);
-        assert_eq!(out.text, "已无新增");
-        assert_eq!(out.steps, 3, "三个回合");
-        assert_eq!(pie.history().len(), 7, "system + 3×(user+assistant)");
-        assert_eq!(rounds, 3, "on_turn 每回合一次");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    // ------------------------------------------------------------ 运行时视图 / 严格读历史
-
-    /// `ephemeral()` 给的是**无会话**的运行时视图：同一时刻开几条也不会共享会话槽
-    /// （扇出时每条样本得是独立对话，不能都写进同一条）。
-    #[tokio::test]
-    async fn ephemeral_pies_do_not_share_the_session_slot() {
-        let pie = pie();
-        let views: Vec<(Option<String>, Option<String>)> = (0..2)
-            .map(|_| {
-                let p = pie.ephemeral();
-                (
-                    p.session_id(),
-                    p.session_dir().map(|d| d.display().to_string()),
-                )
-            })
-            .collect();
-        assert_eq!(
-            views,
-            vec![(None, None), (None, None)],
-            "视图不该带会话/目录"
-        );
-        assert!(
-            pie.session_id().is_none(),
-            "父 Pie 自己也不该因为派生视图而建会话"
-        );
-    }
-
-    /// `history()` 分不清“忙”和“没有会话”，`try_history()` 分得清。
-    #[tokio::test]
-    async fn try_history_distinguishes_busy_from_empty() {
-        let pie = pie();
-        assert!(matches!(pie.try_history(), Err(Error::NoConv)));
-        assert!(pie.history().is_empty());
-
-        let held = pie.lease().expect("建会话");
-        assert!(matches!(pie.try_history(), Err(Error::Busy)));
-        assert!(pie.history().is_empty(), "忙时普通版返回空");
-        drop(held);
-        assert!(pie.try_history().is_ok(), "还回来之后就能读了");
-    }
-
-    // ------------------------------------------------------------ spawn / Inherit / Budget
-
-    /// `Chat` 每轮发一条 `tracing` 事件（`target = "pie::chat"`，字段：round/steps/elapsed_ms）。
-    ///
-    /// 这条用例同时是“别把事件删了”的保险丝：库只发事件、**不装 subscriber**（装是应用的事）。
-    ///
-    /// ⚠ 必须用 `set_global_default`（进程级）：thread-local 的 `set_default` 救不回“别的用例
-    /// 已经在没有 subscriber 时打过这条 callsite、interest 被缓存成 never”的情形 —— 那个坑让
-    /// 这个用例单跑绿、全量跑红。
-    #[tokio::test]
-    async fn chat_emits_tracing_events() {
-        // 共享的进程级 sink（全量跑时别的用例也会打印东西 → 每次先 clear）
-        let buf = crate::test_trace::capture_clear();
-
-        // 一条最小对话：tape 里已录好这一问一答
-        let dir = std::env::temp_dir().join(format!("pie-trace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (url, _seen) = seq_endpoint(&["R0"]);
-        let pie = pie_at(&url, &dir);
-
-        pie.chat("打个招呼").await.expect("一回合");
-
-        let text = crate::test_trace::text(&buf);
-        assert!(text.contains("回合完成"), "事件没发出来：\n{text}");
-        assert!(text.contains("pie::chat"), "target 不对：\n{text}");
-    }
-
-    /// 派生 Pie **共享同一本用量账**：批在跑的时候（每条 item 拿到的是派生句柄）调用
-    /// 也要记到根上 —— 否则 `Stats.calls/tokens_*` 恒为 0（2026-11-24 实测：跑 20 次调用、
-    /// `<Stats … calls=0>`）。
-    #[tokio::test]
-    async fn derived_pies_share_the_usage_ledger() {
-        let pie = pie();
-        let before = pie.usage().calls;
-        let view = pie.ephemeral();
-        // 直接记一笔（不联网）：走的是同一条 `record_usage`
-        view.inner.record_usage(&crate::llm::Usage {
-            prompt_tokens: Some(7),
-            ..Default::default()
-        });
-        assert_eq!(pie.usage().calls, before + 1, "派生句柄的调用要记到根上");
-        assert_eq!(pie.usage().prompt_tokens, Some(7));
-    }
-
-    /// 同一毫秒里连续 `fork` → **各自独立的子会话目录**。
-    ///
-    /// 回归：`fork` 的 key 以前只有毫秒（`fork-<millis>`），并发扇出（造夹具时
-    /// `file_concurrency=5` 一起 fork）常撞进同一个 `children/` 目录 —— 会话文件互相覆盖，
-    /// 转录快照（`pie-transcript-<hash>.jsonl`）也争同一个路径，报
-    /// 并发扇出（同一毫秒）也不会撞目录。
-    ///
-    /// 同时钉住 `Name::Auto` 的名字形状：`fork-<毫秒>-<序号>`（`children/` 下一眼看出是派生出来的）。
-    #[tokio::test]
-    async fn forks_in_the_same_millisecond_get_distinct_dirs() {
-        let dir = std::env::temp_dir().join(format!("pie-fork-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&dir.join("ws"))
-        .expect("落点");
-
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            let child = pie.fork(Inherit::None, Name::Auto).expect("fork");
-            let _ = child.history(); // 懒建：读历史就把会话建出来
-            seen.push(child.session_dir());
-        }
-        let dirs: Vec<_> = seen.into_iter().map(|d| d.expect("有目录")).collect();
-        let unique: std::collections::HashSet<_> = dirs.iter().collect();
-        assert_eq!(unique.len(), dirs.len(), "撞了：{dirs:?}");
-        for dir in &dirs {
-            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(
-                name.starts_with("fork-"),
-                "`Name::Auto` 的形状：{name}（{dir:?}）"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 子会话目录在**父会话目录**下面：`<父>/children/<key>`。
-    #[tokio::test]
-    async fn children_live_under_the_parent_session() {
-        let (url, _seen) = seq_endpoint(&["R0"]);
-        let dir = std::env::temp_dir().join(format!("pie-children-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir)
-            .at(&dir.join("ws-parent"))
-            .expect("建父会话");
-
-        // 子会话就用 `fork(Inherit::None, Name::Id(名字))` 派生（扇出时每条样本一个名字）。
-        let child = pie
-            .fork(Inherit::None, Name::Id("a"))
-            .expect("fork 一个子会话");
-        child.chat("为 a 做 task").await.expect("一条子任务");
-
-        let child_dir = child.session_dir().expect("父落盘 → 子有目录");
-        let parent_dir = pie.session_dir().expect("父会话有目录");
-        assert_eq!(
-            child_dir,
-            parent_dir.join("children").join("a"),
-            "子会话必须在**父会话目录**下面：{}",
-            child_dir.display()
-        );
-
-        // **账本可见性**（2026-12-09）：子会话要写 `session/state (runtime)`（带 `inline` 与逻辑全名
-        // `parent`）并持 `.running` 租约 —— 否则 `/task`、`/tab`、`/info` 根本看不到它。
-        // 租约跟着**句柄**走，所以这里另 fork 一个攥着不 drop。
-        let kid = pie
-            .fork(Inherit::None, Name::Id("kid"))
-            .expect("fork 一个子会话");
-        let kid_dir = kid.session_dir().expect("子会话有目录");
-        let found = crate::tools::task::walk(&parent_dir.join("children"))
-            .into_iter()
-            .find(|f| f.session_dir == kid_dir)
-            .expect("子会话该出现在账本里");
-        assert!(found.inline, "SDK 建的子会话是**进程内**的");
-        assert!(found.alive(), "句柄还攥着 → 租约该 held");
-        assert!(
-            found.full().ends_with("/kid"),
-            "逻辑全名该拼出父前缀：{}",
-            found.full()
-        );
-        // 句柄丢掉 → 租约释放（“跑完了”）
-        drop(kid);
-        let after = crate::tools::task::walk(&parent_dir.join("children"))
-            .into_iter()
-            .find(|f| f.session_dir == kid_dir)
-            .expect("记录还在（历史可复盘）");
-        assert!(!after.alive(), "句柄没了就不该再算‘在跑’");
-
-        // **`/cancel` 护栏**：进程内子会话的 pid 是宿主的 —— `signal()` 必须拒绝，不能 killpg
-        let tasks: std::sync::Arc<crate::tools::task::Tasks> = Default::default();
-        let err = crate::tools::task::signal(
-            "kid",
-            &tasks,
-            &parent_dir.join("children"),
-            crate::cancel::SIGINT,
-        )
-        .expect_err("进程内子会话不能发信号");
-        assert!(err.contains("进程内"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// `.tools(..)` 是**从这一步起**换工具集，且不消耗回合。
-    #[tokio::test]
-    async fn chat_tools_switch_from_that_step_on() {
-        let (url, _seen) = seq_endpoint(&["A", "B"]);
-        let dir = std::env::temp_dir().join(format!("pie-chat-tools-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        let out = pie
-            .chat("一")
-            .tools("read")
-            .chat("二")
-            .await
-            .expect("两回合都跑");
-        assert_eq!(out.texts, vec!["A", "B"], "Tools 步不消耗回合");
-        assert_eq!(out.steps, 2);
-        // 换工具**真的落到了这次对话的会话上**
-        let names: Vec<String> = pie
-            .with_agent(|s| s.registry.names().iter().map(|n| n.to_string()).collect())
-            .expect("会话还在槽里");
-        assert_eq!(names, vec!["read".to_string()], "{names:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    // ---------------------------------------------------------------- send（agent ↔ agent）
-
-    /// 父 → 子：子在自己的下一个 apply point 看到这句话（落成带 `source` 的 user 消息）。
-    #[tokio::test]
-    async fn send_reaches_a_child_at_its_next_step() {
-        let (url, _seen) = seq_endpoint(&["子回一", "子回二"]);
-        let dir = std::env::temp_dir().join(format!("pie-send-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
-        let child = parent
-            .fork(Inherit::None, Name::Auto)
-            .expect("fork 立刻建会话");
-        let key = child
-            .session_dir()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .expect("子会话有目录");
-        child.chat("先跑一轮").await.expect("子会话建起来");
-
-        let id = parent.send(&key, "父说的话").await.expect("投递");
-        assert_eq!(id, 1, "收件箱 id 从 1 起");
-
-        child.chat("再跑一轮").await.expect("第二轮");
-        let hist = child.history();
-        let got = hist
-            .iter()
-            .find(|m| m.content_text() == "父说的话")
-            .expect("子历史里应当有这句话");
-        assert!(
-            matches!(&got.source, Some(crate::inbox::Source { .. })),
-            "来源要标成 agent：{:?}",
-            got.source
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Name::Id` + `recv`：有名字的子会话；成员自己等活、拿到后当作这一轮的提问。
-    #[tokio::test]
-    async fn fork_with_a_name_and_recv() {
-        let (url, _seen) = seq_endpoint(&["ok"]);
-        let dir = std::env::temp_dir().join(format!("pie-team-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let lead = pie_at(&url, &dir).at(&dir.join("ws")).expect("lead");
-        let writer = lead
-            .fork(Inherit::None, Name::Id("writer"))
-            .expect("fork 有名子会话");
-        let name = writer
-            .session_dir()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .expect("子会话目录");
-        assert_eq!(name, "writer", "名字就是目录名（团队里按名字寻址）");
-
-        // 名字是身份：再 fork 同一个名字 → 明确报错，不悄悄覆盖
-        let e = match lead.fork(Inherit::None, Name::Id("writer")) {
-            Ok(_) => panic!("重名要被拒"),
-            Err(e) => e.to_string(),
-        };
-        assert!(e.contains("已经有会话"), "{e}");
-
-        // 成员等活：没消息 → 超时返回 None
-        assert!(
-            writer
-                .recv(std::time::Duration::from_millis(50))
-                .await
-                .is_none(),
-            "空收件箱要超时"
-        );
-        // 派活 → 成员取走（**消费**），并带回来源
-        lead.send("writer", "写开头").await.expect("投递");
-        let got = writer
-            .recv(std::time::Duration::from_secs(2))
-            .await
-            .expect("收到");
-        assert_eq!(got.messages[0].content_text(), "写开头");
-        assert_eq!(
-            Some(got.from.session.clone()),
-            lead.session_id(),
-            "来源是父会话的 id"
-        );
-        assert!(
-            writer
-                .recv(std::time::Duration::from_millis(50))
-                .await
-                .is_none(),
-            "取走之后收件箱空了"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 子 → 父（反方向）：父的下一轮能看到，并且**不算用户轮次**（agent 说的话）。
-    #[tokio::test]
-    async fn a_child_can_send_back_to_the_parent() {
-        let (url, _seen) = seq_endpoint(&["父回一", "父回二"]);
-        let dir = std::env::temp_dir().join(format!("pie-send-back-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let parent = pie_at(&url, &dir).at(&dir.join("ws")).expect("父会话");
-        let child = parent.fork(Inherit::None, Name::Auto).expect("fork");
-        parent.chat("先跑一轮").await.expect("父会话建起来");
-        child.chat("子先跑一轮").await.expect("子会话建起来");
-
-        let parent_key = parent
-            .session_dir()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .expect("父会话目录");
-        // 子按"根"的路径找父：先把父会话登记进路由（它建会话时已经登记过）
-        child
-            .send(&parent_key, "子汇报：做完了")
-            .await
-            .expect("子给父发");
-
-        let before = parent.steps();
-        parent.chat("父跑第二轮").await.expect("第二轮");
-        assert_eq!(parent.steps(), before + 1, "只多问了一次模型");
-        assert!(
-            parent
-                .history()
-                .iter()
-                .any(|m| m.content_text().contains("子汇报")),
-            "父的历史里应当有子的汇报"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 每次调用的用量落在**那条 assistant 消息**上（对齐 pi 的 `AssistantMessage.usage`）：
-    /// 会话级 `UsageTracker` 是"token 只留最近一次"的聚合，答不了"这一轮花了多少"。
-    #[tokio::test]
-    async fn each_reply_carries_its_own_usage() {
-        let (url, _seen) = seq_endpoint(&["答一", "答二"]);
-        let dir = std::env::temp_dir().join(format!("pie-msg-usage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir).at(&dir.join("ws")).expect("会话");
-        pie.chat("问一").await.expect("第一轮");
-        pie.chat("问二").await.expect("第二轮");
-
-        let hist = pie.history();
-        let replies: Vec<_> = hist.iter().filter(|m| m.role == "assistant").collect();
-        assert_eq!(replies.len(), 2, "{hist:?}");
-        for r in &replies {
-            let usage = r
-                .usage
-                .as_ref()
-                .unwrap_or_else(|| panic!("每条回复都带自己的用量"));
-            assert!(usage.prompt_tokens.is_some(), "{usage:?}");
-        }
-        // 只进会话文件：请求体里没有
-        assert!(replies[0].to_api().get("usage").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// system prompt 是**分节**的：`chat(messages)` 的整份覆盖只有 `preamble` 一节，
-    /// 正常路径则是 `preamble` / (`project_context` / `memory` / `addendum`) / `runtime`。
-    #[tokio::test]
-    async fn system_prompt_is_sectioned() {
-        let (url, _seen) = seq_endpoint(&["ok"]);
-        let dir = std::env::temp_dir().join(format!("pie-prompt-sections-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("ws")).unwrap();
-        std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
-
-        let pie = pie_at(&url, &dir).at(&dir.join("ws")).expect("会话");
-        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(
-            names,
-            vec!["preamble", "capabilities", "project_context", "runtime"],
-            "{names:?}"
-        );
-        let text = pie.system_prompt();
-        assert!(text.starts_with("你是 pie"), "{text}");
-        assert!(text.contains("<project_instructions path="), "{text}");
-        assert!(text.contains("<runtime>"), "{text}");
-
-        // `chat(messages)` 的 system → 整份照抄：只有 preamble，且渲染里没有 tag
-        pie.chat(vec![Message::system("你是评审"), Message::user("看这段")])
-            .await
-            .expect("跑一轮");
-        assert_eq!(pie.system_prompt(), "你是评审");
-        let names: Vec<String> = pie.system_sections().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, vec!["preamble"], "{names:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Pie::memory(true/false)`：记忆那一节进不进提示词（`AGENTS.md` / `SYSTEM.md` 照旧）。
-    #[test]
-    fn memory_switch_knocks_the_section_out_of_the_prompt() {
-        let dir = std::env::temp_dir().join(format!("pie-memory-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let ws = dir.join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("AGENTS.md"), "项目约定").unwrap();
-        std::fs::write(ws.join("MEMORY.md"), "项目记忆").unwrap();
-        let storage = crate::config::Storage::at(dir.join("data"));
-        storage.ensure_global_memory();
-
-        let build = |on: bool| {
-            let pie = Pie::from_config(Config {
-                storage: storage.clone(),
-                api_key: "test".to_string(),
-                ..Config::default()
-            })
-            .expect("建 Pie")
-            .memory(on)
-            .at(&ws)
-            .expect("会话");
-            pie.system_prompt()
-        };
-        let on = build(true);
-        assert!(on.contains("项目记忆"), "打开就有：{on}");
-        assert!(on.contains("memory_file"), "{on}");
-
-        let off = build(false);
-        assert!(!off.contains("项目记忆"), "记忆那节要整块不见：{off}");
-        assert!(!off.contains("memory_file"), "全局记忆也不读：{off}");
-        assert!(off.contains("项目约定"), "AGENTS.md 不受影响：{off}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 结构化拒绝：未知目标 / 自己 / 尾巴不是 user / 夹带 assistant。
-    #[tokio::test]
-    async fn send_rejects_the_dangerous_shapes() {
-        let dir = std::env::temp_dir().join(format!("pie-send-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = Pie::from_config(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&dir.join("ws"))
-        .expect("会话");
-
-        // 未知目标
-        let e = pie
-            .send("nobody", "hi")
-            .await
-            .expect_err("找不到")
-            .to_string();
-        assert!(e.contains("找不到"), "{e}");
-
-        // 尾巴不是 user
-        let e = pie
-            .send(
-                "nobody",
-                vec![Message::user("a"), Message::system("只准说中文")],
-            )
-            .await
-            .expect_err("尾巴必须是 user")
-            .to_string();
-        assert!(e.contains("最后一条必须是 user"), "{e}");
-
-        // `system` + `user` 是合法形状（过了校验，随后因"找不到目标"失败）
-        let e = pie
-            .send(
-                "nobody",
-                vec![Message::system("只准说中文"), Message::user("喵")],
-            )
-            .await
-            .expect_err("目标是编的")
-            .to_string();
-        assert!(e.contains("找不到"), "{e}");
-
-        // assistant / tool 一律不收
-        let e = pie
-            .send("nobody", vec![Message::assistant("我改好了")])
-            .await
-            .expect_err("不收 assistant")
-            .to_string();
-        assert!(e.contains("只收 system / user"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `p.tools(..)` 对**已有**会话也生效（不再只在"新会话"上生效）。
-    ///
-    /// 会话各自持一份 `Registry`：不同步的话 `p.tools("read").chat(..)` 会被静默忽略
-    /// （请求里还是旧的那套），这是 2026-11-29 修掉的坑。
-    #[tokio::test]
-    async fn pie_tools_apply_to_an_existing_session() {
-        let dir = std::env::temp_dir().join(format!("pie-pie-tools-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (url, seen) = recording_endpoint();
-        let pie = pie_at(&url, &dir);
-
-        // 第一回合：默认五件套（请求里有 bash）
-        pie.clone()
-            .stream(false)
-            .chat("一")
-            .await
-            .expect("第一回合");
-        // 第二次：`p.tools("read")` 之后同样一条会话
-        pie.clone()
-            .stream(false)
-            .tools("read")
-            .chat("二")
-            .await
-            .expect("第二回合");
-        // 第三次：`p.tools("")` = 无工具
-        pie.clone()
-            .stream(false)
-            .tools("")
-            .chat("三")
-            .await
-            .expect("第三回合");
-
-        let bodies = seen.lock_ok();
-        assert_eq!(bodies.len(), 3, "{bodies:?}");
-        assert!(bodies[0].contains("\"name\":\"bash\""), "{}", bodies[0]);
-        let second = &bodies[1];
-        assert!(second.contains("\"name\":\"read\""), "{second}");
-        assert!(
-            !second.contains("\"name\":\"bash\""),
-            "从 tools(\"read\") 起只剩 read：{second}"
-        );
-        let third = &bodies[2];
-        assert!(
-            !third.contains("\"name\":\"read\""),
-            "tools(\"\") = 一个工具都没有：{third}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Inherit::Brief`：经验包被拼进**子会话的 system prompt**（前缀对所有子任务相同）。
-    #[test]
-    fn fork_with_brief_injects_into_system_prompt() {
-        let pie = pie();
-        let brief = Brief::new("规则：每条 task 必须有失败模式。");
-        let child = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("派生");
-        let sys = child
-            .history()
-            .first()
-            .map(|m| m.content_text())
-            .unwrap_or_default();
-        assert!(
-            sys.contains("每条 task 必须有失败模式"),
-            "system 里没有 brief"
-        );
-        // 父的 system 不该被污染（brief 只进子会话）
-        assert!(pie.history().is_empty());
-
-        // Forked 与 None 都是空历史起步（父没历史时）
-        assert_eq!(
-            pie.fork(Inherit::None, Name::Auto).unwrap().history().len(),
-            1
-        );
-        assert_eq!(
-            pie.fork(Inherit::Forked, Name::Auto)
-                .unwrap()
-                .history()
-                .len(),
-            1
-        );
-    }
-
-    // ------------------------------------------------------------ 在飞中断 / 并发 / 取消传播 / 前缀一致
-
-    /// 本地“**记录请求体**”的端点：读完整请求，回一条固定的非流式 OpenAI 响应。
-    ///
-    /// 用它断言“客户端到底发了什么”（`response_format` / `tools` / `temperature`），不联网。
-    fn recording_endpoint() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = std::sync::Arc::clone(&seen);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let sink = std::sync::Arc::clone(&sink);
-                std::thread::spawn(move || {
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    while stream.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                        if head.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&head).to_lowercase();
-                    let len: usize = text
-                        .split("content-length:")
-                        .nth(1)
-                        .and_then(|s| s.split("\r\n").next())
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0);
-                    let mut body = vec![0u8; len];
-                    let _ = stream.read_exact(&mut body);
-                    sink.lock_ok()
-                        .push(String::from_utf8_lossy(&body).into_owned());
-                    let payload = r#"{"id":"stub","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        payload.len(),
-                        payload
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                });
-            }
-        });
-        (format!("http://{addr}/"), seen)
-    }
-
-    /// 本地端点：**按顺序**回话（第 n 个请求回 `replies[n]`，用完就一直回最后一条）。
-    ///
-    /// 取代了旧的 tape：`Chat` 的回合是流式的，所以这里直接吐 SSE。
-    /// 用例里只关心"第几轮说了什么"，不关心请求体。
-    fn seq_endpoint(replies: &[&str]) -> (String, Arc<Mutex<Vec<usize>>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let replies: Vec<String> = replies.iter().map(|r| (*r).to_string()).collect();
-        let replies = Arc::new(replies);
-        let count = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let count2 = Arc::clone(&count);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let replies = Arc::clone(&replies);
-                let count = Arc::clone(&count2);
-                std::thread::spawn(move || {
-                    // 读干净请求（不读完就 close 会被回 RST）
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    while stream.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                        if head.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&head).to_lowercase();
-                    let len: usize = text
-                        .split("content-length:")
-                        .nth(1)
-                        .and_then(|s| s.split("\r\n").next())
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0);
-                    let mut body = vec![0u8; len];
-                    let _ = stream.read_exact(&mut body);
-                    let n = {
-                        let mut c = count.lock_ok();
-                        c.push(body.len());
-                        c.len() - 1
-                    };
-                    let reply = replies
-                        .get(n)
-                        .or_else(|| replies.last())
-                        .cloned()
-                        .unwrap_or_default();
-                    let chunk =
-                        serde_json::json!({"choices":[{"index":0,"delta":{"content": reply}}]});
-                    let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
-                                                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
-                    let payload = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        payload.len(),
-                        payload
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                });
-            }
-        });
-        (format!("http://{addr}/"), count)
-    }
-
-    /// `Pie::llm` 默认不带 `response_format`；`Pie::json::<T>` 才带（两者都是无会话调用）。
-    #[tokio::test]
-    async fn llm_and_json_send_the_right_response_format() {
-        let (url, seen) = recording_endpoint();
-        let dir = std::env::temp_dir().join(format!("pie-llm-format-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-
-        let got = pie
-            .llm(
-                "列一下",
-                LlmOptions {
-                    max_tokens: Some(16),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(got.content, "{}");
-        assert!(
-            !seen.lock_ok()[0].contains("json_object"),
-            "普通调用不该开 JSON 模式"
-        );
-        assert!(seen.lock().unwrap()[0].contains("\"max_tokens\":16"));
-
-        // `json::<T>`：请求体必须带 `response_format`
-        let v: Value = pie
-            .json::<Value>("列一下", LlmOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(v, Value::Object(Default::default()));
-        assert!(
-            seen.lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .contains("\"json_object\""),
-            "json::<T> 要带 response_format"
-        );
-
-        // 显式 `response_format` 的 `llm` 也一样
-        pie.llm(
-            "列一下",
-            LlmOptions {
-                response_format: ResponseFormat::JsonObject,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            seen.lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .contains("\"json_object\"")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// 本地“挂住”的端点：把请求读完就**再也不回话**（连接一直开着）。
-    ///
-    /// 用来测「在飞中断」：客户端会卡在读响应上，只有取消能把它解开；
-    /// 同时也测了“取消必须落到会话自己的信号上”这条（不然 `stop()` 只会一直等）。
-    fn hanging_endpoint() -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                std::thread::spawn(move || {
-                    // 先把整个请求读干净：留着未读入站数据就 close，内核会回 RST
-                    let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
-                    while stream.read(&mut byte).unwrap_or(0) == 1 {
-                        head.push(byte[0]);
-                        if head.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&head).to_lowercase();
-                    let len: usize = head
-                        .split("content-length:")
-                        .nth(1)
-                        .and_then(|s| s.split("\r\n").next())
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0);
-                    let mut body = vec![0u8; len];
-                    let _ = stream.read_exact(&mut body);
-                    let _ = stream.write_all(b""); // 不回任何东西
-                    let _ = stream.flush();
-                    // 挂着（测试结束时进程退出，线程一起没）
-                    std::thread::sleep(std::time::Duration::from_secs(30));
-                });
-            }
-        });
-        format!("http://{addr}/")
-    }
-
-    /// 指向假端点的 `Pie`（不重试，数据根在临时目录）。
-    fn pie_at(base_url: &str, dir: &std::path::Path) -> Pie {
-        Pie::from_config(Config {
-            storage: crate::config::Storage::at(dir),
-            api_key: "test".to_string(),
-            base_url: base_url.to_string(),
-            max_retries: 0,
-            ..Config::default()
-        })
-        .expect("建 Pie")
-    }
-
-    /// 等到会话真的被某条对话流占住（`Busy`），最多等 2 秒。
-    async fn wait_until_busy(pie: &Pie) {
-        for _ in 0..200 {
-            if matches!(pie.try_history(), Err(Error::Busy)) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("2 秒内没进到回合里");
-    }
-
-    /// `p.cancel()` 只停**这一支**：在飞的请求被打断 → `Cancelled`，会话归还、下一次 `chat` 照常。
-    #[tokio::test]
-    async fn stop_interrupts_an_inflight_turn() {
-        let dir = std::env::temp_dir().join(format!("pie-stop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = pie_at(&hanging_endpoint(), &dir)
-            .at(&dir.join("ws-stop"))
-            .unwrap();
-
-        let task = {
-            let p = p.clone();
-            tokio::spawn(async move { p.chat("卡住的请求").run().await.map(|o| o.text) })
-        };
-        wait_until_busy(&p).await;
-        // 再等一会儿：让它真的进到 HTTP 请求里（假端点不回话 → 会一直卡着）。
-        // 这条断言是关键——否则测到的只是「回合开头那次取消检查」，不是**在飞打断**。
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!task.is_finished(), "请求应当仍卡在端点那里");
-
-        p.cancel();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(10), task)
-            .await
-            .expect("stop() 之后必须很快返回（不然就是取消没落到会话上）")
-            .expect("任务不该 panic");
-        assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
-
-        // 会话被归还（RAII），而且下一回合能继续用（`stop` 不是粘滞的）
-        assert!(p.try_history().is_ok(), "stop 之后会话要还回来");
-        assert!(
-            p.is_cancelled(),
-            "stop 之后处于“停”的状态（下一次 chat 会把它复位）"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 同一条会话同一时刻只跑一条对话流：第二条立刻 `Busy`（不排队、不静默串行）。
-    #[tokio::test]
-    async fn second_chat_gets_busy_while_the_first_runs() {
-        let dir = std::env::temp_dir().join(format!("pie-busy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = pie_at(&hanging_endpoint(), &dir)
-            .at(&dir.join("ws-busy"))
-            .unwrap();
-
-        let first = {
-            let p = p.clone();
-            tokio::spawn(async move { p.chat("第一条").run().await.map(|o| o.text) })
-        };
-        wait_until_busy(&p).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!first.is_finished(), "第一条应当还卡在请求里");
-
-        // `p.clone()` 是同一段对话的另一个入口 → 撞上 Busy
-        match p.chat("第二条").run().await {
-            Err(Error::Busy) => {}
-            other => panic!("应当 Busy，实际：{:?}", other.map(|o| o.text)),
-        }
-
-        p.cancel();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), first).await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `p.cancel()` 传得到子任务（子会话共享同一个取消信号）→ 在飞的子回合立刻收场。
-    #[tokio::test]
-    async fn cancel_propagates_to_children() {
-        let dir = std::env::temp_dir().join(format!("pie-child-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = pie_at(&hanging_endpoint(), &dir);
-
-        let child = p
-            .fork(Inherit::None, Name::Id("a"))
-            .expect("fork 一个子会话");
-        let running = {
-            let child = child.clone();
-            tokio::spawn(async move { child.chat("干活").await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert!(!running.is_finished(), "子任务应当还卡在请求里");
-
-        p.cancel();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(10), running)
-            .await
-            .expect("取消后必须很快返回（子任务真的被打断了）")
-            .expect("任务本身不该 panic");
-        assert!(
-            got.is_err(),
-            "被取消的子回合应当是 Err，实际：{:?}",
-            got.map(|o| o.text)
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `Inherit::Brief` 的**同前缀**性质：同一份 brief 派出的子任务，system prompt 逐字节相同
-    /// （brief 段对所有子任务一致，每条不同的东西只该出现在最后那句 prompt 里）。
-    #[test]
-    fn brief_children_share_the_same_system_prompt() {
-        let pie = pie();
-        let brief = Brief::new("## 规则\n每条 task 必须有失败模式。");
-        let a = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("a");
-        let b = pie.fork(Inherit::Brief(&brief), Name::Auto).expect("b");
-        // 比 **addendum 那一节**（brief 就落在那儿），不比整份：整份里还有 `runtime`（cwd），
-        // 而别的用例会改进程 cwd —— 那样这条断言会在并行跑时偶发失败。
-        let addendum = |p: &Pie| {
-            p.system_sections()
-                .into_iter()
-                .find(|(name, _)| name == crate::config::ADDENDUM)
-                .map(|(_, text)| text)
-                .unwrap_or_default()
-        };
-        assert_eq!(
-            addendum(&a),
-            addendum(&b),
-            "同一份 brief → 同一段 addendum（同前缀 → 缓存命中）"
-        );
-        assert!(addendum(&a).contains("每条 task 必须有失败模式"));
-        // 与没有 brief 的会话确实不同（brief 真的进去了），且父会话不受影响
-        let plain = pie.build_session(&pie.inner.config, None);
-        assert_ne!(
-            a.history()[0].content_text(),
-            plain.session.context().messages()[0].content_text()
-        );
-        assert!(pie.history().is_empty(), "父不该被 fork 影响");
-    }
-
-    /// 经验包快照：`<子会话>/brief/<sha8>.md`（内容寻址 → 同版 brief 的子任务共享一个文件），
-    /// 子会话 header 里报出 sha —— 产物因此能回答"是哪版经验生成的"。
-    #[tokio::test]
-    async fn brief_snapshot_is_written_and_reported() {
-        let dir = std::env::temp_dir().join(format!("pie-brief-sha-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let brief = Brief::new("规则：场景必须含失败模式");
-        let (url, _seen) = seq_endpoint(&["R0"]);
-        let pie = pie_at(&url, &dir)
-            .at(&dir.join("ws-brief-p"))
-            .expect("建父会话");
-
-        let child = pie
-            .fork(Inherit::Brief(&brief), Name::Id("a"))
-            .expect("fork 一条子会话");
-        child.chat("为 a 做 task").await.expect("一条子任务");
-        let sha = child
-            .with_agent(|s| {
-                s.session
-                    .journal
-                    .header
-                    .brief
-                    .as_ref()
-                    .map(|b| b.sha.clone())
-            })
-            .flatten()
-            .expect("应当报出 brief sha");
-        assert_eq!(sha.len(), 8, "{sha}");
-        let child_dir = child.session_dir().expect("子会话应当落盘");
-        let snap = child_dir.join("brief").join(format!("{sha}.md"));
-        assert!(snap.exists(), "缺快照：{}", snap.display());
-        assert!(std::fs::read_to_string(&snap).unwrap().contains("失败模式"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `brief()`：没有历史就没有可蒸馏的东西。
-    #[tokio::test]
-    async fn brief_needs_history() {
-        let pie = pie();
-        assert!(matches!(pie.brief(500).await, Err(Error::NoConv)));
-    }
-
-    /// `then` 收 async 闭包（`|pie, r| async move { … }`），也收"立刻完成"的 future。
-    #[tokio::test]
-    async fn then_accepts_async_and_ready_closures() {
-        let (url, _seen) = seq_endpoint(&["tick", "done"]);
-        let dir = std::env::temp_dir().join(format!("pie-then-forms-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pie = pie_at(&url, &dir);
-        let out = pie
-            .chat("扩")
-            .then(|_, r| {
-                std::future::ready(if r.answer == "done" {
-                    None
-                } else {
-                    Some("扩".to_string())
-                })
-            })
-            .max_turns(6)
-            .await
-            .unwrap();
-        assert_eq!(out.texts, vec!["tick", "done"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// 含 `then` 的链必须配 `.max_turns(n)`（循环体没有上限就是死循环）——
-    /// 这个检查在租会话**之前**，不留下空会话。
-    #[tokio::test]
-    async fn then_requires_a_turn_cap() {
-        let pie = pie();
-        match pie
-            .chat("再扩")
-            .then(|_, r| std::future::ready(Some(r.answer.to_string())))
-            .run()
-            .await
-        {
-            Err(Error::Args(m)) => assert!(m.contains("max_turns"), "{m}"),
-            other => panic!("应当拒掉，实际：{:?}", other.map(|o| o.texts)),
-        }
-        assert_eq!(pie.session_id(), None);
-    }
-}
+#[path = "pie_tests.rs"]
+mod tests;

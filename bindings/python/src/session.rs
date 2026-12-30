@@ -2,7 +2,7 @@
 //!
 //! # 回合怎么跑（这是整个绑定最要紧的一段）
 //!
-//! `Agent::turn` 是 async 且要推事件。为了**不在 tokio 线程里跑 Python 代码**（那需要跨线程
+//! `Pie::turn` 是 async 且要推事件。为了**不在 tokio 线程里跑 Python 代码**（那需要跨线程
 //! attach GIL、回调抛异常还要跨 FFI 边界处理），这里：
 //!
 //! 1. 把整个回合 `spawn` 到进程级 runtime 上，`on_event` 只往 `mpsc` 推 `Fact`；
@@ -29,7 +29,7 @@ use tokio::sync::Mutex as TokioMutex;
 use pie::cancel::Cancel;
 use pie::context::CompactMode;
 use pie::event::{EventBus, Fact, Subscription};
-use pie::{Agent, TurnInput};
+use pie::{Pie, TurnInput};
 
 use crate::config::PyConfig;
 use crate::llm::PyLlmClient;
@@ -110,13 +110,13 @@ impl PySubscription {
 
 #[pyclass(name = "Session", module = "pie")]
 pub struct PySession {
-    inner: std::sync::Arc<TokioMutex<Agent>>,
+    inner: std::sync::Arc<TokioMutex<Pie>>,
     /// 会话文件路径（构造后就固定；单拎出来是为了不为了读个路径去抢锁）。
     path: String,
-    /// 当前回合的取消句柄（`Agent::cancel_handle`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
+    /// 当前回合的取消句柄（`Pie::cancel_handle`，回合外拿；`Cancel` 内部是 `Arc`，克隆即共享）——
     /// 回合跑着时 `inner` 被锁住，`stop()` 只能靠这份句柄去中断。
     cancel: Cancel,
-    /// 事件出口句柄（`Agent::bus_handle`，构造时拿）——`on()` 靠它订阅，
+    /// 事件出口句柄（`Pie::bus_handle`，构造时拿）——`on()` 靠它订阅，
     /// 于是**不必抢会话锁**（回合跑着时锁在任务手里）。
     bus: EventBus,
     /// `asyncio` 入口登记的事件队列（`aturn` 用；`events()` 读它）。
@@ -125,7 +125,7 @@ pub struct PySession {
 }
 
 impl PySession {
-    pub(crate) fn wrap(agent: Agent) -> Self {
+    pub(crate) fn wrap(agent: Pie) -> Self {
         Self {
             path: agent.session.path.display().to_string(),
             // 取消 / 事件出口句柄要在 `session` 被移进 `Arc` 之前取（字段按书写顺序求值）
@@ -138,7 +138,7 @@ impl PySession {
     }
 
     /// 拿会话锁：**忙就报错，不排队**（排队会在「回调里调同一个 session」时死锁）。
-    fn lock(&self) -> PyResult<tokio::sync::MutexGuard<'_, Agent>> {
+    fn lock(&self) -> PyResult<tokio::sync::MutexGuard<'_, Pie>> {
         self.inner.try_lock().map_err(|_| busy_error())
     }
 
@@ -172,9 +172,9 @@ impl PySession {
         parent: Option<&str>,
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let mut agent = Agent::new(&core_config, dir.as_deref(), llm, tools);
+        let mut agent = Pie::create(&core_config, dir.as_deref(), llm, tools);
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
-        agent.session.journal.header.parent = parent.map(|p| pie::entry::Parent {
+        agent.session.header.parent = parent.map(|p| pie::entry::Parent {
             session: p.to_string(),
         });
         Self::wrap(agent)
@@ -184,7 +184,7 @@ impl PySession {
     #[staticmethod]
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(Agent::staging(&core_config, llm, tools))
+        Self::wrap(Pie::staging(&core_config, llm, tools))
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 V4 `session.jsonl`）。
@@ -196,12 +196,12 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Agent::load(Path::new(path), &core_config, llm, tools)
+        Pie::load(Path::new(path), &core_config, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
 
-    /// **打开一个会话目录**（= Rust `Agent::open`）：已有会话就载入，没有就新建。
+    /// **打开一个会话目录**（= Rust `Pie::open`）：已有会话就载入，没有就新建。
     #[staticmethod]
     fn open(
         path: &str,
@@ -210,7 +210,7 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Agent::open(Path::new(path), &core_config, llm, tools)
+        Pie::open_dir(Path::new(path), &core_config, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -240,7 +240,7 @@ impl PySession {
     #[getter]
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.session.usage)
+        crate::to_py(py, &guard.session.usage.snapshot(guard.session.calls))
     }
 
     #[getter]
@@ -305,7 +305,7 @@ impl PySession {
     ///
     /// 例：模型这一轮什么都没改，就在历史里补一条 assistant 再跑一个 `aturn`（user 提醒），
     /// 让对话读起来是一次真实往来。
-    /// 补一条 **user** 消息（= Rust `Agent::push_user`）：嵌入方拼历史用，不触发请求。
+    /// 补一条 **user** 消息（= Rust `Pie::push_user`）：嵌入方拼历史用，不触发请求。
     fn push_user(&self, text: &str) -> PyResult<()> {
         let mut guard = self.lock()?;
         guard.push_user(text);
@@ -322,7 +322,7 @@ impl PySession {
         Ok(self.lock()?.session.is_durable())
     }
 
-    /// 换工具集（= Rust `Agent::tools`）：之后的回合用这套。
+    /// 换工具集（= Rust `Pie::tools`）：之后的回合用这套。
     fn tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
         let mut guard = self.lock()?;
         guard.tools(tools.inner.clone());
@@ -352,7 +352,7 @@ impl PySession {
     /// 压缩历史（从 V4 压缩记录和工具输出指针还原，dict 列表）。
     fn compaction_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;
-        crate::to_py(py, &guard.session.context().compaction().events)
+        crate::to_py(py, &guard.session.context().compactions())
     }
 
     // ------------------------------------------------------------ 写
@@ -385,7 +385,7 @@ impl PySession {
         Ok(dict.into_any().unbind())
     }
 
-    /// 请求取消当前回合（= Rust `Agent::cancel`；别的线程调也行）。返回是否真的发出了取消。
+    /// 请求取消当前回合（= Rust `Pie::cancel`；别的线程调也行）。返回是否真的发出了取消。
     fn cancel(&self) -> bool {
         // 空闲时（拿得到锁）别乱按 —— 没回合在跑就返回 false（Rust 的 `cancel()` 不看这个）
         if self.inner.try_lock().is_ok() {
@@ -505,7 +505,7 @@ impl PySession {
         reasoning_effort: Option<String>,
         response_format: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        // ① 独占会话（取消信号住在 `Agent` 里，`stop()` 拿句柄直接发）
+        // ① 独占会话（取消信号住在 `Pie` 里，`stop()` 拿句柄直接发）
         let guard = self
             .inner
             .clone()

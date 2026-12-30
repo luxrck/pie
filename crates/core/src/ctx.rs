@@ -1,5 +1,5 @@
 //! 工具和事件处理器共享的会话快照、状态和宿主操作。
-use crate::{state::SessionState, tools::ToolInvoker};
+use crate::{state::State, tools::ToolInvoker};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,7 +10,9 @@ use std::{
 pub struct Ctx {
     pub session: SessionView,
     pub config: Arc<crate::config::Config>,
-    pub state: Arc<SessionState>,
+    pub state: Arc<State>,
+    pub(crate) ui: crate::ui::Ui,
+    pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
     pub cancel: Option<crate::cancel::Cancel>,
     /// 调用者的标识。普通会话事件使用默认值。
     pub call: CallInfo,
@@ -130,11 +132,11 @@ impl Ctx {
 
     /// 随会话持久化的扩展状态，与进程内的临时状态槽分开。
     pub fn extension_state(&self, owner: &str) -> Option<serde_json::Value> {
-        self.state.extension(owner)
+        self.state.get(&format!("extension/{owner}"))
     }
 
     pub fn set_extension_state(&self, owner: &str, data: serde_json::Value) {
-        self.state.commit_extension(owner, data);
+        self.state.set(&format!("extension/{owner}"), data);
     }
 }
 

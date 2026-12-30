@@ -3,7 +3,7 @@ mod trace;
 
 use clap::Parser;
 use pie_core::{
-    Agent,
+    Pie,
     cancel::{Cancel, SIGINT},
     config::{Config, FollowUpMode, REASONING_NONE, THINKING_LEVELS, expand_tilde},
     llm::{Content, LlmClient, Message, RequestOptions},
@@ -474,8 +474,8 @@ async fn run(args: Args) -> Result<(), String> {
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
     let mut agent = match saved.as_deref() {
-        Some(dir) => Agent::new(&config, Some(dir), llm, tools),
-        None => Agent::staging(&config, llm, tools),
+        Some(dir) => Pie::create(&config, Some(dir), llm, tools),
+        None => Pie::staging(&config, llm, tools),
     };
     if agent.session.is_durable() {
         agent.save()?;

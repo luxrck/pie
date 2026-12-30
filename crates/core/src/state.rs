@@ -9,25 +9,14 @@ use serde_json::json;
 
 use crate::sync::LockExt;
 
-/// 会话级状态：**工具/插件状态**（内联，热路径）+ 类型化槽（懒建：读快照 / `exec` 宿主）。
+/// 每个 Pie 一份。JSON 键持久化，类型化对象只活在进程内。
 #[derive(Default)]
-pub struct SessionState {
-    pub(crate) ui: crate::ui::Ui,
-    pub(crate) pending_ops: Mutex<Vec<crate::Op>>,
-    /// 工具 / 插件的裸 JSON（键 = 工具名 / 插件名）；每次工具调用都要取，所以不做成槽。
-    data: Mutex<States>,
-    /// 按类型懒建的槽：现在两个用户 —— `ReadSnapshots`（读快照）与 `ReplSession`
-    /// （`exec` 的长活宿主句柄 + 串行锁，`exec.rs`）。
+pub struct State {
+    data: Mutex<BTreeMap<String, Value>>,
     slots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
-impl SessionState {
-    pub(crate) fn with_ui(ui: crate::ui::Ui) -> Self {
-        Self {
-            ui,
-            ..Self::default()
-        }
-    }
+impl State {
     /// 取本会话里类型 `T` 的共享状态；没有就用 `init` 建一个（**仅第一次**）。
     pub fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
         let mut slots = self.slots.lock_ok();
@@ -64,55 +53,43 @@ impl SessionState {
         drop(extensions);
     }
 
-    pub fn commit(&self, tool: &str, value: Value) {
-        self.data.lock_ok().tools.insert(tool.into(), value);
+    pub fn set(&self, key: &str, value: Value) {
+        self.data.lock_ok().insert(key.into(), value);
     }
-    pub fn get(&self, tool: &str) -> Option<Value> {
-        self.data.lock_ok().tools.get(tool).cloned()
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.data.lock_ok().get(key).cloned()
     }
-    pub fn commit_extension(&self, owner: &str, value: Value) {
-        self.data.lock_ok().hooks.insert(owner.into(), value);
+    pub fn remove(&self, key: &str) -> Option<Value> {
+        self.data.lock_ok().remove(key)
     }
-    pub fn extension(&self, owner: &str) -> Option<Value> {
-        self.data.lock_ok().hooks.get(owner).cloned()
-    }
+
+    /// 工具名与扩展名允许重名。保留原有 session/state 文件分组。
     pub(crate) fn restore(&self, owner: &str, data: &Value) {
-        let mut state = self.data.lock_ok();
+        let mut values = self.data.lock_ok();
         if let Some(tools) = data.get("tools").and_then(Value::as_object) {
-            state.tools.extend(
-                tools
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
+            values.extend(tools.iter().map(|(key, v)| (key.clone(), v.clone())));
         }
-        if let Some(hooks) = data.get("hooks") {
-            state.hooks.insert(owner.into(), hooks.clone());
+        if let Some(value) = data.get("hooks") {
+            values.insert(format!("extension/{owner}"), value.clone());
         }
     }
-    /// 在同一把锁下快照，日志写入在锁外进行。
     pub(crate) fn snapshot(&self, owners: &HashMap<String, String>) -> BTreeMap<String, Value> {
-        let state = self.data.lock_ok();
         let mut out = BTreeMap::<String, Value>::new();
-        for (tool, value) in &state.tools {
-            let owner = owners.get(tool).unwrap_or(tool);
-            out.entry(owner.clone()).or_default()["tools"][tool] = value.clone();
-        }
-        for (owner, value) in &state.hooks {
-            out.entry(owner.clone()).or_default()["hooks"] = value.clone();
+        for (key, v) in self.data.lock_ok().iter() {
+            if let Some(owner) = key.strip_prefix("extension/") {
+                out.entry(owner.into()).or_default()["hooks"] = v.clone();
+            } else {
+                let owner = owners.get(key).unwrap_or(key);
+                out.entry(owner.clone()).or_default()["tools"][key] = v.clone();
+            }
         }
         out
     }
 }
 
-#[derive(Default)]
-struct States {
-    tools: BTreeMap<String, Value>,
-    hooks: BTreeMap<String, Value>,
-}
-
-impl std::fmt::Debug for SessionState {
+impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionState").finish_non_exhaustive()
+        f.debug_struct("State").finish_non_exhaustive()
     }
 }
 
@@ -121,19 +98,19 @@ mod tests {
     use super::*;
     #[test]
     fn snapshot_groups_tools_and_hooks_without_name_collisions() {
-        let state = SessionState::default();
-        state.commit("x", json!(0));
-        state.commit("x", json!(1));
-        state.commit_extension("x", json!(2));
-        state.commit("y", json!(3));
+        let state = State::default();
+        state.set("x", json!(0));
+        state.set("x", json!(1));
+        state.set("extension/x", json!(2));
+        state.set("y", json!(3));
         let owners = HashMap::from([("y".into(), "x".into())]);
         let data = state.snapshot(&owners);
         assert_eq!(data.len(), 1);
         assert_eq!(data["x"], json!({"tools":{"x":1,"y":3},"hooks":2}));
-        let restored = SessionState::default();
+        let restored = State::default();
         restored.restore("x", &data["x"]);
         assert_eq!(restored.snapshot(&owners), data);
         assert_eq!(restored.get("x"), Some(json!(1)));
-        assert_eq!(restored.extension("x"), Some(json!(2)));
+        assert_eq!(restored.get("extension/x"), Some(json!(2)));
     }
 }

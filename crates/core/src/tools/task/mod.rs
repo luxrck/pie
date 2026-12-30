@@ -22,7 +22,7 @@
 //!
 //! ⚠ 排队项**只在内存里**（没建目录、没花过 token）：父进程重启后不会自己起来。这是故意的 ——
 //! 写进账本会留下一个“只有半个 runtime 记录”的目录，`scan()` 会把它当 ended，列表就开始骗人。
-//! ⚠ 池子是**每个 agent 进程各自一份**（`Tasks` 住 `SessionState`）：子 agent 再 fan-out 不受父的
+//! ⚠ 池子是**每个 agent 进程各自一份**（`Tasks` 住 `State`）：子 agent 再 fan-out 不受父的
 //! 上限约束。整棵树的账本仍是一个目录（`children/`），所以 `/task` 看得到别人的 task。
 //! ⚠ `resident` 也占槽位（它是活进程），要 `cancel` 才让位。
 //!

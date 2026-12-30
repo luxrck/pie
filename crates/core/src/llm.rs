@@ -245,7 +245,7 @@ pub struct Message {
     pub thought_ms: Option<u64>,
     /// 产生这条回复的**模型**：**只进会话文件、不进 API**。
     ///
-    /// `/model` 是会话级的（见 `Agent::model`），配置里只有"当前值"——
+    /// `/model` 是会话级的（见 `Pie::model`），配置里只有"当前值"——
     /// 不在消息上留痕，复盘时就回答不了"这条回答是哪个模型跑的"，成本 / 延迟也没法按模型归因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -259,7 +259,7 @@ pub struct Message {
     /// 这条 assistant 回复**自己那一次调用**的用量（对齐 pi 的 `AssistantMessage.usage`）：
     /// **只进会话文件、不进 API**。
     ///
-    /// `UsageTracker`（会话级）是"token 只留最近一次 + calls 累加"的聚合，回答不了
+    /// `Usage`（会话级）是"token 只留最近一次 + calls 累加"的聚合，回答不了
     /// "这一轮花了多少" / "哪个模型花的"；逐条记在这里，才能按轮 / 按模型归因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
@@ -310,7 +310,7 @@ impl Message {
     ///
     /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`LlmError::Incomplete`]）。
     /// **这种消息绝不能进历史** —— 回放时服务端判 `content or tool_calls must be set`（400），
-    /// 于是之后每一轮都失败，整个会话报废。写入口（`Agent::turn`）拦一次，读入口（`Agent::load`）
+    /// 于是之后每一轮都失败，整个会话报废。写入口（`Pie::turn`）拦一次，读入口（`Pie::load`）
     /// 和每次发请求前再清一次（老会话 / 手改过的文件也救得回来）。
     pub fn is_empty_assistant(&self) -> bool {
         self.role == "assistant"
@@ -350,7 +350,7 @@ impl Message {
 
     /// 纯文本 assistant（无 `tool_calls` / `reasoning_content`）。
     ///
-    /// 带工具调用或思考内容的那条得自己设字段（它们在 `Agent::turn` 里由模型返回值填）。
+    /// 带工具调用或思考内容的那条得自己设字段（它们在 `Pie::turn` 里由模型返回值填）。
     pub fn assistant(text: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
@@ -521,7 +521,7 @@ fn api_part(part: &Value) -> Value {
 
 // ---------------------------------------------------------------- 结果与用量
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Usage {
     pub prompt_tokens: Option<i64>,
@@ -532,7 +532,7 @@ pub struct Usage {
     pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct CompletionTokensDetails {
     pub reasoning_tokens: Option<i64>,
@@ -546,35 +546,21 @@ impl Usage {
     }
 }
 
-/// 会话级用量：token 字段是**最近一次** API 上报的值（**不累计求和**——
-/// 上下文是累积的，最近一次的 `prompt_tokens` 就是当前上下文大小），只有 `calls` 累加。
-///
-/// 字段直接落在 session/usage。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UsageTracker {
-    pub prompt_tokens: Option<i64>,
-    pub completion_tokens: Option<i64>,
-    pub total_tokens: Option<i64>,
-    pub prompt_cache_hit_tokens: Option<i64>,
-    pub prompt_cache_miss_tokens: Option<i64>,
-    pub reasoning_tokens: Option<i64>,
-    pub calls: i64,
-}
-
-impl UsageTracker {
-    /// 一次成功请求产生一份新快照。缺失的字段保持未知，只有调用次数累加。
-    #[must_use]
-    pub fn next(&self, usage: &Usage) -> Self {
-        Self {
-            prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.completion_tokens,
-            total_tokens: usage.total_tokens,
-            prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
-            prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
-            reasoning_tokens: usage.reasoning_tokens(),
-            calls: self.calls.saturating_add(1),
-        }
+impl Usage {
+    /// 对外的会话用量沿用扁平结构，API 响应保留 completion_tokens_details。
+    pub fn snapshot(&self, calls: i64) -> Value {
+        let mut v = self.session_fields();
+        v["calls"] = calls.into();
+        v
+    }
+    pub(crate) fn session_fields(&self) -> Value {
+        serde_json::json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens, "total_tokens": self.total_tokens,
+            "prompt_cache_hit_tokens": self.prompt_cache_hit_tokens,
+            "prompt_cache_miss_tokens": self.prompt_cache_miss_tokens,
+            "reasoning_tokens": self.reasoning_tokens()
+        })
     }
 }
 
@@ -886,7 +872,7 @@ impl ResponseFormat {
     }
 }
 
-/// 一次请求的**按次覆盖**（`complete` / `stream` / `Agent::turn` 各收一个）。
+/// 一次请求的**按次覆盖**（`complete` / `stream` / `Pie::turn` 各收一个）。
 ///
 /// 做成 enum 而不是 struct：请求形状是**按协议**分的 —— 现在只有 chat completions 一种；
 /// 将来支持 Responses API（`/v1/responses`，请求体与响应解析都不一样）就是**加一个变体**，

@@ -104,7 +104,7 @@ impl Base {
     }
 }
 
-/// 日志信封由 Journal 分配，正文的字段取决于 type。
+/// 日志信封由 Session 分配，正文的字段取决于 type。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(flatten)]
@@ -146,8 +146,10 @@ pub enum EntryData {
     },
     #[serde(rename = "session/usage")]
     Usage {
-        #[serde(flatten)]
-        usage: crate::llm::UsageTracker,
+        #[serde(default)]
+        calls: i64,
+        #[serde(flatten, with = "session_usage")]
+        usage: crate::llm::Usage,
     },
     #[serde(rename = "session/state")]
     State { owner: String, data: Value },
@@ -404,57 +406,26 @@ impl EntryData {
     }
 }
 
-/// **一整个会话文件**：header + 按写入顺序的 entries（`session.jsonl` 的内存形态）。
-///
-/// 叫 `Journal` 而不是 `Log`：这个仓库里 “log” 已经被告警出口（`crate::notice`，原 `crate::log`）
-/// 和 `tracing` 占着，而这里是**会话的追加式流水**（只 append、按 `parent_id` 串成链）。
-#[derive(Clone, Debug)]
-pub struct Journal {
-    pub header: Header,
-    pub entries: Vec<Entry>,
+/// 导入的日志可能跳号。载入时算一次，追加时保持 O(1)。
+pub(crate) fn id_offset(entries: &[Entry]) -> usize {
+    entries
+        .iter()
+        .filter_map(|e| e.id().strip_prefix('e')?.parse::<usize>().ok())
+        .filter(|&n| n <= isize::MAX as usize)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(entries.len())
 }
 
-impl Journal {
-    /// 当前叶子：最后一条 entry（将来的分支/rewind 由参数覆盖）。
-    pub fn leaf(&self) -> Option<&str> {
-        self.entries.last().map(|e| e.id())
-    }
-
-    /// 下一条 entry 的 id（`e1`、`e2`… 单调递增；单写者 + 文件锁保证唯一）。
-    pub fn next_id(&self) -> String {
-        format!("e{}", self.entries.len() + self.id_offset() + 1)
-    }
-
-    /// 导入的日志可能跳号。Session 加载时计算一次，后续按长度递增。
-    pub(crate) fn id_offset(&self) -> usize {
-        self.entries
-            .iter()
-            .filter_map(|e| e.id().strip_prefix('e')?.parse::<usize>().ok())
-            .filter(|&n| n <= isize::MAX as usize)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(self.entries.len())
-    }
-
-    /// 追加一条：`parent_id` / `id` 自动补齐（只按"最后一条"续链）。
-    pub fn push(&mut self, data: EntryData) -> Result<(), String> {
-        self.push_with_offset(data, self.id_offset())
-    }
-
-    pub(crate) fn push_with_offset(
-        &mut self,
-        data: EntryData,
-        offset: usize,
-    ) -> Result<(), String> {
-        let base = Base::new(
-            format!("e{}", self.entries.len() + offset + 1),
-            self.leaf().map(str::to_owned),
-        );
-        let entry = Entry { base, data };
-        entry.validate()?;
-        self.entries.push(entry);
-        Ok(())
-    }
+pub(crate) fn push(entries: &mut Vec<Entry>, offset: usize, data: EntryData) -> Result<(), String> {
+    let base = Base::new(
+        format!("e{}", entries.len() + offset + 1),
+        entries.last().map(|e| e.id().to_owned()),
+    );
+    let entry = Entry { base, data };
+    entry.validate()?;
+    entries.push(entry);
+    Ok(())
 }
 
 /// 只读 header（`-r` 选会话 / 判父子不需要整份日志）。
@@ -471,7 +442,7 @@ pub fn read_header(path: &Path) -> Option<Header> {
 }
 
 /// 只读快照。读者（包括 fork 子会话）不能修剪父日志。
-pub fn read(path: &Path) -> Result<Journal, String> {
+pub fn read(path: &Path) -> Result<(Header, Vec<Entry>), String> {
     read_snapshot(path).map(|(journal, _)| journal)
 }
 
@@ -483,7 +454,7 @@ pub(crate) struct Cursor {
     needs_lf: bool,
 }
 
-pub(crate) fn read_snapshot(path: &Path) -> Result<(Journal, Cursor), String> {
+pub(crate) fn read_snapshot(path: &Path) -> Result<((Header, Vec<Entry>), Cursor), String> {
     let mut bytes = Vec::new();
     {
         let mut file =
@@ -503,16 +474,16 @@ pub(crate) fn read_snapshot(path: &Path) -> Result<(Journal, Cursor), String> {
     ))
 }
 
-pub fn parse(text: &str) -> Result<Journal, String> {
+pub fn parse(text: &str) -> Result<(Header, Vec<Entry>), String> {
     parse_prefix(text).map(|(journal, _)| journal)
 }
 
 /// 返回完整记录及其字节边界。只有未换行的末条记录允许因 EOF 不完整。
-pub fn parse_prefix(text: &str) -> Result<(Journal, usize), String> {
+pub fn parse_prefix(text: &str) -> Result<((Header, Vec<Entry>), usize), String> {
     parse_bytes(text.as_bytes())
 }
 
-fn parse_bytes(bytes: &[u8]) -> Result<(Journal, usize), String> {
+fn parse_bytes(bytes: &[u8]) -> Result<((Header, Vec<Entry>), usize), String> {
     let mut header = None;
     let mut entries = Vec::new();
     let mut valid = 0;
@@ -548,28 +519,22 @@ fn parse_bytes(bytes: &[u8]) -> Result<(Journal, usize), String> {
         valid += piece.len();
     }
     let header = header.ok_or_else(|| "空文件或不完整的 header".to_string())?;
-    Ok((Journal { header, entries }, valid))
+    Ok(((header, entries), valid))
 }
 
 /// 直接操作日志的调用方也走相同的写入协议。Session 持有游标，无需逐条重读。
 pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
     entry.validate()?;
-    let (journal, cursor) = read_snapshot(path)?;
-    if journal.entries.iter().any(|e| e.id() == entry.id()) {
+    let ((header, entries), cursor) = read_snapshot(path)?;
+    if entries.iter().any(|e| e.id() == entry.id()) {
         return Err(format!("重复的 entry id: {}", entry.id()));
     }
     if let Some(parent) = &entry.base().parent_id
-        && !journal.entries.iter().any(|e| e.id() == parent)
+        && !entries.iter().any(|e| e.id() == parent)
     {
         return Err(format!("parent_id 指向不存在的 entry: {parent}"));
     }
-    commit(
-        path,
-        Some(cursor),
-        &journal.header,
-        std::slice::from_ref(entry),
-    )
-    .map(|_| ())
+    commit(path, Some(cursor), &header, std::slice::from_ref(entry)).map(|_| ())
 }
 
 pub fn create(path: &Path, header: &Header) -> Result<(), String> {
@@ -705,26 +670,43 @@ pub struct Projection {
 }
 
 /// 投影一遍。`leaf = None` → 用最后一条 entry。
-pub fn project(log: &Journal, leaf: Option<&str>) -> Result<Projection, String> {
-    project_inner(log, leaf, true)
+pub fn project(
+    header: &Header,
+    entries: &[Entry],
+    leaf: Option<&str>,
+) -> Result<Projection, String> {
+    project_inner(header, entries, leaf, true)
 }
 
 /// 未压缩的消息序列。逻辑删除对历史和上下文都生效。
-pub fn history(log: &Journal, leaf: Option<&str>) -> Result<Vec<Message>, String> {
-    project_inner(log, leaf, false).map(|p| p.messages)
+pub fn history(
+    header: &Header,
+    entries: &[Entry],
+    leaf: Option<&str>,
+) -> Result<Vec<Message>, String> {
+    project_inner(header, entries, leaf, false).map(|p| p.messages)
 }
-pub(crate) fn fork_history(log: &Journal, leaf: &str) -> Result<Vec<Message>, String> {
-    history(log, Some(leaf))
+pub(crate) fn fork_history(
+    header: &Header,
+    entries: &[Entry],
+    leaf: &str,
+) -> Result<Vec<Message>, String> {
+    history(header, entries, Some(leaf))
 }
 
 /// 在当前有效消息序列上按追加顺序执行。区间端点可以是较早的压缩结果。
-fn project_inner(log: &Journal, leaf: Option<&str>, compact: bool) -> Result<Projection, String> {
+fn project_inner(
+    header: &Header,
+    entries: &[Entry],
+    leaf: Option<&str>,
+    compact: bool,
+) -> Result<Projection, String> {
     use EntryData::*;
     let mut out = Projection {
-        cwd: Some(log.header.cwd.clone()),
+        cwd: Some(header.cwd.clone()),
         ..Default::default()
     };
-    for e in walk(log, leaf)? {
+    for e in walk(entries, leaf)? {
         let position = |id: &str| {
             out.ids
                 .iter()
@@ -795,14 +777,14 @@ fn project_inner(log: &Journal, leaf: Option<&str>, compact: bool) -> Result<Pro
 }
 
 /// 从 leaf 回溯出时间正序的 path。
-pub(crate) fn walk<'a>(log: &'a Journal, leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
-    let by_id: HashMap<&str, &Entry> = log.entries.iter().map(|e| (e.id(), e)).collect();
-    if by_id.len() != log.entries.len() {
+pub(crate) fn walk<'a>(entries: &'a [Entry], leaf: Option<&str>) -> Result<Vec<&'a Entry>, String> {
+    let by_id: HashMap<&str, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
+    if by_id.len() != entries.len() {
         return Err("会话日志包含重复的 entry id".into());
     }
     let leaf = match leaf {
         Some(id) => id,
-        None => match log.entries.last() {
+        None => match entries.last() {
             Some(e) => e.id(),
             None => return Ok(Vec::new()),
         },
@@ -848,6 +830,22 @@ pub(crate) fn local_timestamp(d: std::time::Duration) -> String {
     )
 }
 
+mod session_usage {
+    use crate::llm::{CompletionTokensDetails, Usage};
+    use serde::{Deserialize, Serialize};
+    pub fn serialize<S: serde::Serializer>(usage: &Usage, s: S) -> Result<S::Ok, S::Error> {
+        usage.session_fields().serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Usage, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let reasoning_tokens = value["reasoning_tokens"].as_i64();
+        let mut usage: Usage = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        if reasoning_tokens.is_some() {
+            usage.completion_tokens_details = Some(CompletionTokensDetails { reasoning_tokens });
+        }
+        Ok(usage)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,15 +854,12 @@ mod tests {
         Header::new("s1", "/tmp")
     }
 
-    fn log(items: Vec<EntryData>) -> Journal {
-        let mut log = Journal {
-            header: header(),
-            entries: vec![],
-        };
+    fn log(items: Vec<EntryData>) -> (Header, Vec<Entry>) {
+        let mut entries = vec![];
         for data in items {
-            log.push(data).unwrap();
+            push(&mut entries, 0, data).unwrap();
         }
-        log
+        (header(), entries)
     }
     fn user(text: &str) -> EntryData {
         EntryData::from_message(Message::user(text))
@@ -878,9 +873,9 @@ mod tests {
             tokens_before: Some(50),
         }
     }
-    fn encode(j: &Journal) -> String {
-        let mut text = serde_json::to_string(&j.header).unwrap();
-        for e in &j.entries {
+    fn encode(j: &(Header, Vec<Entry>)) -> String {
+        let mut text = serde_json::to_string(&j.0).unwrap();
+        for e in &j.1 {
             text.push('\n');
             text.push_str(&serde_json::to_string(e).unwrap());
         }
@@ -907,6 +902,7 @@ mod tests {
                 sections: vec![],
             },
             Usage {
+                calls: 0,
                 usage: Default::default(),
             },
             State {
@@ -926,7 +922,7 @@ mod tests {
         let back = parse(&raw).unwrap();
         assert_eq!(encode(&back), raw);
         assert!(raw.contains("message/context") && !raw.contains("\"role\""));
-        let p = project(&back, None).unwrap();
+        let p = project(&back.0, &back.1, None).unwrap();
         assert_eq!(p.title.as_deref(), Some("saved"));
         assert_eq!(p.cwd.as_deref(), Some("/tmp/dir"));
         assert_eq!(p.model.as_deref(), Some("llm"));
@@ -959,19 +955,19 @@ mod tests {
             },
         ]);
         let log = parse(&encode(&log)).unwrap();
-        let tool = project(&log, Some("e5")).unwrap();
+        let tool = project(&log.0, &log.1, Some("e5")).unwrap();
         assert_eq!(tool.messages[1].content_text(), "short");
         assert_eq!(tool.messages[1].tool_call_id.as_deref(), Some("call"));
-        let turn = project(&log, Some("e6")).unwrap();
+        let turn = project(&log.0, &log.1, Some("e6")).unwrap();
         assert_eq!(turn.messages[1].content_text(), "turn");
         assert_eq!(turn.ids[1].as_deref(), Some("e6"));
-        let p = project(&log, None).unwrap();
+        let p = project(&log.0, &log.1, None).unwrap();
         assert_eq!(p.title.as_deref(), Some("keep"));
         assert_eq!(p.ids, vec![Some("e7".into())]);
         assert_eq!(p.messages[0].content_text(), "session");
         assert_eq!(p.messages[0].role, "system");
         assert_eq!(p.prompts, 1);
-        let raw = history(&log, None).unwrap();
+        let raw = history(&log.0, &log.1, None).unwrap();
         assert_eq!(raw.len(), 3);
         assert_eq!(raw[1].content_text(), "raw");
     }
@@ -984,7 +980,7 @@ mod tests {
                 EntryData::TurnCompaction(range("e1", "e1", "x")),
                 EntryData::SessionCompaction(range(from, to, "bad")),
             ]);
-            assert!(project(&j, None).is_err());
+            assert!(project(&j.0, &j.1, None).is_err());
         }
     }
     #[test]
@@ -1021,7 +1017,7 @@ mod tests {
                 .unwrap_err()
                 .contains("v3")
         );
-        assert_eq!(parse(&(raw + "\n{\"id\":")).unwrap().entries.len(), 1);
+        assert_eq!(parse(&(raw + "\n{\"id\":")).unwrap().1.len(), 1);
         assert!(serde_json::from_str::<Entry>(r#"{"type":"compaction/session","id":"e1","timestamp":"x","range":["a","b"],"folded":2,"path":"x"}"#).is_err());
     }
     #[test]
@@ -1035,11 +1031,11 @@ mod tests {
             data: user("hi"),
         };
         assert!(append(&path, &e).is_err());
-        assert!(read(&path).unwrap().entries.is_empty());
+        assert!(read(&path).unwrap().1.is_empty());
         e.base.parent_id = None;
         append(&path, &e).unwrap();
         assert!(append(&path, &e).is_err());
-        assert_eq!(read(&path).unwrap().next_id(), "e2");
+        assert_eq!(read(&path).unwrap().1[0].id(), "e1");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

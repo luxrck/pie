@@ -6,11 +6,11 @@
 //!   - [`config`]  —— 配置加载/保存 + 分层 system prompt + 全局记忆种子（绑定在用）
 //!   - [`llm`]     —— OpenAI 兼容客户端（reqwest + 手写 SSE，无 SDK）+ 重试 + Files API（绑定在用）
 //!   - [`tools`]   —— read / edit / writ / bash（结构体即参数：一个工具 = 一个结构体）
-//!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::SessionState`）；传输层 `repl::host` 与驱动 `driver.py` 在 `src/repl/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
+//!   - `exec` —— 会话内持久的 IPython（长活子进程，状态挂 `state::State`）；传输层 `repl::host` 与驱动 `driver.py` 在 `src/repl/`；基础能力（不是 cargo feature），`--tools core,exec` 才装。
 //!   - [`cli`] —— 会话/图片文件的列表与维护（`pie sessions` / `files list|gc` 的数据源；绑定在用）
 //!   - `state`   —— **内部**：会话级状态（工具的长活对象 + 会话自己派生数据；`exec` 的块落盘那一条也住这儿）
 //!   - [`session`] —— 会话持久化和恢复
-//!   - [`Agent`] —— 模型、工具和单轮执行入口
+//!   - [`Pie`] —— 模型、工具和单轮执行入口
 //!   - [`context`] —— 模型上下文、三级压缩与落盘指针（绑定在用 `CompactMode`）
 //!   - [`event`] —— 域事件订阅、公开通知与单轮输出帧。
 //!   - [`ctx`] —— 工具和扩展共用的会话快照与状态。
@@ -24,7 +24,6 @@ pub mod ctx;
 pub mod op;
 pub use ctx::Ctx;
 pub use op::{Op, Receipt};
-mod agent;
 /// **内部模块**（`pub(crate)`）：平台专场（OHOS 兜底）。
 pub(crate) mod arch;
 pub(crate) mod attach;
@@ -53,9 +52,11 @@ pub mod notice;
 pub(crate) mod pie;
 pub(crate) mod prompt;
 pub mod repl;
+mod sdk;
 pub mod session;
 /// **内部模块**（`pub(crate)`）：会话级状态（工具的长活对象等）。
-pub(crate) mod state;
+mod state;
+pub use state::State;
 /// **内部模块**（`pub(crate)`）：数据根的落盘原语；对外只经 `config::Storage` 暴露。
 pub(crate) mod storage;
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
@@ -66,9 +67,9 @@ pub mod tools;
 /// **内部模块**（`pub(crate)`）：会话目录树（`IDLE_MARKER` 等）；对外经 `tools::task` 再用。
 pub(crate) mod tree;
 mod turn;
-pub use agent::{Agent, ModelCatalog};
+pub use pie::{ModelCatalog, Pie};
 pub use session::Session;
-pub use turn::TurnInput;
+pub use turn::{TurnInput, TurnOutput};
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
 ///
@@ -91,8 +92,8 @@ pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };
 pub use llm::ResponseFormat;
-pub use pie::{
-    Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, LlmOptions, Name, Pie, Prompt,
+pub use sdk::{
+    Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, LlmOptions, Name, Prompt,
     Round,
 };
 
@@ -159,7 +160,7 @@ pub(crate) mod test_trace {
 pub mod frontend {
     pub use crate::header::strip_headers;
     pub use crate::inbox::{Inbox, Source};
-    pub use crate::state::SessionState;
+    pub use crate::state::State;
     pub use crate::sync::LockExt;
     #[cfg(feature = "wasm")]
     pub use crate::wasm::{KeyInput, WasmExtensions};

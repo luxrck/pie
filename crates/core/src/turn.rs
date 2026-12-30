@@ -1,4 +1,4 @@
-//! 单轮执行。Turn 管理循环与事件顺序，Host 在步骤边界应用变更。
+//! 单轮执行。Turn 管理循环与事件顺序，每步使用已提交的只读快照。
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,6 +8,7 @@ use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, FollowUpMode};
 use crate::context::Context;
 use crate::event::{Event, EventBus, Topic, TurnStatus};
+use crate::llm::Usage;
 use crate::llm::{
     ChunkEvent, Content, LlmClient, LlmError, LlmResult, Message, RequestOptions, ToolCall,
 };
@@ -224,34 +225,50 @@ impl FollowUp {
     }
 }
 
-/// 会话提供的操作。上下文只读，模型结果和成批工具结果在操作返回前提交。
-pub(crate) trait Host {
-    /// 空历史上的重试返回 false，跳过循环。
-    async fn prepare(&mut self, input: TurnInput) -> Result<bool, LlmError>;
-    fn apply(&mut self) -> &Context;
-    async fn steer(&mut self, id: String, text: String, files: Vec<InputFile>) -> bool;
-    fn auto_compact(&mut self) -> &Context;
-    async fn request(&mut self, step: Step<'_>) -> Result<Option<LlmResult>, LlmError>;
-    /// 整批结果按调用顺序提交。返回 true 表示执行中断。
-    async fn run_tools(&mut self, calls: &[ToolCall], parallel: bool, origin: &str) -> bool;
-    fn record_cancel(&mut self);
-    fn flush(&mut self);
-}
-
+/// 单轮只负责步骤调度。执行方在每一步提交后交还新的快照。
 pub(crate) struct Turn<'a> {
     pub bus: EventBus,
     pub cancel: Cancel,
     pub follow_up: FollowUp,
     pub max_steps: Option<usize>,
-    pub parallel: bool,
     pub options: RequestOptions<'a>,
 }
 
+/// 同一个上下文可以派生多个请求，回复提交前不修改它。
+pub(crate) enum Step<'a> {
+    Input(TurnInput),
+    Steer(PendingInput, Option<String>),
+    Model(Request<'a>),
+    Recovery,
+}
+
+/// 执行中的上下文所有权在步骤间转交。回合结束后无需再复制历史。
+#[derive(Debug)]
+pub struct TurnOutput {
+    pub context: Arc<Context>,
+    pub answer: String,
+    pub usage: Usage,
+    pub calls: i64,
+    pub steps: usize,
+    pub status: TurnStatus,
+}
+
+/// 一步的结果。模型返回工具调用时，整批工具结果必须先提交再继续。
+pub(crate) struct Progress {
+    pub context: Arc<Context>,
+    pub answer: Option<String>,
+    pub usage: Option<Usage>,
+}
+
 impl Turn<'_> {
-    pub async fn run(self, host: &mut impl Host, mut input: TurnInput) -> Result<String, LlmError> {
-        let started = Instant::now();
+    pub async fn run(
+        self,
+        context: Arc<Context>,
+        mut input: TurnInput,
+        mut advance: impl AsyncFnMut(Arc<Context>, Step<'_>) -> Result<Progress, LlmError>,
+    ) -> Result<TurnOutput, LlmError> {
         let bus = &self.bus;
-        self.cancel.reset();
+        let started = Instant::now();
         let user = match &mut input {
             TurnInput::Queued(item) => {
                 let _ = (&mut item.announced).await;
@@ -260,48 +277,48 @@ impl Turn<'_> {
             TurnInput::User(text, _) => Some((text, None)),
             _ => None,
         };
-        if let Some((text, id)) = user {
-            let mode = id.as_ref().map(|_| FollowUpMode::Queue);
-            if let Err(error) = submitted(bus, text, mode) {
-                self.follow_up.finish(TurnStatus::Failed);
-                if let Some(id) = id {
-                    bus.emit(Topic::InputRemoved, || json!({"input_id":id,"error":error}));
-                }
-                return Err(LlmError::Protocol(error));
+        if let Some((text, id)) = user
+            && let Err(error) = submitted(bus, text, id.map(|_| FollowUpMode::Queue))
+        {
+            self.follow_up.finish(TurnStatus::Failed);
+            if let Some(id) = id {
+                bus.emit(Topic::InputRemoved, || json!({"input_id":id,"error":error}));
             }
+            return Err(LlmError::Protocol(error));
         }
-
         let id = bus.id("t");
         self.follow_up.start(&id);
         bus.emit(
             Topic::TurnStarted,
             || json!({"turn_id":id,"retry":matches!(input,TurnInput::Retry)}),
         );
+        let mut steps = 0;
         let mut status = TurnStatus::Completed;
-        let mut steps = 0usize;
         let mut step_started = None;
-        let mut cycles = 0usize;
-        let mut answer = None;
-
-        // 所有返回路径统一经过下方收尾，包括扩展拒绝、请求失败和用户取消。
+        let mut calls = 0;
+        let mut usage = Usage::default();
         let result = async {
-            let user_input = matches!(input, TurnInput::User(..) | TurnInput::Queued(_));
-            match host.prepare(input).await {
-                Ok(true) => {}
-                Ok(false) => return Ok(String::new()),
-                Err(_) if user_input && self.cancel.is_cancelled() => {
-                    // 上传附件时取消，用户消息尚未入账。
-                    status = TurnStatus::Cancelled;
-                    return Ok(CANCEL_TEXT.to_owned());
+            let mut progress = advance(context, Step::Input(input)).await?;
+            let mut cycles = 0;
+            loop {
+                let mut context = progress.context;
+                if let Some(last) = progress.usage {
+                    usage = last;
+                    calls += 1;
                 }
-                Err(e) => return Err(e),
-            }
-
-            while !self.cancel.is_cancelled() {
-                let context = host.apply();
+                if self.cancel.is_cancelled() {
+                    status = TurnStatus::Cancelled;
+                    return Ok((context, CANCEL_TEXT.to_owned()));
+                }
+                if let Some(answer) = progress.answer.take() {
+                    if self.follow_up.close_if_idle() {
+                        return Ok((context, answer));
+                    }
+                    progress.answer = Some(answer);
+                }
                 if self.max_steps.is_some_and(|limit| cycles >= limit) {
                     status = TurnStatus::MaxStepsReached;
-                    return Ok(context
+                    let answer = context
                         .messages()
                         .iter()
                         .rev()
@@ -313,52 +330,40 @@ impl Turn<'_> {
                             }
                             _ => None,
                         })
-                        .unwrap_or_default());
+                        .unwrap_or_default();
+                    return Ok((context, answer));
                 }
-
-                // 只有工具结果全部提交后才接收引导。排队消息由下一轮领取。
+                // 仅在整批结果入账后接受 steer。queue 仍由下一轮取走。
                 while !self.cancel.is_cancelled() {
-                    let Some(item) = self.follow_up.next_steer(answer.is_some()) else {
+                    let Some(mut item) = self.follow_up.next_steer(progress.answer.is_some())
+                    else {
                         break;
                     };
-                    let PendingInput {
-                        id,
-                        mut text,
-                        mode,
-                        files,
-                        announced,
-                    } = item;
-                    let _ = announced.await;
-                    if let Err(error) = submitted(bus, &mut text, Some(mode)) {
-                        bus.emit(Topic::InputRemoved, || json!({"input_id":id,"error":error}));
+                    let _ = (&mut item.announced).await;
+                    if let Err(error) = submitted(bus, &mut item.text, Some(item.mode)) {
+                        bus.emit(
+                            Topic::InputRemoved,
+                            || json!({"input_id":item.id,"error":error}),
+                        );
                         continue;
                     }
-                    if host.steer(id, text, files).await {
-                        answer = None;
-                    }
+                    let next = advance(context, Step::Steer(item, progress.answer.take())).await?;
+                    context = next.context;
+                    progress.answer = next.answer;
                 }
                 if self.cancel.is_cancelled() {
-                    break;
+                    status = TurnStatus::Cancelled;
+                    return Ok((context, CANCEL_TEXT.to_owned()));
                 }
-                // 回答之后收到的引导全部被撤回或拒绝，沿用已有回答。
-                if let Some(text) = answer.take() {
-                    return Ok(text);
+                if let Some(text) = progress.answer {
+                    return Ok((context, text));
                 }
-
-                // 恢复未完成的工具批次占用一次循环预算，不增加模型请求步数。
                 cycles += 1;
-                if let Some(calls) = host.auto_compact().pending_calls() {
-                    let calls = calls.to_vec();
-                    crate::notice::warn(format!(
-                        "历史里有 {} 个还没执行的 tool_call：先补跑这批工具（不是新任务）",
-                        calls.len()
-                    ));
-                    if host.run_tools(&calls, self.parallel, "recovery").await {
-                        break;
-                    }
+                if context.pending_calls().is_some() {
+                    crate::notice::warn("恢复历史中未完成的工具调用".to_owned());
+                    progress = advance(context, Step::Recovery).await?;
                     continue;
                 }
-
                 steps += 1;
                 step_started = Some(Instant::now());
                 let input = bus
@@ -366,53 +371,38 @@ impl Turn<'_> {
                     .map_err(LlmError::Protocol)?;
                 validate(&input)?;
                 if self.cancel.is_cancelled() {
-                    break;
+                    status = TurnStatus::Cancelled;
+                    return Ok((context, CANCEL_TEXT.to_owned()));
                 }
-                let step = Step {
+                let request = Request {
                     input,
                     options: self.options,
                     bus,
                     cancel: &self.cancel,
                 };
-                let Some(reply) = host.request(step).await? else {
-                    break;
-                };
-                if reply.tool_calls.is_empty() {
-                    let text = reply.content.unwrap_or_default();
-                    if self.follow_up.close_if_idle() {
-                        return Ok(text);
-                    }
-                    answer = Some(text);
-                } else if host
-                    .run_tools(&reply.tool_calls, self.parallel, "model")
-                    .await
-                {
-                    break;
+                progress = advance(context, Step::Model(request)).await?;
+                if self.cancel.is_cancelled() {
+                    status = TurnStatus::Cancelled;
                 }
                 finish_step(bus, &id, steps, status, step_started.take());
             }
-            status = TurnStatus::Cancelled;
-            host.record_cancel();
-            Ok(CANCEL_TEXT.to_owned())
         }
         .await;
-
         if result.is_err() {
             status = TurnStatus::Failed;
         }
         self.follow_up.finish(status);
         finish_step(bus, &id, steps, status, step_started);
-        host.flush();
-        bus.emit(Topic::TurnCompleted, || {
-            json!({
-                "turn_id": id,
-                "status": status,
-                "steps": steps,
-                "error": result.as_ref().err().map(ToString::to_string),
-                "elapsed_ms": started.elapsed().as_millis()
-            })
-        });
-        result
+        bus.emit(Topic::TurnCompleted,||json!({"turn_id":id,"status":status,"steps":steps,
+            "error":result.as_ref().err().map(ToString::to_string),"elapsed_ms":started.elapsed().as_millis()}));
+        result.map(|(context, answer)| TurnOutput {
+            context,
+            answer,
+            usage,
+            calls,
+            steps,
+            status,
+        })
     }
 }
 
@@ -473,14 +463,14 @@ fn submitted(bus: &EventBus, input: &mut String, mode: Option<FollowUpMode>) -> 
 }
 
 /// 一次 step/started 的输入在重试时保持不变。请求只借用上下文，成功后交由会话提交。
-pub(crate) struct Step<'a> {
+pub(crate) struct Request<'a> {
     pub input: Event,
     pub options: RequestOptions<'a>,
     bus: &'a EventBus,
     cancel: &'a Cancel,
 }
 
-impl Step<'_> {
+impl Request<'_> {
     pub async fn run(
         &self,
         context: &Context,
@@ -644,199 +634,135 @@ mod tests {
         assert!(tool.thought_ms.is_some());
     }
 
-    struct TestHost {
-        context: Context,
-        inputs: FollowUp,
-        log: Vec<String>,
-    }
-
-    impl Host for TestHost {
-        async fn prepare(&mut self, _: TurnInput) -> Result<bool, LlmError> {
-            Ok(true)
-        }
-
-        fn apply(&mut self) -> &Context {
-            self.log.push("apply".into());
-            &self.context
-        }
-
-        async fn steer(&mut self, _: String, text: String, _: Vec<InputFile>) -> bool {
-            self.log.push(text);
-            true
-        }
-
-        fn auto_compact(&mut self) -> &Context {
-            &self.context
-        }
-
-        async fn request(&mut self, _: Step<'_>) -> Result<Option<LlmResult>, LlmError> {
-            let first = !self.log.iter().any(|item| item == "request");
-            self.log.push("request".into());
-            Ok(Some(if first {
-                LlmResult {
-                    tool_calls: vec![ToolCall::default()],
-                    ..Default::default()
-                }
-            } else {
-                LlmResult {
-                    content: Some("done".into()),
-                    ..Default::default()
-                }
-            }))
-        }
-
-        async fn run_tools(&mut self, _: &[ToolCall], parallel: bool, origin: &str) -> bool {
-            assert!(parallel);
-            self.log.push(origin.into());
-            self.inputs
-                .submit(None, FollowUpMode::Queue, "later".into(), vec![])
-                .unwrap();
-            self.inputs
-                .submit(None, FollowUpMode::Steer, "correct".into(), vec![])
-                .unwrap();
-            self.log.push("tools completed".into());
-            false
-        }
-
-        fn record_cancel(&mut self) {
-            self.log.push("cancelled".into());
-        }
-
-        fn flush(&mut self) {
-            self.log.push("flush".into());
-        }
-    }
-
-    fn setup() -> (Turn<'static>, TestHost) {
+    fn setup() -> (Turn<'static>, Arc<Context>) {
         let bus = EventBus::new();
-        let inputs = FollowUp::new(bus.clone());
-        let host = TestHost {
-            inputs: inputs.clone(),
-            context: Context::new(SystemPrompt::verbatim("test")),
-            log: vec![],
-        };
         let turn = Turn {
+            follow_up: FollowUp::new(bus.clone()),
             bus,
             cancel: Cancel::default(),
-            follow_up: inputs,
             max_steps: Some(3),
-            parallel: true,
             options: RequestOptions::default(),
         };
-        (turn, host)
+        (turn, Arc::new(Context::new(SystemPrompt::verbatim("test"))))
     }
 
     #[tokio::test]
     async fn steer_waits_for_tools_and_queue_waits_for_the_next_turn() {
-        let (turn, mut host) = setup();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _sub = turn
-            .bus
-            .sink("*", move |event| {
-                if matches!(
-                    event.topic,
-                    Topic::TurnStarted
-                        | Topic::StepStarted
-                        | Topic::StepCompleted
-                        | Topic::TurnCompleted
-                ) {
-                    tx.send(event.topic).unwrap();
+        let (turn, context) = setup();
+        let inputs = turn.follow_up.clone();
+        let mut log = vec![];
+        let before = context.clone();
+        let output = turn
+            .run(context, "start".into(), async |mut ctx, step| {
+                let mut answer = None;
+                let mut usage = None;
+                match step {
+                    Step::Input(_) => log.push("start"),
+                    Step::Model(_) if log.len() == 1 => {
+                        inputs
+                            .submit(None, FollowUpMode::Queue, "later".into(), vec![])
+                            .unwrap();
+                        inputs
+                            .submit(None, FollowUpMode::Steer, "correct".into(), vec![])
+                            .unwrap();
+                        log.push("tools complete");
+                        usage = Some(Usage::default());
+                    }
+                    Step::Steer(item, _) => {
+                        assert_eq!(item.text, "correct");
+                        Arc::make_mut(&mut ctx).append(Message::user(item.text), None);
+                        log.push("correct");
+                    }
+                    Step::Model(_) => {
+                        answer = Some("done".into());
+                        usage = Some(Usage::default());
+                        log.push("answer");
+                    }
+                    Step::Recovery => unreachable!(),
                 }
+                Ok(Progress {
+                    context: ctx,
+                    answer,
+                    usage,
+                })
             })
-            .unwrap();
-        let answer = turn
-            .run(&mut host, TurnInput::User("start".into(), vec![]))
             .await
             .unwrap();
-        assert_eq!(answer, "done");
-        assert_eq!(
-            host.log,
-            [
-                "apply",
-                "request",
-                "model",
-                "tools completed",
-                "apply",
-                "correct",
-                "request",
-                "flush"
-            ]
-        );
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            [
-                Topic::TurnStarted,
-                Topic::StepStarted,
-                Topic::StepCompleted,
-                Topic::StepStarted,
-                Topic::StepCompleted,
-                Topic::TurnCompleted,
-            ]
-        );
-        assert_eq!(host.inputs.next_turn(false).unwrap().text, "later");
-        assert!(host.inputs.next_turn(false).is_none());
+        assert_eq!(log, ["start", "tools complete", "correct", "answer"]);
+        assert_eq!(before.messages().len(), 1);
+        assert_eq!(output.context.messages()[1].content_text(), "correct");
+        assert_eq!((output.steps, output.calls), (2, 2));
+        assert_eq!(output.answer, "done");
+        assert_eq!(inputs.next_turn(false).unwrap().text, "later");
+        assert!(inputs.next_turn(false).is_none());
     }
 
     #[tokio::test]
     async fn cancellation_during_step_started_finishes_the_step_before_the_turn() {
-        let (turn, mut host) = setup();
+        let (turn, context) = setup();
         let cancel = turn.cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let _sub = turn
             .bus
-            .sink("*", move |event| match event.topic {
+            .sink("*", move |ev| match ev.topic {
                 Topic::StepStarted => cancel.cancel(),
                 Topic::StepCompleted | Topic::TurnCompleted => {
-                    tx.send((event.topic, event.data["status"].clone()))
-                        .unwrap();
+                    tx.send((ev.topic, ev.data["status"].clone())).unwrap()
                 }
-                _ => {}
+                _ => (),
             })
             .unwrap();
-        let answer = turn
-            .run(&mut host, TurnInput::User("task".into(), vec![]))
+        let output = turn
+            .run(context, "task".into(), async |context, step| {
+                assert!(matches!(step, Step::Input(_)));
+                Ok(Progress {
+                    context,
+                    usage: None,
+                    answer: None,
+                })
+            })
             .await
             .unwrap();
-        assert_eq!(answer, CANCEL_TEXT);
-        assert_eq!(host.log, ["apply", "cancelled", "flush"]);
-        assert!(!host.inputs.active());
+        assert_eq!(output.answer, CANCEL_TEXT);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [
                 (Topic::StepCompleted, json!("cancelled")),
-                (Topic::TurnCompleted, json!("cancelled")),
+                (Topic::TurnCompleted, json!("cancelled"))
             ]
         );
     }
 
     #[tokio::test]
     async fn recovery_uses_the_budget_without_starting_a_model_step() {
-        let (mut turn, mut host) = setup();
+        let (mut turn, mut context) = setup();
         turn.max_steps = Some(1);
-        host.context.append(
+        Arc::make_mut(&mut context).append(
             Message {
                 tool_calls: Some(vec![ToolCall::default()]),
                 ..Message::assistant("last answer")
             },
             None,
         );
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _sub = turn
-            .bus
-            .sink("turn/completed", move |event| {
-                tx.send(event.data.clone()).unwrap()
+        let mut recovered = false;
+        let out = turn
+            .run(context, TurnInput::Retry, async |context, step| {
+                match step {
+                    Step::Input(_) => (),
+                    Step::Recovery => recovered = true,
+                    _ => unreachable!(),
+                }
+                Ok(Progress {
+                    context,
+                    answer: None,
+                    usage: None,
+                })
             })
+            .await
             .unwrap();
-        let answer = turn.run(&mut host, TurnInput::Retry).await.unwrap();
-        assert_eq!(answer, "last answer");
-        assert_eq!(
-            host.log,
-            ["apply", "recovery", "tools completed", "apply", "flush"]
-        );
-        let completed = rx.try_recv().unwrap();
-        assert_eq!(completed["steps"], 0);
-        assert_eq!(completed["status"], "max_steps_reached");
-        assert!(host.inputs.next_turn(false).is_none());
-        assert_eq!(host.inputs.next_turn(true).unwrap().text, "correct");
+        assert!(recovered);
+        assert_eq!(out.answer, "last answer");
+        assert_eq!(out.steps, 0);
+        assert_eq!(out.status, TurnStatus::MaxStepsReached);
     }
 }

@@ -7,7 +7,7 @@ pub struct SystemNoteContext<'a> {
     pub name: &'a str,
     pub cwd: &'a Path,
     pub config: &'a toml::Table,
-    pub(crate) state: &'a crate::state::SessionState,
+    pub(crate) state: &'a crate::state::State,
 }
 
 pub type SystemNote = Arc<dyn Fn(&SystemNoteContext<'_>) -> Option<String> + Send + Sync>;
@@ -87,7 +87,7 @@ impl Registry {
         self
     }
 
-    pub(crate) fn capabilities(&self, cwd: &Path, state: &crate::state::SessionState) -> String {
+    pub(crate) fn capabilities(&self, cwd: &Path, state: &crate::state::State) -> String {
         let empty = toml::Table::new();
         let mut lines = Vec::new();
         let mut groups = BTreeMap::<&str, (Option<String>, Vec<String>)>::new();

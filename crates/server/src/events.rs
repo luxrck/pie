@@ -1,7 +1,7 @@
-//! Projection under one short lock. Neither cancellation nor snapshots need the Agent lock.
+//! Projection under one short lock. Neither cancellation nor snapshots need the Pie lock.
 use super::{Output, Value, json};
 use pie_core::{
-    Agent,
+    Pie,
     event::{Fact, Topic},
     session::visible_message,
     ui::{Answer, AskKind, Msg, Notice, TabOp},
@@ -94,7 +94,7 @@ impl View {
             statuses: BTreeMap::new(),
         }
     }
-    pub fn refresh(&mut self, s: &Agent) {
+    pub fn refresh(&mut self, s: &Pie) {
         let reasoning = self.reasoning;
         self.messages = s
             .session
@@ -108,7 +108,7 @@ impl View {
             .collect();
         self.state = json!({
             "follow_up":s.config.follow_up,"title":s.session.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
-            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage,
+            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage.snapshot(s.session.calls),
             "reported_total_tokens":s.session.reported_total(),"context_tokens":s.session.context_tokens(),
             "context_window":s.config.effective_context_window(),"tools":s.registry.names()
         });

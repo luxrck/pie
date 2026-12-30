@@ -259,7 +259,7 @@ impl ReplArgs {
         };
         let host = guard.as_ref().expect("已启动解释器");
         let key = ctx.stream_key().to_string();
-        let ui = ctx.state.ui.clone();
+        let ui = ctx.ui.clone();
         host.on_event(Arc::new(move |value: &serde_json::Value| {
             if value.get("event").and_then(serde_json::Value::as_str) == Some("stream")
                 && let Some(chunk) = value.get("chunk").and_then(serde_json::Value::as_str)
@@ -934,10 +934,7 @@ for i, line in enumerate(sys.stdin):
         assert!(out.body.content.contains("42 [0, 0, 1]"), "{out:?}");
         assert!(!tmp.join("session").exists());
         let log = crate::entry::read(&dir.join("children/exec/session.jsonl")).unwrap();
-        assert_eq!(
-            crate::entry::walk(&log, None).unwrap().len(),
-            log.entries.len()
-        );
+        assert_eq!(crate::entry::walk(&log.1, None).unwrap().len(), log.1.len());
         assert!(
             std::fs::read_to_string(dir.join("children/exec/session.jsonl"))
                 .unwrap()

@@ -1301,7 +1301,7 @@ mod tests {
             .install(Registry::empty(Default::default()).with_tool::<crate::tools::Read>("read"))
             .expect("装不进注册表（重名？）");
 
-        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Agent::turn`），测试里手动接一份。
+        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Pie::turn`），测试里手动接一份。
         let ctx = Ctx {
             call: crate::ctx::CallInfo {
                 name: tool.name.clone(),
@@ -1586,7 +1586,7 @@ mod tests {
             .install(Registry::empty(Default::default()).with_tool::<crate::tools::Bash>("bash"))
             .expect("装不进注册表");
 
-        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Agent::turn`），测试里手动接一份。
+        // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Pie::turn`），测试里手动接一份。
         let ctx = || Ctx {
             call: crate::ctx::CallInfo {
                 name: tool.name.clone(),

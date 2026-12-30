@@ -13,7 +13,7 @@
 //! | 通道 | 何时生效 | 用途 |
 //! | --- | --- | --- |
 //! | [`crate::cancel::Cancel`] | **立即** | 停止 / Esc |
-//! | `Inbox` | **回合边界**（`Agent::drain_inbox`） | 递话 / steer / 追加任务 |
+//! | `Inbox` | **回合边界**（`Pie::drain_inbox`） | 递话 / steer / 追加任务 |
 //!
 //! 消息**不落盘**：一旦被 drain 就变成 `session.jsonl` 里的消息（带
 //! [`Message::source`](crate::llm::Message)）；没 drain 就崩 = 丢（它还没生效，丢了是对的）。
@@ -273,7 +273,7 @@ fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::pat
     ROUTES.lock_ok()
 }
 
-/// 登记一条会话（`Agent::attach_routes` 调；进程内可见）。
+/// 登记一条会话（`Pie::attach_routes` 调；进程内可见）。
 pub fn route(dir: &std::path::Path, inbox: Inbox) {
     routes().insert(normalize(dir), inbox);
 }
@@ -315,7 +315,7 @@ pub fn resolve(
     sessions_root: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     let me = normalize(me);
-    let root = crate::pie::tree_root(&me).to_path_buf();
+    let root = crate::sdk::tree_root(&me).to_path_buf();
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if to == "lead" || crate::config::name_of(&root) == to {
         candidates.push(root.clone());
@@ -610,7 +610,7 @@ impl Inbox {
     }
 
     /// 多个接收者同时醒来时，没抢到消息的继续等到自己的超时。
-    pub(crate) async fn recv(&self, timeout: Duration) -> Option<InboxMsg> {
+    pub async fn recv(&self, timeout: Duration) -> Option<InboxMsg> {
         self.wait_for(timeout, || self.take()).await
     }
 

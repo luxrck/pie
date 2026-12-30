@@ -37,7 +37,7 @@ use crate::llm::{Compaction, Content, Message, ToolCall};
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
 pub const ERROR_TURN_PREFIX: &str = "[请求失败] ";
 
-/// 这条消息是「请求失败」的收尾消息（`Agent::push_error_turn` 写的）吗？
+/// 这条消息是「请求失败」的收尾消息（`Pie::push_error_turn` 写的）吗？
 ///
 /// 它只是一条**本地记账**（让 user 不悬空），不是模型说过的话；所以重试前要清掉，
 /// 不然模型把上一句回答当成一段报错文本。
@@ -65,23 +65,6 @@ fn placeholder_assistant() -> Message {
 /// 图片不计数）。历史只增不减 → 超过了每轮都 400，所以要在本地把最老的降级掉。
 pub(crate) const MAX_DOCUMENT_PARTS: usize = 20;
 
-/// 压缩相关的一切：事件流水 + 窗口块 + 水位是否过时。
-///
-/// 这些字段的生命周期一致（`load` 一起重建、`save` 一起用、
-/// `maybe_compact_tracked` 一起改），所以住一个结构里。
-#[derive(Debug, Clone, Default)]
-pub struct CompactionState {
-    /// 已发生的压缩事件（每条落盘成 `compaction/*`；复盘 / 窗口登记靠它）。
-    pub events: Vec<CompactEvent>,
-    /// 历史窗口块（会话级压缩产出）：由 `compaction/*` 里的 `Session` 变体重建。
-    pub windows: Vec<PathBuf>,
-    /// 水位（`Session::usage` 的 `prompt_tokens`）**已经过时**：自上次 API 上报以后发生过压缩。
-    ///
-    /// 压缩是「换表示」（轮次原文落盘 + 指针/摘要），**服务端报告的那个数不会跟着变** ——
-    /// 拿旧数字再判一次水位就会立刻再压一次。所以压缩 / `/clear` 之后一律**先等一次新上报**。
-    pub(crate) watermark_stale: bool,
-}
-
 /// 当前轮次可使用的消息视图。完整转录和追加日志由 Session 管理。
 /// 消息和本地 entry ID 始终成对更新，外部只读。
 #[derive(Debug, Clone)]
@@ -91,7 +74,10 @@ pub struct Context {
     pub(crate) prompt: SystemPrompt,
     /// 上次写入日志的提示词，用于计算分节增量。
     logged: SystemPrompt,
-    pub(crate) compaction: CompactionState,
+    pub(crate) compactions: Vec<CompactEvent>,
+    pub(crate) windows: Vec<PathBuf>,
+    /// 压缩后旧请求的 token 数已经失效，等下一次成功上报。
+    pub(crate) watermark_stale: bool,
     pub(crate) prefix_len: usize,
     // 就地修改不会增加日志长度，展开历史的缓存还要比较此版本。
     pub(crate) revision: u64,
@@ -105,7 +91,9 @@ impl Context {
             ids: vec![None],
             logged: prompt.clone(),
             prompt,
-            compaction: CompactionState::default(),
+            compactions: vec![],
+            windows: vec![],
+            watermark_stale: false,
             prefix_len: 0,
             revision: 0,
         }
@@ -115,8 +103,12 @@ impl Context {
         &self.messages
     }
 
-    pub fn compaction(&self) -> &CompactionState {
-        &self.compaction
+    pub fn compactions(&self) -> &[CompactEvent] {
+        &self.compactions
+    }
+
+    pub fn windows(&self) -> &[PathBuf] {
+        &self.windows
     }
 
     #[cfg(test)]
@@ -246,11 +238,7 @@ impl Context {
     }
 
     pub(crate) fn tokens(&self, reported: Option<i64>) -> Option<i64> {
-        if self.compaction.watermark_stale {
-            None
-        } else {
-            reported
-        }
+        if self.watermark_stale { None } else { reported }
     }
 
     /// mode 为空时按水位触发，手动压缩和溢出恢复使用显式模式。
@@ -289,9 +277,9 @@ impl Context {
         };
         debug_assert_eq!(self.messages.len(), self.ids.len());
         if stats.tools > 0 || stats.turns > 0 {
-            self.compaction.watermark_stale = true;
+            self.watermark_stale = true;
         }
-        self.compaction.events.extend_from_slice(&events);
+        self.compactions.extend_from_slice(&events);
         (stats, events, ops)
     }
 
@@ -322,9 +310,9 @@ impl Context {
             reported.map(|t| t.max(0) as usize),
         )?;
         if let Some((path, event)) = archived {
-            self.compaction.watermark_stale = true;
-            self.compaction.events.push(event);
-            self.compaction.windows.push(path);
+            self.watermark_stale = true;
+            self.compactions.push(event);
+            self.windows.push(path);
             self.prefix_len = 0;
         }
         let ops = tracked.ops;
@@ -375,10 +363,10 @@ impl Context {
     }
 
     pub(crate) fn rebase(&mut self, fix: impl Fn(&Path) -> PathBuf) {
-        for w in &mut self.compaction.windows {
+        for w in &mut self.windows {
             *w = fix(w);
         }
-        for e in &mut self.compaction.events {
+        for e in &mut self.compactions {
             match e {
                 crate::event::CompactEvent::Tool { path, .. }
                 | crate::event::CompactEvent::Turn { path, .. }
@@ -705,7 +693,7 @@ fn render_window(header: String, body: &str) -> String {
 /// 写进会话目录的 `windows/` 成一块窗口块，并按「system + 各窗口摘要」重开窗口。
 /// 返回（新块路径, 流水事件）；没有可归档的内容 → `Ok(None)`；落盘失败 → `Err`（调用方**不动窗口**）。
 ///
-/// ⚠ **只有用户手动触发**（`Agent::clear` ← `/clear`）：换窗口会让当前轮的工作记忆
+/// ⚠ **只有用户手动触发**（`Pie::clear` ← `/clear`）：换窗口会让当前轮的工作记忆
 /// （刚读的文件、跑的命令）只剩摘要，自动做会让模型莫名「失忆」—— 所以自动压缩只做
 /// 工具级（level 1）/ 轮次级（level 2），这一级留给用户。
 ///
@@ -1657,7 +1645,7 @@ mod tests {
         let _g = env_lock();
         let dir = pie_dir_tmp("spill");
         let full = raw(&long_body(200), "bash");
-        // 这正是 `Agent::turn` 回填工具结果时做的事：标工具级元数据，顺手产一条事件
+        // 这正是 `Pie::turn` 回填工具结果时做的事：标工具级元数据，顺手产一条事件
         let mut msg = Message::tool_result("c1", "bash", "line 1\n...\nline 200\n");
         msg.compaction = Some(Compaction::tool(&full));
         assert_eq!(

@@ -12,7 +12,7 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use pie::Agent;
+use pie::Pie;
 use pie::llm::{LlmClient, Purpose, RequestOptions};
 use pie::tools::{Registry, tools_from_spec};
 use pie::{cli, config, context};
@@ -703,7 +703,7 @@ async fn run(cli: Cli) -> i32 {
     let mode = cli.mode;
 
     /// 只有文本模式需要逐段输出。非流式答案由 dump_result 一次写出。
-    fn stream_output(agent: &Agent, mode: Mode) -> Option<pie::event::Subscription> {
+    fn stream_output(agent: &Pie, mode: Mode) -> Option<pie::event::Subscription> {
         if mode != Mode::Text {
             return None;
         }
@@ -864,9 +864,9 @@ async fn run(cli: Cli) -> i32 {
     }
 
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
-    // 回合循环现在就在 `Agent::turn` 里（原 loop.rs 已并入）；
+    // 回合循环现在就在 `Pie::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut agent = Agent::staging(&config, client, registry);
+    let mut agent = Pie::staging(&config, client, registry);
     let _output = stream_output(&agent, mode);
     match agent
         .turn(
@@ -976,7 +976,7 @@ fn sessions_main(
 }
 
 /// 流式文本只补换行，非流式文本和结构化输出在回合结束后一次打印。
-fn result_text(agent: &Agent, answer: &str, mode: Mode, stream: Option<bool>) -> String {
+fn result_text(agent: &Pie, answer: &str, mode: Mode, stream: Option<bool>) -> String {
     match mode {
         Mode::Text if stream.unwrap_or(true) => String::new(),
         Mode::Text => answer.to_owned(),
@@ -984,7 +984,7 @@ fn result_text(agent: &Agent, answer: &str, mode: Mode, stream: Option<bool>) ->
             "answer": answer,
             "session": agent.session.path.display().to_string(),
             "turns": agent.session.turn_count,
-            "usage": agent.session.usage,
+            "usage": agent.session.usage.snapshot(agent.session.calls),
         })
         .to_string(),
         Mode::Transcript => {
@@ -995,7 +995,7 @@ fn result_text(agent: &Agent, answer: &str, mode: Mode, stream: Option<bool>) ->
 }
 
 /// 把结果和用量报告分别写到 stdout 和 stderr。
-fn dump_result(agent: &Agent, answer: &str, mode: Mode, stat: bool, stream: Option<bool>) {
+fn dump_result(agent: &Pie, answer: &str, mode: Mode, stat: bool, stream: Option<bool>) {
     println!("{}", result_text(agent, answer, mode, stream));
     if stat {
         // 走 stderr：stdout 的语义只有「结果」（与 `--mode json` 共存不打架）
@@ -1359,9 +1359,9 @@ fn open_session(
     raw: Option<&str>,
     llm: LlmClient,
     registry: Registry,
-) -> Result<Agent, String> {
+) -> Result<Pie, String> {
     // `-r`（无参）：挑「上次」那条 —— 先看同一个 cwd，再看同一个 workspace（项目根），
-    // 都没有 = 没找到 → 新建。策略在 `cli::latest_session`，`Agent` 只负责 `load`
+    // 都没有 = 没找到 → 新建。策略在 `cli::latest_session`，`Pie` 只负责 `load`
     if resume {
         let cwd = std::env::current_dir()
             .ok()
@@ -1388,7 +1388,7 @@ fn open_session(
             }
         }
         match found {
-            Some(path) => return Agent::load(&path, config, llm, registry),
+            Some(path) => return Pie::load(&path, config, llm, registry),
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
@@ -1438,7 +1438,7 @@ fn open_session(
         }
     });
     let Some(path) = &dir else {
-        return Ok(Agent::new(config, None, llm, registry));
+        return Ok(Pie::create(config, None, llm, registry));
     };
     // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
     // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
@@ -1448,13 +1448,13 @@ fn open_session(
             path.display()
         ));
     }
-    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Agent::open` 里（它会先查撞车）。
+    // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Pie::open` 里（它会先查撞车）。
     // TUI 的 /cd 会改变进程 cwd，日志和租约必须始终指向打开时的目录。
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let agent = Agent::open(&path, config, llm, registry)?;
+    let agent = Pie::open_dir(&path, config, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
-    if agent.session.journal.header.parent.is_some() {
+    if agent.session.header.parent.is_some() {
         pie::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
     }
     Ok(agent)
@@ -1629,7 +1629,7 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let agent = Agent::staging(&config, llm, tools);
+        let agent = Pie::staging(&config, llm, tools);
 
         assert_eq!(
             result_text(&agent, "答案", Mode::Text, None),

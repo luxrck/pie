@@ -166,7 +166,7 @@ impl Registry {
         }
     }
 
-    /// 造一个**可调用的句柄**（[`ToolHandle`]，`Agent::tool` 给扩展的入口）：
+    /// 造一个**可调用的句柄**（[`ToolHandle`]，`Pie::tool` 给扩展的入口）：
     /// 定义与私有参数默认值都从这一条注册项里填，调用方只管给 `ctx`。
     pub fn handle(&self, name: &str, ctx: Ctx) -> Option<ToolHandle> {
         let plugin = self.get(name)?;

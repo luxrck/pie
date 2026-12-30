@@ -29,22 +29,34 @@ use crate::pie_error;
 #[pyclass(name = "Pie", module = "pie", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyPie {
-    pub inner: Pie,
+    inner: std::sync::Arc<tokio::sync::RwLock<Pie>>,
+    cancel: pie::cancel::Cancel,
 }
 
 impl PyPie {
-    /// `tools(None | "read,ls" | pie.Registry)` → 一张 `Registry`（`PyPie.tools` 与 `child` 共用）。
-    fn tools_of(&self, tools: Option<&Bound<'_, PyAny>>) -> PyResult<pie::tools::Registry> {
-        crate::tools::registry_from_py(self.inner.config(), tools)
+    // Python 回调允许重入，忙时立即报错，不能阻塞持有 GIL 的线程。
+    pub(crate) fn read(&self) -> PyResult<tokio::sync::OwnedRwLockReadGuard<Pie>> {
+        self.inner
+            .clone()
+            .try_read_owned()
+            .map_err(|_| pie_error(pie::Error::Busy))
     }
-
-    fn configured(inner: Pie) -> Self {
+    pub(crate) fn write(&self) -> PyResult<tokio::sync::OwnedRwLockWriteGuard<Pie>> {
+        self.inner
+            .clone()
+            .try_write_owned()
+            .map_err(|_| pie_error(pie::Error::Busy))
+    }
+    fn configured(mut inner: Pie) -> Self {
         let tools = crate::tools::configured_tools(inner.config());
-        Self::wrap(inner.tools(tools))
+        inner.tools(tools);
+        Self::wrap(inner)
     }
-
     pub(crate) fn wrap(inner: Pie) -> Self {
-        Self { inner }
+        Self {
+            cancel: inner.cancel_handle(),
+            inner: std::sync::Arc::new(tokio::sync::RwLock::new(inner)),
+        }
     }
 }
 
@@ -55,8 +67,8 @@ impl PyPie {
     #[pyo3(signature = (config=None))]
     fn new(config: Option<&crate::PyConfig>) -> PyResult<Self> {
         let inner = match config {
-            Some(c) => Pie::from_config(c.inner.clone()),
-            None => Pie::new(),
+            Some(c) => Pie::new(c.inner.clone()),
+            None => Pie::new(pie::config::Config::load(None).map_err(pie_error)?),
         }
         .map_err(pie_error)?;
         Ok(Self::configured(inner))
@@ -90,7 +102,7 @@ impl PyPie {
             temperature,
             model,
         };
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let judged = match parsed {
                 Err(reason) => pie::Judgement::failed(reason, opts.threshold),
@@ -133,32 +145,36 @@ impl PyPie {
             temperature,
             model,
         };
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         let judged = py.detach(|| crate::runtime().block_on(pie.judge(&rubric, &ev, opts)));
         Ok(PyJudgement { inner: judged })
     }
 
     /// 换默认模型（返回**新** `Pie`；原来那个不变）。
-    fn model(&self, id: &str) -> Self {
-        Self::wrap(self.inner.clone().model(id))
+    fn model<'py>(slf: PyRef<'py, Self>, id: &str) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.model(id);
+        Ok(slf)
     }
 
     /// 换默认思考深度（`"none"` / `"off"` = 关掉）。
-    fn reasoning_effort(&self, level: &str) -> Self {
-        Self::wrap(self.inner.clone().reasoning_effort(level))
+    fn reasoning_effort<'py>(slf: PyRef<'py, Self>, level: &str) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.reasoning_effort(level);
+        Ok(slf)
     }
 
     /// 采样温度（`p.temperature(0.2)`；**按次**发给服务端，`None` = 用后端默认）。
     ///
     /// ⚠ 与 `max_tokens` 一样是**这个 `Pie` 之后的每次请求**都用（会话与 `llm()` 两条路都吃）；
     /// 输入预算仍按 `reserved_tokens` 算，所以 `max_tokens` 调小只是更保守，不会放宽预算。
-    fn temperature(&self, value: f32) -> Self {
-        Self::wrap(self.inner.clone().temperature(value))
+    fn temperature<'py>(slf: PyRef<'py, Self>, value: f32) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.temperature(value);
+        Ok(slf)
     }
 
     /// 输出上限（= 请求体的 `max_tokens`；按次覆盖配置里的 `reserved_tokens`）。
-    fn max_tokens(&self, n: i64) -> Self {
-        Self::wrap(self.inner.clone().max_tokens(n))
+    fn max_tokens<'py>(slf: PyRef<'py, Self>, n: i64) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.max_tokens(n);
+        Ok(slf)
     }
 
     /// **给同一棵树里的另一条 agent 递话**（父→子 / 子→父 / 兄弟）：返回收件箱 id。
@@ -171,7 +187,7 @@ impl PyPie {
     #[cfg(feature = "asyncio")]
     fn send(&self, py: Python<'_>, to: String, messages: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
-        let inner = self.inner.clone();
+        let inner = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             inner
                 .send(&to, prompt)
@@ -192,10 +208,10 @@ impl PyPie {
     /// —— 改提示词就靠它；不给就是默认那套分层拼装。
     fn chat(&self, messages: &Bound<'_, PyAny>) -> PyResult<PyChat> {
         let msgs = messages_from_py(messages)?;
-        Ok(PyChat::new(self.inner.clone()).chain_messages(msgs))
+        Ok(PyChat::new(self.clone()).chain_messages(msgs))
     }
 
-    /// **注入一条上下文**（= Rust `Agent::inject`，落盘为 `message/context`）。
+    /// **注入一条上下文**（= Rust `Pie::inject`，落盘为 `message/context`）。
     ///
     /// 模型看得到、用户没说过：投影成一条 `synthetic` user 消息（**不计轮数、不当标题**），
     /// `-r` 之后还在。`display=False` → 界面不画（请求里照样带着）。
@@ -203,23 +219,21 @@ impl PyPie {
     /// ⚠ 只在**回合边界**用（别在工具执行中间插，会打断 `tool_calls` 的配对）。
     #[pyo3(signature = (custom_type, text, display=true))]
     fn inject(&self, custom_type: &str, text: &str, display: bool) -> PyResult<()> {
-        self.inner
-            .inject(custom_type, text, display)
-            .map_err(pie_error)?;
+        self.write()?.inject(custom_type, text, display);
         Ok(())
     }
 
     /// 当前 system prompt（渲染后，= 发出去的 `messages[0]`）；还没会话 → `""`。
     ///
     /// 确认"模型到底看到了什么"就看它（`p.system_prompt()`），不用翻历史。
-    fn system_prompt(&self) -> String {
-        self.inner.system_prompt()
+    fn system_prompt(&self) -> PyResult<String> {
+        Ok(self.read()?.system_prompt())
     }
 
     /// 当前 system prompt 的**分节**（`[{name, text}, …]`，顺序即渲染顺序）。
     fn system_sections(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let rows: Vec<serde_json::Value> = self
-            .inner
+            .read()?
             .system_sections()
             .into_iter()
             .map(|(name, text)| serde_json::json!({"name": name, "text": text}))
@@ -228,41 +242,38 @@ impl PyPie {
     }
 
     /// 这条会话一共问了几次模型（= `Session.usage.calls`）。
-    fn steps(&self) -> usize {
-        self.inner.steps()
+    fn steps(&self) -> PyResult<usize> {
+        Ok(self.read()?.steps())
     }
 
     /// 会话历史（dict 列表，字段与 JSONL 一致）；还没会话 → 空列表。
     fn history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        crate::to_py(py, &self.inner.history())
+        crate::to_py(py, &self.read()?.history())
     }
 
     /// 会话 id（还没会话 → `None`）。
-    fn session_id(&self) -> Option<String> {
-        self.inner.session_id()
+    fn session_id(&self) -> PyResult<Option<String>> {
+        Ok(self.read()?.session_id())
     }
 
     /// 会话目录（还没会话 / 临时会话 → `None`）。
-    fn session_dir(&self) -> Option<String> {
-        self.inner.session_dir().map(|p| p.display().to_string())
+    fn session_dir(&self) -> PyResult<Option<String>> {
+        Ok(self.read()?.session_dir().map(|p| p.display().to_string()))
     }
 
     /// 手动压缩（= Rust `Pie::compact`）：`mode` = `"auto"` / `"tools"` / `"turns"`，不看水位。
     #[pyo3(signature = (mode=None))]
     fn compact(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<Py<PyAny>> {
-        let got = self
-            .inner
-            .compact(match mode.unwrap_or("auto") {
-                "auto" => pie::context::CompactMode::Auto,
-                "tools" => pie::context::CompactMode::Tools,
-                "turns" => pie::context::CompactMode::Turns,
-                other => {
-                    return Err(crate::pie_error(format!(
-                        "未知的压缩模式 {other:?}（auto / tools / turns）"
-                    )));
-                }
-            })
-            .map_err(pie_error)?;
+        let got = self.write()?.compact(match mode.unwrap_or("auto") {
+            "auto" => pie::context::CompactMode::Auto,
+            "tools" => pie::context::CompactMode::Tools,
+            "turns" => pie::context::CompactMode::Turns,
+            other => {
+                return Err(crate::pie_error(format!(
+                    "未知的压缩模式 {other:?}（auto / tools / turns）"
+                )));
+            }
+        });
         let d = PyDict::new(py);
         d.set_item("tools", got.tools)?;
         d.set_item("turns", got.turns)?;
@@ -272,44 +283,48 @@ impl PyPie {
 
     /// `/clear`（= Rust `Pie::clear`）：整窗口归档，开新窗口。返回归档掉的消息条数。
     fn clear(&self) -> PyResult<usize> {
-        self.inner.clear().map_err(pie_error)
+        self.write()?.clear().map_err(pie_error)
     }
 
     /// 每条 item 的步数上限（= Rust `Pie::max_steps`）：对派生句柄上的每次 `chat` 都成立。
-    fn max_steps(&self, n: usize) -> Self {
-        Self::wrap(self.inner.clone().max_steps(n))
+    fn max_steps<'py>(slf: PyRef<'py, Self>, n: usize) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.max_steps(n);
+        Ok(slf)
     }
 
     /// 工具并行（= Rust `Pie::parallel_tools`）。
-    fn parallel_tools(&self, on: bool) -> Self {
-        Self::wrap(self.inner.clone().parallel_tools(on))
+    fn parallel_tools<'py>(slf: PyRef<'py, Self>, on: bool) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.parallel_tools(on);
+        Ok(slf)
     }
 
     /// 是否把记忆拼进 system prompt（= Rust `Pie::memory`）：`False` = 全局 `memory.md`
     /// 与项目 `MEMORY.md` 那节整跳（`AGENTS.md` / `SYSTEM.md` 不受影响）。
     ///
     /// ⚠ 提示词在建会话 / 重建时才重拼：已有会话不会跑到一半换掉提示词。
-    fn memory(&self, on: bool) -> Self {
-        Self::wrap(self.inner.clone().memory(on))
+    fn memory<'py>(slf: PyRef<'py, Self>, on: bool) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.memory(on);
+        Ok(slf)
     }
 
     /// 本会话的用量（= Rust `Pie::session_usage`）；还没会话 → `None`。
     fn session_usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.session_usage() {
-            Some(u) => crate::to_py(py, &u),
-            None => Ok(py.None()),
+        let pie = self.read()?;
+        if pie.session_id().is_none() {
+            return Ok(py.None());
         }
+        crate::to_py(py, &pie.session.usage.snapshot(pie.session.calls))
     }
 
     /// 严格版历史（= Rust `Pie::try_history`）：没会话 → 抛错；正忙 → 抛错。
     fn try_history(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let got = self.inner.try_history().map_err(pie_error)?;
+        let got = self.read()?.history();
         crate::to_py(py, &got)
     }
 
     fn on(&self, kind: &str, callback: Py<PyAny>) -> PyResult<crate::session::PySubscription> {
         let sub = self
-            .inner
+            .read()?
             .on(kind, crate::event::handler(callback))
             .map_err(pie_error)?;
         Ok(crate::session::PySubscription {
@@ -318,17 +333,17 @@ impl PyPie {
     }
 
     /// 配置快照（= Rust `Pie::config`）。
-    fn config(&self) -> crate::config::PyConfig {
-        crate::config::PyConfig {
-            inner: self.inner.config().clone(),
-        }
+    fn config(&self) -> PyResult<crate::config::PyConfig> {
+        Ok(crate::config::PyConfig {
+            inner: self.read()?.config().clone(),
+        })
     }
 
     /// 一套内置工具集（按当前配置派生；= Rust `Pie::builtin_tools`）。
-    fn builtin_tools(&self) -> crate::PyRegistry {
-        crate::PyRegistry {
-            inner: crate::tools::configured_tools(self.inner.config()),
-        }
+    fn builtin_tools(&self) -> PyResult<crate::PyRegistry> {
+        Ok(crate::PyRegistry {
+            inner: crate::tools::configured_tools(self.read()?.config()),
+        })
     }
 
     /// **宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
@@ -336,8 +351,8 @@ impl PyPie {
     ///
     /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。
     /// `exec` 内核用它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`）。
-    fn announce(&self) -> bool {
-        self.inner.announce()
+    fn announce(&self) -> PyResult<bool> {
+        Ok(self.write()?.announce_inline())
     }
 
     /// 一条**临时副本**（= Rust `Pie::ephemeral`）：同配置、空会话槽。
@@ -345,16 +360,16 @@ impl PyPie {
     /// 在上面 `chat(..)` 能跑（多轮也行），但会话是**临时**的 —— 不落盘、无回执、
     /// 不进 `children/`。`pie.batch(..)` 的每条 item 拿到的就是它。
     /// 要可复盘的子会话用 `p.spawn(..)`。
-    fn ephemeral(&self) -> PyPie {
-        PyPie::wrap(self.inner.ephemeral())
+    fn ephemeral(&self) -> PyResult<PyPie> {
+        Ok(PyPie::wrap(self.read()?.ephemeral()))
     }
 
     /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）：
     /// workspace = `ws`（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取），
     /// 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用当前 `Pie` 的配置。
     fn at(&self, dir: std::path::PathBuf) -> PyResult<Self> {
-        self.inner
-            .clone()
+        self.read()?
+            .ephemeral()
             .attach(dir.as_path(), Attach::New)
             .map(Self::wrap)
             .map_err(pie_error)
@@ -365,8 +380,8 @@ impl PyPie {
     /// ⚠ 旧版本这里是“从 `ws/.pie_session/` 恢复”：那个固定目录已经取消，
     /// 会话一律在 `<ws>/.pie/sessions/<id>/` 下。
     fn load(&self, ws: std::path::PathBuf) -> PyResult<Self> {
-        self.inner
-            .clone()
+        self.read()?
+            .ephemeral()
             .attach(ws.as_path(), Attach::Latest)
             .map(Self::wrap)
             .map_err(pie_error)
@@ -396,7 +411,8 @@ impl PyPie {
     ///
     /// 跨项目请另开一条：`Pie.open(repo, Attach::New)` —— 改 ws 只会让「会话在 ws1、行为按 ws2」。
     fn cwd(&self, dir: std::path::PathBuf) -> PyResult<()> {
-        self.inner.cwd(dir.as_path()).map_err(pie_error)
+        self.write()?.cwd(dir.as_path());
+        Ok(())
     }
 
     /// 派生**一条独立对话**（子任务用）：`mode="none"`（默认，空上下文）/ `"forked"`（带父历史）/
@@ -417,7 +433,7 @@ impl PyPie {
                     brief.ok_or_else(|| pie_error("mode=\"brief\" 需要 brief=…（经验包正文）"))?;
                 // 生命周期：Brief 得活到 fork 调用结束，所以先落到局部
                 let b = pie::Brief::new(text);
-                return fork_with(&self.inner, name, pie::Inherit::Brief(&b))
+                return fork_with(&mut *self.write()?, name, pie::Inherit::Brief(&b))
                     .map(Self::wrap)
                     .map_err(pie_error);
             }
@@ -427,7 +443,7 @@ impl PyPie {
                 )));
             }
         };
-        fork_with(&self.inner, name, how)
+        fork_with(&mut *self.write()?, name, how)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -440,7 +456,7 @@ impl PyPie {
     #[cfg(feature = "asyncio")]
     #[pyo3(signature = (timeout=120.0))]
     fn recv(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
-        let inner = self.inner.clone();
+        let inner = self.read()?.inbox_handle();
         let duration = std::time::Duration::try_from_secs_f64(timeout.max(0.0))
             .ok()
             .filter(|d| timeout.is_finite() && std::time::Instant::now().checked_add(*d).is_some())
@@ -467,7 +483,7 @@ impl PyPie {
     #[cfg(feature = "asyncio")]
     /// 从当前对话**蒸馏经验包**（`await p.brief(3000)` → `str`）。空对话 → 抛错。
     fn brief(&self, py: Python<'_>, max_chars: usize) -> PyResult<Py<PyAny>> {
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let b = pie
                 .brief(max_chars)
@@ -486,9 +502,13 @@ impl PyPie {
     /// - `p.tools("read,ls,grep")` → 按 `--tools` 说明裁（`ls`/`grep` 当 shell 白名单）；
     /// - `p.tools(registry)` → 整张表（唯一能带自定义 Python 工具的入口）。
     #[pyo3(signature = (tools=None))]
-    fn tools(&self, tools: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
-        let reg = self.tools_of(tools)?;
-        Ok(Self::wrap(self.inner.clone().tools(reg)))
+    fn tools<'py>(
+        slf: PyRef<'py, Self>,
+        tools: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRef<'py, Self>> {
+        let reg = crate::tools::registry_from_py(slf.read()?.config(), tools)?;
+        slf.write()?.tools(reg);
+        Ok(slf)
     }
 
     #[cfg(feature = "asyncio")]
@@ -497,7 +517,7 @@ impl PyPie {
     /// 它就是 `p.chat(task)` 拿 `.text`；模块级 `pie.run(..)` 是「建一个默认 `Pie` 再调它」的糖。
     /// 要 `texts` / `steps` 就用 `await p.chat(..)`。
     fn run(&self, py: Python<'_>, task: String) -> PyResult<Py<PyAny>> {
-        let pie = self.inner.clone();
+        let mut pie = self.write()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let out = pie
                 .run(&task)
@@ -522,7 +542,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let got = pie
                 .llm(prompt, opts)
@@ -544,7 +564,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let v: serde_json::Value = pie
                 .json(prompt, opts)
@@ -567,7 +587,7 @@ impl PyPie {
     ) -> PyResult<Py<PyAny>> {
         let prompt = messages_from_py(messages)?;
         let opts = options.map(PyLlmOptions::to_options).unwrap_or_default();
-        let pie = self.inner.clone();
+        let pie = self.read()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let list: Vec<&str> = choices.iter().map(String::as_str).collect();
             let idx = pie
@@ -583,8 +603,9 @@ impl PyPie {
     ///
     /// 流式下 `timeout_seconds` 按“等不到数据”计（每来一块就重置），非流式后端是“算完才发”，
     /// 高思考 + 长输出很容易撞满。要一次性拿全就 `p.stream(false)`。
-    fn stream(&self, on: bool) -> Self {
-        Self::wrap(self.inner.clone().stream(on))
+    fn stream<'py>(slf: PyRef<'py, Self>, on: bool) -> PyResult<PyRef<'py, Self>> {
+        slf.write()?.stream(on);
+        Ok(slf)
     }
 
     /// 把当前会话写盘（没有会话 → 报 `NoConv`）。
@@ -592,12 +613,12 @@ impl PyPie {
     /// 为什么要手动调：`chat()` **不会**自动落盘（核心库只给 `Session::save`，
     /// 子任务那边是 `run_child` 自己调一次）。`persist(id)` 只给了目录，不写文件。
     fn save(&self) -> PyResult<()> {
-        self.inner.save().map_err(pie_error)
+        self.write()?.save().map_err(pie_error)
     }
 
     /// 取消这个 `Pie` 下面的一切在飞调用（粘滞：之后的新调用立刻 `CancelledError`）。
     fn cancel(&self) {
-        self.inner.cancel();
+        self.cancel.cancel();
     }
 
     /// 这一支是否已被取消（自己或上游）——`while not p.is_cancelled():` 用。
@@ -605,22 +626,22 @@ impl PyPie {
     /// ⚠ 名字是 `is_cancelled`（不是 `cancelled`）：`cancelled()` 在 Rust 侧专指「等到取消为止」
     /// （`Cancel::cancelled().await`），一个名字只能有一个意思。
     fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
+        self.cancel.is_cancelled()
     }
 
     /// 累计用量：`{calls, prompt_tokens, completion_tokens, ...}`。
     fn usage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let u = self.inner.usage();
+        let (u, calls) = self.read()?.usage();
         let d = PyDict::new(py);
-        d.set_item("calls", u.calls)?;
+        d.set_item("calls", calls)?;
         d.set_item("prompt_tokens", u.prompt_tokens)?;
         d.set_item("completion_tokens", u.completion_tokens)?;
         d.set_item("total_tokens", u.total_tokens)?;
         Ok(d.into_any().unbind())
     }
 
-    fn __repr__(&self) -> String {
-        format!("<pie.Pie model={}>", self.inner.config().model)
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!("<pie.Pie model={}>", self.read()?.config().model))
     }
 }
 
@@ -941,7 +962,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// `fork` 的共用实现：`name` 给了就当子会话的名字（团队里按名字寻址）。
 fn fork_with(
-    pie: &pie::Pie,
+    pie: &mut pie::Pie,
     name: Option<&str>,
     how: pie::Inherit<'_>,
 ) -> Result<pie::Pie, pie::Error> {
