@@ -479,6 +479,10 @@ impl Inbox {
     }
 
     /// 一条投递可包含多条消息，每条消息保留投递方身份。
+    pub(crate) fn receive(&self, dir: &std::path::Path) -> impl Iterator<Item = Message> + use<> {
+        self.messages().chain(self.read_file(dir))
+    }
+
     pub(crate) fn messages(&self) -> impl Iterator<Item = Message> + use<> {
         self.drain().into_iter().flat_map(|msg| {
             msg.messages.into_iter().map(move |mut m| {

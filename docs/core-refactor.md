@@ -8,8 +8,8 @@
 
 | 对象 | 职责 | 代码入口 |
 | --- | --- | --- |
-| `Pie` | 持有配置、模型客户端、工具表、会话和状态，执行模型请求、工具调用和会话变更 | [pie.rs](../crates/core/src/pie.rs) |
-| `Turn` | 调度一轮内的步骤，处理引导、恢复、取消、预算和事件顺序 | [turn.rs](../crates/core/src/turn.rs) |
+| `Pie` | 组装执行环境，处理会话操作、压缩和回合收尾 | [pie.rs](../crates/core/src/pie.rs) |
+| `Turn` | 请求模型、执行工具，处理引导、恢复、取消和步骤预算 | [turn.rs](../crates/core/src/turn.rs) |
 | `Chat` | 独占借用 `Pie`，用 `chat`、`then` 和 `max_turns` 编排多轮 | [sdk.rs](../crates/core/src/sdk.rs) |
 | `Session` | 持有日志头、待写条目、文件锁、用量和当前上下文，负责增量写入、保存和恢复 | [session.rs](../crates/core/src/session.rs)、[entry.rs](../crates/core/src/entry.rs) |
 | `Context` | 保存当前消息序列，维护系统消息、工具调用配对、轮次边界和压缩范围 | [context.rs](../crates/core/src/context.rs) |
@@ -50,11 +50,11 @@ pub struct TurnOutput {
 
 ## 一轮如何执行
 
-1. `Pie::turn` 合并请求选项。调用方显式提供的选项优先。`Turn::run` 调度步骤，通过异步回调取得每一步提交后的 `Arc<Context>`。`Turn` 自身只持有事件总线、取消句柄、后续消息入口和步数上限。
-2. `Input` 接受文本、附件、排队消息、结构化消息或重试。附件失败时不留下空的用户消息。重试沿用已有提问。
-3. `Recovery` 处理历史中未完成的工具调用。整批结果提交后，`Steer` 才把引导消息加入当前轮。排队消息由下一轮领取。
-4. `Model` 使用当前快照发起请求。上一步完成时提交的操作会在请求前生效。扩展可通过 `step/started` 临时追加或替换请求消息。Dive 用这一机制只发送当前画面。工具可并行执行，结果按原调用顺序写入会话。
-5. 已启动的步骤都发出 `step/completed`。`Finish` 处理取消记录、剩余操作、状态和用量，并在开启自动保存时尝试写入日志。随后发出 `turn/completed`。保存失败沿用会话的警告机制。
+1. `Pie::turn` 合并选项、校验输入，刷新系统提示词并修复历史。结构化输入中开头的系统消息合并为提示词，中间的系统消息保留原位。
+2. `Turn::run(context, input, on_message)` 读取 `Arc<Context>`。每产生一条完整消息，先释放旧快照，再同步调用 `on_message(message)`。宿主用 `Session::append` 分配日志 ID 并返回新快照。回调只借用会话和写入所需的只读环境。
+3. `Turn` 自行请求模型和执行工具。扩展通过 `step/started` 临时追加或替换请求消息。Dive 用这一机制只发送当前画面。压缩或待处理操作需要更改会话时，`Turn` 用 `ControlFlow::Continue` 把控制权交还给 `Pie`，保留当前请求。宿主处理后传入新快照和 `None` 继续，避免重复接收输入、采集画面或消耗步骤预算。
+4. 并行工具按完成顺序逐条提交结果和状态。模型上下文、历史回放和 SDK 消息增量按原始调用顺序排列。整批提交后才接受引导消息，排队消息由下一轮领取。
+5. `ControlFlow::Break` 结束循环。已开启的步骤会收到 `step/completed`。宿主处理取消记录、剩余操作和状态，完成持久化后发出 `turn/completed`。日志写入失败会中止后续执行并返回错误。
 
 ### 中断和续跑
 
@@ -89,7 +89,7 @@ cargo build --features web
 node --test tests/web.cjs
 ```
 
-本轮在 macOS 上完成以下验证。两组 Rust 测试覆盖范围重叠，分别统计。
+早期接口迁移时在 macOS 上完成以下验证。两组 Rust 测试覆盖范围重叠，分别统计。
 
 | 检查 | 结果 |
 | --- | --- |

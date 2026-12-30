@@ -23,7 +23,7 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 
 ## 回合与步骤
 
-[Pie::turn](../crates/core/src/pie.rs) 通过 [Turn::run](../crates/core/src/turn.rs) 调度一轮。Pie 负责模型请求、工具执行和状态变更，[Session](../crates/core/src/session.rs) 维护日志和当前快照。每条会话串行写入，回合结束返回 `TurnOutput`。
+[Pie::turn](../crates/core/src/pie.rs) 通过 [Turn::run](../crates/core/src/turn.rs) 调度一轮。Turn 负责模型请求和工具执行，Pie 处理变更会话的操作，[Session](../crates/core/src/session.rs) 维护日志和当前快照。每条会话串行写入，回合结束返回 `TurnOutput`。
 
 - 用户输入通过 `input/submitted` 校验后才触发 `turn/started`。初始输入被拒绝时不会创建回合。
 - 每个模型步骤触发一次 `step/started`。模型要求调用工具时，整批工具结果提交后才触发 `step/completed`。恢复历史中尚未执行的工具批次会占用一次循环预算，但不增加模型步骤数。
@@ -65,7 +65,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 多条拒绝理由会合并。回调 panic、Python 异常或 WASM trap 会记录诊断并放行，扩展应显式返回拒绝理由。
 手动执行的命令只发观察通知。工具策略作用于模型发起及恢复历史时补跑的工具批次。
 
-工具先报告原始请求，改写生效后才执行。`tool/started` 带有效参数，`tool/completed` 带最终正文和状态。
+工具先报告原始请求，改写生效后才执行。`tool/started` 带有效参数，`tool/completed` 带正文和状态。扩展处理完成后，每个结果单独提交。可展示消息在提交成功后发出 `message/completed`。
 被拒绝、参数解析失败或工具不存在时没有 started，仍会有 completed。批量工具按完成顺序报告，
 历史按原调用顺序回填。客户端依靠 `call_id` 配对。
 

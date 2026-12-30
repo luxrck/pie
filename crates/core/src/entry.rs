@@ -218,6 +218,8 @@ pub enum EntryData {
         status: Option<crate::tools::Status>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<InputAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<Content>,
         // 工具自己截断输出时，原文指针必须和结果在同一行提交。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spill: Option<PathBuf>,
@@ -316,6 +318,7 @@ impl EntryData {
                 content: m.content,
                 status: m.status,
                 attachments: m.attachments,
+                files: m.tool_files,
                 spill: m.spill,
             },
             "system" => Self::SystemMessage {
@@ -374,6 +377,7 @@ impl EntryData {
                 content,
                 status,
                 attachments,
+                files,
                 spill,
             } => {
                 m.role = "tool".into();
@@ -382,6 +386,7 @@ impl EntryData {
                 m.content = content.clone();
                 m.status = *status;
                 m.attachments = attachments.clone();
+                m.tool_files = files.clone();
                 m.spill = spill.clone();
             }
             Self::SystemMessage { content, sections } => {
@@ -523,12 +528,16 @@ pub(crate) fn read_range(
 fn resolve_files(path: &Path, entries: &mut [Entry]) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     for entry in entries {
-        if let EntryData::User {
-            content: Some(content),
-            ..
-        } = &mut entry.data
-        {
-            content.resolve(dir)?;
+        match &mut entry.data {
+            EntryData::User {
+                content: Some(content),
+                ..
+            }
+            | EntryData::Tool {
+                files: Some(content),
+                ..
+            } => content.resolve(dir)?,
+            _ => (),
         }
     }
     Ok(())
@@ -779,7 +788,7 @@ fn project_inner(
                         out.model = m.model.clone();
                         out.effort = m.effort.clone();
                     }
-                    out.messages.push(m);
+                    crate::context::insert_message(&mut out.messages, m);
                 }
             }
         }

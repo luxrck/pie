@@ -708,12 +708,15 @@ impl<'a> Chat<'a> {
                 steps += used;
                 // 自动压缩可能缩短上下文。只有 then / on_turn 需要读取本轮的原始消息。
                 let messages = if let Some(start) = checkpoint {
-                    pie.session
+                    let entries = pie
+                        .session
                         .entries_since(start)
-                        .map_err(std::io::Error::other)?
-                        .iter()
-                        .filter_map(crate::entry::Entry::message)
-                        .collect()
+                        .map_err(std::io::Error::other)?;
+                    let mut messages = Vec::with_capacity(entries.len());
+                    for message in entries.iter().filter_map(crate::entry::Entry::message) {
+                        crate::context::insert_message(&mut messages, message);
+                    }
+                    messages
                 } else {
                     Vec::new()
                 };

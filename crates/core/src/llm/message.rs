@@ -292,6 +292,9 @@ pub struct Message {
     /// 当前会话的本地 entry ID。由日志信封提供，不重复写入正文或发给模型。
     #[serde(skip)]
     pub id: Option<String>,
+    /// 工具已生成、待整批结束后投递的附件。只从会话日志恢复，不能从外部请求注入。
+    #[serde(skip)]
+    pub tool_files: Option<Content>,
     /// Local display metadata. Never included in the model request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<InputAttachment>,
@@ -414,7 +417,10 @@ impl Message {
     }
 
     pub(crate) fn rebase(&mut self, fix: &impl Fn(&Path) -> PathBuf) {
-        if let Some(Content::Parts(parts)) = &mut self.content {
+        for content in [&mut self.content, &mut self.tool_files] {
+            let Some(Content::Parts(parts)) = content else {
+                continue;
+            };
             for part in parts {
                 if let ContentPart::Attachment(a) = part {
                     a.path = fix(&a.path);

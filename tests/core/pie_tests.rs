@@ -1,5 +1,45 @@
 //! Pie 集成测试，覆盖模型、工具、日志回放与多轮交互。
 use super::*;
+use crate::{
+    config::FollowUpMode,
+    context::{Context, ERROR_TURN_PREFIX},
+    llm::ToolCall,
+    session::visible_message,
+    tools::ToolOutput,
+    turn::InputFile,
+};
+use serde_json::Value;
+impl Pie {
+    async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Option<ToolOutput>> {
+        let mut outcomes = vec![None; calls.len()];
+        self.make_turn(Default::default(), None, parallel)
+            .dispatch_calls(calls, "model", |i, out| {
+                outcomes[i] = out;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        outcomes
+    }
+
+    fn drain_inbox(&mut self) {
+        for message in self.inbox.receive(&self.session.path) {
+            self.push_message(message);
+        }
+    }
+
+    fn push_messages(&mut self, mut messages: Vec<Message>) {
+        self.prepare_messages(&mut messages).unwrap();
+        for m in messages {
+            self.push_message(m);
+        }
+    }
+
+    fn push_error_turn(&mut self, err: &LlmError) {
+        self.push_message(crate::turn::failed_reply(err));
+    }
+}
+
 use crate::context::{Compaction, CompactionKind, INTERRUPTED_REPLY, is_error_turn};
 use crate::llm::Purpose;
 use crate::llm::{FunctionCall, Usage};
@@ -1657,7 +1697,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
             arguments: "{}".into(),
         },
     };
-    let (previews, files) = s.settle_output(&call, &mut out);
+    let (previews, files) = s.ctx().settle_output(&call, &mut out);
     assert_eq!(previews.len(), 1, "关闭模型投递时依然保留图片预览");
     assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
 
@@ -1737,7 +1777,7 @@ fn settle_output_never_inlines_documents() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.settle_output(&call, &mut out);
+    let (_, delivered) = s.ctx().settle_output(&call, &mut out);
     assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1788,7 +1828,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
             arguments: "{}".into(),
         },
     };
-    let (previews, delivered) = s.settle_output(&call, &mut out);
+    let (previews, delivered) = s.ctx().settle_output(&call, &mut out);
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].name, "x.png");
     let mut msg = Message::tool_result("c1", "shot", out.to_text());
@@ -1850,7 +1890,7 @@ fn settle_output_retains_local_image_for_request() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.settle_output(&call, &mut out);
+    let (_, delivered) = s.ctx().settle_output(&call, &mut out);
 
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].bytes().unwrap(), fs::read(&png).unwrap());
@@ -2008,7 +2048,7 @@ fn history_expands_compaction_pointers() {
         ),
     );
     tool.spill = Some(spill.clone());
-    s.session.append(tool);
+    s.session.append(tool).unwrap();
 
     // 语义摘要对应整段原文（JSON 数组，首条是 user）
     let raws = [
@@ -2033,7 +2073,7 @@ fn history_expands_compaction_pointers() {
         folded: 3,
         tokens_before: None,
     });
-    s.session.append(summary);
+    s.session.append(summary).unwrap();
 
     let full = s.session.history();
     let expanded = full
@@ -2072,7 +2112,7 @@ fn history_falls_back_when_raw_is_gone() {
         folded: 3,
         tokens_before: None,
     });
-    s.session.append(summary);
+    s.session.append(summary).unwrap();
     std::fs::remove_file(&turn).unwrap();
 
     let full = s.session.history();
@@ -3130,7 +3170,10 @@ fn has_pending_turn_tracks_a_dangling_question() {
         s.session.context().needs_reply(),
         "工具已完成，模型尚未回答"
     );
-    s.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &[]));
+    s.push_message(Message::user_with_attachments(
+        crate::turn::ATTACHMENTS_NOTE,
+        &[],
+    ));
     assert!(
         s.session.context().needs_reply(),
         "工具附带的图片不结束回合"
@@ -3830,6 +3873,7 @@ mod audit_replay {
             data: Some(data.to_vec()),
         };
         let msg = pie
+            .ctx()
             .input_message("compare", vec![input(b"a"), input(b"b"), input(b"a")])
             .unwrap();
         let files = local_files(std::slice::from_ref(&msg));
@@ -3842,7 +3886,7 @@ mod audit_replay {
             assert!(file.path.is_file());
         }
         for data in [vec![0], vec![255], vec![1; 256 * 1024 + 1]] {
-            assert!(pie.input_message("", vec![input(&data)]).is_err());
+            assert!(pie.ctx().input_message("", vec![input(&data)]).is_err());
         }
     }
 
@@ -4036,6 +4080,7 @@ mod audit_replay {
             data: Some(data.to_vec()),
         };
         let msg = pie
+            .ctx()
             .input_message(
                 "",
                 vec![
@@ -4442,6 +4487,226 @@ mod audit_replay {
         let pie = case.open(&path);
         assert!(pie.state.get("counter").is_none());
         assert!(pie.state.get("extension/counter").is_none());
+    }
+
+    #[tokio::test]
+    async fn turn_uses_callback_snapshots_without_a_live_pie() {
+        let case = Case::new("detached-turn");
+        let pie = case.make("main");
+        let mut turn = pie.make_turn(Default::default(), Some(0), false);
+        drop(pie);
+        let mut context = Arc::new(Context::new(Message::system("test")));
+        let before = context.clone();
+        let answer = turn
+            .run(context.clone(), Some("task".into()), |msg| {
+                // 仅测试持有的旧快照和这里的工作副本共享内存，Turn 已释放旧引用。
+                assert_eq!(Arc::strong_count(&context), 2);
+                Arc::make_mut(&mut context).append(msg);
+                Ok(context.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.break_value().unwrap(), "");
+        assert_eq!(turn.status, TurnStatus::MaxStepsReached);
+        assert_eq!(before.messages().len(), 1);
+        assert_eq!(context.messages()[1].content_text(), "task");
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_step_started_finishes_the_step_before_the_turn() {
+        let mut case = Case::new("cancel-events");
+        case.0.context_window = Some(8192);
+        let mut pie = case.make("main");
+        let cancel = pie.cancel_handle();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _sub = pie
+            .bus_handle()
+            .sink("*", move |ev| match ev.topic {
+                Topic::StepStarted => cancel.cancel(),
+                Topic::StepCompleted | Topic::TurnCompleted => {
+                    tx.send((ev.topic, ev.data["status"].clone())).unwrap()
+                }
+                _ => (),
+            })
+            .unwrap();
+        let output = pie
+            .turn("task", None, None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(output.answer, CANCEL_TEXT);
+        assert_eq!(output.steps, 1);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                (Topic::StepCompleted, json!("cancelled")),
+                (Topic::TurnCompleted, json!("cancelled"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_parallel_batch_saves_the_fast_result_and_replays_in_call_order() {
+        let mut case = Case::new("parallel-recovery");
+        case.0.context_window = Some(8192);
+        let mut pie = case.make("main");
+        let path = pie.session.path.clone();
+        fs::write(case.1.root.join("report.txt"), "from tool").unwrap();
+        pie.registry = Registry::empty(Default::default()).with_dynamic(
+            "bash",
+            "mock",
+            json!({}),
+            Arc::new(|_, ctx| {
+                Box::pin(async move {
+                    if ctx.call.id == "one" {
+                        std::future::pending::<()>().await;
+                    }
+                    ctx.state.set("bash", json!(2));
+                    let mut out = ToolOutput::text("second");
+                    out.attachments.push(
+                        Attachment::from(ctx.session.path.parent().unwrap().join("report.txt"))
+                            .unwrap(),
+                    );
+                    Ok(out)
+                })
+            }),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _event = pie
+            .on("message/completed", move |event, _| {
+                if event.data["message"]["role"] == "tool" {
+                    tx.send(()).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        let assistant = Message {
+            tool_calls: Some(vec![
+                shell_call("one", "first"),
+                shell_call("two", "second"),
+            ]),
+            ..Message::assistant("")
+        };
+        // 第一个调用一直挂起。在第二个调用写入后直接丢弃 future，不走任何收尾。
+        {
+            let run = pie.turn(
+                vec![Message::user("start"), assistant],
+                Some(1),
+                Some(true),
+                Default::default(),
+            );
+            tokio::select! {
+                output=run=>panic!("首个调用不应完成 {output:?}"),
+                signal=rx.recv()=>assert!(signal.is_some()),
+                _=tokio::time::sleep(std::time::Duration::from_secs(3))=>panic!("结果未独立提交")
+            }
+        }
+        drop(pie);
+        let mut pie = case.open(&path);
+        assert_eq!(pie.state.get("bash"), Some(json!(2)));
+        assert_eq!(
+            pie.session
+                .context()
+                .pending_calls()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["one"]
+        );
+        let _deny = pie
+            .on("tool/requested", |ev, _| {
+                assert_eq!(ev.data["call_id"], "one");
+                Err("mock".into())
+            })
+            .unwrap();
+        let out = pie
+            .turn(TurnInput::Retry, Some(1), None, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(out.steps, 0);
+        assert_eq!(out.status, TurnStatus::MaxStepsReached);
+        let ids = |ctx: &Context| {
+            ctx.messages()
+                .iter()
+                .filter_map(|m| m.tool_call_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&out.context), ["one", "two"]);
+        let delivered = local_files(out.context.messages());
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].bytes().unwrap(), b"from tool");
+        drop(pie);
+        let pie = case.open(&path);
+        assert_eq!(ids(pie.session.context()), ["one", "two"]);
+        assert!(pie.session.context().pending_calls().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn write_failure_stops_before_dispatch_and_can_be_saved_again() {
+        let mut case = Case::new("failed-append");
+        case.0.context_window = Some(8192);
+        let mut pie = case.make("main");
+        let path = pie.session.path.clone();
+        let file = path.join(crate::entry::FILE);
+        fs::create_dir_all(&file).unwrap();
+        let _deny = pie
+            .on("tool/requested", |_, _| panic!("日志失败后执行了工具"))
+            .unwrap();
+        let err = pie
+            .turn(
+                vec![Message {
+                    tool_calls: Some(vec![shell_call("x", "test")]),
+                    ..Message::assistant("")
+                }],
+                Some(1),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("落盘失败"), "{err}");
+        fs::remove_dir(&file).unwrap();
+        pie.save().unwrap();
+        drop(pie);
+        let pie = case.open(&path);
+        assert_eq!(pie.session.context().pending_calls().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn steer_waits_for_tools_and_queue_waits_for_the_next_turn() {
+        let mut case = Case::new("turn-steer");
+        case.0.context_window = Some(8192);
+        let (url, requests) = crate::llm::tests::recording_endpoint(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"x\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"done\"}}]}",
+        ]);
+        case.0.base_url = url;
+        let mut pie = case.make("main");
+        let follow = pie.follow_up.clone();
+        let _sub = pie
+            .on("tool/requested", move |_, _| {
+                follow.submit(None, FollowUpMode::Queue, "later".into(), vec![])?;
+                follow.submit(None, FollowUpMode::Steer, "correct".into(), vec![])?;
+                Err("mock".into())
+            })
+            .unwrap();
+        let before = pie.session.context().clone();
+        let out = pie
+            .turn(
+                "start",
+                Some(2),
+                None,
+                RequestOptions::default().with_stream(Some(false)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.messages().len(), 1);
+        assert_eq!(out.answer, "done");
+        assert_eq!(out.steps, 2);
+        requests.try_recv().unwrap();
+        let second = requests.try_recv().unwrap();
+        assert_eq!(second["messages"][3]["tool_call_id"], "x");
+        assert_eq!(second["messages"][4]["content"], "correct");
+        assert_eq!(pie.follow_up.next_turn(false).unwrap().text, "later");
+        assert!(pie.follow_up.next_turn(false).is_none());
     }
 
     #[tokio::test]

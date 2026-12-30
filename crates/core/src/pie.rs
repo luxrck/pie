@@ -1,34 +1,55 @@
 //! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
-use crate::llm::{Attachment, ContentPart, InputAttachment};
-use crate::session::{
-    STAGING_DIR, Session, first_line, path_name_hint, timestamp, visible_message,
-};
+use crate::llm::ContentPart;
+use crate::session::{STAGING_DIR, Session, first_line, path_name_hint, timestamp};
+use std::ops::ControlFlow::{Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
-
-use futures_util::stream::{self, StreamExt};
+use serde_json::json;
 
 use crate::cancel::{CANCEL_TEXT, Cancel};
-use crate::config::{self, Config, FollowUpMode};
+use crate::config::{self, Config};
 use crate::entry::EntryData;
-use crate::llm::{Content, LlmClient, LlmError, LlmResult, Message, RequestOptions, ToolCall};
+use crate::llm::{Content, LlmClient, LlmError, Message, RequestOptions};
 use crate::op::Op;
 use crate::state::State;
 use crate::sync::LockExt;
-use crate::tools::{self, Ctx, Registry, Status, ToolHandle, ToolOutput};
+use crate::tools::{self, Ctx, Registry, Status, ToolHandle};
 
-use crate::event::{Event, EventBus, Subscription, Topic};
+use crate::event::{Event, EventBus, Subscription, Topic, TurnStatus};
 
-use crate::context::{self, Context, ERROR_TURN_PREFIX};
+use crate::context;
 
-use crate::turn::{
-    Draft, FollowUp, InputFile, Progress, Request, Step, Turn, TurnInput, TurnOutput,
-};
+use crate::turn::{FollowUp, Turn, TurnInput, TurnOutput, cancelled_calls, publish};
 
-/// 附件消息（`synthetic` user）的说明文字：`read` 的正文已经说过读到了什么，这里只交代来历。
-const ATTACHMENTS_NOTE: &str = "（以下是上一条工具结果里的附件）";
+/// 仅接收写入所需的会话和只读环境，单轮执行不借用 Pie。
+fn append<'a>(
+    session: &'a mut Session,
+    bus: &EventBus,
+    ctx: &Ctx,
+    message: Message,
+) -> Result<&'a Message, LlmError> {
+    if message.starts_turn() {
+        for result in cancelled_calls(session.context()) {
+            publish(
+                bus,
+                session.append(result).map_err(LlmError::Protocol)?,
+                None,
+            );
+        }
+        if session.title.is_none()
+            && let Some(title) = crate::turn::input_title(&message)
+        {
+            session.title = Some(title.clone());
+            let mut current = ctx.clone();
+            current.session.title.clone_from(&title);
+            bus.set_ctx(current);
+            bus.emit(Topic::Renamed, || json!({"title":title,"auto":true}));
+            session.record(EntryData::Title { title, auto: true });
+        }
+    }
+    session.append(message).map_err(LlmError::Protocol)
+}
 
 /// 老会话的两个固定文件名（只用于 **fallback 读**；新会话的真相是 `entry::FILE`）。
 const MESSAGES_FILE: &str = "messages.jsonl";
@@ -387,40 +408,25 @@ impl Pie {
 
     /// 追加一条用户消息（不含模型调用）。
     pub fn push_user(&mut self, text: &str) {
-        self.take_title(text);
         self.push_message(Message::user(text));
     }
 
-    /// 追加一批消息（策略步 / 注入历史）：**user 消息**才会触发自动标题（`synthetic` 不算）。
-    ///
-    /// 开头的 `system` 消息**不是**又一条历史消息，而是**换掉 system prompt 本身**
-    /// （见 [`Pie::override_system`]）—— 它就是「改提示词」的唯一入口：
-    /// `p.chat(Prompt::system_user("你是评审", "看这段"))` 发出去就是那两条消息。
-    /// 多条按 `\n\n` 合成一条 system；中段（非开头）的 `system` 仍按普通消息入历史。
-    fn push_messages(&mut self, messages: Vec<Message>) {
-        let mut rest = messages.into_iter().peekable();
-        let mut system: Vec<String> = Vec::new();
-        while rest.peek().is_some_and(|m| m.role == "system") {
-            let text = rest.next().map(|m| m.content_text()).unwrap_or_default();
-            if !text.trim().is_empty() {
-                system.push(text);
-            }
-        }
+    /// 开头的 system 消息合并为提示词，中间的 system 保持原位。
+    fn prepare_messages(&mut self, messages: &mut Vec<Message>) -> Result<(), LlmError> {
+        self.ctx().prepare_files(messages)?;
+        let count = messages.iter().take_while(|m| m.role == "system").count();
+        let system = messages
+            .drain(..count)
+            .map(|m| m.content_text())
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if !system.is_empty() {
-            self.override_system(system.join("\n\n"));
+            self.override_system(system);
         }
-        for m in rest {
-            if m.starts_turn() {
-                self.take_title(&m.content_text());
-            }
-            self.push_message(m);
-        }
+        Ok(())
     }
 
-    /// 换掉**整份** system prompt：照抄，给什么就是什么（不拼任何层）。
-    ///
-    /// 落成 `session/system`（last-wins）→ `-r` / `/clear` / 压实后都还在（不然用户注入的角色
-    /// 提示会在恢复会话时静默消失）。值没变就不写，避免每轮一条 entry。
     fn override_system(&mut self, text: String) {
         self.session
             .commit_system(crate::config::SystemPrompt::verbatim(text));
@@ -548,22 +554,6 @@ impl Pie {
         Ok(())
     }
 
-    fn take_title(&mut self, text: &str) {
-        if self.session.title.is_some() {
-            return;
-        }
-        self.session.title = first_line(text);
-        if let Some(t) = self.session.title.clone() {
-            self.bus.set_ctx(self.ctx());
-            self.bus
-                .emit(Topic::Renamed, || json!({"title":t,"auto":true}));
-            self.session.record(EntryData::Title {
-                title: t,
-                auto: true,
-            });
-        }
-    }
-
     /// 在新会话中继承父会话的对话文本。持久化的父会话可通过 fork 点恢复前缀。
     pub fn inherit(
         &mut self,
@@ -586,7 +576,7 @@ impl Pie {
                         continue;
                     };
                     // Copy even when uploads are disabled. A fork keeps the original purpose.
-                    if let Err(err) = self.store_file(file) {
+                    if let Err(err) = self.ctx().store_file(file) {
                         crate::notice::warn(err.to_string());
                         let id = file.preview().id;
                         message.attachments.retain(|a| a.id != id);
@@ -623,20 +613,6 @@ impl Pie {
         self.push_message(msg);
     }
 
-    /// 模型请求失败（外部因素：网络 / 服务端错 / 协议错）→ 往历史里补一条 assistant 消息
-    /// （内容 = 错误信息）。
-    ///
-    /// 不补的话 `push_user` 那条 user 就成了**没有回答的悬空提问**：历史里出现连续两条 user、
-    /// resume 回放也莫名其妙（实测这种历史 API 收，但语义上是脏的）。与取消同款——
-    /// 取消补 `CANCEL_TEXT`，失败补 `[请求失败] <错误>`；调用方仍然拿到 `Err`（界面照旧报错），
-    /// 只是历史里这对 user/assistant 始终成对。
-    fn push_error_turn(&mut self, err: &LlmError) {
-        self.push_message(Message {
-            status: Some(Status::Failed),
-            ..Message::assistant(format!("{ERROR_TURN_PREFIX}{err}"))
-        });
-    }
-
     /// 修补断流残留，逐条记录被移除的失败消息，避免恢复后再次出现。
     fn sanitize_history(&mut self) -> usize {
         let (patched, dropped) = self.session.sanitize();
@@ -653,44 +629,11 @@ impl Pie {
         patched + dropped
     }
 
-    /// 只有显式续跑才补执行中断的批次。直接提新问题时封闭旧批次，避免重放副作用。
-    fn close_pending_calls(&mut self) {
-        let missing: Vec<_> = self
-            .session
-            .context()
-            .pending_calls()
-            .map(|call| Message::tool_result(&call.id, &call.function.name, CANCEL_TEXT))
-            .collect();
-        for mut result in missing {
-            result.status = Some(Status::Cancelled);
-            self.publish(result, None);
-        }
-    }
-
-    /// 写入消息。只有可展示的消息才发布到 message/completed。
     fn push_message(&mut self, message: Message) {
-        if message.starts_turn() {
-            self.close_pending_calls();
-            self.bus.set_ctx(self.ctx());
-        }
-        self.publish(message, None);
-    }
-
-    fn publish(&mut self, message: Message, draft: Option<(String, usize)>) {
-        let message = self.session.append(message);
-        if message.visible() {
-            self.bus.emit(Topic::MessageCompleted,||{
-                let (message_id,attempt)=draft.unwrap_or_else(||(self.bus.id("m"),1));
-                json!({"message_id":message_id,"attempt":attempt,"entry_id":message.id,"status":"completed","message":visible_message(message)})
-            });
-        }
-        if let Some(id) = &message.input_id
-            && message.follow_up.is_some()
-        {
-            self.bus.emit(
-                Topic::InputConsumed,
-                || json!({"input_id":id,"mode":message.follow_up}),
-            );
+        let ctx = self.ctx();
+        match append(&mut self.session, &self.bus, &ctx, message) {
+            Ok(stored) => publish(&self.bus, stored, None),
+            Err(error) => crate::notice::warn(error.to_string()),
         }
     }
 
@@ -765,166 +708,6 @@ impl Pie {
         self.registry.handle(name, ctx)
     }
 
-    fn input_message(&self, text: &str, files: Vec<InputFile>) -> Result<Message, LlmError> {
-        if files.is_empty() {
-            return Ok(Message::user(text));
-        }
-        let mut parts = vec![ContentPart::Text(text.into())];
-        let mut metadata = Vec::new();
-        for InputFile { name, data } in files {
-            let Some(data) = data else {
-                let cwd = self.config.effective_cwd();
-                let path = cwd.join(&name);
-                if !Path::new(&name)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-                    || !path.is_file()
-                    || !path
-                        .canonicalize()
-                        .is_ok_and(|p| cwd.canonicalize().is_ok_and(|root| p.starts_with(root)))
-                {
-                    return Err(LlmError::Protocol(format!("工作区文件已失效：{name}")));
-                }
-                parts.push(ContentPart::Text(format!(
-                    "工作区文件（需要时使用 read 读取）：{name:?}"
-                )));
-                metadata.push(InputAttachment {
-                    id: String::new(),
-                    name,
-                    mime: "workspace".into(),
-                    size: 0,
-                });
-                continue;
-            };
-            if name.is_empty() || name.contains(['/', '\\']) {
-                return Err(LlmError::Protocol("非法附件名".into()));
-            }
-            let ext = Attachment::extension(Path::new(&name));
-            let mime = config::mime_of_ext(&ext).unwrap_or("text/plain");
-            let mut file = Attachment::new(Path::new(&name), mime, data.len() as u64, None);
-            let fail = |why: &str| LlmError::Protocol(format!("{name}：{why}"));
-            if mime.starts_with("image/") {
-                let reader = image::ImageReader::new(std::io::Cursor::new(&data))
-                    .with_guessed_format()
-                    .map_err(|_| fail("图片格式无效"))?;
-                if reader.format().map(|f| f.to_mime_type()) != Some(mime)
-                    || reader.into_dimensions().is_err()
-                {
-                    return Err(fail("图片损坏或格式与扩展名不符"));
-                }
-                if !self.config.files.api
-                    && (!self.config.files.image_fallback
-                        || data.len() > crate::llm::INLINE_MAX_BYTES)
-                {
-                    return Err(fail("图片需要启用上传或内联且不超过 8 MiB"));
-                }
-            } else if file.document() {
-                if !self.config.files.api || self.config.files.purpose == config::DocPurpose::Off {
-                    return Err(fail("文档需要启用 [files] api 和文档解析"));
-                }
-            } else {
-                crate::llm::validate_text(&data).map_err(|e| fail(&e.to_string()))?;
-            }
-            file.purpose = file.effective_purpose(&self.config.files);
-            file.path = self
-                .storage
-                .store(
-                    Some(&self.session.path),
-                    crate::StoreType::Blob {
-                        data: &data,
-                        ext: file.suffix(),
-                    },
-                )
-                .map_err(|e| fail(&e.to_string()))?;
-            metadata.push(file.preview());
-            parts.push(ContentPart::Attachment(file));
-        }
-        Ok(Message {
-            attachments: metadata,
-            ..Message::user(parts)
-        })
-    }
-
-    fn store_file(&self, file: &mut Attachment) -> Result<(), LlmError> {
-        if file.name.is_empty() || file.name.contains(['/', '\\']) {
-            return Err(LlmError::Protocol("非法附件名".into()));
-        }
-        file.path = self
-            .storage
-            .store(Some(&self.session.path), crate::StoreType::Attachment(file))
-            .map_err(|e| LlmError::Protocol(format!("无法保存附件 {}: {e}", file.name)))?;
-        Ok(())
-    }
-
-    fn settle_output(
-        &self,
-        call: &ToolCall,
-        out: &mut ToolOutput,
-    ) -> (Vec<InputAttachment>, Vec<Attachment>) {
-        out.take_attachments(&self.config, &call.function.name);
-        let mut previews = std::mem::take(&mut out.previews);
-        let mut delivered = Vec::new();
-        for mut file in std::mem::take(&mut out.attachments) {
-            if file.document()
-                && (!self.config.files.api || self.config.files.purpose == config::DocPurpose::Off)
-            {
-                previews.push(InputAttachment::document_card(
-                    &file.path, &file.mime, file.size,
-                ));
-                continue;
-            }
-            file.purpose = file.effective_purpose(&self.config.files);
-            if let Err(e) = self.store_file(&mut file) {
-                crate::notice::warn(e.to_string());
-                continue;
-            }
-            previews.push(file.preview());
-            if self.config.files.api
-                || (file.mime.starts_with("image/")
-                    && self.config.files.image_fallback
-                    && file.size <= crate::llm::INLINE_MAX_BYTES as u64)
-                || (!file.document() && !file.mime.starts_with("image/"))
-            {
-                delivered.push(file);
-            }
-        }
-        (previews, delivered)
-    }
-
-    /// 仅在用户消息真正写入历史时确认消费。附件错误不会留下空的 user。
-    fn accept_user(
-        &mut self,
-        text: &str,
-        files: Vec<InputFile>,
-        id: Option<String>,
-        mode: Option<FollowUpMode>,
-    ) -> Result<(), LlmError> {
-        let result = if self.cancel.is_cancelled() {
-            Err(LlmError::Protocol("已停止".into()))
-        } else {
-            self.input_message(text, files)
-        };
-        let mut msg = result.inspect_err(|err| {
-            if let Some(id) = &id {
-                self.bus.emit(
-                    Topic::InputRemoved,
-                    || json!({"input_id":id,"error":err.to_string()}),
-                );
-            }
-        })?;
-        msg.follow_up = mode;
-        msg.input_id = id;
-        if msg.starts_turn() {
-            self.take_title(if text.trim().is_empty() && !msg.attachments.is_empty() {
-                &msg.attachments[0].name
-            } else {
-                text
-            });
-        }
-        self.push_message(msg);
-        Ok(())
-    }
-
     /// 一轮可从文本、附件、结构化消息或已有提问开始。
     /// max_steps 限制模型和恢复步骤的总数。parallel_tools 为空时使用当前配置。
     /// 通过 session.context() 保留快照，使用 session.history() 读取完整历史。
@@ -953,87 +736,128 @@ impl Pie {
         let parallel = parallel_tools
             .or(self.defaults.parallel_tools)
             .unwrap_or_else(|| self.config.parallel_tools());
-        let turn = Turn {
-            bus: self.bus.clone(),
-            cancel: cancel.clone(),
-            follow_up: self.follow_up.clone(),
-            max_steps: max_steps.or(self.defaults.max_steps),
-        };
+        let mut input = input.into();
         cancel.reset();
-        let run = turn.run(
-            (self, options),
-            input.into(),
-            move |(pie, options), step| {
-                Box::pin(async move {
-                    let mut answer = None;
-                    let mut usage = None;
-                    let finishing = matches!(step, Step::Finish { .. });
-                    match step {
-                        Step::Input(input) => {
-                            if !pie.prepare(input).await? {
-                                answer = Some(String::new());
+        let run = async {
+            let mut turn = self.make_turn(options, max_steps.or(self.defaults.max_steps), parallel);
+            turn.submit(&mut input).await?;
+            let started = std::time::Instant::now();
+            self.follow_up.start(&turn.id);
+            self.bus.emit(
+                Topic::TurnStarted,
+                || json!({"turn_id": turn.id, "retry":matches!(input, TurnInput::Retry)}),
+            );
+            self.resolve_model_info().await;
+            self.sync_system(SystemSync::Runtime);
+            self.sanitize_history();
+            let result = async {
+                if cancel.is_cancelled() {
+                    if let TurnInput::Queued(item) = &input {
+                        self.bus.emit(
+                            Topic::InputRemoved,
+                            || json!({"input_id":item.id,"error":"已停止"}),
+                        );
+                    }
+                    turn.status = TurnStatus::Cancelled;
+                    return Ok(CANCEL_TEXT.to_owned());
+                }
+                if let TurnInput::Messages(messages) = &mut input {
+                    self.prepare_messages(messages)?;
+                }
+                // 上次保存失败时先重试，确保显式续跑不会越过未确认的工具记录。
+                if matches!(input, TurnInput::Retry) {
+                    self.session.flush().map_err(LlmError::Protocol)?;
+                }
+                let mut input = Some(input);
+                loop {
+                    let ctx = self.ctx();
+                    turn.ctx.config = ctx.config.clone();
+                    turn.ctx.session.clone_from(&ctx.session);
+                    turn.llm = self.llm.clone();
+                    turn.tokens = self.session.usage.prompt_tokens;
+                    let session = &mut self.session;
+                    let bus = &self.bus;
+                    let registry = &self.registry;
+                    let answer = turn
+                        .run(session.context().clone(), input.take(), |message| {
+                            if message.role == "tool" {
+                                session.record_state(&ctx.state, registry);
                             }
-                        }
-                        Step::Steer(item, previous) => {
-                            if pie
-                                .accept_user(
-                                    &item.text,
-                                    item.files,
-                                    Some(item.id),
-                                    Some(FollowUpMode::Steer),
-                                )
-                                .is_err()
-                            {
-                                answer = previous;
-                            }
-                        }
-                        Step::Recovery(calls) => {
-                            if pie.run_tools(&calls, parallel, "recovery").await {
-                                pie.cancel.cancel();
-                            }
-                        }
-                        Step::Finish { record_cancel } => {
-                            if record_cancel {
-                                pie.close_pending_calls();
-                                pie.push_message(Message {
-                                    status: Some(Status::Cancelled),
-                                    ..Message::assistant(CANCEL_TEXT)
-                                });
-                            }
-                            pie.drain_ops().await;
-                            pie.flush_state();
-                            pie.session.flush();
-                        }
-                        Step::Model(context, event) => {
-                            if let Some(reply) = pie.request(context, event, *options).await? {
-                                usage = Some(reply.usage);
-                                if reply.tool_calls.is_empty() {
-                                    answer = Some(reply.content.unwrap_or_default());
-                                } else if pie.run_tools(&reply.tool_calls, parallel, "model").await
-                                {
-                                    pie.cancel.cancel();
+                            append(session, bus, &ctx, message)?;
+                            Ok(session.context().clone())
+                        })
+                        .await?;
+                    let overflow = match answer {
+                        Break(text) => return Ok(text),
+                        Continue(error) => error,
+                    };
+                    self.drain_ops().await;
+                    if let Some(e) = overflow {
+                        match self.summarize("overflow").await {
+                            Ok(n) if n > 0 => (),
+                            _ if cancel.is_cancelled() => (),
+                            other => {
+                                if let Err(reason) = other {
+                                    crate::notice::warn(reason);
                                 }
-                            } else {
-                                pie.cancel.cancel();
+                                self.push_message(crate::turn::failed_reply(&e));
+                                return Err(e);
                             }
                         }
-                    }
-                    if !finishing
-                        && answer.is_none()
-                        && !pie.cancel.is_cancelled()
-                        && pie.session.context().pending_calls().next().is_none()
+                    } else if let Some(request) = turn.request.as_mut()
+                        && request.due(&self.config, self.session.usage.prompt_tokens)
                     {
-                        pie.drain_ops().await;
-                        pie.drain_inbox();
+                        request.retry = false;
+                        if let Err(e) = self.summarize("automatic").await {
+                            crate::notice::warn(e);
+                        }
                     }
-                    Ok(Progress {
-                        context: pie.session.context().clone(),
-                        answer,
-                        usage,
-                    })
+                    self.session.flush().map_err(LlmError::Protocol)?;
+                }
+            }
+            .await;
+            if result.is_err() {
+                turn.status = TurnStatus::Failed;
+            }
+            crate::turn::finish_step(
+                &self.bus,
+                &turn.id,
+                turn.steps,
+                turn.status,
+                turn.step_started.take(),
+            );
+            if turn.status == TurnStatus::Cancelled && turn.cycles > 0 {
+                for message in cancelled_calls(self.session.context()) {
+                    self.push_message(message);
+                }
+                self.push_message(Message {
+                    status: Some(Status::Cancelled),
+                    ..Message::assistant(CANCEL_TEXT)
+                });
+            }
+            self.drain_ops().await;
+            self.session.record_state(&self.state, &self.registry);
+            let saved = self.session.flush().map_err(LlmError::Protocol);
+            let result = result.and_then(|answer| saved.map(|_| answer));
+            if result.is_err() {
+                turn.status = TurnStatus::Failed;
+            }
+            self.follow_up.finish(turn.status);
+            self.bus.emit(Topic::TurnCompleted, || {
+                json!({
+                    "turn_id":turn.id,"status":turn.status,"steps":turn.steps,
+                    "error":result.as_ref().err().map(ToString::to_string),
+                    "elapsed_ms":started.elapsed().as_millis()
                 })
-            },
-        );
+            });
+            result.map(|answer| TurnOutput {
+                context: self.session.context().clone(),
+                answer,
+                status: turn.status,
+                usage: turn.usage,
+                steps: turn.steps,
+            })
+        };
         tokio::pin!(run);
         match upstream {
             Some(parent) => tokio::select! {
@@ -1045,195 +869,39 @@ impl Pie {
         }
     }
 
-    /// 用量随回复一起写入日志，实时事件先于消息完成事件。
-    fn commit_reply(
-        &mut self,
-        result: &LlmResult,
-        draft: Draft,
-        model: Option<&str>,
-        effort: Option<String>,
-    ) {
-        self.bus.emit(
-            Topic::UsageUpdated,
-            || json!({"usage":result.usage.snapshot(),"context_tokens":result.usage.prompt_tokens}),
-        );
-        // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
-        // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
-        let message = Message {
-            role: "assistant".into(),
-            content: result.content.clone().map(Content::Text),
-            tool_calls: (!result.tool_calls.is_empty()).then(|| result.tool_calls.clone()),
-            reasoning_content: result.reasoning_content.clone(),
-            thought_ms: draft.thought_ms,
-            // 产生这条回复的模型 / 思考深度：**只进会话文件**（`to_api` 不带）。
-            model: Some(model.unwrap_or(&self.llm.model).to_owned()),
-            effort,
-            // 这次调用自己上报的用量（只进会话文件）：按轮 / 按模型归因靠它
-            usage: Some(result.usage),
-            ..Default::default()
-        };
-        self.publish(message, draft.id.map(|id| (id, draft.attempt)));
-    }
-
-    /// 执行模型发出的一批工具调用。
-    ///
-    /// `parallel` = 同一批是否并发：
-    ///   - `true`：它们同时开跑，谁先跑完谁先出结果（工具共享可变状态时**不能**用）；
-    ///   - `false`：按模型返回顺序一个个来（`buffer_unordered(1)` = 严格串行）。
-    ///
-    /// 两条路的**事件形状一致**：先把整批 `tool/requested` 发出去（并发时事件只能先统一发；串行
-    /// 也保持同序，嵌入方不用分情况处理），再按「谁先跑完谁先发」推 `tool/completed`——被取消的
-    /// 那条推 `CANCEL_TEXT`。
-    ///
-    /// 返回与 `calls` **等长同序**的文本（`None` = 该调用被取消）——回填消息时
-    /// 才能保证历史扁平序列与串行一致，
-    /// 由调用方统一补 `CANCEL_TEXT`。
-    ///
-    /// 工具输出的文本**原样**交出去（不在这里截断）：要少显示是展示层（TUI / CLI）的事，
-    /// 要少回传给模型是工具自己配容量上限（`shell` / `read`）的事。
-    ///
-    /// 参数非法 JSON **不执行工具**、只把原文回给模型；单个工具失败文本化后照常返回，
-    /// 不拖累同批其他工具。
-    #[cfg(test)]
-    async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Option<ToolOutput>> {
-        self.dispatch_calls(calls, parallel, "model").await
-    }
-
-    async fn dispatch_calls(
+    fn make_turn<'a>(
         &self,
-        calls: &[ToolCall],
+        options: RequestOptions<'a>,
+        max_steps: Option<usize>,
         parallel: bool,
-        origin: &str,
-    ) -> Vec<Option<ToolOutput>> {
-        // 出口与取消信号先 clone 出来：都是 `Arc`，能进 future（旧版按次传 `&mut dyn FnMut`
-        // 进不去，所以事件只能在「完成的当下」由外面推）。
-        let bus = self.bus.clone();
-        let cancel = self.cancel.clone();
-        let mut denied = Vec::with_capacity(calls.len());
-        let mut effective = Vec::with_capacity(calls.len());
-        for call in calls {
-            let result = bus.dispatch(
-                Topic::ToolRequested,
-                json!({
-                    "origin":origin, "call_id":call.id,
-                    "name":call.function.name, "arguments":call.function.arguments
-                }),
-                true,
-            );
-            let (name, arguments, denial) = match result {
-                Ok(mut e) => match (e.data["name"].take(), e.data["arguments"].take()) {
-                    (Value::String(name), Value::String(args)) => (name, args, None),
-                    _ => unreachable!("tool/requested fields are normalized by dispatch"),
-                },
-                Err(reason) => (
-                    call.function.name.clone(),
-                    call.function.arguments.clone(),
-                    Some(reason),
-                ),
-            };
-            denied.push(denial);
-            effective.push((name, arguments));
+    ) -> Turn<'a> {
+        Turn {
+            bus: self.bus.clone(),
+            cancel: self.cancel.clone(),
+            follow_up: self.follow_up.clone(),
+            max_steps,
+            parallel,
+            options,
+            llm: self.llm.clone(),
+            registry: self.registry.clone(),
+            ctx: self.tool_ctx(),
+            inbox: self.inbox.clone(),
+            id: self.bus.id("t"),
+            steps: 0,
+            cycles: 0,
+            step_started: None,
+            status: TurnStatus::Completed,
+            usage: Default::default(),
+            tokens: None,
+            request: None,
         }
-        // 事件在下面这个循环里「完成的当下」推（顺序 = 真实完成顺序）。
-        //
-        // ⚠ future 必须在 `for` 里造（而不是 `map(|(i, call)| async move {…})`）：
-        // 闭包参数的生命周期会变成 HRTB，撞上 rustc 的已知限制（#100013，报在调用方
-        // `tokio::spawn` 上一头雾水）。`for` 循环里的绑定没有这层问题。
-        let registry = &self.registry;
-        // 一批共享配置快照和工具表，只给各次调用单独填名字和 call_id。
-        let base = self.tool_ctx();
-        let mut futures = Vec::with_capacity(calls.len());
-        for (index, call) in calls.iter().enumerate() {
-            // 每个 future 各拿一份（`Cancel` 内部是 `Arc`，克隆即共享）
-            let cancel = cancel.clone();
-            let bus = bus.clone();
-            let denial = denied[index].clone();
-            let ctx = base.clone();
-            let (name, arguments) = effective[index].clone();
-            let call_id = call.id.clone();
-            futures.push(async move {
-                let mut executed = false;
-                let outcome = if let Some(reason) = denial {
-                    // 否决仍需回填配对的工具结果。
-                    Some(
-                        ToolOutput::text(format!("[策略拒绝] {reason}"))
-                            .with_status(Status::Failed),
-                    )
-                } else if cancel.is_cancelled() {
-                    None // 还没轮到就取消了
-                } else {
-                    match serde_json::from_str::<Value>(&arguments) {
-                        // 比 serde 的英文报错有用：把原文回给模型（上限 500 字）
-                        Err(_) => Some(ToolOutput::failure(format!(
-                            "[参数解析失败] 模型返回了非法 JSON: {}",
-                            arguments.chars().take(500).collect::<String>()
-                        ))),
-                        Ok(args) if !args.is_object() => Some(ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")),
-                        Ok(mut args) => {
-                            registry.inject_defaults(&name, &mut args);
-                            executed = registry.get(&name).is_some();
-                            if executed {
-                                bus.emit(Topic::ToolStarted, || {
-                                    let mut public = args.clone();
-                                    if let Some(obj) = public.as_object_mut() {
-                                        obj.retain(|k, _| !k.starts_with('_'));
-                                    }
-                                    json!({"origin":origin,"name":name,"call_id":call_id,"arguments":public})
-                                });
-                            }
-                            let ctx = ctx.named(&name).with_call_id(&call_id);
-                            let out = match registry.dispatch_prepared(&name, args, ctx).await {
-                                Ok(out) => out,
-                                Err(e) => ToolOutput::failure(format!("[工具错误] {e}")),
-                            };
-
-                            // shell 被杀 → 工具自己把状态标成 `Cancelled`（不再比哨兵文本）
-                            (out.status != Status::Cancelled).then_some(out)
-                        }
-                    }
-                };
-                (index, outcome, executed)
-            });
-        }
-        // 并发度 = 整批（并发）或 1（串行）；`buffer_unordered` 只决定「同时 poll 几个」，
-        // 所以串行时后面的 future 根本不会被 poll —— 与手写一个个 await 等价。
-        let limit = if parallel { calls.len().max(1) } else { 1 };
-        let mut stream = stream::iter(futures).buffer_unordered(limit);
-
-        let mut outcomes: Vec<Option<ToolOutput>> = vec![None; calls.len()];
-        while let Some((index, mut outcome, executed)) = stream.next().await {
-            // 文本**原样**推给嵌入方（不在这里截断）：要少显示是展示层的事（TUI 按行截、
-            // CLI 只取首行），要少回传给模型是工具自己配容量上限的事。
-            let mut cancelled = ToolOutput::text(CANCEL_TEXT).cancelled();
-            let finished = outcome.as_mut().unwrap_or(&mut cancelled);
-            let status = if denied[index].is_some() {
-                "denied"
-            } else {
-                finished.status.label()
-            };
-            let writable = executed && finished.status != Status::Cancelled;
-            if bus.interested(Topic::ToolCompleted) {
-                let data = json!({
-                    "call_id": calls[index].id, "origin": origin, "name": effective[index].0,
-                    "status": status, "text": finished.body.content,
-                });
-                if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
-                    && writable
-                    && let Value::String(text) = result.data["text"].take()
-                {
-                    finished.body.content = text;
-                }
-            }
-            outcomes[index] = outcome;
-        }
-        outcomes
     }
 
     pub fn save(&mut self) -> Result<(), String> {
         if !self.session.is_durable() {
             self.promote()?;
         }
-        self.flush_state();
+        self.session.record_state(&self.state, &self.registry);
         self.session
             .save(self.effective_cwd().display().to_string())?;
         self.bus.emit(Topic::Saved, || json!({}));
@@ -1319,12 +987,6 @@ impl Pie {
             .await
             .map_err(|e| format!("保存摘要失败：{e}"))?;
         Ok(folded)
-    }
-
-    fn flush_state(&mut self) {
-        for (owner, data) in self.state.take_changes(self.registry.owners()) {
-            self.session.record(EntryData::State { owner, data });
-        }
     }
 
     /// 会话的**只读投影**（ [`Ctx::session`] ）—— 工具 / 扩展读事实用。
@@ -1756,20 +1418,6 @@ impl Pie {
         Ok(file)
     }
 
-    /// 把收件箱里的消息取出来、变成历史里的 user 消息（每步开头调用）。
-    ///
-    /// - **不合并**：一条 inbox 消息 = 一条 user 消息（带 `source`），复盘才看得出谁说的；
-    /// - **不计轮数、不取标题**：这些话是 agent 之间说的，`turns` 只该数用户本人问了几句
-    ///   （否则一个团队互发十条消息，`-r` 列表里的"N 轮"就失真了）。
-    fn drain_inbox(&mut self) {
-        for m in self.inbox.messages() {
-            self.push_message(m);
-        }
-        for m in self.inbox.read_file(&self.session.path) {
-            self.push_message(m);
-        }
-    }
-
     /// **常驻模式**用：等下一批投递（内存队列 + `inbox.jsonl`），最多等 `timeout`。
     ///
     /// 返回拼好的文本（多条用空行连）；超时 / 取消 → `None`。**不**推进历史
@@ -1850,206 +1498,6 @@ impl Pie {
         Ok(())
     }
 }
-impl Pie {
-    async fn prepare(&mut self, input: TurnInput) -> Result<bool, LlmError> {
-        self.resolve_model_info().await;
-        self.sync_system(SystemSync::Runtime);
-        self.sanitize_history();
-        match input {
-            TurnInput::User(text, files) => {
-                self.accept_user(&text, files, None, None)?;
-            }
-            TurnInput::Queued(item) => {
-                self.accept_user(
-                    &item.text,
-                    item.files,
-                    Some(item.id),
-                    Some(FollowUpMode::Queue),
-                )?;
-            }
-            TurnInput::Messages(msgs) => {
-                if let Some(m) = msgs
-                    .iter()
-                    .find(|m| !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool"))
-                {
-                    return Err(LlmError::Protocol(format!("不支持的消息角色 {}", m.role)));
-                }
-                let mut msgs = msgs;
-                for msg in &mut msgs {
-                    if let Some(Content::Parts(parts)) = &mut msg.content {
-                        let mut previews = Vec::new();
-                        for part in parts {
-                            if let ContentPart::Attachment(file) = part {
-                                if msg.role != "user" {
-                                    return Err(LlmError::Protocol(
-                                        "本地附件只允许放在 user 消息".into(),
-                                    ));
-                                }
-                                file.purpose = file.effective_purpose(&self.config.files);
-                                if file.document()
-                                    && (!self.config.files.api || file.purpose.is_none())
-                                {
-                                    return Err(LlmError::Protocol(format!(
-                                        "{}：文档需要启用 [files] api 和文档解析",
-                                        file.name
-                                    )));
-                                }
-                                self.store_file(file)?;
-                                previews.push(file.preview());
-                            }
-                        }
-                        if !previews.is_empty() {
-                            msg.attachments = previews;
-                        }
-                    }
-                }
-                self.push_messages(msgs);
-            }
-            TurnInput::Retry => {
-                if !self
-                    .session
-                    .context()
-                    .messages()
-                    .iter()
-                    .any(|m| m.role == "user")
-                {
-                    crate::notice::debug("重试：历史里没有用户输入，什么也没做");
-                    return Ok(false);
-                }
-            }
-        }
-
-        Ok(true)
-    }
-
-    async fn request(
-        &mut self,
-        context: Arc<Context>,
-        input: Event,
-        options: RequestOptions<'_>,
-    ) -> Result<Option<LlmResult>, LlmError> {
-        // 上一步的 step/completed 回调可能刚提交操作。先释放旧快照再应用。
-        let context = if self.pending_ops.lock_ok().is_empty() {
-            context
-        } else {
-            drop(context);
-            self.drain_ops().await;
-            self.session.context().clone()
-        };
-        let auto =
-            !input.replace_history && self.config.compaction.as_ref().is_some_and(|c| c.auto);
-        let due = auto
-            && self
-                .session
-                .usage
-                .prompt_tokens
-                .is_some_and(|n| n >= self.config.soft_limit() as i64);
-        let context = if due {
-            drop(context);
-            if let Err(e) = self.summarize("automatic").await {
-                crate::notice::warn(e);
-            }
-            self.session.context().clone()
-        } else {
-            context
-        };
-        if self.cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let step = Request {
-            input,
-            options,
-            bus: self.bus.clone(),
-            cancel: self.cancel.clone(),
-        };
-        let tools = self.registry.tool_specs();
-        let RequestOptions::ChatCompletions {
-            model,
-            reasoning_effort,
-            ..
-        } = step.options;
-        let effort = match reasoning_effort {
-            Some(level) => config::normalize_reasoning_effort(level),
-            None => self.config.normalized_reasoning_effort(),
-        }
-        .map(str::to_owned);
-        let result = step.run(&context, &self.llm, &tools).await;
-        drop(context);
-        let result = match result {
-            // 整份替换时，修复会话历史不会改变请求。其他情况修复后最多再请求一次。
-            Err(e) if auto && !due && e.is_context_overflow() => {
-                match self.summarize("overflow").await {
-                    Ok(0) => Err(e),
-                    Ok(_) => step.run(self.session.context(), &self.llm, &tools).await,
-                    Err(reason) => {
-                        if self.cancel.is_cancelled() {
-                            return Ok(None);
-                        }
-                        crate::notice::warn(reason);
-                        Err(e)
-                    }
-                }
-            }
-            other => other,
-        };
-        let Some((reply, draft)) = result.inspect_err(|e| self.push_error_turn(e))? else {
-            return Ok(None);
-        };
-        self.commit_reply(&reply, draft, model, effort);
-        Ok(Some(reply))
-    }
-
-    async fn run_tools(
-        &mut self,
-        tool_calls: &[ToolCall],
-        use_parallel: bool,
-        origin: &str,
-    ) -> bool {
-        let outcomes = self.dispatch_calls(tool_calls, use_parallel, origin).await;
-        // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史顺序一致）。
-        let mut interrupted = false;
-        // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
-        // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
-        let mut delivered: Vec<Attachment> = Vec::new();
-        for (call, outcome) in tool_calls.iter().zip(outcomes) {
-            let mut out = match outcome {
-                Some(out) => out,
-                // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
-                // API 会拒；结果事件已在 `tool_call` 里推过
-                None => {
-                    interrupted = true;
-                    ToolOutput::text(CANCEL_TEXT).cancelled()
-                }
-            };
-            let name = call.function.name.as_str();
-            // 产出物的会话侧收尾**放在消息构造之前**：保存工具附件和展示信息。
-            // 这里不发网络请求。上传、内联及失败处理都在下一次模型请求中完成。
-            // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
-            let (attachments, parts) = self.settle_output(call, &mut out);
-            delivered.extend(parts);
-            // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
-            // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
-            // 以前只有 wasm 工具会写这个键，而没有任何人取 → 「state 往返」其实从没生效过。
-            for value in tools::header::take(&mut out.headers, "state") {
-                self.state.set(name, value);
-            }
-            // 工具自行保存超长输出时，记录可用于回放的原文路径。
-            let mut msg = Message::tool_result(&call.id, name, out.to_text());
-            // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
-            msg.status = Some(out.status);
-            msg.attachments = attachments;
-            msg.spill = out.body.spill;
-            self.push_message(msg);
-        }
-        if !delivered.is_empty() {
-            // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
-            // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
-            self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
-        }
-        interrupted
-    }
-}
-
 #[cfg(test)]
 #[path = "../../../tests/core/pie_tests.rs"]
 mod tests;

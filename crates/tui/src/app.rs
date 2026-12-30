@@ -1930,6 +1930,9 @@ impl App {
                                 Ok(()) => format!("已归档（现有 {n} 个历史窗口块）"),
                                 Err(e) => format!("已归档，但会话保存失败，请用 /save 重试：{e}"),
                             },
+                            Err(e) if s.session.windows().count() > before => {
+                                format!("已归档，但会话保存失败，请用 /save 重试：{e}")
+                            }
                             Err(e) => format!("归档失败：{e}"),
                         }
                     } else {
@@ -8207,7 +8210,10 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         run_clear(&mut app, &mut rx).await;
         let notice = last_notice(&app);
-        assert!(notice.contains("保存失败"), "{notice}");
+        assert!(
+            notice.contains("已归档") && notice.contains("保存失败") && notice.contains("/save"),
+            "{notice}"
+        );
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&saved, &path).unwrap();
         let before = path.metadata().unwrap().len();

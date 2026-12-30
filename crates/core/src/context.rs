@@ -72,6 +72,30 @@ impl Compaction {
     }
 }
 
+/// 日志按完成顺序写入，模型和回放按 assistant 声明的调用顺序读取。
+pub(crate) fn insert_message(messages: &mut Vec<Message>, message: Message) -> usize {
+    let mut index = messages.len();
+    if message.role == "tool"
+        && messages.last().is_some_and(|m| m.role == "tool")
+        && let Some(start) = messages.iter().rposition(|m| m.role != "tool")
+        && let Some(calls) = &messages[start].tool_calls
+    {
+        // 已有的结果是有序子序列。跳过尚未返回的调用，找到本条结果的位置。
+        let mut next = start + 1;
+        for call in calls {
+            if message.tool_call_id.as_ref() == Some(&call.id) {
+                index = next;
+                break;
+            }
+            if messages.get(next).and_then(|m| m.tool_call_id.as_ref()) == Some(&call.id) {
+                next += 1;
+            }
+        }
+    }
+    messages.insert(index, message);
+    index
+}
+
 /// 当前轮次可使用的消息视图。完整转录和追加日志由 Session 管理。
 /// 只有首条非归档的 system 消息才是提示词。
 #[derive(Debug, Clone, Default)]
@@ -107,9 +131,8 @@ impl Context {
         }
     }
 
-    pub(crate) fn append(&mut self, message: Message) -> &Message {
-        self.messages.push(message);
-        self.messages.last().unwrap()
+    pub(crate) fn append(&mut self, message: Message) -> usize {
+        insert_message(&mut self.messages, message)
     }
 
     pub(crate) fn inherit(&mut self, mut prefix: Vec<Message>) {

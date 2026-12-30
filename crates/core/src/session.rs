@@ -173,7 +173,7 @@ impl Session {
             title: None,
         };
         // 首条系统消息也有本地 ID，随第一批消息一起提交。
-        session.append(system.message());
+        session.append(system.message()).expect("初始系统消息");
 
         session
     }
@@ -213,7 +213,7 @@ impl Session {
             self.title = proj
                 .messages
                 .iter()
-                .find(|m| m.starts_turn() && !m.hidden)
+                .find(|m| m.starts_turn() && m.source.is_none() && !m.hidden)
                 .and_then(|m| match &m.content {
                     Some(Content::Text(t)) => first_line(t),
                     _ => None,
@@ -345,13 +345,18 @@ impl Session {
     }
 
     /// 只在这里把新消息和它的日志 ID 一起追加到当前视图。
-    pub(crate) fn append(&mut self, mut message: Message) -> &Message {
-        message.id = self.record(EntryData::from_message(message.clone()));
-        // 初始 system 等到 fork 关系确定后，随第一条对话消息写入。
-        if message.role != "system" {
-            self.flush();
+    pub(crate) fn append(&mut self, mut message: Message) -> Result<&Message, String> {
+        message.id = Some(
+            self.record(EntryData::from_message(message.clone()))
+                .ok_or_else(|| "会话消息无法写入日志".to_owned())?,
+        );
+        // 写入失败时保留 pending 和对应的内存消息，供调用者重新保存。
+        let system = message.role == "system";
+        let index = self.context_mut().append(message);
+        if !system {
+            self.flush()?;
         }
-        self.context_mut().append(message)
+        Ok(&self.context.messages()[index])
     }
 
     pub(crate) fn sanitize(&mut self) -> (usize, usize) {
@@ -391,7 +396,9 @@ impl Session {
                     "内联 fork 只应发生在新会话上"
                 );
                 for m in seeded {
-                    self.append(m);
+                    if let Err(e) = self.append(m) {
+                        crate::notice::warn(e);
+                    }
                 }
             }
         }
@@ -476,6 +483,10 @@ impl Session {
             if let EntryData::User {
                 content: Some(Content::Parts(parts)),
                 ..
+            }
+            | EntryData::Tool {
+                files: Some(Content::Parts(parts)),
+                ..
             } = &mut e.data
             {
                 for part in parts {
@@ -498,6 +509,12 @@ impl Session {
             let new = fix(p);
             context::rebase_summary(text, p, &new);
             *p = new;
+        }
+    }
+
+    pub(crate) fn record_state(&mut self, state: &State, registry: &crate::tools::Registry) {
+        for (owner, data) in state.take_changes(registry.owners()) {
+            self.record(EntryData::State { owner, data });
         }
     }
 
@@ -550,17 +567,15 @@ impl Session {
     }
 
     /// 自动写入只处理普通会话的待写记录。失败时保留这批记录供下次重试。
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
         #[cfg(test)]
         if self.persist.deferred {
-            return;
+            return Ok(());
         }
-        if self.persist.durable
-            && !self.persist.pending.is_empty()
-            && let Err(e) = self.commit()
-        {
-            crate::notice::warn(format!("会话落盘失败: {e}"));
+        if self.persist.durable && !self.persist.pending.is_empty() {
+            self.commit().map_err(|e| format!("会话落盘失败: {e}"))?;
         }
+        Ok(())
     }
 
     /// 先保存原文，返回待提交的压缩记录与替换消息。
@@ -626,8 +641,7 @@ impl Session {
                 .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?,
         );
         self.context_mut().fold(range, message);
-        self.flush();
-        Ok(())
+        self.flush().map_err(std::io::Error::other)
     }
 
     /// 已提交的字节位置和当前待写条数。
