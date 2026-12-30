@@ -1,35 +1,16 @@
-> 会话开始时自动拼进 system prompt。只记**跨会话仍然有效**的东西：当前状态、用户偏好、红线、待办。
-> 长文都在文档里：`docs/internals.md`（架构 + 代码约定，**改代码前读**）、`docs/build.md`（构建 / 环境 / 踩坑）、
-> `docs/CHANGELOG.md`（历史与来龙去脉）。与代码冲突时**以代码为准**，过时条目就地改或删。
+> 项目记忆记录进度、决策、排查经验和待办。Pie 仅在开启 `memory` 时加载本文件。
+> 长期协作与提交规则见 [AGENTS.md](AGENTS.md)。架构与构建见 [内部结构](docs/internals.md) 和 [构建说明](docs/build.md)。
+> 历史记录可能过时，核对当前代码后再使用。
 
-## 用户偏好（会改变行为的）
+## 使用偏好与设计背景
 
-- 信奉 YOLO：不要权限确认、不要沙箱，工具直接执行。
-- 极简、可扩展；能不引依赖就不引（自写 SSE / `Cancel` / 折行；除 TUI 高亮那条外零 C 依赖）。
-  **例外（2026-12-13）**：TUI 的 ANSI 解析用现成的 `ansi-to-tui`（终端转义序列自己写容易漏形状，
-  而它已经在 ratatui 组织下、依赖树跟 ratatui 0.30 同源）；核心侧（发模型前的剥离）仍是手写（`crates/core/src/text.rs`）。
-- **有成熟生态就先看它，不要什么都自己造**（2026-12 强调）：先问「有没有接受度高、维护良好的现成实现」→ 有就用；
-  只有「生态真没有」或「引它比自己写还贵」才手写。**先例**：手写 `LlmClient` 是因为 **Rust 没有成熟的类
-  Python `openai` 库**，不是「不想引依赖」。这条与上一条不冲突 —— 后者是成本偏好，前者是先问一句「轮子存在吗」。
-  协议层同理：要接 MCP 就用 `rmcp`（官方 SDK），不要自造 JSON-RPC 客户端。
-- **功能尽量内联**：不给单一消费者写私有辅助函数；**也别为了方便测试而拆功能**（判据只有「有没有第二个消费者」）。
-- 工具名 `writ` / `bash`（不是笔误，别「修」回去）。
-- 要 pie 更多用 `exec`（多段 Python / 贵的准备 / 反复试），别用 `bash` 反复 `python3 -c`。
-- TUI 形态参考 codex：状态栏在最下方，消息流从第一行开始。
-- 内置提示词正文用**小写文件名**（`prompts/system.md`），与运行时按名找的 `SYSTEM.md` 区分开。
-- 命名：`Config` 当参数就叫 `config`（**不是** `cfg`）；绑定的核心配置叫 `core_config`；
-  长活 Python 宿主模块叫 `pyplugin`（旧名 `pytool`）。
-- **别擅自扩大改动范围**：全仓格式化、搬目录、改一堆无关文件这类「一次性大 diff」先问。
-- 每轮大改完成并通过验证后，主动在本地提交本轮改动，再开始下一轮修改，无需等用户提醒。
-- ⛔ **从不做向后兼容**（2026-12-11 用户明确强调）：改名/改形状/改 wire 契约就直接改，不留 alias、不加
-  `#[deprecated]` 转发、不写“旧名仍认”。旧会话/旧扩展读不了就报清楚错——这条适用于
-  **扩展的动作名**（如 `inject_context` → `inject`）、绑定方法名、`pub` 字段名。
-- ⛔ **绝对不许 push**（2026-11-22 强调）：远端只能 `ls-remote` / `remote -v`；只有用户当次明确说「push」才推他指定的那一个引用。
-- ⛔ **不许运行会真上传 / 真花钱的测试**（2026-11-24 强调：「可以写这种测试，但绝对不准跑」）：Files API 上传（尤其文档，按页计费）只能写不能执行，测试一律离线。
+- Pie 保持 YOLO 模式，工具直接执行。多段 Python、耗时准备和重复尝试优先用 `exec`。
+- TUI 参考 Codex，状态栏在最下方，消息流从第一行开始。长活 Python 宿主模块叫 `pyplugin`。
+- 依赖取舍的先例是 TUI 复用 `ansi-to-tui`，核心保留轻量文本处理。模型客户端使用 `reqwest` 和手写 SSE，接入 MCP 时优先考虑官方 `rmcp`。
 
 ## 项目现状（一句话版）
 
-- 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：根包 `pie` 提供 CLI 和 SDK，`crates/{core,tui,server,app,cu}` 与 `bindings/python` 共用一个 edition 2024 的 Cargo workspace。
+- 纯 Rust 的 agent harness（TS 版 `pi` 的 Rust 重实现）：根包 `pie` 提供 CLI 和 SDK，`crates/{core,tui,server,app,cu,dive}` 与 `bindings/python` 共用一个 edition 2024 的 Cargo workspace。
   本机树 `/Users/luxrck/Projects/pie`，远端 `git@github.com:luxrck/pie.git`（只能 SSH）。
 - 内置 5 个工具（read / edit / writ / bash / exec；**默认集只有前 4 个**）。`exec`（会话内持久的
   Python/IPython 解释器，原名叫 `repl`）**2026-12-09 起是基础能力**：没有 cargo feature 门，
@@ -197,14 +178,12 @@
   `-c`/`PIE_CONFIG_FILE` 给了就只写那一份。`memory.md` 永远在全局根。
   ⚠ `<ws>/.pie` 这个空目录**任何一次 pie 启动都会建**（`Storage::from_env`），不是 setup 干的。
   提示词按层取：`workspace → … → cwd`，
-  `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加；cwd 层只有 CLI 有（`Config.prompt_cwd`，SDK 不设）。
+  `SYSTEM.md`/`MEMORY.md` 取最深一份、`AGENTS.md` 逐层叠加。具体层级由 `Config.workspace` 和 `Config.cwd` 决定。
 - 模块清单、数据流、各层约定、已知限制 → `docs/internals.md`（改代码前扫一遍）。
 
-## 红线（踩过的坑，改代码前对照）
+## 实现细节与排查经验
 
-- 会话级状态只放 `state::SessionState`（`ToolCtx.state` 下发）；⚠ 别放 `Registry`（多 session 复用会串台）。
-- 本地专有字段（`compaction` / `synthetic` / `thought_ms`）绝不进请求体 → 一律走 `Message::to_api()`；
-  `user` / `tool` 两个分支都要**原样透传 `Content::Parts`**。
+- `Message::to_api()` 的 `user` 和 `tool` 分支都要原样透传 `Content::Parts`。
 - **附件不挂 tool 消息**（实测 tool 消息里的 `file` 块只当图片、文档 400）→ 图与文档统一走紧随
   tool 消息的一条 `synthetic` user 消息；**每请求最多 20 个文档块**（重复引用也计数，图片不计），
   超出时本地把最老的降级成占位文本。
@@ -257,31 +236,16 @@
 - **`Config::memory` 默认 `false`**（2026-12-04 改，同 compaction）：不写这个键 = system prompt 的 `memory`
   节整跳（连文件都不读；`AGENTS.md` / `SYSTEM.md` 不受影响）。要记忆写 `memory = true` / SDK 的
   `Pie::memory(true)`，⚠ **建会话前**调（提示词只在建会话 / 重建时拼）。**老配置文件里那行 `memory = true` 不动**。
-- **system prompt 只有一处组装**：`config::SystemPrompt`（`src/config.rs` 里的分节：
-  preamble / project_context / memory / addendum / runtime）；别在 `session.rs` 里另拼一份。`runtime` 那节靠 `set(RUNTIME, ..)`，
-  **没有**字符串锚点（旧的 `RUNTIME_STATE_HEADING` 已删）。`chat(messages)` 的 system 仍是整份照抄。
 - 消息流的折行与行首宽度只住 `tui/pane.rs`（`CellBlock::push_line` 是唯一出口）；滚动条换算只有 `App::scrollbar_jump`。
-- 按字节切字符串前先退到字符边界（`floor_char_boundary`），否则中文 panic 崩整屏、会话都落不了盘。
-- 测试改进程级 env 一律走 `config::set_env` / `config::unset_env`（2024 edition 起直接调是 `unsafe`，编译不过）；
-  目录隔离用 `Pie::new(config, Storage::at(临时目录))`，别用 `PIE_HOME` 抢进程级状态。
-- **进程级状态（env / cwd）只有一把测试锁 `config::ENV_LOCK`**（`cwd_guard()` 就是它）：
-  `cwd` 与 `env` 都是进程级的，用两把锁必然出现「A 持 env 等 cwd、B 持 cwd 等 env」→ **整个测试二进制挂死**
-  （`cargo test --lib` 偶发卡几分钟、没有任何输出，`sample` 一看十几个线程全在 `__psynch_mutexwait`）。
-  ⚠ 同一个用例**只能取一次**（取了两次 = 自己等自己）。
+- `cwd_guard()` 内部已持有 `config::ENV_LOCK`，再取锁会让测试自锁。曾用 macOS 的 `sample` 定位到多个线程都在 `__psynch_mutexwait`。
 - 修测试时警惕两类**假失败**：并行 spawn 偶发 `[exit=137]` / `killed_shell_is_a_failure` 报
   `getcwd: cannot access parent directories`（根因：有 4 处测试 `std::env::set_current_dir` 改进程级
   cwd，并行的 spawn 用例会继承到已被删的目录 → 单跑必过、重跑多半绿）、`log` 的进程级 sink 被
   别的用例污染（断言要按自己的标记过滤）。
-- 测试里**别拿相对路径当会话目录**（`Session::new(.., Some(Path::new("x")))` 会在跑测试的 cwd 建出目录）——
-  一律用 `Fixture` / tmp 的临时目录。
-- fmt：跑 `cargo fmt --all` 前先 `--check` 看规模（换工具链会漂，别混进逻辑提交）。
-  仓库现在 fmt 干净（`6ce1bb1`），但**没有** CI 闸门、也**没有** `rust-toolchain.toml`。
 - 本机 `pie` 命令是 `cargo install --path .` 装进 `~/.cargo/bin` 的拷贝：改完代码不重装，跑的仍是旧版
   （先 `lsof -p <pid> | grep txt` 确认在跑哪个）。⚠ **装 release，别 `--debug`**：debug 的 TUI 启动
   1.32s vs release 0.32s（二进制 94MB vs 18MB；用户报过"启动慢"，就是它）。
-- ⛔ **别在这个仓里用 `find .` 全树扫**（WSL，`/mnt/d` 是 drvfs，每次 stat ≈1.2 ms；`target/` 6 万多
-  个文件 → 一条 `find . -name x` 能跑 70 秒）。`-not -path "./target/*"` 不是剪枝。找文件用
-  `rg --files -g '<glob>'`（几十毫秒），非要 `find` 就用 `-path ./target -prune -o … -print`。
+- WSL 的 `/mnt/d` 上遍历 `target/` 曾花费 70 秒。用 `rg --files` 查源码可避开构建目录。
 
 ## SDK 面（`Pie`）：现状与红线
 
@@ -451,6 +415,6 @@
 | wasm 扩展（`Ctx` / WIT / UI / 取消） | `docs/wasm-extension.md` |
 | Server / 领域事件 / 桌面和浏览器 | `docs/rpc.md`、`docs/events.md`、`docs/gui.md` |
 | `exec` 工具（长活 IPython / history / 图存盘） | `docs/repl-tool.md`（设计脉络；工具已改名 `exec`） |
-| 会话级状态（`meta["state"]` / `SessionState`） | `docs/session-state.md` |
+| 会话日志、恢复与派生 | `docs/session-state.md` |
 | SDK（`Pie` / `Chat`）：API 面、设计原则、架构决策、Files API 文档支持、SDK 踩坑 | `docs/sdk.md` |
 | Python 绑定 | `docs/python-bindings.md` |
