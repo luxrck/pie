@@ -29,10 +29,7 @@ const IMAGE_SUFFIXES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "t
 /// —— 文本不在这里兜底（那两个入口只负责图片）。
 ///
 /// 返回的路径插进输入框，回车即普通 `read`：位图是新落盘的副本，文件列表是磁盘上原文件。
-pub fn paste_image(
-    storage: &pie_core::config::Storage,
-    session_dir: Option<&Path>,
-) -> Option<String> {
+pub fn paste_image(storage: &pie_core::Storage, session_dir: Option<&Path>) -> Option<String> {
     if let Ok(mut clipboard) = Clipboard::new() {
         if let Ok(image) = clipboard.get_image()
             && let Some(path) = store_image(storage, session_dir, &image)
@@ -323,7 +320,7 @@ fn is_image_file(path: &Path) -> bool {
 
 /// arboard 的 RGBA 位图 → PNG 字节 → 内容寻址落盘。
 fn store_image(
-    storage: &pie_core::config::Storage,
+    storage: &pie_core::Storage,
     session_dir: Option<&Path>,
     image: &arboard::ImageData<'_>,
 ) -> Option<String> {
@@ -341,7 +338,7 @@ fn store_image(
 /// 给 Linux 那条 `wl-paste` / `xclip` 后路用：它们给的是原始文件字节（如 `image/bmp`）。
 #[cfg(any(target_os = "linux", test))]
 fn store_encoded(
-    storage: &pie_core::config::Storage,
+    storage: &pie_core::Storage,
     session_dir: Option<&Path>,
     bytes: &[u8],
 ) -> Option<String> {
@@ -352,7 +349,7 @@ fn store_encoded(
 
 /// RGBA 位图 → PNG 字节 → 内容寻址落盘（`store_image` / `store_encoded` 共用）。
 fn store_rgba(
-    storage: &pie_core::config::Storage,
+    storage: &pie_core::Storage,
     session_dir: Option<&Path>,
     width: u32,
     height: u32,
@@ -364,7 +361,7 @@ fn store_rgba(
     let path = storage
         .store(
             session_dir,
-            pie_core::config::StoreType::Blob {
+            pie_core::StoreType::Blob {
                 data: &png.into_inner(),
                 ext: ".png",
             },
@@ -393,13 +390,11 @@ mod tests {
             height: 2,
             bytes: std::borrow::Cow::Owned(bytes),
         };
-        let path =
-            store_image(&pie_core::config::Storage::default(), None, &data).expect("编码 + 落盘");
+        let path = store_image(&pie_core::Storage::default(), None, &data).expect("编码 + 落盘");
         assert!(path.contains("file-"), "{path}");
         assert!(std::path::Path::new(&path).exists());
         // 同内容再来一次 → 同一份副本（内容寻址）
-        let again =
-            store_image(&pie_core::config::Storage::default(), None, &data).expect("再来一次");
+        let again = store_image(&pie_core::Storage::default(), None, &data).expect("再来一次");
         assert_eq!(path, again);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -416,7 +411,7 @@ mod tests {
         let bmp = image::RgbImage::from_pixel(3, 2, image::Rgb([10, 200, 30]));
         let mut raw = std::io::Cursor::new(Vec::new());
         bmp.write_to(&mut raw, image::ImageFormat::Bmp).unwrap();
-        let path = store_encoded(&pie_core::config::Storage::default(), None, raw.get_ref())
+        let path = store_encoded(&pie_core::Storage::default(), None, raw.get_ref())
             .expect("BMP 解码 + 落盘");
         assert!(path.contains("file-"), "{path}");
         // 落盘的是 PNG（不是原样的 BMP）
@@ -426,9 +421,7 @@ mod tests {
             image::ImageFormat::Png
         );
         // 垃圾字节 → None（不 panic）
-        assert!(
-            store_encoded(&pie_core::config::Storage::default(), None, b"not an image").is_none()
-        );
+        assert!(store_encoded(&pie_core::Storage::default(), None, b"not an image").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

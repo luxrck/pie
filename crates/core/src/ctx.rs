@@ -10,6 +10,8 @@ use std::{
 pub struct Ctx {
     pub session: SessionView,
     pub config: Arc<crate::config::Config>,
+    /// 与当前 Pie 使用同一组项目和全局数据根。
+    pub storage: crate::Storage,
     pub state: Arc<State>,
     pub(crate) ui: crate::ui::Ui,
     pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
@@ -72,6 +74,12 @@ impl Ctx {
     /// 为独立构造的上下文指定配置。
     pub fn with_config(mut self, config: crate::config::Config) -> Self {
         self.config = Arc::new(config);
+        self
+    }
+
+    /// 为独立工具指定数据目录。
+    pub fn with_storage(mut self, storage: crate::Storage) -> Self {
+        self.storage = storage;
         self
     }
 

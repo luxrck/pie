@@ -172,7 +172,7 @@ impl PySession {
         parent: Option<&str>,
     ) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let mut agent = Pie::create(&core_config, dir.as_deref(), llm, tools);
+        let mut agent = Pie::create(&core_config, &config.storage, dir.as_deref(), llm, tools);
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
         agent.session.header.parent = parent.map(|p| pie::entry::Parent {
             session: p.to_string(),
@@ -184,7 +184,7 @@ impl PySession {
     #[staticmethod]
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(Pie::staging(&core_config, llm, tools))
+        Self::wrap(Pie::staging(&core_config, &config.storage, llm, tools))
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 V4 `session.jsonl`）。
@@ -196,7 +196,7 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Pie::load(Path::new(path), &core_config, llm, tools)
+        Pie::load(Path::new(path), &core_config, &config.storage, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -210,7 +210,7 @@ impl PySession {
         tools: &PyRegistry,
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Pie::open_dir(Path::new(path), &core_config, llm, tools)
+        Pie::open_dir(Path::new(path), &core_config, &config.storage, llm, tools)
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -275,8 +275,10 @@ impl PySession {
     /// `model()` / `reasoning_effort()`，或建会话时把配置传进去。
     #[getter]
     fn config(&self) -> PyResult<crate::config::PyConfig> {
+        let pie = self.lock()?;
         Ok(crate::config::PyConfig {
-            inner: self.lock()?.config.clone(),
+            inner: pie.config.clone(),
+            storage: pie.storage.clone(),
         })
     }
 

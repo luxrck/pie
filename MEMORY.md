@@ -266,7 +266,7 @@
 - 消息流的折行与行首宽度只住 `tui/pane.rs`（`CellBlock::push_line` 是唯一出口）；滚动条换算只有 `App::scrollbar_jump`。
 - 按字节切字符串前先退到字符边界（`floor_char_boundary`），否则中文 panic 崩整屏、会话都落不了盘。
 - 测试改进程级 env 一律走 `config::set_env` / `config::unset_env`（2024 edition 起直接调是 `unsafe`，编译不过）；
-  目录隔离用 `Config { storage: Storage::at(临时目录), .. }`，别用 `PIE_HOME` 抢进程级状态。
+  目录隔离用 `Pie::new(config, Storage::at(临时目录))`，别用 `PIE_HOME` 抢进程级状态。
 - **进程级状态（env / cwd）只有一把测试锁 `config::ENV_LOCK`**（`cwd_guard()` 就是它）：
   `cwd` 与 `env` 都是进程级的，用两把锁必然出现「A 持 env 等 cwd、B 持 cwd 等 env」→ **整个测试二进制挂死**
   （`cargo test --lib` 偶发卡几分钟、没有任何输出，`sample` 一看十几个线程全在 `__psynch_mutexwait`）。

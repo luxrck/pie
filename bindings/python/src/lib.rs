@@ -217,13 +217,11 @@ fn resolve_runtime(
     tools: Option<&crate::tools::PyRegistry>,
 ) -> PyResult<(
     pie::config::Config,
+    pie::Storage,
     pie::llm::LlmClient,
     pie::tools::Registry,
 )> {
-    let core_config = match config {
-        Some(c) => c.inner.clone(),
-        None => pie::config::Config::load(None).map_err(config_error)?,
-    };
+    let (core_config, storage) = crate::PyConfig::resolve(config)?;
     let client = match llm {
         Some(l) => l.inner.clone(),
         None => pie::llm::LlmClient::new(&core_config).map_err(|e| llm_error(py, e))?,
@@ -232,7 +230,7 @@ fn resolve_runtime(
         Some(t) => t.inner.clone(),
         None => pie::tools::Registry::new(core_config.tool_defaults()),
     };
-    Ok((core_config, client, registry))
+    Ok((core_config, storage, client, registry))
 }
 
 /// 一次性任务（**无会话、不落盘**）：建个临时会话跑一回合，返回最终答复。**同步版**。
@@ -259,9 +257,13 @@ fn run(
     reasoning_effort: Option<&str>,
     response_format: Option<&str>,
 ) -> PyResult<String> {
-    let (core_config, client, registry) = resolve_runtime(py, config, llm, tools)?;
-    let session =
-        crate::session::PySession::wrap(pie::Pie::staging(&core_config, client, registry));
+    let (core_config, storage, client, registry) = resolve_runtime(py, config, llm, tools)?;
+    let session = crate::session::PySession::wrap(pie::Pie::staging(
+        &core_config,
+        &storage,
+        client,
+        registry,
+    ));
     session.turn_in(
         py,
         task.into(),
@@ -296,11 +298,11 @@ fn arun(
     reasoning_effort: Option<String>,
     response_format: Option<String>,
 ) -> PyResult<Py<PyAny>> {
-    let (core_config, client, registry) = resolve_runtime(py, config, llm, tools)?;
+    let (core_config, storage, client, registry) = resolve_runtime(py, config, llm, tools)?;
     // `response_format` 在持 GIL 这层解析（PyErr 不能穿过回合块）；`reasoning_effort` 是
     // `String`（按值带进 async 块——`Option<&str>` 借自 py 数据，进不了 `'static` future）
     let response_format = crate::parse_response_format(response_format.as_deref())?;
-    let mut session = pie::Pie::staging(&core_config, client, registry);
+    let mut session = pie::Pie::staging(&core_config, &storage, client, registry);
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {
             model: None,
@@ -329,7 +331,7 @@ fn arun(
 /// 目录不一定存在（首次 `save` 才建）。
 #[pyfunction]
 fn session_dir(id: &str) -> String {
-    pie::config::Storage::default()
+    pie::Storage::default()
         .session_dir(id)
         .display()
         .to_string()
@@ -341,7 +343,7 @@ fn list_sessions(py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyList;
     let list = PyList::empty(py);
     // 与 CLI 同口径：走默认数据根（`PIE_HOME` → `./.pie` → `~/.pie`）
-    let storage = pie::config::Storage::default();
+    let storage = pie::Storage::default();
     // 绑定的 `list_sessions()` 只列主会话（与 CLI 默认一致；子会话是工具的内部对话）
     for r in pie::cli::list_sessions(&storage, limit, false) {
         let d = PyDict::new(py);

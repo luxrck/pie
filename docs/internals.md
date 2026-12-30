@@ -25,9 +25,9 @@ pie/
 │   └── main.rs       # pie 命令入口，负责配置、子命令与启动外部程序
 ├── crates/core/src/  # pie-core
 │   ├── lib.rs        # 核心库入口
-│   ├── config.rs     # ~/.pie/config.toml + 数据存储（Storage：目录 + 落盘）+ **system prompt 的分节组装**
-│   │                 #   （`SystemPrompt`：preamble / project_context / memory / addendum / runtime）
-│   │                 #   + 全局记忆种子 + 项目根/时间工具
+│   ├── config.rs     # 配置解析、覆盖与写回
+│   ├── storage.rs    # 数据根、文件布局、内容寻址与原子写入
+│   ├── prompt.rs     # 系统提示词分节组装
 │   ├── llm/          # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # State 管理可持久化的 JSON 和进程内的类型化对象
 │   ├── repl/         # PythonRepl、长活宿主 host.rs 与 IPython 驱动 driver.py
@@ -272,23 +272,21 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   修法是在文件头补 `# -*- coding: utf-8 -*-`。`exec` 的驱动 12KB 里有长中文行，不补直接起不来；
   `repl::host::tests::a_long_driver_goes_through_a_temp_file` 里放了一段 400×"中文" 当守卫。
 
-- **磁盘布局 + 落盘都在 `config::Storage`**：`root` + `sessions()` / `context()` / `files()` / `windows()` + **`store(StoreType) -> PathBuf`**（只返回路径；`config` 那边三个一队：`hash_id(data)` 内容→hash、`name_of(path)` 路径→文件名主干（= id）、`hash_of(path)` 路径→hash 段）。`StoreType` 三形态**全是内容寻址**（名字里都是 sha256 前 16 位，同内容只落一份、已存在则不动）：`Blob`（图片副本，`files/img-<hash><ext>`，0o600 + 原子写；**只有它留扩展名**——那是用户数据，双击要能打开）/ `Raw`（压缩原文，`context/<前缀>-<hash>`）/ `Window`（`/clear` 窗口块，`windows/window-<hash>`；2026-09-29 起也内容寻址，不再带 unix 秒）。`Config.storage` 是默认值，`ctx.config.storage` 把它带进工具层（bash 全文落盘用）。旧名 `context::write_raw` / `context::write_window_block` / `session::store_blob` **已删**（调用点直接 `storage.store(...)`）；`content_hash` / `image_hash_id` 已合并成 `config::hash_id(data)`（2026-09-29）；取 id / hash 段用 `config::name_of(path)` / `config::hash_of(path)`（2026-09-29 从 `session.rs` 搬进 `config` 并改名，三个函数挨着放）；四个 `config::*_dir()` 自由函数已删。`Message.raw_hash` 是无读者的死字段，已删（流水里的 `raw_hash` 仍保留：审计 / 对账用）。
+- **存储与配置**。`Pie` 分别持有 `Config` 和 `Storage`。工具和扩展通过 `ctx.storage` 访问文件。`Storage::store(session, kind)` 按内容寻址并原子写入。`Blob` 和 `Attachment` 保存附件副本，`Raw` 保存压缩原文，`Window` 保存归档窗口。`storage::hash_id` 计算内容摘要，`storage::name_of` 和 `storage::hash_of` 分别提取文件名主干和摘要。
 - **两个根：作用域根（写）+ 全局根（兜底）**（2026-12-05 定形）。`Storage { root, global }`：
-  - **全局根** = `PIE_HOME` → `~/.pie`（`config::global_dir`）。`config.toml` / `memory.md` 的兜底、
+  - **全局根** = `PIE_HOME` → `~/.pie`（`storage::global_dir`）。`config.toml` / `memory.md` 的兜底、
     全局记忆都在这儿。
-  - **作用域根** = 写落点 + 第一查找顺位（`config::scope_dir`）：`PIE_HOME` 给了 → 单根；
+  - **作用域根** = 写落点 + 第一查找顺位（`storage::scope_dir`）：`PIE_HOME` 给了 → 单根；
     cwd 在 workspace（项目根）里 → **`<ws>/.pie`**（没有就建，**不看 cwd**）；否则 `<cwd>/.pie`
     **存在**才用；否则 → 全局根。所以仓库任一子目录跑 pie 都是同一份历史、同一块黑板。
   - **`config.toml` 是覆盖式**：`Storage::config_layers()` = `[<全局根>/config.toml, <作用域根>/config.toml]`
-    （只含存在的），`Config::load_overlay` 依次深合并 —— **同一个 key 后层赢**，嵌套表递归合并，
+    （只含存在的），`Config::load_in` 依次深合并 —— **同一个 key 后层赢**，嵌套表递归合并，
     数组整体替换（所以「全局配端点、仓库只改 model」成立）。`-c` 是显式指定，只读那一个（不合并）。
     回写落点（`config.config_file`）= 最后一层；一层都没有 → `<全局根>/config.toml`。
   - **其余仍是“先找到先用”**（不合并），顺序 = `Storage::lookup_roots()`（作用域根 → 全局根）：
     `memory.md` 取第一个存在的；`-s <纯名字>`、`-r` 也是这个顺序（都没有才新建，且建在**作用域根**）；
     `extensions/` 是**两处都扫、同名以作用域根为准**。
-  - `workspace` 是 `Config` 算的（`project_root_markers` 默认 `.git`，或 `-w` 显式），而配置本身要
-    先知道存储位置 → `Storage::from_env` 先用默认 markers 猜一次，`Config` 定了 workspace 再
-    `resync_scope` 纠正（`/cd` **不**纠正：切目录不搬历史、也不重拼提示词）。
+  - `Config::load` 返回配置和存储。`-w` 直接指定工作区。自动发现时先用默认的 `.git` 标记，读取 `project_root_markers` 后再校正一次。`-c <目录>` 固定数据根并加载其中的 `config.toml`，`-c <文件>` 只指定配置文件。`/cd` 保持数据根不变。子任务继承父会话的两处数据根，排队期间也保留这一选择。
   - `sessions/` / `files/` / `envs/` 全跟作用域根；`pie setup` 只在**没有**本地
     `config.toml` / `memory.md` 时补**全局**那份（否则会在仓库里种一份默认配置，用“先找到先用”
     把 `~/.pie` 的真配置挡住）。
@@ -360,7 +358,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### 配置 / 提示词 / 记忆
 
-- 配置只从 `~/.pie/config.toml` 读（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**环境变量优先**——`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了（非空、非全空白）就用它，**盖掉**配置文件里的 `api_key` / `base_url`；没设才用文件里的（2026-12-02 改；2026-10-27 起那一版是反过来的「文件优先，环境变量只兜底」）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠环境变量 `OPENAI_API_KEY`（优先于文件）或在文件里手填。`context_window` 可写数字或 `"auto"`（`None` = 问服务端）；`[tools]` 段三个保留键：`spec`（装哪些工具，`--tools` 同语法；不写 = 默认集、`[]` = 一个都不装；优先级 `--tools` > 配置 > 默认） / `parallel`（同批 `tool_calls` 是否并发，缺省 `true`） / `defaults.<工具名>`（每工具的默认参数：`_` 开头的私有参数一律注入、其余要 schema 里真有这个参数名才注入，不覆盖显式传参）；`tools = ["core","task"]` 是数组简写（= 只给 `spec`），内存与落盘一律表形态，落盘的 `defaults` 是**行内表**（`defaults = { bash = { _max_lines = 200 } }`）；老写法（`[tools.<工具名>]` / 顶层 `parallel_tools`）在 `Config::load` 里先搬到新位置并发 warn（`migrate_legacy_tools`），新键优先。`Config.storage: Storage` 是**运行时属性**（`#[serde(skip)]`，与 `config_file` 同批）——默认 root 住 `config::Storage::from_env()`（搜索顺序见「会话 / 上下文 / 图片」那条）。
+- 启动时依次读取全局配置和工作区配置（`-c` / `PIE_CONFIG_FILE` / `PIE_HOME` 可重定向）。默认值只写在各自 `impl Default` 里（不再有 `DEFAULT_*` 常量）；整数字段统一 `usize`；`reserved_tokens` 认不出的字符串按「不发 max_tokens」处理；未知键忽略。`Config::load` 读完后：**环境变量优先**——`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了（非空、非全空白）就用它，**盖掉**配置文件里的 `api_key` / `base_url`；没设才用文件里的（2026-12-02 改；2026-10-27 起那一版是反过来的「文件优先，环境变量只兜底」）。**`api_key` 默认值是空串**（2026-10-27：不再内置本部署 key）→ `pie setup` 写出的默认件里也是 `api_key = ""`，实际 key 靠环境变量 `OPENAI_API_KEY`（优先于文件）或在文件里手填。`context_window` 可写数字或 `"auto"`（`None` = 问服务端）；`[tools]` 段三个保留键：`spec`（装哪些工具，`--tools` 同语法；不写 = 默认集、`[]` = 一个都不装；优先级 `--tools` > 配置 > 默认） / `parallel`（同批 `tool_calls` 是否并发，缺省 `true`） / `defaults.<工具名>`（每工具的默认参数：`_` 开头的私有参数一律注入、其余要 schema 里真有这个参数名才注入，不覆盖显式传参）；`tools = ["core","task"]` 是数组简写（= 只给 `spec`），内存与落盘一律表形态，落盘的 `defaults` 是**行内表**（`defaults = { bash = { _max_lines = 200 } }`）；老写法（`[tools.<工具名>]` / 顶层 `parallel_tools`）在 `Config::load` 里先搬到新位置并发 warn（`migrate_legacy_tools`），新键优先。`Storage` 由调用方单独传入，不参与配置序列化。
 - 提示词分两类：`prompts/system.md` / `prompts/memory.md` 是**编译期 `include_str!`** 的内置正文（**小写文件名**），`SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 是**运行时**文件：按**层**取（`config::prompt_layers` = `workspace` → … → `cwd`，含两端；CLI 的 cwd 层 = `$PWD`，SDK 不设），每层用 `Storage::prompt_file_at` 读 → `PromptFile { path, text }`；**取法不同**：`SYSTEM.md` / `MEMORY.md` 取**最深一份**（覆盖），`AGENTS.md` **逐层叠加**（根在前）。项目根 = 从 cwd 往上最近的含 `project_root_markers`（默认 `[".git"]`）的目录，**没有就没有**（不再拿 cwd 兜底、`.pie` 也不再是边界）；`AGENTS.md` 的候选名照 pi：`AGENTS.override.md` > `AGENTS.md` > `AGENTS.MD` > `CLAUDE.md` > `CLAUDE.MD`（一个目录只取命中第一份）；每份 `AGENTS.md` / `MEMORY.md` 拼进 prompt 时都带 `<… path="…">` 标签（2026-11-30 分节化）。本仓根没有 `SYSTEM.md` / `AGENTS.md` → 实际走内置那份；只有 `MEMORY.md` 会被拼进 system prompt（改它 = 改 agent 行为；⚠ **记忆默认关**，`memory = true` 才会拼）。`ensure_global_memory()` 首跑写 `~/.pie/memory.md` 种子（已存在不覆盖）。
   **改提示词的唯一入口是 `chat(messages)` 开头的 `system`**（2026-11-29）：`Pie::push_messages` 见到开头的 `system` 就 `override_system` —— 它**就是**发出去的那条 system（**照抄**：不拼 `SYSTEM.md` / `AGENTS.md` / 记忆 / `append_system_prompt` / 运行时状态，一个字都不加，`refresh_runtime_state` 也跳过；照抄的语义可预测，要那些层的人别传 `system` 就行）。多条按 `\n\n` 合成一条；中段 `system` 仍是普通消息。覆盖落成 `system` 条目（`verbatim: true` + 一个 `preamble` 节，last-wins）→ `-r` 载入、`/clear`、`rebuild_log`（压实）都认它，**不落这一条的话注入的提示词会在恢复会话时静默消失**。
   同一条 `system` 条目还是**增量 patch**（对齐 pi 的 `diffSystemPromptSections`）：只在提示词**真变了**时写，而且**只写变了的节**（`/cd` 就只写 `runtime` 一节），回放时按 `name` 折叠到配置基线之上 —— 所以 `-r` 之后改 `AGENTS.md` 依旧生效（配置是期望值，差别再追加一条 patch）。压实（`rebuild_log`）会写一条**全量**当新基线。

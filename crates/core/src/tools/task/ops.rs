@@ -75,7 +75,7 @@ fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path
         &text,
         &ctx.session.path,
         Host {
-            storage: &ctx.config.storage,
+            storage: &ctx.storage,
             config: Some(&ctx.config),
         },
         tasks,
@@ -123,7 +123,7 @@ pub struct Sent {
 ///（子进程的 `-c` 文件 = 父配置打底 + agent frontmatter 覆盖）。
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
-    pub storage: &'a crate::config::Storage,
+    pub storage: &'a crate::Storage,
     /// 父会话的生效配置（`None` = 拿不到，子进程自己按环境找）
     pub config: Option<&'a crate::config::Config>,
 }
@@ -666,7 +666,7 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             *ended.lock_ok() = Some(Instant::now());
             drop(schedule);
             tasks.report(id, "cancelled");
-            pump(tasks, children);
+            pump(tasks);
             return Ok(ToolOutput::text(format!(
                 "{id} 已出队（它还没起，没花过 token）"
             )));
@@ -730,7 +730,7 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             tasks.map.lock_ok().remove(id);
             drop(schedule);
             tasks.report(id, "cancelled");
-            pump(tasks, children);
+            pump(tasks);
             return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
         }
         if let Err(e) = crate::cancel::signal_group(pid, crate::cancel::SIGKILL) {
@@ -740,7 +740,7 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
         *ended.lock_ok() = Some(Instant::now());
         drop(schedule);
         tasks.report(id, "cancelled");
-        pump(tasks, children);
+        pump(tasks);
         return Ok(ToolOutput::text(format!(
             "{id} 已结束（SIGKILL，pid {pid}）"
         )));

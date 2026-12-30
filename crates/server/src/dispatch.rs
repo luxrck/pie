@@ -162,7 +162,7 @@ impl Connection {
     }
     fn dispatch(&mut self, id: &Value, method: &str, p: &Value) -> Result<Option<Value>, String> {
         let opts = &self.options;
-        let store = &opts.config.storage;
+        let store = &opts.storage;
         match method {
             "initialize" => {
                 if self.initialized {
@@ -585,7 +585,7 @@ impl Connection {
                 json!({"accepted":true})
             }
             "session/usage" => json!({"report": live()?.idle()?.usage_report()}),
-            "task/create" => live()?.create_task(&opts.config, p)?,
+            "task/create" => live()?.create_task(&opts.config, store, p)?,
             "task/info" | "task/history" => {
                 let path = live()?.path.clone();
                 let view = live()?.view.clone();
@@ -608,6 +608,7 @@ impl Connection {
             }
             "inbox/send" if p.get("target").is_some() => live()?.deliver(
                 &opts.config,
+                store,
                 p,
                 required(p, "target")?,
                 required(p, "input")?,
@@ -668,7 +669,7 @@ impl Connection {
     }
 
     fn stored_path(&self, sid: &str) -> Result<std::path::PathBuf, String> {
-        pie_core::cli::list_sessions(&self.options.config.storage, None, false)
+        pie_core::cli::list_sessions(&self.options.storage, None, false)
             .into_iter()
             .find(|row| row.id == sid)
             .map(|row| row.path)
@@ -682,8 +683,13 @@ impl Connection {
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
-        let s =
-            pie_core::Pie::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?;
+        let s = pie_core::Pie::load_with_saved_cwd(
+            &path,
+            &opts.config,
+            &opts.storage,
+            llm,
+            opts.registry.clone(),
+        )?;
         Ok((s, lease))
     }
 

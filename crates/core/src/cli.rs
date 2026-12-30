@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use crate::config::{self, name_of};
+use crate::storage::name_of;
 
 /// 历史会话概览（`pie sessions` 用）。
 #[derive(Debug, Clone)]
@@ -111,7 +111,7 @@ fn under(cwd: &str, workspace: &str) -> bool {
 /// ⚠ **mtime 取那个文件**，不能取会话目录：目录只在增删条目时变，改文件内容不动它。
 /// 两个文件都没有的目录跳过（`save` 写到一半崩掉的残留）。
 pub fn list_sessions(
-    storage: &config::Storage,
+    storage: &crate::Storage,
     limit: Option<usize>,
     include_children: bool,
 ) -> Vec<SessionInfo> {
@@ -119,7 +119,7 @@ pub fn list_sessions(
 }
 
 pub(crate) fn session_catalog(
-    storage: &config::Storage,
+    storage: &crate::Storage,
     limit: Option<usize>,
     include_children: bool,
 ) -> Vec<SessionInfo> {
@@ -217,7 +217,7 @@ pub(crate) fn session_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Storage;
+    use crate::Storage;
 
     /// `sessions -l` 的数据源：一个会话 = 一个目录，`id` = 目录名；列表按 **`session.jsonl`
     /// 的 mtime** 排（目录 mtime 只在增删条目时变，改内容不动它）。

@@ -44,6 +44,36 @@ fn setup_bootstraps_the_isolated_data_root() {
 }
 
 #[test]
+fn child_config_file_and_workspace_do_not_override_inherited_storage() {
+    let sandbox = Sandbox::new("task-storage");
+    sandbox.write_session("from-parent", &sandbox.cwd(), "parent");
+    let global = sandbox.root.join("global");
+    let other = sandbox.root.join("other");
+    let snapshot = sandbox.work.join("config.toml");
+    std::fs::write(&snapshot, "model = 'child'").unwrap();
+    let output = sandbox
+        .pie(&[
+            "-c",
+            snapshot.to_str().unwrap(),
+            "-w",
+            ".",
+            "sessions",
+            "--json",
+        ])
+        .env("PIE_HOME", &other)
+        .env("PIE_TASK_PARENT", "parent")
+        .env("PIE_TASK_ROOT", &sandbox.home)
+        .env("PIE_TASK_GLOBAL", &global)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "from-parent");
+    assert!(global.join("memory.md").is_file());
+    assert!(!other.exists());
+}
+
+#[test]
 fn handmade_session_is_listed_by_sessions_and_json() {
     let sandbox = Sandbox::new("list");
     // 手造最小会话：一行 header + 一条 user 消息（形状抄的真实 `.pie/sessions/*/session.jsonl`）。

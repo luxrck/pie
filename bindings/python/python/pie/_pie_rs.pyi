@@ -809,9 +809,9 @@ class Pie:
         """在 `cwd` 里**开一条新会话**（= Rust `Pie::attach(cwd, Attach::New)`）。
 
         - `cwd` = **工具的工作目录**（`bash` / `read` / `writ` / `edit` / `exec` 全按它走）；
-        - workspace **从它推导**（按 `project_root_markers`，默认 `.git` 往上找；找不到 = `cwd`）：
+        - 尚未设置 workspace 时从 `cwd` 推导（按 `project_root_markers`，默认 `.git` 往上找；找不到 = `cwd`）：
           `MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从那层取；
-        - 会话落 `<workspace>/.pie/sessions/chat-<戳>/`，用的是**当前 `Pie` 的配置**。
+        - 沿用当前 `Pie` 的配置和数据根，会话落在 `<数据根>/sessions/chat-<戳>/`。
         """
     def load(self, ws: Path | str) -> Pie:
         """接上 `ws` 里**最近一条**会话（= Rust `Pie::attach(ws, Attach::Latest)`）= CLI 的 `-r`。"""

@@ -730,6 +730,21 @@ def test_config_load_from_file(tmp_path, monkeypatch):
     assert memory.read_text(encoding="utf-8") == "我的记忆"
 
 
+def test_explicit_storage_survives_config_updates_and_snapshots(tmp_path, monkeypatch):
+    monkeypatch.setenv("PIE_HOME", str(tmp_path / "other"))
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.toml").write_text('model = "from-dir"\n', encoding="utf-8")
+    cfg = pie.Config.load(str(data))
+    cfg.update({"model": "updated"})
+    saved = pie.Pie(cfg).at(tmp_path)
+    assert Path(saved.session_dir()).parent == data / "sessions"
+    snapshot = saved.config()
+    assert snapshot.model == "updated"
+    assert Path(snapshot.save()) == data / "config.toml"
+    assert Path(pie.Pie(snapshot).at(tmp_path).session_dir()).parent == data / "sessions"
+
+
 def test_context_budget_follows_reserved_tokens():
     cfg = pie.Config()
     cfg.context_window = 1000

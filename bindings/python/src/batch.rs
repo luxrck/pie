@@ -89,11 +89,8 @@ impl PyPie {
     #[new]
     #[pyo3(signature = (config=None))]
     fn new(config: Option<&crate::PyConfig>) -> PyResult<Self> {
-        let inner = match config {
-            Some(c) => Pie::new(c.inner.clone()),
-            None => Pie::new(pie::config::Config::load(None).map_err(pie_error)?),
-        }
-        .map_err(pie_error)?;
+        let (config, storage) = crate::PyConfig::resolve(config)?;
+        let inner = Pie::new(config, storage).map_err(pie_error)?;
         Ok(Self::configured(inner))
     }
 
@@ -364,8 +361,10 @@ impl PyPie {
 
     /// 配置快照（= Rust `Pie::config`）。
     fn config(&self) -> PyResult<crate::config::PyConfig> {
+        let pie = self.read()?;
         Ok(crate::config::PyConfig {
-            inner: self.read()?.config().clone(),
+            inner: pie.config.clone(),
+            storage: pie.storage.clone(),
         })
     }
 
@@ -392,7 +391,7 @@ impl PyPie {
 
     /// **在 workspace `ws` 里开一条新会话**（= Rust `Pie::attach(ws, Attach::New)`）：
     /// workspace = `ws`（`MEMORY.md` / `AGENTS.md` / `SYSTEM.md` 从这儿取），
-    /// 会话落 `<ws>/.pie/sessions/chat-<戳>/`，用当前 `Pie` 的配置。
+    /// 沿用当前 `Pie` 的配置和数据根，在 `sessions/` 下创建新会话。
     fn at(&self, dir: std::path::PathBuf) -> PyResult<Self> {
         self.read()?
             .ephemeral()
@@ -404,7 +403,7 @@ impl PyPie {
     /// **接上 `ws` 里最近一条会话**（= Rust `Pie::attach(ws, Attach::Latest)`）= CLI 的 `-r`。
     ///
     /// ⚠ 旧版本这里是“从 `ws/.pie_session/` 恢复”：那个固定目录已经取消，
-    /// 会话一律在 `<ws>/.pie/sessions/<id>/` 下。
+    /// 从当前数据根的 `sessions/` 查找。
     fn load(&self, ws: std::path::PathBuf) -> PyResult<Self> {
         self.read()?
             .ephemeral()

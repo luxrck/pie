@@ -1,14 +1,87 @@
-//! 数据存储：数据根（全局根 / 作用域根）怎么定、文件落在哪儿、怎么原子写。
+//! 管理数据根、项目根查找、文件布局、内容寻址与原子写入。
 //!
-//! 从 `src/config.rs` 物理拆出来。**外部路径不变**：`config.rs` 把这里的符号原样 re-export，
-//! `crate::config::Storage` / `crate::config::scope_dir` 这些老路径继续可用。
-//!
-//! 边界：这里只管「用户数据放哪儿、怎么落盘」+「项目根怎么找」；配置的解析 / 默认值在
-//! [`crate::config`]，提示词分层在 [`crate::prompt`]。
+//! [`crate::Pie`] 和 [`crate::Ctx`] 持有相同的数据根。配置解析由 [`crate::config`] 负责。
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, ConfigError, hash_id, safe_ext};
+use crate::config::{Config, ConfigError};
+use sha2::{Digest, Sha256};
+
+// ---------------------------------------------------------------- 落盘名字（id）
+
+/// 内容 id：sha256 前 16 位十六进制——**内容寻址的唯一依据**（同内容 ⇒ 同名字 ⇒ 同一份）。
+///
+/// 这一处三个一队（[`Storage::store`] 的命名约定：`<前缀>-<hash>[.扩展名]`）：
+///   - [`hash_id`]：**内容 → hash**（起名用）；
+///   - [`name_of`]：**路径 → 文件名主干**（= id，如 `file-<hash>` / `chat-20261031-103045_123456`）；
+///   - [`hash_of`]：**路径 → hash 段**（主干里最后一段，metadata 只想要 hash 时用）。
+pub fn hash_id(data: &[u8]) -> String {
+    let mut hasher = content_hasher();
+    hasher.update(data);
+    finish_hash(hasher)
+}
+
+/// 流式哈希的句柄（[`content_hasher`] 产出，[`finish_hash`] 收）。
+pub type Hasher = Sha256;
+
+/// 流式版的 [`hash_id`] 第一半：边读边 `update`，最后交给 [`finish_hash`]。
+///
+/// 给「一次调用不能把文件整份读进内存」的地方用（`read` 扫大文件时要把整份字节喂进同一个
+/// hash，但只留窗口里的行）。
+pub fn content_hasher() -> Hasher {
+    Sha256::new()
+}
+
+/// 流式版的 [`hash_id`] 第二半：**截断规则只在这里一处**（`hash_id` 自己也走它）。
+pub fn finish_hash(hasher: Hasher) -> String {
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
+/// 从落盘路径取回**文件名主干**（= id，[`Storage::store`] 命名的正解）：
+/// `file-<hash>` / `<前缀>-<hash>` / `chat-<YYYYMMDD-HHMMSS>_<微秒>`（扩展名不算）。
+///
+/// ⚠ 别拿它当 [`hash_of`] 用：主干是整个 id（带 `file-` 那截前缀），`hash_of` 才只取 hash 段。
+/// 消费方：图片副本的 id（`session.rs`，与 `Session.files` 的键同形）、
+/// 会话列表的 id（`cli.rs`）。
+pub fn name_of(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `files/` 副本允许的扩展名（白名单）；认不出的落 `.bin`。
+///
+/// 为什么需要白名单：扩展名会拼进文件名（那是用户数据），而它来自源文件名 / 模型的 `read` 路径 ——
+/// 不能让任意字符串（`../x`、超长、非 ASCII）落到 `files/` 下。
+///
+/// 「同内容同后缀」这条前提因此**放松**成「同一类源文件同后缀」：`a.md` 与 `b.txt` 内容相同会落两份
+/// （`file-<hash>.md` / `file-<hash>.txt`）—— 无害，它们本来就该按各自的格式打开。
+pub fn safe_ext(ext: &str) -> &'static str {
+    const KNOWN: [&str; 19] = [
+        ".png", ".jpg", ".gif", ".webp", ".bmp", ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls",
+        ".xlsx", ".epub", ".mobi", ".txt", ".md", ".csv", ".json", ".bin",
+    ];
+    KNOWN
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(ext))
+        .copied()
+        .unwrap_or(".bin")
+}
+
+/// 从落盘路径取回 hash 段（[`Storage::store`] 那套命名的**逆运算**：`<前缀>-<hash>[.扩展名]`）。
+///
+/// 落盘只给路径、不返回 id，要 hash 的地方（`raw_hash` 之类的元数据）就靠这个反推；
+/// 消费方：`session.rs` 的压缩流水（`compaction` 条目里的 `details`）与窗口块元数据。
+///
+/// ⚠ 别拿它处理**附件副本**：`file-<hash>.<ext>` 的 id 是整段主干（用 [`name_of`]），
+/// 这里只认压缩流水那种 `<前缀>-<hash>`。
+pub fn hash_of(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit('-').next())
+        .unwrap_or_default()
+        .to_string()
+}
 
 // ---------------------------------------------------------------- 路径
 
@@ -49,12 +122,9 @@ pub use crate::test_env::{ENV_LOCK, set_env, unset_env};
 
 // ---------------------------------------------------------------- Storage
 
-/// 数据存储：一个 root + 四个子目录 + 内容寻址落盘（[`Storage::store`]）。
-///
-/// **唯一职责是「用户数据放哪儿、怎么落盘」**（`config` 是底层，谁都能拿来用）。默认 root 来自
-/// [`Storage::from_env`]（`PIE_HOME` → 当前目录下的 `.pie` → `~/.pie`）；测试用 [`Storage::at`]
-/// 注入临时 root —— 不必再动进程级 `PIE_HOME`。
-#[derive(Clone, Debug)]
+/// 项目数据根和全局数据根。默认只解析路径，首次写入时创建目录。
+/// 可用 [`Storage::at`] 固定单个目录，或用 [`Storage::at_split`] 分开指定。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Storage {
     /// **写落点**（作用域根）：会话 / files / envs / hub.db 都写这儿，见 [`scope_dir`]。
     pub root: PathBuf,
@@ -67,13 +137,13 @@ pub struct Storage {
 
 impl Default for Storage {
     fn default() -> Self {
-        Self::from_env()
+        Self::resolve(None, default_workspace().as_deref()).0
     }
 }
 
 /// 落盘请求：写哪个子目录、名字怎么起，都在这层定。
 ///
-/// 三种都**内容寻址**（名字里都是 sha256 前 16 位：同内容 ⇒ 同名字 ⇒ 已存在则不动、只落一份）；
+/// 各类数据都**内容寻址**（名字里都是 sha256 前 16 位：同内容 ⇒ 同名字 ⇒ 已存在则不动、只落一份）；
 /// 区别只在目录、前缀与权限。⚠ `Window`（`/clear` 归档）本来名字带 unix 秒「每次新建」，2026-09-29
 /// 起改成内容寻址——同名 ⇒ 同内容，重复归档同一段内容不会多出文件（"什么时候清的"由会话流水的
 /// `ts` 记着）。
@@ -242,7 +312,7 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl Storage {
-    /// 从环境解析默认 root：`PIE_HOME` → 当前目录下的 `.pie`（存在即用）→ `~/.pie`。
+    /// 解析默认数据根并尝试创建目录。只需路径时用 [`Storage::default`]。
     ///
     /// **顺手把 root 建出来**：`PIE_HOME` 指到还不存在的目录也照用（用户说“用它”就是用它，
     /// 缺了就建 —— 不然读类子命令会对着一个不存在的路径说“没有东西”）。建不了只当没建成
@@ -251,23 +321,36 @@ impl Storage {
     /// 目录**已经存在就照原样用**（哪怕里面是上一版 pie 的旧配置 / 旧会话）：不迁移、不清空，
     /// 各写入点只补缺的（`ensure_config_file` / `ensure_global_memory_file` 不覆盖已有文件）。
     pub fn from_env() -> Self {
+        let storage = Self::default();
+        let _ = std::fs::create_dir_all(&storage.root);
+        storage
+    }
+
+    /// 只解析目录，写入时再创建。显式工作区不受调用进程所在项目影响。
+    pub fn for_workspace(workspace: Option<&Path>) -> Self {
         let global = global_dir();
-        let root = scope_dir(&global, default_workspace().as_deref());
-        let _ = std::fs::create_dir_all(&root);
+        let root = scope_dir(&global, workspace);
         Self { root, global }
     }
 
-    /// 已知 workspace 之后**重新定作用域根**（`-w` / SDK 设了 workspace 时调）。
-    ///
-    /// 为什么不在 `from_env` 里一次算完：workspace 是**配置算出来的**（`project_root_markers`
-    /// 可配、`-w` 可显式给），而配置又要先知道存储位置 —— 鸡生蛋。所以先按默认 markers 猜一次，
-    /// 拿到真 workspace 再纠正。
-    pub fn resync_scope(&mut self, workspace: Option<&Path>) {
-        let root = scope_dir(&self.global, workspace);
-        if root != self.root {
-            let _ = std::fs::create_dir_all(&root);
-            self.root = root;
+    /// 为 CLI、SDK 与 setup 同时选择数据根和显式配置文件。不读取或创建文件。
+    pub fn resolve(explicit: Option<&Path>, workspace: Option<&Path>) -> (Self, Option<PathBuf>) {
+        if let Some(dir) = explicit.filter(|p| p.is_dir()) {
+            return (Self::at(dir), Some(dir.join("config.toml")));
         }
+        // 子进程用 -c 读取继承的配置快照。它可以切换工作目录，数据根仍跟随父会话。
+        let storage = match (
+            std::env::var_os("PIE_TASK_PARENT"),
+            std::env::var_os("PIE_TASK_ROOT"),
+            std::env::var_os("PIE_TASK_GLOBAL"),
+        ) {
+            (Some(_), Some(root), Some(global)) if !root.is_empty() && !global.is_empty() => {
+                Self::at_split(root, global)
+            }
+            _ => Self::for_workspace(workspace),
+        };
+        let file = storage.explicit_config_file(explicit);
+        (storage, file)
     }
 
     /// 指定 root（测试注入临时目录用）：作用域根与全局根**都**指它（单根，行为跟以前一样）。
@@ -371,11 +454,8 @@ impl Storage {
         self.root.join("plugins")
     }
 
-    /// 配置文件：`<root>/config.toml`（`-c` / `PIE_CONFIG_FILE` 能改到别处，见
-    /// [`Storage::resolve_config_file`]）。
-    /// 配置文件路径：**先找到先用**（作用域根 → 全局根）；都没有 → 全局根那份（新建落点）。
-    ///
-    /// “先找到先用”是一条短路规则：第一个存在的 `config.toml` 就是全部，不与后面的合并。
+    /// 未指定配置文件时的写回位置。优先写已有项目覆盖层，否则写全局配置。
+    /// 读取时通过 [`Self::config_layers`] 取得需要合并的所有层。
     pub fn config_file(&self) -> PathBuf {
         self.lookup_roots()
             .into_iter()
@@ -650,7 +730,7 @@ impl Storage {
             config_file: Some(path.to_path_buf()), // 让 save() 写到解析出来的那个路径
             ..Config::default()
         };
-        config.save()?;
+        config.save(self)?;
         Ok((path.to_path_buf(), true))
     }
 
@@ -766,9 +846,8 @@ pub struct SetupReport {
 
 /// 默认 workspace：cwd 往上最近的含 `.git` 的目录（`project_root_markers` 的默认值）。
 ///
-/// 只用于**配置还没读出来之前**猜一次作用域根；真正的 workspace（含 `-w`）由 `Config` 定，
-/// 之后 `Storage::resync_scope` 纠正。
-fn default_workspace() -> Option<PathBuf> {
+/// 启动时用默认标记做初选，读取自定义标记后由 `Config::load` 校正。
+pub fn default_workspace() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     project_root_at(&cwd, &crate::config::default_project_root_markers())
 }
@@ -1043,9 +1122,9 @@ mod tests {
         assert_eq!(storage.root, root, "指定了就用它（里面有没有东西都一样）");
 
         // 旧配置读得进来（不认识的键忽略、缺的键走默认），数据根也跟着 `PIE_HOME`
-        let config = Config::load(None).expect("旧配置要能读");
+        let (config, loaded) = Config::load(None, None).expect("旧配置要能读");
         assert_eq!(config.model, "legacy-model");
-        assert_eq!(config.storage.root, root);
+        assert_eq!(loaded.root, root);
         assert_eq!(
             config.config_file.as_deref(),
             Some(storage.config_file().as_path())
@@ -1318,7 +1397,7 @@ mod tests {
         assert_eq!(written, path);
         assert!(created);
         // 写出来的必须能读回来（默认值往返，不是一份手写样板）
-        let back = Config::load(Some(&path)).expect("读回默认配置");
+        let (back, _) = Config::load(Some(&path), None).expect("读回默认配置");
         let dflt = Config::default();
         assert_eq!(back.model, dflt.model);
         // 环境变量优先：`OPENAI_BASE_URL` 设了就用它，没设才用文件里的默认值

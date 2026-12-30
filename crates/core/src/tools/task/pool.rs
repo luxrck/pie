@@ -61,8 +61,8 @@ pub(crate) struct Handle {
     pub(crate) started: Instant,
     /// 入队序号：`pump` 按它 FIFO 取（不能靠 `BTreeMap` 的 id 字典序，`task-10` < `task-9`）。
     pub(crate) order: u64,
-    /// 还在排队时非空（就是那一份 [`Spawn`]，owned 才能活到槽位空出来）；起来的那一刻被 `take()` 走。
-    pub(crate) pending: Option<Spawn>,
+    /// 排队时保留任务和提交时的数据根，拿到执行槽位后一起取出。
+    pub(crate) pending: Option<(Spawn, crate::Storage)>,
     /// `once` / `resident`（决定 `wait` 能不能用）。
     pub(crate) mode: String,
     /// 任务描述的一行摘要 —— 列表里靠它认出"这个 subagent 是干嘛的"。
@@ -157,14 +157,19 @@ pub fn ledger_root(session_dir: &Path) -> PathBuf {
 pub(crate) fn children_for(ctx: &Ctx) -> PathBuf {
     match ctx.session_dir() {
         Some(dir) => ledger_root(dir),
-        None => ctx.session.cwd.join(".pie").join("tasks"),
+        None => ctx.storage.root.join("tasks"),
     }
 }
 
 /// **把一份 [`Spawn`] 变成进程或排队项**（有槽就起、满了就排）。
 ///
 /// 两种结果都是 `Ok` —— 返回值里的 `started` / `queued（第 N 位）` 就是全部区别。
-pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Result<String, String> {
+pub(crate) fn enqueue(
+    spawn: Spawn,
+    storage: &crate::Storage,
+    tasks: &Arc<Tasks>,
+    children: &Path,
+) -> Result<String, String> {
     let mode = spawn.mode.clone();
     if mode != "once" && mode != "resident" {
         return Err(format!("mode 只能是 once / resident（收到 {mode:?}）"));
@@ -197,7 +202,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
             Arc::clone(&state),
             Arc::clone(&ended),
             tasks,
-            children,
+            storage,
         )?;
         tasks.map.lock_ok().insert(
             name.clone(),
@@ -237,7 +242,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
                 pid: 0,
                 started: Instant::now(),
                 order,
-                pending: Some(spawn),
+                pending: Some((spawn, storage.clone())),
                 mode: mode.clone(),
                 what,
                 ended: Arc::new(Mutex::new(None)),
@@ -249,7 +254,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
     tasks.report(&id, "queued");
     // 排完**再 pump 一次**：`busy()` 与插入之间可能刚好有人跑完（那一轮 pump 还没看到我），
     // 不补这一下，这条会一直坐着等下一个事件。
-    pump(tasks, children);
+    pump(tasks);
     let (queued, pid, pos) = {
         let map = tasks.map.lock_ok();
         let (queued, pid) = match map.get(&id) {
@@ -281,7 +286,7 @@ pub(crate) fn enqueue(spawn: Spawn, tasks: &Arc<Tasks>, children: &Path) -> Resu
 }
 
 /// 有空槽就按**入队顺序**起下一条。三个地方调：一条跑完（watcher）、`cancel` 完、`spawn` 之后。
-pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
+pub(crate) fn pump(tasks: &Arc<Tasks>) {
     loop {
         let schedule = tasks.schedule.lock_ok();
         if tasks.busy() >= tasks.max(None) {
@@ -298,7 +303,7 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
         let Some(id) = next else {
             return;
         };
-        let got = start_queued(&id, tasks, children);
+        let got = start_queued(&id, tasks);
         if let Err(e) = got {
             // 起不来就标失败：留在队列里会无限重试，而且看着像“马上就起”
             let map = tasks.map.lock_ok();
@@ -317,8 +322,8 @@ pub(crate) fn pump(tasks: &Arc<Tasks>, children: &Path) {
 }
 
 /// 把一条排队项变成真进程（参数就是它自己的 `pending` 那份，名字一直没变）。
-fn start_queued(id: &str, tasks: &Arc<Tasks>, children: &Path) -> Result<(), String> {
-    let (spec, dir, state, ended) = {
+fn start_queued(id: &str, tasks: &Arc<Tasks>) -> Result<(), String> {
+    let ((spec, storage), dir, state, ended) = {
         let mut map = tasks.map.lock_ok();
         let Some(h) = map.get_mut(id) else {
             return Err(format!("{id} 不在队列里"));
@@ -336,7 +341,7 @@ fn start_queued(id: &str, tasks: &Arc<Tasks>, children: &Path) -> Result<(), Str
     if alive(&dir) {
         return Err(format!("{} 已经有一个活着的进程", dir.display()));
     }
-    let pid = launch(id, &dir, &spec, state, ended, tasks, children)?;
+    let pid = launch(id, &dir, &spec, state, ended, tasks, &storage)?;
     let mut map = tasks.map.lock_ok();
     if let Some(h) = map.get_mut(id) {
         // pid 与计时改成“真起来”的那一刻（排队等的时间不算它花的）

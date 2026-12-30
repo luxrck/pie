@@ -59,8 +59,8 @@ pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
 ///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（多层的约定都要满足）；
 ///   - `MEMORY.md`（记忆）：取**最深**一份（事实清单叠几份会互相矛盾，且越深越具体）；
 ///   - 全局 `<数据根>/memory.md` 永远注入，排在最前（`Config::memory = false` 时整节都不要）。
-pub fn build_system_prompt(config: &Config) -> String {
-    SystemPrompt::build(config).render()
+pub fn build_system_prompt(config: &Config, storage: &crate::Storage) -> String {
+    SystemPrompt::build(config, storage).render()
 }
 
 // ---------------------------------------------------------------- system prompt 的分节
@@ -98,7 +98,7 @@ pub enum SystemPrompt {
 
 impl SystemPrompt {
     /// 按当前配置组装（建会话 / `-r` / `/clear` / `/cd` 都走这里）。
-    pub fn build(config: &Config) -> Self {
+    pub fn build(config: &Config, storage: &crate::Storage) -> Self {
         let layers = prompt_layers(config);
 
         // 基础提示：显式给的 > 分层里最深一份 `SYSTEM.md` > 内置兜底（编译期嵌入 →
@@ -113,7 +113,7 @@ impl SystemPrompt {
                 layers
                     .iter()
                     .rev()
-                    .find_map(|dir| config.storage.system_file_at(dir))
+                    .find_map(|dir| storage.system_file_at(dir))
                     .map(|f| f.text)
             })
             .unwrap_or_default();
@@ -128,7 +128,7 @@ impl SystemPrompt {
         // AGENTS.md：逐层叠加（根 → cwd），**每份都带 path** —— 模型才能说清"这条出自哪个文件"。
         let agents: Vec<PromptFile> = layers
             .iter()
-            .filter_map(|dir| config.storage.agents_file_at(dir))
+            .filter_map(|dir| storage.agents_file_at(dir))
             .filter(|f| !f.text.trim().is_empty())
             .collect();
         if !agents.is_empty() {
@@ -146,7 +146,7 @@ impl SystemPrompt {
         // `Config::memory = false` → 整节跳过（连读都不读：文件可能很大，而且这就是“不要记忆”的意思）。
         let mut memories: Vec<String> = Vec::new();
         if config.memory {
-            let global = config.storage.global_memory();
+            let global = storage.global_memory();
             if let Ok(text) = std::fs::read_to_string(&global)
                 && !text.trim().is_empty()
             {
@@ -155,7 +155,7 @@ impl SystemPrompt {
             if let Some(memory) = layers
                 .iter()
                 .rev()
-                .find_map(|dir| config.storage.project_memory_at(dir))
+                .find_map(|dir| storage.project_memory_at(dir))
                 .filter(|f| !f.text.trim().is_empty())
             {
                 memories.push(tagged_file("memory_file", &memory.path, &memory.text));
@@ -312,7 +312,6 @@ mod tests {
         std::fs::write(sub.join("SYSTEM.md"), "子人设").unwrap();
 
         let config = Config {
-            storage: Storage::at(base.join("data")),
             workspace: Some(root.clone()),
             cwd: Some(sub.clone()),
             // 记忆默认关：这个用例比的是「分层取哪份」，得显式打开。
@@ -324,7 +323,7 @@ mod tests {
             vec![root.clone(), root.join("a"), sub.clone()],
             "层 = 项目根 → … → cwd（含两端）"
         );
-        let text = build_system_prompt(&config);
+        let text = build_system_prompt(&config, &Storage::at(base.join("data")));
         assert!(text.starts_with("子人设"), "SYSTEM.md 取最深一份：{text}");
         assert!(!text.contains("根人设"), "浅的那份不叠加");
         assert!(
@@ -339,13 +338,12 @@ mod tests {
         // 只有 cwd 一层（没有项目根）→ 只按 cwd 取，**不往上看**
         std::fs::write(base.join("MEMORY.md"), "上层记忆").unwrap();
         let config = Config {
-            storage: Storage::at(base.join("data")),
             workspace: None,
             cwd: Some(root.clone()),
             ..Config::default()
         };
         assert_eq!(prompt_layers(&config), vec![root.clone()]);
-        let text = build_system_prompt(&config);
+        let text = build_system_prompt(&config, &Storage::at(base.join("data")));
         assert!(
             !text.contains("上层记忆"),
             "没有项目根就不再越界往上取：{text}"
@@ -355,7 +353,6 @@ mod tests {
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
         let config = Config {
-            storage: Storage::at(base.join("data")),
             workspace: Some(other.clone()),
             cwd: Some(sub.clone()),
             ..Config::default()
@@ -371,7 +368,6 @@ mod tests {
         let storage = Storage::at(&dir);
 
         let config = Config {
-            storage: storage.clone(),
             memory: true,
             ..Config::default()
         };
@@ -382,11 +378,11 @@ mod tests {
             "<memory_file path=\"{}\">",
             storage.global_memory().display()
         );
-        let before = build_system_prompt(&config);
+        let before = build_system_prompt(&config, &storage);
         assert!(!before.contains(&marker), "没文件就不拼这块");
 
         storage.ensure_global_memory();
-        let after = build_system_prompt(&config);
+        let after = build_system_prompt(&config, &storage);
         assert!(
             after.contains(&marker),
             "种子文件要进 system prompt：{after}"
@@ -405,7 +401,6 @@ mod tests {
 
         fn cfg(dir: &Path) -> Config {
             Config {
-                storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.to_path_buf()),
                 cwd: Some(dir.to_path_buf()),
                 ..Config::default()
@@ -434,7 +429,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SYSTEM.md"), "角色").unwrap();
 
-            let prompt = SystemPrompt::build(&cfg(&dir));
+            let prompt = SystemPrompt::build(&cfg(&dir), &Storage::at(dir.join("data")));
             let text = prompt.render();
             assert!(
                 text.starts_with("角色\n\n<runtime>"),
@@ -456,7 +451,7 @@ mod tests {
             // 加一节 append → 出现在 runtime 之前（顺序 = 渲染顺序）
             let mut config = cfg(&dir);
             config.append_system_prompt = vec!["回复一律用中文".to_string()];
-            let text = SystemPrompt::build(&config).render();
+            let text = SystemPrompt::build(&config, &Storage::at(dir.join("data"))).render();
             let add = text.find("<addendum>").expect("有 append 就有这节");
             let run = text.find("<runtime>").expect("runtime 永远在");
             assert!(add < run, "addendum 在 runtime 之前：{text}");
@@ -477,12 +472,11 @@ mod tests {
             std::fs::write(sub.join("AGENTS.override.md"), "子约定（覆盖版）").unwrap();
 
             let config = Config {
-                storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.clone()),
                 cwd: Some(sub.clone()),
                 ..Config::default()
             };
-            let text = SystemPrompt::build(&config).render();
+            let text = SystemPrompt::build(&config, &Storage::at(dir.join("data"))).render();
             assert!(
                 text.contains(&format!(
                     "<project_instructions path=\"{}\">\n根约定\n",
@@ -508,15 +502,15 @@ mod tests {
             std::fs::write(sub.join("MEMORY.md"), "子记忆").unwrap();
 
             let config = Config {
-                storage: Storage::at(dir.join("data")),
                 workspace: Some(dir.clone()),
                 cwd: Some(sub.clone()),
                 memory: true,
                 ..Config::default()
             };
-            config.storage.ensure_global_memory();
-            let text = SystemPrompt::build(&config).render();
-            let global = config.storage.global_memory();
+            let storage = Storage::at(dir.join("data"));
+            storage.ensure_global_memory();
+            let text = SystemPrompt::build(&config, &storage).render();
+            let global = storage.global_memory();
             assert!(
                 text.contains(&format!("<memory_file path=\"{}\">", global.display())),
                 "全局记忆要带 path：{text}"
@@ -543,12 +537,11 @@ mod tests {
             let storage = Storage::at(dir.join("data"));
             storage.ensure_global_memory();
             let base = Config {
-                storage: storage.clone(),
                 workspace: Some(dir.clone()),
                 ..Config::default()
             };
             assert!(!base.memory, "默认关");
-            let off = SystemPrompt::build(&base);
+            let off = SystemPrompt::build(&base, &storage);
             let names: Vec<String> = off
                 .sections()
                 .expect("按配置拼出来的")
@@ -567,10 +560,13 @@ mod tests {
             assert!(text.starts_with("角色"), "SYSTEM.md 不受影响：{text}");
 
             // 打开：两份记忆都回来（各带 path）
-            let on = SystemPrompt::build(&Config {
-                memory: true,
-                ..base.clone()
-            });
+            let on = SystemPrompt::build(
+                &Config {
+                    memory: true,
+                    ..base.clone()
+                },
+                &storage,
+            );
             let names: Vec<String> = on
                 .sections()
                 .expect("按配置拼出来的")
@@ -598,7 +594,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SYSTEM.md"), "角色").unwrap();
 
-            let mut prompt = SystemPrompt::build(&cfg(&dir));
+            let mut prompt = SystemPrompt::build(&cfg(&dir), &Storage::at(dir.join("data")));
             let before = prompt.render();
             prompt.set(RUNTIME, "当前工作目录：/别处");
             let after = prompt.render();

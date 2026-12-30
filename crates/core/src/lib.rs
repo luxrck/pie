@@ -56,8 +56,10 @@ pub mod session;
 /// **内部模块**（`pub(crate)`）：会话级状态（工具的长活对象等）。
 mod state;
 pub use state::State;
-/// **内部模块**（`pub(crate)`）：数据根的落盘原语；对外只经 `config::Storage` 暴露。
-pub(crate) mod storage;
+/// 工作区与全局数据目录、内容寻址和文件写入。
+pub mod storage;
+pub use config::Config;
+pub use storage::{Storage, StoreType};
 /// 锁毒化不当失败：`lock_ok()` / `read_ok()` / `write_ok()`。
 pub(crate) mod sync;
 /// 终端输出 → 给模型看的纯文本（剥 ANSI / 控制字符；**发请求前**才用，历史存原文）。

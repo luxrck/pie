@@ -507,7 +507,7 @@ fn next_resident_input(current: &mut String, got: Option<String>) {
     }
 }
 
-fn build_registry(config: &config::Config, cli: &Cli) -> Registry {
+fn build_registry(config: &config::Config, storage: &pie::Storage, cli: &Cli) -> Registry {
     // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
     //
     // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
@@ -521,7 +521,7 @@ fn build_registry(config: &config::Config, cli: &Cli) -> Registry {
     // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
     let registry = Registry::new(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
-    let registry = pie::extensions::install_tools(registry, &config.storage.extension_dirs());
+    let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
     // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
     let spec = effective_spec(cli.tools.as_deref(), config);
     let registry = pie_cu::tool::for_spec(registry, spec.as_deref());
@@ -565,35 +565,26 @@ async fn run(cli: Cli) -> i32 {
     // `pie setup`：只补缺的默认件，**不读也不改**已有配置（配置缺失/坏掉正是它要处理的情形），
     // 所以要在 `Config::load` 之前、也在启动时那发记忆种子之前接住它。
     if let Some(Cmd::Setup { global }) = cli.command.as_ref() {
-        // ⚠ `Storage::from_env()` 会顺手建作用域根目录（`<ws>/.pie`）—— 任何一次 pie 启动都如此，
-        // 与 setup 无关。`--global` 只影响**写什么**（配置 / 目录 / 记忆全落全局根），
-        // 那个空目录仍会出现（里面不会有 config.toml）。
-        let mut storage = config::Storage::from_env();
-        if workspace.is_some() {
-            storage.resync_scope(workspace.as_deref());
-        }
-        return setup_main(&storage, cli.config.as_deref(), *global);
+        let ws = workspace.or_else(pie::storage::default_workspace);
+        let (storage, file) = pie::Storage::resolve(cli.config.as_deref(), ws.as_deref());
+        return setup_main(&storage, file.as_deref(), *global);
     }
 
-    let explicit = cli.config.as_deref().filter(|p| !p.as_os_str().is_empty());
-    let loaded = match (explicit, workspace.as_deref()) {
-        (None, Some(ws)) => config::Config::load_for(ws),
-        _ => config::Config::load(explicit),
-    };
-    let mut config = match loaded {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
+    let (mut config, storage) =
+        match config::Config::load(cli.config.as_deref(), workspace.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
 
     // 首次运行写入全局记忆的种子文件（已存在则跳过）：它会被拼进 system prompt，
-    // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`config.storage`）。
-    config.storage.ensure_global_memory();
+    // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`storage`）。
+    storage.ensure_global_memory();
 
     // **cwd**：就是进程 cwd（`$PWD`）。它同时决定两件事：工具的目录（`bash` / `read` / …）
-    // 和提示词里最深那一层（`[cwd, workspace]`）。不参与数据根 / 配置的定位（那是 `pie_dir()`）。
+    // 和提示词里最深那一层（`[cwd, workspace]`）。数据根和配置文件已经在 `Config::load` 中确定。
     // SDK 不在这里：`Pie::open(dir)` / `attach(dir)` 自己设。
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     config.cwd = Some(cwd.clone());
@@ -603,16 +594,6 @@ async fn run(cli: Cli) -> i32 {
         eprintln!("{e}");
         return 2;
     }
-    // **workspace（项目根）**：`-w` 显式给 > 自动从 cwd 往上找（`project_root_markers`，默认 `.git`）。
-    // 找不到就是 `None`：此时只靠 cwd 层 + 全局记忆，不再有“别的目录冒充项目”这回事。
-    config.workspace =
-        workspace.or_else(|| config::project_root_at(&cwd, &config.project_root_markers));
-    // workspace 定了 → **重新定作用域根**（有 workspace 就 `<ws>/.pie`，否则按 cwd/全局）。
-    // `Storage::from_env` 那会儿只能按默认 markers 猜一次（配置还没读出来）。
-    if !explicit.is_some_and(|p| p.is_dir()) {
-        config.storage.resync_scope(config.workspace.as_deref());
-    }
-
     // 维护类子命令（不需要模型）；files 要 config（建 Files API 客户端）
     if let Some(cmd) = &cli.command {
         return match cmd {
@@ -621,11 +602,18 @@ async fn run(cli: Cli) -> i32 {
             }
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
-            Cmd::Setup { global } => setup_main(&config.storage, cli.config.as_deref(), *global),
+            Cmd::Setup { global } => setup_main(&storage, cli.config.as_deref(), *global),
             Cmd::Server { address } => {
-                let registry = build_registry(&config, &cli);
-                match pie::server::run(config, registry, cli.max_steps, !cli.no_stream, *address)
-                    .await
+                let registry = build_registry(&config, &storage, &cli);
+                match pie::server::run(
+                    config,
+                    storage,
+                    registry,
+                    cli.max_steps,
+                    !cli.no_stream,
+                    *address,
+                )
+                .await
                 {
                     Ok(()) => 0,
                     Err(e) => {
@@ -636,7 +624,7 @@ async fn run(cli: Cli) -> i32 {
             }
             Cmd::Files { action } => files_main(&config, action).await,
             Cmd::Sessions { limit, all, json } => sessions_main(
-                &config.storage,
+                &storage,
                 if *all { None } else { Some(*limit) },
                 *json,
                 // `--all` 连子会话（工具开的）一起列
@@ -672,7 +660,7 @@ async fn run(cli: Cli) -> i32 {
             return 1;
         }
     };
-    let registry = build_registry(&config, &cli);
+    let registry = build_registry(&config, &storage, &cli);
     let interactive = is_tui(&cli);
     if task.trim().is_empty() && !interactive && !session_mode {
         // 非 TTY 且没给任务：一行到 stderr + 退出码 2，别污染 stdout 管道
@@ -724,6 +712,7 @@ async fn run(cli: Cli) -> i32 {
     if session_mode || interactive {
         let mut agent = match open_session(
             &config,
+            &storage,
             cli.resume,
             cli.session.as_deref(),
             client,
@@ -866,7 +855,7 @@ async fn run(cli: Cli) -> i32 {
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
     // 回合循环现在就在 `Pie::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut agent = Pie::staging(&config, client, registry);
+    let mut agent = Pie::staging(&config, &storage, client, registry);
     let _output = stream_output(&agent, mode);
     match agent
         .turn(
@@ -891,10 +880,10 @@ async fn run(cli: Cli) -> i32 {
 /// `pie setup`：把**落点**（默认作用域根，`--global` 时全局根）下缺的默认件补齐 —— 默认配置文件、
 /// 全局记忆种子、`envs/base`（Python 环境）。
 ///
-/// 落点与成败全交给 [`config::Storage::setup`]（路径跟配置层级同一条优先级，不在这儿拼）。**非交互**
+/// 落点与成败全交给 [`pie::Storage::setup`]（路径跟配置层级同一条优先级，不在这儿拼）。**非交互**
 /// （只写默认值，之后自己改），已存在的文件**一律不覆盖**（里面可能有用户自己的 key 与记忆）
 /// → 重复跑安全、幂等。**成功时一个字节都不打**（要的就是安静）；只有真出错才走 stderr。
-fn setup_main(storage: &config::Storage, explicit_config: Option<&Path>, global: bool) -> i32 {
+fn setup_main(storage: &pie::Storage, explicit_config: Option<&Path>, global: bool) -> i32 {
     let report = storage.setup(explicit_config, global);
     let mut code = 0;
 
@@ -916,7 +905,7 @@ fn setup_main(storage: &config::Storage, explicit_config: Option<&Path>, global:
 
 /// `pie sessions`：列出历史会话。
 fn sessions_main(
-    storage: &config::Storage,
+    storage: &pie::Storage,
     limit: Option<usize>,
     json: bool,
     include_children: bool,
@@ -1353,6 +1342,7 @@ fn files_client(config: &config::Config) -> Result<LlmClient, String> {
 /// `--session <名字|路径>` 已存在则载入、否则新建。
 fn open_session(
     config: &config::Config,
+    storage: &pie::Storage,
     resume: bool,
     raw: Option<&str>,
     llm: LlmClient,
@@ -1365,11 +1355,11 @@ fn open_session(
             .ok()
             .map(|p| p.display().to_string());
         let workspace = config.workspace.as_ref().map(|p| p.display().to_string());
-        let sessions = config.storage.sessions();
+        let sessions = storage.sessions();
         // **作用域根优先**：它里面有匹配就用它；没有才看全局根（`~/.pie`）。
         let mut found = cli::latest_session(&sessions, cwd.as_deref(), workspace.as_deref());
         if found.is_none() {
-            for other in config.storage.lookup_roots().into_iter().skip(1) {
+            for other in storage.lookup_roots().into_iter().skip(1) {
                 if let Some(hit) = cli::latest_session(
                     &other.join("sessions"),
                     cwd.as_deref(),
@@ -1386,7 +1376,7 @@ fn open_session(
             }
         }
         match found {
-            Some(path) => return Pie::load(&path, config, llm, registry),
+            Some(path) => return Pie::load(&path, config, storage, llm, registry),
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
@@ -1420,9 +1410,9 @@ fn open_session(
         }
         // 纯名字：**作用域根优先**，再找全局根（`~/.pie`）——
         // 意图是“打开那个会话”，不是“在作用域根里新建一个同名空会话”。
-        match config::find_session_dir(&config.storage, raw) {
+        match config::find_session_dir(storage, raw) {
             Some(dir) => {
-                let root = config.storage.root.clone();
+                let root = storage.root.clone();
                 if dir.parent().and_then(|p| p.parent()) != Some(root.as_path()) {
                     pie::notice::warn(format!(
                         "会话 {raw} 不在作用域根（{}）里，用了 {}",
@@ -1432,11 +1422,11 @@ fn open_session(
                 }
                 dir
             }
-            None => config.storage.session_dir(raw),
+            None => storage.session_dir(raw),
         }
     });
     let Some(path) = &dir else {
-        return Ok(Pie::create(config, None, llm, registry));
+        return Ok(Pie::create(config, storage, None, llm, registry));
     };
     // ⚠ 旧版会话是**一个 `.jsonl` 文件**：不报错的话就会被当成"新建一个同名目录"，
     // 用户以为打开了旧会话、实际是空的。这一行是必需的（破坏性更新只给这一句提示）。
@@ -1449,7 +1439,7 @@ fn open_session(
     // 已存在就载入、没有就新建 —— “按目录打开”那条捷径在 `Pie::open` 里（它会先查撞车）。
     // TUI 的 /cd 会改变进程 cwd，日志和租约必须始终指向打开时的目录。
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let agent = Pie::open_dir(&path, config, llm, registry)?;
+    let agent = Pie::open_dir(&path, config, storage, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
     if agent.session.header.parent.is_some() {
@@ -1529,13 +1519,17 @@ mod tests {
     fn desktop_tool_is_only_enabled_when_selected() {
         let config = config::Config::default();
         assert_eq!(
-            build_registry(&config, &cli(&["--tools", "cu"])).names(),
+            build_registry(&config, &pie::Storage::default(), &cli(&["--tools", "cu"])).names(),
             vec!["cu"]
         );
         assert!(
-            build_registry(&config, &cli(&["--tools", "core"]))
-                .get("cu")
-                .is_none()
+            build_registry(
+                &config,
+                &pie::Storage::default(),
+                &cli(&["--tools", "core"])
+            )
+            .get("cu")
+            .is_none()
         );
     }
 
@@ -1629,7 +1623,7 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let agent = Pie::staging(&config, llm, tools);
+        let agent = Pie::staging(&config, &pie::Storage::default(), llm, tools);
 
         assert_eq!(
             result_text(&agent, "答案", Mode::Text, None),
@@ -1680,21 +1674,22 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pie-resume-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sessions")).unwrap();
+        let storage = pie::Storage::at(&root);
         let config = config::Config {
-            storage: config::Storage::at(&root),
             ..config::Config::default()
         };
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
 
-        let agent = open_session(&config, true, None, llm, tools).expect("`-r` 没有历史不算失败");
+        let agent =
+            open_session(&config, &storage, true, None, llm, tools).expect("`-r` 没有历史不算失败");
         assert_eq!(
             agent.session.context().messages().len(),
             1,
             "新会话只有那条 system，没有任何对话"
         );
         assert!(
-            agent.session.path.starts_with(config.storage.sessions()),
+            agent.session.path.starts_with(storage.sessions()),
             "新会话落在 sessions/ 下：{}",
             agent.session.path.display()
         );

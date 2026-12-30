@@ -16,6 +16,7 @@ use tokio::{
 
 struct Options {
     config: Config,
+    storage: pie_core::Storage,
     registry: Registry,
     max_steps: Option<usize>,
     stream: bool,
@@ -84,6 +85,7 @@ fn connection(options: Arc<Options>) -> (dispatch::Connection, mpsc::Receiver<St
 
 pub async fn run(
     config: Config,
+    storage: pie_core::Storage,
     registry: Registry,
     max_steps: Option<usize>,
     stream: bool,
@@ -91,6 +93,7 @@ pub async fn run(
 ) -> Result<(), String> {
     let options = Arc::new(Options {
         config,
+        storage,
         registry,
         max_steps,
         stream,

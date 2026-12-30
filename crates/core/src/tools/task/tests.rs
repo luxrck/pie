@@ -45,7 +45,7 @@ fn fake_pie_argv(dir: &Path) -> (String, PathBuf) {
 fn ctx(dir: &Path) -> Ctx {
     let mut c = Ctx::default().in_session(dir);
     c.session.cwd = dir.to_path_buf();
-    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(dir);
+    c.storage = crate::Storage::at(dir);
     c
 }
 
@@ -521,7 +521,7 @@ async fn a_subagent_spawns_into_its_own_children_and_the_root_still_sees_it() {
     let mut c = Ctx::default();
     c.session.cwd = base.clone();
     c.session.path = a1.clone();
-    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(&base);
+    c.storage = crate::Storage::at(&base);
 
     spawn_task(&pie, "c3").call(c).await.unwrap();
     let nested = a1.join("children").join("c3");
@@ -678,8 +678,8 @@ timeout_seconds = 600
 "#,
     )
     .unwrap();
-    std::sync::Arc::make_mut(&mut c.config).storage.root = root.clone();
-    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
+    c.storage.root = root.clone();
+    c.storage.global = dir.join("global");
     // 父会话的生效配置（子 agent 要继承它）
     let parent = std::sync::Arc::make_mut(&mut c.config);
     parent.max_retries = 7;
@@ -761,8 +761,8 @@ async fn bad_agent_config_fails_loudly() {
         "---\ntimeout_seconds = \"不是数字\"\n---\n正文\n",
     )
     .unwrap();
-    std::sync::Arc::make_mut(&mut c.config).storage.root = root;
-    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
+    c.storage.root = root;
+    c.storage.global = dir.join("global");
 
     let mut t = spawn_task("true", "x");
     t.agent = Some("bad".into());
@@ -786,8 +786,8 @@ async fn unknown_agent_name_fails_with_the_list() {
         "---\ntools = \"read\"\n---\n正文\n",
     )
     .unwrap();
-    std::sync::Arc::make_mut(&mut c.config).storage.root = root;
-    std::sync::Arc::make_mut(&mut c.config).storage.global = dir.join("global");
+    c.storage.root = root;
+    c.storage.global = dir.join("global");
 
     let mut t = spawn_task("true", "x");
     t.agent = Some("nope".into());
@@ -1043,7 +1043,7 @@ async fn send_appends_to_the_target_inbox() {
     // `me` = 父会话目录（`children/` 的父），发送方名就是它
     let me = dir.join("lead");
     std::fs::create_dir_all(&me).unwrap();
-    let storage = crate::config::Storage::at(&dir);
+    let storage = crate::Storage::at(&dir);
     let host = Host {
         storage: &storage,
         config: None,
@@ -1097,7 +1097,7 @@ async fn a_nested_spawn_records_its_real_parent() {
     c.session.cwd = base.clone();
     c.session.path = me.clone();
     c.session.id = "a1".into();
-    std::sync::Arc::make_mut(&mut c.config).storage = crate::config::Storage::at(&base);
+    c.storage = crate::Storage::at(&base);
     assert_eq!(
         children_for(&c),
         me.join("children"),
@@ -1156,9 +1156,9 @@ async fn resuming_a_finished_agent_keeps_its_history() {
     let children = children_for(&c);
     finished_agent(&children, "c03", "case-fixer");
     // 角色定义（重启要能还原它：正文进 system prompt；frontmatter 是配置覆盖）
-    std::fs::create_dir_all(c.config.storage.root.join("agents")).unwrap();
+    std::fs::create_dir_all(c.storage.root.join("agents")).unwrap();
     std::fs::write(
-        c.config.storage.root.join("agents/case-fixer.md"),
+        c.storage.root.join("agents/case-fixer.md"),
         "---\ndescription = \"修一条 case\"\nmodel = \"fast-1\"\n---\n你是 case 修复者。\n",
     )
     .unwrap();
@@ -1166,7 +1166,7 @@ async fn resuming_a_finished_agent_keeps_its_history() {
     let me = dir.join("me");
     std::fs::create_dir_all(&me).unwrap();
     let host = Host {
-        storage: &c.config.storage,
+        storage: &c.storage,
         config: None,
     };
 
@@ -1238,7 +1238,7 @@ async fn resuming_a_resident_agent_keeps_its_mode() {
     let me = dir.join("me");
     std::fs::create_dir_all(&me).unwrap();
     let host = Host {
-        storage: &c.config.storage,
+        storage: &c.storage,
         config: None,
     };
     send_to(
@@ -1846,9 +1846,11 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
     let exe = fake_exe(
         &dir,
         "pie-slow",
-        r#"sleep 0.3; echo '{"answer":"慢的","usage":{"calls":1}}'"#,
+        r#"printf '%s|%s\n' "$PIE_TASK_ROOT" "$PIE_TASK_GLOBAL" >> "$(dirname "$0")/roots"
+        sleep 0.3; echo '{"answer":"慢的","usage":{"calls":1}}'"#,
     );
-    let c = ctx(&dir);
+    let storage = crate::Storage::at_split(dir.join("data"), dir.join("global"));
+    let c = ctx(&dir).with_storage(storage.clone());
 
     let mut a = spawn_task(&exe, "w1");
     a._max_workers = Some(1);
@@ -1864,6 +1866,9 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
     let out = w.call(c).await.unwrap();
     assert_eq!(out.status, Status::Success, "{}", out.body.content);
     assert!(out.body.content.contains("慢的"), "{}", out.body.content);
+    let roots = std::fs::read_to_string(dir.join("roots")).unwrap();
+    let pair = format!("{}|{}\n", storage.root.display(), storage.global.display());
+    assert_eq!(roots, pair.repeat(2));
 }
 
 #[tokio::test]

@@ -226,6 +226,7 @@ impl Session {
     pub(crate) fn restore(
         &mut self,
         config: &Config,
+        storage: &crate::Storage,
         state: &State,
         (header, entries): (crate::entry::Header, Vec<crate::entry::Entry>),
         cursor: crate::entry::Cursor,
@@ -237,7 +238,7 @@ impl Session {
         self.title = proj.title;
         self.header = header;
         self.entries = entries;
-        self.replay_state(config, state)?;
+        self.replay_state(config, storage, state)?;
         self.materialize_fork()?;
         let initial_system = self
             .entries
@@ -320,11 +321,15 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn clear(&mut self, config: &Config) -> std::io::Result<bool> {
+    pub(crate) fn clear(
+        &mut self,
+        config: &Config,
+        storage: &crate::Storage,
+    ) -> std::io::Result<bool> {
         self.flush_usage();
         let ops = Arc::make_mut(&mut self.context).clear(
             config,
-            &self.path,
+            (storage, &self.path),
             self.entries.len() + self.persist.id_offset + 1,
             self.usage.prompt_tokens,
         )?;
@@ -691,6 +696,7 @@ impl Session {
     pub(crate) fn compact(
         &mut self,
         config: &Config,
+        storage: &crate::Storage,
         protect_active: bool,
         mode: Option<context::CompactMode>,
     ) -> (context::CompactStats, Vec<context::CompactEvent>) {
@@ -698,7 +704,7 @@ impl Session {
 
         let (stats, events, ops) = Arc::make_mut(&mut self.context).compact(
             config,
-            &self.path,
+            (storage, &self.path),
             self.entries.len() + self.persist.id_offset + 1,
             self.usage.prompt_tokens,
             mode,
@@ -884,7 +890,12 @@ impl Session {
     // `messages[0]` 的两件维护工作：这里的「运行时状态」与下面的 `/clear` 重建。
 
     /// 在同一条父链上恢复提示词、用量、压缩事件和每个 owner 的最新快照。
-    fn replay_state(&mut self, config: &Config, state: &State) -> Result<(), String> {
+    fn replay_state(
+        &mut self,
+        config: &Config,
+        storage: &crate::Storage,
+        state: &State,
+    ) -> Result<(), String> {
         let context = Arc::make_mut(&mut self.context);
         let mut system: Option<crate::config::SystemPrompt> = None;
         let mut usage = None;
@@ -914,7 +925,7 @@ impl Session {
                         // 之前的整份照抄会被后续 patch 顶掉（此时回到了配置基线）。
                         let mut base = match system.take() {
                             Some(prompt) if !prompt.is_verbatim() => prompt,
-                            _ => crate::config::SystemPrompt::build(config),
+                            _ => crate::config::SystemPrompt::build(config, storage),
                         };
                         for sec in sections {
                             base.set(sec.name.clone(), sec.text.clone());

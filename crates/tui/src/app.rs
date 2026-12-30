@@ -182,9 +182,9 @@ pub struct App {
     /// 回合跑着时锁被那个任务握着，**拿不到 `&Pie`** 去调 `session.cancel()`，所以得提前取。
     /// 手动 `!cmd` 与回合**共用它**（跑前 `reset()`）——UI 上只有一个「停」。
     cancel: Cancel,
-    /// 数据目录（`Ctrl+G` 粘图要落盘；从 `session.config.storage` 拄一份，
+    /// 数据目录（`Ctrl+G` 粘图要落盘；从 `agent.storage` 拄一份，
     /// 免得为一个同步路径去异步锁会话）。
-    storage: pie_core::config::Storage,
+    storage: pie_core::Storage,
     /// 候选 shell（`[tools.defaults.bash] _shells` 或平台默认，见 [`pie_core::tools::resolve_shells`]）：
     /// 手动的 `!cmd` / `!!cmd` 与 `bash` 工具用同一套。
     shells: Vec<pie_core::tools::Shell>,
@@ -407,7 +407,7 @@ impl App {
         let cancel = agent.cancel_handle();
         let lean = agent.config.tui.lean;
         let live_output = agent.config.tui.live_output;
-        let storage = agent.config.storage.clone();
+        let storage = agent.storage.clone();
         // 手动 `!cmd` / `!!cmd` 的候选 shell：跟 `bash` 工具读同一个键（`_shells`）
         let shells = pie_core::tools::resolve_shells(agent.config.bash_shells().as_deref());
         let snapshot = Snapshot::capture(&agent);
@@ -4179,7 +4179,7 @@ mod tests {
         );
         {
             let agent = app.session.try_lock().unwrap();
-            assert_ne!(agent.config.storage.root, shown, "会话那份的数据根同样不动");
+            assert_ne!(agent.storage.root, shown, "会话那份的数据根同样不动");
             assert_eq!(
                 agent.session.context().messages().len(),
                 1,
@@ -4287,7 +4287,11 @@ mod tests {
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let (app, rx) = App::new(Pie::staging(&config, llm, tools), None, None);
+        let (app, rx) = App::new(
+            Pie::staging(&config, &pie_core::Storage::default(), llm, tools),
+            None,
+            None,
+        );
         (app, rx)
     }
 
@@ -4295,13 +4299,18 @@ mod tests {
     fn durable_app_at(dir: &std::path::Path) -> App {
         let config = Config {
             model: "deepseek-flash".into(),
-            storage: pie_core::config::Storage::at(dir.to_path_buf()),
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
-            Pie::create(&config, Some(&dir.join("s")), llm, tools),
+            Pie::create(
+                &config,
+                &pie_core::Storage::at(dir),
+                Some(&dir.join("s")),
+                llm,
+                tools,
+            ),
             None,
             None,
         );
@@ -4316,7 +4325,11 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let (app, _) = App::new(Pie::create(&config, None, llm, tools), None, None);
+        let (app, _) = App::new(
+            Pie::create(&config, &pie_core::Storage::default(), None, llm, tools),
+            None,
+            None,
+        );
         app
     }
 
@@ -5071,7 +5084,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::staging(&config, llm, tools);
+        let mut session = Pie::staging(&config, &pie_core::Storage::default(), llm, tools);
         session.inherit(
             &[
                 pie_core::llm::Message::user("上次的问题"),
@@ -5102,7 +5115,7 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut session = Pie::staging(&config, llm, tools);
+        let mut session = Pie::staging(&config, &pie_core::Storage::default(), llm, tools);
         session.inherit(
             &[
                 pie_core::llm::Message::user("第一句"),
@@ -6654,7 +6667,12 @@ mod tests {
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
-        let mut app = App::new(Pie::staging(&config, llm, tools), None, None).0;
+        let mut app = App::new(
+            Pie::staging(&config, &pie_core::Storage::default(), llm, tools),
+            None,
+            None,
+        )
+        .0;
 
         let before = app.render_to_string(90, 16);
         assert!(
@@ -8409,6 +8427,7 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let mut session = Pie::staging(
             &config,
+            &pie_core::Storage::default(),
             llm,
             pie_core::tools::Registry::new(Default::default()),
         );

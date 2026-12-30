@@ -141,14 +141,14 @@ pub trait Tool { fn call(self, ctx: ToolCtx) -> impl Future<Output = ToolResult>
 #[derive(Clone, Default)]
 pub struct ToolCtx {
     pub cancel: Option<crate::cancel::Cancel>,
-    pub storage: crate::config::Storage,
+    pub storage: crate::Storage,
 }
 ```
 
 构造点只在 `Session::tool_call` 一处（`crates/core/src/session.rs`）：
 
 ```rust
-let ctx = tools::ToolCtx::with_cancel(cancel.clone(), self.config.storage.clone());
+let ctx = self.ctx();
 let out = registry.dispatch(&call.function.name, &args, ctx).await;
 ```
 
@@ -268,7 +268,7 @@ Rust 侧用 `AsyncReadExt::read_exact` 读定长帧。
 // tools/core.rs
 pub struct ToolCtx {
     pub cancel: Option<crate::cancel::Cancel>,
-    pub storage: crate::config::Storage,
+    pub storage: crate::Storage,
     /// 会话级工具私有状态：同一 Session 的所有工具调用共享；不同 Session 各一份。
     pub state: Arc<SessionState>,     // SessionState = 内部 Mutex<HashMap<TypeId, Box<dyn Any+Send+Sync>>>
 }

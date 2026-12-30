@@ -223,7 +223,7 @@ async fn invoke(
     if let Some(dir) = ctx.session_dir() {
         cmd.env("PIE_SESSION_DIR", dir);
     }
-    let state_dir = ctx.config.storage.root.join("state").join(name);
+    let state_dir = ctx.storage.root.join("state").join(name);
     let _ = std::fs::create_dir_all(&state_dir);
     cmd.env("PIE_STATE_DIR", &state_dir);
     detached(cmd.as_std_mut());

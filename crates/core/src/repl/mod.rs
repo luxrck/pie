@@ -208,7 +208,7 @@ impl ReplArgs {
             ));
             spec.env.push((
                 "PIE_PARENT".to_string(),
-                crate::tree::logical_id(&ctx.config.storage.sessions(), dir),
+                crate::tree::logical_id(&ctx.storage.sessions(), dir),
             ));
         }
         // 暂存会话首次保存后目录会变，不能一直沿用解释器启动时的路径。
@@ -320,9 +320,9 @@ fn format_reply(
         } else {
             (".png", "image/png")
         };
-        match ctx.config.storage.store(
+        match ctx.storage.store(
             ctx.session_dir(),
-            crate::config::StoreType::Blob { data: &data, ext },
+            crate::StoreType::Blob { data: &data, ext },
         ) {
             Ok(path) => {
                 figures.push(path.display().to_string());
@@ -388,8 +388,8 @@ fn format_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Storage;
     use crate::cancel::Cancel;
-    use crate::config::Storage;
     use crate::tools::Registry;
     use serde_json::json;
     use std::collections::HashMap;
@@ -481,7 +481,7 @@ while True:
         let mut ctx = Ctx::default()
             .in_session(&tmp.join("session"))
             .named("exec");
-        Arc::make_mut(&mut ctx.config).storage = Storage::at(tmp);
+        ctx.storage = Storage::at(tmp);
         ctx
     }
 

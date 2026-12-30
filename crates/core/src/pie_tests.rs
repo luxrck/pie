@@ -9,18 +9,24 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 /// 测试用数据目录：跟随进程级 `PIE_HOME`（`pie_dir_tmp` + `env_lock` 那套）。
-fn agent_at(path: PathBuf, config: &Config, llm: LlmClient, tools: Registry) -> Pie {
-    Pie::create(config, Some(&path), llm, tools)
+fn agent_at(
+    path: PathBuf,
+    config: &Config,
+    store: &crate::Storage,
+    llm: LlmClient,
+    tools: Registry,
+) -> Pie {
+    Pie::create(config, store, Some(&path), llm, tools)
 }
 
-fn storage() -> config::Storage {
-    config::Storage::default()
+fn storage() -> crate::Storage {
+    crate::Storage::default()
 }
 
 /// 落一张图片副本 → 路径（`StoreType::Blob` 的薄包装，只为测试读起来短）。
 fn blob(data: &[u8], ext: &str) -> PathBuf {
     storage()
-        .store(None, config::StoreType::Blob { data, ext })
+        .store(None, crate::StoreType::Blob { data, ext })
         .unwrap()
 }
 
@@ -29,7 +35,7 @@ fn raw(body: &str, prefix: &str) -> PathBuf {
     storage()
         .store(
             Some(&storage().session_dir("test-session")),
-            config::StoreType::Raw { prefix, body },
+            crate::StoreType::Raw { prefix, body },
         )
         .unwrap()
 }
@@ -122,11 +128,9 @@ fn session() -> Pie {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    let config = Config {
-        storage: config::Storage::at(root),
-        ..Config::default()
-    };
-    Pie::staging(&config, llm(), registry())
+    let store = crate::Storage::at(root);
+    let config = Config::default();
+    Pie::staging(&config, &store, llm(), registry())
 }
 
 /// **暂存会话跟普通会话只有两处不同**：目录在 `.staging/` 下、活不过进程（`save()` 才提升）。
@@ -229,7 +233,13 @@ fn announce_running_records_pid_and_holds_the_lease() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     let lease = s.announce_running().expect("该拿到租约");
 
     let raw = std::fs::read_to_string(s.session.path.join(crate::entry::FILE)).unwrap();
@@ -271,7 +281,13 @@ fn announce_running_records_task_metadata_from_env() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime-env");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     crate::config::set_env("PIE_TASK_PROMPT", "整理今天的论文");
     crate::config::set_env("PIE_TASK_TOOLS", "core,mail");
     crate::config::set_env("PIE_TASK_MODE", "resident");
@@ -293,7 +309,13 @@ fn second_announce_does_not_add_a_conflicting_pid() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime-dup");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     let _first = s.announce_running().expect("第一个该拿到");
     let before = std::fs::read_to_string(s.session.path.join(crate::entry::FILE))
         .unwrap()
@@ -315,7 +337,13 @@ fn inbox_file_is_drained_at_the_boundary_and_pos_advances() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("inbox-file");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     std::fs::create_dir_all(&s.session.path).unwrap();
     let inbox = s.session.path.join("inbox.jsonl");
 
@@ -373,7 +401,13 @@ fn inbox_file_is_drained_at_the_boundary_and_pos_advances() {
 async fn next_inbox_returns_text_without_touching_history() {
     let dir = tmp("next-inbox");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     std::fs::create_dir_all(&s.session.path).unwrap();
 
     // 空邮箱：超时（这里给 1ms）→ None，不能卡住
@@ -410,8 +444,14 @@ async fn delivered_line_is_what_drain_expects() {
     let dir = tmp("mail-e2e");
     std::fs::create_dir_all(&dir).unwrap();
     let sessions = dir.join("sessions");
-    let target = crate::config::Storage::at(dir.clone()).session_dir("target");
-    let mut s = agent_at(target.clone(), &Config::default(), llm(), registry());
+    let target = crate::Storage::at(dir.clone()).session_dir("target");
+    let mut s = agent_at(
+        target.clone(),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     std::fs::create_dir_all(&s.session.path).unwrap();
 
     // 发送方目录（自己的会话目录）—— 给寻址一个起点
@@ -452,7 +492,7 @@ async fn delivered_line_is_what_drain_expects() {
         true
     );
 
-    let mut again = agent_at(target, &Config::default(), llm(), registry());
+    let mut again = agent_at(target, &Config::default(), &storage(), llm(), registry());
     again.drain_inbox();
     let last = again.session.context().messages().last().unwrap();
     assert_eq!(last.content_text(), "别改 tests，只补边界");
@@ -469,7 +509,13 @@ fn inbox_file_skips_garbage_lines() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("inbox-garbage");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(dir.join("s"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     std::fs::create_dir_all(&s.session.path).unwrap();
     std::fs::write(
         s.session.path.join("inbox.jsonl"),
@@ -607,19 +653,17 @@ fn a_system_message_in_the_middle_stays_an_ordinary_message() {
 fn system_override_survives_save_and_load() {
     let dir = std::env::temp_dir().join(format!("pie-sys-override-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
     let path = dir.join("s");
-    let mut s = agent_at(path.clone(), &config, llm(), registry());
+    let mut s = agent_at(path.clone(), &config, &store, llm(), registry());
     s.push_messages(vec![
         Message::system("你是严格的代码评审"),
         Message::user("hi"),
     ]);
     s.save().expect("save");
 
-    let loaded = Pie::load(&path, &config, llm(), registry()).expect("load");
+    let loaded = Pie::load(&path, &config, &store, llm(), registry()).expect("load");
     let text = loaded.session.context().messages()[0].content_text();
     assert!(
         text.starts_with("你是严格的代码评审"),
@@ -642,13 +686,13 @@ fn system_prompt_is_logged_as_sections() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("ws")).unwrap();
     std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
+    let store = crate::Storage::at(dir.join("data"));
     let config = Config {
-        storage: crate::config::Storage::at(dir.join("data")),
         workspace: Some(dir.join("ws")),
         cwd: Some(dir.join("ws")),
         ..Config::default()
     };
-    let mut s = agent_at(dir.join("s"), &config, llm(), registry());
+    let mut s = agent_at(dir.join("s"), &config, &store, llm(), registry());
     s.push_user("hi");
     s.save().expect("save");
 
@@ -696,14 +740,14 @@ fn system_patches_are_incremental_and_fold_by_name() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("ws")).unwrap();
     std::fs::write(dir.join("ws").join("AGENTS.md"), "项目约定").unwrap();
+    let store = crate::Storage::at(dir.join("data"));
     let config = Config {
-        storage: crate::config::Storage::at(dir.join("data")),
         workspace: Some(dir.join("ws")),
         // `cwd` 故意**不设**：这个用例测的是"进程 cwd 变了 → runtime 节跟着变"，
         // 设了会话级 cwd 就把这条路径锁死了（`effective_cwd()` 会用配置里的值）
         ..Config::default()
     };
-    let mut s = agent_at(dir.join("s"), &config, llm(), registry());
+    let mut s = agent_at(dir.join("s"), &config, &store, llm(), registry());
     s.push_user("hi");
 
     // 建会话时提示词写在 system **消息**上（对齐 pi 的那条 leading system message），
@@ -762,14 +806,13 @@ fn system_patches_are_incremental_and_fold_by_name() {
 async fn extension_ops_inject_and_send() {
     let dir = std::env::temp_dir().join(format!("pie-act-msg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
-    let parent = agent_at(dir.join("p"), &config, llm(), registry());
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
+    let parent = agent_at(dir.join("p"), &config, &store, llm(), registry());
     let mut child = agent_at(
         dir.join("p").join("children").join("writer"),
         &config,
+        &store,
         llm(),
         registry(),
     );
@@ -823,11 +866,9 @@ async fn extension_ops_inject_and_send() {
 fn inject_lands_in_context_without_being_a_turn() {
     let dir = std::env::temp_dir().join(format!("pie-custom-msg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
-    let mut s = agent_at(dir.join("s"), &config, llm(), registry());
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
+    let mut s = agent_at(dir.join("s"), &config, &store, llm(), registry());
     s.inject("checks", "cargo test: 3 passed", false);
     assert_eq!(s.session.turn_count, 0, "注入的不算用户轮次");
     assert!(s.session.title.is_none(), "也不该当标题");
@@ -846,7 +887,7 @@ fn inject_lands_in_context_without_being_a_turn() {
 
     // `-r` 回来还在（entry 流重放）
     s.save().expect("save");
-    let loaded = Pie::load(&dir.join("s"), &config, llm(), registry()).expect("load");
+    let loaded = Pie::load(&dir.join("s"), &config, &store, llm(), registry()).expect("load");
     assert!(
         loaded.session.title.is_none(),
         "重载后也不能把隐藏注入当作标题"
@@ -1073,7 +1114,13 @@ fn invalid_arguments_are_reported_without_running_the_tool() {
 fn clear_window_archives_and_expands_back() {
     let _g = env_lock();
     let dir = pie_dir_tmp("clear");
-    let mut s = agent_at(dir.join("s.jsonl"), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        dir.join("s.jsonl"),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     s.push_user("第一问");
     s.push_message(Message {
         role: "assistant".into(),
@@ -1123,7 +1170,7 @@ fn clear_window_archives_and_expands_back() {
     // 内容寻址：同一段内容再归档一次 → 还是那个文件（已存在则不动）
     assert_eq!(
         storage()
-            .store(Some(&s.session.path), config::StoreType::Window(&raw))
+            .store(Some(&s.session.path), crate::StoreType::Window(&raw))
             .unwrap(),
         block,
         "同内容同路径"
@@ -1166,6 +1213,7 @@ fn clear_window_archives_and_expands_back() {
     let back = Pie::load(
         &s.session.path,
         &s.config,
+        &s.storage,
         s.llm.clone(),
         s.registry.clone(),
     )
@@ -1204,7 +1252,7 @@ fn a_second_clear_window_survives_a_reload() {
         compaction: Some(config::CompactionConfig::default()),
         ..Config::default()
     };
-    let mut s = agent_at(dir.join("s.jsonl"), &config, llm(), registry());
+    let mut s = agent_at(dir.join("s.jsonl"), &config, &storage(), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     assert_eq!(s.clear().expect("归档成功"), 1, "一个窗口块");
@@ -1229,8 +1277,14 @@ fn a_second_clear_window_survives_a_reload() {
     );
 
     // save → load：历史不能又回来（折叠得是持久的），摘要也不能出现两份
-    let mut back =
-        Pie::load(&s.session.path, &config, s.llm.clone(), s.registry.clone()).expect("load");
+    let mut back = Pie::load(
+        &s.session.path,
+        &config,
+        &storage(),
+        s.llm.clone(),
+        s.registry.clone(),
+    )
+    .expect("load");
     assert_eq!(
         back.session.context().messages().len(),
         3,
@@ -1538,15 +1592,15 @@ fn blob_is_content_addressed_and_0600() {
 fn tool_states_survive_save_and_load() {
     let dir = std::env::temp_dir().join(format!("pie-tool-state-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let store = crate::Storage::at(&dir);
     let config = Config {
-        storage: config::Storage::at(&dir),
         ..Default::default()
     };
-    let mut s = Pie::create(&config, Some(&dir.join("s")), llm(), registry());
+    let mut s = Pie::create(&config, &store, Some(&dir.join("s")), llm(), registry());
     s.state.set("counter", json!({"n": 3, "tags": ["a"]}));
     s.save().unwrap();
 
-    let back = Pie::load(&s.session.path, &s.config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &s.config, &s.storage, llm(), registry()).expect("load");
     assert_eq!(
         back.state.get("counter"),
         Some(json!({"n": 3, "tags": ["a"]}))
@@ -1572,7 +1626,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
         },
         ..Default::default()
     };
-    let s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, &storage(), llm(), registry());
     let mut out = ToolOutput {
         attachments: vec![Attachment::new(&png, "image/png", 8, None)],
         ..ToolOutput::text("已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）")
@@ -1597,7 +1651,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
 fn thinking_levels_follow_the_model_entry() {
     let _g = env_lock();
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
     assert_eq!(
         s.reasoning_efforts(),
         ["none", "low", "high", "max"],
@@ -1647,7 +1701,7 @@ fn settle_output_never_inlines_documents() {
         },
         ..Default::default()
     };
-    let s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, &storage(), llm(), registry());
     let mut out = ToolOutput {
         attachments: vec![Attachment::new(
             &pdf,
@@ -1696,7 +1750,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
         },
         ..Default::default()
     };
-    let s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, &storage(), llm(), registry());
     let mut out = ToolOutput::text("ok");
     out.headers.push(("lines".into(), json!("1-1")));
     out.headers.push((
@@ -1764,7 +1818,7 @@ fn settle_output_retains_local_image_for_request() {
         },
         ..Default::default()
     };
-    let s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, &storage(), llm(), registry());
     let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
     let mut out = ToolOutput {
         attachments: vec![Attachment::new(&png, "image/png", 8, None)],
@@ -1797,13 +1851,18 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
         },
         ..Default::default()
     };
-    let s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
+    let s = Pie::create(
+        &config,
+        &storage(),
+        Some(dir.join("s").as_path()),
+        llm(),
+        registry(),
+    );
     let path = s
-        .config
         .storage
         .store(
             Some(&s.session.path),
-            config::StoreType::Blob {
+            crate::StoreType::Blob {
                 data: b"bytes",
                 ext: ".png",
             },
@@ -1816,11 +1875,10 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
     );
     assert!(path.exists());
     assert_eq!(
-        s.config
-            .storage
+        s.storage
             .store(
                 Some(&s.session.path),
-                config::StoreType::Blob {
+                crate::StoreType::Blob {
                     data: b"bytes",
                     ext: ".png"
                 }
@@ -1839,11 +1897,10 @@ fn store_copy_lands_under_a_staging_session_too() {
     let _g = env_lock();
     let s = session();
     let path = s
-        .config
         .storage
         .store(
             Some(&s.session.path),
-            config::StoreType::Blob {
+            crate::StoreType::Blob {
                 data: b"bytes",
                 ext: ".jpg",
             },
@@ -1862,7 +1919,13 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
     let _g = env_lock();
     let dir = pie_dir_tmp("win");
     let path = dir.join("s");
-    let mut s = agent_at(path.clone(), &Config::default(), llm(), registry());
+    let mut s = agent_at(
+        path.clone(),
+        &Config::default(),
+        &storage(),
+        llm(),
+        registry(),
+    );
     for i in 0..6 {
         s.push_user(&format!("问题{i}"));
         s.push_message(Message {
@@ -1885,7 +1948,7 @@ fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         compaction: Some(policy),
         ..Config::default()
     };
-    let back = Pie::load(&path, &cfg, llm(), registry()).unwrap();
+    let back = Pie::load(&path, &cfg, &storage(), llm(), registry()).unwrap();
     assert_eq!(back.session.context().windows, vec![block]);
     assert_eq!(back.session.turn_count, s.session.turn_count);
     assert_eq!(
@@ -1910,7 +1973,7 @@ fn history_expands_compaction_pointers() {
     let dir = pie_dir_tmp("full-history");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
     // 工具级：落盘的是被截断的那份输出全文（纯文本，不是消息）
     let full_text = "line1\nline2\nline3\n";
@@ -1975,7 +2038,7 @@ fn history_falls_back_when_raw_is_gone() {
     let dir = pie_dir_tmp("full-history-gone");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
     let turn = raw("[]", "turn");
     let mut summary = Message::assistant(format!("[轮次原文已保存: {}]\n\n旧答复", turn.display()));
@@ -2000,7 +2063,7 @@ fn history_arc_caches_and_invalidates() {
     let dir = pie_dir_tmp("history-cache");
     std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
 
     // 一条工具级指针：展开要读那个落盘件（这就是要省掉的那次磁盘 IO）
     let spill = raw("line1\nline2\n", "tool");
@@ -2053,11 +2116,9 @@ fn repl_transcript_is_the_live_session_file() {
     use crate::tools::Ctx;
     let dir = std::env::temp_dir().join(format!("pie-live-transcript-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
-    let mut s = agent_at(dir.join("s1"), &config, llm(), registry());
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
+    let mut s = agent_at(dir.join("s1"), &config, &store, llm(), registry());
     let ctx = Ctx::default().in_session(&s.session.path);
     assert_eq!(ctx.transcript(), None, "还没写过消息 → 文件都没有");
 
@@ -2068,7 +2129,7 @@ fn repl_transcript_is_the_live_session_file() {
     assert!(body.contains("第一问"), "{body:?}");
 
     // 暂存会话：没 save（没提升）就没文件 → 也没有转录
-    let mut e = Pie::staging(&config, llm(), registry());
+    let mut e = Pie::staging(&config, &store, llm(), registry());
     e.push_user("hi");
     assert_eq!(
         Ctx::default().in_session(&e.session.path).transcript(),
@@ -2080,11 +2141,9 @@ fn repl_transcript_is_the_live_session_file() {
 /// 默认会话目录名：`chat-<本地时间 YYYYMMDD-HHMMSS>_<微秒 6 位>`（可读 + 可字典序排 + 不撞名）。
 #[test]
 fn new_session_dir_is_named_with_a_local_timestamp() {
-    let config = Config {
-        storage: crate::config::Storage::at("/tmp/pie-sessions"),
-        ..Config::default()
-    };
-    let dir = Pie::create(&config, None, llm(), registry())
+    let store = crate::Storage::at("/tmp/pie-sessions");
+    let config = Config::default();
+    let dir = Pie::create(&config, &store, None, llm(), registry())
         .session
         .path
         .clone();
@@ -2114,11 +2173,15 @@ fn new_session_dir_is_named_with_a_local_timestamp() {
 fn save_is_append_only() {
     let dir = std::env::temp_dir().join(format!("pie-save-atomic-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
-    let mut s = Pie::create(&config, Some(&dir.join("atomic")), llm(), registry());
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
+    let mut s = Pie::create(
+        &config,
+        &store,
+        Some(&dir.join("atomic")),
+        llm(),
+        registry(),
+    );
     s.push_user("第一轮");
     s.save().unwrap();
     let file = s.session.path.join(crate::entry::FILE);
@@ -2144,7 +2207,7 @@ fn save_is_append_only() {
     // 再追加，重新载入仍然自洽
     s.push_user("第三轮");
     s.save().unwrap();
-    let reloaded = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let reloaded = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
         reloaded
             .session
@@ -2160,12 +2223,10 @@ fn save_is_append_only() {
 fn forked_child_stores_only_its_delta() {
     let root = std::env::temp_dir().join(format!("pie-fork-delta-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let config = Config {
-        storage: crate::config::Storage::at(&root),
-        ..Config::default()
-    };
+    let store = crate::Storage::at(&root);
+    let config = Config::default();
     let pdir = root.join("sessions").join("parent");
-    let mut parent = Pie::create(&config, Some(pdir.as_path()), llm(), registry());
+    let mut parent = Pie::create(&config, &store, Some(pdir.as_path()), llm(), registry());
     parent.push_user("父问题");
     parent.push_message(Message::assistant("父答复"));
     parent.save().expect("父落盘");
@@ -2178,7 +2239,7 @@ fn forked_child_stores_only_its_delta() {
         .to_string();
 
     let cdir = pdir.join("children").join("k");
-    let mut child = Pie::create(&config, Some(cdir.as_path()), llm(), registry());
+    let mut child = Pie::create(&config, &store, Some(cdir.as_path()), llm(), registry());
     child.inherit(
         parent.session.context().messages(),
         Some((
@@ -2200,7 +2261,7 @@ fn forked_child_stores_only_its_delta() {
     assert!(raw.contains("\"fork\""), "{raw}");
 
     // 载入时按 fork 点物化 → 父的两条 + 自己那条都在
-    let back = Pie::load(&cdir, &config, llm(), registry()).expect("载入子会话");
+    let back = Pie::load(&cdir, &config, &store, llm(), registry()).expect("载入子会话");
     let texts: Vec<String> = back
         .session
         .context()
@@ -2218,17 +2279,15 @@ fn forked_child_stores_only_its_delta() {
 fn a_vanished_fork_point_is_an_error() {
     let root = std::env::temp_dir().join(format!("pie-fork-gone-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let config = Config {
-        storage: crate::config::Storage::at(&root),
-        ..Config::default()
-    };
+    let store = crate::Storage::at(&root);
+    let config = Config::default();
     let pdir = root.join("sessions").join("parent");
-    let mut parent = Pie::create(&config, Some(pdir.as_path()), llm(), registry());
+    let mut parent = Pie::create(&config, &store, Some(pdir.as_path()), llm(), registry());
     parent.push_user("父问题");
     parent.save().expect("父落盘");
 
     let cdir = pdir.join("children").join("k");
-    let mut child = Pie::create(&config, Some(cdir.as_path()), llm(), registry());
+    let mut child = Pie::create(&config, &store, Some(cdir.as_path()), llm(), registry());
     child.inherit(
         parent.session.context().messages(),
         Some((
@@ -2242,7 +2301,7 @@ fn a_vanished_fork_point_is_an_error() {
     );
     child.save().expect("子落盘");
 
-    let err = Pie::load(&cdir, &config, llm(), registry()).expect_err("应当报错");
+    let err = Pie::load(&cdir, &config, &store, llm(), registry()).expect_err("应当报错");
     assert!(err.contains("fork 点"), "{err}");
     assert!(err.contains("Brief"), "要给出出路：{err}");
 }
@@ -2253,13 +2312,13 @@ fn a_vanished_fork_point_is_an_error() {
 fn compaction_is_an_entry_not_a_rewrite() {
     let root = std::env::temp_dir().join(format!("pie-compact-entry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let store = crate::Storage::at(&root);
     let config = Config {
-        storage: crate::config::Storage::at(&root),
         // 压缩默认是关的，这条用例要真压 → 显式打开
         compaction: Some(config::CompactionConfig::default()),
         ..Config::default()
     };
-    let mut s = Pie::create(&config, Some(&root.join("cmp")), llm(), registry());
+    let mut s = Pie::create(&config, &store, Some(&root.join("cmp")), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     s.save().expect("save");
@@ -2288,7 +2347,7 @@ fn compaction_is_an_entry_not_a_rewrite() {
     );
 
     // ③ 载入后视图 = 摘要 + 最后一轮
-    let back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     let texts: Vec<String> = back
         .session
         .context()
@@ -2354,14 +2413,14 @@ fn context_tokens_drops_stale_report_until_next_usage() {
 fn manual_compact_invalidates_the_watermark() {
     let root = std::env::temp_dir().join(format!("pie-watermark-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let store = crate::Storage::at(&root);
     let config = Config {
-        storage: crate::config::Storage::at(&root),
         compaction: Some(config::CompactionConfig::default()),
         // 软阈值压到 1000，方便“水位早已超标”这件事造出来（不依赖真窗口大小）
         auto_compact_threshold: Some(1000),
         ..Config::default()
     };
-    let mut s = Pie::create(&config, Some(&root.join("s")), llm(), registry());
+    let mut s = Pie::create(&config, &store, Some(&root.join("s")), llm(), registry());
     s.push_user("第一问");
     s.push_message(Message::assistant("第一答"));
     s.push_user("第二问");
@@ -2401,13 +2460,13 @@ fn manual_compact_invalidates_the_watermark() {
 fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     let root = std::env::temp_dir().join(format!("pie-wm-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
+    let store = crate::Storage::at(&root);
     let config = Config {
-        storage: crate::config::Storage::at(&root),
         compaction: Some(config::CompactionConfig::default()),
         auto_compact_threshold: Some(1000),
         ..Config::default()
     };
-    let mut s = Pie::create(&config, Some(&root.join("s")), llm(), registry());
+    let mut s = Pie::create(&config, &store, Some(&root.join("s")), llm(), registry());
     s.push_user("一");
     s.push_message(Message::assistant("甲"));
     s.push_user("二");
@@ -2416,7 +2475,7 @@ fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     s.save().expect("save");
 
     // 没压过 → 水位可信
-    let before = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let before = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
         !before.session.context().watermark_stale,
         "未压过的会话，上报值仍然可信"
@@ -2425,7 +2484,7 @@ fn load_marks_the_watermark_stale_when_a_compaction_came_last() {
     // 压一次再落盘 → 下次载入必须标成过时
     assert!(s.compact(context::CompactMode::Turns).turns >= 1);
     s.save().expect("save");
-    let after = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let after = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
         after.session.context().watermark_stale,
         "压缩晚于上报 → 水位过时"
@@ -2543,14 +2602,12 @@ fn tool_states_are_grouped_by_owner() {
     let dir = std::env::temp_dir().join(format!("pie-owner-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
     let reg = registry()
         .with_owner("gh_issue", "gh")
         .with_owner("gh_pr", "gh");
-    let mut s = Pie::create(&config, Some(&dir.join("own.jsonl")), llm(), reg);
+    let mut s = Pie::create(&config, &store, Some(&dir.join("own.jsonl")), llm(), reg);
     s.state.set("gh_issue", json!({"repo": "o/r"}));
     s.state.set("gh_pr", json!({"n": 3}));
     s.save().expect("save");
@@ -2562,7 +2619,7 @@ fn tool_states_are_grouped_by_owner() {
         "同 owner 只写一条：{text}"
     );
 
-    let back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     let states = &back.state;
     assert_eq!(states.get("gh_issue"), Some(json!({"repo": "o/r"})));
     assert_eq!(states.get("gh_pr"), Some(json!({"n": 3})));
@@ -2577,13 +2634,11 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     let dir = std::env::temp_dir().join(format!("pie-hook-state-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let config = Config {
-        storage: crate::config::Storage::at(&dir),
-        ..Config::default()
-    };
+    let store = crate::Storage::at(&dir);
+    let config = Config::default();
     // `gh` 既是插件的名字（钩子写状态），又是它那个工具的归属
     let reg = registry().with_owner("gh_issue", "gh");
-    let mut s = Pie::create(&config, Some(&dir.join("hook.jsonl")), llm(), reg);
+    let mut s = Pie::create(&config, &store, Some(&dir.join("hook.jsonl")), llm(), reg);
     s.state.set("extension/gh", json!({"cursor": "e42"}));
     s.state.set("extension/tagbot", json!({"turns": 2}));
     s.state.set("hooks", json!(1));
@@ -2602,7 +2657,7 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
         "同 owner 只写一条：{text}"
     );
 
-    let mut back = Pie::load(&s.session.path, &config, llm(), registry()).expect("load");
+    let mut back = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert_eq!(
         back.state.get("extension/gh"),
         Some(json!({"cursor": "e42"}))
@@ -2654,13 +2709,13 @@ fn runtime_state_is_refreshed_in_place_on_the_system_prompt() {
     let dir = std::env::temp_dir().join(format!("pie-rs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let store = crate::Storage::at(&dir);
     let config = Config {
-        storage: crate::config::Storage::at(&dir),
         // 这条用例要真压一次（默认是关的）→ 显式打开
         compaction: Some(config::CompactionConfig::default()),
         ..Config::default()
     };
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &store, llm(), registry());
 
     let before = s.session.context().messages()[0].content_text();
     let heading = format!("<{}>", crate::config::RUNTIME);
@@ -2738,6 +2793,7 @@ fn set_model_and_thinking_are_session_scoped() {
     };
     let mut s = Pie::create(
         &config,
+        &storage(),
         Some(dir.join("s.jsonl").as_path()),
         llm(),
         registry(),
@@ -2769,7 +2825,7 @@ fn usage_report_mentions_budget_and_usage() {
         reserved_tokens: Some(4_000),
         ..Default::default()
     };
-    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
+    let mut s = Pie::create(&config, &storage(), Some(path.as_path()), llm(), registry());
     s.push_user("hi");
     s.session.account(&Usage {
         prompt_tokens: Some(1_234),
@@ -2791,7 +2847,7 @@ fn usage_report_mentions_budget_and_usage() {
 fn round_trips_through_jsonl() {
     let config = Config::default();
     let path = tmp("rt.jsonl");
-    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
+    let mut s = Pie::create(&config, &storage(), Some(path.as_path()), llm(), registry());
     assert_eq!(s.session.path, path);
     s.push_user("第一轮：读一下 Cargo.toml");
     // 走 `push_message`：真代码只这么加消息 —— 直接往 `messages`
@@ -2800,7 +2856,7 @@ fn round_trips_through_jsonl() {
     s.session.account(&usage(10));
     s.save().expect("save");
 
-    let back = Pie::load(&path, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&path, &config, &storage(), llm(), registry()).expect("load");
     assert_eq!(back.session.turn_count, 1);
     assert_eq!(
         back.session.title.as_deref(),
@@ -2822,7 +2878,7 @@ fn v3_session_is_rejected_without_rewriting() {
     let path = dir.join(crate::entry::FILE);
     let raw = r#"{"type":"session","format":3,"id":"s","timestamp":"0","cwd":"/"}"#;
     std::fs::write(&path, raw).unwrap();
-    let err = Pie::open_dir(&dir, &Config::default(), llm(), registry())
+    let err = Pie::open_dir(&dir, &Config::default(), &storage(), llm(), registry())
         .err()
         .unwrap();
     assert!(err.contains("v3") && err.contains("v4"), "{err}");
@@ -2836,7 +2892,7 @@ fn v3_session_is_rejected_without_rewriting() {
 fn save_escapes_control_chars_that_break_line_readers() {
     let config = Config::default();
     let dir = tmp("c1");
-    let mut s = agent_at(dir.clone(), &config, llm(), registry());
+    let mut s = agent_at(dir.clone(), &config, &storage(), llm(), registry());
     let payload = "a\u{85}b\u{2028}c\u{9f}d";
     s.push_message(Message::tool_result("call_1", "bash", payload));
     s.save().expect("save");
@@ -2861,7 +2917,7 @@ fn save_escapes_control_chars_that_break_line_readers() {
         serde_json::from_str::<Value>(line).expect("每行都是合法 JSON");
     }
     // 转义对语义透明：读回来还是原来的字符
-    let back = Pie::load(&dir, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     let Some(Content::Text(back_text)) = back
         .session
         .context()
@@ -2890,6 +2946,7 @@ fn failed_model_call_leaves_an_error_assistant_message() {
         };
         let mut s = Pie::staging(
             &config,
+            &storage(),
             LlmClient::new(&config).expect("client"),
             registry(),
         );
@@ -2936,6 +2993,7 @@ fn retry_reuses_the_same_user_message_and_drops_the_error_turn() {
         };
         let mut s = Pie::staging(
             &config,
+            &storage(),
             LlmClient::new(&config).expect("client"),
             registry(),
         );
@@ -2993,7 +3051,7 @@ fn retry_without_history_is_a_no_op() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
         let config = Config::default();
-        let mut s = Pie::staging(&config, llm(), registry());
+        let mut s = Pie::staging(&config, &storage(), llm(), registry());
         let before = s.session.context().messages().len();
         let answer = s
             .turn(
@@ -3019,7 +3077,7 @@ fn retry_without_history_is_a_no_op() {
 #[test]
 fn has_pending_turn_tracks_a_dangling_question() {
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
     assert!(
         !s.session.has_pending_turn(),
         "新会话（只有 system）没有可接的"
@@ -3061,6 +3119,7 @@ fn turn_brackets_every_turn_with_start_and_done() {
         };
         let mut s = Pie::staging(
             &config,
+            &storage(),
             LlmClient::new(&config).expect("client"),
             registry(),
         );
@@ -3107,6 +3166,7 @@ fn message_events_mirror_the_written_history() {
         };
         let mut s = Pie::staging(
             &config,
+            &storage(),
             LlmClient::new(&config).expect("client"),
             registry(),
         );
@@ -3193,7 +3253,7 @@ fn legacy_messages_are_not_migrated() {
     let dir = tmp("legacy-messages");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(MESSAGES_FILE), "{}").unwrap();
-    assert!(Pie::open_dir(&dir, &Config::default(), llm(), registry()).is_err());
+    assert!(Pie::open_dir(&dir, &Config::default(), &storage(), llm(), registry()).is_err());
     assert!(!dir.join(crate::entry::FILE).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3221,7 +3281,7 @@ fn load_drops_stale_system_and_fills_reasoning() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     assert_eq!(s.session.title.as_deref(), Some("旧会话"));
     assert_eq!(s.session.calls, 3);
     assert_eq!(s.session.usage.prompt_tokens, Some(123));
@@ -3262,7 +3322,7 @@ fn load_patches_a_damaged_message_instead_of_truncating() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     assert!(
         !s.session
             .context()
@@ -3317,7 +3377,7 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
     .unwrap();
     write_session(&dir, meta, &messages);
 
-    let s = Pie::load(&dir, &config, llm(), registry()).expect("load");
+    let s = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     // 尾巴上的 `[请求失败]` **不再剪**（append-only：剪了下一次载入又会回来）：
     // 统一标 synthetic 保留；下次发请求前 `sanitize_history` 再清。
     assert!(
@@ -3375,7 +3435,7 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
 #[test]
 fn sanitize_history_patches_empty_assistant_before_a_request() {
     let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
+    let mut s = Pie::staging(&config, &storage(), llm(), registry());
     s.push_user("你好");
     s.push_message(crate::llm::Message {
         role: "assistant".into(),
@@ -3424,7 +3484,7 @@ fn sanitize_history_patches_empty_assistant_before_a_request() {
 fn dropping_an_error_turn_records_a_drop_entry() {
     let config = Config::default();
     let dir = tmp("drop-entry");
-    let mut s = agent_at(dir.clone(), &config, llm(), registry());
+    let mut s = agent_at(dir.clone(), &config, &storage(), llm(), registry());
     s.push_user("你好");
     s.push_error_turn(&crate::llm::LlmError::Api {
         status: 400,
@@ -3442,7 +3502,7 @@ fn dropping_an_error_turn_records_a_drop_entry() {
     s.save().expect("save");
 
     // 重新载入：那条记账不该再出现在历史里（`drop` 记录生效）
-    let back = Pie::load(&dir, &config, llm(), registry()).expect("load");
+    let back = Pie::load(&dir, &config, &storage(), llm(), registry()).expect("load");
     assert!(
         !back.session.context().messages().iter().any(is_error_turn),
         "drop 记录没生效：{:?}",
@@ -3483,7 +3543,7 @@ fn invalid_complete_lines_fail_with_line_number() {
     let body = std::fs::read(&path).unwrap();
     for bad in [b"{\n".as_slice(), b"\xe5\xa5\n"] {
         std::fs::write(&path, [body.as_slice(), bad].concat()).unwrap();
-        let err = Pie::load(&dir, &Config::default(), llm(), registry())
+        let err = Pie::load(&dir, &Config::default(), &storage(), llm(), registry())
             .err()
             .unwrap();
         assert!(err.contains("第 3 行"), "{err}");
@@ -3592,7 +3652,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     // 一级：cwd 完全相等（哪怕它更旧、哪怕同项目里有更新的）
     let picked = crate::cli::latest_session(&dir, Some("/w/proj/src"), Some("/w/proj")).unwrap();
     assert_eq!(picked, a, "同 cwd 优先，子会话也不算");
-    let s = Pie::load(&picked, &config, llm(), registry()).unwrap();
+    let s = Pie::load(&picked, &config, &storage(), llm(), registry()).unwrap();
     assert_eq!(s.session.title.as_deref(), Some("a"));
 
     // 二级：cwd 没有 → 同一个 workspace 里最新的（跨子目录，`/w/proj3` 与 `elsewhere` 不算）
@@ -3670,10 +3730,10 @@ mod audit_replay {
         case.0.context_window = Some(8192);
         case.0.files.api = true;
         case.0.files.purpose = config::DocPurpose::Rich;
-        let root = &case.0.storage.root;
+        let root = &case.1.root;
         let source = root.join("report.pdf");
         fs::write(&source, b"%PDF-1.7").unwrap();
-        let mut pie = Pie::new(case.0.clone()).unwrap();
+        let mut pie = Pie::new(case.0.clone(), case.1.clone()).unwrap();
         pie.turn(
             vec![Message::user(vec![
                 ContentPart::Text("第一段".into()),
@@ -3753,7 +3813,7 @@ mod audit_replay {
     #[test]
     fn untrusted_json_cannot_read_local_files() {
         let case = Case::new("file-untrusted");
-        let dir = &case.0.storage.root;
+        let dir = &case.1.root;
         let raw = json!({"type":"attachment","path":"../keys","name":"keys","size":99,"mime":"text/plain"});
         let mut msg: Message =
             serde_json::from_value(json!({"role":"user","content":[raw]})).unwrap();
@@ -3790,7 +3850,7 @@ mod audit_replay {
         requests
     }
     fn fixture(case: &Case, name: &str, data: &[u8]) -> Attachment {
-        let path = case.0.storage.root.join(name);
+        let path = case.1.root.join(name);
         fs::write(&path, data).unwrap();
         Attachment::from(path).unwrap()
     }
@@ -4216,7 +4276,7 @@ mod audit_replay {
         );
     }
 
-    struct Case(Config);
+    struct Case(Config, crate::Storage);
     impl Case {
         fn new(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
@@ -4225,25 +4285,25 @@ mod audit_replay {
                 timestamp()
             ));
             fs::create_dir(&root).unwrap();
-            Self(Config {
-                storage: config::Storage::at(root),
-                compaction: Some(config::CompactionConfig::default()),
-                ..Default::default()
-            })
+            Self(
+                Config {
+                    compaction: Some(config::CompactionConfig::default()),
+                    ..Default::default()
+                },
+                crate::Storage::at(root),
+            )
         }
         fn sdk(&self, id: &str) -> Pie {
-            Pie::new(self.0.clone())
+            Pie::new(self.0.clone(), self.1.clone())
                 .unwrap()
-                .attach(
-                    &self.0.storage.root,
-                    Attach::Dir(&self.0.storage.root.join(id)),
-                )
+                .attach(&self.1.root, Attach::Dir(&self.1.root.join(id)))
                 .unwrap()
         }
         fn open(&self, path: &Path) -> Pie {
             Pie::load(
                 path,
                 &self.0,
+                &self.1,
                 LlmClient::new(&self.0).unwrap(),
                 Registry::new(Default::default()),
             )
@@ -4252,7 +4312,8 @@ mod audit_replay {
         fn make(&self, name: &str) -> Pie {
             Pie::create(
                 &self.0,
-                Some(&self.0.storage.root.join(name)),
+                &self.1,
+                Some(&self.1.root.join(name)),
                 LlmClient::new(&self.0).unwrap(),
                 Registry::new(Default::default()),
             )
@@ -4267,7 +4328,7 @@ mod audit_replay {
     }
     impl Drop for Case {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0.storage.root);
+            let _ = fs::remove_dir_all(&self.1.root);
         }
     }
 
@@ -4882,11 +4943,10 @@ mod audit_replay {
     #[tokio::test]
     async fn promoted_parent_receives_messages_in_memory() {
         let c = Case::new("route");
-        let mut base = Pie::new(c.0.clone()).unwrap();
+        let mut base = Pie::new(c.0.clone(), c.1.clone()).unwrap();
         let mut parent = base.fork(Inherit::None, Name::Auto).unwrap();
         let old =
-            c.0.storage
-                .sessions()
+            c.1.sessions()
                 .join(STAGING_DIR)
                 .join(parent.session_id().unwrap());
         assert!(crate::inbox::lookup(&old).is_some());
@@ -4997,6 +5057,7 @@ mod audit_replay {
         let c = Case::new("promotion");
         let mut s = Pie::staging(
             &c.0,
+            &c.1,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),
         );
@@ -5192,11 +5253,12 @@ mod audit_replay {
     #[test]
     fn recheck_two_open_before_first_write() {
         let c = Case::new("new");
-        let path = c.0.storage.root.join("shared");
+        let path = c.1.root.join("shared");
         let open = || {
             Pie::open_dir(
                 &path,
                 &c.0,
+                &c.1,
                 LlmClient::new(&c.0).unwrap(),
                 Registry::new(Default::default()),
             )
@@ -5286,6 +5348,7 @@ mod audit_replay {
         let c = Case::new("promote");
         let mut s = Pie::staging(
             &c.0,
+            &c.1,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),
         );
@@ -5389,6 +5452,7 @@ mod audit_replay {
         });
         let mut s = Pie::staging(
             &c.0,
+            &c.1,
             LlmClient::new(&c.0).unwrap(),
             Registry::new(Default::default()),
         );

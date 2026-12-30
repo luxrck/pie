@@ -29,9 +29,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::{CAPABILITIES, Config, PREAMBLE, Section, Storage, StoreType, SystemPrompt};
+use crate::config::{CAPABILITIES, Config, PREAMBLE, Section, SystemPrompt};
 use crate::entry::{EntryData, RangeCompaction};
 use crate::llm::{Compaction, Content, Message, ToolCall};
+use crate::{Storage, StoreType};
 
 /// 模型请求失败时补进历史的那条 assistant 消息的前缀（与 `cancel::CANCEL_TEXT` 同款用途：
 /// 让「回合没产出」这件事在历史里留下一条**能认出来**的 assistant 消息，而不是留个悬空提问）。
@@ -272,7 +273,7 @@ impl Context {
     pub(crate) fn compact(
         &mut self,
         config: &Config,
-        path: &Path,
+        (storage, path): (&Storage, &Path),
         next_id: usize,
         reported: Option<i64>,
         mode: Option<CompactMode>,
@@ -290,6 +291,7 @@ impl Context {
                 &mut self.messages,
                 &mut Some(&mut tracked),
                 config,
+                storage,
                 path,
                 tokens,
             ),
@@ -297,6 +299,7 @@ impl Context {
                 &mut self.messages,
                 &mut Some(&mut tracked),
                 config,
+                storage,
                 path,
                 mode,
                 reported.map(|t| t.max(0) as usize),
@@ -313,7 +316,7 @@ impl Context {
     pub(crate) fn clear(
         &mut self,
         config: &Config,
-        path: &Path,
+        (storage, path): (&Storage, &Path),
         next_id: usize,
         reported: Option<i64>,
     ) -> std::io::Result<Vec<EntryData>> {
@@ -332,7 +335,7 @@ impl Context {
             &mut self.messages,
             &mut Some(&mut tracked),
             &options,
-            &config.storage,
+            storage,
             path,
             reported.map(|t| t.max(0) as usize),
         )?;
@@ -480,7 +483,7 @@ pub(crate) fn rebase_summary(text: &mut String, old: &Path, new: &Path) {
 
 // ---------------------------------------------------------------- 落盘
 //
-// 落盘本身住 `config::Storage`（`store()`：内容寻址 + 原子写都在那儿）——这里只管
+// 落盘本身住 `crate::Storage`（`store()`：内容寻址 + 原子写都在那儿）——这里只管
 // 「什么时候写、写哪个前缀」，即 `context/`（压缩原文）与 `windows/`（窗口块）两个目录的用法。
 
 /// 压缩事件（定义已搬去 [`crate::event`]；这里再导出，`crate::context::CompactEvent` 路径不变）。
@@ -1041,10 +1044,12 @@ pub struct CompactStats {
 pub fn maybe_compact(
     messages: &mut Vec<Message>,
     config: &Config,
+    storage: &Storage,
     session: &Path,
     reported: Option<i64>,
 ) -> (CompactStats, Vec<CompactEvent>) {
-    let (stats, events, _) = maybe_compact_tracked(messages, &mut None, config, session, reported);
+    let (stats, events, _) =
+        maybe_compact_tracked(messages, &mut None, config, storage, session, reported);
     (stats, events)
 }
 
@@ -1053,6 +1058,7 @@ pub fn maybe_compact_tracked(
     messages: &mut Vec<Message>,
     tracked: &mut Option<&mut Tracked<'_>>,
     config: &Config,
+    storage: &Storage,
     session: &Path,
     reported: Option<i64>,
 ) -> (CompactStats, Vec<CompactEvent>, Vec<EntryData>) {
@@ -1078,19 +1084,12 @@ pub fn maybe_compact_tracked(
     let mut push = |e| events.push(e);
     let tokens_before = Some(tokens as usize);
     if let Some(tool_config) = &compaction.tool {
-        stats.tools = compact_tools(
-            messages,
-            tool_config,
-            &config.storage,
-            session,
-            &mut push,
-            tracked,
-        );
+        stats.tools = compact_tools(messages, tool_config, storage, session, &mut push, tracked);
     }
     if compaction.turn {
         stats.turns = compact_turns(
             messages,
-            &config.storage,
+            storage,
             session,
             &mut push,
             tracked,
@@ -1128,10 +1127,12 @@ pub enum CompactMode {
 pub fn compact(
     messages: &mut Vec<Message>,
     config: &Config,
+    storage: &Storage,
     session: &Path,
     mode: CompactMode,
 ) -> (CompactStats, Vec<CompactEvent>) {
-    let (stats, events, _) = compact_tracked(messages, &mut None, config, session, mode, None);
+    let (stats, events, _) =
+        compact_tracked(messages, &mut None, config, storage, session, mode, None);
     (stats, events)
 }
 
@@ -1140,6 +1141,7 @@ pub fn compact_tracked(
     messages: &mut Vec<Message>,
     tracked: &mut Option<&mut Tracked<'_>>,
     config: &Config,
+    storage: &Storage,
     session: &Path,
     mode: CompactMode,
     tokens_before: Option<usize>,
@@ -1154,19 +1156,12 @@ pub fn compact_tracked(
     if matches!(mode, CompactMode::Auto | CompactMode::Tools)
         && let Some(tool_config) = &compaction.tool
     {
-        stats.tools = compact_tools(
-            messages,
-            tool_config,
-            &config.storage,
-            session,
-            &mut push,
-            tracked,
-        );
+        stats.tools = compact_tools(messages, tool_config, storage, session, &mut push, tracked);
     }
     if matches!(mode, CompactMode::Auto | CompactMode::Turns) && compaction.turn {
         stats.turns = compact_turns(
             messages,
-            &config.storage,
+            storage,
             session,
             &mut push,
             tracked,
@@ -1366,7 +1361,7 @@ mod tests {
             compaction: Some(Default::default()),
             ..Default::default()
         };
-        let (stats, events) = compact(&mut msgs, &config, &blocker, CompactMode::Turns);
+        let (stats, events) = compact(&mut msgs, &config, &storage(), &blocker, CompactMode::Turns);
         assert_eq!(json!(msgs), before);
         assert_eq!(stats.turns, 0);
         assert!(events.is_empty());
@@ -1506,12 +1501,24 @@ mod tests {
 
         // 没有上报（本次会话还没发过请求）→ 不动
         let mut short = vec![Message::system("s"), Message::user("hi")];
-        let (stats, events) = maybe_compact(&mut short, &config, &storage().session_dir("s"), None);
+        let (stats, events) = maybe_compact(
+            &mut short,
+            &config,
+            &storage(),
+            &storage().session_dir("s"),
+            None,
+        );
         assert_eq!(stats, CompactStats::default());
         assert!(events.is_empty());
 
         // 有上报但没到软阈值（400×0.8 = 320）→ 也不动
-        let (stats, _) = maybe_compact(&mut short, &config, &storage().session_dir("s"), Some(10));
+        let (stats, _) = maybe_compact(
+            &mut short,
+            &config,
+            &storage(),
+            &storage().session_dir("s"),
+            Some(10),
+        );
         assert_eq!(stats, CompactStats::default());
 
         // 一条巨长 tool 输出（≈ 5000 字符 → 远超 400×0.8）→ 触发工具级压缩
@@ -1522,8 +1529,13 @@ mod tests {
             assistant_calls("c2", "bash"),
             Message::tool_result("c2", "bash", "ok"),
         ];
-        let (stats, events) =
-            maybe_compact(&mut long, &config, &storage().session_dir("s"), Some(9999));
+        let (stats, events) = maybe_compact(
+            &mut long,
+            &config,
+            &storage(),
+            &storage().session_dir("s"),
+            Some(9999),
+        );
         assert_eq!(stats.tools, 1);
         assert_eq!(events.len(), 1, "工具级事件也从这里回报");
         assert!(matches!(long[2].compaction, Some(Compaction::Tool { .. })));
@@ -1548,8 +1560,13 @@ mod tests {
             Message::assistant("a1"),
             Message::user("q2"),
         ];
-        let (_, events) =
-            maybe_compact(&mut msgs, &config, &storage().session_dir("s"), Some(9999));
+        let (_, events) = maybe_compact(
+            &mut msgs,
+            &config,
+            &storage(),
+            &storage().session_dir("s"),
+            Some(9999),
+        );
         assert!(events.iter().all(|e| e.level() < 3), "{events:?}");
         assert!(
             msgs.iter()
@@ -1572,6 +1589,7 @@ mod tests {
         let (stats, events) = compact(
             &mut msgs,
             &config,
+            &storage(),
             &storage().session_dir("s"),
             CompactMode::Auto,
         );
@@ -1600,6 +1618,7 @@ mod tests {
         let (stats, events) = compact(
             &mut msgs,
             &config,
+            &storage(),
             &storage().session_dir("s"),
             CompactMode::Auto,
         );
@@ -1745,7 +1764,7 @@ mod tests {
             Message::assistant("答2"),
         ];
         // 自动：水位再高也不动
-        let (stats, events) = maybe_compact(&mut msgs, &config, &dir, Some(9_999_999));
+        let (stats, events) = maybe_compact(&mut msgs, &config, &storage(), &dir, Some(9_999_999));
         assert_eq!((stats.tools, stats.turns), (0, 0), "{stats:?}");
         assert!(
             stats.skipped.is_some_and(|m| m.contains("auto")),
@@ -1758,6 +1777,7 @@ mod tests {
             &mut msgs,
             &mut None,
             &config,
+            &storage(),
             &dir,
             CompactMode::Turns,
             None,

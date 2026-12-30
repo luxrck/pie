@@ -67,6 +67,7 @@ pub struct Pie {
     pub(crate) totals: Arc<std::sync::Mutex<(crate::llm::Usage, i64)>>,
     pub(crate) upstream: Option<Cancel>,
     pub config: Config,
+    pub storage: crate::Storage,
     pub llm: LlmClient,
     pub registry: Registry,
     pub state: Arc<State>,
@@ -103,15 +104,18 @@ impl Pie {
     ///
     /// `llm` / `tools` 由调用方给：
     /// 外面已经建好的客户端 /（可能被 `--tools` 裁剪过的）工具集直接收进来。
-    pub fn create(config: &Config, dir: Option<&Path>, llm: LlmClient, registry: Registry) -> Self {
+    pub fn create(
+        config: &Config,
+        storage: &crate::Storage,
+        dir: Option<&Path>,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Self {
         let dir = match dir {
             Some(p) => p.to_path_buf(),
-            None => config
-                .storage
-                .sessions()
-                .join(format!("chat-{}", timestamp())),
+            None => storage.sessions().join(format!("chat-{}", timestamp())),
         };
-        Self::with_durability(dir, config, llm, registry, true)
+        Self::with_durability(dir, config, storage, llm, registry, true)
     }
 
     /// **暂存会话**（`pie "任务"` 的一次性模式用）：目录在 `<sessions>/.staging/<id>/`。
@@ -121,16 +125,21 @@ impl Pie {
     /// - **看不见**：`sessions -l` / `-r` 不扫 `.staging`（没有晋升前就不是“历史会话”）；
     /// - **活不过进程**：自毁时（`Drop`）把目录删掉；要留就 `save()` 把它**提升**到
     ///   `<sessions>/<id>/`（`rename`，同 FS 原子）。
-    pub fn staging(config: &Config, llm: LlmClient, registry: Registry) -> Self {
+    pub fn staging(
+        config: &Config,
+        storage: &crate::Storage,
+        llm: LlmClient,
+        registry: Registry,
+    ) -> Self {
         Self::with_durability(
-            config
-                .storage
+            storage
                 .sessions()
                 .join(STAGING_DIR)
                 // id **不能**带 `ephemeral-`：`header.id` 就是从路径末段取的（`path_name_hint`），
                 // 提升之后 id 要和普通会话一样干净（`chat-<戳>`），否则 `-r` 会显示个怪名字。
                 .join(format!("chat-{}", timestamp())),
             config,
+            storage,
             llm,
             registry,
             false,
@@ -309,13 +318,14 @@ impl Pie {
     pub fn open_dir(
         dir: &Path,
         config: &Config,
+        storage: &crate::Storage,
         llm: LlmClient,
         registry: Registry,
     ) -> Result<Self, String> {
         if dir.join(crate::entry::FILE).exists() || dir.join(MESSAGES_FILE).exists() {
-            Self::load(dir, config, llm, registry)
+            Self::load(dir, config, storage, llm, registry)
         } else {
-            Ok(Self::create(config, Some(dir), llm, registry))
+            Ok(Self::create(config, storage, Some(dir), llm, registry))
         }
     }
 
@@ -323,25 +333,28 @@ impl Pie {
     pub fn load(
         dir: &Path,
         config: &Config,
+        storage: &crate::Storage,
         llm: LlmClient,
         registry: Registry,
     ) -> Result<Self, String> {
-        Self::load_inner(dir, config, llm, registry, false)
+        Self::load_inner(dir, config, storage, llm, registry, false)
     }
 
     /// 多会话服务端按日志恢复工作目录。CLI 和 SDK 仍使用调用者指定的目录。
     pub fn load_with_saved_cwd(
         dir: &Path,
         config: &Config,
+        storage: &crate::Storage,
         llm: LlmClient,
         registry: Registry,
     ) -> Result<Self, String> {
-        Self::load_inner(dir, config, llm, registry, true)
+        Self::load_inner(dir, config, storage, llm, registry, true)
     }
 
     fn load_inner(
         dir: &Path,
         config: &Config,
+        storage: &crate::Storage,
         llm: LlmClient,
         registry: Registry,
         restore_cwd: bool,
@@ -364,12 +377,12 @@ impl Pie {
         } else {
             config
         };
-        let mut agent = Self::create(config, Some(dir), llm, registry);
+        let mut agent = Self::create(config, storage, Some(dir), llm, registry);
         agent.resumed = true;
 
         agent
             .session
-            .restore(config, &agent.state, journal, cursor, proj)?;
+            .restore(config, storage, &agent.state, journal, cursor, proj)?;
         agent.bus.set_ctx(agent.ctx());
         agent.sync_system(SystemSync::Full);
         Ok(agent)
@@ -502,7 +515,7 @@ impl Pie {
             SystemSync::Full => {
                 if !self.session.context().prompt.is_verbatim() {
                     self.session.context_mut().prompt =
-                        crate::config::SystemPrompt::build(&self.config);
+                        crate::config::SystemPrompt::build(&self.config, &self.storage);
                     self.refresh_capabilities();
                 }
                 self.session.commit_system();
@@ -841,11 +854,10 @@ impl Pie {
             }
             file.purpose = file.effective_purpose(&self.config.files);
             file.path = self
-                .config
                 .storage
                 .store(
                     Some(&self.session.path),
-                    config::StoreType::Blob {
+                    crate::StoreType::Blob {
                         data: &data,
                         ext: file.suffix(),
                     },
@@ -865,12 +877,8 @@ impl Pie {
             return Err(LlmError::Protocol("非法附件名".into()));
         }
         file.path = self
-            .config
             .storage
-            .store(
-                Some(&self.session.path),
-                config::StoreType::Attachment(file),
-            )
+            .store(Some(&self.session.path), crate::StoreType::Attachment(file))
             .map_err(|e| LlmError::Protocol(format!("无法保存附件 {}: {e}", file.name)))?;
         Ok(())
     }
@@ -1074,6 +1082,7 @@ impl Pie {
     ) -> (context::CompactStats, Vec<context::CompactEvent>) {
         self.session.compact(
             &self.config,
+            &self.storage,
             mode.is_none() && self.follow_up.active(),
             mode,
         )
@@ -1305,7 +1314,7 @@ impl Pie {
 
     fn promote(&mut self) -> Result<(), String> {
         let from = self.session.path.clone();
-        let target = self.config.storage.sessions().join(path_name_hint(&from));
+        let target = self.storage.sessions().join(path_name_hint(&from));
         self.session.promote(target)?;
         crate::inbox::unroute(&from, &self.inbox, Some(&self.session.path));
         self.bus.set_ctx(self.ctx());
@@ -1347,6 +1356,7 @@ impl Pie {
             ui: self.llm.ui().clone(),
             pending_ops: self.pending_ops.clone(),
             config: std::sync::Arc::new(self.config.clone()),
+            storage: self.storage.clone(),
             state: self.state.clone(),
             cancel: Some(self.cancel.clone()),
             call: Default::default(),
@@ -1371,7 +1381,7 @@ impl Pie {
 
     pub fn clear(&mut self) -> std::io::Result<usize> {
         let before = self.session.context().messages().len();
-        if self.session.clear(&self.config)? {
+        if self.session.clear(&self.config, &self.storage)? {
             self.bus.emit(Topic::Cleared, || json!({"count":before}));
         }
         self.sync_system(SystemSync::Full);
@@ -1479,6 +1489,7 @@ impl Pie {
     fn with_durability(
         path: PathBuf,
         config: &Config,
+        storage: &crate::Storage,
         llm: LlmClient,
         registry: Registry,
         durable: bool,
@@ -1494,7 +1505,7 @@ impl Pie {
             bus: bus.weak(),
             ..Default::default()
         });
-        let mut system = crate::config::SystemPrompt::build(config);
+        let mut system = crate::config::SystemPrompt::build(config, storage);
         system.set(
             crate::prompt::CAPABILITIES,
             registry.capabilities(&config.effective_cwd(), &state),
@@ -1505,6 +1516,7 @@ impl Pie {
             totals: Default::default(),
             upstream: None,
             config: config.clone(),
+            storage: storage.clone(),
             llm,
             registry,
             state,
@@ -1546,7 +1558,7 @@ impl Pie {
             // 分层：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，**同名只看前者**。
             let mut files: Vec<std::path::PathBuf> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for dir in self.config.storage.extension_dirs() {
+            for dir in self.storage.extension_dirs() {
                 for a in crate::extensions::scan(&dir)
                     .into_iter()
                     .filter(|a| a.events)
@@ -1686,7 +1698,7 @@ impl Pie {
                     .filter(|p| p.file_name().is_some_and(|n| n == "children"))
                     .and_then(|p| p.parent())
             {
-                let sessions = &self.config.storage.sessions();
+                let sessions = &self.storage.sessions();
                 obj.insert(
                     "parent".to_string(),
                     serde_json::Value::String(crate::tools::task::logical_id(sessions, parent_dir)),

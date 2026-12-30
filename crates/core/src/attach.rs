@@ -39,14 +39,14 @@ pub enum Attach<'a> {
 pub(crate) fn resolve(
     attach: &Attach<'_>,
     config: &config::Config,
+    storage: &crate::Storage,
     llm: LlmClient,
     registry: Registry,
 ) -> Result<Pie, String> {
-    let storage = &config.storage;
     match attach {
-        Attach::New => Ok(new_session(config, llm, registry)),
-        Attach::Latest => match latest(config) {
-            Some(dir) => Pie::load(&dir, config, llm, registry),
+        Attach::New => Ok(Pie::create(config, storage, None, llm, registry)),
+        Attach::Latest => match latest(config, storage) {
+            Some(dir) => Pie::load(&dir, config, storage, llm, registry),
             None => {
                 let ws = config
                     .workspace
@@ -57,7 +57,7 @@ pub(crate) fn resolve(
                     "{} 里没有 {ws} 之内的历史会话：开一个新会话",
                     storage.sessions().display()
                 ));
-                Ok(new_session(config, llm, registry))
+                Ok(Pie::create(config, storage, None, llm, registry))
             }
         },
         Attach::Id(id) => {
@@ -77,25 +77,16 @@ pub(crate) fn resolve(
             // 都没有**就在作用域根新建**（`-s` 的语义：已存在则载入，否则新建）。
             let dir =
                 config::find_session_dir(storage, id).unwrap_or_else(|| storage.session_dir(id));
-            open_dir(&dir, config, llm, registry)
+            open_dir(&dir, config, storage, llm, registry)
         }
-        Attach::Dir(p) => open_dir(p, config, llm, registry),
+        Attach::Dir(p) => open_dir(p, config, storage, llm, registry),
     }
 }
 
-/// 新开一条落盘会话（`<作用域根>/sessions/chat-<本地戳>`）。
-fn new_session(config: &config::Config, llm: LlmClient, registry: Registry) -> Pie {
-    let dir = config
-        .storage
-        .sessions()
-        .join(format!("chat-{}", crate::session::timestamp()));
-    Pie::create(config, Some(&dir), llm, registry)
-}
-
 /// 同 workspace 下最近一条（先作用域根，再全局根；与 CLI 的 `-r` 同一套匹配）。
-fn latest(config: &config::Config) -> Option<PathBuf> {
+fn latest(config: &config::Config, storage: &crate::Storage) -> Option<PathBuf> {
     let ws = config.workspace.as_ref()?.display().to_string();
-    let mut roots = config.storage.lookup_roots().into_iter();
+    let mut roots = storage.lookup_roots().into_iter();
     let first = roots.next()?;
     if let Some(hit) = crate::cli::latest_session(&first.join("sessions"), None, Some(&ws)) {
         return Some(hit);
@@ -112,6 +103,7 @@ fn latest(config: &config::Config) -> Option<PathBuf> {
 fn open_dir(
     dir: &Path,
     config: &config::Config,
+    storage: &crate::Storage,
     llm: LlmClient,
     registry: Registry,
 ) -> Result<Pie, String> {
@@ -123,7 +115,7 @@ fn open_dir(
             dir.display()
         ));
     }
-    let agent = Pie::open_dir(dir, config, llm, registry)?;
+    let agent = Pie::open_dir(dir, config, storage, llm, registry)?;
     // 显式打开的子会话**不改 header**（session.jsonl 纯追加）：它仍是子会话（`-r` / `sessions` 不会把
     // 它当主会话），用户自己记得用 `-s <路径>` 回来。
     if agent.session.header.parent.is_some() {

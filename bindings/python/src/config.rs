@@ -17,11 +17,15 @@ use crate::config_error;
 #[pyclass(name = "Config", module = "pie")]
 pub struct PyConfig {
     pub inner: Config,
+    pub storage: pie::Storage,
 }
 
 impl PyConfig {
-    pub(crate) fn wrap(inner: Config) -> Self {
-        Self { inner }
+    pub(crate) fn resolve(config: Option<&Self>) -> PyResult<(Config, pie::Storage)> {
+        match config {
+            Some(c) => Ok((c.inner.clone(), c.storage.clone())),
+            None => Config::load(None, None).map_err(config_error),
+        }
     }
 }
 
@@ -30,7 +34,10 @@ impl PyConfig {
     /// 默认配置（不读文件；要读 `~/.pie/config.toml` 用 `Config.load()`）。
     #[new]
     fn new() -> Self {
-        Self::wrap(Config::default())
+        Self {
+            inner: Config::default(),
+            storage: pie::Storage::default(),
+        }
     }
 
     /// 从配置文件加载（`path=None` → `~/.pie/config.toml`；与 CLI 的 `-c` 同一套解析）。
@@ -39,11 +46,9 @@ impl PyConfig {
     #[staticmethod]
     #[pyo3(signature = (path=None))]
     fn load(path: Option<&str>) -> PyResult<Self> {
-        let config = Config::load(path.map(Path::new))
-            .map(Self::wrap)
-            .map_err(config_error)?;
-        config.inner.storage.ensure_global_memory();
-        Ok(config)
+        let (inner, storage) = Config::load(path.map(Path::new), None).map_err(config_error)?;
+        storage.ensure_global_memory();
+        Ok(Self { inner, storage })
     }
 
     // ------------------------------------------------------------ 常用字段
@@ -195,7 +200,7 @@ impl PyConfig {
     /// 写回配置文件（与 CLI 的 `Config::save` 同一套：`reserved_tokens=None` → `"auto"` 等）。
     fn save(&self) -> PyResult<String> {
         self.inner
-            .save()
+            .save(&self.storage)
             .map(|p| p.display().to_string())
             .map_err(config_error)
     }
@@ -287,6 +292,8 @@ impl PyConfig {
         let mut updated: pie::config::Config = serde_json::from_value(merged)
             .map_err(|e| crate::pie_error(format!("配置更新失败: {e}")))?;
         updated.config_file = config_file;
+        updated.workspace = self.inner.workspace.clone();
+        updated.cwd = self.inner.cwd.clone();
         updated.auto_compact_threshold = auto_compact_threshold;
         updated.system_prompt = system_prompt;
         updated.append_system_prompt = append_system_prompt;

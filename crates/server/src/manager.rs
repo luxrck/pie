@@ -44,13 +44,25 @@ impl Live {
         let lease = pie_core::Session::acquire_lease(&path)?;
         let llm = LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let mut s = if mode == "resume" {
-            Pie::load_with_saved_cwd(&path, &opts.config, llm, opts.registry.clone())?
+            Pie::load_with_saved_cwd(
+                &path,
+                &opts.config,
+                &opts.storage,
+                llm,
+                opts.registry.clone(),
+            )?
         } else {
             let mut config = opts.config.clone();
             if let Some((source, _)) = parent {
                 config.cwd = Some(source.effective_cwd());
             }
-            Pie::create(&config, Some(&path), llm, opts.registry.clone())
+            Pie::create(
+                &config,
+                &opts.storage,
+                Some(&path),
+                llm,
+                opts.registry.clone(),
+            )
         };
         if let Some((_, history)) = parent {
             s.inherit(history, None);
@@ -185,6 +197,7 @@ impl Live {
     pub fn create_task(
         &self,
         config: &pie_core::config::Config,
+        storage: &pie_core::Storage,
         p: &Value,
     ) -> Result<Value, String> {
         let (args, text, rejected) =
@@ -211,13 +224,7 @@ impl Live {
             config: None,
             parent: String::new(),
         };
-        let result = task::spawn(
-            &config.storage,
-            Some(config),
-            &self.tasks,
-            &self.children,
-            spec,
-        )?;
+        let result = task::spawn(storage, Some(config), &self.tasks, &self.children, spec)?;
         Ok(json!({"text":result,"unrecognized_option":rejected}))
     }
 
@@ -373,6 +380,7 @@ impl Live {
     pub fn deliver(
         &self,
         config: &pie_core::config::Config,
+        storage: &pie_core::Storage,
         p: &Value,
         target: &str,
         input: &str,
@@ -386,7 +394,7 @@ impl Live {
             return Err("已结束的下级任务需要由直属父 agent 重启".into());
         }
         let host = task::Host {
-            storage: &config.storage,
+            storage,
             config: Some(config),
         };
         let sent = task::send_to(

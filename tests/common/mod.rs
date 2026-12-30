@@ -27,6 +27,8 @@ const DROP_ENV: &[&str] = &[
     "PIE_TASK_PROMPT",
     "PIE_TASK_TOOLS",
     "PIE_TASK_MODE",
+    "PIE_TASK_ROOT",
+    "PIE_TASK_GLOBAL",
     "PIE_TASK_PARENT",
     "PIE_TASK_AGENT",
     // 真 key / 真端点：用例一律不调模型，走岔了也要「没 key」地失败

@@ -35,10 +35,26 @@ let answer = pie.run("概括项目结构").await?;
 pie.save()?;
 ```
 
-- `Pie::open(dir, attach)` 按工作区发现配置。显式配置用 `Pie::new(config)?.attach(dir, attach)?`。只调用 `Pie::new(config)?` 会得到一条暂存会话，首次 `save()` 时转为持久会话。
+- `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config()` 读取，候选列表用 `pie.models().await?` 和 `pie.reasoning_efforts()`。请求级选项优先于默认值。
 - `pie.session.context().clone()` 保留只读快照。用 `pie.session.history_arc()` 读完整转录，用 `pie.session.usage` 和 `pie.session.calls` 查询当前会话用量。
+
+### 指定数据目录
+
+`Config` 管理模型、工具和提示词等配置。`Storage` 管理数据根与文件读写。应用启动时可以用 `let (config, storage) = Config::load(None, None)?;` 按 CLI 规则发现两者。两个参数分别指定配置路径和工作区。
+
+```rust
+use pie::{Attach, Config, Pie, Storage};
+use std::path::Path;
+
+let storage = Storage::at("/tmp/pie-data");
+let config = Config::load_in(&storage)?;
+let pie = Pie::new(config, storage)?.attach(Path::new("."), Attach::New)?;
+assert_eq!(pie.ctx().storage, pie.storage);
+```
+
+`Storage::at_split(scope, global)` 分开指定项目根下的数据目录与全局数据目录。`Config::load_in` 依次读取全局配置和项目覆盖层。调用 `pie.config().save(&pie.storage)?` 写回配置。工具和扩展直接用 `ctx.storage`，切换工作目录不会搬动会话。
 
 **改写工具调用**
 

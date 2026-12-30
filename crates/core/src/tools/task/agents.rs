@@ -67,7 +67,7 @@ pub enum Lookup {
 }
 
 /// 按**类型**找定义：`<root>/agents/<类型>.md` → `<global>/agents/<类型>.md`（先到先得）。
-pub fn find(storage: &crate::config::Storage, kind: &str) -> Lookup {
+pub fn find(storage: &crate::Storage, kind: &str) -> Lookup {
     let mut problems = Vec::new();
     // 类型会拼成文件名，别让它跑出 agents/ 目录
     if kind.is_empty() || kind.contains(['/', '\\']) || kind.starts_with('.') {
@@ -93,7 +93,7 @@ pub fn find(storage: &crate::config::Storage, kind: &str) -> Lookup {
 }
 
 /// 两个目录下都有哪些类型（只给“类型写错”的报错用；顺带收集坏文件的问题）。
-fn available(storage: &crate::config::Storage) -> Vec<(String, String)> {
+fn available(storage: &crate::Storage) -> Vec<(String, String)> {
     let mut seen: Vec<(String, String)> = Vec::new();
     for dir in [storage.root.join("agents"), storage.global.join("agents")] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -277,11 +277,8 @@ mod tests {
         path
     }
 
-    fn storage_at(dir: &Path) -> crate::config::Storage {
-        let mut storage = crate::config::Storage::default();
-        storage.root = dir.join("scope");
-        storage.global = dir.join("global");
-        storage
+    fn storage_at(dir: &Path) -> crate::Storage {
+        crate::Storage::at_split(dir.join("scope"), dir.join("global"))
     }
 
     #[test]

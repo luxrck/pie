@@ -155,11 +155,10 @@ impl ToolBody {
             &ctx.call.name
         };
         let spill = ctx
-            .config
             .storage
             .store(
                 ctx.session_dir(),
-                crate::config::StoreType::Raw { prefix, body: full },
+                crate::StoreType::Raw { prefix, body: full },
             )
             .ok();
         // 截断了却没落盘 → 必须说出来（否则模型看到的是一段没有下文的输出，还以为跑完了）。

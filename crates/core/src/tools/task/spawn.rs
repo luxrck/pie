@@ -57,7 +57,7 @@ fn parent_dir(children: &Path) -> PathBuf {
 ///
 /// `config` 是**父会话的生效配置**（TUI 那条路拿不到就给 `None`，子进程自己按环境解析）。
 pub fn spawn(
-    storage: &crate::config::Storage,
+    storage: &crate::Storage,
     config: Option<&crate::config::Config>,
     tasks: &Arc<Tasks>,
     children: &Path,
@@ -124,7 +124,7 @@ pub fn spawn(
         .map(|d| d.config.clone())
         .unwrap_or_else(toml::Table::new);
     spec.config = child_config(config, &patch)?;
-    enqueue(spec, tasks, children)
+    enqueue(spec, storage, tasks, children)
 }
 
 /// 子进程的配置文本：**父的生效配置**打底，叠上 agent 定义里的 `frontmatter`。
@@ -247,7 +247,7 @@ pub(crate) fn launch(
     state: Arc<Mutex<State>>,
     ended: Arc<Mutex<Option<Instant>>>,
     tasks: &Arc<Tasks>,
-    children: &Path,
+    storage: &crate::Storage,
 ) -> Result<u32, String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("子会话目录建不出来 {}: {e}", dir.display()))?;
@@ -274,7 +274,9 @@ pub(crate) fn launch(
         cmd.arg("--resident");
     }
     // 让子进程自己把这几样写进它的账本（`session/state (runtime)`）—— 父不写子目录。
-    cmd.env("PIE_TASK_PROMPT", &spec.text)
+    cmd.env("PIE_TASK_ROOT", &storage.root)
+        .env("PIE_TASK_GLOBAL", &storage.global)
+        .env("PIE_TASK_PROMPT", &spec.text)
         // 重启要能还原**同一个角色**（`.pie/agents/<类型>.md` 带 tools + 配置覆盖），
         // 所以类型名也由子进程自己记进账本
         // 谁派的：逻辑全名（`chat-1/a1`）。层级 ID 靠它重建（磁盘是扁平的）
@@ -291,7 +293,7 @@ pub(crate) fn launch(
         cmd.arg("-w").arg(ws);
     }
     // 子进程配置：**继承父的生效配置**（+ agent 定义的覆盖），落成它自己的 `config.toml`，
-    // 用 `-c <文件>` 交给它（数据目录仍按环境解析，不受影响）。
+    // 用 `-c <文件>` 交给它（数据根通过 PIE_TASK_ROOT 和 PIE_TASK_GLOBAL 传递）。
     pass_secret_file(
         &mut cmd,
         &dir.join("config.toml"),
@@ -336,7 +338,6 @@ pub(crate) fn launch(
     let state_for_watch = Arc::clone(&state);
     let ended_for_watch = Arc::clone(&ended);
     let tasks_for_watch = Arc::clone(tasks);
-    let children_for_watch = children.to_path_buf();
     // 后台读输出 + 等退出：不读会把管道的 64 KiB 写满，子进程直接卡死。
     tokio::spawn(async move {
         #[cfg(windows)]
@@ -399,7 +400,7 @@ pub(crate) fn launch(
         let label = state_for_watch.lock_ok().label();
         tasks_for_watch.report(&watch_id, label);
         // 空出一个槽位 → 按队列顺序起下一条
-        pump(&tasks_for_watch, &children_for_watch);
+        pump(&tasks_for_watch);
     });
 
     Ok(pid)

@@ -556,20 +556,17 @@ impl Pie {
             temperature: Some(opts.temperature),
             ..Default::default()
         };
-        let messages = build_messages(rubric, evidence, opts.max_evidence_chars);
+        let messages = build_messages(&self.storage, rubric, evidence, opts.max_evidence_chars);
         let samples = opts.samples.max(1);
 
         let mut replies: Vec<Reply> = Vec::with_capacity(samples);
         let mut last_error = String::new();
-        let mut pending: Vec<Message> = messages;
 
         for _ in 0..samples {
-            match ask_once(self, &pending, &options).await {
+            match ask_once(self, &messages, &options).await {
                 Ok(reply) => replies.push(reply),
                 Err(e) => last_error = e.to_string(),
             }
-            // 多票之间不复用「修复后」的对话，各跑各的
-            pending = rebuild_messages(rubric, evidence, opts.max_evidence_chars);
         }
 
         if replies.is_empty() {
@@ -593,11 +590,12 @@ async fn ask_once(pie: &Pie, messages: &[Message], options: &LlmOptions) -> Resu
         .await
 }
 
-fn rebuild_messages(rubric: &Rubric, evidence: &Evidence, max_chars: usize) -> Vec<Message> {
-    build_messages(rubric, evidence, max_chars)
-}
-
-fn build_messages(rubric: &Rubric, evidence: &Evidence, max_chars: usize) -> Vec<Message> {
+fn build_messages(
+    storage: &crate::Storage,
+    rubric: &Rubric,
+    evidence: &Evidence,
+    max_chars: usize,
+) -> Vec<Message> {
     let user = format!(
         "{}\n\n## 评分项（逐条判定，全部都要给出结果）\n\n{}\n## 输出格式（只输出 JSON，不要解释）\n\
          {{\"criteria\":[{{\"id\":\"<评分项的 id>\",\"met\":true,\"quote\":\"<证据原文片段>\"}}]}}\n\n\
@@ -607,19 +605,18 @@ fn build_messages(rubric: &Rubric, evidence: &Evidence, max_chars: usize) -> Vec
         evidence.render(max_chars),
         rubric.render()
     );
-    vec![Message::system(system_prompt()), Message::user(user)]
+    vec![Message::system(system_prompt(storage)), Message::user(user)]
 }
 
 /// 判分用的 system prompt：优先读 `prompts/judge.md`（项目根 / 当前目录 / `$PIE_JUDGE_PROMPT`），
 /// 都没有就用内置这份。**故意不拼 `Config.system_prompt`**（不能让评审带上被测 agent 的人设）。
-fn system_prompt() -> String {
+fn system_prompt(storage: &crate::Storage) -> String {
     if let Ok(path) = std::env::var("PIE_JUDGE_PROMPT")
         && let Ok(text) = std::fs::read_to_string(&path)
         && !text.trim().is_empty()
     {
         return text;
     }
-    let storage = crate::config::Storage::from_env();
     // 判分器的提示跟“被测 agent 的 workspace”无关：它自己按 cwd 找（最近的 `.git` 标记）
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let cwd = cwd.canonicalize().unwrap_or(cwd);
@@ -976,7 +973,7 @@ type = "likert"
             answer: "好的".into(),
             ..Default::default()
         };
-        let msgs = build_messages(&r, &ev, 1000);
+        let msgs = build_messages(&crate::Storage::default(), &r, &ev, 1000);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "system");
         let user = msgs[1].content_text();

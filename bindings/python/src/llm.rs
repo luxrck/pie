@@ -149,7 +149,11 @@ fn prepare(
 ) -> PyResult<(LlmClient, Vec<pie::llm::Message>)> {
     let mut core_config = match config {
         Some(c) => c.inner.clone(),
-        None => pie::config::Config::load(None).map_err(crate::config_error)?,
+        None => {
+            pie::config::Config::load(None, None)
+                .map_err(crate::config_error)?
+                .0
+        }
     };
     if let Some(model) = model {
         core_config.model = model.to_string();

@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
 
 /// `cwd_guard` 是 `#[cfg(test)]` 的，所以 import 也只在这个构建里要。
 #[cfg(test)]
@@ -87,66 +86,10 @@ pub fn normalize_reasoning_effort(effort: &str) -> Option<&str> {
     }
 }
 
-// ---------------------------------------------------------------- 落盘名字（id）
-
-/// 内容 id：sha256 前 16 位十六进制——**内容寻址的唯一依据**（同内容 ⇒ 同名字 ⇒ 同一份）。
-///
-/// 这一处三个一队（[`Storage::store`] 的命名约定：`<前缀>-<hash>[.扩展名]`）：
-///   - [`hash_id`]：**内容 → hash**（起名用）；
-///   - [`name_of`]：**路径 → 文件名主干**（= id，如 `file-<hash>` / `chat-20261031-103045_123456`）；
-///   - [`hash_of`]：**路径 → hash 段**（主干里最后一段，metadata 只想要 hash 时用）。
-pub fn hash_id(data: &[u8]) -> String {
-    let mut hasher = content_hasher();
-    hasher.update(data);
-    finish_hash(hasher)
-}
-
-/// 流式哈希的句柄（[`content_hasher`] 产出，[`finish_hash`] 收）。
-pub type Hasher = Sha256;
-
-/// 流式版的 [`hash_id`] 第一半：边读边 `update`，最后交给 [`finish_hash`]。
-///
-/// 给「一次调用不能把文件整份读进内存」的地方用（`read` 扫大文件时要把整份字节喂进同一个
-/// hash，但只留窗口里的行）。
-pub fn content_hasher() -> Hasher {
-    Sha256::new()
-}
-
-/// 流式版的 [`hash_id`] 第二半：**截断规则只在这里一处**（`hash_id` 自己也走它）。
-pub fn finish_hash(hasher: Hasher) -> String {
-    hex::encode(hasher.finalize())[..16].to_string()
-}
-
-/// 从落盘路径取回**文件名主干**（= id，[`Storage::store`] 命名的正解）：
-/// `file-<hash>` / `<前缀>-<hash>` / `chat-<YYYYMMDD-HHMMSS>_<微秒>`（扩展名不算）。
-///
-/// ⚠ 别拿它当 [`hash_of`] 用：主干是整个 id（带 `file-` 那截前缀），`hash_of` 才只取 hash 段。
-/// 消费方：图片副本的 id（`session.rs`，与 `Session.files` 的键同形）、
-/// 会话列表的 id（`cli.rs`）。
-pub fn name_of(path: &Path) -> String {
-    path.file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// `files/` 副本允许的扩展名（白名单）；认不出的落 `.bin`。
-///
-/// 为什么需要白名单：扩展名会拼进文件名（那是用户数据），而它来自源文件名 / 模型的 `read` 路径 ——
-/// 不能让任意字符串（`../x`、超长、非 ASCII）落到 `files/` 下。
-///
-/// 「同内容同后缀」这条前提因此**放松**成「同一类源文件同后缀」：`a.md` 与 `b.txt` 内容相同会落两份
-/// （`file-<hash>.md` / `file-<hash>.txt`）—— 无害，它们本来就该按各自的格式打开。
-pub fn safe_ext(ext: &str) -> &'static str {
-    const KNOWN: [&str; 19] = [
-        ".png", ".jpg", ".gif", ".webp", ".bmp", ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls",
-        ".xlsx", ".epub", ".mobi", ".txt", ".md", ".csv", ".json", ".bin",
-    ];
-    KNOWN
-        .iter()
-        .find(|known| known.eq_ignore_ascii_case(ext))
-        .copied()
-        .unwrap_or(".bin")
-}
+// 旧路径保留给已有调用方。
+pub use crate::storage::{
+    Hasher, content_hasher, finish_hash, hash_id, hash_of, name_of, safe_ext,
+};
 
 /// 图片的规范扩展名（**由 mime 定**，不看源文件名）：生产者落副本 / 拼上传名时用它。
 ///
@@ -219,21 +162,6 @@ pub fn mime_of_ext(ext: &str) -> Option<&'static str> {
         ".json" => "application/json",
         _ => return None,
     })
-}
-
-/// 从落盘路径取回 hash 段（[`Storage::store`] 那套命名的**逆运算**：`<前缀>-<hash>[.扩展名]`）。
-///
-/// 落盘只给路径、不返回 id，要 hash 的地方（`raw_hash` 之类的元数据）就靠这个反推；
-/// 消费方：`session.rs` 的压缩流水（`compaction` 条目里的 `details`）与窗口块元数据。
-///
-/// ⚠ 别拿它处理**附件副本**：`file-<hash>.<ext>` 的 id 是整段主干（用 [`name_of`]），
-/// 这里只认压缩流水那种 `<前缀>-<hash>`。
-pub fn hash_of(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.rsplit('-').next())
-        .unwrap_or_default()
-        .to_string()
 }
 
 // ---------------------------------------------------------------- 时间（没日期库，自己换算）
@@ -921,9 +849,6 @@ pub struct Config {
     /// 运行时属性（不落盘）：CLI `--append-system-prompt`（可重复）。
     #[serde(skip)]
     pub append_system_prompt: Vec<String>,
-    /// 运行时属性（不落盘）：数据存储（默认 `PIE_HOME` / `./.pie` / `~/.pie`；测试可注入临时 root）。
-    #[serde(skip)]
-    pub storage: Storage,
     /// **项目根标记**：从 cwd 往上找最近一个含这些名字的目录当项目根（默认 `[".git"]`）。
     ///
     /// 配置里可改：`project_root_markers = [".git", "Cargo.toml"]`；空数组 = 不自动找。
@@ -979,7 +904,6 @@ impl Default for Config {
             auto_compact_threshold: None,
             system_prompt: None,
             append_system_prompt: Vec::new(),
-            storage: Storage::default(),
             project_root_markers: default_project_root_markers(),
             workspace: None,
             cwd: None,
@@ -1018,110 +942,61 @@ impl Config {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
-    /// 从配置文件加载。`explicit` 收**目录**或**文件**：
-    ///
-    ///   - **目录** → 读 `<dir>/config.toml`（**缺了就报错**），且**数据根 = `dir`**；
-    ///   - **文件** → 读它（**缺了就报错**），数据根仍按 `PIE_HOME` → `<cwd>/.pie` → `~/.pie`；
-    ///   - `None` → `PIE_CONFIG_FILE` → `<数据根>/config.toml` → 都没有就用默认值
-    ///     （CLI 的日常路径：装机即用；要“补齐默认件”走 `ensure_config_file`）。
-    ///
-    /// **显式给了路径就不静默退化**：路径敲错 / 目录里没 `config.toml` 一律
-    /// [`ConfigError::Missing`]——否则“打错字”会伪装成“跑得好好的”。
-    ///
-    /// ⚠ **数据根只在这里定一次**：之后 TUI 的 `/cd` 只切工作目录，不会再动它
-    /// （要换根就重启：`pie -c <dir>` 或 `PIE_HOME`）。
-    ///
-    /// **环境变量优先**：`OPENAI_API_KEY` / `OPENAI_BASE_URL` 设了就盖掉配置文件里的
-    /// `api_key` / `base_url`（脚本 / CI / 容器里换 key、换端点不用改文件）；环境变量没设
-    /// （缺变量 / 空串 / 全空白）才用文件里的。只改内存、不写回配置文件（`save()` 照旧落盘当前值）。
-    /// **按 workspace 读配置**：scope 根先钉在 `<ws>/.pie`，再走覆盖式加载（全局打底 → 作用域盖上）。
-    ///
-    /// 与 [`Config::load`] 的唯一区别：那个用**进程 cwd** 定 scope（`Storage::from_env`），
-    /// 这个用你给的 `ws`。`Pie::open(ws, ..)` 走这条 —— 否则会出现“会话落在 ws、配置来自 cwd”。
-    pub fn load_for(ws: &Path) -> Result<Self, ConfigError> {
-        let mut storage = Storage::from_env();
-        storage.resync_scope(Some(ws));
-        let mut config = if storage.explicit_config_file(None).is_some() {
-            let mut config = Self::load(None)?;
-            config.storage = storage;
-            config
-        } else {
-            Self::load_overlay(&storage)?
-        };
-        config.workspace = Some(ws.to_path_buf());
-        Ok(config)
+    /// 同时解析启动配置与数据目录。显式目录固定数据根，显式文件只替换配置。
+    /// 未指定工作区时，先按默认项目标记定位，再按生效配置中的标记校正一次。
+    pub fn load(
+        explicit: Option<&Path>,
+        workspace: Option<&Path>,
+    ) -> Result<(Self, Storage), ConfigError> {
+        let cwd = std::env::current_dir().ok();
+        Self::discover(explicit, |markers| {
+            workspace
+                .map(Path::to_owned)
+                .or_else(|| project_root_at(cwd.as_deref()?, markers))
+        })
     }
 
-    pub fn load(explicit: Option<&Path>) -> Result<Self, ConfigError> {
-        // ① 先定「读哪个文件」与「数据根」：显式路径分目录/文件两种，其余走环境解析
-        let (path, storage) = match explicit.filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => match std::fs::metadata(p) {
-                // 目录 → 配置在 `<dir>/config.toml`，数据根也钉在这个目录
-                Ok(meta) if meta.is_dir() => {
-                    let file = p.join("config.toml");
-                    if !file.is_file() {
-                        return Err(ConfigError::Missing(file));
+    /// CLI 在项目外使用全局根，SDK 则默认以传入的目录作为工作区。
+    pub(crate) fn discover(
+        explicit: Option<&Path>,
+        workspace: impl Fn(&[String]) -> Option<PathBuf>,
+    ) -> Result<(Self, Storage), ConfigError> {
+        let defaults = default_project_root_markers();
+        let initial = workspace(&defaults);
+        let (mut storage, file) = Storage::resolve(explicit, initial.as_deref());
+        let mut config = match &file {
+            Some(path) => {
+                match std::fs::metadata(path) {
+                    Ok(m) if m.is_file() => (),
+                    Ok(_) => {
+                        return Err(ConfigError::Io(
+                            path.clone(),
+                            "配置路径必须指向普通文件".into(),
+                        ));
                     }
-                    (file, Storage::at(p))
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ConfigError::Missing(path.clone()));
+                    }
+                    Err(e) => return Err(ConfigError::Io(path.clone(), e.to_string())),
                 }
-                // 文件 → 只换配置文件，数据根照旧由环境决定
-                Ok(meta) if meta.is_file() => (p.to_path_buf(), Storage::from_env()),
-                // 存在但不是普通文件/目录（管道、设备…）→ 不猜
-                Ok(_) => {
-                    return Err(ConfigError::Io(
-                        p.to_path_buf(),
-                        "既不是目录也不是普通文件".to_string(),
-                    ));
-                }
-                // 路径不存在 → “找不到配置”，不是 I/O 故障（文案要能直接指认是路径写错了）
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(ConfigError::Missing(p.to_path_buf()));
-                }
-                Err(e) => return Err(ConfigError::Io(p.to_path_buf(), e.to_string())),
-            },
-            // `PIE_CONFIG_FILE` 指了文件 → 只读那一份（与「显式给文件」同一条路）。
-            // 没指 → 走**覆盖式**两层（全局根 → 作用域根），这是 CLI 的常规口径。
-            None => {
-                let storage = Storage::from_env();
-                match storage.explicit_config_file(None) {
-                    Some(file) => match std::fs::metadata(&file) {
-                        Ok(meta) if meta.is_file() => (file, storage),
-                        Ok(_) => {
-                            return Err(ConfigError::Io(
-                                file,
-                                "PIE_CONFIG_FILE 必须指向普通文件".to_string(),
-                            ));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(ConfigError::Missing(file));
-                        }
-                        Err(e) => return Err(ConfigError::Io(file, e.to_string())),
-                    },
-                    None => return Self::load_overlay(&storage),
+                Self::read_layers(std::slice::from_ref(path), path)?
+            }
+            None => Self::load_in(&storage)?,
+        };
+        let resolved = if config.project_root_markers == defaults {
+            initial
+        } else {
+            let ws = workspace(&config.project_root_markers);
+            if ws != initial {
+                storage = Storage::resolve(explicit, ws.as_deref()).0;
+                if file.is_none() {
+                    config = Self::load_in(&storage)?;
                 }
             }
+            ws
         };
-        let mut config: Config = {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
-            let mut raw: toml::Table = toml::from_str(&text)
-                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
-            // 老键先搬家（`files_api` / `files_ttl_days` → `[files]`；`parallel_tools` /
-            // `[tools.<name>]` → `[tools]`），再反序列化：serde 会静默忽略未知顶层键，
-            // 不搬就等于把用户配的值丢掉。
-            migrate_legacy_files(&mut raw);
-            migrate_legacy_tools(&mut raw);
-            toml::Value::Table(raw)
-                .try_into()
-                .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?
-        };
-        // **环境变量优先**：`OPENAI_*` 一设就盖掉配置文件里的值（换 key / 换端点
-        // 不该非去改文件）；空串 / 全空白仍然算没设（见 `non_empty_var`）。
-        config.api_key = env_api_key().unwrap_or(config.api_key);
-        config.base_url = env_base_url().unwrap_or(config.base_url);
-        config.storage = storage;
-        config.config_file = Some(path);
-        Ok(config)
+        config.workspace = resolved;
+        Ok((config, storage))
     }
 
     /// 生效配置 → `toml::Table`（给子 agent **继承**用）。
@@ -1141,22 +1016,21 @@ impl Config {
         }
     }
 
-    /// **覆盖式加载**：`<全局根>/config.toml` 打底，`<作用域根>/config.toml` 盖在上面。
-    ///
-    /// 与 `-c` 的区别：`-c` 是**显式指定**，只读那一个文件（不合并）；这里是“没指定时”的默认行为。
-    fn load_overlay(storage: &Storage) -> Result<Self, ConfigError> {
+    /// 使用调用者指定的数据根，依次读取全局配置和项目覆盖层。
+    pub fn load_in(storage: &Storage) -> Result<Self, ConfigError> {
         let layers = storage.config_layers();
-        let mut config = Self::from_layers(&layers)?;
-        // **环境变量优先**：`OPENAI_*` 一设就盖掉文件里的值（换 key / 换端点不该非去改文件）
+        Self::read_layers(&layers, &storage.global.join("config.toml"))
+    }
+
+    fn read_layers(layers: &[PathBuf], fallback: &Path) -> Result<Self, ConfigError> {
+        let mut config = Self::from_layers(layers)?;
         config.api_key = env_api_key().unwrap_or(config.api_key);
         config.base_url = env_base_url().unwrap_or(config.base_url);
-        config.storage = storage.clone();
-        // 回写的落点 = **最后一层**（作用域根那份）；一层都没有就落到全局根（`pie setup` 会建它）
         config.config_file = Some(
             layers
                 .last()
                 .cloned()
-                .unwrap_or_else(|| storage.global.join("config.toml")),
+                .unwrap_or_else(|| fallback.to_owned()),
         );
         Ok(config)
     }
@@ -1175,9 +1049,13 @@ impl Config {
             migrate_legacy_tools(&mut raw);
             merge_tables(&mut merged, &raw);
         }
-        toml::Value::Table(merged)
-            .try_into()
-            .map_err(|e| ConfigError::Parse(PathBuf::from("config.toml（合并后）"), e.to_string()))
+        toml::Value::Table(merged).try_into().map_err(|e| {
+            let source = match paths {
+                [file] => file.clone(),
+                _ => PathBuf::from("config.toml（合并后）"),
+            };
+            ConfigError::Parse(source, e.to_string())
+        })
     }
 
     /// 可用输入预算：服务端按「输入 tokens + max_tokens ≤ 窗口」判超限。
@@ -1315,12 +1193,12 @@ impl Config {
     /// 运行时字段（`config_file`）不写进去。**排版**另说（键序 / 行内表 / 注释）——见
     /// `Self::render`，落盘的正文就是它。
     #[allow(dead_code)]
-    pub fn save(&self) -> Result<PathBuf, ConfigError> {
-        // 没指定路径就按「`-c` > `PIE_CONFIG_FILE` > `<root>/config.toml`」现算（与 load 同一条）。
+    pub fn save(&self, storage: &Storage) -> Result<PathBuf, ConfigError> {
+        // 加载时已固定显式路径。手工构造的配置只使用调用方指定的数据根。
         let path = self
             .config_file
             .clone()
-            .unwrap_or_else(|| self.storage.resolve_config_file(None));
+            .unwrap_or_else(|| storage.config_file());
         // 原子替换时保留用户指向共享配置的符号链接。
         let target = if path.is_symlink() {
             path.canonicalize()
@@ -1328,7 +1206,7 @@ impl Config {
         } else {
             path.clone()
         };
-        self.storage
+        storage
             .write_file(&target, self.render().as_bytes())
             .map_err(|e| ConfigError::Io(path.clone(), e.to_string()))?;
         Ok(path)
@@ -1822,14 +1700,14 @@ mod tests {
         let file = dir.join("override.toml");
         std::fs::write(&file, "model = 'override'").unwrap();
         set_env("PIE_CONFIG_FILE", &file);
-        let result = Config::load_for(&dir);
+        let result = Config::load(None, Some(&dir));
         std::fs::remove_file(&file).unwrap();
-        let missing = Config::load_for(&dir);
+        let missing = Config::load(None, Some(&dir));
         match old {
             Some(v) => set_env("PIE_CONFIG_FILE", v),
             None => unset_env("PIE_CONFIG_FILE"),
         }
-        let config = result.unwrap();
+        let (config, _) = result.unwrap();
         assert_eq!(config.model, "override");
         assert_eq!(config.workspace.as_ref(), Some(&dir));
         assert!(matches!(missing, Err(ConfigError::Missing(p)) if p == file));
@@ -1863,7 +1741,7 @@ mod tests {
             "低 → 高：全局在前"
         );
 
-        let config = Config::load_overlay(&storage).expect("该加载出来");
+        let config = Config::load_in(&storage).expect("该加载出来");
         assert_eq!(config.model, "from-global", "没被覆盖的键沿用全局");
         assert_eq!(config.max_retries, 9, "后一层赢");
         let compaction = config.compaction.expect("compaction 该有");
@@ -1880,7 +1758,7 @@ mod tests {
 
         // 只有全局那份时也能加载，且回写落点指向它
         std::fs::remove_file(scope.join("config.toml")).unwrap();
-        let only_global = Config::load_overlay(&storage).expect("该加载出来");
+        let only_global = Config::load_in(&storage).expect("该加载出来");
         assert_eq!(only_global.max_retries, 2);
         assert_eq!(
             only_global.config_file.as_deref(),
@@ -1890,7 +1768,7 @@ mod tests {
         // 一层都没有 → 全是默认值，落点是全局根（`pie setup` 会建它）
         std::fs::remove_file(global.join("config.toml")).unwrap();
         assert!(storage.config_layers().is_empty());
-        let none = Config::load_overlay(&storage).expect("该加载出来");
+        let none = Config::load_in(&storage).expect("该加载出来");
         assert_eq!(
             none.config_file.as_deref(),
             Some(global.join("config.toml").as_path())
@@ -1900,7 +1778,7 @@ mod tests {
 
     /// `[tools]` 的层叠合并：全局的 `defaults.bash` + 项目层面的 `defaults.read` 两者都在
     ///（`merge_tables` 递归合并表）；老写法 `[tools.<name>]` / `parallel_tools` 在**读文件**那条
-    /// 路上就被搬进新位置（`load_overlay` → `from_layers`）。
+    /// 路上就被搬进新位置（`load_in` → `from_layers`）。
     #[test]
     fn tools_defaults_merge_across_layers_and_legacy_keys_migrate_on_load() {
         let base = std::env::temp_dir().join(format!("pie-config-tools-{}", std::process::id()));
@@ -1920,7 +1798,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_overlay(&Storage::at_split(&scope, &global)).expect("该加载出来");
+        let config = Config::load_in(&Storage::at_split(&scope, &global)).expect("该加载出来");
         let defaults = config.tool_defaults();
         assert_eq!(
             defaults["bash"]["_max_lines"].as_integer(),
@@ -2436,11 +2314,7 @@ _max_lines = 200
     fn python_interpreter_prefers_explicit_then_base_env() {
         let dir = std::env::temp_dir().join(format!("pie-pyenv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let storage = Storage::at(&dir);
-        let mut config = Config {
-            storage: storage.clone(),
-            ..Config::default()
-        };
+        let mut config = Config::default();
 
         // 环境还没建 → None（各消费者退到自己的 `python3` / Windows `python`），
         // 也就没有什么 `_python` 默认值好注入
@@ -2491,9 +2365,9 @@ _max_lines = 200
             config_file: Some(path.clone()),
             ..Default::default()
         };
-        config.save().expect("save");
+        config.save(&Storage::at(&dir)).expect("save");
 
-        let back = Config::load(Some(&path)).expect("load");
+        let (back, _) = Config::load(Some(&path), None).expect("load");
         assert_eq!(back.model, "deepseek-v4-pro");
         assert_eq!(back.reserved_tokens, None, "\"auto\" 要读回 None");
         assert_eq!(back.context_window, Some(12_345));
@@ -2526,7 +2400,7 @@ _max_lines = 200
             config_file: Some(path.clone()),
             ..Default::default()
         };
-        config.save().expect("save");
+        config.save(&Storage::at(&dir)).expect("save");
 
         #[cfg(unix)]
         {
@@ -2539,11 +2413,11 @@ _max_lines = 200
             std::os::unix::fs::symlink(&path, &alias).unwrap();
             let mut via_link = config.clone();
             via_link.config_file = Some(alias.clone());
-            via_link.save().unwrap();
+            via_link.save(&Storage::at(&dir)).unwrap();
             assert!(alias.is_symlink());
         }
 
-        let back = Config::load(Some(&path)).expect("load");
+        let (back, _) = Config::load(Some(&path), None).expect("load");
         let tool = back
             .compaction
             .clone()
@@ -2560,10 +2434,11 @@ _max_lines = 200
         // 空数组是个**有意义的**值（= 不自动找项目根），不能被当成「没写」盖回默认
         let mut config = back;
         config.project_root_markers.clear();
-        config.save().expect("save");
+        config.save(&Storage::at(&dir)).expect("save");
         assert!(
-            Config::load(Some(&path))
+            Config::load(Some(&path), None)
                 .expect("load")
+                .0
                 .project_root_markers
                 .is_empty(),
             "`[]` 得活过落盘"
@@ -2622,7 +2497,7 @@ _max_lines = 200
         );
     }
 
-    /// `Config::load(Some(p))` 的两种形态：**目录**（数据根 = 那个目录）与**文件**
+    /// `Config::load(Some(p),None)` 的两种形态：**目录**（数据根 = 那个目录）与**文件**
     /// （数据根照环境算）；以及「显式给了却不存在」必须报错，不许静默退化成默认值。
     #[test]
     fn load_accepts_dir_or_file_and_never_silently_defaults() {
@@ -2635,9 +2510,9 @@ _max_lines = 200
 
         // ① 目录模式：`<dir>/config.toml` 有 → 数据根 = dir
         std::fs::write(proj.join("config.toml"), "model = \"from-dir\"\n").unwrap();
-        let config = Config::load(Some(&proj)).expect("目录模式");
+        let (config, storage) = Config::load(Some(&proj), None).expect("目录模式");
         assert_eq!(config.model, "from-dir");
-        assert_eq!(config.storage.root, proj, "数据根 = 那个目录");
+        assert_eq!(storage.root, proj, "数据根 = 那个目录");
         assert_eq!(
             config.config_file.as_deref(),
             Some(proj.join("config.toml").as_path())
@@ -2646,7 +2521,7 @@ _max_lines = 200
         // ② 目录下没 config.toml → Missing（不静默用默认值）
         let empty = root.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        match Config::load(Some(&empty)) {
+        match Config::load(Some(&empty), None) {
             Err(ConfigError::Missing(p)) => assert_eq!(p, empty.join("config.toml")),
             other => panic!("应当 Missing，实际：{other:?}"),
         }
@@ -2655,19 +2530,19 @@ _max_lines = 200
         let file = root.join("custom.toml");
         std::fs::write(&file, "model = \"from-file\"\n").unwrap();
         set_env("PIE_HOME", root.join("home"));
-        let config = Config::load(Some(&file)).expect("文件模式");
+        let (config, storage) = Config::load(Some(&file), None).expect("文件模式");
         assert_eq!(config.model, "from-file");
-        assert_eq!(config.storage.root, root.join("home"), "文件模式不动数据根");
+        assert_eq!(storage.root, root.join("home"), "文件模式不动数据根");
 
         // ④ 文件不存在 → Missing（“路径敲错”必须说出来）
-        match Config::load(Some(&root.join("nope.toml"))) {
+        match Config::load(Some(&root.join("nope.toml")), None) {
             Err(ConfigError::Missing(p)) => assert!(p.ends_with("nope.toml")),
             other => panic!("应当 Missing，实际：{other:?}"),
         }
 
         // ⑤ 路径连都不存在 → 也是 Missing（同一条“路径写错了”的路）
         assert!(matches!(
-            Config::load(Some(&root.join("ghost"))),
+            Config::load(Some(&root.join("ghost")), None),
             Err(ConfigError::Missing(_))
         ));
 
@@ -2699,7 +2574,7 @@ _max_lines = 200
         // 环境变量设了就**盖掉**配置文件里的值
         set_env("OPENAI_API_KEY", "sk-env");
         set_env("OPENAI_BASE_URL", "https://env.example/v1");
-        let config = Config::load(Some(&path)).expect("load");
+        let (config, _) = Config::load(Some(&path), None).expect("load");
         assert_eq!(config.api_key, "sk-env", "环境变量优先");
         assert_eq!(config.base_url, "https://env.example/v1", "环境变量优先");
         assert_eq!(config.config_file.as_deref(), Some(path.as_path()));
@@ -2712,14 +2587,14 @@ _max_lines = 200
         .unwrap();
         set_env("OPENAI_API_KEY", "   ");
         set_env("OPENAI_BASE_URL", "");
-        let config = Config::load(Some(&path)).expect("load");
+        let (config, _) = Config::load(Some(&path), None).expect("load");
         assert_eq!(config.api_key, "sk-file", "环境变量没设时用文件里的");
         assert_eq!(config.base_url, "https://file.example/");
 
         // 两处都没给 → 默认值
         let bare = dir.join("bare.toml");
         std::fs::write(&bare, "model = \"m\"\n").unwrap();
-        let config = Config::load(Some(&bare)).expect("load");
+        let (config, _) = Config::load(Some(&bare), None).expect("load");
         assert_eq!(config.api_key, "", "没 key 就是空串");
         assert_eq!(config.base_url, Config::default().base_url);
 

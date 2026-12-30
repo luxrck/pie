@@ -11,7 +11,8 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 | 字段 | 内容 |
 | --- | --- |
 | `session` | `SessionView` 快照，含 ID、会话目录、工作目录、回合数和标题 |
-| `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort`。工具通过 `ctx.config.storage` 使用存储配置。独立构造的上下文使用默认配置 |
+| `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort` |
+| `storage` | 与当前 Pie 相同的数据根和文件读写能力。独立工具可用 `Ctx::default().with_storage(storage)` 指定目录 |
 | `state` | 工具和扩展共享的 JSON 状态与进程内对象。待执行操作由 Pie 单独管理 |
 | `cancel` | 可选的取消信号 |
 | `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |

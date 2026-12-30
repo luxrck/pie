@@ -354,7 +354,8 @@ async fn run(args: Args) -> Result<(), String> {
     if args.foreground && !cfg!(any(windows, target_os = "macos")) {
         return Err("--foreground 目前仅支持 macOS 和 Windows".into());
     }
-    let mut config = Config::load(args.config.as_deref()).map_err(|e| e.to_string())?;
+    let (mut config, storage) =
+        Config::load(args.config.as_deref(), None).map_err(|e| e.to_string())?;
     if let Some(model) = args.model {
         config.model = model;
     }
@@ -415,11 +416,8 @@ async fn run(args: Args) -> Result<(), String> {
         if args.no_cursor { "False" } else { "True" }
     );
     let timings = args.timings;
-    let saved = (!args.no_save).then(|| {
-        config
-            .storage
-            .session_dir(&format!("dive-{}", pie_core::session::timestamp()))
-    });
+    let saved = (!args.no_save)
+        .then(|| storage.session_dir(&format!("dive-{}", pie_core::session::timestamp())));
     let mut trace = if let Some(dir) = &saved {
         let mut log =
             trace::Trace::create(dir).map_err(|e| format!("无法创建 Dive 记录目录。{e}"))?;
@@ -472,8 +470,8 @@ async fn run(args: Args) -> Result<(), String> {
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
     let mut agent = match saved.as_deref() {
-        Some(dir) => Pie::create(&config, Some(dir), llm, tools),
-        None => Pie::staging(&config, llm, tools),
+        Some(dir) => Pie::create(&config, &storage, Some(dir), llm, tools),
+        None => Pie::staging(&config, &storage, llm, tools),
     };
     if agent.session.is_durable() {
         agent.save()?;

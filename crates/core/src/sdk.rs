@@ -166,21 +166,29 @@ pub(crate) struct Defaults {
 
 impl Pie {
     /// 在内存中开始，首次保存才晋升为持久会话。
-    pub fn new(config: Config) -> Result<Self> {
+    pub fn new(config: Config, storage: crate::Storage) -> Result<Self> {
         let client = LlmClient::new(&config)?;
-        Ok(Self::staging(&config, client, configured_tools(&config)))
+        Ok(Self::staging(
+            &config,
+            &storage,
+            client,
+            configured_tools(&config),
+        ))
     }
+    /// 从目标目录发现项目，加载该项目的配置并使用相应的数据根。
     pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        let ws =
-            crate::config::project_root_at(dir, &crate::config::default_project_root_markers())
-                .unwrap_or_else(|| dir.to_owned());
-        let config = Config::load_for(&ws).map_err(|e| Error::Args(e.to_string()))?;
+        let dir = std::path::absolute(dir)?;
+        let (config, storage) = Config::discover(None, |markers| {
+            Some(crate::storage::project_root_at(&dir, markers).unwrap_or_else(|| dir.clone()))
+        })
+        .map_err(|e| Error::Args(e.to_string()))?;
         let client = LlmClient::new(&config)?;
         let tools = configured_tools(&config);
-        Self::resolve(config, dir, attach, client, tools)
+        Self::resolve(config, &storage, &dir, attach, client, tools)
     }
     fn resolve(
         mut config: Config,
+        storage: &crate::Storage,
         dir: &Path,
         attach: Attach<'_>,
         client: LlmClient,
@@ -192,18 +200,18 @@ impl Pie {
                 crate::config::project_root_at(&dir, &config.project_root_markers)
                     .unwrap_or_else(|| dir.clone()),
             );
-            config.storage.resync_scope(config.workspace.as_deref());
         }
         config.cwd = Some(dir);
-        crate::attach::resolve(&attach, &config, client, tools).map_err(Error::Args)
+        crate::attach::resolve(&attach, &config, storage, client, tools).map_err(Error::Args)
     }
-    /// 沿用显式配置和工具，已有会话不能被静默覆盖。
+    /// 沿用现有配置、数据根和工具，已有会话不能被静默覆盖。
     pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
         if self.session.is_durable() || self.session.turn_count != 0 {
             return Err(Error::Busy);
         }
         let mut pie = Self::resolve(
             self.config.clone(),
+            &self.storage,
             dir,
             attach,
             self.llm.clone(),
@@ -261,7 +269,12 @@ impl Pie {
     }
 
     pub fn ephemeral(&self) -> Self {
-        let mut child = Self::staging(&self.config, self.llm.clone(), self.registry.clone());
+        let mut child = Self::staging(
+            &self.config,
+            &self.storage,
+            self.llm.clone(),
+            self.registry.clone(),
+        );
         child.defaults = self.defaults;
         child.totals = self.totals.clone();
         child.upstream = Some(self.cancel_handle());
@@ -333,10 +346,19 @@ impl Pie {
             config.append_system_prompt.push(brief.text.clone());
         }
         let mut child = match &dir {
-            Some(path) => {
-                Self::create(&config, Some(path), self.llm.clone(), self.registry.clone())
-            }
-            None => Self::staging(&config, self.llm.clone(), self.registry.clone()),
+            Some(path) => Self::create(
+                &config,
+                &self.storage,
+                Some(path),
+                self.llm.clone(),
+                self.registry.clone(),
+            ),
+            None => Self::staging(
+                &config,
+                &self.storage,
+                self.llm.clone(),
+                self.registry.clone(),
+            ),
         };
         child.defaults = self.defaults;
         child.totals = self.totals.clone();
@@ -378,14 +400,8 @@ impl Pie {
         crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
         let me = self.session_dir().ok_or(Error::NoConv)?;
         let id = self.session_id().ok_or(Error::NoConv)?;
-        let got = crate::inbox::send(
-            &me,
-            to,
-            &id,
-            &messages,
-            Some(&self.config.storage.sessions()),
-        )
-        .map_err(|e| Error::Args(e.to_string()))?;
+        let got = crate::inbox::send(&me, to, &id, &messages, Some(&self.storage.sessions()))
+            .map_err(|e| Error::Args(e.to_string()))?;
         // 内存队列 → 收件箱 id；跨进程文件 → 没有 id 可返（`0` = 已投递）
         Ok(match got {
             crate::inbox::Delivered::Memory(id) => id,
@@ -1214,11 +1230,7 @@ mod tests {
 
     fn pie() -> Pie {
         let dir = std::env::temp_dir().join(format!("pie-sdk-{}", std::process::id()));
-        Pie::new(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .expect("建 Pie")
+        Pie::new(Config::default(), crate::Storage::at(&dir)).expect("建 Pie")
     }
 
     /// 旧名字的**薄糖**（新 API 是 `attach(ws, Attach::{New,Latest})`）：
@@ -1241,16 +1253,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-send-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let storage = crate::config::Storage::at(&dir);
+        let storage = crate::Storage::at(&dir);
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let p = Pie::new(Config {
-            storage: storage.clone(),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&ws)
-        .unwrap();
+        let p = Pie::new(Config::default(), storage.clone())
+            .unwrap()
+            .at(&ws)
+            .unwrap();
 
         let target = dir.join("target-sess");
         std::fs::create_dir_all(&target).unwrap();
@@ -1417,7 +1426,7 @@ mod tests {
         agent.max_steps(3);
         assert_eq!(agent.steps(), 0);
         assert!(!agent.session.path.exists());
-        let ws = pie.config.storage.sessions().join("run-1");
+        let ws = pie.storage.sessions().join("run-1");
         let agent = agent.attach(&ws, Attach::New).unwrap();
         let dir = agent.session_dir().expect("落过盘就有目录");
         let id = crate::config::name_of(&dir);
@@ -1425,7 +1434,7 @@ mod tests {
         assert_eq!(agent.session_id().as_deref(), Some(id.as_str()));
     }
 
-    /// **暂存会话**（`Pie::new(config)` / `fork` 在父无落点时的子会话）先不报落点；
+    /// **暂存会话**（`Pie::new(config, storage)` / `fork` 在父无落点时的子会话）先不报落点；
     /// `save()` 就是“提升”：目录搬到 `<sessions>/<id>/`，`session_dir()` 从此有值。
     #[test]
     fn a_staging_session_promotes_into_sessions_on_save() {
@@ -1454,10 +1463,7 @@ mod tests {
 
     // ---------------------------------------------------------------- `Pie::open(ws, Attach)`
 
-    /// 一个指向临时存储的配置（不联网：只建会话、不发请求）。
-    ///
-    /// ⚠ `open_with` 会 `resync_scope(ws)`，而 `scope_dir` 在 `PIE_HOME` 存在时直接返回全局根 ——
-    /// 所以这些用例一律先拿 `ENV_LOCK`（否则并行的环境类用例会把 scope 抢过去）。
+    /// 工作区发现受 `PIE_HOME` 影响，修改环境变量的用例必须串行。
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         crate::config::ENV_LOCK.lock_ok()
     }
@@ -1487,9 +1493,8 @@ mod tests {
         }
     }
 
-    fn open_cfg(dir: &std::path::Path) -> Config {
+    fn open_cfg() -> Config {
         Config {
-            storage: crate::config::Storage::at(dir),
             api_key: "test".to_string(),
             base_url: "http://127.0.0.1:9/".to_string(),
             max_retries: 0,
@@ -1507,10 +1512,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = dir.join("ws");
 
-        let p = Pie::new(open_cfg(&dir))
-            .expect("建 Pie")
-            .attach(&ws, Attach::New)
-            .expect("open");
+        let p = Pie::open(&ws, Attach::New).expect("open");
         let session_dir = p.session_dir().expect("立刻就有会话");
         assert!(
             session_dir.starts_with(ws.join(".pie").join("sessions")),
@@ -1533,7 +1535,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = dir.join("ws");
 
-        let mut p = Pie::new(open_cfg(&dir))
+        let mut p = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Id("c03"))
             .expect("新建");
@@ -1543,7 +1545,7 @@ mod tests {
         p.save().expect("save");
         drop(p);
 
-        let again = Pie::new(open_cfg(&dir))
+        let again = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Id("c03"))
             .expect("载入");
@@ -1554,7 +1556,7 @@ mod tests {
         );
 
         // 带路径分隔符的名字 → 明确拒绝（要路径用 Attach::Dir）
-        let e = Pie::new(open_cfg(&dir))
+        let e = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Id("a/b"))
             .expect_err("该拒")
@@ -1573,7 +1575,7 @@ mod tests {
         let ws = dir.join("ws");
         let target = dir.join("somewhere").join("conv");
 
-        let p = Pie::new(open_cfg(&dir))
+        let p = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Dir(&target))
             .expect("按路径开");
@@ -1582,7 +1584,7 @@ mod tests {
 
         let legacy = dir.join("old.jsonl");
         std::fs::write(&legacy, "{}\n").unwrap();
-        let e = Pie::new(open_cfg(&dir))
+        let e = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Dir(&legacy))
             .expect_err("旧格式该拒")
@@ -1600,7 +1602,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = dir.join("ws");
 
-        let mut p = Pie::new(open_cfg(&dir))
+        let mut p = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Latest)
             .expect("没历史 → 新开");
@@ -1620,7 +1622,7 @@ mod tests {
         }
         std::fs::write(&log, lines.join("\n") + "\n").unwrap();
 
-        let again = Pie::new(open_cfg(&dir))
+        let again = Pie::new(open_cfg(), crate::Storage::at(&dir))
             .expect("建 Pie")
             .attach(&ws, Attach::Latest)
             .expect("接上");
@@ -1646,7 +1648,7 @@ mod tests {
         std::fs::write(other.join("AGENTS.md"), "OTHER_RULE\n").unwrap();
         let (repo1, other) = (repo1.canonicalize().unwrap(), other.canonicalize().unwrap());
 
-        let mut p = Pie::new(open_cfg(&base))
+        let mut p = Pie::new(open_cfg(), crate::Storage::at(&base))
             .expect("建 Pie")
             .attach(&repo1, Attach::New)
             .expect("开一条");
@@ -1685,10 +1687,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let (repo, sub) = (repo.canonicalize().unwrap(), sub.canonicalize().unwrap());
 
-        let p = Pie::new(open_cfg(&base))
-            .expect("建 Pie")
-            .attach(&sub, Attach::New)
-            .expect("开一条");
+        let p = Pie::open(&sub, Attach::New).expect("开一条");
         assert_eq!(
             p.config().cwd.as_deref(),
             Some(sub.as_path()),
@@ -1706,6 +1705,69 @@ mod tests {
             "会话落 ws 的 scope 根"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_reloads_the_scope_selected_by_custom_markers() {
+        let _env = WsEnv::new();
+        let base = std::env::temp_dir().join(format!("pie-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".pie")).unwrap();
+        std::fs::create_dir_all(base.join(".pie")).unwrap();
+        std::fs::write(base.join("workspace.tag"), "").unwrap();
+        std::fs::write(
+            repo.join(".pie/config.toml"),
+            "project_root_markers = ['workspace.tag']",
+        )
+        .unwrap();
+        std::fs::write(base.join(".pie/config.toml"), "model = 'workspace-model'").unwrap();
+        let pie = Pie::open(&repo, Attach::New).unwrap();
+        let root = base.canonicalize().unwrap();
+        assert_eq!(pie.config.workspace.as_ref(), Some(&root));
+        assert_eq!(pie.storage.root, root.join(".pie"));
+        assert_eq!(pie.config.model, "workspace-model");
+        drop(pie);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn explicit_storage_survives_attach_cwd_and_derivation() {
+        let base = std::env::temp_dir().join(format!("pie-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        let storage = crate::Storage::at_split(base.join("data"), base.join("global"));
+        for dir in [
+            &storage.root,
+            &storage.global,
+            &ws.join(".git"),
+            &ws.join(".pie"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(storage.global.join("config.toml"), "max_retries = 6").unwrap();
+        std::fs::write(storage.root.join("config.toml"), "model = 'pinned'").unwrap();
+        std::fs::write(ws.join(".pie/config.toml"), "model = 'other'").unwrap();
+        let config = Config::load_in(&storage).unwrap();
+        assert_eq!(config.model, "pinned");
+        assert_eq!(config.max_retries, 6);
+        assert!(!config.to_table().unwrap().contains_key("storage"));
+        let mut pie = Pie::new(config, storage.clone())
+            .unwrap()
+            .attach(&ws, Attach::Id("test"))
+            .unwrap();
+        assert_eq!(pie.session_dir().unwrap(), storage.session_dir("test"));
+        pie.cwd(&base);
+        assert_eq!(pie.ctx().storage, storage);
+        assert_eq!(pie.ephemeral().storage, storage);
+        assert_eq!(
+            pie.config().save(&storage).unwrap(),
+            storage.root.join("config.toml")
+        );
+        assert!(!ws.join(".pie/sessions").exists());
+        drop(pie);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// 取消：① 在飞请求被立刻打断；② 取消后直接 `Cancelled`，不发请求。
@@ -1818,13 +1880,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let p = Pie::new(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&ws)
-        .unwrap();
+        let p = Pie::new(Config::default(), crate::Storage::at(&dir))
+            .unwrap()
+            .at(&ws)
+            .unwrap();
 
         let _sub = p
             .on("tool/requested", |event, _| {
@@ -1850,11 +1909,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-chat-share-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let base = Pie::new(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap();
+        let base = Pie::new(Config::default(), crate::Storage::at(&dir)).unwrap();
 
         let ws = dir.join("ws-shared");
         let mut a = base.ephemeral().at(&ws).expect("落盘会话");
@@ -2133,13 +2188,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-fork-key-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut pie = Pie::new(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&dir.join("ws"))
-        .expect("落点");
+        let mut pie = Pie::new(Config::default(), crate::Storage::at(&dir))
+            .unwrap()
+            .at(&dir.join("ws"))
+            .expect("落点");
 
         let mut seen = Vec::new();
         for _ in 0..5 {
@@ -2440,15 +2492,17 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("AGENTS.md"), "项目约定").unwrap();
         std::fs::write(ws.join("MEMORY.md"), "项目记忆").unwrap();
-        let storage = crate::config::Storage::at(dir.join("data"));
+        let storage = crate::Storage::at(dir.join("data"));
         storage.ensure_global_memory();
 
         let build = |on: bool| {
-            let mut pie = Pie::new(Config {
-                storage: storage.clone(),
-                api_key: "test".to_string(),
-                ..Config::default()
-            })
+            let mut pie = Pie::new(
+                Config {
+                    api_key: "test".to_string(),
+                    ..Config::default()
+                },
+                storage.clone(),
+            )
             .expect("建 Pie");
             pie.memory(on);
             let pie = pie.at(&ws).expect("会话");
@@ -2472,13 +2526,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pie-send-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let pie = Pie::new(Config {
-            storage: crate::config::Storage::at(&dir),
-            ..Config::default()
-        })
-        .unwrap()
-        .at(&dir.join("ws"))
-        .expect("会话");
+        let pie = Pie::new(Config::default(), crate::Storage::at(&dir))
+            .unwrap()
+            .at(&dir.join("ws"))
+            .expect("会话");
 
         // 未知目标
         let e = pie
@@ -2808,13 +2859,15 @@ mod tests {
 
     /// 指向假端点的 `Pie`（不重试，数据根在临时目录）。
     fn pie_at(base_url: &str, dir: &std::path::Path) -> Pie {
-        Pie::new(Config {
-            storage: crate::config::Storage::at(dir),
-            api_key: "test".to_string(),
-            base_url: base_url.to_string(),
-            max_retries: 0,
-            ..Config::default()
-        })
+        Pie::new(
+            Config {
+                api_key: "test".to_string(),
+                base_url: base_url.to_string(),
+                max_retries: 0,
+                ..Config::default()
+            },
+            crate::Storage::at(dir),
+        )
         .expect("建 Pie")
     }
 
