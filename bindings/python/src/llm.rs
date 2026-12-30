@@ -33,7 +33,12 @@ impl PyLlmClient {
     /// 列出端点可用模型 id。
     fn list_models(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let inner = &self.inner;
-        py.detach(|| crate::runtime().block_on(inner.list_models()))
+        py.detach(|| crate::runtime().block_on(inner.models()))
+            .map(|models| {
+                let mut ids: Vec<_> = models.into_iter().map(|m| m.id).collect();
+                ids.sort();
+                ids
+            })
             .map_err(|e| llm_error(py, e))
     }
 
@@ -97,7 +102,7 @@ impl PyLlmClient {
     fn fetch_balance(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let inner = &self.inner;
         let balance = py
-            .detach(|| crate::runtime().block_on(inner.fetch_balance()))
+            .detach(|| crate::runtime().block_on(inner.balance()))
             .map_err(|e| llm_error(py, e))?;
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("is_available", balance.is_available)?;

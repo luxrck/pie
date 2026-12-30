@@ -116,6 +116,7 @@ fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<t
             spill: None,
         },
         attachments: Vec::new(),
+        previews: Vec::new(),
         status: tools::Status::Success,
     })
 }

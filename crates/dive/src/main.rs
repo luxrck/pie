@@ -163,8 +163,8 @@ impl State {
         let user_has_image = image.is_some();
         if let Some(url) = image {
             user.content = Some(Content::Parts(vec![
-                json!({"type":"text","text":text}),
-                json!({"type":"image_url","image_url":{"url":url}}),
+                pie_core::llm::ContentPart::Text(text),
+                json!({"type":"image_url","image_url":{"url":url}}).into(),
             ]));
         }
         let screen = frame["scope"] == "screen";

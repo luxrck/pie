@@ -446,7 +446,7 @@ impl Connection {
                 self.closing.spawn(async move {
                     tokio::select! {
                         _ = out.stop.cancelled() => {},
-                        result = client.fetch_balance() => match result {
+                        result = client.balance() => match result {
                             Ok(balance) => out.ok(id,json!(balance)),
                             Err(e) => out.error(id,-32005,e.to_string()),
                         }
@@ -464,7 +464,7 @@ impl Connection {
                 self.closing.spawn(async move {
                     tokio::select! {
                         _ = out.stop.cancelled() => {},
-                        result = client.fetch_models() => match result {
+                        result = client.models() => match result {
                             Ok(infos) => {
                                 let mut ids: Vec<_> = infos.iter().map(|m| m.id.clone()).collect();
                                 ids.sort();

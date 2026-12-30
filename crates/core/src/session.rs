@@ -122,11 +122,29 @@ pub fn visible_message(m: &Message) -> Option<Value> {
         return None;
     }
     let text = match &m.content {
-        Some(Content::Parts(parts)) if !m.attachments.is_empty() => parts
-            .first()
-            .and_then(|p| p["text"].as_str())
-            .unwrap_or_default()
-            .to_string(),
+        Some(Content::Parts(parts)) if !m.attachments.is_empty() => {
+            // 仅过滤 App 产生的工作区说明和旧版内联文件正文，保留用户交错输入。
+            let mut text = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                let Some(t) = part.text() else { continue };
+                if t.is_empty()
+                    || (i > 0
+                        && m.attachments.iter().any(|item| {
+                            (item.mime == "workspace"
+                                && t == format!(
+                                    "工作区文件（需要时使用 read 读取）：{:?}",
+                                    item.name
+                                ))
+                                || (item.mime == "text/plain"
+                                    && t.starts_with(&format!("文件 {:?} 的内容：\n", item.name)))
+                        }))
+                {
+                    continue;
+                }
+                text.push(t);
+            }
+            text.join("\n")
+        }
         _ => m.content_text(),
     };
     let text = if m.role == "tool" {
@@ -474,7 +492,7 @@ impl Session {
         }
     }
 
-    /// 创建和重载 fork 都只继承用户与助手的文本。
+    /// 创建和重载 fork 继承用户消息（含附件）与助手文本，跳过工具调用。
     fn fork_messages(history: &[Message]) -> Vec<Message> {
         let mut seeded: Vec<Message> = Vec::new();
         for m in history {
@@ -482,6 +500,10 @@ impl Session {
                 continue;
             }
             if m.tool_calls.is_some() || m.tool_call_id.is_some() {
+                continue;
+            }
+            if m.role == "user" && matches!(&m.content, Some(Content::Parts(_))) {
+                seeded.push(m.clone());
                 continue;
             }
             let text = m.content_text();
@@ -524,6 +546,17 @@ impl Session {
 
         self.context_mut().rebase(fix);
         for e in &mut self.entries {
+            if let EntryData::User {
+                content: Some(Content::Parts(parts)),
+                ..
+            } = &mut e.data
+            {
+                for part in parts {
+                    if let crate::llm::ContentPart::Attachment(file) = part {
+                        file.path = fix(&file.path);
+                    }
+                }
+            }
             let (p, text) = match &mut e.data {
                 EntryData::TurnCompaction(c) | EntryData::SessionCompaction(c) => {
                     (&mut c.path, &mut c.text)
@@ -786,6 +819,13 @@ impl Session {
                         .into_iter()
                         .filter_map(|v| serde_json::from_value::<Message>(v).ok())
                         .collect();
+                    for raw in &mut raws {
+                        if let Some(content) = &mut raw.content
+                            && let Err(e) = content.resolve(dir)
+                        {
+                            crate::notice::warn(e);
+                        }
+                    }
                     // turn 块从真实提问的下一条开始，首条可以是合成的 user 消息。
                     if depth >= 2 || raws.is_empty() {
                         out.push(m.clone());

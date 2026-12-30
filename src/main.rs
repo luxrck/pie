@@ -1112,9 +1112,7 @@ async fn files_main(config: &config::Config, action: &FilesAction) -> i32 {
 
 /// `pie files upload <path>`：把本地文件传到 Files API，打印 `file_id`。
 ///
-/// **运维命令**：`file_id` 只能给人自己拼请求 / 排障用——它进不了会话（`read` 那条路是
-/// 工具产出 `Attachment`、由 `Files::settle_output` 在消息构造前上传）。
-/// 所以这里既不写会话记录（`files list` 看不到它），也不落本地副本。
+/// 显式上传仅操作远端，不写会话记录或本地副本。会话附件由 `LlmClient::complete` 按需上传。
 ///
 /// 三类文件的 `purpose` 不同：图片 / 纯文本 / 表格 / 电子书 → `user_data`（原样收下）；
 /// PDF / Word / PowerPoint → 要解析那两档（缺省听 `[files] purpose`）。
@@ -1194,7 +1192,8 @@ async fn files_upload(
     };
     let started = std::time::Instant::now();
     let uploaded = match client
-        .upload_file(data, &filename, &mime, purpose, ttl as i64)
+        .files
+        .upload_bytes(data, &filename, &mime, purpose, ttl as i64)
         .await
     {
         Ok(f) => f,
@@ -1252,7 +1251,7 @@ async fn files_remote_list(config: &config::Config) -> i32 {
             return 1;
         }
     };
-    let files = match client.list_files(None).await {
+    let files = match client.files.list(None).await {
         Ok(f) => f,
         Err(e) => {
             eprintln!("调用 Files API 失败: {e}");
@@ -1289,8 +1288,7 @@ async fn files_remote_list(config: &config::Config) -> i32 {
 /// 本地副本不归这里管：它长在会话目录里（`<会话>/files/`），要看就 `ls` 那个目录、要删就删那一条
 /// （或者删整个会话目录）。
 ///
-/// ⚠ 删云端会**改变历史效果**：`file_id` 失效 → 下一条请求 400 → `downgrade_file_blocks` 把历史里的
-/// 图就地降级成占位文本（回合继续，自愈，但模型从此看不到那张图）。
+/// 如果会话仍引用本地副本且允许上传，后续请求可能重新上传并产生文档解析费用。
 async fn files_rm(config: &config::Config, id: &str) -> i32 {
     // 云端：按文件名反查（我们上传的名字就是 `file-<hash>.<ext>`）
     let client = match files_client(config) {
@@ -1300,7 +1298,7 @@ async fn files_rm(config: &config::Config, id: &str) -> i32 {
             return 1;
         }
     };
-    let files = match client.list_files(None).await {
+    let files = match client.files.list(None).await {
         Ok(f) => f,
         Err(e) => {
             eprintln!("调用 Files API 失败: {e}");
@@ -1317,7 +1315,7 @@ async fn files_rm(config: &config::Config, id: &str) -> i32 {
         if stem != id {
             continue;
         }
-        match client.delete_file(&f.id).await {
+        match client.files.delete(&f.id).await {
             Ok(()) => {
                 deleted += 1;
                 println!("已删除云端上传件 {}（{}）", f.id, stem);
@@ -1468,8 +1466,10 @@ async fn list_models(config: &config::Config) -> i32 {
             return 1;
         }
     };
-    match client.list_models().await {
+    match client.models().await {
         Ok(models) => {
+            let mut models: Vec<_> = models.into_iter().map(|m| m.id).collect();
+            models.sort();
             for m in models {
                 println!("{m}");
             }

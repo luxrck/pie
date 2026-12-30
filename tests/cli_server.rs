@@ -575,6 +575,13 @@ fn attachment_chunks_are_scoped_and_roundtrip_in_real_user_history() {
     let files = user["attachments"].as_array().unwrap();
     assert_eq!(files.len(), 3);
     assert_eq!(files[2]["mime"], "workspace");
+    assert_eq!(files[2]["id"], "");
+    let dir = s.home.join("sessions").join(sid.as_str().unwrap());
+    let copy = dir.join("files").join(files[1]["id"].as_str().unwrap());
+    assert_eq!(std::fs::read(copy).unwrap(), b"abc");
+    let journal = std::fs::read_to_string(dir.join("session.jsonl")).unwrap();
+    assert!(journal.contains("files/file-"));
+    assert!(!journal.contains("base64") && !journal.contains("file_id"));
     assert_eq!(
         c.call(
             "attachment/preview",
@@ -799,6 +806,46 @@ fn resident_cancel_preserves_process_and_exit_releases_lease() {
     wait_for(&mut || {
         std::fs::File::open(dir.join(".running")).is_ok_and(|f| f.try_lock_shared().is_ok())
     });
+}
+
+#[test]
+fn subagent_image_preview_requires_the_matching_task_history() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let sandbox = Sandbox::new("rpc-agent-preview");
+    let image = include_bytes!("../crates/app/icons/icon.png");
+    std::fs::write(sandbox.work.join("sample.png"), image).unwrap();
+    let (url, _) = model(vec![
+        concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"inspect","type":"function","function":{"name":"read","arguments":"{\"path\":\"sample.png\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        ),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ]);
+    let mut c = Client::start(&sandbox, &url);
+    let id = c.call("session/new", json!({}))["session_id"].clone();
+    c.call(
+        "task/create",
+        json!({"session_id":id,"arguments":"name=review mode=once inspect"}),
+    );
+    c.until("task/completed");
+    let trace = c.call("task/history", json!({"session_id":id,"target":"review"}));
+    let tool = trace["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let file = &tool["attachments"][0]["id"];
+    assert!(file.is_string(), "{tool}");
+    let mut query = json!({"session_id":id,"attachment_id":file});
+    assert!(c.request("attachment/preview", query.clone())["error"].is_object());
+    query["target"] = json!("unrelated");
+    assert!(c.request("attachment/preview", query.clone())["error"].is_object());
+    query["target"] = trace["full"].clone();
+    assert_eq!(
+        c.call("attachment/preview", query)["data"],
+        STANDARD.encode(image)
+    );
 }
 
 #[test]

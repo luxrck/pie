@@ -3224,7 +3224,7 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let llm = session.lock().await.llm.clone();
-            let result = llm.fetch_balance().await;
+            let result = llm.balance().await;
             if report {
                 // 结果进**面板区**（与 `/info` `/status` 同一套）：不进消息流，输入一变就收。
                 // 样式：摘要 2（accent）/ 明细 0 / 失败 3（warn）

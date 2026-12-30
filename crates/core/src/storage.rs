@@ -83,9 +83,16 @@ pub enum StoreType<'a> {
     /// `ext` **由调用方给**（带点：`".png"` / `".pdf"`；不在 [`safe_ext`] 白名单里就落 `.bin`）：
     /// `store()` 只管把字节内容寻址地存一份 —— 文本与二进制在它眼里没有分叉，唯一的分叉就是扩展名。
     /// **只有它留扩展名**：那是用户数据（可能被双击 / 拖出去打开），扩展名是"格式"的唯一载体。
-    Blob { data: &'a [u8], ext: &'a str },
+    Blob {
+        data: &'a [u8],
+        ext: &'a str,
+    },
+    Attachment(&'a crate::llm::Attachment),
     /// 压缩落盘文本 → `context/`：`<prefix>-<hash>`（`prefix` = 工具名 / `turn` / `session`）。
-    Raw { prefix: &'a str, body: &'a str },
+    Raw {
+        prefix: &'a str,
+        body: &'a str,
+    },
     /// `/clear` 归档的窗口块 → `windows/`：`window-<hash>`。
     Window(&'a str),
 }
@@ -439,7 +446,21 @@ impl Storage {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string())
         }
         let (dir, name, body, mode): (PathBuf, String, &[u8], Option<u32>) = match what {
+            StoreType::Attachment(file) => {
+                return self.store(
+                    session,
+                    StoreType::Blob {
+                        data: &file.bytes()?,
+                        ext: file.suffix(),
+                    },
+                );
+            }
             StoreType::Blob { data, ext } => {
+                if let Some(dir) = session
+                    && self.session_files(dir).is_symlink()
+                {
+                    return Err(scope_err("会话附件目录不能是符号链接"));
+                }
                 // 附件副本跟会话走（会话删了副本跟着走）；没有会话语境才落全局池
                 let dir = match session {
                     Some(session) => self.session_files(session),

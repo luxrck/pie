@@ -27,7 +27,6 @@ pub use op::{Op, Receipt};
 /// **内部模块**（`pub(crate)`）：平台专场（OHOS 兜底）。
 pub(crate) mod arch;
 pub(crate) mod attach;
-mod attachments;
 /// **取消信号**（TUI 的 Esc）：绑定按 `pie::cancel::Cancel` 用、CLI 要 `CANCEL_TEXT` → 公开。
 pub mod cancel;
 pub mod cli;

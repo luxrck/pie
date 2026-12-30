@@ -109,7 +109,7 @@ pub enum Prompt {
 impl Prompt {
     /// `system` + `user` 两条。
     pub fn system_user(system: impl Into<String>, user: impl Into<String>) -> Self {
-        Self::Messages(vec![Message::system(system), Message::user(user)])
+        Self::Messages(vec![Message::system(system), Message::user(user.into())])
     }
 
     fn into_messages(self) -> Vec<Message> {
@@ -257,7 +257,7 @@ impl Pie {
         *totals = (*usage, totals.1.saturating_add(1));
     }
     pub async fn balance(&self) -> Result<crate::llm::Balance> {
-        self.llm.fetch_balance().await.map_err(Error::Llm)
+        self.llm.balance().await.map_err(Error::Llm)
     }
 
     pub fn ephemeral(&self) -> Self {

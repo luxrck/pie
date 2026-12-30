@@ -28,7 +28,7 @@ pie/
 │   ├── config.rs     # ~/.pie/config.toml + 数据存储（Storage：目录 + 落盘）+ **system prompt 的分节组装**
 │   │                 #   （`SystemPrompt`：preamble / project_context / memory / addendum / runtime）
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
-│   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
+│   ├── llm/          # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # State 管理可持久化的 JSON 和进程内的类型化对象
 │   ├── repl/         # PythonRepl、长活宿主 host.rs 与 IPython 驱动 driver.py
 │   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
@@ -45,7 +45,6 @@ pie/
 │   ├── context.rs    # 当前模型上下文、写时复制快照和三级压缩
 │   ├── turn.rs       # 回合循环、步骤、后续消息、取消与重试
 │   ├── session.rs    # V4 日志、恢复、会话租约与完整历史
-│   ├── attachments.rs # 用户输入和工具输出共用的附件副本、上传与缓存
 │   ├── entry.rs      # V4 session.jsonl，首行 session/header，后续记录用 id / parent_id 串联
 │   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存三级压缩结果
 │   │                 #   project 恢复模型上下文，history 还原未压缩历史。详见 docs/session-state.md
@@ -293,18 +292,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   - `sessions/` / `files/` / `envs/` 全跟作用域根；`pie setup` 只在**没有**本地
     `config.toml` / `memory.md` 时补**全局**那份（否则会在仓库里种一份默认配置，用“先找到先用”
     把 `~/.pie` 的真配置挡住）。
-- **附件投递在构造消息之前定**（2026-10-27 定形，2026-11-29 改投递位置）：`read` / shell 插件的
-  附件 → `Files::settle_output` 备齐、`Message::user_with_attachments` 成型。⚠ **不挂 tool 消息**：
-  tool 消息里的 `file` 块服务端只当图片，文档会被 400（实测文案见 `docs/sdk.md` §4）→ 图与文档
-  统一走紧随其后的一条 `synthetic` user 消息。三条路：`files.api` 上传（历史只存 `file_id`）→
-  否则 `image_fallback` 回退内联 base64（`INLINE_MAX_BYTES` = 8MB）→ 都不行就不送。
-  ⚠ **副本与投递是两件事**（`Files::store_copy`）：图 / 文档先落一份会话副本（`<会话>/files/`，
-  ephemeral 回落全局池），**跟传不传无关**；上面三条决定的是「模型能不能看到」。
-  ⚠ `Message::to_api` 的 **`user` / `tool` 两个分支都要原样透传 `Content::Parts`**（附件就挂在那儿）——
-  只取 `Text` 会把它吞成空串。传图决策**不看模型名**（`model_supports_files` 白名单已删，2026-11-29）。
-- **每个请求最多 20 个文档块**（服务端硬限制；21 个实测 400：`Too many documents: max 20 file parts
-  per request`，**重复引用同一 `file_id` 也计数**，图片不计数）→ 历史多出来的那些在本地降级成占位文本
-  （`Pie::enforce_document_budget`，`FileEntry.kind == Doc` 认哪些 id 是文档；认不出时按 400 兜底全算上）。
+- 用户附件和工具结果先通过 `Storage::store` 保存会话副本。`Pie::settle_output` 将工具预览留在各自的工具消息里，投递给模型的文件合并到批次后的合成 user 消息。
+- `llm/message.rs` 定义消息、内容块和附件。`llm/mod.rs` 构造请求并读取流。`llm/files.rs` 在上传前计算文档预算，负责缓存、按需内联和失效恢复。`llm/http.rs` 共享认证、连接池、超时和重试。具体传输策略见 [SDK](sdk.md#4-附件与-files-api)。
 - 事件由 `event.rs` 中的 `Topic` 统一命名。`Pie::on` 支持单个事件、`tool/*` 这样的域和 `*`。
   扩展按注册顺序同步处理 `(&mut Event, &Ctx)`，允许的改写和否决见[事件与操作](events.md)。
   随后总线把公开字段作为 `Fact` 交给 CLI、TUI、Server 和 Python 单轮消费者。慢消费者应自行转到队列。
@@ -313,12 +302,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 取消（`cancel.rs`）：`AtomicBool` + `Notify`（**`notify_waiters` 不补发** → 先查标志再 await）。取消点：`Turn::run` 每步开头、模型请求 `select!` race、shell 等待时 race + `killpg`。收尾保证 API 序列合法：未执行的 `tool_call` 补 `CANCEL_TEXT` 的 tool 消息 + 历史写一条 `CANCEL_TEXT` 的 assistant。TUI 侧取消只有 `Esc`（`/stop` 已移除）。
 - **失败也要留一条 assistant**：两处 `model_call` 出错的退出路径都先 `push_error_turn`（内容 `[请求失败] <错误>`，常量 `ERROR_TURN_PREFIX`）再 `return Err` —— 不补就留下「没人应答的提问」。调用方仍拿到 `Err`。
 
-### 模型层（llm.rs）
+### 模型层（llm/）
 
 - reqwest + **手写 SSE**，不含任何 SDK；`GET /user/balance` 查余额（金额是字符串）、`GET /models` 列模型。
-- **请求体只有一处出口** `request_body`（`complete` / `stream` 共用）：`model` + `messages`，可选 `tools` / `reasoning_effort` 或关闭思考的 `thinking:{type:disabled}` / `max_tokens` / `stream`+`stream_options`。**按次覆盖**走 `llm::RequestOptions`（enum、按协议分：现在只有 `ChatCompletions { reasoning_effort: Option<&str>, response_format: ResponseFormat }`，将来 Responses API = 加一个变体；`Default` 手写）—— 从 `LlmClient::complete`/`stream` 一路透到 `Pie::turn` 与绑定的 `turn`/`aturn`/`turn_future`/`run`/`arun`（CLI/TUI 不暴露、传 `RequestOptions::default()`）；`reasoning_effort` 的 `None` = 客户端自身的，空串/`none` = 关闭思考，`response_format` 的 `Text` 默认 = **不发**该字段。归一逻辑住 `config::normalize_reasoning_effort`（`Config` 那个方法也调它）。对照文档**没补**的：`temperature`/`top_p`/`stop`/`tool_choice`/`logprobs`/`user_id`（两个 `*_penalty` 已 deprecated、不发是对的）。
-- 重试收敛成**唯一驱动器** `LlmClient::with_retry(what, op, decide)` + 枚举 `Retry::{Backoff, Now, Give}`：`complete`/`list_models` 用 `default_retry`（额度 = `1 + max_retries`，只认 408/409/429/5xx 与传输层异常），`stream` 的两条特例写在它自己的 `decide` 里（**已吐过增量 → Give**；400 拒 `stream_options` → 改写开关 + `Now`，不占额度）。`Retry-After` 优先并夹在 `[1.0, 60.0]`。重试进度走 `ui::retry(key, Retry{attempt,total,delay}, …)`（带结构信息，不是拼好的字符串）：TUI 侧显示在**状态栏右下角**、**不进消息流**；其它进度（扩展的 `ui.progress`）仍走 `ui::progress` → 消息流里同 `key` 就地更新的一个块。
-- **超时按「等不到数据」算，不按总时长**（2026-10-17）：client 只设 `connect_timeout`；非流式 `send_json` 整体限时；流式 `send` 限响应头、`stream_once` 对每个 `stream.next()` 按**静默期**限时（`timeout_seconds`）。reqwest 的 client 级 `.timeout()` 覆盖整个 body（长回答必被砍），且 body 阶段错误被包成 `Kind::Decode` → 误报 `error decoding response body`。新增 `LlmError::Timeout { what, secs }`；`Transport` 的 Display 带 `source()` 链（`chain`，四层 / 300 字）。
+- `LlmClient::complete` 根据 `RequestOptions` 构造本次请求，`FileManager::prepare` 填入附件，然后按 `stream` 选用流式或普通响应处理。
+- `HttpClient::with_retry` 统一处理可重试的 HTTP 状态和传输错误，优先遵循 `Retry-After`。流式响应已经输出正文或工具调用增量时停止常规重试。服务端拒绝 `stream_options` 时可去掉该选项再请求。
+- 建连、等待响应头、读取各数据块分别使用 `timeout_seconds` 作为静默期上限。附件恢复仅在请求发生变化时额外重试一次，沿用重试事件和流式草稿撤回逻辑。
 - **上下文两笔账，别搞混**（2026-11-29 实测确认）：
 
   | 名字 | 含义 | 实测 |

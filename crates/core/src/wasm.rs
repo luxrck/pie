@@ -616,7 +616,7 @@ fn component(path: &Path) -> Result<Component, String> {
 /// 调一次 guest 的 `run`，把回执变成 [`ToolOutput`]。
 ///
 /// `state` 与 `attachments` 走**头区**（`state` / `attachments` 是宿主消费的键）：这样
-/// `Files::settle_output` / `meta["state"]` 那套一行都不用改，bin tool 与 wasm 工具同一条投递路。
+/// `Pie::settle_output` / `meta["state"]` 那套一行都不用改，bin tool 与 wasm 工具同一条投递路。
 async fn invoke(
     path: &Path,
     ctx: &Ctx,

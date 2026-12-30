@@ -253,69 +253,43 @@ let after = output.context;
 - 扩展状态用 `ctx.extension_state(owner)` 和 `ctx.set_extension_state(owner, data)` 读写。
   V4 会话仍用 `session/state` 下的 `data.tools` 和 `data.hooks` 分开保存工具与扩展状态。
 
-## 4. Files API：文档支持（2026-11-24 已落地）
+## 4. 附件与 Files API
 
+`Message::user` 接受纯文本或有序的 `Vec<ContentPart>`。内容可以交错，文件名可以重复。调用方需要编号时自行添加文字。
 
-背景：DeepSeek Files API 现在收非图片——`text_recognition` / `rich_layout_recognition` 解析 pdf/doc/ppt；
-`user_data` 收纯文本与 xlsx/xls/epub/mobi（服务端转 md）。下面形状已实施（当时 527 lib 测试全绿，现在 533）。
+```rust
+use pie_core::llm::{Attachment, ContentPart, Message};
 
-- **上传件前缀统一 `file-`**（原 `img-`）：本地副本与上传名一起改；`sync_files` **永久**同时认 `img-`
-  （服务端老件的名字改不了），本地老副本在打开会话时就地改名。
-- **不加 `StoreType::Text`**：一个 `Blob { data, ext }` 够 —— `store()` 只看字节，文本与二进制没有分叉，
-  唯一区别是扩展名。ext **由调用方给**（+白名单，其余 `.bin`），`image_ext(mime)` 退回图片生产者内部用；
-  「同内容同后缀」这条前提放松成「同一类源文件同后缀」。
-- **`Attachment::{Image, File, Canvas}`**（拆掉 `Model`）：`dim` 只归 `Image`；`File` 自带 `purpose`
-  （工具算：扩展名 + 注入的 `[files] purpose`）。`Attachment` 不序列化/不落盘/不进事件 → 拆变体零迁移；
-  **三种工具都能交图**：内置工具直接造 `Attachment`，`*.sh` 插件与 Python 工具走头区 `image`
-  （`Attachment::images_from_headers` 一处解析）。文档（PDF 等）目前只有内置 `read` 能交。
-- **`Delivered::File` → `Delivered::Uploaded`**（`Inline` 不动）：两者是一对（引用云端件 / 内联字节）；
-  改完后 "file" 不再同时指「本地文件」「云端件」「协议块类型」三层。
-- **缓存键 = `<本地副本主干>#<purpose>`**（`Session.files`）：同一份 pdf 换了 `[files] purpose`
-  **不能**复用旧 `file_id`（那份解析结果里没有图）；`sync_files` 从服务端回的 `purpose` 把那一截补回来
-  （缺字段的老件 / 图片当 `user_data`）。上传名本身**不带** purpose。
-- 三张表只有一份：`config::{doc_kind, mime_of_ext, is_image_ext}` —— `read` 与 `pie files upload` 共用；
-  表单字段顺序靠 `llm::upload_fields` 这个纯函数保证（`reqwest` 的 `Form` 不暴露 parts，测不了顺序）。
-- **`[files]` 聚合**（原顶层 `files_api` / `files_ttl_days` 迁进来）：`api` / `purpose` / `ttl_days` /
-  `image_ttl_days`（`Option`，缺省跟 `ttl_days`）/ `image_fallback`。**没有 `documents` 布尔** —— 关就用
-  `purpose = "off"`（两层枚举：配置层 `DocPurpose` 含 `Off`，协议层 `llm::Purpose` 不含，单向 `from_doc`
-  → "给服务端发 off" 构造不出来）。**`vision` 已移除**（2026-11-29）：图送不送只看
-  `files.api` / `image_fallback`（两者都 false = 完全不送图）。
-  ⚠ 这两个开关只管**投递**，不管副本：图 / 文档每次都会先落一份会话副本（`<会话>/files/`），
-  关掉它们只是「不让模型看到」，会话里的原件仍在（删会话才回收）。
-  老键靠 `migrate_legacy_files` 在**反序列化前改 raw TOML** 搬进去（serde 会静默忽略未知顶层键，
-  不搬就等于丢掉用户配的值），`save()` 一次就只剩新形状。
-  **`image_fallback` 默认 `false` 是行为变化**：以前"没 API 就内联 base64"，现在默认宁可不送图
-  （base64 会永久留在历史里每轮重发）。
-- **文档落本地副本**（与图统一：副本进**会话目录**的 `files/`，与图同一套 `store` / `sync` 逻辑；
-  `pie files` 那套只管云端）；**TTL 默认 30**，
-  `ttl_days = 0` 才是永久（文档重传要**重新按页计费**，所以能设 0 但不默认 0）。
-- 文档上传：**没有单独的超时**（2026-11-29 统一）：`timeout_seconds`（默认 3600s）就是静默期口径，
-  建连 / 发完 body 等响应头 / 逐块读 body 各自用它。`Timeout` / `504` **不重试**（只有
-  `408/429/503` 重试，见 `upload_retry`）。
-- **实测（2026-11-29，真端点）**：
-  - 文档放 **tool** 消息 → 400：`the following file_ids were uploaded for OCR and cannot be used as images`
-    （`user_data` 文本文件则是 `You have uploaded an unsupported image…`）→ **文档只能放 user 消息**；
-    已验证可行：tool 消息只放文本 + 紧随其后一条 user 消息带 `[{text},{file,file_id}]`；
-  - **每请求最多 20 个文档块**（`Too many documents: max 20 file parts per request, got 21`，
-    重复引用同一 `file_id` 也计数；**图片不计**：21 张图 tool / user 消息都 200）；
-  - `expires_after` 确实生效（`pie files upload` 回来 `expires_at` = 上传时间 + 30 天）；
-  - `GET /models` 现在还带 `input_modalities` / `context_window` / `max_output_tokens` /
-    `effort.supported_levels`；text-only 模型（`deepseek-v4-pro`）收到图**不报错**，只是 +5 token 占位。
-- `read` 嗅探顺序写死：图片魔数 → 文档（`%PDF-` 魔数 + 扩展名；zip 家族 docx/xlsx/pptx/epub **只认扩展名**，
-  不为它引 zip crate）→ UTF-8 文本 → 二进制兜底；文档与图片同档：**不注册 `ReadSnapshots`**（那是 `edit` 的前提）。
-- **只做现在读不了的**：pdf/doc/docx/ppt/pptx → `text_recognition`|`rich_layout_recognition`；
-  xlsx/xls/epub/mobi → `user_data`（服务端转 md）。**不做** txt/md/csv/json/代码（`read` 直读全文 + 行号分页
-  + 快照更值，走 Files API 纯亏）。
-- **20 文档/请求暂时不挡**：它是**每次请求**的限制，而请求体带全部历史 → 历史里第 21 个块起每轮 400；
-  轮次级/会话级压缩能把块折掉（工具级压缩跳过 `Content::Parts`）。用户拍板"暂时不做"，**连识别 400
-  文案的提示也没加**（没见过真实错误文案）。
-- 头区（文档）：`file` / `mime` / `size` / `purpose`；`Content::text()` 的 `[图片]` 改 `[附件]`；
-  `downgrade_file_blocks` 的占位文案改「附件已失效」、`ImageEntry` 改名 `FileEntry`（它现在也装文档）。
+let msg = Message::user(vec![
+    ContentPart::Text("原图".into()),
+    ContentPart::Attachment(Attachment::from("before.png")?),
+    ContentPart::Text("修改稿".into()),
+    ContentPart::Attachment(Attachment::from("after.png")?),
+    ContentPart::Text("比较两张图".into()),
+]);
+```
 
-**未实测（上线前留意）**：① tool 消息能否挂**文档** `file` 块 —— 文档只给了 user 消息的例子，现在按
-与图片同一条路（tool 消息的 content parts）实现，撞了一行就退到另推 user 消息；② 服务端的 400 文案
-（20 文档 / purpose 顺序）没见过原文，所以除 `is_stale_file_error` 外没加识别，也没做「数历史里的块」
-那道预检。
+`Pie::turn` 接收 `vec![msg]` 时会保存会话副本。直接调用 `LlmClient::complete` 时由调用方保证文件可读。`Message::to_api()` 只生成请求骨架，本地附件在 `complete` 内转换。外部 JSON 中的 `file`、`image_url` 和供应商扩展可以透传，`type: "attachment"` 不能授权读取本机路径。Python 的 `list_models()` 和 `fetch_balance()` 保留原签名，Python JSON 消息沿用上述限制。`messages` 和 `history` 保留会话相对引用，`api_messages` 仅返回带占位文本的请求骨架，读取属性不会触发上传。
+
+### 传输规则
+
+| 类型 | 开启 `files.api` | 关闭或上传失败 |
+| --- | --- | --- |
+| 图片 | `user_data` | `image_fallback = true` 且单张不超过 8 MiB 时内联 |
+| 文本、代码、CSV、Markdown、JSON | `user_data`，文件块前带原名 | UTF-8 内联，保留原名 |
+| PDF、Word、PowerPoint | 保存提交时的 `text_recognition` 或 `rich_layout_recognition` | 无法内联 |
+| Excel、EPUB、MOBI | `user_data` | 无法内联 |
+
+默认关闭自动上传，开启图片内联。文本单件最多 256 KiB，拒绝 NUL 和无效 UTF-8。工作区引用只传相对路径，`read` 仍直接读取项目文本。`files.purpose = "off"` 关闭文档投递，包括旧会话的自动重传。文档解析可能收费，解析请求超时或返回 504 时不自动重试。
+
+`ToolOutput.attachments` 参与模型投递，`previews` 仅供显示。插件可通过 `header.attachments` 声明图片或文档。每条工具结果保留自己的预览，整批结束后用一条合成的 user 消息投递，避免把文档放进 tool 消息。REPL 关闭 `send_images` 后只生成预览。
+
+### 客户端与恢复
+
+- Rust 通过 `client.models()` 取得模型元数据，`client.balance()` 查询余额。`client.files.upload(&file)`、`list(purpose)` 和 `delete(id)` 操作远端文件。`upload_bytes` 允许指定文件名、MIME、用途和有效期，供 `pie files upload` 使用。显式上传不会写入会话。
+- 上传缓存归客户端所有，克隆共享。同内容、同用途的并发上传合并。首次使用时尝试从 `GET /files` 恢复有效的 `file-` 和 `img-` 记录。删除成功后清除相应缓存。`ttl_days` 默认为 30，0 表示不设置过期时间，`image_ttl_days` 默认沿用它。
+- 请求最多带 20 个文档块，重复引用也计数。上传前优先省略最早的历史文档。当前用户明确提交的文件无法送达时返回错误，历史或工具附件不可用时保留缺失提示。
+- 遇到失效 ID 时仅恢复对应文件。错误未指明 ID 时先核对远端清单。请求内容改变后才额外重试一次。所有替换只作用于本次请求，[会话记录](session-state.md)保留原引用。
 
 ## 5. 删掉的与原因
 
@@ -380,8 +354,7 @@ let after = output.context;
 - **绝对不许 push**（2026-11-22 用户强调）：本仓 `origin` = github.com/luxrck/pie，本地提交/tag 都不外发；
   只有用户当次明确说「push」才推他指定的那一个引用。远端只能 `ls-remote` / `remote -v`。
 - **不许跑会真上传 / 真花钱的测试**（2026-11-24 用户强调：「可以写这种测试，但绝对不准跑」）：
-  Files API 上传（尤其文档，上传即按页计费）只能写不能执行 —— 测试一律离线（在 `read` 侧断言
-  `Attachment`，或 `files.api = false` 走不到上传），**没有任何用例碰网络**。
+  Files API 测试仅使用本机模拟端点或禁用上传，禁止连接真实服务上传或触发计费。
 
 ### 明确 hold / 不做
 
@@ -399,14 +372,13 @@ let after = output.context;
   一块一计时）；非流式 = `send_json` 用 `bytes_stream()` 逐块读 body、每块重置。**判据：只要还在进
   字节就不算超时**（分批推的 reasoning / 正文增量都算重置点）。**排队（spawn 等并发槽）、工具执行、重试退避、别的回合都不算**；
   计时器在请求**第一次被 poll**（= 真发出去）时才创建。重试是**每次尝试各自计时**（`max_retries=5`
-  最坏 ≈ 6 分钟）。**例外（未实施）**：文档上传服务端「解析完才回响应、中途零字节」→ 要 `max(它, 300)`
-  且 `Timeout`/`504` 不重试，见 §4「Files API：文档支持」。
+  最坏 ≈ 6 分钟）。文档解析同样使用静默期超时，超时和 504 不重试。
 - **SDK 默认 `stream = true`**。`Pie::chat` 走流式
   → `timeout_seconds` 按“等不到数据”计，每块重置；要回非流式 `p.stream(false)`（Python 已绑 `p.stream(False)`）。
   **`Pie::llm` 那条路（`llm/json/choose`、`brief()`、`judge()`）显式 `with_stream(Some(false))`**，不受影响。
 - **非流式救不了“服务端算完才发”**：真非流式后端中途没有字节，高思考/长输出照样撞满；这就是默认开流式
   的原因。撞了又被 `on_error="keep"` 静默丢掉 → “看起来没结果”。
-- **Files API（`upload_file` / `list_files` / `delete_file`）也走 `send`/`send_json`**（2026-11-22 补）：
+- **Files API（`client.files.upload` / `list` / `delete`）也走 `send`/`send_json`**（2026-11-22 补）：
   以前是裸 `send()`，连接死了永远挂着。全文件只剩 `send()` 里一处 `req.send()`。
 - `Pie.chat` 的报错一律是 `PieError`（`LlmError` 的类型与 `.status` 在绑定层被抹掉了）；
   只有 `LlmClient.complete` / `llm()` 那条路拿得到 `LlmError`。

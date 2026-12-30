@@ -334,8 +334,8 @@ impl PySession {
         self.tools(tools)
     }
 
-    /// **API 形状**的消息（去掉压缩元数据）——存档 / 喂给别的模型用；
-    /// `messages` 给的是原始 dict（含 `compaction` 那类压缩元数据）。
+    /// API 请求骨架，去掉压缩元数据，本地附件显示为占位文本。读取属性不会上传文件。
+    /// `messages` 和 `history` 提供包含本地附件引用的原始字典。
     #[getter]
     fn api_messages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let guard = self.lock()?;

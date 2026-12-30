@@ -2,7 +2,7 @@
 //!
 //! 原在 `src/tools/core.rs`（单文件）里，拆出来时**逻辑一行没改**，只搬位置 + 补 `use`。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -378,7 +378,7 @@ impl Tool for Read {
                 headers.push(("dim".into(), json!(format!("{w}x{h}"))));
             }
             // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）。
-            // 投不投是 `Files::settle_output` 的事（`[files] api` / `image_fallback`）——
+            // 投不投是 `LlmClient::complete` 的事（`[files] api` / `image_fallback`）——
             // 这里只说实话：看不到内容，说明那次没能投递。
             return Ok(ToolOutput {
                 headers,
@@ -386,12 +386,8 @@ impl Tool for Read {
                     content: IMAGE_NOTE.to_string(),
                     spill: None,
                 },
-                attachments: vec![Attachment::Image {
-                    path: PathBuf::from(&path),
-                    mime: mime.to_string(),
-                    size,
-                    dim,
-                }],
+                attachments: vec![Attachment::new(&p, mime, size, None)],
+                previews: Vec::new(),
                 status: Status::Success,
             });
         }
@@ -405,15 +401,14 @@ impl Tool for Read {
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
             .unwrap_or_default();
-        let doc = match crate::config::doc_kind(&ext) {
-            Some(kind) => Some(kind),
-            // 扩展名被改过的 pdf：魔数还认得
-            None if head.starts_with(b"%PDF-") => Some(crate::config::DocKind::Parsed),
-            None => None,
+        let ext = if head.starts_with(b"%PDF-") {
+            ".pdf"
+        } else {
+            &ext
         };
-        if let Some(kind) = doc {
+        if let Some(kind) = crate::config::doc_kind(ext) {
             let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-            let mime = crate::config::mime_of_ext(&ext).unwrap_or("application/octet-stream");
+            let mime = crate::config::mime_of_ext(ext).unwrap_or("application/octet-stream");
             let mut headers = Header::new();
             headers.push(("file".into(), json!(path)));
             headers.push(("mime".into(), json!(mime)));
@@ -451,7 +446,8 @@ impl Tool for Read {
                             .to_string(),
                         spill: None,
                     },
-                    attachments: vec![Attachment::document_card(&p, mime, size)],
+                    attachments: Vec::new(),
+                    previews: vec![crate::llm::InputAttachment::document_card(&p, mime, size)],
                     status: Status::Success,
                 });
             };
@@ -463,12 +459,8 @@ impl Tool for Read {
                         .to_string(),
                     spill: None,
                 },
-                attachments: vec![Attachment::File {
-                    path: PathBuf::from(&path),
-                    mime: mime.to_string(),
-                    size,
-                    purpose,
-                }],
+                attachments: vec![Attachment::new(&p, mime, size, Some(purpose))],
+                previews: Vec::new(),
                 status: Status::Success,
             });
         }
@@ -509,6 +501,7 @@ impl Tool for Read {
                         spill: None,
                     },
                     attachments: Vec::new(),
+                    previews: Vec::new(),
                     status: Status::Success,
                 });
             }
@@ -562,6 +555,7 @@ impl Tool for Read {
                 spill: None,
             },
             attachments: Vec::new(),
+            previews: Vec::new(),
             status: Status::Success,
         })
     }

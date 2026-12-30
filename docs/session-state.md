@@ -35,6 +35,10 @@
 
 `message/user`、`message/assistant`、`message/tool`、`message/system` 直接携带对应角色的字段。工具结果用 `call_id` 关联助手消息的 `tool_calls[].id`，可带 `status`、附件和输出全文路径 `spill`。首条系统提示词会按配置重建，中途插入的系统消息保留原位置。
 
+新附件在 `content` 数组中按原顺序记录为 `type: "attachment"`，带 `path`、`name`、`mime`、`size` 和 `purpose`。路径采用 `files/file-<hash>.<ext>`，相对于会话目录。运行时按会话目录恢复路径，读取时检查大小和哈希。新附件的远端 ID 和内联 Base64 仅在请求中生成。旧版 `file`、`image_url`、内联文本和仅有元数据的预览仍可回放，缺少副本的失效文件无法重传。
+
+含本地附件的派生会话会复制继承消息及其文件，父会话删除后仍可读取。无附件的会话仍可通过 `header.fork` 引用父日志前缀。
+
 - 本地生成的助手终止消息带可选的 `status` 字段，取值为 `cancelled` 或 `failed`。该字段不发送给模型。回放旧日志时，仅对未记录模型和状态的助手消息按错误前缀识别失败。
 - 每条非合成的用户输入单独计数。已接受的追问保留 `input_id` 和 `follow_up`。`steer` 可以在一次执行内产生新的用户输入，`queue` 等待下一次执行。待发送队列只在内存中保存。
 - `inject` 写入 `message/context`。来源、正文和显示开关分别为 `source`、`text`、`display`。模型收到合成的用户消息。SDK 通过 `source.session = context:<来源>` 识别，`display=false` 时界面隐藏。注入不计轮数，也不生成标题。

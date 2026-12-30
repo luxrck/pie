@@ -650,7 +650,7 @@ impl DocPurpose {
     }
 }
 
-/// `[files]` 段：Files API（图片 + 文档上传）的全部配置。
+/// `[files]` 段：Files API（图片、文本和文档上传）的全部配置。
 ///
 /// 2026-11-24 由顶层 `files_api` / `files_ttl_days` 聚合而来：老键在 [`Config::load`]
 /// 里搬家（`migrate_legacy_files`），`save()` 一次就只剩新形状。
@@ -673,7 +673,7 @@ pub struct FilesConfig {
     /// 没有 Files API / 上传失败时，图是否回退内联 base64（`INLINE_MAX_BYTES` 上限）。
     ///
     /// **默认开**（`true`）：配得上「`api = false`」那个默认 —— 关了上传还能让模型看见图。
-    /// 代价是 base64 永久留在历史里、每轮重发（要省 token 就改成 `api = true`）。
+    /// Base64 只在发送请求时生成，会话历史仍指向本地副本。
     pub image_fallback: bool,
 }
 
@@ -891,7 +891,7 @@ pub struct Config {
     /// `[python]`：解释器（现在只有 `exec` 用它）。
     pub python: PythonConfig,
     pub tui: TuiConfig,
-    /// `[files]`：Files API（图片 + 文档上传）的全部配置。
+    /// `[files]`：Files API（图片、文本和文档上传）的全部配置。
     pub files: FilesConfig,
     /// 是否把**记忆**拼进 system prompt（默认 `false`）。
     ///

@@ -173,7 +173,7 @@ finally:
         assert_eq!(out.status, Status::Success, "{out:?}");
         assert!(out.body.content.contains("Pie fixture"), "{out:?}");
         assert!(
-            matches!(out.attachments.as_slice(), [Attachment::Image{path,..}] if image::image_dimensions(path).is_ok()),
+            matches!(out.attachments.as_slice(), [Attachment{path,..}] if image::image_dimensions(path).is_ok()),
             "{out:?}"
         );
         let out = reg

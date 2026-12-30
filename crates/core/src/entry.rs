@@ -468,7 +468,18 @@ pub(crate) fn read_snapshot(path: &Path) -> Result<((Header, Vec<Entry>), Cursor
             .and_then(|_| file.read_to_end(&mut bytes))
             .map_err(|e| format!("读 {}: {e}", path.display()))?;
     }
-    let (journal, valid) = parse_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (mut journal, valid) =
+        parse_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    for entry in &mut journal.1 {
+        if let EntryData::User {
+            content: Some(content),
+            ..
+        } = &mut entry.data
+        {
+            content.resolve(dir)?;
+        }
+    }
     Ok((
         journal,
         Cursor {

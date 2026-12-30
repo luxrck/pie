@@ -11,513 +11,29 @@
 //!   - 一个 `reqwest::Client` 就是一个连接池，不需要额外缓存 client。
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 use crate::config::Config;
-use crate::tools::Status;
 
-// ---------------------------------------------------------------- 消息（线上格式）
-
-/// 消息正文：纯文本，或多模态 parts（图片等）。
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum Content {
-    Text(String),
-    Parts(Vec<Value>),
-}
-
-/// 要挂进 tool 消息的附件（`Files::settle_output` 的产出）。
-///
-/// 它是「工具产出了什么」（[`crate::tools::Attachment`]）与「这次请求实际怎么送」之间的那一层，
-/// 两个变体正好是一对：**引用云端的件** vs **内联本地字节**。
-///   - [`Delivered::Uploaded`]：Files API 上传件的 `file_id`（历史里只存 id，图/文档只传一次）；
-///   - [`Delivered::Inline`]：内联 base64（`image_url` data URI）——没有 Files API / 上传失败时的退路，
-///     字节会留在历史里、每轮请求重发。
-///
-/// 名字用 `Uploaded` 而不是 `File`：加上文档支持后，"file" 同时指「本地文件」（`Attachment::File`）、
-/// 「云端件」（这个）与「协议块类型 `{"type":"file"}`」三层 —— 读代码必错。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Delivered {
-    Uploaded { file_id: String },
-    Inline { mime: String, data: Vec<u8> },
-}
-
-impl Content {
-    /// 从 API / 会话 JSON 里的 content 形状还原：`"text"` → [`Content::Text`]、
-    /// `[...]` → [`Content::Parts`]，其余（数字 / 对象 / null）→ `None`。
-    ///
-    /// 与 serde 的 `untagged` 解析等价，但手写更直白也更快（不建 Deserialize 状态机），
-    /// 调用点也不用引 `serde_json`。
-    pub fn from_value(v: Value) -> Option<Self> {
-        match v {
-            Value::String(s) => Some(Content::Text(s)),
-            Value::Array(parts) => Some(Content::Parts(parts)),
-            _ => None,
-        }
-    }
-
-    /// 归一为可读文本：纯文本原样；多模态 parts 拼 text 片段、附件用占位符
-    /// （data URI 不进人读文本）。摘要 / 标题 / TUI 展示都走这里。
-    ///
-    /// `file` 块一律写作 `[附件]`：协议上图片与文档共用 `{"type":"file"}`，part 里没有区分标记。
-    pub fn text(&self) -> String {
-        match self {
-            Content::Text(t) => t.clone(),
-            Content::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p.get("type").and_then(Value::as_str) {
-                    Some("text") => p.get("text").and_then(Value::as_str).map(str::to_string),
-                    Some("image_url") | Some("file") => Some("[附件]".to_string()),
-                    _ => None,
-                })
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-pub struct FunctionCall {
-    pub name: String,
-    /// JSON 字符串，由 agent 循环负责解析。
-    pub arguments: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-pub struct ToolCall {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub function: FunctionCall,
-}
-
-/// 这条消息是怎么被压缩的：变体即级别（tool=1 / turn=2 / session=3），原文路径就在里面。
-///
-/// 与 [`crate::context::CompactEvent`] 同构（那边也是变体 + `level()` 导出数字）；
-/// 所以没有「级别 + 路径」两个要手工保持同步的字段——**非法状态构造不出来**：
-/// 工具级（「输出已落盘」的定义）一定有 `path`，只有轮次级会出现「已压过但没落盘」。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Compaction {
-    /// 工具级：这条 tool 消息的输出已落盘。
-    Tool { path: String },
-    /// 轮次级：整轮原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
-    Turn {
-        path: Option<String>,
-        /// 压之前的水位（`prompt_tokens`，`None` = 不知道）。对齐 pi 的 `tokensBefore`：
-        /// 记下来才回答得了「这次压掉了多少 token」（审计子命令已退场，值仍在会话文件里）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-        /// 这条摘要**折叠了原先多少条消息**（`None` = 旧会话没记）。
-        ///
-        /// 有了它，「回滚 / 换摘要提示词重压」才核对得起来：落盘件里的原文条数必须与它相等；
-        /// 也才回答得了「这条摘要代表多少历史」。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-    },
-    /// 会话级：整窗口已归档。
-    Session {
-        path: String,
-        /// 同 [`Compaction::Turn`] 的 `tokens_before`。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_before: Option<usize>,
-        /// 同 `Compaction::Turn` 的 `folded`（窗口块里归档了几条）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folded: Option<usize>,
-    },
-}
-
-impl Compaction {
-    pub fn tool(path: &Path) -> Self {
-        Self::Tool {
-            path: path.display().to_string(),
-        }
-    }
-
-    /// 轮次级：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
-    pub fn turn(path: Option<&Path>, folded: Option<usize>) -> Self {
-        Self::turn_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn turn_at(
-        path: Option<&Path>,
-        folded: Option<usize>,
-        tokens_before: Option<usize>,
-    ) -> Self {
-        Self::Turn {
-            path: path.map(|p| p.display().to_string()),
-            tokens_before,
-            folded,
-        }
-    }
-
-    /// 会话级：`folded` 见 [`Compaction::turn`]。
-    pub fn session(path: &Path, folded: Option<usize>) -> Self {
-        Self::session_at(path, folded, None)
-    }
-
-    /// 同上，带"压之前的水位"。
-    pub fn session_at(path: &Path, folded: Option<usize>, tokens_before: Option<usize>) -> Self {
-        Self::Session {
-            path: path.display().to_string(),
-            tokens_before,
-            folded,
-        }
-    }
-
-    /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
-    pub fn tokens_before(&self) -> Option<usize> {
-        match self {
-            Self::Turn { tokens_before, .. } | Self::Session { tokens_before, .. } => {
-                *tokens_before
-            }
-            Self::Tool { .. } => None,
-        }
-    }
-
-    /// 落盘原文（只有轮次级落盘失败时是 `None`）。
-    pub fn path(&self) -> Option<&str> {
-        match self {
-            Self::Tool { path } | Self::Session { path, .. } => Some(path),
-            Self::Turn { path, .. } => path.as_deref(),
-        }
-    }
-
-    /// 这条压缩折叠了多少条原始消息（`None` = 旧会话 / 不知道）。
-    pub fn folded(&self) -> Option<usize> {
-        match self {
-            Self::Tool { .. } => None,
-            Self::Turn { folded, .. } | Self::Session { folded, .. } => *folded,
-        }
-    }
-}
-
-/// 一条会话消息。字段全部可缺省，构造走下面的便捷方法。
-///
-/// 带压缩元数据（`compaction`）：这个字段**只进会话文件，不进 API 请求体**
-/// （发给模型前统一过 `to_api()`）。字段名与落盘的形状对齐，所以会话文件可以互读
-/// （不写冗余的 `cls` 字段——消息没有类层级，靠 `role` 判定即可）。
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(default)]
-pub struct Message {
-    /// Local display metadata. Never included in the model request.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<InputAttachment>,
-    pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<Content>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    /// thinking 模式的思考内容：**必须原样回传**，否则 DeepSeek 报 400。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    /// 工具名（tool 消息）：工具级压缩落盘时当文件名前缀。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-    /// 压缩元数据：`None` = 原始消息（写入唯一的入口就是 [`Compaction`] 的三个构造器）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<Compaction>,
-    /// 非用户输入注入的消息（如图片）：不构成轮次边界、不计轮数。
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub synthetic: bool,
-    /// 工具结局或本地助手消息的失败、取消标记。供会话恢复和界面使用，不传给模型。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<Status>,
-    /// 这条 assistant 回复前「思考」了多久（毫秒）：**只进会话文件、不进 API**（`to_api` 不带上它）。
-    ///
-    /// 实时视图里它是 TUI 现算的一行 `• Thought for 3.4s`；不落盘的话，退出再 `pie -r`
-    /// 回来这行就没了（`reasoning_content` 只说明"思考过"，没说明多久）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thought_ms: Option<u64>,
-    /// 产生这条回复的**模型**：**只进会话文件、不进 API**。
-    ///
-    /// `/model` 是会话级的（见 `Pie::model`），配置里只有"当前值"——
-    /// 不在消息上留痕，复盘时就回答不了"这条回答是哪个模型跑的"，成本 / 延迟也没法按模型归因。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// 产生这条回复的**思考深度**：同上，只进会话文件。`None` = 这次请求没开思考。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    /// 界面要不要画这条消息（`message/context` 的 `display = false`）：**只影响渲染**，
-    /// 模型照样看得到（`to_api` 不看它）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden: bool,
-    /// 这条 assistant 回复**自己那一次调用**的用量（对齐 pi 的 `AssistantMessage.usage`）：
-    /// **只进会话文件、不进 API**。
-    ///
-    /// `Usage`（会话级）是"token 只留最近一次 + calls 累加"的聚合，回答不了
-    /// "这一轮花了多少" / "哪个模型花的"；逐条记在这里，才能按轮 / 按模型归因。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    /// **system prompt 的分节**（只有那条 system 消息有）：**只进会话文件、不进 API**。
-    ///
-    /// 对齐 pi 的 `SystemMessage.sections`：转录里记的是"具名分节"，`content` 是渲染后的文本
-    /// （发出去的就是那段）。这样 `-r` 复盘 / 审计能回答"模型当时看到的是哪几节、各是什么"，
-    /// 而不是只留一大段拼好的字符串。`None` = 整份照抄（`chat(messages)` 给的 system）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sections: Option<Vec<crate::config::Section>>,
-    /// 这条 **user** 消息是谁说的：`None` = 本地输入（用户亲手打的）；
-    /// `Some(..)` = 从**收件箱**进来的（另一个 agent / 跨进程客户端）。
-    ///
-    /// **只进会话文件、不进 API**（`to_api` 只挑它认识的字段），所以模型看不出来源 ——
-    /// 但 `-r` 复盘时能回答"这句是哪个 agent 说的"。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<crate::inbox::Source>,
-    /// 只供历史回放、压缩和 UI 关联使用，不进入模型请求。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub follow_up: Option<crate::config::FollowUpMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputAttachment {
-    pub id: String,
-    pub name: String,
-    pub mime: String,
-    pub size: usize,
-}
-
-impl Message {
-    pub fn visible(&self) -> bool {
-        !self.hidden
-            && self.role != "system"
-            && (!self.synthetic
-                || self
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| s.session.starts_with("context:")))
-    }
-    pub fn starts_turn(&self) -> bool {
-        self.role == "user" && !self.synthetic
-    }
-
-    /// 「半条回复」：assistant 既没正文也没 `tool_calls`（只有思考内容不算答案）。
-    ///
-    /// 来源只有一个：流被截断 / 服务端返回了空回复（见 [`LlmError::Incomplete`]）。
-    /// **这种消息绝不能进历史** —— 回放时服务端判 `content or tool_calls must be set`（400），
-    /// 于是之后每一轮都失败，整个会话报废。写入口（`Pie::turn`）拦一次，读入口（`Pie::load`）
-    /// 和每次发请求前再清一次（老会话 / 手改过的文件也救得回来）。
-    pub fn is_empty_assistant(&self) -> bool {
-        self.role == "assistant"
-            && self.tool_calls.as_ref().is_none_or(|c| c.is_empty())
-            && self.content_text().trim().is_empty()
-    }
-
-    pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: "system".into(),
-            content: Some(Content::Text(text.into())),
-            ..Default::default()
-        }
-    }
-
-    /// 一条带**分节**的 system 消息：`content` 是渲染后的文本（发出去的就是它），
-    /// `sections` 只进会话文件（对齐 pi 的 `SystemMessage`）。
-    pub fn system_with_sections(
-        text: impl Into<String>,
-        sections: Option<Vec<crate::config::Section>>,
-    ) -> Self {
-        Self {
-            role: "system".into(),
-            content: Some(Content::Text(text.into())),
-            sections,
-            ..Default::default()
-        }
-    }
-
-    pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: "user".into(),
-            content: Some(Content::Text(text.into())),
-            ..Default::default()
-        }
-    }
-
-    /// 纯文本 assistant（无 `tool_calls` / `reasoning_content`）。
-    ///
-    /// 带工具调用或思考内容的那条得自己设字段（它们在 `Pie::turn` 里由模型返回值填）。
-    pub fn assistant(text: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".into(),
-            content: Some(Content::Text(text.into())),
-            ..Default::default()
-        }
-    }
-
-    /// `content` 的可读文本（没有 content → 空串）。
-    ///
-    /// 名字不叫 `content()`：`content` 是公开字段（`Option<Content>`），同名方法会让
-    /// `m.content` / `m.content()` 一读就错。
-    pub fn content_text(&self) -> String {
-        self.content.as_ref().map(Content::text).unwrap_or_default()
-    }
-
-    pub fn tool_result(
-        tool_call_id: impl Into<String>,
-        tool_name: impl Into<String>,
-        text: impl Into<String>,
-    ) -> Self {
-        Self {
-            role: "tool".into(),
-            content: Some(Content::Text(text.into())),
-            tool_call_id: Some(tool_call_id.into()),
-            tool_name: Some(tool_name.into()),
-            ..Default::default()
-        }
-    }
-
-    /// **附件消息**：紧跟在 tool 消息之后的 `synthetic` user 消息（图片与文档同一条路）。
-    ///
-    /// 为什么要 user 而不是 tool：tool 消息里的 `file` 块服务端只当图片（实测文档 400）；
-    /// 而 user 消息两种都收（文档还能被解析）。`synthetic = true` 保证它**不计轮次**、
-    /// 不当压缩的轮次边界、TUI 也不把它画成用户输入。
-    pub fn user_with_attachments(text: impl Into<String>, attachments: &[Delivered]) -> Self {
-        let text = text.into();
-        let mut parts = Vec::with_capacity(attachments.len() + 1);
-        if !text.is_empty() {
-            parts.push(json!({"type": "text", "text": text}));
-        }
-        parts.extend(Self::attachment_parts(attachments));
-        Self {
-            role: "user".into(),
-            content: Some(Content::Parts(parts)),
-            synthetic: true,
-            ..Default::default()
-        }
-    }
-
-    /// 附件 → 协议 content parts（`file` / `image_url`）。**唯一**的构造处。
-    pub(crate) fn attachment_parts(attachments: &[Delivered]) -> Vec<Value> {
-        // 标准 base64（RFC 4648）：内联图用。没有第二个消费者，所以是嵌套 fn。
-        fn b64(data: &[u8]) -> String {
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-            for chunk in data.chunks(3) {
-                let b = [
-                    chunk[0],
-                    *chunk.get(1).unwrap_or(&0),
-                    *chunk.get(2).unwrap_or(&0),
-                ];
-                let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-                out.push(TABLE[(n >> 18) as usize & 63] as char);
-                out.push(TABLE[(n >> 12) as usize & 63] as char);
-                out.push(if chunk.len() > 1 {
-                    TABLE[(n >> 6) as usize & 63] as char
-                } else {
-                    '='
-                });
-                out.push(if chunk.len() > 2 {
-                    TABLE[n as usize & 63] as char
-                } else {
-                    '='
-                });
-            }
-            out
-        }
-
-        attachments
-            .iter()
-            .map(|attachment| match attachment {
-                Delivered::Uploaded { file_id } => json!({"type": "file", "file_id": file_id}),
-                Delivered::Inline { mime, data } => json!({
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:{mime};base64,{}", b64(data)) },
-                }),
-            })
-            .collect()
-    }
-
-    /// 转成发给模型的消息（**剥掉压缩元数据**）：
-    ///   - `tool`：只要 `tool_call_id` + `content`（`Content::Parts` 原样透传 —— `read` 的图就挂在
-    ///     这里；缺省 `""`）；
-    ///   - `assistant` 带 `tool_calls`：**必须带 `reasoning_content`**（空串兜底），thinking 模式缺了报 400；
-    ///   - `assistant` 有思考内容：带上；
-    ///   - 其余：只有 `role` + `content`（多模态 parts 原样透传）。
-    pub fn to_api(&self) -> Value {
-        if self.role == "tool" {
-            return json!({
-                "role": "tool",
-                "tool_call_id": self.tool_call_id.clone().unwrap_or_default(),
-                // 仅透传原始正文（兼容旧的多模态 parts）。attachments 是本地展示信息，
-                // 本轮需要投递的附件在整批工具之后的合成 user 消息里。
-                "content": match &self.content {
-                    Some(c) => api_content(c),
-                    None => json!(""),
-                },
-            });
-        }
-        if self.role == "assistant" {
-            if let Some(calls) = &self.tool_calls {
-                return json!({
-                    "role": "assistant",
-                    "content": self.content,
-                    "tool_calls": calls,
-                    "reasoning_content": self.reasoning_content.clone().unwrap_or_default(),
-                });
-            }
-            if self.reasoning_content.is_some() {
-                return json!({
-                    "role": "assistant",
-                    "content": self.content,
-                    "reasoning_content": self.reasoning_content,
-                });
-            }
-        }
-        json!({
-            "role": self.role,
-            "content": match &self.content {
-                // A file-only turn has an empty prompt in the journal. Some
-                // providers reject empty text parts, so omit that part on the wire.
-                Some(Content::Parts(parts)) if !self.attachments.is_empty()
-                    && parts.len()>1 && parts[0]["text"]=="" =>
-                    Value::Array(parts[1..].iter().map(api_part).collect()),
-                Some(c) => api_content(c),
-                None => Value::Null,
-            },
-        })
-    }
-}
-
-/// 发请求前的正文：**剥掉终端样式**（颜色码 / 控制字符 / `\r` 覆盖）再交给模型。
-///
-/// 历史与事件里存的是**原文**（TUI 要拿它渲染颜色，外部观察者也可能要样式），所以剥离只在
-/// 这一个出口做 —— 见 [`crate::text`]。assistant 自己的回复不过它（模型不会输出 ANSI）。
-fn api_content(content: &Content) -> Value {
-    match content {
-        Content::Text(t) => Value::String(crate::text::sanitize(t)),
-        Content::Parts(parts) => Value::Array(parts.iter().map(api_part).collect()),
-    }
-}
-
-/// 多模态 parts 里只清洗 `type == "text"` 的那几块；图 / 文档块原样透传。
-///
-/// ⚠ 图那一支一个字节都不能碰：`Content::Parts` 就是「正文 + 附件」的形状。
-fn api_part(part: &Value) -> Value {
-    let mut part = part.clone();
-    if let Some(obj) = part.as_object_mut()
-        && obj.get("type").and_then(Value::as_str) == Some("text")
-        && let Some(t) = obj.get("text").and_then(Value::as_str)
-    {
-        obj.insert("text".into(), Value::String(crate::text::sanitize(t)));
-    }
-    part
-}
-
+mod files;
+mod http;
+mod message;
+pub use files::{FileManager, FileObject, Purpose, TTL_MAX_DAYS};
+pub(crate) use files::{INLINE_MAX_BYTES, validate_text};
+#[cfg(test)]
+use files::{upload_fields, upload_retry};
+pub use http::retry_delay;
+use http::{HttpClient, Retry, default_retry};
+pub use message::*;
 // ---------------------------------------------------------------- 结果与用量
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -706,13 +222,14 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
-/// `file_id` 失效/不属于本账号的报错——触发「降级成内联 + 重传」自愈。
-const STALE_FILE_HINTS: [&str; 4] = [
+/// 仅在远端引用失效时尝试恢复。格式错误时重新上传同一份文档仍会失败。
+const STALE_FILE_HINTS: [&str; 6] = [
     "do not exist or are not created",
     "file_ids do not exist",
-    // 附件挂错地方（tool 消息只当图片）：文档会被回这两句之一。历史上踩过，留着自愈。
-    "cannot be used as images",
-    "uploaded an unsupported image",
+    "file not found",
+    "file has expired",
+    "file_expired",
+    "file_not_found",
 ];
 
 /// 「文档太多」（400）：**每个请求最多 20 个文档块**（重复引用同一 `file_id` 也计数）。
@@ -752,15 +269,19 @@ impl LlmError {
     pub fn is_stale_file_error(&self) -> bool {
         match self {
             LlmError::Api {
-                status: 400, body, ..
-            } => STALE_FILE_HINTS.iter().any(|h| body.contains(h)),
+                status: 400 | 404,
+                body,
+                ..
+            } => STALE_FILE_HINTS
+                .iter()
+                .any(|h| body.to_ascii_lowercase().contains(h)),
             _ => false,
         }
     }
 
     /// 请求里的文档块超过服务端上限（400，每请求最多 20 个）。
     ///
-    /// 处置是本地降级最老的文档块再重发（[`crate::session::Session`] 那边做），不依赖用户 `/clear`。
+    /// 处置是本地降级最老的文档块再重发（仅改变当前请求），不依赖用户 `/clear`。
     pub fn is_file_limit_error(&self) -> bool {
         match self {
             LlmError::Api {
@@ -989,119 +510,36 @@ impl Default for RequestOptions<'_> {
 
 #[derive(Clone, Debug)]
 pub struct LlmClient {
-    pub(crate) ui: crate::ui::Ui,
-    http: reqwest::Client,
-    api_key: String,
-    base_url: String,
+    http: Arc<HttpClient>,
+    pub files: FileManager,
     pub model: String,
     reasoning_effort: Option<String>,
     max_tokens: Option<i64>,
-    max_retries: u32,
-    max_retry_delay: f64,
-    /// 「等不到数据」的上限：建连 / 等响应头 / 流式两个数据块之间。**不是**整个请求的总时长。
-    timeout: Duration,
-    /// 同一个数的秒值（只用于报错文案）。
-    timeout_secs: f64,
     /// 服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）。`Some` 就夹住，
     /// 免得配置写超了每个请求都 400（实测：`400000 → 400 the valid range of max_tokens is [1, 393216]`）。
     max_output_limit: Option<i64>,
 }
 
-/// 重试等待的上限：再长也不把一个回合卡死。
-const RETRY_AFTER_MAX: f64 = 60.0;
-
-/// 一次失败的处置（交给 `with_retry` 的判定闭包回答）。
-#[derive(Debug, PartialEq, Eq)]
-enum Retry {
-    /// 退避后重试（占一次重试额度）
-    Backoff,
-    /// 立刻重试：不占额度、不退避——只给「重发本身就能解决」的情形（如摘掉 `stream_options`）
-    Now,
-    /// 放弃，把错误原样抛出去
-    Give,
-}
-
-/// 默认判定：还留着额度且这个错误值得重试 → 退避重试；否则放弃。
-fn default_retry(max_retries: u32, attempt: u32, e: &LlmError) -> Retry {
-    if attempt < max_retries && e.retryable() {
-        Retry::Backoff
-    } else {
-        Retry::Give
-    }
-}
-
-/// 上传的重试策略：**文档的超时 / 504 不重试**。
-///
-/// `default_retry` 把 `Timeout` 当可重试 —— 对文档那是灾难：5 次 × 300s ≈ 半小时，而且重传会让
-/// 按页计费的解析再走一遍。`504` 是"解析超过时限"，重试几乎必然再超。
-fn upload_retry(max_retries: u32, attempt: u32, e: &LlmError) -> Retry {
-    if matches!(e, LlmError::Timeout { .. }) || matches!(e, LlmError::Api { status: 504, .. }) {
-        return Retry::Give;
-    }
-    default_retry(max_retries, attempt, e)
-}
-
-/// 上传表单的**文本字段**及其顺序：`purpose` 必须在 `file` 那个 part 之前（服务端要求，写反了
-/// 返回 400）；`expires_after` 是 DeepSeek 扩展字段（`ttl_days = 0` 就不发，服务端当永久件）。
-///
-/// 单独抽出来是为了**能测顺序**：`reqwest::multipart::Form` 不暴露已经加进去的 parts，
-/// 只能把"字段序列"这一层做成纯函数。
-fn upload_fields(purpose: Purpose, ttl_days: i64) -> Vec<(&'static str, String)> {
-    let mut fields = vec![("purpose", purpose.as_str().to_string())];
-    let seconds = ttl_days.clamp(0, TTL_MAX_DAYS) * 86_400;
-    if seconds > 0 {
-        fields.push(("expires_after[anchor]", "created_at".to_string()));
-        fields.push(("expires_after[seconds]", seconds.to_string()));
-    }
-    fields
-}
-
 impl LlmClient {
     pub fn new(config: &Config) -> Result<Self, LlmError> {
-        // TLS 的 crypto provider 只用 ring（reqwest 0.13 默认是 aws-lc-rs，要多一套 cmake/NASM 构建）；
-        // 装过一次就全局生效，重复装会返回 Err —— 忽略即可。
-        //
-        // ⚠ `ring::default_provider` 从 rustls 0.23.48 起标了 deprecated（"no support for
-        // post-quantum algorithms"）。这是**已知且接受**的取舍：我们连的是模型 API，握手不需要
-        // 后量子抗性；而换 aws-lc-rs 会拉进 cmake/NASM 的 C 构建链，与本仓「零 C 依赖」冲突。
-        // 上游没给不 deprecate 的 ring 入口（`Ring` / `SUPPORTED_SIG_ALGS` 都是 `pub(crate)`），
-        // 所以就地 allow —— 不要因为这条 warning 就真去改 provider。
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let duration = |name: &str, secs: f64| {
-            Duration::try_from_secs_f64(secs.max(1.0))
-                .ok()
-                .filter(|d| secs.is_finite() && std::time::Instant::now().checked_add(*d).is_some())
-                .ok_or_else(|| LlmError::Protocol(format!("{name} 超出有效范围: {secs}")))
-        };
-        let timeout = duration("timeout_seconds", config.timeout_seconds)?;
-        duration("max_retry_delay_seconds", config.max_retry_delay_seconds)?;
-        let timeout_secs = config.timeout_seconds.max(1.0);
-        let http = reqwest::Client::builder()
-            // ⚠ **不**设 client 级 `.timeout()`：那作用在**整个请求（含 body）**上，流式长回答
-            // （尤其 high 思考 + 大上下文）超过了就被砍，而且 reqwest 会把它归成 Decode，
-            // 报成误导的「error decoding response body」。这里只限建连，其余等待点各自限时：
-            // `send` 限响应头和错误体，成功响应的流式和非流式都按**静默期**限数据块。
-            .connect_timeout(timeout)
-            .user_agent(concat!("pie/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(LlmError::Transport)?;
+        let http = Arc::new(HttpClient::new(config)?);
         Ok(Self {
+            files: FileManager::new(http.clone(), config.files.clone()),
             http,
-            ui: Default::default(),
-            api_key: config.api_key.clone(),
-            base_url: config.base_url.trim_end_matches('/').to_string(),
             model: config.model.clone(),
             reasoning_effort: config.normalized_reasoning_effort().map(str::to_string),
             max_tokens: config.reserved_tokens.map(|n| n as i64),
-            max_retries: config.max_retries as u32,
-            max_retry_delay: config.max_retry_delay_seconds,
-            timeout,
-            timeout_secs,
             max_output_limit: None,
         })
     }
 
+    pub(crate) fn bind_ui(&mut self, ui: crate::ui::Ui) {
+        Arc::make_mut(&mut self.http).ui = ui;
+        self.files.http = self.http.clone();
+    }
+    pub(crate) fn ui(&self) -> &crate::ui::Ui {
+        &self.http.ui
+    }
     /// 换模型 id（SDK 的 `Pie::model()` 用；只改这个客户端实例）。
     pub fn model(&mut self, model: &str) {
         self.model = model.to_string();
@@ -1122,82 +560,6 @@ impl LlmClient {
         self.reasoning_effort = level
             .and_then(crate::config::normalize_reasoning_effort)
             .map(str::to_string);
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}/{}", self.base_url, path)
-    }
-
-    /// 超时错误（`what` = 在等什么：响应 / 响应头 / 下一个数据块）。
-    fn timeout_error(&self, what: &'static str) -> LlmError {
-        LlmError::Timeout {
-            what,
-            secs: self.timeout_secs,
-        }
-    }
-
-    /// 发请求 + 检查状态码：**等响应头**（含读错误体）这一段受 `timeout` 限制。
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, LlmError> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let resp = tokio::time::timeout_at(deadline, req.send())
-            .await
-            .map_err(|_| self.timeout_error("响应头"))?
-            .map_err(LlmError::Transport)?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-        // 读错误体沿用原截止时间。即便读不完，也要按已收到的状态码决定是否重试。
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<f64>().ok());
-        let body = match tokio::time::timeout_at(deadline, resp.text()).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(e)) => format!("读取错误响应失败: {e}"),
-            Err(_) => "读取错误响应超时".into(),
-        };
-        Err(LlmError::Api {
-            status: status.as_u16(),
-            body,
-            retry_after,
-        })
-    }
-
-    /// 非流式的一次完整往返：发请求 → 读完整 JSON。
-    ///
-    /// 超时口径与流式**一致**：`timeout` 是「**等不到数据**」的上限（建连 / 等响应头 / 任意两次
-    /// 数据块之间），**不是**整条请求的总时长。以前这里是一个 timeout 包住整次往返，于是
-    /// “服务端还在往里发字节、但总时长过了 60s” 会被误杀（慢链路 / 大 body / 边算边发的后端）。
-    /// 现在进一块就重置一次：只要还在进数据，就不超时。
-    ///
-    /// ⚠ 它治不了“服务端算完才发”（真非流式后端在中途一个字节都没有）—— 那里要开流式，
-    /// 让 reasoning/正文的增量把静默期打散。
-    async fn send_json<T>(&self, req: reqwest::RequestBuilder) -> Result<T, LlmError>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let resp = self.send(req).await?; // 等响应头（含状态码）：一段静默
-        let status = resp.status().as_u16();
-        let ctype = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let mut body = Vec::new();
-        let mut chunks = resp.bytes_stream();
-        loop {
-            match tokio::time::timeout(self.timeout, chunks.next()).await {
-                Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
-                Ok(Some(Err(e))) => return Err(LlmError::Transport(e)),
-                Ok(None) => break, // body 正常结束
-                Err(_) => return Err(self.timeout_error("响应")),
-            }
-        }
-        serde_json::from_slice(&body)
-            .map_err(|e| LlmError::Protocol(wrong_json_message(status, &ctype, &body, &e)))
     }
 
     /// 请求体。`request_options` 是**按次**覆盖（见 [`RequestOptions`]）：
@@ -1268,85 +630,6 @@ impl LlmClient {
         body
     }
 
-    /// **重试驱动器**（全文件唯一的重试循环）：跑 `op`，失败后由 `decide` 决定怎么办。
-    ///
-    /// 总共最多 `1 + max_retries` 次退避重试（`Retry::Now` 不占额度，见 `Retry` 的说明）。
-    /// 三个调用点（`complete` / `list_models` / `stream`）差异都在各自那个 `decide` 里；
-    /// `op` 每次调用都重新发一遍请求（流式在闭包里重建自己的累积状态）。
-    async fn with_retry<T, F, Fut, D>(
-        &self,
-        what: &str,
-        mut op: F,
-        mut decide: D,
-    ) -> Result<T, LlmError>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, LlmError>>,
-        D: FnMut(u32, &LlmError) -> Retry,
-    {
-        use crate::event::Topic;
-        let mut attempt = 0u32;
-        struct RetryProgress<'a> {
-            ui: &'a crate::ui::Ui,
-            what: &'a str,
-            tries: u32,
-            success: Option<bool>,
-        }
-        impl Drop for RetryProgress<'_> {
-            fn drop(&mut self) {
-                if self.tries > 1 {
-                    self.ui.bus.emit(Topic::RetryCompleted,||serde_json::json!({
-                        "what":self.what,"attempt":self.tries,"success":self.success.unwrap_or(false),
-                        "cancelled":self.success.is_none()
-                    }));
-                    self.ui
-                        .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
-                            key: self.what.into(),
-                            text: None,
-                            retry: None,
-                        }));
-                }
-            }
-        }
-        let mut progress = RetryProgress {
-            ui: &self.ui,
-            what,
-            tries: 1,
-            success: None,
-        };
-        let result = loop {
-            let tries = progress.tries;
-            if tries > 1 {
-                self.ui.bus.emit(
-                    Topic::RetryStarted,
-                    || serde_json::json!({"what":what,"attempt":tries}),
-                );
-            }
-            match op().await {
-                Ok(v) => break Ok(v),
-                Err(e) => match decide(attempt, &e) {
-                    Retry::Give => break Err(e),
-                    Retry::Now => {
-                        progress.tries += 1;
-                        let tries = progress.tries;
-                        self.ui.bus.emit(
-                            Topic::RetryScheduled,
-                            || serde_json::json!({"what":what,"attempt":tries,"delay":0}),
-                        );
-                    }
-                    Retry::Backoff => {
-                        attempt += 1;
-                        progress.tries += 1;
-                        let tries = progress.tries;
-                        self.sleep_before_retry(attempt, tries, what, &e).await;
-                    }
-                },
-            }
-        };
-        progress.success = Some(result.is_ok());
-        result
-    }
-
     /// **唯一的公开入口**：一次模型调用。
     ///
     /// 流式与否由 `request_options.stream()` 决定（`None` = 客户端默认，**流式**）：流式把增量
@@ -1361,44 +644,74 @@ impl LlmClient {
     where
         F: FnMut(ChunkEvent) + Send,
     {
-        // 只遍历一次历史和临时消息。传输层重试复用同一份请求体。
+        use crate::event::Topic;
         let stream = request_options.stream();
-        let body = self.request_body(messages, tools, stream, stream, request_options);
-        if stream {
-            self.stream_once(body, on_chunk).await
+        let messages: Vec<_> = messages.into_iter().collect();
+        let mut body = self.request_body(
+            messages.iter().copied(),
+            tools,
+            stream,
+            stream,
+            request_options,
+        );
+        let sent = self.files.prepare(&mut body, &messages).await?;
+        let mut on_chunk = on_chunk;
+        let result = if stream {
+            self.stream_once(&mut body, &mut on_chunk).await
         } else {
             self.complete_once(&body).await
+        };
+        let Err(error) = &result else { return result };
+        if !self.files.recover(&mut body, &sent, error).await? {
+            return result;
         }
+        self.ui().bus.emit(
+            Topic::RetryScheduled,
+            || json!({"what":"附件恢复","attempt":2,"delay":0}),
+        );
+        let retry = http::RetryGuard::new(self.ui(), "附件恢复", 2);
+        self.ui().bus.emit(
+            Topic::RetryStarted,
+            || json!({"what":"附件恢复","attempt":2}),
+        );
+        let result = if stream {
+            self.stream_once(&mut body, &mut on_chunk).await
+        } else {
+            self.complete_once(&body).await
+        };
+        retry.finish(result.is_ok());
+        result
     }
 
     async fn complete_once(&self, body: &Value) -> Result<LlmResult, LlmError> {
-        self.with_retry(
-            "请求",
-            || async move {
-                let parsed: ChatResponse = self
-                    .send_json(
-                        self.http
-                            .post(self.url("chat/completions"))
-                            .bearer_auth(&self.api_key)
-                            .json(body),
-                    )
-                    .await?;
-                let choice = parsed
-                    .choices
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| LlmError::Protocol("响应里没有 choices".into()))?;
-                let result = LlmResult {
-                    content: choice.message.content,
-                    tool_calls: choice.message.tool_calls.unwrap_or_default(),
-                    usage: parsed.usage.unwrap_or_default(),
-                    reasoning_content: choice.message.reasoning_content,
-                };
-                result.checked()
-            },
-            |attempt, e| default_retry(self.max_retries, attempt, e),
-        )
-        .await
+        self.http
+            .with_retry(
+                "请求",
+                || async move {
+                    let parsed: ChatResponse = self
+                        .http
+                        .send_json(
+                            self.http
+                                .request(reqwest::Method::POST, "chat/completions")
+                                .json(body),
+                        )
+                        .await?;
+                    let choice = parsed
+                        .choices
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| LlmError::Protocol("响应里没有 choices".into()))?;
+                    let result = LlmResult {
+                        content: choice.message.content,
+                        tool_calls: choice.message.tool_calls.unwrap_or_default(),
+                        usage: parsed.usage.unwrap_or_default(),
+                        reasoning_content: choice.message.reasoning_content,
+                    };
+                    result.checked()
+                },
+                |attempt, e| default_retry(self.http.max_retries, attempt, e),
+            )
+            .await
     }
 
     /// 流式请求：增量交给 `on_chunk`，最终结果作为返回值。
@@ -1406,7 +719,7 @@ impl LlmClient {
     /// 两条流式专属规则塞在 `decide` 里（其余走默认判定）：**只在还没吐出过任何增量时**才重试；
     /// 端点以 400 拒 `stream_options` 时摘掉该参数重来一次（不占重试额度）。
     /// SSE 解析（按行切、`[DONE]` 就地收工）就在闭包里的 `async` 块中，不再单开一层 `_once`。
-    async fn stream_once<F>(&self, mut body: Value, on_chunk: F) -> Result<LlmResult, LlmError>
+    async fn stream_once<F>(&self, body: &mut Value, on_chunk: F) -> Result<LlmResult, LlmError>
     where
         F: FnMut(ChunkEvent) + Send,
     {
@@ -1420,121 +733,114 @@ impl LlmClient {
         // 只吐过思考**不算**（思考不进消息流，重来一遂不会重复；空回复正是这种形状）。
         let answered = AtomicBool::new(false);
         let on_chunk = std::sync::Mutex::new(on_chunk);
-        self.with_retry(
-            "流式请求",
-            || {
-                answered.store(false, Ordering::Relaxed); // 每次尝试一份干净的累积状态
-                let mut state = StreamState::default();
-                if !with_usage.load(Ordering::Relaxed) {
-                    body.as_object_mut()
-                        .expect("request object")
-                        .remove("stream_options");
-                }
-                let request = self
-                    .http
-                    .post(self.url("chat/completions"))
-                    .bearer_auth(&self.api_key)
-                    .json(&body);
-                let (on_chunk, answered) = (&on_chunk, &answered);
-                async move {
-                    let resp = self.send(request).await?;
+        self.http
+            .with_retry(
+                "流式请求",
+                || {
+                    answered.store(false, Ordering::Relaxed); // 每次尝试一份干净的累积状态
+                    let mut state = StreamState::default();
+                    if !with_usage.load(Ordering::Relaxed) {
+                        body.as_object_mut()
+                            .expect("request object")
+                            .remove("stream_options");
+                    }
+                    let request = self
+                        .http
+                        .request(reqwest::Method::POST, "chat/completions")
+                        .json(&body);
+                    let (on_chunk, answered) = (&on_chunk, &answered);
+                    async move {
+                        let resp = self.http.send(request).await?;
 
-                    let mut stream = resp.bytes_stream();
-                    let mut buf: Vec<u8> = Vec::new();
-                    loop {
-                        // **静默期**超时：两个数据块之间（含第一块）太久没动静才断。
-                        // 只要数据还在流，长回答就不会因为「总共花了多久」被砍。
-                        let item = match tokio::time::timeout(self.timeout, stream.next()).await {
-                            Ok(item) => item,
-                            Err(_) => return Err(self.timeout_error("下一个数据块")),
-                        };
-                        let Some(item) = item else { break };
-                        let bytes = item.map_err(LlmError::Transport)?;
-                        buf.extend_from_slice(&bytes);
-                        // 按行切；最后一段可能是不完整的行，留在 buf 里等下一个 chunk
-                        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                            let mut line: Vec<u8> = buf.drain(..=pos).collect();
-                            line.pop(); // '\n'
-                            if line.last() == Some(&b'\r') {
-                                line.pop();
+                        let mut stream = resp.bytes_stream();
+                        let mut buf: Vec<u8> = Vec::new();
+                        loop {
+                            // **静默期**超时：两个数据块之间（含第一块）太久没动静才断。
+                            // 只要数据还在流，长回答就不会因为「总共花了多久」被砍。
+                            let item = match tokio::time::timeout(self.http.timeout, stream.next())
+                                .await
+                            {
+                                Ok(item) => item,
+                                Err(_) => return Err(self.http.timeout_error("下一个数据块")),
+                            };
+                            let Some(item) = item else { break };
+                            let bytes = item.map_err(LlmError::Transport)?;
+                            buf.extend_from_slice(&bytes);
+                            // 按行切；最后一段可能是不完整的行，留在 buf 里等下一个 chunk
+                            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                let mut line: Vec<u8> = buf.drain(..=pos).collect();
+                                line.pop(); // '\n'
+                                if line.last() == Some(&b'\r') {
+                                    line.pop();
+                                }
+                                let line = String::from_utf8_lossy(&line);
+                                let mut on_chunk = on_chunk.lock().unwrap();
+                                if feed_sse_line(&line, &mut state, &mut *on_chunk, answered)? {
+                                    // 直接 return 是安全的：reqwest 的 body 被 drop 即关连接，
+                                    // 不存在挂起的异步生成器收尾问题。
+                                    return state.into_result();
+                                }
                             }
-                            let line = String::from_utf8_lossy(&line);
+                        }
+                        // 走到这儿 = 对端把连接关了。**先吃掉末尾没有换行的那一行**（有的网关不发结尾\n）。
+                        if !buf.is_empty() {
+                            let line = String::from_utf8_lossy(&buf);
                             let mut on_chunk = on_chunk.lock().unwrap();
                             if feed_sse_line(&line, &mut state, &mut *on_chunk, answered)? {
-                                // 直接 return 是安全的：reqwest 的 body 被 drop 即关连接，
-                                // 不存在挂起的异步生成器收尾问题。
                                 return state.into_result();
                             }
                         }
-                    }
-                    // 走到这儿 = 对端把连接关了。**先吃掉末尾没有换行的那一行**（有的网关不发结尾\n）。
-                    if !buf.is_empty() {
-                        let line = String::from_utf8_lossy(&buf);
-                        let mut on_chunk = on_chunk.lock().unwrap();
-                        if feed_sse_line(&line, &mut state, &mut *on_chunk, answered)? {
+                        // **EOF 不是「回复说完了」**：没 `[DONE]`、也没 `finish_reason` → 就是被截断了。
+                        // 旧行为在这里把半个回复当成功返回，于是"只有一句 thinking"的 assistant 被写进
+                        // 历史，之后每一轮请求都被服务端 400 拒（`content or tool_calls must be set`）。
+                        // 注意不能用 `answered` 代替：收到过正文也可能是半句（还没到终态），不算说完。
+                        if state.finished {
                             return state.into_result();
                         }
+                        Err(state.broken(
+                            "连接在结束标记之前就关了（没有 [DONE]、也没有 finish_reason）",
+                        ))
                     }
-                    // **EOF 不是「回复说完了」**：没 `[DONE]`、也没 `finish_reason` → 就是被截断了。
-                    // 旧行为在这里把半个回复当成功返回，于是"只有一句 thinking"的 assistant 被写进
-                    // 历史，之后每一轮请求都被服务端 400 拒（`content or tool_calls must be set`）。
-                    // 注意不能用 `answered` 代替：收到过正文也可能是半句（还没到终态），不算说完。
-                    if state.finished {
-                        return state.into_result();
+                },
+                |attempt, e| {
+                    if answered.load(Ordering::Relaxed) {
+                        Retry::Give // 已吐过正文 / 工具调用 → 重来会重复内容，原样往上抛
+                    } else if with_usage.load(Ordering::Relaxed)
+                        && let LlmError::Api {
+                            status: 400, body, ..
+                        } = e
+                        && {
+                            let msg = body.to_ascii_lowercase();
+                            msg.contains("stream_options") || msg.contains("include_usage")
+                        }
+                    {
+                        with_usage.store(false, Ordering::Relaxed); // 摘掉 stream_options 重来，不占重试额度
+                        Retry::Now
+                    } else {
+                        default_retry(self.http.max_retries, attempt, e)
                     }
-                    Err(state
-                        .broken("连接在结束标记之前就关了（没有 [DONE]、也没有 finish_reason）"))
-                }
-            },
-            |attempt, e| {
-                if answered.load(Ordering::Relaxed) {
-                    Retry::Give // 已吐过正文 / 工具调用 → 重来会重复内容，原样往上抛
-                } else if with_usage.load(Ordering::Relaxed)
-                    && let LlmError::Api {
-                        status: 400, body, ..
-                    } = e
-                    && {
-                        let msg = body.to_ascii_lowercase();
-                        msg.contains("stream_options") || msg.contains("include_usage")
-                    }
-                {
-                    with_usage.store(false, Ordering::Relaxed); // 摘掉 stream_options 重来，不占重试额度
-                    Retry::Now
-                } else {
-                    default_retry(self.max_retries, attempt, e)
-                }
-            },
-        )
-        .await
+                },
+            )
+            .await
     }
 
-    /// 拉取端点可用模型 id（`GET /models`），已排序。
-    pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
-        let mut ids: Vec<String> = self
-            .fetch_models()
-            .await?
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        ids.sort();
-        Ok(ids)
-    }
-
-    /// `GET /models` 全量（含能力字段）。`list_models` 就是它取 id。
+    /// `GET /models` 全量（含能力字段）。
     ///
-    /// 一次会话里调用方自己决定要不要缓存（`Session` 缓存一份给窗口 / 思考档位用）。
-    pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
-        self.with_retry(
-            "模型列表请求",
-            || async move {
-                let parsed: ModelsResponse = self
-                    .send_json(self.http.get(self.url("models")).bearer_auth(&self.api_key))
-                    .await?;
-                Ok(parsed.data)
-            },
-            |attempt, e| default_retry(self.max_retries, attempt, e),
-        )
-        .await
+    /// 一次会话里调用方自己决定要不要缓存（`Pie` 缓存一份给窗口 / 思考档位用）。
+    pub async fn models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        self.http
+            .with_retry(
+                "模型列表请求",
+                || async move {
+                    let parsed: ModelsResponse = self
+                        .http
+                        .send_json(self.http.request(reqwest::Method::GET, "models"))
+                        .await?;
+                    Ok(parsed.data)
+                },
+                |attempt, e| default_retry(self.http.max_retries, attempt, e),
+            )
+            .await
     }
 
     /// 查询账号余额（`GET /user/balance`，DeepSeek 扩展，文档见
@@ -1542,259 +848,20 @@ impl LlmClient {
     ///
     /// 返回的是**原样**结构（可能多币种）：要显示成一行是展示层的事（见 `tui::status::balance_text`）。
     /// 非 OpenAI 兼容端点大多没这个接口（一般回 404）——调用方该当成「拿不到」，不当错误报。
-    pub async fn fetch_balance(&self) -> Result<Balance, LlmError> {
-        self.with_retry(
-            "余额查询",
-            || async move {
-                self.send_json(
+    pub async fn balance(&self) -> Result<Balance, LlmError> {
+        self.http
+            .with_retry(
+                "余额查询",
+                || async move {
                     self.http
-                        .get(self.url("user/balance"))
-                        .bearer_auth(&self.api_key),
-                )
-                .await
-            },
-            |attempt, e| default_retry(self.max_retries, attempt, e),
-        )
-        .await
-    }
-
-    async fn sleep_before_retry(&self, attempt: u32, tries: u32, what: &str, e: &LlmError) {
-        let delay = retry_delay(self.max_retry_delay, e.retry_after());
-        // 退避重试：**结构化**交出去（第几次 / 共几次 / 等多久），TUI 侧把它显示在状态栏
-        // 右下角（`Retry 1/5 after 2.1s`，带倒计时），不进消息流。
-        self.ui.bus.emit(
-            crate::event::Topic::RetryScheduled,
-            || serde_json::json!({"what":what,"attempt":tries,"delay":delay}),
-        );
-        self.ui
-            .send(crate::ui::Msg::Notice(crate::ui::Notice::Progress {
-                key: what.into(),
-                retry: Some(crate::ui::Retry {
-                    attempt,
-                    total: self.max_retries,
-                    delay,
-                }),
-                text: Some(format!(
-                    "[retry] {what}失败（{}），{delay:.1}s 后第 {attempt}/{} 次重试",
-                    e.brief(),
-                    self.max_retries
-                )),
-            }));
-        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                        .send_json(self.http.request(reqwest::Method::GET, "user/balance"))
+                        .await
+                },
+                |attempt, e| default_retry(self.http.max_retries, attempt, e),
+            )
+            .await
     }
 }
-
-// ---------------------------------------------------------------- Files API（上传件：图片 + 文档）
-//
-// 上传文件名（`file-<hash><ext>`，服务端靠它反解回本地 id）、`purpose` 的三档语义、`expires_after`
-// 都收敛在这里（不单独开一个 files.rs）。本地上传缓存（`Session.files`）不落盘：首次用附件时
-// `GET /files` 对一次账。
-//
-// **优先 Files API**（历史里只存 `file_id`）；上传失败 / `files.api = false` 时由
-// `Files::settle_output` 决定要不要回退内联 base64（`image_url` data URI，有 `INLINE_MAX_BYTES`
-// 上限）——**只有图片有这条路**：文档只能靠 `file_id` 引用，协议不认内联的文档。
-
-/// 服务端上传件（`GET /files` 的条目）：字段缺失给 None，别让展示层崩。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FileObject {
-    pub id: String,
-    pub filename: Option<String>,
-    /// `user_data` / `text_recognition` / `rich_layout_recognition`。按字符串收着而不是枚举：
-    /// 服务端多出一个没见过的用途，不该把整个列表搞挂。
-    pub purpose: Option<String>,
-    pub bytes: Option<i64>,
-    pub created_at: Option<i64>,
-    pub expires_at: Option<i64>,
-}
-
-/// 上传件的用途（`POST /files` 的 `purpose` 字段）。
-///
-/// 服务端只认这三个。"不投递文档"是本地的档（[`crate::config::DocPurpose::Off`]），它**不映射**
-/// 到这里（[`Purpose::from_doc`] → `None`）：给服务端发 `off` 在类型上就构造不出来。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose {
-    /// 原样收下：图片 / 纯文本（txt、md、csv、json、代码）/ 表格（XLSX、XLS → md）/ 电子书（EPUB、MOBI → md）。
-    UserData,
-    /// 只解析文字：PDF / Word / PowerPoint（文档里的图表、照片会被丢掉）。
-    TextRecognition,
-    /// 图文混排：文档里的图裁出来按原位置一起交给模型（占每个请求的图片配额）。
-    RichLayoutRecognition,
-}
-
-impl Purpose {
-    /// 服务端字段值（上传表单的 `purpose` 与 `GET /files?purpose=` 都用它）。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::UserData => "user_data",
-            Self::TextRecognition => "text_recognition",
-            Self::RichLayoutRecognition => "rich_layout_recognition",
-        }
-    }
-
-    /// 是不是"上传时就解析"的那类（PDF / Office）：决定超时口径与"不能当图用"。
-    pub fn is_parsed(self) -> bool {
-        !matches!(self, Self::UserData)
-    }
-
-    /// 配置层 → 协议层：`off` 给 `None`（不投递），其余一一对应。
-    pub fn from_doc(doc: crate::config::DocPurpose) -> Option<Self> {
-        match doc {
-            crate::config::DocPurpose::Off => None,
-            crate::config::DocPurpose::Text => Some(Self::TextRecognition),
-            crate::config::DocPurpose::Rich => Some(Self::RichLayoutRecognition),
-        }
-    }
-}
-
-/// 服务端允许的上传有效期上限（天）。
-pub const TTL_MAX_DAYS: i64 = 30;
-
-/// API key 指纹（sha256 前 8 位）：判断缓存的 `file_id` 是否还属于当前 key。
-pub fn key_fingerprint(api_key: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(api_key.as_bytes());
-    hex::encode(hasher.finalize())[..8].to_string()
-}
-impl LlmClient {
-    /// 上传一个文件（multipart），返回服务端 `FileObject`。
-    ///
-    /// - `purpose` 决定服务端怎么收：`user_data` 原样收下；两个 `*_recognition` 是**上传时就解析**
-    ///   （解析成功才返回，这类件只能通过 `file_id` 引用、不能当图用）。
-    /// - **`purpose` 必须排在 `file` 之前**（服务端硬要求，写反了 400）。reqwest 的 multipart 按加入
-    ///   顺序序列化 —— 所以先 `.text("purpose", …)` 再 `.part("file", …)`。
-    /// - 超时**统一用 `timeout_seconds`**（静默期口径）：建连 / 发完 body 等响应头 / 逐块读 body，
-    ///   三段各自受它限。文档解析期间服务端一个字节都不发，所以「等服务端」那一段的预算就是它 ——
-    ///   调大它（默认 3600s）同时放宽了慢网大文件的上传（`req.send()` 覆盖整个 body 上传）。
-    /// - `expires_after` 是 DeepSeek 扩展字段，用**方括号展开**的两个表单字段发：
-    ///   `expires_after[anchor]=created_at`、`expires_after[seconds]=N` ——
-    ///   这是 OpenAI SDK 内部 `_serialize_multipartform`（`stringify_items(array_format="brackets")`）
-    ///   干的事，也是**服务端唯一认的编码**：实测把 JSON 串（无论 part 是不是 application/json）
-    ///   当单个字段发，响应里 `expires_at` 都是 `null`（= 服务端当永久件收下了）。
-    pub async fn upload_file(
-        &self,
-        data: Vec<u8>,
-        filename: &str,
-        mime: &str,
-        purpose: Purpose,
-        ttl_days: i64,
-    ) -> Result<FileObject, LlmError> {
-        let filename = filename.to_string();
-        let mime = mime.to_string();
-        let parsed = purpose.is_parsed();
-        self.with_retry(
-            if parsed {
-                "文档上传"
-            } else {
-                "文件上传"
-            },
-            || {
-                let data = data.clone();
-                let filename = filename.clone();
-                let mime = mime.clone();
-                async move {
-                    let part = reqwest::multipart::Part::bytes(data)
-                        .file_name(filename)
-                        .mime_str(&mime)
-                        .map_err(|e| LlmError::Protocol(format!("上传件 mime 非法: {e}")))?;
-                    // ⚠ `purpose` 在 `file` 之前（服务端要求；见 `upload_fields`）
-                    let mut form = reqwest::multipart::Form::new();
-                    for (name, value) in upload_fields(purpose, ttl_days) {
-                        form = form.text(name, value);
-                    }
-                    let request = self
-                        .http
-                        .post(self.url("files"))
-                        .bearer_auth(&self.api_key)
-                        .multipart(form.part("file", part));
-                    // 走 `send_json`：等响应头 + **逐块读 body**，两段都受 `timeout_seconds` 限
-                    //（以前是裸 `send()`：连接死了就永远挂着）。文档与其它文件**同一条路**
-                    // —— 不再为「服务端解析」另加一层总时长（调大 `timeout_seconds` 就够）。
-                    self.send_json(request).await
-                }
-            },
-            |attempt, e| {
-                if parsed {
-                    upload_retry(self.max_retries, attempt, e)
-                } else {
-                    default_retry(self.max_retries, attempt, e)
-                }
-            },
-        )
-        .await
-    }
-
-    /// 列出**本账号**的上传件（`GET /files`，自动翻页）；`purpose` 给了就按用途过滤（服务端支持）。
-    pub async fn list_files(&self, purpose: Option<Purpose>) -> Result<Vec<FileObject>, LlmError> {
-        let mut out: Vec<FileObject> = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let mut query: Vec<(&str, String)> = vec![("limit", "100".to_string())];
-            if let Some(purpose) = purpose {
-                query.push(("purpose", purpose.as_str().to_string()));
-            }
-            if let Some(after) = &after {
-                query.push(("after", after.clone()));
-            }
-            let page: FileListPage = self
-                .send_json(
-                    self.http
-                        .get(self.url("files"))
-                        .bearer_auth(&self.api_key)
-                        .query(&query),
-                )
-                .await?;
-            let last = page.data.last().map(|f| f.id.clone());
-            out.extend(page.data);
-            match (page.has_more, last) {
-                (true, Some(id)) if !id.is_empty() => after = Some(id),
-                _ => return Ok(out),
-            }
-        }
-    }
-
-    /// 删除一个上传件（`DELETE /files/{id}`）。
-    pub async fn delete_file(&self, id: &str) -> Result<(), LlmError> {
-        // 只关心状态码（body 不要）：`send` 已经包了“等响应头 + 读错误体”那段的超时
-        self.send(
-            self.http
-                .delete(self.url(&format!("files/{id}")))
-                .bearer_auth(&self.api_key),
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct FileListPage {
-    data: Vec<FileObject>,
-    has_more: bool,
-}
-
-impl LlmError {
-    fn retry_after(&self) -> Option<f64> {
-        match self {
-            LlmError::Api { retry_after, .. } => *retry_after,
-            _ => None,
-        }
-    }
-}
-
-/// 本次重试前等待的秒数：**优先服务端 `Retry-After`**，否则 `max(1.0, random(0, max_delay))`。
-///
-/// 429/503 常带 `Retry-After`（服务端说多久后再来，比瞎退避准），夹在 `[1.0, 60.0]`：
-/// 太短的限流等待没意义，太长会把一个回合卡死。没有该头时随机退避避免同时撞回来。
-pub fn retry_delay(max_delay_seconds: f64, retry_after: Option<f64>) -> f64 {
-    if let Some(ra) = retry_after {
-        return RETRY_AFTER_MAX.min(1.0f64.max(ra));
-    }
-    // 不引 rand 依赖：拿当前时间的小数部分当 jitter 源足够（目的只是打散同时重试）
-    let nanos = crate::config::now().subsec_nanos() as f64 / 1e9;
-    1.0f64.max(nanos * max_delay_seconds.max(0.0))
-}
-
 // ---------------------------------------------------------------- 流式状态累积
 
 #[derive(Default)]
@@ -2114,8 +1181,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn recording_endpoint(
-        bodies: Vec<&'static str>,
+        bodies: Vec<&str>,
     ) -> (String, std::sync::mpsc::Receiver<Value>) {
+        let bodies: Vec<_> = bodies.into_iter().map(str::to_owned).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2192,8 +1260,8 @@ pub(crate) mod tests {
             let _ = std::io::copy(&mut stream, &mut std::io::sink());
         });
         let mut client = sse_client(&url);
-        client.timeout = Duration::from_millis(500);
-        let err = client.fetch_models().await.unwrap_err();
+        Arc::make_mut(&mut client.http).timeout = Duration::from_millis(500);
+        let err = client.models().await.unwrap_err();
         assert_eq!(err.status(), Some(401), "{err}");
         assert!(!err.retryable());
     }
@@ -2709,8 +1777,8 @@ pub(crate) mod tests {
         let with_parts = Message {
             role: "user".into(),
             content: Some(Content::Parts(vec![
-                json!({"type": "text", "text": "\u{1b}[1m粗\u{1b}[0m"}),
-                json!({"type": "image_url", "image_url": {"url": "data:x"}}),
+                json!({"type": "text", "text": "\u{1b}[1m粗\u{1b}[0m"}).into(),
+                json!({"type": "image_url", "image_url": {"url": "data:x"}}).into(),
             ])),
             ..Default::default()
         };
@@ -2730,32 +1798,14 @@ pub(crate) mod tests {
         assert_eq!(api["tool_call_id"], "call_1");
         assert_eq!(api["content"], "已读取文档（内容会随本次请求发送）");
 
-        let user = Message::user_with_attachments(
-            "（以下是上一条工具结果里的附件）",
-            &[
-                Delivered::Uploaded {
-                    file_id: "file-abc".into(),
-                },
-                Delivered::Inline {
-                    mime: "image/png".into(),
-                    data: b"hi".to_vec(),
-                },
-            ],
+        let file = Attachment::new(Path::new("x.png"), "image/png", 2, Some(Purpose::UserData));
+        let user = Message::user_with_attachments("附件", &[file]);
+        assert!(user.synthetic);
+        assert!(!user.starts_turn());
+        assert!(
+            matches!(user.content,Some(Content::Parts(ref p)) if matches!(p[1], ContentPart::Attachment(_)))
         );
-        assert!(user.synthetic, "附件消息不是用户输入（不计轮次）");
-        assert_eq!(user.role, "user");
-        let api = user.to_api();
-        let parts = api["content"].as_array().expect("parts 要原样透传");
-        assert_eq!(parts.len(), 3, "{api}");
-        assert_eq!(parts[0]["type"], "text");
-        assert_eq!(parts[1]["type"], "file");
-        assert_eq!(parts[1]["file_id"], "file-abc");
-        assert_eq!(parts[2]["type"], "image_url");
-        assert_eq!(
-            parts[2]["image_url"]["url"], "data:image/png;base64,aGk=",
-            "标准 base64（`hi` → aGk=）"
-        );
-
+        assert!(!user.to_api().to_string().contains("x.png"));
         // 没有 content 的 tool 消息仍是空串（不是 null，API 不接受 null）
         let empty = Message {
             role: "tool".into(),
@@ -2784,7 +1834,7 @@ pub(crate) mod tests {
         let base = fake_sse_endpoint(body);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let client = sse_client(&base);
-        let models = rt.block_on(client.fetch_models()).unwrap();
+        let models = rt.block_on(client.models()).unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "m1");
         assert_eq!(models[0].context_window, Some(1000));
@@ -2876,6 +1926,7 @@ pub(crate) mod tests {
         assert!(api("context_length_exceeded").is_context_overflow());
         assert!(!api("invalid temperature").is_context_overflow());
         assert!(!api("invalid temperature").is_stale_file_error());
+        assert!(!api("file-1 cannot be used as images").is_stale_file_error());
         // 非 400 不算（500 里恰好包含关键词也不行）
         assert!(
             !LlmError::Api {
@@ -2934,6 +1985,7 @@ pub(crate) mod tests {
 
         let calls = Cell::new(0);
         let ok: Result<u32, LlmError> = c
+            .http
             .with_retry(
                 "请求",
                 || {
@@ -2948,6 +2000,7 @@ pub(crate) mod tests {
 
         let calls = Cell::new(0);
         let e = c
+            .http
             .with_retry(
                 "请求",
                 || {

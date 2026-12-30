@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::registry::{Registry, inject_arg_defaults};
+use crate::config::{self, Config};
 pub use crate::ctx::{Ctx, SessionView};
+pub use crate::llm::Attachment;
+use crate::llm::{InputAttachment, Purpose};
 
 /// 输出上限：工具的私有参数 `_max_lines` / `_max_bytes` 的形状。
 ///
@@ -173,41 +176,9 @@ impl ToolBody {
     }
 }
 
-/// 工具产出的附件。图片和文档可以投递给模型，预览项只供界面展示。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Attachment {
-    /// 仅展示已保存的本地副本或文件信息，不向模型再次投递。
-    Preview(crate::llm::InputAttachment),
-    /// 由会话上传或内联的图片，随这批工具之后的合成消息投递。
-    Image {
-        /// 本地文件（`read` 给的是**用户读的源文件**路径，`Session` 再转存内容寻址副本）
-        path: PathBuf,
-        mime: String,
-        /// 字节数：投递前与磁盘对一下，文件被换过就别送
-        size: u64,
-        /// 像素尺寸（写进给模型的说明文字；读不出来就是 `None`）
-        dim: Option<(u64, u64)>,
-    },
-    /// **送给模型**的一份文档（PDF / Word / PowerPoint / 表格 / 电子书）。
-    ///
-    /// 与 `Image` 分开而不是共用一个结构体：文档没有 `dim`，却要把 `purpose`（服务端怎么解析）
-    /// 带给 `Session` —— 两档要的字段本来就不同。
-    ///
-    /// ⚠ 文档**没有内联退路**：只能靠 `file_id` 引用（协议不认内联的文档），上传失败就这次不送。
-    File {
-        path: PathBuf,
-        mime: String,
-        size: u64,
-        /// `text_recognition` / `rich_layout_recognition` / `user_data`
-        /// （`read` 结合配置自己算；插件在头区交的文档由 `Files::settle_output` 算）
-        purpose: crate::llm::Purpose,
-    },
-}
-
-impl Attachment {
-    /// 关闭文档投递时只展示文件名和大小，不读取正文或保存副本。
+impl InputAttachment {
     pub(crate) fn document_card(path: &Path, mime: &str, size: u64) -> Self {
-        Self::Preview(crate::llm::InputAttachment {
+        Self {
             id: String::new(),
             name: path
                 .file_name()
@@ -216,11 +187,10 @@ impl Attachment {
                 .into_owned(),
             mime: mime.to_owned(),
             size: size as usize,
-        })
+        }
     }
 }
 
-/// 头区：`(键, JSON 值)` 的有序列表（语法见 `crate::header`）。
 pub type Header = crate::header::Headers;
 
 /// 工具调用的**结局**（结构化事实；[`ToolOutput::to_text`] 会把它镜像进头区的 `status` 键）。
@@ -263,8 +233,10 @@ pub struct ToolOutput {
     ///
     /// 只有**内置工具**造它（`read` / `exec` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
     /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
-    /// `Files::settle_output` 在投递现场摘出来解析。
+    /// `ToolOutput::take_attachments` 在写入工具结果前提取和校验。
     pub attachments: Vec<Attachment>,
+    /// 展示用的本地副本或文档卡片，不投递给模型。
+    pub previews: Vec<InputAttachment>,
     /// 这次调用**怎么结束的**（成功 / 失败 / 取消 / 超时）。
     ///
     /// **只给界面与回放**（不进 API）；头区里的 `status` 是它的镜像，由 `to_text` 自动注入。
@@ -272,6 +244,56 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
+    /// Consume plugin headers before formatting tool output. Never trust plugin-supplied MIME or size.
+    pub(crate) fn take_attachments(&mut self, config: &Config, name: &str) {
+        for value in crate::header::take(&mut self.headers, "attachments") {
+            let items = value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(&value));
+            for item in items {
+                let Some(raw) = item.as_str().or_else(|| item["path"].as_str()) else {
+                    continue;
+                };
+                let Ok(mut file) = Attachment::from(config.effective_cwd().join(raw)) else {
+                    crate::notice::debug(format!("{name}: 附件不存在或不是文件 {raw:?}"));
+                    continue;
+                };
+                if !file.document() && !file.mime.starts_with("image/") {
+                    continue;
+                }
+                if file.document() {
+                    let mode = match item.get("purpose").map(Value::as_str) {
+                        None => config.files.purpose,
+                        Some(Some("off")) => config::DocPurpose::Off,
+                        Some(Some("text_recognition")) => config::DocPurpose::Text,
+                        Some(Some("rich_layout_recognition")) => config::DocPurpose::Rich,
+                        _ => {
+                            crate::notice::warn(format!("{name}: 未知附件 purpose"));
+                            continue;
+                        }
+                    };
+                    if !config.files.api
+                        || config.files.purpose == config::DocPurpose::Off
+                        || mode == config::DocPurpose::Off
+                    {
+                        self.previews.push(InputAttachment::document_card(
+                            &file.path, &file.mime, file.size,
+                        ));
+                        continue;
+                    }
+                    file.purpose = if config::doc_kind(file.suffix()) == Some(config::DocKind::Data)
+                    {
+                        Some(Purpose::UserData)
+                    } else {
+                        Purpose::from_doc(mode)
+                    };
+                }
+                self.attachments.push(file);
+            }
+        }
+    }
+
     /// 只有正文（没有头区、没有落盘、没有图）—— 绝大多数工具的返回。
     pub fn text(text: impl Into<String>) -> Self {
         Self {
@@ -281,6 +303,7 @@ impl ToolOutput {
                 spill: None,
             },
             attachments: Vec::new(),
+            previews: Vec::new(),
             status: Status::Success,
         }
     }
@@ -469,6 +492,7 @@ impl Reply {
             headers,
             body,
             attachments: Vec::new(),
+            previews: Vec::new(),
             status,
         }
     }
@@ -1075,6 +1099,7 @@ mod tests {
                 spill: Some(PathBuf::from("/tmp/raw-x")),
             },
             attachments: Vec::new(),
+            previews: Vec::new(),
             status: Status::Success,
         };
         assert_eq!(
@@ -1202,23 +1227,23 @@ mod tests {
             assert!(text.contains("已读取图片"), "{format:?}: {text}");
             // 结构化附件（给模型那条）：与头区**同一份数据**（不用事后嗅探文本）
             let [
-                Attachment::Image {
+                Attachment {
                     path: ap,
                     mime: am,
                     size: asize,
-                    dim,
+                    ..
                 },
             ] = &out.attachments[..]
             else {
                 panic!(
-                    "{format:?}：read 的图该是 `Attachment::Image`：{:?}",
+                    "{format:?}：read 的图该是 `Attachment`：{:?}",
                     out.attachments
                 )
             };
             assert_eq!(ap, &p);
             assert_eq!(am, mime);
             assert_eq!(*asize, bytes.len() as u64);
-            assert_eq!(*dim, Some((13, 7)));
+
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1270,7 +1295,7 @@ mod tests {
     /// `read` 认文档：PDF / Office 走解析那两档（由 `[files] purpose` 定），表格 / 电子书走
     /// `user_data`；`off` 或模型不吃 `file` 块 → 不投递。
     ///
-    /// 全是**离线**的：`read` 只产出 `Attachment::File`，上传在 `Files::settle_output` 里 ——
+    /// 全是**离线**的：`read` 只产出 `Attachment`，上传在 `LlmClient::complete` 里 ——
     /// 那里才碰网络，这里不碰。
     #[tokio::test]
     async fn read_recognizes_documents_and_picks_purpose() {
@@ -1305,7 +1330,7 @@ mod tests {
         assert!(text.contains("\"purpose\": \"text_recognition\""), "{text}");
         assert!(text.contains("已读取文档"), "{text}");
         let [
-            Attachment::File {
+            Attachment {
                 mime,
                 purpose,
                 size,
@@ -1313,28 +1338,43 @@ mod tests {
             },
         ] = &out.attachments[..]
         else {
-            panic!("pdf 该是 `Attachment::File`：{:?}", out.attachments);
+            panic!("pdf 该是 `Attachment`：{:?}", out.attachments);
         };
         assert_eq!(mime, "application/pdf");
-        assert_eq!(*purpose, Purpose::TextRecognition);
+        assert_eq!(purpose.unwrap(), Purpose::TextRecognition);
         assert_eq!(*size, 14);
+
+        let disguised = tmp("report.txt");
+        std::fs::copy(&pdf, &disguised).unwrap();
+        let out = Read {
+            path: disguised.to_str().unwrap().into(),
+            ..read("text_recognition", true)
+        }
+        .call(Ctx::default())
+        .await
+        .unwrap();
+        let file = &out.attachments[0];
+        assert_eq!(file.mime, "application/pdf");
+        assert_eq!(file.suffix(), ".pdf");
+        assert!(file.document());
+        std::fs::remove_file(disguised).unwrap();
 
         // rich 是用户配置说的，工具照做
         let out = read("rich_layout_recognition", true)
             .call(Ctx::default())
             .await
             .unwrap();
-        let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
+        let [Attachment { purpose, .. }] = &out.attachments[..] else {
             panic!("{:?}", out.attachments);
         };
-        assert_eq!(*purpose, Purpose::RichLayoutRecognition);
+        assert_eq!(purpose.unwrap(), Purpose::RichLayoutRecognition);
 
         // `off` / 模型不吃 `file` 块 → 不投递（正文说明），但文件信息仍在头区
         for (purpose, api) in [("off", true), ("text_recognition", false)] {
             let out = read(purpose, api).call(Ctx::default()).await.unwrap();
             let text = out.to_text();
             assert!(
-                matches!(&out.attachments[..], [Attachment::Preview(a)] if a.id.is_empty()),
+                out.attachments.is_empty() && matches!(&out.previews[..], [a] if a.id.is_empty()),
                 "{purpose}/{api}: {text}"
             );
             assert!(text.contains("\"purpose\": \"off\""), "{text}");
@@ -1356,10 +1396,10 @@ mod tests {
         .call(Ctx::default())
         .await
         .unwrap();
-        let [Attachment::File { purpose, .. }] = &out.attachments[..] else {
-            panic!("xlsx 该是 `Attachment::File`：{:?}", out.attachments);
+        let [Attachment { purpose, .. }] = &out.attachments[..] else {
+            panic!("xlsx 该是 `Attachment`：{:?}", out.attachments);
         };
-        assert_eq!(*purpose, Purpose::UserData);
+        assert_eq!(purpose.unwrap(), Purpose::UserData);
 
         // 纯文本不归文档那一档：照旧读全文（能 offset / limit / 被 edit）
         let md = tmp("doc.md");

@@ -310,6 +310,7 @@ fn format_reply(
     // 统一保存临时图，send_images 决定是否交给会话的图片通道投递。
     let mut figures: Vec<String> = Vec::new();
     let mut attachments = Vec::new();
+    let mut previews = Vec::new();
     for src in &reply.images {
         let Ok(data) = std::fs::read(src) else {
             continue;
@@ -325,27 +326,13 @@ fn format_reply(
         ) {
             Ok(path) => {
                 figures.push(path.display().to_string());
+                let mut file = crate::llm::Attachment::new(&path, mime, data.len() as u64, None);
+                file.name = format!("图 {}{ext}", figures.len());
                 if send_images {
-                    attachments.push(crate::tools::Attachment::Image {
-                        path,
-                        mime: mime.into(),
-                        size: data.len() as u64,
-                        dim: None,
-                    });
-                    continue;
+                    attachments.push(file);
+                } else {
+                    previews.push(file.preview());
                 }
-                attachments.push(crate::tools::Attachment::Preview(
-                    crate::llm::InputAttachment {
-                        id: path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        name: format!("图 {}{ext}", figures.len()),
-                        mime: mime.into(),
-                        size: data.len(),
-                    },
-                ));
             }
             Err(e) => crate::notice::warn(format!("{} 图副本写入失败: {e}", ctx.call.name)),
         }
@@ -388,6 +375,7 @@ fn format_reply(
             },
         ),
         attachments,
+        previews,
         // 代码抛异常（driver 给了 traceback）= 这次调用失败，界面标 ✗
         status: if reply_errored {
             Status::Failed
@@ -995,7 +983,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
             "code": src.display().to_string(), "_python": py, "_driver": FAKE_IMAGES
         });
         let out = reg.dispatch("exec", &args, ctx).await.unwrap();
-        let [crate::tools::Attachment::Preview(preview)] = &out.attachments[..] else {
+        let [preview] = &out.previews[..] else {
             panic!("exec 图只供界面预览：{out:?}");
         };
         let text = out.to_text();
@@ -1088,7 +1076,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         let out = reg.dispatch("desktop", &args, ctx).await.unwrap();
         assert!(out.body.content.starts_with("42"), "{out:?}");
         assert!(
-            matches!(out.attachments.as_slice(), [crate::tools::Attachment::Image {path, ..}] if path.is_file())
+            matches!(out.attachments.as_slice(), [crate::tools::Attachment {path, ..}] if path.is_file())
         );
         assert!(crate::tree::runtime(&tmp.join("session/children/desktop")).is_some());
     }

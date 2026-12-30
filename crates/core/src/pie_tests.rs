@@ -1,6 +1,5 @@
 //! Pie 集成测试，覆盖模型、工具、日志回放与多轮交互。
 use super::*;
-use crate::attachments::{FileEntry, FileKind};
 use crate::context::{INTERRUPTED_REPLY, is_error_turn};
 use crate::llm::Purpose;
 use crate::llm::{FunctionCall, Usage};
@@ -1397,8 +1396,8 @@ fn ui_and_inbox_are_scoped_to_one_session() {
     let (send, recv) = std::sync::mpsc::channel();
     a.on_ui(move |_| send.send(()).unwrap());
     b.on_ui(|_| {});
-    b.llm.ui.stream("same", "b".into());
-    a.llm.ui.stream("same", "a".into());
+    b.llm.ui().stream("same", "b".into());
+    a.llm.ui().stream("same", "a".into());
     assert_eq!(recv.try_iter().count(), 0);
     for session in [&a, &b] {
         session
@@ -1504,57 +1503,6 @@ fn cancelled_batch_skips_every_tool() {
     });
 }
 
-/// save → load 往返：消息（去掉旧 system 后重建）、title、turn_count、usage 都要活下来。
-#[test]
-fn downgrade_replaces_file_blocks_and_invalidates() {
-    let config = Config::default();
-    let path = tmp("downgrade.jsonl");
-    let mut s = Pie::create(&config, Some(path.as_path()), llm(), registry());
-    // 历史里两条消息各带一个 file 块 + 一个普通 text 块
-    s.push_message(Message {
-        role: "user".into(),
-        content: Some(Content::Parts(vec![
-            json!({"type": "text", "text": "看看这张图"}),
-            json!({"type": "file", "file_id": "file-abc"}),
-        ])),
-        synthetic: true,
-        ..Default::default()
-    });
-    s.push_message(Message {
-        role: "user".into(),
-        content: Some(Content::Parts(vec![
-            json!({"type": "file", "file_id": "file-xyz"}),
-        ])),
-        synthetic: true,
-        ..Default::default()
-    });
-    s.attachments.files.insert(
-        "file-1#user_data".into(),
-        FileEntry {
-            file_id: "file-abc".into(),
-            expires_at: Some(9_999_999_999),
-            kind: FileKind::Doc,
-        },
-    );
-
-    assert!(s.downgrade_file_blocks());
-    // file 块 → 文本占位；text 块原样（skip(1) 跳过开头的 system prompt）
-    for msg in s.session.context().messages().iter().skip(1) {
-        let Some(Content::Parts(parts)) = &msg.content else {
-            panic!("仍是 parts")
-        };
-        assert!(
-            parts.iter().all(|p| p["type"] != "file"),
-            "file 块应已换成占位"
-        );
-    }
-    // 记录被标失效 → 下次同图 / 同文档重传
-    assert_eq!(s.attachments.files["file-1#user_data"].expires_at, Some(0));
-    // 再调一次：已经没 file 块了 → 没改动
-    assert!(!s.downgrade_file_blocks());
-    let _ = std::fs::remove_file(&path);
-}
-
 #[test]
 fn blob_is_content_addressed_and_0600() {
     let _g = env_lock();
@@ -1582,24 +1530,6 @@ fn blob_is_content_addressed_and_0600() {
         assert_eq!(mode, 0o600, "图是用户数据，副本给 0o600");
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 缓存条目能不能直接用：只看到期时间（`None` = 服务端永久件；`Some(0)` = 已标失效）。
-///
-/// `base_url` / `key_fp` 不再进条目：缓存每次会话都跟**当前**端点 + 当前 key 的
-/// `GET /files` 对一次账，换了端点/key 的旧 id 自然查不到 → 掉出缓存 → 重传。
-#[test]
-fn image_entry_usability_depends_on_expiry_only() {
-    let entry = |expires_at: Option<i64>| FileEntry {
-        file_id: "f1".into(),
-        expires_at,
-        kind: FileKind::Image,
-    };
-    assert!(entry(None).usable(), "未记有效期 = 永久件");
-    assert!(entry(Some(config::now().as_secs() as i64 + 3600)).usable());
-    let soon = config::now().as_secs() as i64 + 30; // 不足 1 分钟余量
-    assert!(!entry(Some(soon)).usable(), "留 1 分钟余量，别卡在过期边缘");
-    assert!(!entry(Some(0)).usable(), "0 = 已被标失效");
 }
 
 /// 插件工具的裸 JSON（`session/state` 的 `data.tools`）跟着 `session.jsonl` 往返；
@@ -1642,14 +1572,9 @@ fn settle_output_skips_images_when_no_transport_is_available() {
         },
         ..Default::default()
     };
-    let mut s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput {
-        attachments: vec![Attachment::Image {
-            path: png.clone(),
-            mime: "image/png".into(),
-            size: 8,
-            dim: Some((13, 7)),
-        }],
+        attachments: vec![Attachment::new(&png, "image/png", 8, None)],
         ..ToolOutput::text("已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）")
     };
     let call = ToolCall {
@@ -1660,11 +1585,10 @@ fn settle_output_skips_images_when_no_transport_is_available() {
             arguments: "{}".into(),
         },
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (previews, files) = rt.block_on(s.files().settle_output(&call, &mut out));
+    let (previews, files) = s.settle_output(&call, &mut out);
     assert_eq!(previews.len(), 1, "关闭模型投递时依然保留图片预览");
     assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
-    assert!(s.attachments.files.is_empty(), "也不该留上传记录");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1705,67 +1629,6 @@ fn thinking_levels_follow_the_model_entry() {
     assert_eq!(s.reasoning_efforts(), ["none", "low", "high", "max"]);
 }
 
-/// 每个请求最多 20 个文档块（服务端硬限制，2026-11-29 实测）：超过就把**最老的**降级成
-/// 占位文本；图片块不动；`all_parts = true`（服务端已报 400 的兜底）时连认不出的 id 也算。
-#[test]
-fn document_budget_downgrades_the_oldest_parts() {
-    let _g = env_lock();
-    let config = Config::default();
-    let mut s = Pie::staging(&config, llm(), registry());
-    let push = |s: &mut Pie, id: &str| {
-        s.push_message(Message::user_with_attachments(
-            "",
-            &[Delivered::Uploaded {
-                file_id: id.to_string(),
-            }],
-        ));
-    };
-    for i in 0..21 {
-        let id = format!("file-doc{i}");
-        s.attachments.files.insert(
-            format!("{id}#x"),
-            FileEntry {
-                file_id: id.clone(),
-                expires_at: None,
-                kind: FileKind::Doc,
-            },
-        );
-        push(&mut s, &id);
-    }
-    // 一张图（`kind = Image`）不该被降级
-    push(&mut s, "file-img");
-    assert!(s.enforce_document_budget(false), "21 个文档 → 该降级最老的");
-    let file_parts: Vec<String> = s
-        .session
-        .context()
-        .messages()
-        .iter()
-        .filter_map(|m| match &m.content {
-            Some(Content::Parts(parts)) => Some(
-                parts
-                    .iter()
-                    .filter_map(|p| p.get("file_id").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
-            ),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert_eq!(file_parts.len(), 21, "降级一个、剩 20 个文档 + 1 张图");
-    assert!(!file_parts.iter().any(|i| i == "file-doc0"), "最老的被换掉");
-    assert!(file_parts.iter().any(|i| i == "file-img"), "图不动");
-    // 再压一次就没得压了
-    assert!(!s.enforce_document_budget(false), "已经不超了");
-
-    // 兜底：认不出哪些是文档（`attachments` 里没登记）也要能压
-    let mut blind = Pie::staging(&config, llm(), registry());
-    for i in 0..22 {
-        push(&mut blind, &format!("file-x{i}"));
-    }
-    assert!(blind.enforce_document_budget(true), "all_parts 兜底该降级");
-}
-
 /// 文档**没有内联退路**：`files.api = false` 时一份都不投递（不像图片能回退 base64）。
 ///
 /// 离线：`api = false` 压根走不到上传。
@@ -1784,17 +1647,16 @@ fn settle_output_never_inlines_documents() {
         },
         ..Default::default()
     };
-    let mut s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput {
-        attachments: vec![Attachment::File {
-            path: pdf.clone(),
-            mime: "application/pdf".into(),
-            size: 9,
-            purpose: Purpose::TextRecognition,
-        }],
+        attachments: vec![Attachment::new(
+            &pdf,
+            "application/pdf",
+            9,
+            Some(Purpose::TextRecognition),
+        )],
         ..ToolOutput::text("已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）")
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
     let call = ToolCall {
         id: "c1".into(),
         kind: "function".into(),
@@ -1803,7 +1665,7 @@ fn settle_output_never_inlines_documents() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = rt.block_on(s.files().settle_output(&call, &mut out));
+    let (_, delivered) = s.settle_output(&call, &mut out);
     assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1828,13 +1690,13 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
         files: config::FilesConfig {
             purpose: config::DocPurpose::Off,
             api: false,
-            // 内联那条路开着：能拿到 `Inline` 就证明这张图**真被解析成附件**了
+            // 内联开启时图片保留到请求构造阶段。
             image_fallback: true,
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, llm(), registry());
     let mut out = ToolOutput::text("ok");
     out.headers.push(("lines".into(), json!("1-1")));
     out.headers.push((
@@ -1854,8 +1716,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
             arguments: "{}".into(),
         },
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (previews, delivered) = rt.block_on(s.files().settle_output(&call, &mut out));
+    let (previews, delivered) = s.settle_output(&call, &mut out);
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].name, "x.png");
     let mut msg = Message::tool_result("c1", "shot", out.to_text());
@@ -1866,15 +1727,15 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
     let visible = visible_message(&replay).unwrap();
     assert_eq!(visible["attachments"][0]["name"], "x.png");
     assert_eq!(visible["text"], "ok");
-    assert!(matches!(
-        s.files().declared_attachment("shot", &json!({"path":"a.pdf", "purpose":"rich_layout_recognition"})),
-        Some(Attachment::Preview(card)) if card.name == "a.pdf" && card.id.is_empty()
+    let mut card = ToolOutput::text("");
+    card.headers.push((
+        "attachments".into(),
+        json!({"path":"a.pdf","purpose":"rich_layout_recognition"}),
     ));
-
-    assert!(
-        matches!(&delivered[..], [Delivered::Inline { .. }]),
-        "只该投递那张图（其余三条跳过）：{delivered:?}"
-    );
+    card.take_attachments(&config, "shot");
+    assert!(matches!(&card.previews[..],[a] if a.name=="a.pdf" && a.id.is_empty()));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].mime, "image/png");
     // 宿主消费的键摘掉了，别的键原样留着 —— 模型看到的文本里不能再有这一条
     assert!(
         !out.headers.iter().any(|(k, _)| k == "attachments"),
@@ -1886,15 +1747,9 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `files.api = false`（端点没有 Files API）+ `vision = true`（默认）+ `image_fallback = true`
-/// → **回退内联 base64**：`settle_output` 产出 `Delivered::Inline`，消息 content 是 `image_url` part。
-///
-/// ⚠ `image_fallback` 默认是 `true`（`[files] api` 默认也关着 → 图默认靠内联给模型），
-/// 所以这条退路现在要显式打开。
-///
-/// 用 `block_on` 而不是 `#[tokio::test]`：与旁边那个用例同款写法（不过这里没持环境锁）。
+/// `files.api = false`（端点没有 Files API）+ `image_fallback = true`
 #[test]
-fn settle_output_falls_back_to_inline_only_when_enabled() {
+fn settle_output_retains_local_image_for_request() {
     let _g = env_lock();
     let dir = std::env::temp_dir().join(format!("pie-settle-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1909,15 +1764,10 @@ fn settle_output_falls_back_to_inline_only_when_enabled() {
         },
         ..Default::default()
     };
-    let mut s = Pie::staging(&config, llm(), registry());
+    let s = Pie::staging(&config, llm(), registry());
     let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
     let mut out = ToolOutput {
-        attachments: vec![Attachment::Image {
-            path: png.clone(),
-            mime: "image/png".into(),
-            size: 8,
-            dim: Some((13, 7)),
-        }],
+        attachments: vec![Attachment::new(&png, "image/png", 8, None)],
         ..ToolOutput::text(text)
     };
     let call = ToolCall {
@@ -1928,21 +1778,10 @@ fn settle_output_falls_back_to_inline_only_when_enabled() {
             arguments: "{}".into(),
         },
     };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (_, delivered) = rt.block_on(s.files().settle_output(&call, &mut out));
+    let (_, delivered) = s.settle_output(&call, &mut out);
 
-    assert_eq!(delivered.len(), 1, "没有 Files API 就该内联");
-    assert!(
-        matches!(&delivered[0], Delivered::Inline { .. }),
-        "{delivered:?}"
-    );
-    assert!(s.attachments.files.is_empty(), "内联不上传，不该有记录");
-    let msg = Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered);
-    let Some(Content::Parts(parts)) = &msg.content else {
-        panic!("内联后该是 parts：{:?}", msg.content);
-    };
-    assert!(parts.iter().any(|p| p["type"] == "image_url"), "{parts:?}");
-    assert!(parts.iter().any(|p| p["type"] == "text"), "{parts:?}");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes().unwrap(), fs::read(&png).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1958,8 +1797,18 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
         },
         ..Default::default()
     };
-    let mut s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
-    let path = s.files().store_copy(b"bytes", ".png").expect("副本该落盘");
+    let s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
+    let path = s
+        .config
+        .storage
+        .store(
+            Some(&s.session.path),
+            config::StoreType::Blob {
+                data: b"bytes",
+                ext: ".png",
+            },
+        )
+        .expect("副本该落盘");
     assert!(
         path.starts_with(dir.join("s").join("files")),
         "落到会话目录：{}",
@@ -1967,7 +1816,16 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
     );
     assert!(path.exists());
     assert_eq!(
-        s.files().store_copy(b"bytes", ".png").expect("再来一次"),
+        s.config
+            .storage
+            .store(
+                Some(&s.session.path),
+                config::StoreType::Blob {
+                    data: b"bytes",
+                    ext: ".png"
+                }
+            )
+            .expect("再来一次"),
         path,
         "内容寻址：同内容就同一份"
     );
@@ -1979,50 +1837,24 @@ fn store_copy_lands_in_the_session_dir_regardless_of_files_api() {
 #[test]
 fn store_copy_lands_under_a_staging_session_too() {
     let _g = env_lock();
-    let mut s = session();
-    let path = s.files().store_copy(b"bytes", ".jpg").expect("跟会话落盘");
+    let s = session();
+    let path = s
+        .config
+        .storage
+        .store(
+            Some(&s.session.path),
+            config::StoreType::Blob {
+                data: b"bytes",
+                ext: ".jpg",
+            },
+        )
+        .expect("跟会话落盘");
     assert!(
         path.starts_with(&s.session.path),
         "该落在会话目录下：{} vs {}",
         path.display(),
         s.session.path.display()
     );
-}
-
-/// 没开 `files.api`（或模型不支持）时不上传，但**会话里的副本照落**（那就是原件）；
-/// 全局池 `files/` 不该因此多出一份。
-///
-/// 用 `block_on` 而不是 `#[tokio::test]`：环境锁的 guard 不能跨 await 持有。
-#[test]
-fn ensure_image_file_is_none_when_disabled() {
-    let _g = env_lock();
-    let dir = pie_dir_tmp("disabled");
-    let config = Config {
-        files: config::FilesConfig {
-            api: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut s = Pie::create(&config, Some(dir.join("s").as_path()), llm(), registry());
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    assert!(
-        rt.block_on(s.files().ensure_image_file(b"bytes", "image/png"))
-            .is_none()
-    );
-    assert!(s.attachments.files.is_empty());
-    assert!(
-        std::fs::read_dir(dir.join("s").join("files"))
-            .map(|d| d.count())
-            .unwrap_or(0)
-            == 1,
-        "不开上传也要留一份会话里的副本"
-    );
-    assert!(
-        !storage().files().exists(),
-        "全局池只给没有会话语境的裸 `Ctx` 兜底"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3816,6 +3648,573 @@ mod audit_replay {
     use super::*;
     use crate::{Attach, Brief, Inherit, Name, Pie};
     use std::io::Write;
+
+    fn local_files(messages: &[Message]) -> Vec<&Attachment> {
+        messages
+            .iter()
+            .filter_map(|m| match &m.content {
+                Some(Content::Parts(parts)) => Some(parts),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                ContentPart::Attachment(file) => Some(file),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn attachments_follow_promotion_move_and_independent_fork() {
+        let mut case = Case::new("files-move");
+        case.0.context_window = Some(8192);
+        case.0.files.api = true;
+        case.0.files.purpose = config::DocPurpose::Rich;
+        let root = &case.0.storage.root;
+        let source = root.join("report.pdf");
+        fs::write(&source, b"%PDF-1.7").unwrap();
+        let mut pie = Pie::new(case.0.clone()).unwrap();
+        pie.turn(
+            vec![Message::user(vec![
+                ContentPart::Text("第一段".into()),
+                ContentPart::Attachment(Attachment::from(&source).unwrap()),
+                ContentPart::Text("文件 \"A\" 的第二段".into()),
+            ])],
+            Some(0),
+            None,
+            RequestOptions::default(),
+        )
+        .await
+        .unwrap();
+        fs::remove_file(source).unwrap();
+        let path = pie.session.path.clone();
+        let file = local_files(pie.session.context().messages())[0];
+        assert!(file.path.starts_with(&path) && file.path.is_file());
+        assert_eq!(file.purpose, Some(Purpose::RichLayoutRecognition));
+        pie.save().unwrap();
+        let target = root.join("moved");
+        let saved = pie.session.path.clone();
+        assert!(
+            local_files(pie.session.context().messages())[0]
+                .path
+                .starts_with(&saved)
+        );
+        drop(pie);
+        fs::rename(&saved, &target).unwrap();
+        let log = fs::read_to_string(target.join(crate::entry::FILE)).unwrap();
+        assert!(log.contains("files/file-") && !log.contains("file_id") && !log.contains("base64"));
+        assert!(!log.contains(&saved.display().to_string()));
+        case.0.files.purpose = config::DocPurpose::Text;
+        let parent = case.open(&target);
+        let history = parent.session.history();
+        let file = local_files(&history)[0];
+        assert!(file.path.starts_with(&target));
+        assert_eq!(file.purpose, Some(Purpose::RichLayoutRecognition));
+        let visible = visible_message(history.last().unwrap()).unwrap();
+        assert_eq!(visible["text"], "第一段\n文件 \"A\" 的第二段");
+        let mut child = case.make("independent");
+        child.inherit(&history, None);
+        child.save().unwrap();
+        drop(parent);
+        fs::remove_dir_all(target).unwrap();
+        let child_path = child.session.path.clone();
+        drop(child);
+        let child = case.open(&child_path);
+        let file = local_files(child.session.context().messages())[0];
+        assert_eq!(file.bytes().unwrap(), b"%PDF-1.7");
+        assert_eq!(file.purpose, Some(Purpose::RichLayoutRecognition));
+    }
+
+    #[test]
+    fn attachment_names_do_not_determine_identity_or_order() {
+        let case = Case::new("file-text");
+        let pie = case.make("main");
+        let input = |data: &[u8]| InputFile {
+            name: "same.rs".into(),
+            data: Some(data.to_vec()),
+        };
+        let msg = pie
+            .input_message("compare", vec![input(b"a"), input(b"b"), input(b"a")])
+            .unwrap();
+        let files = local_files(std::slice::from_ref(&msg));
+        assert_eq!(files.len(), 3);
+        assert_ne!(files[0].path, files[1].path);
+        assert_eq!(files[0].path, files[2].path);
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(file.preview(), msg.attachments[i]);
+            assert_eq!(file.name, "same.rs");
+            assert!(file.path.is_file());
+        }
+        for data in [vec![0], vec![255], vec![1; 256 * 1024 + 1]] {
+            assert!(pie.input_message("", vec![input(&data)]).is_err());
+        }
+    }
+
+    #[test]
+    fn untrusted_json_cannot_read_local_files() {
+        let case = Case::new("file-untrusted");
+        let dir = &case.0.storage.root;
+        let raw = json!({"type":"attachment","path":"../keys","name":"keys","size":99,"mime":"text/plain"});
+        let mut msg: Message =
+            serde_json::from_value(json!({"role":"user","content":[raw]})).unwrap();
+        assert!(local_files(std::slice::from_ref(&msg)).is_empty());
+        assert!(!msg.to_api().to_string().contains("keys"));
+        assert!(msg.content.as_mut().unwrap().resolve(dir).is_err());
+        let mut content=Content::from_value(json!([{"type":"attachment","path":"files/file-0123456789abcdef.txt","name":"keys","size":1,"mime":"text/plain"}])).unwrap();
+        content.resolve(dir).unwrap();
+        let msg = Message::user(content);
+        let file = local_files(std::slice::from_ref(&msg))[0];
+        fs::create_dir(dir.join("files")).unwrap();
+        fs::write(&file.path, b"a").unwrap();
+        assert!(file.bytes().is_err(), "corrupt copy");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&file.path).unwrap();
+            std::os::unix::fs::symlink(dir.join("private"), &file.path).unwrap();
+            assert!(file.bytes().is_err());
+        }
+    }
+
+    const OK: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+    const CHAT: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
+    const EMPTY: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"data\":[]}";
+    fn remote(case: &mut Case, responses: Vec<&str>) -> std::sync::mpsc::Receiver<Value> {
+        let (base_url, requests) = crate::llm::tests::recording_endpoint(responses);
+        case.0.base_url = base_url;
+        case.0.api_key = "fixture".into();
+        case.0.files.api = true;
+        case.0.context_window = Some(8192);
+        case.0.max_retries = 0;
+        case.0.timeout_seconds = 3.;
+        requests
+    }
+    fn fixture(case: &Case, name: &str, data: &[u8]) -> Attachment {
+        let path = case.0.storage.root.join(name);
+        fs::write(&path, data).unwrap();
+        Attachment::from(path).unwrap()
+    }
+    #[tokio::test]
+    async fn attachment_cache_deduplicates_clones_and_invalidates_on_delete() {
+        let mut c = Case::new("cache");
+        let reply = |id: &str| format!("{OK}{}", json!({"id":id}));
+        let _rx = remote(
+            &mut c,
+            vec![
+                EMPTY,
+                &reply("first"),
+                &reply("rich"),
+                OK,
+                &reply("after-delete"),
+                EMPTY,
+                &reply("new-key"),
+            ],
+        );
+        let client = LlmClient::new(&c.0).unwrap();
+        let other = client.clone();
+        let mut a = fixture(&c, "a.pdf", b"%PDF");
+        let b = fixture(&c, "b.pdf", b"%PDF");
+        let (x, y) = tokio::join!(client.files.upload(&a), other.files.upload(&b));
+        assert_eq!(x.unwrap().id, "first");
+        assert_eq!(y.unwrap().id, "first");
+        a.purpose = Some(Purpose::RichLayoutRecognition);
+        assert_eq!(other.files.upload(&a).await.unwrap().id, "rich");
+        client.files.delete("first").await.unwrap();
+        assert_eq!(other.files.upload(&b).await.unwrap().id, "after-delete");
+        c.0.api_key = "another".into();
+        assert_eq!(
+            LlmClient::new(&c.0)
+                .unwrap()
+                .files
+                .upload(&b)
+                .await
+                .unwrap()
+                .id,
+            "new-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachments_recover_only_missing_id_even_when_error_is_vague() {
+        for vague in [false, true] {
+            let mut c = Case::new(if vague { "vague" } else { "explicit" });
+            let record = |data: &[u8], id: &str, prefix: &str| {
+                json!({
+                    "filename": format!("{prefix}-{}.png",config::hash_id(data)),
+                    "purpose": "user_data", "id": id
+                })
+            };
+            let live = record(b"right", "file-12", "img");
+            let cold = format!(
+                "{OK}{}",
+                json!({"data":[record(b"left","file-1","file"),live]})
+            );
+            let failure = format!(
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nfile_ids do not exist {}",
+                if vague { "" } else { "file-1" }
+            );
+            let sync = format!("{OK}{}", json!({"data":[live]}));
+            let replacement = format!("{OK}{}", json!({"id":"new-id"}));
+            let mut responses = vec![cold.as_str(), &failure];
+            if vague {
+                responses.push(&sync)
+            }
+            responses.extend([replacement.as_str(), CHAT]);
+            let requests = remote(&mut c, responses);
+            let mut p = c.make("main");
+            let parts = vec![
+                ContentPart::Text("a".into()),
+                ContentPart::Attachment(fixture(&c, "same.png", b"left")),
+                ContentPart::Text("b".into()),
+                ContentPart::Attachment(fixture(&c, "other.png", b"right")),
+            ];
+            let user = Message::user(parts);
+            let out = p
+                .turn(
+                    vec![user],
+                    None,
+                    None,
+                    RequestOptions::default().with_stream(Some(false)),
+                )
+                .await
+                .unwrap();
+            assert_eq!((out.steps, out.calls), (1, 1));
+            let first = requests.try_recv().unwrap();
+            let second = requests.try_recv().unwrap();
+            let before = &first["messages"][1]["content"];
+            let after = &second["messages"][1]["content"];
+            assert_eq!(before[1]["file_id"], "file-1");
+            assert_eq!(after[1]["file_id"], "new-id");
+            assert_eq!(after[3]["file_id"], "file-12");
+            assert_eq!(after[0]["text"], "a");
+            assert_eq!(after[2]["text"], "b");
+            assert_eq!(local_files(out.context.messages()).len(), 2);
+            let log = fs::read_to_string(p.session.path.join(crate::entry::FILE)).unwrap();
+            assert!(!log.contains("file_id") && !log.contains("new-id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn document_budget_skips_uploads_and_preserves_the_snapshot() {
+        let mut c = Case::new("budget");
+        let uploaded = format!("{OK}{}", json!({"id":"recent"}));
+        let requests = remote(&mut c, vec![EMPTY, &uploaded, CHAT]);
+        let client = LlmClient::new(&c.0).unwrap();
+        let first = fixture(&c, "first.pdf", b"first");
+        let recent = fixture(&c, "recent.pdf", b"recent");
+        let mut messages = vec![Message::user(vec![ContentPart::Attachment(first)])];
+        messages.push(Message::user(vec![
+            ContentPart::Attachment(recent.clone());
+            20
+        ]));
+        let before = json!(messages);
+        client
+            .complete(
+                &messages,
+                &[],
+                RequestOptions::default().with_stream(Some(false)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(request["messages"][1]["content"][0]["file_id"], "recent");
+        assert_eq!(json!(messages), before);
+        let over = Message::user(vec![ContentPart::Attachment(recent); 21]);
+        let e = client
+            .complete(&[over], &[], RequestOptions::default(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("20"));
+    }
+
+    #[tokio::test]
+    async fn failed_uploads_fall_back_in_place_for_file_only_input() {
+        let mut c = Case::new("inline-fallback");
+        let unavailable = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nnot enabled";
+        let requests = remote(&mut c, vec![EMPTY, unavailable, unavailable, CHAT]);
+        let pie = c.make("main");
+        let input = |name: &str, data: &[u8]| InputFile {
+            name: name.into(),
+            data: Some(data.to_vec()),
+        };
+        let msg = pie
+            .input_message(
+                "",
+                vec![
+                    input("code.rs", b"fn main() {}"),
+                    input("image.png", include_bytes!("../../app/icons/icon.png")),
+                ],
+            )
+            .unwrap();
+        pie.llm
+            .complete(
+                [&msg],
+                &[],
+                RequestOptions::default().with_stream(Some(false)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let request = requests.try_recv().unwrap();
+        let parts = request["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0]["text"].as_str().unwrap().contains("fn main() {}"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(!json!(msg).to_string().contains("base64"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_error_without_a_reliable_listing_does_not_reupload() {
+        let mut c = Case::new("no-blind-retry");
+        let failed = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nfile_ids do not exist";
+        let uploaded = format!("{OK}{}", json!({"id":"paid"}));
+        let malformed = format!("{OK}{}", json!({"unexpected":true}));
+        let requests = remote(&mut c, vec![EMPTY, &uploaded, failed, &malformed]);
+        let client = LlmClient::new(&c.0).unwrap();
+        let doc = Message::user(vec![ContentPart::Attachment(fixture(
+            &c, "paid.pdf", b"%PDF",
+        ))]);
+        let err = client
+            .complete(
+                [&doc],
+                &[],
+                RequestOptions::default().with_stream(Some(false)),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_stale_file_error());
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_uploads_preserve_text_and_only_omit_historical_documents() {
+        let mut c = Case::new("disabled");
+        let requests = remote(&mut c, vec![CHAT]);
+        c.0.files.api = false;
+        let client = LlmClient::new(&c.0).unwrap();
+        let doc = Message::user(vec![ContentPart::Attachment(fixture(&c, "x.pdf", b"%PDF"))]);
+        let opts = RequestOptions::default().with_stream(Some(false));
+        assert!(client.complete([&doc], &[], opts, |_| {}).await.is_err());
+        let current = Message::user(vec![
+            ContentPart::Attachment(fixture(&c, "a.txt", b"abc")),
+            ContentPart::Attachment(fixture(&c, "b.png", b"hi")),
+        ]);
+        client
+            .complete([&doc, &current], &[], opts, |_| {})
+            .await
+            .unwrap();
+        let req = requests.try_recv().unwrap();
+        assert!(
+            req["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("关闭")
+        );
+        assert!(
+            req["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("abc")
+        );
+        assert_eq!(
+            req["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,aGk="
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_text_upload_is_replaced_once_and_keeps_both_names_when_streaming() {
+        let mut c = Case::new("expired-code");
+        let expired = json!({
+            "id":"expired", "filename":format!("file-{}.txt",config::hash_id(b"same")),
+            "purpose":"user_data","expires_at":1
+        });
+        let requests = remote(
+            &mut c,
+            vec![
+                &format!("{OK}{}", json!({"data":[expired]})),
+                &format!("{OK}{}", json!({"id":"first"})),
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nfile not found: first",
+                &format!("{OK}{}", json!({"id":"second"})),
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ],
+        );
+        let client = LlmClient::new(&c.0).unwrap();
+        let msg = Message::user(vec![
+            ContentPart::Attachment(fixture(&c, "x.rs", b"same")),
+            ContentPart::Text("vs".into()),
+            ContentPart::Attachment(fixture(&c, "y.py", b"same")),
+        ]);
+        client
+            .complete(
+                [&msg],
+                &[],
+                RequestOptions::default().with_stream(Some(true)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        for id in ["first", "second"] {
+            let parts = &requests.try_recv().unwrap()["messages"][0]["content"];
+            assert!(parts[0]["text"].as_str().unwrap().contains("x.rs"));
+            assert_eq!(parts[1]["file_id"], id);
+            assert_eq!(parts[2]["text"], "vs");
+            assert!(parts[3]["text"].as_str().unwrap().contains("y.py"));
+            assert_eq!(parts[4]["file_id"], id);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_copy_and_disabled_parsing_do_not_trigger_remote_reads() {
+        let mut c = Case::new("missing");
+        let requests = remote(&mut c, vec![CHAT]);
+        c.0.files.purpose = config::DocPurpose::Off;
+        let client = LlmClient::new(&c.0).unwrap();
+        let mut doc = fixture(&c, "saved.pdf", b"pdf");
+        doc.purpose = Some(Purpose::RichLayoutRecognition);
+        let old = Message::user(vec![ContentPart::Attachment(doc)]);
+        let file = fixture(&c, "missing.txt", b"hi");
+        fs::remove_file(&file.path).unwrap();
+        let missing = Message::user(vec![ContentPart::Attachment(file)]);
+        let opts = RequestOptions::default().with_stream(Some(false));
+        assert!(
+            client
+                .complete([&missing], &[], opts, |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing.txt")
+        );
+        client
+            .complete([&old, &missing, &Message::user("next")], &[], opts, |_| {})
+            .await
+            .unwrap();
+        let req = requests.try_recv().unwrap();
+        assert!(
+            req["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("关闭")
+        );
+        assert!(
+            req["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("missing.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_uploads_between_turns_suppresses_document_replay() {
+        let mut c = Case::new("disable-on-resume");
+        let requests = remote(&mut c, vec![CHAT]);
+        let mut pie = c.make("main");
+        let original = Message::user(vec![ContentPart::Attachment(fixture(
+            &c, "paid.pdf", b"%PDF",
+        ))]);
+        pie.turn(vec![original], Some(0), None, RequestOptions::default())
+            .await
+            .unwrap();
+        pie.config.files.api = false;
+        let result = pie
+            .turn(
+                "next",
+                None,
+                None,
+                RequestOptions::default().with_stream(Some(false)),
+            )
+            .await
+            .unwrap();
+        let request = requests.try_recv().unwrap();
+        assert!(
+            request["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("关闭")
+        );
+        assert_eq!(
+            local_files(result.context.messages())[0].bytes().unwrap(),
+            b"%PDF"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_document_limit_only_changes_the_retry_body() {
+        let mut c = Case::new("old-limit");
+        let requests = remote(
+            &mut c,
+            vec![
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nToo many documents: max 20 file parts per request, got 21",
+                CHAT,
+            ],
+        );
+        let client = LlmClient::new(&c.0).unwrap();
+        let raw = json!({"type":"file","file_id":"old"});
+        let old = Message::user(vec![ContentPart::Raw(raw.clone()); 21]);
+        let before = json!(old);
+        client
+            .complete(
+                [&old, &Message::user("next")],
+                &[],
+                RequestOptions::default().with_stream(Some(false)),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.try_recv().unwrap()["messages"][0]["content"][0],
+            raw
+        );
+        let retry = requests.try_recv().unwrap();
+        assert_eq!(retry["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(retry["messages"][0]["content"][1], raw);
+        assert_eq!(json!(old), before);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_files_sync_keeps_the_local_copy() {
+        use tokio::{
+            io::AsyncReadExt,
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Case::new("cancel");
+        c.0.base_url = format!("http://{}", listener.local_addr().unwrap());
+        c.0.api_key = "fixture".into();
+        c.0.files.api = true;
+        c.0.context_window = Some(8192);
+        let mut pie = c.make("main");
+        let cancel = pie.cancel_handle();
+        let msg = Message::user(vec![ContentPart::Attachment(fixture(
+            &c, "note.txt", b"hello",
+        ))]);
+        let run = pie.turn(vec![msg], None, None, RequestOptions::default());
+        let stop = async {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut header = [0; 10];
+            conn.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header, b"GET /files");
+            cancel.cancel();
+            conn
+        };
+        let (result, _conn) = timeout(Duration::from_secs(3), async { tokio::join!(run, stop) })
+            .await
+            .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.status, crate::event::TurnStatus::Cancelled);
+        assert_eq!(
+            local_files(result.context.messages())[0].bytes().unwrap(),
+            b"hello"
+        );
+    }
 
     struct Case(Config);
     impl Case {

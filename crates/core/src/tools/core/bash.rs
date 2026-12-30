@@ -969,6 +969,7 @@ impl Tool for Bash {
             headers: Header::new(),
             body,
             attachments: Vec::new(),
+            previews: Vec::new(),
             status,
         })
     }

@@ -369,7 +369,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 | `body.spill` | 宿主 | 工具**自己**落的全文：正文只给预览；宿主认它（渲染 `saved`、保住不被 gc 回收），**不再截断、也不再落第二份** |
 | `limits` | 宿主 | 落盘预算（形状同内置 `bash` 的 `_max_lines` / `_max_bytes`）。`{"lines": 0}` = **全文落盘、正文空**（“模型自己去 `read`”）。缺省 `2000 行 / 128 KB`；`body.spill` 在时忽略 |
 | `state` | 宿主 | **整份覆盖** `meta["state"][<tool>]`，下次调用经 stdin 的 `state` 递回（跟着会话走，`-r` 还在）；模型看不到 |
-| `attachments` | 宿主 | 路径 / 路径数组 / `{"path":…,"purpose":…}` → `Session::settle_output`，与 `read` 同一条投递路；模型看不到 |
+| `attachments` | 宿主 | 路径 / 路径数组 / `{"path":…,"purpose":…}` → `ToolOutput::take_attachments` 校验图片和文档，`Pie::settle_output` 保存副本。声明本身不进模型请求 |
 | `meta` | 模型 | 工具自定义的头区键，**宿主负责渲染**（`header!` 块）。撞上宿主保留键（`state` / `attachments` / `saved` / `bytes` / `status` / `timeout_secs`）→ **只丢那一键 + 告警** |
 
 ### 8.3 为什么不是 `header!` 帧（v1 → v2 的拍板）
@@ -401,7 +401,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 | `body` | `body.content`（经 `ToolBody::fit`，除非给了 `body.spill`） |
 | `body.spill` | `body.spill`（→ `saved` / `bytes` 键 + `Compaction::tool(path)`） |
 | `state` | 进 `headers`，随后被 `aturn` 的 `header::take` 收进会话状态 |
-| `attachments` | 进 `headers`，随后被 `settle_output` 的 `header::take` 收成附件 |
+| `attachments` | 进 `headers`，随后由 `ToolOutput::take_attachments` 提取，生成投递附件或仅供展示的预览 |
 | exit code | `status` |
 
 ---

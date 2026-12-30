@@ -120,7 +120,7 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 - 每连接最多暂存 12 个文件、合计 32 MiB。每条消息的上传件和工作区引用合计不超过 12 个。有附件时允许 `input: ""`。
 - `workspace/files` 返回会话当前目录下的 `files` 相对路径和 `truncated`，遵守忽略规则，最多 20,000 项。将所选路径放进 `turn/start` 的 `workspace_files` 数组。引用只传路径，读内容仍由模型调用工具。
 - `attachment/remove` 传 `session_id` 和 `attachment_id`，释放未发送的暂存件。关闭会话或断连也会释放。启动回合会消费暂存 ID，失败后再次发送需重新分块。客户端等收到用户的 `message/completed` 再清除草稿。
-- `turn/before` 检查用户正文后才投递附件。真实用户消息的 `attachments` 包含 `id`、`name`、`mime`、`size`。工作区引用以 `mime: "workspace"` 表示。原始字节不随历史快照返回。
+- `turn/before` 检查用户正文后才投递附件。真实用户消息的 `attachments` 包含 `id`、`name`、`mime`、`size`。`id` 是会话副本文件名，与远端文件 ID 分开。工作区引用以 `mime: "workspace"` 和空 `id` 表示。原始字节不随历史快照返回。
 - 工具结果的 `attachments` 也使用这四个字段。客户端按 `call_id` 关联 `message/completed` 和历史里的工具结果。图片可按需加载，文档显示文件名和大小，空 `id` 仅代表文件信息。预览可用不代表模型已收到文件。
 - 子任务预览先调用 `task/history`，再把返回的 `full` 作为 `attachment/preview` 的 `target`，仍传主会话的 `session_id`。仅能读取该子任务可见历史中的图片。
 - `attachment/preview` 传 `session_id`、`attachment_id`、可选的 `offset`，使用传完的临时 ID 或历史中的图片 ID。响应含 `mime`、`size`、下一次的 `offset` 和 Base64 `data`，读取至 `offset == size`。

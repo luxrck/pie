@@ -1,5 +1,5 @@
 //! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
-use crate::attachments::{Attachments, Files};
+use crate::llm::{Attachment, ContentPart, InputAttachment};
 use crate::session::{
     STAGING_DIR, Session, first_line, path_name_hint, timestamp, visible_message,
 };
@@ -14,8 +14,7 @@ use crate::cancel::{CANCEL_TEXT, Cancel};
 use crate::config::{self, Config, FollowUpMode};
 use crate::entry::EntryData;
 use crate::llm::{
-    Compaction, Content, Delivered, LlmClient, LlmError, LlmResult, Message, RequestOptions,
-    ToolCall,
+    Compaction, Content, LlmClient, LlmError, LlmResult, Message, RequestOptions, ToolCall,
 };
 use crate::op::Op;
 use crate::state::State;
@@ -24,7 +23,7 @@ use crate::tools::{self, Ctx, Registry, Status, ToolHandle, ToolOutput};
 
 use crate::event::{Event, EventBus, Subscription, Topic};
 
-use crate::context::{self, Context, ERROR_TURN_PREFIX, MAX_DOCUMENT_PARTS};
+use crate::context::{self, Context, ERROR_TURN_PREFIX};
 
 use crate::turn::{
     Draft, FollowUp, InputFile, Progress, Request, Step, Turn, TurnInput, TurnOutput,
@@ -74,8 +73,6 @@ pub struct Pie {
     pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
     pub inbox: crate::inbox::Inbox,
     pub follow_up: FollowUp,
-    /// 附件登记（`file_id` 缓存 + 文档预算流水）——见 [`Attachments`]。
-    attachments: Attachments,
     /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
     model_infos: Option<ModelCatalog>,
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
@@ -142,7 +139,7 @@ impl Pie {
 
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
     pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
-        let infos = self.llm.fetch_models().await?;
+        let infos = self.llm.models().await?;
         self.model_catalog(std::sync::Arc::new(infos.into()));
         Ok(self.model_ids().unwrap_or_default())
     }
@@ -570,7 +567,34 @@ impl Pie {
         history: &[Message],
         fork: Option<(crate::entry::Fork, Option<String>)>,
     ) {
-        self.session.inherit(history, fork);
+        // 有本地附件的前缀在派生时物化，子会话不再依赖父日志或其 files/。
+        let has_files = history.iter().any(|msg| {
+            matches!(&msg.content, Some(Content::Parts(parts))
+                if parts.iter().any(|p| matches!(p, ContentPart::Attachment(_))))
+        });
+        if has_files {
+            let mut local = history.to_vec();
+            for message in &mut local {
+                let Some(Content::Parts(parts)) = &mut message.content else {
+                    continue;
+                };
+                for part in parts {
+                    let ContentPart::Attachment(file) = part else {
+                        continue;
+                    };
+                    // Copy even when uploads are disabled. A fork keeps the original purpose.
+                    if let Err(err) = self.store_file(file) {
+                        crate::notice::warn(err.to_string());
+                        let id = file.preview().id;
+                        message.attachments.retain(|a| a.id != id);
+                        *part = ContentPart::Text(format!("[附件缺失：{}]", file.name));
+                    }
+                }
+            }
+            self.session.inherit(&local, None);
+        } else {
+            self.session.inherit(history, fork);
+        }
         self.bus.set_ctx(self.ctx());
     }
 
@@ -672,7 +696,7 @@ impl Pie {
     }
 
     pub fn on_ui(&self, f: impl Fn(crate::ui::Msg) + Send + Sync + 'static) {
-        self.llm.ui.install(f)
+        self.llm.ui().install(f)
     }
 
     /// Subscribe to a domain event. Keep the returned subscription alive.
@@ -755,30 +779,149 @@ impl Pie {
         self.registry.handle(name, ctx)
     }
 
-    fn files(&mut self) -> Files<'_> {
-        Files {
-            config: &self.config,
-            llm: &self.llm,
-            cancel: &self.cancel,
-            path: &self.session.path,
-            attachments: &mut self.attachments,
+    fn input_message(&self, text: &str, files: Vec<InputFile>) -> Result<Message, LlmError> {
+        if files.is_empty() {
+            return Ok(Message::user(text));
         }
+        let mut parts = vec![ContentPart::Text(text.into())];
+        let mut metadata = Vec::new();
+        for InputFile { name, data } in files {
+            let Some(data) = data else {
+                let cwd = self.config.effective_cwd();
+                let path = cwd.join(&name);
+                if !Path::new(&name)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    || !path.is_file()
+                    || !path
+                        .canonicalize()
+                        .is_ok_and(|p| cwd.canonicalize().is_ok_and(|root| p.starts_with(root)))
+                {
+                    return Err(LlmError::Protocol(format!("工作区文件已失效：{name}")));
+                }
+                parts.push(ContentPart::Text(format!(
+                    "工作区文件（需要时使用 read 读取）：{name:?}"
+                )));
+                metadata.push(InputAttachment {
+                    id: String::new(),
+                    name,
+                    mime: "workspace".into(),
+                    size: 0,
+                });
+                continue;
+            };
+            if name.is_empty() || name.contains(['/', '\\']) {
+                return Err(LlmError::Protocol("非法附件名".into()));
+            }
+            let ext = Attachment::extension(Path::new(&name));
+            let mime = config::mime_of_ext(&ext).unwrap_or("text/plain");
+            let mut file = Attachment::new(Path::new(&name), mime, data.len() as u64, None);
+            let fail = |why: &str| LlmError::Protocol(format!("{name}：{why}"));
+            if mime.starts_with("image/") {
+                let reader = image::ImageReader::new(std::io::Cursor::new(&data))
+                    .with_guessed_format()
+                    .map_err(|_| fail("图片格式无效"))?;
+                if reader.format().map(|f| f.to_mime_type()) != Some(mime)
+                    || reader.into_dimensions().is_err()
+                {
+                    return Err(fail("图片损坏或格式与扩展名不符"));
+                }
+                if !self.config.files.api
+                    && (!self.config.files.image_fallback
+                        || data.len() > crate::llm::INLINE_MAX_BYTES)
+                {
+                    return Err(fail("图片需要启用上传或内联且不超过 8 MiB"));
+                }
+            } else if file.document() {
+                if !self.config.files.api || self.config.files.purpose == config::DocPurpose::Off {
+                    return Err(fail("文档需要启用 [files] api 和文档解析"));
+                }
+            } else {
+                crate::llm::validate_text(&data).map_err(|e| fail(&e.to_string()))?;
+            }
+            file.purpose = file.effective_purpose(&self.config.files);
+            file.path = self
+                .config
+                .storage
+                .store(
+                    Some(&self.session.path),
+                    config::StoreType::Blob {
+                        data: &data,
+                        ext: file.suffix(),
+                    },
+                )
+                .map_err(|e| fail(&e.to_string()))?;
+            metadata.push(file.preview());
+            parts.push(ContentPart::Attachment(file));
+        }
+        Ok(Message {
+            attachments: metadata,
+            ..Message::user(parts)
+        })
+    }
+
+    fn store_file(&self, file: &mut Attachment) -> Result<(), LlmError> {
+        if file.name.is_empty() || file.name.contains(['/', '\\']) {
+            return Err(LlmError::Protocol("非法附件名".into()));
+        }
+        file.path = self
+            .config
+            .storage
+            .store(
+                Some(&self.session.path),
+                config::StoreType::Attachment(file),
+            )
+            .map_err(|e| LlmError::Protocol(format!("无法保存附件 {}: {e}", file.name)))?;
+        Ok(())
+    }
+
+    fn settle_output(
+        &self,
+        call: &ToolCall,
+        out: &mut ToolOutput,
+    ) -> (Vec<InputAttachment>, Vec<Attachment>) {
+        out.take_attachments(&self.config, &call.function.name);
+        let mut previews = std::mem::take(&mut out.previews);
+        let mut delivered = Vec::new();
+        for mut file in std::mem::take(&mut out.attachments) {
+            if file.document()
+                && (!self.config.files.api || self.config.files.purpose == config::DocPurpose::Off)
+            {
+                previews.push(InputAttachment::document_card(
+                    &file.path, &file.mime, file.size,
+                ));
+                continue;
+            }
+            file.purpose = file.effective_purpose(&self.config.files);
+            if let Err(e) = self.store_file(&mut file) {
+                crate::notice::warn(e.to_string());
+                continue;
+            }
+            previews.push(file.preview());
+            if self.config.files.api
+                || (file.mime.starts_with("image/")
+                    && self.config.files.image_fallback
+                    && file.size <= crate::llm::INLINE_MAX_BYTES as u64)
+                || (!file.document() && !file.mime.starts_with("image/"))
+            {
+                delivered.push(file);
+            }
+        }
+        (previews, delivered)
     }
 
     /// 仅在用户消息真正写入历史时确认消费。附件错误不会留下空的 user。
-    async fn accept_user(
+    fn accept_user(
         &mut self,
         text: &str,
         files: Vec<InputFile>,
         id: Option<String>,
         mode: Option<FollowUpMode>,
     ) -> Result<(), LlmError> {
-        let cancel = self.cancel.clone();
-        let mut inputs = self.files();
-        let result = tokio::select! {
-            biased;
-            _=cancel.cancelled()=> Err(LlmError::Protocol("已停止".into())),
-            result=inputs.input_message(text, files)=>result,
+        let result = if self.cancel.is_cancelled() {
+            Err(LlmError::Protocol("已停止".into()))
+        } else {
+            self.input_message(text, files)
         };
         let mut msg = result.inspect_err(|err| {
             if let Some(id) = &id {
@@ -812,6 +955,8 @@ impl Pie {
         parallel_tools: Option<bool>,
         options: RequestOptions<'_>,
     ) -> Result<TurnOutput, LlmError> {
+        // Pie.config can change between turns, even when the HTTP client is reused.
+        self.llm.files.config.clone_from(&self.config.files);
         self.bus.set_ctx(self.ctx());
         let mut options = options;
         let RequestOptions::ChatCompletions {
@@ -857,7 +1002,6 @@ impl Pie {
                                     Some(item.id),
                                     Some(FollowUpMode::Steer),
                                 )
-                                .await
                                 .is_err()
                             {
                                 answer = previous;
@@ -923,7 +1067,7 @@ impl Pie {
         }
     }
 
-    /// 附件失效、文档超额或上下文溢出时，尝试修复当前会话。只有实际改变了输入才重试。
+    /// 自动压缩和显式压缩使用相同的日志路径。
     fn compact_context(
         &mut self,
         mode: Option<context::CompactMode>,
@@ -936,17 +1080,7 @@ impl Pie {
     }
 
     fn recover(&mut self, error: &LlmError) -> bool {
-        if error.is_stale_file_error() && self.downgrade_file_blocks() {
-            crate::notice::warn(format!(
-                "file_id 已失效，已把历史里的图片降级为占位文本并重试：{error}"
-            ));
-        } else if error.is_file_limit_error() && self.enforce_document_budget(true) {
-            crate::notice::warn(format!(
-                "请求里的文档块超过每请求上限，已降级最老的几个并重试：{error}"
-            ));
-        } else if error.is_context_overflow()
-            && self.config.compaction.as_ref().is_some_and(|c| c.auto)
-        {
+        if error.is_context_overflow() && self.config.compaction.as_ref().is_some_and(|c| c.auto) {
             let (stats, events) = self.compact_context(Some(context::CompactMode::Auto));
             send_compacted(&self.bus, &events, "overflow");
             if stats.tools == 0 && stats.turns == 0 {
@@ -1158,31 +1292,6 @@ impl Pie {
         outcomes
     }
 
-    fn downgrade_file_blocks(&mut self) -> bool {
-        let (changed, stale_ids) = self.session.context_mut().downgrade_file_blocks();
-        if changed {
-            self.bus
-                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
-            for id in &stale_ids {
-                self.attachments.invalidate(id);
-            }
-        }
-        changed
-    }
-
-    fn enforce_document_budget(&mut self, all_parts: bool) -> bool {
-        let docs = self.attachments.documents();
-        let changed = self.session.context_mut().limit_files(&docs, all_parts);
-        if changed > 0 {
-            self.bus
-                .emit(Topic::HistoryChanged, || json!({"reason":"attachment"}));
-            crate::notice::warn(format!(
-                "文档块超过每请求上限 {MAX_DOCUMENT_PARTS}：已把最老的 {changed} 个降级成文本"
-            ));
-        }
-        changed > 0
-    }
-
     pub fn save(&mut self) -> Result<(), String> {
         if !self.session.is_durable() {
             self.promote()?;
@@ -1235,7 +1344,7 @@ impl Pie {
     pub fn ctx(&self) -> Ctx {
         Ctx {
             session: self.session.view(self.effective_cwd()),
-            ui: self.llm.ui.clone(),
+            ui: self.llm.ui().clone(),
             pending_ops: self.pending_ops.clone(),
             config: std::sync::Arc::new(self.config.clone()),
             state: self.state.clone(),
@@ -1379,7 +1488,7 @@ impl Pie {
         // 会话状态与动作入口共享同一个 `Arc`（`set_extension_state` 是立即档，要能当场写）
         let bus = EventBus::new();
         let mut llm = llm;
-        llm.ui = crate::ui::Ui::new(&bus);
+        llm.bind_ui(crate::ui::Ui::new(&bus));
         let state = std::sync::Arc::new(State::default());
         state.get_or_init(|| tools::task::Tasks {
             bus: bus.weak(),
@@ -1406,7 +1515,7 @@ impl Pie {
                 inbox.bus = bus.weak();
                 inbox
             },
-            attachments: Attachments::default(),
+
             model_infos: None,
             model_info_resolved: false,
             bus,
@@ -1720,7 +1829,7 @@ impl Pie {
         self.sanitize_history();
         match input {
             TurnInput::User(text, files) => {
-                self.accept_user(&text, files, None, None).await?;
+                self.accept_user(&text, files, None, None)?;
             }
             TurnInput::Queued(item) => {
                 self.accept_user(
@@ -1728,8 +1837,7 @@ impl Pie {
                     item.files,
                     Some(item.id),
                     Some(FollowUpMode::Queue),
-                )
-                .await?;
+                )?;
             }
             TurnInput::Messages(msgs) => {
                 if let Some(m) = msgs
@@ -1737,6 +1845,35 @@ impl Pie {
                     .find(|m| !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool"))
                 {
                     return Err(LlmError::Protocol(format!("不支持的消息角色 {}", m.role)));
+                }
+                let mut msgs = msgs;
+                for msg in &mut msgs {
+                    if let Some(Content::Parts(parts)) = &mut msg.content {
+                        let mut previews = Vec::new();
+                        for part in parts {
+                            if let ContentPart::Attachment(file) = part {
+                                if msg.role != "user" {
+                                    return Err(LlmError::Protocol(
+                                        "本地附件只允许放在 user 消息".into(),
+                                    ));
+                                }
+                                file.purpose = file.effective_purpose(&self.config.files);
+                                if file.document()
+                                    && (!self.config.files.api || file.purpose.is_none())
+                                {
+                                    return Err(LlmError::Protocol(format!(
+                                        "{}：文档需要启用 [files] api 和文档解析",
+                                        file.name
+                                    )));
+                                }
+                                self.store_file(file)?;
+                                previews.push(file.preview());
+                            }
+                        }
+                        if !previews.is_empty() {
+                            msg.attachments = previews;
+                        }
+                    }
                 }
                 self.push_messages(msgs);
             }
@@ -1816,7 +1953,7 @@ impl Pie {
         let mut interrupted = false;
         // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
         // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
-        let mut delivered: Vec<Delivered> = Vec::new();
+        let mut delivered: Vec<Attachment> = Vec::new();
         for (call, outcome) in tool_calls.iter().zip(outcomes) {
             let mut out = match outcome {
                 Some(out) => out,
@@ -1828,11 +1965,10 @@ impl Pie {
                 }
             };
             let name = call.function.name.as_str();
-            // 产出物的会话侧收尾**放在消息构造之前**：要送给模型的图 / 文档按配置走 Files API
-            // （`file_id`）或内联 base64。
-            // 什么都没投递（上传失败 / 超限 / 文件没了）→ 这一批就没有附件消息（天然降级）。
+            // 产出物的会话侧收尾**放在消息构造之前**：保存工具附件和展示信息。
+            // 这里不发网络请求。上传、内联及失败处理都在下一次模型请求中完成。
             // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
-            let (attachments, parts) = self.files().settle_output(call, &mut out).await;
+            let (attachments, parts) = self.settle_output(call, &mut out);
             delivered.extend(parts);
             // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
             // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
@@ -1862,8 +1998,6 @@ impl Pie {
             // 图与文档**同一条路**：紧随 tool 消息之后的一条 synthetic user 消息。
             // `synthetic` → 不计轮次、不是压缩的轮次边界、TUI 也不画成用户输入。
             self.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &delivered));
-            // 服务端每个请求最多 20 个文档块（重复引用同一 id 也算）→ 就地降级最老的，保持可发。
-            self.enforce_document_budget(false);
         }
         interrupted
     }

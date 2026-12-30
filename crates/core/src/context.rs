@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::{CAPABILITIES, Config, PREAMBLE, Section, Storage, StoreType, SystemPrompt};
 use crate::entry::{EntryData, RangeCompaction};
@@ -68,11 +68,6 @@ fn placeholder_assistant() -> Message {
     m.synthetic = true;
     m
 }
-
-/// 服务端硬限制：**每个请求最多 20 个文档块**（2026-11-29 实测：21 个返回
-/// `Too many documents: max 20 file parts per request`，且**重复引用同一个 `file_id` 也计数**；
-/// 图片不计数）。历史只增不减 → 超过了每轮都 400，所以要在本地把最老的降级掉。
-pub(crate) const MAX_DOCUMENT_PARTS: usize = 20;
 
 /// 当前轮次可使用的消息视图。完整转录和追加日志由 Session 管理。
 /// 消息和本地 entry ID 始终成对更新，外部只读。
@@ -415,6 +410,13 @@ impl Context {
     }
 
     pub(crate) fn rebase_message(m: &mut Message, fix: &impl Fn(&Path) -> PathBuf) {
+        if let Some(Content::Parts(parts)) = &mut m.content {
+            for part in parts {
+                if let crate::llm::ContentPart::Attachment(a) = part {
+                    a.path = fix(&a.path);
+                }
+            }
+        }
         let Some(compaction) = &mut m.compaction else {
             return;
         };
@@ -431,78 +433,6 @@ impl Context {
             rebase_summary(text, Path::new(path), &new);
         }
         *path = new.display().to_string();
-    }
-
-    /// 把历史里的 `file` 块就地换成文本占位，并把对应记录标失效（下次同内容重传）。
-    ///
-    /// ⚠ 降级时**不内联**：`file_id` 失效这条只换成文本占位 —— 本地副本可能也丢了，内联不了；
-    /// 文档更是没有内联这条路（它丢了是**整份内容没了**，图还能重读源文件）。
-    pub(crate) fn downgrade_file_blocks(&mut self) -> (bool, Vec<String>) {
-        let mut changed = false;
-        let mut stale_ids: Vec<String> = Vec::new();
-        for msg in &mut self.messages {
-            let Some(Content::Parts(parts)) = &mut msg.content else {
-                continue;
-            };
-            for part in parts.iter_mut() {
-                if part.get("type").and_then(Value::as_str) != Some("file") {
-                    continue;
-                }
-                if let Some(id) = part.get("file_id").and_then(Value::as_str) {
-                    stale_ids.push(id.to_string());
-                }
-                *part = json!({
-                    "type": "text",
-                    "text": "附件已失效（file_id 不再可用），需要时重新 read 该文件",
-                });
-                changed = true;
-            }
-        }
-        if changed {
-            // 把 `file` 块就地换成文本占位也是**就地改视图**（无新 entry）→ 锚点跟着变
-            self.revision += 1;
-        }
-        (changed, stale_ids)
-    }
-
-    /// 只保留最近的文档块，服务端报错后可将所有文件都计入预算。
-    pub(crate) fn limit_files(&mut self, docs: &HashSet<&str>, all_parts: bool) -> usize {
-        let mut slots: Vec<(usize, usize)> = Vec::new();
-        for (mi, msg) in self.messages.iter().enumerate() {
-            let Some(Content::Parts(parts)) = &msg.content else {
-                continue;
-            };
-            for (pi, part) in parts.iter().enumerate() {
-                if part.get("type").and_then(Value::as_str) != Some("file") {
-                    continue;
-                }
-                let Some(id) = part.get("file_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if all_parts || docs.contains(id) {
-                    slots.push((mi, pi));
-                }
-            }
-        }
-        let excess = slots.len().saturating_sub(MAX_DOCUMENT_PARTS);
-        if excess == 0 {
-            return 0;
-        }
-        let mut changed = 0usize;
-        for (mi, pi) in slots.into_iter().take(excess) {
-            if let Some(Content::Parts(parts)) = &mut self.messages[mi].content {
-                parts[pi] = json!({
-                    "type": "text",
-                    "text": format!("（较早的附件已省略：每个请求最多带 {MAX_DOCUMENT_PARTS} 个文档，需要时重新 read）"),
-                });
-                changed += 1;
-            }
-        }
-        if changed > 0 {
-            // 就地降级（无新 entry）→ 让 `history` 的缓存锚点看见
-            self.revision += 1;
-        }
-        changed
     }
 }
 
