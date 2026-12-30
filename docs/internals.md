@@ -1,5 +1,7 @@
 # pie 内部结构与本仓约定
 
+> 核心重构进行中。当前职责划分、编译阻塞和验收清单见 [Pie 核心重构计划](core-refactor.md)。
+
 > **长文**：改代码前读这一份。历史决策与来龙去脉见 `docs/CHANGELOG.md`；构建 / 环境 / 踩坑见
 > `docs/build.md`；当前状态、用户偏好与待办见根目录 `MEMORY.md`（会话开始时自动注入）。
 
@@ -27,7 +29,7 @@ pie/
 │   │                 #   （`SystemPrompt`：preamble / project_context / memory / addendum / runtime）
 │   │                 #   + 全局记忆种子 + 项目根/时间工具
 │   ├── llm.rs        # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
-│   ├── state.rs      # 会话级状态：`SessionState` 槽表（工具的长活对象）+ `ReplBlocks`（唯一落盘条目）
+│   ├── state.rs      # State 管理可持久化的 JSON 和进程内的类型化对象
 │   ├── repl/         # PythonRepl、长活宿主 host.rs 与 IPython 驱动 driver.py
 │   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
@@ -39,7 +41,8 @@ pie/
 │   │   └── bintool.rs #  bin 工具（L1：`--schema` 自报 manifest + stdin/stdout JSON）
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
-│   ├── agent.rs      # Agent::turn、模型与工具执行、宿主事件
+│   ├── pie.rs        # Pie::turn、模型与工具执行、宿主事件
+│   ├── context.rs    # 当前模型上下文、写时复制快照和三级压缩
 │   ├── turn.rs       # 回合循环、步骤、后续消息、取消与重试
 │   ├── session.rs    # V4 日志、恢复、会话租约与完整历史
 │   ├── attachments.rs # 用户输入和工具输出共用的附件副本、上传与缓存
@@ -50,7 +53,7 @@ pie/
 │   ├── server/       # server 的 stdio / WebSocket、方法分派、会话租约与投影
 │   ├── ctx.rs        # 工具和事件回调共享的 Ctx、SessionView
 │   ├── op.rs         # Op、Receipt 和 Ctx::submit
-│   ├── pie.rs        # 高层 SDK 面：Pie（配置 + 共享资源 + 默认参数）/ Chat；无状态调用是 `Pie::llm`
+│   ├── sdk.rs        # Pie 的 SDK 方法、Chat 多轮编排、fork 和无状态请求
 │   ├── judge.rs      # 按 rubric 给「回答 + 证据」打分（入口 `Pie::judge`，复用它的重试 / 记账）
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
 │   ├── cli.rs        # 磁盘维护：会话 / 压缩原文的列表与 GC（`pie sessions` /
