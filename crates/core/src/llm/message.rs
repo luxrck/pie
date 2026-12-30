@@ -280,7 +280,7 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
-/// 这条消息是怎么被压缩的：变体即级别（tool=1 / turn=2 / session=3），原文路径就在里面。
+/// 这条消息是怎么被压缩的：变体即级别（tool=1 / summary=2 / session=3），原文路径就在里面。
 ///
 /// 与 [`crate::context::CompactEvent`] 同构（那边也是变体 + `level()` 导出数字）；
 /// 所以没有「级别 + 路径」两个要手工保持同步的字段——**非法状态构造不出来**：
@@ -290,8 +290,9 @@ pub struct ToolCall {
 pub enum Compaction {
     /// 工具级：这条 tool 消息的输出已落盘。
     Tool { path: String },
-    /// 轮次级：整轮原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
-    Turn {
+    /// 语义摘要：区间原文已落盘（`None` = 落盘失败，只剩摘要、没有可回查的指针）。
+    #[serde(alias = "turn")]
+    Summary {
         path: Option<String>,
         /// 压之前的水位（`prompt_tokens`，`None` = 不知道）。对齐 pi 的 `tokensBefore`：
         /// 记下来才回答得了「这次压掉了多少 token」（审计子命令已退场，值仍在会话文件里）。
@@ -304,13 +305,13 @@ pub enum Compaction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
     },
-    /// 会话级：整窗口已归档。
+    /// 会话级：较早的消息已在本地归档。
     Session {
         path: String,
-        /// 同 [`Compaction::Turn`] 的 `tokens_before`。
+        /// 同 [`Compaction::Summary`] 的 `tokens_before`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_before: Option<usize>,
-        /// 同 `Compaction::Turn` 的 `folded`（窗口块里归档了几条）。
+        /// 同 `Compaction::Summary` 的 `folded`（窗口块里归档了几条）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
     },
@@ -323,25 +324,25 @@ impl Compaction {
         }
     }
 
-    /// 轮次级：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
-    pub fn turn(path: Option<&Path>, folded: Option<usize>) -> Self {
-        Self::turn_at(path, folded, None)
+    /// 语义摘要：`folded` = 这次折叠掉的原文消息条数（`None` = 不知道，只发生在重建窗口摘要时）。
+    pub fn summary(path: Option<&Path>, folded: Option<usize>) -> Self {
+        Self::summary_at(path, folded, None)
     }
 
     /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn turn_at(
+    pub fn summary_at(
         path: Option<&Path>,
         folded: Option<usize>,
         tokens_before: Option<usize>,
     ) -> Self {
-        Self::Turn {
+        Self::Summary {
             path: path.map(|p| p.display().to_string()),
             tokens_before,
             folded,
         }
     }
 
-    /// 会话级：`folded` 见 [`Compaction::turn`]。
+    /// 会话级：`folded` 见 [`Compaction::summary`]。
     pub fn session(path: &Path, folded: Option<usize>) -> Self {
         Self::session_at(path, folded, None)
     }
@@ -358,18 +359,18 @@ impl Compaction {
     /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
     pub fn tokens_before(&self) -> Option<usize> {
         match self {
-            Self::Turn { tokens_before, .. } | Self::Session { tokens_before, .. } => {
+            Self::Summary { tokens_before, .. } | Self::Session { tokens_before, .. } => {
                 *tokens_before
             }
             Self::Tool { .. } => None,
         }
     }
 
-    /// 落盘原文（只有轮次级落盘失败时是 `None`）。
+    /// 落盘原文（只有语义摘要落盘失败时是 `None`）。
     pub fn path(&self) -> Option<&str> {
         match self {
             Self::Tool { path } | Self::Session { path, .. } => Some(path),
-            Self::Turn { path, .. } => path.as_deref(),
+            Self::Summary { path, .. } => path.as_deref(),
         }
     }
 
@@ -377,7 +378,7 @@ impl Compaction {
     pub fn folded(&self) -> Option<usize> {
         match self {
             Self::Tool { .. } => None,
-            Self::Turn { folded, .. } | Self::Session { folded, .. } => *folded,
+            Self::Summary { folded, .. } | Self::Session { folded, .. } => *folded,
         }
     }
 }

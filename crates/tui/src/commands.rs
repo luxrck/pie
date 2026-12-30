@@ -104,21 +104,6 @@ pub fn matches(
             })
             .collect();
     }
-    // `/compact <prefix>`：子命令（不再把三条完整命令并排塞进命令表 —— 那是"补全"的活）
-    if let Some(prefix) = value.strip_prefix("/compact ")
-        && allowed("/compact", busy)
-    {
-        const MODES: [(&str, &str); 3] = [
-            ("tools", "只做工具级压缩"),
-            ("turns", "只做轮次级压缩"),
-            ("auto", "自动（按水位）"),
-        ];
-        return MODES
-            .iter()
-            .filter(|(m, _)| m.starts_with(prefix))
-            .map(|(m, d)| (format!("/compact {m}"), (*d).to_string()))
-            .collect();
-    }
     COMMANDS
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(value) && allowed(cmd, busy))
@@ -133,11 +118,7 @@ fn allowed(cmd: &str, busy: bool) -> bool {
 
 /// 输入值是否已经是完整命令（此时回车直接提交，不再替换成候选）。
 pub fn is_complete_command(value: &str) -> bool {
-    if COMMANDS.iter().any(|(cmd, _)| *cmd == value) {
-        return true;
-    }
-    // 子命令不在命令表里（它们由 `/compact <prefix>` 的补全产生），但敲完整就该直接执行。
-    matches!(value, "/compact tools" | "/compact turns" | "/compact auto")
+    COMMANDS.iter().any(|(cmd, _)| *cmd == value)
 }
 
 /// 首词是不是已知命令名。
@@ -172,30 +153,7 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, vec!["/compact"], "子命令只在空格之后才列");
 
-        // 空格之后才展开子命令（`/compact tools` / `turns` / `auto`）
-        let found = matches(
-            "/compact ",
-            &models(),
-            "deepseek-flash",
-            "high",
-            &levels(),
-            false,
-        );
-        let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["/compact tools", "/compact turns", "/compact auto"]
-        );
-        let found = matches(
-            "/compact t",
-            &models(),
-            "deepseek-flash",
-            "high",
-            &levels(),
-            false,
-        );
-        let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
-        assert_eq!(names, vec!["/compact tools", "/compact turns"]);
+        assert!(matches("/compact ", &models(), "m", "high", &levels(), false).is_empty());
 
         // 完整命令也留着（面板不闪断）
         let found = matches(
@@ -321,7 +279,7 @@ mod tests {
     #[test]
     fn complete_command_and_help_footer() {
         assert!(is_complete_command("/help"));
-        assert!(is_complete_command("/compact tools"));
+        assert!(!is_complete_command("/compact tools"));
         assert!(!is_complete_command("/he"));
         // 面板直接由 `COMMANDS` 生成；`/help` 只剩一行「非 `/` 入口」的脚注
         assert!(

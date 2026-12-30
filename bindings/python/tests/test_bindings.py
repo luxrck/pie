@@ -278,7 +278,7 @@ def test_config_defaults_and_repr_masks_key():
     cfg = pie.Config()
     assert cfg.model and cfg.base_url and (cfg.context_window or 0) > 0
     # ⚠ 核心 `Config::default()` 里压缩是**关着**的（`None`）：
-    # 配置文件里没写 `[compaction]` 就完全不压，要压得显式打开。
+    # 默认不自动摘要，手动操作仍可用。
     assert cfg.compaction is False
     cfg.compaction = True
     assert cfg.compaction is True
@@ -811,6 +811,28 @@ def test_config_to_dict_and_update_round_trip(tmp_path, monkeypatch):
         cfg.update({"context_window": -1})
 
 
+def test_compact_uses_shared_retention_and_skips_repeated_summary(env):
+    cfg, llm, tools, server = env
+    cfg.update({"compaction": {"keep_last_turns": 2, "auto": False}})
+    cfg.compaction = True
+    cfg.compaction = False
+    assert cfg.to_dict()["compaction"]["keep_last_turns"] == 2
+    session = pie.Session.new(cfg, llm, tools)
+    server.answer = "answer"
+    for prompt in ("first", "second", "third"):
+        session.turn(prompt)
+    tail = session.messages[-4:]
+    server.answer = "summary"
+    assert session.compact() == 2
+    assert session.messages[-4:] == tail
+    assert "summary" in session.messages[1]["content"]
+    transcript = server.requests[-1]["messages"][-1]["content"]
+    assert "first" in transcript and "second" not in transcript
+    count = len(server.requests)
+    assert session.compact() == 0
+    assert len(server.requests) == count
+
+
 def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch):
     """`clear_window()` 归档；`model` / `reasoning_effort` **只改本会话**（不写回配置文件）。"""
     cfg, llm, tools, _ = env
@@ -819,8 +841,13 @@ def test_session_clear_window_setters_and_transcript(env, tmp_path, monkeypatch)
     session = pie.Session.new(cfg, llm, tools)
     session.turn("第一问")
 
+    assert session.clear_window() == 0, "默认保留最近一轮"
+    boundary = len(session.messages)
+    session.turn("第二问")
+    tail = session.messages[boundary:]
+    assert [m["role"] for m in tail] == ["user", "assistant", "tool", "assistant"]
     assert session.clear_window() == 1, "首个窗口块"
-    assert len(session.messages) == 2, "system + 窗口摘要"
+    assert session.messages[2:] == tail, "保留完整工具调用和回复"
     # 归档不丢信息：history 能展开回原文
     roles = [m["role"] for m in session.history]
     assert roles[:3] == ["system", "user", "assistant"], roles

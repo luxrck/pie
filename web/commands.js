@@ -112,13 +112,6 @@ const commands = (() => {
           const prefix = text.slice(start);
           if (/\s/.test(prefix)) return;
           switch (cmd.completion) {
-            case 'mode':
-              rows = [
-                ['auto', '自动压缩'],
-                ['tools', '压缩工具输出'],
-                ['turns', '压缩轮次'],
-              ];
-              break;
             case 'level':
               rows = levelsFor(s || defaults).map((l) => [l, effortLabel(l)]);
               break;
@@ -309,8 +302,10 @@ const commands = (() => {
       case '/cd':
         return setDirectory(s, arg);
       case '/compact':
-        return sessionAction(s, 'context/compact', { mode: arg || 'auto' });
+        if (arg) throw new Error('用法：/compact');
+        return sessionAction(s, 'context/compact', {});
       case '/clear':
+        if (arg) throw new Error('用法：/clear');
         return sessionAction(s, 'context/clear');
       case '/save':
         return sessionAction(s, 'session/save');

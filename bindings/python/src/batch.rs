@@ -281,27 +281,14 @@ impl PyPie {
         Ok(self.read()?.session_dir().map(|p| p.display().to_string()))
     }
 
-    /// 手动压缩（= Rust `Pie::compact`）：`mode` = `"auto"` / `"tools"` / `"turns"`，不看水位。
-    #[pyo3(signature = (mode=None))]
-    fn compact(&self, py: Python<'_>, mode: Option<&str>) -> PyResult<Py<PyAny>> {
-        let got = self.write()?.compact(match mode.unwrap_or("auto") {
-            "auto" => pie::context::CompactMode::Auto,
-            "tools" => pie::context::CompactMode::Tools,
-            "turns" => pie::context::CompactMode::Turns,
-            other => {
-                return Err(crate::pie_error(format!(
-                    "未知的压缩模式 {other:?}（auto / tools / turns）"
-                )));
-            }
-        });
-        let d = PyDict::new(py);
-        d.set_item("tools", got.tools)?;
-        d.set_item("turns", got.turns)?;
-        d.set_item("skipped", got.skipped.clone())?;
-        Ok(d.into_any().unbind())
+    /// 调用当前模型生成语义摘要，返回折叠的消息数。
+    fn compact(&self, py: Python<'_>) -> PyResult<usize> {
+        let mut pie = self.write()?;
+        py.detach(|| crate::runtime().block_on(pie.compact()))
+            .map_err(crate::pie_error)
     }
 
-    /// `/clear`（= Rust `Pie::clear`）：整窗口归档，开新窗口。返回归档掉的消息条数。
+    /// `/clear`（= Rust `Pie::clear`）：本地归档较早的消息。返回累计归档块数。
     fn clear(&self) -> PyResult<usize> {
         self.write()?.clear().map_err(pie_error)
     }

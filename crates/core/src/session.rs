@@ -65,7 +65,7 @@ struct Persist {
 /// [`Session::history`] 缓存的**失效锚点**：这五样任何一样变了，就说明「展开的输入」变了。
 ///
 /// 为什么不用「在每个写入点上清缓存」：写入路径有十几个（`push_message` / `inject` /
-/// `push_compaction_ops` / `record` / `load` / `/clear` / fork …），漏一个就是
+/// `fold` / `record` / `load` / `/clear` / fork …），漏一个就是
 /// **读到旧历史**，而且以后新加一条写入路径还得记得回来补一行。锚点是从会话状态**现取**的
 /// （[`Session::history_key`]）：只要历史真的变了，这里面至少有一项跟着变。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -321,24 +321,6 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn clear(
-        &mut self,
-        config: &Config,
-        storage: &crate::Storage,
-    ) -> std::io::Result<bool> {
-        self.flush_usage();
-        let ops = Arc::make_mut(&mut self.context).clear(
-            config,
-            (storage, &self.path),
-            self.entries.len() + self.persist.id_offset + 1,
-            self.usage.prompt_tokens,
-        )?;
-
-        let changed = !ops.is_empty();
-        self.push_compaction_ops(ops);
-        Ok(changed)
-    }
-
     pub(crate) fn flush_state(&mut self, values: impl IntoIterator<Item = (String, Value)>) {
         let mut values: std::collections::BTreeMap<_, _> = values.into_iter().collect();
         // 最后一个键被删除时也需要写入空快照，防止恢复旧值。
@@ -387,14 +369,13 @@ impl Session {
         if let Some(fork) = &self.header.fork {
             let prefix = match Self::fork_prefix(&self.path, fork, 0) {
                 Ok(prefix) => prefix,
-                // 已归档的前缀完全由本地摘要表示，即使父日志离线也能继续。
+                // 旧会话可能已经将前缀归档，允许仅凭本地记录继续。
                 Err(_) if !self.context.windows.is_empty() => return Ok(()),
                 Err(e) => return Err(e),
             };
             self.turn_count = prefix.iter().filter(|m| m.starts_turn()).count();
-            if self.context.windows.is_empty() {
-                self.context_mut().inherit(prefix);
-            }
+            // 归档只覆盖有本地记录 ID 的消息，父会话前缀仍然可见。
+            self.context_mut().inherit(prefix);
         }
         Ok(())
     }
@@ -533,6 +514,7 @@ impl Session {
     pub fn reported_total(&self) -> Option<i64> {
         let mut totals = self.entries.iter().filter_map(|entry| match &entry.data {
             EntryData::Assistant { usage, .. } => usage.as_ref()?.total_tokens,
+            EntryData::SummaryCompaction(c) => c.usage.as_ref()?.total_tokens,
             _ => None,
         });
         let first = totals.next()?;
@@ -563,9 +545,9 @@ impl Session {
                 }
             }
             let (p, text) = match &mut e.data {
-                EntryData::TurnCompaction(c) | EntryData::SessionCompaction(c) => {
-                    (&mut c.path, &mut c.text)
-                }
+                EntryData::SummaryCompaction(c)
+                | EntryData::TurnCompaction(c)
+                | EntryData::SessionCompaction(c) => (&mut c.path, &mut c.text),
                 EntryData::ToolCompaction { path, text, .. } => (path, text),
                 EntryData::Tool {
                     spill: Some(path),
@@ -692,33 +674,62 @@ impl Session {
         self.context.needs_reply()
     }
 
-    /// 先提交用量，再按实际日志位置给压缩记录分配 ID。
-    pub(crate) fn compact(
+    /// 先落盘原文，再用日志实际分配的 ID 同步模型上下文。
+    pub(crate) fn fold(
         &mut self,
-        config: &Config,
+        range: std::ops::Range<usize>,
         storage: &crate::Storage,
-        protect_active: bool,
-        mode: Option<context::CompactMode>,
-    ) -> (context::CompactStats, Vec<context::CompactEvent>) {
-        self.flush_usage();
-
-        let (stats, events, ops) = Arc::make_mut(&mut self.context).compact(
-            config,
-            (storage, &self.path),
-            self.entries.len() + self.persist.id_offset + 1,
-            self.usage.prompt_tokens,
-            mode,
-            protect_active,
+        summary: Option<(&str, crate::llm::Usage)>,
+    ) -> std::io::Result<()> {
+        use crate::StoreType;
+        let ids = self.context.ids();
+        let bounds = (
+            ids[range.start]
+                .clone()
+                .ok_or_else(|| std::io::Error::other("缺少起始记录"))?,
+            ids[range.end - 1]
+                .clone()
+                .ok_or_else(|| std::io::Error::other("缺少结束记录"))?,
         );
-        self.push_compaction_ops(ops);
-        (stats, events)
-    }
-
-    /// 把压缩条目逐条追加进日志（`parent_id` 自动续）。
-    fn push_compaction_ops(&mut self, ops: Vec<EntryData>) {
-        for op in ops {
-            self.record(op);
+        let raw = serde_json::to_string(&self.context.messages()[range.clone()])?;
+        let kind = if summary.is_some() {
+            StoreType::Raw {
+                prefix: "summary",
+                body: &raw,
+            }
+        } else {
+            StoreType::Window(&raw)
+        };
+        let path = storage.store(Some(&self.path), kind)?;
+        let text = match summary {
+            Some((body, _)) => context::saved_body(&path, &format!("[上下文摘要]\n{body}")),
+            None => context::window_summary_text(&path, &format!("已归档 {} 条消息", range.len())),
+        };
+        let data = crate::entry::RangeCompaction {
+            range: bounds,
+            text,
+            path,
+            folded: range.len(),
+            tokens_before: self.context_tokens().map(|n| n.max(0) as usize),
+            usage: summary.map(|(_, usage)| usage),
+        };
+        let entry = if summary.is_some() {
+            EntryData::SummaryCompaction(data)
+        } else {
+            EntryData::SessionCompaction(data)
+        };
+        let message = entry.replacement();
+        let event = entry.event().expect("range compaction");
+        if let Some((_, usage)) = summary {
+            self.account(&usage);
         }
+        self.flush_usage();
+        let id = self
+            .record(entry)
+            .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?;
+        self.context_mut().fold(range, id, message, event);
+        self.flush_append();
+        Ok(())
     }
 
     /// 完整转录：按消息顺序**展开压缩指针**——工具级还原落盘全文，轮次级 / 会话级还原原始消息序列。
@@ -820,7 +831,7 @@ impl Session {
                 .filter(|p| p.exists());
             match (m.compaction.as_ref(), raw) {
                 // 轮次级 / 会话级：落盘的是整段原文（JSON 数组或 JSONL）
-                (Some(Compaction::Turn { .. } | Compaction::Session { .. }), Some(path)) => {
+                (Some(Compaction::Summary { .. } | Compaction::Session { .. }), Some(path)) => {
                     let mut raws: Vec<Message> = context::load_window_dicts(&path)
                         .into_iter()
                         .filter_map(|v| serde_json::from_value::<Message>(v).ok())

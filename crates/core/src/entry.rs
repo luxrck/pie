@@ -121,6 +121,8 @@ pub struct RangeCompaction {
     pub folded: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::llm::Usage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,6 +224,9 @@ pub enum EntryData {
         path: PathBuf,
         tool: String,
     },
+    #[serde(rename = "compaction/summary")]
+    SummaryCompaction(RangeCompaction),
+    // V4 既有会话只在回放时读取旧的工具和轮次记录。
     #[serde(rename = "compaction/turn")]
     TurnCompaction(RangeCompaction),
     #[serde(rename = "compaction/session")]
@@ -245,7 +250,9 @@ impl Entry {
             {
                 return Err("缺少目标 id".into());
             }
-            EntryData::SessionCompaction(c) | EntryData::TurnCompaction(c)
+            EntryData::SessionCompaction(c)
+            | EntryData::SummaryCompaction(c)
+            | EntryData::TurnCompaction(c)
                 if c.range.0.is_empty() || c.range.1.is_empty() || c.folded == 0 =>
             {
                 return Err("压缩区间无效".into());
@@ -393,6 +400,30 @@ impl EntryData {
         Some(m)
     }
 
+    pub(crate) fn replacement(&self) -> Message {
+        match self {
+            Self::SessionCompaction(c) => {
+                let mut m = Message::system(c.text.clone());
+                m.compaction = Some(Compaction::session_at(
+                    &c.path,
+                    Some(c.folded),
+                    c.tokens_before,
+                ));
+                m
+            }
+            Self::SummaryCompaction(c) | Self::TurnCompaction(c) => {
+                let mut m = Message::assistant(c.text.clone());
+                m.compaction = Some(Compaction::summary_at(
+                    Some(&c.path),
+                    Some(c.folded),
+                    c.tokens_before,
+                ));
+                m
+            }
+            _ => unreachable!("only range compactions replace a message span"),
+        }
+    }
+
     pub fn event(&self) -> Option<crate::event::CompactEvent> {
         use crate::event::CompactEvent;
         Some(match self {
@@ -402,7 +433,9 @@ impl EntryData {
                 ..
             } => CompactEvent::tool(name, path),
             Self::ToolCompaction { tool, path, .. } => CompactEvent::tool(tool, path),
-            Self::TurnCompaction(c) => CompactEvent::turn_at(&c.path, c.folded, c.tokens_before),
+            Self::SummaryCompaction(c) | Self::TurnCompaction(c) => {
+                CompactEvent::summary_at(&c.path, c.folded, c.tokens_before)
+            }
             Self::SessionCompaction(c) => {
                 CompactEvent::session_at(&c.path, c.folded, c.tokens_before)
             }
@@ -755,22 +788,12 @@ fn project_inner(
                 m.compaction = Some(Compaction::tool(path));
                 out.ids[i] = Some(e.id().to_owned());
             }
-            TurnCompaction(c) | SessionCompaction(c) if compact => {
+            TurnCompaction(c) | SummaryCompaction(c) | SessionCompaction(c) if compact => {
                 let (start, end) = (position(&c.range.0)?, position(&c.range.1)?);
                 if start > end {
                     return Err(format!("{} 压缩区间反向", e.id()));
                 }
-                let (mut m, meta) = match &e.data {
-                    TurnCompaction(_) => (
-                        Message::assistant(c.text.clone()),
-                        Compaction::turn_at(Some(&c.path), Some(c.folded), c.tokens_before),
-                    ),
-                    _ => (
-                        Message::system(c.text.clone()),
-                        Compaction::session_at(&c.path, Some(c.folded), c.tokens_before),
-                    ),
-                };
-                m.compaction = Some(meta);
+                let m = e.data.replacement();
                 out.messages.splice(start..=end, [m]);
                 out.ids.splice(start..=end, [Some(e.id().to_owned())]);
             }
@@ -887,6 +910,7 @@ mod tests {
             path: "windows/missing".into(),
             folded: 2,
             tokens_before: Some(50),
+            usage: None,
         }
     }
     fn encode(j: &(Header, Vec<Entry>)) -> String {

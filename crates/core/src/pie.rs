@@ -1028,7 +1028,7 @@ impl Pie {
                                     ..Message::assistant(CANCEL_TEXT)
                                 });
                             }
-                            pie.drain_ops();
+                            pie.drain_ops().await;
                             pie.flush_state();
                             pie.session.flush_append();
                         }
@@ -1051,10 +1051,8 @@ impl Pie {
                         && !pie.cancel.is_cancelled()
                         && pie.session.context().pending_calls().next().is_none()
                     {
-                        pie.drain_ops();
+                        pie.drain_ops().await;
                         pie.drain_inbox();
-                        let (_, events) = pie.compact_context(None);
-                        send_compacted(&pie.bus, &events, "automatic");
                     }
                     Ok(Progress {
                         context: pie.session.context().clone(),
@@ -1073,39 +1071,6 @@ impl Pie {
             },
             None => run.await,
         }
-    }
-
-    /// 自动压缩和显式压缩使用相同的日志路径。
-    fn compact_context(
-        &mut self,
-        mode: Option<context::CompactMode>,
-    ) -> (context::CompactStats, Vec<context::CompactEvent>) {
-        self.session.compact(
-            &self.config,
-            &self.storage,
-            mode.is_none() && self.follow_up.active(),
-            mode,
-        )
-    }
-
-    fn recover(&mut self, error: &LlmError) -> bool {
-        if error.is_context_overflow() && self.config.compaction.as_ref().is_some_and(|c| c.auto) {
-            let (stats, events) = self.compact_context(Some(context::CompactMode::Auto));
-            send_compacted(&self.bus, &events, "overflow");
-            if stats.tools == 0 && stats.turns == 0 {
-                crate::notice::warn(
-                    "上下文超限且已无可压：可以 `/clear` 开新窗口，或调小单条工具输出上限",
-                );
-                return false;
-            }
-            crate::notice::warn(format!(
-                "上下文超限，已强制压缩（工具级 {} 条 / 轮次级 {} 轮）并重试一次",
-                stats.tools, stats.turns
-            ));
-        } else {
-            return false;
-        }
-        true
     }
 
     /// 每次成功请求仅提交一次。用量必须先于压缩入账，压缩后的旧水位才会在恢复时失效。
@@ -1128,9 +1093,6 @@ impl Pie {
         });
         // 空回复（既没正文也没 `tool_calls`）在这里已经不存在了：`LlmClient` 的成功出口就把它
         // 判成 `Incomplete` 并走过了退避重试（见 `llm::empty_reply`）—— 所以拿到的回复一定能写进历史。
-        // 请求后：provider 上报的 `prompt_tokens` 是最准的水位（上下文只增不减），拿它再判一次
-        let (_stats, events) = self.compact_context(None);
-        send_compacted(&self.bus, &events, "automatic");
         let message = Message {
             role: "assistant".into(),
             content: result.content.clone().map(Content::Text),
@@ -1158,7 +1120,7 @@ impl Pie {
     /// 那条推 `CANCEL_TEXT`。
     ///
     /// 返回与 `calls` **等长同序**的文本（`None` = 该调用被取消）——回填消息时
-    /// 才能保证历史扁平序列与串行一致（compaction 的 step 批次 / `keep_last_steps` 都看它），
+    /// 才能保证历史扁平序列与串行一致，
     /// 由调用方统一补 `CANCEL_TEXT`。
     ///
     /// 工具输出的文本**原样**交出去（不在这里截断）：要少显示是展示层（TUI / CLI）的事，
@@ -1332,12 +1294,69 @@ impl Pie {
         });
     }
 
-    /// 手动压缩（`/compact`）：不看水位，按 `mode` 压；轮次级一路压到不能再压。
-    /// **不含会话级**（整窗口归档是 `/clear` 的事）。
-    pub fn compact(&mut self, mode: context::CompactMode) -> context::CompactStats {
-        let (stats, events) = self.compact_context(Some(mode));
-        send_compacted(&self.bus, &events, "manual");
-        stats
+    /// 用当前模型生成交接摘要，返回折叠的消息数。新窗口归档由 `clear` 独立处理。
+    pub async fn compact(&mut self) -> Result<usize, String> {
+        self.cancel.reset();
+        self.summarize("manual").await
+    }
+
+    async fn summarize(&mut self, trigger: &str) -> Result<usize, String> {
+        let context = self.session.context();
+        let Some(range) =
+            context.compact_range(self.config.keep_last_turns(), self.follow_up.active())
+        else {
+            return Ok(0);
+        };
+        let folded = range.len();
+        let tokens_before = self.session.context_tokens().map(|n| n.max(0) as usize);
+        let span = &context.messages()[range.clone()];
+        if matches!(
+            span,
+            [Message {
+                compaction: Some(Compaction::Summary { .. }),
+                ..
+            }]
+        ) {
+            return Ok(0);
+        }
+
+        // 独立的纯文本请求，不发推理链、附件字节、工具定义或运行时提示词。
+        let window = self.config.effective_context_window();
+        let max_tokens = self
+            .config
+            .effective_reserved_tokens()
+            .unwrap_or(4096)
+            .min(window / 4)
+            .clamp(1, 4096);
+        let transcript = context::summary_input(span, window.saturating_sub(max_tokens))?;
+        let prompt = vec![
+            Message::system(include_str!("../../../prompts/compact.md")),
+            Message::user(transcript),
+        ];
+        let reply = self
+            .llm(
+                prompt,
+                crate::sdk::LlmOptions {
+                    max_tokens: Some(max_tokens as i64),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("生成摘要失败：{e}"))?;
+        if self.is_cancelled() {
+            return Err("已取消摘要".into());
+        }
+        let body = reply.content.trim();
+        if body.is_empty() || !reply.tool_calls.is_empty() {
+            return Err("模型没有返回有效的文本摘要".into());
+        }
+
+        self.session
+            .fold(range, &self.storage, Some((body, reply.usage)))
+            .map_err(|e| format!("保存摘要失败：{e}"))?;
+        self.bus.emit(Topic::UsageUpdated, || json!({"usage":reply.usage,"calls":self.session.calls,"reported_total_tokens":self.session.reported_total()}));
+        self.bus.emit(Topic::Compacted, || json!({"kind":"summary","level":2,"folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
+        Ok(folded)
     }
 
     fn flush_state(&mut self) {
@@ -1380,11 +1399,16 @@ impl Pie {
     }
 
     pub fn clear(&mut self) -> std::io::Result<usize> {
-        let before = self.session.context().messages().len();
-        if self.session.clear(&self.config, &self.storage)? {
-            self.bus.emit(Topic::Cleared, || json!({"count":before}));
+        if let Some(range) = self
+            .session
+            .context()
+            .compact_range(self.config.keep_last_turns(), self.follow_up.active())
+        {
+            let count = range.len();
+            self.session.fold(range, &self.storage, None)?;
+            self.sync_system(SystemSync::Full);
+            self.bus.emit(Topic::Cleared, || json!({"count":count}));
         }
-        self.sync_system(SystemSync::Full);
         Ok(self.session.context().windows.len())
     }
 
@@ -1469,7 +1493,7 @@ impl Pie {
             folded += e.folded().unwrap_or(0) as i64;
         }
         parts.push(format!(
-            "上下文压缩：{} / {} / {} (工具级 / 轮次级 / 会话级)",
+            "上下文压缩：{} / {} / {} (工具输出落盘 / 语义摘要 / 窗口归档)",
             counts[0], counts[1], counts[2]
         ));
         parts.push(format!(
@@ -1789,17 +1813,17 @@ impl Pie {
     }
 
     // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。
-    pub(crate) fn drain_ops(&mut self) {
+    pub(crate) async fn drain_ops(&mut self) {
         let pending = std::mem::take(&mut *self.pending_ops.lock_ok());
         for op in pending {
-            if let Err(e) = self.apply_op(op) {
+            if let Err(e) = self.apply_op(op).await {
                 crate::notice::warn(format!("[扩展] {e}"));
             }
         }
     }
 
     /// 和 RPC 共用的会话修改。由调用者保证当前持有可写会话。
-    pub fn apply_op(&mut self, op: Op) -> Result<(), String> {
+    pub async fn apply_op(&mut self, op: Op) -> Result<(), String> {
         op.validate()?;
         match op {
             Op::SetModel { model } => self.model(&model),
@@ -1809,8 +1833,8 @@ impl Pie {
                 }
                 self.reasoning_effort(&thinking);
             }
-            Op::Compact { mode } => {
-                self.compact(mode);
+            Op::Compact => {
+                self.summarize("manual").await?;
             }
             Op::Clear => self.clear().map(|_| ()).map_err(|e| e.to_string())?,
             Op::Inject {
@@ -1917,9 +1941,28 @@ impl Pie {
             context
         } else {
             drop(context);
-            self.drain_ops();
+            self.drain_ops().await;
             self.session.context().clone()
         };
+        let auto =
+            !input.replace_history && self.config.compaction.as_ref().is_some_and(|c| c.auto);
+        let due = auto
+            && self
+                .session
+                .context_tokens()
+                .is_some_and(|n| n >= self.config.soft_limit() as i64);
+        let context = if due {
+            drop(context);
+            if let Err(e) = self.summarize("automatic").await {
+                crate::notice::warn(e);
+            }
+            self.session.context().clone()
+        } else {
+            context
+        };
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
         let step = Request {
             input,
             options,
@@ -1941,8 +1984,18 @@ impl Pie {
         drop(context);
         let result = match result {
             // 整份替换时，修复会话历史不会改变请求。其他情况修复后最多再请求一次。
-            Err(e) if !step.input.replace_history && self.recover(&e) => {
-                step.run(self.session.context(), &self.llm, &tools).await
+            Err(e) if auto && !due && e.is_context_overflow() => {
+                match self.summarize("overflow").await {
+                    Ok(0) => Err(e),
+                    Ok(_) => step.run(self.session.context(), &self.llm, &tools).await,
+                    Err(reason) => {
+                        if self.cancel.is_cancelled() {
+                            return Ok(None);
+                        }
+                        crate::notice::warn(reason);
+                        Err(e)
+                    }
+                }
             }
             other => other,
         };
@@ -1960,8 +2013,7 @@ impl Pie {
         origin: &str,
     ) -> bool {
         let outcomes = self.dispatch_calls(tool_calls, use_parallel, origin).await;
-        // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史扁平序列一致，
-        // compaction 的 step 批次 / keep_last_steps 认定不受影响）
+        // 全部收尾后**按原顺序**回填 ToolMessage（并发/串行都是这个顺序 → 历史顺序一致）。
         let mut interrupted = false;
         // 这一批要投给模型的附件（图 / 文档）：**不挂 tool 消息**，批次结束后统一投一条
         // `synthetic` user 消息 —— tool 消息里的 `file` 块服务端只当图片，文档会 400。
@@ -1988,10 +2040,7 @@ impl Pie {
             for value in crate::header::take(&mut out.headers, "state") {
                 self.state.set(name, value);
             }
-            // 工具自带落盘（bash / exec 超限）→ 消息**进历史前**就带上原文指针（工具级），
-            // 并同步一条压缩流水（gc 靠它保住那份落盘原文）。
-            // ⚠ 只有真落了盘才设：`compact_tools` 靠 `compaction.is_some()` 跳过「已压过」的
-            // 消息，没落盘却设一段元数据会让工具级压缩永远压不动（曾经就是无条件标）。
+            // 工具自行保存超长输出时，记录可用于回放的原文路径。
             let mut msg = Message::tool_result(&call.id, name, out.to_text());
             // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
             msg.status = Some(out.status);
@@ -2015,13 +2064,6 @@ impl Pie {
     }
 }
 
-/// 把压缩事件推给订阅者（TUI 的进度提示靠它）。
-fn send_compacted(bus: &EventBus, events: &[context::CompactEvent], trigger: &str) {
-    for e in events {
-        bus.emit(Topic::Compacted,||json!({"level":e.level(),"folded":e.folded(),"tokens_before":e.tokens_before(),"trigger":trigger}));
-    }
-}
-
 #[cfg(test)]
-#[path = "pie_tests.rs"]
+#[path = "../../../tests/core/pie_tests.rs"]
 mod tests;

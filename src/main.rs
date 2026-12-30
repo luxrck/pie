@@ -99,11 +99,11 @@ struct Cli {
     #[arg(long = "memory", conflicts_with = "no_memory")]
     memory: bool,
 
-    /// **整份不压缩**（覆盖配置 `[compaction]`）。
+    /// 关闭自动摘要（覆盖配置 `[compaction]`）。
     #[arg(long = "no-compaction")]
     no_compaction: bool,
 
-    /// 打开压缩，未配置 `[compaction]` 时使用默认参数
+    /// 打开自动摘要，未配置 `[compaction]` 时使用默认参数
     #[arg(long = "compaction", conflicts_with = "no_compaction")]
     compaction: bool,
 
@@ -1061,10 +1061,12 @@ fn apply_overrides(config: &mut config::Config, cli: &Cli) -> Result<(), String>
         config.memory = true;
     }
     if cli.no_compaction {
-        config.compaction = None;
+        if let Some(policy) = &mut config.compaction {
+            policy.auto = false;
+        }
     }
     if cli.compaction {
-        config.compaction.get_or_insert_default();
+        config.compaction.get_or_insert_default().auto = true;
     }
     Ok(())
 }

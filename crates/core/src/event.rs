@@ -43,8 +43,9 @@ pub enum CompactEvent {
         #[serde(alias = "raw_path")]
         path: PathBuf,
     },
-    /// 轮次级（level 2）：已完成的轮次压成摘要。
-    Turn {
+    /// 语义摘要（level 2）：已完成的轮次压成摘要。
+    #[serde(alias = "turn")]
+    Summary {
         #[serde(alias = "raw_path")]
         path: PathBuf,
         /// 折叠了原先多少条消息（`None` = 旧会话没记）。与 `Message.compaction` 的 `folded`
@@ -59,10 +60,10 @@ pub enum CompactEvent {
     Session {
         #[serde(alias = "raw_path")]
         path: PathBuf,
-        /// 同 `CompactEvent::Turn` 的 `folded`（窗口块里归档了几条）。
+        /// 同 `CompactEvent::Summary` 的 `folded`（窗口块里归档了几条）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folded: Option<usize>,
-        /// 同 `CompactEvent::Turn` 的 `tokens_before`。
+        /// 同 `CompactEvent::Summary` 的 `tokens_before`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_before: Option<usize>,
     },
@@ -77,14 +78,14 @@ impl CompactEvent {
         }
     }
 
-    /// 轮次级事件（level 2）；`folded` = 这次折掉的原文消息条数。
-    pub fn turn(path: &Path, folded: usize) -> Self {
-        Self::turn_at(path, folded, None)
+    /// 语义摘要事件（level 2）；`folded` = 这次折掉的原文消息条数。
+    pub fn summary(path: &Path, folded: usize) -> Self {
+        Self::summary_at(path, folded, None)
     }
 
     /// 同上，带"压之前的水位"（`prompt_tokens`）。
-    pub fn turn_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
-        Self::Turn {
+    pub fn summary_at(path: &Path, folded: usize, tokens_before: Option<usize>) -> Self {
+        Self::Summary {
             path: path.to_path_buf(),
             folded: Some(folded),
             tokens_before,
@@ -94,7 +95,7 @@ impl CompactEvent {
     /// 压之前的水位（`prompt_tokens`）；工具级没有这个概念。
     pub fn tokens_before(&self) -> Option<usize> {
         match self {
-            Self::Turn { tokens_before, .. } | Self::Session { tokens_before, .. } => {
+            Self::Summary { tokens_before, .. } | Self::Session { tokens_before, .. } => {
                 *tokens_before
             }
             Self::Tool { .. } => None,
@@ -119,15 +120,15 @@ impl CompactEvent {
     pub fn folded(&self) -> Option<usize> {
         match self {
             Self::Tool { .. } => None,
-            Self::Turn { folded, .. } | Self::Session { folded, .. } => *folded,
+            Self::Summary { folded, .. } | Self::Session { folded, .. } => *folded,
         }
     }
 
-    /// 压缩级别（1 工具级 / 2 轮次级 / 3 会话级，与 `Message.compaction` 的变体同口径）。
+    /// 压缩级别（1 工具级 / 2 语义摘要 / 3 会话级，与 `Message.compaction` 的变体同口径）。
     pub fn level(&self) -> u8 {
         match self {
             Self::Tool { .. } => 1,
-            Self::Turn { .. } => 2,
+            Self::Summary { .. } => 2,
             Self::Session { .. } => 3,
         }
     }
@@ -135,7 +136,9 @@ impl CompactEvent {
     /// 落盘原文的路径。
     pub fn raw_path(&self) -> &Path {
         match self {
-            Self::Tool { path, .. } | Self::Turn { path, .. } | Self::Session { path, .. } => path,
+            Self::Tool { path, .. } | Self::Summary { path, .. } | Self::Session { path, .. } => {
+                path
+            }
         }
     }
 

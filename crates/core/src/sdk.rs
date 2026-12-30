@@ -2015,7 +2015,10 @@ mod tests {
         ])
         .await
         .unwrap();
-        p.config.compaction = Some(crate::config::CompactionConfig::default());
+        p.config.compaction = Some(crate::config::CompactionConfig {
+            keep_last_turns: 0,
+            ..Default::default()
+        });
         p.config.auto_compact_threshold = Some(1);
         let mut rounds = vec![];
         p.chat("b")
@@ -2739,6 +2742,12 @@ mod tests {
                         .or_else(|| replies.last())
                         .cloned()
                         .unwrap_or_default();
+                    if serde_json::from_slice::<Value>(&body).unwrap()["stream"] != true {
+                        let response =
+                            serde_json::json!({"choices":[{"message":{"content":reply}}]});
+                        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{response}").unwrap();
+                        return;
+                    }
                     let chunk =
                         serde_json::json!({"choices":[{"index":0,"delta":{"content": reply}}]});
                     let finish = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],

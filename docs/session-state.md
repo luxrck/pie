@@ -44,15 +44,26 @@
 - `inject` 写入 `message/context`。来源、正文和显示开关分别为 `source`、`text`、`display`。模型收到合成的用户消息。SDK 通过 `source.session = context:<来源>` 识别，`display=false` 时界面隐藏。注入不计轮数，也不生成标题。
 - `message/drop` 用 `target` 撤销一条消息，例如重试前移除上次的失败记录。原始日志保留。
 
-## 4. 三级压缩
+## 4. 上下文归档与语义摘要
 
-| 类型 | 目标 | 生效结果 |
+`/clear` 和 `/compact` 共用 `keep_last_turns`。默认原样保留最近 1 轮完整对话，设为 `0` 可以处理全部已完成轮次。待回答的提问和正在执行的工具调用始终保留，不计入这个数字。系统提示词、父会话前缀和已有的本地归档指针也会保留。
+
+```toml
+[compaction]
+keep_last_turns = 1
+auto = false
+```
+
+不写 `[compaction]` 时仅支持手动操作。写了该表时 `auto` 默认为 `true`，达到输入预算的 `soft_ratio`（默认 0.8）或遇到上下文超限时尝试生成语义摘要。只想调整保留轮次时可按上例关闭自动摘要。
+
+| 命令 | 日志条目 | 较早的消息 |
 | --- | --- | --- |
-| `compaction/tool` | `target` 指向工具结果 | 替换为预览，保留调用 ID、状态和附件 |
-| `compaction/turn` | `range` 覆盖提问之后的回复和工具过程 | 保留提问，替换区间为一条助手摘要 |
-| `compaction/session` | `range` 覆盖 `/clear` 归档的当前窗口 | 保留较早的窗口摘要，追加一条系统摘要 |
+| `/clear` | `compaction/session` | 原文存入 `windows/`，模型看到归档指针，不调用模型 |
+| `/compact` | `compaction/summary` | 当前模型生成交接摘要，原文存入 `context/`，模型看到摘要和原文指针 |
 
-区间包含两端，按当时有效的消息序列计算。每个压缩结果拥有自己的记录 ID，后续压缩可以引用它。`text` 是当时实际使用的正文，`path` 指向原文。区间压缩还记录 `folded` 和可选的 `tokens_before`。回放不重新计算摘要，调整 `head/tail` 或遗失归档都不会改变已保存的摘要。
+两条命令都不接受模式参数。没有可处理的消息时不改动会话。摘要请求只使用文本、工具调用和附件信息，不执行工具或重新上传附件。生成失败时保留原消息。工具对超长输出自行截断并保存全文的行为独立于这两条命令。
+
+`range` 是当时有效的首尾记录 ID，包含两端。`folded` 是折叠的消息数，`text` 和 `path` 保存替换正文和原文路径。恢复时直接重放记录，不重新调用模型或按新配置重算。早期的 `compaction/tool` 和 `compaction/turn` 仍可回放。
 
 ## 5. 恢复与派生
 

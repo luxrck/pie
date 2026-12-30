@@ -64,6 +64,7 @@ use super::theme::{Palette, Status};
 pub enum UiEvent {
     Domain(Fact),
     TurnDone(Result<TurnStatus, LlmError>, Snapshot),
+    CompactDone(Result<usize, String>, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
     /// 后台拉到的可用模型列表（`/model ` 的补全候选）
@@ -1062,6 +1063,22 @@ impl App {
             // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
             UiEvent::Domain(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
+            UiEvent::CompactDone(result, snapshot) => {
+                self.busy = false;
+                self.snapshot = snapshot;
+                self.snapshot.busy = false;
+                self.activity = Activity::Idle;
+                self.push_notice(&match result {
+                    Ok(0) => "没有可摘要的历史".to_string(),
+                    Ok(n) => format!("已将 {n} 条消息合并为摘要"),
+                    Err(e) => e,
+                });
+                if !self.cancel.is_cancelled()
+                    && let Some(item) = self.follow_up.next_turn(false)
+                {
+                    self.start_turn(None, Some(item));
+                }
+            }
             UiEvent::TurnDone(result, snapshot) => self.on_turn_done(result, snapshot),
             UiEvent::Tasks(scan) => self.on_task_scan(scan),
         }
@@ -1818,7 +1835,7 @@ impl App {
         let handled = self.cmd_view(name, arg)
             || self.cmd_agent(name, arg)
             || self.cmd_model(name, arg)
-            || self.cmd_session(name)
+            || self.cmd_session(name, arg)
             || self.cmd_task(name, arg);
         if !handled {
             self.toast(format!("未知命令：/{name}（/help 看列表）"), false);
@@ -1897,22 +1914,23 @@ impl App {
                 }
             }
             "compact" => {
-                let mode = match arg {
-                    "tools" => pie_core::context::CompactMode::Tools,
-                    "turns" => pie_core::context::CompactMode::Turns,
-                    _ => pie_core::context::CompactMode::Auto,
+                if !arg.is_empty() {
+                    self.push_notice("用法：/compact");
+                    return true;
+                }
+                self.busy = true;
+                self.snapshot.busy = true;
+                self.activity = Activity::Waiting {
+                    since: Instant::now(),
                 };
-                self.with_session_mut("压缩", move |s| {
-                    let stats = s.compact(mode);
-                    format!(
-                        "已压缩（工具级 {} 条 / 轮次级 {} 轮）{}",
-                        stats.tools,
-                        stats.turns,
-                        stats
-                            .skipped
-                            .map(|s| format!("（{s}）"))
-                            .unwrap_or_default()
-                    )
+                let session = self.session.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let mut s = session.lock().await;
+                    let result = s.compact().await;
+                    let snapshot = Snapshot::capture(&s);
+                    drop(s);
+                    let _ = tx.send(UiEvent::CompactDone(result, snapshot));
                 });
             }
             _ => return false,
@@ -1921,22 +1939,25 @@ impl App {
     }
 
     /// 会话自身：报告 / 换窗口 / 落盘 / 余额。
-    fn cmd_session(&mut self, name: &str) -> bool {
+    fn cmd_session(&mut self, name: &str, arg: &str) -> bool {
         match name {
             "status" => self.status_panel(),
+            "clear" if !arg.is_empty() => self.push_notice("用法：/clear"),
             "clear" => {
-                // 历史被归档成窗口块了：上一回合的"重试 / 继续"不再有意义
-                self.pending = status::Pending::None;
-                self.with_session_mut("切换窗口", |s| match s.clear() {
-                    Ok(n) => {
-                        if let Err(e) = s.save() {
-                            return format!("窗口已切换，但会话保存失败，请用 /save 重试：{e}");
+                self.with_session_mut("归档历史", |s| {
+                    let before = s.session.context().windows().len();
+                    match s.clear() {
+                        Ok(n) if n == before => "没有可归档的历史".to_owned(),
+                        Ok(n) => {
+                            if let Err(e) = s.save() {
+                                return format!("已归档，但会话保存失败，请用 /save 重试：{e}");
+                            }
+                            // 消息流**不动**（刚归档的东西还能往上翻着看）
+                            // 一句就够：窗口块在哪（会话目录的 `windows/`）文档里有，提示不重复
+                            format!("已归档（现有 {n} 个历史窗口块）")
                         }
-                        // 消息流**不动**（刚归档的东西还能往上翻着看）
-                        // 一句就够：窗口块在哪（会话目录的 `windows/`）文档里有，提示不重复
-                        format!("已切换新窗口（现有 {n} 个历史窗口块）")
+                        Err(e) => format!("归档失败：{e}"),
                     }
-                    Err(e) => format!("切换窗口失败：{e}"),
                 })
             }
             "save" => self.with_session_mut("保存", |s| match s.save() {
@@ -4728,25 +4749,8 @@ mod tests {
         let flat = squash(&screen);
         assert!(flat.contains("▸/compact"), "面板高亮首项：{screen}");
 
-        // 子命令在**空格之后**才列（`/compact tools|turns|auto`）
-        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        app.input.set_text("/compact ");
-        let screen = app.render_to_string(80, 24);
-        let flat = squash(&screen);
-        assert!(flat.contains("/compacttools"), "子命令该列出来：{screen}");
-        assert!(flat.contains("/compactturns"), "{screen}");
-
-        app.input.set_text("/co");
-        let _ = app.render_to_string(80, 24);
-        // Tab 接受高亮候选（`/co` 现在只剩 `/compact` 一个 —— 子命令挪到空格之后）
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.input.text(), "/compact");
-
-        // 空格之后 Tab 接受第一个子命令
-        app.input.set_text("/compact ");
-        app.palette_index = 0;
-        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.input.text(), "/compact tools");
 
         // Esc 先收面板（不当停止键），输入一变又回来
         app.input.set_text("/co");
@@ -8169,13 +8173,25 @@ mod tests {
         assert!(!app.status_extra.contains_key("tasks"));
     }
 
+    fn seed_two_turns(s: &mut Pie) {
+        s.inherit(
+            &[
+                Message::user("旧问题"),
+                Message::assistant("旧回复"),
+                Message::user("新问题"),
+                Message::assistant("新回复"),
+            ],
+            None,
+        );
+    }
+
     #[test]
     fn clear_reports_session_save_failure() {
         let dir = files_tmp("clear-failure");
         let mut app = durable_app_at(&dir);
         let path = {
             let mut s = app.session.try_lock().unwrap();
-            s.push_user("待归档");
+            seed_two_turns(&mut s);
             s.session.path.join("session.jsonl")
         };
         let saved = dir.join("before.jsonl");
@@ -8205,7 +8221,10 @@ mod tests {
 
         let mut app = durable_app();
         app.transcript.cells.push(Cell::User("旧消息".into()));
-        app.session.try_lock().expect("空闲").push_user("旧问题");
+        {
+            let mut s = app.session.try_lock().expect("空闲");
+            seed_two_turns(&mut s);
+        }
 
         app.command("clear");
         let notice = last_notice(&app);
@@ -8244,8 +8263,8 @@ mod tests {
             );
             assert_eq!(
                 guard.session.context().messages().len(),
-                2,
-                "system + 窗口摘要"
+                4,
+                "system + 归档指针 + 最近一轮"
             );
         }
     }
@@ -8264,7 +8283,7 @@ mod tests {
             let mut s = app.session.try_lock().expect("空闲");
             s.session.usage.prompt_tokens = Some(100_000);
             s.session.calls = 1;
-            s.push_user("旧问题");
+            seed_two_turns(&mut s);
             Snapshot::capture(&s)
         };
         app.snapshot = snap;

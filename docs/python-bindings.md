@@ -105,7 +105,8 @@ async with pie.Session.new(cfg, llm, tools) as s:
 
 print(s.messages[-1]["content"])     # 历史是 dict 列表（字段名 = JSONL 字段名）
 print(s.usage_report())              # /stat 那段文本
-s.compact("tools"); s.save()
+folded = s.compact()  # 返回被摘要替换的消息数
+s.save()
 
 # —— 取消 ——
 tok = pie.Cancel()
@@ -129,7 +130,7 @@ tools.register(fetch)                 # 或 tools.register(name="x", schema={...
 | 档 | 对象 | 说明 |
 |---|---|---|
 | A 必做 | `Config`、`LlmClient`、`ToolRegistry`、`Session`、`Cancel`、`run()`、`Event` | 跑 agent 的主链 |
-| B 顺带 | `list_sessions()`、`CompactMode`、`usage`、`compression_history()`、`full_history()`、`Message`（dict） | 与 CLI 子命令同能力 |
+| B 顺带 | `list_sessions()`、`usage`、`compression_history()`、`full_history()`、`Message`（dict） | 与 CLI 子命令同能力 |
 | C 可选 | `upload_file`/`list_files`/`delete_file`、`parse_reserved_tokens`、`build_system_prompt`、常量（`DEFAULT_MODEL` …） | 少数人会用 |
 | ✗ | TUI 全部、`main.rs` 的 clap 结构 | 不进绑定 |
 
@@ -140,7 +141,7 @@ tools.register(fetch)                 # 或 tools.register(name="x", schema={...
 | `Session` / `Config` / `LlmClient` / `ToolRegistry` / `Cancel` | `#[pyclass]`（有方法、有身份） | 需要持有状态 |
 | `Message` | **dict**（`serde_json` → Python；可选 `pythonize` crate 零样板） | 字段多、含压缩元数据，逐字段 pyclass 维护成本高 |
 | `Fact` | `pie.Event`，例如 `ev["type"] == "tool/started"` | 以字典方式访问公开字段 |
-| `Usage` / `CompactStats` | dict | 同上 |
+| `Usage` | dict | 同上 |
 | `Config` 的字段 | `to_dict()` / `update(dict)` + 少量 `#[getter]`/`#[setter]`（model / base_url / reasoning_effort / context_window / reserved_tokens / compaction / tools / tui / parallel_tools / memory） | 全字段属性太脆（Rust 结构体会变）；常用项给属性，其余走 dict |
 | 每回合的执行旋钮 | `turn(input, on_event=None, cancel=None, max_steps=None, stream=None, parallel_tools=None, reasoning_effort=None, response_format=None)`（**形参**，不在 Config 里）；异步版 `aturn` 同参（少 `on_event`，事件走 `events()`） | 同旧纯 Python 版 `loop.aturn`；`max_steps=None` = 不限，`stream=None` = 默认流式，`parallel_tools=None` = 跟随 `Config.parallel_tools`，`reasoning_effort=None` = 用配置里的思考深度，`response_format=None` = `text` |
 
@@ -281,7 +282,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 | Rust | Python | 备注 |
 |---|---|---|
 | `Option<T>` | `T \| None` | `reserved_tokens: Option<i64>`：`None` ↔ Python `None`；配置侧 `"auto"` 映射为 `None` |
-| `CompactMode`（enum） | `str`（`"auto" \| "tools" \| "turns"`） | 解析失败抛 `ValueError` |
+| `compact()` 返回值 | `int` | 被摘要替换的消息数，无变化时为 0 |
 | `LlmError` / `ConfigError` | 异常层级：`PieError` → `LlmError`（带 `.status`）/ `ConfigError` / `ToolError` | `status()` / `retryable()` 暴露成属性 |
 | `PathBuf` | `str`（`os.fspath` 兼容） | 读写都走 `os.PathLike` |
 | `Message` / `Usage` | `dict` | 字段名保持 JSONL 原名（`tool_call_id` 而非 `toolCallId`） |
@@ -416,9 +417,9 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 ### 与旧 Python 版不一致的地方（照实暴露，不偷偷改）
 
-- 核心 **`Config::default()` 里 compaction 是关着的**（`None`，与旧 Python 版一致：不写 `[compaction]` 就不压）
-  → 绑定的 `cfg.compaction` 布尔属性默认 **False**，设 `True` = 三级全开（要细调就改配置文件）。
-- `CompactStats` **没有实现 Serialize**（核心只在内部用）→ 绑定里手工拼 dict；**加字段要两处都改**。
+- `cfg.compaction` 控制自动摘要，默认关闭。手动 `compact()` 会调用当前模型。
+  通过 `cfg.update({"compaction": {"keep_last_turns": 2, "auto": False}})` 让摘要与归档保留最近两轮。
+
 - `Config` **没实现 Serialize** → `to_dict()` 要等给核心加上（或手写每个字段），所以 M1 只给了常用属性。
 
 ### 测试与环境

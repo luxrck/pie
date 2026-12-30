@@ -1805,9 +1805,10 @@ async function chooseDirectory() {
 }
 $('cwd').onclick = action(chooseDirectory);
 async function change(s, method, data = {}) {
-  await rpc(method, { session_id: s.session_id, ...data });
+  const result = await rpc(method, { session_id: s.session_id, ...data });
   await sync(s);
   $('panel').close();
+  return result;
 }
 function endRename() {
   const field = $('rename');
@@ -1855,12 +1856,13 @@ async function closeSession(s) {
   await list();
 }
 async function sessionAction(s, method, data) {
-  await change(s, method, data);
+  const result = await change(s, method, data);
+  if (result?.folded === 0) return warn('没有可处理的历史消息');
   warn(
     {
       'session/save': '已保存',
-      'context/clear': '已归档并新建上下文窗口',
-      'context/compact': '已执行上下文压缩',
+      'context/clear': '已归档较早的消息',
+      'context/compact': '已生成上下文摘要',
     }[method],
   );
 }

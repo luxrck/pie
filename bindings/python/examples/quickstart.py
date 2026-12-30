@@ -157,7 +157,7 @@ def history_and_resume() -> None:
     session.save()
 
     # 手动触发一次整窗口归档（自动压缩只做工具级 / 轮次级）
-    # session.compact("turns")     # 模式："auto" | "tools" | "turns"
+    # session.compact()     # 调用模型生成语义摘要
     # session.clear_window()       # 把当前窗口归档成窗口块后开新窗口
 
 

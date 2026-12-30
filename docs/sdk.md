@@ -437,5 +437,4 @@ let msg = Message::user(vec![
 
 
 - 压缩过的会话 `-r` 后 repl tab **只剩图片、没有代码格**（代码文本随 `tool_calls` 被压掉）。
-- 压缩**默认关**（不写 `[compaction]` 就完全不压；`[compaction] auto = false` 则是有配置但不自动触发，
-  上下文只增不减）：不压时到输入预算（≈774k）会撞服务端上限，只能手动 `/compact` 或开新会话。
+- `pie.compact().await` 调用模型生成语义摘要并返回折叠的消息数。`pie.clear()` 只做本地归档，返回归档块总数。两者共用 `compaction.keep_last_turns`，默认保留最近一轮。

@@ -723,8 +723,13 @@ fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
     assert!(std::path::Path::new(file).is_file(), "{report}");
     let info = c.call("task/info", key.clone());
     assert_eq!(info["agents"][0]["id"], "main");
+    for method in ["context/compact", "context/clear"] {
+        assert_eq!(c.call(method, key.clone())["folded"], 0);
+    }
     for mode in ["tools", "turns", "auto"] {
-        c.call("context/compact", json!({"session_id":id,"mode":mode}));
+        assert!(
+            c.request("context/compact", json!({"session_id":id,"mode":mode}))["error"].is_object()
+        );
     }
     for (method, params) in [
         ("context/compact", json!({"session_id":id,"mode":"invalid"})),

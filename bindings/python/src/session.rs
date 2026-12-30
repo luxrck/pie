@@ -20,14 +20,11 @@ use std::path::Path;
 use std::sync::Mutex as StdMutex;
 use std::sync::mpsc;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use serde_json::Value;
 use tokio::sync::Mutex as TokioMutex;
 
 use pie::cancel::Cancel;
-use pie::context::CompactMode;
 use pie::event::{EventBus, Fact, Subscription};
 use pie::{Pie, TurnInput};
 
@@ -263,7 +260,7 @@ impl PySession {
         Ok(self.lock()?.usage_report())
     }
 
-    /// `/clear`：把当前窗口归档成**窗口块**（会话目录的 `windows/`）后开新窗口，
+    /// `/clear`：将较早的消息归档到会话目录的 `windows/`，
     /// 返回手上的窗口块总数。历史不丢——原文留在块里，可经指针回查（`history` 能展开）。
     fn clear_window(&self) -> PyResult<usize> {
         Ok(self.lock()?.clear()?)
@@ -364,27 +361,11 @@ impl PySession {
         self.lock()?.save().map_err(pie_error)
     }
 
-    /// 手动压缩：`mode` ∈ `auto`（工具级+轮次级）/ `tools` / `turns`。返回统计 dict。
-    #[pyo3(signature = (mode="auto"))]
-    fn compact(&self, py: Python<'_>, mode: &str) -> PyResult<Py<PyAny>> {
-        let mode = match mode {
-            "auto" => CompactMode::Auto,
-            "tools" => CompactMode::Tools,
-            "turns" => CompactMode::Turns,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "未知压缩模式: {other}（可用 auto / tools / turns）"
-                )));
-            }
-        };
-        let mut guard = self.lock()?;
-        let stats = guard.compact(mode);
-        // `CompactStats` 没实现 Serialize（核心侧只内部用）→ 在这儿手工拼 dict。
-        let dict = PyDict::new(py);
-        dict.set_item("turns", stats.turns)?;
-        dict.set_item("tools", stats.tools)?;
-        dict.set_item("skipped", stats.skipped)?;
-        Ok(dict.into_any().unbind())
+    /// 调用当前模型生成语义摘要，返回折叠的消息数。
+    fn compact(&self, py: Python<'_>) -> PyResult<usize> {
+        let mut pie = self.lock()?;
+        py.detach(|| crate::runtime().block_on(pie.compact()))
+            .map_err(crate::pie_error)
     }
 
     /// 请求取消当前回合（= Rust `Pie::cancel`；别的线程调也行）。返回是否真的发出了取消。

@@ -63,7 +63,7 @@ cargo run --features web -- server 0
 
 - `/help`、`/status`、`/balance` 分别查看命令、会话信息和账号余额。`/status` 包含用量、工作目录、工具和扩展信息。余额查询需要端点提供该接口。
 - `/cd ~/Projects`、`/model <id>`、`/thinking high` 只影响当前会话。无参数时显示目录或打开相应菜单。
-- `/compact tools`、`/compact turns`、`/compact auto` 分别执行工具压缩、轮次压缩和自动压缩。`/clear` 归档并保存，旧消息仍可回看。`/save` 显式保存。
+- `/compact` 调用当前模型生成交接摘要，`/clear` 在本地归档较早消息。两者都原样保留最近 `keep_last_turns` 轮，默认 1 轮。历史仍可回看。`/save` 显式保存。
 - `/task` 查看运行中的任务，`/task all` 查看全部。`/task name=review 检查测试` 直接派发子任务。`/info` 查看当前 Agent 和子节点。
 - `/tab review` 或点击子任务列表中的任务，打开子对话。子对话与主对话共用消息气泡、Markdown、思考和工具卡片。运行时每 1.5 秒检查一次历史更新。点击顶部路径可回到任意上级，`/tab main` 或 Esc 返回主对话。各对话分别保留草稿、滚动位置和卡片展开状态。
 - 在子对话里输入文字可直接递话，也可以用 `/send review 先看集成测试` 指定目标。已结束的直属任务会沿用其历史重启。附件、工作目录、模型选择和重试只在主对话提供。

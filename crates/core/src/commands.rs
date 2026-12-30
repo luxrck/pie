@@ -13,11 +13,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/thinking", "查看思考深度；/thinking <level> 切换"),
     ("/model", "查看模型；/model <id> 切换"),
     ("/balance", "查一次账号余额"),
-    (
-        "/compact",
-        "工具级 + 轮次级压缩（/compact [tools|turns|auto]）",
-    ),
-    ("/clear", "归档当前窗口，开新窗口"),
+    ("/compact", "调用模型生成上下文摘要"),
+    ("/clear", "在本地归档较早的对话"),
     ("/cd", "切换工作目录（只换 cwd：数据目录、提示词都不变）"),
     (
         "/tab",
@@ -140,7 +137,6 @@ pub fn catalog() -> serde_json::Value {
             "/info" | "/send" | "/cancel" | "/tab" => (description, "agent"),
             "/model" => (description, "model"),
             "/thinking" => (description, "level"),
-            "/compact" => (description, "mode"),
             _ => (description, ""),
         };
         json!({"name":name,"description":description,"completion":completion,"allow_busy":allowed_while_busy(name)})

@@ -42,11 +42,11 @@ pie/
 │   ├── header.rs     # 工具结果的头区：`header! { … }` 块（render / split_header_body / strip_headers）
 │   ├── wasm.rs       # wasm 扩展执行器（v1：tool facet，JSON 串边界；`wasm` feature，默认不开）
 │   ├── pie.rs        # Pie::turn、模型与工具执行、宿主事件
-│   ├── context.rs    # 当前模型上下文、写时复制快照和三级压缩
+│   ├── context.rs    # 当前模型上下文、写时复制快照、语义摘要与归档
 │   ├── turn.rs       # 回合循环、步骤、后续消息、取消与重试
 │   ├── session.rs    # V4 日志、恢复、会话租约与完整历史
 │   ├── entry.rs      # V4 session.jsonl，首行 session/header，后续记录用 id / parent_id 串联
-│   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存三级压缩结果
+│   │                 #   session/* 管状态，message/* 管对话与注入，compaction/* 保存语义摘要与归档结果
 │   │                 #   project 恢复模型上下文，history 还原未压缩历史。详见 docs/session-state.md
 │   ├── event.rs      # Topic / Event、Fact 和会话总线
 │   ├── server/       # server 的 stdio / WebSocket、方法分派、会话租约与投影
@@ -57,7 +57,6 @@ pie/
 │   ├── ledger.rs     # append-only 的 jsonl 数据集（主键去重 + provenance，重跑幂等）
 │   ├── cli.rs        # 磁盘维护：会话 / 压缩原文的列表与 GC（`pie sessions` /
 │   │                 #   `sessions -l` 的数据源；只读磁盘，不改会话状态。TUI 与绑定同样用它）
-│   ├── context.rs    # 三级压缩 + 落盘指针 + gc + 窗口归档目录
 │   ├── cancel.rs     # 取消信号（Esc / Cancel）
 │   ├── notice.rs     # 一行文本通知/诊断：`warn` / `debug` / `line` —— 出口是 `tracing`（`pie::notice` / `pie::debug`）
 │   ├── ui.rs         # **前端才需要**的东西（没前端就退化/丢弃）：结构化消息（tab/状态段/ask）
@@ -195,9 +194,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   所以 `Session` **每轮开头**把消息里新增的 exec cell 收进 `repl_blocks`（**独立于压缩**、按 call id 去重、
   上限 `REPL_BLOCKS_MAX`=24 个 / 每个 `REPL_BLOCK_MAX_CHARS`=2000 字符）；而**那节只列
   id 已不在 `messages` 里的那些**（= 被压缩带走的），还在对话里的不重复列。
-  两条性质因此白拿：两次压缩之间那节**逐字不变**（前缀缓存不受影响）；只有真被压走东西的那一刻才变
-  —— 而那一刻缓存本来就全废了（`compact_turns` 一次压掉所有已完成轮，失效点紧跟最后一条幸存摘要）。
-  ⚠ 重拼点在两处：`aturn` 开头 + 每次 `maybe_compact` 之后（`stats` 全 0 就不动，别白打缓存）；
+  归档和语义摘要都只替换较早的消息，保留最近的完整轮次。
   它住在 `system_prompt::runtime_state()` 里 → 是提示词的最后一节 `RUNTIME`
   （`refresh_runtime_state` 只 `set` 这一节，放前面会被后加的节顶掉顺序）。cap 之外还有窗口成比例的字符预算。
 - 两条编译器定的规矩：trait 里必须写 `-> impl Future<Output=…> + Send`（`async fn` 表达不出 `Send`；
@@ -222,10 +219,10 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   分页）→ 头区给 `next`（下一段的 offset），**不落盘**。
 - **落盘路径是结构化的**：`Tool::call` 返回 `ToolOutput { headers, body }`（`body.spill` 只有 bash / exec
   超限时给），消息层**进历史前**就把压缩元数据设好（`msg.compaction = Some(Compaction::tool(&path))`
-  —— 变体即级别，与 `CompactEvent` 的 Tool / Turn / Session 一一对应）
+  —— 变体即级别，与 `CompactEvent` 的 Tool / Summary / Session 一一对应）
   —— 别再拿正文里那行指针去嗅探（`extract_spill_path` / `mark_tool_spill` 已删，连带那个
   「read 回来的源码字面量会被误判」的坑一起没了）。⚠ **没落盘就别设**：`Compaction::Tool` 的定义就是
-  「输出已落盘」，而 `compact_tools` 靠 `>= 1` 跳过已压过的消息 → 乱标会让工具级压缩永远压不动。
+  「输出已落盘」。工具输出限制和上下文摘要独立。
   **序列化只有一个出口 `ToolOutput::to_text()`**（头区 → `saved` 指针 → 正文）：`saved` / `bytes`
   由它从 `body.spill` 生成、`status` 镜像也由它注入，**工具里不再手写**（以前同一件事两处表达）；
   `ToolBody::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.call.name` = 工具名，
@@ -375,4 +372,3 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 在 `bindings/python` 中运行 `maturin develop` 和 `python -m pytest tests -q`。asyncio 胶水在 `pie/_async.py`（事件从 tokio 线程经 `call_soon_threadsafe` 入队；`task.cancel()` 后要调 `session.stop()`）。
 - ✅ 本机 `bindings/python/.venv` 已用 uv 重建可用（CPython 3.12 + maturin/pytest，editable 安装）——直接 `.venv/bin/python -m pytest tests -q`。重建法：`uv venv --python 3.12 .venv` → `VIRTUAL_ENV=$PWD/.venv uv pip install maturin pytest` → `VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop`。改 Python 外壳（`python/pie/*.py`）即时生效，改 Rust 要重跑 `maturin develop`（默认 debug；要快就 `--release`）。
 - 陈旧残留：`python/pie_rs/`（无 `__init__.py`）是旧 module-name 时期的未跟踪 `.so`，被当 namespace package 收进来，`import pie_rs._pie_rs` 会加载过期二进制——与本包无关，别被它误导。
-

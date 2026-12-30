@@ -227,16 +227,13 @@
   （`Bash::DEFAULT_MAX_*` / `Read::DEFAULT_MAX_*`），只补配置里**没配的那一项**；单行超长也是行内切（退到字符边界）。
 - `reserved_tokens` **就是发出去的 `max_tokens`**（也是窗口预留），服务端只认 `[1, max_output_tokens]`；
   从 `/models` 拿到上限就夹住并告警。`context_window = "auto"` = 问服务端（拿不到回退 1,048,576）。
-- 自动压缩只做工具级 / 轮次级；**会话级（整窗口）只由用户 `/clear` 触发**（换窗口 = 模型失忆）。
-  折叠**必须落一条 `compaction{kind:session, range}`** 才算数（视图只是投影）：`range` 的端点要取
-  区间里**第一条 / 最后一条真消息**，别死取第 1 条 —— 换过窗口之后那一条是摘要（`ids = None`），
-  会静默变成“只改内存，重开就退化”（2026-12-12 修，见 CHANGELOG `### 16.`）。
+- `/clear` 本地归档，`/compact` 调用当前模型生成摘要。`Context::compact_range` 共用 `compaction.keep_last_turns`，默认保留最近 1 轮，未结束的输入另计。
+  `Session::fold` 以本地日志 ID 记录替换区间，保留父会话前缀。
 - **压缩后水位作废**（2026-12-05 修）：水位 = 服务端上报的 `prompt_tokens`，压缩只是“换表示”
   → 那个数**不会变小**。所以任何一次真压了东西的压缩（手动 `/compact` / 自动 / 超限强压）
-  与 `/clear` 都把 `Session.watermark_stale` 置位，之后**先等一次新上报再判水位**（`-r` 时
+  与 `/clear` 都把 `Context.watermark_stale` 置位，之后**先等一次新上报再判水位**（`-r` 时
   扫日志：压缩条目晚于最后一次上报也置位）。不置位的话“刚 `/compact` 完，下一句又压一次”。
-- **压缩默认关**（2026-12 改）：`Config::default().compaction = None`，配置文件里**不写 `[compaction]`
-  就完全不压**（手动 `/compact` 也只回“未配置”）。要压显式写 `[compaction]`（或 `compaction = true`）。
+- 自动摘要默认关闭。显式启用 `[compaction]` 时用 `auto = false` 可只配置保留轮次。手动命令始终可用。
 - TUI 期间写 stderr = 砸屏 → 一行文本一律 `notice::warn`（走 `tracing`，TUI 装一个只接
   `pie::notice` 的 layer 进消息流）；终端开关走 `tui::init_terminal()` / `restore_terminal()`。
 - **两个出口，别再搞第三个**（2026-12-11 定）：

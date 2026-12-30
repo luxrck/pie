@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::config::{self, Config};
+use pie::config::Config;
 
 use crate::config_error;
 
@@ -136,21 +136,16 @@ impl PyConfig {
         self.inner.auto_compact_threshold = value;
     }
 
-    /// 是否开启上下文压缩（`True` → 三级全开，与配置里写了 `[compaction]` 等价）。
-    ///
-    /// ⚠ **核心默认是关的**（`Config::default()` 给的是 `None`）：配置文件里没写 `[compaction]`
-    /// 就完全不压，要压得显式打开（或写子表细调）。
+    /// 自动摘要开关。手动命令始终可用，切换时保留轮次和阈值设置。
     #[getter]
     fn compaction(&self) -> bool {
-        self.inner.compaction.is_some()
+        self.inner.compaction.as_ref().is_some_and(|c| c.auto)
     }
     #[setter]
     fn set_compaction(&mut self, value: bool) {
-        self.inner.compaction = if value {
-            Some(config::CompactionConfig::default())
-        } else {
-            None
-        };
+        if value || self.inner.compaction.is_some() {
+            self.inner.compaction.get_or_insert_default().auto = value;
+        }
     }
 
     /// 本次配置的来源文件；`None` = 用的是默认路径（还没落盘过）。

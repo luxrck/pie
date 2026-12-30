@@ -2,16 +2,12 @@
 //! must not wait for the session lock. No RPC envelope or routing information lives here.
 use crate::{
     Ctx,
-    context::CompactMode,
     sync::LockExt,
     ui::{self, Ask, Choice, Msg, Notice, TabLine, TabOp},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-fn auto() -> CompactMode {
-    CompactMode::Auto
-}
 fn visible() -> bool {
     true
 }
@@ -29,10 +25,7 @@ pub enum Op {
     #[serde(rename = "thinking/set")]
     SetThinking { thinking: String },
     #[serde(rename = "context/compact")]
-    Compact {
-        #[serde(default = "auto")]
-        mode: CompactMode,
-    },
+    Compact,
     #[serde(rename = "context/clear")]
     Clear,
     #[serde(rename = "context/inject")]
@@ -82,7 +75,10 @@ impl Op {
     /// Transport adapters extract session and turn identifiers before dispatch.
     pub fn parse(method: &str, params: Value) -> Result<Self, String> {
         let params = match method {
-            "context/clear" | "turn/cancel" => Value::Null,
+            "context/compact" | "context/clear" if params.get("mode").is_some() => {
+                return Err(format!("{method} 不接受 mode"));
+            }
+            "context/compact" | "context/clear" | "turn/cancel" => Value::Null,
             _ => params,
         };
         let op: Self = serde_json::from_value(serde_json::json!({"method":method,"params":params}))
@@ -206,9 +202,7 @@ mod tests {
         ));
         assert!(matches!(
             Op::parse("context/compact", json!({})),
-            Ok(Op::Compact {
-                mode: CompactMode::Auto
-            })
+            Ok(Op::Compact)
         ));
         assert!(Op::parse("context/compact", json!({"mode":"unknown"})).is_err());
         assert!(Op::parse("model/set", json!({"model":" "})).is_err());

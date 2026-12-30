@@ -624,8 +624,54 @@ impl Connection {
                 let msg = pie_core::llm::Message::user(required(p, "input")?);
                 json!({"id":live()?.inbox.push(from,vec![msg]).map_err(|e|e.to_string())?})
             }
-            "session/rename" | "session/save" | "model/set" | "thinking/set" | "cwd/set"
-            | "context/compact" | "context/clear" => {
+            "context/compact" | "model/set" | "thinking/set" | "context/clear" => {
+                let op = pie_core::Op::parse(method, p.clone())?;
+                let mut s = live()?.idle()?;
+                let view = live()?.view.clone();
+                let models = self.models.clone();
+                let out = self.output.clone();
+                let id = id.clone();
+                let save = matches!(op, pie_core::Op::Clear);
+                let model = matches!(op, pie_core::Op::SetModel { .. });
+                let compact = matches!(op, pie_core::Op::Compact);
+                if compact {
+                    s.cancel_handle().reset();
+                }
+                self.closing.spawn(async move {
+                    let result = async {
+                        let before = s.session.context().compactions().len();
+                        s.apply_op(op).await?;
+                        let folded = s
+                            .session
+                            .context()
+                            .compactions()
+                            .get(before)
+                            .and_then(|e| e.folded())
+                            .unwrap_or(0);
+                        if model && let Some(catalog) = models {
+                            s.model_catalog(catalog);
+                        }
+                        if folded > 0 {
+                            s.save()?;
+                        }
+                        let mut v = view.lock_ok();
+                        v.refresh(&s);
+                        let mut snapshot = v.snapshot();
+                        if save || compact {
+                            snapshot["folded"] = json!(folded);
+                        }
+                        Ok::<_, String>(snapshot)
+                    }
+                    .await;
+                    drop(s);
+                    match result {
+                        Ok(snapshot) => out.ok(id, snapshot),
+                        Err(e) => out.error(id, -32005, e),
+                    }
+                });
+                return Ok(None);
+            }
+            "session/rename" | "session/save" | "cwd/set" => {
                 let mut s = live()?.idle()?;
                 match method {
                     "session/rename" => s.rename(required(p, "title")?)?,
@@ -640,18 +686,7 @@ impl Connection {
                         s.cwd(&dir);
                         s.save()?
                     }
-                    _ => {
-                        let op = pie_core::Op::parse(method, p.clone())?;
-                        s.apply_op(op)?;
-                        if method == "model/set"
-                            && let Some(catalog) = &self.models
-                        {
-                            s.model_catalog(catalog.clone());
-                        }
-                        if method == "context/clear" {
-                            s.save()?;
-                        }
-                    }
+                    _ => unreachable!(),
                 }
                 let mut v = live()?.view.lock_ok();
                 v.refresh(&s);

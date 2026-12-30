@@ -190,7 +190,7 @@ def _read_records(path, expand=True):
                 msg = messages[entry["target"]].copy()
             else:
                 first, last = map(keys.index, entry["range"])
-                msg = dict(role="assistant" if level == "turn" else "system")
+                msg = dict(role="assistant" if level in ("turn", "summary") else "system")
             msg.update(content=entry["text"], compaction=dict(kind=level, path=entry["path"]))
             items = list(messages.items())
             items[first:last + 1] = [(entry["id"], msg)]
@@ -232,7 +232,7 @@ def history(expand=True, turn=None):
             current += 1
         comp = msg.get("compaction") or {}
         kind, path = comp.get("kind"), comp.get("path")
-        if expand and kind in ("turn", "session") and path:
+        if expand and kind in ("turn", "summary", "session") and path:
             try:
                 archived = _read_records(path)
             except Exception:

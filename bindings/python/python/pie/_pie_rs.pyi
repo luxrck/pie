@@ -185,13 +185,6 @@ class Usage(TypedDict):
     reasoning_tokens: int | None
     calls: int
 
-class CompactStats(TypedDict):
-    """一次压缩的产出（`Session.compact()` / `/compact`）。"""
-
-    tools: int
-    turns: int
-    skipped: str | None
-
 class Message(TypedDict, total=False):
     """一条消息（字段与 JSONL 文件一致，含压缩元数据 `compaction`）。"""
 
@@ -265,7 +258,7 @@ class Config:
     auto_compact_threshold: int | None
     timeout_seconds: float
     compaction: bool
-    """`True` = 三级全开；`False` = 不做任何压缩（**默认**，配置文件里没写 `[compaction]` 就是它）。"""
+    """自动语义摘要开关，默认关闭。通过 update 配置 compaction.keep_last_turns。"""
     config_file: str | None
     append_system_prompt: list[str]
     system_prompt: str | None
@@ -455,9 +448,11 @@ class Session:
 
 
     def clear_window(self) -> int:
-        """把当前窗口归档成窗口块后开新窗口；返回手上的窗口块总数。"""
+        """本地归档较早的消息，返回累计归档块数。"""
 
-    def compact(self, mode: str) -> CompactStats: ...
+    def compact(self) -> int:
+        """调用模型生成语义摘要，返回折叠的消息数。"""
+
     def model(self, name: str) -> None:
         """改这份会话的模型 + 同步客户端（**不写配置文件**）。"""
 
@@ -763,11 +758,11 @@ class Pie:
     def session_dir(self) -> str | None:
         """会话**目录**；**没有落点 → `None`**（还没会话，或者是临时会话）。"""
 
-    def compact(self, mode: str | None = ...) -> dict[str, Any]:
-        """手动压缩（= Rust `Pie::compact`）：`"auto"` / `"tools"` / `"turns"`，不看水位。"""
+    def compact(self) -> int:
+        """调用模型生成语义摘要，返回折叠的消息数。"""
 
     def clear(self) -> int:
-        """`/clear`（= Rust `Pie::clear`）：整窗口归档，开新窗口；返回归档的消息条数。"""
+        """`/clear`（= Rust `Pie::clear`）：本地归档较早的消息，返回累计归档块数。"""
 
     def max_steps(self, n: int) -> Pie:
         """派生句柄的步数上限（= Rust `Pie::max_steps`）。"""

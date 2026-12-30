@@ -120,7 +120,6 @@ if TYPE_CHECKING:
     from ._pie_rs import MessageCompleted as MessageCompleted
     from ._pie_rs import Balance as Balance
     from ._pie_rs import BalanceInfo as BalanceInfo
-    from ._pie_rs import CompactStats as CompactStats
     from ._pie_rs import MessageDelta as MessageDelta
     from ._pie_rs import Message as Message
     from ._pie_rs import ReasoningDelta as ReasoningDelta
