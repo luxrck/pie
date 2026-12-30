@@ -730,14 +730,6 @@ pub fn history(
 ) -> Result<Vec<Message>, String> {
     project_inner(header, entries, leaf, false).map(|p| p.messages)
 }
-pub(crate) fn fork_history(
-    header: &Header,
-    entries: &[Entry],
-    leaf: &str,
-) -> Result<Vec<Message>, String> {
-    history(header, entries, Some(leaf))
-}
-
 /// 在当前有效消息序列上按追加顺序执行。区间端点可以是较早的压缩结果。
 fn project_inner(
     header: &Header,

@@ -303,9 +303,9 @@ impl PySession {
         Ok(())
     }
 
-    /// 上一回合是不是「问了还没答」（= Rust `Session::has_pending_turn`）。
+    /// 上一回合是不是「问了还没答」（= Rust `Context::needs_reply`）。
     fn has_pending_turn(&self) -> PyResult<bool> {
-        Ok(self.lock()?.session.has_pending_turn())
+        Ok(self.lock()?.session.context().needs_reply())
     }
 
     /// 这条会话落不落盘（= Rust `Session::is_durable`）。

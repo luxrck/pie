@@ -455,12 +455,41 @@ impl Pie {
             Vec::new()
         }
     }
+    /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
+    ///
+    /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
     pub fn system_prompt(&self) -> String {
-        self.session.system_prompt()
+        self.session
+            .context()
+            .system()
+            .map(Message::content_text)
+            .unwrap_or_default()
     }
+
+    /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
+    ///
+    /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
     pub fn system_sections(&self) -> Vec<(String, String)> {
-        self.session.system_sections()
+        let Some(system) = self.session.context().system() else {
+            return vec![];
+        };
+        match &system.sections {
+            Some(sections) => sections
+                .iter()
+                .filter(|s| !s.text.trim().is_empty())
+                .map(|s| (s.name.clone(), s.text.clone()))
+                .collect(),
+            None => {
+                let text = system.content_text();
+                if text.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![(crate::config::PREAMBLE.into(), text)]
+                }
+            }
+        }
     }
+
     pub fn chat(&mut self, prompt: impl Into<Prompt>) -> Chat<'_> {
         Chat::new(self).chat(prompt)
     }

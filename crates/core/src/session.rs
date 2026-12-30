@@ -196,7 +196,14 @@ impl Session {
         // 丢掉构造新会话时暂存的初始系统消息，恢复后不再持有已提交的 entries。
         self.persist.pending.clear();
         self.replay_state(config, storage, state, &entries)?;
-        self.materialize_fork()?;
+        if let Some(fork) = &self.header.fork {
+            match Self::fork_prefix(&self.path, fork, 0) {
+                Ok(prefix) => self.context_mut().inherit(prefix),
+                // 旧会话可能已经将前缀归档，允许仅凭本地记录继续。
+                Err(_) if self.windows().next().is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
         let initial_system = entries
             .first()
             .filter(|e| matches!(e.data, EntryData::SystemMessage { .. }))
@@ -227,7 +234,7 @@ impl Session {
             self.record(EntryData::Cwd { cwd });
         }
 
-        self.commit_entries()
+        self.commit()
     }
 
     pub(crate) fn promote(&mut self, target: PathBuf) -> Result<(), String> {
@@ -278,27 +285,14 @@ impl Session {
         &self.context
     }
 
-    pub(crate) fn context_mut(&mut self) -> &mut Context {
+    // 只有修改上下文时才分离仍被 Turn 或 SDK 持有的快照。
+    fn context_mut(&mut self) -> &mut Context {
         Arc::make_mut(&mut self.context)
     }
 
     /// 已提升（活过进程）了吗？`false` = 还在 `.staging/` 里，`Drop` 就删。
     pub fn is_durable(&self) -> bool {
         self.persist.durable
-    }
-
-    fn materialize_fork(&mut self) -> Result<(), String> {
-        if let Some(fork) = &self.header.fork {
-            let prefix = match Self::fork_prefix(&self.path, fork, 0) {
-                Ok(prefix) => prefix,
-                // 旧会话可能已经将前缀归档，允许仅凭本地记录继续。
-                Err(_) if self.windows().next().is_some() => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            // 归档只覆盖有本地记录 ID 的消息，父会话前缀仍然可见。
-            self.context_mut().inherit(prefix);
-        }
-        Ok(())
     }
 
     /// 把「这个 fork 点之前的全部历史」物化出来。**递归**：父自己可能也是 fork 出来的
@@ -327,7 +321,7 @@ impl Session {
             Some(up) => Self::fork_prefix(&parent_dir, up, depth + 1)?,
             None => Vec::new(),
         };
-        let history = crate::entry::fork_history(&parent_log.0,&parent_log.1, &fork.entry).map_err(|e| {
+        let history = entry::history(&parent_log.0, &parent_log.1, Some(&fork.entry)).map_err(|e| {
             format!("无法恢复父会话的 fork 点 {}：{e}\n  → 改用 Inherit::Brief（蒸馏经验），或重开一段对话", fork.entry)
         })?;
         prefix.extend(Self::fork_messages(&history));
@@ -353,6 +347,10 @@ impl Session {
     /// 只在这里把新消息和它的日志 ID 一起追加到当前视图。
     pub(crate) fn append(&mut self, mut message: Message) -> &Message {
         message.id = self.record(EntryData::from_message(message.clone()));
+        // 初始 system 等到 fork 关系确定后，随第一条对话消息写入。
+        if message.role != "system" {
+            self.flush();
+        }
         self.context_mut().append(message)
     }
 
@@ -503,24 +501,9 @@ impl Session {
         }
     }
 
-    /// 当前日志末尾的条目 ID。
-    pub fn leaf(&self) -> Option<&str> {
-        self.persist.leaf.as_deref()
-    }
-    pub fn next_id(&self) -> String {
-        format!("e{}", self.persist.seq + 1)
-    }
-
+    /// 分配日志 ID 并暂存记录。调用方决定写入时机。
     pub(crate) fn record(&mut self, entry: EntryData) -> Option<String> {
-        // 初始 system 在 fork 头确定前构造，随第一条真实消息一起提交。
-        let is_message = matches!(
-            entry,
-            EntryData::User { .. }
-                | EntryData::Assistant { .. }
-                | EntryData::Tool { .. }
-                | EntryData::Context { .. }
-        );
-        let id = self.next_id();
+        let id = format!("e{}", self.persist.seq + 1);
         let row = Entry {
             base: entry::Base::new(id.clone(), self.persist.leaf.clone()),
             data: entry,
@@ -536,12 +519,6 @@ impl Session {
         self.persist.seq += 1;
         self.persist.leaf = Some(id.clone());
         self.persist.pending.push(row);
-        // **每有一条消息（用户输入 / 模型回复 / 工具结果）就把它落到 `session.jsonl`。**
-        // 以前只在退出 / `/save` 时写：会话进行中文件根本不存在（`-r` 读不到、崩了全丢），
-        // 所以才有了「转录快照」那套影子文件。现在文件本身是**活的**。
-        if is_message {
-            self.flush_append();
-        }
         Some(id)
     }
 
@@ -550,8 +527,8 @@ impl Session {
         if !self.persist.durable {
             return Ok(None);
         }
-        self.commit_entries()?;
-        Ok(self.leaf().map(|entry| crate::entry::Fork {
+        self.commit()?;
+        Ok(self.persist.leaf.as_ref().map(|entry| crate::entry::Fork {
             session: self.header.id.clone(),
             path: "../..".into(),
             entry: entry.to_owned(),
@@ -559,7 +536,7 @@ impl Session {
     }
 
     /// 手动保存和消息自动落盘共用同一份游标和写锁。
-    fn commit_entries(&mut self) -> Result<(), String> {
+    fn commit(&mut self) -> Result<(), String> {
         let cursor = crate::entry::commit(
             &self.path.join(crate::entry::FILE),
             self.persist.cursor,
@@ -572,56 +549,18 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn flush_append(&mut self) {
+    /// 自动写入只处理普通会话的待写记录。失败时保留这批记录供下次重试。
+    pub(crate) fn flush(&mut self) {
         #[cfg(test)]
         if self.persist.deferred {
             return;
         }
         if self.persist.durable
             && !self.persist.pending.is_empty()
-            && let Err(e) = self.commit_entries()
+            && let Err(e) = self.commit()
         {
             crate::notice::warn(format!("会话落盘失败: {e}"));
         }
-    }
-
-    /// 当前这份 system prompt **渲染后**的文本（= 发出去的 `messages[0]`）。
-    ///
-    /// 对齐 pi 的 `session.systemPrompt`：想确认"模型到底看到了什么"就看它，不用去翻历史。
-    pub fn system_prompt(&self) -> String {
-        self.context
-            .system()
-            .map(Message::content_text)
-            .unwrap_or_default()
-    }
-
-    /// 当前 system prompt 的**分节**（名字 → 正文，顺序即渲染顺序）。
-    ///
-    /// 整份照抄（`chat(messages)` 给的 system）时只有 `preamble` 一节。
-    pub fn system_sections(&self) -> Vec<(String, String)> {
-        let Some(system) = self.context.system() else {
-            return vec![];
-        };
-        match &system.sections {
-            Some(sections) => sections
-                .iter()
-                .filter(|s| !s.text.trim().is_empty())
-                .map(|s| (s.name.clone(), s.text.clone()))
-                .collect(),
-            None => {
-                let text = system.content_text();
-                if text.trim().is_empty() {
-                    vec![]
-                } else {
-                    vec![(config::PREAMBLE.into(), text)]
-                }
-            }
-        }
-    }
-
-    /// 恢复后由用户决定是否继续。已落盘的工具结果不会再次执行。
-    pub fn has_pending_turn(&self) -> bool {
-        self.context.needs_reply()
     }
 
     /// 先保存原文，返回待提交的压缩记录与替换消息。
@@ -662,7 +601,7 @@ impl Session {
             text: text.clone(),
             path,
             folded: range.len(),
-            tokens_before: self.context_tokens().map(|n| n.max(0) as usize),
+            tokens_before: self.usage.prompt_tokens.map(|n| n.max(0) as usize),
             usage: summary.map(|(_, usage)| usage),
             context_usage: None,
         };
@@ -673,6 +612,22 @@ impl Session {
         };
         let message = data.metadata(kind).message(text);
         Ok((data, message))
+    }
+
+    /// 压缩记录和替换消息使用同一 ID，调用方无需直接修改上下文。
+    pub(crate) fn fold(
+        &mut self,
+        range: std::ops::Range<usize>,
+        entry: EntryData,
+        mut message: Message,
+    ) -> std::io::Result<()> {
+        message.id = Some(
+            self.record(entry)
+                .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?,
+        );
+        self.context_mut().fold(range, message);
+        self.flush();
+        Ok(())
     }
 
     /// 已提交的字节位置和当前待写条数。
@@ -877,10 +832,6 @@ impl Session {
             state.restore(owner, data);
         }
         Ok(())
-    }
-
-    pub fn context_tokens(&self) -> Option<i64> {
-        self.usage.prompt_tokens
     }
 
     pub(crate) fn hold_lease(&mut self, file: std::fs::File) {

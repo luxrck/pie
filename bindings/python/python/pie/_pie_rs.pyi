@@ -431,7 +431,7 @@ class Session:
         """补一条 user 消息（= Rust `Session::push_user`），不触发请求。"""
 
     def has_pending_turn(self) -> bool:
-        """上一回合是不是「问了还没答」（= Rust `Session::has_pending_turn`）。"""
+        """上一回合是不是「问了还没答」（= Rust `Context::needs_reply`）。"""
 
     def is_durable(self) -> bool:
         """这条会话落不落盘（= Rust `Session::is_durable`）。"""

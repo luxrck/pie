@@ -242,7 +242,7 @@ pub struct App {
     /// 「空输入按 ⏎ 能接着跑」的状态（决定 placeholder 文案，也决定回车是发送还是继续）。
     ///
     /// 两处置位：回合失败（`TurnDone(Err)`）→ [`status::Pending::Retry`]；`-r` 载入时历史末尾
-    /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`pie_core::Session::has_pending_turn`]）。
+    /// 悬着一轮没跑完 → [`status::Pending::Continue`]（见 [`pie_core::Context::needs_reply`]）。
     /// 一开新回合（不管有没有文字）就清掉；`/clear` 也清。
     pending: status::Pending,
     should_quit: bool,
@@ -421,7 +421,7 @@ impl App {
         let cells = Cell::from_messages(&history);
         // 载入的会话末尾是不是悬着一轮没跑完（`-r` 之后最常见：最后一条是没人回答的 user）。
         // **先拿去再 `move`**（下面 `session` 要被装进 `Mutex`）。
-        let pending_turn = agent.session.has_pending_turn();
+        let pending_turn = agent.session.context().needs_reply();
         // 主题：`Config.theme`（族名 / 具体 flavor 都认，见 `Palette::from_name`）。认不出来就用
         // 默认并留一句告警——`run()` 里装好出口后再说（此刻 raw mode + 交替屏，写 stderr 会砸花）。
         let (palette, theme_warning) = Palette::resolve(&agent.config.theme);
@@ -3900,7 +3900,7 @@ impl Snapshot {
             //（`config.rs` 里那句“别再各自 `current_dir()`”说的就是这种地方）；将来若 `/cd` 改成
             // 不碰进程 cwd（会话级 cwd），状态栏会自动跟上。
             cwd: cwd_short(&agent.effective_cwd()),
-            prompt_tokens: agent.session.context_tokens(),
+            prompt_tokens: agent.session.usage.prompt_tokens,
             budget: agent.config.context_budget(),
             busy: false,
         }

@@ -1002,7 +1002,7 @@ impl Pie {
                             }
                             pie.drain_ops().await;
                             pie.flush_state();
-                            pie.session.flush_append();
+                            pie.session.flush();
                         }
                         Step::Model(context, event) => {
                             if let Some(reply) = pie.request(context, event, *options).await? {
@@ -1383,9 +1383,9 @@ impl Pie {
         summary: Option<(&str, crate::llm::Usage)>,
         trigger: &str,
     ) -> std::io::Result<()> {
-        let (mut data, mut message) =
-            self.session
-                .archive(range.clone(), &self.storage, summary)?;
+        let (mut data, message) = self
+            .session
+            .archive(range.clone(), &self.storage, summary)?;
         if summary.is_none() {
             self.sync_system(SystemSync::Full);
         }
@@ -1413,19 +1413,13 @@ impl Pie {
         } else {
             EntryData::SessionCompaction(data)
         };
-        message.id = Some(
-            self.session
-                .record(entry)
-                .ok_or_else(|| std::io::Error::other("无法记录上下文压缩"))?,
-        );
-        self.session.context_mut().fold(range, message);
-        self.session.flush_append();
+        self.session.fold(range, entry, message)?;
         if summary.is_some() {
             self.bus.emit(Topic::Compacted, || json!({"kind":"summary","folded":folded,"tokens_before":tokens_before,"trigger":trigger}));
         } else {
             self.bus.emit(Topic::Cleared, || json!({"count":folded}));
         }
-        self.bus.emit(Topic::UsageUpdated, || json!({"usage":self.session.usage.snapshot(),"context_tokens":self.session.context_tokens()}));
+        self.bus.emit(Topic::UsageUpdated, || json!({"usage":self.session.usage.snapshot(),"context_tokens":self.session.usage.prompt_tokens}));
         Ok(())
     }
 
@@ -1457,7 +1451,7 @@ impl Pie {
         // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
         // 要全路径就看这里。
         parts.push(format!("工作目录：{}", report_path(&self.effective_cwd())));
-        match self.session.context_tokens() {
+        match self.session.usage.prompt_tokens {
             Some(reported) => {
                 let pct = if limit > 0 {
                     reported as f64 * 100.0 / limit as f64
@@ -1947,7 +1941,8 @@ impl Pie {
         let due = auto
             && self
                 .session
-                .context_tokens()
+                .usage
+                .prompt_tokens
                 .is_some_and(|n| n >= self.config.soft_limit() as i64);
         let context = if due {
             drop(context);

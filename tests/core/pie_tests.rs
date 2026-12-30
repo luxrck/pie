@@ -645,13 +645,13 @@ fn identical_system_text_only_records_the_switch_to_verbatim_once() {
     let original = s.session.context().clone();
     let system = original.system().unwrap();
     let text = system.content_text();
-    let before = s.session.next_id();
+    let before = s.session.checkpoint();
     s.override_system(text.clone());
-    assert_ne!(s.session.next_id(), before);
-    let after = s.session.next_id();
+    assert_ne!(s.session.checkpoint(), before);
+    let after = s.session.checkpoint();
     s.override_system(text);
     s.sync_system(SystemSync::Runtime);
-    assert_eq!(s.session.next_id(), after);
+    assert_eq!(s.session.checkpoint(), after);
     let updated = s.session.context().system().unwrap();
     assert_eq!(updated.id, system.id);
     assert!(updated.sections.is_none());
@@ -2008,7 +2008,7 @@ fn history_expands_compaction_pointers() {
         ),
     );
     tool.spill = Some(spill.clone());
-    s.session.context_mut().append(tool);
+    s.session.append(tool);
 
     // 语义摘要对应整段原文（JSON 数组，首条是 user）
     let raws = [
@@ -2033,7 +2033,7 @@ fn history_expands_compaction_pointers() {
         folded: 3,
         tokens_before: None,
     });
-    s.session.context_mut().append(summary);
+    s.session.append(summary);
 
     let full = s.session.history();
     let expanded = full
@@ -2072,7 +2072,7 @@ fn history_falls_back_when_raw_is_gone() {
         folded: 3,
         tokens_before: None,
     });
-    s.session.context_mut().append(summary);
+    s.session.append(summary);
     std::fs::remove_file(&turn).unwrap();
 
     let full = s.session.history();
@@ -2242,20 +2242,13 @@ fn forked_child_stores_only_its_delta() {
     parent.push_user("父问题");
     parent.push_message(Message::assistant("父答复"));
     parent.save().expect("父落盘");
-    let leaf = parent.session.leaf().unwrap().to_owned();
+    let point = parent.session.fork_point().unwrap().unwrap();
 
     let cdir = pdir.join("children").join("k");
     let mut child = Pie::create(&config, &store, Some(cdir.as_path()), llm(), registry());
     child.inherit(
         parent.session.context().messages(),
-        Some((
-            crate::entry::Fork {
-                session: "parent".to_string(),
-                path: "../..".to_string(),
-                entry: leaf,
-            },
-            Some("parent".to_string()),
-        )),
+        Some((point, Some("parent".to_string()))),
     );
     child.push_user("子问题");
     child.save().expect("子落盘");
@@ -2333,7 +2326,7 @@ async fn compaction_is_an_entry_not_a_rewrite() {
     s.save().expect("save");
     let file = s.session.path.join(crate::entry::FILE);
     let before = std::fs::read_to_string(&file).unwrap();
-    let fork_point = s.session.leaf().unwrap().to_owned();
+    let fork_point = s.session.fork_point().unwrap().unwrap().entry;
 
     s.push_user("第二问");
     s.push_message(Message::assistant("第二答"));
@@ -2405,16 +2398,16 @@ async fn clear_measures_context_until_next_usage() {
         usage: Some(usage(50_000)),
         ..Message::assistant("a")
     });
-    assert_eq!(s.session.context_tokens(), Some(50_000));
+    assert_eq!(s.session.usage.prompt_tokens, Some(50_000));
     clear(&mut s).await.unwrap();
-    assert_eq!(s.session.context_tokens(), Some(321));
+    assert_eq!(s.session.usage.prompt_tokens, Some(321));
     assert_eq!(s.session.usage.completion_tokens, Some(1));
     s.push_user("next");
     s.push_message(Message {
         usage: Some(usage(9_000)),
         ..Message::assistant("answer")
     });
-    assert_eq!(s.session.context_tokens(), Some(9_000));
+    assert_eq!(s.session.usage.prompt_tokens, Some(9_000));
 }
 
 #[tokio::test]
@@ -2441,7 +2434,7 @@ async fn manual_compact_replaces_the_watermark() {
     });
 
     assert_eq!(summarize(&mut s).await, 4);
-    assert_eq!(s.session.context_tokens(), Some(321));
+    assert_eq!(s.session.usage.prompt_tokens, Some(321));
     let (url, requests) = crate::llm::tests::recording_endpoint(vec![SUMMARY]);
     s.llm = LlmClient::new(&Config {
         base_url: url,
@@ -2467,7 +2460,7 @@ async fn manual_compact_replaces_the_watermark() {
             .unwrap()["content"],
         "继续"
     );
-    assert_eq!(s.session.context_tokens(), Some(100));
+    assert_eq!(s.session.usage.prompt_tokens, Some(100));
 }
 
 #[tokio::test]
@@ -2496,7 +2489,7 @@ async fn load_restores_measured_usage_after_compaction() {
     // 没压过 → 水位可信
     let before = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
     assert!(
-        before.session.context_tokens().is_some(),
+        before.session.usage.prompt_tokens.is_some(),
         "未压过的会话，上报值仍然可信"
     );
 
@@ -2504,7 +2497,7 @@ async fn load_restores_measured_usage_after_compaction() {
     assert!(summarize(&mut s).await > 0);
     s.save().expect("save");
     let after = Pie::load(&s.session.path, &config, &store, llm(), registry()).expect("load");
-    assert_eq!(after.session.context_tokens(), Some(321));
+    assert_eq!(after.session.usage.prompt_tokens, Some(321));
 }
 
 /// 扩展排的队：**排队档**在 `submit` 时**不生效**（回执只说「已受理」），到 apply point 才落地；
@@ -3117,30 +3110,36 @@ fn has_pending_turn_tracks_a_dangling_question() {
     let config = Config::default();
     let mut s = Pie::staging(&config, &storage(), llm(), registry());
     assert!(
-        !s.session.has_pending_turn(),
+        !s.session.context().needs_reply(),
         "新会话（只有 system）没有可接的"
     );
     s.push_user("在看吗？");
-    assert!(s.session.has_pending_turn(), "问了没人答 → 可以接");
+    assert!(s.session.context().needs_reply(), "问了没人答 → 可以接");
     s.push_message(Message::assistant("在"));
-    assert!(!s.session.has_pending_turn(), "答过了就不该再“继续”");
+    assert!(!s.session.context().needs_reply(), "答过了就不该再“继续”");
     s.push_message(Message::tool_result("call_1", "bash", "out"));
-    assert!(!s.session.has_pending_turn(), "没有对应调用的工具结果");
+    assert!(!s.session.context().needs_reply(), "没有对应调用的工具结果");
     s.push_user("查看目录");
     s.push_message(Message {
         tool_calls: Some(vec![shell_call("call_2", "pwd")]),
         ..Message::assistant("")
     });
-    assert!(s.session.has_pending_turn());
+    assert!(s.session.context().needs_reply());
     s.push_message(Message::tool_result("call_2", "bash", "/tmp"));
-    assert!(s.session.has_pending_turn(), "工具已完成，模型尚未回答");
+    assert!(
+        s.session.context().needs_reply(),
+        "工具已完成，模型尚未回答"
+    );
     s.push_message(Message::user_with_attachments(ATTACHMENTS_NOTE, &[]));
-    assert!(s.session.has_pending_turn(), "工具附带的图片不结束回合");
+    assert!(
+        s.session.context().needs_reply(),
+        "工具附带的图片不结束回合"
+    );
     assert!(s.session.context().pending_calls().next().is_none());
     // 取消的终止消息也不等
     s.push_user("再来");
     s.push_message(Message::assistant(crate::cancel::CANCEL_TEXT));
-    assert!(!s.session.has_pending_turn());
+    assert!(!s.session.context().needs_reply());
 }
 
 /// `turn` 的入口 / 出口各推一条会话生命周期事件：`turn/started` 和 `turn/completed`
@@ -3282,13 +3281,13 @@ fn latest_usage_is_replayed_from_the_reply_even_before_save() {
     }
     let back = Pie::load(&path, &config, &storage(), llm(), registry()).unwrap();
     assert_eq!(back.session.usage, usage(30));
-    assert_eq!(back.session.context_tokens(), Some(30));
+    assert_eq!(back.session.usage.prompt_tokens, Some(30));
     assert!(back.session.usage.snapshot().get("calls").is_none());
     s.push_message(Message {
         usage: Some(Usage::default()),
         ..Message::assistant("no usage")
     });
-    assert_eq!(s.session.context_tokens(), None);
+    assert_eq!(s.session.usage.prompt_tokens, None);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -4466,7 +4465,7 @@ mod audit_replay {
         let path = pie.session.path.clone();
         drop(pie); // 模拟写完第一条后进程中断，没有显式 save。
         let mut pie = case.open(&path);
-        assert!(pie.session.has_pending_turn());
+        assert!(pie.session.context().needs_reply());
         let follow = pie.follow_up.clone();
         let _steer = pie
             .on("turn/started", move |_, _| {
@@ -4505,7 +4504,7 @@ mod audit_replay {
         assert_eq!(request["messages"][4]["tool_call_id"], "two");
         assert_eq!(request["messages"][5]["content"], "correct");
         let restored = case.open(&path);
-        assert!(!restored.session.has_pending_turn());
+        assert!(!restored.session.context().needs_reply());
         assert_eq!(hist(&restored), hist(&pie));
     }
 
@@ -4686,7 +4685,7 @@ mod audit_replay {
             assert!(agent.session.compactions().is_empty());
             assert_eq!(ctx.messages()[3].spill.as_ref(), Some(&path));
             assert!(ctx.messages()[3].compaction.is_none());
-            assert_eq!(agent.session.context_tokens(), Some(123));
+            assert_eq!(agent.session.usage.prompt_tokens, Some(123));
             assert!(
                 agent.session.history()[3]
                     .content_text()
@@ -4745,7 +4744,7 @@ mod audit_replay {
             .clone()
             .unwrap();
         assert_eq!(child.sanitize_history(), 1);
-        assert!(child.session.has_pending_turn());
+        assert!(child.session.context().needs_reply());
         assert!(matches!(
             &child.session.entries_since((0, 0)).unwrap().last().unwrap().data,
             EntryData::Drop { target } if target == &failed
@@ -4812,7 +4811,7 @@ mod audit_replay {
         assert!(before.messages().iter().all(|m| m.compaction.is_none()));
         assert_eq!(s.session.compactions().len(), 1);
         assert_eq!(previous_usage, Usage::default());
-        assert_eq!(s.session.context_tokens(), Some(42));
+        assert_eq!(s.session.usage.prompt_tokens, Some(42));
         s.save().unwrap();
         let restored = c.open(&s.session.path);
         assert_eq!(restored.session.usage, s.session.usage);
@@ -4931,7 +4930,7 @@ mod audit_replay {
                 s.save().unwrap();
                 let back = c.open(&s.session.path);
                 for agent in [&s, &back] {
-                    assert_eq!(agent.session.context_tokens(), Some(321));
+                    assert_eq!(agent.session.usage.prompt_tokens, Some(321));
                     let ctx = agent.session.context();
                     assert_eq!(agent.session.compactions().len(), 1);
                     assert_eq!(agent.session.compactions()[0].folded, count);
@@ -5057,12 +5056,15 @@ mod audit_replay {
         );
         assert_eq!(sent[1]["messages"][2]["content"], "two");
         assert_eq!(s.session.compactions().len(), 1);
-        assert_eq!(s.session.context_tokens(), Some(100));
+        assert_eq!(s.session.usage.prompt_tokens, Some(100));
         s.save().unwrap();
         let mut back = c.open(&s.session.path);
-        assert_eq!(back.session.context_tokens(), Some(100));
+        assert_eq!(back.session.usage.prompt_tokens, Some(100));
         back.save().unwrap();
-        assert_eq!(c.open(&s.session.path).session.context_tokens(), Some(100));
+        assert_eq!(
+            c.open(&s.session.path).session.usage.prompt_tokens,
+            Some(100)
+        );
     }
 
     #[tokio::test]
@@ -5229,7 +5231,7 @@ mod audit_replay {
         let c = Case::new("shared-prefix");
         let mut parent = c.make("parent");
         parent.push_user("parent");
-        let mut s = make_fork(&c, &parent);
+        let mut s = make_fork(&c, &mut parent);
         s.push_message(Message::assistant("done"));
         clear(&mut s).await.unwrap();
         s.push_user("child-q");
@@ -5252,7 +5254,7 @@ mod audit_replay {
         let c = Case::new("missing");
         let mut parent = c.make("parent");
         parent.push_user("parent");
-        let mut s = make_fork(&c, &parent);
+        let mut s = make_fork(&c, &mut parent);
         for q in ["second", "third", "live"] {
             s.push_message(Message::assistant("done"));
             clear(&mut s).await.unwrap();
@@ -5417,8 +5419,17 @@ mod audit_replay {
         )
         .unwrap();
         let mut back = c.open(&s.session.path);
-        assert_eq!(back.session.next_id(), "e3");
         back.push_user("two");
+        assert_eq!(
+            back.session
+                .context()
+                .messages()
+                .last()
+                .unwrap()
+                .id
+                .as_deref(),
+            Some("e3")
+        );
         back.push_message(Message::assistant("answer"));
         c.roundtrip(back);
     }
@@ -5591,26 +5602,19 @@ mod audit_replay {
         p.push_user("parent-q");
         p.push_message(Message::assistant("parent-a"));
         p.save().unwrap();
-        let fork = |s: &Pie, dir: &str| {
+        let fork = |s: &mut Pie, dir: &str| {
             let mut child = c.make(dir);
             let name = config::name_of(&s.session.path);
             child.inherit(
                 &s.session.history(),
-                Some((
-                    crate::entry::Fork {
-                        session: name.clone(),
-                        path: "../..".into(),
-                        entry: s.session.leaf().unwrap().into(),
-                    },
-                    Some(name),
-                )),
+                Some((s.session.fork_point().unwrap().unwrap(), Some(name))),
             );
             child
         };
-        let mut ch = fork(&p, "parent/children/a");
+        let mut ch = fork(&mut p, "parent/children/a");
         ch.push_user("child-q");
         ch.save().unwrap();
-        let mut gr = fork(&ch, "parent/children/a/children/b");
+        let mut gr = fork(&mut ch, "parent/children/a/children/b");
         gr.push_user("grandchild-q");
         c.roundtrip(gr);
     }
@@ -5726,16 +5730,12 @@ mod audit_replay {
             msg.content_text()
         );
     }
-    fn make_fork(c: &Case, p: &Pie) -> Pie {
+    fn make_fork(c: &Case, p: &mut Pie) -> Pie {
         let mut ch = c.make("parent/children/a");
         ch.inherit(
             &p.session.history(),
             Some((
-                crate::entry::Fork {
-                    session: "parent".into(),
-                    path: "../..".into(),
-                    entry: p.session.leaf().unwrap().into(),
-                },
+                p.session.fork_point().unwrap().unwrap(),
                 Some("parent".into()),
             )),
         );
@@ -5750,7 +5750,7 @@ mod audit_replay {
         add_step(&mut p, "t1", "parent-tool");
         p.push_message(Message::assistant("parent-a"));
         p.save().unwrap();
-        c.roundtrip(make_fork(&c, &p));
+        c.roundtrip(make_fork(&c, &mut p));
     }
     #[tokio::test]
     async fn recheck_fork_archived() {
@@ -5760,7 +5760,7 @@ mod audit_replay {
         p.push_message(Message::assistant("parent-a"));
         clear(&mut p).await.unwrap();
         p.save().unwrap();
-        c.roundtrip(make_fork(&c, &p));
+        c.roundtrip(make_fork(&c, &mut p));
     }
     #[test]
     fn recheck_reader_does_not_truncate_live_writer() {
@@ -5835,7 +5835,7 @@ mod audit_replay {
         let mut parent = c.make("parent");
         parent.push_user("before");
         parent.save().unwrap();
-        let mut child = make_fork(&c, &parent);
+        let mut child = make_fork(&c, &mut parent);
         child.save().unwrap();
         parent.push_user("after");
         clear(&mut parent).await.unwrap();
