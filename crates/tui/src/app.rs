@@ -432,7 +432,7 @@ impl App {
         input.seed_history(user_prompts(&history));
         // `@` 补全的索引根 = **会话 cwd**（`read` / `edit` 解析相对路径也按它，见 `resolve_path`）：
         // 两边口径不一致时，补全列出来的文件 `read` 会去另一个目录找。
-        let index_root = agent.effective_cwd();
+        let index_root = agent.config.effective_cwd();
         let app = Self {
             follow_up: agent.follow_up.clone(),
             follow_mode: agent.config.follow_up,
@@ -3902,7 +3902,7 @@ impl Snapshot {
             // 先 `chdir` 再 `set_cwd`。所以这不是在修一个可见 bug，而是把“谁决定 cwd”收成一处
             //（`config.rs` 里那句“别再各自 `current_dir()`”说的就是这种地方）；将来若 `/cd` 改成
             // 不碰进程 cwd（会话级 cwd），状态栏会自动跟上。
-            cwd: cwd_short(&agent.effective_cwd()),
+            cwd: cwd_short(&agent.config.effective_cwd()),
             prompt_tokens: agent.session.usage.prompt_tokens,
             budget: agent.config.context_budget(),
             busy: false,

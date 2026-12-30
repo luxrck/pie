@@ -368,7 +368,7 @@ impl Connection {
             }
             "workspace/files" => {
                 let root = if p.get("session_id").is_some() {
-                    self.live(p)?.idle()?.effective_cwd()
+                    self.live(p)?.idle()?.config.effective_cwd()
                 } else {
                     opts.config.effective_cwd()
                 };
@@ -677,6 +677,7 @@ impl Connection {
                     "session/save" => s.save()?,
                     "cwd/set" => {
                         let dir = s
+                            .config
                             .effective_cwd()
                             .join(pie_core::commands::expand_tilde(required(p, "cwd")?));
                         if !dir.is_dir() {

@@ -775,7 +775,7 @@ class Pie:
         """
 
     def config(self) -> Config:
-        """配置快照（= Rust `Pie::config`）。"""
+        """返回当前配置的快照。"""
 
     def builtin_tools(self) -> Registry:
         """按当前配置派生一套内置工具（= Rust `Pie::builtin_tools`）。"""

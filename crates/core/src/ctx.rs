@@ -1,5 +1,5 @@
 //! 工具和事件处理器共享的会话快照、状态和宿主操作。
-use crate::{state::State, tools::ToolInvoker};
+use crate::{state::State, tools::Registry};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,7 +19,7 @@ pub struct Ctx {
     /// 调用者的标识。普通会话事件使用默认值。
     pub call: CallInfo,
     /// 有嵌套调用能力时才提供工具注册表的句柄。
-    pub tools: Option<Arc<ToolInvoker>>,
+    pub tools: Option<Arc<Registry>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct CallInfo {
     pub id: String,
     /// 嵌套工具调用的深度，顶层为 0。
     pub depth: u8,
+    /// model、recovery、sdk 或 extension。直接调用注册表时为空。
+    pub origin: &'static str,
 }
 
 /// 会话的**只读投影**（[`Ctx::session`]）。
@@ -86,8 +88,8 @@ impl Ctx {
         self
     }
 
-    /// 带上「调别的工具」的句柄（`Session` 每回合建一份）。
-    pub fn with_tools(mut self, tools: Arc<ToolInvoker>) -> Self {
+    /// 同一轮的工具共享注册表。
+    pub fn with_tools(mut self, tools: Arc<Registry>) -> Self {
         self.tools = Some(tools);
         self
     }

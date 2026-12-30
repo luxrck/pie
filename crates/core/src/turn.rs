@@ -240,7 +240,7 @@ pub(crate) struct Turn<'a> {
     pub parallel: bool,
     pub options: RequestOptions<'a>,
     pub llm: LlmClient,
-    pub registry: Registry,
+    pub registry: Arc<Registry>,
     pub ctx: Ctx,
     pub inbox: crate::inbox::Inbox,
     pub id: String,
@@ -250,7 +250,9 @@ pub(crate) struct Turn<'a> {
     pub status: TurnStatus,
     pub usage: Usage,
     pub tokens: Option<i64>,
-    pub request: Option<Request>,
+    /// 宿主处理操作或压缩时保留本步输入，恢复时不重复触发 step/started。
+    pub pending: Option<Event>,
+    pub retry: bool,
 }
 
 /// 单轮执行结果。用 status 区分取消、达到预算和正常回答。请求错误通过 Result 返回。
@@ -396,7 +398,9 @@ impl Turn<'_> {
                 }
                 answer = Some(text);
             }
-            if self.request.is_none() {
+            let input = if let Some(input) = self.pending.take() {
+                input
+            } else {
                 if self.max_steps.is_some_and(|limit| self.cycles >= limit) {
                     self.status = TurnStatus::MaxStepsReached;
                     let text = context
@@ -420,7 +424,7 @@ impl Turn<'_> {
                 if !pending.is_empty() {
                     crate::notice::warn("恢复历史中未完成的工具调用".to_owned());
                     context = self
-                        .run_tools(&pending, "recovery", context, &mut |m| append(m, None))
+                        .tools(&pending, "recovery", context, &mut |m| append(m, None))
                         .await?;
                     continue;
                 }
@@ -471,26 +475,23 @@ impl Turn<'_> {
                     )
                     .map_err(LlmError::Protocol)?;
                 validate(&input)?;
-                let request = Request {
-                    retry: !input.replace_history
-                        && self.ctx.config.compaction.as_ref().is_some_and(|c| c.auto),
-                    input,
-                };
-                let compact = request.due(&self.ctx.config, self.tokens);
-                self.request = Some(request);
+                self.retry = !input.replace_history
+                    && self.ctx.config.compaction.as_ref().is_some_and(|c| c.auto);
                 if self.cancel.is_cancelled() {
                     continue;
                 }
-                if compact || !self.ctx.pending_ops.lock_ok().is_empty() {
+                if self.should_compact(&self.ctx.config, self.tokens)
+                    || !self.ctx.pending_ops.lock_ok().is_empty()
+                {
+                    self.pending = Some(input);
                     return Ok(Continue(None));
                 }
-            }
-            let mut request = self.request.take().expect("当前步骤已构建请求");
-            let result = request.run(&context, self).await;
-            match result {
-                Err(e) if request.retry && e.is_context_overflow() => {
-                    request.retry = false;
-                    self.request = Some(request);
+                input
+            };
+            match self.request(&context, &input).await {
+                Err(e) if self.retry && e.is_context_overflow() => {
+                    self.retry = false;
+                    self.pending = Some(input);
                     return Ok(Continue(Some(e)));
                 }
                 Err(e) => {
@@ -533,7 +534,7 @@ impl Turn<'_> {
                         answer = Some(reply.content.unwrap_or_default());
                     } else {
                         context = self
-                            .run_tools(&reply.tool_calls, "model", context, &mut |m| {
+                            .tools(&reply.tool_calls, "model", context, &mut |m| {
                                 append(m, None)
                             })
                             .await?;
@@ -743,18 +744,18 @@ impl Ctx {
 }
 
 impl Turn<'_> {
-    pub(crate) async fn dispatch_calls(
+    /// 先按顺序征询策略，再按实际完成顺序发布事件、逐条提交结果。
+    pub(crate) async fn tools(
         &self,
         calls: &[ToolCall],
-        origin: &str,
-        mut finished_call: impl FnMut(usize, Option<ToolOutput>) -> Result<(), LlmError> + Send,
-    ) -> Result<(), LlmError> {
-        let bus = self.bus.clone();
-        let cancel = self.cancel.clone();
-        let mut denied = Vec::with_capacity(calls.len());
-        let mut effective = Vec::with_capacity(calls.len());
+        origin: &'static str,
+        mut context: Arc<Context>,
+        on_message: &mut (impl FnMut(Message) -> Result<Arc<Context>, LlmError> + Send),
+    ) -> Result<Arc<Context>, LlmError> {
+        let bus = &self.bus;
+        let mut jobs = Vec::with_capacity(calls.len());
         for call in calls {
-            let result = bus.dispatch(
+            let request = bus.dispatch(
                 Topic::ToolRequested,
                 json!({
                     "origin":origin, "call_id":call.id,
@@ -762,168 +763,101 @@ impl Turn<'_> {
                 }),
                 true,
             );
-            let (name, arguments, denial) = match result {
-                Ok(mut e) => match (e.data["name"].take(), e.data["arguments"].take()) {
-                    (Value::String(name), Value::String(args)) => (name, args, None),
-                    _ => unreachable!("tool/requested fields are normalized by dispatch"),
-                },
-                Err(reason) => (
-                    call.function.name.clone(),
-                    call.function.arguments.clone(),
-                    Some(reason),
-                ),
-            };
-            denied.push(denial);
-            effective.push((name, arguments));
-        }
-        // 事件在下面这个循环里「完成的当下」推（顺序 = 真实完成顺序）。
-        //
-        // ⚠ future 必须在 `for` 里造（而不是 `map(|(i, call)| async move {…})`）：
-        // 闭包参数的生命周期会变成 HRTB，撞上 rustc 的已知限制（#100013，报在调用方
-        // `tokio::spawn` 上一头雾水）。`for` 循环里的绑定没有这层问题。
-        let registry = &self.registry;
-        // 一批共享配置快照和工具表，只给各次调用单独填名字和 call_id。
-        let base = self.ctx.clone();
-        let mut futures = Vec::with_capacity(calls.len());
-        for (index, call) in calls.iter().enumerate() {
-            // 每个 future 各拿一份（`Cancel` 内部是 `Arc`，克隆即共享）
-            let cancel = cancel.clone();
-            let bus = bus.clone();
-            let denial = denied[index].clone();
-            let ctx = base.clone();
-            let (name, arguments) = effective[index].clone();
-            let call_id = call.id.clone();
-            futures.push(async move {
-                let mut executed = false;
-                let outcome = if let Some(reason) = denial {
-                    // 否决仍需回填配对的工具结果。
-                    Some(
-                        ToolOutput::text(format!("[策略拒绝] {reason}"))
-                            .with_status(Status::Failed),
-                    )
-                } else if cancel.is_cancelled() {
-                    None // 还没轮到就取消了
-                } else {
-                    match serde_json::from_str::<Value>(&arguments) {
-                        // 比 serde 的英文报错有用：把原文回给模型（上限 500 字）
-                        Err(_) => Some(ToolOutput::failure(format!(
-                            "[参数解析失败] 模型返回了非法 JSON: {}",
-                            arguments.chars().take(500).collect::<String>()
-                        ))),
-                        Ok(args) if !args.is_object() => Some(ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")),
-                        Ok(mut args) => {
-                            registry.inject_defaults(&name, &mut args);
-                            executed = registry.get(&name).is_some();
-                            if executed {
-                                bus.emit(Topic::ToolStarted, || {
-                                    let mut public = args.clone();
-                                    if let Some(obj) = public.as_object_mut() {
-                                        obj.retain(|k, _| !k.starts_with('_'));
-                                    }
-                                    json!({"origin":origin,"name":name,"call_id":call_id,"arguments":public})
-                                });
-                            }
-                            let ctx = ctx.named(&name).with_call_id(&call_id);
-                            let out = match registry.dispatch_prepared(&name, args, ctx).await {
-                                Ok(out) => out,
-                                Err(e) => ToolOutput::failure(format!("[工具错误] {e}")),
-                            };
-
-                            // shell 被杀 → 工具自己把状态标成 `Cancelled`（不再比哨兵文本）
-                            (out.status != Status::Cancelled).then_some(out)
-                        }
+            // 先收齐整批的 requested，再开始轮询任务。每项都保留原来的调用 ID。
+            let (name, args) = match request {
+                Ok(mut event) => {
+                    match (event.data["name"].take(), event.data["arguments"].take()) {
+                        (Value::String(name), Value::String(args)) => (name, Ok(args)),
+                        _ => unreachable!("tool/requested 已校验参数"),
                     }
+                }
+                Err(reason) => (call.function.name.clone(), Err(reason)),
+            };
+            jobs.push(async move {
+                let denied = args.is_err();
+                let mut executed = false;
+                let mut out = match args {
+                    Err(reason) => ToolOutput::failure(format!("[策略拒绝] {reason}")),
+                    Ok(_) if self.cancel.is_cancelled() => {
+                        ToolOutput::text(CANCEL_TEXT).cancelled()
+                    }
+                    Ok(args) => match serde_json::from_str::<Value>(&args) {
+                        Err(_) => ToolOutput::failure(format!(
+                            "[参数解析失败] 模型返回了非法 JSON: {}",
+                            args.chars().take(500).collect::<String>()
+                        )),
+                        Ok(v) if !v.is_object() => {
+                            ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")
+                        }
+                        Ok(args) => {
+                            let mut ctx = self.ctx.clone().with_call_id(&call.id);
+                            ctx.call.origin = origin;
+                            let result = self.registry.dispatch(&name, &args, ctx).await;
+                            // 未注册的工具没有执行，结果事件只读。
+                            executed = result.is_ok() || self.registry.get(&name).is_some();
+                            result
+                                .unwrap_or_else(|e| ToolOutput::failure(format!("[工具错误] {e}")))
+                        }
+                    },
                 };
-                (index, outcome, executed)
+                if out.status == Status::Cancelled {
+                    out = ToolOutput::text(CANCEL_TEXT).cancelled();
+                }
+                if bus.interested(Topic::ToolCompleted) {
+                    let writable = executed && out.status != Status::Cancelled;
+                    let status = if denied { "denied" } else { out.status.label() };
+                    let data = json!({
+                        "call_id": call.id, "origin": origin, "name": name,
+                        "status": status, "text": out.body.content,
+                    });
+                    if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
+                        && writable
+                        && let Value::String(text) = result.data["text"].take()
+                    {
+                        out.body.content = text;
+                    }
+                }
+                (call, out)
             });
         }
-        // 并发度 = 整批（并发）或 1（串行）；`buffer_unordered` 只决定「同时 poll 几个」，
-        // 所以串行时后面的 future 根本不会被 poll —— 与手写一个个 await 等价。
-        let limit = if self.parallel { calls.len().max(1) } else { 1 };
-        let mut stream = stream::iter(futures).buffer_unordered(limit);
 
-        while let Some((index, mut outcome, executed)) = stream.next().await {
-            // 文本**原样**推给嵌入方（不在这里截断）：要少显示是展示层的事（TUI 按行截、
-            // CLI 只取首行），要少回传给模型是工具自己配容量上限的事。
-            let mut cancelled = ToolOutput::text(CANCEL_TEXT).cancelled();
-            let finished = outcome.as_mut().unwrap_or(&mut cancelled);
-            let status = if denied[index].is_some() {
-                "denied"
-            } else {
-                finished.status.label()
-            };
-            let writable = executed && finished.status != Status::Cancelled;
-            if bus.interested(Topic::ToolCompleted) {
-                let data = json!({
-                    "call_id": calls[index].id, "origin": origin, "name": effective[index].0,
-                    "status": status, "text": finished.body.content,
-                });
-                if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
-                    && writable
-                    && let Value::String(text) = result.data["text"].take()
-                {
-                    finished.body.content = text;
-                }
-            }
-            finished_call(index, outcome)?;
-        }
-        Ok(())
-    }
-
-    async fn run_tools(
-        &self,
-        calls: &[ToolCall],
-        origin: &str,
-        context: Arc<Context>,
-        on_message: &mut (impl FnMut(Message) -> Result<Arc<Context>, LlmError> + Send),
-    ) -> Result<Arc<Context>, LlmError> {
-        let mut current = Some(context);
+        let limit = if self.parallel { jobs.len().max(1) } else { 1 };
+        let mut results = stream::iter(jobs).buffer_unordered(limit);
         let mut interrupted = false;
-        self.dispatch_calls(calls, origin, |index, outcome| {
-            let call = &calls[index];
-            let mut out = match outcome {
-                Some(out) => out,
-                // 被取消：每个 tool_call_id 都要有配对的 tool 消息，否则回放这段历史时
-                // API 会拒。结果事件已在 dispatch_calls 里推过
-                None => {
-                    interrupted = true;
-                    ToolOutput::text(CANCEL_TEXT).cancelled()
-                }
-            };
-            let name = call.function.name.as_str();
-            // 产出物的会话侧收尾**放在消息构造之前**：保存工具附件和展示信息。
-            // 这里不发网络请求。上传、内联及失败处理都在下一次模型请求中完成。
-            // ⚠ `&mut`：头区里的 `attachments` 是宿主消费的键，要在 `to_text()` 之前摘掉。
-            let (attachments, parts) = self.ctx.settle_output(call, &mut out);
-
-            // 工具状态：头区里的 `state` 是**宿主消费键**（`docs/tool-contract.md §8`）——
-            // 收进会话槽（下次调用原样递回），并且不让模型在正文里看到它。
-            for value in tools::header::take(&mut out.headers, "state") {
-                self.ctx.state.set(name, value);
-            }
-            // 工具自行保存超长输出时，记录可用于回放的原文路径。
-            let mut msg = Message::tool_result(&call.id, name, out.to_text());
-            // 结局只给界面回放用（不进 API）：工具的新 `status` 落进消息
-            msg.status = Some(out.status);
-            msg.attachments = attachments;
-            if !parts.is_empty() {
-                msg.tool_files = Some(Content::Parts(
-                    parts.into_iter().map(ContentPart::Attachment).collect(),
-                ));
-            }
-            msg.spill = out.body.spill;
-
-            drop(current.take());
-            current = Some(on_message(msg)?);
-            Ok(())
-        })
-        .await?;
+        while let Some((call, out)) = results.next().await {
+            // 取消后仍然为每个调用提交配对的结果。
+            interrupted |= out.status == Status::Cancelled;
+            drop(context);
+            context = on_message(out.message(call, &self.ctx))?;
+        }
         if interrupted {
             self.cancel.cancel();
         }
-        deliver(current.expect("工具消息已提交"), on_message)
+        deliver(context, on_message)
     }
 }
+
+impl ToolOutput {
+    fn message(mut self, call: &ToolCall, ctx: &Ctx) -> Message {
+        // 附件和状态由宿主消费，在序列化正文之前取出。
+        let name = &call.function.name;
+        let (attachments, parts) = ctx.settle_output(call, &mut self);
+        for value in tools::header::take(&mut self.headers, "state") {
+            ctx.state.set(name, value);
+        }
+        let mut msg = Message::tool_result(&call.id, name, self.to_text());
+        msg.status = Some(self.status);
+        msg.attachments = attachments;
+        if !parts.is_empty() {
+            msg.tool_files = Some(Content::Parts(
+                parts.into_iter().map(ContentPart::Attachment).collect(),
+            ));
+        }
+        msg.spill = self.body.spill;
+        msg
+    }
+}
+
 // 成批投递工具附件。恢复时也从已提交的结果重建，避免遗漏先完成的调用。
 fn deliver(
     context: Arc<Context>,
@@ -1007,28 +941,20 @@ fn submitted(bus: &EventBus, input: &mut String, mode: Option<FollowUpMode>) -> 
     Ok(())
 }
 
-/// 一次 step/started 的输入在重试时保持不变。请求只借用上下文，成功后交由会话提交。
-pub(crate) struct Request {
-    pub retry: bool,
-    input: Event,
-}
-
-impl Request {
-    pub fn due(&self, config: &config::Config, tokens: Option<i64>) -> bool {
-        !self.input.replace_history
-            && config.compaction.as_ref().is_some_and(|c| c.auto)
-            && tokens.is_some_and(|n| n >= config.soft_limit() as i64)
+impl Turn<'_> {
+    pub(crate) fn should_compact(&self, config: &config::Config, tokens: Option<i64>) -> bool {
+        self.retry && tokens.is_some_and(|n| n >= config.soft_limit() as i64)
     }
 
-    async fn run(
+    async fn request(
         &self,
         context: &Context,
-        turn: &Turn<'_>,
+        input: &Event,
     ) -> Result<Option<(LlmResult, Draft)>, LlmError> {
-        if turn.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() {
             return Ok(None);
         }
-        let bus = &turn.bus;
+        let bus = &self.bus;
         let draft = Arc::new(std::sync::Mutex::new(Draft {
             attempt: 1,
             ..Default::default()
@@ -1044,16 +970,16 @@ impl Request {
                 }
             })
             .expect("retry topic");
-        let history = if self.input.replace_history {
+        let history = if input.replace_history {
             &[][..]
         } else {
             context.messages()
         };
-        let messages = history.iter().chain(&self.input.messages);
-        let tools = turn.registry.tool_specs();
-        let call = turn
+        let messages = history.iter().chain(&input.messages);
+        let tools = self.registry.tool_specs();
+        let call = self
             .llm
-            .complete(messages, &tools, turn.options, |chunk| match chunk {
+            .complete(messages, &tools, self.options, |chunk| match chunk {
                 ChunkEvent::ContentDelta(d) => {
                     draft.lock_ok().delta(bus, false, &d);
                 }
@@ -1066,7 +992,7 @@ impl Request {
             });
         let outcome = tokio::select! {
             result = call => result.map(Some),
-            _ = turn.cancel.cancelled() => Ok(None),
+            _ = self.cancel.cancelled() => Ok(None),
         };
         let mut draft = std::mem::take(&mut *draft.lock_ok());
         match outcome {

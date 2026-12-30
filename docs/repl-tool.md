@@ -53,7 +53,7 @@ assert_eq!(output.body.content.trim(), "42");
 [exec](../crates/core/src/tools/exec.rs) 和 [cu](../crates/cu/src/tool/mod.rs) 各自声明描述和初始化方式。CLI 与 Python 绑定在解析清单前按需加载 `cu`。直接使用 Rust SDK 时，`pie-core` 本身不识别 `cu`，需要启用 `pie-cu` 的 `tool` feature 并传入注册表。
 
 ```rust
-let registry = pie_core::tools::Registry::new(pie.config().tool_defaults());
+let registry = pie_core::tools::Registry::new(pie.config.tool_defaults());
 let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry);
 let pie = pie.tools(registry);
 ```

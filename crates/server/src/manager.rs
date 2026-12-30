@@ -54,7 +54,7 @@ impl Live {
         } else {
             let mut config = opts.config.clone();
             if let Some((source, _)) = parent {
-                config.cwd = Some(source.effective_cwd());
+                config.cwd = Some(source.config.effective_cwd());
             }
             Pie::create(
                 &config,
@@ -100,7 +100,7 @@ impl Live {
         Ok(Self {
             view,
             cancel,
-            inbox: s.inbox_handle(),
+            inbox: s.inbox.clone(),
             follow_up: s.follow_up.clone(),
             tasks,
             children: task::ledger_root(&path),

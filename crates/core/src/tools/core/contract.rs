@@ -7,13 +7,12 @@
 //! 扩展（bin / wasm）都按它实现。
 
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::registry::{Registry, inject_arg_defaults};
+use super::registry::Registry;
 use crate::config::{self, Config};
 pub use crate::ctx::{Ctx, SessionView};
 pub use crate::llm::Attachment;
@@ -523,51 +522,27 @@ pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 //
 // ---------------------------------------------------------------- 工具上下文
 
-/// **嵌套调用**的句柄（`Ctx.tools`）：给 wasm 扩展的 `host.call-tool` 用。
-///
-/// 它只持有**一份 `Registry` 克隆**（每回合建一次、包在 `Arc` 里），真正的重入防线在
-/// [`crate::ctx::CallInfo::depth`]：`call-tool` 每嵌一层 +1，到 [`MAX_TOOL_DEPTH`] 就拒。
-///
-/// 为什么需要它：没有这道防线，一个 `@tool` 里写 `call-tool("自己", …)` 就是无限递归
-/// （每次都是新实例，宿主这边看不出「重入」，只看得到越来越深的调用）。
-#[derive(Clone)]
-pub struct ToolInvoker {
-    registry: Registry,
-}
-
-impl ToolInvoker {
-    pub fn new(registry: Registry) -> Self {
-        Self { registry }
-    }
-
-    /// 调一个工具（工具名 / 参数 / 当前的 `Ctx`）。
-    ///
-    /// 返回**工具输出原文**（`to_text()`）—— 嵌套调用的结果就是给 guest 看的一段文本，
-    /// 与模型看到的那份一致（头区 + 正文）。失败一律 `Err(文本)`，不 panic。
-    pub async fn call(&self, name: &str, args: Value, ctx: &Ctx) -> Result<String, String> {
-        if ctx.call.depth >= MAX_TOOL_DEPTH {
+impl Ctx {
+    /// 嵌套调用受深度和自调用限制。工具错误以文本返回给扩展。
+    pub async fn call(&self, name: &str, args: Value) -> Result<String, String> {
+        let registry = self
+            .tools
+            .as_ref()
+            .ok_or("这次调用没有嵌套工具能力（没有会话注册表）")?;
+        if self.call.depth >= MAX_TOOL_DEPTH {
             return Err(format!(
                 "嵌套调用太深（{} 层）：`call-tool` 拒绝继续 —— 是不是有工具在递归调自己？",
                 MAX_TOOL_DEPTH
             ));
         }
-        if name == ctx.call.name {
+        if name == self.call.name {
             return Err(format!(
                 "`{name}` 就是当前工具自己：`call-tool` 不许直接自调用（会无限递归）"
             ));
         }
-        let mut child = ctx.clone().nested();
-        let trace = Invocation::new(&mut child, name, &args, "extension");
-        let mut args = args;
-        if self.registry.get(name).is_some() {
-            self.registry.inject_defaults(name, &mut args);
-            trace.started(&args);
-        }
-        // `Err` 也文本化：嵌套调用的失败对 guest 来说就是「一段文本」，
-        // 它自己能决定是把这个错误塞进 body 还是直接抛。
-        let result = self.registry.dispatch_prepared(name, args, child).await;
-        trace.finish(&result);
-        Ok(match result {
+        let mut child = self.clone().nested();
+        child.call.origin = "extension";
+        Ok(match registry.dispatch(name, &args, child).await {
             Ok(out) => out.to_text(),
             Err(e) => format!("[工具错误] {e}"),
         })
@@ -749,109 +724,21 @@ impl std::fmt::Debug for ToolDef {
     }
 }
 
-/// 一个**已注册工具的句柄**（[`crate::Pie::tool`] 给的）：拿到它就能再把原来的工具调一次
-/// —— 扩展里「包装 / 增强某个工具」用的就是这条路。
-///
-/// 句柄自带一份 [`Ctx`]（取消信号 / 数据目录 / 会话级状态 / 转录快照都从会话取）与它那条
-/// 注册项的私有参数默认值，所以 [`ToolHandle::call`] 除了参数不要别的上下文。
-/// `Clone` 便宜（内部是 `Arc` 与一张小表）。
+/// SDK 调用时复用取得句柄时的注册表和会话环境。
 #[derive(Clone)]
 pub struct ToolHandle {
     pub name: String,
     pub description: String,
     pub parameters: Value,
-    call: CallFn,
-    /// 该工具的私有参数默认值（`[tools.<名字>]` 里 `_` 开头的键）。
-    defaults: toml::Table,
-    ctx: Ctx,
+    pub(super) registry: Arc<Registry>,
+    pub(super) ctx: Ctx,
 }
 
 impl ToolHandle {
-    /// 由注册表造（[`Registry::handle`]）：定义 + 该注册项的私有默认值 + 会话的 `ctx`。
-    pub(crate) fn new(
-        name: String,
-        description: String,
-        parameters: Value,
-        call: CallFn,
-        defaults: toml::Table,
-        ctx: Ctx,
-    ) -> Self {
-        Self {
-            name,
-            description,
-            parameters,
-            call,
-            defaults,
-            ctx,
-        }
-    }
-
-    /// 调一次这个工具（与 [`Registry::dispatch`] 同一条路：参数默认值先注入，
-    /// 结果照旧带截断 / 落盘 / 头区）。
     pub async fn call(&self, args: Value) -> ToolResult {
-        let mut ctx = self.ctx.clone();
-        let trace = Invocation::new(&mut ctx, &self.name, &args, "sdk");
-        let mut args = args;
-        inject_arg_defaults(&self.name, &self.defaults, &self.parameters, &mut args);
-        trace.started(&args);
-        let result = super::registry::catch_tool_panic(&self.name, &self.call, args, ctx).await;
-        trace.finish(&result);
-        result
-    }
-}
-
-// 显式句柄和 guest 嵌套调用不重入模型策略钩子。
-struct Invocation<'a> {
-    bus: crate::event::WeakBus,
-    origin: &'static str,
-    name: &'a str,
-    id: String,
-    parent: Option<String>,
-}
-impl<'a> Invocation<'a> {
-    fn new(ctx: &mut Ctx, name: &'a str, args: &Value, origin: &'static str) -> Self {
-        let bus = ctx.ui.bus.clone();
-        let parent = (!ctx.call.id.is_empty()).then(|| ctx.call.id.clone());
-        if let Some(b) = bus.get() {
-            ctx.call.id = b.id("c")
-        }
-        let trace = Self {
-            bus,
-            origin,
-            name,
-            id: ctx.call.id.clone(),
-            parent,
-        };
-        trace.emit(
-            crate::event::Topic::ToolRequested,
-            || serde_json::json!({"arguments":args.to_string()}),
-        );
-        trace
-    }
-    fn emit(&self, topic: crate::event::Topic, fields: impl FnOnce() -> Value) {
-        self.bus.emit(topic, || {
-            let mut v = fields();
-            v["call_id"] = serde_json::json!(self.id);
-            v["parent_call_id"] = serde_json::json!(self.parent);
-            v["origin"] = serde_json::json!(self.origin);
-            v["name"] = serde_json::json!(self.name);
-            v
-        });
-    }
-    fn started(&self, args: &Value) {
-        self.emit(crate::event::Topic::ToolStarted, || {
-            let mut public = args.clone();
-            if let Some(obj) = public.as_object_mut() {
-                obj.retain(|k, _| !k.starts_with('_'));
-            }
-            serde_json::json!({"arguments":public})
-        })
-    }
-    fn finish(&self, out: &ToolResult) {
-        self.emit(crate::event::Topic::ToolCompleted, || match out {
-            Ok(r) => serde_json::json!({"text":r.body.content,"status":r.status.label()}),
-            Err(e) => serde_json::json!({"text":e.to_string(),"status":"failed"}),
-        })
+        self.registry
+            .dispatch(&self.ctx.call.name, &args, self.ctx.clone())
+            .await
     }
 }
 
@@ -1040,28 +927,28 @@ mod tests {
 
     /// `call-tool` 的两条防线：**不许自调用**、**嵌套深度上限**；不存在的工具文本化（不是 `Err`）。
     #[tokio::test]
-    async fn tool_invoker_refuses_self_call_and_deep_nesting() {
-        let invoker = ToolInvoker::new(builtin());
+    async fn nested_calls_refuse_self_call_and_deep_nesting() {
+        let ctx = Ctx::default().with_tools(Arc::new(builtin()));
 
-        let me = Ctx::default().named("read");
-        let err = invoker
-            .call("read", json!({"path": "/x"}), &me)
+        let me = ctx.clone().named("read");
+        let err = me
+            .call("read", json!({"path": "/x"}))
             .await
             .expect_err("自调用要被拒");
         assert!(err.contains("不许直接自调用"), "{err}");
 
-        let mut deep = Ctx::default().named("other");
+        let mut deep = ctx.clone().named("other");
         deep.call.depth = MAX_TOOL_DEPTH;
-        let err = invoker
-            .call("read", json!({"path": "/x"}), &deep)
+        let err = deep
+            .call("read", json!({"path": "/x"}))
             .await
             .expect_err("到顶了要拒");
         assert!(err.contains("嵌套调用太深"), "{err}");
 
         // 不存在的工具：**不是** `Err` —— 对 guest 来说它只是「一段带 [工具错误] 的文本」。
-        let shallow = Ctx::default().named("other");
-        let out = invoker
-            .call("no_such_tool", json!({}), &shallow)
+        let shallow = ctx.named("other");
+        let out = shallow
+            .call("no_such_tool", json!({}))
             .await
             .expect("不存在的工具也走 Ok");
         assert!(out.contains("[工具错误]"), "{out}");
@@ -2372,12 +2259,12 @@ mod tests {
         let mut table = toml::Table::new();
         table.insert("_max_lines".into(), toml::Value::Integer(7));
         defaults.insert("read".into(), table);
-        let reg = Registry::new(defaults);
+        let reg = Arc::new(Registry::new(defaults));
 
         let handle = reg.handle("read", Ctx::default()).expect("read 已注册");
         assert_eq!(handle.name, "read");
         assert_eq!(
-            handle.defaults.get("_max_lines"),
+            handle.registry.tool_config("read").get("_max_lines"),
             Some(&toml::Value::Integer(7))
         );
         assert!(reg.handle("没这个工具", Ctx::default()).is_none());

@@ -15,6 +15,7 @@ use super::contract::{CallFn, Ctx, Tool, ToolDef, ToolHandle, ToolResult, erased
 use super::edit::Edit;
 use super::read::Read;
 use super::writ::Writ;
+use crate::event::Topic;
 use crate::tools::spec::toml_to_json;
 
 #[derive(Debug, Clone)]
@@ -158,26 +159,18 @@ impl Registry {
         self.defaults.get(name).cloned().unwrap_or_default()
     }
 
-    /// 注入**参数默认值**：配置里 `[tools.<name>]` 的键塞进 args（`inject_arg_defaults`：
-    /// `_` 开头的私有参数一律注入、其余需在 schema 里有这个参数），显式传的参数优先。
-    pub fn inject_defaults(&self, name: &str, args: &mut Value) {
-        if let (Some(values), Some(def)) = (self.defaults.get(name), self.get(name)) {
-            inject_arg_defaults(name, values, &def.parameters, args);
-        }
-    }
-
-    /// 造一个**可调用的句柄**（[`ToolHandle`]，`Pie::tool` 给扩展的入口）：
-    /// 定义与私有参数默认值都从这一条注册项里填，调用方只管给 `ctx`。
-    pub fn handle(&self, name: &str, ctx: Ctx) -> Option<ToolHandle> {
-        let plugin = self.get(name)?;
-        Some(ToolHandle::new(
-            plugin.name.clone(),
-            plugin.description.clone(),
-            plugin.parameters.clone(),
-            Arc::clone(&plugin.call),
-            self.defaults.get(name).cloned().unwrap_or_default(),
-            ctx.named(name),
-        ))
+    /// SDK 句柄与嵌套调用共享同一份注册表。
+    pub fn handle(self: &Arc<Self>, name: &str, mut ctx: Ctx) -> Option<ToolHandle> {
+        let tool = self.get(name)?;
+        ctx.call.origin = "sdk";
+        ctx.call.name.clone_from(&tool.name);
+        Some(ToolHandle {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            registry: self.clone(),
+            ctx,
+        })
     }
 
     /// 按注册名取一条（`None` = 没这个工具）。
@@ -185,24 +178,61 @@ impl Registry {
         self.tools.iter().find(|plugin| plugin.name == name)
     }
 
-    /// 按名字分发（解析 + 调用都在工具自己那边，注册表只管找）。
-    ///
-    /// **工具 panic 在这一层兜住**（`catch_tool_panic`）：模型发起的每一次调用都从这里出去，
-    /// 工具实现炸掉不该把整个 `aturn` / TUI 回合带走 —— 那会让历史里缺一条配对的 tool 消息，
-    /// 模型下一次请求直接 400。
-    pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> ToolResult {
-        let mut args = args.clone();
-        self.inject_defaults(name, &mut args);
-        self.dispatch_prepared(name, args, ctx).await
-    }
-
-    /// 观察者看到的已补齐参数直接移交工具，避免重复注入。
-    pub(crate) async fn dispatch_prepared(&self, name: &str, args: Value, ctx: Ctx) -> ToolResult {
-        let Some(plugin) = self.tools.iter().find(|p| p.name.as_str() == name) else {
-            let names: Vec<&str> = self.tools.iter().map(|p| p.name.as_str()).collect();
-            return err(format!("未知工具: {name}（可用: {}）", names.join(", ")));
+    /// 查找工具并补齐参数。开始事件和工具看到同一份参数，私有键只交给工具。
+    pub async fn dispatch(&self, name: &str, args: &Value, mut ctx: Ctx) -> ToolResult {
+        let bus = ctx.ui.bus.clone();
+        let origin = ctx.call.origin;
+        // SDK 和扩展只发布事实。模型与恢复路径由 Turn 处理可改写的请求和结果。
+        let direct = matches!(origin, "sdk" | "extension");
+        let parent = (direct && !ctx.call.id.is_empty()).then(|| ctx.call.id.clone());
+        if direct && let Some(bus) = bus.get() {
+            ctx.call.id = bus.id("c");
+        }
+        let id = ctx.call.id.clone();
+        let emit = |topic, mut data: Value| {
+            bus.emit(topic, || {
+                data["name"] = json!(name);
+                data["origin"] = json!(origin);
+                data["call_id"] = json!(id);
+                if direct {
+                    data["parent_call_id"] = json!(parent);
+                }
+                data
+            });
         };
-        catch_tool_panic(name, &plugin.call, args, ctx.named(name)).await
+        let interested = |topic| bus.get().is_some_and(|b| b.interested(topic));
+        if direct && interested(Topic::ToolRequested) {
+            emit(Topic::ToolRequested, json!({"arguments":args.to_string()}));
+        }
+        let result = if let Some(tool) = self.get(name) {
+            let mut args = args.clone();
+            if let Some(defaults) = self.defaults.get(name) {
+                inject_arg_defaults(name, defaults, &tool.parameters, &mut args);
+            }
+            if !origin.is_empty() && interested(Topic::ToolStarted) {
+                let mut public = args.clone();
+                if let Some(obj) = public.as_object_mut() {
+                    obj.retain(|k, _| !k.starts_with('_'));
+                }
+                emit(Topic::ToolStarted, json!({"arguments":public}));
+            }
+            catch_tool_panic(name, &tool.call, args, ctx.named(name)).await
+        } else {
+            err(format!(
+                "未知工具: {name}（可用: {}）",
+                self.names().join(", ")
+            ))
+        };
+        if direct && interested(Topic::ToolCompleted) {
+            emit(
+                Topic::ToolCompleted,
+                match &result {
+                    Ok(out) => json!({"text":out.body.content,"status":out.status.label()}),
+                    Err(e) => json!({"text":e.to_string(),"status":"failed"}),
+                },
+            );
+        }
+        result
     }
 }
 
@@ -218,12 +248,7 @@ impl Registry {
 /// ⚠ 已知限制：`.cargo/config.toml` 的 `[unstable] build-std = ["std", "panic_abort"]` 只对
 /// **非宿主** target（ohos）生效，那里 panic 直接 abort → `catch_unwind` 兜不住；宿主构建是
 /// 正常 unwinding，行为如上。
-pub(super) async fn catch_tool_panic(
-    name: &str,
-    call: &CallFn,
-    args: Value,
-    ctx: Ctx,
-) -> ToolResult {
+async fn catch_tool_panic(name: &str, call: &CallFn, args: Value, ctx: Ctx) -> ToolResult {
     // 闭包构造 Future 时也可能 panic。
     let fut = std::panic::AssertUnwindSafe(async move { call(args, ctx).await });
     match fut.catch_unwind().await {
@@ -254,15 +279,7 @@ fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
 ///     `#[schemars(skip)] pub _xxx` 字段接住就完事（`_max_lines` / `_allow_cmds` 都走这条）；
 ///   - 其余键：**只有 schema 里真有这个参数时才注入** —— 配置里写错键名不该悄悄变成模型参数。
 ///     动态工具看不到的键仍会随整张表进调用载荷的 `config`（那是另一条路，见 `tool_config`）。
-///
-/// 两个消费者：[`Registry::dispatch`]（模型发起的调用）与 [`ToolHandle::call`]（扩展里再调一次）——
-/// 走同一条注入路，保证「同样的 args 得到同样的行为」。
-pub(crate) fn inject_arg_defaults(
-    name: &str,
-    defaults: &toml::Table,
-    schema: &Value,
-    args: &mut Value,
-) {
+fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args: &mut Value) {
     let Some(map) = args.as_object_mut() else {
         return;
     };
@@ -537,22 +554,29 @@ mod tests {
         table.insert("nope".into(), toml::Value::Integer(1)); // 谁都不认识 → 不注入
         defaults.insert("read".into(), table);
         let reg = Registry::new(defaults);
+        let schema = &reg.get("read").unwrap().parameters;
+        let defaults = &reg.defaults["read"];
 
         let mut args = json!({"path": "x"});
-        reg.inject_defaults("read", &mut args);
+        inject_arg_defaults("read", defaults, schema, &mut args);
         assert_eq!(args["_max_lines"], 7, "私有参数照样注入");
         assert_eq!(args["limit"], 99, "schema 里的参数也能给默认值");
         assert!(args.get("nope").is_none(), "schema 里没有的键不注入");
 
         // 模型显式给的优先（两种参数都一样）
         let mut args = json!({"path": "x", "limit": 3, "_max_lines": 5});
-        reg.inject_defaults("read", &mut args);
+        inject_arg_defaults("read", defaults, schema, &mut args);
         assert_eq!(args["limit"], 3);
         assert_eq!(args["_max_lines"], 5);
 
         // 没有配置项的工具：什么都不注入
         let mut args = json!({"path": "x"});
-        reg.inject_defaults("bash", &mut args);
+        inject_arg_defaults(
+            "bash",
+            &reg.tool_config("bash"),
+            &reg.get("bash").unwrap().parameters,
+            &mut args,
+        );
         assert_eq!(args, json!({"path": "x"}));
     }
 
@@ -582,6 +606,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.0.contains("before poll"));
+        let reg = Arc::new(reg);
         for name in ["early", "later"] {
             let handle = reg.handle(name, ctx.clone()).unwrap();
             assert!(handle.call(json!({})).await.unwrap_err().0.contains(name));

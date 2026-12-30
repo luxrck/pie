@@ -167,8 +167,9 @@ impl Pie {
     /// 拉取端点可用模型 id 并缓存（`/model` 的候选列表；失败不动旧缓存）。
     pub async fn models(&mut self) -> Result<Vec<String>, LlmError> {
         let infos = self.llm.models().await?;
-        self.model_catalog(std::sync::Arc::new(infos.into()));
-        Ok(self.model_ids().unwrap_or_default())
+        let ids = infos.iter().map(|m| m.id.clone()).collect();
+        self.model_catalog(Arc::new(infos.into()));
+        Ok(ids)
     }
 
     pub fn model_catalog(&mut self, catalog: ModelCatalog) {
@@ -181,12 +182,6 @@ impl Pie {
 
     fn model_entries(&self) -> Option<&[crate::llm::ModelInfo]> {
         self.model_infos.as_ref()?.get().map(Vec::as_slice)
-    }
-
-    /// 可用模型 id（`/model` 的候选）：从 `model_infos` **派生**，不再单独存一份。
-    pub fn model_ids(&self) -> Option<Vec<String>> {
-        self.model_entries()
-            .map(|infos| infos.iter().map(|m| m.id.clone()).collect())
     }
 
     /// 解析**当前模型**的能力信息：窗口、单次输出上限、思考档位。
@@ -422,74 +417,31 @@ impl Pie {
             .collect::<Vec<_>>()
             .join("\n\n");
         if !system.is_empty() {
-            self.override_system(system);
+            self.session
+                .commit_system(crate::config::SystemPrompt::verbatim(system));
         }
         Ok(())
     }
 
-    fn override_system(&mut self, text: String) {
-        self.session
-            .commit_system(crate::config::SystemPrompt::verbatim(text));
-    }
-
-    /// 换**这条会话的工作目录**：`cwd` 换掉、提示词重拼（`messages[0]` 里那几层跟着变）。
-    ///
-    /// `workspace` **一个字都不动** —— 它是**会话的家**（`session.path` 在哪、`<ws>/.pie/sessions/`、
-    /// `Attach::Latest` 的匹配范围），attach 那一刻就定了，物理上搬不走：
-    /// 改它只会让「会话在 ws1、行为按 ws2」这种分裂写得出。跨项目请 `Pie::open(repo2)` 另开一条。
-    ///
-    /// 所以这里只做两件事：`config.cwd = dir`（工具目录 + 提示词最深一层）+ 重拼提示词。
-    /// 整份提示词被 `chat(messages)` / `system_override` 换过 → 一个字都不动。
-    ///
-    /// 目录**真变了**就广播 [`Topic::CwdChanged`]（与 `/cd` 那条 [`Pie::adopt_process_cwd`]
-    /// 同一个事件）：发在重拼之后，监听者看到的是新目录，不是半截状态。
-    ///
-    /// ⚠ 只影响**接下来**的请求；已经发出去的历史不会被改写（压缩 / 缓存都还按原样）。
+    /// 更换工作目录并重建项目提示词。会话和存储目录不变。
     pub fn cwd(&mut self, dir: &Path) {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let previous = self.effective_cwd();
-        let changed = self.config.cwd.as_deref() != Some(dir.as_path());
-        self.config.cwd = Some(dir.clone());
-        self.sync_system(SystemSync::Full);
-        if changed && previous != dir {
-            self.bus.set_ctx(self.ctx());
-            self.bus.emit(
-                Topic::CwdChanged,
-                || json!({"previous":previous,"current":dir}),
-            );
-        }
+        self.change_cwd(dir, SystemSync::Full);
     }
 
-    /// TUI 的 `/cd`：真 `chdir` 之后把新目录交给会话，**只换 cwd，不重拼提示词**。
-    ///
-    /// 与 [`Pie::cwd`] 的区别就是“要不要重拼”：`/cd` 的语义是**换个干活的地方**，
-    /// 而 `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 那几层是**开会话时那套**（“项目”没变）——
-    /// 切到一个目录就默默换人设，比“规则陈旧一点”难查得多。要新的一套就重开一个 `pie`。
-    ///
-    /// 数据根**不动**（会话目录 / 作用域根 / task 账本都在 attach 时定了）：切目录只是换个
-    /// 干活的地方，把历史 / 黑板一起搬走会让人找不到刚才那些 task。
-    ///
-    /// 提示词里唯一会跟着变的是 `runtime` 那一节（每个回合开头按 cwd 重拼，见
-    /// `sync_system(SystemSync::Runtime)`）—— 它本来就说的是“现在在哪”。
-    ///
-    /// 这里读的必须是**进程 cwd**（刚 chdir 过，它就是新目录；会话级 cwd 还是旧的）。
-    /// `current_dir()` 失败（目录被删）时退回 `"."`：与 [`Config::effective_cwd`] 同一个兜底口径 ——
-    /// 空 `PathBuf` 会被当成“没给目录”，`"."` 至少还是“当前目录”。
+    /// TUI 的 /cd 保留原项目规则，下一轮只更新提示词的运行时部分。
     pub fn adopt_process_cwd(&mut self) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        self.adopt_cwd(&cwd);
+        self.change_cwd(&cwd, SystemSync::Runtime);
     }
 
-    /// `adopt_process_cwd` 的落地体（进程 cwd 只是它的一个来源）：只换 cwd、不重拼提示词，
-    /// 真变了就广播 `CwdChanged`。
-    ///
-    /// 拆出来只为一件事：让测试能不透 `std::env::set_current_dir`（那是**进程全局**状态，
-    /// 会跟其他并行用例抢 cwd）。
-    fn adopt_cwd(&mut self, dir: &Path) {
+    fn change_cwd(&mut self, dir: &Path, sync: SystemSync) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let previous = self.effective_cwd();
+        let previous = self.config.effective_cwd();
         let changed = self.config.cwd.as_deref() != Some(dir.as_path());
         self.config.cwd = Some(dir.clone());
+        if sync == SystemSync::Full {
+            self.sync_system(sync);
+        }
         if changed && previous != dir {
             self.bus.set_ctx(self.ctx());
             self.bus.emit(
@@ -502,7 +454,7 @@ impl Pie {
     /// 同步 `messages[0]`：**整份重建**（`Full`）或**只换运行时那一节**（`Runtime`）。
     ///
     /// 两个入口共用 `Session::commit_system` 收尾。
-    /// - `Full`：按当前配置重建分节（`-r` / `/clear` / `/cd` / 换提示词）；
+    /// - `Full`：按当前配置重建分节（`-r` / `/clear` / 换提示词）；
     ///   整份照抄（`chat(messages)` 给的 system）原样保留 —— 覆盖的语义是"我给的进去、一个字不加"。
     /// - `Runtime`：只换 cwd 那一节（每回合开头校准），内容没变就什么都不做。
     fn sync_system(&mut self, what: SystemSync) {
@@ -512,11 +464,11 @@ impl Pie {
         };
         let capabilities = self
             .registry
-            .capabilities(&self.effective_cwd(), &self.state);
+            .capabilities(&self.config.effective_cwd(), &self.state);
         let mut prompt = match what {
             SystemSync::Full => crate::config::SystemPrompt::build(&self.config, &self.storage),
             SystemSync::Runtime => {
-                let runtime = crate::config::runtime_state(&self.effective_cwd());
+                let runtime = crate::config::runtime_state(&self.config.effective_cwd());
                 let section = |name: &str| {
                     sections
                         .iter()
@@ -637,8 +589,10 @@ impl Pie {
         }
     }
 
-    pub(crate) fn refresh_prompt(&mut self) {
+    pub fn memory(&mut self, on: bool) -> &mut Self {
+        self.config.memory = on;
         self.sync_system(SystemSync::Full);
+        self
     }
 
     pub fn on_ui(&self, f: impl Fn(crate::ui::Msg) + Send + Sync + 'static) {
@@ -704,8 +658,8 @@ impl Pie {
     /// 「session 正忙」就是它）。所以扩展要「调回原工具」只有两条路：回合开始前就把句柄取好留着，
     /// 或者走决策点的回话（`ReplaceCall`）让循环自己调。名字不在注册表里 → `None`。
     pub fn tool(&self, name: &str) -> Option<ToolHandle> {
-        let ctx = self.tool_ctx();
-        self.registry.handle(name, ctx)
+        let registry = Arc::new(self.registry.clone());
+        registry.handle(name, self.ctx().with_tools(registry.clone()))
     }
 
     /// 一轮可从文本、附件、结构化消息或已有提问开始。
@@ -804,10 +758,8 @@ impl Pie {
                                 return Err(e);
                             }
                         }
-                    } else if let Some(request) = turn.request.as_mut()
-                        && request.due(&self.config, self.session.usage.prompt_tokens)
-                    {
-                        request.retry = false;
+                    } else if turn.should_compact(&self.config, self.session.usage.prompt_tokens) {
+                        turn.retry = false;
                         if let Err(e) = self.summarize("automatic").await {
                             crate::notice::warn(e);
                         }
@@ -875,6 +827,7 @@ impl Pie {
         max_steps: Option<usize>,
         parallel: bool,
     ) -> Turn<'a> {
+        let registry = Arc::new(self.registry.clone());
         Turn {
             bus: self.bus.clone(),
             cancel: self.cancel.clone(),
@@ -883,8 +836,8 @@ impl Pie {
             parallel,
             options,
             llm: self.llm.clone(),
-            registry: self.registry.clone(),
-            ctx: self.tool_ctx(),
+            ctx: self.ctx().with_tools(registry.clone()),
+            registry,
             inbox: self.inbox.clone(),
             id: self.bus.id("t"),
             steps: 0,
@@ -893,7 +846,8 @@ impl Pie {
             status: TurnStatus::Completed,
             usage: Default::default(),
             tokens: None,
-            request: None,
+            pending: None,
+            retry: false,
         }
     }
 
@@ -903,7 +857,7 @@ impl Pie {
         }
         self.session.record_state(&self.state, &self.registry);
         self.session
-            .save(self.effective_cwd().display().to_string())?;
+            .save(self.config.effective_cwd().display().to_string())?;
         self.bus.emit(Topic::Saved, || json!({}));
         Ok(())
     }
@@ -996,7 +950,7 @@ impl Pie {
     /// 缺省才是进程 cwd。
     pub fn ctx(&self) -> Ctx {
         Ctx {
-            session: self.session.view(self.effective_cwd()),
+            session: self.session.view(self.config.effective_cwd()),
             ui: self.llm.ui().clone(),
             pending_ops: self.pending_ops.clone(),
             config: std::sync::Arc::new(self.config.clone()),
@@ -1006,21 +960,6 @@ impl Pie {
             call: Default::default(),
             tools: None,
         }
-    }
-
-    fn tool_ctx(&self) -> Ctx {
-        self.ctx()
-            .with_tools(std::sync::Arc::new(crate::tools::ToolInvoker::new(
-                self.registry.clone(),
-            )))
-    }
-
-    /// 工具真正的**工作目录**：`config.cwd`（`Pie::open(dir)` / `attach(dir)` 设的）> 进程 cwd。
-    ///
-    /// 一个地方算，工具全读 `SessionView::cwd` —— 别再各自 `std::env::current_dir()`，
-    /// 否则“会话级 cwd”会一半生效一半不生效。
-    pub fn effective_cwd(&self) -> PathBuf {
-        self.config.effective_cwd()
     }
 
     pub async fn clear(&mut self) -> std::io::Result<usize> {
@@ -1112,7 +1051,10 @@ impl Pie {
         }
         // 工具 / 提示词真正用的目录（`config.cwd` > 进程 cwd）：状态栏只显示 basename，
         // 要全路径就看这里。
-        parts.push(format!("工作目录：{}", report_path(&self.effective_cwd())));
+        parts.push(format!(
+            "工作目录：{}",
+            report_path(&self.config.effective_cwd())
+        ));
         match self.session.usage.prompt_tokens {
             Some(reported) => {
                 let pct = if limit > 0 {
@@ -1208,23 +1150,14 @@ impl Pie {
             resumed: false,
             cancel,
         };
-        agent.attach_routes();
-        #[cfg(feature = "wasm")]
-        if !agent.state.extension_notes().is_empty() {
-            agent.sync_system(SystemSync::Runtime);
-        }
+        agent.bus.set_ctx(agent.ctx());
+        crate::inbox::route(&agent.session.path, agent.inbox.clone());
+        agent.attach_wasm_extensions();
         agent
     }
 
-    /// 初始化事件上下文、收件箱和扩展订阅。
-    fn attach_routes(&mut self) {
-        self.bus.set_ctx(self.ctx());
-        crate::inbox::route(&self.session.path, self.inbox.clone());
-        self.attach_wasm_extensions();
-    }
-
     /// 每个会话一份扩展实例，订阅随会话释放。
-    fn attach_wasm_extensions(&self) {
+    fn attach_wasm_extensions(&mut self) {
         #[cfg(feature = "wasm")]
         {
             // 目录是**混装**的（工具 / 扩展 / 干脆不是 artifact）：只看导出了 `events` 的
@@ -1251,7 +1184,7 @@ impl Pie {
                 return;
             }
             let bus = &self.bus;
-            let base = self.tool_ctx();
+            let base = self.ctx().with_tools(Arc::new(self.registry.clone()));
             let _ = self.state.get_or_init(|| {
                 let mut instances = Vec::new();
                 let mut subs = Vec::new();
@@ -1292,6 +1225,9 @@ impl Pie {
                 }
                 crate::wasm::WasmExtensions { instances, subs }
             });
+            if !self.state.extension_notes().is_empty() {
+                self.sync_system(SystemSync::Runtime);
+            }
         }
     }
 
@@ -1425,8 +1361,7 @@ impl Pie {
     pub async fn next_inbox(&mut self, timeout: std::time::Duration) -> Option<String> {
         let started = tokio::time::Instant::now();
         loop {
-            let mut msgs: Vec<_> = self.inbox.messages().collect();
-            msgs.extend(self.inbox.read_file(&self.session.path));
+            let msgs: Vec<_> = self.inbox.receive(&self.session.path).collect();
             if !msgs.is_empty() {
                 return Some(
                     msgs.iter()
@@ -1441,11 +1376,6 @@ impl Pie {
             }
             tokio::time::sleep(left.min(std::time::Duration::from_millis(50))).await;
         }
-    }
-
-    /// 拿一份收件箱句柄（`Arc` 的克隆）：**投递方**用它，不需要 `&mut Pie`。
-    pub fn inbox_handle(&self) -> crate::inbox::Inbox {
-        self.inbox.clone()
     }
 
     // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。

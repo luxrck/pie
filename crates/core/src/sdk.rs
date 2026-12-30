@@ -222,9 +222,6 @@ impl Pie {
         pie.upstream = self.upstream.clone();
         Ok(pie)
     }
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
     pub fn builtin_tools(&self) -> Registry {
         configured_tools(&self.config)
     }
@@ -246,11 +243,6 @@ impl Pie {
     }
     pub fn max_tokens(&mut self, n: i64) -> &mut Self {
         self.defaults.max_tokens = Some(n);
-        self
-    }
-    pub fn memory(&mut self, on: bool) -> &mut Self {
-        self.config.memory = on;
-        self.refresh_prompt();
         self
     }
     pub fn is_cancelled(&self) -> bool {
@@ -1674,7 +1666,7 @@ mod tests {
         p.cwd(&other);
 
         assert_eq!(
-            p.config().workspace.as_deref(),
+            p.config.workspace.as_deref(),
             Some(repo1.as_path()),
             "家（ws）不该跟着 cwd 走"
         );
@@ -1707,12 +1699,12 @@ mod tests {
 
         let p = Pie::open(&sub, Attach::New).expect("开一条");
         assert_eq!(
-            p.config().cwd.as_deref(),
+            p.config.cwd.as_deref(),
             Some(sub.as_path()),
             "cwd = 给的 dir"
         );
         assert_eq!(
-            p.config().workspace.as_deref(),
+            p.config.workspace.as_deref(),
             Some(repo.as_path()),
             "ws 从 dir 推导"
         );
@@ -1780,7 +1772,7 @@ mod tests {
         assert_eq!(pie.ctx().storage, storage);
         assert_eq!(pie.ephemeral().storage, storage);
         assert_eq!(
-            pie.config().save(&storage).unwrap(),
+            pie.config.save(&storage).unwrap(),
             storage.root.join("config.toml")
         );
         assert!(!ws.join(".pie/sessions").exists());

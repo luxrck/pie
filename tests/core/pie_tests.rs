@@ -10,16 +10,18 @@ use crate::{
 };
 use serde_json::Value;
 impl Pie {
-    async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Option<ToolOutput>> {
-        let mut outcomes = vec![None; calls.len()];
+    async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Message> {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(calls.to_vec());
+        let mut context = Arc::new(Context::new(assistant));
         self.make_turn(Default::default(), None, parallel)
-            .dispatch_calls(calls, "model", |i, out| {
-                outcomes[i] = out;
-                Ok(())
+            .tools(calls, "model", context.clone(), &mut |msg| {
+                Arc::make_mut(&mut context).append(msg);
+                Ok(context.clone())
             })
             .await
             .unwrap();
-        outcomes
+        context.messages()[1..].to_vec()
     }
 
     fn drain_inbox(&mut self) {
@@ -597,7 +599,7 @@ fn inbox_file_skips_garbage_lines() {
 #[test]
 fn inbox_handle_lets_outsiders_push_without_the_session() {
     let mut s = session();
-    let inbox = s.inbox_handle();
+    let inbox = s.inbox.clone();
     inbox
         .push(
             crate::inbox::Source {
@@ -686,10 +688,10 @@ fn identical_system_text_only_records_the_switch_to_verbatim_once() {
     let system = original.system().unwrap();
     let text = system.content_text();
     let before = s.session.checkpoint();
-    s.override_system(text.clone());
+    s.push_messages(vec![Message::system(text.clone())]);
     assert_ne!(s.session.checkpoint(), before);
     let after = s.session.checkpoint();
-    s.override_system(text);
+    s.push_messages(vec![Message::system(text)]);
     s.sync_system(SystemSync::Runtime);
     assert_eq!(s.session.checkpoint(), after);
     let updated = s.session.context().system().unwrap();
@@ -1011,16 +1013,8 @@ fn visible_tool_calls_use_the_tui_summary_without_changing_arguments() {
     assert!(original[0].get("summary").is_none());
 }
 
-/// `tool_call` 的结果 → 可断言的文本（`None` = 被取消）。
-fn texts(outcomes: &[Option<ToolOutput>]) -> Vec<String> {
-    outcomes
-        .iter()
-        .map(|o| {
-            o.clone()
-                .map(|o| o.to_text())
-                .unwrap_or_else(|| "[cancelled]".into())
-        })
-        .collect()
+fn texts(messages: &[Message]) -> Vec<String> {
+    messages.iter().map(Message::content_text).collect()
 }
 
 fn tool_boundaries(events: &[crate::event::Fact]) -> Vec<Topic> {
@@ -1066,6 +1060,59 @@ fn collect_tool_events(session: &Pie) -> (Arc<Mutex<Vec<crate::event::Fact>>>, S
         .sink("tool/*", move |e| capture.lock().unwrap().push(e.clone()))
         .unwrap();
     (got, sub)
+}
+
+#[tokio::test]
+async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
+    let mut pie = session();
+    let defaults = toml::toml! {
+        limit = 3
+        _private = 7
+    };
+    pie.registry = Registry::empty([("inner".into(), defaults)].into())
+        .with_dynamic(
+            "outer",
+            "",
+            json!({}),
+            Arc::new(|_, ctx| {
+                Box::pin(async move {
+                    Ok(ToolOutput::text(
+                        ctx.call("inner", json!({})).await.unwrap(),
+                    ))
+                })
+            }),
+        )
+        .with_dynamic(
+            "inner",
+            "",
+            json!({"properties":{"limit":{}}}),
+            Arc::new(|args, _| {
+                Box::pin(async move {
+                    assert_eq!(args, json!({"limit":3,"_private":7}));
+                    Ok(ToolOutput::text("ok"))
+                })
+            }),
+        );
+    let (events, _sub) = collect_tool_events(&pie);
+    let result = pie.tool("outer").unwrap().call(json!({})).await.unwrap();
+    assert_eq!(result.to_text(), "ok");
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 6);
+    let outer = &events[0].data["call_id"];
+    let inner = &events[2].data["call_id"];
+    assert_ne!(outer, inner);
+    for (i, event) in events.iter().enumerate() {
+        if (2..=4).contains(&i) {
+            assert_eq!(event.data["origin"], "extension");
+            assert_eq!(&event.data["call_id"], inner);
+            assert_eq!(&event.data["parent_call_id"], outer);
+        } else {
+            assert_eq!(event.data["origin"], "sdk");
+            assert_eq!(&event.data["call_id"], outer);
+        }
+    }
+    assert_eq!(events[3].topic, Topic::ToolStarted);
+    assert_eq!(events[3].data["arguments"], json!({"limit":3}));
 }
 
 /// 并发执行：三个工具（两个 0.6s + 一个 0.05s）总耗时 ≈ 最慢那个（串行要 1.25s+）。
@@ -1414,18 +1461,17 @@ fn tool_result_event_keeps_the_full_output() {
         let s = session();
         let (events, _sub) = collect_tool_events(&s);
         let outcomes = s.tool_call(&calls, true).await;
-        let outcome = outcomes[0].clone().expect("跑成功了");
-        assert!(
-            outcome.to_text().len() > 500,
-            "工具输出本来就很长：{} 字",
-            outcome.to_text().len()
-        );
+        let text = outcomes[0].content_text();
+        assert!(text.len() > 500, "工具输出本来就很长：{} 字", text.len());
         let events = events.lock().unwrap();
         let first = events
             .iter()
             .find(|e| e.topic == Topic::ToolCompleted)
             .unwrap();
-        assert_eq!(first.data["text"], outcome.body.content);
+        assert_eq!(
+            first.data["text"],
+            crate::tools::header::strip_headers(&text)
+        );
     });
 }
 
@@ -1454,7 +1500,7 @@ async fn domain_events_pair_denied_invalid_and_valid_calls() {
         shell_call("good", "echo ok"),
     ];
     let out = s.tool_call(&calls, true).await;
-    assert_eq!(out[1].as_ref().unwrap().status, Status::Failed);
+    assert_eq!(out[1].status, Some(Status::Failed));
     let events = events.lock().unwrap();
     for (id, status) in [("bad", "failed"), ("deny", "denied"), ("good", "success")] {
         let got: Vec<_> = events.iter().filter(|e| e.data["call_id"] == id).collect();
@@ -1553,7 +1599,7 @@ fn a_subscriber_can_rewrite_the_arguments_that_get_executed() {
             .unwrap();
         let calls = vec![shell_call("c1", "echo original")];
         let outcomes = s.tool_call(&calls, false).await;
-        let text = outcomes[0].clone().expect("有输出").to_text().to_string();
+        let text = outcomes[0].content_text();
         assert!(text.contains("rewritten"), "执行的是改后的参数：{text}");
         assert!(!text.contains("original"), "原参数不该被执行：{text}");
 
@@ -1575,10 +1621,13 @@ fn cancel_is_reset_and_then_the_session_runs_again() {
         let s = session();
         let calls = vec![shell_call("c1", "echo hi")];
         s.cancel.cancel();
-        assert!(s.tool_call(&calls, true).await[0].is_none(), "取消后不执行");
+        assert!(
+            s.tool_call(&calls, true).await[0].status == Some(Status::Cancelled),
+            "取消后不执行"
+        );
         s.cancel.reset();
         assert!(
-            s.tool_call(&calls, true).await[0].is_some(),
+            s.tool_call(&calls, true).await[0].status == Some(Status::Success),
             "复位后照常执行"
         );
     });
@@ -1595,7 +1644,7 @@ fn cancelled_batch_skips_every_tool() {
         s.cancel.cancel();
         let (events, _sub) = collect_tool_events(&s);
         let outcomes = s.tool_call(&calls, true).await;
-        assert!(outcomes.iter().all(|o| o.is_none()));
+        assert!(outcomes.iter().all(|o| o.status == Some(Status::Cancelled)));
         // 被取消的也要各推一条 `CANCEL_TEXT` 结果事件（每个 `tool_call_id` 都要有交代）
         let events = events.lock().unwrap();
         assert_eq!(
@@ -1719,7 +1768,7 @@ fn thinking_levels_follow_the_model_entry() {
     s.llm.model = "m1".into();
     let catalog = ModelCatalog::default();
     s.model_catalog(catalog.clone());
-    assert!(s.model_ids().is_none());
+    assert!(s.model_entries().is_none());
     catalog
         .set(vec![crate::llm::ModelInfo {
             id: "m1".into(),
@@ -3657,7 +3706,7 @@ fn set_cwd_broadcasts_the_new_directory_once() {
         std::slice::from_ref(&canonical)
     );
     assert_eq!(
-        s.effective_cwd(),
+        s.config.effective_cwd(),
         canonical,
         "事件发在 cwd 生效之后（监听者读到的已经是新值）"
     );
@@ -3689,12 +3738,12 @@ fn adopt_cwd_broadcasts_the_new_directory() {
     let dir = tmp("cd-event");
     std::fs::create_dir_all(&dir).unwrap();
 
-    s.adopt_cwd(&dir);
+    s.change_cwd(&dir, SystemSync::Runtime);
     assert_eq!(
         got.lock().unwrap().as_slice(),
         [dir.canonicalize().unwrap()]
     );
-    assert_eq!(s.effective_cwd(), dir.canonicalize().unwrap());
+    assert_eq!(s.config.effective_cwd(), dir.canonicalize().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

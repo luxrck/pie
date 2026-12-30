@@ -108,7 +108,7 @@ impl View {
             .collect();
         self.state = json!({
             "follow_up":s.config.follow_up,"title":s.session.title,"model":s.config.model,"thinking":s.config.normalized_reasoning_effort(),
-            "thinking_levels":s.reasoning_efforts(),"cwd":s.effective_cwd(),"usage":s.session.usage.snapshot(),
+            "thinking_levels":s.reasoning_efforts(),"cwd":s.config.effective_cwd(),"usage":s.session.usage.snapshot(),
             "context_tokens":s.session.usage.prompt_tokens,
             "context_window":s.config.effective_context_window(),"tools":s.registry.names()
         });

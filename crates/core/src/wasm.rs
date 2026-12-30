@@ -432,15 +432,11 @@ impl StoreData {
 
     /// 嵌套调另一个工具（**sync**：我们本来就在阻塞线程上，`block_on` 是安全的）。
     fn call_tool_inner(&mut self, name: String, args: String) -> Result<String, String> {
-        let Some(invoker) = self.ctx.tools.clone() else {
-            return Err("这次调用没有嵌套工具能力（没有会话注册表）".to_string());
-        };
         let args: Value = serde_json::from_str(&args)
             .map_err(|e| format!("`call-tool({name})` 的 args 不是合法 JSON: {e}"))?;
-        let ctx = self.ctx.clone();
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| "没有异步运行时，没法嵌套调用".to_string())?;
-        handle.block_on(invoker.call(&name, args, &ctx))
+        handle.block_on(self.ctx.call(&name, args))
     }
 
     /// 睡一会儿（**sync**：宿主这条线程本来就是阻塞线程）。
@@ -1147,7 +1143,7 @@ impl WasmTool {
 #[cfg(test)]
 mod tests {
     use crate::sync::LockExt;
-    use crate::tools::{Ctx, Registry, SessionView, ToolInvoker};
+    use crate::tools::{Ctx, Registry, SessionView};
     use crate::ui::{Msg, Notice, TabOp};
     use crate::wasm::WasmTool;
     use std::path::Path;
@@ -1305,7 +1301,7 @@ mod tests {
                 name: tool.name.clone(),
                 ..Default::default()
             },
-            tools: Some(std::sync::Arc::new(ToolInvoker::new(registry.clone()))),
+            tools: Some(std::sync::Arc::new(registry.clone())),
             config: std::sync::Arc::new(crate::config::Config {
                 model: "smoke-model".into(),
                 reasoning_effort: "low".into(),
@@ -1589,7 +1585,7 @@ mod tests {
                 name: tool.name.clone(),
                 ..Default::default()
             },
-            tools: Some(std::sync::Arc::new(ToolInvoker::new(registry.clone()))),
+            tools: Some(std::sync::Arc::new(registry.clone())),
             ..Ctx::default()
         };
 

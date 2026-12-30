@@ -70,7 +70,7 @@ impl PyPie {
     }
 
     fn configured(mut inner: Pie) -> Self {
-        let tools = crate::tools::configured_tools(inner.config());
+        let tools = crate::tools::configured_tools(&inner.config);
         inner.tools(tools);
         Self::wrap(inner)
     }
@@ -334,7 +334,7 @@ impl PyPie {
         })
     }
 
-    /// 配置快照（= Rust `Pie::config`）。
+    /// 返回当前配置的快照。
     fn config(&self) -> PyResult<crate::config::PyConfig> {
         let pie = self.read()?;
         Ok(crate::config::PyConfig {
@@ -346,7 +346,7 @@ impl PyPie {
     /// 一套内置工具集（按当前配置派生；= Rust `Pie::builtin_tools`）。
     fn builtin_tools(&self) -> PyResult<crate::PyRegistry> {
         Ok(crate::PyRegistry {
-            inner: crate::tools::configured_tools(self.read()?.config()),
+            inner: crate::tools::configured_tools(&self.read()?.config),
         })
     }
 
@@ -456,7 +456,7 @@ impl PyPie {
     #[cfg(feature = "asyncio")]
     #[pyo3(signature = (timeout=120.0))]
     fn recv(&self, py: Python<'_>, timeout: f64) -> PyResult<Py<PyAny>> {
-        let inner = self.read()?.inbox_handle();
+        let inner = self.read()?.inbox.clone();
         let duration = std::time::Duration::try_from_secs_f64(timeout.max(0.0))
             .ok()
             .filter(|d| timeout.is_finite() && std::time::Instant::now().checked_add(*d).is_some())
@@ -506,7 +506,7 @@ impl PyPie {
         slf: PyRef<'py, Self>,
         tools: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRef<'py, Self>> {
-        let reg = crate::tools::registry_from_py(slf.read()?.config(), tools)?;
+        let reg = crate::tools::registry_from_py(&slf.read()?.config, tools)?;
         slf.write()?.tools(reg);
         Ok(slf)
     }
@@ -635,7 +635,7 @@ impl PyPie {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        Ok(format!("<pie.Pie model={}>", self.read()?.config().model))
+        Ok(format!("<pie.Pie model={}>", self.read()?.config.model))
     }
 }
 
