@@ -263,3 +263,5 @@ def _child_session(S, config):
 4. ✅ **已定**：插件与工具**同一个目录** `<root>/plugins/`（`~/.pie/plugins/`）——一个文件 = 一个插件，
    可以只写 `@tool`、只写 `session.on(…)`、或两者都写。配置键 `[python] plugins`（旧名 `tools` 靠
    serde alias 照读）；`<root>/plugins/` 是**约定目录、存在即用**。
+
+工具清单中的别名、命名空间和 `*` 只改变出口。`bash,git,read as doc` 仍将 Bash 的首词限制为 `git`。这一检查只约束命令首词，不能隔离任意 shell 脚本。Rust 的 `tools_from_spec` 和 `pie_cu::tool::from_spec` 返回 `Result`，非法选择和冲突需交给调用方处理。

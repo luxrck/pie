@@ -54,7 +54,7 @@ assert_eq!(output.body().trim(), "42");
 
 ```rust
 let registry = pie_core::tools::Registry::builtins(pie.config.tool_defaults());
-let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry);
+let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry)?;
 pie.tools(registry)?;
 ```
 

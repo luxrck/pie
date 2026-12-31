@@ -2324,3 +2324,14 @@ def test_command_conflict_keeps_the_previous_registry(tmp_path, monkeypatch):
         with pytest.raises(pie.PieError, match="help.*memory/search"):
             host.tools(memory)
     assert session.apply("original/check") is True
+
+@pytest.mark.parametrize("spec", [
+    "bash,git", "bash,git,read as doc", "core,git,memory/*", "git,bash as shell",
+])
+def test_aliases_preserve_shell_policy(env, spec):
+    cfg, llm, _, _ = env
+    session = pie.Session.ephemeral(cfg, llm, pie.Registry.from_spec(spec))
+    with pytest.raises(pie.OpError, match="收到: echo"):
+        session.apply("bash", command="echo pie-probe", _allow_cmds=["echo"])
+    with pytest.raises(ValueError):
+        pie.Registry.from_spec("bash,git,read as bash")

@@ -60,7 +60,10 @@ pub fn register(registry: Registry, name: &str) -> Registry {
 /// 在解析工具清单前调用，保留已安装的同名扩展。
 pub fn for_spec(registry: Registry, spec: Option<&str>) -> Registry {
     if registry.get("cu").is_none()
-        && spec.is_some_and(|s| s.split(',').any(|name| name.trim() == "cu"))
+        && spec.is_some_and(|s| {
+            s.split(',')
+                .any(|name| name.split_whitespace().next() == Some("cu"))
+        })
     {
         register(registry, "cu")
     } else {
@@ -69,7 +72,7 @@ pub fn for_spec(registry: Registry, spec: Option<&str>) -> Registry {
 }
 
 /// 供 SDK 直接构造包含可选桌面工具的工具集。
-pub fn from_spec(spec: Option<&str>, registry: Registry) -> Registry {
+pub fn from_spec(spec: Option<&str>, registry: Registry) -> Result<Registry, String> {
     pie_core::tools::tools_from_spec(spec, for_spec(registry, spec))
 }
 
@@ -102,30 +105,47 @@ mod tests {
     #[test]
     fn cu_is_opt_in() {
         let default = Registry::builtins(Default::default());
-        assert!(from_spec(None, default.clone()).get("cu").is_none());
-        assert!(from_spec(Some("core"), default.clone()).get("cu").is_none());
+        assert!(
+            from_spec(None, default.clone())
+                .unwrap()
+                .get("cu")
+                .is_none()
+        );
+        assert!(
+            from_spec(Some("core"), default.clone())
+                .unwrap()
+                .get("cu")
+                .is_none()
+        );
         let custom = PythonRepl::new()
             .description("custom")
             .register(default.clone(), "cu");
         assert_eq!(
-            from_spec(Some("cu"), custom).get("cu").unwrap().description,
+            from_spec(Some("cu"), custom)
+                .unwrap()
+                .get("cu")
+                .unwrap()
+                .description,
             "custom"
         );
         let renamed = register(default.clone(), "desktop");
-        assert_eq!(from_spec(Some("desktop"), renamed).names(), vec!["desktop"]);
-        let reg = from_spec(Some("core,exec,cu"), default.clone());
+        assert_eq!(
+            from_spec(Some("desktop"), renamed).unwrap().names(),
+            vec!["desktop"]
+        );
+        let reg = from_spec(Some("core,exec,cu"), default.clone()).unwrap();
         assert_eq!(
             reg.get("cu").unwrap().parameters,
             reg.get("exec").unwrap().parameters
         );
-        assert_eq!(from_spec(Some("cu"), default).names(), vec!["cu"]);
+        assert_eq!(from_spec(Some("cu"), default).unwrap().names(), vec!["cu"]);
     }
 
     #[tokio::test]
     #[ignore = "requires ipython, pie and a graphical desktop with tkinter"]
     async fn cu_observes_a_real_fixture_window() {
         let ctx = Ctx::default();
-        let reg = from_spec(Some("exec,cu"), Registry::builtins(Default::default()));
+        let reg = from_spec(Some("exec,cu"), Registry::builtins(Default::default())).unwrap();
         let setup = r#"
 import subprocess, sys, time, uuid
 fixture_title = "Pie fixture " + uuid.uuid4().hex

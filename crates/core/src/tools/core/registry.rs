@@ -291,7 +291,7 @@ impl Registry {
         if !next.selected
             && let Some(spec) = &config.tools.spec
         {
-            next.filter("tool", spec)?;
+            next = crate::tools::spec::apply_spec(&spec.join(","), next, false)?;
         }
         for (kind, options) in [("mcp", &config.mcp), ("command", &config.commands)] {
             if let Some(spec) = &options.spec {

@@ -507,7 +507,11 @@ fn next_resident_input(current: &mut String, got: Option<String>) {
     }
 }
 
-fn build_registry(config: &config::Config, storage: &pie::Storage, cli: &Cli) -> Registry {
+fn build_registry(
+    config: &config::Config,
+    storage: &pie::Storage,
+    cli: &Cli,
+) -> Result<Registry, String> {
     // 工具集：先装出**全量**（目前只有内置），再按 `--tools` 裁剪。
     //
     // 工具集：内置 + `<数据根>/extensions/` 里**导出 `run` 的 `.wasm`**。
@@ -604,7 +608,13 @@ async fn run(cli: Cli) -> i32 {
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&storage, cli.config.as_deref(), *global),
             Cmd::Server { address } => {
-                let registry = build_registry(&config, &storage, &cli);
+                let registry = match build_registry(&config, &storage, &cli) {
+                    Ok(reg) => reg,
+                    Err(e) => {
+                        eprintln!("工具配置错误：{e}");
+                        return 2;
+                    }
+                };
                 match pie::server::run(
                     config,
                     storage,
@@ -660,7 +670,13 @@ async fn run(cli: Cli) -> i32 {
             return 1;
         }
     };
-    let registry = build_registry(&config, &storage, &cli);
+    let registry = match build_registry(&config, &storage, &cli) {
+        Ok(reg) => reg,
+        Err(e) => {
+            eprintln!("工具配置错误：{e}");
+            return 2;
+        }
+    };
     let interactive = is_tui(&cli);
     if task.trim().is_empty() && !interactive && !session_mode {
         // 非 TTY 且没给任务：一行到 stderr + 退出码 2，别污染 stdout 管道
@@ -1506,7 +1522,9 @@ mod tests {
     fn desktop_tool_is_only_enabled_when_selected() {
         let config = config::Config::default();
         assert_eq!(
-            build_registry(&config, &pie::Storage::default(), &cli(&["--tools", "cu"])).names(),
+            build_registry(&config, &pie::Storage::default(), &cli(&["--tools", "cu"]))
+                .unwrap()
+                .names(),
             vec!["cu"]
         );
         assert!(
@@ -1515,6 +1533,7 @@ mod tests {
                 &pie::Storage::default(),
                 &cli(&["--tools", "core"])
             )
+            .unwrap()
             .get("cu")
             .is_none()
         );

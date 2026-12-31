@@ -426,7 +426,9 @@ impl Pie {
 
     /// 原子替换操作和注册表订阅，独立安装的宿主监听器继续生效。
     pub fn tools(&mut self, tools: impl crate::IntoTools) -> Result<(), crate::Error> {
-        let mut registry = tools.into_tools(self.config.tool_defaults());
+        let mut registry = tools
+            .into_tools(self.config.tool_defaults())
+            .map_err(crate::Error::Args)?;
         registry
             .configure(&self.config)
             .map_err(crate::Error::Args)?;

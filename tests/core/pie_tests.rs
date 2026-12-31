@@ -6502,7 +6502,7 @@ async fn operation_exports_are_atomic_and_independent() {
     let err = reg.merge(extra).unwrap_err();
     assert!(err.contains("memory/search") && err.contains("memory_search"));
     assert!(reg.operation("new").is_none());
-    let mut reg = crate::tools::tools_from_spec(Some("memory/search as find"), reg);
+    let mut reg = crate::tools::tools_from_spec(Some("memory/search as find"), reg).unwrap();
     assert_eq!(reg.names(), ["find"]);
     assert_eq!(
         reg.resolve("mcp", "memory__search").unwrap().name(),

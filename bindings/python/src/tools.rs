@@ -116,10 +116,8 @@ pub(crate) fn registry_from_py(
         return Ok(Registry::empty(config.tool_defaults()));
     };
     if let Ok(spec) = value.extract::<String>() {
-        return Ok(pie_cu::tool::from_spec(
-            Some(&spec),
-            Registry::builtins(config.tool_defaults()),
-        ));
+        return pie_cu::tool::from_spec(Some(&spec), Registry::builtins(config.tool_defaults()))
+            .map_err(PyValueError::new_err);
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
         return Ok(reg.borrow().inner.clone());
@@ -129,11 +127,12 @@ pub(crate) fn registry_from_py(
     ))
 }
 
-pub(crate) fn configured_tools(config: &pie::config::Config) -> Registry {
+pub(crate) fn configured_tools(config: &pie::config::Config) -> PyResult<Registry> {
     pie_cu::tool::from_spec(
         config.tools.spec_joined().as_deref(),
         Registry::builtins(config.tool_defaults()),
     )
+    .map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "Registry", module = "pie")]
@@ -201,11 +200,12 @@ impl PyRegistry {
     /// Python 工具由你自己 `register(...)` 加进来，所以这里只能裁内置那几件。
     #[staticmethod]
     #[pyo3(signature = (spec, config=None))]
-    fn from_spec(spec: &str, config: Option<&PyConfig>) -> Self {
+    fn from_spec(spec: &str, config: Option<&PyConfig>) -> PyResult<Self> {
         let defaults = config.map(|c| c.inner.tool_defaults()).unwrap_or_default();
-        Self {
-            inner: pie_cu::tool::from_spec(Some(spec), Registry::builtins(defaults)),
-        }
+        Ok(Self {
+            inner: pie_cu::tool::from_spec(Some(spec), Registry::builtins(defaults))
+                .map_err(PyValueError::new_err)?,
+        })
     }
 
     fn names(&self) -> Vec<String> {

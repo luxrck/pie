@@ -175,7 +175,7 @@ impl Pie {
                 &config,
                 &storage,
                 client,
-                configured_tools(&config),
+                configured_tools(&config)?,
             )
             .map_err(Error::Args)
     }
@@ -187,7 +187,7 @@ impl Pie {
         })
         .map_err(|e| Error::Args(e.to_string()))?;
         let client = LlmClient::new(&config)?;
-        let tools = configured_tools(&config);
+        let tools = configured_tools(&config)?;
         config.cwd = Some(dir);
         attach
             .open(crate::Host::Inline, &config, &storage, client, tools)
@@ -458,7 +458,7 @@ enum ChatStep<'a> {
     /// **策略**：看一眼上一轮（[`Round`]），算出下一步输入；返回 `None` = 这一段结束。
     Next(Box<dyn Fn(&Pie, Round) -> BoxNext<'a> + Send + 'a>),
     /// 换工具集（**从这一步起**生效；不消耗回合）。
-    Tools(Registry),
+    Tools(std::result::Result<Registry, String>),
 }
 
 /// 编排期间独占借用一条会话。取消和后续消息使用独立句柄。
@@ -618,7 +618,7 @@ impl<'a> Chat<'a> {
         if matches!(self.steps.last(), Some(ChatStep::Tools(_)))
             && let Some(ChatStep::Tools(reg)) = self.steps.pop()
         {
-            self.pie.tools(reg)?;
+            self.pie.tools(reg.map_err(Error::Args)?)?;
         }
         let pie = self.pie;
         pie.cancel.reset();
@@ -637,7 +637,7 @@ impl<'a> Chat<'a> {
                 }
                 let messages = match &mut stage {
                     ChatStep::Tools(registry) => {
-                        pie.tools(registry.clone())?;
+                        pie.tools(registry.clone().map_err(Error::Args)?)?;
                         break;
                     }
                     ChatStep::Send(messages) => std::mem::take(messages),
@@ -746,32 +746,45 @@ impl Pie {
 ///
 /// 先装表、再裁：上面那条“内置那几件”的默认值（`read` 的 `_max_image_bytes` 等）
 /// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
-fn configured_tools(config: &Config) -> Registry {
+fn configured_tools(config: &Config) -> Result<Registry> {
     let registry = Registry::builtins(config.tool_defaults());
     crate::tools::tools_from_spec(config.tools.spec_joined().as_deref(), registry)
+        .map_err(Error::Args)
 }
 
 /// [`Pie::tools`] 的输入：一个 `--tools` 风格的说明，或一张现成的 [`Registry`]。
 pub trait IntoTools {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry;
+    fn into_tools(
+        self,
+        defaults: HashMap<String, toml::Table>,
+    ) -> std::result::Result<Registry, String>;
 }
 
 impl IntoTools for &str {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry {
+    fn into_tools(
+        self,
+        defaults: HashMap<String, toml::Table>,
+    ) -> std::result::Result<Registry, String> {
         crate::tools::tools_from_spec(Some(self), Registry::builtins(defaults))
     }
 }
 
 impl IntoTools for String {
-    fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry {
+    fn into_tools(
+        self,
+        defaults: HashMap<String, toml::Table>,
+    ) -> std::result::Result<Registry, String> {
         self.as_str().into_tools(defaults)
     }
 }
 
 /// 直接给一张表：唯一能带**自定义 / 插件**工具的入口。
 impl IntoTools for Registry {
-    fn into_tools(self, _defaults: HashMap<String, toml::Table>) -> Registry {
-        self
+    fn into_tools(
+        self,
+        _defaults: HashMap<String, toml::Table>,
+    ) -> std::result::Result<Registry, String> {
+        Ok(self)
     }
 }
 
@@ -1780,7 +1793,7 @@ mod tests {
     fn tools_are_settable_two_ways() {
         let mut pie = pie();
         assert_eq!(
-            configured_tools(&pie.config).names(),
+            configured_tools(&pie.config).unwrap().names(),
             ["read", "edit", "writ", "bash"]
         );
         pie.tools("read").unwrap();
