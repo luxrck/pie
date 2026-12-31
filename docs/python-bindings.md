@@ -607,6 +607,13 @@ rows = session.apply("memory/search", query="pie")
 
 `@memory.tool` 默认打开模型出口。`@pie.op` 与 `@pie.tool` 仅生成声明，交给 `tools.register(declaration, command="/a", tool=False)` 安装。直接传入 handler 时需显式开启出口。回调返回的普通 JSON 保持结构，工具的 body、header、state 字典仍按工具协议处理。异步宿主用 `await p.apply(method, **params)`。
 
+`session.apply()`、`await p.apply()`、`receipt.result()` 和 `await receipt` 使用相同的结果规则。
+
+- 普通成功结果直接返回 Python 值，保留字典、列表、数值、空字符串及 `None` 等类型。
+- 成功结果带头信息、落盘文件、附件或预览时返回 `pie.Output`。`content` 是原始正文，`headers` 是有序键值对列表，`spill` 是 `pathlib.Path` 或 `None`，`attachments` 和 `previews` 分别是提交给模型和仅供显示的文件描述列表。嵌套处理函数可原样返回该对象。
+- 已执行但失败、取消或超时时抛出 `pie.OpError`。`exc.status` 分别为 `failed`、`cancelled`、`timeout`。`exc.output` 保留完整的 `pie.Output`，超时秒数可读 `exc.output.timeout_secs`，即使正文为空也能识别失败。
+- 未知操作、拒绝调用或等待已排队的回执也会抛出 `pie.OpError`，此时 `status` 和 `output` 均为 `None`。
+
 扩展内 `receipt = ctx.submit(method, **params)` 在返回前已提交。检查 `receipt.state`，pending 或 applied 可用 `await receipt` 取结果。同步调用者可使用 `receipt.result()`。queued 表示已交给宿主，当前回调等待会报错。用 `@memory.on` 绑定异步监听器，随会话解绑。
 
 同步监听器可直接读取已完成回执。会话写入已排队时，`result()` 和 `await` 均抛出 `pie.OpError`，无需再次提交。在 Tokio 或 asyncio 循环上对 pending 回执调用 `result()` 会抛出 `RuntimeError`，原回执仍可等待。嵌套调用继承提交时的事件循环与上下文变量。普通通知在后台按会话排队，同步修改模型也能触发首次通知。关闭时会丢弃积压通知，需要观察到结果时请在释放会话前等待相应事件。

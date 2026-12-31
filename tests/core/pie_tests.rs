@@ -6630,6 +6630,24 @@ async fn wasm_operations_share_one_instance_per_session() {
         json!({}),
         Arc::new(|_, _| Box::pin(async { Ok("echo".into()) })),
     );
+    r = r
+        .dynamic(
+            "fail",
+            "",
+            json!({}),
+            Arc::new(|_, _| Box::pin(async { Ok(crate::Output::failure("partial")) })),
+        )
+        .dynamic(
+            "slow",
+            "",
+            json!({}),
+            Arc::new(|_, _| {
+                Box::pin(async {
+                    Ok(crate::Output::text("partial")
+                        .with_status(crate::tools::Status::Timeout { secs: 7 }))
+                })
+            }),
+        );
     r = crate::wasm::install(&path, r).unwrap();
     let mut first = session();
     let mut second = session();
@@ -6646,15 +6664,26 @@ async fn wasm_operations_share_one_instance_per_session() {
         second.apply(stats).await.unwrap().content,
         json!({"inputs":0})
     );
-    for method in ["memory/stats", "context/clear", "echo"] {
+    for method in ["memory/stats", "context/clear", "echo", "fail", "slow"] {
         let result = first
             .apply(crate::Op::parse("memory/probe", json!({"method":method})).unwrap())
             .await;
-        if method == "echo" {
-            assert_eq!(result.unwrap().content, "echo");
-        } else {
-            assert!(result.unwrap_err().0.contains("denied"))
-        }
+        let (status, content, timeout) = match method {
+            "echo" => ("success", "echo", None),
+            "fail" => ("failed", "partial", None),
+            "slow" => ("timeout", "partial", Some(7)),
+            _ => {
+                assert!(result.unwrap_err().0.contains("denied"));
+                continue;
+            }
+        };
+        assert_eq!(
+            result.unwrap().content,
+            json!({
+                "status":status, "content":content, "timeout_secs":timeout,
+                "headers":[], "spill":null, "attachments":[], "previews":[],
+            })
+        );
     }
 }
 

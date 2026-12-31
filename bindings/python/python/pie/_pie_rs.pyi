@@ -11,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
@@ -30,6 +31,7 @@ __all__ = [
     "PieError",
     "Session",
     "OpError",
+    "Output",
     "Receipt",
     "Registry",
     "Chat",
@@ -232,7 +234,27 @@ class LlmError(PieError):
 
     status: int | None
 
-class OpError(PieError): ...
+class Output:
+    @property
+    def status(self) -> Literal["success", "failed", "cancelled", "timeout"]: ...
+    @property
+    def timeout_secs(self) -> int | None: ...
+    @property
+    def content(self) -> Any: ...
+    @property
+    def headers(self) -> list[list[Any]]: ...
+    @property
+    def spill(self) -> Path | None: ...
+    @property
+    def attachments(self) -> list[dict[str, Any]]: ...
+    @property
+    def previews(self) -> list[dict[str, Any]]: ...
+
+_OpValue = Output | dict[str, Any] | list[Any] | str | bool | int | float | None
+
+class OpError(PieError):
+    status: Literal["failed", "cancelled", "timeout"] | None
+    output: Output | None
 
 # ---------------------------------------------------------------- 配置
 
@@ -473,7 +495,7 @@ class Session:
 
     def cancel(self) -> bool:
         """取消正在跑的回合（= Rust `Session::cancel`）；返回是否确实发过信号。"""
-    def apply(self, method: str, **params: Any) -> Any: ...
+    def apply(self, method: str, **params: Any) -> _OpValue: ...
     def stop(self) -> bool:
         """旧名（= `cancel()`）。"""
 
@@ -751,7 +773,7 @@ class Pie:
         `chat([{role: "system"}, …])` 给过覆盖之后就只剩 `preamble`（整份照抄）。
         """
 
-    def apply(self, method: str, **params: Any) -> Awaitable[Any]: ...
+    def apply(self, method: str, **params: Any) -> Awaitable[_OpValue]: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
         """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
 
@@ -979,8 +1001,8 @@ class Completion:
 class Receipt:
     id: int
     state: Literal["queued", "pending", "applied"]
-    def result(self) -> Any: ...
-    def __await__(self) -> Any: ...
+    def result(self) -> _OpValue: ...
+    def __await__(self) -> Generator[Any, None, _OpValue]: ...
 
 class Ctx:
     @property

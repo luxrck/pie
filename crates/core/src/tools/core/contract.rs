@@ -196,6 +196,14 @@ pub enum Status {
 }
 
 impl Status {
+    pub fn timeout_secs(self) -> Option<i64> {
+        if let Self::Timeout { secs } = self {
+            Some(secs)
+        } else {
+            None
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
@@ -208,8 +216,7 @@ impl Status {
 
 /// 工具执行的产出：**头区**（`header! { … }` 块）+ 正文 + 产出的图 + 结局。
 ///
-/// 序列化只有 [`Output::to_text`] 一个出口（头区 → 落盘指针 → 正文），消息层 / 事件层 /
-/// 绑定都走它。
+/// 消息使用 [`Output::to_text`] 渲染，跨语言调用保留结构化输出。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
     /// 头区：`(键, JSON 值)` 有序列表（`lines` / `total` / `image` / `saved` …）。

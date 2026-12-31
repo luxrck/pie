@@ -440,6 +440,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<event::PyCtx>()?;
     m.add_class::<PyLlmClient>()?;
     m.add_class::<PyRegistry>()?;
+    m.add_class::<tools::PyOutput>()?;
     m.add_class::<event::PyReceipt>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyCancel>()?;
@@ -451,6 +452,9 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PieError", py.get_type::<PieError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;
     m.add("LlmError", py.get_type::<LlmError>())?;
-    m.add("OpError", py.get_type::<OpError>())?;
+    let error = py.get_type::<OpError>();
+    error.setattr("status", py.None())?;
+    error.setattr("output", py.None())?;
+    m.add("OpError", error)?;
     Ok(())
 }

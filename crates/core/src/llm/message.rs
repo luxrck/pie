@@ -9,7 +9,7 @@ use std::{
 };
 
 /// A local file. The display name survives content-addressed storage.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: PathBuf,
     pub name: String,

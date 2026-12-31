@@ -759,3 +759,5 @@ cargo test --offline -p pie-core --lib --all-features wasm_operations
 `invoke` 接收 JSON。操作输入是 `{method,params}`，返回 JSON 值。事件输入是 `{event,data}`，返回编辑后的事件数据或 null。错误用 WIT result 表示。每个会话按组件路径保留一个实例，串行执行。超时、取消或陷阱会丢弃该实例。
 
 第二版默认没有预打开目录。宿主提供本域通知 `emit` 和受限的 `submit`，后者可调用已开放的工具、取消、通知、状态或进度操作。禁止同实例重入，嵌套目标繁忙时立即报错。每次操作和监听器调用限时 10 秒。MCP 声明只进入导出表。
+
+第二版 `host.submit` 的 `ok` 返回 JSON 对象，含 `status`（`success`、`failed`、`cancelled` 或 `timeout`）、`timeout_secs`（仅超时时有值）、`content`、`headers`（有序键值对）、`spill`（文件路径或 null）、`attachments` 和 `previews`。组件应先检查 `status`，失败时仍可读取已产生的输出。未知操作、权限拒绝等调用错误走 WIT 的 `err` 分支。

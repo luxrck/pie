@@ -360,10 +360,8 @@ impl PySession {
             .transpose()?
             .unwrap_or_else(|| serde_json::json!({}));
         let op = pie::Op::parse(method, args).map_err(crate::OpError::new_err)?;
-        let out = py
-            .detach(|| crate::runtime().block_on(pie.apply(op)))
-            .map_err(|e| crate::OpError::new_err(e.to_string()))?;
-        crate::json_to_py(py, &out.content)
+        let result = py.detach(|| crate::runtime().block_on(pie.apply(op)));
+        crate::tools::output(py, result)
     }
 
     /// 换工具集（= Rust `Pie::tools`）：之后的回合用这套。

@@ -529,11 +529,8 @@ impl PyPie {
             .unwrap_or_else(|| serde_json::json!({}));
         let op = pie::Op::parse(method, args).map_err(crate::OpError::new_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let out = pie
-                .apply(op)
-                .await
-                .map_err(|e| crate::OpError::new_err(e.to_string()))?;
-            Python::attach(|py| crate::json_to_py(py, &out.content))
+            let result = pie.apply(op).await;
+            Python::attach(|py| crate::tools::output(py, result))
         })
         .map(Bound::unbind)
     }

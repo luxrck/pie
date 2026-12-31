@@ -1700,7 +1700,18 @@ impl v2::pie::operations::host::Host for StoreData {
         let params = serde_json::from_str(&params).map_err(|e| format!("params: {e}"))?;
         let receipt = self.ctx.submit(&method, params)?;
         let result = receipt.await.map_err(|e| e.to_string())?;
-        Ok(result.content.to_string())
+        // A completed operation may have failed with useful output. The WIT
+        // error branch is reserved for rejected or unavailable operations.
+        Ok(json!({
+            "status": result.status.label(),
+            "timeout_secs": result.status.timeout_secs(),
+            "content": result.content,
+            "headers": result.headers,
+            "spill": serde_json::to_value(result.spill).map_err(|e| e.to_string())?,
+            "attachments": serde_json::to_value(result.attachments).map_err(|e| e.to_string())?,
+            "previews": serde_json::to_value(result.previews).map_err(|e| e.to_string())?,
+        })
+        .to_string())
     }
 }
 

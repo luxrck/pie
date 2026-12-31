@@ -43,8 +43,65 @@ impl Drop for PendingTool {
     }
 }
 
+/// Structured results retain all metadata and can be returned by a nested handler.
+#[pyclass(name = "Output", module = "pie", frozen)]
+pub struct PyOutput(pie::Output);
+
+#[pymethods]
+impl PyOutput {
+    #[getter]
+    fn status(&self) -> &'static str {
+        self.0.status.label()
+    }
+    #[getter]
+    fn timeout_secs(&self) -> Option<i64> {
+        self.0.status.timeout_secs()
+    }
+    #[getter]
+    fn content(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::json_to_py(py, &self.0.content)
+    }
+    #[getter]
+    fn headers(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.0.headers)
+    }
+    #[getter]
+    fn spill(&self) -> Option<std::path::PathBuf> {
+        self.0.spill.clone()
+    }
+    #[getter]
+    fn attachments(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.0.attachments)
+    }
+    #[getter]
+    fn previews(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.0.previews)
+    }
+}
+
+pub(crate) fn output(py: Python<'_>, result: pie::OpResult) -> PyResult<Py<PyAny>> {
+    let out = result.map_err(|e| crate::OpError::new_err(e.to_string()))?;
+    if out.status != tools::Status::Success {
+        let err = crate::OpError::new_err(out.to_text());
+        err.value(py).setattr("status", out.status.label())?;
+        err.value(py).setattr("output", PyOutput(out))?;
+        return Err(err);
+    }
+    if out.headers.is_empty()
+        && out.attachments.is_empty()
+        && out.previews.is_empty()
+        && out.spill.is_none()
+    {
+        return crate::json_to_py(py, &out.content);
+    }
+    Ok(Py::new(py, PyOutput(out))?.into_any())
+}
+
 /// Keep JSON values intact. The structured tool envelope requires a reserved key.
 fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<tools::Output> {
+    if let Ok(output) = raw.cast::<PyOutput>() {
+        return Ok(output.get().0.clone());
+    }
     let Ok(dict) = raw.cast::<PyDict>() else {
         return Ok(crate::py_to_json(raw)?.into());
     };

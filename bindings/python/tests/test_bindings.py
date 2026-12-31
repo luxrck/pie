@@ -2325,6 +2325,7 @@ def test_command_conflict_keeps_the_previous_registry(tmp_path, monkeypatch):
             host.tools(memory)
     assert session.apply("original/check") is True
 
+
 @pytest.mark.parametrize("spec", [
     "bash,git", "bash,git,read as doc", "core,git,memory/*", "git,bash as shell",
 ])
@@ -2475,7 +2476,9 @@ def test_nested_operation_stops_with_the_turn(env):
 
         @reg.on("input/submitted")
         async def hook(ev, ctx):
-            await ctx.submit("memory/wait")
+            with pytest.raises(pie.OpError) as exc:
+                await ctx.submit("memory/wait")
+            assert exc.value.status == exc.value.output.status == "cancelled"
 
         session = pie.Session.ephemeral(cfg, llm, reg)
         task = asyncio.create_task(session.aturn("wait"))
@@ -2485,3 +2488,74 @@ def test_nested_operation_stops_with_the_turn(env):
         await asyncio.wait_for(task, 3)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["session", "pie", "result", "await"])
+def test_operation_output(env, tmp_path, mode):
+    cfg, llm, tools, _ = env
+    memory = pie.Registry("memory")
+    contexts = []
+
+    @memory.op
+    def capture(ctx: pie.Ctx):
+        contexts.append(ctx)
+
+    @memory.op
+    def data(value):
+        return value
+
+    tools.merge(memory)
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    session.apply("memory/capture")
+    ctx = contexts.pop()
+    p = pie.Pie(config=cfg).tools(tools)
+
+    def call(method, **params):
+        if mode == "session":
+            return session.apply(method, **params)
+        if mode == "result":
+            return ctx.submit(method, **params).result()
+
+        async def run():
+            if mode == "pie":
+                return await p.apply(method, **params)
+            return await ctx.submit(method, **params)
+
+        return asyncio.run(run())
+
+    for value in [3, [1, 2], {"answer": 42}]:
+        assert call("memory/data", value=value) == value
+    with pytest.raises(pie.OpError) as exc:
+        call("memory/missing")
+    assert exc.value.status is exc.value.output is None
+    assert call("bash", command="exit 0") == ""
+    for cmd, body in [("exit 7", ""), ("echo partial; exit 7", "partial")]:
+        with pytest.raises(pie.OpError) as exc:
+            call("bash", command=cmd)
+        assert exc.value.status == exc.value.output.status == "failed"
+        assert exc.value.output.content.strip() == body
+
+    out = call("bash", command="echo one; echo two", _max_lines=1)
+    assert isinstance(out, pie.Output) and out.status == "success"
+    assert "two" in out.spill.read_text()
+    image = tmp_path / "test.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    out = call("read", path=str(image))
+    assert dict(out.headers)["mime"] == "image/png"
+    assert out.attachments[0]["path"] == str(image)
+    assert out.previews == []
+    document = tmp_path / "test.pdf"
+    document.write_bytes(b"%PDF-1.4")
+    out = call("read", path=str(document), _files_api=False)
+    assert out.previews[0]["mime"] == "application/pdf"
+    assert out.attachments == []
+
+    slow = "Start-Sleep -Seconds 5" if os.name == "nt" else "sleep 5"
+    with pytest.raises(pie.OpError) as exc:
+        call("bash", command=slow, timeout_seconds=1)
+    assert exc.value.status == "timeout"
+    assert exc.value.output.timeout_secs == 1
+    call("turn/cancel")
+    with pytest.raises(pie.OpError) as exc:
+        call("bash", command=slow)
+    assert exc.value.status == "cancelled"

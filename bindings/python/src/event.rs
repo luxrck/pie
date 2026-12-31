@@ -192,7 +192,7 @@ impl PyCtx {
                 }
                 self.0.submit(method, params)
             })
-            .map_err(PyRuntimeError::new_err)?;
+            .map_err(crate::OpError::new_err)?;
         Ok(Py::new(
             py,
             PyReceipt {
@@ -276,9 +276,8 @@ impl PyReceipt {
             receipt
                 .now_or_never()
                 .ok_or_else(|| PyRuntimeError::new_err("回执未就绪"))?
-        }
-        .map_err(|e| crate::OpError::new_err(e.to_string()))?;
-        crate::json_to_py(py, &value.content)
+        };
+        crate::tools::output(py, value)
     }
     #[cfg(feature = "asyncio")]
     fn __await__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -287,10 +286,8 @@ impl PyReceipt {
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("回执已消费"))?;
         let fut = pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let value = receipt
-                .await
-                .map_err(|e| crate::OpError::new_err(e.to_string()))?;
-            Python::attach(|py| crate::json_to_py(py, &value.content))
+            let result = receipt.await;
+            Python::attach(|py| crate::tools::output(py, result))
         })?;
         Ok(fut.call_method0("__await__")?.unbind())
     }

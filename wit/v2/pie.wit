@@ -2,6 +2,9 @@ package pie:operations@2.0.0;
 
 /// Guest funcs use the synchronous component ABI. The host suspends them while awaiting Rust.
 interface host {
+    /// ok carries JSON {status, timeout_secs, content, headers, spill, attachments, previews}.
+    /// A completed operation can have status failed, cancelled or timeout.
+    /// err means the operation could not be invoked.
     submit: func(method: string, params: string) -> result<string, string>;
     emit: func(topic: string, data: string) -> result<_, string>;
 }

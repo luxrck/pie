@@ -119,7 +119,7 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
 | 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `queued`，实际生效看事件或诊断 |
 
-Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。
+Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。执行失败、取消和超时时，Python 的 `pie.OpError.output` 与 WASM v2 的 `ok` 都保留原始输出。无法调用时，Python 异常的 `output` 为 `None`，WASM 返回 `err`。详见 [Python 绑定](python-bindings.md) 和 [WASM 扩展](wasm-extension.md)。
 
 队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
 `inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.extension(owner)` 和
