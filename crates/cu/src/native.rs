@@ -888,14 +888,12 @@ fn open_target(target: &str) -> Result<OpenTarget<'_>> {
 struct InputState {
     window: Option<Window>,
     pointer: Option<(i32, i32)>,
-    #[cfg(windows)]
     editor: Option<platform::Editor>,
 }
 
 impl InputState {
     fn execute<B: Backend>(&mut self, backend: &B, w: &Window, action: &Action) -> Result<Receipt> {
         if !self.window.as_ref().is_some_and(|old| old.same_target(w)) {
-            #[cfg(windows)]
             if self.editor.is_some() && matches!(action, Action::Type { .. } | Action::Key { .. }) {
                 return Err("input_target_changed".into());
             }
@@ -912,7 +910,6 @@ impl InputState {
             .target()
             .map(|id| lookup(backend, w, id))
             .transpose()?;
-        #[cfg(windows)]
         if !matches!(
             action,
             Action::Move { .. } | Action::Type { .. } | Action::Key { .. }
@@ -920,9 +917,8 @@ impl InputState {
             self.editor = None;
         }
         let via = backend.perform(w, element.as_ref(), action, self)?;
-        #[cfg(windows)]
         if let Action::Key { key } = action
-            && matches!(key.as_str(), "tab" | "enter" | "escape")
+            && matches!(key.as_str(), "tab" | "shift+tab" | "enter" | "escape")
         {
             self.editor = None;
         }
@@ -960,21 +956,17 @@ impl Control {
 
     /// A remembered click, not proof of focus. Delivery revalidates the editor.
     pub fn editor_window(&self) -> Option<String> {
-        #[cfg(windows)]
-        {
-            let state = self.input.lock().ok()?;
-            state.editor.as_ref()?;
-            Some(state.window.as_ref()?.id.clone())
-        }
-        #[cfg(not(windows))]
-        None
+        let state = self.input.lock().ok()?;
+        state.editor.as_ref()?;
+        Some(state.window.as_ref()?.id.clone())
     }
 
     fn run<T>(&self, f: impl FnOnce(&mut InputState) -> Result<T>) -> Result<T> {
         let mut input = self.input.lock().map_err(|_| "input_unavailable")?;
         let result = f(&mut input);
         if result.is_err() {
-            *input = InputState::default();
+            // An input failure must not let a retry target a different field.
+            input.pointer = None;
         }
         result
     }
@@ -1140,6 +1132,8 @@ fn chord(key: &str) -> Result<(Vec<Modifier>, &str)> {
 mod platform {
     use super::*;
     pub struct Desktop;
+    #[derive(Debug)]
+    pub enum Editor {}
     pub fn capture(_: &Window, _: (i32, i32)) -> Result<Vec<u8>> {
         unsupported()
     }

@@ -113,7 +113,7 @@ fn hover(window: &str) -> Result<()> {
 
 ## 输入状态的作用范围
 
-Rust 和 Python 的每个 `Control` 独立维护输入状态。Rust 的 `Control::clone()` 共享同一份状态。每个 `Session` 持有自己的控制器，连续调用 `act`、`act_many` 和读取截图共用一个会话。每批动作串行投递。单独执行两次 `pie cu act` 或调用两次模块级 `cu.act()` 不共享状态。CLI 可以在一次 `act` 中传入动作数组，或使用 `attach` 跨请求保留状态。
+Rust 和 Python 的每个 `Control` 独立维护输入状态。Rust 的 `Control::clone()` 共享同一份状态。每个 `Session` 持有自己的控制器，连续调用 `act`、`act_many` 和读取截图共用一个会话。每批动作串行投递。控制器只跟踪最近操作的一个窗口，切换后不会自动恢复上一个窗口的状态。需要分别记住多个窗口的点击目标时，可为每个窗口各保留一个 `Control`。单独执行两次 `pie cu act` 或调用两次模块级 `cu.act()` 不共享状态。CLI 可以在一次 `act` 中传入动作数组，或使用 `attach` 跨请求保留状态。
 
 Python 无需启动截图流就能连续投递。下例假定 `window` 是目标窗口 ID，`x, y` 是已经核实的编辑区桌面坐标。
 
@@ -126,7 +126,9 @@ control.act(window, {"action": "click", "x": x, "y": y})
 control.act(window, {"action": "type", "text": "abcdefg"})
 ```
 
-`pointer` 记录最近一次成功投递的指针位置，始终使用桌面坐标。`editor_window` 只表示控制器记住了该窗口中的原生编辑器，实际输入时仍会复核。等待和读取画面保留目标，换窗口、点击其他区域、拖动、滚动或按 Tab、Enter、Escape 后需重新确认输入位置。Windows 以外的平台沿用原有焦点规则。每个动作自行释放按键和鼠标按钮。
+`pointer` 记录最近一次成功投递的指针位置，始终使用桌面坐标。`editor_window` 只表示控制器记住了该窗口中的原生编辑器，实际输入时仍会复核。等待和读取画面保留目标。切换到其他窗口操作、点击其他区域、拖动、滚动或按 Tab、Shift+Tab、Enter、Escape 后需重新确认输入位置。每个动作自行释放按键和鼠标按钮。
+
+macOS 在投递左键点击前识别原生编辑器。后续输入文字或按键时，CU 会核对窗口、辅助功能控件身份、当前焦点和原点击位置。焦点转移或控件被替换时会拒绝输入，直接重试仍会复核原目标。需要更换输入位置时，请重新定位并点击。网页、弹窗和无法确认身份的控件仍按原有焦点规则处理。
 
 ## 持续观察一个窗口（Windows、macOS 14+）
 
@@ -212,6 +214,8 @@ printf '%s' '{"action":"type","text":"你好，Pie"}' | pie cu act --window "$W"
 ```json
 {"action":"type","text":"第一行\n\n第三行"}
 ```
+
+macOS 上，`AXTextField`、`AXSearchField` 和 `AXComboBox` 收到含 CR 或 LF 的文本时，会在写入前返回 `multiline_unsupported`。`AXTextArea` 允许多行输入。
 
 Windows 的多行 Edit、RichEdit 和 Word 文档（含 Outlook 正文）将 LF、CRLF 和 CR 各视为一次换行。原生单行 Edit 和 RichEdit 收到多行文本会在写入前返回 `multiline_unsupported`。其他控件如何处理换行取决于应用。输入文本不会模拟按下 Enter，避免触发提交。
 

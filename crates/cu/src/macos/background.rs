@@ -33,20 +33,17 @@ pub(super) fn background_web_editor(app: &Element, w: &Window) -> Result<Element
 
 // Insert at the caret or replace the selection. Never overwrite AXValue or
 // replay keystrokes when an AX write might already have taken effect.
-pub(super) fn insert_text(w: &Window, text: &str) -> Result<bool> {
-    let field = checked_focus(w, true)?;
-    let role = field.text("AXRole");
+pub(super) fn insert_text(w: &Window, field: &Element, role: &str, text: &str) -> Result<bool> {
     if !matches!(
-        role.as_deref(),
-        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
-    ) || field.flag("AXEnabled") == Some(false)
-    {
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    ) {
         return Ok(false);
     }
     // WebKit contenteditable can report AXSelectedText as settable and
     // acknowledge the write without changing the document. Choose keyboard
     // input before attempting a write, never after an ambiguous receipt.
-    if role.as_deref() == Some("AXTextArea") && field.in_web_area() {
+    if role == "AXTextArea" && field.in_web_area() {
         return Ok(false);
     }
     let mut writable = 0;
@@ -65,7 +62,8 @@ pub(super) fn insert_text(w: &Window, text: &str) -> Result<bool> {
     let Some(before) = read() else {
         return Ok(false);
     };
-    if checked_focus(w, true)?.0 != field.0 {
+    let (current, _) = checked_focus(w, true)?;
+    if current.0 != field.0 {
         return Err("focus_window_mismatch".into());
     }
     match field.set("AXSelectedText", CFString::new(text).as_CFTypeRef()) {

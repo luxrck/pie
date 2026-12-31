@@ -485,10 +485,7 @@ pub fn input_focus(w: &Window) -> Result<Option<String>> {
     Ok(direct_focus(w)?.as_ref().map(focus_key))
 }
 
-pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
-    let Some(field) = direct_focus(w)? else {
-        return Ok(None);
-    };
+fn hit_test(w: &Window, x: i32, y: i32) -> Result<Option<Element>> {
     let app = Element::app(w.pid)?;
     let mut raw = std::ptr::null();
     // SAFETY: a successful AX hit test gives us a retained element.
@@ -499,12 +496,75 @@ pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
         return Ok(None);
     }
     let hit = Element(unsafe { CFType::wrap_under_create_rule(raw) });
+    Ok(Some(hit))
+}
+
+// Bind the intended field before posting a click. The old field may still
+// have focus when the event is posted, even when both share one AXWindow.
+#[derive(Debug)]
+pub(super) struct Editor {
+    key: String,
+    x: i32,
+    y: i32,
+}
+
+impl Editor {
+    fn clicked(w: &Window, x: i32, y: i32) -> Option<Self> {
+        let field = hit_test(w, x, y).ok()??;
+        if !matches!(
+            field.text("AXRole").as_deref(),
+            Some("AXTextField" | "AXSearchField" | "AXComboBox" | "AXTextArea")
+        ) || field.subrole().ok()?.as_deref() == Some("AXSecureTextField")
+            || field.flag("AXEnabled") == Some(false)
+            || !field.bounds()?.contains(x, y)
+            || field.in_web_area()
+        {
+            return None;
+        }
+        let target = locate(w, false).ok()?;
+        if target.overlay.is_some() || field.attr("AXWindow")? != target.root.0 {
+            return None;
+        }
+        Some(Self {
+            key: focus_key(&field),
+            x,
+            y,
+        })
+    }
+
+    fn verify(&self, w: &Window, field: &Element) -> Result<()> {
+        if focus_key(field) != self.key || field.flag("AXFocused") != Some(true) {
+            return Err("focus_window_mismatch".into());
+        }
+        if !field.bounds().is_some_and(|r| r.contains(self.x, self.y))
+            || !hit_test(w, self.x, self.y)?.is_some_and(|hit| hit.0 == field.0)
+        {
+            return Err("input_target_changed".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
+    let Some(field) = direct_focus(w)? else {
+        return Ok(None);
+    };
+    let Some(hit) = hit_test(w, x, y)? else {
+        return Ok(None);
+    };
     if hit.0 == field.0 && field.bounds().is_some_and(|r| r.contains(x, y)) {
         return Ok(Some(true));
     }
     if matches!(
         hit.text("AXRole").as_deref(),
-        Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXSecureTextField" | "AXWebArea")
+        Some(
+            "AXTextField"
+                | "AXTextArea"
+                | "AXSearchField"
+                | "AXComboBox"
+                | "AXSecureTextField"
+                | "AXWebArea"
+        )
     ) {
         return Ok(Some(false));
     }
@@ -653,7 +713,7 @@ impl Backend for Desktop {
         w: &Window,
         el: Option<&Element>,
         a: &Action,
-        _: &mut InputState,
+        input: &mut InputState,
     ) -> Result<&'static str> {
         if let Some(el) = el {
             let target = locate(w, !self.background)?;
@@ -690,11 +750,25 @@ impl Backend for Desktop {
                 "ax"
             });
         }
+        let focus = || -> Result<(Element, String)> {
+            let (field, role) = checked_focus(w, self.background)?;
+            if let Some(editor) = &input.editor {
+                editor.verify(w, &field)?;
+            }
+            if let Action::Type { text } = a {
+                check_text(&role, text)?;
+            }
+            Ok((field, role))
+        };
+        let mut original = None;
         if self.background
             && let Action::Type { text } = a
-            && insert_text(w, text)?
         {
-            return Ok("ax_insert");
+            let (field, role) = focus()?;
+            if insert_text(w, &field, &role, text)? {
+                return Ok("ax_insert");
+            }
+            original = Some(field);
         }
         if !unsafe { CGPreflightPostEventAccess() } {
             return Err("input_permission_required".into());
@@ -711,7 +785,10 @@ impl Backend for Desktop {
             return Err("not_foreground".into());
         }
         if matches!(a, Action::Key { .. } | Action::Type { .. }) {
-            checked_focus(w, self.background)?;
+            let (focused, _) = focus()?;
+            if original.is_some_and(|field| field.0 != focused.0) {
+                return Err("focus_window_mismatch".into());
+            }
         } else {
             let mut stack = on_screen(true)?;
             // Other applications may cover a background target. A sheet or
@@ -733,6 +810,15 @@ impl Backend for Desktop {
                 != 0
         {
             return Err("modifier_held".into());
+        }
+        if let Action::Click {
+            x,
+            y,
+            button: Button::Left,
+            ..
+        } = a
+        {
+            input.editor = Editor::clicked(w, *x, *y);
         }
         for e in events {
             if self.background {
@@ -757,7 +843,7 @@ impl Backend for Desktop {
 
 // Keyboard events are addressed to a PID, not a window. Never assume that
 // an arbitrary window in that process owns its keyboard focus.
-fn checked_focus(w: &Window, background: bool) -> Result<Element> {
+fn checked_focus(w: &Window, background: bool) -> Result<(Element, String)> {
     let app = Element::app(w.pid)?;
     let focused = match app.copy_raw("AXFocusedUIElement") {
         Ok(value) => Element::checked(value).ok_or("focus_unavailable")?,
@@ -765,10 +851,12 @@ fn checked_focus(w: &Window, background: bool) -> Result<Element> {
         Err(-25212) if background => background_web_editor(&app, w)?,
         Err(_) => return Err("focus_unavailable".into()),
     };
-    if focused.subrole()?.as_deref() == Some("AXSecureTextField")
-        || focused.text("AXRole").ok_or("focus_unavailable")? == "AXSecureTextField"
-    {
+    let role = focused.text("AXRole").ok_or("focus_unavailable")?;
+    if role == "AXSecureTextField" || focused.subrole()?.as_deref() == Some("AXSecureTextField") {
         return Err("protected_node".into());
+    }
+    if focused.flag("AXEnabled") == Some(false) {
+        return Err("disabled_node".into());
     }
     let target = locate(w, !background)?;
     if !target.focused {
@@ -784,7 +872,15 @@ fn checked_focus(w: &Window, background: bool) -> Result<Element> {
     {
         return Err("focus_window_mismatch".into());
     }
-    Ok(focused)
+    Ok((focused, role))
+}
+
+fn check_text(role: &str, text: &str) -> Result<()> {
+    if matches!(role, "AXTextField" | "AXSearchField" | "AXComboBox") && text.contains(['\r', '\n'])
+    {
+        return Err("multiline_unsupported".into());
+    }
+    Ok(())
 }
 
 // Include floating panels and higher layers in the hit test. A conservative
@@ -1096,6 +1192,70 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
 mod tests {
     use super::*;
     use super::{apps::open_command, background::unique_focused_editor};
+    #[test]
+    fn controller_keeps_editor_after_rejected_input() {
+        let control = Control::new(true, None);
+        let w = Window {
+            id: "1:5".into(),
+            pid: 1,
+            process_start: Some(1),
+            app: "Test".into(),
+            title: "Editor".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 200,
+            },
+        };
+        let other = Window {
+            id: "1:6".into(),
+            ..w.clone()
+        };
+        let backend = Desktop::background().unwrap();
+        control
+            .run(|input| {
+                input.window = Some(w.clone());
+                input.editor = Some(Editor {
+                    key: "ax:1".into(),
+                    x: 10,
+                    y: 20,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let shared = control.clone();
+        shared.act(None, &Action::Wait { ms: 0 }).unwrap();
+        assert_eq!(Control::new(true, None).editor_window(), None);
+        for a in [
+            Action::Type {
+                text: "draft".into(),
+            },
+            Action::Key {
+                key: "enter".into(),
+            },
+        ] {
+            assert_eq!(
+                shared
+                    .run(|input| input.execute(&backend, &other, &a))
+                    .unwrap_err(),
+                "input_target_changed"
+            );
+            assert_eq!(control.editor_window().as_deref(), Some("1:5"));
+        }
+    }
+
+    #[test]
+    fn single_line_editors_reject_line_breaks_before_insertion() {
+        for role in ["AXTextField", "AXSearchField", "AXComboBox"] {
+            check_text(role, "你好🌙").unwrap();
+            for text in ["a\nb", "\r", "a\r\n", "\n\n"] {
+                assert_eq!(check_text(role, text).unwrap_err(), "multiline_unsupported");
+                check_text("AXTextArea", text).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn background_editor_requires_one_enabled_unprotected_focus() {
         let mut nodes = vec![Node {
