@@ -75,6 +75,7 @@ impl PyPie {
         Ok(Self::wrap(inner))
     }
     pub(crate) fn wrap(inner: Pie) -> Self {
+        inner.bus.runtime(crate::runtime().handle());
         Self {
             cancel: inner.cancel.clone(),
             inner: Arc::new(RwLock::new(inner)),

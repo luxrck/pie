@@ -608,3 +608,5 @@ rows = session.apply("memory/search", query="pie")
 `@memory.tool` 默认打开模型出口。`@pie.op` 与 `@pie.tool` 仅生成声明，交给 `tools.register(declaration, command="/a", tool=False)` 安装。直接传入 handler 时需显式开启出口。回调返回的普通 JSON 保持结构，工具的 body、header、state 字典仍按工具协议处理。异步宿主用 `await p.apply(method, **params)`。
 
 扩展内 `receipt = ctx.submit(method, **params)` 在返回前已提交。检查 `receipt.state`，pending 或 applied 可用 `await receipt` 取结果。同步调用者可使用 `receipt.result()`。queued 表示已交给宿主，当前回调等待会报错。用 `@memory.on` 绑定异步监听器，随会话解绑。
+
+同步监听器可直接读取已完成回执。会话写入已排队时，`result()` 和 `await` 均抛出 `pie.OpError`，无需再次提交。在 Tokio 或 asyncio 循环上对 pending 回执调用 `result()` 会抛出 `RuntimeError`，原回执仍可等待。嵌套调用继承提交时的事件循环与上下文变量。普通通知在后台按会话排队，同步修改模型也能触发首次通知。关闭时会丢弃积压通知，需要观察到结果时请在释放会话前等待相应事件。

@@ -179,9 +179,17 @@ impl PyCtx {
             .map(|p| crate::py_to_json(p.as_any()))
             .transpose()?
             .unwrap_or_else(|| serde_json::json!({}));
+        #[cfg(feature = "asyncio")]
+        let locals = pyo3_async_runtimes::tokio::get_current_locals(py).ok();
         let receipt = py
             .detach(|| {
                 let _enter = crate::runtime().enter();
+                #[cfg(feature = "asyncio")]
+                if let Some(locals) = locals {
+                    return self.0.submit_with(method, params, |task| {
+                        pyo3_async_runtimes::tokio::scope(locals, task)
+                    });
+                }
                 self.0.submit(method, params)
             })
             .map_err(PyRuntimeError::new_err)?;
@@ -247,20 +255,29 @@ pub struct PyReceipt {
 impl PyReceipt {
     fn result(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.state == "pending"
-            && py
-                .import("asyncio")?
-                .call_method0("get_running_loop")
-                .is_ok()
+            && (tokio::runtime::Handle::try_current().is_ok()
+                || py
+                    .import("asyncio")?
+                    .call_method0("get_running_loop")
+                    .is_ok())
         {
-            return Err(PyRuntimeError::new_err("异步调用请使用 await receipt"));
+            return Err(PyRuntimeError::new_err(
+                "当前线程不能阻塞，请使用 await receipt",
+            ));
         }
         let receipt = self
             .inner
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("回执已消费"))?;
-        let value = py
-            .detach(|| crate::runtime().block_on(receipt))
-            .map_err(|e| crate::OpError::new_err(e.to_string()))?;
+        use futures_util::FutureExt;
+        let value = if self.state == "pending" {
+            py.detach(|| crate::runtime().block_on(receipt))
+        } else {
+            receipt
+                .now_or_never()
+                .ok_or_else(|| PyRuntimeError::new_err("回执未就绪"))?
+        }
+        .map_err(|e| crate::OpError::new_err(e.to_string()))?;
         crate::json_to_py(py, &value.content)
     }
     #[cfg(feature = "asyncio")]

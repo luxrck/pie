@@ -84,12 +84,22 @@ impl EventBus {
             .map(|l| self.register(&l.topic, Callback::Async(l.clone())))
             .collect()
     }
+    /// A synchronous host may emit the first (or last) event outside Tokio.
+    pub fn runtime(&self, handle: &tokio::runtime::Handle) {
+        self.inner.runtime.get_or_init(|| handle.clone());
+    }
+
     fn enqueue(&self, listener: ListenerDef, ev: Event, ctx: Arc<Ctx>) -> Result<(), String> {
         let mut queue = self.inner.queue.lock_ok();
         if queue.as_ref().is_none_or(|tx| tx.is_closed()) {
             let (tx, mut rx) = mpsc::channel::<Notice>(256);
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| "异步通知需要运行时")?;
+            let runtime = self
+                .inner
+                .runtime
+                .get()
+                .cloned()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+                .ok_or("异步通知需要运行时")?;
             runtime.spawn(async move {
                 while let Some((listener, mut event, ctx)) = rx.recv().await {
                     let closing = event.topic == Topic::Closed;
@@ -289,6 +299,7 @@ struct BusInner {
     listeners: RwLock<Vec<(u64, String, Callback)>>,
     next_id: AtomicU64,
     queue: std::sync::Mutex<Option<mpsc::Sender<Notice>>>,
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     ctx: RwLock<Option<Arc<Ctx>>>,
 }
 

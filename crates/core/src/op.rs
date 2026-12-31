@@ -178,9 +178,9 @@ impl Future for Receipt {
             Completion::Pending(rx) => std::pin::Pin::new(rx)
                 .poll(cx)
                 .map(|r| r.unwrap_or_else(|_| Err(OpError("操作已关闭".into())))),
-            Completion::Deferred => {
-                Poll::Ready(Err(OpError("操作已排队，当前回调不能等待执行结果".into())))
-            }
+            Completion::Deferred => Poll::Ready(Err(OpError(
+                "操作已排队，当前回调不能等待执行结果，无需重复提交".into(),
+            ))),
         }
     }
 }
@@ -203,6 +203,16 @@ impl Ctx {
         ctx
     }
     pub fn submit(&self, method: &str, params: Value) -> Result<Receipt, String> {
+        self.submit_with(method, params, std::convert::identity)
+    }
+
+    /// Allow bindings to carry task-local context across the nested task boundary.
+    pub fn submit_with<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        method: &str,
+        params: Value,
+        scope: impl FnOnce(futures_util::future::BoxFuture<'static, ()>) -> F,
+    ) -> Result<Receipt, String> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let op = Op::parse(method, params)?;
@@ -270,15 +280,21 @@ impl Ctx {
             let (tx, rx) = oneshot::channel();
             tokio::runtime::Handle::try_current()
                 .map_err(|_| "没有异步运行时")?
-                .spawn(async move {
+                .spawn(scope(Box::pin(async move {
                     let reg = registry.operation(&op.method).unwrap();
-                    let closed=ctx.closed.clone();
-                    let run=registry.invoke(reg,&op.params,ctx);
-                    let output=if let Some(signal)=closed{
-                      tokio::select!{biased; _=signal.cancelled()=>Err("会话已关闭".into()), result=run=>result}
-                    }else{run.await};
+                    let closed = ctx.closed.clone();
+                    let run = registry.invoke(reg, &op.params, ctx);
+                    let output = if let Some(signal) = closed {
+                        tokio::select! {
+                            biased;
+                            _ = signal.cancelled() => Err("会话已关闭".into()),
+                            result = run => result,
+                        }
+                    } else {
+                        run.await
+                    };
                     let _ = tx.send(output);
-                });
+                })));
             Completion::Pending(rx)
         };
         Ok(Receipt { id, completion })

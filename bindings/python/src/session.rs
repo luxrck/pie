@@ -123,6 +123,7 @@ pub struct PySession {
 
 impl PySession {
     pub(crate) fn wrap(agent: Pie) -> Self {
+        agent.bus.runtime(crate::runtime().handle());
         Self {
             path: agent.session.path.display().to_string(),
             // 取消 / 事件出口句柄要在 `session` 被移进 `Arc` 之前取（字段按书写顺序求值）

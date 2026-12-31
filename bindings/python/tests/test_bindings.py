@@ -2335,3 +2335,153 @@ def test_aliases_preserve_shell_policy(env, spec):
         session.apply("bash", command="echo pie-probe", _allow_cmds=["echo"])
     with pytest.raises(ValueError):
         pie.Registry.from_spec("bash,git,read as bash")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_listener_receipts_do_not_block_the_runtime(env, asynchronous):
+    cfg, llm, _, server = env
+    server.answer = "ok"
+    reg = pie.Registry("memory")
+    pending, changed = [], []
+
+    @reg.op
+    async def search():
+        return 42
+
+    def hook(ev, ctx):
+        queued = ctx.submit("model/set", model="next")
+        assert queued.state == "queued"
+        with pytest.raises(pie.OpError, match="已排队"):
+            queued.result()
+        receipt = ctx.submit("memory/search")
+        assert receipt.state == "pending"
+        with pytest.raises(RuntimeError, match="await receipt"):
+            receipt.result()
+        pending.append(receipt)
+
+    async def async_hook(ev, ctx):
+        hook(ev, ctx)
+        assert await pending.pop() == 42
+
+    reg.on("input/submitted")(async_hook if asynchronous else hook)
+    session = pie.Session.ephemeral(cfg, llm, reg)
+    sub = session.on("model/changed", lambda ev, ctx: changed.append(ev["current"]))
+
+    async def run():
+        await asyncio.wait_for(session.aturn("hello"), 5)
+        if not asynchronous:
+            assert await pending.pop() == 42
+
+    asyncio.run(run())
+    assert changed == ["next"]
+    sub.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_sync_entry_notifies_and_closes(env, asynchronous):
+    import queue
+    cfg, llm, _, _ = env
+    reg = pie.Registry("memory")
+    events = queue.Queue()
+
+    def hook(ev, ctx):
+        receipt = ctx.submit("turn/cancel")
+        assert receipt.state == "applied"
+        assert receipt.result() is None
+        events.put(ev["current"])
+
+    async def async_hook(ev, ctx):
+        assert await ctx.submit("turn/cancel") is None
+        hook(ev, ctx)
+
+    reg.on("model/changed")(async_hook if asynchronous else hook)
+
+    @reg.on("session/saved")
+    async def saved(ev, ctx):
+        events.put("saved")
+
+    @reg.on("session/closed")
+    async def closed(ev, ctx):
+        events.put("closed")
+
+    session = pie.Session.ephemeral(cfg, llm, reg)
+    session.model("first")
+    assert events.get(timeout=3) == "first"
+    session.apply("model/set", model="second")
+    session.model("third")
+    session.save()
+    assert [events.get(timeout=3) for _ in range(3)] == ["second", "third", "saved"]
+    del session
+    assert events.get(timeout=3) == "closed"
+
+
+def test_nested_operations_inherit_the_callers_loop(env):
+    from contextvars import ContextVar
+    cfg, llm, _, server = env
+    server.answer = "ok"
+    token = ContextVar("token")
+    reg = pie.Registry("memory")
+    futures = {}
+    loops = {}
+
+    @reg.op
+    async def search(query: str):
+        assert token.get() == query
+        assert asyncio.get_running_loop() is loops[query]
+        loops[query].call_soon(futures[query].set_result, query)
+        return await futures[query]
+
+    @reg.on("input/submitted")
+    async def hook(ev, ctx):
+        query = ev["input"]
+        loop = asyncio.get_running_loop()
+        loops[query] = loop
+        if query == "sync":
+            futures[query] = loop.create_future()
+        token.set(query)
+        assert await ctx.submit("memory/search", query=query) == query
+
+    async def run(query):
+        session = pie.Session.ephemeral(cfg, llm, reg)
+        loop = asyncio.get_running_loop()
+        futures[query] = loop.create_future()
+        await asyncio.wait_for(session.aturn(query), 5)
+        assert loops[query] is loop
+
+    async def concurrent():
+        await asyncio.gather(*(asyncio.to_thread(asyncio.run, run(q)) for q in ["a", "b"]))
+
+    asyncio.run(concurrent())
+    assert loops["a"] is not loops["b"]
+    pie.Session.ephemeral(cfg, llm, reg).turn("sync")
+    assert futures["sync"].result() == "sync"
+
+
+def test_nested_operation_stops_with_the_turn(env):
+    cfg, llm, _, server = env
+    server.answer = "ok"
+    reg = pie.Registry("memory")
+
+    async def run():
+        entered, stopped = asyncio.Event(), asyncio.Event()
+
+        @reg.op
+        async def wait():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        @reg.on("input/submitted")
+        async def hook(ev, ctx):
+            await ctx.submit("memory/wait")
+
+        session = pie.Session.ephemeral(cfg, llm, reg)
+        task = asyncio.create_task(session.aturn("wait"))
+        await asyncio.wait_for(entered.wait(), 3)
+        session.stop()
+        await asyncio.wait_for(stopped.wait(), 3)
+        await asyncio.wait_for(task, 3)
+
+    asyncio.run(run())
