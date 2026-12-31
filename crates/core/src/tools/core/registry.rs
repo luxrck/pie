@@ -521,7 +521,8 @@ fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args:
     let props = schema.get("properties").and_then(Value::as_object);
     for (key, value) in defaults {
         let wanted = key.starts_with('_') || props.is_some_and(|p| p.contains_key(key));
-        if wanted && !map.contains_key(key) {
+        // The host's shell allowlist is a policy, never a caller-overridable default.
+        if wanted && (key == "_allow_cmds" || !map.contains_key(key)) {
             map.insert(key.clone(), toml_to_json(value));
         }
     }
@@ -803,6 +804,17 @@ mod tests {
         inject_arg_defaults("read", defaults, schema, &mut args);
         assert_eq!(args["limit"], 3);
         assert_eq!(args["_max_lines"], 5);
+
+        let mut policy = toml::Table::new();
+        policy.insert("_allow_cmds".into(), toml::Value::Array(vec!["ls".into()]));
+        let mut args = json!({"_allow_cmds":[]});
+        inject_arg_defaults(
+            "bash",
+            &policy,
+            &reg.get("bash").unwrap().parameters,
+            &mut args,
+        );
+        assert_eq!(args["_allow_cmds"], json!(["ls"]));
 
         // 没有配置项的工具：什么都不注入
         let mut args = json!({"path": "x"});

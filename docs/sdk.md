@@ -30,7 +30,7 @@ use std::path::Path;
 let mut pie = Pie::open(Path::new("."), Attach::Latest)?;
 pie.model("deepseek-flash");
 pie.reasoning_effort("high");
-pie.tools("read,bash");
+pie.tools("read,bash")?;
 let answer = pie.run("概括项目结构").await?;
 pie.save()?;
 ```
@@ -42,7 +42,7 @@ pie.save()?;
 - `Pie::open`、`attach` 和 `fork` 自动登记持久会话的运行状态，持锁到会话释放。重复打开同一会话会失败。只加载历史时可用 `Attach::Resume(path).open(Host::Detached, &config, &storage, client, registry)`。
 - `pie.cwd(dir, SystemSync::Full)` 重读项目提示词。`SystemSync::Runtime` 保留项目规则，只在下一轮更新运行时目录，适合 TUI 的 `/cd`。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config` 读取。用 `pie.llm.models().await?` 查询模型，用 `pie.llm.balance().await?` 查询余额。当前模型支持的档位由 `pie.reasoning_efforts()` 给出。
-- `pie.tools(spec)` 更换整个工具集，`pie.tool(name)` 取得绑定当前会话的单个工具。
+- `pie.tools(spec)?` 更换操作和订阅，配置校验失败时保留原注册表，`pie.tool(name)` 取得绑定当前会话的单个工具。
 - `pie.session.context().clone()` 保留只读快照。用 `pie.session.context().needs_reply()` 判断是否还有待回复的输入，用 `pie.session.history()` 读取完整转录。
 - `pie.session.context().system()` 返回可选的系统消息，`sections()` 返回分节。当前窗口占用读 `pie.session.usage.prompt_tokens`，`commands::status(&pie)` 生成状态文本。
 

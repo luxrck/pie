@@ -69,10 +69,10 @@ impl PyPie {
         })
     }
 
-    fn configured(mut inner: Pie) -> Self {
+    fn configured(mut inner: Pie) -> PyResult<Self> {
         let tools = crate::tools::configured_tools(&inner.config);
-        inner.tools(tools);
-        Self::wrap(inner)
+        inner.tools(tools).map_err(pie_error)?;
+        Ok(Self::wrap(inner))
     }
     pub(crate) fn wrap(inner: Pie) -> Self {
         Self {
@@ -91,7 +91,7 @@ impl PyPie {
     fn new(config: Option<&crate::PyConfig>) -> PyResult<Self> {
         let (config, storage) = crate::PyConfig::resolve(config)?;
         let inner = Pie::new(config, storage).map_err(pie_error)?;
-        Ok(Self::configured(inner))
+        Self::configured(inner)
     }
 
     #[cfg(feature = "asyncio")]
@@ -401,8 +401,8 @@ impl PyPie {
             None => Attach::Latest,
         };
         Pie::open(cwd.as_path(), attach)
-            .map(Self::configured)
             .map_err(pie_error)
+            .and_then(Self::configured)
     }
 
     /// 换**这条会话的工作目录**（工具目录 + 提示词最深一层）；会话的家（workspace）**不动**。
@@ -505,7 +505,7 @@ impl PyPie {
         tools: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRef<'py, Self>> {
         let reg = crate::tools::registry_from_py(&slf.read()?.config, tools)?;
-        slf.write()?.tools(reg);
+        slf.write()?.tools(reg).map_err(pie_error)?;
         Ok(slf)
     }
 

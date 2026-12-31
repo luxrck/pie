@@ -6526,7 +6526,7 @@ async fn operation_exports_are_atomic_and_independent() {
     assert!(reg.command("/compact").unwrap().is_none());
     assert_eq!(reg.command("/a search").unwrap().unwrap().method, op.method);
     let mut p = session();
-    p.tools(reg);
+    p.tools(reg).unwrap();
     assert_eq!(p.apply(op).await.unwrap().content["args"]["limit"], 10);
     assert_eq!(
         p.ctx()
@@ -6552,7 +6552,7 @@ async fn operation_receipts_drive_idle_sessions_and_stop_on_close() {
         Default::default(),
     )
     .unwrap();
-    p.tools(reg);
+    p.tools(reg).unwrap();
     let pie = Arc::new(tokio::sync::Mutex::new(p));
     let ctx = Ctx::client(&pie).await;
     let receipt = ctx.submit("model/set", json!({"model":"next"})).unwrap();
@@ -6603,7 +6603,7 @@ async fn operation_listeners_edit_in_order_and_notifications_cannot_spoof_core()
         })
     })
     .unwrap();
-    p.tools(r);
+    p.tools(r).unwrap();
     let mut input = "start".to_owned();
     p.bus.input(&mut input, None).await.unwrap();
     assert_eq!(input, "two");
@@ -6633,8 +6633,8 @@ async fn wasm_operations_share_one_instance_per_session() {
     r = crate::wasm::install(&path, r).unwrap();
     let mut first = session();
     let mut second = session();
-    first.tools(r.clone());
-    second.tools(r);
+    first.tools(r.clone()).unwrap();
+    second.tools(r).unwrap();
     let stats = first.registry.command("/stats").unwrap().unwrap();
     let mut text = "example".to_owned();
     first.bus.input(&mut text, None).await.unwrap();
@@ -6673,7 +6673,7 @@ async fn notification_backpressure_and_shutdown() {
         })
     })
     .unwrap();
-    p.tools(r);
+    p.tools(r).unwrap();
     let mut ctx = p.ctx();
     ctx.owner = "slow".into();
     // Current-thread executor: the reader cannot start until the first await.
@@ -6728,7 +6728,7 @@ async fn command_drains_deferred_writes_and_policy_is_atomic() {
     r.configure(&config).unwrap();
     assert_eq!(r.names(), ["change"]);
     let mut p = session();
-    p.tools(r);
+    p.tools(r).unwrap();
     let op = p.registry.command("/memory update").unwrap().unwrap();
     assert_eq!(p.apply(op).await.unwrap().content, "done");
     assert_eq!(p.config.model, "changed");
@@ -6754,7 +6754,18 @@ async fn invalid_step_edit_is_rolled_back_before_next_listener() {
         })
     })
     .unwrap();
-    p.tools(r);
+    p.tools(r).unwrap();
     assert!(p.bus.step("turn", 1).await.is_err());
     assert_eq!(rx.try_recv().unwrap(), false);
+}
+
+#[test]
+fn bad_command_policy_does_not_replace_live_registry() {
+    let mut p = session();
+    let names = p.registry.names();
+    p.config.commands.spec = Some(vec!["context/clear as help".into()]);
+    assert!(p.tools("read").is_err());
+    assert_eq!(p.registry.names(), names);
+    assert!(p.registry.command("/clear").unwrap().is_some());
+    assert!(Pie::new(p.config.clone(), p.storage.clone()).is_err());
 }

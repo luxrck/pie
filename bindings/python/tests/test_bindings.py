@@ -2300,3 +2300,27 @@ def test_registry_isolation_and_alias_rollback():
     with pytest.raises(ValueError, match="未知出口"):
         a.register(query, name="x", unknown=True)
     assert a.names() == ["shared"]
+
+
+def test_command_conflict_keeps_the_previous_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("PIE_HOME", str(tmp_path))
+    config = tmp_path / "config.toml"
+    config.write_text('[commands]\nspec = ["memory/search as help"]\n')
+    cfg = pie.Config.load(str(config))
+    memory = pie.Registry("memory")
+
+    @memory.op(command=True)
+    async def search(query: str):
+        return query
+
+    original = pie.Registry("original")
+
+    @original.op
+    async def check():
+        return True
+
+    session = pie.Session.ephemeral(cfg, pie.LlmClient(cfg), original)
+    for host in (session, pie.Pie(cfg)):
+        with pytest.raises(pie.PieError, match="help.*memory/search"):
+            host.tools(memory)
+    assert session.apply("original/check") is True

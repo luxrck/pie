@@ -169,13 +169,15 @@ impl Pie {
     /// 在内存中开始，首次保存才晋升为持久会话。
     pub fn new(config: Config, storage: crate::Storage) -> Result<Self> {
         let client = LlmClient::new(&config)?;
-        Ok(Self::build(
-            &config,
-            &storage,
-            None,
-            client,
-            configured_tools(&config),
-        ))
+        Attach::Temp
+            .open(
+                crate::Host::Inline,
+                &config,
+                &storage,
+                client,
+                configured_tools(&config),
+            )
+            .map_err(Error::Args)
     }
     /// 从目标目录发现项目，加载该项目的配置并使用相应的数据根。
     pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
@@ -616,7 +618,7 @@ impl<'a> Chat<'a> {
         if matches!(self.steps.last(), Some(ChatStep::Tools(_)))
             && let Some(ChatStep::Tools(reg)) = self.steps.pop()
         {
-            self.pie.tools(reg);
+            self.pie.tools(reg)?;
         }
         let pie = self.pie;
         pie.cancel.reset();
@@ -635,7 +637,7 @@ impl<'a> Chat<'a> {
                 }
                 let messages = match &mut stage {
                     ChatStep::Tools(registry) => {
-                        pie.tools(registry.clone());
+                        pie.tools(registry.clone())?;
                         break;
                     }
                     ChatStep::Send(messages) => std::mem::take(messages),
@@ -1781,10 +1783,10 @@ mod tests {
             configured_tools(&pie.config).names(),
             ["read", "edit", "writ", "bash"]
         );
-        pie.tools("read");
+        pie.tools("read").unwrap();
         assert_eq!(pie.registry.names(), ["read"]);
         let custom = Registry::empty(HashMap::new()).tool::<crate::tools::Read>("read");
-        pie.tools(custom);
+        pie.tools(custom).unwrap();
         assert_eq!(pie.registry.names(), ["read"]);
         assert_eq!(pie.ephemeral().registry.names(), ["read"]);
     }
@@ -1933,7 +1935,7 @@ mod tests {
         let (url, _) = seq_endpoint(&["A", "B"]);
         let dir = std::env::temp_dir().join(format!("pie-round-delta-{}", std::process::id()));
         let mut p = pie_at(&url, &dir);
-        p.tools("bash");
+        p.tools("bash").unwrap();
         p.chat(vec![
             Message::user("a"),
             Message::assistant("prior"),
@@ -2530,11 +2532,11 @@ mod tests {
         pie.chat("一").await.expect("第一回合");
         // 第二次：`p.tools("read")` 之后同样一条会话
         pie.stream(false);
-        pie.tools("read");
+        pie.tools("read").unwrap();
         pie.chat("二").await.expect("第二回合");
         // 第三次：`p.tools("")` = 无工具
         pie.stream(false);
-        pie.tools("");
+        pie.tools("").unwrap();
         pie.chat("三").await.expect("第三回合");
 
         let bodies = seen.lock_ok();

@@ -368,8 +368,7 @@ impl PySession {
     /// 换工具集（= Rust `Pie::tools`）：之后的回合用这套。
     fn tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
         let mut guard = self.lock()?;
-        guard.tools(tools.inner.clone());
-        Ok(())
+        guard.tools(tools.inner.clone()).map_err(pie_error)
     }
 
     /// 旧名（= `tools(..)`）。

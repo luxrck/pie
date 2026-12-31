@@ -425,16 +425,16 @@ impl Pie {
     }
 
     /// 原子替换操作和注册表订阅，独立安装的宿主监听器继续生效。
-    pub fn tools(&mut self, tools: impl crate::IntoTools) {
+    pub fn tools(&mut self, tools: impl crate::IntoTools) -> Result<(), crate::Error> {
         let mut registry = tools.into_tools(self.config.tool_defaults());
-        if let Err(e) = registry.configure(&self.config) {
-            crate::notice::warn(e);
-            return;
-        }
+        registry
+            .configure(&self.config)
+            .map_err(crate::Error::Args)?;
         self.registry = registry;
         self.subscriptions = self.bus.bind(&self.registry);
         self.bus.set_ctx(self.ctx());
         self.sync(SystemSync::Runtime);
+        Ok(())
     }
 
     /// 按注册名取一个工具的**句柄**（[`crate::tools::ToolHandle`]）：拿到它就能再把那个工具调一次。

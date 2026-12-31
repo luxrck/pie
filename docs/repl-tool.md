@@ -55,7 +55,7 @@ assert_eq!(output.body().trim(), "42");
 ```rust
 let registry = pie_core::tools::Registry::builtins(pie.config.tool_defaults());
 let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry);
-let pie = pie.tools(registry);
+pie.tools(registry)?;
 ```
 
 也可以直接用 `pie_cu::tool::register(registry, "desktop")` 自定义工具名，解释器内仍用 `cu`。
