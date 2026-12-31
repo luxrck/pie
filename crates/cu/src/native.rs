@@ -2,6 +2,7 @@
 //! Pointer coordinates default to desktop units. Pass a Frame to use screenshot pixels.
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
 #[path = "desktop.rs"]
 mod desktop;
 pub use desktop::*;
@@ -437,7 +438,7 @@ pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
 pub struct Session {
     #[cfg(any(windows, target_os = "macos"))]
     capture: platform::Capture,
-    frame: Frame,
+    control: Control,
 }
 
 /// Attach at one pixel per desktop point.
@@ -459,14 +460,14 @@ impl Session {
             let capture = platform::Capture::start(&w, pixels)?;
             let session = Self {
                 capture,
-                frame: Frame::new(&w, pixels),
+                control: Control::new(true, Some(Frame::new(&w, pixels))),
             };
             session.window()?;
             Ok(session)
         }
     }
     pub fn frame(&self) -> &Frame {
-        &self.frame
+        self.control.frame.as_ref().expect("attached frame")
     }
 
     /// Re-check the capture and target before using cached frame geometry.
@@ -484,9 +485,9 @@ impl Session {
     }
 
     fn target(&self) -> Result<Window> {
-        let w = capture_source(&self.frame.window)?;
-        self.frame.check_owner(&w)?;
-        if self.frame.size != (w.bounds.width, w.bounds.height) {
+        let w = capture_source(&self.frame().window)?;
+        self.frame().check_owner(&w)?;
+        if self.frame().size != (w.bounds.width, w.bounds.height) {
             return Err("stale_frame".into());
         }
         Ok(w)
@@ -522,9 +523,9 @@ impl Session {
                 seq,
                 Screenshot {
                     window,
-                    frame: self.frame.clone(),
-                    width: self.frame.pixels.0,
-                    height: self.frame.pixels.1,
+                    frame: self.frame().clone(),
+                    width: self.frame().pixels.0,
+                    height: self.frame().pixels.1,
                     png,
                 },
             ))
@@ -534,27 +535,29 @@ impl Session {
         self.tree_at_depth(MAX_DEPTH)
     }
     pub fn tree_at_depth(&self, depth: usize) -> Result<Tree> {
-        if self.frame.window.starts_with("display:") {
+        if self.frame().window.starts_with("display:") {
             return Err("window_required".into());
         }
         observe_tree(&platform::Desktop::connect()?, depth, || self.window())
     }
 
-    fn control(&self) -> Control {
-        Control {
-            background: true,
-            frame: Some(self.frame.clone()),
-        }
-    }
     pub fn act(&self, action: &Action) -> Result<Receipt> {
         self.window()?;
-        self.control().act(Some(&self.frame.window), action)
+        self.control.act(Some(&self.frame().window), action)
     }
     pub fn act_many(&self, actions: &[Action]) -> Result<Vec<Receipt>> {
-        self.control().batch(Some(&self.frame.window), actions, || {
+        self.control.batch(Some(&self.frame().window), actions, || {
             self.window().map(|_| ())
         })
     }
+    pub fn pointer(&self) -> Option<(i32, i32)> {
+        self.control.pointer()
+    }
+
+    pub fn editor_window(&self) -> Option<String> {
+        self.control.editor_window()
+    }
+
     pub fn click(&self, x: i32, y: i32) -> Result<Receipt> {
         self.act(&Action::Click {
             x,
@@ -590,6 +593,7 @@ trait Backend: Sized {
         w: &Window,
         el: Option<&Self::Element>,
         action: &Action,
+        input: &mut InputState,
     ) -> Result<&'static str>;
 }
 
@@ -880,33 +884,101 @@ fn open_target(target: &str) -> Result<OpenTarget<'_>> {
     Ok(OpenTarget::App(name))
 }
 
-fn execute<B: Backend>(backend: &B, w: &Window, action: &Action) -> Result<Receipt> {
-    if action
-        .points()
-        .iter()
-        .any(|&(x, y)| !w.bounds.contains(x, y))
-    {
-        return Err("outside_window".into());
-    }
-    let element = action
-        .target()
-        .map(|id| lookup(backend, w, id))
-        .transpose()?;
-    let via = backend.perform(w, element.as_ref(), action)?;
-    Ok(Receipt {
-        window: Some(w.id.clone()),
-        via,
-    })
+#[derive(Debug, Default)]
+struct InputState {
+    window: Option<Window>,
+    pointer: Option<(i32, i32)>,
+    #[cfg(windows)]
+    editor: Option<platform::Editor>,
 }
 
-/// Explicit opt-in. Background operations never retry through global HID input.
-#[derive(Debug, Default)]
+impl InputState {
+    fn execute<B: Backend>(&mut self, backend: &B, w: &Window, action: &Action) -> Result<Receipt> {
+        if !self.window.as_ref().is_some_and(|old| old.same_target(w)) {
+            #[cfg(windows)]
+            if self.editor.is_some() && matches!(action, Action::Type { .. } | Action::Key { .. }) {
+                return Err("input_target_changed".into());
+            }
+            *self = Self {
+                window: Some(w.clone()),
+                ..Self::default()
+            };
+        }
+        let points = action.points();
+        if points.iter().any(|&(x, y)| !w.bounds.contains(x, y)) {
+            return Err("outside_window".into());
+        }
+        let element = action
+            .target()
+            .map(|id| lookup(backend, w, id))
+            .transpose()?;
+        #[cfg(windows)]
+        if !matches!(
+            action,
+            Action::Move { .. } | Action::Type { .. } | Action::Key { .. }
+        ) {
+            self.editor = None;
+        }
+        let via = backend.perform(w, element.as_ref(), action, self)?;
+        #[cfg(windows)]
+        if let Action::Key { key } = action
+            && matches!(key.as_str(), "tab" | "enter" | "escape")
+        {
+            self.editor = None;
+        }
+        if let Some(&position) = points.last() {
+            self.pointer = Some(position);
+        }
+        Ok(Receipt {
+            window: Some(w.id.clone()),
+            via,
+        })
+    }
+}
+
+/// Clones share one input sequence. Independent controllers never share targets.
+#[derive(Debug, Default, Clone)]
 pub struct Control {
     pub background: bool,
     pub frame: Option<Frame>,
+    input: Arc<Mutex<InputState>>,
 }
 
 impl Control {
+    pub fn new(background: bool, frame: Option<Frame>) -> Self {
+        Self {
+            background,
+            frame,
+            ..Self::default()
+        }
+    }
+
+    /// Last posted pointer position in desktop units, independent of the system cursor.
+    pub fn pointer(&self) -> Option<(i32, i32)> {
+        self.input.lock().ok()?.pointer
+    }
+
+    /// A remembered click, not proof of focus. Delivery revalidates the editor.
+    pub fn editor_window(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let state = self.input.lock().ok()?;
+            state.editor.as_ref()?;
+            Some(state.window.as_ref()?.id.clone())
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    fn run<T>(&self, f: impl FnOnce(&mut InputState) -> Result<T>) -> Result<T> {
+        let mut input = self.input.lock().map_err(|_| "input_unavailable")?;
+        let result = f(&mut input);
+        if result.is_err() {
+            *input = InputState::default();
+        }
+        result
+    }
+
     fn validate(&self, window: Option<&str>, action: &Action) -> Result<()> {
         action.validate(window)?;
         if self.background && matches!(action, Action::Open { .. }) {
@@ -941,11 +1013,18 @@ impl Control {
     }
 
     pub fn act(&self, window: Option<&str>, action: &Action) -> Result<Receipt> {
-        self.validate(window, action)?;
-        self.dispatch(window, action)
+        self.run(|input| {
+            self.validate(window, action)?;
+            self.dispatch(window, action, input)
+        })
     }
 
-    fn dispatch(&self, window: Option<&str>, action: &Action) -> Result<Receipt> {
+    fn dispatch(
+        &self,
+        window: Option<&str>,
+        action: &Action,
+        input: &mut InputState,
+    ) -> Result<Receipt> {
         match action {
             Action::Wait { ms } => {
                 std::thread::sleep(std::time::Duration::from_millis(*ms));
@@ -955,6 +1034,7 @@ impl Control {
                 })
             }
             Action::Open { target } => {
+                *input = InputState::default();
                 platform::open(open_target(target)?)?;
                 Ok(Receipt {
                     window: None,
@@ -976,7 +1056,7 @@ impl Control {
                 } else {
                     platform::Desktop::connect()?
                 };
-                execute(&backend, &w, action)
+                input.execute(&backend, &w, action)
             }
         }
     }
@@ -990,22 +1070,24 @@ impl Control {
         actions: &[Action],
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<Receipt>> {
-        if actions.is_empty() {
-            return Err("empty_actions".into());
-        }
-        for (i, a) in actions.iter().enumerate() {
-            self.validate(window, a)
-                .map_err(|e| format!("action[{i}]: {e}"))?;
-        }
-        actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                check()
-                    .and_then(|_| self.dispatch(window, a))
-                    .map_err(|e| format!("action[{i}]: {e}"))
-            })
-            .collect()
+        self.run(|input| {
+            if actions.is_empty() {
+                return Err("empty_actions".into());
+            }
+            for (i, a) in actions.iter().enumerate() {
+                self.validate(window, a)
+                    .map_err(|e| format!("action[{i}]: {e}"))?;
+            }
+            actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    check()
+                        .and_then(|_| self.dispatch(window, a, input))
+                        .map_err(|e| format!("action[{i}]: {e}"))
+                })
+                .collect()
+        })
     }
 }
 
@@ -1105,7 +1187,13 @@ mod platform {
         fn children(&self, _: &(), _: usize) -> Result<Vec<()>> {
             unsupported()
         }
-        fn perform(&self, _: &Window, _: Option<&()>, _: &Action) -> Result<&'static str> {
+        fn perform(
+            &self,
+            _: &Window,
+            _: Option<&()>,
+            _: &Action,
+            _: &mut InputState,
+        ) -> Result<&'static str> {
             unsupported()
         }
     }

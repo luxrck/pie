@@ -11,6 +11,7 @@ public class PieTestWin {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int d, int flags);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(long xy);
+    [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr h);
 }
 '@
 
@@ -192,10 +193,26 @@ public class PieInputFilter : IMessageFilter {
     if ($typed.via -ne 'post_message' -or $edit.Text -ne $text) { throw "Typing failed $typed" }
     $key = Send-Request @{action='key';key='backspace'}
     if ($key.via -ne 'post_message' -or $edit.Text -ne 'Pie测') { throw "Backspace failed $key" }
+    $lines = "甲`n`n乙`r`n丙`r丁`n"
+    $blocked = Send-Request @{action='type';text=$lines}
+    if ($blocked.error -ne 'multiline_unsupported' -or $edit.Text -ne 'Pie测') { throw "Single-line guard failed $blocked" }
     $edit.PasswordChar = '*'
     $blocked = Send-Request @{action='type';text='denied'}
     if ($blocked.error -ne 'protected_node' -or $edit.Text -ne 'Pie测') { throw "Password guard failed $blocked" }
     $edit.Dispose()
+
+    $multi = [System.Windows.Forms.TextBox]::new()
+    $multi.Multiline = $true
+    $multi.AcceptsReturn = $true
+    $red.Controls.Add($multi)
+    $multi.Show()
+    Pump-Messages
+    $null = Send-Request @{action='click';x=15;y=25}
+    $typed = Send-Request @{action='type';text=$lines}
+    if ($typed.via -ne 'post_message' -or $multi.Text -ne "甲`r`n`r`n乙`r`n丙`r`n丁`r`n") {
+        throw "Multiline Edit failed $typed $($multi.Text | ConvertTo-Json -Compress)"
+    }
+    $multi.Dispose()
 
     $rich = [System.Windows.Forms.RichTextBox]::new()
     $red.Controls.Add($rich)
@@ -205,6 +222,34 @@ public class PieInputFilter : IMessageFilter {
     $null = Send-Request @{action='click';x=15;y=25}
     $typed = Send-Request @{action='type';text=$text}
     if ($typed.via -ne 'post_message' -or $rich.Text -ne $text) { throw "RichEdit failed $typed" }
+    $rich.Clear()
+    $typed = Send-Request @{action='type';text=$lines}
+    if ($typed.via -ne 'post_message' -or $rich.Text -ne "甲`n`n乙`n丙`n丁`n") {
+        throw "Multiline RichEdit failed $typed $($rich.Text | ConvertTo-Json -Compress)"
+    }
+
+    # Two distinct fields rule out the single-editor fallback. Clear only the
+    # fixture thread's focus, then send a separate request through this attach.
+    $other = [System.Windows.Forms.TextBox]::new()
+    $other.Top = 130
+    $red.Controls.Add($other)
+    $other.Show()
+    $rich.Clear()
+    Pump-Messages
+    $null = Send-Request @{action='click';x=15;y=25}
+    [void][PieTestWin]::SetFocus([IntPtr]::Zero)
+    $null = Send-Request @{action='wait';ms=30}
+    $null = Send-Request @{op='tree';depth=4}
+    $typed = Send-Request @{action='type';text='pinned'}
+    if ($typed.via -ne 'post_message' -or $rich.Text -ne 'pinned' -or $other.Text) {
+        throw "Lost the clicked editor across requests $typed"
+    }
+    if (!$other.Focus()) { throw 'Cannot focus the second field' }
+    $blocked = Send-Request @{action='type';text='wrong'}
+    if ($blocked.error -ne 'focus_window_mismatch' -or $rich.Text -ne 'pinned' -or $other.Text) {
+        throw "Redirected text after focus moved $blocked"
+    }
+    $other.Dispose()
     $rich.Dispose()
 
     $list = [System.Windows.Forms.ListBox]::new()

@@ -25,6 +25,41 @@ fn window() -> Window {
 }
 
 #[test]
+fn input_state_is_local_to_a_controller_and_survives_waits() {
+    let backend = Fake::connect().unwrap();
+    let control = Control::new(true, None);
+    let second_call = control.clone();
+    let other = Control::new(true, None);
+    let mut w = window();
+    let post =
+        |w: &Window, action: Action| control.run(|input| input.execute(&backend, w, &action));
+    post(&w, Action::Move { x: 12, y: 30 }).unwrap();
+    second_call.act(None, &Action::Wait { ms: 0 }).unwrap();
+    assert_eq!(second_call.pointer(), Some((12, 30)));
+    assert_eq!(other.pointer(), None);
+    w.title.push('*');
+    post(
+        &w,
+        Action::Type {
+            text: "hello".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(control.pointer(), Some((12, 30)));
+    w.process_start = Some(7);
+    post(&w, Action::Key { key: "left".into() }).unwrap();
+    assert_eq!(control.pointer(), None);
+    post(
+        &w,
+        parse(r#"{"action":"drag","x1":12,"y1":30,"x2":22,"y2":40}"#),
+    )
+    .unwrap();
+    assert_eq!(control.pointer(), Some((22, 40)));
+    assert!(post(&w, Action::Move { x: 999, y: 30 }).is_err());
+    assert_eq!(control.pointer(), None);
+}
+
+#[test]
 fn mapped_target_ignores_title_only() {
     let original = window();
     let mut live = original.clone();
@@ -114,7 +149,13 @@ impl Backend for Fake {
             _ => Ok(vec![]),
         }
     }
-    fn perform(&self, _: &Window, el: Option<&usize>, a: &Action) -> Result<&'static str> {
+    fn perform(
+        &self,
+        _: &Window,
+        el: Option<&usize>,
+        a: &Action,
+        _: &mut InputState,
+    ) -> Result<&'static str> {
         if a.target().is_some() {
             assert_eq!(el, Some(&1));
         }
@@ -180,7 +221,12 @@ fn bounded_and_redacted() {
     let a = Action::Focus {
         node: protected.id.clone(),
     };
-    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "protected_node");
+    assert_eq!(
+        InputState::default()
+            .execute(&b, &window(), &a)
+            .unwrap_err(),
+        "protected_node"
+    );
     assert_eq!(b.calls.get(), 0);
 }
 #[test]
@@ -190,15 +236,28 @@ fn revalidate_across_independent_calls() {
         node: t.nodes[1].id.clone(),
     };
     let b = Fake::connect().unwrap();
-    execute(&b, &window(), &a).unwrap();
+    InputState::default().execute(&b, &window(), &a).unwrap();
     b.disabled.set(true);
-    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "disabled_node");
+    assert_eq!(
+        InputState::default()
+            .execute(&b, &window(), &a)
+            .unwrap_err(),
+        "disabled_node"
+    );
     b.label.set("Different");
-    assert_eq!(execute(&b, &window(), &a).unwrap_err(), "stale_node");
+    assert_eq!(
+        InputState::default()
+            .execute(&b, &window(), &a)
+            .unwrap_err(),
+        "stale_node"
+    );
     b.label.set("Accept");
     let mut other = window();
     other.id = "42:10".into();
-    assert_eq!(execute(&b, &other, &a).unwrap_err(), "stale_node");
+    assert_eq!(
+        InputState::default().execute(&b, &other, &a).unwrap_err(),
+        "stale_node"
+    );
     assert_eq!(b.calls.get(), 1);
 }
 fn parse(json: &str) -> Action {
@@ -243,7 +302,7 @@ fn path_and_bounds() {
     assert_eq!(drag.points().first(), Some(&(-100, 10)));
     assert_eq!(drag.points().last(), Some(&(99, 55)));
     assert!(drag.points().len() > 2);
-    execute(&b, &window(), &drag).unwrap();
+    InputState::default().execute(&b, &window(), &drag).unwrap();
     for a in [
         r#"{"action":"click","x":100,"y":30}"#,
         r#"{"action":"move","x":-101,"y":30}"#,
@@ -252,7 +311,11 @@ fn path_and_bounds() {
         r#"{"action":"scroll","x":0,"y":100,"dy":1}"#,
         r#"{"action":"press","node":"0.100000:bad"}"#,
     ] {
-        assert!(execute(&b, &window(), &parse(a)).is_err());
+        assert!(
+            InputState::default()
+                .execute(&b, &window(), &parse(a))
+                .is_err()
+        );
     }
     assert_eq!(b.calls.get(), 1);
 }
@@ -363,10 +426,7 @@ fn frame_maps_pixels_after_move_and_rejects_resize() {
 
 #[test]
 fn frame_batch_fails_before_dispatch() {
-    let control = Control {
-        background: false,
-        frame: Some("42:9/200x90/400x180".parse().unwrap()),
-    };
+    let control = Control::new(false, Some("42:9/200x90/400x180".parse().unwrap()));
     let w = Some("42:9");
     let first = Action::Move { x: 1, y: 2 };
     assert_eq!(
@@ -390,10 +450,7 @@ fn frame_batch_fails_before_dispatch() {
 
 #[test]
 fn background_never_launches_or_activates_an_app() {
-    let control = Control {
-        background: true,
-        frame: None,
-    };
+    let control = Control::new(true, None);
     let open = Action::Open {
         target: "PieCUFixture".into(),
     };

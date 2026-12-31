@@ -1,4 +1,4 @@
-//! Targeted Win32 messages only. Never activate, attach input queues or use SendInput.
+//! Targeted Win32 messages only. Never take foreground focus, attach input queues or use SendInput.
 use super::*;
 use windows::Win32::{
     Foundation::WPARAM,
@@ -152,12 +152,15 @@ fn pointer(hwnd: HWND, action: &Action) -> Result<Vec<Message>> {
 }
 
 fn gui_info(root: HWND) -> Result<GUITHREADINFO> {
+    thread_info(root, unsafe { GetWindowThreadProcessId(root, None) })
+}
+
+fn thread_info(root: HWND, thread: u32) -> Result<GUITHREADINFO> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     unsafe {
-        let thread = GetWindowThreadProcessId(root, None);
         if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
             return Err("focus_unavailable".into());
         }
@@ -169,11 +172,80 @@ fn gui_info(root: HWND) -> Result<GUITHREADINFO> {
 }
 
 pub(super) fn focus(root: HWND) -> Result<HWND> {
-    let hwnd = gui_info(root)?.hwndFocus;
-    if hwnd.0.is_null() {
+    thread_focus(root, &mut Vec::new())?.ok_or_else(|| "focus_unavailable".into())
+}
+
+// Tree traversal already knows the editor HWND. Avoid enumerating all the
+// descendants for every node, and preserve UIA evidence when neither queue
+// has Win32 focus.
+pub(super) fn editor_focused(hwnd: HWND) -> Result<Option<bool>> {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let info = gui_info(root)?;
+    if !info.hwndFocus.0.is_null() {
+        return Ok(Some(info.hwndFocus == hwnd));
+    }
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let focused = thread_info(root, tid)?.hwndFocus;
+    Ok((!focused.0.is_null()).then_some(focused == hwnd))
+}
+
+fn window_threads(root: HWND) -> Vec<u32> {
+    struct Threads {
+        pid: u32,
+        ids: Vec<u32>,
+    }
+    unsafe extern "system" fn collect(child: HWND, data: LPARAM) -> BOOL {
+        let threads = unsafe { &mut *(data.0 as *mut Threads) };
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        if pid == threads.pid
+            && !threads.ids.contains(&tid)
+            && unsafe { IsWindowVisible(child).as_bool() }
+        {
+            threads.ids.push(tid);
+        }
+        BOOL(1)
+    }
+    let mut threads = Threads {
+        pid: 0,
+        ids: Vec::new(),
+    };
+    unsafe {
+        let tid = GetWindowThreadProcessId(root, Some(&mut threads.pid));
+        threads.ids.push(tid);
+        let _ = EnumChildWindows(
+            Some(root),
+            Some(collect),
+            LPARAM((&raw mut threads) as isize),
+        );
+    }
+    threads.ids
+}
+
+// A top-level window and its child controls can run on different GUI threads.
+// Cache the thread list for one action only. Recheck focus for every message.
+fn thread_focus(root: HWND, threads: &mut Vec<u32>) -> Result<Option<HWND>> {
+    let info = gui_info(root)?;
+    if !info.hwndFocus.0.is_null() {
+        return Ok(Some(info.hwndFocus));
+    }
+    if !can_focus(root, &info) {
         return Err("focus_unavailable".into());
     }
-    Ok(hwnd)
+    if threads.is_empty() {
+        *threads = window_threads(root);
+    }
+    let mut target = None;
+    for &tid in threads.iter().skip(1) {
+        let hwnd = thread_info(root, tid)?.hwndFocus;
+        if !hwnd.0.is_null() {
+            if target.is_some_and(|previous| previous != hwnd) {
+                return Err("focus_window_mismatch".into());
+            }
+            target = Some(hwnd);
+        }
+    }
+    Ok(target)
 }
 
 // A native EDIT or RichEdit owns its input. A WebView or WPF host may
@@ -212,12 +284,55 @@ pub fn editor_focus_at(w: &Window, x: i32, y: i32) -> Result<Option<bool>> {
 }
 
 pub(super) fn native_edit(hwnd: HWND) -> bool {
-    let name = window_class(hwnd);
-    let class = name.strip_prefix("windowsforms10.").unwrap_or(&name);
+    edit_class(&window_class(hwnd))
+}
+
+fn edit_class(name: &str) -> bool {
+    let class = name.strip_prefix("windowsforms10.").unwrap_or(name);
     matches!(
         class.split('.').next(),
-        Some("edit" | "richedit" | "richedit20w" | "richedit20wpt" | "richedit50w")
+        Some(
+            "edit"
+                | "richedit"
+                | "richedit20w"
+                | "richedit20wpt"
+                | "richedit50w"
+                | "richeditd2d"
+                | "richeditd2dpt"
+        )
     )
+}
+
+// WM_CHAR and Unicode SendInput both deliver characters. Do not synthesize
+// VK_RETURN here: it can activate a default button or submit a message.
+pub(super) fn editor_input(hwnd: HWND, action: &Action) -> Result<std::borrow::Cow<'_, Action>> {
+    use std::borrow::Cow;
+    let Action::Type { text } = action else {
+        return Ok(Cow::Borrowed(action));
+    };
+    if !text.contains(['\r', '\n']) {
+        return Ok(Cow::Borrowed(action));
+    }
+    let class = window_class(hwnd);
+    let separator = if class == "_wwg" {
+        "\r"
+    } else if edit_class(&class) {
+        if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_MULTILINE == 0 {
+            return Err("multiline_unsupported".into());
+        }
+        // RichEdit ignores CR/LF character messages but accepts a Unicode
+        // paragraph separator. Classic EDIT expands CR to a CRLF pair.
+        if class.contains("richedit") {
+            "\u{2029}"
+        } else {
+            "\r"
+        }
+    } else {
+        return Ok(Cow::Borrowed(action));
+    };
+    Ok(Cow::Owned(Action::Type {
+        text: text.replace("\r\n", "\n").replace(['\r', '\n'], separator),
+    }))
 }
 
 pub(super) fn check_element(el: &IUIAutomationElement) -> Result<()> {
@@ -232,16 +347,101 @@ pub(super) fn check_element(el: &IUIAutomationElement) -> Result<()> {
     Ok(())
 }
 
+// Only remember directly addressable native editors. COM elements and text
+// never cross calls. The point must still hit this exact child before reuse.
+#[derive(Debug)]
+pub(in crate::native) struct Editor {
+    hwnd: usize,
+    thread: u32,
+    class: String,
+    point: (i32, i32),
+}
+
+impl Editor {
+    fn clicked(hwnd: HWND, point: (i32, i32)) -> Option<Self> {
+        let class = window_class(hwnd);
+        (edit_class(&class) || class == "_wwg").then(|| Self {
+            hwnd: hwnd.0 as usize,
+            thread: unsafe { GetWindowThreadProcessId(hwnd, None) },
+            class,
+            point,
+        })
+    }
+
+    fn verify(&self, root: HWND, pid: u32) -> Result<HWND> {
+        let hwnd = hit(root, pid, self.point)?;
+        if hwnd.0 as usize != self.hwnd
+            || window_class(hwnd) != self.class
+            || unsafe { GetWindowThreadProcessId(hwnd, None) } != self.thread
+        {
+            return Err("input_target_changed".into());
+        }
+        Ok(hwnd)
+    }
+}
+
 struct KeyboardTarget {
     hwnd: HWND,
     edit_style: bool,
-    // For virtual controls the HWND alone cannot detect an internal focus change.
+    // A native editor can remain addressable after deactivation clears Win32 focus.
+    require_thread_focus: bool,
+    // Virtual controls and UIA-only focus need an element-level recheck.
     focused: Option<IUIAutomationElement>,
 }
 
+// Count protected and virtual fields too. Discarding them before choosing
+// a target could redirect text intended for one field to its sibling.
+fn select_editor(
+    count: i32,
+    typing: bool,
+    clicked: Option<usize>,
+    mut candidate: impl FnMut(i32) -> Result<(bool, usize)>,
+) -> Result<(i32, bool)> {
+    let mut selected = None;
+    for i in 0..count {
+        let (has_focus, hwnd) = candidate(i)?;
+        if has_focus && clicked.is_some_and(|expected| expected != hwnd) {
+            return Err("focus_window_mismatch".into());
+        }
+        let intended = clicked.map_or(count == 1, |expected| expected == hwnd);
+        if has_focus || (typing && intended) {
+            if selected.is_some() {
+                return Err("focus_window_mismatch".into());
+            }
+            selected = Some((i, has_focus));
+        }
+    }
+    selected.ok_or_else(|| "focus_unavailable".into())
+}
+
 impl KeyboardTarget {
-    fn resolve(desktop: &Desktop, root: HWND, pid: u32) -> Result<Self> {
-        let hwnd = focus(root)?;
+    fn resolve(
+        desktop: &Desktop,
+        root: HWND,
+        pid: u32,
+        typing: bool,
+        threads: &mut Vec<u32>,
+        editor: Option<&Editor>,
+    ) -> Result<Self> {
+        let clicked = editor.map(|e| e.verify(root, pid)).transpose()?;
+        let mut focus = thread_focus(root, threads)?;
+        // A posted click may still be in the recipient's queue. Wait only for
+        // a conflicting old focus, never replay the click or any text.
+        if let Some(expected) = clicked {
+            for _ in 0..4 {
+                if focus.is_none_or(|hwnd| hwnd == expected) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                focus = thread_focus(root, threads)?;
+            }
+        }
+        let Some(hwnd) = focus else {
+            return Self::editor(desktop, root, pid, typing, clicked);
+        };
+        if clicked.is_some_and(|expected| expected != hwnd) {
+            return Err("focus_window_mismatch".into());
+        }
         verify(root, hwnd, pid)?;
         let ui = &desktop.ui()?.automation;
         unsafe {
@@ -256,6 +456,12 @@ impl KeyboardTarget {
             let edit_style = native_edit(hwnd);
             let direct = host.CurrentNativeWindowHandle().ok() == Some(hwnd)
                 && host.CurrentProcessId().ok() == Some(pid as i32);
+            if clicked.is_some() && (!direct || !(edit_style || word_document(hwnd, kind))) {
+                return Err("input_target_changed".into());
+            }
+            if typing && edit_style && GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY != 0 {
+                return Err("readonly_node".into());
+            }
             // Standard child controls keep thread-local focus even when their
             // application is inactive and UIA reports no global keyboard focus.
             if direct
@@ -276,6 +482,9 @@ impl KeyboardTarget {
                 return Ok(Self {
                     hwnd,
                     edit_style: edit_style || kind == UIA_EditControlTypeId,
+                    // Deactivation may clear focus during the UIA lookup.
+                    // Only a revalidated direct text target survives that.
+                    require_thread_focus: !typing || clicked.is_none(),
                     focused: None,
                 });
             }
@@ -297,14 +506,87 @@ impl KeyboardTarget {
             Ok(Self {
                 hwnd,
                 edit_style,
+                require_thread_focus: true,
                 focused: Some(el),
             })
         }
     }
 
-    fn check(&self, root: HWND) -> Result<()> {
-        if focus(root)? != self.hwnd {
-            return Err("focus_window_mismatch".into());
+    fn editor(
+        desktop: &Desktop,
+        root: HWND,
+        pid: u32,
+        typing: bool,
+        clicked: Option<HWND>,
+    ) -> Result<Self> {
+        let ui = &desktop.ui()?.automation;
+        unsafe {
+            let window = ui.ElementFromHandle(root).map_err(uia_error)?;
+            check_element(&window)?;
+            let kind = |id: UIA_CONTROLTYPE_ID| {
+                ui.CreatePropertyCondition(UIA_ControlTypePropertyId, &id.0.into())
+                    .map_err(uia_error)
+            };
+            let condition = ui
+                .CreateOrCondition(
+                    &kind(UIA_EditControlTypeId)?,
+                    &kind(UIA_DocumentControlTypeId)?,
+                )
+                .map_err(uia_error)?;
+            let cache = ui.CreateCacheRequest().map_err(uia_error)?;
+            cache
+                .AddProperty(UIA_HasKeyboardFocusPropertyId)
+                .map_err(uia_error)?;
+            cache
+                .AddProperty(UIA_NativeWindowHandlePropertyId)
+                .map_err(uia_error)?;
+            let editors = window
+                .FindAllBuildCache(TreeScope_Descendants, &condition, &cache)
+                .map_err(uia_error)?;
+            let count = editors.Length().map_err(uia_error)?;
+            let (index, focused) =
+                select_editor(count, typing, clicked.map(|h| h.0 as usize), |i| {
+                    let el = editors.GetElement(i).map_err(uia_error)?;
+                    Ok((
+                        el.CachedHasKeyboardFocus().map_err(uia_error)?.as_bool(),
+                        el.CachedNativeWindowHandle().map_err(uia_error)?.0 as usize,
+                    ))
+                })?;
+            let el = editors.GetElement(index).map_err(uia_error)?;
+            check_element(&el)?;
+            let hwnd = el.CurrentNativeWindowHandle().map_err(uia_error)?;
+            verify(root, hwnd, pid)?;
+            if el.CurrentProcessId().ok() != Some(pid as i32)
+                || !el.CurrentIsKeyboardFocusable().is_ok_and(|v| v.as_bool())
+                || !IsWindowUnicode(hwnd).as_bool()
+                || clicked.is_some_and(|expected| expected != hwnd)
+            {
+                return Err("focus_unavailable".into());
+            }
+            let edit_style = native_edit(hwnd);
+            if edit_style {
+                if GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY != 0 {
+                    return Err("focus_unavailable".into());
+                }
+            } else if clicked.is_none()
+                || !word_document(hwnd, el.CurrentControlType().map_err(uia_error)?)
+            {
+                return Err("focus_unavailable".into());
+            }
+            Ok(Self {
+                hwnd,
+                edit_style,
+                require_thread_focus: false,
+                focused: (focused && (!typing || clicked.is_none())).then_some(el),
+            })
+        }
+    }
+
+    fn check(&self, root: HWND, threads: &mut Vec<u32>) -> Result<()> {
+        match thread_focus(root, threads)? {
+            Some(hwnd) if hwnd == self.hwnd => (),
+            None if !self.require_thread_focus => (),
+            _ => return Err("focus_window_mismatch".into()),
         }
         if self.edit_style && unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) } & ES_PASSWORD != 0 {
             return Err("protected_node".into());
@@ -552,12 +834,32 @@ pub(super) fn perform(
     w: &Window,
     root: HWND,
     action: &Action,
+    input: &mut InputState,
 ) -> Result<&'static str> {
-    let keyboard = matches!(action, Action::Type { .. } | Action::Key { .. })
-        .then(|| KeyboardTarget::resolve(desktop, root, w.pid))
+    let mut threads = Vec::new();
+    let typing = matches!(action, Action::Type { .. });
+    let ghost = w.app.eq_ignore_ascii_case("blender") && window_class(root) == "ghost_windowclass";
+    if ghost && (typing || matches!(action, Action::Key { .. })) {
+        return Err(
+            "background_keyboard_unsupported: Blender requires --foreground for keyboard input"
+                .into(),
+        );
+    }
+    let keyboard = (typing || matches!(action, Action::Key { .. }))
+        .then(|| {
+            KeyboardTarget::resolve(
+                desktop,
+                root,
+                w.pid,
+                typing,
+                &mut threads,
+                input.editor.as_ref(),
+            )
+        })
         .transpose()?;
     let (target, messages) = if let Some(k) = &keyboard {
-        (k.hwnd, keyboard_messages(action)?)
+        let input = editor_input(k.hwnd, action)?;
+        (k.hwnd, keyboard_messages(&input)?)
     } else {
         let path = action.points();
         check_path(&windows()?, w, &path)?;
@@ -571,12 +873,63 @@ pub(super) fn perform(
         None
     };
     handle(w)?;
+    // An inactive Blender GHOST canvas processes hover but drops button events.
+    // Bracket the batch with window-local notifications, not SetForegroundWindow.
+    // Always balance them on failure unless the user has actually activated it.
+    let notify = ghost
+        && target == root
+        && matches!(
+            action,
+            Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. }
+        )
+        && unsafe { GetForegroundWindow() } != root;
+    let activate = |state: u32| {
+        verify(root, root, w.pid)?;
+        unsafe { PostMessageW(Some(root), WM_ACTIVATE, WPARAM(state as usize), LPARAM(0)) }
+            .map_err(|e| format!("post_activation_failed: {e}"))
+    };
+    if notify {
+        activate(WA_ACTIVE)?;
+    }
+    let sent = post_messages(
+        root,
+        target,
+        w.pid,
+        messages,
+        keyboard.as_ref(),
+        &mut threads,
+    );
+    if notify && unsafe { GetForegroundWindow() } != root {
+        sent.and(activate(WA_INACTIVE))?;
+    } else {
+        sent?;
+    }
+    if let Some(point) = navigation_click(action)
+        && finish_navigation_click(desktop, w, root, target, point)
+    {
+        return Ok("post_message_navigation");
+    }
+    if let (Some(old), Action::Click { x, y, .. }) = (previous, action) {
+        finish_editor_click(desktop, w, root, target, old, (*x, *y));
+        input.editor = Editor::clicked(target, (*x, *y));
+    }
+    Ok("post_message")
+}
+
+fn post_messages(
+    root: HWND,
+    target: HWND,
+    pid: u32,
+    messages: Vec<Message>,
+    keyboard: Option<&KeyboardTarget>,
+    threads: &mut Vec<u32>,
+) -> Result<()> {
     let mut held = Vec::new();
     for (i, (msg, wp, lp)) in messages.into_iter().enumerate() {
-        let post = || {
-            verify(root, target, w.pid)?;
-            if let Some(k) = &keyboard {
-                k.check(root)?;
+        let mut post = || {
+            verify(root, target, pid)?;
+            if let Some(k) = keyboard {
+                k.check(root, threads)?;
             }
             unsafe { PostMessageW(Some(target), msg, WPARAM(wp), LPARAM(lp)) }
                 .map_err(|e| format!("post_message_failed[{i}]: {e}"))
@@ -584,7 +937,7 @@ pub(super) fn perform(
         if let Err(e) = post() {
             // Release only keys actually posted, and only to the original child.
             for key in held.into_iter().rev() {
-                if verify(root, target, w.pid).is_err() {
+                if verify(root, target, pid).is_err() {
                     break;
                 }
                 let (m, w, l) = key_pair(key)[1];
@@ -598,20 +951,61 @@ pub(super) fn perform(
             held.pop();
         }
     }
-    if let Some(point) = navigation_click(action)
-        && finish_navigation_click(desktop, w, root, target, point)
-    {
-        return Ok("post_message_navigation");
-    }
-    if let (Some(old), Action::Click { x, y, .. }) = (previous, action) {
-        finish_editor_click(desktop, w, root, target, old, (*x, *y));
-    }
-    Ok("post_message")
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_editor_classes_include_direct2d_but_not_virtual_hosts() {
+        for class in [
+            "edit",
+            "windowsforms10.richedit50w.app.0",
+            "richeditd2d",
+            "richeditd2dpt",
+        ] {
+            assert!(edit_class(class), "{class}");
+        }
+        for class in ["richedit_host", "chrome_renderwidgethosthwnd", "webview"] {
+            assert!(!edit_class(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn only_text_can_use_an_unfocused_single_editor() {
+        assert_eq!(
+            select_editor(1, true, None, |_| Ok((false, 1))),
+            Ok((0, false))
+        );
+        assert!(select_editor(1, false, None, |_| Ok((false, 1))).is_err());
+        for typing in [false, true] {
+            assert!(select_editor(0, typing, None, |_| unreachable!()).is_err());
+            assert!(select_editor(2, typing, None, |_| Ok((false, 1))).is_err());
+            assert_eq!(
+                select_editor(2, typing, None, |i| Ok((i == 1, 1))),
+                Ok((1, true))
+            );
+            assert_eq!(
+                select_editor(2, typing, None, |_| Ok((true, 1))).unwrap_err(),
+                "focus_window_mismatch"
+            );
+            assert!(select_editor(1, typing, None, |_| Err("stale".into())).is_err());
+        }
+    }
+
+    #[test]
+    fn clicked_editor_disambiguates_text_but_cannot_override_focus() {
+        let fields = |i: i32| Ok((false, i as usize + 10));
+        assert_eq!(select_editor(2, true, Some(11), fields), Ok((1, false)));
+        assert!(select_editor(2, false, Some(11), fields).is_err());
+        assert!(select_editor(1, true, Some(11), fields).is_err());
+        assert_eq!(
+            select_editor(2, true, Some(11), |i| Ok((i == 0, i as usize + 10))).unwrap_err(),
+            "focus_window_mismatch"
+        );
+    }
 
     #[test]
     fn explorer_navigation_requires_a_plain_click_on_the_selected_row() {
@@ -805,10 +1199,7 @@ mod tests {
 
     #[test]
     fn alt_and_win_are_foreground_only_for_mouse_actions() {
-        let background = Control {
-            background: true,
-            frame: None,
-        };
+        let background = Control::new(true, None);
         for modifier in [Modifier::Alt, Modifier::Win] {
             let modifiers = vec![Modifier::Ctrl, modifier];
             for action in [
@@ -838,10 +1229,7 @@ mod tests {
 
     #[test]
     fn validate_entire_batch_before_first_dispatch() {
-        let control = Control {
-            background: true,
-            frame: None,
-        };
+        let control = Control::new(true, None);
         for (last, reason) in [
             (
                 Action::Key {

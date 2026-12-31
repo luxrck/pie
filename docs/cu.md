@@ -89,8 +89,12 @@ pie cu tree --window "$W"
 - 扫描中个别 macOS 子节点失效时，跳过无法读取的分支并标记 `truncated`。根节点读取失败、权限错误和执行前的节点校验失败仍会返回错误。
 - Windows 后台 `press` 使用 UI Automation 的 Invoke、Toggle 或 Select。后台 `focus` 和 `open` 会被拒绝。需要指定控件时优先使用 `press`。
 - Windows 的 `move`、`click`、`drag`、`scroll` 通过 [PostMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-postmessagew) 定向投递到目标客户区或同进程的子窗口。拖动始终发给起点所在控件。标题栏等非客户区不支持。
+- Blender 的 GHOST 画布在失去焦点时可能忽略鼠标按键。Windows 后台模式会为该画布的点击、拖动和滚动投递配对的 `WM_ACTIVATE` 通知，不调用 `SetForegroundWindow`。后台按键和文字输入返回 `background_keyboard_unsupported`，需要键盘时使用前台模式。
 - Windows 后台点击和拖动仅支持 Ctrl、Shift。包含 Alt 或 Win 的动作在预检时返回 `background_modifier_unsupported`，整批动作均不会执行。
-- Windows 的 `type` 和单键 `key` 需要目标线程已有焦点。支持原生编辑框、RichEdit、列表、树和按钮等 Unicode 控件。多个控件共用一个窗口句柄时，在该窗口的 UI Automation 子树内查找并复核焦点。密码框、无法确认的焦点和键盘组合键会被拒绝。消息仅进入目标队列，CU 不移动系统指针、不切换前台窗口，也不会回退到 SendInput。实测 WinForms 按钮和编辑框可能自行激活窗口。
+- Windows 后台 `type` 和单键 `key` 优先查找目标窗口的 Win32 焦点。主线程没有焦点时，继续检查同进程可见子窗口的线程。多个控件共用一个窗口句柄时，在该窗口的 UI Automation 子树内复核焦点。
+- Windows 后台普通左键单击原生编辑器后，控制器会记住点击位置和目标。下一次输入前重新命中测试，检查窗口身份、位置、子窗口句柄、线程和控件类型。若焦点已移到另一个字段，本次输入失败。此时应重新观察并点击目标，避免直接重试输入。
+- Win32 焦点为空时，优先使用 UI Automation 标记为聚焦的原生编辑器。两者都没有焦点时，只有 `type` 可以使用刚刚点过且能重新验证的原生编辑器（包括 Word 文档）。未点击时，要求窗口只有一个 Edit 或 Document 候选，且它是可见、可用、可编辑的同进程 Unicode Edit 或 RichEdit（含 Direct2D）。`key` 仍要求明确焦点。密码框和目标不明确的输入会被拒绝。
+- 消息仅进入目标队列，CU 不移动系统指针、不切换前台窗口，也不会回退到 SendInput。实测 WinForms 按钮和编辑框可能自行激活窗口。
 - 应用可能忽略后台事件、调整层级或主动切到前台，快捷键也可能依赖应用菜单。回执只说明调用路径。执行后用 `tree` 或 `screenshot` 验证效果，不要盲目重试。
 - macOS 后台坐标事件使用 CoreGraphics 未公开文档化的窗口路由字段 51 和 `CGEventSetWindowLocation`。系统版本变化可能影响兼容性。符号不可用或窗口号未写入时返回 `background_pointer_unsupported`。此时仍可尝试 `press` 等语义操作。
 
@@ -101,11 +105,28 @@ use pie_cu::{Action, Control, Result, screenshot};
 
 fn hover(window: &str) -> Result<()> {
     let shot = screenshot(window, Some(900))?;
-    let control = Control { background: true, frame: Some(shot.frame) };
+    let control = Control::new(true, Some(shot.frame));
     control.act(Some(window), &Action::Move { x: shot.width / 2, y: shot.height / 2 })?;
     Ok(())
 }
 ```
+
+## 输入状态的作用范围
+
+Rust 和 Python 的每个 `Control` 独立维护输入状态。Rust 的 `Control::clone()` 共享同一份状态。每个 `Session` 持有自己的控制器，连续调用 `act`、`act_many` 和读取截图共用一个会话。每批动作串行投递。单独执行两次 `pie cu act` 或调用两次模块级 `cu.act()` 不共享状态。CLI 可以在一次 `act` 中传入动作数组，或使用 `attach` 跨请求保留状态。
+
+Python 无需启动截图流就能连续投递。下例假定 `window` 是目标窗口 ID，`x, y` 是已经核实的编辑区桌面坐标。
+
+```python
+from pie import cu
+
+control = cu.Control()
+control.act(window, {"action": "move", "x": x, "y": y})
+control.act(window, {"action": "click", "x": x, "y": y})
+control.act(window, {"action": "type", "text": "abcdefg"})
+```
+
+`pointer` 记录最近一次成功投递的指针位置，始终使用桌面坐标。`editor_window` 只表示控制器记住了该窗口中的原生编辑器，实际输入时仍会复核。等待和读取画面保留目标，换窗口、点击其他区域、拖动、滚动或按 Tab、Enter、Escape 后需重新确认输入位置。Windows 以外的平台沿用原有焦点规则。每个动作自行释放按键和鼠标按钮。
 
 ## 持续观察一个窗口（Windows、macOS 14+）
 
@@ -184,9 +205,19 @@ printf '%s' '{"action":"type","text":"你好，Pie"}' | pie cu act --window "$W"
 
 不传 `--frame` 时鼠标使用桌面全局坐标，macOS 为点，Windows 为物理像素，副屏坐标可为负。前台模式下，修饰键数组 `modifiers` 和快捷键均支持 ctrl、shift、alt，另有 macOS 的 cmd 和 Windows 的 win。修饰键只作用于当前动作。macOS 快捷键按当前键盘布局映射字母和数字。Rust 宿主在工作线程投递字符键前，需要在主线程调用 `pie_cu::refresh_keyboard_layout()`，切换布局后重新调用。内置工具会自动刷新。
 
+### 多行文本
+
+在 Dive 中用 `await cu.type("第一行\n\n第三行")` 输入带空行的文本。使用 `pie cu attach` 时，一次请求仍占一行，用 JSON 转义表示换行。
+
+```json
+{"action":"type","text":"第一行\n\n第三行"}
+```
+
+Windows 的多行 Edit、RichEdit 和 Word 文档（含 Outlook 正文）将 LF、CRLF 和 CR 各视为一次换行。原生单行 Edit 和 RichEdit 收到多行文本会在写入前返回 `multiline_unsupported`。其他控件如何处理换行取决于应用。输入文本不会模拟按下 Enter，避免触发提交。
+
 ### 组合动作
 
-没有控件 ID 时，可以点击已知位置、等待焦点切换、再输入。点击位置必须能获得焦点。若焦点不确定，建议拆开执行并回读 `tree`。避免将敏感文本放入命令行参数。
+没有控件 ID 时，可以点击已知位置再输入。需要跨请求保留编辑器时使用同一个 `attach` 会话。若焦点不确定，建议先回读 `tree`。避免将敏感文本放入命令行参数。
 
 ```sh
 pie cu act --window "$W" <<'JSON'

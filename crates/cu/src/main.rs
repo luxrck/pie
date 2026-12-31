@@ -217,7 +217,7 @@ fn run() -> Result<Value> {
             background,
             frame,
         } => {
-            let control = Control { background, frame };
+            let control = Control::new(background, frame);
             let a: Value = match action {
                 Some(s) => serde_json::from_str(&s),
                 None => serde_json::from_reader(std::io::stdin().lock()),

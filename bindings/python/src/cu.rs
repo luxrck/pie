@@ -99,27 +99,65 @@ fn _cu_same_target(
         .map_err(PyValueError::new_err)
 }
 
-#[pyfunction]
-fn _cu_act(
-    py: Python<'_>,
-    window: Option<&str>,
-    batch: &Bound<'_, PyAny>,
-    background: bool,
-    frame: Option<&str>,
-) -> PyResult<Py<PyAny>> {
-    let batch = actions(batch)?;
-    let control = cu::Control {
-        background,
-        frame: frame
+#[pyclass(name = "_CuControl", module = "pie._pie_rs")]
+struct Controller {
+    inner: cu::Control,
+}
+
+#[pymethods]
+impl Controller {
+    #[new]
+    fn new(background: bool) -> Self {
+        Self {
+            inner: cu::Control::new(background, None),
+        }
+    }
+
+    #[getter]
+    fn pointer(&self, py: Python<'_>) -> Option<(i32, i32)> {
+        py.detach(|| self.inner.pointer())
+    }
+
+    #[getter]
+    fn editor_window(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.inner.editor_window())
+    }
+
+    fn act(
+        &self,
+        py: Python<'_>,
+        window: Option<&str>,
+        batch: &Bound<'_, PyAny>,
+        frame: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = actions(batch)?;
+        let mut control = self.inner.clone();
+        control.frame = frame
             .map(str::parse)
             .transpose()
-            .map_err(PyValueError::new_err)?,
-    };
-    to_py(
-        py,
-        &py.detach(|| control.act_many(window, &batch))
-            .map_err(PyRuntimeError::new_err)?,
-    )
+            .map_err(PyValueError::new_err)?;
+        to_py(
+            py,
+            &py.detach(|| control.act_many(window, &batch))
+                .map_err(PyRuntimeError::new_err)?,
+        )
+    }
+
+    fn desktop_act(
+        &self,
+        py: Python<'_>,
+        window: &Bound<'_, PyAny>,
+        action: &Bound<'_, PyAny>,
+        private: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let window = decode(window)?;
+        let action = decode(action)?;
+        to_py(
+            py,
+            &py.detach(|| self.inner.desktop_act(&window, &action, private))
+                .map_err(PyRuntimeError::new_err)?,
+        )
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -250,22 +288,6 @@ fn _cu_foreground_act(
 }
 
 #[pyfunction]
-fn _cu_desktop_act(
-    py: Python<'_>,
-    window: &Bound<'_, PyAny>,
-    action: &Bound<'_, PyAny>,
-    private: bool,
-) -> PyResult<Py<PyAny>> {
-    let window = decode(window)?;
-    let action = decode(action)?;
-    to_py(
-        py,
-        &py.detach(|| cu::desktop_act(&window, &action, private))
-            .map_err(PyRuntimeError::new_err)?,
-    )
-}
-
-#[pyfunction]
 fn _cu_compose<'py>(
     py: Python<'py>,
     bounds: &Bound<'py, PyAny>,
@@ -379,6 +401,16 @@ impl Stream {
         image(py, shot, Some(seq))
     }
 
+    #[getter]
+    fn pointer(&self, py: Python<'_>) -> PyResult<Option<(i32, i32)>> {
+        self.call(py, |s| Ok(s.pointer()))
+    }
+
+    #[getter]
+    fn editor_window(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.call(py, |s| Ok(s.editor_window()))
+    }
+
     fn act(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let batch = actions(batch)?;
         to_py(py, &self.call(py, move |s| s.act_many(&batch))?)
@@ -391,7 +423,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_windows, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_tree, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_screenshot, m)?)?;
-    m.add_function(wrap_pyfunction!(_cu_act, m)?)?;
+    m.add_class::<Controller>()?;
     m.add_function(wrap_pyfunction!(_cu_mask_png, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_same_target, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_map, m)?)?;
@@ -399,7 +431,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_activate_window, m)?)?;
     #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_foreground_act, m)?)?;
-    m.add_function(wrap_pyfunction!(_cu_desktop_act, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
     #[cfg(windows)]

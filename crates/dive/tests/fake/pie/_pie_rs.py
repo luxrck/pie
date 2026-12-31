@@ -125,14 +125,14 @@ def _fixture_tree(window, depth):
         nodes = [dict(role="UIAWindow", id="root", depth=0, name=label),
                  dict(role="UIADocument", id="body", name="body", bounds=bounds),
                  dict(role="UIAStaticText", id="status", name=label)]
-    if fault in ("word_body", "word_missed"):
+    if fault in ("word_body", "word_missed", "editor_deactivated"):
         body = dict(x=60, y=160, width=600, height=300)
         focused = bool(clicked) and fault == "word_body"
         nodes = [dict(role="UIAWindow", id="root", depth=0, name=label),
                  dict(role="UIATextArea", id="body", subrole="WordDocument",
                       name="message body", focused=focused, bounds=body),
                  dict(role="UIATextField", id="alias", parent="body", bounds=body),
-                 dict(role="UIATextField", id="subject", name="subject", focused=not focused,
+                 dict(role="UIATextField", id="subject", name="subject", focused=not focused and fault != "editor_deactivated",
                       bounds=dict(x=60, y=100, width=600, height=30)),
                  dict(role="UIAStaticText", id="status", name=label)]
     if fault in ("compose", "other_editor", "missed_click", "uia_document"):
@@ -205,10 +205,14 @@ def _cu_screenshot(window, width):
         label = "fresh"
     if fault == "idle_change" and (home / "changed").exists():
         label = "changed pixels"
+    if fault == "wide":
+        return dict(width=1280, height=1004, window=state["window"], frame="frame", png=label.encode())
     return dict(width=800, height=600, window=state["window"], frame="frame", png=label.encode())
 
 
 def _cu_input_focus(window):
+    if fault == "editor_deactivated":
+        raise RuntimeError("focus_unavailable")
     if fault == "fast_focus_password":
         raise RuntimeError("protected_node")
     if fault == "fast_focus_changed":
@@ -226,7 +230,23 @@ def _cu_same_target(action, before, after):
     raise AssertionError("pointer delivery must not compare pixels")
 
 
+class _CuControl:
+    editor_window = None
+    pointer = None
+
+    def __init__(self, background):
+        self.background = background
+
+    def act(self, window, batch, frame):
+        return _cu_act(window, batch, self.background, frame)
+
+    def desktop_act(self, window, action, private):
+        return _cu_desktop_act(window, action, private)
+
+
 class _CuSession:
+    editor_window = None
+    pointer = None
     def __init__(self, window, width):
         assert window == "17:42" and width == 800
         if launched and not (home / "resized").exists():
@@ -276,6 +296,8 @@ class _CuSession:
         return dict(shot, seq=seq)
 
     def act(self, batch):
+        if fault == "editor_deactivated" and batch[0]["action"] == "click":
+            self.editor_window = self.id
         return _cu_act(self.id, batch, True, "frame")
 
 

@@ -4,6 +4,7 @@ mod apps;
 pub use apps::{application, launch_app, open};
 mod background;
 pub(super) mod cursor;
+pub(super) use background::Editor;
 pub use background::editor_focus_at;
 mod capture;
 pub(super) use background::validate_background;
@@ -177,7 +178,7 @@ pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
         return Err("window_action_required".into());
     }
     action.validate(Some(&w.id))?;
-    execute(&Desktop::connect()?, w, action)
+    InputState::default().execute(&Desktop::connect()?, w, action)
 }
 
 pub fn status() -> Status {
@@ -749,11 +750,13 @@ impl Backend for Desktop {
             let hwnd = el.CachedNativeWindowHandle().unwrap_or_default();
             let word = !hwnd.0.is_null() && background::word_document(hwnd, kind);
             if word
-                || (kind == UIA_EditControlTypeId
+                || ([UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&kind)
                     && !hwnd.0.is_null()
                     && background::native_edit(hwnd))
             {
-                focused = Some(background::focus(GetAncestor(hwnd, GA_ROOT)).ok() == Some(hwnd));
+                focused = background::editor_focused(hwnd)
+                    .unwrap_or(Some(false))
+                    .or(focused);
             }
             let mut node = Node {
                 role: if word { "UIATextArea" } else { role(kind) }.into(),
@@ -817,6 +820,7 @@ impl Backend for Desktop {
         w: &Window,
         el: Option<&Self::Element>,
         action: &Action,
+        input: &mut InputState,
     ) -> Result<&'static str> {
         let hwnd = handle(w)?;
         unsafe {
@@ -865,7 +869,7 @@ impl Backend for Desktop {
                 });
             }
             if self.background {
-                return background::perform(self, w, hwnd, action);
+                return background::perform(self, w, hwnd, action, input);
             }
             for (x, y) in action.points() {
                 if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
@@ -888,6 +892,11 @@ impl Backend for Desktop {
             }
             let mut restore = None;
             let mut lengths = Vec::new();
+            let initial_focus = if matches!(action, Action::Type { .. }) {
+                Some(background::focus(hwnd)?)
+            } else {
+                None
+            };
             let events = if let Action::Type { text } = action
                 && background::window_class(hwnd) == "ghost_windowclass"
             {
@@ -936,10 +945,11 @@ impl Backend for Desktop {
                 }
                 keys
             } else {
-                if let Action::Type { text } = action {
+                let input = background::editor_input(initial_focus.unwrap_or(hwnd), action)?;
+                if let Action::Type { text } = input.as_ref() {
                     lengths.extend(text.chars().map(|c| c.len_utf16() * 2));
                 }
-                inputs(action)?
+                inputs(&input)?
             };
             let mut lengths = lengths.into_iter();
             for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
@@ -953,12 +963,6 @@ impl Backend for Desktop {
             // Keep each Unicode scalar (including surrogate pairs) together.
             // Do not split a click, drag or chord across SendInput calls.
             let mut pending = events.as_slice();
-            let typing = matches!(action, Action::Type { .. });
-            let initial_focus = if typing {
-                Some(background::focus(hwnd)?)
-            } else {
-                None
-            };
             while !pending.is_empty() {
                 check_buttons()?;
                 if GetForegroundWindow() != hwnd || id(hwnd).1 != w.id {

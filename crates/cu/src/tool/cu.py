@@ -193,11 +193,16 @@ def _verify_pointer(action, old):
             raise ValueError("坐标不在截图范围内")
 
 
-def _check_input(current, previous, last, action):
+def _check_input(current, previous, last, action, control=None):
     if current.protected:
         raise ValueError("焦点位于受保护控件，已跳过输入")
     if previous.window and current.window and not _same_window(previous.window, current.window):
         raise ValueError("目标窗口已变化，已停止后续输入")
+    # The native controller pins a direct editor, re-hit-tests the click and
+    # rejects a conflicting focus. Virtual fields still need the tree checks.
+    if (control and action["action"] == "type" and current.window and not current.sheet
+            and control.editor_window == current.window["id"]):
+        return
     # Finder resizes the standalone rename editor as its value grows.
     # Native routing independently verifies its identity and owning window.
     if last and last["action"] == "type" and previous.editor and current.editor and current.focus:
@@ -291,6 +296,7 @@ class _Computer(_Controls):
     """Persistent desktop tool. Observe again after a UI change."""
 
     def __init__(self):
+        self._control = _native.Control()
         self._observations = {}
         self._inputs = {}
         self._moved = None
@@ -308,6 +314,7 @@ class _Computer(_Controls):
 
     async def open(self, name):
         """Select the unique window of an app or launch it by name."""
+        self._control = _native.Control()
         self._moved = None
 
         def find(info):
@@ -366,8 +373,8 @@ class _Computer(_Controls):
             current = _pointer_frame(action, obs)
         else:
             current = self._capture(w, False, query, limit)
-            _check_input(current, previous, last, action)
-        result = _native.act(w.id, action, frame=frame)
+            _check_input(current, previous, last, action, self._control)
+        result = self._control.act(w.id, action, frame=frame)
         if action["action"] == "move":
             self._moved = (w, action["x"], action["y"], current, query, limit)
         # Never retain the previously typed text for follow-up focus checks.

@@ -148,9 +148,9 @@ await cu.key("ctrl+a")
         self.assertEqual(self.actions, "move\n", p.stderr)
         self.assertEqual(len(self.requests), 3)
         for i, request in enumerate(self.requests):
-            text = request["messages"][-1]["content"][0]["text"]
+            text = request["messages"][-1]["content"][1]["text"]
             self.assertEqual("only move" in text, i > 0)
-            image = request["messages"][-1]["content"][1]["image_url"]["url"]
+            image = request["messages"][-1]["content"][0]["image_url"]["url"]
             self.assertEqual(base64.b64decode(image.split(",")[1]) == b"changed pixels", i > 0)
         self.assertTrue(any(b"only move" in v for k, v in self.saved.items() if k.endswith("session.jsonl")))
 
@@ -163,7 +163,7 @@ await cu.key("ctrl+a")
         for r, expected in zip(self.requests, ("before", "after")):
             self.assertEqual([t["function"]["name"] for t in r["tools"]], ["cu"])
             self.assertEqual([m["role"] for m in r["messages"]], ["system", "user"])
-            text, image = r["messages"][1]["content"]
+            image, text = r["messages"][1]["content"]
             self.assertIn("[0] Button " + expected, text["text"])
             self.assertIn("TestApp task", text["text"])
             self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), expected.encode())
@@ -282,7 +282,7 @@ await cu.key("ctrl+a")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "20:22 move\n20:22 click\n20:22 type\n10:11 key\n", p.stderr)
         for req, app in zip(self.requests, ["Browser", "Editor", "Browser", "Browser"], strict=True):
-            text, image = req["messages"][1]["content"]
+            image, text = req["messages"][1]["content"]
             self.assertIn('"scope":"screen"', text["text"])
             self.assertIn('"app":"' + app + '"', text["text"])
             self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), b"safe-screen")
@@ -295,7 +295,7 @@ await cu.key("ctrl+a")
         self.assertEqual(self.actions, "20:23 move\n20:23 click\n20:23 key\n", p.stderr)
         self.assertIn("禁止切换应用", p.stderr)
         for req in self.requests:
-            text, image = req["messages"][1]["content"]
+            image, text = req["messages"][1]["content"]
             self.assertIn('"scope":"app"', text["text"])
             self.assertIn("Editor22", text["text"])
             self.assertIn("Editor23", text["text"])
@@ -305,7 +305,7 @@ await cu.key("ctrl+a")
     def test_modal_is_selected_only_within_app_scope(self):
         p = self.invoke("--app", "Editor", fault="desktop_modal", code="await cu.move(250, 90); await cu.click()")
         self.assertEqual(self.actions, "20:23 move\n20:23 click\n", p.stderr)
-        text = self.requests[0]["messages"][1]["content"][0]["text"]
+        text = self.requests[0]["messages"][1]["content"][1]["text"]
         self.assertIn('"window_id":"20:23"', text)
         self.assertNotIn("Button Editor22", text)
         p = self.invoke("--tree-only", fault="pinned_modal")
@@ -320,14 +320,14 @@ await cu.key("ctrl+a")
                                 code=["await cu.move(120, 90); await cu.click()", 'await cu.type("draft")'])
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(self.actions, "20:22 move\n20:22 click\n20:24 type\n", p.stderr)
-                self.assertIn('"window_id":"20:24"', self.requests[1]["messages"][1]["content"][0]["text"])
+                self.assertIn('"window_id":"20:24"', self.requests[1]["messages"][1]["content"][1]["text"])
 
     def test_new_ax_window_needs_a_focused_unprotected_editor(self):
         for fault in ("desktop_compose_unfocused", "desktop_compose_protected"):
             with self.subTest(fault=fault):
                 p = self.invoke("--app", "Editor", fault=fault)
                 self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertIn('"window_id":"20:22"', self.requests[1]["messages"][1]["content"][0]["text"])
+                self.assertIn('"window_id":"20:22"', self.requests[1]["messages"][1]["content"][1]["text"])
 
     def test_mac_binding_without_windows_package_resolution(self):
         p = self.invoke("--app", "Editor", fault="desktop_legacy_mac",
@@ -358,7 +358,7 @@ await cu.key("ctrl+a")
     def test_first_request_waits_for_the_control_tree(self):
         p = self.invoke(fault="loading", code="await cu.move(120, 90); await cu.click()")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("[0] Button before", self.requests[0]["messages"][1]["content"][0]["text"])
+        self.assertIn("[0] Button before", self.requests[0]["messages"][1]["content"][1]["text"])
         self.assertEqual(self.actions, "move\nclick\n")
 
     def test_uia_pointer_click_requires_screenshot_and_exact_editor_focus(self):
@@ -403,6 +403,12 @@ await cu.key("ctrl+a")
                 if fault == "pixel_missed":
                     self.assertIn("点击位置与实际输入焦点不符", p.stderr)
 
+    def test_deactivated_native_editor_is_revalidated_by_the_same_session(self):
+        p = self.invoke(fault="editor_deactivated", code=[
+            "await cu.move(140, 190); await cu.click()", 'await cu.type("draft")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick\ntype draft\n", p.stderr)
+
     def test_word_document_focus_belongs_to_the_native_editor(self):
         for fault in ("word_body", "word_missed"):
             with self.subTest(fault=fault):
@@ -434,7 +440,7 @@ await cu.key("ctrl+a")
     def test_idle_screen_never_reuses_unmasked_pixels_after_secure_field_disappears(self):
         p = self.invoke(fault="desktop_unmask", stale=True, code="pass")
         self.assertEqual(p.returncode, 0, p.stderr)
-        images = [r["messages"][1]["content"][1]["image_url"]["url"] for r in self.requests]
+        images = [r["messages"][1]["content"][0]["image_url"]["url"] for r in self.requests]
         self.assertEqual([base64.b64decode(s.split(",")[1]) for s in images],
                          [b"redacted", b"current"])
 
@@ -511,13 +517,13 @@ finally:
         p = self.invoke(fault="desktop", code=['await cu.open("Blender")', 'await cu.key("a")'])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "40:44 key\n", p.stderr)
-        self.assertIn("Blender", self.requests[1]["messages"][1]["content"][0]["text"])
+        self.assertIn("Blender", self.requests[1]["messages"][1]["content"][1]["text"])
 
     def test_windows_launcher_handoff(self):
         p = self.invoke(fault="desktop_launcher", code=['await cu.open("Blender")', 'await cu.key("a")'])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "40:44 key\n", p.stderr)
-        self.assertIn('"window_id":"40:44"', self.requests[1]["messages"][1]["content"][0]["text"])
+        self.assertIn('"window_id":"40:44"', self.requests[1]["messages"][1]["content"][1]["text"])
 
     def test_desktop_blocks_terminal_and_rejects_scope_widening(self):
         for code in ['await cu.open("Kaku")', 'await cu.open("pwsh.exe")',
@@ -539,7 +545,7 @@ await cu.key("return")""", "print(keys[-1])"])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "key a\nkey b\nkey c\ntype abc\nkey enter\n")
         self.assertEqual(len(self.requests), 3)
-        text = self.requests[1]["messages"][1]["content"][0]["text"]
+        text = self.requests[1]["messages"][1]["content"][1]["text"]
         self.assertIn('"completed_calls":5', text)
         self.assertIn("[0] Button different", text)
         self.assertIn("Success: c", str(self.requests[2]))
@@ -548,7 +554,7 @@ await cu.key("return")""", "print(keys[-1])"])
         p = self.invoke(code='await cu.key("a"); await cu.key("fail"); await cu.key("b")')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.actions, "key a\n")
-        text = self.requests[1]["messages"][1]["content"][0]["text"]
+        text = self.requests[1]["messages"][1]["content"][1]["text"]
         self.assertIn("key refused", text)
         self.assertIn('"completed_calls":1', text)
         self.assertIn("[0] Button different", text)
@@ -609,7 +615,7 @@ finally:
         self.assertIn("wheel: posted via", p.stderr)
         self.assertNotIn("scroll: posted via", p.stderr)
         for request in self.requests[1:]:
-            text = request["messages"][1]["content"][0]["text"]
+            text = request["messages"][1]["content"][1]["text"]
             frame = json.loads(text.split("Current observation: ")[1])
             self.assertEqual(frame["notes"], ["object selected", "ready"])
             self.assertEqual(frame["completed_calls"], 2 if request is self.requests[-1] else 1)
@@ -646,7 +652,7 @@ finally:
     def test_stalled_stream_checks_independent_screenshot(self):
         p = self.invoke(fault="stalled")
         self.assertEqual(p.returncode, 0, p.stderr)
-        image = self.requests[1]["messages"][-1]["content"][1]["image_url"]["url"]
+        image = self.requests[1]["messages"][-1]["content"][0]["image_url"]["url"]
         self.assertEqual(base64.b64decode(image.split(",")[1]), b"fresh")
 
     def test_click_requires_fresh_move(self):
@@ -767,6 +773,115 @@ finally:
         self.assertEqual(self.requests[0]["model"], "override")
         self.assertEqual(self.requests[0]["thinking"], {"type": "disabled"})
         self.assertNotIn("reasoning_effort", self.requests[0])
+
+    def test_flash_coordinates_and_request_budget(self):
+        p = self.invoke("-m", "deepseek-flash", "--max-steps", "5", fault="mouse", code=[
+            "await cu.move(29, 70); await cu.click()",
+            "await cu.move(29, 70); await cu.drag(75, 134, modifiers=['shift']); await cu.wheel('down', 4)",
+        ])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick left 1\nmove\ndrag\nscroll\n")
+        for step, req in enumerate(self.requests, 1):
+            self.assertEqual(req["thinking"], {"type": "disabled"})
+            self.assertEqual(req["max_tokens"], 600)
+            self.assertAlmostEqual(req["temperature"], 0.2)
+            self.assertIn("0–1000 grid", req["messages"][0]["content"])
+            image, text = req["messages"][1]["content"]
+            self.assertEqual(image["type"], "image_url")
+            self.assertIn(f"Step {step} of 5", text["text"])
+            self.assertIn("Button before 0,0,1000,1000", text["text"])
+            if step == 2:
+                self.assertIn('"cursor":[29,70]', text["text"])
+                self.assertIn("Posted (effect unverified)", text["text"])
+            if step >= 3:
+                self.assertIn('"cursor":[75,134]', text["text"])
+
+    def test_slow_first_scan_cannot_hide_a_redraw(self):
+        p = self.invoke(code="""
+original_capture = _dive.capture
+calls = 0
+def queued_frame(verify=False):
+    import time
+    global calls
+    frame = original_capture(verify)
+    if verify:
+        calls += 1
+        if calls == 1:
+            time.sleep(.36)
+            return _dive.presented._replace(started=frame.started)
+    return frame
+_dive.capture = queued_frame
+await cu.move(120, 90)
+await cu.click()""")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Button after", str(self.requests[1]))
+        self.assertIn("View changed", str(self.requests[1]))
+
+    def test_flash_tree_scales_each_axis(self):
+        p = self.invoke("-m", "deepseek-flash", fault="uia_field",
+                        code="await cu.move(82, 35); await cu.click()")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick\n")
+        self.assertIn("field 31,16,101,38", str(self.requests[0]))
+
+    def test_flash_pixel_mixup_suggests_grid_without_clicking(self):
+        p = self.invoke("-m", "deepseek-flash", fault="wide", code=[
+            "await cu.move(1065,490); await cu.click()",
+            "await cu.move(832,489); await cu.click()",
+            "await cu.move(500,500); await cu.drag(1065,490)",
+        ])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\nclick\nmove\n", p.stderr)
+        for req in self.requests:
+            text = req["messages"][1]["content"][1]["text"]
+            self.assertIn("0–1000 for BOTH x and y", text)
+            self.assertNotIn("screenshot_width", text)
+            self.assertNotIn("screenshot_height", text)
+        self.assertIn("(832, 489)", str(self.requests[1]))
+        self.assertIn('"cursor":[832,489]', str(self.requests[2]))
+        self.assertEqual(p.stderr.count("对应网格坐标约为 (832, 489)"), 2)
+        trace = next(v for k, v in self.saved.items() if k.endswith("/trace.jsonl"))
+        initial = json.loads(trace.splitlines()[1])["observation"]
+        self.assertEqual((initial["screenshot_width"], initial["screenshot_height"]), (1280, 1004))
+
+    def test_flash_thinking_override_and_bounds(self):
+        p = self.invoke("-m", "deepseek/deepseek-flash", "-t", "high",
+                        code="await cu.move(1000, 1000); await cu.move(1001, 0)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "move\n")
+        self.assertIn("0–1000", p.stderr)
+        self.assertNotIn("对应网格坐标", p.stderr)
+        req = self.requests[0]
+        self.assertEqual(req["reasoning_effort"], "high")
+        self.assertNotIn("temperature", req)
+        self.assertNotEqual(req.get("max_tokens"), 600)
+
+    def test_unchanged_pointer_attempts_stop_without_replaying(self):
+        click = "await cu.move(23, 42); await cu.click()"
+        p = self.invoke(fault="mouse", code=[click, "pass", click, click, click])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.actions, "move\nclick left 1\n" * 3)
+        self.assertEqual(len(self.requests), 4)
+        self.assertIn("Same pointer actions repeated", str(self.requests[-1]))
+        self.assertIn("will stop the task", str(self.requests[-1]))
+        self.assertIn("连续 3 轮", p.stderr)
+
+    def test_change_resets_stall_counter(self):
+        click = "await cu.move(23, 42); await cu.click()"
+        p = self.invoke(fault="mouse", code=[click, click, "await cu.key('a')", click])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("View changed", str(self.requests[3]))
+        self.assertIn("No visible change after 1", str(self.requests[4]))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows GHOST")
+    def test_blender_background_prompt(self):
+        p = self.invoke(fault="dirty_blender", code=[])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        prompt = self.requests[0]["messages"][0]["content"]
+        self.assertIn("pointer input only", prompt)
+        self.assertNotIn("await cu.key", prompt)
+        self.assertNotIn("await cu.type", prompt)
+        self.assertIn("await cu.click()", prompt)
 
     def test_limit(self):
         p = self.invoke("--max-steps", "1")

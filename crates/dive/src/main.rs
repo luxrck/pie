@@ -132,6 +132,8 @@ struct State {
     corrections: Vec<String>,
     refresh: bool,
     requested: bool,
+    step: u32,
+    max_steps: u32,
 }
 
 impl State {
@@ -144,10 +146,17 @@ impl State {
 
     fn input(&self, task: &str) -> Result<Vec<Message>, String> {
         let mut frame = self.frame.as_ref().map_err(Clone::clone)?.clone();
-        let image = frame
-            .as_object_mut()
-            .ok_or("无效的窗口状态")?
-            .remove("image");
+        let fields = frame.as_object_mut().ok_or("无效的窗口状态")?;
+        let image = fields.remove("image");
+        // Keep pixel dimensions in the local trace, not alongside grid coordinates.
+        let grid = fields.get("coordinates").is_some_and(|v| v == "norm1000");
+        let units = if grid {
+            fields.remove("screenshot_width");
+            fields.remove("screenshot_height");
+            "\nUse integers 0–1000 for BOTH x and y in cu.move and cu.drag. Center (500,500), bottom right (1000,1000). Never use screenshot pixels."
+        } else {
+            ""
+        };
         let corrections = if self.corrections.is_empty() {
             String::new()
         } else {
@@ -157,15 +166,17 @@ impl State {
             )
         };
         let text = format!(
-            "Task: {task}{corrections}\nRecent actions: {}\nCurrent observation: {frame}",
+            "Task: {task}{corrections}\nStep {} of {}\nRecent actions: {}{units}\nCurrent observation: {frame}",
+            self.step,
+            self.max_steps,
             json!(self.recent)
         );
         let mut user = Message::user(&text);
         let user_has_image = image.is_some();
         if let Some(url) = image {
             user.content = Some(Content::Parts(vec![
-                pie_core::llm::ContentPart::Text(text),
                 json!({"type":"image_url","image_url":{"url":url}}).into(),
+                pie_core::llm::ContentPart::Text(text),
             ]));
         }
         let screen = frame["scope"] == "screen";
@@ -177,6 +188,11 @@ impl State {
             "   Scope: one pinned window. Stay in that window."
         };
         let foreground = frame["foreground"] == true;
+        let blender = cfg!(windows)
+            && !foreground
+            && frame["app"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("blender"));
         let pointer = if user_has_image {
             let modifiers = if cfg!(windows) && foreground {
                 "ctrl, shift, alt, win"
@@ -188,6 +204,13 @@ impl State {
             include_str!("pointer.md")
                 .trim_end()
                 .replace("DRAG_MODIFIERS", modifiers)
+                .replace("COORDINATES", if grid {
+                    "a 0–1000 grid on each axis. Left/top are 0, right/bottom are 1000. Use this grid for move, drag, cursor and tree bounds. Do not convert to pixels"
+                } else {
+                    "integer screenshot pixels from the top left"
+                })
+        } else if blender {
+            "Tree-only mode has no pointer. Report the limitation.".to_owned()
         } else {
             "Tree-only mode: use keyboard navigation. Check the next tree for focused before typing. Mouse actions are unavailable.".to_owned()
         };
@@ -217,6 +240,13 @@ are cmd, ctrl, alt, shift. Use lowercase, no spaces or duplicates. Do not mix th
         if foreground {
             keyboard.push_str("\nThe real mouse and keyboard are shared. Never send global shortcuts. If focus changes, check the next observation before acting. Never blindly retry.");
         }
+        let keyboard = if blender {
+            "Windows background Blender accepts pointer input only. Never call cu.key or cu.type. Use visible menus and controls. If keyboard input is essential, stop and explain that --foreground is required.".to_owned()
+        } else {
+            include_str!("keyboard.md")
+                .replace("KEY_NAMES", &pie_cu::tool::key_names())
+                .replace("PLATFORM_INPUT", &keyboard)
+        };
         let prompt = include_str!("prompt.md")
             .replace(
                 "INPUT_MODE",
@@ -236,8 +266,7 @@ are cmd, ctrl, alt, shift. Use lowercase, no spaces or duplicates. Do not mix th
                 },
             )
             .replace("POINTER_API", &pointer)
-            .replace("KEY_NAMES", &pie_cu::tool::key_names())
-            .replace("PLATFORM_INPUT", &keyboard);
+            .replace("KEYBOARD_API", keyboard.trim_end());
         Ok(vec![Message::system(prompt), user])
     }
 }
@@ -334,11 +363,20 @@ fn registry(
                         s.trace = None;
                     }
                 }
-                s.frame = frame;
-                let body=output.body();s.remember(format!(
-                    "{} -> {:?}: {}",
+                s.frame = frame.and_then(|f| {
+                    if f["stalled"] == true {
+                        Err("连续 3 轮鼠标操作后画面和控件树均未变化，已停止。请检查目标窗口是否响应输入。".into())
+                    } else {
+                        Ok(f)
+                    }
+                });
+                let body=output.body();
+                let posted = s.frame.as_ref().is_ok_and(|f| f["completed_calls"].as_u64().unwrap_or(0) > 0);
+                s.remember(format!(
+                    "{} -> {}: {}",
                     brief(code),
-                    output.status,
+                    if output.status != pie_core::tools::Status::Success { "Failed" }
+                    else if posted { "Posted (effect unverified)" } else { "Success" },
                     brief(if output.status == pie_core::tools::Status::Success {
                         &body
                     } else {
@@ -360,12 +398,19 @@ async fn run(args: Args) -> Result<(), String> {
     if let Some(model) = args.model {
         config.model = model;
     }
+    let flash = config
+        .model
+        .rsplit(['/', ':'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("deepseek-flash"));
     if let Some(level) = args.thinking {
         config.reasoning_effort = if level == "off" {
             REASONING_NONE.into()
         } else {
             level
         };
+    } else if flash {
+        config.reasoning_effort = REASONING_NONE.into();
     }
     config.compaction = None;
     // Dive supplies its own single CU operation, independent of the chat tool list.
@@ -410,13 +455,19 @@ async fn run(args: Args) -> Result<(), String> {
     if args.foreground {
         eprintln!("Dive · 前台操控使用系统鼠标和键盘，请勿同时操作。切走窗口会阻止输入。");
     }
+    let fast = flash && config.reasoning_effort().is_none();
     let init = format!(
-        "_snapshot = await _dive.run(_dive.start({}, {}, {}, {}, {}))",
+        "_snapshot = await _dive.run(_dive.start({}, {}, {}, {}, {}, {}))",
         json!(args.window.unwrap_or_default()),
         json!(args.app.unwrap_or_default()),
         if args.tree_only { "True" } else { "False" },
         if args.foreground { "True" } else { "False" },
-        if args.no_cursor { "False" } else { "True" }
+        if args.no_cursor { "False" } else { "True" },
+        if flash && !args.tree_only {
+            "True"
+        } else {
+            "False"
+        }
     );
     let timings = args.timings;
     let saved = (!args.no_save)
@@ -470,6 +521,8 @@ async fn run(args: Args) -> Result<(), String> {
         corrections: Vec::new(),
         refresh: false,
         requested: false,
+        step: 0,
+        max_steps: args.max_steps,
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
     let mut agent = saved.as_deref().map_or(Attach::Temp, Attach::Fresh).open(
@@ -576,6 +629,7 @@ async fn run(args: Args) -> Result<(), String> {
         }
         let mut s = view.lock().unwrap();
         s.requested = false;
+        s.step += 1;
         event.messages = s.input(&goal)?;
         event.replace_history = true;
         *model_start.lock().unwrap() = Some(Instant::now());
@@ -609,6 +663,8 @@ async fn run(args: Args) -> Result<(), String> {
             Some(false),
             RequestOptions {
                 stream: Some(interactive),
+                temperature: fast.then_some(0.2),
+                max_tokens: fast.then(|| config.reserved_tokens.unwrap_or(600).min(600) as i64),
                 ..Default::default()
             },
         )

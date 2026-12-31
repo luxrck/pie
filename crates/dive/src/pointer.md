@@ -12,11 +12,9 @@ names from DRAG_MODIFIERS, e.g. modifiers=["shift"]. Never pass a control index 
 For hover-routed panes, move inside the intended pane before typing. If hovering
 changes the target, end the cell and check the next observation.
 
-Use the latest tree bounds x,y,width,height in integer screenshot pixels from the top left.
+Use COORDINATES. The cursor and tree bounds (x,y,width,height) use the same units.
 Confirm the intended point in the screenshot. A covered field may still have bounds.
-For a verified empty field, substitute its actual coordinates and the requested text:
+For a verified target, use its center:
     await cu.move(x + width // 2, y + height // 2)
     await cu.click()
-    await cu.type(text)
-End the cell here. If clicking can change the layout or open a popup, end the cell
-after the click and check the new observation before typing.
+If clicking can change the layout or open a popup, end the cell after the click.

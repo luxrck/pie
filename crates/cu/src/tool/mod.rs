@@ -174,7 +174,10 @@ try:
     # Tk may expose a focused pane before its button.
     await cu.observe(w, query="Button" if sys.platform == "win32" else None)
     if sys.platform == "win32":
-        await cu.move(w, 15, 15)
+        # The screenshot includes the Windows title bar and non-client borders.
+        rows = cu._observations[w][0].rows
+        x, y, width, height = next(r["rect"] for r in rows if r["role"] == "Button" and r["rect"])
+        await cu.move(w, x + width // 2, y + height // 2)
         result = await cu.click(w)
         assert result["window"] == w.id, result
         try:

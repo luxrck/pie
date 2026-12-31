@@ -103,7 +103,7 @@ def editor_focus_at(window: dict, x: int, y: int) -> bool | None:
 
 def desktop_act(window: dict, action: dict, *, private: bool = False) -> dict:
     """Recheck a layout window and post a background action in desktop units."""
-    return _rs._cu_desktop_act(window, action, private)
+    return Control().desktop_act(window, action, private=private)
 
 
 def tree(window: str, depth: int = 32) -> dict[str, Any]:
@@ -136,9 +136,33 @@ def same_target(action: dict, before: bytes, after: bytes) -> bool:
 def act(window: str | None, action: dict | list[dict], *, background: bool = True,
         frame: str | None = None) -> dict | list[dict]:
     """Use desktop units unless frame is supplied. A batch stops on the first error."""
-    single = isinstance(action, dict)
-    receipts = _rs._cu_act(window, [action] if single else action, background, frame)
-    return receipts[0] if single else receipts
+    return Control(background=background).act(window, action, frame=frame)
+
+
+class Control:
+    """Independent input state. No capture worker or global cursor required."""
+
+    def __init__(self, *, background: bool = True):
+        self._control = _rs._CuControl(background)
+
+    @property
+    def pointer(self) -> tuple[int, int] | None:
+        """Last successfully posted pointer position in desktop units."""
+        return self._control.pointer
+
+    @property
+    def editor_window(self) -> str | None:
+        """Window of the last native editor click, rechecked before delivery."""
+        return self._control.editor_window
+
+    def act(self, window: str | None, action: dict | list[dict], *,
+            frame: str | None = None) -> dict | list[dict]:
+        single = isinstance(action, dict)
+        receipts = self._control.act(window, [action] if single else action, frame)
+        return receipts[0] if single else receipts
+
+    def desktop_act(self, window: dict, action: dict, *, private: bool = False) -> dict:
+        return self._control.desktop_act(window, action, private)
 
 
 def open(target: str) -> dict:
@@ -166,6 +190,15 @@ class Session:
 
     def close(self) -> None:
         self._stream.close()
+
+    @property
+    def pointer(self) -> tuple[int, int] | None:
+        """Last posted position in desktop units, like Control.pointer."""
+        return self._stream.pointer
+
+    @property
+    def editor_window(self) -> str | None:
+        return self._stream.editor_window
 
     def window(self) -> dict:
         return self._stream.window()

@@ -191,7 +191,7 @@ def test_standalone_tool_requires_fresh_move(monkeypatch, tool_namespace):
         events.append(action)
         return dict(via="fake")
 
-    monkeypatch.setattr(cu, "act", send)
+    monkeypatch.setattr(tool._control, "act", send)
 
     async def exercise():
         await tool.observe(w)

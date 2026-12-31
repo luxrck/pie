@@ -559,7 +559,7 @@ pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
     }
     action.validate(Some(&w.id))?;
     let live = live_target(w)?;
-    execute(&Desktop::connect()?, &live, action)
+    InputState::default().execute(&Desktop::connect()?, &live, action)
 }
 
 impl Backend for Desktop {
@@ -648,7 +648,13 @@ impl Backend for Desktop {
     fn children(&self, el: &Element, max: usize) -> Result<Vec<Element>> {
         el.elements("AXChildren", max)
     }
-    fn perform(&self, w: &Window, el: Option<&Element>, a: &Action) -> Result<&'static str> {
+    fn perform(
+        &self,
+        w: &Window,
+        el: Option<&Element>,
+        a: &Action,
+        _: &mut InputState,
+    ) -> Result<&'static str> {
         if let Some(el) = el {
             let target = locate(w, !self.background)?;
             let belongs = match target.overlay {
