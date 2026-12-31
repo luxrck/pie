@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod dictation;
+mod dive;
 
 use clap::Parser;
 use serde_json::{Value, json};
@@ -19,6 +20,11 @@ struct Args {
     /// 本次启动使用的工具（如 core,exec,task）。空串禁用全部工具，省略则沿用 Pie 配置
     #[arg(long)]
     tools: Option<String>,
+    /// 仅打开 Dive 输入框
+    #[arg(long, conflicts_with = "tools")]
+    dive: bool,
+    #[arg(last = true, requires = "dive", hide = true)]
+    options: Vec<std::ffi::OsString>,
 }
 
 impl Args {
@@ -120,7 +126,19 @@ async fn choose_directory(app: tauri::AppHandle, cwd: PathBuf) -> Result<Option<
 
 fn main() {
     let args = Args::parse();
+    let mut context = tauri::generate_context!();
+    let panel = args.dive;
+    if panel {
+        context.config_mut().app.windows.clear();
+    }
     let builder = tauri::Builder::default()
+        .manage(dive::Panel::default())
+        .setup(move |app| {
+            if panel {
+                dive::window(app)?;
+            }
+            Ok(())
+        })
         .manage(args)
         .plugin(tauri_plugin_dialog::init())
         .manage(Server::default());
@@ -131,22 +149,38 @@ fn main() {
             send,
             choose_directory,
             dictation::dictation_start,
-            dictation::dictation_stop
+            dictation::dictation_stop,
+            dive::submit,
+            dive::steer,
+            dive::stop,
+            dive::resize,
+            dive::close
         ])
         .on_page_load(|webview, _| {
             let _ = webview.run_on_main_thread(dictation::reset);
         });
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.invoke_handler(tauri::generate_handler![connect, send, choose_directory]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        connect,
+        send,
+        choose_directory,
+        dive::dictate,
+        dive::submit,
+        dive::steer,
+        dive::stop,
+        dive::resize,
+        dive::close
+    ]);
     builder
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 #[cfg(target_os = "macos")]
                 dictation::reset();
+                window.state::<dive::Panel>().stop();
                 window.state::<Server>().0.lock().unwrap().take();
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("启动 Pie");
 }
 

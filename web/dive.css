@@ -1,0 +1,60 @@
+:root {
+  color-scheme: light dark;
+  --surface: rgba(250, 250, 252, .97);
+  --line: rgba(0, 0, 0, .13);
+  --ink: #202125;
+  --muted: #77787d;
+  --blue: #316bcd;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: rgba(39, 39, 42, .98);
+    --line: rgba(255,255,255,.16);
+    --ink: #f4f4f6;
+    --muted: #b9b9be;
+    --blue: #4287ec;
+  }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+html, body { margin: 0; overflow: hidden; background: transparent }
+body { color: var(--ink); font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+form, aside {
+  position: absolute; left: 13px; right: 13px; display: flex;
+  background: var(--surface); border: 1px solid var(--line);
+  box-shadow: 0 3px 10px #0002, inset 0 1px #ffffff26;
+}
+form {
+  bottom: 12px; height: 44px; border-radius: 24px; padding: 0 8px 0 17px;
+  align-items: center; gap: 5px; transition: box-shadow .16s;
+}
+form:focus-within { box-shadow: 0 0 0 2px #538cf4cf, 0 4px 12px #0002 }
+#editor { flex: 1; position: relative; min-width: 0; line-height: 24px }
+input {
+  display: block; background: none; color: inherit; border: none; padding: 0; outline: none;
+  width: 100%; font: inherit; caret-color: #1878ff;
+}
+input::placeholder { color: var(--muted) }
+#transcript { position: absolute; inset: 0; white-space: pre; overflow: hidden; pointer-events: none }
+#transcript i { border-left: 2px solid #1878ff; animation: blink 1s steps(2) infinite }
+input:read-only { color: transparent; caret-color: transparent }
+button {
+  display: grid; place-items: center; border: none; border-radius: 50%; padding: 0;
+  width: 28px; height: 28px; color: var(--muted); background: transparent; flex-shrink: 0;
+  transition: background .13s, transform .13s;
+}
+button:hover { background: #8882 }
+button:active { transform: scale(.93) }
+svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round }
+#send, #mic[aria-pressed=true] { color: white; background: var(--blue) }
+#mic[aria-pressed=true] svg { animation: pulse 1s ease-in-out infinite alternate }
+#stop { color: var(--blue) }
+#stop svg { width: 24px; height: 24px }
+#stop circle { stroke-dasharray: 44 22; animation: spin 1s linear infinite; transform-origin: center }
+aside { bottom: 66px; padding: 11px 8px 11px 16px; border-radius: 18px; gap: 6px }
+#answer { overflow: auto; max-height: 95px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; flex: 1; padding: 3px 0 }
+#dismiss svg { width: 15px }
+@keyframes spin { to { transform: rotate(360deg) } }
+@keyframes pulse { to { opacity: .55 } }
+@keyframes blink { 50% { opacity: 0 } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important } }

@@ -58,10 +58,17 @@ fn configuration(
             };
             if is_display {
                 let overlay = cursor::window_id();
+                let panel = super::panel_pid();
                 let windows = list.windows();
                 let excluded: Vec<_> = (0..windows.count())
                     .map(|i| windows.objectAtIndex(i))
-                    .filter(|win| win.windowID() == overlay)
+                    .filter(|win| {
+                        win.windowID() == overlay
+                            || panel.is_some_and(|pid| {
+                                win.owningApplication()
+                                    .is_some_and(|app| app.processID() as u32 == pid)
+                            })
+                    })
                     .collect();
                 let displays = list.displays();
                 let result = (0..displays.count())

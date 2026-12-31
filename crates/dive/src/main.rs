@@ -30,8 +30,7 @@ use std::{
     about = "默认向模型发送主显示器画面，--app 或 --window 可限制范围。模型生成的 Python 代码在本机执行，Ctrl+C 停止。"
 )]
 struct Args {
-    /// 要完成的任务
-    #[arg(required_unless_present_any = ["list_windows", "print_python"], num_args=1..)]
+    /// 要完成的任务，省略时打开桌面输入框
     task: Vec<String>,
     /// 限定一个应用进程的窗口，按名称选择或启动
     #[arg(long, conflicts_with = "window", value_parser = nonempty)]
@@ -383,7 +382,55 @@ fn registry(
     )
 }
 
-async fn run(args: Args) -> Result<(), String> {
+fn panel() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = format!("pie-app{}", std::env::consts::EXE_SUFFIX);
+    let app = exe.with_file_name(&name);
+    let mut cmd = std::process::Command::new(if app.is_file() { app } else { name.into() });
+    cmd.env("PIE_DIVE_BIN", exe)
+        .args(["--dive", "--"])
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!(
+            "无法启动 pie-app，请确认已安装桌面端。{}",
+            cmd.exec()
+        ))
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("pie-app 退出。{status}")),
+        Err(e) => Err(format!("无法启动 pie-app，请确认已安装桌面端。{e}")),
+    }
+}
+
+async fn run(mut args: Args, stop: Cancel) -> Result<(), String> {
+    let gui = std::env::var_os("PIE_DIVE_PANEL_PID").is_some();
+    let mut inbox = None;
+    if gui {
+        // Keep prompts out of the process arguments. EOF stops even an in-flight
+        // observation or model request if the panel closes.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for line in io::stdin().lines().map_while(Result::ok) {
+                let Ok(text) = serde_json::from_str::<String>(&line) else {
+                    break;
+                };
+                if tx.send(text).is_err() {
+                    return;
+                }
+            }
+            stop.cancel();
+        });
+        args.task = vec![rx.recv().await.ok_or("浮窗已关闭")?];
+        inbox = Some(rx);
+    } else if args.task.is_empty() && !args.list_windows && !args.print_python {
+        return panel();
+    }
+
     if args.foreground && !cfg!(any(windows, target_os = "macos")) {
         return Err("--foreground 目前仅支持 macOS 和 Windows".into());
     }
@@ -566,12 +613,18 @@ async fn run(args: Args) -> Result<(), String> {
     let pending = agent.follow_up.clone();
     host.on_call(move |query| json!(query["method"] == "continue" && pending.pending().is_empty()));
     let input = agent.follow_up.clone();
+    let inbox = Mutex::new(inbox);
     subscriptions.push(bus.sink("turn/started", move |_| {
+        let mut inbox = inbox.lock().unwrap().take();
         let input = input.clone();
         // The session consumes steering at a tool batch boundary. A blocking
         // stdin reader must not hold up runtime shutdown when the task ends.
         std::thread::spawn(move || {
-            for line in io::stdin().lines().map_while(Result::ok) {
+            let mut terminal = inbox.is_none().then(|| io::stdin().lines());
+            while let Some(line) = match inbox.as_mut() {
+                Some(rx) => rx.blocking_recv(),
+                None => terminal.as_mut().unwrap().next().and_then(Result::ok),
+            } {
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
@@ -594,6 +647,9 @@ async fn run(args: Args) -> Result<(), String> {
         {
             let mut s = updates.lock().unwrap();
             s.corrections.push(text.to_owned());
+            if gui {
+                println!("{}", json!({"state":"steered"}));
+            }
             s.refresh = true;
         }
     })?);
@@ -640,6 +696,9 @@ async fn run(args: Args) -> Result<(), String> {
         let mut s = view.lock().unwrap();
         s.requested = false;
         s.step += 1;
+        if gui {
+            println!("{}", json!({"state":"step","step":s.step}));
+        }
         event.messages = s.input(&goal)?;
         event.replace_history = true;
         *model_start.lock().unwrap() = Some(Instant::now());
@@ -689,7 +748,9 @@ async fn run(args: Args) -> Result<(), String> {
     if output.status == pie_core::event::TurnStatus::MaxStepsReached {
         return Err(format!("已达到 {} 步上限，停止执行", args.max_steps));
     }
-    if !transcript.lock().unwrap().final_streamed {
+    if gui {
+        println!("{}", json!({"state":"done","text":output.answer}));
+    } else if !transcript.lock().unwrap().final_streamed {
         println!("{}", output.answer);
     }
     Ok(())
@@ -697,10 +758,15 @@ async fn run(args: Args) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let stop = Cancel::new();
     tokio::select! {
-        result = run(Args::parse()) => match result {
+        _ = stop.cancelled() => ExitCode::from(130),
+        result = run(Args::parse(), stop.clone()) => match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
+                if std::env::var_os("PIE_DIVE_PANEL_PID").is_some() {
+                    println!("{}", json!({"state":"error","text":e}));
+                }
                 eprintln!("Dive: {e}");
                 ExitCode::FAILURE
             }

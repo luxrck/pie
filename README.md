@@ -74,7 +74,7 @@ spec = ["core", "exec", "task"]
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 
-[Pie Dive](docs/dive.md) 支持跨应用操作。安装 IPython 和本仓库的 Python 绑定后运行 `pie dive "任务"`。默认会把主显示器画面和当前应用的控件树发送给模型。用 `--app` 或 `--window` 限定范围，`--tree-only` 关闭截图。运行中可在终端输入修正并按回车，Dive 会按新要求继续。macOS 和 Windows 加 `--foreground` 可使用系统鼠标和键盘执行前台操作。默认在会话目录保留调试记录、控件树和截图，临时运行用 `--no-save`。模型生成的 Python 在本机执行，没有沙箱。
+[Pie Dive](docs/dive.md) 支持跨应用操作。安装 IPython 和本仓库的 Python 绑定后，运行 `pie dive` 打开屏幕底部的语音输入框，或用 `pie dive "任务"` 直接在终端执行。默认会把主显示器画面和当前应用的控件树发送给模型。用 `--app` 或 `--window` 限定范围，`--tree-only` 关闭截图。运行中在同一个输入框或终端提交修正即可引导当前任务。macOS 和 Windows 加 `--foreground` 可使用系统鼠标和键盘执行前台操作。默认在会话目录保留调试记录、控件树和截图，临时运行用 `--no-save`。模型生成的 Python 在本机执行，没有沙箱。
 
 ## 文档
 

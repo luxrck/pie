@@ -171,7 +171,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
-    /// 启动 pie-dive，在终端执行桌面任务
+    /// 打开 Dive 浮窗，传入任务时直接在终端执行
     #[command(disable_help_flag = true)]
     Dive {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

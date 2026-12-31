@@ -5,6 +5,7 @@
   "build": { "frontendDist": "../../web" },
   "app": {
     "withGlobalTauri": true,
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "Pie",

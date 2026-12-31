@@ -54,7 +54,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Terminal(unittest.TestCase):
-    def invoke(self, *args, stale=False, closed=False, correction=None, mid_cell=False, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
+    def invoke(self, *args, stale=False, closed=False, correction=None, mid_cell=False, panel=None, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
         if not fault.startswith("desktop") and "--window" not in args:
             args = ("--window", "42", *args)
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as server:
@@ -69,13 +69,20 @@ class Terminal(unittest.TestCase):
             (home / "custom.toml").write_text((home / "config.toml").read_text().replace(
                 'model = "test"', 'model = "from-config"'))
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            server.correction = correction
+            server.correction = json.dumps(correction) if panel and correction else correction
             server.mid_cell = mid_cell
             reader, server.writer = os.pipe()
             try:
-                p = subprocess.run([PIE, "dive", "--python", sys.executable, *args, task], stdin=reader,
+                cmd = [PIE, "dive", "--python", sys.executable, *args]
+                env = os.environ.copy()
+                if panel:
+                    env["PIE_DIVE_PANEL_PID"] = str(panel)
+                    os.write(server.writer, json.dumps(task).encode() + b"\n")
+                else:
+                    cmd.append(task)
+                p = subprocess.run(cmd, stdin=reader,
                                    cwd=home, capture_output=True, text=True, timeout=30,
-                                   env=dict(os.environ, DIVE_FIXTURE_FAULT=fault, HOME=tmp, OPENAI_BASE_URL="", PIE_HOME=tmp, PYTHONPATH=str(HERE / "fake"),
+                                   env=dict(env, DIVE_FIXTURE_FAULT=fault, HOME=tmp, OPENAI_BASE_URL="", PIE_HOME=tmp, PYTHONPATH=str(HERE / "fake"),
                                             PYTHONDONTWRITEBYTECODE="1", OPENAI_API_KEY="local"))
             finally:
                 server.shutdown()
@@ -163,6 +170,30 @@ await cu.key("ctrl+a")
             image = request["messages"][-1]["content"][0]["image_url"]["url"]
             self.assertEqual(base64.b64decode(image.split(",")[1]) == b"changed pixels", i > 0)
         self.assertTrue(any(b"only move" in v for k, v in self.saved.items() if k.endswith("session.jsonl")))
+
+    def test_panel_steers_same_task_without_sending_raw_output(self):
+        p = self.invoke(panel=999, task="--test", correction="use c\nplease", mid_cell=True, code=[
+            'await cu.key("a"); await cu.wait(2000); await cu.key("b")',
+            'await cu.key("c")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "key a\nkey c\n")
+        self.assertIn("--test", str(self.requests[0]))
+        self.assertIn("please", str(self.requests[1]))
+        events = list(map(json.loads, p.stdout.splitlines()))
+        self.assertEqual([e["state"] for e in events], ["step", "steered", "step", "step", "done"])
+        self.assertEqual(events[-1]["text"], "done")
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "foreground")
+    def test_foreground_panel_restores_input_to_the_target(self):
+        p = self.invoke("--foreground", fault="desktop", panel=999, code='await cu.key("ctrl+a")')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "key\n", p.stderr)
+
+    def test_panel_is_never_a_target(self):
+        p = self.invoke(panel=17, code=[])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(json.loads(p.stdout)["state"], "error")
+        self.assertEqual(self.requests, [])
 
     def test_correction_between_actions(self):
         p = self.invoke(mid_cell=True, correction="use c", code=[

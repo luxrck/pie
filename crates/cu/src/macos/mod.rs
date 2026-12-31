@@ -182,8 +182,13 @@ pub fn windows() -> Result<Vec<Window>> {
 // do not replace the target application's menu items either.
 pub(super) fn covers() -> Result<Vec<Window>> {
     let mut windows = layers(|layer| layer > 0 && !matches!(layer, 20 | 24 | 25))?;
-    windows.retain(|w| window_number(w).ok() != Some(cursor::window_id()));
+    let panel = panel_pid();
+    windows.retain(|w| Some(w.pid) != panel && window_number(w).ok() != Some(cursor::window_id()));
     Ok(windows)
+}
+
+fn panel_pid() -> Option<u32> {
+    std::env::var("PIE_DIVE_PANEL_PID").ok()?.parse().ok()
 }
 
 fn window_number(w: &Window) -> Result<u32> {

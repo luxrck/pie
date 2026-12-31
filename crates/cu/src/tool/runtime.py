@@ -1,5 +1,6 @@
 """Desktop observation and input shared by Dive and the structured CU operations."""
 from collections import deque as _deque
+import os as _os
 import threading as _threading
 from concurrent.futures import ThreadPoolExecutor as _Pool, wait as _wait
 
@@ -124,7 +125,12 @@ def _mismatch(error):
                             or error.startswith("frame_window_mismatch:"))
 
 
+_panel_pid = _os.getenv("PIE_DIVE_PANEL_PID")
+
+
 def _blocked(name, window_id=None):
+    if _panel_pid and window_id and window_id.startswith(_panel_pid + ":"):
+        return True
     app = _app_name(name)
     if app.startswith(("microsoft.windowsterminal", "microsoft.powershell")):
         return True
@@ -154,7 +160,7 @@ async def _open_app(name, *, launch=True):
 
     def find(info):
         if info is None:
-            matches = [_ref(v) for v in _native.windows() if _app_name(v["app"]) == wanted]
+            matches = [_ref(v) for v in _native.windows() if _app_name(v["app"]) == wanted and not _blocked(v["app"], v["id"])]
         else:
             # Localized names and Shell aliases must pass the terminal check too.
             package = (info["app_id"] or "").casefold()
@@ -363,7 +369,7 @@ class _Desktop:
         if target:
             candidates = [v for v in eligible if _owner(_ref(v)) == _owner(target)]
         else:
-            front = next((v for v in stack if v["app"] and visible[v["id"]]), None)
+            front = next((v for v in stack if v["app"] and visible[v["id"]] and str(v["pid"]) != _panel_pid), None)
             candidates = [v for v in eligible if front and _owner(_ref(v)) == _owner(_ref(front))]
         modal = layout.get("modal", {})
         active = _ref(candidates[0]) if candidates else None
@@ -723,7 +729,13 @@ class _Runtime:
                     await _aio.sleep(.2)
         if self.continuous:
             self.worker = _aio.create_task(self.sample())
-        return await self.present()
+        initial = await self.present()
+        if _panel_pid and foreground and self.scope == "screen" and self.window:
+            # The prompt field still owns keyboard focus. Revalidate the target
+            # below the panel and observe again after bringing it forward.
+            _activate(self.window)
+            return await self.present()
+        return initial
 
     def capture(self, verify=False):
         if self.desktop:
