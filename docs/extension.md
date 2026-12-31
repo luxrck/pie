@@ -1,3 +1,23 @@
+## 操作与出口
+
+用 `Registry::new("memory")` 声明扩展，用 `Registry::builtins(defaults)` 建宿主表。Rust 参数结构体实现 `Operation`。一次注册传入完整的出口表，所有名字一起校验。
+
+```rust
+let mut memory = Registry::new("memory");
+memory.register::<Search>("search", [
+    ("tool".into(), Export::Default),
+    ("command".into(), Export::Alias("/a".into())),
+    ("mcp".into(), Export::Default),
+].into())?;
+registry.merge(memory)?;
+```
+
+规范名是 `memory/search`。默认工具名为 `memory_search`，默认命令为 `/memory search`，MCP 候选名为 `memory__search`。MCP 声明不会启动服务。出口可以通过 `[tools]`、`[commands]`、`[mcp]` 的 `spec` 独立筛选，支持 `memory/*` 和 `memory/search as find`。命令接受 JSON 对象，也可以将唯一必填字符串作为位置参数，其他选项用 `--limit 10`。
+
+持有会话时用 `pie.apply(op).await`。扩展调用 `ctx.submit(method, params)?` 即提交，回执可等待。工具或监听器请求会话写操作时只排队，等待该回执立即报错，不能重提。持有共享会话的外部宿主可预先创建 `Ctx::client(&pie).await`，提交后自动唤醒空闲会话。关闭会话会终止等待。取消不依赖会话锁。
+
+`registry.on(topic, |event, ctx| Box::pin(async move { ... }))` 按会话绑定。可编辑事件串行等待，其他通知经过 256 项有界队列，过载时丢弃新通知并告警。单个通知超时为 30 秒。只有绑定的扩展身份能通过 `ctx.emit("memory/updated", data)` 发布本域通知。
+
 # 旧版扩展设计记录
 
 > 以下内容是已退役的 Python 插件宿主方案。当前的订阅、操作和扩展状态见[事件与操作](events.md)。

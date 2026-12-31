@@ -11,7 +11,7 @@ use pie::event::Fact;
 
 #[pyclass(name = "Event", module = "pie", frozen)]
 pub struct PyEvent {
-    kind: &'static str,
+    kind: String,
     view: Py<PyDict>,
     readonly: bool,
 }
@@ -23,12 +23,7 @@ impl PyEvent {
             .map_err(|e| PyValueError::new_err(format!("事件序列化失败: {e}")))?;
         Self::from_value(py, event.topic.name(), wire, true)
     }
-    fn from_value(
-        py: Python<'_>,
-        kind: &'static str,
-        wire: Value,
-        readonly: bool,
-    ) -> PyResult<Self> {
+    fn from_value(py: Python<'_>, kind: &str, wire: Value, readonly: bool) -> PyResult<Self> {
         let obj = crate::json_to_py(py, &wire)?;
         let view = obj
             .bind(py)
@@ -37,7 +32,7 @@ impl PyEvent {
             .clone()
             .unbind();
         Ok(Self {
-            kind,
+            kind: kind.into(),
             view,
             readonly,
         })
@@ -55,8 +50,8 @@ impl PyEvent {
 #[pymethods]
 impl PyEvent {
     #[getter]
-    fn kind(&self) -> &'static str {
-        self.kind
+    fn kind(&self) -> &str {
+        &self.kind
     }
 
     #[getter]
@@ -141,7 +136,7 @@ impl PyEvent {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        let kind = self.kind;
+        let kind = &self.kind;
         Ok(format!("<pie.Event {kind}>"))
     }
 }
@@ -178,11 +173,10 @@ impl PyCtx {
             .map(|p| crate::py_to_json(p.as_any()))
             .transpose()?
             .unwrap_or_else(|| serde_json::json!({}));
-        let op = pie::Op::parse(method, params).map_err(PyValueError::new_err)?;
         let result = py
-            .detach(|| self.0.submit(op))
+            .detach(|| self.0.submit(method, params))
             .map_err(PyRuntimeError::new_err)?;
-        crate::json_to_py(py, &serde_json::json!(result))
+        crate::json_to_py(py, &serde_json::json!(result.state()))
     }
     fn confirm(&self, py: Python<'_>, prompt: String) -> PyResult<bool> {
         py.detach(|| self.0.confirm(prompt))

@@ -1,9 +1,4 @@
-//! **注册表**：名字 → [`OpDef`] 的表 + `[tools.<name>]` 的私有参数默认值 + 归属 + 分发。
-//!
-//! 从 `core/mod.rs` 拆出来（那里只留门面）：契约类型在 [`super::contract`]，`--tools` 的
-//! spec 解析在 `crate::tools::spec`。这里还住着两个「按名字装工具」的小函数
-//! （`with_builtin` / `with_extra_tool`），它们只服务 spec 的重建路径。
-
+//! 操作的规范名、所有者和各出口的独立映射。
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,66 +9,247 @@ use super::bash::Bash;
 use super::contract::{
     CallFn, Ctx, OpDef, OpResult, Operation, ToolHandle, erased, err, schema_of,
 };
+use super::contract::{Handler, OpError};
 use super::edit::Edit;
 use super::read::Read;
 use super::writ::Writ;
 use crate::event::Topic;
 use crate::tools::spec::toml_to_json;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Export {
+    Default,
+    Alias(String),
+}
+
+pub type Exports = std::collections::BTreeMap<String, Export>;
+
+#[derive(Clone, Debug)]
+pub struct Registration {
+    pub owner: String,
+    pub definition: Arc<OpDef>,
+    pub exports: Exports,
+}
+impl Registration {
+    pub fn name(&self) -> &str {
+        &self.definition.name
+    }
+    pub fn alias(&self, kind: &str) -> Option<String> {
+        let name = self.name();
+        match self.exports.get(kind)? {
+            Export::Alias(a) => Some(a.clone()),
+            Export::Default => Some(match kind {
+                "command" => format!("/{}", name.replace('/', " ")),
+                "mcp" => name.replace('/', "__"),
+                _ => name.replace('/', "_"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Registry {
     pub(super) notes: super::notes::Notes,
-    /// 注册表里的工具（内置 + 动态注册 + 扩展贡献）。
-    ///
-    /// 名字叫 `tools` 而不是 `plugins`：这里的每一条都是**一个工具**，不再意味着一个插件。
-    /// 「归属」（哪个插件/脚本注册的）仍住 `owners`，那层留着 —— 它还有「只声明归属、工具没注册」
-    /// 的用法（`hooks` 无工具插件、`Session` 的落盘分组），折进 `OpDef` 要等扩展实例模型。
-    pub(crate) tools: Vec<OpDef>,
+    pub(crate) operations: Vec<Registration>,
     pub(crate) defaults: HashMap<String, toml::Table>,
-    /// 工具 → **归属**（哪个插件/脚本注册的）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
-    /// 没有归属的内置工具不在表里（写日志时回落成工具自己的名字）。
-    ///
-    /// ⚠ 它**不是** `OpDef` 的字段：合理用法包括「只声明归属、工具根本没注册」（纯钩子插件的
-    /// `hooks` 状态、`Session` 的落盘分组）。wasm 扩展的归属会挂到实例上，那时这张表才会消失。
     owners: HashMap<String, String>,
+    namespace: Option<String>,
+    pub(crate) listeners: Vec<crate::event::ListenerDef>,
 }
 
 impl Registry {
-    /// 空注册表，用 `.tool::<T>("名字")` 往里加。
-    pub fn empty(defaults: HashMap<String, toml::Table>) -> Self {
+    pub fn new(name: &str) -> Self {
         Self {
-            tools: Vec::new(),
-            defaults,
-            owners: HashMap::new(),
-            notes: Default::default(),
+            namespace: Some(name.into()),
+            ..Default::default()
         }
     }
-
-    /// 换一套工具、但**保留归属表**。
-    ///
-    /// `--tools <spec>` 会重建工具集（`tools_from_spec`）—— 那边必须走这个方法，不能用
-    /// `Registry::empty`：归属表（工具 → 写日志时的分组）得跟着走，否则 `--tools` 之后
-    /// 同属一个 owner 的工具状态会被拆成几份。
-    pub(in crate::tools) fn rebuild(&self, defaults: HashMap<String, toml::Table>) -> Registry {
-        let mut reg = Registry::empty(defaults);
-        reg.owners = self.owners.clone();
-        reg.notes = self.notes.extensions_only();
-        reg
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
     }
 
-    /// **注册一个工具**：`.tool::<Read>("read")`。
-    ///
-    /// 传的是**类型**而不是值——因为「结构体即参数」，带字段的结构体在 Rust 里根本不是
-    /// 一个值表达式（`Read` 这三个字写不出来）。名字得手动给。
-    pub fn tool<T: Operation>(self, name: &str) -> Self {
+    pub fn empty(defaults: HashMap<String, toml::Table>) -> Self {
+        Self {
+            defaults,
+            ..Default::default()
+        }
+    }
+    pub fn operations(&self) -> impl Iterator<Item = &Registration> {
+        self.operations.iter()
+    }
+    pub fn operation(&self, name: &str) -> Option<&Registration> {
+        self.operations.iter().find(|r| r.name() == name)
+    }
+    pub fn resolve(&self, kind: &str, alias: &str) -> Option<&Registration> {
+        self.operations
+            .iter()
+            .find(|r| r.alias(kind).as_deref() == Some(alias))
+    }
+    pub fn register<T: Operation>(&mut self, name: &str, exports: Exports) -> Result<(), String> {
         let (description, parameters) = schema_of::<T>();
-        self.dynamic(name, &description, parameters, Arc::new(erased::<T>))
-            .note(name, Arc::new(T::system_note))
+        let name = self.define(
+            name,
+            &description,
+            parameters,
+            Arc::new(erased::<T>),
+            exports,
+        )?;
+        self.notes.tools.insert(name, Arc::new(T::system_note));
+        Ok(())
     }
-    /// **动态注册**（Python / shell 插件走这条）：名字 / 描述 / schema 都是运行时给的，
-    /// 调用体由调用方提供（绑定里就是「往 Python 里叫一次」那段）。
-    ///
-    /// 与 `tool` 同规矩：重名直接 panic（注册期编程错误，不是运行期数据问题）。
+    pub fn define(
+        &mut self,
+        name: &str,
+        description: &str,
+        parameters: Value,
+        call: CallFn,
+        exports: Exports,
+    ) -> Result<String, String> {
+        let local = name;
+        let name = match &self.namespace {
+            Some(ns) if !name.starts_with(&format!("{ns}/")) => format!("{ns}/{name}"),
+            _ => name.into(),
+        };
+        let owner = self
+            .namespace
+            .clone()
+            .unwrap_or_else(|| name.split('/').next().unwrap().into());
+        if !name.split('/').all(crate::tools::valid_tool_name)
+            || !crate::tools::valid_tool_name(&owner)
+            || (self.namespace.is_some()
+                && (crate::op::reserved(&owner) || local.trim().is_empty()))
+            || crate::op::reserved(&owner) && name.contains('/')
+        {
+            return Err(format!("非法或保留操作名: {name}"));
+        }
+        let definition = Arc::new(OpDef {
+            name: name.clone(),
+            description: description.into(),
+            parameters,
+            handler: Handler::Context(call),
+        });
+        self.insert(Registration {
+            owner,
+            definition,
+            exports,
+        })?;
+        Ok(name)
+    }
+
+    fn insert(&mut self, reg: Registration) -> Result<(), String> {
+        if let Some(prev) = self.operation(reg.name()) {
+            return Err(format!(
+                "操作 {} 冲突: {} 与 {}",
+                reg.name(),
+                prev.owner,
+                reg.owner
+            ));
+        }
+        for kind in reg.exports.keys() {
+            let alias = reg.alias(kind).unwrap();
+            match kind.as_str() {
+                "tool" | "mcp" if !crate::tools::valid_tool_name(&alias) => {
+                    return Err(format!("非法 {kind} 别名: {alias}"));
+                }
+                "command"
+                    if !alias
+                        .strip_prefix('/')
+                        .is_some_and(|a| a.split(' ').all(crate::tools::valid_tool_name)) =>
+                {
+                    return Err(format!("非法命令: {alias}"));
+                }
+                "command"
+                    if reg.owner != "core"
+                        && crate::commands::COMMANDS
+                            .iter()
+                            .any(|(n, _)| Some(*n) == alias.split_whitespace().next()) =>
+                {
+                    return Err(format!("命令 {alias} 冲突: core 与 {}", reg.name()));
+                }
+                "tool" | "command" | "mcp" => (),
+                _ => return Err(format!("未知出口 {kind}")),
+            }
+            if kind == "tool" && !matches!(reg.definition.handler, Handler::Context(_)) {
+                return Err(format!("宿主操作 {} 不能导出为工具", reg.name()));
+            }
+            if let Some(prev) = self.resolve(kind, &alias) {
+                return Err(format!(
+                    "{kind} {alias} 冲突: {} ({}) 与 {} ({})",
+                    prev.name(),
+                    prev.owner,
+                    reg.name(),
+                    reg.owner
+                ));
+            }
+        }
+        if reg.owner != reg.name() {
+            self.owners.insert(reg.name().into(), reg.owner.clone());
+        }
+        self.operations.push(reg);
+        Ok(())
+    }
+    pub fn merge(&mut self, other: Self) -> Result<(), String> {
+        let mut next = self.clone();
+        for op in other.operations {
+            next.insert(op)?;
+        }
+        next.listeners.extend(other.listeners);
+        next.notes.tools.extend(other.notes.tools);
+        next.notes.groups.extend(other.notes.groups);
+        next.notes.extensions.extend(other.notes.extensions);
+        next.defaults.extend(other.defaults);
+        *self = next;
+        Ok(())
+    }
+    pub(crate) fn filter(&mut self, kind: &str, spec: &[String]) -> Result<(), String> {
+        let mut next = self.clone();
+        next.operations.clear();
+        for mut op in self.operations.iter().cloned() {
+            if op.exports.contains_key(kind) {
+                let mut selected = None;
+                for item in spec {
+                    let (pat, alias) = match item.split_once(" as ") {
+                        Some((pat, a)) => (pat.trim(), Some(a.trim())),
+                        None => (item.trim(), None),
+                    };
+                    if pat == op.name()
+                        || pat == "*"
+                        || pat.strip_suffix("/*").is_some_and(|ns| {
+                            op.name().split_once('/').is_some_and(|(n, _)| n == ns)
+                        })
+                        || (kind == "tool"
+                            && pat == "core"
+                            && !op.name().contains('/')
+                            && !matches!(op.name(), "exec" | "task" | "cu"))
+                    {
+                        selected = Some(if let Some(a) = alias {
+                            Export::Alias(if kind == "command" {
+                                format!("/{}", a.trim_start_matches('/'))
+                            } else {
+                                a.into()
+                            })
+                        } else {
+                            op.exports[kind].clone()
+                        });
+                    }
+                }
+                if let Some(export) = selected {
+                    op.exports.insert(kind.into(), export);
+                } else {
+                    op.exports.remove(kind);
+                }
+            }
+            next.insert(op)?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    pub fn tool<T: Operation>(mut self, name: &str) -> Self {
+        self.register::<T>(name, [("tool".into(), Export::Default)].into())
+            .expect("工具已存在或无效");
+        self
+    }
     pub fn dynamic(
         mut self,
         name: &str,
@@ -81,37 +257,78 @@ impl Registry {
         parameters: Value,
         call: CallFn,
     ) -> Self {
-        assert!(
-            !self.tools.iter().any(|p| p.name == name),
-            "工具已存在: {name}"
-        );
-        self.tools.push(OpDef {
-            name: name.to_string(),
-            description: description.to_string(),
+        self.define(
+            name,
+            description,
             parameters,
             call,
-        });
+            [("tool".into(), Export::Default)].into(),
+        )
+        .expect("工具已存在或无效");
         self
     }
-
-    /// 给一个工具标**归属**（插件/脚本名）：写日志时同属一个 owner 的工具共用一份状态。
-    ///
-    /// 只影响落盘分组；**运行时**仍按工具名存取（协议不变）。
     pub fn owner(mut self, name: &str, owner: &str) -> Self {
-        self.owners.insert(name.to_string(), owner.to_string());
+        if let Some(reg) = self.operations.iter_mut().find(|r| r.name() == name) {
+            reg.owner = owner.into();
+        }
+        self.owners.insert(name.into(), owner.into());
         self
     }
-
-    /// 工具 → owner 的映射（`Session` 写日志时用；没标的查不到 → 回落工具名）。
     pub fn owners(&self) -> &HashMap<String, String> {
         &self.owners
     }
-
     /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
     ///
     /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
     /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
-    pub fn new(defaults: HashMap<String, toml::Table>) -> Self {
+    pub fn configure(&mut self, config: &crate::Config) -> Result<(), String> {
+        let mut next = self.clone();
+        next.install_core()?;
+        for (kind, options) in [("mcp", &config.mcp), ("command", &config.commands)] {
+            if let Some(spec) = &options.spec {
+                next.filter(kind, spec)?;
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
+    pub(crate) fn install_core(&mut self) -> Result<(), String> {
+        if self.operation("turn/cancel").is_some() {
+            return Ok(());
+        }
+        for &(name, host) in crate::op::CORE {
+            let mut exports = Exports::new();
+            let mut description = String::new();
+            if matches!(name, "context/clear" | "context/compact") {
+                let alias = format!("/{}", name.split_once('/').unwrap().1);
+                description = crate::commands::COMMANDS
+                    .iter()
+                    .find(|(cmd, _)| *cmd == alias)
+                    .unwrap()
+                    .1
+                    .into();
+                exports.insert("command".into(), Export::Alias(alias));
+            }
+            self.insert(Registration {
+                owner: "core".into(),
+                definition: Arc::new(OpDef {
+                    name: name.into(),
+                    description,
+                    parameters: json!({"type":"object"}),
+                    handler: if host {
+                        Handler::Host
+                    } else {
+                        Handler::Immediate
+                    },
+                }),
+                exports,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn builtins(defaults: HashMap<String, toml::Table>) -> Self {
         Self::empty(defaults)
             .tool::<Read>("read")
             .tool::<Edit>("edit")
@@ -119,30 +336,19 @@ impl Registry {
             .tool::<Bash>("bash")
     }
 
-    pub fn names(&self) -> Vec<&str> {
-        self.tools.iter().map(|p| p.name.as_str()).collect()
-    }
-
-    /// 发给模型的 `tools` 数组（OpenAI 线上形状：`{"type": "function", "function": …}`）。
-    ///
-    /// 形状知识就放在这儿（工具层自己出 `definition`），
-    /// llm 层只管把整个数组塞进请求体的 `tools` 键。
-    pub fn specs(&self) -> Vec<Value> {
-        self.tools
+    pub fn names(&self) -> Vec<String> {
+        self.operations
             .iter()
-            .map(|e| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": e.name,
-                        "description": e.description,
-                        "parameters": e.parameters,
-                    }
-                })
-            })
+            .filter_map(|r| r.alias("tool"))
             .collect()
     }
-
+    pub fn specs(&self) -> Vec<Value> {
+        self.operations.iter().filter_map(|r|{
+            let name=r.alias("tool")?;
+            let d=&r.definition;
+            Some(json!({"type":"function","function":{"name":name,"description":d.description,"parameters":d.parameters}}))
+        }).collect()
+    }
     /// 某个工具的 `[tools.<name>]` 配置表（没有就是空表）。
     ///
     /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
@@ -159,7 +365,7 @@ impl Registry {
         ctx.call.origin = "sdk";
         ctx.call.name.clone_from(&tool.name);
         Some(ToolHandle {
-            name: tool.name.clone(),
+            name: name.to_owned(),
             description: tool.description.clone(),
             parameters: tool.parameters.clone(),
             registry: self.clone(),
@@ -169,15 +375,41 @@ impl Registry {
 
     /// 按注册名取一条（`None` = 没这个工具）。
     pub fn get(&self, name: &str) -> Option<&OpDef> {
-        self.tools.iter().find(|plugin| plugin.name == name)
+        self.resolve("tool", name).map(|r| r.definition.as_ref())
     }
 
     /// 查找工具并补齐参数。开始事件和工具看到同一份参数，私有键只交给工具。
-    pub async fn dispatch(&self, name: &str, args: &Value, mut ctx: Ctx) -> OpResult {
+    pub async fn dispatch(&self, name: &str, args: &Value, ctx: Ctx) -> OpResult {
+        let op = self.resolve("tool", name).ok_or_else(|| {
+            OpError(format!(
+                "未知工具: {name}（可用: {}）",
+                self.names().join(", ")
+            ))
+        })?;
+        self.invoke(op, args, ctx).await
+    }
+    pub(crate) async fn invoke(&self, reg: &Registration, args: &Value, mut ctx: Ctx) -> OpResult {
+        let name = reg.name();
+        let tool = &reg.definition;
+        let Handler::Context(call) = &tool.handler else {
+            return err("需要宿主执行");
+        };
+        if ctx.stack.len() >= crate::tools::MAX_TOOL_DEPTH as usize
+            || ctx.stack.iter().any(|item| item == name)
+        {
+            return err(format!("递归操作: {name}"));
+        }
+        ctx.stack.push(name.into());
+        ctx.owner = reg.owner.clone();
+        ctx.driver = None;
+        if ctx.tools.is_none() {
+            ctx.tools = Some(Arc::new(self.clone()));
+        }
         let bus = ctx.ui.bus.clone();
         let origin = ctx.call.origin;
         // SDK 和扩展只发布事实。模型与恢复路径由 Turn 处理可改写的请求和结果。
-        let direct = matches!(origin, "sdk" | "extension");
+        let direct = matches!(origin, "sdk" | "extension") && reg.exports.contains_key("tool");
+        let public = direct || matches!(origin, "model" | "recovery");
         let parent = (direct && !ctx.call.id.is_empty()).then(|| ctx.call.id.clone());
         if direct && let Some(bus) = bus.get() {
             ctx.call.id = bus.id("c");
@@ -198,12 +430,12 @@ impl Registry {
         if direct && interested(Topic::ToolRequested) {
             emit(Topic::ToolRequested, json!({"arguments":args.to_string()}));
         }
-        let result = if let Some(tool) = self.get(name) {
+        let result = {
             let mut args = args.clone();
             if let Some(defaults) = self.defaults.get(name) {
                 inject_arg_defaults(name, defaults, &tool.parameters, &mut args);
             }
-            if !origin.is_empty() && interested(Topic::ToolStarted) {
+            if public && interested(Topic::ToolStarted) {
                 let mut public = args.clone();
                 if let Some(obj) = public.as_object_mut() {
                     obj.retain(|k, _| !k.starts_with('_'));
@@ -211,12 +443,7 @@ impl Registry {
                 emit(Topic::ToolStarted, json!({"arguments":public}));
             }
             ctx.call.name = name.to_owned();
-            catch_tool_panic(name, &tool.call, args, ctx).await
-        } else {
-            err(format!(
-                "未知工具: {name}（可用: {}）",
-                self.names().join(", ")
-            ))
+            catch_tool_panic(name, call, args, ctx).await
         };
         if direct && interested(Topic::ToolCompleted) {
             emit(
@@ -375,7 +602,7 @@ mod tests {
     use serde::Deserialize;
 
     fn builtin() -> Registry {
-        Registry::new(HashMap::new())
+        Registry::builtins(HashMap::new())
     }
 
     /// 默认内置工具的注册名与顺序（`writ` / `bash` 是用户点名改的名，别再改回去）。
@@ -489,7 +716,7 @@ mod tests {
         table.insert("timeout_seconds".into(), toml::Value::Integer(1));
         defaults.insert("bash".into(), table);
 
-        let out = Registry::new(defaults)
+        let out = Registry::builtins(defaults)
             .dispatch("bash", &json!({"command": "sleep 2"}), Ctx::default())
             .await
             .unwrap();
@@ -515,7 +742,7 @@ mod tests {
             toml::Value::Array(vec![toml::Value::String("cmd".into())]),
         );
         defaults.insert("bash".into(), table);
-        let reg = Registry::new(defaults);
+        let reg = Registry::builtins(defaults);
 
         // 模型看到的 schema 里没有 `_shells`
         let spec = reg
@@ -548,7 +775,7 @@ mod tests {
         table.insert("limit".into(), toml::Value::Integer(99)); // 公开参数：schema 里有
         table.insert("nope".into(), toml::Value::Integer(1)); // 谁都不认识 → 不注入
         defaults.insert("read".into(), table);
-        let reg = Registry::new(defaults);
+        let reg = Registry::builtins(defaults);
         let schema = &reg.get("read").unwrap().parameters;
         let defaults = &reg.defaults["read"];
 

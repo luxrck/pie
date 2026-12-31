@@ -29,7 +29,7 @@ __all__ = [
     "LlmError",
     "PieError",
     "Session",
-    "ToolError",
+    "OpError",
     "Registry",
     "Chat",
     "Completion",
@@ -231,7 +231,7 @@ class LlmError(PieError):
 
     status: int | None
 
-class ToolError(PieError): ...
+class OpError(PieError): ...
 
 # ---------------------------------------------------------------- 配置
 

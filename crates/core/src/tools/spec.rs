@@ -153,28 +153,45 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
         defaults.insert("bash".to_string(), table);
     }
 
-    let mut reg = registry.rebuild(defaults);
+    let mut reg = registry;
+    reg.defaults = defaults;
+    let mut keep = enabled_plugins;
     for name in BUILTINS {
-        if !(enabled.contains(&name) || (name == "bash" && restricted)) {
-            continue;
-        }
-        reg = with_builtin(reg, name);
-    }
-    // 可选工具（默认不装）：点名才加，位置在内置之后、动态工具之前。
-    for name in &enabled_extras {
-        reg = with_extra_tool(reg, name);
-    }
-    // 动态注册的工具（插件 / 扩展贡献的）：从全量表里按名字搬过来（定义与调用体一起，别重造）
-    for tool in &registry.tools {
-        if enabled_plugins.iter().any(|n| n == &tool.name) {
-            reg.tools.push(tool.clone());
+        if enabled.contains(&name) || name == "bash" && restricted {
+            if reg.operation(name).is_none() {
+                reg = with_builtin(reg, name);
+            }
+            keep.push(name.into());
         }
     }
-    reg.inherit_notes(&registry);
+    for name in enabled_extras {
+        if reg.operation(name).is_none() {
+            reg = with_extra_tool(reg, name);
+        }
+        keep.push(name.into());
+    }
+    for op in &reg.operations {
+        if op.alias("tool").is_some_and(|alias| keep.contains(&alias)) {
+            keep.push(op.name().into());
+        }
+    }
+    reg.filter("tool", &keep).expect("validated tool names");
+    reg.operations.sort_by_key(|op| {
+        BUILTINS
+            .iter()
+            .chain(&EXTRAS)
+            .position(|n| *n == op.name())
+            .unwrap_or(10)
+    });
     if restricted {
         // description 追加白名单，让模型事先知道边界、少试错
         let allow_txt = allow_cmds.join(", ");
-        if let Some(tool) = reg.tools.iter_mut().find(|p| p.name == "bash") {
+        if let Some(tool) = reg
+            .operations
+            .iter_mut()
+            .find(|p| p.name() == "bash")
+            .map(|op| std::sync::Arc::make_mut(&mut op.definition))
+        {
             tool.description
                 .push_str(&format!("\n本次运行仅允许以这些命令开头: {allow_txt}"));
         }
@@ -199,7 +216,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
 /// - `None`（CLI 不带 `--tools`）→ 原样返回 = **全量**；
 /// - `Some("")`（显式空串）→ **一个工具都没有**（`Registry::empty`）；
 /// - `Some("core")` → 显式全量（核心 + 已加载的动态工具）—— 简称，避免把四个名字抄一遍。
-///   注意「全量」= [`Registry::new`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）+ 动态工具；想要 `exec` 得点名，旧名 `"builtin"` 仍认（warn，等同 `core`）。
+///   注意「全量」= [`Registry::builtins`] 默认集（`read`/`edit`/`writ`/`bash`，**不含 `exec`**）+ 动态工具；想要 `exec` 得点名，旧名 `"builtin"` 仍认（warn，等同 `core`）。
 ///
 /// **`task`（派生 subagent）默认不装**（不是每个会话都要协作能力）：
 /// `"core,task"` 点名才装。旧名字：`hub`（组）与 `board`（白板）**已删**——
@@ -211,11 +228,33 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let Some(spec) = spec.map(str::trim) else {
         return registry;
     };
-    let plugins: Vec<&str> = registry
-        .names()
-        .into_iter()
+    let names = registry.names();
+    let plugins: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
         .filter(|n| !BUILTINS.contains(n) && !EXTRAS.contains(n))
         .collect();
+    if spec.contains('/') || spec.contains(" as ") || spec.contains('*') {
+        let mut reg = registry;
+        let items: Vec<_> = spec.split(',').map(|s| s.trim().to_owned()).collect();
+        for item in &items {
+            let name = item.split_whitespace().next().unwrap_or("");
+            if reg.operation(name).is_some() {
+                continue;
+            }
+            if BUILTINS.contains(&name) {
+                reg = with_builtin(reg, name);
+            }
+            if EXTRAS.contains(&name) {
+                reg = with_extra_tool(reg, name);
+            }
+        }
+        if let Err(e) = reg.filter("tool", &items) {
+            crate::notice::warn(e);
+            reg.filter("tool", &[]).unwrap();
+        }
+        return reg;
+    }
     apply_spec(parse_spec(spec, &plugins), registry)
 }
 
@@ -228,14 +267,18 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
 /// 认得的：组名（`core` / 旧名 `builtin`；`hub` / `board` 是已删名字，有自己的 warn）、
 /// 内置五件、可选工具（`task`）、注册表里已有的动态工具名。
 pub fn unknown_spec_tokens(tokens: &[String], registry: &Registry) -> Vec<String> {
-    let plugins: Vec<&str> = registry
-        .names()
-        .into_iter()
+    let names = registry.names();
+    let plugins: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
         .filter(|n| !BUILTINS.contains(n) && !EXTRAS.contains(n))
         .collect();
     let mut out: Vec<String> = Vec::new();
     for token in tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
-        let known = token == "core"
+        let token = token.split_once(" as ").map_or(token, |p| p.0);
+        let known = registry.operation(token).is_some()
+            || token.ends_with("/*")
+            || token == "core"
             || token == "builtin"
             || token == "hub"
             || token == "board"
@@ -268,7 +311,7 @@ mod tests {
     use std::sync::Arc;
 
     fn builtin() -> Registry {
-        Registry::new(HashMap::new())
+        Registry::builtins(HashMap::new())
     }
 
     #[test]
@@ -402,12 +445,12 @@ mod tests {
         // `return registry`，而全量里没有 exec）。
         let reg = tools_from_spec(Some("core,exec"), builtin());
         assert!(
-            reg.names().contains(&"exec"),
+            reg.get("exec").is_some(),
             "`core,exec` 得真装上 exec：{:?}",
             reg.names()
         );
         assert!(
-            reg.names().contains(&"bash"),
+            reg.get("bash").is_some(),
             "core 那四件照旧：{:?}",
             reg.names()
         );

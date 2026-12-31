@@ -210,7 +210,7 @@ pub(super) fn llm() -> LlmClient {
 }
 
 pub(super) fn registry() -> Registry {
-    Registry::new(Default::default())
+    Registry::builtins(Default::default())
 }
 
 /// 跑一批工具的会话（**暂存**会话：不碰真实的 `~/.pie`，用完自毁）。
@@ -954,11 +954,14 @@ async fn extension_ops_inject_and_send() {
     let handle = child.ctx();
 
     handle
-        .submit(Op::Inject {
-            source: "checks".into(),
-            text: "cargo test: 3 passed".into(),
-            display: false,
-        })
+        .submit(
+            "context/inject",
+            serde_json::json!({
+                "source": "checks",
+                "text": "cargo test: 3 passed",
+                "display": false,
+            }),
+        )
         .unwrap();
     child.drain().await;
     let last = child.session.history().last().cloned().expect("有消息");
@@ -972,10 +975,13 @@ async fn extension_ops_inject_and_send() {
     // 父 → 子 递话：按 `children/<名字>` 解析，落进子的收件箱
     let handle = parent.ctx();
     handle
-        .submit(Op::Send {
-            target: "writer".into(),
-            input: "做完了".into(),
-        })
+        .submit(
+            "inbox/send",
+            serde_json::json!({
+                "target": "writer",
+                "input": "做完了",
+            }),
+        )
         .unwrap();
     parent.drain().await;
     assert_eq!(child.inbox.len(), 1, "子应当收到一条");
@@ -983,10 +989,13 @@ async fn extension_ops_inject_and_send() {
     // 发给自己 → 拒（死循环的种子）
     let parent_name = crate::config::name_of(&parent.session.path);
     handle
-        .submit(Op::Send {
-            target: parent_name,
-            input: "自己".into(),
-        })
+        .submit(
+            "inbox/send",
+            serde_json::json!({
+                "target": parent_name,
+                "input": "自己",
+            }),
+        )
         .unwrap();
     parent.drain().await;
     assert!(parent.inbox.is_empty(), "send 不能发给自己");
@@ -1615,9 +1624,12 @@ fn ui_and_inbox_are_scoped_to_one_session() {
     for session in [&a, &b] {
         session
             .ctx()
-            .submit(crate::op::Op::Notify {
-                text: "hello".into(),
-            })
+            .submit(
+                "ui/notify",
+                serde_json::json!({
+                    "text": "hello",
+                }),
+            )
             .unwrap();
     }
     assert_eq!(recv.try_iter().count(), 1);
@@ -2677,13 +2689,17 @@ async fn queued_ops_land_at_the_apply_point_and_immediate_ones_do_not_wait() {
 
     let receipt = s
         .ctx()
-        .submit(Op::Inject {
-            source: "ext".into(),
-            text: "插一条".into(),
-            display: true,
-        })
+        .submit(
+            "context/inject",
+            serde_json::json!({
+                "source": "ext",
+                "text": "插一条",
+                "display": true,
+            }),
+        )
         .unwrap();
-    assert_eq!(receipt, crate::Receipt::Queued);
+    assert_eq!(receipt.state(), "queued");
+    assert!(receipt.await.is_err());
     assert_eq!(
         s.session.context().messages().len(),
         2,
@@ -2697,15 +2713,18 @@ async fn queued_ops_land_at_the_apply_point_and_immediate_ones_do_not_wait() {
         "apply point 之后多了一条注入消息"
     );
 
-    let receipt = s.ctx().submit(Op::Cancel).unwrap();
-    assert_eq!(receipt, crate::Receipt::Applied);
+    let receipt = s
+        .ctx()
+        .submit("turn/cancel", serde_json::json!({}))
+        .unwrap();
+    receipt.await.unwrap();
     assert!(s.cancel.is_cancelled(), "cancel 是立即档");
 }
 
 /// 未知操作在提交时拒绝。
 #[test]
 fn unknown_ops_are_rejected() {
-    assert!(Op::parse("rm_rf", json!({})).is_err());
+    assert!(session().ctx().submit("rm_rf", json!({})).is_err());
 }
 
 /// 同步订阅者可以**否决**一次工具调用：`Err(理由)` → 那次调用**不执行**，
@@ -2870,8 +2889,8 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn completed_event_cannot_reject_or_change_status() {
+#[tokio::test]
+async fn completed_event_cannot_reject_or_change_status() {
     let s = session();
     let _sub = s
         .on("turn/completed", |event, _| {
@@ -2883,6 +2902,7 @@ fn completed_event_cannot_reject_or_change_status() {
         .bus
         .clone()
         .dispatch(Topic::TurnCompleted, json!({"status":"completed"}), false)
+        .await
         .unwrap();
     assert_eq!(ev.data["status"], "completed");
 }
@@ -4642,7 +4662,7 @@ mod audit_replay {
                     &self.0,
                     &self.1,
                     LlmClient::new(&self.0).unwrap(),
-                    Registry::new(Default::default()),
+                    Registry::builtins(Default::default()),
                 )
                 .unwrap()
         }
@@ -4652,7 +4672,7 @@ mod audit_replay {
                 &self.1,
                 Some(&self.1.root.join(name)),
                 LlmClient::new(&self.0).unwrap(),
-                Registry::new(Default::default()),
+                Registry::builtins(Default::default()),
             )
         }
         fn roundtrip(&self, mut agent: Pie) {
@@ -4677,16 +4697,19 @@ mod audit_replay {
         let (tx, rx) = std::sync::mpsc::channel();
         let _cancel = pie
             .on("step/started", |_, ctx| {
-                ctx.submit(Op::Cancel)?;
+                ctx.submit("turn/cancel", serde_json::json!({}))?;
                 Ok(())
             })
             .unwrap();
         let _state = pie
             .on("step/completed", |_, ctx| {
                 ctx.state.set("last", json!(7));
-                ctx.submit(Op::SetThinking {
-                    thinking: "low".into(),
-                })?;
+                ctx.submit(
+                    "thinking/set",
+                    serde_json::json!({
+                        "thinking": "low",
+                    }),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -5078,17 +5101,26 @@ mod audit_replay {
         let _ops = pie
             .on("step/completed", |event, ctx| {
                 if event.data["step"] == 1 {
-                    ctx.submit(Op::SetModel {
-                        model: "next".into(),
-                    })?;
-                    ctx.submit(Op::SetThinking {
-                        thinking: "high".into(),
-                    })?;
-                    ctx.submit(Op::Inject {
-                        source: "test".into(),
-                        text: "after tools".into(),
-                        display: true,
-                    })?;
+                    ctx.submit(
+                        "model/set",
+                        serde_json::json!({
+                            "model": "next",
+                        }),
+                    )?;
+                    ctx.submit(
+                        "thinking/set",
+                        serde_json::json!({
+                            "thinking": "high",
+                        }),
+                    )?;
+                    ctx.submit(
+                        "context/inject",
+                        serde_json::json!({
+                            "source": "test",
+                            "text": "after tools",
+                            "display": true,
+                        }),
+                    )?;
                 }
                 Ok(())
             })
@@ -5836,7 +5868,7 @@ mod audit_replay {
             &c.1,
             None,
             LlmClient::new(&c.0).unwrap(),
-            Registry::new(Default::default()),
+            Registry::builtins(Default::default()),
         );
         s.push("before clear");
         s.append(Message::assistant("done"));
@@ -6220,7 +6252,7 @@ mod audit_replay {
                     &c.0,
                     &c.1,
                     LlmClient::new(&c.0).unwrap(),
-                    Registry::new(Default::default()),
+                    Registry::builtins(Default::default()),
                 )
                 .unwrap()
         };
@@ -6306,7 +6338,7 @@ mod audit_replay {
             &c.1,
             None,
             LlmClient::new(&c.0).unwrap(),
-            Registry::new(Default::default()),
+            Registry::builtins(Default::default()),
         );
         s.push("Q");
         s.append(Message::assistant("reply"));
@@ -6396,7 +6428,7 @@ mod audit_replay {
             &c.1,
             None,
             LlmClient::new(&c.0).unwrap(),
-            Registry::new(Default::default()),
+            Registry::builtins(Default::default()),
         );
         s.push("Q1");
         add_step(&mut s, "t1", "first\noriginal\nlast");
@@ -6433,4 +6465,152 @@ mod audit_replay {
         clear(&mut child).await.unwrap();
         c.roundtrip(child);
     }
+}
+
+#[tokio::test]
+async fn operation_exports_are_atomic_and_independent() {
+    use crate::Export::{Alias, Default as Auto};
+    let mut reg = registry();
+    let mut memory = Registry::new("memory");
+    let call: crate::tools::CallFn = Arc::new(|args, ctx| {
+        Box::pin(async move { Ok(json!({"name":ctx.call.name,"args":args}).into()) })
+    });
+    memory.define("search","find",json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}),call.clone(),[("tool".into(),Auto),("command".into(),Auto),("mcp".into(),Auto)].into()).unwrap();
+    memory
+        .define(
+            "stats",
+            "count",
+            json!({}),
+            call.clone(),
+            [("command".into(), Alias("/stats".into()))].into(),
+        )
+        .unwrap();
+    reg.merge(memory).unwrap();
+    let mut extra = Registry::default();
+    extra
+        .define("new", "", json!({}), call.clone(), Default::default())
+        .unwrap();
+    extra
+        .define(
+            "memory_search",
+            "",
+            json!({}),
+            call,
+            [("tool".into(), Auto)].into(),
+        )
+        .unwrap();
+    let err = reg.merge(extra).unwrap_err();
+    assert!(err.contains("memory/search") && err.contains("memory_search"));
+    assert!(reg.operation("new").is_none());
+    let mut reg = crate::tools::tools_from_spec(Some("memory/search as find"), reg);
+    assert_eq!(reg.names(), ["find"]);
+    assert_eq!(
+        reg.resolve("mcp", "memory__search").unwrap().name(),
+        "memory/search"
+    );
+    let op = reg
+        .command("/memory search \"架构 设计\" --limit 10")
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.method, "memory/search");
+    assert_eq!(op.params, json!({"query":"架构 设计","limit":10}));
+    assert!(reg.command("/memory search xx --limit bad").is_err());
+    assert_eq!(
+        reg.command("/stats").unwrap().unwrap().method,
+        "memory/stats"
+    );
+    let mut config = Config::default();
+    config.commands.spec = Some(vec!["memory/search as a".into()]);
+    reg.configure(&config).unwrap();
+    assert!(reg.command("/stats").unwrap().is_none());
+    assert!(reg.command("/compact").unwrap().is_none());
+    assert_eq!(reg.command("/a search").unwrap().unwrap().method, op.method);
+    let mut p = session();
+    p.tools(reg);
+    assert_eq!(p.apply(op).await.unwrap().content["args"]["limit"], 10);
+    assert_eq!(
+        p.ctx()
+            .submit("memory/stats", json!({}))
+            .unwrap()
+            .await
+            .unwrap()
+            .content["name"],
+        "memory/stats"
+    );
+    assert!(p.ctx().submit("find", json!({})).is_err());
+}
+
+#[tokio::test]
+async fn operation_receipts_drive_idle_sessions_and_stop_on_close() {
+    let mut p = session();
+    let mut reg = Registry::new("memory");
+    reg.define(
+        "hang",
+        "",
+        json!({}),
+        Arc::new(|_, _| Box::pin(std::future::pending())),
+        Default::default(),
+    )
+    .unwrap();
+    p.tools(reg);
+    let pie = Arc::new(tokio::sync::Mutex::new(p));
+    let ctx = Ctx::client(&pie).await;
+    let receipt = ctx.submit("model/set", json!({"model":"next"})).unwrap();
+    assert_eq!(receipt.state(), "pending");
+    receipt.await.unwrap();
+    assert_eq!(pie.lock().await.config.model, "next");
+    let hang = ctx.submit("memory/hang", json!({})).unwrap();
+    drop(pie);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), hang)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(ctx.submit("context/clear", json!({})).is_err());
+}
+
+#[tokio::test]
+async fn operation_listeners_edit_in_order_and_notifications_cannot_spoof_core() {
+    let mut p = session();
+    let mut r = Registry::new("memory");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    r.on("memory/updated", move |ev, _| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            tx.send(ev.data.clone()).unwrap();
+            Ok(())
+        })
+    })
+    .unwrap();
+    r.on("input/submitted", |ev, ctx| {
+        Box::pin(async move {
+            assert!(ctx.emit("turn/completed", json!({})).is_err());
+            assert!(ctx.emit("other/updated", json!({})).is_err());
+            ctx.emit("memory/updated", json!({"i":1}))?;
+            ctx.emit("memory/updated", json!({"i":2}))?;
+            tokio::task::yield_now().await;
+            ev.data["input"] = "one".into();
+            Ok(())
+        })
+    })
+    .unwrap();
+    r.on("input/submitted", |ev, _| {
+        Box::pin(async move {
+            assert_eq!(ev.data["input"], "one");
+            ev.data["input"] = "two".into();
+            Ok(())
+        })
+    })
+    .unwrap();
+    p.tools(r);
+    let mut input = "start".to_owned();
+    p.bus.input(&mut input, None).await.unwrap();
+    assert_eq!(input, "two");
+    for i in [1, 2] {
+        assert_eq!(rx.recv().await.unwrap()["i"], i);
+    }
+    let bus = p.bus.clone();
+    drop(p);
+    assert_eq!(bus.listener_count(), 0);
 }

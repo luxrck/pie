@@ -1,6 +1,6 @@
 # Pie 的事件与操作
 
-扩展通过 `pie.on(filter, callback)` 订阅事件，通过 `ctx.submit(op)` 请求宿主执行操作。
+扩展通过 `pie.on(filter, callback)` 订阅事件，通过 `ctx.submit(method, params)` 请求宿主执行操作。
 工具和事件处理器共享 [Ctx](../crates/core/src/ctx.rs)，其中 `ctx.session` 是当前会话的只读快照。
 调用方不需要持有可写会话，也不应从回调重新获取同一个 Pie 的锁。
 
@@ -43,7 +43,7 @@ let _sub = pie.on("tool/requested", |event, ctx| {
 })?;
 
 let _status = pie.on("turn/completed", |_, ctx| {
-    ctx.submit(Op::Notify { text: "本轮已结束".into() })?;
+    ctx.submit("ui/notify", serde_json::json!({"text":"本轮已结束"}))?;
     Ok(())
 })?;
 ```
@@ -99,15 +99,15 @@ Rust 对应 `event.replace_history = true`。替换范围包括原 system 消息
 
 ## 操作
 
-[Op](../crates/core/src/op.rs) 描述操作和参数。Rust 使用枚举，Python 使用 `ctx.submit("model/set", model="…")`，
+[Op](../crates/core/src/op.rs) 描述操作和参数。Rust 使用 `Op { method, params }`，Python 使用 `ctx.submit("model/set", model="…")`，
 WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。Python 工具的第一个位置参数
 标注为 `ctx: pie.Ctx` 即可由宿主注入，不会出现在工具 schema 中。
 
 | 时机 | 操作 | 回执 |
 | --- | --- | --- |
-| 立即 | `turn/cancel`、`ui/notify`、`ui/status`、`ui/progress`、`tab/open`、`tab/update`、`tab/focus`、`tab/close` | `Applied`，UI 表示已投递 |
-| 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | `Answer`，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
-| 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `Queued`，实际生效看事件或诊断 |
+| 立即 | `turn/cancel`、`ui/notify`、`ui/status`、`ui/progress`、`tab/open`、`tab/update`、`tab/focus`、`tab/close` | `applied`，UI 表示已投递 |
+| 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
+| 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `queued`，实际生效看事件或诊断 |
 
 队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
 `inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.extension(owner)` 和

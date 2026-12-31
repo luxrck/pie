@@ -6,6 +6,165 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use crate::Ctx;
+use crate::sync::LockExt;
+use futures_util::FutureExt;
+use tokio::sync::mpsc;
+type AsyncListener = dyn for<'a> Fn(&'a mut Event, Ctx) -> futures_util::future::BoxFuture<'a, Result<(), String>>
+    + Send
+    + Sync;
+#[derive(Clone)]
+pub(crate) struct ListenerDef {
+    owner: String,
+    topic: String,
+    run: Arc<AsyncListener>,
+}
+impl std::fmt::Debug for ListenerDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("listener")
+            .field(&self.owner)
+            .field(&self.topic)
+            .finish()
+    }
+}
+impl crate::Registry {
+    pub fn on<F>(&mut self, topic: &str, run: F) -> Result<(), String>
+    where
+        F: for<'a> Fn(
+                &'a mut Event,
+                Ctx,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), String>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let owner = self
+            .namespace()
+            .ok_or("监听器需要具名 Registry")?
+            .to_string();
+        if !crate::tools::valid_tool_name(&owner) || crate::op::reserved(&owner) {
+            return Err(format!("非法扩展名: {owner}"));
+        }
+        if !Topic::valid(topic)
+            && !topic.split_once('/').is_some_and(|(domain, name)| {
+                !crate::op::reserved(domain)
+                    && crate::tools::valid_tool_name(domain)
+                    && (name == "*" || crate::tools::valid_tool_name(name))
+            })
+        {
+            return Err(format!("未知事件 {topic}"));
+        }
+        self.listeners.push(ListenerDef {
+            owner,
+            topic: topic.into(),
+            run: Arc::new(run),
+        });
+        Ok(())
+    }
+}
+impl ListenerDef {
+    async fn invoke(
+        &self,
+        ev: &mut Event,
+        mut ctx: Ctx,
+    ) -> Result<Result<(), String>, Box<dyn std::any::Any + Send>> {
+        ctx.owner.clone_from(&self.owner);
+        ctx.call.name.clone_from(&self.owner);
+        ctx.call.origin = "extension";
+        std::panic::AssertUnwindSafe(async { (self.run)(ev, ctx).await })
+            .catch_unwind()
+            .await
+    }
+}
+type Notice = (ListenerDef, Event, Arc<Ctx>);
+impl EventBus {
+    pub(crate) fn bind(&self, registry: &crate::Registry) -> Vec<Subscription> {
+        registry
+            .listeners
+            .iter()
+            .map(|l| self.register(&l.topic, Callback::Async(l.clone())))
+            .collect()
+    }
+    fn enqueue(&self, listener: ListenerDef, ev: Event, ctx: Arc<Ctx>) -> Result<(), String> {
+        let mut queue = self.inner.queue.lock_ok();
+        if queue.as_ref().is_none_or(|tx| tx.is_closed()) {
+            let (tx, mut rx) = mpsc::channel::<Notice>(256);
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|_| "异步通知需要运行时")?;
+            runtime.spawn(async move {
+                while let Some((listener, mut event, ctx)) = rx.recv().await {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        listener.invoke(&mut event, (*ctx).clone()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(()))) => (),
+                        Ok(Ok(Err(reason))) => crate::notice::warn(format!(
+                            "{} {}: {reason}",
+                            listener.owner,
+                            event.name()
+                        )),
+                        _ => crate::notice::warn(format!(
+                            "{} {} 通知超时或异常",
+                            listener.owner,
+                            event.name()
+                        )),
+                    }
+                }
+            });
+            *queue = Some(tx);
+        }
+        queue
+            .as_ref()
+            .unwrap()
+            .try_send((listener, ev, ctx))
+            .map_err(|_| "异步通知队列已满".into())
+    }
+}
+impl Ctx {
+    pub fn emit(&self, name: &str, data: Value) -> Result<(), String> {
+        let (domain, key) = name.split_once('/').ok_or("事件需要命名空间")?;
+        if domain != self.owner
+            || crate::op::reserved(domain)
+            || !crate::tools::valid_tool_name(key)
+            || !data.is_object()
+        {
+            return Err(format!("无权发布或事件格式无效: {name}"));
+        }
+        let bus = self.ui.bus.get().ok_or("会话已关闭")?;
+        let targets: Vec<_> = bus
+            .inner
+            .listeners
+            .read_ok()
+            .iter()
+            .filter_map(|(_, filter, cb)| match cb {
+                Callback::Async(l)
+                    if filter == name
+                        || filter == "*"
+                        || filter.strip_suffix("/*") == Some(domain) =>
+                {
+                    Some(l.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let ctx = bus.inner.ctx.read_ok().clone().ok_or("会话已关闭")?;
+        for l in targets {
+            bus.enqueue(
+                l,
+                Event {
+                    topic: Topic::Custom,
+                    custom: Some(name.into()),
+                    data: data.clone(),
+                    messages: vec![],
+                    replace_history: false,
+                },
+                ctx.clone(),
+            )?;
+        }
+        Ok(())
+    }
+}
 use crate::llm::Message;
 use crate::sync::{ReadExt, WriteExt};
 use serde::Serialize;
@@ -42,6 +201,7 @@ pub struct EventBus {
 #[derive(Debug, Clone)]
 pub struct Event {
     pub topic: Topic,
+    custom: Option<String>,
     pub data: serde_json::Value,
     pub messages: Vec<Message>,
     /// step/started only. Send messages instead of the session history (including system).
@@ -49,8 +209,8 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn name(&self) -> &'static str {
-        self.topic.name()
+    pub fn name(&self) -> &str {
+        self.custom.as_deref().unwrap_or(self.topic.name())
     }
     pub fn to_value(&self) -> serde_json::Value {
         let mut data = self.data.clone();
@@ -82,6 +242,7 @@ type Sink = dyn Fn(&Fact) + Send + Sync;
 #[derive(Clone)]
 enum Callback {
     Extension(Arc<Handler>),
+    Async(ListenerDef),
     Final(Arc<Sink>),
 }
 
@@ -89,6 +250,7 @@ enum Callback {
 struct BusInner {
     listeners: RwLock<Vec<(u64, String, Callback)>>,
     next_id: AtomicU64,
+    queue: std::sync::Mutex<Option<mpsc::Sender<Notice>>>,
     ctx: RwLock<Option<Arc<Ctx>>>,
 }
 
@@ -211,10 +373,10 @@ impl EventBus {
 macro_rules! topics {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
-        pub enum Topic { $(#[serde(rename=$name)] $variant),+ }
+        pub enum Topic { Custom, $(#[serde(rename=$name)] $variant),+ }
         impl Topic {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-            pub fn name(self) -> &'static str { match self { $(Self::$variant => $name),+ } }
+            pub fn name(self) -> &'static str { match self { Self::Custom=>"extension/notification", $(Self::$variant => $name),+ } }
         }
     }
 }
@@ -308,24 +470,28 @@ impl EventBus {
         }
     }
 
-    pub(crate) fn input(
+    pub(crate) async fn input(
         &self,
         input: &mut String,
         mode: Option<crate::config::FollowUpMode>,
     ) -> Result<(), String> {
-        let mut ev = self.dispatch(
-            Topic::InputSubmitted,
-            json!({"input":input,"mode":mode}),
-            true,
-        )?;
+        let mut ev = self
+            .dispatch(
+                Topic::InputSubmitted,
+                json!({"input":input,"mode":mode}),
+                true,
+            )
+            .await?;
         if let Value::String(text) = ev.data["input"].take() {
             *input = text;
         }
         Ok(())
     }
 
-    pub(crate) fn step(&self, id: &str, step: usize) -> Result<Event, String> {
-        let input = self.dispatch(Topic::StepStarted, json!({"turn_id":id,"step":step}), true)?;
+    pub(crate) async fn step(&self, id: &str, step: usize) -> Result<Event, String> {
+        let input = self
+            .dispatch(Topic::StepStarted, json!({"turn_id":id,"step":step}), true)
+            .await?;
         if input.replace_history {
             if input.messages.is_empty()
                 || input.messages.iter().any(|m| {
@@ -397,12 +563,16 @@ impl EventBus {
 
     pub(crate) fn emit(&self, topic: Topic, data: impl FnOnce() -> serde_json::Value) {
         if self.interested(topic) {
-            let _ = self.dispatch(topic, data(), false);
+            // Read-only dispatch only enqueues async listeners. It must never suspend.
+            self.dispatch(topic, data(), false)
+                .now_or_never()
+                .expect("notification blocked")
+                .ok();
         }
     }
 
     /// Collect edits locally, then publish once. Input and step context are private.
-    pub(crate) fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         topic: Topic,
         data: serde_json::Value,
@@ -419,6 +589,7 @@ impl EventBus {
             .collect();
         let mut ev = Event {
             topic,
+            custom: None,
             data,
             messages: vec![],
             replace_history: false,
@@ -435,7 +606,7 @@ impl EventBus {
         let parsed = if topic == ToolRequested
             && targets
                 .iter()
-                .any(|cb| matches!(cb, Callback::Extension(_)))
+                .any(|cb| matches!(cb, Callback::Extension(_) | Callback::Async(_)))
         {
             ev.data["arguments"]
                 .as_str()
@@ -448,11 +619,26 @@ impl EventBus {
             .as_ref()
             .map(|args| std::mem::replace(&mut ev.data["arguments"], args.clone()));
         for cb in &targets {
-            let Callback::Extension(f) = cb else { continue };
+            if matches!(cb, Callback::Final(_)) {
+                continue;
+            }
             let ctx =
                 ctx.get_or_insert_with(|| self.inner.ctx.read_ok().clone().unwrap_or_default());
             let mut next = ev.clone();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut next, ctx))) {
+            let outcome = match cb {
+                Callback::Extension(f) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut next, ctx)))
+                }
+                Callback::Async(l) if editable => l.invoke(&mut next, (**ctx).clone()).await,
+                Callback::Async(l) => {
+                    if let Err(e) = self.enqueue(l.clone(), next, ctx.clone()) {
+                        crate::notice::warn(e);
+                    }
+                    continue;
+                }
+                Callback::Final(_) => unreachable!(),
+            };
+            match outcome {
                 Ok(Ok(())) if editable => match topic {
                     InputSubmitted => {
                         if next.data["input"].is_string() {
@@ -525,8 +711,8 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn panicking_listener_cannot_leave_a_partial_rewrite() {
+    #[tokio::test]
+    async fn panicking_listener_cannot_leave_a_partial_rewrite() {
         let bus = EventBus::new();
         let _bad = bus
             .on("*", |event, _| {
@@ -541,13 +727,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             bus.dispatch(Topic::ToolRequested, json!({"name":"bash"}), true)
+                .await
                 .unwrap_err(),
             "bash"
         );
     }
 
-    #[test]
-    fn listener_can_own_another_subscription() {
+    #[tokio::test]
+    async fn listener_can_own_another_subscription() {
         let bus = EventBus::new();
         let child = bus.on("*", |_, _| Ok(())).unwrap();
         let outer = bus
@@ -560,8 +747,8 @@ mod tests {
         assert_eq!(bus.listener_count(), 0);
     }
 
-    #[test]
-    fn bus_fans_out_and_drops_the_subscription() {
+    #[tokio::test]
+    async fn bus_fans_out_and_drops_the_subscription() {
         let bus = EventBus::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut subs = Vec::new();
@@ -585,8 +772,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn names_are_validated_and_raw_requests_preserved() {
+    #[tokio::test]
+    async fn names_are_validated_and_raw_requests_preserved() {
         let bus = EventBus::new();
         assert!(bus.on("tool_call", |_, _| Ok(())).is_err());
         assert!(bus.sink("content_delta", |_| {}).is_err());
@@ -607,6 +794,7 @@ mod tests {
         let raw = json!({"name":"bash","call_id":"original","arguments":"{}"});
         let event = bus
             .dispatch(Topic::ToolRequested, raw.clone(), true)
+            .await
             .unwrap();
         assert_eq!(event.data["name"], "read");
         assert_eq!(event.data["call_id"], "original");
@@ -614,8 +802,8 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[0].data, raw);
     }
 
-    #[test]
-    fn only_extensions_see_temporary_messages() {
+    #[tokio::test]
+    async fn only_extensions_see_temporary_messages() {
         let bus = EventBus::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
@@ -632,18 +820,20 @@ mod tests {
             .unwrap();
         let step = bus
             .dispatch(Topic::StepStarted, json!({"step":1}), true)
+            .await
             .unwrap();
         assert!(step.replace_history);
         assert_eq!(step.messages.len(), 1);
         bus.dispatch(Topic::InputSubmitted, json!({"input":"private"}), true)
+            .await
             .unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].data, json!({"step":1}));
     }
 
-    #[test]
-    fn subscribing_from_inside_a_listener_does_not_deadlock() {
+    #[tokio::test]
+    async fn subscribing_from_inside_a_listener_does_not_deadlock() {
         let bus = EventBus::new();
         let inside = bus.weak();
         let kept = Arc::new(Mutex::new(Vec::new()));
@@ -659,8 +849,8 @@ mod tests {
         assert_eq!(bus.listener_count(), 2);
     }
 
-    #[test]
-    fn subscription_filters_by_name_and_keep_alive_does_not_own() {
+    #[tokio::test]
+    async fn subscription_filters_by_name_and_keep_alive_does_not_own() {
         let bus = EventBus::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let owning = bus
@@ -674,8 +864,8 @@ mod tests {
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Topic::MessageDelta]);
     }
 
-    #[test]
-    fn topic_names_match_the_wire() {
+    #[tokio::test]
+    async fn topic_names_match_the_wire() {
         let mut seen = std::collections::HashSet::new();
         for &topic in Topic::ALL {
             assert!(seen.insert(topic.name()));

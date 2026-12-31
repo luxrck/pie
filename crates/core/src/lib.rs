@@ -171,3 +171,5 @@ pub mod frontend {
 mod test_env;
 
 pub use tools::{OpDef, OpError, OpResult, Operation, Output, Registry};
+
+pub use tools::{Export, Exports, Handler, Registration};

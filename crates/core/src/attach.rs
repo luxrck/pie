@@ -66,8 +66,9 @@ impl Attach<'_> {
         config: &config::Config,
         storage: &crate::Storage,
         llm: LlmClient,
-        registry: Registry,
+        mut registry: Registry,
     ) -> Result<Pie, String> {
+        registry.configure(config)?;
         let dir = match self {
             Self::Temp => return Ok(Pie::build(config, storage, None, llm, registry)),
             Self::New => None,

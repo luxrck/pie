@@ -519,7 +519,7 @@ fn build_registry(config: &config::Config, storage: &pie::Storage, cli: &Cli) ->
     //
     // ⚠ 顺序要紧：`--tools` 里非内置的名字要先跟动态工具对（对上 = 放行该工具，
     // 对不上 = shell 子命令白名单），所以动态工具得先装、名字先知道。
-    let registry = Registry::new(config.tool_defaults());
+    let registry = Registry::builtins(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
     let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
     // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
@@ -1609,7 +1609,7 @@ mod tests {
     fn result_text_covers_the_three_modes() {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
-        let tools = pie::tools::Registry::new(Default::default());
+        let tools = pie::tools::Registry::builtins(Default::default());
         let agent = pie::Attach::Temp
             .open(
                 pie::Host::Process,
@@ -1674,7 +1674,7 @@ mod tests {
             ..config::Config::default()
         };
         let llm = pie::llm::LlmClient::new(&config).expect("client");
-        let tools = pie::tools::Registry::new(Default::default());
+        let tools = pie::tools::Registry::builtins(Default::default());
 
         let agent =
             open_session(&config, &storage, true, None, llm, tools).expect("`-r` 没有历史不算失败");

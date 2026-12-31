@@ -349,6 +349,11 @@ pub struct ToolsConfig {
     pub defaults: HashMap<String, toml::Table>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExportConfig {
+    pub spec: Option<Vec<String>>,
+}
+
 impl ToolsConfig {
     /// `spec` 拼成 `--tools` 的口径（逗号串）。
     ///
@@ -744,6 +749,8 @@ pub struct Config {
     pub max_retry_delay_seconds: f64,
     pub theme: String,
     pub follow_up: FollowUpMode,
+    pub commands: ExportConfig,
+    pub mcp: ExportConfig,
     /// `[tools]` 段：装哪些工具（`spec`）+ 同批是否并行（`parallel`）+ 每工具默认参数（`defaults`）。
     pub tools: ToolsConfig,
     /// `[python]`：解释器（现在只有 `exec` 用它）。
@@ -823,6 +830,8 @@ impl Default for Config {
             theme: "catppuccin".to_string(),
             follow_up: FollowUpMode::default(),
             tools: ToolsConfig::default(),
+            commands: Default::default(),
+            mcp: Default::default(),
             python: PythonConfig::default(),
             tui: TuiConfig::default(),
             files: FilesConfig::default(),
@@ -1250,6 +1259,21 @@ impl Config {
             );
         }
         put("tools", V::Table(tools));
+        for (key, options) in [("commands", &self.commands), ("mcp", &self.mcp)] {
+            if let Some(spec) = &options.spec {
+                put(
+                    key,
+                    V::Table(
+                        [(
+                            "spec".to_owned(),
+                            V::Array(spec.iter().cloned().map(V::String).collect()),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                );
+            }
+        }
         let mut python = toml::map::Map::new();
         if let Some(interpreter) = &self.python.interpreter {
             python.insert("interpreter".to_string(), V::String(interpreter.clone()));

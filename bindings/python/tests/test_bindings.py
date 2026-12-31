@@ -292,7 +292,7 @@ def test_config_defaults_and_repr_masks_key():
 def test_exception_hierarchy():
     assert issubclass(pie.ConfigError, pie.PieError)
     assert issubclass(pie.LlmError, pie.PieError)
-    assert issubclass(pie.ToolError, pie.PieError)
+    assert issubclass(pie.OpError, pie.PieError)
     assert issubclass(pie.PieError, Exception)
 
 

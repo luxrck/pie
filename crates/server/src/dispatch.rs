@@ -620,16 +620,16 @@ impl Connection {
                 let models = self.models.clone();
                 let out = self.output.clone();
                 let id = id.clone();
-                let save = matches!(op, pie_core::Op::Clear);
-                let model = matches!(op, pie_core::Op::SetModel { .. });
-                let compact = matches!(op, pie_core::Op::Compact);
+                let save = method == "context/clear";
+                let model = method == "model/set";
+                let compact = method == "context/compact";
                 if compact || save {
                     s.cancel.reset();
                 }
                 self.closing.spawn(async move {
                     let result = async {
                         let before = s.session.compactions().len();
-                        s.apply(op).await?;
+                        s.apply(op).await.map_err(|e| e.to_string())?;
                         let folded = s
                             .session
                             .compactions()

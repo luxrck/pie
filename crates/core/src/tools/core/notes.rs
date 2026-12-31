@@ -14,10 +14,10 @@ pub type SystemNote = Arc<dyn Fn(&SystemNoteContext<'_>) -> Option<String> + Sen
 
 #[derive(Clone, Default)]
 pub(super) struct Notes {
-    tools: BTreeMap<String, SystemNote>,
+    pub(super) tools: BTreeMap<String, SystemNote>,
     // Keep the declaration on each contributing tool so filtering the last one removes the group.
-    groups: BTreeMap<String, (String, Option<String>)>,
-    extensions: BTreeMap<String, SystemNote>,
+    pub(super) groups: BTreeMap<String, (String, Option<String>)>,
+    pub(super) extensions: BTreeMap<String, SystemNote>,
 }
 
 impl std::fmt::Debug for Notes {
@@ -38,33 +38,9 @@ fn evaluate(f: &SystemNote, ctx: &SystemNoteContext<'_>) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-impl Notes {
-    pub(super) fn extensions_only(&self) -> Self {
-        Self {
-            extensions: self.extensions.clone(),
-            ..Default::default()
-        }
-    }
-}
-
 impl Registry {
-    // Filtering rebuilds builtins and clones dynamic tools. Preserve explicit overrides
-    // for both, without holding references to disabled Python callbacks.
-    pub(crate) fn inherit_notes(&mut self, source: &Registry) {
-        for tool in &self.tools {
-            let name = &tool.name;
-            if let Some(note) = source.notes.tools.get(name) {
-                self.notes.tools.insert(name.clone(), note.clone());
-            }
-            if let Some(group) = source.notes.groups.get(name) {
-                self.notes.groups.insert(name.clone(), group.clone());
-            }
-        }
-    }
-
-    /// Attach a host-generated note without changing the model-facing function schema.
     pub fn note(mut self, name: &str, note: SystemNote) -> Self {
-        assert!(self.get(name).is_some(), "unknown tool: {name}");
+        assert!(self.operation(name).is_some(), "unknown tool: {name}");
         self.notes.tools.insert(name.to_owned(), note);
         self
     }
@@ -109,7 +85,8 @@ impl Registry {
         for (name, note) in &events {
             groups.entry(name).or_default().0 = Some(note.clone());
         }
-        for name in self.names() {
+        for alias in self.names() {
+            let name = &self.get(&alias).unwrap().name;
             let dst = if let Some((ext, note)) = self.notes.groups.get(name) {
                 let group = groups.entry(ext).or_default();
                 if group.0.is_none() {
@@ -123,7 +100,7 @@ impl Registry {
                 continue;
             };
             let ctx = SystemNoteContext {
-                name,
+                name: &alias,
                 cwd,
                 config: self.defaults.get(name).unwrap_or(&empty),
                 state,

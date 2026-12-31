@@ -745,7 +745,7 @@ impl Pie {
 /// 先装表、再裁：上面那条“内置那几件”的默认值（`read` 的 `_max_image_bytes` 等）
 /// 在 `tool_defaults()` 里算好，裁的时候跟着 `defaults` 走。
 fn configured_tools(config: &Config) -> Registry {
-    let registry = Registry::new(config.tool_defaults());
+    let registry = Registry::builtins(config.tool_defaults());
     crate::tools::tools_from_spec(config.tools.spec_joined().as_deref(), registry)
 }
 
@@ -756,7 +756,7 @@ pub trait IntoTools {
 
 impl IntoTools for &str {
     fn into_tools(self, defaults: HashMap<String, toml::Table>) -> Registry {
-        crate::tools::tools_from_spec(Some(self), Registry::new(defaults))
+        crate::tools::tools_from_spec(Some(self), Registry::builtins(defaults))
     }
 }
 
@@ -1798,8 +1798,8 @@ mod tests {
         assert!(pie.on("*", |_, _| Ok(())).is_ok());
     }
 
-    #[test]
-    fn sdk_on_can_rewrite_a_tool_call() {
+    #[tokio::test]
+    async fn sdk_on_can_rewrite_a_tool_call() {
         let dir = std::env::temp_dir().join(format!("pie-sdk-rewrite-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
@@ -1823,6 +1823,7 @@ mod tests {
                 serde_json::json!({"name":"bash","arguments":"{}"}),
                 true,
             )
+            .await
             .unwrap();
         assert_eq!(ev.data["arguments"], r#"{"command":"ls"}"#);
         let _ = std::fs::remove_dir_all(&dir);

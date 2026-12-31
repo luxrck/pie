@@ -134,7 +134,7 @@ pub(crate) fn registry_from_py(
     if let Ok(spec) = value.extract::<String>() {
         return Ok(pie_cu::tool::from_spec(
             Some(&spec),
-            Registry::new(config.tool_defaults()),
+            Registry::builtins(config.tool_defaults()),
         ));
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
@@ -148,7 +148,7 @@ pub(crate) fn registry_from_py(
 pub(crate) fn configured_tools(config: &pie::config::Config) -> Registry {
     pie_cu::tool::from_spec(
         config.tools.spec_joined().as_deref(),
-        Registry::new(config.tool_defaults()),
+        Registry::builtins(config.tool_defaults()),
     )
 }
 
@@ -173,7 +173,7 @@ impl PyRegistry {
     #[staticmethod]
     fn builtins(config: &PyConfig) -> Self {
         Self {
-            inner: Registry::new(config.inner.tool_defaults()),
+            inner: Registry::builtins(config.inner.tool_defaults()),
         }
     }
 
@@ -185,7 +185,7 @@ impl PyRegistry {
     fn from_spec(spec: &str, config: Option<&PyConfig>) -> Self {
         let defaults = config.map(|c| c.inner.tool_defaults()).unwrap_or_default();
         Self {
-            inner: pie_cu::tool::from_spec(Some(spec), Registry::new(defaults)),
+            inner: pie_cu::tool::from_spec(Some(spec), Registry::builtins(defaults)),
         }
     }
 
@@ -244,7 +244,7 @@ impl PyRegistry {
             }
         };
         check_tool_name(&name)?;
-        if self.inner.names().contains(&name.as_str()) {
+        if self.inner.get(name.as_str()).is_some() {
             return Err(PyValueError::new_err(format!("工具已存在: {name}")));
         }
         // ② 两种注册方式最终都按 handler(**kwargs) 调用。

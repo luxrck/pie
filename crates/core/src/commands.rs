@@ -228,3 +228,92 @@ pub fn status(pie: &crate::Pie) -> String {
     ));
     parts.join("\n")
 }
+
+impl crate::Registry {
+    /// Resolve only declared command exports. The public RPC never takes a raw Op.
+    pub fn command(&self, line: &str) -> Result<Option<crate::Op>, String> {
+        let line = line.trim();
+        let Some((alias, op)) = self
+            .operations()
+            .filter_map(|op| {
+                let alias = op.alias("command")?;
+                let rest = line.strip_prefix(&alias)?;
+                (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((alias, op))
+            })
+            .max_by_key(|(a, _)| a.len())
+        else {
+            return Ok(None);
+        };
+        let rest = line[alias.len()..].trim();
+        let schema = &op.definition.parameters;
+        let props = &schema["properties"];
+        let required = schema["required"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut args = serde_json::Map::new();
+        if rest.starts_with('{') {
+            args = serde_json::from_str(rest).map_err(|e| format!("参数需要 JSON 对象: {e}"))?;
+        } else {
+            let positional = match required {
+                [key] if props[key.as_str().unwrap_or("")]["type"] == "string" => key.as_str(),
+                _ => None,
+            };
+            let mut words = shlex::split(rest).ok_or("引号不匹配")?.into_iter();
+            while let Some(word) = words.next() {
+                let (key, value) = if let Some(key) = word.strip_prefix("--") {
+                    (
+                        key,
+                        words.next().ok_or_else(|| format!("缺少 --{key} 的值"))?,
+                    )
+                } else {
+                    (
+                        positional.ok_or("请使用 --参数名 值 或 JSON 对象")?,
+                        word.clone(),
+                    )
+                };
+                let value = match props[key]["type"].as_str() {
+                    Some("string") => value.into(),
+                    _ => serde_json::from_str(&value)
+                        .map_err(|_| format!("参数 {key} 需要 JSON 值"))?,
+                };
+                if args.insert(key.into(), value).is_some() {
+                    return Err(format!("参数重复: {key}"));
+                }
+            }
+        }
+        for key in required.iter().filter_map(|v| v.as_str()) {
+            if !args.contains_key(key) {
+                return Err(format!("缺少 {key}"));
+            }
+        }
+        for (key, v) in &args {
+            let field = props
+                .get(key)
+                .filter(|_| !key.starts_with('_'))
+                .ok_or_else(|| format!("未知参数: {key}"))?;
+            let valid = match field["type"].as_str() {
+                Some("string") => v.is_string(),
+                Some("integer") => v.is_i64() || v.is_u64(),
+                Some("number") => v.is_number(),
+                Some("object") => v.is_object(),
+                Some("array") => v.is_array(),
+                Some("boolean") => v.is_boolean(),
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("参数类型错误: {key}"));
+            }
+        }
+        crate::Op::parse(op.name(), args.into()).map(Some)
+    }
+    pub fn commands(&self) -> Vec<(String, String)> {
+        let mut commands: Vec<_> = COMMANDS
+            .iter()
+            .filter(|(n, _)| !matches!(*n, "/clear" | "/compact"))
+            .map(|(name, desc)| (name.to_string(), desc.to_string()))
+            .collect();
+        commands.extend(
+            self.operations()
+                .filter_map(|op| Some((op.alias("command")?, op.definition.description.clone()))),
+        );
+        commands
+    }
+}

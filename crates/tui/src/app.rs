@@ -4309,7 +4309,7 @@ mod tests {
     /// 同上，但自己给 `Config`（要试非默认 `theme` 这类字段时用）。
     fn app_with_rx_for(config: Config) -> (App, UnboundedReceiver<UiEvent>) {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
+        let tools = pie_core::tools::Registry::builtins(Default::default());
         let (app, rx) = App::new(
             pie_core::Attach::Temp
                 .open(
@@ -4367,7 +4367,7 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
+        let tools = pie_core::tools::Registry::builtins(Default::default());
         let (app, _) = App::new(
             pie_core::Attach::Dir(&dir.join("s"))
                 .open(
@@ -4391,7 +4391,7 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
+        let tools = pie_core::tools::Registry::builtins(Default::default());
         let (app, _) = App::new(
             pie_core::Attach::New
                 .open(
@@ -5153,7 +5153,7 @@ mod tests {
                     &config,
                     &store,
                     pie_core::llm::LlmClient::new(&config).unwrap(),
-                    pie_core::tools::Registry::new(Default::default()),
+                    pie_core::tools::Registry::builtins(Default::default()),
                 )
                 .unwrap()
         };
@@ -6745,7 +6745,7 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let tools = pie_core::tools::Registry::new(Default::default());
+        let tools = pie_core::tools::Registry::builtins(Default::default());
         let mut app = App::new(
             pie_core::Attach::Temp
                 .open(
@@ -8538,7 +8538,7 @@ mod tests {
                 &config,
                 &pie_core::Storage::default(),
                 llm,
-                pie_core::tools::Registry::new(Default::default()),
+                pie_core::tools::Registry::builtins(Default::default()),
             )
             .unwrap();
         // 模拟 `-r`：历史末尾是一句没人回答的提问

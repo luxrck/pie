@@ -276,7 +276,7 @@ impl Turn {
             TurnInput::User(text, _) => (text, None),
             _ => return Ok(()),
         };
-        if let Err(error) = self.bus.input(text, id.map(|_| FollowUpMode::Queue)) {
+        if let Err(error) = self.bus.input(text, id.map(|_| FollowUpMode::Queue)).await {
             self.follow_up.finish(TurnStatus::Failed);
             if let Some(id) = id {
                 self.bus
@@ -394,7 +394,7 @@ impl Turn {
                         break;
                     };
                     let _ = (&mut item.announced).await;
-                    if let Err(error) = bus.input(&mut item.text, Some(item.mode)) {
+                    if let Err(error) = bus.input(&mut item.text, Some(item.mode)).await {
                         bus.emit(
                             Topic::InputRemoved,
                             || json!({"input_id":item.id,"error":error}),
@@ -422,7 +422,10 @@ impl Turn {
                 }
                 self.steps += 1;
                 self.step_started = Some(Instant::now());
-                let input = bus.step(&self.id, self.steps).map_err(LlmError::Protocol)?;
+                let input = bus
+                    .step(&self.id, self.steps)
+                    .await
+                    .map_err(LlmError::Protocol)?;
                 self.retry = !input.replace_history
                     && self.ctx.config.compaction.as_ref().is_some_and(|c| c.auto);
                 if self.cancel.is_cancelled() {
@@ -718,14 +721,21 @@ impl Turn {
         let bus = &self.bus;
         let mut jobs = Vec::with_capacity(calls.len());
         for call in calls {
-            let request = bus.dispatch(
-                Topic::ToolRequested,
-                json!({
-                    "origin":origin, "call_id":call.id,
-                    "name":call.function.name, "arguments":call.function.arguments
-                }),
-                true,
-            );
+            let canonical = self
+                .registry
+                .get(&call.function.name)
+                .map(|d| d.name.as_str())
+                .unwrap_or(&call.function.name);
+            let request = bus
+                .dispatch(
+                    Topic::ToolRequested,
+                    json!({
+                        "origin":origin, "call_id":call.id,
+                        "name":canonical, "arguments":call.function.arguments
+                    }),
+                    true,
+                )
+                .await;
             // 先收齐整批的 requested，再开始轮询任务。每项都保留原来的调用 ID。
             let (name, args) = match request {
                 Ok(mut event) => {
@@ -754,9 +764,15 @@ impl Turn {
                             let mut ctx = self.ctx.clone();
                             ctx.call.id.clone_from(&call.id);
                             ctx.call.origin = origin;
-                            let result = self.registry.dispatch(&name, &args, ctx).await;
+                            // Only aliases that were actually exported can enter through the model.
+                            let alias = if name == canonical {
+                                &call.function.name
+                            } else {
+                                &name
+                            };
+                            let result = self.registry.dispatch(alias, &args, ctx).await;
                             // 未注册的工具没有执行，结果事件只读。
-                            executed = result.is_ok() || self.registry.get(&name).is_some();
+                            executed = result.is_ok() || self.registry.get(alias).is_some();
                             result.unwrap_or_else(|e| Output::failure(format!("[工具错误] {e}")))
                         }
                     },
@@ -771,9 +787,10 @@ impl Turn {
                         "call_id": call.id, "origin": origin, "name": name,
                         "status": status, "text": out.body(),
                     });
-                    if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
+                    if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable).await
                         && writable
                         && let Value::String(text) = result.data["text"].take()
+                        && text != out.body()
                     {
                         out.content = text.into();
                     }
@@ -805,7 +822,12 @@ impl Turn {
 impl Output {
     fn message(mut self, call: &ToolCall, ctx: &Ctx) -> Message {
         // 附件和状态由宿主消费，在序列化正文之前取出。
-        let name = &call.function.name;
+        let name = ctx
+            .tools
+            .as_ref()
+            .and_then(|r| r.get(&call.function.name))
+            .map(|d| &d.name)
+            .unwrap_or(&call.function.name);
         let (attachments, parts) = ctx.settle_output(call, &mut self);
         for value in tools::header::take(&mut self.headers, "state") {
             ctx.state.set(name, value);

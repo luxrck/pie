@@ -228,7 +228,7 @@ fn resolve_runtime(
     };
     let registry = match tools {
         Some(t) => t.inner.clone(),
-        None => pie::tools::Registry::new(core_config.tool_defaults()),
+        None => pie::tools::Registry::builtins(core_config.tool_defaults()),
     };
     Ok((core_config, storage, client, registry))
 }

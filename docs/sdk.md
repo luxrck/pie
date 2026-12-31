@@ -79,7 +79,7 @@ let _sub = pie.on("tool/requested", |event, _ctx| {
 })?;
 ```
 
-回调按注册顺序执行。`ctx.session` 提供会话快照，`ctx.submit(Op)` 提交操作。可写字段、否决、
+回调按注册顺序执行。`ctx.session` 提供会话快照，`ctx.submit(method, params)` 提交操作。可写字段、否决、
 临时消息与回执见[事件与操作](events.md)。
 
 ### 2. `Chat`（8 个方法，`IntoFuture`）

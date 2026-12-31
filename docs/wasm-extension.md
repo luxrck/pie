@@ -114,7 +114,7 @@ pi 有 `ExtensionContext` / `ExtensionToolContext` / `ExtensionCommandContext` �
 3. **pi 自己也没这么做**：`ExtensionContext.sessionManager: ReadonlySessionManager` + 写靠方法
    （`abort()` / `compact()`）。
 
-回调用 `ctx.session` 读取快照，通过 `ctx.submit(Op)` 请求改变会话或界面。
+回调用 `ctx.session` 读取快照，通过 `ctx.submit(method, params)` 请求改变会话或界面。
 
 ### 3.4 `Ctx` 只在一次调用期间有效
 

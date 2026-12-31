@@ -706,6 +706,13 @@ pub(crate) fn head_prefix(
 /// 一段回调（绑定侧往 Python 里再叫一次）。两条路共用同一条分发链。
 pub type CallFn = std::sync::Arc<dyn Fn(Value, Ctx) -> BoxFuture<OpResult> + Send + Sync>;
 
+#[derive(Clone)]
+pub enum Handler {
+    Context(CallFn),
+    Host,
+    Immediate,
+}
+
 /// 注册表里的一条：名字 + 描述 + schema + 「JSON → 调用」的调用体（类型擦除的产物）。
 ///
 /// `Clone` 是给嵌入方用的（Python 绑定要能拿一份副本建会话，见 `bindings/python`）；
@@ -716,7 +723,7 @@ pub struct OpDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
-    pub call: CallFn,
+    pub handler: Handler,
 }
 
 impl std::fmt::Debug for OpDef {
@@ -743,7 +750,7 @@ pub struct ToolHandle {
 impl ToolHandle {
     pub async fn call(&self, args: Value) -> OpResult {
         self.registry
-            .dispatch(&self.ctx.call.name, &args, self.ctx.clone())
+            .dispatch(&self.name, &args, self.ctx.clone())
             .await
     }
 }
@@ -967,7 +974,7 @@ mod tests {
     }
 
     fn builtin() -> Registry {
-        Registry::new(HashMap::new())
+        Registry::builtins(HashMap::new())
     }
 
     /// 解析 `to_text()` 的头区（`read` / `edit` 的断言用）。
@@ -2272,7 +2279,7 @@ mod tests {
         let mut table = toml::Table::new();
         table.insert("_max_lines".into(), toml::Value::Integer(7));
         defaults.insert("read".into(), table);
-        let reg = Arc::new(Registry::new(defaults));
+        let reg = Arc::new(Registry::builtins(defaults));
 
         let handle = reg.handle("read", Ctx::default()).expect("read 已注册");
         assert_eq!(handle.name, "read");

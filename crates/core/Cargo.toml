@@ -9,6 +9,7 @@ wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 
 [dependencies]
 base64.workspace = true
+shlex="2"
 # `edit` 的 `regex: true` 走 fancy-regex（环视/反向引用；不需要回溯时它自己委托给 `regex`，线性）
 fancy-regex = "0.20"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "time", "signal", "sync"] }

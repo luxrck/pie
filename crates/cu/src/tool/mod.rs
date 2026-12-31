@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn cu_is_opt_in() {
-        let default = Registry::new(Default::default());
+        let default = Registry::builtins(Default::default());
         assert!(from_spec(None, default.clone()).get("cu").is_none());
         assert!(from_spec(Some("core"), default.clone()).get("cu").is_none());
         let custom = PythonRepl::new()
@@ -125,7 +125,7 @@ mod tests {
     #[ignore = "requires ipython, pie and a graphical desktop with tkinter"]
     async fn cu_observes_a_real_fixture_window() {
         let ctx = Ctx::default();
-        let reg = from_spec(Some("exec,cu"), Registry::new(Default::default()));
+        let reg = from_spec(Some("exec,cu"), Registry::builtins(Default::default()));
         let setup = r#"
 import subprocess, sys, time, uuid
 fixture_title = "Pie fixture " + uuid.uuid4().hex

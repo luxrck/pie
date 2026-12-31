@@ -148,7 +148,7 @@ impl BinTool {
 
     /// 装进注册表（重名 → 报错，由调用方跳过这一个）。
     pub fn install(&self, registry: Registry) -> Result<Registry, String> {
-        if registry.names().contains(&self.name.as_str()) {
+        if registry.get(self.name.as_str()).is_some() {
             return Err(format!("工具已存在: {}（bin 工具被跳过）", self.name));
         }
         // `[tools.<name>]` **原样**进 payload 的 `config`：私有参数不再需要 `_` 前缀

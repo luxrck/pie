@@ -117,14 +117,11 @@ impl bindings::pie::ext::host::Host for StoreData {
 
     fn submit(&mut self, method: String, params: String) -> Result<String, String> {
         let params = serde_json::from_str(&params).map_err(|e| format!("params: {e}"))?;
-        let op = crate::Op::parse(&method, params)?;
-        let receipt = match op {
-            crate::Op::Confirm { .. } | crate::Op::Select { .. } | crate::Op::Input { .. } => {
-                crate::Receipt::Answer(self.ask_inner(op)?)
-            }
-            _ => self.ctx.submit(op)?,
-        };
-        serde_json::to_string(&receipt).map_err(|e| e.to_string())
+        let receipt = self.ctx.submit(&method, params)?;
+        if let Some(answer) = receipt.ready().and_then(|o| o.content.as_str()) {
+            return Ok(serde_json::json!({"answer":answer}).to_string());
+        }
+        Ok(serde_json::json!(receipt.state()).to_string())
     }
 
     fn notify(&mut self, level: u8, message: String) {
@@ -132,7 +129,7 @@ impl bindings::pie::ext::host::Host for StoreData {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        let _ = self.ctx.submit(crate::Op::Status { key, text });
+        let _ = self.ctx.immediate(crate::op::Builtin::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -193,11 +190,11 @@ impl bindings::pie::ext::host::Host for StoreData {
                 description: o.description,
             })
             .collect();
-        self.ask_inner(crate::Op::Select { prompt, options })
+        self.ask_inner(crate::op::Builtin::Select { prompt, options })
     }
 
     fn confirm(&mut self, prompt: String, message: Option<String>) -> Result<bool, String> {
-        self.ask_inner(crate::Op::Confirm { prompt, message })
+        self.ask_inner(crate::op::Builtin::Confirm { prompt, message })
             .map(|v| v == "true")
     }
 
@@ -207,7 +204,7 @@ impl bindings::pie::ext::host::Host for StoreData {
         placeholder: Option<String>,
         secret: bool,
     ) -> Result<String, String> {
-        self.ask_inner(crate::Op::Input {
+        self.ask_inner(crate::op::Builtin::Input {
             prompt,
             placeholder,
             secret,
@@ -278,7 +275,7 @@ impl bindings_ext::pie::ext::host::Host for StoreData {
     }
 
     fn status(&mut self, key: String, text: Option<String>) {
-        let _ = self.ctx.submit(crate::Op::Status { key, text });
+        let _ = self.ctx.immediate(crate::op::Builtin::Status { key, text });
     }
 
     fn progress(&mut self, key: String, text: Option<String>) {
@@ -378,7 +375,7 @@ impl StoreData {
         let _ = level;
         if self
             .ctx
-            .submit(crate::Op::Notify {
+            .immediate(crate::op::Builtin::Notify {
                 text: message.into(),
             })
             .is_err()
@@ -391,22 +388,24 @@ impl StoreData {
     //    `crate::ui::TabLine` 再进来。
     fn tab_open_inner(&mut self, id: String, label: String) -> Result<(), String> {
         self.ctx
-            .submit(crate::Op::TabOpen { id, label })
+            .immediate(crate::op::Builtin::TabOpen { id, label })
             .map(|_| ())
     }
     fn tab_push_inner(&mut self, id: String, lines: Vec<crate::ui::TabLine>) -> Result<(), String> {
         self.ctx
-            .submit(crate::Op::TabUpdate { id, lines })
+            .immediate(crate::op::Builtin::TabUpdate { id, lines })
             .map(|_| ())
     }
     fn tab_focus_inner(&mut self, id: String) {
-        let _ = self.ctx.submit(crate::Op::TabFocus { id });
+        let _ = self.ctx.immediate(crate::op::Builtin::TabFocus { id });
     }
     fn tab_close_inner(&mut self, id: String) {
-        let _ = self.ctx.submit(crate::Op::TabClose { id });
+        let _ = self.ctx.immediate(crate::op::Builtin::TabClose { id });
     }
     fn progress_inner(&mut self, key: String, text: Option<String>) {
-        let _ = self.ctx.submit(crate::Op::Progress { key, text });
+        let _ = self
+            .ctx
+            .immediate(crate::op::Builtin::Progress { key, text });
     }
 
     fn log_inner(&mut self, level: u8, message: String) {
@@ -420,14 +419,11 @@ impl StoreData {
     }
 
     /// WIT 调用是同步的。恢复执行后只扣除这次等待，不重置已用的执行预算。
-    fn ask_inner(&mut self, ask: crate::Op) -> Result<String, String> {
+    fn ask_inner(&mut self, ask: crate::op::Builtin) -> Result<String, String> {
         let start = Instant::now();
-        let result = self.ctx.submit(ask);
+        let result = self.ctx.immediate(ask);
         self.user_wait += start.elapsed();
-        match result? {
-            crate::Receipt::Answer(s) => Ok(s),
-            _ => unreachable!(),
-        }
+        Ok(result?.body().into_owned())
     }
 
     /// 嵌套调另一个工具（**sync**：我们本来就在阻塞线程上，`block_on` 是安全的）。
@@ -1095,7 +1091,7 @@ impl WasmTool {
 
     /// 装进注册表（重名 → 报错，由调用方跳过这个工具）。
     pub fn install(&self, registry: Registry) -> Result<Registry, String> {
-        if registry.names().contains(&self.name.as_str()) {
+        if registry.get(self.name.as_str()).is_some() {
             return Err(format!("工具已存在: {}（wasm 扩展被跳过）", self.name));
         }
         // 与 bin 工具同一套：schema 里加宿主的 `timeout_seconds`，调用时从 `args` 摘走。

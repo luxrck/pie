@@ -128,7 +128,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - **一个工具 = 一个结构体**：字段即参数、doc 首行即 `function.description`、非 `Option<T>` 即必填、
   `#[schemars(skip)]` 即私有参数；schema 由 `#[derive(Deserialize, JsonSchema)]` 派生，**没有自写宏**。
-  加工具 = 写结构体 + `impl Operation` + `Registry::new()` 里加一行 `.tool::<T>("名字")`。
+  加工具 = 写结构体 + `impl Operation` + `Registry::builtins()` 里加一行 `.tool::<T>("名字")`。
 - 实现**直接写在 `impl Operation` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
   只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
   模块级只留 `head_prefix` / `tail_lines` / `format_*` 这类被多个工具共用的小事（头区由 `tools/header.rs` 统一渲染和解析）。
@@ -144,7 +144,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
   **没有折进 `OpDef`**：`owner` 有「只声明归属、工具根本没注册」的合法用法
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
-- **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(Op)` 提交操作，
+- **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(method, params)` 提交操作，
   不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。
 - 每个 `Pie` 创建一份 `State`，工具和扩展通过 `Ctx.state` 共享。长活对象和读缓存用 `get_or_init::<T>` 按类型保存，只在进程中有效。
   工具和扩展的 JSON 在同一把锁下取快照，按注册表中的 owner 归组。每个 owner 只在数据变化时写入 `session/state`。原有 `data.tools`、`data.hooks` 字段保持分开，同名工具和插件互不覆盖。

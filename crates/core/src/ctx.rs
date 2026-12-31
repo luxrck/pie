@@ -14,10 +14,14 @@ pub struct Ctx {
     pub storage: crate::Storage,
     pub state: Arc<State>,
     pub ui: crate::ui::Ui,
-    pub(crate) pending_ops: std::sync::Weak<std::sync::Mutex<Vec<crate::Op>>>,
+    pub(crate) pending_ops: std::sync::Weak<std::sync::Mutex<Vec<crate::op::Request>>>,
     pub cancel: Option<crate::cancel::Cancel>,
     /// 调用者的标识。普通会话事件使用默认值。
     pub call: CallInfo,
+    pub(crate) owner: String,
+    pub(crate) stack: Vec<String>,
+    pub(crate) closed: Option<crate::cancel::Cancel>,
+    pub(crate) driver: Option<std::sync::Weak<tokio::sync::Mutex<crate::Pie>>>,
     /// 有嵌套调用能力时才提供工具注册表的句柄。
     pub tools: Option<Arc<Registry>>,
 }
@@ -109,7 +113,11 @@ mod tests {
     fn session_paths_and_calls_follow_their_own_snapshot() {
         let empty = Ctx::default();
         assert!(empty.session_dir().is_none());
-        assert!(empty.submit(crate::Op::Clear).is_err());
+        assert!(
+            empty
+                .submit("context/clear", serde_json::json!({}))
+                .is_err()
+        );
         let mut parent = empty.in_session(Path::new("a"));
         parent.call.name = "outer".into();
         parent.call.id = "c1".into();

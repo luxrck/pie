@@ -69,19 +69,22 @@ pub struct Pie {
     pub llm: LlmClient,
     pub registry: Registry,
     pub state: Arc<State>,
-    pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
+    pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::op::Request>>>,
     pub inbox: crate::inbox::Inbox,
     /// 与当前 Turn 共享同一队列，宿主在回合外也能提交新输入。
     pub follow_up: FollowUp,
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
     model_info_resolved: bool,
     pub bus: EventBus,
+    subscriptions: Vec<Subscription>,
+    closed: Cancel,
     /// 在开始一轮前克隆，供其他任务取消本轮。
     pub cancel: Cancel,
 }
 
 impl Drop for Pie {
     fn drop(&mut self) {
+        self.closed.cancel();
         crate::inbox::unroute(&self.session.path, &self.inbox, None);
         self.bus.emit(
             Topic::Closed,
@@ -259,6 +262,7 @@ impl Pie {
             .session
             .restore(config, storage, &agent.state, journal, cursor, proj)?;
         agent.bus.set_ctx(agent.ctx());
+        agent.subscriptions = agent.bus.bind(&agent.registry);
         agent.sync(SystemSync::Full);
         Ok(agent)
     }
@@ -428,7 +432,14 @@ impl Pie {
     /// ⚠ 插件工具声明的**事件订阅**（`Registry::extensions`）是构造时挂到总线上的，这里不会重挂
     /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
     pub fn tools(&mut self, tools: impl crate::IntoTools) {
-        self.registry = tools.into_tools(self.config.tool_defaults());
+        let mut registry = tools.into_tools(self.config.tool_defaults());
+        if let Err(e) = registry.configure(&self.config) {
+            crate::notice::warn(e);
+            return;
+        }
+        self.registry = registry;
+        self.subscriptions = self.bus.bind(&self.registry);
+        self.bus.set_ctx(self.ctx());
         self.sync(SystemSync::Runtime);
     }
 
@@ -722,7 +733,11 @@ impl Pie {
             state: self.state.clone(),
             cancel: Some(self.cancel.clone()),
             call: Default::default(),
-            tools: None,
+            tools: Some(Arc::new(self.registry.clone())),
+            owner: String::new(),
+            stack: Vec::new(),
+            driver: None,
+            closed: Some(self.closed.clone()),
         }
     }
 
@@ -797,6 +812,8 @@ impl Pie {
         llm: LlmClient,
         registry: Registry,
     ) -> Self {
+        let mut registry = registry;
+        registry.install_core().expect("reserved core method");
         let durable = dir.is_some();
         let path = dir.map(Path::to_owned).unwrap_or_else(|| {
             storage
@@ -837,10 +854,13 @@ impl Pie {
             },
 
             model_info_resolved: false,
+            subscriptions: vec![],
+            closed: Cancel::new(),
             bus,
             cancel,
         };
         agent.bus.set_ctx(agent.ctx());
+        agent.subscriptions = agent.bus.bind(&agent.registry);
         if !durable {
             crate::inbox::route(&agent.session.path, agent.inbox.clone());
         }
@@ -930,38 +950,57 @@ impl Pie {
     // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。
     pub(crate) async fn drain(&mut self) {
         let pending = std::mem::take(&mut *self.pending_ops.lock_ok());
-        for op in pending {
-            if let Err(e) = self.apply(op).await {
-                crate::notice::warn(format!("[扩展] {e}"));
+        for request in pending {
+            let result = self.apply(request.op).await;
+            if let Some(reply) = request.reply {
+                let _ = reply.send(result);
+            } else if let Err(e) = result {
+                crate::notice::warn(format!(
+                    "[{}:{} #{}] {e}",
+                    request.origin, request.owner, request.id
+                ));
             }
         }
     }
 
-    /// 和 RPC 共用的会话修改。由调用者保证当前持有可写会话。
-    pub async fn apply(&mut self, op: Op) -> Result<(), String> {
-        op.validate()?;
-        match op {
-            Op::SetModel { model } => self.model(&model),
-            Op::SetThinking { thinking } => {
+    pub async fn apply(&mut self, op: Op) -> crate::OpResult {
+        use crate::op::Builtin;
+        let reg = self
+            .registry
+            .operation(&op.method)
+            .ok_or_else(|| format!("未知操作: {}", op.method))?;
+        if !op.params.is_object() {
+            return Err("参数需要 JSON 对象".into());
+        }
+        if matches!(reg.definition.handler, crate::Handler::Context(_)) {
+            let mut ctx = self.ctx();
+            ctx.call.origin = "host";
+            let result = self.registry.invoke(reg, &op.params, ctx).await;
+            return result;
+        }
+        let builtin = Builtin::parse(&op.method, op.params)?;
+        match builtin {
+            Builtin::SetModel { model } => self.model(&model),
+            Builtin::SetThinking { thinking } => {
                 if thinking != "none" && !self.reasoning_efforts().contains(&thinking) {
                     return Err("不支持该思考档位".into());
                 }
                 self.reasoning_effort(&thinking);
             }
-            Op::Compact => {
+            Builtin::Compact => {
                 self.summarize("manual").await?;
             }
-            Op::Clear => self
+            Builtin::Clear => self
                 .clear_window()
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())?,
-            Op::Inject {
+            Builtin::Inject {
                 source,
                 text,
                 display,
             } => self.inject(&source, &text, display),
-            Op::Send { target, input } => {
+            Builtin::Send { target, input } => {
                 let me = config::name_of(&self.session.path);
                 crate::inbox::send(
                     &self.session.path,
@@ -972,9 +1011,9 @@ impl Pie {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            _ => return Err("立即操作请通过 Ctx::submit 提交".into()),
+            op => return Ok(self.ctx().immediate(op)?),
         }
-        Ok(())
+        Ok(Default::default())
     }
 }
 #[cfg(test)]

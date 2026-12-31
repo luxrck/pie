@@ -314,7 +314,7 @@ mod tests {
         );
         for name in &expected {
             assert!(
-                registry.names().contains(&name.as_str()),
+                registry.get(name.as_str()).is_some(),
                 "组件报的工具该装进注册表：期望 {expected:?}，实际 {:?}",
                 registry.names()
             );
@@ -356,7 +356,7 @@ mod tests {
             std::slice::from_ref(&dir),
         );
         assert!(
-            registry.names().contains(&"hello"),
+            registry.get("hello").is_some(),
             "bin 工具该装进注册表：{:?}",
             registry.names()
         );
