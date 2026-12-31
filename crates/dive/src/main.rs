@@ -132,13 +132,14 @@ struct State {
     corrections: Vec<String>,
     refresh: bool,
     requested: bool,
+    refused: usize,
     step: u32,
     max_steps: u32,
 }
 
 impl State {
     fn remember(&mut self, note: String) {
-        if self.recent.len() == 12 {
+        if self.recent.len() == 6 {
             self.recent.pop_front();
         }
         self.recent.push_back(note);
@@ -166,7 +167,7 @@ impl State {
             )
         };
         let text = format!(
-            "Task: {task}{corrections}\nStep {} of {}\nRecent actions: {}{units}\nCurrent observation: {frame}",
+            "Task: {task}{corrections}\nStep {} of {}\nRecent feedback: {}{units}\nCurrent observation: {frame}",
             self.step,
             self.max_steps,
             json!(self.recent)
@@ -366,26 +367,16 @@ fn registry(
                         s.trace = None;
                     }
                 }
-                s.frame = frame.and_then(|f| {
-                    if f["stalled"] == true {
-                        Err("连续 3 轮鼠标操作后画面和控件树均未变化，已停止。请检查目标窗口是否响应输入。".into())
-                    } else {
-                        Ok(f)
-                    }
-                });
-                let body=output.body();
-                let posted = s.frame.as_ref().is_ok_and(|f| f["completed_calls"].as_u64().unwrap_or(0) > 0);
-                s.remember(format!(
-                    "{} -> {}: {}",
-                    brief(code),
-                    if output.status != pie_core::tools::Status::Success { "Failed" }
-                    else if posted { "Posted (effect unverified)" } else { "Success" },
-                    brief(if output.status == pie_core::tools::Status::Success {
-                        &body
-                    } else {
-                        body.lines().last().unwrap_or_default()
-                    })
-                ));
+                let body = output.body();
+                let posted = frame.as_ref().is_ok_and(|f| f["completed_calls"].as_u64().unwrap_or(0) > 0);
+                let failed = output.status != pie_core::tools::Status::Success;
+                s.refused = if failed && !posted { s.refused + 1 } else { 0 };
+                let step = s.step;
+                let outcome = if failed { "Failed" } else if posted { "Posted (effect unverified)" } else { "Success" };
+                let detail = if failed { body.lines().last().unwrap_or_default() } else { &body };
+                let feedback = frame.as_ref().ok().and_then(|f| f["feedback"].as_str()).unwrap_or("");
+                s.remember(format!("Step {step} {outcome}: {} {feedback}", brief(detail)));
+                s.frame = frame;
                 Ok(output)
             })
         }),
@@ -525,6 +516,7 @@ async fn run(args: Args) -> Result<(), String> {
         corrections: Vec::new(),
         refresh: false,
         requested: false,
+        refused: 0,
         step: 0,
         max_steps: args.max_steps,
     }));
@@ -571,6 +563,8 @@ async fn run(args: Args) -> Result<(), String> {
             }
         })?);
     }
+    let pending = agent.follow_up.clone();
+    host.on_call(move |query| json!(query["method"] == "continue" && pending.pending().is_empty()));
     let input = agent.follow_up.clone();
     subscriptions.push(bus.sink("turn/started", move |_| {
         let input = input.clone();
@@ -611,6 +605,18 @@ async fn run(args: Args) -> Result<(), String> {
         let refresh = {
             let mut s = view.lock().unwrap();
             // A correction cannot recover a failed interpreter or capture.
+            let frame = s.frame.as_ref().map_err(Clone::clone)?;
+            if s.refresh {
+                s.refused = 0;
+            } else if frame["stalled"] == true {
+                s.frame = Err(
+                    "连续 3 轮鼠标操作后画面和控件树均未变化，已停止。请检查目标窗口是否响应输入。"
+                        .into(),
+                );
+            } else if s.refused >= 3 {
+                s.frame =
+                    Err("连续 3 轮执行失败且没有动作送达，已停止。请检查目标和输入权限。".into());
+            }
             s.frame.as_ref().map_err(Clone::clone)?;
             std::mem::take(&mut s.refresh)
         };

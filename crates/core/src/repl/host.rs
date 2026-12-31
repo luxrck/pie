@@ -193,10 +193,13 @@ pub struct PyHost {
     ///
     /// 与应答（`id` 配对）分开：事件可以有任意多条、不需要谁来等。没装（`None`）就丢掉。
     events: EventSink,
+    calls: CallHandler,
 }
 
 /// 事件出口：宿主每收到一条 `{"event": …}` 就调一次（在**读线程**上跑，要快）。
 pub type EventSink = Arc<Mutex<Option<Arc<dyn Fn(&Value) + Send + Sync>>>>;
+
+type CallHandler = Arc<Mutex<Option<Arc<dyn Fn(&Value) -> Value + Send + Sync>>>>;
 
 impl PyHost {
     /// 起一个宿主：spawn + 读首行清单（原样返回，由调用方解释）。
@@ -235,10 +238,16 @@ impl PyHost {
             generation: AtomicU64::new(0),
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(None)),
+            calls: Arc::new(Mutex::new(None)),
         });
         let (manifest, stdin) = host.spawn().await?;
         *host.stdin.lock().await = Some(stdin);
         Ok((host, manifest))
+    }
+
+    /// 在读线程上同步回答解释器的查询。处理器不得阻塞或再次请求解释器。
+    pub fn on_call(&self, handler: impl Fn(&Value) -> Value + Send + Sync + 'static) {
+        *self.calls.lock_ok() = Some(Arc::new(handler));
     }
 
     /// 装一个**事件出口**（`{"event": …}` 帧的消费者）：进度 / 流式输出走这里。
@@ -363,6 +372,7 @@ impl PyHost {
             generation,
             spec.label.clone(),
             Arc::clone(&self.events),
+            Arc::clone(&self.calls),
         ));
         Ok((manifest, stdin))
     }
@@ -520,7 +530,7 @@ impl PyHost {
     }
 }
 
-/// 读线程：按 `id` 把应答交还对应的调用；`call` 帧（**宿主主动发起**）回一条错误回执；
+/// 读线程：按 `id` 把应答交还对应的调用；`call` 帧交给同步查询处理器；
 /// EOF（进程死了 / 被杀了）→ 丢掉**本代**在飞的调用。
 ///
 /// ⚠ 两个方向的 `id` 各用各的键：rust → host 是 `id`，host → rust 是 `call`；回执用 `call_reply`
@@ -536,6 +546,7 @@ async fn reader_loop(
     generation: u64,
     label: String,
     events: EventSink,
+    calls: CallHandler,
 ) {
     let pid = process.child.id().unwrap_or(0);
     let mut lines = reader.lines();
@@ -563,10 +574,12 @@ async fn reader_loop(
                 continue;
             }
         };
-        // 宿主主动发起的调用（host → rust）：**repl 的驱动不会发这种帧**；
-        // 万一收到就回一条错误回执 —— 让对端有个明确的结局，而不是干等。
         if let Some(call_id) = value.get("call").and_then(Value::as_u64) {
-            let result = json!({"ok": false, "error": "这个宿主没有动作处理器"});
+            let handler = calls.lock_ok().clone();
+            let result = match handler {
+                Some(handle) => handle(&value),
+                None => json!({"ok": false, "error": "这个宿主没有动作处理器"}),
+            };
             let reply = json!({"call_reply": call_id, "result": result}).to_string() + "\n";
             let Some(stdin) = stdin.upgrade() else { break };
             let mut guard = stdin.lock().await;

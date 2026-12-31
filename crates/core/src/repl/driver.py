@@ -420,6 +420,18 @@ def emit_image(data):
 
 
 shell.user_ns["emit_image"] = emit_image
+
+def _host_call(method):
+    # The driver runs a single cell at a time. Only that thread owns proto_in.
+    proto_out.write(json.dumps({"call": 1, "method": method}) + "\n")
+    proto_out.flush()
+    reply = json.loads(proto_in.readline())
+    if reply.get("call_reply") != 1:
+        raise RuntimeError("unexpected host response")
+    return reply["result"]
+
+
+shell.user_ns["_host_call"] = _host_call
 # PIE_INIT
 _announce()
 

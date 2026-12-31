@@ -21,10 +21,19 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         step = len(self.server.requests)
-        if step == 1 and self.server.correction:
+        if step == 1 and self.server.correction and not self.server.mid_cell:
             import time
             os.write(self.server.writer, self.server.correction.encode() + b"\n")
             time.sleep(.2)
+        if step == 1 and self.server.mid_cell:
+            def steer():
+                import time
+                for _ in range(500):
+                    if (self.server.home / "actions").exists():
+                        os.write(self.server.writer, self.server.correction.encode() + b"\n")
+                        return
+                    time.sleep(.01)
+            threading.Thread(target=steer, daemon=True).start()
         if step <= len(self.server.cells):
             if self.server.stale:
                 (self.server.home / "changed").touch()
@@ -45,7 +54,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 class Terminal(unittest.TestCase):
-    def invoke(self, *args, stale=False, closed=False, correction=None, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
+    def invoke(self, *args, stale=False, closed=False, correction=None, mid_cell=False, fault="", task="TestApp task", code="await cu.move(120, 90); await cu.click()"):
         if not fault.startswith("desktop") and "--window" not in args:
             args = ("--window", "42", *args)
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Model) as server:
@@ -61,6 +70,7 @@ class Terminal(unittest.TestCase):
                 'model = "test"', 'model = "from-config"'))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             server.correction = correction
+            server.mid_cell = mid_cell
             reader, server.writer = os.pipe()
             try:
                 p = subprocess.run([PIE, "dive", "--python", sys.executable, *args, task], stdin=reader,
@@ -153,6 +163,38 @@ await cu.key("ctrl+a")
             image = request["messages"][-1]["content"][0]["image_url"]["url"]
             self.assertEqual(base64.b64decode(image.split(",")[1]) == b"changed pixels", i > 0)
         self.assertTrue(any(b"only move" in v for k, v in self.saved.items() if k.endswith("session.jsonl")))
+
+    def test_correction_between_actions(self):
+        p = self.invoke(mid_cell=True, correction="use c", code=[
+            'await cu.key("a"); await cu.wait(2000); await cu.key("b")',
+            'await cu.key("c")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "key a\nkey c\n")
+        self.assertIn("use c", str(self.requests[1]))
+
+    def test_progress_only_tracks_delivered_commands(self):
+        p = self.invoke(code=[
+            'n = await cu.task("edit"); await cu.key("a"); await cu.key("fail"); await cu.type("never_sent")',
+            'await cu.done(n); await cu.note("first field verified")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for r in self.requests[1:]:
+            text = r["messages"][-1]["content"][1]["text"]
+            self.assertNotIn("never_sent", text)
+            frame = json.loads(text.split("Current observation: ")[1])
+            self.assertEqual(frame["commands"], ["cu.key(a)"])
+            self.assertEqual(frame["tasks"], [dict(id=1, goal="edit", done=r is self.requests[-1])])
+
+    def test_refused_limit(self):
+        p = self.invoke(code=['await cu.key("fail")'] * 4)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(len(self.requests), 3)
+        self.assertIn("连续 3 轮执行失败", p.stderr)
+
+    def test_repeated_text_requires_navigation(self):
+        p = self.invoke(code=['await cu.type("same")'] * 2 + ['await cu.key("enter"); await cu.type("same")'])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Duplicate text", str(self.requests[2]))
+        self.assertEqual(self.actions, "type same\nkey enter\ntype same\n")
 
     def test_latest_only(self):
         p = self.invoke("--window", "42")
