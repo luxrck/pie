@@ -413,12 +413,56 @@ fn finder_editor(
     .then_some(editor)
 }
 
+// On macOS 27 Blender can expose every AXWindows item as the application
+// itself. Restrict this case to one canvas. ScreenCaptureKit adds a separate
+// "Window" sharing badge six points inside its top left during capture.
+fn blender_canvas(w: &Window, ax_count: usize) -> Result<bool> {
+    if !(1..=2).contains(&ax_count)
+        || w.process_start.is_none()
+        || !NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid as i32)
+            .and_then(|owner| owner.bundleIdentifier())
+            .is_some_and(|id| id.to_string() == "org.blenderfoundation.blender")
+    {
+        return Ok(false);
+    }
+    Ok(single_canvas(w, ax_count, &windows()?))
+}
+
+fn single_canvas(w: &Window, ax_count: usize, stack: &[Window]) -> bool {
+    let same_process = stack.iter().filter(|v| v.pid == w.pid);
+    if !same_process
+        .clone()
+        .any(|v| v.id == w.id && v.process_start == w.process_start)
+    {
+        return false;
+    }
+    let mut others = same_process.filter(|v| v.id != w.id);
+    let Some(badge) = others.next() else {
+        return ax_count == 1;
+    };
+    let r = badge.bounds;
+    others.next().is_none()
+        && badge.title == "Window"
+        && r.width == 66
+        && r.height == 20
+        && r.x == w.bounds.x.saturating_add(6)
+        && r.y == w.bounds.y.saturating_add(6)
+}
+
 // A CG window number is not an AX identifier. Reject indistinguishable windows.
 fn locate(w: &Window, foreground: bool) -> Result<Target> {
     let app = Element::app(w.pid)?;
-    let windows = app.elements("AXWindows", usize::MAX)?;
-    let mut matches = windows.iter().filter(|e| e.bounds() == Some(w.bounds));
-    let root = matches.next().ok_or("ax_window_not_found")?;
+    let ax_windows = app.elements("AXWindows", usize::MAX)?;
+    let mut matches = ax_windows.iter().filter(|e| e.bounds() == Some(w.bounds));
+    let root = match matches.next() {
+        Some(root) => root,
+        None if ax_windows.iter().all(|el| el.0 == app.0)
+            && blender_canvas(w, ax_windows.len())? =>
+        {
+            &app
+        }
+        None => return Err("ax_window_not_found".into()),
+    };
     if matches.next().is_some() {
         return Err("ambiguous_window".into());
     }
@@ -426,7 +470,7 @@ fn locate(w: &Window, foreground: bool) -> Result<Target> {
     let on_root = focus.as_ref().is_some_and(|el| el.0 == root.0);
     let overlay = match focus {
         Some(ref el) if el.0 != root.0 && el.sheet_of(root) => focus,
-        None => finder_editor(&app, root, w, &windows),
+        None => finder_editor(&app, root, w, &ax_windows),
         _ => None,
     };
     let focused = overlay.is_some() || on_root;
@@ -1305,6 +1349,48 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
 mod tests {
     use super::*;
     use super::{apps::open_command, background::unique_focused_editor};
+    #[test]
+    fn blender_sharing_badge_is_not_a_second_canvas() {
+        let canvas = Window {
+            id: "22:123".into(),
+            pid: 22,
+            process_start: Some(123),
+            app: "Blender".into(),
+            title: "Untitled".into(),
+            bounds: Rect {
+                x: -800,
+                y: 38,
+                width: 800,
+                height: 600,
+            },
+        };
+        let badge = Window {
+            id: "22:124".into(),
+            title: "Window".into(),
+            bounds: Rect {
+                x: -794,
+                y: 44,
+                width: 66,
+                height: 20,
+            },
+            ..canvas.clone()
+        };
+        let second = Window {
+            id: "22:125".into(),
+            ..canvas.clone()
+        };
+        let mut stack = vec![canvas.clone()];
+        assert!(single_canvas(&canvas, 1, &stack));
+        assert!(!single_canvas(&canvas, 2, &stack));
+        stack.push(badge.clone());
+        assert!(single_canvas(&canvas, 2, &stack));
+        assert!(!single_canvas(&badge, 2, &stack));
+        stack.push(second);
+        assert!(!single_canvas(&canvas, 2, &stack));
+        stack.remove(1);
+        assert!(!single_canvas(&canvas, 2, &stack));
+    }
+
     #[test]
     fn controller_keeps_editor_after_rejected_input() {
         let control = Control::new(true);

@@ -373,6 +373,12 @@ impl Desktop {
             }
         }
         let mut children = root.elements("AXChildren", MAX_NODES + 1)?;
+        if root.0 == app.0 {
+            // The Blender fallback exposes the app itself and the global menu bar.
+            // Open menus were already collected above.
+            children
+                .retain(|el| el.0 != root.0 && el.text("AXRole").as_deref() != Some("AXMenuBar"));
+        }
         for el in children.iter().take(256) {
             if el.owned(w) && transient(el) {
                 add(Element(el.0.clone()));
