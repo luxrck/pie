@@ -124,13 +124,23 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
             let mut reg = registry;
             // 可选工具是点名才装的（`core,task`），位置在内置之后。
             for name in enabled_extras.clone() {
-                reg = with_extra_tool(reg, name);
+                if reg.operation(name).is_none() {
+                    reg = with_extra_tool(reg, name);
+                }
             }
             // **逐点名的内置也要补上**（`core,exec`）：全量里没有 `exec`（长活解释器不进默认集），
             // 而这一支以前直接 `return registry` —— `core,repl` / `core,exec` 会被**静默丢掉**。
             for name in &enabled {
-                reg = with_builtin(reg, name);
+                if reg.operation(name).is_none() {
+                    reg = with_builtin(reg, name);
+                }
             }
+            // Namespaced tools must be explicitly selected even together with core.
+            let mut keep = enabled_plugins;
+            keep.push("core".into());
+            keep.extend(enabled.into_iter().chain(enabled_extras).map(str::to_owned));
+            // CU is registered on demand by the host, just like other explicit plugins.
+            reg.filter("tool", &keep).expect("validated tool names");
             return reg;
         }
     }

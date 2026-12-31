@@ -68,6 +68,11 @@ impl Default for SessionView {
 }
 
 impl Ctx {
+    /// Host-assigned identity, independent of the public operation alias.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
     /// 独立工具没有会话目录，不能把空路径当成进程工作目录写入。
     pub fn session_dir(&self) -> Option<&Path> {
         let path = &self.session.path;

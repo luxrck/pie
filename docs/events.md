@@ -52,7 +52,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 
 ### 异步扩展
 
-`Registry::new("memory")` 创建具名注册表。`register::<Search>("search", exports)` 从结构体推导参数。`exports` 为出口名到 `Export::Default` 或 `Export::Alias(String)` 的映射，整组校验通过后生效。宿主用 `registry.merge(memory)?` 合并定义、监听器与提示。Python 见[绑定示例](../bindings/python/README.md)，WASM 见[组件契约](wasm-extension.md)。
+`Registry::new("memory")` 创建具名注册表。`register::<Search>("search", exports)` 从结构体推导参数。`exports` 为出口名到 `Export::Default` 或 `Export::Alias(String)` 的映射，整组校验通过后生效。宿主用 `registry.merge(memory)?` 合并定义、监听器与提示。Python 见[绑定示例](python-bindings.md#具名扩展)，WASM 见[组件契约](wasm-extension.md)。
 
 | 规范名 | 默认工具名 | 默认命令 | MCP 候选名 |
 | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 
 只启用已声明的出口。`[tools]`、`[commands]`、`[mcp]` 分别用 `spec` 筛选，`memory/*` 选择整组，`memory/search as find` 设置别名。命令别名会自动补 `/`。MCP 只声明候选，不启动服务。TUI 和 Web 都使用宿主的命令目录。`/memory search "架构设计" --limit 10` 将唯一必填字符串作为位置参数，其他字段用具名参数，复杂输入可直接跟 JSON 对象。Web 通过 [command/run](rpc.md) 调用，不能借此访问未导出的操作。
 
-`registry.on(topic, listener)` 随每个 Pie 绑定。可编辑事件按顺序等待，普通通知按会话排队，最多缓存 256 次回调，每次最多执行 30 秒。队满时拒绝新通知并报告。扩展用 `ctx.emit("memory/updated", data)` 发布本域的 JSON 对象。发布者身份由宿主确定，不能伪造内核或其他扩展的事件。
+`registry.on(topic, listener)` 随每个 Pie 绑定。可编辑事件按顺序等待，普通通知按会话排队，最多缓存 256 次回调，每次最多执行 30 秒。队满时拒绝新通知并报告。会话关闭时取消正在等待的普通通知、丢弃积压，在异步运行时内单独投递关闭事件。扩展用 `ctx.emit("memory/updated", data)` 发布本域的 JSON 对象。发布者身份由宿主确定，不能伪造内核或其他扩展的事件。
 
 ## 改写与否决
 
@@ -72,7 +72,7 @@ let _status = pie.on("turn/completed", |_, ctx| {
 | `tool/completed` | 实际执行后返回的 `data.text` | 不能撤销已完成的操作 |
 
 其余字段和事件只供读取。宿主忽略对身份、状态、已落盘消息等字段的修改。回调返回错误时丢弃其改动，
-多条拒绝理由会合并。回调 panic、Python 异常或 WASM trap 会记录诊断并放行，扩展应显式返回拒绝理由。
+多条拒绝理由会合并。同步回调 panic 会记录诊断。异步监听器返回错误（包括 Python 异常和 WASM trap）时按表中规则处理。
 手动执行的命令只发观察通知。工具策略作用于模型发起及恢复历史时补跑的工具批次。
 
 工具先报告原始请求，改写生效后才执行。`tool/started` 带有效参数，`tool/completed` 带正文和状态。扩展处理完成后，每个结果单独提交。可展示消息在提交成功后发出 `message/completed`。

@@ -86,10 +86,7 @@ impl Drop for Pie {
     fn drop(&mut self) {
         self.closed.cancel();
         crate::inbox::unroute(&self.session.path, &self.inbox, None);
-        self.bus.emit(
-            Topic::Closed,
-            || json!({"session_id":config::name_of(&self.session.path)}),
-        );
+        self.bus.close(config::name_of(&self.session.path));
         #[cfg(feature = "wasm")]
         self.state.detach_extensions();
     }
@@ -427,10 +424,7 @@ impl Pie {
         self.cancel.cancel();
     }
 
-    /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `specs` / `dispatch` 读它）。
-    ///
-    /// ⚠ 插件工具声明的**事件订阅**（`Registry::extensions`）是构造时挂到总线上的，这里不会重挂
-    /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
+    /// 原子替换操作和注册表订阅，独立安装的宿主监听器继续生效。
     pub fn tools(&mut self, tools: impl crate::IntoTools) {
         let mut registry = tools.into_tools(self.config.tool_defaults());
         if let Err(e) = registry.configure(&self.config) {

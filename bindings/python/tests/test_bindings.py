@@ -2241,6 +2241,10 @@ def test_named_registry_exports_events_and_nested_calls(env):
         """Search memories."""
         with pytest.raises(ValueError):
             ctx.emit("turn/completed", {})
+        with pytest.raises(ValueError):
+            ctx.set_extension_state("other", {})
+        ctx.set_extension_state("memory", {"query":query})
+        assert ctx.extension_state("memory") == {"query":query}
         ctx.emit("memory/updated", {"limit": limit})
         return [query, limit]
 

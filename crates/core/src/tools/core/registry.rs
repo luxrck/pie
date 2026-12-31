@@ -54,6 +54,7 @@ pub struct Registry {
     pub(crate) defaults: HashMap<String, toml::Table>,
     owners: HashMap<String, String>,
     namespace: Option<String>,
+    pub(crate) selected: bool,
     pub(crate) listeners: Vec<crate::event::ListenerDef>,
 }
 
@@ -207,6 +208,7 @@ impl Registry {
     pub(crate) fn filter(&mut self, kind: &str, spec: &[String]) -> Result<(), String> {
         let mut next = self.clone();
         next.operations.clear();
+        next.selected |= kind == "tool";
         for mut op in self.operations.iter().cloned() {
             if op.exports.contains_key(kind) {
                 let mut selected = None;
@@ -216,6 +218,7 @@ impl Registry {
                         None => (item.trim(), None),
                     };
                     if pat == op.name()
+                        || kind == "tool" && op.alias(kind).as_deref() == Some(pat)
                         || pat == "*"
                         || pat.strip_suffix("/*").is_some_and(|ns| {
                             op.name().split_once('/').is_some_and(|(n, _)| n == ns)
@@ -280,13 +283,16 @@ impl Registry {
     pub fn owners(&self) -> &HashMap<String, String> {
         &self.owners
     }
-    /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
-    ///
-    /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
-    /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
     pub fn configure(&mut self, config: &crate::Config) -> Result<(), String> {
         let mut next = self.clone();
         next.install_core()?;
+        // An explicit host selection (e.g. --tools) takes precedence. A raw SDK
+        // registry can only be narrowed by configuration, never gain a tool.
+        if !next.selected
+            && let Some(spec) = &config.tools.spec
+        {
+            next.filter("tool", spec)?;
+        }
         for (kind, options) in [("mcp", &config.mcp), ("command", &config.commands)] {
             if let Some(spec) = &options.spec {
                 next.filter(kind, spec)?;
@@ -331,6 +337,10 @@ impl Registry {
         Ok(())
     }
 
+    /// **默认**内置工具：`read` / `edit` / `writ` / `bash`。
+    ///
+    /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
+    /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
     pub fn builtins(defaults: HashMap<String, toml::Table>) -> Self {
         Self::empty(defaults)
             .tool::<Read>("read")

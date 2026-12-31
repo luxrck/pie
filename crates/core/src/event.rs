@@ -92,12 +92,23 @@ impl EventBus {
                 tokio::runtime::Handle::try_current().map_err(|_| "异步通知需要运行时")?;
             runtime.spawn(async move {
                 while let Some((listener, mut event, ctx)) = rx.recv().await {
-                    match tokio::time::timeout(
+                    let closing = event.topic == Topic::Closed;
+                    let run = tokio::time::timeout(
                         std::time::Duration::from_secs(30),
                         listener.invoke(&mut event, (*ctx).clone()),
-                    )
-                    .await
-                    {
+                    );
+                    // On session shutdown, cancel slow callbacks and skip the backlog.
+                    // Only the close notification may still run.
+                    let outcome = if !closing && let Some(closed) = &ctx.closed {
+                        tokio::select! {
+                            biased;
+                            _ = closed.cancelled() => continue,
+                            result = run => result,
+                        }
+                    } else {
+                        run.await
+                    };
+                    match outcome {
                         Ok(Ok(Ok(()))) => (),
                         Ok(Ok(Err(reason))) => crate::notice::warn(format!(
                             "{} {}: {reason}",
@@ -123,6 +134,13 @@ impl EventBus {
 }
 impl Ctx {
     pub fn emit(&self, name: &str, data: Value) -> Result<(), String> {
+        if self
+            .closed
+            .as_ref()
+            .is_some_and(|closed| closed.is_cancelled())
+        {
+            return Err("会话已关闭".into());
+        }
         let (domain, key) = name.split_once('/').ok_or("事件需要命名空间")?;
         if domain != self.owner
             || crate::op::reserved(domain)
@@ -189,7 +207,7 @@ pub enum ChunkEvent {
     },
 }
 
-/// 同步派发。执行回调之前先释放监听器锁，订阅者可在回调中退订。
+/// 可编辑事件按序等待，异步通知进入会话队列。执行回调之前先释放监听器锁，订阅者可在回调中退订。
 /// 回调不要重新获取当前会话的锁。异步消费者可以把 Fact 发到自己的 channel。
 #[derive(Clone, Default)]
 pub struct EventBus {
@@ -209,6 +227,26 @@ pub struct Event {
 }
 
 impl Event {
+    fn validate_step(&self) -> Result<(), String> {
+        if self.replace_history {
+            if self.messages.is_empty()
+                || self.messages.iter().any(|m| {
+                    !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool")
+                        || (m.content.is_none() && m.tool_calls.is_none())
+                })
+            {
+                return Err("step/started 替换输入需要有效的消息列表".into());
+            }
+        } else if self.messages.iter().any(|m| {
+            m.role != "user"
+                || m.tool_calls.is_some()
+                || m.tool_call_id.is_some()
+                || m.content.is_none()
+        }) {
+            return Err("step/started 仅可追加临时 user 消息".into());
+        }
+        Ok(())
+    }
     pub fn name(&self) -> &str {
         self.custom.as_deref().unwrap_or(self.topic.name())
     }
@@ -322,6 +360,15 @@ impl Drop for Subscription {
 impl EventBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn close(&self, id: String) {
+        // Discard the old sender first so even a full queue can deliver session/closed.
+        self.inner.queue.lock_ok().take();
+        self.emit(Topic::Closed, || serde_json::json!({"session_id":id}));
+        self.inner.queue.lock_ok().take();
+        let ctx = self.inner.ctx.write_ok().take();
+        drop(ctx);
     }
 
     pub(crate) fn set_ctx(&self, ctx: Ctx) {
@@ -492,23 +539,6 @@ impl EventBus {
         let input = self
             .dispatch(Topic::StepStarted, json!({"turn_id":id,"step":step}), true)
             .await?;
-        if input.replace_history {
-            if input.messages.is_empty()
-                || input.messages.iter().any(|m| {
-                    !matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool")
-                        || (m.content.is_none() && m.tool_calls.is_none())
-                })
-            {
-                return Err("step/started 替换输入需要有效的消息列表".into());
-            }
-        } else if input.messages.iter().any(|m| {
-            m.role != "user"
-                || m.tool_calls.is_some()
-                || m.tool_call_id.is_some()
-                || m.content.is_none()
-        }) {
-            return Err("step/started 仅可追加临时 user 消息".into());
-        }
         Ok(input)
     }
 
@@ -646,12 +676,15 @@ impl EventBus {
                         }
                     }
                     ToolRequested => {
-                        if next.data["name"].as_str().is_some_and(|s| !s.is_empty()) {
-                            ev.data["name"] = next.data["name"].take();
+                        if !next.data["name"].as_str().is_some_and(|s| !s.is_empty())
+                            || !(next.data["arguments"].is_object()
+                                || next.data["arguments"].is_string())
+                        {
+                            errors.push("tool/requested 需要有效的名称和参数".into());
+                            continue;
                         }
-                        if let Some(args) = next.data.get_mut("arguments") {
-                            ev.data["arguments"] = args.take();
-                        }
+                        ev.data["name"] = next.data["name"].take();
+                        ev.data["arguments"] = next.data["arguments"].take();
                     }
                     ToolCompleted => {
                         if next.data["text"].is_string() {
@@ -659,6 +692,10 @@ impl EventBus {
                         }
                     }
                     StepStarted => {
+                        if let Err(e) = next.validate_step() {
+                            errors.push(e);
+                            continue;
+                        }
                         ev.messages = next.messages;
                         ev.replace_history = next.replace_history;
                     }

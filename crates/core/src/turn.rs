@@ -666,10 +666,10 @@ impl Ctx {
 
     pub(crate) fn settle_output(
         &self,
-        call: &ToolCall,
+        name: &str,
         out: &mut Output,
     ) -> (Vec<AttachmentInfo>, Vec<Attachment>) {
-        out.take_attachments(&self.config, &call.function.name);
+        out.take_attachments(&self.config, name);
         let mut previews = Vec::new();
         for mut file in std::mem::take(&mut out.previews) {
             if file.document() {
@@ -744,8 +744,19 @@ impl Turn {
                         _ => unreachable!("tool/requested 已校验参数"),
                     }
                 }
-                Err(reason) => (call.function.name.clone(), Err(reason)),
+                Err(reason) => (canonical.to_owned(), Err(reason)),
             };
+            // The model can only use exported tool aliases. A listener may rewrite
+            // to another canonical name, but only if it too has a tool export.
+            let alias = if name == canonical {
+                call.function.name.clone()
+            } else {
+                self.registry
+                    .operation(&name)
+                    .and_then(|r| r.alias("tool"))
+                    .unwrap_or_else(|| name.clone())
+            };
+            let name = self.registry.get(&alias).map_or(name, |d| d.name.clone());
             jobs.push(async move {
                 let denied = args.is_err();
                 let mut executed = false;
@@ -764,15 +775,9 @@ impl Turn {
                             let mut ctx = self.ctx.clone();
                             ctx.call.id.clone_from(&call.id);
                             ctx.call.origin = origin;
-                            // Only aliases that were actually exported can enter through the model.
-                            let alias = if name == canonical {
-                                &call.function.name
-                            } else {
-                                &name
-                            };
-                            let result = self.registry.dispatch(alias, &args, ctx).await;
+                            let result = self.registry.dispatch(&alias, &args, ctx).await;
                             // 未注册的工具没有执行，结果事件只读。
-                            executed = result.is_ok() || self.registry.get(alias).is_some();
+                            executed = result.is_ok() || self.registry.get(&alias).is_some();
                             result.unwrap_or_else(|e| Output::failure(format!("[工具错误] {e}")))
                         }
                     },
@@ -795,18 +800,18 @@ impl Turn {
                         out.content = text.into();
                     }
                 }
-                (call, out)
+                (call, name, out)
             });
         }
 
         let limit = if self.parallel { jobs.len().max(1) } else { 1 };
         let mut results = stream::iter(jobs).buffer_unordered(limit);
         let mut interrupted = false;
-        while let Some((call, out)) = results.next().await {
+        while let Some((call, name, out)) = results.next().await {
             // 取消后仍然为每个调用提交配对的结果。
             interrupted |= out.status == Status::Cancelled;
             drop(context);
-            context = on_message(out.message(call, &self.ctx))?;
+            context = on_message(out.message(call, &name, &self.ctx))?;
         }
         if interrupted {
             self.cancel.cancel();
@@ -820,15 +825,9 @@ impl Turn {
 }
 
 impl Output {
-    fn message(mut self, call: &ToolCall, ctx: &Ctx) -> Message {
+    fn message(mut self, call: &ToolCall, name: &str, ctx: &Ctx) -> Message {
         // 附件和状态由宿主消费，在序列化正文之前取出。
-        let name = ctx
-            .tools
-            .as_ref()
-            .and_then(|r| r.get(&call.function.name))
-            .map(|d| &d.name)
-            .unwrap_or(&call.function.name);
-        let (attachments, parts) = ctx.settle_output(call, &mut self);
+        let (attachments, parts) = ctx.settle_output(name, &mut self);
         for value in tools::header::take(&mut self.headers, "state") {
             ctx.state.set(name, value);
         }

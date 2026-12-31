@@ -156,9 +156,15 @@ impl PyCtx {
         )
     }
     fn extension_state(&self, py: Python<'_>, owner: &str) -> PyResult<Py<PyAny>> {
+        if !self.0.owner().is_empty() && owner != self.0.owner() {
+            return Err(PyValueError::new_err("只能访问自己的扩展状态"));
+        }
         crate::json_to_py(py, &self.0.state.extension(owner).unwrap_or(Value::Null))
     }
     fn set_extension_state(&self, owner: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !self.0.owner().is_empty() && owner != self.0.owner() {
+            return Err(PyValueError::new_err("只能访问自己的扩展状态"));
+        }
         self.0.state.put_extension(owner, crate::py_to_json(data)?);
         Ok(())
     }

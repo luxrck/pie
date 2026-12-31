@@ -1815,7 +1815,7 @@ fn settle_output_skips_images_when_no_transport_is_available() {
             arguments: "{}".into(),
         },
     };
-    let (previews, files) = s.ctx().settle_output(&call, &mut out);
+    let (previews, files) = s.ctx().settle_output(&call.function.name, &mut out);
     assert_eq!(previews.len(), 1, "关闭模型投递时依然保留图片预览");
     assert!(files.is_empty(), "两条投递路都关着 → 不该传图");
 
@@ -1895,7 +1895,7 @@ fn settle_output_never_inlines_documents() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.ctx().settle_output(&call, &mut out);
+    let (_, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
     assert!(delivered.is_empty(), "文档没有内联退路：{delivered:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1946,7 +1946,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
             arguments: "{}".into(),
         },
     };
-    let (previews, delivered) = s.ctx().settle_output(&call, &mut out);
+    let (previews, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].name, "x.png");
     let mut msg = Message::tool_result("c1", "shot", out.to_text());
@@ -2008,7 +2008,7 @@ fn settle_output_retains_local_image_for_request() {
             arguments: "{}".into(),
         },
     };
-    let (_, delivered) = s.ctx().settle_output(&call, &mut out);
+    let (_, delivered) = s.ctx().settle_output(&call.function.name, &mut out);
 
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].bytes().unwrap(), fs::read(&png).unwrap());
@@ -6656,4 +6656,105 @@ async fn wasm_operations_share_one_instance_per_session() {
             assert!(result.unwrap_err().0.contains("denied"))
         }
     }
+}
+
+#[tokio::test]
+async fn notification_backpressure_and_shutdown() {
+    let mut p = session();
+    let mut r = Registry::new("slow");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    r.on("slow/data", move |_, _| Box::pin(std::future::pending()))
+        .unwrap();
+    r.on("session/closed", move |_, _| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            tx.send(()).unwrap();
+            Ok(())
+        })
+    })
+    .unwrap();
+    p.tools(r);
+    let mut ctx = p.ctx();
+    ctx.owner = "slow".into();
+    // Current-thread executor: the reader cannot start until the first await.
+    for i in 0..256 {
+        ctx.emit("slow/data", json!({"i":i})).unwrap();
+    }
+    assert!(
+        ctx.emit("slow/data", json!({}))
+            .unwrap_err()
+            .contains("已满")
+    );
+    tokio::task::yield_now().await;
+    let bus = p.bus.clone();
+    drop(p);
+    assert_eq!(bus.listener_count(), 0);
+    assert!(ctx.emit("slow/data", json!({})).is_err());
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+}
+
+#[tokio::test]
+async fn command_drains_deferred_writes_and_policy_is_atomic() {
+    let mut r = Registry::new("memory");
+    r.define(
+        "update",
+        "",
+        json!({}),
+        Arc::new(|_, ctx| {
+            Box::pin(async move {
+                let receipt = ctx.submit("model/set", json!({"model":"changed"}))?;
+                assert_eq!(receipt.state(), "queued");
+                Ok("done".into())
+            })
+        }),
+        [
+            ("tool".into(), crate::Export::Default),
+            ("command".into(), crate::Export::Default),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.tools.spec = Some(vec!["memory/update as change".into()]);
+    config.commands.spec = Some(vec!["memory/update as help".into()]);
+    assert!(r.configure(&config).is_err());
+    assert_eq!(r.names(), ["memory_update"]);
+    config.commands.spec = None;
+    r.configure(&config).unwrap();
+    assert_eq!(r.names(), ["change"]);
+    let mut p = session();
+    p.tools(r);
+    let op = p.registry.command("/memory update").unwrap().unwrap();
+    assert_eq!(p.apply(op).await.unwrap().content, "done");
+    assert_eq!(p.config.model, "changed");
+}
+
+#[tokio::test]
+async fn invalid_step_edit_is_rolled_back_before_next_listener() {
+    let mut p = session();
+    let mut r = Registry::new("memory");
+    r.on("step/started", |event, _| {
+        Box::pin(async move {
+            event.replace_history = true;
+            Ok(())
+        })
+    })
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    r.on("step/started", move |event, _| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            tx.send(event.replace_history).unwrap();
+            Ok(())
+        })
+    })
+    .unwrap();
+    p.tools(r);
+    assert!(p.bus.step("turn", 1).await.is_err());
+    assert_eq!(rx.try_recv().unwrap(), false);
 }

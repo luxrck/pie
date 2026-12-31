@@ -108,7 +108,7 @@ impl Registry {
             if let Some(note) = evaluate(f, &ctx) {
                 dst.push(format!(
                     r#"<tool name="{}">{}</tool>"#,
-                    xml_escape_attr(name),
+                    xml_escape_attr(&alias),
                     xml_escape_text(note.trim())
                 ));
             }
