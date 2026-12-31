@@ -66,7 +66,7 @@ const commands = (() => {
         !e.shiftKey &&
         (selected ||
           choices[index].file ||
-          !catalog.some((c) => c.name === input().value.split(/\s/)[0])))
+          !catalog.some((c) => input().value === c.name || input().value.startsWith(c.name + ' '))))
     )
       accept(index);
     else return false;
@@ -101,7 +101,7 @@ const commands = (() => {
           (c) => (!s?.turn_id || c.allow_busy) && (!agent || agentCommands.includes(c.name)),
         );
         const space = text.indexOf(' ');
-        if (space < 0) {
+        if (space < 0 || available.some((c) => c.name.includes(' ') && c.name.startsWith(text))) {
           rows = available
             .filter((c) => c.name.startsWith(text))
             .map((c) => [c.name, c.description, c.name + (c.completion ? ' ' : '')]);
@@ -301,12 +301,6 @@ const commands = (() => {
         return change(s, 'thinking/set', { thinking: arg });
       case '/cd':
         return setDirectory(s, arg);
-      case '/compact':
-        if (arg) throw new Error('用法：/compact');
-        return sessionAction(s, 'context/compact', {});
-      case '/clear':
-        if (arg) throw new Error('用法：/clear');
-        return sessionAction(s, 'context/clear');
       case '/save':
         return sessionAction(s, 'session/save');
       case '/task': {
@@ -396,9 +390,12 @@ const commands = (() => {
       if (!isCommand()) {
         if (text.trim()) await deliver(s, '/' + agent, text);
       } else {
-        const name = text.trim().split(/\s/)[0],
-          arg = text.trim().slice(name.length).trim();
-        const cmd = catalog.find((c) => c.name === name);
+        const line = text.trim(),
+          cmd = catalog
+            .filter((c) => line === c.name || (line.startsWith(c.name) && /\s/.test(line[c.name.length] || '')))
+            .sort((a, b) => b.name.length - a.name.length)[0],
+          name = cmd?.name || line.split(/\s/)[0],
+          arg = line.slice(name.length).trim();
         if (name === '/') help();
         else if (!cmd)
           throw new Error(
@@ -415,7 +412,14 @@ const commands = (() => {
         else if (!s && name === '/exit') warn('当前没有打开的会话');
         else {
           s = await active();
-          await execute(name, arg, s);
+          if (cmd.operation) {
+            const result = await change(s, 'command/run', { input: line });
+            if (s === current) {
+              if (result.folded === 0) warn('没有可处理的历史消息');
+              else if (result.folded) warn(cmd.operation === 'context/clear' ? '已归档较早的消息' : '已生成上下文摘要');
+              else if (result.output.text) panel(name).append(node('pre', result.output.text));
+            }
+          } else await execute(name, arg, s);
         }
       }
       const key = origin || s?.session_id;

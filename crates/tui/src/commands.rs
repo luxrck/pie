@@ -57,6 +57,7 @@ pub fn is_local_command(text: &str) -> bool {
 
 /// 输入值对应的补全候选（空 `Vec` = 不显示面板）。
 pub fn matches(
+    commands: &[(String, String)],
     value: &str,
     models: &[String],
     model: &str,
@@ -104,21 +105,16 @@ pub fn matches(
             })
             .collect();
     }
-    COMMANDS
+    commands
         .iter()
         .filter(|(cmd, _)| cmd.starts_with(value) && allowed(cmd, busy))
-        .map(|(cmd, desc)| ((*cmd).to_string(), (*desc).to_string()))
+        .cloned()
         .collect()
 }
 
 /// 这条命令此刻能不能用（`busy` = 有回合在跑）。
 fn allowed(cmd: &str, busy: bool) -> bool {
     !busy || allowed_while_busy(cmd)
-}
-
-/// 输入值是否已经是完整命令（此时回车直接提交，不再替换成候选）。
-pub fn is_complete_command(value: &str) -> bool {
-    COMMANDS.iter().any(|(cmd, _)| *cmd == value)
 }
 
 /// 首词是不是已知命令名。
@@ -132,8 +128,17 @@ pub fn is_known_command(text: &str) -> bool {
         .any(|(cmd, _)| cmd.split_whitespace().next() == Some(name))
 }
 
+pub fn is_complete_command(commands: &[(String, String)], value: &str) -> bool {
+    commands.iter().any(|(cmd, _)| cmd == value)
+}
+
 #[cfg(test)]
 mod tests {
+    fn catalog() -> Vec<(String, String)> {
+        let mut registry = pie_core::Registry::default();
+        registry.configure(&Default::default()).unwrap();
+        registry.commands()
+    }
     use super::*;
 
     fn models() -> Vec<String> {
@@ -149,14 +154,34 @@ mod tests {
 
     #[test]
     fn matches_commands_by_prefix() {
-        let found = matches("/co", &models(), "deepseek-flash", "high", &levels(), false);
+        let found = matches(
+            &catalog(),
+            "/co",
+            &models(),
+            "deepseek-flash",
+            "high",
+            &levels(),
+            false,
+        );
         let names: Vec<&str> = found.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(names, vec!["/compact"]);
 
-        assert!(matches("/compact ", &models(), "m", "high", &levels(), false).is_empty());
+        assert!(
+            matches(
+                &catalog(),
+                "/compact ",
+                &models(),
+                "m",
+                "high",
+                &levels(),
+                false
+            )
+            .is_empty()
+        );
 
         // 完整命令也留着（面板不闪断）
         let found = matches(
+            &catalog(),
             "/help",
             &models(),
             "deepseek-flash",
@@ -169,6 +194,7 @@ mod tests {
         // 非 `/` 开头：不显示
         assert!(
             matches(
+                &catalog(),
                 "你好",
                 &models(),
                 "deepseek-flash",
@@ -180,6 +206,7 @@ mod tests {
         );
         // `/balance` 也在表里（前缀命中）
         let found = matches(
+            &catalog(),
             "/bal",
             &models(),
             "deepseek-flash",
@@ -193,6 +220,7 @@ mod tests {
         // 不是已知命令的绝对路径也别乱弹（`/home/x.png` 不命中任何候选）
         assert!(
             matches(
+                &catalog(),
                 "/home/luxrck/x.png",
                 &models(),
                 "deepseek-flash",
@@ -208,7 +236,7 @@ mod tests {
     #[test]
     fn matches_hides_lock_needing_commands_while_busy() {
         let cmds = |busy: bool| -> Vec<String> {
-            matches("/", &models(), "m", "high", &levels(), busy)
+            matches(&catalog(), "/", &models(), "m", "high", &levels(), busy)
                 .into_iter()
                 .map(|(cmd, _)| cmd)
                 .collect()
@@ -233,15 +261,24 @@ mod tests {
         }
         // 多词命令跟着它的基名一起藏
         assert!(
-            !matches("/compact ", &models(), "m", "high", &levels(), true)
-                .iter()
-                .any(|(c, _)| c.starts_with("/compact"))
+            !matches(
+                &catalog(),
+                "/compact ",
+                &models(),
+                "m",
+                "high",
+                &levels(),
+                true
+            )
+            .iter()
+            .any(|(c, _)| c.starts_with("/compact"))
         );
     }
 
     #[test]
     fn matches_model_and_thinking_prefixes() {
         let found = matches(
+            &catalog(),
             "/model deepseek-f",
             &models(),
             "deepseek-flash",
@@ -254,6 +291,7 @@ mod tests {
         assert_eq!(found[0].1, "← 当前");
 
         let found = matches(
+            &catalog(),
             "/model ",
             &models(),
             "deepseek-chat",
@@ -264,26 +302,42 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].1, "← 当前");
 
-        let found = matches("/thinking ", &models(), "x", "high", &levels(), false);
+        let found = matches(
+            &catalog(),
+            "/thinking ",
+            &models(),
+            "x",
+            "high",
+            &levels(),
+            false,
+        );
         assert_eq!(found.len(), 4);
         assert!(
             found
                 .iter()
                 .any(|(c, d)| c == "/thinking high" && d == "← 当前")
         );
-        let found = matches("/thinking l", &models(), "x", "high", &levels(), false);
+        let found = matches(
+            &catalog(),
+            "/thinking l",
+            &models(),
+            "x",
+            "high",
+            &levels(),
+            false,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "/thinking low");
     }
 
     #[test]
     fn complete_command_and_help_footer() {
-        assert!(is_complete_command("/help"));
+        assert!(is_complete_command(&catalog(), "/help"));
         for cmd in ["/compact", "/clear"] {
-            assert!(is_complete_command(cmd));
-            assert!(!is_complete_command(&format!("{cmd} extra")));
+            assert!(is_complete_command(&catalog(), cmd));
+            assert!(!is_complete_command(&catalog(), &format!("{cmd} extra")));
         }
-        assert!(!is_complete_command("/he"));
+        assert!(!is_complete_command(&catalog(), "/he"));
         // 面板直接由 `COMMANDS` 生成；`/help` 只剩一行「非 `/` 入口」的脚注
         assert!(
             COMMANDS
@@ -308,7 +362,7 @@ mod tests {
             assert!(!HELP_FOOTER.contains(gone), "{gone} 不该还在 /help 里");
         }
         // 只剩 `/exit` 一个退出入口，且 Esc / Ctrl+G 这两个别名宿主在脚注里
-        assert!(is_complete_command("/exit"));
+        assert!(is_complete_command(&catalog(), "/exit"));
         assert!(HELP_FOOTER.contains("Esc 停止回合"), "{HELP_FOOTER}");
         assert!(HELP_FOOTER.contains("Ctrl+G"), "{HELP_FOOTER}");
 

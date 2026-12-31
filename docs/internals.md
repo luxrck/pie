@@ -140,10 +140,9 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   CRLF 在模型眼里就是 LF，它照抄的 `oldText` 只有 `\n` → 不归一化的话「跨行 oldText」在 CRLF 文件上
   必然找不到。BOM 也先剥掉（模型看不见它）、写回时原样加回。`splice_text` 里 `new` 的 `\n` 换成
   **匹配处那一行自己的**行尾，没动到的行保持原样（混行尾文件不会被洗成全 LF）。
-- **`Registry` 里的一条 = 一个工具**（`OpDef`：名字 / 描述 / schema / 调用体），**不再叫 `Plugin`**
-  （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
-  **没有折进 `OpDef`**：`owner` 有「只声明归属、工具根本没注册」的合法用法
-  （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
+- **`Registry` 按规范名注册操作**。每个 `Registration` 记录 `owner`、共享的 `OpDef` 和各出口的名字。
+  模型工具、斜杠命令和 MCP 各自筛选，跨扩展提交使用规范名。只有监听器的扩展也保留身份。
+  归属表还用于会话状态的落盘分组，详见[事件与操作](events.md)。
 - **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(method, params)` 提交操作，
   不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。
 - 每个 `Pie` 创建一份 `State`，工具和扩展通过 `Ctx.state` 共享。长活对象和读缓存用 `get_or_init::<T>` 按类型保存，只在进程中有效。
@@ -289,7 +288,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - 用户附件和工具结果先通过 `Storage::store` 保存会话副本。`Pie::settle_output` 将工具预览留在各自的工具消息里，投递给模型的文件合并到批次后的合成 user 消息。
 - `llm/message.rs` 定义消息、内容块和附件。`llm/mod.rs` 构造请求并读取流。`llm/files.rs` 在上传前计算文档预算，负责缓存、按需内联和失效恢复。`llm/http.rs` 共享认证、连接池、超时和重试。具体传输策略见 [SDK](sdk.md#4-附件与-files-api)。
 - 事件由 `event.rs` 中的 `Topic` 统一命名。`Pie::on` 支持单个事件、`tool/*` 这样的域和 `*`。
-  扩展按注册顺序同步处理 `(&mut Event, &Ctx)`，允许的改写和否决见[事件与操作](events.md)。
+  `Registry::on` 声明的异步监听器按会话绑定，按序等待可编辑事件，其他通知进入有界队列。允许的改写和否决见[事件与操作](events.md)。
   随后总线把公开字段作为 `Fact` 交给 CLI、TUI、Server 和 Python 单轮消费者。慢消费者应自行转到队列。
   `tool/requested` 记录原始请求，`tool/started` 带实际参数，`tool/completed` 带最终正文和状态。
   `message/completed` 给出可展示的完整消息。非流式请求可直接收到完成事件。

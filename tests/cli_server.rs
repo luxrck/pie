@@ -713,6 +713,16 @@ fn desktop_commands_use_scoped_rpc_without_starting_a_turn() {
     assert_eq!(cmd("/task")["allow_busy"], true);
     let id = c.call("session/new", json!({}))["session_id"].clone();
     let key = json!({"session_id":id});
+    assert_eq!(cmd("/clear")["operation"], "context/clear");
+    assert_eq!(
+        c.call("command/run", json!({"session_id":id,"input":"/clear"}))["folded"],
+        0
+    );
+    for input in ["/compact extra", "/model set", "context/clear"] {
+        assert!(
+            c.request("command/run", json!({"session_id":id,"input":input}))["error"].is_object()
+        );
+    }
     let usage = c.call("session/usage", key.clone());
     let report = usage["report"].as_str().unwrap();
     let file = report
@@ -1135,4 +1145,37 @@ fn legacy_history_is_not_listed_or_rewritten() {
             .is_some()
     );
     assert!(!dir.join("session.jsonl").exists());
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn wasm_command_exports_only() {
+    let guest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/wasm-memory/target/wasm32-wasip2/debug/wasm_memory.wasm");
+    if !guest.exists() {
+        return;
+    }
+    let sandbox = Sandbox::new("rpc-wasm");
+    let dir = sandbox.home.join("extensions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(guest, dir.join("memory.wasm")).unwrap();
+    let mut client = Client::start(&sandbox, "http://127.0.0.1:1");
+    let catalog = client.call("command/list", json!({}));
+    assert!(
+        catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "/stats" && v["operation"] == "memory/stats")
+    );
+    let id = client.call("session/new", json!({}))["session_id"].clone();
+    let output = client.call("command/run", json!({"session_id":id,"input":"/stats"}));
+    assert_eq!(output["output"]["content"]["inputs"], 0);
+    assert!(
+        client.request(
+            "command/run",
+            json!({"session_id":id,"input":"/memory probe"})
+        )["error"]
+            .is_object()
+    );
 }

@@ -152,17 +152,20 @@ impl Registry {
                     return Err(format!("非法 {kind} 别名: {alias}"));
                 }
                 "command"
-                    if !alias
-                        .strip_prefix('/')
-                        .is_some_and(|a| a.split(' ').all(crate::tools::valid_tool_name)) =>
+                    if !alias.strip_prefix('/').is_some_and(|a| {
+                        a.starts_with(|c: char| c.is_ascii_alphabetic())
+                            && a.split(' ').all(crate::tools::valid_tool_name)
+                    }) =>
                 {
                     return Err(format!("非法命令: {alias}"));
                 }
                 "command"
-                    if reg.owner != "core"
-                        && crate::commands::COMMANDS
-                            .iter()
-                            .any(|(n, _)| Some(*n) == alias.split_whitespace().next()) =>
+                    if !matches!(
+                        (reg.name(), alias.as_str()),
+                        ("context/clear", "/clear") | ("context/compact", "/compact")
+                    ) && crate::commands::COMMANDS
+                        .iter()
+                        .any(|(n, _)| Some(*n) == alias.split_whitespace().next()) =>
                 {
                     return Err(format!("命令 {alias} 冲突: core 与 {}", reg.name()));
                 }

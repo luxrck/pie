@@ -86,11 +86,12 @@ fn connection(options: Arc<Options>) -> (dispatch::Connection, mpsc::Receiver<St
 pub async fn run(
     config: Config,
     storage: pie_core::Storage,
-    registry: Registry,
+    mut registry: Registry,
     max_steps: Option<usize>,
     stream: bool,
     listen: Option<SocketAddr>,
 ) -> Result<(), String> {
+    registry.configure(&config)?;
     let options = Arc::new(Options {
         config,
         storage,

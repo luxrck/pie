@@ -10,7 +10,7 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 
 | 字段 | 内容 |
 | --- | --- |
-| `session` | `SessionView` 快照，含 ID、会话目录、工作目录、回合数和标题 |
+| `session` | `SessionView` 快照，含 ID、会话目录、工作目录和标题 |
 | `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort` |
 | `storage` | 与当前 Pie 相同的数据根和文件读写能力。独立工具可用 `ctx.storage = storage` 指定目录 |
 | `state` | 工具和扩展共享的 JSON 状态与进程内对象。待执行操作由 Pie 单独管理 |
@@ -33,8 +33,6 @@ WASM 的当前事件与超时计时独立保存在各自的 `Store` 中。详见
 ## 订阅
 
 ```rust,ignore
-use pie::Op;
-
 let _sub = pie.on("tool/requested", |event, ctx| {
     if event.data["name"] == "bash" && !ctx.confirm("允许执行这个命令吗？")? {
         return Err("用户拒绝执行".into());
@@ -51,6 +49,18 @@ let _status = pie.on("turn/completed", |_, ctx| {
 支持精确路径、单域通配 `tool/*` 和全部 `*`，注册时校验。保留 `Pie::on` 返回的订阅，丢弃凭据或调用 `close()` 会退订。
 回调在发事件的线程上同步运行。单次派发按注册顺序进行，后一个回调能看到前一个提交的有效改动。
 并行工具或后台任务可从不同线程发事件。宿主不会拿着监听器列表锁执行回调。
+
+### 异步扩展
+
+`Registry::new("memory")` 创建具名注册表。`register::<Search>("search", exports)` 从结构体推导参数。`exports` 为出口名到 `Export::Default` 或 `Export::Alias(String)` 的映射，整组校验通过后生效。宿主用 `registry.merge(memory)?` 合并定义、监听器与提示。Python 见[绑定示例](../bindings/python/README.md)，WASM 见[组件契约](wasm-extension.md)。
+
+| 规范名 | 默认工具名 | 默认命令 | MCP 候选名 |
+| --- | --- | --- | --- |
+| `memory/search` | `memory_search` | `/memory search` | `memory__search` |
+
+只启用已声明的出口。`[tools]`、`[commands]`、`[mcp]` 分别用 `spec` 筛选，`memory/*` 选择整组，`memory/search as find` 设置别名。命令别名会自动补 `/`。MCP 只声明候选，不启动服务。TUI 和 Web 都使用宿主的命令目录。`/memory search "架构设计" --limit 10` 将唯一必填字符串作为位置参数，其他字段用具名参数，复杂输入可直接跟 JSON 对象。Web 通过 [command/run](rpc.md) 调用，不能借此访问未导出的操作。
+
+`registry.on(topic, listener)` 随每个 Pie 绑定。可编辑事件按顺序等待，普通通知按会话排队，最多缓存 256 次回调，每次最多执行 30 秒。队满时拒绝新通知并报告。扩展用 `ctx.emit("memory/updated", data)` 发布本域的 JSON 对象。发布者身份由宿主确定，不能伪造内核或其他扩展的事件。
 
 ## 改写与否决
 
@@ -108,6 +118,8 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 立即 | `turn/cancel`、`ui/notify`、`ui/status`、`ui/progress`、`tab/open`、`tab/update`、`tab/focus`、`tab/close` | `applied`，UI 表示已投递 |
 | 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | 回执返回回答，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
 | 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `queued`，实际生效看事件或诊断 |
+
+Rust 的 `ctx.submit` 在返回 `Receipt` 前已经提交，丢弃回执不撤销操作。普通扩展操作返回 `pending`，可直接等待。工具和同步等待中的监听器提交会话写操作得到 `queued`，此时等待立即报错，切勿重提。外部调用方可用 `Ctx::client(&pie).await` 获取可唤醒空闲会话的上下文，等待最终结果。已持有可写 Pie 的宿主使用 `pie.apply(op).await`。Python 可用 `await receipt` 或 `receipt.result()`。
 
 队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
 `inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.extension(owner)` 和

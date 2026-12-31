@@ -58,7 +58,8 @@ cargo run --features web -- server 0
 
 | 方法 | 额外参数与结果 |
 | --- | --- |
-| `command/list` | 返回 `commands` 和 `removed`。每条命令有 `name`、`description`、`completion`、`allow_busy` |
+| `command/list` | 返回 `commands` 和 `removed`。每条命令有 `name`、`description`、`completion`、`allow_busy` 和可空的 `operation` |
+| `command/run` | 空闲会话传 `input`（完整斜杠命令），只执行目录中 `operation` 非空的命令。返回快照和 `output`（`content`、`text`、`status`），压缩或归档同时返回 `folded` |
 | `account/balance` | 查询当前端点余额，返回 `is_available` 和 `balance_infos` |
 | `session/usage` | 返回与 TUI 一致的用量报告 `report` |
 | `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`open`、`pinned` |

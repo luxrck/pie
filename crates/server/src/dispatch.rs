@@ -187,7 +187,7 @@ impl Connection {
                 })));
             }
             _ if !self.initialized => return Err("请先 initialize".into()),
-            "command/list" => return Ok(Some(pie_core::commands::catalog())),
+            "command/list" => return Ok(Some(pie_core::commands::catalog(&opts.registry))),
             "session/list" => {
                 // Opening a session appends runtime metadata. Neither that nor a title
                 // change should move the conversation, even if timestamps tie.
@@ -613,23 +613,30 @@ impl Connection {
                 let msg = pie_core::llm::Message::user(required(p, "input")?);
                 json!({"id":live()?.inbox.push(from,vec![msg]).map_err(|e|e.to_string())?})
             }
-            "context/compact" | "model/set" | "thinking/set" | "context/clear" => {
-                let op = pie_core::Op::parse(method, p.clone())?;
+            "context/compact" | "model/set" | "thinking/set" | "context/clear" | "command/run" => {
                 let mut s = live()?.idle()?;
+                let command = method == "command/run";
+                let op = if command {
+                    s.registry
+                        .command(required(p, "input")?)?
+                        .ok_or("未知命令")?
+                } else {
+                    pie_core::Op::parse(method, p.clone())?
+                };
                 let view = live()?.view.clone();
                 let models = self.models.clone();
                 let out = self.output.clone();
                 let id = id.clone();
-                let save = method == "context/clear";
-                let model = method == "model/set";
-                let compact = method == "context/compact";
-                if compact || save {
+                let save = op.method == "context/clear";
+                let model = op.method == "model/set";
+                let compact = op.method == "context/compact";
+                if compact || save || command {
                     s.cancel.reset();
                 }
                 self.closing.spawn(async move {
                     let result = async {
                         let before = s.session.compactions().len();
-                        s.apply(op).await.map_err(|e| e.to_string())?;
+                        let output=s.apply(op).await.map_err(|e| e.to_string())?;
                         let folded = s
                             .session
                             .compactions()
@@ -645,6 +652,9 @@ impl Connection {
                         let mut v = view.lock_ok();
                         v.refresh(&s);
                         let mut snapshot = v.snapshot();
+                        if command {
+                            snapshot["output"]=json!({"content":output.content,"text":output.to_text(),"status":output.status.label()});
+                        }
                         if save || compact {
                             snapshot["folded"] = json!(folded);
                         }

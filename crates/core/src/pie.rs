@@ -976,6 +976,8 @@ impl Pie {
             let mut ctx = self.ctx();
             ctx.call.origin = "host";
             let result = self.registry.invoke(reg, &op.params, ctx).await;
+            // Standalone commands have no turn boundary to service their deferred host calls.
+            Box::pin(self.drain()).await;
             return result;
         }
         let builtin = Builtin::parse(&op.method, op.params)?;

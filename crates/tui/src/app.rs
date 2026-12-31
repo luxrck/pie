@@ -65,7 +65,7 @@ use super::theme::{Palette, Status};
 pub enum UiEvent {
     Domain(Fact),
     TurnDone(Result<TurnStatus, LlmError>, Snapshot),
-    CompactDone(String, Snapshot),
+    CommandDone(String, Snapshot),
     /// 手动 `!cmd` 跑完了（状态 + 结果正文）
     ShellDone(Status, String),
     /// 后台拉到的可用模型列表（`/model ` 的补全候选）
@@ -175,6 +175,7 @@ fn inside(area: Rect, column: u16, row: u16) -> bool {
 
 pub struct App {
     /// 会话（回合任务与 UI 共用；回合期间锁被任务握着）。
+    commands: Vec<(String, String)>,
     session: Arc<Mutex<Pie>>,
     /// 会话事件的订阅凭据：**必须留着** —— 一 drop 就自动退订，UI 就再也收不到回合事件。
     _session_events: Subscription,
@@ -437,6 +438,7 @@ impl App {
         let app = Self {
             follow_up: agent.follow_up.clone(),
             follow_mode: agent.config.follow_up,
+            commands: agent.registry.commands(),
             session: Arc::new(Mutex::new(agent)),
             _session_events: session_events,
             cancel,
@@ -1062,7 +1064,7 @@ impl App {
             // 回合内核：模型的一步、手动 `!cmd` 跑完、整轮结束
             UiEvent::Domain(turn) => self.on_turn_step(turn),
             UiEvent::ShellDone(status, body) => self.on_shell_done(status, body),
-            UiEvent::CompactDone(notice, snapshot) => {
+            UiEvent::CommandDone(notice, snapshot) => {
                 self.busy = false;
                 self.snapshot = snapshot;
                 self.snapshot.busy = false;
@@ -1428,7 +1430,11 @@ impl App {
         // 是**给 pie 的**，不是话 —— 先递话的话 `/info` / `/send` / `/exit` / `/tab`
         // 全被喂给子 agent，那个 tab 就再也退不出来了（连其它 TUI 命令一起哑掉）。
         if let Some(cmd) = trimmed.strip_prefix('/')
-            && commands::is_known_command(trimmed)
+            && self.commands.iter().any(|(name, _)| {
+                trimmed
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
         {
             // 回合进行中：**只读命令**照常放行 —— `/task` / `/tab` 就是为这个生的（监控恰恰
             // 那时最需要，它们不拿会话锁）。其余照旧挡回去（唯一的停止入口仍是 `Esc`）。
@@ -1831,7 +1837,8 @@ impl App {
             || self.cmd_agent(name, arg)
             || self.cmd_model(name, arg)
             || self.cmd_session(name)
-            || self.cmd_task(name, arg);
+            || self.cmd_task(name, arg)
+            || self.cmd_operation(cmd);
         if !handled {
             self.toast(format!("未知命令：/{name}（/help 看列表）"), false);
         }
@@ -1846,7 +1853,7 @@ impl App {
                 // ⚠ 不再把输入框改成 `/`：那会把用户正打的东西换掉（而且面板里不能滚）。
                 let width = self.width as usize;
                 let mut body: Vec<(String, u8)> = Vec::new();
-                for (cmd, desc) in commands::COMMANDS {
+                for (cmd, desc) in &self.commands {
                     let line = format!("{cmd} — {desc}");
                     body.extend(wrap_line(&line, width, 1));
                 }
@@ -1880,7 +1887,7 @@ impl App {
         true
     }
 
-    /// 模型与上下文：`/model`、`/thinking`、`/compact`、`/clear` —— 都只改**本会话**。
+    /// 模型和思考档位只改**本会话**。
     fn cmd_model(&mut self, name: &str, arg: &str) -> bool {
         match name {
             "model" => {
@@ -1908,48 +1915,66 @@ impl App {
                     });
                 }
             }
-            "compact" | "clear" => {
-                let clear = name == "clear";
-                if !arg.is_empty() {
-                    self.push_notice(&format!("用法：/{name}"));
-                    return true;
-                }
-                self.busy = true;
-                self.snapshot.busy = true;
-                self.activity = Activity::Waiting {
-                    since: Instant::now(),
-                };
-                let session = self.session.clone();
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let mut s = session.lock().await;
-                    let notice = if clear {
-                        let before = s.session.windows().count();
-                        match s.clear().await {
-                            Ok(n) if n == before => "没有可归档的历史".to_owned(),
-                            Ok(n) => match s.save() {
-                                Ok(()) => format!("已归档（现有 {n} 个历史窗口块）"),
-                                Err(e) => format!("已归档，但会话保存失败，请用 /save 重试：{e}"),
-                            },
-                            Err(e) if s.session.windows().count() > before => {
-                                format!("已归档，但会话保存失败，请用 /save 重试：{e}")
-                            }
-                            Err(e) => format!("归档失败：{e}"),
-                        }
-                    } else {
-                        match s.compact().await {
-                            Ok(0) => "没有可摘要的历史".to_string(),
-                            Ok(n) => format!("已将 {n} 条消息合并为摘要"),
-                            Err(e) => e,
-                        }
-                    };
-                    let snapshot = Snapshot::capture(&s);
-                    drop(s);
-                    let _ = tx.send(UiEvent::CompactDone(notice, snapshot));
-                });
-            }
             _ => return false,
         }
+        true
+    }
+
+    fn cmd_operation(&mut self, cmd: &str) -> bool {
+        let line = format!("/{cmd}");
+        let parsed = self
+            .session
+            .try_lock()
+            .map(|s| s.registry.command(&line))
+            .map_err(|_| ());
+        let op = match parsed {
+            Ok(Ok(Some(op))) => op,
+            Ok(Ok(None)) => return false,
+            Ok(Err(e)) => {
+                self.push_notice(&e);
+                return true;
+            }
+            Err(_) => {
+                self.toast("会话忙，请稍后重试".to_owned(), false);
+                return true;
+            }
+        };
+        self.busy = true;
+        self.snapshot.busy = true;
+        self.activity = Activity::Waiting {
+            since: Instant::now(),
+        };
+        let session = self.session.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut s = session.lock().await;
+            s.cancel.reset();
+            let before = s.session.compactions().len();
+            let method = op.method.clone();
+            let result = s.apply(op).await;
+            let folded = s.session.compactions().get(before).map_or(0, |e| e.folded);
+            let notice = match (method.as_str(), result) {
+                ("context/clear", Err(e)) if folded > 0 => {
+                    format!("已归档，但会话保存失败，请用 /save 重试：{e}")
+                }
+                ("context/clear", Err(e)) => format!("归档失败：{e}"),
+                (_, Err(e)) => e.to_string(),
+                ("context/clear", _) if folded == 0 => "没有可归档的历史".into(),
+                ("context/clear", _) => match s.save() {
+                    Ok(()) => format!(
+                        "已归档（现有 {} 个历史窗口块）",
+                        s.session.windows().count()
+                    ),
+                    Err(e) => format!("已归档，但会话保存失败，请用 /save 重试：{e}"),
+                },
+                ("context/compact", _) if folded == 0 => "没有可摘要的历史".into(),
+                ("context/compact", _) => format!("已将 {folded} 条消息合并为摘要"),
+                (_, Ok(output)) => output.to_text(),
+            };
+            let snapshot = Snapshot::capture(&s);
+            drop(s);
+            let _ = tx.send(UiEvent::CommandDone(notice, snapshot));
+        });
         true
     }
 
@@ -3080,6 +3105,7 @@ impl App {
         // 猜错一次反而碍事。落到下面的通用补全去。
         (
             commands::matches(
+                &self.commands,
                 &self.input.text(),
                 &self.models,
                 &self.snapshot.model,
@@ -3199,7 +3225,7 @@ impl App {
         let index = self.palette_index.min(items.len().saturating_sub(1));
         match replace_from {
             Some(_) => !items[index].0.ends_with('/'),
-            None => !commands::is_complete_command(&self.input.text()),
+            None => !commands::is_complete_command(&self.commands, &self.input.text()),
         }
     }
 
@@ -4324,6 +4350,35 @@ mod tests {
             None,
         );
         (app, rx)
+    }
+
+    #[tokio::test]
+    async fn extension_command_completes_and_runs_without_a_turn() {
+        let mut tools = pie_core::Registry::new("memory");
+        tools.define("search","搜索",serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+            Arc::new(|args,_|Box::pin(async move{Ok(args["query"].clone().into())})),
+            [("command".into(),pie_core::Export::Default)].into()).unwrap();
+        let config = Config::default();
+        let llm = pie_core::llm::LlmClient::new(&config).unwrap();
+        let pie = pie_core::Attach::Temp
+            .open(
+                pie_core::Host::Detached,
+                &config,
+                &pie_core::Storage::default(),
+                llm,
+                tools,
+            )
+            .unwrap();
+        let (mut app, mut rx) = App::new(pie, None, None);
+        app.input.set_text("/memory se");
+        assert_eq!(app.completions().0[0].0, "/memory search");
+        app.input.set_text(r#"/memory search "hello world""#);
+        app.submit();
+        assert!(app.busy);
+        while app.busy {
+            app.on_turn_event(rx.recv().await.unwrap());
+        }
+        assert!(last_notice(&app).contains("hello world"));
     }
 
     #[tokio::test]

@@ -58,9 +58,10 @@ pub const REMOVED: &[(&str, &str)] = &[
 /// `/cancel`、`/send` 都不拿 —— 回合跑着时照样能用，而"看 task 跑到哪了"恰恰那时最需要。
 pub fn allowed_while_busy(text: &str) -> bool {
     let name = text.split_whitespace().next().unwrap_or("");
-    !BUSY_BLOCKED
-        .iter()
-        .any(|b| b.split_whitespace().next() == Some(name))
+    COMMANDS.iter().any(|(cmd, _)| *cmd == name)
+        && !BUSY_BLOCKED
+            .iter()
+            .any(|b| b.split_whitespace().next() == Some(name))
 }
 
 /// **回合进行中**（会话锁被那一轮占着）用不了的命令。
@@ -119,9 +120,11 @@ pub fn split_knobs(
     (map, rest, rejected)
 }
 
-pub fn catalog() -> serde_json::Value {
+pub fn catalog(registry: &crate::Registry) -> serde_json::Value {
     use serde_json::json;
-    let commands: Vec<_> = COMMANDS.iter().map(|&(name, description)| {
+    let commands: Vec<_> = registry.commands().iter().map(|(name, description)| {
+        let (name,description)=(name.as_str(),description.as_str());
+        let operation=registry.resolve("command",name).map(|r|r.name());
         let (description, completion) = match name {
             "/exit" => ("保存并关闭当前会话，/exit <id> 结束子任务", "agent"),
             "/info" | "/send" | "/cancel" | "/tab" => (description, "agent"),
@@ -129,7 +132,7 @@ pub fn catalog() -> serde_json::Value {
             "/thinking" => (description, "level"),
             _ => (description, ""),
         };
-        json!({"name":name,"description":description,"completion":completion,"allow_busy":allowed_while_busy(name)})
+        json!({"name":name,"description":description,"completion":completion,"operation":operation,"allow_busy":operation.is_none() && allowed_while_busy(name)})
     }).collect();
     let mut removed: std::collections::BTreeMap<_, _> = REMOVED.iter().copied().collect();
     removed.insert("paste", "请直接粘贴图片或点 ＋ 添加附件");
@@ -307,12 +310,15 @@ impl crate::Registry {
     pub fn commands(&self) -> Vec<(String, String)> {
         let mut commands: Vec<_> = COMMANDS
             .iter()
-            .filter(|(n, _)| !matches!(*n, "/clear" | "/compact"))
+            .filter(|(n, _)| {
+                !matches!(*n, "/clear" | "/compact") || self.resolve("command", n).is_some()
+            })
             .map(|(name, desc)| (name.to_string(), desc.to_string()))
             .collect();
         commands.extend(
             self.operations()
-                .filter_map(|op| Some((op.alias("command")?, op.definition.description.clone()))),
+                .filter_map(|op| Some((op.alias("command")?, op.definition.description.clone())))
+                .filter(|(alias, _)| !COMMANDS.iter().any(|(name, _)| name == alias)),
         );
         commands
     }
