@@ -913,7 +913,7 @@ class Judgement:
     def to_dict(self) -> dict[str, Any]: ...
 
 class LlmOptions:
-    """一次调用的按次参数（= Rust `pie::LlmOptions`，**值类型**）。
+    """一次调用的按次参数（= Rust `pie::RequestOptions`，**值类型**）。
 
     **构造时一次给全**（Rust 那边是结构体字面量，这里是关键字实参），之后只读 ——
     不做链式 setter（那等于再造一个 builder）。`None` = 跟随 `Pie` / 配置。

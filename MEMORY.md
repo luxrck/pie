@@ -251,11 +251,11 @@
 
 > 完整决策与踩坑（Files API 文档支持、观测、fork bug、hold 清单）见 `docs/sdk.md`。
 
-- 对外**只有一个类型 `Pie`** + 一个惰性 builder `Chat` + 值类型（`LlmOptions` 等）；
+- 对外**只有一个类型 `Pie`** + 一个惰性 builder `Chat` + 值类型（`RequestOptions` 等）；
   **`Batch` / `Sample` / `Stats` / `spawn` / 去重器已删**（2026-12-11，扇出归调用方），`Spawn` 更早就删了；
   `Agent` 只是 `pub type Agent = Pie`（`Pie::agent()` / `new_session()` 已删）。**`Session` 保持 `pub`**（别提私有化）。
-- **`Llm` 句柄已删**（2026-11-29）：无状态调用是 `Pie::llm(prompt, LlmOptions) -> Completion`，
-  外加 `Pie::json::<T>` / `choose(.., choices)` / `judge(..)`；`LlmOptions` 是值类型（**无链式 setter**）。
+- **`Llm` 句柄已删**（2026-11-29）：无状态调用是 `Pie::llm(prompt, RequestOptions) -> Completion`，
+  外加 `Pie::json::<T>` / `choose(.., choices)` / `judge(..)`；`RequestOptions` 是值类型（**无链式 setter**）。
   要 `tool_calls` 但不执行 → 用底层 `llm::LlmClient::complete(msgs, tools, ..)`。
 - **`Chat::then` 收 async 闭包**：`Fn(Pie, Round) -> impl Future<Output = Option<String>>`，
   `Some` = 注入一条 user 继续、`None` = 这一段结束；每段循环到 `None`，**含 `then` 的链必须配 `max_turns`**。

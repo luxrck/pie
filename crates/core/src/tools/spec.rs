@@ -135,17 +135,6 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
         }
     }
 
-    // 「五个内置全列且没有插件工具 / 白名单」→ 也走全量（等价于 `core`）。
-    // ⚠ 但全量（`registry`）默认**不含 `exec`**：列了 exec 就不能短路，得走下面重建把它装回去。
-    if allow_cmds.is_empty()
-        && enabled_plugins.is_empty()
-        && enabled_extras.is_empty()
-        && enabled.len() == BUILTINS.len()
-        && !enabled.contains(&"exec")
-    {
-        return registry;
-    }
-
     let restricted = !allow_cmds.is_empty();
     let mut defaults = registry.defaults.clone();
     if restricted {
@@ -222,10 +211,6 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
     let Some(spec) = spec.map(str::trim) else {
         return registry;
     };
-    if spec.is_empty() {
-        return registry.rebuild(registry.defaults.clone());
-    }
-
     let plugins: Vec<&str> = registry
         .names()
         .into_iter()

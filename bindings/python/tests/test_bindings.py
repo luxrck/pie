@@ -1620,7 +1620,7 @@ def test_llm_complete_returns_completion(env):
 
 
 def test_llm_options_are_per_call(env):
-    """`pie.LlmOptions` 是按次参数（= Rust `pie::LlmOptions`）：给了就盖过 `Pie` 的默认。"""
+    """`pie.LlmOptions` 是按次参数（= Rust `pie::RequestOptions`）：给了就盖过 `Pie` 的默认。"""
     cfg, _, _, server = env
     server.answer = "ok"
     p = pie.Pie(config=cfg)
