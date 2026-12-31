@@ -1,9 +1,6 @@
 //! 分层 system prompt：按配置把 `SYSTEM.md` / `AGENTS.md` / `MEMORY.md` 逐层拼成分节。
 //!
-//! 从 `src/config.rs` 物理拆出来（配置 / 数据根仍分别在 [`crate::config`] / [`crate::storage`]）。
-//! **外部路径不变**：`config.rs` 把这里的符号原样 re-export，`crate::config::SystemPrompt` 照样能用。
-//!
-//! 层级见 [`prompt_layers`]：`workspace`（项目根，`-w` 或自动找）→ cwd（CLI 独有）。
+//! 按 workspace 到 cwd 的顺序加载。SYSTEM.md 和 MEMORY.md 取最深一份，AGENTS.md 逐层追加。
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +19,7 @@ use crate::storage::PromptFile;
 ///
 /// 顺序即优先级：**越靠后越具体**。SYSTEM.md / MEMORY.md 取**最后一份存在的**（覆盖），
 /// AGENTS.md **逐层叠加**（说明性文件，多层的都要看）。
-pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
+fn layers(config: &Config) -> Vec<PathBuf> {
     let ws = config.workspace.as_deref();
     let cwd = config.cwd.as_deref();
     match (ws, cwd) {
@@ -47,21 +44,6 @@ pub fn prompt_layers(config: &Config) -> Vec<PathBuf> {
         (None, Some(cwd)) => vec![cwd.to_path_buf()],
         (None, None) => Vec::new(),
     }
-}
-
-/// 组装 system prompt：**分节**（`preamble` / `project_context` / `memory` / `addendum` /
-/// `runtime`）拼成一个字符串写进 `messages[0]`；分节与渲染都在 [`SystemPrompt`]。
-///
-/// 这里只留"渲染成字符串"这个兼容入口（测试与旧调用点用）。
-///
-/// 层级见 [`prompt_layers`]：`workspace`（项目根，`-w` 或自动找）→ cwd（CLI 独有）。
-/// 每类文件的取法**故意不一样**（在 [`SystemPrompt::build`] 里实现）：
-///   - `SYSTEM.md`（角色）：取**最深**一份，整份替换基础提示（多份无法叠加，且换人设是大事）；
-///   - `AGENTS.md`（说明）：**逐层叠加**，根在前、cwd 在后（多层的约定都要满足）；
-///   - `MEMORY.md`（记忆）：取**最深**一份（事实清单叠几份会互相矛盾，且越深越具体）；
-///   - 全局 `<数据根>/memory.md` 永远注入，排在最前（`Config::memory = false` 时整节都不要）。
-pub fn build_system_prompt(config: &Config, storage: &crate::Storage) -> String {
-    SystemPrompt::build(config, storage).render()
 }
 
 // ---------------------------------------------------------------- system prompt 的分节
@@ -100,7 +82,7 @@ pub enum SystemPrompt {
 impl SystemPrompt {
     /// 按当前配置组装（建会话 / `-r` / `/clear` / `/cd` 都走这里）。
     pub fn build(config: &Config, storage: &crate::Storage) -> Self {
-        let layers = prompt_layers(config);
+        let layers = layers(config);
 
         // 基础提示：显式给的 > 分层里最深一份 `SYSTEM.md` > 内置兜底（编译期嵌入 →
         // 仓库根没有 `SYSTEM.md` 时也能单文件跑；本仓根就没有那个文件）。
@@ -114,7 +96,7 @@ impl SystemPrompt {
                 layers
                     .iter()
                     .rev()
-                    .find_map(|dir| storage.system_file_at(dir))
+                    .find_map(|dir| storage.system(dir))
                     .map(|f| f.text)
             })
             .unwrap_or_default();
@@ -129,7 +111,7 @@ impl SystemPrompt {
         // AGENTS.md：逐层叠加（根 → cwd），**每份都带 path** —— 模型才能说清"这条出自哪个文件"。
         let agents: Vec<PromptFile> = layers
             .iter()
-            .filter_map(|dir| storage.agents_file_at(dir))
+            .filter_map(|dir| storage.agents(dir))
             .filter(|f| !f.text.trim().is_empty())
             .collect();
         if !agents.is_empty() {
@@ -156,7 +138,7 @@ impl SystemPrompt {
             if let Some(memory) = layers
                 .iter()
                 .rev()
-                .find_map(|dir| storage.project_memory_at(dir))
+                .find_map(|dir| storage.project_memory(dir))
                 .filter(|f| !f.text.trim().is_empty())
             {
                 memories.push(tagged_file("memory_file", &memory.path, &memory.text));
@@ -383,11 +365,11 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            prompt_layers(&config),
+            layers(&config),
             vec![root.clone(), root.join("a"), sub.clone()],
             "层 = 项目根 → … → cwd（含两端）"
         );
-        let text = build_system_prompt(&config, &Storage::at(base.join("data")));
+        let text = SystemPrompt::build(&config, &Storage::at(base.join("data"))).render();
         assert!(text.starts_with("子人设"), "SYSTEM.md 取最深一份：{text}");
         assert!(!text.contains("根人设"), "浅的那份不叠加");
         assert!(
@@ -406,8 +388,8 @@ mod tests {
             cwd: Some(root.clone()),
             ..Config::default()
         };
-        assert_eq!(prompt_layers(&config), vec![root.clone()]);
-        let text = build_system_prompt(&config, &Storage::at(base.join("data")));
+        assert_eq!(layers(&config), vec![root.clone()]);
+        let text = SystemPrompt::build(&config, &Storage::at(base.join("data"))).render();
         assert!(
             !text.contains("上层记忆"),
             "没有项目根就不再越界往上取：{text}"
@@ -421,7 +403,7 @@ mod tests {
             cwd: Some(sub.clone()),
             ..Config::default()
         };
-        assert_eq!(prompt_layers(&config), vec![other, sub]);
+        assert_eq!(layers(&config), vec![other, sub]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -442,11 +424,11 @@ mod tests {
             "<memory_file path=\"{}\">",
             storage.global_memory().display()
         );
-        let before = build_system_prompt(&config, &storage);
+        let before = SystemPrompt::build(&config, &storage).render();
         assert!(!before.contains(&marker), "没文件就不拼这块");
 
-        storage.ensure_global_memory();
-        let after = build_system_prompt(&config, &storage);
+        storage.ensure_memory().unwrap();
+        let after = SystemPrompt::build(&config, &storage).render();
         assert!(
             after.contains(&marker),
             "种子文件要进 system prompt：{after}"
@@ -572,7 +554,7 @@ mod tests {
                 ..Config::default()
             };
             let storage = Storage::at(dir.join("data"));
-            storage.ensure_global_memory();
+            storage.ensure_memory().unwrap();
             let text = SystemPrompt::build(&config, &storage).render();
             let global = storage.global_memory();
             assert!(
@@ -599,7 +581,7 @@ mod tests {
             std::fs::write(dir.join("MEMORY.md"), "项目记忆").unwrap();
 
             let storage = Storage::at(dir.join("data"));
-            storage.ensure_global_memory();
+            storage.ensure_memory().unwrap();
             let base = Config {
                 workspace: Some(dir.clone()),
                 ..Config::default()

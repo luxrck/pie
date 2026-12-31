@@ -193,8 +193,12 @@ impl ReplArgs {
         let python = _python
             .or_else(|| ctx.config.python_interpreter())
             .unwrap_or_else(|| fallback.unwrap_or(DEFAULT_PYTHON).to_string());
-        let python = crate::config::expand_tilde(&python);
-        let mut spec = Spec::new(name, &python, _driver.as_deref().unwrap_or(script));
+        let python = crate::storage::expand_tilde(&python);
+        let mut spec = Spec::new(
+            name,
+            &python.to_string_lossy(),
+            _driver.as_deref().unwrap_or(script),
+        );
         spec.cwd = Some(ctx.session.cwd.clone());
         if let Some(path) = ctx.transcript() {
             // 解释器的 `history()` 读活的 `session.jsonl`（`Ctx::transcript()` 从会话目录派生）

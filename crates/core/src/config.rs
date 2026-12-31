@@ -3,7 +3,7 @@
 //! 物理上拆成三块（外部路径不变，见下面的 re-export）：
 //!   - 这里：`Config` + TOML 读写、`DocKind` / mime 表、时间格式化；
 //!   - `crate::storage`：`Storage`（数据根 / 作用域 / 原子写）、项目根查找；
-//!   - `crate::prompt`：分层 system prompt（`prompt_layers` / `SystemPrompt`）。
+//!   - `crate::prompt`：分层 system prompt（`prompt::layers` / `SystemPrompt`）。
 //!
 //! 迁移取舍：只保留**当前**的配置形状 + 少量仍在用的容错，不背历史键迁移链
 //! （早期那版 load() 里那一大堆 max_tokens→reserved_tokens、compress_tools→compaction … 已不再维护）。
@@ -20,18 +20,14 @@ use crate::sync::LockExt;
 
 // ---------------------------------------------------------------- 拆分后的 re-export
 //
-// 这里原来还住着 `Storage`（→ [`crate::storage`]）与分层 system prompt（→ [`crate::prompt`]），
-// 已各自成模块。**外部路径一个都不变**：老名字在这一层原样导回去，
-// `crate::config::Storage` / `crate::config::SystemPrompt` 继续可用。
-
 pub use crate::prompt::{
     ADDENDUM, CAPABILITIES, MEMORY, PREAMBLE, PROJECT_CONTEXT, RUNTIME, Section, SystemPrompt,
-    build_system_prompt, prompt_layers, runtime_state,
+    runtime_state,
 };
 pub use crate::storage::{
     AGENTS_CANDIDATES, AGENTS_FILE, MEMORY_FILE, PromptFile, SYSTEM_FILE, SetupReport, Storage,
-    StoreType, default_project_root_markers, expand_tilde, find_session_dir, global_dir, home_dir,
-    pie_dir, project_root_at, scope_dir,
+    StoreType, default_project_root_markers, find_session_dir, global_dir, home_dir, pie_dir,
+    project_root_at, scope_dir,
 };
 #[cfg(test)]
 pub use crate::storage::{ENV_LOCK, set_env, unset_env};
@@ -75,7 +71,7 @@ pub const REASONING_NONE: &str = "none";
 
 /// 思考深度归一：空串 / `none` = 关闭思考（`None`）。
 ///
-/// 三个消费者共用（`Config::normalized_reasoning_effort`、`LlmClient` 的构造与**按次覆盖**）——
+/// 三个消费者共用（`Config::reasoning_effort`、`LlmClient` 的构造与**按次覆盖**）——
 /// 别在别处再写一份。
 pub fn normalize_reasoning_effort(effort: &str) -> Option<&str> {
     let e = effort.trim();
@@ -798,7 +794,7 @@ pub struct Config {
 
     /// 运行时属性（不落盘）：**工具的工作目录**（`bash` 的 `current_dir`、`read`/`writ`/`edit`
     /// / `exec` 的相对路径都按它解析），**同时也是提示词里最深的那一层**
-    /// （`prompt_layers` 用它把 `AGENTS.md` / `SYSTEM.md` / `MEMORY.md` 逐层拼进 system prompt）。
+    /// （`prompt::layers` 用它把 `AGENTS.md` / `SYSTEM.md` / `MEMORY.md` 逐层拼进 system prompt）。
     ///
     /// 一个字段管两件事是故意的：它们永远是同一个值（CLI 是进程 cwd，SDK 是
     /// `Pie::open(dir)` 的 dir）。曾有第二个字段 `prompt_cwd` 只喂提示词层，结果是
@@ -995,8 +991,8 @@ impl Config {
     /// 可用输入预算：服务端按「输入 tokens + max_tokens ≤ 窗口」判超限。
     pub fn context_budget(&self) -> usize {
         // 预留比窗口还大时（配置写错）按 1 算，别让减法下溢
-        self.effective_context_window()
-            .saturating_sub(self.effective_reserved_tokens().unwrap_or(0))
+        self.context_window()
+            .saturating_sub(self.reserved_tokens().unwrap_or(0))
             .max(1)
     }
 
@@ -1004,7 +1000,7 @@ impl Config {
     ///
     /// `context_window` 写 `"auto"`（或省掉）＝「问服务端」；拉不到 / 老端点没这个字段就退回
     /// [`DEFAULT_CONTEXT_WINDOW`]（那一步只告警一次，不失败）。
-    pub fn effective_context_window(&self) -> usize {
+    pub fn context_window(&self) -> usize {
         self.resolved_context_window
             .or(self.context_window)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW)
@@ -1012,7 +1008,7 @@ impl Config {
 
     /// 生效的 `reserved_tokens`：**它就是发给 API 的 `max_tokens`**（也是这里减掉的那份预留）。
     /// 解析到服务端上限就夹住 —— 写超了（比如 500000 > 393216）会让**每个**请求 400。
-    pub fn effective_reserved_tokens(&self) -> Option<usize> {
+    pub fn reserved_tokens(&self) -> Option<usize> {
         match (self.reserved_tokens, self.resolved_max_output) {
             (Some(reserved), Some(limit)) => Some(reserved.min(limit)),
             (reserved, _) => reserved,
@@ -1082,11 +1078,6 @@ impl Config {
         self.tools.parallel.unwrap_or(true)
     }
 
-    /// 设同批是否并发（写回 `[tools] parallel`，`save()` 落盘的就是它）。
-    pub fn set_parallel_tools(&mut self, on: bool) {
-        self.tools.parallel = Some(on);
-    }
-
     /// `[tools] defaults.bash._shells`：候选 shell 的名字（按优先级）。
     ///
     /// 就是 `bash` 工具吃的那个私有参数（`_shells`），这里给**不经工具调用**的消费者看：
@@ -1107,7 +1098,7 @@ impl Config {
     }
 
     /// 归一化后的思考深度：`none` → `None`（不发送 `reasoning_effort`）。
-    pub fn normalized_reasoning_effort(&self) -> Option<&str> {
+    pub fn reasoning_effort(&self) -> Option<&str> {
         normalize_reasoning_effort(&self.reasoning_effort)
     }
 
@@ -1122,7 +1113,7 @@ impl Config {
 
     /// 写回配置文件（`config_file`，默认 `~/.pie/config.toml`）。
     ///
-    /// ⚠ 入口只有「首次落盘一份默认配置」（`ensure_config_file`）与测试。**`/model` / `/thinking`
+    /// ⚠ 入口只有「首次落盘一份默认配置」（`ensure_config`）与测试。**`/model` / `/thinking`
     /// 不走这里**：那两个是会话级的（见 `Pie::model`）——会话里的尝试不该改全局默认值。
     /// 两个 TOML 没有的东西要转写（与 `Deserialize` 侧对称）：
     ///   - `reserved_tokens = None` 写成 `"auto"`（TOML 没有 null）；
@@ -1845,13 +1836,13 @@ mod tests {
         // 缺键 → 沿用默认（不是 auto）：老配置行为不变
         let c: Config = toml::from_str("model = \"m\"\n").unwrap();
         assert_eq!(c.context_window, Some(DEFAULT_CONTEXT_WINDOW));
-        assert_eq!(c.effective_context_window(), DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(c.context_window(), DEFAULT_CONTEXT_WINDOW);
 
         // `"auto"` / `0` → 问服务端；问不到用内置默认
         for raw in ["context_window = \"auto\"", "context_window = 0"] {
             let c: Config = toml::from_str(raw).unwrap();
             assert_eq!(c.context_window, None, "{raw}");
-            assert_eq!(c.effective_context_window(), DEFAULT_CONTEXT_WINDOW);
+            assert_eq!(c.context_window(), DEFAULT_CONTEXT_WINDOW);
         }
         // 简写
         let c: Config = toml::from_str("context_window = \"512k\"").unwrap();
@@ -1859,16 +1850,16 @@ mod tests {
         // 服务端解析到就优先（哪怕配置写了数字）
         let mut c: Config = toml::from_str("context_window = \"512k\"").unwrap();
         c.resolved_context_window = Some(2_000_000);
-        assert_eq!(c.effective_context_window(), 2_000_000);
+        assert_eq!(c.context_window(), 2_000_000);
 
         // reserved_tokens 被服务端上限夹住（它就是要发的 max_tokens）
         let mut c = Config::default(); // 128_000
         c.resolved_max_output = Some(64_000);
-        assert_eq!(c.effective_reserved_tokens(), Some(64_000));
+        assert_eq!(c.reserved_tokens(), Some(64_000));
         assert_eq!(c.context_budget(), DEFAULT_CONTEXT_WINDOW - 64_000);
         // 没超就不动
         c.resolved_max_output = Some(393_216);
-        assert_eq!(c.effective_reserved_tokens(), Some(128_000));
+        assert_eq!(c.reserved_tokens(), Some(128_000));
 
         // 落盘：`None` 写成 `"auto"`（与 reserved_tokens 同一条约定）
         let auto: Config = toml::from_str("context_window = \"auto\"").unwrap();
@@ -1883,10 +1874,7 @@ mod tests {
     #[test]
     fn budget_and_limits() {
         let config = Config::default();
-        assert_eq!(
-            config.context_budget(),
-            config.effective_context_window() - 128_000
-        );
+        assert_eq!(config.context_budget(), config.context_window() - 128_000);
         assert_eq!(
             config.soft_limit(),
             (config.context_budget() as f64 * 0.8) as usize

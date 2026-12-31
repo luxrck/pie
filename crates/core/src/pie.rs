@@ -212,15 +212,9 @@ impl Pie {
 
     /// 切思考深度（`/thinking <none|low|high|max>`）：同上，**只影响本会话**、不写配置文件。
     pub fn reasoning_effort(&mut self, level: &str) {
-        let previous = self
-            .config
-            .normalized_reasoning_effort()
-            .map(str::to_string);
+        let previous = self.config.reasoning_effort().map(str::to_string);
         self.config.reasoning_effort = level.to_string();
-        let now = self
-            .config
-            .normalized_reasoning_effort()
-            .map(str::to_string);
+        let now = self.config.reasoning_effort().map(str::to_string);
         self.llm.reasoning_effort(now.as_deref());
         if previous != now {
             self.bus.set_ctx(self.ctx());
@@ -648,10 +642,7 @@ impl Pie {
     fn log_model(&mut self) {
         self.session.record(EntryData::Model {
             model: self.config.model.clone(),
-            effort: self
-                .config
-                .normalized_reasoning_effort()
-                .map(str::to_string),
+            effort: self.config.reasoning_effort().map(str::to_string),
         });
     }
 
@@ -680,10 +671,10 @@ impl Pie {
         }
 
         // 独立的纯文本请求，不发推理链、附件字节、工具定义或运行时提示词。
-        let window = self.config.effective_context_window();
+        let window = self.config.context_window();
         let max_tokens = self
             .config
-            .effective_reserved_tokens()
+            .reserved_tokens()
             .unwrap_or(4096)
             .min(window / 4)
             .clamp(1, 4096);

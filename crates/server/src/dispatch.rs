@@ -178,7 +178,7 @@ impl Connection {
                     "protocol_version":1,"server":"pie","version":env!("CARGO_PKG_VERSION"),
                     "defaults":{
                         "model":opts.config.model,"cwd":opts.config.effective_cwd().to_string_lossy(),
-                        "follow_up":opts.config.follow_up,"thinking":opts.config.normalized_reasoning_effort(),
+                        "follow_up":opts.config.follow_up,"thinking":opts.config.reasoning_effort(),
                         "thinking_levels":pie_core::config::reasoning_levels().collect::<Vec<_>>()
                     },
                     "events":Topic::public().collect::<Vec<_>>(),"capabilities":{
@@ -668,7 +668,7 @@ impl Connection {
                         let dir = s
                             .config
                             .effective_cwd()
-                            .join(pie_core::commands::expand_tilde(required(p, "cwd")?));
+                            .join(pie_core::storage::expand_tilde(required(p, "cwd")?));
                         if !dir.is_dir() {
                             return Err("目录不存在".into());
                         }

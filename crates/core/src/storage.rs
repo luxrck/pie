@@ -110,11 +110,13 @@ pub fn home_dir() -> PathBuf {
 ///
 /// `Command::new` / `PathBuf` 都不认 `~`，而配置里写 `~/.pie/plugins` 是最自然的写法 ——
 /// `exec` 的解释器路径与 `[python]` 段都走这里（**不是 shell，不做变量展开**）。
-pub fn expand_tilde(path: &str) -> String {
+pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" || path.starts_with("~/") {
-        return format!("{}{}", home_dir().to_string_lossy(), &path[1..]);
+        let mut expanded = home_dir().into_os_string();
+        expanded.push(&path[1..]);
+        return expanded.into();
     }
-    path.to_string()
+    path.into()
 }
 
 #[cfg(test)]
@@ -319,7 +321,7 @@ impl Storage {
     /// （没有结果位可用）：真正要写盘的地方会报带路径的错。
     ///
     /// 目录**已经存在就照原样用**（哪怕里面是上一版 pie 的旧配置 / 旧会话）：不迁移、不清空，
-    /// 各写入点只补缺的（`ensure_config_file` / `ensure_global_memory_file` 不覆盖已有文件）。
+    /// 各写入点只补缺的（`ensure_config` / `ensure_memory` 不覆盖已有文件）。
     pub fn from_env() -> Self {
         let storage = Self::default();
         let _ = std::fs::create_dir_all(&storage.root);
@@ -349,7 +351,7 @@ impl Storage {
             }
             _ => Self::for_workspace(workspace),
         };
-        let file = storage.explicit_config_file(explicit);
+        let file = storage.explicit_config(explicit);
         (storage, file)
     }
 
@@ -401,21 +403,6 @@ impl Storage {
     /// 一个会话的目录：`<root>/sessions/<id>/`（id 就是目录名）。
     pub fn session_dir(&self, id: &str) -> PathBuf {
         self.sessions().join(id)
-    }
-
-    /// 会话日志文件。
-    pub fn session_log(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join(crate::entry::FILE)
-    }
-
-    /// 会话内的压缩原文目录：`<id>/context/`（随会话目录一起被删）。
-    pub fn session_context(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("context")
-    }
-
-    /// 会话内的窗口块目录：`<id>/windows/`（`/clear` 归档的原文）。
-    pub fn session_windows(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("windows")
     }
 
     /// 会话内的附件副本目录：`<会话>/files/`（新副本都落这儿，会话删了跟着走）。
@@ -490,7 +477,7 @@ impl Storage {
     ///
     /// 绝对路径直接用；相对路径只看 `root` 本身（**不再退回 cwd**：项目根是显式给的）。
     /// 找不到 / 读不出来 = `None`。
-    pub fn prompt_file_at(&self, root: &Path, name: &str) -> Option<PromptFile> {
+    pub fn prompt(&self, root: &Path, name: &str) -> Option<PromptFile> {
         let name = Path::new(name);
         let path = if name.is_absolute() {
             name.exists().then(|| name.to_path_buf())?
@@ -505,8 +492,8 @@ impl Storage {
     }
 
     /// 项目自己的 `SYSTEM.md`（角色提示；没有就由调用方退回内置那份）。
-    pub fn system_file_at(&self, root: &Path) -> Option<PromptFile> {
-        self.prompt_file_at(root, SYSTEM_FILE)
+    pub fn system(&self, root: &Path) -> Option<PromptFile> {
+        self.prompt(root, SYSTEM_FILE)
     }
 
     /// `AGENTS.md`：本项目的 agent 说明（约定、目录结构、常用命令）。
@@ -514,9 +501,9 @@ impl Storage {
     /// 候选名与顺序照 pi：`AGENTS.override.md` > `AGENTS.md` > `AGENTS.MD` > `CLAUDE.md` >
     /// `CLAUDE.MD`（**一个目录只取一份**）。`override` 的用处是"本机加几条规则但不动仓库里那份"；
     /// `CLAUDE.md` 是顺手吃 Claude Code 项目的现成配置。
-    pub fn agents_file_at(&self, root: &Path) -> Option<PromptFile> {
+    pub fn agents(&self, root: &Path) -> Option<PromptFile> {
         for name in AGENTS_CANDIDATES {
-            if let Some(file) = self.prompt_file_at(root, name) {
+            if let Some(file) = self.prompt(root, name) {
                 return Some(file);
             }
         }
@@ -525,8 +512,8 @@ impl Storage {
 
     /// `MEMORY.md`：**项目**记忆（⚠ 与 `<root>/memory.md` 那份全局记忆不是一回事，
     /// 见 [`Storage::global_memory`]）。
-    pub fn project_memory_at(&self, root: &Path) -> Option<PromptFile> {
-        self.prompt_file_at(root, MEMORY_FILE)
+    pub fn project_memory(&self, root: &Path) -> Option<PromptFile> {
+        self.prompt(root, MEMORY_FILE)
     }
 
     /// 内容寻址落盘：`Blob` 图片副本 / `Raw` 压缩原文 / `Window` 窗口块，见 [`StoreType`]。
@@ -656,20 +643,8 @@ impl Storage {
     // 落点全由 `self.root` 定（= [`pie_dir`] 的搜索结果：`PIE_HOME` → `<cwd>/.pie` → `~/.pie`），
     // 只有配置文件还能被 `-c` / `PIE_CONFIG_FILE` 改到别处 —— 打印归 CLI，落点与成败在这儿。
 
-    /// 配置路径：显式 `-c` > `PIE_CONFIG_FILE`（非空）> `<root>/config.toml`。
-    ///
-    /// 两项都跳过**空路径**（`-c ""` / `PIE_CONFIG_FILE=` 跟没给一样）：空路径写下去就是
-    /// 相对当前目录的一个名字，不是用户想要的（与 [`pie_dir`] 那两行同一套口径）。
-    pub fn resolve_config_file(&self, explicit: Option<&Path>) -> PathBuf {
-        self.explicit_config_file(explicit)
-            .unwrap_or_else(|| self.config_file())
-    }
-
-    /// `-c` / `PIE_CONFIG_FILE` 里**真正给出来的**那个路径（都没给 = `None`）。
-    ///
-    /// 与 [`Self::resolve_config_file`] 的区别：那个会兜底到「先找到先用」的那份，这个不会。
-    /// `pie setup` 靠它区分「用户指了文件」与「我该自己挑落点」。
-    pub fn explicit_config_file(&self, explicit: Option<&Path>) -> Option<PathBuf> {
+    /// 显式配置优先于 PIE_CONFIG_FILE。未指定时保留分层配置的查找规则。
+    pub fn explicit_config(&self, explicit: Option<&Path>) -> Option<PathBuf> {
         if let Some(p) = explicit
             && !p.as_os_str().is_empty()
         {
@@ -706,12 +681,9 @@ impl Storage {
     ///
     /// 默认值只有一个来源：`Config::default()` —— 与「没有配置文件时 `pie` 的行为」逐字一致。
     /// 返回 `(落点, 是否新建)`；③ 报的是**作用域**那份（那是“这次新在哪建了东西”的正解）。
-    pub fn ensure_config_file(
-        &self,
-        explicit: Option<&Path>,
-    ) -> Result<(PathBuf, bool), ConfigError> {
+    pub fn ensure_config(&self, explicit: Option<&Path>) -> Result<(PathBuf, bool), ConfigError> {
         // ① 显式指定（`-c` / `PIE_CONFIG_FILE`）→ 只写那一份，内容 = 完整默认
-        if let Some(path) = self.explicit_config_file(explicit) {
+        if let Some(path) = self.explicit_config(explicit) {
             return self.write_default_config(&path);
         }
         let global = self.global.join("config.toml");
@@ -750,13 +722,8 @@ impl Storage {
 
     /// 全局记忆种子：不存在就写一份（`prompts/memory.md` 的正文，编译期嵌入），已存在不动。
     ///
-    /// 写不了就算了（权限 / 只读数据根）：这只是个种子，不值得挡住启动。
-    pub fn ensure_global_memory(&self) {
-        let _ = self.ensure_global_memory_file();
-    }
-
-    /// 同上，但把结果交给调用方（`pie setup` 要报「已创建 / 已存在」）：返回 `(路径, 是否新建)`。
-    pub fn ensure_global_memory_file(&self) -> std::io::Result<(PathBuf, bool)> {
+    /// 返回路径和是否新建。启动时调用者可忽略错误，setup 需要展示结果。
+    pub fn ensure_memory(&self) -> std::io::Result<(PathBuf, bool)> {
         let path = self.global_memory();
         if path.exists() {
             return Ok((path, false));
@@ -766,7 +733,12 @@ impl Storage {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, include_str!("../../../prompts/memory.md"))?;
+        use std::io::Write;
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => file.write_all(include_bytes!("../../../prompts/memory.md"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok((path, false)),
+            Err(e) => return Err(e),
+        }
         Ok((path, true))
     }
 
@@ -777,9 +749,9 @@ impl Storage {
         let target = self.setup_target(global);
         SetupReport {
             dirs: target.ensure_dirs(),
-            config_file: target.ensure_config_file(explicit_config),
+            config_file: target.ensure_config(explicit_config),
             // 全局记忆**永远**在全局根（与落点无关）：仓库里各长一份种子就再也看不到真的了
-            memory: target.ensure_global_memory_file(),
+            memory: target.ensure_memory(),
         }
     }
 
@@ -969,6 +941,15 @@ mod tests {
     /// 只测「问环境」那两档：`<cwd>/.pie` 那档要改进程 cwd（会污染并行跑的用例），
     /// 而给 `pie_dir` 开注入参数是为了测试拆代码（不干）——那几行直接读代码。
     #[test]
+    fn expand_tilde_keeps_repeated_slashes_under_home() {
+        let _g = ENV_LOCK.lock_ok();
+        assert_eq!(expand_tilde("~"), home_dir());
+        assert_eq!(expand_tilde("~/tmp"), home_dir().join("tmp"));
+        assert_eq!(expand_tilde("~//tmp"), home_dir().join("tmp"));
+        assert_eq!(expand_tilde("~user/tmp"), Path::new("~user/tmp"));
+    }
+
+    #[test]
     fn pie_dir_prefers_env_then_home() {
         let _g = ENV_LOCK.lock_ok();
         let old_dir = std::env::var_os("PIE_HOME");
@@ -1147,11 +1128,11 @@ mod tests {
 
         // `pie setup` 那两样只报「已存在」：一个字节都不改
         assert_eq!(
-            storage.ensure_config_file(None).unwrap(),
+            storage.ensure_config(None).unwrap(),
             (storage.config_file(), false)
         );
         assert_eq!(
-            storage.ensure_global_memory_file().unwrap(),
+            storage.ensure_memory().unwrap(),
             (storage.global_memory(), false)
         );
         assert!(
@@ -1176,12 +1157,12 @@ mod tests {
     }
 
     #[test]
-    fn ensure_global_memory_seeds_once_and_never_overwrites() {
+    fn ensure_memory_seeds_once_and_never_overwrites() {
         let dir = std::env::temp_dir().join(format!("pie-memory-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
 
-        storage.ensure_global_memory();
+        storage.ensure_memory().unwrap();
         let path = storage.global_memory();
         let text = std::fs::read_to_string(&path).expect("种子文件已写入");
         // 种子正文不带一级标题：拼进 system prompt 时外层已经有「## 全局记忆（路径）」
@@ -1193,20 +1174,20 @@ mod tests {
 
         // 已有内容绝不能被动（这是用户自己的记忆文件）
         std::fs::write(&path, "我的记忆").unwrap();
-        storage.ensure_global_memory();
+        storage.ensure_memory().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "我的记忆");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn ensure_global_memory_reports_whether_it_created_the_file() {
+    fn ensure_memory_reports_whether_it_created_the_file() {
         let dir = std::env::temp_dir().join(format!("pie-memory-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage = Storage::at(&dir);
 
         // 数据根不存在：连父目录一起建，并报「已创建」
-        let (path, created) = storage.ensure_global_memory_file().expect("写种子");
+        let (path, created) = storage.ensure_memory().expect("写种子");
         assert!(created, "第一次要报已创建");
         assert_eq!(path, storage.global_memory());
         assert_eq!(path, dir.join("memory.md"), "落在数据根上，不是 ~/.pie");
@@ -1214,7 +1195,7 @@ mod tests {
 
         // 再跑一次：文件已在，报「已存在」且内容不动
         std::fs::write(&path, "我的记忆").unwrap();
-        let (_, created) = storage.ensure_global_memory_file().expect("再跑一次");
+        let (_, created) = storage.ensure_memory().expect("再跑一次");
         assert!(!created, "已存在就不算新建");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "我的记忆");
 
@@ -1378,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_config_file_writes_defaults_once_and_keeps_existing() {
+    fn ensure_config_writes_defaults_once_and_keeps_existing() {
         // 断言里要比 `env_api_key()` / `env_base_url()`：这两项会被其它用例改，得拿住锁
         let _g = ENV_LOCK.lock_ok();
         let dir = std::env::temp_dir().join(format!("pie-setup-{}", std::process::id()));
@@ -1386,13 +1367,14 @@ mod tests {
         let storage = Storage::at(&dir);
         // 不给显式路径 → 落在数据根上（`-c` / `PIE_CONFIG_FILE` 才会把它指到别处）；
         // 空 / 全空白的环境变量与空 `-c` 一律当没给
-        assert_eq!(storage.resolve_config_file(None), dir.join("config.toml"));
+        assert_eq!(storage.config_file(), dir.join("config.toml"));
         let old_env = std::env::var_os("PIE_CONFIG_FILE");
         for blank in ["", "  "] {
             set_env("PIE_CONFIG_FILE", blank);
+            assert!(storage.explicit_config(Some(Path::new(""))).is_none());
             assert_eq!(
-                storage.resolve_config_file(None),
-                dir.join("config.toml"),
+                storage.explicit_config(None),
+                None,
                 "`PIE_CONFIG_FILE={blank:?}` 不是个能用的路径 → 当没设"
             );
         }
@@ -1400,15 +1382,10 @@ mod tests {
             Some(v) => set_env("PIE_CONFIG_FILE", v),
             None => unset_env("PIE_CONFIG_FILE"),
         }
-        assert_eq!(
-            storage.resolve_config_file(Some(Path::new(""))),
-            dir.join("config.toml"),
-            "`-c \"\"` 同理"
-        );
         // 父目录故意不存在：`pie setup` 要能把数据根一起建出来
         let path = dir.join("nested").join("config.toml");
 
-        let (written, created) = storage.ensure_config_file(Some(&path)).expect("写默认配置");
+        let (written, created) = storage.ensure_config(Some(&path)).expect("写默认配置");
         assert_eq!(written, path);
         assert!(created);
         // 写出来的必须能读回来（默认值往返，不是一份手写样板）
@@ -1437,7 +1414,7 @@ mod tests {
 
         // 已存在：原样保留，报「已存在」
         std::fs::write(&path, "model = \"mine\"\n").unwrap();
-        let (_, created) = storage.ensure_config_file(Some(&path)).expect("再跑一次");
+        let (_, created) = storage.ensure_config(Some(&path)).expect("再跑一次");
         assert!(!created, "已存在就不算新建");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1447,7 +1424,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 三份运行时提示词文件的解析只有一条路：`Storage::prompt_file_at(dir, name)`；
+    /// 三份运行时提示词文件的解析只有一条路：`Storage::prompt(dir, name)`；
     /// 项目根 = 从 cwd 往上第一个含 `project_root_markers`（默认 `.git`）的目录，**不越过去**。
     #[test]
     fn prompt_files_resolve_from_project_root_then_cwd() {
@@ -1469,20 +1446,17 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let markers = default_project_root_markers();
         assert_eq!(project_root_at(&nested, &markers), Some(root.clone()));
-        let agents = storage.agents_file_at(&root).expect("AGENTS.md 在项目根");
+        let agents = storage.agents(&root).expect("AGENTS.md 在项目根");
         assert_eq!(agents.path, root.join("AGENTS.md"));
         assert_eq!(agents.text, "项目说明");
-        assert_eq!(storage.project_memory_at(&root).unwrap().text, "项目记忆");
+        assert_eq!(storage.project_memory(&root).unwrap().text, "项目记忆");
         // 没有就是没有（不是空串、也不是凭空拼一个路径）
-        assert!(storage.system_file_at(&root).is_none());
-        assert!(storage.prompt_file_at(&root, "NOTHERE.md").is_none());
+        assert!(storage.system(&root).is_none());
+        assert!(storage.prompt(&root, "NOTHERE.md").is_none());
         // 绝对路径直接用
         let abs = nested.join("notes/deep.md");
         assert_eq!(
-            storage
-                .prompt_file_at(&root, abs.to_str().unwrap())
-                .unwrap()
-                .text,
+            storage.prompt(&root, abs.to_str().unwrap()).unwrap().text,
             "cwd 下的相对子路径"
         );
         // **没有标记 → 没有项目根**（不是“越界往上找”）：上层 `MEMORY.md` 一概不看
@@ -1657,8 +1631,5 @@ mod tests {
         let storage = Storage::at("/tmp/pie-root");
         let dir = storage.session_dir("chat-1");
         assert_eq!(dir, PathBuf::from("/tmp/pie-root/sessions/chat-1"));
-        assert_eq!(storage.session_log("chat-1"), dir.join("session.jsonl"));
-        assert_eq!(storage.session_context("chat-1"), dir.join("context"));
-        assert_eq!(storage.session_windows("chat-1"), dir.join("windows"));
     }
 }

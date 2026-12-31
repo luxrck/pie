@@ -5,12 +5,13 @@ use clap::Parser;
 use pie_core::{
     Attach,
     cancel::{Cancel, SIGINT},
-    config::{Config, FollowUpMode, REASONING_NONE, THINKING_LEVELS, expand_tilde},
+    config::{Config, FollowUpMode, REASONING_NONE, THINKING_LEVELS},
     llm::{Content, LlmClient, Message, RequestOptions},
     repl::{
         PythonRepl,
         host::{Interrupt, Outcome, PyHost, Spec},
     },
+    storage::expand_tilde,
     tools::{Registry, ToolOutput},
 };
 use serde_json::{Value, json};
@@ -85,7 +86,7 @@ fn nonempty(value: &str) -> Result<String, String> {
 
 fn interpreter(config: &Config, python: Option<String>) -> String {
     if let Some(path) = python.or_else(|| config.python_interpreter()) {
-        return expand_tilde(&path);
+        return expand_tilde(&path).to_string_lossy().into_owned();
     }
     pie_cu::tool::default_python()
 }

@@ -416,7 +416,7 @@ impl LlmClient {
             files: FileManager::new(http.clone(), config.files.clone()),
             http,
             model: config.model.clone(),
-            reasoning_effort: config.normalized_reasoning_effort().map(str::to_string),
+            reasoning_effort: config.reasoning_effort().map(str::to_string),
             max_tokens: config.reserved_tokens.map(|n| n as i64),
             catalog: None,
         })

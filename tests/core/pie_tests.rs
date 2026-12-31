@@ -2142,7 +2142,7 @@ async fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
 fn history_expands_compaction_pointers() {
     let _g = env_lock();
     let dir = pie_dir_tmp("full-history");
-    std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
+    std::fs::create_dir_all(storage().session_dir("test-session").join("context")).unwrap();
     let config = Config::default();
     let mut s = Pie::build(&config, &storage(), None, llm(), registry());
 
@@ -2210,7 +2210,7 @@ fn history_expands_compaction_pointers() {
 fn history_falls_back_when_raw_is_gone() {
     let _g = env_lock();
     let dir = pie_dir_tmp("full-history-gone");
-    std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
+    std::fs::create_dir_all(storage().session_dir("test-session").join("context")).unwrap();
     let config = Config::default();
     let mut s = Pie::build(&config, &storage(), None, llm(), registry());
 
@@ -2238,7 +2238,7 @@ fn history_falls_back_when_raw_is_gone() {
 fn history_reads_spills_on_demand() {
     let _g = env_lock();
     let dir = pie_dir_tmp("history-spill");
-    std::fs::create_dir_all(storage().session_context("test-session")).unwrap();
+    std::fs::create_dir_all(storage().session_dir("test-session").join("context")).unwrap();
     let config = Config::default();
     let mut s = Pie::build(&config, &storage(), None, llm(), registry());
 

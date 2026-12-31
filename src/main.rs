@@ -581,7 +581,7 @@ async fn run(cli: Cli) -> i32 {
 
     // 首次运行写入全局记忆的种子文件（已存在则跳过）：它会被拼进 system prompt，
     // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`storage`）。
-    storage.ensure_global_memory();
+    let _ = storage.ensure_memory();
 
     // **cwd**：就是进程 cwd（`$PWD`）。它同时决定两件事：工具的目录（`bash` / `read` / …）
     // 和提示词里最深那一层（`[cwd, workspace]`）。数据根和配置文件已经在 `Config::load` 中确定。
@@ -675,7 +675,7 @@ async fn run(cli: Cli) -> i32 {
         );
         eprintln!(
             "上下文窗口 {} tokens，可用输入预算 {}（为输出预留 {}）",
-            config.effective_context_window(),
+            config.context_window(),
             config.context_budget(),
             config.reserved_tokens.unwrap_or(0)
         );

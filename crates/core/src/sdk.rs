@@ -972,7 +972,7 @@ impl Pie {
             .get_or_insert_with(|| self.config.model.clone());
         options.reasoning_effort = options
             .reasoning_effort
-            .or_else(|| self.config.normalized_reasoning_effort().map(str::to_owned));
+            .or_else(|| self.config.reasoning_effort().map(str::to_owned));
         check_effort(options.reasoning_effort.as_deref())?;
         options.stream.get_or_insert(false);
         options.max_tokens = options
@@ -2435,7 +2435,7 @@ mod tests {
         std::fs::write(ws.join("AGENTS.md"), "项目约定").unwrap();
         std::fs::write(ws.join("MEMORY.md"), "项目记忆").unwrap();
         let storage = crate::Storage::at(dir.join("data"));
-        storage.ensure_global_memory();
+        storage.ensure_memory().unwrap();
 
         let build = |on: bool| {
             let mut pie = Pie::new(

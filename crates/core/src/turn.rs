@@ -461,7 +461,7 @@ impl Turn {
                     );
                     let effort = match self.options.reasoning_effort.as_deref() {
                         Some(level) => config::normalize_reasoning_effort(level),
-                        None => self.ctx.config.normalized_reasoning_effort(),
+                        None => self.ctx.config.reasoning_effort(),
                     };
                     let message = Message {
                         role: "assistant".into(),

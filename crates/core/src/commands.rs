@@ -1,6 +1,6 @@
 //! TUI 与 Server 共用的命令定义和参数规则。
 use crate::config;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 命令补全候选：(命令, 说明)。
 ///
@@ -119,17 +119,6 @@ pub fn split_knobs(
     (map, rest, rejected)
 }
 
-/// `/cd` 的 `~` 展开：`~` / `~/x` → 主目录下；其余原样（相对路径按当前 cwd 解析）。
-pub fn expand_tilde(arg: &str) -> PathBuf {
-    if arg == "~" {
-        return crate::config::home_dir();
-    }
-    match arg.strip_prefix("~/") {
-        Some(rest) => crate::config::home_dir().join(rest),
-        None => PathBuf::from(arg),
-    }
-}
-
 pub fn catalog() -> serde_json::Value {
     use serde_json::json;
     let commands: Vec<_> = COMMANDS.iter().map(|&(name, description)| {
@@ -166,7 +155,7 @@ pub(crate) fn report_path(path: &Path) -> String {
 pub fn status(pie: &crate::Pie) -> String {
     let limit = pie.config.context_budget();
     // 显示**生效值**（被服务端上限夹过的那个）：与 `context_budget()` 同一口径
-    let reserved = match pie.config.effective_reserved_tokens() {
+    let reserved = match pie.config.reserved_tokens() {
         Some(n) => config::thousands(n as i64),
         None => "服务端默认".to_string(),
     };
@@ -215,7 +204,7 @@ pub fn status(pie: &crate::Pie) -> String {
     parts.push(format!(
         "输入预算 {} = 上下文窗口 {} − 输出预留 {reserved}",
         config::thousands(limit as i64),
-        config::thousands(pie.config.effective_context_window() as i64)
+        config::thousands(pie.config.context_window() as i64)
     ));
     parts.push(format!("各角色条数：{roles_txt}"));
 

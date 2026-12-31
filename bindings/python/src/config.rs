@@ -47,7 +47,7 @@ impl PyConfig {
     #[pyo3(signature = (path=None))]
     fn load(path: Option<&str>) -> PyResult<Self> {
         let (inner, storage) = Config::load(path.map(Path::new), None).map_err(config_error)?;
-        storage.ensure_global_memory();
+        let _ = storage.ensure_memory();
         Ok(Self { inner, storage })
     }
 
@@ -220,7 +220,7 @@ impl PyConfig {
     }
     #[setter]
     fn set_parallel_tools(&mut self, value: bool) {
-        self.inner.set_parallel_tools(value);
+        self.inner.tools.parallel = Some(value);
     }
 
     /// 是否把全局 `memory.md` + 项目 `MEMORY.md` 拼进 system prompt（默认 `False`）。

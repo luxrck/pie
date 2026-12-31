@@ -40,10 +40,11 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use pie_core::cancel::{CANCEL_TEXT, Cancel};
-use pie_core::commands::{expand_tilde, split_knobs};
+use pie_core::commands::split_knobs;
 use pie_core::config::FollowUpMode;
 use pie_core::event::{Fact, Subscription, Topic, TurnStatus};
 use pie_core::llm::{LlmError, Message};
+use pie_core::storage::expand_tilde;
 use pie_core::{
     Pie,
     session::{FollowUp, PendingInput},
@@ -1900,7 +1901,7 @@ impl App {
                     let level = arg.to_string();
                     self.with_session_mut("切换思考深度", move |s| {
                         s.reasoning_effort(&level);
-                        match s.config.normalized_reasoning_effort() {
+                        match s.config.reasoning_effort() {
                             Some(l) => format!("思考深度 = {l}（仅本会话；默认值见配置文件）"),
                             None => "思考已关闭（仅本会话；默认值见配置文件）".to_string(),
                         }
