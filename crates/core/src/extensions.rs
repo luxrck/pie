@@ -158,7 +158,7 @@ fn is_executable(path: &Path) -> bool {
 /// + 可执行的 bin 工具。
 ///
 /// 坏掉 / 说不清自己是什么的由 [`scan`] 告警并跳过；这里只处理「装的时候撞名」这种只有注册表
-/// 知道的错 —— 撞名只跳过**那一条**，同一个组件里其它工具照装。
+/// 知道的错 —— 冲突时跳过整组，避免注册半个扩展。
 /// 没有 `wasm` feature 时 wasm 那一档自动跳过（bin 工具照常）。
 /// 装工具：`dirs` 按**优先级**给（作用域根在前、全局根在后）。
 ///
@@ -194,19 +194,8 @@ fn install_tools_from(mut registry: crate::tools::Registry, dir: &Path) -> crate
         }
         #[cfg(feature = "wasm")]
         {
-            // 一个组件 → 若干工具：逐条装。
-            match crate::wasm::WasmTool::load_all(&artefact.path) {
-                Ok(tools) => {
-                    for tool in tools {
-                        match tool.install(registry.clone()) {
-                            Ok(next) => registry = next,
-                            Err(e) => warn_once(
-                                &artefact.path,
-                                format!("[扩展] {} 被跳过：{e}", artefact.path.display()),
-                            ),
-                        }
-                    }
-                }
+            match crate::wasm::install(&artefact.path, registry.clone()) {
+                Ok(next) => registry = next,
                 Err(e) => warn_once(
                     &artefact.path,
                     format!("[扩展] {} 被跳过：{e}", artefact.path.display()),

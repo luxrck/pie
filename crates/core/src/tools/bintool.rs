@@ -155,12 +155,14 @@ impl BinTool {
         // （stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。
         let config = registry.config(&self.name);
         // 给模型看的 schema 多一个宿主的 `timeout_seconds`（`args` 里会再摘掉，工具看不到它）。
-        let registry = registry.dynamic(
+        let mut registry = registry;
+        registry.define(
             &self.name,
             &self.description,
             crate::tools::with_timeout_param(&self.parameters),
             self.call_fn(config),
-        );
+            [("tool".into(), crate::Export::Default)].into(),
+        )?;
         Ok(registry.with_static_note(&self.name, self.system_note.clone()))
     }
 

@@ -117,6 +117,9 @@ impl bindings::pie::ext::host::Host for StoreData {
 
     fn submit(&mut self, method: String, params: String) -> Result<String, String> {
         let params = serde_json::from_str(&params).map_err(|e| format!("params: {e}"))?;
+        if !crate::op::CORE.iter().any(|(name, _)| *name == method) {
+            return Err(format!("unknown core method {method}"));
+        }
         let receipt = self.ctx.submit(&method, params)?;
         if let Some(answer) = receipt.ready().and_then(|o| o.content.as_str()) {
             return Ok(serde_json::json!({"answer":answer}).to_string());
@@ -1095,13 +1098,15 @@ impl WasmTool {
             return Err(format!("工具已存在: {}（wasm 扩展被跳过）", self.name));
         }
         // 与 bin 工具同一套：schema 里加宿主的 `timeout_seconds`，调用时从 `args` 摘走。
+        let mut registry = registry;
+        registry.define(
+            &self.name,
+            &self.description,
+            crate::tools::with_timeout_param(&self.parameters),
+            self.call_fn(),
+            [("tool".into(), crate::Export::Default)].into(),
+        )?;
         Ok(registry
-            .dynamic(
-                &self.name,
-                &self.description,
-                crate::tools::with_timeout_param(&self.parameters),
-                self.call_fn(),
-            )
             .with_static_note(&self.name, self.system_note.clone())
             .in_extension(&self.name, &self.extension, self.extension_note.clone()))
     }
@@ -1656,4 +1661,203 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+// The guest ABI is synchronous. Wasmtime suspends guest execution for async host calls.
+mod v2 {
+    wasmtime::component::bindgen!({
+        path:"../../wit/v2/pie.wit",world:"extension",
+        imports:{default:async},
+        exports:{default:async},
+    });
+}
+
+impl v2::pie::operations::host::Host for StoreData {
+    async fn emit(&mut self, topic: String, data: String) -> Result<(), String> {
+        self.ctx.emit(
+            &topic,
+            serde_json::from_str(&data).map_err(|e| format!("data: {e}"))?,
+        )
+    }
+    async fn submit(&mut self, method: String, params: String) -> Result<String, String> {
+        let reg = self
+            .ctx
+            .tools
+            .as_ref()
+            .and_then(|r| r.operation(&method))
+            .ok_or("unknown operation")?;
+        if reg.owner == self.ctx.owner
+            || self.ctx.stack.contains(&format!("@{}", reg.owner))
+            || (!reg.exports.contains_key("tool")
+                || !matches!(reg.definition.handler, crate::Handler::Context(_)))
+                && !matches!(
+                    method.as_str(),
+                    "turn/cancel" | "ui/notify" | "ui/status" | "ui/progress"
+                )
+        {
+            return Err(format!("WASM denied: {method}"));
+        }
+        let params = serde_json::from_str(&params).map_err(|e| format!("params: {e}"))?;
+        let receipt = self.ctx.submit(&method, params)?;
+        let result = receipt.await.map_err(|e| e.to_string())?;
+        Ok(result.content.to_string())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    contract: u32,
+    name: String,
+    system_note: Option<String>,
+    #[serde(default)]
+    operations: Vec<Declaration>,
+    #[serde(default)]
+    events: Vec<String>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    name: String,
+    description: String,
+    parameters: Value,
+    #[serde(default)]
+    exports: HashMap<String, Value>,
+}
+type Instance = (Store<StoreData>, v2::Extension);
+type Instances = Mutex<HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<Option<Instance>>>>>;
+
+async fn instantiate(component: &Component) -> Result<Instance, String> {
+    let mut linker = Linker::new(engine());
+    v2::Extension::add_to_linker::<_, StoreData>(&mut linker, |s| s).map_err(|e| e.to_string())?;
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;
+    let mut data = StoreData::new(Ctx::default());
+    data.wasi = WasiCtxBuilder::new().build();
+    let mut store = Store::new(engine(), data);
+    arm(&mut store, MANIFEST_LIMIT);
+    let instance = v2::Extension::instantiate_async(&mut store, component, &linker)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((store, instance))
+}
+
+async fn guest(path: &Path, mut ctx: Ctx, input: Value) -> Result<Value, String> {
+    let slots = ctx.state.get_or_init(Instances::default);
+    let slot = slots.lock_ok().entry(path.into()).or_default().clone();
+    let mut locked = if ctx.stack.iter().any(|key| key.starts_with('@')) {
+        slot.try_lock()
+            .map_err(|_| "WASM nested instance is busy")?
+    } else {
+        slot.lock().await
+    };
+    // Take ownership during the call. Cancellation/traps discard the instance, including its Ctx.
+    let (mut store, instance) = match locked.take() {
+        Some(v) => v,
+        None => instantiate(&component(path)?).await?,
+    };
+    ctx.stack.push(format!("@{}", ctx.owner));
+    store.data_mut().ctx = ctx;
+    arm(&mut store, EXT_EVENT_LIMIT);
+    let encoded = input.to_string();
+    let response =
+        tokio::time::timeout(EXT_EVENT_LIMIT, instance.call_invoke(&mut store, &encoded))
+            .await
+            .map_err(|_| "WASM operation timed out")?
+            .map_err(|e| e.to_string())?;
+    store.data_mut().ctx = Ctx::default();
+    *locked = Some((store, instance));
+    serde_json::from_str(&response?).map_err(|e| e.to_string())
+}
+
+fn declarations(path: &Path, manifest: Manifest) -> Result<Registry, String> {
+    if manifest.contract != 2
+        || !crate::tools::valid_tool_name(&manifest.name)
+        || crate::op::reserved(&manifest.name)
+        || manifest.events.is_empty() && manifest.operations.is_empty()
+    {
+        return Err("invalid contract 2 manifest".into());
+    }
+    let mut registry = Registry::new(&manifest.name);
+    if let Some(note) = manifest.system_note {
+        registry = registry.extension_note(
+            &manifest.name,
+            std::sync::Arc::new(move |_| Some(note.clone())),
+        );
+    }
+    for op in manifest.operations {
+        let mut exports = crate::Exports::new();
+        for (kind, v) in op.exports {
+            if !matches!(kind.as_str(), "command" | "mcp" | "tool") {
+                return Err(format!("未知出口: {kind}"));
+            }
+            let e = match v {
+                Value::Bool(false) => continue,
+                Value::Bool(true) => crate::Export::Default,
+                Value::String(s) => crate::Export::Alias(s),
+                _ => return Err("invalid export".into()),
+            };
+            exports.insert(kind, e);
+        }
+        if !op.parameters.is_object() {
+            return Err("parameters must be an object".into());
+        }
+        let path = path.to_owned();
+        registry.define(
+            &op.name,
+            &op.description,
+            op.parameters,
+            std::sync::Arc::new(move |params, ctx| {
+                let path = path.clone();
+                Box::pin(async move {
+                    let input = json!({"method":ctx.call.name,"params":params});
+                    Ok(guest(&path, ctx, input).await?.into())
+                })
+            }),
+            exports,
+        )?;
+    }
+    for topic in manifest.events {
+        let path = path.to_owned();
+        registry.on(&topic, move |ev, ctx| {
+            let path = path.clone();
+            Box::pin(async move {
+                let input = json!({"event":ev.name(),"data":ev.to_value()});
+                let result = guest(&path, ctx, input).await?;
+                if !result.is_null() {
+                    ev.apply(result)?;
+                }
+                Ok(())
+            })
+        })?;
+    }
+    Ok(registry)
+}
+pub(crate) fn install(path: &Path, mut registry: Registry) -> Result<Registry, String> {
+    if export_names(path)?.iter().any(|n| n == "invoke") {
+        let component = component(path)?;
+        let text = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    let (mut store, instance) = instantiate(&component).await?;
+                    instance
+                        .call_manifest(&mut store)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+        })
+        .join()
+        .map_err(|_| "manifest panic")??;
+        registry.merge(declarations(
+            path,
+            serde_json::from_str(&text).map_err(|e| e.to_string())?,
+        )?)?;
+    } else {
+        for tool in WasmTool::load_all(path)? {
+            registry = tool.install(registry)?;
+        }
+    }
+    Ok(registry)
 }

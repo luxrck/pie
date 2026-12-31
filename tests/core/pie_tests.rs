@@ -6614,3 +6614,46 @@ async fn operation_listeners_edit_in_order_and_notifications_cannot_spoof_core()
     drop(p);
     assert_eq!(bus.listener_count(), 0);
 }
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn wasm_operations_share_one_instance_per_session() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/wasm-memory/target/wasm32-wasip2/debug/wasm_memory.wasm");
+    if !path.exists() {
+        eprintln!("build examples/wasm-memory for wasm32-wasip2 first");
+        return;
+    }
+    let mut r = registry().dynamic(
+        "echo",
+        "",
+        json!({}),
+        Arc::new(|_, _| Box::pin(async { Ok("echo".into()) })),
+    );
+    r = crate::wasm::install(&path, r).unwrap();
+    let mut first = session();
+    let mut second = session();
+    first.tools(r.clone());
+    second.tools(r);
+    let stats = first.registry.command("/stats").unwrap().unwrap();
+    let mut text = "example".to_owned();
+    first.bus.input(&mut text, None).await.unwrap();
+    assert_eq!(
+        first.apply(stats.clone()).await.unwrap().content,
+        json!({"inputs":1})
+    );
+    assert_eq!(
+        second.apply(stats).await.unwrap().content,
+        json!({"inputs":0})
+    );
+    for method in ["memory/stats", "context/clear", "echo"] {
+        let result = first
+            .apply(crate::Op::parse("memory/probe", json!({"method":method})).unwrap())
+            .await;
+        if method == "echo" {
+            assert_eq!(result.unwrap().content, "echo");
+        } else {
+            assert!(result.unwrap_err().0.contains("denied"))
+        }
+    }
+}

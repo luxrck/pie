@@ -744,3 +744,18 @@ cp target/wasm32-wasip2/release/wasm_safe_bash.wasm ~/.pie/extensions/safe_bash.
 3. **epoch deadline 与 async 的交互**（await 挂起期间 epoch 是否照常计；guest 侧 `select!` 里 trap 的表现）。
 4. `stackful` 明确「very incomplete」→ 不碰，只用默认 stackless。
 5. guest 侧 `select!` 的 Rust 糖长什么样（`wit-bindgen` 生成的 future 是否 `Unpin`、能否直接进 `tokio::select!`）。
+
+## Contract 2 操作组件
+
+[第二版 WIT](../wit/v2/pie.wit) 与 [可运行示例](../examples/wasm-memory/src/lib.rs) 使用同步 Guest ABI 和 Wasmtime 异步宿主。用以下命令验证组件、订阅、实例隔离以及跨语言嵌套调用。
+
+```sh
+cargo build --offline --manifest-path examples/wasm-memory/Cargo.toml --target wasm32-wasip2
+cargo test --offline -p pie-core --lib --all-features wasm_operations
+```
+
+`manifest` 返回 `{"contract":2,"name":"memory","events":["input/submitted"],"operations":[{"name":"stats","description":"Count prompts","parameters":{"type":"object"},"exports":{"tool":true,"command":"/stats","mcp":true}}]}`。操作和监听器作为一组装入 Registry，冲突时整组拒绝。只有监听器的组件也可以注册。旧版工具与键盘事件组件沿用第一版 WIT。
+
+`invoke` 接收 JSON。操作输入是 `{method,params}`，返回 JSON 值。事件输入是 `{event,data}`，返回编辑后的事件数据或 null。错误用 WIT result 表示。每个会话按组件路径保留一个实例，串行执行。超时、取消或陷阱会丢弃该实例。
+
+第二版默认没有预打开目录。宿主提供本域通知 `emit` 和受限的 `submit`，后者可调用已开放的工具、取消、通知、状态或进度操作。禁止同实例重入，嵌套目标繁忙时立即报错。每次操作和监听器调用限时 10 秒。MCP 声明只进入导出表。
