@@ -1,6 +1,7 @@
 //! Pie 集成测试，覆盖模型、工具、日志回放与多轮交互。
 use super::*;
 use crate::{
+    Host,
     config::FollowUpMode,
     context::{Context, ERROR_TURN_PREFIX},
     llm::{Content, ContentPart, ToolCall},
@@ -310,14 +311,16 @@ fn session_holds_running_lock_until_drop() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(
-        dir.join("s"),
-        &Config::default(),
-        &storage(),
-        llm(),
-        registry(),
-    );
-    s.start(Host::Process).expect("该拿到租约");
+    let open = || {
+        crate::Attach::Dir(&dir.join("s")).open(
+            Host::Process,
+            &Config::default(),
+            &crate::Storage::at(&dir),
+            llm(),
+            registry(),
+        )
+    };
+    let s = open().expect("该拿到租约");
 
     let raw = std::fs::read_to_string(s.session.path.join(crate::entry::FILE)).unwrap();
     assert!(
@@ -340,7 +343,7 @@ fn session_holds_running_lock_until_drop() {
 
     // 顺手写的**当前快照**（`.runtime`）：扫子会话的人读它，不必把日志读一遍
     let snap = std::fs::read_to_string(s.session.path.join(crate::tree::RUNTIME_MARKER))
-        .expect("announce 该写 `.runtime` 快照");
+        .expect("打开时该写 `.runtime` 快照");
     assert!(
         snap.contains(&std::process::id().to_string()),
         "快照里该有 pid：{snap}"
@@ -354,21 +357,23 @@ fn session_holds_running_lock_until_drop() {
 /// `task spawn` 通过环境变量把 prompt / tools / mode 传下来，账本要照收
 /// （父不写子目录：子进程自己写自己的账本）。
 #[test]
-fn start_records_task_metadata_from_env() {
+fn open_records_task_metadata_from_env() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime-env");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(
-        dir.join("s"),
-        &Config::default(),
-        &storage(),
-        llm(),
-        registry(),
-    );
+    let open = || {
+        crate::Attach::Dir(&dir.join("s")).open(
+            Host::Process,
+            &Config::default(),
+            &crate::Storage::at(&dir),
+            llm(),
+            registry(),
+        )
+    };
     crate::config::set_env("PIE_TASK_PROMPT", "整理今天的论文");
     crate::config::set_env("PIE_TASK_TOOLS", "core,mail");
     crate::config::set_env("PIE_TASK_MODE", "resident");
-    s.start(Host::Process).expect("该拿到租约");
+    let s = open().expect("该拿到租约");
     crate::config::unset_env("PIE_TASK_PROMPT");
     crate::config::unset_env("PIE_TASK_TOOLS");
     crate::config::unset_env("PIE_TASK_MODE");
@@ -379,25 +384,27 @@ fn start_records_task_metadata_from_env() {
     assert!(raw.contains("\"mode\":\"resident\""), "{raw}");
 }
 
-/// 同一实例重复登记也不能写入第二条运行记录。
+/// 重复打开运行中的会话不能写入第二条运行记录。
 #[test]
-fn second_announce_does_not_add_a_conflicting_pid() {
+fn second_open_does_not_add_a_conflicting_pid() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime-dup");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut s = agent_at(
-        dir.join("s"),
-        &Config::default(),
-        &storage(),
-        llm(),
-        registry(),
-    );
-    s.start(Host::Process).expect("第一个该拿到");
+    let open = || {
+        crate::Attach::Dir(&dir.join("s")).open(
+            Host::Process,
+            &Config::default(),
+            &crate::Storage::at(&dir),
+            llm(),
+            registry(),
+        )
+    };
+    let s = open().expect("第一个该拿到");
     let before = std::fs::read_to_string(s.session.path.join(crate::entry::FILE))
         .unwrap()
         .matches("owner\":\"runtime")
         .count();
-    assert!(s.start(Host::Process).is_err(), "锁被占 → 拿不到");
+    assert!(open().is_err(), "锁被占 → 拿不到");
     let after = std::fs::read_to_string(s.session.path.join(crate::entry::FILE))
         .unwrap()
         .matches("owner\":\"runtime")
@@ -542,14 +549,18 @@ async fn delivered_line_is_what_drain_expects() {
     std::fs::create_dir_all(&dir).unwrap();
     let sessions = dir.join("sessions");
     let target = crate::Storage::at(dir.clone()).session_dir("target");
-    let mut s = agent_at(
-        target.clone(),
-        &Config::default(),
-        &storage(),
-        llm(),
-        registry(),
-    );
-    std::fs::create_dir_all(&s.session.path).unwrap();
+    let open = || {
+        crate::Attach::Dir(&target)
+            .open(
+                Host::Inline,
+                &Config::default(),
+                &crate::Storage::at(&dir),
+                llm(),
+                registry(),
+            )
+            .unwrap()
+    };
+    let mut s = open();
 
     // 发送方目录（自己的会话目录）—— 给寻址一个起点
     let me = dir.join("sender");
@@ -589,8 +600,10 @@ async fn delivered_line_is_what_drain_expects() {
         true
     );
 
-    let mut again = agent_at(target, &Config::default(), &storage(), llm(), registry());
+    let mut again = open();
+    let before = again.session.context().messages().len();
     again.drain_inbox();
+    assert_eq!(again.session.context().messages().len(), before + 1);
     let last = again.session.context().messages().last().unwrap();
     assert_eq!(last.content_text(), "别改 tests，只补边界");
     assert!(
@@ -781,7 +794,7 @@ fn system_override_survives_save_and_load() {
     s.save().expect("save");
 
     let loaded = crate::Attach::Resume(&path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     let system = loaded.session.context().system().unwrap();
     assert_eq!(system.id, initial_id);
@@ -929,14 +942,12 @@ async fn extension_ops_inject_and_send() {
     let _ = std::fs::remove_dir_all(&dir);
     let store = crate::Storage::at(&dir);
     let config = Config::default();
-    let parent = agent_at(dir.join("p"), &config, &store, llm(), registry());
-    let mut child = agent_at(
-        dir.join("p").join("children").join("writer"),
-        &config,
-        &store,
-        llm(),
-        registry(),
-    );
+    let mut parent = crate::Attach::Dir(&dir.join("p"))
+        .open(Host::Inline, &config, &store, llm(), registry())
+        .unwrap();
+    let mut child = parent
+        .fork(crate::Inherit::None, crate::Name::Id("writer"))
+        .unwrap();
     let handle = child.ctx();
 
     handle
@@ -956,7 +967,6 @@ async fn extension_ops_inject_and_send() {
     );
 
     // 父 → 子 递话：按 `children/<名字>` 解析，落进子的收件箱
-    let mut parent = parent;
     let handle = parent.ctx();
     handle
         .submit(Op::Send {
@@ -977,6 +987,8 @@ async fn extension_ops_inject_and_send() {
         .unwrap();
     parent.drain().await;
     assert!(parent.inbox.is_empty(), "send 不能发给自己");
+    drop(child);
+    drop(parent);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1009,7 +1021,7 @@ fn inject_lands_in_context_without_being_a_turn() {
     // `-r` 回来还在（entry 流重放）
     s.save().expect("save");
     let loaded = crate::Attach::Resume(&dir.join("s"))
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     assert!(
         loaded.session.title.is_none(),
@@ -1360,7 +1372,13 @@ async fn clear_window_archives_and_expands_back() {
     assert!(log.contains("\"type\":\"compaction/session\""), "{log}");
     assert!(!log.contains("\"level\""), "{log}");
     let back = crate::Attach::Resume(&s.session.path)
-        .open(&s.config, &s.storage, s.llm.clone(), s.registry.clone())
+        .open(
+            Host::Detached,
+            &s.config,
+            &s.storage,
+            s.llm.clone(),
+            s.registry.clone(),
+        )
         .expect("load");
     assert_eq!(
         back.session.compactions().len(),
@@ -1422,7 +1440,13 @@ async fn a_second_clear_window_survives_a_reload() {
 
     // save → load：历史不能又回来（折叠得是持久的），摘要也不能出现两份
     let mut back = crate::Attach::Resume(&s.session.path)
-        .open(&config, &storage(), s.llm.clone(), s.registry.clone())
+        .open(
+            Host::Detached,
+            &config,
+            &storage(),
+            s.llm.clone(),
+            s.registry.clone(),
+        )
         .expect("load");
     assert_eq!(
         back.session.context().messages().len(),
@@ -1738,7 +1762,7 @@ fn tool_states_survive_save_and_load() {
     s.save().unwrap();
 
     let back = crate::Attach::Resume(&s.session.path)
-        .open(&s.config, &s.storage, llm(), registry())
+        .open(Host::Detached, &s.config, &s.storage, llm(), registry())
         .expect("load");
     assert_eq!(
         back.state.get("counter"),
@@ -2088,7 +2112,7 @@ async fn load_keeps_exact_summary_after_policy_change_and_archive_loss() {
         ..Config::default()
     };
     let back = crate::Attach::Resume(&path)
-        .open(&cfg, &storage(), llm(), registry())
+        .open(Host::Detached, &cfg, &storage(), llm(), registry())
         .unwrap();
     assert_eq!(
         back.session.windows().collect::<Vec<_>>(),
@@ -2279,7 +2303,7 @@ fn new_session_dir_is_named_with_a_local_timestamp() {
     let store = crate::Storage::at("/tmp/pie-sessions");
     let config = Config::default();
     let dir = crate::Attach::New
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .unwrap()
         .session
         .path
@@ -2345,7 +2369,7 @@ fn save_is_append_only() {
     s.push("第三轮");
     s.save().unwrap();
     let reloaded = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     assert!(
         reloaded
@@ -2384,7 +2408,7 @@ fn forked_child_stores_only_its_delta() {
 
     // 载入时按 fork 点物化 → 父的两条 + 自己那条都在
     let back = crate::Attach::Resume(&cdir)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("载入子会话");
     let texts: Vec<String> = back
         .session
@@ -2420,7 +2444,7 @@ fn a_vanished_fork_point_is_an_error() {
     child.save().expect("子落盘");
 
     let err = crate::Attach::Resume(&cdir)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect_err("应当报错");
     assert!(err.contains("fork 点"), "{err}");
     assert!(err.contains("Brief"), "要给出出路：{err}");
@@ -2470,7 +2494,7 @@ async fn compaction_is_an_entry_not_a_rewrite() {
 
     // ③ 模型视图只保留摘要，完整历史仍可还原
     let back = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     let texts: Vec<String> = back
         .session
@@ -2501,9 +2525,15 @@ fn windows_report_paths_and_delete_guard() {
         crate::commands::report_path(Path::new(r"\\.\pipe\pie")),
         r"\\.\pipe\pie"
     );
-    let mut s = session();
-    std::fs::create_dir_all(&s.session.path).unwrap();
-    assert!(s.start(Host::Inline).is_ok());
+    let mut s = crate::Attach::New
+        .open(
+            Host::Inline,
+            &Config::default(),
+            &crate::Storage::at(tmp("delete-guard")),
+            llm(),
+            registry(),
+        )
+        .unwrap();
     let dir = s.session.path.clone();
     let result = Session::with_delete_guard(&dir, Some(&mut s.session), || {
         assert!(Session::acquire_lease(&dir).is_err());
@@ -2617,7 +2647,7 @@ async fn load_restores_measured_usage_after_compaction() {
 
     // 没压过 → 水位可信
     let before = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     assert!(
         before.session.usage.prompt_tokens.is_some(),
@@ -2628,7 +2658,7 @@ async fn load_restores_measured_usage_after_compaction() {
     assert!(summarize(&mut s).await > 0);
     s.save().expect("save");
     let after = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     assert_eq!(after.session.usage.prompt_tokens, Some(321));
 }
@@ -2762,7 +2792,7 @@ fn tool_states_are_grouped_by_owner() {
     );
 
     let back = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     let states = &back.state;
     assert_eq!(states.get("gh_issue"), Some(json!({"repo": "o/r"})));
@@ -2802,7 +2832,7 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     );
 
     let mut back = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .expect("load");
     assert_eq!(
         back.state.get("extension/gh"),
@@ -2828,7 +2858,7 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     back.state.remove("gh_issue");
     back.save().unwrap();
     let reopened = crate::Attach::Resume(&s.session.path)
-        .open(&config, &store, llm(), registry())
+        .open(Host::Detached, &config, &store, llm(), registry())
         .unwrap();
     assert_eq!(reopened.state.get("gh_issue"), None);
     assert_eq!(
@@ -3024,7 +3054,7 @@ fn round_trips_through_jsonl() {
     s.save().expect("save");
 
     let back = crate::Attach::Resume(&path)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     assert_eq!(user_inputs(&back), 1);
     assert_eq!(
@@ -3052,7 +3082,13 @@ fn v3_session_is_rejected_without_rewriting() {
     let raw = r#"{"type":"session","format":3,"id":"s","timestamp":"0","cwd":"/"}"#;
     std::fs::write(&path, raw).unwrap();
     let err = crate::Attach::Dir(&dir)
-        .open(&Config::default(), &storage(), llm(), registry())
+        .open(
+            Host::Detached,
+            &Config::default(),
+            &storage(),
+            llm(),
+            registry(),
+        )
         .err()
         .unwrap();
     assert!(err.contains("v3") && err.contains("v4"), "{err}");
@@ -3092,7 +3128,7 @@ fn save_escapes_control_chars_that_break_line_readers() {
     }
     // 转义对语义透明：读回来还是原来的字符
     let back = crate::Attach::Resume(&dir)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     let Some(Content::Text(back_text)) = back
         .session
@@ -3432,7 +3468,7 @@ fn latest_usage_is_replayed_from_the_reply_even_before_save() {
         });
     }
     let back = crate::Attach::Resume(&path)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .unwrap();
     assert_eq!(back.session.usage, usage(30));
     assert_eq!(back.session.usage.prompt_tokens, Some(30));
@@ -3452,7 +3488,13 @@ fn legacy_messages_are_not_migrated() {
     std::fs::write(dir.join("messages.jsonl"), "{}").unwrap();
     assert!(
         crate::Attach::Dir(&dir)
-            .open(&Config::default(), &storage(), llm(), registry())
+            .open(
+                Host::Detached,
+                &Config::default(),
+                &storage(),
+                llm(),
+                registry()
+            )
             .is_err()
     );
     assert!(!dir.join(crate::entry::FILE).exists());
@@ -3480,7 +3522,7 @@ fn load_drops_stale_system_and_fills_reasoning() {
     write_session(&dir, meta, &messages);
 
     let s = crate::Attach::Resume(&dir)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     assert_eq!(s.session.title.as_deref(), Some("旧会话"));
     assert_eq!(s.session.usage.prompt_tokens, Some(123));
@@ -3522,7 +3564,7 @@ fn load_patches_a_damaged_message_instead_of_truncating() {
     write_session(&dir, meta, &messages);
 
     let s = crate::Attach::Resume(&dir)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     assert!(
         !s.session
@@ -3579,7 +3621,7 @@ fn load_trims_only_the_tail_and_keeps_mid_history_failures() {
     write_session(&dir, meta, &messages);
 
     let s = crate::Attach::Resume(&dir)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     // 尾巴上的 `[请求失败]` **不再剪**（append-only：剪了下一次载入又会回来）：
     // 统一标 synthetic 保留；下次发请求前 `sanitize_history` 再清。
@@ -3703,7 +3745,7 @@ fn dropping_an_error_turn_records_a_drop_entry() {
 
     // 重新载入：那条记账不该再出现在历史里（`drop` 记录生效）
     let back = crate::Attach::Resume(&dir)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .expect("load");
     assert!(
         !back.session.context().messages().iter().any(is_error_turn),
@@ -3746,7 +3788,13 @@ fn invalid_complete_lines_fail_with_line_number() {
     for bad in [b"{\n".as_slice(), b"\xe5\xa5\n"] {
         std::fs::write(&path, [body.as_slice(), bad].concat()).unwrap();
         let err = crate::Attach::Resume(&dir)
-            .open(&Config::default(), &storage(), llm(), registry())
+            .open(
+                Host::Detached,
+                &Config::default(),
+                &storage(),
+                llm(),
+                registry(),
+            )
             .err()
             .unwrap();
         assert!(err.contains("第 3 行"), "{err}");
@@ -3832,7 +3880,8 @@ fn resume_uses_the_caller_directory_unless_saved_is_requested() {
         ..Config::default()
     };
     let store = crate::Storage::at(root.join("data"));
-    let open = |target: crate::Attach<'_>| target.open(&config, &store, llm(), registry());
+    let open =
+        |target: crate::Attach<'_>| target.open(Host::Detached, &config, &store, llm(), registry());
     assert!(open(crate::Attach::Resume(&dir)).is_err());
     assert!(open(crate::Attach::Saved(&dir)).is_err());
     write_session(&dir, json!({"cwd":saved}), &[]);
@@ -3886,7 +3935,7 @@ fn resume_ladder_cwd_then_workspace_then_none() {
     let picked = crate::cli::latest_session(&dir, Some("/w/proj/src"), Some("/w/proj")).unwrap();
     assert_eq!(picked, a, "同 cwd 优先，子会话也不算");
     let s = crate::Attach::Resume(&picked)
-        .open(&config, &storage(), llm(), registry())
+        .open(Host::Detached, &config, &storage(), llm(), registry())
         .unwrap();
     assert_eq!(s.session.title.as_deref(), Some("a"));
 
@@ -4548,6 +4597,7 @@ mod audit_replay {
         fn open(&self, path: &Path) -> Pie {
             crate::Attach::Resume(path)
                 .open(
+                    Host::Detached,
                     &self.0,
                     &self.1,
                     LlmClient::new(&self.0).unwrap(),
@@ -5523,7 +5573,8 @@ mod audit_replay {
     #[test]
     fn fork_from_empty_parent_reopens_without_parent_log() {
         let c = Case::new("empty-parent");
-        let mut parent = c.sdk("parent");
+        // 尚未登记的父会话也能派生，自身仍不写盘。
+        let mut parent = c.make("parent");
         let child = parent.fork(Inherit::Forked, Name::Id("fresh")).unwrap();
         let dir = child.session.dir().unwrap();
         drop(child);
@@ -5567,7 +5618,8 @@ mod audit_replay {
         let c = Case::new("stale-parent");
         let mut parent = c.sdk("parent");
         parent.inject("test", "first", true);
-        c.sdk("parent").inject("test", "second", true);
+        // 模拟外部改写日志。正常打开会被运行锁拦住。
+        c.open(&parent.session.path).inject("test", "second", true);
         assert!(parent.fork(Inherit::Forked, Name::Id("stale")).is_err());
         assert!(
             !parent
@@ -5923,50 +5975,42 @@ mod audit_replay {
         c.roundtrip(s);
     }
     #[test]
-    fn start_promotes_once_and_defers_opened_for_prelocked_hosts() {
-        let c = Case::new("start-modes");
-        let open = |target: Attach<'_>| target.open(&c.0, &c.1, llm(), registry());
-        let watch = |pie: &Pie| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let sub = pie
-                .bus
-                .sink("session/opened", move |e| {
-                    tx.send(e.data["mode"].clone()).unwrap();
-                })
-                .unwrap();
-            (sub, rx)
-        };
-        let mut pie = open(Attach::Temp).unwrap();
-        let (_sub, events) = watch(&pie);
-        let staging = pie.session.path.clone();
-        fs::create_dir_all(&staging).unwrap();
-        pie.start(Host::Process).unwrap();
+    fn open_registers_only_live_durable_sessions() {
+        let c = Case::new("open-modes");
+        let open = |host, target: Attach<'_>| target.open(host, &c.0, &c.1, llm(), registry());
+        let temp = open(Host::Inline, Attach::Temp).unwrap();
+        assert!(!temp.session.path.exists());
+        let pie = open(Host::Process, Attach::New).unwrap();
         let dir = pie.session.dir().unwrap();
-        assert!(!staging.exists());
-        assert!(Session::acquire_lease(&dir).is_err());
-        assert_eq!(events.try_recv().unwrap(), "new");
-        assert!(pie.start(Host::Inline).is_err());
-        assert!(events.try_recv().is_err());
-        drop(pie);
-        assert!(open(Attach::Fresh(&dir)).is_err());
-
-        let mut pie = open(Attach::Resume(&dir)).unwrap();
-        let (_sub, events) = watch(&pie);
-        pie.start(Host::Inline).unwrap();
-        assert_eq!(events.try_recv().unwrap(), "resume");
-        assert!(crate::tree::runtime(&dir).unwrap().inline);
-        drop(pie);
-
-        let mut pie = open(Attach::Saved(&dir)).unwrap();
-        let other = Session::acquire_lease(&dir.join("other")).unwrap();
-        assert!(pie.start(Host::Locked(other)).is_err());
-        let lease = Session::acquire_lease(&dir).unwrap();
-        let (_sub, events) = watch(&pie);
-        pie.start(Host::Locked(lease)).unwrap();
-        assert!(events.try_recv().is_err());
+        assert!(!crate::tree::runtime(&dir).unwrap().inline);
+        assert!(open(Host::Inline, Attach::Resume(&dir)).is_err());
+        let reader = open(Host::Detached, Attach::Saved(&dir)).unwrap();
+        drop(reader);
+        assert!(crate::inbox::lookup(&dir).unwrap().same_as(&pie.inbox));
         assert!(Session::acquire_lease(&dir).is_err());
         drop(pie);
+        assert!(open(Host::Inline, Attach::Fresh(&dir)).is_err());
+        let path = dir.join(crate::entry::FILE);
+        let before = fs::read(&path).unwrap();
+        let stored = open(Host::Detached, Attach::Saved(&dir)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(crate::inbox::lookup(&dir).is_none());
         assert!(Session::acquire_lease(&dir).is_ok());
+        drop(stored);
+        for host in [Host::Inline, Host::Server] {
+            let pie = open(host, Attach::Saved(&dir)).unwrap();
+            assert!(crate::tree::runtime(&dir).unwrap().inline);
+            assert!(Session::acquire_lease(&dir).is_err());
+            drop(pie);
+            assert!(Session::acquire_lease(&dir).is_ok());
+        }
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .matches(r#""owner":"runtime""#)
+                .count(),
+            3
+        );
     }
 
     #[test]
@@ -5978,11 +6022,13 @@ mod audit_replay {
         let path = dir.join(crate::entry::FILE);
         let original = fs::read(&path).unwrap();
         fs::write(&path, b"changed").unwrap();
-        assert!(pie.start(Host::Process).is_err());
+        let lease = Session::acquire_lease(&dir).unwrap();
+        assert!(pie.session.start(lease, &c.1, false).is_err());
         assert!(!dir.join(crate::tree::RUNTIME_MARKER).exists());
         assert!(Session::acquire_lease(&dir).is_ok());
         fs::write(&path, original).unwrap();
-        pie.start(Host::Inline).unwrap();
+        let lease = Session::acquire_lease(&dir).unwrap();
+        pie.session.start(lease, &c.1, true).unwrap();
         drop(pie);
         let log = fs::read_to_string(&path).unwrap();
         assert_eq!(log.matches(r#""owner":"runtime""#).count(), 1);
@@ -5997,9 +6043,16 @@ mod audit_replay {
         a.push("start");
         a.save().unwrap();
         let d = a.session.path.clone();
-        a.start(Host::Process).unwrap();
+        drop(a);
+        let mut a = Attach::Resume(&d)
+            .open(Host::Process, &c.0, &c.1, llm(), registry())
+            .unwrap();
         let mut b = c.open(&d);
-        assert!(b.start(Host::Process).is_err());
+        assert!(
+            Attach::Resume(&d)
+                .open(Host::Process, &c.0, &c.1, llm(), registry())
+                .is_err()
+        );
         a.push("writer A");
         a.save().unwrap();
         b.push("writer B");
@@ -6105,6 +6158,7 @@ mod audit_replay {
         let open = || {
             crate::Attach::Dir(&path)
                 .open(
+                    Host::Detached,
                     &c.0,
                     &c.1,
                     LlmClient::new(&c.0).unwrap(),
@@ -6239,9 +6293,10 @@ mod audit_replay {
     #[test]
     fn recheck_reader_does_not_truncate_live_writer() {
         let c = Case::new("live-writer");
-        let mut s = c.make("main");
+        let mut s = Attach::New
+            .open(Host::Process, &c.0, &c.1, llm(), registry())
+            .unwrap();
         s.push("ok");
-        s.start(Host::Process).unwrap();
         let path = s.session.path.join(crate::entry::FILE);
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(br#"{"type":"mess"#).unwrap();

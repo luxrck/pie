@@ -66,7 +66,7 @@ pub mod tools;
 pub(crate) mod tree;
 mod turn;
 pub use pie::{ModelCatalog, Pie, SystemSync};
-pub use session::{Host, Session};
+pub use session::Session;
 pub use turn::{TurnInput, TurnOutput};
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。
@@ -84,7 +84,7 @@ pub(crate) mod wasm;
 // SDK 常用类型提到 crate 根：`pie::Pie` / `pie::Chat` / `pie::Completion` / `pie::Error` …
 // （**扇出/批处理不在核心库**：每个样本拿一个句柄（`fork` / `ephemeral`），并发/续跑/进度
 // 都由调用方用 tokio / asyncio 自己写。）
-pub use attach::Attach;
+pub use attach::{Attach, Host};
 pub use context::Context;
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,

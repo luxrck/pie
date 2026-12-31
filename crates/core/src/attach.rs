@@ -18,10 +18,23 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Pie;
 use crate::config;
 use crate::llm::LlmClient;
 use crate::tools::core::Registry;
+use crate::{Pie, Session, event::Topic};
+
+/// 执行会话的宿主。只加载数据时不登记运行信息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    /// 独占进程，允许按 PID 取消。
+    Process,
+    /// 进程内运行，与其他会话共用 PID。
+    Inline,
+    /// Server 在安装事件监听器后发布打开事件。
+    Server,
+    /// 仅加载日志，锁由调用方管理。
+    Detached,
+}
 
 /// 选择要新建或恢复的会话。
 #[derive(Clone, Debug)]
@@ -49,6 +62,7 @@ impl Attach<'_> {
     /// 使用宿主已有的配置、客户端和工具打开会话。
     pub fn open(
         self,
+        host: Host,
         config: &config::Config,
         storage: &crate::Storage,
         llm: LlmClient,
@@ -58,7 +72,7 @@ impl Attach<'_> {
             Self::Temp => return Ok(Pie::build(config, storage, None, llm, registry)),
             Self::New => None,
             Self::Latest => match latest(config, storage) {
-                Some(dir) => return Pie::restore(&dir, config, storage, llm, registry, false),
+                Some(dir) => Some(dir),
                 None => {
                     let ws = config.workspace.as_deref().unwrap_or(Path::new("."));
                     crate::notice::warn(format!(
@@ -86,21 +100,19 @@ impl Attach<'_> {
                         .unwrap_or_else(|| storage.session_dir(id)),
                 )
             }
-            Self::Dir(dir) | Self::Fresh(dir) => Some(dir.to_path_buf()),
-            Self::Resume(dir) | Self::Saved(dir) => {
-                return Pie::restore(
-                    dir,
-                    config,
-                    storage,
-                    llm,
-                    registry,
-                    matches!(self, Self::Saved(_)),
-                );
+            Self::Dir(dir) | Self::Fresh(dir) | Self::Resume(dir) | Self::Saved(dir) => {
+                Some(dir.to_path_buf())
             }
         };
-        let Some(dir) = dir else {
-            let path = storage.session_dir(&format!("chat-{}", crate::session::timestamp()));
-            return Ok(Pie::build(config, storage, Some(&path), llm, registry));
+        let new = dir.is_none() || matches!(self, Self::Fresh(_));
+        let required =
+            matches!(self, Self::Resume(_) | Self::Saved(_) | Self::Latest) && dir.is_some();
+        let dir = match dir {
+            Some(dir) => dir,
+            None if host == Host::Detached => {
+                storage.session_dir(&format!("chat-{}", crate::session::timestamp()))
+            }
+            None => storage.create_session().map_err(|e| e.to_string())?,
         };
         if dir.is_file() {
             return Err(format!(
@@ -108,17 +120,54 @@ impl Attach<'_> {
                 dir.display()
             ));
         }
-        if !dir.join(crate::entry::FILE).exists() && !dir.join("messages.jsonl").exists() {
-            return Ok(Pie::build(config, storage, Some(&dir), llm, registry));
+        if required && !dir.is_dir() {
+            return Err(format!("会话目录不存在 {}", dir.display()));
         }
-        if matches!(self, Self::Fresh(_)) {
+        // 在读取日志、注册收件箱之前取锁。被拒绝的打开不会干扰正在运行的会话。
+        let lease = if host == Host::Detached {
+            None
+        } else {
+            Some(Session::acquire_lease(&dir)?)
+        };
+        let exists = dir.join(crate::entry::FILE).exists() || dir.join("messages.jsonl").exists();
+        if new && exists {
             return Err(format!("{} 已有会话，不能新建", dir.display()));
         }
-        let pie = Pie::restore(&dir, config, storage, llm, registry, false)?;
-        if pie.session.header.parent.is_some() {
+        let mut pie = if required || exists {
+            Pie::restore(
+                &dir,
+                config,
+                storage,
+                llm,
+                registry,
+                matches!(self, Self::Saved(_)),
+            )?
+        } else {
+            Pie::build(config, storage, Some(&dir), llm, registry)
+        };
+        if matches!(self, Self::Dir(_) | Self::Id(_)) && pie.session.header.parent.is_some() {
             crate::notice::warn("这是工具开的子会话（-r 不会自动接它；继续用 -s <路径> 打开）");
         }
+        if let Some(lease) = lease {
+            lease.bind(&mut pie, host)?;
+            if host != Host::Server {
+                pie.bus
+                    .session_opened(if exists { "resume" } else { "new" });
+            }
+        }
         Ok(pie)
+    }
+}
+
+impl crate::session::Lease {
+    /// 打开和派生共用。日志提交成功后才接收进程内消息。
+    pub(crate) fn bind(self, pie: &mut Pie, host: Host) -> Result<(), String> {
+        pie.stage()?;
+        pie.session
+            .start(self, &pie.storage, host != Host::Process)?;
+        crate::inbox::route(&pie.session.path, pie.inbox.clone());
+        pie.bus.emit(Topic::Saved, || serde_json::json!({}));
+        Ok(())
     }
 }
 

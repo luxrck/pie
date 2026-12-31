@@ -469,13 +469,13 @@ async fn run(args: Args) -> Result<(), String> {
         requested: false,
     }));
     let tools = registry(host.clone(), state.clone(), timings, args.foreground);
-    let mut agent = saved
-        .as_deref()
-        .map_or(Attach::Temp, Attach::Fresh)
-        .open(&config, &storage, llm, tools)?;
-    if agent.session.is_durable() {
-        agent.save()?;
-    }
+    let mut agent = saved.as_deref().map_or(Attach::Temp, Attach::Fresh).open(
+        pie_core::Host::Process,
+        &config,
+        &storage,
+        llm,
+        tools,
+    )?;
     let interactive = io::stdout().is_terminal() && io::stderr().is_terminal();
     let transcript = Arc::new(Mutex::new(output::Transcript::default()));
     let bus = agent.bus.clone();

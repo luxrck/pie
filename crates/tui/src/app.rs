@@ -4308,7 +4308,13 @@ mod tests {
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, rx) = App::new(
             pie_core::Attach::Temp
-                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .open(
+                    pie_core::Host::Detached,
+                    &config,
+                    &pie_core::Storage::default(),
+                    llm,
+                    tools,
+                )
                 .unwrap(),
             None,
             None,
@@ -4360,7 +4366,13 @@ mod tests {
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
             pie_core::Attach::Dir(&dir.join("s"))
-                .open(&config, &pie_core::Storage::at(dir), llm, tools)
+                .open(
+                    pie_core::Host::Detached,
+                    &config,
+                    &pie_core::Storage::at(dir),
+                    llm,
+                    tools,
+                )
                 .unwrap(),
             None,
             None,
@@ -4378,7 +4390,13 @@ mod tests {
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
             pie_core::Attach::New
-                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .open(
+                    pie_core::Host::Detached,
+                    &config,
+                    &pie_core::Storage::default(),
+                    llm,
+                    tools,
+                )
                 .unwrap(),
             None,
             None,
@@ -5127,6 +5145,7 @@ mod tests {
         let open = |target: pie_core::Attach<'_>| {
             target
                 .open(
+                    pie_core::Host::Detached,
                     &config,
                     &store,
                     pie_core::llm::LlmClient::new(&config).unwrap(),
@@ -6725,7 +6744,13 @@ mod tests {
         let tools = pie_core::tools::Registry::new(Default::default());
         let mut app = App::new(
             pie_core::Attach::Temp
-                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .open(
+                    pie_core::Host::Detached,
+                    &config,
+                    &pie_core::Storage::default(),
+                    llm,
+                    tools,
+                )
                 .unwrap(),
             None,
             None,
@@ -8505,6 +8530,7 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let mut session = pie_core::Attach::Temp
             .open(
+                pie_core::Host::Detached,
                 &config,
                 &pie_core::Storage::default(),
                 llm,

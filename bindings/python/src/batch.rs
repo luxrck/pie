@@ -358,15 +358,6 @@ impl PyPie {
         })
     }
 
-    /// **宣告“这条会话正在跑”**（= Rust `Pie::start`）：写 `session/state (runtime)`
-    /// （`inline: true`）+ 持 `.running` 租约，让 TUI 的 `/task` / `/tab` / `/info` 看得见它。
-    ///
-    /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。
-    /// `exec` 内核用它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`）。
-    fn announce(&self) -> PyResult<bool> {
-        Ok(self.write()?.start(pie::Host::Inline).is_ok())
-    }
-
     /// 同配置、独立的空会话。首次 save 时持久化。
     fn ephemeral(&self) -> PyResult<PyPie> {
         Ok(PyPie::wrap(self.read()?.ephemeral()))
@@ -402,8 +393,7 @@ impl PyPie {
     /// 配置按推导出的 workspace 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(cwd)`。
     ///
     /// `dir=…` = **挂到那个会话目录**（`Attach::Dir`：有就载入、没有就新建）—— 与 CLI 的
-    /// `-s <路径>` 同一个形态。典型用法：`exec` 内核把自己挂成当前会话的一个子会话
-    /// （`<宿主会话>/children/exec`），于是它起的子 agent 都落在那棵树下、TUI 里 `/tab` 看得见。
+    /// `-s <路径>` 同一个形态。打开后自动登记运行状态，释放返回的对象时解锁。
     #[pyo3(signature = (cwd, dir=None))]
     fn open(&self, cwd: std::path::PathBuf, dir: Option<&str>) -> PyResult<Self> {
         let attach = match dir {
@@ -616,10 +606,7 @@ impl PyPie {
         Ok(slf)
     }
 
-    /// 把当前会话写盘（没有会话 → 报 `NoConv`）。
-    ///
-    /// 为什么要手动调：`chat()` **不会**自动落盘（核心库只给 `Session::save`，
-    /// 子任务那边是 `run_child` 自己调一次）。`persist(id)` 只给了目录，不写文件。
+    /// 保存待写内容。临时会话首次保存时转为持久会话。
     fn save(&self) -> PyResult<()> {
         self.write()?.save().map_err(pie_error)
     }

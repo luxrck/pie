@@ -731,14 +731,6 @@ async fn run(cli: Cli) -> i32 {
             eprintln!("无法监听子任务取消事件：{e}");
             return 1;
         }
-        // 会话持有 .running 独占锁，直到交互结束并完成退出保存。
-        if let Err(err) = agent.start(pie::Host::Process) {
-            eprintln!(
-                "[session] 无法独占写入会话 {}，已停止。{err}",
-                agent.session.path.display()
-            );
-            return 1;
-        };
         if interactive {
             return match pie::run_tui(agent, max_steps, stream).await {
                 Ok(()) => 0,
@@ -854,13 +846,14 @@ async fn run(cli: Cli) -> i32 {
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
     // 回合循环现在就在 `Pie::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut agent = match pie::Attach::Temp.open(&config, &storage, client, registry) {
-        Ok(agent) => agent,
-        Err(err) => {
-            eprintln!("{err}");
-            return 1;
-        }
-    };
+    let mut agent =
+        match pie::Attach::Temp.open(pie::Host::Process, &config, &storage, client, registry) {
+            Ok(agent) => agent,
+            Err(err) => {
+                eprintln!("{err}");
+                return 1;
+            }
+        };
     let _output = stream_output(&agent, mode);
     match agent
         .turn(
@@ -1371,7 +1364,15 @@ fn open_session(
             }
         }
         match found {
-            Some(path) => return pie::Attach::Resume(&path).open(config, storage, llm, registry),
+            Some(path) => {
+                return pie::Attach::Resume(&path).open(
+                    pie::Host::Process,
+                    config,
+                    storage,
+                    llm,
+                    registry,
+                );
+            }
             // 没匹配到 → 与裸 `pie` 等价：开一个新会话（`-r` 只是「接着上次聊」的偏好，
             // 不该把这次运行变成失败 —— 首跑 / 刚换数据根时它必然落空）。
             // 注意**不跨项目凑数**：别的项目（不同 cwd 也不同 workspace）的旧对话不是「上次」。
@@ -1421,11 +1422,11 @@ fn open_session(
         }
     });
     let Some(path) = &dir else {
-        return pie::Attach::New.open(config, storage, llm, registry);
+        return pie::Attach::New.open(pie::Host::Process, config, storage, llm, registry);
     };
     // TUI 的 /cd 可能改变进程 cwd，日志和租约要始终指向打开时的目录。
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    pie::Attach::Dir(&path).open(config, storage, llm, registry)
+    pie::Attach::Dir(&path).open(pie::Host::Process, config, storage, llm, registry)
 }
 
 async fn list_models(config: &config::Config) -> i32 {
@@ -1604,7 +1605,13 @@ mod tests {
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
         let agent = pie::Attach::Temp
-            .open(&config, &pie::Storage::default(), llm, tools)
+            .open(
+                pie::Host::Process,
+                &config,
+                &pie::Storage::default(),
+                llm,
+                tools,
+            )
             .unwrap();
 
         assert_eq!(

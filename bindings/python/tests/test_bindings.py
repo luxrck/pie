@@ -1501,24 +1501,20 @@ def test_session_proxy_must_be_the_first_parameter():
 
 
 def test_open_with_dir_attaches_to_that_session(tmp_path):
-    """`open(ws, dir=…)` = `Attach::Dir`：**挂到那条会话目录**（有就载入、没有就新建）。
-
-    `exec` 内核就靠它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`），于是它起的
-    子 agent 都落在那棵树下、TUI 的 `/tab`、`/task` 看得见。
-    """
-    import os
-
+    """Pie.open 自动登记，直到宿主释放会话。"""
     run = tmp_path / "children" / "exec"
     p = pie.Pie().open(str(tmp_path), dir=str(run))
-    assert p.session_dir() == str(run), "挂到的就是那个目录"
-    assert not run.exists(), "`open` 是**懒建**：没写过就一个目录都不建"
-
-    assert p.announce() is True, "显式宣告：账本里要看得见它"
-    assert p.announce() is False, "同一会话不能重复登记"
+    assert p.session_dir() == str(run)
+    assert not hasattr(p, "announce")
+    with pytest.raises(pie.PieError, match="无法独占写入会话"):
+        pie.Pie().open(str(tmp_path), dir=str(run))
     text = (run / "session.jsonl").read_text(encoding="utf-8")
     assert text.count('"owner":"runtime"') == 1
     assert '"inline":true' in text, "进程内子会话要标 inline（`/cancel` 不许照 pid 发信号）"
-    assert (run / ".running").exists(), "租约在（句柄还攥着 = 在跑）"
+    del p
+    reopened = pie.Pie().open(str(tmp_path), dir=str(run))
+    assert reopened.session_dir() == str(run)
+    assert (run / "session.jsonl").read_text(encoding="utf-8").count('"owner":"runtime"') == 2
 
 
 # ---------------------------------------------------------------- 扇出（= 调用方自己写）

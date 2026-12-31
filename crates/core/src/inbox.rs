@@ -273,7 +273,7 @@ fn routes() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::pat
     ROUTES.lock_ok()
 }
 
-/// 登记一条会话（`Pie::build` 调；进程内可见）。
+/// 登记运行中或暂存会话的进程内收件箱。
 pub fn route(dir: &std::path::Path, inbox: Inbox) {
     routes().insert(normalize(dir), inbox);
 }

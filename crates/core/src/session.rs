@@ -43,16 +43,6 @@ pub(crate) fn deletion_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-/// 独立进程可以按 PID 取消。进程内会话共用宿主 PID，只能单独取消任务。
-pub enum Host {
-    /// CLI 独占进程。
-    Process,
-    /// 进程内执行，自行获取锁。
-    Inline,
-    /// Server 和 fork 已在打开会话前取得该目录的独占锁。
-    Locked(Lease),
-}
-
 /// 打开会话之前取得的独占锁，只能交给原目录的会话。
 #[derive(Debug)]
 pub struct Lease {
@@ -882,16 +872,15 @@ impl Session {
     }
 
     /// 会话持有运行锁直到释放。登记失败时不留锁，也不让后续保存重放失败的登记。
-    pub(crate) fn start(&mut self, host: Host, storage: &crate::Storage) -> Result<(), String> {
-        if self.persist.lease.is_some() {
-            return Err("会话已在运行".into());
+    pub(crate) fn start(
+        &mut self,
+        lease: Lease,
+        storage: &crate::Storage,
+        inline: bool,
+    ) -> Result<(), String> {
+        if lease.dir != self.path {
+            return Err("运行锁不属于当前会话".into());
         }
-        let inline = !matches!(host, Host::Process);
-        let lease = match host {
-            Host::Locked(lease) if lease.dir == self.path => lease,
-            Host::Locked(_) => return Err("运行锁不属于当前会话".into()),
-            _ => Self::acquire_lease(&self.path)?,
-        };
         let mut data = json!({
             "pid": std::process::id(),
             "started": config::now().as_millis() as u64,
@@ -1013,7 +1002,7 @@ impl Session {
             .open(&path)
             .map_err(|e| format!("建不了 {}: {e}", path.display()))?;
         file.try_lock()
-            .map_err(|e| format!("无法独占会话 {}: {e}", dir.display()))?;
+            .map_err(|e| format!("无法独占写入会话 {}: {e}", dir.display()))?;
         Ok(Lease {
             dir: dir.to_owned(),
             file,

@@ -156,9 +156,9 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   要写编排就自己 `import pie`（标准 SDK）。
   SDK 和 Server 都调用 `Pie::fork`。`Name::Chat` 创建独立对话，`Name::Auto` 和 `Name::Id` 创建受管子会话。
   `session/fork` 的 `after_message` 对应 `Inherit::Through`，省略时用 `Inherit::Forked`。
-  `Pie::start` 准备暂存内容和事件，`Session::start` 将运行记录与待保存的内容一起提交，成功后更新 `.runtime` 并持锁到会话释放。
-  CLI 使用 `Host::Process`，进程内执行者使用 `Host::Inline`。两者登记成功后发布一次 `session/opened`。
-  Server 和持久化的 fork 在打开目录前先取得租约，使用 `Host::Locked(lease)` 移交给同一目录的会话。Server 安装监听器后发布打开事件，派生时先发布父会话的 `session/forked`。
+  持久会话由 `Attach::open` 在加载前取锁，`Pie::fork` 在写入子目录前取锁。运行记录与待保存的内容一起提交，成功后更新 `.runtime` 并接收进程内消息。会话释放时解锁。
+  CLI 使用 `Host::Process`，SDK 使用 `Host::Inline`。打开时自动发布 `session/opened`，派生时先发布父会话的 `session/forked`。
+  `Host::Server` 将打开事件推迟到监听器安装后。`Host::Detached` 不登记运行状态，侧边栏操作自行获取短期独占锁。暂存会话不占用运行锁。
   ⚠ `inline` 的节点 `signal()` **拒绝** `killpg`（否则会把宿主打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有
   `[tools.defaults.exec] _python` → `[python] interpreter` → `python3` 三档。缺库就把真实报错回给模型。

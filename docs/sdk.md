@@ -38,8 +38,8 @@ pie.save()?;
 - `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
 - `Attach::Resume(path)` 沿用调用者的工作目录。`Attach::Saved(path)` 优先恢复日志中的工作目录，目录失效时沿用调用者的目录。两者都要求日志存在。
-- 已备好客户端和工具的宿主通过 `attach.open(&config, &storage, client, registry)` 打开会话。`Attach::Temp` 用于暂存，`Attach::Fresh(path)` 在指定目录新建，已有日志时返回错误。
-- 需要让其他执行者看到运行状态时，用 `pie.start(Host::Inline)?`。独立 CLI 进程用 `Host::Process`。会话持有独占锁，释放会话时自动解锁。
+- 已备好客户端和工具的宿主通过 `attach.open(Host::Inline, &config, &storage, client, registry)` 打开会话。`Attach::Temp` 用于暂存，`Attach::Fresh(path)` 在指定目录新建，已有日志时返回错误。
+- `Pie::open`、`attach` 和 `fork` 自动登记持久会话的运行状态，持锁到会话释放。重复打开同一会话会失败。只加载历史时可用 `Attach::Resume(path).open(Host::Detached, &config, &storage, client, registry)`。
 - `pie.cwd(dir, SystemSync::Full)` 重读项目提示词。`SystemSync::Runtime` 保留项目规则，只在下一轮更新运行时目录，适合 TUI 的 `/cd`。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config` 读取。用 `pie.llm.models().await?` 查询模型，用 `pie.llm.balance().await?` 查询余额。当前模型支持的档位由 `pie.reasoning_efforts()` 给出。
 - `pie.tools(spec)` 更换整个工具集，`pie.tool(name)` 取得绑定当前会话的单个工具。

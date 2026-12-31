@@ -259,7 +259,13 @@ fn run(
 ) -> PyResult<String> {
     let (core_config, storage, client, registry) = resolve_runtime(py, config, llm, tools)?;
     let session = pie::Attach::Temp
-        .open(&core_config, &storage, client, registry)
+        .open(
+            pie::Host::Detached,
+            &core_config,
+            &storage,
+            client,
+            registry,
+        )
         .map(crate::session::PySession::wrap)
         .map_err(pie_error)?;
     session.turn_in(
@@ -301,7 +307,13 @@ fn arun(
     // `String`（按值带进 async 块——`Option<&str>` 借自 py 数据，进不了 `'static` future）
     let response_format = crate::parse_response_format(response_format.as_deref())?;
     let mut session = pie::Attach::Temp
-        .open(&core_config, &storage, client, registry)
+        .open(
+            pie::Host::Detached,
+            &core_config,
+            &storage,
+            client,
+            registry,
+        )
         .map_err(pie_error)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {

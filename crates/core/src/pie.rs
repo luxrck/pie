@@ -1,5 +1,5 @@
 //! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
-use crate::session::{Host, STAGING_DIR, Session, first_line, path_name_hint, timestamp};
+use crate::session::{STAGING_DIR, Session, first_line, path_name_hint, timestamp};
 use std::ops::ControlFlow::{Break, Continue};
 use std::path::Path;
 use std::sync::Arc;
@@ -78,7 +78,6 @@ pub struct Pie {
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
     model_info_resolved: bool,
     pub bus: EventBus,
-    resumed: bool,
     /// 在开始一轮前克隆，供其他任务取消本轮。
     pub cancel: Cancel,
 }
@@ -267,7 +266,6 @@ impl Pie {
             config
         };
         let mut agent = Self::build(config, storage, Some(dir), llm, registry);
-        agent.resumed = true;
 
         agent
             .session
@@ -634,19 +632,6 @@ impl Pie {
         }
     }
 
-    /// 登记执行者。预先取锁的宿主自行安排 opened 事件的顺序。
-    pub fn start(&mut self, host: Host) -> Result<(), String> {
-        self.stage()?;
-        let notify = !matches!(host, Host::Locked(_));
-        self.session.start(host, &self.storage)?;
-        self.bus.emit(Topic::Saved, || json!({}));
-        if notify {
-            self.bus
-                .session_opened(if self.resumed { "resume" } else { "new" });
-        }
-        Ok(())
-    }
-
     pub fn save(&mut self) -> Result<(), String> {
         self.stage()?;
         self.session.save()?;
@@ -655,7 +640,7 @@ impl Pie {
     }
 
     /// 首次保存和运行登记共用。Windows 上必须先移动目录，再打开运行锁。
-    fn stage(&mut self) -> Result<(), String> {
+    pub(crate) fn stage(&mut self) -> Result<(), String> {
         if !self.session.is_durable() {
             let from = self.session.path.clone();
             let target = self.storage.sessions().join(path_name_hint(&from));
@@ -874,11 +859,12 @@ impl Pie {
             model_infos: None,
             model_info_resolved: false,
             bus,
-            resumed: false,
             cancel,
         };
         agent.bus.set_ctx(agent.ctx());
-        crate::inbox::route(&agent.session.path, agent.inbox.clone());
+        if !durable {
+            crate::inbox::route(&agent.session.path, agent.inbox.clone());
+        }
         agent.extensions();
         agent
     }

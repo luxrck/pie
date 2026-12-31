@@ -316,27 +316,26 @@ impl Connection {
                     }
                     (child, "fork")
                 } else {
-                    let (mut session, lease, mode) = if method == "session/resume" {
+                    let path;
+                    let (attach, mode) = if method == "session/resume" {
                         let sid = required(p, "session_id")?;
                         if let Some(live) = self.sessions.get(sid) {
                             return Ok(Some(live.view.lock_ok().snapshot()));
                         }
-                        let (session, lease) = self.load_stored(sid)?;
-                        (session, lease, "resume")
+                        path = self.stored_path(sid)?;
+                        (pie_core::Attach::Saved(&path), "resume")
                     } else {
-                        let path = store.create_session().map_err(|e| e.to_string())?;
-                        let lease = pie_core::Session::acquire_lease(&path)?;
-                        let llm = pie_core::llm::LlmClient::new(&opts.config)
-                            .map_err(|e| e.to_string())?;
-                        let session = pie_core::Attach::Fresh(&path).open(
-                            &opts.config,
-                            store,
-                            llm,
-                            opts.registry.clone(),
-                        )?;
-                        (session, lease, "new")
+                        (pie_core::Attach::New, "new")
                     };
-                    session.start(pie_core::Host::Locked(lease))?;
+                    let llm =
+                        pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
+                    let session = attach.open(
+                        pie_core::Host::Server,
+                        &opts.config,
+                        store,
+                        llm,
+                        opts.registry.clone(),
+                    )?;
                     (session, mode)
                 };
                 let live = Live::open(
@@ -709,6 +708,7 @@ impl Connection {
         let opts = &self.options;
         let llm = pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
         let s = pie_core::Attach::Saved(&path).open(
+            pie_core::Host::Detached,
             &opts.config,
             &opts.storage,
             llm,

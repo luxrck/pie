@@ -786,12 +786,7 @@ class Pie:
 
     def ephemeral(self) -> Pie:
         """同配置、独立的空会话。首次 save 时持久化。"""
-    def announce(self) -> bool:
-        """**宣告“这条会话正在跑”**（= Rust `pie.start(Host::Inline)`）：写 `session/state (runtime)`
-        （`inline: true`）+ 持 `.running` 租约 → TUI 的 `/task` / `/tab` / `/info` 看得见它。
 
-        不是自动的：`at` / `load` / `open` 保持懒建。重复登记、锁冲突或写入失败时返回 `False`。
-        """
     def at(self, cwd: Path | str) -> Pie:
         """在 `cwd` 里**开一条新会话**（= Rust `Pie::attach(cwd, Attach::New)`）。
 
@@ -808,11 +803,10 @@ class Pie:
         配置按 `ws` 从磁盘读（与 CLI 一致）；想沿用当前 `Pie` 的配置用 `at(ws)` / `load(ws)`。
 
         `dir=…` = **挂到那个会话目录**（`Attach::Dir`：有就载入、没有就新建），与 CLI 的
-        `-s <路径>` 同一个形态。典型用法：`exec` 内核把自己挂成当前会话的一个子会话
-        （`<宿主会话>/children/exec`），于是它起的子 agent 都落在那棵树下、TUI 里 `/tab` 看得见。
+        `-s <路径>` 同一个形态。打开后自动登记运行状态，释放返回的对象时解锁。
         """
     def save(self) -> None:
-        """把当前会话写盘（`chat()` **不会**自动落盘：`at(ws)` 只给了目录）。"""
+        """保存待写内容。临时会话首次保存时转为持久会话。"""
     def stream(self, on: bool) -> Pie:
         """成话回合默认是否流式（**SDK 默认 `true`**）。
 

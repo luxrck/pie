@@ -188,7 +188,7 @@ impl Pie {
         let tools = configured_tools(&config);
         config.cwd = Some(dir);
         attach
-            .open(&config, &storage, client, tools)
+            .open(crate::Host::Inline, &config, &storage, client, tools)
             .map_err(Error::Args)
     }
 
@@ -208,6 +208,7 @@ impl Pie {
         config.cwd = Some(dir);
         let mut pie = attach
             .open(
+                crate::Host::Inline,
                 &config,
                 &self.storage,
                 self.llm.clone(),
@@ -367,8 +368,8 @@ impl Pie {
             child.bus.set_ctx(child.ctx());
         }
         if let Some(lease) = lease {
-            child
-                .start(crate::Host::Locked(lease))
+            lease
+                .bind(&mut child, crate::Host::Inline)
                 .map_err(Error::Args)?;
         }
         self.bus

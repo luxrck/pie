@@ -172,7 +172,13 @@ impl PySession {
         let mut agent = dir
             .as_deref()
             .map_or(pie::Attach::New, pie::Attach::Fresh)
-            .open(&core_config, &config.storage, llm, tools)
+            .open(
+                pie::Host::Detached,
+                &core_config,
+                &config.storage,
+                llm,
+                tools,
+            )
             .map_err(pie_error)?;
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
         agent.session.header.parent = parent.map(|p| pie::entry::Parent {
@@ -186,7 +192,13 @@ impl PySession {
     fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
         pie::Attach::Temp
-            .open(&core_config, &config.storage, llm, tools)
+            .open(
+                pie::Host::Detached,
+                &core_config,
+                &config.storage,
+                llm,
+                tools,
+            )
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -201,7 +213,13 @@ impl PySession {
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
         pie::Attach::Resume(Path::new(path))
-            .open(&core_config, &config.storage, llm, tools)
+            .open(
+                pie::Host::Detached,
+                &core_config,
+                &config.storage,
+                llm,
+                tools,
+            )
             .map(Self::wrap)
             .map_err(pie_error)
     }
@@ -216,7 +234,13 @@ impl PySession {
     ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
         pie::Attach::Dir(Path::new(path))
-            .open(&core_config, &config.storage, llm, tools)
+            .open(
+                pie::Host::Detached,
+                &core_config,
+                &config.storage,
+                llm,
+                tools,
+            )
             .map(Self::wrap)
             .map_err(pie_error)
     }
