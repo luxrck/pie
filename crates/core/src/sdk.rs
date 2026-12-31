@@ -382,7 +382,6 @@ impl Pie {
     }
     pub async fn send(&self, to: &str, prompt: impl Into<Prompt>) -> Result<u64> {
         let messages = prompt.into().into_messages();
-        crate::inbox::validate(&messages).map_err(|e| Error::Args(e.to_string()))?;
         let me = self.session.dir().ok_or(Error::NoConv)?;
         let id = self.session.id().ok_or(Error::NoConv)?;
         let got = crate::inbox::send(&me, to, &id, &messages, Some(&self.storage.sessions()))

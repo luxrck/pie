@@ -160,7 +160,7 @@ impl Default for Inbox {
 /// 结构校验（**策略**不在这里）：非空、条数、角色、最后一条是 `user`、总字节。
 ///
 /// "谁能发 `system`" 放在调用方（[`crate::pie::Pie::send`]）——它才知道发送方是 agent 还是人。
-pub fn validate(messages: &[crate::llm::Message]) -> Result<(), InboxError> {
+fn validate(messages: &[crate::llm::Message]) -> Result<(), InboxError> {
     if messages.is_empty() {
         return Err(InboxError::Empty);
     }
@@ -218,7 +218,7 @@ pub const MAX_FILE_TEXT_BYTES: usize = 2 * 1024;
 /// 与内存收件箱的差别（都写在这里，别指望读端再补）：
 ///   - 只承载**正文**：`system` 那几条会被并进同一段文本（落地后一律是 user 消息）；
 ///   - 单条正文超 [`MAX_FILE_TEXT_BYTES`] 直接报错，**不截断**（截断 = 静默丢语义）。
-pub fn deliver_to_file(
+fn deliver_to_file(
     dir: &std::path::Path,
     from: &str,
     messages: &[crate::llm::Message],
@@ -360,9 +360,11 @@ pub fn send(
     messages: &[crate::llm::Message],
     sessions_root: Option<&std::path::Path>,
 ) -> Result<Delivered, InboxError> {
-    validate(messages)?;
-    let dir = resolve(me, to, sessions_root)
-        .ok_or_else(|| InboxError::NotFound { to: to.to_string() })?;
+    let Some(dir) = resolve(me, to, sessions_root) else {
+        // 寻址失败时仍优先报告消息错误。正常投递只在写入时校验一次。
+        validate(messages)?;
+        return Err(InboxError::NotFound { to: to.to_string() });
+    };
     deliver(&dir, me, from, messages)
 }
 
@@ -373,8 +375,8 @@ pub fn deliver(
     from: &str,
     messages: &[crate::llm::Message],
 ) -> Result<Delivered, InboxError> {
-    validate(messages)?;
     if normalize(dir) == normalize(me) {
+        validate(messages)?;
         return Err(InboxError::SelfSend);
     }
     if let Some(inbox) = lookup(dir) {
