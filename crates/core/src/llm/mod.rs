@@ -508,9 +508,8 @@ pub struct LlmClient {
     pub model: String,
     reasoning_effort: Option<String>,
     max_tokens: Option<i64>,
-    /// 服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）。`Some` 就夹住，
-    /// 免得配置写超了每个请求都 400（实测：`400000 → 400 the valid range of max_tokens is [1, 393216]`）。
-    max_output_limit: Option<i64>,
+    /// 同一端点共享模型信息，按实际请求的模型选择上限。
+    pub(crate) catalog: Option<crate::ModelCatalog>,
 }
 
 impl LlmClient {
@@ -522,7 +521,7 @@ impl LlmClient {
             model: config.model.clone(),
             reasoning_effort: config.normalized_reasoning_effort().map(str::to_string),
             max_tokens: config.reserved_tokens.map(|n| n as i64),
-            max_output_limit: None,
+            catalog: None,
         })
     }
 
@@ -541,11 +540,6 @@ impl LlmClient {
     /// 换 `max_tokens`（SDK 的 `Pie::reasoning_effort`/`reserved_tokens` 同步用）。
     pub fn max_tokens(&mut self, n: Option<i64>) {
         self.max_tokens = n;
-    }
-
-    /// 记下服务端给的 `max_tokens` 上限（`GET /models` 的 `max_output_tokens`）→ 发请求时夹住。
-    pub fn max_output_limit(&mut self, limit: Option<u64>) {
-        self.max_output_limit = limit.and_then(|n| i64::try_from(n).ok());
     }
 
     /// 只修改当前客户端。传入 None、none 或空串关闭思考。
@@ -576,8 +570,9 @@ impl LlmClient {
             max_tokens,
             temperature,
         } = request_options;
+        let model = model.unwrap_or(&self.model);
         let mut body = json!({
-            "model": model.unwrap_or(&self.model),
+            "model": model,
             // 只发协议字段：压缩元数据（`compaction`）不能进请求体
             "messages": messages.into_iter().map(Message::to_api).collect::<Vec<_>>(),
         });
@@ -604,10 +599,14 @@ impl LlmClient {
         if let Some(mt) = max_tokens.or(self.max_tokens) {
             // 服务端只认 `[1, max_output_tokens]`（实测 400000 → 400）：超了就夹住，别让
             // 一个写错的配置把每个请求都打成 400（调用方解析到上限时会告警一次）。
-            let mt = match self.max_output_limit {
-                Some(limit) => mt.min(limit),
-                None => mt,
-            };
+            let limit = self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.get())
+                .and_then(|infos| infos.iter().find(|m| m.id == model))
+                .and_then(|m| m.max_output_tokens)
+                .and_then(|n| i64::try_from(n).ok());
+            let mt = limit.map_or(mt, |limit| mt.min(limit));
             map.insert("max_tokens".into(), json!(mt));
         }
         // 温度：只在按次给了才发（配置里没有这一项，不猜）
@@ -1822,11 +1821,28 @@ pub(crate) mod tests {
         let base = fake_sse_endpoint(body);
         let mut client = sse_client(&base);
         client.max_tokens(Some(500));
-        client.max_output_limit(Some(200));
+        client.model("a");
+        client.catalog = Some(Arc::new(
+            vec![
+                ModelInfo {
+                    id: "a".into(),
+                    max_output_tokens: Some(200),
+                    ..Default::default()
+                },
+                ModelInfo {
+                    id: "b".into(),
+                    max_output_tokens: Some(400),
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        ));
         let b = client.request_body(&[], &[], false, false, RequestOptions::default());
         assert_eq!(b["max_tokens"], 200, "{b}");
         // 没设上限就照发（老端点 / 还没解析到）
-        client.max_output_limit(None);
+        let b = client.request_body(&[], &[], false, false, RequestOptions::default().model("b"));
+        assert_eq!(b["max_tokens"], 400);
+        client.model("unknown");
         let b = client.request_body(&[], &[], false, false, RequestOptions::default());
         assert_eq!(b["max_tokens"], 500, "{b}");
     }

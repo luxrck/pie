@@ -429,7 +429,11 @@ impl Turn<'_> {
                     continue;
                 }
                 if self.should_compact(&self.ctx.config, self.tokens)
-                    || !self.ctx.pending_ops.lock_ok().is_empty()
+                    || self
+                        .ctx
+                        .pending_ops
+                        .upgrade()
+                        .is_some_and(|ops| !ops.lock_ok().is_empty())
                 {
                     self.pending = Some(input);
                     return Ok(Continue(None));

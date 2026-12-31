@@ -1,7 +1,9 @@
 //! 进程内对象按类型保存。JSON 数据按名称保存，写入日志时按插件归组。
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type Slot = Arc<OnceLock<Arc<dyn Any + Send + Sync>>>;
 
 use serde_json::{Value, json};
 
@@ -11,7 +13,7 @@ use crate::sync::LockExt;
 #[derive(Default)]
 pub struct State {
     data: Mutex<Data>,
-    slots: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+    slots: Mutex<HashMap<TypeId, Slot>>,
 }
 
 #[derive(Default)]
@@ -26,13 +28,17 @@ struct Data {
 impl State {
     /// 取本会话里类型 `T` 的共享状态；没有就用 `init` 建一个（**仅第一次**）。
     pub fn get_or_init<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
-        let mut slots = self.slots.lock_ok();
-        slots
+        // 初始化可以依赖其它类型的状态。只在查找槽位时锁表。
+        let slot = self
+            .slots
+            .lock_ok()
             .entry(TypeId::of::<T>())
-            .or_insert_with(|| Box::new(Arc::new(init())))
-            .downcast_ref::<Arc<T>>()
-            .expect("会话状态槽的类型不一致")
+            .or_default()
+            .clone();
+        slot.get_or_init(|| Arc::new(init()))
             .clone()
+            .downcast::<T>()
+            .expect("会话状态槽的类型不一致")
     }
 
     #[cfg(feature = "wasm")]
@@ -40,7 +46,7 @@ impl State {
         let slots = self.slots.lock_ok();
         let Some(ext) = slots
             .get(&TypeId::of::<crate::wasm::WasmExtensions>())
-            .and_then(|s| s.downcast_ref::<Arc<crate::wasm::WasmExtensions>>())
+            .and_then(|s| s.get()?.downcast_ref::<crate::wasm::WasmExtensions>())
         else {
             return Vec::new();
         };
@@ -150,6 +156,14 @@ impl std::fmt::Debug for State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_initializers_share_each_type() {
+        let state = super::State::default();
+        let a = state.get_or_init(|| state.get_or_init(|| 7u32).to_string());
+        assert_eq!(*a, "7");
+        assert_eq!(*state.get_or_init::<u32>(|| unreachable!()), 7);
+    }
+
     use super::*;
     #[test]
     fn snapshot_groups_tools_and_hooks_without_name_collisions() {

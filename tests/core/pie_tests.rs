@@ -1824,7 +1824,7 @@ fn thinking_levels_follow_the_model_entry() {
     s.llm.model = "m1".into();
     let catalog = ModelCatalog::default();
     s.catalog(Some(catalog.clone()));
-    assert!(s.model_infos.as_ref().unwrap().get().is_none());
+    assert!(catalog.get().is_none());
     catalog
         .set(vec![crate::llm::ModelInfo {
             id: "m1".into(),

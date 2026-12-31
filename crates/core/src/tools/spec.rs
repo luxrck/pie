@@ -193,7 +193,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
     reg
 }
 
-/// 按 `--tools` 说明裁剪**已注册的工具集**（无 spec / 空串 → 原样全量）。
+/// 按 `--tools` 说明裁剪**已注册的工具集**（无 spec 保留全量，空串禁用工具）。
 ///
 /// 解析优先级：内置工具名 > 动态工具名（bin tool / wasm 扩展贡献的）> shell 子命令。
 ///   - 名字 ∈ 内置（read/edit/writ/bash/exec）→ 启用该工具；
@@ -223,7 +223,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         return registry;
     };
     if spec.is_empty() {
-        return Registry::empty(registry.defaults.clone());
+        return registry.rebuild_with(registry.defaults.clone());
     }
 
     let plugins: Vec<&str> = registry
@@ -348,7 +348,15 @@ mod tests {
         assert_eq!(names, vec!["bash", "edit", "read", "writ"]);
 
         // 显式空串 → **一个工具都没有**（与「不给」区分开）
-        let none = tools_from_spec(Some(""), builtin());
+        let reg = builtin()
+            .with_owner("read", "group")
+            .with_extension_note("ext", std::sync::Arc::new(|_| Some("always".into())));
+        let none = tools_from_spec(Some(""), reg);
+        assert_eq!(none.owners()["read"], "group");
+        assert!(
+            none.capabilities(std::path::Path::new("."), &crate::State::default())
+                .contains("always")
+        );
         assert!(none.names().is_empty(), "{:?}", none.names());
         let none = tools_from_spec(Some("   "), builtin());
         assert!(none.names().is_empty(), "空白也算空");

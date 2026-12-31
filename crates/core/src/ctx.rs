@@ -14,7 +14,7 @@ pub struct Ctx {
     pub storage: crate::Storage,
     pub state: Arc<State>,
     pub ui: crate::ui::Ui,
-    pub(crate) pending_ops: Arc<std::sync::Mutex<Vec<crate::Op>>>,
+    pub(crate) pending_ops: std::sync::Weak<std::sync::Mutex<Vec<crate::Op>>>,
     pub cancel: Option<crate::cancel::Cancel>,
     /// 调用者的标识。普通会话事件使用默认值。
     pub call: CallInfo,

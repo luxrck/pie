@@ -168,7 +168,11 @@ impl Ctx {
                 if self.session_dir().is_none() {
                     return Err("没有可用的会话".into());
                 }
-                self.pending_ops.lock_ok().push(op);
+                self.pending_ops
+                    .upgrade()
+                    .ok_or("没有可用的会话")?
+                    .lock_ok()
+                    .push(op);
                 Ok(Receipt::Queued)
             }
         }
@@ -210,6 +214,12 @@ mod tests {
     }
 
     #[test]
+    fn directory_alone_cannot_accept_operations() {
+        let ctx = Ctx::default().in_session(std::path::Path::new("detached"));
+        assert!(ctx.submit(Op::Clear).is_err());
+    }
+
+    #[test]
     fn ui_operations_are_immediate_and_scoped() {
         let ctx = Ctx::default().named("example");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -236,6 +246,6 @@ mod tests {
             rx.try_iter().collect::<Vec<_>>(),
             ["example:test", "example/log"]
         );
-        assert!(ctx.pending_ops.lock_ok().is_empty());
+        assert!(ctx.pending_ops.upgrade().is_none());
     }
 }

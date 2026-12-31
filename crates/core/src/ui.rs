@@ -12,7 +12,7 @@
 //! 唯一的例外是 `ask` —— 它天生要等，见 [`ask`]。
 
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::sync::LockExt;
@@ -261,7 +261,8 @@ impl Ui {
     }
     pub fn install(&self, f: impl Fn(Msg) + Send + Sync + 'static) {
         use crate::sync::WriteExt;
-        *self.sink.write_ok() = Some(std::sync::Arc::new(f));
+        let old = self.sink.write_ok().replace(Arc::new(f));
+        drop(old);
     }
     pub(crate) fn send(&self, msg: Msg) -> bool {
         use crate::sync::ReadExt;
@@ -287,44 +288,36 @@ impl Ui {
         }));
     }
 }
-type Sink = Box<dyn Fn(Msg) + Send>;
+static SINK: Mutex<Option<Arc<Receiver>>> = Mutex::new(None);
 
-fn slot() -> &'static Mutex<Option<Sink>> {
-    static SLOT: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+/// 安装进程级出口。替换和卸载时都在锁外释放旧回调。
+pub fn install(sink: impl Fn(Msg) + Send + Sync + 'static) -> Guard {
+    let sink: Arc<Receiver> = Arc::new(sink);
+    let guard = Guard(Arc::downgrade(&sink));
+    let old = SINK.lock_ok().replace(sink);
+    drop(old);
+    guard
 }
 
-fn slot_lock() -> MutexGuard<'static, Option<Sink>> {
-    slot().lock_ok()
-}
-
-/// 安装**唯一**的前端出口（TUI / CLI 各自装一个）；`Guard` drop 时卸载。
-///
-/// 结构化消息与叙事帧走同一条路：前端只需判 `Msg::Notice(_)` 并挑要画的那几档。
-pub fn install(sink: impl Fn(Msg) + Send + 'static) -> Guard {
-    *slot_lock() = Some(Box::new(sink));
-    Guard
-}
-
-/// 卸载出口的凭据（drop 即卸载）。
-pub struct Guard;
+pub struct Guard(Weak<Receiver>);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        *slot_lock() = None;
+        let old = SINK
+            .lock_ok()
+            .take_if(|current| Weak::ptr_eq(&self.0, &Arc::downgrade(current)));
+        drop(old);
     }
 }
 
-/// 发一条消息。返回 `false` = 没人接（一次性模式 / 界面已经退出）。
-///
-/// 没人接就丢掉：库不替调用方决定“在终端上画一行”（CLI 自己装 sink 画，SDK 什么都不画）。
+/// 没有前端接收时返回 false。
 pub fn send(msg: Msg) -> bool {
-    match slot_lock().as_ref() {
-        Some(sink) => {
-            sink(msg);
-            true
-        }
-        None => false,
+    let receiver = SINK.lock_ok().clone();
+    if let Some(f) = receiver {
+        f(msg);
+        true
+    } else {
+        false
     }
 }
 
@@ -476,6 +469,26 @@ mod tests {
     /// 出口是**进程级**的 → 几个用例并行会互相抢 sink，串行化（不串行会随机假红，见过）。
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         super::test_serial()
+    }
+
+    #[test]
+    fn replacing_sink_allows_reentry_and_old_guard_drop() {
+        let _serial = serial();
+        let a = install(drop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _b = install(move |msg| {
+            if let Msg::Notice(Notice::Progress { key, .. }) = msg {
+                if key == "outer" {
+                    progress("inner", None);
+                }
+                if key == "inner" {
+                    tx.send(()).unwrap();
+                }
+            }
+        });
+        drop(a);
+        progress("outer", None);
+        rx.try_recv().unwrap();
     }
 
     fn ask_req(prompt: &str) -> Ask {

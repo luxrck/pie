@@ -73,8 +73,6 @@ pub struct Pie {
     pub inbox: crate::inbox::Inbox,
     /// 与当前 Turn 共享同一队列，宿主在回合外也能提交新输入。
     pub follow_up: FollowUp,
-    /// `GET /models` 的完整条目（窗口 / 输出上限 / 思考档位；**不持久化**）。
-    model_infos: Option<ModelCatalog>,
     /// 当前模型的能力信息是否已解析（一次会话一次；`/model` 换模型时清掉重来）。
     model_info_resolved: bool,
     pub bus: EventBus,
@@ -98,7 +96,7 @@ impl Pie {
     /// 宿主可以在请求发出时传入共享列表，等待期间仍能开始对话。
     /// 传入 None 清除失败的预取，让后续请求按需重试。
     pub fn catalog(&mut self, catalog: Option<ModelCatalog>) {
-        self.model_infos = catalog;
+        self.llm.catalog = catalog;
         self.apply_model();
     }
 
@@ -107,7 +105,7 @@ impl Pie {
         if self.model_info_resolved {
             return;
         }
-        if self.model_infos.is_none() {
+        if self.llm.catalog.is_none() {
             if self.config.context_window.is_some() {
                 self.model_info_resolved = true;
                 return;
@@ -117,7 +115,7 @@ impl Pie {
                 result = self.llm.models() => result,
             };
             match result {
-                Ok(infos) => self.model_infos = Some(Arc::new(infos.into())),
+                Ok(infos) => self.llm.catalog = Some(Arc::new(infos.into())),
                 Err(e) => {
                     crate::notice::warn(format!(
                         "拉模型能力失败（窗口 / max_tokens 上限用配置里的）：{e}"
@@ -132,7 +130,9 @@ impl Pie {
 
     /// 同时更新会话预算和客户端的输出上限。
     fn apply_model(&mut self) {
-        let Some(infos) = self.model_infos.as_ref().and_then(|list| list.get()) else {
+        self.config.resolved_context_window = None;
+        self.config.resolved_max_output = None;
+        let Some(infos) = self.llm.catalog.as_ref().and_then(|list| list.get()) else {
             self.model_info_resolved = false;
             return;
         };
@@ -149,9 +149,6 @@ impl Pie {
         };
         self.config.resolved_context_window = info.context_window;
         self.config.resolved_max_output = info.max_output_tokens;
-        // 上限交给客户端去**夹**（配置值本身不动：那是用户写的东西，只在告警里说清楚）
-        self.llm
-            .max_output_limit(info.max_output_tokens.map(|n| n as u64));
         if let (Some(reserved), Some(limit)) = (self.config.reserved_tokens, info.max_output_tokens)
             && reserved > limit
         {
@@ -169,7 +166,8 @@ impl Pie {
     /// `thinking: {type: disabled}`），不属于服务端的 effort 档位。
     pub fn reasoning_efforts(&self) -> Vec<String> {
         let supported = self
-            .model_infos
+            .llm
+            .catalog
             .as_ref()
             .and_then(|list| list.get())
             .and_then(|infos| infos.iter().find(|m| m.id == self.llm.model))
@@ -201,10 +199,6 @@ impl Pie {
     pub fn model(&mut self, name: &str) {
         let previous = std::mem::replace(&mut self.config.model, name.to_string());
         self.llm.model(name);
-        // 换模型 → 窗口 / 输出上限 / 思考档位都可能不同，能力信息重新解析
-        self.config.resolved_context_window = None;
-        self.config.resolved_max_output = None;
-        self.llm.max_output_limit(None);
         self.apply_model();
         if previous != name {
             self.bus.set_ctx(self.ctx());
@@ -735,7 +729,7 @@ impl Pie {
         Ctx {
             session: self.session.view(self.config.effective_cwd()),
             ui: self.llm.ui().clone(),
-            pending_ops: self.pending_ops.clone(),
+            pending_ops: Arc::downgrade(&self.pending_ops),
             config: std::sync::Arc::new(self.config.clone()),
             storage: self.storage.clone(),
             state: self.state.clone(),
@@ -856,7 +850,6 @@ impl Pie {
                 inbox
             },
 
-            model_infos: None,
             model_info_resolved: false,
             bus,
             cancel,
