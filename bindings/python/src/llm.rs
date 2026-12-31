@@ -71,18 +71,16 @@ impl PyLlmClient {
         };
         let inner = &self.inner;
         // 按次覆盖的两个值拼成 [`RequestOptions`]（解析放在 `detach` 之前：PyErr 要 GIL）
-        let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort,
+        let request_options = pie::llm::RequestOptions {
+            reasoning_effort: reasoning_effort.map(str::to_owned),
             response_format: crate::parse_response_format(response_format)?,
             // 绑定侧的一次性调用**不走流式**（要增量就用 `Session.aturn` 的事件流）
             stream: Some(false),
+            ..Default::default()
         };
         let got = py
             .detach(|| {
-                crate::runtime().block_on(inner.complete(&msgs, &specs, request_options, |_| {}))
+                crate::runtime().block_on(inner.complete(&msgs, &specs, &request_options, |_| {}))
             })
             .map_err(|e| llm_error(py, e))?;
         // `LlmResult` 没有 Serialize → 手拼
@@ -199,17 +197,15 @@ pub(crate) fn llm(
         config,
         max_tokens,
     )?;
-    let request_options = pie::llm::RequestOptions::ChatCompletions {
-        model: None,
-        max_tokens: None,
-        temperature: None,
-        reasoning_effort: reasoning_effort.as_deref(),
+    let request_options = pie::llm::RequestOptions {
+        reasoning_effort,
         response_format: crate::parse_response_format(response_format.as_deref())?,
         stream: Some(false),
+        ..Default::default()
     };
     let got = py
         .detach(|| {
-            crate::runtime().block_on(client.complete(&messages, &[], request_options, |_| {}))
+            crate::runtime().block_on(client.complete(&messages, &[], &request_options, |_| {}))
         })
         .map_err(|e| llm_error(py, e))?;
     Ok(got.content.unwrap_or_default())
@@ -243,16 +239,14 @@ pub(crate) fn allm(
     // PyErr 不能穿过 async 块 → `response_format` 在持 GIL 这层先解析掉
     let response_format = crate::parse_response_format(response_format.as_deref())?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: reasoning_effort.as_deref(),
+        let request_options = pie::llm::RequestOptions {
+            reasoning_effort,
             response_format,
             stream: Some(false),
+            ..Default::default()
         };
         let result = client
-            .complete(&messages, &[], request_options, |_| {})
+            .complete(&messages, &[], &request_options, |_| {})
             .await;
         result
             .map(|got| got.content.unwrap_or_default())

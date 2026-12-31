@@ -316,13 +316,11 @@ fn arun(
         )
         .map_err(pie_error)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let request_options = pie::llm::RequestOptions::ChatCompletions {
-            model: None,
-            max_tokens: None,
-            temperature: None,
-            reasoning_effort: reasoning_effort.as_deref(),
+        let request_options = pie::llm::RequestOptions {
+            reasoning_effort,
             response_format,
             stream,
+            ..Default::default()
         };
         // 没有事件出口（`run` 本来就不订阅）→ 不注册监听者就行，总线自己会丢弃
         let result = session

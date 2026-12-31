@@ -230,13 +230,13 @@ impl FollowUp {
 }
 
 /// 一轮独立执行，只保留请求和工具需要的依赖。宿主处理会话操作时可以释放快照。
-pub(crate) struct Turn<'a> {
+pub(crate) struct Turn {
     pub bus: EventBus,
     pub cancel: Cancel,
     pub follow_up: FollowUp,
     pub max_steps: Option<usize>,
     pub parallel: bool,
-    pub options: RequestOptions<'a>,
+    pub options: RequestOptions,
     pub llm: LlmClient,
     pub registry: Arc<Registry>,
     pub ctx: Ctx,
@@ -266,7 +266,7 @@ pub struct TurnOutput {
     pub status: TurnStatus,
 }
 
-impl Turn<'_> {
+impl Turn {
     pub(crate) async fn submit(&self, input: &mut TurnInput) -> Result<(), LlmError> {
         let (text, id) = match input {
             TurnInput::Queued(item) => {
@@ -459,12 +459,7 @@ impl Turn<'_> {
                         Topic::UsageUpdated,
                         || json!({"usage":reply.usage.snapshot(),"context_tokens":self.tokens}),
                     );
-                    let RequestOptions::ChatCompletions {
-                        model,
-                        reasoning_effort,
-                        ..
-                    } = self.options;
-                    let effort = match reasoning_effort {
+                    let effort = match self.options.reasoning_effort.as_deref() {
                         Some(level) => config::normalize_reasoning_effort(level),
                         None => self.ctx.config.normalized_reasoning_effort(),
                     };
@@ -475,7 +470,13 @@ impl Turn<'_> {
                             .then(|| reply.tool_calls.clone()),
                         reasoning_content: reply.reasoning_content,
                         thought_ms: draft.thought_ms,
-                        model: Some(model.unwrap_or(&self.llm.model).to_owned()),
+                        model: Some(
+                            self.options
+                                .model
+                                .as_ref()
+                                .unwrap_or(&self.llm.model)
+                                .clone(),
+                        ),
                         effort: effort.map(str::to_owned),
                         usage: Some(reply.usage),
                         ..Default::default()
@@ -696,7 +697,7 @@ impl Ctx {
     }
 }
 
-impl Turn<'_> {
+impl Turn {
     /// 先按顺序征询策略，再按实际完成顺序发布事件、逐条提交结果。
     pub(crate) async fn tools(
         &self,
@@ -816,7 +817,7 @@ impl ToolOutput {
     }
 }
 
-impl Turn<'_> {
+impl Turn {
     pub(crate) fn should_compact(&self, config: &config::Config, tokens: Option<i64>) -> bool {
         self.retry && tokens.is_some_and(|n| n >= config.soft_limit() as i64)
     }
@@ -854,7 +855,7 @@ impl Turn<'_> {
         let tools = self.registry.specs();
         let call = self
             .llm
-            .complete(messages, &tools, self.options, |chunk| match chunk {
+            .complete(messages, &tools, &self.options, |chunk| match chunk {
                 ChunkEvent::ContentDelta(d) => {
                     draft.lock_ok().delta(bus, false, &d);
                 }

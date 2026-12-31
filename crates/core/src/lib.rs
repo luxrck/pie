@@ -89,10 +89,9 @@ pub use context::Context;
 pub use judge::{
     Criterion, CriterionKind, CriterionResult, Evidence, JudgeOptions, Judgement, Rubric,
 };
-pub use llm::ResponseFormat;
+pub use llm::{RequestOptions, ResponseFormat};
 pub use sdk::{
-    Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, LlmOptions, Name, Prompt,
-    Round,
+    Brief, Chat, ChatOutcome, Completion, Error, Inherit, IntoTools, Name, Prompt, Round,
 };
 
 #[cfg(test)]

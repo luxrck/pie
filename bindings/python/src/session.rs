@@ -542,14 +542,12 @@ impl PySession {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut session = guard;
             // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
-            let request_options = pie::llm::RequestOptions::ChatCompletions {
-                model: None,
-                max_tokens: None,
-                temperature: None,
-                reasoning_effort: reasoning_effort.as_deref(),
+            let request_options = pie::llm::RequestOptions {
+                reasoning_effort,
                 response_format,
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
                 stream,
+                ..Default::default()
             };
             let result = session
                 .turn(input, max_steps, parallel_tools, request_options)
@@ -673,14 +671,12 @@ impl PySession {
         let handle = crate::runtime().spawn(async move {
             let mut session = guard;
             // 按次覆盖的两个值在这里拼成 [`RequestOptions`]（`response_format` 已是解析好的枚举）
-            let request_options = pie::llm::RequestOptions::ChatCompletions {
-                model: None,
-                max_tokens: None,
-                temperature: None,
-                reasoning_effort: reasoning_effort.as_deref(),
+            let request_options = pie::llm::RequestOptions {
+                reasoning_effort,
                 response_format,
                 // 流式是**请求的属性**（`aturn` 不再单收一个 `stream`）
                 stream,
+                ..Default::default()
             };
             let result = session
                 .turn(input, max_steps, parallel_tools, request_options)

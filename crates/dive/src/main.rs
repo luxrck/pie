@@ -604,7 +604,10 @@ async fn run(args: Args) -> Result<(), String> {
             task.as_str(),
             Some(args.max_steps as usize),
             Some(false),
-            RequestOptions::default().with_stream(Some(interactive)),
+            RequestOptions {
+                stream: Some(interactive),
+                ..Default::default()
+            },
         )
         .await;
     let end = state.lock().unwrap();

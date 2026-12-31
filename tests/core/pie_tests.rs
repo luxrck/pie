@@ -12,7 +12,7 @@ use crate::{
 use serde_json::Value;
 use std::path::PathBuf;
 
-fn test_turn(pie: &Pie, max_steps: Option<usize>, parallel: bool) -> Turn<'static> {
+fn test_turn(pie: &Pie, max_steps: Option<usize>, parallel: bool) -> Turn {
     let registry = Arc::new(pie.registry.clone());
     Turn {
         bus: pie.bus.clone(),
@@ -2609,7 +2609,10 @@ async fn manual_compact_replaces_the_watermark() {
         "继续",
         None,
         None,
-        RequestOptions::default().with_stream(Some(false)),
+        RequestOptions {
+            stream: Some(false),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -3169,7 +3172,10 @@ fn failed_model_call_leaves_an_error_assistant_message() {
                 "看一下这个 bug",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .expect_err("请求必定失败");
@@ -3212,7 +3218,10 @@ fn retry_reuses_the_same_user_message_and_drops_the_error_turn() {
             LlmClient::new(&config).expect("client"),
             registry(),
         );
-        let options = || RequestOptions::default().with_stream(Some(false));
+        let options = || RequestOptions {
+            stream: Some(false),
+            ..Default::default()
+        };
         s.turn("看一下这个 bug", None, None, options())
             .await
             .expect_err("请求必定失败");
@@ -3358,7 +3367,10 @@ fn turn_brackets_every_turn_with_start_and_done() {
                 "看一下这个 bug",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .expect_err("请求必定失败");
@@ -3408,7 +3420,10 @@ fn message_events_mirror_the_written_history() {
                 "看一下这个 bug",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .expect_err("请求必定失败");
@@ -4223,7 +4238,10 @@ mod audit_replay {
                     vec![user],
                     None,
                     None,
-                    RequestOptions::default().with_stream(Some(false)),
+                    RequestOptions {
+                        stream: Some(false),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
@@ -4261,7 +4279,10 @@ mod audit_replay {
             .complete(
                 &messages,
                 &[],
-                RequestOptions::default().with_stream(Some(false)),
+                &RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -4272,7 +4293,7 @@ mod audit_replay {
         assert_eq!(json!(messages), before);
         let over = Message::user(vec![ContentPart::Attachment(recent); 21]);
         let e = client
-            .complete(&[over], &[], RequestOptions::default(), |_| {})
+            .complete(&[over], &[], &RequestOptions::default(), |_| {})
             .await
             .unwrap_err();
         assert!(e.to_string().contains("20"));
@@ -4305,7 +4326,10 @@ mod audit_replay {
             .complete(
                 [&msg],
                 &[],
-                RequestOptions::default().with_stream(Some(false)),
+                &RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -4333,7 +4357,10 @@ mod audit_replay {
             .complete(
                 [&doc],
                 &[],
-                RequestOptions::default().with_stream(Some(false)),
+                &RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -4349,14 +4376,17 @@ mod audit_replay {
         c.0.files.api = false;
         let client = LlmClient::new(&c.0).unwrap();
         let doc = Message::user(vec![ContentPart::Attachment(fixture(&c, "x.pdf", b"%PDF"))]);
-        let opts = RequestOptions::default().with_stream(Some(false));
-        assert!(client.complete([&doc], &[], opts, |_| {}).await.is_err());
+        let opts = RequestOptions {
+            stream: Some(false),
+            ..Default::default()
+        };
+        assert!(client.complete([&doc], &[], &opts, |_| {}).await.is_err());
         let current = Message::user(vec![
             ContentPart::Attachment(fixture(&c, "a.txt", b"abc")),
             ContentPart::Attachment(fixture(&c, "b.png", b"hi")),
         ]);
         client
-            .complete([&doc, &current], &[], opts, |_| {})
+            .complete([&doc, &current], &[], &opts, |_| {})
             .await
             .unwrap();
         let req = requests.try_recv().unwrap();
@@ -4409,7 +4439,10 @@ mod audit_replay {
             .complete(
                 [&msg],
                 &[],
-                RequestOptions::default().with_stream(Some(true)),
+                &RequestOptions {
+                    stream: Some(true),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -4436,17 +4469,20 @@ mod audit_replay {
         let file = fixture(&c, "missing.txt", b"hi");
         fs::remove_file(&file.path).unwrap();
         let missing = Message::user(vec![ContentPart::Attachment(file)]);
-        let opts = RequestOptions::default().with_stream(Some(false));
+        let opts = RequestOptions {
+            stream: Some(false),
+            ..Default::default()
+        };
         assert!(
             client
-                .complete([&missing], &[], opts, |_| {})
+                .complete([&missing], &[], &opts, |_| {})
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("missing.txt")
         );
         client
-            .complete([&old, &missing, &Message::user("next")], &[], opts, |_| {})
+            .complete([&old, &missing, &Message::user("next")], &[], &opts, |_| {})
             .await
             .unwrap();
         let req = requests.try_recv().unwrap();
@@ -4481,7 +4517,10 @@ mod audit_replay {
                 "next",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -4516,7 +4555,10 @@ mod audit_replay {
             .complete(
                 [&old, &Message::user("next")],
                 &[],
-                RequestOptions::default().with_stream(Some(false)),
+                &RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -4904,7 +4946,10 @@ mod audit_replay {
                 "start",
                 Some(2),
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -4960,9 +5005,11 @@ mod audit_replay {
                 TurnInput::Retry,
                 Some(2),
                 None,
-                RequestOptions::default()
-                    .model("override")
-                    .with_stream(Some(false)),
+                RequestOptions {
+                    model: Some("override".into()),
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -5262,7 +5309,10 @@ mod audit_replay {
                 "task",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -5324,7 +5374,10 @@ mod audit_replay {
             "task",
             None,
             None,
-            RequestOptions::default().with_stream(Some(false)),
+            RequestOptions {
+                stream: Some(false),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -5505,7 +5558,10 @@ mod audit_replay {
             "two",
             None,
             None,
-            RequestOptions::default().with_stream(Some(false)),
+            RequestOptions {
+                stream: Some(false),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -5554,7 +5610,10 @@ mod audit_replay {
                 "two",
                 None,
                 None,
-                RequestOptions::default().with_stream(Some(false)),
+                RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap_err();

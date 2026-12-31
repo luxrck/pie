@@ -2177,7 +2177,10 @@ impl App {
             let mut guard = session.lock().await;
             // `parallel_tools: None` = 跟随 `config.parallel_tools`（TUI 没有覆盖它的入口）；
             // `request_options`：思考深度跟客户端、`response_format` = text，**流式开关在这里**
-            let options = pie_core::llm::RequestOptions::default().with_stream(stream);
+            let options = pie_core::llm::RequestOptions {
+                stream,
+                ..Default::default()
+            };
             let input = match (input, queued) {
                 (_, Some(item)) => pie_core::TurnInput::Queued(item),
                 (Some(text), _) => text.into(),

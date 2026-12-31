@@ -2,7 +2,7 @@
 
 > 2026-11-29 合并：原 `docs/sdk-design.md`（2026-11-24 的 API 面设计，已删）+ 另一台设备上的项目记忆
 > `mem.md`（2026-11-19 ~ 11-24 的架构决策与踩坑，已删）。
-> **同日删掉 `Llm` 句柄与 tape/cache**（见 §5）：无状态调用现在是 `Pie::llm(prompt, LlmOptions)`。
+> **同日删掉 `Llm` 句柄与 tape/cache**（见 §5）：无状态调用现在是 `Pie::llm(prompt, RequestOptions)`。
 > **2026-12-11 删掉 `Batch` / `Sample` / `Stats` / `spawn` / 去重器**（见 §5）：扇出归调用方（tokio / asyncio）。
 > **红线与当前状态**见 `MEMORY.md`；历史见 `docs/CHANGELOG.md`；Python 侧见
 > `docs/python-bindings.md`；用法示例见 `README.md` / `examples/`。
@@ -171,18 +171,19 @@ Python 侧的等价写法见 `bindings/python/examples/fanout.py`（~20 行）�
 ### 4. 一次调用（无会话）：`Pie::llm` / `json` / `choose` / `judge`
 
 ```rust
-pub async fn llm(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<Completion>;
-pub async fn json<T: DeserializeOwned>(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<T>;
-pub async fn choose(&self, prompt: impl Into<Prompt>, options: LlmOptions, choices: &[&str]) -> Result<usize>;
+pub async fn llm(&self, prompt: impl Into<Prompt>, options: RequestOptions) -> Result<Completion>;
+pub async fn json<T: DeserializeOwned>(&self, prompt: impl Into<Prompt>, options: RequestOptions) -> Result<T>;
+pub async fn choose(&self, prompt: impl Into<Prompt>, options: RequestOptions, choices: &[&str]) -> Result<usize>;
 pub async fn judge(&self, rubric: &Rubric, evidence: &Evidence, opts: JudgeOptions) -> Judgement;
 
 #[derive(Clone, Default)]
-pub struct LlmOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。**不给链式 setter**
+pub struct RequestOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。**不给链式 setter**
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<i64>,
     pub reasoning_effort: Option<String>,
     pub response_format: ResponseFormat,   // 默认 Text
+    pub stream: Option<bool>, // turn 默认流式，llm / json / choose 默认关闭
 }
 ```
 
@@ -193,7 +194,7 @@ pub struct LlmOptions {     // 按次参数；`None` = 跟随 `Pie` 的默认。
   （无会话调用没人替它跑工具——agent loop（`Chat`）才会接）。
 - 要 **`tool_calls` 但不执行**：用底层 `pie::llm::LlmClient::complete(msgs, tools, opts, |_| {})`
   （绑定里是 `pie.LlmClient`）—— SDK 层不重复提供半截 agent。
-- 默认值优先级：`LlmOptions` > `Pie`（`model` / `temperature` / `max_tokens` / `reasoning_effort`）> 客户端/配置。
+- 默认值优先级：`RequestOptions` > `Pie`（`model` / `temperature` / `max_tokens` / `reasoning_effort`）> 客户端/配置。
 
 ### 5. 策略与值类型
 
@@ -333,7 +334,7 @@ let msg = Message::user(vec![
 | `Spawn` / `Ctx` | 与 `Pie` 是同一件事的第二种写法；`Ctx` 只是 `Pie` 的包装 |
 | `Batch::inherit(Inherit)` | 批上当时只留无参 `.inherit()` + `.brief(text)`（整个 `Batch` 后来也删了） |
 | `ChatRequest` | 与“句柄旋钮”有 4 个字段重复；payload 归参数、旋钮归值类型 |
-| `Llm` 句柄（与 `LlmOptions`） | 2026-11-29 用户拍板：“无状态调用就是一个方法”。现在就是 `Pie::llm(prompt, LlmOptions)`；`Llm::text/chat/complete` 收成 `llm` 的返回值、`json`/`choose`/`judge` 成 `Pie` 的方法；`yes` 直接删（零消费者） |
+| `Llm` 句柄（与 `RequestOptions`） | 2026-11-29 用户拍板：“无状态调用就是一个方法”。现在就是 `Pie::llm(prompt, RequestOptions)`；`Llm::text/chat/complete` 收成 `llm` 的返回值、`json`/`choose`/`judge` 成 `Pie` 的方法；`yes` 直接删（零消费者） |
 | `tape` / `recording` / `Cache` / `Hits` | 同一个拍板：回放/缓存两套设施与请求路径上的中间层（`ChatIntercept` / `ModelCall`）一并删 —— 指纹（`tape_key`）随之消失。代价：测试不再能“录一次回放”，改用按顺序回话的假端点（`seq_endpoint`，只在 `crates/core/src/pie.rs` 的测试里） |
 | `Chat::{until, json}` / `Verdict` / `IntoUntil` | `then` 自己就能判停（`None` = 本段结束），不需要第二套判据词表；“每回合要 JSON”的需求极窄，删掉后要用就传 `RequestOptions`（低层） |
 | `BadLine` | 与 `ErrorPolicy` 是同一条轴（“遇到坏的怎么办”），合并 |

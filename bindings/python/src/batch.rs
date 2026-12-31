@@ -645,7 +645,7 @@ impl PyPie {
 /// await llm.yes("这条与编程有关吗？", "…")  # → bool
 /// await llm.choose("属于哪类？", ["代码", "散文"])  # → int（下标）
 /// ```
-/// 一次调用的按次参数（= 核心库的 `pie::LlmOptions`，**值类型**）。
+/// 一次调用的按次参数（= 核心库的 `pie::RequestOptions`，**值类型**）。
 ///
 /// 形状与 Rust 一致：**构造时一次给全**（Rust 是结构体字面量，Python 是关键字实参），
 /// 之后只读 —— 不做链式 setter（那等于再造一个 builder）。
@@ -739,14 +739,15 @@ impl PyLlmOptions {
 
 #[cfg(feature = "asyncio")]
 impl PyLlmOptions {
-    /// Python 的 `pie.LlmOptions` → 核心库的 `pie::LlmOptions`（按次参数）。
-    fn to_options(&self) -> pie::LlmOptions {
-        pie::LlmOptions {
+    /// Python 的 `pie.LlmOptions` → 核心库的 `pie::RequestOptions`（按次参数）。
+    fn to_options(&self) -> pie::RequestOptions {
+        pie::RequestOptions {
             model: self.model.clone(),
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             response_format: self.response_format.unwrap_or_default(),
+            stream: Some(false),
         }
     }
 }

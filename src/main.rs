@@ -783,7 +783,10 @@ async fn run(cli: Cli) -> i32 {
                         input.as_str(),
                         max_steps,
                         None,
-                        RequestOptions::default().with_stream(stream),
+                        RequestOptions {
+                            stream,
+                            ..Default::default()
+                        },
                     )
                     .await
                 {
@@ -860,7 +863,10 @@ async fn run(cli: Cli) -> i32 {
             task.as_str(),
             max_steps,
             None,
-            RequestOptions::default().with_stream(stream),
+            RequestOptions {
+                stream,
+                ..Default::default()
+            },
         )
         .await
     {

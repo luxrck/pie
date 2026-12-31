@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use crate::llm::Message;
 use crate::{Error, sdk::Result};
-use crate::{LlmOptions, Pie, Prompt};
+use crate::{Pie, Prompt, RequestOptions};
 
 // ---------------------------------------------------------------- 评分项
 
@@ -549,7 +549,7 @@ impl Pie {
         if let Err(e) = rubric.validate() {
             return Judgement::failed(format!("评分表不合法：{e}"), opts.threshold);
         }
-        let options = LlmOptions {
+        let options = RequestOptions {
             model: opts.model.clone(),
             temperature: Some(opts.temperature),
             ..Default::default()
@@ -582,7 +582,7 @@ impl Pie {
     }
 }
 
-async fn ask_once(pie: &Pie, messages: &[Message], options: &LlmOptions) -> Result<Reply> {
+async fn ask_once(pie: &Pie, messages: &[Message], options: &RequestOptions) -> Result<Reply> {
     // `Pie::json::<T>` 自己就带“解析失败 → 把错因带回去重问一次”，这里不用再手搓一遍
     pie.json::<Reply>(Prompt::Messages(messages.to_vec()), options.clone())
         .await

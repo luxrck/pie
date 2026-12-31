@@ -108,7 +108,10 @@ impl Live {
         let view = self.view.clone();
         tokio::task::spawn_blocking(move || {
             loop {
-                let options = RequestOptions::default().with_stream(Some(stream));
+                let options = RequestOptions {
+                    stream: Some(stream),
+                    ..Default::default()
+                };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     tokio::runtime::Handle::current().block_on(s.turn(input, steps, None, options))
                 }));

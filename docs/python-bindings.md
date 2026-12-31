@@ -464,10 +464,8 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
   `?` 一个 `PyErr` 进不去（`turn` / `aturn` / `turn_future` 各一处）。
 - 回归：核心 `request_body_per_call_overrides`（覆盖 / 关闭思考 / 默认不发 / 字符串解析）、
   绑定两条（同步 `complete` + `turn`、异步 `aturn` 的 kwargs 透传）+ 非法值报错。
-- 内部结构（同日跟进）：两个覆盖值在核心拼成 `llm::RequestOptions` —— **按协议分的 enum**（现在
-  只有 `ChatCompletions { reasoning_effort, response_format }` 一个变体），为将来的 Responses API 留位；
-  **Python 侧签名不变**。（`reasoning_effort` 本身仍是 `Option<&str>`：它是开放集合 + 透传，
-  不该被封闭枚举收窄。）
+- 核心的 `llm::RequestOptions` 统一控制模型、温度、输出上限、思考强度、回复格式和流式开关。
+  Python 的 `pie.LlmOptions` 用于无状态调用，绑定将流式开关设为关闭。
 
 ### M5：asyncio 入口（2026-09-23）
 
@@ -561,7 +559,7 @@ answer = await task
 
 **形状对齐（改了）**
 
-- **`pie.LlmOptions`** 现在是**值类型**，与 Rust 同形：构造时一次给全（Rust 是结构体字面量，
+- **`pie.LlmOptions`** 是无状态调用的参数：构造时一次给全（Rust 是结构体字面量，
   这里是关键字实参），之后只读 —— 不再有链式 setter（那等于再造一个 builder）。
   ```python
   opts = pie.LlmOptions(temperature=0.2, max_tokens=64, response_format="json_object")

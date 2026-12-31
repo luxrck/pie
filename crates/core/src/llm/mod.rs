@@ -385,120 +385,17 @@ impl ResponseFormat {
     }
 }
 
-/// 一次请求的**按次覆盖**（`complete` / `stream` / `Pie::turn` 各收一个）。
-///
-/// 做成 enum 而不是 struct：请求形状是**按协议**分的 —— 现在只有 chat completions 一种；
-/// 将来支持 Responses API（`/v1/responses`，请求体与响应解析都不一样）就是**加一个变体**，
-/// 调用点那串参数不用再动。
-///
-/// ⚠ 没 derive `Eq`：`temperature` 是 `f32`（`PartialEq` 就够，`assert_eq!` 也能用）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RequestOptions<'a> {
-    /// `POST /chat/completions`。
-    ChatCompletions {
-        /// 按次覆盖思考深度：`None` = 用客户端自身的（= 配置值）；空串 / `none` = 关闭思考。
-        reasoning_effort: Option<&'a str>,
-        /// `Text`（默认）= **不发**这个字段。
-        response_format: ResponseFormat,
-        /// 是否流式。`None` = 客户端默认（**流式**——所有后端都实现了）。
-        /// 只有 [`LlmClient::complete`] 看它：流式则把增量交给它那个 `on_chunk`。
-        stream: Option<bool>,
-        /// 按次覆盖模型 id（`None` = 客户端自身的，即配置里的）。给了就不发客户端的那个。
-        model: Option<&'a str>,
-        /// 按次覆盖 `max_tokens`（`None` = 客户端自身的）。
-        max_tokens: Option<i64>,
-        /// 按次覆盖采样温度（`None` = **不发**这个字段，后端用它的默认）。
-        temperature: Option<f32>,
-    },
-}
-
-impl RequestOptions<'_> {
-    /// 是否流式（`None` = 默认流式）。调用点用它决定「有没有增量事件」那套分支。
-    ///
-    /// `Pie::turn` 优先使用显式设置的值，其次采用 `Pie::stream` 的默认值。
-    pub fn stream(&self) -> bool {
-        match self {
-            RequestOptions::ChatCompletions { stream, .. } => stream.unwrap_or(true),
-        }
-    }
-
-    /// 只覆盖 `stream`（其余走默认）—— 给「只关心流式开关」的调用点省一段字面量。
-    pub fn with_stream(self, stream: Option<bool>) -> Self {
-        match self {
-            RequestOptions::ChatCompletions {
-                reasoning_effort,
-                response_format,
-                model,
-                max_tokens,
-                temperature,
-                ..
-            } => RequestOptions::ChatCompletions {
-                reasoning_effort,
-                response_format,
-                stream,
-                model,
-                max_tokens,
-                temperature,
-            },
-        }
-    }
-}
-
-impl<'a> RequestOptions<'a> {
-    /// 按次改**模型**：`RequestOptions::default().model("deepseek-chat")`。
-    ///
-    /// setter 都写成「改完返回自身」，调用点就不用把六个字段列一遍。
-    pub fn model(mut self, id: &'a str) -> Self {
-        let RequestOptions::ChatCompletions { model, .. } = &mut self;
-        *model = Some(id);
-        self
-    }
-
-    /// 按次改 `max_tokens`。
-    pub fn max_tokens(mut self, n: i64) -> Self {
-        let RequestOptions::ChatCompletions { max_tokens, .. } = &mut self;
-        *max_tokens = Some(n);
-        self
-    }
-
-    /// 按次改采样温度（`None` = 不发这个字段）。
-    pub fn temperature(mut self, t: f32) -> Self {
-        let RequestOptions::ChatCompletions { temperature, .. } = &mut self;
-        *temperature = Some(t);
-        self
-    }
-
-    /// 按次改思考深度。
-    pub fn effort(mut self, level: &'a str) -> Self {
-        let RequestOptions::ChatCompletions {
-            reasoning_effort, ..
-        } = &mut self;
-        *reasoning_effort = Some(level);
-        self
-    }
-
-    /// 要求合法 JSON（`response_format = json_object`）。
-    pub fn json(mut self) -> Self {
-        let RequestOptions::ChatCompletions {
-            response_format, ..
-        } = &mut self;
-        *response_format = ResponseFormat::JsonObject;
-        self
-    }
-}
-
-impl Default for RequestOptions<'_> {
-    /// 默认 = chat completions + 所有覆盖项都走默认（`None` / `Text` / 流式）。
-    fn default() -> Self {
-        RequestOptions::ChatCompletions {
-            reasoning_effort: None,
-            response_format: ResponseFormat::Text,
-            stream: None,
-            model: None,
-            max_tokens: None,
-            temperature: None,
-        }
-    }
+/// 单次调用覆盖项。未指定的字段沿用调用方默认值。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestOptions {
+    pub model: Option<String>,
+    pub max_tokens: Option<i64>,
+    pub temperature: Option<f32>,
+    /// 空字符串或 none 关闭思考。
+    pub reasoning_effort: Option<String>,
+    pub response_format: ResponseFormat,
+    /// 默认流式，SDK 的无状态调用默认关闭。
+    pub stream: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -556,21 +453,9 @@ impl LlmClient {
         &self,
         messages: impl IntoIterator<Item = &'m Message>,
         tools: &[Value],
-        stream: bool,
-        with_usage: bool,
-        request_options: RequestOptions<'_>,
+        options: &RequestOptions,
     ) -> Value {
-        let RequestOptions::ChatCompletions {
-            reasoning_effort,
-            response_format,
-            // `stream` 只决定「走不走 SSE」，请求体形状与它无关（`with_usage` 才是体上的那个开关）
-            stream: _,
-            // 按次覆盖的模型 / 长度 / 温度（`None` = 用客户端自身的 / 不发）
-            model,
-            max_tokens,
-            temperature,
-        } = request_options;
-        let model = model.unwrap_or(&self.model);
+        let model = options.model.as_deref().unwrap_or(&self.model);
         let mut body = json!({
             "model": model,
             // 只发协议字段：压缩元数据（`compaction`）不能进请求体
@@ -581,7 +466,7 @@ impl LlmClient {
             map.insert("tools".into(), Value::Array(tools.to_vec()));
         }
         // 思考深度：按次覆盖 > 客户端自身（两者过同一套归一：空 / `none` = 关闭思考）
-        let effort = match reasoning_effort {
+        let effort = match options.reasoning_effort.as_deref() {
             Some(level) => crate::config::normalize_reasoning_effort(level),
             None => self.reasoning_effort.as_deref(),
         };
@@ -593,10 +478,10 @@ impl LlmClient {
                 map.insert("thinking".into(), json!({"type": "disabled"}));
             }
         }
-        if let Some(kind) = response_format.api_value() {
+        if let Some(kind) = options.response_format.api_value() {
             map.insert("response_format".into(), json!({"type": kind}));
         }
-        if let Some(mt) = max_tokens.or(self.max_tokens) {
+        if let Some(mt) = options.max_tokens.or(self.max_tokens) {
             // 服务端只认 `[1, max_output_tokens]`（实测 400000 → 400）：超了就夹住，别让
             // 一个写错的配置把每个请求都打成 400（调用方解析到上限时会告警一次）。
             let limit = self
@@ -610,42 +495,34 @@ impl LlmClient {
             map.insert("max_tokens".into(), json!(mt));
         }
         // 温度：只在按次给了才发（配置里没有这一项，不猜）
-        if let Some(t) = temperature {
+        if let Some(t) = options.temperature {
             map.insert("temperature".into(), json!(t));
         }
-        if stream {
+        if options.stream.unwrap_or(true) {
             map.insert("stream".into(), json!(true));
-            if with_usage {
-                map.insert("stream_options".into(), json!({"include_usage": true}));
-            }
+            map.insert("stream_options".into(), json!({"include_usage": true}));
         }
         body
     }
 
     /// **唯一的公开入口**：一次模型调用。
     ///
-    /// 流式与否由 `request_options.stream()` 决定（`None` = 客户端默认，**流式**）：流式把增量
+    /// 流式与否由 `options.stream` 决定（`None` = 客户端默认，**流式**）：流式把增量
     /// 交给 `on_chunk`，非流式则完全不调它（传 `|_| {}` 即可）。调用方不必再自己分流。
     pub async fn complete<'m, F>(
         &self,
         messages: impl IntoIterator<Item = &'m Message>,
         tools: &[Value],
-        request_options: RequestOptions<'_>,
+        options: &RequestOptions,
         on_chunk: F,
     ) -> Result<LlmResult, LlmError>
     where
         F: FnMut(ChunkEvent) + Send,
     {
         use crate::event::Topic;
-        let stream = request_options.stream();
         let messages: Vec<_> = messages.into_iter().collect();
-        let mut body = self.request_body(
-            messages.iter().copied(),
-            tools,
-            stream,
-            stream,
-            request_options,
-        );
+        let mut body = self.request_body(messages.iter().copied(), tools, options);
+        let stream = options.stream.unwrap_or(true);
         let sent = self.files.prepare(&mut body, &messages).await?;
         let mut on_chunk = on_chunk;
         let result = if stream {
@@ -684,9 +561,11 @@ impl LlmClient {
         let mut body = self.request_body(
             messages.iter().copied(),
             tools,
-            false,
-            false,
-            RequestOptions::default().max_tokens(1),
+            &RequestOptions {
+                stream: Some(false),
+                max_tokens: Some(1),
+                ..Default::default()
+            },
         );
         self.files.prepare(&mut body, messages).await?;
         #[derive(Deserialize)]
@@ -1296,7 +1175,7 @@ pub(crate) mod tests {
             "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\ncontext_length_exceeded",
         );
         let err = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .unwrap_err();
         assert!(err.is_context_overflow(), "{err}");
@@ -1312,7 +1191,7 @@ pub(crate) mod tests {
             ),
         ]);
         let out = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .unwrap();
         assert_eq!(out.content.as_deref(), Some("ok"));
@@ -1334,7 +1213,10 @@ pub(crate) mod tests {
                 .complete(
                     &[],
                     &[],
-                    RequestOptions::default().with_stream(Some(stream)),
+                    &RequestOptions {
+                        stream: Some(stream),
+                        ..Default::default()
+                    },
                     |_| {},
                 )
                 .await
@@ -1356,7 +1238,7 @@ pub(crate) mod tests {
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"}}]}\n\n",
         ));
         let err = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect_err("没有 [DONE] / finish_reason 的流不能当成功");
         assert!(matches!(err, LlmError::Incomplete { .. }), "{err}");
@@ -1373,7 +1255,7 @@ pub(crate) mod tests {
             "data: [DONE]\n\n",
         ));
         let out = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect("带 [DONE] 的流该成功");
         assert_eq!(out.content.as_deref(), Some("你好"));
@@ -1388,7 +1270,7 @@ pub(crate) mod tests {
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         ));
         let out = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect("见了 finish_reason 就算说完");
         assert_eq!(out.content.as_deref(), Some("好了"));
@@ -1407,7 +1289,7 @@ pub(crate) mod tests {
             "data: [DONE]\n\n",
         ));
         let err = sse_client(&url)
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect_err("空回复不能当成功");
         let text = err.to_string();
@@ -1433,7 +1315,10 @@ pub(crate) mod tests {
             .complete(
                 &[],
                 &[],
-                RequestOptions::default().with_stream(Some(false)),
+                &RequestOptions {
+                    stream: Some(false),
+                    ..Default::default()
+                },
                 |_| {},
             )
             .await
@@ -1472,7 +1357,7 @@ pub(crate) mod tests {
         };
         let out = LlmClient::new(&config)
             .expect("client")
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect("空回复该被重试掉");
         assert_eq!(out.content.as_deref(), Some("好了"));
@@ -1503,7 +1388,7 @@ pub(crate) mod tests {
         };
         let out = LlmClient::new(&config)
             .expect("client")
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect("空回复该被重试掉");
         assert_eq!(out.content.as_deref(), Some("好了"));
@@ -1535,7 +1420,7 @@ pub(crate) mod tests {
         let mut emitted = String::new();
         let out = LlmClient::new(&config)
             .expect("client")
-            .complete(&[], &[], RequestOptions::default(), |ev| {
+            .complete(&[], &[], &RequestOptions::default(), |ev| {
                 if let ChunkEvent::ContentDelta(text) = ev {
                     emitted.push_str(&text);
                 }
@@ -1571,7 +1456,7 @@ pub(crate) mod tests {
         };
         let err = LlmClient::new(&config)
             .expect("client")
-            .complete(&[], &[], RequestOptions::default(), |_| {})
+            .complete(&[], &[], &RequestOptions::default(), |_| {})
             .await
             .expect_err("吐过正文就不能重发");
         assert!(matches!(err, LlmError::Incomplete { .. }), "{err}");
@@ -1837,13 +1722,20 @@ pub(crate) mod tests {
             ]
             .into(),
         ));
-        let b = client.request_body(&[], &[], false, false, RequestOptions::default());
+        let b = client.request_body(&[], &[], &RequestOptions::default());
         assert_eq!(b["max_tokens"], 200, "{b}");
         // 没设上限就照发（老端点 / 还没解析到）
-        let b = client.request_body(&[], &[], false, false, RequestOptions::default().model("b"));
+        let b = client.request_body(
+            &[],
+            &[],
+            &RequestOptions {
+                model: Some("b".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(b["max_tokens"], 400);
         client.model("unknown");
-        let b = client.request_body(&[], &[], false, false, RequestOptions::default());
+        let b = client.request_body(&[], &[], &RequestOptions::default());
         assert_eq!(b["max_tokens"], 500, "{b}");
     }
 
@@ -2060,9 +1952,10 @@ pub(crate) mod tests {
         let b = c.request_body(
             &[Message::user("hi")],
             &[],
-            false,
-            false,
-            RequestOptions::default(),
+            &RequestOptions {
+                stream: Some(false),
+                ..Default::default()
+            },
         );
         assert_eq!(b["reasoning_effort"], "high");
         assert!(b.get("thinking").is_none());
@@ -2072,13 +1965,7 @@ pub(crate) mod tests {
 
         config.reasoning_effort = "none".into();
         let c = LlmClient::new(&config).unwrap();
-        let b = c.request_body(
-            &[Message::user("hi")],
-            &[],
-            true,
-            true,
-            RequestOptions::default(),
-        );
+        let b = c.request_body(&[Message::user("hi")], &[], &RequestOptions::default());
         assert!(b.get("reasoning_effort").is_none());
         assert_eq!(b["thinking"]["type"], "disabled");
         assert_eq!(b["stream"], true);
@@ -2093,7 +1980,7 @@ pub(crate) mod tests {
             ..Config::default()
         };
         let c = LlmClient::new(&config).unwrap();
-        let body = |ro| c.request_body(&[Message::user("hi")], &[], false, false, ro);
+        let body = |ro| c.request_body(&[Message::user("hi")], &[], &ro);
 
         // 都不给 → 用客户端的
         let b = body(RequestOptions::default());
@@ -2104,10 +1991,12 @@ pub(crate) mod tests {
         );
 
         // 给了 → 覆盖
-        let ro = RequestOptions::default()
-            .model("other-model")
-            .max_tokens(64)
-            .temperature(0.3);
+        let ro = RequestOptions {
+            model: Some("other-model".into()),
+            max_tokens: Some(64),
+            temperature: Some(0.3),
+            ..Default::default()
+        };
         let b = body(ro);
         assert_eq!(b["model"], "other-model");
         assert_eq!(b["max_tokens"], 64);
@@ -2115,11 +2004,12 @@ pub(crate) mod tests {
         let t = b["temperature"].as_f64().expect("temperature");
         assert!((t - 0.3).abs() < 1e-6, "{t}");
 
-        // `with_stream` 要保留其余覆盖项（改流式开关不该丢模型）
-        let ro = RequestOptions::default()
-            .model("m2")
-            .with_stream(Some(true));
-        let b = c.request_body(&[Message::user("hi")], &[], true, false, ro);
+        let ro = RequestOptions {
+            model: Some("m2".into()),
+            stream: Some(true),
+            ..Default::default()
+        };
+        let b = c.request_body(&[Message::user("hi")], &[], &ro);
         assert_eq!(b["model"], "m2");
         assert_eq!(b["stream"], true);
     }
@@ -2135,10 +2025,8 @@ pub(crate) mod tests {
         let b = c.request_body(
             &[Message::user("hi")],
             &[],
-            false,
-            false,
-            RequestOptions::ChatCompletions {
-                reasoning_effort: Some("low"),
+            &RequestOptions {
+                reasoning_effort: Some("low".into()),
                 response_format: ResponseFormat::JsonObject,
                 stream: None,
                 model: None,
@@ -2155,10 +2043,8 @@ pub(crate) mod tests {
             let b = c.request_body(
                 &[Message::user("hi")],
                 &[],
-                false,
-                false,
-                RequestOptions::ChatCompletions {
-                    reasoning_effort: Some(level),
+                &RequestOptions {
+                    reasoning_effort: Some(level.into()),
                     response_format: ResponseFormat::Text,
                     stream: None,
                     model: None,

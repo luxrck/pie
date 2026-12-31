@@ -460,21 +460,14 @@ impl Pie {
         input: impl Into<TurnInput>,
         max_steps: Option<usize>,
         parallel_tools: Option<bool>,
-        options: RequestOptions<'_>,
+        mut options: RequestOptions,
     ) -> Result<TurnOutput, LlmError> {
         // Pie.config can change between turns, even when the HTTP client is reused.
         self.llm.files.config.clone_from(&self.config.files);
         self.bus.set_ctx(self.ctx());
-        let mut options = options;
-        let RequestOptions::ChatCompletions {
-            temperature,
-            max_tokens,
-            stream,
-            ..
-        } = &mut options;
-        *temperature = temperature.or(self.defaults.temperature);
-        *max_tokens = max_tokens.or(self.defaults.max_tokens);
-        *stream = stream.or(self.defaults.stream);
+        options.temperature = options.temperature.or(self.defaults.temperature);
+        options.max_tokens = options.max_tokens.or(self.defaults.max_tokens);
+        options.stream = options.stream.or(self.defaults.stream);
         let upstream = self.upstream.clone();
         let cancel = self.cancel.clone();
         let parallel = parallel_tools
@@ -702,7 +695,7 @@ impl Pie {
         let reply = self
             .llm(
                 prompt,
-                crate::sdk::LlmOptions {
+                RequestOptions {
                     max_tokens: Some(max_tokens as i64),
                     ..Default::default()
                 },

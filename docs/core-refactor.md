@@ -27,7 +27,7 @@ pub async fn turn(
     input: impl Into<TurnInput>,
     max_steps: Option<usize>,
     parallel_tools: Option<bool>,
-    options: RequestOptions<'_>,
+    options: RequestOptions,
 ) -> Result<TurnOutput, LlmError>
 
 pub struct TurnOutput {

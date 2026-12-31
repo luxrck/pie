@@ -426,7 +426,7 @@ impl Pie {
              ## 步骤\n（照做就能产的流程）\n\n---\n{transcript}"
         );
         Ok(Brief::new(
-            self.llm(prompt, LlmOptions::default())
+            self.llm(prompt, RequestOptions::default())
                 .await?
                 .content
                 .trim()
@@ -868,21 +868,6 @@ fn auto_key() -> String {
 
 // ---------------------------------------------------------------- 一次调用（无会话）
 
-/// [`Pie::llm`] / [`Pie::json`] / [`Pie::choose`] 的**按次参数**：`None` = 跟随 `Pie` 的默认。
-///
-/// 不给它链式 setter（那就是"第二个 builder"）：写字面量
-/// `LlmOptions { temperature: Some(0.2), ..Default::default() }`。
-#[derive(Clone, Debug, Default)]
-pub struct LlmOptions {
-    pub model: Option<String>,
-    pub temperature: Option<f32>,
-    pub max_tokens: Option<i64>,
-    /// 思考深度：`none` / `off` = 关掉。
-    pub reasoning_effort: Option<String>,
-    /// `json_object` 时要 [`ResponseFormat::JsonObject`]；默认 `Text`。
-    pub response_format: ResponseFormat,
-}
-
 impl Pie {
     /// **一次模型调用**：不建会话、不进历史、不发 system prompt、不跑工具循环。
     ///
@@ -890,7 +875,11 @@ impl Pie {
     /// 要结构化用 [`Pie::json`]，多选一用 [`Pie::choose`]，判分用 [`Pie::judge`]。
     ///
     /// `prompt` 收 `&str` / `Message` / `Vec<Message>` / `&[Message]`（见 [`Prompt`]）。
-    pub async fn llm(&self, prompt: impl Into<Prompt>, options: LlmOptions) -> Result<Completion> {
+    pub async fn llm(
+        &self,
+        prompt: impl Into<Prompt>,
+        options: RequestOptions,
+    ) -> Result<Completion> {
         let messages = prompt.into().into_messages();
         self.complete_messages(&messages, &[], options).await
     }
@@ -901,10 +890,10 @@ impl Pie {
     pub async fn json<T: DeserializeOwned>(
         &self,
         prompt: impl Into<Prompt>,
-        options: LlmOptions,
+        options: RequestOptions,
     ) -> Result<T> {
         let messages = prompt.into().into_messages();
-        let json = LlmOptions {
+        let json = RequestOptions {
             response_format: ResponseFormat::JsonObject,
             ..options
         };
@@ -927,7 +916,7 @@ impl Pie {
     pub async fn choose(
         &self,
         prompt: impl Into<Prompt>,
-        options: LlmOptions,
+        options: RequestOptions,
         choices: &[&str],
     ) -> Result<usize> {
         if choices.is_empty() {
@@ -948,7 +937,7 @@ impl Pie {
             .complete_messages(
                 &[Message::user(ask)],
                 &[],
-                LlmOptions {
+                RequestOptions {
                     temperature: Some(0.0),
                     max_tokens: Some(4),
                     ..options
@@ -969,7 +958,7 @@ impl Pie {
         &self,
         messages: &[Message],
         tools: &[Value],
-        options: LlmOptions,
+        options: RequestOptions,
     ) -> Result<Completion> {
         // 无状态调用没人替它跑工具 → 尾部悬空 `tool_calls` 直接报错，别等 400
         validate_batch(messages, false).map_err(Error::Args)?;
@@ -977,36 +966,20 @@ impl Pie {
             return Err(Error::Cancelled);
         }
         let stop = self.cancel.clone();
-        let model = options
+        let mut options = options;
+        options
             .model
-            .clone()
-            .unwrap_or_else(|| self.config.model.clone());
-        let effort = options.reasoning_effort.or_else(|| {
-            self.config
-                .normalized_reasoning_effort()
-                .map(str::to_string)
-        });
-        check_effort(effort.as_deref())?;
-        let mut ro = RequestOptions::default()
-            .model(&model)
-            .with_stream(Some(false));
-        if options.response_format == ResponseFormat::JsonObject {
-            ro = ro.json();
-        }
-        if let Some(level) = &effort {
-            ro = ro.effort(level);
-        }
-        let max_tokens = options
+            .get_or_insert_with(|| self.config.model.clone());
+        options.reasoning_effort = options
+            .reasoning_effort
+            .or_else(|| self.config.normalized_reasoning_effort().map(str::to_owned));
+        check_effort(options.reasoning_effort.as_deref())?;
+        options.stream.get_or_insert(false);
+        options.max_tokens = options
             .max_tokens
             .or(self.defaults.max_tokens)
             .or_else(|| self.config.reserved_tokens.map(|n| n as i64));
-        if let Some(n) = max_tokens {
-            ro = ro.max_tokens(n);
-        }
-        let temperature = options.temperature.or(self.defaults.temperature);
-        if let Some(t) = temperature {
-            ro = ro.temperature(t);
-        }
+        options.temperature = options.temperature.or(self.defaults.temperature);
         let client = &self.llm;
         let upstream = async {
             match &self.upstream {
@@ -1016,7 +989,7 @@ impl Pie {
         };
         let got = tokio::select! {
             _ = upstream => Err(Error::Cancelled)?,
-            r = client.complete(messages, tools, ro, |_| {}) => r?,
+            r = client.complete(messages, tools, &options, |_| {}) => r?,
             _ = stop.cancelled() => Err(Error::Cancelled)?,
         };
         Ok(Completion {
@@ -1224,7 +1197,7 @@ mod tests {
         );
     }
 
-    /// `LlmOptions` 是**按次覆盖**：`None` 跟随 `Pie` 的默认，给了就盖过它。
+    /// `RequestOptions` 是**按次覆盖**：`None` 跟随 `Pie` 的默认，给了就盖过它。
     #[tokio::test]
     async fn llm_options_are_per_call() {
         let (url, seen) = recording_endpoint();
@@ -1233,10 +1206,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let pie = pie_at(&url, &dir);
 
-        pie.llm("hi", LlmOptions::default()).await.expect("跑一次");
+        pie.llm("hi", RequestOptions::default())
+            .await
+            .expect("跑一次");
         pie.llm(
             "hi",
-            LlmOptions {
+            RequestOptions {
                 model: Some("m2".into()),
                 temperature: Some(0.9),
                 max_tokens: Some(7),
@@ -1270,7 +1245,7 @@ mod tests {
     }
 
     /// `Pie` 的默认值（model / reasoning_effort / temperature / max_tokens）会被 `Pie::llm`
-    /// 继承；`LlmOptions` 里的同名项盖过它。
+    /// 继承；`RequestOptions` 里的同名项盖过它。
     #[tokio::test]
     async fn pie_level_defaults_are_inherited_by_llm() {
         let (url, seen) = recording_endpoint();
@@ -1284,7 +1259,7 @@ mod tests {
         tuned.temperature(0.2).max_tokens(9);
 
         tuned
-            .llm("hi", LlmOptions::default())
+            .llm("hi", RequestOptions::default())
             .await
             .expect("跑一次");
         let body = seen.lock_ok()[0].clone();
@@ -1296,7 +1271,7 @@ mod tests {
         tuned
             .llm(
                 "hi",
-                LlmOptions {
+                RequestOptions {
                     model: Some("m-call".into()),
                     temperature: Some(0.9),
                     ..Default::default()
@@ -1325,7 +1300,7 @@ mod tests {
         for ok in ["none", "off", "", "low", "high", "max"] {
             pie.llm(
                 "hi",
-                LlmOptions {
+                RequestOptions {
                     reasoning_effort: Some(ok.to_string()),
                     ..Default::default()
                 },
@@ -1336,7 +1311,7 @@ mod tests {
         match pie
             .llm(
                 "hi",
-                LlmOptions {
+                RequestOptions {
                     reasoning_effort: Some("hihg".into()),
                     ..Default::default()
                 },
@@ -1351,10 +1326,10 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// `LlmOptions` 是普通结构体：`..Default::default()` 就是"其余跟随默认"。
+    /// `RequestOptions` 是普通结构体：`..Default::default()` 就是"其余跟随默认"。
     #[test]
     fn llm_options_default_is_plain_text() {
-        let opts = LlmOptions {
+        let opts = RequestOptions {
             temperature: Some(0.3),
             ..Default::default()
         };
@@ -1732,7 +1707,7 @@ mod tests {
         // ① 在飞：请求发出去了但服务端不回话 → 只有取消能解开
         let pie = Arc::new(pie);
         let inflight = pie.clone();
-        let task = tokio::spawn(async move { inflight.llm("hi", LlmOptions::default()).await });
+        let task = tokio::spawn(async move { inflight.llm("hi", RequestOptions::default()).await });
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         pie.cancel();
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -1744,7 +1719,7 @@ mod tests {
         // ② 已经取消：直接 Cancelled（不发请求）
         assert!(pie.is_cancelled());
         assert!(matches!(
-            pie.llm("hi", LlmOptions::default()).await,
+            pie.llm("hi", RequestOptions::default()).await,
             Err(Error::Cancelled)
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2748,7 +2723,7 @@ mod tests {
         let got = pie
             .llm(
                 "列一下",
-                LlmOptions {
+                RequestOptions {
                     max_tokens: Some(16),
                     ..Default::default()
                 },
@@ -2764,7 +2739,7 @@ mod tests {
 
         // `json::<T>`：请求体必须带 `response_format`
         let v: Value = pie
-            .json::<Value>("列一下", LlmOptions::default())
+            .json::<Value>("列一下", RequestOptions::default())
             .await
             .unwrap();
         assert_eq!(v, Value::Object(Default::default()));
@@ -2780,7 +2755,7 @@ mod tests {
         // 显式 `response_format` 的 `llm` 也一样
         pie.llm(
             "列一下",
-            LlmOptions {
+            RequestOptions {
                 response_format: ResponseFormat::JsonObject,
                 ..Default::default()
             },
