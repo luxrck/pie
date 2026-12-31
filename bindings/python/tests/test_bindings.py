@@ -984,6 +984,7 @@ def test_stub_covers_every_exported_name():
     #   - `tool` / `Tool`：`pie/_tool.py`
     python_layer = {
         "cu",
+        "op",
         "tool",
         "Tool",
     }
@@ -1135,7 +1136,7 @@ def test_python_tool_exception_is_textualized(env):
         """炸一个"""
         raise ValueError("炸了")
 
-    tools.register(name="boom", description="炸一个", handler=boom)
+    tools.register(tool=True, name="boom", description="炸一个", handler=boom)
     server.tool_name = "boom"
     server.tool_arguments = '{"x": "1"}'
     events: list[pie.Event] = []
@@ -1150,10 +1151,10 @@ def test_register_validates_name_and_duplicate(env):
     """注册时拒绝非法工具名和重名。"""
     cfg, llm, tools, _ = env
     with pytest.raises(ValueError, match="非法的工具名"):
-        tools.register(name="bad name!", handler=lambda: "x")
-    tools.register(name="ok", description="随便", handler=lambda: "x")
+        tools.register(tool=True, name="bad name!", handler=lambda: "x")
+    tools.register(tool=True, name="ok", description="随便", handler=lambda: "x")
     with pytest.raises(ValueError, match="工具已存在"):
-        tools.register(name="ok", handler=lambda: "y")
+        tools.register(tool=True, name="ok", handler=lambda: "y")
 
 
 @pytest.mark.parametrize("async_turn", [False, True])
@@ -1172,7 +1173,7 @@ def test_async_python_tools(env, async_turn, kind):
             return {"body": await fetch(query)}
 
     if kind == "object":
-        tools.register(name="search", handler=Search())
+        tools.register(tool=True, name="search", handler=Search())
     elif kind == "decorated_object":
         tool = pie.tool(name="search")(Search())
         assert tool.parameters["properties"]["query"] == {"type": "string"}
@@ -1203,7 +1204,7 @@ def test_async_tool_exception(env):
         await asyncio.sleep(0)
         raise ValueError("async failure")
 
-    tools.register(name="boom", handler=boom)
+    tools.register(tool=True, name="boom", handler=boom)
     server.tool_name, server.tool_arguments = "boom", "{}"
     events = []
     pie.Session.ephemeral(cfg, llm, tools).turn("boom", on_event=events.append)
@@ -1226,7 +1227,7 @@ def test_async_tool_stop(env, cancel_task):
             finally:
                 stopped.set()
 
-        tools.register(name="wait", handler=wait)
+        tools.register(tool=True, name="wait", handler=wait)
         server.tool_name, server.tool_arguments = "wait", "{}"
         session = pie.Session.ephemeral(cfg, llm, tools)
         task = asyncio.create_task(session.aturn("wait"))
@@ -1261,18 +1262,18 @@ def test_register_checks_both_handler_forms():
 
     for handler, reason in [(needs_proxy, "SessionProxy"), (positional, "只能按位置")]:
         with pytest.raises(ValueError, match=reason):
-            tools.register(name="test", handler=cast("Any", handler))
+            tools.register(tool=True, name="test", handler=cast("Any", handler))
         with pytest.raises(ValueError, match=reason):
             tools.register(pie.tool(name="test")(cast("Any", handler)))
 
     with pytest.raises(TypeError, match="可调用"):
-        tools.register(name="test", handler=cast("Any", 42))
+        tools.register(tool=True, name="test", handler=cast("Any", 42))
 
     def valid(prefix: str = "", /, *, text: str) -> str:
         """   """
         return prefix + text
 
-    tools.register(name="test", handler=valid)
+    tools.register(tool=True, name="test", handler=valid)
     assert pie.tool(valid).description == "valid"
 
 
@@ -1862,7 +1863,7 @@ def test_system_notes(env, tmp_path):
         return "ok"
 
     reg.register(lookup)
-    reg.register(name="dynamic", handler=lambda: "ok",
+    reg.register(tool=True, name="dynamic", handler=lambda: "ok",
                  system_note=lambda ctx: ctx["name"] + " " + ctx["cwd"])
     reg.register_extension_note("ext", "extension note")
     assert "system_note" not in str(reg.specs())
@@ -1879,7 +1880,7 @@ def test_system_notes(env, tmp_path):
     assert "<capabilities>" not in p.system_prompt()
     for invalid in (42, lambda: "bad", lookup.handler):
         with pytest.raises(TypeError, match="system_note"):
-            reg.register(name="bad", handler=lambda: "", system_note=invalid)
+            reg.register(tool=True, name="bad", handler=lambda: "", system_note=invalid)
 
 
 def test_dynamic_system_note_reaches_each_request(env):
@@ -1887,7 +1888,7 @@ def test_dynamic_system_note_reaches_each_request(env):
     server.answer = "ok"
     reg = pie.Registry()
     current = "first note"
-    reg.register(name="dynamic", handler=lambda: "", system_note=lambda ctx: current)
+    reg.register(tool=True, name="dynamic", handler=lambda: "", system_note=lambda ctx: current)
     session = pie.Session.ephemeral(cfg, llm, reg)
     for current in ("first note", "second note", None):
         session.turn("hello")
@@ -2216,7 +2217,7 @@ def test_python_tool_can_share_context_with_event_handlers(env):
     def probe(ctx: pie.Ctx, command: str) -> str:
         """Check the current model."""
         ctx.set_extension_state("probe", {"invoked": True})
-        seen.append((ctx.session["model"], ctx.submit("model/set", model="next")))
+        seen.append((ctx.session["model"], ctx.submit("model/set", model="next").state))
         return command
 
     tools.register(probe)
@@ -2229,3 +2230,69 @@ def test_python_tool_can_share_context_with_event_handlers(env):
     assert server.requests[1]["model"] == "next"
     assert "ctx" not in probe.parameters["properties"]
     sub.close()
+
+def test_named_registry_exports_events_and_nested_calls(env):
+    cfg, llm, tools, server = env
+    memory = pie.Registry(name="memory")
+    seen = []
+
+    @memory.op(tool=True, command=True, mcp=True)
+    async def search(ctx: pie.Ctx, query: str, limit: int = 10):
+        """Search memories."""
+        with pytest.raises(ValueError):
+            ctx.emit("turn/completed", {})
+        ctx.emit("memory/updated", {"limit": limit})
+        return [query, limit]
+
+    @memory.tool
+    async def lookup(ctx: pie.Ctx, command: str):
+        result = await ctx.submit("memory/search", query=command)
+        queued = ctx.submit("model/set", model="next")
+        with pytest.raises(pie.OpError, match="排队"):
+            await queued
+        return {"result": result}
+
+    @memory.on("memory/updated")
+    async def changed(ev, ctx):
+        await asyncio.sleep(0)
+        seen.append(ev["limit"])
+
+    @memory.on("input/submitted")
+    async def rewrite(ev, ctx):
+        await asyncio.sleep(0)
+        ev["input"] = "new prompt"
+
+    @pie.op(tool=True, command="/stats")
+    async def stats():
+        return 3
+
+    memory.register(stats, tool=False)
+    tools.merge(memory)
+    assert memory.names() == ["memory_search", "memory_lookup"]
+    assert memory.exports("command") == {"/memory search": "memory/search", "/stats": "memory/stats"}
+    assert memory.exports("mcp") == {"memory__search": "memory/search"}
+    session = pie.Session.ephemeral(cfg, llm, tools)
+    assert session.apply("memory/stats") == 3
+    server.tool_name = "memory_lookup"
+    server.tool_arguments = '{"command":"pie"}'
+    session.turn("old prompt")
+    assert server.requests[0]["messages"][-1]["content"] == "new prompt"
+    assert server.requests[1]["model"] == "next"
+    assert "pie" in server.requests[1]["messages"][-1]["content"]
+    assert seen == [10]
+
+
+def test_registry_isolation_and_alias_rollback():
+    @pie.op(mcp=True)
+    async def query(text: str):
+        return text
+
+    a, b = pie.Registry("left"), pie.Registry("right")
+    a.register(query, tool="shared")
+    b.register(query, tool="shared")
+    with pytest.raises(ValueError, match="left/query.*right/query"):
+        a.merge(b)
+    assert a.exports("mcp") == {"left__query": "left/query"}
+    with pytest.raises(ValueError, match="未知出口"):
+        a.register(query, name="x", unknown=True)
+    assert a.names() == ["shared"]

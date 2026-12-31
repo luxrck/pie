@@ -173,10 +173,26 @@ impl PyCtx {
             .map(|p| crate::py_to_json(p.as_any()))
             .transpose()?
             .unwrap_or_else(|| serde_json::json!({}));
-        let result = py
-            .detach(|| self.0.submit(method, params))
+        let receipt = py
+            .detach(|| {
+                let _enter = crate::runtime().enter();
+                self.0.submit(method, params)
+            })
             .map_err(PyRuntimeError::new_err)?;
-        crate::json_to_py(py, &serde_json::json!(result.state()))
+        Ok(Py::new(
+            py,
+            PyReceipt {
+                id: receipt.id,
+                state: receipt.state(),
+                inner: Some(receipt),
+            },
+        )?
+        .into_any())
+    }
+    fn emit(&self, topic: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let data = crate::py_to_json(data)?;
+        let _enter = crate::runtime().enter();
+        self.0.emit(topic, data).map_err(PyValueError::new_err)
     }
     fn confirm(&self, py: Python<'_>, prompt: String) -> PyResult<bool> {
         py.detach(|| self.0.confirm(prompt))
@@ -209,6 +225,96 @@ pub(crate) fn handler(
                     Ok(())
                 }
             }
+        })
+    }
+}
+
+#[pyclass(name = "Receipt", module = "pie")]
+pub struct PyReceipt {
+    #[pyo3(get)]
+    id: u64,
+    #[pyo3(get)]
+    state: &'static str,
+    inner: Option<pie::Receipt>,
+}
+#[pymethods]
+impl PyReceipt {
+    fn result(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if self.state == "pending"
+            && py
+                .import("asyncio")?
+                .call_method0("get_running_loop")
+                .is_ok()
+        {
+            return Err(PyRuntimeError::new_err("异步调用请使用 await receipt"));
+        }
+        let receipt = self
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("回执已消费"))?;
+        let value = py
+            .detach(|| crate::runtime().block_on(receipt))
+            .map_err(|e| crate::OpError::new_err(e.to_string()))?;
+        crate::json_to_py(py, &value.content)
+    }
+    #[cfg(feature = "asyncio")]
+    fn __await__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let receipt = self
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("回执已消费"))?;
+        let fut = pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let value = receipt
+                .await
+                .map_err(|e| crate::OpError::new_err(e.to_string()))?;
+            Python::attach(|py| crate::json_to_py(py, &value.content))
+        })?;
+        Ok(fut.call_method0("__await__")?.unbind())
+    }
+}
+pub(crate) fn listener(
+    callback: Py<PyAny>,
+) -> impl for<'a> Fn(
+    &'a mut pie::event::Event,
+    pie::Ctx,
+) -> futures_util::future::BoxFuture<'a, Result<(), String>>
++ Send
++ Sync {
+    move |ev, ctx| {
+        let callback = Python::attach(|py| callback.clone_ref(py));
+        Box::pin(async move {
+            let (obj, ret, is_async) = Python::attach(|py| -> PyResult<_> {
+                let obj = Py::new(
+                    py,
+                    PyEvent::from_value(py, ev.name(), ev.to_value(), false)?,
+                )?;
+                let ret = callback.call1(py, (obj.clone_ref(py), PyCtx(ctx)))?;
+                let is_async = py
+                    .import("inspect")?
+                    .call_method1("isawaitable", (ret.bind(py),))?
+                    .is_truthy()?;
+                Ok((obj, ret, is_async))
+            })
+            .map_err(|e| e.to_string())?;
+            let ret = if is_async {
+                crate::tools::await_python(ret)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                ret
+            };
+            let (deny, data) = Python::attach(|py| -> PyResult<_> {
+                let view = obj.borrow(py).data(py);
+                Ok((
+                    ret.extract::<Option<String>>(py)?,
+                    crate::py_to_json(view.bind(py).as_any())?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            if let Some(reason) = deny {
+                return Err(reason);
+            }
+            ev.apply(data)
         })
     }
 }

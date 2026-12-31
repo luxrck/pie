@@ -346,6 +346,25 @@ impl PySession {
         Ok(self.lock()?.session.is_durable())
     }
 
+    #[pyo3(signature=(method,**params))]
+    fn apply(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        params: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut pie = self.lock()?;
+        let args = params
+            .map(|p| crate::py_to_json(p.as_any()))
+            .transpose()?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let op = pie::Op::parse(method, args).map_err(crate::OpError::new_err)?;
+        let out = py
+            .detach(|| crate::runtime().block_on(pie.apply(op)))
+            .map_err(|e| crate::OpError::new_err(e.to_string()))?;
+        crate::json_to_py(py, &out.content)
+    }
+
     /// 换工具集（= Rust `Pie::tools`）：之后的回合用这套。
     fn tools(&self, tools: &crate::PyRegistry) -> PyResult<()> {
         let mut guard = self.lock()?;

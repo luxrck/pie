@@ -4,7 +4,6 @@
 //!（`@pie.tool` 从函数签名 + 类型注解生成），调用体就是下面这段「往 Python 里再叫一次」。
 //! 两条路（内置 / Python）在核心那边是同一条分发链，模型看不出区别。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
@@ -44,35 +43,20 @@ impl Drop for PendingTool {
     }
 }
 
-/// Python 工具返回值 → `Output`。
-///
-/// 与 `pyplugin` 宿主**同一套契约**（`docs/extension.md`「工具返回值」）：
-///
-/// - `str`：原样当正文（作者自己排 `header!` 块）；
-/// - `dict`：`{"body": str, "header": {…}, "state": {…}}`，键都可选。头区由 Rust 渲染
-///   （`header::render` 是唯一一份），`state` 落进会话槽（`meta["state"][<工具名>]`）。
-///
-/// 不认识的键直接报错 —— `{"bdy": …}` 静默忽略只会让人查半天。
+/// Keep JSON values intact. The structured tool envelope requires a reserved key.
 fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<tools::Output> {
-    if let Ok(text) = raw.extract::<String>() {
-        return Ok(tools::Output::text(text));
-    }
-    let dict = raw.cast::<PyDict>().map_err(|_| {
-        PyValueError::new_err(format!(
-            "工具 {tool} 必须返回 str 或 dict（{{'body','header','state'}}），拿到 {}",
-            raw.get_type()
-                .name()
-                .map(|n| n.to_string())
-                .unwrap_or_default()
-        ))
-    })?;
-    for key in dict.keys() {
-        let key: String = key.extract()?;
-        if !matches!(key.as_str(), "body" | "header" | "state") {
-            return Err(PyValueError::new_err(format!(
-                "工具 {tool} 返回 dict 里有不认识的键：{key:?}（只认 body / header / state）"
-            )));
-        }
+    let Ok(dict) = raw.cast::<PyDict>() else {
+        return Ok(crate::py_to_json(raw)?.into());
+    };
+    if dict.is_empty()
+        || !dict.keys().iter().all(|k| {
+            matches!(
+                k.extract::<String>().as_deref(),
+                Ok("body" | "header" | "state")
+            )
+        })
+    {
+        return Ok(crate::py_to_json(raw)?.into());
     }
     let field = |name: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
         Ok(match dict.get_item(name)? {
@@ -161,10 +145,45 @@ pub struct PyRegistry {
 impl PyRegistry {
     /// 空注册表（自己往里 `register(...)`）。内置工具用 `builtins()`。
     #[new]
-    fn new() -> Self {
-        Self {
-            inner: Registry::empty(HashMap::new()),
+    #[pyo3(signature=(name=None))]
+    fn new(name: Option<&str>) -> PyResult<Self> {
+        if let Some(name) = name {
+            check_tool_name(name)?;
         }
+        Ok(Self {
+            inner: name.map(Registry::new).unwrap_or_default(),
+        })
+    }
+    #[getter]
+    fn name(&self) -> Option<&str> {
+        self.inner.namespace()
+    }
+    fn merge(&mut self, other: &Self) -> PyResult<()> {
+        self.inner
+            .merge(other.inner.clone())
+            .map_err(PyValueError::new_err)
+    }
+    fn exports(&self, kind: &str) -> std::collections::BTreeMap<String, String> {
+        self.inner
+            .operations()
+            .filter_map(|r| Some((r.alias(kind)?, r.name().into())))
+            .collect()
+    }
+    #[getter]
+    fn tool(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        decorator(py, slf, "_bound", "tool")
+    }
+    #[getter]
+    fn op(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        decorator(py, slf, "_bound", "op")
+    }
+    fn on(slf: Py<Self>, py: Python<'_>, topic: &str) -> PyResult<Py<PyAny>> {
+        decorator(py, slf, "_listen", topic)
+    }
+    fn _listen(&mut self, topic: &str, handler: Py<PyAny>) -> PyResult<()> {
+        self.inner
+            .on(topic, crate::event::listener(handler))
+            .map_err(PyValueError::new_err)
     }
 
     /// 内置工具集（**默认四件**：read / edit / writ / bash），私有参数从配置的 `[tools.<名字>]` 段注入。
@@ -198,75 +217,85 @@ impl PyRegistry {
         crate::to_py(py, &self.inner.specs())
     }
 
-    /// 注册一个 **Python 函数**当工具。
-    ///
-    /// 两种用法（都行）：
-    ///   - `reg.register(pie.tool()(fn))`：传 `@pie.tool` 生成的封装（读它的
-    ///     `.name` / `.description` / `.parameters` / `.handler`）；
-    ///   - `reg.register(name="x", handler=fn, description="…", parameters={...})`：直接给零件。
-    ///
-    /// handler 可以是同步或异步的可调用对象，按关键字传参，最终返回 str 或 dict。
-    /// 异步回合复用调用方的 asyncio 循环，同步回合为每次异步调用单独运行循环。
-    /// 重名报 ValueError。工具异常以 [工具错误] 回给模型，回合继续。
-    /// handler 里访问正在执行的同一个 Session 会报「session 正忙」。
-    #[pyo3(signature = (tool=None, *, name=None, description=None, parameters=None, handler=None, system_note=None))]
+    #[pyo3(signature = (declaration=None, *, name=None, description=None, parameters=None, handler=None, system_note=None, **exports))]
     fn register(
         &mut self,
         py: Python<'_>,
-        tool: Option<&Bound<'_, PyAny>>,
+        declaration: Option<&Bound<'_, PyAny>>,
         name: Option<String>,
         description: Option<String>,
         parameters: Option<&Bound<'_, PyAny>>,
         handler: Option<Py<PyAny>>,
         system_note: Option<Py<PyAny>>,
+        exports: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        // ① 解析出四个零件（两种用法都收敛到这儿）
-        let (name, description, parameters, handler) = match tool {
-            Some(t) => (
-                t.getattr("name")?.extract::<String>()?,
-                t.getattr("description")?.extract::<String>()?,
-                t.getattr("parameters")?,
-                t.getattr("handler")?.unbind(),
-            ),
-            None => {
-                let name = name.ok_or_else(|| {
-                    PyValueError::new_err("register() 要么给 tool=，要么给 name= 与 handler=")
-                })?;
-                let handler = handler.ok_or_else(|| {
-                    PyValueError::new_err("register() 要么给 tool=，也要么给 name= 与 handler=")
-                })?;
-                let parameters = match parameters {
-                    Some(p) => p.clone(),
-                    // 没给 schema 就按「无参数对象」发（模型至少知道有这么个工具）
-                    None => PyDict::new(py).into_any(),
+        let module = py.import("pie._tool")?;
+        let mut options = tools::Exports::new();
+        let mut merge = |values: &Bound<'_, PyDict>| -> PyResult<()> {
+            for (k, v) in values.iter() {
+                let k = k.extract::<String>()?;
+                if !matches!(k.as_str(), "tool" | "mcp" | "command") {
+                    return Err(PyValueError::new_err(format!("未知出口: {k}")));
+                }
+                let e = match crate::py_to_json(&v)? {
+                    Value::Bool(false) => {
+                        options.remove(&k);
+                        continue;
+                    }
+                    Value::Bool(true) => tools::Export::Default,
+                    Value::String(a) if !a.trim().is_empty() => tools::Export::Alias(a),
+                    _ => return Err(PyValueError::new_err(format!("无效出口: {k}"))),
                 };
-                (name, description.unwrap_or_default(), parameters, handler)
+                options.insert(k, e);
             }
+            Ok(())
         };
+        let declaration = if let Some(d) = declaration {
+            if handler.is_some() {
+                return Err(PyValueError::new_err("重复 handler"));
+            }
+            d.clone()
+        } else {
+            let h = handler.ok_or_else(|| PyValueError::new_err("缺少 handler"))?;
+            let n = name
+                .as_deref()
+                .ok_or_else(|| PyValueError::new_err("缺少 name"))?;
+            module
+                .getattr("_validate_handler")?
+                .call1((n, h.bind(py)))?;
+            module.getattr("op")?.call1((n,))?.call1((h,))?
+        };
+        merge(declaration.getattr("exports")?.cast::<PyDict>()?)?;
+        if let Some(values) = exports {
+            merge(values)?;
+        }
+        let name = name.unwrap_or(declaration.getattr("name")?.extract()?);
+        let description = description.unwrap_or(declaration.getattr("description")?.extract()?);
+        let parameters = parameters
+            .cloned()
+            .unwrap_or(declaration.getattr("parameters")?);
+        let handler = declaration.getattr("handler")?.unbind();
         check_tool_name(&name)?;
-        if self.inner.get(name.as_str()).is_some() {
+        if self.inner.operation(&name).is_some() {
             return Err(PyValueError::new_err(format!("工具已存在: {name}")));
         }
-        // ② 两种注册方式最终都按 handler(**kwargs) 调用。
         let inject_ctx = py
             .import("pie._tool")?
             .getattr("_validate_handler")?
             .call1((&name, handler.bind(py)))?
             .extract::<bool>()?;
-        let system_note = match (system_note, tool) {
-            (None, Some(t)) if t.hasattr("system_note")? => t.getattr("system_note")?.extract()?,
-            (note, _) => note,
-        }
-        .map(|n| python_note(py, n))
-        .transpose()?;
+        let system_note = system_note
+            .or(declaration.getattr("system_note")?.extract()?)
+            .map(|n| python_note(py, n))
+            .transpose()?;
         let parameters_json = crate::py_to_json(&parameters)?;
 
         // ③ 调用体：tokio 线程上 attach 回 GIL 调 Python（handler 按**关键字**传参）
         let handler_for_call = handler.clone_ref(py);
-        let tool_name = name.clone();
+
         let call: CallFn = Arc::new(move |args: Value, ctx: tools::Ctx| {
             let handler = Python::attach(|py| handler_for_call.clone_ref(py));
-            let tool_name = tool_name.clone();
+            let tool_name = ctx.call.name.clone();
             Box::pin(async move {
                 let error = |e: PyErr| OpError(e.to_string());
                 let (raw, awaitable) = Python::attach(|py| -> PyResult<_> {
@@ -295,41 +324,7 @@ impl PyRegistry {
                 })
                 .map_err(error)?;
                 let value = if awaitable {
-                    let (pending, coro) = Python::attach(|py| -> PyResult<_> {
-                        let call = py
-                            .import("pie._tool")?
-                            .getattr("_ToolCall")?
-                            .call1((raw,))?;
-                        let coro = call.call_method0("run")?.unbind();
-                        Ok((PendingTool(call.unbind()), coro))
-                    })
-                    .map_err(error)?;
-                    let run = async move {
-                        #[cfg(feature = "asyncio")]
-                        if let Ok(locals) =
-                            Python::attach(pyo3_async_runtimes::tokio::get_current_locals)
-                        {
-                            let fut = Python::attach(|py| {
-                                pyo3_async_runtimes::into_future_with_locals(
-                                    &locals,
-                                    coro.into_bound(py),
-                                )
-                            })
-                            .map_err(error)?;
-                            return fut.await.map_err(error);
-                        }
-                        // turn() 没有调用方循环。不能在 Tokio 的工作线程上阻塞跑 asyncio。
-                        tokio::task::spawn_blocking(move || {
-                            Python::attach(|py| {
-                                py.import("asyncio")?
-                                    .call_method1("run", (coro,))
-                                    .map(Bound::unbind)
-                            })
-                        })
-                        .await
-                        .map_err(|e| OpError(e.to_string()))?
-                        .map_err(error)
-                    };
+                    let run = await_python(raw);
                     let value = if let Some(cancel) = &ctx.cancel {
                         tokio::select! {
                             // 先提交协程，即使取消已就绪也由 PendingTool 通知任务清理。
@@ -342,7 +337,7 @@ impl PyRegistry {
                     } else {
                         run.await?
                     };
-                    drop(pending);
+
                     value
                 } else {
                     raw
@@ -351,14 +346,14 @@ impl PyRegistry {
             })
         });
 
-        // ④ 注册进核心（`dynamic` 要 self，所以先 clone 再换回）
-        let reg = self
-            .inner
-            .clone()
-            .dynamic(&name, &description, parameters_json, call);
-        self.inner = match system_note {
-            Some(note) => reg.note(&name, note),
-            None => reg,
+        let mut reg = self.inner.clone();
+        let canonical = reg
+            .define(&name, &description, parameters_json, call, options)
+            .map_err(PyValueError::new_err)?;
+        self.inner = if let Some(note) = system_note {
+            reg.note(&canonical, note)
+        } else {
+            reg
         };
         Ok(())
     }
@@ -405,4 +400,55 @@ fn python_note(py: Python<'_>, note: Py<PyAny>) -> PyResult<tools::SystemNote> {
             })
         })
     }))
+}
+
+fn decorator(
+    py: Python<'_>,
+    registry: Py<PyRegistry>,
+    name: &str,
+    arg: &str,
+) -> PyResult<Py<PyAny>> {
+    let f = py.import("pie._tool")?.getattr(name)?;
+    Ok(py
+        .import("functools")?
+        .getattr("partial")?
+        .call1((f, registry, arg))?
+        .unbind())
+}
+pub(crate) async fn await_python(raw: Py<PyAny>) -> Result<Py<PyAny>, OpError> {
+    let error = |e: PyErr| OpError(e.to_string());
+    let (pending, coro) = Python::attach(|py| -> PyResult<_> {
+        let call = py
+            .import("pie._tool")?
+            .getattr("_ToolCall")?
+            .call1((raw,))?;
+        let coro = call.call_method0("run")?.unbind();
+        Ok((PendingTool(call.unbind()), coro))
+    })
+    .map_err(error)?;
+    let run = async move {
+        #[cfg(feature = "asyncio")]
+        if let Ok(locals) = Python::attach(pyo3_async_runtimes::tokio::get_current_locals) {
+            let fut = Python::attach(|py| {
+                pyo3_async_runtimes::into_future_with_locals(&locals, coro.into_bound(py))
+            })
+            .map_err(error)?;
+            return fut.await.map_err(error);
+        }
+        // turn() 没有调用方循环。不能在 Tokio 的工作线程上阻塞跑 asyncio。
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                py.import("asyncio")?
+                    .call_method1("run", (coro,))
+                    .map(Bound::unbind)
+            })
+        })
+        .await
+        .map_err(|e| OpError(e.to_string()))?
+        .map_err(error)
+    };
+
+    let value = run.await;
+    drop(pending);
+    value
 }

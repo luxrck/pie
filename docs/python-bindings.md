@@ -123,7 +123,7 @@ def fetch(url: str) -> str:
     """url: 要抓的地址"""
     return requests.get(url).text     # 返回值 str → 工具结果文本
 
-tools.register(fetch)                 # 或 tools.register(name="x", schema={...}, fn=f)
+tools.register(fetch)                 # 或 tools.register(name="x", handler=f, tool=True)
 ```
 
 ### 曝光面（分档）
@@ -524,7 +524,7 @@ answer = await task
   实测同一批签名两边产出的 `definition()` **逐字相同**（`str/int/float/bool/list/dict/Optional`；
   下划线参数不进 schema；描述取 `description` → docstring 首行 → 函数名）。
 - **注册口是 `Registry.register(...)`**：
-  两种用法 `register(pie.tool()(fn))` / `register(name=…, handler=…, description=…, parameters=…)`。
+  两种用法 `register(pie.tool()(fn))` / `register(name=…, handler=…, description=…, parameters=…, tool=True)`。
   支持同步函数、`async def` 和实现了同步或异步 `__call__` 的对象。工具名须符合
   `[A-Za-z0-9_-]{1,64}` 且不能重复。绑定按关键字传参，无法注入 `SessionProxy`。
 - **调用**时若 handler 返回可等待对象，绑定会等待它完成。最终结果须为 `str` 或 `dict`。
@@ -584,3 +584,27 @@ answer = await task
 | --- | --- | --- |
 | `Session.stop()` | `Pie::cancel()` | 返回 `bool`（是否真停到了东西）；`pie/_async.py` 的 `CancelledError` 桥接就调它 |
 | `Session.set_tools(reg)` | `Pie::tools(reg)` | 旧名，保留兼容 |
+
+## 具名扩展
+
+```python
+memory = pie.Registry(name="memory")
+
+@memory.op(tool=True, command=True, mcp=True)
+async def search(ctx: pie.Ctx, query: str, limit: int = 10):
+    ctx.emit("memory/updated", {"limit": limit})
+    return {"query": query, "limit": limit}
+
+@memory.on("memory/updated")
+async def updated(event, ctx):
+    print(event["limit"])
+
+tools = pie.Registry.builtins(config)
+tools.merge(memory)
+session = pie.Session.ephemeral(config, client, tools)
+rows = session.apply("memory/search", query="pie")
+```
+
+`@memory.tool` 默认打开模型出口。`@pie.op` 与 `@pie.tool` 仅生成声明，交给 `tools.register(declaration, command="/a", tool=False)` 安装。直接传入 handler 时需显式开启出口。回调返回的普通 JSON 保持结构，工具的 body、header、state 字典仍按工具协议处理。异步宿主用 `await p.apply(method, **params)`。
+
+扩展内 `receipt = ctx.submit(method, **params)` 在返回前已提交。检查 `receipt.state`，pending 或 applied 可用 `await receipt` 取结果。同步调用者可使用 `receipt.result()`。queued 表示已交给宿主，当前回调等待会报错。用 `@memory.on` 绑定异步监听器，随会话解绑。

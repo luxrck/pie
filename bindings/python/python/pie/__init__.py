@@ -59,6 +59,7 @@ from ._pie_rs import (
     Subscription,
     OpError,
     Registry,
+    Receipt,
     event_names,
     list_sessions,
     llm,
@@ -75,7 +76,7 @@ from ._pie_rs import (
     Pie,
 )
 from . import cu
-from ._tool import SessionProxy, Tool, tool
+from ._tool import SessionProxy, Tool, op, tool
 
 __all__ = [
     "Cancel",
@@ -91,6 +92,7 @@ __all__ = [
     "Subscription",
     "OpError",
     "Registry",
+    "Receipt",
     "Tool",
     "Completion",
     "Judgement",
@@ -102,6 +104,7 @@ __all__ = [
     "llm",
     "run",
     "cu",
+    "op",
     "tool",
     "version",
 ]

@@ -440,6 +440,7 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<event::PyCtx>()?;
     m.add_class::<PyLlmClient>()?;
     m.add_class::<PyRegistry>()?;
+    m.add_class::<event::PyReceipt>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyCancel>()?;
     m.add_class::<PySubscription>()?;

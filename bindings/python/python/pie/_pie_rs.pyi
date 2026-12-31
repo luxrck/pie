@@ -30,6 +30,7 @@ __all__ = [
     "PieError",
     "Session",
     "OpError",
+    "Receipt",
     "Registry",
     "Chat",
     "Completion",
@@ -319,7 +320,15 @@ class LlmClient:
 class Registry:
     """工具集：`Registry()` 空表自己 register，或 `builtins()` / `from_spec()`。"""
 
-    def __init__(self) -> None: ...
+    def __init__(self, name: str | None = ...) -> None: ...
+    @property
+    def name(self) -> str | None: ...
+    def merge(self, other: Registry) -> None: ...
+    def exports(self, kind: str) -> dict[str, str]: ...
+    def on(self, topic: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+    def op(self, name: str | _Handler | None = ..., *, description: str | None = ..., parameters: dict[str, Any] | None = ..., system_note: str | Callable[..., Any] | None = ..., tool: bool | str = ..., command: bool | str = ..., mcp: bool | str = ..., **exports: bool | str) -> Callable[..., Any]: ...
+    def tool(self, name: str | _Handler | None = ..., *, description: str | None = ..., parameters: dict[str, Any] | None = ..., system_note: str | Callable[..., Any] | None = ..., tool: bool | str = ..., command: bool | str = ..., mcp: bool | str = ..., **exports: bool | str) -> Callable[..., Any]: ...
+
 
     @staticmethod
     def builtins(config: Config) -> Registry:
@@ -341,12 +350,15 @@ class Registry:
 
     def register(
         self,
-        tool: Tool | None = ...,
+        declaration: Tool | None = ...,
         *,
         name: str | None = ...,
         description: str | None = ...,
         parameters: Mapping[str, Any] | None = ...,
         handler: _Handler | None = ...,
+        tool: bool | str = ...,
+        command: bool | str = ...,
+        mcp: bool | str = ...,
         system_note: str | Callable[[dict[str, str]], str | None] | None = ...,
     ) -> None:
         """注册一个 Python 函数当工具（`@pie.tool` 的封装，或直接给零件）。
@@ -461,6 +473,7 @@ class Session:
 
     def cancel(self) -> bool:
         """取消正在跑的回合（= Rust `Session::cancel`）；返回是否确实发过信号。"""
+    def apply(self, method: str, **params: Any) -> Any: ...
     def stop(self) -> bool:
         """旧名（= `cancel()`）。"""
 
@@ -738,6 +751,7 @@ class Pie:
         `chat([{role: "system"}, …])` 给过覆盖之后就只剩 `preamble`（整份照抄）。
         """
 
+    def apply(self, method: str, **params: Any) -> Awaitable[Any]: ...
     def run(self, task: str) -> Coroutine[Any, Any, str]:
         """一句任务 → 正文（= Rust `Pie::run`）：`await p.run("总结这个仓库")`。
 
@@ -962,12 +976,19 @@ class Completion:
     def as_dict(self) -> dict[str, Any]: ...
 
 
+class Receipt:
+    id: int
+    state: Literal["queued", "pending", "applied"]
+    def result(self) -> Any: ...
+    def __await__(self) -> Any: ...
+
 class Ctx:
     @property
     def session(self) -> dict[str, Any]: ...
     def extension_state(self, owner: str) -> Any: ...
     def set_extension_state(self, owner: str, data: Any) -> None: ...
-    def submit(self, method: str, **params: Any) -> Any: ...
+    def submit(self, method: str, **params: Any) -> Receipt: ...
+    def emit(self, topic: str, data: dict[str, Any]) -> None: ...
     def confirm(self, prompt: str) -> bool: ...
 
 def _cu_refresh_layout() -> None: ...

@@ -17,13 +17,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import types
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints, overload
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["SessionProxy", "Tool", "tool"]
+__all__ = ["SessionProxy", "Tool", "tool", "op"]
 
 
-_Result = Union[str, dict[str, Any]]
+_Result = Any
 _SystemNote = Union[str, Callable[[dict[str, str]], Union[str, None]]]
 
 
@@ -185,6 +185,8 @@ class Tool:
     handler: _Handler
     system_note: _SystemNote | None = None
 
+    exports: dict[str, bool | str] = field(default_factory=lambda: {"tool": True})
+
     def definition(self) -> dict[str, Any]:
         """OpenAI 线上形状的工具定义（与 `Registry.specs()` 里那条同形）。"""
         return {
@@ -222,37 +224,15 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
     )
 
 
-@overload
-def tool(name: _Handler) -> Tool: ...
-
-
-@overload
-def tool(
-    name: str | None = None,
-    description: str | None = None,
-    parameters: dict[str, dict[str, Any]] | None = None,
-    *,
-    system_note: _SystemNote | None = None,
-) -> Callable[[_Handler], Tool]: ...
-
-
-def tool(
-    name: str | _Handler | None = None,
-    description: str | None = None,
-    parameters: dict[str, dict[str, Any]] | None = None,
-    *,
-    system_note: _SystemNote | None = None,
-):
-    """把普通函数变成 [`Tool`][pie.Tool]：类型注解自动生成参数 schema。
-
-    三种写法都行：`@tool`（裸用）/ `@tool()` / `@tool(name="…", description="…")`。
-    `parameters` 传入时按参数名覆盖自动生成的结果（例：给某个字段补 `"enum"`）。
-    """
-
-    # `@tool` 裸用（不带括号）时 Python 把被装饰的函数当**第一个位置参数**递进来。
-    # 不认这一种会返回 `decorate` 而不是 `Tool`：调用方（pyplugin 宿主 / 绑定）只挑 `Tool` 实例，
-    # 于是那个工具**静默消失**（连一条告警都没有），装饰器必须兼容裸用。
-    # 真踩过 —— 所以裸用必须认。
+def op(name: str | _Handler | None = None, description: str | None = None,
+       parameters: dict[str, dict[str, Any]] | None = None, *,
+       system_note: _SystemNote | None = None, tool: bool | str = False,
+       command: bool | str = False, mcp: bool | str = False, **exports: bool | str):
+    """Declare an operation. Only explicitly requested exports are enabled."""
+    exports.update(tool=tool, command=command, mcp=mcp)
+    for key, value in exports.items():
+        if not (isinstance(value, bool) or isinstance(value, str) and value.strip()):
+            raise ValueError(f"Invalid export {key}: {value!r}")
     direct = name if name is not None and not isinstance(name, str) else None
     tool_name = name if isinstance(name, str) else None
 
@@ -307,7 +287,30 @@ def tool(
             description=desc,
             parameters={"type": "object", "properties": props, "required": required},
             handler=fn,
-            system_note=system_note,
+            system_note=system_note, exports=exports,
         )
 
     return decorate(direct) if direct is not None else decorate
+
+def tool(name: str | _Handler | None = None, description: str | None = None,
+         parameters: dict[str, dict[str, Any]] | None = None, *,
+         system_note: _SystemNote | None = None, tool: bool | str = True,
+         command: bool | str = False, mcp: bool | str = False, **exports: bool | str):
+    return op(name, description, parameters, system_note=system_note, tool=tool,
+              command=command, mcp=mcp, **exports)
+
+
+def _bound(registry, kind, *args, **options):
+    def install(fn):
+        registry.register(fn)
+        return fn.handler
+
+    declaration = (tool if kind == "tool" else op)(*args, **options)
+    if isinstance(declaration, Tool):
+        return install(declaration)
+    return lambda fn: install(declaration(fn))
+
+
+def _listen(registry, topic, handler):
+    registry._listen(topic, handler)
+    return handler

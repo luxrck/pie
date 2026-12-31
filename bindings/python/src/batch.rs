@@ -514,6 +514,29 @@ impl PyPie {
     ///
     /// 它就是 `p.chat(task)` 拿 `.text`；模块级 `pie.run(..)` 是「建一个默认 `Pie` 再调它」的糖。
     /// 要 `texts` / `steps` 就用 `await p.chat(..)`。
+    #[pyo3(signature=(method,**params))]
+    fn apply(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        params: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut pie = self.write()?;
+        let args = params
+            .map(|p| crate::py_to_json(p.as_any()))
+            .transpose()?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let op = pie::Op::parse(method, args).map_err(crate::OpError::new_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let out = pie
+                .apply(op)
+                .await
+                .map_err(|e| crate::OpError::new_err(e.to_string()))?;
+            Python::attach(|py| crate::json_to_py(py, &out.content))
+        })
+        .map(Bound::unbind)
+    }
+    #[cfg(feature = "asyncio")]
     fn run(&self, py: Python<'_>, task: String) -> PyResult<Py<PyAny>> {
         let mut pie = self.write()?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
