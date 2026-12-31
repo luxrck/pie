@@ -17,7 +17,7 @@ $env:Path = "$PWD\.venv-cu\Scripts;$env:Path"
 pie --tools core,exec,cu
 ```
 
-若已在 Pie 配置的 `[python]` 设置 `interpreter`，它会优先于 PATH。可通过 `[tools.defaults.cu]` 中的 `_python` 单独指定该虚拟环境的解释器绝对路径。只需要桌面工具时用 `pie --tools cu`。未显式指定时，`cu` 和 Dive 会优先使用 `$PIE_HOME/envs/dive` 下的解释器，然后查找系统 Python。普通 `exec` 无需安装 Pie 绑定。
+若已在 Pie 配置的 `[python]` 设置 `interpreter`，它会优先于 PATH。可通过 `[tools.defaults."cu/run"]` 中的 `_python` 单独指定该虚拟环境的解释器绝对路径。只需要桌面工具时用 `pie --tools cu`。未显式指定时，`cu` 和 Dive 会优先使用 `$PIE_HOME/envs/dive` 下的解释器，然后查找系统 Python。普通 `exec` 无需安装 Pie 绑定。
 
 模型传入 `code` 和可选的 `timeout_seconds`。以下代码可以分次在 `cu` 执行。
 
@@ -58,7 +58,7 @@ let registry = pie_cu::tool::from_spec(Some("core,exec,cu"), registry)?;
 pie.tools(registry)?;
 ```
 
-也可以直接用 `pie_cu::tool::register(registry, "desktop")` 自定义工具名，解释器内仍用 `cu`。
+也可以直接用 `pie_cu::tool::from_spec(Some("cu as desktop"), registry)?` 自定义工具名，解释器内仍用 `cu`。
 
 在有图形桌面、tkinter 及上述依赖的环境，可运行 `cargo test -p pie-cu --no-default-features --features tool --lib cu_observes_a_real_fixture_window -- --ignored`。
 

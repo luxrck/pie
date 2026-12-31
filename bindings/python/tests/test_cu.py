@@ -451,3 +451,115 @@ def test_menu_change_rejects_keys_and_text(tool_namespace):
         check(menu("Delete"), before, None, dict(action="key", key="enter"))
     with pytest.raises(ValueError, match="菜单"):
         check(before, before, None, dict(action="type", text="draft"))
+
+
+def test_extension_exports():
+    import pie
+
+    extension = cu.extension()
+    assert extension.name == "cu"
+    assert extension.exports("tool") == {"cu": "cu/run"}
+    assert extension.exports("command") == {}
+    ops = ("status", "apps", "windows", "open", "observe", "act")
+    expected = {f"cu__{name}": f"cu/{name}" for name in ops}
+    assert extension.exports("mcp") == expected
+    assert pie.Registry.from_spec("cu").exports("mcp") == expected
+    assert pie.Registry.from_spec("cu/run as desktop").names() == ["desktop"]
+    assert pie.Registry.from_spec("core").exports("mcp") == {}
+
+
+@pytest.fixture
+def cu_session(tmp_path, monkeypatch):
+    import pie
+    from pathlib import Path
+
+    fake = Path(__file__).resolve().parents[3] / "crates/dive/tests/fake"
+    monkeypatch.setenv("PIE_HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(fake))
+    monkeypatch.setenv("DIVE_FIXTURE_FAULT", "desktop")
+    config = pie.Config()
+    config.model = "offline"
+    config.api_key = "test"
+    registry = pie.Registry()
+    registry.merge(cu.extension())
+    return lambda: pie.Session.ephemeral(config, pie.LlmClient(config), registry)
+
+
+def test_structured_desktop(cu_session, tmp_path):
+    import pie
+
+    session = cu_session()
+    assert "press" in session.apply("cu/status")["actions"]
+    assert session.apply("cu/apps", query="ble") == {"apps": ["Blender"]}
+    assert len(session.apply("cu/windows", query="editor")["windows"]) == 2
+    with pytest.raises(pie.OpError):
+        session.apply("cu/observe", app="Blender", image=False)
+    with pytest.raises(pie.OpError):
+        session.apply("cu/observe", window="30:33")
+    first = session.apply("cu/open", name="Editor")
+    assert first.attachments and first.content["scope"] == "app"
+    old = first.content["snapshot"]
+    view = session.apply("cu/observe", app="Editor", image=False, query="23", limit=1)
+    assert view["settled"] and len(view["elements"]) == 1
+    target = view["elements"][0]
+    assert target["window"] == "20:23" and target["id"] == view["snapshot"] + ":0"
+    assert "node" not in target
+    for other, token in [(session, old), (cu_session(), view["snapshot"])]:
+        with pytest.raises(pie.OpError, match="stale_snapshot"):
+            other.apply("cu/act", snapshot=token, actions=[dict(action="wait", ms=0)])
+    with pytest.raises(pie.OpError):
+        session.apply("cu/act", snapshot=view["snapshot"], actions=[dict(action="press", node="raw")])
+    with pytest.raises(pie.OpError):
+        session.apply("cu/act", snapshot=view["snapshot"], actions=[dict(action="open", target="Editor")])
+    result = session.apply("cu/act", snapshot=view["snapshot"],
+                           actions=[dict(action="press", element=target["id"])])
+    assert result["completed"] == 1 and result["snapshot"] != view["snapshot"]
+    assert (tmp_path / "actions").read_text() == "20:23 press\n"
+    screen = session.apply("cu/observe", image=False)
+    assert screen["scope"] == "screen"
+    assert screen["elements"][0]["window"] == "10:11"
+
+
+def test_structured_batch(cu_session, monkeypatch, tmp_path):
+    import pie
+
+    monkeypatch.setenv("DIVE_FIXTURE_FAULT", "mouse")
+    session = cu_session()
+    result = session.apply("cu/observe", window="17:42", tree=False)
+    assert result.attachments and "elements" not in result.content
+    token = result.content["snapshot"]
+    actions = [dict(action="click", x=23, y=42, button="right"),
+               dict(action="drag", x1=23, y1=42, x2=60, y2=80, modifiers=["shift"]),
+               dict(action="scroll", x=23, y=42, dy=-4),
+               dict(action="wait", ms=1), dict(action="key", key="fail"),
+               dict(action="type", text="do not send")]
+    with pytest.raises(pie.OpError) as caught:
+        session.apply("cu/act", snapshot=token, actions=actions)
+    output = caught.value.output
+    assert output.content["failed_index"] == output.content["completed"] == 4, output.content
+    assert output.content["error"] == "key refused" and output.attachments
+    assert (tmp_path / "actions").read_text().splitlines() == [
+        "move", "click right 1", "move", "drag", "move", "scroll"]
+    token = output.content["snapshot"]
+    result = session.apply("cu/act", snapshot=token, observe=False,
+                           actions=[dict(action="type", text="hello")])
+    assert result == {"completed": 1}
+    with pytest.raises(pie.OpError, match="stale_snapshot"):
+        session.apply("cu/act", snapshot=token, actions=[dict(action="wait", ms=1)])
+
+
+def test_mcp_only_and_aliases():
+    import pie
+
+    config = pie.Config()
+    config.update({"mcp": {"spec": ["cu/windows as list_windows", "cu/act"]}})
+    assert config.to_dict()["mcp"]["spec"] == ["cu/windows as list_windows", "cu/act"]
+    registry = pie.Registry.from_spec("", config)
+    assert registry.names() == []
+    assert registry.exports("mcp") == {"list_windows": "cu/windows", "cu__act": "cu/act"}
+    schemas = {r["name"]: r["inputSchema"] for r in registry.specs("mcp")}
+    assert schemas.keys() == registry.exports("mcp").keys()
+    assert set(schemas["cu__act"]["required"]) == {"snapshot", "actions"}
+    assert "code" not in schemas["cu__act"]["properties"]
+    assert set(schemas["list_windows"]["properties"]) == {"query"}
+    assert len(cu.extension().specs()) == 1

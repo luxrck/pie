@@ -205,7 +205,11 @@ impl Registry {
         *self = next;
         Ok(())
     }
-    pub(crate) fn filter(&mut self, kind: &str, spec: &[String]) -> Result<(), String> {
+    /// Narrow a single export without removing the canonical operations.
+    pub fn filter(&mut self, kind: &str, spec: &[String]) -> Result<(), String> {
+        if !matches!(kind, "tool" | "mcp" | "command") {
+            return Err(format!("未知出口 {kind}"));
+        }
         let mut next = self.clone();
         next.operations.clear();
         next.selected |= kind == "tool";

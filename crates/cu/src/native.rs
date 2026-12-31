@@ -1,5 +1,6 @@
 //! Local desktop observation and input. Each call resolves its target afresh.
 //! Pointer coordinates default to desktop units. Pass a Frame to use screenshot pixels.
+use crate::{Button, Modifier};
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,8 @@ pub use platform::{input_stamp, window_class};
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use platform::{
-    activate_window, application, editor_focus_at, input_focus, privacy_masks, secure_fields,
+    activate_window, application, editor_focus_at, input_focus, installed, privacy_masks,
+    secure_fields,
 };
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "cursor.rs"]
@@ -126,25 +128,6 @@ pub struct Tree {
     pub window: Window,
     pub nodes: Vec<Node>,
     pub truncated: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Button {
-    #[default]
-    Left,
-    Right,
-    Middle,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Modifier {
-    Ctrl,
-    Shift,
-    Alt,
-    Cmd,
-    Win,
 }
 
 fn single_click() -> u8 {

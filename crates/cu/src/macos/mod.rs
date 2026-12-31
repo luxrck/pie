@@ -8,7 +8,7 @@ pub use accessibility::{privacy_masks, secure_fields};
 mod background;
 mod capture;
 pub(super) mod cursor;
-pub use apps::{application, launch_app, open};
+pub use apps::{application, installed, launch_app, open};
 use background::{background_web_editor, insert_text, route_pointer};
 pub(crate) use capture::Capture;
 pub use capture::capture;

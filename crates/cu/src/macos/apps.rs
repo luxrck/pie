@@ -10,6 +10,38 @@ pub(super) fn open_command(target: OpenTarget<'_>) -> std::process::Command {
     cmd
 }
 
+/// Visit application folders, including Utilities, without descending into bundles or symlinks.
+pub fn installed() -> Result<Vec<String>> {
+    use std::path::PathBuf;
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join("Applications"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = dir.read_dir() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("app"))
+            {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.insert(stem.to_owned());
+                }
+            } else if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 pub fn launch_app(name: &str) -> Result<()> {
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-g", "-a", name])

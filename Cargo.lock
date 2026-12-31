@@ -3814,6 +3814,7 @@ dependencies = [
 name = "pie-cu"
 version = "2.0.0"
 dependencies = [
+ "base64 0.22.1",
  "block2",
  "clap",
  "core-foundation",
@@ -3832,6 +3833,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "pie-core",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",

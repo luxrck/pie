@@ -425,8 +425,9 @@ async fn run(args: Args) -> Result<(), String> {
     }
     let script = PythonRepl::new()
         .init(format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             pie_cu::tool::INIT,
+            pie_cu::tool::RUNTIME,
             include_str!("dive.py")
         ))
         .script();

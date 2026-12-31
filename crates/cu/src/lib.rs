@@ -7,6 +7,29 @@ pub use native::*;
 #[cfg(feature = "tool")]
 pub mod tool;
 
+#[cfg(any(feature = "native", feature = "tool"))]
+#[cfg_attr(feature = "tool", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[cfg(any(feature = "native", feature = "tool"))]
+#[cfg_attr(feature = "tool", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Cmd,
+    Win,
+}
+
 // Both feature sets build independently. Keep the parser and the model's
 // list of special keys in sync without pulling the native backend into Dive.
 #[cfg(any(feature = "native", feature = "tool"))]

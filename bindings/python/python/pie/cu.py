@@ -100,6 +100,16 @@ def editor_focus_at(window: dict, x: int, y: int) -> bool | None:
     return check(window, x, y) if check else None
 
 
+def extension():
+    """Build a named Registry with the cu tool and six structured MCP exports."""
+    return _rs._cu_extension()
+
+
+def installed() -> list[str]:
+    """Discover applications in the platform catalog without launching them."""
+    return _rs._cu_installed()
+
+
 def apps() -> list[str]:
     """Applications with visible windows, in stacking order."""
     return list(dict.fromkeys(w["app"] for w in windows()))

@@ -587,6 +587,8 @@ answer = await task
 
 ## 具名扩展
 
+[CU 扩展](cu.md#cu-扩展与-mcp-导出) 可用 `tools.merge(pie.cu.extension())` 安装。`tools.specs()` 列出模型工具，`tools.specs("mcp")` 返回 MCP 工具声明，`tools.exports("mcp")` 返回导出名到规范名的映射。注册不会启动 MCP Server。
+
 ```python
 memory = pie.Registry(name="memory")
 

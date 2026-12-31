@@ -1,6 +1,11 @@
 //! 按需启用的桌面工具。Python SDK 只在解释器启动时导入。
 use pie_core::{repl::PythonRepl, tools::Registry};
 
+mod ops;
+
+/// Desktop sampling, routing and settling shared with Dive.
+pub const RUNTIME: &str = include_str!("runtime.py");
+
 /// 桌面工具与 Dive 共用的 pie.cu 初始化代码。
 pub const INIT: &str = include_str!("cu.py");
 
@@ -48,33 +53,48 @@ pub fn default_python() -> String {
     }
 }
 
-pub fn register(registry: Registry, name: &str) -> Registry {
-    PythonRepl::new()
-        .fallback_interpreter(default_python())
+/// Build the same named extension for the CLI and the Python SDK.
+pub fn extension(python: String) -> Registry {
+    let mut cu = PythonRepl::new()
+        .fallback_interpreter(python.clone())
         .description(DESCRIPTION)
         .init(INIT)
         .system_note(system_note())
         .send_images(true)
-        .register(registry, name)
+        .register_as(Registry::new("cu"), "run", "cu");
+    ops::install(&mut cu, python);
+    cu
 }
 
-/// 在解析工具清单前调用，保留已安装的同名扩展。
-pub fn for_spec(registry: Registry, spec: Option<&str>) -> Registry {
-    if registry.get("cu").is_none()
-        && spec.is_some_and(|s| {
-            s.split(',')
-                .any(|name| name.split_whitespace().next() == Some("cu"))
-        })
+/// An MCP-only selection must never install the Python code runner.
+pub fn for_spec(
+    mut registry: Registry,
+    spec: Option<&str>,
+    mcp: Option<&[String]>,
+) -> Result<Registry, String> {
+    let selected = spec.unwrap_or_default().split(',').any(|token| {
+        matches!(
+            token.split_whitespace().next(),
+            Some("cu" | "cu/run" | "cu/*")
+        )
+    });
+    if selected && registry.get("cu").is_none() && registry.operation("cu/run").is_none() {
+        registry.merge(extension(default_python()))?;
+    } else if mcp.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.trim_start().starts_with("cu/"))
+    }) && !registry.operations().any(|op| op.owner == "cu")
     {
-        register(registry, "cu")
-    } else {
-        registry
+        let mut cu = Registry::new("cu");
+        ops::install(&mut cu, default_python());
+        registry.merge(cu)?;
     }
+    Ok(registry)
 }
 
-/// 供 SDK 直接构造包含可选桌面工具的工具集。
 pub fn from_spec(spec: Option<&str>, registry: Registry) -> Result<Registry, String> {
-    pie_core::tools::tools_from_spec(spec, for_spec(registry, spec))
+    pie_core::tools::tools_from_spec(spec, for_spec(registry, spec, None)?)
 }
 
 #[cfg(test)]
@@ -104,6 +124,35 @@ mod tests {
     }
 
     #[test]
+    fn structured_exports_are_independent_of_model_tools() {
+        let mut config = pie_core::Config::default();
+        config.mcp.spec = Some(vec![
+            "cu/windows as list_windows".into(),
+            "cu/observe".into(),
+        ]);
+        let mut registry = for_spec(Registry::default(), None, config.mcp.spec.as_deref()).unwrap();
+        registry.configure(&config).unwrap();
+        assert!(registry.operation("cu/run").is_none());
+        assert!(registry.names().is_empty());
+        assert_eq!(
+            registry.resolve("mcp", "list_windows").unwrap().name(),
+            "cu/windows"
+        );
+        assert!(registry.resolve("mcp", "cu__observe").is_some());
+        assert!(registry.resolve("mcp", "cu__act").is_none());
+        let full = from_spec(Some("cu/*"), Registry::default()).unwrap();
+        assert_eq!(full.get("cu").unwrap().name, "cu/run");
+        assert_eq!(
+            full.operations()
+                .filter(|r| r.alias("mcp").is_some())
+                .count(),
+            6
+        );
+        assert!(full.resolve("mcp", "cu__run").is_none());
+        assert!(full.resolve("tool", "cu__act").is_none());
+    }
+
+    #[test]
     fn cu_is_opt_in() {
         let default = Registry::builtins(Default::default());
         assert!(
@@ -129,7 +178,7 @@ mod tests {
                 .description,
             "custom"
         );
-        let renamed = register(default.clone(), "desktop");
+        let renamed = from_spec(Some("cu as desktop"), default.clone()).unwrap();
         assert_eq!(
             from_spec(Some("desktop"), renamed).unwrap().names(),
             vec!["desktop"]

@@ -120,30 +120,41 @@ impl PythonRepl {
 
     /// 按工具名注册独立 REPL，Python 端的变量名由 init 决定。
     pub fn register(self, registry: Registry, name: &str) -> Registry {
-        assert!(crate::tools::valid_tool_name(name), "无效的工具名: {name}");
+        self.register_as(registry, name, name)
+    }
+
+    /// Register a canonical operation with a separate model-facing name.
+    pub fn register_as(self, mut registry: Registry, name: &str, alias: &str) -> Registry {
+        use crate::tools::Export;
         let (_, parameters) = crate::tools::schema_of::<ReplArgs>();
         let script: Arc<str> = self.script().into();
         let interpreter = self.interpreter;
         let fallback = self.fallback_interpreter;
         let send_images = self.send_images;
-        let registry = registry.dynamic(
-            name,
-            &self.description,
-            parameters,
-            Arc::new(move |args, ctx| {
-                let script = script.clone();
-                let interpreter = interpreter.clone();
-                let fallback = fallback.clone();
-                Box::pin(async move {
-                    let mut args: ReplArgs = serde_json::from_value(args)
-                        .map_err(|e| OpError(format!("参数解析失败: {e}")))?;
-                    args._python = args._python.or(interpreter);
-                    args.run(ctx, &script, send_images, fallback.as_deref())
-                        .await
-                })
-            }),
-        );
-        registry.with_static_note(name, self.system_note)
+        let slot = alias.to_owned();
+        let name = registry
+            .define(
+                name,
+                &self.description,
+                parameters,
+                Arc::new(move |args, mut ctx| {
+                    // Keep the child directory and spill prefix flat for namespaced operations.
+                    ctx.call.name.clone_from(&slot);
+                    let script = script.clone();
+                    let interpreter = interpreter.clone();
+                    let fallback = fallback.clone();
+                    Box::pin(async move {
+                        let mut args: ReplArgs = serde_json::from_value(args)
+                            .map_err(|e| OpError(format!("参数解析失败: {e}")))?;
+                        args._python = args._python.or(interpreter);
+                        args.run(ctx, &script, send_images, fallback.as_deref())
+                            .await
+                    })
+                }),
+                [("tool".into(), Export::Alias(alias.into()))].into(),
+            )
+            .expect("工具已存在或无效");
+        registry.with_static_note(&name, self.system_note)
     }
 }
 

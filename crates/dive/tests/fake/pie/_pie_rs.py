@@ -480,3 +480,7 @@ def _cu_foreground_act(window, action):
     with (home / "actions").open("a") as log:
         print(method, file=log)
     return dict(via="send_input")
+
+
+def _cu_installed():
+    return ["Editor", "Blender", "Terminal"]

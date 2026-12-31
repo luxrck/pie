@@ -73,6 +73,14 @@ fn catalog() -> windows::core::Result<Vec<Entry>> {
     }
 }
 
+pub fn installed() -> Result<Vec<String>> {
+    let entries = std::thread::spawn(catalog)
+        .join()
+        .map_err(|_| "catalog_unavailable".to_owned())?
+        .map_err(|e| e.to_string())?;
+    Ok(entries.into_iter().map(|entry| entry.name).collect())
+}
+
 fn registered(exe: &str) -> Option<String> {
     let key = HSTRING::from(format!(
         r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"

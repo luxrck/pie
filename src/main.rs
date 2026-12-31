@@ -528,7 +528,7 @@ fn build_registry(
     let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
     // 工具清单：`--tools`（命令行）> 配置 `[tools] spec` > 默认集。
     let spec = effective_spec(cli.tools.as_deref(), config);
-    let registry = pie_cu::tool::for_spec(registry, spec.as_deref());
+    let registry = pie_cu::tool::for_spec(registry, spec.as_deref(), config.mcp.spec.as_deref())?;
     // 配置里的清单是**静态**的：不认识的 token 会按 `--tools` 语法落进 shell 子命令白名单
     // （`["core","tsak"]` 静默变成「只有受限 bash、只许 tsak」）→ 拼错得看得见。
     if cli.tools.is_none()

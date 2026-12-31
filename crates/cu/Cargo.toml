@@ -20,7 +20,7 @@ native = [
     "dep:objc2-app-kit", "dep:core-foundation", "dep:core-graphics",
     "dep:image", "dep:windows",
 ]
-tool = ["dep:pie-core"]
+tool = ["dep:pie-core", "dep:serde", "dep:serde_json", "dep:tokio", "dep:base64", "dep:schemars"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
@@ -28,6 +28,9 @@ image.workspace = true
 serde_json.workspace = true
 
 [dependencies]
+tokio = { workspace = true, optional = true, features = ["sync", "time", "macros"] }
+base64 = { workspace = true, optional = true }
+schemars = { version = "1", optional = true }
 image = { optional = true, version = "0.25", default-features = false, features = ["png"] }
 pie-core = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }

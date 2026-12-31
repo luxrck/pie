@@ -4,6 +4,56 @@
 
 [普通桌面工具](repl-tool.md) 和 [Dive](dive.md) 在各自的持久 IPython 中通过 `pie.cu` 使用同一个原生后端。`tool` feature 提供工具注册和初始化脚本，实际的原生代码编入现有 Python 扩展。
 
+## CU 扩展与 MCP 导出
+
+`cu.extension()` 返回名为 `cu` 的 Registry。注册本身不采集桌面。模型工具 `cu` 对应 `cu/run`，保留独立的持久 IPython。下面六个结构化操作只声明 MCP 出口，使用单独的 JSON 工作进程，不能传入 Python 代码。每个会话独立维护当前观察、输入目标和采集资源。
+
+| Op | 默认 MCP 名称 | 用途 |
+|---|---|---|
+| `cu/status` | `cu__status` | 查看平台、权限、主显示器和后台输入限制 |
+| `cu/apps` | `cu__apps` | 按 `query` 筛选可见应用及系统目录中的应用 |
+| `cu/windows` | `cu__windows` | 按 `query` 筛选应用名或窗口标题 |
+| `cu/open` | `cu__open` | 按 `name` 选择或启动应用，返回该进程的首次观察 |
+| `cu/observe` | `cu__observe` | 观察指定 `window` 或运行中的 `app`，两者都省略时观察主显示器 |
+| `cu/act` | `cu__act` | 按 `snapshot` 串行投递 `actions`，默认等待界面稳定并返回下一次观察 |
+
+`cu/apps` 在 macOS 查找系统和用户的 Applications 目录，在 Windows 查询 Shell 的 AppsFolder。它与只枚举可见应用的 Python 函数 `cu.apps()` 用途不同。应用可能在其他目录安装。只读观察不会启动应用。
+
+仅注册结构化出口时可配置以下内容。用具体规范名替换通配符即可缩小范围，例如 `spec = ["cu/status", "cu/windows", "cu/observe"]`。MCP 筛选只控制导出，受信任的 SDK 仍可通过规范名调用已注册的 Op。
+
+```toml
+[mcp]
+spec = ["cu/*"]
+```
+
+Python 宿主可以这样检查声明、解析导出名并调用。这里直接在本地使用 Pie 的操作接口，尚未提供 MCP 传输服务。外部请求只应从筛选后的导出表解析，禁止把客户端给出的任意名称直接传入 `apply`。
+
+```python
+import pie
+from pie import cu
+
+config = pie.Config()
+config.update({"mcp": {"spec": ["cu/*"]}})
+registry = pie.Registry.from_spec("", config)
+print(registry.specs("mcp"))
+methods = registry.exports("mcp")
+session = pie.Session.ephemeral(config, pie.LlmClient(config), registry)
+windows = session.apply(methods["cu__windows"], query="Editor")["windows"]
+if len(windows) == 1:
+    view = session.apply(methods["cu__observe"], window=windows[0]["id"], image=False)
+    print(view["elements"])
+    refreshed = session.apply(methods["cu__act"], snapshot=view["snapshot"],
+                              actions=[{"action": "wait", "ms": 100}])
+```
+
+需要同时安装模型工具时，直接用 `registry.merge(cu.extension())` 合并到空注册表或内置工具表，或使用 `--tools cu`。显式配置的 `[python] interpreter` 优先。`cu.extension()` 默认使用当前 Python 解释器，CLI 与 `from_spec` 默认使用 Dive 环境或系统 Python。解释器需要安装匹配的 Pie 绑定。
+
+观察时可传 `image=False` 只取控件表，或 `tree=False` 只取图。两者不能同时关闭。`query` 和 `limit` 控制可见控件表，最多 150 行。带图时 SDK 返回 `pie.Output`，从 `content` 读取快照，从 `attachments` 读取遮挡已知密码区域的 PNG。新观察替换旧快照，控件使用完整 ID，坐标使用对应截图像素。纯控件树模式下可用 `press`、受支持的 `focus` 和经过焦点确认的键盘输入，不能使用指针动作。
+
+`actions` 是 1 到 64 个带 `action` 字段的对象。支持 `press`、`focus`、`move`、`click`、`drag`、`scroll`、`key`、`type` 和 `wait`。例如双击可以传 `{"action":"click","x":40,"y":80,"count":2}`。参数见 `registry.specs("mcp")`。后台输入沿用各平台的限制。每次请求最多等待 60 秒。
+
+动作开始投递后消耗快照。成功时 `completed` 表示完整执行的动作数，实际效果需检查新画面和 `settled`。失败时从 `pie.OpError.output.content` 查看 `completed`、从零开始的 `failed_index` 和错误信息。投递失败后默认也尝试返回新观察。错误或超时可能已有部分输入生效，勿重放整批。传 `observe=False` 时不自动取新画面，下次操作前须再次观察。
+
 ## 原生实现
 
 [macOS](../crates/cu/src/macos/) 和 [Windows](../crates/cu/src/windows/) 按相同的职责组织。各自的 `mod.rs` 负责窗口、控件树和输入，`apps.rs` 查找及启动应用，`background.rs` 处理后台输入，`capture.rs` 负责截图和持续采集，`cursor.rs` 负责显示虚拟指针。

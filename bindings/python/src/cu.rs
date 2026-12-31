@@ -461,9 +461,26 @@ impl Stream {
     }
 }
 
+#[pyfunction]
+fn _cu_extension(py: Python<'_>) -> PyResult<crate::tools::PyRegistry> {
+    let python = py.import("sys")?.getattr("executable")?.extract()?;
+    Ok(crate::tools::PyRegistry {
+        inner: cu::tool::extension(python),
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[pyfunction]
+fn _cu_installed(py: Python<'_>) -> PyResult<Vec<String>> {
+    py.detach(cu::installed).map_err(PyRuntimeError::new_err)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_refresh_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_status, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_extension, m)?)?;
+    #[cfg(any(windows, target_os = "macos"))]
+    m.add_function(wrap_pyfunction!(_cu_installed, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_windows, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_tree, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_screenshot, m)?)?;

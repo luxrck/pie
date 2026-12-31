@@ -173,8 +173,7 @@ pub(crate) fn registry_from_py(
         return Ok(Registry::empty(config.tool_defaults()));
     };
     if let Ok(spec) = value.extract::<String>() {
-        return pie_cu::tool::from_spec(Some(&spec), Registry::builtins(config.tool_defaults()))
-            .map_err(PyValueError::new_err);
+        return selected_tools(Some(&spec), config).map_err(PyValueError::new_err);
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
         return Ok(reg.borrow().inner.clone());
@@ -184,12 +183,21 @@ pub(crate) fn registry_from_py(
     ))
 }
 
-pub(crate) fn configured_tools(config: &pie::config::Config) -> PyResult<Registry> {
-    pie_cu::tool::from_spec(
-        config.tools.spec_joined().as_deref(),
+fn selected_tools(spec: Option<&str>, config: &pie::config::Config) -> Result<Registry, String> {
+    let registry = pie_cu::tool::for_spec(
         Registry::builtins(config.tool_defaults()),
-    )
-    .map_err(PyValueError::new_err)
+        spec,
+        config.mcp.spec.as_deref(),
+    )?;
+    let mut registry = pie::tools::tools_from_spec(spec, registry)?;
+    if let Some(spec) = config.mcp.spec.as_deref() {
+        registry.filter("mcp", spec)?;
+    }
+    Ok(registry)
+}
+
+pub(crate) fn configured_tools(config: &pie::config::Config) -> PyResult<Registry> {
+    selected_tools(config.tools.spec_joined().as_deref(), config).map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "Registry", module = "pie")]
@@ -258,10 +266,12 @@ impl PyRegistry {
     #[staticmethod]
     #[pyo3(signature = (spec, config=None))]
     fn from_spec(spec: &str, config: Option<&PyConfig>) -> PyResult<Self> {
-        let defaults = config.map(|c| c.inner.tool_defaults()).unwrap_or_default();
         Ok(Self {
-            inner: pie_cu::tool::from_spec(Some(spec), Registry::builtins(defaults))
-                .map_err(PyValueError::new_err)?,
+            inner: match config {
+                Some(config) => selected_tools(Some(spec), &config.inner),
+                None => pie_cu::tool::from_spec(Some(spec), Registry::builtins(Default::default())),
+            }
+            .map_err(PyValueError::new_err)?,
         })
     }
 
@@ -269,9 +279,28 @@ impl PyRegistry {
         self.inner.names().iter().map(|n| n.to_string()).collect()
     }
 
-    /// 发给模型的 `tools` 数组（OpenAI 线上形状），可直接拿去自查工具 schema。
-    fn specs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        crate::to_py(py, &self.inner.specs())
+    /// Model tools by default, or the MCP tools/list entries for this registry.
+    #[pyo3(signature = (kind="tool"))]
+    fn specs(&self, py: Python<'_>, kind: &str) -> PyResult<Py<PyAny>> {
+        match kind {
+            "tool" => crate::to_py(py, &self.inner.specs()),
+            "mcp" => {
+                let specs: Vec<_> = self
+                    .inner
+                    .operations()
+                    .filter_map(|reg| {
+                        let name = reg.alias("mcp")?;
+                        Some(serde_json::json!({
+                            "name": name,
+                            "description": reg.definition.description,
+                            "inputSchema": reg.definition.parameters,
+                        }))
+                    })
+                    .collect();
+                crate::to_py(py, &specs)
+            }
+            _ => Err(PyValueError::new_err(format!("未知工具出口: {kind}"))),
+        }
     }
 
     #[pyo3(signature = (declaration=None, *, name=None, description=None, parameters=None, handler=None, system_note=None, **exports))]

@@ -1,7 +1,7 @@
 //! Win32 window enumeration, UI Automation and input.
 use super::*;
 mod apps;
-pub use apps::{application, launch_app, open};
+pub use apps::{application, installed, launch_app, open};
 mod background;
 pub(super) mod cursor;
 pub(super) use background::Editor;
