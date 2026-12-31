@@ -173,12 +173,12 @@ pub fn activate_window(w: &Window) -> Result<()> {
 
 /// Input is already in desktop units. Validate the full observed identity
 /// before the foreground backend checks occlusion and performs SendInput.
-pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
-    if matches!(action, Action::Open { .. } | Action::Wait { .. }) || action.target().is_some() {
-        return Err("window_action_required".into());
-    }
-    action.validate(Some(&w.id))?;
-    InputState::default().execute(&Desktop::connect()?, w, action)
+pub(super) fn foreground_act(
+    w: &Window,
+    action: &Action,
+    input: &mut InputState,
+) -> Result<Receipt> {
+    input.execute(&Desktop::connect()?, w, action)
 }
 
 pub fn status() -> Status {
@@ -830,7 +830,7 @@ impl Backend for Desktop {
             if self.background && !IsWindowEnabled(hwnd).as_bool() {
                 return Err("background_target_unavailable".into());
             }
-            if let Some(el) = el {
+            if let Some(el) = el.filter(|_| action.target().is_some()) {
                 if self.background && el.CurrentProcessId().ok() != Some(w.pid as i32) {
                     return Err("background_target_unavailable".into());
                 }
@@ -869,7 +869,7 @@ impl Backend for Desktop {
                 });
             }
             if self.background {
-                return background::perform(self, w, hwnd, action, input);
+                return background::perform(self, w, hwnd, action, input, el);
             }
             for (x, y) in action.points() {
                 if GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) != hwnd {
@@ -882,6 +882,15 @@ impl Backend for Desktop {
                     .automation
                     .GetFocusedElement()
                     .map_err(|_| "focus_unavailable")?;
+                if let Some(expected) = el
+                    && !self
+                        .ui()?
+                        .automation
+                        .CompareElements(expected, &focused)
+                        .is_ok_and(|same| same.as_bool())
+                {
+                    return Err("input_target_changed".into());
+                }
                 if focused
                     .CurrentIsPassword()
                     .map(|v| v.as_bool())
@@ -897,7 +906,7 @@ impl Backend for Desktop {
             } else {
                 None
             };
-            let events = if let Action::Type { text } = action
+            let events = if let Action::Type { text, .. } = action
                 && background::window_class(hwnd) == "ghost_windowclass"
             {
                 // Blender ignores VK_PACKET. Plan the whole string before sending
@@ -946,7 +955,7 @@ impl Backend for Desktop {
                 keys
             } else {
                 let input = background::editor_input(initial_focus.unwrap_or(hwnd), action)?;
-                if let Action::Type { text } = input.as_ref() {
+                if let Action::Type { text, .. } = input.as_ref() {
                     lengths.extend(text.chars().map(|c| c.len_utf16() * 2));
                 }
                 inputs(&input)?
@@ -1200,7 +1209,7 @@ fn layout_text(
 fn inputs(a: &Action) -> Result<Vec<INPUT>> {
     let mut events = vec![];
     match a {
-        Action::Type { text } => {
+        Action::Type { text, .. } => {
             for unit in text.encode_utf16() {
                 events.push(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
                 events.push(keyboard(

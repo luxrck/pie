@@ -27,20 +27,23 @@ fn window() -> Window {
 #[test]
 fn input_state_is_local_to_a_controller_and_survives_waits() {
     let backend = Fake::connect().unwrap();
-    let control = Control::new(true, None);
+    let control = Control::new(true);
     let second_call = control.clone();
-    let other = Control::new(true, None);
+    let other = Control::new(true);
     let mut w = window();
     let post =
         |w: &Window, action: Action| control.run(|input| input.execute(&backend, w, &action));
     post(&w, Action::Move { x: 12, y: 30 }).unwrap();
-    second_call.act(None, &Action::Wait { ms: 0 }).unwrap();
+    second_call
+        .act(Target::Window(None), &[Action::Wait { ms: 0 }])
+        .unwrap();
     assert_eq!(second_call.pointer(), Some((12, 30)));
     assert_eq!(other.pointer(), None);
     w.title.push('*');
     post(
         &w,
         Action::Type {
+            node: None,
             text: "hello".into(),
         },
     )
@@ -126,6 +129,12 @@ impl Backend for Fake {
             1 => Node {
                 role: "button".into(),
                 name: self.label.get().into(),
+                bounds: Some(Rect {
+                    x: -90,
+                    y: 15,
+                    width: 80,
+                    height: 20,
+                }),
                 enabled: Some(!self.disabled.get()),
                 ..Default::default()
             },
@@ -229,6 +238,74 @@ fn bounded_and_redacted() {
     );
     assert_eq!(b.calls.get(), 0);
 }
+#[test]
+fn element_ids_are_local_to_one_filtered_snapshot() {
+    let raw = scan(&Fake::connect().unwrap(), &window(), 1).unwrap();
+    let first = raw.snapshot(Some(100), 150, "").unwrap();
+    let next = raw.snapshot(None, 1, "accept").unwrap();
+    let token = format!("{}:0", first.id);
+    let row = first.element(&token).unwrap();
+    assert_eq!(row.rect, Some([5, 2, 40, 10]));
+    assert_eq!(row.id, raw.nodes[1].id);
+    assert_eq!(next.element(&token).unwrap_err(), "stale_element");
+    assert_eq!(
+        first.element(&format!("{}:1", first.id)).unwrap_err(),
+        "disabled_node"
+    );
+    for invalid in [
+        "",
+        "-1",
+        "+0",
+        "00",
+        " 0",
+        "0:0",
+        "100000000000000000000000",
+    ] {
+        assert!(first.element(&format!("{}:{invalid}", first.id)).is_err());
+    }
+}
+
+#[test]
+fn guarded_click_and_write_never_follow_a_reused_row() {
+    let backend = Fake::connect().unwrap();
+    let w = window();
+    let tree = scan(&backend, &w, 1).unwrap();
+    let id = tree.nodes[1].id.clone();
+    let mut state = InputState::default();
+    let click = |x| Action::Click {
+        node: Some(id.clone()),
+        x,
+        y: 20,
+        button: Button::Left,
+        count: 1,
+        modifiers: vec![],
+    };
+    state.execute(&backend, &w, &click(-80)).unwrap();
+    assert_eq!(
+        state.execute(&backend, &w, &click(40)).unwrap_err(),
+        "stale_node"
+    );
+    let write = Action::Type {
+        node: Some(id.clone()),
+        text: "draft".into(),
+    };
+    assert_eq!(
+        state.execute(&backend, &w, &write).unwrap_err(),
+        "input_target_changed"
+    );
+    backend.disabled.set(true);
+    assert_eq!(
+        state.execute(&backend, &w, &click(-80)).unwrap_err(),
+        "disabled_node"
+    );
+    backend.label.set("Discard");
+    assert_eq!(
+        state.execute(&backend, &w, &click(-80)).unwrap_err(),
+        "stale_node"
+    );
+    assert_eq!(backend.calls.get(), 1);
+}
+
 #[test]
 fn revalidate_across_independent_calls() {
     let t = scan(&Fake::connect().unwrap(), &window(), 1).unwrap();
@@ -372,17 +449,29 @@ fn shortcuts() {
 #[test]
 fn wait_and_batch_preflight() {
     let start = std::time::Instant::now();
-    let receipts = act_many(None, &[Action::Wait { ms: 1 }, Action::Wait { ms: 5 }]).unwrap();
+    let receipts = Control::default()
+        .act(
+            Target::Window(None),
+            &[Action::Wait { ms: 1 }, Action::Wait { ms: 5 }],
+        )
+        .unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_millis(6));
     assert_eq!(receipts.len(), 2);
     assert_eq!(receipts[0].window, None);
-    assert!(act_many(None, &[]).is_err());
+    assert!(Control::default().act(Target::Window(None), &[]).is_err());
     let actions = [Action::Move { x: 0, y: 0 }, Action::Wait { ms: 10001 }];
     assert_eq!(
-        act_many(Some("missing"), &actions).unwrap_err(),
+        Control::default()
+            .act(Target::Window(Some("missing")), &actions)
+            .unwrap_err(),
         "action[1]: invalid_wait"
     );
-    assert_eq!(act(None, &actions[0]).unwrap_err(), "window_required");
+    assert_eq!(
+        Control::default()
+            .act(Target::Window(None), &actions[..1])
+            .unwrap_err(),
+        "action[0]: window_required"
+    );
 }
 #[test]
 fn open_accepts_only_app_names_and_paths() {
@@ -426,16 +515,19 @@ fn frame_maps_pixels_after_move_and_rejects_resize() {
 
 #[test]
 fn frame_batch_fails_before_dispatch() {
-    let control = Control::new(false, Some("42:9/200x90/400x180".parse().unwrap()));
-    let w = Some("42:9");
+    let control = Control::default();
+    let frame = "42:9/200x90/400x180".parse().unwrap();
+    let w = Target::Frame("42:9", &frame);
     let first = Action::Move { x: 1, y: 2 };
     assert_eq!(
-        control.validate(Some("42:8"), &first).unwrap_err(),
+        control
+            .validate(Target::Frame("42:8", &frame), &first)
+            .unwrap_err(),
         "frame_window_mismatch"
     );
     let second = Action::Move { x: 400, y: 3 };
     assert_eq!(
-        control.act_many(w, &[first, second]).unwrap_err(),
+        control.act(w, &[first, second]).unwrap_err(),
         "action[1]: outside_frame"
     );
     assert_eq!(
@@ -450,18 +542,20 @@ fn frame_batch_fails_before_dispatch() {
 
 #[test]
 fn background_never_launches_or_activates_an_app() {
-    let control = Control::new(true, None);
+    let control = Control::new(true);
     let open = Action::Open {
         target: "PieCUFixture".into(),
     };
     assert_eq!(
-        control.validate(Some("42:9"), &open).unwrap_err(),
+        control
+            .validate(Target::Window(Some("42:9")), &open)
+            .unwrap_err(),
         "background_open_unsupported"
     );
     #[cfg(not(any(windows, target_os = "macos")))]
     assert_eq!(
         control
-            .validate(Some("42:9"), &Action::Move { x: 0, y: 0 })
+            .validate(Target::Window(Some("42:9")), &Action::Move { x: 0, y: 0 })
             .unwrap_err(),
         "background_unsupported"
     );
@@ -497,7 +591,7 @@ fn capture_size_and_frame_validation() {
 }
 
 #[test]
-fn session_checks_stream_before_each_step_and_preflights_batch() {
+fn control_checks_stream_before_each_step_and_preflights_batch() {
     let checks = Cell::new(0);
     let guard = || {
         checks.set(checks.get() + 1);
@@ -509,7 +603,7 @@ fn session_checks_stream_before_each_step_and_preflights_batch() {
     };
     let control = Control::default();
     let result = control.batch(
-        None,
+        Target::Window(None),
         &[
             Action::Wait { ms: 0 },
             Action::Wait {
@@ -521,7 +615,7 @@ fn session_checks_stream_before_each_step_and_preflights_batch() {
     assert_eq!(result.unwrap_err(), "action[1]: invalid_wait");
     assert_eq!(checks.get(), 0);
     let result = control.batch(
-        None,
+        Target::Window(None),
         &[
             Action::Wait { ms: 0 },
             Action::Wait { ms: 0 },
@@ -536,7 +630,10 @@ fn session_checks_stream_before_each_step_and_preflights_batch() {
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn stream_is_explicitly_unsupported() {
-    assert_eq!(attach("42:1").err().as_deref(), Some("stream_unsupported"));
+    assert_eq!(
+        Capture::open("42:1", None).err().as_deref(),
+        Some("stream_unsupported")
+    );
 }
 
 #[test]

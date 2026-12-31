@@ -245,42 +245,27 @@ pub fn map_pointer(bounds: Rect, frame: [u32; 2], action: Action) -> Result<Acti
 }
 
 /// Never redirect an input to a newly exposed window or a recycled PID.
-pub fn desktop_act(expected: &Window, action: &Action, private: bool) -> Result<Receipt> {
-    Control::new(true, None).desktop_act(expected, action, private)
-}
-
-impl Control {
-    pub fn desktop_act(
-        &self,
-        expected: &Window,
-        action: &Action,
-        private: bool,
-    ) -> Result<Receipt> {
-        self.run(|input| {
-            if matches!(action, Action::Open { .. } | Action::Wait { .. }) {
-                return Err("window_action_required".into());
-            }
-            if !self.background || self.frame.is_some() {
-                return Err("desktop_background_required".into());
-            }
-            self.validate(Some(&expected.id), action)?;
-            let stack = desktop_stack(private)?;
-            let expected = stack
-                .iter()
-                .find(|w| w.same_target(expected))
-                .ok_or("window_changed")?;
-            for (x, y) in action.points() {
-                if stack.iter().find(|w| {
-                    (!private || (w.pid == expected.pid && w.app == expected.app))
-                        && w.bounds.contains(x, y)
-                }) != Some(expected)
-                {
-                    return Err("point_obscured".into());
-                }
-            }
-            input.execute(&platform::Desktop::background()?, expected, action)
-        })
+pub(super) fn post(
+    expected: &Window,
+    action: &Action,
+    private: bool,
+    input: &mut InputState,
+) -> Result<Receipt> {
+    let stack = desktop_stack(private)?;
+    let expected = stack
+        .iter()
+        .find(|w| w.same_target(expected))
+        .ok_or("window_changed")?;
+    for (x, y) in action.points() {
+        if stack.iter().find(|w| {
+            (!private || (w.pid == expected.pid && w.app == expected.app))
+                && w.bounds.contains(x, y)
+        }) != Some(expected)
+        {
+            return Err("point_obscured".into());
+        }
     }
+    input.execute(&platform::Desktop::background()?, expected, action)
 }
 
 /// Private capture never reads display pixels. Inputs are the target process's

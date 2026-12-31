@@ -307,7 +307,7 @@ fn edit_class(name: &str) -> bool {
 // VK_RETURN here: it can activate a default button or submit a message.
 pub(super) fn editor_input(hwnd: HWND, action: &Action) -> Result<std::borrow::Cow<'_, Action>> {
     use std::borrow::Cow;
-    let Action::Type { text } = action else {
+    let Action::Type { text, .. } = action else {
         return Ok(Cow::Borrowed(action));
     };
     if !text.contains(['\r', '\n']) {
@@ -331,6 +331,7 @@ pub(super) fn editor_input(hwnd: HWND, action: &Action) -> Result<std::borrow::C
         return Ok(Cow::Borrowed(action));
     };
     Ok(Cow::Owned(Action::Type {
+        node: None,
         text: text.replace("\r\n", "\n").replace(['\r', '\n'], separator),
     }))
 }
@@ -613,7 +614,7 @@ fn key_pair(key: VIRTUAL_KEY) -> [Message; 2] {
 
 fn keyboard_messages(action: &Action) -> Result<Vec<Message>> {
     match action {
-        Action::Type { text } => Ok(text
+        Action::Type { text, .. } => Ok(text
             .encode_utf16()
             .map(|u| (WM_CHAR, u as usize, 1))
             .collect()),
@@ -732,6 +733,7 @@ fn navigation_click(action: &Action) -> Option<(i32, i32)> {
             button: Button::Left,
             count: 1 | 2,
             modifiers,
+            ..
         } if modifiers.is_empty() => Some((*x, *y)),
         _ => None,
     }
@@ -835,6 +837,7 @@ pub(super) fn perform(
     root: HWND,
     action: &Action,
     input: &mut InputState,
+    expected: Option<&IUIAutomationElement>,
 ) -> Result<&'static str> {
     let mut threads = Vec::new();
     let typing = matches!(action, Action::Type { .. });
@@ -858,6 +861,17 @@ pub(super) fn perform(
         })
         .transpose()?;
     let (target, messages) = if let Some(k) = &keyboard {
+        if let Some(expected) = expected {
+            // A virtual control may share its HWND with a different editor.
+            let ui = &desktop.ui()?.automation;
+            let actual = match &k.focused {
+                Some(el) => el.clone(),
+                None => unsafe { ui.ElementFromHandle(k.hwnd) }.map_err(uia_error)?,
+            };
+            if !unsafe { ui.CompareElements(expected, &actual) }.is_ok_and(|same| same.as_bool()) {
+                return Err("input_target_changed".into());
+            }
+        }
         let input = editor_input(k.hwnd, action)?;
         (k.hwnd, keyboard_messages(&input)?)
     } else {
@@ -1010,6 +1024,7 @@ mod tests {
     #[test]
     fn explorer_navigation_requires_a_plain_click_on_the_selected_row() {
         let click = |button, count, modifiers| Action::Click {
+            node: None,
             x: 78,
             y: 318,
             button,
@@ -1047,6 +1062,7 @@ mod tests {
     #[test]
     fn only_plain_clicks_can_request_dialog_focus() {
         let click = |button, count, modifiers| Action::Click {
+            node: None,
             x: 12,
             y: 24,
             button,
@@ -1199,11 +1215,12 @@ mod tests {
 
     #[test]
     fn alt_and_win_are_foreground_only_for_mouse_actions() {
-        let background = Control::new(true, None);
+        let background = Control::new(true);
         for modifier in [Modifier::Alt, Modifier::Win] {
             let modifiers = vec![Modifier::Ctrl, modifier];
             for action in [
                 Action::Click {
+                    node: None,
                     x: 0,
                     y: 0,
                     button: Button::Left,
@@ -1218,9 +1235,13 @@ mod tests {
                     modifiers,
                 },
             ] {
-                Control::default().validate(Some("w"), &action).unwrap();
+                Control::default()
+                    .validate(Target::Window(Some("w")), &action)
+                    .unwrap();
                 assert_eq!(
-                    background.validate(Some("w"), &action).unwrap_err(),
+                    background
+                        .validate(Target::Window(Some("w")), &action)
+                        .unwrap_err(),
                     "background_modifier_unsupported"
                 );
             }
@@ -1229,7 +1250,7 @@ mod tests {
 
     #[test]
     fn validate_entire_batch_before_first_dispatch() {
-        let control = Control::new(true, None);
+        let control = Control::new(true);
         for (last, reason) in [
             (
                 Action::Key {
@@ -1244,7 +1265,9 @@ mod tests {
         ] {
             let actions = [Action::Move { x: 0, y: 0 }, last];
             assert_eq!(
-                control.act_many(Some("invalid"), &actions).unwrap_err(),
+                control
+                    .act(Target::Window(Some("invalid")), &actions)
+                    .unwrap_err(),
                 format!("action[1]: {reason}")
             );
         }
@@ -1253,7 +1276,8 @@ mod tests {
     #[test]
     fn unicode_and_key_release() {
         let input = keyboard_messages(&Action::Type {
-            text: "😀".into()
+            node: None,
+            text: "😀".into(),
         })
         .unwrap();
         assert_eq!(input, [(WM_CHAR, 0xd83d, 1), (WM_CHAR, 0xde00, 1)]);

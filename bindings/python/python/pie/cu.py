@@ -1,7 +1,7 @@
 """Local, synchronous desktop API backed by pie-cu. Window and node IDs are opaque."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 from . import _pie_rs as _rs
 
 status = _rs._cu_status
@@ -11,7 +11,6 @@ input_focus = getattr(_rs, "_cu_input_focus", None)
 input_stamp = getattr(_rs, "_cu_input_stamp", None)
 window_class = getattr(_rs, "_cu_window_class", None)
 activate_window = getattr(_rs, "_cu_activate_window", None)
-foreground_act = getattr(_rs, "_cu_foreground_act", None)
 privacy_masks = getattr(_rs, "_cu_privacy_masks", None)
 
 
@@ -101,9 +100,14 @@ def editor_focus_at(window: dict, x: int, y: int) -> bool | None:
     return check(window, x, y) if check else None
 
 
-def desktop_act(window: dict, action: dict, *, private: bool = False) -> dict:
-    """Recheck a layout window and post a background action in desktop units."""
-    return Control().desktop_act(window, action, private=private)
+def apps() -> list[str]:
+    """Applications with visible windows, in stacking order."""
+    return list(dict.fromkeys(w["app"] for w in windows()))
+
+
+def displays() -> list[dict]:
+    """Display capture sources currently supported by the backend (primary only)."""
+    return [desktop_layout()["surface"]]
 
 
 def tree(window: str, depth: int = 32) -> dict[str, Any]:
@@ -155,14 +159,60 @@ class Control:
         """Window of the last native editor click, rechecked before delivery."""
         return self._control.editor_window
 
-    def act(self, window: str | None, action: dict | list[dict], *,
-            frame: str | None = None) -> dict | list[dict]:
+    def act(self, window: str | dict | Capture | None, action: dict | list[dict], *,
+            frame: str | None = None, private: bool = False) -> dict | list[dict]:
+        """A window ID uses desktop units, a Capture uses pixels, a layout row checks occlusion."""
         single = isinstance(action, dict)
-        receipts = self._control.act(window, [action] if single else action, frame)
+        target = window._stream if isinstance(window, Capture) else window
+        receipts = self._control.act(target, [action] if single else action, frame, private)
         return receipts[0] if single else receipts
 
-    def desktop_act(self, window: dict, action: dict, *, private: bool = False) -> dict:
-        return self._control.desktop_act(window, action, private)
+    def move(self, window, x: int, y: int) -> dict:
+        return self.act(window, dict(action="move", x=x, y=y))
+
+    def click(self, window, x=None, y=None, *, element: Element | None = None,
+              button="left", count=1, modifiers=()) -> dict:
+        action = dict(action="click", button=button, count=count, modifiers=modifiers)
+        if element is not None:
+            if x is not None or y is not None:
+                raise ValueError("ambiguous_target")
+            window = element.target(window)
+            x, y = element.center(desktop=True)
+            action["node"] = element.node
+        return self.act(window, dict(action, x=x, y=y))
+
+    def type(self, window, text: str, *, element: Element | None = None, x=None, y=None) -> dict:
+        """Optionally select a field. A targeted write requires confirmed focus."""
+        if not text or "\0" in text or len(text.encode("utf-8")) > 4096:
+            raise ValueError("invalid_text")
+        write = dict(action="type", text=text)
+        if element is not None:
+            if x is not None or y is not None:
+                raise ValueError("ambiguous_target")
+            window = element.target(window)
+            if not element.editable:
+                raise ValueError("not_editable")
+            write["node"] = element.node
+            if element.focused:
+                return self.act(window, write)
+            x, y = element.center(desktop=True)
+        if x is None and y is None:
+            return self.act(window, write)
+        if type(x) is not int or type(y) is not int:
+            raise ValueError("invalid_point")
+        click = dict(action="click", x=x, y=y)
+        if element:
+            click["node"] = element.node
+        return self.act(window, [click, write])[-1]
+
+    def key(self, window, key: str) -> dict:
+        return self.act(window, dict(action="key", key=key))
+
+    def drag(self, window, x1, y1, x2, y2, *, modifiers=()) -> dict:
+        return self.act(window, dict(action="drag", x1=x1, y1=y1, x2=x2, y2=y2, modifiers=modifiers))
+
+    def scroll(self, window, x, y, *, dx=0, dy=0) -> dict:
+        return self.act(window, dict(action="scroll", x=x, y=y, dx=dx, dy=dy))
 
 
 def open(target: str) -> dict:
@@ -174,15 +224,13 @@ def wait(ms: int) -> dict:
     return act(None, {"action": "wait", "ms": ms}, background=False)
 
 
-class Session:
-    """Persistent window capture. Pointer coordinates are screenshot pixels.
+class Capture:
+    """Persistent, read-only window capture. Reopen after resizing."""
 
-    Input is background-only. Reattach after resizing the window.
-    """
     def __init__(self, window: str, width: int | None = None):
-        self._stream = _rs._CuSession(window, width)
+        self._stream = _rs._CuCapture(window, width)
 
-    def __enter__(self) -> Session:
+    def __enter__(self) -> Capture:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -191,129 +239,96 @@ class Session:
     def close(self) -> None:
         self._stream.close()
 
-    @property
-    def pointer(self) -> tuple[int, int] | None:
-        """Last posted position in desktop units, like Control.pointer."""
-        return self._stream.pointer
-
-    @property
-    def editor_window(self) -> str | None:
-        return self._stream.editor_window
-
     def window(self) -> dict:
         return self._stream.window()
 
     def tree(self, depth: int = 32) -> dict:
         return self._stream.tree(depth)
 
-    def screenshot(self, after: int = 0, wait_ms: int = 0) -> dict:
-        """Read the latest frame, raising RuntimeError('frame_timeout') if seq <= after."""
-        return self._stream.screenshot(after, wait_ms)
-
-    def act(self, action: dict | list[dict]) -> dict | list[dict]:
-        if isinstance(action, dict):
-            return self._stream.act([action])[0]
-        return self._stream.act(action)
-
-    def press(self, node: str) -> dict:
-        return self.act(dict(action="press", node=node))
-
-    def focus(self, node: str) -> dict:
-        return self.act(dict(action="focus", node=node))
-
-    def move(self, x: int, y: int) -> dict:
-        return self.act(dict(action="move", x=x, y=y))
-
-    def click(self, x: int, y: int, *, button: str = "left", count: int = 1, modifiers=()) -> dict:
-        return self.act(dict(action="click", x=x, y=y, button=button, count=count, modifiers=modifiers))
-
-    def drag(self, x1: int, y1: int, x2: int, y2: int, *, modifiers=()) -> dict:
-        return self.act(dict(action="drag", x1=x1, y1=y1, x2=x2, y2=y2, modifiers=modifiers))
-
-    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> dict:
-        return self.act(dict(action="scroll", x=x, y=y, dx=dx, dy=dy))
-
-    def key(self, key: str) -> dict:
-        return self.act(dict(action="key", key=key))
-
-    def type_text(self, text: str) -> dict:
-        return self.act(dict(action="type", text=text))
-
-    def wait(self, ms: int) -> dict:
-        return self.act(dict(action="wait", ms=ms))
+    def read(self, after: int = 0, wait_ms: int = 0) -> dict:
+        """Read a frame newer than after, or raise RuntimeError('frame_timeout')."""
+        return self._stream.read(after, wait_ms)
 
 
-def attach(window: str, width: int | None = None) -> Session:
-    return Session(window, width)
+def capture(window: str, width: int | None = None) -> Capture:
+    return Capture(window, width)
 
 
 def compact_tree(snapshot: dict, width: int | None = None, height: int | None = None,
                  *, limit: int = 150, query: str = "") -> dict[str, Any]:
-    """Select visible controls, retaining their IDs and window-local [x,y,w,h].
-
-    Pass screenshot dimensions for pixel coordinates. Prioritize focus and
-    interactive controls on overflow, preserving tree order in the final list.
-    """
+    """Project visible controls into window-local units or screenshot pixels."""
+    bounds = snapshot["window"]["bounds"]
     if limit < 1:
         raise ValueError("limit must be positive")
-    bounds = snapshot["window"]["bounds"]
-    bw, bh = bounds["width"], bounds["height"]
-    sx, sy = (width or bw) / bw, (height or bh) / bh
-    candidates = []
-    chrome = set()
-    word_editors = {}
-    for node in snapshot["nodes"]:
-        # Outlook exposes a second, non-focusable Edit covering the Word
-        # document. The document HWND owns the actual keyboard focus.
-        if node.get("subrole") == "WordDocument":
-            word_editors[node["id"]] = node.get("bounds")
-        if (node["role"] == "UIATextField" and node.get("bounds")
-                and node["bounds"] == word_editors.get(node.get("parent"))
-                and not node.get("focused") and not node.get("protected")):
-            continue
-        # Native snapshots are in parent-first order. Keep app menus, omit
-        # only the system title bar and its descendants from the model table.
-        if node["role"] == "UIATitleBar" or node.get("parent") in chrome:
-            chrome.add(node["id"])
-            continue
-        if (node.get("depth") == 0 and node["role"] not in ("AXSheet", "AXTextField")) or node.get("subrole") in (
-            "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton",
-        ):
-            continue
-        role = node["role"].removeprefix("AX").removeprefix("UIA")
-        kind = role.casefold()
-        if kind in ("application", "window"):
-            continue
-        focused = bool(node.get("focused"))
-        protected = node.get("protected")
-        parts = [] if protected else [node.get("name"), node.get("value")]
-        label = " ".join(dict.fromkeys(" ".join(str(v).split()) for v in parts if v))[:200]
-        if protected:
-            label = "[protected]"
-        if (kind == "statictext" and node.get("depth") == 1
-                and label == snapshot["window"].get("title")):
-            continue
-        if query.casefold() not in f"{role} {label}".casefold():
-            continue
-        passive = kind in ("group", "pane", "scrollarea", "splitgroup", "layoutarea",
-                           "statictext", "text", "generic", "unknown", "image")
-        if passive and not (label or focused):
-            continue
-        rect = None
-        box = node.get("bounds")
-        if box:
-            x, y = box["x"] - bounds["x"], box["y"] - bounds["y"]
-            x2, y2 = min(bw, x + box["width"]), min(bh, y + box["height"])
-            x, y = max(0, x), max(0, y)
-            if x2 <= x or y2 <= y:
-                continue
-            rect = [round(x*sx), round(y*sy), round((x2-x)*sx), round((y2-y)*sy)]
-        disabled = bool(protected) or node.get("enabled") is False
-        rank = 0 if focused else 2 if passive or disabled else 1
-        candidates.append((rank, dict(id=node["id"], role=role, label=label,
-                                      rect=rect, focused=focused, disabled=disabled)))
-    truncated = snapshot["truncated"] or len(candidates) > limit
-    if len(candidates) > limit:
-        keep = sorted(range(len(candidates)), key=lambda i: candidates[i][0])[:limit]
-        candidates = [candidates[i] for i in sorted(keep)]
-    return {"nodes": [row for _, row in candidates], "truncated": truncated}
+    pixels = width or bounds["width"], height or bounds["height"]
+    return _rs._cu_compact(snapshot, pixels, limit, query)
+
+
+class Element(NamedTuple):
+    id: str
+    window: dict
+    node: str
+    role: str
+    label: str
+    rect: tuple[int, int, int, int] | None
+    focused: bool
+    disabled: bool
+
+    def center(self, *, desktop=False):
+        if not self.rect or min(self.rect[2:]) <= 0:
+            raise ValueError("element_bounds_unavailable")
+        x, y, w, h = self.rect
+        if desktop:
+            x += self.window["bounds"]["x"]
+            y += self.window["bounds"]["y"]
+        return x + w // 2, y + h // 2
+
+    @property
+    def editable(self):
+        return self.role in ("TextField", "TextArea", "SearchField", "ComboBox", "WebArea", "Document")
+
+    def target(self, window):
+        if window != self.window["id"] and window != self.window:
+            raise ValueError("element_window_mismatch")
+        if self.disabled:
+            raise ValueError("disabled_node")
+        return self.window
+
+
+class Snapshot:
+    """One published table. Sampling alone does not issue or invalidate IDs."""
+
+    def __init__(self, window, rows, *, image=None, truncated=False, owners=None):
+        self.id = _rs._cu_snapshot()
+        self.window = window
+        self.image = image
+        self.truncated = truncated
+        self._elements = tuple(
+            Element(f"{self.id}:{i}", owners[i] if owners is not None else window,
+                    row["id"], row["role"], row["label"], tuple(row["rect"]) if row["rect"] else None,
+                    row["focused"], row["disabled"]) for i, row in enumerate(rows))
+
+    def table(self) -> tuple[Element, ...]:
+        return self._elements
+
+    def __getitem__(self, ref: int | str) -> Element:
+        if isinstance(ref, str):
+            prefix, sep, index = ref.partition(":")
+            if not sep or not index.isascii() or not index.isdecimal() or (len(index)>1 and index[0]=="0"):
+                raise ValueError("invalid_element")
+            if prefix != self.id:
+                raise ValueError("stale_element")
+            ref = int(index)
+        if type(ref) is not int or not 0 <= ref < len(self._elements):
+            raise ValueError("unknown_element")
+        return self._elements[ref]
+
+
+def observe(window: str, *, image: bool = True, query: str = "", limit: int = 150) -> Snapshot:
+    """Read one window. Element rectangles and screenshot pixels share a local origin."""
+    shot = screenshot(window) if image else None
+    raw = tree(window)
+    if shot:
+        shot = mask_protected(raw, shot)
+    table = compact_tree(raw, limit=limit, query=query)
+    return Snapshot(raw["window"], table["nodes"], image=shot, truncated=table["truncated"])

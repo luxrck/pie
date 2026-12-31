@@ -613,13 +613,13 @@ pub fn activate_window(w: &Window) -> Result<()> {
     Err("foreground_activation_denied".into())
 }
 
-pub fn foreground_act(w: &Window, action: &Action) -> Result<Receipt> {
-    if matches!(action, Action::Open { .. } | Action::Wait { .. }) || action.target().is_some() {
-        return Err("window_action_required".into());
-    }
-    action.validate(Some(&w.id))?;
+pub(super) fn foreground_act(
+    w: &Window,
+    action: &Action,
+    input: &mut InputState,
+) -> Result<Receipt> {
     let live = live_target(w)?;
-    InputState::default().execute(&Desktop::connect()?, &live, action)
+    input.execute(&Desktop::connect()?, &live, action)
 }
 
 impl Backend for Desktop {
@@ -715,7 +715,7 @@ impl Backend for Desktop {
         a: &Action,
         input: &mut InputState,
     ) -> Result<&'static str> {
-        if let Some(el) = el {
+        if let Some(el) = el.filter(|_| a.target().is_some()) {
             let target = locate(w, !self.background)?;
             let belongs = match target.overlay {
                 Some(ref overlay) => el.within(overlay),
@@ -752,17 +752,20 @@ impl Backend for Desktop {
         }
         let focus = || -> Result<(Element, String)> {
             let (field, role) = checked_focus(w, self.background)?;
+            if el.is_some_and(|expected| expected.0 != field.0) {
+                return Err("input_target_changed".into());
+            }
             if let Some(editor) = &input.editor {
                 editor.verify(w, &field)?;
             }
-            if let Action::Type { text } = a {
+            if let Action::Type { text, .. } = a {
                 check_text(&role, text)?;
             }
             Ok((field, role))
         };
         let mut original = None;
         if self.background
-            && let Action::Type { text } = a
+            && let Action::Type { text, .. } = a
         {
             let (field, role) = focus()?;
             if insert_text(w, &field, &role, text)? {
@@ -1103,7 +1106,7 @@ fn plan_for(a: &Action, target: Option<&Window>) -> Result<Vec<CGEvent>> {
         Ok(())
     };
     match a {
-        Action::Type { text } => {
+        Action::Type { text, .. } => {
             // Some apps (including Blender) read only the first character of
             // a keyboard event. Keep both UTF-16 units of a non-BMP scalar together.
             for c in text.chars() {
@@ -1194,7 +1197,7 @@ mod tests {
     use super::{apps::open_command, background::unique_focused_editor};
     #[test]
     fn controller_keeps_editor_after_rejected_input() {
-        let control = Control::new(true, None);
+        let control = Control::new(true);
         let w = Window {
             id: "1:5".into(),
             pid: 1,
@@ -1225,10 +1228,13 @@ mod tests {
             })
             .unwrap();
         let shared = control.clone();
-        shared.act(None, &Action::Wait { ms: 0 }).unwrap();
-        assert_eq!(Control::new(true, None).editor_window(), None);
+        shared
+            .act(crate::Target::Window(None), &[Action::Wait { ms: 0 }])
+            .unwrap();
+        assert_eq!(Control::new(true).editor_window(), None);
         for a in [
             Action::Type {
+                node: None,
                 text: "draft".into(),
             },
             Action::Key {
@@ -1502,6 +1508,7 @@ mod tests {
         assert!(matches!(pair[2].get_type(), CGEventType::LeftMouseUp));
         assert_eq!(
             plan(&Action::Type {
+                node: None,
                 text: "ab字猫🐈".repeat(10)
             })
             .unwrap()

@@ -21,7 +21,7 @@ pub(super) fn background_web_editor(app: &Element, w: &Window) -> Result<Element
         return Err("focus_unavailable".into());
     }
     let id = unique_focused_editor(&tree.nodes).ok_or("focus_unavailable")?;
-    let editor = lookup(&desktop, w, id)?;
+    let (editor, _) = lookup(&desktop, w, id)?;
     if !editor.in_web_area()
         || editor.flag("AXFocused") != Some(true)
         || !matches!(app.copy_raw("AXFocusedUIElement"), Err(-25212))

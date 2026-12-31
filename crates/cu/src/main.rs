@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use pie_cu::{Action, Control, Frame, Result};
+use pie_cu::{Action, Control, Frame, Result, Snapshot, Target};
 use serde_json::{Value, json};
 use std::{io::Write, path::PathBuf};
 
@@ -22,6 +22,11 @@ enum Command {
         window: String,
         #[arg(long,default_value_t=pie_cu::MAX_DEPTH)]
         depth: usize,
+    },
+    /// 读取精简控件表，跨请求使用短 ID 时通过 attach 调用 observe
+    Observe {
+        #[arg(long)]
+        window: String,
     },
     /// 捕获指定窗口，保存 PNG 并返回坐标映射（Windows 或 macOS 14+）
     Screenshot {
@@ -101,34 +106,117 @@ enum Request {
     Tree {
         depth: Option<usize>,
     },
+    Observe {},
     Close {},
 }
 
-fn request(session: &pie_cu::Session, line: &str) -> Result<Option<Value>> {
+fn actions(mut value: Value, snapshot: Option<&Snapshot>) -> Result<Vec<Action>> {
+    let Some(token) = value.as_object_mut().and_then(|v| v.remove("element")) else {
+        return serde_json::from_value(value)
+            .map(|a| vec![a])
+            .map_err(|e| e.to_string());
+    };
+    let snap = snapshot.ok_or("observe_required")?;
+    let row = snap.element(token.as_str().ok_or("invalid_element")?)?;
+    if value.get("node").is_some() || value.get("x").is_some() || value.get("y").is_some() {
+        return Err("ambiguous_target".into());
+    }
+    value["node"] = json!(row.id);
+    let mut batch = Vec::new();
+    let kind = value["action"].as_str().ok_or("invalid_action")?;
+    if kind == "type"
+        && !matches!(
+            row.role.as_str(),
+            "TextField" | "TextArea" | "SearchField" | "ComboBox" | "WebArea" | "Document"
+        )
+    {
+        return Err("not_editable".into());
+    }
+    if kind == "click" || (kind == "type" && !row.focused) {
+        let [x, y, w, h] = row
+            .rect
+            .filter(|b| b[2] > 0 && b[3] > 0)
+            .ok_or("element_bounds_unavailable")?;
+        let (x, y) = (x + w / 2, y + h / 2);
+        if kind == "type" {
+            batch.push(Action::Click {
+                node: Some(row.id.clone()),
+                x,
+                y,
+                button: Default::default(),
+                count: 1,
+                modifiers: vec![],
+            });
+        } else {
+            value["x"] = json!(x);
+            value["y"] = json!(y);
+        }
+    }
+    batch.push(serde_json::from_value(value).map_err(|e| e.to_string())?);
+    Ok(batch)
+}
+
+fn post(
+    control: &Control,
+    target: Target<'_>,
+    input: Value,
+    snapshot: Option<&Snapshot>,
+) -> Result<Value> {
+    let single = !input.is_array();
+    let items = match input {
+        Value::Array(a) => a,
+        item => vec![item],
+    };
+    let mut batch = vec![];
+    let mut ends = vec![];
+    for item in items {
+        batch.extend(actions(item, snapshot)?);
+        ends.push(batch.len() - 1);
+    }
+    let results = control.act(target, &batch)?;
+    if single {
+        Ok(json!(results.last()))
+    } else {
+        Ok(Value::Array(
+            ends.into_iter().map(|i| json!(results[i])).collect(),
+        ))
+    }
+}
+
+fn request(
+    capture: &pie_cu::Capture,
+    control: &Control,
+    snapshot: &mut Option<Snapshot>,
+    line: &str,
+) -> Result<Option<Value>> {
     let input: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-    let response = if input.is_array() {
-        let actions: Vec<Action> = serde_json::from_value(input).map_err(|e| e.to_string())?;
-        json!(session.act_many(&actions)?)
-    } else if input.get("op").is_some() {
+    let response = if input.get("op").is_some() {
         match serde_json::from_value(input).map_err(|e| e.to_string())? {
             Request::Close {} => return Ok(None),
             Request::Tree { depth } => {
-                json!(session.tree_at_depth(depth.unwrap_or(pie_cu::MAX_DEPTH))?)
+                json!(capture.tree(depth.unwrap_or(pie_cu::MAX_DEPTH))?)
+            }
+            Request::Observe {} => {
+                *snapshot = None;
+                let tree = capture.tree(pie_cu::MAX_DEPTH)?;
+                let current = tree.snapshot(Some(capture.frame().width()), 150, "")?;
+                let data = json!(current);
+                *snapshot = Some(current);
+                data
             }
             Request::Screenshot {
                 output,
                 after,
                 wait_ms,
             } => {
-                let (seq, shot) = session.screenshot_after(after, wait_ms)?;
+                let (seq, shot) = capture.read(after, wait_ms)?;
                 let mut result = save(shot, output)?;
                 result["seq"] = json!(seq);
                 result
             }
         }
     } else {
-        let action: Action = serde_json::from_value(input).map_err(|e| e.to_string())?;
-        json!(session.act(&action)?)
+        post(control, Target::Capture(capture), input, snapshot.as_ref())?
     };
     Ok(Some(response))
 }
@@ -144,7 +232,9 @@ fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
         sync::mpsc,
         time::{Duration, Instant},
     };
-    let session = pie_cu::Session::attach(window, width)?;
+    let capture = pie_cu::Capture::open(window, width)?;
+    let control = Control::new(true);
+    let mut snapshot = None;
     let send = |v: Value| -> Result<()> {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{v}")
@@ -152,7 +242,7 @@ fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
             .map_err(|e| e.to_string())
     };
     send(
-        json!({"event":"attached","window":session.window()?,"frame":session.frame().to_string()}),
+        json!({"event":"attached","window":capture.window()?,"frame":capture.frame().to_string()}),
     )?;
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -172,7 +262,7 @@ fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
             Ok(line) => {
                 let line = line.map_err(|e| e.to_string())?;
                 if !line.trim().is_empty() {
-                    match request(&session, &line) {
+                    match request(&capture, &control, &mut snapshot, &line) {
                         Ok(Some(v)) => {
                             send(v)?;
                             last = Instant::now()
@@ -188,11 +278,11 @@ fn attach(window: &str, width: Option<i32>, idle_secs: u64) -> Result<Value> {
         if last.elapsed() >= idle {
             break "idle_timeout".to_string();
         }
-        if let Some(reason) = session.window().err().and_then(terminal_capture_error) {
+        if let Some(reason) = capture.window().err().and_then(terminal_capture_error) {
             break reason;
         }
     };
-    drop(session);
+    drop(capture);
     Ok(json!({"event":"detached","reason":reason}))
 }
 
@@ -200,6 +290,7 @@ fn run() -> Result<Value> {
     Ok(match Args::parse().command {
         Command::Status => json!(pie_cu::status()),
         Command::Windows => json!(pie_cu::windows()?),
+        Command::Observe { window } => json!(pie_cu::observe(&window)?),
         Command::Tree { window, depth } => json!(pie_cu::tree(&window, depth)?),
         Command::Screenshot {
             window,
@@ -217,19 +308,17 @@ fn run() -> Result<Value> {
             background,
             frame,
         } => {
-            let control = Control::new(background, frame);
+            let control = Control::new(background);
             let a: Value = match action {
                 Some(s) => serde_json::from_str(&s),
                 None => serde_json::from_reader(std::io::stdin().lock()),
             }
             .map_err(|e| e.to_string())?;
-            if a.is_array() {
-                let actions: Vec<Action> = serde_json::from_value(a).map_err(|e| e.to_string())?;
-                json!(control.act_many(window.as_deref(), &actions)?)
-            } else {
-                let action: Action = serde_json::from_value(a).map_err(|e| e.to_string())?;
-                json!(control.act(window.as_deref(), &action)?)
-            }
+            let target = match (&frame, window.as_deref()) {
+                (Some(f), Some(id)) => Target::Frame(id, f),
+                (_, id) => Target::Window(id),
+            };
+            post(&control, target, a, None)?
         }
     })
 }
@@ -267,6 +356,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn attached_actions_bind_to_the_advertised_row() {
+        let bounds = pie_cu::Rect {
+            x: -10,
+            y: 40,
+            width: 80,
+            height: 24,
+        };
+        let raw = pie_cu::Tree {
+            window: pie_cu::Window {
+                id: "w".into(),
+                title: String::new(),
+                app: "app".into(),
+                pid: 1,
+                process_start: None,
+                bounds,
+            },
+            nodes: vec![
+                serde_json::from_value(
+                    json!({"id":"local","depth":1,"role":"AXTextField","bounds":bounds}),
+                )
+                .unwrap(),
+            ],
+            truncated: false,
+        };
+        let snap = raw.snapshot(Some(40), 150, "").unwrap();
+        let data = json!(snap);
+        assert!(!data.to_string().contains("local"));
+        let id = &data["nodes"][0]["id"];
+        let write = json!({"action":"type","text":"abc","element":id});
+        let batch = actions(write.clone(), Some(&snap)).unwrap();
+        assert!(
+            matches!(&batch[..],[Action::Click{x:20,y:6,node:Some(a),..},Action::Type{node:Some(b),..}] if a=="local" && b==a)
+        );
+        assert_eq!(
+            actions(write.clone(), None).unwrap_err(),
+            "observe_required"
+        );
+        assert_eq!(
+            actions(write, Some(&raw.snapshot(None, 150, "").unwrap())).unwrap_err(),
+            "stale_element"
+        );
+        assert_eq!(
+            actions(json!({"action":"click","x":3,"element":id}), Some(&snap)).unwrap_err(),
+            "ambiguous_target"
+        );
+    }
     #[test]
     fn attach_lifetime_and_request_scope() {
         let args = Args::try_parse_from(["pie-cu", "attach", "--window", "42:1"]).unwrap();

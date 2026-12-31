@@ -19,8 +19,8 @@
 from pie import cu
 
 def inspect_window(window_id):
-    with cu.attach(window_id, width=960) as window:
-        shot = window.screenshot(wait_ms=1000)
+    with cu.capture(window_id, width=960) as window:
+        shot = window.read(wait_ms=1000)
         snapshot = window.tree()
         shot = cu.mask_protected(snapshot, shot)
         table = cu.compact_tree(snapshot, shot["width"], shot["height"])
@@ -29,14 +29,30 @@ def inspect_window(window_id):
 
 - `cu.tree(id)` 返回原始树。`cu.compact_tree` 返回 `nodes` 和 `truncated`，裁剪到窗口范围，去掉匿名容器和屏幕外节点，保护字段不含原文。默认最多 150 行，超限时优先保留焦点和可交互控件。每行保留原始 `id`，`rect` 表示窗口内的 x、y、宽、高，传截图尺寸后使用截图像素。
 - 单次截图用 `shot = cu.screenshot(id)`，PNG 数据在 `shot["png"]`。使用截图位置时给 `cu.act(id, {"action": "click", "x": x, "y": y}, frame=shot["frame"])` 传入帧令牌。省略令牌时坐标为桌面单位。动作可传单个字典或有序列表。默认后台投递，显式传 `background=False` 可使用前台模式。`cu.open(name)` 可能激活应用。
-- `cu.attach(id)` 持续采集单个窗口。可用 `window.screenshot(after=shot["seq"], wait_ms=300)` 等待更新，超时抛出 `RuntimeError("frame_timeout")`。使用 `with` 或 `close()` 释放采集资源。窗口尺寸变化后需重新绑定。
-- 绑定窗口支持 `window.act(...)`、`press(node_id)`、`focus(node_id)`、`click(x, y)`、`move(x, y)`、`drag(x1, y1, x2, y2)`、`scroll(x, y, dy=-3)`、`key("cmd+a")`、`type_text(text)` 和 `wait(ms)`。绑定后只投递后台事件，位置使用截图像素。各平台的限制同下文。
+- `cu.capture(id)` 持续采集单个窗口。可用 `window.read(after=shot["seq"], wait_ms=300)` 等待更新，超时抛出 `RuntimeError("frame_timeout")`。使用 `with` 或 `close()` 释放采集资源。窗口尺寸变化后需重新绑定。
+- `Capture` 只负责采集，`Control` 负责输入。`control.click(stream, x, y)` 以截图像素定位，只允许后台投递。`control.click(window_id, x, y)` 使用桌面坐标。`control.act` 还可接受窗口信息字典，投递前复核窗口层级和遮挡。
+
+### 按控件操作
+
+```python
+snapshot = cu.observe(window_id)  # image=False 可只读取控件树
+for item in snapshot.table():
+    print(item.id, item.role, item.label, item.rect)
+
+# 已核实第 2 行是目标编辑器
+control = cu.Control()
+control.type(window_id, "Hello", element=snapshot[2])
+```
+
+`cu.observe` 默认返回遮挡已知受保护区域的截图和精简表。短 ID 参考 [cua-driver 的 element token](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/cua-driver-core/src/element_token.rs)。例如 `s00000001:2` 由一个快照编号和从 0 开始的表内序号组成。快照编号从每个进程的随机起点递增。可以用 `snapshot[item.id]` 查回同一个控件。传入其他快照的 ID 会报 `stale_element`。
+
+每份快照单独持有表，原生路径留在本地。实际执行时重新核对窗口、控件路径、角色、名称、边界、可用性和保护状态。按控件输入前还要确认该控件实际持有焦点。若点击已投递但输入被拒绝，应先观察，不要重放整批动作。
 
 普通 CU 工具和 Dive 向模型提供图片前，会把系统标为受保护的控件区域涂黑。无法取得这些控件的边界时，单窗口模式停止发送该帧，多窗口模式遮挡对应窗口。该措施仅覆盖辅助功能树中识别出的控件，无法识别自绘界面或未标注的敏感文字。自行使用 Python API 分享图片时，请调用上例的 `cu.mask_protected`。
 
 ## 多窗口采集
 
-`cu.desktop_layout()` 返回主显示器的采集源和按前后顺序排列的窗口。显示器源仅供采集，不能直接接收输入。传入 `(pid, process_start)` 时只返回该进程对应的窗口和裁剪范围。Dive 按范围采集，验证控件、窗口归属和截图后，使用 `cu.desktop_act` 将输入发送到实际窗口。普通 CU 先 `await cu.observe(w)`，再 `await cu.move(w, x, y)` 和 `await cu.click(w)`。
+`cu.desktop_layout()` 返回主显示器的采集源和按前后顺序排列的窗口。显示器源仅供采集，不能直接接收输入。传入 `(pid, process_start)` 时只返回该进程对应的窗口和裁剪范围。Dive 按范围采集，验证控件、窗口归属和截图后，使用 `control.act(window, action, private=...)` 向该窗口投递。后台模式下 `private=True` 只检查同一应用的遮挡。前台模式始终检查真实桌面。普通 CU 先 `await cu.observe(w)`，再 `await cu.move(w, x, y)` 和 `await cu.click(w)`。
 
 [桌面范围和输入路由](../crates/cu/src/desktop.rs) 参考 [Freefall 9c899c0](https://github.com/walidboulanouar/freefall/tree/9c899c04a16f013cac4e5ec325580dcf4c4253e4/clients) 的窗口裁剪、遮挡和敏感区域处理。Pie 直接使用自己的 `Window`、`Rect` 和帧坐标转换。应用模式逐窗解码，用 `image` 在黑底上合成后缩放。
 
@@ -101,19 +117,19 @@ pie cu tree --window "$W"
 Rust 调用示例
 
 ```rust
-use pie_cu::{Action, Control, Result, screenshot};
+use pie_cu::{Action, Control, Target, Result, screenshot};
 
 fn hover(window: &str) -> Result<()> {
     let shot = screenshot(window, Some(900))?;
-    let control = Control::new(true, Some(shot.frame));
-    control.act(Some(window), &Action::Move { x: shot.width / 2, y: shot.height / 2 })?;
+    let control = Control::new(true);
+    control.act(Target::Frame(window, &shot.frame), &[Action::Move { x: shot.width / 2, y: shot.height / 2 }])?;
     Ok(())
 }
 ```
 
 ## 输入状态的作用范围
 
-Rust 和 Python 的每个 `Control` 独立维护输入状态。Rust 的 `Control::clone()` 共享同一份状态。每个 `Session` 持有自己的控制器，连续调用 `act`、`act_many` 和读取截图共用一个会话。每批动作串行投递。控制器只跟踪最近操作的一个窗口，切换后不会自动恢复上一个窗口的状态。需要分别记住多个窗口的点击目标时，可为每个窗口各保留一个 `Control`。单独执行两次 `pie cu act` 或调用两次模块级 `cu.act()` 不共享状态。CLI 可以在一次 `act` 中传入动作数组，或使用 `attach` 跨请求保留状态。
+Rust 和 Python 的每个 `Control` 独立维护输入状态。Rust 的 `Control::clone()` 共享同一份状态。更换 `Capture` 不会重置已有控制器。每批动作串行投递。控制器只跟踪最近操作的一个窗口，切换后不会自动恢复上一个窗口的状态。需要分别记住多个窗口的点击目标时，可为每个窗口各保留一个 `Control`。单独执行两次 `pie cu act` 或调用两次模块级 `cu.act()` 不共享状态。CLI 可以在一次 `act` 中传入动作数组，或使用 `attach` 跨请求保留状态。
 
 Python 无需启动截图流就能连续投递。下例假定 `window` 是目标窗口 ID，`x, y` 是已经核实的编辑区桌面坐标。
 
@@ -143,29 +159,31 @@ pie cu attach --window "$W" --idle-secs 60
 ```jsonl
 {"op":"screenshot"}
 {"op":"tree","depth":5}
+{"op":"observe"}
 {"op":"screenshot","after":1,"wait_ms":500}
 {"op":"close"}
 ```
 
+- **控件引用**　`{"op":"observe"}` 返回当前快照和精简表，坐标使用采集尺寸。把返回的行 ID 用在同一连接内，例如 `{"action":"click","element":"s00000001:2"}` 或 `{"action":"type","element":"s00000001:2","text":"Hello"}`。下一次 observe 使之前的短 ID 失效。独立命令 `pie cu observe --window "$W"` 只能查看，跨进程操作可用 `tree` 的原始路径和 `press` 或 `focus`。
 - **输入**　两端均支持 `act` 相同的单个动作或动作数组。会话始终使用后台投递，拒绝 `open`，坐标按当前会话的图片像素解释。无需再传 `--background` 或 `--frame`。可在启动时用 `--width` 固定截图宽度。`tree` 节点的 `bounds` 仍为桌面全局坐标，操作控件时可直接使用节点 ID。
 - **画面**　Windows 使用 [Windows Graphics Capture](../crates/cu/src/windows/capture.rs) 的自由线程帧池。macOS 的 [SCStream](../crates/cu/src/macos/capture.rs) 只采集目标窗口画面，最高 8 帧每秒，不采集音频。缓存只保留最新的完整帧，请求截图时才编码 PNG。可用 `{"op":"screenshot","output":"shot.png"}` 指定新文件。共享标志由系统绘制，可能出现在截图里。
 - **时序**　`seq` 只在本次会话内有意义。`after` 要求帧号严格大于给定值，默认 0。`wait_ms` 默认 0，最多 10000 毫秒。窗口静止没有更新时返回 `frame_timeout`。在 macOS 上，采集暂停会清空旧帧，`attach` 保持连接并暂停输入，仍受空闲超时约束。可以指定 `wait_ms` 等待恢复。等待结束仍处于暂停状态时返回 `stream_suspended`，此时绑定窗口禁止投递动作。系统动画也可能产生新帧。请检查实际内容来判断操作结果。
 - **结束**　CLI 收到 `close`、stdin 结束、窗口关闭或捕获停止时释放会话，最后输出 `detached` 和原因。默认无成功请求 60 秒后退出，`--idle-secs` 可设为 1 到 3600。移动窗口后自动更新原点。窗口大小变化会触发 `stale_frame`，需重新连接。命令级错误返回 `{"error":"…"}`，可继续向有效会话发送请求。
 
-Rust 库由调用方管理会话生命周期，释放 `Session` 时停止采集。下面的代码使用默认窗口尺寸。需要缩放时可用 `pie_cu::Session::attach(window, Some(900))`。
+Rust 释放 `Capture` 时停止采集。需要缩放时把第二个参数设为 `Some(900)` 等目标宽度。
 
 ```rust
 fn observe(window: &str) -> pie_cu::Result<()> {
-    let session = pie_cu::attach(window)?;
-    let (seq, shot) = session.screenshot_after(0, 0)?;
-    let tree = session.tree()?;
-    println!("frame {seq}, {} bytes, {} nodes", shot.png.len(), tree.nodes.len());
-    drop(session);
+    let capture = pie_cu::Capture::open(window, None)?;
+    let (seq, shot) = capture.read(0, 1000)?;
+    let tree = capture.tree(pie_cu::MAX_DEPTH)?;
+    let snapshot = tree.snapshot(Some(shot.width), 150, "")?;
+    println!("frame {seq}, {} controls", snapshot.table.nodes.len());
     Ok(())
 }
 ```
 
-`session.screenshot()` 直接读取最新截图。`session.click(x, y)`、`session.type_text(text)`、`session.key(key)` 和 `session.act_many(&actions)` 复用现有后台执行器。
+`Control::act` 的第一个参数决定投递范围。用 `Target::Capture(&capture)` 绑定采集流，每个动作前复核流状态。用 `Target::Desktop(&window)` 或 `Target::App(&window)` 校验桌面或应用内的窗口层级。
 
 ## 执行动作
 
@@ -238,13 +256,13 @@ JSON
 Rust 调用与 CLI 共用同一个执行器。异步宿主应在工作线程中调用阻塞操作。
 
 ```rust
-use pie_cu::{Action, Result, act, act_many};
+use pie_cu::{Action, Control, Result, Target};
 
 fn input(window: &str, node: &str) -> Result<()> {
-    act(window, &Action::Focus { node: node.into() })?;
-    act_many(Some(window), &[
+    Control::new(false).act(Target::Window(Some(window)), &[
+        Action::Focus { node: node.into() },
         Action::Wait { ms: 100 },
-        Action::Type { text: "Pie".into() },
+        Action::Type { text: "Pie".into(), node: Some(node.into()) },
     ])?;
     Ok(())
 }

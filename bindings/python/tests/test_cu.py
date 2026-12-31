@@ -52,39 +52,42 @@ def test_compact_tree_keeps_modal_root(role):
     assert cu.compact_tree(snapshot)["nodes"][0]["id"] == "overlay"
 
 
-def test_attached_session(monkeypatch):
+def test_capture_and_control(monkeypatch):
     calls = []
 
     class Stream:
         def __init__(self, window, width):
             assert (window, width) == ("w", 800)
 
-        def screenshot(self, after, wait_ms):
+        def read(self, after, wait_ms):
             return {"seq": after + 1, "png": b"png"}
-
-        def act(self, batch):
-            calls.extend(batch)
-            return [{"via": "fake"} for _ in batch]
 
         def close(self):
             calls.append("close")
 
-    monkeypatch.setattr(cu._rs, "_CuSession", Stream)
-    with cu.attach("w", width=800) as session:
-        assert session.screenshot(after=5)["seq"] == 6
-        assert session.click(30, 12, count=2) == {"via": "fake"}
-        session.key("cmd+a")
-        session.type_text("ice")
-        session.drag(1, 2, 3, 4, modifiers=["shift"])
-        session.scroll(10, 20, dy=-2)
-        session.press("opaque")
-        session.focus("opaque")
-        session.move(5, 6)
-        session.wait(10)
+    class Controller:
+        def __init__(self, background):
+            assert background
+
+        def act(self, target, batch, frame, private):
+            assert isinstance(target, Stream) and frame is None and not private
+            calls.extend(batch)
+            return [{"via": "fake"} for _ in batch]
+
+    monkeypatch.setattr(cu._rs, "_CuCapture", Stream)
+    monkeypatch.setattr(cu._rs, "_CuControl", Controller)
+    control = cu.Control()
+    with cu.capture("w", width=800) as stream:
+        assert stream.read(after=5)["seq"] == 6
+        assert not hasattr(stream, "act")
+        assert control.click(stream, 30, 12, count=2) == {"via": "fake"}
+        control.key(stream, "cmd+a")
+        control.type(stream, "ice")
+        control.drag(stream, 1, 2, 3, 4, modifiers=["shift"])
+        control.scroll(stream, 10, 20, dy=-2)
+        control.move(stream, 5, 6)
     assert calls[-1] == "close"
-    assert [c["action"] for c in calls[:-1]] == [
-        "click", "key", "type", "drag", "scroll", "press", "focus", "move", "wait"
-    ]
+    assert [c["action"] for c in calls[:-1]] == ["click", "key", "type", "drag", "scroll", "move"]
 
 
 def test_live_cursor():
@@ -134,11 +137,11 @@ root.mainloop()
         window, = windows
         # Tk briefly exposes its window at the default size before layout.
         time.sleep(.5)
-        with cu.attach(window["id"]) as stream:
+        with cu.capture(window["id"]) as stream:
             seq = 0
             images = set()
             for _ in range(14):
-                shot = stream.screenshot(after=seq, wait_ms=1500)
+                shot = stream.read(after=seq, wait_ms=1500)
                 assert shot["seq"] > seq
                 seq = shot["seq"]
                 images.add(shot["png"])
@@ -273,3 +276,76 @@ def test_capture_settling_ignores_png_metadata_only(tool_namespace):
     stream = fingerprint(chunk(b"sRGB", b"\x00"), 0)
     assert stream == fingerprint(chunk(b"tEXt", b"Comment\0capture"), 0)
     assert stream != fingerprint(b"", 1)
+
+
+def test_snapshot_references_have_a_window_and_an_epoch(monkeypatch):
+    import re
+    window = dict(id="17:1", title="Demo", app="Editor", pid=17,
+                  bounds=dict(x=-200, y=50, width=300, height=100))
+    field = dict(id="0.1:native", role="AXTextField", name="Subject",
+                 bounds=dict(x=-100, y=60, width=50, height=20))
+    monkeypatch.setattr(cu, "tree", lambda _: dict(window=window, nodes=[field], truncated=False))
+    snap = cu.observe(window["id"], image=False)
+    entry, = snap.table()
+    assert entry == snap[0] == snap[entry.id]
+    assert re.fullmatch("s[0-9a-f]{8}:0", entry.id)
+    assert entry.center() == (125, 20)
+    with pytest.raises(ValueError, match="stale_element"):
+        cu.observe(window["id"], image=False)[entry.id]
+    for bad in (-1, 1, True, "0", snap.id + ":00", snap.id + ":-1", snap.id + ":0:0"):
+        with pytest.raises(ValueError):
+            snap[bad]
+    ctl = cu.Control()
+    events = []
+    monkeypatch.setattr(ctl, "act", lambda target, batch: events.append((target, batch)) or [{}])
+    with pytest.raises(ValueError, match="element_window_mismatch"):
+        ctl.click("17:2", element=entry)
+    with pytest.raises(ValueError, match="ambiguous_target"):
+        ctl.type(window["id"], "draft", x=0, y=0, element=entry)
+    with pytest.raises(ValueError, match="invalid_text"):
+        ctl.type(window["id"], "", element=entry)
+    assert not events
+    ctl.type(window["id"], "draft", element=entry)
+    assert events == [(window, [dict(action="click", x=-75, y=70, node=field["id"]),
+                                dict(action="type", text="draft", node=field["id"])])]
+
+
+def test_protected_descendants_cannot_reappear_in_filtered_tables():
+    raw = dict(window=dict(bounds=dict(x=0, y=0, width=200, height=100)), truncated=False,
+               nodes=[dict(id="a", role="AXTextField", protected=True),
+                      dict(id="b", parent="a", role="AXGroup"),
+                      dict(id="c", parent="b", role="AXStaticText", name="hidden")])
+    assert cu.compact_tree(raw, query="hidden")["nodes"] == []
+
+
+def test_standalone_element_must_belong_to_presented_table(monkeypatch, tool_namespace):
+    import asyncio
+
+    tool = tool_namespace["cu"]
+    w = tool_namespace["_Window"](1, "1:5", "Editor", "Demo")
+    window = dict(w._asdict(), bounds=dict(x=0, y=0, width=100, height=100))
+    node = dict(id="local", role="AXTextField", name="A", bounds=window["bounds"], focused=False)
+    events = []
+
+    def send(target, action, frame):
+        events.append(action)
+        if action["action"] == "click":
+            node["focused"] = True
+
+    monkeypatch.setattr(tool._control, "act", send)
+    monkeypatch.setattr(cu, "screenshot", lambda _: dict(window=window, width=100, height=100,
+                                                        frame="f", png=b"mock"))
+    monkeypatch.setattr(cu, "windows", lambda: [window])
+    monkeypatch.setattr(cu, "tree", lambda _: dict(window=window, nodes=[node], truncated=False))
+
+    async def exercise():
+        await tool.observe(w)
+        old = tool._frame(w).snapshot[0]
+        await tool.observe(w)
+        with pytest.raises(ValueError, match="stale_element"):
+            await tool.click(w, element=old.id)
+        await tool.type(w, "draft", element=0)
+        assert events == [dict(action="click", x=50, y=50, node="local"),
+                          dict(action="type", text="draft", node="local")]
+
+    asyncio.run(exercise())

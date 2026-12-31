@@ -86,6 +86,7 @@ class _Frame(_NamedTuple):
     window: dict = None
     cursor_regions: tuple = ()
     focus_key: str = None
+    snapshot: object = None
 
 
 def _controls_at(rows, x, y):
@@ -151,7 +152,7 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
         root = nodes[0]
         focus = ((w.id, w.process_start, root.get("subrole"), root.get("bounds")),)
     editor = bool(nodes and nodes[0]["role"] == "AXTextField" and nodes[0].get("depth") == 0)
-    fingerprint = (window["title"], rows, image_hash)
+    fingerprint = (window["title"], window["bounds"], rows, sheet, focus_key or focus, protected, image_hash)
     # Keep desktop-space geometry even for editors omitted from the model's
     # compact table. Do not retain their text or send it to the overlay.
     regions = tuple((n["bounds"], role) for n in nodes
@@ -194,6 +195,8 @@ def _verify_pointer(action, old):
 
 
 def _check_input(current, previous, last, action, control=None):
+    if action.get("node") and action["node"] not in current.focus:
+        raise ValueError("input_target_changed")
     if current.protected:
         raise ValueError("焦点位于受保护控件，已跳过输入")
     if previous.window and current.window and not _same_window(previous.window, current.window):
@@ -259,8 +262,30 @@ def _pointer_frame(action, presented):
 
 
 class _Controls:
-    async def click(self, w):
-        return await self._send(w, dict(action="click"))
+    async def click(self, w, *, element=None):
+        if element is None:
+            return await self._send(w, dict(action="click"))
+        item = self._element(w, element)
+        x, y = item.center()
+        return await self._send(w, dict(action="click", x=x, y=y, node=item.node))
+
+    def _element(self, w, ref):
+        frame = self._frame(w)
+        if not frame or not frame.snapshot:
+            raise ValueError("observe_required")
+        item = frame.snapshot[ref]
+        if item.disabled:
+            raise ValueError("disabled_node")
+        if not frame.image:
+            raise ValueError("纯控件树模式不能使用截图坐标")
+        if frame.scene:
+            x, y = item.center()
+            hit = frame.scene.target(dict(action="click", x=x, y=y), frame.image)
+            if hit != item.window["id"]:
+                raise ValueError("point_obscured")
+        elif item.window["id"] != w.id:
+            raise ValueError("element_window_mismatch")
+        return item
 
     async def move(self, w, x, y):
         """For hover-routed editors like Blender, move into the intended area before typing."""
@@ -280,11 +305,28 @@ class _Controls:
             raise ValueError("等待时间须在 0–10000 ms 之间")
         await _aio.sleep(ms / 1000)
 
-    async def type(self, w, text):
+    async def type(self, w, text, *, element=None, x=None, y=None):
         size = len(text.encode("utf-8"))
         if size > 4096:
             raise ValueError(f"cu.type 单次上限为 4096 个 UTF-8 字节，本次 {size} 字节，未投递")
-        return await self._send(w, dict(action="type", text=text))
+        if not text or "\0" in text:
+            raise ValueError("invalid_text")
+        action = dict(action="type", text=text)
+        if element is not None:
+            if x is not None or y is not None:
+                raise ValueError("ambiguous_target")
+            item = self._element(w, element)
+            if not item.editable:
+                raise ValueError("not_editable")
+            action["node"] = item.node
+            if not item.focused or not w or item.window["id"] != w.id:
+                await _Controls.click(self, w, element=element)
+        elif x is not None or y is not None:
+            if type(x) is not int or type(y) is not int:
+                raise ValueError("invalid_point")
+            await _Controls.move(self, w, x, y)
+            await _Controls.click(self, w)
+        return await self._send(w, action)
 
     async def key(self, w, key, modifiers=None):
         _native.refresh_keyboard_layout()
@@ -315,6 +357,8 @@ class _Computer(_Controls):
     async def open(self, name):
         """Select the unique window of an app or launch it by name."""
         self._control = _native.Control()
+        self._observations.clear()
+        self._inputs.clear()
         self._moved = None
 
         def find(info):
@@ -336,12 +380,17 @@ class _Computer(_Controls):
         obs = self._capture(w, screenshot, query, limit)
         print(obs.title)
         if tree:
+            obs = obs._replace(snapshot=_native.Snapshot(obs.window, obs.rows, truncated=obs.truncated))
+            print("snapshot", obs.snapshot.id)
             print(_format_table(obs.rows) or "(empty tree)")
             if obs.truncated:
                 print("(truncated)")
         if screenshot:
             emit_image(obs.image["png"])
         self._observations[w] = (obs, query, limit)
+
+    def _frame(self, w):
+        return self._observations.get(w, (None,))[0]
 
     def _capture(self, w, screenshot, query, limit):
         started = _now()
@@ -356,7 +405,7 @@ class _Computer(_Controls):
 
     async def _send(self, w, action):
         moved, self._moved = self._moved, None
-        if action["action"] == "click":
+        if action["action"] == "click" and "node" not in action:
             if not moved or moved[0] != w:
                 raise ValueError("请先在目标窗口执行 await cu.move(w, x, y)")
             _, x, y, obs, query, limit = moved

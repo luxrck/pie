@@ -24,7 +24,7 @@ class _Capture:
     def __init__(self, window, width):
         self.window = window
         self.width = width
-        self.stream = _native.attach(window.id, width)
+        self.stream = _native.capture(window.id, width)
         self.delivery = _threading.Lock()
         self.image = None
         self.seq = 0
@@ -56,11 +56,11 @@ class _Capture:
         with self.delivery:
             return self._reopen()
 
-    def act(self, action):
+    def act(self, control, action):
         with self.delivery:
             if self.failed:
                 raise RuntimeError(self.failed)
-            return self.stream.act(action)
+            return control.act(self.stream, action)
 
     def _reopen(self):
         # Reopen once, only on the original window. A user stop, permission
@@ -70,7 +70,7 @@ class _Capture:
             if not self.window.id.startswith("display:") and not any(v["id"] == self.window.id and v["pid"] == self.window.pid
                        and v["app"] == self.window.app and v.get("process_start") == self.window.process_start for v in _native.windows()):
                 raise RuntimeError("window_not_found")
-            self.stream = _native.attach(self.window.id, self.width)
+            self.stream = _native.capture(self.window.id, self.width)
             self.seq = 0
             return self._read(False, wait_ms=1000)
         except RuntimeError as exc:
@@ -79,7 +79,7 @@ class _Capture:
 
     def _read(self, verify, wait_ms=0):
         try:
-            image = self.stream.screenshot(after=self.seq, wait_ms=wait_ms)
+            image = self.stream.read(after=self.seq, wait_ms=wait_ms)
             self.seq = image["seq"]
         except RuntimeError as exc:
             if str(exc) != "frame_timeout" or self.image is None:
@@ -185,7 +185,7 @@ class _Scene(_NamedTuple):
     stack: list
     frames: dict
     active: object
-    owners: dict
+    owners: list
 
     def target(self, action, image):
         if action["action"] in _POINTER:
@@ -217,13 +217,13 @@ def _input_frame(window, old, previous, last, action, surface, control=None):
         raise ValueError("输入目标窗口已变化，已跳过输入")
     # Rust validates the specific native editor again inside the same control.
     # No UIA focus is required when the GUI thread lost focus to another app.
-    if (control and action["action"] == "type" and not previous.sheet
+    if (control and not action.get("node") and action["action"] == "type" and not previous.sheet
             and not previous.protected and control.editor_window == window["id"]):
         return previous._replace(window=window, title=window["title"], image=None)
     query = getattr(_native, "input_focus", None)
     clicked = last and last["action"] == "click"
     navigate = last and last["action"] == "key" and last["key"] in ("tab", "shift+tab")
-    if query and not previous.sheet and (previous.focus_key or navigate or clicked):
+    if query and not action.get("node") and not previous.sheet and (previous.focus_key or navigate or clicked):
         key = query(window)
         if key:
             # A native editor can prove focus directly. Virtual controls sharing
@@ -258,7 +258,7 @@ class _Desktop:
     """One display stream, or a private composite of only the pinned process's windows."""
     def __init__(self, app, tree_only, foreground=False):
         self.foreground = foreground
-        self.control = None if foreground else _native.Control()
+        self.control = _native.Control(background=not foreground)
         if app and app.process_start is None:
             raise ValueError("无法验证应用进程，未开始采集")
         self.binding = (app.pid, app.process_start) if app else None
@@ -459,7 +459,7 @@ class _Desktop:
                     and any(r["focused"] and r["role"] in _EDITABLE and not r["disabled"]
                             for r in frame.rows)):
                 active = _ref(front)
-        rows, owners = [], {}
+        rows, owners = [], []
         truncated = False
         if active:
             keys = [v["id"] for v in candidates if v["id"] in frames]
@@ -474,18 +474,20 @@ class _Desktop:
                     # Keep focused and interactive controls even near the end.
                     selected, _ = _table(dict(trees[key], window=surface), image, limit=limit)
                 for row in selected:
-                    owners[row["id"]] = key
+                    owners.append(key)
                     rows.append(row)
         scene = _Scene(stack, frames, active, owners)
         base = frames[active.id] if active else _observation(_ref(surface),
             dict(window=surface, nodes=[], truncated=False), None, started)
-        fp = (active, rows, image_hash)
-        return base._replace(rows=rows, truncated=truncated, image=image, fingerprint=fp, scene=scene)
+        # An owner change or modal transition can leave the visible rows identical.
+        state = [(v["id"], v["bounds"], f.sheet, f.focus_key or f.focus, f.protected)
+                 for v in candidates if (f := frames.get(v["id"])) is not None]
+        fp = (active, rows, state, surface["bounds"], image_hash)
+        return base._replace(rows=rows, truncated=truncated, image=image, fingerprint=fp, scene=scene,
+                             busy=any(frames[v["id"]].busy for v in candidates if v["id"] in frames))
 
     def _post(self, window, action):
-        if self.foreground:
-            return _native.foreground_act(window, action)
-        return self.control.desktop_act(window, action, private=bool(self.binding))
+        return self.control.act(window, action, private=bool(self.binding) and not self.foreground)
 
     def _keyboard(self, action, old, previous, last):
         # Keyboard input is bound to one window. A monitor capture and other
@@ -597,6 +599,7 @@ class _Dive:
         self.frames = _deque(maxlen=8)
         self.notes = _deque(maxlen=5)
         self.presented = None
+        self.last_action = None
         self.completed = 0
         self.error = None
         self.window = None
@@ -633,8 +636,8 @@ class _Dive:
     async def start(self, query, app, tree_only, foreground=False, cursor=True, grid=False):
         self.foreground = foreground
         self.grid = grid
-        if foreground and not (getattr(_native, "activate_window", None)
-                               and getattr(_native, "foreground_act", None)):
+        self.control = _native.Control(background=not foreground) if query else None
+        if foreground and not getattr(_native, "activate_window", None):
             raise RuntimeError("前台模式需要更新 pie Python 绑定，请运行 make install 或 Windows 的 install.ps1")
         if cursor and not foreground and not tree_only:
             try:
@@ -792,6 +795,11 @@ class _Dive:
         # A previous scan may still be in flight. Slow scans and inconsistent
         # scans share one hard limit, below the host's 30s control request.
         fresh_deadline = start + (15 if self.desktop else 7.5)
+        # A click or Enter can start a delayed navigation. Other gestures need
+        # only a short quiet pair. Never use an earlier, in-flight sample.
+        reaction = 1.5 if (any(a["action"] == "click" for a in self.pointer_actions)
+                           or (self.last_action or {}).get("key") == "enter") else .45
+        opening = 0
         deadline = fresh_deadline
         observation_error = None
         last = None
@@ -817,7 +825,11 @@ class _Dive:
             frame = self.frames[-1]
             if frame.started < start:
                 continue
-            if last is None or last.fingerprint != frame.fingerprint:
+            prior = last or before
+            if prior and (frame.sheet != prior.sheet or
+                          (frame.scene and prior.scene and frame.scene.frames.keys() != prior.scene.frames.keys())):
+                opening = frame.started + .35
+            if last is None or last.fingerprint != frame.fingerprint or last.busy != frame.busy:
                 quiet_since = frame.started
             # The first AX query can itself start WebKit accessibility.
             # Wait for a quiet sample pair on startup and after cu.open too.
@@ -826,12 +838,11 @@ class _Dive:
             # Capture can copy queued pixels before a slow UIA scan. After
             # input, don't accept that first early sample just because scanning
             # the tree took longer than a redraw.
-            if not frame.busy and frame.started - quiet_since >= 0.30 and (
-                    changed or frame.started - start >= .45):
+            if (not frame.busy and frame.started >= opening and frame.started - quiet_since >= .30
+                    and (changed or frame.started - start >= reaction)):
                 stable = True
                 break
-            slow = not frame.busy and _now() - frame.started >= .30
-            if _now() - start >= 2.5 or (slow and (not self.completed or frame.started - start >= .30)):
+            if _now() - start >= 2.5:
                 break
             deadline = min(deadline, start + 2.5)
         if last is None:
@@ -844,6 +855,12 @@ class _Dive:
             if self.mismatches:
                 error += f" ({len(self.mismatches)} 次采样不一致)"
             raise RuntimeError(error)
+        # Publish once, after filtering, budgeting and merging all windows.
+        # The sampler cannot rotate a table that the model is still using.
+        owners = ([last.scene.frames[key].window for key in last.scene.owners]
+                  if last.scene else None)
+        last = last._replace(snapshot=_native.Snapshot(last.window, last.rows, owners=owners,
+                                                       truncated=last.truncated))
         self.presented = last
         self.previous = last
         self.last_action = None
@@ -863,7 +880,7 @@ class _Dive:
             rows = [dict(r, rect=_grid_rect(r["rect"], last.image["width"], last.image["height"])) for r in rows]
         result = dict(scope=self.scope, foreground=self.foreground, app=self.window.app if self.window else None,
                       window_id=self.window.id if self.window else None, title=last.title,
-                      tree=_format_table(rows), truncated=last.truncated,
+                      snapshot=last.snapshot.id, tree=_format_table(rows), truncated=last.truncated,
                       settled=stable, completed_calls=self.completed, notes=list(self.notes))
         result.update(self.feedback(before, last, result["tree"]))
         if self.mismatches:
@@ -878,8 +895,7 @@ class _Dive:
             # global window list, AX IDs, or the previous application's tree.
             result["windows"] = [
                 dict(title=v["title"], active=v["id"] == self.window.id,
-                     indices=[i for i, row in enumerate(last.rows)
-                              if last.scene.owners[row["id"]] == v["id"]])
+                     indices=[i for i, owner in enumerate(last.scene.owners) if owner == v["id"]])
                 for v in last.scene.stack
                 if _owner(_ref(v)) == _owner(self.window) and v["id"] in last.scene.frames]
         if last.image:
@@ -903,8 +919,7 @@ class _Dive:
             if self.foreground:
                 _activate(target)
             self.desktop.before_click = None
-            if not self.foreground:
-                self.desktop.control = _native.Control()
+            self.desktop.control = _native.Control(background=not self.foreground)
             self.pending_click = self.moved = self.position = None
             self.desktop.target = target
             self.generation += 1
@@ -937,7 +952,7 @@ class _Dive:
                     raise ValueError(hint)
                 action["x" + suffix] = min(width - 1, x * width // 1000)
                 action["y" + suffix] = min(height - 1, y * height // 1000)
-            if action["action"] in ("click", "drag", "scroll"):
+            if action["action"] in ("click", "drag", "scroll") and "node" not in action:
                 if action["action"] == "scroll":
                     moved = self.position
                 if not moved:
@@ -972,15 +987,15 @@ class _Dive:
                 old = self.presented
                 if keyboard:
                     window = _pointer_window(old.window, _native.windows())
-                    control = None if self.foreground else (self.source.stream if self.source else self.base._control)
+                    control = None if self.foreground else self.control
                     current = _input_frame(window, old, previous, last, action, window, control)
                 else:
                     current = _pointer_frame(action, old)
                 if self.foreground:
                     mapped = action if keyboard else _native.map_pointer(old.image, action)
-                    result = _native.foreground_act(current.window, mapped)
+                    result = self.control.act(current.window, mapped)
                 else:
-                    result = self.source.act(action) if self.source else self.base._control.act(w.id, action)
+                    result = self.source.act(self.control, action) if self.source else self.control.act(w.id, action)
                 self.previous, self.last_action = current, action
             if action["action"] == "click":
                 # Only the coordinate mapping is needed, never retain old PNGs.
@@ -999,6 +1014,9 @@ class _Dive:
                 suffix = "2" if action["action"] == "drag" else ""
                 self.position = (action["x" + suffix], action["y" + suffix],
                                  self.previous.window, self.previous.image["frame"])
+                if self.grid and action.get("node"):
+                    self.grid_position = tuple(round((action[k] + .5) * 1000 / self.previous.image[d])
+                                               for k, d in (("x", "width"), ("y", "height")))
                 if self.grid and action["action"] in ("move", "drag"):
                     self.grid_position = grid_point
                 if action["action"] == "move":
@@ -1011,7 +1029,7 @@ class _Dive:
                     pass  # An off-screen node must not disable later cursor updates.
             via = result["via"]
             control = (self.desktop.control if self.desktop else
-                       self.source.stream if self.source and not self.foreground else None)
+                       self.control if not self.foreground else None)
             if (action["action"] == "click" and control and control.editor_window == self.previous.window["id"]):
                 via += " (native editor targeted)"
             elif (action["action"] == "click" and action.get("button","left") == "left"
@@ -1054,9 +1072,11 @@ class _Actions(_Controls):
             _dive.timings.append(f"open={round((_now() - start) * 1000)}ms")
         print(f"open: {app}")
 
-    async def click(self):
-        """Click once at the last successfully moved position."""
-        return await super().click(_dive.window)
+    def _frame(self, w):
+        return _dive.presented
+
+    async def click(self, *, element=None):
+        return await super().click(_dive.window, element=element)
 
     async def double_click(self):
         await self._send(_dive.window, dict(action="click", count=2))
@@ -1077,8 +1097,8 @@ class _Actions(_Controls):
     async def wheel(self, direction, amount=3):
         await self._send(_dive.window, self._scroll(direction, amount))
 
-    async def type(self, text):
-        return await super().type(_dive.window, text)
+    async def type(self, text, *, element=None, x=None, y=None):
+        return await super().type(_dive.window, text, element=element, x=x, y=y)
 
     async def key(self, key, modifiers=None):
         return await super().key(_dive.window, key, modifiers)

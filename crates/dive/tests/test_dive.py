@@ -355,6 +355,39 @@ await cu.key("ctrl+a")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("open: 邮件", p.stderr)
 
+    def test_snapshot_id_belongs_to_published_table_not_the_sampling_loop(self):
+        p = self.invoke("-m", "deepseek-flash", fault="uia_field", code=[
+            'token = _dive.presented.snapshot[0].id\nawait cu.wait(350)\nawait cu.type("draft", element=token)',
+            'await cu.click(element=token)'])
+        self.assertEqual(self.actions, "click\ntype draft\n", p.stderr)
+        self.assertIn("stale_element", p.stderr)
+        self.assertNotIn("opaque-", str(self.requests))
+
+    def test_targeted_type_checks_exact_editor_and_rejects_bad_refs(self):
+        p = self.invoke(fault="uia_missed", code=[
+            'await cu.type("draft", element=0)', 'await cu.click(element=-1)'])
+        self.assertEqual(self.actions, "click\n", p.stderr)
+        self.assertIn("input_target_changed", p.stderr)
+        self.assertIn("unknown_element", p.stderr)
+
+    def test_snapshot_indices_bind_to_the_right_sibling_window(self):
+        p = self.invoke("--app", "Editor", fault="desktop", code="await cu.click(element=1)")
+        self.assertEqual(self.actions, "20:23 click\n", p.stderr)
+
+    def test_late_redraw_after_click_must_reach_the_next_observation(self):
+        p = self.invoke(code="""
+original_capture = _dive.capture
+def delayed(verify=False):
+    frame = original_capture(verify)
+    if verify and frame.started - clicked_at < .72:
+        return _dive.presented._replace(started=frame.started)
+    return frame
+_dive.capture = delayed
+await cu.click(element=0)
+clicked_at = _now()""")
+        self.assertEqual(self.actions, "click\n", p.stderr)
+        self.assertIn("Button after", str(self.requests[1]))
+
     def test_first_request_waits_for_the_control_tree(self):
         p = self.invoke(fault="loading", code="await cu.move(120, 90); await cu.click()")
         self.assertEqual(p.returncode, 0, p.stderr)

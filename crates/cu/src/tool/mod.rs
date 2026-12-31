@@ -26,7 +26,8 @@ cu.observe(w) 输出控件树和截图，cu.tree(w) 只输出树，cu.screenshot
 cu.key(w, "tab") 每次一个主键，可用 {keys}。单键别名 return 对应 enter，esc 对应 escape。方向键写 left 等，翻页写 pageup 或 pagedown。修饰键不能单独发送。
 {platform}
 cu.type(w, text) 输入非空文本、标点或小数，最多 4096 个 UTF-8 字节，不含 NUL。输入前确认焦点，按悬停位置接收输入的区域先移动鼠标。
-坐标取自最新截图，以左上角为原点，使用整数像素。控件编号不能作为坐标。每次指针操作前先获取截图，点击须连续调用 cu.move(w, x, y) 和 cu.click(w)。
+坐标取自最新截图，以左上角为原点，使用整数像素。控件编号不能作为坐标。每次指针操作前先获取截图，坐标点击须连续调用 cu.move(w, x, y) 和 cu.click(w)。
+也可用 cu.click(w, element=2) 点击当前可见的第 [2] 行，cu.type(w, text, element=2) 指定输入框，或 cu.type(w, text, x=x, y=y) 指定截图位置。编号只在本次观察有效，完整引用格式为 "s01234567:2"。
 cu.drag(w, x1, y1, x2, y2, modifiers=[]) 显式指定起终点。cu.scroll(w, x, y, direction, amount=3) 的方向为 up、down、left、right，行数为 1 到 50 的整数。cu.wait(ms) 等待 0 到 10000 毫秒。"#,
         keys = key_names()
     )

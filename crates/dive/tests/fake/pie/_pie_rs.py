@@ -2,6 +2,18 @@
 from pathlib import Path
 from time import monotonic
 import os
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+
+# Exercise the same pure table projection and ID allocation as the SDK.
+# The native desktop/capture entry points remain replaced by this fixture.
+spec = PathFinder.find_spec("_pie_rs", [str(Path(__file__).resolve().parents[5] / "bindings/python/python/pie")])
+if not spec:
+    raise ImportError("Build the local Python bindings with maturin develop before running Dive tests")
+_native = module_from_spec(spec)
+spec.loader.exec_module(_native)
+_cu_compact = _native._cu_compact
+_cu_snapshot = _native._cu_snapshot
 
 home = Path(os.environ["PIE_HOME"])
 bounds = dict(x=60, y=100, width=800, height=600)
@@ -237,16 +249,18 @@ class _CuControl:
     def __init__(self, background):
         self.background = background
 
-    def act(self, window, batch, frame):
+    def act(self, window, batch, frame, private):
+        if isinstance(window, dict):
+            return [_cu_desktop_act(window, a, private) if self.background else _cu_foreground_act(window, a)
+                    for a in batch]
+        if isinstance(window, _CuCapture):
+            if fault == "editor_deactivated" and batch[0]["action"] == "click":
+                self.editor_window = window.id
+            return _cu_act(window.id, batch, True, "frame")
         return _cu_act(window, batch, self.background, frame)
 
-    def desktop_act(self, window, action, private):
-        return _cu_desktop_act(window, action, private)
 
-
-class _CuSession:
-    editor_window = None
-    pointer = None
+class _CuCapture:
     def __init__(self, window, width):
         assert window == "17:42" and width == 800
         if launched and not (home / "resized").exists():
@@ -266,7 +280,7 @@ class _CuSession:
     def tree(self, depth):
         return _cu_tree(self.id, depth)
 
-    def screenshot(self, after, wait_ms):
+    def read(self, after, wait_ms):
         if clicked and not self.reopened and not self.resumed:
             if fault == "paused" and wait_ms > 0:
                 self.resumed = True
@@ -294,11 +308,6 @@ class _CuSession:
         if after >= seq:
             raise RuntimeError("frame_timeout")
         return dict(shot, seq=seq)
-
-    def act(self, batch):
-        if fault == "editor_deactivated" and batch[0]["action"] == "click":
-            self.editor_window = self.id
-        return _cu_act(self.id, batch, True, "frame")
 
 
 def _desktop_windows():
@@ -423,7 +432,7 @@ class _DesktopStream:
         self.window = window
         self.width = width
 
-    def screenshot(self, after, wait_ms):
+    def read(self, after, wait_ms):
         if fault == "desktop_keyboard" and clicked:
             raise AssertionError("keyboard dispatch captured the display")
         if fault == "desktop_unmask":
@@ -439,7 +448,7 @@ class _DesktopStream:
 
 
 if fault.startswith("desktop"):
-    _CuSession = _DesktopStream
+    _CuCapture = _DesktopStream
 
 
 def _cu_activate_window(window):

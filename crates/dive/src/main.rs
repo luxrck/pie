@@ -240,6 +240,9 @@ are cmd, ctrl, alt, shift. Use lowercase, no spaces or duplicates. Do not mix th
         if foreground {
             keyboard.push_str("\nThe real mouse and keyboard are shared. Never send global shortcuts. If focus changes, check the next observation before acting. Never blindly retry.");
         }
+        if !blender && user_has_image {
+            keyboard.push_str("\nTo select and type, use await cu.type(\"text\", element=2) for an editable row or await cu.type(\"text\", x=..., y=...) at a verified point. Stop and recheck if focus changes.");
+        }
         let keyboard = if blender {
             "Windows background Blender accepts pointer input only. Never call cu.key or cu.type. Use visible menus and controls. If keyboard input is essential, stop and explain that --foreground is required.".to_owned()
         } else {

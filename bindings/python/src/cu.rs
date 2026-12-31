@@ -109,7 +109,7 @@ impl Controller {
     #[new]
     fn new(background: bool) -> Self {
         Self {
-            inner: cu::Control::new(background, None),
+            inner: cu::Control::new(background),
         }
     }
 
@@ -123,41 +123,101 @@ impl Controller {
         py.detach(|| self.inner.editor_window())
     }
 
+    #[pyo3(signature=(target,batch,frame=None,private=false))]
     fn act(
         &self,
         py: Python<'_>,
-        window: Option<&str>,
+        target: &Bound<'_, PyAny>,
         batch: &Bound<'_, PyAny>,
         frame: Option<&str>,
-    ) -> PyResult<Py<PyAny>> {
-        let batch = actions(batch)?;
-        let mut control = self.inner.clone();
-        control.frame = frame
-            .map(str::parse)
-            .transpose()
-            .map_err(PyValueError::new_err)?;
-        to_py(
-            py,
-            &py.detach(|| control.act_many(window, &batch))
-                .map_err(PyRuntimeError::new_err)?,
-        )
-    }
-
-    fn desktop_act(
-        &self,
-        py: Python<'_>,
-        window: &Bound<'_, PyAny>,
-        action: &Bound<'_, PyAny>,
         private: bool,
     ) -> PyResult<Py<PyAny>> {
-        let window = decode(window)?;
-        let action = decode(action)?;
-        to_py(
-            py,
-            &py.detach(|| self.inner.desktop_act(&window, &action, private))
-                .map_err(PyRuntimeError::new_err)?,
-        )
+        let batch = actions(batch)?;
+        let invalid = || PyValueError::new_err("invalid_target");
+        let result = if let Ok(stream) = target.extract::<PyRef<'_, Stream>>() {
+            if private || frame.is_some() {
+                return Err(invalid());
+            }
+            let control = self.inner.clone();
+            stream.call(py, move |c| control.act(cu::Target::Capture(c), &batch))?
+        } else if target.is_instance_of::<PyDict>() {
+            if frame.is_some() {
+                return Err(invalid());
+            }
+            let w = decode(target)?;
+            py.detach(|| {
+                self.inner.act(
+                    if private {
+                        cu::Target::App(&w)
+                    } else {
+                        cu::Target::Desktop(&w)
+                    },
+                    &batch,
+                )
+            })
+            .map_err(PyRuntimeError::new_err)?
+        } else {
+            if private {
+                return Err(invalid());
+            }
+            let id = target.extract::<Option<String>>()?;
+            let frame = frame
+                .map(str::parse)
+                .transpose()
+                .map_err(PyValueError::new_err)?;
+            if frame.is_some() && id.is_none() {
+                return Err(invalid());
+            }
+            py.detach(|| {
+                let t = match (id.as_deref(), frame.as_ref()) {
+                    (Some(id), Some(f)) => cu::Target::Frame(id, f),
+                    (id, _) => cu::Target::Window(id),
+                };
+                self.inner.act(t, &batch)
+            })
+            .map_err(PyRuntimeError::new_err)?
+        };
+        to_py(py, &result)
     }
+}
+
+#[pyfunction]
+fn _cu_snapshot() -> PyResult<String> {
+    cu::snapshot_id().map_err(PyRuntimeError::new_err)
+}
+
+#[pyfunction]
+fn _cu_compact(
+    py: Python<'_>,
+    snapshot: &Bound<'_, PyAny>,
+    pixels: (i32, i32),
+    limit: usize,
+    query: &str,
+) -> PyResult<Py<PyAny>> {
+    #[derive(serde::Deserialize)]
+    struct Surface {
+        bounds: cu::Rect,
+        #[serde(default)]
+        title: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        window: Surface,
+        nodes: Vec<cu::Node>,
+        truncated: bool,
+    }
+    let tree: Tree = decode(snapshot)?;
+    let table = cu::compact(
+        &tree.nodes,
+        tree.window.bounds,
+        &tree.window.title,
+        pixels,
+        limit,
+        query,
+        tree.truncated,
+    )
+    .map_err(PyValueError::new_err)?;
+    to_py(py, &table)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -271,22 +331,6 @@ fn _cu_activate_window(py: Python<'_>, window: &Bound<'_, PyAny>) -> PyResult<()
         .map_err(PyRuntimeError::new_err)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-#[pyfunction]
-fn _cu_foreground_act(
-    py: Python<'_>,
-    window: &Bound<'_, PyAny>,
-    action: &Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
-    let window = decode(window)?;
-    let action = decode(action)?;
-    to_py(
-        py,
-        &py.detach(|| cu::foreground_act(&window, &action))
-            .map_err(PyRuntimeError::new_err)?,
-    )
-}
-
 #[pyfunction]
 fn _cu_compose<'py>(
     py: Python<'py>,
@@ -305,9 +349,9 @@ fn _cu_compose<'py>(
     Ok((w, h, PyBytes::new(py, &png)))
 }
 
-type Job = Box<dyn FnOnce(&cu::Session) + Send>;
+type Job = Box<dyn FnOnce(&cu::Capture) + Send>;
 
-#[pyclass(name = "_CuSession", module = "pie._pie_rs")]
+#[pyclass(name = "_CuCapture", module = "pie._pie_rs")]
 struct Stream {
     worker: Option<(mpsc::Sender<Job>, thread::JoinHandle<()>)>,
 }
@@ -316,7 +360,7 @@ impl Stream {
     fn call<T: Send + 'static>(
         &self,
         py: Python<'_>,
-        job: impl FnOnce(&cu::Session) -> cu::Result<T> + Send + 'static,
+        job: impl FnOnce(&cu::Capture) -> cu::Result<T> + Send + 'static,
     ) -> PyResult<T> {
         let (worker, _) = self
             .worker
@@ -325,8 +369,8 @@ impl Stream {
         py.detach(|| {
             let (tx, rx) = mpsc::sync_channel(1);
             worker
-                .send(Box::new(move |session| {
-                    let _ = tx.send(job(session));
+                .send(Box::new(move |capture| {
+                    let _ = tx.send(job(capture));
                 }))
                 .map_err(|_| "stream_closed")?;
             rx.recv().map_err(|_| "stream_closed")?
@@ -343,11 +387,11 @@ impl Stream {
         let (ready, rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("pie-cu".into())
-            .spawn(move || match cu::Session::attach(&window, width) {
-                Ok(session) => {
+            .spawn(move || match cu::Capture::open(&window, width) {
+                Ok(capture) => {
                     let _ = ready.send(Ok(()));
                     for job in jobs {
-                        job(&session);
+                        job(&capture);
                     }
                 }
                 Err(error) => {
@@ -372,14 +416,14 @@ impl Stream {
     }
 
     fn window(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        to_py(py, &self.call(py, cu::Session::window)?)
+        to_py(py, &self.call(py, cu::Capture::window)?)
     }
 
     fn tree(&self, py: Python<'_>, depth: usize) -> PyResult<Py<PyAny>> {
         // A slow UIA walk must not block actions queued on the WGC worker.
         #[cfg(windows)]
         {
-            let expected = self.call(py, cu::Session::window)?;
+            let expected = self.call(py, cu::Capture::window)?;
             let tree = py
                 .detach(|| cu::tree(&expected.id, depth))
                 .map_err(PyRuntimeError::new_err)?;
@@ -393,27 +437,12 @@ impl Stream {
             to_py(py, &tree)
         }
         #[cfg(not(windows))]
-        to_py(py, &self.call(py, move |s| s.tree_at_depth(depth))?)
+        to_py(py, &self.call(py, move |s| s.tree(depth))?)
     }
 
-    fn screenshot(&self, py: Python<'_>, after: u64, wait_ms: u64) -> PyResult<Py<PyAny>> {
-        let (seq, shot) = self.call(py, move |s| s.screenshot_after(after, wait_ms))?;
+    fn read(&self, py: Python<'_>, after: u64, wait_ms: u64) -> PyResult<Py<PyAny>> {
+        let (seq, shot) = self.call(py, move |s| s.read(after, wait_ms))?;
         image(py, shot, Some(seq))
-    }
-
-    #[getter]
-    fn pointer(&self, py: Python<'_>) -> PyResult<Option<(i32, i32)>> {
-        self.call(py, |s| Ok(s.pointer()))
-    }
-
-    #[getter]
-    fn editor_window(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        self.call(py, |s| Ok(s.editor_window()))
-    }
-
-    fn act(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let batch = actions(batch)?;
-        to_py(py, &self.call(py, move |s| s.act_many(&batch))?)
     }
 }
 
@@ -429,8 +458,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_map, m)?)?;
     #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_activate_window, m)?)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    m.add_function(wrap_pyfunction!(_cu_foreground_act, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(_cu_compact, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
     #[cfg(windows)]

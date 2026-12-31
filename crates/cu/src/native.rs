@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 #[path = "desktop.rs"]
 mod desktop;
 pub use desktop::*;
+#[path = "snapshot.rs"]
+mod snapshot;
+pub use snapshot::*;
 
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
@@ -18,7 +21,7 @@ mod platform;
 pub use platform::{input_stamp, privacy_masks, window_class};
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use platform::{activate_window, application, editor_focus_at, foreground_act, input_focus};
+pub use platform::{activate_window, application, editor_focus_at, input_focus};
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "cursor.rs"]
 pub mod cursor;
@@ -77,11 +80,13 @@ impl Window {
     }
 }
 
-#[derive(Debug, Serialize, Default, Clone)]
+#[derive(Debug, Serialize, Default, Clone, Deserialize)]
+#[serde(default)]
 pub struct Node {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default = "default_depth")]
     pub depth: usize,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +102,11 @@ pub struct Node {
     pub protected: bool,
     #[serde(skip)]
     native_id: String,
+}
+
+// A flat control list has no explicit window root.
+fn default_depth() -> usize {
+    1
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +154,8 @@ pub enum Action {
         y: i32,
     },
     Click {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
         x: i32,
         y: i32,
         #[serde(default)]
@@ -174,6 +186,8 @@ pub enum Action {
         key: String,
     },
     Type {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
         text: String,
     },
     Open {
@@ -267,6 +281,9 @@ impl std::str::FromStr for Frame {
 }
 
 impl Frame {
+    pub fn width(&self) -> i32 {
+        self.pixels.0
+    }
     fn new(w: &Window, pixels: (i32, i32)) -> Self {
         Self {
             window: w.id.clone(),
@@ -433,21 +450,15 @@ pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
     })
 }
 
-/// A background-only, fixed-size capture of one window.
-/// Drop the session to stop sharing. Coordinates are always screenshot pixels.
-pub struct Session {
+/// One capture resource. Closing or replacing it never resets input state.
+pub struct Capture {
     #[cfg(any(windows, target_os = "macos"))]
     capture: platform::Capture,
-    control: Control,
+    frame: Frame,
 }
 
-/// Attach at one pixel per desktop point.
-pub fn attach(window: &str) -> Result<Session> {
-    Session::attach(window, None)
-}
-
-impl Session {
-    pub fn attach(window: &str, width: Option<i32>) -> Result<Self> {
+impl Capture {
+    pub fn open(window: &str, width: Option<i32>) -> Result<Self> {
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (window, width);
@@ -460,14 +471,14 @@ impl Session {
             let capture = platform::Capture::start(&w, pixels)?;
             let session = Self {
                 capture,
-                control: Control::new(true, Some(Frame::new(&w, pixels))),
+                frame: Frame::new(&w, pixels),
             };
             session.window()?;
             Ok(session)
         }
     }
     pub fn frame(&self) -> &Frame {
-        self.control.frame.as_ref().expect("attached frame")
+        &self.frame
     }
 
     /// Re-check the capture and target before using cached frame geometry.
@@ -493,13 +504,9 @@ impl Session {
         Ok(w)
     }
 
-    pub fn screenshot(&self) -> Result<Screenshot> {
-        self.screenshot_after(0, 0).map(|(_, shot)| shot)
-    }
-
     /// Read the latest complete frame newer than 'after'. Zero accepts any
     /// frame. An unchanged window may time out without producing another one.
-    pub fn screenshot_after(&self, after: u64, wait_ms: u64) -> Result<(u64, Screenshot)> {
+    pub fn read(&self, after: u64, wait_ms: u64) -> Result<(u64, Screenshot)> {
         if wait_ms > MAX_WAIT_MS {
             return Err("invalid_wait".into());
         }
@@ -531,47 +538,11 @@ impl Session {
             ))
         }
     }
-    pub fn tree(&self) -> Result<Tree> {
-        self.tree_at_depth(MAX_DEPTH)
-    }
-    pub fn tree_at_depth(&self, depth: usize) -> Result<Tree> {
+    pub fn tree(&self, depth: usize) -> Result<Tree> {
         if self.frame().window.starts_with("display:") {
             return Err("window_required".into());
         }
         observe_tree(&platform::Desktop::connect()?, depth, || self.window())
-    }
-
-    pub fn act(&self, action: &Action) -> Result<Receipt> {
-        self.window()?;
-        self.control.act(Some(&self.frame().window), action)
-    }
-    pub fn act_many(&self, actions: &[Action]) -> Result<Vec<Receipt>> {
-        self.control.batch(Some(&self.frame().window), actions, || {
-            self.window().map(|_| ())
-        })
-    }
-    pub fn pointer(&self) -> Option<(i32, i32)> {
-        self.control.pointer()
-    }
-
-    pub fn editor_window(&self) -> Option<String> {
-        self.control.editor_window()
-    }
-
-    pub fn click(&self, x: i32, y: i32) -> Result<Receipt> {
-        self.act(&Action::Click {
-            x,
-            y,
-            button: Button::Left,
-            count: 1,
-            modifiers: vec![],
-        })
-    }
-    pub fn type_text(&self, text: &str) -> Result<Receipt> {
-        self.act(&Action::Type { text: text.into() })
-    }
-    pub fn key(&self, key: &str) -> Result<Receipt> {
-        self.act(&Action::Key { key: key.into() })
     }
 }
 
@@ -634,7 +605,7 @@ fn describe(
     node
 }
 
-fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<B::Element> {
+fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<(B::Element, Node)> {
     let (path, _) = id.split_once(':').ok_or("invalid_node")?;
     let mut parts = path.split('.');
     if parts.next() != Some("0") || path.len() > MAX_DEPTH * 4 + 1 {
@@ -666,7 +637,7 @@ fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<B::Element> {
     if node.enabled == Some(false) {
         return Err("disabled_node".into());
     }
-    Ok(el)
+    Ok((el, node))
 }
 
 fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
@@ -833,10 +804,10 @@ impl Action {
             {
                 return Err("invalid_scroll".into());
             }
-            Self::Type { text } if text.len() > 4096 || text.contains('\0') => {
+            Self::Type { text, .. } if text.len() > 4096 || text.contains('\0') => {
                 return Err("invalid_text".into());
             }
-            Self::Type { text } if text.is_empty() => return Err("empty_text".into()),
+            Self::Type { text, .. } if text.is_empty() => return Err("empty_text".into()),
             Self::Key { key } => {
                 chord(key)?;
             }
@@ -906,10 +877,33 @@ impl InputState {
         if points.iter().any(|&(x, y)| !w.bounds.contains(x, y)) {
             return Err("outside_window".into());
         }
-        let element = action
-            .target()
-            .map(|id| lookup(backend, w, id))
-            .transpose()?;
+        // A snapshot target constrains the ordinary pointer/keyboard route.
+        // Re-resolve immediately before each event, including inside batches.
+        let element = match action {
+            Action::Click {
+                node: Some(id),
+                x,
+                y,
+                ..
+            } => {
+                let (_, node) = lookup(backend, w, id)?;
+                if !node.bounds.is_some_and(|b| b.contains(*x, *y)) {
+                    return Err("stale_node".into());
+                }
+                None
+            }
+            Action::Type { node: Some(id), .. } => {
+                let (target, node) = lookup(backend, w, id)?;
+                if node.focused != Some(true) {
+                    return Err("input_target_changed".into());
+                }
+                Some(target)
+            }
+            _ => action
+                .target()
+                .map(|id| lookup(backend, w, id).map(|v| v.0))
+                .transpose()?,
+        };
         if !matches!(
             action,
             Action::Move { .. } | Action::Type { .. } | Action::Key { .. }
@@ -932,19 +926,47 @@ impl InputState {
     }
 }
 
+/// Coordinates are desktop units unless a frame or capture is supplied.
+/// Desktop and App bind actions to an already observed window and stacking scope.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    Window(Option<&'a str>),
+    Frame(&'a str, &'a Frame),
+    Capture(&'a Capture),
+    Desktop(&'a Window),
+    App(&'a Window),
+}
+
+impl Target<'_> {
+    fn window(&self) -> Option<&str> {
+        match self {
+            Self::Window(id) => *id,
+            Self::Frame(id, _) => Some(id),
+            Self::Capture(c) => Some(&c.frame.window),
+            Self::Desktop(w) | Self::App(w) => Some(&w.id),
+        }
+    }
+
+    fn frame(&self) -> Option<&Frame> {
+        match self {
+            Self::Frame(_, frame) => Some(frame),
+            Self::Capture(c) => Some(c.frame()),
+            _ => None,
+        }
+    }
+}
+
 /// Clones share one input sequence. Independent controllers never share targets.
 #[derive(Debug, Default, Clone)]
 pub struct Control {
-    pub background: bool,
-    pub frame: Option<Frame>,
+    background: bool,
     input: Arc<Mutex<InputState>>,
 }
 
 impl Control {
-    pub fn new(background: bool, frame: Option<Frame>) -> Self {
+    pub fn new(background: bool) -> Self {
         Self {
             background,
-            frame,
             ..Self::default()
         }
     }
@@ -971,8 +993,18 @@ impl Control {
         result
     }
 
-    fn validate(&self, window: Option<&str>, action: &Action) -> Result<()> {
+    fn validate(&self, target: Target<'_>, action: &Action) -> Result<()> {
+        let window = target.window();
         action.validate(window)?;
+        if matches!(target, Target::Desktop(_) | Target::App(_))
+            && (matches!(action, Action::Wait { .. } | Action::Open { .. })
+                || (!self.background && action.target().is_some()))
+        {
+            return Err("window_action_required".into());
+        }
+        if !self.background && matches!(target, Target::App(_) | Target::Capture(_)) {
+            return Err("background_required".into());
+        }
         if self.background && matches!(action, Action::Open { .. }) {
             return Err("background_open_unsupported".into());
         }
@@ -983,7 +1015,7 @@ impl Control {
         if self.background && !cfg!(any(windows, target_os = "macos")) {
             return Err("background_unsupported".into());
         }
-        if let Some(frame) = &self.frame {
+        if let Some(frame) = target.frame() {
             if window != Some(frame.window.as_str()) {
                 return Err("frame_window_mismatch".into());
             }
@@ -1004,19 +1036,22 @@ impl Control {
         Ok(())
     }
 
-    pub fn act(&self, window: Option<&str>, action: &Action) -> Result<Receipt> {
-        self.run(|input| {
-            self.validate(window, action)?;
-            self.dispatch(window, action, input)
-        })
-    }
-
     fn dispatch(
         &self,
-        window: Option<&str>,
+        target: Target<'_>,
         action: &Action,
         input: &mut InputState,
     ) -> Result<Receipt> {
+        if let Target::Desktop(w) | Target::App(w) = target {
+            if self.background {
+                return desktop::post(w, action, matches!(target, Target::App(_)), input);
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            return platform::foreground_act(w, action, input);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            return Err("foreground_unsupported".into());
+        }
+        let window = target.window();
         match action {
             Action::Wait { ms } => {
                 std::thread::sleep(std::time::Duration::from_millis(*ms));
@@ -1036,7 +1071,7 @@ impl Control {
             _ => {
                 let w = resolve(window.ok_or("window_required")?)?;
                 let mapped;
-                let action = if let Some(frame) = &self.frame {
+                let action = if let Some(frame) = target.frame() {
                     frame.check_owner(&w)?;
                     mapped = frame.map(w.bounds, action)?;
                     &mapped
@@ -1053,12 +1088,16 @@ impl Control {
         }
     }
 
-    pub fn act_many(&self, window: Option<&str>, actions: &[Action]) -> Result<Vec<Receipt>> {
-        self.batch(window, actions, || Ok(()))
+    /// Validate the whole batch before the first event, then recheck each target.
+    pub fn act(&self, target: Target<'_>, actions: &[Action]) -> Result<Vec<Receipt>> {
+        self.batch(target, actions, || match target {
+            Target::Capture(c) => c.window().map(|_| ()),
+            _ => Ok(()),
+        })
     }
     fn batch(
         &self,
-        window: Option<&str>,
+        target: Target<'_>,
         actions: &[Action],
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<Receipt>> {
@@ -1067,7 +1106,7 @@ impl Control {
                 return Err("empty_actions".into());
             }
             for (i, a) in actions.iter().enumerate() {
-                self.validate(window, a)
+                self.validate(target, a)
                     .map_err(|e| format!("action[{i}]: {e}"))?;
             }
             actions
@@ -1075,21 +1114,12 @@ impl Control {
                 .enumerate()
                 .map(|(i, a)| {
                     check()
-                        .and_then(|_| self.dispatch(window, a, input))
+                        .and_then(|_| self.dispatch(target, a, input))
                         .map_err(|e| format!("action[{i}]: {e}"))
                 })
                 .collect()
         })
     }
-}
-
-/// Successful dispatch is not proof of a UI change. Read another tree or frame to verify.
-pub fn act<'a>(window: impl Into<Option<&'a str>>, action: &Action) -> Result<Receipt> {
-    Control::default().act(window.into(), action)
-}
-
-pub fn act_many(window: Option<&str>, actions: &[Action]) -> Result<Vec<Receipt>> {
-    Control::default().act_many(window, actions)
 }
 
 fn validate_modifiers(mods: &[Modifier]) -> Result<()> {
