@@ -18,10 +18,12 @@ mod platform;
 mod platform;
 
 #[cfg(windows)]
-pub use platform::{input_stamp, privacy_masks, window_class};
+pub use platform::{input_stamp, window_class};
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use platform::{activate_window, application, editor_focus_at, input_focus};
+pub use platform::{
+    activate_window, application, editor_focus_at, input_focus, privacy_masks, secure_fields,
+};
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "cursor.rs"]
 pub mod cursor;
@@ -92,6 +94,16 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subrole: Option<String>,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub help: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offscreen: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub covered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     pub bounds: Option<Rect>,
@@ -452,6 +464,8 @@ pub fn screenshot(window: &str, width: Option<i32>) -> Result<Screenshot> {
 
 /// One capture resource. Closing or replacing it never resets input state.
 pub struct Capture {
+    #[cfg(target_os = "macos")]
+    _manual: Option<platform::Manual>,
     #[cfg(any(windows, target_os = "macos"))]
     capture: platform::Capture,
     frame: Frame,
@@ -471,6 +485,8 @@ impl Capture {
             let capture = platform::Capture::start(&w, pixels)?;
             let session = Self {
                 capture,
+                #[cfg(target_os = "macos")]
+                _manual: platform::Manual::acquire(&w),
                 frame: Frame::new(&w, pixels),
             };
             session.window()?;
@@ -547,14 +563,18 @@ impl Capture {
 }
 
 pub const MAX_DEPTH: usize = 32;
-const MAX_NODES: usize = 512;
+const MAX_NODES: usize = 4000;
 
 trait Backend: Sized {
     type Element;
     fn connect() -> Result<Self>;
     fn root(&self, w: &Window) -> Result<Self::Element>;
-    fn read(&self, el: &Self::Element) -> Result<Node>;
+    fn read(&self, w: &Window, el: &Self::Element) -> Result<Node>;
     fn children(&self, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>>;
+    // Scanning and action lookup must use the same order for transient roots.
+    fn branches(&self, _w: &Window, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>> {
+        self.children(el, max)
+    }
     // Only observation can omit an unreadable subtree. Lookup stays strict.
     fn skip_scan_error(_error: &str) -> bool {
         false
@@ -580,6 +600,10 @@ fn describe(
 ) -> Node {
     if node.protected {
         node.name.clear();
+        node.description.clear();
+        node.help.clear();
+        node.placeholder.clear();
+        node.focus_key = None;
         node.value = None;
     }
     let mut hash = DefaultHasher::new();
@@ -591,7 +615,7 @@ fn describe(
         &node.native_id,
         &node.role,
         &node.subrole,
-        &node.name,
+        (&node.name, &node.description, &node.placeholder, &node.help),
         node.bounds,
     )
         .hash(&mut hash);
@@ -608,11 +632,11 @@ fn describe(
 fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<(B::Element, Node)> {
     let (path, _) = id.split_once(':').ok_or("invalid_node")?;
     let mut parts = path.split('.');
-    if parts.next() != Some("0") || path.len() > MAX_DEPTH * 4 + 1 {
+    if parts.next() != Some("0") || path.len() > MAX_DEPTH * 5 + 1 {
         return Err("invalid_node".into());
     }
     let mut el = b.root(w)?;
-    let mut node = describe(b.read(&el)?, w, None, 0, 0);
+    let mut node = describe(b.read(w, &el)?, w, None, 0, 0);
     for part in parts {
         if node.protected {
             return Err("protected_node".into());
@@ -621,18 +645,24 @@ fn lookup<B: Backend>(b: &B, w: &Window, id: &str) -> Result<(B::Element, Node)>
         if i >= MAX_NODES || node.depth >= MAX_DEPTH {
             return Err("invalid_node".into());
         }
-        el = b
-            .children(&el, i + 1)?
-            .into_iter()
-            .nth(i)
-            .ok_or("stale_node")?;
-        node = describe(b.read(&el)?, w, Some(node.id), node.depth + 1, i);
+        el = if node.depth == 0 {
+            b.branches(w, &el, i + 1)
+        } else {
+            b.children(&el, i + 1)
+        }?
+        .into_iter()
+        .nth(i)
+        .ok_or("stale_node")?;
+        node = describe(b.read(w, &el)?, w, Some(node.id), node.depth + 1, i);
     }
     if node.id != id {
         return Err("stale_node".into());
     }
     if node.protected {
         return Err("protected_node".into());
+    }
+    if node.offscreen {
+        return Err("offscreen_node".into());
     }
     if node.enabled == Some(false) {
         return Err("disabled_node".into());
@@ -644,14 +674,16 @@ fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
     if depth > MAX_DEPTH {
         return Err(format!("depth must be at most {MAX_DEPTH}"));
     }
+    #[cfg(target_os = "macos")]
+    let _manual = platform::Manual::acquire(w);
     let mut tree = Tree {
         window: w.clone(),
         nodes: vec![],
         truncated: false,
     };
-    let mut stack = vec![(backend.root(w)?, None::<String>, 0, 0usize)];
-    while let Some((el, parent, level, index)) = stack.pop() {
-        let data = match backend.read(&el) {
+    let mut stack = vec![(backend.root(w)?, None::<String>, 0, 0usize, false)];
+    while let Some((el, parent, level, index, overlay)) = stack.pop() {
+        let data = match backend.read(w, &el) {
             Ok(data) => data,
             Err(e) if level > 0 && B::skip_scan_error(&e) => {
                 tree.truncated = true;
@@ -661,12 +693,26 @@ fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
         };
         let node = describe(data, w, parent, level, index);
         if !node.protected {
+            // A wide window can reserve every slot for ordinary siblings
+            // before we reach the menu's children. Let the layer displace
+            // those pending siblings, keeping the original child indices.
+            let overlay = overlay || snapshot::layer(&node).is_some();
+            let budget = MAX_NODES - tree.nodes.len() - 1;
             let remaining = if level < depth {
-                MAX_NODES - tree.nodes.len() - stack.len() - 1
+                if overlay {
+                    budget
+                } else {
+                    budget - stack.len()
+                }
             } else {
                 0
             };
-            let mut children = match backend.children(&el, remaining + 1) {
+            let children = if level == 0 {
+                backend.branches(w, &el, remaining + 1)
+            } else {
+                backend.children(&el, remaining + 1)
+            };
+            let mut children = match children {
                 Ok(children) => children,
                 Err(e) if level > 0 && B::skip_scan_error(&e) => {
                     tree.truncated = true;
@@ -678,8 +724,12 @@ fn scan<B: Backend>(backend: &B, w: &Window, depth: usize) -> Result<Tree> {
                 tree.truncated = true;
                 children.truncate(remaining);
             }
+            if children.len() + stack.len() > budget {
+                tree.truncated = true;
+                stack.drain(..children.len() + stack.len() - budget);
+            }
             for (i, child) in children.into_iter().enumerate().rev() {
-                stack.push((child, Some(node.id.clone()), level + 1, i));
+                stack.push((child, Some(node.id.clone()), level + 1, i, overlay));
             }
         }
         tree.nodes.push(node);
@@ -1205,7 +1255,7 @@ mod platform {
         fn root(&self, _: &Window) -> Result<()> {
             unsupported()
         }
-        fn read(&self, _: &()) -> Result<Node> {
+        fn read(&self, _: &Window, _: &()) -> Result<Node> {
             unsupported()
         }
         fn children(&self, _: &(), _: usize) -> Result<Vec<()>> {

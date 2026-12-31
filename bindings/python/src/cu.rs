@@ -266,7 +266,22 @@ fn _cu_editor_focus_at(
         .map_err(PyRuntimeError::new_err)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[pyfunction]
+fn _cu_secure_fields(
+    py: Python<'_>,
+    window: &Bound<'_, PyAny>,
+    truncated: bool,
+) -> PyResult<Py<PyAny>> {
+    let w = decode(window)?;
+    to_py(
+        py,
+        &py.detach(|| cu::secure_fields(&w, truncated))
+            .map_err(PyRuntimeError::new_err)?,
+    )
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 #[pyfunction]
 fn _cu_privacy_masks(py: Python<'_>, window: &str) -> PyResult<Py<PyAny>> {
     to_py(
@@ -462,7 +477,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_cu_compact, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_layout, m)?)?;
     m.add_function(wrap_pyfunction!(_cu_compose, m)?)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    m.add_function(wrap_pyfunction!(_cu_secure_fields, m)?)?;
+    #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_privacy_masks, m)?)?;
     #[cfg(any(windows, target_os = "macos"))]
     m.add_function(wrap_pyfunction!(_cu_application, m)?)?;

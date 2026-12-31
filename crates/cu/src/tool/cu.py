@@ -62,6 +62,13 @@ def _format_table(rows):
             fields.append("focused")
         if r["disabled"]:
             fields.append("disabled")
+        if r.get("layer"):
+            fields.append(f'(in open {r["layer"]})')
+        if r.get("covered"):
+            fields.append("covered")
+        for key in ("ancestor", "dialog", "help"):
+            if r.get(key) and r[key] != r["label"]:
+                fields.append(f'{key}={r[key][:120]!r}')
         if r["rect"]:
             fields.append(",".join(map(str, r["rect"])))
         lines.append(" ".join(filter(None, fields)))
@@ -87,6 +94,7 @@ class _Frame(_NamedTuple):
     cursor_regions: tuple = ()
     focus_key: str = None
     snapshot: object = None
+    menu: tuple = ()
 
 
 def _controls_at(rows, x, y):
@@ -121,6 +129,15 @@ def _image_fingerprint(png):
     return hash(tuple(parts)) if parts else hash(png)
 
 
+def _menu(nodes):
+    menu = tuple((n["id"], n.get("name"), n.get("bounds"), n.get("focused"))
+                 for n in nodes if n["role"] in ("AXMenu", "AXMenuItem", "UIAMenu", "UIAMenuItem")
+                 and not n.get("offscreen") and not n.get("protected"))
+    if not any(n["role"] in ("AXMenu", "UIAMenu") and not n.get("offscreen") for n in nodes):
+        menu = ()
+    return menu
+
+
 def _observation(w, snapshot, image, started, query="", limit=150, *, surface=None, image_hash=None,
                  table_image=None):
     window = snapshot["window"]
@@ -139,10 +156,12 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
                for n in nodes)
     sheet = bool(nodes and nodes[0]["role"] == "AXSheet")
     # Keep focus from the full snapshot even if a query or the table cap hid it.
+    menu = _menu(nodes)
     focused = [n for n in nodes if n.get("focused")]
     fields = [n for n in focused if n["role"].removeprefix("AX").removeprefix("UIA") in _EDITABLE]
     protected = any(n.get("protected") for n in focused)
-    owners = fields or focused
+    selected = [n for n in focused if n["role"] in ("AXMenuItem", "UIAMenuItem")]
+    owners = (selected if menu else fields) or focused
     focus = tuple(n["id"] for n in owners)
     focus_key = owners[0].get("focus_key") if len(owners) == 1 else None
     # Canvas apps may expose only the window as focused. Its tree path can
@@ -152,7 +171,7 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
         root = nodes[0]
         focus = ((w.id, w.process_start, root.get("subrole"), root.get("bounds")),)
     editor = bool(nodes and nodes[0]["role"] == "AXTextField" and nodes[0].get("depth") == 0)
-    fingerprint = (window["title"], window["bounds"], rows, sheet, focus_key or focus, protected, image_hash)
+    fingerprint = (window["title"], window["bounds"], rows, sheet, menu, focus_key or focus, protected, image_hash)
     # Keep desktop-space geometry even for editors omitted from the model's
     # compact table. Do not retain their text or send it to the overlay.
     regions = tuple((n["bounds"], role) for n in nodes
@@ -162,7 +181,7 @@ def _observation(w, snapshot, image, started, query="", limit=150, *, surface=No
     return _Frame(started, window["title"], rows, truncated, image, fingerprint,
                   busy, sheet, focus, editor, protected, w.app in ("Finder", "访达", "訪達"),
                   uia=bool(nodes and nodes[0]["role"].startswith("UIA")), window=window,
-                  cursor_regions=regions, focus_key=focus_key)
+                  cursor_regions=regions, focus_key=focus_key, menu=menu)
 
 
 def _same_control(row, other):
@@ -188,6 +207,12 @@ def _verify_pointer(action, old):
         raise ValueError("纯控件树模式不能使用截图坐标")
     if old.sheet:
         raise ValueError("附属面板已打开，请使用键盘或面板控件")
+    if old.menu and action["action"] == "click":
+        # Hover can change the highlighted row. Recheck identities, text and geometry.
+        current = _native.tree(old.window["id"])
+        if (not _same_window(old.window, current["window"])
+                or [r[:3] for r in old.menu] != [r[:3] for r in _menu(current["nodes"])]):
+            raise ValueError("菜单内容已变化，请重新观察")
     for suffix in ("1", "2") if action["action"] == "drag" else ("",):
         x, y = action["x" + suffix], action["y" + suffix]
         if not (0 <= x < old.image["width"] and 0 <= y < old.image["height"]):
@@ -195,6 +220,10 @@ def _verify_pointer(action, old):
 
 
 def _check_input(current, previous, last, action, control=None):
+    if previous.menu != current.menu:
+        raise ValueError("菜单或选中项已变化，请重新观察")
+    if current.menu and action["action"] == "type":
+        raise ValueError("菜单已打开，已跳过文本输入")
     if action.get("node") and action["node"] not in current.focus:
         raise ValueError("input_target_changed")
     if current.protected:

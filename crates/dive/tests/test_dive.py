@@ -350,6 +350,23 @@ await cu.key("ctrl+a")
         self.assertIn("[149] Button Editor23", state["tree"])
         self.assertEqual(self.actions, "")
 
+    def test_sibling_overlay_retains_owner_and_dialog_text(self):
+        p = self.invoke("--app", "Editor", fault="desktop_dialog", code="await cu.click(element=0)")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.actions, "20:23 click\n")
+        text = self.requests[0]["messages"][1]["content"][1]["text"]
+        state = json.loads(text.split("Current observation: ")[1])
+        self.assertIn("[0] Button Save (in open dialog)", state["tree"])
+        self.assertIn("Replace existing file?", state["tree"])
+        self.assertIn(0, next(w for w in state["windows"] if w["title"] == "Editor23")["indices"])
+
+    def test_unknown_secure_focus_holds_frame(self):
+        p = self.invoke(fault="privacy_unknown", code="pass")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("incomplete_privacy_scan", p.stderr)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.actions, "")
+
     def test_open_localized_mail_by_name(self):
         p = self.invoke("--tree-only", fault="desktop_mail", code='await cu.open("Mail")')
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -447,8 +464,8 @@ clicked_at = _now()""")
             with self.subTest(fault=fault):
                 p = self.invoke(fault=fault, code='await cu.move(140, 190); await cu.click(); await cu.type("draft")')
                 self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertIn("[0] TextArea message body", str(self.requests[0]))
-                self.assertIn("[1] TextField subject", str(self.requests[0]))
+                self.assertIn("[1] TextArea message body", str(self.requests[0]))
+                self.assertIn("[0] TextField subject", str(self.requests[0]))
                 self.assertEqual(self.actions, "move\nclick\ntype draft\n" if fault == "word_body" else "move\nclick\n")
 
     def test_click_web_editor_then_type_requires_the_clicked_focus(self):

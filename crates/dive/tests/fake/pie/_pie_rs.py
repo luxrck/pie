@@ -69,6 +69,12 @@ if fault.startswith("desktop_privacy"):
         return []
 
 
+def _cu_secure_fields(window, truncated):
+    if fault == "privacy_unknown":
+        raise RuntimeError("incomplete_privacy_scan")
+    return []
+
+
 def _cu_tree(window, depth):
     tree = _fixture_tree(window, depth)
     if fault == "loading" and not (home / "loaded").exists():
@@ -104,6 +110,12 @@ def _fixture_tree(window, depth):
             node.update(role="UIATextField" if fault == "desktop_compose" else "AXTextField",
                         focused=fault != "desktop_compose_unfocused",
                         protected=fault == "desktop_compose_protected")
+        if fault == "desktop_dialog" and window == "20:23":
+            return dict(window=w, nodes=[
+                dict(role="UIAWindow", id="modal", subrole="UIADialog", name="Confirm", depth=0),
+                dict(node, name="Save", parent="modal"),
+                dict(node, role="UIAStaticText", id="text", name="Replace existing file?", parent="modal"),
+            ], truncated=False)
         if fault == "desktop_full" and window == "20:22":
             rows = [dict(node, id=f"button{i}", name=f"Action{i}", focused=i == 149)
                     for i in range(150)]

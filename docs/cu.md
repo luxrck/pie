@@ -27,7 +27,7 @@ def inspect_window(window_id):
         return shot["png"], table["nodes"]
 ```
 
-- `cu.tree(id)` 返回原始树。`cu.compact_tree` 返回 `nodes` 和 `truncated`，裁剪到窗口范围，去掉匿名容器和屏幕外节点，保护字段不含原文。默认最多 150 行，超限时优先保留焦点和可交互控件。每行保留原始 `id`，`rect` 表示窗口内的 x、y、宽、高，传截图尺寸后使用截图像素。
+- `cu.tree(id)` 返回原始树。`cu.compact_tree` 返回 `nodes` 和 `truncated`，裁剪到窗口范围，去掉匿名容器和屏幕外节点，保护字段不含原文。默认最多 150 行。先列出打开的菜单、浮层、附属面板和对话框中的控件。每层优先列出可用控件，同类控件按从上到下、从左到右的顺序排列。超限时在各层内优先保留焦点。每行保留原始 `id`，`rect` 表示窗口内的 x、y、宽、高，传截图尺寸后使用截图像素。
 - 单次截图用 `shot = cu.screenshot(id)`，PNG 数据在 `shot["png"]`。使用截图位置时给 `cu.act(id, {"action": "click", "x": x, "y": y}, frame=shot["frame"])` 传入帧令牌。省略令牌时坐标为桌面单位。动作可传单个字典或有序列表。默认后台投递，显式传 `background=False` 可使用前台模式。`cu.open(name)` 可能激活应用。
 - `cu.capture(id)` 持续采集单个窗口。可用 `window.read(after=shot["seq"], wait_ms=300)` 等待更新，超时抛出 `RuntimeError("frame_timeout")`。使用 `with` 或 `close()` 释放采集资源。窗口尺寸变化后需重新绑定。
 - `Capture` 只负责采集，`Control` 负责输入。`control.click(stream, x, y)` 以截图像素定位，只允许后台投递。`control.click(window_id, x, y)` 使用桌面坐标。`control.act` 还可接受窗口信息字典，投递前复核窗口层级和遮挡。
@@ -37,7 +37,7 @@ def inspect_window(window_id):
 ```python
 snapshot = cu.observe(window_id)  # image=False 可只读取控件树
 for item in snapshot.table():
-    print(item.id, item.role, item.label, item.rect)
+    print(item.id, item.role, item.label, item.layer, item.dialog, item.rect)
 
 # 已核实第 2 行是目标编辑器
 control = cu.Control()
@@ -46,9 +46,13 @@ control.type(window_id, "Hello", element=snapshot[2])
 
 `cu.observe` 默认返回遮挡已知受保护区域的截图和精简表。短 ID 参考 [cua-driver 的 element token](https://github.com/trycua/cua/blob/main/libs/cua-driver/rust/crates/cua-driver-core/src/element_token.rs)。例如 `s00000001:2` 由一个快照编号和从 0 开始的表内序号组成。快照编号从每个进程的随机起点递增。可以用 `snapshot[item.id]` 查回同一个控件。传入其他快照的 ID 会报 `stale_element`。
 
+`item.layer` 可能是 `menu`、`popover`、`sheet`、`dialog` 或 `None`。`dialog` 带有对话框标题和静态说明，`ancestor` 给出无名控件最近的具名容器。`help`、`placeholder` 和 `value` 分别保留控件提示、占位文字和当前值。macOS 的搜索框在精简表中显示为 `SearchField`。Windows 标为离屏的节点不进入精简表。Dive 在多窗口模式下将被遮挡的行标为 `covered` 并禁用其坐标操作。
+
 每份快照单独持有表，原生路径留在本地。实际执行时重新核对窗口、控件路径、角色、名称、边界、可用性和保护状态。按控件输入前还要确认该控件实际持有焦点。若点击已投递但输入被拒绝，应先观察，不要重放整批动作。
 
-普通 CU 工具和 Dive 向模型提供图片前，会把系统标为受保护的控件区域涂黑。无法取得这些控件的边界时，单窗口模式停止发送该帧，多窗口模式遮挡对应窗口。该措施仅覆盖辅助功能树中识别出的控件，无法识别自绘界面或未标注的敏感文字。自行使用 Python API 分享图片时，请调用上例的 `cu.mask_protected`。
+普通 CU 工具、Dive 和 `cu.observe` 在交出截图前会独立检查输入焦点，遮挡已识别的密码区域。原始树被截断时会另查遮挡范围。仅精简表超过 150 行时无需重扫。目标窗口无法确认敏感区域时，当前帧不交给模型。其他窗口查询失败时遮挡对应可见区域。自绘界面或未被系统标记的敏感文字仍可能出现在画面上。`cu.screenshot`、`Capture.read` 和 CLI 的原始截图不自动脱敏，分享前请按上例调用 `cu.mask_protected`。
+
+macOS 的[辅助功能实现](../crates/cu/src/macos/accessibility.rs) 会查找应用菜单、弹出按钮和独立菜单窗口，复核进程和窗口归属。对支持的 Chromium 和 Electron 应用，读取期间按需启用 `AXManualAccessibility`。最后一个持有者释放时只恢复 Pie 自己打开的开关。
 
 ## 多窗口采集
 
@@ -70,7 +74,7 @@ cargo build --locked -p pie -p pie-cu
 pie cu tree --window "$W" --depth 5
 ```
 
-`tree` 给出窗口和按深度优先顺序排列的 `nodes`。通过 `parent` 恢复层次，根节点深度为 0。每个节点包含角色、名称、可选值、全局位置和大小、启用状态、焦点状态及密码标记。角色沿用平台提供的名称。未知属性可能为 null。默认深度上限为 32，最多 512 个节点。因深度或数量限制未展开的树标记为 `truncated`。标为密码的控件会跳过名称、值和子树。普通文本也可能包含敏感信息。
+`tree` 给出窗口和按深度优先顺序排列的 `nodes`。通过 `parent` 恢复层次，根节点深度为 0。每个节点包含角色、名称、可选值、全局位置和大小、启用状态、焦点状态及密码标记。角色沿用平台提供的名称。未知属性可能为 null。默认深度上限为 32，每个窗口最多 4000 个节点。因深度或数量限制未展开的树标记为 `truncated`。标为密码的控件会跳过名称、值和子树。普通文本也可能包含敏感信息。
 
 ## 窗口截图与后台操作
 

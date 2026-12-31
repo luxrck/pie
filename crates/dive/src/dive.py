@@ -197,6 +197,30 @@ class _Scene(_NamedTuple):
         return self.active.id if self.active else None
 
 
+def _mark_covered(tree, visible):
+    """Visible regions are disjoint. Do not offer a row under another window."""
+    window = tree["window"]["bounds"]
+    for node in tree["nodes"]:
+        rect = node.get("bounds")
+        if not rect:
+            continue
+        # Test only the part inside the owning window. The desktop crop may
+        # otherwise reveal off-window controls from the accessibility tree.
+        x, y = rect["x"], rect["y"]
+        w, h = rect["width"], rect["height"]
+        if not (window["x"] <= x+w//2 < window["x"]+window["width"]
+                and window["y"] <= y+h//2 < window["y"]+window["height"]):
+            node["offscreen"] = True
+            continue
+        right = min(x+w, window["x"]+window["width"])
+        bottom = min(y+h, window["y"]+window["height"])
+        x, y = max(x, window["x"]), max(y, window["y"])
+        area = sum(max(0, min(right, r["x"]+r["width"]) - max(x, r["x"])) *
+                   max(0, min(bottom, r["y"]+r["height"]) - max(y, r["y"])) for r in visible)
+        if area < (right-x)*(bottom-y):
+            node["covered"] = True
+
+
 def _window_limits(keys, frames, budget=150):
     """Share the table across windows, redistributing unused slots."""
     limits = dict.fromkeys(keys, 0)
@@ -217,13 +241,13 @@ def _input_frame(window, old, previous, last, action, surface, control=None):
         raise ValueError("输入目标窗口已变化，已跳过输入")
     # Rust validates the specific native editor again inside the same control.
     # No UIA focus is required when the GUI thread lost focus to another app.
-    if (control and not action.get("node") and action["action"] == "type" and not previous.sheet
+    if (control and not action.get("node") and action["action"] == "type" and not previous.menu and not previous.sheet
             and not previous.protected and control.editor_window == window["id"]):
         return previous._replace(window=window, title=window["title"], image=None)
     query = getattr(_native, "input_focus", None)
     clicked = last and last["action"] == "click"
     navigate = last and last["action"] == "key" and last["key"] in ("tab", "shift+tab")
-    if query and not action.get("node") and not previous.sheet and (previous.focus_key or navigate or clicked):
+    if query and not action.get("node") and not previous.menu and not previous.sheet and (previous.focus_key or navigate or clicked):
         key = query(window)
         if key:
             # A native editor can prove focus directly. Virtual controls sharing
@@ -400,8 +424,19 @@ class _Desktop:
             if any(n.get("name") == "WindowSharingSessionButton"
                    and n["role"] == "AXButton" for n in tree["nodes"]):
                 continue
+            if not self.tree_only:
+                try:
+                    masks.extend(_native.secure_fields(tree))
+                except RuntimeError:
+                    # Never reuse a raw cached frame after an uncertain probe.
+                    self.cache_context = None
+                    if selected:
+                        raise
+                    masks.extend(visible[key])
+                    continue
+            if selected:
+                _mark_covered(tree, visible[key])
             trees[key] = tree
-            masks.extend(n.get("bounds") or v["bounds"] for n in tree["nodes"] if n.get("protected"))
         if scans:
             done, pending = _wait(scans.values(), timeout=.18)
             for future in pending:
@@ -431,8 +466,7 @@ class _Desktop:
         if not _layout_matches(layout, self._layout(), active):
             raise RuntimeError("frame_window_mismatch:layout")
         if image and masks:
-            image = _native.mask_protected(dict(window=surface, nodes=[
-                dict(protected=True, bounds=r) for r in masks]), image)
+            image = _native.mask(image, masks)
         if image:
             self.cache_context = context
         image_hash = image and _image_fingerprint(image["png"])
@@ -471,11 +505,14 @@ class _Desktop:
                     continue
                 selected = frame.rows
                 if limit < len(selected):
-                    # Keep focused and interactive controls even near the end.
                     selected, _ = _table(dict(trees[key], window=surface), image, limit=limit)
                 for row in selected:
                     owners.append(key)
                     rows.append(row)
+        # Keep row indices and dispatch windows paired after global layer ordering.
+        if any(row.get("layer") for row in rows):
+            ranked = sorted(zip(rows, owners), key=lambda pair: not pair[0].get("layer"))
+            rows, owners = map(list, zip(*ranked))
         scene = _Scene(stack, frames, active, owners)
         base = frames[active.id] if active else _observation(_ref(surface),
             dict(window=surface, nodes=[], truncated=False), None, started)
@@ -675,23 +712,29 @@ class _Dive:
             return self.desktop.capture(verify)
         started = _now()
         image = self.source.read(verify) if self.source else None
+
         def read_tree():
             if self.source:
                 return self.source.stream.tree()
             return _native.tree(self.window.id)
 
-        snapshot = read_tree()
-        if image and snapshot["window"] != image["window"]:
-            image = self.source.read(True)
+        try:
             snapshot = read_tree()
-        # --window never samples a second HWND, including owned dialogs.
-        roots = snapshot["nodes"]
-        if roots and roots[0]["role"] == "UIAWindow" and roots[0].get("enabled") is False:
-            raise RuntimeError("固定窗口已禁用，可能有模态对话框。请关闭对话框或使用 --app")
-        frame = _observation(self.window, snapshot, image, started)
-        if image and frame.image is not image:
-            # Never pair unmasked cached pixels with a later tree after a
-            # protected field disappears.
+            if image and snapshot["window"] != image["window"]:
+                image = self.source.read(True)
+                snapshot = read_tree()
+            # --window never samples a second HWND, including owned dialogs.
+            roots = snapshot["nodes"]
+            if roots and roots[0]["role"] == "UIAWindow" and roots[0].get("enabled") is False:
+                raise RuntimeError("固定窗口已禁用，可能有模态对话框。请关闭对话框或使用 --app")
+            frame = _observation(self.window, snapshot, image, started)
+        except Exception:
+            # A later observation must refresh the pixels if this frame's
+            # tree or privacy probe failed. Never renew an idle frame's age.
+            if self.source:
+                self.source.verified = 0
+            raise
+        if image:
             self.source.image = frame.image
         return frame
 

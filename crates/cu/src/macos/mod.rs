@@ -1,6 +1,10 @@
 //! macOS Accessibility, Quartz and ScreenCaptureKit APIs.
 use super::*;
+mod accessibility;
 mod apps;
+pub(crate) use accessibility::Manual;
+use accessibility::{highlighted, menus};
+pub use accessibility::{privacy_masks, secure_fields};
 mod background;
 mod capture;
 pub(super) mod cursor;
@@ -119,6 +123,10 @@ fn process_start(pid: u32) -> Option<u64> {
 }
 
 fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
+    layers(|level| all_layers || level == 0)
+}
+
+fn layers(include: impl Fn(i64) -> bool) -> Result<Vec<Window>> {
     let list = copy_window_info(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         0,
@@ -134,7 +142,14 @@ fn on_screen(all_layers: bool) -> Result<Vec<Window>> {
                 d.find(key.cast::<c_void>())
                     .map(|v| CFType::wrap_under_get_rule(*v))
             };
-            if !all_layers && number(get(kCGWindowLayer)?)? != 0 {
+            if !include(number(get(kCGWindowLayer)?)?) {
+                return None;
+            }
+            if get(kCGWindowAlpha)
+                .and_then(|a| a.downcast::<CFNumber>())
+                .and_then(|v| v.to_f64())
+                .is_some_and(|a| a <= 0.)
+            {
                 return None;
             }
             let pid = number(get(kCGWindowOwnerPID)?)? as u32;
@@ -163,6 +178,14 @@ pub fn windows() -> Result<Vec<Window>> {
     on_screen(false)
 }
 
+// The display stream excludes our cursor. The Dock and the system menu bar
+// do not replace the target application's menu items either.
+pub(super) fn covers() -> Result<Vec<Window>> {
+    let mut windows = layers(|layer| layer > 0 && !matches!(layer, 20 | 24 | 25))?;
+    windows.retain(|w| window_number(w).ok() != Some(cursor::window_id()));
+    Ok(windows)
+}
+
 fn window_number(w: &Window) -> Result<u32> {
     w.id.split_once(':')
         .and_then(|(_, n)| n.parse().ok())
@@ -170,11 +193,15 @@ fn window_number(w: &Window) -> Result<u32> {
 }
 
 pub struct Desktop {
+    transient: std::cell::RefCell<Vec<Element>>,
     background: bool,
 }
 impl Desktop {
     pub fn background() -> Result<Self> {
-        Ok(Self { background: true })
+        Ok(Self {
+            background: true,
+            transient: Default::default(),
+        })
     }
 }
 
@@ -453,6 +480,9 @@ fn live_target(w: &Window) -> Result<Window> {
 fn direct_focus(w: &Window) -> Result<Option<Element>> {
     live_target(w)?;
     let app = Element::app(w.pid)?;
+    if !menus(w, &app).is_empty() {
+        return Ok(None);
+    }
     let Some(focused) = app.copy("AXFocusedUIElement")?.and_then(Element::checked) else {
         return Ok(None);
     };
@@ -625,40 +655,54 @@ pub(super) fn foreground_act(
 impl Backend for Desktop {
     type Element = Element;
     fn connect() -> Result<Self> {
-        Ok(Self { background: false })
+        Ok(Self {
+            background: false,
+            transient: Default::default(),
+        })
     }
     fn root(&self, w: &Window) -> Result<Element> {
         let target = locate(w, false)?;
         Ok(target.overlay.unwrap_or(target.root))
     }
     fn skip_scan_error(error: &str) -> bool {
-        error == "ax_role_unavailable"
+        matches!(error, "ax_role_unavailable" | "foreign_element")
             || (error.starts_with("ax_read_failed: ")
                 && [" (-25200)", " (-25202)", " (-25204)"]
                     .iter()
                     .any(|code| error.ends_with(code)))
     }
-    fn read(&self, el: &Element) -> Result<Node> {
-        let role = el
-            .copy("AXRole")?
-            .and_then(string)
-            .ok_or("ax_role_unavailable")?;
-        let subrole = match el.subrole() {
-            Ok(role) => role,
-            Err(e)
-                if matches!(
-                    role.as_str(),
-                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-                ) && Self::skip_scan_error(&e) =>
+    fn read(&self, w: &Window, el: &Element) -> Result<Node> {
+        if !el.owned(w) {
+            return Err("foreign_element".into());
+        }
+        let [role, subrole, pos, size, enabled, focused] = el.attributes([
+            "AXRole",
+            "AXSubrole",
+            "AXPosition",
+            "AXSize",
+            "AXEnabled",
+            "AXFocused",
+        ])?;
+        let role = role.and_then(string).ok_or("ax_role_unavailable")?;
+        // AX errors inside a batch look like missing values. An ambiguous
+        // field must be checked separately before reading any of its text.
+        let subrole = match subrole.and_then(string) {
+            Some(subrole) => Some(subrole),
+            None if !matches!(
+                role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+            ) =>
             {
-                Some("AXSecureTextField".into())
+                None
             }
-            Err(e) => return Err(e),
+            None => match el.subrole() {
+                Ok(role) => role,
+                Err(e) if Self::skip_scan_error(&e) => Some("AXSecureTextField".into()),
+                Err(e) => return Err(e),
+            },
         };
         let protected =
             subrole.as_deref() == Some("AXSecureTextField") || role == "AXSecureTextField";
-        let [pos, size, enabled, focused] =
-            el.attributes(["AXPosition", "AXSize", "AXEnabled", "AXFocused"])?;
         let flag = |v: CFType| v.downcast::<CFBoolean>().map(bool::from);
         let mut n = Node {
             role,
@@ -675,11 +719,12 @@ impl Backend for Desktop {
             n.focus_key = Some(focus_key(el));
         }
         if !protected {
-            let [id, title, description, placeholder, value] = el.attributes([
+            let [id, title, description, placeholder, help, value] = el.attributes([
                 "AXIdentifier",
                 "AXTitle",
                 "AXDescription",
                 "AXPlaceholderValue",
+                "AXHelp",
                 "AXValue",
             ])?;
             let text = |v: CFType| {
@@ -688,11 +733,26 @@ impl Backend for Desktop {
                     .map(|v| v.chars().take(256).collect::<String>())
             };
             n.native_id = id.and_then(text).unwrap_or_default();
-            n.name = [title, description, placeholder]
-                .into_iter()
-                .flatten()
-                .find_map(text)
-                .unwrap_or_default();
+            n.name = title.and_then(text).unwrap_or_default();
+            n.description = description.and_then(text).unwrap_or_default();
+            n.placeholder = placeholder.and_then(text).unwrap_or_default();
+            if n.name.is_empty() {
+                n.name = if n.description.is_empty() {
+                    n.placeholder.clone()
+                } else {
+                    n.description.clone()
+                };
+            }
+            n.help = help.and_then(text).unwrap_or_default();
+            if n.role == "AXMenuItem"
+                && (el.flag("AXSelected") == Some(true)
+                    || el
+                        .parent()
+                        .and_then(|menu| menu.elements("AXSelectedChildren", 1).ok()?.pop())
+                        .is_some_and(|item| item.0 == el.0))
+            {
+                n.focused = Some(true);
+            }
             n.value = value.and_then(|v| {
                 if let Some(s) = v.downcast::<CFString>() {
                     Some(s.to_string().chars().take(256).collect())
@@ -706,7 +766,14 @@ impl Backend for Desktop {
         Ok(n)
     }
     fn children(&self, el: &Element, max: usize) -> Result<Vec<Element>> {
-        el.elements("AXChildren", max)
+        let roots = self.transient.borrow();
+        let mut children = el.elements("AXChildren", max + roots.len())?;
+        children.retain(|c| !roots.iter().any(|r| r.0 == c.0));
+        children.truncate(max);
+        Ok(children)
+    }
+    fn branches(&self, w: &Window, el: &Element, max: usize) -> Result<Vec<Element>> {
+        self.roots(w, el, max)
     }
     fn perform(
         &self,
@@ -723,7 +790,17 @@ impl Backend for Desktop {
                     el.0 == target.root.0 || el.attr("AXWindow").as_ref() == Some(&target.root.0)
                 }
             };
-            if !belongs {
+            let active_menus = if target.focused {
+                menus(w, &Element::app(w.pid)?)
+            } else {
+                Vec::new()
+            };
+            let allowed = if active_menus.is_empty() {
+                belongs
+            } else {
+                active_menus.iter().any(|m| el.within(m))
+            };
+            if !allowed {
                 return Err("node_window_changed".into());
             }
             let code = match a {
@@ -759,6 +836,9 @@ impl Backend for Desktop {
                 editor.verify(w, &field)?;
             }
             if let Action::Type { text, .. } = a {
+                if role == "AXMenu" {
+                    return Err("menu_open".into());
+                }
                 check_text(&role, text)?;
             }
             Ok((field, role))
@@ -776,8 +856,7 @@ impl Backend for Desktop {
         if !unsafe { CGPreflightPostEventAccess() } {
             return Err("input_permission_required".into());
         }
-        let target = self.background.then_some(w);
-        let events = plan_for(a, target)?;
+        let mut destination = w.clone();
         if !self.background
             && (Element::app(w.pid)?.flag("AXFrontmost") != Some(true)
                 || !windows()?
@@ -800,9 +879,25 @@ impl Backend for Desktop {
                 stack.retain(|v| v.pid == w.pid);
             }
             for (x, y) in a.points() {
-                check_point(&stack, w, x, y)?;
+                if check_point(&stack, w, x, y).is_err() {
+                    // An open AppKit menu may be a separate Quartz surface.
+                    // Route only a hit verified as this window's own AX menu.
+                    let front = stack
+                        .iter()
+                        .find(|v| v.bounds.contains(x, y))
+                        .ok_or("point_obscured")?;
+                    if front.pid != w.pid
+                        || front.process_start != w.process_start
+                        || !matches!(a, Action::Click { .. } | Action::Move { .. })
+                        || accessibility::menu_at(w, x, y).is_none()
+                    {
+                        return Err("point_obscured".into());
+                    }
+                    destination = front.clone();
+                }
             }
         }
+        let events = plan_for(a, self.background.then_some(&destination))?;
         let mask = Flags::CGEventFlagCommand
             | Flags::CGEventFlagControl
             | Flags::CGEventFlagShift
@@ -848,6 +943,17 @@ impl Backend for Desktop {
 // an arbitrary window in that process owns its keyboard focus.
 fn checked_focus(w: &Window, background: bool) -> Result<(Element, String)> {
     let app = Element::app(w.pid)?;
+    let target = locate(w, !background)?;
+    if !target.focused {
+        return Err("window_changed".into());
+    }
+    if let Some(menu) = menus(w, &app).first() {
+        let item = highlighted(menu).unwrap_or_else(|| Element(menu.0.clone()));
+        if !item.owned(w) {
+            return Err("foreign_element".into());
+        }
+        return Ok((item, "AXMenu".into()));
+    }
     let focused = match app.copy_raw("AXFocusedUIElement") {
         Ok(value) => Element::checked(value).ok_or("focus_unavailable")?,
         // Only kAXErrorNoValue permits an independent lookup, never a timeout.
@@ -861,9 +967,8 @@ fn checked_focus(w: &Window, background: bool) -> Result<(Element, String)> {
     if focused.flag("AXEnabled") == Some(false) {
         return Err("disabled_node".into());
     }
-    let target = locate(w, !background)?;
-    if !target.focused {
-        return Err("window_changed".into());
+    if !focused.owned(w) {
+        return Err("foreign_element".into());
     }
     if let Some(overlay) = target.overlay {
         if !focused.within(&overlay) {

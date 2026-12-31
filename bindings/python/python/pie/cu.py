@@ -119,17 +119,34 @@ def screenshot(window: str, width: int | None = None) -> dict[str, Any]:
     return _rs._cu_screenshot(window, width)
 
 
-def mask_protected(snapshot: dict, image: dict) -> dict:
-    """Return a shareable copy without pixels belonging to known secure fields."""
-    if image["window"] != snapshot["window"]:
-        raise RuntimeError("frame_window_mismatch")
-    fields = [n.get("bounds") for n in snapshot["nodes"] if n.get("protected")]
+def secure_fields(snapshot: dict) -> list[dict]:
+    """Check live focus independently of the bounded list of AX/UIA controls."""
+    fields = [n.get("bounds") for n in snapshot["nodes"] if n.get("protected")
+              or "AXSecureTextField" in (n.get("role"), n.get("subrole"))]
+    if any(not r or r["width"] <= 0 or r["height"] <= 0 for r in fields):
+        raise RuntimeError("protected_bounds_unavailable")
+    window = snapshot["window"]
+    if not window.get("id") or not window.get("pid"):
+        raise RuntimeError("privacy_window_unavailable")
+    for r in _rs._cu_secure_fields(window, snapshot.get("truncated", False)):
+        if r not in fields:
+            fields.append(r)
+    return fields
+
+
+def mask(image: dict, fields: list[dict]) -> dict:
+    """Apply already verified desktop-space masks to an image or composite."""
     if not fields:
         return image
-    if not all(fields):
-        raise RuntimeError("protected_bounds_unavailable")
-    png = _rs._cu_mask_png(image["png"], snapshot["window"]["bounds"], fields)
+    png = _rs._cu_mask_png(image["png"], image["window"]["bounds"], fields)
     return dict(image, png=png)
+
+
+def mask_protected(snapshot: dict, image: dict) -> dict:
+    """Withhold the frame if the live focus or redaction scan is ambiguous."""
+    if image["window"] != snapshot["window"]:
+        raise RuntimeError("frame_window_mismatch")
+    return mask(image, secure_fields(snapshot))
 
 
 def same_target(action: dict, before: bytes, after: bytes) -> bool:
@@ -273,6 +290,13 @@ class Element(NamedTuple):
     rect: tuple[int, int, int, int] | None
     focused: bool
     disabled: bool
+    layer: str | None = None
+    ancestor: str = ""
+    dialog: str = ""
+    value: str = ""
+    placeholder: str = ""
+    help: str = ""
+    covered: bool = False
 
     def center(self, *, desktop=False):
         if not self.rect or min(self.rect[2:]) <= 0:
@@ -306,7 +330,9 @@ class Snapshot:
         self._elements = tuple(
             Element(f"{self.id}:{i}", owners[i] if owners is not None else window,
                     row["id"], row["role"], row["label"], tuple(row["rect"]) if row["rect"] else None,
-                    row["focused"], row["disabled"]) for i, row in enumerate(rows))
+                    row["focused"], row["disabled"], row.get("layer"), row.get("ancestor", ""),
+                    row.get("dialog", ""), row.get("value", ""), row.get("placeholder", ""),
+                    row.get("help", ""), row.get("covered", False)) for i, row in enumerate(rows))
 
     def table(self) -> tuple[Element, ...]:
         return self._elements

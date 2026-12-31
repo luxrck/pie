@@ -166,7 +166,29 @@ pub fn scoped_layout(binding: Option<(u32, u64)>, app: Option<&str>) -> Result<L
     } else {
         None
     };
-    layout(platform::display(anchor)?, stack, binding)
+    let layout = layout(platform::display(anchor)?, stack, binding)?;
+    #[cfg(target_os = "macos")]
+    if binding.is_none() {
+        let mut layout = layout;
+        let covers = platform::covers()?;
+        for window in &layout.windows {
+            let Some(parts) = layout.visible.get_mut(&window.id) else {
+                continue;
+            };
+            let mut next = Vec::new();
+            for front in covers.iter().filter(|v| v.pid != window.pid) {
+                for part in parts.drain(..) {
+                    part.subtract(front.bounds, &mut next);
+                }
+                std::mem::swap(parts, &mut next);
+                if parts.is_empty() {
+                    break;
+                }
+            }
+        }
+        return Ok(layout);
+    }
+    Ok(layout)
 }
 
 fn restrict_app(stack: &mut Vec<Window>, pid: u32, start: u64, app: Option<&str>) {

@@ -35,10 +35,10 @@ def test_compact_tree_filters_maps_and_redacts():
     ])
     table = cu.compact_tree(snapshot, 100, 50)
     assert not table["truncated"]
-    assert [r["id"] for r in table["nodes"]] == ["2", "4", "5"]
+    assert [r["id"] for r in table["nodes"]] == ["2", "5", "4"]
     assert table["nodes"][0]["label"] == "Save as"
     assert table["nodes"][0]["rect"] == [0, 5, 15, 10]
-    assert table["nodes"][1]["disabled"] and "secret" not in str(table)
+    assert table["nodes"][2]["disabled"] and "secret" not in str(table)
     assert cu.compact_tree(snapshot, query="secret")["nodes"] == []
     small = cu.compact_tree(snapshot, limit=1)
     assert small["truncated"] and small["nodes"][0]["id"] == "5"
@@ -159,7 +159,8 @@ def test_missing_secure_bounds_withholds_screenshot():
 
 
 @pytest.fixture
-def tool_namespace():
+def tool_namespace(monkeypatch):
+    monkeypatch.setattr(cu._rs, "_cu_secure_fields", lambda window, truncated: [], raising=False)
     from pathlib import Path
 
     path = Path(__file__).resolve().parents[3] / "crates/cu/src/tool/cu.py"
@@ -349,3 +350,104 @@ def test_standalone_element_must_belong_to_presented_table(monkeypatch, tool_nam
                           dict(action="type", text="draft", node="local")]
 
     asyncio.run(exercise())
+
+
+def test_overlay_budget_context_and_ownership(tool_namespace):
+    bounds = dict(x=0, y=0, width=600, height=400)
+    window = dict(id="1:7", bounds=bounds)
+    box = dict(x=40, y=20, width=90, height=20)
+    nodes = [dict(role="AXButton", id=str(i), name="Save", bounds=box) for i in range(150)]
+    nodes += [
+        dict(role="AXGroup", subrole="AXApplicationAlertDialog", id="dialog", name="Confirm"),
+        dict(role="AXPopover", id="popup", parent="dialog", name="Options"),
+        dict(role="AXButton", id="ok", name="Save", parent="popup", bounds=box),
+        dict(role="AXStaticText", id="body", value="Overwrite file?", parent="dialog", bounds=box),
+    ]
+    raw = dict(window=window, nodes=nodes, truncated=False)
+    table = cu.compact_tree(raw, limit=1)
+    assert table["truncated"]
+    row, = table["nodes"]
+    assert row["id"] == "ok" and row["layer"] == "popover"
+    assert row["dialog"] == "Confirm Overwrite file?"
+    item = cu.Snapshot(window, [row])[0]
+    assert item.node == "ok" and item.dialog == row["dialog"]
+    assert "(in open popover)" in tool_namespace["_format_table"]([row])
+    assert cu.compact_tree(raw, query="overwrite")["nodes"][0] == row
+
+
+def test_visibility_and_label_sources():
+    bounds = dict(x=0, y=0, width=100, height=100)
+    box = dict(x=10, y=10, width=40, height=18)
+    raw = dict(window=dict(bounds=bounds), truncated=False, nodes=[
+        dict(role="AXButton", id="no_box", name="Hidden"),
+        dict(role="AXButton", id="sliver", name="Edge", bounds=dict(box, x=98)),
+        dict(role="UIAButton", id="hidden", name="Gone", bounds=box, offscreen=True),
+        dict(role="AXTextField", id="search", subrole="AXSearchField", placeholder="Search",
+             value="Hello", bounds=box),
+        dict(role="UIAWindow", id="d", subrole="UIADialog", name="Change"),
+        dict(role="UIAGroup", id="parent", parent="d", name="Profile"),
+        dict(role="UIAButton", id="anon", parent="parent", bounds=box),
+        dict(role="UIAButton", id="tooltip", parent="parent", help="S\u200bend", bounds=box),
+        dict(role="AXButton", id="behind", covered=True, name="Covered", bounds=box),
+    ])
+    rows = {r["id"]: r for r in cu.compact_tree(raw)["nodes"]}
+    assert set(rows) == {"search", "anon", "tooltip", "behind"}
+    assert rows["anon"]["ancestor"] == "Profile" and rows["anon"]["dialog"] == "Change"
+    assert rows["tooltip"]["help"] == rows["tooltip"]["label"] == "Send"
+    assert rows["behind"]["covered"] and rows["behind"]["disabled"]
+    assert rows["search"]["role"] == "SearchField"
+    assert rows["search"]["placeholder"] == "Search" and rows["search"]["value"] == "Hello"
+
+
+def test_protected_subtree_metadata_never_reaches_table():
+    bounds = dict(x=0, y=0, width=100, height=100)
+    raw = dict(window=dict(bounds=bounds), truncated=False, nodes=[
+        dict(role="AXStaticText", id="child", value="secret", parent="pw", bounds=bounds),
+        dict(role="AXTextField", subrole="AXSecureTextField", id="pw", bounds=bounds,
+             value="secret", name="secret", placeholder="secret", help="secret", parent="sheet"),
+        dict(role="AXSheet", id="sheet", name="Alert", bounds=bounds),
+    ])
+    table = cu.compact_tree(raw)
+    assert "secret" not in str(table)
+    field = next(r for r in table["nodes"] if r["id"] == "pw")
+    assert field["label"] == "[protected]" and field["disabled"] and "dialog" not in field
+    assert not cu.compact_tree(raw, query="secret")["nodes"]
+
+
+@pytest.mark.parametrize("partial", (True, False))
+def test_screenshot_probes_focus_without_tree_match(monkeypatch, partial):
+    window = dict(pid=9, id="9:5", bounds=dict(x=0, y=0, width=100, height=100))
+    raw = dict(window=window, nodes=[], truncated=partial)
+    image = dict(window=window, png=b"raw")
+    masks = [dict(x=10, y=10, width=10, height=20)]
+    probes = []
+    def probe(w, truncated):
+        probes.append((w, truncated))
+        return masks
+    monkeypatch.setattr(cu._rs, "_cu_secure_fields", probe, raising=False)
+    monkeypatch.setattr(cu._rs, "_cu_mask_png", lambda png, bounds, fields: b"masked" if fields == masks else png)
+    assert cu.mask_protected(raw, image)["png"] == b"masked"
+    assert probes == [(window, partial)]
+
+    def unknown(*_):
+        raise RuntimeError("incomplete_privacy_scan")
+    monkeypatch.setattr(cu._rs, "_cu_secure_fields", unknown)
+    with pytest.raises(RuntimeError, match="incomplete_privacy_scan"):
+        cu.mask_protected(raw, image)
+
+
+def test_menu_change_rejects_keys_and_text(tool_namespace):
+    w = tool_namespace["_Window"](1, "1:5", "Editor", "Demo")
+    box = dict(x=0, y=0, width=60, height=20)
+    def menu(name):
+        snapshot = dict(window=dict(w._asdict(), bounds=box), truncated=False, nodes=[
+            dict(id="m", role="AXMenu", bounds=box),
+            dict(id="item", role="AXMenuItem", parent="m", name=name, bounds=box, focused=True)])
+        return tool_namespace["_observation"](w, snapshot, None, 0)
+    check = tool_namespace["_check_input"]
+    before = menu("Save")
+    check(before, before, None, dict(action="key", key="enter"))
+    with pytest.raises(ValueError, match="菜单"):
+        check(menu("Delete"), before, None, dict(action="key", key="enter"))
+    with pytest.raises(ValueError, match="菜单"):
+        check(before, before, None, dict(action="type", text="draft"))

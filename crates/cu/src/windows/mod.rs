@@ -117,6 +117,42 @@ pub fn input_focus(w: &Window) -> Result<Option<String>> {
     }
 }
 
+pub fn secure_fields(w: &Window, truncated: bool) -> Result<Vec<Rect>> {
+    if !w.same_target(&resolve(&w.id)?) {
+        return Err("frame_window_mismatch".into());
+    }
+    let mut masks = if truncated {
+        privacy_masks(&w.id)?
+    } else {
+        Vec::new()
+    };
+    let desktop = Desktop::connect()?;
+    let root = handle(w)?;
+    unsafe {
+        let ui = &desktop.ui()?.automation;
+        let field = if GetForegroundWindow() == root {
+            Some(ui.GetFocusedElement().map_err(uia_error)?)
+        } else if let Ok(hwnd) = background::focus(root) {
+            Some(ui.ElementFromHandle(hwnd).map_err(uia_error)?)
+        } else {
+            None
+        };
+        if let Some(el) = field {
+            if el.CurrentProcessId().map_err(uia_error)? != w.pid as i32 {
+                return Err("focus_window_mismatch".into());
+            }
+            if el.CurrentIsPassword().map_err(uia_error)?.as_bool() {
+                let r = rect(el.CurrentBoundingRectangle().map_err(uia_error)?);
+                if r.width <= 0 || r.height <= 0 {
+                    return Err("protected_bounds_unavailable".into());
+                }
+                masks.push(r);
+            }
+        }
+    }
+    Ok(masks)
+}
+
 /// Only a timestamp and cursor position, never the contents of user input.
 pub fn input_stamp() -> Result<(u32, i32, i32)> {
     let mut last = LASTINPUTINFO {
@@ -532,6 +568,10 @@ impl Desktop {
                 let cache = automation.CreateCacheRequest().map_err(uia_error)?;
                 cache.SetTreeScope(TreeScope_Element).map_err(uia_error)?;
                 for property in [
+                    UIA_ProcessIdPropertyId,
+                    UIA_IsOffscreenPropertyId,
+                    UIA_ClassNamePropertyId,
+                    UIA_WindowIsModalPropertyId,
                     UIA_ControlTypePropertyId,
                     UIA_IsPasswordPropertyId,
                     UIA_BoundingRectanglePropertyId,
@@ -545,7 +585,10 @@ impl Desktop {
                 ] {
                     cache.AddProperty(property).map_err(uia_error)?;
                 }
+                // Older versions of UIA do not recognize IsDialog.
+                let _ = cache.AddProperty(UIA_IsDialogPropertyId);
                 for pattern in [
+                    UIA_WindowPatternId,
                     UIA_TogglePatternId,
                     UIA_SelectionItemPatternId,
                     UIA_ExpandCollapsePatternId,
@@ -638,7 +681,7 @@ fn pattern<T>(result: windows::core::Result<T>) -> Result<Option<T>> {
 
 // Read names and values only for non-password nodes. A label can itself
 // be a separate control with independent protection.
-fn control_name(el: &IUIAutomationElement) -> Result<String> {
+fn control_name(el: &IUIAutomationElement, pid: u32) -> Result<String> {
     unsafe {
         match el.CurrentName() {
             Ok(name) if !name.is_empty() => return Ok(short(name)),
@@ -646,13 +689,14 @@ fn control_name(el: &IUIAutomationElement) -> Result<String> {
             _ => (),
         }
         if let Ok(label) = el.CurrentLabeledBy()
+            && label.CurrentProcessId().ok() == Some(pid as i32)
             && label.CurrentIsPassword().is_ok_and(|v| !v.as_bool())
             && let Ok(name) = label.CurrentName()
             && !name.is_empty()
         {
             return Ok(short(name));
         }
-        Ok(el.CurrentHelpText().map(short).unwrap_or_default())
+        Ok(String::new())
     }
 }
 
@@ -719,9 +763,24 @@ fn control_value(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn is_dialog(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        el.cast::<IUIAutomationElement9>()
+            .and_then(|e| e.CachedIsDialog())
+            .is_ok_and(|b| b.as_bool())
+            || el
+                .GetCachedPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+                .and_then(|p| p.CachedIsModal())
+                .is_ok_and(|b| b.as_bool())
+            || el
+                .CachedClassName()
+                .is_ok_and(|s| s.to_string() == "#32770")
+    }
+}
+
 impl Backend for Desktop {
     fn skip_scan_error(error: &str) -> bool {
-        error == "uia_element_unavailable"
+        matches!(error, "uia_element_unavailable" | "foreign_element")
     }
 
     type Element = IUIAutomationElement;
@@ -740,8 +799,13 @@ impl Backend for Desktop {
         }
         .map_err(uia_error)
     }
-    fn read(&self, el: &Self::Element) -> Result<Node> {
+    fn read(&self, w: &Window, el: &Self::Element) -> Result<Node> {
         unsafe {
+            if el.CachedProcessId().map_err(uia_error)? != w.pid as i32 {
+                return Err("foreign_element".into());
+            }
+            let offscreen = el.CachedIsOffscreen().map_err(uia_error)?.as_bool();
+            let dialog = is_dialog(el);
             let protected = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
             let kind = el.CachedControlType().map_err(uia_error)?;
             let mut focused = el.CachedHasKeyboardFocus().ok().map(|b| b.as_bool());
@@ -760,7 +824,12 @@ impl Backend for Desktop {
             }
             let mut node = Node {
                 role: if word { "UIATextArea" } else { role(kind) }.into(),
-                subrole: word.then(|| "WordDocument".into()),
+                offscreen,
+                subrole: if dialog {
+                    Some("UIADialog".into())
+                } else {
+                    word.then(|| "WordDocument".into())
+                },
                 protected,
                 bounds: el.CachedBoundingRectangle().ok().map(rect),
                 enabled: el.CachedIsEnabled().ok().map(|b| b.as_bool()),
@@ -773,12 +842,23 @@ impl Backend for Desktop {
                 ..Default::default()
             };
             if !protected {
-                node.name = control_name(el)?;
+                node.name = control_name(el, w.pid)?;
+                node.help = el.CurrentHelpText().map(short).unwrap_or_default();
                 node.native_id = el.CachedAutomationId().map(short).unwrap_or_default();
                 node.value = control_value(el);
             }
             Ok(node)
         }
+    }
+    fn branches(&self, _w: &Window, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>> {
+        // UIA exposes some dialog surfaces inside the owning HWND. Give them
+        // priority before the node budget is allocated, also during lookup.
+        let mut rows = self.children(el, MAX_NODES + 1)?;
+        rows.sort_by_cached_key(|child| unsafe {
+            !(is_dialog(child) || child.CachedControlType().ok() == Some(UIA_MenuControlTypeId))
+        });
+        rows.truncate(max);
+        Ok(rows)
     }
     fn children(&self, el: &Self::Element, max: usize) -> Result<Vec<Self::Element>> {
         let mut rows = vec![];

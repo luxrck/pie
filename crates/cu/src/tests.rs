@@ -4,6 +4,7 @@ use std::cell::Cell;
 struct Fake {
     label: Cell<&'static str>,
     disabled: Cell<bool>,
+    wide_menu: bool,
     calls: Cell<usize>,
     unreadable: Cell<Option<usize>>,
     root_error: Cell<Option<&'static str>>,
@@ -103,6 +104,7 @@ impl Backend for Fake {
         Ok(Self {
             label: Cell::new("Accept"),
             disabled: Cell::new(false),
+            wide_menu: false,
             calls: Cell::new(0),
             unreadable: Cell::new(None),
             root_error: Cell::new(None),
@@ -117,13 +119,17 @@ impl Backend for Fake {
     fn skip_scan_error(error: &str) -> bool {
         error == "unreadable"
     }
-    fn read(&self, e: &usize) -> Result<Node> {
+    fn read(&self, _: &Window, e: &usize) -> Result<Node> {
         if self.unreadable.get() == Some(*e) {
             return Err("unreadable".into());
         }
         Ok(match *e {
             0 => Node {
                 role: "window".into(),
+                ..Default::default()
+            },
+            1 if self.wide_menu => Node {
+                role: "AXMenu".into(),
                 ..Default::default()
             },
             1 => Node {
@@ -152,8 +158,10 @@ impl Backend for Fake {
     }
     fn children(&self, e: &usize, max: usize) -> Result<Vec<usize>> {
         match *e {
+            0 if self.wide_menu => Ok((1..=MAX_NODES).take(max).collect()),
+            1 if self.wide_menu => Ok(vec![MAX_NODES + 1]),
             0 => Ok(vec![1, 2].into_iter().take(max).collect()),
-            1 => Ok((3..1000).take(max).collect()),
+            1 => Ok((3..MAX_NODES + 10).take(max).collect()),
             2 => panic!("protected children must not be read"),
             _ => Ok(vec![]),
         }
@@ -700,4 +708,19 @@ fn secure_rects_mask_outwards_and_clip_to_image() {
         .unwrap_err(),
         "protected_bounds_unavailable"
     );
+}
+
+#[test]
+fn menu_children_displace_pending_siblings_without_renumbering() {
+    let backend = Fake {
+        wide_menu: true,
+        ..Fake::connect().unwrap()
+    };
+    let w = window();
+    let tree = scan(&backend, &w, MAX_DEPTH).unwrap();
+    assert!(tree.truncated);
+    assert_eq!(tree.nodes.len(), MAX_NODES);
+    let child = &tree.nodes[2];
+    assert_eq!(child.parent.as_ref(), Some(&tree.nodes[1].id));
+    assert_eq!(lookup(&backend, &w, &child.id).unwrap().0, MAX_NODES + 1);
 }
