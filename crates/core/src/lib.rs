@@ -66,7 +66,7 @@ pub mod tools;
 pub(crate) mod tree;
 mod turn;
 pub use pie::{ModelCatalog, Pie, SystemSync};
-pub use session::Session;
+pub use session::{Host, Session};
 pub use turn::{TurnInput, TurnOutput};
 /// **前端通道**：叙事（进度块 / 流式输出 / 重试）+ 结构化消息（tab / 状态段）+ 对话框。
 /// 出口由 TUI 装，没装就静默丢弃（叙事退化成 stderr，`ask` 则立刻 `Err`）。

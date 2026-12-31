@@ -1,5 +1,5 @@
 //! Pie 连接模型、工具和事件总线。Session 保存历史，Turn 驱动单轮执行。
-use crate::session::{STAGING_DIR, Session, first_line, path_name_hint, timestamp};
+use crate::session::{Host, STAGING_DIR, Session, first_line, path_name_hint, timestamp};
 use std::ops::ControlFlow::{Break, Continue};
 use std::path::Path;
 use std::sync::Arc;
@@ -491,7 +491,28 @@ impl Pie {
         let mut input = input.into();
         cancel.reset();
         let run = async {
-            let mut turn = self.prepare(options, max_steps.or(self.defaults.max_steps), parallel);
+            let registry = Arc::new(self.registry.clone());
+            let mut turn = Turn {
+                bus: self.bus.clone(),
+                cancel: self.cancel.clone(),
+                follow_up: self.follow_up.clone(),
+                max_steps: max_steps.or(self.defaults.max_steps),
+                parallel,
+                options,
+                llm: self.llm.clone(),
+                ctx: self.ctx().with_tools(registry.clone()),
+                registry,
+                inbox: self.inbox.clone(),
+                id: self.bus.id("t"),
+                steps: 0,
+                cycles: 0,
+                step_started: None,
+                status: TurnStatus::Completed,
+                usage: Default::default(),
+                tokens: None,
+                pending: None,
+                retry: false,
+            };
             turn.submit(&mut input).await?;
             let started = std::time::Instant::now();
             self.follow_up.start(&turn.id);
@@ -613,53 +634,38 @@ impl Pie {
         }
     }
 
-    fn prepare<'a>(
-        &self,
-        options: RequestOptions<'a>,
-        max_steps: Option<usize>,
-        parallel: bool,
-    ) -> Turn<'a> {
-        let registry = Arc::new(self.registry.clone());
-        Turn {
-            bus: self.bus.clone(),
-            cancel: self.cancel.clone(),
-            follow_up: self.follow_up.clone(),
-            max_steps,
-            parallel,
-            options,
-            llm: self.llm.clone(),
-            ctx: self.ctx().with_tools(registry.clone()),
-            registry,
-            inbox: self.inbox.clone(),
-            id: self.bus.id("t"),
-            steps: 0,
-            cycles: 0,
-            step_started: None,
-            status: TurnStatus::Completed,
-            usage: Default::default(),
-            tokens: None,
-            pending: None,
-            retry: false,
+    /// 登记执行者。预先取锁的宿主自行安排 opened 事件的顺序。
+    pub fn start(&mut self, host: Host) -> Result<(), String> {
+        self.stage()?;
+        let notify = !matches!(host, Host::Locked(_));
+        self.session.start(host, &self.storage)?;
+        self.bus.emit(Topic::Saved, || json!({}));
+        if notify {
+            self.bus
+                .session_opened(if self.resumed { "resume" } else { "new" });
         }
+        Ok(())
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        if !self.session.is_durable() {
-            self.promote()?;
-        }
-        self.session.record_state(&self.state, &self.registry);
-        self.session
-            .save(self.config.effective_cwd().display().to_string())?;
+        self.stage()?;
+        self.session.save()?;
         self.bus.emit(Topic::Saved, || json!({}));
         Ok(())
     }
 
-    fn promote(&mut self) -> Result<(), String> {
-        let from = self.session.path.clone();
-        let target = self.storage.sessions().join(path_name_hint(&from));
-        self.session.promote(target)?;
-        crate::inbox::unroute(&from, &self.inbox, Some(&self.session.path));
-        self.bus.set_ctx(self.ctx());
+    /// 首次保存和运行登记共用。Windows 上必须先移动目录，再打开运行锁。
+    fn stage(&mut self) -> Result<(), String> {
+        if !self.session.is_durable() {
+            let from = self.session.path.clone();
+            let target = self.storage.sessions().join(path_name_hint(&from));
+            self.session.promote(target)?;
+            crate::inbox::unroute(&from, &self.inbox, Some(&self.session.path));
+            self.bus.set_ctx(self.ctx());
+        }
+        self.session.record_state(&self.state, &self.registry);
+        self.session
+            .cwd(self.config.effective_cwd().display().to_string());
         Ok(())
     }
 
@@ -818,7 +824,7 @@ impl Pie {
 
     /// 宿主提供客户端和工具。指定路径时新建持久会话，省略时暂存到首次 save。
     /// 打开已有会话用 [`crate::Attach::open`]。
-    pub fn build(
+    pub(crate) fn build(
         config: &Config,
         storage: &crate::Storage,
         dir: Option<&Path>,
@@ -950,106 +956,6 @@ impl Pie {
                 self.sync(SystemSync::Runtime);
             }
         }
-    }
-
-    /// CLI 持有返回的文件锁，直到进程结束。
-    pub fn lease(&mut self) -> Option<std::fs::File> {
-        self.register(false)
-    }
-
-    /// 进程内会话持有自己的锁。Server 或 fork 已经取锁时直接移交。
-    pub fn inline(&mut self, lease: Option<std::fs::File>) -> Result<(), String> {
-        let lease = match lease {
-            Some(file) => self.publish(file, true)?,
-            None => self.register(true).ok_or("会话正在运行或无法保存")?,
-        };
-        self.session.hold_lease(lease);
-        Ok(())
-    }
-
-    fn register(&mut self, inline: bool) -> Option<std::fs::File> {
-        // publish 会 save。Windows 必须在打开 .running 前完成目录移动。
-        #[cfg(windows)]
-        if !self.session.is_durable() {
-            self.promote()
-                .inspect_err(|e| crate::notice::warn(e.clone()))
-                .ok()?;
-        }
-        let result =
-            Session::acquire_lease(&self.session.path).and_then(|file| self.publish(file, inline));
-        let lease = result
-            .inspect_err(|e| crate::notice::warn(e.clone()))
-            .ok()?;
-        self.bus
-            .session_opened(if self.resumed { "resume" } else { "new" });
-        Some(lease)
-    }
-
-    fn publish(&mut self, file: std::fs::File, inline: bool) -> Result<std::fs::File, String> {
-        // 持有租约后先确认本会话的写入游标仍有效。
-        self.save()?;
-        let mut data = serde_json::json!({
-            "pid": std::process::id(),
-            "started": crate::config::now().as_millis() as u64,
-        });
-        // **进程内子会话**：标上 `inline`（pid 是宿主的，`/cancel` 不许照它 killpg），
-        // 并把 `parent` 补成**逻辑全名**（`chat-1/a1`）—— 树是按它拼 `full` 的。
-        // 路径形状必须是 `<父>/children/<名字>`；不在 `children/` 下的（用户自己 attach 的
-        // 目录）就不猜父，让树把它挂在根上。
-        if inline && let Some(obj) = data.as_object_mut() {
-            obj.insert("inline".to_string(), serde_json::Value::Bool(true));
-            if !obj.contains_key("parent")
-                && let Some(parent_dir) = self
-                    .session
-                    .path
-                    .parent()
-                    .filter(|p| p.file_name().is_some_and(|n| n == "children"))
-                    .and_then(|p| p.parent())
-            {
-                let sessions = &self.storage.sessions();
-                obj.insert(
-                    "parent".to_string(),
-                    serde_json::Value::String(crate::tools::task::logical_id(sessions, parent_dir)),
-                );
-            }
-        }
-        // `task spawn` 通过环境变量把"谁派的、用什么工具、什么模式"传下来 —— 让**子进程自己**
-        // 把这些写进账本（父不写子目录，单一真相）。
-        for (key, env) in [
-            ("prompt", "PIE_TASK_PROMPT"),
-            ("tools", "PIE_TASK_TOOLS"),
-            ("mode", "PIE_TASK_MODE"),
-            // 谁派的（逻辑全名）：层级 ID 靠它重建
-            ("parent", "PIE_TASK_PARENT"),
-            // 角色类型：`/send` 给已结束的 agent 递话时会把它重新启动，
-            // 重启必须恢复**同一个角色**（tools / 配置覆盖都在定义里）
-            ("agent", "PIE_TASK_AGENT"),
-        ] {
-            if let Ok(v) = std::env::var(env)
-                && !v.is_empty()
-                && let Some(obj) = data.as_object_mut()
-            {
-                obj.insert(key.to_string(), serde_json::Value::String(v));
-            }
-        }
-        let snapshot = data.to_string();
-        self.session.record(EntryData::State {
-            owner: "runtime".into(),
-            data,
-        });
-        self.save()?;
-        // 顺手留一份**当前快照**（[`crate::tree::RUNTIME_MARKER`]）：扫子会话的人（TUI 每秒 /
-        // `/task` 面板 / 补全）读它就能拿到最新一条，不必把整个 `session.jsonl` 读一遍。
-        // 它只是缓存 —— 真相仍是日志里那条 `session/state (runtime)`，写失败不影响上面那个；
-        // 所以走 `write_swap`（只原子、不 fsync）：SDK 批量 fork 几千个子会话时
-        // `write_atomic` 那笔 `sync_all` 要好几秒。
-        if let Err(e) = crate::storage::write_swap(
-            &self.session.path.join(crate::tree::RUNTIME_MARKER),
-            snapshot.as_bytes(),
-        ) {
-            crate::notice::warn(format!("runtime 快照落盘失败: {e}"));
-        }
-        Ok(file)
     }
 
     // 在工具批次之间取走整批。事件回调可以继续提交下一批，不持有队列锁。

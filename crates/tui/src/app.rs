@@ -304,7 +304,7 @@ pub struct App {
     /// 住在 [`Self::popovers`] 的 `Ask` 层里（队首在显示）。
     /// 本会话的 wasm 扩展实例 —— 只用它的 **按键拦截**（`events.on-key`）。
     ///
-    /// 从 `State` 那个槽里取（`Pie::build` 已经装好），所以**不需要
+    /// 从 `State` 那个槽里取（打开会话时已经装好），所以**不需要
     /// 会话锁**：回合跑着的时候按键也能进 guest。
     #[cfg(feature = "wasm")]
     wasm_ext: Option<std::sync::Arc<pie_core::frontend::WasmExtensions>>,
@@ -4307,7 +4307,9 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, rx) = App::new(
-            Pie::build(&config, &pie_core::Storage::default(), None, llm, tools),
+            pie_core::Attach::Temp
+                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .unwrap(),
             None,
             None,
         );
@@ -4357,13 +4359,9 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let (app, _) = App::new(
-            Pie::build(
-                &config,
-                &pie_core::Storage::at(dir),
-                Some(&dir.join("s")),
-                llm,
-                tools,
-            ),
+            pie_core::Attach::Dir(&dir.join("s"))
+                .open(&config, &pie_core::Storage::at(dir), llm, tools)
+                .unwrap(),
             None,
             None,
         );
@@ -6726,7 +6724,9 @@ mod tests {
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
         let tools = pie_core::tools::Registry::new(Default::default());
         let mut app = App::new(
-            Pie::build(&config, &pie_core::Storage::default(), None, llm, tools),
+            pie_core::Attach::Temp
+                .open(&config, &pie_core::Storage::default(), llm, tools)
+                .unwrap(),
             None,
             None,
         )
@@ -8503,13 +8503,14 @@ mod tests {
             ..Default::default()
         };
         let llm = pie_core::llm::LlmClient::new(&config).expect("client");
-        let mut session = Pie::build(
-            &config,
-            &pie_core::Storage::default(),
-            None,
-            llm,
-            pie_core::tools::Registry::new(Default::default()),
-        );
+        let mut session = pie_core::Attach::Temp
+            .open(
+                &config,
+                &pie_core::Storage::default(),
+                llm,
+                pie_core::tools::Registry::new(Default::default()),
+            )
+            .unwrap();
         // 模拟 `-r`：历史末尾是一句没人回答的提问
         session.push("接着上次那个 channel 配置的事");
         let (mut app, mut rx) = App::new(session, None, None);

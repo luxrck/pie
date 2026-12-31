@@ -541,7 +541,7 @@ async fn a_subagent_spawns_into_its_own_children_and_the_root_still_sees_it() {
         "不该再落到根那一层（不搞兼容）"
     );
 
-    // 假 pie 不会自己写 `session/state (runtime)`，补一条记录（真子进程由 `Pie::lease` 写）
+    // 假 pie 不会自己写 `session/state (runtime)`，补一条记录（真子进程由 `Session::start` 写）
     fake_child_full(&a1.join("children"), "c3", 1, "干活", "once", "修一条");
     // 从根扫：a1 与其下的 c3 都在（递归可见），层级靠 `parent` 拼
     let seen: Vec<String> = walk(&root.join("children"))

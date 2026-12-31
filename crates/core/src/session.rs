@@ -43,6 +43,30 @@ pub(crate) fn deletion_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
+/// 独立进程可以按 PID 取消。进程内会话共用宿主 PID，只能单独取消任务。
+pub enum Host {
+    /// CLI 独占进程。
+    Process,
+    /// 进程内执行，自行获取锁。
+    Inline,
+    /// Server 和 fork 已在打开会话前取得该目录的独占锁。
+    Locked(Lease),
+}
+
+/// 打开会话之前取得的独占锁，只能交给原目录的会话。
+#[derive(Debug)]
+pub struct Lease {
+    dir: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // fork 后子进程可能短暂持有同一个文件描述符，显式解锁让下一次打开立即可用。
+        let _ = self.file.unlock();
+    }
+}
+
 /// 会话文件的写入进度和运行租约。
 #[derive(Debug)]
 struct Persist {
@@ -50,7 +74,7 @@ struct Persist {
     durable: bool,
     #[cfg(test)]
     deferred: bool,
-    lease: Option<std::fs::File>,
+    lease: Option<Lease>,
     pending: Vec<Entry>,
     /// 已确认的文件边界。写入失败时保留原游标和待写记录。
     cursor: Option<entry::Cursor>,
@@ -238,12 +262,10 @@ impl Session {
         self.persist.deferred = true;
     }
 
-    pub(crate) fn save(&mut self, cwd: String) -> Result<(), String> {
+    pub(crate) fn cwd(&mut self, cwd: String) {
         if cwd != self.persist.cwd {
             self.record(EntryData::Cwd { cwd });
         }
-
-        self.commit()
     }
 
     pub(crate) fn promote(&mut self, target: PathBuf) -> Result<(), String> {
@@ -555,7 +577,7 @@ impl Session {
         if !self.persist.durable {
             return Ok(None);
         }
-        self.commit()?;
+        self.save()?;
         Ok(self.persist.leaf.as_ref().map(|entry| crate::entry::Fork {
             session: self.header.id.clone(),
             path: "../..".into(),
@@ -564,7 +586,7 @@ impl Session {
     }
 
     /// 手动保存和消息自动落盘共用同一份游标和写锁。
-    fn commit(&mut self) -> Result<(), String> {
+    pub(crate) fn save(&mut self) -> Result<(), String> {
         let cursor = crate::entry::commit(
             &self.path.join(crate::entry::FILE),
             self.persist.cursor,
@@ -584,7 +606,7 @@ impl Session {
             return Ok(());
         }
         if self.persist.durable && !self.persist.pending.is_empty() {
-            self.commit().map_err(|e| format!("会话落盘失败: {e}"))?;
+            self.save().map_err(|e| format!("会话落盘失败: {e}"))?;
         }
         Ok(())
     }
@@ -859,18 +881,78 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn hold_lease(&mut self, file: std::fs::File) {
-        self.persist.lease = Some(file);
+    /// 会话持有运行锁直到释放。登记失败时不留锁，也不让后续保存重放失败的登记。
+    pub(crate) fn start(&mut self, host: Host, storage: &crate::Storage) -> Result<(), String> {
+        if self.persist.lease.is_some() {
+            return Err("会话已在运行".into());
+        }
+        let inline = !matches!(host, Host::Process);
+        let lease = match host {
+            Host::Locked(lease) if lease.dir == self.path => lease,
+            Host::Locked(_) => return Err("运行锁不属于当前会话".into()),
+            _ => Self::acquire_lease(&self.path)?,
+        };
+        let mut data = json!({
+            "pid": std::process::id(),
+            "started": config::now().as_millis() as u64,
+        });
+        if inline {
+            data["inline"] = json!(true);
+            if let Some(parent) = self
+                .path
+                .parent()
+                .filter(|p| p.file_name().is_some_and(|n| n == "children"))
+                .and_then(Path::parent)
+            {
+                data["parent"] = json!(crate::tools::task::logical_id(&storage.sessions(), parent));
+            }
+        }
+        // task spawn 通过环境变量传递父会话、任务和角色。子进程写自己的日志。
+        for (key, env) in [
+            ("prompt", "PIE_TASK_PROMPT"),
+            ("tools", "PIE_TASK_TOOLS"),
+            ("mode", "PIE_TASK_MODE"),
+            ("parent", "PIE_TASK_PARENT"),
+            ("agent", "PIE_TASK_AGENT"),
+        ] {
+            if let Ok(value) = std::env::var(env)
+                && !value.is_empty()
+            {
+                data[key] = Value::String(value);
+            }
+        }
+        let snapshot = data.to_string();
+        let leaf = self.persist.leaf.clone();
+        self.record(EntryData::State {
+            owner: "runtime".into(),
+            data,
+        })
+        .ok_or("运行记录无效")?;
+        if let Err(err) = self.save() {
+            self.persist.pending.pop();
+            self.persist.seq -= 1;
+            self.persist.leaf = leaf;
+            return Err(err);
+        }
+        self.persist.lease = Some(lease);
+        // 目录扫描用的缓存，日志提交成功后再更新。
+        if let Err(e) = crate::storage::write_swap(
+            &self.path.join(crate::tree::RUNTIME_MARKER),
+            snapshot.as_bytes(),
+        ) {
+            crate::notice::warn(format!("runtime 快照落盘失败: {e}"));
+        }
+        Ok(())
     }
 
-    // SDK 子会话必须在注册路由、写 brief 或追加消息之前取得租约。
-    pub fn acquire_lease(dir: &Path) -> Result<std::fs::File, String> {
+    /// SDK 子会话必须在注册路由、写 brief 或追加消息之前取得租约。
+    pub fn acquire_lease(dir: &Path) -> Result<Lease, String> {
         #[cfg(windows)]
         Self::check_deleting(dir)?;
-        let file = Self::lock_running(dir)?;
+        let lease = Self::lock_running(dir)?;
         #[cfg(windows)]
         Self::check_deleting(dir)?;
-        Ok(file)
+        Ok(lease)
     }
 
     #[cfg(windows)]
@@ -920,7 +1002,7 @@ impl Session {
         result
     }
 
-    fn lock_running(dir: &Path) -> Result<std::fs::File, String> {
+    fn lock_running(dir: &Path) -> Result<Lease, String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("建不了会话目录 {}: {e}", dir.display()))?;
         let path = dir.join(".running");
@@ -932,7 +1014,10 @@ impl Session {
             .map_err(|e| format!("建不了 {}: {e}", path.display()))?;
         file.try_lock()
             .map_err(|e| format!("无法独占会话 {}: {e}", dir.display()))?;
-        Ok(file)
+        Ok(Lease {
+            dir: dir.to_owned(),
+            file,
+        })
     }
 }
 /// 会话 id 的兜底来源：目录名（`chat-20261120-…` 或用户给的 id）。

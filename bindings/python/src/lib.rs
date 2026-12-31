@@ -258,13 +258,10 @@ fn run(
     response_format: Option<&str>,
 ) -> PyResult<String> {
     let (core_config, storage, client, registry) = resolve_runtime(py, config, llm, tools)?;
-    let session = crate::session::PySession::wrap(pie::Pie::build(
-        &core_config,
-        &storage,
-        None,
-        client,
-        registry,
-    ));
+    let session = pie::Attach::Temp
+        .open(&core_config, &storage, client, registry)
+        .map(crate::session::PySession::wrap)
+        .map_err(pie_error)?;
     session.turn_in(
         py,
         task.into(),
@@ -303,7 +300,9 @@ fn arun(
     // `response_format` 在持 GIL 这层解析（PyErr 不能穿过回合块）；`reasoning_effort` 是
     // `String`（按值带进 async 块——`Option<&str>` 借自 py 数据，进不了 `'static` future）
     let response_format = crate::parse_response_format(response_format.as_deref())?;
-    let mut session = pie::Pie::build(&core_config, &storage, None, client, registry);
+    let mut session = pie::Attach::Temp
+        .open(&core_config, &storage, client, registry)
+        .map_err(pie_error)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let request_options = pie::llm::RequestOptions::ChatCompletions {
             model: None,

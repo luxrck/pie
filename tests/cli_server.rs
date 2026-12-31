@@ -952,22 +952,25 @@ fn fork_after_reply_uses_visible_history_and_keeps_parent_intact() {
             json!({"session_id":"parent","after_message":1}),
         );
         let child_id = &child["session_id"];
-        let forks: Vec<_> = c
+        let lifecycle: Vec<_> = c
             .events
             .iter()
-            .filter(|e| e["method"] == "session/forked")
+            .filter(|e| {
+                matches!(
+                    e["method"].as_str(),
+                    Some("session/forked" | "session/opened")
+                )
+            })
             .collect();
-        assert_eq!(forks.len(), 1);
-        assert_eq!(forks[0]["params"]["session_id"], "parent");
-        assert_eq!(&forks[0]["params"]["child_id"], child_id);
-        let opened: Vec<_> = c
-            .events
-            .iter()
-            .filter(|e| e["method"] == "session/opened")
-            .collect();
-        assert_eq!(opened.len(), 1);
-        assert_eq!(&opened[0]["params"]["session_id"], child_id);
-        assert_eq!(opened[0]["params"]["mode"], "fork");
+        let [forked, opened] = &lifecycle[..] else {
+            panic!("unexpected session events: {lifecycle:?}");
+        };
+        assert_eq!(forked["method"], "session/forked");
+        assert_eq!(forked["params"]["session_id"], "parent");
+        assert_eq!(&forked["params"]["child_id"], child_id);
+        assert_eq!(opened["method"], "session/opened");
+        assert_eq!(&opened["params"]["session_id"], child_id);
+        assert_eq!(opened["params"]["mode"], "fork");
         let h = c.call("session/history", json!({"session_id":child["session_id"]}));
         let msgs = h["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);

@@ -180,23 +180,25 @@ impl Pie {
     /// 从目标目录发现项目，加载该项目的配置并使用相应的数据根。
     pub fn open(dir: &Path, attach: Attach<'_>) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
-        let (config, storage) = Config::discover(None, |markers| {
+        let (mut config, storage) = Config::discover(None, |markers| {
             Some(crate::storage::project_root_at(&dir, markers).unwrap_or_else(|| dir.clone()))
         })
         .map_err(|e| Error::Args(e.to_string()))?;
         let client = LlmClient::new(&config)?;
         let tools = configured_tools(&config);
-        Self::resolve(config, &storage, &dir, attach, client, tools)
+        config.cwd = Some(dir);
+        attach
+            .open(&config, &storage, client, tools)
+            .map_err(Error::Args)
     }
-    fn resolve(
-        mut config: Config,
-        storage: &crate::Storage,
-        dir: &Path,
-        attach: Attach<'_>,
-        client: LlmClient,
-        tools: Registry,
-    ) -> Result<Self> {
+
+    /// 沿用现有配置、数据根和工具，已有会话不能被静默覆盖。
+    pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
+        if self.session.id().is_some() {
+            return Err(Error::Busy);
+        }
         let dir = std::path::absolute(dir)?;
+        let mut config = self.config.clone();
         if config.workspace.is_none() {
             config.workspace = Some(
                 crate::config::project_root_at(&dir, &config.project_root_markers)
@@ -204,23 +206,14 @@ impl Pie {
             );
         }
         config.cwd = Some(dir);
-        attach
-            .open(&config, storage, client, tools)
-            .map_err(Error::Args)
-    }
-    /// 沿用现有配置、数据根和工具，已有会话不能被静默覆盖。
-    pub fn attach(self, dir: &Path, attach: Attach<'_>) -> Result<Self> {
-        if self.session.id().is_some() {
-            return Err(Error::Busy);
-        }
-        let mut pie = Self::resolve(
-            self.config.clone(),
-            &self.storage,
-            dir,
-            attach,
-            self.llm.clone(),
-            self.registry.clone(),
-        )?;
+        let mut pie = attach
+            .open(
+                &config,
+                &self.storage,
+                self.llm.clone(),
+                self.registry.clone(),
+            )
+            .map_err(Error::Args)?;
         pie.defaults = self.defaults;
         pie.upstream = self.upstream.clone();
         Ok(pie)
@@ -374,7 +367,9 @@ impl Pie {
             child.bus.set_ctx(child.ctx());
         }
         if let Some(lease) = lease {
-            child.inline(Some(lease)).map_err(Error::Args)?;
+            child
+                .start(crate::Host::Locked(lease))
+                .map_err(Error::Args)?;
         }
         self.bus
             .session_forked(key.as_deref().unwrap_or(&child.session.header.id));

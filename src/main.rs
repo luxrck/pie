@@ -731,16 +731,14 @@ async fn run(cli: Cli) -> i32 {
             eprintln!("无法监听子任务取消事件：{e}");
             return 1;
         }
-        // 宣告“这个会话正在跑”：`custom{runtime}`（pid）+ `.running` 独占锁。
-        // 锁活到进程结束（`_lease` 就是那个 File）——`task` 判活靠它，内核保证 SIGKILL 也释放。
-        let Some(_lease) = agent.lease() else {
+        // 会话持有 .running 独占锁，直到交互结束并完成退出保存。
+        if let Err(err) = agent.start(pie::Host::Process) {
             eprintln!(
-                "[session] 无法独占写入会话 {}，已停止",
+                "[session] 无法独占写入会话 {}，已停止。{err}",
                 agent.session.path.display()
             );
             return 1;
         };
-        // 进入终端前持锁，整个交互期间（包括 /clear、/save 和退出保存）都不能释放。
         if interactive {
             return match pie::run_tui(agent, max_steps, stream).await {
                 Ok(()) => 0,
@@ -856,7 +854,13 @@ async fn run(cli: Cli) -> i32 {
     // 一次性模式：临时会话（不落盘、压缩事件也只在内存），跑完就扔；
     // 回合循环现在就在 `Pie::turn` 里（原 loop.rs 已并入）；
     // `--system-prompt` / `--append-system-prompt` 已通过 `apply_overrides` 进了 config
-    let mut agent = Pie::build(&config, &storage, None, client, registry);
+    let mut agent = match pie::Attach::Temp.open(&config, &storage, client, registry) {
+        Ok(agent) => agent,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
     let _output = stream_output(&agent, mode);
     match agent
         .turn(
@@ -1599,7 +1603,9 @@ mod tests {
         let config = config::Config::default();
         let llm = pie::llm::LlmClient::new(&config).expect("client");
         let tools = pie::tools::Registry::new(Default::default());
-        let agent = Pie::build(&config, &pie::Storage::default(), None, llm, tools);
+        let agent = pie::Attach::Temp
+            .open(&config, &pie::Storage::default(), llm, tools)
+            .unwrap();
 
         assert_eq!(
             result_text(&agent, "答案", Mode::Text, None),

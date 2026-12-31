@@ -26,6 +26,10 @@ use crate::tools::core::Registry;
 /// 选择要新建或恢复的会话。
 #[derive(Clone, Debug)]
 pub enum Attach<'a> {
+    /// 临时会话，首次保存才进入会话列表。
+    Temp,
+    /// 指定新会话目录。发现已有日志就报错。
+    Fresh(&'a Path),
     /// **总是新开**一条（`<作用域根>/sessions/chat-<本地戳>`，不接任何历史）。
     New,
     /// 接**最近一条**（同 workspace 下按 `header.cwd` 挑最新；没有就新开）。
@@ -51,6 +55,7 @@ impl Attach<'_> {
         registry: Registry,
     ) -> Result<Pie, String> {
         let dir = match self {
+            Self::Temp => return Ok(Pie::build(config, storage, None, llm, registry)),
             Self::New => None,
             Self::Latest => match latest(config, storage) {
                 Some(dir) => return Pie::restore(&dir, config, storage, llm, registry, false),
@@ -81,7 +86,7 @@ impl Attach<'_> {
                         .unwrap_or_else(|| storage.session_dir(id)),
                 )
             }
-            Self::Dir(dir) => Some(dir.to_path_buf()),
+            Self::Dir(dir) | Self::Fresh(dir) => Some(dir.to_path_buf()),
             Self::Resume(dir) | Self::Saved(dir) => {
                 return Pie::restore(
                     dir,
@@ -105,6 +110,9 @@ impl Attach<'_> {
         }
         if !dir.join(crate::entry::FILE).exists() && !dir.join("messages.jsonl").exists() {
             return Ok(Pie::build(config, storage, Some(&dir), llm, registry));
+        }
+        if matches!(self, Self::Fresh(_)) {
+            return Err(format!("{} 已有会话，不能新建", dir.display()));
         }
         let pie = Pie::restore(&dir, config, storage, llm, registry, false)?;
         if pie.session.header.parent.is_some() {

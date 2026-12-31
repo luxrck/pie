@@ -328,16 +328,15 @@ impl Connection {
                         let lease = pie_core::Session::acquire_lease(&path)?;
                         let llm = pie_core::llm::LlmClient::new(&opts.config)
                             .map_err(|e| e.to_string())?;
-                        let session = pie_core::Pie::build(
+                        let session = pie_core::Attach::Fresh(&path).open(
                             &opts.config,
                             store,
-                            Some(&path),
                             llm,
                             opts.registry.clone(),
-                        );
+                        )?;
                         (session, lease, "new")
                     };
-                    session.inline(Some(lease))?;
+                    session.start(pie_core::Host::Locked(lease))?;
                     (session, mode)
                 };
                 let live = Live::open(
@@ -704,7 +703,7 @@ impl Connection {
 
     // Sidebar actions need a consistent journal, without publishing a running
     // session or holding its lease after the action completes.
-    fn load_stored(&self, sid: &str) -> Result<(pie_core::Pie, std::fs::File), String> {
+    fn load_stored(&self, sid: &str) -> Result<(pie_core::Pie, pie_core::session::Lease), String> {
         let path = self.stored_path(sid)?;
         let lease = pie_core::session::Session::acquire_lease(&path)?;
         let opts = &self.options;

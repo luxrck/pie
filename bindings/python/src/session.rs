@@ -167,26 +167,28 @@ impl PySession {
         tools: &PyRegistry,
         dir: Option<std::path::PathBuf>,
         parent: Option<&str>,
-    ) -> Self {
+    ) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        let dir = dir.unwrap_or_else(|| {
-            config
-                .storage
-                .session_dir(&format!("chat-{}", pie::session::timestamp()))
-        });
-        let mut agent = Pie::build(&core_config, &config.storage, Some(&dir), llm, tools);
+        let mut agent = dir
+            .as_deref()
+            .map_or(pie::Attach::New, pie::Attach::Fresh)
+            .open(&core_config, &config.storage, llm, tools)
+            .map_err(pie_error)?;
         // 父会话 id 的**真相是 header**（`-r` / `sessions -l` 都读它）
         agent.session.header.parent = parent.map(|p| pie::entry::Parent {
             session: p.to_string(),
         });
-        Self::wrap(agent)
+        Ok(Self::wrap(agent))
     }
 
     /// 临时会话：**不落盘、不写压缩 manifest**（一次性任务 / notebook / 服务用）。
     #[staticmethod]
-    fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> Self {
+    fn ephemeral(config: &PyConfig, llm: &PyLlmClient, tools: &PyRegistry) -> PyResult<Self> {
         let (core_config, llm, tools) = Self::build(config, llm, tools);
-        Self::wrap(Pie::build(&core_config, &config.storage, None, llm, tools))
+        pie::Attach::Temp
+            .open(&core_config, &config.storage, llm, tools)
+            .map(Self::wrap)
+            .map_err(pie_error)
     }
 
     /// 从会话**目录**恢复（`path` = `<数据根>/sessions/<id>/`，必须有 V4 `session.jsonl`）。

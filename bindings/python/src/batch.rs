@@ -358,13 +358,13 @@ impl PyPie {
         })
     }
 
-    /// **宣告“这条会话正在跑”**（= Rust `Pie::inline`）：写 `session/state (runtime)`
+    /// **宣告“这条会话正在跑”**（= Rust `Pie::start`）：写 `session/state (runtime)`
     /// （`inline: true`）+ 持 `.running` 租约，让 TUI 的 `/task` / `/tab` / `/info` 看得见它。
     ///
     /// 不是自动的 —— `at` / `load` / `open` 要保持“懒建”（没写过就一个目录都不建）。
     /// `exec` 内核用它把自己挂成当前会话的子会话（`<宿主会话>/children/exec`）。
     fn announce(&self) -> PyResult<bool> {
-        Ok(self.write()?.inline(None).is_ok())
+        Ok(self.write()?.start(pie::Host::Inline).is_ok())
     }
 
     /// 同配置、独立的空会话。首次 save 时持久化。

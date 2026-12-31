@@ -156,7 +156,9 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   要写编排就自己 `import pie`（标准 SDK）。
   SDK 和 Server 都调用 `Pie::fork`。`Name::Chat` 创建独立对话，`Name::Auto` 和 `Name::Id` 创建受管子会话。
   `session/fork` 的 `after_message` 对应 `Inherit::Through`，省略时用 `Inherit::Forked`。
-  持久子会话由 `Pie::fork` 获取租约。外部挂接的执行者可显式调用 `pie.inline(None)` 声明运行状态。
+  `Pie::start` 准备暂存内容和事件，`Session::start` 将运行记录与待保存的内容一起提交，成功后更新 `.runtime` 并持锁到会话释放。
+  CLI 使用 `Host::Process`，进程内执行者使用 `Host::Inline`。两者登记成功后发布一次 `session/opened`。
+  Server 和持久化的 fork 在打开目录前先取得租约，使用 `Host::Locked(lease)` 移交给同一目录的会话。Server 安装监听器后发布打开事件，派生时先发布父会话的 `session/forked`。
   ⚠ `inline` 的节点 `signal()` **拒绝** `killpg`（否则会把宿主打死）。
 - **Python 环境不再预设**（2026-12-09）：`pie setup` 不建 `envs/`、不找 `uv`；解释器只有
   `[tools.defaults.exec] _python` → `[python] interpreter` → `python3` 三档。缺库就把真实报错回给模型。

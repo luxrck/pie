@@ -10,12 +10,38 @@ use crate::{
 };
 use serde_json::Value;
 use std::path::PathBuf;
+
+fn test_turn(pie: &Pie, max_steps: Option<usize>, parallel: bool) -> Turn<'static> {
+    let registry = Arc::new(pie.registry.clone());
+    Turn {
+        bus: pie.bus.clone(),
+        cancel: pie.cancel.clone(),
+        follow_up: pie.follow_up.clone(),
+        max_steps,
+        parallel,
+        options: Default::default(),
+        llm: pie.llm.clone(),
+        ctx: pie.ctx().with_tools(registry.clone()),
+        registry,
+        inbox: pie.inbox.clone(),
+        id: pie.bus.id("t"),
+        steps: 0,
+        cycles: 0,
+        step_started: None,
+        status: TurnStatus::Completed,
+        usage: Default::default(),
+        tokens: None,
+        pending: None,
+        retry: false,
+    }
+}
+
 impl Pie {
     async fn tool_call(&self, calls: &[ToolCall], parallel: bool) -> Vec<Message> {
         let mut assistant = Message::assistant("");
         assistant.tool_calls = Some(calls.to_vec());
         let mut context = Arc::new(Context::new(assistant));
-        self.prepare(Default::default(), None, parallel)
+        test_turn(self, None, parallel)
             .tools(calls, "model", context.clone(), &mut |msg| {
                 Arc::make_mut(&mut context).append(msg);
                 Ok(context.clone())
@@ -219,11 +245,7 @@ async fn staging_session_writes_like_a_normal_one_and_promotes_on_save() {
 
     assert_eq!(s.compact().await.unwrap(), 0);
 
-    // ② 租约能写（`task` 判活靠它；旧行为直接 `None`）
-    let lease = s.lease().expect("暂存会话也该能持租约");
-    drop(lease);
-
-    // ③ `save()` = **提升**：目录搬到 `<sessions>/<id>/`，id 不变
+    // 显式保存把暂存目录搬到 sessions 下，id 保持不变。
     let id = config::name_of(&staging_path);
     s.save().expect("暂存会话能提升");
     assert!(s.session.is_durable(), "提升之后就是普通会话");
@@ -282,10 +304,9 @@ fn inbox_messages_land_as_user_messages_with_source() {
     assert!(s.session.title.is_none(), "标题也不该从 agent 的话里取");
 }
 
-/// `lease`：写 `session/state (runtime)`（pid 落盘）+ 持有 `.running` 的独占锁；
-/// drop 掉租约锁就释放（`task` 判活靠的正是这个"锁在不在"）。
+/// 运行记录和 .running 独占锁随会话登记，释放会话后其他执行者可以接手。
 #[test]
-fn lease_records_pid_and_holds_the_lease() {
+fn session_holds_running_lock_until_drop() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime");
     std::fs::create_dir_all(&dir).unwrap();
@@ -296,7 +317,7 @@ fn lease_records_pid_and_holds_the_lease() {
         llm(),
         registry(),
     );
-    let lease = s.lease().expect("该拿到租约");
+    s.start(Host::Process).expect("该拿到租约");
 
     let raw = std::fs::read_to_string(s.session.path.join(crate::entry::FILE)).unwrap();
     assert!(
@@ -316,8 +337,6 @@ fn lease_records_pid_and_holds_the_lease() {
         probe.try_lock_shared().is_err(),
         "有进程持锁时，判活该说“还活着”"
     );
-    drop(lease);
-    assert!(probe.try_lock_shared().is_ok(), "租约 drop 后锁该释放");
 
     // 顺手写的**当前快照**（`.runtime`）：扫子会话的人读它，不必把日志读一遍
     let snap = std::fs::read_to_string(s.session.path.join(crate::tree::RUNTIME_MARKER))
@@ -328,12 +347,14 @@ fn lease_records_pid_and_holds_the_lease() {
     );
     let rt = crate::tree::runtime(&s.session.path).expect("快照该读得出来");
     assert_eq!(rt.pid, std::process::id());
+    drop(s);
+    assert!(probe.try_lock_shared().is_ok(), "会话释放后锁该释放");
 }
 
 /// `task spawn` 通过环境变量把 prompt / tools / mode 传下来，账本要照收
 /// （父不写子目录：子进程自己写自己的账本）。
 #[test]
-fn lease_records_task_metadata_from_env() {
+fn start_records_task_metadata_from_env() {
     let _g = crate::config::ENV_LOCK.lock_ok();
     let dir = tmp("runtime-env");
     std::fs::create_dir_all(&dir).unwrap();
@@ -347,7 +368,7 @@ fn lease_records_task_metadata_from_env() {
     crate::config::set_env("PIE_TASK_PROMPT", "整理今天的论文");
     crate::config::set_env("PIE_TASK_TOOLS", "core,mail");
     crate::config::set_env("PIE_TASK_MODE", "resident");
-    let _lease = s.lease().expect("该拿到租约");
+    s.start(Host::Process).expect("该拿到租约");
     crate::config::unset_env("PIE_TASK_PROMPT");
     crate::config::unset_env("PIE_TASK_TOOLS");
     crate::config::unset_env("PIE_TASK_MODE");
@@ -358,8 +379,7 @@ fn lease_records_task_metadata_from_env() {
     assert!(raw.contains("\"mode\":\"resident\""), "{raw}");
 }
 
-/// 第二个 `lease`（同一会话、另一个进程的视角）拿不到锁时**不写**第二条
-/// runtime —— 两条互相矛盾的 pid 记录比没有更糟。
+/// 同一实例重复登记也不能写入第二条运行记录。
 #[test]
 fn second_announce_does_not_add_a_conflicting_pid() {
     let _g = crate::config::ENV_LOCK.lock_ok();
@@ -372,12 +392,12 @@ fn second_announce_does_not_add_a_conflicting_pid() {
         llm(),
         registry(),
     );
-    let _first = s.lease().expect("第一个该拿到");
+    s.start(Host::Process).expect("第一个该拿到");
     let before = std::fs::read_to_string(s.session.path.join(crate::entry::FILE))
         .unwrap()
         .matches("owner\":\"runtime")
         .count();
-    assert!(s.lease().is_none(), "锁被占 → 拿不到");
+    assert!(s.start(Host::Process).is_err(), "锁被占 → 拿不到");
     let after = std::fs::read_to_string(s.session.path.join(crate::entry::FILE))
         .unwrap()
         .matches("owner\":\"runtime")
@@ -2483,7 +2503,7 @@ fn windows_report_paths_and_delete_guard() {
     );
     let mut s = session();
     std::fs::create_dir_all(&s.session.path).unwrap();
-    assert!(s.inline(None).is_ok());
+    assert!(s.start(Host::Inline).is_ok());
     let dir = s.session.path.clone();
     let result = Session::with_delete_guard(&dir, Some(&mut s.session), || {
         assert!(Session::acquire_lease(&dir).is_err());
@@ -4632,7 +4652,7 @@ mod audit_replay {
     async fn turn_uses_callback_snapshots_without_a_live_pie() {
         let case = Case::new("detached-turn");
         let pie = case.make("main");
-        let mut turn = pie.prepare(Default::default(), Some(0), false);
+        let mut turn = test_turn(&pie, Some(0), false);
         drop(pie);
         let mut context = Arc::new(Context::new(Message::system("test")));
         let before = context.clone();
@@ -5903,22 +5923,89 @@ mod audit_replay {
         c.roundtrip(s);
     }
     #[test]
+    fn start_promotes_once_and_defers_opened_for_prelocked_hosts() {
+        let c = Case::new("start-modes");
+        let open = |target: Attach<'_>| target.open(&c.0, &c.1, llm(), registry());
+        let watch = |pie: &Pie| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sub = pie
+                .bus
+                .sink("session/opened", move |e| {
+                    tx.send(e.data["mode"].clone()).unwrap();
+                })
+                .unwrap();
+            (sub, rx)
+        };
+        let mut pie = open(Attach::Temp).unwrap();
+        let (_sub, events) = watch(&pie);
+        let staging = pie.session.path.clone();
+        fs::create_dir_all(&staging).unwrap();
+        pie.start(Host::Process).unwrap();
+        let dir = pie.session.dir().unwrap();
+        assert!(!staging.exists());
+        assert!(Session::acquire_lease(&dir).is_err());
+        assert_eq!(events.try_recv().unwrap(), "new");
+        assert!(pie.start(Host::Inline).is_err());
+        assert!(events.try_recv().is_err());
+        drop(pie);
+        assert!(open(Attach::Fresh(&dir)).is_err());
+
+        let mut pie = open(Attach::Resume(&dir)).unwrap();
+        let (_sub, events) = watch(&pie);
+        pie.start(Host::Inline).unwrap();
+        assert_eq!(events.try_recv().unwrap(), "resume");
+        assert!(crate::tree::runtime(&dir).unwrap().inline);
+        drop(pie);
+
+        let mut pie = open(Attach::Saved(&dir)).unwrap();
+        let other = Session::acquire_lease(&dir.join("other")).unwrap();
+        assert!(pie.start(Host::Locked(other)).is_err());
+        let lease = Session::acquire_lease(&dir).unwrap();
+        let (_sub, events) = watch(&pie);
+        pie.start(Host::Locked(lease)).unwrap();
+        assert!(events.try_recv().is_err());
+        assert!(Session::acquire_lease(&dir).is_err());
+        drop(pie);
+        assert!(Session::acquire_lease(&dir).is_ok());
+    }
+
+    #[test]
+    fn failed_start_releases_lock_and_retry_writes_one_runtime() {
+        let c = Case::new("retry-start");
+        let mut pie = c.make("main");
+        pie.save().unwrap();
+        let dir = pie.session.path.clone();
+        let path = dir.join(crate::entry::FILE);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        assert!(pie.start(Host::Process).is_err());
+        assert!(!dir.join(crate::tree::RUNTIME_MARKER).exists());
+        assert!(Session::acquire_lease(&dir).is_ok());
+        fs::write(&path, original).unwrap();
+        pie.start(Host::Inline).unwrap();
+        drop(pie);
+        let log = fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches(r#""owner":"runtime""#).count(), 1);
+        assert!(crate::tree::runtime(&dir).unwrap().inline);
+        c.open(&dir);
+    }
+
+    #[test]
     fn stale_writer_cannot_hide_saved_messages() {
         let c = Case::new("writers");
         let mut a = c.make("main");
         a.push("start");
         a.save().unwrap();
         let d = a.session.path.clone();
-        let guard = a.lease().unwrap();
+        a.start(Host::Process).unwrap();
         let mut b = c.open(&d);
-        assert!(b.lease().is_none());
+        assert!(b.start(Host::Process).is_err());
         a.push("writer A");
         a.save().unwrap();
         b.push("writer B");
         let _ = b.save();
         drop(a);
         drop(b);
-        drop(guard);
         let back = hist(&c.open(&d));
         assert!(back.iter().any(|m| m == "writer A"), "{back:?}");
     }
@@ -6154,7 +6241,7 @@ mod audit_replay {
         let c = Case::new("live-writer");
         let mut s = c.make("main");
         s.push("ok");
-        let _lease = s.lease().unwrap();
+        s.start(Host::Process).unwrap();
         let path = s.session.path.join(crate::entry::FILE);
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(br#"{"type":"mess"#).unwrap();

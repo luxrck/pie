@@ -477,6 +477,8 @@ def test_ephemeral_session_never_touches_disk(env, tmp_path):
     saved.save()
     assert Path(saved.path).exists()
 
+    with pytest.raises(pie.PieError, match="已有会话"):
+        pie.Session.new(cfg, llm, tools, dir=saved.path)
     reopened = pie.Session.load(saved.path, cfg, llm, tools)
     assert reopened.usage["prompt_tokens"] == 42
     assert reopened.messages[-1]["content"] == "搞定了"
@@ -1512,8 +1514,9 @@ def test_open_with_dir_attaches_to_that_session(tmp_path):
     assert not run.exists(), "`open` 是**懒建**：没写过就一个目录都不建"
 
     assert p.announce() is True, "显式宣告：账本里要看得见它"
+    assert p.announce() is False, "同一会话不能重复登记"
     text = (run / "session.jsonl").read_text(encoding="utf-8")
-    assert '"owner":"runtime"' in text, "要写 runtime 记录（否则树里扫不到）"
+    assert text.count('"owner":"runtime"') == 1
     assert '"inline":true' in text, "进程内子会话要标 inline（`/cancel` 不许照 pid 发信号）"
     assert (run / ".running").exists(), "租约在（句柄还攥着 = 在跑）"
 

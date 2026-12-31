@@ -38,7 +38,8 @@ pie.save()?;
 - `Pie::open(dir, attach)` 从目标目录发现工作区，同时加载配置并确定数据根。`Pie::new(config, storage)?` 创建暂存会话，首次 `save()` 时转为持久会话。`attach` 沿用传入的数据根。
 - `Attach::New` 创建新会话，`Latest` 选择当前工作区最近的会话，`Id(name)` 与 `Dir(path)` 分别按名字和路径定位。
 - `Attach::Resume(path)` 沿用调用者的工作目录。`Attach::Saved(path)` 优先恢复日志中的工作目录，目录失效时沿用调用者的目录。两者都要求日志存在。
-- 已备好客户端和工具的宿主通过 `attach.open(&config, &storage, client, registry)` 打开会话。直接构造新实例时用 `Pie::build(&config, &storage, dir, client, registry)`，`None` 表示暂存，`Some(path)` 指定新会话的目录。
+- 已备好客户端和工具的宿主通过 `attach.open(&config, &storage, client, registry)` 打开会话。`Attach::Temp` 用于暂存，`Attach::Fresh(path)` 在指定目录新建，已有日志时返回错误。
+- 需要让其他执行者看到运行状态时，用 `pie.start(Host::Inline)?`。独立 CLI 进程用 `Host::Process`。会话持有独占锁，释放会话时自动解锁。
 - `pie.cwd(dir, SystemSync::Full)` 重读项目提示词。`SystemSync::Runtime` 保留项目规则，只在下一轮更新运行时目录，适合 TUI 的 `/cd`。
 - `model`、`reasoning_effort`、`tools` 都原地修改。当前值从 `pie.config` 读取。用 `pie.llm.models().await?` 查询模型，用 `pie.llm.balance().await?` 查询余额。当前模型支持的档位由 `pie.reasoning_efforts()` 给出。
 - `pie.tools(spec)` 更换整个工具集，`pie.tool(name)` 取得绑定当前会话的单个工具。
@@ -375,10 +376,7 @@ let msg = Message::user(vec![
   `maturin build -j 16 --release --out target/wheels` +
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`
   （需 `SSL_CERT_FILE=… bundle.pem` + `CARGO_HTTP_PROXY="$https_proxy"`）。
-- **测试里别拿相对路径当会话目录**：`Pie::build(&config, &storage, Some(Path::new("x.jsonl")), client, tools)` 会在**跑测试的 cwd**
-  （仓库根）建出 `x.jsonl/session.jsonl` —— `act` / `hookstem` / `queue` / `veto.jsonl` 那四个垃圾目录
-  就是这么被误提交进 git 的（2026-11-24 已 `git rm -r --cached` 清掉；4 处改成 `fixture.dir.join("session")`，
-  跑完全量测试确认不再生成）。任何要落盘的路径都走 `Fixture` / `tmp` 的临时目录。
+- 测试中使用临时目录下的绝对路径，如 `Attach::Fresh(&fixture.dir.join("session"))`，避免在仓库下生成会话文件。
 
 ### 铁律
 

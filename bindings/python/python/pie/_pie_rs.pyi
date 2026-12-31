@@ -390,6 +390,7 @@ class Session:
 
         `dir` 给了就**原样**用那个目录；`None` → `<数据根>/sessions/chat-<时间戳>`。
         要 `<数据根>/sessions/<名字>` 就传 `pie.session_dir("名字")`。
+        指定目录已有会话日志时抛出 PieError。要接续已有会话用 `Session.open`。
 
         `parent` 给父会话 id → 写进 `header.parent`：`sessions -l` 与 `-r` 会跳过它
         （工具开的**子会话**与主会话平级，但不抢 `-r`、不进列表）。
@@ -786,10 +787,10 @@ class Pie:
     def ephemeral(self) -> Pie:
         """同配置、独立的空会话。首次 save 时持久化。"""
     def announce(self) -> bool:
-        """**宣告“这条会话正在跑”**（= Rust `Pie::announce`）：写 `session/state (runtime)`
+        """**宣告“这条会话正在跑”**（= Rust `pie.start(Host::Inline)`）：写 `session/state (runtime)`
         （`inline: true`）+ 持 `.running` 租约 → TUI 的 `/task` / `/tab` / `/info` 看得见它。
 
-        不是自动的：`at` / `load` / `open` 保持懒建。返回 `False` = 拿不到租约 / 没落点。
+        不是自动的：`at` / `load` / `open` 保持懒建。重复登记、锁冲突或写入失败时返回 `False`。
         """
     def at(self, cwd: Path | str) -> Pie:
         """在 `cwd` 里**开一条新会话**（= Rust `Pie::attach(cwd, Attach::New)`）。
