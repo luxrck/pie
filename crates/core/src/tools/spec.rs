@@ -19,7 +19,7 @@ const EXTRAS: [&str; 1] = ["task"];
 /// 工具名得是 `[A-Za-z0-9_-]{1,64}`（OpenAI 兼容端点对 `function.name` 的硬要求）。
 ///
 /// 住这儿是因为它属于**注册表的规矩**（所有外部来的名字都得先过这一道）。
-/// `with_dynamic` 撞重名是 panic（Rust 侧的编程错误）。
+/// `dynamic` 撞重名是 panic（Rust 侧的编程错误）。
 pub fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -164,7 +164,7 @@ fn apply_spec(plan: Spec, registry: Registry) -> Registry {
         defaults.insert("bash".to_string(), table);
     }
 
-    let mut reg = registry.rebuild_with(defaults);
+    let mut reg = registry.rebuild(defaults);
     for name in BUILTINS {
         if !(enabled.contains(&name) || (name == "bash" && restricted)) {
             continue;
@@ -223,7 +223,7 @@ pub fn tools_from_spec(spec: Option<&str>, registry: Registry) -> Registry {
         return registry;
     };
     if spec.is_empty() {
-        return registry.rebuild_with(registry.defaults.clone());
+        return registry.rebuild(registry.defaults.clone());
     }
 
     let plugins: Vec<&str> = registry
@@ -349,8 +349,8 @@ mod tests {
 
         // 显式空串 → **一个工具都没有**（与「不给」区分开）
         let reg = builtin()
-            .with_owner("read", "group")
-            .with_extension_note("ext", std::sync::Arc::new(|_| Some("always".into())));
+            .owner("read", "group")
+            .extension_note("ext", std::sync::Arc::new(|_| Some("always".into())));
         let none = tools_from_spec(Some(""), reg);
         assert_eq!(none.owners()["read"], "group");
         assert!(
@@ -435,7 +435,7 @@ mod tests {
         let reg = tools_from_spec(Some("read, echo ,echo"), builtin());
         assert_eq!(reg.names(), vec!["read", "bash"]);
         let shell = reg
-            .tool_specs()
+            .specs()
             .into_iter()
             .find(|s| s["function"]["name"] == "bash")
             .expect("有 shell");
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn unknown_spec_tokens_flags_typos_only() {
         let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
-        let reg = builtin().with_dynamic(
+        let reg = builtin().dynamic(
             "word_count",
             "数词",
             json!({"type": "object", "properties": {}}),
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn tools_from_spec_matches_python_tools_before_shell() {
         let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
-        let seed = builtin().with_dynamic(
+        let seed = builtin().dynamic(
             "word_count",
             "数词",
             json!({"type": "object", "properties": {}}),
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(reg.names(), vec!["read", "bash", "word_count"]);
         // `word_count` 是工具、不是子命令 → 白名单里只有 ls
         let shell = reg
-            .tool_specs()
+            .specs()
             .into_iter()
             .find(|s| s["function"]["name"] == "bash")
             .expect("有 shell");

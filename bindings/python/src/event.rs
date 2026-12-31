@@ -161,10 +161,10 @@ impl PyCtx {
         )
     }
     fn extension_state(&self, py: Python<'_>, owner: &str) -> PyResult<Py<PyAny>> {
-        crate::json_to_py(py, &self.0.extension_state(owner).unwrap_or(Value::Null))
+        crate::json_to_py(py, &self.0.state.extension(owner).unwrap_or(Value::Null))
     }
     fn set_extension_state(&self, owner: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.0.set_extension_state(owner, crate::py_to_json(data)?);
+        self.0.state.put_extension(owner, crate::py_to_json(data)?);
         Ok(())
     }
     #[pyo3(signature=(method,**params))]

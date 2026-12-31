@@ -483,7 +483,7 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 ## 8. 配置与开关
 
 - **工具白名单**：`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；`ToolRegistry::new` 加
-  `.with_tool::<Repl>("repl")`。同步更新 `builtin_tool_names` 等固化名字的用例（§11）。
+  `.tool::<Repl>("repl")`。同步更新 `builtin_tool_names` 等固化名字的用例（§11）。
 - **参数形状（实现定稿）**：公开参数只有 `code`（必填）与 `timeout_seconds`（秒，`0` = 不限时；
   缺省与 `bash` 同一个数 = 120s），其余是私有参数（`[tools.defaults.repl]` 注入，与 `[tools.defaults.bash]` 同款）：
 
@@ -611,7 +611,7 @@ while True:
 
 | 文件 | 改动 |
 |------|------|
-| `crates/core/src/tools/core/contract.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.with_tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
+| `crates/core/src/tools/core/contract.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
 | `crates/core/src/session.rs` | `Session` 加 `tool_state: Arc<SessionState>`；`Session::at` 初始化；`tool_call` 构造 `ToolCtx` 时带上 |
 | `crates/core/src/tools/repl_driver.py` | 新增（数据文件，不进构建） |
 | `AGENTS.md` / `MEMORY.md` | 记录 `repl` 工具与「会话级状态槽」这个新概念 |

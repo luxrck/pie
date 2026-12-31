@@ -63,7 +63,7 @@ impl Registry {
     }
 
     /// Attach a host-generated note without changing the model-facing function schema.
-    pub fn with_system_note(mut self, name: &str, note: SystemNote) -> Self {
+    pub fn note(mut self, name: &str, note: SystemNote) -> Self {
         assert!(self.get(name).is_some(), "unknown tool: {name}");
         self.notes.tools.insert(name.to_owned(), note);
         self
@@ -71,12 +71,12 @@ impl Registry {
 
     pub(crate) fn with_static_note(self, name: &str, note: Option<String>) -> Self {
         match note {
-            Some(note) => self.with_system_note(name, Arc::new(move |_| Some(note.clone()))),
+            Some(note) => self.note(name, Arc::new(move |_| Some(note.clone()))),
             None => self,
         }
     }
 
-    pub fn with_extension_note(mut self, name: &str, note: SystemNote) -> Self {
+    pub fn extension_note(mut self, name: &str, note: SystemNote) -> Self {
         self.notes.extensions.insert(name.to_owned(), note);
         self
     }

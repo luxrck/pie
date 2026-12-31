@@ -336,7 +336,7 @@ class Registry:
     def register_extension_note(
         self, name: str, system_note: str | Callable[[dict[str, str]], str | None]
     ) -> None: ...
-    def tool_specs(self) -> list[dict[str, Any]]:
+    def specs(self) -> list[dict[str, Any]]:
         """OpenAI 形状的工具定义（可直接塞进请求体）。"""
 
     def register(

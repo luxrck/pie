@@ -1100,7 +1100,7 @@ impl WasmTool {
         }
         // 与 bin 工具同一套：schema 里加宿主的 `timeout_seconds`，调用时从 `args` 摘走。
         Ok(registry
-            .with_dynamic(
+            .dynamic(
                 &self.name,
                 &self.description,
                 crate::tools::with_timeout_param(&self.parameters),
@@ -1292,7 +1292,7 @@ mod tests {
 
         let tool = load_one(Path::new(&guest));
         let registry = tool
-            .install(Registry::empty(Default::default()).with_tool::<crate::tools::Read>("read"))
+            .install(Registry::empty(Default::default()).tool::<crate::tools::Read>("read"))
             .expect("装不进注册表（重名？）");
 
         // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Pie::turn`），测试里手动接一份。
@@ -1407,13 +1407,16 @@ mod tests {
             cwd: "/tmp".into(),
             ..SessionView::default()
         };
-        let ctx = Ctx::default()
-            .with_config(crate::config::Config {
+        let mut ctx = Ctx {
+            config: crate::Config {
                 model: "ext-model".into(),
                 ..Default::default()
-            })
-            .with_session(view.clone())
-            .named("wasmext");
+            }
+            .into(),
+            session: view.clone(),
+            ..Default::default()
+        };
+        ctx.call.name = "wasmext".into();
         let loaded = crate::wasm::LoadedExtension::load(std::path::Path::new(&ext), ctx.clone())
             .expect("扩展装不起来");
 
@@ -1472,7 +1475,8 @@ mod tests {
 
         // 直接调 `invoke`（不经 registry）：这条用例验的是 **deadline**，与 manifest 那一层无关，
         // 所以可以自己指定 1 秒预算（manifest 里的 `timeout_seconds` 不是这条用例的对象）。
-        let ctx = Ctx::default().named("spin");
+        let mut ctx = Ctx::default();
+        ctx.call.name = "spin".into();
 
         let started = std::time::Instant::now();
         let err = crate::wasm::invoke(
@@ -1519,7 +1523,8 @@ mod tests {
         });
 
         // 同样绕过 registry：只要 1 秒预算（manifest 里的 `timeout_seconds` 不是这条用例的对象）。
-        let ctx = Ctx::default().named("ask");
+        let mut ctx = Ctx::default();
+        ctx.call.name = "ask".into();
         let out = crate::wasm::invoke(
             Path::new(&guest),
             &ctx,
@@ -1576,7 +1581,7 @@ mod tests {
             "名字该来自组件自己的 `manifest`（不是文件名）"
         );
         let registry = tool
-            .install(Registry::empty(Default::default()).with_tool::<crate::tools::Bash>("bash"))
+            .install(Registry::empty(Default::default()).tool::<crate::tools::Bash>("bash"))
             .expect("装不进注册表");
 
         // `Ctx.tools` 在**生产**里是 `Session` 每回合注入的（`Pie::turn`），测试里手动接一份。

@@ -1113,7 +1113,7 @@ def test_register_python_tool_end_to_end(env):
 
     tools.register(fetch)
     assert "fetch" in tools.names()
-    assert any(t["function"]["name"] == "fetch" for t in tools.tool_specs())
+    assert any(t["function"]["name"] == "fetch" for t in tools.specs())
 
     server.tool_name = "fetch"
     server.tool_arguments = '{"url": "https://example.com", "retries": 2}'
@@ -1865,7 +1865,7 @@ def test_system_notes(env, tmp_path):
     reg.register(name="dynamic", handler=lambda: "ok",
                  system_note=lambda ctx: ctx["name"] + " " + ctx["cwd"])
     reg.register_extension_note("ext", "extension note")
-    assert "system_note" not in str(reg.tool_specs())
+    assert "system_note" not in str(reg.specs())
     base = pie.Pie(config=cfg).at(str(tmp_path))
     p = base.tools(reg)
     text = p.system_prompt()

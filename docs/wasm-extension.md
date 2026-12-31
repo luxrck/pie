@@ -176,7 +176,7 @@ struct SessionExtensions { instances: Vec<Arc<dyn Extension>> }  // ← 挂在 S
 | `actions: Arc<Mutex<HashMap<session_id, Actions>>>` | 同上 |
 | `owners` | ❌ **不能折进 `ToolDef`**（见下） |
 
-⚠ **修正（2026-12 读代码后）**：`owners` 不能变成 `ToolDef.owner` 一个字段。`with_owner` 有
+⚠ **修正（2026-12 读代码后）**：`owners` 不能变成 `ToolDef.owner` 一个字段。`owner` 有
 「**只声明归属、工具根本没注册**」的合法用法 —— 纯钩子插件（`set_hook_state`）靠它把自己的状态
 与同名工具的分到同一条落盘 entry（见 `session.rs` 的 `tool_states_are_grouped_by_owner` /
 `hook_state_shares_the_owner_entry_and_round_trips`）。只有当「归属」变成**加载单元的属性**

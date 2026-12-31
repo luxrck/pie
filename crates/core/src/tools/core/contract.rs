@@ -928,16 +928,21 @@ mod tests {
     /// `call-tool` 的两条防线：**不许自调用**、**嵌套深度上限**；不存在的工具文本化（不是 `Err`）。
     #[tokio::test]
     async fn nested_calls_refuse_self_call_and_deep_nesting() {
-        let ctx = Ctx::default().with_tools(Arc::new(builtin()));
+        let ctx = Ctx {
+            tools: Some(Arc::new(builtin())),
+            ..Default::default()
+        };
 
-        let me = ctx.clone().named("read");
+        let mut me = ctx.clone();
+        me.call.name = "read".into();
         let err = me
             .call("read", json!({"path": "/x"}))
             .await
             .expect_err("自调用要被拒");
         assert!(err.contains("不许直接自调用"), "{err}");
 
-        let mut deep = ctx.clone().named("other");
+        let mut deep = ctx.clone();
+        deep.call.name = "other".into();
         deep.call.depth = MAX_TOOL_DEPTH;
         let err = deep
             .call("read", json!({"path": "/x"}))
@@ -946,7 +951,8 @@ mod tests {
         assert!(err.contains("嵌套调用太深"), "{err}");
 
         // 不存在的工具：**不是** `Err` —— 对 guest 来说它只是「一段带 [工具错误] 的文本」。
-        let shallow = ctx.named("other");
+        let mut shallow = ctx;
+        shallow.call.name = "other".into();
         let out = shallow
             .call("no_such_tool", json!({}))
             .await
@@ -1005,7 +1011,8 @@ mod tests {
     #[test]
     fn fit_spills_full_text_under_tool_name_prefix() {
         let tmp = tmp("fit");
-        let ctx = Ctx::default().in_session(&tmp).named("bash");
+        let mut ctx = Ctx::default().in_session(&tmp);
+        ctx.call.name = "bash".into();
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
 
         let plain = ToolBody::fit(&ctx, &full, Limits::default());
@@ -1046,7 +1053,8 @@ mod tests {
     /// 但必须把“全文没保存”说出来。
     #[test]
     fn fit_truncates_without_a_session_dir_and_says_so() {
-        let ctx = Ctx::default().named("bash");
+        let mut ctx = Ctx::default();
+        ctx.call.name = "bash".into();
         assert!(ctx.session_dir().is_none());
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
         let cut = ToolBody::fit(
@@ -2264,7 +2272,7 @@ mod tests {
         let handle = reg.handle("read", Ctx::default()).expect("read 已注册");
         assert_eq!(handle.name, "read");
         assert_eq!(
-            handle.registry.tool_config("read").get("_max_lines"),
+            handle.registry.config("read").get("_max_lines"),
             Some(&toml::Value::Integer(7))
         );
         assert!(reg.handle("没这个工具", Ctx::default()).is_none());

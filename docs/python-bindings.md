@@ -19,7 +19,7 @@
 > 实现时定的东西见 §11。
 >
 > ⚠ **标识符已变**（文中旧段落未逐句改）：`ToolRegistry` → **`Registry`**、`Entry` → **`Plugin`**
-> （2026-10-10）；`Registry::specs()` → **`tool_specs()`**。设计演进那些段（如 §5.5）保留原文，
+> （2026-10-10）；注册表的工具定义通过 `Registry::specs()` 读取。设计演进那些段（如 §5.5）保留原文，
 > 按上述映射读即可。
 >
 > `session.on("tool/requested", handler)` 的回调签名为 `handler(event: pie.Event, ctx: pie.Ctx)`。
@@ -64,7 +64,7 @@
 | 1 | **纯 bin crate**：没有 `src/lib.rs`，`Cargo.toml` 只有 `[[bin]]`，`mod config;` 等全是私有 | 外部 crate 拿不到任何 API → 第一步必须提出库 |
 | 2 | `mod tui;` 与核心模块**在同一个 crate**，TUI 依赖（ratatui/crossterm/arboard…）是必选依赖 | 绑定会连带编译 TUI（慢、平台依赖）→ 需要 feature gate 或拆 crate |
 | 3 | **async-first**：`Pie::turn` / `LlmClient::complete` 都是 `async fn`，需要 tokio runtime | Python 侧要处理 runtime 与 GIL 的关系（见 §5.2） |
-| 4 | 工具是**静态泛型**：`with_tool::<T>(name)` 单态化成函数指针 `fn(Value, ToolCtx) -> BoxFuture`，`Entry.name` 还是 `&'static str` | 运行期从 Python 注册工具没有通道 → 需要给 `Entry` 加一个动态变体（见 §5.5） |
+| 4 | 工具是**静态泛型**：`tool::<T>(name)` 单态化成函数指针 `fn(Value, ToolCtx) -> BoxFuture`，`Entry.name` 还是 `&'static str` | 运行期从 Python 注册工具没有通道 → 需要给 `Entry` 加一个动态变体（见 §5.5） |
 
 另外两个既成事实要利用好：
 

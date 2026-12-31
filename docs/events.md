@@ -12,7 +12,7 @@ Rust 工具和监听器共用 `Ctx`。保留上下文的克隆不会使快照自
 | --- | --- |
 | `session` | `SessionView` 快照，含 ID、会话目录、工作目录、回合数和标题 |
 | `config` | 生效配置快照，模型和思考档位取自 `ctx.config.model` 和 `ctx.config.reasoning_effort` |
-| `storage` | 与当前 Pie 相同的数据根和文件读写能力。独立工具可用 `Ctx::default().with_storage(storage)` 指定目录 |
+| `storage` | 与当前 Pie 相同的数据根和文件读写能力。独立工具可用 `ctx.storage = storage` 指定目录 |
 | `state` | 工具和扩展共享的 JSON 状态与进程内对象。待执行操作由 Pie 单独管理 |
 | `cancel` | 可选的取消信号 |
 | `call` | 工具调用信息 `name`、`id`、`depth`。普通事件监听器从事件本身读取工具名和 `call_id` |
@@ -109,9 +109,10 @@ WASM 使用 `host.submit(method, params_json)`，返回 JSON 编码的回执。P
 | 等待前端回答 | `ui/confirm`、`ui/input`、`ui/select` | `Answer`，前端缺失或取消会报错。`ctx.confirm` 直接返回布尔值 |
 | 步骤之间或回合收尾 | `model/set`、`thinking/set`、`context/compact`、`context/clear`、`context/inject`、`inbox/send` | `Queued`，实际生效看事件或诊断 |
 
-队列按会话隔离。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
-`inbox/send` 给会话树中另一个目标递话。扩展自身的 JSON 状态通过 `ctx.extension_state(owner)` 和
-`ctx.set_extension_state(owner, data)` 读写，沿用 V4 的 `session/state` 与 `data.hooks`。
+队列按会话隔离，独立构造的上下文和已释放会话的上下文无法提交排队操作。宿主一次取走一批，释放队列锁后再执行。`context/inject` 向本会话追加持久化的合成消息，
+`inbox/send` 给会话树中另一个目标递话。Rust 扩展通过 `ctx.state.extension(owner)` 和
+`ctx.state.put_extension(owner, data)` 读写 JSON 状态。Python 使用 `ctx.extension_state(owner)` 和
+`ctx.set_extension_state(owner, data)`，沿用 V4 的 `session/state` 与 `data.hooks`。
 纯内存状态可以使用 Rust 的 `ctx.state.get_or_init`。
 
 ## 词表与 RPC

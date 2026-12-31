@@ -70,30 +70,6 @@ impl Ctx {
         (!path.as_os_str().is_empty()).then_some(path.as_path())
     }
 
-    /// 为独立构造的上下文指定配置。
-    pub fn with_config(mut self, config: crate::config::Config) -> Self {
-        self.config = Arc::new(config);
-        self
-    }
-
-    /// 为独立工具指定数据目录。
-    pub fn with_storage(mut self, storage: crate::Storage) -> Self {
-        self.storage = storage;
-        self
-    }
-
-    /// 为独立构造的上下文指定会话快照。
-    pub fn with_session(mut self, view: SessionView) -> Self {
-        self.session = view;
-        self
-    }
-
-    /// 同一轮的工具共享注册表。
-    pub fn with_tools(mut self, tools: Arc<Registry>) -> Self {
-        self.tools = Some(tools);
-        self
-    }
-
     /// 嵌套一层（`call-tool` 用）：深度 +1，其它照旧。
     pub fn nested(mut self) -> Self {
         self.call.depth = self.call.depth.saturating_add(1);
@@ -104,18 +80,6 @@ impl Ctx {
     pub fn in_session(mut self, dir: &Path) -> Self {
         self.session.path = dir.to_path_buf();
         self.session.id = crate::config::name_of(dir);
-        self
-    }
-
-    /// 带上工具名（注册名）——`Session` 分发时调，[`crate::tools::ToolBody::fit`] 拿它当落盘前缀。
-    pub fn named(mut self, name: &str) -> Self {
-        self.call.name = name.to_string();
-        self
-    }
-
-    /// 带上**这次调用的 id**（模型给的 `tool_calls[].id`）—— 流式输出的 key 用它。
-    pub fn with_call_id(mut self, id: &str) -> Self {
-        self.call.id = id.to_string();
         self
     }
 
@@ -136,15 +100,6 @@ impl Ctx {
         let path = self.session_dir()?.join(crate::entry::FILE);
         path.exists().then_some(path)
     }
-
-    /// 随会话持久化的扩展状态，与进程内的临时状态槽分开。
-    pub fn extension_state(&self, owner: &str) -> Option<serde_json::Value> {
-        self.state.get(&format!("extension/{owner}"))
-    }
-
-    pub fn set_extension_state(&self, owner: &str, data: serde_json::Value) {
-        self.state.set(&format!("extension/{owner}"), data);
-    }
 }
 
 #[cfg(test)]
@@ -155,16 +110,12 @@ mod tests {
         let empty = Ctx::default();
         assert!(empty.session_dir().is_none());
         assert!(empty.submit(crate::Op::Clear).is_err());
-        let parent = empty
-            .in_session(Path::new("a"))
-            .named("outer")
-            .with_call_id("c1");
-        let child = parent
-            .clone()
-            .nested()
-            .named("inner")
-            .with_call_id("c2")
-            .in_session(Path::new("b"));
+        let mut parent = empty.in_session(Path::new("a"));
+        parent.call.name = "outer".into();
+        parent.call.id = "c1".into();
+        let mut child = parent.clone().nested().in_session(Path::new("b"));
+        child.call.name = "inner".into();
+        child.call.id = "c2".into();
         assert_eq!(child.session_dir(), Some(Path::new("b")));
         assert_eq!(child.session.id, "b");
         assert_eq!(parent.session_dir(), Some(Path::new("a")));

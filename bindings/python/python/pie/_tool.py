@@ -186,7 +186,7 @@ class Tool:
     system_note: _SystemNote | None = None
 
     def definition(self) -> dict[str, Any]:
-        """OpenAI 线上形状的工具定义（与 `Registry.tool_specs()` 里那条同形）。"""
+        """OpenAI 线上形状的工具定义（与 `Registry.specs()` 里那条同形）。"""
         return {
             "type": "function",
             "function": {

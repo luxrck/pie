@@ -128,7 +128,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - **一个工具 = 一个结构体**：字段即参数、doc 首行即 `function.description`、非 `Option<T>` 即必填、
   `#[schemars(skip)]` 即私有参数；schema 由 `#[derive(Deserialize, JsonSchema)]` 派生，**没有自写宏**。
-  加工具 = 写结构体 + `impl Tool` + `Registry::new()` 里加一行 `.with_tool::<T>("名字")`。
+  加工具 = 写结构体 + `impl Tool` + `Registry::new()` 里加一行 `.tool::<T>("名字")`。
 - 实现**直接写在 `impl Tool` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
   只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
   模块级只留 `head_prefix` / `tail_lines` / `format_*` 这类被多个工具共用的小事（头区由 `tools/header.rs` 统一渲染和解析）。
@@ -142,7 +142,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   **匹配处那一行自己的**行尾，没动到的行保持原样（混行尾文件不会被洗成全 LF）。
 - **`Registry` 里的一条 = 一个工具**（`ToolDef`：名字 / 描述 / schema / 调用体），**不再叫 `Plugin`**
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
-  **没有折进 `ToolDef`**：`with_owner` 有「只声明归属、工具根本没注册」的合法用法
+  **没有折进 `ToolDef`**：`owner` 有「只声明归属、工具根本没注册」的合法用法
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
 - **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(Op)` 提交操作，
   不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。

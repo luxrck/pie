@@ -1,6 +1,6 @@
 //! `Registry`：发给模型的工具集 —— 内置工具 + **从 Python 注册的工具**（M3）。
 //!
-//! 注册进来的工具走核心的 `Registry::with_dynamic`：名字/描述/schema 由 Python 侧给
+//! 注册进来的工具走核心的 `Registry::dynamic`：名字/描述/schema 由 Python 侧给
 //!（`@pie.tool` 从函数签名 + 类型注解生成），调用体就是下面这段「往 Python 里再叫一次」。
 //! 两条路（内置 / Python）在核心那边是同一条分发链，模型看不出区别。
 
@@ -196,8 +196,8 @@ impl PyRegistry {
     }
 
     /// 发给模型的 `tools` 数组（OpenAI 线上形状），可直接拿去自查工具 schema。
-    fn tool_specs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        crate::to_py(py, &self.inner.tool_specs())
+    fn specs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::to_py(py, &self.inner.specs())
     }
 
     /// 注册一个 **Python 函数**当工具。
@@ -353,13 +353,13 @@ impl PyRegistry {
             })
         });
 
-        // ④ 注册进核心（`with_dynamic` 要 self，所以先 clone 再换回）
+        // ④ 注册进核心（`dynamic` 要 self，所以先 clone 再换回）
         let reg = self
             .inner
             .clone()
-            .with_dynamic(&name, &description, parameters_json, call);
+            .dynamic(&name, &description, parameters_json, call);
         self.inner = match system_note {
-            Some(note) => reg.with_system_note(&name, note),
+            Some(note) => reg.note(&name, note),
             None => reg,
         };
         Ok(())
@@ -377,7 +377,7 @@ impl PyRegistry {
         self.inner = self
             .inner
             .clone()
-            .with_extension_note(name, python_note(py, system_note)?);
+            .extension_note(name, python_note(py, system_note)?);
         Ok(())
     }
 

@@ -1809,7 +1809,7 @@ mod tests {
         );
         pie.tools("read");
         assert_eq!(pie.registry.names(), ["read"]);
-        let custom = Registry::empty(HashMap::new()).with_tool::<crate::tools::Read>("read");
+        let custom = Registry::empty(HashMap::new()).tool::<crate::tools::Read>("read");
         pie.tools(custom);
         assert_eq!(pie.registry.names(), ["read"]);
         assert_eq!(pie.ephemeral().registry.names(), ["read"]);

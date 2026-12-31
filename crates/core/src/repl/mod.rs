@@ -101,7 +101,11 @@ impl PythonRepl {
 
     /// 直接执行一个单元格，同一实例共享解释器。异常见返回值的 status 和正文。
     pub async fn execute(&self, code: impl Into<String>) -> ToolResult {
-        let ctx = self.standalone.get_or_init(|| Ctx::default().named("repl"));
+        let ctx = self.standalone.get_or_init(|| {
+            let mut ctx = Ctx::default();
+            ctx.call.name = "repl".into();
+            ctx
+        });
         ReplArgs {
             code: code.into(),
             _python: self.interpreter.clone(),
@@ -124,7 +128,7 @@ impl PythonRepl {
         let interpreter = self.interpreter;
         let fallback = self.fallback_interpreter;
         let send_images = self.send_images;
-        let registry = registry.with_dynamic(
+        let registry = registry.dynamic(
             name,
             &self.description,
             parameters,
@@ -478,9 +482,8 @@ while True:
     }
 
     fn ctx_at(tmp: &Path) -> Ctx {
-        let mut ctx = Ctx::default()
-            .in_session(&tmp.join("session"))
-            .named("exec");
+        let mut ctx = Ctx::default().in_session(&tmp.join("session"));
+        ctx.call.name = "exec".into();
         ctx.storage = Storage::at(tmp);
         ctx
     }
@@ -1011,7 +1014,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
     /// 对模型暴露的 schema：只有 `code`（必填）+ `timeout_seconds`，私有参数不进。
     #[test]
     fn schema_exposes_code_and_hides_private_params() {
-        let spec = registry().tool_specs().remove(0);
+        let spec = registry().specs().remove(0);
         assert_eq!(spec["function"]["name"], "exec");
         assert!(
             spec["function"]["description"]

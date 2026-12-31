@@ -285,7 +285,7 @@ fn registry(
         "required": ["code"],
         "additionalProperties": false
     });
-    Registry::empty(Default::default()).with_dynamic(
+    Registry::empty(Default::default()).dynamic(
         "cu",
         "Run one IPython cell using only the listed cu methods. End the cell to receive the next observation automatically, including after errors. Work on one field per cell.",
         schema,

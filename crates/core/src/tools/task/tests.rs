@@ -1865,7 +1865,8 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
         sleep 0.3; echo '{"answer":"慢的","usage":{"total_tokens":1}}'"#,
     );
     let storage = crate::Storage::at_split(dir.join("data"), dir.join("global"));
-    let c = ctx(&dir).with_storage(storage.clone());
+    let mut c = ctx(&dir);
+    c.storage = storage.clone();
 
     let mut a = spawn_task(&exe, "w1");
     a._max_workers = Some(1);

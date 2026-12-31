@@ -429,7 +429,7 @@ impl Pie {
         self.cancel.cancel();
     }
 
-    /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `tool_specs` / `dispatch` 读它）。
+    /// 换掉这个会话的工具集（**只影响之后的分发**：下一回合 `specs` / `dispatch` 读它）。
     ///
     /// ⚠ 插件工具声明的**事件订阅**（`Registry::extensions`）是构造时挂到总线上的，这里不会重挂
     /// —— 中途换工具集只该换“能调哪些工具”，不该换事件订阅。
@@ -449,7 +449,7 @@ impl Pie {
     /// 或者走决策点的回话（`ReplaceCall`）让循环自己调。名字不在注册表里 → `None`。
     pub fn tool(&self, name: &str) -> Option<ToolHandle> {
         let registry = Arc::new(self.registry.clone());
-        registry.handle(name, self.ctx().with_tools(registry.clone()))
+        registry.handle(name, self.ctx())
     }
 
     /// 一轮可从文本、附件、结构化消息或已有提问开始。
@@ -492,7 +492,10 @@ impl Pie {
                 parallel,
                 options,
                 llm: self.llm.clone(),
-                ctx: self.ctx().with_tools(registry.clone()),
+                ctx: Ctx {
+                    tools: Some(registry.clone()),
+                    ..self.ctx()
+                },
                 registry,
                 inbox: self.inbox.clone(),
                 id: self.bus.id("t"),
@@ -777,7 +780,7 @@ impl Pie {
                 .chain([&message])
                 .chain(&current[range.end..])
                 .collect();
-            let tools = self.registry.tool_specs();
+            let tools = self.registry.specs();
             data.context_usage = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => None,
@@ -819,7 +822,6 @@ impl Pie {
         });
         // 取消信号与动作入口共享同一个 `Cancel`（立即档的 `cancel()` 与 TUI 的 Esc 一个语义）
         let cancel = Cancel::new();
-        // 会话状态与动作入口共享同一个 `Arc`（`set_extension_state` 是立即档，要能当场写）
         let bus = EventBus::new();
         let mut llm = llm;
         llm.bind_ui(crate::ui::Ui::new(&bus));
@@ -890,7 +892,10 @@ impl Pie {
                 return;
             }
             let bus = &self.bus;
-            let base = self.ctx().with_tools(Arc::new(self.registry.clone()));
+            let base = Ctx {
+                tools: Some(Arc::new(self.registry.clone())),
+                ..self.ctx()
+            };
             let _ = self.state.get_or_init(|| {
                 let mut instances = Vec::new();
                 let mut subs = Vec::new();
@@ -899,15 +904,16 @@ impl Pie {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("extension");
-                    let loaded =
-                        match crate::wasm::LoadedExtension::load(file, base.clone().named(owner)) {
-                            Ok(loaded) => std::sync::Arc::new(loaded),
-                            Err(e) => {
-                                // 坏了就跳过**这一个**扩展（不拖累会话）
-                                crate::notice::warn(format!("[wasm] 扩展被跳过：{e}"));
-                                continue;
-                            }
-                        };
+                    let mut ctx = base.clone();
+                    ctx.call.name = owner.into();
+                    let loaded = match crate::wasm::LoadedExtension::load(file, ctx) {
+                        Ok(loaded) => std::sync::Arc::new(loaded),
+                        Err(e) => {
+                            // 坏了就跳过**这一个**扩展（不拖累会话）
+                            crate::notice::warn(format!("[wasm] 扩展被跳过：{e}"));
+                            continue;
+                        }
+                    };
                     // **观察 + 改写 + 否决**：名单由 guest 自报（`subscribe()`）—— 只挂它报过的，
 
                     for kind in loaded.subscribe() {

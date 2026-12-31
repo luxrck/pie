@@ -37,7 +37,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// 空注册表，用 `.with_tool::<T>("名字")` 往里加。
+    /// 空注册表，用 `.tool::<T>("名字")` 往里加。
     pub fn empty(defaults: HashMap<String, toml::Table>) -> Self {
         Self {
             tools: Vec::new(),
@@ -52,36 +52,27 @@ impl Registry {
     /// `--tools <spec>` 会重建工具集（`tools_from_spec`）—— 那边必须走这个方法，不能用
     /// `Registry::empty`：归属表（工具 → 写日志时的分组）得跟着走，否则 `--tools` 之后
     /// 同属一个 owner 的工具状态会被拆成几份。
-    pub fn rebuild_with(&self, defaults: HashMap<String, toml::Table>) -> Registry {
+    pub(in crate::tools) fn rebuild(&self, defaults: HashMap<String, toml::Table>) -> Registry {
         let mut reg = Registry::empty(defaults);
         reg.owners = self.owners.clone();
         reg.notes = self.notes.extensions_only();
         reg
     }
 
-    /// **注册一个工具**：`.with_tool::<Read>("read")`。
+    /// **注册一个工具**：`.tool::<Read>("read")`。
     ///
     /// 传的是**类型**而不是值——因为「结构体即参数」，带字段的结构体在 Rust 里根本不是
     /// 一个值表达式（`Read` 这三个字写不出来）。名字得手动给。
-    pub fn with_tool<T: Tool>(mut self, name: &str) -> Self {
-        assert!(
-            !self.tools.iter().any(|p| p.name == name),
-            "工具已存在: {name}"
-        );
+    pub fn tool<T: Tool>(self, name: &str) -> Self {
         let (description, parameters) = schema_of::<T>();
-        self.tools.push(ToolDef {
-            name: name.to_string(),
-            description,
-            parameters,
-            call: std::sync::Arc::new(erased::<T>),
-        });
-        self.with_system_note(name, Arc::new(T::system_note))
+        self.dynamic(name, &description, parameters, Arc::new(erased::<T>))
+            .note(name, Arc::new(T::system_note))
     }
     /// **动态注册**（Python / shell 插件走这条）：名字 / 描述 / schema 都是运行时给的，
     /// 调用体由调用方提供（绑定里就是「往 Python 里叫一次」那段）。
     ///
-    /// 与 `with_tool` 同规矩：重名直接 panic（注册期编程错误，不是运行期数据问题）。
-    pub fn with_dynamic(
+    /// 与 `tool` 同规矩：重名直接 panic（注册期编程错误，不是运行期数据问题）。
+    pub fn dynamic(
         mut self,
         name: &str,
         description: &str,
@@ -104,7 +95,7 @@ impl Registry {
     /// 给一个工具标**归属**（插件/脚本名）：写日志时同属一个 owner 的工具共用一份状态。
     ///
     /// 只影响落盘分组；**运行时**仍按工具名存取（协议不变）。
-    pub fn with_owner(mut self, name: &str, owner: &str) -> Self {
+    pub fn owner(mut self, name: &str, owner: &str) -> Self {
         self.owners.insert(name.to_string(), owner.to_string());
         self
     }
@@ -120,10 +111,10 @@ impl Registry {
     /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
     pub fn new(defaults: HashMap<String, toml::Table>) -> Self {
         Self::empty(defaults)
-            .with_tool::<Read>("read")
-            .with_tool::<Edit>("edit")
-            .with_tool::<Writ>("writ")
-            .with_tool::<Bash>("bash")
+            .tool::<Read>("read")
+            .tool::<Edit>("edit")
+            .tool::<Writ>("writ")
+            .tool::<Bash>("bash")
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -134,7 +125,7 @@ impl Registry {
     ///
     /// 形状知识就放在这儿（工具层自己出 `definition`），
     /// llm 层只管把整个数组塞进请求体的 `tools` 键。
-    pub fn tool_specs(&self) -> Vec<Value> {
+    pub fn specs(&self) -> Vec<Value> {
         self.tools
             .iter()
             .map(|e| {
@@ -155,13 +146,14 @@ impl Registry {
     /// bin / wasm 工具用它：整张表原样进调用载荷的 `config`（私有参数**不需要** `_` 前缀 ——
     /// stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。宿主自己也从这儿读 `timeout_seconds`
     /// （以前叫 `_timeout`），那是它唯一自己消费的键。
-    pub fn tool_config(&self, name: &str) -> toml::Table {
+    pub fn config(&self, name: &str) -> toml::Table {
         self.defaults.get(name).cloned().unwrap_or_default()
     }
 
     /// SDK 句柄与嵌套调用共享同一份注册表。
     pub fn handle(self: &Arc<Self>, name: &str, mut ctx: Ctx) -> Option<ToolHandle> {
         let tool = self.get(name)?;
+        ctx.tools = Some(self.clone());
         ctx.call.origin = "sdk";
         ctx.call.name.clone_from(&tool.name);
         Some(ToolHandle {
@@ -216,7 +208,8 @@ impl Registry {
                 }
                 emit(Topic::ToolStarted, json!({"arguments":public}));
             }
-            catch_tool_panic(name, &tool.call, args, ctx.named(name)).await
+            ctx.call.name = name.to_owned();
+            catch_tool_panic(name, &tool.call, args, ctx).await
         } else {
             err(format!(
                 "未知工具: {name}（可用: {}）",
@@ -278,7 +271,7 @@ fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
 ///   - `_` 开头 = **私有参数**：不进 `parameters`（模型看不见），但永远注入 —— 工具用一个
 ///     `#[schemars(skip)] pub _xxx` 字段接住就完事（`_max_lines` / `_allow_cmds` 都走这条）；
 ///   - 其余键：**只有 schema 里真有这个参数时才注入** —— 配置里写错键名不该悄悄变成模型参数。
-///     动态工具看不到的键仍会随整张表进调用载荷的 `config`（那是另一条路，见 `tool_config`）。
+///     动态工具看不到的键仍会随整张表进调用载荷的 `config`（那是另一条路，见 `config`）。
 fn inject_arg_defaults(name: &str, defaults: &toml::Table, schema: &Value, args: &mut Value) {
     let Some(map) = args.as_object_mut() else {
         return;
@@ -352,11 +345,11 @@ fn one_line(text: &str, max: usize) -> String {
 /// 按名字装一个**内置**工具（`tools_from_spec` 的三条路径共用）。
 pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
     match name {
-        "read" => reg.with_tool::<Read>("read"),
-        "edit" => reg.with_tool::<Edit>("edit"),
-        "writ" => reg.with_tool::<Writ>("writ"),
+        "read" => reg.tool::<Read>("read"),
+        "edit" => reg.tool::<Edit>("edit"),
+        "writ" => reg.tool::<Writ>("writ"),
         "exec" => crate::tools::exec::register(reg, "exec"),
-        _ => reg.with_tool::<Bash>("bash"),
+        _ => reg.tool::<Bash>("bash"),
     }
 }
 
@@ -366,7 +359,7 @@ pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
 /// `spec` 那边已经把已删的名字挑出来单独提醒了）。
 pub(crate) fn with_extra_tool(reg: Registry, name: &str) -> Registry {
     match name {
-        "task" => reg.with_tool::<crate::tools::task::Task>("task"),
+        "task" => reg.tool::<crate::tools::task::Task>("task"),
         _ => reg,
     }
 }
@@ -395,7 +388,7 @@ mod tests {
     /// （`prompts/system.md` 只给工具轮廓，细节以 description 为准 → 这里丢了模型就不知道能读图）。
     #[test]
     fn read_description_mentions_images() {
-        let specs = builtin().tool_specs();
+        let specs = builtin().specs();
         let read = specs
             .iter()
             .find(|s| s["function"]["name"] == "read")
@@ -408,7 +401,7 @@ mod tests {
         assert!(desc.contains("Markdown"), "{desc}");
     }
 
-    // 自测工具（非内置）：验证 `.with_tool` 这条公开路径。
+    // 自测工具（非内置）：验证 `.tool` 这条公开路径。
     /// 自测工具
     #[derive(Deserialize, JsonSchema)]
     struct Demo {
@@ -434,10 +427,10 @@ mod tests {
 
     #[tokio::test]
     async fn with_tool_registers_and_dispatches() {
-        let reg = Registry::empty(HashMap::new()).with_tool::<Demo>("demo");
+        let reg = Registry::empty(HashMap::new()).tool::<Demo>("demo");
         assert_eq!(reg.names(), vec!["demo"]);
 
-        let spec = reg.tool_specs().remove(0);
+        let spec = reg.specs().remove(0);
         assert_eq!(spec["function"]["name"], "demo");
         // 结构体 doc 注释 → function.description
         assert_eq!(spec["function"]["description"], "自测工具");
@@ -479,8 +472,8 @@ mod tests {
     #[should_panic(expected = "工具已存在")]
     fn with_tool_rejects_duplicate_name() {
         let _ = Registry::empty(HashMap::new())
-            .with_tool::<Demo>("demo")
-            .with_tool::<Demo>("demo");
+            .tool::<Demo>("demo")
+            .tool::<Demo>("demo");
     }
 
     /// 注入 = **给参数一个默认值**：`[tools.bash] timeout_seconds = 1` 就是给 bash 的公开参数
@@ -524,7 +517,7 @@ mod tests {
 
         // 模型看到的 schema 里没有 `_shells`
         let spec = reg
-            .tool_specs()
+            .specs()
             .into_iter()
             .find(|s| s["function"]["name"] == "bash")
             .expect("有 bash");
@@ -573,7 +566,7 @@ mod tests {
         let mut args = json!({"path": "x"});
         inject_arg_defaults(
             "bash",
-            &reg.tool_config("bash"),
+            &reg.config("bash"),
             &reg.get("bash").unwrap().parameters,
             &mut args,
         );
@@ -582,7 +575,7 @@ mod tests {
 
     /// 一个 `call` 里直接 panic 的工具（模拟内置 / bin / wasm 工具的实现 bug）。
     fn panicking(name: &str) -> Registry {
-        Registry::empty(HashMap::new()).with_dynamic(
+        Registry::empty(HashMap::new()).dynamic(
             name,
             "自测：一调就 panic",
             json!({"type": "object"}),
@@ -594,7 +587,7 @@ mod tests {
     /// 而测试自己不崩就说明 future 上的 panic 真被兜住了。
     #[tokio::test]
     async fn both_call_paths_catch_panics_before_polling() {
-        let reg = panicking("later").with_dynamic(
+        let reg = panicking("later").dynamic(
             "early",
             "",
             json!({}),
@@ -615,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_tool_sees_its_own_name() {
-        let reg = Registry::empty(HashMap::new()).with_dynamic(
+        let reg = Registry::empty(HashMap::new()).dynamic(
             "inner",
             "",
             json!({}),
@@ -623,7 +616,8 @@ mod tests {
                 Box::pin(async move { Ok(crate::tools::ToolOutput::text(ctx.call.name)) })
             }),
         );
-        let ctx = Ctx::default().named("outer");
+        let mut ctx = Ctx::default();
+        ctx.call.name = "outer".into();
         assert_eq!(
             reg.dispatch("inner", &json!({}), ctx)
                 .await
@@ -646,7 +640,7 @@ mod tests {
     /// 崩溃**不污染注册表**：同一个 `Registry` 上的别的工具照常能调，再调那个坏的也还是 `Err`。
     #[tokio::test]
     async fn registry_survives_a_tool_panic() {
-        let reg = panicking("exploder").with_tool::<Demo>("demo");
+        let reg = panicking("exploder").tool::<Demo>("demo");
 
         assert!(
             reg.dispatch("exploder", &json!({}), Ctx::default())

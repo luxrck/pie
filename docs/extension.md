@@ -30,7 +30,7 @@ session.on("tool_call", lambda event, S: S.cancel())
 | 事件词汇表 | `event.rs`：`TurnEvent` / `SessionEvent` / `Event` 信封（`Turn` / `Session` 两支） |
 | 出口 | `EventBus::send(event)`（**一律同步**：在发事件那条线程上按注册顺序调完才返回）+ `Subscription`（drop 即退订）；`Session::on(..)` |
 | 拿工具句柄 | `Session::tool(name) -> Option<ToolHandle>`（调回原工具的实现快照） |
-| 注册表 | `Registry`：`get` / `handle` / `tool_specs` / `names` / `inject_defaults` / `dispatch` |
+| 注册表 | `Registry`：`get` / `handle` / `specs` / `names` / `inject_defaults` / `dispatch` |
 | 长活宿主 | `pyhost.rs`（一行一 JSON、`id` 配对、**首行清单**、懒重启、按进程组杀）——`repl` 在用 |
 
 **当时缺、现已补齐的四样**（留档，免得又有人去「补」一遍）：

@@ -216,7 +216,7 @@ spawn，所以 clap 侧天然安全。
 整份覆盖的 system 消息保持原样。函数参数 schema 不携带这些说明。
 
 - Rust 工具实现 `Tool::system_note(ctx)`，可读取工具名、工作目录和默认配置。
-  动态注册可用 `Registry::with_system_note`，独立的扩展说明用 `with_extension_note`。
+  动态注册可用 `Registry::note`，独立的扩展说明用 `extension_note`。
 - 原生程序的 `--schema` 可返回字符串字段 `system_note`。
 - WASM 工具 manifest 的顶层和每个 `tools[]` 条目均可声明 `system_note`。
   顶层 `name` 默认取文件名主干。同一扩展只输出一次公共说明。
@@ -488,7 +488,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 ## 14. 与现有代码的接口
 
 **复用（不改）**：`tools/header.rs`（宿主侧的渲染 / `take`）、`tools/core/contract.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
-`session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `tool_specs`）、`config` 的
+`session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `specs`）、`config` 的
 `[tools.defaults.<name>]`。
 
 **新增**：`src/binhelp.rs`（解析 + manifest 合并）、`crates/core/src/tools/bintool.rs`（`impl Tool` 的执行器）。

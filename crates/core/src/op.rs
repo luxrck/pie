@@ -221,7 +221,8 @@ mod tests {
 
     #[test]
     fn ui_operations_are_immediate_and_scoped() {
-        let ctx = Ctx::default().named("example");
+        let mut ctx = Ctx::default();
+        ctx.call.name = "example".into();
         let (tx, rx) = std::sync::mpsc::channel();
         ctx.ui.install(move |msg| match msg {
             Msg::Ask { ask, reply } => {

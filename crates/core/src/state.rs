@@ -66,6 +66,15 @@ impl State {
         drop(extensions);
     }
 
+    /// 扩展数据与同名工具分开持久化。
+    pub fn extension(&self, owner: &str) -> Option<Value> {
+        self.get(&format!("extension/{owner}"))
+    }
+
+    pub fn put_extension(&self, owner: &str, value: Value) {
+        self.set(&format!("extension/{owner}"), value);
+    }
+
     pub fn set(&self, key: &str, value: Value) {
         let mut data = self.data.lock_ok();
         if data.values.get(key) != Some(&value) {
@@ -170,7 +179,8 @@ mod tests {
         let state = State::default();
         state.set("x", json!(0));
         state.set("x", json!(1));
-        state.set("extension/x", json!(2));
+        state.put_extension("x", json!(2));
+        assert_eq!(state.extension("x"), Some(json!(2)));
         state.set("y", json!(3));
         let owners = HashMap::from([("y".into(), "x".into())]);
         let data = state.take_changes(&owners);

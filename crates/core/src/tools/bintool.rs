@@ -153,9 +153,9 @@ impl BinTool {
         }
         // `[tools.<name>]` **原样**进 payload 的 `config`：私有参数不再需要 `_` 前缀
         // （stdin 的 JSON 自带命名空间，不会跟模型给的参数撞）。
-        let config = registry.tool_config(&self.name);
+        let config = registry.config(&self.name);
         // 给模型看的 schema 多一个宿主的 `timeout_seconds`（`args` 里会再摘掉，工具看不到它）。
-        let registry = registry.with_dynamic(
+        let registry = registry.dynamic(
             &self.name,
             &self.description,
             crate::tools::with_timeout_param(&self.parameters),
@@ -733,7 +733,8 @@ cat >/dev/null
 printf '{"body":"第一行\\n第二行\\n","limits":{"lines":0}}'
 "#,
         );
-        let ctx = Ctx::default().in_session(&dir).named("spiller");
+        let mut ctx = Ctx::default().in_session(&dir);
+        ctx.call.name = "spiller".into();
         let registry = BinTool::load(&path)
             .unwrap()
             .install(Registry::empty(Default::default()))
@@ -779,7 +780,7 @@ printf '{"body":"醒了","state":%s}' "$in"
 
         // ① 模型给的 `timeout_seconds` 不进工具（state 里回显的 args 该没有它）
         let registry = tool.install(Registry::empty(Default::default())).unwrap();
-        let spec = registry.tool_specs().remove(0);
+        let spec = registry.specs().remove(0);
         assert!(
             spec["function"]["parameters"]["properties"]
                 .get("timeout_seconds")

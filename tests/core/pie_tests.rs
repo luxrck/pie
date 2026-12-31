@@ -22,7 +22,10 @@ fn test_turn(pie: &Pie, max_steps: Option<usize>, parallel: bool) -> Turn<'stati
         parallel,
         options: Default::default(),
         llm: pie.llm.clone(),
-        ctx: pie.ctx().with_tools(registry.clone()),
+        ctx: Ctx {
+            tools: Some(registry.clone()),
+            ..pie.ctx()
+        },
         registry,
         inbox: pie.inbox.clone(),
         id: pie.bus.id("t"),
@@ -1128,7 +1131,7 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
         _private = 7
     };
     pie.registry = Registry::empty([("inner".into(), defaults)].into())
-        .with_dynamic(
+        .dynamic(
             "outer",
             "",
             json!({}),
@@ -1140,7 +1143,7 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
                 })
             }),
         )
-        .with_dynamic(
+        .dynamic(
             "inner",
             "",
             json!({"properties":{"limit":{}}}),
@@ -2776,9 +2779,7 @@ fn tool_states_are_grouped_by_owner() {
     std::fs::create_dir_all(&dir).unwrap();
     let store = crate::Storage::at(&dir);
     let config = Config::default();
-    let reg = registry()
-        .with_owner("gh_issue", "gh")
-        .with_owner("gh_pr", "gh");
+    let reg = registry().owner("gh_issue", "gh").owner("gh_pr", "gh");
     let mut s = Pie::build(&config, &store, Some(&dir.join("own.jsonl")), llm(), reg);
     s.state.set("gh_issue", json!({"repo": "o/r"}));
     s.state.set("gh_pr", json!({"n": 3}));
@@ -2811,7 +2812,7 @@ fn extension_state_shares_the_owner_entry_and_round_trips() {
     let store = crate::Storage::at(&dir);
     let config = Config::default();
     // `gh` 既是插件的名字（钩子写状态），又是它那个工具的归属
-    let reg = registry().with_owner("gh_issue", "gh");
+    let reg = registry().owner("gh_issue", "gh");
     let mut s = Pie::build(&config, &store, Some(&dir.join("hook.jsonl")), llm(), reg);
     s.state.set("extension/gh", json!({"cursor": "e42"}));
     s.state.set("extension/tagbot", json!({"turns": 2}));
@@ -4760,7 +4761,7 @@ mod audit_replay {
         let mut pie = case.make("main");
         let path = pie.session.path.clone();
         fs::write(case.1.root.join("report.txt"), "from tool").unwrap();
-        pie.registry = Registry::empty(Default::default()).with_dynamic(
+        pie.registry = Registry::empty(Default::default()).dynamic(
             "bash",
             "mock",
             json!({}),
@@ -5394,7 +5395,7 @@ mod audit_replay {
                             .collect::<Vec<_>>()
                     )
                 );
-                assert_eq!(probe["tools"], json!(s.registry.tool_specs()));
+                assert_eq!(probe["tools"], json!(s.registry.specs()));
                 assert!(requests.try_recv().is_err());
                 s.save().unwrap();
                 let back = c.open(&s.session.path);

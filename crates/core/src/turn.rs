@@ -743,7 +743,8 @@ impl Turn<'_> {
                             ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")
                         }
                         Ok(args) => {
-                            let mut ctx = self.ctx.clone().with_call_id(&call.id);
+                            let mut ctx = self.ctx.clone();
+                            ctx.call.id.clone_from(&call.id);
                             ctx.call.origin = origin;
                             let result = self.registry.dispatch(&name, &args, ctx).await;
                             // 未注册的工具没有执行，结果事件只读。
@@ -850,7 +851,7 @@ impl Turn<'_> {
             context.messages()
         };
         let messages = history.iter().chain(&input.messages);
-        let tools = self.registry.tool_specs();
+        let tools = self.registry.specs();
         let call = self
             .llm
             .complete(messages, &tools, self.options, |chunk| match chunk {
