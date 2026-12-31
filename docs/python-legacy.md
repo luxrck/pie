@@ -163,10 +163,10 @@ pie 最初是一套**纯 Python 实现**；2026-09-23 用户把整套代码重�
 
 ## 5. 旧版有、Rust 版仍未做 / 有意不做
 
-- **工具执行进度**（旧版 shell 有 `_on_progress`，TUI 能边跑边显示）：Rust 版先移除了；`Tool::call`
+- **工具执行进度**（旧版 shell 有 `_on_progress`，TUI 能边跑边显示）：Rust 版先移除了；`Operation::call`
   已有 `ToolCtx`，加进度就在那里挂 `mpsc::Sender`。丢的只是**实时性**，输出本身仍完整返回。
 - **工具 panic 文本化**（旧版把工具抛的异常兜成 `[工具异常] 类型: 消息`）：Rust 版只捕
-  `Err(ToolError)`，工具里 panic 会带崩整个回合。
+  `Err(OpError)`，工具里 panic 会带崩整个回合。
 - **`tool_call` 事件的 `turn` / `step`**：旧版事件 dict 里有，2026-09-24 删除（仓库内没有活着的读者，
   绑定侧同步去掉）——这是对外事件形状的破坏性变更。
 - **CLI 形态差异**：TTY 下带任务这边走一次性（旧版进 TUI）、没有 `-p/--print`、`-V` 大小写不同、

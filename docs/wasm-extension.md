@@ -149,12 +149,12 @@ pyplugin 的 `S.state` 里还要按 session key 手工隔离状态，也是同�
 
 ```rust
 pub struct Registry {                        // 进程级、Clone（bindings 也在用）
-    tools: Vec<ToolDef>,                     // 内置 + SDK 注册 + 扩展贡献的
+    tools: Vec<OpDef>,                     // 内置 + SDK 注册 + 扩展贡献的
     providers: Vec<Arc<dyn Provider>>,        // 能产出「每会话一份实例」的东西
     defaults: HashMap<String, toml::Table>,  // 私有参数取值（`[tools.defaults.<name>]`）
 }
 
-pub struct ToolDef {                         // ✅ 已改名（旧名 `Plugin`）
+pub struct OpDef {                         // ✅ 已改名（旧名 `Plugin`）
     pub name: String,
     pub description: String,
     pub parameters: Value,
@@ -174,9 +174,9 @@ struct SessionExtensions { instances: Vec<Arc<dyn Extension>> }  // ← 挂在 S
 | --- | --- |
 | `extensions: Vec<ExtensionHook>` | 等 `Provider` 落地（wasm 那步） |
 | `actions: Arc<Mutex<HashMap<session_id, Actions>>>` | 同上 |
-| `owners` | ❌ **不能折进 `ToolDef`**（见下） |
+| `owners` | ❌ **不能折进 `OpDef`**（见下） |
 
-⚠ **修正（2026-12 读代码后）**：`owners` 不能变成 `ToolDef.owner` 一个字段。`owner` 有
+⚠ **修正（2026-12 读代码后）**：`owners` 不能变成 `OpDef.owner` 一个字段。`owner` 有
 「**只声明归属、工具根本没注册**」的合法用法 —— 纯钩子插件（`set_hook_state`）靠它把自己的状态
 与同名工具的分到同一条落盘 entry（见 `session.rs` 的 `tool_states_are_grouped_by_owner` /
 `hook_state_shares_the_owner_entry_and_round_trips`）。只有当「归属」变成**加载单元的属性**
@@ -184,7 +184,7 @@ struct SessionExtensions { instances: Vec<Arc<dyn Extension>> }  // ← 挂在 S
 
 #### 4.2.1 现在可以安全做的那一半（✅ 已做）
 
-`Plugin` → `ToolDef`、`Registry.plugins` → `Registry.tools`。这是纯改名（无行为变化），
+`Plugin` → `OpDef`、`Registry.plugins` → `Registry.tools`。这是纯改名（无行为变化），
 且把「注册表里的一条是一个**工具**」这个事实写进类型名 —— `Plugin` 这个名字从 pyplugin 时代
 留下来的，它让读者以为一条记录对应一个插件（实际一个插件可注册多个工具）。
 
@@ -216,7 +216,7 @@ world tool { export manifest: func() -> string; export run: func(input: string) 
 
 为什么先把边界做成 JSON（而不是直接上 `resource` / record）：
 
-- **工具这一档本来就是 JSON**：模型给的是 `arguments` JSON，交回的是 `ToolOutput` —— 在这里类型化
+- **工具这一档本来就是 JSON**：模型给的是 `arguments` JSON，交回的是 `Output` —— 在这里类型化
   不会减少任何不确定性，只会多一层 WIT 映射；
 - **不需要 `bindgen!`**，也就不需要 `wasm-tools` 与代码生成；
 - 真需要类型化的是**扩展**那一档（下表：`session` / `ui` / 事件回调），它们走 host imports +
@@ -633,7 +633,7 @@ repl 那一半得留下（搬进 `repl.rs` 或改名 `repl_host.rs`）。也就�
 这样宿主传输 + Python 驱动那整套就不会默认进构建（现在它们都在 `src/repl/` 下、同一个 feature 门控）。
 
 **repl 验的是插件的 `Ctx` 能力面**：它需要的 `state` 槽 / `cancel` / `session_dir` / 会话文件路径（`Ctx::transcript()`）/
-附件 / `ToolBody::fit` —— `Ctx` 里**全都有，一个都不用新加**。这正面验证了 §3 的形状。
+附件 / `Output::fit` —— `Ctx` 里**全都有，一个都不用新加**。这正面验证了 §3 的形状。
 
 ### 8.2 其余
 

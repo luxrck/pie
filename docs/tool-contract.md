@@ -215,7 +215,7 @@ spawn，所以 clap 侧天然安全。
 `<capabilities>` 节，按纯文本转义 XML。工具被裁剪时，其说明也随之移除。
 整份覆盖的 system 消息保持原样。函数参数 schema 不携带这些说明。
 
-- Rust 工具实现 `Tool::system_note(ctx)`，可读取工具名、工作目录和默认配置。
+- Rust 工具实现 `Operation::system_note(ctx)`，可读取工具名、工作目录和默认配置。
   动态注册可用 `Registry::note`，独立的扩展说明用 `extension_note`。
 - 原生程序的 `--schema` 可返回字符串字段 `system_note`。
 - WASM 工具 manifest 的顶层和每个 `tools[]` 条目均可声明 `system_note`。
@@ -369,7 +369,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 | `body.spill` | 宿主 | 工具**自己**落的全文：正文只给预览；宿主认它（渲染 `saved`、保住不被 gc 回收），**不再截断、也不再落第二份** |
 | `limits` | 宿主 | 落盘预算（形状同内置 `bash` 的 `_max_lines` / `_max_bytes`）。`{"lines": 0}` = **全文落盘、正文空**（“模型自己去 `read`”）。缺省 `2000 行 / 128 KB`；`body.spill` 在时忽略 |
 | `state` | 宿主 | **整份覆盖** `meta["state"][<tool>]`，下次调用经 stdin 的 `state` 递回（跟着会话走，`-r` 还在）；模型看不到 |
-| `attachments` | 宿主 | 路径 / 路径数组 / `{"path":…,"purpose":…}` → `ToolOutput::take_attachments` 校验图片和文档，`Pie::settle_output` 保存副本。声明本身不进模型请求 |
+| `attachments` | 宿主 | 路径 / 路径数组 / `{"path":…,"purpose":…}` → `Output::take_attachments` 校验图片和文档，`Pie::settle_output` 保存副本。声明本身不进模型请求 |
 | `meta` | 模型 | 工具自定义的头区键，**宿主负责渲染**（`header!` 块）。撞上宿主保留键（`state` / `attachments` / `saved` / `bytes` / `status` / `timeout_secs`）→ **只丢那一键 + 告警** |
 
 ### 8.3 为什么不是 `header!` 帧（v1 → v2 的拍板）
@@ -393,15 +393,15 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 - **附件只走路径**，绝不让字节上 stdout。
 - **失败且正文为空** → 宿主补 `status: failed`（现有 `SILENT_FAIL` 行为）。
 
-### 8.5 与 `ToolOutput` 的映射
+### 8.5 与 `Output` 的映射
 
-| 出参 | `ToolOutput` |
+| 出参 | `Output` |
 | --- | --- |
 | `meta` 里的自由键 | `headers`（顺序保留 → 渲染成 `header!` 块给模型） |
-| `body` | `body.content`（经 `ToolBody::fit`，除非给了 `body.spill`） |
+| `body` | `body.content`（经 `Output::fit`，除非给了 `body.spill`） |
 | `body.spill` | `body.spill`（→ `saved` / `bytes` 键 + `Message.spill`） |
 | `state` | 进 `headers`，随后被 `aturn` 的 `header::take` 收进会话状态 |
-| `attachments` | 进 `headers`，随后由 `ToolOutput::take_attachments` 提取，生成投递附件或仅供展示的预览 |
+| `attachments` | 进 `headers`，随后由 `Output::take_attachments` 提取，生成投递附件或仅供展示的预览 |
 | exit code | `status` |
 
 ---
@@ -477,7 +477,7 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 | 步 | 内容 | 验收 |
 | --- | --- | --- |
-| 1 | ✅ **L1 执行器**（`crates/core/src/tools/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`ToolBody::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
+| 1 | ✅ **L1 执行器**（`crates/core/src/tools/bintool.rs`）：`--schema` 探测（5s 上限、`NO_COLOR`、管道读空防互等）+ stdin 载荷（`args`/`config`/`state`/`tool`）+ 超时/取消/杀进程组（复用 `tools::collect`）+ 出参 JSON 解析（`tools::Reply`）+ 正文落盘（`Output::fit`） | ✅ 单测 9 条（stdin 往返 / exit code 与 `meta` / `config` 到达 / 非 L1 拒绝 / 正文含 `header!` / `limits: 0` 全落盘 / `spill` 优先 / 非法 JSON=failed） |
 | 2 | ✅ **`state` 收口**：`state` 头区是宿主消费键 → `Session` 在 `settle_output` 里收进会话槽（顺带修掉「wasm 的 state 从没真正往返」） | 单测经 `bintool` 往返 |
 | 3 | ✅ **加载入口**：`crates/core/src/extensions.rs` 一个目录按 facet 分派（见 `docs/wasm-extension.md §10`） | ✅ 单测（可执行文件装成 bin 工具） |
 | 4 | ⬜ **L3**（`src/binhelp.rs`）：clap 方言解析（5 种排版）+ `[int]`/`[T[]]` 标记 + 告警 + 覆盖报告 | 6 份 fixture：`pie --help` / `pie files --help` / 列表枚举 / 裸 flag+`default:true` 告警 / 非 clap 排版跳过 / 混合 |
@@ -487,11 +487,11 @@ cwd               跟着 pie 走（`/cd` 之后是新目录）
 
 ## 14. 与现有代码的接口
 
-**复用（不改）**：`tools/header.rs`（宿主侧的渲染 / `take`）、`tools/core/contract.rs` 的 `Reply` / `ToolBody::fit` / `ToolOutput::to_text`、
+**复用（不改）**：`tools/header.rs`（宿主侧的渲染 / `take`）、`tools/core/contract.rs` 的 `Reply` / `Output::fit` / `Output::to_text`、
 `session.rs` 的 `settle_output`、`cancel::kill_group`、`Registry`（注册与 `specs`）、`config` 的
 `[tools.defaults.<name>]`。
 
-**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`crates/core/src/tools/bintool.rs`（`impl Tool` 的执行器）。
+**新增**：`src/binhelp.rs`（解析 + manifest 合并）、`crates/core/src/tools/bintool.rs`（`impl Operation` 的执行器）。
 
 **删除（最后一步）**：`src/pyplugin.rs`、`src/pyhost.rs`、`src/shplugin.rs`、`[python]` 配置项、
 `_tool.py` 的宿主注入路径（绑定里那份保留给 SDK 用）。

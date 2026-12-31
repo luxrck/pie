@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::sync::LockExt;
 
-pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
+pub(crate) fn list(tasks: &Tasks, children: &Path) -> Output {
     // 池子那一行放最前面：看列表时首先要知道的正是“还有没有位置”（不然只看到一串 id）。
     // **一次 `collect` 喂两个消费者**：扫两遍会白探一遍锁，两遍之间状态变了还会自相矛盾。
     let rows = collect(tasks, children, false);
@@ -22,7 +22,7 @@ pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
         .into_iter()
         .map(|(text, _)| text)
         .collect();
-    ToolOutput::text(format!(
+    Output::text(format!(
         "{}\n\n{}",
         pool_of(&rows, tasks.max(None)),
         body.join("\n")
@@ -30,10 +30,10 @@ pub(crate) fn list(tasks: &Tasks, children: &Path) -> ToolOutput {
 }
 
 /// `info`：看一个 task 现在在干什么 —— **读它的会话轨迹尾巴**，不需要子 agent 配合。
-pub(crate) fn info(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
+pub(crate) fn info(id: &str, tasks: &Tasks, children: &Path) -> OpResult {
     match detail(tasks, children, id, true) {
-        Some(text) => Ok(ToolOutput::text(text)),
-        None => Ok(ToolOutput::failure(format!("没有这个 task: {id}"))),
+        Some(text) => Ok(Output::text(text)),
+        None => Ok(Output::failure(format!("没有这个 task: {id}"))),
     }
 }
 
@@ -43,19 +43,19 @@ pub(crate) fn info(id: &str, tasks: &Tasks, children: &Path) -> ToolResult {
 /// 会话），一条失败不该让其它几条的结果消失 —— 调用方要能一眼看出“谁成了、谁没成”。
 /// 整体状态只在**全成功**时是 `Success`，任一失败就是 `Failed`（不是 `Cancelled`：
 /// 那表示“这次调用被取消了”，与“某条目标没做到”是两件事）。
-fn each_of(ids: &[String], mut one: impl FnMut(&str) -> ToolResult) -> ToolResult {
+fn each_of(ids: &[String], mut one: impl FnMut(&str) -> OpResult) -> OpResult {
     let mut lines: Vec<String> = Vec::with_capacity(ids.len());
     let mut failed = false;
     for id in ids {
         let out = one(id)?;
         failed |= out.status == Status::Failed;
-        lines.push(out.body.content.trim_end().to_string());
+        lines.push(out.body().trim_end().to_string());
     }
     let body = lines.join("\n");
     Ok(if failed {
-        ToolOutput::failure(body)
+        Output::failure(body)
     } else {
-        ToolOutput::text(body)
+        Output::text(body)
     })
 }
 
@@ -68,7 +68,7 @@ fn each_of(ids: &[String], mut one: impl FnMut(&str) -> ToolResult) -> ToolResul
 ///
 /// 之前这两半分属 `task send` 与 `mail` 两个工具，各自实现了寻址（`mail` 还不认识 `lead` 与兄弟）；
 /// 现在只有一份：[`crate::inbox::send`]。
-fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let text = text.to_string();
     match send_to(
         id,
@@ -85,8 +85,8 @@ fn send_one(id: &str, text: &str, ctx: &Ctx, tasks: &Arc<Tasks>, children: &Path
         false,
         None,
     ) {
-        Ok(sent) => Ok(ToolOutput::text(sent.message)),
-        Err(e) => Ok(ToolOutput::failure(e)),
+        Ok(sent) => Ok(Output::text(sent.message)),
+        Err(e) => Ok(Output::failure(e)),
     }
 }
 
@@ -100,7 +100,7 @@ pub(crate) fn send_many(
     ctx: &Ctx,
     tasks: &Arc<Tasks>,
     children: &Path,
-) -> ToolResult {
+) -> OpResult {
     each_of(ids, |id| send_one(id, text, ctx, tasks, children))
 }
 
@@ -256,7 +256,7 @@ pub(crate) async fn wait(
     secs: u64,
     tasks: &Arc<Tasks>,
     children: &Path,
-) -> ToolResult {
+) -> OpResult {
     match ids {
         // 不给目标 = **等任意一条**先到下一步（配合 `spawn` 的排队就是一个 worker pool）
         [] => wait_any(secs, tasks, children).await,
@@ -271,7 +271,7 @@ pub(crate) async fn wait(
 /// 默认**不限时**：`once` 的 task 本来就该是长活，拦一个莫名其妙的 10 分钟只会逼人重跑。
 /// 常驻的 `wait` 等的是“下一轮回答”（等一次变化，不是等进程死），所以给个有界的默认值
 /// ——否则一个 idle 的常驻 agent 能把调用方挂到死。
-async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     // 句柄在手上：`once` 等 state 变 finished；`resident` 等轨迹里冒出一条**新的** assistant。
     let live = {
         let map = tasks.map.lock_ok();
@@ -302,11 +302,11 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
 
     // 恢复路径（父重启过）：句柄没了 → 看**租约**；租约没了就从轨迹取结果。
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
-        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+        return Ok(Output::failure(format!("没有这个 task: {id}")));
     };
     if f.mode == "resident" {
         if !f.alive() {
-            return Ok(ToolOutput::failure(format!(
+            return Ok(Output::failure(format!(
                 "{id} 是常驻 agent，但它的进程已经不在了（.running 没人持锁）"
             )));
         }
@@ -320,11 +320,11 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
         }
         if !f.alive() {
             return Ok(match result_of(&f.session_dir) {
-                Some((answer, usage)) => ToolOutput::text(format!(
+                Some((answer, usage)) => Output::text(format!(
                     "{id} done（从磁盘恢复）\n\n{answer}\n\nusage: {}",
                     usage_line(&usage)
                 )),
-                None => ToolOutput::failure(format!(
+                None => Output::failure(format!(
                     "{id} 已经结束（.running 没人持锁），但轨迹里没有 assistant 回复"
                 )),
             });
@@ -338,7 +338,7 @@ async fn wait_one(id: &str, secs: u64, tasks: &Arc<Tasks>, children: &Path) -> T
 
 /// 多个目标、**任意一条**先到位：只在点名的这几个里挑，而且**已经到位的直接返回**
 /// （点名了说明就关心它，不必再等一轮变化 —— 这是与 [`wait_any`] 的区别）。
-async fn wait_any_of(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+async fn wait_any_of(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let mut cache = MarkCache::new();
     let deadline = deadline_of(secs, 0);
     loop {
@@ -357,7 +357,7 @@ async fn wait_any_of(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &P
         }
         // 一个都不存在：拼错的 id 不应该被当成“还在跑”挂在这里
         if known == 0 {
-            return Ok(ToolOutput::failure(format!(
+            return Ok(Output::failure(format!(
                 "没有这些 task: {}（`task list` 看现有的）",
                 ids.join(", ")
             )));
@@ -373,7 +373,7 @@ async fn wait_any_of(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &P
 ///
 /// 超时**不失败**：返回「已完成 + 还没到」两段，调用方还能接着 `wait` 剩下那几条 ——
 /// 一条卡死的 subagent 不该把整批的结果吞掉。
-async fn wait_all(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+async fn wait_all(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let mut cache = MarkCache::new();
     let deadline = deadline_of(secs, 0);
     let mut finished: Vec<(String, String)> = Vec::new();
@@ -397,7 +397,7 @@ async fn wait_all(ids: &[String], secs: u64, tasks: &Arc<Tasks>, children: &Path
             for (_, body) in &finished {
                 out.push_str(&format!("\n{body}\n"));
             }
-            return Ok(ToolOutput::text(format!(
+            return Ok(Output::text(format!(
                 "{out}\n{}",
                 pool_line(tasks, children)
             )));
@@ -416,7 +416,7 @@ fn all_report(
     secs: u64,
     tasks: &Tasks,
     children: &Path,
-) -> ToolOutput {
+) -> Output {
     let pending: Vec<&str> = ids
         .iter()
         .filter(|id| !finished.iter().any(|(done, _)| done == *id))
@@ -434,11 +434,11 @@ fn all_report(
         pending.join(", ")
     ));
     out.push_str(&pool_line(tasks, children));
-    ToolOutput::text(out).with_status(Status::Success)
+    Output::text(out).with_status(Status::Success)
 }
 
 /// [`wait_any_of`] 超时：逐条带上“最近在干什么”，省一次 `status` 往返。
-fn still_running_many(ids: &[String], secs: u64, children: &Path) -> ToolOutput {
+fn still_running_many(ids: &[String], secs: u64, children: &Path) -> Output {
     let found = scan(children);
     let lines: Vec<String> = ids
         .iter()
@@ -455,7 +455,7 @@ fn still_running_many(ids: &[String], secs: u64, children: &Path) -> ToolOutput 
             }
         })
         .collect();
-    ToolOutput::text(format!(
+    Output::text(format!(
         "等满 {secs}s，这几条都还没到下一步：\n{}\n\n继续 `wait` 就接着等，或 `task info id=<其中一个>` 看卡在哪",
         lines.join("\n")
     ))
@@ -512,14 +512,14 @@ pub fn signal(id: &str, tasks: &Arc<Tasks>, children: &Path, sig: i32) -> Result
 ///
 /// 为什么不继续等：`cancel` 之后它不会自己退出（等人 `/send` 或 `/exit`），
 /// 而 `wait` 对 `once` 的语义是“等它退出” —— 继续等就是永久阻塞。
-pub(crate) fn cancelled_idle(id: &str) -> ToolOutput {
-    ToolOutput::text(format!(
+pub(crate) fn cancelled_idle(id: &str) -> Output {
+    Output::text(format!(
         "{id} 被 cancel 了，正在等消息（这一轮已作废）：`send` 继续，或 `cancel`/`kill` 收场"
     ))
     .with_status(Status::Success)
 }
 
-pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutput {
+pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> Output {
     // 带上“最近在干什么”：不然调用方还得再发一次 `status` 才能判断“继续等还是 cancel”。
     let progress = dir.map(progress_of).unwrap_or_default();
     let tail = if progress.is_empty() {
@@ -527,7 +527,7 @@ pub(crate) fn still_running(id: &str, secs: u64, dir: Option<&Path>) -> ToolOutp
     } else {
         format!("\n{progress}")
     };
-    ToolOutput::text(format!(
+    Output::text(format!(
         "{id} 还在跑（等满 {secs}s）：稍后再 wait，或 task info id={id}{tail}"
     ))
     .with_status(Status::Success)
@@ -552,14 +552,14 @@ async fn wait_next_reply(
     deadline: Option<Instant>,
     secs: u64,
     state: Option<&std::sync::Mutex<State>>,
-) -> ToolOutput {
+) -> Output {
     let baseline = last_assistant(dir).map(|(eid, _, _)| eid);
     let secs = secs.max(1);
     loop {
         if let Some((eid, answer, usage)) = last_assistant(dir)
             && Some(&eid) != baseline.as_ref()
         {
-            return ToolOutput::text(format!(
+            return Output::text(format!(
                 "{id} 答了一轮\n\n{answer}\n\nusage: {}",
                 usage_line(&usage)
             ));
@@ -571,13 +571,13 @@ async fn wait_next_reply(
                 return render(id, &current);
             }
         } else if !alive(dir) {
-            return ToolOutput::failure(format!(
+            return Output::failure(format!(
                 "{id} 是常驻 agent，但它的进程已经不在了（看 `task info id={id}` 拿最后的轨迹）"
             ));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             let progress = progress_of(dir);
-            return ToolOutput::text(format!(
+            return Output::text(format!(
                 "{id} 现在 idle（等满 {secs}s 没有新回答）：递句话用 `task send`，看轨迹用 `task info`\n{progress}"
             ));
         }
@@ -592,11 +592,11 @@ async fn wait_next_reply(
 ///
 /// 语义与 `wait <id>` 一致：`once` 等它退出、`resident` 等它答一轮；默认**不限时**
 /// （给了 `timeout_seconds` 就按时返回“谁还在跑”）。
-async fn wait_any(secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+async fn wait_any(secs: u64, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let mut cache = MarkCache::new();
     let mut base = marks(tasks, children, &mut cache);
     if base.is_empty() {
-        return Ok(ToolOutput::failure(
+        return Ok(Output::failure(
             "现在手上没有 task（`task spawn` 起一个，或 `/task <prompt>`）",
         ));
     }
@@ -625,13 +625,13 @@ async fn wait_any(secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult 
         }
         // 基线里有、现在没了（句柄被清 / 目录被删）：也算“到下一步”，否则会傻等到超时
         if let Some(gone) = base.keys().find(|k| !now.contains_key(*k)).cloned() {
-            return Ok(ToolOutput::text(format!(
+            return Ok(Output::text(format!(
                 "{gone} 不见了（句柄与目录都没了）\n\n{}",
                 pool_line(tasks, children)
             )));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Ok(ToolOutput::text(format!(
+            return Ok(Output::text(format!(
                 "等满 {secs}s 还没有一条到下一步：\n{}",
                 snapshot(tasks, children)
             )));
@@ -640,16 +640,16 @@ async fn wait_any(secs: u64, tasks: &Arc<Tasks>, children: &Path) -> ToolResult 
     }
 }
 
-fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> ToolOutput {
+fn any_done(id: &str, tasks: &Tasks, children: &Path, note: Option<&str>) -> Output {
     let body = detail(tasks, children, id, true).unwrap_or_else(|| format!("{id} 结束了"));
     let note = note.map(|n| format!("\n（{n}）")).unwrap_or_default();
-    ToolOutput::text(format!("{body}{note}\n\n{}", pool_line(tasks, children)))
+    Output::text(format!("{body}{note}\n\n{}", pool_line(tasks, children)))
 }
 
 /// `cancel`：**温和**地打断**一个** agent 的当前回合（SIGINT，进程不退）；排队中的 = 出队。
 ///
 /// 多目标见 [`cancel_many`]。
-fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let schedule = tasks.schedule.lock_ok();
     let live = {
         let map = tasks.map.lock_ok();
@@ -658,7 +658,7 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     };
     if let Some((pid, state, ended)) = live {
         if state.lock_ok().finished() {
-            return Ok(ToolOutput::text(format!("{id} 已经结束")));
+            return Ok(Output::text(format!("{id} 已经结束")));
         }
         // **还在排队：pid 是 0**。`killpg(0, …)` 杀的是“我所在的进程组” —— 会把自己带走。
         if pid == 0 {
@@ -667,37 +667,37 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             drop(schedule);
             tasks.report(id, "cancelled");
             pump(tasks);
-            return Ok(ToolOutput::text(format!(
+            return Ok(Output::text(format!(
                 "{id} 已出队（它还没起，没花过 token）"
             )));
         }
         // **温和**：SIGINT 让子进程取消当前回合（它装了处理器，不会退出）。
         // 槽位**不释放** —— 进程还在跑（在等消息），要看它收场得 `exit`。
         if let Err(e) = crate::cancel::signal_group(pid, crate::cancel::SIGINT) {
-            return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+            return Ok(Output::failure(format!("无法通知 {id}：{e}")));
         }
-        return Ok(ToolOutput::text(format!(
+        return Ok(Output::text(format!(
             "{id} 已打断当前回合（pid {pid}）：它还在，可继续 send；要结束用 exit"
         )));
     }
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
-        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+        return Ok(Output::failure(format!("没有这个 task: {id}")));
     };
     // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比"没杀成"糟得多。
     if f.inline {
-        return Ok(ToolOutput::failure(format!(
+        return Ok(Output::failure(format!(
             "{id} 是进程内子 agent，不能向宿主发送信号"
         )));
     }
     if !f.alive() {
-        return Ok(ToolOutput::text(format!(
+        return Ok(Output::text(format!(
             "{id} 已经结束了（.running 没人持锁）：没有可杀的进程"
         )));
     }
     if let Err(e) = crate::cancel::signal_group(f.pid, crate::cancel::SIGINT) {
-        return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+        return Ok(Output::failure(format!("无法通知 {id}：{e}")));
     }
-    Ok(ToolOutput::text(format!(
+    Ok(Output::text(format!(
         "{id} 已打断当前回合（pid {}，从磁盘恢复）：要结束用 exit",
         f.pid
     )))
@@ -706,14 +706,14 @@ fn cancel_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
 /// `cancel` 的**多目标**入口（工具层）：逐个打断，每条一行回执。
 ///
 /// 一条不存在不该让其它几条停手（点名了就都试一遍），所以照做，只是整体算 `Failed`。
-pub fn cancel_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+pub fn cancel_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     each_of(ids, |id| cancel_one(id, tasks, children))
 }
 
 /// **结束**一个 agent（SIGKILL）：进程不在了，槽位释放、`time` 定住。
 ///
 /// 与 [`cancel_one`] 的区别就是“要不要它活着”：cancel 只作废这一轮，exit 直接收摊。
-fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     let schedule = tasks.schedule.lock_ok();
     let live = {
         let map = tasks.map.lock_ok();
@@ -722,7 +722,7 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
     };
     if let Some((pid, state, ended)) = live {
         if state.lock_ok().finished() {
-            return Ok(ToolOutput::text(format!("{id} 已经结束")));
+            return Ok(Output::text(format!("{id} 已经结束")));
         }
         if pid == 0 {
             *state.lock_ok() = State::Cancelled;
@@ -731,60 +731,54 @@ fn exit_one(id: &str, tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
             drop(schedule);
             tasks.report(id, "cancelled");
             pump(tasks);
-            return Ok(ToolOutput::text(format!("{id} 已出队（它还没起）")));
+            return Ok(Output::text(format!("{id} 已出队（它还没起）")));
         }
         if let Err(e) = crate::cancel::signal_group(pid, crate::cancel::SIGKILL) {
-            return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+            return Ok(Output::failure(format!("无法通知 {id}：{e}")));
         }
         *state.lock_ok() = State::Cancelled;
         *ended.lock_ok() = Some(Instant::now());
         drop(schedule);
         tasks.report(id, "cancelled");
         pump(tasks);
-        return Ok(ToolOutput::text(format!(
-            "{id} 已结束（SIGKILL，pid {pid}）"
-        )));
+        return Ok(Output::text(format!("{id} 已结束（SIGKILL，pid {pid}）")));
     }
     let Some(f) = scan(children).into_iter().find(|f| f.name == id) else {
-        return Ok(ToolOutput::failure(format!("没有这个 task: {id}")));
+        return Ok(Output::failure(format!("没有这个 task: {id}")));
     };
     // **先判活再杀**：pid 会被系统复用，杀掉一个无辜进程比“没杀成”糟得多。
     if f.inline {
-        return Ok(ToolOutput::failure(format!(
+        return Ok(Output::failure(format!(
             "{id} 是进程内子 agent，不能向宿主发送信号"
         )));
     }
     if !f.alive() {
-        return Ok(ToolOutput::text(format!(
-            "{id} 已经结束了（没有可杀的进程）"
-        )));
+        return Ok(Output::text(format!("{id} 已经结束了（没有可杀的进程）")));
     }
     if let Err(e) = crate::cancel::signal_group(f.pid, crate::cancel::SIGKILL) {
-        return Ok(ToolOutput::failure(format!("无法通知 {id}：{e}")));
+        return Ok(Output::failure(format!("无法通知 {id}：{e}")));
     }
-    Ok(ToolOutput::text(format!(
+    Ok(Output::text(format!(
         "{id} 已结束（SIGKILL，pid {}，从磁盘恢复）",
         f.pid
     )))
 }
 
 /// `exit` 的**多目标**入口（工具层）：逐个收摊，每条一行回执（同 [`cancel_many`] 的口径）。
-pub fn exit_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> ToolResult {
+pub fn exit_many(ids: &[String], tasks: &Arc<Tasks>, children: &Path) -> OpResult {
     each_of(ids, |id| exit_one(id, tasks, children))
 }
 
-pub(crate) fn render(id: &str, state: &State) -> ToolOutput {
+pub(crate) fn render(id: &str, state: &State) -> Output {
     match state {
-        State::Done { answer, usage } => ToolOutput::text(format!(
+        State::Done { answer, usage } => Output::text(format!(
             "{id} done\n\n{answer}\n\nusage: {}",
             usage_line(usage)
         )),
-        State::Failed { reason } => ToolOutput::failure(format!("{id} failed: {reason}")),
-        State::Cancelled => {
-            ToolOutput::text(format!("{id} cancelled")).with_status(Status::Cancelled)
-        }
-        State::Queued => ToolOutput::text(format!("{id} queued（还没起）")),
-        State::Running => ToolOutput::text(format!("{id} running")),
+        State::Failed { reason } => Output::failure(format!("{id} failed: {reason}")),
+        State::Cancelled => Output::text(format!("{id} cancelled")).with_status(Status::Cancelled),
+        State::Queued => Output::text(format!("{id} queued（还没起）")),
+        State::Running => Output::text(format!("{id} running")),
     }
 }
 

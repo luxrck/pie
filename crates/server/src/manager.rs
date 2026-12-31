@@ -161,7 +161,7 @@ impl Live {
             task::exit_many(&ids, &self.tasks, &self.children)
         };
         result
-            .map(|r| json!({"text":r.body.content,"status":r.status.label()}))
+            .map(|r| json!({"text":r.body(),"status":r.status.label()}))
             .map_err(|e| e.to_string())
     }
 
@@ -343,7 +343,7 @@ impl Live {
             if result.status.label() != "success" {
                 status = "failed";
             }
-            lines.push(result.body.content);
+            lines.push(result.body().into_owned());
         }
         Ok(json!({"text":lines.join("\n"),"status":status}))
     }

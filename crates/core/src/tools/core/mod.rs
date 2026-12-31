@@ -6,7 +6,7 @@
 //!
 //! | 文件 | 是什么 |
 //! | --- | --- |
-//! | [`contract`] | 一次调用的契约：`Ctx` / `ToolBody` / `ToolOutput` / `Tool` / `ToolDef` … |
+//! | [`contract`] | 一次调用的契约：`Ctx` / `Output` / `Operation` / `OpDef` … |
 //! | [`registry`] | [`Registry`]：名字 → 工具表、私有参数注入、分发 |
 //! | [`crate::tools::spec`] | `--tools` 的 spec 字符串解析（`tools_from_spec`） |
 //!

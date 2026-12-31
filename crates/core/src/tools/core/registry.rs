@@ -1,4 +1,4 @@
-//! **注册表**：名字 → [`ToolDef`] 的表 + `[tools.<name>]` 的私有参数默认值 + 归属 + 分发。
+//! **注册表**：名字 → [`OpDef`] 的表 + `[tools.<name>]` 的私有参数默认值 + 归属 + 分发。
 //!
 //! 从 `core/mod.rs` 拆出来（那里只留门面）：契约类型在 [`super::contract`]，`--tools` 的
 //! spec 解析在 `crate::tools::spec`。这里还住着两个「按名字装工具」的小函数
@@ -11,7 +11,9 @@ use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 
 use super::bash::Bash;
-use super::contract::{CallFn, Ctx, Tool, ToolDef, ToolHandle, ToolResult, erased, err, schema_of};
+use super::contract::{
+    CallFn, Ctx, OpDef, OpResult, Operation, ToolHandle, erased, err, schema_of,
+};
 use super::edit::Edit;
 use super::read::Read;
 use super::writ::Writ;
@@ -25,13 +27,13 @@ pub struct Registry {
     ///
     /// 名字叫 `tools` 而不是 `plugins`：这里的每一条都是**一个工具**，不再意味着一个插件。
     /// 「归属」（哪个插件/脚本注册的）仍住 `owners`，那层留着 —— 它还有「只声明归属、工具没注册」
-    /// 的用法（`hooks` 无工具插件、`Session` 的落盘分组），折进 `ToolDef` 要等扩展实例模型。
-    pub(crate) tools: Vec<ToolDef>,
+    /// 的用法（`hooks` 无工具插件、`Session` 的落盘分组），折进 `OpDef` 要等扩展实例模型。
+    pub(crate) tools: Vec<OpDef>,
     pub(crate) defaults: HashMap<String, toml::Table>,
     /// 工具 → **归属**（哪个插件/脚本注册的）。写日志时按它分组：一个脚本注册多个工具 → 一份状态。
     /// 没有归属的内置工具不在表里（写日志时回落成工具自己的名字）。
     ///
-    /// ⚠ 它**不是** `ToolDef` 的字段：合理用法包括「只声明归属、工具根本没注册」（纯钩子插件的
+    /// ⚠ 它**不是** `OpDef` 的字段：合理用法包括「只声明归属、工具根本没注册」（纯钩子插件的
     /// `hooks` 状态、`Session` 的落盘分组）。wasm 扩展的归属会挂到实例上，那时这张表才会消失。
     owners: HashMap<String, String>,
 }
@@ -63,7 +65,7 @@ impl Registry {
     ///
     /// 传的是**类型**而不是值——因为「结构体即参数」，带字段的结构体在 Rust 里根本不是
     /// 一个值表达式（`Read` 这三个字写不出来）。名字得手动给。
-    pub fn tool<T: Tool>(self, name: &str) -> Self {
+    pub fn tool<T: Operation>(self, name: &str) -> Self {
         let (description, parameters) = schema_of::<T>();
         self.dynamic(name, &description, parameters, Arc::new(erased::<T>))
             .note(name, Arc::new(T::system_note))
@@ -83,7 +85,7 @@ impl Registry {
             !self.tools.iter().any(|p| p.name == name),
             "工具已存在: {name}"
         );
-        self.tools.push(ToolDef {
+        self.tools.push(OpDef {
             name: name.to_string(),
             description: description.to_string(),
             parameters,
@@ -166,12 +168,12 @@ impl Registry {
     }
 
     /// 按注册名取一条（`None` = 没这个工具）。
-    pub fn get(&self, name: &str) -> Option<&ToolDef> {
+    pub fn get(&self, name: &str) -> Option<&OpDef> {
         self.tools.iter().find(|plugin| plugin.name == name)
     }
 
     /// 查找工具并补齐参数。开始事件和工具看到同一份参数，私有键只交给工具。
-    pub async fn dispatch(&self, name: &str, args: &Value, mut ctx: Ctx) -> ToolResult {
+    pub async fn dispatch(&self, name: &str, args: &Value, mut ctx: Ctx) -> OpResult {
         let bus = ctx.ui.bus.clone();
         let origin = ctx.call.origin;
         // SDK 和扩展只发布事实。模型与恢复路径由 Turn 处理可改写的请求和结果。
@@ -220,7 +222,7 @@ impl Registry {
             emit(
                 Topic::ToolCompleted,
                 match &result {
-                    Ok(out) => json!({"text":out.body.content,"status":out.status.label()}),
+                    Ok(out) => json!({"text":out.body(),"status":out.status.label()}),
                     Err(e) => json!({"text":e.to_string(),"status":"failed"}),
                 },
             );
@@ -241,7 +243,7 @@ impl Registry {
 /// ⚠ 已知限制：`.cargo/config.toml` 的 `[unstable] build-std = ["std", "panic_abort"]` 只对
 /// **非宿主** target（ohos）生效，那里 panic 直接 abort → `catch_unwind` 兜不住；宿主构建是
 /// 正常 unwinding，行为如上。
-async fn catch_tool_panic(name: &str, call: &CallFn, args: Value, ctx: Ctx) -> ToolResult {
+async fn catch_tool_panic(name: &str, call: &CallFn, args: Value, ctx: Ctx) -> OpResult {
     // 闭包构造 Future 时也可能 panic。
     let fut = std::panic::AssertUnwindSafe(async move { call(args, ctx).await });
     match fut.catch_unwind().await {
@@ -367,7 +369,7 @@ pub(crate) fn with_extra_tool(reg: Registry, name: &str) -> Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::core::{Status, ToolOutput};
+    use crate::tools::core::{Output, Status};
 
     use schemars::JsonSchema;
     use serde::Deserialize;
@@ -414,9 +416,9 @@ mod tests {
         hidden: Option<i64>,
     }
 
-    impl Tool for Demo {
-        async fn call(self, _ctx: Ctx) -> ToolResult {
-            Ok(ToolOutput::text(format!(
+    impl Operation for Demo {
+        async fn call(self, _ctx: Ctx) -> OpResult {
+            Ok(Output::text(format!(
                 "{}:{}:{}",
                 self.text,
                 self.count.unwrap_or(0),
@@ -613,17 +615,13 @@ mod tests {
             "",
             json!({}),
             Arc::new(|_, ctx| {
-                Box::pin(async move { Ok(crate::tools::ToolOutput::text(ctx.call.name)) })
+                Box::pin(async move { Ok(crate::tools::Output::text(ctx.call.name)) })
             }),
         );
         let mut ctx = Ctx::default();
         ctx.call.name = "outer".into();
         assert_eq!(
-            reg.dispatch("inner", &json!({}), ctx)
-                .await
-                .unwrap()
-                .body
-                .content,
+            reg.dispatch("inner", &json!({}), ctx).await.unwrap().body(),
             "inner"
         );
     }

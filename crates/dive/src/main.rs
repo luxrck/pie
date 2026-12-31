@@ -12,7 +12,7 @@ use pie_core::{
         host::{Interrupt, Outcome, PyHost, Spec},
     },
     storage::expand_tilde,
-    tools::{Registry, ToolOutput},
+    tools::{Output, Registry},
 };
 use serde_json::{Value, json};
 use std::{
@@ -250,7 +250,7 @@ fn brief(text: &str) -> String {
         .collect()
 }
 
-fn cell_output(reply: &Value) -> ToolOutput {
+fn cell_output(reply: &Value) -> Output {
     let stdout = reply["stdout"].as_str().unwrap_or("");
     let stderr = reply["stderr"].as_str().unwrap_or("");
     let mut text = [stdout, stderr]
@@ -263,9 +263,9 @@ fn cell_output(reply: &Value) -> ToolOutput {
             text.push('\n');
         }
         text.push_str(error);
-        return ToolOutput::failure(text);
+        return Output::failure(text);
     }
-    ToolOutput::text(if text.is_empty() { "ok".into() } else { text })
+    Output::text(if text.is_empty() { "ok".into() } else { text })
 }
 
 fn registry(
@@ -310,7 +310,7 @@ fn registry(
                             .map_err(|e| format!("窗口观察失败，已停止操作。{e}"));
                         (cell_output(&reply), frame)
                     }
-                    Err(e) => (ToolOutput::failure(&e), Err(e)),
+                    Err(e) => (Output::failure(&e), Err(e)),
                 };
                 let observe_ms = observe.elapsed().as_millis();
                 let mut actions = json!([]);
@@ -335,14 +335,14 @@ fn registry(
                     }
                 }
                 s.frame = frame;
-                s.remember(format!(
+                let body=output.body();s.remember(format!(
                     "{} -> {:?}: {}",
                     brief(code),
                     output.status,
                     brief(if output.status == pie_core::tools::Status::Success {
-                        &output.body.content
+                        &body
                     } else {
-                        output.body.content.lines().last().unwrap_or_default()
+                        body.lines().last().unwrap_or_default()
                     })
                 ));
                 Ok(output)

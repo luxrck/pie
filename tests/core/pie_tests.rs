@@ -6,7 +6,7 @@ use crate::{
     context::{Context, ERROR_TURN_PREFIX},
     llm::{Content, ContentPart, ToolCall},
     session::visible_message,
-    tools::ToolOutput,
+    tools::Output,
     turn::InputFile,
 };
 use serde_json::Value;
@@ -1136,11 +1136,9 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
             "",
             json!({}),
             Arc::new(|_, ctx| {
-                Box::pin(async move {
-                    Ok(ToolOutput::text(
-                        ctx.call("inner", json!({})).await.unwrap(),
-                    ))
-                })
+                Box::pin(
+                    async move { Ok(Output::text(ctx.call("inner", json!({})).await.unwrap())) },
+                )
             }),
         )
         .dynamic(
@@ -1150,7 +1148,7 @@ async fn sdk_nested_calls_share_defaults_and_keep_distinct_ids() {
             Arc::new(|args, _| {
                 Box::pin(async move {
                     assert_eq!(args, json!({"limit":3,"_private":7}));
-                    Ok(ToolOutput::text("ok"))
+                    Ok(Output::text("ok"))
                 })
             }),
         );
@@ -1793,9 +1791,9 @@ fn settle_output_skips_images_when_no_transport_is_available() {
         ..Default::default()
     };
     let s = Pie::build(&config, &storage(), None, llm(), registry());
-    let mut out = ToolOutput {
+    let mut out = Output {
         attachments: vec![Attachment::new(&png, "image/png", 8, None)],
-        ..ToolOutput::text("已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）")
+        ..Output::text("已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）")
     };
     let call = ToolCall {
         id: "call_1".into(),
@@ -1868,14 +1866,14 @@ fn settle_output_never_inlines_documents() {
         ..Default::default()
     };
     let s = Pie::build(&config, &storage(), None, llm(), registry());
-    let mut out = ToolOutput {
+    let mut out = Output {
         attachments: vec![Attachment::new(
             &pdf,
             "application/pdf",
             9,
             Some(Purpose::TextRecognition),
         )],
-        ..ToolOutput::text("已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）")
+        ..Output::text("已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）")
     };
     let call = ToolCall {
         id: "c1".into(),
@@ -1917,7 +1915,7 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
         ..Default::default()
     };
     let s = Pie::build(&config, &storage(), None, llm(), registry());
-    let mut out = ToolOutput::text("ok");
+    let mut out = Output::text("ok");
     out.headers.push(("lines".into(), json!("1-1")));
     out.headers.push((
         "attachments".into(),
@@ -1947,13 +1945,13 @@ fn header_attachments_are_resolved_and_stripped_at_delivery() {
     let visible = visible_message(&replay).unwrap();
     assert_eq!(visible["attachments"][0]["name"], "x.png");
     assert_eq!(visible["text"], "ok");
-    let mut card = ToolOutput::text("");
+    let mut card = Output::text("");
     card.headers.push((
         "attachments".into(),
         json!({"path":"a.pdf","purpose":"rich_layout_recognition"}),
     ));
     card.take_attachments(&config, "shot");
-    assert!(matches!(&card.previews[..],[a] if a.name=="a.pdf" && a.id.is_empty()));
+    assert!(matches!(&card.previews[..],[a] if a.name=="a.pdf" && a.document()));
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].mime, "image/png");
     // 宿主消费的键摘掉了，别的键原样留着 —— 模型看到的文本里不能再有这一条
@@ -1986,9 +1984,9 @@ fn settle_output_retains_local_image_for_request() {
     };
     let s = Pie::build(&config, &storage(), None, llm(), registry());
     let text = "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
-    let mut out = ToolOutput {
+    let mut out = Output {
         attachments: vec![Attachment::new(&png, "image/png", 8, None)],
-        ..ToolOutput::text(text)
+        ..Output::text(text)
     };
     let call = ToolCall {
         id: "call_1".into(),
@@ -4813,7 +4811,7 @@ mod audit_replay {
                         std::future::pending::<()>().await;
                     }
                     ctx.state.set("bash", json!(2));
-                    let mut out = ToolOutput::text("second");
+                    let mut out = Output::text("second");
                     out.attachments.push(
                         Attachment::from(ctx.session.path.parent().unwrap().join("report.txt"))
                             .unwrap(),

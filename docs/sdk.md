@@ -315,7 +315,7 @@ let msg = Message::user(vec![
 
 默认关闭自动上传，开启图片内联。文本单件最多 256 KiB，拒绝 NUL 和无效 UTF-8。工作区引用只传相对路径，`read` 仍直接读取项目文本。`files.purpose = "off"` 关闭文档投递，包括旧会话的自动重传。文档解析可能收费，解析请求超时或返回 504 时不自动重试。
 
-`ToolOutput.attachments` 参与模型投递，`previews` 仅供显示。插件可通过 `header.attachments` 声明图片或文档。每条工具结果保留自己的预览，整批结束后用一条合成的 user 消息投递，避免把文档放进 tool 消息。REPL 关闭 `send_images` 后只生成预览。
+`Output.attachments` 参与模型投递，`previews` 仅供显示。插件可通过 `header.attachments` 声明图片或文档。每条工具结果保留自己的预览，整批结束后用一条合成的 user 消息投递，避免把文档放进 tool 消息。REPL 关闭 `send_images` 后只生成预览。
 
 ### 客户端与恢复
 

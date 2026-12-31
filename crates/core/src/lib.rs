@@ -169,3 +169,5 @@ pub mod frontend {
 #[cfg(test)]
 #[path = "../../../tests/common/env.rs"]
 mod test_env;
+
+pub use tools::{OpDef, OpError, OpResult, Operation, Output, Registry};

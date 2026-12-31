@@ -87,7 +87,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::tools::core::{Ctx, Status, Tool, ToolOutput, ToolResult};
+use crate::tools::core::{Ctx, OpResult, Operation, Output, Status};
 
 /// 轮询间隔（`wait` 用；子进程结束没有事件通知，只能轮）。
 const POLL: Duration = Duration::from_millis(50);
@@ -224,7 +224,7 @@ impl Mode {
     }
 }
 
-/// 一次调用的**意图**：每个动作只带自己的参数，`Tool::call` 对它做穷尽 match。
+/// 一次调用的**意图**：每个动作只带自己的参数，`Operation::call` 对它做穷尽 match。
 ///
 /// 为什么要有这一层：工具的**入参**必须是一个平铺对象（`action` + 所有动作参数的并集），
 /// 那是模型侧最好用的 schema；但业务代码不该在那堆 `Option` 里自己拼 —— 于是先用
@@ -357,12 +357,12 @@ fn required(value: Option<String>, what: &str) -> Result<String, String> {
     value.ok_or_else(|| what.to_string())
 }
 
-impl Tool for Task {
-    async fn call(self, ctx: Ctx) -> ToolResult {
+impl Operation for Task {
+    async fn call(self, ctx: Ctx) -> OpResult {
         // 先把「形状 + 必填」校验掉，再进各自实现：业务代码不必在 Option 堆里自己拼。
         let op = match TaskOp::try_from(self) {
             Ok(op) => op,
-            Err(e) => return Ok(ToolOutput::failure(e)),
+            Err(e) => return Ok(Output::failure(e)),
         };
         let tasks: Arc<Tasks> = ctx.state.get_or_init(Tasks::default);
         let children = children_for(&ctx);
@@ -374,8 +374,8 @@ impl Tool for Task {
                     crate::tools::task::logical_id(&ctx.storage.sessions(), &ctx.session.path);
                 let out = spawn(&ctx.storage, Some(&ctx.config), &tasks, &children, spec);
                 Ok(match out {
-                    Ok(text) => ToolOutput::text(text),
-                    Err(e) => ToolOutput::failure(e),
+                    Ok(text) => Output::text(text),
+                    Err(e) => Output::failure(e),
                 })
             }
             TaskOp::List => Ok(list(&tasks, &children)),
@@ -390,7 +390,7 @@ impl Tool for Task {
                 if let Some(cancel) = &ctx.cancel {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => Ok(ToolOutput::text(crate::cancel::CANCEL_TEXT).cancelled()),
+                        _ = cancel.cancelled() => Ok(Output::text(crate::cancel::CANCEL_TEXT).cancelled()),
                         out = waiting => out,
                     }
                 } else {

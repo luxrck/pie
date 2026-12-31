@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::text::*;
 use crate::tools::core::*;
-// 每个工具**自包含**：只服务它自己的逻辑都写在各自的 `impl Tool` 里，不再往模块级抛小函数。
+// 每个工具**自包含**：只服务它自己的逻辑都写在各自的 `impl Operation` 里，不再往模块级抛小函数。
 
 pub(crate) const IMAGE_NOTE: &str =
     "已读取图片（数据会随本次请求一起发送；看不到内容说明这次没能投递）";
@@ -297,8 +297,8 @@ impl TextScan {
     }
 }
 
-impl Tool for Read {
-    async fn call(self, ctx: Ctx) -> ToolResult {
+impl Operation for Read {
+    async fn call(self, ctx: Ctx) -> OpResult {
         // 嗅探只需文件开头这一小段（魔数 + 文件头里的尺寸，不解码全图）
         const READ_HEAD_BYTES: usize = 65_536;
 
@@ -380,12 +380,10 @@ impl Tool for Read {
             // 元数据与结构化附件用**同一份数据**拼（不用事后从文本里嗅探回来）。
             // 投不投是 `LlmClient::complete` 的事（`[files] api` / `image_fallback`）——
             // 这里只说实话：看不到内容，说明那次没能投递。
-            return Ok(ToolOutput {
+            return Ok(Output {
                 headers,
-                body: ToolBody {
-                    content: IMAGE_NOTE.to_string(),
-                    spill: None,
-                },
+                content: (IMAGE_NOTE.to_string()).into(),
+                spill: None,
                 attachments: vec![Attachment::new(&p, mime, size, None)],
                 previews: Vec::new(),
                 status: Status::Success,
@@ -439,26 +437,22 @@ impl Tool for Read {
             };
             let Some(purpose) = purpose else {
                 headers.push(("purpose".into(), json!("off")));
-                return Ok(ToolOutput {
+                return Ok(Output {
                     headers,
-                    body: ToolBody {
-                        content: "已读取文档（文档投递关着：`[files] purpose = off` 或当前模型不吃 `file` 块，内容不会发给模型）"
-                            .to_string(),
-                        spill: None,
-                    },
+                    content: ("已读取文档（文档投递关着：`[files] purpose = off` 或当前模型不吃 `file` 块，内容不会发给模型）"
+                            .to_string()).into(),spill: None,
                     attachments: Vec::new(),
-                    previews: vec![crate::llm::InputAttachment::document_card(&p, mime, size)],
+                    previews: vec![Attachment::new(&p,mime,size,None)],
                     status: Status::Success,
                 });
             };
             headers.push(("purpose".into(), json!(purpose.as_str())));
-            return Ok(ToolOutput {
+            return Ok(Output {
                 headers,
-                body: ToolBody {
-                    content: "已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）"
-                        .to_string(),
-                    spill: None,
-                },
+                content: ("已读取文档（内容会随本次请求一起发送；看不到说明这次没能投递）"
+                    .to_string())
+                .into(),
+                spill: None,
                 attachments: vec![Attachment::new(&p, mime, size, Some(purpose))],
                 previews: Vec::new(),
                 status: Status::Success,
@@ -494,12 +488,10 @@ impl Tool for Read {
             Ok(Some(scan)) => scan,
             Ok(None) => {
                 let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-                return Ok(ToolOutput {
+                return Ok(Output {
                     headers: vec![("bytes".into(), json!(size))],
-                    body: ToolBody {
-                        content: "二进制文件，无法按文本读取".to_string(),
-                        spill: None,
-                    },
+                    content: ("二进制文件，无法按文本读取".to_string()).into(),
+                    spill: None,
                     attachments: Vec::new(),
                     previews: Vec::new(),
                     status: Status::Success,
@@ -548,12 +540,10 @@ impl Tool for Read {
             // 不落盘：read 的内容可再生（原文件还在），续读拿到的是完整内容。
             headers.push(("next".into(), json!(start + picked.len() + 1)));
         }
-        Ok(ToolOutput {
+        Ok(Output {
             headers,
-            body: ToolBody {
-                content: body,
-                spill: None,
-            },
+            content: (body).into(),
+            spill: None,
             attachments: Vec::new(),
             previews: Vec::new(),
             status: Status::Success,

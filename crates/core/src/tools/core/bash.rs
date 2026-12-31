@@ -836,7 +836,7 @@ pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
     -1
 }
 
-impl Tool for Bash {
+impl Operation for Bash {
     fn system_note(ctx: &SystemNoteContext<'_>) -> Option<String> {
         let names = ctx
             .config
@@ -866,7 +866,7 @@ impl Tool for Bash {
         )
     }
 
-    async fn call(self, ctx: Ctx) -> ToolResult {
+    async fn call(self, ctx: Ctx) -> OpResult {
         let Self {
             command,
             timeout_seconds,
@@ -885,7 +885,7 @@ impl Tool for Bash {
                     first
                 };
                 // 正文不带头区前缀（旧式的 `[bash] `）：失败语义由 `status` 承载（`session` 这边
-                // 会把 `ToolError` 包成 `[工具错误] …`，那是**它**的事，不是工具自己的）
+                // 会把 `OpError` 包成 `[工具错误] …`，那是**它**的事，不是工具自己的）
                 return err(format!(
                     "本次仅允许以这些命令开头: {}（收到: {got}）",
                     allow.join(", ")
@@ -951,13 +951,13 @@ impl Tool for Bash {
                 (text, Status::Timeout { secs })
             }
             Ended::Cancelled { .. } => {
-                return Ok(ToolOutput::text(crate::cancel::CANCEL_TEXT).cancelled());
+                return Ok(Output::text(crate::cancel::CANCEL_TEXT).cancelled());
             }
         };
 
         // shell 的 stdout 不可再生（进程一结束就没了）→ 超限就把**全文**落盘、正文只留头段预览。
-        // （截断/落盘/指针的规矩都住在 `ToolBody::fit` 里一处。）
-        let body = ToolBody::fit(
+        // （截断/落盘/指针的规矩都住在 `Output::fit` 里一处。）
+        let body = Output::fit(
             &ctx,
             &out,
             Limits {
@@ -965,13 +965,7 @@ impl Tool for Bash {
                 bytes: Some(_max_bytes.unwrap_or(Self::DEFAULT_MAX_BYTES)),
             },
         );
-        Ok(ToolOutput {
-            headers: Header::new(),
-            body,
-            attachments: Vec::new(),
-            previews: Vec::new(),
-            status,
-        })
+        Ok(body.with_status(status))
     }
 }
 

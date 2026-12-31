@@ -12,7 +12,7 @@
 //!
 //! 为什么边界是「JSON 字符串」而不是类型化 record：
 //!
-//! - **工具这一档本来就是 JSON**：模型给的是 `arguments` JSON，交回的是 `ToolOutput`。
+//! - **工具这一档本来就是 JSON**：模型给的是 `arguments` JSON，交回的是 `Output`。
 //!   在这里换成类型化接口不会减少任何不确定性，只会多一层 WIT 映射；
 //! - 真正需要类型化的是**扩展**那一档（事件回调 / `ui`），那部分随 `events` facet 一起来。
 //! - 所以 `parameters` 推不出来，只能由组件**自己写**（`manifest`）：一个组件可以报多个工具，
@@ -45,7 +45,7 @@ use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::sync::LockExt;
-use crate::tools::{CallFn, Ctx, Registry, Status, ToolError, ToolOutput};
+use crate::tools::{CallFn, Ctx, OpError, Output, Registry, Status};
 
 /// 一次 guest 调用的**硬上限**（epoch 兜底；合作式取消是主路径，见模块头）。
 pub const HARD_LIMIT: Duration = Duration::from_secs(120);
@@ -607,7 +607,7 @@ fn component(path: &Path) -> Result<Component, String> {
 
 // ---------------------------------------------------------------- 调用
 
-/// 调一次 guest 的 `run`，把回执变成 [`ToolOutput`]。
+/// 调一次 guest 的 `run`，把回执变成 [`Output`]。
 ///
 /// `state` 与 `attachments` 走**头区**（`state` / `attachments` 是宿主消费的键）：这样
 /// `Pie::settle_output` / `meta["state"]` 那套一行都不用改，bin tool 与 wasm 工具同一条投递路。
@@ -617,7 +617,7 @@ async fn invoke(
     args: &Value,
     state: Value,
     limit: Duration,
-) -> Result<ToolOutput, String> {
+) -> Result<Output, String> {
     // 整个 wasm 执行是**阻塞**的 → 丢给阻塞线程池（别占 tokio worker）。
     let path = path.to_path_buf();
     let ctx = ctx.clone();
@@ -633,7 +633,7 @@ fn run_blocking(
     args: &Value,
     state: &Value,
     limit: Duration,
-) -> Result<ToolOutput, String> {
+) -> Result<Output, String> {
     let (mut store, instance) = tool_instance(path, ctx.clone(), limit)?;
 
     let input = json!({
@@ -1088,7 +1088,7 @@ impl WasmTool {
                 // （把它放跑 = 占死一个阻塞线程），所以 `0` 落到一个很长的有限预算。
                 invoke(&path, &ctx, &args, state, limit.unwrap_or(NO_LIMIT))
                     .await
-                    .map_err(ToolError)
+                    .map_err(OpError)
             })
         })
     }

@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
-use pie::tools::{self, CallFn, Registry, ToolError};
+use pie::tools::{self, CallFn, OpError, Registry};
 
 use crate::config::PyConfig;
 
@@ -44,7 +44,7 @@ impl Drop for PendingTool {
     }
 }
 
-/// Python 工具返回值 → `ToolOutput`。
+/// Python 工具返回值 → `Output`。
 ///
 /// 与 `pyplugin` 宿主**同一套契约**（`docs/extension.md`「工具返回值」）：
 ///
@@ -53,9 +53,9 @@ impl Drop for PendingTool {
 ///   （`header::render` 是唯一一份），`state` 落进会话槽（`meta["state"][<工具名>]`）。
 ///
 /// 不认识的键直接报错 —— `{"bdy": …}` 静默忽略只会让人查半天。
-fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<tools::ToolOutput> {
+fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<tools::Output> {
     if let Ok(text) = raw.extract::<String>() {
-        return Ok(tools::ToolOutput::text(text));
+        return Ok(tools::Output::text(text));
     }
     let dict = raw.cast::<PyDict>().map_err(|_| {
         PyValueError::new_err(format!(
@@ -109,12 +109,10 @@ fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<t
     if let Some(Value::Object(map)) = header {
         headers.extend(map);
     }
-    Ok(tools::ToolOutput {
+    Ok(tools::Output {
         headers,
-        body: tools::ToolBody {
-            content: body,
-            spill: None,
-        },
+        content: (body).into(),
+        spill: None,
         attachments: Vec::new(),
         previews: Vec::new(),
         status: tools::Status::Success,
@@ -270,7 +268,7 @@ impl PyRegistry {
             let handler = Python::attach(|py| handler_for_call.clone_ref(py));
             let tool_name = tool_name.clone();
             Box::pin(async move {
-                let error = |e: PyErr| ToolError(e.to_string());
+                let error = |e: PyErr| OpError(e.to_string());
                 let (raw, awaitable) = Python::attach(|py| -> PyResult<_> {
                     let kwargs = PyDict::new(py);
                     let map = args
@@ -329,7 +327,7 @@ impl PyRegistry {
                             })
                         })
                         .await
-                        .map_err(|e| ToolError(e.to_string()))?
+                        .map_err(|e| OpError(e.to_string()))?
                         .map_err(error)
                     };
                     let value = if let Some(cancel) = &ctx.cancel {
@@ -338,7 +336,7 @@ impl PyRegistry {
                             biased;
                             result = run => result?,
                             _ = cancel.cancelled() => {
-                                return Ok(tools::ToolOutput::text(pie::cancel::CANCEL_TEXT).cancelled());
+                                return Ok(tools::Output::text(pie::cancel::CANCEL_TEXT).cancelled());
                             }
                         }
                     } else {

@@ -14,9 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use self::host::{DEFAULT_PYTHON, Interrupt, Outcome, PyHost, Spec};
 use crate::cancel::{CANCEL_TEXT, SIGINT};
-use crate::tools::{
-    Ctx, Header, Limits, Registry, Status, ToolBody, ToolError, ToolOutput, ToolResult,
-};
+use crate::tools::{Ctx, Header, Limits, OpError, OpResult, Output, Registry, Status};
 
 /// 驱动脚本正文（编译期嵌入；它自己用 IPython 的 `InteractiveShell`）。
 const DRIVER: &str = include_str!("driver.py");
@@ -100,7 +98,7 @@ impl PythonRepl {
     }
 
     /// 直接执行一个单元格，同一实例共享解释器。异常见返回值的 status 和正文。
-    pub async fn execute(&self, code: impl Into<String>) -> ToolResult {
+    pub async fn execute(&self, code: impl Into<String>) -> OpResult {
         let ctx = self.standalone.get_or_init(|| {
             let mut ctx = Ctx::default();
             ctx.call.name = "repl".into();
@@ -138,7 +136,7 @@ impl PythonRepl {
                 let fallback = fallback.clone();
                 Box::pin(async move {
                     let mut args: ReplArgs = serde_json::from_value(args)
-                        .map_err(|e| ToolError(format!("参数解析失败: {e}")))?;
+                        .map_err(|e| OpError(format!("参数解析失败: {e}")))?;
                     args._python = args._python.or(interpreter);
                     args.run(ctx, &script, send_images, fallback.as_deref())
                         .await
@@ -175,7 +173,7 @@ impl ReplArgs {
         script: &str,
         send_images: bool,
         fallback: Option<&str>,
-    ) -> ToolResult {
+    ) -> OpResult {
         let Self {
             code,
             timeout_seconds,
@@ -187,7 +185,7 @@ impl ReplArgs {
 
         // 空代码不启动解释器（别为个空串把 IPython 拉起来）。
         if code.trim().is_empty() {
-            return Ok(ToolOutput::text(""));
+            return Ok(Output::text(""));
         }
         let name = &ctx.call.name;
         let python = _python
@@ -246,10 +244,10 @@ impl ReplArgs {
             .or_default()
             .clone();
         let not_started = || {
-            ToolOutput::text(format!("[{name}] 等待解释器超过 {secs}s，代码未执行"))
+            Output::text(format!("[{name}] 等待解释器超过 {secs}s，代码未执行"))
                 .with_status(Status::Timeout { secs })
         };
-        let cancelled = || ToolOutput::text(CANCEL_TEXT).cancelled();
+        let cancelled = || Output::text(CANCEL_TEXT).cancelled();
         let guard = tokio::select! {
             biased;
             reason = host::stopped(ctx.cancel.as_ref(), deadline) => return Ok(match reason {
@@ -259,10 +257,10 @@ impl ReplArgs {
             ready = async {
                 let mut guard = slot.lock().await;
                 if guard.is_none() {
-                    let (host, _) = PyHost::start(&spec).await.map_err(ToolError)?;
+                    let (host, _) = PyHost::start(&spec).await.map_err(OpError)?;
                     *guard = Some(host);
                 }
-                Ok::<_, ToolError>(guard)
+                Ok::<_, OpError>(guard)
             } => ready?,
         };
         let host = guard.as_ref().expect("已启动解释器");
@@ -278,11 +276,11 @@ impl ReplArgs {
         let outcome = host
             .request(payload, ctx.cancel.as_ref(), deadline, interrupt)
             .await
-            .map_err(ToolError)?;
+            .map_err(OpError)?;
         let render = |value| {
             let reply = serde_json::from_value::<Reply>(value)
-                .map_err(|e| ToolError(format!("[{name}] 解释器返回了非法回执: {e}")))?;
-            Ok::<_, ToolError>(format_reply(
+                .map_err(|e| OpError(format!("[{name}] 解释器返回了非法回执: {e}")))?;
+            Ok::<_, OpError>(format_reply(
                 reply,
                 &ctx,
                 _max_lines,
@@ -297,7 +295,7 @@ impl ReplArgs {
             Outcome::TimedOut(reply) => {
                 let out = match reply {
                     Some(value) => render(value)?,
-                    None => ToolOutput::text(format!(
+                    None => Output::text(format!(
                         "[{name}] 执行超过 {secs}s 仍未停下，解释器已结束（之前的变量丢失）"
                     )),
                 };
@@ -314,7 +312,7 @@ fn format_reply(
     max_lines: Option<i64>,
     max_bytes: Option<i64>,
     send_images: bool,
-) -> ToolOutput {
+) -> Output {
     // 统一保存临时图，send_images 决定是否交给会话的图片通道投递。
     let mut figures: Vec<String> = Vec::new();
     let mut attachments = Vec::new();
@@ -339,7 +337,7 @@ fn format_reply(
                 if send_images {
                     attachments.push(file);
                 } else {
-                    previews.push(file.preview());
+                    previews.push(file);
                 }
             }
             Err(e) => crate::notice::warn(format!("{} 图副本写入失败: {e}", ctx.call.name)),
@@ -369,19 +367,11 @@ fn format_reply(
     }
 
     // 单元格输出一旦被消费就没了（不可再生）→ 超限把**全文**落盘、正文只留头段预览
-    // （截断/落盘/指针的规矩都在 `ToolBody::fit` 里一处；落盘前缀取 `ctx.call.name`）。
-    ToolOutput {
+    // （截断/落盘/指针的规矩都在 `Output::fit` 里一处；落盘前缀取 `ctx.call.name`）。
+    Output {
         // **不带头区**（2026-12-09）：`exec` / `defined` / `new` 那三行没信息量（模型自己写的代码，
         // 它知道里面有什么），反而每次调用都吃一段上下文。正文就是唯一的结果。
         headers: Header::new(),
-        body: ToolBody::fit(
-            ctx,
-            &body,
-            Limits {
-                lines: max_lines,
-                bytes: max_bytes,
-            },
-        ),
         attachments,
         previews,
         // 代码抛异常（driver 给了 traceback）= 这次调用失败，界面标 ✗
@@ -390,6 +380,14 @@ fn format_reply(
         } else {
             Status::Success
         },
+        ..Output::fit(
+            ctx,
+            &body,
+            Limits {
+                lines: max_lines,
+                bytes: max_bytes,
+            },
+        )
     }
 }
 
@@ -492,7 +490,7 @@ while True:
         ctx
     }
 
-    async fn run_code(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
+    async fn run_code(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> Output {
         let args = json!({"code": code, "_python": py, "_driver": FAKE});
         reg.dispatch("exec", &args, ctx.clone()).await.unwrap()
     }
@@ -571,7 +569,7 @@ while True:
         let ctx = ctx_at(&tmp);
 
         let args = json!({
-            "code": "ns:long", "_python": py, "_driver": FAKE, "_max_lines": 2
+                "code": "ns:long", "_python": py, "_driver": FAKE, "_max_lines": 2
         });
         let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         let text = out.to_text();
@@ -586,7 +584,7 @@ while True:
             out.to_text().contains("line1\nline2\n"),
             "只留开头两行：{out:?}"
         );
-        assert!(out.body.spill.is_some());
+        assert!(out.spill.is_some());
     }
 
     /// 真驱动要 IPython（系统 `python3` 通常没有）→ 优先 `pie setup` 建的 `~/.pie/envs/base`
@@ -611,7 +609,7 @@ while True:
     }
 
     /// 跑**真驱动**（不传 `_driver`）——`history()` 那条路只有真解释器才有。
-    async fn run_code_real(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> ToolOutput {
+    async fn run_code_real(reg: &Registry, ctx: &Ctx, py: &str, code: &str) -> Output {
         let args = json!({"code": code, "_python": py});
         reg.dispatch("exec", &args, ctx.clone()).await.unwrap()
     }
@@ -745,7 +743,7 @@ while True:
             out.to_text().contains("call#1: l1\nl2\n"),
             "只留开头两行: {out:?}"
         );
-        let spill = out.body.spill.expect("应落盘");
+        let spill = out.spill.expect("应落盘");
         let full = std::fs::read_to_string(&spill).unwrap();
         assert!(full.contains("l4"), "落盘件应是全文: {full:?}");
         assert_eq!(spill.parent().unwrap(), tmp.join("session").join("context"));
@@ -806,7 +804,7 @@ with open(msg["code"], "a", newline="") as log:
         });
         let args = json!({"code": "stall", "_python": py, "_driver": FAKE});
         let out = reg.dispatch("exec", &args, ctx).await.unwrap();
-        assert_eq!(out.body.content, CANCEL_TEXT);
+        assert_eq!(out.body(), CANCEL_TEXT);
         assert_eq!(out.status, Status::Cancelled);
     }
 
@@ -842,10 +840,10 @@ for i, line in enumerate(sys.stdin):
         let args = json!({"code":"run", "_python":py, "_driver":driver, "timeout_seconds":1});
         let out = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
         assert_eq!(out.status, Status::Timeout { secs: 1 });
-        assert_eq!(out.body.content, "0");
+        assert_eq!(out.body(), "0");
         let next = reg.dispatch("exec", &args, ctx).await.unwrap();
         assert_eq!(next.status, Status::Success);
-        assert_eq!(next.body.content, "1");
+        assert_eq!(next.body(), "1");
     }
 
     #[cfg(windows)]
@@ -865,17 +863,16 @@ for i, line in enumerate(sys.stdin):
             let next = run_code_real(&reg, &ctx, &py, "import os; print(os.getpid())").await;
             assert_eq!(next.status, Status::Success, "{next:?}");
             if code.starts_with("while") {
-                assert_eq!(next.body.content, first.body.content);
+                assert_eq!(next.body(), first.body());
                 assert_eq!(
                     run_code_real(&reg, &ctx, &py, "print(x)")
                         .await
-                        .body
-                        .content
+                        .body()
                         .trim(),
                     "314"
                 );
             } else {
-                assert_ne!(next.body.content, first.body.content);
+                assert_ne!(next.body(), first.body());
             }
         }
     }
@@ -926,7 +923,7 @@ for i, line in enumerate(sys.stdin):
         .unwrap();
         ctx = ctx.in_session(&dir);
         let out = run_code_real(&reg, &ctx, &py, "print(n, [m['turn'] for m in history()])").await;
-        assert!(out.body.content.contains("42 [0, 0, 1]"), "{out:?}");
+        assert!(out.body().contains("42 [0, 0, 1]"), "{out:?}");
         assert!(!tmp.join("session").exists());
         let log = crate::entry::read(&dir.join("children/exec/session.jsonl")).unwrap();
         assert_eq!(crate::entry::walk(&log.1, None).unwrap().len(), log.1.len());
@@ -957,7 +954,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         // 将解释器冷启动与管道阻塞分开，确保一秒超时真正覆盖大请求写入。
         let mut args = json!({"code":"warmup", "_python":py, "_driver":driver});
         let ready = reg.dispatch("exec", &args, ctx.clone()).await.unwrap();
-        assert_eq!(ready.body.content, "ready");
+        assert_eq!(ready.body(), "ready");
         args["code"] = json!("x".repeat(2_000_000));
         args["timeout_seconds"] = json!(1);
         let out = tokio::time::timeout(
@@ -971,7 +968,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         args["code"] = json!("fresh");
         args["timeout_seconds"] = json!(10);
         let next = reg.dispatch("exec", &args, ctx).await.unwrap();
-        assert_eq!(next.body.content, "fresh");
+        assert_eq!(next.body(), "fresh");
     }
 
     /// driver 出的图是**临时** PNG → 工具层转存成 `files/file-<hash>.png`，并把**路径写进正文**
@@ -1009,7 +1006,7 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         );
         assert_eq!(
             stored.file_name().unwrap().to_str(),
-            Some(preview.id.as_str())
+            preview.path.file_name().and_then(|s| s.to_str())
         );
         assert!(stored.to_string_lossy().ends_with(".png"), "{stored:?}");
         assert_eq!(std::fs::read(&stored).unwrap(), b"fake-png-bytes");
@@ -1074,14 +1071,13 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
         assert_eq!(
             run_code_real(&reg, &ctx, &py, "print('x' in globals())")
                 .await
-                .body
-                .content
+                .body()
                 .trim(),
             "False"
         );
         let args = json!({"code":"print(x); emit_image(b'\\x89PNG\\r\\n\\x1a\\n')", "_python":py});
         let out = reg.dispatch("desktop", &args, ctx).await.unwrap();
-        assert!(out.body.content.starts_with("42"), "{out:?}");
+        assert!(out.body().starts_with("42"), "{out:?}");
         assert!(
             matches!(out.attachments.as_slice(), [crate::tools::Attachment {path, ..}] if path.is_file())
         );
@@ -1098,9 +1094,6 @@ print(json.dumps({"id": msg["id"], "stdout": msg["code"]}), flush=True)
             repl.execute("x += 1").await.unwrap().status,
             Status::Success
         );
-        assert_eq!(
-            repl.execute("print(x)").await.unwrap().body.content.trim(),
-            "42"
-        );
+        assert_eq!(repl.execute("print(x)").await.unwrap().body().trim(), "42");
     }
 }

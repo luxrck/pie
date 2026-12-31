@@ -223,7 +223,7 @@ async fn reusing_a_name_continues_the_same_agent() {
     assert!(!before.is_empty());
 
     let out = spawn_task(&pie, "w1").call(c.clone()).await.unwrap();
-    let text = &out.body.content;
+    let text = &out.body();
     assert!(text.contains("w1 started"), "{text}");
     assert!(
         text.contains("同一个 agent"),
@@ -380,7 +380,7 @@ async fn duration_freezes_for_finished_tasks() {
 
     let t = base_task(Action::List);
     let out = t.call(ctx(&dir)).await.unwrap();
-    let body = &out.body.content;
+    let body = &out.body();
     assert!(body.contains("1m"), "该显示一共跑了 1 分钟：{body}");
     assert!(!body.contains("5m"), "不该是“从开始到现在”：{body}");
 }
@@ -401,7 +401,7 @@ async fn list_shows_the_prompt_summary() {
     );
     let t = base_task(Action::List);
     let out = t.call(ctx(&dir)).await.unwrap();
-    let body = &out.body.content;
+    let body = &out.body();
     assert!(
         body.contains("把 t-0013 的测试补边界 第二行不该换行"),
         "{body}"
@@ -430,15 +430,15 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
     // list：看到它（ended + 从磁盘恢复）
     let t = base_task(Action::List);
     let out = t.call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("t-1"), "{}", out.body.content);
-    assert!(out.body.content.contains("ended"), "{}", out.body.content);
-    assert!(out.body.content.contains("disk"), "{}", out.body.content);
+    assert!(out.body().contains("t-1"), "{}", out.body());
+    assert!(out.body().contains("ended"), "{}", out.body());
+    assert!(out.body().contains("disk"), "{}", out.body());
 
     // info：轨迹尾巴
     let mut t = base_task(Action::Info);
     t.id = Some("t-1".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("做完了"), "{}", out.body.content);
+    assert!(out.body().contains("做完了"), "{}", out.body());
 
     // wait：租约没人持 → 立刻 done，答案来自轨迹（不依赖父的管道）
     let mut t = base_task(Action::Wait);
@@ -446,23 +446,15 @@ async fn recovers_tasks_from_disk_after_a_parent_restart() {
     // 测试**永不**用“不限时”：万一租约被判成“还活着”，无上限的 wait 就是挂死
     t.timeout_seconds = Some(5);
     let out = t.call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("done"), "{}", out.body.content);
-    assert!(out.body.content.contains("做完了"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("2 tokens"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("done"), "{}", out.body());
+    assert!(out.body().contains("做完了"), "{}", out.body());
+    assert!(out.body().contains("2 tokens"), "{}", out.body());
 
     // cancel：已结束 → 不杀任何东西
     let mut t = base_task(Action::Cancel);
     t.ids = vec!["t-1".into()];
     let out = t.call(c).await.unwrap();
-    assert!(
-        out.body.content.contains("已经结束"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("已经结束"), "{}", out.body());
 }
 
 /// **账本根从会话目录路径里推**：主 agent → `<会话目录>/children`；
@@ -605,9 +597,9 @@ async fn auto_names_only_step_aside_for_a_live_clash() {
     std::fs::create_dir_all(children.join(&base)).unwrap();
     let out = spawn_task(&pie, &base).call(c.clone()).await.unwrap();
     assert!(
-        out.body.content.contains(&format!("{base} started")),
+        out.body().contains(&format!("{base} started")),
         "{}",
-        out.body.content
+        out.body()
     );
 
     // ② 活着的同名 → 加 `-2`（`fake_child` 造出 `.running`，再独占锁住 = 活着）
@@ -618,9 +610,9 @@ async fn auto_names_only_step_aside_for_a_live_clash() {
     t.mode = Some(Mode::Resident); // resident 不会自己结束，名字一直被占着
     let out = t.call(c.clone()).await.unwrap();
     assert!(
-        out.body.content.contains(&format!("{base}-2 started")),
+        out.body().contains(&format!("{base}-2 started")),
         "{}",
-        out.body.content
+        out.body()
     );
     drop(lease);
 }
@@ -692,7 +684,7 @@ timeout_seconds = 600
     let mut t = spawn_task(&pie, "fixer-run");
     t.agent = Some("fixer".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert!(!out.body.content.contains("失败"), "{}", out.body.content);
+    assert!(!out.body().contains("失败"), "{}", out.body());
 
     for _ in 0..200 {
         if argv_file.exists() {
@@ -771,11 +763,7 @@ async fn bad_agent_config_fails_loudly() {
     let mut t = spawn_task("true", "x");
     t.agent = Some("bad".into());
     let out = t.call(c).await.unwrap();
-    assert!(
-        out.body.content.contains("配置覆盖不合法"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("配置覆盖不合法"), "{}", out.body());
 }
 
 /// 名字不存在时**报错并列出可选项**（不能静默跑成一个没角色的 agent）。
@@ -796,12 +784,8 @@ async fn unknown_agent_name_fails_with_the_list() {
     let mut t = spawn_task("true", "x");
     t.agent = Some("nope".into());
     let out = t.call(c).await.unwrap();
-    assert!(out.body.content.contains("没有叫"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("fixer"),
-        "该列可选项：{}",
-        out.body.content
-    );
+    assert!(out.body().contains("没有叫"), "{}", out.body());
+    assert!(out.body().contains("fixer"), "该列可选项：{}", out.body());
 }
 
 /// 给**已经结束**的 task 递话要被拒：`once` 跑完就退出，没人会再读 inbox ——
@@ -816,11 +800,7 @@ async fn send_to_a_finished_task_is_rejected() {
     t.ids = vec!["done-1".into()];
     t.text = Some("再补一句".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert!(
-        out.body.content.contains("已经结束"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("已经结束"), "{}", out.body());
     assert!(
         !children_for(&c).join("done-1/inbox.jsonl").exists(),
         "被拒的话不该落进 inbox"
@@ -857,7 +837,7 @@ async fn a_held_lease_means_the_task_is_still_running() {
 
     let t = base_task(Action::List);
     let out = t.call(ctx(&dir)).await.unwrap();
-    assert!(out.body.content.contains("running"), "{}", out.body.content);
+    assert!(out.body().contains("running"), "{}", out.body());
     drop(lease);
 
     // 锁释放之后 → ended。
@@ -870,7 +850,7 @@ async fn a_held_lease_means_the_task_is_still_running() {
     for _ in 0..100 {
         let t = base_task(Action::List);
         let out = t.call(ctx(&dir)).await.unwrap();
-        if out.body.content.contains("ended") {
+        if out.body().contains("ended") {
             ended = true;
             break;
         }
@@ -910,14 +890,10 @@ async fn wait_on_a_resident_returns_the_next_reply() {
     t.ids = vec!["r-1".into()];
     t.timeout_seconds = Some(5);
     let out = t.call(ctx(&dir)).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(out.body.content.contains("新回答"), "{}", out.body.content);
-    assert!(!out.body.content.contains("旧回答"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("3 tokens"),
-        "{}",
-        out.body.content
-    );
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("新回答"), "{}", out.body());
+    assert!(!out.body().contains("旧回答"), "{}", out.body());
+    assert!(out.body().contains("3 tokens"), "{}", out.body());
 }
 
 #[tokio::test]
@@ -963,7 +939,7 @@ echo '{"answer":"complete"}'"#,
         .await
         .unwrap()
         .unwrap();
-    assert!(out.body.content.contains("complete"), "{out:?}");
+    assert!(out.body().contains("complete"), "{out:?}");
 }
 
 /// 常驻 agent 没新回答 → 超时回“现在 idle”（带进度），**不能**挂死也不能报错。
@@ -978,13 +954,9 @@ async fn wait_on_an_idle_resident_times_out_with_progress() {
     t.ids = vec!["r-1".into()];
     t.timeout_seconds = Some(1);
     let out = t.call(ctx(&dir)).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(out.body.content.contains("idle"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("task send"),
-        "{}",
-        out.body.content
-    );
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("idle"), "{}", out.body());
+    assert!(out.body().contains("task send"), "{}", out.body());
 }
 
 /// `info` 对**已结束**的 task 要给出最终答复 + usage——不只是轨迹尾巴。
@@ -997,17 +969,9 @@ async fn info_of_a_finished_task_includes_the_answer() {
     let mut t = base_task(Action::Info);
     t.id = Some("t-1".into());
     let out = t.call(ctx(&dir)).await.unwrap();
-    assert!(out.body.content.contains("结果"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("最终答复"),
-        "{}",
-        out.body.content
-    );
-    assert!(
-        out.body.content.contains("2 tokens"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("结果"), "{}", out.body());
+    assert!(out.body().contains("最终答复"), "{}", out.body());
+    assert!(out.body().contains("2 tokens"), "{}", out.body());
 }
 
 /// 超长答复要剪：不把上下文（或 TUI 面板）撑爆，并告诉人原文在哪。
@@ -1035,11 +999,7 @@ async fn wait_on_a_dead_resident_says_so() {
     t.timeout_seconds = Some(5);
     let out = t.call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Failed);
-    assert!(
-        out.body.content.contains("进程已经不在"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("进程已经不在"), "{}", out.body());
 }
 
 /// `send`：投到目标会话的 `inbox.jsonl`（读端是那个进程的 `drain_inbox_file`）。
@@ -1293,7 +1253,7 @@ async fn send_reaches_lead_and_siblings_through_the_session_tree() {
     t.ids = vec!["lead".into()];
     t.text = Some("修好了 3 条".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert!(!out.body.content.contains("找不到"), "{}", out.body.content);
+    assert!(!out.body().contains("找不到"), "{}", out.body());
     let raw = std::fs::read_to_string(lead.join("inbox.jsonl")).unwrap();
     assert!(raw.contains("修好了 3 条"), "父会话的 inbox：{raw}");
     assert!(raw.contains("\"c03\""), "发送方该是 c03：{raw}");
@@ -1303,7 +1263,7 @@ async fn send_reaches_lead_and_siblings_through_the_session_tree() {
     t.ids = vec!["c04".into()];
     t.text = Some("c05 我占了，你别动".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert!(!out.body.content.contains("找不到"), "{}", out.body.content);
+    assert!(!out.body().contains("找不到"), "{}", out.body());
     let raw = std::fs::read_to_string(sibling.join("inbox.jsonl")).unwrap();
     assert!(raw.contains("c05 我占了"), "兄弟的 inbox：{raw}");
 
@@ -1312,11 +1272,7 @@ async fn send_reaches_lead_and_siblings_through_the_session_tree() {
     t.ids = vec!["no-such-agent".into()];
     t.text = Some("hi".into());
     let out = t.call(c).await.unwrap();
-    assert!(
-        out.body.content.contains("找不到"),
-        "该报找不到：{}",
-        out.body.content
-    );
+    assert!(out.body().contains("找不到"), "该报找不到：{}", out.body());
 }
 
 /// 同名 spawn 直接报错（覆盖句柄 = 前一个进程变孤儿，`wait` 还会打到错的那个上）。
@@ -1332,11 +1288,7 @@ async fn spawn_refuses_a_duplicate_name() {
     let second = spawn_task(&pie, "same");
     let out = second.call(c.clone()).await.unwrap();
     assert_eq!(out.status, Status::Failed);
-    assert!(
-        out.body.content.contains("已经有个叫 same"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("已经有个叫 same"), "{}", out.body());
 
     // 收尾
     let mut k = base_task(Action::Cancel);
@@ -1393,11 +1345,7 @@ async fn spawn_wait_and_list_round_trip() {
 
     let out = spawn_task(&pie, "t-1").call(c.clone()).await.unwrap();
     assert_eq!(out.status, Status::Success);
-    assert!(
-        out.body.content.contains("t-1 started"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("t-1 started"), "{}", out.body());
 
     let wait = Task {
         action: Action::Wait,
@@ -1417,16 +1365,8 @@ async fn spawn_wait_and_list_round_trip() {
     .call(c.clone())
     .await
     .unwrap();
-    assert!(
-        wait.body.content.contains("做完了"),
-        "{}",
-        wait.body.content
-    );
-    assert!(
-        wait.body.content.contains("1 tokens"),
-        "{}",
-        wait.body.content
-    );
+    assert!(wait.body().contains("做完了"), "{}", wait.body());
+    assert!(wait.body().contains("1 tokens"), "{}", wait.body());
 
     let list = Task {
         action: Action::List,
@@ -1446,8 +1386,8 @@ async fn spawn_wait_and_list_round_trip() {
     .call(c)
     .await
     .unwrap();
-    assert!(list.body.content.contains("t-1"), "{}", list.body.content);
-    assert!(list.body.content.contains("done"), "{}", list.body.content);
+    assert!(list.body().contains("t-1"), "{}", list.body());
+    assert!(list.body().contains("done"), "{}", list.body());
 }
 
 /// `status` 的实质是读它的轨迹尾巴：最后一条 assistant 的工具调用 + 它说的话。
@@ -1519,13 +1459,9 @@ async fn wait_with_a_limit_reports_still_running() {
     .await
     .unwrap();
     assert_eq!(out.status, Status::Success, "超时只是“还在跑”，不是失败");
-    assert!(out.body.content.contains("还在跑"), "{}", out.body.content);
+    assert!(out.body().contains("还在跑"), "{}", out.body());
     // 带上进度就省一次 info 往返（这里还没写出轨迹，所以提示里会提 info）
-    assert!(
-        out.body.content.contains("task info"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("task info"), "{}", out.body());
 
     // 收尾：别把这条长活留着
     let _ = Task {
@@ -1572,7 +1508,7 @@ async fn failed_child_reports_stderr_tail() {
     .await
     .unwrap();
     assert_eq!(wait.status, Status::Failed);
-    assert!(wait.body.content.contains("崩了"), "{}", wait.body.content);
+    assert!(wait.body().contains("崩了"), "{}", wait.body());
 }
 
 /// 池子满了**排队**（不失败）：列表看得到、**不建目录**、取消只是出队。
@@ -1585,39 +1521,27 @@ async fn max_workers_queues_instead_of_failing() {
     let mut a = spawn_task(&pie, "w1");
     a._max_workers = Some(1);
     let out = a.call(c.clone()).await.unwrap();
-    assert!(
-        out.body.content.contains("w1 started"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("w1 started"), "{}", out.body());
 
     let mut b = spawn_task(&pie, "w2");
     b._max_workers = Some(1);
     let out = b.call(c.clone()).await.unwrap();
     // **排队是 Ok**：调用方该看文字，不该把“满了”当成错误去重试
     assert_eq!(out.status, Status::Success);
-    assert!(
-        out.body.content.contains("w2 queued"),
-        "{}",
-        out.body.content
-    );
-    assert!(out.body.content.contains("第 1 位"), "{}", out.body.content);
+    assert!(out.body().contains("w2 queued"), "{}", out.body());
+    assert!(out.body().contains("第 1 位"), "{}", out.body());
     // 排队项**只在内存里**：没目录（写进账本会留下半个 runtime 记录，列表就开始骗人）
     assert!(!dir.join("children").join("w2").exists());
 
     let out = base_task(Action::List).call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("queued"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("池子：1/1"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("queued"), "{}", out.body());
+    assert!(out.body().contains("池子：1/1"), "{}", out.body());
 
     // 取消排队项 = 出队（**绝不能 killpg(0)**：pid 0 是“我自己所在的进程组”）
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["w2".into()];
     let out = k.call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("已出队"), "{}", out.body.content);
+    assert!(out.body().contains("已出队"), "{}", out.body());
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["w1".into()];
@@ -1648,7 +1572,7 @@ async fn a_freed_slot_starts_the_next_queued_worker() {
         let mut s = base_task(Action::Info);
         s.id = Some("w2".into());
         let out = s.call(c.clone()).await.unwrap();
-        if out.body.content.contains("running") {
+        if out.body().contains("running") {
             started = true;
             break;
         }
@@ -1683,11 +1607,11 @@ async fn wait_without_id_returns_the_first_to_finish() {
     let mut w = base_task(Action::Wait);
     w.timeout_seconds = Some(10);
     let out = w.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(out.body.content.contains("fast"), "{}", out.body.content);
-    assert!(out.body.content.contains("快的"), "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("fast"), "{}", out.body());
+    assert!(out.body().contains("快的"), "{}", out.body());
     // 顺手告诉调用方还有谁在跑（不然它得再发一次 list）
-    assert!(out.body.content.contains("池子"), "{}", out.body.content);
+    assert!(out.body().contains("池子"), "{}", out.body());
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["slow".into()];
@@ -1700,11 +1624,7 @@ async fn wait_without_id_on_an_empty_pool_says_so() {
     let dir = tmp("wait-any-empty");
     let out = base_task(Action::Wait).call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Failed);
-    assert!(
-        out.body.content.contains("没有 task"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("没有 task"), "{}", out.body());
 }
 
 /// `wait` 点**两个 id** = 只看这两个：谁先到先说谁（其它 task 与池子状态不干扰）。
@@ -1725,9 +1645,9 @@ async fn wait_on_several_ids_returns_the_first_to_finish() {
     w.ids = vec!["fast".into(), "slow".into()];
     w.timeout_seconds = Some(10);
     let out = w.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(out.body.content.contains("fast"), "{}", out.body.content);
-    assert!(out.body.content.contains("快的"), "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("fast"), "{}", out.body());
+    assert!(out.body().contains("快的"), "{}", out.body());
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["slow".into()];
@@ -1757,14 +1677,10 @@ async fn wait_all_returns_every_answer() {
     w.all = true;
     w.timeout_seconds = Some(10);
     let out = w.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(
-        out.body.content.contains("2 条都到下一步"),
-        "{}",
-        out.body.content
-    );
-    assert!(out.body.content.contains("一"), "{}", out.body.content);
-    assert!(out.body.content.contains("二"), "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("2 条都到下一步"), "{}", out.body());
+    assert!(out.body().contains("一"), "{}", out.body());
+    assert!(out.body().contains("二"), "{}", out.body());
 }
 
 /// `all = true` 超时：**不是失败**，返回“已完成 + 还没到”两段 —— 卡住的子 agent
@@ -1788,17 +1704,9 @@ async fn wait_all_times_out_with_a_report_not_a_failure() {
     w.timeout_seconds = Some(1);
     let out = w.call(c.clone()).await.unwrap();
     assert_eq!(out.status, Status::Success, "超时只是“报告”，不是失败");
-    assert!(
-        out.body.content.contains("1/2 条到齐"),
-        "{}",
-        out.body.content
-    );
-    assert!(out.body.content.contains("快的"), "{}", out.body.content);
-    assert!(
-        out.body.content.contains("还没到：slow"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("1/2 条到齐"), "{}", out.body());
+    assert!(out.body().contains("快的"), "{}", out.body());
+    assert!(out.body().contains("还没到：slow"), "{}", out.body());
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["slow".into()];
@@ -1814,11 +1722,7 @@ async fn wait_on_ids_that_do_not_exist_says_so() {
     w.timeout_seconds = Some(1);
     let out = w.call(ctx(&dir)).await.unwrap();
     assert_eq!(out.status, Status::Failed);
-    assert!(
-        out.body.content.contains("没有这些 task"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("没有这些 task"), "{}", out.body());
 }
 
 /// `id` 与 `ids` 是**并集**且去重（老的调用只给 `id`，新的可以只给 `ids`，两个都给不重复等）。
@@ -1874,14 +1778,14 @@ async fn wait_on_a_queued_task_follows_it_through_the_queue() {
     let mut b = spawn_task(&exe, "w2");
     b._max_workers = Some(1);
     let out = b.call(c.clone()).await.unwrap();
-    assert!(out.body.content.contains("queued"), "{}", out.body.content);
+    assert!(out.body().contains("queued"), "{}", out.body());
 
     let mut w = base_task(Action::Wait);
     w.ids = vec!["w2".into()];
     w.timeout_seconds = Some(15);
     let out = w.call(c).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert!(out.body.content.contains("慢的"), "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert!(out.body().contains("慢的"), "{}", out.body());
     let roots = std::fs::read_to_string(dir.join("roots")).unwrap();
     let pair = format!("{}|{}\n", storage.root.display(), storage.global.display());
     assert_eq!(roots, pair.repeat(2));
@@ -1909,11 +1813,7 @@ async fn wait_on_unknown_id_is_a_failure_not_a_panic() {
     .await
     .unwrap();
     assert_eq!(out.status, Status::Failed);
-    assert!(
-        out.body.content.contains("没有这个 task"),
-        "{}",
-        out.body.content
-    );
+    assert!(out.body().contains("没有这个 task"), "{}", out.body());
 }
 
 // 常驻 agent 收到 SIGINT 后仍需接受下一次 cancel 或 exit。普通 sleep 会在
@@ -1927,7 +1827,7 @@ async fn spawn_resident_fixture(dir: &Path, c: &Ctx, name: &str) {
 exec sleep 5"#,
     );
     let out = spawn_task(&exe, name).call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
     let ready = dir.join(format!("{name}.ready"));
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !ready.exists() {
@@ -1963,9 +1863,9 @@ async fn cancel_kills_the_child_process_group() {
     .await
     .unwrap();
     assert!(
-        out.body.content.contains("已打断当前回合"),
+        out.body().contains("已打断当前回合"),
         "cancel 现在是温和的（SIGINT，进程不退）：{}",
-        out.body.content
+        out.body()
     );
 
     // 真收摊得 `exit`（SIGKILL）
@@ -1987,7 +1887,7 @@ async fn cancel_kills_the_child_process_group() {
     .call(c.clone())
     .await
     .unwrap();
-    assert!(out.body.content.contains("已结束"), "{}", out.body.content);
+    assert!(out.body().contains("已结束"), "{}", out.body());
 
     let wait = Task {
         action: Action::Wait,
@@ -2053,26 +1953,19 @@ async fn cancel_handles_several_ids_and_reports_each() {
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["one".into(), "two".into()];
     let out = k.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    let lines: Vec<&str> = out.body.content.lines().collect();
-    assert_eq!(lines.len(), 2, "每条一行：{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    let body = out.body();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "每条一行：{}", out.body());
     assert!(lines[0].starts_with("one 已打断当前回合"), "{}", lines[0]);
     assert!(lines[1].starts_with("two 已打断当前回合"), "{}", lines[1]);
 
     let mut k = base_task(Action::Cancel);
     k.ids = vec!["one".into(), "nope".into()];
     let out = k.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Failed, "{}", out.body.content);
-    assert!(
-        out.body.content.contains("one 已打断当前回合"),
-        "{}",
-        out.body.content
-    );
-    assert!(
-        out.body.content.contains("没有这个 task: nope"),
-        "{}",
-        out.body.content
-    );
+    assert_eq!(out.status, Status::Failed, "{}", out.body());
+    assert!(out.body().contains("one 已打断当前回合"), "{}", out.body());
+    assert!(out.body().contains("没有这个 task: nope"), "{}", out.body());
 
     // 收尾：别把这两条长活留着
     let mut x = base_task(Action::Exit);
@@ -2092,9 +1985,10 @@ async fn exit_handles_several_ids_and_reports_each() {
     let mut x = base_task(Action::Exit);
     x.ids = vec!["one".into(), "two".into()];
     let out = x.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    let lines: Vec<&str> = out.body.content.lines().collect();
-    assert_eq!(lines.len(), 2, "每条一行：{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    let body = out.body();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "每条一行：{}", out.body());
     assert!(lines[0].starts_with("one 已结束（SIGKILL"), "{}", lines[0]);
     assert!(lines[1].starts_with("two 已结束（SIGKILL"), "{}", lines[1]);
 
@@ -2102,12 +1996,8 @@ async fn exit_handles_several_ids_and_reports_each() {
     let mut x = base_task(Action::Exit);
     x.ids = vec!["one".into(), "nope".into()];
     let out = x.call(c).await.unwrap();
-    assert_eq!(out.status, Status::Failed, "{}", out.body.content);
-    assert!(
-        out.body.content.contains("没有这个 task: nope"),
-        "{}",
-        out.body.content
-    );
+    assert_eq!(out.status, Status::Failed, "{}", out.body());
+    assert!(out.body().contains("没有这个 task: nope"), "{}", out.body());
 }
 
 /// `send` 点**多个目标**：同一句话**每个都递一份**（各写自己的 `inbox.jsonl`）。
@@ -2126,8 +2016,8 @@ async fn send_reaches_every_target() {
     t.ids = vec!["a".into(), "b".into()];
     t.text = Some("都看一眼 cases/07".into());
     let out = t.call(c.clone()).await.unwrap();
-    assert_eq!(out.status, Status::Success, "{}", out.body.content);
-    assert_eq!(out.body.content.lines().count(), 2, "{}", out.body.content);
+    assert_eq!(out.status, Status::Success, "{}", out.body());
+    assert_eq!(out.body().lines().count(), 2, "{}", out.body());
     for name in ["a", "b"] {
         let raw = std::fs::read_to_string(children.join(name).join("inbox.jsonl")).unwrap();
         assert!(raw.contains("都看一眼 cases/07"), "{name} 该收到：{raw}");
@@ -2138,8 +2028,8 @@ async fn send_reaches_every_target() {
     t.ids = vec!["a".into(), "nope".into()];
     t.text = Some("第二句".into());
     let out = t.call(c).await.unwrap();
-    assert_eq!(out.status, Status::Failed, "{}", out.body.content);
-    assert!(out.body.content.contains("找不到"), "{}", out.body.content);
+    assert_eq!(out.status, Status::Failed, "{}", out.body());
+    assert!(out.body().contains("找不到"), "{}", out.body());
     let raw = std::fs::read_to_string(children.join("a").join("inbox.jsonl")).unwrap();
     assert!(raw.contains("第二句"), "{raw}");
 }
@@ -2158,7 +2048,7 @@ echo '{"answer":"drained"}'"#,
     wait.ids = vec!["noisy".into()];
     wait.timeout_seconds = Some(5);
     let out = wait.call(c).await.unwrap();
-    assert!(out.body.content.contains("drained"), "{}", out.body.content);
+    assert!(out.body().contains("drained"), "{}", out.body());
 }
 
 #[test]
@@ -2181,8 +2071,8 @@ async fn task_stop_rejects_inline_workers() {
         let mut task = base_task(action);
         task.ids = vec!["sdk".into()];
         let out = task.call(ctx(&dir)).await.unwrap();
-        assert_eq!(out.status, Status::Failed, "{}", out.body.content);
-        assert!(out.body.content.contains("进程内"));
+        assert_eq!(out.status, Status::Failed, "{}", out.body());
+        assert!(out.body().contains("进程内"));
     }
 }
 
@@ -2207,7 +2097,7 @@ async fn parallel_spawn_cannot_overbook_one_slot() {
     for job in jobs {
         let out = job.await.unwrap();
         assert_eq!(out.status, Status::Success);
-        running += usize::from(out.body.content.contains(" started"));
+        running += usize::from(out.body().contains(" started"));
     }
     assert_eq!(running, 1);
     let tasks = c.state.get_or_init(Tasks::default);

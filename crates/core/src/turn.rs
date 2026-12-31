@@ -10,11 +10,11 @@ use crate::config::{self, FollowUpMode};
 use crate::context::Context;
 use crate::event::{Event, EventBus, Topic, TurnStatus};
 use crate::llm::{
-    Attachment, ChunkEvent, Content, ContentPart, InputAttachment, LlmClient, LlmError, LlmResult,
+    Attachment, AttachmentInfo, ChunkEvent, Content, ContentPart, LlmClient, LlmError, LlmResult,
     Message, RequestOptions, ToolCall, Usage,
 };
 use crate::sync::LockExt;
-use crate::tools::{self, Ctx, Registry, Status, ToolOutput};
+use crate::tools::{self, Ctx, Output, Registry, Status};
 use futures_util::stream::{self, StreamExt};
 use std::path::Path;
 
@@ -593,7 +593,7 @@ impl Ctx {
                 parts.push(ContentPart::Text(format!(
                     "工作区文件（需要时使用 read 读取）：{name:?}"
                 )));
-                metadata.push(InputAttachment {
+                metadata.push(AttachmentInfo {
                     id: String::new(),
                     name,
                     mime: "workspace".into(),
@@ -664,16 +664,25 @@ impl Ctx {
     pub(crate) fn settle_output(
         &self,
         call: &ToolCall,
-        out: &mut ToolOutput,
-    ) -> (Vec<InputAttachment>, Vec<Attachment>) {
+        out: &mut Output,
+    ) -> (Vec<AttachmentInfo>, Vec<Attachment>) {
         out.take_attachments(&self.config, &call.function.name);
-        let mut previews = std::mem::take(&mut out.previews);
+        let mut previews = Vec::new();
+        for mut file in std::mem::take(&mut out.previews) {
+            if file.document() {
+                previews.push(AttachmentInfo::document_card(
+                    &file.path, &file.mime, file.size,
+                ));
+            } else if self.store_file(&mut file).is_ok() {
+                previews.push(file.preview());
+            }
+        }
         let mut delivered = Vec::new();
         for mut file in std::mem::take(&mut out.attachments) {
             if file.document()
                 && (!self.config.files.api || self.config.files.purpose == config::DocPurpose::Off)
             {
-                previews.push(InputAttachment::document_card(
+                previews.push(AttachmentInfo::document_card(
                     &file.path, &file.mime, file.size,
                 ));
                 continue;
@@ -731,17 +740,15 @@ impl Turn {
                 let denied = args.is_err();
                 let mut executed = false;
                 let mut out = match args {
-                    Err(reason) => ToolOutput::failure(format!("[策略拒绝] {reason}")),
-                    Ok(_) if self.cancel.is_cancelled() => {
-                        ToolOutput::text(CANCEL_TEXT).cancelled()
-                    }
+                    Err(reason) => Output::failure(format!("[策略拒绝] {reason}")),
+                    Ok(_) if self.cancel.is_cancelled() => Output::text(CANCEL_TEXT).cancelled(),
                     Ok(args) => match serde_json::from_str::<Value>(&args) {
-                        Err(_) => ToolOutput::failure(format!(
+                        Err(_) => Output::failure(format!(
                             "[参数解析失败] 模型返回了非法 JSON: {}",
                             args.chars().take(500).collect::<String>()
                         )),
                         Ok(v) if !v.is_object() => {
-                            ToolOutput::failure("[参数解析失败] 工具参数需要 JSON 对象")
+                            Output::failure("[参数解析失败] 工具参数需要 JSON 对象")
                         }
                         Ok(args) => {
                             let mut ctx = self.ctx.clone();
@@ -750,26 +757,25 @@ impl Turn {
                             let result = self.registry.dispatch(&name, &args, ctx).await;
                             // 未注册的工具没有执行，结果事件只读。
                             executed = result.is_ok() || self.registry.get(&name).is_some();
-                            result
-                                .unwrap_or_else(|e| ToolOutput::failure(format!("[工具错误] {e}")))
+                            result.unwrap_or_else(|e| Output::failure(format!("[工具错误] {e}")))
                         }
                     },
                 };
                 if out.status == Status::Cancelled {
-                    out = ToolOutput::text(CANCEL_TEXT).cancelled();
+                    out = Output::text(CANCEL_TEXT).cancelled();
                 }
                 if bus.interested(Topic::ToolCompleted) {
                     let writable = executed && out.status != Status::Cancelled;
                     let status = if denied { "denied" } else { out.status.label() };
                     let data = json!({
                         "call_id": call.id, "origin": origin, "name": name,
-                        "status": status, "text": out.body.content,
+                        "status": status, "text": out.body(),
                     });
                     if let Ok(mut result) = bus.dispatch(Topic::ToolCompleted, data, writable)
                         && writable
                         && let Value::String(text) = result.data["text"].take()
                     {
-                        out.body.content = text;
+                        out.content = text.into();
                     }
                 }
                 (call, out)
@@ -796,7 +802,7 @@ impl Turn {
     }
 }
 
-impl ToolOutput {
+impl Output {
     fn message(mut self, call: &ToolCall, ctx: &Ctx) -> Message {
         // 附件和状态由宿主消费，在序列化正文之前取出。
         let name = &call.function.name;
@@ -812,7 +818,7 @@ impl ToolOutput {
                 parts.into_iter().map(ContentPart::Attachment).collect(),
             ));
         }
-        msg.spill = self.body.spill;
+        msg.spill = self.spill;
         msg
     }
 }

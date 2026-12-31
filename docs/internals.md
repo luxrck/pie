@@ -31,7 +31,7 @@ pie/
 │   ├── llm/          # OpenAI 兼容客户端（reqwest + 手写 SSE，**无 SDK**）+ 重试 + Files API + 余额
 │   ├── state.rs      # State 管理可持久化的 JSON 和进程内的类型化对象
 │   ├── repl/         # PythonRepl、长活宿主 host.rs 与 IPython 驱动 driver.py
-│   ├── tools/        # 工具层：Tool trait + Registry + 核心工具 + 子进程管线（grouped / collect）
+│   ├── tools/        # 工具层：Operation trait + Registry + 核心工具 + 子进程管线（grouped / collect）
 │   │   ├── mod.rs    #   模块根：`pub use self::core::*` 兜住旧路径（`crate::tools::X` 不变）
 │   │   ├── header.rs #   工具结果的 `header! { … }` 头区，负责渲染、解析和提取宿主字段
 │   │   ├── core/     #   核心工具：read / edit / writ / bash 各一个文件 + `text.rs`（跨工具共用）
@@ -128,8 +128,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 - **一个工具 = 一个结构体**：字段即参数、doc 首行即 `function.description`、非 `Option<T>` 即必填、
   `#[schemars(skip)]` 即私有参数；schema 由 `#[derive(Deserialize, JsonSchema)]` 派生，**没有自写宏**。
-  加工具 = 写结构体 + `impl Tool` + `Registry::new()` 里加一行 `.tool::<T>("名字")`。
-- 实现**直接写在 `impl Tool` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
+  加工具 = 写结构体 + `impl Operation` + `Registry::new()` 里加一行 `.tool::<T>("名字")`。
+- 实现**直接写在 `impl Operation` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
   只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
   模块级只留 `head_prefix` / `tail_lines` / `format_*` 这类被多个工具共用的小事（头区由 `tools/header.rs` 统一渲染和解析）。
 - **`read` 是流式扫的**（`TextScan`，2026-12-04）：逐块读 64 KiB，只留窗口里的行、边扫边数行数
@@ -140,9 +140,9 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   CRLF 在模型眼里就是 LF，它照抄的 `oldText` 只有 `\n` → 不归一化的话「跨行 oldText」在 CRLF 文件上
   必然找不到。BOM 也先剥掉（模型看不见它）、写回时原样加回。`splice_text` 里 `new` 的 `\n` 换成
   **匹配处那一行自己的**行尾，没动到的行保持原样（混行尾文件不会被洗成全 LF）。
-- **`Registry` 里的一条 = 一个工具**（`ToolDef`：名字 / 描述 / schema / 调用体），**不再叫 `Plugin`**
+- **`Registry` 里的一条 = 一个工具**（`OpDef`：名字 / 描述 / schema / 调用体），**不再叫 `Plugin`**
   （2026-12 改名，字段 `plugins` → `tools`）。归属（哪个插件/脚本注册的）仍住 `Registry.owners`，
-  **没有折进 `ToolDef`**：`owner` 有「只声明归属、工具根本没注册」的合法用法
+  **没有折进 `OpDef`**：`owner` 有「只声明归属、工具根本没注册」的合法用法
   （纯钩子插件的 `hooks` 状态、`Session` 的落盘分组），折进去要等扩展实例模型。
 - **`Ctx` 是工具和事件回调共用的执行上下文**。`ctx.session` 是只读快照。通过 `ctx.submit(Op)` 提交操作，
   不持有会话锁。立即处理与排队规则见[事件与操作](events.md)。
@@ -206,12 +206,12 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
   嵌套结构体**不能**加 doc。
 - **输出协议**（模型看到的那一侧，**只由宿主生成**）：`header! { … }` 块（可选）+ 空行 + 正文。
   动态工具（bin / wasm）交回来的是 JSON（`tools::Reply`，`docs/tool-contract.md §8`），
-  `header!` 由 `ToolOutput::to_text()` 渲染。头区的语法与解析只有一处定义
+  `header!` 由 `Output::to_text()` 渲染。头区的语法与解析只有一处定义
   `crates/core/src/tools/header.rs`（严格 JSON object、0 键不输出、1 键单行、多键多行；`render` / `split_header_body` /
   `strip_headers`）—— 它是**给模型与程序的元数据**（`lines/total/next` / `replaced` / `wrote` /
   `saved` / `exec` / `status`），不是散文；给人看的界面用 `strip_headers` 剥掉。宿主消费的键
   （`state` / `attachments`）用 `header::take` 在读的那一头就摘掉 —— 它们不是给模型看的。
-  **结局是结构化的**：`ToolOutput.status: Status`（`Success` / `Failed` / `Cancelled` /
+  **结局是结构化的**：`Output.status: Status`（`Success` / `Failed` / `Cancelled` /
   `Timeout { secs }`）→ `tool/completed` 的 `status`（界面画 ✓/✗/⏹/⏱）→ tool 消息的
   `Message.status`（`-r` 回放用）。取消与超时**不再**靠「正文 == `CANCEL_TEXT`」或 `128+信号号`
   去猜（后者与「程序自己 exit 137」不可区分，已删）。
@@ -220,11 +220,11 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 - **落盘判据：不可再生才落盘**。bash 的 stdout 进程一结束就没了 → 全文落盘 + 头区 `saved`
   （文件在就再加 `bytes`）指针（超限只留开头）；read 的内容可再生（原文件还在、自带 offset
   分页）→ 头区给 `next`（下一段的 offset），**不落盘**。
-- 工具截断超长输出后，`ToolBody.spill` 存放全文路径，写入 `Message.spill` 和日志的 `message/tool.spill`。回放从这个路径读取原文。工具输出落盘不产生压缩记录，也不影响上下文水位。
+- 工具截断超长输出后，`Output.spill` 存放全文路径，写入 `Message.spill` 和日志的 `message/tool.spill`。回放从这个路径读取原文。工具输出落盘不产生压缩记录，也不影响上下文水位。
   `context::Compaction` 只描述语义摘要与本地归档，消息和 `Session::compactions()` 共用这个类型。
-  **序列化只有一个出口 `ToolOutput::to_text()`**（头区 → `saved` 指针 → 正文）：`saved` / `bytes`
+  **序列化只有一个出口 `Output::to_text()`**（头区 → `saved` 指针 → 正文）：`saved` / `bytes`
   由它从 `body.spill` 生成、`status` 镜像也由它注入，**工具里不再手写**（以前同一件事两处表达）；
-  `ToolBody::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.call.name` = 工具名，
+  `Output::fit(ctx, full, limits)` 是截断/落盘/前缀的唯一入口（前缀 = `ctx.call.name` = 工具名，
   由 `Session` 分发时填）。没有 `Deref<Target = str>` 了：要文本调 `out.to_text()`（旧的
   `out.starts_with(…)` 得改成 `out.to_text().starts_with(…)`）。
 - 管道命令在取消或超时时需要终止进程树，否则孙进程可能一直占用输出管道。

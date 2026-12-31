@@ -413,8 +413,8 @@ pub(crate) fn diff_span(start: usize, len: usize) -> String {
     }
 }
 
-impl Tool for Edit {
-    async fn call(self, ctx: Ctx) -> ToolResult {
+impl Operation for Edit {
+    async fn call(self, ctx: Ctx) -> OpResult {
         let Self { path, edits } = self;
         let p = match super::text::write_target(super::resolve_path(&ctx, &path)) {
             Ok(p) => p,
@@ -838,12 +838,12 @@ impl Tool for Edit {
                 body.push_str("\n\n");
                 body.push_str(problem);
             }
-            return Ok(ToolOutput {
+            return Ok(Output {
                 headers: vec![
                     ("replaced".into(), json!(0)),
                     ("applied".into(), json!(false)),
                 ],
-                ..ToolOutput::text(body)
+                ..Output::text(body)
             });
         }
 
@@ -852,9 +852,9 @@ impl Tool for Edit {
         if let Err(e) = crate::storage::write_atomic(&p, out.as_bytes()) {
             return err(format!("写入失败 {path}: {e}"));
         }
-        Ok(ToolOutput {
+        Ok(Output {
             headers: vec![("replaced".into(), json!(replaced_total))],
-            ..ToolOutput::text("")
+            ..Output::text("")
         })
     }
 }

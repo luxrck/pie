@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::{Compaction, CompactionKind};
-use crate::llm::{Content, InputAttachment, Message};
+use crate::llm::{AttachmentInfo, Content, Message};
 
 /// 当前文件格式版本。
 pub const FORMAT: u32 = 4;
@@ -178,7 +178,7 @@ pub enum EntryData {
     User {
         content: Option<Content>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<InputAttachment>,
+        attachments: Vec<AttachmentInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<crate::inbox::Source>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +217,7 @@ pub enum EntryData {
         content: Option<Content>,
         status: Option<crate::tools::Status>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<InputAttachment>,
+        attachments: Vec<AttachmentInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         files: Option<Content>,
         // 工具自己截断输出时，原文指针必须和结果在同一行提交。

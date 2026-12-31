@@ -254,7 +254,7 @@ pub struct Entry {
     pub name: &'static str,
     pub description: String,
     pub parameters: Value,
-    pub call: fn(Value, ToolCtx) -> BoxFuture<ToolResult>,
+    pub call: fn(Value, ToolCtx) -> BoxFuture<OpResult>,
 }
 ```
 
@@ -263,7 +263,7 @@ pub struct Entry {
 ```rust
 enum EntryImpl {
     // 原样：Rust 结构体工具（单态化函数指针）
-    Static { call: fn(Value, ToolCtx) -> BoxFuture<ToolResult> },
+    Static { call: fn(Value, ToolCtx) -> BoxFuture<OpResult> },
     // 新增：Python 回调
     Python { callback: Py<PyAny>, arg_types: ..., /* 供返回/异常桥接 */ },
 }
@@ -272,7 +272,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 
 - `name: &'static str` → `String`（`names()` 返回值跟着变成 `Vec<&str>`，调用点小改）。
 - 调用：`Python::attach` → 把 args（JSON → Python dict）传进去 → 结果 `str` 直接用 / `dict` 序列化成 JSON /
-  其它类型 `str()`；Python 异常 → `ToolError(格式化文本)`（工具失败本来就文本化回传，不中断回合）。
+  其它类型 `str()`；Python 异常 → `OpError(格式化文本)`（工具失败本来就文本化回传，不中断回合）。
 - **schema 来源**两选一（先做①）：① 显式给 JSON schema；② `@tool` 装饰器从 `inspect.signature` +
   类型注解 + docstring 推导（对齐旧纯 Python 版 `@tool()` 的 `parameters` 推导）。
 - 线程语义要写清：Python 函数在 **tokio worker 线程**上调用（持 GIL），阻塞式 I/O 会占住一个 worker；
@@ -284,7 +284,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 |---|---|---|
 | `Option<T>` | `T \| None` | `reserved_tokens: Option<i64>`：`None` ↔ Python `None`；配置侧 `"auto"` 映射为 `None` |
 | `compact()` 返回值 | `int` | 被摘要替换的消息数，无变化时为 0 |
-| `LlmError` / `ConfigError` | 异常层级：`PieError` → `LlmError`（带 `.status`）/ `ConfigError` / `ToolError` | `status()` / `retryable()` 暴露成属性 |
+| `LlmError` / `ConfigError` | 异常层级：`PieError` → `LlmError`（带 `.status`）/ `ConfigError` / `OpError` | `status()` / `retryable()` 暴露成属性 |
 | `PathBuf` | `str`（`os.fspath` 兼容） | 读写都走 `os.PathLike` |
 | `Message` / `Usage` | `dict` | 字段名保持 JSONL 原名（`tool_call_id` 而非 `toolCallId`） |
 | `Config.api_key` | ⚠️ `repr` 打码；默认值是**空串**（不内置 key，靠 `OPENAI_API_KEY` 兜底） | 文档与 `Config.load()` 都要提示 |
@@ -326,7 +326,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 |---|---|
 | Rust 单测 | 现有的 118 项保持不变（`cargo test`）——M0 的验收就是「一个不挂」 |
 | 绑定单测（不联网） | `pie` 侧 `Config.base_url` 指向**本地假 SSE 服务器**：pytest 里用 `http.server` 回放固定 chunk（tool_calls → 文本 → `[DONE]`）→ 端到端跑 aturn |
-| 工具/事件桥接 | 断言 `Event` 序列、Python 自定义工具被调用、异常 → `ToolError` 文本 |
+| 工具/事件桥接 | 断言 `Event` 序列、Python 自定义工具被调用、异常 → `OpError` 文本 |
 | 契约测试 | 与旧纯 Python `pie` 包对拍：同一台假服务器、同一任务 → 相同工具调用与文件布局（**该包已于 2026-09-23 删除，此路不再可行**；工具 schema 逐字对拍那条先例也随 `fixtures/` 移除） |
 | 共享资产 | 「Rust 写会话 → Python 读」/「Python 写 → Rust 读」双向（已有 session 契约测试，扩到绑定） |
 | GIL 行为 | 起两条 Python 线程：一条跑 `aturn`（慢假服务器），另一条 `time.sleep` 计数 → 验证没被冻住 |
@@ -517,7 +517,7 @@ answer = await task
 
 ### M3：Python 工具（2026-09-23）
 
-- **核心一侧**：`Entry` 的名字改 `String`、调用体换成 `CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<ToolResult>>`
+- **核心一侧**：`Entry` 的名字改 `String`、调用体换成 `CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<OpResult>>`
   （内置工具包 `erased::<T>` 的 fn 指针，Python 工具包绑定给的回调）→ **两条路共用同一条分发链**，
   模型看不出区别；`Debug` 手写（`dyn Fn` 不是 Debug）。
 - **schema 在 Python 侧算**（`pie/_tool.py` 的 `tool()` / `_type_to_schema`，与旧纯 Python 版**逐字同款**）：

@@ -46,7 +46,7 @@ create_exception!(
 );
 create_exception!(pie, ConfigError, PieError, "配置读取 / 保存失败");
 create_exception!(pie, LlmError, PieError, "模型请求失败（实例上带 .status）");
-create_exception!(pie, ToolError, PieError, "工具执行失败");
+create_exception!(pie, OpError, PieError, "工具执行失败");
 
 /// 会话正忙（同一个 session 上重入 `aturn`，或回合进行中读 `messages`）。
 pub(crate) fn busy_error() -> PyErr {
@@ -450,6 +450,6 @@ fn _pie_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PieError", py.get_type::<PieError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;
     m.add("LlmError", py.get_type::<LlmError>())?;
-    m.add("ToolError", py.get_type::<ToolError>())?;
+    m.add("OpError", py.get_type::<OpError>())?;
     Ok(())
 }

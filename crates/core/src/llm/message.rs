@@ -82,8 +82,8 @@ impl Attachment {
             _ => Some(Purpose::UserData),
         }
     }
-    pub(crate) fn preview(&self) -> InputAttachment {
-        InputAttachment {
+    pub(crate) fn preview(&self) -> AttachmentInfo {
+        AttachmentInfo {
             id: self
                 .path
                 .file_name()
@@ -297,7 +297,7 @@ pub struct Message {
     pub tool_files: Option<Content>,
     /// Local display metadata. Never included in the model request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<InputAttachment>,
+    pub attachments: Vec<AttachmentInfo>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
@@ -370,7 +370,7 @@ pub struct Message {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputAttachment {
+pub struct AttachmentInfo {
     pub id: String,
     pub name: String,
     pub mime: String,

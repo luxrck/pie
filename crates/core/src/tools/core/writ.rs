@@ -17,8 +17,8 @@ pub struct Writ {
     pub content: String,
 }
 
-impl Tool for Writ {
-    async fn call(self, ctx: Ctx) -> ToolResult {
+impl Operation for Writ {
+    async fn call(self, ctx: Ctx) -> OpResult {
         let Self { path, content } = self;
         let p = match super::text::write_target(super::resolve_path(&ctx, &path)) {
             Ok(p) => p,
@@ -34,12 +34,12 @@ impl Tool for Writ {
         }
         // 原子写：写到一半崩 / 盘满不能把旧内容也弄没了（`fs::write` 是就地截断）。
         match crate::storage::write_atomic(&p, content.as_bytes()) {
-            Ok(()) => Ok(ToolOutput {
+            Ok(()) => Ok(Output {
                 headers: vec![
                     ("wrote".into(), json!(content.chars().count())),
                     ("lines".into(), json!(content.matches('\n').count() + 1)),
                 ],
-                ..ToolOutput::text("")
+                ..Output::text("")
             }),
             Err(e) => err(format!("写入失败 {path}: {e}")),
         }

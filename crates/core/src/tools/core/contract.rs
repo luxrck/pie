@@ -1,6 +1,6 @@
-//! **一次工具调用的契约**：参数上限、执行上下文（[`Ctx`]）、正文与出参（[`ToolBody`] /
-//! [`ToolOutput`] / [`Status`] / [`Attachment`]）、失败（[`ToolError`]），以及「一个工具 =
-//! 一个结构体」的 [`Tool`] trait 与它的类型擦除产物（[`ToolDef`] / [`CallFn`] / [`ToolHandle`]）。
+//! **一次工具调用的契约**：参数上限、执行上下文（[`Ctx`]）、正文与出参（
+//! [`Output`] / [`Status`] / [`Attachment`]）、失败（[`OpError`]），以及「一个工具 =
+//! 一个结构体」的 [`Operation`] trait 与它的类型擦除产物（[`OpDef`] / [`CallFn`] / [`ToolHandle`]）。
 //!
 //! 从 `core/mod.rs` 拆出来（那里只留门面）：注册表在 [`super::registry`]，`--tools` 的
 //! spec 解析在 `crate::tools::spec`。这里只留「一次调用要过的东西」——四个工具、注册表、
@@ -16,7 +16,7 @@ use super::registry::Registry;
 use crate::config::{self, Config};
 pub use crate::ctx::{Ctx, SessionView};
 pub use crate::llm::Attachment;
-use crate::llm::{InputAttachment, Purpose};
+use crate::llm::{AttachmentInfo, Purpose};
 use crate::tools::header;
 pub use crate::tools::header::Header;
 
@@ -124,30 +124,15 @@ pub(crate) fn take_timeout_param(args: &mut Value) -> Option<i64> {
     secs
 }
 
-/// 工具的正文：一段文本 + 「全文太长已落盘」时的指针。
-///
-/// `content` 永远是**正文本身**（没落盘 = 全文；落盘 = 头段预览）。
-/// ⚠ **指向落盘件的行不进这里**：`saved` 键由 [`ToolOutput::to_text`] 从 `spill`
-/// 生成 —— 指针只有一个来源（以前是构造点手写、拼进正文，同一件事两处表达）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolBody {
-    pub content: String,
-    /// 落盘全文的路径（`None` = 这次没落盘：没超限，或超限但落盘失败）
-    pub spill: Option<PathBuf>,
-}
-
-impl ToolBody {
+impl Output {
     /// 超限就落盘、正文只留头段预览；没超限就是全文。
     ///
     /// 判据是**不可再生才落盘**，所以只能由工具自己调 —— 只有它知道这次输出可不可再生
     /// （`bash` 的 stdout 进程一结束就没了；`read` 的内容原文件还在，所以它自己截断、不走这里）。
     /// 落盘失败 → 保留全文、`spill: None`（**不写假指针**去骗模型说「有文件可读」）。
-    pub fn fit(ctx: &Ctx, full: &str, limits: Limits) -> ToolBody {
+    pub fn fit(ctx: &Ctx, full: &str, limits: Limits) -> Self {
         let Some(head) = head_prefix(full, limits.lines, limits.bytes) else {
-            return ToolBody {
-                content: full.to_string(),
-                spill: None,
-            };
+            return Self::text(full);
         };
         // 前缀 = 工具名（`context/<名字>-<hash>`：直接翻目录时认得出是哪个工具落的）
         let prefix = if ctx.call.name.is_empty() {
@@ -172,11 +157,14 @@ impl ToolBody {
                 "\n…（输出超过上限，已截断；全文落盘失败，内容不可恢复）"
             });
         }
-        ToolBody { content, spill }
+        Self {
+            spill,
+            ..Self::text(content)
+        }
     }
 }
 
-impl InputAttachment {
+impl AttachmentInfo {
     pub(crate) fn document_card(path: &Path, mime: &str, size: u64) -> Self {
         Self {
             id: String::new(),
@@ -191,7 +179,7 @@ impl InputAttachment {
     }
 }
 
-/// 工具调用的**结局**（结构化事实；[`ToolOutput::to_text`] 会把它镜像进头区的 `status` 键）。
+/// 工具调用的**结局**（结构化事实；[`Output::to_text`] 会把它镜像进头区的 `status` 键）。
 ///
 /// 取消与超时是一等状态，不再靠「正文是否等于 CANCEL_TEXT」或「退出码是不是 128+n」去猜。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,28 +208,29 @@ impl Status {
 
 /// 工具执行的产出：**头区**（`header! { … }` 块）+ 正文 + 产出的图 + 结局。
 ///
-/// 序列化只有 [`ToolOutput::to_text`] 一个出口（头区 → 落盘指针 → 正文），消息层 / 事件层 /
+/// 序列化只有 [`Output::to_text`] 一个出口（头区 → 落盘指针 → 正文），消息层 / 事件层 /
 /// 绑定都走它。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolOutput {
+pub struct Output {
     /// 头区：`(键, JSON 值)` 有序列表（`lines` / `total` / `image` / `saved` …）。
     pub headers: Header,
-    pub body: ToolBody,
+    pub content: Value,
+    pub spill: Option<PathBuf>,
     /// 产出的图（见 [`Attachment`]）—— 会进请求体（模型看得到）
     ///
     /// 只有**内置工具**造它（`read` / `exec` 在 Rust 侧直接给）。插件（`*.sh` / `*.py`）不碰这个
     /// 类型：它们只会输出文本，所以附件写在头区的 `attachments` 键里，由
-    /// `ToolOutput::take_attachments` 在写入工具结果前提取和校验。
+    /// `Output::take_attachments` 在写入工具结果前提取和校验。
     pub attachments: Vec<Attachment>,
     /// 展示用的本地副本或文档卡片，不投递给模型。
-    pub previews: Vec<InputAttachment>,
+    pub previews: Vec<Attachment>,
     /// 这次调用**怎么结束的**（成功 / 失败 / 取消 / 超时）。
     ///
     /// **只给界面与回放**（不进 API）；头区里的 `status` 是它的镜像，由 `to_text` 自动注入。
     pub status: Status,
 }
 
-impl ToolOutput {
+impl Output {
     /// Consume plugin headers before formatting tool output. Never trust plugin-supplied MIME or size.
     pub(crate) fn take_attachments(&mut self, config: &Config, name: &str) {
         for value in header::take(&mut self.headers, "attachments") {
@@ -275,9 +264,7 @@ impl ToolOutput {
                         || config.files.purpose == config::DocPurpose::Off
                         || mode == config::DocPurpose::Off
                     {
-                        self.previews.push(InputAttachment::document_card(
-                            &file.path, &file.mime, file.size,
-                        ));
+                        self.previews.push(file);
                         continue;
                     }
                     file.purpose = if config::doc_kind(file.suffix()) == Some(config::DocKind::Data)
@@ -294,15 +281,14 @@ impl ToolOutput {
 
     /// 只有正文（没有头区、没有落盘、没有图）—— 绝大多数工具的返回。
     pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            headers: Header::new(),
-            body: ToolBody {
-                content: text.into(),
-                spill: None,
-            },
-            attachments: Vec::new(),
-            previews: Vec::new(),
-            status: Status::Success,
+        Value::String(text.into()).into()
+    }
+
+    pub fn body(&self) -> std::borrow::Cow<'_, str> {
+        match &self.content {
+            Value::Null => "".into(),
+            Value::String(text) => text.as_str().into(),
+            other => other.to_string().into(),
         }
     }
 
@@ -332,11 +318,12 @@ impl ToolOutput {
     ///   - `Success` 不写；`Failed` 只在正文为空时写 `status: "failed"`；
     ///   - `Timeout` 写 `status: "timeout"` + `timeout_secs`；`Cancelled` 总是写。
     pub fn to_text(&self) -> String {
+        let body = self.body();
         let mut headers = self.headers.clone();
         if !headers.iter().any(|(key, _)| key == "status") {
             match self.status {
                 Status::Success => {}
-                Status::Failed if self.body.content.is_empty() => {
+                Status::Failed if body.is_empty() => {
                     headers.insert(0, ("status".into(), json!("failed")));
                 }
                 Status::Failed => {}
@@ -351,7 +338,7 @@ impl ToolOutput {
                 }
             }
         }
-        if let Some(path) = &self.body.spill {
+        if let Some(path) = &self.spill {
             headers.push(("saved".into(), json!(path.display().to_string())));
             if let Ok(meta) = std::fs::metadata(path) {
                 headers.push(("bytes".into(), json!(meta.len())));
@@ -359,16 +346,35 @@ impl ToolOutput {
         }
         let block = header::render(&headers);
         if block.is_empty() {
-            self.body.content.clone()
-        } else if self.body.content.is_empty() {
+            body.into_owned()
+        } else if body.is_empty() {
             block
         } else {
-            format!("{block}\n\n{}", self.body.content)
+            format!("{block}\n\n{body}")
         }
     }
 }
 
-impl std::fmt::Display for ToolOutput {
+impl From<Value> for Output {
+    fn from(content: Value) -> Self {
+        Self {
+            content,
+            ..Default::default()
+        }
+    }
+}
+impl From<String> for Output {
+    fn from(content: String) -> Self {
+        Self::text(content)
+    }
+}
+impl From<&str> for Output {
+    fn from(content: &str) -> Self {
+        Self::text(content)
+    }
+}
+
+impl std::fmt::Display for Output {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.to_text())
     }
@@ -440,11 +446,11 @@ const RESERVED_META: [&str; 6] = [
 ];
 
 impl Reply {
-    /// 编成 [`ToolOutput`]：落盘、头区渲染全走既有那套（`ToolBody::fit` / `header::render`）。
+    /// 编成 [`Output`]：落盘、头区渲染全走既有那套（`Output::fit` / `header::render`）。
     ///
     /// `extra` = 进程的 stderr（与 `bash` 同口径：**先拼进正文再算落盘**；wasm 传空串）。
     /// `status` 由调用方定（bin = exit code、wasm = 成功）。
-    pub(crate) fn into_output(self, ctx: &Ctx, status: Status, extra: &str) -> ToolOutput {
+    pub(crate) fn into_output(self, ctx: &Ctx, status: Status, extra: &str) -> Output {
         let (mut content, spill) = match self.body {
             Body::Text(text) => (text, None),
             Body::Parts { content, spill } => (content, spill),
@@ -452,11 +458,11 @@ impl Reply {
         content.push_str(extra);
         let body = match spill {
             // 工具自己落的：认它的（不再截断、不再落第二份）
-            Some(path) => ToolBody {
-                content,
+            Some(path) => Output {
                 spill: Some(path),
+                ..Output::text(content)
             },
-            None => ToolBody::fit(ctx, &content, self.limits.unwrap_or(DYNAMIC_LIMITS)),
+            None => Output::fit(ctx, &content, self.limits.unwrap_or(DYNAMIC_LIMITS)),
         };
 
         let mut headers = Header::new();
@@ -486,32 +492,30 @@ impl Reply {
             None => {}
         }
 
-        ToolOutput {
+        Output {
             headers,
-            body,
-            attachments: Vec::new(),
-            previews: Vec::new(),
             status,
+            ..body
         }
     }
 }
 
-pub type ToolResult = Result<ToolOutput, ToolError>;
+pub type OpResult = Result<Output, OpError>;
 
 /// 工具失败：回给模型看的一句话（不是 panic）。
 #[derive(Debug)]
-pub struct ToolError(pub String);
+pub struct OpError(pub String);
 
-impl std::fmt::Display for ToolError {
+impl std::fmt::Display for OpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for ToolError {}
+impl std::error::Error for OpError {}
 
-pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, ToolError> {
-    Err(ToolError(msg.into()))
+pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, OpError> {
+    Err(OpError(msg.into()))
 }
 
 /// 工具分发返回的 future：装箱，好让注册表按名字动态分发。
@@ -571,20 +575,22 @@ pub(crate) fn resolve_path(ctx: &Ctx, path: &str) -> std::path::PathBuf {
 /// 返回 `impl Future + Send` 而不是写成 `async fn`：trait 里的 `async fn` **表达不出 `Send`**，
 /// 而注册表要把工具 future 装箱成 `dyn Future + Send`（TUI 要 spawn 整个回合）。
 /// **impl 里仍然可以写 `async fn`**，`Send` 只在 trait 里声明一次。
-pub trait Tool: serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static {
+pub trait Operation:
+    serde::de::DeserializeOwned + schemars::JsonSchema + Send + Sync + 'static
+{
     /// Optional plain text for the capabilities section. Keep this fast and side-effect free.
     fn system_note(_ctx: &super::SystemNoteContext<'_>) -> Option<String> {
         None
     }
 
-    fn call(self, ctx: Ctx) -> impl std::future::Future<Output = ToolResult> + Send;
+    fn call(self, ctx: Ctx) -> impl std::future::Future<Output = OpResult> + Send;
 }
 
-/// 泛型适配函数：每个工具实例化一份，取函数指针即完成类型擦除（**不经过 `dyn Tool`**）。
-pub(crate) fn erased<T: Tool>(args: Value, ctx: Ctx) -> BoxFuture<ToolResult> {
+/// 泛型适配函数：每个工具实例化一份，取函数指针即完成类型擦除（**不经过 `dyn Operation`**）。
+pub(crate) fn erased<T: Operation>(args: Value, ctx: Ctx) -> BoxFuture<OpResult> {
     Box::pin(async move {
         let args: T =
-            serde_json::from_value(args).map_err(|e| ToolError(format!("参数解析失败: {e}")))?;
+            serde_json::from_value(args).map_err(|e| OpError(format!("参数解析失败: {e}")))?;
         args.call(ctx).await
     })
 }
@@ -652,7 +658,7 @@ fn strip_schema_noise(value: &mut Value) {
 /// 超限只保留**开头**连续段（未超限 → `None`）。
 ///
 /// 取头部而不是尾部：`cat 大文件` / 一大段 `print`，开头才是你要看的那部分；被截掉的尾巴由
-/// 头区的 `saved` 键给出。只由 [`ToolBody::fit`] 调（不可再生的输出才走那条）。
+/// 头区的 `saved` 键给出。只由 [`Output::fit`] 调（不可再生的输出才走那条）。
 ///
 /// 两个预算各自独立、都从开头算；`0` 一律是「正文空」（与「全文落盘、正文不给」同义）。
 /// 字节预算**对第一行也生效**：一行都装不下时就在这一行里切（退到字符边界）—— 单行超长
@@ -698,14 +704,14 @@ pub(crate) fn head_prefix(
 
 /// 动态注册的调用体：内置工具包的是 `erased::<T>`（fn 指针），**插件工具**（Python / shell）包的是
 /// 一段回调（绑定侧往 Python 里再叫一次）。两条路共用同一条分发链。
-pub type CallFn = std::sync::Arc<dyn Fn(Value, Ctx) -> BoxFuture<ToolResult> + Send + Sync>;
+pub type CallFn = std::sync::Arc<dyn Fn(Value, Ctx) -> BoxFuture<OpResult> + Send + Sync>;
 
 /// 注册表里的一条：名字 + 描述 + schema + 「JSON → 调用」的调用体（类型擦除的产物）。
 ///
 /// `Clone` 是给嵌入方用的（Python 绑定要能拿一份副本建会话，见 `bindings/python`）；
 /// `Debug` 手写（`Box<dyn Fn>` 不是 `Debug`，打印成 `<call>` 就够）。
 #[derive(Clone)]
-pub struct ToolDef {
+pub struct OpDef {
     /// 工具名（`String`：插件工具的名字是运行时给的，不是 `&'static str`）。
     pub name: String,
     pub description: String,
@@ -713,9 +719,9 @@ pub struct ToolDef {
     pub call: CallFn,
 }
 
-impl std::fmt::Debug for ToolDef {
+impl std::fmt::Debug for OpDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolDef")
+        f.debug_struct("OpDef")
             .field("name", &self.name)
             .field("description", &self.description)
             .field("parameters", &self.parameters)
@@ -735,7 +741,7 @@ pub struct ToolHandle {
 }
 
 impl ToolHandle {
-    pub async fn call(&self, args: Value) -> ToolResult {
+    pub async fn call(&self, args: Value) -> OpResult {
         self.registry
             .dispatch(&self.ctx.call.name, &args, self.ctx.clone())
             .await
@@ -814,7 +820,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(miss.body.content.contains("完全一致"), "{miss}");
+        assert!(miss.body().contains("完全一致"), "{miss}");
         reg.dispatch(
             "edit",
             &json!({"path":p,"edits":[{"oldText":"a","newText":"A\r\nB"}]}),
@@ -877,7 +883,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(headers_of(&out)["applied"], false);
-        assert!(!out.body.content.contains("锚行相似度"));
+        assert!(!out.body().contains("锚行相似度"));
         assert_eq!(std::fs::read_to_string(p).unwrap(), body);
     }
 
@@ -893,7 +899,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out.body.content.contains("#2 第 2-2 行"), "{out}");
+        assert!(out.body().contains("#2 第 2-2 行"), "{out}");
     }
 
     #[tokio::test]
@@ -904,7 +910,7 @@ mod tests {
             .dispatch("read", &json!({"path":p,"_max_bytes":6}), Ctx::default())
             .await
             .unwrap();
-        assert_eq!(out.body.content, "中文");
+        assert_eq!(out.body(), "中文");
     }
 
     #[cfg(unix)]
@@ -917,9 +923,9 @@ mod tests {
             Ctx::default().in_session(&sess),
         ).await.unwrap();
         assert_eq!(out.status, Status::Timeout { secs: 1 });
-        assert!(out.body.content.len() <= 512);
+        assert!(out.body().len() <= 512);
         assert!(
-            std::fs::read_to_string(out.body.spill.unwrap())
+            std::fs::read_to_string(out.spill.unwrap())
                 .unwrap()
                 .ends_with('x')
         );
@@ -965,31 +971,29 @@ mod tests {
     }
 
     /// 解析 `to_text()` 的头区（`read` / `edit` 的断言用）。
-    fn headers_of(out: &ToolOutput) -> std::collections::BTreeMap<String, Value> {
+    fn headers_of(out: &Output) -> std::collections::BTreeMap<String, Value> {
         header::split_header_body(&out.to_text())
             .0
             .into_iter()
             .collect()
     }
 
-    /// **零输出失败**时自动注入的那行头（`ToolOutput::to_text` 生成）。
+    /// **零输出失败**时自动注入的那行头（`Output::to_text` 生成）。
     const SILENT_FAIL: &str = "header! { \"status\": \"failed\" }";
 
     /// 指针行**只有一个来源**（`body.spill`）：序列化后它的出现次数恒等于 `spill.is_some()`。
     /// 守住这条是为了防哪天有人在 `body.content` 里又拼一遍指针（那就又变成两处事实）。
     #[test]
     fn spill_pointer_comes_only_from_body_spill() {
-        let inline = ToolOutput::text("hi");
+        let inline = Output::text("hi");
         assert_eq!(inline.to_text(), "hi");
         assert_eq!(inline.to_text().matches("\"saved\"").count(), 0);
 
         // 落盘 → 头区多出 `saved`（`/tmp/raw-x` 不存在，所以没有 `bytes`）
-        let spilled = ToolOutput {
+        let spilled = Output {
             headers: vec![("exit".into(), json!(1))],
-            body: ToolBody {
-                content: "head".into(),
-                spill: Some(PathBuf::from("/tmp/raw-x")),
-            },
+            content: "head".into(),
+            spill: Some(PathBuf::from("/tmp/raw-x")),
             attachments: Vec::new(),
             previews: Vec::new(),
             status: Status::Success,
@@ -1001,12 +1005,12 @@ mod tests {
         assert_eq!(spilled.to_text().matches("\"saved\"").count(), 1);
 
         // 正文里自己写了一个「像指针」的行 → 那只是正文，不构成事实来源
-        let fake = ToolOutput::text("[工具输出全文已保存: /nope]");
-        assert!(fake.body.spill.is_none());
+        let fake = Output::text("[工具输出全文已保存: /nope]");
+        assert!(fake.spill.is_none());
         assert_eq!(fake.to_text(), "[工具输出全文已保存: /nope]");
     }
 
-    /// `ToolBody::fit`：没超限就是全文、不碰盘；超限落盘（文件名前缀 = `ctx.call.name`）
+    /// `Output::fit`：没超限就是全文、不碰盘；超限落盘（文件名前缀 = `ctx.call.name`）
     /// 且落盘的是**全文**（不是预览）。
     #[test]
     fn fit_spills_full_text_under_tool_name_prefix() {
@@ -1015,11 +1019,11 @@ mod tests {
         ctx.call.name = "bash".into();
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
 
-        let plain = ToolBody::fit(&ctx, &full, Limits::default());
-        assert_eq!(plain.content, full, "没超限 = 全文");
+        let plain = Output::fit(&ctx, &full, Limits::default());
+        assert_eq!(plain.body(), full, "没超限 = 全文");
         assert!(plain.spill.is_none(), "没超限不落盘");
 
-        let cut = ToolBody::fit(
+        let cut = Output::fit(
             &ctx,
             &full,
             Limits {
@@ -1028,11 +1032,11 @@ mod tests {
             },
         );
         assert!(
-            cut.content.starts_with("line1\nline2\nline3\n"),
+            cut.body().starts_with("line1\nline2\nline3\n"),
             "{}",
-            cut.content
+            cut.body()
         );
-        assert!(!cut.content.contains("line50"), "只留开头");
+        assert!(!cut.body().contains("line50"), "只留开头");
         let path = cut.spill.clone().expect("超限要落盘");
         assert!(
             path.file_name()
@@ -1057,7 +1061,7 @@ mod tests {
         ctx.call.name = "bash".into();
         assert!(ctx.session_dir().is_none());
         let full: String = (1..=50).map(|i| format!("line{i}\n")).collect();
-        let cut = ToolBody::fit(
+        let cut = Output::fit(
             &ctx,
             &full,
             Limits {
@@ -1066,11 +1070,11 @@ mod tests {
             },
         );
         assert!(cut.spill.is_none(), "没目录就不落盘");
-        assert!(!cut.content.contains("line50"), "只留开头");
+        assert!(!cut.body().contains("line50"), "只留开头");
         assert!(
-            cut.content.contains("没有会话目录"),
+            cut.body().contains("没有会话目录"),
             "截断了就要告诉模型全文不可恢复：{}",
-            cut.content
+            cut.body()
         );
     }
 
@@ -1268,7 +1272,7 @@ mod tests {
             let out = read(purpose, api).call(Ctx::default()).await.unwrap();
             let text = out.to_text();
             assert!(
-                out.attachments.is_empty() && matches!(&out.previews[..], [a] if a.id.is_empty()),
+                out.attachments.is_empty() && matches!(&out.previews[..], [a] if a.document()),
                 "{purpose}/{api}: {text}"
             );
             assert!(text.contains("\"purpose\": \"off\""), "{text}");
@@ -1407,7 +1411,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(headers_of(&out)["applied"], json!(false), "{out}");
-        assert!(out.body.content.contains("CRLF"), "{out}");
+        assert!(out.body().contains("CRLF"), "{out}");
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1548,9 +1552,9 @@ mod tests {
                     "lines {content:?} offset={offset:?} limit={limit:?} lines={max_lines} bytes={max_bytes}"
                 );
                 assert!(
-                    out.body.content.starts_with(&head),
+                    out.body().starts_with(&head),
                     "正文前半段该与旧算法一致：{content:?} offset={offset:?} lines={max_lines} bytes={max_bytes}\n got={:?}\n want={:?}",
-                    out.body.content,
+                    out.body(),
                     head
                 );
             }
@@ -1572,7 +1576,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(out.body.content, content.trim_end_matches('\n'), "{out}");
+        assert_eq!(out.body(), content.trim_end_matches('\n'), "{out}");
         let _ = std::fs::remove_file(&p);
 
         // 真的是二进制（非法 UTF-8）→ 与以前一样回「二进制文件」
@@ -1586,7 +1590,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(out.body.content.contains("二进制文件"), "{out}");
+        assert!(out.body().contains("二进制文件"), "{out}");
         let _ = std::fs::remove_file(&bin);
     }
 
@@ -1608,9 +1612,9 @@ mod tests {
         assert_eq!(headers_of(&out)["lines"], json!("1-2000"), "{out}");
         assert_eq!(headers_of(&out)["total"], json!(2100), "{out}");
         assert_eq!(headers_of(&out)["next"], json!(2001), "{out}");
-        assert!(out.body.content.ends_with("line2000"), "只给开头");
-        assert!(!out.body.content.contains("line2001"), "{out}");
-        assert!(out.body.spill.is_none(), "read 可再生 → 不落盘");
+        assert!(out.body().ends_with("line2000"), "只给开头");
+        assert!(!out.body().contains("line2001"), "{out}");
+        assert!(out.spill.is_none(), "read 可再生 → 不落盘");
 
         // 配置里显式写的小值仍然优先（兜底只补 `None`）
         let out = reg
@@ -1635,7 +1639,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(out.body.content, "a\nb\nc", "{out}");
+        assert_eq!(out.body(), "a\nb\nc", "{out}");
         assert!(!headers_of(&out).contains_key("next"), "{out}");
         let _ = std::fs::remove_file(&small);
 
@@ -1652,7 +1656,7 @@ mod tests {
             .unwrap();
         assert_eq!(headers_of(&out)["lines"], json!("1-1"), "{out}");
         assert_eq!(headers_of(&out)["total"], json!(1), "{out}");
-        let body = &out.body.content;
+        let body = &out.body();
         let head = body.split('\n').next().unwrap();
         assert_eq!(head.len(), 128 * 1024, "切到字节上限");
         assert!(
@@ -1673,7 +1677,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let head = out.body.content.split('\n').next().unwrap();
+        let body = out.body();
+        let head = body.split('\n').next().unwrap();
         assert!(head.len() <= 128 * 1024, "预算内：{}", head.len());
         assert_eq!(head, "中".repeat(head.len() / 3), "切在整字上");
         let _ = std::fs::remove_file(&cjk);
@@ -2516,7 +2521,7 @@ mod tests {
         assert!(body.contains("5\n") && !body.contains("6\n"), "{body}");
 
         // 但全文仍然落盘（从 `body.spill` 取回）——「取头部」丢的只是可见性，不是信息
-        let spill = out.body.spill.clone().expect("落盘 → body.spill 有值");
+        let spill = out.spill.clone().expect("落盘 → body.spill 有值");
         let full = std::fs::read_to_string(&spill).expect("落盘文件可读");
         assert!(
             full.starts_with("1\n") && full.contains("200\n"),
@@ -2587,7 +2592,7 @@ mod tests {
         let body = text.split("\n\n").nth(1).expect("有 body");
         assert!(body.starts_with("1\n"), "{body}");
         assert!(body.contains("999\n") && !body.contains("1001\n"), "{body}");
-        let spill = out.body.spill.clone().expect("超兜底要落盘");
+        let spill = out.spill.clone().expect("超兜底要落盘");
         let full = std::fs::read_to_string(&spill).expect("落盘件可读");
         assert!(full.contains("1001\n"), "落盘的是全文");
 
@@ -2636,11 +2641,11 @@ mod tests {
             .unwrap();
         assert!(out.to_text().contains("\"saved\""), "{out}");
         assert!(
-            !out.body.content.is_empty() && out.body.content.len() <= 128 * 1024,
+            !out.body().is_empty() && out.body().len() <= 128 * 1024,
             "单行不能整行放过去：正文 {} 字节",
-            out.body.content.len()
+            out.body().len()
         );
-        let spill = out.body.spill.clone().expect("超兜底要落盘");
+        let spill = out.spill.clone().expect("超兜底要落盘");
         assert_eq!(
             std::fs::read(&spill).expect("落盘件可读").len(),
             320_000,

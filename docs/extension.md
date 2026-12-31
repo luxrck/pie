@@ -237,7 +237,7 @@ def _child_session(S, config):
 1. **事件 → JSON 的映射放哪**：绑定的 `event_to_py` 是**手写**的（且比 serde 多一个 `arguments_raw`
    键）。宿主协议要成为第二个消费者 → 建议统一（给 `event.rs` 的类型加 serde 派生，绑定与宿主都吃它），
    否则两边一定会漂。
-2. **`TurnEvent::ToolCall` / `ToolResult` 加 `id`**（绑定 dict 是**加键**，兼容）。
+2. **`TurnEvent::ToolCall` / `OpResult` 加 `id`**（绑定 dict 是**加键**，兼容）。
 3. **插件里 `session.on(kind, fn)` 与绑定的 `Session.on(cb)` 签名不同**（一个两参、一个一参）：
    建议接受（宿主里那个 `S` 是「插件视角的会话代理」，不是绑定里的 `Session`），但文档写清。
 4. ✅ **已定**：插件与工具**同一个目录** `<root>/plugins/`（`~/.pie/plugins/`）——一个文件 = 一个插件，

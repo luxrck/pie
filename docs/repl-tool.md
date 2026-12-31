@@ -45,7 +45,7 @@ await cu.observe(w)  # 默认最多 150 个控件和一张窗口截图
 let repl = pie_core::repl::PythonRepl::new().init("x = 40");
 repl.execute("x += 2").await?;
 let output = repl.execute("print(x)").await?;
-assert_eq!(output.body.content.trim(), "42");
+assert_eq!(output.body().trim(), "42");
 ```
 
 注册成工具时可以设置 `description(...)`、`init(...)`、`system_note(...)`、`interpreter(...)` 和 `send_images(true)`，再调用 `.register(registry, name)`。初始化代码在每个新进程内执行一次。`emit_image(data)` 接受 PNG 或 JPEG 字节，普通 `exec` 保留预览和文件路径，`send_images(true)` 还会交给会话投递。
@@ -126,9 +126,9 @@ let pie = pie.tools(registry);
 `crates/core/src/tools/core/contract.rs`：
 
 ```rust
-pub type CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<ToolResult> + Send + Sync>;
+pub type CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<OpResult> + Send + Sync>;
 pub struct Entry { pub name: String, pub description: String, pub parameters: Value, pub call: CallFn }
-pub trait Tool { fn call(self, ctx: ToolCtx) -> impl Future<Output = ToolResult> + Send; }
+pub trait Operation { fn call(self, ctx: ToolCtx) -> impl Future<Output = OpResult> + Send; }
 ```
 
 `call` 的接收者是 `self`（**参数结构体，按值**），第二个参数永远是 `ToolCtx`。
@@ -447,7 +447,7 @@ Python 代理用 `jupyter_client.KernelManager` 起 kernel、`BlockingKernelClie
 |------|----------------|
 | `Headers\n\nBody` | 成功：直接给正文（`stdout` + `result_repr`）。异常：正文里就是 traceback。 |
 | **判成败只看第一行** | **普通异常不算失败**（否则 TUI 会把每次 traceback 标红，而 REPL 里 traceback 是常态）→ 不打 `[exit=…]`。只有**基础设施失败**（起不了解释器 / 缺 IPython / 协议错 / 被杀）才 `err(...)` → 上层 `[工具错误] {e}`。 |
-| 不可再生 → 落盘 | 单元格输出一旦被消费就没了 → 超 `_max_lines`/`_max_bytes` 时**头部截断 + 全文落盘**（`StoreType::Raw { prefix: "repl" }`），指针走 `ToolOutput.spill`——与 `bash` **逐字同款**。 |
+| 不可再生 → 落盘 | 单元格输出一旦被消费就没了 → 超 `_max_lines`/`_max_bytes` 时**头部截断 + 全文落盘**（`StoreType::Raw { prefix: "repl" }`），指针走 `Output.spill`——与 `bash` **逐字同款**。 |
 | 取消 | `ctx.cancel`：`SIGINT`（保状态）→ 宽限 → `SIGKILL`；返回 `CANCEL_TEXT` 让上层收尾。 |
 | 超时 | 同款，`timeout_seconds` 为 `Option<i64>` 秒（与 `bash` / bin / wasm 同一个参数名与缺省 120s）。 |
 | 并行 | 状态槽内的 REPL 用 `tokio::sync::Mutex` 串行化；同批 `parallel_tools` 里有多个 `repl` 调用会**排队**（顺序不保证）→ 文档写明「状态型工具建议一次一个」。 |
@@ -611,7 +611,7 @@ while True:
 
 | 文件 | 改动 |
 |------|------|
-| `crates/core/src/tools/core/contract.rs` | 新增 `Repl` 结构体 + `impl Tool`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
+| `crates/core/src/tools/core/contract.rs` | 新增 `Repl` 结构体 + `impl Operation`（参数 `code` / `timeout` / `_python` / `_max_*`）；`ToolCtx` 加 `state: Arc<SessionState>`；`SessionState`（泛型槽）；`ToolRegistry::new` 加 `.tool::<Repl>("repl")`；`tools_from_spec` 的 `BUILTINS` 加 `"repl"`；驱动脚本 `include_str!("repl_driver.py")` |
 | `crates/core/src/session.rs` | `Session` 加 `tool_state: Arc<SessionState>`；`Session::at` 初始化；`tool_call` 构造 `ToolCtx` 时带上 |
 | `crates/core/src/tools/repl_driver.py` | 新增（数据文件，不进构建） |
 | `AGENTS.md` / `MEMORY.md` | 记录 `repl` 工具与「会话级状态槽」这个新概念 |

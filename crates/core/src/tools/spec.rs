@@ -263,7 +263,7 @@ pub(crate) fn toml_to_json(v: &toml::Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::core::{CallFn, Ctx, ToolOutput};
+    use crate::tools::core::{CallFn, Ctx, Output};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -440,7 +440,7 @@ mod tests {
     /// `--tools` 的语法会把不认识的名字当成 shell 子命令白名单 —— 配置里拼错就是静默变受限。
     #[test]
     fn unknown_spec_tokens_flags_typos_only() {
-        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
+        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(Output::text("ok")) }));
         let reg = builtin().dynamic(
             "word_count",
             "数词",
@@ -480,7 +480,7 @@ mod tests {
     /// 非内置名先跟已注册的插件工具对：对上 = 放行该工具（**不进** shell 白名单），对不上 = shell 子命令。
     #[test]
     fn tools_from_spec_matches_python_tools_before_shell() {
-        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::text("ok")) }));
+        let call: CallFn = Arc::new(|_, _| Box::pin(async { Ok(Output::text("ok")) }));
         let seed = builtin().dynamic(
             "word_count",
             "数词",

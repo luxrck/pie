@@ -171,7 +171,7 @@ finally:
             .await
             .unwrap();
         assert_eq!(out.status, Status::Success, "{out:?}");
-        assert!(out.body.content.contains("Pie fixture"), "{out:?}");
+        assert!(out.body().contains("Pie fixture"), "{out:?}");
         assert!(
             matches!(out.attachments.as_slice(), [Attachment{path,..}] if image::image_dimensions(path).is_ok()),
             "{out:?}"
@@ -180,6 +180,6 @@ finally:
             .dispatch("exec", &json!({"code":"print('cu' in globals())"}), ctx)
             .await
             .unwrap();
-        assert_eq!(out.body.content.trim(), "False");
+        assert_eq!(out.body().trim(), "False");
     }
 }

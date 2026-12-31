@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::tools::{CallFn, Ctx, Registry, Status, ToolError, ToolOutput};
+use crate::tools::{CallFn, Ctx, OpError, Output, Registry, Status};
 
 /// `--schema` 的探测上限：它跑在**启动路径**上，一个卡住的工具不能把 pie 拖死。
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
@@ -177,7 +177,7 @@ impl BinTool {
                 // 它同时也是 `state` 槽与 `PIE_STATE_DIR` 的键，所以以注册名为准）。
                 invoke(&path, &ctx, &name, args, &config, manifest)
                     .await
-                    .map_err(ToolError)
+                    .map_err(OpError)
             })
         })
     }
@@ -191,7 +191,7 @@ async fn invoke(
     args: Value,
     config: &toml::Table,
     manifest_timeout: Option<u64>,
-) -> Result<ToolOutput, String> {
+) -> Result<Output, String> {
     let config = toml_to_json(config);
     // `state` 与 wasm 工具同源：会话槽里「本工具上一次交回的那份」。
     let state = ctx.state.get(name).unwrap_or_else(|| json!({}));
@@ -264,30 +264,30 @@ async fn invoke(
                 "工具 {name} 超过 {secs}s 没返回（已被杀掉）。已读输出：\n{}",
                 crate::tools::tail_lines(output, 20)
             );
-            return Ok(ToolOutput::text(text).with_status(Status::Timeout { secs: *secs }));
+            return Ok(Output::text(text).with_status(Status::Timeout { secs: *secs }));
         }
         crate::tools::Ended::Cancelled { .. } => {
-            return Ok(ToolOutput::text(crate::cancel::CANCEL_TEXT).cancelled());
+            return Ok(Output::text(crate::cancel::CANCEL_TEXT).cancelled());
         }
     };
 
     Ok(into_output(ctx, &stdout, &stderr, status))
 }
 
-/// stdout 的 **JSON 出参** → [`ToolOutput`]（`docs/tool-contract.md §8`）。
+/// stdout 的 **JSON 出参** → [`Output`]（`docs/tool-contract.md §8`）。
 ///
 /// 为什么不再用 `header!` 帧：工具得复刻宿主的帧渲染（`computer_use.py` 就手写了 30 行）、
 /// 正文可能被误当头区、而且同一份元数据被渲染两遍。现在工具只交数据，渲染只有宿主一份。
 ///
 /// 不是合法 JSON = **Failed**（工具知道自己在输出 JSON，静默宽容只会让契约漂），
 /// 正文给原文前 2000 字（不然工具作者看不出哪里写坏了）。
-fn into_output(ctx: &Ctx, stdout: &str, stderr: &str, status: Status) -> ToolOutput {
+fn into_output(ctx: &Ctx, stdout: &str, stderr: &str, status: Status) -> Output {
     match serde_json::from_str::<crate::tools::Reply>(stdout.trim()) {
         Ok(reply) => reply.into_output(ctx, status, stderr),
         Err(e) => {
             let mut raw = stdout.to_string();
             raw.push_str(stderr);
-            ToolOutput::text(format!(
+            Output::text(format!(
                 "[出参不是合法 JSON：{e}] L1 工具必须往 stdout 打一份 JSON —— \
                  `{{\"body\": \"正文\", \"state\": {{…}}, \"attachments\": […], \"meta\": {{…}}}}`\
                  （见 `docs/tool-contract.md §8`）。原文：\n{}",
@@ -700,9 +700,9 @@ EOF
             .await
             .unwrap();
         assert!(
-            out.body.content.contains("header! { \"lines\": \"1-1\" }"),
+            out.body().contains("header! { \"lines\": \"1-1\" }"),
             "正文里的 `header!` 该原样保留：{:?}",
-            out.body.content
+            out.body()
         );
         assert!(
             out.to_text().starts_with("header! { \"lines\": \"1-1\" }"),
@@ -741,8 +741,8 @@ printf '{"body":"第一行\\n第二行\\n","limits":{"lines":0}}'
             .unwrap();
         let out = registry.dispatch("spiller", &json!({}), ctx).await.unwrap();
 
-        assert_eq!(out.body.content, "", "0 行预算 = 正文空");
-        let spill = out.body.spill.as_ref().expect("该落盘");
+        assert_eq!(out.body(), "", "0 行预算 = 正文空");
+        let spill = out.spill.as_ref().expect("该落盘");
         let full = std::fs::read_to_string(spill).expect("落盘件该在");
         assert!(full.contains("第二行"), "全文在落盘件里：{full:?}");
         // 给模型的只有指针
@@ -869,11 +869,8 @@ printf '{{"body":{{"content":"预览","spill":"{}"}},"limits":{{"lines":0}}}}'
             .dispatch("own", &json!({}), Ctx::default())
             .await
             .unwrap();
-        assert_eq!(
-            out.body.content, "预览",
-            "正文用工具给的那份（`limits` 不生效）"
-        );
-        assert_eq!(out.body.spill.as_deref(), Some(mine.as_path()));
+        assert_eq!(out.body(), "预览", "正文用工具给的那份（`limits` 不生效）");
+        assert_eq!(out.spill.as_deref(), Some(mine.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
