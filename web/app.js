@@ -113,13 +113,24 @@ if (devices.ios) {
   paths.sidebarClosed = 'M3 7H21M3 15H15';
   $('new').replaceChildren(icon('write'));
   const viewport = window.visualViewport;
+  let fitting = false;
   const fit = () => {
-    if (!viewport || viewport.scale !== 1) return;
-    const body = document.body;
-    body.style.setProperty('--viewport-height', viewport.height + 'px');
-    body.classList.toggle('keyboard', innerHeight - viewport.height > 100);
+    if (fitting || !viewport) return;
+    fitting = true;
+    requestAnimationFrame(() => {
+      fitting = false;
+      if (viewport.scale !== 1) return;
+      // WKWebView can pan the document as well as shrinking the visual viewport.
+      // Only the feed and other inner panels scroll. Keep the document at its origin.
+      const body = document.body;
+      body.style.setProperty('--viewport-height', viewport.height + 'px');
+      body.classList.toggle('keyboard', document.documentElement.clientHeight - viewport.height > 100);
+      if (window.scrollY) window.scrollTo(0, 0);
+    });
   };
   viewport?.addEventListener('resize', fit);
+  viewport?.addEventListener('scroll', fit);
+  window.addEventListener('scroll', fit);
   fit();
   // Reserve the actual composer height as the draft and attachment list grow.
   new ResizeObserver(([size]) => {
@@ -1632,6 +1643,7 @@ function controls() {
   const folder = s?.cwd?.split(/[\\/]/).filter(Boolean).pop() || s?.cwd || '工作目录';
   $('cwd').querySelector('span').textContent = folder;
   $('cwd').title = s?.cwd || '工作目录';
+  $('cwd').hidden = !!desktop && devices.mobile && !devices.selected;
   const follow = busy && !commands.isCommand() && !path;
   const running = follow && !staged().length && !$('input').value.trim();
   const steer = followMode(s) === 'steer';

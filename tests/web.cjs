@@ -775,6 +775,25 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   const mac = await app(1120),
     phone = await app(390);
   assert.equal(await mac.locator('body.ios').count(), 0);
+  assert.equal(await phone.locator('#cwd').isVisible(), false);
+  // WKWebView may shrink the visual viewport and pan the root independently.
+  await phone.evaluate(() => {
+    const vv = window.visualViewport;
+    Object.defineProperty(vv, 'height', { value: 406, configurable: true });
+    document.documentElement.style.height = '1250px';
+    window.scrollTo(0, 404);
+    vv.dispatchEvent(new Event('resize'));
+    vv.dispatchEvent(new Event('scroll'));
+  });
+  await phone.waitForFunction(() => scrollY === 0 && document.body.offsetHeight === 406);
+  const composer = await phone.locator('#composer').boundingBox();
+  assert.ok(composer.y > 0 && composer.y + composer.height <= 406);
+  await phone.evaluate(() => {
+    document.documentElement.style.height = '';
+    delete window.visualViewport.height;
+    window.visualViewport.dispatchEvent(new Event('resize'));
+  });
+  await phone.waitForFunction(() => document.body.offsetHeight === 810);
   const backdrop = () => phone.locator('#composer').evaluate((el) => getComputedStyle(el).backdropFilter);
   assert.match(await backdrop(), /blur/);
   assert.equal((await phone.locator('#new').boundingBox()).width, 44);
@@ -837,6 +856,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.click('#host');
   await phone.locator('.device-row').nth(1).click();
   await phone.waitForSelector('.session');
+  assert.equal(await phone.locator('#cwd').isVisible(), true);
   const width = (await phone.locator('aside').boundingBox()).width;
   assert.ok(width > 270 && width < 330);
   const touch = await phone.context().newCDPSession(phone);
