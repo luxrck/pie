@@ -83,7 +83,7 @@
   color: var(--ink);
   -webkit-appearance: none;
 }
-.ios #title {
+.mobile #title {
   white-space: nowrap;
 }
 .mobile #toolbar #theme {
@@ -540,7 +540,7 @@ main header {
   width: 12px;
   color: var(--weak);
 }
-.fold aside {
+.fold aside:not(.panel) {
   margin-left: calc(var(--side-width, 245px) * -1);
 }
 #scroll {
@@ -953,14 +953,14 @@ dialog p {
 #panel.menu {
   margin: 0;
   width: min(275px, 92vw);
-  animation: popover 145ms ease-out;
-  transform-origin: bottom;
+
   border-radius: 13px;
   padding: 6px;
 }
 /* A transformed dialog would move its fixed-position window controls. */
 .windows #panel.menu {
-  animation: none;
+  transform: none;
+  transition: none;
 }
 .windows #panel.menu #details {
   animation: popover 145ms ease-out;
@@ -1322,45 +1322,26 @@ body.resizing {
 @media (max-width: 740px) {
   body {
     --drawer-width: min(79vw, 348px);
-    --drawer-motion: 210ms ease;
+    --f7-panel-left-width: var(--drawer-width);
   }
-  aside {
-    position: fixed;
-    inset: 0 auto 0 0;
-    z-index: 2;
+  aside.panel {
     width: var(--drawer-width);
     padding-bottom: calc(10px + env(safe-area-inset-bottom));
-    transition: transform var(--drawer-motion), box-shadow var(--drawer-motion);
+    overflow: hidden;
   }
-  aside[inert] {
-    margin-left: 0;
-    transform: translateX(-100%);
+  #history.panel-in,
+  #history.panel-out,
+  #history.panel-in-swipe {
+    display: flex;
   }
   #resizer {
     display: none;
   }
-  aside:not([inert]) {
-    box-shadow: 4px 0 36px #0002;
-  }
-  main {
-    transition: transform var(--drawer-motion);
-  }
-  aside:not([inert]) ~ main {
-    transform: translateX(var(--drawer-width));
-  }
-  #shade {
+  #shade.panel-backdrop {
     display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 1;
-    background: #0002;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--drawer-motion);
   }
-  aside:not([inert]) + #shade {
-    opacity: 1;
-    pointer-events: auto;
+  #toolbar {
+    z-index: 6100;
   }
   #feed,
   #outbox,
@@ -1971,7 +1952,7 @@ main header:has(#host:not([hidden])) {
     padding-top: env(safe-area-inset-top);
     width: 100%;
     pointer-events: none;
-    transition: width var(--drawer-motion);
+    transition: width var(--f7-panel-transition-duration);
   }
   body:not(.windows) #toolbar .icon {
     width: 36px;
@@ -2004,12 +1985,12 @@ main header:has(#host:not([hidden])) {
     margin-left: auto;
     transition: opacity 160ms ease, visibility 160ms;
   }
-  body:not(.windows) #toolbar:has(+ aside[inert]) #search {
+  body:not(.windows) #toolbar:has(~ aside[inert]) #search {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
   }
-  body:not(.windows) #toolbar:has(+ aside:not([inert])) {
+  body:not(.windows) #toolbar:has(~ aside:not([inert])) {
     width: var(--drawer-width);
   }
   #sessions,
@@ -2068,22 +2049,49 @@ main header:has(#host:not([hidden])) {
   border-radius: 8px;
 }
 
-@keyframes sheet-up {
-  from { transform: translateY(100%); }
-  to { transform: translateY(0); }
+/* Framework7 handles positioning, transitions, and drag gestures. */
+:root {
+  --f7-md-surface: var(--canvas);
+  --f7-md-surface-3: var(--canvas);
+  --f7-md-on-surface-variant: var(--weak);
+  --f7-safe-area-right: 0px;
 }
-@keyframes dim {
-  from { background: transparent; }
-  to { background: #0004; }
+dialog:not([open]) {
+  display: none !important;
 }
-.ios #panel.devices[open] {
-  animation: sheet-up 270ms cubic-bezier(.22,.78,.22,1);
+dialog.popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  background: var(--canvas);
+  overflow: auto;
 }
-.ios #panel.devices::backdrop {
-  background: #0004;
-  animation: dim 230ms ease-out;
+#device-menu {
+  width: min(230px, 90vw);
+  padding: 8px;
+  border-radius: 18px;
 }
-.ios #panel.devices .heading {
+#device-menu small {
+  display: block;
+  padding: 6px 10px;
+  color: var(--sub);
+}
+#device-menu button {
+  width: 100%;
+  min-height: 46px;
+  justify-content: space-between;
+  font-size: 16px;
+  color: #e63737;
+}
+#panel.sheet-modal {
+  display: block;
+  --f7-sheet-height: auto;
+  position: fixed;
+  inset: auto 0 0;
+  background: var(--f7-sheet-bg-color);
+  overflow: auto;
+}
+.mobile #panel.devices .heading {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -2099,17 +2107,19 @@ main header:has(#host:not([hidden])) {
   align-items: center;
   height: 54px;
   border-radius: 16px;
-  transition: transform 150ms ease;
+  position: relative;
+  transition-property: transform;
 }
 .device-item:has(.check) {
   background: var(--chip);
 }
-.device-item.moving {
+.device-list ul {
   position: relative;
-  z-index: 1;
-  background: var(--canvas);
-  box-shadow: 0 3px 14px #0002;
-  transition: none;
+  margin: 0;
+  padding: 0;
+}
+.device-list .sortable-handler::after {
+  display: none;
 }
 .device-item .device-row {
   flex: 1;
@@ -2118,6 +2128,8 @@ main header:has(#host:not([hidden])) {
   -webkit-touch-callout: none;
 }
 .device-item .icon {
+  position: static;
+  flex: none;
   width: 46px;
   height: 100%;
   touch-action: none;
@@ -2134,17 +2146,17 @@ main header:has(#host:not([hidden])) {
   display: flex;
   flex: none;
 }
-.ios #device .device-status {
+.mobile #device .device-status {
   margin-right: 5px;
 }
-.ios #device span {
+.mobile #device span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .device-status:not(:has(.spinner))::after,
-.ios #device .device-status .spinner,
-.ios #panel.devices .device-status .spinner {
+.mobile #device .device-status .spinner,
+.mobile #panel.devices .device-status .spinner {
   position: absolute;
   right: -4px;
   bottom: -3px;
@@ -2160,8 +2172,8 @@ main header:has(#host:not([hidden])) {
 .device-status.online::after {
   background: light-dark(#28b653, #30d158);
 }
-.ios #device .device-status .spinner,
-.ios #panel.devices .device-status .spinner {
+.mobile #device .device-status .spinner,
+.mobile #panel.devices .device-status .spinner {
   width: 13px;
   height: 13px;
   background: var(--canvas);
@@ -2169,22 +2181,15 @@ main header:has(#host:not([hidden])) {
   stroke-width: 3;
   animation: turn 0.85s linear infinite;
 }
-.device-list + .device-link {
+.page + .device-link {
   margin-top: 6px;
 }
-/* iPhone. Only the controls float over the conversation. Text stays on the page. */
+/* Mobile. Only the controls float over the conversation. Text stays on the page. */
 @media (max-width: 740px) {
-  body.ios {
+  body.mobile {
     --titlebar-height: calc(62px + env(safe-area-inset-top));
     --safe-bottom: max(12px, env(safe-area-inset-bottom));
     --overlap: calc(var(--dock-height, 110px) + var(--safe-bottom));
-    --glass: light-dark(rgb(255 255 255 / 68%), rgb(44 44 47 / 72%));
-    --edge: light-dark(#fff, #ffffff38);
-    --rim: light-dark(#1018380b, #0003);
-    --blur: saturate(170%) blur(22px);
-    --lift:
-      inset 0 1px 1px var(--edge), inset 0 -1px 1px #ffffff20, 0 0 0 0.5px var(--rim),
-      0 1px 3px #00000008, 0 5px 18px #16244213;
     --ink: light-dark(#171719, #f8f8fa);
     --accent: light-dark(#007aff, #3395ff);
     --canvas: light-dark(#fff, #101012);
@@ -2198,24 +2203,24 @@ main header:has(#host:not([hidden])) {
     font-family: -apple-system, system-ui, sans-serif;
     font-size: 16px;
   }
-  .ios.keyboard {
+  .mobile.keyboard {
     --safe-bottom: 8px;
   }
-  .ios main {
+  .mobile main {
     position: relative;
     background:
       radial-gradient(ellipse 86% 23% at 8% 106%, light-dark(#c6e4ff94, #29447650), transparent),
       radial-gradient(ellipse 86% 24% at 97% 106%, light-dark(#e6defa99, #442a6860), transparent),
       var(--canvas);
   }
-  .ios #scroll {
+  .mobile #scroll {
     margin-top: calc(-1 * var(--titlebar-height));
     margin-bottom: calc(-1 * var(--overlap));
     padding-block: var(--titlebar-height) var(--overlap);
     scroll-padding-block: var(--titlebar-height) var(--overlap);
     scrollbar-gutter: auto;
   }
-  .ios main header {
+  .mobile main header {
     z-index: 1;
     pointer-events: none;
     background: linear-gradient(
@@ -2224,215 +2229,199 @@ main header:has(#host:not([hidden])) {
       transparent
     );
   }
-  .ios main header > * {
+  .mobile main header > * {
     pointer-events: auto;
   }
-  .ios:not(.windows) #title {
+  .mobile:not(.windows) #title {
     font-size: 17px;
     line-height: 23px;
     letter-spacing: -0.25px;
   }
-  .ios:not(.windows) #host {
+  .mobile:not(.windows) #host {
     font-size: 13px;
     line-height: 19px;
     gap: 3px;
   }
-  .ios #host .down {
+  .mobile #host .down {
     width: 11px;
   }
-  .ios:not(.windows) #toolbar {
+  .mobile:not(.windows) #toolbar {
     padding-inline: 14px;
     gap: 8px;
   }
-  .ios:not(.windows) #toolbar .icon {
+  .mobile:not(.windows) #toolbar .icon {
     width: 44px;
     height: 44px;
     border-radius: 50%;
     color: var(--ink);
   }
-  .ios.native-toolbar.fold #toolbar :is(#sidebar, #new) {
-    visibility: hidden;
-  }
-  .ios:not(.windows) #toolbar svg {
+  .mobile:not(.windows) #toolbar svg {
     width: 22px;
     height: 22px;
     stroke-width: 1.9;
   }
-  .ios.fold #toolbar .icon,
-  .ios #composer,
-  .ios #completions,
-  .ios #panel.menu,
-  .ios #bottom,
-  .ios #activity:not(:empty) {
-    -webkit-backdrop-filter: var(--blur);
-    backdrop-filter: var(--blur);
-    background: var(--glass);
-    box-shadow: var(--lift);
-    border: 0;
+  .mobile.fold #toolbar .icon,
+  .mobile #composer,
+  .mobile #completions,
+  .mobile #panel.menu,
+  .mobile #bottom,
+  .mobile #activity:not(:empty) {
+    background: var(--f7-glass-bg-color, var(--canvas));
+    box-shadow: var(--f7-glass-shadow, none);
+    border: 1px solid var(--divider);
   }
-  .ios button:active {
-    transform: scale(0.96);
-  }
-  .ios #feed,
-  .ios #outbox,
-  .ios #live {
+  .mobile #feed,
+  .mobile #outbox,
+  .mobile #live {
     font-size: 17px;
     line-height: 1.58;
   }
-  .ios .user {
+  .mobile .user {
     padding: 10px 16px;
     border-radius: 22px;
   }
-  .ios #welcome {
+  .mobile #welcome {
     padding: 12px;
   }
-  .ios #welcome h1 {
+  .mobile #welcome h1 {
     font-size: 27px;
     letter-spacing: -0.5px;
     margin: 0 0 20px;
   }
-  .ios .suggestions button {
+  .mobile .suggestions button {
     font-size: 14px;
     min-height: 42px;
     padding-inline: 14px;
     border-radius: 24px;
   }
-  .ios #dock {
+  .mobile #dock {
     width: calc(100% - 24px);
     margin-bottom: var(--safe-bottom);
   }
-  .ios #composer {
+  .mobile #composer {
     border-radius: 31px;
     padding: 0 10px 8px 18px;
   }
-  .ios .draft {
+  .mobile .draft {
     font-size: 17px;
     margin: 0 -10px 0 -18px;
   }
-  .ios #input {
+  .mobile #input {
     padding: 15px 10px 10px 20px;
     min-height: 49px;
     line-height: 24px;
     max-height: min(28dvh, 146px);
   }
-  .ios #files:not(:empty) {
+  .mobile #files:not(:empty) {
     padding-top: 12px;
   }
-  .ios .controls {
+  .mobile .controls {
     margin-left: -9px;
     gap: 0;
   }
-  .ios .controls .icon,
-  .ios .controls #cwd,
-  .ios .controls #model {
+  .mobile .controls .icon,
+  .mobile .controls #cwd,
+  .mobile .controls #model {
     min-width: 40px;
     height: 42px;
     color: var(--ink);
   }
-  .ios .controls #context {
+  .mobile .controls #context {
     color: #32bd5d;
     min-width: 32px;
   }
-  .ios .controls #context.warning {
+  .mobile .controls #context.warning {
     color: #ffb900;
   }
-  .ios .controls #model {
+  .mobile .controls #model {
     font-size: 14px;
     padding-inline: 5px 9px;
     max-width: calc(100% - 156px);
   }
-  .ios .controls svg:not(.down) {
+  .mobile .controls svg:not(.down) {
     width: 21px;
     height: 21px;
   }
-  .ios #context svg {
+  .mobile #context svg {
     width: 16px;
     height: 16px;
   }
-  .ios #send {
+  .mobile #send {
     width: 36px;
     height: 36px;
     background: #007aff;
     margin: 0 0 0 3px;
   }
-  .ios #send:disabled {
+  .mobile #send:disabled {
     background: light-dark(#8bbaff, #345581);
     opacity: 0.65;
   }
-  .ios #send svg {
+  .mobile #send svg {
     width: 20px;
     height: 20px;
     stroke-width: 2;
   }
-  .ios #activity:not(:empty) {
+  .mobile #activity:not(:empty) {
     width: fit-content;
     max-width: 100%;
     margin: 0 auto 8px;
     padding: 6px 12px;
     border-radius: 18px;
   }
-  .ios #completions {
+  .mobile #completions {
     --option-height: 44px;
     border-radius: 24px;
   }
-  .ios #history {
+  .mobile #history {
     height: var(--viewport-height, 100dvh);
     border: 0;
     border-radius: 0 28px 28px 0;
-    background: light-dark(#f8f8facf, #202023df);
-    -webkit-backdrop-filter: var(--blur);
-    backdrop-filter: var(--blur);
+    background: var(--f7-panel-bg-color);
     padding-bottom: var(--safe-bottom);
   }
-  .ios #shade {
+  .mobile #shade {
     background: #0003;
   }
-  .ios .session {
+  .mobile .session {
     height: 46px;
     border-radius: 16px;
   }
-  .ios .session button:first-child {
+  .mobile .session button:first-child {
     font-size: 16px;
   }
-  .ios aside footer {
+  .mobile aside footer {
     border: 0;
     padding-top: 6px;
   }
-  .ios #theme {
+  .mobile #theme {
     width: 44px;
     height: 44px;
   }
-  .ios footer svg {
+  .mobile footer svg {
     width: 20px;
     height: 20px;
   }
-  .ios #panel.devices,
-  .ios #panel.session-search {
-    border-radius: 32px 32px 0 0;
-    background: light-dark(#f8f8fae0, #1d1d20e8);
-    -webkit-backdrop-filter: var(--blur);
-    backdrop-filter: var(--blur);
+  .mobile #panel.devices,
+  .mobile #panel.session-search {
+    border-radius: var(--f7-sheet-border-radius) var(--f7-sheet-border-radius) 0 0;
     border: 0;
-    box-shadow:
-      inset 0 1px 1px var(--edge),
-      0 -10px 50px #0001;
     padding: 22px 16px var(--safe-bottom);
     max-height: calc(var(--viewport-height, 100dvh) - env(safe-area-inset-top) - 18px);
     width: 100%;
     max-width: none;
     margin: auto 0 max(0px, 100dvh - var(--viewport-height, 100dvh));
   }
-  .ios #panel.devices .heading {
+  .mobile #panel.devices .heading {
     justify-content: center;
     position: relative;
     height: 62px;
     padding-top: 22px;
     margin-top: -22px;
   }
-  .ios #panel.devices::before {
+  .mobile #panel.devices::before {
     display: none;
   }
-  .ios #panel.devices .heading::before {
+  .mobile #panel.devices .heading::before {
     content: '';
     position: absolute;
     top: 10px;
@@ -2441,7 +2430,7 @@ main header:has(#host:not([hidden])) {
     border-radius: 4px;
     background: var(--border);
   }
-  .ios #panel.devices .heading button {
+  .mobile #panel.devices .heading button {
     position: absolute;
     right: 0;
     border-radius: 50%;
@@ -2449,62 +2438,63 @@ main header:has(#host:not([hidden])) {
     width: 36px;
     height: 36px;
   }
-  .ios #panel.devices .device-row,
-  .ios #panel.devices .device-link {
+  .mobile #panel.devices .device-row,
+  .mobile #panel.devices .device-link {
     min-height: 50px;
     border-radius: 16px;
     font-size: 17px;
     gap: 13px;
   }
-  .ios #panel.devices .device-row svg,
-  .ios #panel.devices .device-link svg {
+  .mobile #panel.devices .device-row svg,
+  .mobile #panel.devices .device-link svg {
     width: 20px;
     height: 20px;
   }
-  .ios #panel.devices .pair-actions .device-link {
+  .mobile #panel.devices .pair-actions .device-link {
     border-radius: 25px;
     color: var(--accent);
     font-size: 16px;
     gap: 6px;
   }
-  .ios #panel.devices .device-row small {
+  .mobile #panel.devices .device-row small {
     font-size: 14px;
   }
-  .ios #panel.devices .device-content form button {
+  .mobile #panel.devices .device-content form button {
     border-radius: 24px;
     min-height: 46px;
     font-size: 17px;
     font-weight: 600;
   }
-  .ios #panel.devices .device-content input,
-  .ios #panel.devices select,
-  .ios #panel.session-search input,
-  .ios #question input {
+  .mobile #panel.devices .device-content input,
+  .mobile #panel.devices select,
+  .mobile #panel.session-search input,
+  .mobile #question input {
     font-size: 16px;
     min-height: 42px;
   }
-  .ios #panel.devices .device-content p {
+  .mobile #panel.devices .device-content p {
     font-size: 14px;
   }
-  .ios .device-content .row .device-link {
+  .mobile .device-content .row .device-link {
     font-size: 15px;
   }
-  .ios #panel.menu {
+  .mobile #panel.menu {
     border-radius: 22px;
   }
-  .ios #panel.menu button:not(.icon) {
+  .mobile #panel.menu button:not(.icon) {
     min-height: 42px;
     font-size: 16px;
   }
   @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-    body.ios {
-      --glass: var(--canvas);
-      --blur: none;
+    body.mobile {
+      --f7-glass-bg-color: var(--canvas);
+      --f7-glass-shadow: none;
     }
-    .ios #history,
-    .ios #panel.devices,
-    .ios #panel.session-search,
-    .ios main header {
+    .mobile #history,
+    .mobile #panel.devices,
+    .mobile #panel.session-search,
+    .mobile main header {
+      backdrop-filter: none;
       background: var(--canvas);
     }
   }

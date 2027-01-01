@@ -1,52 +1,6 @@
 @import UIKit;
 @import AVFoundation;
 
-// Template images follow the native glass button's tint in both appearances.
-void pie_toolbar_icon(UIButtonConfiguration *config, bool compose) {
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(22, 22)];
-    UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *__unused context) {
-        UIBezierPath *icon = [UIBezierPath bezierPath];
-        icon.lineWidth = 1.7;
-        if (compose) {
-            [icon addArcWithCenter:CGPointMake(11, 11) radius:8 startAngle:2.58 endAngle:8.32 clockwise:YES];
-            [icon addQuadCurveToPoint:CGPointMake(3.5, 18.6) controlPoint:CGPointMake(5, 16.9)];
-            [icon moveToPoint:CGPointMake(7.3, 11)];
-            [icon addLineToPoint:CGPointMake(14.7, 11)];
-            [icon moveToPoint:CGPointMake(11, 7.3)];
-            [icon addLineToPoint:CGPointMake(11, 14.7)];
-        } else {
-            [icon moveToPoint:CGPointMake(3, 6.5)];
-            [icon addLineToPoint:CGPointMake(19, 6.5)];
-            [icon moveToPoint:CGPointMake(3, 15.5)];
-            [icon addLineToPoint:CGPointMake(12, 15.5)];
-        }
-        [icon stroke];
-    }];
-    config.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
-// Keep the WebView's drawer in place while UIKit presents the destructive action.
-void pie_device_menu(UIView *view, const char *name, const double *anchor, bool dark,
-                     void (^done)(uint8_t)) {
-    UIViewController *root = view.window.rootViewController;
-    if (!root || root.presentedViewController) {
-        done(false);
-        return;
-    }
-    UIAlertController *menu = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithUTF8String:name]
-        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    menu.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-    [menu addAction:[UIAlertAction actionWithTitle:@"删除设备" style:UIAlertActionStyleDestructive
-        handler:^(__unused UIAlertAction *action) { done(true); }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
-        handler:^(__unused UIAlertAction *action) { done(false); }]];
-    UIPopoverPresentationController *popover = menu.popoverPresentationController;
-    popover.sourceView = view;
-    popover.sourceRect = CGRectMake(anchor[0], anchor[1], anchor[2], anchor[3]);
-    [root presentViewController:menu animated:YES completion:nil];
-}
-
 typedef void (^PiePairResult)(const char *);
 
 @interface PiePairing : UIViewController <AVCaptureMetadataOutputObjectsDelegate>

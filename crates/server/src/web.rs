@@ -100,6 +100,33 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
                 )
             }),
         )
+        .route(
+            "/framework7.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/framework7.js"),
+                )
+            }),
+        )
+        .route(
+            "/framework7.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../../../web/framework7.css"),
+                )
+            }),
+        )
+        .route(
+            "/framework7.LICENSE",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    include_str!("../../../web/framework7.LICENSE"),
+                )
+            }),
+        )
         .route("/ws", get(upgrade))
         .with_state(Web {
             opts: opts.clone(),

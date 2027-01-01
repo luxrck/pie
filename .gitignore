@@ -21,3 +21,5 @@ runs/
 # 整个目录都不进仓库（2026-12-13 用户要求）；本地想留的配置自己管。
 .pie/
 /crates/app/gen/
+
+/tools/web/node_modules/

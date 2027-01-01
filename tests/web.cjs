@@ -134,53 +134,42 @@ test('streaming and sidebar refresh keep visible content in place', async (t) =>
   assert.equal(await page.locator('aside').evaluate((el) => el.getAnimations().length), 0);
 });
 
-test('iOS gives the toolbar back to HTML for sheets, drawer and accessibility', async (t) => {
+test('Framework7 keeps the mobile toolbar fixed while the keyboard and push panel move', async (t) => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage({
     viewport: { width: 390, height: 810 }, hasTouch: true, userAgent: 'iPhone',
   });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
   page.setDefaultTimeout(3000);
   await page.addInitScript(() => {
     window.__TAURI__ = { core: {
       Channel: class {},
-      invoke: async (method, params) => {
-        if (method !== 'toolbar') return new Promise(() => {});
-        window.toolbarState = params;
-        return !!params.layout;
-      },
+      invoke: () => new Promise(() => {}),
     } };
   });
   await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href);
-  const native = async (visible) => {
-    await page.waitForFunction((visible) =>
-      !!window.toolbarState && !!window.toolbarState.layout === visible &&
-      document.body.classList.contains('native-toolbar') === visible, visible);
-    assert.equal(await page.isVisible('#sidebar'), !visible);
-    assert.equal(await page.isVisible('#new'), !visible);
-  };
-  await native(true);
-  assert.deepEqual(await page.evaluate(() => window.toolbarState.layout), [14, 9, 44]);
-  // During keyboard presentation, WebKit can report a panned viewport before
-  // the document scroll resets. Native coordinates must not follow that pan.
+  const toolbar = () => page.locator('#sidebar').boundingBox();
+  const initial = await toolbar();
+  assert.equal(initial.width, 44);
+  assert.equal(await page.evaluate(() => ui.theme), 'ios');
+  // The keyboard shrinks the viewport without moving the top buttons.
   const before = await page.locator('#composer').boundingBox();
   await page.evaluate(() => {
-    const b = $('sidebar');
-    b.getBoundingClientRect = () => new DOMRect(14, -395, 44, 44);
     Object.defineProperty(visualViewport, 'height', { value: 406, configurable: true });
     visualViewport.dispatchEvent(new Event('resize'));
   });
   await page.waitForFunction(() => document.body.offsetHeight === 406);
-  assert.deepEqual(await page.evaluate(() => window.toolbarState.layout), [14, 9, 44]);
+  assert.deepEqual(await toolbar(), initial);
   assert.ok((await page.locator('#composer').boundingBox()).y < before.y - 300);
   await page.evaluate(() => {
-    delete $('sidebar').getBoundingClientRect;
     delete visualViewport.height;
     visualViewport.dispatchEvent(new Event('resize'));
   });
   await page.waitForFunction(() => document.body.offsetHeight === 810);
   await page.evaluate(() => $('sidebar').click());
-  await native(false);
+  assert.ok(await page.isVisible('#sidebar'));
   await page.waitForFunction(() => {
     const drawer = $('history').getBoundingClientRect();
     const main = document.querySelector('main').getBoundingClientRect();
@@ -188,17 +177,27 @@ test('iOS gives the toolbar back to HTML for sheets, drawer and accessibility', 
   });
   assert.ok((await page.locator('#composer').boundingBox()).x > 300);
   await page.mouse.click(365, 420);
-  await native(true);
+  assert.deepEqual(await toolbar(), initial);
   await page.waitForFunction(() => document.querySelector('main').getBoundingClientRect().left === 0);
   await page.evaluate(() => panel('测试'));
-  await native(false);
+  assert.ok(await page.isVisible('#sidebar'));
   await page.keyboard.press('Escape');
-  await native(true);
+  assert.deepEqual(await toolbar(), initial);
   await page.emulateMedia({ contrast: 'more' });
-  await native(false);
+  assert.ok(await page.isVisible('#sidebar'));
   await page.emulateMedia({ contrast: 'no-preference', colorScheme: 'dark' });
-  await native(true);
-  await page.waitForFunction(() => window.toolbarState.dark);
+  assert.deepEqual(await toolbar(), initial);
+  await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+  // Rotate during a push transition, then reuse the same sidebar on portrait.
+  await page.tap('#sidebar');
+  await page.waitForSelector('#history.panel-in');
+  await page.setViewportSize({ width: 900, height: 410 });
+  await page.waitForSelector('#history:not(.panel)');
+  await page.setViewportSize({ width: 390, height: 810 });
+  await page.waitForSelector('#history.panel[inert]', { state: 'attached' });
+  await page.tap('#sidebar');
+  await page.waitForFunction(() => ui.panel.allowOpen && sidebarPanel.opened);
+  assert.deepEqual(errors, []);
 });
 
 test('Mac dictation revises only the selection, never sends or overwrites another draft', async (t) => {
@@ -907,14 +906,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
           invoke: async (method, args) => {
             if (method === 'connect') window.events = args.events;
             else if (method === 'send') await window.writeRpc(args.message);
-            else if (method === 'device_menu') {
-              return new Promise(resolve => {
-                window.deviceMenu = { ...args, choose: confirmed => {
-                  window.deviceMenu = null;
-                  resolve(confirmed);
-                } };
-              });
-            } else if (method === 'pair_input') {
+            else if (method === 'pair_input') {
               window.camera = args.camera;
               return window.pairResult ?? null;
             } else if (method === 'cloud') {
@@ -957,11 +949,11 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
     window.visualViewport.dispatchEvent(new Event('resize'));
   });
   await phone.waitForFunction(() => document.body.offsetHeight === 810);
-  const backdrop = () => phone.locator('#composer').evaluate((el) => getComputedStyle(el).backdropFilter);
-  assert.match(await backdrop(), /blur/);
+  const glass = () => phone.locator('#composer').evaluate(el => getComputedStyle(el).boxShadow);
+  assert.notEqual(await glass(), 'none');
   assert.equal((await phone.locator('#new').boundingBox()).width, 44);
   await phone.emulateMedia({ contrast: 'more' });
-  assert.equal(await backdrop(), 'none');
+  assert.equal(await glass(), 'none');
   await phone.emulateMedia({ contrast: 'no-preference' });
   await phone.tap('#title');
   assert.equal(await phone.locator('#title').evaluate(el => el.tagName), 'SPAN');
@@ -969,7 +961,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.tap('#composer', { position: {x: 88, y: 6} });
   assert.ok(await phone.evaluate(() => document.activeElement === $('input')));
   await phone.click('#host');
-  const addDevice = () => phone.getByText('添加设备', { exact: true }).click();
+  const addDevice = () => phone.getByText('添加设备', { exact: true }).tap();
   assert.deepEqual(await phone.locator('.device-content > button').allTextContents(), ['添加设备']);
   await addDevice();
   await phone.getByText('共享配置', { exact: true }).click();
@@ -994,6 +986,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.keyboard.press('Escape');
   const android = await app(390, true);
   await android.click('#host');
+  await android.getByRole('button', { name: '添加设备', exact: true }).click();
   await android.getByText('输入配对码', { exact: true }).click();
   assert.equal(await android.locator('#panel input').count(), 1);
   assert.equal(await android.locator('.pin span').count(), 6);
@@ -1026,6 +1019,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await phone.click('#host');
   await addDevice();
   await android.click('#host');
+  await android.getByRole('button', { name: '添加设备', exact: true }).click();
   // Keep the permission prompt pending to check the full-screen camera layout.
   await android.evaluate(() => {
     navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
@@ -1037,6 +1031,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await android.locator('.scanner').count(), 0);
   await android.keyboard.press('Escape');
   await android.click('#host');
+  await android.getByRole('button', { name: '添加设备', exact: true }).click();
   // Feed the real QR through the scanner with a virtual camera.
   await android.evaluate((url) => {
     navigator.mediaDevices.getUserMedia = async () => {
@@ -1087,16 +1082,19 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   const width = (await phone.locator('aside').boundingBox()).width;
   assert.ok(width > 270 && width < 330);
   const touch = await phone.context().newCDPSession(phone);
+  await phone.evaluate(() => Promise.all($('history').getAnimations().map(a => a.finished)));
   for (const [type, x] of [
     ['touchStart', 240],
-    ['touchMove', 110],
+    ['touchMove', 220],
+    ['touchMove', 120],
+    ['touchMove', 35],
     ['touchEnd', 0],
   ]) {
     await touch.send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: 360 }] : [] });
   }
   await phone.waitForSelector('body.fold');
-  await phone.click('#sidebar');
-  assert.ok(await phone.locator('#toolbar #theme').isVisible());
+  await phone.tap('#sidebar');
+  await phone.locator('#toolbar #theme').waitFor();
   assert.equal(await phone.locator('footer button:visible').count(), 1);
   assert.ok(await phone.locator('#search').isHidden());
   await phone.fill('#filter', 'no match here');
@@ -1113,10 +1111,10 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   assert.deepEqual(await phone.locator('#details button').allTextContents(), ['置顶', '派生新会话', '删除']);
   assert.ok(await phone.locator('#history:not([inert])').isVisible());
-  await phone.getByRole('button', { name: '置顶', exact: true }).click();
+  await phone.getByRole('button', { name: '置顶', exact: true }).tap();
   await phone.waitForSelector('.session[data-pinned]');
   await first.getByRole('button').click({ button: 'right' });
-  await phone.getByRole('button', { name: '取消置顶', exact: true }).click();
+  await phone.getByRole('button', { name: '取消置顶', exact: true }).tap();
   await phone.waitForSelector('.session[data-pinned]', { state: 'detached' });
   await phone.locator('.session button').first().click();
   await phone.waitForFunction(() => current && document.body.classList.contains('fold'));
@@ -1147,28 +1145,29 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   });
   await finger('touchStart', point);
   await finger('touchMove', { x: point.x, y: point.y - grip.height });
-  await phone.waitForFunction(() => document.querySelector('.moving')?.style.transform.includes('-'));
+  await phone.waitForFunction(() => document.querySelector('.sorting')?.style.transform.includes('-'));
   await phone.evaluate(async () => {
     const state = await rpc('device/list');
     window.events.onmessage({ method: 'device/changed', params: state });
   });
-  assert.equal(await phone.locator('.moving').count(), 1);
+  assert.equal(await phone.locator('.sorting').count(), 1);
   await finger('touchEnd');
   assert.deepEqual(await deviceIds(), [remote, '']);
   await phone.keyboard.press('Escape');
   await phone.waitForSelector('#panel', { state: 'hidden' });
-  await phone.click('#host');
+  await phone.tap('#host');
   assert.deepEqual(await deviceIds(), [remote, '']);
   async function holdDevice(row) {
     await phone.evaluate(() => Promise.all($('panel').getAnimations().map(a => a.finished)));
     const item = await row.boundingBox();
     await finger('touchStart', { x: 95, y: item.y + item.height / 2 });
-    await phone.waitForFunction(() => !!window.deviceMenu);
+    await phone.waitForSelector('#device-menu.modal-in');
+    assert.ok(await phone.locator('#panel.sheet-modal').isVisible());
     await finger('touchEnd');
     assert.deepEqual(await row.boundingBox(), item);
   }
   await holdDevice(deviceRows.first());
-  await phone.evaluate(() => window.deviceMenu.choose(false));
+  await phone.keyboard.press('Escape');
   assert.deepEqual(await deviceIds(), [remote, '']);
   assert.equal(await phone.evaluate(() => devices.selected), remote);
   // Simulate connection notifications without replacing the real test socket.
@@ -1198,7 +1197,7 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   });
   await phone.waitForFunction(() => !connecting && current && !!document.querySelector('#device .online'));
   await holdDevice(deviceRows.first());
-  await phone.evaluate(() => window.deviceMenu.choose(true));
+  await phone.getByRole('button', { name: '删除设备' }).tap();
   await phone.waitForFunction(
     () => !connecting && !devices.selected && document.querySelectorAll('.device-row').length === 1,
   );
@@ -1214,8 +1213,8 @@ test('pair two native channels, switch hosts and keep drafts separate', async (t
   assert.equal(await deviceRows.nth(1).locator('.spinner').count(), 1);
   const away = phone.getByRole('button', { name: 'Offline，离线' });
   await holdDevice(away);
-  assert.equal(await phone.evaluate(() => window.deviceMenu.name), 'Offline');
-  await phone.evaluate(() => window.deviceMenu.choose(false));
+  assert.equal(await phone.locator('#device-menu small').innerText(), 'Offline');
+  await phone.keyboard.press('Escape');
   await addDevice();
   await phone.getByText('显示本机配对码').click();
   await phone.waitForSelector('.pair-code');

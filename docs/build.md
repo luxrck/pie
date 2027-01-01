@@ -2,6 +2,16 @@
 
 > 从 `MEMORY.md` 搬出来的长文细节（2026-11-29 整理）；`MEMORY.md` 只留结论与指针。
 
+## Pie App 前端依赖
+
+仓库内的 `web/framework7.js`、`web/framework7.css` 和 `web/framework7.LICENSE` 由 [构建脚本](../tools/web/build.mjs) 生成，Tauri 和浏览器服务直接使用这些文件。只有更新组件或依赖时才需要重新生成，并和锁文件一起提交。
+
+```sh
+cd tools/web
+npm ci --ignore-scripts
+npm run build
+```
+
 ## 构建与环境
 
 - cargo 不在默认 PATH → 用 `~/.cargo/bin`。源码在 9p 盘时要 `CARGO_TARGET_DIR=$HOME/.cache/pie-target`（macOS 本地盘可省）。

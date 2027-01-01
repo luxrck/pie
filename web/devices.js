@@ -6,7 +6,7 @@ const devices = (() => {
   const ios =
     /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const mobile = ios || /Android/.test(navigator.userAgent);
+  const mobile = ios || /Android|HarmonyOS|OpenHarmony/i.test(navigator.userAgent);
   const saved = new Map();
   let selected = '',
     local,
@@ -38,7 +38,7 @@ const devices = (() => {
         !compact.matches &&
         !selected &&
         !document.body.classList.contains('fold');
-      const sidebar = ios && b.id === 'device';
+      const sidebar = mobile && b.id === 'device';
       const content = node('div');
       content.append(
         sidebar ? badge(d) : icon(symbol(d)),
@@ -145,22 +145,32 @@ const devices = (() => {
 
   function sheet(label, anchor) {
     reset();
+    const replacing = p.open && p.classList.contains('sheet-modal');
     const box = panel(label, anchor);
     p.classList.add('devices');
     box.append(node('div', null, 'device-content'));
-    return box.firstChild;
+    const content = box.firstChild;
+    // Wait for the caller to populate the sheet and pick a full-screen scanner if needed.
+    if (mobile && !anchor) queueMicrotask(() => {
+      if (!content.isConnected || !p.open || p.matches('.scanner, .pin-page')) return;
+      p.classList.add('sheet-modal');
+      const sheet = ui.sheet.create({
+        el: p, backdrop: false, swipeToClose: true, swipeHandler: '.heading',
+        animate: !motion.matches,
+        on: { closed() { if (p.f7Modal === this) p.close(); } },
+      });
+      sheet.open(!replacing && !motion.matches);
+    });
+    return content;
   }
-  async function dismiss() {
-    if (ios && p.open && p.classList.contains('devices') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      const content = p.querySelector('.device-content');
-      const closing = p.animate(
-        [{ transform: getComputedStyle(p).transform }, { transform: 'translateY(100%)' }],
-        { duration: 180, easing: 'ease-in' },
-      );
-      await closing.finished.catch(() => {});
-      if (!content?.isConnected) return;
-    }
-    p.close();
+  function dismiss() {
+    const sheet = p.f7Modal;
+    if (sheet?.type !== 'sheet') return p.close();
+    return new Promise(resolve => {
+      sheet.once('closed beforeDestroy', resolve);
+      // Reversing before the first paint can skip transitionend entirely.
+      sheet.close(!motion.matches && !p.getAnimations().length);
+    });
   }
   function reset() {
     cleanup?.();
@@ -173,14 +183,14 @@ const devices = (() => {
     return b;
   }
   function menuFor(anchor, manage = false) {
-    if (ios) return drawer();
-    const popup = !mobile && !compact.matches && !manage;
+    if (mobile) return drawer();
+    const popup = !compact.matches && !manage;
     const label = manage ? '管理设备' : '切换设备';
     const box = sheet(label, popup && anchor);
     chooser = () => {
       box.replaceChildren();
       if (popup) box.append(node('small', label, 'caption'));
-      if (manage && !mobile)
+      if (manage)
         box.append(
           node('p', 'Pie 设备配对后可以互相操作会话，在线时自动连接。SSH 主机使用独立登录。'),
         );
@@ -190,7 +200,7 @@ const devices = (() => {
         b.classList.toggle('offline', !d.online);
         b.disabled = !manage && !d.online && !d.ssh;
         b.append(icon(symbol(d)), node('span', d.name));
-        if (!d.id && !mobile) b.append(node('small', '本机'));
+        if (!d.id) b.append(node('small', '本机'));
         if (d.ssh) b.append(node('small', 'SSH', 'ssh-tag'));
         if (!d.online) b.append(node('small', d.ssh && !manage ? '登录' : '离线'));
         if (manage) b.append(icon('right'));
@@ -198,13 +208,7 @@ const devices = (() => {
         box.append(b);
       }
       if (box.childElementCount) box.append(node('hr'));
-      if (!mobile) box.append(link(popup ? '添加设备…' : '添加设备', 'plus', pair));
-      else if (manage) box.append(link('显示本机配对码', 'scan', pair));
-      else {
-        const row = node('div', null, 'pair-actions');
-        row.append(link('扫码配对', 'scan', scan), link('输入配对码', 'keypad', enter));
-        box.append(row);
-      }
+      box.append(link(popup ? '添加设备…' : '添加设备', 'plus', pair));
       if (!manage)
         box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
       if (!manage && document.body.classList.contains('mac'))
@@ -216,36 +220,52 @@ const devices = (() => {
 
   function drawer() {
     const box = sheet('切换设备');
-    const list = node('div', null, 'device-list');
+    const page = node('div', null, 'page');
+    const scroll = node('div', null, 'page-content device-list list sortable sortable-enabled');
+    const list = node('ul');
+    scroll.append(list);
+    page.append(scroll);
     const add = link('添加设备', 'plus', () => {
       sheet('添加设备').append(
         link('扫码配对', 'scan', scan),
         link('输入配对码', 'keypad', enter),
         link('显示本机配对码', 'scan', pair),
-        node('hr'),
-        link('共享配置', 'cloud', shared),
+        ...(ios ? [node('hr'), link('共享配置', 'cloud', shared)] : []),
       );
     });
-    box.append(list, add);
-    let drag, frame, hold, menuOpen = false;
-    let order = JSON.parse(localStorage.getItem('device-order') || '[]');
-    const ids = () => Array.from(list.children, (row) => row.dataset.id);
-    function move(from, to) {
-      if (from === to) return;
-      order = ids();
-      order.splice(to, 0, ...order.splice(from, 1));
+    box.append(page, add);
+    const menu = $('device-menu');
+    const saveOrder = () => {
+      const order = Array.from(list.children, row => row.dataset.id);
       localStorage.setItem('device-order', JSON.stringify(order));
+    };
+    list.addEventListener('sortable:sort', saveOrder);
+    // Keep the grabbed row attached if a connection update arrives mid-sort.
+    let sorting = false;
+    list.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.sortable-handler')) sorting = true;
+    });
+    function finish() {
+      if (!sorting) return;
+      sorting = false;
+      queueMicrotask(() => { if (list.isConnected && p.open) chooser?.(); });
     }
+    ui.on('touchend:passive touchcancel', finish);
+    cleanup = () => {
+      ui.off('touchend:passive touchcancel', finish);
+      if (menu.open) menu.close();
+    };
     chooser = () => {
-      if (drag || hold) return;
+      if (sorting) return;
+      const order = JSON.parse(localStorage.getItem('device-order') || '[]');
       const all = new Map([local, ...peers].map((d) => [d.id, d]));
       const rows = node('div');
       for (const id of new Set([...order, ...all.keys()])) {
         const d = all.get(id);
         if (!d) continue;
-        const row = node('div', null, 'device-item');
+        const row = node('li', null, 'device-item');
         row.dataset.id = id;
-        const b = button('', () => !menuOpen && switchTo(id));
+        const b = button('', () => !menu.open && switchTo(id));
         b.className = 'device-row';
         b.setAttribute('aria-label', d.name + '，' + status(d));
         b.setAttribute('aria-pressed', id === selected);
@@ -254,37 +274,35 @@ const devices = (() => {
         if (id === selected) b.append(icon('check'));
         if (id) {
           b.setAttribute('aria-haspopup', 'dialog');
-          b.oncontextmenu = async (e) => {
+          b.oncontextmenu = (e) => {
             e.preventDefault();
-            if (menuOpen || drag || !b.isConnected || !find(id)) return;
-            menuOpen = true;
-            const { x, y, width, height } = b.getBoundingClientRect();
-            try {
-              const confirmed = await desktop.invoke('device_menu', {
-                name: d.name,
-                anchor: [x, y, width, height],
-                dark: document.documentElement.classList.contains('dark'),
-              });
-              if (confirmed && p.open && list.isConnected && find(id)) await forget(id);
-            } catch (err) {
-              if (list.isConnected) error(box, err);
-            } finally {
-              menuOpen = false;
-            }
+            if (menu.open || sorting || !b.isConnected || !find(id)) return;
+            const remove = button('删除设备', async () => {
+              menu.close();
+              if (find(id) && list.isConnected) await forget(id);
+            });
+            remove.className = 'device-remove';
+            remove.append(icon('trash'));
+            release(menu);
+            menu.setAttribute('aria-label', d.name);
+            menu.replaceChildren(node('small', d.name), remove);
+            showDialog(menu);
+            placeMenu(b, menu);
           };
         }
         row.append(b);
         if (all.size > 1) {
           const grip = iconButton('grip', '移动 ' + d.name, () => {});
+          grip.classList.add('sortable-handler');
           grip.onkeydown = (e) => {
             if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
             e.preventDefault();
-            const i = ids().indexOf(id);
-            const j = i + (e.key === 'ArrowUp' ? -1 : 1);
-            if (!list.children[j]) return;
-            move(i, j);
-            chooser();
-            list.children[j].lastChild.focus();
+            const next = e.key === 'ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
+            if (!next) return;
+            if (e.key === 'ArrowUp') next.before(row);
+            else next.after(row);
+            saveOrder();
+            grip.focus();
           };
           row.append(grip);
         }
@@ -293,74 +311,6 @@ const devices = (() => {
       reconcile(list, rows);
     };
     chooser();
-
-    // Only the handle captures vertical movement. The name stays scrollable.
-    function slide(scrollEdges = true) {
-      const { row, start, y, from, scroll } = drag;
-      const rect = list.getBoundingClientRect();
-      const before = list.scrollTop;
-      if (scrollEdges && y < rect.top + 22) list.scrollTop -= 6;
-      else if (scrollEdges && y > rect.bottom - 22) list.scrollTop += 6;
-      const h = row.offsetHeight;
-      const dy = y - start + list.scrollTop - scroll;
-      const to = Math.max(0, Math.min(list.childElementCount - 1, from + Math.round(dy / h)));
-      drag.to = to;
-      Array.from(list.children).forEach((item, i) => {
-        const shift = i > from && i <= to ? -h : i < from && i >= to ? h : 0;
-        item.style.transform = 'translateY(' + (item === row ? dy : shift) + 'px)';
-      });
-      if (before !== list.scrollTop) frame = requestAnimationFrame(() => slide());
-    }
-    function stop(e) {
-      if (e && !e.isPrimary) return;
-      if (hold) {
-        clearTimeout(hold.timer);
-        hold = null;
-        if (e && list.isConnected) chooser();
-      }
-      if (!drag) return;
-      cancelAnimationFrame(frame);
-      if (e?.type === 'pointerup') {
-        drag.y = e.clientY;
-        slide(false);
-      }
-      const { from, to, row } = drag;
-      drag = null;
-      row.classList.remove('moving');
-      for (const item of list.children) item.style.transform = '';
-      if (e?.type === 'pointerup') move(from, to);
-      if (e && list.isConnected) chooser();
-    }
-    list.onpointerdown = (e) => {
-      const row = e.target.closest('.device-item');
-      if (!row || !e.isPrimary || e.button !== 0 || drag) return;
-      const button = row.firstChild;
-      if (e.target.closest('.icon')) {
-        e.preventDefault();
-        list.setPointerCapture(e.pointerId);
-        const from = ids().indexOf(row.dataset.id);
-        drag = { row, from, to: from, start: e.clientY, y: e.clientY, scroll: list.scrollTop };
-        row.classList.add('moving');
-      } else if (button.oncontextmenu && e.pointerType === 'touch') {
-        hold = {
-          x: e.clientX, y: e.clientY,
-          timer: setTimeout(() => button.dispatchEvent(new Event('contextmenu')), 480),
-        };
-      }
-    };
-    list.onpointermove = (e) => {
-      if (!e.isPrimary) return;
-      if (drag) {
-        drag.y = e.clientY;
-        cancelAnimationFrame(frame);
-        slide();
-      } else if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) stop(e);
-    };
-    list.onpointerup = list.onpointercancel = list.onlostpointercapture = stop;
-    list.addEventListener('touchend', (e) => {
-      if ((menuOpen || !list.isConnected) && e.cancelable) e.preventDefault();
-    }, { passive: false });
-    cleanup = stop;
   }
   function shared() {
     const box = sheet('共享配置');
@@ -429,7 +379,7 @@ const devices = (() => {
     await rpc('device/remove', { device: id });
     saved.delete(id);
     localStorage.removeItem('recent-dirs/' + id);
-    if (ios) {
+    if (mobile) {
       const order = JSON.parse(localStorage.getItem('device-order') || '[]');
       localStorage.setItem('device-order', JSON.stringify(order.filter((key) => key !== id)));
     }
@@ -790,30 +740,12 @@ const devices = (() => {
     });
     $('tasks').hidden = true;
     $('host').onclick = $('device').onclick = (e) => menuFor(e.currentTarget);
-    if (ios) {
-      const grip = p.querySelector('.heading');
-      let start;
-      grip.onpointerdown = (e) => {
-        if (!p.classList.contains('devices') || e.target.closest('button')) return;
-        grip.setPointerCapture(e.pointerId);
-        start = e.clientY;
-      };
-      grip.onpointermove = (e) => {
-        if (start != null) p.style.transform = 'translateY(' + Math.max(0, e.clientY - start) + 'px)';
-      };
-      grip.onpointerup = grip.onpointercancel = (e) => {
-        if (start == null) return;
-        if (e.type === 'pointerup' && e.clientY - start > 60) dismiss();
-        start = null;
-        p.style.transform = '';
-      };
-      p.addEventListener('cancel', (e) => {
-        if (p.classList.contains('devices')) {
-          e.preventDefault();
-          dismiss();
-        }
-      });
-    }
+    p.addEventListener('cancel', (e) => {
+      if (p.f7Modal?.type === 'sheet') {
+        e.preventDefault();
+        dismiss();
+      }
+    });
     p.addEventListener('close', () => {
       if (!p.open) {
         reset();
@@ -848,41 +780,4 @@ const devices = (() => {
       return selected;
     },
   };
-})();
-
-// Leave vertical scrolling and horizontal gestures within code blocks alone.
-(() => {
-  let start, hold;
-  function reset() {
-    clearTimeout(hold);
-    start = null;
-  }
-  document.addEventListener('pointerdown', (e) => {
-    reset();
-    if (e.pointerType !== 'touch' || !e.isPrimary || document.querySelector('dialog[open]'))
-      return;
-    const row = devices.mobile && e.target.closest('.session button:first-child');
-    if (row) {
-      hold = setTimeout(() => {
-        reset();
-        row.dispatchEvent(new Event('contextmenu', { cancelable: true }));
-      }, 480);
-    }
-    const open = !document.body.classList.contains('fold');
-    if (row || (compact.matches && (open || (e.clientX < 32 && !e.target.closest('pre,textarea,input')))))
-      start = { x: e.clientX, y: e.clientY, id: e.pointerId, open };
-  });
-  document.addEventListener('pointermove', (e) => {
-    if (start?.id !== e.pointerId) return;
-    const dx = e.clientX - start.x;
-    const dy = Math.abs(e.clientY - start.y);
-    if (Math.abs(dx) > 10 || dy > 10) clearTimeout(hold);
-    if (dy > 22) reset();
-    else if (compact.matches && (start.open ? -dx : dx) > 42) {
-      fold(start.open);
-      reset();
-    }
-  });
-  document.addEventListener('pointercancel', reset);
-  document.addEventListener('pointerup', reset);
 })();

@@ -108,16 +108,19 @@ $('theme').onclick = () => {
 };
 systemDark.onchange = applyTheme;
 applyTheme();
+const ui = new Framework7({
+  name: 'Pie',
+  theme: devices.ios ? 'ios' : 'md',
+  touch: { tapHold: devices.mobile, tapHoldDelay: 480, activeState: false, touchRipple: false },
+});
+const motion = matchMedia('(prefers-reduced-motion: reduce)');
+document.addEventListener('taphold', (e) => {
+  const row = e.target.closest('.session button:first-child, .device-item .device-row');
+  if (row) row.dispatchEvent(new Event('contextmenu', { cancelable: true }));
+});
 if (devices.mobile) {
   document.body.classList.add('mobile');
   $('new').before($('theme'));
-  // A long press can synthesize a second tap on the newly opened backdrop.
-  $('sessions').addEventListener('touchend', (e) => {
-    if (e.cancelable && p.open && p.classList.contains('session-menu')) e.preventDefault();
-  }, { passive: false });
-}
-if (devices.ios) {
-  document.body.classList.add('ios');
   $('search').hidden = true;
   $('history-filter').hidden = false;
   const title = node('span', $('title').textContent);
@@ -1719,7 +1722,7 @@ function controls() {
   }
   const title = s?.title || sessions.find((e) => e.session_id === s?.session_id)?.title || '新对话';
   if ($('title').textContent !== title) $('title').textContent = title;
-  if (!devices.ios)
+  if (!devices.mobile)
     $('title').title = title + ' · 单击查找子任务' + (current && !busy ? ' · 双击重命名' : '');
   const path = commands.agentPath();
   if (path) {
@@ -1769,7 +1772,8 @@ function panel(label, anchor) {
   const p = $('panel');
   commands.hide();
   $('toast').hidden = true;
-  p.className = '';
+  release(p);
+  p.className = 'no-swipe-panel';
   p.style.left = p.style.top = p.style.maxHeight = p.style.width = '';
   p.classList.toggle('menu', !!anchor);
   p.setAttribute('aria-label', label);
@@ -1815,16 +1819,27 @@ function modelName(id) {
       .map((word) => word.charAt(0).toUpperCase() + word.slice(1)),
   ].join(' ');
 }
-function placeMenu(anchor) {
-  const p = $('panel'),
-    rect = anchor.getBoundingClientRect();
-  const below = rect.top < innerHeight / 2;
-  p.style.maxHeight =
-    Math.min(innerHeight * 0.8, (below ? innerHeight - rect.bottom : rect.top) - 14) + 'px';
-  const left = anchor === $('model') ? rect.right - p.offsetWidth : rect.left;
-  p.style.left = Math.max(8, Math.min(left, innerWidth - p.offsetWidth - 8)) + 'px';
-  p.style.top = (below ? rect.bottom + 6 : rect.top - p.offsetHeight - 7) + 'px';
-  p.style.transformOrigin = below ? 'top right' : 'bottom';
+// Native dialog keeps modal focus and Escape semantics. Framework7 positions
+// menus and owns the sheet gesture. The same panel is reused across commands.
+function release(el) {
+  const modal = el.f7Modal;
+  if (!modal) return;
+  // A reused dialog must not finish an interrupted animation on its next open.
+  modal.$el.off('transitionend animationend');
+  modal.destroy();
+  el.classList.remove('sheet-modal', 'popover', 'modal-in', 'modal-out', 'not-animated');
+  el.style.display = el.style.transform = el.style.transitionDuration = '';
+}
+function placeMenu(anchor, el = $('panel')) {
+  if (el.f7Modal) return el.f7Modal.resize();
+  el.classList.add('popover');
+  const rect = anchor.getBoundingClientRect();
+  el.style.maxHeight = Math.min(innerHeight * 0.8, Math.max(innerHeight - rect.bottom, rect.top) - 14) + 'px';
+  const popover = ui.popover.create({
+    el, targetEl: anchor, backdrop: false, closeByOutsideClick: false,
+    animate: !motion.matches && !document.body.classList.contains('windows'),
+  });
+  popover.open();
 }
 function levelsFor(s) {
   return [
@@ -2025,6 +2040,11 @@ async function sessionAction(s, method, data) {
   );
 }
 const p = $('panel');
+for (const el of [p, $('device-menu')])
+  el.addEventListener('close', () => { if (!el.open) release(el); });
+$('device-menu').onclick = (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+};
 p.querySelector('button').onclick = devices.dismiss;
 p.onclick = (e) => {
   if (e.target !== p) return;
@@ -2200,7 +2220,7 @@ $('filter').onkeydown = (e) => {
   }
 };
 $('search').onclick = () => {
-  if (devices.ios) {
+  if (devices.mobile) {
     fold(false);
     $('filter').focus({ preventScroll: true });
     return;
@@ -2240,7 +2260,7 @@ $('search').onclick = () => {
   field.oninput();
 };
 $('tasks').onclick = () => agentSearch();
-if (!devices.ios) {
+if (!devices.mobile) {
   $('title').onclick = action((e) => {
     if (!e.detail || e.pointerType === 'touch') return agentSearch();
     if (e.detail === 1) selectionTimer = setTimeout(() => agentSearch().catch(warn), 240);
@@ -2357,7 +2377,19 @@ setInterval(() => {
   if ($('activity').classList.contains('running')) updateActivity();
 }, 200);
 const compact = matchMedia('(max-width:740px)');
+let sidebarPanel;
 function fold(hidden) {
+  if (sidebarPanel && sidebarPanel.opened === hidden) {
+    if (hidden) sidebarPanel.close(!motion.matches);
+    else if (!sidebarPanel.open(!motion.matches)) {
+      // The last swipe is still settling. Reopen after Framework7 unlocks the panel.
+      sidebarPanel.once('closed', () => queueMicrotask(() => sidebarPanel?.open(!motion.matches)));
+    }
+    return;
+  }
+  reflectFold(hidden);
+}
+function reflectFold(hidden) {
   if (hidden && $('filter').value) {
     $('filter').value = '';
     $('filter').oninput();
@@ -2372,7 +2404,30 @@ function fold(hidden) {
   document.querySelector('main').inert = compact.matches && !hidden;
   devices.header();
 }
-compact.onchange = () => fold(compact.matches);
+function layoutSidebar() {
+  const history = $('history');
+  if (compact.matches) {
+    history.classList.add('panel', 'panel-left', 'panel-push');
+    $('shade').classList.add('panel-backdrop');
+    document.querySelector('main').classList.add('view');
+    sidebarPanel = ui.panel.create({
+      el: history, backdropEl: $('shade'), swipe: true, swipeActiveArea: 32,
+      on: { open: () => reflectFold(false), close: () => reflectFold(true) },
+    });
+  } else if (sidebarPanel) {
+    // Rotation can cancel transitionend while the same aside becomes a desktop sidebar.
+    sidebarPanel.$el.off('transitionstart transitionend');
+    if (history.classList.contains('panel-out')) sidebarPanel.onClosed();
+    else sidebarPanel.close(false);
+    sidebarPanel.destroy();
+    sidebarPanel = null;
+    history.className = '';
+    $('shade').className = '';
+    document.querySelector('main').classList.remove('view');
+  }
+  reflectFold(compact.matches);
+}
+compact.onchange = layoutSidebar;
 $('sidebar').onclick = () => fold(!document.body.classList.contains('fold'));
 $('shade').onclick = () => fold(true);
 $('input').oninput = (event) => {
@@ -2575,52 +2630,8 @@ for (const b of document.querySelectorAll('.suggestions button')) {
     $('input').focus();
   };
 }
-fold(compact.matches);
+layoutSidebar();
 controls();
-if (desktop && devices.ios) {
-  const bar = $('toolbar');
-  const solid = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more)');
-  let last, pending = Promise.resolve();
-  // UIKit buttons sit above the WebView. Give the entire surface back to HTML
-  // during drawer motion, dialogs and zoom, including the system accessibility fallback.
-  const layout = () => {
-    const show =
-      compact.matches &&
-      $('history').inert &&
-      !solid.matches &&
-      !document.querySelector('dialog[open]') &&
-      window.visualViewport?.scale === 1 &&
-      bar.offsetWidth === document.documentElement.clientWidth;
-    // The native buttons are siblings of WKWebView. Use toolbar-local offsets,
-    // never viewport coordinates that include the keyboard's transient pan.
-    const button = $('sidebar');
-    const params = {
-      layout: show ? [button.offsetLeft, button.offsetTop, button.offsetWidth] : null,
-      dark: document.documentElement.classList.contains('dark'),
-      enabled: !$('new').disabled,
-    };
-    const key = JSON.stringify([params, show && bar.offsetWidth]);
-    if (last === key) return;
-    last = key;
-    if (!show) document.body.classList.remove('native-toolbar');
-    // Serialize changes so a late native response can't cover a newly opened sheet.
-    pending = pending.then(async () => {
-      if (last !== key) return;
-      const active = await desktop.invoke('toolbar', params).catch(() => false);
-      if (last === key) document.body.classList.toggle('native-toolbar', active === true);
-    });
-  };
-  const changes = new MutationObserver(layout);
-  for (const dialog of document.querySelectorAll('dialog'))
-    changes.observe(dialog, { attributeFilter: ['open'] });
-  changes.observe($('history'), { attributeFilter: ['inert'] });
-  changes.observe($('new'), { attributeFilter: ['disabled'] });
-  changes.observe(document.documentElement, { attributeFilter: ['class'] });
-  new ResizeObserver(layout).observe(bar, { box: 'border-box' });
-  solid.addEventListener('change', layout);
-  window.visualViewport?.addEventListener('resize', layout);
-  layout();
-}
 connect().catch((e) => {
   connection = '连接失败';
   controls();
