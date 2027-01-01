@@ -445,16 +445,6 @@ impl Storage {
             .collect()
     }
 
-    /// **旧的插件目录**：`<root>/plugins/`。
-    ///
-    /// ⚠ 2026-12 起**没有任何消费者**（pyplugin / shplugin 已退役），而且**不会再回来了**：
-    /// 新的加载入口是 `<root>/extensions/`（[`Storage::extensions`]）—— bin 工具与 wasm 扩展
-    /// **混装在一个目录**，按 artifact 自己声明的 facet 分派（`crate::extensions`）。
-    /// 这个访问器留着只因它是公开 API（外部可能引用）—— 不要往这里加消费者。
-    pub fn plugins(&self) -> PathBuf {
-        self.root.join("plugins")
-    }
-
     /// 未指定配置文件时的写回位置。优先写已有项目覆盖层，否则写全局配置。
     /// 读取时通过 [`Self::config_layers`] 取得需要合并的所有层。
     pub fn config_file(&self) -> PathBuf {

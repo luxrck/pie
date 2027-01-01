@@ -77,7 +77,7 @@ from ._pie_rs import (
     Pie,
 )
 from . import cu
-from ._op import SessionProxy, OpDef, op
+from ._op import OpDef, op
 
 __all__ = [
     "Cancel",

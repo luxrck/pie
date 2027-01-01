@@ -25,10 +25,7 @@
 
 配置（`<数据根>/config.toml`，全部可选）：
 
-    [python]
-    interpreter = "/home/cc/.pie/envs/base/bin/python"   # 任意 python3 都行：`@op` 由宿主注入，**不用装 pie**
-
-    [tools.computer_use]
+    [tools.defaults.computer_use]
     _connect = "auto"        # 先 hdc tconn；"auto" = WSL 默认网关 + _relay_port
     _max_items = 60
 """
@@ -44,7 +41,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from pie import op  # 可选：宿主会把 `op` / `OpDef` 注进 globals，这行只为编辑器与读者
+import pie
+from pie import op
 
 DEFAULT_MAX_ITEMS = 60
 DEFAULT_LAYOUT = "/data/local/tmp/pie-cu-layout.json"
@@ -77,7 +75,7 @@ _LAST: dict[str, dict] = {}
 # ---------------------------------------------------------------- 工具本体
 
 
-@op(tool=True,
+@op(tool="computer_use",
     name="computer_use",
     description=(
         "**读取**设备（鸿蒙模拟器 / 真机）当前界面：取一次 `uitest dumpLayout`，压成几十条元素清单。\n"
@@ -854,3 +852,9 @@ if __name__ == "__main__":
             tree = _Tree(json.load(file))
         print(tree.summary(tree.screen_size()))
         print(tree.items_text(tree.items(DEFAULT_MAX_ITEMS), DEFAULT_MAX_ITEMS), end="")
+
+
+def extension() -> pie.Registry:
+    registry = pie.Registry("ohos")
+    registry.register(computer_use)
+    return registry

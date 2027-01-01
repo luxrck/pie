@@ -11,7 +11,7 @@ import types
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["SessionProxy", "OpDef", "op"]
+__all__ = ["OpDef", "op"]
 
 
 _Result = Any
@@ -89,63 +89,12 @@ class _State(MutableMapping):
         self._data.clear()
 
 
-class SessionProxy:
-    """**标记类型**：工具函数把第一个位置参数标注成它，宿主就会把「当前会话的 `S`」递进来。
-
-    用法（插件里）：
-
-    ```python
-    from pie import SessionProxy, op
-
-    @op(tool=True, description="…")
-    def remember(S: SessionProxy, text: str) -> str:
-        S.state.setdefault("items", []).append(text)   # 本会话 + 本工具的一份 dict
-        return "ok"
-    ```
-
-    ⚠ 它只用来**标注**（同时让这个参数不进 schema）：真正传进来的是宿主那边的代理对象
-    （带 `state` / `cancel()` 等方法），这个类本身不会被实例化。
-
-    ⚠ `import` 期（模块加载时）拿不到会话 —— 只有一次工具调用的**期间** `S` 才有内容。
-    """
-
-
 def _handler_hints(fn: Callable[..., Any]) -> dict[str, Any]:
     # get_type_hints 不接受普通可调用实例，注解在其绑定方法上。
     try:
         return get_type_hints(fn if inspect.isroutine(fn) or inspect.isclass(fn) else fn.__call__)
     except Exception:
         return {}
-
-
-def _wants_proxy(fn) -> bool:
-    """第一个位置参数标注成 `SessionProxy` 吗（宿主 / 绑定据此决定要不要递 `S`）。
-
-    判据只有注解这一条：`@op` 靠它把参数挡在 schema 外，宿主靠它决定调用约定 ——
-    `OpDef` 上没有开关字段（曾有 `wants_s`，2026-11-30 删）。
-
-    不缓存：单次算下来约 13µs，而一次工具调用本身就是毫秒级（多一层缓存不如少一层状态）。
-    """
-    try:
-        params = list(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):  # 拿不到签名（C 实现 / 内建）→ 就当不要
-        return False
-    if not params or params[0].kind not in (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    ):
-        return False
-    first = params[0]
-    anno = _handler_hints(fn).get(first.name, first.annotation)
-    # 三种都算：同一个类 / `from __future__ import annotations` 下没解开的字符串 /
-    # **另一份实现**的 `SessionProxy`（插件 `from pie import SessionProxy` 拿到的是绑定包里那个
-    # 类，而宿主可能用的是内嵌那份 —— 两个类不是同一个对象）。按名字认就够了：它本来就是个
-    # 空标记类，没有行为可区分。
-    return (
-        anno is SessionProxy
-        or anno == "SessionProxy"
-        or getattr(anno, "__name__", None) == "SessionProxy"
-    )
 
 
 def _is_ctx(annotation: Any) -> bool:
@@ -157,8 +106,6 @@ def _validate_handler(name: str, handler: Any) -> bool:
     """绑定按关键字调用，装饰器和直接注册共用这套检查。"""
     if not callable(handler):
         raise TypeError(f"工具 {name!r} 的 handler 必须可调用")
-    if _wants_proxy(handler):
-        raise ValueError(f"工具 {name!r} 需要 SessionProxy，只有 pyplugin 宿主能提供会话代理")
     for fn in (handler, getattr(handler, "__call__", None)):
         if inspect.isasyncgenfunction(fn):
             raise ValueError(f"工具 {name!r} 是异步生成器，请直接返回 str 或 dict")
@@ -285,25 +232,8 @@ def op(name: str | _Handler | None = None, description: str | None = None,
                 if index != 1 or param.kind not in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
                     raise TypeError(f"{fname}: Ctx 必须是第一个位置参数")
                 continue
-            if hints.get(pname, param.annotation) is SessionProxy:
-                # 宿主是**按位置**递代理的（`handler(proxy, **kwargs)`，与事件回调 `fn(S, event)` 同形）
-                # → 它必须就是签名的第一个参数。写错位置在这里就报，别拖到第一次调用。
-                positional = param.kind in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                )
-                if index != 1 or not positional:
-                    raise TypeError(
-                        f"{fname}: 会话代理（`S: SessionProxy`）必须是第一个位置参数"
-                        f"（现在它在第 {index} 位）"
-                    )
-                continue  # 不进 schema：它由宿主注入，不是模型给的
             if pname in ("self", "cls") or pname.startswith("_"):
                 continue  # 下划线开头的参数是注入项，不进 schema
-            if pname == "S":
-                raise TypeError(
-                    f"{fname}: 参数 S 要标注成 `S: SessionProxy`（它由宿主注入，不是模型给的）"
-                )
             if parameters and pname in parameters:
                 schema = parameters[pname]
             else:

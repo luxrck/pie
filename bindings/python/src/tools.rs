@@ -168,14 +168,14 @@ fn result_of(raw: &Bound<'_, PyAny>, tool: &str, ctx: &tools::Ctx) -> PyResult<t
 /// - `str` → 按 `--tools` 那套说明裁：`""` = 无工具、`"core"` = 全量、其余按名字；
 /// - `pie.Registry` → 原样。
 pub(crate) fn registry_from_py(
-    config: &pie::config::Config,
+    pie: &pie::Pie,
     value: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Registry> {
     let Some(value) = value else {
-        return Ok(Registry::empty(config.tool_defaults()));
+        return Ok(Registry::empty(pie.config.tool_defaults()));
     };
     if let Ok(spec) = value.extract::<String>() {
-        return selected_tools(Some(&spec), config).map_err(PyValueError::new_err);
+        return selected_tools(Some(&spec), &pie.config, &pie.storage);
     }
     if let Ok(reg) = value.cast::<PyRegistry>() {
         return Ok(reg.borrow().inner.clone());
@@ -185,21 +185,35 @@ pub(crate) fn registry_from_py(
     ))
 }
 
-fn selected_tools(spec: Option<&str>, config: &pie::config::Config) -> Result<Registry, String> {
-    let registry = pie_cu::tool::for_spec(
-        Registry::builtins(config.tool_defaults()),
-        spec,
-        config.mcp.spec.as_deref(),
-    )?;
-    let mut registry = pie::tools::tools_from_spec(spec, registry)?;
+pub(crate) fn selected_tools(
+    spec: Option<&str>,
+    config: &pie::Config,
+    storage: &pie::Storage,
+) -> PyResult<Registry> {
+    let dirs = storage.extension_dirs();
+    let mut registry =
+        pie::extensions::install_tools(Registry::builtins(config.tool_defaults()), &dirs);
+    Python::attach(|py| -> PyResult<()> {
+        let module = py.import("pie._extensions")?;
+        for path in module.getattr("discover")?.call1((dirs,))?.try_iter()? {
+            let path = path?.extract::<std::path::PathBuf>()?;
+            let extension = PyRegistry::load(py, path.clone())?;
+            registry
+                .merge(extension.inner)
+                .map_err(|e| PyValueError::new_err(format!("{}: {e}", path.display())))?;
+        }
+        Ok(())
+    })?;
+    let registry = pie_cu::tool::for_spec(registry, spec, config.mcp.spec.as_deref())
+        .map_err(PyValueError::new_err)?;
+    let mut registry =
+        pie::tools::tools_from_spec(spec, registry).map_err(PyValueError::new_err)?;
     if let Some(spec) = config.mcp.spec.as_deref() {
-        registry.filter("mcp", spec)?;
+        registry
+            .filter("mcp", spec)
+            .map_err(PyValueError::new_err)?;
     }
     Ok(registry)
-}
-
-pub(crate) fn configured_tools(config: &pie::config::Config) -> PyResult<Registry> {
-    selected_tools(config.tools.spec_joined().as_deref(), config).map_err(PyValueError::new_err)
 }
 
 #[pyclass(name = "Registry", module = "pie")]
@@ -223,6 +237,16 @@ impl PyRegistry {
     #[getter]
     fn name(&self) -> Option<&str> {
         self.inner.namespace()
+    }
+    #[staticmethod]
+    fn load(py: Python<'_>, path: std::path::PathBuf) -> PyResult<Self> {
+        let registry = py
+            .import("pie._extensions")?
+            .getattr("load")?
+            .call1((path,))?;
+        Ok(Self {
+            inner: registry.extract::<PyRef<Self>>()?.inner.clone(),
+        })
     }
     fn merge(&mut self, other: &Self) -> PyResult<()> {
         self.inner
@@ -266,10 +290,13 @@ impl PyRegistry {
     fn from_spec(spec: &str, config: Option<&PyConfig>) -> PyResult<Self> {
         Ok(Self {
             inner: match config {
-                Some(config) => selected_tools(Some(spec), &config.inner),
-                None => pie_cu::tool::from_spec(Some(spec), Registry::builtins(Default::default())),
-            }
-            .map_err(PyValueError::new_err)?,
+                Some(config) => selected_tools(Some(spec), &config.inner, &config.storage)?,
+                None => selected_tools(
+                    Some(spec),
+                    &pie::Config::default(),
+                    &pie::Storage::default(),
+                )?,
+            },
         })
     }
 

@@ -372,7 +372,7 @@ let msg = Message::user(vec![
 
 - `bindings/python/.venv` 会消失（本机现在就是重建的），重建设：
   `python3 -m venv .venv && .venv/bin/pip install maturin pytest pytest-xdist && .venv/bin/maturin develop -j 16 --release`
-  （`maturin develop` 顺带把 `python/pie/_pie_rs.abi3.so` 刷新；pyplugin 的 `host_python()` 优先用它）。
+  （`maturin develop` 顺带把 `python/pie/_pie_rs.abi3.so` 刷新）。
 - 打 wheel（产物在 `target/wheels/`）：
   `maturin build -j 16 --release --out target/wheels` +
   `maturin build -j 16 --release --zig --target x86_64-unknown-linux-gnu --compatibility manylinux2014 --out target/wheels`

@@ -1,13 +1,13 @@
 """网页搜索（LangSearch）：返回带来源 URL 的结果，给模型当外部证据用。
 
 需要 `LANGSEARCH_API_KEY`（到 https://langsearch.com/dashboard 建一个，然后 `export` 它 —— 工具跑在
-pie 的子进程里，继承你的环境）。可选 `LANGSEARCH_BASE_URL` 覆盖端点（代理 / 本地假端点用）。
+Python SDK 进程里，继承你的环境）。可选 `LANGSEARCH_BASE_URL` 覆盖端点（代理 / 本地假端点用）。
 
 HTTP 客户端用 **httpx2**（`https://github.com/pydantic/httpx2`，httpx 的下一代；默认走系统信任库）。
 ⚠ 在走 MITM 代理的机器上（如本机）要给客户端指 CA bundle：`export SSL_CERT_FILE=~/.cargo/certs/bundle.pem`
 （httpx2 认这个标准变量；`CURL_CA_BUNDLE` / `REQUESTS_CA_BUNDLE` **不认**）。
 
-异步 handler：跑在宿主那个**后台 loop** 上（整进程共享一份 loop），客户端懒建一次、跨调用复用连接池。
+异步 handler 由 Python SDK 调用。
 参考：https://docs.langsearch.com/reference/search-api-guide-for-coding-agents
 """
 
@@ -15,13 +15,14 @@ import asyncio
 import os
 
 import httpx2
+import pie
 from pie import op
 
 _ENDPOINT = "https://api.langsearch.com/v1/web-search"
 _client: "httpx2.AsyncClient | None" = None
 
 
-@op(tool=True, description="搜索网页（LangSearch）：返回若干条结果（标题 / URL / 正文或摘要，外部内容只作证据）")
+@op(tool="web_search", description="搜索网页（LangSearch）：返回若干条结果（标题 / URL / 正文或摘要，外部内容只作证据）")
 async def web_search(
     query: str,
     count: int = 5,
@@ -33,13 +34,13 @@ async def web_search(
     """`query` 是搜索词（自然语言提问或关键词都行）；`count` 1..50；
     `freshness` 取 `noLimit` / `oneDay` / `oneWeek` / `oneMonth` / `oneYear`，或 `YYYY-MM-DD`（也可 `A..B` 区间）；
     `include_domains` / `exclude_domains` 限定或排除来源域名（如 `["docs.python.org"]`）。
-    每条结果的正文长度由 `_max_characters` 控制（≤0 = 只要摘要，可用 `[tools.web_search]` 配置注入）。
+    每条结果的正文长度由 `_max_characters` 控制（≤0 = 只要摘要，可用 `[tools.defaults.web_search]` 配置注入）。
     """
     key = os.environ.get("LANGSEARCH_API_KEY", "").strip()
     if not key:
         raise RuntimeError(
             "没设 LANGSEARCH_API_KEY：去 https://langsearch.com/dashboard 建一个，"
-            "然后 export LANGSEARCH_API_KEY=…（工具跑在 pie 的子进程里，继承你的环境）"
+            "然后 export LANGSEARCH_API_KEY=…（工具跑在 Python SDK 进程里，继承你的环境）"
         )
 
     body: dict[str, object] = {
@@ -111,3 +112,9 @@ async def web_search(
             block += "\n   " + content.replace("\n", "\n   ")
         out.append(block)
     return "\n\n".join(out)
+
+
+def extension() -> pie.Registry:
+    registry = pie.Registry("web")
+    registry.register(web_search)
+    return registry

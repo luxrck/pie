@@ -70,7 +70,11 @@ impl PyPie {
     }
 
     fn configured(mut inner: Pie) -> PyResult<Self> {
-        let tools = crate::tools::configured_tools(&inner.config)?;
+        let tools = crate::tools::selected_tools(
+            inner.config.tools.spec_joined().as_deref(),
+            &inner.config,
+            &inner.storage,
+        )?;
         inner.tools(tools).map_err(pie_error)?;
         Ok(Self::wrap(inner))
     }
@@ -355,7 +359,7 @@ impl PyPie {
     /// 根据当前配置构建内置工具集。
     fn builtin_tools(&self) -> PyResult<crate::PyRegistry> {
         Ok(crate::PyRegistry {
-            inner: crate::tools::configured_tools(&self.read()?.config)?,
+            inner: pie::tools::Registry::builtins(self.read()?.config.tool_defaults()),
         })
     }
 
@@ -505,7 +509,7 @@ impl PyPie {
         slf: PyRef<'py, Self>,
         tools: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRef<'py, Self>> {
-        let reg = crate::tools::registry_from_py(&slf.read()?.config, tools)?;
+        let reg = crate::tools::registry_from_py(&*slf.read()?, tools)?;
         slf.write()?.tools(reg).map_err(pie_error)?;
         Ok(slf)
     }

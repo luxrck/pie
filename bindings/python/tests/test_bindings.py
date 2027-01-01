@@ -1085,7 +1085,7 @@ def test_tool_schema_shape_is_stable():
     assert list(pie.op(tool=True)(hidden).parameters["properties"]) == ["x"]
 
     # `@pie.op` **裸用**（不带括号）= 直接当装饰器用：以前会把函数当 `name` → 返回 `decorate`
-    # 而不是 `OpDef` → 调用方（pyplugin 宿主 / 绑定）只挑 `OpDef` 实例，工具**静默消失**
+    # 而不是 `OpDef` → 调用方（绑定）只挑 `OpDef` 实例，工具**静默消失**
     def bare(q: str) -> str:
         """裸用的工具"""
         return q
@@ -1254,13 +1254,10 @@ def test_async_tool_stop(env, cancel_task):
 def test_register_checks_both_handler_forms():
     tools = pie.Registry()
 
-    def needs_proxy(S: pie.SessionProxy) -> str:
-        return "ok"
-
     def positional(x: str, /) -> str:
         return x
 
-    for handler, reason in [(needs_proxy, "SessionProxy"), (positional, "只能按位置")]:
+    for handler, reason in [(positional, "只能按位置")]:
         with pytest.raises(ValueError, match=reason):
             tools.register(tool=True, name="test", handler=cast("Any", handler))
         with pytest.raises(ValueError, match=reason):
@@ -1429,7 +1426,7 @@ def test_aturn_cancel_really_stops_the_turn(env):
 
 
 def test_registered_tool_can_return_a_dict(env):
-    """绑定注册的工具也能返回 `dict`（与 pyplugin 同一套契约）：`header` 由 Rust 渲染成 `header!` 块。"""
+    """绑定注册的工具也能返回 `dict`：`header` 由 Rust 渲染成 `header!` 块。"""
     cfg, llm, _, server = env
     reg = pie.Registry.builtins(cfg)
 
@@ -1459,37 +1456,23 @@ def test_registered_tool_can_return_a_dict(env):
     assert result["name"] == "structured"
 
 
-def test_register_rejects_tools_that_want_a_session_proxy(env):
-    """声明了 `S: SessionProxy` 的工具只能交给 pyplugin —— 绑定注册时就该报清楚。"""
-    cfg, _, _, _ = env
-    reg = pie.Registry.builtins(cfg)
-
-    @pie.op(tool=True, description="要会话代理")
-    def needs_s(S: pie.SessionProxy, text: str) -> str:
-        return text
-
-    with pytest.raises(ValueError) as err:
-        reg.register(needs_s)
-    assert "SessionProxy" in str(err.value)
-
-
-def test_session_proxy_stays_out_of_the_schema():
-    """`S: SessionProxy` 只占位、不进 schema（宿主按位置递，模型填不到）。"""
+def test_ctx_stays_out_of_the_schema():
+    """`ctx: pie.Ctx` 只占位、不进 schema（宿主按位置递，模型填不到）。"""
 
     @pie.op(tool=True, description="带会话代理")
-    def counts(S: pie.SessionProxy, text: str, n: int = 1) -> str:
+    def counts(ctx: pie.Ctx, text: str, n: int = 1) -> str:
         return text * n
 
     assert list(counts.parameters["properties"]) == ["text", "n"]
     assert counts.parameters["required"] == ["text"]
 
 
-def test_session_proxy_must_be_the_first_parameter():
+def test_ctx_must_be_the_first_parameter():
     """宿主按位置递代理 → `S` 必须在第一位；写错在 `@pie.op` 那一步（import 期）就报。"""
     with pytest.raises(TypeError) as err:
 
         @pie.op(tool=True, description="位置错了")
-        def wrong(text: str, S: pie.SessionProxy) -> str:
+        def wrong(text: str, ctx: pie.Ctx) -> str:
             return text
 
     assert "第一个位置参数" in str(err.value)
@@ -1497,7 +1480,7 @@ def test_session_proxy_must_be_the_first_parameter():
     with pytest.raises(TypeError):
 
         @pie.op(tool=True, description="关键字参数拿不到")
-        def kwonly(text: str, *, S: pie.SessionProxy) -> str:
+        def kwonly(text: str, *, ctx: pie.Ctx) -> str:
             return text
 
 
@@ -2564,3 +2547,33 @@ def test_operation_output(env, tmp_path, mode):
     with pytest.raises(pie.OpError) as exc:
         call("bash", command=slow)
     assert exc.value.status == "cancelled"
+
+
+def test_python_extension_factory(env, tmp_path):
+    config, *_ = env
+    directory = tmp_path / "pie" / "extensions"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "_helper.py").write_text("raise AssertionError()")
+    path = directory / "sample.py"
+    path.write_text("""
+import pie
+def extension():
+    registry = pie.Registry("sample")
+    @registry.op(tool=True, mcp=True)
+    async def echo(ctx: pie.Ctx, S: str):
+        return [ctx.owner, S]
+    return registry
+""")
+    assert pie.Registry.load(path).exports("mcp") == {"sample__echo": "sample/echo"}
+    assert pie.Registry.from_spec("sample/*", config).names() == ["sample_echo"]
+    assert "sample_echo" not in pie.Registry.builtins(config).names()
+
+    async def check():
+        p = pie.Pie(config)
+        assert await p.apply("sample/echo", S="ok") == ["sample", "ok"]
+
+    asyncio.run(check())
+    bad = directory / "broken.py"
+    bad.write_text("def extension(): return None")
+    with pytest.raises(ValueError, match="broken.py.*named"):
+        pie.Pie(config)

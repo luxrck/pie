@@ -126,11 +126,8 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 
 ### 工具层
 
-- **一个工具 = 一个结构体**：字段即参数、doc 首行即 `function.description`、非 `Option<T>` 即必填、
-  `#[schemars(skip)]` 即私有参数；schema 由 `#[derive(Deserialize, JsonSchema)]` 派生，**没有自写宏**。
-  加工具 = 写结构体 + `impl Operation` + `Registry::builtins()` 里加一行 `.tool::<T>("名字")`。
-- 实现**直接写在 `impl Operation` 的 `call` 里**（`let Self { .. } = self;` 解构，没有 `_impl` 转发层）；
-  只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
+- 内置工具可以手写 `Operation`，也可以像 `writ` 那样使用 `#[pie::op]`。复杂参数和流式处理保留手写实现。
+- 只服务单个工具的辅助逻辑（图片嗅探、字节预算、头部截断、全文落盘、edit 诊断）都就地写，
   模块级只留 `head_prefix` / `tail_lines` / `format_*` 这类被多个工具共用的小事（头区由 `tools/header.rs` 统一渲染和解析）。
 - **`read` 是流式扫的**（`TextScan`，2026-12-04）：逐块读 64 KiB，只留窗口里的行、边扫边数行数
   （`total` 精确）并顺手算整文件 hash（快照用）—— **内存 O(窗口)**，不随文件大小涨。任何一行都不

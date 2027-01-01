@@ -526,7 +526,7 @@ answer = await task
 - **注册口是 `Registry.register(...)`**：
   两种用法 `register(pie.op(tool=True)(fn))` / `register(name=…, handler=…, description=…, parameters=…, tool=True)`。
   支持同步函数、`async def` 和实现了同步或异步 `__call__` 的对象。工具名须符合
-  `[A-Za-z0-9_-]{1,64}` 且不能重复。绑定按关键字传参，无法注入 `SessionProxy`。
+  `[A-Za-z0-9_-]{1,64}` 且不能重复。首个位置参数可标注 `pie.Ctx`，其余按关键字传参。见 [扩展加载](extension.md#python-sdk-扩展)。
 - **调用**时若 handler 返回可等待对象，绑定会等待它完成。最终结果须为 `str` 或 `dict`。
   抛出的异常以 `[工具错误] …` 回给模型，回合继续。工具中不要操作正在执行的同一个 Session。
 - **事件循环**由调用方式决定。`await session.aturn(...)` 在调用方的 asyncio 循环运行协程，
