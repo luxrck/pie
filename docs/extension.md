@@ -18,6 +18,27 @@ registry.merge(memory)?;
 
 `registry.on(topic, |event, ctx| Box::pin(async move { ... }))` 按会话绑定。可编辑事件串行等待，其他通知经过 256 项有界队列，过载时丢弃新通知并告警。单个通知超时为 30 秒。只有绑定的扩展身份能通过 `ctx.emit("memory/updated", data)` 发布本域通知。
 
+## stdio MCP 服务
+
+```sh
+pie mcp              # 按 [mcp].spec 导出
+pie mcp cu           # 选择 CU
+pie mcp cu,memory    # 还需编译并安装 memory 示例扩展
+```
+
+MCP 客户端通过标准输入输出启动并连接 Pie。日志写入标准错误。每个进程使用独立的临时会话，同一连接内的工具串行执行并共享扩展状态。无需启动 `pie server` 或填写模型 API Key。
+
+```toml
+[mcp]
+spec = ["cu/windows as windows", "memory/*"]
+```
+
+- 不带参数时，未配置 `[mcp].spec` 就不会导出工具。单独设置 `[tools]` 不会开放 MCP 访问。
+- 指定扩展时，未配置 `[mcp].spec` 就导出该扩展声明的全部 MCP 工具。已有配置时只取交集，并保留配置中的别名。上例中 `pie mcp cu` 只导出 `windows`。显式指定的扩展不存在或没有可用出口时启动失败。
+- `tools/list` 返回导出名和输入 Schema。`tools/call` 仅接受已导出的名字。JSON 对象以文本和 `structuredContent` 两种形式返回，图片以 MCP 图片块返回。执行失败时检查 `isError`。可用 `notifications/cancelled` 取消运行中或等待中的调用。
+
+CU 的客户端配置与权限见 [接入 MCP 客户端](cu.md#接入-mcp-客户端)。WASM 扩展需要启用 `wasm` feature。
+
 # 旧版扩展设计记录
 
 > 以下内容是已退役的 Python 插件宿主方案。当前的订阅、操作和扩展状态见[事件与操作](events.md)。

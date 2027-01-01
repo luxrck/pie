@@ -6,6 +6,8 @@ mod devices;
 mod dispatch;
 mod events;
 mod manager;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ssh;
 #[cfg(feature = "web")]

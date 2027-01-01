@@ -103,7 +103,8 @@ impl Attachment {
         .then_some(hash)
     }
 
-    pub(crate) fn bytes(&self) -> io::Result<Vec<u8>> {
+    /// Read the attachment, verifying its size and any stored content hash.
+    pub fn bytes(&self) -> io::Result<Vec<u8>> {
         use std::io::Read;
         let hash = self.stored_hash();
         if hash.is_some()

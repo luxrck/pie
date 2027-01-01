@@ -19,14 +19,34 @@
 
 `cu/apps` 在 macOS 查找系统和用户的 Applications 目录，在 Windows 查询 Shell 的 AppsFolder。它与只枚举可见应用的 Python 函数 `cu.apps()` 用途不同。应用可能在其他目录安装。只读观察不会启动应用。
 
-仅注册结构化出口时可配置以下内容。用具体规范名替换通配符即可缩小范围，例如 `spec = ["cu/status", "cu/windows", "cu/observe"]`。MCP 筛选只控制导出，受信任的 SDK 仍可通过规范名调用已注册的 Op。
+### 接入 MCP 客户端
+
+在客户端的 stdio 服务配置中指定 `pie`，参数为 `mcp` 和 `cu`。例如使用 `mcpServers` 的客户端可填写以下配置。
+
+```json
+{
+  "mcpServers": {
+    "pie-cu": { "command": "pie", "args": ["mcp", "cu"] }
+  }
+}
+```
+
+如果客户端找不到 `pie`，请将 `command` 改为该程序的绝对路径。调用 CU 需要安装匹配的 Pie Python 绑定，解释器选择见下文。启动和列出工具不要求模型 API Key，也不会采集桌面。可先调用 `cu__status` 检查权限。
+
+完整导出允许客户端读取屏幕、启动应用并控制输入。只对可信客户端开放。要限制为查看权限、窗口和画面，可在 Pie 的 `config.toml` 中写入以下配置。
 
 ```toml
 [mcp]
-spec = ["cu/*"]
+spec = ["cu/status", "cu/windows", "cu/observe"]
 ```
 
-Python 宿主可以这样检查声明、解析导出名并调用。这里直接在本地使用 Pie 的操作接口，尚未提供 MCP 传输服务。外部请求只应从筛选后的导出表解析，禁止把客户端给出的任意名称直接传入 `apply`。
+此时 `pie mcp` 和 `pie mcp cu` 都只提供这三个工具。如果还要操作桌面，需在列表中加入 `"cu/act"`。
+
+在同一连接内，先用 `cu__observe` 取得 `snapshot`，再把它与 `actions` 传给 `cu__act`。连接重启或操作取消后请重新观察，避免重放已经执行的动作。多扩展与别名见 [stdio MCP 服务](extension.md#stdio-mcp-服务)。
+
+### Python 宿主
+
+Python 宿主也可以直接检查声明、解析导出名并调用。MCP 筛选只控制导出，受信任的 SDK 仍可通过规范名调用已注册的 Op。处理外部请求时，只从筛选后的导出表解析名称。
 
 ```python
 import pie
