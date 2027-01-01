@@ -1,0 +1,504 @@
+'use strict';
+
+// Only the local App channel owns device management. A peer's replies are scoped
+// to its own requests, even if two hosts have the same session or request ID.
+const devices = (() => {
+  const mobile =
+    /iPad|iPhone|Android/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const saved = new Map();
+  let selected = '',
+    local,
+    peers = [],
+    switching = false,
+    cleanup,
+    invite,
+    chooser;
+  const find = (id) => (id ? peers.find((d) => d.id === id) : local);
+  const symbol = (d) => (d.ssh ? 'terminal' : d.phone ? 'phone' : 'laptop');
+  const short = (d) => d.name + (d.online ? '' : ' · 离线');
+
+  function header() {
+    const d = find(selected);
+    if (!d) return;
+    for (const b of [$('device'), $('host')]) {
+      b.hidden =
+        b.id === 'host' &&
+        !compact.matches &&
+        !selected &&
+        !document.body.classList.contains('fold');
+      b.replaceChildren(
+        icon(symbol(d)),
+        node('span', short(d)),
+        icon(b.id === 'host' ? 'down' : 'both'),
+      );
+      b.title = '切换设备 · ' + d.name;
+    }
+  }
+  function route(msg) {
+    if (msg.method === 'device/changed') return update(msg.params);
+    if (msg.method === 'device/message') {
+      const { device, message } = msg.params;
+      if (device && message) receive(message, device);
+    } else receive(msg);
+  }
+  function interrupt() {
+    connecting = true;
+    for (const [id, call] of pending) {
+      if (!call.control && call.source === selected) {
+        pending.delete(id);
+        call.reject(new Error('设备连接已切换'));
+      }
+    }
+    questions.clear();
+    showQuestion();
+    controls();
+  }
+  function update(data) {
+    const old = peers;
+    local = { id: '', name: data.name || '本机', phone: mobile, online: true };
+    peers = data.devices;
+    for (const d of old) {
+      if (find(d.id)?.generation !== d.generation) initialized.delete(d.id);
+    }
+    header();
+    if (chooser && p.open) chooser();
+    const paired = peers.find((d) => !d.ssh && d.online && !old.some((o) => o.id === d.id));
+    if (invite && paired) success(paired);
+    if (!selected) return;
+    const d = find(selected);
+    if (!d) return action(() => switchTo(''))();
+    if (!d.online) {
+      interrupt();
+      warn(d.name + ' 已离线');
+    } else if (old.find((o) => o.id === selected)?.generation !== d.generation) {
+      interrupt();
+      action(() => switchTo(selected, true))();
+    }
+  }
+  async function switchTo(id, reconnect = false) {
+    if (switching) return;
+    const d = find(id);
+    if (!d?.online) return d?.ssh ? ssh(d) : undefined;
+    if (!reconnect && (creating || forking.size || [...opened.values()].some((s) => s.sending)))
+      throw Error('正在提交，请稍后切换设备');
+    p.close();
+    if (id === selected && !connecting) return;
+    switching = true;
+    try {
+      clearTimeout(selectionTimer);
+      saveConversation();
+      const maps = [drafts, fileDrafts, agentOutbox];
+      saved.set(selected, { id: current?.session_id, maps: maps.map((m) => new Map(m)) });
+      if (!connecting && !reconnect) {
+        for (const session_id of opened.keys())
+          rpc('session/detach', { session_id }).catch(() => {});
+      }
+      interrupt();
+      commands.reset();
+      current = defaults = undefined;
+      opened.clear();
+      sessions = [];
+      selected = id;
+      const previous = saved.get(id);
+      maps.forEach((map, i) => {
+        map.clear();
+        for (const [key, value] of previous?.maps[i] || []) map.set(key, value);
+      });
+      header();
+      sidebar();
+      showConversation();
+      await initialize();
+      if (previous?.id && sessions.some((r) => r.session_id === previous.id))
+        await openSession(previous.id);
+      if (compact.matches && !current) fold(false);
+    } finally {
+      switching = false;
+    }
+  }
+
+  function sheet(label, anchor) {
+    reset();
+    const box = panel(label, anchor);
+    p.classList.add('devices');
+    box.append(node('div', null, 'device-content'));
+    return box.firstChild;
+  }
+  function reset() {
+    cleanup?.();
+    cleanup = chooser = invite = null;
+  }
+  function link(text, name, fn) {
+    const b = button(text, fn);
+    b.className = 'device-link';
+    if (name) b.prepend(icon(name));
+    return b;
+  }
+  function menuFor(anchor, manage = false) {
+    const popup = !compact.matches && !manage;
+    const label = manage ? '管理设备' : '切换设备';
+    const box = sheet(label, popup && anchor);
+    chooser = () => {
+      box.replaceChildren();
+      if (popup) box.append(node('small', label, 'caption'));
+      if (manage)
+        box.append(
+          node('p', 'Pie 设备配对后可以互相操作会话，在线时自动连接。SSH 主机使用独立登录。'),
+        );
+      for (const d of manage ? peers : [local, ...peers]) {
+        const b = button('', () => (manage ? remove(d) : switchTo(d.id)));
+        b.className = 'device-row';
+        b.classList.toggle('offline', !d.online);
+        b.disabled = !manage && !d.online && !d.ssh;
+        b.append(icon(symbol(d)), node('span', d.name));
+        if (!d.id) b.append(node('small', '本机'));
+        if (d.ssh) b.append(node('small', 'SSH', 'ssh-tag'));
+        if (!d.online) b.append(node('small', d.ssh && !manage ? '登录' : '离线'));
+        if (manage) b.append(icon('right'));
+        else if (d.id === selected) b.append(icon('check'));
+        box.append(b);
+      }
+      box.append(node('hr'), link(popup ? '添加设备…' : '添加设备', 'plus', pair));
+      if (!manage)
+        box.append(link(popup ? '管理设备…' : '管理设备', 'settings', () => menuFor(null, true)));
+      if (popup) placeMenu(anchor);
+    };
+    chooser();
+  }
+  function remove(d) {
+    const box = sheet('移除 ' + d.name + '？');
+    box.append(
+      node(
+        'p',
+        d.ssh ? '移除登录信息和已保存的主机指纹。' : '连接会立即断开。再次连接需要重新配对。',
+      ),
+    );
+    const b = button('移除设备', async () => {
+      if (selected === d.id) await switchTo('');
+      await rpc('device/remove', { device: d.id });
+      saved.delete(d.id);
+      localStorage.removeItem('recent-dirs/' + d.id);
+      menuFor(null, true);
+    });
+    b.className = 'device-remove';
+    box.append(
+      b,
+      button('取消', () => menuFor(null, true)),
+    );
+  }
+  function success(d) {
+    const box = sheet(d.ssh ? '已连接 ' + d.name : '已与 ' + d.name + ' 配对');
+    const b = button('完成', () => p.close());
+    b.className = 'primary';
+    box.append(
+      node('p', '当前会话保持不变。'),
+      b,
+      link('切换到此设备', null, () => switchTo(d.id)),
+    );
+  }
+  function tabs(isSSH) {
+    const box = sheet('添加设备');
+    const tabs = node('div', null, 'device-tabs');
+    tabs.append(
+      button('Pie 配对', pair),
+      button('SSH', () => ssh()),
+    );
+    tabs.children[Number(isSSH)].className = 'chosen';
+    box.append(tabs);
+    return box;
+  }
+  function error(box, e) {
+    let label = box.querySelector('.device-error');
+    if (!label) box.append((label = node('small', '', 'device-error')));
+    label.textContent = e.message || String(e);
+  }
+  async function pair() {
+    const box = tabs(false);
+    const area = node('div', null, 'device-code');
+    box.append(
+      area,
+      node(
+        'p',
+        '用另一台设备扫码或输入配对码。配对后双方可互相操作会话，包括执行工具，在线时自动连接。',
+      ),
+    );
+    const row = node('div', null, 'row');
+    row.append(
+      link('扫码配对', 'scan', scan),
+      link('输入配对码', 'keypad', () => enter()),
+    );
+    box.append(row);
+    try {
+      const { address, code, width, cells } = await rpc('device/code');
+      const expire = () => rpc('device/expire', { code }).catch(() => {});
+      if (!box.isConnected || !p.open) return expire();
+      invite = code;
+      const canvas = node('canvas');
+      canvas.width = canvas.height = (width + 8) * 6;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'black';
+      for (let i = 0; i < cells.length; i++)
+        if (cells[i] === '1')
+          ctx.fillRect((4 + (i % width)) * 6, (4 + Math.floor(i / width)) * 6, 6, 6);
+      area.append(
+        canvas,
+        node('strong', code.slice(0, 3) + ' ' + code.slice(3)),
+        node('small', address + ' · 2 分钟有效'),
+      );
+      const timer = setTimeout(() => {
+        area.replaceChildren(link('配对码已过期，重新生成', 'retry', pair));
+        invite = null;
+      }, 120000);
+      cleanup = () => {
+        clearTimeout(timer);
+        expire();
+      };
+    } catch (e) {
+      error(box, e);
+    }
+  }
+  function field(box, name, placeholder = '', type = 'text') {
+    const input = node('input');
+    input.placeholder = placeholder;
+    input.type = type;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.setAttribute('aria-label', name);
+    const label = node('label', name);
+    label.append(input);
+    box.append(label);
+    return input;
+  }
+  function submitForm(box, label, fn) {
+    const b = node('button', label, 'primary');
+    b.type = 'submit';
+    box.append(b);
+    box.onsubmit = async (e) => {
+      e.preventDefault();
+      if (b.disabled) return;
+      b.disabled = true;
+      try {
+        await fn(b);
+      } catch (e) {
+        error(box, e);
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  }
+  function enter(address = '', code = '') {
+    const box = sheet('输入配对码');
+    box.append(node('p', '只与可信设备配对。配对后双方可以操作会话和执行工具。'));
+    const form = node('form');
+    box.append(form);
+    const digits = field(form, '配对码', '六位数字');
+    digits.inputMode = 'numeric';
+    digits.maxLength = 6;
+    digits.pattern = '[0-9]{6}';
+    digits.required = true;
+    digits.value = code;
+    const addr = field(form, '设备地址', '留空自动发现，或填写 IP:端口');
+    addr.value = address;
+    submitForm(form, '配对', async () => {
+      const { device } = await rpc('device/pair', { address: addr.value, code: digits.value });
+      if (box.isConnected && p.open) success(find(device));
+    });
+  }
+  async function scan() {
+    const box = sheet('扫码配对');
+    const video = node('video');
+    video.muted = video.playsInline = true;
+    box.append(
+      video,
+      link('输入配对码', 'keypad', () => enter()),
+    );
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+      const stop = () => stream.getTracks().forEach((t) => t.stop());
+      if (!box.isConnected || !p.open) return stop();
+      cleanup = stop;
+      video.srcObject = stream;
+      await video.play();
+      const canvas = node('canvas');
+      canvas.width = canvas.height = 400;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      while (box.isConnected && p.open && video.srcObject.active) {
+        const w = video.videoWidth,
+          h = video.videoHeight,
+          r = Math.min(w, h);
+        ctx.drawImage(video, (w - r) / 2, (h - r) / 2, r, r, 0, 0, 400, 400);
+        const rgb = ctx.getImageData(0, 0, 400, 400).data;
+        let pixels = '';
+        for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
+        const url = await rpc('device/scan', { pixels: btoa(pixels) });
+        const match = /^pie:\/\/pair\/([\d.]+:\d+)\/(\d{6})$/.exec(url);
+        if (match && box.isConnected && p.open) return enter(match[1], match[2]);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    } catch (e) {
+      if (!box.isConnected) return;
+      cleanup?.();
+      error(box, '无法扫码，请检查相机权限或输入配对码。');
+    }
+  }
+
+  function ssh(old) {
+    const box = old ? sheet('登录 ' + old.name) : tabs(true);
+    const form = node('form');
+    box.append(form);
+    const name = !old && field(form, '名称', '可选');
+    const host = !old && field(form, '主机', '主机名或 IP 地址');
+    const port = !old && field(form, '端口', '22', 'number');
+    const user = !old && field(form, '用户名');
+    if (!old) {
+      host.required = user.required = true;
+      port.min = 1;
+      port.max = 65535;
+      user.autocapitalize = host.autocapitalize = 'none';
+    }
+    const auth = node('select');
+    const choices = [
+      ['password', '密码'],
+      ['file', '导入 SSH 密钥'],
+    ];
+    if (!old && !mobile) choices.unshift(['path', 'SSH 密钥']);
+    if (old?.key_file) choices.splice(0, choices.length, ['saved', '已保存的密钥路径']);
+    for (const [value, text] of choices) auth.add(new Option(text, value));
+    const label = node('label', '认证方式');
+    label.append(auth);
+    form.append(label);
+    const identity = field(form, '密钥路径', '~/.ssh/id_ed25519');
+    const key = field(form, '私钥文件', '', 'file');
+    const pass = field(form, '密码', '', 'password');
+    auth.onchange = () => {
+      identity.parentElement.hidden = auth.value !== 'path';
+      key.parentElement.hidden = auth.value !== 'file';
+      key.required = auth.value === 'file';
+      pass.value = '';
+      const text = auth.value === 'password' ? '密码' : '密钥口令';
+      pass.setAttribute('aria-label', text);
+      pass.parentElement.firstChild.textContent = text;
+      pass.placeholder = auth.value === 'password' ? '' : '可选';
+    };
+    auth.onchange();
+    form.append(node('small', '首次连接请核对主机指纹。密码和导入的私钥仅本次使用。'));
+    let fingerprint = '';
+    const pin = node('code');
+    form.append(pin);
+    const submit = submitForm(form, '连接', async (b) => {
+      const target = old
+        ? { device: old.id }
+        : {
+            host: host.value.trim(),
+            port: Number(port.value || 22),
+            user: user.value.trim(),
+            name: name.value.trim() || host.value.trim(),
+            identity: auth.value === 'path' ? identity.value.trim() || '~/.ssh/id_ed25519' : '',
+            fingerprint,
+          };
+      if (!old && !fingerprint) {
+        const result = await rpc('device/ssh', target);
+        if (target.host !== host.value.trim() || target.port !== Number(port.value || 22)) return;
+        fingerprint = result.fingerprint;
+        pin.textContent = '请核对主机指纹 ' + fingerprint;
+        b.textContent = '信任并连接';
+        return;
+      }
+      const file = auth.value === 'file' && key.files[0];
+      if (file?.size > 65536) throw Error('私钥文件过大');
+      const { device } = await rpc('device/ssh', {
+        ...target,
+        password: pass.value,
+        pem: file ? await file.text() : '',
+      });
+      pass.value = key.value = '';
+      if (box.isConnected && p.open) {
+        if (old) await switchTo(device);
+        else success(find(device));
+      }
+    });
+    if (!old)
+      host.oninput = port.oninput = () => {
+        fingerprint = pin.textContent = '';
+        submit.textContent = '连接';
+      };
+  }
+  async function setup() {
+    Object.assign(paths, {
+      laptop: 'M5 5H19V16H5ZM2 19H22',
+      phone: 'M7 2H17Q19 2 19 4V20Q19 22 17 22H7Q5 22 5 20V4Q5 2 7 2ZM11 19H13',
+      both: 'M7 9L12 4L17 9M7 15L12 20L17 15',
+      settings:
+        'M3 7H10M14 7H21M3 17H6M10 17H21M14 7A2 2 0 1 1 10 7A2 2 0 1 1 14 7M10 17A2 2 0 1 1 6 17A2 2 0 1 1 10 17',
+      scan: 'M3 9V3H9M15 3H21V9M21 15V21H15M9 21H3V15M6 12H18',
+      keypad:
+        'M6 5H6.1M12 5H12.1M18 5H18.1M6 12H6.1M12 12H12.1M18 12H18.1M6 19H6.1M12 19H12.1M18 19H18.1',
+    });
+    $('tasks').hidden = true;
+    $('host').onclick = $('device').onclick = (e) => menuFor(e.currentTarget);
+    p.addEventListener('close', () => {
+      if (!p.open) {
+        reset();
+        if (p.classList.contains('devices')) $('details').replaceChildren();
+      }
+    });
+    update(await rpc('device/list'));
+    // A different client can open a session before this one has subscribed.
+    let refreshing = false;
+    const refresh = async () => {
+      if (connecting || document.hidden || switching || refreshing) return;
+      refreshing = true;
+      try {
+        await list(false, true);
+      } catch {
+        // A switch invalidates outstanding requests. The new host loads its own list.
+      } finally {
+        refreshing = false;
+      }
+    };
+    document.addEventListener('visibilitychange', refresh);
+    setInterval(refresh, 8000);
+  }
+  return {
+    setup,
+    receive: route,
+    header,
+    mobile,
+    get selected() {
+      return selected;
+    },
+  };
+})();
+
+// Leave vertical scrolling and horizontal gestures within code blocks alone.
+(() => {
+  let start;
+  document.addEventListener('pointerdown', (e) => {
+    start = null;
+    if (e.pointerType !== 'touch' || !compact.matches || document.querySelector('dialog[open]'))
+      return;
+    const open = !document.body.classList.contains('fold');
+    if (open || (e.clientX < 32 && !e.target.closest('pre,textarea,input')))
+      start = { x: e.clientX, y: e.clientY, id: e.pointerId, open };
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (start?.id !== e.pointerId) return;
+    const dx = e.clientX - start.x;
+    if (Math.abs(e.clientY - start.y) > 22) start = null;
+    else if ((start.open ? -dx : dx) > 42) {
+      fold(start.open);
+      start = null;
+    }
+  });
+  document.addEventListener('pointercancel', () => {
+    start = null;
+  });
+  document.addEventListener('pointerup', () => {
+    start = null;
+  });
+})();

@@ -20,8 +20,8 @@ cargo run --features web -- server 0
 每条连接可以打开多个会话。一个进程沿用启动时的配置和工作区，列表遵守 CLI 的同名覆盖规则。
 跨项目使用不同的 `pie -w <目录> server` 进程。恢复只接受 `session/list` 返回的 ID。
 服务端在加载前获取 `.running` 租约，并使用 inline 标记保护多会话宿主进程。
-同一连接重复恢复返回当前快照。另一个 Server、TUI 或浏览器标签不能同时接管。
-连接断开会取消正在运行的回合，撤销问题、保存并关闭本连接的会话。子进程任务仍按原有生命周期运行。
+同一服务内，多条连接可以通过 `session/resume` 查看同一运行中的会话，共享回合和输入队列。每条连接单独初始化和订阅，思考内容、问题、附件上传和子任务预览权限按连接处理。交互问题只接受第一个有效回答，随后向其他界面发送 `ui/dismissed`。
+连接断开只移除自身订阅，最后一个交互客户端离开时撤销待答问题。宿主退出时取消回合、保存并释放租约。其他独立 Server 和 TUI 进程仍需取得独占租约。
 
 ## 协议版本 1
 
@@ -62,12 +62,13 @@ cargo run --features web -- server 0
 | `command/run` | 空闲会话传 `input`（完整斜杠命令），只执行目录中 `operation` 非空的命令。返回快照和 `output`（`content`、`text`、`status`），压缩或归档同时返回 `folded` |
 | `account/balance` | 查询当前端点余额，返回 `is_available` 和 `balance_infos` |
 | `session/usage` | 返回与 TUI 一致的用量报告 `report` |
-| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`open`、`pinned` |
+| `session/list` | 返回 `sessions`，按 `activity_at` 倒序排列，每项含 `session_id`、`title`、`activity_at`、`mtime`、`open`、`running`、`pinned` |
 | `session/pin`、`session/unpin` | 在会话目录创建或移除 `.pinned` 标记，不影响会话最后修改时间 |
 | `session/delete` | 永久删除会话目录。回合执行中、有排队任务或后代持有运行租约时返回 `busy`。删除成功后才发送 `session/deleted` 并关闭会话 |
 | `session/new`、`session/resume` | 打开并返回状态快照 |
 | `session/fork` | 从父会话可继承的文本历史创建独立会话，返回子会话快照。可选 `after_message` 是 `session/history.messages` 中从 0 开始的下标，须指向无工具调用的助手文本回复。派生包含该回复，省略时继承全部可继承历史。父会话可以未打开，派生后仍保持关闭 |
 | `session/rename`、`session/save` | 重命名传 `title`。未打开的会话会在短暂持有独占租约时更新，返回 `session_id` 和 `title`。显式保存成功才发 `session/saved` |
+| `session/detach` | 移除本连接的订阅和暂存上传，保留主机回合 |
 | `session/close` | 忙时先取消，收尾、保存、释放租约后回执 |
 | `session/state` | 含 `seq`、`status`、`turn_id`、`draft`、`calls`、`pending`、`outbox`、`follow_up`、`tabs`、配置摘要和最近一次请求的用量。`calls` 保存正在执行的工具调用，按调用 ID 索引。`include_history: true` 同时返回当前序号的 `messages` |
 | `session/history` | 返回 `seq` 和可见 `messages`，每条含 `role`、`text`、`reasoning`（仅声明 `reasoning` 能力时）、可选调用信息等。`tool_calls[].summary` 与 `tool/requested`、`tool/started` 的 `summary` 共用 TUI 的单行参数摘要规则，完整参数仍在原字段中。历史会展开压缩归档，隐藏 system、隐藏注入、合成附件和工具头 |
@@ -144,6 +145,22 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 
 `ui/dismissed` 的 `request_id` 标识要关闭的弹窗。回答只交给对应请求，重复或迟到的回答会被忽略。
 秘密输入不进入快照或通知。RPC 不开放注册工具、安装扩展、否决或改写调用的接口。
+
+## App 的设备通道
+
+桌面由 `pie server --app` 提供本机控制通道，手机使用进程内通道。普通 stdio、浏览器、SSH 和已配对端均不能调用主机的 `device/*` 管理方法。
+
+| 本机方法 | 作用 |
+| --- | --- |
+| `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态及连接代次。后者是通知 |
+| `device/code`、`device/expire` | 生成一次性配对码、地址和二维码矩阵，或撤销指定 `code` |
+| `device/scan` | 本地识别 400×400 灰度图，`pixels` 为 Base64 |
+| `device/pair` | 传 `code` 及可选 `address`。省略地址时通过 UDP 39471 发现正在配对的主机 |
+| `device/ssh` | 先传主机信息获取指纹，确认后带上指纹和凭据登录。已保存的主机可传 `device` 和本次凭据 |
+| `device/remove` | 传 `device`，关闭连接并移除本机的信任记录 |
+| `device/send`、`device/message` | 本机发送及接收通知，`params` 中的 `device` 指定对端，`message` 是原始 JSON-RPC 对象 |
+
+首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
 
 ## 本机浏览器
 

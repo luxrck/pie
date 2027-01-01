@@ -40,71 +40,97 @@ pub(super) fn merge(a: &mut Value, b: &Value) -> bool {
 
 // 自动续跑也要允许 input/submitted 交互，但没有第二个 RPC 请求要回复。
 pub(super) enum Accepting {
-    Request(Value),
+    Request(Output, Value),
     Queued,
 }
 
-pub(super) struct View {
-    out: Output,
-    session_id: String,
-    pub seq: u64,
+pub(super) struct Subscriber {
+    pub out: Output,
     pub filters: BTreeSet<String>,
     pub window: u64,
+    pub interactive: bool,
+    pub reasoning: bool,
+    // 只登记 task/history 已返回给本连接的附件。分块预览不用反复解析子会话日志。
+    pub task_images: BTreeMap<String, (std::path::PathBuf, BTreeSet<String>)>,
+}
+
+pub(super) struct View {
+    pub clients: BTreeMap<u64, Subscriber>,
+    session_id: String,
+    pub seq: u64,
+
     pub turn: Option<String>,
     pub accepting: Option<Accepting>,
     pub done: Option<Value>,
     pub closing: bool,
-    pub interactive: bool,
-    pub reasoning: bool,
+
     pub pending: BTreeMap<String, (Value, std::sync::mpsc::Sender<Answer>)>,
     step: u64,
     state: Value,
     draft: Value,
     calls: BTreeMap<String, Value>,
     messages: Vec<Value>,
-    // 只登记 task/history 已返回给本连接的附件。分块预览不用反复解析子会话日志。
-    pub task_images: BTreeMap<String, (std::path::PathBuf, BTreeSet<String>)>,
     outbox: Vec<Value>,
     tabs: BTreeMap<String, Value>,
     statuses: BTreeMap<String, String>,
 }
 impl View {
     pub fn new(session_id: String, out: Output, interactive: bool, reasoning: bool) -> Self {
-        Self {
+        let mut view = Self {
             session_id,
-            out,
+            clients: Default::default(),
             seq: 0,
-            filters: BTreeSet::from(["*".into()]),
-            window: 35,
+
             turn: None,
             accepting: None,
             done: None,
             closing: false,
-            interactive,
-            reasoning,
+
             pending: BTreeMap::new(),
             step: 0,
             state: json!({}),
             draft: Value::Null,
             calls: BTreeMap::new(),
             messages: Vec::new(),
-            task_images: BTreeMap::new(),
             outbox: Vec::new(),
             tabs: BTreeMap::new(),
             statuses: BTreeMap::new(),
+        };
+        view.attach(out, interactive, reasoning);
+        view
+    }
+    pub fn attach(&mut self, out: Output, interactive: bool, reasoning: bool) {
+        self.clients.entry(out.id).or_insert_with(|| Subscriber {
+            out,
+            interactive,
+            reasoning,
+            window: 35,
+            task_images: BTreeMap::new(),
+            filters: BTreeSet::from(["*".into()]),
+        });
+    }
+    pub fn detach(&mut self, id: u64) {
+        self.clients.remove(&id);
+        if !self.clients.values().any(|c| c.interactive) {
+            self.dismiss()
         }
     }
+    pub fn answer(&mut self, client: u64, key: &str, answer: Answer) -> bool {
+        if self.clients.get(&client).is_some_and(|c| c.interactive)
+            && let Some((_, tx)) = self.pending.remove(key)
+        {
+            let _ = tx.send(answer);
+            self.publish("ui/dismissed", json!({"request_id":key}), None);
+            return true;
+        }
+        false
+    }
     pub fn refresh(&mut self, s: &Pie) {
-        let reasoning = self.reasoning;
         self.messages = s
             .session
             .history()
             .iter()
             .filter_map(visible_message)
-            .map(|mut m| {
-                gate_reasoning(reasoning, &mut m);
-                m
-            })
             .collect();
         self.state = json!({
             "follow_up":s.config.follow_up,"title":s.session.title,"model":s.config.model,"thinking":s.config.reasoning_effort(),
@@ -113,7 +139,11 @@ impl View {
             "context_window":s.config.context_window(),"tools":s.registry.names()
         });
     }
-    pub fn snapshot(&self) -> Value {
+    pub fn cwd(&self) -> Option<String> {
+        self.state["cwd"].as_str().map(str::to_owned)
+    }
+    pub fn snapshot(&self, client: u64) -> Value {
+        let sub = self.clients.get(&client);
         let mut state = self.state.clone();
         let status = if self.closing {
             "closing"
@@ -130,11 +160,26 @@ impl View {
         if let (Value::Object(fields), Value::Object(extra)) = (&mut state, extra) {
             fields.extend(extra);
         }
+        if !sub.is_some_and(|s| s.reasoning) {
+            gate_reasoning(false, &mut state["draft"])
+        }
+        if !sub.is_some_and(|s| s.interactive) {
+            state["pending"] = json!([])
+        }
         state
     }
-    pub fn snapshot_with_history(&self) -> Value {
-        let mut state = self.snapshot();
-        state["messages"] = json!(self.messages);
+    fn messages(&self, client: u64) -> Value {
+        let mut messages = self.messages.clone();
+        if !self.clients.get(&client).is_some_and(|s| s.reasoning) {
+            for m in &mut messages {
+                gate_reasoning(false, m)
+            }
+        }
+        Value::Array(messages)
+    }
+    pub fn snapshot_with_history(&self, client: u64) -> Value {
+        let mut state = self.snapshot(client);
+        state["messages"] = self.messages(client);
         state
     }
     pub fn has_attachment(&self, id: &str) -> bool {
@@ -144,10 +189,10 @@ impl View {
                 .is_some_and(|files| files.iter().any(|file| file["id"] == id))
         })
     }
-    pub fn history(&self) -> Value {
-        json!({"session_id":self.session_id,"seq":self.seq,"messages":self.messages})
+    pub fn history(&self, client: u64) -> Value {
+        json!({"session_id":self.session_id,"seq":self.seq,"messages":self.messages(client)})
     }
-    fn publish(&mut self, method: &str, mut p: Value, delta: bool) {
+    fn publish(&mut self, method: &str, mut p: Value, topic: Option<Topic>) {
         self.seq += 1;
         p["session_id"] = json!(self.session_id);
         p["seq"] = json!(self.seq);
@@ -155,24 +200,29 @@ impl View {
             p["turn_id"] = json!(self.turn);
             p["step"] = json!(self.step);
         }
-        self.out.queue(
-            json!({"jsonrpc":"2.0","method":method,"params":p}),
-            if delta { self.window } else { 0 },
+        let delta = matches!(
+            topic,
+            Some(Topic::ToolDelta | Topic::MessageDelta | Topic::ReasoningDelta)
         );
+        for sub in self.clients.values() {
+            if let Some(t) = topic
+                && (!sub.filters.iter().any(|f| t.matches(f))
+                    || (!sub.reasoning && matches!(t, Topic::ReasoningDelta)))
+            {
+                continue;
+            }
+            let mut params = p.clone();
+            if matches!(topic, Some(Topic::MessageCompleted)) {
+                gate_reasoning(sub.reasoning, &mut params["message"]);
+            }
+            sub.out.queue(
+                json!({"jsonrpc":"2.0","method":method,"params":params}),
+                if delta { sub.window } else { 0 },
+            );
+        }
     }
     pub(super) fn notify(&mut self, t: Topic, p: Value) {
-        if self.filters.iter().any(|f| t.matches(f)) {
-            self.publish(
-                t.name(),
-                p,
-                matches!(
-                    t,
-                    Topic::ToolDelta | Topic::MessageDelta | Topic::ReasoningDelta
-                ),
-            )
-        } else {
-            self.seq += 1;
-        }
+        self.publish(t.name(), p, Some(t))
     }
     pub fn fact(&mut self, f: &Fact) {
         use Topic::*;
@@ -187,8 +237,8 @@ impl View {
             TurnStarted => {
                 self.step = 0;
                 self.turn = p["turn_id"].as_str().map(str::to_owned);
-                if let Some(Accepting::Request(id)) = self.accepting.take() {
-                    self.out.ok(id, json!({"turn_id":self.turn}))
+                if let Some(Accepting::Request(out, id)) = self.accepting.take() {
+                    out.ok(id, json!({"turn_id":self.turn}))
                 }
             }
             TurnCompleted => {
@@ -197,7 +247,7 @@ impl View {
             }
             StepStarted => self.step = p["step"].as_u64().unwrap_or_default(),
             MessageStarted => self.draft = p.clone(),
-            ReasoningDelta if !self.reasoning => return,
+
             MessageDelta | ReasoningDelta => {
                 append(
                     &mut self.draft,
@@ -214,8 +264,7 @@ impl View {
                 if self.draft["message_id"] == p["message_id"] {
                     self.draft = Value::Null
                 }
-                let mut data = p.clone();
-                gate_reasoning(self.reasoning, &mut data["message"]);
+                let data = p.clone();
                 if !data["message"].is_null() {
                     self.messages.push(data["message"].clone());
                 }
@@ -230,7 +279,13 @@ impl View {
                     None => pie_core::tools::tool_summary(&args.to_string()),
                 };
                 call["summary"] = json!(summary);
-                self.calls.insert(key.into(), call.clone());
+                let mut active = call.clone();
+                active["status"] = json!(if f.topic == ToolStarted {
+                    "running"
+                } else {
+                    "pending"
+                });
+                self.calls.insert(key.into(), active);
                 return self.notify(f.topic, call);
             }
             ToolDelta => {
@@ -265,16 +320,15 @@ impl View {
         self.dismiss();
         self.draft = Value::Null;
         self.calls.clear();
-        if let Some(Accepting::Request(id)) = self.accepting.take() {
-            self.out
-                .error(id, -32004, error.unwrap_or_else(|| "回合未启动".into()))
+        if let Some(Accepting::Request(out, id)) = self.accepting.take() {
+            out.error(id, -32004, error.unwrap_or_else(|| "回合未启动".into()))
         } else if self.turn.is_some() {
             let done = self
                 .done
                 .take()
                 .unwrap_or_else(|| json!({"status":"failed","error":error}));
             if let Some(err) = done["error"].as_str() {
-                self.publish("ui/notice", json!({"level":"error","text":err}), false);
+                self.publish("ui/notice", json!({"level":"error","text":err}), None);
             }
             if done["status"] != "completed" {
                 for item in &mut self.outbox {
@@ -288,7 +342,7 @@ impl View {
     pub fn dismiss(&mut self) {
         for (id, (_, reply)) in std::mem::take(&mut self.pending) {
             let _ = reply.send(Answer::Cancelled);
-            self.publish("ui/dismissed", json!({"request_id":id}), false);
+            self.publish("ui/dismissed", json!({"request_id":id}), None);
         }
     }
     pub fn ui(&mut self, msg: Msg) {
@@ -298,8 +352,10 @@ impl View {
         match msg {
             Msg::Ask { ask, reply } => {
                 // 同步的打开/关闭和设置操作不能反向等待正在分派该请求的读线程。
-                if !self.interactive
-                    || self.out.stop.is_cancelled()
+                if !self
+                    .clients
+                    .values()
+                    .any(|c| c.interactive && !c.out.stop.is_cancelled())
                     || (self.turn.is_none() && self.accepting.is_none())
                 {
                     return;
@@ -324,16 +380,18 @@ impl View {
                     }
                 });
                 self.pending.insert(id, (req.clone(), reply));
-                self.out.send(req);
+                for c in self.clients.values().filter(|c| c.interactive) {
+                    c.out.send(req.clone())
+                }
             }
-            Msg::Notify { text } => self.publish("ui/notice", json!({"text":text}), false),
+            Msg::Notify { text } => self.publish("ui/notice", json!({"text":text}), None),
             Msg::Status { key, text } => {
                 if let Some(t) = &text {
                     self.statuses.insert(key.clone(), t.clone());
                 } else {
                     self.statuses.remove(&key);
                 }
-                self.publish("ui/status", json!({"key":key,"text":text}), false);
+                self.publish("ui/status", json!({"key":key,"text":text}), None);
             }
             Msg::Tab { key, op } => {
                 let tab = self.tabs.entry(key.clone()).or_insert_with(|| json!({}));
@@ -352,13 +410,13 @@ impl View {
                         "tab/closed"
                     }
                 };
-                self.publish(method, json!({"key":key,"tab":self.tabs.get(&key)}), false)
+                self.publish(method, json!({"key":key,"tab":self.tabs.get(&key)}), None)
             }
             Msg::Notice(Notice::Stream { .. }) => {}
             Msg::Notice(Notice::Progress { key, text, retry }) => self.publish(
                 "ui/progress",
                 json!({"key":key,"text":text,"retry":retry}),
-                false,
+                None,
             ),
         }
     }
@@ -396,6 +454,7 @@ mod tests {
         let mut v = View::new(
             "s".into(),
             Output {
+                id: 1,
                 tx,
                 stop: Cancel::new(),
             },
@@ -426,13 +485,53 @@ mod tests {
     }
 
     #[test]
+    fn first_interactive_answer_dismisses_all_views() {
+        let (mut v, mut first) = setup();
+        let (tx, mut second) = mpsc::channel(8);
+        v.attach(
+            Output {
+                id: 2,
+                tx,
+                stop: Cancel::new(),
+            },
+            true,
+            true,
+        );
+        let (reply, answer) = std::sync::mpsc::channel();
+        v.ui(Msg::Ask {
+            ask: Ask::confirm("tool", "ok?"),
+            reply,
+        });
+        let id = first.try_recv().unwrap().0["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(second.try_recv().unwrap().0["id"], id);
+        assert!(!v.answer(3, &id, Answer::Cancelled));
+        assert!(v.answer(2, &id, Answer::Value("true".into())));
+        assert!(!v.answer(1, &id, Answer::Cancelled));
+        assert!(matches!(answer.try_recv(),Ok(Answer::Value(s)) if s=="true"));
+        for rx in [&mut first, &mut second] {
+            assert_eq!(rx.try_recv().unwrap().0["method"], "ui/dismissed");
+        }
+        v.fact(&Fact {
+            topic: Topic::ReasoningDelta,
+            data: json!({"delta":"secret"}),
+        });
+        assert!(first.try_recv().is_err());
+        assert_eq!(second.try_recv().unwrap().0["params"]["delta"], "secret");
+        assert!(!v.snapshot(1).to_string().contains("secret"));
+        assert!(v.snapshot(2).to_string().contains("secret"));
+    }
+
+    #[test]
     fn usage_only_reports_the_latest_request_and_clears_stale_context() {
         let (mut view, _rx) = setup();
         view.fact(&Fact {
             topic: Topic::UsageUpdated,
             data: json!({"usage":{"prompt_tokens":42},"context_tokens":42}),
         });
-        let snapshot = view.snapshot();
+        let snapshot = view.snapshot(1);
         assert_eq!(snapshot["usage"], json!({"prompt_tokens":42}));
         assert_eq!(snapshot["context_tokens"], 42);
         assert!(snapshot.get("reported_total_tokens").is_none());
@@ -440,7 +539,7 @@ mod tests {
             topic: Topic::Cleared,
             data: json!({}),
         });
-        let snapshot = view.snapshot();
+        let snapshot = view.snapshot(1);
         assert!(snapshot["context_tokens"].is_null());
         assert_eq!(snapshot["usage"]["prompt_tokens"], 42);
     }
@@ -459,7 +558,7 @@ mod tests {
             });
             let event = rx.try_recv().unwrap().0;
             assert_eq!(event["params"]["summary"], "src/app.rs");
-            assert_eq!(v.snapshot()["calls"]["a"]["summary"], "src/app.rs");
+            assert_eq!(v.snapshot(1)["calls"]["a"]["summary"], "src/app.rs");
         }
     }
 
@@ -481,12 +580,12 @@ mod tests {
         assert_eq!(q1["params"]["secret"], true);
         let (_, reply) = v.pending.remove(q1["id"].as_str().unwrap()).unwrap();
         reply.send(Answer::Value("private-test".into())).unwrap();
-        assert!(!v.snapshot().to_string().contains("private-test"));
+        assert!(!v.snapshot(1).to_string().contains("private-test"));
         v.dismiss();
         assert_eq!(rx.try_recv().unwrap().0["params"]["request_id"], q2["id"]);
         assert_eq!(answers[1].recv().unwrap(), Answer::Cancelled);
         assert!(v.pending.is_empty());
-        v.interactive = false;
+        v.clients.get_mut(&1).unwrap().interactive = false;
         let (tx, ans) = std::sync::mpsc::channel();
         v.ui(Msg::Ask {
             ask: Ask::confirm("host", "ok?"),
@@ -525,11 +624,11 @@ mod tests {
             topic: Topic::ReasoningDelta,
             data: json!({"delta":"sensitive"}),
         });
-        assert!(!v.snapshot().to_string().contains("sensitive"));
+        assert!(!v.snapshot(1).to_string().contains("sensitive"));
         for _ in 0..10 {
             v.notify(Topic::StepStarted, json!({}))
         }
-        assert!(v.out.stop.is_cancelled());
+        assert!(v.clients[&1].out.stop.is_cancelled());
     }
 
     /// 消息里的思考正文同样按 `capabilities.reasoning` 取舍：没声明就一个字都不发，
@@ -547,11 +646,11 @@ mod tests {
                 .is_none()
         );
         assert!(
-            v.snapshot_with_history()["messages"][0]
+            v.snapshot_with_history(1)["messages"][0]
                 .get("reasoning")
                 .is_none()
         );
-        v.reasoning = true;
+        v.clients.get_mut(&1).unwrap().reasoning = true;
         v.fact(&Fact {
             topic: Topic::MessageCompleted,
             data: json!({"message_id":"m2","message":{"role":"assistant","text":"hi","reasoning":"shown"}}),
@@ -561,7 +660,7 @@ mod tests {
             "shown"
         );
         assert_eq!(
-            v.snapshot_with_history()["messages"][1]["reasoning"],
+            v.snapshot_with_history(1)["messages"][1]["reasoning"],
             "shown"
         );
     }

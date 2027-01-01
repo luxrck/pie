@@ -1179,3 +1179,113 @@ fn wasm_command_exports_only() {
             .is_object()
     );
 }
+
+impl Client {
+    fn remote(&mut self, device: &Value, method: &str, params: Value) -> Value {
+        self.serial += 1;
+        let req = json!({"jsonrpc":"2.0","method":"device/send","params":{"device":device,
+            "message":{"jsonrpc":"2.0","id":self.serial,"method":method,"params":params}}});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{req}").unwrap();
+        loop {
+            let msg = self.until("device/message");
+            if msg["message"]["id"] == self.serial {
+                assert_eq!(&msg["device"], device);
+                return msg["message"].clone();
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_apps_share_the_live_turn_in_both_directions() {
+    let mac = Sandbox::new("mac");
+    let phone = Sandbox::new("phone");
+    let (url, _tx) = model(vec!["hold"]);
+    let start = |s| Client::with_args(s, &url, &["server", "--app"]);
+    let mut a = start(&mac);
+    let mut b = start(&phone);
+    let code = a.call("device/code", json!({}));
+    let addr = format!(
+        "127.0.0.1:{}",
+        code["address"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .next_back()
+            .unwrap()
+    );
+    let wrong = if code["code"] == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    assert!(b.request("device/pair", json!({"address":addr,"code":wrong}))["error"].is_object());
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+    let id = b.call("device/pair", json!({"address":addr,"code":code["code"]}))["device"].clone();
+    let peer = a.until("device/changed")["devices"][0]["id"].clone();
+    assert_ne!(id, peer);
+    assert_eq!(
+        a.remote(&peer, "initialize", json!({}))["result"]["protocol_version"],
+        1
+    );
+    assert_eq!(
+        b.remote(&id, "initialize", json!({}))["result"]["protocol_version"],
+        1
+    );
+    assert_eq!(
+        b.remote(&id, "device/list", json!({}))["error"]["code"],
+        -32601
+    );
+    let sid = a.call("session/new", json!({}))["session_id"].clone();
+    let key = json!({"session_id":sid});
+    let t = a.call("turn/start", json!({"session_id":sid,"input":"hello"}))["turn_id"].clone();
+    a.until("message/delta");
+    let attached = b.remote(&id, "session/resume", key.clone());
+    assert_eq!(attached["result"]["turn_id"], t);
+    assert_eq!(attached["result"]["draft"]["text"], "working");
+    let follow = json!({"session_id":sid,"turn_id":t,"input":"change"});
+    assert!(b.remote(&id, "turn/steer", follow.clone())["result"]["input_id"].is_string());
+    assert_eq!(a.until("input/queued")["text"], "change");
+    drop(b);
+    a.until("device/changed");
+    assert_eq!(a.call("session/state", key.clone())["turn_id"], t);
+    let mut b = start(&phone);
+    // Reconnection can finish before the initialize response.
+    let mut connected = b.call("device/list", json!({}));
+    if connected["devices"][0]["online"] != true {
+        connected = b.until("device/changed");
+    }
+    assert_eq!(connected["devices"][0]["online"], true);
+    b.remote(&id, "initialize", json!({}));
+    assert_eq!(
+        b.remote(&id, "session/resume", key.clone())["result"]["turn_id"],
+        t
+    );
+    assert_eq!(
+        b.remote(&id, "turn/cancel", follow)["result"]["accepted"],
+        true
+    );
+    assert_eq!(a.until("turn/completed")["status"], "cancelled");
+    a.call("device/remove", json!({"device":peer}));
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_stdio_attaches_to_app_session() {
+    let s = Sandbox::new("ssh");
+    let url = "http://127.0.0.1:1";
+    let mut app = Client::with_args(&s, url, &["server", "--app"]);
+    let key = json!({"session_id":app.call("session/new",json!({}))["session_id"]});
+    let mut ssh = Client::with_args(&s, url, &["server", "--attach"]);
+    assert_eq!(
+        ssh.call("session/resume", key.clone())["session_id"],
+        key["session_id"]
+    );
+    ssh.call("session/detach", key.clone());
+    assert_eq!(
+        ssh.request("session/state", key.clone())["error"]["code"],
+        -32002
+    );
+    assert_eq!(app.call("session/state", key)["status"], "idle");
+}

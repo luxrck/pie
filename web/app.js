@@ -108,7 +108,7 @@ $('theme').onclick = () => {
 };
 systemDark.onchange = applyTheme;
 applyTheme();
-if (desktop && navigator.platform.startsWith('Mac')) {
+if (desktop && !devices.mobile && navigator.platform.startsWith('Mac')) {
   document.body.classList.add('mac');
   $('voice').hidden = false;
   for (const header of document.querySelectorAll('header, aside'))
@@ -173,9 +173,11 @@ function button(label, run) {
 function rpc(method, params = {}) {
   const id = ++serial;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const control = method.startsWith('device/');
+    const source = control ? '' : devices.selected;
+    pending.set(id, { resolve, reject, source, control });
     Promise.resolve()
-      .then(() => send({ jsonrpc: '2.0', method, params, id }))
+      .then(() => send({ jsonrpc: '2.0', method, params, id }, source))
       .catch((e) => {
         pending.delete(id);
         reject(e);
@@ -198,8 +200,13 @@ function disconnect() {
 async function connect() {
   if (desktop) {
     const events = new desktop.Channel();
-    events.onmessage = receive;
-    send = (message) => desktop.invoke('send', { message });
+    events.onmessage = devices.receive;
+    send = (message, device = devices.selected) =>
+      desktop.invoke('send', {
+        message: device
+          ? { jsonrpc: '2.0', method: 'device/send', params: { device, message } }
+          : message,
+      });
     await desktop.invoke('connect', { events });
   } else {
     const token = location.hash.slice(1) || sessionStorage.getItem('pie');
@@ -218,18 +225,32 @@ async function connect() {
     });
     send = (message) => socket.send(JSON.stringify(message));
   }
-  const init = await rpc('initialize', {
-    protocol_version: 1,
-    capabilities: { ui: true, reasoning: true },
-  });
+  await initialize();
+  if (desktop) await devices.setup();
+}
+const initialized = new Map();
+async function initialize() {
+  const host = devices.selected;
+  const init =
+    initialized.get(host) ||
+    (await rpc('initialize', {
+      protocol_version: 1,
+      capabilities: { ui: true, reasoning: true },
+    }));
+  initialized.set(host, init);
   defaults = init.defaults;
   // One request per connection. Opening a menu or completing /model never starts a fetch.
-  modelCatalog = rpc('model/list')
-    .then(({ models, thinking_levels }) => {
-      modelLevels = new Map(Object.entries(thinking_levels || {}));
-      return models;
-    })
-    .catch(() => null);
+  modelLevels = new Map();
+  init.catalog ??= rpc('model/list').catch(() => {
+    delete init.catalog;
+    return null;
+  });
+  modelCatalog = init.catalog.then((catalog) => {
+    if (!catalog) return null;
+    if (devices.selected === host)
+      modelLevels = new Map(Object.entries(catalog.thinking_levels || {}));
+    return catalog.models;
+  });
   await commands.init();
   connecting = false;
   document.body.classList.add('online');
@@ -254,14 +275,16 @@ function toolLabel(s) {
   if (pending.length > 1) return '正在执行工具…';
   return pending.length === 1 ? '等待执行 ' + pending[0].name : '';
 }
-function receive(msg) {
+function receive(msg, source = '') {
   if (!msg.method) {
     const pair = pending.get(msg.id);
+    if (!pair || pair.source !== source) return;
     pending.delete(msg.id);
-    if (pair) msg.error ? pair.reject(new Error(msg.error.message)) : pair.resolve(msg.result);
+    msg.error ? pair.reject(new Error(msg.error.message)) : pair.resolve(msg.result);
     return;
   }
-  if (msg.method === 'server/disconnected') return disconnect();
+  if (msg.method === 'server/disconnected' && !source) return disconnect();
+  if (source !== devices.selected || !msg.params) return;
   const p = msg.params,
     s = opened.get(p.session_id);
   if (msg.id != null) {
@@ -385,7 +408,10 @@ function receive(msg) {
       sync(s).then(list).catch(warn);
       break;
     case 'session/closed':
+    case 'session/deleted':
       opened.delete(p.session_id);
+      if (current === s) select();
+      list().catch(warn);
       break;
     case 'model/changed':
       s.model = p.current;
@@ -506,9 +532,11 @@ async function removeSession(entry) {
   await list(true);
 }
 
-async function list(animate = false) {
-  sessions = (await rpc('session/list')).sessions;
-  sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+async function list(animate = false, background = false) {
+  const rows = (await rpc('session/list')).sessions;
+  rows.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  if (background && JSON.stringify(rows) === JSON.stringify(sessions)) return;
+  sessions = rows;
   sidebar(animate === true);
 }
 let selectionTimer,
@@ -554,7 +582,7 @@ function sidebar(animate = false) {
     }
     const row = node('div', null, 'session row');
     row.dataset.id = id;
-    const busy = !!(s?.turn_id || s?.sending || s?.pendingInput);
+    const busy = s ? !!(s.turn_id || s.sending || s.pendingInput) : entry.running;
     const b = button('', (e) => {
       if (!e.detail || busy || e.pointerType === 'touch') return openSession(id);
       if (e.detail === 1) selectionTimer = setTimeout(() => openSession(id).catch(warn), 240);
@@ -572,7 +600,7 @@ function sidebar(animate = false) {
       row.classList.add('selected');
       b.setAttribute('aria-current', 'true');
     }
-    const running = !connecting && !!s?.turn_id;
+    const running = !connecting && (s ? !!s.turn_id : !!entry.running);
     const unread = !running && s?.unread && s !== current;
     row.classList.toggle('busy', running);
     row.classList.toggle('unread', !!unread);
@@ -610,6 +638,12 @@ async function sync(s) {
     const turnChanged = s.turn_id !== state.turn_id;
     state.calls = Object.assign(Object.create(null), state.calls);
     Object.assign(s, state);
+    for (const request of state.pending || []) questions.set(request.id, request);
+    showQuestion();
+    if (s.turn_id && !s.stepSince) {
+      s.stepSince = Date.now();
+      setInfo(s, toolLabel(s) || (s.draft?.text ? '正在回复…' : '正在思考…'));
+    }
     if (turnChanged) sidebar();
   }
   if (s === current) schedule();
@@ -1763,8 +1797,9 @@ function modelMenu() {
   });
 }
 $('model').onclick = modelMenu;
+const dirKey = () => devices.selected ? 'recent-dirs/' + devices.selected : 'recent-dirs';
 function recentDirs() {
-  return JSON.parse(localStorage.getItem('recent-dirs') || '[]');
+  return JSON.parse(localStorage.getItem(dirKey()) || '[]');
 }
 async function setDirectory(s, cwd) {
   if (staged().some((f) => f.workspace) && cwd !== s.cwd)
@@ -1772,7 +1807,7 @@ async function setDirectory(s, cwd) {
   const old = s.cwd;
   await change(s, 'cwd/set', { cwd });
   localStorage.setItem(
-    'recent-dirs',
+    dirKey(),
     JSON.stringify([...new Set([s.cwd, old, ...recentDirs()])].slice(0, 6)),
   );
   commands.invalidateFiles();
@@ -1783,7 +1818,8 @@ async function chooseDirectory() {
   async function pick(dir) {
     if (dir && session === current && dir !== cwd) await setDirectory(await active(), dir);
   }
-  if (desktop) return pick(await desktop.invoke('choose_directory', { cwd }));
+  if (desktop && !devices.selected && !devices.mobile)
+    return pick(await desktop.invoke('choose_directory', { cwd }));
   const anchor = $('cwd'),
     box = panel('工作目录', anchor);
   const field = node('input');
@@ -2186,6 +2222,7 @@ function fold(hidden) {
   toggle.setAttribute('aria-expanded', String(!hidden));
   toggle.replaceChildren(icon(hidden ? 'sidebarClosed' : 'sidebar'));
   document.querySelector('main').inert = compact.matches && !hidden;
+  devices.header();
 }
 compact.onchange = () => fold(compact.matches);
 $('sidebar').onclick = () => fold(!document.body.classList.contains('fold'));

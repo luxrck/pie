@@ -12,7 +12,7 @@ pie 是一个极简的 agent harness，**纯 Rust 实现**（[`pi`](https://gith
 不做沙箱）、模型走 OpenAI 兼容接口（DeepSeek / Qwen / vLLM / Ollama…）。
 
 根包 `pie` 提供 CLI 和 Rust SDK。外部代码继续通过 `pie::Pie`、`pie::session` 等路径使用 SDK。
-TUI 和 Server 直接依赖 `pie-core`。桌面端通过子进程运行 `pie server`，使用 stdio JSON-RPC。
+TUI 和 Server 直接依赖 `pie-core`。桌面端通过子进程运行 `pie server --app`，使用 stdio JSON-RPC。手机端将服务嵌入 App。会话归服务进程，订阅归连接。设备配对与 SSH 见 [设备通道](rpc.md#app-的设备通道)。
 Python 绑定直接依赖 `pie-core`，导入名仍为 `pie`。
 
 ## 目录结构

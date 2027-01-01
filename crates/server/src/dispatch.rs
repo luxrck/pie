@@ -73,7 +73,6 @@ fn delete_session(path: &Path) -> Result<(), String> {
 pub(super) struct Connection {
     options: Arc<Options>,
     pub output: Output,
-    sessions: BTreeMap<String, Live>,
     uploads: super::attachments::Uploads,
     models: Option<pie_core::ModelCatalog>,
     closing: tokio::task::JoinSet<()>,
@@ -94,7 +93,6 @@ impl Connection {
         Self {
             options,
             output,
-            sessions: BTreeMap::new(),
             uploads: Default::default(),
             models: Default::default(),
             closing: Default::default(),
@@ -118,15 +116,18 @@ impl Connection {
             && (req.get("result").is_some() || req.get("error").is_some())
         {
             if let Some(key) = id.as_str() {
-                for live in self.sessions.values() {
-                    if let Some((_, reply)) = live.view.lock_ok().pending.remove(key) {
-                        let v = &req["result"];
-                        let answer = match v.get("value").unwrap_or(v) {
-                            Value::String(s) => Answer::Value(s.clone()),
-                            Value::Bool(b) => Answer::Value(b.to_string()),
-                            _ => Answer::Cancelled,
-                        };
-                        let _ = reply.send(answer);
+                let v = &req["result"];
+                let answer = match v.get("value").unwrap_or(v) {
+                    Value::String(s) => Answer::Value(s.clone()),
+                    Value::Bool(b) => Answer::Value(b.to_string()),
+                    _ => Answer::Cancelled,
+                };
+                for live in self.options.sessions.lock_ok().values() {
+                    if live
+                        .view
+                        .lock_ok()
+                        .answer(self.output.id, key, answer.clone())
+                    {
                         break;
                     }
                 }
@@ -163,6 +164,14 @@ impl Connection {
     fn dispatch(&mut self, id: &Value, method: &str, p: &Value) -> Result<Option<Value>, String> {
         let opts = &self.options;
         let store = &opts.storage;
+        let client = self.output.id;
+        let mut sessions = opts.sessions.lock_ok();
+        let find = |sid: &str| {
+            sessions
+                .get(sid)
+                .filter(|s| s.view.lock_ok().clients.contains_key(&client))
+                .ok_or_else(|| "会话未打开".to_string())
+        };
         match method {
             "initialize" => {
                 if self.initialized {
@@ -199,8 +208,12 @@ impl Connection {
                 });
                 let sessions = rows.into_iter()
                     .map(|r| {
-                        json!({"session_id":r.id,"title":r.first_query,"mtime":r.mtime,"activity_at":r.activity_at,
-                        "pinned":r.path.join(".pinned").exists(),"open":self.sessions.contains_key(&r.id)})
+                        let live = sessions.get(&r.id);
+                        json!({
+                            "session_id":r.id, "title":r.first_query, "mtime":r.mtime,
+                            "activity_at":r.activity_at, "pinned":r.path.join(".pinned").exists(),
+                            "open":live.is_some(), "running":live.is_some_and(|s|s.view.lock_ok().turn.is_some())
+                        })
                     })
                     .collect::<Vec<_>>();
                 return Ok(Some(json!({"sessions":sessions})));
@@ -211,7 +224,7 @@ impl Connection {
                     .into_iter()
                     .find(|r| r.id == sid)
                     .ok_or("会话不存在")?;
-                let live = self.sessions.get(sid);
+                let live = sessions.get(sid);
                 if live.is_some_and(|s| s.path != row.path) {
                     return Err("会话目录已改变".into());
                 }
@@ -238,7 +251,7 @@ impl Connection {
                     drop(guard);
                     if let Some(live) = live {
                         live.view.lock_ok().notify(Topic::Deleted, json!({}));
-                        self.sessions.remove(sid);
+                        sessions.remove(sid);
                     } else {
                         self.notify_stored(sid, Topic::Deleted, json!({}));
                     }
@@ -268,9 +281,20 @@ impl Connection {
                 }
                 return Ok(Some(json!({})));
             }
-            "session/rename" if !self.sessions.contains_key(required(p, "session_id")?) => {
+            "session/rename" => {
                 let sid = required(p, "session_id")?;
                 let title = required(p, "title")?;
+                if let Some(live) = sessions.get(sid) {
+                    let mut s = live.idle()?;
+                    s.rename(title)?;
+                    let mut view = live.view.lock_ok();
+                    view.refresh(&s);
+                    return Ok(Some(if view.clients.contains_key(&client) {
+                        view.snapshot(client)
+                    } else {
+                        json!({"session_id":sid,"title":s.session.title})
+                    }));
+                }
                 let (mut s, _lease) = self.load_stored(sid)?;
                 let before = s.session.title.clone();
                 s.rename(title)?;
@@ -294,7 +318,7 @@ impl Connection {
                         ),
                         None => pie_core::Inherit::Forked,
                     };
-                    let live = self.sessions.get(sid);
+                    let live = sessions.get(sid);
                     let mut guard;
                     let mut stored;
                     let parent = if let Some(live) = live {
@@ -319,8 +343,10 @@ impl Connection {
                     let path;
                     let (attach, mode) = if method == "session/resume" {
                         let sid = required(p, "session_id")?;
-                        if let Some(live) = self.sessions.get(sid) {
-                            return Ok(Some(live.view.lock_ok().snapshot()));
+                        if let Some(live) = sessions.get(sid) {
+                            let mut view = live.view.lock_ok();
+                            view.attach(self.output.clone(), self.interactive, self.reasoning);
+                            return Ok(Some(view.snapshot(client)));
                         }
                         path = self.stored_path(sid)?;
                         (pie_core::Attach::Saved(&path), "resume")
@@ -350,14 +376,16 @@ impl Connection {
                     s.catalog(Some(catalog.clone()));
                     live.view.lock_ok().refresh(&s);
                 }
-                let state = live.view.lock_ok().snapshot();
-                self.sessions
-                    .insert(state["session_id"].as_str().unwrap().into(), live);
+                let state = live.view.lock_ok().snapshot(client);
+                sessions.insert(state["session_id"].as_str().unwrap().into(), live);
                 return Ok(Some(state));
             }
             "workspace/files" => {
                 let root = if p.get("session_id").is_some() {
-                    self.live(p)?.idle()?.config.effective_cwd()
+                    find(required(p, "session_id")?)?
+                        .idle()?
+                        .config
+                        .effective_cwd()
                 } else {
                     opts.config.effective_cwd()
                 };
@@ -369,7 +397,7 @@ impl Connection {
             }
             "attachment/upload" | "attachment/remove" | "attachment/preview" => {
                 let sid = required(p, "session_id")?;
-                let live = self.sessions.get(sid).ok_or("会话未打开")?;
+                let live = find(sid)?;
                 let value = match method {
                     "attachment/upload" => self.uploads.upload(sid, p)?,
                     "attachment/remove" => {
@@ -383,6 +411,9 @@ impl Connection {
                             let dir = live
                                 .view
                                 .lock_ok()
+                                .clients
+                                .get(&client)
+                                .ok_or("会话未打开")?
                                 .task_images
                                 .get(target)
                                 .filter(|(_, ids)| ids.contains(id))
@@ -411,10 +442,16 @@ impl Connection {
                 };
                 return Ok(Some(value));
             }
+            "session/detach" => {
+                let sid = required(p, "session_id")?;
+                find(sid)?.view.lock_ok().detach(client);
+                self.uploads.clear(sid);
+                return Ok(Some(json!({})));
+            }
             "session/close" => {
+                find(required(p, "session_id")?)?;
                 self.uploads.clear(required(p, "session_id")?);
-                let live = self
-                    .sessions
+                let live = sessions
                     .remove(required(p, "session_id")?)
                     .ok_or("会话未打开")?;
                 live.stop();
@@ -429,7 +466,7 @@ impl Connection {
                 return Ok(None);
             }
             "account/balance" => {
-                let client = self.live(p)?.idle()?.llm.clone();
+                let client = find(required(p, "session_id")?)?.idle()?.llm.clone();
                 let out = self.output.clone();
                 let id = id.clone();
                 self.closing.spawn(async move {
@@ -444,6 +481,11 @@ impl Connection {
                 return Ok(None);
             }
             "model/list" => {
+                if cfg!(any(target_os = "ios", target_os = "android"))
+                    && opts.config.api_key.is_empty()
+                {
+                    return Ok(Some(json!({"models":[],"thinking_levels":{}})));
+                }
                 let client =
                     pie_core::llm::LlmClient::new(&opts.config).map_err(|e| e.to_string())?;
                 let out = self.output.clone();
@@ -479,7 +521,7 @@ impl Connection {
         if matches!(method, "turn/steer" | "turn/queue") {
             use pie_core::config::FollowUpMode;
             let sid = required(p, "session_id")?;
-            let live = self.sessions.get(sid).ok_or("会话未打开")?;
+            let live = find(sid)?;
             let turn = required(p, "turn_id")?;
             let mode = if method == "turn/steer" {
                 FollowUpMode::Steer
@@ -495,7 +537,7 @@ impl Connection {
         }
         if method == "turn/start" {
             let sid = required(p, "session_id")?;
-            let live = self.sessions.get(sid).ok_or("会话未打开")?;
+            let live = find(sid)?;
             let text = p["input"].as_str().ok_or("需要 input")?;
             drop(live.idle()?);
             let files = self.uploads.take(sid, p)?;
@@ -503,6 +545,7 @@ impl Connection {
                 return Err("缺少输入或附件".into());
             }
             live.start(
+                self.output.clone(),
                 id.clone(),
                 Some(TurnInput::User(text.to_owned(), files)),
                 opts.max_steps,
@@ -510,22 +553,22 @@ impl Connection {
             )?;
             return Ok(None);
         }
-        let live = || self.live(p);
+        let live = || find(required(p, "session_id")?);
         let value = match method {
             "session/state" | "session/history" => {
                 // 快照和入队共享投影锁，两个 delta 不能跨过这个响应合并。
                 let v = live()?.view.lock_ok();
                 let snapshot = if method == "session/history" {
-                    v.history()
+                    v.history(client)
                 } else if p["include_history"] == true {
-                    v.snapshot_with_history()
+                    v.snapshot_with_history(client)
                 } else {
-                    v.snapshot()
+                    v.snapshot(client)
                 };
                 self.output.ok(id.clone(), snapshot);
                 return Ok(None);
             }
-            "tool/list" => live()?.view.lock_ok().snapshot()["tools"].clone(),
+            "tool/list" => live()?.view.lock_ok().snapshot(client)["tools"].clone(),
             "event/subscribe" | "event/unsubscribe" => {
                 let filters: Vec<String> =
                     serde_json::from_value(p["events"].clone()).map_err(|_| "需要 events 数组")?;
@@ -535,7 +578,9 @@ impl Connection {
                 {
                     return Err("未知事件名".into());
                 }
-                let mut v = live()?.view.lock_ok();
+                let mut view = live()?.view.lock_ok();
+                let seq = view.seq;
+                let v = view.clients.get_mut(&client).ok_or("会话未打开")?;
                 if let Some(w) = p.get("coalesce_ms") {
                     v.window = w
                         .as_u64()
@@ -553,7 +598,7 @@ impl Connection {
                         .map(|t| t.name().to_owned())
                         .collect();
                 }
-                json!({"seq":v.seq,"events":v.filters,"coalesce_ms":v.window})
+                json!({"seq":seq,"events":v.filters,"coalesce_ms":v.window})
             }
             "turn/dequeue" => {
                 live()?.follow_up.remove(required(p, "input_id")?)?;
@@ -561,15 +606,22 @@ impl Connection {
             }
             "turn/retry" | "turn/resume" => {
                 let start = (method == "turn/retry").then_some(TurnInput::Retry);
-                live()?.start(id.clone(), start, opts.max_steps, opts.stream)?;
+                live()?.start(
+                    self.output.clone(),
+                    id.clone(),
+                    start,
+                    opts.max_steps,
+                    opts.stream,
+                )?;
                 return Ok(None);
             }
             "turn/cancel" => {
-                let mut v = live()?.view.lock_ok();
+                let live = live()?;
+                let mut v = live.view.lock_ok();
                 if v.turn.as_deref() != Some(required(p, "turn_id")?) || v.done.is_some() {
                     return Err("过期的 turn_id".into());
                 }
-                live()?.cancel.cancel();
+                live.cancel.cancel();
                 v.dismiss();
                 json!({"accepted":true})
             }
@@ -585,7 +637,7 @@ impl Connection {
                 let (out, id, params, reasoning) =
                     (self.output.clone(), id.clone(), p.clone(), self.reasoning);
                 self.closing.spawn_blocking(move || {
-                    match Live::inspect(&view, &path, history, &params, reasoning) {
+                    match Live::inspect(&view, client, &path, history, &params, reasoning) {
                         Ok(data) => out.ok(id, data),
                         Err(e) => out.error(id, -32602, e),
                     }
@@ -651,7 +703,7 @@ impl Connection {
                         }
                         let mut v = view.lock_ok();
                         v.refresh(&s);
-                        let mut snapshot = v.snapshot();
+                        let mut snapshot = v.snapshot(client);
                         if command {
                             snapshot["output"]=json!({"content":output.content,"text":output.to_text(),"status":output.status.label()});
                         }
@@ -669,10 +721,9 @@ impl Connection {
                 });
                 return Ok(None);
             }
-            "session/rename" | "session/save" | "cwd/set" => {
+            "session/save" | "cwd/set" => {
                 let mut s = live()?.idle()?;
                 match method {
-                    "session/rename" => s.rename(required(p, "title")?)?,
                     "session/save" => s.save()?,
                     "cwd/set" => {
                         let dir = s
@@ -689,7 +740,7 @@ impl Connection {
                 }
                 let mut v = live()?.view.lock_ok();
                 v.refresh(&s);
-                v.snapshot()
+                v.snapshot(client)
             }
             _ => return Err("未知方法".into()),
         };
@@ -727,21 +778,11 @@ impl Connection {
         Ok((s, lease))
     }
 
-    fn live(&self, p: &Value) -> Result<&Live, String> {
-        self.sessions
-            .get(required(p, "session_id")?)
-            .ok_or_else(|| "会话未打开".into())
-    }
     pub async fn shutdown(mut self) {
-        for live in self.sessions.values() {
-            live.stop()
-        }
-        for (_, live) in self.sessions {
-            if let Err(e) = live.close().await {
-                eprintln!("{e}")
-            }
-        }
         self.output.stop.cancel();
+        for live in self.options.sessions.lock_ok().values() {
+            live.view.lock_ok().detach(self.output.id);
+        }
         while self.closing.join_next().await.is_some() {}
     }
 }

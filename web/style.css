@@ -1693,3 +1693,283 @@ body:has(#completions:not([hidden])) #toast {
   background: #f14336;
   vertical-align: 1px;
 }
+
+/* Device picker. The same selection scopes history, drafts and the composer. */
+#device,
+#host {
+  min-width: 0;
+  gap: 8px;
+  height: 31px;
+  padding: 0 7px;
+}
+#device span {
+  text-align: left;
+  flex: 1;
+}
+#device {
+  flex: 1;
+}
+#device svg.both,
+#host svg.down {
+  width: 13px;
+  color: var(--weak);
+}
+#host {
+  position: absolute;
+  right: calc(12px + var(--caption-width, 0px));
+  max-width: min(27%, 172px);
+  color: var(--sub);
+  font-size: 13px;
+  gap: 5px;
+}
+main header:has(#host:not([hidden])) {
+  padding-right: min(30%, 196px);
+}
+.windows main header:has(#host:not([hidden])) {
+  padding-right: calc(var(--caption-width) + 172px);
+}
+#panel.devices.menu {
+  width: min(252px, 92vw);
+}
+.device-content,
+.device-content form {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.devices.menu .device-content {
+  gap: 1px;
+}
+.device-content p,
+.device-content small {
+  color: var(--sub);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.device-content p {
+  margin: 0;
+}
+.devices .device-content:has(.device-row) {
+  gap: 2px;
+}
+.devices .device-row,
+.devices .device-link {
+  justify-content: start;
+  gap: 10px;
+  background: transparent;
+  text-align: left;
+  min-height: 35px;
+}
+.devices .device-row svg {
+  color: var(--sub);
+}
+.devices .device-row .check,
+.devices:not(.menu) .device-link {
+  color: var(--accent);
+}
+.devices .device-row span {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.devices .device-row.offline {
+  color: var(--weak);
+}
+.devices .device-row small {
+  margin: 0;
+  font-size: 12px;
+}
+.devices .device-row .ssh-tag {
+  background: var(--chip);
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+}
+.devices .device-remove,
+.devices .device-error {
+  color: #eb4844;
+}
+.device-content hr {
+  width: calc(100% - 14px);
+  border: 0;
+  border-top: 1px solid var(--divider);
+  margin: 5px auto;
+}
+.device-content .row {
+  justify-content: space-evenly;
+  gap: 2px;
+}
+.device-content .row button {
+  gap: 5px;
+  padding: 6px;
+}
+.devices .device-code {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+}
+.devices .device-code canvas {
+  width: 168px;
+  border-radius: 12px;
+}
+.device-code strong {
+  font-size: 26px;
+  letter-spacing: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.devices video {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 12px;
+}
+.device-tabs {
+  display: flex;
+  background: var(--chip);
+  padding: 3px;
+  border-radius: 10px;
+}
+.device-tabs button {
+  flex: 1;
+  font-weight: 500;
+  padding: 5px;
+  background: transparent;
+}
+.device-tabs .chosen {
+  background: var(--canvas);
+  box-shadow: 0 1px 4px #0002;
+}
+.device-content label {
+  display: grid;
+  grid-template-columns: 105px 1fr;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+}
+.device-content input {
+  width: 100%;
+}
+.device-content input[type='file'] {
+  border: 0;
+  padding-inline: 0;
+}
+.device-content code {
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.device-content code:empty {
+  display: none;
+}
+@media (max-width: 740px) {
+  body {
+    --titlebar-height: calc(54px + env(safe-area-inset-top));
+  }
+  body:not(.windows) header {
+    padding-top: env(safe-area-inset-top);
+  }
+  body:not(.windows) #toolbar {
+    padding-top: env(safe-area-inset-top);
+  }
+  body:not(.windows) #toolbar .icon {
+    width: 36px;
+    height: 40px;
+  }
+  body:not(.windows) #toolbar svg {
+    width: 20px;
+    height: 20px;
+  }
+  body:not(.windows) main header:has(#host:not([hidden])) {
+    flex-direction: column;
+    padding-inline: 55px;
+    gap: 0;
+  }
+  body:not(.windows) #host {
+    position: static;
+    font-size: 12px;
+    height: 20px;
+    max-width: 100%;
+  }
+  body:not(.windows) #host svg:first-child {
+    display: none;
+  }
+  body:not(.windows) #title {
+    padding: 0 6px;
+    font-size: 16px;
+  }
+  body:not(.windows).fold #toolbar #search {
+    display: none;
+  }
+  body:not(.windows).fold #toolbar #new {
+    position: fixed;
+    right: 9px;
+  }
+  body:not(.windows):not(.fold) #toolbar {
+    width: min(79vw, 348px);
+  }
+  body:not(.windows):not(.fold) #toolbar #search {
+    margin-left: auto;
+  }
+  aside {
+    width: min(79vw, 348px);
+    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  .fold aside {
+    margin-left: max(-79vw, -348px);
+  }
+  #sessions,
+  aside,
+  #scroll,
+  #shade {
+    touch-action: pan-y;
+  }
+  .dock {
+    margin-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+  #device {
+    height: 44px;
+  }
+  aside button,
+  #device,
+  .devices .device-row,
+  .devices .device-link {
+    font-size: 16px;
+  }
+  .devices .device-row,
+  .devices .device-link {
+    min-height: 44px;
+  }
+  #panel.devices {
+    width: 100%;
+    max-width: none;
+    max-height: 88dvh;
+    margin: auto 0 0;
+    border-radius: 22px 22px 0 0;
+    padding: 20px 18px calc(16px + env(safe-area-inset-bottom));
+  }
+  #panel.devices::before {
+    content: '';
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: 4px;
+    background: var(--border);
+    margin: -11px auto 14px;
+  }
+  .device-content input {
+    font-size: 16px;
+  }
+  .device-content label {
+    grid-template-columns: 92px 1fr;
+  }
+}
+.device-content select {
+  width: 100%;
+  padding: 8px;
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: var(--chip);
+  border-radius: 8px;
+}

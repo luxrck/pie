@@ -93,6 +93,7 @@ impl Live {
     }
     pub fn start(
         &self,
+        out: Output,
         id: Value,
         input: Option<TurnInput>,
         steps: Option<usize>,
@@ -104,7 +105,7 @@ impl Live {
             Some(input) => input,
             None => TurnInput::Queued(self.follow_up.next_turn(true).ok_or("没有待处理消息")?),
         };
-        self.view.lock_ok().accepting = Some(Accepting::Request(id));
+        self.view.lock_ok().accepting = Some(Accepting::Request(out, id));
         let view = self.view.clone();
         tokio::task::spawn_blocking(move || {
             loop {
@@ -186,9 +187,7 @@ impl Live {
             tools: option("tools"),
             agent: option("agent"),
             mode,
-            workspace: self.view.lock_ok().snapshot()["cwd"]
-                .as_str()
-                .map(str::to_owned),
+            workspace: self.view.lock_ok().cwd(),
             pie: None,
             max_workers: None,
             system: None,
@@ -241,6 +240,7 @@ impl Live {
 
     pub fn inspect(
         view: &Mutex<View>,
+        client: u64,
         path: &std::path::Path,
         history: bool,
         p: &Value,
@@ -279,6 +279,9 @@ impl Live {
                 .map(str::to_owned)
                 .collect();
             view.lock_ok()
+                .clients
+                .get_mut(&client)
+                .ok_or("会话已分离")?
                 .task_images
                 .insert(agent.full.clone(), (agent.dir.clone(), ids));
             return Ok(

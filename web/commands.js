@@ -25,6 +25,7 @@ const commands = (() => {
     const data = await rpc('command/list');
     catalog = data.commands;
     removed = data.removed;
+    if ($('back').onclick) return;
     $('back').onclick = back;
     document.addEventListener('pointerdown', (e) => {
       if (!box().contains(e.target) && e.target !== input()) hide();

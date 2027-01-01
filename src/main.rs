@@ -189,6 +189,11 @@ enum Cmd {
         /// 端口或本机地址（需要 web feature）。默认主机为 127.0.0.1，端口为 0 或省略时由系统分配
         #[arg(value_name = "host:port", value_parser = server_addr)]
         address: Option<SocketAddr>,
+        /// SSH 客户端使用本机 Pie App，未运行时使用独立 stdio
+        #[arg(long, conflicts_with = "address")]
+        attach: bool,
+        #[arg(long, hide=true, conflicts_with_all=["attach","address"])]
+        app: bool,
     },
     /// 生成默认配置文件与全局记忆（已存在则原样保留）
     ///
@@ -607,7 +612,23 @@ async fn run(cli: Cli) -> i32 {
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&storage, cli.config.as_deref(), *global),
-            Cmd::Server { address } => {
+            Cmd::Server {
+                address,
+                attach,
+                app,
+            } => {
+                #[cfg(unix)]
+                if *attach && let Some(r) = pie::server::attach(&storage).await {
+                    return match r {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    };
+                }
+                #[cfg(not(unix))]
+                let _ = attach;
                 let registry = match build_registry(&config, &storage, &cli) {
                     Ok(reg) => reg,
                     Err(e) => {
@@ -622,6 +643,7 @@ async fn run(cli: Cli) -> i32 {
                     cli.max_steps,
                     !cli.no_stream,
                     *address,
+                    *app,
                 )
                 .await
                 {
@@ -1487,7 +1509,7 @@ mod tests {
     fn server_accepts_an_optional_positional_address() {
         assert!(matches!(
             cli(&["server"]).command,
-            Some(Cmd::Server { address: None })
+            Some(Cmd::Server { address: None, .. })
         ));
         for (input, expected) in [
             ("0", "127.0.0.1:0"),
@@ -1497,7 +1519,7 @@ mod tests {
             ("127.0.0.1:9000", "127.0.0.1:9000"),
             ("[::1]:8080", "[::1]:8080"),
         ] {
-            let Some(Cmd::Server { address }) = cli(&["server", input]).command else {
+            let Some(Cmd::Server { address, .. }) = cli(&["server", input]).command else {
                 panic!("expected server");
             };
             assert_eq!(address, Some(expected.parse().unwrap()), "{input}");

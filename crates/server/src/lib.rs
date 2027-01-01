@@ -1,8 +1,10 @@
-//! Transport-independent JSON-RPC service. Only the connection owns live sessions.
+//! Transport-independent JSON-RPC service. A host owns sessions. Clients own subscriptions.
 mod attachments;
+mod devices;
 mod dispatch;
 mod events;
 mod manager;
+mod ssh;
 #[cfg(feature = "web")]
 mod web;
 
@@ -15,6 +17,7 @@ use tokio::{
 };
 
 struct Options {
+    sessions: std::sync::Mutex<std::collections::BTreeMap<String, manager::Live>>,
     config: Config,
     storage: pie_core::Storage,
     registry: Registry,
@@ -24,6 +27,7 @@ struct Options {
 
 #[derive(Clone)]
 struct Output {
+    id: u64,
     tx: mpsc::Sender<(Value, u64)>,
     stop: pie_core::cancel::Cancel,
 }
@@ -80,7 +84,12 @@ fn connection(options: Arc<Options>) -> (dispatch::Connection, mpsc::Receiver<St
             }
         }
     });
-    (dispatch::Connection::new(options, Output { tx, stop }), out)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (
+        dispatch::Connection::new(options, Output { id, tx, stop }),
+        out,
+    )
 }
 
 pub async fn run(
@@ -90,9 +99,11 @@ pub async fn run(
     max_steps: Option<usize>,
     stream: bool,
     listen: Option<SocketAddr>,
+    app: bool,
 ) -> Result<(), String> {
     registry.configure(&config)?;
     let options = Arc::new(Options {
+        sessions: Default::default(),
         config,
         storage,
         registry,
@@ -105,32 +116,185 @@ pub async fn run(
         #[cfg(not(feature = "web"))]
         return Err(format!("监听 {addr} 需要 cargo build --features web"));
     }
-    let (mut client, mut lines) = connection(options);
-    let stop = client.output.stop.clone();
-    let signal = stop.clone();
-    let writer = tokio::spawn(async move {
-        let mut out = tokio::io::stdout();
-        while let Some(line) = lines.recv().await {
-            if out.write_all(format!("{line}\n").as_bytes()).await.is_err()
-                || out.flush().await.is_err()
-            {
-                signal.cancel();
+    let (input, mut lines) = host(options, app)?;
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(line)) = stdin.next_line().await {
+            if input.send(line).await.is_err() {
                 break;
             }
         }
     });
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+
     loop {
         tokio::select! {
-            _=stop.cancelled()=>break,
-            _=tokio::signal::ctrl_c()=>break,
-            line=input.next_line()=>match line{
-                Ok(Some(line))=>client.receive(&line),
-                _=>break
+            _ = tokio::signal::ctrl_c() => reader.abort(),
+            line = lines.recv() => {
+                let Some(line) = line else { break };
+                if out.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                    || out.flush().await.is_err() {
+                    break;
+                }
             }
         }
     }
-    client.shutdown().await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), writer).await;
+    reader.abort();
+    let _ = out.flush().await;
     Ok(())
+}
+
+type Channel = (mpsc::Sender<String>, mpsc::Receiver<String>);
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn mobile(root: std::path::PathBuf, workspace: std::path::PathBuf) -> Result<Channel, String> {
+    // Keep device credentials and session logs outside the user-visible workspace.
+    let storage = pie_core::Storage::at(root.clone());
+    let layers = pie_core::Storage::at_split(&workspace, root);
+    let mut config = Config::load_in(&layers).map_err(|e| e.to_string())?;
+    config.cwd = Some(workspace);
+    let mut registry = Registry::empty(config.tool_defaults());
+    registry.configure(&config)?;
+    host(
+        Arc::new(Options {
+            config,
+            storage,
+            registry,
+            sessions: Default::default(),
+            max_steps: None,
+            stream: true,
+        }),
+        true,
+    )
+}
+
+fn host(options: Arc<Options>, app: bool) -> Result<Channel, String> {
+    let (mut client, lines) = connection(options.clone());
+    let devices = if app {
+        Some(
+            devices::Devices::new(options.clone(), client.output.clone())
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (tx, mut rx) = mpsc::channel::<String>(128);
+    let stop = client.output.stop.clone();
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+    if app {
+        bridge(options.clone(), stop.clone())
+    }
+    // Drop the live host only when the owner exits. A remote EOF only detaches.
+    tokio::spawn(async move {
+        // Keep stdout alive until the leases have been released.
+        let _owner = client.output.clone();
+        loop {
+            let line = tokio::select! {
+                _ = stop.cancelled() => break,
+                line = rx.recv() => match line { Some(line) => line, None => break },
+            };
+            if let Some(d) = &devices
+                && let Ok(req) = serde_json::from_str::<Value>(&line)
+                && req["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("device/"))
+            {
+                d.receive(req);
+            } else {
+                client.receive(&line);
+            }
+        }
+        client.shutdown().await;
+        options.shutdown().await;
+    });
+    Ok((tx, lines))
+}
+
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+fn bridge(options: Arc<Options>, stop: pie_core::cancel::Cancel) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = options.storage.global.join("run");
+    if std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .is_err()
+        || !dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+    {
+        return;
+    }
+    let path = dir.join("app.sock");
+    let Ok(lock) = std::fs::File::create(dir.join("app.lock")) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    let Ok(listener) = tokio::net::UnixListener::bind(&path) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _lock = lock;
+        loop {
+            let sock = tokio::select! {
+                _ = stop.cancelled() => break,
+                s = listener.accept() => s,
+            };
+            let Ok((stream, _)) = sock else { break };
+            let stop = stop.clone();
+            let (mut c, mut lines) = connection(options.clone());
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r).lines();
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = c.output.stop.cancelled() => break,
+                        line = reader.next_line() => match line {
+                            Ok(Some(line)) => c.receive(&line),
+                            _ => break,
+                        },
+                        line = lines.recv() => {
+                            let Some(v) = line else { break };
+                            if w.write_all(format!("{v}\n").as_bytes()).await.is_err() { break }
+                        }
+                    }
+                }
+                c.shutdown().await;
+            });
+        }
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[cfg(unix)]
+pub async fn attach(storage: &pie_core::Storage) -> Option<std::io::Result<()>> {
+    let mut socket = tokio::net::UnixStream::connect(storage.global.join("run/app.sock"))
+        .await
+        .ok()?;
+    let (mut r, mut w) = socket.split();
+    let mut input = tokio::io::stdin();
+    let mut output = tokio::io::stdout();
+    Some(tokio::select! {
+        res=tokio::io::copy(&mut input,&mut w)=>res.map(|_|()),
+        res=tokio::io::copy(&mut r,&mut output)=>res.map(|_|()),
+    })
+}
+
+impl Options {
+    async fn shutdown(&self) {
+        let sessions =
+            std::mem::take(&mut *self.sessions.lock().unwrap_or_else(|e| e.into_inner()));
+        for live in sessions.values() {
+            live.stop()
+        }
+        for live in sessions.into_values() {
+            if let Err(e) = live.close().await {
+                eprintln!("{e}")
+            }
+        }
+    }
 }

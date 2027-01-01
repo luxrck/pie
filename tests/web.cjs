@@ -718,3 +718,127 @@ test(
     assert.equal(await page.locator('.session.unread').count(), 0);
   },
 );
+
+test('pair two native channels, switch hosts and keep drafts separate', async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+  t.after(() => browser.close());
+  const errors = [];
+  async function app(width) {
+    const page = await browser.newPage({
+      viewport: { width, height: 810 },
+      hasTouch: width < 500,
+    });
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', (e) => errors.push(e.message));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pie-web-'));
+    const pie = spawn(path.resolve(__dirname, '../target/debug/pie'), ['server', '--app'], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PIE_HOME: path.join(root, 'home'),
+        OPENAI_API_KEY: 'test-only',
+        OPENAI_BASE_URL: 'http://127.0.0.1:1',
+      },
+    });
+    t.after(async () => {
+      if (pie.kill()) await once(pie, 'exit');
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    await page.exposeFunction('writeRpc', (msg) => {
+      pie.stdin.write(JSON.stringify(msg) + '\n');
+    });
+    const lines = require('node:readline').createInterface({ input: pie.stdout });
+    lines.on('line', (line) =>
+      page.evaluate((msg) => window.events.onmessage(msg), JSON.parse(line)).catch(() => {}),
+    );
+    await page.addInitScript(() => {
+      window.__TAURI__ = {
+        core: {
+          Channel: class {},
+          invoke: async (method, args) => {
+            if (method === 'connect') window.events = args.events;
+            else if (method === 'send') await window.writeRpc(args.message);
+          },
+        },
+      };
+    });
+    await page.goto(
+      require('node:url').pathToFileURL(path.resolve(__dirname, '../web/index.html')).href,
+    );
+    await page.waitForFunction(() => !document.getElementById('device').hidden);
+    return page;
+  }
+  const mac = await app(1120),
+    phone = await app(390);
+  await mac.click('#new');
+  await mac.waitForSelector('.session');
+  await mac.fill('#input', 'Mac draft');
+  await mac.click('#device');
+  await mac.getByText('添加设备…').click();
+  const code = (await mac.locator('.device-code strong').innerText()).replace(' ', '');
+  const addr = await mac.locator('.device-code small').innerText();
+  const decoded = await mac.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 400;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(document.querySelector('.device-code canvas'), 0, 0, 400, 400);
+    const data = ctx.getImageData(0, 0, 400, 400).data;
+    let pixels = '';
+    for (let i = 0; i < data.length; i += 4) pixels += String.fromCharCode(data[i]);
+    return rpc('device/scan', { pixels: btoa(pixels) });
+  });
+  assert.equal(decoded, 'pie://pair/' + addr.split(' ')[0] + '/' + code);
+  await phone.click('#host');
+  await phone.getByText('添加设备', { exact: true }).click();
+  await phone.getByText('输入配对码', { exact: true }).click();
+  await phone.getByLabel('配对码', { exact: true }).fill(code);
+  await phone.getByLabel('设备地址').fill('127.0.0.1:' + addr.split(' ')[0].split(':')[1]);
+  await phone.getByRole('button', { name: '配对', exact: true }).click();
+  await phone.getByText('完成', { exact: true }).click();
+  await mac.getByText('完成', { exact: true }).click();
+  await phone.fill('#input', 'phone draft');
+  await phone.click('#host');
+  await phone.locator('.device-row').nth(1).click();
+  await phone.waitForSelector('.session');
+  const width = (await phone.locator('aside').boundingBox()).width;
+  assert.ok(width > 270 && width < 330);
+  const touch = await phone.context().newCDPSession(phone);
+  for (const [type, x] of [
+    ['touchStart', 240],
+    ['touchMove', 110],
+    ['touchEnd', 0],
+  ]) {
+    await touch.send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: 360 }] : [] });
+  }
+  await phone.waitForSelector('body.fold');
+  await phone.click('#sidebar');
+  await phone.locator('.session button').first().click();
+  await phone.waitForFunction(() => current && document.body.classList.contains('fold'));
+  assert.equal(await phone.inputValue('#input'), '');
+  await phone.fill('#input', 'remote draft');
+  await phone.evaluate(() => change(current, 'session/rename', { title: '共享对话' }));
+  await mac.waitForFunction(() => document.getElementById('title').textContent === '共享对话');
+  assert.equal(await mac.inputValue('#input'), 'Mac draft');
+  await phone.click('#host');
+  await phone.locator('.device-row').first().click();
+  await phone.waitForFunction(() => !connecting && !devices.selected);
+  assert.equal(await phone.inputValue('#input'), 'phone draft');
+  await phone.click('#device');
+  await phone.locator('.device-row').nth(1).click();
+  await phone.waitForFunction(() => current && current.title === '共享对话');
+  assert.equal(await phone.inputValue('#input'), 'remote draft');
+  await phone.click('#host');
+  await phone.getByText('管理设备', { exact: true }).click();
+  await phone.locator('.device-row').click();
+  await phone.getByRole('button', { name: '移除设备', exact: true }).click();
+  await phone.waitForFunction(
+    () => !connecting && !devices.selected && !document.querySelector('.device-row'),
+  );
+  assert.equal(await phone.inputValue('#input'), 'phone draft');
+  await phone.getByText('添加设备', { exact: true }).click();
+  await phone.getByRole('button', { name: 'SSH', exact: true }).click();
+  await phone.selectOption('select', 'password');
+  assert.ok(await phone.getByLabel('密码', { exact: true }).isVisible());
+  assert.ok(await phone.locator('.device-content input[type=file]').isHidden());
+  assert.deepEqual(errors, []);
+});

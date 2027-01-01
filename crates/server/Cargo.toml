@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-web = ["dep:axum", "dep:getrandom", "dep:futures-util"]
+web = ["dep:axum", "dep:futures-util"]
 
 [dependencies]
 pie-core.workspace = true
@@ -15,4 +15,15 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net", "signal", "io-std", "io-util"] }
 futures-util = { workspace = true, optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
-getrandom = { version = "0.4", optional = true }
+getrandom = "0.4"
+serde.workspace = true
+qrcode = { version = "0.14", default-features = false }
+gethostname = "1"
+if-addrs = "0.15"
+spake2 = "0.4"
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa"] }
+quircs = "0.10"
+
+[dev-dependencies]
+rand = "0.10"

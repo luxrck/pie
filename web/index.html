@@ -2,10 +2,11 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Pie</title>
     <link rel="stylesheet" href="style.css" />
     <script src="commands.js" defer></script>
+    <script src="devices.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -36,6 +37,7 @@
     <aside id="history">
       <nav id="sessions" aria-label="会话记录"></nav>
       <footer>
+        <button id="device" aria-label="切换设备" aria-haspopup="dialog" hidden></button>
         <button id="tasks" aria-haspopup="dialog"><i data-icon="tasks"></i>子任务</button>
         <button class="icon" id="theme" aria-label="切换深色模式"></button>
       </footer>
@@ -50,6 +52,7 @@
     <main>
       <header>
         <button id="title" title="单击查找子任务 · 双击重命名" aria-haspopup="dialog">新对话</button>
+        <button id="host" aria-label="切换设备" aria-haspopup="dialog" hidden></button>
         <div id="breadcrumbs" role="navigation" aria-label="子任务路径" hidden></div>
         <input id="rename" aria-label="会话标题" hidden />
       </header>

@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]
-mod dictation;
+use pie_app_lib::dictation;
 mod dive;
 
 use clap::Parser;
@@ -33,7 +33,7 @@ impl Args {
         if let Some(tools) = &self.tools {
             cmd.arg("--tools").arg(tools);
         }
-        cmd.arg("server");
+        cmd.args(["server", "--app"]);
         // GUI 子系统的 pie-app 没有控制台，起 console 子系统的 pie server 时 Windows 会
         // 新开一个控制台窗口；server 只走管道，不需要控制台。
         #[cfg(windows)]
@@ -191,16 +191,16 @@ mod tests {
     #[test]
     fn desktop_forwards_tools_before_server_on_every_connect() {
         for (args, expected) in [
-            (vec![], vec!["server"]),
+            (vec![], vec!["server", "--app"]),
             (
                 vec!["--tools", "core,exec,task"],
-                vec!["--tools", "core,exec,task", "server"],
+                vec!["--tools", "core,exec,task", "server", "--app"],
             ),
             (
                 vec!["--tools=read,edit"],
-                vec!["--tools", "read,edit", "server"],
+                vec!["--tools", "read,edit", "server", "--app"],
             ),
-            (vec!["--tools", ""], vec!["--tools", "", "server"]),
+            (vec!["--tools", ""], vec!["--tools", "", "server", "--app"]),
         ] {
             let cli = Args::try_parse_from(std::iter::once("pie-app").chain(args)).unwrap();
             let cmd = cli.server_command("pie".into());

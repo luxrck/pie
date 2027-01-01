@@ -74,6 +74,15 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
             }),
         )
         .route(
+            "/devices.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../web/devices.js"),
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| async {
                 (
@@ -93,7 +102,7 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
         )
         .route("/ws", get(upgrade))
         .with_state(Web {
-            opts,
+            opts: opts.clone(),
             authority,
             token,
             halt: halt.clone(),
@@ -107,6 +116,7 @@ pub(super) async fn serve(opts: Arc<Options>, addr: SocketAddr) -> Result<(), St
         .await
         .map_err(|e| e.to_string())?;
     let _ = done.recv().await;
+    opts.shutdown().await;
     Ok(())
 }
 
