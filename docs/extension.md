@@ -21,10 +21,14 @@ registry.merge(memory)?;
 ## stdio MCP 服务
 
 ```sh
+pie mcp --list       # 查看各扩展声明的工具数和默认启用数
+pie mcp --list cu    # 查看 pie mcp cu 会提供哪些工具
 pie mcp              # 按 [mcp].spec 导出
 pie mcp cu           # 选择 CU
 pie mcp cu,memory    # 还需编译并安装 memory 示例扩展
 ```
+
+`--list` 只查看注册表，不启动服务。指定扩展时会列出每个工具的启用状态，已启用的工具显示客户端实际使用的名称。扩展名可以是 `list`，例如 `pie mcp list` 会尝试启动这个扩展。
 
 MCP 客户端通过标准输入输出启动并连接 Pie。日志写入标准错误。每个进程使用独立的临时会话，同一连接内的工具串行执行并共享扩展状态。无需启动 `pie server` 或填写模型 API Key。
 

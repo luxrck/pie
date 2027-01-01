@@ -74,7 +74,7 @@ spec = ["core", "exec", "task"]
 
 [持久 Python 工具](docs/repl-tool.md) 支持通过 `--tools core,exec,cu` 启用两个独立的 IPython 解释器。`cu` 工具通过 [pie.cu](docs/cu.md) 调用原生桌面后端，可操作本机桌面并将窗口截图发给模型。
 
-外部 MCP 客户端可用 `pie mcp cu` 启动 [CU 的六个结构化工具](docs/cu.md#接入-mcp-客户端)。`pie mcp` 按 [配置](docs/extension.md#stdio-mcp-服务)导出，`pie mcp cu,memory` 可同时选择多个扩展。
+用 `pie mcp --list` 查看支持 MCP 的扩展，`pie mcp --list cu` 查看 CU 工具。外部 MCP 客户端可用 `pie mcp cu` 启动 [CU 服务](docs/cu.md#接入-mcp-客户端)，或用 `pie mcp` 按[配置](docs/extension.md#stdio-mcp-服务)导出。
 
 [Pie CU](docs/cu.md) 提供 macOS 和 Windows 的窗口枚举、控件树和 10 种操作。`pie cu act` 支持单个动作或动作数组。用 `pie cu status` 查看权限，`pie cu windows` 列出窗口。两端均支持 `act --background` 定向操作，Windows 对焦点和组合键有限制。Windows 和 macOS 14+ 可用 `screenshot` 单次截图或 `attach` 持续观察一个窗口。
 

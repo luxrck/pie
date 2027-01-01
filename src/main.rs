@@ -183,8 +183,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
-    /// 启动 stdio MCP 服务，可指定一个或多个扩展（如 cu 或 cu,foo）
+    /// 启动 stdio MCP 服务，默认按 [mcp].spec 导出
     Mcp {
+        /// 列出扩展及启用数量，指定扩展时列出工具和启用状态
+        #[arg(long)]
+        list: bool,
+        /// 扩展名，如 cu。多个名称用逗号分隔
         #[arg(value_name = "EXTENSIONS", value_delimiter = ',', num_args = 1)]
         extensions: Vec<String>,
     },
@@ -536,7 +540,12 @@ fn build_registry(
     let registry = Registry::builtins(config.tool_defaults());
     // 扩展目录是**分层的**：作用域根（`<ws>/.pie`）优先，全局根（`~/.pie`）兜底，同名覆盖
     let registry = pie::extensions::install_tools(registry, &storage.extension_dirs());
-    if let Some(Cmd::Mcp { extensions }) = &cli.command {
+    if let Some(Cmd::Mcp { extensions, list }) = &cli.command {
+        for name in extensions {
+            if !pie::tools::valid_tool_name(name) {
+                return Err(format!("无效的 MCP 扩展名 {name:?}"));
+            }
+        }
         // Only load structured CU operations. Model tool selections never authorize MCP.
         let patterns: Vec<_> = extensions.iter().map(|s| format!("{s}/*")).collect();
         let load = if patterns.is_empty() {
@@ -546,7 +555,7 @@ fn build_registry(
         };
         let mut registry = pie_cu::tool::for_spec(registry, None, load)?;
         registry.filter("tool", &[])?;
-        if !patterns.is_empty() || config.mcp.spec.is_none() {
+        if !patterns.is_empty() || (!list && config.mcp.spec.is_none()) {
             registry.filter("mcp", &patterns)?;
         }
         return Ok(registry);
@@ -569,6 +578,55 @@ fn build_registry(
         }
     }
     tools_from_spec(spec.as_deref(), registry)
+}
+
+fn list_mcp(
+    mut registry: Registry,
+    extensions: &[String],
+    config: &config::Config,
+) -> Result<(), String> {
+    let mut enabled = registry.clone();
+    if let Some(spec) = &config.mcp.spec {
+        enabled.filter("mcp", spec)?;
+    } else if extensions.is_empty() {
+        enabled.filter("mcp", &[])?;
+    }
+    // CU is loaded on demand. Discover it for the inventory without enabling it.
+    if extensions.is_empty() {
+        registry = pie_cu::tool::for_spec(registry, None, Some(&["cu/*".into()]))?;
+    }
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for op in registry.operations() {
+        if let Some(name) = op.alias("mcp") {
+            let alias = enabled.operation(op.name()).and_then(|r| r.alias("mcp"));
+            groups
+                .entry(op.owner.as_str())
+                .or_default()
+                .push((name, alias));
+        }
+    }
+    if extensions.is_empty() {
+        println!("{:<24} {:>6} {:>8}", "EXTENSION", "TOOLS", "ENABLED");
+        for (owner, tools) in &groups {
+            let count = tools.iter().filter(|(_, alias)| alias.is_some()).count();
+            println!("{owner:<24} {:>6} {count:>8}", tools.len());
+        }
+        println!("共 {} 个扩展", groups.len());
+    } else {
+        for name in extensions {
+            if !groups.contains_key(name.as_str()) {
+                return Err(format!("扩展 {name} 没有声明 MCP 工具"));
+            }
+        }
+        println!("{:<20} {:<32} ENABLED", "EXTENSION", "TOOL");
+        for (owner, tools) in groups {
+            for (name, alias) in tools {
+                let status = if alias.is_some() { "yes" } else { "no" };
+                println!("{owner:<20} {:<32} {status}", alias.unwrap_or(name));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> i32 {
@@ -608,6 +666,22 @@ async fn run(cli: Cli) -> i32 {
             }
         };
 
+    if let Some(Cmd::Mcp {
+        list: true,
+        extensions,
+    }) = &cli.command
+    {
+        return match build_registry(&config, &storage, &cli)
+            .and_then(|registry| list_mcp(registry, extensions, &config))
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("MCP 配置错误：{e}");
+                2
+            }
+        };
+    }
+
     // 首次运行写入全局记忆的种子文件（已存在则跳过）：它会被拼进 system prompt，
     // 没文件就白白少一层记忆。落点跟数据根走（与 `pie setup` 同一处：`storage`）。
     let _ = storage.ensure_memory();
@@ -632,13 +706,8 @@ async fn run(cli: Cli) -> i32 {
             // 正常走不到（`run()` 开头已提前返回）——但这条臂留着：万一提前返回被挪掉，
             // `setup` 依旧是对的（它对已有文件一律不动，与启动时那发种子同级）。
             Cmd::Setup { global } => setup_main(&storage, cli.config.as_deref(), *global),
-            Cmd::Mcp { extensions } => {
+            Cmd::Mcp { extensions, .. } => {
                 let open = || -> Result<Pie, String> {
-                    for name in extensions {
-                        if !pie::tools::valid_tool_name(name) {
-                            return Err(format!("无效的 MCP 扩展名 {name:?}"));
-                        }
-                    }
                     let registry = build_registry(&config, &storage, &cli)?;
                     let client = LlmClient::new(&config).map_err(|e| e.to_string())?;
                     let pie = pie::Attach::Temp.open(

@@ -79,6 +79,39 @@ impl Drop for Client {
 }
 
 #[test]
+fn mcp_list_reports_declared_and_enabled_tools() {
+    let s = Sandbox::new("mcp-list");
+    let list = |args: &[&str]| {
+        let out = s.run(args);
+        assert_eq!(out.code, 0, "{}", out.detail());
+        out.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert!(list(&["mcp", "--list"]).contains("cu 6 0"));
+    assert!(!s.sessions().exists());
+    assert!(!s.home.join("memory.md").exists());
+    assert_eq!(list(&["mcp", "--list", "cu"]).matches(" yes").count(), 6);
+
+    fs::create_dir_all(&s.home).unwrap();
+    let config = s.home.join("config.toml");
+    fs::write(&config, "[mcp]\nspec = ['cu/windows as windows']\n").unwrap();
+    assert!(list(&["mcp", "--list"]).contains("cu 6 1"));
+    let tools = list(&["mcp", "cu", "--list"]);
+    assert!(tools.contains("cu windows yes"));
+    assert!(tools.contains("cu cu__act no"));
+    assert!(!tools.contains("cu__run"));
+    fs::write(&config, "[mcp]\nspec = []\n").unwrap();
+    assert_eq!(list(&["mcp", "--list", "cu"]).matches(" no").count(), 6);
+
+    // A bare "list" is an extension name, never a subcommand.
+    for args in [&["mcp", "list"][..], &["mcp", "--list", "cu,list"]] {
+        let out = s.run(args);
+        assert_eq!(out.code, 2, "{}", out.detail());
+        assert!(out.stderr.contains("扩展 list"), "{}", out.detail());
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
 fn mcp_exports_only_selected_aliases() {
     let s = Sandbox::new("mcp-exports");
     fs::create_dir_all(&s.home).unwrap();
@@ -205,6 +238,15 @@ fn mcp_combines_extensions() {
     let dir = s.home.join("extensions");
     fs::create_dir_all(&dir).unwrap();
     fs::copy(guest, dir.join("memory.wasm")).unwrap();
+    let inventory = s.run(&["mcp", "--list"]);
+    assert!(
+        inventory.stdout.contains("共 2 个扩展"),
+        "{}",
+        inventory.detail()
+    );
+    let details = s.run(&["mcp", "--list", "cu,memory"]);
+    assert!(details.stdout.contains("memory__stats"));
+    assert_eq!(details.stdout.matches("yes").count(), 7);
     let mut c = Client::start(&s, &["mcp", "cu,memory"]);
     let tools = c.list();
     assert_eq!(tools.len(), 7);
