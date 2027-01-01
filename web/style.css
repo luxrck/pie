@@ -1807,7 +1807,13 @@ main header:has(#host:not([hidden])) {
 .devices .device-code {
   display: grid;
   justify-items: center;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+}
+.device-code small {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 .devices .device-code canvas {
   width: 168px;

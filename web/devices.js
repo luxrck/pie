@@ -14,6 +14,7 @@ const devices = (() => {
     switching = false,
     cleanup,
     invite,
+    pairing,
     chooser;
   const find = (id) => (id ? peers.find((d) => d.id === id) : local);
   const symbol = (d) => (d.ssh ? 'terminal' : d.phone ? 'phone' : 'laptop');
@@ -37,6 +38,14 @@ const devices = (() => {
     }
   }
   function route(msg) {
+    if (msg.method === 'device/pairing') return verify(msg.params);
+    if (msg.method === 'device/expired') {
+      if (pairing?.request === msg.params.request && p.open) {
+        pairing.box.replaceChildren(node('p', '配对已结束。'), link('重新配对', 'retry', pair));
+        pairing = null;
+      }
+      return;
+    }
     if (msg.method === 'device/changed') return update(msg.params);
     if (msg.method === 'device/message') {
       const { device, message } = msg.params;
@@ -64,8 +73,7 @@ const devices = (() => {
     }
     header();
     if (chooser && p.open) chooser();
-    const paired = peers.find((d) => !d.ssh && d.online && !old.some((o) => o.id === d.id));
-    if (invite && paired) success(paired);
+    if (invite && pairing?.peer && find(pairing.peer)?.online) success(find(pairing.peer));
     if (!selected) return;
     const d = find(selected);
     if (!d) return action(() => switchTo(''))();
@@ -127,7 +135,7 @@ const devices = (() => {
   }
   function reset() {
     cleanup?.();
-    cleanup = chooser = invite = null;
+    cleanup = chooser = invite = pairing = null;
   }
   function link(text, name, fn) {
     const b = button(text, fn);
@@ -213,6 +221,36 @@ const devices = (() => {
     if (!label) box.append((label = node('small', '', 'device-error')));
     label.textContent = e.message || String(e);
   }
+  function verify({ request, outgoing, name, device }) {
+    const cancel = () => rpc('device/cancel', { request }).catch(() => {});
+    if (!p.open || !pairing?.box.isConnected || outgoing !== pairing.outgoing) {
+      if (outgoing) cancel();
+      return;
+    }
+    const box = pairing.box;
+    pairing.request = request;
+    const check = node('strong', request.slice(0, 4) + ' ' + request.slice(4, 8));
+    const area = node('div', null, 'device-code');
+    area.append(check);
+    if (outgoing) {
+      cleanup = cancel;
+      box.replaceChildren(node('p', '请在另一台设备上核对以下字符并允许配对。'), area);
+      return;
+    }
+    const confirm = async (allow) => {
+      if (allow) pairing.peer = device;
+      await rpc('device/confirm', { request, allow });
+      if (!allow && box.isConnected) p.close();
+    };
+    const allow = button('允许配对', () => confirm(true));
+    allow.className = 'primary';
+    box.replaceChildren(
+      node('p', name + ' 请求配对。请核对两端字符，允许后双方可访问会话并执行工具。'),
+      area,
+      allow,
+      button('拒绝', () => confirm(false)),
+    );
+  }
   async function pair() {
     const box = tabs(false);
     const area = node('div', null, 'device-code');
@@ -230,10 +268,11 @@ const devices = (() => {
     );
     box.append(row);
     try {
-      const { address, code, width, cells } = await rpc('device/code');
+      const { address, fallback, code, width, cells } = await rpc('device/code');
       const expire = () => rpc('device/expire', { code }).catch(() => {});
       if (!box.isConnected || !p.open) return expire();
       invite = code;
+      pairing = { box, outgoing: false };
       const canvas = node('canvas');
       canvas.width = canvas.height = (width + 8) * 6;
       const ctx = canvas.getContext('2d');
@@ -246,7 +285,9 @@ const devices = (() => {
       area.append(
         canvas,
         node('strong', code.slice(0, 3) + ' ' + code.slice(3)),
-        node('small', address + ' · 2 分钟有效'),
+        node('small', address),
+        ...(fallback ? [node('small', fallback)] : []),
+        node('small', '2 分钟有效 · 请勿分享二维码'),
       );
       const timer = setTimeout(() => {
         area.replaceChildren(link('配对码已过期，重新生成', 'retry', pair));
@@ -290,7 +331,7 @@ const devices = (() => {
     };
     return b;
   }
-  function enter(address = '', code = '') {
+  function enter(address = '', code = '', key, fallback) {
     const box = sheet('输入配对码');
     box.append(node('p', '只与可信设备配对。配对后双方可以操作会话和执行工具。'));
     const form = node('form');
@@ -301,11 +342,23 @@ const devices = (() => {
     digits.pattern = '[0-9]{6}';
     digits.required = true;
     digits.value = code;
-    const addr = field(form, '设备地址', '留空自动发现，或填写 IP:端口');
+    const addr = field(form, '设备地址', '留空自动发现，或 IP:端口');
+    form.append(node('small', 'IPv6 地址格式为 [IPv6]:端口'));
     addr.value = address;
     submitForm(form, '配对', async () => {
-      const { device } = await rpc('device/pair', { address: addr.value, code: digits.value });
-      if (box.isConnected && p.open) success(find(device));
+      pairing = { box, outgoing: true };
+      try {
+        const { device } = await rpc('device/pair', {
+          address: addr.value,
+          code: digits.value,
+          key,
+          fallback: addr.value === address ? fallback : undefined,
+        });
+        if (box.isConnected && p.open) success(find(device));
+      } catch (e) {
+        if (box.isConnected && !form.isConnected) box.replaceChildren(form);
+        throw e;
+      }
     });
   }
   async function scan() {
@@ -337,8 +390,16 @@ const devices = (() => {
         let pixels = '';
         for (let i = 0; i < rgb.length; i += 4) pixels += String.fromCharCode(rgb[i + 1]);
         const url = await rpc('device/scan', { pixels: btoa(pixels) });
-        const match = /^pie:\/\/pair\/([\d.]+:\d+)\/(\d{6})$/.exec(url);
-        if (match && box.isConnected && p.open) return enter(match[1], match[2]);
+        const match = /^pie:\/\/pair\/([^/]+)\/(\d{6})\/([\w-]{43})$/.exec(url);
+        if (match && box.isConnected && p.open) {
+          const addresses = match[1].split(',');
+          if (
+            addresses.length > 2 ||
+            !addresses.every((a) => /^(?:[\d.]+|\[[\da-f:]+\]):\d{1,5}$/i.test(a))
+          )
+            throw Error('无效的设备地址');
+          return enter(addresses[0], match[2], match[3], addresses[1]);
+        }
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     } catch (e) {

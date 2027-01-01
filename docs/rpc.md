@@ -153,14 +153,16 @@ App 和 Web 悬停在待处理气泡上，点击左侧的 × 撤回，暂停后�
 | 本机方法 | 作用 |
 | --- | --- |
 | `device/list`、`device/changed` | 列出本机名称和各设备的 ID、名称、地址、连接方式、在线状态及连接代次。后者是通知 |
-| `device/code`、`device/expire` | 生成一次性配对码、地址和二维码矩阵，或撤销指定 `code` |
+| `device/code`、`device/expire` | 生成一次性配对码、地址 `address`、可选备用地址 `fallback` 和二维码矩阵，或撤销指定 `code` |
 | `device/scan` | 本地识别 400×400 灰度图，`pixels` 为 Base64 |
-| `device/pair` | 传 `code` 及可选 `address`。省略地址时通过 UDP 39471 发现正在配对的主机 |
+| `device/pair` | 传 `code` 及可选 `address`。扫码时传二维码中的 `key`（主机公钥）和可选 `fallback`。省略地址时通过 IPv4 UDP 39471 发现主机。等待出码端确认后返回 |
+| `device/pairing`、`device/expired` | 本机通知。前者携带 `request` 和 `outgoing`，两端展示同一握手标识的前八个字符，出码端另有设备 ID、名称、地址。后者通知出码端等待的请求已经结束 |
+| `device/confirm`、`device/cancel` | 出码端提交完整的 `request` 和布尔值 `allow`。扫码端可按 `request` 取消 |
 | `device/ssh` | 先传主机信息获取指纹，确认后带上指纹和凭据登录。已保存的主机可传 `device` 和本次凭据 |
 | `device/remove` | 传 `device`，关闭连接并移除本机的信任记录 |
 | `device/send`、`device/message` | 本机发送及接收通知，`params` 中的 `device` 指定对端，`message` 是原始 JSON-RPC 对象 |
 
-首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
+扫码内容为 `pie://pair/<地址[,备用地址]>/<六位码>/<设备公钥>`，IPv6 使用 `[地址]:端口`。两端须升级后再进行首次配对。仅在 TCP 连接失败时切换地址，设备身份不匹配则终止。首次配对使用 SPAKE2 和 Noise XXpsk0，重连使用 Noise XX 并核对已保存的设备公钥。每端在同一条双向连接上独立发起 RPC。全局数据目录的 `devices.json` 包含设备私钥和对端记录，不能分享。SSH 连接只转发标准 JSONL。Unix 的 `pie server --attach` 使用全局数据目录下的 `run/app.sock`。操作步骤见 [设备与远程会话](gui.md#设备与远程会话)。
 
 ## 本机浏览器
 

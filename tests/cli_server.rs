@@ -71,9 +71,15 @@ impl Client {
         msg
     }
     fn request(&mut self, method: &str, params: Value) -> Value {
+        self.send(method, params);
+        self.response()
+    }
+    fn send(&mut self, method: &str, params: Value) {
         self.serial += 1;
         let req = json!({"jsonrpc":"2.0","method":method,"id":self.serial,"params":params});
         writeln!(self.child.stdin.as_mut().unwrap(), "{req}\r").unwrap();
+    }
+    fn response(&mut self) -> Value {
         loop {
             let msg = self.recv();
             if msg["id"] == self.serial {
@@ -1197,6 +1203,80 @@ impl Client {
 }
 
 #[test]
+fn ipv6_pairing_requires_local_consent_and_an_unexpired_invitation() {
+    if TcpListener::bind("[::1]:0").is_err() {
+        return;
+    }
+    let host = Sandbox::new("mac6");
+    let client = Sandbox::new("phone6");
+    let start = |s| Client::with_args(s, "http://127.0.0.1:1", &["server", "--app"]);
+    let mut a = start(&host);
+    let mut b = start(&client);
+    let mut code = a.call("device/code", json!({}));
+    let port = code["address"]
+        .as_str()
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    let addr = format!("[::1]:{port}");
+    let bad = json!({"code":code["code"],"address":addr,"key":"wrong"});
+    assert!(b.request("device/pair", bad)["error"].is_object());
+    b.send("device/pair", json!({"code":code["code"],"address":addr}));
+    let request = a.until("device/pairing")["request"].clone();
+    assert_eq!(b.until("device/pairing")["request"], request);
+    b.call("device/cancel", json!({"request":request}));
+    assert_eq!(a.until("device/expired")["request"], request);
+    code = a.call("device/code", json!({}));
+    for allow in [false, true] {
+        let params = json!({"code":code["code"],"address":addr});
+        b.send("device/pair", params.clone());
+        let verify = a.until("device/pairing");
+        assert_eq!(verify["request"], b.until("device/pairing")["request"]);
+        assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+        assert!(
+            a.request("device/confirm", json!({"request":"stale","allow":true}))["error"]
+                .is_object()
+        );
+        a.call(
+            "device/confirm",
+            json!({"request":verify["request"],"allow":allow}),
+        );
+        let reply = b.response();
+        assert_eq!(reply["result"]["device"].is_string(), allow);
+        assert!(b.request("device/pair", params)["error"].is_object());
+        if !allow {
+            assert_eq!(b.call("device/list", json!({}))["devices"], json!([]));
+            code = a.call("device/code", json!({}));
+            a.call("device/expire", json!({"code":code["code"]}));
+            assert!(
+                b.request("device/pair", json!({"address":addr,"code":code["code"]}))["error"]
+                    .is_object()
+            );
+            code = a.call("device/code", json!({}));
+        }
+    }
+    assert_eq!(
+        b.call("device/list", json!({}))["devices"][0]["address"],
+        addr
+    );
+    // A fresh scan while online should update a previously saved route, too.
+    let code = a.call("device/code", json!({}));
+    let v4 = format!("127.0.0.1:{port}");
+    b.send("device/pair", json!({"address":v4,"code":code["code"]}));
+    let verify = a.until("device/pairing");
+    a.call(
+        "device/confirm",
+        json!({"request":verify["request"],"allow":true}),
+    );
+    assert!(b.response()["result"]["device"].is_string());
+    assert_eq!(
+        b.call("device/list", json!({}))["devices"][0]["address"],
+        v4
+    );
+}
+
+#[test]
 fn paired_apps_share_the_live_turn_in_both_directions() {
     let mac = Sandbox::new("mac");
     let phone = Sandbox::new("phone");
@@ -1221,7 +1301,19 @@ fn paired_apps_share_the_live_turn_in_both_directions() {
     };
     assert!(b.request("device/pair", json!({"address":addr,"code":wrong}))["error"].is_object());
     assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
-    let id = b.call("device/pair", json!({"address":addr,"code":code["code"]}))["device"].clone();
+    // First address cannot accept the connection. Pair and reconnect over IPv4.
+    let unavailable = TcpListener::bind("[::1]:0")
+        .ok()
+        .map(|l| l.local_addr().unwrap().to_string());
+    b.send("device/pair", json!({"address":unavailable.as_ref().unwrap_or(&addr),"fallback":addr,"code":code["code"]}));
+    let verify = a.until("device/pairing");
+    assert_eq!(verify["request"], b.until("device/pairing")["request"]);
+    assert_eq!(a.call("device/list", json!({}))["devices"], json!([]));
+    a.call(
+        "device/confirm",
+        json!({"request":verify["request"],"allow":true}),
+    );
+    let id = b.response()["result"]["device"].clone();
     let peer = a.until("device/changed")["devices"][0]["id"].clone();
     assert_ne!(id, peer);
     assert_eq!(

@@ -4414,6 +4414,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
  "spake2",
  "tokio",
 ]
