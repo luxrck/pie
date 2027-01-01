@@ -74,7 +74,7 @@ def with_python_tool() -> None:
     tools = pie.Registry.builtins(cfg)
 
     # 装饰器：类型注解自动导出 JSON schema（str/int/float/bool/list/dict/Optional）
-    @pie.tool(name="word_count", description="统计一段文本的字符数")
+    @pie.op(tool=True, name="word_count", description="统计一段文本的字符数")
     def word_count(text: str) -> str:
         """text: 要统计的文本"""
         return f"{len(text)} 个字符"

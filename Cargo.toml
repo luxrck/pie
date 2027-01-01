@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/tui", "crates/server", "crates/app", "crates/cu", "crates/dive", "bindings/python"]
+members = ["crates/core", "crates/macros", "crates/tui", "crates/server", "crates/app", "crates/cu", "crates/dive", "bindings/python"]
 default-members = [".", "crates/core", "crates/tui", "crates/server", "crates/dive"]
 exclude = ["examples/wasm-safe-bash"]
 

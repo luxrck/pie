@@ -981,12 +981,11 @@ def test_stub_covers_every_exported_name():
 
     declared = {n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
     # 这些由绑定自带的纯 Python 层提供，不在扩展模块（`_pie_rs`）的存根里：
-    #   - `tool` / `Tool`：`pie/_tool.py`
+    #   - `tool` / `OpDef`：`pie/_op.py`
     python_layer = {
         "cu",
         "op",
-        "tool",
-        "Tool",
+        "OpDef",
     }
     assert set(pie.__all__) - python_layer <= declared, set(pie.__all__) - python_layer - declared
 
@@ -1026,7 +1025,7 @@ def test_stub_event_shapes_match_the_real_events(env):
 
 
 def test_tool_schema_shape_is_stable():
-    """`@pie.tool` 的 schema 形状固定（值对着期望逐字比）。
+    """`@pie.op(tool=True)` 的 schema 形状固定（值对着期望逐字比）。
 
     ⚠ 测试文件本身有 `from __future__ import annotations`，所以注解是字符串；嵌套函数里的注解
     得能从**模块全局/内建**解析出来（`list[str]` / `int | None` 行；函数内 import 的名字不行）。
@@ -1036,7 +1035,7 @@ def test_tool_schema_shape_is_stable():
         """抓一个 URL 的正文"""
         return url
 
-    t = pie.tool()(fetch)
+    t = pie.op(tool=True)(fetch)
     assert t.definition() == {
         "type": "function",
         "function": {
@@ -1058,7 +1057,7 @@ def test_tool_schema_shape_is_stable():
         """按正则找"""
         return pattern
 
-    params = pie.tool()(maybe).parameters
+    params = pie.op(tool=True)(maybe).parameters
     assert params["required"] == ["pattern"], "带默认值的不是必填"
     assert params["properties"]["limit"] == {"type": "integer"}, "`X | None` → X"
 
@@ -1066,15 +1065,15 @@ def test_tool_schema_shape_is_stable():
         return ""
 
     with pytest.raises(ValueError, match="不支持的参数类型注解"):
-        pie.tool()(bad)
+        pie.op(tool=True)(bad)
     with pytest.raises((TypeError, ValueError)):
-        pie.tool()(None)  # ty: ignore[invalid-argument-type]  # 不是函数
+        pie.op(tool=True)(None)  # ty: ignore[invalid-argument-type]  # 不是函数
 
     # `parameters=` 按名字覆盖自动生成的结果（例：补 enum）
     def pick(mode: str) -> str:
         return mode
 
-    params = pie.tool(
+    params = pie.op(tool=True,
         name="pick", description="选一个", parameters={"mode": {"type": "string", "enum": ["a", "b"]}}
     )(pick).parameters
     assert params["properties"]["mode"] == {"type": "string", "enum": ["a", "b"]}
@@ -1083,23 +1082,24 @@ def test_tool_schema_shape_is_stable():
     def hidden(x: str, _secret: int = 0) -> str:
         return x
 
-    assert list(pie.tool()(hidden).parameters["properties"]) == ["x"]
+    assert list(pie.op(tool=True)(hidden).parameters["properties"]) == ["x"]
 
     # `@tool` **裸用**（不带括号）= 直接当装饰器用：以前会把函数当 `name` → 返回 `decorate`
-    # 而不是 `Tool` → 调用方（pyplugin 宿主 / 绑定）只挑 `Tool` 实例，工具**静默消失**
+    # 而不是 `OpDef` → 调用方（pyplugin 宿主 / 绑定）只挑 `OpDef` 实例，工具**静默消失**
     def bare(q: str) -> str:
         """裸用的工具"""
         return q
 
-    t = pie.tool(bare)  # 等价于 `@pie.tool`
-    assert isinstance(t, pie.Tool)
+    t = pie.op(bare, tool=True)  # 等价于 `@pie.op(tool=True)`
+    assert isinstance(t, pie.OpDef)
+    assert t.handler is bare and not hasattr(pie, "tool")
     assert (t.name, t.description) == ("bare", "裸用的工具")
     assert t.parameters["required"] == ["q"]
 
     async def a(x: str) -> str:
         return x
 
-    assert pie.tool(a).handler is a
+    assert pie.op(a, tool=True).handler is a
 
 
 def test_register_python_tool_end_to_end(env):
@@ -1107,7 +1107,7 @@ def test_register_python_tool_end_to_end(env):
     cfg, llm, tools, server = env
     seen: list[tuple] = []
 
-    @pie.tool(name="fetch", description="抓一个 URL 的正文")
+    @pie.op(tool=True, name="fetch", description="抓一个 URL 的正文")
     def fetch(url: str, retries: int = 0) -> str:
         seen.append((url, retries))
         return f"正文来自 {url}"
@@ -1175,11 +1175,11 @@ def test_async_python_tools(env, async_turn, kind):
     if kind == "object":
         tools.register(tool=True, name="search", handler=Search())
     elif kind == "decorated_object":
-        tool = pie.tool(name="search")(Search())
+        tool = pie.op(tool=True, name="search")(Search())
         assert tool.parameters["properties"]["query"] == {"type": "string"}
         tools.register(tool)
     else:
-        tools.register(pie.tool(name="search")(fetch))
+        tools.register(pie.op(tool=True, name="search")(fetch))
     server.tool_name = "search"
     server.tool_arguments = '{"query":"abc"}'
     session = pie.Session.ephemeral(cfg, llm, tools)
@@ -1264,7 +1264,7 @@ def test_register_checks_both_handler_forms():
         with pytest.raises(ValueError, match=reason):
             tools.register(tool=True, name="test", handler=cast("Any", handler))
         with pytest.raises(ValueError, match=reason):
-            tools.register(pie.tool(name="test")(cast("Any", handler)))
+            tools.register(pie.op(tool=True, name="test")(cast("Any", handler)))
 
     with pytest.raises(TypeError, match="可调用"):
         tools.register(tool=True, name="test", handler=cast("Any", 42))
@@ -1274,7 +1274,7 @@ def test_register_checks_both_handler_forms():
         return prefix + text
 
     tools.register(tool=True, name="test", handler=valid)
-    assert pie.tool(valid).description == "valid"
+    assert pie.op(valid, tool=True).description == "valid"
 
 
 # ---------------------------------------------------------------- M5：asyncio 入口
@@ -1433,7 +1433,7 @@ def test_registered_tool_can_return_a_dict(env):
     cfg, llm, _, server = env
     reg = pie.Registry.builtins(cfg)
 
-    @pie.tool(description="结构化返回")
+    @pie.op(tool=True, description="结构化返回")
     def structured() -> dict:
         return {
             "body": "正文",
@@ -1464,7 +1464,7 @@ def test_register_rejects_tools_that_want_a_session_proxy(env):
     cfg, _, _, _ = env
     reg = pie.Registry.builtins(cfg)
 
-    @pie.tool(description="要会话代理")
+    @pie.op(tool=True, description="要会话代理")
     def needs_s(S: pie.SessionProxy, text: str) -> str:
         return text
 
@@ -1476,7 +1476,7 @@ def test_register_rejects_tools_that_want_a_session_proxy(env):
 def test_session_proxy_stays_out_of_the_schema():
     """`S: SessionProxy` 只占位、不进 schema（宿主按位置递，模型填不到）。"""
 
-    @pie.tool(description="带会话代理")
+    @pie.op(tool=True, description="带会话代理")
     def counts(S: pie.SessionProxy, text: str, n: int = 1) -> str:
         return text * n
 
@@ -1488,7 +1488,7 @@ def test_session_proxy_must_be_the_first_parameter():
     """宿主按位置递代理 → `S` 必须在第一位；写错在 `@tool` 那一步（import 期）就报。"""
     with pytest.raises(TypeError) as err:
 
-        @pie.tool(description="位置错了")
+        @pie.op(tool=True, description="位置错了")
         def wrong(text: str, S: pie.SessionProxy) -> str:
             return text
 
@@ -1496,7 +1496,7 @@ def test_session_proxy_must_be_the_first_parameter():
 
     with pytest.raises(TypeError):
 
-        @pie.tool(description="关键字参数拿不到")
+        @pie.op(tool=True, description="关键字参数拿不到")
         def kwonly(text: str, *, S: pie.SessionProxy) -> str:
             return text
 
@@ -1858,7 +1858,7 @@ def test_system_notes(env, tmp_path):
     cfg, _, _, _ = env
     reg = pie.Registry()
 
-    @pie.tool(system_note="a < b & c")
+    @pie.op(tool=True, system_note="a < b & c")
     async def lookup() -> str:
         return "ok"
 
@@ -2213,7 +2213,7 @@ def test_python_tool_can_share_context_with_event_handlers(env):
     server.tool_name = "probe"
     seen = []
 
-    @pie.tool
+    @pie.op(tool=True)
     def probe(ctx: pie.Ctx, command: str) -> str:
         """Check the current model."""
         ctx.state["invoked"] = True
@@ -2252,7 +2252,7 @@ def test_named_registry_exports_events_and_nested_calls(env):
         ctx.emit("memory/updated", {"limit": limit})
         return [query, limit]
 
-    @memory.tool
+    @memory.op(tool=True)
     async def lookup(ctx: pie.Ctx, command: str):
         result = await ctx.submit("memory/search", query=command)
         queued = ctx.submit("model/set", model="next")

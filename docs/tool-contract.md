@@ -227,7 +227,7 @@ spawn，所以 clap 侧天然安全。
 ```python
 reg = pie.Registry()
 
-@pie.tool(system_note="搜索结果按相关性降序排列。")
+@pie.op(tool=True, system_note="搜索结果按相关性降序排列。")
 async def search(query: str) -> str:
     ...
 

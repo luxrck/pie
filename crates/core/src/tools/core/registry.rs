@@ -12,7 +12,7 @@ use super::contract::{
 use super::contract::{Handler, OpError};
 use super::edit::Edit;
 use super::read::Read;
-use super::writ::Writ;
+use super::writ::writ;
 use crate::event::Topic;
 use crate::tools::spec::toml_to_json;
 
@@ -86,7 +86,11 @@ impl Registry {
             .iter()
             .find(|r| r.alias(kind).as_deref() == Some(alias))
     }
-    pub fn register<T: Operation>(&mut self, name: &str, exports: Exports) -> Result<(), String> {
+    pub fn register(&mut self, op: fn(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        op(self)
+    }
+
+    pub fn typed<T: Operation>(&mut self, name: &str, exports: Exports) -> Result<(), String> {
         let (description, parameters) = schema_of::<T>();
         let name = self.define(
             name,
@@ -256,7 +260,7 @@ impl Registry {
     }
 
     pub fn tool<T: Operation>(mut self, name: &str) -> Self {
-        self.register::<T>(name, [("tool".into(), Export::Default)].into())
+        self.typed::<T>(name, [("tool".into(), Export::Default)].into())
             .expect("工具已存在或无效");
         self
     }
@@ -346,11 +350,9 @@ impl Registry {
     /// `exec`（持久 Python 解释器）**不在这儿**（默认集尽量小：它是长活解释器，不用的人不该在 schema 里
     /// 付这份预算）。要它得**显式点名**：`--tools read,edit,writ,bash,exec` / `p.tools("exec")`。
     pub fn builtins(defaults: HashMap<String, toml::Table>) -> Self {
-        Self::empty(defaults)
-            .tool::<Read>("read")
-            .tool::<Edit>("edit")
-            .tool::<Writ>("writ")
-            .tool::<Bash>("bash")
+        ["read", "edit", "writ", "bash"]
+            .into_iter()
+            .fold(Self::empty(defaults), with_builtin)
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -594,7 +596,11 @@ pub(crate) fn with_builtin(reg: Registry, name: &str) -> Registry {
     match name {
         "read" => reg.tool::<Read>("read"),
         "edit" => reg.tool::<Edit>("edit"),
-        "writ" => reg.tool::<Writ>("writ"),
+        "writ" => {
+            let mut reg = reg;
+            reg.register(writ).expect("builtin writ");
+            reg
+        }
         "exec" => crate::tools::exec::register(reg, "exec"),
         _ => reg.tool::<Bash>("bash"),
     }

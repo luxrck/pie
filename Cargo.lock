@@ -4364,6 +4364,7 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "pie-macros",
  "reqwest",
  "rustls",
  "schemars 1.2.3",
@@ -4422,6 +4423,15 @@ dependencies = [
  "pie-cu",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "pie-macros"
+version = "2.0.0"
+dependencies = [
+ "proc-macro-crate",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

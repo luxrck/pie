@@ -1,16 +1,4 @@
-"""`@pie.tool`：把普通函数变成工具（类型注解 → JSON schema）。
-
-规则与 schema 形状：
-`str` / `int` / `float` / `bool` / `list[...]` / `dict` / `Optional[...]` 认，其余注解直接报错；
-下划线开头的参数（注入项）不进 schema；描述取 `description` → docstring 首行 → 函数名。
-三种写法都行：`@tool`（裸用）/ `@tool()` / `@tool(name="…", description="…")`。
-
-注入项都**不**进 schema：下划线开头的普通参数（`_hdc` / `_instance` …，由宿主或
-`[tools.<名字>]` 配置塞进来），以及标注成 [`SessionProxy`] 的**第一个位置参数** `S`（会话代理）。
-标注本身就是判据 —— 没有另外的开关字段（曾有 `Tool.wants_s`，2026-11-30 删）。
-
-绑定支持同步函数、异步函数和可调用对象。协程执行完后按普通工具结果处理。
-"""
+"""Declare a callable operation and its explicit tool, command and MCP exports."""
 
 from __future__ import annotations
 
@@ -23,7 +11,7 @@ import types
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["SessionProxy", "Tool", "tool", "op"]
+__all__ = ["SessionProxy", "OpDef", "op"]
 
 
 _Result = Any
@@ -107,9 +95,9 @@ class SessionProxy:
     用法（插件里）：
 
     ```python
-    from pie import SessionProxy, tool
+    from pie import SessionProxy, op
 
-    @tool(description="…")
+    @op(tool=True, description="…")
     def remember(S: SessionProxy, text: str) -> str:
         S.state.setdefault("items", []).append(text)   # 本会话 + 本工具的一份 dict
         return "ok"
@@ -133,8 +121,8 @@ def _handler_hints(fn: Callable[..., Any]) -> dict[str, Any]:
 def _wants_proxy(fn) -> bool:
     """第一个位置参数标注成 `SessionProxy` 吗（宿主 / 绑定据此决定要不要递 `S`）。
 
-    判据只有注解这一条：`@tool` 靠它把参数挡在 schema 外，宿主靠它决定调用约定 ——
-    `Tool` 上没有开关字段（曾有 `wants_s`，2026-11-30 删）。
+    判据只有注解这一条：`@op` 靠它把参数挡在 schema 外，宿主靠它决定调用约定 ——
+    `OpDef` 上没有开关字段（曾有 `wants_s`，2026-11-30 删）。
 
     不缓存：单次算下来约 13µs，而一次工具调用本身就是毫秒级（多一层缓存不如少一层状态）。
     """
@@ -191,7 +179,7 @@ def _validate_handler(name: str, handler: Any) -> bool:
     return inject
 
 
-class _ToolCall:
+class _OpCall:
     """一次异步调用。Rust 放弃等待时，从工作线程取消对应的 asyncio 任务。"""
 
     def __init__(self, value: Awaitable[_Result]) -> None:
@@ -218,8 +206,8 @@ class _ToolCall:
 
 
 @dataclass
-class Tool:
-    """一个可注册的工具（`@pie.tool` 的产物；`Registry.register(tool)` 消费它）。"""
+class OpDef:
+    """一个可注册的工具（`@pie.op(tool=True)` 的产物；`Registry.register(tool)` 消费它）。"""
 
     name: str
     description: str
@@ -229,7 +217,10 @@ class Tool:
     handler: _Handler
     system_note: _SystemNote | None = None
 
-    exports: dict[str, bool | str] = field(default_factory=lambda: {"tool": True})
+    exports: dict[str, bool | str] = field(default_factory=dict)
+
+    def __call__(self, *args, **kwargs):
+        return self.handler(*args, **kwargs)
 
     def definition(self) -> dict[str, Any]:
         """OpenAI 线上形状的工具定义（与 `Registry.specs()` 里那条同形）。"""
@@ -271,16 +262,16 @@ def _type_to_schema(annotation: Any) -> dict[str, Any]:
 def op(name: str | _Handler | None = None, description: str | None = None,
        parameters: dict[str, dict[str, Any]] | None = None, *,
        system_note: _SystemNote | None = None, tool: bool | str = False,
-       command: bool | str = False, mcp: bool | str = False, **exports: bool | str):
+       command: bool | str = False, mcp: bool | str = False):
     """Declare an operation. Only explicitly requested exports are enabled."""
-    exports.update(tool=tool, command=command, mcp=mcp)
+    exports = dict(tool=tool, command=command, mcp=mcp)
     for key, value in exports.items():
         if not (isinstance(value, bool) or isinstance(value, str) and value.strip()):
             raise ValueError(f"Invalid export {key}: {value!r}")
     direct = name if name is not None and not isinstance(name, str) else None
     tool_name = name if isinstance(name, str) else None
 
-    def decorate(fn: _Handler) -> Tool:
+    def decorate(fn: _Handler) -> OpDef:
         # `__name__` 不是所有 callable 都有（`functools.partial` / 自定义对象）——
         # 以前直接 `fn.__name__` 会在那种写法上 AttributeError（静默丢掉那个工具），
         # 而且它也是类型上的错（`Callable` 不保证这个属性）。
@@ -326,7 +317,7 @@ def op(name: str | _Handler | None = None, description: str | None = None,
             if param.default is inspect.Parameter.empty:
                 required.append(pname)
         desc = description or ((fn.__doc__ or "").strip() or fname).splitlines()[0]
-        return Tool(
+        return OpDef(
             name=tool_name or fname,
             description=desc,
             parameters={"type": "object", "properties": props, "required": required},
@@ -336,21 +327,13 @@ def op(name: str | _Handler | None = None, description: str | None = None,
 
     return decorate(direct) if direct is not None else decorate
 
-def tool(name: str | _Handler | None = None, description: str | None = None,
-         parameters: dict[str, dict[str, Any]] | None = None, *,
-         system_note: _SystemNote | None = None, tool: bool | str = True,
-         command: bool | str = False, mcp: bool | str = False, **exports: bool | str):
-    return op(name, description, parameters, system_note=system_note, tool=tool,
-              command=command, mcp=mcp, **exports)
-
-
-def _bound(registry, kind, *args, **options):
+def _bound(registry, *args, **options):
     def install(fn):
         registry.register(fn)
-        return fn.handler
+        return fn
 
-    declaration = (tool if kind == "tool" else op)(*args, **options)
-    if isinstance(declaration, Tool):
+    declaration = op(*args, **options)
+    if isinstance(declaration, OpDef):
         return install(declaration)
     return lambda fn: install(declaration(fn))
 

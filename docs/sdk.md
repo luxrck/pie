@@ -64,7 +64,7 @@ assert_eq!(pie.ctx().storage, pie.storage);
 
 **直接调用工具**
 
-Rust SDK 用 `pie.tool("read")` 取得句柄，再调用 `handle.call(args).await`。工具或扩展需要嵌套调用时用 `ctx.call("read", args).await`。这两条路径都发布只读的工具事件，嵌套事件用 `parent_call_id` 关联上层调用。
+Rust SDK 用 `pie.tool("read")` 取得句柄，再调用 `handle.call(args).await`。工具或扩展需要嵌套调用时用 `ctx.submit("read", args)?.await`。这两条路径都发布只读的工具事件，嵌套事件用 `parent_call_id` 关联上层调用。
 
 底层的 `Registry::dispatch` 统一补齐参数并调用工具。手动创建句柄时在 `Arc<Registry>` 上调用 `handle`。读取工作目录用 `pie.config.effective_cwd()`，获取收件箱用 `pie.inbox.clone()`。
 
@@ -280,7 +280,7 @@ let after = output.context;
   - **绑定不提供“核心库没有的小工具”**（2026-11-22 再删一批）：`pie.read_jsonl` / `read_ids` /
     `write_jsonl` / `simhash` 都没了 —— 它们就是“整份读 + 逐行 serde_json + 转 Python”，读一个 jsonl 用
     `json.loads` 三行就行；去重用 `difflib` / 自己写，落盘用 `open(..., "a")` + 每行 `flush()`。
-    判据：**绑定可以少绑定，不能自己长新函数**（除了 `@tool` 这种 Python 侧才存在的东西）。
+    判据：**绑定可以少绑定，不能自己长新函数**（除了 `@op(tool=True)` 这种 Python 侧才存在的东西）。
   - 传 Python 回调进 Rust 的唯一写法：`TaskLocals::with_running_loop(py)` + `tokio::scope(locals, into_future(coro))`
   （`Chat.then` 那条路还在用）；**不能只 `into_future`**，否则 tokio 线程上 `get_running_loop()` 直接失败。
 - Rust 扩展状态用 `ctx.state.get(key)` 和 `ctx.state.insert(key, value)` 读写。

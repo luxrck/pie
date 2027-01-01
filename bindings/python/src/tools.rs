@@ -1,7 +1,7 @@
 //! `Registry`：发给模型的工具集 —— 内置工具 + **从 Python 注册的工具**（M3）。
 //!
 //! 注册进来的工具走核心的 `Registry::dynamic`：名字/描述/schema 由 Python 侧给
-//!（`@pie.tool` 从函数签名 + 类型注解生成），调用体就是下面这段「往 Python 里再叫一次」。
+//!（`@pie.op(tool=True)` 从函数签名 + 类型注解生成），调用体就是下面这段「往 Python 里再叫一次」。
 //! 两条路（内置 / Python）在核心那边是同一条分发链，模型看不出区别。
 
 use std::sync::Arc;
@@ -33,9 +33,9 @@ fn check_tool_name(name: &str) -> PyResult<()> {
 }
 
 /// 外层 future 被取消时，pyo3 的接收端会被丢弃，Python 任务仍需显式取消。
-struct PendingTool(Py<PyAny>);
+struct PendingOp(Py<PyAny>);
 
-impl Drop for PendingTool {
+impl Drop for PendingOp {
     fn drop(&mut self) {
         Python::attach(|py| {
             let _ = self.0.call_method0(py, "cancel");
@@ -236,15 +236,11 @@ impl PyRegistry {
             .collect()
     }
     #[getter]
-    fn tool(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        decorator(py, slf, "_bound", "tool")
-    }
-    #[getter]
     fn op(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        decorator(py, slf, "_bound", "op")
+        decorator(py, slf, "_bound", None)
     }
     fn on(slf: Py<Self>, py: Python<'_>, topic: &str) -> PyResult<Py<PyAny>> {
-        decorator(py, slf, "_listen", topic)
+        decorator(py, slf, "_listen", Some(topic))
     }
     fn _listen(&mut self, topic: &str, handler: Py<PyAny>) -> PyResult<()> {
         self.inner
@@ -317,7 +313,7 @@ impl PyRegistry {
         system_note: Option<Py<PyAny>>,
         exports: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let module = py.import("pie._tool")?;
+        let module = py.import("pie._op")?;
         let mut options = tools::Exports::new();
         let mut merge = |values: &Bound<'_, PyDict>| -> PyResult<()> {
             for (k, v) in values.iter() {
@@ -368,7 +364,7 @@ impl PyRegistry {
             return Err(PyValueError::new_err(format!("工具已存在: {name}")));
         }
         let inject_ctx = py
-            .import("pie._tool")?
+            .import("pie._op")?
             .getattr("_validate_handler")?
             .call1((&name, handler.bind(py)))?
             .extract::<bool>()?;
@@ -415,7 +411,7 @@ impl PyRegistry {
                     let run = await_python(raw);
                     let value = if let Some(cancel) = &ctx.cancel {
                         tokio::select! {
-                            // 先提交协程，即使取消已就绪也由 PendingTool 通知任务清理。
+                            // 先提交协程，即使取消已就绪也由 PendingOp 通知任务清理。
                             biased;
                             result = run => result?,
                             _ = cancel.cancelled() => {
@@ -471,7 +467,7 @@ fn python_note(py: Python<'_>, note: Py<PyAny>) -> PyResult<tools::SystemNote> {
     if let Ok(text) = note.extract::<String>(py) {
         return Ok(Arc::new(move |_| Some(text.clone())));
     }
-    let module = py.import("pie._tool")?;
+    let module = py.import("pie._op")?;
     module.call_method1("_validate_system_note", (note.bind(py),))?;
     let render = module.getattr("_render_system_note")?.unbind();
     Ok(Arc::new(move |ctx| {
@@ -494,24 +490,22 @@ fn decorator(
     py: Python<'_>,
     registry: Py<PyRegistry>,
     name: &str,
-    arg: &str,
+    arg: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let f = py.import("pie._tool")?.getattr(name)?;
-    Ok(py
-        .import("functools")?
-        .getattr("partial")?
-        .call1((f, registry, arg))?
-        .unbind())
+    let f = py.import("pie._op")?.getattr(name)?;
+    let partial = py.import("functools")?.getattr("partial")?;
+    Ok(match arg {
+        None => partial.call1((f, registry))?,
+        Some(topic) => partial.call1((f, registry, topic))?,
+    }
+    .unbind())
 }
 pub(crate) async fn await_python(raw: Py<PyAny>) -> Result<Py<PyAny>, OpError> {
     let error = |e: PyErr| OpError(e.to_string());
     let (pending, coro) = Python::attach(|py| -> PyResult<_> {
-        let call = py
-            .import("pie._tool")?
-            .getattr("_ToolCall")?
-            .call1((raw,))?;
+        let call = py.import("pie._op")?.getattr("_OpCall")?.call1((raw,))?;
         let coro = call.call_method0("run")?.unbind();
-        Ok((PendingTool(call.unbind()), coro))
+        Ok((PendingOp(call.unbind()), coro))
     })
     .map_err(error)?;
     let run = async move {

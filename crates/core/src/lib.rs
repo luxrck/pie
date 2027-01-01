@@ -19,6 +19,12 @@
 //!   - [`notice`]  —— 一行通知/诊断的出口（`tracing`；TUI 期间不碰 stderr）
 //!   - `arch`    —— **内部**：平台专场（目前只有 OHOS：`getsockopt` 兜底）
 //!
+pub use pie_macros::op;
+#[doc(hidden)]
+pub mod __private {
+    pub use {schemars, serde};
+}
+
 pub mod ctx;
 pub mod op;
 pub use ctx::Ctx;

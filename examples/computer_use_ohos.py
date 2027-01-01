@@ -26,7 +26,7 @@
 配置（`<数据根>/config.toml`，全部可选）：
 
     [python]
-    interpreter = "/home/cc/.pie/envs/base/bin/python"   # 任意 python3 都行：`@tool` 由宿主注入，**不用装 pie**
+    interpreter = "/home/cc/.pie/envs/base/bin/python"   # 任意 python3 都行：`@op` 由宿主注入，**不用装 pie**
 
     [tools.computer_use]
     _connect = "auto"        # 先 hdc tconn；"auto" = WSL 默认网关 + _relay_port
@@ -44,7 +44,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from pie import tool  # 可选：宿主会把 `tool` / `Tool` 注进 globals，这行只为编辑器与读者
+from pie import op  # 可选：宿主会把 `op` / `OpDef` 注进 globals，这行只为编辑器与读者
 
 DEFAULT_MAX_ITEMS = 60
 DEFAULT_LAYOUT = "/data/local/tmp/pie-cu-layout.json"
@@ -77,7 +77,7 @@ _LAST: dict[str, dict] = {}
 # ---------------------------------------------------------------- 工具本体
 
 
-@tool(
+@op(tool=True,
     name="computer_use",
     description=(
         "**读取**设备（鸿蒙模拟器 / 真机）当前界面：取一次 `uitest dumpLayout`，压成几十条元素清单。\n"

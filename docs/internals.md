@@ -363,7 +363,7 @@ VIRTUAL_ENV=$PWD/.venv .venv/bin/maturin develop && .venv/bin/python -m pytest t
 ### Python 绑定（bindings/python）
 
 - PyO3 0.29 + maturin，包名 **`pie`**（`import pie`；扩展模块 `pie._pie_rs`），TUI 不进绑定；规划/进度见 `docs/python-bindings.md`。
-- 已落地 M0–M3 + M5：`Config` / `LlmClient` / `Registry`（含 `@pie.tool` 注册 Python 工具）/ `Session` / `Cancel` / `run()` / `arun()` / `list_sessions()` + 事件回调 + 异常层级 + 类型存根（`mypy --strict` 干净）+ `events()`。**M4 部分**：abi3 已开（`pyo3/abi3-py39`，2026-10-27）→ 一条 `cp39-abi3` wheel 覆盖 3.9+（实测 3.12 / 3.14 同一份文件均过 39 例 pytest）；还差 README 示例与 CI / manylinux。
+- 已落地 M0–M3 + M5：`Config` / `LlmClient` / `Registry`（含 `@pie.op(tool=True)` 注册 Python 工具）/ `Session` / `Cancel` / `run()` / `arun()` / `list_sessions()` + 事件回调 + 异常层级 + 类型存根（`mypy --strict` 干净）+ `events()`。**M4 部分**：abi3 已开（`pyo3/abi3-py39`，2026-10-27）→ 一条 `cp39-abi3` wheel 覆盖 3.9+（实测 3.12 / 3.14 同一份文件均过 39 例 pytest）；还差 README 示例与 CI / manylinux。
   `bindings/python/build.rs` 用 PyO3 配置链接参数，支持直接构建 workspace。安装扩展用 `maturin develop`，打包用 `maturin build --release`。
 - **命名：同步 / 异步两套**（2026-10-04 对齐）：`Session.turn` / `pie.run` 阻塞（期间**释放 GIL**，要并发也可以 `asyncio.to_thread`）；`Session.aturn` / `pie.arun` 返回可 await 的对象（真异步：`future_into_py` + 进程级 runtime，不绕线程）。旧名 `Session.aturn_async` **已删**（不留别名）；**旧的同步 `aturn` 改名叫 `turn`**（同名反向，无法兼容 —— docstring 里写明了）。
 - 另外两条约定：**一个 Session 同时只跑一个回合**（事件回调里别碰同一个 Session，要停就另线程 `stop()`）；`messages` / 事件都是 dict，字段名与 JSONL 一致。

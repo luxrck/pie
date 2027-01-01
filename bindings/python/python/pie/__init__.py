@@ -77,7 +77,7 @@ from ._pie_rs import (
     Pie,
 )
 from . import cu
-from ._tool import SessionProxy, Tool, op, tool
+from ._op import SessionProxy, OpDef, op
 
 __all__ = [
     "Cancel",
@@ -95,7 +95,7 @@ __all__ = [
     "Output",
     "Registry",
     "Receipt",
-    "Tool",
+    "OpDef",
     "Completion",
     "Judgement",
     "Ledger",
@@ -107,7 +107,6 @@ __all__ = [
     "run",
     "cu",
     "op",
-    "tool",
     "version",
 ]
 

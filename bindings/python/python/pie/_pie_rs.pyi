@@ -17,7 +17,7 @@ from collections.abc import (
     Sequence,
 )
 
-from ._tool import Tool, _Handler, SessionView, CallInfo
+from ._op import OpDef, _Handler, SessionView, CallInfo
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -349,8 +349,7 @@ class Registry:
     def merge(self, other: Registry) -> None: ...
     def exports(self, kind: str) -> dict[str, str]: ...
     def on(self, topic: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
-    def op(self, name: str | _Handler | None = ..., *, description: str | None = ..., parameters: dict[str, Any] | None = ..., system_note: str | Callable[..., Any] | None = ..., tool: bool | str = ..., command: bool | str = ..., mcp: bool | str = ..., **exports: bool | str) -> Callable[..., Any]: ...
-    def tool(self, name: str | _Handler | None = ..., *, description: str | None = ..., parameters: dict[str, Any] | None = ..., system_note: str | Callable[..., Any] | None = ..., tool: bool | str = ..., command: bool | str = ..., mcp: bool | str = ..., **exports: bool | str) -> Callable[..., Any]: ...
+    def op(self, name: str | _Handler | None = ..., *, description: str | None = ..., parameters: dict[str, Any] | None = ..., system_note: str | Callable[..., Any] | None = ..., tool: bool | str = ..., command: bool | str = ..., mcp: bool | str = ...) -> Callable[..., Any]: ...
 
 
     @staticmethod
@@ -373,7 +372,7 @@ class Registry:
 
     def register(
         self,
-        declaration: Tool | None = ...,
+        declaration: OpDef | None = ...,
         *,
         name: str | None = ...,
         description: str | None = ...,
@@ -384,7 +383,7 @@ class Registry:
         mcp: bool | str = ...,
         system_note: str | Callable[[dict[str, str]], str | None] | None = ...,
     ) -> None:
-        """注册一个 Python 函数当工具（`@pie.tool` 的封装，或直接给零件）。
+        """注册一个 Python 函数当工具（`@pie.op(tool=True)` 的封装，或直接给零件）。
 
         支持同步和异步 handler，返回 str 或 dict。抛异常会被文本化回给模型。
         """

@@ -10,7 +10,7 @@
    所以不会套娃）、自己的压缩与用量；
 3. 跑完 `save()`；下次 `pie -s <子 id>` 能把它打开看（打开即**接管**，从此是普通会话）。
 
-给子会话加自己的工具、以及「只给子会话用的 `Tool` 别定义在模块级」那个坑，见
+给子会话加自己的工具、以及「只给子会话用的 `OpDef` 别定义在模块级」那个坑，见
 `docs/extension.md` §4.6（插件里自建会话）。
 
 ⚠ 成本（都是有意接受的）：
@@ -25,7 +25,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pie
-from pie import SessionProxy, tool
+from pie import SessionProxy, op
 
 DEFAULT_INSTANCE = "default"
 
@@ -53,7 +53,7 @@ def _child_session(S: SessionProxy, instance: str) -> pie.Session:
     return pie.Session.new(config, llm, tools, dir=path, parent=S.session_id)
 
 
-@tool(
+@op(tool=True,
     description="派一个带自己记忆的子代理去干活：它有独立上下文（不占你的），多次调用接着聊"
 )
 def subagent(

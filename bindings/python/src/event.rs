@@ -151,7 +151,7 @@ impl PyCtx {
     fn session(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let v = &self.0.session;
         Ok(py
-            .import("pie._tool")?
+            .import("pie._op")?
             .getattr("SessionView")?
             .call1((
                 &v.id,
@@ -167,7 +167,7 @@ impl PyCtx {
     fn call(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let v = &self.0.call;
         Ok(py
-            .import("pie._tool")?
+            .import("pie._op")?
             .getattr("CallInfo")?
             .call1((&v.id, &v.name, v.origin, v.depth))?
             .unbind())
@@ -179,7 +179,7 @@ impl PyCtx {
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(py
-            .import("pie._tool")?
+            .import("pie._op")?
             .getattr("_State")?
             .call1((PyState(self.0.state.clone()),))?
             .unbind())

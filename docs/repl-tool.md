@@ -165,7 +165,7 @@ pub struct Session { pub tools: ToolRegistry, pub config: Config, ... }
 `ToolRegistry` 是 `Clone` 的（绑定要拿副本建会话）。**关键坑**：Python 绑定里典型写法是
 
 ```python
-tools = pie.ToolRegistry.builtins(cfg)     # 建一次
+tools = pie.Registry.builtins(cfg)     # 建一次
 s1 = pie.Session.new(cfg, llm, tools)
 s2 = pie.Session.new(cfg, llm, tools)      # 同一个 registry 被复用！
 ```

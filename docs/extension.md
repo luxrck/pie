@@ -1,14 +1,16 @@
 ## 操作与出口
 
-用 `Registry::new("memory")` 声明扩展，用 `Registry::builtins(defaults)` 建宿主表。Rust 参数结构体实现 `Operation`。一次注册传入完整的出口表，所有名字一起校验。
+用 `Registry::new("memory")` 声明扩展，用 `Registry::builtins(defaults)` 建宿主表。普通函数使用 `#[pie::op]`。需要自己实现 `Operation` 时用 `registry.typed::<T>(name, exports)`。两种写法共享注册校验与调度。
 
 ```rust
-let mut memory = Registry::new("memory");
-memory.register::<Search>("search", [
-    ("tool".into(), Export::Default),
-    ("command".into(), Export::Alias("/a".into())),
-    ("mcp".into(), Export::Default),
-].into())?;
+/// Look up a memory by name.
+#[pie::op(tool, command="/a", mcp)]
+async fn search(ctx: pie::Ctx, query: String) -> pie::OpResult {
+    Ok(ctx.state.get(&query).unwrap_or_default().into())
+}
+
+let mut memory = pie::Registry::new("memory");
+memory.register(search)?;
 registry.merge(memory)?;
 ```
 
@@ -159,9 +161,9 @@ Rust 侧按 `session → Actions` 路由（`Registry.actions_handle()`）。
 
 **插件不需要装任何包**（包括 pie 绑定）。宿主启动时先试真绑定，装了就用它；没装就把编译期
 嵌进来的 `_tool.py`（12 KB 纯 Python，与 `bindings/python` 里那份**同一个源文件**）`exec` 成
-`sys.modules['pie']` 垫片 —— 于是插件里 `from pie import tool` 照常能写，那个解释器里却一个包
-都没有。垫片只提供糖（`tool` / `Tool` / `SessionProxy`）；想用 `pie.llm()` / `pie.Session` 的
-插件才自己把完整绑定装进它的解释器（那时 `@tool` 就是绑定里那个类，宿主按**形状**认它，
+`sys.modules['pie']` 垫片 —— 于是插件里 `from pie import op` 照常能写，那个解释器里却一个包
+都没有。垫片只提供糖（`op` / `OpDef` / `SessionProxy`）；想用 `pie.llm()` / `pie.Session` 的
+插件才自己把完整绑定装进它的解释器（那时 `@op(tool=True)` 就是绑定里那个类，宿主按**形状**认它，
 不是 `isinstance`）。
 
 ```python
@@ -175,7 +177,7 @@ def no_rm(S, event):                     # `S` 在**第一位**（与工具一�
 session.on("tool_call", no_rm)            # `session` 由宿主注进模块 globals（同 `tool`）
 ```
 
-**工具返回值**（`@tool` 的函数）：
+**工具返回值**（`@op(tool=True)` 的函数）：
 
 ```python
 def f(...) -> str:                  # ① 原样当工具输出：作者自己排 `header! { … }` + 空行 + 正文
@@ -225,7 +227,7 @@ Shell 工具没有 dict：stdout 文本 + `header! { "state": … }` / `header! 
 
 | 工具从哪来 | 谁收集 | 谁调用 | 有 `S` 吗 |
 |---|---|---|---|
-| 插件模块**级**的 `@tool` | pyplugin 宿主（`_main` 扫 `vars(module)` 找 `Tool`） | **pie 主进程**（走宿主帧） | ✅ 宿主注入 |
+| 插件模块**级**的 `@op(tool=True)` | pyplugin 宿主（`_main` 扫 `vars(module)` 找 `OpDef`） | **pie 主进程**（走宿主帧） | ✅ 宿主注入 |
 | 插件里 `pie.Registry.register(...)` 的 | 你自建的那个 `pie.Registry`（就在插件进程内） | **子会话**（绑定在进程内直调） | ❌ `register()` 会拒收声明了 `S` 的 |
 | `pie.Registry.builtins(config)` | 核心 | 子会话 | ❌ |
 
@@ -237,7 +239,7 @@ def _child_session(S, config):
     llm = pie.LlmClient(config)
     tools = pie.Registry.builtins(config)      # 内置五件（read/edit/writ/bash/repl）—— 不含插件工具，结构上不会递归
 
-    @tool(description="只给子代理用")            # ⚠ 在**函数里**创建：模块级会被宿主同时收走
+    @op(tool=True, description="只给子代理用")            # ⚠ 在**函数里**创建：模块级会被宿主同时收走
     def scratch(text: str) -> str: ...
 
     tools.register(scratch)                    # 普通工具就行（可以返回 dict / 交回 state）
@@ -246,8 +248,8 @@ def _child_session(S, config):
 
 两个坑：
 
-1. **模块级 vs 函数里**：模块级的 `Tool` 会被宿主收集 → pie 主进程也能调它（与"只给子会话"矛盾）；
-   在函数里创建的 `Tool` 不在 `vars(module)` 里，宿主看不见。
+1. **模块级 vs 函数里**：模块级的 `OpDef` 会被宿主收集 → pie 主进程也能调它（与"只给子会话"矛盾）；
+   在函数里创建的 `OpDef` 不在 `vars(module)` 里，宿主看不见。
 2. **占 worker**：插件工具调用跑在宿主的线程池（`_MAX_WORKERS = 8`）里，一个 subagent 的**整体时长**
    （含它自己的多轮）一直占着一个 —— 8 个并发 subagent 就把池占满。
 
@@ -286,7 +288,7 @@ def _child_session(S, config):
 3. **插件里 `session.on(kind, fn)` 与绑定的 `Session.on(cb)` 签名不同**（一个两参、一个一参）：
    建议接受（宿主里那个 `S` 是「插件视角的会话代理」，不是绑定里的 `Session`），但文档写清。
 4. ✅ **已定**：插件与工具**同一个目录** `<root>/plugins/`（`~/.pie/plugins/`）——一个文件 = 一个插件，
-   可以只写 `@tool`、只写 `session.on(…)`、或两者都写。配置键 `[python] plugins`（旧名 `tools` 靠
+   可以只写 `@op(tool=True)`、只写 `session.on(…)`、或两者都写。配置键 `[python] plugins`（旧名 `tools` 靠
    serde alias 照读）；`<root>/plugins/` 是**约定目录、存在即用**。
 
 工具清单中的别名、命名空间和 `*` 只改变出口。`bash,git,read as doc` 仍将 Bash 的首词限制为 `git`。这一检查只约束命令首词，不能隔离任意 shell 脚本。Rust 的 `tools_from_spec` 和 `pie_cu::tool::from_spec` 返回 `Result`，非法选择和冲突需交给调用方处理。

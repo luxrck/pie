@@ -13,7 +13,7 @@
 下文保留历次设计记录，当前接口以[类型存根](../bindings/python/python/pie/_pie_rs.pyi)为准。
 
 > **进度**：M0–M3 + M5 ✅（`import pie` 可用：`Config`/`LlmClient`/`ToolRegistry`/`Session`/`Cancel`
-> /`run()`/`list_sessions()` + 事件回调 + 异常层级 + 类型存根 + `@pie.tool`）。**M4 部分 ✅（2026-10-27）**：
+> /`run()`/`list_sessions()` + 事件回调 + 异常层级 + 类型存根 + `@pie.op(tool=True)`）。**M4 部分 ✅（2026-10-27）**：
 > abi3 已开（`pyo3/abi3-py39` → 一条 `cp39-abi3` wheel 覆盖 3.9+，实测 3.12 / 3.14 同一份文件均通过 39 例
 > pytest）；`py.typed` / `.pyi` / `__version__` 已就位。还差 README 示例与 CI / manylinux 打包。
 > 实现时定的东西见 §11。
@@ -44,7 +44,7 @@
 - Python 侧能完成「配一个模型 → 建工具集 → 开会话 → 丢一个任务 → 收事件/收答复」的完整闭环，
   能力对齐（已删除的）旧纯 Python 版的 `run` / `aturn` / `Session` / `Config` / `ToolRegistry`。
 - 会话文件、上下文压缩、图片 Files API 这些**跨语言共享**的资产继续共用 `~/.pie/`（两边已同格式）。
-- 用 Python 写自定义工具注册进 harness（对齐旧 Python 版 `@tool()` 的体验）。
+- 用 Python 写自定义工具注册进 harness（对齐旧 Python 版 `@pie.op(tool=True)` 的体验）。
 - 可分发的 wheel（maturin 构建），至少覆盖本机 macOS，其次 Linux / Windows。
 
 ### 非目标
@@ -84,7 +84,7 @@ cfg.model = "deepseek-flash"               # 内存覆盖，不写盘（与 CLI 
 cfg.reasoning_effort = "high"
 
 llm   = pie.LlmClient(cfg)
-tools = pie.ToolRegistry.builtins(cfg)  # read / edit / writ / bash（Rust 侧工具名）
+tools = pie.Registry.builtins(cfg)  # read / edit / writ / bash（Rust 侧工具名）
 
 # —— 会话 ——
 s = pie.Session.new(cfg, llm, tools)          # 或 Session.load(path, ...) / Session.resume(...)
@@ -118,7 +118,7 @@ tok.cancel()
 print(pie.run("总结这个仓库", cfg=cfg))      # 无会话、不落盘
 
 # —— 自定义工具（M3） ——
-@pie.tool(name="fetch", description="抓一个 URL 的正文")
+@pie.op(tool=True, name="fetch", description="抓一个 URL 的正文")
 def fetch(url: str) -> str:
     """url: 要抓的地址"""
     return requests.get(url).text     # 返回值 str → 工具结果文本
@@ -273,8 +273,8 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 - `name: &'static str` → `String`（`names()` 返回值跟着变成 `Vec<&str>`，调用点小改）。
 - 调用：`Python::attach` → 把 args（JSON → Python dict）传进去 → 结果 `str` 直接用 / `dict` 序列化成 JSON /
   其它类型 `str()`；Python 异常 → `OpError(格式化文本)`（工具失败本来就文本化回传，不中断回合）。
-- **schema 来源**两选一（先做①）：① 显式给 JSON schema；② `@tool` 装饰器从 `inspect.signature` +
-  类型注解 + docstring 推导（对齐旧纯 Python 版 `@tool()` 的 `parameters` 推导）。
+- **schema 来源**两选一（先做①）：① 显式给 JSON schema；② `@pie.op(tool=True)` 装饰器从 `inspect.signature` +
+  类型注解 + docstring 推导（对齐旧纯 Python 版 `@pie.op(tool=True)` 的 `parameters` 推导）。
 - 线程语义要写清：Python 函数在 **tokio worker 线程**上调用（持 GIL），阻塞式 I/O 会占住一个 worker；
   默认多线程 runtime 下可接受，重 I/O 的建议自己 await/线程池。
 
@@ -342,7 +342,7 @@ pub struct Entry { pub name: String, pub description: String, pub parameters: Va
 | **M0 结构准备** | `src/lib.rs` + `tui` feature；`main.rs` 改薄（`use pie::…`）；`bindings/python` 骨架 + `#[pymodule]` 空模块 | `cargo test` 全绿、CLI 行为不变、`import pie` 成功 | 0.5d |
 | **M1 最小闭环** | `Config` + `LlmClient` + `ToolRegistry::builtins` + `Session`（`new`/`load`/`resume`/`ephemeral`/`aturn`/`save`）+ 事件回调 + 错误层级 | 一段 Python 脚本跑通「提问 → 模型调 `read` → 打印答复」；pytest 走假服务器 | 2–3d |
 | **M2 API 补齐** | `run()`、`Cancel`、`compact`/`compression_history`/`full_history`/`usage_report`/`reset`、`list_sessions`、`Config` 属性 + `to_dict`/`update`、`PIE_HOME` 支持 | 能力对齐 CLI；上述对象都有回归用例 | 1–2d |
-| **M3 Python 工具** ✅ | `Entry` 动态变体 + `register()` + `@tool`（签名→schema）+ 返回值/异常桥接 + 线程语义文档 | Python 工具被模型调用、结果回传、异常文本化；与内置工具同列表 | 2d |
+| **M3 Python 工具** ✅ | `Entry` 动态变体 + `register()` + `@pie.op(tool=True)`（签名→schema）+ 返回值/异常桥接 + 线程语义文档 | Python 工具被模型调用、结果回传、异常文本化；与内置工具同列表 | 2d |
 | **M4 打包** 🔶 | maturin + abi3 + `py.typed` / `.pyi` + README 示例 + `__version__` | 干净 venv 里 `pip install` wheel 可用 | 1–2d |
 | **M5** ✅ | `aturn_async` + `events()`（`pyo3-async-runtimes 0.29`，feature gate `asyncio`；三个坑见 §5.2） | `await` 版本可用、**`task.cancel()` 真能停住**、不破坏同步路径 | 2–4d |
 | M5 剩余 | free-threading wheel；PyPI/CI | — | 按需 |
@@ -520,11 +520,11 @@ answer = await task
 - **核心一侧**：`Entry` 的名字改 `String`、调用体换成 `CallFn = Arc<dyn Fn(Value, ToolCtx) -> BoxFuture<OpResult>>`
   （内置工具包 `erased::<T>` 的 fn 指针，Python 工具包绑定给的回调）→ **两条路共用同一条分发链**，
   模型看不出区别；`Debug` 手写（`dyn Fn` 不是 Debug）。
-- **schema 在 Python 侧算**（`pie/_tool.py` 的 `tool()` / `_type_to_schema`，与旧纯 Python 版**逐字同款**）：
+- **schema 在 Python 侧算**（`pie/_op.py` 的 `tool()` / `_type_to_schema`，与旧纯 Python 版**逐字同款**）：
   实测同一批签名两边产出的 `definition()` **逐字相同**（`str/int/float/bool/list/dict/Optional`；
   下划线参数不进 schema；描述取 `description` → docstring 首行 → 函数名）。
 - **注册口是 `Registry.register(...)`**：
-  两种用法 `register(pie.tool()(fn))` / `register(name=…, handler=…, description=…, parameters=…, tool=True)`。
+  两种用法 `register(pie.op(tool=True)(fn))` / `register(name=…, handler=…, description=…, parameters=…, tool=True)`。
   支持同步函数、`async def` 和实现了同步或异步 `__call__` 的对象。工具名须符合
   `[A-Za-z0-9_-]{1,64}` 且不能重复。绑定按关键字传参，无法注入 `SessionProxy`。
 - **调用**时若 handler 返回可等待对象，绑定会等待它完成。最终结果须为 `str` 或 `dict`。
@@ -607,7 +607,7 @@ session = pie.Session.ephemeral(config, client, tools)
 rows = session.apply("memory/search", query="pie")
 ```
 
-`@memory.tool` 默认打开模型出口。`@pie.op` 与 `@pie.tool` 仅生成声明，交给 `tools.register(declaration, command="/a", tool=False)` 安装。直接传入 handler 时需显式开启出口。回调返回的普通 JSON 保持结构，工具的 body、header、state 字典仍按工具协议处理。异步宿主用 `await p.apply(method, **params)`。
+`@memory.op(tool=True)` 默认打开模型出口。`@pie.op` 生成可直接调用的 `OpDef` 声明，交给 `tools.register(declaration, command="/a", tool=False)` 安装。直接传入 handler 时需显式开启出口。回调返回的普通 JSON 保持结构，工具的 body、header、state 字典仍按工具协议处理。异步宿主用 `await p.apply(method, **params)`。
 
 `session.apply()`、`await p.apply()`、`receipt.result()` 和 `await receipt` 使用相同的结果规则。
 
